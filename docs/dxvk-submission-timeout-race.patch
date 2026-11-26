@@ -1,0 +1,22 @@
+diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
+index 817009c..8cca9ca 100644
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -196,13 +196,15 @@ namespace dxvk {
+     std::queue<DxvkSubmitEntry> m_submitQueue;
+     std::queue<DxvkSubmitEntry> m_finishQueue;
+ 
++    // Must be initialized before the worker threads start (member init order follows
++    // declaration order); the finish thread reads it immediately.
++    uint64_t                    m_submissionTimeout = 5'000'000'000ull;
++
+     dxvk::thread                m_submitThread;
+     dxvk::thread                m_finishThread;
+ 
+     sync::Fence                 m_submitTimeline;
+ 
+-    uint64_t                    m_submissionTimeout = 5'000'000'000ull;
+-
+     void submitCmdLists();
+ 
+     void finishCmdLists();

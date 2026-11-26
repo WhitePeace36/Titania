@@ -1,0 +1,543 @@
+/*
+ * x64 structured exception handling: table-based unwinding, two-phase dispatch,
+ * RtlUnwindEx (incl. collided unwinds), __C_specific_handler, vectored handlers,
+ * dynamic function tables (JITs), and hardware faults -> SEH via signals.
+ *
+ * Halcyon's own builtin code has no .pdata. When a walk reaches a host frame, it resumes
+ * from the context saved by the innermost active dispatcher (the raise point for phase 1,
+ * the frame being unwound for phase 2). This is the same effect Windows gets by unwinding
+ * through RtlDispatchException / RtlpExecuteHandlerForUnwind.
+ */
+#include "hc.h"
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <asm/prctl.h>
+
+#define UNW_FLAG_NHANDLER 0
+#define UNW_FLAG_EHANDLER 1
+#define UNW_FLAG_UHANDLER 2
+#define UNW_FLAG_CHAININFO 4
+#define STATUS_UNWIND ((NTSTATUS)0xC0000027)
+
+extern WINAPI void hc_RtlCaptureContext(CONTEXT *);
+extern WINAPI void __attribute__((noreturn)) hc_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
+extern WINAPI void hc_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+extern WINAPI void hc_RtlRaiseException(EXCEPTION_RECORD *);
+extern WINAPI void hc_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, void *);
+extern WINAPI void hc_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
+extern void hc_signal_trampoline(void);
+extern WINAPI int hc__setjmp(void *, void *);
+extern WINAPI void hc_longjmp(void *, int);
+
+/* ------------------------------------------------------------------ function tables */
+
+typedef struct dyn_table {
+    RUNTIME_FUNCTION *table; DWORD count; DWORD64 base, start, end;
+    RUNTIME_FUNCTION *(WINAPI *callback)(DWORD64 pc, void *ctx); void *ctx;
+    struct dyn_table *next;
+} dyn_table;
+static dyn_table *dyn_tables;
+static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
+{
+    int lo = 0, hi = (int)n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (rva < t[mid].BeginAddress) hi = mid - 1;
+        else if (rva >= t[mid].EndAddress) lo = mid + 1;
+        else return &t[mid];
+    }
+    return NULL;
+}
+
+static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code)
+{
+    *known_code = false;
+    hc_module *m = hc_find_module_by_addr((void *)pc);
+    RUNTIME_FUNCTION *fe = NULL;
+    if (m && !m->builtin) {
+        *known_code = true;
+        *base = (DWORD64)m->base;
+        if (m->pdata) fe = search_table(m->pdata, m->npdata, (DWORD)(pc - *base));
+    } else {
+        pthread_mutex_lock(&dyn_lock);
+        for (dyn_table *d = dyn_tables; d; d = d->next) {
+            if (pc < d->start || pc >= d->end) continue;
+            *known_code = true;
+            *base = d->base;
+            fe = d->callback ? d->callback(pc, d->ctx) : search_table(d->table, d->count, (DWORD)(pc - d->base));
+            break;
+        }
+        pthread_mutex_unlock(&dyn_lock);
+    }
+    while (fe && (fe->UnwindData & 1)) fe = (RUNTIME_FUNCTION *)(*base + (fe->UnwindData & ~1u));
+    return fe;
+}
+
+static WINAPI RUNTIME_FUNCTION *hc_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *base, void *hist)
+{
+    (void)hist; bool k;
+    *base = 0;
+    return lookup_entry(pc, base, &k);
+}
+
+static WINAPI BOOLEAN hc_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD64 base)
+{
+    dyn_table *d = calloc(1, sizeof *d);
+    d->table = t; d->count = n; d->base = base;
+    d->start = base + (n ? t[0].BeginAddress : 0); d->end = base + (n ? t[n - 1].EndAddress : 0);
+    pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
+    return TRUE;
+}
+static WINAPI BOOLEAN hc_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 base, DWORD len, void *cb, void *ctx, LPCWSTR dll)
+{
+    (void)dll;
+    dyn_table *d = calloc(1, sizeof *d);
+    d->table = (RUNTIME_FUNCTION *)(id | 3); d->base = base; d->start = base; d->end = base + len; d->callback = cb; d->ctx = ctx;
+    pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
+    return TRUE;
+}
+static WINAPI BOOLEAN hc_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
+{
+    pthread_mutex_lock(&dyn_lock);
+    for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next)
+        if ((*pp)->table == t || (uintptr_t)(*pp)->table == ((uintptr_t)t | 3)) { dyn_table *d = *pp; *pp = d->next; free(d); pthread_mutex_unlock(&dyn_lock); return TRUE; }
+    pthread_mutex_unlock(&dyn_lock);
+    return FALSE;
+}
+static WINAPI DWORD hc_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t, DWORD n, DWORD max, ULONG_PTR start, ULONG_PTR end)
+{
+    (void)max;
+    dyn_table *d = calloc(1, sizeof *d);
+    d->table = t; d->count = n; d->base = start; d->start = start; d->end = end;
+    pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
+    *h = d;
+    return 0;
+}
+static WINAPI void hc_RtlGrowFunctionTable(void *h, DWORD n) { ((dyn_table *)h)->count = n; }
+static WINAPI void hc_RtlDeleteGrowableFunctionTable(void *h)
+{
+    pthread_mutex_lock(&dyn_lock);
+    for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next) if (*pp == h) { *pp = ((dyn_table *)h)->next; break; }
+    pthread_mutex_unlock(&dyn_lock);
+    free(h);
+}
+
+/* ------------------------------------------------------------------ virtual unwind */
+
+typedef union { struct { BYTE CodeOffset; BYTE UnwindOp : 4; BYTE OpInfo : 4; }; USHORT FrameOffset; } UNWIND_CODE;
+typedef struct { BYTE Version : 3; BYTE Flags : 5; BYTE SizeOfProlog; BYTE CountOfCodes; BYTE FrameRegister : 4; BYTE FrameOffset : 4; UNWIND_CODE codes[]; } UNWIND_INFO;
+
+static DWORD64 *int_reg(CONTEXT *c, int r) { return &c->Rax + r; }   /* Rax..R15 are consecutive in register-number order */
+
+static int opcode_slots(UNWIND_CODE c)
+{
+    switch (c.UnwindOp) {
+    case 1: return c.OpInfo ? 3 : 2;   /* ALLOC_LARGE */
+    case 4: case 8: return 2;          /* SAVE_NONVOL, SAVE_XMM128 */
+    case 5: case 9: return 3;          /* _FAR variants */
+    case 6: return 2;                  /* EPILOG (v2) */
+    default: return 1;
+    }
+}
+
+static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret)
+{
+    UNWIND_INFO *info;
+    DWORD64 frame = ctx->Rsp;
+    bool mach_frame = false;
+    *data = NULL;
+    *frame_ret = ctx->Rsp;
+    for (;;) {
+        info = (UNWIND_INFO *)(base + fe->UnwindData);
+        DWORD64 off = pc - base - fe->BeginAddress;
+        if (info->Version != 1 && info->Version != 2) { hc_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", info->Version, (unsigned long long)pc); return NULL; }
+        if (!info->FrameRegister) *frame_ret = frame = ctx->Rsp;
+        else {
+            /* is the frame register already established at this pc? */
+            bool set = off >= info->SizeOfProlog;
+            if (!set)
+                for (int i = 0; i < info->CountOfCodes; i += opcode_slots(info->codes[i]))
+                    if (info->codes[i].UnwindOp == 3 && off >= info->codes[i].CodeOffset) { set = true; break; }
+            if (set) { frame = *int_reg(ctx, info->FrameRegister) - info->FrameOffset * 16; *frame_ret = frame; }
+            else *frame_ret = frame = ctx->Rsp;
+        }
+        for (int i = 0; i < info->CountOfCodes; i += opcode_slots(info->codes[i])) {
+            UNWIND_CODE c = info->codes[i];
+            if (off < info->SizeOfProlog && off < c.CodeOffset) continue;   /* not executed yet */
+            switch (c.UnwindOp) {
+            case 0: *int_reg(ctx, c.OpInfo) = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8; break;
+            case 1: ctx->Rsp += c.OpInfo ? *(DWORD *)&info->codes[i + 1] : (DWORD)info->codes[i + 1].FrameOffset * 8; break;
+            case 2: ctx->Rsp += (c.OpInfo + 1) * 8; break;
+            case 3: ctx->Rsp = frame; break;
+            case 4: *int_reg(ctx, c.OpInfo) = *(DWORD64 *)(frame + info->codes[i + 1].FrameOffset * 8); break;
+            case 5: *int_reg(ctx, c.OpInfo) = *(DWORD64 *)(frame + *(DWORD *)&info->codes[i + 1]); break;
+            case 8: memcpy(&ctx->FltSave.XmmRegisters[c.OpInfo], (void *)(frame + info->codes[i + 1].FrameOffset * 16), 16); break;
+            case 9: memcpy(&ctx->FltSave.XmmRegisters[c.OpInfo], (void *)(frame + *(DWORD *)&info->codes[i + 1]), 16); break;
+            case 10: mach_frame = true; if (c.OpInfo) ctx->Rsp += 8; break;   /* PUSH_MACHFRAME */
+            case 6: break;
+            default: hc_log("unwind: unknown opcode %d\n", c.UnwindOp); break;
+            }
+        }
+        if (!(info->Flags & UNW_FLAG_CHAININFO)) break;
+        fe = (RUNTIME_FUNCTION *)&info->codes[(info->CountOfCodes + 1) & ~1];
+    }
+    if (mach_frame) {
+        ctx->Rip = *(DWORD64 *)ctx->Rsp;
+        ctx->Rsp = *(DWORD64 *)(ctx->Rsp + 24);
+    } else {
+        ctx->Rip = *(DWORD64 *)ctx->Rsp;
+        ctx->Rsp += 8;
+    }
+    if (!(info->Flags & type)) return NULL;
+    DWORD64 off = pc - base - fe->BeginAddress;
+    if (off < info->SizeOfProlog) return NULL;
+    DWORD *h = (DWORD *)&info->codes[(info->CountOfCodes + 1) & ~1];
+    *data = h + 1;
+    return (PEXCEPTION_ROUTINE)(base + *h);
+}
+
+static WINAPI PEXCEPTION_ROUTINE hc_RtlVirtualUnwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame, void *ptrs)
+{
+    (void)ptrs;
+    return virtual_unwind(type, base, pc, fe, ctx, data, frame);
+}
+
+/* one step up the stack; returns false at the end of PE code */
+static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc)
+{
+    DWORD64 pc = ctx->Rip, base = 0;
+    bool known;
+    RUNTIME_FUNCTION *fe = lookup_entry(pc, &base, &known);
+    if (!known) return false;
+    *out = *ctx;
+    dc->ControlPc = pc; dc->ImageBase = base; dc->FunctionEntry = fe; dc->LanguageHandler = NULL; dc->HandlerData = NULL;
+    if (fe) dc->LanguageHandler = virtual_unwind(type, base, pc, fe, out, &dc->HandlerData, &dc->EstablisherFrame);
+    else { dc->EstablisherFrame = ctx->Rsp; out->Rip = *(DWORD64 *)ctx->Rsp; out->Rsp += 8; }   /* leaf */
+    return true;
+}
+
+/* ------------------------------------------------------------------ dispatcher stack */
+/* Contexts at which a walk continues once it reaches a Halcyon (host) frame. */
+#define MAX_NEST 64
+static __thread CONTEXT *dstack[MAX_NEST];
+static __thread int ddepth;
+
+static bool stack_ok(DWORD64 frame)
+{
+    uint8_t *teb = hc_teb();
+    DWORD64 lo = *(DWORD64 *)(teb + TEB_DeallocationStack), hi = *(DWORD64 *)(teb + TEB_StackBase);
+    if (!lo || !hi) return true;
+    return frame >= lo && frame <= hi && !(frame & 7);
+}
+
+/* ------------------------------------------------------------------ vectored handlers */
+
+typedef LONG (WINAPI *veh_fn)(EXCEPTION_POINTERS *);
+typedef struct veh { veh_fn fn; int refs; struct veh *next; } veh;
+static veh *veh_list, *vch_list;
+static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
+static veh_fn top_filter;
+
+static void *add_veh(veh **list, ULONG first, veh_fn fn)
+{
+    veh *v = calloc(1, sizeof *v); v->fn = fn;
+    pthread_mutex_lock(&veh_lock);
+    if (first || !*list) { v->next = *list; *list = v; }
+    else { veh *p = *list; while (p->next) p = p->next; p->next = v; }
+    pthread_mutex_unlock(&veh_lock);
+    return v;
+}
+static ULONG remove_veh(veh **list, void *h)
+{
+    pthread_mutex_lock(&veh_lock);
+    for (veh **pp = list; *pp; pp = &(*pp)->next) if (*pp == h) { *pp = (*pp)->next; pthread_mutex_unlock(&veh_lock); return 1; }
+    pthread_mutex_unlock(&veh_lock);
+    return 0;
+}
+static WINAPI void *hc_AddVectoredExceptionHandler(ULONG first, veh_fn fn) { return add_veh(&veh_list, first, fn); }
+static WINAPI ULONG hc_RemoveVectoredExceptionHandler(void *h) { return remove_veh(&veh_list, h); }
+static WINAPI void *hc_AddVectoredContinueHandler(ULONG first, veh_fn fn) { return add_veh(&vch_list, first, fn); }
+static WINAPI ULONG hc_RemoveVectoredContinueHandler(void *h) { return remove_veh(&vch_list, h); }
+static WINAPI veh_fn hc_SetUnhandledExceptionFilter(veh_fn f) { veh_fn o = top_filter; top_filter = f; return o; }
+static WINAPI LONG hc_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep) { (void)ep; return 1; /* EXCEPTION_EXECUTE_HANDLER */ }
+
+static LONG call_veh(veh *list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    EXCEPTION_POINTERS ep = { rec, ctx };
+    for (veh *v = list; v; v = v->next) if (v->fn(&ep) == -1) return -1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ phase 1 */
+
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    EXCEPTION_POINTERS ep = { rec, ctx };
+    if (top_filter) {
+        LONG r = top_filter(&ep);
+        if (r == -1) hc_RtlRestoreContext(ctx, rec);
+    }
+    hc_module *m = hc_find_module_by_addr(rec->ExceptionAddress);
+    hc_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
+           m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
+    if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2)
+        hc_log("  %s of address %#llx\n", rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
+               (unsigned long long)rec->ExceptionInformation[1]);
+    else hc_log("\n");
+    hc_exit_process((int)rec->ExceptionCode);
+}
+
+static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
+{
+    HC_TRACE("dispatching exception %#x at %p\n", rec->ExceptionCode, rec->ExceptionAddress);
+    if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); hc_RtlRestoreContext(orig, rec); }
+    int level = ddepth;
+    /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
+    CONTEXT raise_ctx = *orig;
+    if (ddepth < MAX_NEST) dstack[ddepth++] = &raise_ctx;
+    CONTEXT ctx = *orig, next;
+    for (;;) {
+        DISPATCHER_CONTEXT dc = { 0 };
+        bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
+        if (hc_debug > 1) hc_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+        if (!ok_) {
+            if (level > 0) { ctx = *dstack[--level]; continue; }   /* nested raise inside a handler */
+            break;
+        }
+        if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+        if (dc.LanguageHandler) {
+            dc.ContextRecord = &ctx;
+            EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, orig, &dc);
+            if (r == ExceptionContinueExecution) {
+                if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
+                    EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
+                    ddepth = level;
+                    hc_RtlRaiseException(&nr);
+                }
+                ddepth = level;
+                call_veh(vch_list, rec, orig);
+                hc_RtlRestoreContext(orig, rec);
+            }
+            if (r != ExceptionContinueSearch && r != ExceptionNestedException)
+                hc_log("exception handler returned invalid disposition %d\n", r);
+        }
+        ctx = next;
+    }
+    ddepth = level;
+    unhandled(rec, orig);
+}
+
+WINAPI void hc_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+{
+    EXCEPTION_RECORD rec = { code, flags & EXCEPTION_NONCONTINUABLE, NULL, (void *)ctx->Rip, 0, { 0 } };
+    if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
+    if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
+    dispatch_exception(&rec, ctx);
+}
+
+WINAPI void hc_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)ctx->Rip;
+    dispatch_exception(rec, ctx);
+}
+
+/* ------------------------------------------------------------------ phase 2 */
+
+WINAPI void hc_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx_param, void *history, CONTEXT *captured)
+{
+    EXCEPTION_RECORD local_rec;
+    CONTEXT local_ctx, *context = ctx_param ? ctx_param : &local_ctx;
+    if (!rec) {
+        memset(&local_rec, 0, sizeof local_rec);
+        local_rec.ExceptionCode = (DWORD)STATUS_UNWIND; local_rec.ExceptionAddress = (void *)captured->Rip;
+        rec = &local_rec;
+    }
+    rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end_frame ? 0 : EXCEPTION_EXIT_UNWIND);
+    *context = *captured;
+    int level = ddepth;
+    for (;;) {
+        DISPATCHER_CONTEXT dc = { 0 };
+        CONTEXT next;
+        bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
+        if (hc_debug > 1) hc_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
+        if (!ok_) {
+            if (level > 0) { *context = *dstack[--level]; continue; }
+            hc_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
+            hc_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
+        }
+        if (end_frame && dc.EstablisherFrame > (DWORD64)end_frame) {
+            hc_log("RtlUnwindEx: walked past target frame (%#llx > %p)\n", (unsigned long long)dc.EstablisherFrame, end_frame);
+            hc_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
+        }
+        if (dc.LanguageHandler) {
+            if (dc.EstablisherFrame == (DWORD64)end_frame) rec->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
+            dc.TargetIp = (DWORD64)target_ip;
+            dc.ContextRecord = context;
+            dc.HistoryTable = history;
+            CONTEXT frame_ctx = *context;   /* resume point for a collided unwind */
+            ddepth = level;
+            if (ddepth < MAX_NEST) dstack[ddepth++] = &frame_ctx;
+            EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, context, &dc);
+            ddepth = level;
+            rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
+            if (r != ExceptionContinueSearch && r != ExceptionCollidedUnwind)
+                hc_log("unwind handler returned invalid disposition %d\n", r);
+        }
+        if (dc.EstablisherFrame == (DWORD64)end_frame) break;
+        *context = next;
+    }
+    context->Rax = (DWORD64)retval;
+    context->Rip = (DWORD64)target_ip;
+    ddepth = level;
+    hc_RtlRestoreContext(context, rec);
+}
+
+/* ------------------------------------------------------------------ __C_specific_handler */
+
+typedef struct { DWORD Count; struct { DWORD BeginAddress, EndAddress, HandlerAddress, JumpTarget; } ScopeRecord[]; } SCOPE_TABLE;
+typedef LONG (WINAPI *filter_fn)(EXCEPTION_POINTERS *, DWORD64);
+typedef void (WINAPI *termination_fn)(BOOLEAN, DWORD64);
+
+static WINAPI EXCEPTION_DISPOSITION hc___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    SCOPE_TABLE *t = dc->HandlerData;
+    DWORD64 base = dc->ImageBase, pc = dc->ControlPc - base;
+    if (hc_debug > 1) {
+        hc_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, t->Count, dc->ScopeIndex);
+        for (DWORD i = 0; i < t->Count; i++) hc_log("   [%u] %#x-%#x h=%#x j=%#x\n", i, t->ScopeRecord[i].BeginAddress, t->ScopeRecord[i].EndAddress, t->ScopeRecord[i].HandlerAddress, t->ScopeRecord[i].JumpTarget);
+    }
+    if (rec->ExceptionFlags & EXCEPTION_UNWIND) {
+        DWORD64 target = dc->TargetIp - base;
+        for (DWORD i = dc->ScopeIndex; i < t->Count; i++) {
+            if (pc < t->ScopeRecord[i].BeginAddress || pc >= t->ScopeRecord[i].EndAddress) continue;
+            if (t->ScopeRecord[i].JumpTarget) {
+                if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && target == t->ScopeRecord[i].JumpTarget) break;
+                continue;
+            }
+            dc->ScopeIndex = i + 1;
+            ((termination_fn)(base + t->ScopeRecord[i].HandlerAddress))(TRUE, (DWORD64)frame);
+        }
+        return ExceptionContinueSearch;
+    }
+    for (DWORD i = dc->ScopeIndex; i < t->Count; i++) {
+        if (pc < t->ScopeRecord[i].BeginAddress || pc >= t->ScopeRecord[i].EndAddress || !t->ScopeRecord[i].JumpTarget) continue;
+        LONG f;
+        if (t->ScopeRecord[i].HandlerAddress == 1) f = 1;   /* EXCEPTION_EXECUTE_HANDLER constant filter */
+        else { EXCEPTION_POINTERS ep = { rec, ctx }; f = ((filter_fn)(base + t->ScopeRecord[i].HandlerAddress))(&ep, (DWORD64)frame); }
+        if (f < 0) return ExceptionContinueExecution;
+        if (f > 0) hc_RtlUnwindEx(frame, (void *)(base + t->ScopeRecord[i].JumpTarget), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
+    }
+    return ExceptionContinueSearch;
+}
+
+/* ------------------------------------------------------------------ hardware faults */
+
+typedef struct { EXCEPTION_RECORD rec; CONTEXT ctx; } fault_frame;
+
+void hc_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
+
+static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
+{
+    const greg_t *g = uc->uc_mcontext.gregs;
+    memset(c, 0, sizeof *c);
+    c->ContextFlags = CONTEXT_FULL;
+    c->Rax = g[REG_RAX]; c->Rcx = g[REG_RCX]; c->Rdx = g[REG_RDX]; c->Rbx = g[REG_RBX];
+    c->Rsp = g[REG_RSP]; c->Rbp = g[REG_RBP]; c->Rsi = g[REG_RSI]; c->Rdi = g[REG_RDI];
+    c->R8 = g[REG_R8]; c->R9 = g[REG_R9]; c->R10 = g[REG_R10]; c->R11 = g[REG_R11];
+    c->R12 = g[REG_R12]; c->R13 = g[REG_R13]; c->R14 = g[REG_R14]; c->R15 = g[REG_R15];
+    c->Rip = g[REG_RIP]; c->EFlags = (DWORD)g[REG_EFL];
+    c->SegCs = 0x33; c->SegSs = 0x2b;
+    if (uc->uc_mcontext.fpregs) { memcpy(&c->FltSave, uc->uc_mcontext.fpregs, 512); c->MxCsr = uc->uc_mcontext.fpregs->mxcsr; }
+}
+
+static struct sigaction prev_actions[32];
+
+static void fault_handler(int sig, siginfo_t *si, void *ucv)
+{
+    ucontext_t *uc = ucv;
+    DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
+    unsigned long gs = 0;
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Halcyon thread? */
+    bool pe_thread = gs != 0;
+    DWORD64 b; bool known = false;
+    if (pe_thread) lookup_entry(pc, &b, &known);
+    if (!pe_thread || !known) {
+        /* fault in host code: fall back to the previous/default behaviour (crash with core) */
+        if (pe_thread && hc_debug) hc_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
+        sigaction(sig, &prev_actions[sig], NULL);
+        return;
+    }
+    DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
+    fault_frame *ff = (fault_frame *)(((rsp - 256 - sizeof(fault_frame)) & ~63ul));
+    memset(&ff->rec, 0, sizeof ff->rec);
+    ucontext_to_context(uc, &ff->ctx);
+    EXCEPTION_RECORD *rec = &ff->rec;
+    rec->ExceptionAddress = (void *)pc;
+    switch (sig) {
+    case SIGSEGV: case SIGBUS:
+        rec->ExceptionCode = (DWORD)STATUS_ACCESS_VIOLATION;
+        rec->NumberParameters = 2;
+        {
+            greg_t err = uc->uc_mcontext.gregs[REG_ERR];
+            rec->ExceptionInformation[0] = (err & 0x10) ? 8 : (err & 2) ? 1 : 0;
+        }
+        rec->ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
+        break;
+    case SIGILL: rec->ExceptionCode = (DWORD)STATUS_ILLEGAL_INSTRUCTION; break;
+    case SIGFPE: rec->ExceptionCode = si->si_code == FPE_INTDIV ? (DWORD)STATUS_INTEGER_DIVIDE_BY_ZERO : (DWORD)STATUS_FLOAT_DIVIDE_BY_ZERO; break;
+    case SIGTRAP:
+        rec->ExceptionCode = (DWORD)STATUS_BREAKPOINT;
+        ff->ctx.Rip--; rec->ExceptionAddress = (void *)ff->ctx.Rip;
+        rec->NumberParameters = 1;
+        break;
+    }
+    /* continue in hc_signal_trampoline on the faulting thread's own stack */
+    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)(((DWORD64)ff - 64) & ~15ul);
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)hc_signal_trampoline;
+    uc->uc_mcontext.gregs[REG_RDI] = (greg_t)&ff->rec;
+    uc->uc_mcontext.gregs[REG_RSI] = (greg_t)&ff->ctx;
+}
+
+void hc_seh_init(void)
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = fault_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;   /* alt stack: the fault frame is built on the thread stack */
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
+    for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
+}
+
+static WINAPI void __attribute__((noreturn)) hc_RtlExitUserThread(DWORD code)
+{
+    void (WINAPI *et)(DWORD) = hc_builtin_lookup("kernel32", "ExitThread");
+    et(code);
+    __builtin_unreachable();
+}
+static WINAPI void hc___fastfail(unsigned code) { hc_log("__fastfail(%u)\n", code); hc_exit_process((int)0xC0000409); }
+static WINAPI void hc_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f) { (void)c; (void)f; hc_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); hc_exit_process((int)0xC0000409); }
+
+HC_EXPORTS("kernel32", seh,
+    { "RtlCaptureContext", (void *)hc_RtlCaptureContext }, { "RtlRestoreContext", (void *)hc_RtlRestoreContext },
+    { "RaiseException", (void *)hc_RaiseException }, { "RtlRaiseException", (void *)hc_RtlRaiseException },
+    { "RtlUnwindEx", (void *)hc_RtlUnwindEx }, { "RtlUnwind", (void *)hc_RtlUnwind },
+    HC_X(RtlLookupFunctionEntry), HC_X(RtlVirtualUnwind), HC_X(RtlAddFunctionTable), HC_X(RtlInstallFunctionTableCallback),
+    HC_X(RtlDeleteFunctionTable), HC_X(RtlAddGrowableFunctionTable), HC_X(RtlGrowFunctionTable), HC_X(RtlDeleteGrowableFunctionTable),
+    HC_X(AddVectoredExceptionHandler), HC_X(RemoveVectoredExceptionHandler), HC_X(AddVectoredContinueHandler),
+    HC_X(RemoveVectoredContinueHandler), HC_X(SetUnhandledExceptionFilter), HC_X(UnhandledExceptionFilter),
+    { "RtlAddVectoredExceptionHandler", (void *)hc_AddVectoredExceptionHandler },
+    { "RtlRemoveVectoredExceptionHandler", (void *)hc_RemoveVectoredExceptionHandler },
+    HC_X(RtlExitUserThread), HC_X(RaiseFailFastException), HC_X(__C_specific_handler))
+
+HC_EXPORTS("msvcrt", seh_crt,
+    HC_X(__C_specific_handler), { "_setjmp", (void *)hc__setjmp }, { "_setjmpex", (void *)hc__setjmp },
+    { "setjmp", (void *)hc__setjmp }, { "longjmp", (void *)hc_longjmp }, HC_X(__fastfail))

@@ -1,0 +1,45 @@
+/* Direct3D 11 through DXVK: device + DXGI swapchain on a Win32 window, clear + Present. */
+#define COBJMACROS
+#include <stdio.h>
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+static int running = 1;
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_DESTROY) { running = 0; PostQuitMessage(0); return 0; } return DefWindowProcW(h, m, w, l); }
+int main(int argc, char **argv) {
+    int want = argc > 1 ? atoi(argv[1]) : 120;
+    WNDCLASSEXW wc = { sizeof wc, 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D3D11Clear", NULL };
+    RegisterClassExW(&wc);
+    RECT rc = { 0, 0, 960, 540 }; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND hwnd = CreateWindowExW(0, L"D3D11Clear", L"Halcyon D3D11 (DXVK)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
+    DXGI_SWAP_CHAIN_DESC sd = { 0 };
+    sd.BufferDesc.Width = 960; sd.BufferDesc.Height = 540; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.OutputWindow = hwnd; sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    IDXGISwapChain *sc; ID3D11Device *dev; ID3D11DeviceContext *ctx; D3D_FEATURE_LEVEL fl;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
+    printf("D3D11CreateDeviceAndSwapChain hr=%#lx feature level %#x\n", hr, fl);
+    if (FAILED(hr)) return 1;
+    IDXGIDevice *xd; IDXGIAdapter *ad; DXGI_ADAPTER_DESC desc;
+    ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xd); IDXGIDevice_GetAdapter(xd, &ad); IDXGIAdapter_GetDesc(ad, &desc);
+    printf("adapter: %ls, %llu MB dedicated\n", desc.Description, (unsigned long long)desc.DedicatedVideoMemory >> 20);
+    ID3D11Texture2D *bb; IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&bb);
+    ID3D11RenderTargetView *rtv; ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)bb, NULL, &rtv);
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    int frames = 0;
+    while (running && frames < want) {
+        MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        float t = frames / (float)want, col[4] = { 0.9f - 0.6f * t, 0.25f + 0.5f * t, 0.3f, 1.0f };
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, col);
+        hr = IDXGISwapChain_Present(sc, 1, 0);
+        if (FAILED(hr)) { printf("Present failed %#lx\n", hr); break; }
+        frames++;
+    }
+    QueryPerformanceCounter(&t1);
+    double s = (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart;
+    printf("presented %d frames in %.2fs (%.1f fps)\n", frames, s, frames / s);
+    printf("%s\n", frames == want ? "D3D11 OK" : "D3D11 FAIL");
+    ID3D11RenderTargetView_Release(rtv); ID3D11Texture2D_Release(bb); IDXGISwapChain_Release(sc); ID3D11DeviceContext_Release(ctx); ID3D11Device_Release(dev);
+    return frames == want ? 0 : 1;
+}

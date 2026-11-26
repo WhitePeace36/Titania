@@ -1,0 +1,88 @@
+# Halcyon - Wayland-native Windows compatibility runtime (x86-64 Linux)
+CC      ?= gcc
+BUILD   := build
+WLPROTO := $(shell pkg-config --variable=pkgdatadir wayland-protocols)
+WLSCAN  := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/null || echo wayland-scanner)
+
+CFLAGS  ?= -O2 -g
+CFLAGS  += -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
+           -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE -mcx16 -fasynchronous-unwind-tables \
+           $(shell pkg-config --cflags wayland-client xkbcommon)
+LDLIBS  += -lpthread -lm -ldl $(shell pkg-config --libs wayland-client xkbcommon)
+
+# Wayland protocols used by the windowing layer (all standard or staging; see docs/ARCHITECTURE.md)
+PROTOCOLS := \
+  stable/xdg-shell/xdg-shell.xml \
+  stable/viewporter/viewporter.xml \
+  stable/presentation-time/presentation-time.xml \
+  unstable/xdg-decoration/xdg-decoration-unstable-v1.xml \
+  unstable/relative-pointer/relative-pointer-unstable-v1.xml \
+  unstable/pointer-constraints/pointer-constraints-unstable-v1.xml \
+  unstable/idle-inhibit/idle-inhibit-unstable-v1.xml \
+  unstable/xdg-output/xdg-output-unstable-v1.xml \
+  staging/fractional-scale/fractional-scale-v1.xml \
+  staging/cursor-shape/cursor-shape-v1.xml \
+  staging/tearing-control/tearing-control-v1.xml \
+  staging/xdg-activation/xdg-activation-v1.xml \
+  unstable/tablet/tablet-unstable-v2.xml \
+  kde-output-order-v1.xml
+
+PROTO_NAMES := $(basename $(notdir $(PROTOCOLS)))
+PROTO_H     := $(PROTO_NAMES:%=$(BUILD)/proto/%-client-protocol.h)
+PROTO_C     := $(PROTO_NAMES:%=$(BUILD)/proto/%-protocol.c)
+
+SRCS := $(wildcard src/*.c)
+OBJS := $(SRCS:src/%.c=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
+
+all: $(BUILD)/halcyon
+
+$(BUILD)/halcyon: $(OBJS)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/%.o: src/%.c include/hc.h include/hc_user.h $(PROTO_H) | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/seh_asm.o: src/seh_asm.S | $(BUILD)
+	$(CC) -c -o $@ $<
+
+# Vulkan bridge thunks are generated from the vendored Vulkan headers (third_party/vulkan)
+VK_CORE := third_party/vulkan/vulkan/vulkan_core.h
+$(BUILD)/vk_thunks.c: gen/gen_vulkan.py $(VK_CORE) | $(BUILD)
+	python3 gen/gen_vulkan.py $(VK_CORE) $@
+$(BUILD)/vulkan.o: $(BUILD)/vk_thunks.c
+
+# protocol XML comes from wayland-protocols, or third_party/protocols for the optional KDE one
+proto_xml = $(firstword $(wildcard $(WLPROTO)/*/*/$(1).xml third_party/protocols/$(1).xml))
+$(BUILD)/proto/%-client-protocol.h: | $(BUILD)/proto
+	$(WLSCAN) client-header $(call proto_xml,$*) $@
+$(BUILD)/proto/%-protocol.c: | $(BUILD)/proto
+	$(WLSCAN) private-code $(call proto_xml,$*) $@
+$(BUILD)/proto/%-protocol.o: $(BUILD)/proto/%-protocol.c
+	$(CC) -O2 -c -o $@ $<
+
+$(BUILD) $(BUILD)/proto:
+	mkdir -p $@
+
+# ---- tests (PE programs built with mingw-w64; seh.exe needs clang for __try/__except) ----
+MINGW   ?= x86_64-w64-mingw32-gcc
+MINGWXX ?= x86_64-w64-mingw32-g++
+CLANG   ?= clang
+TESTS   := hello threads files cxx window vkinfo vkclear d3d11clear bench
+TEST_LIBS := -lsynchronization -luser32 -lgdi32 -ld3d11 -ldxgi -luuid
+test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(BUILD)/tests/seh.exe
+$(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
+	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/cxx.exe: tests/cxx.cpp | $(BUILD)/tests
+	$(MINGWXX) -O2 -static -o $@ $<
+$(BUILD)/tests/seh.exe: tests/seh.c | $(BUILD)/tests
+	@if command -v $(CLANG) >/dev/null; then \
+	  $(CLANG) --target=x86_64-w64-mingw32 --sysroot=/usr/x86_64-w64-mingw32 -fms-extensions -O1 -c -o $(BUILD)/tests/seh.o $< && \
+	  $(MINGW) -o $@ $(BUILD)/tests/seh.o; else echo "clang not found: skipping seh.exe"; fi
+$(BUILD)/tests:
+	mkdir -p $@
+check: all test-bins
+	./tests/run_tests.sh
+
+clean:
+	rm -rf $(BUILD)
+.PHONY: all clean check test-bins
