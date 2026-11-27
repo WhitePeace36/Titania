@@ -37,6 +37,10 @@ static void object_destroy(tt_object *o)
 {
     extern void tt_file_object_destroy(tt_object *o);
     if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_FIND || o->type == TT_OBJ_MAPPING) tt_file_object_destroy(o);
+    if (o->type == TT_OBJ_CUSTOM && o->u.custom.destroy) o->u.custom.destroy(o->u.custom.data);
+    if (o->type == TT_OBJ_PROCESS) tt_process_object_destroy(o);
+    if (o->type == TT_OBJ_IOCP) tt_iocp_destroy(o);
+    if (o->port) tt_object_release(o->port);
     free(o->waiters.v);
     free(o->name);
     free(o);

@@ -1,0 +1,240 @@
+/* advapi32 security + crypto: token information, SIDs, privileges, CryptoAPI and CNG against
+ * published test vectors, crypt32 stores/chains on the host CA bundle, base64, DPAPI. */
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <sddl.h>
+#include <aclapi.h>
+#include <ntsecapi.h>
+#include <wchar.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <dpapi.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+static int hexeq(const BYTE *b, DWORD n, const char *hex) { char buf[256] = { 0 }; for (DWORD i = 0; i < n && i < 120; i++) sprintf(buf + 2 * i, "%02x", b[i]); if (strcmp(buf, hex)) { printf("  got %s\n  want %s\n", buf, hex); return 0; } return 1; }
+
+int main(void)
+{
+    /* ---- token ---- */
+    HANDLE tok; DWORD len;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok));
+    BYTE buf[4096];
+    CHECK(GetTokenInformation(tok, TokenUser, buf, sizeof buf, &len));
+    PSID user = ((TOKEN_USER *)buf)->User.Sid;
+    CHECK(IsValidSid(user) && *GetSidSubAuthorityCount(user) == 5 && *GetSidSubAuthority(user, 0) == 21 && *GetSidSubAuthority(user, 4) == 1000);
+    LPWSTR ss = NULL; PSID back = NULL;
+    CHECK(ConvertSidToStringSidW(user, &ss) && !wcsncmp(ss, L"S-1-5-21-", 9));
+    CHECK(ConvertStringSidToSidW(ss, &back) && EqualSid(back, user));
+    LocalFree(ss); LocalFree(back);
+    CHECK(!GetTokenInformation(tok, TokenUser, buf, 8, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 8);
+    CHECK(GetTokenInformation(tok, TokenGroups, buf, sizeof buf, &len) && ((TOKEN_GROUPS *)buf)->GroupCount >= 5);
+    TOKEN_ELEVATION el; CHECK(GetTokenInformation(tok, TokenElevation, &el, sizeof el, &len) && el.TokenIsElevated == 0);
+    CHECK(GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof buf, &len));
+    PSID il = ((TOKEN_MANDATORY_LABEL *)buf)->Label.Sid;
+    CHECK(*GetSidSubAuthority(il, 0) == SECURITY_MANDATORY_MEDIUM_RID);
+    SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY; PSID everyone; BOOL member = FALSE;
+    CHECK(AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone));
+    CHECK(CheckTokenMembership(NULL, everyone, &member) && member);
+    CHECK(IsWellKnownSid(everyone, WinWorldSid));
+    FreeSid(everyone);
+    BYTE adm[SECURITY_MAX_SID_SIZE]; DWORD admlen = sizeof adm;
+    CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, adm, &admlen) && CheckTokenMembership(NULL, adm, &member) && !member);
+    WCHAR name[64], dom[64]; DWORD nl = 64, dl = 64; SID_NAME_USE use;
+    CHECK(LookupAccountSidW(NULL, adm, name, &nl, dom, &dl, &use) && !wcscmp(name, L"Administrators") && !wcscmp(dom, L"BUILTIN"));
+    /* privileges: a standard user can toggle SeShutdownPrivilege but does not hold SeDebugPrivilege */
+    TOKEN_PRIVILEGES tp = { 1 };
+    CHECK(LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &tp.Privileges[0].Luid) && tp.Privileges[0].Luid.LowPart == 19);
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    CHECK(AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS);
+    CHECK(LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &tp.Privileges[0].Luid));
+    CHECK(AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_NOT_ALL_ASSIGNED);
+    CloseHandle(tok);
+    HANDLE tt = NULL; CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tt) && GetLastError() == ERROR_NO_TOKEN);
+
+    /* ---- CryptoAPI hashes and HMAC ---- */
+    HCRYPTPROV prov; HCRYPTHASH h; BYTE out[64]; DWORD ol;
+    CHECK(CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT));
+    struct { ALG_ID id; const char *hex; } v[] = { { CALG_MD5, "900150983cd24fb0d6963f7d28e17f72" }, { CALG_SHA1, "a9993e364706816aba3e25717850c26c9cd0d89d" },
+                                                  { CALG_SHA_256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" } };
+    for (int i = 0; i < 3; i++) {
+        ol = sizeof out;
+        CHECK(CryptCreateHash(prov, v[i].id, 0, 0, &h) && CryptHashData(h, (const BYTE *)"abc", 3, 0) && CryptGetHashParam(h, HP_HASHVAL, out, &ol, 0) && hexeq(out, ol, v[i].hex));
+        CryptDestroyHash(h);
+    }
+    struct { BLOBHEADER hdr; DWORD len; BYTE key[4]; } kb = { { PLAINTEXTKEYBLOB, CUR_BLOB_VERSION, 0, CALG_RC2 }, 4, { 'J', 'e', 'f', 'e' } };
+    HCRYPTKEY key; HMAC_INFO hi = { CALG_SHA_256 };
+    CHECK(CryptImportKey(prov, (BYTE *)&kb, sizeof kb, 0, CRYPT_IPSEC_HMAC_KEY, &key));
+    ol = sizeof out;
+    CHECK(CryptCreateHash(prov, CALG_HMAC, key, 0, &h) && CryptSetHashParam(h, HP_HMAC_INFO, (BYTE *)&hi, 0) &&
+          CryptHashData(h, (const BYTE *)"what do ya want for nothing?", 28, 0) && CryptGetHashParam(h, HP_HASHVAL, out, &ol, 0) &&
+          hexeq(out, ol, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+    CryptDestroyHash(h); CryptDestroyKey(key);
+    CHECK(CryptGenRandom(prov, 16, out));
+    CryptReleaseContext(prov, 0);
+
+    /* ---- CNG ---- */
+    BCRYPT_ALG_HANDLE alg; BCRYPT_HASH_HANDLE bh; DWORD dlen, res;
+    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0);
+    CHECK(BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, (PUCHAR)&dlen, 4, &res, 0) == 0 && dlen == 32);
+    CHECK(BCryptCreateHash(alg, &bh, NULL, 0, NULL, 0, 0) == 0 && BCryptHashData(bh, (PUCHAR)"abc", 3, 0) == 0 &&
+          BCryptFinishHash(bh, out, 32, 0) == 0 && hexeq(out, 32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    BCryptDestroyHash(bh); BCryptCloseAlgorithmProvider(alg, 0);
+    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0);
+    CHECK(BCryptHash(alg, (PUCHAR)"Jefe", 4, (PUCHAR)"what do ya want for nothing?", 28, out, 32) == 0 &&
+          hexeq(out, 32, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+    BCryptCloseAlgorithmProvider(alg, 0);
+    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0);
+    CHECK(BCryptDeriveKeyPBKDF2(alg, (PUCHAR)"password", 8, (PUCHAR)"salt", 4, 1, out, 20, 0) == 0 && hexeq(out, 20, "0c60c80f961f0e71f3a9b524af6012062fe037a6"));
+    BCryptCloseAlgorithmProvider(alg, 0);
+    /* AES: FIPS-197 vector in ECB, then a GCM round trip with tamper detection */
+    BCRYPT_KEY_HANDLE k;
+    BYTE aeskey[16], pt[16], ct[48], back2[48];
+    for (int i = 0; i < 16; i++) { aeskey[i] = (BYTE)i; pt[i] = (BYTE)(i * 0x11); }
+    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, NULL, 0) == 0);
+    CHECK(BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) == 0);
+    CHECK(BCryptGenerateSymmetricKey(alg, &k, NULL, 0, aeskey, 16, 0) == 0);
+    CHECK(BCryptEncrypt(k, pt, 16, NULL, NULL, 0, ct, 16, &res, 0) == 0 && res == 16 && hexeq(ct, 16, "69c4e0d86a7b0430d8cdb78070b4c55a"));
+    BCryptDestroyKey(k);
+    CHECK(BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_GCM, sizeof BCRYPT_CHAIN_MODE_GCM, 0) == 0);
+    CHECK(BCryptGenerateSymmetricKey(alg, &k, NULL, 0, aeskey, 16, 0) == 0);
+    BYTE nonce[12] = { 1, 2, 3 }, tag[16];
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO ai; BCRYPT_INIT_AUTH_MODE_INFO(ai);
+    ai.pbNonce = nonce; ai.cbNonce = 12; ai.pbTag = tag; ai.cbTag = 16; ai.pbAuthData = (PUCHAR)"hdr"; ai.cbAuthData = 3;
+    CHECK(BCryptEncrypt(k, (PUCHAR)"secret message!!", 16, &ai, NULL, 0, ct, sizeof ct, &res, 0) == 0 && res == 16);
+    CHECK(BCryptDecrypt(k, ct, 16, &ai, NULL, 0, back2, sizeof back2, &res, 0) == 0 && res == 16 && !memcmp(back2, "secret message!!", 16));
+    ct[0] ^= 1;
+    CHECK(BCryptDecrypt(k, ct, 16, &ai, NULL, 0, back2, sizeof back2, &res, 0) == (NTSTATUS)0xC000A002);   /* STATUS_AUTH_TAG_MISMATCH */
+    BCryptDestroyKey(k); BCryptCloseAlgorithmProvider(alg, 0);
+
+    /* ---- crypt32: system ROOT store, properties, names, chains ---- */
+    HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
+    CHECK(root != NULL);
+    int count = 0, chain_ok = 0; PCCERT_CONTEXT c = NULL, first = NULL;
+    while ((c = CertEnumCertificatesInStore(root, c))) { if (!first) first = CertDuplicateCertificateContext(c); count++; }
+    printf("ROOT store: %d certificates\n", count);
+    CHECK(count > 0 && first);
+    if (first) {
+        BYTE sha1[20]; DWORD sl = sizeof sha1;
+        CHECK(CertGetCertificateContextProperty(first, CERT_SHA1_HASH_PROP_ID, sha1, &sl) && sl == 20);
+        CRYPT_HASH_BLOB hb = { 20, sha1 };
+        PCCERT_CONTEXT f = CertFindCertificateInStore(root, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &hb, NULL);
+        CHECK(f && f->cbCertEncoded == first->cbCertEncoded); CertFreeCertificateContext(f);
+        WCHAR cn[256]; CHECK(CertGetNameStringW(first, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, cn, 256) > 1);
+        CHECK(first->pCertInfo->dwVersion == CERT_V3 && first->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId && first->pCertInfo->cExtension > 0);
+        CHECK(CertVerifyTimeValidity(NULL, first->pCertInfo) == 0);
+        CERT_CHAIN_PARA cp = { sizeof cp }; PCCERT_CHAIN_CONTEXT chain = NULL;
+        CHECK(CertGetCertificateChain(NULL, first, NULL, NULL, &cp, 0, NULL, &chain) && chain);
+        if (chain) {
+            CERT_CHAIN_POLICY_PARA pp = { sizeof pp }; CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
+            chain_ok = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_BASE, chain, &pp, &ps) && ps.dwError == 0;
+            CertFreeCertificateChain(chain);
+        }
+        CHECK(chain_ok);
+        /* a memory store and base64 of the DER */
+        HCERTSTORE mem = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+        CHECK(CertAddEncodedCertificateToStore(mem, X509_ASN_ENCODING, first->pbCertEncoded, first->cbCertEncoded, CERT_STORE_ADD_NEW, NULL));
+        CHECK(!CertAddEncodedCertificateToStore(mem, X509_ASN_ENCODING, first->pbCertEncoded, first->cbCertEncoded, CERT_STORE_ADD_NEW, NULL));
+        DWORD b64len = 0; CHECK(CryptBinaryToStringA(first->pbCertEncoded, first->cbCertEncoded, CRYPT_STRING_BASE64HEADER, NULL, &b64len));
+        char *pem = malloc(b64len); BYTE *der = malloc(first->cbCertEncoded); DWORD derlen = first->cbCertEncoded;
+        CHECK(CryptBinaryToStringA(first->pbCertEncoded, first->cbCertEncoded, CRYPT_STRING_BASE64HEADER, pem, &b64len) && !strncmp(pem, "-----BEGIN CERTIFICATE-----", 27));
+        CHECK(CryptStringToBinaryA(pem, 0, CRYPT_STRING_BASE64HEADER, der, &derlen, NULL, NULL) && derlen == first->cbCertEncoded && !memcmp(der, first->pbCertEncoded, derlen));
+        free(pem); free(der);
+        CertCloseStore(mem, 0);
+        CertFreeCertificateContext(first);
+    }
+    CertCloseStore(root, 0);
+    DWORD sl2 = 64; char s64[64];
+    CHECK(CryptBinaryToStringA((const BYTE *)"hello", 5, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, s64, &sl2) && !strcmp(s64, "aGVsbG8="));
+
+    /* ---- DPAPI ---- */
+    DATA_BLOB in = { 6, (BYTE *)"cookie" }, ent = { 4, (BYTE *)"salt" }, enc, dec; LPWSTR desc = NULL;
+    CHECK(CryptProtectData(&in, L"Titania test", &ent, NULL, NULL, 0, &enc));
+    CHECK(CryptUnprotectData(&enc, &desc, &ent, NULL, NULL, 0, &dec) && dec.cbData == 6 && !memcmp(dec.pbData, "cookie", 6) && !wcscmp(desc, L"Titania test"));
+    LocalFree(dec.pbData); LocalFree(desc);
+    DATA_BLOB wrong = { 4, (BYTE *)"SALT" };
+    CHECK(!CryptUnprotectData(&enc, NULL, &wrong, NULL, NULL, 0, &dec));
+    LocalFree(enc.pbData);
+
+    /* ---- aclapi: explicit access entries, merged ACLs, built descriptors, AccessCheck ---- */
+    {
+        HANDLE tok; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &tok));
+        BYTE ub[256]; DWORD ul; CHECK(GetTokenInformation(tok, TokenUser, ub, sizeof ub, &ul));
+        PSID me = ((TOKEN_USER *)ub)->User.Sid;
+        BYTE eb[SECURITY_MAX_SID_SIZE]; DWORD el = sizeof eb; CHECK(CreateWellKnownSid(WinWorldSid, NULL, eb, &el));
+        PSID everyone = (PSID)eb;
+
+        EXPLICIT_ACCESS_W ea[2];
+        BuildExplicitAccessWithNameW(&ea[0], (LPWSTR)L"CURRENT_USER", GENERIC_ALL, SET_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
+        CHECK(ea[0].Trustee.TrusteeForm == TRUSTEE_IS_NAME && ea[0].grfInheritance == 3);
+        ea[1] = ea[0]; ea[1].grfAccessMode = DENY_ACCESS; ea[1].grfAccessPermissions = FILE_WRITE_DATA;
+        BuildTrusteeWithSidW(&ea[1].Trustee, everyone);
+        PACL acl = NULL;
+        CHECK(SetEntriesInAclW(2, ea, NULL, &acl) == ERROR_SUCCESS && acl && acl->AceCount == 2);
+        ACE_HEADER *h0 = NULL, *h1 = NULL;
+        CHECK(GetAce(acl, 0, (void **)&h0) && h0->AceType == ACCESS_DENIED_ACE_TYPE);        /* denies come first */
+        CHECK(GetAce(acl, 1, (void **)&h1) && h1->AceType == ACCESS_ALLOWED_ACE_TYPE && h1->AceFlags == 3 &&
+              EqualSid((PSID)&((ACCESS_ALLOWED_ACE *)h1)->SidStart, me));
+        /* SET for the user replaces its existing grant; REVOKE for Everyone drops the deny */
+        EXPLICIT_ACCESS_W upd[2];
+        BuildExplicitAccessWithNameW(&upd[0], (LPWSTR)L"CURRENT_USER", FILE_GENERIC_READ, SET_ACCESS, NO_INHERITANCE);
+        upd[1] = upd[0]; upd[1].grfAccessMode = REVOKE_ACCESS; BuildTrusteeWithSidW(&upd[1].Trustee, everyone);
+        PACL acl2 = NULL;
+        CHECK(SetEntriesInAclW(2, upd, acl, &acl2) == ERROR_SUCCESS && acl2 && acl2->AceCount == 1);
+        CHECK(GetAce(acl2, 0, (void **)&h0) && ((ACCESS_ALLOWED_ACE *)h0)->Mask == FILE_GENERIC_READ);
+        BuildExplicitAccessWithNameW(&upd[0], (LPWSTR)L"NoSuchAccount\\nobody", GENERIC_READ, GRANT_ACCESS, 0);
+        PACL bad = NULL;
+        CHECK(SetEntriesInAclW(1, upd, NULL, &bad) == ERROR_NONE_MAPPED && !bad);
+
+        /* a self-relative descriptor: DACL and owner read back through the getters */
+        TRUSTEE_W owner; BuildTrusteeWithSidW(&owner, me);
+        PSECURITY_DESCRIPTOR sd = NULL; ULONG sdlen = 0;
+        CHECK(BuildSecurityDescriptorW(&owner, NULL, 2, ea, 0, NULL, NULL, &sdlen, &sd) == ERROR_SUCCESS && sd && sdlen > 20);
+        SECURITY_DESCRIPTOR_CONTROL ctl; DWORD rev;
+        CHECK(GetSecurityDescriptorControl(sd, &ctl, &rev) && (ctl & SE_SELF_RELATIVE) && (ctl & SE_DACL_PRESENT) && rev == 1);
+        CHECK(GetSecurityDescriptorLength(sd) == sdlen);
+        BOOL present, defaulted; PACL d = NULL; PSID o = NULL;
+        CHECK(GetSecurityDescriptorDacl(sd, &present, &d, &defaulted) && present && d && d->AceCount == 2);
+        CHECK(GetSecurityDescriptorOwner(sd, &o, &defaulted) && o && EqualSid(o, me));
+
+        /* AccessCheck: the user is granted GENERIC_ALL, Everyone (which includes the user) denied FILE_WRITE_DATA */
+        HANDLE imp; CHECK(DuplicateToken(tok, SecurityImpersonation, &imp));
+        GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+        PRIVILEGE_SET ps; DWORD pslen = sizeof ps, granted = 0; BOOL ok = FALSE;
+        CHECK(AccessCheck(sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &ok) && ok && granted == FILE_READ_DATA);
+        CHECK(AccessCheck(sd, imp, FILE_WRITE_DATA, &map, &ps, &pslen, &granted, &ok) && !ok && granted == 0);
+        CHECK(AccessCheck(sd, imp, MAXIMUM_ALLOWED, &map, &ps, &pslen, &granted, &ok) && ok && !(granted & FILE_WRITE_DATA) && (granted & FILE_READ_DATA));
+        DWORD mask = GENERIC_READ; MapGenericMask(&mask, &map);
+        CHECK(mask == FILE_GENERIC_READ);
+        CloseHandle(imp);
+        LocalFree(sd); LocalFree(acl); LocalFree(acl2);
+
+        HANDLE rt = NULL;
+        CHECK(CreateRestrictedToken(tok, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &rt) && rt);
+        CloseHandle(rt); CloseHandle(tok);
+
+        /* no services are installed */
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+        CHECK(scm != NULL);
+        CHECK(OpenServiceW(scm, L"wuauserv", SERVICE_QUERY_STATUS) == NULL && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+        CHECK(CloseServiceHandle(scm));
+        CHECK(LsaNtStatusToWinError((NTSTATUS)0xC0000022) == ERROR_ACCESS_DENIED);
+
+        /* window stations and desktops, as sandboxes create them */
+        HWINSTA ws = GetProcessWindowStation(); WCHAR nm[64]; DWORD need = 0;
+        CHECK(ws && GetUserObjectInformationW(ws, UOI_NAME, nm, sizeof nm, &need) && !wcscmp(nm, L"WinSta0") && need == 16);
+        CHECK(GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_TYPE, nm, sizeof nm, &need) && !wcscmp(nm, L"Desktop"));
+        CHECK(!GetUserObjectInformationW(ws, UOI_NAME, nm, 4, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 16);
+        HWINSTA alt = CreateWindowStationW(L"Service-0x0-1234$", 0, WINSTA_ALL_ACCESS, NULL);
+        CHECK(alt && alt != ws && OpenWindowStationW(L"service-0x0-1234$", FALSE, WINSTA_ALL_ACCESS) == alt);
+        CHECK(SetProcessWindowStation(alt) && GetProcessWindowStation() == alt);
+        HDESK dk = CreateDesktopW(L"sbox_alternate_desktop", NULL, NULL, 0, GENERIC_ALL, NULL);
+        CHECK(dk && GetUserObjectInformationW(dk, UOI_NAME, nm, sizeof nm, &need) && !wcscmp(nm, L"sbox_alternate_desktop"));
+        CHECK(SetProcessWindowStation(ws) && CloseDesktop(dk) && CloseWindowStation(alt));
+        CHECK(OpenDesktopW(L"NoSuchDesktop", 0, FALSE, GENERIC_ALL) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+    }
+
+    if (!fails) printf("SECURITY OK\n");
+    return fails;
+}

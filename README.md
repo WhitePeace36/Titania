@@ -7,7 +7,8 @@ running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayla
 > Status: **early but broadening**. The core runtime, the Wayland window manager, the
 > Vulkan bridge, DXVK's Direct3D 11 path, the registry, Winsock, WASAPI audio and XInput
 > gamepads work and are covered by tests. It is not a drop-in Wine replacement yet: MSVC
-> runtime builtins, overlapped I/O, CreateProcess and 32-bit apps are still missing. See
+> runtime builtins, overlapped sockets, cross-process kernel objects and 32-bit apps are
+> still missing. See
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §17.
 
 Written in a C++20 subset (no exceptions/RTTI across the Windows ABI). Why C++ and not C is
@@ -36,8 +37,14 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`, option and error translation | ✅ (overlapped I/O: roadmap) |
 | Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume) on PipeWire/PulseAudio | ✅ (capture, XAudio2 builtin: roadmap) |
 | Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx` | ✅ (WGI/DirectInput: roadmap) |
-| COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes | ✅ |
-| MSVC runtime builtins, overlapped I/O, CreateProcess, OpenGL, 32-bit apps | ❌ roadmap |
+| COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes; OLE Automation (BSTR, VARIANT, SAFEARRAY) | ✅ |
+| MSXML 3/6 (`IXMLDOMDocument3`, XPath `selectNodes`) on libxml2 | ✅ |
+| Processes: `CreateProcess` (exact command line, environment block, std handles, `CREATE_SUSPENDED`, 32-bit exit codes), job objects | ✅ (handle inheritance beyond stdio: roadmap) |
+| I/O completion ports, overlapped file/pipe I/O with cancel, named pipes (also across processes) | ✅ (overlapped sockets: roadmap) |
+| ntdll system calls (`Nt*` file, directory, registry, process, thread, memory classes); `SuspendThread`, `Get/SetThreadContext` | ✅ |
+| Security: tokens, SIDs, ACLs/aclapi, `AccessCheck`; CNG, CryptoAPI, crypt32 (system CA store), DPAPI | ✅ |
+| shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, window stations/desktops | ✅ |
+| MSVC runtime builtins, overlapped sockets, cross-process kernel objects, OpenGL, 32-bit apps | ❌ roadmap |
 
 ## Build
 

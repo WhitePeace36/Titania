@@ -2,6 +2,9 @@
  * kernel32 / ntdll: memory, heap, time, system information, NLS, strings, console, misc.
  */
 #include "titania.h"
+#include <sys/ioctl.h>
+#include <fcntl.h>
+#include <termios.h>
 #include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
@@ -20,9 +23,92 @@
 static WINAPI DWORD tt_GetLastError(void) { return tt_get_last_error(); }
 static WINAPI void tt_SetLastError(DWORD e) { tt_set_last_error(e); }
 static WINAPI void tt_RestoreLastError(DWORD e) { tt_set_last_error(e); }
-static WINAPI UINT tt_SetErrorMode(UINT m) { static UINT mode; UINT o = mode; mode = m; return o; }
-static WINAPI UINT tt_GetErrorMode(void) { return 0; }
-static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s) { return s == 0 ? 0 : 317; }
+/* error modes only control which dialogs Windows shows; Titania shows none, but the values round-trip */
+static UINT process_error_mode;
+static thread_local DWORD thread_error_mode;
+static WINAPI UINT tt_SetErrorMode(UINT m) { UINT o = process_error_mode; process_error_mode = m; return o; }
+static WINAPI UINT tt_GetErrorMode(void) { return process_error_mode; }
+static WINAPI DWORD tt_GetThreadErrorMode(void) { return thread_error_mode; }
+static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
+{
+    if (m & ~0x8003u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* FAILCRITICALERRORS | NOGPFAULTERRORBOX | NOOPENFILEERRORBOX */
+    if (old) *old = thread_error_mode;
+    thread_error_mode = m;
+    return TRUE;
+}
+/* NTSTATUS -> Win32 error for the statuses Titania and applications produce; Windows answers
+ * ERROR_MR_MID_NOT_FOUND (317) for unmapped codes. FACILITY_NTWIN32 statuses carry the error itself. */
+static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
+{
+    static const struct { DWORD st; WORD err; } map[] = {
+        { 0x00000103, 997 },  /* PENDING -> IO_PENDING */
+        { 0x80000002, 998 },  /* DATATYPE_MISALIGNMENT -> NOACCESS */
+        { 0x80000005, 234 },  /* BUFFER_OVERFLOW -> MORE_DATA */
+        { 0x80000006, 18 },   /* NO_MORE_FILES */
+        { 0x80000011, 170 },  /* DEVICE_BUSY -> BUSY */
+        { 0x8000001A, 259 },  /* NO_MORE_ENTRIES -> NO_MORE_ITEMS */
+        { 0xC0000001, 31 },   /* UNSUCCESSFUL -> GEN_FAILURE */
+        { 0xC0000002, 1 },    /* NOT_IMPLEMENTED -> INVALID_FUNCTION */
+        { 0xC0000003, 87 },   /* INVALID_INFO_CLASS -> INVALID_PARAMETER */
+        { 0xC0000004, 24 },   /* INFO_LENGTH_MISMATCH -> BAD_LENGTH */
+        { 0xC0000005, 998 },  /* ACCESS_VIOLATION -> NOACCESS */
+        { 0xC0000008, 6 },    /* INVALID_HANDLE */
+        { 0xC000000D, 87 },   /* INVALID_PARAMETER */
+        { 0xC000000E, 2 },    /* NO_SUCH_DEVICE -> FILE_NOT_FOUND */
+        { 0xC000000F, 2 },    /* NO_SUCH_FILE -> FILE_NOT_FOUND */
+        { 0xC0000010, 1 },    /* INVALID_DEVICE_REQUEST -> INVALID_FUNCTION */
+        { 0xC0000011, 38 },   /* END_OF_FILE -> HANDLE_EOF */
+        { 0xC0000017, 8 },    /* NO_MEMORY -> NOT_ENOUGH_MEMORY */
+        { 0xC0000022, 5 },    /* ACCESS_DENIED */
+        { 0xC0000023, 122 },  /* BUFFER_TOO_SMALL -> INSUFFICIENT_BUFFER */
+        { 0xC0000024, 6 },    /* OBJECT_TYPE_MISMATCH -> INVALID_HANDLE */
+        { 0xC0000033, 123 },  /* OBJECT_NAME_INVALID -> INVALID_NAME */
+        { 0xC0000034, 2 },    /* OBJECT_NAME_NOT_FOUND -> FILE_NOT_FOUND */
+        { 0xC0000035, 183 },  /* OBJECT_NAME_COLLISION -> ALREADY_EXISTS */
+        { 0xC0000039, 161 },  /* OBJECT_PATH_INVALID -> BAD_PATHNAME */
+        { 0xC000003A, 3 },    /* OBJECT_PATH_NOT_FOUND -> PATH_NOT_FOUND */
+        { 0xC000003B, 161 },  /* OBJECT_PATH_SYNTAX_BAD -> BAD_PATHNAME */
+        { 0xC0000043, 32 },   /* SHARING_VIOLATION */
+        { 0xC0000044, 1816 }, /* QUOTA_EXCEEDED -> NOT_ENOUGH_QUOTA */
+        { 0xC0000046, 288 },  /* MUTANT_NOT_OWNED -> NOT_OWNER */
+        { 0xC0000047, 298 },  /* SEMAPHORE_LIMIT_EXCEEDED -> TOO_MANY_POSTS */
+        { 0xC0000054, 33 },   /* FILE_LOCK_CONFLICT -> LOCK_VIOLATION */
+        { 0xC0000055, 33 },   /* LOCK_NOT_GRANTED -> LOCK_VIOLATION */
+        { 0xC0000056, 5 },    /* DELETE_PENDING -> ACCESS_DENIED */
+        { 0xC000005F, 1312 }, /* NO_SUCH_LOGON_SESSION */
+        { 0xC0000061, 1314 }, /* PRIVILEGE_NOT_HELD */
+        { 0xC000006D, 1326 }, /* LOGON_FAILURE */
+        { 0xC0000073, 1332 }, /* NONE_MAPPED */
+        { 0xC000007F, 112 },  /* DISK_FULL */
+        { 0xC000009A, 1450 }, /* INSUFFICIENT_RESOURCES -> NO_SYSTEM_RESOURCES */
+        { 0xC00000AE, 231 },  /* PIPE_BUSY */
+        { 0xC00000B0, 233 },  /* PIPE_DISCONNECTED */
+        { 0xC00000B1, 232 },  /* PIPE_CLOSING -> NO_DATA */
+        { 0xC00000B5, 121 },  /* IO_TIMEOUT -> SEM_TIMEOUT */
+        { 0xC00000BA, 5 },    /* FILE_IS_A_DIRECTORY -> ACCESS_DENIED */
+        { 0xC00000BB, 50 },   /* NOT_SUPPORTED */
+        { 0xC00000CC, 67 },   /* BAD_NETWORK_NAME */
+        { 0xC00000FD, 1001 }, /* STACK_OVERFLOW */
+        { 0xC0000101, 145 },  /* DIRECTORY_NOT_EMPTY -> DIR_NOT_EMPTY */
+        { 0xC0000103, 267 },  /* NOT_A_DIRECTORY -> DIRECTORY */
+        { 0xC0000120, 995 },  /* CANCELLED -> OPERATION_ABORTED */
+        { 0xC0000135, 126 },  /* DLL_NOT_FOUND -> MOD_NOT_FOUND */
+        { 0xC0000139, 127 },  /* ENTRYPOINT_NOT_FOUND -> PROC_NOT_FOUND */
+        { 0xC000014B, 109 },  /* PIPE_BROKEN -> BROKEN_PIPE */
+        { 0xC0000184, 31 },   /* INVALID_DEVICE_STATE -> GEN_FAILURE */
+        { 0xC0000194, 1131 }, /* POSSIBLE_DEADLOCK */
+        { 0xC0000225, 1168 }, /* NOT_FOUND */
+        { 0xC0000236, 1225 }, /* CONNECTION_REFUSED */
+        { 0xC000023A, 1229 }, /* CONNECTION_INVALID */
+        { 0xC0000241, 1236 }, /* CONNECTION_ABORTED */
+    };
+    DWORD u = (DWORD)s;
+    if (!u) return 0;
+    if ((u & 0xFFFF0000) == 0xC0070000 || (u & 0xFFFF0000) == 0x80070000) return u & 0xFFFF;   /* FACILITY_NTWIN32 / HRESULT_FROM_WIN32 */
+    size_t lo = 0, hi = sizeof map / sizeof *map;
+    while (lo < hi) { size_t m = (lo + hi) / 2; if (map[m].st == u) return map[m].err; if (map[m].st < u) lo = m + 1; else hi = m; }
+    return 317;   /* ERROR_MR_MID_NOT_FOUND */
+}
 
 /* ------------------------------------------------------------------ virtual memory */
 
@@ -264,41 +350,74 @@ static WINAPI void tt_FlushProcessWriteBuffers(void) { __atomic_thread_fence(__A
 static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
 
 /* ------------------------------------------------------------------ heap */
-/* Heap blocks carry a 16-byte header with the requested size so HeapSize is exact. The
- * allocator underneath is glibc malloc (per-thread arenas); a game-tuned allocator
- * (mimalloc-style) is a drop-in replacement point. */
+/* One allocator for the whole process, as on Windows, where the CRT heap, the process heap,
+ * LocalAlloc/GlobalAlloc and CoTaskMemAlloc all end up in the same heap and programs mix them
+ * (free() on HeapAlloc memory, HeapFree on malloc memory; Notepad++ and Unity do).
+ * Blocks carry a 16-byte header: the requested size (exact HeapSize/_msize) and a magic tied
+ * to the block address, so a pointer Titania got from glibc directly is still freed correctly.
+ * glibc malloc (per-thread arenas) is underneath; a game-tuned allocator can replace it here. */
 #define HEAP_ZERO_MEMORY 0x8
 #define HEAP_REALLOC_IN_PLACE_ONLY 0x10
 #define PROCESS_HEAP ((HANDLE)0x10000)
+static inline size_t heap_magic(const void *user) { return (size_t)0x48434C4E5449544Eull ^ (size_t)(uintptr_t)user; }
 
 static inline void *heap_alloc(size_t n, bool zero)
 {
     size_t *p = (size_t *)(zero ? calloc(1, n + 16) : malloc(n + 16));
     if (!p) return NULL;
-    p[0] = n; p[1] = 0x48434C4E;   /* "HCLN" magic */
+    p[0] = n; p[1] = heap_magic(p + 2);
     return p + 2;
 }
 static inline size_t *heap_hdr(void *p) { return (size_t *)p - 2; }
+static inline bool heap_owned(const void *p) { return ((const size_t *)p)[-1] == heap_magic(p); }
+void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
+void tt_heap_free(void *p)
+{
+    if (!p) return;
+    if (heap_owned(p)) { heap_hdr(p)[1] = 0; free(heap_hdr(p)); }   /* clearing the magic catches double frees */
+    else free(p);                                                   /* a plain glibc block */
+}
+size_t tt_heap_size(const void *p)
+{
+    if (!p) return 0;
+    return heap_owned(p) ? ((const size_t *)p)[-2] : malloc_usable_size((void *)p);
+}
+void *tt_heap_realloc(void *p, size_t n, bool zero_new)
+{
+    if (!p) return heap_alloc(n, zero_new);
+    if (!heap_owned(p)) {                                           /* migrate a glibc block into the heap */
+        size_t old = malloc_usable_size(p);
+        void *q = heap_alloc(n, zero_new);
+        if (q) { memcpy(q, p, old < n ? old : n); free(p); }
+        return q;
+    }
+    size_t old = heap_hdr(p)[0];
+    size_t *q = (size_t *)realloc(heap_hdr(p), n + 16);
+    if (!q) return NULL;
+    q[0] = n; q[1] = heap_magic(q + 2);
+    if (zero_new && n > old) memset((uint8_t *)(q + 2) + old, 0, n - old);
+    return q + 2;
+}
 
 static WINAPI HANDLE tt_GetProcessHeap(void) { return PROCESS_HEAP; }
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { (void)f; (void)i; (void)m; static uintptr_t next = 0x20000; return (HANDLE)(next += 0x10000); }
 static WINAPI BOOL tt_HeapDestroy(HANDLE h) { (void)h; return TRUE; }
 static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n) { (void)h; void *p = heap_alloc(n, flags & HEAP_ZERO_MEMORY); if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return p; }
-static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; if (p) free(heap_hdr(p)); return TRUE; }
-static WINAPI SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; return p ? heap_hdr((void *)p)[0] : (SIZE_T)-1; }
+static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; tt_heap_free(p); return TRUE; }
+static WINAPI SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; return p ? tt_heap_size(p) : (SIZE_T)-1; }
 static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {
     (void)h;
     if (!p) return tt_HeapAlloc(h, flags, n);
-    size_t old = heap_hdr(p)[0];
-    if (flags & HEAP_REALLOC_IN_PLACE_ONLY) { if (n <= old) { heap_hdr(p)[0] = n; return p; } return NULL; }
-    size_t *q = ((size_t*)realloc(heap_hdr(p), n + 16));
-    if (!q) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    q[0] = n;
-    if ((flags & HEAP_ZERO_MEMORY) && n > old) memset((uint8_t *)(q + 2) + old, 0, n - old);
-    return q + 2;
+    if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
+        if (heap_owned(p) && n <= heap_hdr(p)[0]) { heap_hdr(p)[0] = n; return p; }
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+    }
+    void *q = tt_heap_realloc(p, n, flags & HEAP_ZERO_MEMORY);
+    if (!q) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return q;
 }
-static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; return !p || heap_hdr((void *)p)[1] == 0x48434C4E; }
+static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; return !p || heap_owned(p); }
 static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l) { (void)h; (void)c; (void)i; (void)l; return TRUE; }
 static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f) { (void)h; (void)f; malloc_trim(0); return 1 << 20; }
 static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs) { if (n) hs[0] = PROCESS_HEAP; return 1; }
@@ -310,16 +429,16 @@ static WINAPI void *tt_RtlReAllocateHeap(HANDLE h, ULONG f, void *p, SIZE_T n) {
 static WINAPI SIZE_T tt_RtlSizeHeap(HANDLE h, ULONG f, const void *p) { return tt_HeapSize(h, f, p); }
 
 static WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n) { return heap_alloc(n, f & 0x40); }
-static WINAPI void *tt_LocalFree(void *p) { if (p) free(heap_hdr(p)); return NULL; }
+static WINAPI void *tt_LocalFree(void *p) { tt_heap_free(p); return NULL; }
 void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 static WINAPI void *tt_LocalReAlloc(void *p, SIZE_T n, UINT f) { return tt_HeapReAlloc(PROCESS_HEAP, (f & 0x40) ? HEAP_ZERO_MEMORY : 0, p, n); }
-static WINAPI SIZE_T tt_LocalSize(void *p) { return p ? heap_hdr(p)[0] : 0; }
+static WINAPI SIZE_T tt_LocalSize(void *p) { return tt_heap_size(p); }
 static WINAPI void *tt_LocalLock(void *p) { return p; }
 static WINAPI BOOL tt_LocalUnlock(void *p) { (void)p; return TRUE; }
 static WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n) { return heap_alloc(n, f & 0x40); }
-static WINAPI void *tt_GlobalFree(void *p) { if (p) free(heap_hdr(p)); return NULL; }
+static WINAPI void *tt_GlobalFree(void *p) { tt_heap_free(p); return NULL; }
 static WINAPI void *tt_GlobalReAlloc(void *p, SIZE_T n, UINT f) { return tt_LocalReAlloc(p, n, f); }
-static WINAPI SIZE_T tt_GlobalSize(void *p) { return p ? heap_hdr(p)[0] : 0; }
+static WINAPI SIZE_T tt_GlobalSize(void *p) { return tt_heap_size(p); }
 static WINAPI void *tt_GlobalLock(void *p) { return p; }
 static WINAPI BOOL tt_GlobalUnlock(void *p) { (void)p; return TRUE; }
 
@@ -742,18 +861,64 @@ static WINAPI BOOL tt_IsDebuggerPresent(void) { return FALSE; }
 static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p) { (void)h; *p = FALSE; return TRUE; }
 static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }
 static WINAPI BOOL tt_SetConsoleCtrlHandler(void *h, BOOL add) { (void)h; (void)add; return TRUE; }
-static WINAPI BOOL tt_GetConsoleMode(HANDLE h, DWORD *m) { (void)h; *m = 3; return TRUE; }
-static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m) { (void)h; (void)m; return TRUE; }
+/* A handle is a console only when it refers to a terminal: 'i' for the input side, 'o' for output.
+ * Redirected handles (files, pipes) must fail the console calls, as on Windows: runtimes such as
+ * CPython and .NET pick console or file I/O from GetConsoleMode/GetNumberOfConsoleInputEvents. */
+static int console_kind(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    if (!o || o->u.file.fd < 0 || !isatty(o->u.file.fd)) return 0;
+    if (o->u.file.fd == 0) return 'i';
+    if (o->u.file.fd <= 2) return 'o';
+    int fl = fcntl(o->u.file.fd, F_GETFL);
+    return (fl & O_ACCMODE) == O_RDONLY ? 'i' : 'o';
+}
+static DWORD console_input_mode = 0x1F7, console_output_mode = 0x7;   /* defaults; output includes VIRTUAL_TERMINAL_PROCESSING */
+static WINAPI BOOL tt_GetConsoleMode(HANDLE h, DWORD *m)
+{
+    int k = console_kind(h);
+    if (!k || !m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *m = k == 'i' ? console_input_mode : console_output_mode;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
+{
+    int k = console_kind(h);
+    if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (k == 'i') console_input_mode = m; else console_output_mode = m;
+    return TRUE;
+}
 static WINAPI BOOL tt_SetConsoleTitleW(LPCWSTR t) { (void)t; return TRUE; }
 static WINAPI BOOL tt_SetConsoleTitleA(LPCSTR t) { (void)t; return TRUE; }
 static WINAPI HWND tt_GetConsoleWindow(void) { return NULL; }
 static WINAPI BOOL tt_AllocConsole(void) { return TRUE; }
 static WINAPI BOOL tt_FreeConsole(void) { return TRUE; }
 static WINAPI BOOL tt_AttachConsole(DWORD p) { (void)p; return FALSE; }
-static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h) { (void)h; return TRUE; }
-static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n) { (void)h; *n = 0; return TRUE; }
-static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a) { (void)h; (void)a; return TRUE; }
-static WINAPI BOOL tt_GetConsoleScreenBufferInfo(HANDLE h, void *i) { (void)h; memset(i, 0, 22); ((WORD *)i)[0] = 80; ((WORD *)i)[1] = 25; ((WORD *)i)[9] = 79; ((WORD *)i)[10] = 24; return TRUE; }
+static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h) { if (console_kind(h) != 'i') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
+{
+    if (console_kind(h) != 'i' || !n) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    int avail = 0; ioctl(0, FIONREAD, &avail);
+    *n = avail > 0 ? (DWORD)avail : 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a) { (void)a; if (console_kind(h) != 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+/* CONSOLE_SCREEN_BUFFER_INFO with the terminal's real size */
+static WINAPI BOOL tt_GetConsoleScreenBufferInfo(HANDLE h, void *i)
+{
+    if (console_kind(h) != 'o' || !i) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    struct winsize ws = {}; tt::Ref o = tt::handle(h == (HANDLE)(LONG_PTR)-11 ? tt_std_handle(1) : h == (HANDLE)(LONG_PTR)-12 ? tt_std_handle(2) : h, TT_OBJ_FILE);
+    WORD cols = 80, rows = 25;
+    if (o && !ioctl(o->u.file.fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) { cols = ws.ws_col; rows = ws.ws_row; }
+    WORD *w = (WORD *)i;
+    memset(i, 0, 22);
+    w[0] = cols; w[1] = rows;             /* dwSize */
+    w[4] = 0x07;                          /* wAttributes: light grey on black */
+    w[7] = (WORD)(cols - 1); w[8] = (WORD)(rows - 1);   /* srWindow right/bottom */
+    w[9] = cols; w[10] = rows;            /* dwMaximumWindowSize */
+    return TRUE;
+}
 
 static WINAPI DWORD tt_FormatMessageA(DWORD flags, LPCVOID src, DWORD id, DWORD lang, LPSTR buf, DWORD size, void *args)
 {
@@ -815,11 +980,9 @@ static WINAPI LONG tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG flags
 static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return syscall(SYS_getrandom, buf, n, 0) == (long)n; }
 static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return syscall(SYS_getrandom, buf, n, 0) == (long)n; }
 
-static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD a, HANDLE *t) { (void)p; (void)a; *t = (HANDLE)0x5000; return TRUE; }
-static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int c, void *i, DWORD l, DWORD *rl) { (void)t; (void)c; (void)i; (void)l; if (rl) *rl = 0; tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 TT_EXPORTS("kernel32", k32misc,
-    TT_X(GetLastError), TT_X(SetLastError), TT_X(RestoreLastError), TT_X(SetErrorMode), TT_X(GetErrorMode), TT_X(RtlNtStatusToDosError),
+    TT_X(GetLastError), TT_X(SetLastError), TT_X(RestoreLastError), TT_X(SetErrorMode), TT_X(GetErrorMode), TT_X(GetThreadErrorMode), TT_X(SetThreadErrorMode), TT_X(RtlNtStatusToDosError),
     TT_X(VirtualAlloc), TT_X(VirtualAllocEx), TT_X(VirtualAlloc2), TT_X(VirtualFree), TT_X(VirtualFreeEx),
     TT_X(VirtualProtect), TT_X(VirtualProtectEx), TT_X(VirtualQuery), TT_X(VirtualQueryEx), TT_X(VirtualLock), TT_X(VirtualUnlock),
     TT_X(FlushInstructionCache), TT_X(FlushProcessWriteBuffers), TT_X(GetLargePageMinimum),
@@ -862,8 +1025,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(SetProcessWorkingSetSize), TT_X(SetProcessPriorityBoost),
     TT_X(RegisterEventSourceW), TT_X(DeregisterEventSource), TT_X(ReportEventW), TT_X(EventRegister), TT_X(EventUnregister),
     TT_X(EventWriteTransfer), TT_X(EventSetInformation), TT_X(EventEnabled), TT_X(EventProviderEnabled),
-    TT_X(BCryptGenRandom), TT_X(SystemFunction036), TT_X(ProcessPrng),
-    TT_X(OpenProcessToken), TT_X(GetTokenInformation))
+    TT_X(BCryptGenRandom), TT_X(SystemFunction036), TT_X(ProcessPrng))
 
 /* overridden by the Wayland driver when it is linked in */
 __attribute__((weak)) void tt_wl_idle_inhibit(bool on) { (void)on; }

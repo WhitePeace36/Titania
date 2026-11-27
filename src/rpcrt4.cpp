@@ -1,0 +1,140 @@
+/*
+ * rpcrt4: UUID generation, comparison and string conversion, RPC string freeing, and the
+ * exception filter used by MIDL stubs. Remote procedure calls themselves are not implemented
+ * (RpcBinding* fail with RPC_S_PROTSEQ_NOT_SUPPORTED-style errors through the stub path).
+ */
+#include "titania.h"
+#include "com.h"
+#include <sys/random.h>
+#include <time.h>
+
+namespace {
+constexpr LONG RPC_S_OK = 0, RPC_S_INVALID_STRING_UUID = 1705, RPC_S_UUID_LOCAL_ONLY = 1824, RPC_S_OUT_OF_MEMORY = 14;
+void random_bytes(void *p, size_t n)
+{
+    uint8_t *b = (uint8_t *)p;
+    while (n) { ssize_t r = getrandom(b, n, 0); if (r <= 0) break; b += r; n -= (size_t)r; }
+}
+int hexval(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+/* "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (36 characters, no braces) */
+template <class C> LONG parse(const C *s, GUID *g)
+{
+    if (!s || !*s) { memset(g, 0, sizeof *g); return RPC_S_OK; }   /* NULL or "" is the nil UUID */
+    uint8_t v[16]; int k = 0;
+    for (int i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i] != '-') return RPC_S_INVALID_STRING_UUID; continue; }
+        int hi = hexval(s[i]); if (hi < 0) return RPC_S_INVALID_STRING_UUID;
+        int lo = hexval(s[++i]); if (lo < 0) return RPC_S_INVALID_STRING_UUID;
+        v[k++] = (uint8_t)(hi << 4 | lo);
+    }
+    if (s[36]) return RPC_S_INVALID_STRING_UUID;
+    g->d1 = (DWORD)v[0] << 24 | (DWORD)v[1] << 16 | (DWORD)v[2] << 8 | v[3];
+    g->d2 = (WORD)(v[4] << 8 | v[5]);
+    g->d3 = (WORD)(v[6] << 8 | v[7]);
+    memcpy(g->d4, v + 8, 8);
+    return RPC_S_OK;
+}
+void format(const GUID *g, char out[37])
+{
+    snprintf(out, 37, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", (unsigned)g->d1, g->d2, g->d3,
+             g->d4[0], g->d4[1], g->d4[2], g->d4[3], g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
+}
+const GUID nil = {};
+} // namespace
+
+/* version 4 (random) UUIDs, as Windows has produced since Windows 2000 */
+static WINAPI LONG tt_UuidCreate(GUID *u)
+{
+    if (!u) return 87;
+    random_bytes(u, sizeof *u);
+    u->d3 = (WORD)((u->d3 & 0x0FFF) | 0x4000);
+    u->d4[0] = (uint8_t)((u->d4[0] & 0x3F) | 0x80);
+    return RPC_S_OK;
+}
+/* version 1 (time-based) UUIDs; the node is a random multicast address (no MAC is exposed), so
+ * Windows' answer for that case applies: RPC_S_UUID_LOCAL_ONLY */
+static WINAPI LONG tt_UuidCreateSequential(GUID *u)
+{
+    if (!u) return 87;
+    static uint8_t node[6]; static uint16_t clock_seq; static uint64_t last;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock l(lock);
+    if (!node[0] && !node[1] && !node[2]) { random_bytes(node, 6); node[0] |= 1; random_bytes(&clock_seq, 2); }
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    /* 100 ns intervals since 1582-10-15 */
+    uint64_t t = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100 + 0x01B21DD213814000ull;
+    if (t <= last) t = last + 1;
+    last = t;
+    u->d1 = (DWORD)t;
+    u->d2 = (WORD)(t >> 32);
+    u->d3 = (WORD)(((t >> 48) & 0x0FFF) | 0x1000);
+    u->d4[0] = (uint8_t)(((clock_seq >> 8) & 0x3F) | 0x80);
+    u->d4[1] = (uint8_t)clock_seq;
+    memcpy(u->d4 + 2, node, 6);
+    return RPC_S_UUID_LOCAL_ONLY;
+}
+static WINAPI LONG tt_UuidCreateNil(GUID *u) { if (u) *u = nil; return RPC_S_OK; }
+static WINAPI int tt_UuidIsNil(const GUID *u, LONG *st) { if (st) *st = RPC_S_OK; return !u || !memcmp(u, &nil, sizeof nil); }
+/* UuidCompare orders by fields, as Windows does (Data1, Data2, Data3, then Data4 bytes) */
+static WINAPI int tt_UuidCompare(const GUID *a, const GUID *b, LONG *st)
+{
+    if (st) *st = RPC_S_OK;
+    if (!a) a = &nil;
+    if (!b) b = &nil;
+    if (a->d1 != b->d1) return a->d1 < b->d1 ? -1 : 1;
+    if (a->d2 != b->d2) return a->d2 < b->d2 ? -1 : 1;
+    if (a->d3 != b->d3) return a->d3 < b->d3 ? -1 : 1;
+    for (int i = 0; i < 8; i++) if (a->d4[i] != b->d4[i]) return a->d4[i] < b->d4[i] ? -1 : 1;
+    return 0;
+}
+static WINAPI int tt_UuidEqual(const GUID *a, const GUID *b, LONG *st) { return !tt_UuidCompare(a, b, st); }
+static WINAPI WORD tt_UuidHash(const GUID *u, LONG *st)
+{
+    if (st) *st = RPC_S_OK;
+    if (!u) return 0;
+    const uint8_t *d = (const uint8_t *)u; int c0 = 0, c1 = 0;
+    for (int i = 0; i < 16; i++) { c0 += d[i]; c1 += c0; }
+    int x = -c1 % 255; if (x < 0) x += 255;
+    int y = (c1 - c0) % 255; if (y < 0) y += 255;
+    return (WORD)(y * 256 + x);
+}
+static WINAPI LONG tt_UuidToStringA(const GUID *u, char **out)
+{
+    if (!out) return 87;
+    char s[37]; format(u ? u : &nil, s);
+    char *b = (char *)tt_heap_alloc(37, false);
+    if (!b) return RPC_S_OUT_OF_MEMORY;
+    memcpy(b, s, 37); *out = b;
+    return RPC_S_OK;
+}
+static WINAPI LONG tt_UuidToStringW(const GUID *u, WCHAR **out)
+{
+    if (!out) return 87;
+    char s[37]; format(u ? u : &nil, s);
+    WCHAR *b = (WCHAR *)tt_heap_alloc(37 * 2, false);
+    if (!b) return RPC_S_OUT_OF_MEMORY;
+    for (int i = 0; i < 37; i++) b[i] = (WCHAR)s[i];
+    *out = b;
+    return RPC_S_OK;
+}
+static WINAPI LONG tt_UuidFromStringA(const char *s, GUID *u) { if (!u) return 87; return parse(s, u); }
+static WINAPI LONG tt_UuidFromStringW(const WCHAR *s, GUID *u) { if (!u) return 87; return parse(s, u); }
+static WINAPI LONG tt_RpcStringFreeA(char **s) { if (s && *s) { tt_heap_free(*s); *s = NULL; } return RPC_S_OK; }
+static WINAPI LONG tt_RpcStringFreeW(WCHAR **s) { if (s && *s) { tt_heap_free(*s); *s = NULL; } return RPC_S_OK; }
+/* MIDL stubs' __except filter: handle everything except the exceptions that must reach the debugger */
+static WINAPI int tt_I_RpcExceptionFilter(DWORD code)
+{
+    switch (code) {
+    case 0xC0000005: case 0xC0000006: case 0x80000002: case 0xC000001D: case 0xC0000096:
+    case 0xC00000FD: case 0x80000003: case 0xC0000194: case 0xC0000420:
+        return 0;   /* EXCEPTION_CONTINUE_SEARCH */
+    default:
+        return 1;   /* EXCEPTION_EXECUTE_HANDLER */
+    }
+}
+static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n) { (void)n; return RPC_S_OK; }
+
+TT_EXPORTS("rpcrt4", rpcrt4,
+    TT_X(UuidCreate), TT_X(UuidCreateSequential), TT_X(UuidCreateNil), TT_X(UuidIsNil), TT_X(UuidCompare), TT_X(UuidEqual),
+    TT_X(UuidHash), TT_X(UuidToStringA), TT_X(UuidToStringW), TT_X(UuidFromStringA), TT_X(UuidFromStringW),
+    TT_X(RpcStringFreeA), TT_X(RpcStringFreeW), TT_X(I_RpcExceptionFilter), TT_X(RpcMgmtSetServerStackSize))

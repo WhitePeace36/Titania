@@ -54,6 +54,47 @@ int main(int argc, char **argv) {
     CHECK(iswctype(0xE9, alpha)); CHECK(!iswctype(0xE9, upper)); CHECK(iswctype(L'Q', upper));
     CHECK(iswctype(0x3000, space)); CHECK(!iswctype(L'1', alpha));
 
+    /* old msvcrt putc/getc macros call _flsbuf/_filbuf (VLC's plugins use them) */
+    {
+        HMODULE ms = LoadLibraryA("msvcrt.dll");
+        int (__cdecl *flsbuf)(int, FILE *) = (int (__cdecl *)(int, FILE *))GetProcAddress(ms, "_flsbuf");
+        int (__cdecl *filbuf)(FILE *) = (int (__cdecl *)(FILE *))GetProcAddress(ms, "_filbuf");
+        FILE *(__cdecl *ms_fopen)(const char *, const char *) = (FILE *(__cdecl *)(const char *, const char *))GetProcAddress(ms, "fopen");
+        int (__cdecl *ms_fclose)(FILE *) = (int (__cdecl *)(FILE *))GetProcAddress(ms, "fclose");
+        void (__cdecl *ms_rewind)(FILE *) = (void (__cdecl *)(FILE *))GetProcAddress(ms, "rewind");
+        CHECK(flsbuf && filbuf && ms_fopen && ms_fclose && ms_rewind);
+        FILE *f = ms_fopen ? ms_fopen("flsbuf.tmp", "w+b") : NULL;
+        CHECK(f != NULL);
+        if (f) {
+            CHECK(flsbuf('Q', f) == 'Q' && flsbuf(0x1A5, f) == 0xA5);   /* the character is stored as unsigned char */
+            ms_rewind(f);
+            CHECK(filbuf(f) == 'Q' && filbuf(f) == 0xA5 && filbuf(f) == EOF);
+            ms_fclose(f);
+        }
+        DeleteFileA("flsbuf.tmp");
+    }
+
+    /* secure bounded printf: _TRUNCATE cuts and returns -1; a count limits; overflow empties */
+    {
+        wchar_t wb[8]; char nb[8];
+        CHECK(_snwprintf_s(wb, 8, _TRUNCATE, L"%ls %ls", L"ab", L"cd") == 5 && !wcscmp(wb, L"ab cd"));
+        CHECK(_snwprintf_s(wb, 8, _TRUNCATE, L"%ls", L"0123456789") == -1 && !wcscmp(wb, L"0123456"));
+        CHECK(_snwprintf_s(wb, 8, 3, L"%d", 12345) == -1 && !wcscmp(wb, L"123"));
+        CHECK(_snprintf_s(nb, 8, _TRUNCATE, "%s-%d", "x", 7) == 3 && !strcmp(nb, "x-7"));
+        CHECK(_scwprintf(L"%d:%ls", 42, L"abc") == 6);
+    }
+
+    /* wide number parsing: end pointers count characters */
+    {
+        wchar_t *end;
+        CHECK(_wcstoui64(L"  0x1Fz", &end, 16) == 0x1F && *end == L'z');
+        CHECK(_wcstoui64(L"18446744073709551615", NULL, 10) == 18446744073709551615ull);
+        CHECK(wcstoll(L"-42é", &end, 10) == -42 && *end == 0xE9);
+        CHECK(_wtoi64(L"9000000000") == 9000000000ll);
+        CHECK(wcstoul(L"777", &end, 8) == 511 && *end == 0);
+        CHECK(wcstof(L"2.5e1x", &end) == 25.0f && *end == L'x');
+    }
+
     if (!fails) printf("CRT OK\n");
     return fails;
 }

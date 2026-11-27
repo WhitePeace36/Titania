@@ -9,10 +9,10 @@ CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE -mcx16 -fasynchronous-unwind-tables \
-           $(shell pkg-config --cflags wayland-client xkbcommon libpulse)
+           $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libxml-2.0)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics $(COMMON)
-LDLIBS  += -lpthread -lm -ldl $(shell pkg-config --libs wayland-client xkbcommon libpulse)
+LDLIBS  += -lpthread -lm -ldl $(shell pkg-config --libs wayland-client xkbcommon libpulse libcrypto libxml-2.0)
 
 # Wayland protocols used by the windowing layer (all standard or staging; see docs/ARCHITECTURE.md)
 PROTOCOLS := \
@@ -71,11 +71,13 @@ $(BUILD) $(BUILD)/proto:
 MINGW   ?= x86_64-w64-mingw32-gcc
 MINGWXX ?= x86_64-w64-mingw32-g++
 CLANG   ?= clang
-TESTS   := hello crt pathcch threads files cxx window vkinfo vkclear d3d11clear d3d12clear bench registry sockets audio xinput
-TEST_LIBS := -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -luuid
+TESTS   := hello crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe threads files cxx window vkinfo vkclear d3d11clear d3d12clear bench registry sockets audio xinput
+TEST_LIBS := -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(BUILD)/tests/seh.exe
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/process.exe: tests/process.c | $(BUILD)/tests
+	$(MINGW) -O2 -static -municode -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/cxx.exe: tests/cxx.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $<
 $(BUILD)/tests/seh.exe: tests/seh.c | $(BUILD)/tests

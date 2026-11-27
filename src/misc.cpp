@@ -323,9 +323,9 @@ static WINAPI LONG tt_CoGetClassObject(const GUID *c, DWORD x, void *s, const GU
     f->Release();
     return hr;
 }
-static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n) { return malloc(n ? n : 1); }
-static WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n) { return realloc(p, n); }
-static WINAPI void tt_CoTaskMemFree(void *p) { free(p); }
+static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n) { return tt_heap_alloc(n ? n : 1, false); }
+static WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n) { return tt_heap_realloc(p, n ? n : 1, false); }
+static WINAPI void tt_CoTaskMemFree(void *p) { tt_heap_free(p); }
 static WINAPI LONG tt_CoCreateGuid(GUID *g) { syscall(SYS_getrandom, g, sizeof *g, 0); g->d3 = (WORD)((g->d3 & 0x0FFF) | 0x4000); g->d4[0] = (BYTE)((g->d4[0] & 0x3F) | 0x80); return S_OK; }
 static WINAPI int tt_StringFromGUID2(const GUID *g, LPWSTR s, int n)
 {
@@ -354,18 +354,12 @@ static WINAPI LONG tt_PropVariantClear(PROPVARIANT *p)
 static WINAPI LONG tt_CoInitializeSecurity(void *a, LONG b, void *c, void *d, DWORD e, DWORD f, void *g, DWORD h, void *i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
 static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return S_OK; }
 static WINAPI LONG tt_CoRegisterMessageFilter(void *a, void **b) { (void)a; if (b) *b = NULL; return S_OK; }
-static WINAPI void *tt_SysAllocString(LPCWSTR s) { if (!s) return NULL; size_t l = tt_wcslen(s); uint32_t *b = ((uint32_t*)malloc(4 + (l + 1) * 2)); b[0] = (uint32_t)(l * 2); memcpy(b + 1, s, (l + 1) * 2); return b + 1; }
-static WINAPI void tt_SysFreeString(void *s) { if (s) free((uint32_t *)s - 1); }
-static WINAPI UINT tt_SysStringLen(void *s) { return s ? ((uint32_t *)s)[-1] / 2 : 0; }
-static WINAPI void tt_VariantInit(void *v) { memset(v, 0, 24); }
-static WINAPI LONG tt_VariantClear(void *v) { memset(v, 0, 24); return S_OK; }
 
 TT_EXPORTS("ole32", ole32,
     TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(OleInitialize), TT_X(OleUninitialize), TT_X(CoCreateInstance),
     TT_X(CoCreateInstanceEx), TT_X(CoGetClassObject), TT_X(CoTaskMemAlloc), TT_X(CoTaskMemRealloc), TT_X(CoTaskMemFree), TT_X(CoCreateGuid),
     TT_X(StringFromGUID2), TT_X(CLSIDFromString), { "IIDFromString", (void *)tt_CLSIDFromString }, TT_X(PropVariantClear),
-    TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter), TT_X(SysAllocString), TT_X(SysFreeString),
-    TT_X(SysStringLen), TT_X(VariantInit), TT_X(VariantClear))
+    TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter))
 
 /* ------------------------------------------------------------------ winmm, dwmapi, imm32, version, setupapi, dbghelp, hid */
 
@@ -469,10 +463,19 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
 static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
 {
     if (h == (HANDLE)(LONG_PTR)-2) { void (WINAPI *cap)(CONTEXT *) = ((void (__attribute__((ms_abi)) *)(CONTEXT*))tt_builtin_lookup("kernel32", "RtlCaptureContext")); DWORD f = c->ContextFlags; cap(c); c->ContextFlags = f; return TRUE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE;
+    extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
+    return tt_thread_context(h, c, false);
 }
-static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c) { (void)h; (void)c; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid) { (void)a; (void)i; if (pid == (DWORD)getpid()) return (HANDLE)(LONG_PTR)-1; tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c) { extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set); return tt_thread_context(h, (CONTEXT *)c, true); }
+static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
+{
+    (void)a; (void)i;
+    extern HANDLE tt_spawn_open(DWORD pid);
+    if (pid == (DWORD)getpid()) return (HANDLE)(LONG_PTR)-1;
+    HANDLE h = pid ? tt_spawn_open(pid) : NULL;
+    if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* what Windows returns for a process that does not exist */
+    return h;
+}
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s) { (void)pid; *s = 1; return TRUE; }
 static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m) { (void)h; (void)m; return TRUE; }
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }
@@ -543,3 +546,53 @@ TT_EXPORTS("kernel32", k32extra,
 TT_EXPORTS("msvcrt", crtextra,
     TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread), TT_X(_assert), TT_X(_wassert), TT_X(_filelengthi64),
     TT_X(_filelength), TT_X(wcscoll), TT_X(wcsxfrm), TT_X(wcsftime), TT_X(getwc), TT_X(putwc), TT_X(ungetwc))
+
+/* ---- ProgIDs: HKCR\<ProgID>\CLSID first (native COM servers), then the builtin classes ---- */
+struct progid_entry { const char *progid; const GUID *clsid; progid_entry *next; };
+static progid_entry *progids;
+void tt_com_register_progid(const char *progid, const GUID *clsid)
+{
+    progid_entry *e = (progid_entry *)calloc(1, sizeof *e);
+    e->progid = progid; e->clsid = clsid; e->next = progids; progids = e;
+}
+static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out)
+{
+    if (!progid || !out) return E_INVALIDARG;
+    typedef LONG (WINAPI *rgv_fn)(void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
+    static rgv_fn rgv = (rgv_fn)tt_builtin_lookup("advapi32", "RegGetValueW");
+    if (rgv) {
+        WCHAR key[300], val[64]; DWORD len = sizeof val;
+        size_t n = tt_wcslen(progid);
+        if (n < 280) {
+            memcpy(key, progid, n * 2);
+            const char *suffix = "\\CLSID"; for (size_t i = 0; i <= 6; i++) key[n + i] = (WCHAR)suffix[i];
+            if (!rgv((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, key, NULL, 0x2 /* RRF_RT_REG_SZ */, NULL, val, &len) && !tt_CLSIDFromString(val, out))
+                return S_OK;
+        }
+    }
+    char *a = tt_w2u(progid, -1);
+    for (progid_entry *e = progids; e; e = e->next)
+        if (!strcasecmp(e->progid, a)) { free(a); *out = *e->clsid; return S_OK; }
+    free(a);
+    memset(out, 0, sizeof *out);
+    return (HRESULT)0x800401F3;   /* CO_E_CLASSSTRING */
+}
+static WINAPI HRESULT tt_CLSIDFromProgIDEx(LPCWSTR progid, GUID *out) { return tt_CLSIDFromProgID(progid, out); }
+static WINAPI HRESULT tt_ProgIDFromCLSID(const GUID *clsid, LPWSTR *out)
+{
+    if (!clsid || !out) return E_INVALIDARG;
+    for (progid_entry *e = progids; e; e = e->next)
+        if (*e->clsid == *clsid) {
+            /* the most specific (longest) name registered for the class */
+            const char *best = e->progid;
+            for (progid_entry *f = e->next; f; f = f->next) if (*f->clsid == *clsid && strlen(f->progid) > strlen(best)) best = f->progid;
+            size_t n = strlen(best);
+            WCHAR *w = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);   /* CoTaskMemFree */
+            for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)best[i];
+            *out = w;
+            return S_OK;
+        }
+    *out = NULL;
+    return REGDB_E_CLASSNOTREG;
+}
+TT_EXPORTS("ole32", ole32_progid, TT_X(CLSIDFromProgID), TT_X(CLSIDFromProgIDEx), TT_X(ProgIDFromCLSID))

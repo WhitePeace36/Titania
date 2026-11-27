@@ -1,0 +1,157 @@
+/* ntdll system calls as libuv/Chromium/CRTs use them, checked against the Win32 view of the same objects. */
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+#include <windows.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+typedef LONG NTSTATUS;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR;
+typedef struct { ULONG Length; HANDLE RootDirectory; USTR *ObjectName; ULONG Attributes; void *SD, *SQOS; } OA;
+typedef struct { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } IOSB;
+#define NT(name, ...) typedef NTSTATUS (WINAPI *name##_t)(__VA_ARGS__); static name##_t name
+NT(NtCreateFile, HANDLE *, ACCESS_MASK, OA *, IOSB *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+NT(NtWriteFile, HANDLE, HANDLE, void *, void *, IOSB *, const void *, ULONG, LARGE_INTEGER *, ULONG *);
+NT(NtQueryInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+NT(NtSetInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+NT(NtQueryVolumeInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+NT(NtQueryDirectoryFile, HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, USTR *, BOOLEAN);
+NT(NtClose, HANDLE);
+NT(NtQuerySystemInformation, int, void *, ULONG, ULONG *);
+NT(NtQueryInformationProcess, HANDLE, int, void *, ULONG, ULONG *);
+NT(NtQueryInformationThread, HANDLE, int, void *, ULONG, ULONG *);
+NT(NtSetInformationThread, HANDLE, int, void *, ULONG);
+NT(NtOpenKey, HANDLE *, ACCESS_MASK, OA *);
+NT(NtQueryValueKey, HANDLE, USTR *, int, void *, ULONG, ULONG *);
+NT(NtEnumerateValueKey, HANDLE, ULONG, int, void *, ULONG, ULONG *);
+NT(NtEnumerateKey, HANDLE, ULONG, int, void *, ULONG, ULONG *);
+NT(RtlFormatCurrentUserKeyPath, USTR *);
+NT(NtCreateEvent, HANDLE *, ACCESS_MASK, OA *, int, BOOLEAN);
+NT(NtSetEvent, HANDLE, LONG *);
+NT(NtWaitForSingleObject, HANDLE, BOOLEAN, LARGE_INTEGER *);
+NT(NtAllocateVirtualMemory, HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+NT(NtFreeVirtualMemory, HANDLE, void **, SIZE_T *, ULONG);
+NT(NtQueryObject, HANDLE, int, void *, ULONG, ULONG *);
+typedef BOOLEAN (WINAPI *dos2nt_t)(const WCHAR *, USTR *, WCHAR **, void *); static dos2nt_t RtlDosPathNameToNtPathName_U;
+typedef void (WINAPI *freeus_t)(USTR *); static freeus_t RtlFreeUnicodeString;
+
+static void us(USTR *u, const WCHAR *s) { u->Buffer = (WCHAR *)s; u->Length = (USHORT)(wcslen(s) * 2); u->MaximumLength = u->Length + 2; }
+static void nt_path(WCHAR *out, const WCHAR *name) { WCHAR cwd[MAX_PATH]; GetCurrentDirectoryW(MAX_PATH, cwd); swprintf(out, 600, L"\\??\\%ls\\%ls", cwd, name); }
+
+int main(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+#define LOAD(n) n = (n##_t)GetProcAddress(nt, #n); if (!n) { printf("missing %s\n", #n); fails++; }
+    LOAD(NtCreateFile) LOAD(NtWriteFile) LOAD(NtQueryInformationFile) LOAD(NtSetInformationFile) LOAD(NtQueryVolumeInformationFile)
+    LOAD(NtQueryDirectoryFile) LOAD(NtClose) LOAD(NtQuerySystemInformation) LOAD(NtQueryInformationProcess) LOAD(NtQueryInformationThread)
+    LOAD(NtSetInformationThread) LOAD(NtOpenKey) LOAD(NtQueryValueKey) LOAD(NtEnumerateValueKey) LOAD(NtEnumerateKey)
+    LOAD(RtlFormatCurrentUserKeyPath) LOAD(NtCreateEvent) LOAD(NtSetEvent) LOAD(NtWaitForSingleObject) LOAD(NtAllocateVirtualMemory)
+    LOAD(NtFreeVirtualMemory) LOAD(NtQueryObject)
+    RtlDosPathNameToNtPathName_U = (dos2nt_t)GetProcAddress(nt, "RtlDosPathNameToNtPathName_U");
+    RtlFreeUnicodeString = (freeus_t)GetProcAddress(nt, "RtlFreeUnicodeString");
+    if (fails) { printf("NTDLL FAIL\n"); return 1; }
+
+    /* ---- files ---- */
+    WCHAR path[600]; USTR name; OA oa = { sizeof oa, NULL, &name, 0x40 /* OBJ_CASE_INSENSITIVE */ }; IOSB io; HANDLE f;
+    CreateDirectoryW(L"ntdir", NULL);
+    nt_path(path, L"ntdir\\nt_test.txt"); us(&name, path);
+    CHECK(NtCreateFile(&f, GENERIC_READ | GENERIC_WRITE | DELETE, &oa, &io, NULL, 0x80, FILE_SHARE_READ, 2 /* FILE_CREATE */, 0x40 | 0x20, NULL, 0) == 0 && io.Information == 2);
+    CHECK(NtWriteFile(f, NULL, NULL, NULL, &io, "hello nt", 8, NULL, NULL) == 0 && io.Information == 8);
+    struct { LARGE_INTEGER Alloc, Eof; ULONG Links; BOOLEAN Delete, Dir; } std_info;
+    CHECK(NtQueryInformationFile(f, &io, &std_info, sizeof std_info, 5) == 0 && std_info.Eof.QuadPart == 8 && !std_info.Dir);
+    struct { ULONG Len; WCHAR Name[260]; } ni;
+    CHECK(NtQueryInformationFile(f, &io, &ni, sizeof ni, 9) == 0 && ni.Len >= 22 && !wcsncmp(ni.Name + ni.Len / 2 - 11, L"nt_test.txt", 11));
+    struct { ULONG Type, Characteristics; } dev;
+    CHECK(NtQueryVolumeInformationFile(f, &io, &dev, sizeof dev, 4) == 0 && dev.Type == 7 /* FILE_DEVICE_DISK */);
+    CHECK(NtQueryInformationFile(f, &io, &std_info, 4, 5) == (NTSTATUS)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
+    /* rename with FileRenameInformation, then delete through FileDispositionInformation */
+    struct { BOOLEAN Replace; BYTE pad[7]; HANDLE Root; ULONG Len; WCHAR Name[300]; } ren = { 0 };
+    WCHAR np[600]; nt_path(np, L"ntdir\\renamed.txt"); wcscpy(ren.Name, np); ren.Len = (ULONG)wcslen(np) * 2;
+    CHECK(NtSetInformationFile(f, &io, &ren, sizeof ren, 10) == 0);
+    CHECK(GetFileAttributesW(L"ntdir\\renamed.txt") != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(L"ntdir\\nt_test.txt") == INVALID_FILE_ATTRIBUTES);
+    CloseHandle(CreateFileW(L"ntdir\\second.dat", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+    /* directory listing with a mask */
+    HANDLE d; nt_path(path, L"ntdir"); us(&name, path);
+    CHECK(NtCreateFile(&d, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, 1 /* FILE_OPEN */, 0x1 | 0x20, NULL, 0) == 0);
+    BYTE buf[4096]; USTR mask; us(&mask, L"*.txt"); int txt = 0, total = 0;
+    if (NtQueryDirectoryFile(d, NULL, NULL, NULL, &io, buf, sizeof buf, 1 /* FileDirectoryInformation */, FALSE, &mask, TRUE) == 0) {
+        for (BYTE *e = buf;; ) {
+            ULONG next = *(ULONG *)e, nl = *(ULONG *)(e + 60); WCHAR *n = (WCHAR *)(e + 64);
+            total++; if (nl == 22 && !wcsncmp(n, L"renamed.txt", 11)) txt++;
+            if (!next) break; e += next;
+        }
+    }
+    CHECK(txt == 1 && total == 1);
+    CHECK(NtQueryDirectoryFile(d, NULL, NULL, NULL, &io, buf, sizeof buf, 1, FALSE, NULL, FALSE) == (NTSTATUS)0x80000006);   /* STATUS_NO_MORE_FILES */
+    NtClose(d);
+    BOOLEAN del = TRUE;
+    CHECK(NtSetInformationFile(f, &io, &del, 1, 13) == 0);
+    CHECK(NtClose(f) == 0 && GetFileAttributesW(L"ntdir\\renamed.txt") == INVALID_FILE_ATTRIBUTES);
+    DeleteFileW(L"ntdir\\second.dat"); RemoveDirectoryW(L"ntdir");
+    nt_path(path, L"ntdir\\missing\\x.txt"); us(&name, path);
+    CHECK(NtCreateFile(&f, GENERIC_READ, &oa, &io, NULL, 0, 0, 1, 0, NULL, 0) == (NTSTATUS)0xC000003A);   /* OBJECT_PATH_NOT_FOUND */
+
+    /* ---- system, process, thread ---- */
+    BYTE sbi[64]; SYSTEM_INFO si; GetSystemInfo(&si);
+    CHECK(NtQuerySystemInformation(0, sbi, sizeof sbi, NULL) == 0 && sbi[56] == (BYTE)si.dwNumberOfProcessors && *(ULONG *)(sbi + 8) == 4096);
+    ULONG need = 0;
+    CHECK(NtQuerySystemInformation(8, NULL, 0, &need) == (NTSTATUS)0xC0000004 && need == 48 * si.dwNumberOfProcessors);
+    struct { NTSTATUS Exit; void *Peb; ULONG_PTR Affinity; LONG Prio; ULONG_PTR Pid, Parent; } pbi;
+    CHECK(NtQueryInformationProcess(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Pid == GetCurrentProcessId() &&
+          pbi.Peb == (void *)__readgsqword(0x60));
+    ULONG_PTR port = 1;
+    CHECK(NtQueryInformationProcess(GetCurrentProcess(), 7, &port, sizeof port, NULL) == 0 && port == 0);
+    struct { NTSTATUS Exit; void *Teb; ULONG_PTR Pid, Tid; ULONG_PTR Affinity; LONG Prio, Base; } tbi;
+    CHECK(NtQueryInformationThread(GetCurrentThread(), 0, &tbi, sizeof tbi, NULL) == 0 && tbi.Tid == GetCurrentThreadId() && tbi.Teb == (void *)__readgsqword(0x30));
+    CHECK(NtSetInformationThread(GetCurrentThread(), 17 /* ThreadHideFromDebugger */, NULL, 0) == 0);
+
+    /* ---- registry through \Registry\User\<sid> ---- */
+    HKEY hk; DWORD val = 0x12345678;
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL) == 0);
+    CHECK(RegSetValueExW(hk, L"Answer", 0, REG_DWORD, (BYTE *)&val, 4) == 0);
+    RegCloseKey(hk);
+    USTR cu = { 0 };
+    CHECK(RtlFormatCurrentUserKeyPath(&cu) == 0 && cu.Buffer && !wcsncmp(cu.Buffer, L"\\REGISTRY\\USER\\S-1-5-21-", 23));
+    WCHAR kp[512]; swprintf(kp, 512, L"%.*ls\\Software\\TitaniaNtTest", cu.Length / 2, cu.Buffer);
+    USTR kn; us(&kn, kp); OA koa = { sizeof koa, NULL, &kn, 0x40 }; HANDLE nk = NULL;
+    CHECK(NtOpenKey(&nk, KEY_READ, &koa) == 0 && nk);
+    USTR vn; us(&vn, L"Answer"); BYTE vb[64]; ULONG rl = 0;
+    CHECK(NtQueryValueKey(nk, &vn, 2 /* KeyValuePartialInformation */, vb, sizeof vb, &rl) == 0 && rl == 16 &&
+          *(ULONG *)(vb + 4) == REG_DWORD && *(ULONG *)(vb + 8) == 4 && *(DWORD *)(vb + 12) == 0x12345678);
+    CHECK(NtQueryValueKey(nk, &vn, 2, vb, 8, &rl) == (NTSTATUS)0xC0000023 && rl == 16);   /* header does not fit: BUFFER_TOO_SMALL */
+    CHECK(NtQueryValueKey(nk, &vn, 2, vb, 13, &rl) == (NTSTATUS)0x80000005);            /* data does not fit: BUFFER_OVERFLOW */
+    CHECK(NtEnumerateValueKey(nk, 0, 0 /* KeyValueBasicInformation */, vb, sizeof vb, &rl) == 0 && *(ULONG *)(vb + 8) == 12 && !wcsncmp((WCHAR *)(vb + 12), L"Answer", 6));
+    CHECK(NtEnumerateValueKey(nk, 1, 0, vb, sizeof vb, &rl) == (NTSTATUS)0x8000001A);  /* STATUS_NO_MORE_ENTRIES */
+    us(&vn, L"Nope");
+    CHECK(NtQueryValueKey(nk, &vn, 2, vb, sizeof vb, &rl) == (NTSTATUS)0xC0000034);
+    NtClose(nk);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest");
+    RtlFreeUnicodeString(&cu);
+
+    /* ---- waits, memory, objects, paths ---- */
+    HANDLE ev; LARGE_INTEGER t = { .QuadPart = -10 * 10000 };
+    CHECK(NtCreateEvent(&ev, EVENT_ALL_ACCESS, NULL, 0, FALSE) == 0);
+    CHECK(NtWaitForSingleObject(ev, FALSE, &t) == 0x102);   /* STATUS_TIMEOUT */
+    CHECK(NtSetEvent(ev, NULL) == 0 && NtWaitForSingleObject(ev, FALSE, &t) == 0);
+    BYTE oti[256];
+    CHECK(NtQueryObject(ev, 2 /* ObjectTypeInformation */, oti, sizeof oti, NULL) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Event", 5));
+    NtClose(ev);
+    void *mem = NULL; SIZE_T sz = 10000;
+    CHECK(NtAllocateVirtualMemory(GetCurrentProcess(), &mem, 0, &sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == 0 && mem && sz == 12288);
+    ((char *)mem)[sz - 1] = 1;
+    sz = 0; CHECK(NtFreeVirtualMemory(GetCurrentProcess(), &mem, &sz, MEM_RELEASE) == 0);
+    USTR ntp;
+    CHECK(RtlDosPathNameToNtPathName_U(L"C:\\Windows\\x.dll", &ntp, NULL, NULL) && !wcsncmp(ntp.Buffer, L"\\??\\C:\\Windows\\x.dll", ntp.Length / 2));
+    RtlFreeUnicodeString(&ntp);
+
+    typedef ULONG (WINAPI *st2err_t)(NTSTATUS);
+    st2err_t st2err = (st2err_t)GetProcAddress(nt, "RtlNtStatusToDosError");
+    CHECK(st2err && st2err(0) == 0 && st2err((NTSTATUS)0xC0000022) == ERROR_ACCESS_DENIED && st2err((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND &&
+          st2err((NTSTATUS)0x80000005) == ERROR_MORE_DATA && st2err((NTSTATUS)0xC0070020) == ERROR_SHARING_VIOLATION &&
+          st2err((NTSTATUS)0xC0DEC0DE) == ERROR_MR_MID_NOT_FOUND);
+
+    if (!fails) printf("NTDLL OK\n");
+    return fails;
+}

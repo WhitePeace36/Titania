@@ -62,34 +62,62 @@ char *tt_dll_path;   /* TITANIA_DLL_PATH */
 
 void tt_register_exports(tt_export_table *t) { t->next = export_tables; export_tables = t; }
 
-/* Builtin DLLs that are always provided by Titania (never loaded from disk). Others (d3d11,
- * dxgi, d3d12, msvcp140, ...) prefer a native PE file when one is found. */
-static const char *const builtin_only[] = {
-    "kernel32", "kernelbase", "ntdll", "msvcrt", "user32", "gdi32", "advapi32", "vulkan-1",
-    "winevulkan", "shell32", "ole32", "imm32", "dwmapi", "uxtheme", "version", "winmm",
-    "shcore", "setupapi", "ws2_32", "bcrypt", "synchronization", "powrprof",
-    "xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinput9_1_0", "hid", "dbghelp", "avrt",
-    "oleaut32", "shlwapi", "crypt32", "iphlpapi", "wsock32", "dwrite", "uiautomationcore", "dcomp", NULL };
+/* Builtin DLLs: always provided by Titania, never loaded from disk. Others (d3d11, dxgi, d3d12,
+ * msvcp140, ...) prefer a native PE file when one is found. Each builtin is served from a group
+ * of export tables; functions are looked up in the DLL's own table first, then in its group (so
+ * psapi!GetModuleBaseNameA finds kernel32's implementation). API sets resolve to their host. */
+static const struct { const char *name; const char *group; } builtins[] = {
+    /* core */
+    { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" },
+    { "synchronization", "kernel32" }, { "powrprof", "kernel32" }, { "version", "kernel32" }, { "psapi", "kernel32" },
+    { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
+    { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" },
+    /* security and crypto */
+    { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
+    { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
+    /* C runtime */
+    { "msvcrt", "msvcrt" },
+    /* windowing, shell, COM */
+    { "user32", "user32" }, { "gdi32", "user32" }, { "imm32", "user32" }, { "dwmapi", "user32" }, { "uxtheme", "user32" },
+    { "shcore", "user32" }, { "shell32", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
+    { "comctl32", "user32" }, { "comdlg32", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" },
+    { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "dcomp", "user32" },
+    { "uiautomationcore", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" },
+    { "opengl32", "user32" },
+    /* media and input */
+    { "winmm", "user32" }, { "avrt", "user32" }, { "dsound", "user32" }, { "hid", "user32" }, { "xinput1_1", "user32" },
+    { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },
+    /* network and web */
+    { "ws2_32", "user32" }, { "wsock32", "user32" }, { "iphlpapi", "user32" }, { "sensapi", "user32" }, { "winhttp", "user32" },
+    { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
+    /* XML */
+    { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" },
+    /* graphics bridge */
+    { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" },
+};
+
+/* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */
+static bool is_builtin_only(const char *lname)
+{
+    for (const auto &b : builtins) if (!strcmp(lname, b.name)) return true;
+    return false;
+}
 
 /* Map a DLL name to the builtin "group" it is served from. API sets resolve to their host. */
 static const char *builtin_group(const char *lname /* lowercase, no .dll */)
 {
-    if (!strncmp(lname, "api-ms-win-crt-", 15) || !strcmp(lname, "ucrtbase") || !strcmp(lname, "msvcrt") ||
-        !strncmp(lname, "msvcr", 5))
+    if (!strncmp(lname, "api-ms-win-crt-", 15) || !strcmp(lname, "ucrtbase") || !strncmp(lname, "msvcr", 5))
         return "msvcrt";
-    if (!strncmp(lname, "api-ms-win-core-", 16) || !strncmp(lname, "ext-ms-win-", 11) ||
-        !strncmp(lname, "api-ms-win-", 11) || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase") ||
-        !strcmp(lname, "ntdll") || !strcmp(lname, "synchronization") || !strcmp(lname, "advapi32") ||
-        !strcmp(lname, "bcrypt") || !strcmp(lname, "powrprof") || !strcmp(lname, "version") || !strcmp(lname, "crypt32"))
+    if (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11)) {
+        /* API sets whose host lives in the user32 group: user, GDI, shell, COM/WinRT and the
+         * "downlevel" sets named after user32/shell32/shlwapi/ole32/oleaut32 */
+        static const char *const user_sets[] = { "-ntuser-", "-gdi-", "-shell-", "-shcore-", "-shlwapi-", "-com-", "-winrt-",
+            "-ole32-", "-oleaut32-", "-uxtheme-", "-dwmapi-", "-user32-", "-shell32-", "-ole-", "-imm-", "-dx-", "-kernel-user32" };
+        for (const char *u : user_sets) if (strstr(lname, u)) return "user32";
         return "kernel32";
-    if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "imm32") || !strcmp(lname, "dwmapi") ||
-        !strcmp(lname, "uxtheme") || !strcmp(lname, "shcore") || !strcmp(lname, "shell32") || !strcmp(lname, "ole32") ||
-        !strcmp(lname, "winmm") || !strcmp(lname, "setupapi") || !strcmp(lname, "ws2_32") ||
-        !strncmp(lname, "xinput", 6) || !strcmp(lname, "hid") || !strcmp(lname, "dbghelp") || !strcmp(lname, "avrt") ||
-        !strcmp(lname, "oleaut32") || !strcmp(lname, "shlwapi") || !strcmp(lname, "iphlpapi") || !strcmp(lname, "wsock32") ||
-        !strcmp(lname, "dwrite") || !strcmp(lname, "uiautomationcore") || !strcmp(lname, "dcomp"))
-        return "user32";
-    if (!strcmp(lname, "vulkan-1") || !strcmp(lname, "winevulkan")) return "vulkan-1";
+    }
+    if (!strncmp(lname, "xinput", 6)) return "user32";
+    for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }
 
@@ -103,7 +131,32 @@ static void base_name_lower(const char *in, char *out, size_t outsz, bool strip_
     if (strip_ext && i > 4 && !strcmp(out + i - 4, ".dll")) out[i - 4] = 0;
 }
 
+/* Programs import some system DLLs by ordinal only (ws2_32 #115 = WSAStartup, oleaut32 #6 =
+ * SysFreeString, comctl32 #17 = InitCommonControls). Builtins export names, so "#N" maps to the
+ * name through this table (gen/gen_ordinals.py) unless a table exports "#N" itself. */
+static const struct { const char *dll; WORD ordinal; const char *name; } ordinal_names[] = {
+#include "ordinals.inc"
+};
+static const char *ordinal_name(const char *lname, const char *func)
+{
+    if (func[0] != '#') return NULL;
+    WORD ord = (WORD)atoi(func + 1);
+    const char *dll = !strcmp(lname, "wsock32") ? "ws2_32" : lname;   /* wsock32 shares ws2_32's ordinals */
+    for (const auto &o : ordinal_names)
+        if (o.ordinal == ord && !strcmp(o.dll, dll)) return o.name;
+    return NULL;
+}
+static void *builtin_lookup_name(const char *dll, const char *func);
 void *tt_builtin_lookup(const char *dll, const char *func)
+{
+    void *fn = builtin_lookup_name(dll, func);
+    if (fn || func[0] != '#') return fn;
+    char lname[64];
+    base_name_lower(dll, lname, sizeof lname, true);
+    const char *name = ordinal_name(lname, func);
+    return name ? builtin_lookup_name(dll, name) : NULL;
+}
+static void *builtin_lookup_name(const char *dll, const char *func)
 {
     char lname[64];
     base_name_lower(dll, lname, sizeof lname, true);
@@ -260,6 +313,23 @@ static bool file_exists_ci(const char *dir, const char *name, char *out, size_t 
     return found;
 }
 
+/* AddDllDirectory / SetDllDirectory: searched right after the application directory */
+static char *user_dll_dirs[32];
+void *tt_dll_dir_add(const char *unix_dir)
+{
+    tt::ScopedLock l(tt_loader_lock);
+    for (int i = 0; i < 32; i++) if (!user_dll_dirs[i]) { user_dll_dirs[i] = strdup(unix_dir); return &user_dll_dirs[i]; }
+    return NULL;
+}
+bool tt_dll_dir_remove(void *cookie)
+{
+    tt::ScopedLock l(tt_loader_lock);
+    char **slot = (char **)cookie;
+    if (slot < user_dll_dirs || slot >= user_dll_dirs + 32 || !*slot) return false;
+    free(*slot); *slot = NULL;
+    return true;
+}
+
 static bool search_dll(const char *name, char *out, size_t outsz)
 {
     char fname[128];
@@ -270,6 +340,7 @@ static bool search_dll(const char *name, char *out, size_t outsz)
         char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
         if (file_exists_ci(dir, fname, out, outsz)) return true;
     }
+    for (char *d : user_dll_dirs) if (d && file_exists_ci(d, fname, out, outsz)) return true;
     if (tt_dll_path) {
         char *copy = strdup(tt_dll_path), *save = NULL;
         for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
@@ -329,7 +400,9 @@ static tt_module *map_pe(const char *path, DWORD *err)
     uint8_t *base = ((uint8_t*)mmap((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0));
     if (base == MAP_FAILED || base != (void *)oh->ImageBase) {
         if (base != MAP_FAILED) munmap(base, size);
-        if (!oh->DataDirectory[DIR_BASERELOC].Size || (nt->FileHeader.Characteristics & 1 /* RELOCS_STRIPPED */)) {
+        /* Windows refuses only images marked RELOCS_STRIPPED; one without that flag and without fixups
+         * (forwarder-only DLLs such as python3.dll) has nothing to patch and maps anywhere */
+        if (nt->FileHeader.Characteristics & 1 /* RELOCS_STRIPPED */) {
             tt_log("%s: preferred base %#llx unavailable and image has no relocations\n", path, (unsigned long long)oh->ImageBase);
             return bad();
         }
@@ -406,7 +479,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
 
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
     bool only_builtin = false;
-    for (int i = 0; builtin_only[i]; i++) if (!strcmp(lname, builtin_only[i])) only_builtin = true;
+    if (is_builtin_only(lname)) only_builtin = true;
     if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) only_builtin = true;
 
     char path[4096] = "";
@@ -480,7 +553,29 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
     return rva(m, f);
 }
 
-void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal) { return find_export(m, name, ordinal, 0); }
+/* Names Windows exports from kernelbase and the API sets only. kernel32 shares Titania's table, but
+ * GetProcAddress(kernel32, ...) must fail for them: programs probe kernel32 to choose a code path
+ * (VLC's DllMain only initialises its fallback when kernel32!WaitOnAddress is missing). Imports keep
+ * resolving: mingw's import libraries bind some of these to kernel32. */
+static const char *const kernelbase_only[] = {
+#include "kernelbase_only.inc"
+};
+static bool is_kernelbase_only(const char *name)
+{
+    size_t lo = 0, hi = sizeof kernelbase_only / sizeof *kernelbase_only;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        int c = strcmp(name, kernelbase_only[mid]);
+        if (!c) return true;
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return false;
+}
+void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
+{
+    if (name && m->builtin && !strcmp(m->name, "kernel32.dll") && is_kernelbase_only(name)) return NULL;
+    return find_export(m, name, ordinal, 0);
+}
 
 /* ------------------------------------------------------------------ imports */
 
@@ -492,9 +587,16 @@ static bool resolve_imports(tt_module *m)
         const char *dll = ((const char*)rva(m, d->Name));
         DWORD err = 0;
         tt_module *dep = tt_load_library(dll, &err);
-        if (!dep) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); return false; }
         uint64_t *iat = ((uint64_t*)rva(m, d->FirstThunk));
         uint64_t *ilt = d->OriginalFirstThunk ? (uint64_t *)rva(m, d->OriginalFirstThunk) : iat;
+        if (!dep && tt_list_imports) {            /* report the whole DLL as missing, keep scanning */
+            for (; *ilt; ilt++) {
+                if (*ilt >> 63) printf("%s!#%u\t%s\tmissing-dll\n", dll, (unsigned)(*ilt & 0xFFFF), m->name);
+                else printf("%s!%s\t%s\tmissing-dll\n", dll, (const char *)rva(m, (DWORD)*ilt) + 2, m->name);
+            }
+            continue;
+        }
+        if (!dep) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); return false; }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];
             if (*ilt >> 63) {
@@ -508,6 +610,7 @@ static bool resolve_imports(tt_module *m)
             }
             if (!fn) {
                 TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
+                if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", dll, fname, m->name);
                 fn = make_stub(dll, fname);
             }
             *iat = (uint64_t)fn;
@@ -580,10 +683,29 @@ static void init_module(tt_module *m)
     }
 }
 
+/* PEB.LoaderLock points at an RTL_CRITICAL_SECTION. The real lock is tt_loader_lock; this mirror
+ * shows its owner while DllMain and TLS callbacks run, so "do I hold the loader lock?" checks
+ * (Chromium's chrome_elf reads LoaderLock->OwningThread directly) see what they would on Windows. */
+struct rtl_cs { void *DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore; ULONG_PTR SpinCount; };
+static_assert(sizeof(rtl_cs) == 40, "RTL_CRITICAL_SECTION");
+static rtl_cs loader_lock_mirror = { NULL, -1, 0, NULL, NULL, 0 };
+static void loader_mirror_enter(void)
+{
+    HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + 8);   /* ClientId.UniqueThread */
+    if (!loader_lock_mirror.RecursionCount++) { loader_lock_mirror.OwningThread = me; loader_lock_mirror.LockCount = -2; }
+}
+static void loader_mirror_leave(void)
+{
+    if (!--loader_lock_mirror.RecursionCount) { loader_lock_mirror.OwningThread = NULL; loader_lock_mirror.LockCount = -1; }
+}
+void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + 0x110 /* PEB.LoaderLock */) = &loader_lock_mirror; }
+
 void tt_process_attach_all(void)
 {
     pthread_mutex_lock(&tt_loader_lock);
+    loader_mirror_enter();
     for (tt_module *m = tt_modules; m; m = m->next) init_module(m);
+    loader_mirror_leave();
     pthread_mutex_unlock(&tt_loader_lock);
 }
 
@@ -591,11 +713,13 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     (void)t;
     pthread_mutex_lock(&tt_loader_lock);
+    loader_mirror_enter();
     for (tt_module *m = tt_modules; m; m = m->next) {
         if (m->builtin || !m->initialized) continue;
         call_tls_callbacks(m, reason);
         if (m != tt_main_module && m->entry && !m->no_thread_calls) ((dllmain_t)m->entry)(m->base, reason, NULL);
     }
+    loader_mirror_leave();
     pthread_mutex_unlock(&tt_loader_lock);
 }
 
@@ -665,7 +789,7 @@ static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
     tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    void *p = ((uintptr_t)name >> 16) ? find_export(m, name, 0, 0) : find_export(m, NULL, (WORD)(uintptr_t)name, 0);
+    void *p = ((uintptr_t)name >> 16) ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     if (!p) {
         TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", m->name, ((uintptr_t)name >> 16) ? name : "#ord");
         tt_set_last_error(ERROR_PROC_NOT_FOUND);

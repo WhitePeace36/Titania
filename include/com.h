@@ -36,7 +36,15 @@ TT_GUID(IID_IUnknown, 0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 
 TT_GUID(IID_IClassFactory, 0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 /* PROPVARIANT (24 bytes on x64) and PROPERTYKEY */
-enum { VT_EMPTY = 0, VT_I4 = 3, VT_BOOL = 11, VT_UI4 = 19, VT_LPWSTR = 31, VT_CLSID = 72, VT_BLOB = 65 };
+/* VARTYPE values (wtypes.h), shared with VARIANT in oleauto.h */
+enum : unsigned short {
+    VT_EMPTY = 0, VT_NULL = 1, VT_I2 = 2, VT_I4 = 3, VT_R4 = 4, VT_R8 = 5, VT_CY = 6, VT_DATE = 7, VT_BSTR = 8,
+    VT_DISPATCH = 9, VT_ERROR = 10, VT_BOOL = 11, VT_VARIANT = 12, VT_UNKNOWN = 13, VT_DECIMAL = 14, VT_I1 = 16,
+    VT_UI1 = 17, VT_UI2 = 18, VT_UI4 = 19, VT_I8 = 20, VT_UI8 = 21, VT_INT = 22, VT_UINT = 23, VT_VOID = 24,
+    VT_HRESULT = 25, VT_PTR = 26, VT_SAFEARRAY = 27, VT_CARRAY = 28, VT_USERDEFINED = 29, VT_LPSTR = 30,
+    VT_LPWSTR = 31, VT_RECORD = 36, VT_INT_PTR = 37, VT_UINT_PTR = 38, VT_BLOB = 65, VT_CLSID = 72,
+    VT_VECTOR = 0x1000, VT_ARRAY = 0x2000, VT_BYREF = 0x4000, VT_TYPEMASK = 0x0fff,
+};
 struct PROPVARIANT {
     USHORT vt, r1, r2, r3;
     union {
@@ -48,11 +56,11 @@ static_assert(sizeof(PROPVARIANT) == 24);
 struct PROPERTYKEY { GUID fmtid; DWORD pid; };
 inline bool operator==(const PROPERTYKEY &a, const PROPERTYKEY &b) { return a.fmtid == b.fmtid && a.pid == b.pid; }
 
-/* CoTaskMemAlloc'd UTF-16 copy (callers free with CoTaskMemFree, which is free()) */
+/* CoTaskMemAlloc'd UTF-16 copy (callers free it with CoTaskMemFree: the process heap) */
 inline WCHAR *tt_co_wcsdup(const WCHAR *s)
 {
     size_t n = (tt_wcslen(s) + 1) * sizeof(WCHAR);
-    WCHAR *r = (WCHAR *)malloc(n);
+    WCHAR *r = (WCHAR *)tt_heap_alloc(n, false);
     memcpy(r, s, n);
     return r;
 }

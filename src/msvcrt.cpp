@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include <math.h>
+#include <fenv.h>
 #include <errno.h>
 #include <time.h>
 #include <ctype.h>
@@ -257,7 +258,8 @@ static WINAPI int tt___stdio_common_vsprintf(uint64_t opt, char *buf, size_t c, 
     free(s); return r;
 }
 static WINAPI int tt___stdio_common_vsprintf_s(uint64_t opt, char *buf, size_t c, const char *fmt, void *loc, uint64_t *args) { (void)opt; (void)loc; return tt_vsnprintf(buf, c, fmt, args); }
-static WINAPI int tt___stdio_common_vsnprintf_s(uint64_t opt, char *buf, size_t c, size_t cnt, const char *fmt, void *loc, uint64_t *args) { (void)opt; (void)loc; (void)cnt; return tt_vsnprintf(buf, c, fmt, args); }
+static WINAPI int tt__vsnprintf_s(char *buf, size_t size, size_t count, const char *fmt, uint64_t *args);
+static WINAPI int tt___stdio_common_vsnprintf_s(uint64_t opt, char *buf, size_t c, size_t cnt, const char *fmt, void *loc, uint64_t *args) { (void)opt; (void)loc; return tt__vsnprintf_s(buf, c, cnt, fmt, args); }
 static WINAPI int tt___stdio_common_vfwprintf(uint64_t opt, void *f, const WCHAR *fmt, void *loc, uint64_t *args) { (void)opt; (void)loc; return tt_vfwprintf(f, fmt, args); }
 static WINAPI int tt___stdio_common_vswprintf(uint64_t opt, WCHAR *buf, size_t c, const WCHAR *fmt, void *loc, uint64_t *args)
 { (void)loc; size_t n; WCHAR *w = format_w(fmt, args, &n); int r = copy_bounded_w(buf, c, w, n, (opt & 2) != 0); free(w); return r; }
@@ -555,13 +557,19 @@ static WINAPI WCHAR **tt____lc_locale_name_func(void) { static WCHAR *names[6]; 
 
 /* ------------------------------------------------------------------ memory */
 
-static WINAPI void *tt_malloc(size_t n) { return malloc(n ? n : 1); }
-static WINAPI void *tt_calloc(size_t a, size_t b) { return calloc(a ? a : 1, b ? b : 1); }
-static WINAPI void *tt_realloc(void *p, size_t n) { if (!n && p) { free(p); return NULL; } return realloc(p, n); }
-static WINAPI void tt_free(void *p) { free(p); }
-static WINAPI size_t tt__msize(void *p) { return malloc_usable_size(p); }
-static WINAPI void *tt__recalloc(void *p, size_t a, size_t b) { size_t old = p ? malloc_usable_size(p) : 0, n = a * b; void *q = realloc(p, n); if (q && n > old) memset((char *)q + old, 0, n - old); return q; }
-static WINAPI void *tt__expand(void *p, size_t n) { return n <= malloc_usable_size(p) ? p : NULL; }
+/* the CRT heap is the process heap (tt_heap_*, see kernel32.cpp), as in the UCRT and modern msvcrt */
+static WINAPI void *tt_malloc(size_t n) { void *p = tt_heap_alloc(n ? n : 1, false); if (!p) errno = ENOMEM; return p; }
+static WINAPI void *tt_calloc(size_t a, size_t b)
+{
+    size_t n;
+    if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; }
+    void *p = tt_heap_alloc(n ? n : 1, true); if (!p) errno = ENOMEM; return p;
+}
+static WINAPI void *tt_realloc(void *p, size_t n) { if (!n && p) { tt_heap_free(p); return NULL; } void *q = tt_heap_realloc(p, n, false); if (!q) errno = ENOMEM; return q; }
+static WINAPI void tt_free(void *p) { tt_heap_free(p); }
+static WINAPI size_t tt__msize(void *p) { return tt_heap_size(p); }
+static WINAPI void *tt__recalloc(void *p, size_t a, size_t b) { size_t n; if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; } return tt_heap_realloc(p, n ? n : 1, true); }
+static WINAPI void *tt__expand(void *p, size_t n) { return n <= tt_heap_size(p) ? p : NULL; }
 /* aligned blocks keep the original pointer just below the returned block so _aligned_free
  * and _aligned_realloc work on any alignment */
 static WINAPI void *tt__aligned_malloc(size_t n, size_t al)
@@ -825,10 +833,23 @@ static WINAPI WORD tt_wctype(const char *name) {
     if (name) for (auto &e : tab) if (!strcmp(name, e.n)) return e.m;
     return 0;
 }
-static WINAPI LONG tt_wcstol(const WCHAR *s, WCHAR **e, int b) { char *a = tt_w2u(s, -1), *ae; LONG r = tt_strtol(a, &ae, b); if (e) *e = (WCHAR *)s + (ae - a); free(a); return r; }
-static WINAPI ULONG tt_wcstoul(const WCHAR *s, WCHAR **e, int b) { char *a = tt_w2u(s, -1), *ae; ULONG r = tt_strtoul(a, &ae, b); if (e) *e = (WCHAR *)s + (ae - a); free(a); return r; }
-static WINAPI int64_t tt__wcstoi64(const WCHAR *s, WCHAR **e, int b) { char *a = tt_w2u(s, -1), *ae; int64_t r = strtoll(a, &ae, b); if (e) *e = (WCHAR *)s + (ae - a); free(a); return r; }
-static WINAPI double tt_wcstod(const WCHAR *s, WCHAR **e) { char *a = tt_w2u(s, -1), *ae; double r = strtod(a, &ae); if (e) *e = (WCHAR *)s + (ae - a); free(a); return r; }
+/* wide number parsing: digits, signs, prefixes and exponents are ASCII, so the ASCII prefix of
+ * the string parses with the narrow function and the end offset maps 1:1 to characters */
+static char *ascii_prefix(const WCHAR *s, char *small, size_t cap)
+{
+    size_t n = 0; while (s[n] && s[n] < 0x80) n++;
+    char *b = n < cap ? small : (char *)malloc(n + 1);
+    for (size_t i = 0; i < n; i++) b[i] = (char)s[i];
+    b[n] = 0;
+    return b;
+}
+#define WIDE_CONV(name, type, call) \
+    static WINAPI type name(const WCHAR *s, WCHAR **e, int b) \
+    { char sm[128], *a = ascii_prefix(s, sm, sizeof sm), *ae; type r = (type)call(a, &ae, b); if (e) *e = (WCHAR *)s + (ae - a); if (a != sm) free(a); return r; }
+WIDE_CONV(tt_wcstol, LONG, tt_strtol)
+WIDE_CONV(tt_wcstoul, ULONG, tt_strtoul)
+WIDE_CONV(tt__wcstoi64, int64_t, strtoll)
+static WINAPI double tt_wcstod(const WCHAR *s, WCHAR **e) { char sm[128], *a = ascii_prefix(s, sm, sizeof sm), *ae; double r = strtod(a, &ae); if (e) *e = (WCHAR *)s + (ae - a); if (a != sm) free(a); return r; }
 static WINAPI int tt__wtoi(const WCHAR *s) { return (int)tt_wcstol(s, NULL, 10); }
 static WINAPI LONG tt__wtol(const WCHAR *s) { return tt_wcstol(s, NULL, 10); }
 static WINAPI double tt__wtof(const WCHAR *s) { return tt_wcstod(s, NULL); }
@@ -1090,3 +1111,242 @@ TT_EXPORTS("msvcrt", crt_games,
     TT_X(_chsize), TT_X(_chsize_s), { "_timezone", (void *)&crt_timezone }, { "_daylight", (void *)&crt_daylight },
     { "_dstbias", (void *)&crt_dstbias }, { "_tzname", (void *)crt_tzname }, { "__p__timezone", (void *)tt___p__timezone },
     { "__p__daylight", (void *)tt___p__daylight }, { "__p__tzname", (void *)tt___p__tzname })
+
+/* ---- directory enumeration: _findfirst/_findnext/_findclose in all struct layouts ----
+ * msvcrt's _findfirst/_wfindfirst use 64-bit times with a 32-bit size on x64; the UCRT exports
+ * every combination explicitly. All are built on FindFirstFileW. */
+typedef struct { DWORD dwFileAttributes; DWORD ftC[2], ftA[2], ftW[2]; DWORD nFileSizeHigh, nFileSizeLow, r0, r1; WCHAR cFileName[260]; WCHAR cAlternateFileName[14]; DWORD x[3]; } crt_wfd;
+typedef HANDLE (WINAPI *FindFirstFileW_fn)(const WCHAR *, crt_wfd *);
+typedef BOOL (WINAPI *FindNextFileW_fn)(HANDLE, crt_wfd *);
+typedef BOOL (WINAPI *FindClose_fn)(HANDLE);
+static int64_t ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; return v ? (int64_t)(v / 10000000ull) - 11644473600LL : -1; }
+enum find_layout { F32, F32I64, F64I32, F64 };
+struct find_fields { unsigned attrib; int64_t tc, ta, tw; uint64_t size; const WCHAR *name; };
+/* write one entry into the caller's struct; wide selects the name type */
+static void find_store(void *out, find_layout L, bool wide, const find_fields &f)
+{
+    uint8_t *p = (uint8_t *)out;
+    *(unsigned *)p = f.attrib;
+    size_t name_off;
+    switch (L) {
+    case F32: *(int32_t *)(p + 4) = (int32_t)f.tc; *(int32_t *)(p + 8) = (int32_t)f.ta; *(int32_t *)(p + 12) = (int32_t)f.tw; *(uint32_t *)(p + 16) = (uint32_t)f.size; name_off = 20; break;
+    case F32I64: *(int32_t *)(p + 4) = (int32_t)f.tc; *(int32_t *)(p + 8) = (int32_t)f.ta; *(int32_t *)(p + 12) = (int32_t)f.tw; *(uint64_t *)(p + 16) = f.size; name_off = 24; break;
+    case F64I32: *(int64_t *)(p + 8) = f.tc; *(int64_t *)(p + 16) = f.ta; *(int64_t *)(p + 24) = f.tw; *(uint32_t *)(p + 32) = (uint32_t)f.size; name_off = 36; break;
+    default: *(int64_t *)(p + 8) = f.tc; *(int64_t *)(p + 16) = f.ta; *(int64_t *)(p + 24) = f.tw; *(uint64_t *)(p + 32) = f.size; name_off = 40; break;
+    }
+    if (wide) { size_t n = tt_wcslen(f.name); if (n > 259) n = 259; memcpy(p + name_off, f.name, n * 2); ((WCHAR *)(p + name_off))[n] = 0; }
+    else { char *u = tt_w2u(f.name, -1); snprintf((char *)(p + name_off), 260, "%s", u); free(u); }
+}
+static void find_fill(void *out, find_layout L, bool wide, const crt_wfd &w)
+{
+    find_fields f;
+    f.attrib = w.dwFileAttributes & 0x37;    /* _A_RDONLY|HIDDEN|SYSTEM|SUBDIR|ARCH */
+    f.tc = ft_to_time(w.ftC); f.ta = ft_to_time(w.ftA); f.tw = ft_to_time(w.ftW);
+    f.size = ((uint64_t)w.nFileSizeHigh << 32) | w.nFileSizeLow;
+    f.name = w.cFileName;
+    find_store(out, L, wide, f);
+}
+static intptr_t find_first(const WCHAR *spec, void *out, find_layout L, bool wide)
+{
+    static FindFirstFileW_fn ff = (FindFirstFileW_fn)tt_builtin_lookup("kernel32", "FindFirstFileW");
+    crt_wfd w;
+    HANDLE h = ff(spec, &w);
+    if (h == (HANDLE)(LONG_PTR)-1) { errno = ENOENT; return -1; }
+    find_fill(out, L, wide, w);
+    return (intptr_t)h;
+}
+static int find_next(intptr_t h, void *out, find_layout L, bool wide)
+{
+    static FindNextFileW_fn fn = (FindNextFileW_fn)tt_builtin_lookup("kernel32", "FindNextFileW");
+    crt_wfd w;
+    if (h == -1 || !fn((HANDLE)h, &w)) { errno = ENOENT; return -1; }
+    find_fill(out, L, wide, w);
+    return 0;
+}
+static WINAPI int tt__findclose(intptr_t h)
+{
+    static FindClose_fn fc = (FindClose_fn)tt_builtin_lookup("kernel32", "FindClose");
+    if (h == -1 || !fc((HANDLE)h)) { errno = ENOENT; return -1; }
+    return 0;
+}
+#define FIND_PAIR(suffix, layout)                                                                                         \
+    static WINAPI intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = tt_u2w(s, -1); intptr_t r = find_first(w, o, layout, false); free(w); return r; } \
+    static WINAPI int tt__findnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, false); }               \
+    static WINAPI intptr_t tt__wfindfirst##suffix(const WCHAR *s, void *o) { return find_first(s, o, layout, true); }    \
+    static WINAPI int tt__wfindnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, true); }
+FIND_PAIR(32, F32)
+FIND_PAIR(32i64, F32I64)
+FIND_PAIR(64i32, F64I32)
+FIND_PAIR(64, F64)
+
+/* ---- assorted UCRT/msvcrt entry points ---- */
+/* __dllonexit(fn, &begin, &end): the onexit table of a DLL linked against the old msvcrt */
+typedef void (__attribute__((ms_abi)) *onexit_fn)(void);
+static WINAPI onexit_fn tt___dllonexit(onexit_fn fn, onexit_fn **begin, onexit_fn **end)
+{
+    if (!fn || !begin || !end) return NULL;
+    size_t n = *begin ? (size_t)(*end - *begin) : 0;
+    onexit_fn *t = (onexit_fn *)tt_heap_realloc(*begin, (n + 1) * sizeof *t, false);
+    if (!t) return NULL;
+    t[n] = fn; *begin = t; *end = t + n + 1;
+    return fn;
+}
+static WINAPI WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n)
+{
+    typedef DWORD (WINAPI *gfpn_fn)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    static gfpn_fn gfpn = (gfpn_fn)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    WCHAR dot[] = { '.', 0 };
+    if (!path || !*path) path = dot;
+    DWORD need = gfpn(path, 0, NULL, NULL);
+    if (!need) { errno = ENOENT; return NULL; }
+    if (!buf) { buf = (WCHAR *)tt_heap_alloc(need * sizeof(WCHAR), false); n = need; }   /* freed with free() */
+    else if (n < need) { errno = ERANGE; return NULL; }
+    gfpn(path, (DWORD)n, buf, NULL);
+    return buf;
+}
+static WINAPI int tt___lconv_init(void) { return 0; }
+static WINAPI void tt__lock_locales(void) {}
+static WINAPI void tt__unlock_locales(void) {}
+/* the stream's buffer as the CRT sees it; Titania buffers in the host FILE, so it reads as empty */
+static WINAPI int tt__get_stream_buffer_pointers(void *f, char ***base, char ***ptr, int **count)
+{
+    if (!f) { errno = EINVAL; return EINVAL; }
+    msFILE *m = (msFILE *)f;
+    if (base) *base = &m->_base;
+    if (ptr) *ptr = &m->_ptr;
+    if (count) *count = &m->_cnt;
+    return 0;
+}
+/* sys_errlist: the CRT's messages, which follow the C library errno values */
+static int crt_sys_nerr = 44;
+static char *crt_sys_errlist[44];
+__attribute__((constructor)) static void crt_errlist_init(void)
+{
+    static const char *const msgs[44] = { "No error", "Operation not permitted", "No such file or directory", "No such process",
+        "Interrupted function call", "Input/output error", "No such device or address", "Arg list too long", "Exec format error",
+        "Bad file descriptor", "No child processes", "Resource temporarily unavailable", "Not enough space", "Permission denied",
+        "Bad address", "Unknown error", "Resource device", "File exists", "Improper link", "No such device", "Not a directory",
+        "Is a directory", "Invalid argument", "Too many open files in system", "Too many open files", "Inappropriate I/O control operation",
+        "Unknown error", "File too large", "No space left on device", "Invalid seek", "Read-only file system", "Too many links",
+        "Broken pipe", "Domain error", "Result too large", "Unknown error", "Resource deadlock avoided", "Unknown error",
+        "Filename too long", "No locks available", "Function not implemented", "Directory not empty", "Illegal byte sequence", "Unknown error" };
+    for (int i = 0; i < 44; i++) crt_sys_errlist[i] = (char *)msgs[i];
+}
+static WINAPI int *tt___sys_nerr(void) { return &crt_sys_nerr; }
+static WINAPI char **tt___sys_errlist(void) { return crt_sys_errlist; }
+/* lpCmdLine as WinMain receives it: the command line after the program name */
+template <class C> static C *after_program(C *s)
+{
+    if (!s) return s;
+    bool q = false;
+    while (*s && (q || (*s != ' ' && *s != '\t'))) { if (*s == '"') q = !q; s++; }
+    while (*s == ' ' || *s == '\t') s++;
+    return s;
+}
+static WINAPI WCHAR *tt__get_wide_winmain_command_line(void) { return after_program(tt_cmdline_w); }
+static WINAPI char *tt__get_narrow_winmain_command_line(void) { return after_program(tt_cmdline_a); }
+/* FLT_ROUNDS: 0 toward zero, 1 nearest, 2 up, 3 down */
+static WINAPI int tt___fpe_flt_rounds(void)
+{
+    switch (fegetround()) { case FE_TOWARDZERO: return 0; case FE_UPWARD: return 2; case FE_DOWNWARD: return 3; default: return 1; }
+}
+static WINAPI int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
+{
+    if (!n || !v) { errno = EINVAL; return EINVAL; }
+    char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
+    int r = tt__putenv_s(a, b); free(a); free(b);
+    return r;
+}
+static WINAPI int tt__wputenv(const WCHAR *s) { char *a = tt_w2u(s, -1); int r = tt__putenv(a); free(a); return r; }
+
+TT_EXPORTS("msvcrt", crt_find,
+    TT_X(_findfirst32), TT_X(_findnext32), TT_X(_wfindfirst32), TT_X(_wfindnext32), TT_X(_findfirst32i64), TT_X(_findnext32i64),
+    TT_X(_wfindfirst32i64), TT_X(_wfindnext32i64), TT_X(_findfirst64i32), TT_X(_findnext64i32), TT_X(_wfindfirst64i32),
+    TT_X(_wfindnext64i32), TT_X(_findfirst64), TT_X(_findnext64), TT_X(_wfindfirst64), TT_X(_wfindnext64), TT_X(_findclose),
+    /* msvcrt.dll names: _finddata_t = 64-bit times, 32-bit size; *i64 = 64-bit size */
+    { "_findfirst", (void *)tt__findfirst64i32 }, { "_findnext", (void *)tt__findnext64i32 },
+    { "_wfindfirst", (void *)tt__wfindfirst64i32 }, { "_wfindnext", (void *)tt__wfindnext64i32 },
+    { "_findfirsti64", (void *)tt__findfirst64 }, { "_findnexti64", (void *)tt__findnext64 },
+    { "_wfindfirsti64", (void *)tt__wfindfirst64 }, { "_wfindnexti64", (void *)tt__wfindnext64 },
+    TT_X(__dllonexit), TT_X(_wfullpath), TT_X(__lconv_init), TT_X(_lock_locales), TT_X(_unlock_locales),
+    TT_X(_get_stream_buffer_pointers), TT_X(__sys_nerr), TT_X(__sys_errlist), { "_sys_nerr", (void *)&crt_sys_nerr },
+    { "_sys_errlist", (void *)crt_sys_errlist }, TT_X(_get_wide_winmain_command_line), TT_X(_get_narrow_winmain_command_line),
+    TT_X(__fpe_flt_rounds), TT_X(_wputenv_s), TT_X(_wputenv))
+
+/* ---- UCRT accessors for the timezone globals (the UCRT exports functions, not data) ---- */
+static WINAPI long *tt___timezone(void) { return &crt_timezone; }
+static WINAPI int *tt___daylight(void) { return &crt_daylight; }
+static WINAPI long *tt___dstbias(void) { return &crt_dstbias; }
+static WINAPI char **tt___tzname(void) { return crt_tzname; }
+static WINAPI int tt__get_timezone(long *v) { if (!v) return EINVAL; *v = crt_timezone; return 0; }
+static WINAPI int tt__get_daylight(int *v) { if (!v) return EINVAL; *v = crt_daylight; return 0; }
+static WINAPI int tt__get_dstbias(long *v) { if (!v) return EINVAL; *v = crt_dstbias; return 0; }
+static WINAPI int tt__get_tzname(size_t *ret, char *buf, size_t n, int i)
+{
+    if (i < 0 || i > 1 || (!buf && n) || !ret) return EINVAL;
+    size_t l = strlen(crt_tzname[i]) + 1;
+    *ret = l;
+    if (!buf) return 0;
+    if (n < l) return ERANGE;
+    memcpy(buf, crt_tzname[i], l);
+    return 0;
+}
+/* per-thread invalid parameter handlers (the handler is never called: Titania's CRT reports errors through errno) */
+static thread_local void *crt_tl_ip_handler;
+static WINAPI void *tt__set_thread_local_invalid_parameter_handler(void *h) { void *o = crt_tl_ip_handler; crt_tl_ip_handler = h; return o; }
+static WINAPI void *tt__get_thread_local_invalid_parameter_handler(void) { return crt_tl_ip_handler; }
+TT_EXPORTS("msvcrt", crt_tz_ucrt,
+    TT_X(__timezone), TT_X(__daylight), TT_X(__dstbias), TT_X(__tzname), TT_X(_get_timezone), TT_X(_get_daylight),
+    TT_X(_get_dstbias), TT_X(_get_tzname), TT_X(_set_thread_local_invalid_parameter_handler),
+    TT_X(_get_thread_local_invalid_parameter_handler))
+
+/* The old msvcrt putc/getc macros work on FILE::_cnt/_ptr and call these when the count runs out.
+ * Titania never buffers in the FILE struct (_cnt stays 0), so every macro call lands here. */
+static WINAPI int tt__flsbuf(int c, void *f) { return tt_fputc(c & 0xff, f); }
+static WINAPI int tt__filbuf(void *f) { return tt_fgetc(f); }
+TT_EXPORTS("msvcrt", crt_macro_buf, TT_X(_flsbuf), TT_X(_filbuf))
+
+/* _snprintf_s family: at most min(count, size - 1) characters. count == _TRUNCATE: cut to fit,
+ * return -1 when cut. Otherwise output that fits neither count nor the buffer empties the
+ * buffer and sets ERANGE (the invalid-parameter path, without calling a handler). */
+template <class C> static int copy_secure(C *buf, size_t size, size_t count, const C *s, size_t n)
+{
+    if (!buf || !size) { errno = EINVAL; return -1; }
+    const size_t TRUNC = (size_t)-1;
+    if (count != TRUNC && count < size) {
+        size_t k = n < count ? n : count;
+        memcpy(buf, s, k * sizeof(C)); buf[k] = 0;
+        return n <= count ? (int)n : -1;
+    }
+    if (n < size) { memcpy(buf, s, (n + 1) * sizeof(C)); return (int)n; }
+    if (count == TRUNC) { memcpy(buf, s, (size - 1) * sizeof(C)); buf[size - 1] = 0; return -1; }
+    buf[0] = 0; errno = ERANGE;
+    return -1;
+}
+static WINAPI int tt__vsnwprintf_s(WCHAR *buf, size_t size, size_t count, const WCHAR *fmt, uint64_t *args)
+{ size_t n; WCHAR *w = format_w(fmt, args, &n); int r = copy_secure(buf, size, count, w, n); free(w); return r; }
+static WINAPI int tt__snwprintf_s(WCHAR *buf, size_t size, size_t count, const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt__vsnwprintf_s(buf, size, count, fmt, args); VA_END(); return r; }
+static WINAPI int tt__snprintf_s(char *buf, size_t size, size_t count, const char *fmt, ...) { VA_BEGIN(fmt); int r = tt__vsnprintf_s(buf, size, count, fmt, args); VA_END(); return r; }
+static WINAPI int tt__scwprintf(const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt__vscwprintf(fmt, args); VA_END(); return r; }
+static WINAPI int tt___stdio_common_vsnwprintf_s(uint64_t opt, WCHAR *buf, size_t size, size_t count, const WCHAR *fmt, void *loc, uint64_t *args)
+{ (void)opt; (void)loc; return tt__vsnwprintf_s(buf, size, count, fmt, args); }
+TT_EXPORTS("msvcrt", crt_secure_printf, TT_X(_vsnwprintf_s), TT_X(_snwprintf_s), TT_X(_snprintf_s), TT_X(_scwprintf), TT_X(__stdio_common_vsnwprintf_s))
+
+/* more of the integer/float conversion family; the _l variants ignore the locale (it does not
+ * affect integer parsing, and Titania's CRT keeps '.' as the decimal point) */
+WIDE_CONV(tt__wcstoui64, uint64_t, strtoull)
+static WINAPI int64_t tt__wtoi64(const WCHAR *s) { return tt__wcstoi64(s, NULL, 10); }
+static WINAPI float tt_wcstof(const WCHAR *s, WCHAR **e) { return (float)tt_wcstod(s, e); }
+static WINAPI int64_t tt__wcstoi64_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt__wcstoi64(s, e, b); }
+static WINAPI uint64_t tt__wcstoui64_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt__wcstoui64(s, e, b); }
+static WINAPI LONG tt__wcstol_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt_wcstol(s, e, b); }
+static WINAPI ULONG tt__wcstoul_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt_wcstoul(s, e, b); }
+static WINAPI double tt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { (void)l; return tt_wcstod(s, e); }
+static WINAPI int64_t tt__strtoi64_l(const char *s, char **e, int b, void *l) { (void)l; return strtoll(s, e, b); }
+static WINAPI uint64_t tt__strtoui64_l(const char *s, char **e, int b, void *l) { (void)l; return strtoull(s, e, b); }
+static WINAPI LONG tt__strtol_l(const char *s, char **e, int b, void *l) { (void)l; return tt_strtol(s, e, b); }
+static WINAPI ULONG tt__strtoul_l(const char *s, char **e, int b, void *l) { (void)l; return tt_strtoul(s, e, b); }
+TT_EXPORTS("msvcrt", crt_conv_more,
+    TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64), TT_X(wcstof),
+    TT_X(_wcstoi64_l), TT_X(_wcstoui64_l), TT_X(_wcstol_l), TT_X(_wcstoul_l), TT_X(_wcstod_l), TT_X(_strtoi64_l), TT_X(_strtoui64_l),
+    TT_X(_strtol_l), TT_X(_strtoul_l))

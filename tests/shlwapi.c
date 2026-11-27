@@ -1,0 +1,115 @@
+/* shlwapi Path*, Str*, SH*, color and stream functions; user32 wsprintf. Expected values follow
+ * Microsoft's documentation examples and Wine's shlwapi tests. */
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <shlwapi.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define WEQ(a, b) (!wcscmp((a), (b)))
+
+int main(void)
+{
+    WCHAR buf[MAX_PATH];
+
+    /* PathCombine / PathAppend / PathCanonicalize */
+    CHECK(PathCombineW(buf, L"C:\\dir", L"file.txt") && WEQ(buf, L"C:\\dir\\file.txt"));
+    CHECK(PathCombineW(buf, L"C:\\dir\\sub", L"..\\x") && WEQ(buf, L"C:\\dir\\x"));
+    CHECK(PathCombineW(buf, L"C:\\dir", L"D:\\abs") && WEQ(buf, L"D:\\abs"));
+    CHECK(PathCombineW(buf, L"C:\\dir\\sub", L"\\root") && WEQ(buf, L"C:\\root"));
+    wcscpy(buf, L"C:\\a"); CHECK(PathAppendW(buf, L"b\\c") && WEQ(buf, L"C:\\a\\b\\c"));
+    CHECK(PathCanonicalizeW(buf, L"C:\\a\\.\\b\\..\\c") && WEQ(buf, L"C:\\a\\c"));
+    CHECK(PathCanonicalizeW(buf, L"C:\\..") && WEQ(buf, L"C:\\"));
+
+    /* components */
+    CHECK(WEQ(PathFindFileNameW(L"C:\\dir\\file.txt"), L"file.txt"));
+    CHECK(WEQ(PathFindExtensionW(L"C:\\dir\\file.tar.gz"), L".gz"));
+    CHECK(WEQ(PathFindExtensionW(L"C:\\dir.x\\file"), L""));
+    wcscpy(buf, L"C:\\dir\\file.txt"); CHECK(PathRemoveFileSpecW(buf) && WEQ(buf, L"C:\\dir"));
+    wcscpy(buf, L"C:\\file.txt"); CHECK(PathRemoveFileSpecW(buf) && WEQ(buf, L"C:\\"));
+    wcscpy(buf, L"C:\\"); CHECK(!PathRemoveFileSpecW(buf) && WEQ(buf, L"C:\\"));
+    wcscpy(buf, L"C:\\dir\\file.txt"); PathStripPathW(buf); CHECK(WEQ(buf, L"file.txt"));
+    wcscpy(buf, L"C:\\dir\\file.txt"); PathRemoveExtensionW(buf); CHECK(WEQ(buf, L"C:\\dir\\file"));
+    wcscpy(buf, L"C:\\dir\\file.txt"); CHECK(PathRenameExtensionW(buf, L".doc") && WEQ(buf, L"C:\\dir\\file.doc"));
+    wcscpy(buf, L"C:\\dir"); CHECK(PathAddBackslashW(buf) && WEQ(buf, L"C:\\dir\\"));
+    PathRemoveBackslashW(buf); CHECK(WEQ(buf, L"C:\\dir"));
+    wcscpy(buf, L"C:\\"); PathRemoveBackslashW(buf); CHECK(WEQ(buf, L"C:\\"));
+    wcscpy(buf, L"C:\\dir\\file"); CHECK(PathStripToRootW(buf) && WEQ(buf, L"C:\\"));
+
+    /* predicates */
+    CHECK(PathIsRelativeW(L"dir\\file") && !PathIsRelativeW(L"C:\\x") && !PathIsRelativeW(L"\\x"));
+    CHECK(PathIsRootW(L"C:\\") && PathIsRootW(L"\\") && PathIsRootW(L"\\\\server\\share") && !PathIsRootW(L"C:\\dir"));
+    CHECK(PathIsUNCW(L"\\\\server\\share") && !PathIsUNCW(L"C:\\x"));
+    CHECK(PathIsURLW(L"http://example.com/") && !PathIsURLW(L"C:\\x"));
+    CHECK(PathGetDriveNumberW(L"d:\\x") == 3 && PathGetDriveNumberW(L"x") == -1);
+    CHECK(PathIsSameRootW(L"C:\\a", L"c:\\b") && !PathIsSameRootW(L"C:\\a", L"D:\\a"));
+    CHECK(PathMatchSpecW(L"file.TXT", L"*.txt") && PathMatchSpecW(L"a.c", L"*.h;*.c") && !PathMatchSpecW(L"a.cpp", L"*.c"));
+    CHECK(PathCommonPrefixW(L"C:\\win\\desktop\\temp.txt", L"c:\\win\\tray\\sample.txt", buf) == 6 && WEQ(buf, L"C:\\win"));
+    CHECK(PathRelativePathToW(buf, L"C:\\a\\b", FILE_ATTRIBUTE_DIRECTORY, L"C:\\a\\c\\f.txt", 0) && WEQ(buf, L"..\\c\\f.txt"));
+    CHECK(WEQ(PathGetArgsW(L"\"C:\\Program Files\\x.exe\" -a -b"), L"-a -b"));
+    wcscpy(buf, L"C:\\Program Files"); CHECK(PathQuoteSpacesW(buf) && WEQ(buf, L"\"C:\\Program Files\""));
+    PathUnquoteSpacesW(buf); CHECK(WEQ(buf, L"C:\\Program Files"));
+
+    /* file system */
+    GetModuleFileNameW(NULL, buf, MAX_PATH);
+    CHECK(PathFileExistsW(buf) && !PathIsDirectoryW(buf));
+    PathRemoveFileSpecW(buf);
+    CHECK(PathIsDirectoryW(buf) && !PathFileExistsW(L"C:\\definitely\\not\\here.txt"));
+
+    /* Str* */
+    CHECK(StrCmpIW(L"Hello", L"hELLO") == 0 && StrCmpW(L"a", L"b") < 0 && StrCmpNIW(L"abcX", L"ABCY", 3) == 0);
+    CHECK(WEQ(StrStrIW(L"Hello World", L"WORLD"), L"World"));
+    const WCHAR *hay = L"abcABCabc";
+    CHECK(StrRStrIW(hay, NULL, L"ABC") == hay + 6);
+    CHECK(WEQ(StrChrW(L"a,b", L','), L",b") && WEQ(StrRChrW(L"a,b,c", NULL, L','), L",c"));
+    CHECK(StrToIntW(L"  -42x") == -42);
+    int v; CHECK(StrToIntExW(L"0x1F", STIF_SUPPORT_HEX, &v) && v == 31);
+    CHECK(StrCmpLogicalW(L"file2", L"file10") < 0 && StrCmpLogicalW(L"File10", L"file10") == 0);
+    WCHAR *d = StrDupW(L"dup"); CHECK(d && WEQ(d, L"dup")); LocalFree(d);
+    wcscpy(buf, L"  trim  "); CHECK(StrTrimW(buf, L" ") && WEQ(buf, L"trim"));
+    CHECK(StrFormatByteSizeW(532, buf, MAX_PATH) && WEQ(buf, L"532 bytes"));
+    CHECK(StrFormatByteSizeW(1340, buf, MAX_PATH) && WEQ(buf, L"1.30 KB"));
+    CHECK(StrFormatByteSizeW(2400016, buf, MAX_PATH) && WEQ(buf, L"2.28 MB"));
+    CHECK(wnsprintfW(buf, 8, L"%d-%s", 12345, L"abcdef") == -1 && wcslen(buf) == 7);
+    CHECK(wsprintfW(buf, L"%d:%04x:%s", 7, 0xab, L"w") == 8 && WEQ(buf, L"7:00ab:w"));
+    char abuf[64]; CHECK(wsprintfA(abuf, "%s=%u", "n", 5u) == 3 && !strcmp(abuf, "n=5"));
+
+    /* registry helpers */
+    DWORD val = 77, type = 0, size = sizeof val, out = 0;
+    CHECK(SHSetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi", L"N", REG_DWORD, &val, sizeof val) == ERROR_SUCCESS);
+    CHECK(SHGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi", L"N", &type, &out, &size) == ERROR_SUCCESS && type == REG_DWORD && out == 77);
+    CHECK(SHDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi") == ERROR_SUCCESS);
+    CHECK(SHGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi", L"N", &type, &out, &size) == ERROR_FILE_NOT_FOUND);
+
+    /* colors: round trip through HLS */
+    WORD h, l, s;
+    ColorRGBToHLS(RGB(255, 0, 0), &h, &l, &s);
+    CHECK(h == 0 && l == 120 && s == 240);
+    CHECK(ColorHLSToRGB(0, 120, 240) == RGB(255, 0, 0) && ColorHLSToRGB(80, 120, 240) == RGB(0, 255, 0));
+    CHECK(ColorHLSToRGB(0, 240, 0) == RGB(255, 255, 255));
+
+    /* streams */
+    IStream *st = SHCreateMemStream((const BYTE *)"hello", 5);
+    char rb[8] = { 0 }; ULONG got = 0; LARGE_INTEGER zero = { 0 }; ULARGE_INTEGER pos;
+    CHECK(st && st->lpVtbl->Read(st, rb, 8, &got) == S_FALSE && got == 5 && !memcmp(rb, "hello", 5));
+    CHECK(st->lpVtbl->Seek(st, zero, STREAM_SEEK_END, &pos) == S_OK && pos.QuadPart == 5);
+    st->lpVtbl->Write(st, "!", 1, NULL);
+    STATSTG ss; CHECK(st->lpVtbl->Stat(st, &ss, STATFLAG_NONAME) == S_OK && ss.cbSize.QuadPart == 6);
+    st->lpVtbl->Release(st);
+    IStream *fs = NULL;
+    CHECK(SHCreateStreamOnFileW(L"shlwapi_stream.bin", STGM_CREATE | STGM_READWRITE, &fs) == S_OK && fs);
+    if (fs) {
+        CHECK(fs->lpVtbl->Write(fs, "data", 4, &got) == S_OK && got == 4);
+        fs->lpVtbl->Seek(fs, zero, STREAM_SEEK_SET, NULL);
+        memset(rb, 0, sizeof rb);
+        CHECK(fs->lpVtbl->Read(fs, rb, 4, &got) == S_OK && !memcmp(rb, "data", 4));
+        fs->lpVtbl->Release(fs);
+    }
+    CHECK(DeleteFileW(L"shlwapi_stream.bin"));
+    CHECK(SHCreateStreamOnFileW(L"missing_dir\\x.bin", STGM_READ, &fs) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) ||
+          SHCreateStreamOnFileW(L"missing_dir\\x.bin", STGM_READ, &fs) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+
+    if (!fails) printf("SHLWAPI OK\n");
+    return fails;
+}

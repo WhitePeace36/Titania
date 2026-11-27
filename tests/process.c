@@ -1,0 +1,121 @@
+/* CreateProcess, process handles and job objects. The test starts itself as the child. */
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+#include <windows.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static WCHAR self[MAX_PATH];
+
+static int child(int argc, wchar_t **argv)
+{
+    const wchar_t *mode = argv[2];
+    if (!wcscmp(mode, L"echo")) {
+        /* the command line arrives exactly; argv follows the MSVC quoting rules */
+        WCHAR env[64] = L"";
+        GetEnvironmentVariableW(L"TT_SPAWN_TEST", env, 64);
+        WCHAR cwd[MAX_PATH]; GetCurrentDirectoryW(MAX_PATH, cwd);
+        const WCHAR *leaf = wcsrchr(cwd, L'\\');
+        printf("argc=%d a3=[%ls] a4=[%ls] a5=[%ls] env=[%ls] path=%d cwd=%ls\n", argc, argv[3], argv[4], argv[5], env,
+               GetEnvironmentVariableW(L"PATH", NULL, 0) > 0, leaf ? leaf + 1 : cwd);
+        fflush(stdout);
+        return 0x12345678;
+    }
+    if (!wcscmp(mode, L"touch")) { CloseHandle(CreateFileW(argv[3], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)); return 5; }
+    if (!wcscmp(mode, L"sleep")) { Sleep(30000); return 1; }
+    return 99;
+}
+
+static BOOL spawn(const WCHAR *args, DWORD flags, void *env, const WCHAR *dir, STARTUPINFOW *si, PROCESS_INFORMATION *pi)
+{
+    WCHAR cmd[1024]; swprintf(cmd, 1024, L"\"%ls\" child %ls", self, args);
+    STARTUPINFOW def = { sizeof def };
+    return CreateProcessW(NULL, cmd, NULL, NULL, si != NULL, flags, env, dir, si ? si : &def, pi);
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+    if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    PROCESS_INFORMATION pi; DWORD code = 0;
+
+    /* stdout through a pipe, an explicit environment block, a working directory, a 32-bit exit code */
+    {
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE rd, wr; CHECK(CreatePipe(&rd, &wr, &sa, 0));
+        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si = { sizeof si }; si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = wr; si.hStdError = wr;
+        static const WCHAR env[] = L"TT_SPAWN_TEST=hello world\0PATH=C:\\windows\\system32\0\0";
+        CreateDirectoryW(L"spawn_dir", NULL);
+        CHECK(spawn(L"echo \"a b\" c\\\"d \"e\\\\\"", CREATE_UNICODE_ENVIRONMENT, (void *)env, L"spawn_dir", &si, &pi));
+        CloseHandle(wr);
+        char out[512] = ""; DWORD got = 0, n;
+        while (got < sizeof out - 1 && ReadFile(rd, out + got, sizeof out - 1 - got, &n, NULL) && n) got += n;
+        out[got] = 0;
+        CloseHandle(rd);
+        CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 0x12345678);
+        CHECK(GetProcessId(pi.hProcess) == pi.dwProcessId && pi.dwProcessId != GetCurrentProcessId());
+        CHECK(strstr(out, "argc=6 a3=[a b] a4=[c\"d] a5=[e\\] env=[hello world] path=1 cwd=spawn_dir") != NULL);
+        if (fails) printf("child said: %s", out);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        RemoveDirectoryW(L"spawn_dir");
+    }
+
+    /* CREATE_SUSPENDED: nothing runs before ResumeThread */
+    {
+        DeleteFileW(L"spawn_touched");
+        CHECK(spawn(L"touch spawn_touched", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
+        CHECK(WaitForSingleObject(pi.hProcess, 500) == WAIT_TIMEOUT);
+        CHECK(GetFileAttributesW(L"spawn_touched") == INVALID_FILE_ATTRIBUTES);
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == STILL_ACTIVE);
+        CHECK(ResumeThread(pi.hThread) == 1);
+        CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 5);
+        CHECK(DeleteFileW(L"spawn_touched"));
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+
+    /* TerminateProcess sets the exit code; OpenProcess on the child waits too */
+    {
+        CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+        HANDLE again = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+        CHECK(again != NULL);
+        CHECK(TerminateProcess(pi.hProcess, 77));
+        CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 77);
+        CHECK(again && WaitForSingleObject(again, 5000) == WAIT_OBJECT_0);
+        if (again) CloseHandle(again);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+
+    /* a kill-on-close job ends its members when the last handle closes */
+    {
+        HANDLE job = CreateJobObjectW(NULL, NULL);
+        CHECK(job != NULL);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li));
+        CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+        CHECK(AssignProcessToJobObject(job, pi.hProcess));
+        BOOL in = FALSE; CHECK(IsProcessInJob(pi.hProcess, job, &in) && in);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION q; DWORD rl = 0;
+        CHECK(QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &q, sizeof q, &rl) &&
+              q.BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+        CloseHandle(job);
+        CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+
+    /* errors */
+    WCHAR bad[] = L"C:\\no\\such\\program.exe";
+    STARTUPINFOW si = { sizeof si };
+    CHECK(!CreateProcessW(NULL, bad, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(OpenProcess(SYNCHRONIZE, FALSE, 0x7FFFFFF0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    if (!fails) printf("PROCESS OK\n");
+    return fails;
+}

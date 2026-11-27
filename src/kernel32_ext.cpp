@@ -1,0 +1,1109 @@
+/*
+ * kernel32 / kernelbase / psapi functions programs commonly import, found by scanning real
+ * software with `titania --imports` (Chromium, Electron, Unity, Godot, Python, Paint.NET, VLC, ...):
+ * toolhelp snapshots, psapi, own-process memory access, stack limits, processor groups,
+ * process-thread attribute lists, power requests, geo ids, links, logical drives, SearchPath,
+ * DLL directories, date/time formatting, locale enumeration, time-zone conversion, console input.
+ *
+ * Titania runs one Windows process, so process enumeration reports exactly that process.
+ * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
+ */
+#include "titania.h"
+#include <dirent.h>
+#include <sys/resource.h>
+#include <sys/sysinfo.h>
+#include <sys/uio.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <wctype.h>
+#include <errno.h>
+#include <unistd.h>
+
+namespace {
+
+struct FILETIME_ { DWORD lo, hi; };
+struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
+struct TIME_ZONE_INFORMATION_ { LONG Bias; WCHAR StandardName[32]; SYSTEMTIME_ StandardDate; LONG StandardBias;
+                                WCHAR DaylightName[32]; SYSTEMTIME_ DaylightDate; LONG DaylightBias; };
+
+/* other builtin exports, called through their ms_abi entry points */
+template <class F> F k32(const char *name)
+{
+    return (F)tt_builtin_lookup("kernel32", name);
+}
+#define K32(var, type, name) static type var = k32<type>(name)
+
+DWORD set_error_ret(DWORD e, DWORD ret) { tt_set_last_error(e); return ret; }
+
+/* copy a UTF-16 result into (buf, len) Win32-style: len 0 = query, returns chars incl. NUL */
+int put_wide(const WCHAR *s, size_t n, WCHAR *buf, int len)
+{
+    if (!len) return (int)n + 1;
+    if ((size_t)len < n + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    memcpy(buf, s, n * 2); buf[n] = 0;
+    return (int)n + 1;
+}
+int wide_to_ansi(const WCHAR *w, int wlen, char *buf, int len)
+{
+    char *u = tt_w2u(w, wlen);
+    int n = (int)strlen(u);
+    if (!len) { free(u); return n + 1; }
+    if (len < n + 1) { free(u); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    memcpy(buf, u, n + 1); free(u);
+    return n + 1;
+}
+
+} // namespace
+
+/* ------------------------------------------------------------------ small kernel32 functions */
+
+static WINAPI BOOL tt_AreFileApisANSI(void) { return TRUE; }
+static WINAPI void tt_SetFileApisToANSI(void) {}
+static WINAPI void tt_SetFileApisToOEM(void) {}
+/* (a*b)/c with rounding half away from zero; -1 on division by zero or overflow */
+static WINAPI int tt_MulDiv(int a, int b, int c)
+{
+    if (!c) return -1;
+    int64_t p = (int64_t)a * b;
+    bool neg = (p < 0) != (c < 0);
+    uint64_t up = p < 0 ? (uint64_t)-p : (uint64_t)p, uc = c < 0 ? (uint64_t)-(int64_t)c : (uint64_t)c;
+    uint64_t q = (up + uc / 2) / uc;
+    if (q > (uint64_t)INT32_MAX + (neg ? 1 : 0)) return -1;
+    return neg ? -(int)q : (int)q;
+}
+static WINAPI void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *high)
+{
+    tt_thread *t = tt_current();
+    if (t && t->stack_base && t->stack_limit) { *low = (ULONG_PTR)t->stack_limit; *high = (ULONG_PTR)t->stack_base; return; }
+    pthread_attr_t a; void *addr; size_t sz;
+    if (!pthread_getattr_np(pthread_self(), &a) && !pthread_attr_getstack(&a, &addr, &sz)) {
+        *low = (ULONG_PTR)addr; *high = (ULONG_PTR)addr + sz;
+        pthread_attr_destroy(&a);
+        return;
+    }
+    *low = *high = 0;
+}
+/* Windows reserves this much stack for stack-overflow handling; signals run on the alternate stack here */
+static thread_local ULONG stack_guarantee;
+static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
+{
+    if (!size) return FALSE;
+    ULONG old = stack_guarantee;
+    if (*size) stack_guarantee = *size;
+    *size = old;
+    return TRUE;
+}
+struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
+static ULONG_PTR all_cpus(void) { int n = get_nprocs(); return n >= 64 ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1; }
+static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
+{
+    (void)h;
+    if (!ga) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    memset(ga, 0, sizeof *ga); ga->Mask = all_cpus();
+    return TRUE;
+}
+static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga, GROUP_AFFINITY_ *prev)
+{
+    (void)h; (void)ga;
+    if (prev) { memset(prev, 0, sizeof *prev); prev->Mask = all_cpus(); }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *groups)
+{
+    (void)h;
+    if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (*count < 1) { *count = 1; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    *count = 1; groups[0] = 0;
+    return TRUE;
+}
+static WINAPI WORD tt_GetActiveProcessorGroupCount(void) { return 1; }
+static WINAPI WORD tt_GetMaximumProcessorGroupCount(void) { return 1; }
+static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs() : 0; }
+static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : 0; }
+struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
+static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p) { (void)h; (void)p; return 0; }
+static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, PROCESSOR_NUMBER_ *prev) { (void)h; (void)p; if (prev) memset(prev, 0, sizeof *prev); return TRUE; }
+static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p) { (void)h; if (p) memset(p, 0, sizeof *p); return TRUE; }
+static WINAPI void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p) { if (p) { int c = sched_getcpu(); p->Group = 0; p->Number = (BYTE)(c < 0 ? 0 : c); p->Reserved = 0; } }
+
+/* ProcThreadAttributeList: an opaque buffer the caller allocates; CreateProcess reads it */
+struct attr_list { DWORD count, used; struct { DWORD_PTR attr; void *value; SIZE_T size; } a[1]; };
+static WINAPI BOOL tt_InitializeProcThreadAttributeList(attr_list *l, DWORD count, DWORD flags, SIZE_T *size)
+{
+    SIZE_T need = sizeof(attr_list) + (count ? count - 1 : 0) * sizeof(l->a[0]);
+    if (flags || !size) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!l || *size < need) { *size = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    l->count = count; l->used = 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_UpdateProcThreadAttribute(attr_list *l, DWORD flags, DWORD_PTR attr, void *value, SIZE_T size, void *prev, SIZE_T *ret)
+{
+    (void)flags; (void)prev; (void)ret;
+    if (!l || l->used >= l->count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    l->a[l->used].attr = attr; l->a[l->used].value = value; l->a[l->used].size = size; l->used++;
+    return TRUE;
+}
+static WINAPI void tt_DeleteProcThreadAttributeList(attr_list *l) { (void)l; }
+
+static WINAPI BOOL tt_HeapQueryInformation(HANDLE h, int cls, void *info, SIZE_T len, SIZE_T *ret)
+{
+    (void)h;
+    if (cls != 0 /* HeapCompatibilityInformation */) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (ret) *ret = sizeof(ULONG);
+    if (len < sizeof(ULONG) || !info) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    *(ULONG *)info = 2;   /* low-fragmentation heap */
+    return TRUE;
+}
+
+/* power requests: keep the screen awake through the same path as SetThreadExecutionState */
+static void power_destroy(void *) {}
+static WINAPI HANDLE tt_PowerCreateRequest(void *ctx)
+{
+    (void)ctx;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.destroy = power_destroy;
+    return tt_handle_alloc(o);
+}
+static WINAPI BOOL tt_PowerSetRequest(HANDLE h, int type)
+{
+    (void)h;
+    typedef DWORD (WINAPI *ste_fn)(DWORD);
+    K32(ste, ste_fn, "SetThreadExecutionState");
+    if (ste && (type == 0 /* PowerRequestDisplayRequired */ || type == 1 /* SystemRequired */))
+        ste(0x80000000u | (type == 0 ? 0x2u : 0x1u));   /* ES_CONTINUOUS | DISPLAY/SYSTEM_REQUIRED */
+    return TRUE;
+}
+static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
+{
+    (void)h; (void)type;
+    typedef DWORD (WINAPI *ste_fn)(DWORD);
+    K32(ste, ste_fn, "SetThreadExecutionState");
+    if (ste) ste(0x80000000u);
+    return TRUE;
+}
+
+/* geo ids: United States, matching the en-US locale */
+static WINAPI LONG tt_GetUserGeoID(DWORD cls) { (void)cls; return 244; }
+static WINAPI int tt_GetGeoInfoW(LONG id, DWORD type, WCHAR *buf, int len, WORD lang)
+{
+    (void)lang;
+    if (id != 244) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    const char *v = NULL;
+    switch (type) {
+    case 1: v = "39.45"; break;               /* GEO_LATITUDE */
+    case 2: v = "-98.908"; break;             /* GEO_LONGITUDE */
+    case 4: v = "US"; break;                  /* GEO_ISO2 */
+    case 5: v = "USA"; break;                 /* GEO_ISO3 */
+    case 6: v = "1"; break;                   /* GEO_RFC1766 */
+    case 7: v = "0409"; break;                /* GEO_LCID */
+    case 8: case 13: v = "United States"; break;   /* GEO_FRIENDLYNAME / OFFICIALNAME */
+    case 12: v = "840"; break;                /* GEO_ISO_UN_NUMBER */
+    case 14: v = "USD"; break;                /* GEO_CURRENCYCODE */
+    case 15: v = "$"; break;                  /* GEO_CURRENCYSYMBOL */
+    case 9: v = "244"; break;                 /* GEO_NATION */
+    default: return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    }
+    WCHAR w[32]; size_t n = 0;
+    for (; v[n]; n++) w[n] = (WCHAR)v[n];
+    return put_wide(w, n, buf, len);
+}
+static WINAPI int tt_GetUserDefaultGeoName(WCHAR *buf, int len) { WCHAR us[] = { 'U', 'S' }; return put_wide(us, 2, buf, len); }
+
+static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n) { if (n && list) list[0] = (DWORD)getpid(); return 1; }
+
+/* ------------------------------------------------------------------ links, drives, search path */
+
+static char *w2unix(const WCHAR *w) { char *u = tt_w2u(w, -1); char *x = tt_win_to_unix(u); free(u); return x; }
+static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
+{
+    (void)sa;
+    char *l = w2unix(link), *t = w2unix(target);
+    int r = ::link(t, l), e = errno;
+    free(l); free(t);
+    if (r) return set_error_ret(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e), FALSE);
+    return TRUE;
+}
+static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void *sa)
+{
+    WCHAR *l = tt_u2w(link, -1), *t = tt_u2w(target, -1); BOOL r = tt_CreateHardLinkW(l, t, sa); free(l); free(t); return r;
+}
+/* relative targets stay relative (with '/' separators); absolute ones are translated */
+static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *target, DWORD flags)
+{
+    (void)flags;   /* SYMBOLIC_LINK_FLAG_DIRECTORY: POSIX symlinks are untyped */
+    char *l = w2unix(link), *t;
+    char *tu = tt_w2u(target, -1);
+    bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
+    if (absolute) { t = tt_win_to_unix(tu); free(tu); }
+    else { t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/'; }
+    int r = symlink(t, l), e = errno;
+    free(l); free(t);
+    if (r) { tt_set_last_error(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e)); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_CreateSymbolicLinkA(const char *link, const char *target, DWORD flags)
+{
+    WCHAR *l = tt_u2w(link, -1), *t = tt_u2w(target, -1); BOOLEAN r = tt_CreateSymbolicLinkW(l, t, flags); free(l); free(t); return r;
+}
+/* "C:\\\0Z:\\\0\0" from the GetLogicalDrives mask */
+static WINAPI DWORD tt_GetLogicalDriveStringsW(DWORD len, WCHAR *buf)
+{
+    typedef DWORD (WINAPI *gld_fn)(void);
+    K32(gld, gld_fn, "GetLogicalDrives");
+    DWORD mask = gld ? gld() : (1u << 2), need = 0;
+    for (int i = 0; i < 26; i++) if (mask & (1u << i)) need += 4;
+    if (len < need + 1) return need + 1;
+    DWORD o = 0;
+    for (int i = 0; i < 26; i++) if (mask & (1u << i)) { buf[o++] = (WCHAR)('A' + i); buf[o++] = ':'; buf[o++] = '\\'; buf[o++] = 0; }
+    buf[o] = 0;
+    return need;
+}
+static WINAPI DWORD tt_GetLogicalDriveStringsA(DWORD len, char *buf)
+{
+    WCHAR w[26 * 4 + 1]; DWORD n = tt_GetLogicalDriveStringsW(sizeof w / 2, w);
+    if (len < n + 1) return n + 1;
+    for (DWORD i = 0; i <= n; i++) buf[i] = (char)w[i];
+    return n;
+}
+
+static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const WCHAR *ext, DWORD len, WCHAR *buf, WCHAR **part)
+{
+    typedef DWORD (WINAPI *gfa_fn)(const WCHAR *);
+    typedef DWORD (WINAPI *gfpn_fn)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    typedef DWORD (WINAPI *gmfn_fn)(HMODULE, WCHAR *, DWORD);
+    typedef UINT (WINAPI *gsd_fn)(WCHAR *, UINT);
+    typedef DWORD (WINAPI *gev_fn)(const WCHAR *, WCHAR *, DWORD);
+    K32(gfa, gfa_fn, "GetFileAttributesW"); K32(gfpn, gfpn_fn, "GetFullPathNameW"); K32(gmfn, gmfn_fn, "GetModuleFileNameW");
+    K32(gsd, gsd_fn, "GetSystemDirectoryW"); K32(gwd, gsd_fn, "GetWindowsDirectoryW"); K32(gev, gev_fn, "GetEnvironmentVariableW");
+    if (!file || !*file) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    size_t fl = tt_wcslen(file);
+    bool has_ext = false;
+    for (size_t i = fl; i-- > 0 && file[i] != '\\' && file[i] != '/';) if (file[i] == '.') { has_ext = true; break; }
+    WCHAR cand[2048];
+    auto try_one = [&](const WCHAR *dir, size_t dl) -> DWORD {
+        size_t o = 0;
+        if (dl) { if (dl > 1500) return 0; memcpy(cand, dir, dl * 2); o = dl; if (cand[o - 1] != '\\' && cand[o - 1] != '/') cand[o++] = '\\'; }
+        if (o + fl + 16 > 2048) return 0;
+        memcpy(cand + o, file, fl * 2); o += fl;
+        if (!has_ext && ext) { size_t el = tt_wcslen(ext); if (o + el < 2040) { memcpy(cand + o, ext, el * 2); o += el; } }
+        cand[o] = 0;
+        DWORD a = gfa ? gfa(cand) : (DWORD)-1;
+        if (a == (DWORD)-1 || (a & 0x10 /* directory */)) return 0;
+        return gfpn ? gfpn(cand, len, buf, part) : 0;
+    };
+    bool qualified = false;
+    for (size_t i = 0; i < fl; i++) if (file[i] == '\\' || file[i] == '/' || file[i] == ':') qualified = true;
+    if (qualified) { DWORD r = try_one(NULL, 0); return r ? r : set_error_ret(ERROR_FILE_NOT_FOUND, 0); }
+    auto try_list = [&](const WCHAR *list) -> DWORD {
+        for (const WCHAR *p = list; p && *p;) {
+            const WCHAR *e = p; while (*e && *e != ';') e++;
+            if (e > p) { DWORD r = try_one(p, (size_t)(e - p)); if (r) return r; }
+            p = *e ? e + 1 : e;
+        }
+        return 0;
+    };
+    if (path) { DWORD r = try_list(path); return r ? r : set_error_ret(ERROR_FILE_NOT_FOUND, 0); }
+    WCHAR dir[1024]; DWORD n;
+    if (gmfn && (n = gmfn(NULL, dir, 1024)) && n < 1024) { while (n && dir[n - 1] != '\\') n--; DWORD r = n ? try_one(dir, n) : 0; if (r) return r; }
+    { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; }
+    if (gsd && (n = gsd(dir, 1024))) { DWORD r = try_one(dir, n); if (r) return r; }
+    if (gwd && (n = gwd(dir, 1024))) { DWORD r = try_one(dir, n); if (r) return r; }
+    WCHAR pathvar[8192], name[] = { 'P', 'A', 'T', 'H', 0 };
+    if (gev && gev(name, pathvar, 8192) - 1 < 8191) { DWORD r = try_list(pathvar); if (r) return r; }
+    return set_error_ret(ERROR_FILE_NOT_FOUND, 0);
+}
+static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const char *ext, DWORD len, char *buf, char **part)
+{
+    WCHAR *p = path ? tt_u2w(path, -1) : NULL, *f = file ? tt_u2w(file, -1) : NULL, *e = ext ? tt_u2w(ext, -1) : NULL, w[2048], *wp;
+    DWORD n = tt_SearchPathW(p, f, e, 2048, w, &wp);
+    free(p); free(f); free(e);
+    if (!n || n >= 2048) return n;
+    int r = wide_to_ansi(w, (int)n, buf, (int)len);
+    if (!r) return (DWORD)wide_to_ansi(w, (int)n, NULL, 0);
+    if (part) { char *s = strrchr(buf, '\\'); *part = s ? s + 1 : buf; }
+    return (DWORD)r - 1;
+}
+
+extern void *tt_dll_dir_add(const char *unix_dir);
+extern bool tt_dll_dir_remove(void *cookie);
+static WINAPI void *tt_AddDllDirectory(const WCHAR *dir)
+{
+    if (!dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char *u = w2unix(dir);
+    void *c = tt_dll_dir_add(u);
+    free(u);
+    if (!c) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return c;
+}
+static WINAPI BOOL tt_RemoveDllDirectory(void *cookie) { return tt_dll_dir_remove(cookie) ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+static WINAPI BOOL tt_SetDefaultDllDirectories(DWORD flags) { (void)flags; return TRUE; }
+static void *set_dll_dir_cookie;
+static WCHAR set_dll_dir[1024];
+static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
+{
+    if (set_dll_dir_cookie) { tt_dll_dir_remove(set_dll_dir_cookie); set_dll_dir_cookie = NULL; }
+    set_dll_dir[0] = 0;
+    if (dir && *dir) {
+        size_t n = tt_wcslen(dir); if (n >= 1024) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        memcpy(set_dll_dir, dir, (n + 1) * 2);
+        set_dll_dir_cookie = tt_AddDllDirectory(dir);
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_u2w(dir, -1) : NULL; BOOL r = tt_SetDllDirectoryW(w); free(w); return r; }
+static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
+{
+    size_t n = tt_wcslen(set_dll_dir);
+    if (len < n + 1) return (DWORD)n + 1;
+    memcpy(buf, set_dll_dir, (n + 1) * 2);
+    return (DWORD)n;
+}
+
+/* ------------------------------------------------------------------ toolhelp32 */
+
+struct PROCESSENTRY32W_ { DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID; LONG pcPriClassBase; DWORD dwFlags; WCHAR szExeFile[260]; };
+struct PROCESSENTRY32_ { DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID; LONG pcPriClassBase; DWORD dwFlags; char szExeFile[260]; };
+struct MODULEENTRY32W_ { DWORD dwSize, th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage; BYTE *modBaseAddr; DWORD modBaseSize; HMODULE hModule; WCHAR szModule[256]; WCHAR szExePath[260]; };
+struct MODULEENTRY32_ { DWORD dwSize, th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage; BYTE *modBaseAddr; DWORD modBaseSize; HMODULE hModule; char szModule[256]; char szExePath[260]; };
+struct THREADENTRY32_ { DWORD dwSize, cntUsage, th32ThreadID, th32OwnerProcessID; LONG tpBasePri, tpDeltaPri; DWORD dwFlags; };
+static_assert(sizeof(PROCESSENTRY32W_) == 568 && sizeof(MODULEENTRY32W_) == 1080 && sizeof(THREADENTRY32_) == 28);
+
+struct snapshot {
+    PROCESSENTRY32W_ proc; bool has_proc;
+    MODULEENTRY32W_ *mods; int nmods;
+    THREADENTRY32_ *threads; int nthreads;
+    int pi, mi, ti;
+};
+static void snapshot_destroy(void *p) { snapshot *s = (snapshot *)p; free(s->mods); free(s->threads); free(s); }
+static void copy_wstr(WCHAR *dst, const WCHAR *src, size_t cap) { size_t n = src ? tt_wcslen(src) : 0; if (n >= cap) n = cap - 1; if (n) memcpy(dst, src, n * 2); dst[n] = 0; }
+static const WCHAR *base_name(const WCHAR *p) { const WCHAR *b = p; for (; p && *p; p++) if (*p == '\\' || *p == '/') b = p + 1; return b; }
+static void wide_from_ascii(WCHAR *dst, const char *src, size_t cap) { size_t i = 0; for (; src[i] && i + 1 < cap; i++) dst[i] = (WCHAR)(unsigned char)src[i]; dst[i] = 0; }
+
+static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
+{
+    if (pid && pid != (DWORD)getpid() && (flags & (0x8 | 0x10))) { tt_set_last_error(ERROR_ACCESS_DENIED); return (HANDLE)(LONG_PTR)-1; }
+    snapshot *s = (snapshot *)calloc(1, sizeof *s);
+    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: this process */
+        PROCESSENTRY32W_ &p = s->proc;
+        p.dwSize = sizeof p; p.th32ProcessID = (DWORD)getpid(); p.th32ParentProcessID = (DWORD)getppid(); p.pcPriClassBase = 8;
+        if (tt_main_module && tt_main_module->win_path) copy_wstr(p.szExeFile, base_name(tt_main_module->win_path), 260);
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) p.cntThreads++;
+        pthread_mutex_unlock(&tt_threads_lock);
+        s->has_proc = true;
+    }
+    if (flags & (0x8 | 0x10)) {   /* modules */
+        pthread_mutex_lock(&tt_loader_lock);
+        int n = 0; for (tt_module *m = tt_modules; m; m = m->next) n++;
+        s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
+        for (tt_module *m = tt_modules; m; m = m->next) {
+            MODULEENTRY32W_ &e = s->mods[s->nmods++];
+            e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = (DWORD)getpid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
+            e.modBaseAddr = m->base; e.modBaseSize = (DWORD)m->size; e.hModule = (HMODULE)m->base;
+            if (m->win_path) { copy_wstr(e.szExePath, m->win_path, 260); copy_wstr(e.szModule, base_name(m->win_path), 256); }
+            else { wide_from_ascii(e.szModule, m->name, 256); wide_from_ascii(e.szExePath, m->name, 260); }
+        }
+        pthread_mutex_unlock(&tt_loader_lock);
+    }
+    if (flags & 0x4) {   /* threads of this process */
+        pthread_mutex_lock(&tt_threads_lock);
+        int n = 0; for (tt_thread *t = tt_threads; t; t = t->next) n++;
+        s->threads = (THREADENTRY32_ *)calloc(n ? n : 1, sizeof *s->threads);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (t->finished) continue;
+            THREADENTRY32_ &e = s->threads[s->nthreads++];
+            e.dwSize = sizeof e; e.th32ThreadID = (DWORD)t->tid; e.th32OwnerProcessID = (DWORD)getpid(); e.tpBasePri = 8;
+        }
+        pthread_mutex_unlock(&tt_threads_lock);
+    }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.data = s; o->u.custom.destroy = snapshot_destroy; o->u.custom.kind = 'T';
+    return tt_handle_alloc(o);
+}
+static snapshot *snap(HANDLE h, tt::Ref &ref)
+{
+    ref = tt::handle(h, TT_OBJ_CUSTOM);
+    return ref && ref->u.custom.kind == 'T' ? (snapshot *)ref->u.custom.data : NULL;
+}
+static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
+{
+    tt::Ref r; snapshot *s = snap(h, r);
+    if (!s || !pe || pe->dwSize < sizeof *pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!s->has_proc || s->pi >= 1) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
+    *pe = s->proc; s->pi++;
+    return TRUE;
+}
+static WINAPI BOOL tt_Process32FirstW(HANDLE h, PROCESSENTRY32W_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32NextW(h, pe); }
+static WINAPI BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
+{
+    if (!pe || pe->dwSize < sizeof *pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    PROCESSENTRY32W_ w; w.dwSize = sizeof w;
+    if (!tt_Process32NextW(h, &w)) return FALSE;
+    memcpy(pe, &w, offsetof(PROCESSENTRY32W_, szExeFile)); pe->dwSize = sizeof *pe;
+    char *u = tt_w2u(w.szExeFile, -1); snprintf(pe->szExeFile, 260, "%s", u); free(u);
+    return TRUE;
+}
+static WINAPI BOOL tt_Process32First(HANDLE h, PROCESSENTRY32_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32Next(h, pe); }
+static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
+{
+    tt::Ref r; snapshot *s = snap(h, r);
+    if (!s || !me || me->dwSize < sizeof *me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (s->mi >= s->nmods) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
+    *me = s->mods[s->mi++];
+    return TRUE;
+}
+static WINAPI BOOL tt_Module32FirstW(HANDLE h, MODULEENTRY32W_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32NextW(h, me); }
+static WINAPI BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
+{
+    if (!me || me->dwSize < sizeof *me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    MODULEENTRY32W_ w; w.dwSize = sizeof w;
+    if (!tt_Module32NextW(h, &w)) return FALSE;
+    memcpy(me, &w, offsetof(MODULEENTRY32W_, szModule)); me->dwSize = sizeof *me;
+    char *a = tt_w2u(w.szModule, -1), *b = tt_w2u(w.szExePath, -1);
+    snprintf(me->szModule, 256, "%s", a); snprintf(me->szExePath, 260, "%s", b); free(a); free(b);
+    return TRUE;
+}
+static WINAPI BOOL tt_Module32First(HANDLE h, MODULEENTRY32_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32Next(h, me); }
+static WINAPI BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
+{
+    tt::Ref r; snapshot *s = snap(h, r);
+    if (!s || !te || te->dwSize < sizeof *te) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (s->ti >= s->nthreads) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
+    *te = s->threads[s->ti++];
+    return TRUE;
+}
+static WINAPI BOOL tt_Thread32First(HANDLE h, THREADENTRY32_ *te) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->ti = 0; return tt_Thread32Next(h, te); }
+
+/* OpenThread: a new handle to an existing thread of this process */
+static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
+{
+    (void)access; (void)inherit;
+    tt_object *obj = NULL;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if ((DWORD)t->tid == tid && t->handle_obj) { obj = t->handle_obj; __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL); break; }
+    pthread_mutex_unlock(&tt_threads_lock);
+    if (!obj) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    return tt_handle_alloc(obj);
+}
+
+/* ------------------------------------------------------------------ psapi (K32*) */
+
+static tt_module *module_of(HMODULE h) { return h ? tt_find_module_by_addr(h) : tt_main_module; }
+static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
+{
+    (void)p;
+    tt_module *m = module_of(h);
+    if (!m) return set_error_ret(ERROR_MOD_NOT_FOUND, 0);
+    WCHAR tmp[256];
+    const WCHAR *n = m->win_path ? base_name(m->win_path) : (wide_from_ascii(tmp, m->name, 256), tmp);
+    size_t l = tt_wcslen(n);
+    if (!len) return 0;
+    if (l >= len) l = len - 1;
+    memcpy(buf, n, l * 2); buf[l] = 0;
+    return (DWORD)l;
+}
+static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWORD len)
+{
+    WCHAR w[256]; DWORD n = tt_K32GetModuleBaseNameW(p, h, w, 256);
+    if (!n || !len) return 0;
+    char *u = tt_w2u(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
+    memcpy(buf, u, l); buf[l] = 0; free(u);
+    return (DWORD)l;
+}
+static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
+{
+    (void)p;
+    typedef DWORD (WINAPI *gmfn_fn)(HMODULE, WCHAR *, DWORD);
+    K32(gmfn, gmfn_fn, "GetModuleFileNameW");
+    return gmfn ? gmfn(h, buf, len) : 0;
+}
+static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, DWORD len)
+{
+    (void)p;
+    typedef DWORD (WINAPI *gmfn_fn)(HMODULE, char *, DWORD);
+    K32(gmfn, gmfn_fn, "GetModuleFileNameA");
+    return gmfn ? gmfn(h, buf, len) : 0;
+}
+static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD len) { return tt_K32GetModuleFileNameExW(p, NULL, buf, len); }
+static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD len) { return tt_K32GetModuleFileNameExA(p, NULL, buf, len); }
+static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed, DWORD filter)
+{
+    (void)p; (void)filter;
+    tt::ScopedLock l(tt_loader_lock);
+    DWORD n = 0;
+    for (tt_module *m = tt_modules; m; m = m->next) { if ((n + 1) * sizeof(HMODULE) <= cb && mods) mods[n] = (HMODULE)m->base; n++; }
+    if (needed) *needed = n * (DWORD)sizeof(HMODULE);
+    return TRUE;
+}
+static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed) { return tt_K32EnumProcessModulesEx(p, mods, cb, needed, 3); }
+struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
+static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *mi, DWORD cb)
+{
+    (void)p;
+    tt_module *m = module_of(h);
+    if (!m || !mi || cb < sizeof *mi) return set_error_ret(m ? ERROR_INSUFFICIENT_BUFFER : ERROR_MOD_NOT_FOUND, FALSE);
+    mi->lpBaseOfDll = m->base; mi->SizeOfImage = (DWORD)m->size; mi->EntryPoint = m->entry;
+    return TRUE;
+}
+static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
+{
+    if (cb >= sizeof(DWORD) && pids) pids[0] = (DWORD)getpid();
+    if (needed) *needed = cb >= sizeof(DWORD) ? sizeof(DWORD) : 0;
+    return TRUE;
+}
+struct PROCESS_MEMORY_COUNTERS_EX_ { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+    QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage; };
+static SIZE_T status_kb(const char *key)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256]; SIZE_T v = 0; size_t kl = strlen(key);
+    while (fgets(line, sizeof line, f)) if (!strncmp(line, key, kl)) { v = strtoull(line + kl, NULL, 10) * 1024; break; }
+    fclose(f);
+    return v;
+}
+static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_EX_ *c, DWORD cb)
+{
+    (void)p;
+    if (!c || cb < offsetof(PROCESS_MEMORY_COUNTERS_EX_, PrivateUsage)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+    PROCESS_MEMORY_COUNTERS_EX_ m = {};
+    m.cb = cb >= sizeof m ? (DWORD)sizeof m : cb;
+    m.PageFaultCount = (DWORD)(ru.ru_minflt + ru.ru_majflt);
+    m.WorkingSetSize = status_kb("VmRSS:"); m.PeakWorkingSetSize = status_kb("VmHWM:");
+    m.PagefileUsage = m.PrivateUsage = status_kb("RssAnon:") + status_kb("VmSwap:");
+    m.PeakPagefileUsage = status_kb("VmPeak:");
+    memcpy(c, &m, m.cb);
+    return TRUE;
+}
+struct PERFORMANCE_INFORMATION_ { DWORD cb; SIZE_T CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable, SystemCache,
+    KernelTotal, KernelPaged, KernelNonpaged, PageSize; DWORD HandleCount, ProcessCount, ThreadCount; };
+static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD cb)
+{
+    if (!pi || cb < sizeof *pi) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    struct sysinfo si; sysinfo(&si);
+    SIZE_T pg = 4096, unit = si.mem_unit;
+    memset(pi, 0, sizeof *pi);
+    pi->cb = sizeof *pi; pi->PageSize = pg;
+    pi->PhysicalTotal = si.totalram * unit / pg; pi->PhysicalAvailable = (si.freeram + si.bufferram) * unit / pg;
+    pi->SystemCache = si.bufferram * unit / pg;
+    pi->CommitLimit = (si.totalram + si.totalswap) * unit / pg;
+    pi->CommitTotal = pi->CommitPeak = (si.totalram - si.freeram + si.totalswap - si.freeswap) * unit / pg;
+    pi->ProcessCount = si.procs; pi->ThreadCount = si.procs; pi->HandleCount = 1000;
+    return TRUE;
+}
+static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p) { (void)p; return TRUE; }
+static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p) { (void)p; return TRUE; }
+
+/* own-process memory: process_vm_readv reports faults instead of crashing */
+/* Titania hosts a single Windows process: every process handle refers to it */
+static bool is_self(HANDLE h) { (void)h; return true; }
+static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
+{
+    if (!is_self(p)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    struct iovec l = { buf, n }, r = { (void *)addr, n };
+    ssize_t got = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
+    if (done) *done = got > 0 ? (SIZE_T)got : 0;
+    if (got != (ssize_t)n) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
+    return TRUE;
+}
+/* WriteProcessMemory on read-only (code) pages works on Windows: patch through a writable mapping */
+static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
+{
+    if (!is_self(p)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (done) *done = 0;
+    struct iovec l = { (void *)buf, n }, r = { addr, n };
+    ssize_t put = process_vm_writev(getpid(), &l, 1, &r, 1, 0);
+    if (put == (ssize_t)n) { if (done) *done = n; return TRUE; }
+    /* find the protection of the target pages and make them writable for the copy */
+    uintptr_t lo = (uintptr_t)addr & ~0xFFFul, hi = ((uintptr_t)addr + n + 0xFFF) & ~0xFFFul;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return set_error_ret(ERROR_NOACCESS, FALSE);
+    char line[512]; int prot = -1;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long a, b; char perms[5];
+        if (sscanf(line, "%lx-%lx %4s", &a, &b, perms) != 3) continue;
+        if (lo >= a && hi <= b) { prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0); break; }
+    }
+    fclose(f);
+    if (prot < 0 || mprotect((void *)lo, hi - lo, prot | PROT_READ | PROT_WRITE)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    memcpy(addr, buf, n);
+    mprotect((void *)lo, hi - lo, prot);
+    if (prot & PROT_EXEC) __builtin___clear_cache((char *)addr, (char *)addr + n);
+    if (done) *done = n;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ console input */
+
+static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
+{
+    (void)h; (void)ctl;
+    if (nread) *nread = 0;
+    if (!n) return TRUE;
+    /* read UTF-8 bytes up to a newline or until the UTF-16 buffer could overflow */
+    char tmp[4096]; size_t got = 0, cap = n < sizeof tmp / 4 ? n : sizeof tmp / 4;
+    while (got < cap) {
+        ssize_t r = read(0, tmp + got, 1);
+        if (r <= 0) break;
+        if (tmp[got++] == '\n') break;
+    }
+    if (!got) return TRUE;
+    WCHAR *w = tt_u2w(tmp, (int)got);
+    size_t wl = tt_wcslen(w), o = 0;
+    for (size_t i = 0; i < wl && o + 1 < n; i++) {                 /* console input ends lines with \r\n */
+        if (w[i] == '\n' && (o == 0 || buf[o - 1] != '\r')) buf[o++] = '\r';
+        buf[o++] = w[i];
+    }
+    free(w);
+    if (nread) *nread = (DWORD)o;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ date and time formatting */
+
+static const char *const day_names[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+static const char *const month_names[12] = { "January", "February", "March", "April", "May", "June", "July", "August",
+                                             "September", "October", "November", "December" };
+struct wbuf { WCHAR s[512]; size_t n = 0; void add(const char *a) { while (*a && n < 511) s[n++] = (WCHAR)(unsigned char)*a++; }
+              void addw(WCHAR c) { if (n < 511) s[n++] = c; } void num(int v, int width) { char b[16]; snprintf(b, sizeof b, "%0*d", width, v); add(b); } };
+static bool valid_date(const SYSTEMTIME_ &st) { return st.wMonth >= 1 && st.wMonth <= 12 && st.wDay >= 1 && st.wDay <= 31 && st.wYear >= 1601 && st.wYear <= 30827; }
+static int dow(int y, int m, int d) { static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 }; if (m < 3) y--; return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7; }
+static void now_local(SYSTEMTIME_ *st)
+{
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm; localtime_r(&ts.tv_sec, &tm);
+    st->wYear = (WORD)(tm.tm_year + 1900); st->wMonth = (WORD)(tm.tm_mon + 1); st->wDay = (WORD)tm.tm_mday; st->wDayOfWeek = (WORD)tm.tm_wday;
+    st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec; st->wMilliseconds = (WORD)(ts.tv_nsec / 1000000);
+}
+/* picture strings: runs of the same letter, quoted literals with '' for a quote */
+static void format_picture(const WCHAR *fmt, const SYSTEMTIME_ &st, bool date, wbuf &out)
+{
+    for (const WCHAR *p = fmt; *p;) {
+        WCHAR c = *p;
+        if (c == '\'') {
+            for (p++; *p; p++) { if (*p == '\'') { if (p[1] == '\'') { out.addw('\''); p++; continue; } p++; break; } out.addw(*p); }
+            continue;
+        }
+        int run = 0; while (p[run] == c) run++;
+        if (date && c == 'd') {
+            if (run == 1) out.num(st.wDay, 1); else if (run == 2) out.num(st.wDay, 2);
+            else { const char *n = day_names[dow(st.wYear, st.wMonth, st.wDay)]; if (run == 3) { char a[4] = { n[0], n[1], n[2], 0 }; out.add(a); } else out.add(n); }
+        } else if (date && c == 'M') {
+            if (run == 1) out.num(st.wMonth, 1); else if (run == 2) out.num(st.wMonth, 2);
+            else { const char *n = month_names[st.wMonth - 1]; if (run == 3) { char a[4] = { n[0], n[1], n[2], 0 }; out.add(a); } else out.add(n); }
+        } else if (date && c == 'y') {
+            if (run == 1) out.num(st.wYear % 100, 1); else if (run == 2) out.num(st.wYear % 100, 2); else out.num(st.wYear, 4);
+        } else if (date && c == 'g') out.add("A.D.");
+        else if (!date && (c == 'h' || c == 'H')) { int h = c == 'h' ? (st.wHour % 12 ? st.wHour % 12 : 12) : st.wHour; out.num(h, run >= 2 ? 2 : 1); }
+        else if (!date && c == 'm') out.num(st.wMinute, run >= 2 ? 2 : 1);
+        else if (!date && c == 's') out.num(st.wSecond, run >= 2 ? 2 : 1);
+        else if (!date && c == 't') { const char *m = st.wHour < 12 ? "AM" : "PM"; if (run == 1) { char a[2] = { m[0], 0 }; out.add(a); } else out.add(m); }
+        else for (int i = 0; i < run; i++) out.addw(c);
+        p += run;
+    }
+}
+static void widen(const char *a, WCHAR *w, size_t cap) { size_t i = 0; for (; a[i] && i + 1 < cap; i++) w[i] = (WCHAR)a[i]; w[i] = 0; }
+
+static WINAPI int tt_GetDateFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
+{
+    (void)lcid;
+    SYSTEMTIME_ st;
+    if (date) { st = *date; if (!valid_date(st)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+    else now_local(&st);
+    if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (fmt && (flags & (0x1 | 0x2 | 0x8))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    WCHAR def[64];
+    if (!fmt) {
+        widen((flags & 0x2) ? "dddd, MMMM d, yyyy" : (flags & 0x8) ? "MMMM yyyy" : "M/d/yyyy", def, 64);   /* LONGDATE / YEARMONTH / SHORTDATE */
+        fmt = def;
+    }
+    wbuf out; format_picture(fmt, st, true, out);
+    return put_wide(out.s, out.n, buf, len);
+}
+static WINAPI int tt_GetTimeFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
+{
+    (void)lcid;
+    SYSTEMTIME_ st;
+    if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+    else now_local(&st);
+    if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    WCHAR def[32];
+    if (!fmt) {
+        const char *f = (flags & 0x1) ? "h tt" : (flags & 0x2) ? "h:mm tt" : "h:mm:ss tt";   /* NOMINUTESORSECONDS / NOSECONDS */
+        char tmp[32]; snprintf(tmp, sizeof tmp, "%s", f);
+        if (flags & 0x8) for (char *p = tmp; *p; p++) if (*p == 'h') *p = 'H';                 /* FORCE24HOURFORMAT */
+        if (flags & (0x4 | 0x8)) { char *t = strstr(tmp, " tt"); if (t) *t = 0; }              /* NOTIMEMARKER */
+        widen(tmp, def, 32); fmt = def;
+    } else if (flags & (0x1 | 0x2 | 0x4 | 0x8)) {
+        /* flags trim the given picture: drop the element and the separator before it */
+        static WCHAR trimmed[256]; size_t o = 0;
+        for (const WCHAR *p = fmt; *p && o < 255; p++) {
+            bool drop = ((flags & 0x1) && (*p == 'm' || *p == 's')) || ((flags & 0x2) && *p == 's') || ((flags & 0x4) && *p == 't');
+            if (drop) { while (o && (trimmed[o - 1] == ':' || trimmed[o - 1] == ' ')) o--; continue; }
+            trimmed[o++] = (flags & 0x8) && *p == 'h' ? 'H' : *p;
+        }
+        trimmed[o] = 0; fmt = trimmed;
+    }
+    wbuf out; format_picture(fmt, st, false, out);
+    return put_wide(out.s, out.n, buf, len);
+}
+static WINAPI int tt_GetDateFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *d, const WCHAR *fmt, WCHAR *buf, int len, const WCHAR *cal)
+{ (void)loc; (void)cal; return tt_GetDateFormatW(0x400, flags, d, fmt, buf, len); }
+static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *t, const WCHAR *fmt, WCHAR *buf, int len)
+{ (void)loc; return tt_GetTimeFormatW(0x400, flags, t, fmt, buf, len); }
+static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
+{
+    WCHAR *f = fmt ? tt_u2w(fmt, -1) : NULL, w[512];
+    int n = tt_GetDateFormatW(lcid, flags, d, f, w, 512); free(f);
+    return n ? wide_to_ansi(w, n - 1, buf, len) : 0;
+}
+static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
+{
+    WCHAR *f = fmt ? tt_u2w(fmt, -1) : NULL, w[512];
+    int n = tt_GetTimeFormatW(lcid, flags, t, f, w, 512); free(f);
+    return n ? wide_to_ansi(w, n - 1, buf, len) : 0;
+}
+
+/* locales Titania can name; en-US is the one it formats with */
+static const struct { DWORD lcid; const char *name; } locales[] = {
+    { 0x0409, "en-US" }, { 0x0809, "en-GB" }, { 0x0407, "de-DE" }, { 0x040c, "fr-FR" }, { 0x0c0a, "es-ES" }, { 0x0410, "it-IT" },
+    { 0x0413, "nl-NL" }, { 0x0416, "pt-BR" }, { 0x0816, "pt-PT" }, { 0x0415, "pl-PL" }, { 0x0419, "ru-RU" }, { 0x041d, "sv-SE" },
+    { 0x041f, "tr-TR" }, { 0x0411, "ja-JP" }, { 0x0412, "ko-KR" }, { 0x0804, "zh-CN" }, { 0x0404, "zh-TW" }, { 0x0405, "cs-CZ" },
+};
+typedef BOOL (WINAPI *LOCALE_ENUMPROCW_)(WCHAR *);
+typedef BOOL (WINAPI *LOCALE_ENUMPROCEX_)(WCHAR *, DWORD, LPARAM);
+static WINAPI BOOL tt_EnumSystemLocalesW(LOCALE_ENUMPROCW_ proc, DWORD flags)
+{
+    (void)flags;
+    if (!proc) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    for (const auto &l : locales) { char a[16]; WCHAR w[16]; snprintf(a, sizeof a, "%08x", (unsigned)l.lcid); widen(a, w, 16); if (!proc(w)) break; }
+    return TRUE;
+}
+typedef BOOL (WINAPI *LOCALE_ENUMPROCA_)(char *);
+static WINAPI BOOL tt_EnumSystemLocalesA(LOCALE_ENUMPROCA_ proc, DWORD flags)
+{
+    (void)flags;
+    if (!proc) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    for (const auto &l : locales) { char a[16]; snprintf(a, sizeof a, "%08x", (unsigned)l.lcid); if (!proc(a)) break; }
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumSystemLocalesEx(LOCALE_ENUMPROCEX_ proc, DWORD flags, LPARAM lp, void *reserved)
+{
+    (void)flags; (void)reserved;
+    if (!proc) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    for (const auto &l : locales) { WCHAR w[16]; widen(l.name, w, 16); if (!proc(w, 0x2 /* LOCALE_SPECIFICDATA */, lp)) break; }
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ time-zone conversion */
+
+static int64_t st_to_ticks(const SYSTEMTIME_ &st)
+{
+    long y = st.wYear, m = st.wMonth; y -= m <= 2;
+    long era = (y >= 0 ? y : y - 399) / 400; unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (unsigned)(m + (m > 2 ? -3 : 9)) + 2) / 5 + st.wDay - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + (int64_t)doe - 719468 + 134774;   /* since 1601-01-01 */
+    return ((days * 86400 + st.wHour * 3600 + st.wMinute * 60 + st.wSecond) * 1000 + st.wMilliseconds) * 10000;
+}
+static void ticks_to_st(int64_t t, SYSTEMTIME_ *st)
+{
+    int64_t ms = t / 10000, secs = ms / 1000, days = secs / 86400 - 134774 + 719468; int rem = (int)(secs % 86400);
+    long era = (long)((days >= 0 ? days : days - 146096) / 146097); unsigned doe = (unsigned)(days - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    unsigned d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9; long y = (long)yoe + era * 400 + (m <= 2);
+    st->wYear = (WORD)y; st->wMonth = (WORD)m; st->wDay = (WORD)d; st->wDayOfWeek = (WORD)dow((int)y, (int)m, (int)d);
+    st->wHour = (WORD)(rem / 3600); st->wMinute = (WORD)(rem / 60 % 60); st->wSecond = (WORD)(rem % 60); st->wMilliseconds = (WORD)(ms % 1000);
+}
+/* the transition of a TIME_ZONE_INFORMATION rule in a given year (wDay = week 1..5, 5 = last) */
+static int64_t transition(const SYSTEMTIME_ &rule, int year)
+{
+    if (rule.wYear) { SYSTEMTIME_ s = rule; return st_to_ticks(s); }   /* absolute date */
+    static const int mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int dim = mdays[rule.wMonth - 1] + (rule.wMonth == 2 && ((year % 4 == 0 && year % 100) || year % 400 == 0));
+    int first = dow(year, rule.wMonth, 1), day = 1 + (rule.wDayOfWeek - first + 7) % 7 + (rule.wDay - 1) * 7;
+    while (day > dim) day -= 7;
+    SYSTEMTIME_ s = { (WORD)year, rule.wMonth, 0, (WORD)day, rule.wHour, rule.wMinute, rule.wSecond, rule.wMilliseconds };
+    return st_to_ticks(s);
+}
+/* bias (minutes, UTC = local + bias) in effect at a local standard-time instant */
+static LONG bias_at(const TIME_ZONE_INFORMATION_ &tz, int64_t local_ticks, int year)
+{
+    if (!tz.DaylightDate.wMonth || !tz.StandardDate.wMonth) return tz.Bias + tz.StandardBias;
+    int64_t dst_start = transition(tz.DaylightDate, year), dst_end = transition(tz.StandardDate, year);
+    bool in_dst = dst_start < dst_end ? (local_ticks >= dst_start && local_ticks < dst_end) : !(local_ticks >= dst_end && local_ticks < dst_start);
+    return tz.Bias + (in_dst ? tz.DaylightBias : tz.StandardBias);
+}
+static bool get_tz(const TIME_ZONE_INFORMATION_ *in, TIME_ZONE_INFORMATION_ *out)
+{
+    if (in) { *out = *in; return true; }
+    typedef DWORD (WINAPI *gtzi_fn)(TIME_ZONE_INFORMATION_ *);
+    K32(gtzi, gtzi_fn, "GetTimeZoneInformation");
+    return gtzi && gtzi(out) != (DWORD)-1;
+}
+static WINAPI BOOL tt_SystemTimeToTzSpecificLocalTime(const TIME_ZONE_INFORMATION_ *tzin, const SYSTEMTIME_ *utc, SYSTEMTIME_ *local)
+{
+    TIME_ZONE_INFORMATION_ tz;
+    if (!utc || !local || !get_tz(tzin, &tz)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    int64_t u = st_to_ticks(*utc);
+    /* the DST rule is expressed in local time: evaluate it at the standard-time local instant */
+    int64_t std_local = u - (int64_t)(tz.Bias + tz.StandardBias) * 600000000LL;
+    LONG b = bias_at(tz, std_local, utc->wYear);
+    ticks_to_st(u - (int64_t)b * 600000000LL, local);
+    return TRUE;
+}
+static WINAPI BOOL tt_TzSpecificLocalTimeToSystemTime(const TIME_ZONE_INFORMATION_ *tzin, const SYSTEMTIME_ *local, SYSTEMTIME_ *utc)
+{
+    TIME_ZONE_INFORMATION_ tz;
+    if (!utc || !local || !get_tz(tzin, &tz)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    int64_t l = st_to_ticks(*local);
+    LONG b = bias_at(tz, l, local->wYear);
+    ticks_to_st(l + (int64_t)b * 600000000LL, utc);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ UI languages (en-US) */
+
+static thread_local WORD thread_ui_lang;
+static WINAPI WORD tt_GetThreadUILanguage(void) { return thread_ui_lang ? thread_ui_lang : 0x409; }
+static WINAPI WORD tt_SetThreadUILanguage(WORD lang) { thread_ui_lang = lang; return lang ? lang : 0x409; }
+/* a MULTI_SZ list with one language: MUI_LANGUAGE_NAME (8) "en-US", MUI_LANGUAGE_ID (4) "0409" */
+static BOOL preferred_ui_languages(DWORD flags, ULONG *num, WCHAR *buf, ULONG *size)
+{
+    if (!num || !size) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    const char *v = (flags & 4) ? "0409" : "en-US";
+    ULONG n = (ULONG)strlen(v) + 2;   /* entry, its NUL, the list's NUL */
+    *num = 1;
+    if (!buf) { *size = n; return TRUE; }
+    if (*size < n) { *size = n; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    ULONG i = 0; for (; v[i]; i++) buf[i] = (WCHAR)v[i];
+    buf[i] = 0; buf[i + 1] = 0;
+    *size = n;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { return preferred_ui_languages(f, num, buf, size); }
+static WINAPI BOOL tt_GetSystemPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { return preferred_ui_languages(f, num, buf, size); }
+static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { return preferred_ui_languages(f, num, buf, size); }
+static WINAPI BOOL tt_SetThreadPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num) { (void)f; (void)l; if (num) *num = 1; return TRUE; }
+static WINAPI BOOL tt_SetProcessPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num) { (void)f; (void)l; if (num) *num = 1; return TRUE; }
+
+/* ------------------------------------------------------------------ product and machine type */
+
+/* Windows 10/11 Pro, matching the version RtlGetVersion reports */
+static WINAPI BOOL tt_GetProductInfo(DWORD major, DWORD minor, DWORD spmaj, DWORD spmin, DWORD *type)
+{
+    (void)minor; (void)spmaj; (void)spmin;
+    if (!type) return FALSE;
+    *type = major >= 6 ? 0x30 /* PRODUCT_PROFESSIONAL */ : 0 /* PRODUCT_UNDEFINED */;
+    return major >= 6;
+}
+/* x64 only: processes are never WOW64 (process machine IMAGE_FILE_MACHINE_UNKNOWN), the host is AMD64 */
+static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *native_machine)
+{
+    (void)p;
+    if (!proc_machine) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    *proc_machine = 0;
+    if (native_machine) *native_machine = 0x8664;
+    return TRUE;
+}
+static WINAPI LONG tt_IsWow64GuestMachineSupported(USHORT machine, BOOL *supported)
+{
+    (void)machine;
+    if (!supported) return (LONG)0x80070057;   /* E_INVALIDARG */
+    *supported = FALSE;   /* 32-bit guests are on the roadmap, not implemented */
+    return 0;   /* S_OK */
+}
+static WINAPI LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
+{
+    if (!attrs) return (LONG)0x80070057;
+    *attrs = machine == 0x8664 ? 1 /* UserEnabled */ | 2 /* KernelEnabled */ : 0;
+    return 0;   /* S_OK */
+}
+
+/* ------------------------------------------------------------------ NUMA: one node with every processor and all memory */
+
+static ULONGLONG all_cpus_mask(void) { int n = get_nprocs(); return n >= 64 ? ~0ull : (1ull << n) - 1; }
+static WINAPI BOOL tt_GetNumaHighestNodeNumber(ULONG *n) { if (!n) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *n = 0; return TRUE; }
+static WINAPI BOOL tt_GetNumaProcessorNode(UCHAR cpu, UCHAR *node)
+{
+    if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (cpu >= get_nprocs()) { *node = 0xFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+    *node = 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetNumaProcessorNodeEx(PROCESSOR_NUMBER_ *p, USHORT *node)
+{
+    if (!p || !node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (p->Group || p->Number >= get_nprocs()) { *node = 0xFFFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+    *node = 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetNumaNodeProcessorMask(UCHAR node, ULONGLONG *mask)
+{
+    if (!mask) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (node) { *mask = 0; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+    *mask = all_cpus_mask();
+    return TRUE;
+}
+static WINAPI BOOL tt_GetNumaNodeProcessorMaskEx(USHORT node, GROUP_AFFINITY_ *ga)
+{
+    if (!ga) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    memset(ga, 0, sizeof *ga);
+    if (node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    ga->Mask = (ULONG_PTR)all_cpus_mask();
+    return TRUE;
+}
+static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes)
+{
+    if (!bytes || node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    struct sysinfo si; sysinfo(&si);
+    *bytes = (ULONGLONG)si.freeram * si.mem_unit;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetNumaAvailableMemoryNode(UCHAR node, ULONGLONG *bytes) { return tt_GetNumaAvailableMemoryNodeEx(node, bytes); }
+static WINAPI BOOL tt_GetNumaProximityNodeEx(ULONG prox, USHORT *node) { if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *node = 0; return prox == 0 ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+static WINAPI void *tt_VirtualAllocExNuma(HANDLE p, void *a, SIZE_T n, DWORD type, DWORD prot, DWORD node)
+{
+    (void)node;
+    typedef void *(WINAPI *vae_t)(HANDLE, void *, SIZE_T, DWORD, DWORD);
+    static vae_t vae = (vae_t)tt_builtin_lookup("kernel32", "VirtualAllocEx");
+    return vae(p, a, n, type, prot);
+}
+
+/* ------------------------------------------------------------------ Windows Error Reporting (nothing is reported) */
+
+static WINAPI LONG tt_WerRegisterRuntimeExceptionModule(const WCHAR *dll, void *ctx) { (void)dll; (void)ctx; return 0; }
+static WINAPI LONG tt_WerUnregisterRuntimeExceptionModule(const WCHAR *dll, void *ctx) { (void)dll; (void)ctx; return 0; }
+static WINAPI LONG tt_WerSetFlags(DWORD f) { (void)f; return 0; }
+static WINAPI LONG tt_WerRegisterMemoryBlock(void *p, DWORD n) { (void)p; (void)n; return 0; }
+static WINAPI LONG tt_WerUnregisterMemoryBlock(void *p) { (void)p; return 0; }
+static WINAPI LONG tt_WerRegisterFile(const WCHAR *f, int t, DWORD fl) { (void)f; (void)t; (void)fl; return 0; }
+
+/* ------------------------------------------------------------------ memory resource notifications */
+
+/* LowMemoryResourceNotification (0) / HighMemoryResourceNotification (1): manual events reflecting
+ * MemAvailable at creation (low < 6.25 %, high > 50 %, Windows' thresholds scale similarly) */
+static int memory_state(void)
+{
+    struct sysinfo si; sysinfo(&si);
+    unsigned long long total = (unsigned long long)si.totalram * si.mem_unit, avail = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) { char line[128]; while (fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %llu kB", &avail) == 1) { avail *= 1024; break; } fclose(f); }
+    if (!avail) avail = (unsigned long long)si.freeram * si.mem_unit;
+    return avail * 16 < total ? 0 : avail * 2 > total ? 1 : -1;
+}
+static WINAPI HANDLE tt_CreateMemoryResourceNotification(int type)
+{
+    typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
+    static ce_t ce = (ce_t)tt_builtin_lookup("kernel32", "CreateEventW");
+    if (type != 0 && type != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    return ce(NULL, TRUE, memory_state() == type, NULL);
+}
+static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
+{
+    if (!h || !state) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+    static wfso_t w = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+    *state = w(h, 0) == 0;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ extended processor state (XState) */
+/* Contexts carry the legacy x87/SSE state (FXSAVE in CONTEXT.FltSave); AVX and later XSAVE
+ * components are not saved, so only features 0 and 1 are enabled and CONTEXT_XSTATE is refused. */
+#define CONTEXT_XSTATE_ (CONTEXT_AMD64 | 0x40)
+static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return 3; }
+static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & 3; }
+static BOOL init_context(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len)
+{
+    if (!len) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
+    DWORD need = sizeof(CONTEXT) + 15;
+    if (!buf || *len < need) { *len = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    CONTEXT *c = (CONTEXT *)(((uintptr_t)buf + 15) & ~(uintptr_t)15);
+    memset(c, 0, sizeof *c);
+    c->ContextFlags = flags;
+    if (ctx) *ctx = c;
+    return TRUE;
+}
+static WINAPI BOOL tt_InitializeContext(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len) { return init_context(buf, flags, ctx, len); }
+static WINAPI BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len, ULONG64 mask) { (void)mask; return init_context(buf, flags, ctx, len); }
+/* copies the parts named by flags (CONTROL 1, INTEGER 2, SEGMENTS 4, FLOATING_POINT 8, DEBUG 0x10) */
+static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
+{
+    if (!d || !s) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
+    DWORD f = flags & ~CONTEXT_AMD64;
+    if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Rsp = s->Rsp; d->Rip = s->Rip; }
+    if (f & 2) {
+        d->Rax = s->Rax; d->Rcx = s->Rcx; d->Rdx = s->Rdx; d->Rbx = s->Rbx; d->Rbp = s->Rbp; d->Rsi = s->Rsi; d->Rdi = s->Rdi;
+        d->R8 = s->R8; d->R9 = s->R9; d->R10 = s->R10; d->R11 = s->R11; d->R12 = s->R12; d->R13 = s->R13; d->R14 = s->R14; d->R15 = s->R15;
+    }
+    if (f & 4) { d->SegDs = s->SegDs; d->SegEs = s->SegEs; d->SegFs = s->SegFs; d->SegGs = s->SegGs; }
+    if (f & 8) { memcpy(&d->FltSave, &s->FltSave, sizeof d->FltSave); d->MxCsr = s->MxCsr; }
+    if (f & 0x10) { d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7; }
+    d->ContextFlags = (d->ContextFlags & s->ContextFlags) | (flags & s->ContextFlags);
+    return TRUE;
+}
+/* feature 0: the x87 part of FltSave, feature 1: the XMM registers */
+static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len)
+{
+    if (!c) return NULL;
+    if (feature == 0) { if (len) *len = 160; return &c->FltSave; }
+    if (feature == 1) { if (len) *len = 256; return c->FltSave.XmmRegisters; }
+    if (len) *len = 0;
+    return NULL;
+}
+static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask) { (void)c; return (mask & ~3ull) ? set_error_ret(ERROR_NOT_SUPPORTED, FALSE) : TRUE; }
+static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask) { if (!c || !mask) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *mask = (c->ContextFlags & 8) ? 3 : 0; return TRUE; }
+
+/* COM context tokens: one apartment-less context per process */
+static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token) { if (!token) return (LONG)0x80004003; /* E_POINTER */ static char ctx; *token = (ULONG_PTR)&ctx; return 0; }
+
+TT_EXPORTS("kernel32", kernel32_runtime,
+    TT_X(GetNumaHighestNodeNumber), TT_X(GetNumaProcessorNode), TT_X(GetNumaProcessorNodeEx), TT_X(GetNumaNodeProcessorMask),
+    TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx),
+    TT_X(VirtualAllocExNuma), TT_X(WerRegisterRuntimeExceptionModule), TT_X(WerUnregisterRuntimeExceptionModule), TT_X(WerSetFlags),
+    TT_X(WerRegisterMemoryBlock), TT_X(WerUnregisterMemoryBlock), TT_X(WerRegisterFile), TT_X(CreateMemoryResourceNotification),
+    TT_X(QueryMemoryResourceNotification), TT_X(GetEnabledXStateFeatures), TT_X(InitializeContext), TT_X(InitializeContext2),
+    TT_X(CopyContext), TT_X(LocateXStateFeature), TT_X(SetXStateFeaturesMask), TT_X(GetXStateFeaturesMask))
+TT_EXPORTS("ntdll", ntdll_runtime, TT_X(RtlGetEnabledExtendedFeatures))
+TT_EXPORTS("ole32", ole32_runtime, TT_X(CoGetContextToken))
+
+TT_EXPORTS("kernel32", kernel32_machine, TT_X(GetProductInfo), TT_X(IsWow64Process2), TT_X(IsWow64GuestMachineSupported),
+    TT_X(GetMachineTypeAttributes))
+
+TT_EXPORTS("kernel32", kernel32_lang, TT_X(GetThreadUILanguage), TT_X(SetThreadUILanguage), TT_X(GetThreadPreferredUILanguages),
+    TT_X(GetSystemPreferredUILanguages), TT_X(GetProcessPreferredUILanguages), TT_X(SetThreadPreferredUILanguages),
+    TT_X(SetProcessPreferredUILanguages))
+
+TT_EXPORTS("kernel32", kernel32_ext,
+    TT_X(AreFileApisANSI), TT_X(SetFileApisToANSI), TT_X(SetFileApisToOEM), TT_X(MulDiv), TT_X(GetCurrentThreadStackLimits),
+    TT_X(SetThreadStackGuarantee), TT_X(GetThreadGroupAffinity), TT_X(SetThreadGroupAffinity), TT_X(GetProcessGroupAffinity),
+    TT_X(GetActiveProcessorGroupCount), TT_X(GetMaximumProcessorGroupCount), TT_X(GetActiveProcessorCount),
+    TT_X(GetMaximumProcessorCount), TT_X(SetThreadIdealProcessor), TT_X(SetThreadIdealProcessorEx), TT_X(GetThreadIdealProcessorEx),
+    TT_X(GetCurrentProcessorNumberEx), TT_X(InitializeProcThreadAttributeList), TT_X(UpdateProcThreadAttribute),
+    TT_X(DeleteProcThreadAttributeList), TT_X(HeapQueryInformation), TT_X(PowerCreateRequest), TT_X(PowerSetRequest),
+    TT_X(PowerClearRequest), TT_X(GetUserGeoID), TT_X(GetGeoInfoW), TT_X(GetUserDefaultGeoName), TT_X(GetConsoleProcessList),
+    TT_X(CreateHardLinkW), TT_X(CreateHardLinkA), TT_X(CreateSymbolicLinkW), TT_X(CreateSymbolicLinkA),
+    TT_X(GetLogicalDriveStringsW), TT_X(GetLogicalDriveStringsA), TT_X(SearchPathW), TT_X(SearchPathA), TT_X(AddDllDirectory),
+    TT_X(RemoveDllDirectory), TT_X(SetDefaultDllDirectories), TT_X(SetDllDirectoryW), TT_X(SetDllDirectoryA), TT_X(GetDllDirectoryW),
+    TT_X(CreateToolhelp32Snapshot), TT_X(Process32FirstW), TT_X(Process32NextW), TT_X(Process32First), TT_X(Process32Next),
+    TT_X(Module32FirstW), TT_X(Module32NextW), TT_X(Module32First), TT_X(Module32Next), TT_X(Thread32First), TT_X(Thread32Next),
+    TT_X(OpenThread), TT_X(K32GetModuleBaseNameW), TT_X(K32GetModuleBaseNameA), TT_X(K32GetModuleFileNameExW),
+    TT_X(K32GetModuleFileNameExA), TT_X(K32GetProcessImageFileNameW), TT_X(K32GetProcessImageFileNameA), TT_X(K32EnumProcessModules),
+    TT_X(K32EnumProcessModulesEx), TT_X(K32GetModuleInformation), TT_X(K32EnumProcesses), TT_X(K32GetProcessMemoryInfo),
+    TT_X(K32GetPerformanceInfo), TT_X(K32EmptyWorkingSet), TT_X(K32InitializeProcessForWsWatch), TT_X(ReadProcessMemory),
+    TT_X(WriteProcessMemory), TT_X(ReadConsoleW), TT_X(GetDateFormatW), TT_X(GetTimeFormatW), TT_X(GetDateFormatEx),
+    TT_X(GetTimeFormatEx), TT_X(GetDateFormatA), TT_X(GetTimeFormatA), TT_X(EnumSystemLocalesW), TT_X(EnumSystemLocalesA),
+    TT_X(EnumSystemLocalesEx), TT_X(SystemTimeToTzSpecificLocalTime), TT_X(TzSpecificLocalTimeToSystemTime))
+/* psapi.dll exports the same functions without the K32 prefix */
+TT_EXPORTS("psapi", psapi,
+    { "GetModuleBaseNameW", (void *)tt_K32GetModuleBaseNameW }, { "GetModuleBaseNameA", (void *)tt_K32GetModuleBaseNameA },
+    { "GetModuleFileNameExW", (void *)tt_K32GetModuleFileNameExW }, { "GetModuleFileNameExA", (void *)tt_K32GetModuleFileNameExA },
+    { "GetProcessImageFileNameW", (void *)tt_K32GetProcessImageFileNameW }, { "GetProcessImageFileNameA", (void *)tt_K32GetProcessImageFileNameA },
+    { "EnumProcessModules", (void *)tt_K32EnumProcessModules }, { "EnumProcessModulesEx", (void *)tt_K32EnumProcessModulesEx },
+    { "GetModuleInformation", (void *)tt_K32GetModuleInformation }, { "EnumProcesses", (void *)tt_K32EnumProcesses },
+    { "GetProcessMemoryInfo", (void *)tt_K32GetProcessMemoryInfo }, { "GetPerformanceInfo", (void *)tt_K32GetPerformanceInfo },
+    { "EmptyWorkingSet", (void *)tt_K32EmptyWorkingSet }, { "InitializeProcessForWsWatch", (void *)tt_K32InitializeProcessForWsWatch })

@@ -1652,9 +1652,111 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE a, MSG *m) { (void)h; 
 static WINAPI BOOL tt_IsDialogMessageW(HWND h, MSG *m) { (void)h; (void)m; return FALSE; }
 static WINAPI int tt_LoadStringW(HINSTANCE i, UINT id, LPWSTR b, int n) { (void)i; (void)id; if (n > 0 && b) b[0] = 0; return 0; }
 static WINAPI int tt_LoadStringA(HINSTANCE i, UINT id, LPSTR b, int n) { (void)i; (void)id; if (n > 0 && b) b[0] = 0; return 0; }
-static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int i, void *p, DWORD l, DWORD *n) { (void)h; (void)i; (void)p; (void)l; if (n) *n = 0; return FALSE; }
-static WINAPI HANDLE tt_GetProcessWindowStation(void) { return (HANDLE)(uintptr_t)0x4E00; }
-static WINAPI HANDLE tt_GetThreadDesktop(DWORD t) { (void)t; return (HANDLE)(uintptr_t)0x4E01; }
+/* Window stations and desktops: one interactive station "WinSta0" with the desktop "Default";
+ * sandboxes create others, which exist as names only (all windows stay on the Wayland session).
+ * Handles are small pseudo values: 0x4E00 + index. */
+namespace {
+struct user_object { char name[96]; bool desktop; bool used; };
+user_object user_objects[64] = { { "WinSta0", false, true }, { "Default", true, true } };
+pthread_mutex_t user_objects_lock = PTHREAD_MUTEX_INITIALIZER;
+HANDLE process_winsta = (HANDLE)(uintptr_t)0x4E00;
+thread_local HANDLE thread_desktop;
+user_object *user_obj(HANDLE h) { uintptr_t i = (uintptr_t)h - 0x4E00; return (uintptr_t)h >= 0x4E00 && i < 64 && user_objects[i].used ? &user_objects[i] : NULL; }
+HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create)
+{
+    char *n = wname ? tt_w2u(wname, -1) : strdup(desktop ? "Default" : "WinSta0");
+    tt::ScopedLock l(user_objects_lock);
+    int free_slot = -1;
+    for (int i = 0; i < 64; i++) {
+        if (user_objects[i].used && user_objects[i].desktop == desktop && !strcasecmp(user_objects[i].name, n)) { free(n); return (HANDLE)(uintptr_t)(0x4E00 + i); }
+        if (!user_objects[i].used && free_slot < 0) free_slot = i;
+    }
+    if (!create || free_slot < 0) { free(n); tt_set_last_error(create ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : 2 /* ERROR_FILE_NOT_FOUND */); return NULL; }
+    snprintf(user_objects[free_slot].name, sizeof user_objects[free_slot].name, "%s", n);
+    user_objects[free_slot].desktop = desktop; user_objects[free_slot].used = true;
+    free(n);
+    return (HANDLE)(uintptr_t)(0x4E00 + free_slot);
+}
+}
+static WINAPI HANDLE tt_GetProcessWindowStation(void) { return process_winsta; }
+static WINAPI BOOL tt_SetProcessWindowStation(HANDLE h) { if (!user_obj(h) || user_obj(h)->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } process_winsta = h; return TRUE; }
+static WINAPI HANDLE tt_GetThreadDesktop(DWORD t) { (void)t; return thread_desktop ? thread_desktop : (HANDLE)(uintptr_t)0x4E01; }
+static WINAPI BOOL tt_SetThreadDesktop(HANDLE h) { if (!user_obj(h) || !user_obj(h)->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } thread_desktop = h; return TRUE; }
+static WINAPI HANDLE tt_CreateWindowStationW(const WCHAR *name, DWORD flags, DWORD access, void *sa) { (void)flags; (void)access; (void)sa; return user_obj_open(name, false, true); }
+static WINAPI HANDLE tt_OpenWindowStationW(const WCHAR *name, BOOL inherit, DWORD access) { (void)inherit; (void)access; return user_obj_open(name, false, false); }
+static WINAPI HANDLE tt_CreateDesktopW(const WCHAR *name, const WCHAR *dev, void *mode, DWORD flags, DWORD access, void *sa) { (void)dev; (void)mode; (void)flags; (void)access; (void)sa; return user_obj_open(name, true, true); }
+static WINAPI HANDLE tt_OpenDesktopW(const WCHAR *name, DWORD flags, BOOL inherit, DWORD access) { (void)flags; (void)inherit; (void)access; return user_obj_open(name, true, false); }
+static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access) { (void)flags; (void)inherit; (void)access; return (HANDLE)(uintptr_t)0x4E01; }
+static WINAPI BOOL tt_SwitchDesktop(HANDLE h) { return user_obj(h) != NULL; }
+/* the built-in pair stays; created objects are released by name lifetime (never reused while named) */
+static WINAPI BOOL tt_CloseWindowStation(HANDLE h) { if (!user_obj(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_CloseDesktop(HANDLE h) { if (!user_obj(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+typedef BOOL (WINAPI *name_enum_w)(WCHAR *, LPARAM);
+static BOOL enum_user_objects(bool desktop, name_enum_w cb, LPARAM lp)
+{
+    for (int i = 0; i < 64; i++) {
+        user_object o;
+        { tt::ScopedLock l(user_objects_lock); o = user_objects[i]; }
+        if (!o.used || o.desktop != desktop) continue;
+        WCHAR *w = tt_u2w(o.name, -1); BOOL go = cb(w, lp); free(w);
+        if (!go) return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumWindowStationsW(name_enum_w cb, LPARAM lp) { return cb ? enum_user_objects(false, cb, lp) : FALSE; }
+static WINAPI BOOL tt_EnumDesktopsW(HANDLE ws, name_enum_w cb, LPARAM lp) { (void)ws; return cb ? enum_user_objects(true, cb, lp) : FALSE; }
+/* UOI_FLAGS 1, UOI_NAME 2, UOI_TYPE 3, UOI_USER_SID 4, UOI_HEAPSIZE 5, UOI_IO 6 */
+static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len, DWORD *needed)
+{
+    user_object *o = user_obj(h);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    BYTE tmp[256]; DWORD n = 0;
+    switch (index) {
+    case 1: { DWORD f[3] = { FALSE, FALSE, o->desktop ? 0u : 1u /* WSF_VISIBLE */ }; memcpy(tmp, f, 12); n = 12; break; }
+    case 2: case 3: {
+        const char *s = index == 2 ? o->name : o->desktop ? "Desktop" : "WindowStation";
+        WCHAR *w = tt_u2w(s, -1); n = (DWORD)(tt_wcslen(w) + 1) * 2; memcpy(tmp, w, n < sizeof tmp ? n : sizeof tmp); free(w);
+        break;
+    }
+    case 4: n = 0; break;   /* no logon SID is attached */
+    case 5: *(DWORD *)tmp = 3072; n = 4; break;
+    case 6: *(DWORD *)tmp = o->desktop && (uintptr_t)h == 0x4E01; n = 4; break;
+    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (needed) *needed = n;
+    if (len < n || (n && !buf)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (n) memcpy(buf, tmp, n);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, DWORD len, DWORD *needed)
+{
+    if (index != 2 && index != 3) return tt_GetUserObjectInformationW(h, index, buf, len, needed);
+    WCHAR w[128]; DWORD wn = 0;
+    if (!tt_GetUserObjectInformationW(h, index, w, sizeof w, &wn)) return FALSE;
+    char *a = tt_w2u(w, -1); DWORD n = (DWORD)strlen(a) + 1;
+    if (needed) *needed = n;
+    BOOL ok = buf && len >= n;
+    if (ok) memcpy(buf, a, n); else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    free(a);
+    return ok;
+}
+static WINAPI BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len) { (void)index; (void)buf; (void)len; return user_obj(h) != NULL; }
+static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWORD len, DWORD *needed)
+{
+    (void)what;
+    if (!user_obj(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    /* an absolute descriptor without owner or DACL: unrestricted */
+    if (needed) *needed = 40;
+    if (!sd || len < 40) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memset(sd, 0, 40); ((BYTE *)sd)[0] = 1;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetUserObjectSecurity(HANDLE h, DWORD *what, void *sd) { (void)what; (void)sd; return user_obj(h) != NULL; }
+TT_EXPORTS("user32", user32_winsta,
+    TT_X(SetProcessWindowStation), TT_X(SetThreadDesktop), TT_X(CreateWindowStationW), TT_X(OpenWindowStationW), TT_X(CreateDesktopW),
+    TT_X(OpenDesktopW), TT_X(OpenInputDesktop), TT_X(SwitchDesktop), TT_X(CloseWindowStation), TT_X(CloseDesktop),
+    TT_X(EnumWindowStationsW), TT_X(EnumDesktopsW), TT_X(GetUserObjectInformationA), TT_X(SetUserObjectInformationW),
+    TT_X(GetUserObjectSecurity), TT_X(SetUserObjectSecurity))
 static WINAPI BOOL tt_IsHungAppWindow(HWND h) { (void)h; return FALSE; }
 static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms) { (void)p; (void)ms; return 0; }
 static WINAPI BOOL tt_GetLastInputInfo(DWORD *li) { li[1] = (DWORD)(tt_monotonic_100ns() / 10000); return TRUE; }

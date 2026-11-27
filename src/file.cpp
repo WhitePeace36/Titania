@@ -39,6 +39,8 @@ static HANDLE std_handles[3];
 void tt_file_object_destroy(tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) {
+        extern void tt_pipe_release(tt_object *o);
+        if (o->u.file.pipe) tt_pipe_release(o);
         if (o->u.file.fd > 2) close(o->u.file.fd);
         if (o->u.file.delete_on_close && o->u.file.path) { if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path); }
         free(o->u.file.path);
@@ -92,7 +94,11 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
         return tt_handle_alloc(file_obj(fd, NULL));
     }
-    if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (pipes, PhysicalDrive, HID...) */
+    if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "pipe\\", 5)) {
+        extern HANDLE tt_pipe_open_client(const char *name, DWORD flags);
+        return tt_pipe_open_client(wpath + 9, flags);
+    }
+    if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, HID...) */
         TT_TRACE("CreateFile on device %s not supported\n", wpath);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
@@ -131,6 +137,7 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
     }
     tt_object *o = file_obj(fd, up);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+    o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
     free(up);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
@@ -153,40 +160,45 @@ static tt::Ref file_handle(HANDLE h)
     return o;
 }
 
-static void complete_overlapped(OVERLAPPED *ov, DWORD n)
-{
-    ov->Internal = 0; ov->InternalHigh = n;
-    if (ov->hEvent) {
-        tt::Ref e = tt::handle((HANDLE)((uintptr_t)ov->hEvent & ~1ul), TT_OBJ_EVENT);
-        if (e) { pthread_mutex_lock(&tt_sync_lock); e->u.event.signaled = true; tt_signal_object_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); }
-    }
-}
-
-/* Overlapped I/O is completed synchronously (pread/pwrite at the requested offset). An
- * io_uring backend for true async + IOCP is on the roadmap. */
+/* Overlapped I/O (iocp.cpp has the details): seekable files transfer at once at the requested
+ * offset and still complete through the OVERLAPPED (event, completion port); pipes, sockets and
+ * devices of handles opened with FILE_FLAG_OVERLAPPED go through tt_async_io and may pend. Without
+ * FILE_FLAG_OVERLAPPED an OVERLAPPED only carries the offset and event: the call is synchronous. */
+extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done);
+static bool seekable(int fd) { return lseek(fd, 0, SEEK_CUR) >= 0; }
 static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
+    bool seek = ov && seekable(fd);
+    if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
     ssize_t r;
-    if (ov) r = pread(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
+    if (seek) r = pread(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
     else do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
-    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); if (nread) *nread = 0; return FALSE; }
+    if (r < 0) { DWORD e = tt_errno_to_win(errno); tt_set_last_error(e); if (nread) *nread = 0; return FALSE; }
     if (nread) *nread = (DWORD)r;
-    if (ov) complete_overlapped(ov, (DWORD)r);
-    if (ov && r == 0 && n) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
+    bool eof = r == 0 && n;
+    if (!seek && eof && !isatty(fd)) {   /* a pipe whose writer closed */
+        if (ov) tt_overlapped_complete(o.get(), ov, 0xC000014B /* STATUS_PIPE_BROKEN */, 0, false);
+        struct stat st; if (!fstat(fd, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) { tt_set_last_error(109 /* ERROR_BROKEN_PIPE */); return FALSE; }
+        return TRUE;
+    }
+    if (ov) tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, !eof);
+    if (ov && eof) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
+    bool seek = ov && fd > 2 && seekable(fd);
+    if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     ssize_t r;
-    if (ov && !o->u.file.append && fd > 2) r = pwrite(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
+    if (seek && !o->u.file.append) r = pwrite(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
     else { if (o->u.file.append) lseek(fd, 0, SEEK_END); do r = write(fd, buf, n); while (r < 0 && errno == EINTR); }
-    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); if (written) *written = 0; return FALSE; }
+    if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : tt_errno_to_win(errno); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
     if (written) *written = (DWORD)r;
-    if (ov) complete_overlapped(ov, (DWORD)r);
+    if (ov) tt_overlapped_complete(o.get(), ov, 0, (DWORD)r, true);
     return TRUE;
 }
 static WINAPI BOOL tt_ReadFileEx(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, void (WINAPI *cb)(DWORD, DWORD, OVERLAPPED *))
@@ -246,10 +258,6 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
 }
 TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))
 
-static WINAPI BOOL tt_GetOverlappedResult(HANDLE h, OVERLAPPED *ov, DWORD *n, BOOL wait) { (void)h; (void)wait; *n = (DWORD)ov->InternalHigh; return TRUE; }
-static WINAPI BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED *ov, DWORD *n, DWORD ms, BOOL a) { (void)ms; (void)a; return tt_GetOverlappedResult(h, ov, n, TRUE); }
-static WINAPI BOOL tt_CancelIo(HANDLE h) { (void)h; return TRUE; }
-static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED *o) { (void)h; (void)o; return TRUE; }
 
 static WINAPI BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method)
 {
@@ -750,7 +758,6 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
     *r = tt_handle_alloc(file_obj(fds[0], NULL)); *w = tt_handle_alloc(file_obj(fds[1], NULL));
     return TRUE;
 }
-static WINAPI BOOL tt_PeekNamedPipe(HANDLE h, void *b, DWORD n, DWORD *r, DWORD *avail, DWORD *left) { (void)h; (void)b; (void)n; if (r) *r = 0; if (avail) *avail = 0; if (left) *left = 0; return TRUE; }
 
 /* console writes go straight to the fd */
 static WINAPI BOOL tt_WriteConsoleA(HANDLE h, const void *b, DWORD n, DWORD *w, void *r) { (void)r; return tt_WriteFile(h, b, n, w, NULL); }
@@ -767,8 +774,7 @@ static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c
 
 TT_EXPORTS("kernel32", file,
     TT_X(GetStdHandle), TT_X(SetStdHandle), TT_X(CreateFileA), TT_X(CreateFileW), TT_X(CreateFile2),
-    TT_X(ReadFile), TT_X(WriteFile), TT_X(ReadFileEx), TT_X(WriteFileEx), TT_X(GetOverlappedResult), TT_X(GetOverlappedResultEx),
-    TT_X(CancelIo), TT_X(CancelIoEx),
+    TT_X(ReadFile), TT_X(WriteFile), TT_X(ReadFileEx), TT_X(WriteFileEx),
     TT_X(SetFilePointer), TT_X(SetFilePointerEx), TT_X(GetFileSize), TT_X(GetFileSizeEx), TT_X(GetFileType), TT_X(FlushFileBuffers),
     TT_X(SetEndOfFile), TT_X(LockFile), TT_X(UnlockFile), TT_X(LockFileEx), TT_X(UnlockFileEx),
     TT_X(GetFileInformationByHandle), TT_X(GetFileTime), TT_X(SetFileTime), TT_X(GetFileInformationByHandleEx),
@@ -787,4 +793,4 @@ TT_EXPORTS("kernel32", file,
     TT_X(FindFirstFileA), TT_X(FindFirstFileW), TT_X(FindFirstFileExA), TT_X(FindFirstFileExW), TT_X(FindNextFileA), TT_X(FindNextFileW), TT_X(FindClose),
     TT_X(CreateFileMappingA), TT_X(CreateFileMappingW), TT_X(MapViewOfFile), TT_X(MapViewOfFileEx), TT_X(UnmapViewOfFile),
     TT_X(UnmapViewOfFileEx), TT_X(FlushViewOfFile), TT_X(OpenFileMappingW),
-    TT_X(CreatePipe), TT_X(PeekNamedPipe), TT_X(WriteConsoleA), TT_X(WriteConsoleW), TT_X(ReadConsoleA))
+    TT_X(CreatePipe), TT_X(WriteConsoleA), TT_X(WriteConsoleW), TT_X(ReadConsoleA))

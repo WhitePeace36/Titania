@@ -362,7 +362,7 @@ creation usually hides it. Fix: declare the field before the threads
 
 ## 17. Status and roadmap
 
-**Working and tested** (`make check`, 21 tests per compositor run):
+**Working and tested** (`make check`, 31 tests per compositor run):
 - PE loading and CRT.
 - Threads and all sync primitives.
 - Files and case-insensitive paths.
@@ -372,6 +372,19 @@ creation usually hides it. Fix: declare the field before the threads
 - WASAPI audio into PipeWire/PulseAudio, verified by recording the sink.
 - XInput with hotplug and rumble.
 - Win32 windows and message loops, Wayland toplevels.
+- Child processes (`spawn.cpp`): `CreateProcess` starts another titania with posix_spawn.
+  A shared memfd page carries the exact command line, the environment block, the
+  `CREATE_SUSPENDED` gate and the 32-bit exit code. A native epoll thread on pidfds signals
+  process objects and job completion ports. Only the three standard handles are inherited.
+- I/O completion ports and overlapped I/O (`iocp.cpp`): seekable files complete at once and
+  still queue packets; pipes of overlapped handles pend on a worker (poll on the fd and a
+  cancel eventfd). Named pipes (`pipe.cpp`) are Unix-domain sockets (SEQPACKET for message
+  pipes) under `$XDG_RUNTIME_DIR/titania-pipes`.
+- `SuspendThread`: a real-time signal stops the thread in a handler that saves its CONTEXT
+  (`GetThreadContext`/`SetThreadContext` work on it) until `ResumeThread`.
+- ntdll system calls (`ntdll.cpp`), MSXML (`msxml.cpp`), OLE Automation, security, CNG,
+  crypt32, DPAPI, shlwapi, rpcrt4. `GetProcAddress(kernel32, ...)` refuses names Windows
+  exports only from kernelbase/API sets (`kernelbase_only.inc`, generated from Wine's specs).
 - Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation,
   **Direct3D 11 through DXVK** and **Direct3D 12 through VKD3D-Proton** (validated on a
   GCN1 GPU with RADV, on headless Weston and KWin's virtual backend).
@@ -382,12 +395,14 @@ creation usually hides it. Fix: declare the field before the threads
    `kwin_wayland --virtual`). KWin's virtual backend on the test VM sometimes composites at
    ~20 fps and withholds `wp_presentation` feedback, for native Vulkan clients too; anything
    using `VK_KHR_present_wait` (VKD3D-Proton always, DXVK at swapchain teardown) then blocks.
-3. Overlapped I/O and IOCP for files and sockets (io_uring), `AcceptEx`/`ConnectEx`,
-   `WSAEventSelect`.
+3. Overlapped sockets on the IOCP layer, `AcceptEx`/`ConnectEx`, `WSAEventSelect`; an
+   io_uring backend for overlapped files.
 4. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
    on the WASAPI layer; audio capture.
 5. Windows.Gaming.Input, DirectInput 8, raw HID; `winmm` joysticks.
-6. `CreateProcess`, named objects across processes, shared memory between processes.
+6. Cross-process kernel objects: handle inheritance beyond stdio (Chromium's crashpad
+   passes event handles to its child), named events/mutexes and shared sections between
+   processes.
 7. 32-bit applications (WoW64-style thunking in the loader and the Vulkan bridge).
 8. OpenGL/WGL on EGL-Wayland, Media Foundation, IME (`text-input-v3`), clipboard
    (`wl_data_device`), custom cursor images, GDI rendering into window surfaces.

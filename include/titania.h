@@ -47,6 +47,12 @@ typedef ULONG_PTR WPARAM; typedef LONG_PTR LPARAM, LRESULT;
 #define ERROR_SUCCESS               0
 #define ERROR_INVALID_FUNCTION      1
 #define ERROR_FILE_NOT_FOUND        2
+#define ERROR_INVALID_DATA          13
+#define ERROR_INVALID_SID           1337
+#define ERROR_INVALID_FLAGS         1004
+#define ERROR_BAD_LENGTH            24
+#define ERROR_NOACCESS              998
+#define ERROR_PARTIAL_COPY          299
 #define ERROR_UNABLE_TO_MOVE_REPLACEMENT   1176
 #define ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 1177
 #define ERROR_PATH_NOT_FOUND        3
@@ -237,6 +243,10 @@ typedef struct tt_thread {
     uint32_t wake_seq;              /* futex word for kernel-object waits */
     int suspended;                  /* created with CREATE_SUSPENDED */
     uint32_t resume_futex;
+    int susp_count;                 /* SuspendThread count on a running thread (futex word) */
+    uint32_t susp_ack;              /* futex: the thread has stopped and saved susp_ctx */
+    CONTEXT *susp_ctx;              /* its registers while suspended (16-byte aligned) */
+    bool susp_dirty;                /* SetThreadContext changed susp_ctx: apply on resume */
     void **tls_blocks;              /* PE static TLS blocks */
     int tls_count;
     void *exit_jmp;                 /* sigjmp_buf* for ExitThread */
@@ -299,7 +309,13 @@ tt_module *tt_find_module_by_name(const char *name);
 tt_module *tt_find_module_by_addr(const void *addr);
 tt_module *tt_load_exe(const char *unix_path);
 void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal);
-BOOL tt_free_library(HMODULE h);                 /* FreeLibrary: drop one reference */
+BOOL tt_free_library(HMODULE h);
+/* the process heap: HeapAlloc, LocalAlloc, GlobalAlloc, CoTaskMemAlloc, SysAllocString and the CRT
+ * malloc all allocate here, so mixing them works as on Windows */
+void *tt_heap_alloc(size_t n, bool zero);
+void *tt_heap_realloc(void *p, size_t n, bool zero_new);
+void tt_heap_free(void *p);
+size_t tt_heap_size(const void *p);                 /* FreeLibrary: drop one reference */
 void *tt_local_alloc(size_t n, bool zero);       /* LocalAlloc memory (freed with LocalFree) */
 void tt_process_attach_all(void);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);
@@ -308,7 +324,9 @@ void *tt_builtin_lookup(const char *dll, const char *func);
 
 /* ---- threads / process ---- */
 extern uint8_t *tt_peb;
+void tt_loader_publish_lock(void);   /* PEB.LoaderLock -> mirror of the loader lock (RTL_CRITICAL_SECTION) */
 extern int tt_debug;
+extern bool tt_list_imports;   /* --imports: report unresolved imports and exit before running */
 tt_thread *tt_thread_setup(void *stack_base, void *stack_limit);  /* alloc TEB and set GS for the calling host thread */
 tt_thread *tt_ensure_thread(void);                                /* for foreign host threads calling into PE code */
 void tt_thread_list_add(tt_thread *t);
@@ -318,7 +336,8 @@ void __attribute__((noreturn)) tt_exit_process(int code);
 
 /* ---- objects / handles ---- */
 enum tt_obj_type { TT_OBJ_FREE, TT_OBJ_FILE, TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE, TT_OBJ_THREAD,
-                   TT_OBJ_FIND, TT_OBJ_MAPPING, TT_OBJ_PROCESS, TT_OBJ_TIMER, TT_OBJ_IOCP, TT_OBJ_KEY, TT_OBJ_SOCKET };
+                   TT_OBJ_FIND, TT_OBJ_MAPPING, TT_OBJ_PROCESS, TT_OBJ_TIMER, TT_OBJ_IOCP, TT_OBJ_KEY, TT_OBJ_SOCKET,
+                   TT_OBJ_CUSTOM /* data + destroy callback: snapshots, power requests, ... */ };
 struct tt_waiter_list { tt_thread **v; int n, cap; };
 typedef struct tt_object {
     int type;
@@ -326,16 +345,22 @@ typedef struct tt_object {
     char *name;
     struct tt_waiter_list waiters;
     union {
-        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; } file;
+        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; } file;   /* pipe: named pipes (pipe.cpp) */
         struct { bool manual, signaled; } event;
         struct { pid_t owner; DWORD recursion; bool abandoned; } mutex;
         struct { LONG count, max; } sem;
         struct { tt_thread *t; } thread;
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
-        struct { int pidfd; pid_t pid; int status; bool exited; } process;
+        struct { int pidfd; pid_t pid; DWORD status; bool exited; struct tt_spawn_shared *shared; } process;   /* spawn.cpp */
         struct { void *node; } key;           /* registry key (registry.cpp) */
+        struct { void *data; void (*destroy)(void *); int kind; } custom;
+        struct { void *port; } iocp;          /* iocp.cpp */
     } u;
+    /* completion port association (CreateIoCompletionPort on a file or socket) */
+    struct tt_object *port;
+    ULONG_PTR port_key;
+    uint8_t port_flags;                       /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2) */
 } tt_object;
 
 HANDLE tt_handle_alloc(tt_object *o);
@@ -350,6 +375,31 @@ void tt_thread_wake(tt_thread *t);
 void tt_signal_object_locked(tt_object *o);
 extern pthread_mutex_t tt_sync_lock;
 void tt_thread_finished(tt_thread *t);
+
+/* ---- child processes (spawn.cpp) ----
+ * CreateProcess starts another titania. Parent and child share one page (a memfd at fd 3 in the
+ * child, named by TITANIA_SPAWN_FD): the exact command line and environment block go down, the
+ * full 32-bit exit code comes back (a Linux exit status keeps 8 bits), and CREATE_SUSPENDED
+ * holds the child until ResumeThread. */
+struct tt_spawn_shared {
+    uint32_t magic, size;
+    uint32_t exit_code, exited;      /* written by the child (or TerminateProcess) */
+    uint32_t suspended;              /* futex: the child waits while nonzero */
+    uint32_t cmdline_off, cmdline_chars, env_off, env_chars;   /* UTF-16 at byte offsets; env: NUL-separated, NUL-terminated */
+};
+extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */
+void tt_spawn_child_init(void);         /* main(): pick up the shared page */
+void tt_spawn_child_wait_resume(void);  /* before the entry point: honour CREATE_SUSPENDED */
+void tt_process_object_destroy(tt_object *o);
+bool tt_spawn_resume(HANDLE h, DWORD *prev);   /* ResumeThread on a CreateProcess thread handle */
+
+/* ---- I/O completion ports (iocp.cpp); posting uses only pthread primitives, so native threads may post ---- */
+void tt_iocp_post(tt_object *port, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
+void tt_iocp_destroy(tt_object *port);
+/* finish an OVERLAPPED operation on a file/socket object: status/bytes into the OVERLAPPED, wake
+ * GetOverlappedResult, set its event, queue a packet to the object's port (sync_success: the call
+ * itself returns TRUE, so FILE_SKIP_COMPLETION_PORT_ON_SUCCESS applies) */
+void tt_overlapped_complete(tt_object *o, void *ov, DWORD status, ULONG_PTR bytes, bool sync_success);
 
 /* ---- unicode / paths ---- */
 char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */

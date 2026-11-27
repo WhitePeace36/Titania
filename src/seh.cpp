@@ -444,6 +444,23 @@ typedef struct { EXCEPTION_RECORD rec; CONTEXT ctx; } fault_frame;
 
 extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
 
+static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c);
+void tt_ucontext_to_context(const void *uc, CONTEXT *c) { ucontext_to_context((const ucontext_t *)uc, c); }
+/* SetThreadContext on a suspended thread: the parts named by ContextFlags go back into the signal frame */
+void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    greg_t *g = uc->uc_mcontext.gregs;
+    DWORD f = c->ContextFlags;
+    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_RIP] = (greg_t)c->Rip; g[REG_RSP] = (greg_t)c->Rsp; g[REG_EFL] = (greg_t)c->EFlags; g[REG_RBP] = (greg_t)c->Rbp; }
+    if ((f & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
+        g[REG_RAX] = (greg_t)c->Rax; g[REG_RCX] = (greg_t)c->Rcx; g[REG_RDX] = (greg_t)c->Rdx; g[REG_RBX] = (greg_t)c->Rbx;
+        g[REG_RBP] = (greg_t)c->Rbp; g[REG_RSI] = (greg_t)c->Rsi; g[REG_RDI] = (greg_t)c->Rdi;
+        g[REG_R8] = (greg_t)c->R8; g[REG_R9] = (greg_t)c->R9; g[REG_R10] = (greg_t)c->R10; g[REG_R11] = (greg_t)c->R11;
+        g[REG_R12] = (greg_t)c->R12; g[REG_R13] = (greg_t)c->R13; g[REG_R14] = (greg_t)c->R14; g[REG_R15] = (greg_t)c->R15;
+    }
+    if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT && uc->uc_mcontext.fpregs) memcpy(uc->uc_mcontext.fpregs, &c->FltSave, 512);
+}
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
 {
     const greg_t *g = uc->uc_mcontext.gregs;
@@ -471,7 +488,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     if (pe_thread) lookup_entry(pc, &b, &known);
     if (!pe_thread || !known) {
         /* fault in host code: fall back to the previous/default behaviour (crash with core) */
-        if (pe_thread && tt_debug) tt_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
+        if (pe_thread && tt_debug) {
+            tt_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
+            if (pc < 0x10000) {   /* a call through a NULL pointer: the caller is at [rsp] */
+                DWORD64 ret = *(DWORD64 *)uc->uc_mcontext.gregs[REG_RSP];
+                tt_module *m = tt_find_module_by_addr((void *)ret);
+                tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
+            }
+        }
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }

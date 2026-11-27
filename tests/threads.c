@@ -13,7 +13,53 @@ static DWORD WINAPI worker(LPVOID arg) {
     WaitForSingleObject(ev, INFINITE);
     return (DWORD)(INT_PTR)arg + (tl_var == 5 + (int)(INT_PTR)arg ? 0 : 1000);
 }
+/* SuspendThread / GetThreadContext / SetThreadContext */
+static volatile LONG64 spins; static volatile LONG redirected; static volatile LONG stop_spin;
+static DWORD WINAPI spinner(LPVOID arg) { (void)arg; while (!stop_spin) spins++; return 7; }
+static DWORD WINAPI waiter(LPVOID arg) { return WaitForSingleObject((HANDLE)arg, 10000) == WAIT_OBJECT_0 ? 11 : 12; }
+static void __attribute__((noreturn)) landing(void) { InterlockedExchange(&redirected, 1); ExitThread(9); }
+static int suspend_tests(void)
+{
+    int ok = 1;
+#define T(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ok = 0; } } while (0)
+    HANDLE t = CreateThread(NULL, 0, spinner, NULL, 0, NULL);
+    while (spins < 1000) Sleep(1);
+    T(SuspendThread(t) == 0);
+    LONG64 a = spins; Sleep(50);
+    T(spins == a);                                     /* really stopped */
+    T(SuspendThread(t) == 1);                          /* nested */
+    CONTEXT c = { 0 }; c.ContextFlags = CONTEXT_FULL;
+    T(GetThreadContext(t, &c) && c.Rip && c.Rsp);
+    T(ResumeThread(t) == 2);
+    Sleep(20); T(spins == a);                          /* still suspended once */
+    T(ResumeThread(t) == 1);
+    Sleep(20); T(spins != a);                          /* running again */
+    T(ResumeThread(t) == 0);                           /* not suspended */
+    /* redirect the thread: a call-like stack (16-byte aligned minus the return address) */
+    T(SuspendThread(t) == 0);
+    c.ContextFlags = CONTEXT_FULL; T(GetThreadContext(t, &c));
+    c.Rip = (DWORD64)landing; c.Rsp = ((c.Rsp - 256) & ~(DWORD64)15) - 8;
+    T(SetThreadContext(t, &c));
+    T(ResumeThread(t) == 1);
+    DWORD code = 0;
+    T(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && redirected && GetExitCodeThread(t, &code) && code == 9);
+    CloseHandle(t);
+    /* a thread blocked in a wait survives suspension and still sees its event */
+    HANDLE ev2 = CreateEventA(NULL, TRUE, FALSE, NULL);
+    t = CreateThread(NULL, 0, waiter, ev2, 0, NULL);
+    Sleep(50);
+    T(SuspendThread(t) == 0);
+    SetEvent(ev2);
+    Sleep(50);
+    T(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);      /* cannot finish while suspended */
+    T(ResumeThread(t) == 1);
+    T(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 11);
+    CloseHandle(t); CloseHandle(ev2);
+#undef T
+    return ok;
+}
 int main(void) {
+    int sus_ok = suspend_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
     ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     HANDLE th[4];
@@ -35,7 +81,7 @@ int main(void) {
     printf("wait-any idx: %lu\n", WaitForMultipleObjects(2, evs, FALSE, 0));
     volatile LONG addr = 0;
     LONG cmp = 0; printf("WaitOnAddress timeout: %d\n", WaitOnAddress(&addr, &cmp, sizeof addr, 10));
-    ok = ok && counter == 400000 && plain == 400000 && srw_plain == 400000;
+    ok = ok && sus_ok && counter == 400000 && plain == 400000 && srw_plain == 400000;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }
