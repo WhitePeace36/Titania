@@ -105,6 +105,17 @@ static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
         if (p != MAP_FAILED) munmap(p, size);
         return NULL;
     }
+    /* Linux's top-down allocator often lands on a 64 KiB boundary already (Windows-style 64 KiB
+     * multiples keep it there): one syscall instead of mmap + two trimming munmaps */
+    uint8_t *first = (uint8_t *)mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | flags_extra, -1, 0);
+    if (first == MAP_FAILED) return NULL;
+    if (!((uintptr_t)first & 0xFFFF)) return first;
+    munmap(first, size);
+    /* the space just below a top-down mapping is usually free: retry at the boundary below it */
+    void *down = (void *)((uintptr_t)first & ~0xFFFFul);
+    void *p = mmap(down, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE | flags_extra, -1, 0);
+    if (p == down) return p;
+    if (p != MAP_FAILED) munmap(p, size);
     uint8_t *raw = ((uint8_t*)mmap(NULL, size + 0x10000, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | flags_extra, -1, 0));
     if (raw == MAP_FAILED) return NULL;
     uint8_t *al = (uint8_t *)(((uintptr_t)raw + 0xFFFF) & ~0xFFFFul);
@@ -300,6 +311,7 @@ static WINAPI SIZE_T tt_RtlSizeHeap(HANDLE h, ULONG f, const void *p) { return t
 
 static WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n) { return heap_alloc(n, f & 0x40); }
 static WINAPI void *tt_LocalFree(void *p) { if (p) free(heap_hdr(p)); return NULL; }
+void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 static WINAPI void *tt_LocalReAlloc(void *p, SIZE_T n, UINT f) { return tt_HeapReAlloc(PROCESS_HEAP, (f & 0x40) ? HEAP_ZERO_MEMORY : 0, p, n); }
 static WINAPI SIZE_T tt_LocalSize(void *p) { return p ? heap_hdr(p)[0] : 0; }
 static WINAPI void *tt_LocalLock(void *p) { return p; }
@@ -338,9 +350,13 @@ static uint64_t now_filetime(void)
 }
 static WINAPI BOOL tt_QueryPerformanceCounter(LONGLONG *c) { *c = (LONGLONG)tt_monotonic_100ns(); return TRUE; }
 static WINAPI BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; return TRUE; }
-static WINAPI DWORD tt_GetTickCount(void) { return (DWORD)(tt_monotonic_100ns() / 10000); }
-static WINAPI ULONGLONG tt_GetTickCount64(void) { return tt_monotonic_100ns() / 10000; }
-static WINAPI DWORD tt_timeGetTime(void) { return tt_GetTickCount(); }
+/* GetTickCount advances at the clock tick on Windows too (15.6 ms, 1 ms with timeBeginPeriod), so
+ * the coarse clock is the honest source: a vDSO read of the last tick, ~4x cheaper than a
+ * clocksource read. timeGetTime keeps the precise clock (1 ms even on HZ=250 kernels). */
+static uint64_t tick_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
+static WINAPI DWORD tt_GetTickCount(void) { return (DWORD)tick_ms(); }
+static WINAPI ULONGLONG tt_GetTickCount64(void) { return tick_ms(); }
+static WINAPI DWORD tt_timeGetTime(void) { return (DWORD)(tt_monotonic_100ns() / 10000); }
 static WINAPI void tt_GetSystemTimeAsFileTime(FILETIME *ft) { uint64_t t = now_filetime(); ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32); }
 static WINAPI void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft) { tt_GetSystemTimeAsFileTime(ft); }
 static WINAPI void tt_QueryInterruptTime(ULONGLONG *t) { *t = tt_monotonic_100ns(); }

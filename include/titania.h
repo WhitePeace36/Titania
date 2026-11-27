@@ -47,6 +47,8 @@ typedef ULONG_PTR WPARAM; typedef LONG_PTR LPARAM, LRESULT;
 #define ERROR_SUCCESS               0
 #define ERROR_INVALID_FUNCTION      1
 #define ERROR_FILE_NOT_FOUND        2
+#define ERROR_UNABLE_TO_MOVE_REPLACEMENT   1176
+#define ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 1177
 #define ERROR_PATH_NOT_FOUND        3
 #define ERROR_ACCESS_DENIED         5
 #define ERROR_INVALID_HANDLE        6
@@ -297,6 +299,8 @@ tt_module *tt_find_module_by_name(const char *name);
 tt_module *tt_find_module_by_addr(const void *addr);
 tt_module *tt_load_exe(const char *unix_path);
 void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal);
+BOOL tt_free_library(HMODULE h);                 /* FreeLibrary: drop one reference */
+void *tt_local_alloc(size_t n, bool zero);       /* LocalAlloc memory (freed with LocalFree) */
 void tt_process_attach_all(void);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);
 void tt_tls_alloc_for_thread(tt_thread *t);

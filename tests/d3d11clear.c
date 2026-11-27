@@ -7,6 +7,7 @@
 static int running = 1;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_DESTROY) { running = 0; PostQuitMessage(0); return 0; } return DefWindowProcW(h, m, w, l); }
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* output survives a timeout kill */
     int want = argc > 1 ? atoi(argv[1]) : 120;
     WNDCLASSEXW wc = { sizeof wc, 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D3D11Clear", NULL };
     RegisterClassExW(&wc);
@@ -39,7 +40,12 @@ int main(int argc, char **argv) {
     QueryPerformanceCounter(&t1);
     double s = (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart;
     printf("presented %d frames in %.2fs (%.1f fps)\n", frames, s, frames / s);
-    printf("%s\n", frames == want ? "D3D11 OK" : "D3D11 FAIL");
+    /* Present(1, 0) is FIFO: unpaced thousands of fps mean DXVK dropped the frames (its Present
+     * returns S_OK even when the presenter fails, e.g. VK_ERROR_SURFACE_LOST_KHR) */
+    int paced = frames / s < 360.0;
+    if (!paced) printf("presentation is not paced: frames were not presented\n");
+    int ok = frames == want && paced;
+    printf("%s\n", ok ? "D3D11 OK" : "D3D11 FAIL");
     ID3D11RenderTargetView_Release(rtv); ID3D11Texture2D_Release(bb); IDXGISwapChain_Release(sc); ID3D11DeviceContext_Release(ctx); ID3D11Device_Release(dev);
-    return frames == want ? 0 : 1;
+    return ok ? 0 : 1;
 }

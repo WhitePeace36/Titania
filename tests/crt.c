@@ -1,0 +1,59 @@
+/* CRT details that native DLLs built against the UCRT depend on (DXVK, VKD3D-Proton):
+ * setjmp/longjmp (mingw-UCRT emits __intrinsic_setjmp), Unicode wide ctype, wctype().
+ * Run with TITANIA_STRICT=1 so any unimplemented import aborts. */
+#include <stdio.h>
+#include <setjmp.h>
+#include <wctype.h>
+#include <wchar.h>
+#include <windows.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static jmp_buf jb;
+static volatile int depth;
+__attribute__((noinline)) static void jump_back(int v) { depth++; longjmp(jb, v); }
+
+__attribute__((noinline)) static double xmm_work(double x) {
+    /* keep values live in callee-saved xmm registers across setjmp/longjmp */
+    register double a = x * 1.5, b = x * 2.5, c = x * 3.5;
+    volatile int round = 0;
+    if (setjmp(jb) == 0) { jump_back(0); }
+    round++;
+    return a + b + c + round;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "fastfail")) {           /* __fastfail(FAST_FAIL_FATAL_APP_EXIT) */
+        __asm__ volatile("int $0x29" :: "c"(7));
+        printf("FASTFAIL RETURNED\n");
+        return 1;
+    }
+    /* setjmp returns 0, longjmp(…, 0) makes it return 1, locals declared volatile survive */
+    volatile int counter = 0;
+    int r = setjmp(jb);
+    if (r == 0) { counter = 41; jump_back(0); }
+    CHECK(r == 1); CHECK(counter == 41); CHECK(depth == 1);
+    r = setjmp(jb);
+    if (r == 0) jump_back(7);
+    CHECK(r == 7);
+    CHECK(xmm_work(2.0) == 3.0 + 5.0 + 7.0 + 1.0);
+
+    /* wide ctype is Unicode, independent of the narrow C locale */
+    CHECK(iswalpha(0xE9)); CHECK(iswlower(0xE9)); CHECK(!iswupper(0xE9));
+    CHECK(iswupper(0xC9)); CHECK(iswalpha(0x3B1));          /* é É α */
+    CHECK(iswspace(0x3000)); CHECK(iswpunct(0x2014));        /* ideographic space, em dash */
+    CHECK(iswdigit(L'5')); CHECK(!iswalpha(L'5')); CHECK(iswxdigit(L'f')); CHECK(!iswxdigit(L'g'));
+    CHECK(iswalnum(0xE9)); CHECK(iswprint(L' ')); CHECK(!iswprint(L'\n')); CHECK(iswcntrl(L'\n'));
+    CHECK(iswblank(L'\t')); CHECK(iswgraph(L'x')); CHECK(!iswgraph(L' '));
+    /* case mapping, unlike classification, follows the CRT locale: "C" maps only ASCII */
+    CHECK(towupper(L'a') == L'A'); CHECK(towlower(L'Z') == L'z'); CHECK(towupper(0xE9) == 0xE9);
+    wctype_t alpha = wctype("alpha"), upper = wctype("upper"), space = wctype("space");
+    CHECK(alpha && upper && space); CHECK(wctype("nonsense") == 0);
+    CHECK(iswctype(0xE9, alpha)); CHECK(!iswctype(0xE9, upper)); CHECK(iswctype(L'Q', upper));
+    CHECK(iswctype(0x3000, space)); CHECK(!iswctype(L'1', alpha));
+
+    if (!fails) printf("CRT OK\n");
+    return fails;
+}

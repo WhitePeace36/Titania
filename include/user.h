@@ -43,6 +43,7 @@ typedef struct tt_window {
     bool visible, destroyed, minimized, maximized, fullscreen, needs_paint, unicode, enabled, in_create;
     int fs_monitor;            /* monitor index when fullscreen */
     struct tt_wl_window *wl;   /* Wayland backend state (NULL for child/message-only windows) */
+    struct tt_prop *props;     /* SetProp/GetProp list (see user32.cpp) */
 } tt_window;
 
 /* monitors as seen by the application (after mode emulation / DPI policy) */

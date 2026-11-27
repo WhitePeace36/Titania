@@ -217,7 +217,8 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
 {
     /* Windows rules: backslashes before quotes, "" inside quotes */
     size_t n = tt_wcslen(cl);
-    WCHAR **argv = ((WCHAR**)tt_CoTaskMemAlloc(sizeof(WCHAR *) * (n / 2 + 2) + (n + 1) * 2 * 2));
+    /* the caller frees the result with LocalFree */
+    WCHAR **argv = (WCHAR **)tt_local_alloc(sizeof(WCHAR *) * (n / 2 + 2) + (n + 1) * 2 * 2, false);
     WCHAR *buf = (WCHAR *)(argv + n / 2 + 2), *o = buf;
     int c = 0; const WCHAR *p = cl;
     while (*p) {

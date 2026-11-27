@@ -30,7 +30,8 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Monitors, display modes; **mode emulation** via `wp_viewport` with letterboxing | ✅ |
 | `vulkan-1.dll` / `winevulkan.dll` bridge (633 commands, Vulkan 1.4 headers) | ✅ |
 | **Direct3D 11 via DXVK 3.2** (d3d11 + dxgi, swapchain, present) | ✅ |
-| Direct3D 12 via VKD3D-Proton | same bridge, not yet tested |
+| **Direct3D 12 via VKD3D-Proton 3.1** (d3d12 + d3d12core, DXGI from DXVK, swapchain on the queue) | ✅ |
+| **Games: Godot 4.7.2** (official Windows build; Vulkan and D3D12 renderers). Faster than Wine 11 when CPU-bound, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | ✅ |
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`, option and error translation | ✅ (overlapped I/O: roadmap) |
 | Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume) on PipeWire/PulseAudio | ✅ (capture, XAudio2 builtin: roadmap) |
@@ -56,6 +57,8 @@ a null sink and records it to check that the tone arrived):
 make check                                   # core + headless tests
 TITANIA_TEST_WESTON=1 make check             # + Wayland tests on a private headless Weston
 TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64 make check   # + Direct3D 11 via DXVK
+TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64:/path/to/vkd3d-proton/x64 make check   # + Direct3D 12
+TITANIA_TEST_KWIN=1 ...                      # the Wayland tests on a private kwin_wayland --virtual
 ```
 
 ## Run
@@ -85,11 +88,13 @@ Gamepads need read access to `/dev/input/event*`. Desktop distributions grant it
 logged-in user for joysticks; rumble additionally needs write access, which the same rule
 gives.
 
-## Test results (this repository, headless Weston 13, Mesa 25.2 lavapipe, PulseAudio 16 null sink)
+## Test results (AMD Radeon R9 M360 / GCN1 on RADV, Mesa 26.3; headless Weston with the GL renderer; PipeWire 1.6; DXVK 3.2 + VKD3D-Proton 3.1)
 
 ```
 == core runtime
   PASS  hello (CRT, printf, env, modules, exit code)
+  PASS  crt (setjmp/longjmp, Unicode wide ctype, strict imports)
+  PASS  pathcch (PathCch* path API set)
   PASS  threads (sync objects, SRW, CV, TLS, waits)
   PASS  files (paths, case-insensitivity, find, CRT)
   PASS  cxx (C++ exceptions, std::thread)
@@ -99,17 +104,23 @@ gives.
   PASS  audio (WASAPI over PulseAudio/PipeWire)
   PASS  audio reached the sink (monitor capture has the tone)
   PASS  xinput (evdev mapping, hotplug, rumble, two layouts)
+  SKIP  xinput on a uinput kernel pad (/dev/uinput not writable)
   PASS  seh (__try/__except/__finally, HW faults)
 == window manager & Vulkan (headless)
   PASS  window (classes, messages, timers, SendMessage)
   PASS  vkinfo (vulkan-1.dll bridge)
-== Wayland
+== Wayland (headless Weston, gl renderer)
   PASS  window on Wayland
   PASS  vkclear (win32 surface -> wayland, FIFO)
   PASS  vkclear fullscreen 800x600 mode emulation
   PASS  d3d11clear (DXVK d3d11+dxgi)
-== 17 passed, 0 failed, 0 skipped
+  PASS  d3d12clear (VKD3D-Proton d3d12, DXVK dxgi)
 ```
+
+The uinput test drives a real kernel gamepad (evdev ioctls, udev hotplug, force feedback);
+it runs when `/dev/uinput` is writable, e.g. after `sudo setfacl -m u:$USER:rw /dev/uinput`.
+`build/titania build/tests/xinput.exe live 15` lists real pads, prints their input and pulses
+both rumble motors.
 
 Mode emulation: the app runs at 800×600, and the compositor scales it to the 1280×720 output
 with letterboxing:

@@ -528,6 +528,12 @@ static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code)
     if (t->exit_jmp) siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
     tt_exit_process((int)code);   /* main thread */
 }
+/* Worker threads of a DLL end with this (VKD3D-Proton does): it must never return */
+static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE h, DWORD code)
+{
+    tt_free_library(h);
+    tt_ExitThread(code);
+}
 
 static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
 {
@@ -721,7 +727,7 @@ int main(int argc, char **argv)
 }
 
 TT_EXPORTS("kernel32", process,
-    TT_X(CreateThread), TT_X(ResumeThread), TT_X(SuspendThread), TT_X(ExitThread), TT_X(GetExitCodeThread),
+    TT_X(CreateThread), TT_X(ResumeThread), TT_X(SuspendThread), TT_X(ExitThread), TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread),
     TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId), TT_X(GetCurrentThread), TT_X(GetCurrentProcess),
     TT_X(NtCurrentTeb), TT_X(GetProcessId), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
     TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask),

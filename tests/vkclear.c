@@ -45,11 +45,20 @@ int main(int argc, char **argv)
 
     VkWin32SurfaceCreateInfoKHR sci = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0, wc.hInstance, hwnd };
     VkSurfaceKHR surf; CHECK(vkCreateWin32SurfaceKHR(inst, &sci, NULL, &surf));
-    uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(inst, &n, &pd);
-    VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(pd, &props);
-    uint32_t nq = 8; VkQueueFamilyProperties qf[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qf);
-    uint32_t qi = 0; VkBool32 sup = 0;
-    for (; qi < nq; qi++) { vkGetPhysicalDeviceSurfaceSupportKHR(pd, qi, surf, &sup); if (sup && (qf[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT)) break; }
+    /* like a real app: the first device with a graphics queue that can present to this surface
+     * (with several GPUs, one may be unable to present to the compositor, e.g. no dma-buf) */
+    uint32_t n = 8; VkPhysicalDevice pds[8], pd = VK_NULL_HANDLE; vkEnumeratePhysicalDevices(inst, &n, pds);
+    VkPhysicalDeviceProperties props; uint32_t qi = 0;
+    for (uint32_t d = 0; d < n && !pd; d++) {
+        uint32_t nq = 8; VkQueueFamilyProperties qf[8]; vkGetPhysicalDeviceQueueFamilyProperties(pds[d], &nq, qf);
+        vkGetPhysicalDeviceProperties(pds[d], &props);
+        for (qi = 0; qi < nq; qi++) {
+            VkBool32 sup = 0; vkGetPhysicalDeviceSurfaceSupportKHR(pds[d], qi, surf, &sup);
+            if (sup && (qf[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { pd = pds[d]; break; }
+        }
+        if (!pd) printf("device: %s cannot present to this surface\n", props.deviceName);
+    }
+    if (!pd) { printf("no device can present to the surface\n"); return 1; }
     printf("device: %s, present queue family %u, win32 presentation support %u\n", props.deviceName, qi, vkGetPhysicalDeviceWin32PresentationSupportKHR(pd, qi));
     float prio = 1;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qi, 1, &prio };

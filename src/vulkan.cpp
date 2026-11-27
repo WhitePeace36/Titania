@@ -77,8 +77,9 @@ static bool hidden_func(const char *n)
 typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *hinstance; HWND hwnd; } VkWin32SurfaceCreateInfoKHR_;
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR_ ((VkStructureType)1000009000)
 
-static struct { VkSurfaceKHR surface; HWND hwnd; } surfaces[256];
-static void surface_map(VkSurfaceKHR s, HWND h) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; break; } pthread_mutex_unlock(&vk_lock); }
+static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland; } surfaces[256];
+static void surface_map(VkSurfaceKHR s, HWND h, bool wayland) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wayland; break; } pthread_mutex_unlock(&vk_lock); }
+static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wayland; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
 static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) surfaces[i].surface = 0; pthread_mutex_unlock(&vk_lock); }
 
@@ -99,7 +100,7 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa(inst, "vkCreateHeadlessSurfaceEXT");
         r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    if (r == VK_SUCCESS) surface_map(*out, info->hwnd);
+    if (r == VK_SUCCESS) surface_map(*out, info->hwnd, wls != NULL);
     TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", info->hwnd, wls ? "wayland" : "headless", r);
     return r;
 }
@@ -112,6 +113,18 @@ static WINAPI VkBool32 tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysi
     extern void *tt_wl_display(void);
     PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR f = (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(any_instance, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
     return f ? f(pd, qf, ((wl_display*)tt_wl_display())) : VK_TRUE;
+}
+
+/* Mesa's Wayland WSI reports every graphics queue as supporting any wl_surface, then fails
+ * vkGetPhysicalDeviceSurfaceCapabilitiesKHR with VK_ERROR_SURFACE_LOST_KHR when it cannot
+ * actually present to the compositor (a hardware driver on a compositor without linux-dmabuf,
+ * such as Weston's pixman renderer). A Windows driver answers this query truthfully, and apps
+ * choose their GPU with it, so fold in the display-level presentation check. */
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice pd, uint32_t qf, VkSurfaceKHR s, VkBool32 *sup)
+{
+    VkResult r = tt_real_vkGetPhysicalDeviceSurfaceSupportKHR(pd, qf, s, sup);
+    if (r == VK_SUCCESS && *sup && surface_is_wayland(s)) *sup = tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(pd, qf);
+    return r;
 }
 
 static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)

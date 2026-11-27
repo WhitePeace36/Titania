@@ -475,6 +475,18 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
+    /* __fastfail(code) is "int 0x29" (#GP -> SIGSEGV). Windows does not dispatch it to any
+     * handler: the process ends at once with STATUS_STACK_BUFFER_OVERRUN. Rust's abort() and
+     * the MSVC CRT's security checks use it, so report it instead of an access violation. */
+    if (sig == SIGSEGV && ((const uint8_t *)pc)[0] == 0xCD && ((const uint8_t *)pc)[1] == 0x29) {
+        char msg[96] = "titania: __fastfail(0x", *p = msg + 22;
+        unsigned long code = (unsigned long)uc->uc_mcontext.gregs[REG_RCX] & 0xffffffffu;
+        for (int sh = 28; sh >= 0; sh -= 4) *p++ = "0123456789abcdef"[(code >> sh) & 15];
+        const char *tail = "): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n";
+        while (*tail) *p++ = *tail++;
+        if (write(2, msg, (size_t)(p - msg)) < 0) { /* nothing to do */ }
+        _exit((int)0xC0000409);
+    }
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
     fault_frame *ff = (fault_frame *)(((rsp - 256 - sizeof(fault_frame)) & ~63ul));
     memset(&ff->rec, 0, sizeof ff->rec);
@@ -543,4 +555,6 @@ TT_EXPORTS("kernel32", seh,
 
 TT_EXPORTS("msvcrt", seh_crt,
     TT_X(__C_specific_handler), { "_setjmp", (void *)tt__setjmp }, { "_setjmpex", (void *)tt__setjmp },
-    { "setjmp", (void *)tt__setjmp }, { "longjmp", (void *)tt_longjmp }, TT_X(__fastfail))
+    { "setjmp", (void *)tt__setjmp }, { "longjmp", (void *)tt_longjmp }, TT_X(__fastfail),
+    /* UCRT x64: same contract as _setjmp(buf, frame) */
+    { "__intrinsic_setjmp", (void *)tt__setjmp }, { "__intrinsic_setjmpex", (void *)tt__setjmp })

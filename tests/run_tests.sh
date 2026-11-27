@@ -1,8 +1,10 @@
 #!/bin/sh
 # Titania test runner.
 #   ./tests/run_tests.sh             console + headless tests; Wayland tests if WAYLAND_DISPLAY is set
-#   TITANIA_TEST_WESTON=1 ...        start a private headless Weston for the Wayland tests
-#   TITANIA_DLL_PATH=/path/to/dxvk   also run the Direct3D 11 test through DXVK
+#   TITANIA_TEST_WESTON=1 ...        run the Wayland tests on a private headless Weston (GL, else pixman;
+#                                    TITANIA_WESTON_RENDERER=pixman forces it)
+#   TITANIA_TEST_KWIN=1 ...          run the Wayland tests on a private kwin_wayland --virtual
+#   TITANIA_DLL_PATH=dxvk[:vkd3d]    colon-separated: also run the Direct3D tests (DXVK, VKD3D-Proton)
 cd "$(dirname "$0")/.." || exit 1
 B=build; T=$B/tests; RT=$B/titania
 pass=0; fail=0; skip=0
@@ -18,6 +20,9 @@ skip() { skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
 
 echo "== core runtime"
 run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hello.exe a "b c"
+run "crt (setjmp/longjmp, Unicode wide ctype, strict imports)" "CRT OK" env TITANIA_STRICT=1 ../titania crt.exe
+run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail
+run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
 run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" ../titania threads.exe
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
 run "cxx (C++ exceptions, std::thread)"             "CXX OK"     ../titania cxx.exe
@@ -48,29 +53,77 @@ fi
 PADDIR=$(mktemp -d)
 run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "python3 -I ../../tests/fake_pad.py $PADDIR & TITANIA_INPUT_DIR=$PADDIR ../titania xinput.exe; wait"
 rm -rf "$PADDIR"
+# a real kernel pad through /dev/uinput (evdev ioctls, udev hotplug, FF upload); needs
+# write access to /dev/uinput, e.g. `sudo setfacl -m u:$USER:rw /dev/uinput`
+if [ -w /dev/uinput ]; then
+    run "xinput on a uinput kernel pad (hotplug, ioctls, rumble)" "XINPUT UINPUT OK" sh -c "python3 -I ../../tests/uinput_pad.py 20 >../uinput-pad.log 2>&1 & ../titania xinput.exe uinput; wait"
+    run "uinput pad received the rumble (strong=40000 weak=20000)" "UINPUT RUMBLE play strong=40000 weak=20000" cat ../uinput-pad.log
+else skip "xinput on a uinput kernel pad" "/dev/uinput not writable"; fi
 if [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults)" "SEH OK" ../titania seh.exe; else skip seh "no clang"; fi
 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe
 
-WPID=
-if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/titania-xdg-$$}"; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
-    weston --backend=headless --renderer=pixman --width=1280 --height=720 --socket=titania-test --idle-time=0 >/dev/null 2>&1 &
-    WPID=$!; sleep 2; export WAYLAND_DISPLAY=titania-test
-fi
-echo "== Wayland"
-if [ -n "$WAYLAND_DISPLAY" ]; then
+have_dll() {  # is $1 in one of the colon-separated TITANIA_DLL_PATH directories?
+    ( IFS=:; for d in $TITANIA_DLL_PATH; do [ -f "$d/$1" ] && exit 0; done; exit 1 )
+}
+# DXVK's Present returns S_OK even when its presenter fails, so a test that presents through
+# DXVK's presenter also fails when DXVK logged presenter errors.
+DXLOG=$PWD/$B/dxvk-logs
+run_dxvk() {  # name marker command...
+    rm -rf "$DXLOG"; mkdir -p "$DXLOG"
+    dname=$1
+    run "$@"
+    if grep -q '^err: *Presenter' "$DXLOG"/*.log 2>/dev/null; then
+        pass=$((pass-1)); fail=$((fail+1)); printf '  FAIL  %s: DXVK presenter errors\n' "$dname"
+        grep -h '^err' "$DXLOG"/*.log | sort | uniq -c | head -5 | sed 's/^/        /'
+    fi
+}
+wayland_tests() {  # compositor-label
+    echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
     run "vkclear (win32 surface -> wayland, FIFO)"   "VKCLEAR OK" ../titania vkclear.exe 120
     run "vkclear fullscreen 800x600 mode emulation"  "VKCLEAR OK" ../titania vkclear.exe 60 fs
-    if [ -n "$TITANIA_DLL_PATH" ] && [ -f "$TITANIA_DLL_PATH/d3d11.dll" ]; then
-        run "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" ../titania d3d11clear.exe 60
+    if have_dll d3d11.dll && have_dll dxgi.dll; then
+        run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
     else skip d3d11clear "set TITANIA_DLL_PATH to a DXVK build"; fi
-else
-    skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1)"
+    # D3D12: VKD3D-Proton (d3d12 + d3d12core) presents itself; DXGI comes from DXVK's dxgi.dll
+    if have_dll d3d12.dll && have_dll d3d12core.dll && have_dll dxgi.dll; then
+        run "d3d12clear (VKD3D-Proton d3d12, DXVK dxgi)" "D3D12 OK" ../titania d3d12clear.exe 120
+    else skip d3d12clear "add a VKD3D-Proton x64 directory to TITANIA_DLL_PATH"; fi
+}
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/titania-xdg-$$}"; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+ran_wayland=
+# an existing session (e.g. Plasma) is used unless a private compositor was requested
+if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then
+    wayland_tests "$WAYLAND_DISPLAY"; ran_wayland=1
 fi
-[ -n "$WPID" ] && kill $WPID 2>/dev/null
+if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
+    # GL renderer first: it advertises linux-dmabuf, which hardware Vulkan WSI (RADV, ANV, NVIDIA)
+    # needs to present. pixman only offers wl_shm, which only software drivers (lavapipe) can use.
+    WPID=
+    for r in ${TITANIA_WESTON_RENDERER:-gl pixman}; do
+        weston --backend=headless --renderer=$r --width=1280 --height=720 --socket=titania-weston-$$ --idle-time=0 >/dev/null 2>&1 &
+        WPID=$!; sleep 2
+        if kill -0 $WPID 2>/dev/null; then break; fi
+        WPID=
+    done
+    if [ -n "$WPID" ]; then
+        WAYLAND_DISPLAY=titania-weston-$$ wayland_tests "headless Weston, $r renderer"; ran_wayland=1
+        kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
+    else skip "Wayland tests on Weston" "weston failed to start"; fi
+fi
+if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
+    # KDE's compositor on its virtual backend (also exercises kde_output_order_v1)
+    kwin_wayland --virtual --socket titania-kwin-$$ --width 1280 --height 720 >/dev/null 2>&1 &
+    KPID=$!; sleep 4
+    if kill -0 $KPID 2>/dev/null; then
+        WAYLAND_DISPLAY=titania-kwin-$$ wayland_tests "KWin virtual"; ran_wayland=1
+        kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
+    else skip "Wayland tests on KWin" "kwin_wayland failed to start"; fi
+fi
+[ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]

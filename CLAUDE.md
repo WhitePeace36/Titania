@@ -1,0 +1,80 @@
+# Titania: rules for AI coding sessions
+
+Titania is a Wayland-native Windows compatibility runtime for x86-64 Linux (no X11, no
+XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the roadmap) and
+`docs/LANGUAGE.md` before changing anything.
+
+## Git
+- Never put a `Claude-Session` line or a session URL in commit messages.
+- Do not commit or push without the maintainer's go-ahead, unless the task explicitly asks for it.
+
+## Language: C++20 subset
+- Flags: `-std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics`.
+- Every export is `WINAPI` (`ms_abi`).
+- COM interfaces are C++ abstract classes with `WINAPI` virtual methods, single inheritance,
+  no virtual destructor. Extra interfaces are tear-off objects, never multiple inheritance.
+  See `include/com.h`. Register classes with `tt::Com<>` and `TT_COM_CLASS`.
+- Symbols referenced from assembly are `extern "C"`.
+- No STL in signal handlers or hot paths (lock fast paths, Vulkan thunks).
+- Use the helpers in `include/titania.h`: `tt::ScopedLock`, `tt::Ref` (kernel objects),
+  `tt::U8`/`tt::U16` (string conversion).
+- Function-local statics are not thread-safe (`-fno-threadsafe-statics`): initialise lazily
+  with atomics or at a well-defined point.
+
+## Exports and loader
+- `TT_EXPORTS("dll", tag, TT_X(fn), ...)`. Ordinal-only exports are named `"#N"`.
+- Libraries in the same group share tables; see `builtin_group` and `builtin_only` in
+  `src/loader.cpp`. All `api-ms-win-crt-*` sets map to the msvcrt group.
+
+## Threads
+- Native threads (pthreads without a TEB) must never call Windows-facing functions that touch
+  the TEB (`SetLastError` etc.). To signal an event from one: lock `tt_sync_lock`, set
+  `signaled`, call `tt_signal_object_locked`, unlock.
+
+## ms_abi performance
+- An `ms_abi` function that may call SysV code spills xmm6–15 in its prologue. Route rare slow
+  paths through small `noinline` trampolines (ARCHITECTURE.md §2).
+
+## Verification
+- Always verify with `make check` (it rebuilds). Never trust an old binary after a failed build.
+- Parse compiler output with `LC_ALL=C`.
+- Every new subsystem gets a mingw test in `tests/`, added to `TESTS` in the Makefile and to
+  `tests/run_tests.sh`. Write tests against the real SDK headers (they catch vtable/GUID
+  mistakes); check HRESULT values against the SDK headers.
+- Full run on a machine with a GPU:
+  `TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`
+  - DXVK 3.2 needs `docs/dxvk-submission-timeout-race.patch`.
+  - The runner prefers Weston's GL renderer: hardware Vulkan drivers need `linux-dmabuf` to
+    present, which pixman Weston lacks (`TITANIA_WESTON_RENDERER=pixman` forces it).
+  - DXVK's `Present` returns S_OK even when nothing is presented. D3D tests must check pacing
+    and the runner checks DXVK's log for presenter errors; keep both checks when adding tests.
+  - `TITANIA_TEST_KWIN=1` runs the Wayland tests on `kwin_wayland --virtual`. On the test VM
+    that backend sometimes composites at ~20 fps and never sends `wp_presentation` feedback
+    (native `vkcube` too), which hangs `VK_KHR_present_wait` users (VKD3D-Proton). Compare with
+    a native client before blaming Titania; restart KWin; Weston (GL) is the reference.
+  - Titania hangs can't be debugged with gdb (`ptrace_scope=1`, and the runtime uses SIGTRAP).
+    `kill -ABRT` + `coredumpctl info <pid>` gives host stacks of all threads.
+- Say explicitly when something can only be verified on hardware you don't have.
+
+## Games and benchmarks
+- `docs/BENCHMARKS.md` has the Titania-vs-Wine method and numbers; re-measure after changing hot
+  paths. Benchmarks need nice 0 (`sudo renice -n 0 -p $$` on the test VM) and alternated runs.
+- Unimplemented imports return 0. For HRESULT functions that is S_OK with an unset out pointer:
+  give COM/HRESULT factories an honest E_NOTIMPL stub in `src/hresult_stubs.cpp`.
+- Memory the app frees with LocalFree (CommandLineToArgvW, FormatMessage, PathAlloc*) must come
+  from `tt_local_alloc`.
+
+## Wayland and KDE
+- Standard Wayland protocols first. KDE-specific protocols only when nothing standard exists,
+  and always optional (today only `kde_output_order_v1`).
+
+## Known gotchas
+- An idle PulseAudio null sink renders up to 2 s ahead; tests keep a low-latency `pacat`
+  silence stream and wait 2.5 s. Real hardware and PipeWire don't do this.
+- Predefined `HKEY`s arrive sign-extended from 64-bit code (`0xFFFFFFFF80000002`).
+- `tests/audio.c` calls our C++ COM objects through mingw's C `lpVtbl` macros.
+- Modern mingw-w64 defaults to the UCRT: native DLLs (DXVK, VKD3D-Proton) import
+  `api-ms-win-crt-*` functions such as `__intrinsic_setjmp`, `wctype`, `iswctype`. Run new
+  CRT-facing tests with `TITANIA_STRICT=1` so unimplemented imports abort.
+- Wide ctype (`isw*`) is Unicode on Windows independent of the locale; case mapping
+  (`tow*`) in the "C" locale is ASCII-only.

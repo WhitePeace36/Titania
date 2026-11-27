@@ -71,8 +71,8 @@ $(BUILD) $(BUILD)/proto:
 MINGW   ?= x86_64-w64-mingw32-gcc
 MINGWXX ?= x86_64-w64-mingw32-g++
 CLANG   ?= clang
-TESTS   := hello threads files cxx window vkinfo vkclear d3d11clear bench registry sockets audio xinput
-TEST_LIBS := -lxinput -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ldxgi -luuid
+TESTS   := hello crt pathcch threads files cxx window vkinfo vkclear d3d11clear d3d12clear bench registry sockets audio xinput
+TEST_LIBS := -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(BUILD)/tests/seh.exe
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)

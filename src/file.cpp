@@ -193,6 +193,59 @@ static WINAPI BOOL tt_ReadFileEx(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, voi
 { DWORD r = 0; BOOL ok = tt_ReadFile(h, b, n, &r, ov); if (cb) cb(ok ? 0 : tt_get_last_error(), r, ov); return ok; }
 static WINAPI BOOL tt_WriteFileEx(HANDLE h, const void *b, DWORD n, OVERLAPPED *ov, void (WINAPI *cb)(DWORD, DWORD, OVERLAPPED *))
 { DWORD w = 0; BOOL ok = tt_WriteFile(h, b, n, &w, ov); if (cb) cb(ok ? 0 : tt_get_last_error(), w, ov); return ok; }
+/* NtReadFile/NtWriteFile: Rust's std does all handle I/O through them (stdout, stderr, files,
+ * pipes). Synchronous, like ReadFile/WriteFile here; a ByteOffset other than "current position"
+ * (-2) or "end of file" (-1) is a positioned transfer. */
+struct IO_STATUS_BLOCK_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+static NTSTATUS win_error_to_status(DWORD e)
+{
+    switch (e) {
+    case 5: return (NTSTATUS)0xC0000022;      /* ERROR_ACCESS_DENIED -> STATUS_ACCESS_DENIED */
+    case 6: return (NTSTATUS)0xC0000008;      /* ERROR_INVALID_HANDLE -> STATUS_INVALID_HANDLE */
+    case 38: return (NTSTATUS)0xC0000011;     /* ERROR_HANDLE_EOF -> STATUS_END_OF_FILE */
+    case 109: return (NTSTATUS)0xC000014B;    /* ERROR_BROKEN_PIPE -> STATUS_PIPE_BROKEN */
+    case 112: return (NTSTATUS)0xC000007F;    /* ERROR_DISK_FULL -> STATUS_DISK_FULL */
+    case 87: return (NTSTATUS)0xC000000D;     /* ERROR_INVALID_PARAMETER -> STATUS_INVALID_PARAMETER */
+    default: return (NTSTATUS)0xC0000001;     /* STATUS_UNSUCCESSFUL */
+    }
+}
+static OVERLAPPED *nt_offset(const LONGLONG *off, OVERLAPPED *ov)
+{
+    if (!off || *off == -2 /* FILE_USE_FILE_POINTER_POSITION */ || *off == -1 /* FILE_WRITE_TO_END_OF_FILE */) return NULL;
+    memset(ov, 0, sizeof *ov);
+    ov->Offset = (DWORD)*off; ov->OffsetHigh = (DWORD)((uint64_t)*off >> 32);
+    return ov;
+}
+static void nt_signal(HANDLE ev)
+{
+    if (!ev) return;
+    tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
+    if (e) { pthread_mutex_lock(&tt_sync_lock); e->u.event.signaled = true; tt_signal_object_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); }
+}
+static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
+                                      ULONG len, LONGLONG *off, ULONG *key)
+{
+    (void)apc; (void)apc_ctx; (void)key;
+    OVERLAPPED ov; DWORD done = 0;
+    if (off && *off == -1) { tt::Ref o = file_handle(h); if (o && o->u.file.fd > 2) lseek(o->u.file.fd, 0, SEEK_END); }
+    NTSTATUS st = tt_WriteFile(h, buf, len, &done, nt_offset(off, &ov)) ? STATUS_SUCCESS : win_error_to_status(tt_get_last_error());
+    if (io) { io->Status = st; io->Information = done; }
+    if (st == STATUS_SUCCESS) nt_signal(ev);
+    return st;
+}
+static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,
+                                     ULONG len, LONGLONG *off, ULONG *key)
+{
+    (void)apc; (void)apc_ctx; (void)key;
+    OVERLAPPED ov; DWORD done = 0;
+    NTSTATUS st = tt_ReadFile(h, buf, len, &done, nt_offset(off, &ov)) ? STATUS_SUCCESS : win_error_to_status(tt_get_last_error());
+    if (st == STATUS_SUCCESS && !done && len) st = (NTSTATUS)0xC0000011;   /* STATUS_END_OF_FILE */
+    if (io) { io->Status = st; io->Information = done; }
+    if (st == STATUS_SUCCESS) nt_signal(ev);
+    return st;
+}
+TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))
+
 static WINAPI BOOL tt_GetOverlappedResult(HANDLE h, OVERLAPPED *ov, DWORD *n, BOOL wait) { (void)h; (void)wait; *n = (DWORD)ov->InternalHigh; return TRUE; }
 static WINAPI BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED *ov, DWORD *n, DWORD ms, BOOL a) { (void)ms; (void)a; return tt_GetOverlappedResult(h, ov, n, TRUE); }
 static WINAPI BOOL tt_CancelIo(HANDLE h) { (void)h; return TRUE; }
@@ -392,7 +445,28 @@ static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags)
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = tt_MoveFileExA(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 0); }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
-static WINAPI BOOL tt_ReplaceFileW(LPCWSTR a, LPCWSTR b, LPCWSTR bk, DWORD f, void *x, void *y) { (void)bk; (void)f; (void)x; (void)y; return tt_MoveFileExW(b, a, 1); }
+/* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
+ * the replacement takes its place. Both steps are renames, so the replace itself is atomic. */
+static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
+{
+    (void)flags; (void)x; (void)y;
+    if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *ud = tt_win_to_unix(replaced), *us = tt_win_to_unix(replacement), *ub = backup ? tt_win_to_unix(backup) : NULL;
+    BOOL ok = FALSE;
+    if (access(ud, F_OK) != 0 || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+    else if (rename(us, ud) != 0) tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+    else ok = TRUE;
+    free(ud); free(us); free(ub);
+    return ok;
+}
+static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup, DWORD flags, void *x, void *y)
+{
+    char *a = replaced ? tt_w2u(replaced, -1) : NULL, *b = replacement ? tt_w2u(replacement, -1) : NULL, *c = backup ? tt_w2u(backup, -1) : NULL;
+    BOOL r = tt_ReplaceFileA(a, b, c, flags, x, y);
+    free(a); free(b); free(c);
+    return r;
+}
 static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail)
 {
     char *ua = tt_win_to_unix(a), *ub = tt_win_to_unix(b);
@@ -702,7 +776,7 @@ TT_EXPORTS("kernel32", file,
     TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(RemoveDirectoryA), TT_X(RemoveDirectoryW), TT_X(CreateDirectoryA), TT_X(CreateDirectoryW),
     TT_X(CreateDirectoryExW), TT_X(GetFileAttributesA), TT_X(GetFileAttributesW), TT_X(SetFileAttributesA), TT_X(SetFileAttributesW),
     TT_X(GetFileAttributesExA), TT_X(GetFileAttributesExW), TT_X(MoveFileExA), TT_X(MoveFileExW), TT_X(MoveFileA), TT_X(MoveFileW),
-    TT_X(ReplaceFileW), TT_X(CopyFileA), TT_X(CopyFileW), TT_X(CopyFileExW),
+    TT_X(ReplaceFileA), TT_X(ReplaceFileW), TT_X(CopyFileA), TT_X(CopyFileW), TT_X(CopyFileExW),
     TT_X(GetCurrentDirectoryA), TT_X(GetCurrentDirectoryW), TT_X(SetCurrentDirectoryA), TT_X(SetCurrentDirectoryW),
     TT_X(GetTempPathA), TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW),
     TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW), TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW),

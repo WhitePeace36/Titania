@@ -774,16 +774,57 @@ static WINAPI int tt_wmemcmp(const WCHAR *a, const WCHAR *b, size_t n) { for (si
 static WINAPI WCHAR *tt_wmemchr(const WCHAR *s, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) if (s[i] == c) return (WCHAR *)s + i; return NULL; }
 static WINAPI WCHAR tt_towlower(WCHAR c) { return (WCHAR)towlower(c); }
 static WINAPI WCHAR tt_towupper(WCHAR c) { return (WCHAR)towupper(c); }
-static WINAPI int tt_iswspace(WCHAR c) { return iswspace(c); }
-static WINAPI int tt_iswdigit(WCHAR c) { return iswdigit(c); }
-static WINAPI int tt_iswalpha(WCHAR c) { return iswalpha(c); }
-static WINAPI int tt_iswalnum(WCHAR c) { return iswalnum(c); }
-static WINAPI int tt_iswupper(WCHAR c) { return iswupper(c); }
-static WINAPI int tt_iswlower(WCHAR c) { return iswlower(c); }
-static WINAPI int tt_iswxdigit(WCHAR c) { return iswxdigit(c); }
-static WINAPI int tt_iswpunct(WCHAR c) { return iswpunct(c); }
-static WINAPI int tt_iswprint(WCHAR c) { return iswprint(c); }
-static WINAPI int tt_iswctype(WCHAR c, WORD m) { return tt__isctype(c < 256 ? c : 'a', m); }
+/* Wide classification is Unicode on Windows regardless of the CRT locale, so it uses a
+ * C.UTF-8 locale (glibc's "C" locale only classifies ASCII wide characters). The result is
+ * a Windows ctype mask: _UPPER 1 _LOWER 2 _DIGIT 4 _SPACE 8 _PUNCT 0x10 _CONTROL 0x20
+ * _BLANK 0x40 _HEX 0x80 _ALPHA 0x100 (the C1_* bits of GetStringTypeW). */
+static locale_t wide_locale(void) {
+    static locale_t loc;
+    locale_t l = __atomic_load_n(&loc, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    l = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+    if (!l) l = newlocale(LC_CTYPE_MASK, "C", (locale_t)0);
+    locale_t expected = 0;
+    if (!__atomic_compare_exchange_n(&loc, &expected, l, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { freelocale(l); l = expected; }
+    return l;
+}
+static WORD wide_mask(WCHAR c) {
+    if (c < 0x80) return ctype_tab[c + 1];
+    locale_t l = wide_locale();
+    WORD r = 0;
+    if (iswupper_l(c, l)) r |= 0x1;
+    if (iswlower_l(c, l)) r |= 0x2;
+    if (iswdigit_l(c, l)) r |= 0x4;
+    if (iswspace_l(c, l)) r |= 0x8;
+    if (iswpunct_l(c, l)) r |= 0x10;
+    if (iswcntrl_l(c, l)) r |= 0x20;
+    if (iswblank_l(c, l)) r |= 0x40;
+    if (iswalpha_l(c, l)) r |= 0x100;
+    return r;
+}
+static WINAPI int tt_iswspace(WCHAR c) { return wide_mask(c) & 0x8; }
+static WINAPI int tt_iswdigit(WCHAR c) { return wide_mask(c) & 0x4; }
+static WINAPI int tt_iswalpha(WCHAR c) { return wide_mask(c) & 0x103; }
+static WINAPI int tt_iswalnum(WCHAR c) { return wide_mask(c) & 0x107; }
+static WINAPI int tt_iswupper(WCHAR c) { return wide_mask(c) & 0x1; }
+static WINAPI int tt_iswlower(WCHAR c) { return wide_mask(c) & 0x2; }
+static WINAPI int tt_iswxdigit(WCHAR c) { return wide_mask(c) & 0x80; }
+static WINAPI int tt_iswpunct(WCHAR c) { return wide_mask(c) & 0x10; }
+static WINAPI int tt_iswprint(WCHAR c) { return c == ' ' || (wide_mask(c) & 0x117); }
+static WINAPI int tt_iswgraph(WCHAR c) { return wide_mask(c) & 0x117; }
+static WINAPI int tt_iswcntrl(WCHAR c) { return wide_mask(c) & 0x20; }
+static WINAPI int tt_iswblank(WCHAR c) { return c == '\t' || (wide_mask(c) & 0x40); }
+static WINAPI int tt_iswctype(WCHAR c, WORD m) { return wide_mask(c) & m; }
+static WINAPI int tt_is_wctype(WCHAR c, WORD m) { return wide_mask(c) & m; }
+/* wctype() names -> masks, as in the UCRT (_ALPHA includes _UPPER|_LOWER) */
+static WINAPI WORD tt_wctype(const char *name) {
+    static const struct { const char *n; WORD m; } tab[] = {
+        { "alnum", 0x107 }, { "alpha", 0x103 }, { "blank", 0x40 }, { "cntrl", 0x20 }, { "digit", 0x4 },
+        { "graph", 0x117 }, { "lower", 0x2 }, { "print", 0x157 }, { "punct", 0x10 }, { "space", 0x8 },
+        { "upper", 0x1 }, { "xdigit", 0x80 } };
+    if (name) for (auto &e : tab) if (!strcmp(name, e.n)) return e.m;
+    return 0;
+}
 static WINAPI LONG tt_wcstol(const WCHAR *s, WCHAR **e, int b) { char *a = tt_w2u(s, -1), *ae; LONG r = tt_strtol(a, &ae, b); if (e) *e = (WCHAR *)s + (ae - a); free(a); return r; }
 static WINAPI ULONG tt_wcstoul(const WCHAR *s, WCHAR **e, int b) { char *a = tt_w2u(s, -1), *ae; ULONG r = tt_strtoul(a, &ae, b); if (e) *e = (WCHAR *)s + (ae - a); free(a); return r; }
 static WINAPI int64_t tt__wcstoi64(const WCHAR *s, WCHAR **e, int b) { char *a = tt_w2u(s, -1), *ae; int64_t r = strtoll(a, &ae, b); if (e) *e = (WCHAR *)s + (ae - a); free(a); return r; }
@@ -956,7 +997,7 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(_wcsdup), TT_X(_wcslwr), TT_X(_wcsupr), TT_X(_wcslwr_s), TT_X(_wcsupr_s), TT_X(wcstok), TT_X(wcstok_s),
     TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp), TT_X(wmemchr), TT_X(towlower), TT_X(towupper),
     TT_X(iswspace), TT_X(iswdigit), TT_X(iswalpha), TT_X(iswalnum), TT_X(iswupper), TT_X(iswlower), TT_X(iswxdigit), TT_X(iswpunct),
-    TT_X(iswprint), TT_X(iswctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(wcstod), TT_X(_wtoi), TT_X(_wtol), TT_X(_wtof),
+    TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(wcstod), TT_X(_wtoi), TT_X(_wtol), TT_X(_wtof),
     TT_X(wcstombs), TT_X(mbstowcs), TT_X(mbtowc), TT_X(wctomb), TT_X(mbrtowc), TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs),
     TT_X(wcsrtombs), TT_X(btowc), TT_X(wctob), TT_X(fputwc), TT_X(fputws), TT_X(_putws), TT_X(fgetwc), TT_X(fgetws),
     TT_X(_time64), TT_X(_time32), { "time", (void *)tt__time64 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64), TT_X(_localtime64_s),
@@ -979,3 +1020,73 @@ TT_EXPORTS("msvcrt", crt,
     { "_wenviron", (void *)&crt_wenviron }, { "_fmode", (void *)&crt_fmode }, { "_commode", (void *)&crt_commode },
     { "__argc", (void *)&crt_argc }, { "__argv", (void *)&crt_argv }, { "__wargv", (void *)&crt_wargv },
     { "_acmdln", (void *)&crt_acmdln }, { "_wcmdln", (void *)&crt_wcmdln }, { "_dummy_p", (void *)tt___p__dummy })
+
+/* ---- msvcrt.dll extras used by mingw-built games (Godot) ---- */
+/* sharing flags (_SH_DENYRW ...) have no POSIX equivalent; Windows apps use them on their own files */
+static WINAPI void *tt__fsopen(const char *p, const char *m, int sh) { (void)sh; return tt_fopen(p, m); }
+static WINAPI void *tt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { (void)sh; return tt__wfopen(p, m); }
+static WINAPI WCHAR *tt__wgetcwd(WCHAR *b, int n)
+{
+    char *a = tt__getcwd(NULL, 0);
+    if (!a) return NULL;
+    WCHAR *w = tt_u2w(a, -1); free(a);
+    if (!b) return w;                                        /* caller frees (malloc) */
+    size_t l = tt_wcslen(w);
+    if ((int)l + 1 > n) { free(w); errno = ERANGE; return NULL; }
+    memcpy(b, w, (l + 1) * 2); free(w);
+    return b;
+}
+static WINAPI int tt__wchdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = tt__chdir(a); free(a); return r; }
+/* msvcrt x64 _fstat: struct _stat64i32 (32-bit size, 64-bit times), 48 bytes */
+typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int32_t st_size; int64_t st_atime_, st_mtime_, st_ctime_; } ms_stat64i32;
+static_assert(sizeof(ms_stat64i32) == 48);
+static WINAPI int tt__fstat64i32(int fd, ms_stat64i32 *m)
+{
+    ms_stat64 s;
+    int r = tt__fstat64(fd, &s);
+    if (r) return r;
+    m->st_dev = s.st_dev; m->st_ino = s.st_ino; m->st_mode = s.st_mode; m->st_nlink = s.st_nlink; m->st_uid = s.st_uid;
+    m->st_gid = s.st_gid; m->st_rdev = s.st_rdev; m->st_size = (int32_t)s.st_size;
+    m->st_atime_ = s.st_atime_; m->st_mtime_ = s.st_mtime_; m->st_ctime_ = s.st_ctime_;
+    return 0;
+}
+static WINAPI void tt_perror(const char *s) { if (s && *s) fprintf(stderr, "%s: %s\n", s, strerror(errno)); else fprintf(stderr, "%s\n", strerror(errno)); }
+/* _vsnprintf_s(buf, size, count, fmt, args): count _TRUNCATE (-1) truncates; otherwise output
+ * that does not fit in min(count, size - 1) is an error with buf emptied */
+static WINAPI int tt__vsnprintf_s(char *buf, size_t size, size_t count, const char *fmt, uint64_t *args)
+{
+    if (!buf || !size || !fmt) { errno = EINVAL; return -1; }
+    size_t n; char *s = format_a(fmt, args, &n);
+    size_t lim = count == (size_t)-1 ? size - 1 : (count < size - 1 ? count : size - 1);
+    int r;
+    if (n <= lim) { memcpy(buf, s, n); buf[n] = 0; r = (int)n; }
+    else if (count == (size_t)-1 || count < size) { memcpy(buf, s, lim); buf[lim] = 0; r = -1; }
+    else { buf[0] = 0; errno = ERANGE; r = -1; }
+    free(s);
+    return r;
+}
+static WINAPI int tt_freopen_s(void **out, const char *p, const char *m, void *f) { void *r = tt_freopen(p, m, f); if (out) *out = r; return r ? 0 : errno; }
+static int crt_maxstdio = 512;
+static WINAPI int tt__getmaxstdio(void) { return crt_maxstdio; }
+static WINAPI int tt__setmaxstdio(int n) { if (n < 20 || n > 8192) { errno = EINVAL; return -1; } return crt_maxstdio = n; }
+static WINAPI int tt__chsize(int fd, long size) { return ftruncate(fd, size) == 0 ? 0 : (errno = EACCES, -1); }
+static WINAPI int tt__chsize_s(int fd, int64_t size) { return ftruncate(fd, size) == 0 ? 0 : errno; }
+/* timezone data: _timezone is seconds west of UTC, _tzname the standard/daylight names */
+static long crt_timezone, crt_dstbias = -3600; static int crt_daylight;
+static char crt_tzname0[64] = "UTC", crt_tzname1[64] = "UTC"; static char *crt_tzname[2] = { crt_tzname0, crt_tzname1 };
+__attribute__((constructor)) static void crt_tz_init(void)
+{
+    tzset();
+    crt_timezone = timezone; crt_daylight = daylight;
+    snprintf(crt_tzname0, sizeof crt_tzname0, "%s", tzname[0]); snprintf(crt_tzname1, sizeof crt_tzname1, "%s", tzname[1]);
+}
+static WINAPI long *tt___p__timezone(void) { return &crt_timezone; }
+static WINAPI int *tt___p__daylight(void) { return &crt_daylight; }
+static WINAPI char **tt___p__tzname(void) { return crt_tzname; }
+
+TT_EXPORTS("msvcrt", crt_games,
+    TT_X(_fsopen), TT_X(_wfsopen), TT_X(_wgetcwd), TT_X(_wchdir), { "_fstat", (void *)tt__fstat64i32 }, TT_X(_fstat64i32),
+    TT_X(perror), TT_X(_vsnprintf_s), TT_X(freopen_s), TT_X(_getmaxstdio), TT_X(_setmaxstdio),
+    TT_X(_chsize), TT_X(_chsize_s), { "_timezone", (void *)&crt_timezone }, { "_daylight", (void *)&crt_daylight },
+    { "_dstbias", (void *)&crt_dstbias }, { "_tzname", (void *)crt_tzname }, { "__p__timezone", (void *)tt___p__timezone },
+    { "__p__daylight", (void *)tt___p__daylight }, { "__p__tzname", (void *)tt___p__tzname })

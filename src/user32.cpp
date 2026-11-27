@@ -120,6 +120,7 @@ struct tt_msgq {
     tt_timer *timers;
     tt_sent *sent;
     tt_thread *owner;
+    int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
 };
 
 static struct tt_msgq *queue_of(tt_thread *t)
@@ -224,6 +225,7 @@ static LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 static void process_sent(struct tt_msgq *q)
 {
+    if (!__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) return;   /* fast path: PeekMessage polls this */
     for (;;) {
         pthread_mutex_lock(&q->lock);
         tt_sent *s = q->sent;
@@ -467,6 +469,13 @@ static WINAPI HWND tt_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWOR
 static WINAPI HWND tt_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, void *param)
 { return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, false); }
 
+static void props_free(tt_window *w);
+/* invalidate a window: peek() only scans the window table for WM_PAINT when the hint is set */
+static void mark_needs_paint(tt_window *w)
+{
+    w->needs_paint = true;
+    if (w->thread) __atomic_store_n(&queue_of(w->thread)->paint_hint, 1, __ATOMIC_RELEASE);
+}
 static WINAPI BOOL tt_DestroyWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
@@ -477,6 +486,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     call_wndproc(w, WM_DESTROY, 0, 0);
     call_wndproc(w, WM_NCDESTROY, 0, 0);
     w->destroyed = true;
+    props_free(w);              /* the system removes properties left after WM_NCDESTROY */
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
     if (focus_hwnd == h) focus_hwnd = NULL;
     if (active_hwnd == h) active_hwnd = NULL;
@@ -505,7 +515,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         tt_wl_show(w->wl, show);
     }
     if (show && !was && !(w->style & WS_CHILD)) {
-        w->needs_paint = true;
+        mark_needs_paint(w);
         HWND prev = active_hwnd;
         active_hwnd = h; focus_hwnd = h;
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
@@ -678,7 +688,7 @@ static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
 static WINAPI BOOL tt_FlashWindow(HWND h, BOOL b) { (void)h; (void)b; return TRUE; }
 static WINAPI BOOL tt_FlashWindowEx(void *f) { (void)f; return TRUE; }
 static WINAPI BOOL tt_UpdateWindow(HWND h) { tt_window *w = tt_window_get(h); if (w && w->needs_paint) { w->needs_paint = false; call_wndproc(w, WM_PAINT, 0, 0); } return TRUE; }
-static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e) { (void)r; (void)e; tt_window *w = tt_window_get(h); if (w) { w->needs_paint = true; tt_thread_wake(w->thread); } return TRUE; }
+static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e) { (void)r; (void)e; tt_window *w = tt_window_get(h); if (w) { mark_needs_paint(w); tt_thread_wake(w->thread); } return TRUE; }
 static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r) { (void)r; tt_window *w = tt_window_get(h); if (w) w->needs_paint = false; return TRUE; }
 static WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f) { (void)rgn; (void)f; return tt_InvalidateRect(h, r, TRUE); }
 static WINAPI BOOL tt_GetWindowPlacement(HWND h, void *p)
@@ -763,6 +773,12 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove)
 {
     struct tt_msgq *q = my_queue();
     process_sent(q);
+    /* Empty-queue fast path (games poll PeekMessage every frame): nothing posted, no quit, no
+     * timers -> skip the lock. A message posted concurrently is seen on the next call; waiters
+     * read their wake sequence before peeking, so no wakeup is lost. */
+    if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) && !__atomic_load_n(&q->timers, __ATOMIC_ACQUIRE))
+        goto paint;
     pthread_mutex_lock(&q->lock);
     for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
         MSG *m = &q->ring[i];
@@ -784,6 +800,7 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove)
         return true;
     }
     /* timers (low priority) */
+    if (q->timers) {
     uint64_t now = now_ms();
     for (tt_timer *t = q->timers; t; t = t->next) {
         if (t->due > now) continue;
@@ -794,13 +811,17 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove)
         pthread_mutex_unlock(&q->lock);
         return true;
     }
+    }
     pthread_mutex_unlock(&q->lock);
-    /* WM_PAINT for invalid windows of this thread (lowest priority) */
-    if (!fmin || (fmin <= WM_PAINT && fmax >= WM_PAINT))
+paint:
+    /* WM_PAINT for invalid windows of this thread (lowest priority). The hint is cleared before
+     * the scan and set again on a hit, so a window invalidated meanwhile is never missed. */
+    if ((!fmin || (fmin <= WM_PAINT && fmax >= WM_PAINT)) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL))
         for (int i = 1; i < MAX_WINDOWS; i++) {
             tt_window *w = windows[i];
             if (w && !w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && (!filter || filter == (HWND)(LONG_PTR)-1 || filter == w->hwnd)) {
                 *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos, 0 };
+                __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
             }
         }
@@ -959,7 +980,7 @@ static void handle_internal(MSG *m)
         w->rect.bottom = w->rect.top + ch + ins.top + ins.bottom;
         update_client(w);
         send_size_move(w);
-        w->needs_paint = true;
+        mark_needs_paint(w);
     }
 }
 
@@ -1643,9 +1664,81 @@ static WINAPI INT_PTR tt_DialogBoxParamA(HINSTANCE i, LPCSTR t, HWND p, void *f,
 static WINAPI HWND tt_CreateDialogParamW(HINSTANCE i, LPCWSTR t, HWND p, void *f, LPARAM l) { (void)i; (void)t; (void)p; (void)f; (void)l; return NULL; }
 static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; (void)f; return TRUE; }
 static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s) { (void)h; (void)m; (void)a; (void)s; return TRUE; }
-static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d) { (void)h; (void)n; (void)d; return TRUE; }
-static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n) { (void)h; (void)n; return NULL; }
-static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n) { (void)h; (void)n; return NULL; }
+/* Window properties. A name is a string (compared case-insensitively, like the atom table) or an
+ * atom from MAKEINTATOM (a "pointer" below 0x10000). UI toolkits keep per-window state here:
+ * AccessKit (Godot's accessibility layer) finds its subclass data with GetPropW. */
+struct tt_prop { tt_prop *next; uintptr_t atom; WCHAR *name; HANDLE data; };
+static pthread_mutex_t prop_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool prop_is_atom(LPCWSTR n) { return (uintptr_t)n < 0x10000; }
+static bool prop_match(const tt_prop *p, LPCWSTR n)
+{
+    if (prop_is_atom(n)) return !p->name && p->atom == (uintptr_t)n;
+    if (!p->name) return false;
+    const WCHAR *a = p->name, *b = n;
+    for (; *a && *b; a++, b++) if (towlower(*a) != towlower(*b)) return false;
+    return *a == *b;
+}
+static tt_prop **prop_find(tt_window *w, LPCWSTR n)
+{
+    tt_prop **pp = &w->props;
+    while (*pp && !prop_match(*pp, n)) pp = &(*pp)->next;
+    return pp;
+}
+static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !n) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt::ScopedLock l(prop_lock);
+    tt_prop **pp = prop_find(w, n);
+    if (!*pp) {
+        tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
+        if (prop_is_atom(n)) p->atom = (uintptr_t)n;
+        else { size_t len = tt_wcslen(n); p->name = (WCHAR *)malloc((len + 1) * 2); memcpy(p->name, n, (len + 1) * 2); }
+        p->next = w->props; w->props = p; pp = &w->props;
+    }
+    (*pp)->data = d;
+    return TRUE;
+}
+static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !n) return NULL;
+    tt::ScopedLock l(prop_lock);
+    tt_prop *p = *prop_find(w, n);
+    return p ? p->data : NULL;
+}
+static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !n) return NULL;
+    tt::ScopedLock l(prop_lock);
+    tt_prop **pp = prop_find(w, n), *p = *pp;
+    if (!p) return NULL;
+    HANDLE d = p->data;
+    *pp = p->next; free(p->name); free(p);
+    return d;
+}
+static void props_free(tt_window *w)
+{
+    tt::ScopedLock l(prop_lock);
+    for (tt_prop *p = w->props, *n; p; p = n) { n = p->next; free(p->name); free(p); }
+    w->props = NULL;
+}
+static WINAPI BOOL tt_SetPropA(HWND h, LPCSTR n, HANDLE d)
+{
+    if (!n || (uintptr_t)n < 0x10000) return tt_SetPropW(h, (LPCWSTR)n, d);
+    WCHAR *w = tt_u2w(n, -1); BOOL r = tt_SetPropW(h, w, d); free(w); return r;
+}
+static WINAPI HANDLE tt_GetPropA(HWND h, LPCSTR n)
+{
+    if (!n || (uintptr_t)n < 0x10000) return tt_GetPropW(h, (LPCWSTR)n);
+    WCHAR *w = tt_u2w(n, -1); HANDLE r = tt_GetPropW(h, w); free(w); return r;
+}
+static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
+{
+    if (!n || (uintptr_t)n < 0x10000) return tt_RemovePropW(h, (LPCWSTR)n);
+    WCHAR *w = tt_u2w(n, -1); HANDLE r = tt_RemovePropW(h, w); free(w); return r;
+}
 static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD k, BYTE a, DWORD f) { (void)h; (void)k; (void)a; (void)f; return TRUE; }
 static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
 {
@@ -1745,7 +1838,7 @@ TT_EXPORTS("user32", user32,
     TT_X(EnableMenuItem), TT_X(DrawMenuBar), TT_X(LoadAcceleratorsW), TT_X(TranslateAcceleratorW), TT_X(IsDialogMessageW), TT_X(LoadStringW),
     TT_X(LoadStringA), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
     TT_X(WaitForInputIdle), TT_X(GetLastInputInfo), TT_X(EndDialog), TT_X(DialogBoxParamW), TT_X(DialogBoxParamA), TT_X(CreateDialogParamW),
-    TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW), TT_X(GetPropW), TT_X(RemovePropW),
+    TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW), TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA),
     TT_X(SetLayeredWindowAttributes), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo), TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint),
     TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect), TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect),
     TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect), TT_X(CharLowerBuffW), TT_X(CharUpperBuffW), TT_X(CharNextW),

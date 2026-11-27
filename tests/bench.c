@@ -24,5 +24,30 @@ int main(void) {
     printf("SRW+CONDVAR ping-pong         %7.1f us\n", (now_ns() - t) / R / 1000);
     WaitForSingleObject(th, INFINITE);
     int C = 2000; t = now_ns(); for (int i = 0; i < C; i++) { HANDLE h = CreateThread(NULL, 0, nop, NULL, 0, NULL); WaitForSingleObject(h, INFINITE); CloseHandle(h); } printf("CreateThread+join             %7.1f us\n", (now_ns() - t) / C / 1000);
+
+    /* paths games hit every frame: heap, CRT malloc, polling the message queue, kernel objects */
+    HANDLE heap = GetProcessHeap(); void *ptrs[64];
+    t = now_ns(); for (int i = 0; i < N / 64; i++) { for (int j = 0; j < 64; j++) ptrs[j] = HeapAlloc(heap, 0, 64 + j * 16); for (int j = 0; j < 64; j++) HeapFree(heap, 0, ptrs[j]); } printf("HeapAlloc+HeapFree (64-1KB)   %7.1f ns\n", (now_ns() - t) / N);
+    t = now_ns(); for (int i = 0; i < N / 64; i++) { for (int j = 0; j < 64; j++) ptrs[j] = malloc(64 + j * 16); for (int j = 0; j < 64; j++) free(ptrs[j]); } printf("malloc+free (64-1KB)          %7.1f ns\n", (now_ns() - t) / N);
+    t = now_ns(); for (int i = 0; i < N / 100; i++) { void *v = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); VirtualFree(v, 0, MEM_RELEASE); } printf("VirtualAlloc+Free 64K         %7.1f ns\n", (now_ns() - t) / (N / 100));
+    t = now_ns(); for (int i = 0; i < N; i++) GetTickCount64(); printf("GetTickCount64                %7.1f ns\n", (now_ns() - t) / N);
+    MSG msg; t = now_ns(); for (int i = 0; i < N / 10; i++) PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE); printf("PeekMessage (empty queue)     %7.1f ns\n", (now_ns() - t) / (N / 10));
+    t = now_ns(); for (int i = 0; i < N / 10; i++) { SetEvent(e); ResetEvent(e); } printf("SetEvent+ResetEvent           %7.1f ns\n", (now_ns() - t) / (N / 10));
+    HANDLE mtx = CreateMutexA(NULL, FALSE, NULL); t = now_ns(); for (int i = 0; i < N / 10; i++) { WaitForSingleObject(mtx, INFINITE); ReleaseMutex(mtx); } printf("Mutex wait+release            %7.1f ns\n", (now_ns() - t) / (N / 10));
+
+    /* file I/O: open/close and cached 4 KiB reads (asset streaming) */
+    char path[MAX_PATH]; GetTempPathA(MAX_PATH, path); lstrcatA(path, "titania_bench.bin");
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); static char blk[4096]; DWORD io;
+    for (int i = 0; i < 256; i++) WriteFile(f, blk, sizeof blk, &io, NULL);
+    CloseHandle(f);
+    int F = 20000; t = now_ns(); for (int i = 0; i < F; i++) { f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); CloseHandle(f); } printf("CreateFile+CloseHandle        %7.1f us\n", (now_ns() - t) / F / 1000);
+    f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    t = now_ns(); for (int i = 0; i < N / 10; i++) { if (!(i & 255)) SetFilePointer(f, 0, NULL, FILE_BEGIN); ReadFile(f, blk, sizeof blk, &io, NULL); } printf("ReadFile 4 KiB (cached)       %7.1f ns\n", (now_ns() - t) / (N / 10));
+    CloseHandle(f); DeleteFileA(path);
+
+    /* timer resolution as a game loop sees it */
+    timeBeginPeriod(1);
+    int S = 200; t = now_ns(); for (int i = 0; i < S; i++) Sleep(1); printf("Sleep(1) actual               %7.1f us\n", (now_ns() - t) / S / 1000);
+    timeEndPeriod(1);
     return 0;
 }

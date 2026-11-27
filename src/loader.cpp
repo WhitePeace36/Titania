@@ -68,7 +68,8 @@ static const char *const builtin_only[] = {
     "kernel32", "kernelbase", "ntdll", "msvcrt", "user32", "gdi32", "advapi32", "vulkan-1",
     "winevulkan", "shell32", "ole32", "imm32", "dwmapi", "uxtheme", "version", "winmm",
     "shcore", "setupapi", "ws2_32", "bcrypt", "synchronization", "powrprof",
-    "xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinput9_1_0", "hid", "dbghelp", "avrt", NULL };
+    "xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinput9_1_0", "hid", "dbghelp", "avrt",
+    "oleaut32", "shlwapi", "crypt32", "iphlpapi", "wsock32", "dwrite", "uiautomationcore", "dcomp", NULL };
 
 /* Map a DLL name to the builtin "group" it is served from. API sets resolve to their host. */
 static const char *builtin_group(const char *lname /* lowercase, no .dll */)
@@ -79,12 +80,14 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     if (!strncmp(lname, "api-ms-win-core-", 16) || !strncmp(lname, "ext-ms-win-", 11) ||
         !strncmp(lname, "api-ms-win-", 11) || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase") ||
         !strcmp(lname, "ntdll") || !strcmp(lname, "synchronization") || !strcmp(lname, "advapi32") ||
-        !strcmp(lname, "bcrypt") || !strcmp(lname, "powrprof") || !strcmp(lname, "version"))
+        !strcmp(lname, "bcrypt") || !strcmp(lname, "powrprof") || !strcmp(lname, "version") || !strcmp(lname, "crypt32"))
         return "kernel32";
     if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "imm32") || !strcmp(lname, "dwmapi") ||
         !strcmp(lname, "uxtheme") || !strcmp(lname, "shcore") || !strcmp(lname, "shell32") || !strcmp(lname, "ole32") ||
         !strcmp(lname, "winmm") || !strcmp(lname, "setupapi") || !strcmp(lname, "ws2_32") ||
-        !strncmp(lname, "xinput", 6) || !strcmp(lname, "hid") || !strcmp(lname, "dbghelp") || !strcmp(lname, "avrt"))
+        !strncmp(lname, "xinput", 6) || !strcmp(lname, "hid") || !strcmp(lname, "dbghelp") || !strcmp(lname, "avrt") ||
+        !strcmp(lname, "oleaut32") || !strcmp(lname, "shlwapi") || !strcmp(lname, "iphlpapi") || !strcmp(lname, "wsock32") ||
+        !strcmp(lname, "dwrite") || !strcmp(lname, "uiautomationcore") || !strcmp(lname, "dcomp"))
         return "user32";
     if (!strcmp(lname, "vulkan-1") || !strcmp(lname, "winevulkan")) return "vulkan-1";
     return NULL;
@@ -630,7 +633,8 @@ static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { (v
     if (flags & 0x22 /* LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE) */) TT_FIXME("LoadLibraryEx datafile flags treated as normal load\n");
     return tt_LoadLibraryA(name); }
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = tt_LoadLibraryExA(s, f, flags); free(s); return h; }
-static WINAPI BOOL tt_FreeLibrary(HMODULE h) { tt_module *m = tt_find_module_by_addr(h); if (m && m->refcount > 1) m->refcount--; return TRUE; }
+BOOL tt_free_library(HMODULE h) { tt_module *m = tt_find_module_by_addr(h); if (m && m->refcount > 1) m->refcount--; return TRUE; }
+static WINAPI BOOL tt_FreeLibrary(HMODULE h) { return tt_free_library(h); }
 
 static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name)
 {
@@ -678,6 +682,29 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     if (n >= size) { memcpy(buf, m->win_path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return size; }
     memcpy(buf, m->win_path, (n + 1) * 2);
     return (DWORD)n;
+}
+/* There is only one process; *size is in characters, without the terminator. PROCESS_NAME_NATIVE
+ * would want an NT device path, the Win32 path is returned for it too. */
+static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR buf, DWORD *size)
+{
+    (void)flags;
+    if (!process || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t n = tt_wcslen(tt_main_module->win_path);
+    if (n + 1 > *size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, tt_main_module->win_path, (n + 1) * 2);
+    *size = (DWORD)n;
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
+{
+    (void)flags;
+    if (!process || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *s = tt_w2u(tt_main_module->win_path, -1);
+    size_t n = strlen(s);
+    BOOL ok = n + 1 <= *size;
+    if (ok) { memcpy(buf, s, n + 1); *size = (DWORD)n; } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    free(s);
+    return ok;
 }
 static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
 {
@@ -753,7 +780,7 @@ static WINAPI BOOL tt_FreeResource(HANDLE h) { (void)h; return FALSE; }
 TT_EXPORTS("kernel32", loader,
     TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(LoadLibraryExA), TT_X(LoadLibraryExW), TT_X(FreeLibrary),
     TT_X(GetModuleHandleA), TT_X(GetModuleHandleW), TT_X(GetModuleHandleExA), TT_X(GetModuleHandleExW),
-    TT_X(GetProcAddress), TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(DisableThreadLibraryCalls),
+    TT_X(GetProcAddress), TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA), TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls),
     TT_X(RtlPcToFileHeader), TT_X(RtlImageNtHeader),
     TT_X(FindResourceA), TT_X(FindResourceW), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource),
     TT_X(SizeofResource), TT_X(FreeResource))

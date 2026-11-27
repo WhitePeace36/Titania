@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <xinput.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int ok = 1;
 #define CHECK(c, ...) do { if (!(c)) { ok = 0; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -14,9 +16,80 @@ static get_state_fn get_state_ex;
     CHECK(hit_, "timeout waiting for %s (buttons %04x LX %d LY %d LT %d)", what, st.Gamepad.wButtons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY, st.Gamepad.bLeftTrigger); \
     if (hit_) printf("ok: %s\n", what); } while (0)
 
-int main(void) {
+/* XInputGetCapabilitiesEx (#108): XINPUT_CAPABILITIES followed by vendor/product/revision */
+typedef struct { XINPUT_CAPABILITIES Capabilities; WORD VendorId, ProductId, VersionNumber, unk1; DWORD unk2; } caps_ex;
+typedef DWORD (WINAPI *get_caps_ex_fn)(DWORD, DWORD, DWORD, caps_ex *);
+
+/* "xinput.exe live [seconds]": manual check against real pads in /dev/input. Lists pads,
+ * prints every state change, and pulses the strong then the weak rumble motor once. */
+static int live(int seconds) {
+    HMODULE xi = LoadLibraryA("xinput1_4.dll");
+    get_caps_ex_fn caps_ex_fn = (get_caps_ex_fn)GetProcAddress(xi, (LPCSTR)108);
+    Sleep(300);  /* initial scan */
+    int pads = 0; DWORD last[4] = { 0 }; int rumbled[4] = { 0 };
+    for (DWORD i = 0; i < 4; i++) {
+        caps_ex c = { 0 };
+        if (caps_ex_fn && caps_ex_fn(1, i, 0, &c) == 0) { pads++; printf("pad %lu: vid %04x pid %04x, subtype %u, ffb %s\n", i, c.VendorId, c.ProductId, c.Capabilities.SubType, (c.Capabilities.Flags & XINPUT_CAPS_FFB_SUPPORTED) ? "yes" : "no"); }
+    }
+    printf("%d pad(s) connected; reading for %d s (press buttons, move sticks)\n", pads, seconds);
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < (DWORD)seconds * 1000) {
+        for (DWORD i = 0; i < 4; i++) {
+            XINPUT_STATE st;
+            if (get_state_ex(i, &st) != 0) continue;
+            if (!rumbled[i]) {
+                rumbled[i] = 1; printf("pad %lu: strong motor 0.5 s, then weak motor 0.5 s\n", i);
+                XINPUT_VIBRATION v = { 65535, 0 }; XInputSetState(i, &v); Sleep(500);
+                v.wLeftMotorSpeed = 0; v.wRightMotorSpeed = 65535; XInputSetState(i, &v); Sleep(500);
+                v.wRightMotorSpeed = 0; XInputSetState(i, &v);
+            }
+            if (st.dwPacketNumber != last[i]) {
+                last[i] = st.dwPacketNumber;
+                printf("pad %lu: buttons %04x LT %3u RT %3u L (%6d,%6d) R (%6d,%6d)\n", i, st.Gamepad.wButtons, st.Gamepad.bLeftTrigger,
+                       st.Gamepad.bRightTrigger, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY, st.Gamepad.sThumbRX, st.Gamepad.sThumbRY);
+            }
+        }
+        Sleep(8);
+    }
+    printf("XINPUT LIVE: %d pad(s)\n", pads);
+    return 0;
+}
+
+/* "xinput.exe uinput": a real kernel pad from tests/uinput_pad.py (045e:028e, xpad layout) */
+static int uinput_check(void) {
+    HMODULE xi = LoadLibraryA("xinput1_4.dll");
+    get_caps_ex_fn caps_ex_fn = (get_caps_ex_fn)GetProcAddress(xi, (LPCSTR)108);
+    XINPUT_STATE st = { 0 };
+    DWORD i = 0, t0 = GetTickCount(); int found = 0;
+    while (!found && GetTickCount() - t0 < 10000) {
+        for (i = 0; i < 4; i++) { caps_ex c = { 0 }; if (caps_ex_fn(1, i, 0, &c) == 0 && c.VendorId == 0x045e && c.ProductId == 0x028e) { found = 1; break; } }
+        if (!found) Sleep(5);
+    }
+    CHECK(found, "uinput pad hotplugged");
+    if (!found) { printf("XINPUT UINPUT FAIL\n"); return 1; }
+    printf("ok: uinput pad is user index %lu\n", i);
+    XINPUT_CAPABILITIES caps;
+    CHECK(XInputGetCapabilities(i, XINPUT_FLAG_GAMEPAD, &caps) == 0 && (caps.Flags & XINPUT_CAPS_FFB_SUPPORTED), "FF_RUMBLE capability");
+    WAIT(i, st, st.Gamepad.wButtons & XINPUT_GAMEPAD_A, "A (BTN_SOUTH) pressed");
+    WAIT(i, st, st.Gamepad.sThumbLX == 32767, "left stick right");
+    WAIT(i, st, !st.Gamepad.wButtons && st.Gamepad.sThumbLX == 0, "released, centered");
+    XINPUT_VIBRATION v = { 40000, 20000 };
+    CHECK(XInputSetState(i, &v) == 0, "rumble on");
+    Sleep(400);
+    v.wLeftMotorSpeed = v.wRightMotorSpeed = 0;
+    CHECK(XInputSetState(i, &v) == 0, "rumble off");
+    DWORD r = 0; t0 = GetTickCount();
+    while (GetTickCount() - t0 < 10000 && (r = XInputGetState(i, &st)) == 0) Sleep(5);
+    CHECK(r == ERROR_DEVICE_NOT_CONNECTED, "uinput pad unplugged");
+    printf("%s\n", ok ? "XINPUT UINPUT OK" : "XINPUT UINPUT FAIL");
+    return !ok;
+}
+
+int main(int argc, char **argv) {
     HMODULE xi = LoadLibraryA("xinput1_4.dll");
     get_state_ex = (get_state_fn)GetProcAddress(xi, (LPCSTR)100);
+    if (argc > 1 && !strcmp(argv[1], "live")) return live(argc > 2 ? atoi(argv[2]) : 15);
+    if (argc > 1 && !strcmp(argv[1], "uinput")) return uinput_check();
     CHECK(get_state_ex != NULL, "XInputGetStateEx (ordinal 100)");
     if (!get_state_ex) { printf("XINPUT FAIL\n"); return 1; }
     XINPUT_STATE st = { 0 };

@@ -201,6 +201,11 @@ support matrix for KWin, Mutter and wlroots is part of the audit requested in
   - `currentExtent` reports the client size, like Windows drivers (Wayland reports
     "undefined").
   - Debug-utils/report callbacks are wrapped from ms_abi to host.
+- `vkGetPhysicalDeviceSurfaceSupportKHR` on a Wayland-backed surface also requires the
+  driver's `vkGetPhysicalDeviceWaylandPresentationSupportKHR`. Mesa answers "supported" for
+  any graphics queue and only fails later with `VK_ERROR_SURFACE_LOST_KHR` when it cannot
+  present to the compositor (a hardware driver on a compositor without `linux-dmabuf`); a
+  Windows driver's answer is truthful, and apps pick their GPU with it.
 - Function pointers come from the host loader's instance-level trampolines, which are valid
   for every device. **Planned optimization:** per-device dispatch tables keyed by the
   dispatchable handle, to drop the loader trampoline hop for `vkCmd*`.
@@ -357,7 +362,7 @@ creation usually hides it. Fix: declare the field before the threads
 
 ## 17. Status and roadmap
 
-**Working and tested** (`make check`, 17 tests):
+**Working and tested** (`make check`, 21 tests per compositor run):
 - PE loading and CRT.
 - Threads and all sync primitives.
 - Files and case-insensitive paths.
@@ -367,12 +372,16 @@ creation usually hides it. Fix: declare the field before the threads
 - WASAPI audio into PipeWire/PulseAudio, verified by recording the sink.
 - XInput with hotplug and rumble.
 - Win32 windows and message loops, Wayland toplevels.
-- Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation, and
-  **Direct3D 11 through DXVK**.
+- Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation,
+  **Direct3D 11 through DXVK** and **Direct3D 12 through VKD3D-Proton** (validated on a
+  GCN1 GPU with RADV, on headless Weston and KWin's virtual backend).
 
 **Not yet implemented** (priority order for running real games):
 1. Builtin `vcruntime140`/`msvcp140`/`ucrtbase` (native redist DLLs work meanwhile).
-2. VKD3D-Proton validation (the D3D12 path uses the same bridge but is untested here).
+2. Validation in a real Plasma session on a physical display (done so far: headless Weston,
+   `kwin_wayland --virtual`). KWin's virtual backend on the test VM sometimes composites at
+   ~20 fps and withholds `wp_presentation` feedback, for native Vulkan clients too; anything
+   using `VK_KHR_present_wait` (VKD3D-Proton always, DXVK at swapchain teardown) then blocks.
 3. Overlapped I/O and IOCP for files and sockets (io_uring), `AcceptEx`/`ConnectEx`,
    `WSAEventSelect`.
 4. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
