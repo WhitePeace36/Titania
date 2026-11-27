@@ -1,0 +1,97 @@
+/* user32/gdi32 shared definitions (Win32 window manager on Wayland) */
+#pragma once
+#include "titania.h"
+
+typedef uint16_t ATOM;
+typedef struct { LONG left, top, right, bottom; } RECT;
+typedef struct { LONG x, y; } POINT;
+typedef struct { LONG cx, cy; } SIZE;
+typedef struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; DWORD lPrivate; } MSG;
+typedef LRESULT (WINAPI *WNDPROC)(HWND, UINT, WPARAM, LPARAM);
+
+typedef struct tt_class {
+    WCHAR name[128];
+    ATOM atom;
+    WNDPROC proc;
+    UINT style;
+    int cls_extra, wnd_extra;
+    HINSTANCE inst;
+    HICON icon, icon_sm;
+    HCURSOR cursor;
+    HBRUSH background;
+    bool unicode;
+    uint8_t *extra;
+    struct tt_class *next;
+} tt_class;
+
+struct tt_wl_window;
+
+typedef struct tt_window {
+    HWND hwnd;
+    tt_class *cls;
+    WNDPROC proc;
+    DWORD style, exstyle;
+    HWND parent, owner;
+    WCHAR *title;
+    RECT rect;                 /* window rect, screen coordinates (virtual: Wayland has no global positions) */
+    RECT client;               /* client rect relative to window rect origin */
+    tt_thread *thread;
+    LONG_PTR userdata, id;
+    HINSTANCE inst;
+    uint8_t *extra;
+    HMENU menu;
+    bool visible, destroyed, minimized, maximized, fullscreen, needs_paint, unicode, enabled, in_create;
+    int fs_monitor;            /* monitor index when fullscreen */
+    struct tt_wl_window *wl;   /* Wayland backend state (NULL for child/message-only windows) */
+} tt_window;
+
+/* monitors as seen by the application (after mode emulation / DPI policy) */
+typedef struct {
+    char name[64];             /* wl_output name, e.g. "DP-1" */
+    WCHAR device[32];          /* "\\.\DISPLAY1" */
+    int x, y;                  /* virtual-desktop position (logical) */
+    int logical_w, logical_h;  /* compositor logical size */
+    int native_w, native_h;    /* physical mode */
+    int refresh_mhz;
+    double scale;              /* fractional scale */
+    int emu_w, emu_h;          /* emulated mode requested by ChangeDisplaySettings (0 = native) */
+    bool primary;
+    void *output;              /* struct wl_output* */
+} tt_monitor;
+
+/* backend (wayland.c) */
+bool  tt_wl_available(void);
+int   tt_wl_monitor_count(void);
+tt_monitor *tt_wl_monitor(int i);
+void  tt_wl_lock(void);
+void  tt_wl_unlock(void);
+struct tt_wl_window *tt_wl_create_toplevel(tt_window *w);
+void  tt_wl_destroy(struct tt_wl_window *ww);
+void  tt_wl_show(struct tt_wl_window *ww, bool show);
+void  tt_wl_set_title(struct tt_wl_window *ww, const char *title);
+void  tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable);
+void  tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor);
+void  tt_wl_set_maximized(struct tt_wl_window *ww, bool max);
+void  tt_wl_set_minimized(struct tt_wl_window *ww);
+void  tt_wl_set_decorated(struct tt_wl_window *ww, bool deco);
+void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display);   /* returns wl_surface* for VK_KHR_wayland_surface */
+void  tt_wl_set_cursor_shape(int idc);          /* IDC_* id, 0 = hidden */
+void  tt_wl_pointer_lock(bool lock);            /* relative mode for mouse-look */
+void  tt_wl_pointer_confine(tt_window *w, bool on);
+void  tt_wl_activate(struct tt_wl_window *ww);
+void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
+bool  tt_wl_has_tearing_control(void);
+
+/* backend -> user32 events (called on the Wayland thread) */
+void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated);
+void tt_user_on_close(tt_window *w);
+void tt_user_on_focus(tt_window *w, bool focused);
+void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t keysym_lower, uint32_t utf32, bool repeat);
+void tt_user_on_pointer_motion(tt_window *w, double sx, double sy);
+void tt_user_on_pointer_relative(double dx, double dy, double dx_unaccel, double dy_unaccel);
+void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down);
+void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120);
+void tt_user_on_pointer_enter(tt_window *w, bool entered);
+void tt_user_on_monitors_changed(void);
+
+tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */

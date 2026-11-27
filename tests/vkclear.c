@@ -26,16 +26,16 @@ int main(int argc, char **argv)
         DEVMODEW dm = { .dmSize = sizeof dm, .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT, .dmPelsWidth = 800, .dmPelsHeight = 600 };
         LONG cds = ChangeDisplaySettingsW(&dm, CDS_FULLSCREEN);
         printf("ChangeDisplaySettings(800x600) = %ld, SM_CXSCREEN=%d SM_CYSCREEN=%d\n", cds, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        hwnd = CreateWindowExW(WS_EX_TOPMOST, L"VkClear", L"Halcyon fullscreen", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
+        hwnd = CreateWindowExW(WS_EX_TOPMOST, L"VkClear", L"Titania fullscreen", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
     } else {
         RECT rc = { 0, 0, 800, 450 }; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-        hwnd = CreateWindowExW(0, L"VkClear", L"Halcyon Vulkan clear", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
+        hwnd = CreateWindowExW(0, L"VkClear", L"Titania Vulkan clear", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
     }
     { MSG m; for (int i = 0; i < 20; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); } }
 
     LOAD(NULL, vkCreateInstance);
     const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
-    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkclear", 1, "halcyon-test", 1, VK_API_VERSION_1_1 };
+    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkclear", 1, "titania-test", 1, VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, iexts };
     VkInstance inst; CHECK(vkCreateInstance(&ici, NULL, &inst));
     LOAD(inst, vkCreateWin32SurfaceKHR); LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceQueueFamilyProperties);

@@ -3,12 +3,12 @@
  * RtlUnwindEx (incl. collided unwinds), __C_specific_handler, vectored handlers,
  * dynamic function tables (JITs), and hardware faults -> SEH via signals.
  *
- * Halcyon's own builtin code has no .pdata. When a walk reaches a host frame, it resumes
+ * Titania's own builtin code has no .pdata. When a walk reaches a host frame, it resumes
  * from the context saved by the innermost active dispatcher (the raise point for phase 1,
  * the frame being unwound for phase 2). This is the same effect Windows gets by unwinding
  * through RtlDispatchException / RtlpExecuteHandlerForUnwind.
  */
-#include "hc.h"
+#include "titania.h"
 #include <signal.h>
 #include <ucontext.h>
 #include <sys/mman.h>
@@ -22,15 +22,18 @@
 #define UNW_FLAG_CHAININFO 4
 #define STATUS_UNWIND ((NTSTATUS)0xC0000027)
 
-extern WINAPI void hc_RtlCaptureContext(CONTEXT *);
-extern WINAPI void __attribute__((noreturn)) hc_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
-extern WINAPI void hc_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-extern WINAPI void hc_RtlRaiseException(EXCEPTION_RECORD *);
-extern WINAPI void hc_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, void *);
-extern WINAPI void hc_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
-extern void hc_signal_trampoline(void);
-extern WINAPI int hc__setjmp(void *, void *);
-extern WINAPI void hc_longjmp(void *, int);
+/* implemented in seh_asm.S */
+extern "C" {
+extern WINAPI void tt_RtlCaptureContext(CONTEXT *);
+extern WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
+extern WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+extern WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
+extern WINAPI void tt_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, void *);
+extern WINAPI void tt_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
+extern void tt_signal_trampoline(void);
+extern WINAPI int tt__setjmp(void *, void *);
+extern WINAPI void tt_longjmp(void *, int);
+}
 
 /* ------------------------------------------------------------------ function tables */
 
@@ -57,7 +60,7 @@ static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
 static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code)
 {
     *known_code = false;
-    hc_module *m = hc_find_module_by_addr((void *)pc);
+    tt_module *m = tt_find_module_by_addr((void *)pc);
     RUNTIME_FUNCTION *fe = NULL;
     if (m && !m->builtin) {
         *known_code = true;
@@ -78,30 +81,30 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     return fe;
 }
 
-static WINAPI RUNTIME_FUNCTION *hc_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *base, void *hist)
+static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *base, void *hist)
 {
     (void)hist; bool k;
     *base = 0;
     return lookup_entry(pc, base, &k);
 }
 
-static WINAPI BOOLEAN hc_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD64 base)
+static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD64 base)
 {
-    dyn_table *d = calloc(1, sizeof *d);
+    dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
     d->table = t; d->count = n; d->base = base;
     d->start = base + (n ? t[0].BeginAddress : 0); d->end = base + (n ? t[n - 1].EndAddress : 0);
     pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
     return TRUE;
 }
-static WINAPI BOOLEAN hc_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 base, DWORD len, void *cb, void *ctx, LPCWSTR dll)
+static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 base, DWORD len, void *cb, void *ctx, LPCWSTR dll)
 {
     (void)dll;
-    dyn_table *d = calloc(1, sizeof *d);
-    d->table = (RUNTIME_FUNCTION *)(id | 3); d->base = base; d->start = base; d->end = base + len; d->callback = cb; d->ctx = ctx;
+    dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
+    d->table = (RUNTIME_FUNCTION *)(id | 3); d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (__attribute__((ms_abi)) *)(DWORD64, void*))cb); d->ctx = ctx;
     pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
     return TRUE;
 }
-static WINAPI BOOLEAN hc_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
+static WINAPI BOOLEAN tt_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
 {
     pthread_mutex_lock(&dyn_lock);
     for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next)
@@ -109,17 +112,17 @@ static WINAPI BOOLEAN hc_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
     pthread_mutex_unlock(&dyn_lock);
     return FALSE;
 }
-static WINAPI DWORD hc_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t, DWORD n, DWORD max, ULONG_PTR start, ULONG_PTR end)
+static WINAPI DWORD tt_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t, DWORD n, DWORD max, ULONG_PTR start, ULONG_PTR end)
 {
     (void)max;
-    dyn_table *d = calloc(1, sizeof *d);
+    dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
     d->table = t; d->count = n; d->base = start; d->start = start; d->end = end;
     pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
     *h = d;
     return 0;
 }
-static WINAPI void hc_RtlGrowFunctionTable(void *h, DWORD n) { ((dyn_table *)h)->count = n; }
-static WINAPI void hc_RtlDeleteGrowableFunctionTable(void *h)
+static WINAPI void tt_RtlGrowFunctionTable(void *h, DWORD n) { ((dyn_table *)h)->count = n; }
+static WINAPI void tt_RtlDeleteGrowableFunctionTable(void *h)
 {
     pthread_mutex_lock(&dyn_lock);
     for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next) if (*pp == h) { *pp = ((dyn_table *)h)->next; break; }
@@ -155,7 +158,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
     for (;;) {
         info = (UNWIND_INFO *)(base + fe->UnwindData);
         DWORD64 off = pc - base - fe->BeginAddress;
-        if (info->Version != 1 && info->Version != 2) { hc_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", info->Version, (unsigned long long)pc); return NULL; }
+        if (info->Version != 1 && info->Version != 2) { tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", info->Version, (unsigned long long)pc); return NULL; }
         if (!info->FrameRegister) *frame_ret = frame = ctx->Rsp;
         else {
             /* is the frame register already established at this pc? */
@@ -180,7 +183,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
             case 9: memcpy(&ctx->FltSave.XmmRegisters[c.OpInfo], (void *)(frame + *(DWORD *)&info->codes[i + 1]), 16); break;
             case 10: mach_frame = true; if (c.OpInfo) ctx->Rsp += 8; break;   /* PUSH_MACHFRAME */
             case 6: break;
-            default: hc_log("unwind: unknown opcode %d\n", c.UnwindOp); break;
+            default: tt_log("unwind: unknown opcode %d\n", c.UnwindOp); break;
             }
         }
         if (!(info->Flags & UNW_FLAG_CHAININFO)) break;
@@ -201,7 +204,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
     return (PEXCEPTION_ROUTINE)(base + *h);
 }
 
-static WINAPI PEXCEPTION_ROUTINE hc_RtlVirtualUnwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame, void *ptrs)
+static WINAPI PEXCEPTION_ROUTINE tt_RtlVirtualUnwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame, void *ptrs)
 {
     (void)ptrs;
     return virtual_unwind(type, base, pc, fe, ctx, data, frame);
@@ -222,14 +225,14 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
 }
 
 /* ------------------------------------------------------------------ dispatcher stack */
-/* Contexts at which a walk continues once it reaches a Halcyon (host) frame. */
+/* Contexts at which a walk continues once it reaches a Titania (host) frame. */
 #define MAX_NEST 64
 static __thread CONTEXT *dstack[MAX_NEST];
 static __thread int ddepth;
 
 static bool stack_ok(DWORD64 frame)
 {
-    uint8_t *teb = hc_teb();
+    uint8_t *teb = tt_teb();
     DWORD64 lo = *(DWORD64 *)(teb + TEB_DeallocationStack), hi = *(DWORD64 *)(teb + TEB_StackBase);
     if (!lo || !hi) return true;
     return frame >= lo && frame <= hi && !(frame & 7);
@@ -245,7 +248,7 @@ static veh_fn top_filter;
 
 static void *add_veh(veh **list, ULONG first, veh_fn fn)
 {
-    veh *v = calloc(1, sizeof *v); v->fn = fn;
+    veh *v = ((veh*)calloc(1, sizeof *v)); v->fn = fn;
     pthread_mutex_lock(&veh_lock);
     if (first || !*list) { v->next = *list; *list = v; }
     else { veh *p = *list; while (p->next) p = p->next; p->next = v; }
@@ -259,12 +262,12 @@ static ULONG remove_veh(veh **list, void *h)
     pthread_mutex_unlock(&veh_lock);
     return 0;
 }
-static WINAPI void *hc_AddVectoredExceptionHandler(ULONG first, veh_fn fn) { return add_veh(&veh_list, first, fn); }
-static WINAPI ULONG hc_RemoveVectoredExceptionHandler(void *h) { return remove_veh(&veh_list, h); }
-static WINAPI void *hc_AddVectoredContinueHandler(ULONG first, veh_fn fn) { return add_veh(&vch_list, first, fn); }
-static WINAPI ULONG hc_RemoveVectoredContinueHandler(void *h) { return remove_veh(&vch_list, h); }
-static WINAPI veh_fn hc_SetUnhandledExceptionFilter(veh_fn f) { veh_fn o = top_filter; top_filter = f; return o; }
-static WINAPI LONG hc_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep) { (void)ep; return 1; /* EXCEPTION_EXECUTE_HANDLER */ }
+static WINAPI void *tt_AddVectoredExceptionHandler(ULONG first, veh_fn fn) { return add_veh(&veh_list, first, fn); }
+static WINAPI ULONG tt_RemoveVectoredExceptionHandler(void *h) { return remove_veh(&veh_list, h); }
+static WINAPI void *tt_AddVectoredContinueHandler(ULONG first, veh_fn fn) { return add_veh(&vch_list, first, fn); }
+static WINAPI ULONG tt_RemoveVectoredContinueHandler(void *h) { return remove_veh(&vch_list, h); }
+static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { veh_fn o = top_filter; top_filter = f; return o; }
+static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep) { (void)ep; return 1; /* EXCEPTION_EXECUTE_HANDLER */ }
 
 static LONG call_veh(veh *list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
@@ -280,22 +283,22 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (top_filter) {
         LONG r = top_filter(&ep);
-        if (r == -1) hc_RtlRestoreContext(ctx, rec);
+        if (r == -1) tt_RtlRestoreContext(ctx, rec);
     }
-    hc_module *m = hc_find_module_by_addr(rec->ExceptionAddress);
-    hc_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
+    tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
+    tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
            m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
     if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2)
-        hc_log("  %s of address %#llx\n", rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
+        tt_log("  %s of address %#llx\n", rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
                (unsigned long long)rec->ExceptionInformation[1]);
-    else hc_log("\n");
-    hc_exit_process((int)rec->ExceptionCode);
+    else tt_log("\n");
+    tt_exit_process((int)rec->ExceptionCode);
 }
 
 static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
 {
-    HC_TRACE("dispatching exception %#x at %p\n", rec->ExceptionCode, rec->ExceptionAddress);
-    if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); hc_RtlRestoreContext(orig, rec); }
+    TT_TRACE("dispatching exception %#x at %p\n", rec->ExceptionCode, rec->ExceptionAddress);
+    if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); tt_RtlRestoreContext(orig, rec); }
     int level = ddepth;
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
     CONTEXT raise_ctx = *orig;
@@ -304,7 +307,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
     for (;;) {
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
-        if (hc_debug > 1) hc_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+        if (tt_debug > 1) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
         if (!ok_) {
             if (level > 0) { ctx = *dstack[--level]; continue; }   /* nested raise inside a handler */
             break;
@@ -317,14 +320,14 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
                 if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                     EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
                     ddepth = level;
-                    hc_RtlRaiseException(&nr);
+                    tt_RtlRaiseException(&nr);
                 }
                 ddepth = level;
                 call_veh(vch_list, rec, orig);
-                hc_RtlRestoreContext(orig, rec);
+                tt_RtlRestoreContext(orig, rec);
             }
             if (r != ExceptionContinueSearch && r != ExceptionNestedException)
-                hc_log("exception handler returned invalid disposition %d\n", r);
+                tt_log("exception handler returned invalid disposition %d\n", r);
         }
         ctx = next;
     }
@@ -332,7 +335,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
     unhandled(rec, orig);
 }
 
-WINAPI void hc_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
     EXCEPTION_RECORD rec = { code, flags & EXCEPTION_NONCONTINUABLE, NULL, (void *)ctx->Rip, 0, { 0 } };
     if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
@@ -340,7 +343,7 @@ WINAPI void hc_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const 
     dispatch_exception(&rec, ctx);
 }
 
-WINAPI void hc_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)ctx->Rip;
     dispatch_exception(rec, ctx);
@@ -348,7 +351,7 @@ WINAPI void hc_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 
 /* ------------------------------------------------------------------ phase 2 */
 
-WINAPI void hc_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx_param, void *history, CONTEXT *captured)
+extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx_param, void *history, CONTEXT *captured)
 {
     EXCEPTION_RECORD local_rec;
     CONTEXT local_ctx, *context = ctx_param ? ctx_param : &local_ctx;
@@ -364,15 +367,15 @@ WINAPI void hc_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECOR
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
-        if (hc_debug > 1) hc_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
+        if (tt_debug > 1) tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
         if (!ok_) {
             if (level > 0) { *context = *dstack[--level]; continue; }
-            hc_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
-            hc_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
+            tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
+            tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
         }
         if (end_frame && dc.EstablisherFrame > (DWORD64)end_frame) {
-            hc_log("RtlUnwindEx: walked past target frame (%#llx > %p)\n", (unsigned long long)dc.EstablisherFrame, end_frame);
-            hc_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
+            tt_log("RtlUnwindEx: walked past target frame (%#llx > %p)\n", (unsigned long long)dc.EstablisherFrame, end_frame);
+            tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
         }
         if (dc.LanguageHandler) {
             if (dc.EstablisherFrame == (DWORD64)end_frame) rec->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
@@ -386,7 +389,7 @@ WINAPI void hc_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECOR
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
             if (r != ExceptionContinueSearch && r != ExceptionCollidedUnwind)
-                hc_log("unwind handler returned invalid disposition %d\n", r);
+                tt_log("unwind handler returned invalid disposition %d\n", r);
         }
         if (dc.EstablisherFrame == (DWORD64)end_frame) break;
         *context = next;
@@ -394,7 +397,7 @@ WINAPI void hc_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECOR
     context->Rax = (DWORD64)retval;
     context->Rip = (DWORD64)target_ip;
     ddepth = level;
-    hc_RtlRestoreContext(context, rec);
+    tt_RtlRestoreContext(context, rec);
 }
 
 /* ------------------------------------------------------------------ __C_specific_handler */
@@ -403,13 +406,13 @@ typedef struct { DWORD Count; struct { DWORD BeginAddress, EndAddress, HandlerAd
 typedef LONG (WINAPI *filter_fn)(EXCEPTION_POINTERS *, DWORD64);
 typedef void (WINAPI *termination_fn)(BOOLEAN, DWORD64);
 
-static WINAPI EXCEPTION_DISPOSITION hc___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+static WINAPI EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
-    SCOPE_TABLE *t = dc->HandlerData;
+    SCOPE_TABLE *t = ((SCOPE_TABLE*)dc->HandlerData);
     DWORD64 base = dc->ImageBase, pc = dc->ControlPc - base;
-    if (hc_debug > 1) {
-        hc_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, t->Count, dc->ScopeIndex);
-        for (DWORD i = 0; i < t->Count; i++) hc_log("   [%u] %#x-%#x h=%#x j=%#x\n", i, t->ScopeRecord[i].BeginAddress, t->ScopeRecord[i].EndAddress, t->ScopeRecord[i].HandlerAddress, t->ScopeRecord[i].JumpTarget);
+    if (tt_debug > 1) {
+        tt_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, t->Count, dc->ScopeIndex);
+        for (DWORD i = 0; i < t->Count; i++) tt_log("   [%u] %#x-%#x h=%#x j=%#x\n", i, t->ScopeRecord[i].BeginAddress, t->ScopeRecord[i].EndAddress, t->ScopeRecord[i].HandlerAddress, t->ScopeRecord[i].JumpTarget);
     }
     if (rec->ExceptionFlags & EXCEPTION_UNWIND) {
         DWORD64 target = dc->TargetIp - base;
@@ -430,7 +433,7 @@ static WINAPI EXCEPTION_DISPOSITION hc___C_specific_handler(EXCEPTION_RECORD *re
         if (t->ScopeRecord[i].HandlerAddress == 1) f = 1;   /* EXCEPTION_EXECUTE_HANDLER constant filter */
         else { EXCEPTION_POINTERS ep = { rec, ctx }; f = ((filter_fn)(base + t->ScopeRecord[i].HandlerAddress))(&ep, (DWORD64)frame); }
         if (f < 0) return ExceptionContinueExecution;
-        if (f > 0) hc_RtlUnwindEx(frame, (void *)(base + t->ScopeRecord[i].JumpTarget), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
+        if (f > 0) tt_RtlUnwindEx(frame, (void *)(base + t->ScopeRecord[i].JumpTarget), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
     }
     return ExceptionContinueSearch;
 }
@@ -439,7 +442,7 @@ static WINAPI EXCEPTION_DISPOSITION hc___C_specific_handler(EXCEPTION_RECORD *re
 
 typedef struct { EXCEPTION_RECORD rec; CONTEXT ctx; } fault_frame;
 
-void hc_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
+extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
 
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
 {
@@ -459,16 +462,16 @@ static struct sigaction prev_actions[32];
 
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
-    ucontext_t *uc = ucv;
+    ucontext_t *uc = ((ucontext_t*)ucv);
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     unsigned long gs = 0;
-    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Halcyon thread? */
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;
     DWORD64 b; bool known = false;
     if (pe_thread) lookup_entry(pc, &b, &known);
     if (!pe_thread || !known) {
         /* fault in host code: fall back to the previous/default behaviour (crash with core) */
-        if (pe_thread && hc_debug) hc_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
+        if (pe_thread && tt_debug) tt_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
@@ -496,14 +499,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->NumberParameters = 1;
         break;
     }
-    /* continue in hc_signal_trampoline on the faulting thread's own stack */
+    /* continue in tt_signal_trampoline on the faulting thread's own stack */
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)(((DWORD64)ff - 64) & ~15ul);
-    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)hc_signal_trampoline;
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)tt_signal_trampoline;
     uc->uc_mcontext.gregs[REG_RDI] = (greg_t)&ff->rec;
     uc->uc_mcontext.gregs[REG_RSI] = (greg_t)&ff->ctx;
 }
 
-void hc_seh_init(void)
+void tt_seh_init(void)
 {
     static bool done;
     if (done) return;
@@ -517,27 +520,27 @@ void hc_seh_init(void)
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
 }
 
-static WINAPI void __attribute__((noreturn)) hc_RtlExitUserThread(DWORD code)
+static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
 {
-    void (WINAPI *et)(DWORD) = hc_builtin_lookup("kernel32", "ExitThread");
+    void (WINAPI *et)(DWORD) = ((void (__attribute__((ms_abi)) *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread"));
     et(code);
     __builtin_unreachable();
 }
-static WINAPI void hc___fastfail(unsigned code) { hc_log("__fastfail(%u)\n", code); hc_exit_process((int)0xC0000409); }
-static WINAPI void hc_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f) { (void)c; (void)f; hc_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); hc_exit_process((int)0xC0000409); }
+static WINAPI void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
+static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f) { (void)c; (void)f; tt_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); tt_exit_process((int)0xC0000409); }
 
-HC_EXPORTS("kernel32", seh,
-    { "RtlCaptureContext", (void *)hc_RtlCaptureContext }, { "RtlRestoreContext", (void *)hc_RtlRestoreContext },
-    { "RaiseException", (void *)hc_RaiseException }, { "RtlRaiseException", (void *)hc_RtlRaiseException },
-    { "RtlUnwindEx", (void *)hc_RtlUnwindEx }, { "RtlUnwind", (void *)hc_RtlUnwind },
-    HC_X(RtlLookupFunctionEntry), HC_X(RtlVirtualUnwind), HC_X(RtlAddFunctionTable), HC_X(RtlInstallFunctionTableCallback),
-    HC_X(RtlDeleteFunctionTable), HC_X(RtlAddGrowableFunctionTable), HC_X(RtlGrowFunctionTable), HC_X(RtlDeleteGrowableFunctionTable),
-    HC_X(AddVectoredExceptionHandler), HC_X(RemoveVectoredExceptionHandler), HC_X(AddVectoredContinueHandler),
-    HC_X(RemoveVectoredContinueHandler), HC_X(SetUnhandledExceptionFilter), HC_X(UnhandledExceptionFilter),
-    { "RtlAddVectoredExceptionHandler", (void *)hc_AddVectoredExceptionHandler },
-    { "RtlRemoveVectoredExceptionHandler", (void *)hc_RemoveVectoredExceptionHandler },
-    HC_X(RtlExitUserThread), HC_X(RaiseFailFastException), HC_X(__C_specific_handler))
+TT_EXPORTS("kernel32", seh,
+    { "RtlCaptureContext", (void *)tt_RtlCaptureContext }, { "RtlRestoreContext", (void *)tt_RtlRestoreContext },
+    { "RaiseException", (void *)tt_RaiseException }, { "RtlRaiseException", (void *)tt_RtlRaiseException },
+    { "RtlUnwindEx", (void *)tt_RtlUnwindEx }, { "RtlUnwind", (void *)tt_RtlUnwind },
+    TT_X(RtlLookupFunctionEntry), TT_X(RtlVirtualUnwind), TT_X(RtlAddFunctionTable), TT_X(RtlInstallFunctionTableCallback),
+    TT_X(RtlDeleteFunctionTable), TT_X(RtlAddGrowableFunctionTable), TT_X(RtlGrowFunctionTable), TT_X(RtlDeleteGrowableFunctionTable),
+    TT_X(AddVectoredExceptionHandler), TT_X(RemoveVectoredExceptionHandler), TT_X(AddVectoredContinueHandler),
+    TT_X(RemoveVectoredContinueHandler), TT_X(SetUnhandledExceptionFilter), TT_X(UnhandledExceptionFilter),
+    { "RtlAddVectoredExceptionHandler", (void *)tt_AddVectoredExceptionHandler },
+    { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
+    TT_X(RtlExitUserThread), TT_X(RaiseFailFastException), TT_X(__C_specific_handler))
 
-HC_EXPORTS("msvcrt", seh_crt,
-    HC_X(__C_specific_handler), { "_setjmp", (void *)hc__setjmp }, { "_setjmpex", (void *)hc__setjmp },
-    { "setjmp", (void *)hc__setjmp }, { "longjmp", (void *)hc_longjmp }, HC_X(__fastfail))
+TT_EXPORTS("msvcrt", seh_crt,
+    TT_X(__C_specific_handler), { "_setjmp", (void *)tt__setjmp }, { "_setjmpex", (void *)tt__setjmp },
+    { "setjmp", (void *)tt__setjmp }, { "longjmp", (void *)tt_longjmp }, TT_X(__fastfail))

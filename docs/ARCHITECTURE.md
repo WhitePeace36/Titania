@@ -1,12 +1,14 @@
-# Halcyon architecture
+# Titania architecture
 
-Halcyon is a clean-slate Windows compatibility runtime for **x86-64 Linux** that targets
+Titania is a clean-slate Windows compatibility runtime for **x86-64 Linux** that targets
 **Wayland only**. It loads Windows PE executables in-process and implements the Win32/NT
 API surface as host code with the Microsoft x64 calling convention. Direct3D is provided by
 **DXVK** (D3D9–11) and **VKD3D-Proton** (D3D12) as unmodified Windows DLLs, through a
 generated `vulkan-1.dll` bridge that presents directly on Wayland surfaces.
 
 This document describes how it works today, why it was built that way, and what is missing.
+The runtime is written in a C++20 subset (no exceptions or RTTI across the Windows ABI); the
+reasoning is in [LANGUAGE.md](LANGUAGE.md).
 
 ## 1. Goals and non-goals
 
@@ -20,7 +22,8 @@ This document describes how it works today, why it was built that way, and what 
 **Non-goals (for now)**
 - 32-bit Windows binaries (see roadmap: WoW64-style thunking).
 - Being a drop-in Wine replacement for arbitrary desktop applications (GDI rendering,
-  COM servers, printing, shell integration).
+  general COM servers, printing, shell integration). Builtin COM classes exist only where
+  games need them (MMDevAPI today).
 - Kernel-level anti-cheat. It cannot work in a user-space compatibility layer.
 
 ## 2. Process model
@@ -29,20 +32,20 @@ This document describes how it works today, why it was built that way, and what 
             Windows PE code (game.exe, d3d11.dll from DXVK, msvcp140.dll, ...)
                 │  Microsoft x64 ABI, TEB at %gs
    ┌────────────┴─────────────────────────────────────────────────────────┐
-   │ Halcyon builtins (ms_abi C):  ntdll/kernel32  msvcrt/ucrt  user32/gdi32 │
-   │                               vulkan-1  shell32/ole32/winmm/dwmapi/... │
+   │ Titania builtins (C++, ms_abi): ntdll/kernel32 msvcrt/ucrt user32/gdi32 │
+   │   vulkan-1  advapi32 (registry)  ws2_32  ole32+MMDevAPI  xinput  ...   │
    └────────────┬───────────────────────┬────────────────────┬────────────┘
-                │ futex / mmap / fds     │ libwayland-client   │ libvulkan (host loader)
-            Linux kernel             Wayland compositor     Mesa / NVIDIA driver
+                │ futex/mmap/sockets/evdev│ libwayland-client   │ libvulkan   │ libpulse
+            Linux kernel             Wayland compositor     Mesa/NVIDIA   PipeWire/PulseAudio
 ```
 
 - **One process, no server.** Wine routes many operations through `wineserver` (window
-  state, handles, sync objects, the registry). Halcyon keeps all of that in-process. The
-  costs and the plan for cross-process features are covered in §11.
+  state, handles, sync objects, the registry). Titania keeps all of that in-process. The
+  costs and the plan for cross-process features are covered in §15.
 - **TEB/PEB.** Each thread that runs PE code gets a 8 KiB TEB with the real Windows x64
   offsets (`gs:[0x30]` self, `gs:[0x58]` TLS array, `gs:[0x60]` PEB, `gs:[0x68]` last error,
   TLS slots at `0x1480`). `GS` is free on x86-64 Linux (glibc uses `FS`), so it is set with
-  `arch_prctl(ARCH_SET_GS)` and never switched again. PE code and Halcyon code share the
+  `arch_prctl(ARCH_SET_GS)` and never switched again. PE code and Titania code share the
   thread, so a Win32 call is a plain function call with no context switch.
 - **Threads** are pthreads with a TEB, an alternate signal stack and generous stacks (8 MiB
   minimum). Host code like shader compilers in Vulkan drivers runs on these stacks too.
@@ -54,7 +57,7 @@ All exports are `__attribute__((ms_abi))`. Two details matter for performance:
 
 1. `xmm6–xmm15` are callee-saved on Windows and clobbered on SysV. An `ms_abi` function that
    *might* call a SysV function makes GCC spill all ten registers in its prologue, even on
-   paths that never make the call. Halcyon routes rare slow-path calls (futex waits/wakes)
+   paths that never make the call. Titania routes rare slow-path calls (futex waits/wakes)
    through tiny `ms_abi` `noinline` trampolines, so hot paths (CRITICAL_SECTION, SRWLOCK,
    condition variables) carry no spills. That cut uncontended lock cost by about 30%.
 2. Vulkan thunks must preserve those registers because the driver is SysV, which costs a
@@ -62,7 +65,7 @@ All exports are `__attribute__((ms_abi))`. Two details matter for performance:
 
 ## 3. Loader
 
-`src/loader.c` maps PE32+ images (preferred base, else relocated at 64 KiB granularity),
+`src/loader.cpp` maps PE32+ images (preferred base, else relocated at 64 KiB granularity),
 resolves imports, applies section protections, and handles:
 
 - **Static TLS** (`IMAGE_TLS_DIRECTORY`, `ThreadLocalStoragePointer`) including modules
@@ -70,15 +73,15 @@ resolves imports, applies section protections, and handles:
 - **Exports** with binary search, ordinals and forwarders (`NTDLL.RtlAllocateHeap`).
 - **API sets** (`api-ms-win-core-*`, `api-ms-win-crt-*`) resolve to builtin groups.
 - **Builtin vs native.** System DLLs are always builtin. Others (`d3d11`, `dxgi`, `d3d12`,
-  `msvcp140`, ...) are loaded as native PE files from the game directory, `HALCYON_DLL_PATH`
+  `msvcp140`, ...) are loaded as native PE files from the game directory, `TITANIA_DLL_PATH`
   or the prefix's `system32` when present. This is how DXVK and VKD3D-Proton plug in.
 - **Unimplemented imports** resolve to generated per-symbol stubs that log once and return 0
   with `ERROR_CALL_NOT_IMPLEMENTED`, so a missing API never crashes the loader.
-  `HALCYON_STRICT=1` aborts instead, and `GetProcAddress` returns NULL for unknown names
+  `TITANIA_STRICT=1` aborts instead, and `GetProcAddress` returns NULL for unknown names
   so feature detection works.
 - **PEB->Ldr lists** and resource lookup (`FindResource*`) for code that walks them.
 
-## 4. Structured exception handling (`src/seh.c`, `src/seh_asm.S`)
+## 4. Structured exception handling (`src/seh.cpp`, `src/seh_asm.S`)
 
 A complete x64 SEH implementation:
 
@@ -90,7 +93,7 @@ A complete x64 SEH implementation:
   `__gxx_personality_seh0`, ...) → `RtlUnwindEx` with target, collided and nested unwinds.
   libgcc's C++ exceptions (cleanup landing pads, `_Unwind_Resume`) and MSVC-style
   `__try/__except/__finally` both work.
-- **Halcyon frames have no `.pdata`.** When a stack walk reaches host code, it resumes from
+- **Titania frames have no `.pdata`.** When a stack walk reaches host code, it resumes from
   the context saved by the innermost active dispatcher: the raise point in phase 1, the frame
   being unwound for a collided unwind. That is the effect Windows gets by unwinding through
   `RtlDispatchException`/`RtlpExecuteHandlerForUnwind`. One subtlety: handlers may pass the
@@ -99,13 +102,13 @@ A complete x64 SEH implementation:
 - **Hardware faults** (`SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP`) in PE code become SEH
   exceptions. The handler runs on the alternate stack, builds `EXCEPTION_RECORD`+`CONTEXT`
   on the faulting thread's stack, and redirects the thread into the dispatcher. Faults in
-  host code keep their default behaviour so crashes in Halcyon or drivers still core-dump.
+  host code keep their default behaviour so crashes in Titania or drivers still core-dump.
 
 Limitation: an exception thrown from a WndProc called by `DispatchMessage` cannot unwind
 *through* `DispatchMessage` to a handler further up. Fixing it means teaching the unwinder
 to step host frames with their DWARF CFI (roadmap).
 
-## 5. Synchronization (`src/sync.c`)
+## 5. Synchronization (`src/sync.cpp`)
 
 - **User-mode primitives** (CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE, WaitOnAddress,
   InitOnce, SLists) are futex code on the caller's memory, as on Windows. There is no global
@@ -121,7 +124,7 @@ to step host frames with their DWARF CFI (roadmap).
   per-thread alert event for APCs. The futex path remains the fallback. This removes the
   global lock from kernel-object waits.
 
-## 6. Window manager on Wayland (`src/user32.c`, `src/wayland.c`)
+## 6. Window manager on Wayland (`src/user32.cpp`, `src/wayland.cpp`)
 
 - **Threading.** One Wayland connection with a dedicated event thread. Listeners translate
   events into Win32 messages posted to the owning thread's queue, so WndProcs only run on
@@ -143,7 +146,7 @@ to step host frames with their DWARF CFI (roadmap).
   sees its requested mode everywhere (`EnumDisplaySettings`, `GetMonitorInfo`,
   `SM_CXSCREEN`, swapchain extent). The compositor scales the Vulkan subsurface to the
   output with `wp_viewport` on the GPU, aspect-preserving with letterboxing by default
-  (`HALCYON_SCALING=stretch|integer`). Pointer coordinates map back through the letterbox.
+  (`TITANIA_SCALING=stretch|integer`). Pointer coordinates map back through the letterbox.
   This is Proton's "fshack" built from a standard protocol.
 - **DPI.** DPI-unaware apps get logical sizes and the compositor scales them. DPI-aware apps
   (`SetProcessDpiAware*`) get physical sizes; the same viewport mechanism downsamples a
@@ -154,7 +157,7 @@ to step host frames with their DWARF CFI (roadmap).
   a timerfd are all handled. The pointer uses `axis_value120` (1:1 with `WHEEL_DELTA`).
   **Raw input** (`WM_INPUT`) comes from `zwp_relative_pointer` unaccelerated deltas.
   **Mouse-look:** Wayland clients can't warp the pointer, so when an app hides the cursor
-  and clips or warps it, Halcyon takes a `zwp_locked_pointer` and runs a virtual cursor
+  and clips or warps it, Titania takes a `zwp_locked_pointer` and runs a virtual cursor
   driven by relative motion. `GetCursorPos`/`SetCursorPos` stay consistent.
   `ClipCursor` with a visible cursor uses `zwp_confined_pointer`. Mouse-move coalescing
   matches Windows.
@@ -174,17 +177,17 @@ to step host frames with their DWARF CFI (roadmap).
 | `pointer-constraints-unstable-v1` | pointer lock (mouse-look), `ClipCursor` | no | cursor can leave the window |
 | `cursor-shape-v1` | standard cursors (`IDC_*`) | no | compositor keeps its cursor |
 | `fractional-scale-v1` | per-surface preferred scale | no | integer `wl_output.scale` |
-| `tearing-control-v1` | async presentation (`HALCYON_ALLOW_TEARING=1`) | no | vsync only |
+| `tearing-control-v1` | async presentation (`TITANIA_ALLOW_TEARING=1`) | no | vsync only |
 | `idle-inhibit-unstable-v1` | `SetThreadExecutionState` (no screen blanking in games) | no | screen may blank |
 | `xdg-activation-v1` | bound for focus requests (token plumbing on roadmap) | no | — |
-| `presentation-time`, `fifo-v1`, `commit-timing-v1`, `color-management-v1`, `linux-drm-syncobj-v1` | frame pacing, HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Halcyon passes the swapchain straight through and doesn't hide HDR extensions |
-| `kde_output_order_v1` | primary monitor (KDE only, see §10) | no | first advertised output is primary |
+| `presentation-time`, `fifo-v1`, `commit-timing-v1`, `color-management-v1`, `linux-drm-syncobj-v1` | frame pacing, HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Titania passes the swapchain straight through and doesn't hide HDR extensions |
+| `kde_output_order_v1` | primary monitor (KDE only, see §14) | no | first advertised output is primary |
 
 Verified in this repository against headless Weston 13 (the test suite). The compositor
 support matrix for KWin, Mutter and wlroots is part of the audit requested in
 `docs/ANALYSIS_PROMPT.md`, section E.
 
-## 8. Graphics (`src/vulkan.c`, `gen/gen_vulkan.py`)
+## 8. Graphics (`src/vulkan.cpp`, `gen/gen_vulkan.py`)
 
 - `vulkan-1.dll`/`winevulkan.dll` are builtins. `gen_vulkan.py` generates an `ms_abi` thunk
   for every command in the vendored Vulkan 1.4 headers (633 commands). Struct layouts are
@@ -208,14 +211,101 @@ support matrix for KWin, Mutter and wlroots is part of the audit requested in
 
 ## 9. CRT
 
-`src/msvcrt.c` implements the msvcrt/UCRT subset mingw-w64 and MSVC programs import. That
+`src/msvcrt.cpp` implements the msvcrt/UCRT subset mingw-w64 and MSVC programs import. That
 covers LLP64-correct printf/scanf (including `__stdio_common_*`), msvcrt's 48-byte `FILE`
 and 20-entry `_iob` (mingw's `_lock_file` depends on both), startup and exit tables,
 16-bit `wchar_t` string functions, and `ms_abi` libm wrappers (libm clobbers xmm6–15).
 MSVC-built games usually also need `vcruntime140`/`msvcp140`; the native Microsoft
 redistributable DLLs load as ordinary PE modules, and builtin versions are on the roadmap.
 
-## 10. KDE-specific code
+## 10. Registry (`src/registry.cpp`)
+
+Two hives, `$PREFIX/system.reg` (HKLM, HKU) and `$PREFIX/user.reg` (HKCU), in a small text
+format (`TITANIA REGISTRY 1`; `[escaped\\path] filetime` key lines, `"name"=sz:/expand:/
+dword:/hex(type):` value lines). The tree lives in memory, keyed by lowercase UTF-16, and is
+written atomically (temp file + rename) on `RegFlushKey` and at process exit when dirty.
+`HKCR` is `HKLM\Software\Classes`, `HKCU` is `HKU\.Default`; sign-extended predefined
+handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised. The hive is
+seeded with what games and launchers probe: Windows 10 22H2 `CurrentVersion` (build 19045),
+`HARDWARE\DESCRIPTION\System\CentralProcessor` from `/proc/cpuinfo` (volatile, rebuilt
+every start), `DirectX\Version`, `Cryptography\MachineGuid`, and Control Panel defaults.
+The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering and
+`RegNotifyChangeKeyValue` (accepted; notifications are not delivered yet).
+
+## 11. Networking (`src/ws2_32.cpp`)
+
+A `SOCKET` is the host file descriptor. Everything Winsock defines differently is translated
+at the boundary: address-family numbers inside sockaddrs (`AF_INET6` is 23 on Windows and 10
+on Linux), `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6`/`IPPROTO_TCP` option numbers and value
+formats (`SO_RCVTIMEO` is a DWORD of milliseconds, `linger` uses `u_short` fields, Linux
+reports doubled buffer sizes), `addrinfo` (field order differs), `hostent` (short fields),
+`fd_set` (an array of sockets rather than a bitmask; `select` runs on `poll`, so there is
+no `FD_SETSIZE` limit), 32-bit `timeval`, `WSAPOLLFD` event bits, `getaddrinfo` flags and
+`EAI_*` codes, and `errno` → `WSAE*` (non-blocking `connect` reports `WSAEWOULDBLOCK`, as
+on Windows). New IPv6 sockets default to `IPV6_V6ONLY`, matching Windows.
+`WSASend`/`WSARecv` run synchronously; overlapped sockets, IOCP integration,
+`AcceptEx`/`ConnectEx` and `WSAEventSelect` are roadmap items.
+
+## 12. COM and audio (`include/com.h`, `src/audio.cpp`)
+
+**COM.** Interfaces are C++ abstract classes whose virtual methods are `ms_abi`. With single
+inheritance, no virtual destructor and no RTTI, the Itanium vtable has exactly the COM
+layout, so a `tt::Com<Impl, IAudioClient3>` object can be handed to PE code directly.
+Objects that expose several interfaces use tear-offs instead of multiple inheritance, so no
+this-adjusting thunks cross the ABI. Classes register with `TT_COM_CLASS(clsid, factory)`;
+`CoCreateInstance`, `CoCreateInstanceEx` and `CoGetClassObject` (a generic `IClassFactory`)
+find them.
+
+**MMDevAPI/WASAPI** is implemented directly on PulseAudio's native protocol, which PipeWire
+serves via pipewire-pulse, so it works on any desktop. Native XAudio2 redistributables,
+FMOD, Wwise, Unity and Unreal all sit on WASAPI.
+- Endpoints are the server's sinks, with stable `{0.0.0.00000000}.{guid}` ids. The default
+  endpoint connects with no sink name, so it follows the user's default device in Plasma or
+  pavucontrol.
+- `IAudioClient3` covers shared mode (any well-formed PCM/float format; the server resamples
+  and remaps) and emulated exclusive mode, in both event-driven and timer-driven styles,
+  with Windows' period and buffer rules and error codes.
+- Each stream owns the endpoint buffer the app writes into. A period thread (10 ms by
+  default, 3 ms minimum through `IAudioClient3`) hands the server exactly as much as it
+  requests, so pacing follows the sink's clock and there is no drift. It then signals the
+  app's event.
+- `IAudioClock` reports the *audible* position from the server's interpolated timing, like
+  Windows.
+- `ISimpleAudioVolume` and `IAudioStreamVolume` are applied in software on the way out, so
+  per-application volume on the desktop stays independent.
+- Without a server (or with `TITANIA_AUDIO=null`) a null endpoint consumes audio in real
+  time, so games that insist on an audio device still run.
+- Not yet: capture endpoints, loopback, `IAudioEndpointVolume`, device-change
+  notifications, and builtin XAudio2 (FAudio-style) for games that ship no redistributable.
+
+## 13. Gamepads (`src/xinput.cpp`)
+
+XInput reads evdev nodes directly. logind's `uaccess` rules give the seat user access to
+joystick devices, so this needs no root and no compositor support. Steam Input's virtual
+pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same way.
+- **Discovery:** an initial scan plus inotify on `/dev/input`, including `IN_ATTRIB`,
+  because udev sets permissions after the node appears. A node counts as a gamepad if it
+  has `BTN_SOUTH` or `BTN_JOYSTICK` plus `ABS_X`, which filters out the motion and touchpad
+  sub-devices.
+- **Mapping is positional,** which is what XInput games assume. xpad reports the left face
+  button as 0x133, while Sony and Nintendo drivers follow the kernel gamepad spec, where
+  0x133 is `BTN_NORTH` (top), so the vendor id selects the layout.
+- **Axes:** sticks are rescaled from their ABS ranges with Y inverted. Triggers come from
+  `ABS_Z`/`ABS_RZ` (or `ABS_HAT2*`); otherwise `BTN_TL2`/`TR2` give digital 0/255. The
+  d-pad comes from `HAT0` or `BTN_DPAD_*`. `SYN_DROPPED` triggers a resync with
+  `EVIOCGKEY`/`EVIOCGABS`.
+- **Rumble** uses `FF_RUMBLE` (left motor = strong). It is re-armed while active, because
+  XInput vibration lasts until changed.
+- **User indices** are assigned on connect and kept until that pad disconnects.
+- **API coverage:** `XInputGetKeystroke` events, `XInputEnable`, and the ordinal-only
+  `XInputGetStateEx` (#100, includes the Guide button) and `XInputGetCapabilitiesEx`
+  (#108, vendor/product ids). Builtin modules resolve ordinal imports through `"#N"`
+  export names.
+- Nodes are never grabbed, so Steam and the desktop keep working.
+- **Roadmap:** Windows.Gaming.Input, DirectInput 8 and raw HID (`hid.dll`) for non-XInput
+  games, `winmm` joystick APIs, and battery levels from `/sys/class/power_supply`.
+
+## 14. KDE-specific code
 
 The rule is standard protocols first. KDE (KWin) protocols are used only where nothing
 standard can do the job, and only when the compositor advertises them:
@@ -225,14 +315,14 @@ standard can do the job, and only when the compositor advertises them:
 | Wayland has no "primary output"; Windows apps need one (SM_CXSCREEN, fullscreen target, monitor at 0,0) | `kde_output_order_v1` (KWin publishes the user's output order, primary first) | **implemented**, optional; elsewhere the first output is primary |
 | Absolute window positioning for multi-window launchers | none available to normal clients (`org_kde_plasma_window_management` is privileged) | not used; positions are virtual |
 | Real display-mode switching / EDID mode lists | `kde_output_device_v2` / `kde_output_management_v2` | deliberately not used; modes are emulated (§6), which is better for Alt-Tab and multi-monitor |
-| HDR on older KWin before `wp_color_management_v1` | `frog_color_management_v1` | handled by Mesa's WSI, not Halcyon |
+| HDR on older KWin before `wp_color_management_v1` | `frog_color_management_v1` | handled by Mesa's WSI, not Titania |
 | Server-side decorations on old KWin | `org_kde_kwin_server_decoration` | not needed; KWin supports `xdg-decoration` |
 
-## 11. Performance design
+## 15. Performance design
 
 Measured on a 2-vCPU VM (see `tests/bench.c`; VM noise is ±20%):
 
-| Operation | Halcyon |
+| Operation | Titania |
 |---|---|
 | `EnterCriticalSection`+`Leave` (uncontended) | ~15–18 ns |
 | `AcquireSRWLockExclusive`+`Release` | ~19 ns |
@@ -244,7 +334,7 @@ Measured on a 2-vCPU VM (see `tests/bench.c`; VM noise is ±20%):
 
 Design choices that matter more than microbenchmarks:
 - **Zero-copy presentation** through Mesa WSI on a subsurface. The compositor scales on the
-  GPU for mode emulation; Halcyon never blits.
+  GPU for mode emulation; Titania never blits.
 - **No server round trips** for window state, messages, handles or sync objects.
 - **Fast-path hygiene** for the MS ABI (§2) and in-place futex primitives.
 - **Coalesced mouse moves** and per-thread wake words (no polling loops).
@@ -254,9 +344,9 @@ io_uring-backed overlapped I/O and IOCP (asset streaming), TSC-based
 `QueryPerformanceCounter` (~8 ns), per-device Vulkan dispatch (§8), and a game-tuned heap
 behind `HeapAlloc`.
 
-## 12. Upstream finding: DXVK submission-timeout race
+## 16. Upstream finding: DXVK submission-timeout race
 
-While bringing up DXVK 3.2, Halcyon's fast thread start exposed a data race in DXVK:
+While bringing up DXVK 3.2, Titania's fast thread start exposed a data race in DXVK:
 `DxvkSubmissionQueue` starts `m_finishThread` in its member-initializer list, but
 `m_submissionTimeout` is declared *after* the thread members, so its default
 (5 s) is assigned later. The finish thread caches the timeout at the top of its loop, can
@@ -265,24 +355,32 @@ still executing. The driver then crashes reading freed memory. Wine's slower thr
 creation usually hides it. Fix: declare the field before the threads
 (`docs/dxvk-submission-timeout-race.patch`); it is worth reporting upstream.
 
-## 13. Status and roadmap
+## 17. Status and roadmap
 
-**Working and tested** (`make check`): PE loading, CRT, threads and all sync primitives,
-files and case-insensitive paths, C++ exceptions, SEH including hardware faults, Win32
-windows and message loops, Wayland toplevels, Vulkan presentation via
-`VK_KHR_win32_surface`, display-mode emulation, and **Direct3D 11 through DXVK**.
+**Working and tested** (`make check`, 17 tests):
+- PE loading and CRT.
+- Threads and all sync primitives.
+- Files and case-insensitive paths.
+- C++ exceptions, and SEH including hardware faults.
+- Persistent registry.
+- Winsock TCP/UDP/IPv6/DNS.
+- WASAPI audio into PipeWire/PulseAudio, verified by recording the sink.
+- XInput with hotplug and rumble.
+- Win32 windows and message loops, Wayland toplevels.
+- Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation, and
+  **Direct3D 11 through DXVK**.
 
 **Not yet implemented** (priority order for running real games):
-1. Persistent registry (reads currently return "not found").
-2. Audio: MMDevAPI/WASAPI and XAudio2 on PipeWire (`CoCreateInstance` returns
-   `REGDB_E_CLASSNOTREG` today).
-3. Gamepads: XInput / Windows.Gaming.Input over SDL3 (hidraw/evdev, Steam Input).
-4. Builtin `vcruntime140`/`msvcp140`/`ucrtbase` (native redist DLLs work meanwhile).
-5. Winsock (address-family and option translation, overlapped I/O).
-6. VKD3D-Proton validation (D3D12 path is the same bridge but untested here).
-7. `CreateProcess`, named objects across processes, shared memory between processes.
-8. 32-bit applications (WoW64-style thunking in the loader and the Vulkan bridge).
-9. OpenGL/WGL on EGL-Wayland, Media Foundation, IME (`text-input-v3`), clipboard
+1. Builtin `vcruntime140`/`msvcp140`/`ucrtbase` (native redist DLLs work meanwhile).
+2. VKD3D-Proton validation (the D3D12 path uses the same bridge but is untested here).
+3. Overlapped I/O and IOCP for files and sockets (io_uring), `AcceptEx`/`ConnectEx`,
+   `WSAEventSelect`.
+4. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
+   on the WASAPI layer; audio capture.
+5. Windows.Gaming.Input, DirectInput 8, raw HID; `winmm` joysticks.
+6. `CreateProcess`, named objects across processes, shared memory between processes.
+7. 32-bit applications (WoW64-style thunking in the loader and the Vulkan bridge).
+8. OpenGL/WGL on EGL-Wayland, Media Foundation, IME (`text-input-v3`), clipboard
    (`wl_data_device`), custom cursor images, GDI rendering into window surfaces.
-10. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for
-    decorations on GNOME.
+9. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for
+   decorations on GNOME.

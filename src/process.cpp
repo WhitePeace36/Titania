@@ -1,0 +1,741 @@
+/*
+ * Process & thread runtime: TEB/PEB on the GS segment, thread creation, environment,
+ * command line, UTF-16 conversion, Windows<->Unix path mapping, entry point.
+ */
+#include "titania.h"
+#include <asm/prctl.h>
+#include <sys/syscall.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysinfo.h>
+#include <linux/futex.h>
+#include <unistd.h>
+#include <stdarg.h>
+#include <setjmp.h>
+#include <dirent.h>
+#include <strings.h>
+#include <errno.h>
+#include <time.h>
+#include <pwd.h>
+#include <sched.h>
+#include <limits.h>
+#include <ctype.h>
+#include <signal.h>
+
+uint8_t *tt_peb;
+int tt_debug;
+char *tt_prefix;
+char *tt_cmdline_a;
+WCHAR *tt_cmdline_w;
+int tt_argc;
+char **tt_argv;                 /* Windows-style argv (argv[0] = C:\... or Z:\... path) */
+tt_thread *tt_threads;
+pthread_mutex_t tt_threads_lock = PTHREAD_MUTEX_INITIALIZER;
+extern char *tt_dll_path;
+
+void tt_log(const char *fmt, ...)
+{
+    char buf[2048];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n >= (int)sizeof buf) n = sizeof buf - 1;
+    char out[2100];
+    int m = snprintf(out, sizeof out, "[titania:%d] %s", (int)syscall(SYS_gettid), buf);
+    if (write(2, out, m) < 0) {}
+}
+
+int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
+{
+    return (int)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);
+}
+int tt_futex_wake(uint32_t *addr, int n) { return (int)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
+
+uint64_t tt_monotonic_100ns(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100;
+}
+
+/* ------------------------------------------------------------------ unicode */
+
+size_t tt_wcslen(const WCHAR *w) { size_t n = 0; if (w) while (w[n]) n++; return n; }
+
+int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
+{
+    const unsigned char *p = (const unsigned char *)s, *e = p + (slen < 0 ? strlen(s) + 1 : (size_t)slen);
+    int n = 0;
+    while (p < e) {
+        uint32_t c = *p++;
+        if (c >= 0xC0 && c < 0xE0 && p < e) c = ((c & 0x1F) << 6) | (*p++ & 0x3F);
+        else if (c >= 0xE0 && c < 0xF0 && p + 1 < e) { c = ((c & 0x0F) << 12) | ((p[0] & 0x3F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if (c >= 0xF0 && p + 2 < e) { c = ((c & 0x07) << 18) | ((p[0] & 0x3F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3; }
+        else if (c >= 0x80) c = 0xFFFD;
+        if (c >= 0x10000) {
+            if (out) { if (n + 2 > outlen) return -1; out[n] = 0xD800 + ((c - 0x10000) >> 10); out[n + 1] = 0xDC00 + ((c - 0x10000) & 0x3FF); }
+            n += 2;
+        } else {
+            if (out) { if (n + 1 > outlen) return -1; out[n] = (WCHAR)c; }
+            n++;
+        }
+    }
+    return n;
+}
+
+int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
+{
+    size_t len = wlen < 0 ? tt_wcslen(w) + 1 : (size_t)wlen;
+    int n = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint32_t c = w[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < len && w[i + 1] >= 0xDC00 && w[i + 1] < 0xE000) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (w[i + 1] - 0xDC00); i++;
+        }
+        char b[4]; int k;
+        if (c < 0x80) { b[0] = (char)c; k = 1; }
+        else if (c < 0x800) { b[0] = 0xC0 | (c >> 6); b[1] = 0x80 | (c & 0x3F); k = 2; }
+        else if (c < 0x10000) { b[0] = 0xE0 | (c >> 12); b[1] = 0x80 | ((c >> 6) & 0x3F); b[2] = 0x80 | (c & 0x3F); k = 3; }
+        else { b[0] = 0xF0 | (c >> 18); b[1] = 0x80 | ((c >> 12) & 0x3F); b[2] = 0x80 | ((c >> 6) & 0x3F); b[3] = 0x80 | (c & 0x3F); k = 4; }
+        if (out) { if (n + k > outlen) return -1; memcpy(out + n, b, k); }
+        n += k;
+    }
+    return n;
+}
+
+char *tt_w2u(const WCHAR *w, int len)
+{
+    if (!w) return NULL;
+    int wl = len < 0 ? (int)tt_wcslen(w) : len;
+    int n = tt_utf16_to_utf8(w, wl, NULL, 0);
+    char *s = ((char*)malloc(n + 1));
+    tt_utf16_to_utf8(w, wl, s, n);
+    s[n] = 0;
+    return s;
+}
+
+WCHAR *tt_u2w(const char *s, int len)
+{
+    if (!s) return NULL;
+    int sl = len < 0 ? (int)strlen(s) : len;
+    int n = tt_utf8_to_utf16(s, sl, NULL, 0);
+    WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
+    tt_utf8_to_utf16(s, sl, w, n);
+    w[n] = 0;
+    return w;
+}
+
+/* ------------------------------------------------------------------ paths */
+
+DWORD tt_errno_to_win(int e)
+{
+    switch (e) {
+    case 0: return 0;
+    case ENOENT: return ERROR_FILE_NOT_FOUND;
+    case ENOTDIR: return ERROR_PATH_NOT_FOUND;
+    case EACCES: case EPERM: case EROFS: return ERROR_ACCESS_DENIED;
+    case EEXIST: return ERROR_ALREADY_EXISTS;
+    case EBADF: return ERROR_INVALID_HANDLE;
+    case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY;
+    case ENOTEMPTY: return ERROR_DIR_NOT_EMPTY;
+    case ENOSPC: return 112;  /* ERROR_DISK_FULL */
+    case EISDIR: return ERROR_ACCESS_DENIED;
+    case EINVAL: return ERROR_INVALID_PARAMETER;
+    case EBUSY: return 32;    /* ERROR_SHARING_VIOLATION */
+    default: return 31;       /* ERROR_GEN_FAILURE */
+    }
+}
+
+/* Resolve a unix path case-insensitively, component by component. Only does directory
+ * scans when the exact-case lookup fails (fast path = one lstat). Casefolded file systems
+ * (ext4/f2fs +F) make the slow path unnecessary. */
+static char *resolve_ci(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) == 0) return strdup(path);
+    char *out = ((char*)malloc(strlen(path) + 2));
+    size_t ol = 0;
+    const char *p = path;
+    if (*p == '/') { out[ol++] = '/'; p++; }
+    out[ol] = 0;
+    while (*p) {
+        const char *e = strchr(p, '/');
+        size_t cl = e ? (size_t)(e - p) : strlen(p);
+        char comp[NAME_MAX + 1];
+        if (cl > NAME_MAX) cl = NAME_MAX;
+        memcpy(comp, p, cl); comp[cl] = 0;
+        char *cand = ((char*)malloc(ol + cl + 2));
+        memcpy(cand, out, ol); memcpy(cand + ol, comp, cl + 1);
+        if (lstat(cand, &st) != 0) {
+            DIR *d = opendir(ol ? out : ".");
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); break; }
+                closedir(d);
+            }
+        }
+        free(cand);
+        memcpy(out + ol, comp, strlen(comp) + 1); ol += strlen(comp);
+        p += cl;
+        if (*p == '/') { out[ol++] = '/'; out[ol] = 0; while (*p == '/') p++; }
+    }
+    return out;
+}
+
+char *tt_win_to_unix(const char *win)
+{
+    if (!win) return NULL;
+    char *tmp = strdup(win);
+    for (char *c = tmp; *c; c++) if (*c == '\\') *c = '/';
+    char *s = tmp;
+    if (!strncmp(s, "//?/", 4) || !strncmp(s, "//./", 4)) s += 4;
+    char *res;
+    if (s[0] && s[1] == ':') {
+        char drive = (char)tolower((unsigned char)s[0]);
+        const char *rest = s + 2;
+        while (*rest == '/') rest++;
+        if (drive == 'z') { res = ((char*)malloc(strlen(rest) + 2)); sprintf(res, "/%s", rest); }
+        else {
+            char link[64]; snprintf(link, sizeof link, "dosdevices/%c:", drive);
+            char base[4096];
+            if (drive == 'c') snprintf(base, sizeof base, "%s/drive_c", tt_prefix);
+            else snprintf(base, sizeof base, "%s/%s", tt_prefix, link);
+            res = ((char*)malloc(strlen(base) + strlen(rest) + 2));
+            sprintf(res, "%s/%s", base, rest);
+        }
+    } else if (s[0] == '/' && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
+               s[1] != 0 && strncmp(s, "/tmp", 4) && strncmp(s, "/home", 5) && strncmp(s, "/usr", 4)) {
+        /* "\foo" = root of the current drive (C:) */
+        res = ((char*)malloc(strlen(tt_prefix) + strlen(s) + 16));
+        sprintf(res, "%s/drive_c%s", tt_prefix, s);
+    } else res = strdup(s);
+    free(tmp);
+    size_t l = strlen(res);
+    while (l > 1 && res[l - 1] == '/') res[--l] = 0;
+    char *r = resolve_ci(res);
+    free(res);
+    return r;
+}
+
+char *tt_unix_to_win(const char *up)
+{
+    char abs[PATH_MAX];
+    if (up[0] != '/') { if (!getcwd(abs, sizeof abs)) abs[0] = 0; strncat(abs, "/", sizeof abs - strlen(abs) - 1); strncat(abs, up, sizeof abs - strlen(abs) - 1); }
+    else snprintf(abs, sizeof abs, "%s", up);
+    char dc[PATH_MAX]; snprintf(dc, sizeof dc, "%s/drive_c", tt_prefix);
+    size_t dl = strlen(dc);
+    char *out = ((char*)malloc(strlen(abs) + 4));
+    if (!strncmp(abs, dc, dl) && (abs[dl] == '/' || abs[dl] == 0)) sprintf(out, "C:%s", abs[dl] ? abs + dl : "/");
+    else sprintf(out, "Z:%s", abs);
+    for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+    return out;
+}
+
+static void mkdirs(const char *path)
+{
+    char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+    mkdir(tmp, 0755);
+}
+
+static const char *user_name(void)
+{
+    const char *u = getenv("USER");
+    if (!u) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : "user"; }
+    return u;
+}
+
+static void prefix_init(void)
+{
+    const char *p = getenv("TITANIA_PREFIX");
+    char buf[PATH_MAX];
+    if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+    mkdirs(p);
+    tt_prefix = realpath(p, NULL);
+    const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/temp", "drive_c/ProgramData",
+                           "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
+    for (int i = 0; dirs[i]; i++) { snprintf(buf, sizeof buf, "%s/%s", tt_prefix, dirs[i]); mkdirs(buf); }
+    const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
+    for (int i = 0; ud[i]; i++) { snprintf(buf, sizeof buf, "%s/drive_c/users/%s/%s", tt_prefix, user_name(), ud[i]); mkdirs(buf); }
+}
+
+/* ------------------------------------------------------------------ environment */
+
+pthread_mutex_t tt_env_lock = PTHREAD_MUTEX_INITIALIZER;
+char **tt_env;      /* UTF-8 "NAME=value" */
+int tt_env_n;
+
+static int env_find(const char *name, size_t nl)
+{
+    for (int i = 0; i < tt_env_n; i++)
+        if (!strncasecmp(tt_env[i], name, nl) && tt_env[i][nl] == '=') return i;
+    return -1;
+}
+
+void tt_env_set(const char *name, const char *value)
+{
+    pthread_mutex_lock(&tt_env_lock);
+    size_t nl = strlen(name);
+    int i = env_find(name, nl);
+    if (!value) {
+        if (i >= 0) { free(tt_env[i]); tt_env[i] = tt_env[--tt_env_n]; }
+    } else {
+        char *e = ((char*)malloc(nl + strlen(value) + 2));
+        sprintf(e, "%s=%s", name, value);
+        if (i >= 0) { free(tt_env[i]); tt_env[i] = e; }
+        else { tt_env = ((char**)realloc(tt_env, sizeof(char *) * (tt_env_n + 2))); tt_env[tt_env_n++] = e; tt_env[tt_env_n] = NULL; }
+    }
+    pthread_mutex_unlock(&tt_env_lock);
+}
+
+/* returns malloc'd copy or NULL */
+char *tt_env_get(const char *name)
+{
+    pthread_mutex_lock(&tt_env_lock);
+    int i = env_find(name, strlen(name));
+    char *r = i >= 0 ? strdup(tt_env[i] + strlen(name) + 1) : NULL;
+    pthread_mutex_unlock(&tt_env_lock);
+    return r;
+}
+
+static void append_arg(char **cl, size_t *len, const char *a)
+{
+    bool quote = !*a || strpbrk(a, " \t\"");
+    size_t need = *len + strlen(a) * 2 + 4;
+    *cl = ((char*)realloc(*cl, need));
+    char *o = *cl + *len;
+    if (*len) *o++ = ' ';
+    if (quote) *o++ = '"';
+    for (const char *p = a; *p; p++) { if (*p == '"') *o++ = '\\'; *o++ = *p; }
+    if (quote) *o++ = '"';
+    *o = 0;
+    *len = o - *cl;
+}
+
+void tt_init_environment(int argc, char **argv, const char *exe_unix)
+{
+    prefix_init();
+    tt_dll_path = getenv("TITANIA_DLL_PATH");
+    extern char **environ;
+    for (char **e = environ; *e; e++) {
+        if (!strncmp(*e, "PATH=", 5) || !strncmp(*e, "TEMP=", 5) || !strncmp(*e, "TMP=", 4)) continue;
+        char *eq = strchr(*e, '=');
+        if (!eq) continue;
+        char name[256]; snprintf(name, sizeof name, "%.*s", (int)(eq - *e), *e);
+        tt_env_set(name, eq + 1);
+    }
+    char buf[PATH_MAX];
+    const char *u = user_name();
+    tt_env_set("SystemRoot", "C:\\windows"); tt_env_set("windir", "C:\\windows"); tt_env_set("SystemDrive", "C:");
+    tt_env_set("PATH", "C:\\windows\\system32;C:\\windows");
+    tt_env_set("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    tt_env_set("OS", "Windows_NT");
+    tt_env_set("PROCESSOR_ARCHITECTURE", "AMD64");
+    snprintf(buf, sizeof buf, "%d", get_nprocs()); tt_env_set("NUMBER_OF_PROCESSORS", buf);
+    tt_env_set("ProgramFiles", "C:\\Program Files"); tt_env_set("ProgramFiles(x86)", "C:\\Program Files (x86)");
+    tt_env_set("ProgramData", "C:\\ProgramData"); tt_env_set("ALLUSERSPROFILE", "C:\\ProgramData");
+    tt_env_set("USERNAME", u); tt_env_set("COMPUTERNAME", "TITANIA");
+    snprintf(buf, sizeof buf, "C:\\users\\%s", u); tt_env_set("USERPROFILE", buf);
+    snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Roaming", u); tt_env_set("APPDATA", buf);
+    snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Local", u); tt_env_set("LOCALAPPDATA", buf);
+    snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Local\\Temp", u); tt_env_set("TEMP", buf); tt_env_set("TMP", buf);
+
+    tt_argc = argc;
+    tt_argv = ((char**)calloc(argc + 1, sizeof(char *)));
+    tt_argv[0] = tt_unix_to_win(exe_unix);
+    for (int i = 1; i < argc; i++) tt_argv[i] = strdup(argv[i]);
+    size_t len = 0;
+    for (int i = 0; i < argc; i++) append_arg(&tt_cmdline_a, &len, tt_argv[i]);
+    if (!tt_cmdline_a) tt_cmdline_a = strdup("");
+    tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
+}
+
+/* ------------------------------------------------------------------ TEB / PEB */
+
+static void set_gs(void *teb)
+{
+    if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb) != 0) { perror("arch_prctl(ARCH_SET_GS)"); abort(); }
+}
+
+static void peb_init(void)
+{
+    tt_peb = ((uint8_t*)mmap(NULL, PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    *(ULONG *)(tt_peb + PEB_OSMajorVersion) = 10;
+    *(ULONG *)(tt_peb + PEB_OSMinorVersion) = 0;
+    *(USHORT *)(tt_peb + PEB_OSBuildNumber) = 19045;
+    *(ULONG *)(tt_peb + PEB_OSPlatformId) = 2;
+    *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)get_nprocs();
+    *(HANDLE *)(tt_peb + PEB_ProcessHeap) = (HANDLE)0x10000;   /* see heap code */
+    RTL_USER_PROCESS_PARAMETERS *pp = ((RTL_USER_PROCESS_PARAMETERS*)calloc(1, sizeof *pp + 64));
+    pp->MaximumLength = pp->Length = sizeof *pp;
+    *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) = pp;
+}
+
+static void process_params_fill(void)
+{
+    RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+    pp->CommandLine.Buffer = tt_cmdline_w;
+    pp->CommandLine.Length = (USHORT)(tt_wcslen(tt_cmdline_w) * 2);
+    pp->CommandLine.MaximumLength = pp->CommandLine.Length + 2;
+    WCHAR *ip = tt_u2w(tt_argv[0], -1);
+    pp->ImagePathName.Buffer = ip;
+    pp->ImagePathName.Length = (USHORT)(tt_wcslen(ip) * 2);
+    pp->ImagePathName.MaximumLength = pp->ImagePathName.Length + 2;
+    pp->StdInput = tt_std_handle(0); pp->StdOutput = tt_std_handle(1); pp->StdError = tt_std_handle(2);
+}
+
+void tt_thread_list_add(tt_thread *t)
+{
+    pthread_mutex_lock(&tt_threads_lock);
+    t->next = tt_threads; tt_threads = t;
+    pthread_mutex_unlock(&tt_threads_lock);
+}
+
+static void thread_list_remove(tt_thread *t)
+{
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
+    pthread_mutex_unlock(&tt_threads_lock);
+}
+
+static tt_thread *thread_alloc(void)
+{
+    tt_thread *t = ((tt_thread*)calloc(1, sizeof *t));
+    t->teb = ((uint8_t*)mmap(NULL, TEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    *(void **)(t->teb + TEB_Self) = t->teb;
+    *(void **)(t->teb + TEB_Peb) = tt_peb;
+    *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
+    *(void **)(t->teb + TEB_TlsExpansionSlots) = calloc(TLS_EXPANSION_SLOTS, sizeof(void *));
+    *(tt_thread **)(t->teb + 0x1FF8) = t;
+    t->exit_code = STILL_ACTIVE;
+    return t;
+}
+
+/* bind the calling host thread to t: GS, ids, stack bounds */
+static void thread_bind(tt_thread *t)
+{
+    set_gs(t->teb);
+    /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
+    stack_t ss = {}; ss.ss_sp = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); ss.ss_size = 1 << 16;
+    sigaltstack(&ss, NULL);
+    t->tid = (pid_t)syscall(SYS_gettid);
+    t->pthread = pthread_self();
+    *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)getpid();
+    *(ULONG_PTR *)(t->teb + TEB_ClientId + 8) = (ULONG_PTR)t->tid;
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        void *lo; size_t sz;
+        pthread_attr_getstack(&a, &lo, &sz);
+        pthread_attr_destroy(&a);
+        t->stack_limit = (uint8_t *)lo + 0x10000;   /* stay above the guard area */
+        t->stack_base = (uint8_t *)lo + sz;
+        *(void **)(t->teb + TEB_StackBase) = t->stack_base;
+        *(void **)(t->teb + TEB_StackLimit) = t->stack_limit;
+        *(void **)(t->teb + TEB_DeallocationStack) = lo;
+    }
+}
+
+tt_thread *tt_thread_setup(void *sb, void *sl)
+{
+    (void)sb; (void)sl;
+    tt_thread *t = thread_alloc();
+    thread_bind(t);
+    tt_thread_list_add(t);
+    tt_tls_alloc_for_thread(t);
+    return t;
+}
+
+/* Foreign host threads (driver/audio threads) that call into PE code get a TEB on demand. */
+tt_thread *tt_ensure_thread(void)
+{
+    unsigned long gs = 0;
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
+    if (gs) return tt_current();
+    tt_thread *t = tt_thread_setup(NULL, NULL);
+    extern tt_object *tt_thread_object_new(tt_thread *t);
+    t->handle_obj = tt_thread_object_new(t);
+    return t;
+}
+
+/* ------------------------------------------------------------------ CreateThread */
+
+typedef struct tt_fls_cb { void (WINAPI *cb)(void *); } tt_fls_cb;
+extern void tt_fls_thread_exit(tt_thread *t);
+
+static void *thread_trampoline(void *p)
+{
+    tt_thread *t = ((tt_thread*)p);
+    thread_bind(t);
+    while (__atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == 0) tt_futex_wait(&t->resume_futex, 0, NULL);
+    tt_tls_alloc_for_thread(t);
+    tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
+    sigjmp_buf jb;
+    t->exit_jmp = &jb;
+    DWORD code;
+    if (!sigsetjmp(jb, 0)) code = t->start(t->arg);
+    else code = t->exit_code;
+    t->exit_code = code;
+    tt_fls_thread_exit(t);
+    tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    thread_list_remove(t);
+    tt_thread_finished(t);
+    return NULL;
+}
+
+extern tt_object *tt_thread_object_new(tt_thread *t);
+
+static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid)
+{
+    (void)sa;
+    tt_thread *t = thread_alloc();
+    t->start = start; t->arg = arg;
+    t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
+    t->resume_futex = t->suspended ? 0 : 1;
+    tt_object *o = tt_thread_object_new(t);
+    t->handle_obj = o;
+    HANDLE h = tt_handle_alloc(o);          /* handle holds a reference */
+    tt_thread_list_add(t);
+    pthread_attr_t a; pthread_attr_init(&a);
+    /* Host code (Vulkan drivers, shader compilers) runs on these stacks too: be generous. */
+    size_t ss = stack > (8u << 20) ? stack : (8u << 20);
+    pthread_attr_setstacksize(&a, ss);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    int r = pthread_create(&t->pthread, &a, thread_trampoline, t);
+    pthread_attr_destroy(&a);
+    if (r) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); tt_handle_close(h); return NULL; }
+    if (tid) {  /* tid is only known once the thread runs; spin briefly */
+        while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) sched_yield();
+        *tid = (DWORD)t->tid;
+    }
+    return h;
+}
+
+static WINAPI DWORD tt_ResumeThread(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
+    tt_thread *t = o->u.thread.t;
+    DWORD prev = t->suspended ? 1 : 0;
+    if (t->suspended) { t->suspended = 0; __atomic_store_n(&t->resume_futex, 1, __ATOMIC_RELEASE); tt_futex_wake(&t->resume_futex, 1); }
+    return prev;
+}
+static WINAPI DWORD tt_SuspendThread(HANDLE h) { (void)h; TT_FIXME("SuspendThread not supported\n"); return 0; }
+
+static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code)
+{
+    tt_thread *t = tt_current();
+    t->exit_code = code;
+    if (t->exit_jmp) siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
+    tt_exit_process((int)code);   /* main thread */
+}
+
+static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) { *code = STILL_ACTIVE; return TRUE; }
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *code = o->u.thread.t->finished ? o->u.thread.t->exit_code : STILL_ACTIVE;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_GetThreadId(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return (DWORD)tt_current()->tid;
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    if (!o) return 0;
+    DWORD id = (DWORD)o->u.thread.t->tid;
+    return id;
+}
+static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + 8); }
+static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)getpid(); }
+static WINAPI HANDLE tt_GetCurrentThread(void) { return (HANDLE)(LONG_PTR)-2; }
+static WINAPI HANDLE tt_GetCurrentProcess(void) { return (HANDLE)(LONG_PTR)-1; }
+static WINAPI void *tt_NtCurrentTeb(void) { return tt_teb(); }
+static WINAPI DWORD tt_GetProcessId(HANDLE h) { return h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : 0; }
+static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p) { (void)h; (void)p; return TRUE; }
+static WINAPI int tt_GetThreadPriority(HANDLE h) { (void)h; return 0; }
+static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b) { (void)h; (void)b; return TRUE; }
+static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c) { (void)h; (void)c; return TRUE; }
+static WINAPI DWORD tt_GetPriorityClass(HANDLE h) { (void)h; return 0x20; }
+static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m) { (void)h; (void)m; return 1; }
+static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
+{
+    (void)h; int n = get_nprocs(); DWORD_PTR m = n >= 64 ? ~0ull : ((1ull << n) - 1);
+    if (pm) *pm = m; if (sm) *sm = m; return TRUE;
+}
+static WINAPI BOOL tt_SwitchToThread(void) { sched_yield(); return TRUE; }
+static WINAPI DWORD tt_GetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0 : (DWORD)c; }
+static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) { char *s = tt_w2u(d, -1); s[strlen(s) > 15 ? 15 : strlen(s)] = 0; pthread_setname_np(pthread_self(), s); free(s); }
+    return 0;
+}
+static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w) { (void)h; *w = FALSE; return TRUE; }
+
+void tt_exit_process(int code)
+{
+    tt_registry_save();
+    fflush(stdout); fflush(stderr);
+    extern void tt_crt_flush_all(void);
+    tt_crt_flush_all();
+    _exit(code);
+}
+static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); tt_exit_process((int)code); }
+static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) tt_exit_process((int)code);
+    TT_FIXME("TerminateProcess on other processes\n"); return FALSE;
+}
+static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code) { (void)h; (void)code; TT_FIXME("TerminateThread unsupported\n"); return FALSE; }
+
+/* ------------------------------------------------------------------ environment APIs */
+
+static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
+{
+    char *v = tt_env_get(name);
+    if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    DWORD n = (DWORD)strlen(v);
+    if (n + 1 > size) { free(v); return n + 1; }
+    memcpy(buf, v, n + 1); free(v);
+    return n;
+}
+static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
+{
+    char *n8 = tt_w2u(name, -1), *v = tt_env_get(n8); free(n8);
+    if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    WCHAR *w = tt_u2w(v, -1); free(v);
+    DWORD n = (DWORD)tt_wcslen(w);
+    if (n + 1 > size) { free(w); return n + 1; }
+    memcpy(buf, w, (n + 1) * 2); free(w);
+    return n;
+}
+static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v) { tt_env_set(n, v); return TRUE; }
+static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v) { char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b); return TRUE; }
+static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
+{
+    pthread_mutex_lock(&tt_env_lock);
+    size_t len = 1; for (int i = 0; i < tt_env_n; i++) len += strlen(tt_env[i]) + 1;
+    char *b = ((char*)malloc(len)), *p = b;
+    for (int i = 0; i < tt_env_n; i++) { size_t l = strlen(tt_env[i]) + 1; memcpy(p, tt_env[i], l); p += l; }
+    *p = 0;
+    pthread_mutex_unlock(&tt_env_lock);
+    return b;
+}
+static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
+{
+    char *a = tt_GetEnvironmentStringsA();
+    size_t len = 0; while (a[len] || a[len + 1]) len++;
+    len += 2;
+    int n = tt_utf8_to_utf16(a, (int)len, NULL, 0);
+    WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
+    tt_utf8_to_utf16(a, (int)len, w, n);
+    free(a);
+    return w;
+}
+static WINAPI BOOL tt_FreeEnvironmentStringsA(LPSTR p) { free(p); return TRUE; }
+static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p) { free(p); return TRUE; }
+static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD size)
+{
+    char out[32768]; size_t o = 0;
+    for (const char *p = src; *p && o < sizeof out - 1; ) {
+        const char *e;
+        if (*p == '%' && (e = strchr(p + 1, '%'))) {
+            char name[256]; snprintf(name, sizeof name, "%.*s", (int)(e - p - 1), p + 1);
+            char *v = tt_env_get(name);
+            if (v) { size_t l = strlen(v); if (o + l < sizeof out) { memcpy(out + o, v, l); o += l; } free(v); p = e + 1; continue; }
+        }
+        out[o++] = *p++;
+    }
+    out[o] = 0;
+    if (o + 1 <= size && dst) memcpy(dst, out, o + 1);
+    return (DWORD)o + 1;
+}
+static WINAPI DWORD tt_ExpandEnvironmentStringsW(LPCWSTR src, LPWSTR dst, DWORD size)
+{
+    char *s = tt_w2u(src, -1); char out[32768];
+    tt_ExpandEnvironmentStringsA(s, out, sizeof out); free(s);
+    WCHAR *w = tt_u2w(out, -1); DWORD n = (DWORD)tt_wcslen(w) + 1;
+    if (n <= size && dst) memcpy(dst, w, n * 2);
+    free(w);
+    return n;
+}
+static WINAPI LPSTR tt_GetCommandLineA(void) { return tt_cmdline_a; }
+static WINAPI LPWSTR tt_GetCommandLineW(void) { return tt_cmdline_w; }
+
+typedef struct { DWORD cb; LPSTR lpReserved, lpDesktop, lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; WORD wShowWindow, cbReserved2; BYTE *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError; } STARTUPINFOA;
+static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
+{
+    memset(si, 0, sizeof *si); si->cb = sizeof *si; si->wShowWindow = 1;
+    si->hStdInput = tt_std_handle(0); si->hStdOutput = tt_std_handle(1); si->hStdError = tt_std_handle(2);
+}
+static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { tt_GetStartupInfoA(si); }
+
+/* ------------------------------------------------------------------ entry point */
+
+static const char *exe_path;
+static int exit_status;
+
+static void *win_main_thread(void *p)
+{
+    (void)p;
+    tt_thread *t = tt_thread_setup(NULL, NULL);
+    t->handle_obj = tt_thread_object_new(t);
+    t->resume_futex = 1;
+    tt_seh_init();
+    process_params_fill();
+    tt_module *m = tt_load_exe(exe_path);
+    if (!m) { tt_log("failed to load %s\n", exe_path); exit_status = 1; return NULL; }
+    tt_process_attach_all();
+    TT_TRACE("calling entry point %p\n", m->entry);
+    int (WINAPI *entry)(void *) = ((int (__attribute__((ms_abi)) *)(void*))m->entry);
+    int code = entry(tt_peb);
+    tt_exit_process(code);
+}
+
+int main(int argc, char **argv)
+{
+    int ai = 1;
+    while (ai < argc && argv[ai][0] == '-') {
+        if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;
+        else if (!strcmp(argv[ai], "--version")) { printf("titania 0.1.0 (x86-64, Wayland-only)\n"); return 0; }
+        else if (!strcmp(argv[ai], "--")) { ai++; break; }
+        else break;
+        ai++;
+    }
+    if (getenv("TITANIA_DEBUG")) tt_debug = atoi(getenv("TITANIA_DEBUG"));
+    if (ai >= argc) {
+        fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
+                        "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_DEBUG, TITANIA_STRICT\n");
+        return 2;
+    }
+    exe_path = argv[ai];
+    if (access(exe_path, R_OK) != 0) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; }
+    peb_init();
+    tt_init_environment(argc - ai, argv + ai, exe_path);
+    pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 16u << 20);
+    pthread_t th;
+    pthread_create(&th, &a, win_main_thread, NULL);
+    pthread_join(th, NULL);
+    return exit_status;
+}
+
+TT_EXPORTS("kernel32", process,
+    TT_X(CreateThread), TT_X(ResumeThread), TT_X(SuspendThread), TT_X(ExitThread), TT_X(GetExitCodeThread),
+    TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId), TT_X(GetCurrentThread), TT_X(GetCurrentProcess),
+    TT_X(NtCurrentTeb), TT_X(GetProcessId), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
+    TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask),
+    TT_X(SwitchToThread), TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(IsWow64Process),
+    TT_X(ExitProcess), TT_X(TerminateProcess), TT_X(TerminateThread),
+    TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA), TT_X(SetEnvironmentVariableW),
+    TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW), TT_X(FreeEnvironmentStringsA), TT_X(FreeEnvironmentStringsW),
+    TT_X(ExpandEnvironmentStringsA), TT_X(ExpandEnvironmentStringsW),
+    TT_X(GetCommandLineA), TT_X(GetCommandLineW), TT_X(GetStartupInfoA), TT_X(GetStartupInfoW))
+
+/* ntdll bits DXVK & CRTs look up with GetProcAddress */
+static volatile int shutdown_in_progress;
+static WINAPI BOOLEAN tt_RtlDllShutdownInProgress(void) { return shutdown_in_progress != 0; }
+/* timer resolution in 100ns units; Linux hrtimers give us ~0.5ms effective sleeps already */
+static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur) { *min = 156250; *max = 5000; *cur = 5000; return 0; }
+static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *cur) { (void)set; *cur = want < 5000 ? 5000 : want; return 0; }
+TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))

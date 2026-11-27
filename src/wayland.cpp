@@ -14,7 +14,7 @@
  *  - only standard/staging protocols are required. Optional ones are used when present.
  *    Nothing here is compositor specific; see docs/ARCHITECTURE.md for the KDE notes.
  */
-#include "hc_user.h"
+#include "user.h"
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include <sys/mman.h>
@@ -37,8 +37,8 @@
 #include "xdg-activation-v1-client-protocol.h"
 #include "kde-output-order-v1-client-protocol.h"   /* optional, KWin only */
 
-struct hc_wl_window {
-    hc_window *win;
+struct tt_wl_window {
+    tt_window *win;
     struct wl_surface *surface;
     struct xdg_surface *xdg;
     struct xdg_toplevel *top;
@@ -90,22 +90,22 @@ static struct {
     struct xkb_keymap *keymap;
     struct xkb_state *xkb_state;
     uint32_t pointer_serial, last_serial;
-    struct hc_wl_window *pointer_focus, *keyboard_focus;
-    int cursor_idc;
+    struct tt_wl_window *pointer_focus, *keyboard_focus;
+    int cursor_idc = 32512;
     bool want_lock;
-    int repeat_rate, repeat_delay, repeat_fd;
+    int repeat_rate, repeat_delay, repeat_fd = -1;
     uint32_t repeat_key;
-    hc_monitor monitors[16];
+    tt_monitor monitors[16];
     struct zxdg_output_v1 *xdg_outputs[16];
     int nmonitors;
-    pthread_mutex_t lock;
+    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     pthread_t thread;
     bool ok;
-} wl = { .lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP, .repeat_fd = -1, .cursor_idc = 32512 };
+} wl;
 
-void hc_wl_lock(void) { pthread_mutex_lock(&wl.lock); }
-void hc_wl_unlock(void) { pthread_mutex_unlock(&wl.lock); }
-bool hc_wl_available(void);
+void tt_wl_lock(void) { pthread_mutex_lock(&wl.lock); }
+void tt_wl_unlock(void) { pthread_mutex_unlock(&wl.lock); }
+bool tt_wl_available(void);
 static void flush(void) { if (wl.display) wl_display_flush(wl.display); }
 
 /* ------------------------------------------------------------------ outputs */
@@ -123,17 +123,17 @@ static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, in
     wl.monitors[i].native_w = w; wl.monitors[i].native_h = h; wl.monitors[i].refresh_mhz = refresh;
     if (!wl.monitors[i].logical_w) { wl.monitors[i].logical_w = w; wl.monitors[i].logical_h = h; }
 }
-static void out_done(void *d, struct wl_output *o) { hc_user_on_monitors_changed(); }
+static void out_done(void *d, struct wl_output *o) { tt_user_on_monitors_changed(); }
 static void out_scale(void *d, struct wl_output *o, int32_t s) { int i = output_index(o); if (i >= 0 && wl.monitors[i].scale < 1.01) wl.monitors[i].scale = s; }
 static void apply_primary(void);
 static void out_name(void *d, struct wl_output *o, const char *n) { int i = output_index(o); if (i >= 0) { snprintf(wl.monitors[i].name, sizeof wl.monitors[i].name, "%s", n); apply_primary(); } }
 static void out_desc(void *d, struct wl_output *o, const char *n) {}
 static const struct wl_output_listener output_listener = { out_geometry, out_mode, out_done, out_scale, out_name, out_desc };
 
-static void xo_pos(void *d, struct zxdg_output_v1 *x, int32_t px, int32_t py) { hc_monitor *m = d; m->x = px; m->y = py; }
+static void xo_pos(void *d, struct zxdg_output_v1 *x, int32_t px, int32_t py) { tt_monitor *m = ((tt_monitor*)d); m->x = px; m->y = py; }
 static void xo_size(void *d, struct zxdg_output_v1 *x, int32_t w, int32_t h)
 {
-    hc_monitor *m = d; m->logical_w = w; m->logical_h = h;
+    tt_monitor *m = ((tt_monitor*)d); m->logical_w = w; m->logical_h = h;
     if (m->native_w && w) m->scale = (double)m->native_w / w;
 }
 static void xo_done(void *d, struct zxdg_output_v1 *x) {}
@@ -144,7 +144,7 @@ static const struct zxdg_output_v1_listener xdg_output_listener = { xo_pos, xo_s
 static void add_output(struct wl_output *o)
 {
     if (wl.nmonitors >= 16) return;
-    hc_monitor *m = &wl.monitors[wl.nmonitors];
+    tt_monitor *m = &wl.monitors[wl.nmonitors];
     memset(m, 0, sizeof *m);
     m->output = o; m->scale = 1.0;
     m->primary = wl.nmonitors == 0;   /* Wayland has no primary output: first one wins (KDE: see docs) */
@@ -158,11 +158,11 @@ static void add_output(struct wl_output *o)
     wl.nmonitors++;
 }
 
-int hc_wl_monitor_count(void) { hc_wl_available(); return wl.nmonitors ? wl.nmonitors : 1; }
-hc_monitor *hc_wl_monitor(int i)
+int tt_wl_monitor_count(void) { tt_wl_available(); return wl.nmonitors ? wl.nmonitors : 1; }
+tt_monitor *tt_wl_monitor(int i)
 {
-    static hc_monitor headless = { "HEADLESS-1", { '\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0 }, 0, 0, 1920, 1080, 1920, 1080, 60000, 1.0, 0, 0, true, NULL };
-    hc_wl_available();
+    static tt_monitor headless = { "HEADLESS-1", { '\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0 }, 0, 0, 1920, 1080, 1920, 1080, 60000, 1.0, 0, 0, true, NULL };
+    tt_wl_available();
     if (!wl.nmonitors) return &headless;
     if (i < 0 || i >= wl.nmonitors) i = 0;
     return &wl.monitors[i];
@@ -173,9 +173,9 @@ hc_monitor *hc_wl_monitor(int i)
 static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
 {
     int stride = w * 4, size = stride * h;
-    int fd = memfd_create("halcyon-bg", MFD_CLOEXEC);
+    int fd = memfd_create("titania-bg", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, size) < 0) { if (fd >= 0) close(fd); return NULL; }
-    uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint32_t *px = ((uint32_t*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
     for (int i = 0; i < w * h; i++) px[i] = argb;
     munmap(px, size);
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, size);
@@ -185,7 +185,7 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
     return b;
 }
 
-static void attach_background(struct hc_wl_window *ww)
+static void attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
     if (wl.viewporter) {
@@ -202,11 +202,11 @@ static void attach_background(struct hc_wl_window *ww)
 
 /* Vulkan subsurface: scale the app-sized swapchain to the on-screen size when they differ
  * (mode emulation / DPI-unaware scaling). */
-static void compute_placement(struct hc_wl_window *ww)
+static void compute_placement(struct tt_wl_window *ww)
 {
     ww->vk_x = ww->vk_y = 0; ww->vk_w = ww->surf_w; ww->vk_h = ww->surf_h;
     if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) return;
-    const char *mode = getenv("HALCYON_SCALING");
+    const char *mode = getenv("TITANIA_SCALING");
     if (mode && !strcmp(mode, "stretch")) return;
     /* aspect-preserving fit (the default GPU-scaling mode on Windows drivers) */
     double sx = (double)ww->surf_w / ww->app_w, sy = (double)ww->surf_h / ww->app_h, s = sx < sy ? sx : sy;
@@ -217,7 +217,7 @@ static void compute_placement(struct hc_wl_window *ww)
     ww->vk_x = (ww->surf_w - ww->vk_w) / 2; ww->vk_y = (ww->surf_h - ww->vk_h) / 2;
 }
 
-static void update_vk_viewport(struct hc_wl_window *ww)
+static void update_vk_viewport(struct tt_wl_window *ww)
 {
     compute_placement(ww);
     if (!ww->vk_viewport) return;
@@ -238,25 +238,24 @@ static const struct xdg_wm_base_listener wm_base_listener = { wm_ping };
 
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states)
 {
-    struct hc_wl_window *ww = d;
+    struct tt_wl_window *ww = ((tt_wl_window*)d);
     ww->pending_w = w; ww->pending_h = h;
     ww->pending_fs = ww->pending_max = ww->pending_act = false;
-    uint32_t *s;
-    wl_array_for_each(s, states) {
+    for (uint32_t *s = (uint32_t *)states->data; (const char *)s < (const char *)states->data + states->size; s++) {
         if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) ww->pending_fs = true;
         else if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED) ww->pending_max = true;
         else if (*s == XDG_TOPLEVEL_STATE_ACTIVATED) ww->pending_act = true;
     }
 }
-static void top_close(void *d, struct xdg_toplevel *t) { struct hc_wl_window *ww = d; hc_user_on_close(ww->win); }
+static void top_close(void *d, struct xdg_toplevel *t) { struct tt_wl_window *ww = ((tt_wl_window*)d); tt_user_on_close(ww->win); }
 static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) {}
 static void top_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) {}
 static const struct xdg_toplevel_listener toplevel_listener = { top_configure, top_close, top_bounds, top_caps };
 
 static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 {
-    struct hc_wl_window *ww = d;
-    hc_wl_lock();
+    struct tt_wl_window *ww = ((tt_wl_window*)d);
+    tt_wl_lock();
     xdg_surface_ack_configure(x, serial);
     ww->fullscreen = ww->pending_fs; ww->maximized = ww->pending_max; ww->activated = ww->pending_act;
     if (ww->pending_w > 0 && ww->pending_h > 0) { ww->surf_w = ww->pending_w; ww->surf_h = ww->pending_h; }
@@ -265,7 +264,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     bool compositor_sized = ww->pending_w > 0 && ww->pending_h > 0 && (ww->fullscreen || ww->maximized);
     int report_w = compositor_sized ? ww->surf_w : ww->app_w, report_h = compositor_sized ? ww->surf_h : ww->app_h;
     if (ww->fullscreen && ww->win) {
-        hc_monitor *m = hc_wl_monitor(ww->win->fs_monitor);
+        tt_monitor *m = tt_wl_monitor(ww->win->fs_monitor);
         if (m->emu_w) { report_w = m->emu_w; report_h = m->emu_h; }   /* mode emulation: app keeps its mode */
     }
     if (!compositor_sized && !ww->fullscreen && ww->pending_w > 0) {
@@ -278,20 +277,20 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     attach_background(ww);
     wl_surface_commit(ww->surface);
     ww->configured = true;
-    hc_window *w = ww->win;
+    tt_window *w = ww->win;
     bool fs = ww->fullscreen, mx = ww->maximized, act = ww->activated;
-    hc_wl_unlock();
-    if (w) hc_user_on_configure(w, report_w, report_h, fs, mx, act);
+    tt_wl_unlock();
+    if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act);
 }
 static const struct xdg_surface_listener xdg_surface_listener = { xdg_configure };
 
 static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint32_t mode) {}
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_configure };
 
-static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120) { struct hc_wl_window *ww = d; ww->scale = scale120 / 120.0; }
+static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120) { struct tt_wl_window *ww = ((tt_wl_window*)d); ww->scale = scale120 / 120.0; }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 
-static void create_surfaces(struct hc_wl_window *ww)
+static void create_surfaces(struct tt_wl_window *ww)
 {
     if (ww->surface || !wl.ok) return;
     ww->surface = wl_compositor_create_surface(wl.compositor);
@@ -302,23 +301,23 @@ static void create_surfaces(struct hc_wl_window *ww)
     xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
     ww->top = xdg_surface_get_toplevel(ww->xdg);
     xdg_toplevel_add_listener(ww->top, &toplevel_listener, ww);
-    xdg_toplevel_set_app_id(ww->top, "halcyon");
+    xdg_toplevel_set_app_id(ww->top, "titania");
     if (wl.deco_mgr) {
         ww->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(wl.deco_mgr, ww->top);
         zxdg_toplevel_decoration_v1_add_listener(ww->deco, &deco_listener, ww);
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
-    if (ww->win && ww->win->title) { char *t = hc_w2u(ww->win->title, -1); xdg_toplevel_set_title(ww->top, t); free(t); }
+    if (ww->win && ww->win->title) { char *t = tt_w2u(ww->win->title, -1); xdg_toplevel_set_title(ww->top, t); free(t); }
     if (!ww->resizable) { xdg_toplevel_set_min_size(ww->top, ww->app_w, ww->app_h); xdg_toplevel_set_max_size(ww->top, ww->app_w, ww->app_h); }
     if (ww->fullscreen) {
-        hc_monitor *m = hc_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
-        xdg_toplevel_set_fullscreen(ww->top, m->output);
+        tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
+        xdg_toplevel_set_fullscreen(ww->top, ((wl_output*)m->output));
     }
 }
 
-struct hc_wl_window *hc_wl_create_toplevel(hc_window *w)
+struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
 {
-    struct hc_wl_window *ww = calloc(1, sizeof *ww);
+    struct tt_wl_window *ww = ((tt_wl_window*)calloc(1, sizeof *ww));
     ww->win = w;
     ww->scale = 1.0;
     ww->app_w = ww->surf_w = w->client.right - w->client.left;
@@ -330,10 +329,10 @@ struct hc_wl_window *hc_wl_create_toplevel(hc_window *w)
     return ww;
 }
 
-void hc_wl_show(struct hc_wl_window *ww, bool show)
+void tt_wl_show(struct tt_wl_window *ww, bool show)
 {
     if (!ww || !wl.ok) return;
-    hc_wl_lock();
+    tt_wl_lock();
     if (show && !ww->shown) {
         create_surfaces(ww);
         ww->shown = true;
@@ -353,14 +352,14 @@ void hc_wl_show(struct hc_wl_window *ww, bool show)
             xdg_toplevel_add_listener(ww->top, &toplevel_listener, ww);
         }
     }
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
 }
 
-void hc_wl_destroy(struct hc_wl_window *ww)
+void tt_wl_destroy(struct tt_wl_window *ww)
 {
     if (!ww) return;
-    hc_wl_lock();
+    tt_wl_lock();
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     ww->win = NULL;
@@ -376,22 +375,22 @@ void hc_wl_destroy(struct hc_wl_window *ww)
     if (ww->viewport) wp_viewport_destroy(ww->viewport);
     if (ww->surface) wl_surface_destroy(ww->surface);
     if (ww->bg) wl_buffer_destroy(ww->bg);
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
     /* listeners may still reference ww for in-flight events; leak the small struct */
 }
 
-void hc_wl_set_title(struct hc_wl_window *ww, const char *title)
+void tt_wl_set_title(struct tt_wl_window *ww, const char *title)
 {
     if (!ww || !ww->top) return;
     xdg_toplevel_set_title(ww->top, title);
     flush();
 }
 
-void hc_wl_set_app_size(struct hc_wl_window *ww, int w, int h, bool resizable)
+void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
 {
     if (!ww) return;
-    hc_wl_lock();
+    tt_wl_lock();
     if (w <= 0) w = 1;
     if (h <= 0) h = 1;
     ww->app_w = w; ww->app_h = h;
@@ -403,43 +402,43 @@ void hc_wl_set_app_size(struct hc_wl_window *ww, int w, int h, bool resizable)
         attach_background(ww);
         wl_surface_commit(ww->surface);
     }
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
 }
 
-void hc_wl_get_client_size(struct hc_wl_window *ww, int *w, int *h) { *w = ww->app_w; *h = ww->app_h; }
+void tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h) { *w = ww->app_w; *h = ww->app_h; }
 
-void hc_wl_set_fullscreen(struct hc_wl_window *ww, bool fs, int monitor)
+void tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
 {
     if (!ww) return;
-    hc_wl_lock();
+    tt_wl_lock();
     ww->fullscreen = fs;
     if (ww->top) {
-        if (fs) xdg_toplevel_set_fullscreen(ww->top, hc_wl_monitor(monitor)->output);
+        if (fs) xdg_toplevel_set_fullscreen(ww->top, (struct wl_output *)tt_wl_monitor(monitor)->output);
         else xdg_toplevel_unset_fullscreen(ww->top);
     }
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
 }
-void hc_wl_set_maximized(struct hc_wl_window *ww, bool m)
+void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
 {
     if (!ww || !ww->top) return;
     if (m) xdg_toplevel_set_maximized(ww->top); else xdg_toplevel_unset_maximized(ww->top);
     flush();
 }
-void hc_wl_set_minimized(struct hc_wl_window *ww) { if (ww && ww->top) { xdg_toplevel_set_minimized(ww->top); flush(); } }
-void hc_wl_set_decorated(struct hc_wl_window *ww, bool deco)
+void tt_wl_set_minimized(struct tt_wl_window *ww) { if (ww && ww->top) { xdg_toplevel_set_minimized(ww->top); flush(); } }
+void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
 {
     if (!ww) return;
     ww->decorated = deco;
     if (ww->deco) { zxdg_toplevel_decoration_v1_set_mode(ww->deco, deco ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE); flush(); }
 }
-void hc_wl_activate(struct hc_wl_window *ww) { (void)ww; /* needs an activation token from a user action; see docs */ }
+void tt_wl_activate(struct tt_wl_window *ww) { (void)ww; /* needs an activation token from a user action; see docs */ }
 
-void *hc_wl_vulkan_surface(struct hc_wl_window *ww, void **display)
+void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display)
 {
     if (!ww || !wl.ok) return NULL;
-    hc_wl_lock();
+    tt_wl_lock();
     create_surfaces(ww);
     if (!ww->vk_surface) {
         ww->vk_surface = wl_compositor_create_surface(wl.compositor);
@@ -450,7 +449,7 @@ void *hc_wl_vulkan_surface(struct hc_wl_window *ww, void **display)
         if (wl.viewporter) ww->vk_viewport = wp_viewporter_get_viewport(wl.viewporter, ww->vk_surface);
         /* allow tearing when the app presents with IMMEDIATE (VRR/low latency); Mesa sets the
          * hint itself on newer versions, this makes it work everywhere tearing-control exists */
-        if (wl.tearing_mgr && getenv("HALCYON_ALLOW_TEARING")) {
+        if (wl.tearing_mgr && getenv("TITANIA_ALLOW_TEARING")) {
             ww->tearing = wp_tearing_control_manager_v1_get_tearing_control(wl.tearing_mgr, ww->vk_surface);
             wp_tearing_control_v1_set_presentation_hint(ww->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
         }
@@ -459,12 +458,12 @@ void *hc_wl_vulkan_surface(struct hc_wl_window *ww, void **display)
     }
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
     return s;
 }
 
-bool hc_wl_has_tearing_control(void) { return wl.tearing_mgr != NULL; }
+bool tt_wl_has_tearing_control(void) { return wl.tearing_mgr != NULL; }
 
 /* ------------------------------------------------------------------ pointer */
 
@@ -497,11 +496,11 @@ static void apply_cursor(void)
     /* without cursor-shape-v1 the compositor keeps its last cursor; custom cursor images: roadmap */
 }
 
-void hc_wl_set_cursor_shape(int idc)
+void tt_wl_set_cursor_shape(int idc)
 {
-    hc_wl_lock();
+    tt_wl_lock();
     if (wl.cursor_idc != idc) { wl.cursor_idc = idc; apply_cursor(); }
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
 }
 
@@ -511,7 +510,7 @@ static const struct zwp_locked_pointer_v1_listener locked_listener = { locked_lo
 
 static void update_lock(void)
 {
-    struct hc_wl_window *f = wl.pointer_focus ? wl.pointer_focus : wl.keyboard_focus;
+    struct tt_wl_window *f = wl.pointer_focus ? wl.pointer_focus : wl.keyboard_focus;
     bool want = wl.want_lock && f && f->surface && wl.constraints;
     if (want && !wl.locked) {
         wl.locked = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, f->vk_surface ? f->vk_surface : f->surface, wl.pointer, NULL,
@@ -522,27 +521,27 @@ static void update_lock(void)
         wl.locked = NULL;
     }
 }
-void hc_wl_pointer_lock(bool lock)
+void tt_wl_pointer_lock(bool lock)
 {
-    hc_wl_lock();
+    tt_wl_lock();
     if (wl.want_lock != lock) { wl.want_lock = lock; update_lock(); }
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
 }
-void hc_wl_pointer_confine(hc_window *w, bool on)
+void tt_wl_pointer_confine(tt_window *w, bool on)
 {
-    hc_wl_lock();
+    tt_wl_lock();
     if (on && !wl.confined && w && w->wl && w->wl->surface && wl.constraints && wl.pointer) {
         wl.confined = zwp_pointer_constraints_v1_confine_pointer(wl.constraints, w->wl->surface, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
     } else if (!on && wl.confined) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; }
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
 }
 
-static struct hc_wl_window *surface_window(struct wl_surface *s) { return s ? wl_surface_get_user_data(s) : NULL; }
+static struct tt_wl_window *surface_window(struct wl_surface *s) { return s ? (struct tt_wl_window *)wl_surface_get_user_data(s) : NULL; }
 static struct wl_surface *pointer_surface;
 /* surface-local pointer position -> application client coordinates */
-static void map_pointer(struct hc_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay)
+static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay)
 {
     double x = wl_fixed_to_double(fx), y = wl_fixed_to_double(fy);
     if (pointer_surface != ww->vk_surface) { x -= ww->vk_x; y -= ww->vk_y; }   /* events on the parent (letterbox bars) */
@@ -552,33 +551,33 @@ static void map_pointer(struct hc_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, d
 
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
 {
-    struct hc_wl_window *ww = surface_window(s);
+    struct tt_wl_window *ww = surface_window(s);
     if (!ww) return;
     wl.pointer_serial = serial;
     wl.pointer_focus = ww;
     pointer_surface = s;
     apply_cursor();
     update_lock();
-    if (ww->win) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); hc_user_on_pointer_enter(ww->win, true); hc_user_on_pointer_motion(ww->win, ax, ay); }
+    if (ww->win) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_enter(ww->win, true); tt_user_on_pointer_motion(ww->win, ax, ay); }
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
-    struct hc_wl_window *ww = surface_window(s);
-    if (ww && ww->win) hc_user_on_pointer_enter(ww->win, false);
+    struct tt_wl_window *ww = surface_window(s);
+    if (ww && ww->win) tt_user_on_pointer_enter(ww->win, false);
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
-    struct hc_wl_window *ww = wl.pointer_focus;
+    struct tt_wl_window *ww = wl.pointer_focus;
     if (!ww || !ww->win || wl.locked) return;
     double ax, ay; map_pointer(ww, x, y, &ax, &ay);
-    hc_user_on_pointer_motion(ww->win, ax, ay);
+    tt_user_on_pointer_motion(ww->win, ax, ay);
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state)
 {
     wl.last_serial = serial;
-    struct hc_wl_window *ww = wl.pointer_focus;
-    if (ww && ww->win) hc_user_on_pointer_button(ww->win, button, state == WL_POINTER_BUTTON_STATE_PRESSED);
+    struct tt_wl_window *ww = wl.pointer_focus;
+    if (ww && ww->win) tt_user_on_pointer_button(ww->win, button, state == WL_POINTER_BUTTON_STATE_PRESSED);
 }
 static int axis_acc[2];
 static bool axis_have120;
@@ -586,8 +585,8 @@ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, w
 {
     if (axis_have120) return;
     /* fallback for compositors without value120: 10 units ~= one notch */
-    struct hc_wl_window *ww = wl.pointer_focus;
-    if (ww && ww->win) hc_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, (int)(-wl_fixed_to_double(value) * 12));
+    struct tt_wl_window *ww = wl.pointer_focus;
+    if (ww && ww->win) tt_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, (int)(-wl_fixed_to_double(value) * 12));
 }
 static void ptr_frame(void *d, struct wl_pointer *p) { axis_have120 = false; }
 static void ptr_axis_source(void *d, struct wl_pointer *p, uint32_t s) {}
@@ -597,9 +596,9 @@ static void ptr_axis_value120(void *d, struct wl_pointer *p, uint32_t axis, int3
 {
     /* value120 maps 1:1 to WHEEL_DELTA (120 per notch); Wayland down = positive, Win32 down = negative */
     axis_have120 = true;
-    struct hc_wl_window *ww = wl.pointer_focus;
+    struct tt_wl_window *ww = wl.pointer_focus;
     axis_acc[axis] += v120;
-    if (ww && ww->win && axis_acc[axis]) { hc_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? -axis_acc[axis] : axis_acc[axis]); axis_acc[axis] = 0; }
+    if (ww && ww->win && axis_acc[axis]) { tt_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? -axis_acc[axis] : axis_acc[axis]); axis_acc[axis] = 0; }
 }
 static void ptr_axis_rel_dir(void *d, struct wl_pointer *p, uint32_t a, uint32_t dir) {}
 static const struct wl_pointer_listener pointer_listener = {
@@ -608,7 +607,7 @@ static const struct wl_pointer_listener pointer_listener = {
 
 static void rel_motion(void *d, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
 {
-    hc_user_on_pointer_relative(wl_fixed_to_double(dx), wl_fixed_to_double(dy), wl_fixed_to_double(udx), wl_fixed_to_double(udy));
+    tt_user_on_pointer_relative(wl_fixed_to_double(dx), wl_fixed_to_double(dy), wl_fixed_to_double(udx), wl_fixed_to_double(udy));
 }
 static const struct zwp_relative_pointer_v1_listener relptr_listener = { rel_motion };
 
@@ -617,7 +616,7 @@ static const struct zwp_relative_pointer_v1_listener relptr_listener = { rel_mot
 static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t size)
 {
     if (fmt != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) { close(fd); return; }
-    char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    char *map = ((char*)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0));
     close(fd);
     if (map == MAP_FAILED) return;
     struct xkb_keymap *km = xkb_keymap_new_from_string(wl.xkb, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
@@ -630,24 +629,24 @@ static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, 
 }
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
-    struct hc_wl_window *ww = surface_window(s);
+    struct tt_wl_window *ww = surface_window(s);
     wl.keyboard_focus = ww;
     wl.last_serial = serial;
-    if (ww && ww->win) hc_user_on_focus(ww->win, true);
+    if (ww && ww->win) tt_user_on_focus(ww->win, true);
     update_lock();
 }
 static void stop_repeat(void) { struct itimerspec its = { 0 }; if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL); wl.repeat_key = 0; }
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
 {
-    struct hc_wl_window *ww = surface_window(s);
+    struct tt_wl_window *ww = surface_window(s);
     stop_repeat();
-    if (ww && ww->win) hc_user_on_focus(ww->win, false);
+    if (ww && ww->win) tt_user_on_focus(ww->win, false);
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     update_lock();
 }
 static void key_event(uint32_t key, bool down, bool repeat)
 {
-    struct hc_wl_window *ww = wl.keyboard_focus;
+    struct tt_wl_window *ww = wl.keyboard_focus;
     uint32_t sym = 0, utf = 0;
     if (wl.keymap) {
         const xkb_keysym_t *syms;
@@ -655,7 +654,7 @@ static void key_event(uint32_t key, bool down, bool repeat)
         if (xkb_keymap_key_get_syms_by_level(wl.keymap, key + 8, layout == XKB_LAYOUT_INVALID ? 0 : layout, 0, &syms) > 0) sym = syms[0];
         if (down && wl.xkb_state) utf = xkb_state_key_get_utf32(wl.xkb_state, key + 8);
     }
-    hc_user_on_key(ww ? ww->win : NULL, key, down, sym, utf, repeat);
+    tt_user_on_key(ww ? ww->win : NULL, key, down, sym, utf, repeat);
 }
 static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state)
 {
@@ -693,8 +692,28 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
 static void seat_name(void *d, struct wl_seat *s, const char *n) {}
 static const struct wl_seat_listener seat_listener = { seat_caps, seat_name };
 
-static const struct kde_output_order_v1_listener order_listener;
-#define BIND(iface, ver) wl_registry_bind(r, name, &iface, version < (ver) ? version : (ver))
+/* ---- KDE: kde_output_order_v1 --------------------------------------------------------
+ * Wayland has no notion of a primary output, but Windows apps rely on one (fullscreen
+ * placement, SM_CXSCREEN, monitor (0,0)). KWin publishes the user's output order with the
+ * primary first. This is the only compositor-specific protocol Titania uses, and it is
+ * optional: elsewhere the first advertised output is primary. */
+static void apply_primary(void)
+{
+    if (!wl.order_first[0]) return;
+    for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i].primary = !strcmp(wl.monitors[i].name, wl.order_first);
+}
+static void order_output(void *d, struct kde_output_order_v1 *o, const char *name) { if (!wl.order_pending[0]) snprintf(wl.order_pending, sizeof wl.order_pending, "%s", name); }
+static void order_done(void *d, struct kde_output_order_v1 *o)
+{
+    snprintf(wl.order_first, sizeof wl.order_first, "%s", wl.order_pending);
+    wl.order_pending[0] = 0;
+    apply_primary();
+}
+static const struct kde_output_order_v1_listener order_listener = { order_output, order_done };
+
+/* registry binds return void*; convert to whatever the destination pointer type is */
+struct AnyPtr { void *p; template <typename T> operator T *() const { return static_cast<T *>(p); } };
+#define BIND(iface, ver) (AnyPtr{ wl_registry_bind(r, name, &iface, version < (ver) ? version : (ver)) })
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version)
 {
     if (!strcmp(iface, wl_compositor_interface.name)) wl.compositor = BIND(wl_compositor_interface, 6);
@@ -717,31 +736,14 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {}
 
-/* ---- KDE: kde_output_order_v1 --------------------------------------------------------
- * Wayland has no notion of a primary output, but Windows apps rely on one (fullscreen
- * placement, SM_CXSCREEN, monitor (0,0)). KWin publishes the user's output order with the
- * primary first. This is the only compositor-specific protocol Halcyon uses, and it is
- * optional: elsewhere the first advertised output is primary. */
-static void apply_primary(void)
-{
-    if (!wl.order_first[0]) return;
-    for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i].primary = !strcmp(wl.monitors[i].name, wl.order_first);
-}
-static void order_output(void *d, struct kde_output_order_v1 *o, const char *name) { if (!wl.order_pending[0]) snprintf(wl.order_pending, sizeof wl.order_pending, "%s", name); }
-static void order_done(void *d, struct kde_output_order_v1 *o)
-{
-    snprintf(wl.order_first, sizeof wl.order_first, "%s", wl.order_pending);
-    wl.order_pending[0] = 0;
-    apply_primary();
-}
-static const struct kde_output_order_v1_listener order_listener = { order_output, order_done };
+
 static const struct wl_registry_listener registry_listener = { reg_global, reg_remove };
 
 /* ------------------------------------------------------------------ event thread */
 
 static void *event_thread(void *p)
 {
-    pthread_setname_np(pthread_self(), "hc-wayland");
+    pthread_setname_np(pthread_self(), "tt-wayland");
     int fd = wl_display_get_fd(wl.display);
     for (;;) {
         while (wl_display_prepare_read(wl.display) != 0) wl_display_dispatch_pending(wl.display);
@@ -756,42 +758,42 @@ static void *event_thread(void *p)
             uint64_t n; if (read(wl.repeat_fd, &n, sizeof n) == sizeof n && wl.repeat_key) key_event(wl.repeat_key, true, true);
         }
     }
-    hc_log("Wayland connection lost\n");
-    hc_exit_process(1);
+    tt_log("Wayland connection lost\n");
+    tt_exit_process(1);
 }
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static void wl_init(void)
 {
     wl.display = wl_display_connect(NULL);
-    if (!wl.display) { hc_log("no Wayland compositor (WAYLAND_DISPLAY unset?) - windows will be headless\n"); return; }
+    if (!wl.display) { tt_log("no Wayland compositor (WAYLAND_DISPLAY unset?) - windows will be headless\n"); return; }
     wl.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     wl.registry = wl_display_get_registry(wl.display);
     wl_registry_add_listener(wl.registry, &registry_listener, NULL);
     wl_display_roundtrip(wl.display);   /* globals */
     wl_display_roundtrip(wl.display);   /* seat caps, output modes */
     wl_display_roundtrip(wl.display);   /* xdg_output */
-    if (!wl.compositor || !wl.wm_base || !wl.shm || !wl.subcompositor) { hc_log("compositor lacks core globals (xdg_wm_base/wl_shm)\n"); return; }
+    if (!wl.compositor || !wl.wm_base || !wl.shm || !wl.subcompositor) { tt_log("compositor lacks core globals (xdg_wm_base/wl_shm)\n"); return; }
     wl.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     wl.ok = true;
     /* Windows code assumes the primary monitor is the first one */
-    for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { hc_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }
-    HC_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d\n",
+    for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }
+    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d\n",
              wl.nmonitors, wl.monitors[0].name, wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
              !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr);
     pthread_create(&wl.thread, NULL, event_thread, NULL);
 }
-bool hc_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }
+bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }
 
-void hc_wl_idle_inhibit(bool on)
+void tt_wl_idle_inhibit(bool on)
 {
-    if (!hc_wl_available() || !wl.idle_mgr) return;
-    hc_wl_lock();
-    struct hc_wl_window *f = wl.keyboard_focus;
+    if (!tt_wl_available() || !wl.idle_mgr) return;
+    tt_wl_lock();
+    struct tt_wl_window *f = wl.keyboard_focus;
     if (on && !wl.idle_inhibitor && f && f->surface) wl.idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, f->surface);
     else if (!on && wl.idle_inhibitor) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; }
-    hc_wl_unlock();
+    tt_wl_unlock();
     flush();
 }
 
-void *hc_wl_display(void) { return hc_wl_available() ? wl.display : NULL; }
+void *tt_wl_display(void) { return tt_wl_available() ? wl.display : NULL; }

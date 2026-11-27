@@ -33,9 +33,9 @@
 .endm
 
 /* void RtlCaptureContext(CONTEXT *ctx) -- context of the caller, as if RtlCaptureContext returned */
-    .globl hc_RtlCaptureContext
-    .type hc_RtlCaptureContext, @function
-hc_RtlCaptureContext:
+    .globl tt_RtlCaptureContext
+    .type tt_RtlCaptureContext, @function
+tt_RtlCaptureContext:
     pushfq
     movq %rax, 0x78(%rcx)
     movq %rcx, 0x80(%rcx)
@@ -71,9 +71,9 @@ hc_RtlCaptureContext:
     ret
 
 /* void RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec) -- never returns */
-    .globl hc_RtlRestoreContext
-    .type hc_RtlRestoreContext, @function
-hc_RtlRestoreContext:
+    .globl tt_RtlRestoreContext
+    .type tt_RtlRestoreContext, @function
+tt_RtlRestoreContext:
     ldmxcsr 0x34(%rcx)
     fxrstor 0x100(%rcx)
     movq 0x98(%rcx), %r11
@@ -101,9 +101,9 @@ hc_RtlRestoreContext:
     ret
 
 /* void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
-    .globl hc_RaiseException
-    .type hc_RaiseException, @function
-hc_RaiseException:
+    .globl tt_RaiseException
+    .type tt_RaiseException, @function
+tt_RaiseException:
     subq $0x508, %rsp
     leaq 0x30(%rsp), %rax
     SAVE_REGS
@@ -112,14 +112,14 @@ hc_RaiseException:
     movq 0x508(%rsp), %r10
     movq %r10, 0xf8(%rax)
     movq %rax, 0x20(%rsp)
-    call hc_raise_exception_impl
+    call tt_raise_exception_impl
     addq $0x508, %rsp
     ret
 
 /* void RtlRaiseException(EXCEPTION_RECORD *rec) */
-    .globl hc_RtlRaiseException
-    .type hc_RtlRaiseException, @function
-hc_RtlRaiseException:
+    .globl tt_RtlRaiseException
+    .type tt_RtlRaiseException, @function
+tt_RtlRaiseException:
     subq $0x508, %rsp
     leaq 0x30(%rsp), %rax
     SAVE_REGS
@@ -128,14 +128,14 @@ hc_RtlRaiseException:
     movq 0x508(%rsp), %r10
     movq %r10, 0xf8(%rax)
     movq %rax, %rdx
-    call hc_rtl_raise_impl
+    call tt_rtl_raise_impl
     addq $0x508, %rsp
     ret
 
 /* void RtlUnwindEx(PVOID frame, PVOID ip, EXCEPTION_RECORD *rec, PVOID retval, CONTEXT *ctx, void *hist) */
-    .globl hc_RtlUnwindEx
-    .type hc_RtlUnwindEx, @function
-hc_RtlUnwindEx:
+    .globl tt_RtlUnwindEx
+    .type tt_RtlUnwindEx, @function
+tt_RtlUnwindEx:
     subq $0x518, %rsp
     leaq 0x40(%rsp), %rax
     SAVE_REGS
@@ -148,14 +148,14 @@ hc_RtlUnwindEx:
     movq 0x548(%rsp), %r10
     movq %r10, 0x28(%rsp)
     movq %rax, 0x30(%rsp)
-    call hc_rtl_unwind_impl
+    call tt_rtl_unwind_impl
     addq $0x518, %rsp
     ret
 
 /* void RtlUnwind(PVOID frame, PVOID ip, EXCEPTION_RECORD *rec, PVOID retval) */
-    .globl hc_RtlUnwind
-    .type hc_RtlUnwind, @function
-hc_RtlUnwind:
+    .globl tt_RtlUnwind
+    .type tt_RtlUnwind, @function
+tt_RtlUnwind:
     subq $0x518, %rsp
     leaq 0x40(%rsp), %rax
     SAVE_REGS
@@ -166,22 +166,22 @@ hc_RtlUnwind:
     movq $0, 0x20(%rsp)
     movq $0, 0x28(%rsp)
     movq %rax, 0x30(%rsp)
-    call hc_rtl_unwind_impl
+    call tt_rtl_unwind_impl
     addq $0x518, %rsp
     ret
 
 /* Signal dispatch trampoline: entered (by rewriting the signal frame) with
  * %rdi = EXCEPTION_RECORD*, %rsi = CONTEXT*, stack 16-byte aligned. SysV C call. */
-    .globl hc_signal_trampoline
-    .type hc_signal_trampoline, @function
-hc_signal_trampoline:
-    call hc_dispatch_signal
+    .globl tt_signal_trampoline
+    .type tt_signal_trampoline, @function
+tt_signal_trampoline:
+    call tt_dispatch_signal
     ud2
 
 /* MS x64 _JUMP_BUFFER: Frame Rbx Rsp Rbp Rsi Rdi R12-R15 Rip MxCsr FpCsr Spare Xmm6-15 */
-    .globl hc__setjmp
-    .type hc__setjmp, @function
-hc__setjmp:
+    .globl tt__setjmp
+    .type tt__setjmp, @function
+tt__setjmp:
     movq %rdx, 0x00(%rcx)
     movq %rbx, 0x08(%rcx)
     leaq 8(%rsp), %rax
@@ -210,9 +210,9 @@ hc__setjmp:
     xorl %eax, %eax
     ret
 
-    .globl hc_longjmp
-    .type hc_longjmp, @function
-hc_longjmp:
+    .globl tt_longjmp
+    .type tt_longjmp, @function
+tt_longjmp:
     movl %edx, %eax
     testl %eax, %eax
     jnz 1f

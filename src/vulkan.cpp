@@ -9,12 +9,12 @@
  * - Linux-only extensions are hidden, VK_KHR_win32_surface is advertised instead, and
  *   currentExtent is reported as the client size like Windows drivers do.
  */
-#include "hc_user.h"
+#include "user.h"
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
-#include "vk_thunks.c"
+#include "vk_thunks.inc"
 
 static void *libvk;
 static PFN_vkGetInstanceProcAddr host_gipa;
@@ -30,24 +30,24 @@ static bool vk_load(void)
         if (!libvk) libvk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
         if (libvk) {
             PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(libvk, "vkGetInstanceProcAddr");
-            for (int i = 0; i < HC_VK_NFUNCS; i++)
-                if (hc_vk_funcs[i].level == 0) *hc_vk_funcs[i].real = (void *)gipa(NULL, hc_vk_funcs[i].name);
-            hc_real_vkGetInstanceProcAddr = gipa;
+            for (int i = 0; i < TT_VK_NFUNCS; i++)
+                if (tt_vk_funcs[i].level == 0) *tt_vk_funcs[i].real = (void *)gipa(NULL, tt_vk_funcs[i].name);
+            tt_real_vkGetInstanceProcAddr = gipa;
             __atomic_store_n(&host_gipa, gipa, __ATOMIC_RELEASE);
-        } else hc_log("vulkan: cannot load host libvulkan.so.1: %s\n", dlerror());
+        } else tt_log("vulkan: cannot load host libvulkan.so.1: %s\n", dlerror());
     }
     pthread_mutex_unlock(&vk_lock);
     return host_gipa != NULL;
 }
 
-static const hc_vk_func *find_func(const char *name)
+static const tt_vk_func *find_func(const char *name)
 {
-    int lo = 0, hi = HC_VK_NFUNCS - 1;
-    static const hc_vk_func *sorted[HC_VK_NFUNCS];
+    int lo = 0, hi = TT_VK_NFUNCS - 1;
+    static const tt_vk_func *sorted[TT_VK_NFUNCS];
     static int ready;
     if (!ready) {
-        for (int i = 0; i < HC_VK_NFUNCS; i++) sorted[i] = &hc_vk_funcs[i];
-        for (int i = 1; i < HC_VK_NFUNCS; i++) { const hc_vk_func *k = sorted[i]; int j = i - 1; while (j >= 0 && strcmp(sorted[j]->name, k->name) > 0) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = k; }
+        for (int i = 0; i < TT_VK_NFUNCS; i++) sorted[i] = &tt_vk_funcs[i];
+        for (int i = 1; i < TT_VK_NFUNCS; i++) { const tt_vk_func *k = sorted[i]; int j = i - 1; while (j >= 0 && strcmp(sorted[j]->name, k->name) > 0) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = k; }
         ready = 1;
     }
     while (lo <= hi) { int mid = (lo + hi) / 2, c = strcmp(name, sorted[mid]->name); if (!c) return sorted[mid]; if (c < 0) hi = mid - 1; else lo = mid + 1; }
@@ -82,16 +82,16 @@ static void surface_map(VkSurfaceKHR s, HWND h) { pthread_mutex_lock(&vk_lock); 
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
 static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) surfaces[i].surface = 0; pthread_mutex_unlock(&vk_lock); }
 
-static WINAPI VkResult hc_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32SurfaceCreateInfoKHR_ *info, const VkAllocationCallbacks *a, VkSurfaceKHR *out)
+static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32SurfaceCreateInfoKHR_ *info, const VkAllocationCallbacks *a, VkSurfaceKHR *out)
 {
     (void)a;
-    hc_window *w = hc_window_get(info->hwnd);
+    tt_window *w = tt_window_get(info->hwnd);
     if (!w) return VK_ERROR_INITIALIZATION_FAILED;
     void *display = NULL;
-    void *wls = (w->wl && hc_wl_available()) ? hc_wl_vulkan_surface(w->wl, &display) : NULL;
+    void *wls = (w->wl && tt_wl_available()) ? tt_wl_vulkan_surface(w->wl, &display) : NULL;
     VkResult r;
     if (wls) {
-        VkWaylandSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, NULL, 0, display, wls };
+        VkWaylandSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, NULL, 0, ((wl_display*)display), ((wl_surface*)wls) };
         PFN_vkCreateWaylandSurfaceKHR f = (PFN_vkCreateWaylandSurfaceKHR)host_gipa(inst, "vkCreateWaylandSurfaceKHR");
         r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
     } else {
@@ -100,24 +100,24 @@ static WINAPI VkResult hc_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     if (r == VK_SUCCESS) surface_map(*out, info->hwnd);
-    HC_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", info->hwnd, wls ? "wayland" : "headless", r);
+    TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", info->hwnd, wls ? "wayland" : "headless", r);
     return r;
 }
 
-static WINAPI VkBool32 hc_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice pd, uint32_t qf)
+static WINAPI VkBool32 tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice pd, uint32_t qf)
 {
-    if (!hc_wl_available()) return VK_TRUE;
+    if (!tt_wl_available()) return VK_TRUE;
     /* the wl_display is only reachable through a window; any queue that can present to a
      * Wayland surface on this display is fine. Mesa reports graphics queues as capable. */
-    extern void *hc_wl_display(void);
+    extern void *tt_wl_display(void);
     PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR f = (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(any_instance, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
-    return f ? f(pd, qf, hc_wl_display()) : VK_TRUE;
+    return f ? f(pd, qf, ((wl_display*)tt_wl_display())) : VK_TRUE;
 }
 
 static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
 {
     if (c->currentExtent.width != 0xFFFFFFFFu) return;
-    hc_window *w = hc_window_get(surface_hwnd(s));
+    tt_window *w = tt_window_get(surface_hwnd(s));
     uint32_t cw = 1, ch = 1;
     if (w) { cw = (uint32_t)(w->client.right - w->client.left); ch = (uint32_t)(w->client.bottom - w->client.top); }
     if (cw < c->minImageExtent.width) cw = c->minImageExtent.width;
@@ -128,22 +128,22 @@ static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
     /* Windows drivers report the window size as the only valid extent */
     c->minImageExtent = c->maxImageExtent = c->currentExtent;
 }
-static VKT_WINAPI VkResult hc_vk_special_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
 {
-    VkResult r = hc_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, s, c);
+    VkResult r = tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, s, c);
     if (r == VK_SUCCESS) fix_extent(s, c);
     return r;
 }
-static VKT_WINAPI VkResult hc_vk_special_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *info, VkSurfaceCapabilities2KHR *c)
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *info, VkSurfaceCapabilities2KHR *c)
 {
-    VkResult r = hc_real_vkGetPhysicalDeviceSurfaceCapabilities2KHR(pd, info, c);
+    VkResult r = tt_real_vkGetPhysicalDeviceSurfaceCapabilities2KHR(pd, info, c);
     if (r == VK_SUCCESS) fix_extent(info->surface, &c->surfaceCapabilities);
     return r;
 }
-static VKT_WINAPI void hc_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a)
+static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a)
 {
     (void)a; surface_unmap(s);
-    hc_real_vkDestroySurfaceKHR(i, s, NULL);
+    tt_real_vkDestroySurfaceKHR(i, s, NULL);
 }
 
 /* ------------------------------------------------------------------ debug callbacks (ms_abi -> host) */
@@ -154,52 +154,52 @@ typedef struct { void *cb; void *user; } cb_wrap;
 
 static VkBool32 VKAPI_PTR utils_tramp(VkDebugUtilsMessageSeverityFlagBitsEXT s, VkDebugUtilsMessageTypeFlagsEXT t, const VkDebugUtilsMessengerCallbackDataEXT *d, void *u)
 {
-    cb_wrap *w = u; hc_ensure_thread();
+    cb_wrap *w = ((cb_wrap*)u); tt_ensure_thread();
     return ((ms_utils_cb)w->cb)(s, t, d, w->user);
 }
 static VkBool32 VKAPI_PTR report_tramp(VkDebugReportFlagsEXT f, VkDebugReportObjectTypeEXT ot, uint64_t o, size_t l, int32_t c, const char *p, const char *m, void *u)
 {
-    cb_wrap *w = u; hc_ensure_thread();
+    cb_wrap *w = ((cb_wrap*)u); tt_ensure_thread();
     return ((ms_report_cb)w->cb)(f, ot, o, l, c, p, m, w->user);
 }
-static VKT_WINAPI VkResult hc_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstance i, const VkDebugUtilsMessengerCreateInfoEXT *ci, const VkAllocationCallbacks *a, VkDebugUtilsMessengerEXT *out)
+static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstance i, const VkDebugUtilsMessengerCreateInfoEXT *ci, const VkAllocationCallbacks *a, VkDebugUtilsMessengerEXT *out)
 {
     (void)a;
     VkDebugUtilsMessengerCreateInfoEXT c = *ci;
-    cb_wrap *w = malloc(sizeof *w); w->cb = (void *)ci->pfnUserCallback; w->user = ci->pUserData;
+    cb_wrap *w = ((cb_wrap*)malloc(sizeof *w)); w->cb = (void *)ci->pfnUserCallback; w->user = ci->pUserData;
     c.pfnUserCallback = utils_tramp; c.pUserData = w;
-    return hc_real_vkCreateDebugUtilsMessengerEXT(i, &c, NULL, out);
+    return tt_real_vkCreateDebugUtilsMessengerEXT(i, &c, NULL, out);
 }
-static VKT_WINAPI void hc_vk_special_vkDestroyDebugUtilsMessengerEXT(VkInstance i, VkDebugUtilsMessengerEXT m, const VkAllocationCallbacks *a) { (void)a; hc_real_vkDestroyDebugUtilsMessengerEXT(i, m, NULL); }
-static VKT_WINAPI VkResult hc_vk_special_vkCreateDebugReportCallbackEXT(VkInstance i, const VkDebugReportCallbackCreateInfoEXT *ci, const VkAllocationCallbacks *a, VkDebugReportCallbackEXT *out)
+static VKT_WINAPI void tt_vk_special_vkDestroyDebugUtilsMessengerEXT(VkInstance i, VkDebugUtilsMessengerEXT m, const VkAllocationCallbacks *a) { (void)a; tt_real_vkDestroyDebugUtilsMessengerEXT(i, m, NULL); }
+static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstance i, const VkDebugReportCallbackCreateInfoEXT *ci, const VkAllocationCallbacks *a, VkDebugReportCallbackEXT *out)
 {
     (void)a;
     VkDebugReportCallbackCreateInfoEXT c = *ci;
-    cb_wrap *w = malloc(sizeof *w); w->cb = (void *)ci->pfnCallback; w->user = ci->pUserData;
+    cb_wrap *w = ((cb_wrap*)malloc(sizeof *w)); w->cb = (void *)ci->pfnCallback; w->user = ci->pUserData;
     c.pfnCallback = report_tramp; c.pUserData = w;
-    return hc_real_vkCreateDebugReportCallbackEXT(i, &c, NULL, out);
+    return tt_real_vkCreateDebugReportCallbackEXT(i, &c, NULL, out);
 }
-static VKT_WINAPI void hc_vk_special_vkDestroyDebugReportCallbackEXT(VkInstance i, VkDebugReportCallbackEXT m, const VkAllocationCallbacks *a) { (void)a; hc_real_vkDestroyDebugReportCallbackEXT(i, m, NULL); }
+static VKT_WINAPI void tt_vk_special_vkDestroyDebugReportCallbackEXT(VkInstance i, VkDebugReportCallbackEXT m, const VkAllocationCallbacks *a) { (void)a; tt_real_vkDestroyDebugReportCallbackEXT(i, m, NULL); }
 
 /* ------------------------------------------------------------------ instance / device */
 
-static VKT_WINAPI VkResult hc_vk_special_vkEnumerateInstanceVersion(uint32_t *v)
+static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceVersion(uint32_t *v)
 {
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!hc_real_vkEnumerateInstanceVersion) { *v = VK_API_VERSION_1_0; return VK_SUCCESS; }
-    return hc_real_vkEnumerateInstanceVersion(v);
+    if (!tt_real_vkEnumerateInstanceVersion) { *v = VK_API_VERSION_1_0; return VK_SUCCESS; }
+    return tt_real_vkEnumerateInstanceVersion(v);
 }
-static VKT_WINAPI VkResult hc_vk_special_vkEnumerateInstanceLayerProperties(uint32_t *n, VkLayerProperties *p)
+static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceLayerProperties(uint32_t *n, VkLayerProperties *p)
 {
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
-    return hc_real_vkEnumerateInstanceLayerProperties(n, p);
+    return tt_real_vkEnumerateInstanceLayerProperties(n, p);
 }
-static VKT_WINAPI VkResult hc_vk_special_vkEnumerateDeviceLayerProperties(VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p) { return hc_real_vkEnumerateDeviceLayerProperties(pd, n, p); }
+static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceLayerProperties(VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p) { return tt_real_vkEnumerateDeviceLayerProperties(pd, n, p); }
 
 static VkResult filter_extensions(VkExtensionProperties *all, uint32_t total, uint32_t *n, VkExtensionProperties *out, bool add_win32)
 {
     uint32_t k = 0;
-    VkExtensionProperties *res = malloc(sizeof *res * (total + 1));
+    VkExtensionProperties *res = ((VkExtensionProperties*)malloc(sizeof *res * (total + 1)));
     bool had_wayland = false;
     for (uint32_t i = 0; i < total; i++) {
         if (!strcmp(all[i].extensionName, "VK_KHR_wayland_surface") || !strcmp(all[i].extensionName, "VK_EXT_headless_surface")) had_wayland = true;
@@ -213,25 +213,25 @@ static VkResult filter_extensions(VkExtensionProperties *all, uint32_t total, ui
     return r;
 }
 
-static VKT_WINAPI VkResult hc_vk_special_vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *n, VkExtensionProperties *p)
+static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *n, VkExtensionProperties *p)
 {
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t total = 0;
-    VkResult r = hc_real_vkEnumerateInstanceExtensionProperties(layer, &total, NULL);
+    VkResult r = tt_real_vkEnumerateInstanceExtensionProperties(layer, &total, NULL);
     if (r != VK_SUCCESS) return r;
-    VkExtensionProperties *all = calloc(total + 1, sizeof *all);
-    hc_real_vkEnumerateInstanceExtensionProperties(layer, &total, all);
+    VkExtensionProperties *all = ((VkExtensionProperties*)calloc(total + 1, sizeof *all));
+    tt_real_vkEnumerateInstanceExtensionProperties(layer, &total, all);
     r = filter_extensions(all, total, n, p, layer == NULL);
     free(all);
     return r;
 }
-static VKT_WINAPI VkResult hc_vk_special_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, uint32_t *n, VkExtensionProperties *p)
+static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, uint32_t *n, VkExtensionProperties *p)
 {
     uint32_t total = 0;
-    VkResult r = hc_real_vkEnumerateDeviceExtensionProperties(pd, layer, &total, NULL);
+    VkResult r = tt_real_vkEnumerateDeviceExtensionProperties(pd, layer, &total, NULL);
     if (r != VK_SUCCESS) return r;
-    VkExtensionProperties *all = calloc(total + 1, sizeof *all);
-    hc_real_vkEnumerateDeviceExtensionProperties(pd, layer, &total, all);
+    VkExtensionProperties *all = ((VkExtensionProperties*)calloc(total + 1, sizeof *all));
+    tt_real_vkEnumerateDeviceExtensionProperties(pd, layer, &total, all);
     r = filter_extensions(all, total, n, p, false);
     free(all);
     return r;
@@ -239,20 +239,20 @@ static VKT_WINAPI VkResult hc_vk_special_vkEnumerateDeviceExtensionProperties(Vk
 
 static void resolve_instance_functions(VkInstance inst)
 {
-    for (int i = 0; i < HC_VK_NFUNCS; i++) {
-        if (hc_vk_funcs[i].level == 0) continue;
-        void *f = (void *)host_gipa(inst, hc_vk_funcs[i].name);
-        if (f) *hc_vk_funcs[i].real = f;   /* loader trampolines: valid for every device */
+    for (int i = 0; i < TT_VK_NFUNCS; i++) {
+        if (tt_vk_funcs[i].level == 0) continue;
+        void *f = (void *)host_gipa(inst, tt_vk_funcs[i].name);
+        if (f) *tt_vk_funcs[i].real = f;   /* loader trampolines: valid for every device */
     }
 }
 
-static VKT_WINAPI VkResult hc_vk_special_vkCreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out)
+static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out)
 {
     (void)a;
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
-    bool wayland = hc_wl_available();
+    bool wayland = tt_wl_available();
     VkInstanceCreateInfo c = *ci;
-    const char **exts = calloc(ci->enabledExtensionCount + 2, sizeof(char *));
+    const char **exts = ((const char**)calloc(ci->enabledExtensionCount + 2, sizeof(char *)));
     uint32_t n = 0;
     bool need_surface = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
@@ -266,10 +266,10 @@ static VKT_WINAPI VkResult hc_vk_special_vkCreateInstance(const VkInstanceCreate
     VkDebugUtilsMessengerCreateInfoEXT dbg_copy[4]; int nd = 0;
     const VkBaseInStructure **link = (const VkBaseInStructure **)&c.pNext;
     VkBaseOutStructure chain[16]; int nc = 0;
-    for (const VkBaseInStructure *s = ci->pNext; s && nc < 16; s = s->pNext) {
+    for (const VkBaseInStructure *s = ((const VkBaseInStructure*)ci->pNext); s && nc < 16; s = s->pNext) {
         if (s->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT && nd < 4) {
             dbg_copy[nd] = *(const VkDebugUtilsMessengerCreateInfoEXT *)s;
-            cb_wrap *w = malloc(sizeof *w); w->cb = (void *)dbg_copy[nd].pfnUserCallback; w->user = dbg_copy[nd].pUserData;
+            cb_wrap *w = ((cb_wrap*)malloc(sizeof *w)); w->cb = (void *)dbg_copy[nd].pfnUserCallback; w->user = dbg_copy[nd].pUserData;
             dbg_copy[nd].pfnUserCallback = utils_tramp; dbg_copy[nd].pUserData = w;
             *link = (const VkBaseInStructure *)&dbg_copy[nd];
             link = (const VkBaseInStructure **)&dbg_copy[nd].pNext;
@@ -280,26 +280,26 @@ static VKT_WINAPI VkResult hc_vk_special_vkCreateInstance(const VkInstanceCreate
             break;
         }
     }
-    VkResult r = hc_real_vkCreateInstance(&c, NULL, out);
+    VkResult r = tt_real_vkCreateInstance(&c, NULL, out);
     free(exts);
     if (r == VK_SUCCESS) { any_instance = *out; resolve_instance_functions(*out); }
-    HC_TRACE("vkCreateInstance -> %d (surface: %s)\n", r, wayland ? "wayland" : "headless");
+    TT_TRACE("vkCreateInstance -> %d (surface: %s)\n", r, wayland ? "wayland" : "headless");
     return r;
 }
-static VKT_WINAPI void hc_vk_special_vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a) { (void)a; hc_real_vkDestroyInstance(i, NULL); }
-static VKT_WINAPI VkResult hc_vk_special_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
+static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a) { (void)a; tt_real_vkDestroyInstance(i, NULL); }
+static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
 {
     (void)a;
-    VkResult r = hc_real_vkCreateDevice(pd, ci, NULL, out);
-    HC_TRACE("vkCreateDevice -> %d (%u extensions)\n", r, ci->enabledExtensionCount);
+    VkResult r = tt_real_vkCreateDevice(pd, ci, NULL, out);
+    TT_TRACE("vkCreateDevice -> %d (%u extensions)\n", r, ci->enabledExtensionCount);
     return r;
 }
 
-static VKT_WINAPI VkResult hc_vk_special_vkWaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *wi, uint64_t timeout)
+static VKT_WINAPI VkResult tt_vk_special_vkWaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *wi, uint64_t timeout)
 {
-    VkResult r = hc_real_vkWaitSemaphores(d, wi, timeout);
-    if (hc_debug > 1 || (r == VK_TIMEOUT && hc_debug))
-        hc_log("vkWaitSemaphores(count=%u, value0=%llu, timeout=%llu) -> %d\n", wi->semaphoreCount,
+    VkResult r = tt_real_vkWaitSemaphores(d, wi, timeout);
+    if (tt_debug > 1 || (r == VK_TIMEOUT && tt_debug))
+        tt_log("vkWaitSemaphores(count=%u, value0=%llu, timeout=%llu) -> %d\n", wi->semaphoreCount,
                (unsigned long long)(wi->semaphoreCount ? wi->pValues[0] : 0), (unsigned long long)timeout, r);
     return r;
 }
@@ -308,20 +308,20 @@ static VKT_WINAPI VkResult hc_vk_special_vkWaitSemaphores(VkDevice d, const VkSe
 
 static PFN_vkVoidFunction win32_func(const char *name)
 {
-    if (!strcmp(name, "vkCreateWin32SurfaceKHR")) return (PFN_vkVoidFunction)(void *)hc_vkCreateWin32SurfaceKHR;
-    if (!strcmp(name, "vkGetPhysicalDeviceWin32PresentationSupportKHR")) return (PFN_vkVoidFunction)(void *)hc_vkGetPhysicalDeviceWin32PresentationSupportKHR;
+    if (!strcmp(name, "vkCreateWin32SurfaceKHR")) return (PFN_vkVoidFunction)(void *)tt_vkCreateWin32SurfaceKHR;
+    if (!strcmp(name, "vkGetPhysicalDeviceWin32PresentationSupportKHR")) return (PFN_vkVoidFunction)(void *)tt_vkGetPhysicalDeviceWin32PresentationSupportKHR;
     return NULL;
 }
 
-static VKT_WINAPI PFN_vkVoidFunction hc_vk_special_vkGetInstanceProcAddr(VkInstance inst, const char *name)
+static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInstance inst, const char *name)
 {
     if (!name || !vk_load()) return NULL;
-    if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)(void *)hc_vk_special_vkGetInstanceProcAddr;
+    if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)(void *)tt_vk_special_vkGetInstanceProcAddr;
     PFN_vkVoidFunction w = win32_func(name);
     if (w) return inst ? w : NULL;
     if (hidden_func(name)) return NULL;
-    const hc_vk_func *f = find_func(name);
-    if (!f) { HC_TRACE("vkGetInstanceProcAddr: unknown command %s\n", name); return NULL; }
+    const tt_vk_func *f = find_func(name);
+    if (!f) { TT_TRACE("vkGetInstanceProcAddr: unknown command %s\n", name); return NULL; }
     if (!inst) return f->level == 0 ? (PFN_vkVoidFunction)f->thunk : NULL;
     void *host = (void *)host_gipa(inst, name);
     if (!host) return NULL;
@@ -329,14 +329,14 @@ static VKT_WINAPI PFN_vkVoidFunction hc_vk_special_vkGetInstanceProcAddr(VkInsta
     return (PFN_vkVoidFunction)f->thunk;
 }
 
-static VKT_WINAPI PFN_vkVoidFunction hc_vk_special_vkGetDeviceProcAddr(VkDevice dev, const char *name)
+static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice dev, const char *name)
 {
     if (!name) return NULL;
-    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)(void *)hc_vk_special_vkGetDeviceProcAddr;
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)(void *)tt_vk_special_vkGetDeviceProcAddr;
     if (hidden_func(name)) return NULL;
-    const hc_vk_func *f = find_func(name);
+    const tt_vk_func *f = find_func(name);
     if (!f || f->level != 2) return NULL;
-    void *host = (void *)hc_real_vkGetDeviceProcAddr(dev, name);   /* respects enabled extensions */
+    void *host = (void *)tt_real_vkGetDeviceProcAddr(dev, name);   /* respects enabled extensions */
     if (!host) return NULL;
     if (!*f->real) *f->real = host;
     return (PFN_vkVoidFunction)f->thunk;
@@ -344,14 +344,14 @@ static VKT_WINAPI PFN_vkVoidFunction hc_vk_special_vkGetDeviceProcAddr(VkDevice 
 
 /* ------------------------------------------------------------------ export table */
 
-static hc_export vk_exports[HC_VK_NFUNCS + 4];
-static hc_export_table vk_table = { "vulkan-1", vk_exports, 0, NULL };
+static tt_export vk_exports[TT_VK_NFUNCS + 4];
+static tt_export_table vk_table = { "vulkan-1", vk_exports, 0, NULL };
 __attribute__((constructor)) static void vk_register(void)
 {
     size_t n = 0;
-    for (int i = 0; i < HC_VK_NFUNCS; i++) if (!hidden_func(hc_vk_funcs[i].name)) vk_exports[n++] = (hc_export){ hc_vk_funcs[i].name, hc_vk_funcs[i].thunk };
-    vk_exports[n++] = (hc_export){ "vkCreateWin32SurfaceKHR", (void *)hc_vkCreateWin32SurfaceKHR };
-    vk_exports[n++] = (hc_export){ "vkGetPhysicalDeviceWin32PresentationSupportKHR", (void *)hc_vkGetPhysicalDeviceWin32PresentationSupportKHR };
+    for (int i = 0; i < TT_VK_NFUNCS; i++) if (!hidden_func(tt_vk_funcs[i].name)) vk_exports[n++] = (tt_export){ tt_vk_funcs[i].name, tt_vk_funcs[i].thunk };
+    vk_exports[n++] = (tt_export){ "vkCreateWin32SurfaceKHR", (void *)tt_vkCreateWin32SurfaceKHR };
+    vk_exports[n++] = (tt_export){ "vkGetPhysicalDeviceWin32PresentationSupportKHR", (void *)tt_vkGetPhysicalDeviceWin32PresentationSupportKHR };
     vk_table.count = n;
-    hc_register_exports(&vk_table);
+    tt_register_exports(&vk_table);
 }

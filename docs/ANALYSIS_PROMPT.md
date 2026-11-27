@@ -176,7 +176,7 @@ For `dlls/winewayland.drv`, Proton's Wayland patches and the Proton-GE `winewayl
 
 ## Target context (for section 6)
 
-The new runtime ("Halcyon") is a clean-slate, x86-64 Linux, Wayland-only Windows compatibility
+The new runtime ("Titania") is a clean-slate, x86-64 Linux, Wayland-only Windows compatibility
 layer. It loads PE images in-process with the TEB on the GS segment, implements Win32/NT APIs as
 host code with the Microsoft x64 calling convention, uses DXVK/VKD3D-Proton for Direct3D through a
 generated `vulkan-1.dll` bridge that maps `VK_KHR_win32_surface` to `VK_KHR_wayland_surface`, maps

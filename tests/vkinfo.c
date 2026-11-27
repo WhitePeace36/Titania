@@ -11,7 +11,7 @@ int main(void) {
     int win32 = 0, wl = 0; for (uint32_t i = 0; i < n; i++) { if (!strcmp(ext[i].extensionName, "VK_KHR_win32_surface")) win32 = 1; if (strstr(ext[i].extensionName, "wayland")) wl = 1; }
     printf("%u instance extensions, VK_KHR_win32_surface=%d, wayland visible=%d\n", n, win32, wl);
     const char *exts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
-    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkinfo", 1, "halcyon-test", 1, VK_API_VERSION_1_3 };
+    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkinfo", 1, "titania-test", 1, VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, exts };
     VkInstance inst; VkResult r = vkCreateInstance(&ci, NULL, &inst); printf("vkCreateInstance = %d\n", r); if (r) return 1;
     LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceProperties); LOAD(inst, vkEnumerateDeviceExtensionProperties); LOAD(inst, vkDestroyInstance);

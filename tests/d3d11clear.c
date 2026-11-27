@@ -11,7 +11,7 @@ int main(int argc, char **argv) {
     WNDCLASSEXW wc = { sizeof wc, 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D3D11Clear", NULL };
     RegisterClassExW(&wc);
     RECT rc = { 0, 0, 960, 540 }; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND hwnd = CreateWindowExW(0, L"D3D11Clear", L"Halcyon D3D11 (DXVK)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
+    HWND hwnd = CreateWindowExW(0, L"D3D11Clear", L"Titania D3D11 (DXVK)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
     DXGI_SWAP_CHAIN_DESC sd = { 0 };
     sd.BufferDesc.Width = 960; sd.BufferDesc.Height = 540; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.OutputWindow = hwnd; sd.Windowed = TRUE;

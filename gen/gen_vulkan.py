@@ -46,21 +46,21 @@ def main():
     o.append("#define VKT_WINAPI __attribute__((ms_abi))")
     for ret, name, args, level in cmds:
         decl = ", ".join(a[0] for a in args) or "void"
-        o.append(f"static PFN_{name} hc_real_{name};")
+        o.append(f"static PFN_{name} tt_real_{name};")
         if name in SPECIAL:
-            o.append(f"static VKT_WINAPI {ret} hc_vk_special_{name}({decl});")
+            o.append(f"static VKT_WINAPI {ret} tt_vk_special_{name}({decl});")
             continue
         call = ", ".join("NULL" if a[2] else a[1] for a in args)
         rv = "" if ret == "void" else "return "
-        o.append(f"static VKT_WINAPI {ret} hc_vk_{name}({decl}) {{ {rv}hc_real_{name}({call}); }}")
+        o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ {rv}tt_real_{name}({call}); }}")
     o.append("")
-    o.append("typedef struct { const char *name; void *thunk; void **real; int level; } hc_vk_func;")
-    o.append("static const hc_vk_func hc_vk_funcs[] = {")
+    o.append("typedef struct { const char *name; void *thunk; void **real; int level; } tt_vk_func;")
+    o.append("static const tt_vk_func tt_vk_funcs[] = {")
     for ret, name, args, level in cmds:
-        thunk = ("hc_vk_special_" if name in SPECIAL else "hc_vk_") + name
-        o.append(f'    {{ "{name}", (void *){thunk}, (void **)&hc_real_{name}, {level} }},')
+        thunk = ("tt_vk_special_" if name in SPECIAL else "tt_vk_") + name
+        o.append(f'    {{ "{name}", (void *){thunk}, (void **)&tt_real_{name}, {level} }},')
     o.append("};")
-    o.append(f"#define HC_VK_NFUNCS {len(cmds)}")
+    o.append(f"#define TT_VK_NFUNCS {len(cmds)}")
     open(sys.argv[2], "w").write("\n".join(o) + "\n")
     print(f"gen_vulkan: {len(cmds)} commands ({sum(1 for c in cmds if c[1] in SPECIAL)} hand-written)")
 

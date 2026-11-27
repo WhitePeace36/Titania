@@ -22,10 +22,10 @@ int main(void) {
     DEVMODEW dm = { .dmSize = sizeof dm }; int n = 0; while (EnumDisplaySettingsW(NULL, n, &dm)) n++;
     EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm);
     printf("%d display modes, current %lux%lu@%lu\n", n, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
-    WNDCLASSEXW wc = { sizeof wc, CS_HREDRAW | CS_VREDRAW, proc, 0, 0, GetModuleHandleW(NULL), NULL, LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), NULL, NULL, L"HalcyonTest", NULL };
+    WNDCLASSEXW wc = { sizeof wc, CS_HREDRAW | CS_VREDRAW, proc, 0, 0, GetModuleHandleW(NULL), NULL, LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), NULL, NULL, L"TitaniaTest", NULL };
     if (!RegisterClassExW(&wc)) { printf("RegisterClassEx failed\n"); return 1; }
     RECT r = { 0, 0, 640, 480 }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    g_hwnd = CreateWindowExW(0, L"HalcyonTest", L"Halcyon window test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    g_hwnd = CreateWindowExW(0, L"TitaniaTest", L"Titania window test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     RECT cr; GetClientRect(g_hwnd, &cr); printf("client %ldx%ld\n", cr.right, cr.bottom);
     SetTimer(g_hwnd, 1, 30, NULL);
     CloseHandle(CreateThread(NULL, 0, sender, NULL, 0, NULL));

@@ -1,5 +1,5 @@
 /*
- * Halcyon - a Wayland-native Windows compatibility runtime.
+ * Titania - a Wayland-native Windows compatibility runtime.
  * Core header: Windows ABI types, NT structures, module/export registry, helpers.
  *
  * All functions exported to PE code use the Microsoft x64 calling convention
@@ -18,12 +18,14 @@
 #include <pthread.h>
 
 #define WINAPI   __attribute__((ms_abi))
-#define HC_UNUSED __attribute__((unused))
+#define TT_UNUSED __attribute__((unused))
 
 /* ---- basic Windows types (LLP64) ---- */
 typedef uint8_t  BYTE, BOOLEAN, UCHAR;
 typedef uint16_t WORD, USHORT, WCHAR;
 typedef uint32_t DWORD, ULONG, UINT;
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
 typedef int32_t  LONG, INT, BOOL;
 typedef int16_t  SHORT;
 typedef int64_t  LONGLONG, LONG_PTR, INT_PTR, SSIZE_T;
@@ -133,10 +135,10 @@ typedef struct _CONTEXT {
     M128A VectorRegister[26];
     DWORD64 VectorControl, DebugControl, LastBranchToRip, LastBranchFromRip, LastExceptionToRip, LastExceptionFromRip;
 } __attribute__((aligned(16))) CONTEXT;
-_Static_assert(offsetof(CONTEXT, Rax) == 0x78, "CONTEXT.Rax");
-_Static_assert(offsetof(CONTEXT, Rip) == 0xF8, "CONTEXT.Rip");
-_Static_assert(offsetof(CONTEXT, FltSave) == 0x100, "CONTEXT.FltSave");
-_Static_assert(sizeof(CONTEXT) == 0x4D0, "CONTEXT size");
+static_assert(offsetof(CONTEXT, Rax) == 0x78, "CONTEXT.Rax");
+static_assert(offsetof(CONTEXT, Rip) == 0xF8, "CONTEXT.Rip");
+static_assert(offsetof(CONTEXT, FltSave) == 0x100, "CONTEXT.FltSave");
+static_assert(sizeof(CONTEXT) == 0x4D0, "CONTEXT size");
 
 #define CONTEXT_AMD64   0x00100000
 #define CONTEXT_CONTROL (CONTEXT_AMD64 | 0x1)
@@ -187,8 +189,8 @@ typedef struct {
     UNICODE_STRING DllPath, ImagePathName, CommandLine;
     PVOID Environment;
 } RTL_USER_PROCESS_PARAMETERS;
-_Static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, ImagePathName) == 0x60, "RUPP.ImagePathName");
-_Static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == 0x70, "RUPP.CommandLine");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, ImagePathName) == 0x60, "RUPP.ImagePathName");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == 0x70, "RUPP.CommandLine");
 
 /* PEB/TEB are accessed by raw offset: apps and CRTs read fixed offsets. */
 #define PEB_SIZE 0x1000
@@ -220,12 +222,12 @@ _Static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == 0x70, "RUPP
 #define TLS_EXPANSION_SLOTS   1024
 
 /* ---- host thread state ---- */
-struct hc_object;
-typedef struct hc_thread {
+struct tt_object;
+typedef struct tt_thread {
     uint8_t *teb;
     pthread_t pthread;
     pid_t tid;
-    struct hc_object *handle_obj;   /* thread object (waitable) */
+    struct tt_object *handle_obj;   /* thread object (waitable) */
     DWORD (WINAPI *start)(void *);
     void *arg;
     volatile DWORD exit_code;
@@ -236,38 +238,38 @@ typedef struct hc_thread {
     void **tls_blocks;              /* PE static TLS blocks */
     int tls_count;
     void *exit_jmp;                 /* sigjmp_buf* for ExitThread */
-    struct hc_apc *apcs;            /* queued user APCs */
+    struct tt_apc *apcs;            /* queued user APCs */
     int in_alertable;
     void *stack_base, *stack_limit;
-    struct hc_msgq *msgq;           /* user32 message queue (lazily created) */
-    struct hc_thread *next;
-} hc_thread;
+    struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
+    struct tt_thread *next;
+} tt_thread;
 
-static inline uint8_t *hc_teb(void) { uint8_t *p; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(p)); return p; }
-#define TEB_FIELD(type, off) (*(type *)(hc_teb() + (off)))
-static inline hc_thread *hc_current(void) { return *(hc_thread **)(hc_teb() + 0x1FF8); }
+static inline uint8_t *tt_teb(void) { uint8_t *p; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(p)); return p; }
+#define TEB_FIELD(type, off) (*(type *)(tt_teb() + (off)))
+static inline tt_thread *tt_current(void) { return *(tt_thread **)(tt_teb() + 0x1FF8); }
 
-static inline void hc_set_last_error(DWORD e) { TEB_FIELD(DWORD, TEB_LastErrorValue) = e; }
-static inline DWORD hc_get_last_error(void) { return TEB_FIELD(DWORD, TEB_LastErrorValue); }
+static inline void tt_set_last_error(DWORD e) { TEB_FIELD(DWORD, TEB_LastErrorValue) = e; }
+static inline DWORD tt_get_last_error(void) { return TEB_FIELD(DWORD, TEB_LastErrorValue); }
 
 /* ---- builtin DLL export registry ---- */
-typedef struct { const char *name; void *fn; } hc_export;
-typedef struct hc_export_table {
+typedef struct { const char *name; void *fn; } tt_export;
+typedef struct tt_export_table {
     const char *dll;                 /* canonical lowercase name without .dll, e.g. "kernel32" */
-    const hc_export *exports;
+    const tt_export *exports;
     size_t count;
-    struct hc_export_table *next;
-} hc_export_table;
-void hc_register_exports(hc_export_table *t);
-#define HC_X(n) { #n, (void *)hc_##n }
-#define HC_EXPORTS(dllname, tag, ...)                                                     \
-    static const hc_export hc_exp_##tag[] = { __VA_ARGS__ };                                 \
-    static hc_export_table hc_tab_##tag = { dllname, hc_exp_##tag,                           \
-        sizeof(hc_exp_##tag) / sizeof(hc_exp_##tag[0]), NULL };                               \
-    __attribute__((constructor)) static void hc_reg_##tag(void) { hc_register_exports(&hc_tab_##tag); }
+    struct tt_export_table *next;
+} tt_export_table;
+void tt_register_exports(tt_export_table *t);
+#define TT_X(n) { #n, (void *)tt_##n }
+#define TT_EXPORTS(dllname, tag, ...)                                                     \
+    static const tt_export tt_exp_##tag[] = { __VA_ARGS__ };                                 \
+    static tt_export_table tt_tab_##tag = { dllname, tt_exp_##tag,                           \
+        sizeof(tt_exp_##tag) / sizeof(tt_exp_##tag[0]), NULL };                               \
+    __attribute__((constructor)) static void tt_reg_##tag(void) { tt_register_exports(&tt_tab_##tag); }
 
 /* ---- modules ---- */
-typedef struct hc_module {
+typedef struct tt_module {
     char name[64];            /* lowercase base name, e.g. "d3d11.dll" */
     char *unix_path;
     WCHAR *win_path;
@@ -284,94 +286,178 @@ typedef struct hc_module {
     bool initialized;
     int refcount;
     LDR_DATA_TABLE_ENTRY *ldr;
-    struct hc_module *next;
-} hc_module;
+    struct tt_module *next;
+} tt_module;
 
-extern hc_module *hc_modules;
-extern hc_module *hc_main_module;
-extern pthread_mutex_t hc_loader_lock;
-hc_module *hc_load_library(const char *name, DWORD *err);  /* name: win or unix path or bare name */
-hc_module *hc_find_module_by_name(const char *name);
-hc_module *hc_find_module_by_addr(const void *addr);
-hc_module *hc_load_exe(const char *unix_path);
-void *hc_get_proc_address(hc_module *m, const char *name, WORD ordinal);
-void hc_process_attach_all(void);
-void hc_thread_attach_all(hc_thread *t, DWORD reason);
-void hc_tls_alloc_for_thread(hc_thread *t);
-void *hc_builtin_lookup(const char *dll, const char *func);
+extern tt_module *tt_modules;
+extern tt_module *tt_main_module;
+extern pthread_mutex_t tt_loader_lock;
+tt_module *tt_load_library(const char *name, DWORD *err);  /* name: win or unix path or bare name */
+tt_module *tt_find_module_by_name(const char *name);
+tt_module *tt_find_module_by_addr(const void *addr);
+tt_module *tt_load_exe(const char *unix_path);
+void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal);
+void tt_process_attach_all(void);
+void tt_thread_attach_all(tt_thread *t, DWORD reason);
+void tt_tls_alloc_for_thread(tt_thread *t);
+void *tt_builtin_lookup(const char *dll, const char *func);
 
 /* ---- threads / process ---- */
-extern uint8_t *hc_peb;
-extern int hc_debug;
-hc_thread *hc_thread_setup(void *stack_base, void *stack_limit);  /* alloc TEB and set GS for the calling host thread */
-hc_thread *hc_ensure_thread(void);                                /* for foreign host threads calling into PE code */
-void hc_thread_list_add(hc_thread *t);
-extern hc_thread *hc_threads;
-extern pthread_mutex_t hc_threads_lock;
-void __attribute__((noreturn)) hc_exit_process(int code);
+extern uint8_t *tt_peb;
+extern int tt_debug;
+tt_thread *tt_thread_setup(void *stack_base, void *stack_limit);  /* alloc TEB and set GS for the calling host thread */
+tt_thread *tt_ensure_thread(void);                                /* for foreign host threads calling into PE code */
+void tt_thread_list_add(tt_thread *t);
+extern tt_thread *tt_threads;
+extern pthread_mutex_t tt_threads_lock;
+void __attribute__((noreturn)) tt_exit_process(int code);
 
 /* ---- objects / handles ---- */
-enum hc_obj_type { HC_OBJ_FREE, HC_OBJ_FILE, HC_OBJ_EVENT, HC_OBJ_MUTEX, HC_OBJ_SEMAPHORE, HC_OBJ_THREAD,
-                   HC_OBJ_FIND, HC_OBJ_MAPPING, HC_OBJ_PROCESS, HC_OBJ_TIMER, HC_OBJ_IOCP };
-struct hc_waiter_list { hc_thread **v; int n, cap; };
-typedef struct hc_object {
+enum tt_obj_type { TT_OBJ_FREE, TT_OBJ_FILE, TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE, TT_OBJ_THREAD,
+                   TT_OBJ_FIND, TT_OBJ_MAPPING, TT_OBJ_PROCESS, TT_OBJ_TIMER, TT_OBJ_IOCP, TT_OBJ_KEY, TT_OBJ_SOCKET };
+struct tt_waiter_list { tt_thread **v; int n, cap; };
+typedef struct tt_object {
     int type;
     int refs;
     char *name;
-    struct hc_waiter_list waiters;
+    struct tt_waiter_list waiters;
     union {
         struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; } file;
         struct { bool manual, signaled; } event;
         struct { pid_t owner; DWORD recursion; bool abandoned; } mutex;
         struct { LONG count, max; } sem;
-        struct { hc_thread *t; } thread;
+        struct { tt_thread *t; } thread;
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
         struct { int pidfd; pid_t pid; int status; bool exited; } process;
+        struct { void *node; } key;           /* registry key (registry.cpp) */
     } u;
-} hc_object;
+} tt_object;
 
-HANDLE hc_handle_alloc(hc_object *o);
-hc_object *hc_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
-void hc_object_release(hc_object *o);
-hc_object *hc_object_new(int type);
-bool hc_handle_close(HANDLE h);
-HANDLE hc_std_handle(int fd);
-DWORD hc_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable);
-DWORD hc_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));
-void hc_thread_wake(hc_thread *t);
-void hc_signal_object_locked(hc_object *o);
-extern pthread_mutex_t hc_sync_lock;
-void hc_thread_finished(hc_thread *t);
+HANDLE tt_handle_alloc(tt_object *o);
+tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
+void tt_object_release(tt_object *o);
+tt_object *tt_object_new(int type);
+bool tt_handle_close(HANDLE h);
+HANDLE tt_std_handle(int fd);
+DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable);
+DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));
+void tt_thread_wake(tt_thread *t);
+void tt_signal_object_locked(tt_object *o);
+extern pthread_mutex_t tt_sync_lock;
+void tt_thread_finished(tt_thread *t);
 
 /* ---- unicode / paths ---- */
-char  *hc_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */
-WCHAR *hc_u2w(const char *s, int len);          /* UTF-8 -> malloc'd UTF-16 */
-size_t hc_wcslen(const WCHAR *w);
-int    hc_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);  /* returns units written (or needed if out==NULL) */
-int    hc_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen);
-char  *hc_win_to_unix(const char *win);          /* malloc'd; resolves case-insensitively */
-char  *hc_unix_to_win(const char *unix_path);    /* malloc'd */
-extern char *hc_prefix;                           /* unix path of prefix root */
-char  *hc_env_get(const char *name);             /* Windows environment, malloc'd or NULL */
-void   hc_env_set(const char *name, const char *value);
-extern int hc_argc;
-extern char **hc_argv;
-DWORD hc_errno_to_win(int e);
+char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */
+WCHAR *tt_u2w(const char *s, int len);          /* UTF-8 -> malloc'd UTF-16 */
+size_t tt_wcslen(const WCHAR *w);
+int    tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);  /* returns units written (or needed if out==NULL) */
+int    tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen);
+char  *tt_win_to_unix(const char *win);          /* malloc'd; resolves case-insensitively */
+char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
+extern char *tt_prefix;                           /* unix path of prefix root */
+char  *tt_env_get(const char *name);             /* Windows environment, malloc'd or NULL */
+void   tt_env_set(const char *name, const char *value);
+extern int tt_argc;
+extern char **tt_argv;
+DWORD tt_errno_to_win(int e);
 
 /* ---- misc ---- */
-void hc_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-#define HC_TRACE(...) do { if (hc_debug) hc_log(__VA_ARGS__); } while (0)
-#define HC_FIXME(...) do { static int once_; if (!once_++) hc_log("fixme: " __VA_ARGS__); } while (0)
-uint64_t hc_monotonic_100ns(void);
-void hc_init_environment(int argc, char **argv, const char *exe_unix);
-extern char  *hc_cmdline_a;
-extern WCHAR *hc_cmdline_w;
-void hc_seh_init(void);
-void hc_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base);
-void hc_memory_unregister(void *base);
-int  hc_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel);
-int  hc_futex_wake(uint32_t *addr, int n);
+void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define TT_TRACE(...) do { if (tt_debug) tt_log(__VA_ARGS__); } while (0)
+#define TT_FIXME(...) do { static int once_; if (!once_++) tt_log("fixme: " __VA_ARGS__); } while (0)
+uint64_t tt_monotonic_100ns(void);
+void tt_init_environment(int argc, char **argv, const char *exe_unix);
+extern char  *tt_cmdline_a;
+extern WCHAR *tt_cmdline_w;
+void tt_seh_init(void);
+void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base);
+void tt_memory_unregister(void *base);
+int  tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel);
+int  tt_futex_wake(uint32_t *addr, int n);
 
 /* SEH entry points used from host code */
-void hc_raise_status(NTSTATUS code, DWORD flags);
+void tt_raise_status(NTSTATUS code, DWORD flags);
+void tt_registry_save(void);                  /* flush dirty hives (called at exit) */
+
+/* ---------------------------------------------------------------- C++ core idioms
+ * Rules (docs/LANGUAGE.md): no exceptions/RTTI, nothing here may be used from the
+ * signal handler, and hot futex paths stay hand-written. */
+#include <utility>
+#include <new>
+namespace tt {
+
+/* scoped pthread mutex; unlock() releases early */
+class ScopedLock {
+    pthread_mutex_t *m_;
+public:
+    explicit ScopedLock(pthread_mutex_t &m) : m_(&m) { pthread_mutex_lock(m_); }
+    ~ScopedLock() { if (m_) pthread_mutex_unlock(m_); }
+    void unlock() { if (m_) { pthread_mutex_unlock(m_); m_ = nullptr; } }
+    ScopedLock(const ScopedLock &) = delete;
+    ScopedLock &operator=(const ScopedLock &) = delete;
+};
+
+/* owning UTF-8 copy of a UTF-16 string (nullptr in, nullptr out) */
+class U8 {
+    char *s_;
+public:
+    explicit U8(const WCHAR *w, int len = -1) : s_(w ? tt_w2u(w, len) : nullptr) {}
+    ~U8() { free(s_); }
+    U8(U8 &&o) noexcept : s_(o.s_) { o.s_ = nullptr; }
+    U8(const U8 &) = delete;
+    U8 &operator=(const U8 &) = delete;
+    const char *c_str() const { return s_; }
+    operator const char *() const { return s_; }
+    char *release() { char *r = s_; s_ = nullptr; return r; }
+};
+
+/* owning UTF-16 copy of a UTF-8 string */
+class U16 {
+    WCHAR *w_;
+public:
+    explicit U16(const char *s, int len = -1) : w_(s ? tt_u2w(s, len) : nullptr) {}
+    ~U16() { free(w_); }
+    U16(U16 &&o) noexcept : w_(o.w_) { o.w_ = nullptr; }
+    U16(const U16 &) = delete;
+    U16 &operator=(const U16 &) = delete;
+    const WCHAR *c_str() const { return w_; }
+    operator const WCHAR *() const { return w_; }
+    WCHAR *release() { WCHAR *r = w_; w_ = nullptr; return r; }
+};
+
+/* owning malloc'd pointer */
+template <typename T> class Malloc {
+    T *p_;
+public:
+    explicit Malloc(T *p = nullptr) : p_(p) {}
+    ~Malloc() { free(p_); }
+    Malloc(const Malloc &) = delete;
+    Malloc &operator=(const Malloc &) = delete;
+    T *get() const { return p_; }
+    operator T *() const { return p_; }
+    T *release() { T *r = p_; p_ = nullptr; return r; }
+};
+
+/* reference to a kernel object; releases on scope exit */
+class Ref {
+    tt_object *p_;
+public:
+    Ref() : p_(nullptr) {}
+    explicit Ref(tt_object *o) : p_(o) {}
+    ~Ref() { if (p_) tt_object_release(p_); }
+    Ref(Ref &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    Ref &operator=(Ref &&o) noexcept { if (this != &o) { if (p_) tt_object_release(p_); p_ = o.p_; o.p_ = nullptr; } return *this; }
+    Ref(const Ref &) = delete;
+    Ref &operator=(const Ref &) = delete;
+    tt_object *operator->() const { return p_; }
+    tt_object *get() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+    tt_object *release() { tt_object *r = p_; p_ = nullptr; return r; }
+};
+inline Ref handle(HANDLE h, int type = 0) { return Ref(tt_handle_get(h, type)); }
+
+/* zeroed allocation without casts */
+template <typename T> inline T *zalloc(size_t n = 1) { return static_cast<T *>(calloc(n, sizeof(T))); }
+
+} /* namespace tt */

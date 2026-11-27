@@ -1,14 +1,17 @@
-# Halcyon
+# Titania
 
 A Wayland-native Windows compatibility runtime for x86-64 Linux, written from scratch. It
 has no X11, no XWayland and no wineserver. Direct3D comes from **DXVK** / **VKD3D-Proton**
 running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayland bridge.
 
-> Status: **early foundation**. The core runtime, the Wayland window manager, the Vulkan
-> bridge and DXVK's Direct3D 11 path work and are covered by tests. Many subsystems games
-> need (audio, gamepads, registry, networking) are not written yet. See
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §13. It is not a drop-in Wine replacement
-> today.
+> Status: **early but broadening**. The core runtime, the Wayland window manager, the
+> Vulkan bridge, DXVK's Direct3D 11 path, the registry, Winsock, WASAPI audio and XInput
+> gamepads work and are covered by tests. It is not a drop-in Wine replacement yet: MSVC
+> runtime builtins, overlapped I/O, CreateProcess and 32-bit apps are still missing. See
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §17.
+
+Written in a C++20 subset (no exceptions/RTTI across the Windows ABI). Why C++ and not C is
+explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 
 ![Direct3D 11 via DXVK on Wayland](docs/img/d3d11-dxvk-weston.png)
 
@@ -28,47 +31,61 @@ running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayla
 | `vulkan-1.dll` / `winevulkan.dll` bridge (633 commands, Vulkan 1.4 headers) | ✅ |
 | **Direct3D 11 via DXVK 3.2** (d3d11 + dxgi, swapchain, present) | ✅ |
 | Direct3D 12 via VKD3D-Proton | same bridge, not yet tested |
-| Registry, audio, gamepads, Winsock, CreateProcess, OpenGL, 32-bit apps | ❌ roadmap |
+| Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
+| Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`, option and error translation | ✅ (overlapped I/O: roadmap) |
+| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume) on PipeWire/PulseAudio | ✅ (capture, XAudio2 builtin: roadmap) |
+| Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx` | ✅ (WGI/DirectInput: roadmap) |
+| COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes | ✅ |
+| MSVC runtime builtins, overlapped I/O, CreateProcess, OpenGL, 32-bit apps | ❌ roadmap |
 
 ## Build
 
-Requirements: gcc, make, python3, `libwayland-dev`, `wayland-protocols`, `libxkbcommon-dev`,
-and a Vulkan loader + driver at runtime. Vulkan headers are vendored.
+Requirements: g++ (C++20), make, python3, `libwayland-dev`, `wayland-protocols`,
+`libxkbcommon-dev`, `libpulse-dev`, and a Vulkan loader + driver at runtime. Vulkan headers
+are vendored. Audio goes through PipeWire (pipewire-pulse) or PulseAudio.
 
 ```sh
-make                      # -> build/halcyon
+make                      # -> build/titania
 ```
 
-Tests need `mingw-w64` (and optionally `clang` for the `__try` test and `weston` for the
-headless Wayland tests):
+Tests need `mingw-w64`. Optional: `clang` for the `__try` test, `weston` for the headless
+Wayland tests, and `pulseaudio` + `pulseaudio-utils` (the runner starts a private server with
+a null sink and records it to check that the tone arrived):
 
 ```sh
 make check                                   # core + headless tests
-HALCYON_TEST_WESTON=1 make check             # + Wayland tests on a private headless Weston
-HALCYON_TEST_WESTON=1 HALCYON_DLL_PATH=/path/to/dxvk/x64 make check   # + Direct3D 11 via DXVK
+TITANIA_TEST_WESTON=1 make check             # + Wayland tests on a private headless Weston
+TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64 make check   # + Direct3D 11 via DXVK
 ```
 
 ## Run
 
 ```sh
-build/halcyon game.exe [args...]
+build/titania game.exe [args...]
 ```
 
 For Direct3D, put DXVK's `d3d11.dll`/`dxgi.dll` (or VKD3D-Proton's `d3d12.dll`/`d3d12core.dll`)
-next to the game, or point `HALCYON_DLL_PATH` at the folder that contains them. DXVK 3.2
+next to the game, or point `TITANIA_DLL_PATH` at the folder that contains them. DXVK 3.2
 needs `docs/dxvk-submission-timeout-race.patch`; without it the first submission can be
 misreported as a GPU hang.
 
 | Variable | Meaning |
 |---|---|
-| `HALCYON_PREFIX` | prefix directory (default `~/.local/share/halcyon/default`); `C:` is `$PREFIX/drive_c`, `Z:` is `/` |
-| `HALCYON_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables) |
-| `HALCYON_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
-| `HALCYON_STRICT` | abort on the first call to an unimplemented import |
-| `HALCYON_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |
-| `HALCYON_ALLOW_TEARING` | request async presentation (`tearing-control-v1`) |
+| `TITANIA_PREFIX` | prefix directory (default `~/.local/share/titania/default`); `C:` is `$PREFIX/drive_c`, `Z:` is `/` |
+| `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables) |
+| `TITANIA_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
+| `TITANIA_STRICT` | abort on the first call to an unimplemented import |
+| `TITANIA_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |
+| `TITANIA_ALLOW_TEARING` | request async presentation (`tearing-control-v1`) |
+| `TITANIA_AUDIO` | `null` = never connect to a sound server (silent real-time endpoint) |
+| `TITANIA_XINPUT` | `0` = disable gamepads |
+| `TITANIA_INPUT_DIR` | directory scanned for gamepads (default `/dev/input`; tests point it at FIFOs) |
 
-## Test results (this repository, headless Weston 13, Mesa 25.2 lavapipe)
+Gamepads need read access to `/dev/input/event*`. Desktop distributions grant it to the
+logged-in user for joysticks; rumble additionally needs write access, which the same rule
+gives.
+
+## Test results (this repository, headless Weston 13, Mesa 25.2 lavapipe, PulseAudio 16 null sink)
 
 ```
 == core runtime
@@ -76,6 +93,12 @@ misreported as a GPU hang.
   PASS  threads (sync objects, SRW, CV, TLS, waits)
   PASS  files (paths, case-insensitivity, find, CRT)
   PASS  cxx (C++ exceptions, std::thread)
+  PASS  registry (A/W, enum, RegGetValue, defaults)
+  PASS  registry persistence (second process)
+  PASS  sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)
+  PASS  audio (WASAPI over PulseAudio/PipeWire)
+  PASS  audio reached the sink (monitor capture has the tone)
+  PASS  xinput (evdev mapping, hotplug, rumble, two layouts)
   PASS  seh (__try/__except/__finally, HW faults)
 == window manager & Vulkan (headless)
   PASS  window (classes, messages, timers, SendMessage)
@@ -85,7 +108,7 @@ misreported as a GPU hang.
   PASS  vkclear (win32 surface -> wayland, FIFO)
   PASS  vkclear fullscreen 800x600 mode emulation
   PASS  d3d11clear (DXVK d3d11+dxgi)
-== 11 passed, 0 failed, 0 skipped
+== 17 passed, 0 failed, 0 skipped
 ```
 
 Mode emulation: the app runs at 800×600, and the compositor scales it to the 1280×720 output
@@ -96,18 +119,24 @@ with letterboxing:
 ## Layout
 
 ```
-src/loader.c     PE loader, builtin registry, unimplemented-import stubs
-src/process.c    TEB/PEB, threads, environment, command line, paths, entry point
-src/sync.c       handles, kernel objects, waits, futex-based user-mode primitives
-src/kernel32.c   memory, heap, time, system info, NLS, console, registry stubs
-src/file.c       files, directories, find, mappings, std handles
-src/seh.c        x64 unwinding, exception dispatch, signals -> SEH   (+ seh_asm.S)
-src/msvcrt.c     C runtime
-src/user32.c     windows, messages, input, monitors, display modes, DPI
-src/wayland.c    Wayland backend (xdg-shell, subsurfaces, viewporter, seat, outputs)
-src/vulkan.c     vulkan-1.dll bridge (+ gen/gen_vulkan.py generated thunks)
-src/misc.c       gdi32 (+D3DKMT), shell32, ole32, winmm, dwmapi, imm32, version, ...
-docs/            architecture, analysis prompt for Wine/Proton-GE, DXVK race patch
+src/loader.cpp    PE loader, builtin registry (incl. "#N" ordinals), unimplemented-import stubs
+src/process.cpp   TEB/PEB, threads, environment, command line, paths, entry point
+src/sync.cpp      handles, kernel objects, waits, futex-based user-mode primitives
+src/kernel32.cpp  memory, heap, time, system info, NLS, console
+src/file.cpp      files, directories, find, mappings, std handles
+src/seh.cpp       x64 unwinding, exception dispatch, signals -> SEH   (+ seh_asm.S)
+src/msvcrt.cpp    C runtime
+src/registry.cpp  advapi32 registry, persistent hives
+src/ws2_32.cpp    Winsock on BSD sockets
+src/audio.cpp     MMDevAPI/WASAPI on PulseAudio/PipeWire, avrt
+src/xinput.cpp    XInput on evdev
+src/user32.cpp    windows, messages, input, monitors, display modes, DPI
+src/wayland.cpp   Wayland backend (xdg-shell, subsurfaces, viewporter, seat, outputs)
+src/vulkan.cpp    vulkan-1.dll bridge (+ gen/gen_vulkan.py generated thunks)
+src/misc.cpp      gdi32 (+D3DKMT), shell32, ole32 (COM class registry), winmm, dwmapi, imm32, ...
+include/          titania.h (core types, tt:: helpers), user.h, com.h (COM base classes)
+tests/            Windows test programs (mingw), fake_pad.py, tone_check.py, run_tests.sh
+docs/             architecture, language choice, analysis prompt for Wine/Proton-GE, DXVK patch
 ```
 
 ## Notes
@@ -115,6 +144,6 @@ docs/            architecture, analysis prompt for Wine/Proton-GE, DXVK race pat
 - `docs/ANALYSIS_PROMPT.md` is a prompt for an AI agent to audit Wine upstream and Proton-GE
   for performance and compatibility improvements. Its findings feed the roadmap.
 - `docs/dxvk-submission-timeout-race.patch` fixes a DXVK 3.2 initialization race that this
-  runtime exposed. See ARCHITECTURE.md §12.
+  runtime exposed. See ARCHITECTURE.md §16.
 - Third-party: Vulkan headers (Apache-2.0/MIT, `third_party/vulkan`), `kde-output-order-v1.xml`
   (MIT-CMU, `third_party/protocols`).

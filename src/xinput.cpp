@@ -1,0 +1,552 @@
+/*
+ * XInput on Linux evdev.
+ *
+ * Gamepads are read straight from /dev/input/event* (logind's uaccess rules give the seat
+ * user access to joystick nodes, so this works under any Wayland compositor without root).
+ * Steam Input's virtual pads, xpad (Xbox), hid-playstation, hid-nintendo, xone/xpadneo
+ * all show up here, so one backend covers them.
+ *
+ *  - discovery: initial scan + inotify on the directory (IN_ATTRIB too: udev fixes the
+ *    permissions after the node appears); a node is a gamepad if it has BTN_SOUTH or
+ *    BTN_JOYSTICK plus ABS_X, so the motion/touchpad sub-devices of a DualSense are skipped
+ *  - mapping (positional, as XInput games expect): face buttons by position; xpad reports
+ *    the left button as 0x133, while Sony/Nintendo drivers follow the kernel gamepad spec
+ *    (0x133 = BTN_NORTH, top). Sticks are rescaled from their ABS ranges, Y inverted;
+ *    analog triggers from ABS_Z/RZ (or HAT2), digital BTN_TL2/TR2 otherwise; the d-pad
+ *    from HAT0 or BTN_DPAD_*
+ *  - rumble: FF_RUMBLE effect, left motor = strong (low frequency), right = weak
+ *  - user indices 0..3 are assigned on connect and kept until that pad disconnects
+ *
+ * The node is never grabbed, so Steam and the desktop keep seeing it. For testing,
+ * TITANIA_INPUT_DIR points the scanner somewhere else and a FIFO there acts as a synthetic
+ * device (text capability header, then struct input_event records; see tests/fake_pad.py).
+ */
+#include "titania.h"
+#include <linux/input.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <poll.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <bitset>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct XINPUT_GAMEPAD { WORD wButtons; BYTE bLeftTrigger, bRightTrigger; SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY; };
+struct XINPUT_STATE { DWORD dwPacketNumber; XINPUT_GAMEPAD Gamepad; };
+struct XINPUT_VIBRATION { WORD wLeftMotorSpeed, wRightMotorSpeed; };
+struct XINPUT_CAPABILITIES { BYTE Type, SubType; WORD Flags; XINPUT_GAMEPAD Gamepad; XINPUT_VIBRATION Vibration; };
+struct XINPUT_CAPABILITIES_EX { XINPUT_CAPABILITIES Capabilities; WORD VendorId, ProductId, VersionNumber, unk1; DWORD unk2; };
+struct XINPUT_BATTERY_INFORMATION { BYTE BatteryType, BatteryLevel; };
+struct XINPUT_KEYSTROKE { WORD VirtualKey; WCHAR Unicode; WORD Flags; BYTE UserIndex, HidCode; };
+static_assert(sizeof(XINPUT_STATE) == 16 && sizeof(XINPUT_CAPABILITIES) == 20 && sizeof(XINPUT_KEYSTROKE) == 8);
+
+enum : WORD {
+    DPAD_UP = 0x0001, DPAD_DOWN = 0x0002, DPAD_LEFT = 0x0004, DPAD_RIGHT = 0x0008, START = 0x0010, BACK = 0x0020,
+    LEFT_THUMB = 0x0040, RIGHT_THUMB = 0x0080, LEFT_SHOULDER = 0x0100, RIGHT_SHOULDER = 0x0200, GUIDE = 0x0400,
+    BTN_A_ = 0x1000, BTN_B_ = 0x2000, BTN_X_ = 0x4000, BTN_Y_ = 0x8000,
+};
+#define ERROR_DEVICE_NOT_CONNECTED 1167
+#define ERROR_EMPTY 4306
+#define ERROR_BAD_ARGUMENTS 160
+#define TRIGGER_THRESHOLD 30
+
+struct Pad {
+    int fd = -1;
+    bool synthetic = false;
+    std::string path, name;
+    FILE *fflog = nullptr;
+    uint16_t vendor = 0, product = 0, version = 0;
+    struct { int min = 0, max = 0; bool present = false; } abs[ABS_CNT];
+    std::bitset<KEY_CNT> keys;
+    bool ff = false, spec_layout = false, analog_lt = false, analog_rt = false;
+    int ff_id = -1;
+    XINPUT_VIBRATION vib = {};
+    UINT64 ff_armed_at = 0;
+    int slot = -1;
+    /* staged by events, published at SYN_REPORT */
+    XINPUT_GAMEPAD pend = {};
+    WORD pend_btn = 0;
+    int hat_x = 0, hat_y = 0;
+    bool guide_pend = false;
+    /* published */
+    XINPUT_GAMEPAD cur = {};
+    bool guide = false;
+    DWORD packet = 0;
+};
+
+struct {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_once_t once = PTHREAD_ONCE_INIT;
+    std::string dir;
+    int ino = -1;
+    std::vector<Pad *> pads;
+    Pad *slot[4] = {};
+    bool enabled = true;
+    std::vector<XINPUT_KEYSTROKE> keyq[4];
+} xi;
+
+UINT64 now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (UINT64)t.tv_sec * 1000 + (UINT64)t.tv_nsec / 1000000; }
+
+/* ------------------------------------------------------------------ mapping */
+
+SHORT stick(const Pad &p, int code, int v, bool invert)
+{
+    int lo = p.abs[code].min, hi = p.abs[code].max;
+    if (hi <= lo) return 0;
+    long long n = ((long long)(v - lo) * 65535) / (hi - lo) - 32768;
+    if (invert) n = -n;   /* evdev: down is positive; XInput: up is positive */
+    if (n < -32768) n = -32768;
+    if (n > 32767) n = 32767;
+    return (SHORT)n;
+}
+BYTE trigger(const Pad &p, int code, int v)
+{
+    int lo = p.abs[code].min, hi = p.abs[code].max;
+    if (hi <= lo) return 0;
+    long long n = ((long long)(v - lo) * 255) / (hi - lo);
+    return (BYTE)(n < 0 ? 0 : n > 255 ? 255 : n);
+}
+
+WORD key_bit(const Pad &p, int code)
+{
+    switch (code) {
+    case BTN_SOUTH: return BTN_A_;
+    case BTN_EAST: return BTN_B_;
+    case 0x133: return p.spec_layout ? BTN_Y_ : BTN_X_;   /* BTN_NORTH / xpad's BTN_X */
+    case 0x134: return p.spec_layout ? BTN_X_ : BTN_Y_;   /* BTN_WEST / xpad's BTN_Y */
+    case BTN_TL: return LEFT_SHOULDER;
+    case BTN_TR: return RIGHT_SHOULDER;
+    case BTN_SELECT: return BACK;
+    case BTN_START: return START;
+    case BTN_MODE: return GUIDE;
+    case BTN_THUMBL: return LEFT_THUMB;
+    case BTN_THUMBR: return RIGHT_THUMB;
+    case BTN_DPAD_UP: return DPAD_UP;
+    case BTN_DPAD_DOWN: return DPAD_DOWN;
+    case BTN_DPAD_LEFT: return DPAD_LEFT;
+    case BTN_DPAD_RIGHT: return DPAD_RIGHT;
+    }
+    return 0;
+}
+
+void apply(Pad &p, int type, int code, int v)
+{
+    if (type == EV_KEY) {
+        if (code == BTN_TL2 && !p.analog_lt) { p.pend.bLeftTrigger = v ? 255 : 0; return; }
+        if (code == BTN_TR2 && !p.analog_rt) { p.pend.bRightTrigger = v ? 255 : 0; return; }
+        WORD b = key_bit(p, code);
+        if (b == GUIDE) p.guide_pend = v;
+        else if (b) p.pend_btn = v ? (p.pend_btn | b) : (p.pend_btn & ~b);
+    } else if (type == EV_ABS) {
+        switch (code) {
+        case ABS_X: p.pend.sThumbLX = stick(p, code, v, false); break;
+        case ABS_Y: p.pend.sThumbLY = stick(p, code, v, true); break;
+        case ABS_RX: p.pend.sThumbRX = stick(p, code, v, false); break;
+        case ABS_RY: p.pend.sThumbRY = stick(p, code, v, true); break;
+        case ABS_Z: case ABS_HAT2Y: if (p.analog_lt) p.pend.bLeftTrigger = trigger(p, code, v); break;
+        case ABS_RZ: case ABS_HAT2X: if (p.analog_rt) p.pend.bRightTrigger = trigger(p, code, v); break;
+        case ABS_HAT0X: p.hat_x = v < 0 ? -1 : v > 0; break;
+        case ABS_HAT0Y: p.hat_y = v < 0 ? -1 : v > 0; break;
+        }
+    }
+}
+
+const WORD vk_for_bit[16] = { 0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817,
+                              0x5805, 0x5804, 0, 0, 0x5800, 0x5801, 0x5802, 0x5803 };
+
+void push_key(int slot, WORD vk, bool down)
+{
+    auto &q = xi.keyq[slot];
+    if (q.size() >= 64) q.erase(q.begin());
+    q.push_back({ vk, 0, (WORD)(down ? 1 : 2), (BYTE)slot, 0 });
+}
+
+void commit(Pad &p)
+{
+    XINPUT_GAMEPAD n = p.pend;
+    n.wButtons = p.pend_btn;
+    if (p.hat_x < 0) n.wButtons |= DPAD_LEFT;
+    if (p.hat_x > 0) n.wButtons |= DPAD_RIGHT;
+    if (p.hat_y < 0) n.wButtons |= DPAD_UP;
+    if (p.hat_y > 0) n.wButtons |= DPAD_DOWN;
+    if (!memcmp(&n, &p.cur, sizeof n) && p.guide == p.guide_pend) return;
+    if (p.slot >= 0) {   /* XInputGetKeystroke events */
+        WORD diff = n.wButtons ^ p.cur.wButtons;
+        for (int b = 0; b < 16; b++)
+            if ((diff & (1 << b)) && vk_for_bit[b]) push_key(p.slot, vk_for_bit[b], n.wButtons & (1 << b));
+        if ((n.bLeftTrigger > TRIGGER_THRESHOLD) != (p.cur.bLeftTrigger > TRIGGER_THRESHOLD)) push_key(p.slot, 0x5806, n.bLeftTrigger > TRIGGER_THRESHOLD);
+        if ((n.bRightTrigger > TRIGGER_THRESHOLD) != (p.cur.bRightTrigger > TRIGGER_THRESHOLD)) push_key(p.slot, 0x5807, n.bRightTrigger > TRIGGER_THRESHOLD);
+    }
+    p.cur = n;
+    p.guide = p.guide_pend;
+    p.packet++;
+}
+
+/* ------------------------------------------------------------------ rumble */
+
+void rumble(Pad &p)
+{
+    WORD strong = xi.enabled ? p.vib.wLeftMotorSpeed : 0, weak = xi.enabled ? p.vib.wRightMotorSpeed : 0;
+    if (p.synthetic) {
+        if (p.fflog) { fprintf(p.fflog, "rumble %u %u\n", strong, weak); fflush(p.fflog); }
+        return;
+    }
+    if (!p.ff) return;
+    if (!strong && !weak) {
+        if (p.ff_id >= 0) { struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)p.ff_id; e.value = 0; (void)!write(p.fd, &e, sizeof e); }
+        p.ff_armed_at = 0;
+        return;
+    }
+    struct ff_effect fe = {};
+    fe.type = FF_RUMBLE;
+    fe.id = (int16_t)p.ff_id;
+    fe.u.rumble.strong_magnitude = strong;
+    fe.u.rumble.weak_magnitude = weak;
+    fe.replay.length = 0xFFFF;   /* re-armed by the input thread while active: XInput vibration lasts until changed */
+    if (ioctl(p.fd, EVIOCSFF, &fe) < 0) { TT_TRACE("xinput: EVIOCSFF failed on %s: %s\n", p.path.c_str(), strerror(errno)); return; }
+    p.ff_id = fe.id;
+    struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)fe.id; e.value = 1;
+    (void)!write(p.fd, &e, sizeof e);
+    p.ff_armed_at = now_ms();
+}
+
+/* ------------------------------------------------------------------ device probing */
+
+#define TEST_BIT(a, b) ((a)[(b) / 8] & (1 << ((b) % 8)))
+
+bool probe_evdev(Pad &p)
+{
+    uint8_t keyb[KEY_CNT / 8 + 1] = {}, absb[ABS_CNT / 8 + 1] = {}, ffb[FF_CNT / 8 + 1] = {};
+    if (ioctl(p.fd, EVIOCGBIT(EV_KEY, sizeof keyb), keyb) < 0) return false;
+    ioctl(p.fd, EVIOCGBIT(EV_ABS, sizeof absb), absb);
+    if (!(TEST_BIT(keyb, BTN_SOUTH) || TEST_BIT(keyb, BTN_JOYSTICK)) || !TEST_BIT(absb, ABS_X)) return false;
+    for (int k = 0; k < KEY_CNT; k++) if (TEST_BIT(keyb, k)) p.keys.set(k);
+    for (int a = 0; a < ABS_CNT; a++) {
+        struct input_absinfo ai;
+        if (TEST_BIT(absb, a) && ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) { p.abs[a].min = ai.minimum; p.abs[a].max = ai.maximum; p.abs[a].present = true; }
+    }
+    if (ioctl(p.fd, EVIOCGBIT(EV_FF, sizeof ffb), ffb) >= 0) p.ff = TEST_BIT(ffb, FF_RUMBLE);
+    struct input_id id;
+    if (ioctl(p.fd, EVIOCGID, &id) >= 0) { p.vendor = id.vendor; p.product = id.product; p.version = id.version; }
+    char name[128] = "";
+    ioctl(p.fd, EVIOCGNAME(sizeof name - 1), name);
+    p.name = name;
+    return true;
+}
+
+/* current state of an evdev node, so pads held at startup report correctly */
+void sync_evdev(Pad &p)
+{
+    uint8_t keys[KEY_CNT / 8 + 1] = {};
+    if (ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0)
+        for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0);
+    for (int a = 0; a < ABS_CNT; a++) {
+        struct input_absinfo ai;
+        if (p.abs[a].present && ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) apply(p, EV_ABS, a, ai.value);
+    }
+}
+
+/* synthetic test device: text header up to "end", then input_event records */
+bool probe_synthetic(Pad &p)
+{
+    std::string hdr;
+    UINT64 deadline = now_ms() + 3000;
+    while (hdr.size() < 4096 && (hdr.size() < 4 || hdr.compare(hdr.size() - 4, 4, "end\n"))) {
+        struct pollfd pf = { p.fd, POLLIN, 0 };
+        if (now_ms() > deadline) return false;
+        if (poll(&pf, 1, 100) <= 0) continue;
+        char c;
+        ssize_t r = read(p.fd, &c, 1);
+        if (r == 1) hdr += c;
+        else if (r == 0) usleep(10000);   /* writer not connected yet */
+        else if (errno != EAGAIN) return false;
+    }
+    if (hdr.compare(0, 11, "TITANIA-PAD")) return false;
+    size_t pos = 0;
+    while (pos < hdr.size()) {
+        size_t e = hdr.find('\n', pos);
+        std::string line = hdr.substr(pos, e - pos);
+        pos = e + 1;
+        unsigned a, b; int lo, hi;
+        if (!line.compare(0, 5, "name ")) p.name = line.substr(5);
+        else if (sscanf(line.c_str(), "id %x %x", &a, &b) == 2) { p.vendor = (uint16_t)a; p.product = (uint16_t)b; }
+        else if (sscanf(line.c_str(), "abs %i %i %i", (int *)&a, &lo, &hi) == 3 && a < ABS_CNT) { p.abs[a].min = lo; p.abs[a].max = hi; p.abs[a].present = true; }
+        else if (!line.compare(0, 4, "key ")) {
+            const char *s = line.c_str() + 4; char *end;
+            for (long k; (k = strtol(s, &end, 0)), end != s; s = end) if (k >= 0 && k < KEY_CNT) p.keys.set(k);
+        } else if (line == "ff") p.ff = true;
+    }
+    if (p.ff) p.fflog = fopen((p.path + ".ff").c_str(), "a");
+    return true;
+}
+
+void open_device(const std::string &path)
+{
+    for (Pad *q : xi.pads) if (q->path == path) return;
+    struct stat st;
+    if (stat(path.c_str(), &st) < 0) return;
+    Pad *p = new Pad();
+    p->path = path;
+    p->synthetic = S_ISFIFO(st.st_mode);
+    if (p->synthetic) p->fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    else {
+        p->fd = open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);   /* write access is only needed for rumble */
+        if (p->fd < 0) p->fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    }
+    if (p->fd < 0 || !(p->synthetic ? probe_synthetic(*p) : probe_evdev(*p))) {
+        if (p->fd >= 0) close(p->fd);
+        delete p;
+        return;
+    }
+    /* Sony and Nintendo drivers follow the kernel gamepad spec (0x133 = top button) */
+    p->spec_layout = p->vendor == 0x054C || p->vendor == 0x057E;
+    p->analog_lt = p->abs[ABS_Z].present || p->abs[ABS_HAT2Y].present;
+    p->analog_rt = p->abs[ABS_RZ].present || p->abs[ABS_HAT2X].present;
+    if (!p->synthetic) sync_evdev(*p);
+    pthread_mutex_lock(&xi.lock);
+    for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
+    commit(*p);
+    xi.pads.push_back(p);
+    pthread_mutex_unlock(&xi.lock);
+    tt_log("xinput: %s \"%s\" (%04x:%04x%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product, p->ff ? ", rumble" : "", p->slot);
+}
+
+void close_device(Pad *p)   /* xi.lock held */
+{
+    tt_log("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
+    if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); }
+    for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
+    if (p->fflog) fclose(p->fflog);
+    close(p->fd);
+    delete p;
+}
+
+void scan_dir()
+{
+    DIR *d = opendir(xi.dir.c_str());
+    if (!d) return;
+    std::vector<std::string> names;
+    while (struct dirent *e = readdir(d)) if (!strncmp(e->d_name, "event", 5) && !strchr(e->d_name, '.')) names.push_back(e->d_name);
+    closedir(d);
+    for (auto &n : names) open_device(xi.dir + "/" + n);
+}
+
+void *input_thread(void *)
+{
+    std::vector<pollfd> pf;
+    std::vector<Pad *> who;
+    for (;;) {
+        pf.clear(); who.clear();
+        if (xi.ino >= 0) { pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr); }
+        pthread_mutex_lock(&xi.lock);
+        for (Pad *p : xi.pads) { pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p); }
+        /* keep vibration going: effects are uploaded with a 65 s duration */
+        UINT64 now = now_ms();
+        for (Pad *p : xi.pads) if (p->ff_armed_at && now - p->ff_armed_at > 30000) rumble(*p);
+        pthread_mutex_unlock(&xi.lock);
+
+        if (poll(pf.data(), pf.size(), 250) <= 0) continue;
+        for (size_t i = 0; i < pf.size(); i++) {
+            if (!pf[i].revents) continue;
+            if (!who[i]) {   /* inotify: new or changed nodes; removal shows up as ENODEV/EOF on read */
+                char buf[4096];
+                ssize_t n = read(xi.ino, buf, sizeof buf);
+                for (ssize_t off = 0; off < n;) {
+                    auto *ev = (struct inotify_event *)(buf + off);
+                    if (ev->len && !strncmp(ev->name, "event", 5) && !strchr(ev->name, '.') && (ev->mask & (IN_CREATE | IN_ATTRIB | IN_MOVED_TO)))
+                        open_device(xi.dir + "/" + ev->name);
+                    off += (ssize_t)sizeof *ev + ev->len;
+                }
+                continue;
+            }
+            Pad *p = who[i];
+            struct input_event evs[64];
+            ssize_t r = read(p->fd, evs, sizeof evs);
+            pthread_mutex_lock(&xi.lock);
+            bool alive = false;
+            for (Pad *q : xi.pads) alive = alive || q == p;
+            if (!alive) { pthread_mutex_unlock(&xi.lock); continue; }
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { close_device(p); pthread_mutex_unlock(&xi.lock); continue; }
+            for (ssize_t k = 0; k < r / (ssize_t)sizeof *evs; k++) {
+                const input_event &e = evs[k];
+                if (e.type == EV_SYN && e.code == SYN_REPORT) commit(*p);
+                else if (e.type == EV_SYN && e.code == SYN_DROPPED && !p->synthetic) sync_evdev(*p);
+                else apply(*p, e.type, e.code, e.value);
+            }
+            pthread_mutex_unlock(&xi.lock);
+        }
+    }
+    return nullptr;
+}
+
+void start()
+{
+    const char *off = getenv("TITANIA_XINPUT");
+    if (off && !strcmp(off, "0")) return;
+    const char *d = getenv("TITANIA_INPUT_DIR");
+    xi.dir = d && *d ? d : "/dev/input";
+    xi.ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (xi.ino >= 0 && inotify_add_watch(xi.ino, xi.dir.c_str(), IN_CREATE | IN_ATTRIB | IN_MOVED_TO) < 0) {
+        TT_TRACE("xinput: cannot watch %s (%s); hotplug disabled\n", xi.dir.c_str(), strerror(errno));
+        close(xi.ino); xi.ino = -1;
+    }
+    scan_dir();
+    pthread_t th;
+    pthread_create(&th, nullptr, input_thread, nullptr);
+    pthread_detach(th);
+}
+
+Pad *pad_locked(DWORD i)
+{
+    pthread_once(&xi.once, start);
+    pthread_mutex_lock(&xi.lock);
+    return i < 4 ? xi.slot[i] : nullptr;
+}
+
+DWORD get_state(DWORD i, XINPUT_STATE *s, bool ex)
+{
+    if (i >= 4 || !s) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
+    if (p) {
+        s->dwPacketNumber = p->packet;
+        if (xi.enabled) {
+            s->Gamepad = p->cur;
+            if (ex && p->guide) s->Gamepad.wButtons |= GUIDE;
+        } else memset(&s->Gamepad, 0, sizeof s->Gamepad);   /* XInputEnable(FALSE): neutral state */
+        r = 0;
+    }
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+
+} // namespace
+
+static WINAPI DWORD tt_XInputGetState(DWORD i, XINPUT_STATE *s) { return get_state(i, s, false); }
+static WINAPI DWORD tt_XInputGetStateEx(DWORD i, XINPUT_STATE *s) { return get_state(i, s, true); }
+
+static WINAPI DWORD tt_XInputSetState(DWORD i, XINPUT_VIBRATION *v)
+{
+    if (i >= 4 || !v) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
+    if (p) { p->vib = *v; rumble(*p); r = 0; }
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+
+static void fill_caps(const Pad *p, XINPUT_CAPABILITIES *c)
+{
+    memset(c, 0, sizeof *c);
+    c->Type = 1;      /* XINPUT_DEVTYPE_GAMEPAD */
+    c->SubType = 1;   /* XINPUT_DEVSUBTYPE_GAMEPAD */
+    c->Flags = p->ff ? 0x0001 : 0;   /* XINPUT_CAPS_FFB_SUPPORTED */
+    c->Gamepad.wButtons = 0xF3FF;
+    c->Gamepad.bLeftTrigger = c->Gamepad.bRightTrigger = 0xFF;
+    c->Gamepad.sThumbLX = c->Gamepad.sThumbLY = c->Gamepad.sThumbRX = c->Gamepad.sThumbRY = (SHORT)0xFFC0;
+    if (p->ff) c->Vibration.wLeftMotorSpeed = c->Vibration.wRightMotorSpeed = 0xFFFF;
+}
+
+static WINAPI DWORD tt_XInputGetCapabilities(DWORD i, DWORD flags, XINPUT_CAPABILITIES *c)
+{
+    if (i >= 4 || !c || (flags & ~1u)) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
+    if (p) { fill_caps(p, c); r = 0; }
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+
+static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, XINPUT_CAPABILITIES_EX *c)
+{
+    (void)unk;
+    if (i >= 4 || !c || (flags & ~1u)) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
+    if (p) {
+        memset(c, 0, sizeof *c);
+        fill_caps(p, &c->Capabilities);
+        c->VendorId = p->vendor; c->ProductId = p->product; c->VersionNumber = p->version;
+        r = 0;
+    }
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+
+static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BATTERY_INFORMATION *b)
+{
+    if (i >= 4 || !b) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
+    if (p) {
+        if (type == 0) { b->BatteryType = 1; b->BatteryLevel = 3; }   /* gamepad: BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL */
+        else { b->BatteryType = 0; b->BatteryLevel = 0; }             /* headset: BATTERY_TYPE_DISCONNECTED */
+        r = 0;
+    }
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+
+static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTROKE *k)
+{
+    (void)reserved;
+    if (!k || (i >= 4 && i != 0xFF)) return ERROR_BAD_ARGUMENTS;
+    pad_locked(0);
+    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
+    for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
+        if (!xi.slot[s]) continue;
+        if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
+        if (xi.enabled && !xi.keyq[s].empty()) { *k = xi.keyq[s].front(); xi.keyq[s].erase(xi.keyq[s].begin()); r = 0; break; }
+    }
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+
+static WINAPI void tt_XInputEnable(BOOL e)
+{
+    pad_locked(0);
+    xi.enabled = e;
+    for (Pad *p : xi.pads) rumble(*p);   /* disabling stops motors; enabling restores the last vibration */
+    pthread_mutex_unlock(&xi.lock);
+}
+
+struct GUID_ { DWORD a; WORD b, c; BYTE d[8]; };
+static WINAPI DWORD tt_XInputGetDSoundAudioDeviceGuids(DWORD i, GUID_ *render, GUID_ *capture)
+{
+    if (i >= 4 || !render || !capture) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    pthread_mutex_unlock(&xi.lock);
+    if (!p) return ERROR_DEVICE_NOT_CONNECTED;
+    memset(render, 0, sizeof *render); memset(capture, 0, sizeof *capture);   /* no headset */
+    return 0;
+}
+static WINAPI DWORD tt_XInputGetAudioDeviceIds(DWORD i, LPWSTR render, UINT *rn, LPWSTR capture, UINT *cn)
+{
+    (void)render; (void)capture;
+    if (i >= 4) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    pthread_mutex_unlock(&xi.lock);
+    if (!p) return ERROR_DEVICE_NOT_CONNECTED;
+    if (rn) *rn = 0;
+    if (cn) *cn = 0;
+    return 0;
+}
+static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
+{ (void)i; (void)flags; (void)ev; TT_FIXME("XInputWaitForGuideButton\n"); return 0; }
+static WINAPI DWORD tt_XInputCancelGuideButtonWait(DWORD i) { (void)i; return 0; }
+static WINAPI DWORD tt_XInputPowerOffController(DWORD i) { (void)i; return 0; }
+static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info) { (void)i; (void)info; return 50; /* ERROR_NOT_SUPPORTED */ }
+
+TT_EXPORTS("xinput", xinput,
+    TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputGetBatteryInformation), TT_X(XInputGetKeystroke),
+    TT_X(XInputEnable), TT_X(XInputGetDSoundAudioDeviceGuids), TT_X(XInputGetAudioDeviceIds), TT_X(XInputGetStateEx),
+    TT_X(XInputGetCapabilitiesEx),
+    { "#100", (void *)tt_XInputGetStateEx }, { "#101", (void *)tt_XInputWaitForGuideButton },
+    { "#102", (void *)tt_XInputCancelGuideButtonWait }, { "#103", (void *)tt_XInputPowerOffController },
+    { "#104", (void *)tt_XInputGetBaseBusInformation }, { "#108", (void *)tt_XInputGetCapabilitiesEx })
