@@ -507,7 +507,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         o->LowestPhysicalPageNumber = 1; o->HighestPhysicalPageNumber = pages; o->AllocationGranularity = 0x10000;
         o->MinimumUserModeAddress = 0x10000;
         { extern uintptr_t tt_max_app_address(void); o->MaximumUserModeAddress = (ULONG_PTR)tt_max_app_address(); }
-        int n = get_nprocs(); o->ActiveProcessorsAffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        int n = tt_ncpus(); o->ActiveProcessorsAffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         o->NumberOfProcessors = (char)n;
         return ST_SUCCESS;
     }
@@ -520,7 +520,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         return ST_SUCCESS;
     }
     case 8: {   /* SystemProcessorPerformanceInformation: one entry per CPU from /proc/stat */
-        int n = get_nprocs();
+        int n = tt_ncpus();
         if (!need(48 * (ULONG)n)) return ST_INFO_LENGTH_MISMATCH;
         memset(b, 0, 48 * (size_t)n);
         FILE *f = fopen("/proc/stat", "r");
@@ -586,7 +586,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         memset(o, 0, sizeof *o);
         o->ExitStatus = 0x103;                    /* STATUS_PENDING: still running */
         o->PebBaseAddress = tt_peb;
-        int n = get_nprocs(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         o->BasePriority = 8;
         o->UniqueProcessId = (ULONG_PTR)getpid(); o->InheritedFromUniqueProcessId = (ULONG_PTR)getppid();
         return ST_SUCCESS;
@@ -650,7 +650,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         o->ExitStatus = t->finished ? (LONG)t->exit_code : 0x103;
         o->TebBaseAddress = t->teb;
         o->UniqueProcess = (ULONG_PTR)getpid(); o->UniqueThread = (ULONG_PTR)t->tid;
-        int n = get_nprocs(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         o->Priority = 8; o->BasePriority = 8;
         return ST_SUCCESS;
     }

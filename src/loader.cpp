@@ -98,7 +98,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
-    { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
+    { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
     /* C runtime */
     { "msvcrt", "msvcrt" },
     /* windowing, shell, COM */
@@ -426,6 +426,9 @@ bool tt_dll_dir_remove(void *cookie)
  * Wine's Unix side (pure Windows code on top of APIs Titania implements). Directories: the
  * colon-separated TITANIA_WINE_DLLS, else a system Wine (/usr/lib/wine/<arch>-windows, lib64,
  * /opt/wine*). Only the listed DLLs are taken from there. */
+bool tt_wine_allow_d3d;   /* PROTON_USE_WINED3D: Wine's Direct3D DLLs (wined3d on OpenGL) are eligible too */
+int tt_proton_search(const char *fname, char *out, size_t n);
+std::vector<std::string> tt_proton_wine_dirs(void);
 static bool wine_dll_allowed(const char *fname)
 {
     static const char *const ok[] = {
@@ -437,10 +440,14 @@ static bool wine_dll_allowed(const char *fname)
     l[i] = 0;
     for (int k = 0; ok[k]; k++) if (!strcmp(l, ok[k])) return true;
     for (int k = 0; prefixes[k]; k++) if (!strncmp(l, prefixes[k], strlen(prefixes[k]))) return true;
+    static const char *const d3d[] = { "d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll", "ddraw.dll", NULL };
+    if (tt_wine_allow_d3d) for (int k = 0; d3d[k]; k++) if (!strcmp(l, d3d[k])) return true;
     return false;
 }
 static bool search_wine_dll(const char *fname, char *out, size_t outsz)
 {
+    static bool proton_checked;
+    if (!proton_checked) { proton_checked = true; tt_proton_wine_dirs(); }   /* sets tt_wine_allow_d3d for PROTON_USE_WINED3D */
     if (!wine_dll_allowed(fname)) return false;
     const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
     const char *env = getenv("TITANIA_WINE_DLLS");
@@ -451,6 +458,8 @@ static bool search_wine_dll(const char *fname, char *out, size_t outsz)
         free(copy);
         return false;
     }
+    for (const std::string &d : tt_proton_wine_dirs())   /* an installed Proton's Wine */
+        if (file_exists_ci(d.c_str(), fname, out, outsz)) { TT_TRACE("using Proton's %s\n", out); return true; }
     const char *roots[] = { "/usr/lib/wine", "/usr/lib64/wine", "/usr/local/lib/wine", "/opt/wine-staging/lib/wine",
                             "/opt/wine-stable/lib/wine", "/opt/wine-devel/lib/wine", NULL };
     for (int i = 0; roots[i]; i++) {
@@ -475,6 +484,10 @@ static bool search_dll(const char *name, char *out, size_t outsz)
         for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
             if (file_exists_ci(d, fname, out, outsz)) { free(copy); return true; }
         free(copy);
+    }
+    switch (tt_proton_search(fname, out, outsz)) {   /* DXVK, VKD3D-Proton, dxvk-nvapi, d7vk of an installed Proton */
+    case 1: return true;
+    case -1: return false;   /* disabled by a PROTON_* switch */
     }
     char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/system32", tt_prefix);
     if (file_exists_ci(sys, fname, out, outsz)) return true;

@@ -166,7 +166,7 @@ static unsigned cores(void)
         bool dup = false; for (auto &x : seen) if (x == k) dup = true;
         if (!dup) seen.push_back(k);
     }
-    return seen.empty() ? (unsigned)get_nprocs() : (unsigned)seen.size();
+    return seen.empty() ? (unsigned)tt_ncpus() : (unsigned)seen.size();
 }
 static std::string wmi_date(const std::string &mmddyyyy)   /* BIOS date "MM/DD/YYYY" -> CIM datetime */
 {
@@ -194,8 +194,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "SocketDesignation", "CPU0");
         add_i(o, "NumberOfCores", cores());
         add_i(o, "NumberOfEnabledCore", cores());
-        add_i(o, "NumberOfLogicalProcessors", (unsigned)get_nprocs());
-        add_i(o, "ThreadCount", (unsigned)get_nprocs());
+        add_i(o, "NumberOfLogicalProcessors", (unsigned)tt_ncpus());
+        add_i(o, "ThreadCount", (unsigned)tt_ncpus());
         std::string mhz = read_line("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
         add_i(o, "MaxClockSpeed", mhz.empty() ? 3000 : atoll(mhz.c_str()) / 1000);
         add_i(o, "CurrentClockSpeed", mhz.empty() ? 3000 : atoll(mhz.c_str()) / 1000);
@@ -260,7 +260,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         free(user);
         add_u64(o, "TotalPhysicalMemory", total);
         add_i(o, "NumberOfProcessors", 1);
-        add_i(o, "NumberOfLogicalProcessors", (unsigned)get_nprocs());
+        add_i(o, "NumberOfLogicalProcessors", (unsigned)tt_ncpus());
         add_b(o, "PartOfDomain", false);
         add_i(o, "DomainRole", 0, CIM_UINT16);
         add_i(o, "PCSystemType", 1, CIM_UINT16);

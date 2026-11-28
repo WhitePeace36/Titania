@@ -564,6 +564,7 @@ struct tt_inherit_entry {
     uint64_t a __attribute__((aligned(8))), b;   /* mapping: size, protection; process: pid (8-aligned: 32- and 64-bit processes share it) */
     uint32_t path_off, pad;                   /* file: UTF-8 unix path (0: none); pad: granted access (0: unrestricted) */
 };
+int tt_ncpus(void);   /* CPUs the process may run on (affinity mask; PROTON_CPU_TOPOLOGY narrows it) */
 extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */
 void tt_spawn_child_init(void);         /* main(): pick up the shared page */
 void tt_spawn_child_wait_resume(void);  /* before the entry point: honour CREATE_SUSPENDED */

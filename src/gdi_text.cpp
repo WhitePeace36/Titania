@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <string>
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
@@ -251,15 +252,27 @@ extern "C++" void tt_fonts_dir_sync(void)
     time_t newest = 0;
     const char *home = getenv("HOME");
     std::string hosts[] = { "/usr/share/fonts", "/usr/local/share/fonts", home ? std::string(home) + "/.local/share/fonts" : "", home ? std::string(home) + "/.fonts" : "" };
+    extern std::string tt_proton_fonts_dir(void);
+    std::string pf = tt_proton_fonts_dir();
     for (auto &h : hosts) { struct stat hs; if (!h.empty() && !stat(h.c_str(), &hs) && hs.st_mtime > newest) newest = hs.st_mtime; }
+    { struct stat ps; if (!pf.empty() && !stat(pf.c_str(), &ps) && ps.st_mtime > newest) newest = ps.st_mtime; }
     if (have && st.st_mtime >= newest) return;
     mkdir(dir, 0755);
+    int linked = 0;
+    if (!pf.empty()) if (DIR *d = opendir(pf.c_str())) {   /* Proton's metric-compatible arial.ttf, times.ttf, msgothic.ttc ... */
+        while (dirent *e = readdir(d)) {
+            const char *ext = strrchr(e->d_name, '.');
+            if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".ttc") && strcasecmp(ext, ".otf"))) continue;
+            std::string link = std::string(dir) + "/" + e->d_name, target = pf + "/" + e->d_name;
+            if (!symlink(target.c_str(), link.c_str())) linked++;
+        }
+        closedir(d);
+    }
     FcConfig *cfg = FcInitLoadConfigAndFonts();
     if (!cfg) return;
     FcPattern *pat = FcPatternCreate();
     FcObjectSet *os = FcObjectSetBuild(FC_FILE, (char *)nullptr);
     FcFontSet *set = FcFontList(cfg, pat, os);
-    int linked = 0;
     for (int i = 0; set && i < set->nfont; i++) {
         FcChar8 *file = nullptr;
         if (FcPatternGetString(set->fonts[i], FC_FILE, 0, &file) != FcResultMatch) continue;

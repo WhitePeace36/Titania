@@ -399,7 +399,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     tt_env_set("PATHEXT", ".COM;.EXE;.BAT;.CMD");
     tt_env_set("OS", "Windows_NT");
     tt_env_set("PROCESSOR_ARCHITECTURE", "AMD64");
-    snprintf(buf, sizeof buf, "%d", get_nprocs()); tt_env_set("NUMBER_OF_PROCESSORS", buf);
+    snprintf(buf, sizeof buf, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", buf);
     tt_env_set("ProgramFiles", "C:\\Program Files"); tt_env_set("ProgramFiles(x86)", "C:\\Program Files (x86)");
     tt_env_set("ProgramData", "C:\\ProgramData"); tt_env_set("ALLUSERSPROFILE", "C:\\ProgramData");
     tt_env_set("USERNAME", u); tt_env_set("COMPUTERNAME", "TITANIA");
@@ -467,7 +467,7 @@ static void peb_init(void)
     *(ULONG *)(tt_peb + PEB_OSMinorVersion) = 0;
     *(USHORT *)(tt_peb + PEB_OSBuildNumber) = 19045;
     *(ULONG *)(tt_peb + PEB_OSPlatformId) = 2;
-    *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)get_nprocs();
+    *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
     tt_loader_publish_lock();
     *(HANDLE *)(tt_peb + PEB_ProcessHeap) = (HANDLE)0x10000;   /* see heap code */
     RTL_USER_PROCESS_PARAMETERS *pp = ((RTL_USER_PROCESS_PARAMETERS*)calloc(1, sizeof *pp + 64));
@@ -795,7 +795,7 @@ static WINAPI DWORD tt_GetPriorityClass(HANDLE h) { (void)h; return 0x20; }
 static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m) { (void)h; (void)m; return 1; }
 static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
 {
-    (void)h; int n = get_nprocs(); DWORD_PTR m = n >= 64 ? ~0ull : ((1ull << n) - 1);
+    (void)h; int n = tt_ncpus(); DWORD_PTR m = n >= 64 ? ~0ull : ((1ull << n) - 1);
     if (pm) *pm = m; if (sm) *sm = m; return TRUE;
 }
 static WINAPI BOOL tt_SwitchToThread(void) { sched_yield(); return TRUE; }
@@ -1090,6 +1090,7 @@ int main(int argc, char **argv)
     tt_spawn_child_init();
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     tt_init_environment(argc - ai, argv + ai, exe_path);
+    { extern void tt_proton_process_init(void); tt_proton_process_init(); }
     pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 16u << 20);
     pthread_t th;

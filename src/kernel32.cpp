@@ -494,7 +494,8 @@ void *tt_heap_realloc(void *p, size_t n, bool zero_new)
 static WINAPI HANDLE tt_GetProcessHeap(void) { return PROCESS_HEAP; }
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { (void)f; (void)i; (void)m; static uintptr_t next = 0x20000; return (HANDLE)(next += 0x10000); }
 static WINAPI BOOL tt_HeapDestroy(HANDLE h) { (void)h; return TRUE; }
-static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n) { (void)h; void *p = heap_alloc(n, flags & HEAP_ZERO_MEMORY); if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return p; }
+extern bool tt_proton_heap_zero, tt_proton_force_laa;
+static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n) { (void)h; void *p = heap_alloc(n, (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero); if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return p; }
 static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; if (tt_heap_free_checked(p)) return TRUE; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 static WINAPI SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; return p ? tt_heap_size(p) : (SIZE_T)-1; }
 static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
@@ -627,6 +628,12 @@ typedef struct {
     WORD wProcessorArchitecture, wReserved; DWORD dwPageSize; void *lpMinimumApplicationAddress, *lpMaximumApplicationAddress;
     DWORD_PTR dwActiveProcessorMask; DWORD dwNumberOfProcessors, dwProcessorType, dwAllocationGranularity; WORD wProcessorLevel, wProcessorRevision;
 } SYSTEM_INFO;
+int tt_ncpus(void)
+{
+    cpu_set_t s;
+    if (!sched_getaffinity(0, sizeof s, &s)) { int n = CPU_COUNT(&s); if (n > 0) return n; }
+    return get_nprocs();
+}
 /* highest user address: x64 0x7FFFFFFEFFFF; x86 as under WOW64: 0xFFFEFFFF for large-address-aware
  * executables, else 0x7FFEFFFF */
 uintptr_t tt_max_app_address(void)
@@ -636,7 +643,7 @@ uintptr_t tt_max_app_address(void)
 #else
     const uint8_t *b = tt_main_module ? (const uint8_t *)tt_main_module->base : nullptr;
     bool laa = b && (*(const WORD *)(b + *(const DWORD *)(b + 0x3C) + 4 + 18) & 0x20 /* IMAGE_FILE_LARGE_ADDRESS_AWARE */);
-    return laa ? 0xFFFEFFFFu : 0x7FFEFFFFu;
+    return laa || tt_proton_force_laa ? 0xFFFEFFFFu : 0x7FFEFFFFu;
 #endif
 }
 static void system_info(SYSTEM_INFO *si, bool native)
@@ -647,7 +654,7 @@ static void system_info(SYSTEM_INFO *si, bool native)
     si->dwPageSize = 4096;
     si->lpMinimumApplicationAddress = (void *)0x10000;
     si->lpMaximumApplicationAddress = (void *)tt_max_app_address();
-    int n = get_nprocs();
+    int n = tt_ncpus();
     int bits = 8 * (int)sizeof(ULONG_PTR);
     si->dwActiveProcessorMask = n >= bits ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
     si->dwNumberOfProcessors = (DWORD)(n > bits ? bits : n);
@@ -785,6 +792,7 @@ static const topo &get_topo(void)
     std::vector<int> ids;
     if (read_str_file("/sys/devices/system/cpu/online", buf, sizeof buf)) ids = parse_cpulist(buf);
     if (ids.empty()) for (int i = 0; i < get_nprocs(); i++) ids.push_back(i);
+    { cpu_set_t aff; if (!sched_getaffinity(0, sizeof aff, &aff)) { std::vector<int> k; for (int c : ids) if (c < CPU_SETSIZE && CPU_ISSET(c, &aff)) k.push_back(c); if (!k.empty()) ids.swap(k); } }
     if (ids.size() > 8 * sizeof(ULONG_PTR)) ids.resize(8 * sizeof(ULONG_PTR));
     nt->n = (int)ids.size();
     auto bit = [](int i) { return (uint64_t)1 << i; };

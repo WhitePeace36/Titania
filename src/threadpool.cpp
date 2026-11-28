@@ -96,7 +96,7 @@ void submit(item_owner *o, void *arg)
     pthread_mutex_lock(&o->lock); o->queued++; pthread_mutex_unlock(&o->lock);
     pthread_mutex_lock(&q_lock);
     if (!queue) queue = new std::deque<job>();
-    if (!max_workers) { int n = get_nprocs(); max_workers = n < 4 ? 4 : n; }
+    if (!max_workers) { int n = tt_ncpus(); max_workers = n < 4 ? 4 : n; }
     queue->push_back({ o, arg });
     bool spawn = idle_workers == 0 && workers < max_workers;
     if (spawn) workers++;

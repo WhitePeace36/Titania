@@ -98,7 +98,7 @@ static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
     return TRUE;
 }
 struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
-static ULONG_PTR all_cpus(void) { int n = get_nprocs(); return n >= 64 ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1; }
+static ULONG_PTR all_cpus(void) { int n = tt_ncpus(); return n >= 64 ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1; }
 static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
 {
     (void)h;
@@ -122,7 +122,7 @@ static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *g
 }
 static WINAPI WORD tt_GetActiveProcessorGroupCount(void) { return 1; }
 static WINAPI WORD tt_GetMaximumProcessorGroupCount(void) { return 1; }
-static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs() : 0; }
+static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : 0; }
 static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : 0; }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p) { (void)h; (void)p; return 0; }
@@ -945,19 +945,19 @@ static WINAPI LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
 
 /* ------------------------------------------------------------------ NUMA: one node with every processor and all memory */
 
-static ULONGLONG all_cpus_mask(void) { int n = get_nprocs(); return n >= 64 ? ~0ull : (1ull << n) - 1; }
+static ULONGLONG all_cpus_mask(void) { int n = tt_ncpus(); return n >= 64 ? ~0ull : (1ull << n) - 1; }
 static WINAPI BOOL tt_GetNumaHighestNodeNumber(ULONG *n) { if (!n) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *n = 0; return TRUE; }
 static WINAPI BOOL tt_GetNumaProcessorNode(UCHAR cpu, UCHAR *node)
 {
     if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (cpu >= get_nprocs()) { *node = 0xFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+    if (cpu >= tt_ncpus()) { *node = 0xFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
     *node = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaProcessorNodeEx(PROCESSOR_NUMBER_ *p, USHORT *node)
 {
     if (!p || !node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (p->Group || p->Number >= get_nprocs()) { *node = 0xFFFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+    if (p->Group || p->Number >= tt_ncpus()) { *node = 0xFFFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
     *node = 0;
     return TRUE;
 }
