@@ -259,6 +259,13 @@ PE-side GL would only add work.
   `wglUseFontOutlines`. Child windows render into their top-level window's surface without an
   offset.
 
+### Direct3D 10 (`src/d3d10.cpp`)
+
+DXVK 2+ ships only `d3d10core.dll`. `d3d10.dll`/`d3d10_1.dll` are builtins that find the DXGI
+factory and adapter, create the device through `D3D10CoreCreateDevice` (DllMain of the native
+DLLs runs first), query `ID3D10Device1` for the `*1` variants and create the swap chain through
+the factory. The effects framework and the shader compiler entry points return `E_NOTIMPL`.
+
 ### GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 
 - Objects live in a generation-checked handle table.
@@ -451,6 +458,10 @@ screenshot pixel checks for GDI and OpenGL):
   - access rights of sections and of files (a read-only duplicate cannot write).
 - GDI rendering into window surfaces; OpenGL/WGL on EGL (§8).
 - Directory change notifications on inotify (`dirwatch.cpp`); pdh CPU/memory counters.
+- `KUSER_SHARED_DATA` at 0x7FFE0000 (`kuser.cpp`); lock-free handle lookups; named objects
+  and builtin exports looked up through hash tables (BENCHMARKS.md has the numbers).
+- Direct3D 8/9/10/11 through DXVK (`tests/d3dbench.c`), Unity (Chop Chop) and Unigine
+  Superposition start; SuperTuxKart runs on the OpenGL path.
 - Chromium (headless, multi-process): `--dump-dom` of local pages and of HTTPS sites (TLS,
   certificate verification against the system CA store).
 - Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation,
@@ -458,17 +469,20 @@ screenshot pixel checks for GDI and OpenGL):
   GCN1 GPU with RADV, on headless Weston and KWin's virtual backend).
 
 **Not yet implemented** (priority order for running real games):
-1. Builtin `vcruntime140`/`msvcp140`/`ucrtbase` (native redist DLLs work meanwhile).
-2. Validation in a real Plasma session on a physical display (done so far: headless Weston,
+1. Dialog boxes (`DialogBoxParam`, `CreateDialogParam`, the dialog manager) and the standard
+   controls (Button, Edit, Static, ListBox, ComboBox): Notepad++ and installers stop here.
+2. Builtin `vcruntime140`/`msvcp140`/`ucrtbase` (native redist DLLs work meanwhile).
+3. Validation in a real Plasma session on a physical display (done so far: headless Weston,
    `kwin_wayland --virtual`). KWin's virtual backend on the test VM sometimes composites at
    ~20 fps and withholds `wp_presentation` feedback, for native Vulkan clients too; anything
    using `VK_KHR_present_wait` (VKD3D-Proton always, DXVK at swapchain teardown) then blocks.
-3. An io_uring backend for overlapped files.
-4. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
-   on the WASAPI layer; audio capture.
-5. Windows.Gaming.Input, DirectInput 8, raw HID; `winmm` joysticks.
-6. 32-bit applications (WoW64-style thunking in the loader and the Vulkan bridge).
-7. Media Foundation, IME (`text-input-v3`), Wayland clipboard (`wl_data_device`), custom
+4. An io_uring backend for overlapped files.
+5. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
+   on the WASAPI layer; audio capture; `IAudioEndpointVolume` (VLC asks for it).
+6. Windows.Gaming.Input, DirectInput 8, raw HID; `winmm` joysticks.
+7. 32-bit applications (WoW64-style thunking in the loader and the Vulkan bridge).
+8. Media Foundation, IME (`text-input-v3`), Wayland clipboard (`wl_data_device`), custom
    cursor images, GL in child windows at their offset, `WGL_ARB_pbuffer`.
-8. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for
+9. Per-object locks for waits and signals (`tt_sync_lock` is global; BENCHMARKS.md).
+10. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for
    decorations on GNOME.

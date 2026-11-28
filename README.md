@@ -31,6 +31,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Monitors, display modes; **mode emulation** via `wp_viewport` with letterboxing | ✅ |
 | `vulkan-1.dll` / `winevulkan.dll` bridge (633 commands, Vulkan 1.4 headers) | ✅ |
 | **Direct3D 11 via DXVK 3.2** (d3d11 + dxgi, swapchain, present) | ✅ |
+| **Direct3D 8, 9, 10 via DXVK** (d3d10.dll/d3d10_1.dll are Titania's, over DXVK's d3d10core) | ✅ |
 | **Direct3D 12 via VKD3D-Proton 3.1** (d3d12 + d3d12core, DXGI from DXVK, swapchain on the queue) | ✅ |
 | **Games: Godot 4.7.2** (official Windows build; Vulkan and D3D12 renderers). Faster than Wine 11 when CPU-bound, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | ✅ |
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
@@ -92,6 +93,7 @@ misreported as a GPU hang.
 | Variable | Meaning |
 |---|---|
 | `TITANIA_PREFIX` | prefix directory (default `~/.local/share/titania/default`); `C:` is `$PREFIX/drive_c`, `Z:` is `/` |
+| `TITANIA_RELAY` | `1`: ring of recent builtin calls, printed on crashes (with `TITANIA_DEBUG`); `count`: call counts per function, printed at exit |
 | `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables) |
 | `TITANIA_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
 | `TITANIA_STRICT` | abort on the first call to an unimplemented import |
@@ -164,6 +166,8 @@ src/vulkan.cpp    vulkan-1.dll bridge (+ gen/gen_vulkan.py generated thunks)
 src/opengl.cpp    opengl32.dll: WGL on EGL (+ gen/gen_opengl.py generated GL thunks)
 src/gdi*.cpp      gdi32: objects, DCs, drawing, regions, paths, text (FreeType)
 src/dirwatch.cpp  ReadDirectoryChangesW / FindFirstChangeNotification on inotify
+src/d3d10.cpp     d3d10.dll/d3d10_1.dll device creation over a native d3d10core.dll
+src/kuser.cpp     KUSER_SHARED_DATA at 0x7FFE0000
 src/hbroker.cpp   cross-process DuplicateHandle (SCM_RIGHTS broker)
 src/misc.cpp      shell32, ole32 (COM class registry), winmm, D3DKMT, ...
 include/          titania.h (core types, tt:: helpers), user.h, com.h (COM base classes)

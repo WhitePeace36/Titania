@@ -7,6 +7,60 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-11-28: re-measurement after OpenGL, D3D10 and the lookup fixes
+
+Same machine and method. Wine's OpenGL runs through its X11 driver on XWayland (GLX), the way
+Proton runs games by default: Wine's Wayland driver offered no pixel formats on this compositor.
+
+**Godot 4.7.2** (median of 3, alternated):
+
+| Scene | Titania | Wine 11 | |
+|---|---|---|---|
+| CPU-bound, Vulkan | **465.6 fps** | 437.1 fps | **+6.5 %** |
+| CPU-bound, D3D12 | 440.4 fps | 442.8 fps | equal (measured before the lookup fixes) |
+| CPU-bound, OpenGL 3 renderer | 235.4 fps | 236.4 fps | equal: the GL driver is the limit |
+| GPU-bound, Vulkan / D3D12 / OpenGL | 73.1 / 72.6 / 84.3 fps | 73.7 / 73.3 / 82.9 fps | equal |
+| Startup + shutdown | 0.24 - 0.38 s | 1.8 - 1.95 s | ~6x faster |
+
+The CPU-bound Vulkan scene had regressed from 452 to 435 fps between two Titania versions. The
+`TITANIA_RELAY=count` profiler showed Godot calling `OpenMutexW("NarratorRunning")` every frame
+(45 us: a linear scan of 65536 handle slots under the handle lock) and loading `hid.dll` plus
+`GetProcAddress` every other frame (25 us: a linear scan over all builtin export tables). A name
+index and a memoised export lookup made both ~1.2 us; the scene went to 465.6 fps.
+
+**Direct3D 8/9/10/11** (`tests/d3dbench.c` through DXVK 3.2, 10000 draws per frame with a
+transform/constant-buffer update each, 640x360, median of 3):
+
+| API | Titania | Wine 11 |
+|---|---|---|
+| D3D8 | 411.4 fps | 409.6 fps |
+| D3D9 | 411.3 fps | 410.1 fps |
+| D3D10 | 292.9 fps | 290.0 fps |
+| D3D11 | 293.2 fps | 291.0 fps |
+
+Parity: DXVK moves the work to its own worker thread, so the runtime's per-call cost does not
+show. D3D10 needs Titania's new `d3d10.dll` (DXVK only ships `d3d10core.dll`).
+
+**OpenGL call cost** (`opengl.exe bench`, 10 M calls): `glColor4ub` 8.1 ns, `glIsEnabled` 5.1 ns on
+Titania; 22.0 / 13.0 ns on Wine 11 (X11); 4.3 / 2.9 ns native Linux. The remaining overhead
+is the xmm6-15 save/restore of every ms_abi -> SysV call.
+
+**Unigine Superposition 1.1** (game mode, default settings, the first view after 45 s): OpenGL 10.1 fps on
+Titania, 10.2 fps on Wine; D3D11 (DXVK) 10.3 fps on Titania. GPU-bound on this GCN1 GPU.
+Its command-line benchmark is a paid (Pro) feature, so no scored runs.
+
+**Threads** (`tests/mtbench.c`, every thread on its own objects, ns per operation):
+
+| | 1 thread | 2 threads | 4 threads |
+|---|---|---|---|
+| SetEvent + Wait, Titania before | 64.7 | 249.3 | 618.0 |
+| SetEvent + Wait, Titania now | 56.2 | 98.1 | 340.5 |
+| SetEvent + Wait, Wine 11 (ntsync) | 355.7 | 378.2 | 456.2 |
+| handle lookup, Titania before -> now | 19.3 -> 7.7 | 139.8 -> 7.6 | 305.3 -> 8.5 |
+
+Handle lookups are lock-free now. The remaining growth is the global `tt_sync_lock`; per-object
+locks are the next step for engines that signal events from many threads.
+
 ## Game: Godot 4.7.2 (official Windows build)
 
 A generated scene (`benchproj/bench.gd`: 3 s warmup, 15 s measurement, vsync off).
@@ -56,9 +110,8 @@ What changed:
 
 ## Possible improvements, by expected value
 
-1. **`KUSER_SHARED_DATA` at 0x7FFE0000** is not mapped at all. Code that reads it directly
-   (inlined tick count, `NtGetTickCount`, version checks, some anti-tamper) faults. A read-only
-   page refreshed from a timer thread would fix that and make GetTickCount ~1.5 ns like Wine.
+1. ~~`KUSER_SHARED_DATA`~~: mapped since 2026-11-28 (`src/kuser.cpp`), refreshed at the timer
+   resolution (1 ms under `timeBeginPeriod(1)`).
 2. **ms_abi spill around clock reads.** QPC and GetTickCount pay a xmm6-15 spill to call the
    SysV vDSO. Calling `__vdso_clock_gettime` (built without SSE) through inline asm that only
    clobbers the SysV caller-saved GPRs would remove it (~5 ns per call; QPC is called often).
