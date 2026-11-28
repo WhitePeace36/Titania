@@ -594,7 +594,13 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
     case 7: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0; return ST_SUCCESS; }   /* ProcessDebugPort: not debugged */
     case 30: if (ret) *ret = sizeof(HANDLE); if (b && len >= sizeof(HANDLE)) *(HANDLE *)b = NULL; return ST_PORT_NOT_SET;      /* ProcessDebugObjectHandle */
     case 31: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessDebugFlags: NoDebugInherit */
-    case 26: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0; return ST_SUCCESS; }  /* ProcessWow64Information */
+    case 26: {   /* ProcessWow64Information: the 32-bit PEB of a WOW64 process, else 0 */
+        if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
+        extern int tt_process_is_32bit(HANDLE h);
+        int r = tt_process_is_32bit(h);
+        *(ULONG_PTR *)b = r > 0 ? (h == (HANDLE)(LONG_PTR)-1 ? (ULONG_PTR)tt_peb : (ULONG_PTR)0x7FFDE000) : 0;
+        return ST_SUCCESS;
+    }
     case 24: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
     case 29: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0; return ST_SUCCESS; }      /* ProcessBreakOnTermination */
     case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 64; return ST_SUCCESS; }     /* ProcessHandleCount */

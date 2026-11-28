@@ -1707,6 +1707,7 @@ static void present(gdi_dc *dc)
     tt_window *top = w ? toplevel_of(w) : nullptr;
     if (!top || !top->wl) return;
     gdi_bitmap *b = dc->surface;
+    if (tt_debug > 1) TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", top->hwnd, b->w, b->h, (long)dc->dirty.left, (long)dc->dirty.top, (long)dc->dirty.right, (long)dc->dirty.bottom);
     tt_wl_present_surface(top->wl, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, &dc->dirty);
 }
 static HDC window_dc(HWND hwnd, bool whole)

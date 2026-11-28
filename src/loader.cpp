@@ -98,7 +98,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
-    { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "ktmw32", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
+    { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
     /* C runtime */
     { "msvcrt", "msvcrt" },
     /* windowing, shell, COM */
@@ -422,6 +422,43 @@ bool tt_dll_dir_remove(void *cookie)
     return true;
 }
 
+/* Fallback for system DLLs Titania does not provide: Wine's PE builds of DLLs that work without
+ * Wine's Unix side (pure Windows code on top of APIs Titania implements). Directories: the
+ * colon-separated TITANIA_WINE_DLLS, else a system Wine (/usr/lib/wine/<arch>-windows, lib64,
+ * /opt/wine*). Only the listed DLLs are taken from there. */
+static bool wine_dll_allowed(const char *fname)
+{
+    static const char *const ok[] = {
+        "gdiplus.dll", "mlang.dll", "mfplat.dll", "mfreadwrite.dll", "rtworkq.dll", "wined3d.dll",
+        "libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll", "xactengine3_7.dll", NULL };
+    static const char *const prefixes[] = { "xaudio2_", "x3daudio1_", "xapofx1_", "d3dcompiler_", "d3dx9_", "d3dx10_", "d3dx11_", NULL };
+    char l[128]; size_t i = 0;
+    for (; fname[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)fname[i]);
+    l[i] = 0;
+    for (int k = 0; ok[k]; k++) if (!strcmp(l, ok[k])) return true;
+    for (int k = 0; prefixes[k]; k++) if (!strncmp(l, prefixes[k], strlen(prefixes[k]))) return true;
+    return false;
+}
+static bool search_wine_dll(const char *fname, char *out, size_t outsz)
+{
+    if (!wine_dll_allowed(fname)) return false;
+    const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
+    const char *env = getenv("TITANIA_WINE_DLLS");
+    if (env && *env) {
+        char *copy = strdup(env), *save = NULL;
+        for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
+            if (file_exists_ci(d, fname, out, outsz)) { free(copy); TT_TRACE("using Wine's %s\n", out); return true; }
+        free(copy);
+        return false;
+    }
+    const char *roots[] = { "/usr/lib/wine", "/usr/lib64/wine", "/usr/local/lib/wine", "/opt/wine-staging/lib/wine",
+                            "/opt/wine-stable/lib/wine", "/opt/wine-devel/lib/wine", NULL };
+    for (int i = 0; roots[i]; i++) {
+        char d[512]; snprintf(d, sizeof d, "%s/%s", roots[i], arch);
+        if (file_exists_ci(d, fname, out, outsz)) { TT_TRACE("using Wine's %s\n", out); return true; }
+    }
+    return false;
+}
 static bool search_dll(const char *name, char *out, size_t outsz)
 {
     char fname[128];
@@ -441,7 +478,20 @@ static bool search_dll(const char *name, char *out, size_t outsz)
     }
     char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/system32", tt_prefix);
     if (file_exists_ci(sys, fname, out, outsz)) return true;
-    return file_exists_ci(".", fname, out, outsz);
+    if (file_exists_ci(".", fname, out, outsz)) return true;
+    /* the standard search order ends with the directories in PATH (programs put their own bin there) */
+    if (char *path = tt_env_get("PATH")) {
+        char *save = NULL;
+        for (char *d = strtok_r(path, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
+            if (!*d) continue;
+            char *u = tt_win_to_unix(d);
+            bool hit = u && file_exists_ci(u, fname, out, outsz);
+            free(u);
+            if (hit) { free(path); return true; }
+        }
+        free(path);
+    }
+    return search_wine_dll(fname, out, outsz);
 }
 
 /* ------------------------------------------------------------------ PE mapping */
@@ -1091,13 +1141,70 @@ static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name)
     return m->base;
 }
 static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = tt_LoadLibraryA(s); free(s); return h; }
+/* LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE) / AS_IMAGE_RESOURCE: the image layout (headers and sections at
+ * their RVAs) for resource access only: no relocations, imports, TLS or entry point. The handle is the
+ * base with bit 0 (datafile) or bit 1 (image resource) set, as on Windows. */
+#define ERROR_BAD_EXE_FORMAT 193
+namespace { struct datafile { uint8_t *base; size_t size; datafile *next; }; }
+static datafile *datafiles;
+static pthread_mutex_t datafile_lock = PTHREAD_MUTEX_INITIALIZER;
+static HMODULE load_datafile(LPCSTR name, DWORD flags)
+{
+    tt_module *loaded = tt_find_module_by_name(name);
+    if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
+    char *path = tt_win_to_unix(name);
+    if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    free(path);
+    if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+    struct stat st;
+    uint8_t *file = (fstat(fd, &st) || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (file == MAP_FAILED) { tt_set_last_error(ERROR_BAD_EXE_FORMAT); return NULL; }
+    HMODULE r = NULL;
+    DWORD pe = *(DWORD *)(file + 0x3C);
+    if (file[0] == 'M' && file[1] == 'Z' && (size_t)pe + 0x200 <= (size_t)st.st_size && !memcmp(file + pe, "PE\0\0", 4)) {
+        IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER *)(file + pe + 4);
+        uint8_t *opt = (uint8_t *)(fh + 1);
+        bool pe64 = *(WORD *)opt == 0x20B;
+        DWORD size_image = *(DWORD *)(opt + 56), size_headers = *(DWORD *)(opt + 60);
+        IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(opt + fh->SizeOfOptionalHeader);
+        (void)pe64;
+        uint8_t *img = size_image ? (uint8_t *)mmap(NULL, size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
+        if (img != MAP_FAILED && size_headers <= size_image && size_headers <= (size_t)st.st_size) {
+            memcpy(img, file, size_headers);
+            for (int i = 0; i < fh->NumberOfSections; i++) {
+                DWORD n = sec[i].SizeOfRawData;
+                if (sec[i].VirtualAddress >= size_image) continue;
+                if (n > size_image - sec[i].VirtualAddress) n = size_image - sec[i].VirtualAddress;
+                if ((size_t)sec[i].PointerToRawData + n > (size_t)st.st_size) n = (DWORD)((size_t)st.st_size > sec[i].PointerToRawData ? (size_t)st.st_size - sec[i].PointerToRawData : 0);
+                memcpy(img + sec[i].VirtualAddress, file + sec[i].PointerToRawData, n);
+            }
+            datafile *d = new datafile{ img, size_image, nullptr };
+            pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
+            r = (HMODULE)((uintptr_t)img | ((flags & 0x20) ? 2 : 1));
+        } else { if (img != MAP_FAILED) munmap(img, size_image); tt_set_last_error(ERROR_BAD_EXE_FORMAT); }
+    } else tt_set_last_error(ERROR_BAD_EXE_FORMAT);
+    munmap(file, (size_t)st.st_size);
+    return r;
+}
+static bool free_datafile(HMODULE h)
+{
+    if (!((uintptr_t)h & 3)) return false;
+    uint8_t *base = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
+    pthread_mutex_lock(&datafile_lock);
+    for (datafile **p = &datafiles; *p; p = &(*p)->next)
+        if ((*p)->base == base) { datafile *d = *p; *p = d->next; munmap(d->base, d->size); delete d; break; }
+    pthread_mutex_unlock(&datafile_lock);
+    return true;
+}
 static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { (void)f;
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
-    if (flags & 0x22 /* LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE) */) TT_FIXME("LoadLibraryEx datafile flags treated as normal load\n");
+    if (name && (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */)) return load_datafile(name, flags);
     return tt_LoadLibraryA(name); }
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = tt_LoadLibraryExA(s, f, flags); free(s); return h; }
 BOOL tt_free_library(HMODULE h) { tt_module *m = tt_find_module_by_addr(h); if (m && m->refcount > 1) m->refcount--; return TRUE; }
-static WINAPI BOOL tt_FreeLibrary(HMODULE h) { return tt_free_library(h); }
+static WINAPI BOOL tt_FreeLibrary(HMODULE h) { if (free_datafile(h)) return TRUE; return tt_free_library(h); }
 
 static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name)
 {
@@ -1262,14 +1369,25 @@ static RES_ENTRY *res_find(uint8_t *root, RES_DIR *dir, LPCWSTR id)
     }
     return NULL;
 }
+/* the image base of a module or datafile handle, and its resource directory */
+static uint8_t *res_image(HMODULE h)
+{
+    if ((uintptr_t)h & 3) return (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
+    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
+    return m && !m->builtin ? m->base : NULL;
+}
+static uint8_t *res_root(HMODULE h)
+{
+    uint8_t *base = res_image(h);
+    if (!base) return NULL;
+    IMAGE_DATA_DIRECTORY *rd = &nt_headers(base)->OptionalHeader.DataDirectory[2];
+    return rd->Size ? base + rd->VirtualAddress : NULL;
+}
 static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
 {
     (void)lang;
-    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-    if (!m || m->builtin) return NULL;
-    IMAGE_DATA_DIRECTORY *rd = &nt_headers(m->base)->OptionalHeader.DataDirectory[2];
-    if (!rd->Size) return NULL;
-    uint8_t *root = m->base + rd->VirtualAddress;
+    uint8_t *root = res_root(h);
+    if (!root) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL; }
     RES_ENTRY *e = res_find(root, (RES_DIR *)root, type);
     if (!e || !(e->OffsetToData & 0x80000000)) return NULL;
     e = res_find(root, (RES_DIR *)(root + (e->OffsetToData & 0x7FFFFFFF)), name);
@@ -1288,7 +1406,63 @@ static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type)
     if ((uintptr_t)type >> 16) free(wt);
     return r;
 }
-static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res) { tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module; return res && m ? m->base + ((RES_DATA *)res)->OffsetToData : NULL; }
+static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res) { uint8_t *base = res_image(h); return res && base ? base + ((RES_DATA *)res)->OffsetToData : NULL; }
+
+/* EnumResourceTypes/Names/Languages: string ids are passed as NUL-terminated copies, as on Windows */
+typedef BOOL (WINAPI *enum_types_w)(HMODULE, LPWSTR, LONG_PTR);
+typedef BOOL (WINAPI *enum_names_w)(HMODULE, LPCWSTR, LPWSTR, LONG_PTR);
+typedef BOOL (WINAPI *enum_langs_w)(HMODULE, LPCWSTR, LPCWSTR, WORD, LONG_PTR);
+static WCHAR *res_id(uint8_t *root, const RES_ENTRY *e, WCHAR *buf, size_t n)
+{
+    if (!(e->Name & 0x80000000)) return (WCHAR *)(uintptr_t)(e->Name & 0xFFFF);
+    const WORD *s = (const WORD *)(root + (e->Name & 0x7FFFFFFF));
+    size_t len = s[0] < n - 1 ? s[0] : n - 1;
+    memcpy(buf, s + 1, len * 2); buf[len] = 0;
+    return buf;
+}
+static WINAPI BOOL tt_EnumResourceTypesW(HMODULE h, enum_types_w fn, LONG_PTR p)
+{
+    uint8_t *root = res_root(h);
+    if (!root || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_DIR *d = (RES_DIR *)root; RES_ENTRY *e = (RES_ENTRY *)(d + 1);
+    for (int i = 0; i < d->NumberOfNamedEntries + d->NumberOfIdEntries; i++) { WCHAR b[256]; if (!fn(h, res_id(root, &e[i], b, 256), p)) break; }
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w fn, LONG_PTR p)
+{
+    uint8_t *root = res_root(h);
+    if (!root || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *t = res_find(root, (RES_DIR *)root, type);
+    if (!t || !(t->OffsetToData & 0x80000000)) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return FALSE; }
+    RES_DIR *d = (RES_DIR *)(root + (t->OffsetToData & 0x7FFFFFFF)); RES_ENTRY *e = (RES_ENTRY *)(d + 1);
+    for (int i = 0; i < d->NumberOfNamedEntries + d->NumberOfIdEntries; i++) { WCHAR b[256]; if (!fn(h, type, res_id(root, &e[i], b, 256), p)) break; }
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p)
+{
+    uint8_t *root = res_root(h);
+    if (!root || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *t = res_find(root, (RES_DIR *)root, type);
+    if (!t || !(t->OffsetToData & 0x80000000)) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *n = res_find(root, (RES_DIR *)(root + (t->OffsetToData & 0x7FFFFFFF)), name);
+    if (!n || !(n->OffsetToData & 0x80000000)) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
+    RES_DIR *d = (RES_DIR *)(root + (n->OffsetToData & 0x7FFFFFFF)); RES_ENTRY *e = (RES_ENTRY *)(d + 1);
+    for (int i = 0; i < d->NumberOfNamedEntries + d->NumberOfIdEntries; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) break;
+    return TRUE;
+}
+/* the ANSI variants pass UTF-8 strings */
+namespace { struct enum_a_ctx { void *fn; LONG_PTR p; }; }
+static char *res_id_a(LPCWSTR id) { return (uintptr_t)id >> 16 ? tt_w2u(id, -1) : (char *)id; }
+static void res_id_a_free(LPCWSTR id, char *s) { if ((uintptr_t)id >> 16) free(s); }
+static WINAPI BOOL types_a_thunk(HMODULE h, LPWSTR t, LONG_PTR p)
+{ enum_a_ctx *c = (enum_a_ctx *)p; char *a = res_id_a(t); BOOL r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p); res_id_a_free(t, a); return r; }
+static WINAPI BOOL names_a_thunk(HMODULE h, LPCWSTR t, LPWSTR n, LONG_PTR p)
+{ enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t), *na = res_id_a(n); BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p); res_id_a_free(t, ta); res_id_a_free(n, na); return r; }
+static WCHAR *res_id_w(LPCSTR id) { return (uintptr_t)id >> 16 ? tt_u2w(id, -1) : (WCHAR *)id; }
+static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
+static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p) { enum_a_ctx c = { fn, p }; return tt_EnumResourceTypesW(h, types_a_thunk, (LONG_PTR)&c); }
+static WINAPI BOOL tt_EnumResourceNamesA(HMODULE h, LPCSTR type, void *fn, LONG_PTR p)
+{ enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type); BOOL r = tt_EnumResourceNamesW(h, t, names_a_thunk, (LONG_PTR)&c); res_id_w_free(type, t); return r; }
 static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
 static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res) { (void)h; return res ? ((RES_DATA *)res)->Size : 0; }
 static WINAPI BOOL tt_FreeResource(HANDLE h) { (void)h; return FALSE; }
@@ -1300,4 +1474,5 @@ TT_EXPORTS("kernel32", loader,
     TT_X(GetProcAddress), TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA), TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls),
     TT_X(RtlPcToFileHeader), TT_X(RtlImageNtHeader),
     TT_X(FindResourceA), TT_X(FindResourceW), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource),
+    TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA), TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW),
     TT_X(SizeofResource), TT_X(FreeResource))

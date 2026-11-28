@@ -785,8 +785,41 @@ static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha
     if (key) *key = 0; if (alpha) *alpha = 255; if (flags) *flags = 2 /* LWA_ALPHA */;
     return TRUE;
 }
+/* UpdateLayeredWindow: move/resize as asked, then the source bitmap becomes the window's content (GTK 3
+ * paints every window this way). With ULW_ALPHA the premultiplied BGRA pixels go to the compositor as
+ * ARGB8888, so shadows and rounded corners are transparent. */
 static WINAPI BOOL tt_UpdateLayeredWindow(HWND h, HDC dst, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWORD key, void *blend, DWORD flags)
-{ (void)dst; (void)pt; (void)sz; (void)src; (void)spt; (void)key; (void)blend; (void)flags; return tt_window_get(h) != nullptr; }
+{
+    (void)dst; (void)key; (void)blend; (void)flags;
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
+    typedef HDC (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HDC);
+    typedef BOOL (WINAPI *blt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    if (pt || sz) {
+        UINT f = 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */ | (pt ? 0 : 0x0002 /* SWP_NOMOVE */) | (sz ? 0 : 0x0001 /* SWP_NOSIZE */);
+        ((swp_t)tt_builtin_lookup("user32", "SetWindowPos"))(h, NULL, pt ? pt->x : 0, pt ? pt->y : 0, sz ? sz->cx : 0, sz ? sz->cy : 0, f);
+    }
+    if (!src) return TRUE;   /* only moved */
+    /* ULW_ALPHA with AC_SRC_ALPHA: premultiplied per-pixel alpha, presented as ARGB */
+    const BYTE *bf = (const BYTE *)blend;   /* BLENDFUNCTION { BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat } */
+    if (w->wl) tt_wl_set_alpha(w->wl, (flags & 2) && bf && (bf[3] & 1));
+    int cx = sz ? sz->cx : (int)(w->rect.right - w->rect.left), cy = sz ? sz->cy : (int)(w->rect.bottom - w->rect.top);
+    HDC wdc = ((gdc_t)tt_builtin_lookup("user32", "GetWindowDC"))(h);
+    if (!wdc) return FALSE;
+    BOOL r = ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(wdc, 0, 0, cx, cy, src, spt ? spt->x : 0, spt ? spt->y : 0, 0x00CC0020 /* SRCCOPY */);
+    ((rdc_t)tt_builtin_lookup("user32", "ReleaseDC"))(h, wdc);   /* presents */
+    return r;
+}
+/* UpdateLayeredWindowIndirect: the same with the arguments in a structure */
+static WINAPI BOOL tt_UpdateLayeredWindowIndirect(HWND h, const void *info)
+{
+    struct ulwi { DWORD cb; HDC dst; POINT *pt; SIZE *sz; HDC src; POINT *spt; DWORD key; void *blend; DWORD flags; RECT *dirty; };
+    const ulwi *u = (const ulwi *)info;
+    if (!u) return FALSE;
+    return tt_UpdateLayeredWindow(h, u->dst, u->pt, u->sz, u->src, u->spt, u->key, u->blend, u->flags);
+}
 /* pointer input: Titania delivers mouse and touch as window messages, not as pointer devices */
 static WINAPI BOOL tt_GetPointerDevices(UINT32 *count, void *devs) { (void)devs; if (!count) return FALSE; *count = 0; return TRUE; }
 static WINAPI BOOL tt_GetPointerDevice(HANDLE dev, void *info) { (void)dev; (void)info; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -838,7 +871,7 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(GetClipboardOwner), TT_X(GetOpenClipboardWindow), TT_X(AddClipboardFormatListener), TT_X(RemoveClipboardFormatListener),
     TT_X(SetClipboardViewer), TT_X(ChangeClipboardChain),
     TT_X(GetCaretBlinkTime), TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes),
-    TT_X(UpdateLayeredWindow), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(GetPointerPenInfo),
+    TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(GetPointerPenInfo),
     TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(NotifyWinEvent), TT_X(RegisterHotKey), TT_X(UnregisterHotKey),
     TT_X(OemToCharBuffA), TT_X(OemToCharA), TT_X(CharToOemBuffW), TT_X(CharToOemW),

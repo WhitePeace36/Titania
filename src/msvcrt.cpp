@@ -10,6 +10,8 @@
  *    functions go through ms_abi wrappers (the compiler saves/restores those registers).
  */
 #include "titania.h"
+#include <string>
+#include <vector>
 #include <math.h>
 #include <fenv.h>
 #include <errno.h>
@@ -386,7 +388,23 @@ static CDECL int tt__open(const char *p, int flags, ...)
     return fd;
 }
 static CDECL int tt__wopen(const WCHAR *p, int flags, int mode) { char *a = tt_w2u(p, -1); int r = tt__open(a, flags, mode); free(a); return r; }
-static CDECL int tt__close(int fd) { return fd > 2 ? close(fd) : 0; }
+/* The OS handle behind each CRT descriptor, as the CRT keeps it: _get_osfhandle returns the same handle
+ * every time, _open_osfhandle hands the handle over to the descriptor, _close closes both. */
+#define CRT_MAX_FDS 8192
+static HANDLE crt_fd_handles[CRT_MAX_FDS];
+static BOOL tt_CloseHandle(HANDLE h) { typedef BOOL (WINAPI *ch_t)(HANDLE); static ch_t f; if (!f) f = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle"); return f(h); }
+static void fd_set_handle(int fd, HANDLE h)
+{
+    if (fd < 0 || fd >= CRT_MAX_FDS) return;
+    HANDLE old = __atomic_exchange_n(&crt_fd_handles[fd], h, __ATOMIC_ACQ_REL);
+    if (old && old != h) tt_CloseHandle(old);
+}
+static CDECL int tt__close(int fd)
+{
+    if (fd <= 2) return 0;
+    fd_set_handle(fd, NULL);
+    return close(fd);
+}
 static CDECL int tt__read(int fd, void *b, unsigned n) { return (int)read(fd, b, n); }
 static CDECL int tt__write(int fd, const void *b, unsigned n) { return (int)write(fd, b, n); }
 static CDECL LONG tt__lseek(int fd, LONG off, int wh) { return (LONG)lseek(fd, off, wh); }
@@ -402,8 +420,195 @@ static CDECL int tt__wmkdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = t
 static CDECL int tt__rmdir(const char *p) { char *u = tt_win_to_unix(p); int r = rmdir(u); free(u); return r; }
 static CDECL int tt__chdir(const char *p) { char *u = tt_win_to_unix(p); int r = chdir(u); free(u); return r; }
 static CDECL char *tt__getcwd(char *b, int n) { char c[4096]; if (!getcwd(c, sizeof c)) return NULL; char *w = tt_unix_to_win(c); if (!b) return w; snprintf(b, n, "%s", w); free(w); return b; }
-static CDECL intptr_t tt__get_osfhandle(int fd) { if (fd >= 0 && fd <= 2) return (intptr_t)tt_std_handle(fd); tt_object *o = tt_object_new(TT_OBJ_FILE); o->u.file.fd = dup(fd); return (intptr_t)tt_handle_alloc(o); }
-static CDECL int tt__open_osfhandle(intptr_t h, int flags) { (void)flags; tt_object *o = tt_handle_get((HANDLE)h, TT_OBJ_FILE); if (!o) return -1; int fd = dup(o->u.file.fd); tt_object_release(o); return fd; }
+static CDECL intptr_t tt__get_osfhandle(int fd)
+{
+    if (fd >= 0 && fd <= 2) return (intptr_t)tt_std_handle(fd);
+    if (fd < 0 || fd >= CRT_MAX_FDS || fcntl(fd, F_GETFD) < 0) { errno = EBADF; return -1; }
+    HANDLE h = __atomic_load_n(&crt_fd_handles[fd], __ATOMIC_ACQUIRE);
+    if (h) return (intptr_t)h;
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    o->u.file.fd = dup(fd);
+    h = tt_handle_alloc(o);
+    HANDLE expected = NULL;
+    if (!__atomic_compare_exchange_n(&crt_fd_handles[fd], &expected, h, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_CloseHandle(h); h = expected; }
+    return (intptr_t)h;
+}
+static CDECL int tt__open_osfhandle(intptr_t h, int flags)
+{
+    (void)flags;
+    tt_object *o = tt_handle_get((HANDLE)h, TT_OBJ_FILE);
+    if (!o) { errno = EBADF; return -1; }
+    int fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    tt_object_release(o);
+    if (fd >= 0) fd_set_handle(fd, (HANDLE)h);   /* the descriptor owns the handle now */
+    return fd;
+}
+/* _pipe: an anonymous pipe as two descriptors; inheritable handles unless _O_NOINHERIT (0x80) */
+static BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz) { typedef BOOL (WINAPI *cp_t)(HANDLE *, HANDLE *, void *, DWORD); return ((cp_t)tt_builtin_lookup("kernel32", "CreatePipe"))(r, w, sa, sz); }
+static CDECL int tt__pipe(int *fds, unsigned size, int mode)
+{
+    if (!fds) { errno = EINVAL; return -1; }
+    struct { DWORD n; void *sd; BOOL inherit; } sa = { (DWORD)(sizeof(DWORD) + 2 * sizeof(void *)), NULL, !(mode & 0x80) };
+    sa.n = sizeof sa;
+    HANDLE r = NULL, w = NULL;
+    if (!tt_CreatePipe(&r, &w, &sa, size)) { errno = EMFILE; return -1; }
+    fds[0] = tt__open_osfhandle((intptr_t)r, mode);
+    fds[1] = tt__open_osfhandle((intptr_t)w, mode);
+    if (fds[0] < 0 || fds[1] < 0) { errno = EMFILE; return -1; }
+    return 0;
+}
+/* _chmod: only _S_IWRITE matters on Windows (the read-only attribute) */
+static CDECL int tt__chmod(const char *path, int mode)
+{
+    char *u = tt_win_to_unix(path);
+    struct stat st;
+    if (!u || stat(u, &st)) { free(u); errno = ENOENT; return -1; }
+    mode_t m = st.st_mode & 07777;
+    m = (mode & 0x80 /* _S_IWRITE */) ? (m | S_IWUSR) : (m & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH));
+    int r = chmod(u, m);
+    free(u);
+    return r;
+}
+static CDECL int tt__wchmod(const WCHAR *path, int mode) { char *a = tt_w2u(path, -1); int r = tt__chmod(a, mode); free(a); return r; }
+static CDECL int tt__umask(int m) { return (int)umask((mode_t)m); }
+/* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2): kept, abort always just ends the process */
+static unsigned crt_abort_flags = 3;
+static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask) { unsigned o = crt_abort_flags; crt_abort_flags = (o & ~mask) | (flags & mask); return o; }
+
+/* The descriptor table a CRT child inherits (STARTUPINFO.lpReserved2): int count, count flag bytes
+ * (FOPEN 0x01, FPIPE 0x08, FDEV 0x40), count handles. Descriptors whose handle is inheritable go in;
+ * the child recreates them at the same numbers (tt_crt_inherit_fds). GIMP's plug-ins rely on it. */
+static std::vector<BYTE> crt_fd_table(void)
+{
+    typedef BOOL (WINAPI *ghi_t)(HANDLE, DWORD *);
+    ghi_t ghi = (ghi_t)tt_builtin_lookup("kernel32", "GetHandleInformation");
+    int count = 0;
+    for (int fd = 0; fd < CRT_MAX_FDS; fd++) if (crt_fd_handles[fd]) count = fd + 1;
+    if (count < 3) count = 3;
+    std::vector<BYTE> t(sizeof(int) + (size_t)count + (size_t)count * sizeof(HANDLE), 0);
+    memcpy(t.data(), &count, sizeof(int));
+    BYTE *flags = t.data() + sizeof(int);
+    HANDLE *hs = (HANDLE *)(flags + count);
+    for (int fd = 0; fd < count; fd++) {
+        HANDLE h = fd <= 2 ? tt_std_handle(fd) : crt_fd_handles[fd];
+        DWORD info = 0;
+        if (!h || (fd > 2 && (!ghi || !ghi(h, &info) || !(info & 1 /* HANDLE_FLAG_INHERIT */)))) { hs[fd] = (HANDLE)(intptr_t)-1; continue; }
+        struct stat st;
+        flags[fd] = 0x01 | (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) ? 0x08 : 0);
+        memcpy(&hs[fd], &h, sizeof h);
+    }
+    return t;
+}
+extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size)
+{
+    if (!blob || size < sizeof(int)) return;
+    int count; memcpy(&count, blob, sizeof count);
+    if (count <= 0 || (size_t)count * (1 + sizeof(HANDLE)) + sizeof(int) > size) return;
+    const BYTE *flags = blob + sizeof(int);
+    const BYTE *hs = flags + count;
+    for (int fd = 3; fd < count && fd < CRT_MAX_FDS; fd++) {
+        HANDLE h; memcpy(&h, hs + (size_t)fd * sizeof(HANDLE), sizeof h);
+        if (!(flags[fd] & 0x01) || h == (HANDLE)(intptr_t)-1 || !h) continue;
+        tt_object *o = tt_handle_get(h, TT_OBJ_FILE);
+        if (!o) continue;
+        int src = o->u.file.fd;
+        if (src >= 0 && fcntl(fd, F_GETFD) < 0) {   /* the number must be free (runtime descriptors stay) */
+            if (dup3(src, fd, O_CLOEXEC) == fd) fd_set_handle(fd, h);
+        } else if (src >= 0) TT_TRACE("crt: inherited descriptor %d is in use\n", fd);
+        tt_object_release(o);
+    }
+}
+/* _spawn* / _cwait: CreateProcessW. Like the CRT, the arguments are joined with spaces as given (callers
+ * quote them); _P_WAIT returns the exit code, _P_NOWAIT(O) the process handle, _P_OVERLAY exits with
+ * the child's code, _P_DETACH returns 0. The p variants search PATH (CreateProcess's search). */
+typedef BOOL (WINAPI *crt_cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
+typedef DWORD (WINAPI *crt_wait_t)(HANDLE, DWORD);
+typedef BOOL (WINAPI *crt_gec_t)(HANDLE, DWORD *);
+static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, const WCHAR *const *envp, bool search)
+{
+    if (!path || !argv) { errno = EINVAL; return -1; }
+    std::u16string cmd;
+    for (int i = 0; argv[i]; i++) { if (i) cmd += u' '; cmd += (const char16_t *)argv[i]; }
+    std::u16string env;
+    if (envp) { for (int i = 0; envp[i]; i++) { env += (const char16_t *)envp[i]; env += u'\0'; } env += u'\0'; if (env.size() == 1) env += u'\0'; }
+    struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
+    si.cb = sizeof si;
+    std::vector<BYTE> fdtab = crt_fd_table();
+    if (!fdtab.empty()) { si.r2 = (WORD)fdtab.size(); si.r3 = fdtab.data(); }
+    struct { HANDLE p, t; DWORD pid, tid; } pi = {};
+    std::vector<char16_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+    DWORD flags = 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | (mode == 4 /* _P_DETACH */ ? 0x8 /* DETACHED_PROCESS */ : 0);
+    crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+    bool has_sep = false;
+    for (const WCHAR *c = path; *c; c++) if (*c == '\\' || *c == '/' || *c == ':') has_sep = true;
+    if (!cp((search && !has_sep) ? NULL : path, (LPWSTR)buf.data(), NULL, NULL, TRUE, flags, envp ? (void *)env.data() : NULL, NULL, &si, &pi)) {
+        errno = ENOENT; return -1;
+    }
+    tt_CloseHandle(pi.t);
+    if (mode == 0 /* _P_WAIT */ || mode == 2 /* _P_OVERLAY */) {
+        ((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(pi.p, 0xFFFFFFFF);
+        DWORD code = 0;
+        ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))(pi.p, &code);
+        tt_CloseHandle(pi.p);
+        if (mode == 2) tt_exit_process((int)code);
+        return (intptr_t)code;
+    }
+    if (mode == 4) { tt_CloseHandle(pi.p); return 0; }
+    return (intptr_t)pi.p;
+}
+static WCHAR **argv_w(const char *const *a)
+{
+    if (!a) return NULL;
+    int n = 0; while (a[n]) n++;
+    WCHAR **w = (WCHAR **)calloc((size_t)n + 1, sizeof *w);
+    for (int i = 0; i < n; i++) w[i] = tt_u2w(a[i], -1);
+    return w;
+}
+static void argv_w_free(WCHAR **w) { if (!w) return; for (int i = 0; w[i]; i++) free(w[i]); free(w); }
+static intptr_t spawn_a(int mode, const char *path, const char *const *argv, const char *const *envp, bool search)
+{
+    WCHAR *p = path ? tt_u2w(path, -1) : NULL;
+    WCHAR **a = argv_w(argv), **e = argv_w(envp);
+    intptr_t r = spawn_w(mode, p, a, e, search);
+    free(p); argv_w_free(a); argv_w_free(e);
+    return r;
+}
+static CDECL intptr_t tt__wspawnv(int m, const WCHAR *p, const WCHAR *const *a) { return spawn_w(m, p, a, NULL, false); }
+static CDECL intptr_t tt__wspawnve(int m, const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(m, p, a, e, false); }
+static CDECL intptr_t tt__wspawnvp(int m, const WCHAR *p, const WCHAR *const *a) { return spawn_w(m, p, a, NULL, true); }
+static CDECL intptr_t tt__wspawnvpe(int m, const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(m, p, a, e, true); }
+static CDECL intptr_t tt__spawnv(int m, const char *p, const char *const *a) { return spawn_a(m, p, a, NULL, false); }
+static CDECL intptr_t tt__spawnve(int m, const char *p, const char *const *a, const char *const *e) { return spawn_a(m, p, a, e, false); }
+static CDECL intptr_t tt__spawnvp(int m, const char *p, const char *const *a) { return spawn_a(m, p, a, NULL, true); }
+static CDECL intptr_t tt__spawnvpe(int m, const char *p, const char *const *a, const char *const *e) { return spawn_a(m, p, a, e, true); }
+/* the l variants: argument lists ending with NULL (and the environment after it for le/lpe) */
+static CDECL intptr_t tt__spawnl(int m, const char *p, const char *a0, ...)
+{
+    const char *args[256]; int n = 0; args[n++] = a0;
+    tt_va_list ap; tt_va_start(ap, a0);
+    while (n < 255 && (args[n] = __builtin_va_arg(ap, const char *))) n++;
+    tt_va_end(ap); args[n] = NULL;
+    return spawn_a(m, p, args, NULL, false);
+}
+static CDECL intptr_t tt__spawnlp(int m, const char *p, const char *a0, ...)
+{
+    const char *args[256]; int n = 0; args[n++] = a0;
+    tt_va_list ap; tt_va_start(ap, a0);
+    while (n < 255 && (args[n] = __builtin_va_arg(ap, const char *))) n++;
+    tt_va_end(ap); args[n] = NULL;
+    return spawn_a(m, p, args, NULL, true);
+}
+static CDECL intptr_t tt__cwait(int *status, intptr_t h, int action)
+{
+    (void)action;
+    if (((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))((HANDLE)h, 0xFFFFFFFF) != 0) { errno = ECHILD; return -1; }
+    DWORD code = 0;
+    ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))((HANDLE)h, &code);
+    if (status) *status = (int)code;
+    tt_CloseHandle((HANDLE)h);
+    return h;
+}
+static CDECL int tt__commit(int fd) { return fsync(fd) && errno != EINVAL ? -1 : 0; }
 
 /* MS struct _stat64 */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int64_t st_size, st_atime_, st_mtime_, st_ctime_; } ms_stat64;
@@ -421,8 +626,10 @@ static CDECL int tt__fstat64(int fd, ms_stat64 *m) { struct stat s; int r = fsta
 
 /* ------------------------------------------------------------------ errno / locks / startup */
 
-static __thread int crt_errno;
-static CDECL int *tt__errno(void) { crt_errno = errno; return &crt_errno; }
+/* errno is the host's thread-local errno: Titania's CRT functions report through it, and the program's
+ * own "errno = 0; strtod(...); if (errno)" sees exactly what the call set (copying the host value
+ * into a separate variable on every _errno() call handed programs stale errors from unrelated calls). */
+static CDECL int *tt__errno(void) { return &errno; }
 static CDECL int tt__get_errno(int *e) { *e = errno; return 0; }
 static CDECL int tt__set_errno(int e) { errno = e; return 0; }
 static __thread unsigned long crt_doserrno;
@@ -498,9 +705,26 @@ static CDECL int tt__configthreadlocale(int m) { (void)m; return 1; }
 static CDECL unsigned tt____lc_codepage_func(void) { return 65001; }
 static CDECL int tt____mb_cur_max_func(void) { return 1; }
 static CDECL unsigned tt___lc_codepage_func_dummy(void) { return 65001; }
+static CDECL int tt_mbtowc(WCHAR *d, const char *s, size_t n);
+static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n);
+static CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n);
+static CDECL int tt_wctomb(char *d, WCHAR c);
 static CDECL int tt__set_error_mode(int m) { (void)m; return 0; }
-static CDECL void tt__set_invalid_parameter_handler(void *h) { (void)h; }
-static CDECL void tt__invalid_parameter_noinfo(void) { TT_FIXME("CRT invalid parameter\n"); }
+/* invalid parameter handlers: the thread-local one (_set_thread_local_invalid_parameter_handler) wins,
+ * then the global one; without either, the call returns and the function reports EINVAL */
+typedef void (CDECL *ip_handler_t)(const WCHAR *, const WCHAR *, const WCHAR *, unsigned, uintptr_t);
+static void *crt_ip_handler;
+extern "C" void *tt_crt_tl_ip_handler(void);
+static CDECL void *tt__set_invalid_parameter_handler(void *h) { return __atomic_exchange_n(&crt_ip_handler, h, __ATOMIC_ACQ_REL); }
+static CDECL void *tt__get_invalid_parameter_handler(void) { return __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE); }
+static CDECL void tt__invalid_parameter(const WCHAR *expr, const WCHAR *func, const WCHAR *file, unsigned line, uintptr_t r)
+{
+    void *h = tt_crt_tl_ip_handler();
+    if (!h) h = __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE);
+    if (h) ((ip_handler_t)h)(expr, func, file, line, r);
+    else TT_TRACE("CRT invalid parameter\n");
+}
+static CDECL void tt__invalid_parameter_noinfo(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); }
 static CDECL void tt__invalid_parameter_noinfo_noreturn(void) { tt_log("CRT invalid parameter (noreturn)\n"); tt_exit_process(0xC000000D); }
 static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r) { (void)a; (void)b; (void)c; (void)l; (void)r; tt_exit_process(0xC0000409); }
 static CDECL int tt__crt_debugger_hook(int x) { return x; }
@@ -879,6 +1103,12 @@ static CDECL size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { (v
 static CDECL size_t tt_wcrtomb(char *d, WCHAR c, void *st) { (void)st; return (size_t)tt_wctomb(d, c); }
 static CDECL size_t tt_mbrlen(const char *s, size_t n, void *st) { return tt_mbrtowc(NULL, s, n, st); }
 static CDECL int tt_mblen(const char *s, size_t n) { return tt_mbtowc(NULL, s, n); }
+/* the _l variants: the locale argument is ignored (Titania's C runtime is UTF-8 throughout) */
+static CDECL int tt__mbtowc_l(WCHAR *d, const char *s, size_t n, void *loc) { (void)loc; return tt_mbtowc(d, s, n); }
+static CDECL int tt__mblen_l(const char *s, size_t n, void *loc) { (void)loc; return tt_mbtowc(NULL, s, n); }
+static CDECL size_t tt__mbstowcs_l(WCHAR *d, const char *s, size_t n, void *loc) { (void)loc; return tt_mbstowcs(d, s, n); }
+static CDECL size_t tt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { (void)loc; return tt_wcstombs(d, s, n); }
+static CDECL int tt__wctomb_l(char *d, WCHAR c, void *loc) { (void)loc; return tt_wctomb(d, c); }
 static CDECL size_t tt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { (void)st; size_t r = tt_mbstowcs(d, *s, n); if (d) *s = NULL; return r; }
 static CDECL size_t tt_wcsrtombs(char *d, const WCHAR **s, size_t n, void *st) { (void)st; size_t r = tt_wcstombs(d, *s, n); if (d) *s = NULL; return r; }
 static CDECL WCHAR tt_btowc(int c) { return (WCHAR)(c & 0x7F) == c ? (WCHAR)c : 0xFFFF; }
@@ -894,19 +1124,110 @@ static CDECL WCHAR *tt_fgetws(WCHAR *b, int n, void *f) { char *t = ((char*)mall
 static CDECL int64_t tt__time64(int64_t *t) { int64_t v = time(NULL); if (t) *t = v; return v; }
 static CDECL int32_t tt__time32(int32_t *t) { int32_t v = (int32_t)time(NULL); if (t) *t = v; return v; }
 static CDECL int32_t tt_clock(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); static int64_t start; int64_t ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; if (!start) start = ms; return (int32_t)(ms - start); }
-/* MS struct tm has the same 9 int fields */
-static __thread struct tm tm_buf;
-static CDECL struct tm *tt__localtime64(const int64_t *t) { time_t v = (time_t)*t; localtime_r(&v, &tm_buf); return &tm_buf; }
-static CDECL struct tm *tt__gmtime64(const int64_t *t) { time_t v = (time_t)*t; gmtime_r(&v, &tm_buf); return &tm_buf; }
-static CDECL int tt__localtime64_s(struct tm *o, const int64_t *t) { time_t v = (time_t)*t; localtime_r(&v, o); return 0; }
-static CDECL int tt__gmtime64_s(struct tm *o, const int64_t *t) { time_t v = (time_t)*t; gmtime_r(&v, o); return 0; }
-static CDECL struct tm *tt__localtime32(const int32_t *t) { time_t v = *t; localtime_r(&v, &tm_buf); return &tm_buf; }
-static CDECL int64_t tt__mktime64(struct tm *t) { return mktime(t); }
-static CDECL int64_t tt__mkgmtime64(struct tm *t) { return timegm(t); }
-static CDECL size_t tt_strftime(char *b, size_t n, const char *f, const struct tm *t) { return strftime(b, n, f, t); }
+/* The MSVC struct tm is the 9 int fields (36 bytes); glibc's adds tm_gmtoff and tm_zone, so every
+ * function converts (writing the host struct into the caller's would overrun it). */
+struct ms_tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
+static_assert(sizeof(ms_tm) == 36, "MSVC struct tm");
+static void tm_to_ms(const struct tm *h, ms_tm *m)
+{
+    m->tm_sec = h->tm_sec; m->tm_min = h->tm_min; m->tm_hour = h->tm_hour; m->tm_mday = h->tm_mday; m->tm_mon = h->tm_mon;
+    m->tm_year = h->tm_year; m->tm_wday = h->tm_wday; m->tm_yday = h->tm_yday; m->tm_isdst = h->tm_isdst;
+}
+static void tm_from_ms(const ms_tm *m, struct tm *h, bool local)
+{
+    memset(h, 0, sizeof *h);
+    h->tm_sec = m->tm_sec; h->tm_min = m->tm_min; h->tm_hour = m->tm_hour; h->tm_mday = m->tm_mday; h->tm_mon = m->tm_mon;
+    h->tm_year = m->tm_year; h->tm_wday = m->tm_wday; h->tm_yday = m->tm_yday; h->tm_isdst = m->tm_isdst;
+    if (local) {   /* %z / %Z need the zone: take it from a normalised copy */
+        struct tm c = *h; time_t t = mktime(&c);
+        struct tm z; if (localtime_r(&t, &z)) { h->tm_gmtoff = z.tm_gmtoff; h->tm_zone = z.tm_zone; }
+    } else h->tm_zone = "UTC";
+}
+static __thread ms_tm tm_buf;
+static ms_tm *conv_time(time_t v, bool local, ms_tm *out)
+{
+    struct tm h;
+    if (!(local ? localtime_r(&v, &h) : gmtime_r(&v, &h))) return NULL;
+    tm_to_ms(&h, out);
+    return out;
+}
+#define CRT_EINVAL 22
+static CDECL ms_tm *tt__localtime64(const int64_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, true, &tm_buf); }
+static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, false, &tm_buf); }
+static CDECL int tt__localtime64_s(ms_tm *o, const int64_t *t)
+{
+    if (!o) return CRT_EINVAL;
+    if (!t || *t < 0) { memset(o, 0xFF, sizeof *o); return CRT_EINVAL; }
+    return conv_time((time_t)*t, true, o) ? 0 : CRT_EINVAL;
+}
+static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t)
+{
+    if (!o) return CRT_EINVAL;
+    if (!t || *t < 0) { memset(o, 0xFF, sizeof *o); return CRT_EINVAL; }
+    return conv_time((time_t)*t, false, o) ? 0 : CRT_EINVAL;
+}
+static CDECL ms_tm *tt__localtime32(const int32_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, true, &tm_buf); }
+static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, false, &tm_buf); }
+static CDECL int tt__localtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return tt__localtime64_s(o, t ? &v : NULL); }
+static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return tt__gmtime64_s(o, t ? &v : NULL); }
+/* mktime normalises the caller's struct in place */
+static CDECL int64_t tt__mktime64(ms_tm *t)
+{
+    if (!t) { errno = EINVAL; return -1; }
+    struct tm h; tm_from_ms(t, &h, false); h.tm_zone = NULL;
+    time_t r = mktime(&h);
+    if (r != (time_t)-1) tm_to_ms(&h, t);
+    return (int64_t)r;
+}
+static CDECL int32_t tt__mktime32(ms_tm *t) { int64_t r = tt__mktime64(t); return r > 0x7FFFFFFF ? -1 : (int32_t)r; }
+static CDECL int64_t tt__mkgmtime64(ms_tm *t)
+{
+    if (!t) { errno = EINVAL; return -1; }
+    struct tm h; tm_from_ms(t, &h, false);
+    time_t r = timegm(&h);
+    if (r != (time_t)-1) tm_to_ms(&h, t);
+    return (int64_t)r;
+}
+static CDECL int32_t tt__mkgmtime32(ms_tm *t) { int64_t r = tt__mkgmtime64(t); return r > 0x7FFFFFFF ? -1 : (int32_t)r; }
+static CDECL size_t tt_strftime(char *b, size_t n, const char *f, const ms_tm *t)
+{
+    if (!b || !f || !t || !n) { errno = EINVAL; return 0; }
+    struct tm h; tm_from_ms(t, &h, true);
+    return strftime(b, n, f, &h);
+}
+static CDECL size_t tt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t)
+{
+    if (!b || !f || !t || !n) { errno = EINVAL; return 0; }
+    char *fa = tt_w2u(f, -1), out[1024];
+    size_t r = tt_strftime(out, sizeof out, fa, t);
+    free(fa);
+    if (!r && out[0]) return 0;
+    int w = tt_utf8_to_utf16(out, (int)r, NULL, 0);
+    if ((size_t)w + 1 > n) { b[0] = 0; return 0; }
+    tt_utf8_to_utf16(out, (int)r, b, w);
+    b[w] = 0;
+    return (size_t)w;
+}
+static __thread char asc_buf[32];
+static CDECL char *tt_asctime(const ms_tm *t)
+{
+    if (!t) { errno = EINVAL; return NULL; }
+    struct tm h; tm_from_ms(t, &h, false);
+    strftime(asc_buf, sizeof asc_buf, "%a %b %d %H:%M:%S %Y\n", &h);
+    return asc_buf;
+}
+static CDECL char *tt__ctime64(const int64_t *t) { ms_tm *m = tt__localtime64(t); return m ? tt_asctime(m) : NULL; }
 static CDECL double tt__difftime64(int64_t a, int64_t b) { return (double)(a - b); }
 static CDECL void tt__tzset(void) { tzset(); }
-static CDECL int tt__timespec64_get(struct timespec *ts, int base) { clock_gettime(CLOCK_REALTIME, ts); return base; }
+/* struct _timespec64 { __time64_t tv_sec; long tv_nsec; } (16 bytes on both architectures) */
+struct ms_timespec64 { int64_t tv_sec; int32_t tv_nsec; };
+static CDECL int tt__timespec64_get(ms_timespec64 *ts, int base)
+{
+    if (!ts || base != 1 /* TIME_UTC */) return 0;
+    struct timespec h; clock_gettime(CLOCK_REALTIME, &h);
+    ts->tv_sec = h.tv_sec; ts->tv_nsec = (int32_t)h.tv_nsec;
+    return base;
+}
 
 /* ------------------------------------------------------------------ math (ms_abi wrappers) */
 
@@ -1007,7 +1328,8 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(_configure_narrow_argv), TT_X(_configure_wide_argv), TT_X(_initialize_narrow_environment), TT_X(_initialize_wide_environment),
     TT_X(_get_initial_narrow_environment), TT_X(_get_initial_wide_environment), TT_X(_set_fmode), TT_X(_get_fmode), TT_X(_set_new_mode),
     TT_X(_configthreadlocale), TT_X(___lc_codepage_func), TT_X(___mb_cur_max_func), { "__lc_codepage_func", (void *)tt___lc_codepage_func_dummy },
-    TT_X(_set_error_mode), TT_X(_set_invalid_parameter_handler), TT_X(_invalid_parameter_noinfo), TT_X(_invalid_parameter_noinfo_noreturn),
+    TT_X(_set_error_mode), TT_X(_set_abort_behavior), TT_X(_pipe), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp), TT_X(_wspawnvpe), TT_X(_spawnv),
+    TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnlp), TT_X(_cwait), TT_X(_commit), TT_X(_chmod), TT_X(_wchmod), TT_X(_umask), TT_X(_set_invalid_parameter_handler), TT_X(_get_invalid_parameter_handler), TT_X(_invalid_parameter), TT_X(_invalid_parameter_noinfo), TT_X(_invalid_parameter_noinfo_noreturn),
     TT_X(_invoke_watson), TT_X(_crt_debugger_hook), TT_X(_controlfp), TT_X(_controlfp_s), TT_X(_fpreset), TT_X(_clearfp), TT_X(_statusfp),
     TT_X(_fpclass), TT_X(_isnan), TT_X(_finite),
     TT_X(_onexit), TT_X(atexit), TT_X(_crt_atexit), TT_X(_crt_at_quick_exit), TT_X(_cexit), TT_X(_c_exit), TT_X(exit), TT_X(_exit),
@@ -1038,10 +1360,12 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp), TT_X(wmemchr), TT_X(towlower), TT_X(towupper),
     TT_X(iswspace), TT_X(iswdigit), TT_X(iswalpha), TT_X(iswalnum), TT_X(iswupper), TT_X(iswlower), TT_X(iswxdigit), TT_X(iswpunct),
     TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii }, TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(wcstod), TT_X(_wtoi), TT_X(_wtol), TT_X(_wtof),
-    TT_X(wcstombs), TT_X(mbstowcs), TT_X(mbtowc), TT_X(wctomb), TT_X(mbrtowc), TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs),
+    TT_X(wcstombs), TT_X(mbstowcs), TT_X(mbtowc), TT_X(_mbtowc_l), TT_X(_mblen_l), TT_X(_mbstowcs_l), TT_X(_wcstombs_l), TT_X(_wctomb_l), TT_X(wctomb), TT_X(mbrtowc), TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs),
     TT_X(wcsrtombs), TT_X(btowc), TT_X(wctob), TT_X(fputwc), TT_X(fputws), TT_X(_putws), TT_X(fgetwc), TT_X(fgetws),
     TT_X(_time64), TT_X(_time32), { "time", (void *)tt__time64 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64), TT_X(_localtime64_s),
     TT_X(_gmtime64_s), TT_X(_localtime32), { "localtime", (void *)tt__localtime64 }, { "gmtime", (void *)tt__gmtime64 },
+    TT_X(_gmtime32), TT_X(_localtime32_s), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_X(asctime),
+    TT_X(_ctime64), { "ctime", (void *)tt__ctime64 },
     TT_X(_mktime64), { "mktime", (void *)tt__mktime64 }, TT_X(_mkgmtime64), TT_X(strftime), TT_X(_difftime64), TT_X(_tzset), TT_X(_timespec64_get),
     TT_M(sin), TT_M(cos), TT_M(tan), TT_M(asin), TT_M(acos), TT_M(atan), TT_M(sinh), TT_M(cosh), TT_M(tanh), TT_M(asinh), TT_M(acosh), TT_M(atanh),
     TT_M(exp), TT_M(exp2), TT_M(expm1), TT_M(log), TT_M(log10), TT_M(log2), TT_M(log1p), TT_M(sqrt), TT_M(cbrt), TT_M(floor), TT_M(ceil),
@@ -1312,6 +1636,7 @@ static CDECL int tt__get_tzname(size_t *ret, char *buf, size_t n, int i)
 }
 /* per-thread invalid parameter handlers (the handler is never called: Titania's CRT reports errors through errno) */
 static thread_local void *crt_tl_ip_handler;
+extern "C" void *tt_crt_tl_ip_handler(void) { return crt_tl_ip_handler; }
 static CDECL void *tt__set_thread_local_invalid_parameter_handler(void *h) { void *o = crt_tl_ip_handler; crt_tl_ip_handler = h; return o; }
 static CDECL void *tt__get_thread_local_invalid_parameter_handler(void) { return crt_tl_ip_handler; }
 TT_EXPORTS("msvcrt", crt_tz_ucrt,

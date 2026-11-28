@@ -60,8 +60,9 @@ struct tt_wl_window {
     bool configured, shown, fullscreen, maximized, activated, resizable, decorated;
     int pending_w, pending_h;
     bool pending_fs, pending_max, pending_act;
-    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy; } gdi[3];   /* GDI content (tt_wl_present_surface) */
+    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
+    bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
 };
 
 static struct {
@@ -221,7 +222,7 @@ static void gdi_buf_free(tt_wl_window::gdi_buf *g)
     if (g->px) munmap(g->px, g->size);
     memset(g, 0, sizeof *g);
 }
-static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h)
+static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
 {
     size_t size = (size_t)w * h * 4;
     int fd = memfd_create("titania-gdi", MFD_CLOEXEC);
@@ -229,24 +230,29 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h)
     void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-    g->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_XRGB8888);
+    g->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
-    g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = false;
+    g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = false; g->alpha = alpha;
     wl_buffer_add_listener(g->b, &gdi_buf_listener, g);
     return true;
 }
+void tt_wl_set_alpha(struct tt_wl_window *ww, bool on) { if (ww) ww->alpha = on; }
 void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
 {
     if (!ww || !wl.ok || !wl.shm || w <= 0 || h <= 0) return;
     tt_wl_lock();
     int pick = -1;
-    for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h) pick = i;
-    for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy) { gdi_buf_free(&ww->gdi[i]); if (gdi_buf_create(&ww->gdi[i], w, h)) pick = i; }
+    for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h && ww->gdi[i].alpha == ww->alpha) pick = i;
+    for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy) { gdi_buf_free(&ww->gdi[i]); if (gdi_buf_create(&ww->gdi[i], w, h, ww->alpha)) pick = i; }
     if (pick < 0) { tt_wl_unlock(); return; }   /* all three still on screen: the next frame brings this one */
     tt_wl_window::gdi_buf *g = &ww->gdi[pick];
     for (int y = 0; y < h; y++) memcpy(g->px + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
     ww->gdi_last = pick;
+    if (ww->alpha && tt_debug > 1) {   /* layered window: what the corners and the centre carry */
+        static int shown; if (shown < 1) { char row[400]; int o = 0; for (int xx = 0; xx < 14 && xx < w; xx++) o += snprintf(row + o, sizeof row - o, "%08x ", px[(long)(h / 2) * pitch + xx]); TT_TRACE("ARGB row: %s\n", row); }
+        if (shown++ < 3) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + 2], px[(long)(h / 2) * pitch + w / 2]);
+    }
     if (ww->configured && ww->shown && ww->surface) {
         g->busy = true;
         wl_surface_attach(ww->surface, g->b, 0, 0);

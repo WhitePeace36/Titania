@@ -20,6 +20,7 @@
  */
 #ifndef __x86_64__
 #include "titania.h"
+#include <sys/uio.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <dlfcn.h>
@@ -38,6 +39,7 @@ extern "C" WINAPI void tt_RtlCaptureContext(CONTEXT *);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern "C" WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern "C" WINAPI void tt_RtlUnwind(void *, void *, EXCEPTION_RECORD *, void *);
+static bool IsBadReadPtr_(const void *p, size_t n) { char b[8]; struct iovec l = { b, n < 8 ? n : 8 }, r = { (void *)p, n < 8 ? n : 8 }; return process_vm_readv(getpid(), &l, 1, &r, 1, 0) < 0; }
 extern "C" void __attribute__((noreturn)) tt_restore_context32(CONTEXT *);
 extern "C" CDECL int tt__setjmp(void *);
 extern "C" CDECL int tt__setjmp3(void *, int, ...);
@@ -128,6 +130,11 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (getenv("TITANIA_PAUSE_ON_FAULT")) { static int paused; if (!paused++) { tt_log("pausing 30 s (TITANIA_PAUSE_ON_FAULT)\n"); sleep(30); } }
         static int dumps;   /* the calls that led to the first exceptions */
         if (getenv("TITANIA_RELAY") && dumps++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
+        if (rec->ExceptionCode == 0x0EEDFADE && rec->NumberParameters >= 2 && rec->ExceptionInformation[1]) {
+            /* Delphi: ExceptionInformation[1] is the Exception object, FMessage (a UnicodeString) follows the VMT */
+            const WCHAR *msg = *(const WCHAR *const *)(rec->ExceptionInformation[1] + 4);
+            if (msg && !IsBadReadPtr_(msg, 2)) { char *u = tt_w2u(msg, -1); tt_log("  Delphi exception: %s\n", u); free(u); }
+        }
     }
     if (call_veh(veh_list, rec, ctx) == -1) { call_veh(vch_list, rec, ctx); restore_context(ctx); }
     for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
@@ -284,6 +291,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         tt_log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x  code %02x %02x %02x %02x %02x %02x %02x %02x\n",
                (unsigned)g[REG_EAX], (unsigned)g[REG_EBX], (unsigned)g[REG_ECX], (unsigned)g[REG_EDX], (unsigned)g[REG_ESI],
                (unsigned)g[REG_EDI], (unsigned)g[REG_EBP], code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
+        {   /* host (Titania) code addresses on the stack, by symbol */
+            const uint32_t *sw = (const uint32_t *)esp;
+            for (int k = 0; k < 64; k++) {
+                Dl_info di;
+                if (dladdr((void *)(uintptr_t)sw[k], &di) && di.dli_fname && strstr(di.dli_fname, "titania"))
+                    tt_log("  [esp+%#x] titania+%#lx (addr2line -e build32/titania)\n", k * 4, (unsigned long)(sw[k] - (uintptr_t)di.dli_fbase));
+            }
+        }
         const uint32_t *w = (const uint32_t *)esp;
         tt_log("  stack: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);

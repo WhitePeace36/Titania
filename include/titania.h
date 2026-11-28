@@ -551,6 +551,7 @@ struct tt_spawn_shared {
     uint32_t cmdline_off, cmdline_chars, env_off, env_chars;   /* UTF-16 at byte offsets; env: NUL-separated, NUL-terminated */
     uint32_t inherit_off, inherit_count;      /* tt_inherit_entry[]: handles the child gets at the same values */
     uint32_t flags;                           /* TT_SPAWN_ELEVATED */
+    uint32_t reserved2_off, reserved2_size;   /* STARTUPINFO.lpReserved2: the C runtime's inherited descriptor table */
 };
 #define TT_SPAWN_ELEVATED 1
 /* UAC emulation (security.cpp): processes started with ShellExecute's "runas" verb, and the children of

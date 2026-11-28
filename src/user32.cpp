@@ -160,7 +160,7 @@ static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l)
             return true;
         }
     }
-    q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos, 0 };
+    q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos };
     q->tail = next;
     pthread_mutex_unlock(&q->lock);
     tt_thread_wake(t);
@@ -612,6 +612,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return FALSE;
+    if (tt_debug > 1) TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
     bool was = w->visible;
     bool show = cmd != SW_HIDE;
     if (show != was) call_wndproc(w, WM_SHOWWINDOW, show, 0);
@@ -905,7 +906,7 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove)
         return true;
     }
     if (q->quit && (!fmin || (fmin <= WM_QUIT && fmax >= WM_QUIT))) {
-        *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos, 0 };
+        *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos };
         if (remove) q->quit = false;
         pthread_mutex_unlock(&q->lock);
         return true;
@@ -917,7 +918,7 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove)
         if (t->due > now) continue;
         if (filter && filter != (HWND)(LONG_PTR)-1 && t->hwnd != filter) continue;
         if ((fmin || fmax) && (WM_TIMER < fmin || WM_TIMER > fmax)) continue;
-        *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos, 0 };
+        *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos };
         if (remove) t->due = now + (t->ms ? t->ms : 1);
         pthread_mutex_unlock(&q->lock);
         return true;
@@ -931,7 +932,7 @@ paint:
         for (int i = 1; i < MAX_WINDOWS; i++) {
             tt_window *w = windows[i];
             if (w && !w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && (!filter || filter == (HWND)(LONG_PTR)-1 || filter == w->hwnd)) {
-                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos, 0 };
+                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
             }
@@ -1400,8 +1401,100 @@ static WINAPI HCURSOR tt_LoadCursorW(HINSTANCE i, LPCWSTR n) { (void)i; return (
 static WINAPI HCURSOR tt_LoadCursorA(HINSTANCE i, LPCSTR n) { (void)i; return (uintptr_t)n < 0x10000 ? (HCURSOR)n : (HCURSOR)(uintptr_t)32512; }
 static WINAPI HICON tt_LoadIconW(HINSTANCE i, LPCWSTR n) { (void)i; (void)n; return (HICON)(uintptr_t)32512; }
 static WINAPI HICON tt_LoadIconA(HINSTANCE i, LPCSTR n) { (void)i; (void)n; return (HICON)(uintptr_t)32512; }
-static WINAPI HANDLE tt_LoadImageW(HINSTANCE i, LPCWSTR n, UINT t, int cx, int cy, UINT f) { (void)i; (void)n; (void)cx; (void)cy; (void)f; return (HANDLE)(uintptr_t)(t == 2 ? 32512 : 32512); }
-static WINAPI HANDLE tt_LoadImageA(HINSTANCE i, LPCSTR n, UINT t, int cx, int cy, UINT f) { (void)i; (void)n; (void)t; (void)cx; (void)cy; (void)f; return (HANDLE)(uintptr_t)32512; }
+/* bitmaps from RT_BITMAP resources or .bmp files are real DDBs (CreateDIBitmap); icons and cursors are
+ * stock handles for now */
+static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
+{
+    typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, DWORD, const void *, const void *, UINT);
+    typedef HDC (WINAPI *getdc_t)(HWND);
+    typedef int (WINAPI *reldc_t)(HWND, HDC);
+    if (avail < 12) return NULL;
+    DWORD hsz = *(const DWORD *)bi;
+    if (hsz == 12) return NULL;   /* BITMAPCOREHEADER: OS/2 bitmaps are not supported */
+    if (hsz < 40 || hsz > avail) return NULL;
+    WORD bpp = *(const WORD *)(bi + 14);
+    DWORD comp = *(const DWORD *)(bi + 16), used = *(const DWORD *)(bi + 32);
+    DWORD colors = used ? used : (bpp <= 8 ? 1u << bpp : 0);
+    size_t off = hsz + (comp == 3 /* BI_BITFIELDS */ && hsz == 40 ? 12 : 0) + colors * 4;
+    if (off > avail) return NULL;
+    HDC dc = ((getdc_t)tt_builtin_lookup("user32", "GetDC"))(NULL);
+    HANDLE b = ((cdib_t)tt_builtin_lookup("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + off, bi, 0 /* DIB_RGB_COLORS */);
+    ((reldc_t)tt_builtin_lookup("user32", "ReleaseDC"))(NULL, dc);
+    return b;
+}
+static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, UINT flags)
+{
+    if (flags & 0x10 /* LR_LOADFROMFILE */) {
+        tt::U8 u(name);
+        char *p = tt_win_to_unix(u.c_str());
+        FILE *f = p ? fopen(p, "rb") : NULL;
+        free(p);
+        if (!f) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        BYTE *buf = n > 14 ? (BYTE *)malloc((size_t)n) : NULL;
+        HANDLE b = NULL;
+        if (buf && fread(buf, 1, (size_t)n, f) == (size_t)n && buf[0] == 'B' && buf[1] == 'M') b = dib_to_bitmap(buf + 14, (size_t)n - 14);
+        free(buf); fclose(f);
+        return b;
+    }
+    typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
+    typedef HANDLE (WINAPI *load_t)(HMODULE, HANDLE);
+    typedef DWORD (WINAPI *size_t_)(HMODULE, HANDLE);
+    HANDLE r = ((find_t)tt_builtin_lookup("kernel32", "FindResourceW"))((HMODULE)inst, name, (LPCWSTR)(uintptr_t)2 /* RT_BITMAP */);
+    if (!r) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL; }
+    const BYTE *data = (const BYTE *)((load_t)tt_builtin_lookup("kernel32", "LoadResource"))((HMODULE)inst, r);
+    DWORD size = ((size_t_)tt_builtin_lookup("kernel32", "SizeofResource"))((HMODULE)inst, r);
+    return data ? dib_to_bitmap(data, size) : NULL;
+}
+static WINAPI HANDLE tt_LoadImageW(HINSTANCE i, LPCWSTR n, UINT t, int cx, int cy, UINT f)
+{
+    (void)cx; (void)cy;
+    if (t == 0 /* IMAGE_BITMAP */) return load_bitmap(i, n, f);
+    return (HANDLE)(uintptr_t)32512;
+}
+static WINAPI HANDLE tt_LoadImageA(HINSTANCE i, LPCSTR n, UINT t, int cx, int cy, UINT f)
+{
+    if (t != 0 || (uintptr_t)n < 0x10000) return tt_LoadImageW(i, (LPCWSTR)n, t, cx, cy, f);
+    WCHAR *w = tt_u2w(n, -1); HANDLE r = tt_LoadImageW(i, w, t, cx, cy, f); free(w); return r;
+}
+static WINAPI HANDLE tt_LoadBitmapW(HINSTANCE i, LPCWSTR n) { return load_bitmap(i, n, 0); }
+static WINAPI HANDLE tt_LoadBitmapA(HINSTANCE i, LPCSTR n)
+{
+    if ((uintptr_t)n < 0x10000) return load_bitmap(i, (LPCWSTR)n, 0);
+    WCHAR *w = tt_u2w(n, -1); HANDLE r = load_bitmap(i, w, 0); free(w); return r;
+}
+static WINAPI HICON tt_CreateIcon(HINSTANCE i, int w, int h, BYTE planes, BYTE bpp, const BYTE *and_bits, const BYTE *xor_bits)
+{ (void)i; (void)w; (void)h; (void)planes; (void)bpp; (void)and_bits; (void)xor_bits; return (HICON)(uintptr_t)32512; }
+static WINAPI BOOL tt_DrawIcon(HDC dc, int x, int y, HICON icon)
+{
+    typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
+    return ((die_t)tt_builtin_lookup("user32", "DrawIconEx"))(dc, x, y, icon, 0, 0, 0, NULL, 3 /* DI_NORMAL */ | 8 /* DI_DEFAULTSIZE */);
+}
+/* CopyImage: bitmaps are copied (same size; resizing is not implemented), icons/cursors are stock handles */
+static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags)
+{
+    (void)cx; (void)cy;
+    if (type != 0) return h;
+    typedef HANDLE (WINAPI *cimg_t)(HANDLE, UINT, int, int, UINT);
+    (void)(cimg_t)0;
+    typedef int (WINAPI *gob_t)(HANDLE, int, void *);
+    typedef HDC (WINAPI *ccdc_t)(HDC);
+    typedef HANDLE (WINAPI *sel_t)(HDC, HANDLE);
+    typedef HANDLE (WINAPI *ccb_t)(HDC, int, int);
+    typedef BOOL (WINAPI *blt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    typedef BOOL (WINAPI *ddc_t)(HDC);
+    typedef BOOL (WINAPI *dobj_t)(HANDLE);
+    struct { LONG type, w, h, wb; WORD planes, bpp; void *bits; } bm = {};
+    if (!((gob_t)tt_builtin_lookup("gdi32", "GetObjectW"))(h, sizeof bm, &bm)) return NULL;
+    HDC src = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(NULL), dst = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(NULL);
+    HANDLE copy = ((ccb_t)tt_builtin_lookup("gdi32", "CreateCompatibleBitmap"))(src, bm.w, bm.h);
+    HANDLE os = ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(src, h), od = ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(dst, copy);
+    ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(dst, 0, 0, bm.w, bm.h, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
+    ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(src, os); ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(dst, od);
+    ((ddc_t)tt_builtin_lookup("gdi32", "DeleteDC"))(src); ((ddc_t)tt_builtin_lookup("gdi32", "DeleteDC"))(dst);
+    if (flags & 0x8 /* LR_COPYDELETEORG */) ((dobj_t)tt_builtin_lookup("gdi32", "DeleteObject"))(h);
+    return copy;
+}
 static WINAPI HCURSOR tt_CreateCursor(HINSTANCE i, int x, int y, int w, int h, const void *a, const void *b) { (void)i; (void)x; (void)y; (void)w; (void)h; (void)a; (void)b; return (HCURSOR)(uintptr_t)32512; }
 static WINAPI HICON tt_CreateIconIndirect(void *ii) { (void)ii; TT_FIXME("custom cursor images are not implemented (default arrow used)\n"); return (HICON)(uintptr_t)32512; }
 static WINAPI BOOL tt_DestroyCursor(HCURSOR c) { (void)c; return TRUE; }
@@ -1725,6 +1818,18 @@ static WINAPI int tt_GetSystemMetrics(int i)
     }
 }
 static WINAPI int tt_GetSystemMetricsForDpi(int i, UINT d) { (void)d; return tt_GetSystemMetrics(i); }
+typedef struct { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet,
+                 lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; } LOGFONTW;
+static_assert(sizeof(LOGFONTW) == 92, "LOGFONTW");
+/* the system UI font: Segoe UI 9 pt (height -12 at 96 DPI); captions are normal weight on Windows 10 */
+static void default_logfont(LOGFONTW *lf, bool caption)
+{
+    (void)caption;
+    memset(lf, 0, sizeof *lf);
+    lf->lfHeight = -12; lf->lfWeight = 400; lf->lfCharSet = 1 /* DEFAULT_CHARSET */; lf->lfQuality = 5 /* CLEARTYPE_QUALITY */;
+    static const char16_t face[] = u"Segoe UI";
+    memcpy(lf->lfFaceName, face, sizeof face);
+}
 static WINAPI BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f)
 {
     (void)b; (void)f;
@@ -1736,12 +1841,69 @@ static WINAPI BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f)
     case 0x6C: *(UINT *)p = 3; return TRUE;
     case 0x3A: /* SPI_GETSTICKYKEYS */ case 0x34: /* TOGGLEKEYS */ case 0x32: /* FILTERKEYS */ return TRUE;
     case 0x3B: case 0x35: case 0x33: return TRUE;
-    case 0x29: /* SPI_GETNONCLIENTMETRICS */ { UINT sz = *(UINT *)p; memset((uint8_t *)p + 4, 0, sz - 4); return TRUE; }
+    case 0x29: { /* SPI_GETNONCLIENTMETRICS: Windows 10 at 96 DPI */
+        if (!p) return FALSE;
+        UINT sz = *(UINT *)p;
+        if (sz < 4 + 5 * 4 + 92) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        BYTE *o = (BYTE *)p;
+        memset(o + 4, 0, sz - 4);
+        int *iv = (int *)(o + 4);
+        iv[0] = 1; iv[1] = 17; iv[2] = 17; iv[3] = 36; iv[4] = 22;            /* border, scroll w/h, caption w/h */
+        default_logfont((LOGFONTW *)(o + 24), true);                             /* lfCaptionFont */
+        int *sm = (int *)(o + 24 + 92); sm[0] = 22; sm[1] = 22;                  /* small caption */
+        default_logfont((LOGFONTW *)(o + 124), false);                           /* lfSmCaptionFont */
+        int *mn = (int *)(o + 216); mn[0] = 19; mn[1] = 19;                      /* menu */
+        default_logfont((LOGFONTW *)(o + 224), false);                           /* lfMenuFont */
+        default_logfont((LOGFONTW *)(o + 316), false);                           /* lfStatusFont */
+        default_logfont((LOGFONTW *)(o + 408), false);                           /* lfMessageFont */
+        if (sz >= 504) *(int *)(o + 500) = 4;                                    /* iPaddedBorderWidth */
+        return TRUE;
+    }
+    case 0x1F: /* SPI_GETICONTITLELOGFONT */ if (!p) return FALSE; default_logfont((LOGFONTW *)p, false); return TRUE;
+    case 0x2D: { /* SPI_GETICONMETRICS: { cbSize, iHorzSpacing, iVertSpacing, iTitleWrap, LOGFONTW } */
+        if (!p) return FALSE;
+        int *im = (int *)p; im[1] = 75; im[2] = 75; im[3] = 1;
+        default_logfont((LOGFONTW *)(im + 4), false);
+        return TRUE;
+    }
+    case 0x4A: /* SPI_GETFONTSMOOTHING */ if (p) *(BOOL *)p = TRUE; return TRUE;
+    case 0x200A: /* SPI_GETFONTSMOOTHINGTYPE */ if (p) *(UINT *)p = 2 /* FE_FONTSMOOTHINGCLEARTYPE */; return TRUE;
+    case 0x200C: /* SPI_GETFONTSMOOTHINGCONTRAST */ if (p) *(UINT *)p = 1200; return TRUE;
+    case 0x200E: /* SPI_GETFONTSMOOTHINGORIENTATION */ if (p) *(UINT *)p = 1 /* RGB */; return TRUE;
+    case 0x42: /* SPI_GETHIGHCONTRAST: { cbSize, dwFlags, lpszDefaultScheme } */ if (p) { ((DWORD *)p)[1] = 0; *(void **)((BYTE *)p + sizeof(void *)) = NULL; } return TRUE;
+    case 0x66: /* SPI_GETMOUSEHOVERTIME */ case 0x6A: /* SPI_GETMENUSHOWDELAY */ if (p) *(UINT *)p = 400; return TRUE;
+    case 0x62: /* SPI_GETMOUSEHOVERWIDTH */ case 0x64: /* SPI_GETMOUSEHOVERHEIGHT */ if (p) *(UINT *)p = 4; return TRUE;
+    case 0x26: /* SPI_GETDRAGFULLWINDOWS */ if (p) *(BOOL *)p = TRUE; return TRUE;
+    case 0x1B: /* SPI_GETMENUDROPALIGNMENT */ if (p) *(BOOL *)p = FALSE; return TRUE;
     case 0x1042: case 0x104E: *(BOOL *)p = FALSE; return TRUE;
     default: return TRUE;
     }
 }
-static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f) { return tt_SystemParametersInfoW(a, b, p, f); }
+/* the ANSI form differs where LOGFONTs are embedded (LOGFONTA is 60 bytes) */
+static void logfont_w2a(const BYTE *w, BYTE *a)
+{
+    memcpy(a, w, 28);
+    char *u = tt_w2u((const WCHAR *)(w + 28), -1);
+    memset(a + 28, 0, 32); snprintf((char *)a + 28, 32, "%s", u); free(u);
+}
+static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
+{
+    if (a == 0x29 && p) {   /* NONCLIENTMETRICSA: 5 ints, LOGFONTA, 2 ints, LOGFONTA, 2 ints, 3 LOGFONTA, padded border */
+        BYTE w[504]; *(UINT *)w = 504;
+        tt_SystemParametersInfoW(a, b, w, f);
+        BYTE *o = (BYTE *)p; UINT sz = *(UINT *)o;
+        if (sz < 344) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memset(o + 4, 0, sz - 4);
+        memcpy(o + 4, w + 4, 20); logfont_w2a(w + 24, o + 24);
+        memcpy(o + 84, w + 116, 8); logfont_w2a(w + 124, o + 92);
+        memcpy(o + 152, w + 216, 8); logfont_w2a(w + 224, o + 160); logfont_w2a(w + 316, o + 220); logfont_w2a(w + 408, o + 280);
+        if (sz >= 344) *(int *)(o + 340) = 4;
+        return TRUE;
+    }
+    if (a == 0x1F && p) { BYTE w[92]; tt_SystemParametersInfoW(a, b, w, f); logfont_w2a(w, (BYTE *)p); return TRUE; }
+    if (a == 0x2D && p) { BYTE w[108]; *(UINT *)w = 108; tt_SystemParametersInfoW(a, b, w, f); memcpy((BYTE *)p + 4, w + 4, 12); logfont_w2a(w + 16, (BYTE *)p + 16); return TRUE; }
+    return tt_SystemParametersInfoW(a, b, p, f);
+}
 static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f, UINT d) { (void)d; return tt_SystemParametersInfoW(a, b, p, f); }
 
 /* ------------------------------------------------------------------ misc user32 */
@@ -2017,7 +2179,8 @@ TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
     { "GetClassLongW", (void *)tt_GetClassLongPtrW }, { "SetClassLongW", (void *)tt_SetClassLongPtrW }, { "GetClassLongPtrA", (void *)tt_GetClassLongPtrW },
-    TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(GetClassInfoA), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
+    TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(GetClassInfoA), TT_X(LoadBitmapW), TT_X(LoadBitmapA), TT_X(CreateIcon),
+    TT_X(DrawIcon), TT_X(CopyImage), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
     TT_X(IsWindowVisible), TT_X(IsWindowEnabled), TT_X(EnableWindow), TT_X(IsIconic), TT_X(IsZoomed), TT_X(IsWindowUnicode), TT_X(IsChild),
     TT_X(GetParent), TT_X(GetAncestor), TT_X(SetParent), TT_X(GetDesktopWindow), TT_X(GetShellWindow), TT_X(GetWindow), TT_X(GetTopWindow),
     TT_X(GetLastActivePopup), TT_X(GetWindowThreadProcessId), TT_X(FindWindowW), TT_X(FindWindowA), TT_X(FindWindowExW), TT_X(EnumWindows),

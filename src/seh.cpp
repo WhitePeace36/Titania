@@ -646,6 +646,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         const char *tail = "): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n";
         while (*tail) *p++ = *tail++;
         if (write(2, msg, (size_t)(p - msg)) < 0) { /* nothing to do */ }
+        if (getenv("TITANIA_RELAY")) {   /* debugging: where from (not async-signal-safe, but the process ends anyway) */
+            extern void tt_relay_dump(int n);
+            tt_module *m = tt_find_module_by_addr((void *)pc);
+            tt_log("__fastfail at %s+%#lx\n", m ? m->name : "?", m ? (unsigned long)((uint8_t *)pc - m->base) : 0ul);
+            tt_relay_dump(120);
+        }
         _exit((int)0xC0000409);
     }
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];

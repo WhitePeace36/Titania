@@ -220,7 +220,56 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     case 0x33E28130: snprintf(p, sizeof p, "%s\\Pictures", up); ensure_dir(p); break;
     case 0x4BD8D571: snprintf(p, sizeof p, "%s\\Music", up); ensure_dir(p); break;
     case 0x18989B1D: snprintf(p, sizeof p, "%s\\Videos", up); ensure_dir(p); break;
-    default: free(up); *out = NULL; return E_FAIL;
+    default: {
+        /* the rest through the CSIDL table: { d1, d2, d3, CSIDL or -1 with a fixed path } */
+        static const struct { DWORD d1; WORD d2, d3; int csidl; const char *path; } kf[] = {
+            { 0x5CD7AEE2, 0x2219, 0x4A67, -1, "LOCALAPPDATA\\Programs" },                 /* UserProgramFiles */
+            { 0xBCBD3057, 0xCA5C, 0x4622, -1, "LOCALAPPDATA\\Programs\\Common" },        /* UserProgramFilesCommon */
+            { 0x905E63B6, 0xC1BF, 0x494E, 0x26, NULL },   /* ProgramFiles */
+            { 0x7C5A40EF, 0xA0FB, 0x4BFC, 0x2A, NULL },   /* ProgramFilesX86 */
+            { 0x6D809377, 0x6AF0, 0x444B, 0x26, NULL },   /* ProgramFilesX64 */
+            { 0xF7F1ED05, 0x9F6D, 0x47A2, 0x2B, NULL },   /* ProgramFilesCommon */
+            { 0xDE974D24, 0xD9C6, 0x4D3E, 0x2C, NULL },   /* ProgramFilesCommonX86 */
+            { 0x6365D5A7, 0x0F0D, 0x45E5, 0x2B, NULL },   /* ProgramFilesCommonX64 */
+            { 0xF38BF404, 0x1D43, 0x42F2, 0x24, NULL },   /* Windows */
+            { 0x1AC14E77, 0x02E7, 0x4E5D, 0x25, NULL },   /* System */
+            { 0xD65231B0, 0xB2F1, 0x4857, -1, "C:\\windows\\SysWOW64" },              /* SystemX86 */
+            { 0xFD228CB7, 0xAE11, 0x4AE3, 0x14, NULL },   /* Fonts */
+            { 0xA77F5D77, 0x2E2B, 0x44C3, 0x02, NULL },   /* Programs */
+            { 0x0139D44E, 0x6AFE, 0x49F2, 0x17, NULL },   /* CommonPrograms */
+            { 0x625B53C3, 0xAB48, 0x4EC1, 0x0B, NULL },   /* StartMenu */
+            { 0xA4115719, 0xD62E, 0x491D, 0x16, NULL },   /* CommonStartMenu */
+            { 0xB97D20BB, 0xF46A, 0x4C97, 0x07, NULL },   /* Startup */
+            { 0x82A5EA35, 0xD9CD, 0x47C5, 0x18, NULL },   /* CommonStartup */
+            { 0xC4AA340D, 0xF20F, 0x4863, 0x19, NULL },   /* PublicDesktop */
+            { 0xED4824AF, 0xDCE4, 0x45A8, 0x2E, NULL },   /* PublicDocuments */
+            { 0xDFDF76A2, 0xC82A, 0x4D63, -1, "C:\\users\\Public" },                  /* Public */
+            { 0x0762D272, 0xC50A, 0x4BB0, -1, "C:\\users" },                            /* UserProfiles */
+            { 0x4BD8D571, 0x6D19, 0x48D3, 0x0D, NULL },   /* Music */
+            { 0x33E28130, 0x4E1E, 0x4676, 0x27, NULL },   /* Pictures */
+            { 0xA63293E8, 0x664E, 0x48DB, 0x15, NULL },   /* Templates */
+            { 0xAE50C081, 0xEBD2, 0x438A, 0x08, NULL },   /* Recent */
+            { 0x8983036C, 0x27C0, 0x404B, 0x09, NULL },   /* SendTo */
+            { 0x1777F761, 0x68AD, 0x4D8A, 0x06, NULL },   /* Favorites */
+            { 0x352481E8, 0x33BE, 0x4251, 0x20, NULL },   /* InternetCache */
+            { 0x2B0F765D, 0xC0E9, 0x4171, 0x21, NULL },   /* Cookies */
+            { 0xD9DC8A3B, 0xB784, 0x432E, 0x22, NULL },   /* History */
+            { 0x724EF170, 0xA42D, 0x4FEF, 0x30, NULL },   /* AdminTools */
+            { 0xD0384E7D, 0xBAC3, 0x4797, 0x2F, NULL },   /* CommonAdminTools */
+            { 0xB94237E7, 0x57AC, 0x4347, 0x15, NULL },   /* CommonTemplates (approximation: user templates) */
+        };
+        bool found = false;
+        for (const auto &k : kf) {
+            if (k.d1 != id->d1 || k.d2 != id->d2 || k.d3 != id->d3) continue;
+            if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p);
+            else if (!strncmp(k.path, "LOCALAPPDATA", 12)) { char *l = tt_env_get("LOCALAPPDATA"); snprintf(p, sizeof p, "%s%s", l ? l : "", k.path + 12); free(l); found = true; }
+            else { snprintf(p, sizeof p, "%s", k.path); found = true; }
+            break;
+        }
+        if (!found) { free(up); *out = NULL; return E_FAIL; }
+        if (f & 0x8000 /* KF_FLAG_CREATE */) ensure_dir(p);
+        break;
+    }
     }
     free(up);
     WCHAR *w = tt_u2w(p, -1); size_t l = (tt_wcslen(w) + 1) * 2;
@@ -722,13 +771,6 @@ static CDECL int64_t tt__filelengthi64(int fd) { struct stat st; return fstat(fd
 static CDECL LONG tt__filelength(int fd) { return (LONG)tt__filelengthi64(fd); }
 static CDECL int tt_wcscoll(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return *a - *b; }
 static CDECL size_t tt_wcsxfrm(WCHAR *d, const WCHAR *s, size_t n) { size_t l = tt_wcslen(s); if (d && n) { size_t c = l < n ? l + 1 : n; memcpy(d, s, c * 2); } return l; }
-static CDECL size_t tt_wcsftime(WCHAR *d, size_t n, const WCHAR *f, const struct tm *t)
-{
-    char *fa = tt_w2u(f, -1), buf[1024];
-    size_t r = strftime(buf, sizeof buf, fa, t); free(fa);
-    if (!r || r >= n) return 0;
-    return (size_t)tt_utf8_to_utf16(buf, (int)r, d, (int)n);
-}
 extern void *tt_builtin_lookup(const char *, const char *);
 static CDECL WCHAR tt_getwc(void *f) { WCHAR (CDECL *g)(void *) = ((WCHAR (CDECL *)(void*))tt_builtin_lookup("msvcrt", "fgetwc")); return g(f); }
 static CDECL WCHAR tt_putwc(WCHAR c, void *f) { int (CDECL *p)(WCHAR, void *) = ((int (CDECL *)(WCHAR, void*))tt_builtin_lookup("msvcrt", "fputwc")); return (WCHAR)p(c, f); }
@@ -741,7 +783,7 @@ TT_EXPORTS("kernel32", k32extra,
     TT_X(K32GetModuleBaseNameW), TT_X(K32GetProcessMemoryInfo), { "GetProcessMemoryInfo", (void *)tt_K32GetProcessMemoryInfo })
 TT_EXPORTS("msvcrt", crtextra,
     TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread), TT_X(_assert), TT_X(_wassert), TT_X(_filelengthi64),
-    TT_X(_filelength), TT_X(wcscoll), TT_X(wcsxfrm), TT_X(wcsftime), TT_X(getwc), TT_X(putwc), TT_X(ungetwc))
+    TT_X(_filelength), TT_X(wcscoll), TT_X(wcsxfrm), TT_X(getwc), TT_X(putwc), TT_X(ungetwc))
 
 /* ---- ProgIDs: HKCR\<ProgID>\CLSID first (native COM servers), then the builtin classes ---- */
 struct progid_entry { const char *progid; const GUID *clsid; progid_entry *next; };

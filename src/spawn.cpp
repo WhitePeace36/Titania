@@ -41,6 +41,8 @@ extern int tt_env_n;
 extern pthread_mutex_t tt_env_lock;
 
 tt_spawn_shared *tt_spawn_info;
+extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size);
+static bool need_crt_fds;   /* the C runtime descriptor table is restored after the inherited handles */
 constexpr uint32_t SPAWN_MAGIC = 0x54545350;   /* "PSTT" */
 constexpr DWORD STILL_ACTIVE_ = 259;
 
@@ -147,16 +149,28 @@ void tt_spawn_child_init(void)
     if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
     tt_spawn_info = (tt_spawn_shared *)m;
     if (tt_spawn_info->flags & TT_SPAWN_ELEVATED) tt_elevated = true;
+    need_crt_fds = tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size;
 
     TT_TRACE("started by CreateProcess: %u inherited handles\n", tt_spawn_info->inherit_count);
     /* inherited handles, at the values the parent used, before anything else allocates one */
     const tt_inherit_entry *e = (const tt_inherit_entry *)((const BYTE *)m + tt_spawn_info->inherit_off);
+    /* the C runtime's inherited descriptors need their numbers: inherited handles that arrived there move up */
+    const BYTE *crt = need_crt_fds ? (const BYTE *)m + tt_spawn_info->reserved2_off : NULL;
+    int crt_count = 0;
+    if (crt) { memcpy(&crt_count, crt, sizeof crt_count); if (crt_count < 0 || (size_t)crt_count * (1 + sizeof(HANDLE)) + sizeof(int) > tt_spawn_info->reserved2_size) crt_count = 0; }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
         int ifd = e->type == TT_OBJ_PROCESS ? -1 : 4 + (int)e->fd_slot;
+        if (ifd >= 3 && ifd < crt_count && (crt[sizeof(int) + ifd] & 0x01)) {
+            int nfd = fcntl(ifd, F_DUPFD_CLOEXEC, crt_count > 256 ? crt_count : 256);
+            if (nfd >= 0) { close(ifd); ifd = nfd; }
+        }
         if (ifd >= 0) fcntl(ifd, F_SETFD, FD_CLOEXEC);
         tt_object *o = tt_object_import(e, ifd, e->path_off ? (const char *)m + e->path_off : NULL);
         if (o && !tt_handle_install((HANDLE)(uintptr_t)e->handle, o, 1)) tt_object_release(o);
         else if (o && e->pad) tt_handle_set_access((HANDLE)(uintptr_t)e->handle, e->pad);
+    }
+    if (need_crt_fds) {   /* CRT descriptors at their numbers, from the handles just installed */
+        tt_crt_inherit_fds((const BYTE *)m + tt_spawn_info->reserved2_off, tt_spawn_info->reserved2_size);
     }
 }
 void tt_spawn_child_wait_resume(void)
@@ -382,7 +396,10 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     ws envb = env ? env_block_from(env, flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) : env_block_of_parent();
     uint32_t hdr = (sizeof(tt_spawn_shared) + 15) & ~15u;
     uint32_t inh_off = (hdr + (uint32_t)(cmd.size() + 1) * 2 + (uint32_t)envb.size() * 2 + 7) & ~7u;
+    uint32_t r2_size = si && si->cbReserved2 && si->lpReserved2 ? si->cbReserved2 : 0;
     uint32_t size = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry)) + (uint32_t)inh_paths.size() + 1;
+    uint32_t r2_off = (size + 7) & ~7u;
+    if (r2_size) size = r2_off + r2_size;
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
     if (mfd < 0 || ftruncate(mfd, size)) { if (mfd >= 0) close(mfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
@@ -399,6 +416,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     for (tt_inherit_entry &e : inh) if (e.path_off) e.path_off = paths_base + e.path_off - 1;
     if (!inh.empty()) memcpy((BYTE *)sh + inh_off, inh.data(), inh.size() * sizeof(tt_inherit_entry));
     if (!inh_paths.empty()) memcpy((BYTE *)sh + paths_base, inh_paths.data(), inh_paths.size());
+    if (r2_size) { memcpy((BYTE *)sh + r2_off, si->lpReserved2, r2_size); sh->reserved2_off = r2_off; sh->reserved2_size = r2_size; }
 
     /* descriptors: 0-2, the shared page at 3, inherited objects at 4.., nothing else */
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);

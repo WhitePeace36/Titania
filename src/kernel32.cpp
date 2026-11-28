@@ -658,6 +658,14 @@ static void system_info(SYSTEM_INFO *si, bool native)
 }
 static WINAPI void tt_GetSystemInfo(SYSTEM_INFO *si) { system_info(si, false); }
 static WINAPI void tt_GetNativeSystemInfo(SYSTEM_INFO *si) { system_info(si, true); }
+/* the clock advances 15.625 ms per tick and is not adjusted (time is kept by the host) */
+static WINAPI BOOL tt_GetSystemTimeAdjustment(DWORD *adj, DWORD *incr, BOOL *disabled)
+{
+    if (adj) *adj = 156250;
+    if (incr) *incr = 156250;
+    if (disabled) *disabled = TRUE;
+    return TRUE;
+}
 
 /* features that need OS support count only when the OS saves their registers (XCR0), as on
  * Windows: a CPU with AVX under a hypervisor that hides XSAVE reports no AVX */
@@ -1110,7 +1118,13 @@ static WINAPI int tt_lstrcmpiW(LPCWSTR a, LPCWSTR b) { return tt_CompareStringOr
 
 /* ------------------------------------------------------------------ debugging / console */
 
-static WINAPI void tt_OutputDebugStringA(LPCSTR s) { if (tt_debug) tt_log("OutputDebugString: %s%s", s, (s && *s && s[strlen(s) - 1] == '\n') ? "" : "\n"); }
+static WINAPI void tt_OutputDebugStringA(LPCSTR s)
+{
+    if (!tt_debug) return;
+    tt_log("OutputDebugString: %s%s", s, (s && *s && s[strlen(s) - 1] == '\n') ? "" : "\n");
+    static int dumps;
+    if (getenv("TITANIA_RELAY") && dumps++ < 3) { extern void tt_relay_dump(int n); tt_relay_dump(60); }
+}
 static WINAPI void tt_OutputDebugStringW(LPCWSTR s) { if (tt_debug) { char *a = tt_w2u(s, -1); tt_OutputDebugStringA(a); free(a); } }
 static WINAPI BOOL tt_IsDebuggerPresent(void) { return FALSE; }
 static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p) { (void)h; *p = FALSE; return TRUE; }
@@ -1149,7 +1163,7 @@ static WINAPI BOOL tt_SetConsoleTitleA(LPCSTR t) { (void)t; return TRUE; }
 static WINAPI HWND tt_GetConsoleWindow(void) { return NULL; }
 static WINAPI BOOL tt_AllocConsole(void) { return TRUE; }
 static WINAPI BOOL tt_FreeConsole(void) { return TRUE; }
-static WINAPI BOOL tt_AttachConsole(DWORD p) { (void)p; return FALSE; }
+static WINAPI BOOL tt_AttachConsole(DWORD p) { (void)p; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* no console to attach to (GetConsoleWindow is NULL) */
 static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h) { if (console_kind(h) != 'i') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
 {
@@ -1252,7 +1266,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(NtQuerySystemTime), TT_X(NtQueryPerformanceCounter), TT_X(GetSystemTime), TT_X(GetLocalTime),
     TT_X(FileTimeToSystemTime), TT_X(SystemTimeToFileTime), TT_X(FileTimeToLocalFileTime), TT_X(CompareFileTime),
     TT_X(GetTimeZoneInformation), TT_X(GetDynamicTimeZoneInformation),
-    TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW),
+    TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment), TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW),
     TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers),
     TT_X(GetComputerNameA), TT_X(GetComputerNameW), TT_X(GetComputerNameExW), TT_X(GetUserNameA), TT_X(GetUserNameW),
     TT_X(GetLogicalProcessorInformation), TT_X(GetLogicalProcessorInformationEx), TT_X(GetSystemTimes), TT_X(GetProcessTimes),

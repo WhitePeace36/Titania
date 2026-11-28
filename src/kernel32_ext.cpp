@@ -921,9 +921,11 @@ static WINAPI BOOL tt_GetProductInfo(DWORD major, DWORD minor, DWORD spmaj, DWOR
 /* x64 only: processes are never WOW64 (process machine IMAGE_FILE_MACHINE_UNKNOWN), the host is AMD64 */
 static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *native_machine)
 {
-    (void)p;
     if (!proc_machine) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    *proc_machine = 0;
+    extern int tt_process_is_32bit(HANDLE h);
+    int r = tt_process_is_32bit(p);
+    if (r < 0) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    *proc_machine = r ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0 /* not a WOW64 process */;
     if (native_machine) *native_machine = 0x8664;
     return TRUE;
 }

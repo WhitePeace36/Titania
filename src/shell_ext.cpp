@@ -432,6 +432,73 @@ HRESULT create_virtual_desktops(const GUID &iid, void **out)
 }
 TT_COM_CLASS(VirtualDesktopManager, CLSID_VirtualDesktopManager_, create_virtual_desktops)
 
+/* ExtractIcon(Ex): icon groups of an executable, DLL or .ico. Titania's icons are stock handles for now
+ * (LoadIcon returns IDI_APPLICATION), so an existing icon gives that handle; index -1 counts them. */
+namespace { struct icon_enum { int want, seen; bool found; }; }
+static WINAPI BOOL icon_enum_cb(HMODULE, LPCWSTR, LPWSTR name, LONG_PTR p)
+{
+    icon_enum *c = (icon_enum *)p;
+    if (c->want >= 0 && c->seen == c->want) c->found = true;
+    if (c->want < -1 && (uintptr_t)name == (uintptr_t)-c->want) c->found = true;   /* negative: a resource id */
+    c->seen++;
+    return TRUE;
+}
+static UINT icon_groups(const WCHAR *file, int index, bool *found)
+{
+    typedef HMODULE (WINAPI *lle_t)(LPCWSTR, HANDLE, DWORD);
+    typedef BOOL (WINAPI *enr_t)(HMODULE, LPCWSTR, BOOL (WINAPI *)(HMODULE, LPCWSTR, LPWSTR, LONG_PTR), LONG_PTR);
+    typedef BOOL (WINAPI *fl_t)(HMODULE);
+    *found = false;
+    size_t n = tt_wcslen(file);
+    if (n > 4 && (file[n - 1] | 0x20) == 'o' && (file[n - 2] | 0x20) == 'c' && (file[n - 3] | 0x20) == 'i' && file[n - 4] == '.') {
+        tt::U8 u(file); char *p = tt_win_to_unix(u.c_str()); struct stat st; bool ok = p && !stat(p, &st); free(p);
+        *found = ok && (index == 0 || index == -1);
+        return ok ? 1 : 0;
+    }
+    HMODULE h = k32<lle_t>("LoadLibraryExW")(file, nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
+    if (!h) return 0;
+    icon_enum c = { index, 0, false };
+    k32<enr_t>("EnumResourceNamesW")(h, (LPCWSTR)(uintptr_t)14 /* RT_GROUP_ICON */, icon_enum_cb, (LONG_PTR)&c);
+    k32<fl_t>("FreeLibrary")(h);
+    *found = c.found;
+    return (UINT)c.seen;
+}
+static WINAPI HICON tt_ExtractIconW(HINSTANCE inst, LPCWSTR file, UINT index)
+{
+    (void)inst;
+    if (!file) return nullptr;
+    bool found;
+    UINT n = icon_groups(file, (int)index, &found);
+    if ((int)index == -1) return (HICON)(uintptr_t)n;
+    return found ? (HICON)(uintptr_t)32512 : nullptr;
+}
+static WINAPI HICON tt_ExtractIconA(HINSTANCE inst, LPCSTR file, UINT index)
+{
+    if (!file) return nullptr;
+    WCHAR *w = tt_u2w(file, -1); HICON r = tt_ExtractIconW(inst, w, index); free(w); return r;
+}
+static WINAPI UINT tt_ExtractIconExW(LPCWSTR file, int index, HICON *large, HICON *small, UINT n)
+{
+    if (!file) return 0;
+    bool found;
+    UINT total = icon_groups(file, -1, &found);
+    if (index == -1 && !large && !small) return total;
+    UINT got = 0;
+    for (UINT i = 0; i < n; i++) {
+        icon_groups(file, index + (int)i, &found);
+        if (!found) break;
+        if (large) large[i] = (HICON)(uintptr_t)32512;
+        if (small) small[i] = (HICON)(uintptr_t)32512;
+        got++;
+    }
+    return got;
+}
+static WINAPI UINT tt_ExtractIconExA(LPCSTR file, int index, HICON *large, HICON *small, UINT n)
+{
+    if (!file) return 0;
+    WCHAR *w = tt_u2w(file, -1); UINT r = tt_ExtractIconExW(w, index, large, small, n); free(w); return r;
+}
+TT_EXPORTS("shell32", shell_icons, TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA))
 TT_EXPORTS("shell32", shell_ext,
     TT_X(ShellExecuteExW), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragAcceptFiles), TT_X(DragFinish),
     TT_X(SHAppBarMessage), TT_X(SHChangeNotify), TT_X(SHQueryUserNotificationState), TT_X(Shell_NotifyIconW), TT_X(SHGetFileInfoW),

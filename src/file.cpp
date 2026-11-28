@@ -3,6 +3,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "titania.h"
+#include <ctype.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -200,14 +201,14 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
     if (fd > 2 && !o->u.file.pipe) {   /* a duplicate made without write rights */
         DWORD a = tt_handle_access(h);
-        if (a && !(a & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { if (written) *written = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        if (a && !(a & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, a); if (written) *written = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     }
     bool seek = ov && fd > 2 && seekable(fd);
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     ssize_t r;
     if (seek && !o->u.file.append) r = pwrite(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
     else { if (o->u.file.append) lseek(fd, 0, SEEK_END); do r = write(fd, buf, n); while (r < 0 && errno == EINTR); }
-    if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : tt_errno_to_win(errno); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
+    if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : tt_errno_to_win(errno); TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno)); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
     if (written) *written = (DWORD)r;
     if (ov) tt_overlapped_complete(o.get(), ov, 0, (DWORD)r, true);
     return TRUE;
@@ -444,7 +445,7 @@ static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBU
 {
     (void)lvl;
     char *u = tt_win_to_unix(p); struct stat st;
-    if (stat(u, &st) != 0) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
+    if (stat(u, &st) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u); free(u);
     unix_to_ft(&st.st_ctim, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
     d->nFileSizeHigh = (DWORD)(st.st_size >> 32); d->nFileSizeLow = (DWORD)st.st_size;
@@ -548,12 +549,44 @@ static WINAPI UINT tt_GetWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w
 static WINAPI UINT tt_GetSystemDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows\\system32", b, n); }
 static WINAPI UINT tt_GetSystemDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows\\system32", b, n); }
 static WINAPI UINT tt_GetSystemWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, n); }
-static WINAPI UINT tt_GetSystemWow64DirectoryW(LPWSTR b, UINT n) { (void)b; (void)n; tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+/* 64-bit Windows has a SysWOW64 directory for 32-bit system files (both kinds of process see it). Titania
+ * serves system DLLs as builtins for either architecture, so no file-system redirection is needed:
+ * the Wow64*FsRedirection calls succeed and change nothing. */
+static WINAPI UINT tt_GetSystemWow64DirectoryW(LPWSTR b, UINT n)
+{
+    static const char16_t dir[] = u"C:\\windows\\SysWOW64";
+    UINT len = (UINT)(sizeof dir / 2 - 1);
+    if (!b || n <= len) return len + 1;
+    memcpy(b, dir, sizeof dir);
+    return len;
+}
+static WINAPI UINT tt_GetSystemWow64DirectoryA(LPSTR b, UINT n)
+{
+    static const char dir[] = "C:\\windows\\SysWOW64";
+    UINT len = (UINT)(sizeof dir - 1);
+    if (!b || n <= len) return len + 1;
+    memcpy(b, dir, sizeof dir);
+    return len;
+}
+static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old) { if (old) *old = NULL; return TRUE; }
+static WINAPI BOOL tt_Wow64RevertWow64FsRedirection(void *old) { (void)old; return TRUE; }
+static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on) { (void)on; return TRUE; }
 
 static void full_path(const char *in, char *out, size_t n)
 {
     char cwd[MAX_PATH * 4];
-    if ((in[0] && in[1] == ':') || (in[0] == '\\' && in[1] == '\\')) snprintf(out, n, "%s", in);
+    /* "\\?\..." and "\\.\..." are taken literally (no normalization), as on Windows */
+    if ((in[0] == '\\' || in[0] == '/') && (in[1] == '\\' || in[1] == '/') && (in[2] == '?' || in[2] == '.') && (in[3] == '\\' || in[3] == '/')) {
+        snprintf(out, n, "%s", in);
+        return;
+    }
+    bool unc = (in[0] == '\\' || in[0] == '/') && (in[1] == '\\' || in[1] == '/');
+    if (in[0] && in[1] == ':' && in[2] != '\\' && in[2] != '/') {
+        /* drive-relative ("C:foo", "C:."): the current directory if it is on that drive, else the drive's root */
+        tt_GetCurrentDirectoryA(sizeof cwd, cwd);
+        if (toupper((unsigned char)cwd[0]) == toupper((unsigned char)in[0]) && cwd[1] == ':') snprintf(out, n, "%s\\%s", cwd, in + 2);
+        else snprintf(out, n, "%c:\\%s", in[0], in + 2);
+    } else if ((in[0] && in[1] == ':') || unc) snprintf(out, n, "%s", in);
     else if (in[0] == '\\' || in[0] == '/') snprintf(out, n, "C:%s", in);
     else { tt_GetCurrentDirectoryA(sizeof cwd, cwd); snprintf(out, n, "%s\\%s", cwd, in); }
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
@@ -565,6 +598,7 @@ static void full_path(const char *in, char *out, size_t n)
         tok = strtok_r(NULL, "\\", &save);
     }
     size_t o = 0; out[0] = 0;
+    if (unc && n > 2) { out[0] = out[1] = '\\'; out[2] = 0; o = 2; }   /* \\server\share\... keeps its prefix */
     for (int i = 0; i < np && o < n; i++) o += snprintf(out + o, n - o, "%s%s", parts[i], (i < np - 1 || np == 1) ? "\\" : "");
     size_t l = strlen(in);
     if (l && (in[l - 1] == '\\' || in[l - 1] == '/') && o && out[o - 1] != '\\' && o + 1 < n) { out[o++] = '\\'; out[o] = 0; }
@@ -578,7 +612,9 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
 }
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
 {
-    char *a = tt_w2u(in, -1), full[MAX_PATH * 4]; full_path(a, full, sizeof full); free(a);
+    char *a = tt_w2u(in, -1), full[MAX_PATH * 4]; full_path(a, full, sizeof full);
+    if (tt_debug > 1) TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, full);
+    free(a);
     DWORD r = copy_out_w(full, buf, n);
     if (file && r < n) { WCHAR *s = NULL; for (WCHAR *p = buf; *p; p++) if (*p == '\\') s = p; *file = (s && s[1]) ? s + 1 : NULL; }
     return r;
@@ -846,7 +882,8 @@ TT_EXPORTS("kernel32", file,
     TT_X(GetCurrentDirectoryA), TT_X(GetCurrentDirectoryW), TT_X(SetCurrentDirectoryA), TT_X(SetCurrentDirectoryW),
     TT_X(GetTempPathA), TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW),
     TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW), TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW),
-    TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW),
+    TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW), TT_X(GetSystemWow64DirectoryA), TT_X(Wow64DisableWow64FsRedirection),
+    TT_X(Wow64RevertWow64FsRedirection), TT_X(Wow64EnableWow64FsRedirection),
     TT_X(GetFullPathNameA), TT_X(GetFullPathNameW), TT_X(GetLongPathNameW), TT_X(GetShortPathNameW), TT_X(GetLongPathNameA),
     TT_X(GetDriveTypeW), TT_X(GetDriveTypeA), TT_X(GetLogicalDrives), TT_X(GetDiskFreeSpaceExW), TT_X(GetDiskFreeSpaceExA),
     TT_X(GetVolumeInformationW),

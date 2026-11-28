@@ -6,7 +6,8 @@ typedef uint16_t ATOM;
 typedef struct { LONG left, top, right, bottom; } RECT;
 typedef struct { LONG x, y; } POINT;
 typedef struct { LONG cx, cy; } SIZE;
-typedef struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; DWORD lPrivate; } MSG;
+typedef struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; } MSG;   /* lPrivate exists only on _MAC: 28 bytes on x86 */
+static_assert(sizeof(MSG) == (TT_64 ? 48 : 28), "MSG");
 typedef LRESULT (WINAPI *WNDPROC)(HWND, UINT, WPARAM, LPARAM);
 
 typedef struct tt_class {
@@ -84,6 +85,7 @@ void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
 bool  tt_wl_has_tearing_control(void);
 bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag);   /* frame callback on the content surface (OpenGL pacing) */
 void *tt_wl_display(void);
+void  tt_wl_set_alpha(struct tt_wl_window *ww, bool on);   /* layered windows with per-pixel alpha */
 
 /* backend -> user32 events (called on the Wayland thread) */
 void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated);

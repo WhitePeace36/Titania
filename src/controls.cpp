@@ -734,7 +734,36 @@ static WINAPI BOOL tt_IsDialogMessageA(HWND h, void *msg) { U32(BOOL (WINAPI *)(
 static WINAPI BOOL tt_CharToOemBuffA(const char *s, char *d, DWORD n) { if (!s || !d) return FALSE; memmove(d, s, n); return TRUE; }
 static WINAPI BOOL tt_ExitWindowsEx(UINT f, DWORD r) { (void)f; (void)r; tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
 
+/* dialog base units of the system font (8x16 at 96 DPI, as Windows with Segoe UI/MS Shell Dlg) */
+static WINAPI LONG tt_GetDialogBaseUnits(void) { return MAKELONG(8, 16); }
+static WINAPI BOOL tt_MapDialogRect(HWND h, RECT *r)
+{
+    (void)h;   /* without a dialog manager, every dialog uses the system font's units */
+    if (!r) return FALSE;
+    r->left = r->left * 8 / 4; r->right = r->right * 8 / 4;
+    r->top = r->top * 16 / 8; r->bottom = r->bottom * 16 / 8;
+    return TRUE;
+}
+/* a cross-thread SendMessage runs inside the receiver's message retrieval; Titania does not track that, so
+ * handlers see "not sent from another thread" (ISMEX_NOSEND), the common case */
+static WINAPI BOOL tt_InSendMessage(void) { return FALSE; }
+static WINAPI DWORD tt_InSendMessageEx(void *reserved) { (void)reserved; return 0; }
+/* the update region is the whole client area while a paint is pending */
+static WINAPI int tt_GetUpdateRgn(HWND h, HANDLE rgn, BOOL erase)
+{
+    (void)erase;
+    tt_window *w = tt_window_get(h);
+    if (!w || !rgn) return 0;   /* ERROR */
+    typedef BOOL (WINAPI *srr_t)(HANDLE, int, int, int, int);
+    srr_t set = api<srr_t>("gdi32", "SetRectRgn");
+    RECT r = {};
+    if (w->needs_paint) client_rect(h, &r);
+    if (set) set(rgn, r.left, r.top, r.right, r.bottom);
+    return w->needs_paint && r.right > r.left && r.bottom > r.top ? 2 /* SIMPLEREGION */ : 1 /* NULLREGION */;
+}
 TT_EXPORTS("user32", controls,
+    TT_X(InSendMessage), TT_X(InSendMessageEx), TT_X(GetUpdateRgn),
+    TT_X(GetDialogBaseUnits), TT_X(MapDialogRect),
     TT_X(SetScrollInfo), TT_X(GetScrollInfo), TT_X(SetScrollPos), TT_X(GetScrollPos), TT_X(SetScrollRange), TT_X(GetScrollRange),
     TT_X(ShowScrollBar), TT_X(EnableScrollBar), TT_X(GetScrollBarInfo), TT_X(ScrollWindow), TT_X(ScrollWindowEx),
     TT_X(GetDlgCtrlID), TT_X(HideCaret), TT_X(ShowCaret), TT_X(ReplyMessage), TT_X(ShowOwnedPopups), TT_X(GetUpdateRect),

@@ -263,11 +263,13 @@ static void prefix_init(void)
     if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
     mkdirs(p);
     tt_prefix = realpath(p, NULL);
-    const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/temp", "drive_c/ProgramData",
+    const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
                            "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
     for (int i = 0; dirs[i]; i++) { snprintf(buf, sizeof buf, "%s/%s", tt_prefix, dirs[i]); mkdirs(buf); }
     const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
     for (int i = 0; ud[i]; i++) { snprintf(buf, sizeof buf, "%s/drive_c/users/%s/%s", tt_prefix, user_name(), ud[i]); mkdirs(buf); }
+    extern void tt_fonts_dir_sync(void);
+    tt_fonts_dir_sync();
 }
 
 /* ------------------------------------------------------------------ environment */
@@ -838,7 +840,31 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
     *out = r;
     return 0;
 }
-static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w) { (void)h; *w = FALSE; return TRUE; }
+/* WOW64: a process is 32-bit when it runs in the 32-bit runtime (ELF class of /proc/<pid>/exe);
+ * the system is always x86-64. -1: unknown process. */
+int tt_process_is_32bit(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1 || !h) return TT_64 ? 0 : 1;
+    extern DWORD tt_spawn_pid(HANDLE h);
+    DWORD pid = tt_spawn_pid(h);
+    if (!pid) return -1;
+    if (pid == (DWORD)getpid()) return TT_64 ? 0 : 1;
+    char path[64]; snprintf(path, sizeof path, "/proc/%u/exe", (unsigned)pid);
+    unsigned char hdr[5] = {};
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, hdr, 5);
+    close(fd);
+    return n == 5 && hdr[4] == 1 /* ELFCLASS32 */ ? 1 : 0;
+}
+static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
+{
+    if (!w) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int r = tt_process_is_32bit(h);
+    if (r < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *w = r;
+    return TRUE;
+}
 
 void tt_exit_process(int code)
 {
@@ -941,6 +967,10 @@ static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
 {
     memset(si, 0, sizeof *si); si->cb = sizeof *si; si->wShowWindow = 1;
     si->hStdInput = tt_std_handle(0); si->hStdOutput = tt_std_handle(1); si->hStdError = tt_std_handle(2);
+    if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size) {
+        si->cbReserved2 = (WORD)tt_spawn_info->reserved2_size;
+        si->lpReserved2 = (BYTE *)tt_spawn_info + tt_spawn_info->reserved2_off;
+    }
 }
 static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { tt_GetStartupInfoA(si); }
 
@@ -962,6 +992,16 @@ static void *win_main_thread(void *p)
     if (!m) { tt_log("failed to load %s\n", exe_path); exit_status = 1; return NULL; }
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
     tt_process_attach_all();
+    if (!m->entry) {
+        /* a .NET Framework executable starts in mscoree!_CorExeMain, i.e. the CLR: Titania has none yet */
+        const uint8_t *b = (const uint8_t *)m->base;
+        const uint8_t *nt = b + *(const uint32_t *)(b + 0x3C);
+        bool pe64 = *(const uint16_t *)(nt + 24) == 0x20B;
+        const uint32_t *clr = (const uint32_t *)(nt + 24 + (pe64 ? 112 : 96) + 14 * 8);
+        if (clr[0]) tt_log("%s is a .NET Framework program: Titania has no CLR (mscoree/Mono) yet, so it cannot run\n", exe_path);
+        else tt_log("%s has no entry point\n", exe_path);
+        tt_exit_process(0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */);
+    }
     TT_TRACE("calling entry point %p\n", m->entry);
     int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))m->entry);
     int code = entry(tt_peb);

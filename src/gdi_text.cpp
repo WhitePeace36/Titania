@@ -11,6 +11,10 @@
  * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
  */
 #include "gdi.h"
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <string>
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -235,6 +239,42 @@ int dev_to_log_y(gdi_dc *dc, double v) { double s = gdi_scale_y(dc); return (int
 }
 
 void gdi_text_init(void) { pthread_once(&ft_once, ft_init); }
+
+/* C:\windows\Fonts holds the host's font files (symlinks, flat as on Windows): programs with their own
+ * font stack (fontconfig/FreeType in GTK apps, games reading .ttf files) look there. Synced when the
+ * folder is missing or older than the host font directories. */
+extern "C++" void tt_fonts_dir_sync(void)
+{
+    char dir[4096]; snprintf(dir, sizeof dir, "%s/drive_c/windows/Fonts", tt_prefix);
+    struct stat st;
+    bool have = !stat(dir, &st);
+    time_t newest = 0;
+    const char *home = getenv("HOME");
+    std::string hosts[] = { "/usr/share/fonts", "/usr/local/share/fonts", home ? std::string(home) + "/.local/share/fonts" : "", home ? std::string(home) + "/.fonts" : "" };
+    for (auto &h : hosts) { struct stat hs; if (!h.empty() && !stat(h.c_str(), &hs) && hs.st_mtime > newest) newest = hs.st_mtime; }
+    if (have && st.st_mtime >= newest) return;
+    mkdir(dir, 0755);
+    FcConfig *cfg = FcInitLoadConfigAndFonts();
+    if (!cfg) return;
+    FcPattern *pat = FcPatternCreate();
+    FcObjectSet *os = FcObjectSetBuild(FC_FILE, (char *)nullptr);
+    FcFontSet *set = FcFontList(cfg, pat, os);
+    int linked = 0;
+    for (int i = 0; set && i < set->nfont; i++) {
+        FcChar8 *file = nullptr;
+        if (FcPatternGetString(set->fonts[i], FC_FILE, 0, &file) != FcResultMatch) continue;
+        const char *f = (const char *)file, *base = strrchr(f, '/');
+        base = base ? base + 1 : f;
+        const char *ext = strrchr(base, '.');
+        if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".otf") && strcasecmp(ext, ".ttc") && strcasecmp(ext, ".otc"))) continue;
+        std::string link = std::string(dir) + "/" + base;
+        if (!symlink(f, link.c_str())) linked++;   /* existing names (duplicates, earlier syncs) stay */
+    }
+    if (set) FcFontSetDestroy(set);
+    FcObjectSetDestroy(os); FcPatternDestroy(pat); FcConfigDestroy(cfg);
+    utimes(dir, nullptr);
+    TT_TRACE("fonts: %d host fonts linked into C:\\windows\\Fonts\n", linked);
+}
 void gdi_font_destroy(gdi_font *f)
 {
     auto it = sized.find(f);
