@@ -1,0 +1,355 @@
+/*
+ * Host for Wine/Proton unix libraries: the Linux half (x86_64-unix/foo.so) of a split PE+Linux DLL
+ * such as Proton's lsteamclient (Steam client bridge), vrclient, wineopenxr or amd_ags.
+ *
+ *   PE side   winecrt0's __wine_init_unix_call finds ntdll's "__wine_unix_call_dispatcher" data export
+ *             and asks NtQueryVirtualMemory(MemoryWineLoadUnixLib = 1000) for the library handle
+ *             (also MemoryWineLoadUnixLibByName = 1002 and MemoryWineUnloadUnixLib = 1004).
+ *             The handle is the address of the library's __wine_unix_call_funcs table; a call
+ *             runs funcs[code](args) directly on the calling thread (Titania has no separate unix
+ *             stack or syscall frame to switch to).
+ *   Library   x86_64-windows/foo.dll -> x86_64-unix/foo.so next to it, else the unix directories of
+ *             an installed Proton or Wine. The .so needs "ntdll.so": Titania's own empty ntdll.so
+ *             (built next to the titania binary, soname ntdll.so) is loaded first so the dependency
+ *             is satisfied, and the functions Wine's unix ntdll provides are exported by the titania
+ *             executable itself (src/unixlib.dynlist). Wine compiles unix libraries with
+ *             WINE_UNIX_LIB, where WINAPI/__cdecl mean the Linux calling convention, so these
+ *             exports are Linux-ABI wrappers that forward to Titania's implementations. Foreign
+ *             threads of the library get a TEB on their first call.
+ *   Callbacks KeUserModeCallback runs PEB->KernelCallbackTable[id]; the callback returns through
+ *             NtCallbackReturn, whose result buffer is copied before the callback's stack goes away.
+ * 64-bit only: the 32-bit runtime cannot load the 64-bit .so files of a WoW64 Proton, so there these
+ * calls report STATUS_DLL_NOT_FOUND.
+ */
+#include "titania.h"
+#include <dlfcn.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <mutex>
+#include <string>
+#include <vector>
+
+std::vector<std::string> tt_proton_wine_dirs(void);   /* proton.cpp */
+
+namespace {
+
+constexpr NTSTATUS ST_SUCCESS = 0, ST_DLL_NOT_FOUND = (NTSTATUS)0xC0000135, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003,
+    ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002,
+    ST_NO_CALLBACK_ACTIVE = (NTSTATUS)0xC0000258, ST_NO_MEMORY = (NTSTATUS)0xC0000017;
+
+typedef NTSTATUS (*unixlib_entry_t)(void *args);   /* Linux ABI */
+struct unixlib { std::string path; void *so; const unixlib_entry_t *funcs; };
+std::mutex libs_lock;
+std::vector<unixlib> libs;
+
+template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+
+bool exists(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
+std::string dir_of(const std::string &p) { size_t s = p.find_last_of('/'); return s == std::string::npos ? "." : p.substr(0, s); }
+
+/* the directory of the titania binary: our ntdll.so lives there */
+bool load_shim()
+{
+    static int state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
+    if (state) return state > 0;
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    state = -1;
+    if (n <= 0) return false;
+    self[n] = 0;
+    std::string shim = dir_of(self) + "/ntdll.so";
+    if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) state = 1;
+    else tt_log("unixlib: %s: %s\n", shim.c_str(), dlerror());
+    return state > 0;
+}
+
+std::vector<std::string> unix_dirs()
+{
+    std::vector<std::string> r;
+    for (auto &d : tt_proton_wine_dirs()) {
+        size_t p = d.rfind("-windows");
+        if (p != std::string::npos) r.push_back(d.substr(0, p) + "-unix");
+    }
+    if (const char *env = getenv("TITANIA_WINE_DLLS")) {
+        std::string s = env;
+        for (size_t a = 0; a < s.size();) {
+            size_t b = s.find(':', a);
+            std::string d = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+            size_t p = d.rfind("-windows");
+            if (p != std::string::npos) r.push_back(d.substr(0, p) + "-unix");
+            if (b == std::string::npos) break;
+            a = b + 1;
+        }
+    }
+    for (auto &l : libs) r.push_back(dir_of(l.path));     /* next to libraries already loaded */
+    return r;
+}
+
+/* load (once) and return the call table; nullptr if it is not a usable unix library */
+const unixlib_entry_t *load_lib(const std::string &path)
+{
+    for (auto &l : libs) if (l.path == path) return l.funcs;
+    if (!load_shim()) return nullptr;
+    void *so = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!so) { tt_log("unixlib: %s\n", dlerror()); return nullptr; }
+    auto funcs = (const unixlib_entry_t *)dlsym(so, "__wine_unix_call_funcs");
+    if (!funcs) { tt_log("unixlib: %s has no __wine_unix_call_funcs\n", path.c_str()); dlclose(so); return nullptr; }
+    libs.push_back({ path, so, funcs });
+    TT_TRACE("unixlib: loaded %s\n", path.c_str());
+    return funcs;
+}
+
+std::string lower(std::string s) { for (auto &c : s) c = (char)tolower((unsigned char)c); return s; }
+
+const unixlib_entry_t *lib_for_module(const void *base)
+{
+    tt_module *m = tt_find_module_by_addr(base);
+    if (!m || !m->unix_path || m->base != base) return nullptr;
+    std::string p = m->unix_path, dir = dir_of(p), file = p.substr(p.find_last_of('/') + 1);
+    size_t dot = file.find_last_of('.');
+    std::string so = lower(dot == std::string::npos ? file : file.substr(0, dot)) + ".so";
+    std::vector<std::string> cands;
+    size_t w = dir.rfind("-windows");
+    if (w != std::string::npos) cands.push_back(dir.substr(0, w) + "-unix/" + so);
+    for (auto &d : unix_dirs()) cands.push_back(d + "/" + so);
+    for (auto &c : cands) if (exists(c)) return load_lib(c);
+    return nullptr;
+}
+
+/* ---- the dispatcher PE code calls (Windows ABI) ---- */
+NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args)
+{
+    if (!handle) return ST_DLL_NOT_FOUND;
+    return ((const unixlib_entry_t *)(ULONG_PTR)handle)[code](args);
+}
+void *dispatcher_ptr = (void *)unix_call_dispatcher;        /* ntdll!__wine_unix_call_dispatcher: a pointer variable */
+
+/* ---- KeUserModeCallback / NtCallbackReturn ---- */
+struct cb_frame { jmp_buf jb; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
+__thread cb_frame *cb_top;
+__thread void *cb_buf;
+__thread size_t cb_buf_size;
+
+} // namespace
+
+/* ntdll.cpp: NtQueryVirtualMemory's Wine classes (1000-1004) */
+NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE_T *ret)
+{
+#ifdef __x86_64__
+    std::lock_guard<std::mutex> l(libs_lock);
+    switch (cls) {
+    case 1000: {                                                   /* MemoryWineLoadUnixLib: addr is the module */
+        if (!buf || len < sizeof(UINT64)) return ST_INFO_LENGTH_MISMATCH;
+        const unixlib_entry_t *f = lib_for_module(addr);
+        if (!f) return ST_DLL_NOT_FOUND;
+        *(UINT64 *)buf = (UINT64)(ULONG_PTR)f;
+        if (ret) *ret = sizeof(UINT64);
+        return ST_SUCCESS;
+    }
+    case 1002: {                                                   /* MemoryWineLoadUnixLibByName: addr is a UNICODE_STRING */
+        const UNICODE_STRING *name = (const UNICODE_STRING *)addr;
+        if (!name || !name->Buffer || !buf || (len != sizeof(UINT64) && len != 2 * sizeof(UINT64))) return ST_INVALID_PARAMETER;
+        std::string n;
+        for (USHORT i = 0; i < name->Length / 2; i++) n += (char)(name->Buffer[i] < 0x80 ? name->Buffer[i] : '_');
+        if (n.find('/') != std::string::npos || n.find('\\') != std::string::npos) return ST_INVALID_PARAMETER;
+        if (n.size() < 3 || n.compare(n.size() - 3, 3, ".so")) n += ".so";
+        for (auto &d : unix_dirs()) {
+            std::string p = d + "/" + n;
+            if (!exists(p)) continue;
+            const unixlib_entry_t *f = load_lib(p);
+            if (!f) return ST_DLL_NOT_FOUND;
+            UINT64 *out = (UINT64 *)buf;
+            for (auto &lib : libs) if (lib.funcs == f) out[0] = (UINT64)(ULONG_PTR)lib.so;
+            if (len == 2 * sizeof(UINT64)) out[1] = (UINT64)(ULONG_PTR)f;
+            if (ret) *ret = len;
+            return ST_SUCCESS;
+        }
+        return ST_DLL_NOT_FOUND;
+    }
+    case 1004: {                                                   /* MemoryWineUnloadUnixLib: addr points at the module id */
+        if (!addr) return ST_INVALID_PARAMETER;
+        UINT64 id = *(const UINT64 *)addr;
+        for (auto &lib : libs) if ((UINT64)(ULONG_PTR)lib.so == id) return ST_SUCCESS;   /* stays mapped: tables may still be referenced */
+        return ST_INVALID_PARAMETER;
+    }
+    case 1001: case 1003: return ST_DLL_NOT_FOUND;                 /* WoW64 variants: no 32-bit PE on a 64-bit unix side here */
+    }
+    return ST_INVALID_INFO_CLASS;
+#else
+    (void)addr; (void)buf; (void)len; (void)ret;
+    return cls >= 1000 && cls <= 1004 ? ST_DLL_NOT_FOUND : ST_INVALID_INFO_CLASS;
+#endif
+}
+
+static WINAPI NTSTATUS tt___wine_unix_call(UINT64 handle, unsigned int code, void *args) { return unix_call_dispatcher(handle, code, args); }
+/* the callback's result is copied: its stack is gone once we are back in KeUserModeCallback */
+static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS status)
+{
+    cb_frame *f = cb_top;
+    if (!f) return ST_NO_CALLBACK_ACTIVE;
+    if (ret_len > cb_buf_size) { void *n = realloc(cb_buf, ret_len); if (!n) { status = ST_NO_MEMORY; ret_len = 0; } else { cb_buf = n; cb_buf_size = ret_len; } }
+    if (ret_len && ret) memcpy(cb_buf, ret, ret_len);
+    f->ret = ret_len ? cb_buf : nullptr;
+    f->ret_len = ret && ret_len ? ret_len : 0;
+    f->status = status;
+    longjmp(f->jb, 1);
+}
+
+/* ================================================================== exports of Wine's unix ntdll (Linux ABI) */
+
+#define HOST extern "C" __attribute__((visibility("default"), used))
+#define FWD(ret, name, params, args, ...) \
+    HOST ret name params { tt_ensure_thread(); static ret (WINAPI *fwd_) params; if (!fwd_) fwd_ = api<ret (WINAPI *) params>("ntdll", #name); return fwd_ args; }
+
+FWD(NTSTATUS, NtClose, (HANDLE h), (h))
+FWD(NTSTATUS, NtCreateKey, (HANDLE *k, DWORD a, void *oa, ULONG ti, void *cls, ULONG o, ULONG *d), (k, a, oa, ti, cls, o, d))
+FWD(NTSTATUS, NtSetValueKey, (HANDLE k, const void *n, ULONG ti, ULONG t, const void *d, ULONG s), (k, n, ti, t, d, s))
+FWD(NTSTATUS, NtQuerySystemInformation, (int c, void *b, ULONG l, ULONG *r), (c, b, l, r))
+FWD(NTSTATUS, NtAllocateVirtualMemory, (HANDLE p, void **a, ULONG_PTR z, SIZE_T *s, ULONG t, ULONG pr), (p, a, z, s, t, pr))
+FWD(NTSTATUS, NtFreeVirtualMemory, (HANDLE p, void **a, SIZE_T *s, ULONG t), (p, a, s, t))
+FWD(NTSTATUS, NtWaitForSingleObject, (HANDLE h, BOOLEAN al, const void *t), (h, al, t))
+FWD(NTSTATUS, NtQueryPerformanceCounter, (void *c, void *f), (c, f))
+FWD(NTSTATUS, NtQueryInformationToken, (HANDLE t, int c, void *b, ULONG l, ULONG *r), (t, c, b, l, r))
+FWD(NTSTATUS, NtQueryInformationProcess, (HANDLE p, int c, void *b, ULONG l, ULONG *r), (p, c, b, l, r))
+FWD(NTSTATUS, NtOpenProcess, (HANDLE *h, DWORD a, const void *oa, const void *cid), (h, a, oa, cid))
+FWD(NTSTATUS, RtlUTF8ToUnicodeN, (WCHAR *d, ULONG dl, ULONG *r, const char *s, ULONG sl), (d, dl, r, s, sl))
+HOST void *NtCurrentTeb(void) { tt_ensure_thread(); return tt_teb(); }
+
+/* the Linux file system is UTF-8: Wine's unix_cp conversions */
+extern NTSTATUS tt_utf8_to_utf16_n(WCHAR *, ULONG, ULONG *, const char *, ULONG);
+extern NTSTATUS tt_utf16_to_utf8_n(char *, ULONG, ULONG *, const WCHAR *, ULONG);
+extern NTSTATUS tt_nt_to_unix_path(const WCHAR *nt, UINT disposition, std::string &out);
+HOST DWORD ntdll_umbstowcs(const char *src, DWORD srclen, WCHAR *dst, DWORD dstlen)
+{
+    ULONG r = 0;
+    tt_utf8_to_utf16_n(dst, dst ? dstlen * 2 : 0, &r, src ? src : "", src ? srclen : 0);
+    return r / 2;
+}
+HOST int ntdll_wcstoumbs(const WCHAR *src, DWORD srclen, char *dst, DWORD dstlen, BOOL strict)
+{
+    ULONG r = 0;
+    static const WCHAR empty[1] = { 0 };
+    NTSTATUS st = tt_utf16_to_utf8_n(dst, dst ? dstlen : 0, &r, src ? src : empty, src ? srclen * 2 : 0);
+    if (strict && st == 0x00000107 /* STATUS_SOME_NOT_MAPPED */) return -1;
+    return (int)r;
+}
+/* NT path -> malloc'ed Linux path, as Wine's unix ntdll gives it (the caller free()s it) */
+HOST NTSTATUS ntdll_get_unix_file_name(const WCHAR *nt, char **unix_name, UINT disposition)
+{
+    if (!nt || !unix_name) return ST_INVALID_PARAMETER;
+    *unix_name = nullptr;
+    std::string out;
+    NTSTATUS st = tt_nt_to_unix_path(nt, disposition, out);
+    if (st && st != (NTSTATUS)0xC000000F /* STATUS_NO_SUCH_FILE */) return st;
+    *unix_name = strdup(out.c_str());
+    return *unix_name ? st : ST_NO_MEMORY;
+}
+/* Linux path -> malloc'ed NT path ("\??\C:\..."); unused disposition as in Wine for existing names */
+HOST NTSTATUS ntdll_get_dos_file_name(const char *unix_name, WCHAR **dos, UINT disposition)
+{
+    (void)disposition;
+    if (!unix_name || !dos) return ST_INVALID_PARAMETER;
+    *dos = nullptr;
+    std::string p = unix_name;
+    if (p.empty() || p[0] != '/') { char cwd[4096]; if (!getcwd(cwd, sizeof cwd)) return (NTSTATUS)0xC000003A; p = std::string(cwd) + "/" + p; }
+    char *w = tt_unix_to_win(p.c_str());
+    if (!w) return (NTSTATUS)0xC000003A;                                   /* STATUS_OBJECT_PATH_NOT_FOUND */
+    std::string nt = std::string("\\??\\") + w;
+    free(w);
+    ULONG r = 0;
+    tt_utf8_to_utf16_n(nullptr, 0, &r, nt.c_str(), (ULONG)nt.size());
+    WCHAR *out = (WCHAR *)malloc(r + 2);
+    if (!out) return ST_NO_MEMORY;
+    tt_utf8_to_utf16_n(out, r, &r, nt.c_str(), (ULONG)nt.size());
+    out[r / 2] = 0;
+    *dos = out;
+    return ST_SUCCESS;
+}
+
+/* Wine's debug channels, driven by WINEDEBUG ("warn+steam,-fixme,+all"): FIXME and ERR on by default */
+struct wine_debug_channel { unsigned char flags; char name[15]; };
+enum { DBCL_FIXME, DBCL_ERR, DBCL_WARN, DBCL_TRACE, DBCL_INIT = 7 };
+static unsigned char channel_flags(const char *name)
+{
+    unsigned char flags = (1 << DBCL_FIXME) | (1 << DBCL_ERR);
+    const char *spec = getenv("WINEDEBUG");
+    if (!spec) return flags;
+    std::string s = spec;
+    for (size_t a = 0; a <= s.size();) {
+        size_t b = s.find(',', a);
+        std::string opt = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        a = b == std::string::npos ? s.size() + 1 : b + 1;
+        size_t op = opt.find_first_of("+-");
+        if (op == std::string::npos) continue;
+        std::string cls = opt.substr(0, op), ch = opt.substr(op + 1);
+        if (ch != "all" && ch != name) continue;
+        unsigned char mask = cls.empty() ? 0xF : cls == "fixme" ? 1 << DBCL_FIXME : cls == "err" ? 1 << DBCL_ERR
+                           : cls == "warn" ? 1 << DBCL_WARN : cls == "trace" ? 1 << DBCL_TRACE : 0;
+        if (opt[op] == '+') flags |= mask; else flags &= (unsigned char)~mask;
+    }
+    return flags;
+}
+HOST unsigned char __wine_dbg_get_channel_flags(wine_debug_channel *ch)
+{
+    if (!ch) return 0;
+    if (ch->flags & (1 << DBCL_INIT)) {                       /* computed once per channel, like Wine */
+        char name[16]; memcpy(name, ch->name, 15); name[15] = 0;
+        ch->flags = channel_flags(name);
+    }
+    return ch->flags;
+}
+static __thread char dbg_ring[4096];
+static __thread size_t dbg_pos;
+HOST const char *__wine_dbg_strdup(const char *str)
+{
+    if (!str) return "(null)";
+    size_t n = strlen(str) + 1;
+    if (n > sizeof dbg_ring) { str += n - sizeof dbg_ring; n = sizeof dbg_ring; }
+    if (dbg_pos + n > sizeof dbg_ring) dbg_pos = 0;
+    char *r = dbg_ring + dbg_pos;
+    memcpy(r, str, n);
+    dbg_pos += n;
+    return r;
+}
+HOST int __wine_dbg_output(const char *str)
+{
+    if (!str) return 0;
+    size_t n = strlen(str);
+    ssize_t w = write(2, str, n);
+    return w < 0 ? 0 : (int)w;
+}
+HOST int __wine_dbg_header(int cls, wine_debug_channel *ch, const char *function)
+{
+    static const char *const names[] = { "fixme", "err", "warn", "trace" };
+    if (!(__wine_dbg_get_channel_flags(ch) & (1 << cls))) return -1;
+    char buf[160];
+    char name[16] = { 0 };
+    if (ch) memcpy(name, ch->name, 15);
+    int n = snprintf(buf, sizeof buf, "%04x:%04x:%s:%s:%s ", (unsigned)getpid(), (unsigned)gettid(), cls >= 0 && cls < 4 ? names[cls] : "?",
+                     name, function ? function : "");
+    return __wine_dbg_output(buf) ? n : 0;
+}
+
+/* a call into PE code through the process's kernel callback table */
+HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **ret, ULONG *ret_len)
+{
+    tt_ensure_thread();
+    if (ret) *ret = nullptr;
+    if (ret_len) *ret_len = 0;
+    void **table = tt_peb ? *(void ***)(tt_peb + (TT_64 ? 0x58 : 0x2C)) : nullptr;
+    if (!table || !table[id]) return ST_NOT_IMPLEMENTED;
+    cb_frame f;
+    f.prev = cb_top; f.ret = nullptr; f.ret_len = 0;
+    cb_top = &f;
+    if (!setjmp(f.jb)) f.status = ((NTSTATUS (WINAPI *)(void *, ULONG))table[id])((void *)args, len);   /* plain return: no result buffer */
+    cb_top = f.prev;
+    if (ret) *ret = f.ret;
+    if (ret_len) *ret_len = f.ret_len;
+    return f.status;
+}
+
+TT_EXPORTS("ntdll", unixlib,
+    TT_X(__wine_unix_call), { "__wine_unix_call_dispatcher", (void *)&dispatcher_ptr }, TT_X(NtCallbackReturn),
+    { "ZwCallbackReturn", (void *)tt_NtCallbackReturn })

@@ -1,0 +1,7 @@
+/* symbols of Wine's unix ntdll.so that Titania exports for Wine/Proton unix libraries (src/unixlib.cpp) */
+{
+    NtClose; NtCreateKey; NtSetValueKey; NtQuerySystemInformation; NtAllocateVirtualMemory; NtFreeVirtualMemory;
+    NtWaitForSingleObject; NtQueryPerformanceCounter; NtQueryInformationToken; NtQueryInformationProcess; NtOpenProcess;
+    NtCurrentTeb; RtlUTF8ToUnicodeN; ntdll_umbstowcs; ntdll_wcstoumbs; ntdll_get_unix_file_name; ntdll_get_dos_file_name;
+    __wine_dbg_get_channel_flags; __wine_dbg_header; __wine_dbg_output; __wine_dbg_strdup; KeUserModeCallback;
+};

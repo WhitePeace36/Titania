@@ -809,6 +809,7 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
 static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
     (void)p;
+    if (cls >= 1000) { extern NTSTATUS tt_unixlib_query(int, const void *, void *, SIZE_T, SIZE_T *); return tt_unixlib_query(cls, base, buf, len, ret); }   /* Wine's unix-library classes */
     if (cls != 0 /* MemoryBasicInformation */) return ST_INVALID_INFO_CLASS;
     FN(vq, "kernel32", VirtualQuery, SIZE_T (WINAPI *VirtualQuery_t)(const void *, void *, SIZE_T));
     SIZE_T n = vq(base, buf, len);

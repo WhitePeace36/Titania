@@ -49,12 +49,16 @@ PROTO_C     := $(PROTO_NAMES:%=$(BUILD)/proto/%-protocol.c)
 SRCS := $(wildcard src/*.cpp)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
 
-all: $(BUILD)/titania
+all: $(BUILD)/titania $(BUILD)/ntdll.so
 all32:
 	$(MAKE) ARCH=i386 all
 
-$(BUILD)/titania: $(OBJS)
-	$(CXX) -o $@ $^ $(LDLIBS)
+$(BUILD)/titania: $(OBJS) src/unixlib.dynlist
+	$(CXX) -o $@ $(OBJS) -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
+
+# Wine/Proton unix libraries need "ntdll.so": an empty library with that soname (src/unixlib.cpp)
+$(BUILD)/ntdll.so: | $(BUILD)
+	$(CC) $(ARCHFLAGS) -shared -nostdlib -Wl,-soname,ntdll.so -o $@ -x c /dev/null
 
 $(BUILD)/%.o: src/%.cpp $(wildcard include/*.h) $(PROTO_H) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
@@ -100,7 +104,7 @@ WINDRES ?= x86_64-w64-mingw32-windres
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput
+TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput
 TEST_LIBS := -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe,$(BUILD)/tests/seh.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -113,6 +117,13 @@ $(BUILD)/tests/msvceh32.exe: tests/msvceh32.cpp | $(BUILD)/tests
 	else echo "clang/lld-link not found: skipping msvceh32.exe"; fi
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
+# a Wine-style split DLL for the unix-library host (64-bit only)
+$(BUILD)/tests/unixcall.exe: tests/unixcall.c $(if $(filter i386,$(ARCH)),,$(BUILD)/tests/x86_64-windows/unixtest.dll $(BUILD)/tests/x86_64-unix/unixtest.so) | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/x86_64-windows/unixtest.dll: tests/unixtest_pe.c | $(BUILD)/tests
+	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
+$(BUILD)/tests/x86_64-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
+	mkdir -p $(dir $@) && $(CC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread
 $(BUILD)/tests/dialog.exe: tests/dialog.c tests/dialog.rc | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/dialog_rc.o tests/dialog.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/dialog_rc.o $(TEST_LIBS)

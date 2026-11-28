@@ -427,12 +427,16 @@ static void set_gs(void *teb)
 {
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb) != 0) { perror("arch_prctl(ARCH_SET_GS)"); abort(); }
 }
-/* async-signal-safe: does this thread have a TEB (a Windows thread)? */
+/* async-signal-safe: does this thread have a TEB of its own (a Windows thread)? A thread created by
+ * host code running on a Windows thread inherits the creator's GS base, so the TEB must also name
+ * this thread: otherwise two threads would share one TEB (last error, TLS slots, SEH chain). */
 bool tt_thread_has_teb(void)
 {
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
-    return gs != 0;
+    if (!gs) return false;
+    tt_thread *t = *(tt_thread **)(gs + 0x1FF8);
+    return t && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid);
 }
 #else
 /* 32-bit: the TEB is reached through %fs (glibc uses %gs). Each thread gets its own copy of a
@@ -456,7 +460,11 @@ bool tt_thread_has_teb(void)
 {
     unsigned short fs;
     __asm__ volatile("movw %%fs, %0" : "=r"(fs));
-    return fs != 0;
+    if (!fs) return false;
+    uint8_t *teb;                                    /* the selector is inherited by threads host code creates: check the owner */
+    __asm__ volatile("movl %%fs:0x18, %0" : "=r"(teb));
+    tt_thread *t = teb ? *(tt_thread **)(teb + 0x1FF8) : nullptr;
+    return t && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid);
 }
 #endif
 

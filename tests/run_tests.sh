@@ -39,6 +39,7 @@ if [ -e "$VKU" ]; then
     run "d3dcompiler (HLSL on vkd3d-shader: compile, preprocess, includes, reflection, blobs, files)" "D3DCOMPILER OK" env TITANIA_STRICT=1 ../titania d3dcompiler.exe
 else skip "d3dcompiler" "install vkd3d (libvkd3d-utils.so.1) for this architecture"; fi
 run "proton (Proton-only ntdll/kernel32/opengl32 exports: unix env, paths, ftrace, UTF-8, tokens, dmabuf)" "PROTON OK" env TITANIA_STRICT=1 ../titania proton.exe
+run "unixcall (Wine/Proton unix libraries: winecrt0 handshake, host functions, foreign threads, callbacks)" "UNIXCALL OK" env TITANIA_STRICT=1 ../titania unixcall.exe
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
