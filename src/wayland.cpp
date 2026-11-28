@@ -63,6 +63,7 @@ struct tt_wl_window {
     struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
     bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
+    int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
 };
 
 static struct {
@@ -191,15 +192,32 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
     return b;
 }
 
+/* Declare the opaque region whenever buffers switch between XRGB and ARGB: compositors (Weston)
+ * recompute a surface's opacity only when its size or opaque region changes, so an ARGB buffer
+ * replacing an opaque one of the same size would otherwise keep being drawn opaque. */
+static void declare_opaque(struct tt_wl_window *ww, bool alpha)
+{
+    int want = alpha ? 0 : 1;
+    if (ww->opaque_state == want || !ww->surface) return;
+    ww->opaque_state = want;
+    if (alpha) { wl_surface_set_opaque_region(ww->surface, NULL); return; }
+    struct wl_region *r = wl_compositor_create_region(wl.compositor);
+    wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_set_opaque_region(ww->surface, r);
+    wl_region_destroy(r);
+}
+
 static void attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
     if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b) {   /* what GDI drew last, scaled to the surface */
+        declare_opaque(ww, ww->gdi[ww->gdi_last].alpha);
         wl_surface_attach(ww->surface, ww->gdi[ww->gdi_last].b, 0, 0);
         if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
         wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
         return;
     }
+    declare_opaque(ww, false);
     if (wl.viewporter) {
         if (!ww->bg) ww->bg = solid_buffer(0xFF000000, 1, 1);
         wl_surface_attach(ww->surface, ww->bg, 0, 0);
@@ -250,11 +268,12 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     for (int y = 0; y < h; y++) memcpy(g->px + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
     ww->gdi_last = pick;
     if (ww->alpha && tt_debug > 1) {   /* layered window: what the corners and the centre carry */
-        static int shown; if (shown < 1) { char row[400]; int o = 0; for (int xx = 0; xx < 14 && xx < w; xx++) o += snprintf(row + o, sizeof row - o, "%08x ", px[(long)(h / 2) * pitch + xx]); TT_TRACE("ARGB row: %s\n", row); }
-        if (shown++ < 3) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + 2], px[(long)(h / 2) * pitch + w / 2]);
+        static int shown;
+        if (shown++ < 1) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + 2], px[(long)(h / 2) * pitch + w / 2]);
     }
     if (ww->configured && ww->shown && ww->surface) {
         g->busy = true;
+        declare_opaque(ww, g->alpha);
         wl_surface_attach(ww->surface, g->b, 0, 0);
         if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
         if (damage && (ww->surf_w == w && ww->surf_h == h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
