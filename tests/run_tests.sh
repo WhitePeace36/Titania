@@ -6,7 +6,8 @@
 #   TITANIA_TEST_KWIN=1 ...          run the Wayland tests on a private kwin_wayland --virtual
 #   TITANIA_DLL_PATH=dxvk[:vkd3d]    colon-separated: also run the Direct3D tests (DXVK, VKD3D-Proton)
 cd "$(dirname "$0")/.." || exit 1
-B=build; T=$B/tests; RT=$B/titania
+B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
+PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
 pass=0; fail=0; skip=0
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
 
@@ -71,7 +72,7 @@ else
 fi
 [ -n "$APID" ] && kill $APID 2>/dev/null
 PADDIR=$(mktemp -d)
-run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "python3 -I ../../tests/fake_pad.py $PADDIR & TITANIA_INPUT_DIR=$PADDIR ../titania xinput.exe; wait"
+run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_pad.py $PADDIR & TITANIA_INPUT_DIR=$PADDIR ../titania xinput.exe; wait"
 rm -rf "$PADDIR"
 # a real kernel pad through /dev/uinput (evdev ioctls, udev hotplug, FF upload); needs
 # write access to /dev/uinput, e.g. `sudo setfacl -m u:$USER:rw /dev/uinput`

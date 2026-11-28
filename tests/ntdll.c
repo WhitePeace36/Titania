@@ -67,7 +67,7 @@ int main(void)
     CHECK(NtQueryVolumeInformationFile(f, &io, &dev, sizeof dev, 4) == 0 && dev.Type == 7 /* FILE_DEVICE_DISK */);
     CHECK(NtQueryInformationFile(f, &io, &std_info, 4, 5) == (NTSTATUS)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
     /* rename with FileRenameInformation, then delete through FileDispositionInformation */
-    struct { BOOLEAN Replace; BYTE pad[7]; HANDLE Root; ULONG Len; WCHAR Name[300]; } ren = { 0 };
+    struct { union { BOOLEAN Replace; ULONG Flags; } r; HANDLE Root; ULONG Len; WCHAR Name[300]; } ren = { 0 };   /* FILE_RENAME_INFORMATION */
     WCHAR np[600]; nt_path(np, L"ntdir\\renamed.txt"); wcscpy(ren.Name, np); ren.Len = (ULONG)wcslen(np) * 2;
     CHECK(NtSetInformationFile(f, &io, &ren, sizeof ren, 10) == 0);
     CHECK(GetFileAttributesW(L"ntdir\\renamed.txt") != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(L"ntdir\\nt_test.txt") == INVALID_FILE_ATTRIBUTES);
@@ -100,11 +100,11 @@ int main(void)
     CHECK(NtQuerySystemInformation(8, NULL, 0, &need) == (NTSTATUS)0xC0000004 && need == 48 * si.dwNumberOfProcessors);
     struct { NTSTATUS Exit; void *Peb; ULONG_PTR Affinity; LONG Prio; ULONG_PTR Pid, Parent; } pbi;
     CHECK(NtQueryInformationProcess(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Pid == GetCurrentProcessId() &&
-          pbi.Peb == (void *)__readgsqword(0x60));
+          pbi.Peb == ((void **)NtCurrentTeb())[12]);   /* TEB.ProcessEnvironmentBlock: 0x60 / 0x30 */
     ULONG_PTR port = 1;
     CHECK(NtQueryInformationProcess(GetCurrentProcess(), 7, &port, sizeof port, NULL) == 0 && port == 0);
     struct { NTSTATUS Exit; void *Teb; ULONG_PTR Pid, Tid; ULONG_PTR Affinity; LONG Prio, Base; } tbi;
-    CHECK(NtQueryInformationThread(GetCurrentThread(), 0, &tbi, sizeof tbi, NULL) == 0 && tbi.Tid == GetCurrentThreadId() && tbi.Teb == (void *)__readgsqword(0x30));
+    CHECK(NtQueryInformationThread(GetCurrentThread(), 0, &tbi, sizeof tbi, NULL) == 0 && tbi.Tid == GetCurrentThreadId() && tbi.Teb == (void *)NtCurrentTeb());
     CHECK(NtSetInformationThread(GetCurrentThread(), 17 /* ThreadHideFromDebugger */, NULL, 0) == 0);
 
     /* ---- registry through \Registry\User\<sid> ---- */

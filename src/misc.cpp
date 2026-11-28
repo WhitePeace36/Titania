@@ -23,15 +23,82 @@ static WINAPI int tt_SetWindowRgn(HWND h, HANDLE r, BOOL b) { (void)h; (void)r; 
 /* D3DKMT: no kernel-mode display driver interface on Linux. DXVK treats failures as
  * "feature unavailable" (shared resources via KMT handles, keyed mutexes, scanline). */
 #define KMT_UNSUPPORTED(name) static WINAPI NTSTATUS tt_##name(void *p) { (void)p; return STATUS_NOT_SUPPORTED; }
-KMT_UNSUPPORTED(D3DKMTCloseAdapter) KMT_UNSUPPORTED(D3DKMTCreateDCFromMemory) KMT_UNSUPPORTED(D3DKMTCreateDevice) KMT_UNSUPPORTED(D3DKMTCreateKeyedMutex2)
-KMT_UNSUPPORTED(D3DKMTDestroyAllocation) KMT_UNSUPPORTED(D3DKMTDestroyDCFromMemory) KMT_UNSUPPORTED(D3DKMTDestroyDevice) KMT_UNSUPPORTED(D3DKMTDestroyKeyedMutex)
-KMT_UNSUPPORTED(D3DKMTDestroySynchronizationObject) KMT_UNSUPPORTED(D3DKMTEscape) KMT_UNSUPPORTED(D3DKMTOpenAdapterFromLuid) KMT_UNSUPPORTED(D3DKMTOpenKeyedMutex)
+ KMT_UNSUPPORTED(D3DKMTCreateDCFromMemory)  KMT_UNSUPPORTED(D3DKMTCreateKeyedMutex2)
+KMT_UNSUPPORTED(D3DKMTDestroyAllocation) KMT_UNSUPPORTED(D3DKMTDestroyDCFromMemory)  KMT_UNSUPPORTED(D3DKMTDestroyKeyedMutex)
+KMT_UNSUPPORTED(D3DKMTDestroySynchronizationObject) KMT_UNSUPPORTED(D3DKMTEscape)  KMT_UNSUPPORTED(D3DKMTOpenKeyedMutex)
 KMT_UNSUPPORTED(D3DKMTOpenResource2) KMT_UNSUPPORTED(D3DKMTOpenResourceFromNtHandle) KMT_UNSUPPORTED(D3DKMTOpenSyncObjectFromNtHandle)
 KMT_UNSUPPORTED(D3DKMTOpenSynchronizationObject) KMT_UNSUPPORTED(D3DKMTQueryResourceInfo) KMT_UNSUPPORTED(D3DKMTQueryResourceInfoFromNtHandle)
-KMT_UNSUPPORTED(D3DKMTShareObjects) KMT_UNSUPPORTED(D3DKMTOpenAdapterFromHdc) KMT_UNSUPPORTED(D3DKMTOpenAdapterFromGdiDisplayName)
-KMT_UNSUPPORTED(D3DKMTEnumAdapters2) KMT_UNSUPPORTED(D3DKMTQueryAdapterInfo) KMT_UNSUPPORTED(D3DKMTCheckVidPnExclusiveOwnership)
-KMT_UNSUPPORTED(D3DKMTSetVidPnSourceOwner) KMT_UNSUPPORTED(D3DKMTQueryVideoMemoryInfo) KMT_UNSUPPORTED(D3DKMTOpenAdapterFromDeviceName)
+KMT_UNSUPPORTED(D3DKMTShareObjects)  
+KMT_UNSUPPORTED(D3DKMTEnumAdapters2) KMT_UNSUPPORTED(D3DKMTQueryAdapterInfo) 
+  KMT_UNSUPPORTED(D3DKMTOpenAdapterFromDeviceName)
 KMT_UNSUPPORTED(D3DKMTAcquireKeyedMutex) KMT_UNSUPPORTED(D3DKMTReleaseKeyedMutex)
+/* the adapter-level calls every Windows display driver answers; wined3d (Wine's D3D on OpenGL)
+ * needs them to set up its adapter. One adapter with a fixed LUID, one VidPn source per monitor.
+ * Resource sharing and keyed mutexes above stay unsupported, as DXVK expects. */
+struct LUID_ { DWORD LowPart; LONG HighPart; };
+static const LUID_ kmt_luid = { 0x54540001, 0 };   /* "TT" */
+static const UINT kmt_adapter = 0x40000001;
+static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromGdiDisplayName(void *p)
+{
+    struct D { WCHAR DeviceName[32]; UINT hAdapter; LUID_ AdapterLuid; UINT VidPnSourceId; } *d = (D *)p;
+    if (!d) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    /* "\\.\DISPLAYn" */
+    const WCHAR *n = d->DeviceName; int idx = 0;
+    static const char pre[] = "\\\\.\\DISPLAY";
+    for (int i = 0; pre[i]; i++) if (n[i] != (WCHAR)pre[i]) return (NTSTATUS)0xC0000034;   /* STATUS_OBJECT_NAME_NOT_FOUND */
+    for (const WCHAR *c = n + 11; *c >= '0' && *c <= '9'; c++) idx = idx * 10 + (*c - '0');
+    extern int tt_wl_monitor_count(void);
+    if (idx < 1 || idx > tt_wl_monitor_count()) return (NTSTATUS)0xC0000034;
+    d->hAdapter = kmt_adapter; d->AdapterLuid = kmt_luid; d->VidPnSourceId = (UINT)(idx - 1);
+    return 0;
+}
+static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromHdc(void *p)
+{
+    struct D { HDC hDc; UINT hAdapter; LUID_ AdapterLuid; UINT VidPnSourceId; } *d = (D *)p;
+    if (!d) return (NTSTATUS)0xC000000D;
+    d->hAdapter = kmt_adapter; d->AdapterLuid = kmt_luid; d->VidPnSourceId = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromLuid(void *p)
+{
+    struct D { LUID_ AdapterLuid; UINT hAdapter; } *d = (D *)p;
+    if (!d) return (NTSTATUS)0xC000000D;
+    if (d->AdapterLuid.LowPart != kmt_luid.LowPart || d->AdapterLuid.HighPart != kmt_luid.HighPart) return (NTSTATUS)0xC0000225;   /* STATUS_NOT_FOUND */
+    d->hAdapter = kmt_adapter;
+    return 0;
+}
+static WINAPI NTSTATUS tt_D3DKMTCloseAdapter(void *p) { return p && *(UINT *)p == kmt_adapter ? 0 : (NTSTATUS)0xC000000D; }
+/* D3DKMT_CREATEDEVICE { union { hAdapter; pAdapter }; Flags; hDevice; ... }: a device handle for our adapter
+ * (wined3d keeps one per output; DXVK's shared-resource calls on it stay unsupported) */
+static WINAPI NTSTATUS tt_D3DKMTCreateDevice(void *p)
+{
+    struct D { union { UINT hAdapter; void *pAdapter; }; UINT Flags; UINT hDevice; } *d = (D *)p;
+    if (!d || d->hAdapter != kmt_adapter) return (NTSTATUS)0xC000000D;
+    static UINT next = 0x40000100;
+    d->hDevice = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p) { return p ? 0 : (NTSTATUS)0xC000000D; }
+static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p) { (void)p; return 0; }
+static WINAPI NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p) { (void)p; return 0; }
+/* D3DKMT_QUERYVIDEOMEMORYINFO: { HANDLE hProcess; UINT hAdapter; MemorySegmentGroup; UINT64 Budget, CurrentUsage,
+ * CurrentReservation, AvailableForReservation; UINT PhysicalAdapterIndex; } */
+static WINAPI NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
+{
+    struct D { HANDLE hProcess; UINT hAdapter; UINT Group; ULONGLONG Budget, CurrentUsage, CurrentReservation, AvailableForReservation; UINT PhysicalAdapterIndex; } *d = (D *)p;
+    if (!d || d->hAdapter != kmt_adapter) return (NTSTATUS)0xC000000D;
+    static ULONGLONG vram;
+    if (!vram) {   /* the first GPU's VRAM (amdgpu exposes it in sysfs), else 2 GiB */
+        FILE *f = fopen("/sys/class/drm/card0/device/mem_info_vram_total", "re");
+        if (!f) f = fopen("/sys/class/drm/card1/device/mem_info_vram_total", "re");
+        unsigned long long v = 0;
+        if (f) { if (fscanf(f, "%llu", &v) != 1) v = 0; fclose(f); }
+        vram = v ? v : 2ull << 30;
+    }
+    d->Budget = d->Group == 0 ? vram : vram / 2; d->CurrentUsage = 0; d->CurrentReservation = 0;
+    d->AvailableForReservation = d->Budget / 2;
+    return 0;
+}
 static WINAPI NTSTATUS tt_D3DKMTGetScanLine(void *p)
 {
     /* { D3DKMT_HANDLE hAdapter; VIDPN_SOURCE_ID; BOOLEAN InVerticalBlank; UINT ScanLine; } */
@@ -566,7 +633,9 @@ static WINAPI BOOL tt_GetModuleInformation(HANDLE p, HMODULE m, void *mi, DWORD 
 {
     (void)p; (void)n; tt_module *mod = tt_find_module_by_addr(m);
     if (!mod) return FALSE;
-    uint8_t *b = ((uint8_t*)mi); *(void **)b = mod->base; *(DWORD *)(b + 8) = (DWORD)mod->size; *(void **)(b + 16) = mod->entry;
+    struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; } *o = (MODULEINFO_ *)mi;
+    if (n < sizeof *o) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    o->lpBaseOfDll = mod->base; o->SizeOfImage = (DWORD)mod->size; o->EntryPoint = mod->entry;
     return TRUE;
 }
 static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, DWORD *need)

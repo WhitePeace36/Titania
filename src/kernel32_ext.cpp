@@ -1074,6 +1074,36 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
     d->ContextFlags = (d->ContextFlags & s->ContextFlags) | (flags & s->ContextFlags);
     return TRUE;
 }
+/* IsBad*Ptr: probe with process_vm_readv on ourselves, which fails with EFAULT instead of faulting */
+#include <sys/uio.h>
+static bool readable(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    char buf[256];
+    for (size_t off = 0; off < n; ) {
+        size_t k = n - off < sizeof buf ? n - off : sizeof buf;
+        struct iovec l = { buf, k }, r = { (void *)((const char *)p + off), k };
+        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)k) return false;
+        off += k;
+    }
+    return true;
+}
+static WINAPI BOOL tt_IsBadReadPtr(const void *p, UINT_PTR n) { return !readable(p, n); }
+static WINAPI BOOL tt_IsBadWritePtr(void *p, UINT_PTR n) { return !readable(p, n); }   /* read-only pages are not detected */
+static WINAPI BOOL tt_IsBadCodePtr(void *p) { return !readable(p, 1); }
+static WINAPI BOOL tt_IsBadStringPtrA(const char *s, UINT_PTR max)
+{
+    for (UINT_PTR i = 0; i < max; i++) { char c; if (!readable(s + i, 1)) return TRUE; memcpy(&c, s + i, 1); if (!c) break; }
+    return FALSE;
+}
+static WINAPI BOOL tt_IsBadStringPtrW(const WCHAR *s, UINT_PTR max)
+{
+    for (UINT_PTR i = 0; i < max; i++) { WCHAR c; if (!readable(s + i, 2)) return TRUE; memcpy(&c, s + i, 2); if (!c) break; }
+    return FALSE;
+}
+TT_EXPORTS("kernel32", isbad, TT_X(IsBadReadPtr), TT_X(IsBadWritePtr), TT_X(IsBadCodePtr), TT_X(IsBadStringPtrA), TT_X(IsBadStringPtrW))
+
 /* SetThreadContext (process.cpp): the parts named by flags */
 void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags) { tt_CopyContext(d, flags, s); }
 /* feature 0: the x87 part of FltSave, feature 1: the XMM registers */

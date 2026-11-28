@@ -183,6 +183,8 @@ void *tt_builtin_lookup(const char *dll, const char *func)
     /* kernelbase (Windows 8+) also exports the shlwapi path/string and user32 character functions,
      * which Titania keeps in the user32 group */
     if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#') fn = builtin_lookup_name("shlwapi", func);
+    /* ntdll also exports a C-runtime subset (_vsnprintf, memcpy, _wcsicmp, ...): the msvcrt implementations */
+    if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_name("msvcrt", func);
     if (fn || func[0] != '#') return fn;
     const char *name = ordinal_name(lname, func);
     return name ? builtin_lookup_name(dll, name) : NULL;
@@ -954,7 +956,7 @@ TT_ASSERT64(sizeof(rtl_cs) == 40, "RTL_CRITICAL_SECTION");
 static rtl_cs loader_lock_mirror = { NULL, -1, 0, NULL, NULL, 0 };
 static void loader_mirror_enter(void)
 {
-    HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + 8);   /* ClientId.UniqueThread */
+    HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));   /* ClientId.UniqueThread */
     if (!loader_lock_mirror.RecursionCount++) { loader_lock_mirror.OwningThread = me; loader_lock_mirror.LockCount = -2; }
 }
 static void loader_mirror_leave(void)

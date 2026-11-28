@@ -1,5 +1,12 @@
 #include <stdio.h>
 #include <windows.h>
+#ifdef _WIN64
+#define PC Rip
+#define SP Rsp
+#else
+#define PC Eip
+#define SP Esp
+#endif
 static CRITICAL_SECTION cs; static SRWLOCK srw = SRWLOCK_INIT; static CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
 static volatile LONG counter = 0; static long plain = 0, srw_plain = 0; static int ready = 0; static DWORD tls;
 static __thread int tl_var = 5;
@@ -29,7 +36,7 @@ static int suspend_tests(void)
     T(spins == a);                                     /* really stopped */
     T(SuspendThread(t) == 1);                          /* nested */
     CONTEXT c = { 0 }; c.ContextFlags = CONTEXT_FULL;
-    T(GetThreadContext(t, &c) && c.Rip && c.Rsp);
+    T(GetThreadContext(t, &c) && c.PC && c.SP);
     T(ResumeThread(t) == 2);
     Sleep(20); T(spins == a);                          /* still suspended once */
     T(ResumeThread(t) == 1);
@@ -38,7 +45,7 @@ static int suspend_tests(void)
     /* redirect the thread: a call-like stack (16-byte aligned minus the return address) */
     T(SuspendThread(t) == 0);
     c.ContextFlags = CONTEXT_FULL; T(GetThreadContext(t, &c));
-    c.Rip = (DWORD64)landing; c.Rsp = ((c.Rsp - 256) & ~(DWORD64)15) - 8;
+    c.PC = (ULONG_PTR)landing; c.SP = ((c.SP - 256) & ~(ULONG_PTR)15) - sizeof(void *);
     T(SetThreadContext(t, &c));
     T(ResumeThread(t) == 1);
     DWORD code = 0;
@@ -62,7 +69,7 @@ static int suspend_tests(void)
     for (; cycles < 20000; cycles++) {
         if (SuspendThread(t) != 0) break;
         c.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(t, &c) || !c.Rip) break;
+        if (!GetThreadContext(t, &c) || !c.PC) break;
         if (ResumeThread(t) != 1) break;
     }
     T(cycles == 20000);

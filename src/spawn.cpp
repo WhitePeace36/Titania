@@ -358,9 +358,9 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (inherit) {
         std::vector<HANDLE> hs;
         bool listed = false;
-        if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && si && si->cb >= 112) {
+        if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && si && si->cb >= sizeof(STARTUPINFOW_) + sizeof(void *)) {
             struct attr_list_ { DWORD count, used; struct { DWORD_PTR attr; void *value; SIZE_T size; } a[1]; };
-            const attr_list_ *al = *(attr_list_ *const *)((const BYTE *)si + 104);
+            const attr_list_ *al = *(attr_list_ *const *)((const BYTE *)si + sizeof(STARTUPINFOW_));   /* STARTUPINFOEX.lpAttributeList */
             for (DWORD i = 0; al && i < al->used; i++)
                 if (al->a[i].attr == 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */) {
                     listed = true;
@@ -599,8 +599,8 @@ static WINAPI BOOL tt_SetInformationJobObject(HANDLE jh, int cls, void *info, DW
     tt::Ref jr; job *j = job_of(jh, jr);
     if (!j) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (cls == 7) {   /* JOBOBJECT_ASSOCIATE_COMPLETION_PORT: { CompletionKey, CompletionPort } */
-        if (!info || len < 16) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-        tt_object *p = tt_handle_get(*(HANDLE *)((BYTE *)info + 8), TT_OBJ_IOCP);
+        if (!info || len < 2 * sizeof(void *)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        tt_object *p = tt_handle_get(*(HANDLE *)((BYTE *)info + sizeof(void *)), TT_OBJ_IOCP);
         if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         tt::ScopedLock l(job_lock);
         if (j->port) tt_object_release(j->port);
@@ -608,11 +608,13 @@ static WINAPI BOOL tt_SetInformationJobObject(HANDLE jh, int cls, void *info, DW
         return TRUE;
     }
     if (cls == 2 || cls == 9) {
-        if (!info || len < (cls == 2 ? 64u : 144u)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        if (!info || len < (cls == 2 ? (TT_64 ? 64u : 48u) : (TT_64 ? 144u : 112u))) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         j->limit_flags = *(DWORD *)((BYTE *)info + 16);
     }
     return TRUE;   /* other classes (UI restrictions, CPU rates, completion ports) are accepted */
 }
+/* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
+static const DWORD JOB_BASIC_LIMIT = TT_64 ? 64 : 48, JOB_EXT_LIMIT = TT_64 ? 144 : 112;
 static WINAPI BOOL tt_QueryInformationJobObject(HANDLE jh, int cls, void *info, DWORD len, DWORD *ret)
 {
     tt::Ref jr; job *j = jh ? job_of(jh, jr) : NULL;
@@ -622,11 +624,12 @@ static WINAPI BOOL tt_QueryInformationJobObject(HANDLE jh, int cls, void *info, 
     tt::ScopedLock l(job_lock);
     switch (cls) {
     case 1: if (!need(48)) return FALSE; if (j) { *(DWORD *)(b + 36) = (DWORD)j->procs.size() + j->has_self; *(DWORD *)(b + 40) = *(DWORD *)(b + 36); } return TRUE;   /* basic accounting */
-    case 2: if (!need(64)) return FALSE; if (j) *(DWORD *)(b + 16) = j->limit_flags; return TRUE;
-    case 9: if (!need(144)) return FALSE; if (j) *(DWORD *)(b + 16) = j->limit_flags; return TRUE;
+    case 2: if (!need(JOB_BASIC_LIMIT)) return FALSE; if (j) *(DWORD *)(b + 16) = j->limit_flags; return TRUE;
+    case 9: if (!need(JOB_EXT_LIMIT)) return FALSE; if (j) *(DWORD *)(b + 16) = j->limit_flags; return TRUE;
     case 3: {   /* JOBOBJECT_BASIC_PROCESS_ID_LIST */
-        DWORD n = j ? (DWORD)j->procs.size() + j->has_self : 0, fit = len >= 8 ? (len - 8) / 8 : 0;
-        if (ret) *ret = 8 + 8 * n;
+        const DWORD E = sizeof(ULONG_PTR);
+        DWORD n = j ? (DWORD)j->procs.size() + j->has_self : 0, fit = len >= 8 ? (len - 8) / E : 0;
+        if (ret) *ret = 8 + E * n;
         if (!b || len < 8) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         ((DWORD *)b)[0] = n; ((DWORD *)b)[1] = n < fit ? n : fit;
         DWORD k = 0;

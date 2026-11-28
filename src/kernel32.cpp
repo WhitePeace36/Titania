@@ -335,7 +335,14 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
 }
 static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o) { (void)p; return tt_VirtualProtect(a, s, pr, o); }
 
-typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; WORD PartitionId; SIZE_T RegionSize; DWORD State, Protect, Type; } MEMORY_BASIC_INFORMATION;
+typedef struct {
+    void *BaseAddress, *AllocationBase; DWORD AllocationProtect;
+#ifdef __x86_64__
+    WORD PartitionId;   /* 64-bit only */
+#endif
+    SIZE_T RegionSize; DWORD State, Protect, Type;
+} MEMORY_BASIC_INFORMATION;
+static_assert(sizeof(MEMORY_BASIC_INFORMATION) == (TT_64 ? 48 : 28), "MEMORY_BASIC_INFORMATION");
 
 /* fall back to /proc/self/maps for memory we did not allocate (host libraries, stacks) */
 static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)

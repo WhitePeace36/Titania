@@ -151,7 +151,12 @@ uint8_t tt_handle_flags(HANDLE h)
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) : 0;
 }
 /* SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } */
-bool tt_sa_inherit(const void *sa) { return sa && *(const DWORD *)sa >= 20 && *(const BOOL *)((const BYTE *)sa + 16); }
+bool tt_sa_inherit(const void *sa)
+{
+    struct SA { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };   /* 24 / 12 bytes */
+    const SA *a = (const SA *)sa;
+    return a && a->nLength >= offsetof(SA, bInheritHandle) + sizeof(BOOL) && a->bInheritHandle;
+}
 HANDLE tt_handle_alloc_sa(tt_object *o, const void *sa)
 {
     HANDLE h = tt_handle_alloc(o);
@@ -829,7 +834,7 @@ typedef struct {
 } CRITICAL_SECTION;
 #define CS_FUTEX(cs) ((uint32_t *)&(cs)->LockSemaphore)
 
-static inline DWORD cur_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + 8); }
+static inline DWORD cur_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 
 static WINAPI void tt_InitializeCriticalSection(CRITICAL_SECTION *cs)
 {
@@ -963,6 +968,10 @@ static void srw_lock_x(void *l) { tt_AcquireSRWLockExclusive(((SRWLOCK*)l)); }
 static void srw_unlock_s(void *l) { tt_ReleaseSRWLockShared(((SRWLOCK*)l)); }
 static void srw_lock_s(void *l) { tt_AcquireSRWLockShared(((SRWLOCK*)l)); }
 static void cs_unlock(void *c) { tt_LeaveCriticalSection(((CRITICAL_SECTION*)c)); }
+/* the calling thread owns the section */
+static WINAPI BOOL tt_RtlIsCriticalSectionLockedByThread(CRITICAL_SECTION *cs)
+{ return cs && cs->RecursionCount > 0 && (DWORD)(uintptr_t)cs->OwningThread == cur_tid(); }
+static WINAPI BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) { return cs && cs->RecursionCount > 0; }
 static void cs_lock(void *c) { tt_EnterCriticalSection(((CRITICAL_SECTION*)c)); }
 
 static WINAPI void tt_InitializeConditionVariable(CONDITION_VARIABLE *cv) { cv->Ptr = NULL; }
@@ -1204,6 +1213,7 @@ TT_EXPORTS("kernel32", sync,
 TT_EXPORTS("ntdll", sync_nt,
     { "RtlInitializeCriticalSection", (void *)tt_InitializeCriticalSection },
     { "RtlEnterCriticalSection", (void *)tt_EnterCriticalSection },
+    TT_X(RtlIsCriticalSectionLockedByThread), TT_X(RtlIsCriticalSectionLocked),
     { "RtlLeaveCriticalSection", (void *)tt_LeaveCriticalSection },
     { "RtlDeleteCriticalSection", (void *)tt_DeleteCriticalSection },
     { "RtlTryEnterCriticalSection", (void *)tt_TryEnterCriticalSection },

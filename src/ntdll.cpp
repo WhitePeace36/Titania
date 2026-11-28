@@ -329,11 +329,12 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
         break;
     }
     case 10: case 65: {                                                                                                        /* FileRenameInformation(Ex) */
-        if (len < 20 || !o->u.file.path) return io->Status = ST_INVALID_PARAMETER;
-        ULONG flags = cls == 65 ? *(ULONG *)b : b[0], nl = *(ULONG *)(b + 16);
-        if (20 + nl > len) return io->Status = ST_INFO_LENGTH_MISMATCH;
-        UNICODE_STRING us = {}; us.Length = us.MaximumLength = (USHORT)nl; us.Buffer = (WCHAR *)(b + 20);
-        OBJECT_ATTRIBUTES_ oa = { sizeof oa, *(HANDLE *)(b + 8), &us, 0, NULL, NULL };
+        const size_t P = sizeof(void *);   /* FILE_RENAME_INFORMATION: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
+        if (len < 2 * P + 4 || !o->u.file.path) return io->Status = ST_INVALID_PARAMETER;
+        ULONG flags = cls == 65 ? *(ULONG *)b : b[0], nl = *(ULONG *)(b + 2 * P);
+        if (2 * P + 4 + nl > len) return io->Status = ST_INFO_LENGTH_MISMATCH;
+        UNICODE_STRING us = {}; us.Length = us.MaximumLength = (USHORT)nl; us.Buffer = (WCHAR *)(b + 2 * P + 4);
+        OBJECT_ATTRIBUTES_ oa = { sizeof oa, *(HANDLE *)(b + P), &us, 0, NULL, NULL };
         std::u16string dst; NTSTATUS_ s = nt_to_win32(&oa, dst);
         if (s) return io->Status = s;
         char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1), *ux = tt_win_to_unix(u8); free(u8);
@@ -557,7 +558,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         return ST_SUCCESS;
     }
     case 35: { if (!need(2)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; b[1] = 1; return ST_SUCCESS; }            /* SystemKernelDebuggerInformation: none */
-    case 50: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0xFFFF800000000000ull; return ST_SUCCESS; }   /* SystemRangeStartInformation */
+    case 50: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = TT_64 ? (ULONG_PTR)0xFFFF800000000000ull : (ULONG_PTR)0x80000000u; return ST_SUCCESS; }   /* SystemRangeStartInformation */
     case 103: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; ((ULONG *)b)[0] = 8; ((ULONG *)b)[1] = 1; return ST_SUCCESS; }   /* SystemCodeIntegrityInformation: enabled */
     case 76: return ST_NOT_IMPLEMENTED;   /* SystemFirmwareTableInformation */
     default: if (ret) *ret = 0; return ST_INVALID_INFO_CLASS;
@@ -570,19 +571,22 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
     auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
     switch (cls) {
     case 0: {   /* ProcessBasicInformation */
-        if (!need(48)) return ST_INFO_LENGTH_MISMATCH;
-        memset(b, 0, 48);
-        *(LONG *)b = 0x103;                       /* STATUS_PENDING: still running */
-        *(void **)(b + 8) = tt_peb;
-        int n = get_nprocs(); *(ULONG_PTR *)(b + 16) = n >= 64 ? ~0ull : (1ull << n) - 1;
-        *(LONG *)(b + 24) = 8;
-        *(ULONG_PTR *)(b + 32) = (ULONG_PTR)getpid(); *(ULONG_PTR *)(b + 40) = (ULONG_PTR)getppid();
+        struct PBI { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; };
+        static_assert(sizeof(PBI) == (TT_64 ? 48 : 24), "PROCESS_BASIC_INFORMATION");
+        if (!need(sizeof(PBI))) return ST_INFO_LENGTH_MISMATCH;
+        PBI *o = (PBI *)b;
+        memset(o, 0, sizeof *o);
+        o->ExitStatus = 0x103;                    /* STATUS_PENDING: still running */
+        o->PebBaseAddress = tt_peb;
+        int n = get_nprocs(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        o->BasePriority = 8;
+        o->UniqueProcessId = (ULONG_PTR)getpid(); o->InheritedFromUniqueProcessId = (ULONG_PTR)getppid();
         return ST_SUCCESS;
     }
-    case 7: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0; return ST_SUCCESS; }   /* ProcessDebugPort: not debugged */
-    case 30: if (ret) *ret = 8; if (b && len >= 8) *(HANDLE *)b = NULL; return ST_PORT_NOT_SET;      /* ProcessDebugObjectHandle */
+    case 7: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0; return ST_SUCCESS; }   /* ProcessDebugPort: not debugged */
+    case 30: if (ret) *ret = sizeof(HANDLE); if (b && len >= sizeof(HANDLE)) *(HANDLE *)b = NULL; return ST_PORT_NOT_SET;      /* ProcessDebugObjectHandle */
     case 31: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessDebugFlags: NoDebugInherit */
-    case 26: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0; return ST_SUCCESS; }  /* ProcessWow64Information */
+    case 26: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = 0; return ST_SUCCESS; }  /* ProcessWow64Information */
     case 24: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
     case 29: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0; return ST_SUCCESS; }      /* ProcessBreakOnTermination */
     case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 64; return ST_SUCCESS; }     /* ProcessHandleCount */
@@ -598,9 +602,9 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
     case 27: case 43: {   /* ProcessImageFileName (NT path) / ProcessImageFileNameWin32 */
         std::u16string p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
         if (cls == 27 && p.size() > 2 && p[1] == u':') p = u"\\Device\\HarddiskVolume1" + p.substr(2);
-        ULONG total = 16 + (ULONG)(p.size() + 1) * 2;
+        ULONG total = (ULONG)sizeof(UNICODE_STRING) + (ULONG)(p.size() + 1) * 2;
         if (!need(total)) return ST_INFO_LENGTH_MISMATCH;
-        UNICODE_STRING *u = (UNICODE_STRING *)b; WCHAR *s = (WCHAR *)(b + 16);
+        UNICODE_STRING *u = (UNICODE_STRING *)b; WCHAR *s = (WCHAR *)(b + sizeof(UNICODE_STRING));
         memcpy(s, p.c_str(), (p.size() + 1) * 2);
         u->Length = (USHORT)(p.size() * 2); u->MaximumLength = (USHORT)(p.size() * 2 + 2); u->Buffer = s;
         return ST_SUCCESS;
@@ -624,16 +628,19 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
     if (!t) return ST_INVALID_HANDLE;
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
-        if (!need(48)) return ST_INFO_LENGTH_MISMATCH;
-        memset(b, 0, 48);
-        *(LONG *)b = t->finished ? (LONG)t->exit_code : 0x103;
-        *(void **)(b + 8) = t->teb;
-        *(ULONG_PTR *)(b + 16) = (ULONG_PTR)getpid(); *(ULONG_PTR *)(b + 24) = (ULONG_PTR)t->tid;
-        int n = get_nprocs(); *(ULONG_PTR *)(b + 32) = n >= 64 ? ~0ull : (1ull << n) - 1;
-        *(LONG *)(b + 40) = 8; *(LONG *)(b + 44) = 8;
+        struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
+        static_assert(sizeof(TBI) == (TT_64 ? 48 : 28), "THREAD_BASIC_INFORMATION");
+        if (!need(sizeof(TBI))) return ST_INFO_LENGTH_MISMATCH;
+        TBI *o = (TBI *)b;
+        memset(o, 0, sizeof *o);
+        o->ExitStatus = t->finished ? (LONG)t->exit_code : 0x103;
+        o->TebBaseAddress = t->teb;
+        o->UniqueProcess = (ULONG_PTR)getpid(); o->UniqueThread = (ULONG_PTR)t->tid;
+        int n = get_nprocs(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        o->Priority = 8; o->BasePriority = 8;
         return ST_SUCCESS;
     }
-    case 9: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; *(void **)b = (void *)t->start; return ST_SUCCESS; }   /* ThreadQuerySetWin32StartAddress */
+    case 9: { if (!need(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH; *(void **)b = (void *)t->start; return ST_SUCCESS; }   /* ThreadQuerySetWin32StartAddress */
     case 17: { if (!need(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; return ST_SUCCESS; }                       /* ThreadHideFromDebugger */
     case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = t->finished ? 1 : 0; return ST_SUCCESS; } /* ThreadIsTerminated */
     case 12: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0; return ST_SUCCESS; }                   /* ThreadAmILastThread */
@@ -1065,13 +1072,13 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     if (!o) return ST_INVALID_HANDLE;
     if (cls == 1) return (NTSTATUS_)0xC0000049;   /* SectionImageInformation: STATUS_SECTION_NOT_IMAGE */
     if (cls != 0) return ST_INVALID_INFO_CLASS;
-    if (ret) *ret = 24;
-    if (!buf || len < 24) return ST_INFO_LENGTH_MISMATCH;
-    uint8_t *b = (uint8_t *)buf;
-    *(void **)b = NULL;
-    *(ULONG *)(b + 8) = 0x8000000;   /* SEC_COMMIT */
-    *(ULONG *)(b + 12) = 0;
-    *(int64_t *)(b + 16) = (int64_t)o->u.mapping.size;
+    struct SBI { void *BaseAddress; ULONG AllocationAttributes; LONGLONG MaximumSize; };   /* 24 / 16 bytes */
+    if (ret) *ret = sizeof(SBI);
+    if (!buf || len < sizeof(SBI)) return ST_INFO_LENGTH_MISMATCH;
+    SBI *o2 = (SBI *)buf;
+    o2->BaseAddress = NULL;
+    o2->AllocationAttributes = 0x8000000;   /* SEC_COMMIT */
+    o2->MaximumSize = (LONGLONG)o->u.mapping.size;
     return ST_SUCCESS;
 }
 

@@ -554,7 +554,7 @@ struct tt_spawn_shared {
 /* an inherited handle: fd-backed objects arrive at fd 4 + fd_slot in the child */
 struct tt_inherit_entry {
     uint32_t handle, type, fd_slot, flags;    /* flags: 1 overlapped, 2 append, 4 pipe server, 8 message pipe, 16 pipe end */
-    uint64_t a, b;                            /* mapping: size, protection; process: pid */
+    uint64_t a __attribute__((aligned(8))), b;   /* mapping: size, protection; process: pid (8-aligned: 32- and 64-bit processes share it) */
     uint32_t path_off, pad;                   /* file: UTF-8 unix path (0: none); pad: granted access (0: unrestricted) */
 };
 extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */

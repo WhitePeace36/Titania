@@ -523,7 +523,7 @@ static void thread_bind(tt_thread *t)
     __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
     t->pthread = pthread_self();
     *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)getpid();
-    *(ULONG_PTR *)(t->teb + TEB_ClientId + 8) = (ULONG_PTR)t->tid;
+    *(ULONG_PTR *)(t->teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)t->tid;
     pthread_attr_t a;
     if (pthread_getattr_np(pthread_self(), &a) == 0) {
         void *lo; size_t sz;
@@ -772,7 +772,7 @@ static WINAPI DWORD tt_GetThreadId(HANDLE h)
     DWORD id = (DWORD)o->u.thread.t->tid;
     return id;
 }
-static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + 8); }
+static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)getpid(); }
 static WINAPI HANDLE tt_GetCurrentThread(void) { return (HANDLE)(LONG_PTR)-2; }
 static WINAPI HANDLE tt_GetCurrentProcess(void) { return (HANDLE)(LONG_PTR)-1; }

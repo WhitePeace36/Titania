@@ -80,22 +80,31 @@ $(BUILD)/proto/%-client-protocol.h: | $(BUILD)/proto
 $(BUILD)/proto/%-protocol.c: | $(BUILD)/proto
 	$(WLSCAN) private-code $(call proto_xml,$*) $@
 $(BUILD)/proto/%-protocol.o: $(BUILD)/proto/%-protocol.c
-	$(CC) -O2 -c -o $@ $<
+	$(CC) -O2 $(ARCHFLAGS) -c -o $@ $<
 
 $(BUILD) $(BUILD)/proto:
 	mkdir -p $@
 
 # ---- tests (PE programs built with mingw-w64; seh.exe needs clang for __try/__except) ----
+ifeq ($(ARCH),i386)
+MINGW   ?= i686-w64-mingw32-gcc
+MINGWXX ?= i686-w64-mingw32-g++
+WINDRES ?= i686-w64-mingw32-windres
+CLANG_TARGET := i686-w64-mingw32
+else
 MINGW   ?= x86_64-w64-mingw32-gcc
 MINGWXX ?= x86_64-w64-mingw32-g++
+WINDRES ?= x86_64-w64-mingw32-windres
+CLANG_TARGET := x86_64-w64-mingw32
+endif
 CLANG   ?= clang
 TESTS   := hello dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi audio xinput
 TEST_LIBS := -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -luuid
-test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(BUILD)/tests/seh.exe
+test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),,$(BUILD)/tests/seh.exe)
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/user32ext.exe: tests/user32ext.c tests/user32ext.rc | $(BUILD)/tests
-	x86_64-w64-mingw32-windres -o $(BUILD)/tests/user32ext_rc.o tests/user32ext.rc
+	$(WINDRES) -o $(BUILD)/tests/user32ext_rc.o tests/user32ext.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/user32ext_rc.o $(TEST_LIBS)
 $(BUILD)/tests/d3dbench.exe: tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c tests/d3dbench.h tests/d3dbench_shaders.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Itests -o $@ tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c -ldxguid -luuid
@@ -105,12 +114,14 @@ $(BUILD)/tests/cxx.exe: tests/cxx.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $<
 $(BUILD)/tests/seh.exe: tests/seh.c | $(BUILD)/tests
 	@if command -v $(CLANG) >/dev/null; then \
-	  $(CLANG) --target=x86_64-w64-mingw32 --sysroot=/usr/x86_64-w64-mingw32 -fms-extensions -O1 -c -o $(BUILD)/tests/seh.o $< && \
+	  $(CLANG) --target=$(CLANG_TARGET) --sysroot=/usr/$(CLANG_TARGET) -fms-extensions -O1 -c -o $(BUILD)/tests/seh.o $< && \
 	  $(MINGW) -o $@ $(BUILD)/tests/seh.o; else echo "clang not found: skipping seh.exe"; fi
 $(BUILD)/tests:
 	mkdir -p $@
 check: all test-bins
-	./tests/run_tests.sh
+	TITANIA_TEST_BUILD=$(BUILD) ./tests/run_tests.sh
+check32:
+	$(MAKE) ARCH=i386 check
 
 clean:
 	rm -rf $(BUILD)

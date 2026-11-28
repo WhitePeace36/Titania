@@ -5,6 +5,8 @@ Each pad is a FIFO named eventN: a text capability header, then struct input_eve
 Closing the FIFO unplugs the pad. Rumble requests come back as lines in eventN.ff.
 """
 import os, struct, sys, time
+# struct input_event as the runtime under test reads it: 64-bit longs, or the 32-bit (compat) layout
+EV_FMT = "iiHHi" if os.environ.get("FAKE_PAD_32") else "llHHi"
 
 d = sys.argv[1]
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
@@ -29,8 +31,8 @@ def plug(name, *hdr):
     return f
 
 def send(f, *events):
-    data = b"".join(struct.pack("llHHi", 0, 0, t, c, v) for t, c, v in events)
-    f.write(data + struct.pack("llHHi", 0, 0, EV_SYN, 0, 0))
+    data = b"".join(struct.pack(EV_FMT, 0, 0, t, c, v) for t, c, v in events)
+    f.write(data + struct.pack(EV_FMT, 0, 0, EV_SYN, 0, 0))
     time.sleep(0.15)
 
 xbox_abs = [(ABS_X, -32768, 32767), (ABS_Y, -32768, 32767), (ABS_RX, -32768, 32767), (ABS_RY, -32768, 32767),

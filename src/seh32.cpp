@@ -193,7 +193,7 @@ void tt_ucontext_to_context(const void *ucv, CONTEXT *c)
     memset(c, 0, sizeof *c);
     c->ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT;
     c->Eax = g[REG_EAX]; c->Ecx = g[REG_ECX]; c->Edx = g[REG_EDX]; c->Ebx = g[REG_EBX];
-    c->Esp = g[REG_UESP]; c->Ebp = g[REG_EBP]; c->Esi = g[REG_ESI]; c->Edi = g[REG_EDI];
+    c->Esp = g[REG_ESP]; c->Ebp = g[REG_EBP]; c->Esi = g[REG_ESI]; c->Edi = g[REG_EDI];
     c->Eip = g[REG_EIP]; c->EFlags = g[REG_EFL];
     c->SegCs = g[REG_CS] & 0xffff; c->SegSs = g[REG_SS] & 0xffff; c->SegDs = g[REG_DS] & 0xffff;
     c->SegEs = g[REG_ES] & 0xffff; c->SegFs = g[REG_FS] & 0xffff; c->SegGs = g[REG_GS] & 0xffff;
@@ -212,7 +212,7 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
     DWORD f = c->ContextFlags;
-    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_EIP] = c->Eip; g[REG_UESP] = c->Esp; g[REG_EFL] = c->EFlags; g[REG_EBP] = c->Ebp; }
+    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_EIP] = c->Eip; g[REG_ESP] = c->Esp; g[REG_EFL] = c->EFlags; g[REG_EBP] = c->Ebp; }
     if ((f & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
         g[REG_EAX] = c->Eax; g[REG_ECX] = c->Ecx; g[REG_EDX] = c->Edx; g[REG_EBX] = c->Ebx; g[REG_ESI] = c->Esi; g[REG_EDI] = c->Edi;
     }
@@ -248,10 +248,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         return;
     }
     if (sig == SIGSEGV && ((const uint8_t *)pc)[0] == 0xCD && ((const uint8_t *)pc)[1] == 0x29) {   /* __fastfail */
-        tt_log("__fastfail(%#lx): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n", (unsigned long)g[REG_ECX]);
+        char msg[96] = "titania: __fastfail(0x", *p = msg + 22;   /* same text as x64; async-signal-safe */
+        unsigned long code = (unsigned long)g[REG_ECX];
+        for (int sh = 28; sh >= 0; sh -= 4) *p++ = "0123456789abcdef"[(code >> sh) & 15];
+        for (const char *t = "): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n"; *t; ) *p++ = *t++;
+        if (write(2, msg, (size_t)(p - msg)) < 0) { /* nothing to do */ }
         _exit((int)0xC0000409);
     }
-    uintptr_t esp = (uintptr_t)g[REG_UESP];
+    uintptr_t esp = (uintptr_t)g[REG_ESP];
     fault_frame *ff = (fault_frame *)((esp - 512 - sizeof(fault_frame)) & ~(uintptr_t)15);
     memset(&ff->rec, 0, sizeof ff->rec);
     tt_ucontext_to_context(uc, &ff->ctx);
@@ -272,8 +276,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->NumberParameters = 1;
         break;
     }
+    if (tt_debug > 1) {
+        tt_log("signal %d at %#lx esp %#lx -> frame %p code %#x\n", sig, (unsigned long)pc, (unsigned long)esp, (void *)ff, rec->ExceptionCode);
+        const uint32_t *w = (const uint32_t *)esp;
+        tt_log("  stack: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+               w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+    }
     ff->ret = nullptr; ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
-    g[REG_UESP] = (greg_t)(uintptr_t)ff;
+    g[REG_ESP] = (greg_t)(uintptr_t)ff;
     g[REG_EIP] = (greg_t)(uintptr_t)tt_dispatch_signal;
 }
 
