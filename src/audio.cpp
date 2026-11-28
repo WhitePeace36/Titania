@@ -734,6 +734,7 @@ private:
     {
         long period_ns = (long)period_ * 100;
         struct timespec next;
+        clock_gettime(CLOCK_MONOTONIC, &next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
         pthread_mutex_lock(&lock_);
         while (!quit_) {
             if (!started_) {
