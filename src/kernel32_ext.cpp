@@ -1134,6 +1134,17 @@ static WINAPI BOOL tt_IsBadStringPtrW(const WCHAR *s, UINT_PTR max)
     for (UINT_PTR i = 0; i < max; i++) { WCHAR c; if (!readable(s + i, 2)) return TRUE; memcpy(&c, s + i, 2); if (!c) break; }
     return FALSE;
 }
+#ifndef __x86_64__
+/* 32-bit kernel32 exports the Interlocked functions (x64 code gets compiler intrinsics instead) */
+static WINAPI LONG tt_InterlockedIncrement(volatile LONG *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
+static WINAPI LONG tt_InterlockedDecrement(volatile LONG *p) { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
+static WINAPI LONG tt_InterlockedExchange(volatile LONG *p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+static WINAPI LONG tt_InterlockedExchangeAdd(volatile LONG *p, LONG v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+static WINAPI LONG tt_InterlockedCompareExchange(volatile LONG *p, LONG xchg, LONG cmp) { __atomic_compare_exchange_n(p, &cmp, xchg, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return cmp; }
+static WINAPI LONGLONG tt_InterlockedCompareExchange64(volatile LONGLONG *p, LONGLONG xchg, LONGLONG cmp) { __atomic_compare_exchange_n(p, &cmp, xchg, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return cmp; }
+TT_EXPORTS("kernel32", interlocked32, TT_X(InterlockedIncrement), TT_X(InterlockedDecrement), TT_X(InterlockedExchange),
+    TT_X(InterlockedExchangeAdd), TT_X(InterlockedCompareExchange), TT_X(InterlockedCompareExchange64))
+#endif
 TT_EXPORTS("kernel32", isbad, TT_X(IsBadReadPtr), TT_X(IsBadWritePtr), TT_X(IsBadCodePtr), TT_X(IsBadStringPtrA), TT_X(IsBadStringPtrW))
 
 /* SetThreadContext (process.cpp): the parts named by flags */

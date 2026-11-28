@@ -124,6 +124,53 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+    /* C++ runtime entry points of msvcrt.dll: operator new/delete, handlers */
+    {
+        HMODULE crt = GetModuleHandleA("msvcrt.dll");
+        if (!crt) crt = LoadLibraryA("msvcrt.dll");
+#ifdef _WIN64
+        const char *nn = "??2@YAPEAX_K@Z", *dd = "??3@YAXPEAX@Z";
+#else
+        const char *nn = "??2@YAPAXI@Z", *dd = "??3@YAXPAX@Z";
+#endif
+        void *(__cdecl *op_new)(size_t) = (void *(__cdecl *)(size_t))GetProcAddress(crt, nn);
+        void (__cdecl *op_delete)(void *) = (void (__cdecl *)(void *))GetProcAddress(crt, dd);
+        typedef void (__cdecl *ph_t)(void);
+        ph_t (__cdecl *set_ph)(ph_t) = (ph_t (__cdecl *)(ph_t))GetProcAddress(crt, "_set_purecall_handler");
+        ph_t (__cdecl *get_ph)(void) = (ph_t (__cdecl *)(void))GetProcAddress(crt, "_get_purecall_handler");
+        CHECK(op_new && op_delete && set_ph && get_ph && GetProcAddress(crt, "_purecall") && GetProcAddress(crt, "?terminate@@YAXXZ"));
+        if (op_new && op_delete && set_ph && get_ph) {
+            CHECK(op_new((size_t)-1 / 2) == NULL);                              /* error: no memory, no new handler -> NULL */
+            int *p = (int *)op_new(64);
+            CHECK(p != NULL);                                                   /* success */
+            if (p) { p[15] = 7; CHECK(p[15] == 7); }
+            op_delete(p);
+            op_delete(NULL);                                                    /* deleting NULL is allowed */
+            CHECK(get_ph() == NULL);
+            CHECK(set_ph((ph_t)abort) == NULL && get_ph() == (ph_t)abort && set_ph(NULL) == (ph_t)abort);
+        }
+    }
+#ifndef _WIN64
+    /* 32-bit kernel32 exports the Interlocked functions */
+    {
+        HMODULE k = GetModuleHandleA("kernel32.dll");
+        LONG (WINAPI *inc)(volatile LONG *) = (LONG (WINAPI *)(volatile LONG *))GetProcAddress(k, "InterlockedIncrement");
+        LONG (WINAPI *dec)(volatile LONG *) = (LONG (WINAPI *)(volatile LONG *))GetProcAddress(k, "InterlockedDecrement");
+        LONG (WINAPI *cmpx)(volatile LONG *, LONG, LONG) = (LONG (WINAPI *)(volatile LONG *, LONG, LONG))GetProcAddress(k, "InterlockedCompareExchange");
+        LONG (WINAPI *xchg)(volatile LONG *, LONG) = (LONG (WINAPI *)(volatile LONG *, LONG))GetProcAddress(k, "InterlockedExchange");
+        LONGLONG (WINAPI *cmpx64)(volatile LONGLONG *, LONGLONG, LONGLONG) = (LONGLONG (WINAPI *)(volatile LONGLONG *, LONGLONG, LONGLONG))GetProcAddress(k, "InterlockedCompareExchange64");
+        CHECK(inc && dec && cmpx && xchg && cmpx64);
+        if (inc && dec && cmpx && xchg && cmpx64) {
+            volatile LONG v = 5; volatile LONGLONG w = 0x100000000LL;
+            CHECK(inc(&v) == 6 && dec(&v) == 5);
+            CHECK(cmpx(&v, 9, 4) == 5 && v == 5);                               /* error: comparand differs, nothing stored */
+            CHECK(cmpx(&v, 9, 5) == 5 && v == 9);                               /* success */
+            CHECK(xchg(&v, 1) == 9 && v == 1);
+            CHECK(cmpx64(&w, 7, 1) == 0x100000000LL && w == 0x100000000LL);
+            CHECK(cmpx64(&w, 7, 0x100000000LL) == 0x100000000LL && w == 7);
+        }
+    }
+#endif
     if (!fails) printf("CRT OK\n");
     return fails;
 }

@@ -773,7 +773,15 @@ static CDECL void __attribute__((noreturn)) tt_exit(int c) { run_exit_fns(); tt_
 static CDECL void __attribute__((noreturn)) tt__exit(int c) { tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt_quick_exit(int c) { tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt_abort(void) { tt_log("abort() called by application\n"); tt_exit_process(3); }
-static CDECL void __attribute__((noreturn)) tt_terminate(void) { tt_log("terminate() called by application\n"); tt_exit_process(3); }
+typedef void (CDECL *terminate_t)(void);
+static terminate_t terminate_handler;
+/* terminate(): the set_terminate handler first, then abort, as the C++ runtime does */
+static CDECL void __attribute__((noreturn)) tt_terminate(void)
+{
+    if (terminate_handler) terminate_handler();
+    tt_log("terminate() called by application\n");
+    tt_exit_process(3);
+}
 typedef struct { vfn *first, *last, *end; } onexit_table;
 static CDECL int tt__initialize_onexit_table(onexit_table *t) { if (!t) return -1; t->first = t->last = t->end = NULL; return 0; }
 static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
@@ -1289,9 +1297,39 @@ static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm
 typedef int (CDECL *new_handler_t)(size_t);
 static new_handler_t new_handler;
 static CDECL new_handler_t tt__set_new_handler(new_handler_t h) { new_handler_t o = new_handler; new_handler = h; return o; }
-typedef void (CDECL *terminate_t)(void);
-static terminate_t terminate_handler;
 static CDECL terminate_t tt_set_terminate(terminate_t h) { terminate_t o = terminate_handler; terminate_handler = h; return o; }
+
+/* C++ operator new/delete as msvcrt.dll exports them: new calls the _set_new_handler handler
+ * until it gives up and then returns NULL (msvcrt.dll does not throw) */
+static CDECL void *tt_operator_new(size_t n)
+{
+    for (;;) {
+        if (void *p = tt_heap_alloc(n ? n : 1, false)) return p;
+        if (!new_handler || !new_handler(n)) { errno = ENOMEM; return nullptr; }
+    }
+}
+static CDECL void tt_operator_delete(void *p) { if (p) tt_heap_free(p); }
+/* a pure virtual call: the _set_purecall_handler handler, then R6025 */
+typedef void (CDECL *purecall_t)(void);
+static purecall_t purecall_handler;
+static CDECL void __attribute__((noreturn)) tt__purecall(void)
+{
+    if (purecall_handler) purecall_handler();
+    tt_log("R6025: pure virtual function call\n");
+    tt_exit_process(3);
+}
+static CDECL purecall_t tt__set_purecall_handler(purecall_t h) { purecall_t o = purecall_handler; purecall_handler = h; return o; }
+static CDECL purecall_t tt__get_purecall_handler(void) { return purecall_handler; }
+/* msvcr100-120 internals that vcruntime-style startup code imports when the DLL is served by Titania */
+static CDECL void *tt__calloc_crt(size_t n, size_t s) { if (s && n > (size_t)-1 / s) { errno = ENOMEM; return nullptr; } size_t b = n * s; return tt_heap_alloc(b ? b : 1, true); }
+static CDECL void *tt__encoded_null(void) { return ((void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "EncodePointer"))(nullptr); }
+static CDECL void tt___clean_type_info_names_internal(void *list) { (void)list; }
+static CDECL void tt_type_info_dtor_internal(void *self) { (void)self; }   /* thiscall on i386: 'this' arrives in ecx, no stack arguments */
+static CDECL int tt___CppXcptFilter(DWORD code, void *ptrs) { (void)ptrs; return code == 0xE06D7363 ? 1 /* EXECUTE_HANDLER */ : 0 /* CONTINUE_SEARCH */; }
+static CDECL LONG tt___crtUnhandledException(void *ptrs) { return ((LONG (WINAPI *)(void *))tt_builtin_lookup("kernel32", "UnhandledExceptionFilter"))(ptrs); }
+static CDECL void tt___crtTerminateProcess(UINT code) { tt_exit_process(code); }
+static CDECL void tt___crtCaptureCurrentContext(void *ctx) { ((void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(ctx); }
+static CDECL void tt___crt_debugger_hook(int reserved) { (void)reserved; }
 static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
 static CDECL int tt__wrmdir(const WCHAR *p) { char *a = tt_w2u(p, -1); char *u = a ? tt_win_to_unix(a) : nullptr; int r = u ? rmdir(u) : -1; if (!u) errno = ENOENT; free(a); free(u); return r; }
 static CDECL int tt_wcsncat_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
@@ -1440,7 +1478,14 @@ static int crt_argc_data;
 static CDECL int *tt___p__dummy(void) { return &crt_argc_data; }
 
 TT_EXPORTS("msvcrt", crt,
-    TT_X(__iob_func), TT_X(__acrt_iob_func), TT_X(_Getdays), TT_X(_Getmonths), TT_X(_W_Getdays), TT_X(_W_Getmonths), TT_X(_Gettnames), TT_X(_W_Gettnames), TT_X(_Strftime), TT_X(_Wcsftime), TT_X(_set_new_handler), TT_X(set_terminate), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), { "_iob", (void *)iob }, { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstati64),
+    TT_X(__iob_func), TT_X(__acrt_iob_func), TT_X(_Getdays), TT_X(_Getmonths), TT_X(_W_Getdays), TT_X(_W_Getmonths), TT_X(_Gettnames), TT_X(_W_Gettnames), TT_X(_Strftime), TT_X(_Wcsftime), TT_X(_set_new_handler), TT_X(set_terminate), { "?set_terminate@@YAP6AXXZP6AXXZ@Z", (void *)tt_set_terminate },
+    { "?terminate@@YAXXZ", (void *)tt_terminate }, { "_purecall", (void *)tt__purecall }, TT_X(_set_purecall_handler), TT_X(_get_purecall_handler),
+    { TT_64 ? "??2@YAPEAX_K@Z" : "??2@YAPAXI@Z", (void *)tt_operator_new }, { TT_64 ? "??_U@YAPEAX_K@Z" : "??_U@YAPAXI@Z", (void *)tt_operator_new },
+    { TT_64 ? "??3@YAXPEAX@Z" : "??3@YAXPAX@Z", (void *)tt_operator_delete }, { TT_64 ? "??_V@YAXPEAX@Z" : "??_V@YAXPAX@Z", (void *)tt_operator_delete },
+    { "_malloc_crt", (void *)tt_malloc }, TT_X(_calloc_crt), TT_X(_encoded_null), TT_X(__clean_type_info_names_internal),
+    { TT_64 ? "?_type_info_dtor_internal_method@type_info@@QEAAXXZ" : "?_type_info_dtor_internal_method@type_info@@QAEXXZ", (void *)tt_type_info_dtor_internal },
+    TT_X(__CppXcptFilter), TT_X(__crtUnhandledException), TT_X(__crtTerminateProcess), TT_X(__crtCaptureCurrentContext),
+    { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), { "_iob", (void *)iob }, { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstati64),
     TT_X(vfprintf), TT_X(fprintf), TT_X(vprintf), TT_X(printf), TT_X(vsprintf), TT_X(sprintf), TT_X(vsnprintf), TT_X(snprintf),
     TT_X(_vsnprintf), TT_X(_snprintf), TT_X(sprintf_s), TT_X(vsprintf_s), TT_X(_vscprintf), TT_X(_scprintf),
     TT_X(vfwprintf), TT_X(fwprintf), TT_X(wprintf), TT_X(_vsnwprintf), TT_X(_snwprintf), TT_X(vswprintf_s), TT_X(swprintf_s),
