@@ -706,14 +706,15 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
         return !s[i] && !name[i];
     };
     if (is("listbox") || is("combolbox")) { *wnd_extra = (int)sizeof(void *); *style = 0x8 /* CS_DBLCLKS */ | 0x80 /* CS_PARENTDC */; return (WNDPROC)listbox_proc; }
-    return nullptr;
+    extern WNDPROC tt_stdctrl_class_proc(const WCHAR *, int *, UINT *);   /* stdctrls.cpp */
+    extern WNDPROC tt_dialog_class_proc(const WCHAR *, int *, UINT *);    /* dialog.cpp */
+    if (WNDPROC p = tt_stdctrl_class_proc(name, wnd_extra, style)) return p;
+    return tt_dialog_class_proc(name, wnd_extra, style);
 }
 
 /* ------------------------------------------------------------------ small user32 helpers */
 
 static WINAPI int tt_GetDlgCtrlID(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)w->id; }
-static WINAPI BOOL tt_HideCaret(HWND h) { (void)h; return TRUE; }
-static WINAPI BOOL tt_ShowCaret(HWND h) { (void)h; return TRUE; }
 static WINAPI BOOL tt_ReplyMessage(LRESULT r) { (void)r; return FALSE; }   /* not inside a cross-thread SendMessage */
 static WINAPI BOOL tt_ShowOwnedPopups(HWND h, BOOL show) { (void)h; (void)show; return TRUE; }
 static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
@@ -729,21 +730,12 @@ static WINAPI LRESULT tt_DefFrameProcA(HWND h, HWND client, UINT m, WPARAM wp, L
 static WINAPI LRESULT tt_DefMDIChildProcW(HWND h, UINT m, WPARAM wp, LPARAM lp) { U32(defproc_t, DefWindowProcW); return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0; }
 static WINAPI LRESULT tt_DefMDIChildProcA(HWND h, UINT m, WPARAM wp, LPARAM lp) { U32(defproc_t, DefWindowProcA); return DefWindowProcA_ ? DefWindowProcA_(h, m, wp, lp) : 0; }
 static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg) { (void)h; (void)msg; return FALSE; }
-static WINAPI BOOL tt_IsDialogMessageA(HWND h, void *msg) { U32(BOOL (WINAPI *)(HWND, void *), IsDialogMessageW); return IsDialogMessageW_ ? IsDialogMessageW_(h, msg) : FALSE; }
 /* OEM conversion: ASCII is identical in CP437/850; other bytes are passed through */
 static WINAPI BOOL tt_CharToOemBuffA(const char *s, char *d, DWORD n) { if (!s || !d) return FALSE; memmove(d, s, n); return TRUE; }
 static WINAPI BOOL tt_ExitWindowsEx(UINT f, DWORD r) { (void)f; (void)r; tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
 
 /* dialog base units of the system font (8x16 at 96 DPI, as Windows with Segoe UI/MS Shell Dlg) */
 static WINAPI LONG tt_GetDialogBaseUnits(void) { return MAKELONG(8, 16); }
-static WINAPI BOOL tt_MapDialogRect(HWND h, RECT *r)
-{
-    (void)h;   /* without a dialog manager, every dialog uses the system font's units */
-    if (!r) return FALSE;
-    r->left = r->left * 8 / 4; r->right = r->right * 8 / 4;
-    r->top = r->top * 16 / 8; r->bottom = r->bottom * 16 / 8;
-    return TRUE;
-}
 /* a cross-thread SendMessage runs inside the receiver's message retrieval; Titania does not track that, so
  * handlers see "not sent from another thread" (ISMEX_NOSEND), the common case */
 static WINAPI BOOL tt_InSendMessage(void) { return FALSE; }
@@ -763,12 +755,12 @@ static WINAPI int tt_GetUpdateRgn(HWND h, HANDLE rgn, BOOL erase)
 }
 TT_EXPORTS("user32", controls,
     TT_X(InSendMessage), TT_X(InSendMessageEx), TT_X(GetUpdateRgn),
-    TT_X(GetDialogBaseUnits), TT_X(MapDialogRect),
+    TT_X(GetDialogBaseUnits),
     TT_X(SetScrollInfo), TT_X(GetScrollInfo), TT_X(SetScrollPos), TT_X(GetScrollPos), TT_X(SetScrollRange), TT_X(GetScrollRange),
     TT_X(ShowScrollBar), TT_X(EnableScrollBar), TT_X(GetScrollBarInfo), TT_X(ScrollWindow), TT_X(ScrollWindowEx),
-    TT_X(GetDlgCtrlID), TT_X(HideCaret), TT_X(ShowCaret), TT_X(ReplyMessage), TT_X(ShowOwnedPopups), TT_X(GetUpdateRect),
+    TT_X(GetDlgCtrlID), TT_X(ReplyMessage), TT_X(ShowOwnedPopups), TT_X(GetUpdateRect),
     TT_X(DefFrameProcW), TT_X(DefFrameProcA), TT_X(DefMDIChildProcW), TT_X(DefMDIChildProcA), TT_X(TranslateMDISysAccel),
-    TT_X(IsDialogMessageA), TT_X(CharToOemBuffA), TT_X(ExitWindowsEx))
+    TT_X(CharToOemBuffA), TT_X(ExitWindowsEx))
 TT_EXPORTS("comctl32", flatsb,
     TT_X(InitializeFlatSB), TT_X(UninitializeFlatSB), TT_X(FlatSB_SetScrollInfo), TT_X(FlatSB_GetScrollInfo), TT_X(FlatSB_SetScrollPos),
     TT_X(FlatSB_GetScrollPos), TT_X(FlatSB_SetScrollRange), TT_X(FlatSB_GetScrollRange), TT_X(FlatSB_ShowScrollBar),

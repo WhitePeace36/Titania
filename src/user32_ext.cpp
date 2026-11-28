@@ -774,7 +774,6 @@ static WINAPI BOOL tt_ChangeClipboardChain(HWND a, HWND b) { (void)a; (void)b; r
 
 /* ------------------------------------------------------------------ smaller pieces */
 
-static WINAPI UINT tt_GetCaretBlinkTime(void) { return 530; }
 static WINAPI DWORD tt_GetGuiResources(HANDLE p, DWORD flags) { (void)p; (void)flags; return 0; }
 static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf) { if (!buf) return FALSE; memcpy(buf, u"00000409", 18); return TRUE; }
 static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf) { if (!buf) return FALSE; memcpy(buf, "00000409", 9); return TRUE; }
@@ -872,7 +871,7 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(RegisterClipboardFormatA), TT_X(GetClipboardFormatNameW), TT_X(GetClipboardFormatNameA), TT_X(GetClipboardSequenceNumber),
     TT_X(GetClipboardOwner), TT_X(GetOpenClipboardWindow), TT_X(AddClipboardFormatListener), TT_X(RemoveClipboardFormatListener),
     TT_X(SetClipboardViewer), TT_X(ChangeClipboardChain),
-    TT_X(GetCaretBlinkTime), TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes),
+    TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes),
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(SkipPointerFrameMessages), TT_X(GetPointerPenInfo),
     TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(NotifyWinEvent), TT_X(RegisterHotKey), TT_X(UnregisterHotKey),

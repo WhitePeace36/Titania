@@ -174,6 +174,7 @@ static tt_window *windows[MAX_WINDOWS];
 static pthread_mutex_t win_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static tt_class *classes;
 static ATOM next_atom = 0xC000;
+static int64_t zorder_top, zorder_bottom;   /* window z-order keys handed out so far (under win_lock) */
 static HWND focus_hwnd, active_hwnd, capture_hwnd;
 static int show_cursor_count = 0;
 static HCURSOR current_cursor = (HCURSOR)(uintptr_t)32512;
@@ -183,6 +184,7 @@ static uint8_t key_state[256];             /* bit 7 = down, bit 0 = toggled */
 static int dpi_aware;
 
 #define HWND_FROM_INDEX(i) ((HWND)(uintptr_t)(0x10000 + (i) * 4))
+#define DESKTOP_INDEX 4   /* GetDesktopWindow() is HWND_FROM_INDEX(4) (0x10010): that slot never holds a window */
 static int hwnd_index(HWND h) { uintptr_t v = (uintptr_t)h; if (v < 0x10000 || (v & 3)) return -1; v = (v - 0x10000) / 4; return v < MAX_WINDOWS ? (int)v : -1; }
 
 tt_window *tt_window_get(HWND h)
@@ -524,7 +526,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     pthread_mutex_lock(&win_lock);
     int idx = -1;
-    for (int i = 1; i < MAX_WINDOWS; i++) if (!windows[i]) { idx = i; break; }
+    for (int i = 1; i < MAX_WINDOWS; i++) if (!windows[i] && i != DESKTOP_INDEX) { idx = i; break; }
     if (idx < 0) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_window *w = ((tt_window*)calloc(1, sizeof *w));
     w->hwnd = HWND_FROM_INDEX(idx);
@@ -533,6 +535,9 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
     if (parent == HWND_MESSAGE) parent = NULL;
     if (style & WS_CHILD) { w->parent = parent; w->id = (LONG_PTR)menu; } else w->owner = parent;
+    /* new children go below their siblings (dialog controls enumerate in template order),
+     * new top-level windows above theirs */
+    w->zorder = (style & WS_CHILD) ? ++zorder_bottom : --zorder_top;
     if (title) w->title = unicode ? (WCHAR *)memcpy(malloc((tt_wcslen((const WCHAR *)title) + 1) * 2), title, (tt_wcslen((const WCHAR *)title) + 1) * 2) : tt_u2w((const char *)title, -1);
     RECT mr = monitor_rect(0);
     if (x == CW_USEDEFAULT) { x = mr.left + 64; y = mr.top + 64; }
@@ -649,10 +654,71 @@ static WINAPI BOOL tt_IsChild(HWND p, HWND c) { tt_window *w = tt_window_get(c);
 static WINAPI HWND tt_GetParent(HWND h) { tt_window *w = tt_window_get(h); return w ? (w->parent ? w->parent : w->owner) : NULL; }
 static WINAPI HWND tt_GetAncestor(HWND h, UINT f) { tt_window *w = tt_window_get(h); if (!w) return NULL; if (f == 3 /* GA_ROOTOWNER */) { while (w->owner && tt_window_get(w->owner)) w = tt_window_get(w->owner); } while (w->parent && tt_window_get(w->parent)) w = tt_window_get(w->parent); return w->hwnd; }
 static WINAPI HWND tt_SetParent(HWND h, HWND p) { tt_window *w = tt_window_get(h); if (!w) return NULL; HWND o = w->parent; w->parent = p; return o; }
-static WINAPI HWND tt_GetDesktopWindow(void) { return (HWND)(uintptr_t)0x10010; }
+static WINAPI HWND tt_GetDesktopWindow(void) { return HWND_FROM_INDEX(DESKTOP_INDEX); }
 static WINAPI HWND tt_GetShellWindow(void) { return NULL; }
-static WINAPI HWND tt_GetWindow(HWND h, UINT cmd) { (void)h; (void)cmd; return NULL; }
-static WINAPI HWND tt_GetTopWindow(HWND h) { (void)h; return NULL; }
+/* siblings: windows with the same parent (top-level windows: parent NULL), ordered by zorder */
+static tt_window *sibling_edge(HWND parent, bool top)
+{
+    tt_window *best = NULL;
+    for (int i = 1; i < MAX_WINDOWS; i++) {
+        tt_window *c = windows[i];
+        if (!c || c->destroyed || c->parent != parent || (!parent && (c->style & WS_CHILD))) continue;
+        if (!best || (top ? c->zorder < best->zorder : c->zorder > best->zorder)) best = c;
+    }
+    return best;
+}
+static tt_window *sibling_step(tt_window *w, bool next)
+{
+    tt_window *best = NULL;
+    for (int i = 1; i < MAX_WINDOWS; i++) {
+        tt_window *c = windows[i];
+        if (!c || c == w || c->destroyed || c->parent != w->parent || (!w->parent && (c->style & WS_CHILD))) continue;
+        if (next ? c->zorder > w->zorder && (!best || c->zorder < best->zorder) : c->zorder < w->zorder && (!best || c->zorder > best->zorder)) best = c;
+    }
+    return best;
+}
+static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
+{
+    tt_window *w = tt_window_get(h), *r = NULL;
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    pthread_mutex_lock(&win_lock);
+    switch (cmd) {
+    case 0: r = sibling_edge(w->parent, true); break;              /* GW_HWNDFIRST */
+    case 1: r = sibling_edge(w->parent, false); break;             /* GW_HWNDLAST */
+    case 2: r = sibling_step(w, true); break;                      /* GW_HWNDNEXT */
+    case 3: r = sibling_step(w, false); break;                     /* GW_HWNDPREV */
+    case 4: r = tt_window_get(w->owner); break;                    /* GW_OWNER */
+    case 5: r = sibling_edge(h, true); break;                      /* GW_CHILD */
+    case 6: break;                                                 /* GW_ENABLEDPOPUP: none */
+    default: pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
+    }
+    pthread_mutex_unlock(&win_lock);
+    return r ? r->hwnd : NULL;
+}
+static WINAPI HWND tt_GetTopWindow(HWND h)
+{
+    if (h && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    pthread_mutex_lock(&win_lock);
+    tt_window *r = sibling_edge(h, true);
+    pthread_mutex_unlock(&win_lock);
+    return r ? r->hwnd : NULL;
+}
+/* SetWindowPos z-order: HWND_TOP/TOPMOST above all siblings, HWND_BOTTOM below, else just below 'after' */
+static void set_zorder(tt_window *w, HWND after)
+{
+    pthread_mutex_lock(&win_lock);
+    if (after == (HWND)0 || after == (HWND)(LONG_PTR)-1 || after == (HWND)(LONG_PTR)-2) w->zorder = --zorder_top;
+    else if (after == (HWND)1) w->zorder = ++zorder_bottom;
+    else if (tt_window *a = tt_window_get(after); a && a != w && a->parent == w->parent) {
+        for (int i = 1; i < MAX_WINDOWS; i++) {                    /* make room below 'after' */
+            tt_window *c = windows[i];
+            if (c && c != w && c->parent == w->parent && c->zorder > a->zorder) c->zorder++;
+        }
+        w->zorder = a->zorder + 1;
+        if (w->zorder > zorder_bottom) zorder_bottom = w->zorder;
+    }
+    pthread_mutex_unlock(&win_lock);
+}
 static WINAPI HWND tt_GetLastActivePopup(HWND h) { return h; }
 static WINAPI DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
 {
@@ -700,16 +766,35 @@ static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
 
 /* ------------------------------------------------------------------ text */
 
-static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
+/* the stored title (what DefWindowProc does with WM_SETTEXT) */
+static void set_title(tt_window *w, const WCHAR *t)
 {
-    tt_window *w = tt_window_get(h); if (!w) return FALSE;
     size_t n = t ? tt_wcslen(t) : 0;
     WCHAR *c = ((WCHAR*)malloc((n + 1) * 2)); if (t) memcpy(c, t, n * 2); c[n] = 0;
     free(w->title); w->title = c;
     if (w->wl) { char *u = tt_w2u(c, -1); tt_wl_set_title(w->wl, u); free(u); }
-    return TRUE;
 }
-static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t) { WCHAR *w = tt_u2w(t ? t : "", -1); BOOL r = tt_SetWindowTextW(h, w); free(w); return r; }
+/* SetWindowText sends WM_SETTEXT, as on Windows: controls repaint and subclasses see the change.
+ * The string goes in the window's own character set. */
+static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
+{
+    static const WCHAR empty[1] = { 0 };
+    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (w->unicode) return send_message(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty)) != 0;
+    char *a = tt_w2u(t ? t : empty, -1);
+    BOOL r = send_message(h, WM_SETTEXT, 0, (LPARAM)a) != 0;
+    free(a);
+    return r;
+}
+static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
+{
+    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w->unicode) return send_message(h, WM_SETTEXT, 0, (LPARAM)(t ? t : "")) != 0;
+    WCHAR *u = tt_u2w(t ? t : "", -1);
+    BOOL r = send_message(h, WM_SETTEXT, 0, (LPARAM)u) != 0;
+    free(u);
+    return r;
+}
 static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
 { tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; int l = w->title ? (int)tt_wcslen(w->title) : 0; if (l >= n) l = n - 1; if (l) memcpy(buf, w->title, l * 2); buf[l] = 0; return l; }
 static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
@@ -719,15 +804,16 @@ static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get
 
 /* ------------------------------------------------------------------ geometry APIs */
 
+static void OffsetRect_(RECT *r, int dx, int dy) { r->left += dx; r->right += dx; r->top += dy; r->bottom += dy; }
+static void client_origin(tt_window *w, LONG *x, LONG *y);
 static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 {
     if (h == tt_GetDesktopWindow() || !h) { *r = monitor_rect(0); return TRUE; }
     tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     *r = w->rect;
-    if (w->parent) { tt_window *p = tt_window_get(w->parent); if (p) { OffsetRect_(r, p->rect.left + p->client.left, p->rect.top + p->client.top); } }
+    if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(r, x, y); }   /* every ancestor, like ClientToScreen */
     return TRUE;
 }
-static void OffsetRect_(RECT *r, int dx, int dy) { r->left += dx; r->right += dx; r->top += dy; r->bottom += dy; }
 static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
 {
     if (h == tt_GetDesktopWindow() || !h) { RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE; }
@@ -763,11 +849,11 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
 static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
     tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    (void)after;
     RECT old = w->rect;
     WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
     call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
     x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
+    if (!(flags & SWP_NOZORDER)) set_zorder(w, wp.hwndInsertAfter);
     if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
     update_client(w);
@@ -1059,7 +1145,7 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return FALSE;
     case WM_GETTEXT: return tt_GetWindowTextW(h, (LPWSTR)lp, (int)wp);
     case WM_GETTEXTLENGTH: return tt_GetWindowTextLengthW(h);
-    case WM_SETTEXT: return tt_SetWindowTextW(h, (LPCWSTR)lp);
+    case WM_SETTEXT: if (w) set_title(w, (LPCWSTR)lp); return w != NULL;
     case WM_SYSCOMMAND:
         switch (wp & 0xFFF0) {
         case 0xF060: tt_PostMessageW(h, WM_CLOSE, 0, 0); return 0;   /* SC_CLOSE */
@@ -1080,7 +1166,12 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 static LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_GETTEXT) return tt_GetWindowTextA(h, (LPSTR)lp, (int)wp);
-    if (m == WM_SETTEXT) return tt_SetWindowTextA(h, (LPCSTR)lp);
+    if (m == WM_SETTEXT) {
+        tt_window *w = tt_window_get(h);
+        if (!w) return FALSE;
+        WCHAR *u = tt_u2w(lp ? (LPCSTR)lp : "", -1); set_title(w, u); free(u);
+        return TRUE;
+    }
     if (m == WM_GETTEXTLENGTH) return tt_GetWindowTextLengthA(h);
     return tt_DefWindowProcW(h, m, wp, lp);
 }
@@ -1939,7 +2030,6 @@ static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { (void)h; re
 static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG f) { (void)h; (void)f; return TRUE; }
 static WINAPI BOOL tt_AllowSetForegroundWindow(DWORD p) { (void)p; return TRUE; }
 static WINAPI BOOL tt_LockSetForegroundWindow(UINT c) { (void)c; return TRUE; }
-static WINAPI BOOL tt_IsDialogMessageW(HWND h, MSG *m) { (void)h; (void)m; return FALSE; }
 /* Window stations and desktops: one interactive station "WinSta0" with the desktop "Default";
  * sandboxes create others, which exist as names only (all windows stay on the Wayland session).
  * Handles are small pseudo values: 0x4E00 + index. */
@@ -2049,10 +2139,6 @@ TT_EXPORTS("user32", user32_winsta,
 static WINAPI BOOL tt_IsHungAppWindow(HWND h) { (void)h; return FALSE; }
 static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms) { (void)p; (void)ms; return 0; }
 static WINAPI BOOL tt_GetLastInputInfo(DWORD *li) { li[1] = (DWORD)(tt_monotonic_100ns() / 10000); return TRUE; }
-static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR r) { (void)r; return tt_DestroyWindow(h); }
-static WINAPI INT_PTR tt_DialogBoxParamW(HINSTANCE i, LPCWSTR t, HWND p, void *f, LPARAM l) { (void)i; (void)t; (void)p; (void)f; (void)l; TT_FIXME("dialog boxes not implemented\n"); return -1; }
-static WINAPI INT_PTR tt_DialogBoxParamA(HINSTANCE i, LPCSTR t, HWND p, void *f, LPARAM l) { (void)i; (void)t; (void)p; (void)f; (void)l; TT_FIXME("dialog boxes not implemented\n"); return -1; }
-static WINAPI HWND tt_CreateDialogParamW(HINSTANCE i, LPCWSTR t, HWND p, void *f, LPARAM l) { (void)i; (void)t; (void)p; (void)f; (void)l; return NULL; }
 static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; (void)f; return TRUE; }
 static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s) { (void)h; (void)m; (void)a; (void)s; return TRUE; }
 /* Window properties. A name is a string (compared case-insensitively, like the atom table) or an
@@ -2224,8 +2310,8 @@ TT_EXPORTS("user32", user32,
     TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
     TT_X(RegisterDeviceNotificationW), { "RegisterDeviceNotificationA", (void *)tt_RegisterDeviceNotificationW }, TT_X(UnregisterDeviceNotification),
     TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification), TT_X(RegisterTouchWindow),
-    TT_X(AllowSetForegroundWindow), TT_X(LockSetForegroundWindow), TT_X(IsDialogMessageW), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
-    TT_X(WaitForInputIdle), TT_X(GetLastInputInfo), TT_X(EndDialog), TT_X(DialogBoxParamW), TT_X(DialogBoxParamA), TT_X(CreateDialogParamW),
+    TT_X(AllowSetForegroundWindow), TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
+    TT_X(WaitForInputIdle), TT_X(GetLastInputInfo),
     TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW), TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA),
     TT_X(SetLayeredWindowAttributes), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo), TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint),
     TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect), TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect),

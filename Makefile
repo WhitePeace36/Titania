@@ -100,7 +100,7 @@ WINDRES ?= x86_64-w64-mingw32-windres
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello appmodel rtl compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput
+TESTS   := hello appmodel rtl dialog compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput
 TEST_LIBS := -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe,$(BUILD)/tests/seh.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -113,6 +113,9 @@ $(BUILD)/tests/msvceh32.exe: tests/msvceh32.cpp | $(BUILD)/tests
 	else echo "clang/lld-link not found: skipping msvceh32.exe"; fi
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/dialog.exe: tests/dialog.c tests/dialog.rc | $(BUILD)/tests
+	$(WINDRES) -o $(BUILD)/tests/dialog_rc.o tests/dialog.rc
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/dialog_rc.o $(TEST_LIBS)
 $(BUILD)/tests/user32ext.exe: tests/user32ext.c tests/user32ext.rc | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/user32ext_rc.o tests/user32ext.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/user32ext_rc.o $(TEST_LIBS)

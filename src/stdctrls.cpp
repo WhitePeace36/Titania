@@ -1,0 +1,993 @@
+/*
+ * Standard controls (user32): BUTTON, STATIC and EDIT, plus the caret API.
+ *
+ * The classes are registered lazily like LISTBOX (tt_system_class_proc in controls.cpp). Text lives
+ * in the window title (WM_SETTEXT reaches DefWindowProc), so Get/SetWindowText and WM_GETTEXT work
+ * unchanged for both character sets. Per-window state hangs off the window's extra bytes.
+ *
+ *   BUTTON  push/default push, check box, 3-state, radio (auto variants), group box, owner-draw:
+ *           BM_* messages, mouse and space-bar clicks, BN_CLICKED, auto-radio groups, WM_GETDLGCODE.
+ *   STATIC  text (alignment, no-wrap, ellipsis, no-prefix), rectangles/frames, etched lines, icon
+ *           and bitmap images (STM_*), owner-draw, SS_NOTIFY clicks.
+ *   EDIT    single- and multi-line text: selection, caret, keyboard editing (words, Home/End,
+ *           Delete/Backspace), mouse selection, clipboard, undo, limits, password/number/case
+ *           styles, EM_* messages and EN_* notifications.
+ *   Caret   CreateCaret/DestroyCaret/SetCaretPos/GetCaretPos/Show/HideCaret per thread; EDIT draws
+ *           its caret itself.
+ */
+#include "titania.h"
+#include "user.h"
+#include <string>
+#include <vector>
+#include <wctype.h>
+
+namespace {
+
+#define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
+#define HIWORD_(l) ((WORD)(((ULONG_PTR)(l) >> 16) & 0xFFFF))
+#define MAKELONG_(a, b) ((LONG)(((WORD)(a)) | ((DWORD)((WORD)(b))) << 16))
+
+template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define FN(dll, T, n) using n##_t = T; static n##_t n##_ = nullptr; if (!n##_) n##_ = api<n##_t>(dll, #n)
+
+typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT_;
+typedef struct { UINT CtlType, CtlID, itemID, itemAction, itemState; HWND hwndItem; HDC hDC; RECT rcItem; ULONG_PTR itemData; } DRAWITEMSTRUCT_;
+typedef struct { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth, tmWeight, tmOverhang,
+                 tmDigitizedAspectX, tmDigitizedAspectY; WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+                 BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet; } TEXTMETRICW_;
+
+LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), SendMessageW); return SendMessageW_(h, m, w, l); }
+void invalidate(HWND h) { FN("user32", BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect); InvalidateRect_(h, nullptr, TRUE); }
+LRESULT def(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    tt_window *win = tt_window_get(h);
+    FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
+    FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcA);
+    return win && !win->unicode ? DefWindowProcA_(h, m, w, l) : DefWindowProcW_(h, m, w, l);
+}
+DWORD style_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->style : 0; }
+void set_style(HWND h, DWORD s) { FN("user32", LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), SetWindowLongPtrW); SetWindowLongPtrW_(h, -16 /* GWL_STYLE */, (LONG_PTR)s); }
+bool enabled(HWND h) { tt_window *w = tt_window_get(h); return w && w->enabled; }
+HWND parent_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->parent : nullptr; }
+UINT id_of(HWND h) { tt_window *w = tt_window_get(h); return w ? (UINT)w->id : 0; }
+void notify(HWND h, UINT code) { if (HWND p = parent_of(h)) send(p, 0x0111 /* WM_COMMAND */, (WPARAM)MAKELONG_(id_of(h), code), (LPARAM)h); }
+std::u16string title(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? std::u16string((const char16_t *)w->title) : std::u16string(); }
+void client(HWND h, RECT *r) { FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetClientRect); *r = {}; GetClientRect_(h, r); }
+bool key_down(int vk) { FN("user32", SHORT (WINAPI *)(int), GetKeyState); return GetKeyState_(vk) < 0; }
+void beep() { FN("user32", BOOL (WINAPI *)(UINT), MessageBeep); MessageBeep_(0); }
+template <class T> T *state(HWND h) { tt_window *w = tt_window_get(h); return w && w->extra ? *(T **)w->extra : nullptr; }
+template <class T> T *attach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra) return nullptr; T *s = new T(); *(T **)w->extra = s; return s; }
+template <class T> void detach(HWND h) { tt_window *w = tt_window_get(h); if (w && w->extra) { delete *(T **)w->extra; *(T **)w->extra = nullptr; } }
+
+/* GDI wrappers */
+struct gdi {
+    HDC dc;
+    gdi(HDC d) : dc(d) {}
+    void fill(const RECT &r, HANDLE br) { FN("user32", int (WINAPI *)(HDC, const RECT *, HANDLE), FillRect); FillRect_(dc, &r, br); }
+    void frame(const RECT &r, HANDLE br) { FN("user32", int (WINAPI *)(HDC, const RECT *, HANDLE), FrameRect); FrameRect_(dc, &r, br); }
+    void edge(RECT r, UINT e, UINT f) { FN("user32", BOOL (WINAPI *)(HDC, RECT *, UINT, UINT), DrawEdge); DrawEdge_(dc, &r, e, f); }
+    int text(const std::u16string &s, RECT r, UINT f) { FN("user32", int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT), DrawTextW); return DrawTextW_(dc, (LPCWSTR)s.c_str(), (int)s.size(), &r, f); }
+    void out(int x, int y, const char16_t *s, int n) { FN("gdi32", BOOL (WINAPI *)(HDC, int, int, LPCWSTR, int), TextOutW); if (n > 0) TextOutW_(dc, x, y, (LPCWSTR)s, n); }
+    int width(const char16_t *s, int n) { FN("gdi32", BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *), GetTextExtentPoint32W); SIZE sz = {}; if (n > 0) GetTextExtentPoint32W_(dc, (LPCWSTR)s, n, &sz); return sz.cx; }
+    void focus(const RECT &r) { FN("user32", BOOL (WINAPI *)(HDC, const RECT *), DrawFocusRect); DrawFocusRect_(dc, &r); }
+    void fctl(RECT r, UINT type, UINT st) { FN("user32", BOOL (WINAPI *)(HDC, RECT *, UINT, UINT), DrawFrameControl); DrawFrameControl_(dc, &r, type, st); }
+    DWORD fg(DWORD c) { FN("gdi32", DWORD (WINAPI *)(HDC, DWORD), SetTextColor); return SetTextColor_(dc, c); }
+    DWORD bg(DWORD c) { FN("gdi32", DWORD (WINAPI *)(HDC, DWORD), SetBkColor); return SetBkColor_(dc, c); }
+    int mode(int m) { FN("gdi32", int (WINAPI *)(HDC, int), SetBkMode); return SetBkMode_(dc, m); }
+    HANDLE select(HANDLE o) { FN("gdi32", HANDLE (WINAPI *)(HDC, HANDLE), SelectObject); return o ? SelectObject_(dc, o) : nullptr; }
+    int line_height() { FN("gdi32", BOOL (WINAPI *)(HDC, TEXTMETRICW_ *), GetTextMetricsW); TEXTMETRICW_ tm = {}; GetTextMetricsW_(dc, &tm); return tm.tmHeight > 0 ? tm.tmHeight : 16; }
+};
+DWORD syscolor(int i) { FN("user32", DWORD (WINAPI *)(int), GetSysColor); return GetSysColor_(i); }
+HANDLE sysbrush(int i) { FN("user32", HANDLE (WINAPI *)(int), GetSysColorBrush); return GetSysColorBrush_(i); }
+HANDLE default_font() { FN("gdi32", HANDLE (WINAPI *)(int), GetStockObject); return GetStockObject_(17 /* DEFAULT_GUI_FONT */); }
+/* the background brush the parent asks for (WM_CTLCOLOR*), else a system color */
+HANDLE ctl_brush(HWND h, HDC dc, UINT msg, int color)
+{
+    HWND p = parent_of(h);
+    HANDLE b = p ? (HANDLE)send(p, msg, (WPARAM)dc, (LPARAM)h) : nullptr;
+    return b ? b : sysbrush(color);
+}
+
+struct painter {
+    HWND h; PAINTSTRUCT_ ps; HDC dc;
+    painter(HWND w) : h(w) { FN("user32", HDC (WINAPI *)(HWND, PAINTSTRUCT_ *), BeginPaint); dc = BeginPaint_(h, &ps); }
+    ~painter() { FN("user32", BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *), EndPaint); EndPaint_(h, &ps); }
+};
+
+enum { COLOR_WINDOW = 5, COLOR_WINDOWFRAME = 6, COLOR_WINDOWTEXT = 8, COLOR_HIGHLIGHT = 13, COLOR_HIGHLIGHTTEXT = 14, COLOR_BTNFACE = 15,
+       COLOR_3DSHADOW = 16, COLOR_GRAYTEXT = 17, COLOR_BTNTEXT = 18, COLOR_3DHILIGHT = 20, COLOR_3DDKSHADOW = 21 };
+enum { DT_CENTER = 1, DT_RIGHT = 2, DT_VCENTER = 4, DT_BOTTOM = 8, DT_WORDBREAK = 0x10, DT_SINGLELINE = 0x20, DT_EXPANDTABS = 0x40,
+       DT_NOPREFIX = 0x800, DT_CALCRECT = 0x400, DT_PATH_ELLIPSIS = 0x4000, DT_END_ELLIPSIS = 0x8000, DT_WORD_ELLIPSIS = 0x40000 };
+enum { WM_SETFOCUS_ = 7, WM_KILLFOCUS_ = 8, WM_ENABLE_ = 0xA, WM_SETTEXT_ = 0xC, WM_GETTEXT_ = 0xD, WM_GETTEXTLENGTH_ = 0xE, WM_PAINT_ = 0xF,
+       WM_ERASEBKGND_ = 0x14, WM_NCCREATE_ = 0x81, WM_NCDESTROY_ = 0x82, WM_NCHITTEST_ = 0x84, WM_GETDLGCODE_ = 0x87, WM_KEYDOWN_ = 0x100,
+       WM_KEYUP_ = 0x101, WM_CHAR_ = 0x102, WM_SETFONT_ = 0x30, WM_GETFONT_ = 0x31, WM_MOUSEMOVE_ = 0x200, WM_LBUTTONDOWN_ = 0x201,
+       WM_LBUTTONUP_ = 0x202, WM_LBUTTONDBLCLK_ = 0x203, WM_CAPTURECHANGED_ = 0x215, WM_CUT_ = 0x300, WM_COPY_ = 0x301, WM_PASTE_ = 0x302,
+       WM_CLEAR_ = 0x303, WM_UNDO_ = 0x304, WM_CTLCOLOREDIT_ = 0x133, WM_CTLCOLORBTN_ = 0x135, WM_CTLCOLORSTATIC_ = 0x138, WM_DRAWITEM_ = 0x2B };
+enum { DLGC_WANTARROWS = 1, DLGC_WANTTAB = 2, DLGC_WANTALLKEYS = 4, DLGC_HASSETSEL = 8, DLGC_DEFPUSHBUTTON = 0x10, DLGC_UNDEFPUSHBUTTON = 0x20,
+       DLGC_RADIOBUTTON = 0x40, DLGC_WANTCHARS = 0x80, DLGC_STATIC = 0x100, DLGC_BUTTON = 0x2000 };
+constexpr LRESULT HTTRANSPARENT = -1, HTCLIENT = 1;
+
+void set_capture(HWND h) { FN("user32", HWND (WINAPI *)(HWND), SetCapture); SetCapture_(h); }
+void release_capture() { FN("user32", BOOL (WINAPI *)(void), ReleaseCapture); ReleaseCapture_(); }
+void set_focus(HWND h) { FN("user32", HWND (WINAPI *)(HWND), SetFocus); SetFocus_(h); }
+bool inside(HWND h, LPARAM lp) { RECT c; client(h, &c); int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp); return x >= c.left && x < c.right && y >= c.top && y < c.bottom; }
+
+/* ================================================================== BUTTON */
+
+enum { BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_CHECKBOX, BS_AUTOCHECKBOX, BS_RADIOBUTTON, BS_3STATE, BS_AUTO3STATE, BS_GROUPBOX,
+       BS_USERBUTTON, BS_AUTORADIOBUTTON, BS_PUSHBOX, BS_OWNERDRAW, BS_TYPEMASK = 0xF };
+constexpr DWORD BS_LEFTTEXT = 0x20, BS_LEFT = 0x100, BS_RIGHT = 0x200, BS_CENTER = 0x300, BS_TOP = 0x400, BS_BOTTOM = 0x800, BS_VCENTER = 0xC00,
+    BS_MULTILINE = 0x2000, BS_NOTIFY = 0x4000, BS_FLAT = 0x8000, WS_TABSTOP_ = 0x10000, WS_GROUP_ = 0x20000;
+constexpr UINT BST_CHECKED = 1, BST_INDETERMINATE = 2, BST_PUSHED = 4, BST_FOCUS = 8;
+
+struct button { UINT state = 0; HANDLE font = nullptr, image = nullptr; int image_type = 0; bool mouse = false, key = false; };
+
+int btype(HWND h) { return (int)(style_of(h) & BS_TYPEMASK); }
+bool is_check(int t) { return t == BS_CHECKBOX || t == BS_AUTOCHECKBOX || t == BS_3STATE || t == BS_AUTO3STATE; }
+bool is_radio(int t) { return t == BS_RADIOBUTTON || t == BS_AUTORADIOBUTTON; }
+
+HWND sibling(HWND h, UINT cmd) { FN("user32", HWND (WINAPI *)(HWND, UINT), GetWindow); return GetWindow_(h, cmd); }
+/* uncheck the other auto radio buttons of h's group (WS_GROUP to the next WS_GROUP) */
+void uncheck_group(HWND h)
+{
+    HWND first = h;
+    for (HWND p = h; p; p = sibling(p, 3 /* GW_HWNDPREV */)) { first = p; if (style_of(p) & WS_GROUP_) break; }
+    for (HWND c = first; c; c = sibling(c, 2 /* GW_HWNDNEXT */)) {
+        if (c != first && (style_of(c) & WS_GROUP_)) break;
+        if (c != h && (style_of(c) & BS_TYPEMASK) == BS_AUTORADIOBUTTON) {
+            FN("user32", ATOM (WINAPI *)(HWND, LPWSTR, int), GetClassNameW);
+            WCHAR cls[16]; int n = GetClassNameW_(c, cls, 16);
+            if (n == 6 && (cls[0] | 0x20) == 'b') send(c, 0x00F1 /* BM_SETCHECK */, 0, 0);
+        }
+    }
+}
+void button_click(HWND h)
+{
+    button *b = state<button>(h);
+    if (!b) return;
+    switch (btype(h)) {
+    case BS_AUTOCHECKBOX: send(h, 0x00F1, (b->state & BST_CHECKED) ? 0 : 1, 0); break;
+    case BS_AUTO3STATE: send(h, 0x00F1, (b->state & BST_CHECKED) ? 2 : (b->state & BST_INDETERMINATE) ? 0 : 1, 0); break;
+    case BS_AUTORADIOBUTTON: send(h, 0x00F1, 1, 0); uncheck_group(h); break;
+    }
+    notify(h, 0 /* BN_CLICKED */);
+}
+void button_paint(HWND h, button *b)
+{
+    painter p(h);
+    if (!p.dc) return;
+    gdi g(p.dc);
+    RECT r; client(h, &r);
+    DWORD st = style_of(h);
+    int t = btype(h);
+    bool dis = !enabled(h);
+    HANDLE old = g.select(b->font ? b->font : default_font());
+    std::u16string text = title(h);
+    UINT halign = (st & BS_CENTER) == BS_LEFT ? 0 : (st & BS_CENTER) == BS_RIGHT ? DT_RIGHT : DT_CENTER;
+    UINT valign = (st & BS_VCENTER) == BS_TOP ? 0 : (st & BS_VCENTER) == BS_BOTTOM ? DT_BOTTOM : DT_VCENTER;
+    UINT lines = (st & BS_MULTILINE) ? DT_WORDBREAK : DT_SINGLELINE;
+    g.mode(1 /* TRANSPARENT */);
+    g.fg(syscolor(dis ? COLOR_GRAYTEXT : COLOR_BTNTEXT));
+    if (t == BS_OWNERDRAW) {
+        DRAWITEMSTRUCT_ di = { 4 /* ODT_BUTTON */, id_of(h), 0, 1 /* ODA_DRAWENTIRE */,
+                               (UINT)(((b->state & BST_PUSHED) ? 1 : 0) | ((b->state & BST_FOCUS) ? 0x10 : 0) | (dis ? 4 : 0)), h, p.dc, r, 0 };
+        if (HWND par = parent_of(h)) send(par, WM_DRAWITEM_, id_of(h), (LPARAM)&di);
+    } else if (t == BS_GROUPBOX) {
+        g.fill(r, ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE));
+        int lh = g.line_height();
+        RECT f = r; f.top += lh / 2;
+        g.edge(f, 0x2 | 0x4 /* EDGE_ETCHED */, 0xF /* BF_RECT */);
+        if (!text.empty()) {
+            RECT tr = { r.left + 8, r.top, r.right - 8, r.top + lh };
+            RECT calc = tr; g.text(text, calc, DT_SINGLELINE | DT_CALCRECT);
+            if (halign == DT_RIGHT) tr.left = tr.right - (calc.right - calc.left);
+            else if (halign == DT_CENTER && !(st & BS_LEFT)) tr.left = (r.left + r.right - (calc.right - calc.left)) / 2;
+            tr.right = tr.left + (calc.right - calc.left) + 2;
+            g.fill(tr, ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE));
+            g.text(text, tr, DT_SINGLELINE);
+        }
+    } else if (is_check(t) || is_radio(t)) {
+        g.fill(r, ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE));
+        int box = 13;
+        RECT br = { r.left, (r.top + r.bottom - box) / 2, r.left + box, (r.top + r.bottom - box) / 2 + box };
+        if (st & BS_LEFTTEXT) { br.right = r.right; br.left = r.right - box; }
+        UINT fs = is_radio(t) ? 0x4 /* DFCS_BUTTONRADIO */ : (t == BS_3STATE || t == BS_AUTO3STATE) ? 0x8 /* DFCS_BUTTON3STATE */ : 0;
+        if (b->state & (BST_CHECKED | BST_INDETERMINATE)) fs |= 0x400;       /* DFCS_CHECKED */
+        if (b->state & BST_PUSHED) fs |= 0x200;                             /* DFCS_PUSHED */
+        if (dis) fs |= 0x100;                                               /* DFCS_INACTIVE */
+        if (st & BS_FLAT) fs |= 0x4000;                                     /* DFCS_FLAT */
+        g.fctl(br, 4 /* DFC_BUTTON */, fs);
+        RECT tr = r;
+        if (st & BS_LEFTTEXT) tr.right = br.left - 4; else tr.left = br.right + 4;
+        UINT ha = (st & BS_CENTER) == BS_CENTER ? DT_CENTER : (st & BS_CENTER) == BS_RIGHT ? DT_RIGHT : 0;
+        g.text(text, tr, ha | valign | lines);
+        if (b->state & BST_FOCUS) { RECT fr = tr; g.text(text, fr, ha | lines | DT_CALCRECT); int hgt = fr.bottom - fr.top; fr.top = (tr.top + tr.bottom - hgt) / 2 - 1; fr.bottom = fr.top + hgt + 2; fr.left -= 1; fr.right += 1; g.focus(fr); }
+    } else {                                                                /* push buttons */
+        g.fill(r, ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE));
+        RECT e = r;
+        bool def = t == BS_DEFPUSHBUTTON;
+        if (def) { g.frame(e, sysbrush(COLOR_WINDOWFRAME)); e.left++; e.top++; e.right--; e.bottom--; }
+        if (b->state & BST_PUSHED) { g.frame(e, sysbrush(COLOR_3DSHADOW)); }
+        else g.edge(e, (st & BS_FLAT) ? 0x2 /* BDR_SUNKENOUTER */ : 0x1 | 0x4 /* EDGE_RAISED */, 0xF);
+        RECT tr = r; tr.left += 4; tr.right -= 4;
+        if (b->state & BST_PUSHED) { tr.left++; tr.top++; tr.right++; tr.bottom++; }
+        g.text(text, tr, halign | valign | lines);
+        if (b->state & BST_FOCUS) { RECT fr = { r.left + 3, r.top + 3, r.right - 3, r.bottom - 3 }; g.focus(fr); }
+    }
+    g.select(old);
+}
+LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    button *b = state<button>(h);
+    if (!b && m != WM_NCCREATE_) return def(h, m, wp, lp);
+    int t = btype(h);
+    switch (m) {
+    case WM_NCCREATE_: attach<button>(h); return def(h, m, wp, lp);
+    case WM_NCDESTROY_: detach<button>(h); return def(h, m, wp, lp);
+    case WM_GETDLGCODE_:
+        if (t == BS_PUSHBUTTON || t == BS_PUSHBOX || t == BS_USERBUTTON || t == BS_OWNERDRAW) return DLGC_BUTTON | DLGC_UNDEFPUSHBUTTON;
+        if (t == BS_DEFPUSHBUTTON) return DLGC_BUTTON | DLGC_DEFPUSHBUTTON;
+        if (is_radio(t)) return DLGC_BUTTON | DLGC_RADIOBUTTON;
+        if (t == BS_GROUPBOX) return DLGC_STATIC;
+        return DLGC_BUTTON;
+    case WM_NCHITTEST_: return t == BS_GROUPBOX ? HTTRANSPARENT : HTCLIENT;
+    case WM_ERASEBKGND_: return 1;
+    case WM_PAINT_: button_paint(h, b); return 0;
+    case WM_ENABLE_: invalidate(h); return 0;
+    case WM_SETTEXT_: { LRESULT r = def(h, m, wp, lp); invalidate(h); return r; }
+    case WM_SETFONT_: b->font = (HANDLE)wp; if (lp) invalidate(h); return 0;
+    case WM_GETFONT_: return (LRESULT)b->font;
+    case WM_SETFOCUS_: b->state |= BST_FOCUS; invalidate(h); if (style_of(h) & BS_NOTIFY) notify(h, 6 /* BN_SETFOCUS */); return 0;
+    case WM_KILLFOCUS_:
+        b->state &= ~BST_FOCUS;
+        if (b->key) { b->key = false; b->state &= ~BST_PUSHED; }
+        invalidate(h);
+        if (style_of(h) & BS_NOTIFY) notify(h, 7 /* BN_KILLFOCUS */);
+        return 0;
+    case WM_LBUTTONDBLCLK_:
+        if ((style_of(h) & BS_NOTIFY) || is_radio(t) || t == BS_OWNERDRAW) { notify(h, 5 /* BN_DOUBLECLICKED */); return 0; }
+        [[fallthrough]];
+    case WM_LBUTTONDOWN_:
+        if (t == BS_GROUPBOX) return 0;
+        set_focus(h); set_capture(h);
+        b->mouse = true; b->state |= BST_PUSHED; invalidate(h);
+        return 0;
+    case WM_MOUSEMOVE_:
+        if (b->mouse) { UINT before = b->state; if (inside(h, lp)) b->state |= BST_PUSHED; else b->state &= ~BST_PUSHED; if (before != b->state) invalidate(h); }
+        return 0;
+    case WM_LBUTTONUP_:
+        if (!b->mouse) return 0;
+        b->mouse = false;
+        release_capture();
+        if (b->state & BST_PUSHED) { b->state &= ~BST_PUSHED; invalidate(h); if (inside(h, lp)) button_click(h); }
+        return 0;
+    case WM_CAPTURECHANGED_:
+        if (b->mouse && (HWND)lp != h) { b->mouse = false; b->state &= ~BST_PUSHED; invalidate(h); }
+        return 0;
+    case WM_KEYDOWN_:
+        if (wp == 0x20 /* VK_SPACE */ && !(lp & 0x40000000) && t != BS_GROUPBOX) { b->key = true; b->state |= BST_PUSHED; invalidate(h); }
+        return 0;
+    case WM_KEYUP_:
+        if (wp == 0x20 && b->key) { b->key = false; b->state &= ~BST_PUSHED; invalidate(h); button_click(h); }
+        return 0;
+    case 0x00F0: return is_check(t) || is_radio(t) ? (b->state & 3) : 0;                       /* BM_GETCHECK */
+    case 0x00F1: {                                                                             /* BM_SETCHECK */
+        if (!is_check(t) && !is_radio(t)) return 0;
+        UINT v = (UINT)wp & 3;
+        if (v > ((t == BS_3STATE || t == BS_AUTO3STATE) ? 2u : 1u)) v = BST_CHECKED;
+        if ((b->state & 3) != v) { b->state = (b->state & ~3u) | v; invalidate(h); }
+        if (is_radio(t)) { DWORD s = style_of(h); set_style(h, v ? s | WS_TABSTOP_ : s & ~WS_TABSTOP_); }   /* the checked radio is the tab stop */
+        return 0;
+    }
+    case 0x00F2: return b->state & (3 | BST_PUSHED | BST_FOCUS);                               /* BM_GETSTATE */
+    case 0x00F3: {                                                                             /* BM_SETSTATE */
+        UINT before = b->state;
+        if (wp) b->state |= BST_PUSHED; else b->state &= ~BST_PUSHED;
+        if (before != b->state) invalidate(h);
+        return 0;
+    }
+    case 0x00F4:                                                                               /* BM_SETSTYLE */
+        set_style(h, (style_of(h) & ~(DWORD)BS_TYPEMASK) | ((DWORD)wp & BS_TYPEMASK));
+        if (lp) invalidate(h);
+        return 0;
+    case 0x00F5: if (enabled(h)) button_click(h); return 0;                                    /* BM_CLICK */
+    case 0x00F6: return wp == (WPARAM)b->image_type ? (LRESULT)b->image : 0;                    /* BM_GETIMAGE */
+    case 0x00F7: { HANDLE o = b->image; b->image = (HANDLE)lp; b->image_type = (int)wp; invalidate(h); return (LRESULT)o; }   /* BM_SETIMAGE */
+    case 0x00F8: return 0;                                                                     /* BM_SETDONTCLICK */
+    }
+    return def(h, m, wp, lp);
+}
+
+/* ================================================================== STATIC */
+
+enum { SS_LEFT, SS_CENTER, SS_RIGHT, SS_ICON, SS_BLACKRECT, SS_GRAYRECT, SS_WHITERECT, SS_BLACKFRAME, SS_GRAYFRAME, SS_WHITEFRAME,
+       SS_USERITEM, SS_SIMPLE, SS_LEFTNOWORDWRAP, SS_OWNERDRAW, SS_BITMAP, SS_ENHMETAFILE, SS_ETCHEDHORZ, SS_ETCHEDVERT, SS_ETCHEDFRAME,
+       SS_TYPEMASK = 0x1F };
+constexpr DWORD SS_NOPREFIX = 0x80, SS_NOTIFY = 0x100, SS_CENTERIMAGE = 0x200, SS_SUNKEN = 0x1000, SS_ELLIPSISMASK = 0xC000;
+
+struct stat_ { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr; };
+
+void static_load_image(HWND h, stat_ *s, HINSTANCE inst, const WCHAR *name)
+{
+    int t = (int)(style_of(h) & SS_TYPEMASK);
+    if (!name || (t != SS_ICON && t != SS_BITMAP)) return;
+    const WCHAR *res = name[0] == 0xFFFF ? (const WCHAR *)(ULONG_PTR)name[1] : name;     /* dialog templates give {0xFFFF, id} */
+    if (!res || (!((ULONG_PTR)res >> 16) && !(ULONG_PTR)res) || (((ULONG_PTR)res >> 16) && !res[0])) return;
+    FN("user32", HANDLE (WINAPI *)(HINSTANCE, LPCWSTR, UINT, int, int, UINT), LoadImageW);
+    if (t == SS_ICON) s->icon = LoadImageW_(inst, res, 1 /* IMAGE_ICON */, 0, 0, 0x40 /* LR_DEFAULTSIZE */ | 0x8000 /* LR_SHARED */);
+    else s->bitmap = LoadImageW_(inst, res, 0 /* IMAGE_BITMAP */, 0, 0, 0);
+}
+void static_paint(HWND h, stat_ *s)
+{
+    painter p(h);
+    if (!p.dc) return;
+    gdi g(p.dc);
+    RECT r; client(h, &r);
+    DWORD st = style_of(h);
+    int t = (int)(st & SS_TYPEMASK);
+    bool dis = !enabled(h);
+    HANDLE bg = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
+    switch (t) {
+    case SS_BLACKRECT: g.fill(r, sysbrush(COLOR_3DDKSHADOW)); break;
+    case SS_GRAYRECT: g.fill(r, sysbrush(COLOR_3DSHADOW)); break;
+    case SS_WHITERECT: g.fill(r, sysbrush(COLOR_3DHILIGHT)); break;
+    case SS_BLACKFRAME: g.frame(r, sysbrush(COLOR_3DDKSHADOW)); break;
+    case SS_GRAYFRAME: g.frame(r, sysbrush(COLOR_3DSHADOW)); break;
+    case SS_WHITEFRAME: g.frame(r, sysbrush(COLOR_3DHILIGHT)); break;
+    case SS_ETCHEDHORZ: g.edge(r, 0x2 | 0x4, 0x2 /* BF_TOP */); break;
+    case SS_ETCHEDVERT: g.edge(r, 0x2 | 0x4, 0x1 /* BF_LEFT */); break;
+    case SS_ETCHEDFRAME: g.edge(r, 0x2 | 0x4, 0xF); break;
+    case SS_OWNERDRAW: {
+        DRAWITEMSTRUCT_ di = { 5 /* ODT_STATIC */, id_of(h), 0, 1, (UINT)(dis ? 4 : 0), h, p.dc, r, 0 };
+        if (HWND par = parent_of(h)) send(par, WM_DRAWITEM_, id_of(h), (LPARAM)&di);
+        break;
+    }
+    case SS_ICON:
+        g.fill(r, bg);
+        if (s->icon) {
+            FN("user32", BOOL (WINAPI *)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT), DrawIconEx);
+            int sz = 32, x = r.left, y = r.top;
+            if (st & SS_CENTERIMAGE) { x = (r.left + r.right - sz) / 2; y = (r.top + r.bottom - sz) / 2; }
+            DrawIconEx_(p.dc, x, y, s->icon, 0, 0, 0, nullptr, 3 /* DI_NORMAL */);
+        }
+        break;
+    case SS_BITMAP:
+        g.fill(r, bg);
+        if (s->bitmap) {
+            FN("gdi32", HDC (WINAPI *)(HDC), CreateCompatibleDC);
+            FN("gdi32", BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD), BitBlt);
+            FN("gdi32", BOOL (WINAPI *)(HDC), DeleteDC);
+            FN("gdi32", int (WINAPI *)(HANDLE, int, void *), GetObjectW);
+            struct { LONG type, w, h, stride; WORD planes, bpp; void *bits; } bm = {};
+            if (GetObjectW_(s->bitmap, sizeof bm, &bm)) {
+                HDC mem = CreateCompatibleDC_(p.dc);
+                gdi m(mem);
+                HANDLE o = m.select(s->bitmap);
+                int x = r.left, y = r.top;
+                if (st & SS_CENTERIMAGE) { x = (r.left + r.right - bm.w) / 2; y = (r.top + r.bottom - bm.h) / 2; }
+                BitBlt_(p.dc, x, y, bm.w, bm.h, mem, 0, 0, 0x00CC0020 /* SRCCOPY */);
+                m.select(o);
+                DeleteDC_(mem);
+            }
+        }
+        break;
+    case SS_ENHMETAFILE: case SS_USERITEM: g.fill(r, bg); break;
+    default: {                                                               /* text */
+        g.fill(r, bg);
+        HANDLE old = g.select(s->font ? s->font : default_font());
+        g.mode(1);
+        g.fg(syscolor(dis ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT));
+        UINT f = t == SS_CENTER ? DT_CENTER | DT_WORDBREAK : t == SS_RIGHT ? DT_RIGHT | DT_WORDBREAK : t == SS_SIMPLE ? DT_SINGLELINE
+               : t == SS_LEFTNOWORDWRAP ? DT_EXPANDTABS : DT_WORDBREAK | DT_EXPANDTABS;
+        if (st & SS_NOPREFIX) f |= DT_NOPREFIX;
+        if ((st & SS_CENTERIMAGE) && t != SS_SIMPLE) f = (f & ~(UINT)DT_WORDBREAK) | DT_SINGLELINE | DT_VCENTER;
+        switch (st & SS_ELLIPSISMASK) {
+        case 0x4000: f = (f & ~(UINT)DT_WORDBREAK) | DT_END_ELLIPSIS | DT_SINGLELINE; break;
+        case 0x8000: f = (f & ~(UINT)DT_WORDBREAK) | DT_PATH_ELLIPSIS | DT_SINGLELINE; break;
+        case 0xC000: f = (f & ~(UINT)DT_WORDBREAK) | DT_WORD_ELLIPSIS | DT_SINGLELINE; break;
+        }
+        g.text(title(h), r, f);
+        g.select(old);
+    }
+    }
+    if (st & SS_SUNKEN) g.edge(r, 0x2 /* BDR_SUNKENOUTER */, 0xF);
+}
+LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    stat_ *s = state<stat_>(h);
+    if (!s && m != WM_NCCREATE_) return def(h, m, wp, lp);
+    int t = (int)(style_of(h) & SS_TYPEMASK);
+    switch (m) {
+    case WM_NCCREATE_: {
+        s = attach<stat_>(h);
+        struct cs_ { void *param; HINSTANCE inst; void *menu; HWND parent; int cy, cx, y, x; LONG style; const WCHAR *name; const WCHAR *cls; DWORD ex; };
+        const cs_ *cs = (const cs_ *)lp;
+        tt_window *w = tt_window_get(h);
+        if (s && cs && w && w->unicode) static_load_image(h, s, cs->inst, cs->name);
+        return def(h, m, wp, lp);
+    }
+    case WM_NCDESTROY_: detach<stat_>(h); return def(h, m, wp, lp);
+    case WM_GETDLGCODE_: return DLGC_STATIC;
+    case WM_NCHITTEST_: return (style_of(h) & SS_NOTIFY) ? HTCLIENT : HTTRANSPARENT;
+    case WM_ERASEBKGND_: return 1;
+    case WM_PAINT_: static_paint(h, s); return 0;
+    case WM_ENABLE_:
+        invalidate(h);
+        if (style_of(h) & SS_NOTIFY) notify(h, wp ? 2 /* STN_ENABLE */ : 3 /* STN_DISABLE */);
+        return 0;
+    case WM_SETTEXT_: { LRESULT r = def(h, m, wp, lp); invalidate(h); return r; }
+    case WM_SETFONT_: s->font = (HANDLE)wp; if (lp) invalidate(h); return 0;
+    case WM_GETFONT_: return (LRESULT)s->font;
+    case WM_LBUTTONDOWN_: if (style_of(h) & SS_NOTIFY) notify(h, 0 /* STN_CLICKED */); return 0;
+    case WM_LBUTTONDBLCLK_: if (style_of(h) & SS_NOTIFY) notify(h, 1 /* STN_DBLCLK */); return 0;
+    case 0x0170: { if (t != SS_ICON) return 0; HANDLE o = s->icon; s->icon = (HANDLE)wp; invalidate(h); return (LRESULT)o; }   /* STM_SETICON */
+    case 0x0171: return t == SS_ICON ? (LRESULT)s->icon : 0;                                                                  /* STM_GETICON */
+    case 0x0172: {                                                                                                            /* STM_SETIMAGE */
+        HANDLE o;
+        if (wp == 0 /* IMAGE_BITMAP */ && t == SS_BITMAP) { o = s->bitmap; s->bitmap = (HANDLE)lp; }
+        else if ((wp == 1 || wp == 2) && t == SS_ICON) { o = s->icon; s->icon = (HANDLE)lp; }
+        else return 0;
+        invalidate(h);
+        return (LRESULT)o;
+    }
+    case 0x0173:                                                                                                              /* STM_GETIMAGE */
+        if (wp == 0 && t == SS_BITMAP) return (LRESULT)s->bitmap;
+        if ((wp == 1 || wp == 2) && t == SS_ICON) return (LRESULT)s->icon;
+        return 0;
+    }
+    return def(h, m, wp, lp);
+}
+
+/* ================================================================== EDIT */
+
+constexpr DWORD ES_CENTER = 1, ES_RIGHT = 2, ES_MULTILINE = 4, ES_UPPERCASE = 8, ES_LOWERCASE = 0x10, ES_PASSWORD = 0x20,
+    ES_NOHIDESEL = 0x100, ES_READONLY = 0x800, ES_WANTRETURN = 0x1000, ES_NUMBER = 0x2000;
+enum { EN_SETFOCUS = 0x100, EN_KILLFOCUS = 0x200, EN_CHANGE = 0x300, EN_UPDATE = 0x400, EN_MAXTEXT = 0x501 };
+
+struct edit {
+    std::u16string text, undo_text;
+    int anchor = 0, caret = 0, undo_anchor = 0, undo_caret = 0;
+    UINT limit = 30000;                 /* Windows' initial limit */
+    bool modified = false, can_undo = false, focused = false, mouse = false;
+    WCHAR password = 0;
+    HANDLE font = nullptr;
+    int lmargin = 1, rmargin = 1, scroll_x = 0, top_line = 0;
+};
+
+bool multiline(HWND h) { return style_of(h) & ES_MULTILINE; }
+int sel_lo(const edit *e) { return e->anchor < e->caret ? e->anchor : e->caret; }
+int sel_hi(const edit *e) { return e->anchor < e->caret ? e->caret : e->anchor; }
+void sync_title(HWND h, edit *e)
+{
+    FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
+    DefWindowProcW_(h, WM_SETTEXT_, 0, (LPARAM)e->text.c_str());
+}
+/* line starts of a multi-line text ("\r\n" separates lines) */
+std::vector<int> line_starts(const std::u16string &t)
+{
+    std::vector<int> v{ 0 };
+    for (size_t i = 0; i + 1 < t.size() + 1; i++)
+        if (t[i] == u'\r' && i + 1 < t.size() && t[i + 1] == u'\n') { v.push_back((int)i + 2); i++; }
+        else if (t[i] == u'\n') v.push_back((int)i + 1);
+    return v;
+}
+int line_of(const std::vector<int> &ls, int pos) { int l = 0; while (l + 1 < (int)ls.size() && ls[l + 1] <= pos) l++; return l; }
+int line_end(const std::u16string &t, const std::vector<int> &ls, int l)
+{
+    int e = l + 1 < (int)ls.size() ? ls[l + 1] : (int)t.size();
+    while (e > ls[l] && (t[e - 1] == u'\n' || t[e - 1] == u'\r')) e--;
+    return e;
+}
+std::u16string shown(const edit *e, HWND h, int from, int to)
+{
+    std::u16string s = e->text.substr(from, to - from);
+    if ((style_of(h) & ES_PASSWORD) && !multiline(h)) s.assign(s.size(), e->password ? (char16_t)e->password : u'*');
+    return s;
+}
+struct measure {
+    HDC dc; gdi g; HANDLE old;
+    measure(HWND h, edit *e) : dc(nullptr), g(nullptr), old(nullptr)
+    {
+        FN("user32", HDC (WINAPI *)(HWND), GetDC);
+        dc = GetDC_(h); g.dc = dc; old = g.select(e->font ? e->font : default_font()); hwnd = h;
+    }
+    ~measure() { FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC); g.select(old); ReleaseDC_(hwnd, dc); }
+    HWND hwnd;
+};
+int x_of(gdi &g, const edit *e, HWND h, int line_start, int pos) { std::u16string s = shown(e, h, line_start, pos); return g.width(s.c_str(), (int)s.size()); }
+int char_at(gdi &g, const edit *e, HWND h, int ls, int le, int x)
+{
+    std::u16string s = shown(e, h, ls, le);
+    int prev = 0;
+    for (int i = 1; i <= (int)s.size(); i++) {
+        int w = g.width(s.c_str(), i);
+        if (x < (prev + w) / 2) return ls + i - 1;
+        prev = w;
+    }
+    return le;
+}
+int text_origin(HWND h, edit *e, gdi &g)
+{
+    RECT c; client(h, &c);
+    int x = c.left + e->lmargin;
+    if (multiline(h)) return x;
+    DWORD st = style_of(h);
+    int w = x_of(g, e, h, 0, (int)e->text.size()), avail = c.right - e->rmargin - x;
+    if (st & ES_RIGHT) return w < avail ? c.right - e->rmargin - w : x - e->scroll_x;
+    if (st & ES_CENTER) return w < avail ? x + (avail - w) / 2 : x - e->scroll_x;
+    return x - e->scroll_x;
+}
+/* keep the caret inside the visible part of a single-line control */
+void scroll_to_caret(HWND h, edit *e)
+{
+    if (multiline(h)) return;
+    measure m(h, e);
+    RECT c; client(h, &c);
+    int avail = c.right - c.left - e->lmargin - e->rmargin, cx = x_of(m.g, e, h, 0, e->caret);
+    if (avail <= 0) return;
+    if (cx - e->scroll_x > avail) e->scroll_x = cx - avail;
+    if (cx < e->scroll_x) e->scroll_x = cx;
+    if (e->scroll_x < 0) e->scroll_x = 0;
+}
+void caret_update(HWND h, edit *e)
+{
+    if (!e->focused) return;
+    measure m(h, e);
+    int lh = m.g.line_height(), x, y = 0;
+    if (multiline(h)) {
+        auto ls = line_starts(e->text);
+        int l = line_of(ls, e->caret);
+        x = 1 + e->lmargin + x_of(m.g, e, h, ls[l], e->caret);
+        y = (l - e->top_line) * lh;
+    } else x = text_origin(h, e, m.g) + x_of(m.g, e, h, 0, e->caret);
+    FN("user32", BOOL (WINAPI *)(int, int), SetCaretPos);
+    SetCaretPos_(x, y);
+}
+void changed(HWND h, edit *e, bool notify_change)
+{
+    e->modified = true;
+    sync_title(h, e);
+    scroll_to_caret(h, e);
+    caret_update(h, e);
+    invalidate(h);
+    if (notify_change) { notify(h, EN_UPDATE); notify(h, EN_CHANGE); }
+}
+/* replace the selection; false (EN_MAXTEXT) if the limit left no room */
+bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify_change)
+{
+    DWORD st = style_of(h);
+    if (!multiline(h)) { size_t cut = ins.find_first_of(u"\r\n"); if (cut != std::u16string::npos) ins.resize(cut); }
+    if (st & ES_UPPERCASE) for (auto &c : ins) c = (char16_t)towupper(c);
+    if (st & ES_LOWERCASE) for (auto &c : ins) c = (char16_t)towlower(c);
+    int lo = sel_lo(e), hi = sel_hi(e);
+    size_t keep = e->text.size() - (size_t)(hi - lo);
+    bool truncated = false;
+    if (keep + ins.size() > e->limit) { ins.resize(keep >= e->limit ? 0 : e->limit - keep); truncated = true; }
+    if (truncated && ins.empty() && hi == lo) { notify(h, EN_MAXTEXT); return false; }
+    if (undoable) { e->undo_text = e->text; e->undo_anchor = e->anchor; e->undo_caret = e->caret; e->can_undo = true; }
+    e->text.replace(lo, hi - lo, ins);
+    e->anchor = e->caret = lo + (int)ins.size();
+    changed(h, e, notify_change);
+    if (truncated) notify(h, EN_MAXTEXT);
+    return true;
+}
+std::u16string from_lparam(HWND h, LPARAM lp)
+{
+    if (!lp) return {};
+    tt_window *w = tt_window_get(h);
+    if (w && w->unicode) return std::u16string((const char16_t *)lp);
+    WCHAR *u = tt_u2w((const char *)lp, -1);
+    std::u16string s((const char16_t *)u);
+    free(u);
+    return s;
+}
+bool is_word(char16_t c) { return c == u'_' || iswalnum(c); }
+int word_left(const std::u16string &t, int p) { while (p > 0 && !is_word(t[p - 1])) p--; while (p > 0 && is_word(t[p - 1])) p--; return p; }
+int word_right(const std::u16string &t, int p) { int n = (int)t.size(); while (p < n && is_word(t[p])) p++; while (p < n && !is_word(t[p])) p++; return p; }
+
+void clipboard_set(HWND h, const std::u16string &s)
+{
+    FN("user32", BOOL (WINAPI *)(HWND), OpenClipboard);
+    FN("user32", BOOL (WINAPI *)(void), EmptyClipboard);
+    FN("user32", HANDLE (WINAPI *)(UINT, HANDLE), SetClipboardData);
+    FN("user32", BOOL (WINAPI *)(void), CloseClipboard);
+    FN("kernel32", HANDLE (WINAPI *)(UINT, SIZE_T), GlobalAlloc);
+    FN("kernel32", void *(WINAPI *)(HANDLE), GlobalLock);
+    FN("kernel32", BOOL (WINAPI *)(HANDLE), GlobalUnlock);
+    if (!OpenClipboard_(h)) return;
+    EmptyClipboard_();
+    HANDLE g = GlobalAlloc_(2 /* GMEM_MOVEABLE */, (s.size() + 1) * 2);
+    if (g) { memcpy(GlobalLock_(g), s.c_str(), (s.size() + 1) * 2); GlobalUnlock_(g); SetClipboardData_(13 /* CF_UNICODETEXT */, g); }
+    CloseClipboard_();
+}
+std::u16string clipboard_get(HWND h)
+{
+    FN("user32", BOOL (WINAPI *)(HWND), OpenClipboard);
+    FN("user32", HANDLE (WINAPI *)(UINT), GetClipboardData);
+    FN("user32", BOOL (WINAPI *)(void), CloseClipboard);
+    FN("kernel32", void *(WINAPI *)(HANDLE), GlobalLock);
+    FN("kernel32", BOOL (WINAPI *)(HANDLE), GlobalUnlock);
+    std::u16string s;
+    if (!OpenClipboard_(h)) return s;
+    if (HANDLE g = GetClipboardData_(13)) { if (const char16_t *p = (const char16_t *)GlobalLock_(g)) { s = p; GlobalUnlock_(g); } }
+    CloseClipboard_();
+    return s;
+}
+
+void edit_paint(HWND h, edit *e)
+{
+    painter p(h);
+    if (!p.dc) return;
+    gdi g(p.dc);
+    RECT c; client(h, &c);
+    DWORD st = style_of(h);
+    bool dis = !enabled(h), ro = st & ES_READONLY;
+    HANDLE bg = ctl_brush(h, p.dc, dis || ro ? WM_CTLCOLORSTATIC_ : WM_CTLCOLOREDIT_, dis || ro ? COLOR_BTNFACE : COLOR_WINDOW);
+    g.fill(c, bg);
+    HANDLE old = g.select(e->font ? e->font : default_font());
+    int lh = g.line_height();
+    bool show_sel = sel_lo(e) != sel_hi(e) && (e->focused || (st & ES_NOHIDESEL));
+    auto run = [&](int x, int y, int from, int to, bool sel) {
+        if (from >= to) return x;
+        std::u16string s = shown(e, h, from, to);
+        int w = g.width(s.c_str(), (int)s.size());
+        if (sel) { RECT r = { x, y, x + w, y + lh }; g.fill(r, sysbrush(COLOR_HIGHLIGHT)); g.fg(syscolor(COLOR_HIGHLIGHTTEXT)); }
+        else g.fg(syscolor(dis ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT));
+        g.mode(1);
+        g.out(x, y, s.c_str(), (int)s.size());
+        return x + w;
+    };
+    auto draw_line = [&](int x, int y, int ls, int le) {
+        int lo = show_sel ? sel_lo(e) : le, hi = show_sel ? sel_hi(e) : le;
+        int a = lo < ls ? ls : lo > le ? le : lo, b = hi < ls ? ls : hi > le ? le : hi;
+        x = run(x, y, ls, a, false);
+        x = run(x, y, a, b, true);
+        run(x, y, b, le, false);
+    };
+    if (multiline(h)) {
+        auto ls = line_starts(e->text);
+        for (int l = e->top_line, y = 0; l < (int)ls.size() && y < c.bottom; l++, y += lh)
+            draw_line(c.left + 1 + e->lmargin, y, ls[l], line_end(e->text, ls, l));
+    } else draw_line(text_origin(h, e, g), (c.bottom - c.top - lh) / 2 > 0 ? (c.bottom - c.top - lh) / 2 : 0, 0, (int)e->text.size());
+    if (e->focused && sel_lo(e) == sel_hi(e)) {                      /* the caret, drawn by the control */
+        FN("user32", BOOL (WINAPI *)(POINT *), GetCaretPos);
+        POINT cp = {};
+        GetCaretPos_(&cp);
+        int y0 = multiline(h) ? cp.y : ((c.bottom - c.top - lh) / 2 > 0 ? (c.bottom - c.top - lh) / 2 : 0);
+        RECT cr = { cp.x, y0, cp.x + 1, y0 + lh };
+        g.fill(cr, sysbrush(COLOR_WINDOWTEXT));
+    }
+    g.select(old);
+}
+void set_sel(HWND h, edit *e, int a, int c)
+{
+    int n = (int)e->text.size();
+    e->anchor = a < 0 ? 0 : a > n ? n : a;
+    e->caret = c < 0 ? 0 : c > n ? n : c;
+    scroll_to_caret(h, e);
+    caret_update(h, e);
+    invalidate(h);
+}
+void edit_key(HWND h, edit *e, WPARAM vk)
+{
+    bool shift = key_down(0x10), ctrl = key_down(0x11), ml = multiline(h);
+    int n = (int)e->text.size(), c = e->caret;
+    auto ls = line_starts(e->text);
+    switch (vk) {
+    case 0x25: c = ctrl ? word_left(e->text, c) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_lo(e) : c > 0 ? c - 1 : 0;   /* VK_LEFT */
+        if (c > 0 && c < n && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c--;
+        break;
+    case 0x27: c = ctrl ? word_right(e->text, c) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_hi(e) : c < n ? c + 1 : n;  /* VK_RIGHT */
+        if (c > 0 && c < n && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c++;
+        break;
+    case 0x24: c = ctrl || !ml ? 0 : ls[line_of(ls, c)]; break;                                                        /* VK_HOME */
+    case 0x23: c = ctrl || !ml ? n : line_end(e->text, ls, line_of(ls, c)); break;                                     /* VK_END */
+    case 0x26: case 0x28: {                                                                                             /* VK_UP/DOWN */
+        if (!ml) { c = vk == 0x26 ? (c > 0 ? c - 1 : 0) : (c < n ? c + 1 : n); break; }
+        int l = line_of(ls, c), nl = vk == 0x26 ? l - 1 : l + 1;
+        if (nl < 0 || nl >= (int)ls.size()) break;
+        measure m(h, e);
+        int x = x_of(m.g, e, h, ls[l], c);
+        c = char_at(m.g, e, h, ls[nl], line_end(e->text, ls, nl), x);
+        break;
+    }
+    case 0x2E:                                                                                                          /* VK_DELETE */
+        if (style_of(h) & ES_READONLY) { beep(); return; }
+        if (shift) { send(h, WM_CUT_, 0, 0); return; }
+        if (sel_lo(e) == sel_hi(e)) { if (c >= n) return; e->anchor = c + ((c + 1 < n && e->text[c] == u'\r' && e->text[c + 1] == u'\n') ? 2 : 1); }
+        replace_sel(h, e, u"", true, true);
+        return;
+    case 0x2D:                                                                                                          /* VK_INSERT */
+        if (ctrl) send(h, WM_COPY_, 0, 0); else if (shift) send(h, WM_PASTE_, 0, 0);
+        return;
+    default: return;
+    }
+    set_sel(h, e, shift ? e->anchor : c, c);
+}
+void edit_char(HWND h, edit *e, WPARAM ch)
+{
+    DWORD st = style_of(h);
+    bool ml = multiline(h);
+    switch (ch) {
+    case 1: set_sel(h, e, 0, (int)e->text.size()); return;                     /* Ctrl+A */
+    case 3: send(h, WM_COPY_, 0, 0); return;                                   /* Ctrl+C */
+    case 0x16: send(h, WM_PASTE_, 0, 0); return;                               /* Ctrl+V */
+    case 0x18: send(h, WM_CUT_, 0, 0); return;                                 /* Ctrl+X */
+    case 0x1A: send(h, WM_UNDO_, 0, 0); return;                                /* Ctrl+Z */
+    }
+    if (st & ES_READONLY) { beep(); return; }
+    if (ch == 8) {                                                             /* Backspace */
+        if (sel_lo(e) == sel_hi(e)) {
+            int c = e->caret;
+            if (!c) return;
+            e->anchor = c - ((c >= 2 && e->text[c - 2] == u'\r' && e->text[c - 1] == u'\n') ? 2 : 1);
+        }
+        replace_sel(h, e, u"", true, true);
+        return;
+    }
+    if (ch == '\r' || ch == '\n') { if (ml) replace_sel(h, e, u"\r\n", true, true); return; }
+    if (ch == '\t') { if (ml) replace_sel(h, e, u"\t", true, true); return; }
+    if (ch < 0x20) return;
+    if ((st & ES_NUMBER) && !(ch >= '0' && ch <= '9')) { beep(); return; }
+    replace_sel(h, e, std::u16string(1, (char16_t)ch), true, true);
+}
+LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    edit *e = state<edit>(h);
+    if (!e && m != WM_NCCREATE_) return def(h, m, wp, lp);
+    switch (m) {
+    case WM_NCCREATE_: {
+        LRESULT r = def(h, m, wp, lp);
+        if ((e = attach<edit>(h))) {
+            e->text = title(h);
+            if (style_of(h) & ES_PASSWORD) e->password = '*';
+        }
+        return r;
+    }
+    case WM_NCDESTROY_: detach<edit>(h); return def(h, m, wp, lp);
+    case WM_GETDLGCODE_: {
+        LRESULT code = DLGC_WANTCHARS | DLGC_HASSETSEL | DLGC_WANTARROWS;
+        if (multiline(h)) {
+            code |= DLGC_WANTALLKEYS;
+            const MSG *msg = (const MSG *)lp;
+            if (msg && msg->message == WM_KEYDOWN_ &&
+                (msg->wParam == 0x1B || msg->wParam == 0x09 || (msg->wParam == 0x0D && !(style_of(h) & ES_WANTRETURN))))
+                code &= ~(LRESULT)DLGC_WANTALLKEYS;                        /* Escape, Tab and plain Return belong to the dialog */
+        }
+        return code;
+    }
+    case WM_ERASEBKGND_: return 1;
+    case WM_PAINT_: edit_paint(h, e); return 0;
+    case WM_ENABLE_: invalidate(h); return 0;
+    case WM_SETFONT_: e->font = (HANDLE)wp; scroll_to_caret(h, e); caret_update(h, e); if (lp) invalidate(h); return 0;
+    case WM_GETFONT_: return (LRESULT)e->font;
+    case WM_SETTEXT_: {
+        e->text = from_lparam(h, lp);
+        e->anchor = e->caret = 0;
+        e->scroll_x = 0; e->top_line = 0;
+        e->can_undo = false;
+        def(h, m, wp, lp);
+        e->modified = false;
+        caret_update(h, e);
+        invalidate(h);
+        if (!multiline(h)) { notify(h, EN_UPDATE); notify(h, EN_CHANGE); }
+        return TRUE;
+    }
+    case WM_SETFOCUS_: {
+        e->focused = true;
+        FN("user32", BOOL (WINAPI *)(HWND, HANDLE, int, int), CreateCaret);
+        FN("user32", BOOL (WINAPI *)(HWND), ShowCaret);
+        measure mm(h, e);
+        CreateCaret_(h, nullptr, 1, mm.g.line_height());
+        ShowCaret_(h);
+        caret_update(h, e);
+        invalidate(h);
+        notify(h, EN_SETFOCUS);
+        return 0;
+    }
+    case WM_KILLFOCUS_: {
+        e->focused = false;
+        FN("user32", BOOL (WINAPI *)(void), DestroyCaret);
+        DestroyCaret_();
+        invalidate(h);
+        notify(h, EN_KILLFOCUS);
+        return 0;
+    }
+    case WM_KEYDOWN_: edit_key(h, e, wp); return 0;
+    case WM_CHAR_: edit_char(h, e, wp); return 0;
+    case WM_LBUTTONDOWN_: case WM_LBUTTONDBLCLK_: case WM_MOUSEMOVE_: {
+        if (m == WM_MOUSEMOVE_ && !e->mouse) return def(h, m, wp, lp);
+        if (m != WM_MOUSEMOVE_) { set_focus(h); set_capture(h); e->mouse = true; }
+        measure mm(h, e);
+        int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp), pos;
+        if (multiline(h)) {
+            auto ls = line_starts(e->text);
+            int l = e->top_line + (y < 0 ? 0 : y / mm.g.line_height());
+            if (l >= (int)ls.size()) l = (int)ls.size() - 1;
+            pos = char_at(mm.g, e, h, ls[l], line_end(e->text, ls, l), x - 1 - e->lmargin);
+        } else pos = char_at(mm.g, e, h, 0, (int)e->text.size(), x - text_origin(h, e, mm.g));
+        if (m == WM_LBUTTONDBLCLK_) set_sel(h, e, word_left(e->text, pos < (int)e->text.size() && is_word(e->text[pos]) ? pos + 1 : pos), word_right(e->text, pos));
+        else set_sel(h, e, (m == WM_MOUSEMOVE_ || (wp & 4 /* MK_SHIFT */)) ? e->anchor : pos, pos);
+        return 0;
+    }
+    case WM_LBUTTONUP_: if (e->mouse) { e->mouse = false; release_capture(); } return 0;
+    case WM_CAPTURECHANGED_: if ((HWND)lp != h) e->mouse = false; return 0;
+    case WM_CUT_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) { send(h, WM_COPY_, 0, 0); replace_sel(h, e, u"", true, true); } return 0;
+    case WM_COPY_:
+        if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_PASSWORD)) clipboard_set(h, e->text.substr(sel_lo(e), sel_hi(e) - sel_lo(e)));
+        return 0;
+    case WM_PASTE_: if (!(style_of(h) & ES_READONLY)) { std::u16string s = clipboard_get(h); if (!s.empty()) replace_sel(h, e, s, true, true); } return 0;
+    case WM_CLEAR_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) replace_sel(h, e, u"", true, true); return 0;
+    case WM_UNDO_: case 0x00C7:                                                              /* EM_UNDO */
+        if (!e->can_undo) return FALSE;
+        std::swap(e->text, e->undo_text); std::swap(e->anchor, e->undo_anchor); std::swap(e->caret, e->undo_caret);
+        changed(h, e, true);
+        return TRUE;
+    case 0x00B0: {                                                                           /* EM_GETSEL */
+        DWORD lo = (DWORD)sel_lo(e), hi = (DWORD)sel_hi(e);
+        if (wp) *(DWORD *)wp = lo;
+        if (lp) *(DWORD *)lp = hi;
+        return lo > 0xFFFF || hi > 0xFFFF ? -1 : MAKELONG_(lo, hi);
+    }
+    case 0x00B1: {                                                                           /* EM_SETSEL */
+        int a = (int)wp, c = (int)lp, n = (int)e->text.size();
+        if (a == -1) { set_sel(h, e, e->caret, e->caret); return 0; }
+        if (c < 0) c = n;
+        if (a < 0) a = 0;
+        set_sel(h, e, a, c);
+        return 0;
+    }
+    case 0x00B7: return TRUE;                                                                /* EM_SCROLLCARET */
+    case 0x00B8: return e->modified;                                                         /* EM_GETMODIFY */
+    case 0x00B9: e->modified = wp != 0; return 0;                                            /* EM_SETMODIFY */
+    case 0x00BA: return multiline(h) ? (LRESULT)line_starts(e->text).size() : 1;             /* EM_GETLINECOUNT */
+    case 0x00BB: {                                                                           /* EM_LINEINDEX */
+        if (!multiline(h)) return (int)wp <= 0 ? 0 : -1;
+        auto ls = line_starts(e->text);
+        int l = (int)wp == -1 ? line_of(ls, e->caret) : (int)wp;
+        return l >= 0 && l < (int)ls.size() ? ls[l] : -1;
+    }
+    case 0x00C1: {                                                                           /* EM_LINELENGTH */
+        if (!multiline(h)) return (LRESULT)e->text.size();
+        auto ls = line_starts(e->text);
+        if ((int)wp == -1) {                                                                 /* unselected chars on the selected lines */
+            int la = line_of(ls, sel_lo(e)), lb = line_of(ls, sel_hi(e));
+            return (sel_lo(e) - ls[la]) + (line_end(e->text, ls, lb) - sel_hi(e));
+        }
+        if ((int)wp > (int)e->text.size()) return 0;
+        int l = line_of(ls, (int)wp);
+        return line_end(e->text, ls, l) - ls[l];
+    }
+    case 0x00C2: replace_sel(h, e, from_lparam(h, lp), wp != 0, true); return 0;              /* EM_REPLACESEL */
+    case 0x00C4: {                                                                           /* EM_GETLINE */
+        if (!lp) return 0;
+        int ls0 = 0, le = (int)e->text.size();
+        if (multiline(h)) {
+            auto ls = line_starts(e->text);
+            if ((int)wp < 0 || (int)wp >= (int)ls.size()) return 0;
+            ls0 = ls[wp]; le = line_end(e->text, ls, (int)wp);
+        }
+        WORD cap = *(WORD *)lp;
+        int n = le - ls0 < cap ? le - ls0 : cap;
+        tt_window *w = tt_window_get(h);
+        if (w && w->unicode) { memcpy((void *)lp, e->text.c_str() + ls0, (size_t)n * 2); return n; }
+        std::u16string s = e->text.substr(ls0, le - ls0);
+        char *a = tt_w2u((const WCHAR *)s.c_str(), -1);
+        int an = (int)strlen(a) < cap ? (int)strlen(a) : cap;
+        memcpy((void *)lp, a, (size_t)an);
+        free(a);
+        return an;
+    }
+    case 0x00C5: e->limit = wp ? (UINT)wp : multiline(h) ? 0xFFFFFFFFu : 0x7FFFFFFEu; return 0;   /* EM_(SET)LIMITTEXT */
+    case 0x00D5: return (LRESULT)e->limit;                                                    /* EM_GETLIMITTEXT */
+    case 0x00C6: return e->can_undo;                                                         /* EM_CANUNDO */
+    case 0x00CD: e->can_undo = false; e->undo_text.clear(); return 0;                         /* EM_EMPTYUNDOBUFFER */
+    case 0x00CE: return multiline(h) ? e->top_line : 0;                                      /* EM_GETFIRSTVISIBLELINE */
+    case 0x00CF: set_style(h, wp ? style_of(h) | ES_READONLY : style_of(h) & ~ES_READONLY); invalidate(h); return TRUE;   /* EM_SETREADONLY */
+    case 0x00CC:                                                                             /* EM_SETPASSWORDCHAR */
+        if (multiline(h)) return 0;
+        e->password = (WCHAR)wp;
+        set_style(h, wp ? style_of(h) | ES_PASSWORD : style_of(h) & ~ES_PASSWORD);
+        invalidate(h);
+        return 0;
+    case 0x00D2: return (style_of(h) & ES_PASSWORD) ? e->password : 0;                        /* EM_GETPASSWORDCHAR */
+    case 0x00D3:                                                                             /* EM_SETMARGINS */
+        if (wp & 1) e->lmargin = wp == 0xFFFF ? 1 : LOWORD_(lp);
+        if (wp & 2) e->rmargin = wp == 0xFFFF ? 1 : HIWORD_(lp);
+        invalidate(h);
+        return 0;
+    case 0x00D4: return MAKELONG_(e->lmargin, e->rmargin);                                   /* EM_GETMARGINS */
+    case 0x00D6: {                                                                           /* EM_POSFROMCHAR */
+        int pos = (int)wp;
+        if (pos < 0 || pos > (int)e->text.size()) return -1;
+        measure mm(h, e);
+        if (!multiline(h)) return MAKELONG_(text_origin(h, e, mm.g) + x_of(mm.g, e, h, 0, pos), 0);
+        auto ls = line_starts(e->text);
+        int l = line_of(ls, pos);
+        return MAKELONG_(1 + e->lmargin + x_of(mm.g, e, h, ls[l], pos), (l - e->top_line) * mm.g.line_height());
+    }
+    case 0x00D7: {                                                                           /* EM_CHARFROMPOS */
+        measure mm(h, e);
+        int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp);
+        if (!multiline(h)) return MAKELONG_(char_at(mm.g, e, h, 0, (int)e->text.size(), x - text_origin(h, e, mm.g)), 0);
+        auto ls = line_starts(e->text);
+        int l = e->top_line + (y < 0 ? 0 : y / mm.g.line_height());
+        if (l >= (int)ls.size()) l = (int)ls.size() - 1;
+        return MAKELONG_(char_at(mm.g, e, h, ls[l], line_end(e->text, ls, l), x - 1 - e->lmargin), l);
+    }
+    case 0x00C3: return 0;                                                                   /* EM_LINESCROLL */
+    case 0x00C9: return multiline(h) ? line_of(line_starts(e->text), (int)wp == -1 ? e->caret : (int)wp) : 0;   /* EM_LINEFROMCHAR */
+    }
+    return def(h, m, wp, lp);
+}
+
+/* ================================================================== caret */
+
+struct caret_ { HWND hwnd = nullptr; int w = 0, h = 0, x = 0, y = 0, hidden = 0; HANDLE bitmap = nullptr; };
+__thread caret_ caret;
+UINT blink_ms = 530;
+
+} // namespace
+
+static WINAPI BOOL tt_CreateCaret(HWND h, HANDLE bmp, int w, int hgt)
+{
+    tt_window *win = tt_window_get(h);
+    if (!win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (win->thread != tt_ensure_thread()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    caret = caret_();
+    caret.hwnd = h; caret.bitmap = bmp; caret.hidden = 1;     /* created hidden, as on Windows */
+    caret.w = w ? w : 1; caret.h = hgt ? hgt : 16;
+    return TRUE;
+}
+static WINAPI BOOL tt_DestroyCaret(void)
+{
+    if (!caret.hwnd) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    caret = caret_();
+    return TRUE;
+}
+static WINAPI BOOL tt_SetCaretPos(int x, int y)
+{
+    if (!caret.hwnd) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    caret.x = x; caret.y = y;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetCaretPos(POINT *pt)
+{
+    if (!pt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pt->x = caret.x; pt->y = caret.y;                         /* (0, 0) without a caret */
+    return TRUE;
+}
+static WINAPI BOOL tt_HideCaret(HWND h)
+{
+    if (!caret.hwnd || (h && h != caret.hwnd)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    caret.hidden++;
+    return TRUE;
+}
+static WINAPI BOOL tt_ShowCaret(HWND h)
+{
+    if (!caret.hwnd || (h && h != caret.hwnd) || !caret.hidden) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    caret.hidden--;
+    return TRUE;
+}
+static WINAPI UINT tt_GetCaretBlinkTime(void) { return blink_ms; }
+/* 0 is refused (Windows: ERROR_INVALID_PARAMETER); -1 (INFINITE) means no blinking */
+static WINAPI BOOL tt_SetCaretBlinkTime(UINT ms) { if (!ms) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } blink_ms = ms; return TRUE; }
+
+/* class lookup for controls.cpp's tt_system_class_proc */
+WNDPROC tt_stdctrl_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
+{
+    auto is = [&](const char *s) {
+        size_t i = 0;
+        for (; s[i] && name[i]; i++) if (towlower(name[i]) != (wint_t)s[i]) return false;
+        return !s[i] && !name[i];
+    };
+    *wnd_extra = (int)sizeof(void *);
+    if (is("button")) { *style = 0x8 /* CS_DBLCLKS */ | 0x80 /* CS_PARENTDC */ | 0x1 | 0x2 /* CS_VREDRAW | CS_HREDRAW */; return (WNDPROC)button_proc; }
+    if (is("static")) { *style = 0x8 | 0x80; return (WNDPROC)static_proc; }
+    if (is("edit")) { *style = 0x8 | 0x80; return (WNDPROC)edit_proc; }
+    return nullptr;
+}
+
+TT_EXPORTS("user32", stdctrls,
+    TT_X(CreateCaret), TT_X(DestroyCaret), TT_X(SetCaretPos), TT_X(GetCaretPos), TT_X(HideCaret), TT_X(ShowCaret),
+    TT_X(GetCaretBlinkTime), TT_X(SetCaretBlinkTime))
