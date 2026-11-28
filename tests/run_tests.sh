@@ -5,10 +5,14 @@
 #                                    TITANIA_WESTON_RENDERER=pixman forces it)
 #   TITANIA_TEST_KWIN=1 ...          run the Wayland tests on a private kwin_wayland --virtual
 #   TITANIA_DLL_PATH=dxvk[:vkd3d]    colon-separated: also run the Direct3D tests (DXVK, VKD3D-Proton)
+#   TITANIA_PROTON=/path/to/proton   also run the Direct3D tests on that Proton's components
 cd "$(dirname "$0")/.." || exit 1
 B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
 PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
 pass=0; fail=0; skip=0
+# Proton discovery (src/proton.cpp) stays off except in the tests that ask for it
+TT_PROTON_DIR=${TITANIA_PROTON:-}; [ "$TT_PROTON_DIR" = 0 ] && TT_PROTON_DIR=
+export TITANIA_PROTON=0
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
 
 run() {  # name expected-marker command...
@@ -28,6 +32,7 @@ run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRIC
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
+run "security with TITANIA_UAC=1 (filtered administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
 run "msxml (DOMDocument60 on libxml2: parse, XPath, edit, save, errors)" "MSXML OK" env TITANIA_STRICT=1 ../titania msxml.exe
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 ../titania ntdll.exe
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
@@ -52,6 +57,19 @@ run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania soc
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
 run "IP helper (adapters, interface tables, LUIDs, notifications)" "IPHLPAPI OK" ../titania iphlpapi.exe
+# HTTP(S) through libcurl: a local server on a free port (tests/http_server.py)
+HTTPPORT=$(mktemp); python3 -I tests/http_server.py "$HTTPPORT" 120 & HTTPPID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$HTTPPORT" ] && break; sleep 0.2; done
+run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)"
+run "WinHTTP (sync/async callbacks, options, cookies)" "WINHTTP OK" ../titania winhttp.exe "$(cat $HTTPPORT)"
+kill $HTTPPID 2>/dev/null; rm -f "$HTTPPORT"
+# TLS through SSPI/Schannel (OpenSSL): a local TLS echo server with a fresh self-signed certificate
+if command -v openssl >/dev/null; then
+    TLSPORT=$(mktemp); python3 -I tests/tls_echo.py "$TLSPORT" 60 & TLSPID=$!
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [ -s "$TLSPORT" ] && break; sleep 0.2; done
+    run "Schannel (SSPI TLS client: handshake, stream messages, certificates)" "SCHANNEL OK" ../titania schannel.exe "$(cat $TLSPORT)"
+    kill $TLSPID 2>/dev/null; rm -f "$TLSPORT"
+else skip schannel "no openssl command for the test certificate"; fi
 # audio: WASAPI into PulseAudio/PipeWire; with pulseaudio installed a private server with a null
 # sink is started and the sink's monitor is recorded to prove the tone actually arrived
 APID=
@@ -144,6 +162,13 @@ wayland_tests() {  # compositor-label
     if have_dll d3d12.dll && have_dll d3d12core.dll && have_dll dxgi.dll; then
         run "d3d12clear (VKD3D-Proton d3d12, DXVK dxgi)" "D3D12 OK" ../titania d3d12clear.exe 120
     else skip d3d12clear "add a VKD3D-Proton x64 directory to TITANIA_DLL_PATH"; fi
+    # an installed Proton's components, found without TITANIA_DLL_PATH (src/proton.cpp)
+    if [ -n "$TT_PROTON_DIR" ]; then
+        run "d3d11clear (Proton's DXVK, no TITANIA_DLL_PATH)" "D3D11 OK" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" ../titania d3d11clear.exe 60
+        run "d3d11clear (PROTON_USE_WINED3D: Proton's wined3d on OpenGL)" "D3D11 OK" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" PROTON_USE_WINED3D=1 ../titania d3d11clear.exe 60
+        run "PROTON_NO_D3D11 disables d3d11" "cannot load dependency d3d11.dll" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" PROTON_NO_D3D11=1 ../titania d3d11clear.exe 10
+        [ "$B" = build ] && run "d3d12clear (Proton's VKD3D-Proton)" "D3D12 OK" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" ../titania d3d12clear.exe 120
+    else skip "Proton integration" "set TITANIA_PROTON to a Proton directory"; fi
 }
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/titania-xdg-$$}"; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"

@@ -61,18 +61,7 @@ static WINAPI BOOLEAN tt_GetUserNameExA(int fmt, char *buf, ULONG *size)
 }
 static WINAPI BOOLEAN tt_GetComputerObjectNameW(int fmt, WCHAR *buf, ULONG *size) { (void)fmt; (void)buf; (void)size; tt_set_last_error(1332); return FALSE; }
 
-/* SSPI and LSA logon: no security packages (NTLM, Kerberos, Negotiate) are installed */
-#define SEC_E_SECPKG_NOT_FOUND ((LONG)0x80090305)
-#define SEC_E_INVALID_HANDLE ((LONG)0x80090301)
-static WINAPI LONG tt_QuerySecurityPackageInfoW(LPCWSTR name, void **info) { (void)name; if (info) *info = nullptr; return SEC_E_SECPKG_NOT_FOUND; }
-static WINAPI LONG tt_AcquireCredentialsHandleW(LPCWSTR principal, LPCWSTR package, DWORD use, void *logon, void *auth, void *fn, void *arg, void *cred, void *expiry)
-{ (void)principal; (void)package; (void)use; (void)logon; (void)auth; (void)fn; (void)arg; (void)cred; (void)expiry; return SEC_E_SECPKG_NOT_FOUND; }
-static WINAPI LONG tt_InitializeSecurityContextW(void *cred, void *ctx, LPCWSTR target, DWORD req, DWORD r1, DWORD rep, void *in, DWORD r2, void *nctx, void *out, DWORD *attr, void *expiry)
-{ (void)cred; (void)ctx; (void)target; (void)req; (void)r1; (void)rep; (void)in; (void)r2; (void)nctx; (void)out; (void)attr; (void)expiry; return SEC_E_INVALID_HANDLE; }
-static WINAPI LONG tt_DeleteSecurityContext(void *ctx) { (void)ctx; return SEC_E_INVALID_HANDLE; }
-static WINAPI LONG tt_FreeCredentialsHandle(void *cred) { (void)cred; return SEC_E_INVALID_HANDLE; }
-static WINAPI LONG tt_QueryContextAttributesW(void *ctx, DWORD attr, void *buf) { (void)ctx; (void)attr; (void)buf; return SEC_E_INVALID_HANDLE; }
-static WINAPI LONG tt_FreeContextBuffer(void *p) { free(p); return 0; }
+/* LSA logon: no security packages (NTLM, Kerberos, Negotiate); Schannel lives in schannel.cpp */
 static WINAPI LONG tt_LsaConnectUntrusted(HANDLE *h) { if (h) *h = nullptr; return (LONG)0xC00000BB; /* STATUS_NOT_SUPPORTED */ }
 static WINAPI LONG tt_LsaDeregisterLogonProcess(HANDLE h) { (void)h; return 0; }
 static WINAPI LONG tt_LsaFreeReturnBuffer(void *p) { free(p); return 0; }
@@ -315,8 +304,7 @@ TT_EXPORTS("kernel32", session,
     TT_X(RegisterApplicationRestart), TT_X(UnregisterApplicationRestart), TT_X(RegisterApplicationRecoveryCallback),
     TT_X(UnregisterApplicationRecoveryCallback),
     TT_X(GetUserNameExW), TT_X(GetUserNameExA), TT_X(GetComputerObjectNameW),
-    TT_X(QuerySecurityPackageInfoW), TT_X(AcquireCredentialsHandleW), TT_X(InitializeSecurityContextW), TT_X(DeleteSecurityContext),
-    TT_X(FreeCredentialsHandle), TT_X(QueryContextAttributesW), TT_X(FreeContextBuffer), TT_X(LsaConnectUntrusted),
+    TT_X(LsaConnectUntrusted),
     TT_X(LsaDeregisterLogonProcess), TT_X(LsaFreeReturnBuffer), TT_X(LsaLogonUser),
     TT_X(WTSRegisterSessionNotification), TT_X(WTSUnRegisterSessionNotification), TT_X(WTSRegisterSessionNotificationEx),
     TT_X(WTSUnRegisterSessionNotificationEx), TT_X(WTSGetActiveConsoleSessionId), TT_X(WTSFreeMemory),

@@ -1,0 +1,231 @@
+/* WinINet HTTP (sync and async), header queries, cookies, URL cracking against tests/http_server.py.
+ * usage: wininet.exe PORT */
+#include <windows.h>
+#include <wininet.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf(" (error %lu)\n", GetLastError()); fails++; } } while (0)
+
+static int port;
+static char base[64];
+
+static DWORD read_all(HINTERNET r, char *buf, DWORD cap)
+{
+    DWORD total = 0, got;
+    while (InternetReadFile(r, buf + total, cap - total > 4096 ? 4096 : cap - total, &got) && got) total += got;
+    if (total < cap) buf[total] = 0;
+    return total;
+}
+static DWORD status_of(HINTERNET r)
+{
+    DWORD code = 0, len = sizeof code;
+    if (!HttpQueryInfoA(r, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &code, &len, NULL)) return 0;
+    return code;
+}
+
+static void sync_tests(HINTERNET s)
+{
+    HINTERNET c = InternetConnectA(s, "127.0.0.1", (INTERNET_PORT)port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    CHECK(c, "InternetConnect");
+    DWORD type = 0, len = sizeof type;
+    CHECK(InternetQueryOptionA(c, INTERNET_OPTION_HANDLE_TYPE, &type, &len) && type == INTERNET_HANDLE_TYPE_CONNECT_HTTP, "handle type %lu", type);
+
+    /* GET with header queries */
+    HINTERNET r = HttpOpenRequestA(c, "GET", "/hello", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+    CHECK(r, "HttpOpenRequest");
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_STATUS_CODE, (char[16]){0}, &(DWORD){16}, NULL) == FALSE && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_STATE, "query before send");
+    CHECK(HttpSendRequestA(r, "X-Hello: 1\r\n", (DWORD)-1, NULL, 0), "HttpSendRequest");
+    CHECK(status_of(r) == 200, "status %lu", status_of(r));
+    char buf[512]; len = sizeof buf;
+    strcpy(buf, "X-Test");
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_CUSTOM, buf, &len, NULL) && !strcmp(buf, "abc") && len == 3, "custom header '%s' len %lu", buf, len);
+    DWORD cl = 0; len = sizeof cl;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &cl, &len, NULL) && cl == 11, "content length %lu", cl);
+    SYSTEMTIME st; len = sizeof st;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_LAST_MODIFIED | HTTP_QUERY_FLAG_SYSTEMTIME, &st, &len, NULL) && st.wYear == 2015 && st.wMonth == 10 && st.wDay == 21 && st.wHour == 7, "last-modified %u-%u-%u", st.wYear, st.wMonth, st.wDay);
+    len = 2;
+    CHECK(!HttpQueryInfoA(r, HTTP_QUERY_STATUS_TEXT, buf, &len, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == 3, "short buffer len %lu", len);
+    len = sizeof buf;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_RAW_HEADERS_CRLF, buf, &len, NULL) && !strncmp(buf, "HTTP/1.1 200", 12), "raw headers '%.20s'", buf);
+    WCHAR wbuf[64]; len = sizeof wbuf;
+    CHECK(HttpQueryInfoW(r, HTTP_QUERY_CONTENT_TYPE, wbuf, &len, NULL) && !wcscmp(wbuf, L"text/plain") && len == 20, "W content type len %lu", len);
+    DWORD idx = 0; len = sizeof buf;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_CONTENT_TYPE, buf, &len, &idx) && idx == 1, "index advanced to %lu", idx);
+    len = sizeof buf;
+    CHECK(!HttpQueryInfoA(r, HTTP_QUERY_CONTENT_TYPE, buf, &len, &idx) && GetLastError() == ERROR_HTTP_HEADER_NOT_FOUND, "second occurrence");
+    len = sizeof buf;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_FLAG_REQUEST_HEADERS | HTTP_QUERY_CUSTOM, strcpy(buf, "X-Hello"), &len, NULL) && !strcmp(buf, "1"), "request header");
+    CHECK(read_all(r, buf, sizeof buf) == 11 && !strcmp(buf, "hello world"), "body '%s'", buf);
+    InternetCloseHandle(r);
+
+    /* redirects: followed, or not */
+    r = HttpOpenRequestA(c, "GET", "/redirect", NULL, NULL, NULL, 0, 0);
+    CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0) && status_of(r) == 200, "redirect followed: %lu", status_of(r));
+    len = sizeof buf;
+    CHECK(InternetQueryOptionA(r, INTERNET_OPTION_URL, buf, &len) && strstr(buf, "/hello"), "final url '%s'", buf);
+    CHECK(read_all(r, buf, sizeof buf) == 11, "redirect body");
+    InternetCloseHandle(r);
+    r = HttpOpenRequestA(c, "GET", "/redirect", NULL, NULL, NULL, INTERNET_FLAG_NO_AUTO_REDIRECT, 0);
+    CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0) && status_of(r) == 302, "redirect not followed: %lu", status_of(r));
+    len = sizeof buf;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_LOCATION, buf, &len, NULL) && !strcmp(buf, "/hello"), "location '%s'", buf);
+    InternetCloseHandle(r);
+
+    /* 404 is a successful request */
+    r = HttpOpenRequestA(c, "GET", "/missing", NULL, NULL, NULL, 0, 0);
+    CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0) && status_of(r) == 404, "404: %lu", status_of(r));
+    InternetCloseHandle(r);
+
+    /* POST with optional data, and in pieces with HttpSendRequestEx */
+    r = HttpOpenRequestA(c, "POST", "/echo", NULL, NULL, NULL, 0, 0);
+    CHECK(HttpSendRequestA(r, "Content-Type: text/plain", (DWORD)-1, "posted body", 11), "POST");
+    len = sizeof buf;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_CUSTOM, strcpy(buf, "X-Method"), &len, NULL) && !strcmp(buf, "POST"), "method echoed '%s'", buf);
+    CHECK(read_all(r, buf, sizeof buf) == 11 && !strcmp(buf, "posted body"), "POST echo '%s'", buf);
+    InternetCloseHandle(r);
+    r = HttpOpenRequestA(c, "PUT", "/echo", NULL, NULL, NULL, 0, 0);
+    INTERNET_BUFFERSA ib = { sizeof ib };
+    ib.dwBufferTotal = 10;
+    CHECK(HttpSendRequestExA(r, &ib, NULL, 0, 0), "HttpSendRequestEx");
+    DWORD w;
+    CHECK(InternetWriteFile(r, "01234", 5, &w) && w == 5 && InternetWriteFile(r, "56789", 5, &w), "InternetWriteFile");
+    CHECK(HttpEndRequestA(r, NULL, 0, 0), "HttpEndRequest");
+    len = sizeof buf;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_CUSTOM, strcpy(buf, "X-Method"), &len, NULL) && !strcmp(buf, "PUT"), "PUT method '%s'", buf);
+    CHECK(read_all(r, buf, sizeof buf) == 10 && !strcmp(buf, "0123456789"), "PUT echo '%s'", buf);
+    InternetCloseHandle(r);
+
+    /* a larger body: every byte arrives, in order */
+    r = HttpOpenRequestA(c, "GET", "/big?n=3000000", NULL, NULL, NULL, 0, 0);
+    CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0), "big");
+    static unsigned char big[65536];
+    DWORD total = 0, got, bad = 0, avail = 0;
+    CHECK(InternetQueryDataAvailable(r, &avail, 0, 0) && avail > 0, "data available %lu", avail);
+    while (InternetReadFile(r, big, sizeof big, &got) && got) {
+        for (DWORD i = 0; i < got; i++) if (big[i] != (unsigned char)(((total + i) * 7 + 3) & 255)) bad++;
+        total += got;
+    }
+    CHECK(total == 3000000 && !bad, "big body %lu bytes, %lu wrong", total, bad);
+    InternetCloseHandle(r);
+
+    /* chunked */
+    r = HttpOpenRequestA(c, "GET", "/chunked", NULL, NULL, NULL, 0, 0);
+    CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0) && read_all(r, buf, sizeof buf) == 10 && !strcmp(buf, "part1part2"), "chunked '%s'", buf);
+    InternetCloseHandle(r);
+
+    /* cookies: from the server, and set by the program */
+    r = HttpOpenRequestA(c, "GET", "/setcookie", NULL, NULL, NULL, 0, 0);
+    CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0), "setcookie");
+    InternetCloseHandle(r);
+    len = sizeof buf;
+    CHECK(InternetGetCookieA(base, NULL, buf, &len) && strstr(buf, "tc=42"), "InternetGetCookie '%s'", buf);
+    CHECK(InternetSetCookieA(base, "manual", "yes"), "InternetSetCookie");
+    r = HttpOpenRequestA(c, "GET", "/getcookie", NULL, NULL, NULL, 0, 0);
+    CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0) && read_all(r, buf, sizeof buf), "getcookie");
+    CHECK(strstr(buf, "tc=42") && strstr(buf, "manual=yes"), "cookies sent '%s'", buf);
+    InternetCloseHandle(r);
+    InternetCloseHandle(c);
+
+    /* InternetOpenUrl */
+    char url[128]; snprintf(url, sizeof url, "%shello", base);
+    r = InternetOpenUrlA(s, url, NULL, 0, INTERNET_FLAG_RELOAD, 0);
+    CHECK(r && status_of(r) == 200 && read_all(r, buf, sizeof buf) == 11, "InternetOpenUrl");
+    if (r) InternetCloseHandle(r);
+
+    /* connection refused */
+    c = InternetConnectA(s, "127.0.0.1", 1, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    r = HttpOpenRequestA(c, "GET", "/", NULL, NULL, NULL, 0, 0);
+    CHECK(!HttpSendRequestA(r, NULL, 0, NULL, 0) && GetLastError() == ERROR_INTERNET_CANNOT_CONNECT, "refused");
+    InternetCloseHandle(r);
+    InternetCloseHandle(c);
+}
+
+/* async: completions arrive as INTERNET_STATUS_REQUEST_COMPLETE */
+static HANDLE done_ev;
+static INTERNET_ASYNC_RESULT result;
+static volatile LONG created, closing;
+static void CALLBACK status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    (void)h; (void)len;
+    if (status == INTERNET_STATUS_HANDLE_CREATED) InterlockedIncrement(&created);
+    if (status == INTERNET_STATUS_HANDLE_CLOSING) InterlockedIncrement(&closing);
+    if (status == INTERNET_STATUS_REQUEST_COMPLETE && ctx == 2) { result = *(INTERNET_ASYNC_RESULT *)info; SetEvent(done_ev); }
+}
+static BOOL wait_op(BOOL ok)
+{
+    if (ok) return TRUE;
+    if (GetLastError() != ERROR_IO_PENDING) return FALSE;
+    if (WaitForSingleObject(done_ev, 10000)) { printf("FAIL: async completion timed out\n"); return FALSE; }
+    if (!result.dwResult) SetLastError(result.dwError);
+    return result.dwResult != 0;
+}
+static void async_tests(void)
+{
+    done_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HINTERNET s = InternetOpenA("TitaniaTest/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, INTERNET_FLAG_ASYNC);
+    CHECK(InternetSetStatusCallbackA(s, status_cb) == NULL, "set callback");
+    HINTERNET c = InternetConnectA(s, "127.0.0.1", (INTERNET_PORT)port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 1);
+    HINTERNET r = HttpOpenRequestA(c, "GET", "/big?n=500000", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 2);
+    CHECK(created >= 2, "HANDLE_CREATED callbacks %ld", created);
+    CHECK(wait_op(HttpSendRequestA(r, NULL, 0, NULL, 0)), "async send");
+    CHECK(status_of(r) == 200, "async status %lu", status_of(r));
+    static char data[65536];
+    DWORD total = 0, bad = 0;
+    for (;;) {
+        INTERNET_BUFFERSA ib = { sizeof ib };
+        ib.lpvBuffer = data; ib.dwBufferLength = sizeof data;
+        if (!wait_op(InternetReadFileExA(r, &ib, IRF_ASYNC, 2))) { CHECK(0, "async read"); break; }
+        if (!ib.dwBufferLength) break;
+        for (DWORD i = 0; i < ib.dwBufferLength; i++) if ((unsigned char)data[i] != (unsigned char)(((total + i) * 7 + 3) & 255)) bad++;
+        total += ib.dwBufferLength;
+    }
+    CHECK(total == 500000 && !bad, "async body %lu bytes, %lu wrong", total, bad);
+    InternetCloseHandle(r);
+    InternetCloseHandle(c);
+    InternetCloseHandle(s);
+    CHECK(closing >= 2, "HANDLE_CLOSING callbacks %ld", closing);
+}
+
+static void crack_tests(void)
+{
+    const char *u = "https://user:pw@example.com:8443/path/x%20y?q=1#f";
+    URL_COMPONENTSA uc = { sizeof uc };
+    uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUserNameLength = uc.dwPasswordLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = 1;
+    CHECK(InternetCrackUrlA(u, 0, 0, &uc), "crack");
+    CHECK(uc.nScheme == INTERNET_SCHEME_HTTPS && uc.nPort == 8443, "scheme %d port %u", uc.nScheme, uc.nPort);
+    CHECK(uc.dwHostNameLength == 11 && !strncmp(uc.lpszHostName, "example.com", 11), "host");
+    CHECK(uc.dwUserNameLength == 4 && !strncmp(uc.lpszUserName, "user", 4) && uc.dwPasswordLength == 2, "user/pass");
+    CHECK(uc.dwUrlPathLength == 11 && !strncmp(uc.lpszUrlPath, "/path/x%20y", 11), "path %lu", uc.dwUrlPathLength);
+    CHECK(uc.dwExtraInfoLength == 6 && !strncmp(uc.lpszExtraInfo, "?q=1#f", 6), "extra");
+    char host[64], path[64];
+    URL_COMPONENTSA cc = { sizeof cc };
+    cc.lpszHostName = host; cc.dwHostNameLength = sizeof host;
+    cc.lpszUrlPath = path; cc.dwUrlPathLength = sizeof path;
+    CHECK(InternetCrackUrlA("http://www.example.org/a%20b", 0, ICU_DECODE, &cc) && !strcmp(host, "www.example.org") && !strcmp(path, "/a b") && cc.nPort == 80, "copy mode '%s' '%s'", host, path);
+    cc.lpszHostName = host; cc.dwHostNameLength = 4;
+    CHECK(!InternetCrackUrlA("http://www.example.org/", 0, 0, &cc) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "short host buffer");
+    WCHAR wurl[] = L"http://h.example:81/p";
+    URL_COMPONENTSW wc = { sizeof wc };
+    wc.dwHostNameLength = 1;
+    CHECK(InternetCrackUrlW(wurl, 0, 0, &wc) && wc.nPort == 81 && wc.dwHostNameLength == 9, "W crack");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) { printf("usage: wininet PORT\n"); return 2; }
+    port = atoi(argv[1]);
+    snprintf(base, sizeof base, "http://127.0.0.1:%d/", port);
+    DWORD flags;
+    InternetGetConnectedState(&flags, 0);
+    HINTERNET s = InternetOpenA("TitaniaTest/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    CHECK(s, "InternetOpen");
+    sync_tests(s);
+    InternetCloseHandle(s);
+    async_tests();
+    crack_tests();
+    if (!fails) printf("WININET OK\n");
+    return fails != 0;
+}

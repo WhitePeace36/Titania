@@ -1,0 +1,654 @@
+/*
+ * HTTP(S) engine behind WinINet and WinHTTP: the host's libcurl (libcurl.so.4, loaded when the
+ * first request starts, so Titania has no build or run-time dependency on it). TLS, proxies from
+ * the environment, redirects, keep-alive and the system CA store come from libcurl. HTTP/1.1 is
+ * used throughout: both Windows APIs expose status texts and "HTTP/1.1" version strings.
+ *
+ * Threads: the transfer runs on a host thread (no TEB; it touches only this file's state). The
+ * API side (Windows threads) waits on the request's condition variable. The response body is
+ * buffered up to BODY_MAX; beyond that the transfer pauses until the program reads.
+ */
+#include "http.h"
+#include <curl/curl.h>
+#include <dlfcn.h>
+#include <time.h>
+#include <atomic>
+
+namespace {
+
+struct curl_api {
+    CURLcode (*global_init)(long);
+    CURL *(*easy_init)(void);
+    CURLcode (*easy_setopt)(CURL *, CURLoption, ...);
+    CURLcode (*easy_perform)(CURL *);
+    void (*easy_cleanup)(CURL *);
+    CURLcode (*easy_getinfo)(CURL *, CURLINFO, ...);
+    CURLcode (*easy_pause)(CURL *, int);
+    const char *(*easy_strerror)(CURLcode);
+    curl_slist *(*slist_append)(curl_slist *, const char *);
+    void (*slist_free_all)(curl_slist *);
+    CURLSH *(*share_init)(void);
+    CURLSHcode (*share_setopt)(CURLSH *, CURLSHoption, ...);
+    CURLSHcode (*share_cleanup)(CURLSH *);
+    curl_version_info_data *(*version_info)(CURLversion);
+    bool ok;
+} cu;
+pthread_once_t cu_once = PTHREAD_ONCE_INIT;
+unsigned cu_version;
+
+void cu_load(void)
+{
+    void *h = dlopen("libcurl.so.4", RTLD_NOW | RTLD_LOCAL);
+    if (!h) h = dlopen("libcurl-gnutls.so.4", RTLD_NOW | RTLD_LOCAL);
+    if (!h) h = dlopen("libcurl.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) { tt_log("HTTP: libcurl.so.4 not found; WinINet/WinHTTP requests fail (install curl%s)\n", TT_64 ? "" : " for 32-bit, e.g. lib32-curl"); return; }
+#define L(f, n) *(void **)&cu.f = dlsym(h, n); if (!cu.f) { tt_log("HTTP: libcurl lacks %s\n", n); return; }
+    L(global_init, "curl_global_init") L(easy_init, "curl_easy_init") L(easy_setopt, "curl_easy_setopt")
+    L(easy_perform, "curl_easy_perform") L(easy_cleanup, "curl_easy_cleanup") L(easy_getinfo, "curl_easy_getinfo")
+    L(easy_pause, "curl_easy_pause") L(easy_strerror, "curl_easy_strerror") L(slist_append, "curl_slist_append")
+    L(slist_free_all, "curl_slist_free_all") L(share_init, "curl_share_init") L(share_setopt, "curl_share_setopt")
+    L(share_cleanup, "curl_share_cleanup") L(version_info, "curl_version_info")
+#undef L
+    if (cu.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { tt_log("HTTP: curl_global_init failed\n"); return; }
+    cu_version = cu.version_info(CURLVERSION_NOW)->version_num;
+    cu.ok = true;
+}
+bool cu_ready(void) { pthread_once(&cu_once, cu_load); return cu.ok; }
+
+uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+constexpr size_t BODY_MAX = 16u << 20;
+
+bool ieq(const std::string &a, const char *b) { return !strcasecmp(a.c_str(), b); }
+std::string trim(const std::string &s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+    return s.substr(a, b - a);
+}
+
+} // namespace
+
+/* ---- share: cookies, DNS, TLS sessions, connections ---- */
+struct tt_http_share {
+    CURLSH *sh = nullptr;
+    pthread_mutex_t locks[CURL_LOCK_DATA_LAST];
+    pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER;
+    CURL *jar = nullptr;   /* easy handle bound to the share: Set/GetCookie go through it */
+};
+static void share_lock(CURL *, curl_lock_data d, curl_lock_access, void *p) { pthread_mutex_lock(&((tt_http_share *)p)->locks[d]); }
+static void share_unlock(CURL *, curl_lock_data d, void *p) { pthread_mutex_unlock(&((tt_http_share *)p)->locks[d]); }
+
+tt_http_share *tt_http_share_new(void)
+{
+    tt_http_share *s = new tt_http_share;
+    for (auto &m : s->locks) pthread_mutex_init(&m, nullptr);
+    if (!cu_ready()) return s;
+    s->sh = cu.share_init();
+    cu.share_setopt(s->sh, CURLSHOPT_LOCKFUNC, share_lock);
+    cu.share_setopt(s->sh, CURLSHOPT_UNLOCKFUNC, share_unlock);
+    cu.share_setopt(s->sh, CURLSHOPT_USERDATA, s);
+    cu.share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+    cu.share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    cu.share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    if (cu_version >= 0x074400) cu.share_setopt(s->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);   /* 7.68+: stable */
+    return s;
+}
+static pthread_once_t global_once = PTHREAD_ONCE_INIT;
+static tt_http_share *global_share;
+static void global_init(void) { global_share = tt_http_share_new(); }
+tt_http_share *tt_http_share_global(void) { pthread_once(&global_once, global_init); return global_share; }
+void tt_http_share_free(tt_http_share *s)
+{
+    if (!s || s == global_share) return;
+    if (s->jar) cu.easy_cleanup(s->jar);
+    if (s->sh) cu.share_cleanup(s->sh);   /* fails while transfers still use it: then it stays */
+    delete s;
+}
+static CURL *jar_handle(tt_http_share *s)
+{
+    if (!s->sh) return nullptr;
+    if (!s->jar) {
+        s->jar = cu.easy_init();
+        cu.easy_setopt(s->jar, CURLOPT_SHARE, s->sh);
+        cu.easy_setopt(s->jar, CURLOPT_COOKIEFILE, "");
+    }
+    return s->jar;
+}
+static std::string url_host(const char *url, std::string *path, bool *secure)
+{
+    std::string u = url;
+    size_t p = u.find("://");
+    if (secure) *secure = p != std::string::npos && !strncasecmp(url, "https", 5);
+    u = p == std::string::npos ? u : u.substr(p + 3);
+    size_t e = u.find_first_of("/?#");
+    std::string auth = u.substr(0, e);
+    if (path) { *path = e == std::string::npos || u[e] != '/' ? "/" : u.substr(e, u.find_first_of("?#", e) - e); }
+    size_t at = auth.rfind('@'); if (at != std::string::npos) auth = auth.substr(at + 1);
+    if (!auth.empty() && auth[0] == '[') { size_t b = auth.find(']'); return auth.substr(1, b == std::string::npos ? std::string::npos : b - 1); }
+    size_t c = auth.find(':'); if (c != std::string::npos) auth.resize(c);
+    for (char &ch : auth) ch = (char)tolower((unsigned char)ch);
+    return auth;
+}
+void tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie)
+{
+    if (!s || !cu_ready()) return;
+    std::string path, host = url_host(url, &path, nullptr), c = cookie;
+    std::string lc = c; for (char &ch : lc) ch = (char)tolower((unsigned char)ch);
+    if (lc.find("domain=") == std::string::npos) c += "; domain=" + host;   /* host-only cookie: curl needs the domain without a URL */
+    if (lc.find("path=") == std::string::npos) c += "; path=/";
+    pthread_mutex_lock(&s->jar_mu);
+    if (CURL *j = jar_handle(s)) cu.easy_setopt(j, CURLOPT_COOKIELIST, ("Set-Cookie: " + c).c_str());
+    pthread_mutex_unlock(&s->jar_mu);
+}
+std::string tt_http_get_cookies(tt_http_share *s, const char *url)
+{
+    std::string r;
+    if (!s || !cu_ready()) return r;
+    bool secure; std::string path, host = url_host(url, &path, &secure);
+    pthread_mutex_lock(&s->jar_mu);
+    curl_slist *list = nullptr;
+    if (CURL *j = jar_handle(s)) cu.easy_getinfo(j, CURLINFO_COOKIELIST, &list);
+    pthread_mutex_unlock(&s->jar_mu);
+    time_t now = time(nullptr);
+    for (curl_slist *l = list; l; l = l->next) {   /* Netscape format: domain, subdomains, path, secure, expiry, name, value */
+        std::string line = l->data, f[7];
+        if (!strncmp(line.c_str(), "#HttpOnly_", 10)) line = line.substr(10);
+        size_t pos = 0; int i = 0;
+        for (; i < 7 && pos <= line.size(); i++) { size_t t = i < 6 ? line.find('\t', pos) : std::string::npos; f[i] = line.substr(pos, t == std::string::npos ? std::string::npos : t - pos); if (t == std::string::npos) { i++; break; } pos = t + 1; }
+        if (i < 7) continue;
+        std::string dom = f[0]; if (!dom.empty() && dom[0] == '.') dom = dom.substr(1);
+        bool match = host == dom || (f[1] == "TRUE" && host.size() > dom.size() && !host.compare(host.size() - dom.size(), dom.size(), dom) && host[host.size() - dom.size() - 1] == '.');
+        if (!match || path.compare(0, f[2].size(), f[2]) || (f[3] == "TRUE" && !secure)) continue;
+        long long exp = atoll(f[4].c_str());
+        if (exp && exp < now) continue;
+        if (!r.empty()) r += "; ";
+        r += f[5] + "=" + f[6];
+    }
+    if (list) cu.slist_free_all(list);
+    return r;
+}
+
+/* ---- request ---- */
+tt_http_req::tt_http_req() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
+tt_http_req::~tt_http_req() { tt_http_stop(this); pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv); }
+
+bool tt_http_available(void) { return cu_ready(); }
+
+namespace {
+struct xfer { tt_http_req *r; CURL *h; };
+
+size_t on_header(char *p, size_t sz, size_t n, void *u)
+{
+    tt_http_req *r = ((xfer *)u)->r;
+    size_t len = sz * n;
+    std::string line(p, len);
+    pthread_mutex_lock(&r->mu);
+    if (!strncmp(line.c_str(), "HTTP/", 5)) {   /* a new response (interim, redirect or final) */
+        r->raw = line; r->resp.clear();
+        size_t a = line.find(' ');
+        r->version = trim(line.substr(0, a));
+        if (r->version.size() > 5 && r->version.find('.') == std::string::npos) r->version += ".0";   /* "HTTP/2" */
+        r->status = a == std::string::npos ? 0 : atol(line.c_str() + a + 1);
+        size_t b = a == std::string::npos ? std::string::npos : line.find(' ', a + 1);
+        r->status_text = b == std::string::npos ? "" : trim(line.substr(b + 1));
+    } else if (line == "\r\n" || line == "\n") {
+        r->raw += "\r\n";
+        bool interim = r->status >= 100 && r->status < 200;
+        bool redirect = false;
+        if (r->follow && (r->status == 301 || r->status == 302 || r->status == 303 || r->status == 307 || r->status == 308))
+            for (auto &h : r->resp) if (ieq(h.first, "Location")) redirect = true;
+        if (!interim && !redirect) {
+            char *eff = nullptr;
+            cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
+            if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
+            r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv);
+        }
+    } else {
+        r->raw += line;
+        size_t c = line.find(':');
+        if (c != std::string::npos) r->resp.emplace_back(trim(line.substr(0, c)), trim(line.substr(c + 1)));
+        else if (!r->resp.empty() && (line[0] == ' ' || line[0] == '\t')) r->resp.back().second += " " + trim(line);   /* folded */
+    }
+    pthread_mutex_unlock(&r->mu);
+    return len;
+}
+size_t on_body(char *p, size_t sz, size_t n, void *u)
+{
+    tt_http_req *r = ((xfer *)u)->r;
+    size_t len = sz * n;
+    pthread_mutex_lock(&r->mu);
+    if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
+    if (r->body.size() - r->body_pos >= BODY_MAX) { r->paused = true; pthread_mutex_unlock(&r->mu); return CURL_WRITEFUNC_PAUSE; }
+    if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
+    r->body.append(p, len);
+    r->received += len;
+    r->last_data_ms = now_ms();
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    return len;
+}
+size_t on_upload(char *p, size_t sz, size_t n, void *u)
+{
+    tt_http_req *r = ((xfer *)u)->r;
+    pthread_mutex_lock(&r->mu);
+    while (!r->cancel && r->up_pos == r->up.size() && r->up_sent < r->upload_total) pthread_cond_wait(&r->cv, &r->mu);
+    if (r->cancel) { pthread_mutex_unlock(&r->mu); return CURL_READFUNC_ABORT; }
+    size_t k = r->up.size() - r->up_pos;
+    if (k > sz * n) k = sz * n;
+    memcpy(p, r->up.data() + r->up_pos, k);
+    r->up_pos += k; r->up_sent += k;
+    if (r->up_pos == r->up.size()) { r->up.clear(); r->up_pos = 0; }
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    return k;
+}
+int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+{
+    xfer *x = (xfer *)u; tt_http_req *r = x->r;
+    pthread_mutex_lock(&r->mu);
+    bool cancel = r->cancel, resume = r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
+    if (resume) r->paused = false;
+    bool stalled = r->recv_ms > 0 && r->sent && !r->paused && r->last_data_ms && now_ms() - r->last_data_ms > (uint64_t)r->recv_ms;
+    if (stalled) r->timed_out = true;
+    pthread_mutex_unlock(&r->mu);
+    if (resume) cu.easy_pause(x->h, CURLPAUSE_CONT);
+    return cancel || stalled;
+}
+int on_prereq(void *u, char *, char *, int, int)   /* connected, request about to be sent */
+{
+    tt_http_req *r = ((xfer *)u)->r;
+    pthread_mutex_lock(&r->mu);
+    r->sent = true;   /* connected; the request goes out now */
+    r->last_data_ms = now_ms();
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    return 0;   /* CURL_PREREQFUNC_OK */
+}
+tt_http_err map_error(CURLcode c, tt_http_req *r)
+{
+    if (r->cancel) return TT_HTTP_CANCELLED;
+    if (r->timed_out) return TT_HTTP_TIMEOUT;
+    switch (c) {
+    case CURLE_OK: return TT_HTTP_OK;
+    case CURLE_UNSUPPORTED_PROTOCOL: return TT_HTTP_SCHEME;
+    case CURLE_URL_MALFORMAT: return TT_HTTP_URL;
+    case CURLE_COULDNT_RESOLVE_PROXY: case CURLE_COULDNT_RESOLVE_HOST: return TT_HTTP_RESOLVE;
+    case CURLE_COULDNT_CONNECT: return TT_HTTP_CONNECT;
+    case CURLE_OPERATION_TIMEDOUT: return TT_HTTP_TIMEOUT;
+    case CURLE_SSL_CONNECT_ERROR: case CURLE_SSL_ENGINE_NOTFOUND: case CURLE_SSL_CIPHER: return TT_HTTP_TLS;
+    case CURLE_PEER_FAILED_VERIFICATION: case CURLE_SSL_CACERT_BADFILE: case CURLE_SSL_ISSUER_ERROR: return TT_HTTP_CERT;
+    case CURLE_SEND_ERROR: case CURLE_RECV_ERROR: case CURLE_GOT_NOTHING: case CURLE_PARTIAL_FILE: return TT_HTTP_RESET;
+    case CURLE_WEIRD_SERVER_REPLY: case CURLE_HTTP2: case CURLE_BAD_CONTENT_ENCODING: return TT_HTTP_PROTOCOL;
+    case CURLE_TOO_MANY_REDIRECTS: return TT_HTTP_REDIRECT;
+    case CURLE_ABORTED_BY_CALLBACK: return TT_HTTP_CANCELLED;
+    default: return TT_HTTP_OTHER;
+    }
+}
+
+void *transfer(void *p)
+{
+    tt_http_req *r = (tt_http_req *)p;
+    CURL *h = cu.easy_init();
+    xfer x{ r, h };
+    curl_slist *hl = nullptr;
+    bool has_ua = false, has_cookie = false;
+    for (auto &kv : r->headers) {
+        std::string line = kv.first + ":" + (kv.second.empty() ? ";" : " " + kv.second);   /* "Name;" sends an empty value */
+        if (kv.second.empty()) line = kv.first + ";";
+        hl = cu.slist_append(hl, line.c_str());
+        if (ieq(kv.first, "User-Agent")) has_ua = true;
+        if (ieq(kv.first, "Cookie")) has_cookie = true;
+    }
+    hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
+    (void)has_cookie;
+    char errbuf[CURL_ERROR_SIZE] = "";
+    cu.easy_setopt(h, CURLOPT_URL, r->url.c_str());
+    cu.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
+    cu.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    cu.easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
+    cu.easy_setopt(h, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+    cu.easy_setopt(h, CURLOPT_HEADERFUNCTION, on_header); cu.easy_setopt(h, CURLOPT_HEADERDATA, &x);
+    cu.easy_setopt(h, CURLOPT_WRITEFUNCTION, on_body); cu.easy_setopt(h, CURLOPT_WRITEDATA, &x);
+    cu.easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+    cu.easy_setopt(h, CURLOPT_XFERINFOFUNCTION, on_progress); cu.easy_setopt(h, CURLOPT_XFERINFODATA, &x);
+    if (cu_version >= 0x075000) { cu.easy_setopt(h, CURLOPT_PREREQFUNCTION, on_prereq); cu.easy_setopt(h, CURLOPT_PREREQDATA, &x); }
+    if (!has_ua && !r->agent.empty()) cu.easy_setopt(h, CURLOPT_USERAGENT, r->agent.c_str());
+    cu.easy_setopt(h, CURLOPT_FOLLOWLOCATION, r->follow ? 1L : 0L);
+    cu.easy_setopt(h, CURLOPT_MAXREDIRS, 30L);   /* WinINet/WinHTTP's limits are 10-30 */
+    cu.easy_setopt(h, CURLOPT_POSTREDIR, 0L);    /* 301/302 turn POST into GET, like browsers and WinINet */
+    /* redirects stay on http(s); without https_to_http an https request is never sent on to plain http */
+    cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, !r->https_to_http && !strncasecmp(r->url.c_str(), "https:", 6) ? "https" : "http,https");
+    if (!r->verify) { cu.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L); cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L); }
+    if (r->decompress) cu.easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
+    cu.easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, r->connect_ms > 0 ? r->connect_ms : 0L);
+    if (r->proxy == "-") cu.easy_setopt(h, CURLOPT_PROXY, "");
+    else if (!r->proxy.empty()) cu.easy_setopt(h, CURLOPT_PROXY, r->proxy.c_str());
+    if (!r->noproxy.empty()) cu.easy_setopt(h, CURLOPT_NOPROXY, r->noproxy.c_str());
+    if (!r->user.empty() || !r->pass.empty()) {
+        cu.easy_setopt(h, CURLOPT_USERNAME, r->user.c_str()); cu.easy_setopt(h, CURLOPT_PASSWORD, r->pass.c_str());
+        cu.easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_ANY);
+    }
+    if (r->share && r->share->sh) cu.easy_setopt(h, CURLOPT_SHARE, r->share->sh);
+    if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
+    const std::string &m = r->method;
+    if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
+    else if (r->upload_total || m == "POST" || m == "PUT" || m == "PATCH") {
+        cu.easy_setopt(h, CURLOPT_POST, 1L);
+        cu.easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)r->upload_total);
+        cu.easy_setopt(h, CURLOPT_READFUNCTION, on_upload); cu.easy_setopt(h, CURLOPT_READDATA, &x);
+        if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
+    } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
+
+    CURLcode c = cu.easy_perform(h);
+    char *eff = nullptr; cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
+    pthread_mutex_lock(&r->mu);
+    if (eff) r->effective_url = eff;
+    r->err = map_error(c, r);
+    if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
+    if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
+    r->done = true; r->sent = true;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    if (r->err != TT_HTTP_OK && r->err != TT_HTTP_CANCELLED) TT_TRACE("HTTP %s %s: %s\n", m.c_str(), r->url.c_str(), r->errtext.c_str());
+    else TT_TRACE("HTTP %s %s -> %ld (%llu bytes)\n", m.c_str(), r->url.c_str(), r->status, (unsigned long long)r->received);
+    cu.easy_cleanup(h);
+    cu.slist_free_all(hl);
+    return nullptr;
+}
+} // namespace
+
+bool tt_http_start(tt_http_req *r)
+{
+    tt_http_stop(r);
+    r->sent = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = false;
+    r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
+    r->body.clear(); r->body_pos = 0; r->received = 0; r->up_sent = 0; r->last_data_ms = 0;
+    r->effective_url = r->url;
+    if (!cu_ready()) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; return false; }
+    if (!r->share) r->share = tt_http_share_global();
+    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
+    int e = pthread_create(&r->th, &a, transfer, r);
+    pthread_attr_destroy(&a);
+    if (e) { r->err = TT_HTTP_OTHER; r->done = r->headers_done = true; return false; }
+    r->started = true; r->joined = false;
+    return true;
+}
+void tt_http_write(tt_http_req *r, const void *p, size_t n)
+{
+    pthread_mutex_lock(&r->mu);
+    r->up.append((const char *)p, n);
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes)
+{
+    pthread_mutex_lock(&r->mu);
+    while (!r->done && !r->headers_done && !(bytes ? r->up_sent >= bytes : r->sent))
+        pthread_cond_wait(&r->cv, &r->mu);
+    bool ok = r->err == TT_HTTP_OK || !r->done;
+    pthread_mutex_unlock(&r->mu);
+    return ok;
+}
+bool tt_http_wait_headers(tt_http_req *r)
+{
+    pthread_mutex_lock(&r->mu);
+    while (!r->headers_done && !r->done) pthread_cond_wait(&r->cv, &r->mu);
+    bool ok = r->headers_done && (r->err == TT_HTTP_OK || !r->done || r->status);
+    if (r->done && r->err != TT_HTTP_OK && !r->status) ok = false;
+    pthread_mutex_unlock(&r->mu);
+    return ok;
+}
+size_t tt_http_avail(tt_http_req *r, bool wait)
+{
+    pthread_mutex_lock(&r->mu);
+    while (wait && r->body.size() == r->body_pos && !r->done) pthread_cond_wait(&r->cv, &r->mu);
+    size_t n = r->body.size() - r->body_pos;
+    pthread_mutex_unlock(&r->mu);
+    return n;
+}
+long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
+{
+    size_t got = 0;
+    pthread_mutex_lock(&r->mu);
+    while (got < n) {
+        while (r->body.size() == r->body_pos && !r->done) pthread_cond_wait(&r->cv, &r->mu);
+        size_t k = r->body.size() - r->body_pos;
+        if (!k) break;   /* done */
+        if (k > n - got) k = n - got;
+        memcpy((char *)p + got, r->body.data() + r->body_pos, k);
+        r->body_pos += k; got += k;
+        pthread_cond_broadcast(&r->cv);
+        if (!fill) break;
+    }
+    bool failed = !got && r->done && r->err != TT_HTTP_OK && n;
+    pthread_mutex_unlock(&r->mu);
+    return failed ? -1 : (long)got;
+}
+void tt_http_cancel(tt_http_req *r)
+{
+    pthread_mutex_lock(&r->mu);
+    if (r->started && !r->done) r->cancel = true;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+void tt_http_stop(tt_http_req *r)
+{
+    if (!r->started || r->joined) return;
+    pthread_mutex_lock(&r->mu);
+    r->cancel = !r->done;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    pthread_join(r->th, nullptr);
+    r->joined = true;
+}
+uint64_t tt_http_content_length(tt_http_req *r)
+{
+    pthread_mutex_lock(&r->mu);
+    uint64_t n = ~0ull;
+    for (auto &h : r->resp) if (ieq(h.first, "Content-Length")) n = strtoull(h.second.c_str(), nullptr, 10);
+    pthread_mutex_unlock(&r->mu);
+    return n;
+}
+
+/* ---- header queries (HTTP_QUERY_* == WINHTTP_QUERY_*) ---- */
+static const char *const query_names[96] = {
+    "MIME-Version", "Content-Type", "Content-Transfer-Encoding", "Content-ID", "Content-Description", "Content-Length",
+    "Content-Language", "Allow", "Public", "Date", "Expires", "Last-Modified", "Message-ID", "URI", "Derived-From", "Cost",
+    "Link", "Pragma", nullptr, nullptr, nullptr, nullptr, nullptr, "Connection", "Accept", "Accept-Charset",
+    "Accept-Encoding", "Accept-Language", "Authorization", "Content-Encoding", "Forwarded", "From", "If-Modified-Since",
+    "Location", "Orig-URI", "Referer", "Retry-After", "Server", "Title", "User-Agent", "WWW-Authenticate",
+    "Proxy-Authenticate", "Accept-Ranges", "Set-Cookie", "Cookie", nullptr, "Refresh", "Content-Disposition", "Age",
+    "Cache-Control", "Content-Base", "Content-Location", "Content-MD5", "Content-Range", "ETag", "Host", "If-Match",
+    "If-None-Match", "If-Range", "If-Unmodified-Since", "Max-Forwards", "Proxy-Authorization", "Range",
+    "Transfer-Encoding", "Upgrade", "Vary", "Via", "Warning", "Expect", "Proxy-Connection", "Unless-Modified-Since",
+    nullptr, nullptr, nullptr, nullptr, "Proxy-Support", "Authentication-Info", "PassportURLs", "PassportConfig",
+    "X-Content-Type-Options", "P3P", "X-P2P-PeerDist", "Translate", "X-UA-Compatible", "Default-Style",
+    "X-Frame-Options", "X-XSS-Protection", "Set-Cookie2", "DNT", "Keep-Alive", "HTTP2-Settings",
+    "Strict-Transport-Security", "Sec-Token-Binding", "Include-Referred-Token-Binding-ID", "Public-Key-Pins",
+    "Public-Key-Pins-Report-Only",
+};
+int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index, std::string &out)
+{
+    bool reqh = level & 0x80000000u;   /* HTTP_QUERY_FLAG_REQUEST_HEADERS */
+    DWORD l = level & 0xFFFF;
+    DWORD idx = index ? *index : 0;
+    out.clear();
+    pthread_mutex_lock(&r->mu);
+    int rc = 1;
+    auto &hdrs = reqh ? r->headers : r->resp;
+    if (l == 45 /* REQUEST_METHOD */) { out = r->method; rc = 0; }
+    else if (l == 22 || l == 21) {   /* RAW_HEADERS_CRLF / RAW_HEADERS (NUL-separated, double NUL at the end) */
+        std::string s;
+        if (reqh) {
+            std::string path = r->url; size_t p = path.find("://"); p = p == std::string::npos ? 0 : path.find('/', p + 3);
+            s = r->method + " " + (p == std::string::npos ? "/" : path.substr(p)) + " HTTP/1.1\r\n";
+            for (auto &h : r->headers) s += h.first + ": " + h.second + "\r\n";
+            s += "\r\n";
+        } else s = r->raw;
+        if (l == 21) {
+            std::string z; size_t a = 0;
+            while (a < s.size()) { size_t e = s.find("\r\n", a); if (e == std::string::npos) e = s.size(); if (e > a) { z.append(s, a, e - a); z += '\0'; } a = e + 2; }
+            s = z;   /* the final NUL comes from the terminator */
+        }
+        out = s; rc = 0;
+    } else if (!reqh && (l == 18 || l == 19 || l == 20)) {
+        if (!r->headers_done && !r->status) rc = 1;
+        else { char b[16]; snprintf(b, sizeof b, "%ld", r->status); out = l == 18 ? r->version : l == 19 ? std::string(b) : r->status_text; rc = 0; }
+        if (idx) rc = 1;
+    } else {
+        const char *name = l == 0xFFFF ? custom : l < 96 ? query_names[l] : nullptr;
+        if (!name) rc = 2;
+        else {
+            DWORD k = 0;
+            for (auto &h : hdrs) if (!strcasecmp(h.first.c_str(), name)) { if (k++ == idx) { out = h.second; rc = 0; break; } }
+        }
+    }
+    pthread_mutex_unlock(&r->mu);
+    if (!rc && index) (*index)++;
+    return rc;
+}
+static const char *const wday[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const mon[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+bool tt_http_parse_date(const char *s, tt_systemtime *st)
+{
+    struct tm tm = {};
+    const char *e = strptime(s, "%a, %d %b %Y %H:%M:%S", &tm);    /* RFC 1123 */
+    if (!e) { tm = {}; e = strptime(s, "%A, %d-%b-%y %H:%M:%S", &tm); }   /* RFC 850 */
+    if (!e) { tm = {}; e = strptime(s, "%a %b %d %H:%M:%S %Y", &tm); }   /* asctime */
+    if (!e) return false;
+    time_t t = timegm(&tm); gmtime_r(&t, &tm);
+    st->wYear = (WORD)(tm.tm_year + 1900); st->wMonth = (WORD)(tm.tm_mon + 1); st->wDayOfWeek = (WORD)tm.tm_wday; st->wDay = (WORD)tm.tm_mday;
+    st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec; st->wMilliseconds = 0;
+    return true;
+}
+void tt_http_format_date(const tt_systemtime *st, char out[64])
+{
+    struct tm tm = {}; tm.tm_year = st->wYear - 1900; tm.tm_mon = st->wMonth - 1; tm.tm_mday = st->wDay;
+    tm.tm_hour = st->wHour; tm.tm_min = st->wMinute; tm.tm_sec = st->wSecond;
+    time_t t = timegm(&tm); gmtime_r(&t, &tm);
+    snprintf(out, 64, "%s, %02d %s %04d %02d:%02d:%02d GMT", wday[tm.tm_wday], tm.tm_mday, mon[tm.tm_mon], tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+bool tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, const std::string &text, DWORD flags)
+{
+    bool ok = true;
+    size_t a = 0;
+    while (a < text.size()) {
+        size_t e = text.find('\n', a); if (e == std::string::npos) e = text.size();
+        std::string line = trim(text.substr(a, e - a));
+        a = e + 1;
+        if (line.empty()) continue;
+        size_t c = line.find(':');
+        if (c == std::string::npos || !c) { ok = false; continue; }
+        std::string name = trim(line.substr(0, c)), value = trim(line.substr(c + 1));
+        auto it = hv.begin();
+        for (; it != hv.end(); ++it) if (!strcasecmp(it->first.c_str(), name.c_str())) break;
+        bool exists = it != hv.end();
+        if (flags & 0x80000000u) {   /* REPLACE: remove; with a value, add (ADD) */
+            if (exists) hv.erase(it);
+            if (!value.empty()) hv.emplace_back(name, value);
+        } else if (flags & 0x10000000u) {   /* ADD_IF_NEW */
+            if (exists) ok = false; else hv.emplace_back(name, value);
+        } else if (flags & (0x40000000u | 0x01000000u)) {   /* COALESCE with comma / semicolon */
+            if (exists) it->second += (flags & 0x01000000u ? "; " : ", ") + value; else hv.emplace_back(name, value);
+        } else if (exists && !(flags & 0x20000000u)) it->second = value;   /* plain: replace the value */
+        else hv.emplace_back(name, value);
+    }
+    return ok;
+}
+std::string tt_http_escape_path(const std::string &p)
+{
+    std::string r;
+    static const char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : p) {
+        if (c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}') { r += '%'; r += hex[c >> 4]; r += hex[c & 15]; }
+        else r += (char)c;
+    }
+    return r;
+}
+
+/* ---- URL splitting: offsets [begin, end) of each component ---- */
+template <class C> bool tt_url_split(const C *u, size_t n, tt_url_parts &p)
+{
+    memset(&p, 0, sizeof p);
+    size_t i = 0;
+    while (i < n && (isalnum((unsigned)u[i]) || u[i] == '+' || u[i] == '-' || u[i] == '.')) i++;
+    if (!i || i >= n || u[i] != ':') return false;
+    p.scheme[0] = 0; p.scheme[1] = i;
+    i++;
+    auto none = [&](size_t *c, size_t at) { c[0] = c[1] = at; };
+    if (i + 1 < n && u[i] == '/' && u[i + 1] == '/') {
+        p.authority = true;
+        size_t a = i + 2, e = a;
+        while (e < n && u[e] != '/' && u[e] != '?' && u[e] != '#') e++;
+        size_t at = e;   /* last '@' in the authority */
+        for (size_t k = a; k < e; k++) if (u[k] == '@') at = k;
+        size_t h = a;
+        if (at != e) {
+            size_t c = a; while (c < at && u[c] != ':') c++;
+            p.user[0] = a; p.user[1] = c;
+            if (c < at) { p.pass[0] = c + 1; p.pass[1] = at; } else none(p.pass, at);
+            h = at + 1;
+        } else { none(p.user, a); none(p.pass, a); }
+        size_t hp = h;
+        if (hp < e && u[hp] == '[') { while (hp < e && u[hp] != ']') hp++; if (hp < e) hp++; }
+        else while (hp < e && u[hp] != ':') hp++;
+        p.host[0] = h; p.host[1] = hp;
+        if (hp < e && u[hp] == ':') { p.port[0] = hp + 1; p.port[1] = e; } else none(p.port, e);
+        i = e;
+    } else { none(p.user, i); none(p.pass, i); none(p.host, i); none(p.port, i); }
+    size_t q = i; while (q < n && u[q] != '?' && u[q] != '#') q++;
+    p.path[0] = i; p.path[1] = q;
+    p.extra[0] = q; p.extra[1] = n;
+    return true;
+}
+template bool tt_url_split<char>(const char *, size_t, tt_url_parts &);
+template bool tt_url_split<WCHAR>(const WCHAR *, size_t, tt_url_parts &);
+
+/* ---- async worker ---- */
+typedef HANDLE (WINAPI *CreateThread_fn)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+typedef BOOL (WINAPI *CloseHandle_fn)(HANDLE);
+tt_http_worker::tt_http_worker() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
+static WINAPI DWORD worker_main(void *p)
+{
+    tt_http_worker *w = (tt_http_worker *)p;
+    pthread_mutex_lock(&w->mu);
+    for (;;) {
+        while (w->q.empty() && !w->quit) pthread_cond_wait(&w->cv, &w->mu);
+        if (w->q.empty()) break;
+        std::function<void()> f = std::move(w->q.front());
+        w->q.pop_front();
+        pthread_mutex_unlock(&w->mu);
+        f();
+        pthread_mutex_lock(&w->mu);
+    }
+    std::function<void()> last = std::move(w->on_exit);
+    pthread_mutex_unlock(&w->mu);
+    if (last) last();   /* may free the worker */
+    return 0;
+}
+void tt_http_worker::post(std::function<void()> f)
+{
+    pthread_mutex_lock(&mu);
+    q.push_back(std::move(f));
+    bool start = !running;
+    running = true;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    if (start) {
+        static CreateThread_fn ct = (CreateThread_fn)tt_builtin_lookup("kernel32", "CreateThread");
+        static CloseHandle_fn ch = (CloseHandle_fn)tt_builtin_lookup("kernel32", "CloseHandle");
+        HANDLE t = ct(nullptr, 0, worker_main, this, 0, nullptr);
+        if (t) ch(t);
+    }
+}
+void tt_http_worker::finish(std::function<void()> last)
+{
+    pthread_mutex_lock(&mu);
+    if (!running) { pthread_mutex_unlock(&mu); last(); return; }
+    on_exit = std::move(last);
+    quit = true;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+}

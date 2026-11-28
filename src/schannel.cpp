@@ -1,0 +1,561 @@
+/*
+ * SSPI with the Schannel package (secur32 / sspicli / security.dll) on the host's OpenSSL:
+ * TLS client contexts the way Windows programs drive them -- InitializeSecurityContext exchanges
+ * handshake tokens, EncryptMessage / DecryptMessage work on stream buffers (STREAM_HEADER, DATA,
+ * STREAM_TRAILER, EXTRA/MISSING), ApplyControlToken(SCHANNEL_SHUTDOWN) sends close_notify.
+ *
+ * Like Windows 10's Schannel, TLS 1.0-1.2 unless the credentials ask for TLS 1.3 (TLS 1.3 sends
+ * post-handshake messages many Schannel clients do not expect). Only AEAD cipher suites are
+ * offered, so a record is header + ciphertext of the plaintext's length + tag, the layout the
+ * stream buffers describe. Server certificates are verified against the host's CA store and the
+ * target name unless the program validates them itself (SCH_CRED_MANUAL_CRED_VALIDATION or
+ * ISC_REQ_MANUAL_CRED_VALIDATION); SECPKG_ATTR_REMOTE_CERT_CONTEXT returns a crypt32 context whose
+ * store holds the chain the server sent. Client certificates, servers (AcceptSecurityContext),
+ * ALPN and NTLM/Kerberos/Negotiate are not implemented.
+ */
+#include "titania.h"
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#include <string>
+#include <vector>
+
+typedef LONG SECURITY_STATUS;
+#define SEC_E_OK                   0
+#define SEC_I_CONTINUE_NEEDED      0x00090312
+#define SEC_I_CONTEXT_EXPIRED      0x00090317
+#define SEC_I_RENEGOTIATE          0x00090321
+#define SEC_E_INSUFFICIENT_MEMORY  ((LONG)0x80090300)
+#define SEC_E_INVALID_HANDLE       ((LONG)0x80090301)
+#define SEC_E_UNSUPPORTED_FUNCTION ((LONG)0x80090302)
+#define SEC_E_TARGET_UNKNOWN       ((LONG)0x80090303)
+#define SEC_E_INTERNAL_ERROR       ((LONG)0x80090304)
+#define SEC_E_SECPKG_NOT_FOUND     ((LONG)0x80090305)
+#define SEC_E_INVALID_TOKEN        ((LONG)0x80090308)
+#define SEC_E_NO_CREDENTIALS       ((LONG)0x8009030E)
+#define SEC_E_MESSAGE_ALTERED      ((LONG)0x8009030F)
+#define SEC_E_INCOMPLETE_MESSAGE   ((LONG)0x80090318)
+#define SEC_E_BUFFER_TOO_SMALL     ((LONG)0x80090321)
+#define SEC_E_WRONG_PRINCIPAL      ((LONG)0x80090322)
+#define SEC_E_UNTRUSTED_ROOT       ((LONG)0x80090325)
+#define SEC_E_ILLEGAL_MESSAGE      ((LONG)0x80090326)
+#define SEC_E_CERT_UNKNOWN         ((LONG)0x80090327)
+#define SEC_E_CERT_EXPIRED         ((LONG)0x80090328)
+#define SEC_E_DECRYPT_FAILURE      ((LONG)0x80090330)
+#define SEC_E_ALGORITHM_MISMATCH   ((LONG)0x80090331)
+#define SEC_E_INVALID_PARAMETER    ((LONG)0x8009035D)
+
+enum { SECBUFFER_EMPTY = 0, SECBUFFER_DATA = 1, SECBUFFER_TOKEN = 2, SECBUFFER_MISSING = 4, SECBUFFER_EXTRA = 5,
+       SECBUFFER_STREAM_TRAILER = 6, SECBUFFER_STREAM_HEADER = 7, SECBUFFER_ALERT = 17 };
+struct SecBuffer { ULONG cbBuffer, BufferType; void *pvBuffer; };
+struct SecBufferDesc { ULONG ulVersion, cBuffers; SecBuffer *pBuffers; };
+struct SecHandle { ULONG_PTR dwLower, dwUpper; };
+struct SecPkgInfoW { ULONG fCapabilities; USHORT wVersion, wRPCID; ULONG cbMaxToken; WCHAR *Name, *Comment; };
+struct SecPkgInfoA { ULONG fCapabilities; USHORT wVersion, wRPCID; ULONG cbMaxToken; char *Name, *Comment; };
+struct StreamSizes { ULONG cbHeader, cbTrailer, cbMaximumMessage, cBuffers, cbBlockSize; };
+struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHash, dwHashStrength, aiExch, dwExchStrength; };
+
+#define ISC_REQ_ALLOCATE_MEMORY      0x00000100
+#define ISC_REQ_MANUAL_CRED_VALIDATION 0x00080000
+#define ISC_RET_ALLOCATED_MEMORY     0x00000100
+#define SCH_CRED_MANUAL_CRED_VALIDATION 0x00000008
+#define SP_PROT_TLS1_0_CLIENT 0x00000080
+#define SP_PROT_TLS1_1_CLIENT 0x00000200
+#define SP_PROT_TLS1_2_CLIENT 0x00000800
+#define SP_PROT_TLS1_3_CLIENT 0x00002000
+
+namespace {
+constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458;
+struct sch_cred { SSL_CTX *ssl_ctx; bool manual; int min_ver, max_ver; };
+struct sch_ctx {
+    sch_cred *cred; SSL *ssl; BIO *rb, *wb;
+    bool done = false, manual = false, shutdown = false, closed = false;
+    std::string target;
+};
+sch_cred *get_cred(SecHandle *h) { return h && h->dwUpper == CRED_MAGIC ? (sch_cred *)h->dwLower : nullptr; }
+sch_ctx *get_ctx(SecHandle *h) { return h && h->dwUpper == CTX_MAGIC ? (sch_ctx *)h->dwLower : nullptr; }
+ULONG btype(const SecBuffer &b) { return b.BufferType & 0x0FFFFFFF; }
+SecBuffer *find(SecBufferDesc *d, ULONG type) { if (d) for (ULONG i = 0; i < d->cBuffers; i++) if (btype(d->pBuffers[i]) == type) return &d->pBuffers[i]; return nullptr; }
+bool is_schannel(const std::string &n)
+{
+    return !strcasecmp(n.c_str(), "Microsoft Unified Security Protocol Provider") || !strcasecmp(n.c_str(), "Schannel") ||
+           !strcasecmp(n.c_str(), "Default TLS SSP") || !strcasecmp(n.c_str(), "Microsoft TLS 1.0");
+}
+std::string u8(const WCHAR *w) { if (!w) return ""; tt::U8 s(w); return s.c_str() ? s.c_str() : ""; }
+/* bytes of complete TLS records at the start of p; *need: bytes still missing for the next one */
+size_t complete_records(const uint8_t *p, size_t n, size_t *need)
+{
+    size_t used = 0;
+    *need = 0;
+    while (n - used >= 5) {
+        size_t len = 5 + ((size_t)p[used + 3] << 8 | p[used + 4]);
+        if (n - used < len) { *need = len - (n - used); return used; }
+        used += len;
+    }
+    if (n - used) *need = 5 - (n - used);
+    return used;
+}
+/* the next record only */
+size_t first_record(const uint8_t *p, size_t n, size_t *need)
+{
+    *need = 0;
+    if (n < 5) { *need = 5 - n; return 0; }
+    size_t len = 5 + ((size_t)p[3] << 8 | p[4]);
+    if (n < len) { *need = len - n; return 0; }
+    return len;
+}
+SECURITY_STATUS verify_error(SSL *ssl)
+{
+    long v = SSL_get_verify_result(ssl);
+    switch (v) {
+    case X509_V_OK: return SEC_E_ILLEGAL_MESSAGE;
+    case X509_V_ERR_HOSTNAME_MISMATCH: return SEC_E_WRONG_PRINCIPAL;
+    case X509_V_ERR_CERT_HAS_EXPIRED: case X509_V_ERR_CERT_NOT_YET_VALID: return SEC_E_CERT_EXPIRED;
+    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+    case X509_V_ERR_CERT_UNTRUSTED: return SEC_E_UNTRUSTED_ROOT;
+    default: return SEC_E_CERT_UNKNOWN;
+    }
+}
+/* the TLS record's fixed overhead for the negotiated cipher: header part and trailer part */
+void record_overhead(SSL *ssl, ULONG *hdr, ULONG *trl)
+{
+    const SSL_CIPHER *c = SSL_get_current_cipher(ssl);
+    bool tls13 = SSL_version(ssl) == TLS1_3_VERSION;
+    bool chacha = c && strstr(SSL_CIPHER_get_name(c), "CHACHA20");
+    *hdr = 5 + (tls13 || chacha ? 0 : 8);   /* TLS 1.2 AES-GCM: explicit 8-byte nonce */
+    *trl = 16 + (tls13 ? 1 : 0);            /* tag (+ TLS 1.3's inner content type) */
+}
+void *out_alloc(size_t n) { return malloc(n ? n : 1); }   /* FreeContextBuffer frees */
+
+SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHandle *out, int64_t *expiry)
+{
+    if (!is_schannel(package)) return SEC_E_SECPKG_NOT_FOUND;
+    if (!out) return SEC_E_INVALID_PARAMETER;
+    if (!(use & 2 /* SECPKG_CRED_OUTBOUND */)) { TT_FIXME("Schannel: server credentials not implemented\n"); return SEC_E_NO_CREDENTIALS; }
+    DWORD flags = 0, protocols = 0;
+    if (auth) {
+        DWORD ver = *(DWORD *)auth;
+        if (ver == 4 /* SCHANNEL_CRED_VERSION */) {
+            /* dwVersion, cCreds, paCred, hRootStore, cMappers, aphMappers, cSupportedAlgs, palgSupportedAlgs, grbitEnabledProtocols, ... dwFlags */
+            uint8_t *p = (uint8_t *)auth;
+            size_t ptr = sizeof(void *);
+            size_t off_prot = 8 + ptr + ptr + 4 + (TT_64 ? 4 : 0) + ptr + 4 + (TT_64 ? 4 : 0) + ptr;
+            protocols = *(DWORD *)(p + off_prot);
+            flags = *(DWORD *)(p + off_prot + 16);
+        } else if (ver == 5 /* SCH_CREDENTIALS_VERSION */) {
+            /* dwVersion, dwCredFormat, cCreds, paCred, hRootStore, cMappers, aphMappers, dwSessionLifespan, dwFlags */
+            uint8_t *p = (uint8_t *)auth;
+            size_t ptr = sizeof(void *);
+            size_t off = 12 + (TT_64 ? 4 : 0) + ptr + ptr + 4 + (TT_64 ? 4 : 0) + ptr + 4;
+            flags = *(DWORD *)(p + off);
+        }
+    }
+    sch_cred *c = new sch_cred;
+    c->manual = flags & SCH_CRED_MANUAL_CRED_VALIDATION;
+    c->min_ver = TLS1_VERSION; c->max_ver = TLS1_2_VERSION;
+    if (protocols) {   /* explicit protocol set */
+        if (protocols & SP_PROT_TLS1_3_CLIENT) c->max_ver = TLS1_3_VERSION;
+        c->min_ver = protocols & SP_PROT_TLS1_0_CLIENT ? TLS1_VERSION : protocols & SP_PROT_TLS1_1_CLIENT ? TLS1_1_VERSION :
+                     protocols & SP_PROT_TLS1_2_CLIENT ? TLS1_2_VERSION : TLS1_3_VERSION;
+        if (!(protocols & (SP_PROT_TLS1_3_CLIENT | SP_PROT_TLS1_2_CLIENT)) && (protocols & SP_PROT_TLS1_1_CLIENT)) c->max_ver = TLS1_1_VERSION;
+    }
+    c->ssl_ctx = SSL_CTX_new(TLS_client_method());
+    if (!c->ssl_ctx) { delete c; return SEC_E_INTERNAL_ERROR; }
+    SSL_CTX_set_min_proto_version(c->ssl_ctx, c->min_ver);
+    SSL_CTX_set_max_proto_version(c->ssl_ctx, c->max_ver);
+    SSL_CTX_set_cipher_list(c->ssl_ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:RSA+AESGCM:@SECLEVEL=1");
+    SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_default_verify_paths(c->ssl_ctx);
+    SSL_CTX_set_mode(c->ssl_ctx, SSL_MODE_RELEASE_BUFFERS);
+    out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
+    if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFll;
+    TT_TRACE("Schannel: credentials (TLS %x-%x, %s validation)\n", c->min_ver, c->max_ver, c->manual ? "manual" : "automatic");
+    return SEC_E_OK;
+}
+
+/* handshake (and shutdown) tokens */
+SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &target, ULONG req, SecBufferDesc *in, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
+{
+    sch_ctx *c = get_ctx(ctx);
+    if (!c) {
+        sch_cred *cr = get_cred(cred);
+        if (!cr) return SEC_E_INVALID_HANDLE;
+        c = new sch_ctx;
+        c->cred = cr; c->target = target;
+        c->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
+        c->ssl = SSL_new(cr->ssl_ctx);
+        c->rb = BIO_new(BIO_s_mem()); c->wb = BIO_new(BIO_s_mem());
+        SSL_set_bio(c->ssl, c->rb, c->wb);
+        SSL_set_connect_state(c->ssl);
+        bool ip = !target.empty() && (strspn(target.c_str(), "0123456789.") == target.size() || target.find(':') != std::string::npos);
+        if (!target.empty() && !ip) SSL_set_tlsext_host_name(c->ssl, target.c_str());
+        if (!c->manual) {
+            SSL_set_verify(c->ssl, SSL_VERIFY_PEER, nullptr);
+            if (!target.empty()) { if (ip) X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl), target.c_str()); else X509_VERIFY_PARAM_set1_host(SSL_get0_param(c->ssl), target.c_str(), 0); }
+        }
+        if (newctx) { newctx->dwLower = (ULONG_PTR)c; newctx->dwUpper = CTX_MAGIC; }
+        TT_TRACE("Schannel: handshake with %s\n", target.c_str());
+    } else if (newctx && newctx != ctx) *newctx = *ctx;
+
+    SecBuffer *tin = find(in, SECBUFFER_TOKEN);
+    size_t extra = 0;
+    if (tin && tin->cbBuffer && tin->pvBuffer && !c->shutdown) {
+        size_t need, used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
+        if (!used) {
+            if (in && in->cBuffers > 1 && btype(in->pBuffers[1]) == SECBUFFER_EMPTY) { in->pBuffers[1].BufferType = SECBUFFER_MISSING; in->pBuffers[1].cbBuffer = (ULONG)need; }
+            return SEC_E_INCOMPLETE_MESSAGE;
+        }
+        BIO_write(c->rb, tin->pvBuffer, (int)used);
+        extra = tin->cbBuffer - used;
+    }
+    SECURITY_STATUS st;
+    if (c->shutdown) {   /* after ApplyControlToken(SCHANNEL_SHUTDOWN): the close_notify alert */
+        SSL_shutdown(c->ssl);
+        c->closed = true;
+        st = SEC_E_OK;
+    } else {
+        ERR_clear_error();
+        int r = SSL_do_handshake(c->ssl);
+        if (r == 1) { st = SEC_E_OK; c->done = true; }
+        else {
+            int e = SSL_get_error(c->ssl, r);
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) st = SEC_I_CONTINUE_NEEDED;
+            else {
+                st = verify_error(c->ssl);
+                char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
+                tt_log("Schannel: handshake with %s failed: %s (verify %ld)\n", c->target.c_str(), buf, SSL_get_verify_result(c->ssl));
+            }
+        }
+    }
+    /* output token: what OpenSSL wants to send (also an alert after a failure) */
+    size_t pending = BIO_ctrl_pending(c->wb);
+    SecBuffer *tout = find(out, SECBUFFER_TOKEN);
+    if (!tout && (tout = find(out, SECBUFFER_EMPTY))) tout->BufferType = SECBUFFER_TOKEN;   /* Schannel accepts an EMPTY buffer for the token */
+    if (tout) {
+        if (req & ISC_REQ_ALLOCATE_MEMORY) {
+            tout->pvBuffer = pending ? out_alloc(pending) : nullptr;
+            tout->cbBuffer = (ULONG)BIO_read(c->wb, tout->pvBuffer, (int)pending > 0 ? (int)pending : 0);
+            if ((LONG)tout->cbBuffer < 0) tout->cbBuffer = 0;
+        } else if (pending > tout->cbBuffer) { tout->cbBuffer = (ULONG)pending; return SEC_E_BUFFER_TOO_SMALL; }
+        else { int n = pending ? BIO_read(c->wb, tout->pvBuffer, (int)pending) : 0; tout->cbBuffer = n > 0 ? (ULONG)n : 0; }
+    }
+    if (extra && in && in->cBuffers > 1) {   /* bytes past the handshake: the program passes them to DecryptMessage */
+        in->pBuffers[1].BufferType = SECBUFFER_EXTRA;
+        in->pBuffers[1].cbBuffer = (ULONG)extra;
+    }
+    /* the ISC_RET_* bits mirror the ISC_REQ_* bits Schannel honours (clients compare them) */
+    if (attr) *attr = (req & 0x0009C1FF) | 0x8000 /* STREAM */;
+    if (st == SEC_E_OK && c->done && !c->closed) {
+        const SSL_CIPHER *ci = SSL_get_current_cipher(c->ssl);
+        TT_TRACE("Schannel: %s connected, %s %s\n", c->target.c_str(), SSL_get_version(c->ssl), ci ? SSL_CIPHER_get_name(ci) : "?");
+    }
+    return st;
+}
+
+SECURITY_STATUS encrypt(SecHandle *h, SecBufferDesc *d)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c || !c->done) return SEC_E_INVALID_HANDLE;
+    SecBuffer *hb = find(d, SECBUFFER_STREAM_HEADER), *db = find(d, SECBUFFER_DATA), *tb = find(d, SECBUFFER_STREAM_TRAILER);
+    if (!hb || !db || !tb) return SEC_E_INVALID_TOKEN;
+    ULONG hdr, trl; record_overhead(c->ssl, &hdr, &trl);
+    if (db->cbBuffer > 16384) return SEC_E_INVALID_PARAMETER;
+    if (hb->cbBuffer < hdr || tb->cbBuffer < trl) return SEC_E_BUFFER_TOO_SMALL;
+    if (db->cbBuffer && SSL_write(c->ssl, db->pvBuffer, (int)db->cbBuffer) <= 0) return SEC_E_INTERNAL_ERROR;
+    size_t n = BIO_ctrl_pending(c->wb);
+    std::vector<uint8_t> rec(n);
+    if (n) BIO_read(c->wb, rec.data(), (int)n);
+    if (n != hdr + db->cbBuffer + trl) { tt_log("Schannel: record layout %zu != %u+%u+%u\n", n, hdr, db->cbBuffer, trl); return SEC_E_INTERNAL_ERROR; }
+    memcpy(hb->pvBuffer, rec.data(), hdr); hb->cbBuffer = hdr;
+    memcpy(db->pvBuffer, rec.data() + hdr, db->cbBuffer);
+    memcpy(tb->pvBuffer, rec.data() + hdr + db->cbBuffer, trl); tb->cbBuffer = trl;
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c || !d) return SEC_E_INVALID_HANDLE;
+    SecBuffer *db = find(d, SECBUFFER_DATA);
+    if (!db || !db->pvBuffer) return SEC_E_INVALID_TOKEN;
+    uint8_t *p = (uint8_t *)db->pvBuffer;
+    size_t total = db->cbBuffer, need;
+    size_t len = first_record(p, total, &need);
+    if (!len) {
+        for (ULONG i = 0; i < d->cBuffers; i++) if (btype(d->pBuffers[i]) == SECBUFFER_EMPTY) { d->pBuffers[i].BufferType = SECBUFFER_MISSING; d->pBuffers[i].cbBuffer = (ULONG)need; break; }
+        return SEC_E_INCOMPLETE_MESSAGE;
+    }
+    if (d->cBuffers < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
+    BIO_write(c->rb, p, (int)len);
+    uint8_t plain[16384 + 256];
+    size_t got = 0;
+    SECURITY_STATUS st = SEC_E_OK;
+    for (;;) {
+        ERR_clear_error();
+        int r = SSL_read(c->ssl, plain + got, (int)(sizeof plain - got));
+        if (r > 0) { got += (size_t)r; continue; }
+        int e = SSL_get_error(c->ssl, r);
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;   /* the record is used up */
+        if (e == SSL_ERROR_ZERO_RETURN) { st = SEC_I_CONTEXT_EXPIRED; break; }   /* close_notify */
+        char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
+        tt_log("Schannel: DecryptMessage: %s\n", buf);
+        return SEC_E_DECRYPT_FAILURE;
+    }
+    BIO_ctrl_pending(c->wb) ? (void)BIO_reset(c->wb) : (void)0;   /* nothing the program could send now (e.g. a key update answer) */
+    /* in place, like Schannel: header, plaintext, trailer, then the bytes of the next records */
+    ULONG hdr = 5;
+    if (got > len - hdr) got = len - hdr;
+    memmove(p + hdr, plain, got);
+    SecBuffer *b = d->pBuffers;
+    ULONG nb = d->cBuffers;
+    if (nb < 4) return SEC_E_INVALID_TOKEN;
+    b[0].BufferType = SECBUFFER_STREAM_HEADER; b[0].pvBuffer = p; b[0].cbBuffer = hdr;
+    b[1].BufferType = SECBUFFER_DATA; b[1].pvBuffer = p + hdr; b[1].cbBuffer = (ULONG)got;
+    b[2].BufferType = SECBUFFER_STREAM_TRAILER; b[2].pvBuffer = p + hdr + got; b[2].cbBuffer = (ULONG)(len - hdr - got);
+    if (total > len) { b[3].BufferType = SECBUFFER_EXTRA; b[3].pvBuffer = p + len; b[3].cbBuffer = (ULONG)(total - len); }
+    else { b[3].BufferType = SECBUFFER_EMPTY; b[3].pvBuffer = nullptr; b[3].cbBuffer = 0; }
+    return st;
+}
+
+/* SECPKG_ATTR_REMOTE_CERT_CONTEXT: the leaf as a crypt32 context; its store holds the server's chain */
+void *remote_cert(sch_ctx *c)
+{
+    typedef void *(WINAPI *open_fn)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
+    typedef BOOL (WINAPI *add_fn)(void *, DWORD, const BYTE *, DWORD, DWORD, void **);
+    typedef BOOL (WINAPI *close_fn)(void *, DWORD);
+    open_fn open = (open_fn)tt_builtin_lookup("crypt32", "CertOpenStore");
+    add_fn add = (add_fn)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
+    close_fn close = (close_fn)tt_builtin_lookup("crypt32", "CertCloseStore");
+    X509 *leaf = SSL_get1_peer_certificate(c->ssl);
+    if (!leaf || !open || !add) { if (leaf) X509_free(leaf); return nullptr; }
+    void *store = open((const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);
+    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(c->ssl);
+    for (int i = 0; chain && i < sk_X509_num(chain); i++) {
+        X509 *x = sk_X509_value(chain, i);
+        if (!X509_cmp(x, leaf)) continue;
+        unsigned char *der = nullptr; int n = i2d_X509(x, &der);
+        if (n > 0) add(store, 0x10001, der, (DWORD)n, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr);
+        OPENSSL_free(der);
+    }
+    unsigned char *der = nullptr; int n = i2d_X509(leaf, &der);
+    void *ctx = nullptr;
+    if (n > 0) add(store, 0x10001, der, (DWORD)n, 4, &ctx);
+    OPENSSL_free(der);
+    X509_free(leaf);
+    if (close) close(store, 0);   /* the context keeps the store alive */
+    return ctx;
+}
+SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    if (!buf) return SEC_E_INVALID_PARAMETER;
+    switch (attr) {
+    case 4: {   /* SECPKG_ATTR_STREAM_SIZES */
+        if (!c->done) return SEC_E_INVALID_HANDLE;
+        StreamSizes *s = (StreamSizes *)buf;
+        record_overhead(c->ssl, &s->cbHeader, &s->cbTrailer);
+        s->cbMaximumMessage = 16384; s->cBuffers = 4; s->cbBlockSize = 1;
+        return SEC_E_OK;
+    }
+    case 0x5a: {   /* SECPKG_ATTR_CONNECTION_INFO */
+        if (!c->done) return SEC_E_INVALID_HANDLE;
+        ConnectionInfo *ci = (ConnectionInfo *)buf;
+        memset(ci, 0, sizeof *ci);
+        int v = SSL_version(c->ssl);
+        ci->dwProtocol = v == TLS1_3_VERSION ? SP_PROT_TLS1_3_CLIENT : v == TLS1_2_VERSION ? SP_PROT_TLS1_2_CLIENT : v == TLS1_1_VERSION ? SP_PROT_TLS1_1_CLIENT : SP_PROT_TLS1_0_CLIENT;
+        const SSL_CIPHER *cp = SSL_get_current_cipher(c->ssl);
+        int bits = cp ? SSL_CIPHER_get_bits(cp, nullptr) : 0;
+        const char *name = cp ? SSL_CIPHER_get_name(cp) : "";
+        ci->aiCipher = strstr(name, "CHACHA") ? 0 : bits == 256 ? 0x6610 /* CALG_AES_256 */ : 0x660e /* CALG_AES_128 */;
+        ci->dwCipherStrength = (DWORD)bits;
+        ci->aiHash = strstr(name, "SHA384") ? 0x800d : 0x800c; ci->dwHashStrength = strstr(name, "SHA384") ? 384 : 256;
+        ci->aiExch = strstr(name, "ECDHE") || v == TLS1_3_VERSION ? 0xae06 /* CALG_ECDH_EPHEM */ : strstr(name, "DHE") ? 0xaa02 : 0xa400;
+        ci->dwExchStrength = 256;
+        return SEC_E_OK;
+    }
+    case 0x53: case 0x54: {   /* SECPKG_ATTR_REMOTE_CERT_CONTEXT, LOCAL_CERT_CONTEXT */
+        if (attr == 0x54) { *(void **)buf = nullptr; return SEC_E_NO_CREDENTIALS; }
+        void *cert = remote_cert(c);
+        *(void **)buf = cert;
+        return cert ? SEC_E_OK : SEC_E_NO_CREDENTIALS;
+    }
+    case 0x23: {   /* SECPKG_ATTR_APPLICATION_PROTOCOL: no ALPN negotiated */
+        memset(buf, 0, 8 + 256);
+        return SEC_E_OK;
+    }
+    case 0: {   /* SECPKG_ATTR_SIZES */
+        ULONG *s = (ULONG *)buf; s[0] = 0; s[1] = 16384; s[2] = 1; s[3] = 0;
+        return SEC_E_OK;
+    }
+    case 10: {   /* SECPKG_ATTR_PACKAGE_INFO */
+        (void)wide;
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    }
+    }
+    TT_TRACE("Schannel: QueryContextAttributes(%#x) not supported\n", attr);
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+} // namespace
+
+/* ---- package information ---- */
+static const char *const PKG_NAME = "Microsoft Unified Security Protocol Provider";
+static const char *const PKG_COMMENT = "Schannel Security Package";
+template <class P, class C> static P *pkg_info(int count)
+{
+    /* one block: the structs, then the strings (FreeContextBuffer frees it) */
+    const char *names[2] = { PKG_NAME, "Schannel" };
+    size_t sz = sizeof(P) * count;
+    for (int i = 0; i < count; i++) sz += (strlen(names[i]) + strlen(PKG_COMMENT) + 2) * sizeof(C);
+    P *p = (P *)calloc(1, sz);
+    C *s = (C *)(p + count);
+    for (int i = 0; i < count; i++) {
+        p[i].fCapabilities = 0x107b3; p[i].wVersion = 1; p[i].wRPCID = 14; p[i].cbMaxToken = 0x6000;
+        p[i].Name = s; for (const char *q = names[i]; *q; q++) *s++ = (C)*q; *s++ = 0;
+        p[i].Comment = s; for (const char *q = PKG_COMMENT; *q; q++) *s++ = (C)*q; *s++ = 0;
+    }
+    return p;
+}
+static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
+{
+    if (!info) return SEC_E_INVALID_PARAMETER;
+    *info = nullptr;
+    if (!is_schannel(u8(name))) return SEC_E_SECPKG_NOT_FOUND;
+    *info = pkg_info<SecPkgInfoW, WCHAR>(1);
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, SecPkgInfoA **info)
+{
+    if (!info) return SEC_E_INVALID_PARAMETER;
+    *info = nullptr;
+    if (!name || !is_schannel(name)) return SEC_E_SECPKG_NOT_FOUND;
+    *info = pkg_info<SecPkgInfoA, char>(1);
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesW(ULONG *n, SecPkgInfoW **info) { if (!n || !info) return SEC_E_INVALID_PARAMETER; *n = 2; *info = pkg_info<SecPkgInfoW, WCHAR>(2); return SEC_E_OK; }
+static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesA(ULONG *n, SecPkgInfoA **info) { if (!n || !info) return SEC_E_INVALID_PARAMETER; *n = 2; *info = pkg_info<SecPkgInfoA, char>(2); return SEC_E_OK; }
+static WINAPI SECURITY_STATUS tt_FreeContextBuffer(void *p) { free(p); return SEC_E_OK; }
+
+/* ---- credentials and contexts ---- */
+static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleW(const WCHAR *principal, const WCHAR *package, ULONG use, void *logon, void *auth, void *fn, void *arg, SecHandle *cred, int64_t *expiry)
+{ (void)principal; (void)logon; (void)fn; (void)arg; return acquire(u8(package), use, auth, cred, expiry); }
+static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleA(const char *principal, const char *package, ULONG use, void *logon, void *auth, void *fn, void *arg, SecHandle *cred, int64_t *expiry)
+{ (void)principal; (void)logon; (void)fn; (void)arg; return acquire(package ? package : "", use, auth, cred, expiry); }
+static WINAPI SECURITY_STATUS tt_FreeCredentialsHandle(SecHandle *h)
+{
+    sch_cred *c = get_cred(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    SSL_CTX_free(c->ssl_ctx);   /* reference-counted: live contexts keep it */
+    h->dwUpper = 0;
+    delete c;
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_QueryCredentialsAttributesW(SecHandle *h, ULONG attr, void *buf)
+{
+    sch_cred *c = get_cred(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    if (attr == 0x58 /* SECPKG_ATTR_SUPPORTED_PROTOCOLS */ && buf) {
+        DWORD p = 0;
+        if (c->min_ver <= TLS1_VERSION) p |= SP_PROT_TLS1_0_CLIENT;
+        if (c->min_ver <= TLS1_1_VERSION && c->max_ver >= TLS1_1_VERSION) p |= SP_PROT_TLS1_1_CLIENT;
+        if (c->max_ver >= TLS1_2_VERSION) p |= SP_PROT_TLS1_2_CLIENT;
+        if (c->max_ver >= TLS1_3_VERSION) p |= SP_PROT_TLS1_3_CLIENT;
+        *(DWORD *)buf = p;
+        return SEC_E_OK;
+    }
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+static SECURITY_STATUS traced_initialize(SecHandle *cred, SecHandle *ctx, const std::string &target, ULONG req, SecBufferDesc *in, SecHandle *nctx, SecBufferDesc *out, ULONG *attr)
+{
+    SecBuffer *tin = find(in, SECBUFFER_TOKEN);
+    ULONG inlen = tin ? tin->cbBuffer : 0;
+    SecBuffer *tout = find(out, SECBUFFER_TOKEN);
+    ULONG outcap = tout ? tout->cbBuffer : 0;
+    SECURITY_STATUS st = initialize(cred, ctx, target, req, in, nctx, out, attr);
+    if (tt_debug > 1) {
+        ULONG extra = in && in->cBuffers > 1 && btype(in->pBuffers[1]) == SECBUFFER_EXTRA ? in->pBuffers[1].cbBuffer : 0;
+        TT_TRACE("Schannel: ISC(%s) req %#x in %u (bufs %u) out %u/%u (%u bufs) -> %#x extra %u\n", target.c_str(), req, inlen, in ? in->cBuffers : 0,
+                 tout ? tout->cbBuffer : 0, outcap, out ? out->cBuffers : 0, (unsigned)st, extra);
+    }
+    return st;
+}
+static WINAPI SECURITY_STATUS tt_InitializeSecurityContextW(SecHandle *cred, SecHandle *ctx, const WCHAR *target, ULONG req, ULONG r1, ULONG rep, SecBufferDesc *in, ULONG r2, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
+{ (void)r1; (void)rep; (void)r2; if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFll; return traced_initialize(cred, ctx, u8(target), req, in, nctx, out, attr); }
+static WINAPI SECURITY_STATUS tt_InitializeSecurityContextA(SecHandle *cred, SecHandle *ctx, const char *target, ULONG req, ULONG r1, ULONG rep, SecBufferDesc *in, ULONG r2, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
+{ (void)r1; (void)rep; (void)r2; if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFll; return traced_initialize(cred, ctx, target ? target : "", req, in, nctx, out, attr); }
+static WINAPI SECURITY_STATUS tt_AcceptSecurityContext(SecHandle *cred, SecHandle *ctx, SecBufferDesc *in, ULONG req, ULONG rep, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
+{ (void)cred; (void)ctx; (void)in; (void)req; (void)rep; (void)nctx; (void)out; (void)attr; (void)expiry; TT_FIXME("AcceptSecurityContext: TLS servers not implemented\n"); return SEC_E_UNSUPPORTED_FUNCTION; }
+static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    SSL_free(c->ssl);   /* frees both BIOs */
+    h->dwUpper = 0;
+    delete c;
+    return SEC_E_OK;
+}
+static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *in)
+{
+    sch_ctx *c = get_ctx(h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    SecBuffer *t = find(in, SECBUFFER_TOKEN);
+    if (t && t->cbBuffer >= 4 && *(DWORD *)t->pvBuffer == 1 /* SCHANNEL_SHUTDOWN */) { c->shutdown = true; return SEC_E_OK; }
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+static WINAPI SECURITY_STATUS tt_QueryContextAttributesW(SecHandle *h, ULONG attr, void *buf) { SECURITY_STATUS st = query_attr(h, attr, buf, true); if (tt_debug > 1) TT_TRACE("Schannel: QueryContextAttributes(%#x) -> %#x\n", attr, (unsigned)st); return st; }
+static WINAPI SECURITY_STATUS tt_QueryContextAttributesA(SecHandle *h, ULONG attr, void *buf) { return query_attr(h, attr, buf, false); }
+static WINAPI SECURITY_STATUS tt_SetContextAttributesW(SecHandle *h, ULONG attr, void *buf, ULONG n) { (void)attr; (void)buf; (void)n; return get_ctx(h) ? SEC_E_OK : SEC_E_INVALID_HANDLE; }
+static void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
+{
+    if (tt_debug < 2 || !d) return;
+    char b[256]; int o = 0;
+    for (ULONG i = 0; i < d->cBuffers && o < 200; i++) o += snprintf(b + o, sizeof b - o, " [%u:%u]", btype(d->pBuffers[i]), d->pBuffers[i].cbBuffer);
+    TT_TRACE("Schannel: %s ->%#x%s\n", what, (unsigned)st, b);
+}
+static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq) { (void)qop; (void)seq; SECURITY_STATUS st = encrypt(h, d); trace_bufs("EncryptMessage", d, st); return st; }
+static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
+{
+    (void)seq; if (qop) *qop = 0;
+    if (tt_debug > 1) trace_bufs("DecryptMessage in", d, 0);
+    SECURITY_STATUS st = decrypt(h, d); trace_bufs("DecryptMessage", d, st); return st;
+}
+static WINAPI SECURITY_STATUS tt_CompleteAuthToken(SecHandle *h, SecBufferDesc *d) { (void)h; (void)d; return SEC_E_OK; }
+static WINAPI SECURITY_STATUS tt_unsupported_sspi(void) { return SEC_E_UNSUPPORTED_FUNCTION; }
+
+/* InitSecurityInterface: the dispatch table (SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION_4 layout) */
+struct SecurityFunctionTable {
+    ULONG dwVersion;
+    void *EnumerateSecurityPackages, *QueryCredentialsAttributes, *AcquireCredentialsHandle, *FreeCredentialsHandle, *Reserved2,
+         *InitializeSecurityContext, *AcceptSecurityContext, *CompleteAuthToken, *DeleteSecurityContext, *ApplyControlToken,
+         *QueryContextAttributes, *ImpersonateSecurityContext, *RevertSecurityContext, *MakeSignature, *VerifySignature,
+         *FreeContextBuffer, *QuerySecurityPackageInfo, *Reserved3, *Reserved4, *ExportSecurityContext, *ImportSecurityContext,
+         *AddCredentials, *Reserved8, *QuerySecurityContextToken, *EncryptMessage, *DecryptMessage, *SetContextAttributes,
+         *SetCredentialsAttributes, *ChangeAccountPassword;
+};
+static SecurityFunctionTable table_w = { 4,
+    (void *)tt_EnumerateSecurityPackagesW, (void *)tt_QueryCredentialsAttributesW, (void *)tt_AcquireCredentialsHandleW, (void *)tt_FreeCredentialsHandle, nullptr,
+    (void *)tt_InitializeSecurityContextW, (void *)tt_AcceptSecurityContext, (void *)tt_CompleteAuthToken, (void *)tt_DeleteSecurityContext, (void *)tt_ApplyControlToken,
+    (void *)tt_QueryContextAttributesW, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi,
+    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoW, nullptr, nullptr, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi,
+    (void *)tt_unsupported_sspi, nullptr, (void *)tt_unsupported_sspi, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesW,
+    (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi };
+static SecurityFunctionTable table_a = { 4,
+    (void *)tt_EnumerateSecurityPackagesA, (void *)tt_QueryCredentialsAttributesW, (void *)tt_AcquireCredentialsHandleA, (void *)tt_FreeCredentialsHandle, nullptr,
+    (void *)tt_InitializeSecurityContextA, (void *)tt_AcceptSecurityContext, (void *)tt_CompleteAuthToken, (void *)tt_DeleteSecurityContext, (void *)tt_ApplyControlToken,
+    (void *)tt_QueryContextAttributesA, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi,
+    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoA, nullptr, nullptr, (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi,
+    (void *)tt_unsupported_sspi, nullptr, (void *)tt_unsupported_sspi, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesW,
+    (void *)tt_unsupported_sspi, (void *)tt_unsupported_sspi };
+static WINAPI SecurityFunctionTable *tt_InitSecurityInterfaceW(void) { return &table_w; }
+static WINAPI SecurityFunctionTable *tt_InitSecurityInterfaceA(void) { return &table_a; }
+
+TT_EXPORTS("kernel32", schannel,
+    TT_X(InitSecurityInterfaceW), TT_X(InitSecurityInterfaceA), TT_X(QuerySecurityPackageInfoW), TT_X(QuerySecurityPackageInfoA),
+    TT_X(EnumerateSecurityPackagesW), TT_X(EnumerateSecurityPackagesA), TT_X(FreeContextBuffer),
+    TT_X(AcquireCredentialsHandleW), TT_X(AcquireCredentialsHandleA), TT_X(FreeCredentialsHandle), TT_X(QueryCredentialsAttributesW),
+    { "QueryCredentialsAttributesA", (void *)tt_QueryCredentialsAttributesW },
+    TT_X(InitializeSecurityContextW), TT_X(InitializeSecurityContextA), TT_X(AcceptSecurityContext), TT_X(DeleteSecurityContext),
+    TT_X(ApplyControlToken), TT_X(QueryContextAttributesW), TT_X(QueryContextAttributesA), TT_X(SetContextAttributesW),
+    TT_X(EncryptMessage), TT_X(DecryptMessage), TT_X(CompleteAuthToken))

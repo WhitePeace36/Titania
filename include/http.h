@@ -1,0 +1,93 @@
+/*
+ * HTTP(S) engine for WinINet and WinHTTP (src/http.cpp): the host's libcurl, loaded at run time.
+ * One request = one transfer on a host thread; the API side reads the response body as it arrives
+ * (bounded buffer, the transfer pauses while it is full) and feeds the request body as the program
+ * writes it. Also: the shared async worker (a Windows thread per request that runs completions
+ * and status callbacks in order), header queries and URL cracking used by both APIs.
+ */
+#pragma once
+#include "titania.h"
+#include <pthread.h>
+#include <deque>
+#include <functional>
+#include <string>
+#include <vector>
+
+struct tt_systemtime { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
+struct tt_http_share;   /* cookie jar + connection cache (WinINet: one per process, WinHTTP: per session) */
+tt_http_share *tt_http_share_global(void);
+tt_http_share *tt_http_share_new(void);
+void tt_http_share_free(tt_http_share *s);
+void tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie);   /* "name=value; path=/; ..." */
+std::string tt_http_get_cookies(tt_http_share *s, const char *url);              /* "a=1; b=2" */
+
+/* why a transfer failed; each API maps these to its own error numbers */
+enum tt_http_err { TT_HTTP_OK, TT_HTTP_NOLIB, TT_HTTP_URL, TT_HTTP_SCHEME, TT_HTTP_RESOLVE, TT_HTTP_CONNECT, TT_HTTP_TIMEOUT,
+                   TT_HTTP_TLS, TT_HTTP_CERT, TT_HTTP_RESET, TT_HTTP_PROTOCOL, TT_HTTP_REDIRECT, TT_HTTP_CANCELLED, TT_HTTP_OTHER };
+
+struct tt_http_req {
+    /* request: set before tt_http_start */
+    std::string method = "GET", url, agent, proxy, noproxy;   /* proxy "": environment, "-": none */
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string user, pass;
+    tt_http_share *share = nullptr;
+    bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = true;
+    long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
+    uint64_t upload_total = 0;                                /* request body size (tt_http_write) */
+
+    /* transfer state, under mu */
+    pthread_mutex_t mu; pthread_cond_t cv;
+    pthread_t th; bool started = false, joined = false;
+    bool sent = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
+    tt_http_err err = TT_HTTP_OK; std::string errtext;
+    long status = 0; std::string status_text, version = "HTTP/1.1", raw;   /* raw: final response's header block, CRLF lines */
+    std::vector<std::pair<std::string, std::string>> resp;
+    std::string effective_url;
+    std::string body; size_t body_pos = 0; uint64_t received = 0;
+    std::string up; size_t up_pos = 0; uint64_t up_sent = 0;
+    uint64_t last_data_ms = 0;
+    tt_http_req();
+    ~tt_http_req();
+};
+
+bool tt_http_available(void);                          /* libcurl could be loaded */
+bool tt_http_start(tt_http_req *r);                    /* false: TT_HTTP_NOLIB (r->err set) */
+void tt_http_write(tt_http_req *r, const void *p, size_t n);
+bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes);   /* connected and `bytes` of the body sent; false: failed (r->err) */
+bool tt_http_wait_headers(tt_http_req *r);             /* final response headers here; false: failed (r->err) */
+size_t tt_http_avail(tt_http_req *r, bool wait);       /* bytes ready (wait: until > 0 or the end) */
+long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill);   /* bytes, 0 at the end, -1 on a transfer error */
+void tt_http_stop(tt_http_req *r);                     /* cancel and join the transfer (r stays valid) */
+void tt_http_cancel(tt_http_req *r);                   /* ask the transfer to stop; waiters return */
+uint64_t tt_http_content_length(tt_http_req *r);       /* ~0ull: unknown */
+
+/* response/request header lookup by WinINet/WinHTTP query level. 0 ok, 1 not found, 2 bad level */
+int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index, std::string &out);
+bool tt_http_parse_date(const char *s, tt_systemtime *st);
+void tt_http_format_date(const tt_systemtime *st, char out[64]);
+/* add/replace request headers from "Name: value\r\n..." with HTTP_ADDREQ_FLAG_* semantics; false: rejected */
+bool tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &h, const std::string &text, DWORD flags);
+std::string tt_http_escape_path(const std::string &path);   /* spaces and non-ASCII percent-encoded */
+
+/* URL cracking (InternetCrackUrl / WinHttpCrackUrl) on UTF-16 or ANSI */
+struct tt_url_parts { size_t scheme[2], user[2], pass[2], host[2], port[2], path[2], extra[2]; bool authority; };
+template <class C> bool tt_url_split(const C *u, size_t n, tt_url_parts &p);
+/* URL_COMPONENTS(A/W); WinHTTP's is URL_COMPONENTSW */
+template <class C> struct tt_url_components {
+    DWORD dwStructSize; C *lpszScheme; DWORD dwSchemeLength; int nScheme; C *lpszHostName; DWORD dwHostNameLength; WORD nPort;
+    C *lpszUserName; DWORD dwUserNameLength; C *lpszPassword; DWORD dwPasswordLength; C *lpszUrlPath; DWORD dwUrlPathLength;
+    C *lpszExtraInfo; DWORD dwExtraInfoLength;
+};
+/* InternetCrackUrl / WinHttpCrackUrl (wininet.cpp): 0 or a Windows error */
+template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp);
+
+/* async completions: a Windows thread per request runs queued jobs (callbacks) in order */
+struct tt_http_worker {
+    pthread_mutex_t mu; pthread_cond_t cv;
+    std::deque<std::function<void()>> q;
+    bool quit = false, running = false;
+    std::function<void()> on_exit;   /* runs on the worker after the last job (frees the owner) */
+    tt_http_worker();
+    void post(std::function<void()> f);   /* starts the thread on first use */
+    void finish(std::function<void()> last);   /* run `last` after the queued jobs, then exit; runs inline when idle */
+};
