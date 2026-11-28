@@ -38,12 +38,18 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
 ## Verification
 - Always verify with `make check` (it rebuilds). Never trust an old binary after a failed build.
 - Parse compiler output with `LC_ALL=C`.
-- **Every API function gets unit tests, for both outcomes**: at least one call whose expected
-  result is an error (invalid handle/parameter, too-small buffer, missing object, ...; check the
-  return value *and* `GetLastError()`/NTSTATUS/HRESULT against the documented or Windows-observed
-  value) and the matching call that succeeds (check the return value and every output). This
-  applies to new functions and to existing ones you change. Put the tests in the subsystem's
-  test program (`tests/<subsystem>.c`), grouped per function.
+- **Every API function gets unit tests: at least one successful case and at least one failing
+  case**, more wherever the function has several error paths, flags, modes or edge cases worth
+  pinning down (buffer sizes, wrap-around, A/W variants, 32/64-bit differences).
+  - Failing case: a call whose expected result is an error (invalid handle/parameter, too-small
+    buffer, missing object, ...); check the return value *and* `GetLastError()`/NTSTATUS/HRESULT
+    against the documented or Windows-observed value.
+  - Successful case: check the return value and every output.
+  - This applies to new functions and to existing ones you change. Put the tests in the
+    subsystem's test program (`tests/<subsystem>.c`), grouped per function.
+- Real implementations, not fakes: when Titania (or Wine) only has a stub that returns success
+  or canned data and a real implementation is possible on Linux, write the real one.
+- Direct3D goes through DXVK, VKD3D(-Proton) or Titania's own code; never wined3d.
 - Every new subsystem gets a mingw test in `tests/`, added to `TESTS` in the Makefile and to
   `tests/run_tests.sh`.
 - Wine parity: `gen/wine_gap.py WINE/dlls --summary` lists the Wine exports the builtins do not
