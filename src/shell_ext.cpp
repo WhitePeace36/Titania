@@ -104,6 +104,24 @@ static WINAPI HINSTANCE tt_ShellExecuteW(HWND h, LPCWSTR op, LPCWSTR file, LPCWS
     SEIW e = {}; e.cbSize = sizeof e; e.hwnd = h; e.lpVerb = op; e.lpFile = file; e.lpParameters = par; e.lpDirectory = dir; e.nShow = show;
     return (HINSTANCE)(intptr_t)shell_execute(&e);
 }
+/* SHELLEXECUTEINFOA: the same layout with narrow strings */
+typedef struct {
+    DWORD cbSize; ULONG fMask; HWND hwnd; LPCSTR lpVerb, lpFile, lpParameters, lpDirectory; int nShow;
+    HINSTANCE hInstApp; void *lpIDList; LPCSTR lpClass; HANDLE hkeyClass; DWORD dwHotKey; HANDLE hIcon; HANDLE hProcess;
+} SEIA;
+static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
+{
+    if (!a || a->cbSize != sizeof(SEIA)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::U16 verb(a->lpVerb), file(a->lpFile), par(a->lpParameters), dir(a->lpDirectory), cls(a->lpClass);
+    SEIW w = {};
+    w.cbSize = sizeof w; w.fMask = a->fMask; w.hwnd = a->hwnd; w.nShow = a->nShow; w.lpIDList = a->lpIDList;
+    w.lpVerb = a->lpVerb ? verb.c_str() : nullptr; w.lpFile = a->lpFile ? file.c_str() : nullptr;
+    w.lpParameters = a->lpParameters ? par.c_str() : nullptr; w.lpDirectory = a->lpDirectory ? dir.c_str() : nullptr;
+    w.lpClass = a->lpClass ? cls.c_str() : nullptr; w.hkeyClass = a->hkeyClass; w.dwHotKey = a->dwHotKey; w.hIcon = a->hIcon;
+    BOOL ok = tt_ShellExecuteExW(&w);
+    a->hInstApp = w.hInstApp; a->hProcess = w.hProcess;
+    return ok;
+}
 static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR par, LPCSTR dir, int show)
 {
     tt::U16 o(op), f(file), p(par), d(dir);
@@ -500,7 +518,7 @@ static WINAPI UINT tt_ExtractIconExA(LPCSTR file, int index, HICON *large, HICON
 }
 TT_EXPORTS("shell32", shell_icons, TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA))
 TT_EXPORTS("shell32", shell_ext,
-    TT_X(ShellExecuteExW), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragAcceptFiles), TT_X(DragFinish),
+    TT_X(ShellExecuteExW), TT_X(ShellExecuteExA), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragAcceptFiles), TT_X(DragFinish),
     TT_X(SHAppBarMessage), TT_X(SHChangeNotify), TT_X(SHQueryUserNotificationState), TT_X(Shell_NotifyIconW), TT_X(SHGetFileInfoW),
     TT_X(SHGetPathFromIDListW), TT_X(ILCreateFromPathW), TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetDesktopFolder), TT_X(SHGetSpecialFolderLocation), TT_X(SHParseDisplayName),
     TT_X(SHOpenFolderAndSelectItems), TT_X(SHOpenWithDialog), TT_X(SHCreateAssociationRegistration), TT_X(SHGetStockIconInfo), TT_X(SHGetMalloc))

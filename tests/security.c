@@ -10,6 +10,7 @@
 #include <wincrypt.h>
 #include <bcrypt.h>
 #include <dpapi.h>
+#include <shlobj.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -30,26 +31,30 @@ int main(void)
     LocalFree(ss); LocalFree(back);
     CHECK(!GetTokenInformation(tok, TokenUser, buf, 8, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 8);
     CHECK(GetTokenInformation(tok, TokenGroups, buf, sizeof buf, &len) && ((TOKEN_GROUPS *)buf)->GroupCount >= 5);
-    TOKEN_ELEVATION el; CHECK(GetTokenInformation(tok, TokenElevation, &el, sizeof el, &len) && el.TokenIsElevated == 0);
+    /* elevated administrator by default (like Proton); TITANIA_UAC=1: UAC's filtered token */
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && strcmp(uacv, "0");
+    TOKEN_ELEVATION el; CHECK(GetTokenInformation(tok, TokenElevation, &el, sizeof el, &len) && el.TokenIsElevated == !uac);
+    TOKEN_ELEVATION_TYPE et; CHECK(GetTokenInformation(tok, TokenElevationType, &et, sizeof et, &len) && et == (uac ? TokenElevationTypeLimited : TokenElevationTypeFull));
     CHECK(GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof buf, &len));
     PSID il = ((TOKEN_MANDATORY_LABEL *)buf)->Label.Sid;
-    CHECK(*GetSidSubAuthority(il, 0) == SECURITY_MANDATORY_MEDIUM_RID);
+    CHECK(*GetSidSubAuthority(il, 0) == (uac ? SECURITY_MANDATORY_MEDIUM_RID : SECURITY_MANDATORY_HIGH_RID));
+    CHECK(IsUserAnAdmin() == !uac);
     SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY; PSID everyone; BOOL member = FALSE;
     CHECK(AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone));
     CHECK(CheckTokenMembership(NULL, everyone, &member) && member);
     CHECK(IsWellKnownSid(everyone, WinWorldSid));
     FreeSid(everyone);
     BYTE adm[SECURITY_MAX_SID_SIZE]; DWORD admlen = sizeof adm;
-    CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, adm, &admlen) && CheckTokenMembership(NULL, adm, &member) && !member);
+    CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, adm, &admlen) && CheckTokenMembership(NULL, adm, &member) && member == !uac);
     WCHAR name[64], dom[64]; DWORD nl = 64, dl = 64; SID_NAME_USE use;
     CHECK(LookupAccountSidW(NULL, adm, name, &nl, dom, &dl, &use) && !wcscmp(name, L"Administrators") && !wcscmp(dom, L"BUILTIN"));
-    /* privileges: a standard user can toggle SeShutdownPrivilege but does not hold SeDebugPrivilege */
+    /* privileges: a standard user can toggle SeShutdownPrivilege; SeDebugPrivilege needs elevation */
     TOKEN_PRIVILEGES tp = { 1 };
     CHECK(LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &tp.Privileges[0].Luid) && tp.Privileges[0].Luid.LowPart == 19);
     tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
     CHECK(AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS);
     CHECK(LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &tp.Privileges[0].Luid));
-    CHECK(AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_NOT_ALL_ASSIGNED);
+    CHECK(AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == (uac ? ERROR_NOT_ALL_ASSIGNED : ERROR_SUCCESS));
     CloseHandle(tok);
     HANDLE tt = NULL; CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tt) && GetLastError() == ERROR_NO_TOKEN);
 
@@ -228,10 +233,30 @@ int main(void)
         CHECK(CreateRestrictedToken(tok, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &rt) && rt);
         CloseHandle(rt); CloseHandle(tok);
 
-        /* no services are installed */
+        /* the standard services programs look for: present and readable, nothing installable */
         SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
         CHECK(scm != NULL);
-        CHECK(OpenServiceW(scm, L"wuauserv", SERVICE_QUERY_STATUS) == NULL && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+        CHECK(OpenServiceW(scm, L"TitaniaNoSuchService", SERVICE_QUERY_STATUS) == NULL && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+        SC_HANDLE svc = OpenServiceW(scm, L"SecLogon", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+        CHECK(svc != NULL);
+        SERVICE_STATUS ss; CHECK(QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_RUNNING && ss.dwServiceType == SERVICE_WIN32_SHARE_PROCESS);
+        SERVICE_STATUS_PROCESS sp; DWORD spn = 0;
+        CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &spn) && sp.dwProcessId != 0);
+        DWORD cneed = 0;
+        CHECK(!QueryServiceConfigW(svc, NULL, 0, &cneed) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && cneed > sizeof(QUERY_SERVICE_CONFIGW));
+        QUERY_SERVICE_CONFIGW *qc = (QUERY_SERVICE_CONFIGW *)malloc(cneed);
+        CHECK(QueryServiceConfigW(svc, qc, cneed, &cneed) && qc->dwStartType == SERVICE_DEMAND_START && !wcscmp(qc->lpDisplayName, L"Secondary Logon") && wcsstr(qc->lpBinaryPathName, L"svchost.exe"));
+        free(qc);
+        CHECK(!StartServiceW(svc, 0, NULL) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING);
+        CHECK(CloseServiceHandle(svc));
+        WCHAR dn[64]; DWORD dnl = 64;
+        CHECK(GetServiceDisplayNameW(scm, L"winmgmt", dn, &dnl) && !wcscmp(dn, L"Windows Management Instrumentation"));
+        DWORD en = 0, ec = 0;
+        CHECK(!EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &en, &ec, NULL, NULL) && GetLastError() == ERROR_MORE_DATA && en > 0);
+        BYTE *enb = (BYTE *)malloc(en);
+        CHECK(EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, enb, en, &en, &ec, NULL, NULL) && ec >= 10);
+        free(enb);
+        CHECK(CreateServiceW(scm, L"x", L"x", 0, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, 0, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL) == NULL);
         CHECK(CloseServiceHandle(scm));
         CHECK(LsaNtStatusToWinError((NTSTATUS)0xC0000022) == ERROR_ACCESS_DENIED);
 

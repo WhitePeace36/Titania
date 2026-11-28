@@ -8,12 +8,18 @@
  * for anything else, as Windows does. There is no impersonation, so thread tokens do not exist.
  */
 #include "titania.h"
+#include <string>
 #include <vector>
 #include "com.h"
 #include <ctype.h>
 #include <unistd.h>
 
-bool tt_elevated;
+/* Like Proton, programs run as an elevated administrator: launchers, installers and anti-cheat
+ * setups insist on it and Wine-based environments always granted it. TITANIA_UAC=1 models UAC
+ * instead: a filtered token (Administrators for deny only, medium integrity) and elevation only
+ * for "runas" children. */
+static bool default_elevated(void) { const char *u = getenv("TITANIA_UAC"); return !u || !*u || !strcmp(u, "0"); }
+bool tt_elevated = default_elevated();
 __thread bool tt_spawn_elevate;
 
 namespace {
@@ -84,10 +90,21 @@ bool sid_eq(const void *a, const void *b) { return sid_valid(a) && sid_valid(b) 
 
 /* ---- the token ---- */
 struct priv { DWORD luid; const char *name; DWORD attrs; };
-priv privs[] = {   /* what a standard user's token holds */
+priv privs[] = {   /* what a standard user's token holds, then what an elevated administrator's adds */
     { 19, "SeShutdownPrivilege", 0 }, { 23, "SeChangeNotifyPrivilege", 3 }, { 25, "SeUndockPrivilege", 0 },
     { 33, "SeIncreaseWorkingSetPrivilege", 0 }, { 34, "SeTimeZonePrivilege", 0 },
+    { 5, "SeIncreaseQuotaPrivilege", 0 }, { 8, "SeSecurityPrivilege", 0 }, { 9, "SeTakeOwnershipPrivilege", 0 },
+    { 10, "SeLoadDriverPrivilege", 0 }, { 11, "SeSystemProfilePrivilege", 0 }, { 12, "SeSystemtimePrivilege", 0 },
+    { 13, "SeProfileSingleProcessPrivilege", 0 }, { 14, "SeIncreaseBasePriorityPrivilege", 0 }, { 15, "SeCreatePagefilePrivilege", 0 },
+    { 17, "SeBackupPrivilege", 0 }, { 18, "SeRestorePrivilege", 0 }, { 20, "SeDebugPrivilege", 0 },
+    { 22, "SeSystemEnvironmentPrivilege", 0 }, { 24, "SeRemoteShutdownPrivilege", 0 }, { 28, "SeManageVolumePrivilege", 0 },
+    { 29, "SeImpersonatePrivilege", 3 }, { 30, "SeCreateGlobalPrivilege", 3 }, { 35, "SeCreateSymbolicLinkPrivilege", 0 },
+    { 36, "SeDelegateSessionUserImpersonatePrivilege", 0 },
 };
+constexpr int STANDARD_PRIVS = 5;
+int npriv(void) { return tt_elevated ? (int)(sizeof privs / sizeof privs[0]) : STANDARD_PRIVS; }
+struct priv_range { priv *b, *e; priv *begin() const { return b; } priv *end() const { return e; } };
+priv_range held_privs(void) { return { privs, privs + npriv() }; }
 const char *const priv_names[] = { NULL, NULL, "SeCreateTokenPrivilege", "SeAssignPrimaryTokenPrivilege", "SeLockMemoryPrivilege",
     "SeIncreaseQuotaPrivilege", "SeMachineAccountPrivilege", "SeTcbPrivilege", "SeSecurityPrivilege", "SeTakeOwnershipPrivilege",
     "SeLoadDriverPrivilege", "SeSystemProfilePrivilege", "SeSystemtimePrivilege", "SeProfileSingleProcessPrivilege",
@@ -111,7 +128,10 @@ int token_groups(group_def *out)
     out[n++] = { make_sid(5, { 15 }), 7 };                /* This Organization */
     out[n++] = { make_sid(2, { 0 }), 7 };                 /* LOCAL */
     out[n++] = { make_sid(5, { 5, 0, 0x10000 + (DWORD)(getpid() & 0xffff) }), 0xC0000007 };   /* logon SID */
-    if (tt_elevated) out[n++] = { make_sid(5, { 32, 544 }), 0xF };   /* BUILTIN\Administrators (mandatory, default, enabled, owner) */
+    /* BUILTIN\Administrators: the user is an administrator under UAC, like the default account of
+     * Wine and Proton. Elevated: enabled (mandatory, default, enabled, owner); the filtered token of
+     * a non-elevated process keeps it for deny only, as Windows does. */
+    out[n++] = { make_sid(5, { 32, 544 }), tt_elevated ? 0xFu : 0x10u /* SE_GROUP_USE_FOR_DENY_ONLY */ };
     out[n++] = { make_sid(16, { tt_elevated ? 12288u : 8192u }), 0x60 };   /* High / Medium Mandatory Level (SE_GROUP_INTEGRITY|ENABLED) */
     return n;
 }
@@ -209,7 +229,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         return finish(o, ret);
     }
     case 3: {   /* TokenPrivileges: { count, LUID_AND_ATTRIBUTES[] (12 bytes each) } */
-        int n = sizeof privs / sizeof privs[0];
+        int n = npriv();
         DWORD *p = (DWORD *)reserve(o, 4 + 12 * n, 4);
         if (p) { tt::ScopedLock l(priv_lock); p[0] = (DWORD)n; for (int i = 0; i < n; i++) { p[1 + 3 * i] = privs[i].luid; p[2 + 3 * i] = 0; p[3 + 3 * i] = privs[i].attrs; } }
         return finish(o, ret);
@@ -249,13 +269,14 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (s) {
             memset(s, 0, 56);
             *(DWORD *)s = 0x1234 + (DWORD)getpid(); *(DWORD *)(s + 8) = 0x3e7 + 0x1000; *(int64_t *)(s + 16) = INT64_MAX;
-            *(DWORD *)(s + 24) = 1; group_def g[16]; *(DWORD *)(s + 40) = (DWORD)token_groups(g); *(DWORD *)(s + 44) = sizeof privs / sizeof privs[0];
+            *(DWORD *)(s + 24) = 1; group_def g[16]; *(DWORD *)(s + 40) = (DWORD)token_groups(g); *(DWORD *)(s + 44) = (DWORD)npriv();
         }
         return finish(o, ret);
     }
     case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return finish(o, ret); }       /* TokenSessionId */
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return finish(o, ret); }   /* TokenOrigin */
-    case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated ? 2 : 1; return finish(o, ret); }   /* TokenElevationType: Full / Default */
+    case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated ? 2 : 3; return finish(o, ret); }   /* TokenElevationType: Full / Limited (an admin under UAC) */
+    case 19: { HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE)); if (v) *v = new_token(); return finish(o, ret); }   /* TokenLinkedToken: the other half of the split token */
     case 20: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated; return finish(o, ret); }   /* TokenElevation */
     case 21: case 23: case 24: case 26: case 29: case 32: {                               /* Elevation, HasRestrictions, Virtualization*, UIAccess, IsAppContainer, AppContainerNumber */
         DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 0; return finish(o, ret);
@@ -319,14 +340,14 @@ static WINAPI BOOL tt_AdjustTokenPrivileges(HANDLE t, BOOL disable_all, const DW
 {
     if (!is_token(t)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock l(priv_lock);
-    int n = sizeof privs / sizeof privs[0];
+    int n = npriv();
     if (prev) { DWORD need = 4 + 12 * (DWORD)n; if (retlen) *retlen = need; if (buflen >= need) { prev[0] = (DWORD)n; for (int i = 0; i < n; i++) { prev[1 + 3 * i] = privs[i].luid; prev[2 + 3 * i] = 0; prev[3 + 3 * i] = privs[i].attrs; } } }
     bool all = true;
-    if (disable_all) { for (auto &p : privs) p.attrs &= ~2u; }
+    if (disable_all) { for (auto &p : held_privs()) p.attrs &= ~2u; }
     else if (state) {
         for (DWORD k = 0; k < state[0]; k++) {
             DWORD luid = state[1 + 3 * k], attr = state[3 + 3 * k]; bool held = false;
-            for (auto &p : privs) if (p.luid == luid && !state[2 + 3 * k]) { held = true; if (attr & 0x4 /* REMOVED */) p.attrs = 0; else p.attrs = (p.attrs & ~2u) | (attr & 2u); }
+            for (auto &p : held_privs()) if (p.luid == luid && !state[2 + 3 * k]) { held = true; if (attr & 0x4 /* REMOVED */) p.attrs = 0; else p.attrs = (p.attrs & ~2u) | (attr & 2u); }
             if (!held) all = false;
         }
     }
@@ -341,7 +362,7 @@ static WINAPI BOOL tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result)
     bool need_all = set[1] & 1, any = false, every = true;
     for (DWORD k = 0; k < set[0]; k++) {
         bool on = false;
-        for (auto &p : privs) if (p.luid == set[2 + 3 * k] && (p.attrs & 2)) on = true;
+        for (auto &p : held_privs()) if (p.luid == set[2 + 3 * k] && (p.attrs & 2)) on = true;
         if (on) { any = true; set[4 + 3 * k] |= 0x80000000u; } else every = false;
     }
     *result = need_all ? every : any;
@@ -876,25 +897,60 @@ static WINAPI BOOL tt_CreateProcessAsUserW(HANDLE tok, const WCHAR *app, WCHAR *
 static WINAPI BOOL tt_CreateProcessWithTokenW(HANDLE tok, DWORD logon, const WCHAR *app, WCHAR *cmd, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 { (void)tok; (void)logon; return create_process_w(app, cmd, NULL, NULL, FALSE, flags, env, dir, si, pi); }
 
-/* ------------------------------------------------------------------ service control manager (no services) */
+/* ------------------------------------------------------------------ service control manager */
 
+/* The standard Windows services programs look for, read-only: Titania has no service processes,
+ * but installers and launchers refuse to run when, say, Secondary Logon (CreateProcessWithTokenW)
+ * or WMI looks missing or disabled. Demand-start services report "running" once started. */
+namespace {
+struct svc_info { const char *name, *display; DWORD type, start; bool running; const char *binary; };
+const svc_info services[] = {
+    { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p" },
+    { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
+    { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
+    { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\windows\\System32\\svchost.exe -k netsvcs -p" },
+    { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
+    { "Dnscache", "DNS Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
+    { "Dhcp", "DHCP Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
+    { "nsi", "Network Store Interface Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalService -p" },
+    { "LanmanWorkstation", "Workstation", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k NetworkService -p" },
+    { "W32Time", "Windows Time", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k LocalService" },
+    { "Themes", "Themes", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k netsvcs -p" },
+    { "ProfSvc", "User Profile Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "PlugPlay", "Plug and Play", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
+    { "Power", "Power", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
+};
+constexpr int NSERVICES = sizeof services / sizeof services[0];
+bool started[NSERVICES];
+int find_service(const std::string &n) { for (int i = 0; i < NSERVICES; i++) if (!strcasecmp(services[i].name, n.c_str())) return i; return -1; }
+DWORD svc_state(int i) { return services[i].running || started[i] ? 4 /* RUNNING */ : 1 /* STOPPED */; }
+DWORD svc_pid(int i) { return svc_state(i) == 4 ? 900 + (DWORD)i * 4 : 0; }   /* a stable fake svchost PID */
+std::string w8(const WCHAR *w) { if (!w) return ""; tt::U8 s(w); return s.c_str() ? s.c_str() : ""; }
+}
 static void scm_destroy(void *p) { (void)p; }
-static HANDLE scm_handle(int kind)
+static HANDLE scm_handle(int kind, intptr_t data = 0)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    o->u.custom.kind = kind; o->u.custom.destroy = scm_destroy;
+    o->u.custom.kind = kind; o->u.custom.destroy = scm_destroy; o->u.custom.data = (void *)data;
     return tt_handle_alloc(o);
 }
 static bool is_scm(HANDLE h) { tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM); return r && r->u.custom.kind == 'M'; }
+static int service_of(HANDLE h) { tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM); return r && r->u.custom.kind == 'S' ? (int)(intptr_t)r->u.custom.data : -1; }
 static WINAPI HANDLE tt_OpenSCManagerW(const WCHAR *machine, const WCHAR *db, DWORD access) { (void)machine; (void)db; (void)access; return scm_handle('M'); }
 static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWORD access) { (void)machine; (void)db; (void)access; return scm_handle('M'); }
-static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access)
+static HANDLE open_service(HANDLE scm, const std::string &name)
 {
-    (void)name; (void)access;
-    tt_set_last_error(is_scm(scm) ? 1060 /* ERROR_SERVICE_DOES_NOT_EXIST */ : ERROR_INVALID_HANDLE);
-    return NULL;
+    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    int i = find_service(name);
+    if (i < 0) { TT_TRACE("OpenService(%s): no such service\n", name.c_str()); tt_set_last_error(1060 /* ERROR_SERVICE_DOES_NOT_EXIST */); return NULL; }
+    return scm_handle('S', i);
 }
-static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access) { (void)name; return tt_OpenServiceW(scm, NULL, access); }
+static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access) { (void)access; return open_service(scm, w8(name)); }
+static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access) { (void)access; return open_service(scm, name ? name : ""); }
 static WINAPI HANDLE tt_CreateServiceW(HANDLE scm, const WCHAR *n, const WCHAR *d, DWORD a, DWORD t, DWORD s, DWORD e, const WCHAR *p, const WCHAR *g, DWORD *tag, const WCHAR *dep, const WCHAR *u, const WCHAR *pw)
 {
     (void)scm; (void)n; (void)d; (void)a; (void)t; (void)s; (void)e; (void)p; (void)g; (void)tag; (void)dep; (void)u; (void)pw;
@@ -908,12 +964,144 @@ static WINAPI BOOL tt_CloseServiceHandle(HANDLE h)
     if (!tt::handle(h, TT_OBJ_CUSTOM)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return ch(h);
 }
-static WINAPI BOOL tt_QueryServiceStatus(HANDLE svc, void *st) { (void)svc; (void)st; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+static void fill_status(int i, DWORD *st)   /* SERVICE_STATUS: type, state, controls, exit codes, checkpoint, wait hint */
+{
+    st[0] = services[i].type; st[1] = svc_state(i); st[2] = st[1] == 4 ? 1 /* ACCEPT_STOP */ : 0;
+    st[3] = 0; st[4] = 0; st[5] = 0; st[6] = 0;
+}
+static WINAPI BOOL tt_QueryServiceStatus(HANDLE svc, DWORD *st)
+{
+    int i = service_of(svc);
+    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!st) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    fill_status(i, st);
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryServiceStatusEx(HANDLE svc, int level, BYTE *buf, DWORD size, DWORD *need)
+{
+    int i = service_of(svc);
+    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (level != 0 /* SC_STATUS_PROCESS_INFO */) { tt_set_last_error(124 /* ERROR_INVALID_LEVEL */); return FALSE; }
+    if (need) *need = 36;
+    if (!buf || size < 36) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
+    DWORD *st = (DWORD *)buf;
+    fill_status(i, st);
+    st[7] = svc_pid(i); st[8] = 0;   /* dwProcessId, dwServiceFlags */
+    return TRUE;
+}
+/* QUERY_SERVICE_CONFIG(A/W): fixed part, then the strings in the same buffer */
+template <class C> static BOOL query_config(HANDLE svc, BYTE *buf, DWORD size, DWORD *need)
+{
+    int i = service_of(svc);
+    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const svc_info &s = services[i];
+    const char *strs[5] = { s.binary, "", "", "LocalSystem", s.display };   /* path, group, dependencies (double NUL), account, display */
+    struct qsc { DWORD type, start, error; void *binary, *group; DWORD tag; void *deps, *account, *display; };
+    size_t fixed = sizeof(qsc);
+    size_t total = fixed;
+    for (int k = 0; k < 5; k++) total += (strlen(strs[k]) + 1 + (k == 2 ? 1 : 0)) * sizeof(C);
+    if (need) *need = (DWORD)total;
+    if (!buf || size < total) { tt_set_last_error(122); return FALSE; }
+    memset(buf, 0, total);
+    C *p = (C *)(buf + fixed);
+    C *ptrs[5];
+    for (int k = 0; k < 5; k++) {
+        ptrs[k] = p;
+        if (sizeof(C) == 1) { strcpy((char *)p, strs[k]); p += strlen(strs[k]) + 1; }
+        else { tt::U16 w(strs[k]); size_t n = tt_wcslen(w.c_str()); memcpy(p, w.c_str(), (n + 1) * 2); p += n + 1; }
+        if (k == 2) *p++ = 0;
+    }
+    qsc *q = (qsc *)buf;
+    q->type = s.type; q->start = s.start; q->error = 1 /* SERVICE_ERROR_NORMAL */;
+    q->binary = ptrs[0]; q->group = ptrs[1]; q->tag = 0; q->deps = ptrs[2]; q->account = ptrs[3]; q->display = ptrs[4];
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryServiceConfigW(HANDLE svc, BYTE *buf, DWORD size, DWORD *need) { return query_config<WCHAR>(svc, buf, size, need); }
+static WINAPI BOOL tt_QueryServiceConfigA(HANDLE svc, BYTE *buf, DWORD size, DWORD *need) { return query_config<char>(svc, buf, size, need); }
+static WINAPI BOOL tt_QueryServiceConfig2W(HANDLE svc, DWORD level, BYTE *buf, DWORD size, DWORD *need)
+{
+    int i = service_of(svc);
+    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (level == 1 /* SERVICE_CONFIG_DESCRIPTION */) {
+        tt::U16 w(services[i].display);
+        size_t n = (tt_wcslen(w.c_str()) + 1) * 2, total = sizeof(void *) + n;
+        if (need) *need = (DWORD)total;
+        if (!buf || size < total) { tt_set_last_error(122); return FALSE; }
+        WCHAR *str = (WCHAR *)(buf + sizeof(void *));
+        memcpy(str, w.c_str(), n);
+        *(WCHAR **)buf = str;
+        return TRUE;
+    }
+    tt_set_last_error(124);
+    return FALSE;
+}
+static WINAPI BOOL tt_StartServiceW(HANDLE svc, DWORD argc, const WCHAR **argv)
+{
+    (void)argc; (void)argv;
+    int i = service_of(svc);
+    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (svc_state(i) == 4) { tt_set_last_error(1056 /* ERROR_SERVICE_ALREADY_RUNNING */); return FALSE; }
+    started[i] = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_StartServiceA(HANDLE svc, DWORD argc, const char **argv) { (void)argv; return tt_StartServiceW(svc, argc, nullptr); }
+static WINAPI BOOL tt_ControlService(HANDLE svc, DWORD code, DWORD *st)
+{
+    int i = service_of(svc);
+    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (st) fill_status(i, st);
+    if (code == 4 /* SERVICE_CONTROL_INTERROGATE */) return TRUE;
+    tt_set_last_error(ERROR_ACCESS_DENIED);   /* system services: not ours to stop */
+    return FALSE;
+}
+template <class C> static BOOL name_lookup(HANDLE scm, const std::string &in, C *out, DWORD *len, bool display)
+{
+    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    int i = -1;
+    for (int k = 0; k < NSERVICES; k++) if (!strcasecmp(display ? services[k].name : services[k].display, in.c_str())) i = k;
+    if (i < 0) { tt_set_last_error(1060); return FALSE; }
+    std::string r = display ? services[i].display : services[i].name;
+    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || *len < r.size() + 1) { *len = (DWORD)r.size(); tt_set_last_error(122); return FALSE; }
+    for (size_t k = 0; k <= r.size(); k++) out[k] = (C)(unsigned char)r[k];
+    *len = (DWORD)r.size();
+    return TRUE;
+}
+static WINAPI BOOL tt_GetServiceDisplayNameW(HANDLE scm, const WCHAR *n, WCHAR *out, DWORD *len) { return name_lookup(scm, w8(n), out, len, true); }
+static WINAPI BOOL tt_GetServiceDisplayNameA(HANDLE scm, const char *n, char *out, DWORD *len) { return name_lookup(scm, n ? n : "", out, len, true); }
+static WINAPI BOOL tt_GetServiceKeyNameW(HANDLE scm, const WCHAR *n, WCHAR *out, DWORD *len) { return name_lookup(scm, w8(n), out, len, false); }
+static WINAPI BOOL tt_GetServiceKeyNameA(HANDLE scm, const char *n, char *out, DWORD *len) { return name_lookup(scm, n ? n : "", out, len, false); }
+/* ENUM_SERVICE_STATUS_PROCESSW array, strings after it */
 static WINAPI BOOL tt_EnumServicesStatusExW(HANDLE scm, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const WCHAR *group)
 {
-    (void)level; (void)type; (void)state; (void)buf; (void)size; (void)group;
+    (void)group;
     if (!is_scm(scm) || !need || !count) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    *need = 0; *count = 0; if (resume) *resume = 0;
+    if (level != 0) { tt_set_last_error(124); return FALSE; }
+    std::vector<int> pick;
+    for (int i = 0; i < NSERVICES; i++) {
+        if (!(services[i].type & type)) continue;
+        bool active = svc_state(i) == 4;
+        if ((state == 1 && !active) || (state == 2 && active)) pick.push_back(i);   /* SERVICE_ACTIVE / SERVICE_INACTIVE */
+        else if (state == 3) pick.push_back(i);
+    }
+    size_t entry = sizeof(void *) * 2 + 36;
+    entry = (entry + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
+    size_t total = entry * pick.size();
+    for (int i : pick) total += (strlen(services[i].name) + strlen(services[i].display) + 2) * 2;
+    *count = 0; if (resume) *resume = 0;
+    if (!buf || size < total) { *need = (DWORD)total; tt_set_last_error(234 /* ERROR_MORE_DATA */); return FALSE; }
+    *need = 0;
+    WCHAR *str = (WCHAR *)(buf + entry * pick.size());
+    for (size_t k = 0; k < pick.size(); k++) {
+        int i = pick[k];
+        BYTE *e = buf + entry * k;
+        auto put = [&](const char *s) { WCHAR *start = str; for (const char *c = s; *c; c++) *str++ = (WCHAR)*c; *str++ = 0; return start; };
+        WCHAR *n = put(services[i].name), *d = put(services[i].display);
+        memcpy(e, &n, sizeof n); memcpy(e + sizeof n, &d, sizeof d);
+        DWORD *st = (DWORD *)(e + 2 * sizeof(void *));
+        fill_status(i, st); st[7] = svc_pid(i); st[8] = 0;
+    }
+    *count = (DWORD)pick.size();
     return TRUE;
 }
 
@@ -963,7 +1151,7 @@ static WINAPI ULONG tt_GetTraceEnableFlags(ULONG64 h) { (void)h; return 0; }
 static WINAPI UCHAR tt_GetTraceEnableLevel(ULONG64 h) { (void)h; return 0; }
 
 TT_EXPORTS("advapi32", security,
-    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(OpenSCManagerW), TT_X(OpenSCManagerA), TT_X(OpenServiceW), TT_X(OpenServiceA), TT_X(CreateServiceW), TT_X(CloseServiceHandle), TT_X(QueryServiceStatus), TT_X(EnumServicesStatusExW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
+    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(OpenSCManagerW), TT_X(OpenSCManagerA), TT_X(OpenServiceW), TT_X(OpenServiceA), TT_X(CreateServiceW), TT_X(CloseServiceHandle), TT_X(QueryServiceStatus), TT_X(QueryServiceStatusEx), TT_X(QueryServiceConfigW), TT_X(QueryServiceConfigA), TT_X(QueryServiceConfig2W), TT_X(StartServiceW), TT_X(StartServiceA), TT_X(ControlService), TT_X(GetServiceDisplayNameW), TT_X(GetServiceDisplayNameA), TT_X(GetServiceKeyNameW), TT_X(GetServiceKeyNameA), TT_X(EnumServicesStatusExW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
     TT_X(OpenProcessToken), TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf),
     TT_X(RevertToSelf), TT_X(SetThreadToken), TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation),
     TT_X(CheckTokenMembership), TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW),
