@@ -33,6 +33,11 @@ run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi ca
 run "rtl (Ldr, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
 run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; waveIn/MIDI without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
+# d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture
+if [ "$B" = build32 ]; then VKU=/usr/lib32/libvkd3d-utils.so.1; else VKU=/usr/lib/libvkd3d-utils.so.1; fi
+if [ -e "$VKU" ]; then
+    run "d3dcompiler (HLSL on vkd3d-shader: compile, preprocess, includes, reflection, blobs, files)" "D3DCOMPILER OK" env TITANIA_STRICT=1 ../titania d3dcompiler.exe
+else skip "d3dcompiler" "install vkd3d (libvkd3d-utils.so.1) for this architecture"; fi
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
@@ -175,7 +180,6 @@ wayland_tests() {  # compositor-label
     # an installed Proton's components, found without TITANIA_DLL_PATH (src/proton.cpp)
     if [ -n "$TT_PROTON_DIR" ]; then
         run "d3d11clear (Proton's DXVK, no TITANIA_DLL_PATH)" "D3D11 OK" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" ../titania d3d11clear.exe 60
-        run "d3d11clear (PROTON_USE_WINED3D: Proton's wined3d on OpenGL)" "D3D11 OK" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" PROTON_USE_WINED3D=1 ../titania d3d11clear.exe 60
         run "PROTON_NO_D3D11 disables d3d11" "cannot load dependency d3d11.dll" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" PROTON_NO_D3D11=1 ../titania d3d11clear.exe 10
         [ "$B" = build ] && run "d3d12clear (Proton's VKD3D-Proton)" "D3D12 OK" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" ../titania d3d12clear.exe 120
     else skip "Proton integration" "set TITANIA_PROTON to a Proton directory"; fi

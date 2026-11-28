@@ -142,6 +142,8 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
         return "kernel32";
     }
     if (!strncmp(lname, "xinput", 6)) return "user32";
+    /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins */
+    if (!strncmp(lname, "d3dcompiler_", 12)) return "d3dcompiler";
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }
@@ -437,28 +439,27 @@ bool tt_dll_dir_remove(void *cookie)
  * Wine's Unix side (pure Windows code on top of APIs Titania implements). Directories: the
  * colon-separated TITANIA_WINE_DLLS, else a system Wine (/usr/lib/wine/<arch>-windows, lib64,
  * /opt/wine*). Only the listed DLLs are taken from there. */
-bool tt_wine_allow_d3d;   /* PROTON_USE_WINED3D: Wine's Direct3D DLLs (wined3d on OpenGL) are eligible too */
 int tt_proton_search(const char *fname, char *out, size_t n);
 std::vector<std::string> tt_proton_wine_dirs(void);
 static bool wine_dll_allowed(const char *fname)
 {
     static const char *const ok[] = {
-        "gdiplus.dll", "mlang.dll", "mfplat.dll", "mfreadwrite.dll", "rtworkq.dll", "wined3d.dll",
+        "gdiplus.dll", "mlang.dll", "mfplat.dll", "mfreadwrite.dll", "rtworkq.dll",
         "libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll", "xactengine3_7.dll", NULL };
-    static const char *const prefixes[] = { "xaudio2_", "x3daudio1_", "xapofx1_", "d3dcompiler_", "d3dx9_", "d3dx10_", "d3dx11_", NULL };
+    /* never wined3d or what imports it (Wine's d3dcompiler_47, d3d8/9, dxgi, ddraw): Titania's d3dcompiler
+     * (vkd3d-shader), DXVK, VKD3D-Proton and d7vk serve those */
+    static const char *const prefixes[] = { "xaudio2_", "x3daudio1_", "xapofx1_", "d3dx9_", "d3dx10_", "d3dx11_", NULL };
     char l[128]; size_t i = 0;
     for (; fname[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)fname[i]);
     l[i] = 0;
     for (int k = 0; ok[k]; k++) if (!strcmp(l, ok[k])) return true;
     for (int k = 0; prefixes[k]; k++) if (!strncmp(l, prefixes[k], strlen(prefixes[k]))) return true;
-    static const char *const d3d[] = { "d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll", "ddraw.dll", NULL };
-    if (tt_wine_allow_d3d) for (int k = 0; d3d[k]; k++) if (!strcmp(l, d3d[k])) return true;
     return false;
 }
 static bool search_wine_dll(const char *fname, char *out, size_t outsz)
 {
     static bool proton_checked;
-    if (!proton_checked) { proton_checked = true; tt_proton_wine_dirs(); }   /* sets tt_wine_allow_d3d for PROTON_USE_WINED3D */
+    if (!proton_checked) { proton_checked = true; tt_proton_wine_dirs(); }
     if (!wine_dll_allowed(fname)) return false;
     const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
     const char *env = getenv("TITANIA_WINE_DLLS");

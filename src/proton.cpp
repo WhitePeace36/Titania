@@ -5,16 +5,16 @@
  *   - DXVK (d3d8/9/10core/11, dxgi), VKD3D-Proton (d3d12, d3d12core), dxvk-nvapi (nvapi, nvofapi),
  *     d7vk (ddraw) are taken from <proton>/files/lib/wine/<component>/<arch>-windows;
  *   - Proton's Wine PE DLLs (<proton>/files/lib/wine/<arch>-windows, lib/vkd3d) back the vetted
- *     fallback list of loader.cpp (gdiplus, mlang, xaudio2, d3dcompiler, wined3d, ...);
+ *     fallback list of loader.cpp (gdiplus, mlang, xaudio2, d3dx, ...); never wined3d;
  *   - its metric-compatible Windows fonts (arial.ttf, times.ttf, ...) are linked into C:\windows\Fonts.
  * Search order for Proton: TITANIA_PROTON (a Proton directory), then Steam's compatibilitytools.d and
  * steamapps/common/Proton* (the most recently updated one wins). Explicit TITANIA_DLL_PATH and
  * DLLs next to the program still come first. TITANIA_PROTON=0 disables the integration.
  *
  * Proton's switches that apply to Titania (same names, same meaning):
- *   PROTON_USE_WINED3D / PROTON_USE_WINED3D11   Direct3D 9-11 through Wine's wined3d (OpenGL)
+ *   PROTON_USE_WINED3D / PROTON_USE_WINED3D11   ignored: Titania never uses wined3d (logged once)
  *   PROTON_NO_D3D11, PROTON_NO_D3D10             do not provide them (games fall back)
- *   PROTON_NO_D8VK, PROTON_NO_D7VK               d3d8/ddraw from Wine instead of DXVK/d7vk
+ *   PROTON_NO_D8VK, PROTON_NO_D7VK               ignored for the same reason: d3d8 stays on DXVK, ddraw on d7vk
  *   PROTON_DISABLE_NVAPI, PROTON_FORCE_NVAPI     dxvk-nvapi (default: on NVIDIA GPUs) + DXVK_ENABLE_NVAPI
  *   PROTON_HIDE_NVIDIA_GPU / _AMD_ / _INTEL_GPU  DXVK reports another vendor (dxgi.hide*Gpu)
  *   PROTON_FORCE_LARGE_ADDRESS_AWARE             4 GiB address space for every 32-bit program
@@ -118,13 +118,6 @@ static bool exists_ci(const std::string &dir, const char *name, char *out, size_
 }
 static bool in_list(const char *l, const char *const *names) { for (int i = 0; names[i]; i++) if (!strcasecmp(l, names[i])) return true; return false; }
 
-/* Wine's own build of a DLL in Proton (wined3d-based Direct3D for PROTON_USE_WINED3D) */
-static bool wine_build(const char *fname, char *out, size_t n)
-{
-    const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
-    for (const char *lib : { "/lib/wine/", "/lib64/wine/" }) if (exists_ci(proton_root + lib + arch, fname, out, n)) return true;
-    return false;
-}
 /* loader.cpp: a system DLL from Proton's components, honouring Proton's switches. Like Proton's
  * DLL overrides they win over copies in the prefix: 1 found, -1 disabled (do not search further),
  * 0 not one of Proton's. */
@@ -139,27 +132,24 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     static const char *const d3d12[] = { "d3d12.dll", "d3d12core.dll", NULL };
     static const char *const nvapi[] = { "nvapi.dll", "nvapi64.dll", "nvofapi64.dll", NULL };
     static const char *const ddraw[] = { "ddraw.dll", NULL };
-    bool wined3d = env_on("PROTON_USE_WINED3D");
+    static bool warned;
+    if (!warned && (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11") || env_on("PROTON_NO_D8VK") || env_on("PROTON_NO_D7VK"))) {
+        warned = true;
+        tt_log("PROTON_USE_WINED3D/PROTON_NO_D8VK/PROTON_NO_D7VK ignored: Titania uses DXVK, VKD3D-Proton and d7vk, never wined3d\n");
+    }
     auto pick = [&](bool ok) { return ok ? 1 : 0; };
     if (in_list(fname, d3d11) || in_list(fname, d3d10) || in_list(fname, d3d9)) {
         if (!strcasecmp(fname, "d3d11.dll") && env_on("PROTON_NO_D3D11")) return -1;
         if (in_list(fname, d3d10) && env_on("PROTON_NO_D3D10")) return -1;
-        if (wined3d || (env_on("PROTON_USE_WINED3D11") && in_list(fname, d3d11))) return pick(wine_build(fname, out, n));
         return pick(exists_ci(comp_dir("dxvk"), fname, out, n));
     }
-    if (in_list(fname, d3d8)) {
-        if (wined3d || env_on("PROTON_NO_D8VK")) return pick(wine_build(fname, out, n));
-        return pick(exists_ci(comp_dir("dxvk"), fname, out, n));
-    }
+    if (in_list(fname, d3d8)) return pick(exists_ci(comp_dir("dxvk"), fname, out, n));
     if (in_list(fname, d3d12)) return pick(exists_ci(comp_dir("vkd3d-proton"), fname, out, n));
     if (in_list(fname, nvapi)) {
         if (!nvapi_enabled()) return -1;   /* Proton hides nvapi unless the GPU is NVIDIA (or forced) */
         return pick(exists_ci(comp_dir("nvapi"), fname, out, n));
     }
-    if (in_list(fname, ddraw)) {
-        if (env_on("PROTON_NO_D7VK")) return pick(wine_build(fname, out, n));
-        return pick(exists_ci(comp_dir("d7vk"), fname, out, n));
-    }
+    if (in_list(fname, ddraw)) return pick(exists_ci(comp_dir("d7vk"), fname, out, n));
     return 0;
 }
 /* loader.cpp: directories with Proton's Wine PE DLLs for the vetted fallback list */
@@ -172,10 +162,6 @@ std::vector<std::string> tt_proton_wine_dirs(void)
     for (const char *lib : { "/lib/wine/", "/lib64/wine/", "/lib/vkd3d/", "/lib64/vkd3d/" }) {
         std::string d = proton_root + lib + arch;
         if (is_dir(d)) r.push_back(d);
-    }
-    if (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11")) {   /* wined3d's Direct3D DLLs become eligible */
-        extern bool tt_wine_allow_d3d;
-        tt_wine_allow_d3d = true;
     }
     return r;
 }
