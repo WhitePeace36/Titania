@@ -620,7 +620,6 @@ static WINAPI UINT tt_timeEndPeriod(UINT p)
 }
 static WINAPI UINT tt_timeGetDevCaps(UINT *c, UINT n) { if (n >= 8) { c[0] = 1; c[1] = 1000000; } return 0; }
 static WINAPI DWORD tt_winmm_timeGetTime(void) { return (DWORD)(tt_monotonic_100ns() / 10000); }
-static WINAPI UINT tt_waveOutGetNumDevs(void) { return 0; }
 static WINAPI UINT tt_midiOutGetNumDevs(void) { return 0; }
 static WINAPI UINT tt_joyGetNumDevs(void) { return 0; }
 static WINAPI UINT tt_joyGetPosEx(UINT i, void *p) { (void)i; (void)p; return 167; /* JOYERR_UNPLUGGED */ }
@@ -695,7 +694,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE p, DWORD id, HANDLE f, int t, voi
 static WINAPI BOOL tt_StackWalk64(DWORD m, HANDLE p, HANDLE t, void *f, void *c, void *r, void *fa, void *mb, void *tr) { (void)m; (void)p; (void)t; (void)f; (void)c; (void)r; (void)fa; (void)mb; (void)tr; return FALSE; }
 
 TT_EXPORTS("winmm", winmm,
-    TT_X(timeBeginPeriod), TT_X(timeEndPeriod), TT_X(timeGetDevCaps), { "timeGetTime", (void *)tt_winmm_timeGetTime }, TT_X(waveOutGetNumDevs),
+    TT_X(timeBeginPeriod), TT_X(timeEndPeriod), TT_X(timeGetDevCaps), { "timeGetTime", (void *)tt_winmm_timeGetTime },
     TT_X(midiOutGetNumDevs), TT_X(joyGetNumDevs), TT_X(joyGetPosEx), TT_X(joyGetDevCapsW), TT_X(PlaySoundW), TT_X(timeSetEvent), TT_X(timeKillEvent))
 TT_EXPORTS("dwmapi", dwmapi,
     TT_X(DwmIsCompositionEnabled), TT_X(DwmFlush), TT_X(DwmGetWindowAttribute), TT_X(DwmSetWindowAttribute), TT_X(DwmExtendFrameIntoClientArea),
