@@ -43,6 +43,11 @@ run "unixcall (Wine/Proton unix libraries: winecrt0 handshake, host functions, f
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
 run "crtext (scanf with MSVC rules; _sopen/_stat/_locking/_utime; paths, temp names, time, wide numbers, UTF-8 conversions, _XcptFilter)" "CRTEXT OK" env TITANIA_STRICT=1 ../titania crtext.exe
+run "console (no terminal: console input calls fail)" "CONSOLE OK" env TITANIA_STRICT=1 ../titania console.exe </dev/null
+if command -v script >/dev/null 2>&1; then
+    run "console on a pseudo-terminal (key events from terminal bytes, WriteConsoleInput, ReadConsoleW)" "CONSOLE OK" \
+        sh -c '(sleep 1; printf "aB\033[A\033[15~\r"; sleep 20) | script -qefc "env TITANIA_STRICT=1 ../titania console.exe tty" /dev/null'
+else skip "console on a pseudo-terminal" "script(1) not installed"; fi
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe

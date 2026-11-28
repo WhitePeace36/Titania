@@ -1,0 +1,318 @@
+/*
+ * Console input events (kernel32): ReadConsoleInput, PeekConsoleInput, GetNumberOfConsoleInputEvents,
+ * FlushConsoleInputBuffer, WriteConsoleInput, and ReadConsoleW on top of the same queue.
+ *
+ * Bytes from the terminal become Windows KEY_EVENT records (a key-down and a key-up per key) with
+ * virtual-key codes, scan codes, the character and the modifier state: letters, digits, punctuation
+ * (the OEM keys of a US layout), Enter, Tab, Backspace, Escape, Ctrl/Alt/Shift combinations, and the
+ * xterm escape sequences of arrows, Home/End, Insert/Delete, Page Up/Down and F1-F12 (with modifier
+ * parameters). Terminal resizes become WINDOW_BUFFER_SIZE_EVENTs when the mode asks for them. The
+ * terminal is switched to raw mode only while input events are read, so keys arrive at once even
+ * when the console is in line mode, as on Windows; WriteConsoleInput injects records.
+ */
+#include "titania.h"
+#include <poll.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+#include <deque>
+#include <mutex>
+#include <string>
+
+extern int tt_console_kind(HANDLE h);         /* kernel32.cpp: 'i' input, 'o' output, 0 not a console */
+extern DWORD tt_console_input_mode(void);
+
+namespace {
+
+struct KEY_EVENT_RECORD_ { BOOL bKeyDown; WORD wRepeatCount, wVirtualKeyCode, wVirtualScanCode; union { WCHAR UnicodeChar; char AsciiChar; } uChar; DWORD dwControlKeyState; };
+struct INPUT_RECORD_ { WORD EventType; WORD pad; union { KEY_EVENT_RECORD_ Key; struct { short X, Y; } Size; BYTE raw[16]; } Event; };
+static_assert(sizeof(INPUT_RECORD_) == 20, "INPUT_RECORD");
+enum : WORD { KEY_EVENT = 1, MOUSE_EVENT = 2, WINDOW_BUFFER_SIZE_EVENT = 4 };
+constexpr DWORD RIGHT_ALT = 1, LEFT_ALT = 2, RIGHT_CTRL = 4, LEFT_CTRL = 8, SHIFT = 0x10, ENHANCED = 0x100;
+constexpr DWORD ENABLE_PROCESSED_INPUT = 1, ENABLE_LINE_INPUT = 2, ENABLE_WINDOW_INPUT = 8;
+
+std::mutex qlock;
+std::deque<INPUT_RECORD_> queue;
+std::string pending;                           /* terminal bytes not yet complete as a key */
+volatile sig_atomic_t resized;
+
+/* US layout: VK and scan code of a character, and whether Shift produces it */
+struct keydef { WORD vk, scan; bool shift; };
+keydef key_of(unsigned c)
+{
+    static const char shifted_digits[] = ")!@#$%^&*(";
+    static const WORD digit_scan[] = { 0x0B, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A };
+    static const WORD letter_scan[] = { 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C };
+    if (c >= 'a' && c <= 'z') return { (WORD)('A' + c - 'a'), letter_scan[c - 'a'], false };
+    if (c >= 'A' && c <= 'Z') return { (WORD)c, letter_scan[c - 'A'], true };
+    if (c >= '0' && c <= '9') return { (WORD)c, digit_scan[c - '0'], false };
+    for (int i = 0; i < 10; i++) if ((unsigned char)shifted_digits[i] == c) return { (WORD)('0' + i), digit_scan[i], true };
+    static const struct { char plain, shifted; WORD vk, scan; } oem[] = {
+        { '-', '_', 0xBD, 0x0C }, { '=', '+', 0xBB, 0x0D }, { '[', '{', 0xDB, 0x1A }, { ']', '}', 0xDD, 0x1B }, { ';', ':', 0xBA, 0x27 },
+        { '\'', '"', 0xDE, 0x28 }, { '`', '~', 0xC0, 0x29 }, { '\\', '|', 0xDC, 0x2B }, { ',', '<', 0xBC, 0x33 }, { '.', '>', 0xBE, 0x34 },
+        { '/', '?', 0xBF, 0x35 },
+    };
+    for (auto &o : oem) { if ((unsigned char)o.plain == c) return { o.vk, o.scan, false }; if ((unsigned char)o.shifted == c) return { o.vk, o.scan, true }; }
+    if (c == ' ') return { 0x20, 0x39, false };
+    return { 0, 0, false };                    /* other characters: VK 0 with the character, as for typed Unicode */
+}
+void push_key(WORD vk, WORD scan, WCHAR ch, DWORD state)
+{
+    INPUT_RECORD_ r = {};
+    r.EventType = KEY_EVENT;
+    r.Event.Key = { TRUE, 1, vk, scan, { ch }, state };
+    queue.push_back(r);
+    r.Event.Key.bKeyDown = FALSE;
+    queue.push_back(r);
+}
+DWORD modifiers_from_param(int m)               /* xterm: 1 + (shift 1, alt 2, ctrl 4) */
+{
+    m -= 1;
+    return (m & 1 ? SHIFT : 0) | (m & 2 ? LEFT_ALT : 0) | (m & 4 ? LEFT_CTRL : 0);
+}
+/* one escape sequence after ESC; returns bytes used, 0 if incomplete, -1 if not a known sequence */
+int parse_escape(const std::string &s, size_t i)
+{
+    if (i + 1 >= s.size()) return 0;
+    char k = s[i + 1];
+    if (k == 'O') {                                                        /* SS3: F1-F4, keypad arrows */
+        if (i + 2 >= s.size()) return 0;
+        static const struct { char c; WORD vk, scan; } ss3[] = { { 'P', 0x70, 0x3B }, { 'Q', 0x71, 0x3C }, { 'R', 0x72, 0x3D }, { 'S', 0x73, 0x3E },
+            { 'A', 0x26, 0x48 }, { 'B', 0x28, 0x50 }, { 'C', 0x27, 0x4D }, { 'D', 0x25, 0x4B }, { 'H', 0x24, 0x47 }, { 'F', 0x23, 0x4F } };
+        for (auto &e : ss3) if (e.c == s[i + 2]) { push_key(e.vk, e.scan, 0, e.vk >= 0x70 ? 0 : ENHANCED); return 3; }
+        return -1;
+    }
+    if (k != '[') return -1;
+    size_t j = i + 2;
+    int p[4] = { 0, 0, 0, 0 }, np = 0;
+    while (j < s.size() && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';')) {
+        if (s[j] == ';') { if (np < 3) np++; } else p[np] = p[np] * 10 + (s[j] - '0');
+        j++;
+    }
+    if (j >= s.size()) return 0;
+    char fin = s[j];
+    DWORD mods = np ? modifiers_from_param(p[1]) : 0;
+    static const struct { char c; WORD vk, scan; } csi[] = { { 'A', 0x26, 0x48 }, { 'B', 0x28, 0x50 }, { 'C', 0x27, 0x4D }, { 'D', 0x25, 0x4B },
+        { 'H', 0x24, 0x47 }, { 'F', 0x23, 0x4F }, { 'P', 0x70, 0x3B }, { 'Q', 0x71, 0x3C }, { 'R', 0x72, 0x3D }, { 'S', 0x73, 0x3E } };
+    for (auto &e : csi) if (e.c == fin) { push_key(e.vk, e.scan, 0, mods | (e.vk < 0x70 ? ENHANCED : 0)); return (int)(j - i + 1); }
+    if (fin == '~') {
+        static const struct { int n; WORD vk, scan; bool enh; } tilde[] = {
+            { 1, 0x24, 0x47, true }, { 2, 0x2D, 0x52, true }, { 3, 0x2E, 0x53, true }, { 4, 0x23, 0x4F, true }, { 5, 0x21, 0x49, true },
+            { 6, 0x22, 0x51, true }, { 7, 0x24, 0x47, true }, { 8, 0x23, 0x4F, true }, { 11, 0x70, 0x3B, false }, { 12, 0x71, 0x3C, false },
+            { 13, 0x72, 0x3D, false }, { 14, 0x73, 0x3E, false }, { 15, 0x74, 0x3F, false }, { 17, 0x75, 0x40, false }, { 18, 0x76, 0x41, false },
+            { 19, 0x77, 0x42, false }, { 20, 0x78, 0x43, false }, { 21, 0x79, 0x44, false }, { 23, 0x7A, 0x57, false }, { 24, 0x7B, 0x58, false } };
+        for (auto &e : tilde) if (e.n == p[0]) { push_key(e.vk, e.scan, 0, mods | (e.enh ? ENHANCED : 0)); return (int)(j - i + 1); }
+    }
+    return (int)(j - i + 1);                                              /* unknown sequence: consumed, no key */
+}
+/* turn the pending bytes into key records; a lone ESC is a key only once nothing follows it */
+void parse_pending(bool flush_escape)
+{
+    size_t i = 0;
+    while (i < pending.size()) {
+        unsigned char c = (unsigned char)pending[i];
+        if (c == 0x1B) {
+            int used = parse_escape(pending, i);
+            if (used > 0) { i += (size_t)used; continue; }
+            if (used == 0 && !flush_escape) break;                      /* wait for the rest */
+            if (i + 1 < pending.size() && used < 0 && (unsigned char)pending[i + 1] >= 0x20) {   /* Alt+key */
+                unsigned ch = (unsigned char)pending[i + 1];
+                keydef k = key_of(ch);
+                push_key(k.vk, k.scan, (WCHAR)ch, LEFT_ALT | (k.shift ? SHIFT : 0));
+                i += 2;
+                continue;
+            }
+            push_key(0x1B, 0x01, 0x1B, 0);
+            i++;
+            continue;
+        }
+        if (c == '\r' || c == '\n') { push_key(0x0D, 0x1C, '\r', 0); i++; if (c == '\r' && i < pending.size() && pending[i] == '\n') i++; continue; }
+        if (c == '\t') { push_key(0x09, 0x0F, '\t', 0); i++; continue; }
+        if (c == 0x7F || c == 0x08) { push_key(0x08, 0x0E, 8, 0); i++; continue; }
+        if (c == 0) { push_key(0x20, 0x39, 0, LEFT_CTRL); i++; continue; }   /* Ctrl+Space */
+        if (c < 0x20) { keydef k = key_of('a' + c - 1); push_key(k.vk, k.scan, (WCHAR)c, LEFT_CTRL); i++; continue; }
+        if (c < 0x80) { keydef k = key_of(c); push_key(k.vk, k.scan, (WCHAR)c, k.shift ? SHIFT : 0); i++; continue; }
+        /* UTF-8 */
+        int len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if (i + (size_t)len > pending.size()) break;
+        WCHAR w[2]; int n = tt_utf8_to_utf16(pending.data() + i, len, w, 2);
+        for (int k = 0; k < n; k++) push_key(0, 0, w[k], 0);
+        i += (size_t)len;
+    }
+    pending.erase(0, i);
+}
+void on_winch(int) { resized = 1; }
+void ensure_winch()
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    struct sigaction sa = {};
+    sa.sa_handler = on_winch;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGWINCH, &sa, nullptr);
+}
+void window_event_if_resized()
+{
+    if (!resized) return;
+    resized = 0;
+    if (!(tt_console_input_mode() & ENABLE_WINDOW_INPUT)) return;
+    struct winsize ws = {};
+    if (ioctl(1, TIOCGWINSZ, &ws) || !ws.ws_col) return;
+    INPUT_RECORD_ r = {};
+    r.EventType = WINDOW_BUFFER_SIZE_EVENT;
+    r.Event.Size.X = (short)ws.ws_col; r.Event.Size.Y = (short)ws.ws_row;
+    queue.push_back(r);
+}
+/* raw terminal while reading events (canonical input would hold keys until Enter) */
+struct raw_tty {
+    struct termios old; bool ok;
+    raw_tty() : ok(!tcgetattr(0, &old))
+    {
+        if (!ok) return;
+        struct termios t = old;
+        t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        if (!(tt_console_input_mode() & ENABLE_PROCESSED_INPUT)) t.c_lflag &= ~(tcflag_t)ISIG;   /* Ctrl+C as a key */
+        t.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
+        t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &t);
+    }
+    ~raw_tty() { if (ok) tcsetattr(0, TCSANOW, &old); }
+};
+/* read what the terminal has (waiting up to timeout_ms for the first byte) and parse it */
+void pump(int timeout_ms)
+{
+    ensure_winch();
+    window_event_if_resized();
+    raw_tty raw;
+    struct pollfd pf = { 0, POLLIN, 0 };
+    bool had = !queue.empty();
+    if (poll(&pf, 1, had ? 0 : timeout_ms) > 0 && (pf.revents & POLLIN)) {
+        char buf[256];
+        ssize_t n;
+        while ((n = read(0, buf, sizeof buf)) > 0) pending.append(buf, (size_t)n);
+    }
+    bool lone_esc = pending.size() == 1 && pending[0] == 0x1B;
+    if (lone_esc) {                                                       /* ESC: a key unless a sequence follows within 30 ms */
+        if (poll(&pf, 1, 30) > 0) { char buf[64]; ssize_t n = read(0, buf, sizeof buf); if (n > 0) pending.append(buf, (size_t)n); }
+    }
+    parse_pending(true);
+    window_event_if_resized();
+}
+
+bool input_handle(HANDLE h)
+{
+    if (tt_console_kind(h) == 'i') return true;
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return false;
+}
+void to_ansi(INPUT_RECORD_ *r)
+{
+    if (r->EventType == KEY_EVENT) { WCHAR c = r->Event.Key.uChar.UnicodeChar; r->Event.Key.uChar.UnicodeChar = 0; r->Event.Key.uChar.AsciiChar = c < 0x80 ? (char)c : '?'; }
+}
+BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove, bool ansi)
+{
+    if (got) *got = 0;
+    if (!input_handle(h)) return FALSE;
+    if (!buf || !got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n) return TRUE;
+    std::lock_guard<std::mutex> l(qlock);
+    if (remove) while (queue.empty()) pump(-1);                           /* ReadConsoleInput waits for an event */
+    else pump(0);
+    DWORD k = 0;
+    for (; k < n && k < queue.size(); k++) { buf[k] = queue[k]; if (ansi) to_ansi(&buf[k]); }
+    if (remove) queue.erase(queue.begin(), queue.begin() + k);
+    *got = k;
+    return TRUE;
+}
+
+} // namespace
+
+static WINAPI BOOL tt_ReadConsoleInputW(HANDLE h, INPUT_RECORD_ *b, DWORD n, DWORD *got) { return read_events(h, b, n, got, true, false); }
+static WINAPI BOOL tt_ReadConsoleInputA(HANDLE h, INPUT_RECORD_ *b, DWORD n, DWORD *got) { return read_events(h, b, n, got, true, true); }
+static WINAPI BOOL tt_PeekConsoleInputW(HANDLE h, INPUT_RECORD_ *b, DWORD n, DWORD *got) { return read_events(h, b, n, got, false, false); }
+static WINAPI BOOL tt_PeekConsoleInputA(HANDLE h, INPUT_RECORD_ *b, DWORD n, DWORD *got) { return read_events(h, b, n, got, false, true); }
+static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
+{
+    if (!input_handle(h)) return FALSE;
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::lock_guard<std::mutex> l(qlock);
+    pump(0);
+    *n = (DWORD)queue.size();
+    return TRUE;
+}
+static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
+{
+    if (!input_handle(h)) return FALSE;
+    std::lock_guard<std::mutex> l(qlock);
+    queue.clear(); pending.clear();
+    tcflush(0, TCIFLUSH);
+    return TRUE;
+}
+static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done, bool ansi)
+{
+    if (done) *done = 0;
+    if (!input_handle(h)) return FALSE;
+    if ((!b && n) || !done) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::lock_guard<std::mutex> l(qlock);
+    for (DWORD i = 0; i < n; i++) {
+        INPUT_RECORD_ r = b[i];
+        if (ansi && r.EventType == KEY_EVENT) { unsigned char c = (unsigned char)r.Event.Key.uChar.AsciiChar; r.Event.Key.uChar.UnicodeChar = c; }
+        queue.push_back(r);
+    }
+    *done = n;
+    return TRUE;
+}
+static WINAPI BOOL tt_WriteConsoleInputW(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done) { return write_events(h, b, n, done, false); }
+static WINAPI BOOL tt_WriteConsoleInputA(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done) { return write_events(h, b, n, done, true); }
+static WINAPI BOOL tt_GetNumberOfConsoleMouseButtons(DWORD *n) { if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *n = 3; return TRUE; }
+
+/* ReadConsoleW: queued key events first (WriteConsoleInput, keys read as events), then the terminal's lines */
+static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
+{
+    (void)ctl;
+    if (nread) *nread = 0;
+    if (!input_handle(h)) return FALSE;
+    if (!buf && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n) return TRUE;
+    bool line = tt_console_input_mode() & ENABLE_LINE_INPUT;
+    {
+        std::lock_guard<std::mutex> l(qlock);
+        if (!queue.empty()) {
+            DWORD o = 0;
+            while (!queue.empty() && o < n) {
+                INPUT_RECORD_ r = queue.front();
+                queue.pop_front();
+                if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
+                WCHAR c = r.Event.Key.uChar.UnicodeChar;
+                buf[o++] = c;
+                if (line && c == '\r') { if (o < n) buf[o++] = '\n'; break; }
+                if (!line) break;
+            }
+            if (o) { if (nread) *nread = o; return TRUE; }
+        }
+    }
+    /* read UTF-8 bytes up to a newline or until the UTF-16 buffer could overflow */
+    char tmp[4096]; size_t got = 0, cap = n < sizeof tmp / 4 ? n : sizeof tmp / 4;
+    while (got < cap) {
+        ssize_t r = read(0, tmp + got, 1);
+        if (r <= 0) break;
+        if (tmp[got++] == '\n' || !line) break;
+    }
+    if (!got) return TRUE;
+    WCHAR *w = tt_u2w(tmp, (int)got);
+    size_t wl = tt_wcslen(w), o = 0;
+    for (size_t i = 0; i < wl && o + 1 < n; i++) {                 /* console input ends lines with \r\n */
+        if (w[i] == '\n' && (o == 0 || buf[o - 1] != '\r')) buf[o++] = '\r';
+        buf[o++] = w[i];
+    }
+    free(w);
+    if (nread) *nread = (DWORD)o;
+    return TRUE;
+}
+
+TT_EXPORTS("kernel32", console_input,
+    TT_X(ReadConsoleInputW), TT_X(ReadConsoleInputA), TT_X(PeekConsoleInputW), TT_X(PeekConsoleInputA), TT_X(GetNumberOfConsoleInputEvents),
+    TT_X(FlushConsoleInputBuffer), TT_X(WriteConsoleInputW), TT_X(WriteConsoleInputA), TT_X(GetNumberOfConsoleMouseButtons), TT_X(ReadConsoleW))

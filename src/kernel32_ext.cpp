@@ -687,29 +687,7 @@ static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, 
 
 /* ------------------------------------------------------------------ console input */
 
-static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
-{
-    (void)h; (void)ctl;
-    if (nread) *nread = 0;
-    if (!n) return TRUE;
-    /* read UTF-8 bytes up to a newline or until the UTF-16 buffer could overflow */
-    char tmp[4096]; size_t got = 0, cap = n < sizeof tmp / 4 ? n : sizeof tmp / 4;
-    while (got < cap) {
-        ssize_t r = read(0, tmp + got, 1);
-        if (r <= 0) break;
-        if (tmp[got++] == '\n') break;
-    }
-    if (!got) return TRUE;
-    WCHAR *w = tt_u2w(tmp, (int)got);
-    size_t wl = tt_wcslen(w), o = 0;
-    for (size_t i = 0; i < wl && o + 1 < n; i++) {                 /* console input ends lines with \r\n */
-        if (w[i] == '\n' && (o == 0 || buf[o - 1] != '\r')) buf[o++] = '\r';
-        buf[o++] = w[i];
-    }
-    free(w);
-    if (nread) *nread = (DWORD)o;
-    return TRUE;
-}
+/* ReadConsoleW lives in console_input.cpp */
 
 /* ------------------------------------------------------------------ date and time formatting */
 
@@ -1584,7 +1562,7 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(K32GetModuleFileNameExA), TT_X(K32GetProcessImageFileNameW), TT_X(K32GetProcessImageFileNameA), TT_X(K32EnumProcessModules),
     TT_X(K32EnumProcessModulesEx), TT_X(K32GetModuleInformation), TT_X(K32EnumProcesses), TT_X(K32GetProcessMemoryInfo),
     TT_X(K32GetPerformanceInfo), TT_X(K32EmptyWorkingSet), TT_X(K32InitializeProcessForWsWatch), TT_X(ReadProcessMemory),
-    TT_X(WriteProcessMemory), TT_X(ReadConsoleW), TT_X(GetDateFormatW), TT_X(GetTimeFormatW), TT_X(GetDateFormatEx),
+    TT_X(WriteProcessMemory), TT_X(GetDateFormatW), TT_X(GetTimeFormatW), TT_X(GetDateFormatEx),
     TT_X(GetTimeFormatEx), TT_X(GetDateFormatA), TT_X(GetTimeFormatA), TT_X(EnumSystemLocalesW), TT_X(EnumSystemLocalesA),
     TT_X(EnumSystemLocalesEx), TT_X(SystemTimeToTzSpecificLocalTime), TT_X(TzSpecificLocalTimeToSystemTime))
 /* psapi.dll exports the same functions without the K32 prefix */
