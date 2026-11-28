@@ -410,12 +410,24 @@ static inline void *heap_alloc(size_t n, bool zero)
 static inline size_t *heap_hdr(void *p) { return (size_t *)p - 2; }
 static inline bool heap_owned(const void *p) { return ((const size_t *)p)[-1] == heap_magic(p); }
 void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
-void tt_heap_free(void *p)
+/* A pointer that is neither our block nor plausibly a glibc chunk (16-byte aligned, sane size
+ * field) is refused instead of handed to free(), which would abort the process. Windows'
+ * RtlFreeHeap validates the block and fails the same way: Unity calls LocalFree(argv + 1) on the
+ * CommandLineToArgvW result, and double frees of our blocks (magic already cleared) land here. */
+bool tt_heap_free_checked(void *p)
 {
-    if (!p) return;
-    if (heap_owned(p)) { heap_hdr(p)[1] = 0; free(heap_hdr(p)); }   /* clearing the magic catches double frees */
-    else free(p);                                                   /* a plain glibc block */
+    if (!p) return true;
+    if (heap_owned(p)) { heap_hdr(p)[1] = 0; free(heap_hdr(p)); return true; }   /* clearing the magic catches double frees */
+    size_t sz = ((const size_t *)p)[-1] & ~(size_t)7;
+    if (((uintptr_t)p & 15) || sz < 32 || sz > ((size_t)1 << 40)) {
+        static int warned;
+        if (warned++ < 3) TT_TRACE("free of an invalid heap pointer %p refused\n", p);
+        return false;
+    }
+    free(p);   /* a plain glibc block */
+    return true;
 }
+void tt_heap_free(void *p) { tt_heap_free_checked(p); }
 size_t tt_heap_size(const void *p)
 {
     if (!p) return 0;
@@ -442,7 +454,7 @@ static WINAPI HANDLE tt_GetProcessHeap(void) { return PROCESS_HEAP; }
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { (void)f; (void)i; (void)m; static uintptr_t next = 0x20000; return (HANDLE)(next += 0x10000); }
 static WINAPI BOOL tt_HeapDestroy(HANDLE h) { (void)h; return TRUE; }
 static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n) { (void)h; void *p = heap_alloc(n, flags & HEAP_ZERO_MEMORY); if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return p; }
-static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; tt_heap_free(p); return TRUE; }
+static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; if (tt_heap_free_checked(p)) return TRUE; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 static WINAPI SIZE_T tt_HeapSize(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; return p ? tt_heap_size(p) : (SIZE_T)-1; }
 static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {
@@ -468,14 +480,14 @@ static WINAPI void *tt_RtlReAllocateHeap(HANDLE h, ULONG f, void *p, SIZE_T n) {
 static WINAPI SIZE_T tt_RtlSizeHeap(HANDLE h, ULONG f, const void *p) { return tt_HeapSize(h, f, p); }
 
 static WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n) { return heap_alloc(n, f & 0x40); }
-static WINAPI void *tt_LocalFree(void *p) { tt_heap_free(p); return NULL; }
+static WINAPI void *tt_LocalFree(void *p) { if (tt_heap_free_checked(p)) return NULL; tt_set_last_error(ERROR_INVALID_HANDLE); return p; }
 void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 static WINAPI void *tt_LocalReAlloc(void *p, SIZE_T n, UINT f) { return tt_HeapReAlloc(PROCESS_HEAP, (f & 0x40) ? HEAP_ZERO_MEMORY : 0, p, n); }
 static WINAPI SIZE_T tt_LocalSize(void *p) { return tt_heap_size(p); }
 static WINAPI void *tt_LocalLock(void *p) { return p; }
 static WINAPI BOOL tt_LocalUnlock(void *p) { (void)p; return TRUE; }
 static WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n) { return heap_alloc(n, f & 0x40); }
-static WINAPI void *tt_GlobalFree(void *p) { tt_heap_free(p); return NULL; }
+static WINAPI void *tt_GlobalFree(void *p) { if (tt_heap_free_checked(p)) return NULL; tt_set_last_error(ERROR_INVALID_HANDLE); return p; }
 static WINAPI void *tt_GlobalReAlloc(void *p, SIZE_T n, UINT f) { return tt_LocalReAlloc(p, n, f); }
 static WINAPI SIZE_T tt_GlobalSize(void *p) { return tt_heap_size(p); }
 static WINAPI void *tt_GlobalLock(void *p) { return p; }

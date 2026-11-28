@@ -10,6 +10,7 @@
 #include <psapi.h>
 #include <objbase.h>
 #include <mmsystem.h>
+#include <shellapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 
@@ -248,6 +249,21 @@ int main(int argc, char **argv)
         ULONGLONG it2 = *(const volatile ULONGLONG *)(k + 0x8);
         CHECK(it2 > it1 && it2 - it1 < 80000);                                    /* refreshed within 8 ms */
         CHECK(timeEndPeriod(1) == TIMERR_NOERROR && timeEndPeriod(1) == TIMERR_NOCANDO);
+    }
+
+    /* invalid frees fail instead of killing the process (Unity frees CommandLineToArgvW's argv + 1) */
+    {
+        int ac = 0; LPWSTR *av = CommandLineToArgvW(L"a.exe b c", &ac);
+        CHECK(av && ac == 3);
+        CHECK(LocalFree(av + 1) == (HLOCAL)(av + 1) && GetLastError() == ERROR_INVALID_HANDLE);
+        CHECK(LocalFree(av) == NULL);
+        void *b = HeapAlloc(GetProcessHeap(), 0, 64);
+        CHECK(HeapFree(GetProcessHeap(), 0, b));
+        CHECK(!HeapFree(GetProcessHeap(), 0, b));   /* double free: refused */
+        HANDLE wt = CreateWaitableTimerA(NULL, TRUE, NULL);
+        LARGE_INTEGER due; due.QuadPart = -100000;   /* 10 ms */
+        CHECK(wt && SetWaitableTimer(wt, &due, 0, NULL, NULL, FALSE) && WaitForSingleObject(wt, 1000) == WAIT_OBJECT_0);
+        CloseHandle(wt);
     }
 
     if (!fails) printf("KERNELEXT OK\n");

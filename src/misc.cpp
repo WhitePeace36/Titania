@@ -507,6 +507,7 @@ static WINAPI BOOL tt_ImmIsIME(HANDLE l) { (void)l; return FALSE; }
 
 
 static WINAPI HANDLE tt_SetupDiGetClassDevsW(const GUID *g, LPCWSTR e, HWND p, DWORD f) { (void)g; (void)e; (void)p; (void)f; return INVALID_HANDLE_VALUE; }
+static WINAPI HANDLE tt_SetupDiGetClassDevsA(const GUID *g, LPCSTR e, HWND p, DWORD f) { (void)e; return tt_SetupDiGetClassDevsW(g, NULL, p, f); }
 static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE s, void *d, const GUID *g, DWORD i, void *o) { (void)s; (void)d; (void)g; (void)i; (void)o; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
 static WINAPI BOOL tt_SetupDiGetDeviceInterfaceDetailW(HANDLE s, void *d, void *o, DWORD n, DWORD *r, void *i) { (void)s; (void)d; (void)o; (void)n; (void)r; (void)i; return FALSE; }
 static WINAPI HANDLE tt_SetupDiOpenDevRegKey(HANDLE s, void *d, DWORD sc, DWORD p, DWORD t, DWORD a) { (void)s; (void)d; (void)sc; (void)p; (void)t; (void)a; return INVALID_HANDLE_VALUE; }
@@ -533,7 +534,7 @@ TT_EXPORTS("imm32", imm32,
     TT_X(ImmGetCompositionStringW), TT_X(ImmSetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
     TT_X(ImmNotifyIME), TT_X(ImmGetDefaultIMEWnd), TT_X(ImmIsIME))
 TT_EXPORTS("setupapi", setupapi,
-    TT_X(SetupDiGetClassDevsW), TT_X(SetupDiEnumDeviceInterfaces), TT_X(SetupDiGetDeviceInterfaceDetailW), TT_X(SetupDiOpenDevRegKey),
+    TT_X(SetupDiGetClassDevsW), TT_X(SetupDiGetClassDevsA), TT_X(SetupDiEnumDeviceInterfaces), TT_X(SetupDiGetDeviceInterfaceDetailW), TT_X(SetupDiOpenDevRegKey),
     TT_X(SetupDiDestroyDeviceInfoList), TT_X(SetupDiEnumDeviceInfo), TT_X(SetupDiGetDeviceRegistryPropertyW), TT_X(HidD_GetHidGuid))
 TT_EXPORTS("dbghelp", dbghelp,
     TT_X(SymInitialize), TT_X(SymCleanup), TT_X(SymSetOptions), TT_X(SymFromAddr), TT_X(MiniDumpWriteDump), TT_X(StackWalk64))

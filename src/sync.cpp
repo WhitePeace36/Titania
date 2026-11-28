@@ -796,6 +796,10 @@ static WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name
 { (void)sa; (void)name; tt_object *o = tt_object_new(TT_OBJ_EVENT); tt_evs(o)->manual = manual; return tt_handle_alloc(o); }
 static WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
 { (void)access; return tt_CreateWaitableTimerW(sa, flags & 1, name); }
+static WINAPI HANDLE tt_CreateWaitableTimerA(void *sa, BOOL manual, LPCSTR name)
+{ WCHAR *w = name ? tt_u2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerW(sa, manual, w); free(w); return h; }
+static WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
+{ (void)access; return tt_CreateWaitableTimerA(sa, flags & 1, name); }
 static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)
 {
     (void)cb; (void)arg; (void)resume;
@@ -1171,7 +1175,7 @@ TT_EXPORTS("kernel32", sync,
     TT_X(SetEvent), TT_X(ResetEvent), TT_X(PulseEvent),
     TT_X(CreateMutexA), TT_X(CreateMutexW), TT_X(CreateMutexExW), TT_X(OpenMutexW), TT_X(OpenMutexA), TT_X(OpenSemaphoreA), TT_X(OpenSemaphoreW), TT_X(ReleaseMutex),
     TT_X(CreateSemaphoreA), TT_X(CreateSemaphoreW), TT_X(CreateSemaphoreExW), TT_X(ReleaseSemaphore),
-    TT_X(CreateWaitableTimerW), TT_X(CreateWaitableTimerExW), TT_X(SetWaitableTimer), TT_X(SetWaitableTimerEx), TT_X(CancelWaitableTimer),
+    TT_X(CreateWaitableTimerW), TT_X(CreateWaitableTimerExW), TT_X(CreateWaitableTimerA), TT_X(CreateWaitableTimerExA), TT_X(SetWaitableTimer), TT_X(SetWaitableTimerEx), TT_X(CancelWaitableTimer),
     TT_X(InitializeCriticalSection), TT_X(InitializeCriticalSectionAndSpinCount), TT_X(InitializeCriticalSectionEx),
     TT_X(DeleteCriticalSection), TT_X(EnterCriticalSection), TT_X(LeaveCriticalSection), TT_X(TryEnterCriticalSection),
     TT_X(SetCriticalSectionSpinCount),
