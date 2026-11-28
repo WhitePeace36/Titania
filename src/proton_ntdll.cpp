@@ -1,0 +1,272 @@
+/*
+ * ntdll/kernel32 functions that Proton's Wine exports beyond upstream Wine (and the Wine-specific
+ * path helpers upstream also has), implemented for real on Titania:
+ *   __wine_get_unix_env / __wine_set_unix_env   the Linux process environment (not the Windows one)
+ *   wine_nt_to_unix_file_name                    NT path -> Linux path, with Wine's disposition rules
+ *   wine_get_unix_file_name / wine_get_dos_file_name   kernel32's DOS <-> Linux path helpers
+ *   __wine_dbg_ftrace                            markers into the kernel's ftrace buffer (Proton's
+ *                                                frame tracing; WINE_FTRACE_FILE overrides the file)
+ * and Windows functions Proton's components import that Titania lacked:
+ *   RtlUTF8ToUnicodeN / RtlUnicodeToUTF8N        with Windows' replacement and status rules
+ *   NtQueryInformationToken, NtOpenProcess
+ * Titania does not export wine_get_version: it is not Wine, and programs that test for Wine change
+ * behaviour (or refuse to run) on it.
+ */
+#include "titania.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string>
+
+namespace {
+
+constexpr NTSTATUS ST_SUCCESS = 0, ST_SOME_NOT_MAPPED = 0x00000107, ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023,
+    ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_INVALID_PARAMETER_4 = (NTSTATUS)0xC00000F2, ST_VARIABLE_NOT_FOUND = (NTSTATUS)0xC0000100,
+    ST_OBJECT_NAME_INVALID = (NTSTATUS)0xC0000033, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034, ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A,
+    ST_NO_SUCH_FILE = (NTSTATUS)0xC000000F, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_CID = (NTSTATUS)0xC000000B,
+    ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004, ST_NO_MEMORY = (NTSTATUS)0xC0000017;
+
+struct OBJECT_ATTRIBUTES_ { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
+struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
+
+template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+
+/* ---- UTF-8 with Windows' rules: each maximal invalid subpart becomes one U+FFFD ---- */
+size_t utf8_decode(const unsigned char *s, size_t n, size_t *i, bool *bad)
+{
+    unsigned char c = s[*i];
+    if (c < 0x80) { (*i)++; return c; }
+    int len; unsigned cp, lo = 0x80, hi = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+    else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+    else { (*i)++; *bad = true; return 0xFFFD; }
+    size_t j = *i + 1;
+    for (int k = 1; k < len; k++, j++) {
+        if (j >= n || s[j] < lo || s[j] > hi) { *i = j; *bad = true; return 0xFFFD; }
+        cp = cp << 6 | (s[j] & 0x3F);
+        lo = 0x80; hi = 0xBF;
+    }
+    *i = j;
+    return cp;
+}
+
+NTSTATUS utf8_to_utf16(WCHAR *dst, ULONG dst_bytes, ULONG *res, const char *src, ULONG srclen)
+{
+    if (!src) return ST_INVALID_PARAMETER_4;
+    if (!res) return ST_INVALID_PARAMETER;
+    const unsigned char *s = (const unsigned char *)src;
+    size_t i = 0, out = 0, cap = dst ? dst_bytes / 2 : (size_t)-1;
+    bool bad = false, small = false;
+    while (i < srclen) {
+        size_t before = i;
+        bool b = false;
+        size_t cp = utf8_decode(s, srclen, &i, &b);
+        size_t units = cp >= 0x10000 ? 2 : 1;
+        if (out + units > cap) { small = true; i = before; break; }
+        if (b) bad = true;
+        if (dst) {
+            if (units == 2) { dst[out] = (WCHAR)(0xD800 + ((cp - 0x10000) >> 10)); dst[out + 1] = (WCHAR)(0xDC00 + ((cp - 0x10000) & 0x3FF)); }
+            else dst[out] = (WCHAR)cp;
+        }
+        out += units;
+    }
+    *res = (ULONG)(out * 2);
+    return small ? ST_BUFFER_TOO_SMALL : bad ? ST_SOME_NOT_MAPPED : ST_SUCCESS;
+}
+NTSTATUS utf16_to_utf8(char *dst, ULONG dstlen, ULONG *res, const WCHAR *src, ULONG src_bytes)
+{
+    if (!src) return ST_INVALID_PARAMETER_4;
+    if (!res) return ST_INVALID_PARAMETER;
+    size_t n = src_bytes / 2, out = 0, cap = dst ? dstlen : (size_t)-1;
+    bool bad = false, small = false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned cp = src[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (src[i + 1] - 0xDC00); i++; }
+        else if (cp >= 0xD800 && cp <= 0xDFFF) { cp = 0xFFFD; bad = true; }
+        unsigned char b[4]; size_t k;
+        if (cp < 0x80) { b[0] = (unsigned char)cp; k = 1; }
+        else if (cp < 0x800) { b[0] = (unsigned char)(0xC0 | cp >> 6); b[1] = (unsigned char)(0x80 | (cp & 0x3F)); k = 2; }
+        else if (cp < 0x10000) { b[0] = (unsigned char)(0xE0 | cp >> 12); b[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (unsigned char)(0x80 | (cp & 0x3F)); k = 3; }
+        else { b[0] = (unsigned char)(0xF0 | cp >> 18); b[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (unsigned char)(0x80 | (cp & 0x3F)); k = 4; }
+        if (out + k > cap) { small = true; if (cp >= 0x10000 && cp != 0xFFFD) i--; break; }
+        if (dst) memcpy(dst + out, b, k);
+        out += k;
+    }
+    *res = (ULONG)out;
+    return small ? ST_BUFFER_TOO_SMALL : bad ? ST_SOME_NOT_MAPPED : ST_SUCCESS;
+}
+
+std::string narrow(const WCHAR *w, size_t n)
+{
+    std::string s(n * 3 + 1, '\0');
+    ULONG r = 0;
+    utf16_to_utf8(s.data(), (ULONG)s.size(), &r, w, (ULONG)(n * 2));
+    s.resize(r);
+    return s;
+}
+
+/* An NT path ("\??\C:\x", "\DosDevices\C:\x", "\\?\C:\x" or a DOS path) -> Linux path, checking it the way
+ * Wine's nt_to_unix_file_name does: a missing parent is STATUS_OBJECT_PATH_NOT_FOUND; a missing last
+ * component is STATUS_OBJECT_NAME_NOT_FOUND for FILE_OPEN/FILE_OVERWRITE and STATUS_NO_SUCH_FILE ("can
+ * be created", the path is returned) otherwise. */
+NTSTATUS nt_to_unix(const std::string &nt_in, UINT disposition, std::string &out)
+{
+    std::string p = nt_in;
+    for (const char *pre : { "\\??\\", "\\\\?\\", "\\DosDevices\\", "\\GLOBAL??\\" })
+        if (!strncasecmp(p.c_str(), pre, strlen(pre))) { p = p.substr(strlen(pre)); break; }
+    if (p.size() < 2 || p[1] != ':' || !isalpha((unsigned char)p[0])) return ST_OBJECT_NAME_INVALID;   /* drive paths only */
+    if (p.find('*') != std::string::npos || p.find('?') != std::string::npos) return ST_OBJECT_NAME_INVALID;
+    char *u = tt_win_to_unix(p.c_str());
+    if (!u) return ST_OBJECT_PATH_NOT_FOUND;
+    out = u;
+    free(u);
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    struct stat st;
+    if (!stat(out.c_str(), &st)) return ST_SUCCESS;
+    size_t sl = out.find_last_of('/');
+    std::string parent = sl == std::string::npos || sl == 0 ? "/" : out.substr(0, sl);
+    if (stat(parent.c_str(), &st) || !S_ISDIR(st.st_mode)) return ST_OBJECT_PATH_NOT_FOUND;
+    return disposition == 1 /* FILE_OPEN */ || disposition == 4 /* FILE_OVERWRITE */ ? ST_OBJECT_NAME_NOT_FOUND : ST_NO_SUCH_FILE;
+}
+
+} // namespace
+
+/* SysV helpers for unixlib.cpp (the Wine unix-library host functions) */
+NTSTATUS tt_utf8_to_utf16_n(WCHAR *d, ULONG db, ULONG *r, const char *s, ULONG sl) { return utf8_to_utf16(d, db, r, s, sl); }
+NTSTATUS tt_utf16_to_utf8_n(char *d, ULONG dl, ULONG *r, const WCHAR *s, ULONG sb) { return utf16_to_utf8(d, dl, r, s, sb); }
+NTSTATUS tt_nt_to_unix_path(const WCHAR *nt, UINT disposition, std::string &out) { size_t n = 0; while (nt && nt[n]) n++; return nt ? nt_to_unix(narrow(nt, n), disposition, out) : ST_INVALID_PARAMETER; }
+
+/* ================================================================== Proton's ntdll exports */
+
+static WINAPI NTSTATUS tt___wine_get_unix_env(const char *name, char *val, unsigned int len)
+{
+    if (!name || !val) return ST_INVALID_PARAMETER;
+    const char *s = getenv(name);
+    if (!s) return ST_VARIABLE_NOT_FOUND;
+    size_t n = strlen(s) + 1;
+    if (n > len) return ST_BUFFER_TOO_SMALL;
+    memcpy(val, s, n);
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
+{
+    if (!name || !*name || strchr(name, '=')) return ST_INVALID_PARAMETER;
+    if (!val) unsetenv(name); else if (setenv(name, val, 1)) return ST_NO_MEMORY;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *attr, char *name, ULONG *size, UINT disposition)
+{
+    if (!attr || !attr->ObjectName || !attr->ObjectName->Buffer || !size) return ST_INVALID_PARAMETER;
+    std::string nt = narrow(attr->ObjectName->Buffer, attr->ObjectName->Length / 2);
+    if (attr->RootDirectory) {                                   /* relative to a directory handle */
+        WCHAR dir[1024];
+        DWORD n = api<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD)>("kernel32", "GetFinalPathNameByHandleW")(attr->RootDirectory, dir, 1024, 0);
+        if (!n || n >= 1024) return ST_INVALID_HANDLE;
+        nt = narrow(dir, n) + "\\" + nt;
+    }
+    std::string out;
+    NTSTATUS st = nt_to_unix(nt, disposition, out);
+    if (st && st != ST_NO_SUCH_FILE) return st;
+    if (*size > out.size()) memcpy(name, out.c_str(), out.size() + 1);
+    else st = ST_BUFFER_TOO_SMALL;
+    *size = (ULONG)out.size() + 1;
+    return st;
+}
+/* Proton's frame tracing: "str (begin_ctx=N)" / "(end_ctx=N)" into the ftrace marker; returns the context */
+static WINAPI unsigned int tt___wine_dbg_ftrace(char *str, unsigned int size, unsigned int ctx)
+{
+    static unsigned int counter;
+    static int fd = -1;
+    if (!str) return ~0u;
+    char tag[64];
+    int tl = 0;
+    if (ctx == ~0u) tl = 0;
+    else if (ctx) tl = snprintf(tag, sizeof tag, " (end_ctx=%u)", ctx);
+    else { ctx = __atomic_add_fetch(&counter, 1, __ATOMIC_SEQ_CST); tl = snprintf(tag, sizeof tag, " (begin_ctx=%u)", ctx); }
+    size_t len = strnlen(str, size);
+    if (tl > 0) {
+        if (size < (unsigned)tl) return ~0u;
+        if (len + tl > size) len = size - tl;
+        memcpy(str + len, tag, (size_t)tl);
+        len += tl;
+    }
+    int f = __atomic_load_n(&fd, __ATOMIC_ACQUIRE);
+    if (f == -1) {
+        const char *fn = getenv("WINE_FTRACE_FILE");
+        int nf = open(fn ? fn : "/sys/kernel/tracing/trace_marker", O_WRONLY | O_CLOEXEC);
+        int expected = -1;
+        if (nf < 0) nf = -2;
+        if (!__atomic_compare_exchange_n(&fd, &expected, nf, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) && nf >= 0) close(nf);
+        f = __atomic_load_n(&fd, __ATOMIC_ACQUIRE);
+    }
+    if (f >= 0) { ssize_t w = write(f, str, len); (void)w; }
+    return ctx;
+}
+
+/* ================================================================== kernel32's Wine path helpers */
+
+/* a DOS path (relative allowed) -> Linux path in HeapAlloc memory; NULL if its directory is missing */
+static WINAPI char *tt_wine_get_unix_file_name(const WCHAR *dos)
+{
+    if (!dos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    WCHAR full[1024];
+    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")(dos, 1024, full, nullptr);
+    if (!n || n >= 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::string out;
+    NTSTATUS st = nt_to_unix(narrow(full, n), 3 /* FILE_OPEN_IF */, out);
+    if (st && st != ST_NO_SUCH_FILE) { tt_set_last_error(st == ST_OBJECT_PATH_NOT_FOUND ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */); return nullptr; }
+    char *r = (char *)tt_heap_alloc(out.size() + 1, false);
+    if (r) memcpy(r, out.c_str(), out.size() + 1);
+    return r;
+}
+/* a Linux path (relative to the working directory allowed) -> DOS path in HeapAlloc memory */
+static WINAPI WCHAR *tt_wine_get_dos_file_name(const char *unix_name)
+{
+    if (!unix_name || !*unix_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::string p = unix_name;
+    if (p[0] != '/') { char cwd[4096]; if (!getcwd(cwd, sizeof cwd)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; } p = std::string(cwd) + "/" + p; }
+    char *w = tt_unix_to_win(p.c_str());
+    if (!w) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; }
+    int n = tt_utf8_to_utf16(w, -1, nullptr, 0);
+    WCHAR *r = n > 0 ? (WCHAR *)tt_heap_alloc((size_t)n * 2, false) : nullptr;
+    if (r) tt_utf8_to_utf16(w, -1, r, n);
+    free(w);
+    return r;
+}
+
+/* ================================================================== Windows functions Proton's components import */
+
+static WINAPI NTSTATUS tt_RtlUTF8ToUnicodeN(WCHAR *d, ULONG db, ULONG *r, const char *s, ULONG sl) { return utf8_to_utf16(d, db, r, s, sl); }
+static WINAPI NTSTATUS tt_RtlUnicodeToUTF8N(char *d, ULONG dl, ULONG *r, const WCHAR *s, ULONG sb) { return utf16_to_utf8(d, dl, r, s, sb); }
+static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *info, ULONG len, ULONG *ret)
+{
+    auto gti = api<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("advapi32", "GetTokenInformation");
+    DWORD r = 0;
+    if (gti(token, cls, info, len, &r)) { if (ret) *ret = r; return ST_SUCCESS; }
+    if (ret) *ret = r;
+    switch (tt_get_last_error()) {
+    case ERROR_INSUFFICIENT_BUFFER: return ST_BUFFER_TOO_SMALL;
+    case ERROR_BAD_LENGTH: return ST_INFO_LENGTH_MISMATCH;
+    case ERROR_INVALID_HANDLE: return ST_INVALID_HANDLE;
+    case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
+    default: return ST_INVALID_PARAMETER;
+    }
+}
+static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid)
+{
+    if (!out || !cid) return ST_INVALID_PARAMETER;
+    *out = nullptr;
+    auto op = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");
+    HANDLE h = op(access, attr && (attr->Attributes & 0x2 /* OBJ_INHERIT */), (DWORD)(ULONG_PTR)cid->UniqueProcess);
+    if (!h) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_CID;
+    *out = h;
+    return ST_SUCCESS;
+}
+
+TT_EXPORTS("ntdll", proton_ntdll,
+    TT_X(__wine_get_unix_env), TT_X(__wine_set_unix_env), TT_X(wine_nt_to_unix_file_name), TT_X(__wine_dbg_ftrace),
+    TT_X(RtlUTF8ToUnicodeN), TT_X(RtlUnicodeToUTF8N), TT_X(NtQueryInformationToken), TT_X(NtOpenProcess),
+    { "ZwQueryInformationToken", (void *)tt_NtQueryInformationToken }, { "ZwOpenProcess", (void *)tt_NtOpenProcess })
+TT_EXPORTS("kernel32", proton_k32, TT_X(wine_get_unix_file_name), TT_X(wine_get_dos_file_name))

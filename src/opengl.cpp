@@ -806,6 +806,75 @@ static WINAPI int tt_GetPixelFormat(HDC dc) { return tt_wglGetPixelFormat(dc); }
 static WINAPI BOOL tt_SetPixelFormat(HDC dc, int i, const PFD *p) { return tt_wglSetPixelFormat(dc, i, p); }
 static WINAPI BOOL tt_SwapBuffers(HDC dc) { return swap_buffers(dc); }
 
+/* ------------------------------------------------------------------ Proton's GL texture -> dmabuf export
+ * (wglWine*DmaBuf*): a GL_TEXTURE_2D of the current context becomes a dmabuf through
+ * EGL_KHR_gl_texture_2D_image + EGL_MESA_image_dma_buf_export. Proton's HWND dmabuf producer channel
+ * (wglWineHwndDmaBuf*) is the wire protocol between its wined3d and its Wayland driver; Titania
+ * composes GL and Vulkan windows on Wayland itself and never uses wined3d, so that channel reports
+ * "no channel" with the protocol's own result codes. */
+struct wgl_dmabuf_desc_ { UINT fourcc, stride, offset; UINT64 modifier; };
+typedef EGLBoolean (*export_query_t)(EGLDisplay, void *, int *, int *, uint64_t *);
+typedef EGLBoolean (*export_t)(EGLDisplay, void *, int *, EGLint *, EGLint *);
+typedef void *(*create_image_t)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const intptr_t *);
+typedef EGLBoolean (*destroy_image_t)(EGLDisplay, void *);
+static bool dmabuf_export_ready(export_query_t *q, export_t *e, create_image_t *c, destroy_image_t *d)
+{
+    pthread_once(&gl_once, gl_init);
+    if (!gl_ok || dpy == EGL_NO_DISPLAY) return false;
+    const char *ext = h_eglQueryString(dpy, EGL_EXTENSIONS);
+    if (!ext || !strstr(ext, "EGL_MESA_image_dma_buf_export") || !strstr(ext, "EGL_KHR_gl_texture_2D_image")) return false;
+    *q = (export_query_t)h_eglGetProcAddress("eglExportDMABUFImageQueryMESA");
+    *e = (export_t)h_eglGetProcAddress("eglExportDMABUFImageMESA");
+    *c = (create_image_t)h_eglGetProcAddress("eglCreateImage");
+    *d = (destroy_image_t)h_eglGetProcAddress("eglDestroyImage");
+    return *q && *e && *c && *d;
+}
+static WINAPI BOOL tt_wglWineDmaBufExportSupportedWINE(void)
+{
+    export_query_t q; export_t e; create_image_t c; destroy_image_t d;
+    return dmabuf_export_ready(&q, &e, &c, &d);
+}
+static WINAPI BOOL tt_wglWineExportDmaBufWINE(unsigned texture, unsigned target, wgl_dmabuf_desc_ *desc, int *fd)
+{
+    if (fd) *fd = -1;
+    if (!desc || !fd || !texture || target != 0x0DE1 /* GL_TEXTURE_2D */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    export_query_t q; export_t e; create_image_t c; destroy_image_t d;
+    if (!cur_ctx || !dmabuf_export_ready(&q, &e, &c, &d)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const intptr_t attrs[] = { 0x30BC /* EGL_GL_TEXTURE_LEVEL */, 0, EGL_NONE };
+    void *img = c(dpy, cur_ctx->ctx, 0x30B1 /* EGL_GL_TEXTURE_2D */, (EGLClientBuffer)(uintptr_t)texture, attrs);
+    if (!img) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    int fourcc = 0, planes = 0, fds[4] = { -1, -1, -1, -1 };
+    uint64_t mod[4] = {};
+    EGLint strides[4] = {}, offsets[4] = {};
+    BOOL ok = q(dpy, img, &fourcc, &planes, mod) && planes == 1 && e(dpy, img, fds, strides, offsets);
+    d(dpy, img);
+    if (!ok || fds[0] < 0) {
+        for (int f : fds) if (f >= 0) close(f);
+        tt_set_last_error(ERROR_NOT_SUPPORTED);   /* multi-plane or unexportable images */
+        return FALSE;
+    }
+    desc->fourcc = (UINT)fourcc; desc->stride = (UINT)strides[0]; desc->offset = (UINT)offsets[0]; desc->modifier = mod[0];
+    *fd = fds[0];
+    return TRUE;
+}
+static WINAPI void tt_wglWineCloseDmaBufWINE(int fd) { if (fd >= 0) close(fd); }
+enum { HWND_DMABUF_CHANNEL_ERROR_ = 2, HWND_DMABUF_CHANNEL_CLOSED_ = 3 };
+static WINAPI int tt_wglWineHwndDmaBufOpenProducerWINE(HWND h) { (void)h; return -1; }
+static WINAPI UINT tt_wglWineHwndDmaBufGetCapsWINE(HWND h, void *caps, void *mods, UINT max, UINT *count)
+{
+    (void)h; (void)mods; (void)max;
+    if (caps) memset(caps, 0, 8);
+    if (count) *count = 0;
+    return 0;
+}
+static WINAPI void tt_wglWineHwndDmaBufCloseProducerWINE(HWND h, int fd) { (void)h; if (fd >= 0) close(fd); }
+static WINAPI int tt_wglWineHwndDmaBufPublishWINE(HWND h, int ch, const void *desc, int fd) { (void)h; (void)ch; (void)fd; return desc ? HWND_DMABUF_CHANNEL_CLOSED_ : HWND_DMABUF_CHANNEL_ERROR_; }
+static WINAPI int tt_wglWineHwndDmaBufDrainReleaseWINE(int ch, void *rel) { (void)ch; return rel ? HWND_DMABUF_CHANNEL_CLOSED_ : HWND_DMABUF_CHANNEL_ERROR_; }
+TT_EXPORTS("opengl32", opengl32_dmabuf,
+    TT_X(wglWineDmaBufExportSupportedWINE), TT_X(wglWineExportDmaBufWINE), TT_X(wglWineCloseDmaBufWINE),
+    TT_X(wglWineHwndDmaBufOpenProducerWINE), TT_X(wglWineHwndDmaBufGetCapsWINE), TT_X(wglWineHwndDmaBufCloseProducerWINE),
+    TT_X(wglWineHwndDmaBufPublishWINE), TT_X(wglWineHwndDmaBufDrainReleaseWINE))
+
 TT_EXPORTS("opengl32", opengl32, GL11_EXPORTS,
     TT_X(wglCreateContext), TT_X(wglCreateLayerContext), TT_X(wglDeleteContext), TT_X(wglMakeCurrent), TT_X(wglGetCurrentContext),
     TT_X(wglGetCurrentDC), TT_X(wglShareLists), TT_X(wglCopyContext), TT_X(wglGetProcAddress), TT_X(wglGetDefaultProcAddress),

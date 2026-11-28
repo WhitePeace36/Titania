@@ -141,6 +141,27 @@ int main(int argc, char **argv)
     CHECK(wglMakeCurrent(dc, rc));
     CHECK(wglDeleteContext(rc2));
 
+    /* ---- Proton's texture -> dmabuf export (when the host EGL can export) */
+    {
+        HMODULE gl = GetModuleHandleA("opengl32.dll");
+        BOOL (WINAPI *supported)(void) = (BOOL (WINAPI *)(void))GetProcAddress(gl, "wglWineDmaBufExportSupportedWINE");
+        BOOL (WINAPI *export_)(GLuint, GLenum, void *, int *) = (BOOL (WINAPI *)(GLuint, GLenum, void *, int *))GetProcAddress(gl, "wglWineExportDmaBufWINE");
+        void (WINAPI *close_)(int) = (void (WINAPI *)(int))GetProcAddress(gl, "wglWineCloseDmaBufWINE");
+        CHECK(supported && export_ && close_);
+        if (supported && supported()) {
+            struct { UINT fourcc, stride, offset; unsigned long long modifier; } d = { 0 };
+            int fd = -1;
+            GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
+            CHECK(!export_(t, GL_TEXTURE_2D, &d, &fd) && fd == -1);                         /* no storage yet: nothing to export */
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            CHECK(!export_(t, 0x84F5 /* GL_TEXTURE_RECTANGLE */, &d, &fd));
+            CHECK(export_(t, GL_TEXTURE_2D, &d, &fd) && fd >= 0 && d.fourcc && d.stride >= 64 * 4);
+            if (fd >= 0) close_(fd);
+            glDeleteTextures(1, &t);
+            printf("dmabuf export: fourcc %08x stride %u\n", d.fourcc, d.stride);
+        } else printf("dmabuf export: not supported by this EGL\n");
+    }
+
     /* ---- pixel format attributes, multisample */
     int qa[] = { WGL_NUMBER_PIXEL_FORMATS_ARB, WGL_DEPTH_BITS_ARB, WGL_DOUBLE_BUFFER_ARB, WGL_ACCELERATION_ARB }, qv[4];
     CHECK(pAttribiv(dc, fmt, 0, 4, qa, qv) && qv[0] == count && qv[1] >= 24 && qv[2] == 1 && qv[3] == WGL_FULL_ACCELERATION_ARB);
