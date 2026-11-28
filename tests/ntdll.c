@@ -138,6 +138,26 @@ int main(void)
     BYTE oti[256];
     CHECK(NtQueryObject(ev, 2 /* ObjectTypeInformation */, oti, sizeof oti, NULL) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Event", 5));
     NtClose(ev);
+    /* granted access of file handles: what they were opened for (ObjectBasicInformation.GrantedAccess) */
+    {
+        WCHAR tmp[MAX_PATH], fn[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"acc", 0, fn);
+        HANDLE rw = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CloseHandle(rw);
+        HANDLE ro = CreateFileW(fn, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        rw = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        ULONG obi[14];
+        CHECK(ro != INVALID_HANDLE_VALUE && NtQueryObject(ro, 0, obi, sizeof obi, NULL) == 0 && !(obi[1] & (FILE_WRITE_DATA | FILE_APPEND_DATA)) && (obi[1] & FILE_READ_DATA));
+        CHECK(rw != INVALID_HANDLE_VALUE && NtQueryObject(rw, 0, obi, sizeof obi, NULL) == 0 && (obi[1] & FILE_WRITE_DATA));
+        /* a read-only duplicate of a read-write handle is read-only (Chromium's IsReadOnlyFile) */
+        HANDLE dro = NULL, dsame = NULL; DWORD w = 0;
+        CHECK(DuplicateHandle(GetCurrentProcess(), rw, GetCurrentProcess(), &dro, FILE_GENERIC_READ, FALSE, 0));
+        CHECK(NtQueryObject(dro, 0, obi, sizeof obi, NULL) == 0 && !(obi[1] & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC)) && (obi[1] & FILE_READ_DATA));
+        CHECK(!WriteFile(dro, "x", 1, &w, NULL) && GetLastError() == ERROR_ACCESS_DENIED && w == 0);
+        CHECK(DuplicateHandle(GetCurrentProcess(), rw, GetCurrentProcess(), &dsame, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CHECK(WriteFile(dsame, "x", 1, &w, NULL) && w == 1);
+        CloseHandle(dro); CloseHandle(dsame);
+        CloseHandle(ro); CloseHandle(rw); DeleteFileW(fn);
+    }
     void *mem = NULL; SIZE_T sz = 10000;
     CHECK(NtAllocateVirtualMemory(GetCurrentProcess(), &mem, 0, &sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == 0 && mem && sz == 12288);
     ((char *)mem)[sz - 1] = 1;

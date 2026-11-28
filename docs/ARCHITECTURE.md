@@ -187,7 +187,7 @@ Verified in this repository against headless Weston 13 (the test suite). The com
 support matrix for KWin, Mutter and wlroots is part of the audit requested in
 `docs/ANALYSIS_PROMPT.md`, section E.
 
-## 8. Graphics (`src/vulkan.cpp`, `gen/gen_vulkan.py`)
+## 8. Graphics (`src/vulkan.cpp`, `src/opengl.cpp`, `src/gdi*.cpp`)
 
 - `vulkan-1.dll`/`winevulkan.dll` are builtins. `gen_vulkan.py` generates an `ms_abi` thunk
   for every command in the vendored Vulkan 1.4 headers (633 commands). Struct layouts are
@@ -213,6 +213,61 @@ support matrix for KWin, Mutter and wlroots is part of the audit requested in
   gdi32, advapi32, setupapi and version) are all provided. D3DKMT entry points (shared
   resources via KMT handles, keyed mutexes) return `STATUS_NOT_SUPPORTED`, which DXVK treats
   as "feature unavailable". `D3DKMTGetScanLine` is synthesized.
+
+### OpenGL (`src/opengl.cpp`, `gen/gen_opengl.py`)
+
+Chosen for performance: GL calls go straight into the host driver. GL-on-Vulkan (Zink) or a
+PE-side GL would only add work.
+
+- `gen_opengl.py` reads the system `GL/gl.h` and `GL/glext.h` and generates one ms_abi thunk
+  per function (2974). The 336 GL 1.0/1.1 functions are opengl32 exports, as on Windows; the
+  rest come from `wglGetProcAddress`. GL types have the same layout on Win64 and Linux x86-64
+  (no `long`, `GLhandleARB` is 32-bit on both), so a thunk only changes the calling convention.
+- Host pointers are resolved once, at the first WGL call, from `libOpenGL.so.0` and
+  `eglGetProcAddress`. These are glvnd dispatch stubs, valid for every context and thread, so
+  a thunk is a load and an indirect call. Measured on radeonsi: 8.1 ns for `glColor4ub` and
+  5.1 ns for `glIsEnabled`, against 4.3 and 2.9 ns native. The difference is the
+  xmm6–15 save/restore that every ms_abi→SysV call needs (§2); a real draw call costs
+  hundreds of ns.
+- Pixel formats are a fixed list (depth/stencil 24/8, 24/0, 16/0, 0/0; single and double
+  buffered; 0/2/4/8 samples), each matched to an EGL config at startup. On Wayland the
+  configs are XRGB (opaque, eligible for direct scanout); `cAlphaBits` still reports 8, like
+  Windows ICDs. Surfaces are sRGB-capable when `EGL_KHR_gl_colorspace` exists, so
+  `GL_FRAMEBUFFER_SRGB` works as on Windows.
+- Contexts are created with `EGL_KHR_no_config_context`. `wglCreateContext` gives the newest
+  compatibility profile. `wglCreateContextAttribsARB` maps version, profile (core, compat,
+  ES), debug, forward-compatible, robustness and no-error. `wglShareLists` recreates the
+  second context sharing, which works only before its first use (EGL shares at creation).
+- Window surfaces live on the HWND's content subsurface (the one Vulkan uses, scaled by its
+  viewport for mode emulation) through `wl_egl_window`; the size follows the client rect at
+  `wglMakeCurrent` and `SwapBuffers`.
+- **Pacing:** EGL's swap interval stays 0. With `wglSwapIntervalEXT(1)` (the default),
+  `SwapBuffers` requests a frame callback before the commit and the next swap waits for it,
+  for at most 100 ms. Mesa's own interval-1 path waits without a timeout, so an invisible or
+  minimised window would hang. Measured on Weston: 30 swaps take 482 ms at interval 1 and
+  18 ms at interval 0.
+- Without a compositor, rendering goes into pbuffers on Mesa's surfaceless platform and
+  `SwapBuffers` flushes. On compositors without dmabuf (pixman Weston), Mesa falls back to
+  llvmpipe by itself.
+- `program_invocation_name` is set to the game's `.exe` (`TITANIA_GL_EXE_NAME=0` disables
+  this), so Mesa's per-application drirc options apply, including glthread for listed games,
+  as they do under Wine.
+- Debug-output callbacks are ms_abi; a SysV trampoline calls them, on a TEB created on demand
+  if the driver reports from its own thread.
+- `wglUseFontBitmaps` builds `glBitmap` display lists from GDI glyphs.
+- Not implemented: `PFD_DRAW_TO_BITMAP`, `WGL_ARB_pbuffer`, layer planes,
+  `wglUseFontOutlines`. Child windows render into their top-level window's surface without an
+  offset.
+
+### GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
+
+- Objects live in a generation-checked handle table.
+- Drawing goes into 32-bpp views (other formats through a shadow copy).
+- A span painter implements ROP2; blits implement ROP3. The scanline rasteriser uses the
+  pixel-centre rule.
+- pixman provides regions and HALFTONE filtering. Text uses FreeType and fontconfig.
+- A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
+  the toplevel; the runner checks the pixels with a Weston screenshot.
 
 ## 9. CRT
 
@@ -362,7 +417,8 @@ creation usually hides it. Fix: declare the field before the threads
 
 ## 17. Status and roadmap
 
-**Working and tested** (`make check`, 31 tests per compositor run):
+**Working and tested** (`make check`: 36 headless tests; 43 with the Weston run, which adds
+screenshot pixel checks for GDI and OpenGL):
 - PE loading and CRT.
 - Threads and all sync primitives.
 - Files and case-insensitive paths.
@@ -385,6 +441,18 @@ creation usually hides it. Fix: declare the field before the threads
 - ntdll system calls (`ntdll.cpp`), MSXML (`msxml.cpp`), OLE Automation, security, CNG,
   crypt32, DPAPI, shlwapi, rpcrt4. `GetProcAddress(kernel32, ...)` refuses names Windows
   exports only from kernelbase/API sets (`kernelbase_only.inc`, generated from Wine's specs).
+- Overlapped sockets: one epoll reactor drives `WSAEventSelect`, overlapped operations
+  (event, IOCP, APC completion), `AcceptEx`/`ConnectEx`/`DisconnectEx` and IP Helper.
+- Cross-process kernel objects:
+  - inherited handles of every type;
+  - named objects across processes;
+  - `DuplicateHandle` into and out of other processes through a per-process handle broker
+    (`hbroker.cpp`, SCM_RIGHTS);
+  - access rights of sections and of files (a read-only duplicate cannot write).
+- GDI rendering into window surfaces; OpenGL/WGL on EGL (§8).
+- Directory change notifications on inotify (`dirwatch.cpp`); pdh CPU/memory counters.
+- Chromium (headless, multi-process): `--dump-dom` of local pages and of HTTPS sites (TLS,
+  certificate verification against the system CA store).
 - Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation,
   **Direct3D 11 through DXVK** and **Direct3D 12 through VKD3D-Proton** (validated on a
   GCN1 GPU with RADV, on headless Weston and KWin's virtual backend).
@@ -395,16 +463,12 @@ creation usually hides it. Fix: declare the field before the threads
    `kwin_wayland --virtual`). KWin's virtual backend on the test VM sometimes composites at
    ~20 fps and withholds `wp_presentation` feedback, for native Vulkan clients too; anything
    using `VK_KHR_present_wait` (VKD3D-Proton always, DXVK at swapchain teardown) then blocks.
-3. Overlapped sockets on the IOCP layer, `AcceptEx`/`ConnectEx`, `WSAEventSelect`; an
-   io_uring backend for overlapped files.
+3. An io_uring backend for overlapped files.
 4. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
    on the WASAPI layer; audio capture.
 5. Windows.Gaming.Input, DirectInput 8, raw HID; `winmm` joysticks.
-6. Cross-process kernel objects: handle inheritance beyond stdio (Chromium's crashpad
-   passes event handles to its child), named events/mutexes and shared sections between
-   processes.
-7. 32-bit applications (WoW64-style thunking in the loader and the Vulkan bridge).
-8. OpenGL/WGL on EGL-Wayland, Media Foundation, IME (`text-input-v3`), clipboard
-   (`wl_data_device`), custom cursor images, GDI rendering into window surfaces.
-9. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for
+6. 32-bit applications (WoW64-style thunking in the loader and the Vulkan bridge).
+7. Media Foundation, IME (`text-input-v3`), Wayland clipboard (`wl_data_device`), custom
+   cursor images, GL in child windows at their offset, `WGL_ARB_pbuffer`.
+8. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for
    decorations on GNOME.

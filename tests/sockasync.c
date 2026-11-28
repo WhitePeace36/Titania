@@ -1,0 +1,262 @@
+/* Asynchronous Winsock: sockets as handles, WSAEventSelect, overlapped I/O on completion ports,
+ * AcceptEx/ConnectEx, cancellation, completion routines, GetAddrInfoExW. */
+#define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mswsock.h>
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+INT WSAAPI GetAddrInfoExOverlappedResult(LPOVERLAPPED);   /* in the import library, missing from mingw headers */
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (wsa %d, err %lu)\n", __LINE__, #c, WSAGetLastError(), GetLastError()); fails++; } } while (0)
+
+static SOCKET listener(struct sockaddr_in *addr)
+{
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(l, (struct sockaddr *)&a, sizeof a);
+    int n = sizeof *addr; getsockname(l, (struct sockaddr *)addr, &n);
+    listen(l, 8);
+    return l;
+}
+static void pair(SOCKET *c, SOCKET *s)
+{
+    struct sockaddr_in a; SOCKET l = listener(&a);
+    *c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    connect(*c, (struct sockaddr *)&a, sizeof a);
+    *s = accept(l, NULL, NULL);
+    closesocket(l);
+}
+
+static void event_select(void)
+{
+    struct sockaddr_in a; SOCKET l = listener(&a);
+    WSAEVENT le = WSACreateEvent();
+    CHECK(WSAEventSelect(l, le, FD_ACCEPT) == 0);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    WSAEVENT ce = WSACreateEvent();
+    CHECK(WSAEventSelect(c, ce, FD_CONNECT | FD_READ | FD_WRITE | FD_CLOSE) == 0);
+    int r = connect(c, (struct sockaddr *)&a, sizeof a);
+    CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);   /* event-select sockets are non-blocking */
+    CHECK(WaitForSingleObject(le, 2000) == WAIT_OBJECT_0);
+    WSANETWORKEVENTS ne;
+    CHECK(WSAEnumNetworkEvents(l, le, &ne) == 0 && (ne.lNetworkEvents & FD_ACCEPT) && ne.iErrorCode[FD_ACCEPT_BIT] == 0);
+    CHECK(WaitForSingleObject(le, 0) == WAIT_TIMEOUT);                  /* WSAEnumNetworkEvents reset the event */
+    SOCKET s = accept(l, NULL, NULL);
+    CHECK(s != INVALID_SOCKET);
+    CHECK(WaitForSingleObject(ce, 2000) == WAIT_OBJECT_0);
+    CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 && (ne.lNetworkEvents & FD_CONNECT) && ne.iErrorCode[FD_CONNECT_BIT] == 0);
+    if (!(ne.lNetworkEvents & FD_WRITE)) { CHECK(WaitForSingleObject(ce, 2000) == WAIT_OBJECT_0); CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 && (ne.lNetworkEvents & FD_WRITE)); }
+    /* FD_READ: recorded once, re-enabled by recv while data remains */
+    CHECK(send(s, "hello world", 11, 0) == 11);
+    CHECK(WaitForSingleObject(ce, 2000) == WAIT_OBJECT_0);
+    CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 && ne.lNetworkEvents == FD_READ);
+    CHECK(WaitForSingleObject(ce, 100) == WAIT_TIMEOUT);                /* not posted again before recv */
+    char buf[64];
+    CHECK(recv(c, buf, 5, 0) == 5 && !memcmp(buf, "hello", 5));
+    CHECK(WaitForSingleObject(ce, 2000) == WAIT_OBJECT_0);              /* data remains: FD_READ again */
+    CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 && ne.lNetworkEvents == FD_READ);
+    CHECK(recv(c, buf, sizeof buf, 0) == 6);
+    CHECK(recv(c, buf, sizeof buf, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+    /* graceful close: FD_CLOSE with no error, then recv returns 0 */
+    closesocket(s);
+    CHECK(WaitForSingleObject(ce, 2000) == WAIT_OBJECT_0);
+    CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 && (ne.lNetworkEvents & FD_CLOSE) && ne.iErrorCode[FD_CLOSE_BIT] == 0);
+    CHECK(recv(c, buf, sizeof buf, 0) == 0);
+    u_long blocking = 0;
+    CHECK(ioctlsocket(c, FIONBIO, &blocking) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    closesocket(c); closesocket(l); WSACloseEvent(le); WSACloseEvent(ce);
+}
+
+static void completion_port(void)
+{
+    SOCKET c, s; pair(&c, &s);
+    HANDLE port = CreateIoCompletionPort((HANDLE)s, NULL, 42, 0);
+    CHECK(port != NULL);
+    char buf[32]; WSABUF wb = { sizeof buf, buf }; DWORD n = 0, flags = 0;
+    WSAOVERLAPPED ov = { 0 };
+    int r = WSARecv(s, &wb, 1, &n, &flags, &ov, NULL);
+    CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    DWORD bytes; ULONG_PTR key; LPOVERLAPPED got;
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 50) && GetLastError() == WAIT_TIMEOUT);
+    CHECK(send(c, "ping", 4, 0) == 4);
+    CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && key == 42 && got == &ov && bytes == 4 && !memcmp(buf, "ping", 4));
+    CHECK(WSAGetOverlappedResult(s, &ov, &n, FALSE, &flags) && n == 4);
+    /* data already there: completes at once, and the packet is still queued */
+    CHECK(send(c, "pong", 4, 0) == 4);
+    Sleep(50);
+    memset(&ov, 0, sizeof ov);
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == 0 && n == 4);
+    CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && got == &ov && bytes == 4);
+    /* ReadFile/WriteFile on a socket handle */
+    OVERLAPPED fo = { 0 };
+    CHECK(!ReadFile((HANDLE)s, buf, sizeof buf, NULL, &fo) && GetLastError() == ERROR_IO_PENDING);
+    DWORD w; CHECK(WriteFile((HANDLE)c, "file", 4, &w, NULL) && w == 4);
+    CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && got == &fo && bytes == 4 && !memcmp(buf, "file", 4));
+    /* cancellation */
+    memset(&ov, 0, sizeof ov);
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(CancelIoEx((HANDLE)s, &ov));
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && got == &ov && GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(!WSAGetOverlappedResult(s, &ov, &n, FALSE, &flags) && WSAGetLastError() == WSA_OPERATION_ABORTED);
+    /* a large send completes only when everything is sent */
+    static char big[4 << 20], sink[65536];
+    for (size_t i = 0; i < sizeof big; i++) big[i] = (char)(i * 7);
+    WSABUF bb = { sizeof big, big };
+    memset(&ov, 0, sizeof ov);
+    r = WSASend(s, &bb, 1, &n, 0, &ov, NULL);
+    CHECK(r == 0 || WSAGetLastError() == WSA_IO_PENDING);
+    size_t total = 0; int bad = 0;
+    while (total < sizeof big) {
+        int k = recv(c, sink, sizeof sink, 0);
+        if (k <= 0) break;
+        for (int i = 0; i < k; i++) if (sink[i] != (char)((total + i) * 7)) bad = 1;
+        total += (size_t)k;
+    }
+    CHECK(total == sizeof big && !bad);
+    CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 5000) && got == &ov && bytes == sizeof big);
+    /* closesocket aborts what is pending */
+    memset(&ov, 0, sizeof ov);
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    closesocket(s);
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && got == &ov && GetLastError() == ERROR_OPERATION_ABORTED);
+    closesocket(c); CloseHandle(port);
+}
+
+static void extensions(void)
+{
+    struct sockaddr_in a; SOCKET l = listener(&a);
+    GUID ga = WSAID_ACCEPTEX, gc = WSAID_CONNECTEX, gs = WSAID_GETACCEPTEXSOCKADDRS;
+    LPFN_ACCEPTEX pAcceptEx = NULL; LPFN_CONNECTEX pConnectEx = NULL; LPFN_GETACCEPTEXSOCKADDRS pSockaddrs = NULL;
+    DWORD n;
+    CHECK(WSAIoctl(l, SIO_GET_EXTENSION_FUNCTION_POINTER, &ga, sizeof ga, &pAcceptEx, sizeof pAcceptEx, &n, NULL, NULL) == 0 && pAcceptEx);
+    CHECK(WSAIoctl(l, SIO_GET_EXTENSION_FUNCTION_POINTER, &gc, sizeof gc, &pConnectEx, sizeof pConnectEx, &n, NULL, NULL) == 0 && pConnectEx);
+    CHECK(WSAIoctl(l, SIO_GET_EXTENSION_FUNCTION_POINTER, &gs, sizeof gs, &pSockaddrs, sizeof pSockaddrs, &n, NULL, NULL) == 0 && pSockaddrs);
+    if (!pAcceptEx || !pConnectEx || !pSockaddrs) return;
+    HANDLE port = CreateIoCompletionPort((HANDLE)l, NULL, 1, 0);
+    SOCKET as = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    char abuf[2 * (sizeof(struct sockaddr_in) + 16) + 16];
+    WSAOVERLAPPED aov = { 0 };
+    BOOL ok = pAcceptEx(l, as, abuf, 0, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &n, &aov);
+    CHECK(!ok && WSAGetLastError() == ERROR_IO_PENDING);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    WSAOVERLAPPED cov = { 0 };
+    CHECK(!pConnectEx(c, (struct sockaddr *)&a, sizeof a, NULL, 0, &n, &cov) && WSAGetLastError() == WSAEINVAL);   /* not bound */
+    struct sockaddr_in any = { 0 }; any.sin_family = AF_INET; any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(c, (struct sockaddr *)&any, sizeof any) == 0);
+    CreateIoCompletionPort((HANDLE)c, port, 2, 0);
+    ok = pConnectEx(c, (struct sockaddr *)&a, sizeof a, "hi", 2, &n, &cov);
+    CHECK(ok || WSAGetLastError() == ERROR_IO_PENDING);
+    int seen = 0;
+    for (int i = 0; i < 2; i++) {
+        DWORD bytes; ULONG_PTR key; LPOVERLAPPED got;
+        if (!GetQueuedCompletionStatus(port, &bytes, &key, &got, 3000)) { CHECK(!"completion"); break; }
+        if (got == &aov) { CHECK(key == 1); seen |= 1; }
+        if (got == &cov) { CHECK(key == 2 && bytes == 2); seen |= 2; }
+    }
+    CHECK(seen == 3);
+    CHECK(setsockopt(as, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&l, sizeof l) == 0);
+    CHECK(setsockopt(c, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0) == 0);
+    struct sockaddr *loc, *rem; int ll, rl;
+    pSockaddrs(abuf, 0, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &loc, &ll, &rem, &rl);
+    struct sockaddr_in cl; int cll = sizeof cl; getsockname(c, (struct sockaddr *)&cl, &cll);
+    CHECK(ll == sizeof(struct sockaddr_in) && loc->sa_family == AF_INET && ((struct sockaddr_in *)loc)->sin_port == a.sin_port);
+    CHECK(rl == sizeof(struct sockaddr_in) && ((struct sockaddr_in *)rem)->sin_port == cl.sin_port);
+    char buf[8];
+    CHECK(recv(as, buf, sizeof buf, 0) == 2 && !memcmp(buf, "hi", 2));   /* the accept socket owns the connection */
+    int secs = -1, sl = sizeof secs;
+    CHECK(getsockopt(c, SOL_SOCKET, SO_CONNECT_TIME, (char *)&secs, &sl) == 0 && secs >= 0 && secs < 5);
+    SOCKET base = 0;
+    CHECK(WSAIoctl(c, SIO_BASE_HANDLE, NULL, 0, &base, sizeof base, &n, NULL, NULL) == 0 && base == c);
+    closesocket(as); closesocket(c); closesocket(l); CloseHandle(port);
+}
+
+static int routine_calls; static DWORD routine_bytes, routine_err;
+static void CALLBACK on_recv(DWORD err, DWORD bytes, LPWSAOVERLAPPED ov, DWORD flags)
+{ (void)ov; (void)flags; routine_calls++; routine_bytes = bytes; routine_err = err; }
+
+static void routines_and_udp(void)
+{
+    SOCKET c, s; pair(&c, &s);
+    char buf[16]; WSABUF wb = { sizeof buf, buf }; DWORD n, flags = 0;
+    WSAOVERLAPPED ov = { 0 };
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, on_recv) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    send(c, "abc", 3, 0);
+    DWORD t0 = GetTickCount();
+    while (!routine_calls && GetTickCount() - t0 < 2000) SleepEx(100, TRUE);   /* runs as an APC in an alertable wait */
+    CHECK(routine_calls == 1 && routine_bytes == 3 && routine_err == 0);
+    closesocket(c); closesocket(s);
+
+    /* UDP: overlapped WSARecvFrom with an event, the sender's address */
+    SOCKET u1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), u2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(u1, (struct sockaddr *)&a, sizeof a); bind(u2, (struct sockaddr *)&a, sizeof a);
+    int al = sizeof a; getsockname(u1, (struct sockaddr *)&a, &al);
+    struct sockaddr_in a2; int a2l = sizeof a2; getsockname(u2, (struct sockaddr *)&a2, &a2l);
+    struct sockaddr_in from; int fromlen = sizeof from;
+    memset(&ov, 0, sizeof ov); ov.hEvent = WSACreateEvent();
+    CHECK(WSARecvFrom(u1, &wb, 1, &n, &flags, (struct sockaddr *)&from, &fromlen, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(sendto(u2, "datagram", 8, 0, (struct sockaddr *)&a, sizeof a) == 8);
+    CHECK(WSAWaitForMultipleEvents(1, &ov.hEvent, TRUE, 2000, FALSE) == WSA_WAIT_EVENT_0);
+    CHECK(WSAGetOverlappedResult(u1, &ov, &n, TRUE, &flags) && n == 8 && !memcmp(buf, "datagram", 8));
+    CHECK(fromlen == sizeof from && from.sin_port == a2.sin_port);
+    WSACloseEvent(ov.hEvent);
+    /* a blocking receive times out with SO_RCVTIMEO */
+    DWORD ms = 100;
+    CHECK(setsockopt(u1, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms) == 0);
+    DWORD got = 0; int gl = sizeof got;
+    CHECK(getsockopt(u1, SOL_SOCKET, SO_RCVTIMEO, (char *)&got, &gl) == 0 && got == 100);
+    t0 = GetTickCount();
+    CHECK(recv(u1, buf, sizeof buf, 0) == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT);
+    CHECK(GetTickCount() - t0 >= 80);
+    closesocket(u1); closesocket(u2);
+}
+
+static void misc(void)
+{
+    /* GetAddrInfoExW, synchronous and overlapped */
+    ADDRINFOEXW hints = { 0 }, *res = NULL;
+    hints.ai_family = AF_INET; hints.ai_flags = AI_NUMERICHOST;
+    CHECK(GetAddrInfoExW(L"127.0.0.1", L"80", NS_ALL, NULL, &hints, &res, NULL, NULL, NULL, NULL) == 0 && res && res->ai_family == AF_INET);
+    if (res) { CHECK(((struct sockaddr_in *)res->ai_addr)->sin_port == htons(80)); FreeAddrInfoExW(res); }
+    OVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE cancel = NULL; res = NULL;
+    int r = GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &hints, &res, NULL, &ov, NULL, &cancel);
+    CHECK(r == WSA_IO_PENDING);
+    CHECK(WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0 && GetAddrInfoExOverlappedResult(&ov) == 0 && res);
+    if (res) FreeAddrInfoExW(res);
+    CloseHandle(ov.hEvent);
+    /* the provider catalogue */
+    DWORD len = 0;
+    CHECK(WSAEnumProtocolsW(NULL, NULL, &len) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS && len == 4 * sizeof(WSAPROTOCOL_INFOW));
+    WSAPROTOCOL_INFOW pi[4];
+    CHECK(WSAEnumProtocolsW(NULL, pi, &len) == 4 && pi[0].iAddressFamily == AF_INET && pi[0].iSocketType == SOCK_STREAM);
+    SOCKET t = socket(AF_INET6, SOCK_DGRAM, 0);
+    WSAPROTOCOL_INFOW info; int il = sizeof info;
+    CHECK(getsockopt(t, SOL_SOCKET, SO_PROTOCOL_INFOW, (char *)&info, &il) == 0 && info.iAddressFamily == AF_INET6 && info.iProtocol == IPPROTO_UDP);
+    closesocket(t);
+    /* address strings */
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons(8080); a.sin_addr.s_addr = htonl(0x7F000001);
+    WCHAR s[64]; DWORD sl = 64;
+    CHECK(WSAAddressToStringW((struct sockaddr *)&a, sizeof a, NULL, s, &sl) == 0 && !wcscmp(s, L"127.0.0.1:8080"));
+    struct sockaddr_in6 a6; int a6l = sizeof a6;
+    CHECK(WSAStringToAddressW((LPWSTR)L"[::1]:443", AF_INET6, NULL, (struct sockaddr *)&a6, &a6l) == 0 && a6.sin6_family == AF_INET6 && a6.sin6_port == htons(443) && a6.sin6_addr.s6_addr[15] == 1);
+    /* not a socket */
+    CHECK(closesocket((SOCKET)GetCurrentThread()) == SOCKET_ERROR && WSAGetLastError() == WSAENOTSOCK);
+}
+
+int main(void)
+{
+    WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
+    event_select();
+    completion_port();
+    extensions();
+    routines_and_udp();
+    misc();
+    WSACleanup();
+    if (!fails) printf("SOCKASYNC OK\n");
+    return fails;
+}

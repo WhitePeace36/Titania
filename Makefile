@@ -9,10 +9,10 @@ CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE -mcx16 -fasynchronous-unwind-tables \
-           $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libxml-2.0)
+           $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics $(COMMON)
-LDLIBS  += -lpthread -lm -ldl $(shell pkg-config --libs wayland-client xkbcommon libpulse libcrypto libxml-2.0)
+LDLIBS  += -lpthread -lm -ldl $(shell pkg-config --libs wayland-client xkbcommon libpulse libcrypto libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1)
 
 # Wayland protocols used by the windowing layer (all standard or staging; see docs/ARCHITECTURE.md)
 PROTOCOLS := \
@@ -54,6 +54,11 @@ VK_CORE := third_party/vulkan/vulkan/vulkan_core.h
 $(BUILD)/vk_thunks.inc: gen/gen_vulkan.py $(VK_CORE) | $(BUILD)
 	python3 gen/gen_vulkan.py $(VK_CORE) $@
 $(BUILD)/vulkan.o: $(BUILD)/vk_thunks.inc
+GL_H    := /usr/include/GL/gl.h
+GLEXT_H := /usr/include/GL/glext.h
+$(BUILD)/gl_thunks.inc: gen/gen_opengl.py $(GL_H) $(GLEXT_H) | $(BUILD)
+	python3 gen/gen_opengl.py $(GL_H) $(GLEXT_H) $@
+$(BUILD)/opengl.o: $(BUILD)/gl_thunks.inc
 
 # protocol XML comes from wayland-protocols, or third_party/protocols for the optional KDE one
 proto_xml = $(firstword $(wildcard $(WLPROTO)/*/*/$(1).xml third_party/protocols/$(1).xml))
@@ -71,11 +76,14 @@ $(BUILD) $(BUILD)/proto:
 MINGW   ?= x86_64-w64-mingw32-gcc
 MINGWXX ?= x86_64-w64-mingw32-g++
 CLANG   ?= clang
-TESTS   := hello crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe threads files cxx window vkinfo vkclear d3d11clear d3d12clear bench registry sockets audio xinput
-TEST_LIBS := -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -luuid
+TESTS   := hello dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear bench registry sockets sockasync iphlpapi audio xinput
+TEST_LIBS := -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(BUILD)/tests/seh.exe
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/user32ext.exe: tests/user32ext.c tests/user32ext.rc | $(BUILD)/tests
+	x86_64-w64-mingw32-windres -o $(BUILD)/tests/user32ext_rc.o tests/user32ext.rc
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/user32ext_rc.o $(TEST_LIBS)
 $(BUILD)/tests/process.exe: tests/process.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -municode -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/cxx.exe: tests/cxx.cpp | $(BUILD)/tests

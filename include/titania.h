@@ -244,9 +244,12 @@ typedef struct tt_thread {
     int suspended;                  /* created with CREATE_SUSPENDED */
     uint32_t resume_futex;
     int susp_count;                 /* SuspendThread count on a running thread (futex word) */
-    uint32_t susp_ack;              /* futex: the thread has stopped and saved susp_ctx */
+    uint32_t susp_ack;              /* futex: the last suspend request (susp_req) the stopped thread acknowledged */
+    uint32_t susp_req;              /* suspend request generation */
+    uint32_t susp_in;               /* 1 while the thread sits in the suspend handler with susp_ctx saved */
     CONTEXT *susp_ctx;              /* its registers while suspended (16-byte aligned) */
     bool susp_dirty;                /* SetThreadContext changed susp_ctx: apply on resume */
+    WCHAR *description;             /* SetThreadDescription (malloc'd) */
     void **tls_blocks;              /* PE static TLS blocks */
     int tls_count;
     void *exit_jmp;                 /* sigjmp_buf* for ExitThread */
@@ -339,16 +342,20 @@ enum tt_obj_type { TT_OBJ_FREE, TT_OBJ_FILE, TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_
                    TT_OBJ_FIND, TT_OBJ_MAPPING, TT_OBJ_PROCESS, TT_OBJ_TIMER, TT_OBJ_IOCP, TT_OBJ_KEY, TT_OBJ_SOCKET,
                    TT_OBJ_CUSTOM /* data + destroy callback: snapshots, power requests, ... */ };
 struct tt_waiter_list { tt_thread **v; int n, cap; };
+/* waitable state: in the object, or in a shared page (shobj.cpp) with the same layout */
+struct tt_event_state { bool manual, signaled; };
+struct tt_mutex_state { pid_t owner; DWORD recursion; bool abandoned; };
+struct tt_sem_state { LONG count, max; };
 typedef struct tt_object {
     int type;
     int refs;
     char *name;
     struct tt_waiter_list waiters;
     union {
-        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; } file;   /* pipe: named pipes (pipe.cpp) */
-        struct { bool manual, signaled; } event;
-        struct { pid_t owner; DWORD recursion; bool abandoned; } mutex;
-        struct { LONG count, max; } sem;
+        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp) */
+        struct tt_event_state event;
+        struct tt_mutex_state mutex;
+        struct tt_sem_state sem;
         struct { tt_thread *t; } thread;
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
@@ -361,7 +368,62 @@ typedef struct tt_object {
     struct tt_object *port;
     ULONG_PTR port_key;
     uint8_t port_flags;                       /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2) */
+    struct tt_shobj *sh;                      /* events, mutexes, semaphores shared with other processes (shobj.cpp) */
 } tt_object;
+
+/* ---- kernel objects shared between processes (shobj.cpp) ----
+ * The state of a shared event/mutex/semaphore lives in a page (a memfd for inherited objects, a
+ * file in the runtime directory for named ones) guarded by a process-shared robust mutex. State
+ * changes bump a shared futex word; one relay thread per process waits on all of them
+ * (futex_waitv) and wakes the local waiters, so tt_wait works unchanged. */
+struct tt_shared_page {
+    uint32_t magic, type;                     /* TT_OBJ_EVENT / MUTEX / SEMAPHORE */
+    uint32_t seq;                             /* futex: bumped on every state change */
+    uint32_t pad;
+    pthread_mutex_t lock;                     /* PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST */
+    union { struct tt_event_state ev; struct tt_mutex_state mx; struct tt_sem_state sem; };
+};
+struct tt_shobj { struct tt_shared_page *p; int fd; char *path; uint64_t id; };
+static inline struct tt_event_state *tt_evs(tt_object *o) { return o->sh ? &o->sh->p->ev : &o->u.event; }
+static inline struct tt_mutex_state *tt_mxs(tt_object *o) { return o->sh ? &o->sh->p->mx : &o->u.mutex; }
+static inline struct tt_sem_state *tt_sms(tt_object *o) { return o->sh ? &o->sh->p->sem : &o->u.sem; }
+void tt_shobj_lock(tt_object *o);             /* no-op for process-local objects */
+void tt_shobj_unlock(tt_object *o);
+void tt_shobj_notify(tt_object *o);           /* bump the shared futex: other processes re-check */
+bool tt_shobj_promote(tt_object *o);          /* under tt_sync_lock: move the state into a memfd page */
+tt_object *tt_shobj_attach(int fd);           /* an inherited object: map its page */
+void tt_shobj_destroy(tt_object *o);
+/* named events/mutexes/semaphores: init holds the initial state; *existed tells ERROR_ALREADY_EXISTS */
+tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err);
+/* named pagefile-backed sections: returns an fd (size from the creator) or -1 with *err */
+int tt_named_section(const char *name, uint64_t size, bool create, bool *existed, uint64_t *out_size, DWORD *err);
+void tt_event_set_locked(tt_object *o);       /* SetEvent under tt_sync_lock (local or shared) */
+void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
+/* no-suspend regions: SuspendThread does not stop a thread while it holds Titania locks a
+ * suspender may need (the memory table: a sampling profiler calls VirtualQuery while its target
+ * is stopped); the thread stops when it leaves the region */
+extern __thread int tt_nosuspend, tt_suspend_pending;
+void tt_nosuspend_leave_slow(void);
+static inline void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
+/* sockets (ws2_32.cpp): SOCKET values are handles of TT_OBJ_FILE objects with u.file.sock set */
+void tt_sock_destroy(tt_object *o);
+int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */
+bool tt_sock_cancel(tt_object *o, void *ov);  /* CancelIo(Ex): true if an operation was cancelled */
+
+/* per-handle flags: HANDLE_FLAG_INHERIT (1), HANDLE_FLAG_PROTECT_FROM_CLOSE (2) */
+void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value);
+uint8_t tt_handle_flags(HANDLE h);
+bool tt_sa_inherit(const void *sa);           /* SECURITY_ATTRIBUTES.bInheritHandle */
+HANDLE tt_handle_alloc_sa(tt_object *o, const void *sa);   /* alloc + inherit flag from sa */
+bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags);   /* child: an inherited handle at its value */
+int tt_handle_enum(HANDLE *out, int max, bool inheritable_only);
+void tt_handle_set_access(HANDLE h, DWORD access);   /* granted access of a section handle (0: unrestricted) */
+DWORD tt_handle_access(HANDLE h);
+void tt_dirwatch_destroy(tt_object *o);           /* dirwatch.cpp: ReadDirectoryChangesW state */
+bool tt_dirwatch_cancel(tt_object *o, void *ov);
+DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rights */
+DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
 
 HANDLE tt_handle_alloc(tt_object *o);
 tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
@@ -386,6 +448,13 @@ struct tt_spawn_shared {
     uint32_t exit_code, exited;      /* written by the child (or TerminateProcess) */
     uint32_t suspended;              /* futex: the child waits while nonzero */
     uint32_t cmdline_off, cmdline_chars, env_off, env_chars;   /* UTF-16 at byte offsets; env: NUL-separated, NUL-terminated */
+    uint32_t inherit_off, inherit_count;      /* tt_inherit_entry[]: handles the child gets at the same values */
+};
+/* an inherited handle: fd-backed objects arrive at fd 4 + fd_slot in the child */
+struct tt_inherit_entry {
+    uint32_t handle, type, fd_slot, flags;    /* flags: 1 overlapped, 2 append, 4 pipe server, 8 message pipe, 16 pipe end */
+    uint64_t a, b;                            /* mapping: size, protection; process: pid */
+    uint32_t path_off, pad;                   /* file: UTF-8 unix path (0: none); pad: granted access (0: unrestricted) */
 };
 extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */
 void tt_spawn_child_init(void);         /* main(): pick up the shared page */
@@ -510,6 +579,11 @@ public:
     tt_object *release() { tt_object *r = p_; p_ = nullptr; return r; }
 };
 inline Ref handle(HANDLE h, int type = 0) { return Ref(tt_handle_get(h, type)); }
+}   /* namespace tt */
+inline struct tt_event_state *tt_evs(const tt::Ref &r) { return tt_evs(r.get()); }
+inline struct tt_mutex_state *tt_mxs(const tt::Ref &r) { return tt_mxs(r.get()); }
+inline struct tt_sem_state *tt_sms(const tt::Ref &r) { return tt_sms(r.get()); }
+namespace tt {
 
 /* zeroed allocation without casts */
 template <typename T> inline T *zalloc(size_t n = 1) { return static_cast<T *>(calloc(n, sizeof(T))); }

@@ -17,87 +17,8 @@
 
 /* ------------------------------------------------------------------ gdi32 */
 
-static WINAPI HDC tt_GetDC(HWND h) { (void)h; return (HDC)(uintptr_t)0xDC000; }
-static WINAPI HDC tt_GetWindowDC(HWND h) { (void)h; return (HDC)(uintptr_t)0xDC000; }
-static WINAPI HDC tt_GetDCEx(HWND h, void *r, DWORD f) { (void)h; (void)r; (void)f; return (HDC)(uintptr_t)0xDC000; }
-static WINAPI int tt_ReleaseDC(HWND h, HDC dc) { (void)h; (void)dc; return 1; }
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT;
-static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT *ps)
-{
-    tt_window *w = tt_window_get(h);
-    memset(ps, 0, sizeof *ps);
-    ps->hdc = (HDC)(uintptr_t)0xDC000;
-    if (w) { ps->rcPaint = (RECT){ 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top }; w->needs_paint = false; }
-    return ps->hdc;
-}
-static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT *ps) { (void)h; (void)ps; return TRUE; }
-static WINAPI int tt_FillRect(HDC dc, const RECT *r, HBRUSH b) { (void)dc; (void)r; (void)b; return 1; }
-static WINAPI int tt_FrameRect(HDC dc, const RECT *r, HBRUSH b) { (void)dc; (void)r; (void)b; return 1; }
-static WINAPI HDC tt_CreateCompatibleDC(HDC dc) { (void)dc; return (HDC)(uintptr_t)0xDC001; }
-static WINAPI HDC tt_CreateDCW(LPCWSTR a, LPCWSTR b, LPCWSTR c, const void *d) { (void)a; (void)b; (void)c; (void)d; return (HDC)(uintptr_t)0xDC002; }
-static WINAPI HDC tt_CreateDCA(LPCSTR a, LPCSTR b, LPCSTR c, const void *d) { (void)a; (void)b; (void)c; (void)d; return (HDC)(uintptr_t)0xDC002; }
-static WINAPI BOOL tt_DeleteDC(HDC dc) { (void)dc; return TRUE; }
-static WINAPI int tt_GetDeviceCaps(HDC dc, int idx)
-{
-    (void)dc;
-    tt_monitor *m = tt_wl_monitor(0);
-    switch (idx) {
-    case 8: return m->emu_w ? m->emu_w : m->logical_w;     /* HORZRES */
-    case 10: return m->emu_h ? m->emu_h : m->logical_h;    /* VERTRES */
-    case 12: return 32;                                    /* BITSPIXEL */
-    case 14: return 1;                                     /* PLANES */
-    case 24: return -1;                                    /* NUMCOLORS */
-    case 88: case 90: return 96;                           /* LOGPIXELSX/Y */
-    case 116: return (m->refresh_mhz + 500) / 1000;        /* VREFRESH */
-    case 117: return m->native_w;                          /* DESKTOPVERTRES (approx) */
-    case 118: return m->native_w;                          /* DESKTOPHORZRES */
-    case 4: return 527; case 6: return 296;                /* HORZSIZE/VERTSIZE (mm) */
-    default: return 0;
-    }
-}
-static WINAPI HANDLE tt_GetStockObject(int i) { return (HANDLE)(uintptr_t)(0x50000 + i); }
-static WINAPI HBRUSH tt_CreateSolidBrush(DWORD c) { return (HBRUSH)(uintptr_t)(0x1000000 | (c & 0xFFFFFF)); }
-static WINAPI BOOL tt_DeleteObject(HANDLE h) { (void)h; return TRUE; }
-static WINAPI HANDLE tt_SelectObject(HDC dc, HANDLE h) { (void)dc; return h; }
-static WINAPI int tt_GetObjectW(HANDLE h, int n, void *b) { (void)h; if (b && n > 0) memset(b, 0, n); return 0; }
-static WINAPI DWORD tt_SetTextColor(HDC dc, DWORD c) { (void)dc; (void)c; return 0; }
-static WINAPI DWORD tt_SetBkColor(HDC dc, DWORD c) { (void)dc; (void)c; return 0xFFFFFF; }
-static WINAPI int tt_SetBkMode(HDC dc, int m) { (void)dc; (void)m; return 1; }
-static WINAPI BOOL tt_TextOutW(HDC dc, int x, int y, LPCWSTR s, int n) { (void)dc; (void)x; (void)y; (void)s; (void)n; return TRUE; }
-static WINAPI BOOL tt_TextOutA(HDC dc, int x, int y, LPCSTR s, int n) { (void)dc; (void)x; (void)y; (void)s; (void)n; return TRUE; }
-static WINAPI int tt_DrawTextW(HDC dc, LPCWSTR s, int n, RECT *r, UINT f) { (void)dc; (void)s; (void)n; (void)r; (void)f; return 16; }
-static WINAPI HANDLE tt_CreateFontIndirectW(const void *lf) { (void)lf; return (HANDLE)(uintptr_t)0x50010; }
-static WINAPI HANDLE tt_CreateFontW(int a, int b, int c, int d, int e, DWORD f, DWORD g, DWORD h, DWORD i, DWORD j, DWORD k, DWORD l, DWORD m, LPCWSTR n) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; (void)m; (void)n; return (HANDLE)(uintptr_t)0x50010; }
-static WINAPI BOOL tt_GetTextExtentPoint32W(HDC dc, LPCWSTR s, int n, SIZE *sz) { (void)dc; (void)s; sz->cx = n * 8; sz->cy = 16; return TRUE; }
-static WINAPI BOOL tt_GetTextMetricsW(HDC dc, void *tm) { (void)dc; memset(tm, 0, 60); ((LONG *)tm)[0] = 16; return TRUE; }
-static WINAPI int tt_ChoosePixelFormat(HDC dc, const void *pfd) { (void)dc; (void)pfd; TT_FIXME("OpenGL (WGL) is not implemented yet; use Vulkan/D3D via DXVK (roadmap: WGL on EGL/Wayland)\n"); return 0; }
-static WINAPI BOOL tt_SetPixelFormat(HDC dc, int f, const void *pfd) { (void)dc; (void)f; (void)pfd; return FALSE; }
-static WINAPI int tt_DescribePixelFormat(HDC dc, int f, UINT n, void *pfd) { (void)dc; (void)f; (void)n; (void)pfd; return 0; }
-static WINAPI BOOL tt_SwapBuffers(HDC dc) { (void)dc; return FALSE; }
-static WINAPI BOOL tt_GetDeviceGammaRamp(HDC dc, void *r) { (void)dc; WORD *w = ((WORD*)r); for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) w[c * 256 + i] = (WORD)(i * 257); return TRUE; }
-static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, void *r) { (void)dc; (void)r; return TRUE; }
-static WINAPI HANDLE tt_CreateDIBSection(HDC dc, const void *bmi, UINT u, void **bits, HANDLE s, DWORD o)
-{
-    (void)dc; (void)u; (void)s; (void)o;
-    const LONG *h = ((const LONG*)bmi); LONG w = h[1], hh = h[2] < 0 ? -h[2] : h[2]; WORD bpp = ((const WORD *)bmi)[7];
-    size_t sz = (size_t)((w * bpp + 31) / 32 * 4) * hh;
-    *bits = calloc(1, sz ? sz : 4);
-    return (HANDLE)*bits;
-}
-static WINAPI HANDLE tt_CreateBitmap(int w, int h, UINT p, UINT b, const void *bits) { (void)w; (void)h; (void)p; (void)b; (void)bits; return (HANDLE)(uintptr_t)0x50020; }
-static WINAPI HANDLE tt_CreateCompatibleBitmap(HDC dc, int w, int h) { (void)dc; (void)w; (void)h; return (HANDLE)(uintptr_t)0x50020; }
-static WINAPI BOOL tt_BitBlt(HDC a, int x, int y, int w, int h, HDC b, int x2, int y2, DWORD rop) { (void)a; (void)x; (void)y; (void)w; (void)h; (void)b; (void)x2; (void)y2; (void)rop; return TRUE; }
-static WINAPI BOOL tt_StretchBlt(HDC a, int x, int y, int w, int h, HDC b, int x2, int y2, int w2, int h2, DWORD rop) { (void)a; (void)x; (void)y; (void)w; (void)h; (void)b; (void)x2; (void)y2; (void)w2; (void)h2; (void)rop; return TRUE; }
-static WINAPI int tt_StretchDIBits(HDC a, int x, int y, int w, int h, int x2, int y2, int w2, int h2, const void *bits, const void *bmi, UINT u, DWORD rop) { (void)a; (void)x; (void)y; (void)w; (void)h; (void)x2; (void)y2; (void)w2; (void)h2; (void)bits; (void)bmi; (void)u; (void)rop; return h2; }
-static WINAPI int tt_SetDIBitsToDevice(HDC a, int x, int y, DWORD w, DWORD h, int x2, int y2, UINT s, UINT n, const void *b, const void *bmi, UINT u) { (void)a; (void)x; (void)y; (void)w; (void)h; (void)x2; (void)y2; (void)s; (void)b; (void)bmi; (void)u; return (int)n; }
-static WINAPI HANDLE tt_CreateRectRgn(int a, int b, int c, int d) { (void)a; (void)b; (void)c; (void)d; return (HANDLE)(uintptr_t)0x50030; }
-static WINAPI int tt_CombineRgn(HANDLE a, HANDLE b, HANDLE c, int m) { (void)a; (void)b; (void)c; (void)m; return 2; }
 static WINAPI int tt_SetWindowRgn(HWND h, HANDLE r, BOOL b) { (void)h; (void)r; (void)b; return 1; }
-static WINAPI int tt_GetRegionData(HANDLE r, DWORD n, void *d) { (void)r; (void)n; (void)d; return 0; }
-static WINAPI int tt_SaveDC(HDC dc) { (void)dc; return 1; }
-static WINAPI BOOL tt_RestoreDC(HDC dc, int n) { (void)dc; (void)n; return TRUE; }
-static WINAPI int tt_EnumFontFamiliesExW(HDC dc, void *lf, void *fn, LPARAM l, DWORD f) { (void)dc; (void)lf; (void)fn; (void)l; (void)f; return 1; }
-static WINAPI int tt_AddFontResourceExW(LPCWSTR n, DWORD f, void *r) { (void)n; (void)f; (void)r; return 1; }
 
 /* D3DKMT: no kernel-mode display driver interface on Linux. DXVK treats failures as
  * "feature unavailable" (shared resources via KMT handles, keyed mutexes, scanline). */
@@ -119,15 +40,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetScanLine(void *p)
     return 0;
 }
 
-TT_EXPORTS("gdi32", gdi32,
-    TT_X(GetDC), TT_X(GetWindowDC), TT_X(GetDCEx), TT_X(ReleaseDC), TT_X(BeginPaint), TT_X(EndPaint), TT_X(FillRect), TT_X(FrameRect),
-    TT_X(CreateCompatibleDC), TT_X(CreateDCW), TT_X(CreateDCA), TT_X(DeleteDC), TT_X(GetDeviceCaps), TT_X(GetStockObject), TT_X(CreateSolidBrush),
-    TT_X(DeleteObject), TT_X(SelectObject), TT_X(GetObjectW), { "GetObjectA", (void *)tt_GetObjectW }, TT_X(SetTextColor), TT_X(SetBkColor),
-    TT_X(SetBkMode), TT_X(TextOutW), TT_X(TextOutA), TT_X(DrawTextW), TT_X(CreateFontIndirectW), TT_X(CreateFontW), TT_X(GetTextExtentPoint32W),
-    TT_X(GetTextMetricsW), TT_X(ChoosePixelFormat), TT_X(SetPixelFormat), TT_X(DescribePixelFormat), TT_X(SwapBuffers), TT_X(GetDeviceGammaRamp),
-    TT_X(SetDeviceGammaRamp), TT_X(CreateDIBSection), TT_X(CreateBitmap), TT_X(CreateCompatibleBitmap), TT_X(BitBlt), TT_X(StretchBlt),
-    TT_X(StretchDIBits), TT_X(SetDIBitsToDevice), TT_X(CreateRectRgn), TT_X(CombineRgn), TT_X(SetWindowRgn), TT_X(GetRegionData), TT_X(SaveDC),
-    TT_X(RestoreDC), TT_X(EnumFontFamiliesExW), TT_X(AddFontResourceExW),
+TT_EXPORTS("gdi32", gdi32, TT_X(SetWindowRgn),
     TT_X(D3DKMTCloseAdapter), TT_X(D3DKMTCreateDCFromMemory), TT_X(D3DKMTCreateDevice), TT_X(D3DKMTCreateKeyedMutex2), TT_X(D3DKMTDestroyAllocation),
     TT_X(D3DKMTDestroyDCFromMemory), TT_X(D3DKMTDestroyDevice), TT_X(D3DKMTDestroyKeyedMutex), TT_X(D3DKMTDestroySynchronizationObject),
     TT_X(D3DKMTEscape), TT_X(D3DKMTOpenAdapterFromLuid), TT_X(D3DKMTOpenKeyedMutex), TT_X(D3DKMTOpenResource2), TT_X(D3DKMTOpenResourceFromNtHandle),
@@ -210,9 +123,6 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
     return r == 0 ? 0 : (errno == EEXIST ? 183 : 3);
 }
 static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa) { WCHAR *w = tt_u2w(p, -1); LONG r = tt_SHCreateDirectoryExW(h, w, sa); free(w); return r; }
-static WINAPI HINSTANCE tt_ShellExecuteW(HWND h, LPCWSTR op, LPCWSTR file, LPCWSTR par, LPCWSTR dir, int sh)
-{ (void)h; (void)op; (void)par; (void)dir; (void)sh; char *f = tt_w2u(file ? file : (LPCWSTR)u"", -1); tt_log("ShellExecute(%s) not supported\n", f); free(f); return (HINSTANCE)(uintptr_t)2; }
-static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR par, LPCSTR dir, int sh) { (void)h; (void)op; (void)par; (void)dir; (void)sh; tt_log("ShellExecute(%s) not supported\n", file ? file : ""); return (HINSTANCE)(uintptr_t)2; }
 static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
 {
     /* Windows rules: backslashes before quotes, "" inside quotes */
@@ -240,14 +150,169 @@ static WINAPI BOOL tt_IsUserAnAdmin(void) { return FALSE; }
 
 TT_EXPORTS("shell32", shell32,
     TT_X(SHGetFolderPathW), TT_X(SHGetFolderPathA), TT_X(SHGetSpecialFolderPathW), TT_X(SHGetSpecialFolderPathA), TT_X(SHGetKnownFolderPath),
-    TT_X(SHCreateDirectoryExW), TT_X(SHCreateDirectoryExA), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(CommandLineToArgvW), TT_X(IsUserAnAdmin))
+    TT_X(SHCreateDirectoryExW), TT_X(SHCreateDirectoryExA), TT_X(CommandLineToArgvW), TT_X(IsUserAnAdmin))
 
 /* ------------------------------------------------------------------ ole32 */
 
+/* Apartments: each thread joins the MTA or its own STA (COINIT_APARTMENTTHREADED); the first STA
+ * is the main STA. Joining with the other model fails with RPC_E_CHANGED_MODE, as on Windows. */
+enum { APT_STA = 0, APT_MTA = 1, APT_MAINSTA = 3 };
 static __thread int com_init;
-static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m) { (void)r; (void)m; return com_init++ ? S_FALSE : S_OK; }
+static __thread int com_apt = -1;
+static int mta_users;           /* threads initialised into the MTA (implicit MTA for the others) */
+static bool main_sta_taken;
+static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
+{
+    (void)r;
+    int want = (m & 2 /* COINIT_APARTMENTTHREADED */) ? APT_STA : APT_MTA;
+    if (com_init) {
+        if ((com_apt == APT_MTA) != (want == APT_MTA)) return (LONG)0x80010106;   /* RPC_E_CHANGED_MODE */
+        com_init++;
+        return S_FALSE;
+    }
+    com_init = 1;
+    if (want == APT_MTA) { com_apt = APT_MTA; __atomic_add_fetch(&mta_users, 1, __ATOMIC_ACQ_REL); }
+    else com_apt = __atomic_exchange_n(&main_sta_taken, true, __ATOMIC_ACQ_REL) ? APT_STA : APT_MAINSTA;
+    return S_OK;
+}
 static WINAPI LONG tt_CoInitialize(void *r) { return tt_CoInitializeEx(r, 2); }
-static WINAPI void tt_CoUninitialize(void) { if (com_init) com_init--; }
+static WINAPI void tt_CoUninitialize(void)
+{
+    if (!com_init || --com_init) return;
+    if (com_apt == APT_MTA) __atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL);
+    com_apt = -1;
+}
+/* the calling thread's apartment; an uninitialised thread is in the implicit MTA when one exists */
+static int current_apartment(bool *implicit)
+{
+    *implicit = false;
+    if (com_init) return com_apt;
+    if (__atomic_load_n(&mta_users, __ATOMIC_ACQUIRE)) { *implicit = true; return APT_MTA; }
+    return -1;
+}
+static WINAPI LONG tt_CoGetApartmentType(int *type, int *qualifier)
+{
+    if (!type || !qualifier) return E_INVALIDARG;
+    bool implicit; int a = current_apartment(&implicit);
+    if (a < 0) { *type = -1; *qualifier = 0; return (LONG)0x800401F0; }   /* CO_E_NOTINITIALIZED */
+    *type = a == APT_MAINSTA ? APT_MAINSTA : a;
+    *qualifier = implicit ? 1 /* APTTYPEQUALIFIER_IMPLICIT_MTA */ : 0;
+    return S_OK;
+}
+
+/* The context object behind CoGetContextToken/CoGetObjectContext: .NET and others query it for
+ * IComThreadingInfo to learn the apartment. One object for the MTA, one per STA thread. */
+namespace {
+TT_GUID(IID_IComThreadingInfo_, 0x000001ce, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IUnknown_ctx, 0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+struct IComThreadingInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCurrentApartmentType(int *type) = 0;
+    virtual HRESULT WINAPI GetCurrentThreadType(int *type) = 0;
+    virtual HRESULT WINAPI GetCurrentLogicalThreadId(GUID *id) = 0;
+    virtual HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) = 0;
+};
+struct ComContext final : IComThreadingInfo_ {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown_ctx || iid == IID_IComThreadingInfo_) { *out = this; return S_OK; }
+        *out = NULL; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return 2; }    /* lives as long as its apartment: never freed */
+    ULONG WINAPI Release() override { return 1; }
+    HRESULT WINAPI GetCurrentApartmentType(int *type) override
+    {
+        if (!type) return E_POINTER;
+        bool implicit; int a = current_apartment(&implicit);
+        if (a < 0) return (HRESULT)0x800401F0;
+        *type = a;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentThreadType(int *type) override
+    {
+        if (!type) return E_POINTER;
+        bool implicit; int a = current_apartment(&implicit);
+        *type = a == APT_STA || a == APT_MAINSTA ? 1 /* THDTYPE_PROCESSMESSAGES */ : 0 /* THDTYPE_BLOCKMESSAGES */;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentLogicalThreadId(GUID *id) override { if (!id) return E_POINTER; *id = logical_id(); return S_OK; }
+    HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) override { logical_id() = id; return S_OK; }
+    static GUID &logical_id() { static thread_local GUID g; return g; }
+};
+ComContext mta_context;
+thread_local ComContext *sta_context;
+ComContext *current_context(void)
+{
+    bool implicit; int a = current_apartment(&implicit);
+    if (a == APT_STA || a == APT_MAINSTA) { if (!sta_context) sta_context = new ComContext(); return sta_context; }
+    return &mta_context;   /* the MTA (also the implicit one) */
+}
+}
+static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
+{
+    if (!token) return E_POINTER;
+    bool implicit;
+    if (current_apartment(&implicit) < 0) { *token = 0; return (LONG)0x800401F0; }   /* CO_E_NOTINITIALIZED */
+    *token = (ULONG_PTR)(tt::IUnknown *)current_context();
+    return S_OK;
+}
+static WINAPI LONG tt_CoGetObjectContext(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    bool implicit;
+    if (current_apartment(&implicit) < 0) { *out = NULL; return (LONG)0x800401F0; }
+    return current_context()->QueryInterface(iid, out);
+}
+/* COM's wait: in an STA it keeps dispatching window messages (so cross-apartment calls and UI
+ * stay alive), in the MTA it is a plain wait. COWAIT_WAITALL 1, COWAIT_ALERTABLE 2,
+ * COWAIT_INPUTAVAILABLE 4; a timeout is RPC_S_CALLPENDING. */
+static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
+{
+    if (!index) return E_INVALIDARG;
+    *index = 0;
+    if (!n || !hs) return (LONG)0x80010120;   /* RPC_E_NO_SYNC */
+    typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
+    typedef DWORD (WINAPI *mwfmo_t)(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
+    typedef BOOL (WINAPI *peek_t)(void *, HWND, UINT, UINT, UINT);
+    typedef BOOL (WINAPI *tm_t)(const void *);
+    typedef LRESULT (WINAPI *dm_t)(const void *);
+    static wfmo_t wfmo = (wfmo_t)tt_builtin_lookup("kernel32", "WaitForMultipleObjectsEx");
+    static mwfmo_t mwfmo = (mwfmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjectsEx");
+    static peek_t peek = (peek_t)tt_builtin_lookup("user32", "PeekMessageW");
+    static tm_t tmsg = (tm_t)tt_builtin_lookup("user32", "TranslateMessage");
+    static dm_t dmsg = (dm_t)tt_builtin_lookup("user32", "DispatchMessageW");
+    bool all = flags & 1, alertable = flags & 2;
+    bool implicit; int apt = current_apartment(&implicit);
+    bool pump = (apt == APT_STA || apt == APT_MAINSTA) && mwfmo && peek && n < 64;
+    DWORD r;
+    if (!pump) r = wfmo(n, hs, all, ms, alertable);
+    else {
+        uint64_t start = tt_monotonic_100ns();
+        for (;;) {
+            DWORD left = ms;
+            if (ms != INFINITE) { uint64_t el = (tt_monotonic_100ns() - start) / 10000; left = el >= ms ? 0 : ms - (DWORD)el; }
+            r = mwfmo(n, hs, left, 0x04FF /* QS_ALLINPUT */, (all ? 1 : 0) | (alertable ? 2 : 0) | 4 /* MWMO_INPUTAVAILABLE */);
+            if (r != WAIT_OBJECT_0 + n) break;
+            if (flags & 4) { r = WAIT_OBJECT_0 + n; break; }   /* COWAIT_INPUTAVAILABLE: return to the caller */
+            MSG m;
+            while (peek(&m, NULL, 0, 0, 1 /* PM_REMOVE */)) { tmsg(&m); dmsg(&m); }
+        }
+    }
+    if (r == WAIT_TIMEOUT) return (LONG)0x80010115;          /* RPC_S_CALLPENDING */
+    if (r == WAIT_IO_COMPLETION) { *index = WAIT_IO_COMPLETION; return S_OK; }
+    if (r == WAIT_FAILED) { DWORD e = tt_get_last_error(); return e ? (LONG)(0x80070000u | (e & 0xFFFF)) : E_FAIL; }   /* HRESULT_FROM_WIN32 */
+    if (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + n) { *index = r; return S_OK; }   /* the wait value tells the caller it was abandoned */
+    *index = r - WAIT_OBJECT_0;
+    return S_OK;
+}
+/* CoWaitForMultipleObjects (Windows 8+): CWMO_DEFAULT 0, CWMO_DISPATCH_CALLS 1, CWMO_DISPATCH_WINDOW_MESSAGES 2 */
+static WINAPI LONG tt_CoWaitForMultipleObjects(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
+{
+    (void)flags;
+    return tt_CoWaitForMultipleHandles(0, ms, n, hs, index);
+}
+TT_EXPORTS("ole32", ole32_apartment, TT_X(CoGetApartmentType), TT_X(CoGetContextToken), TT_X(CoGetObjectContext),
+    TT_X(CoWaitForMultipleHandles), TT_X(CoWaitForMultipleObjects))
 static WINAPI LONG tt_OleInitialize(void *r) { return tt_CoInitializeEx(r, 2); }
 static WINAPI void tt_OleUninitialize(void) { tt_CoUninitialize(); }
 /* builtin COM classes register themselves with TT_COM_CLASS (com.h) */
@@ -413,14 +478,6 @@ static WINAPI BOOL tt_ImmNotifyIME(HANDLE c, DWORD a, DWORD i, DWORD v) { (void)
 static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h) { (void)h; return NULL; }
 static WINAPI BOOL tt_ImmIsIME(HANDLE l) { (void)l; return FALSE; }
 
-static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR f, DWORD *h) { (void)f; if (h) *h = 0; tt_set_last_error(1813); return 0; }
-static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR f, DWORD *h) { (void)f; if (h) *h = 0; tt_set_last_error(1813); return 0; }
-static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR f, DWORD h, DWORD n, void *d) { (void)f; (void)h; (void)n; (void)d; return FALSE; }
-static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR f, DWORD h, DWORD n, void *d) { (void)f; (void)h; (void)n; (void)d; return FALSE; }
-static WINAPI BOOL tt_VerQueryValueW(const void *b, LPCWSTR s, void **p, UINT *n) { (void)b; (void)s; *p = NULL; *n = 0; return FALSE; }
-static WINAPI BOOL tt_VerQueryValueA(const void *b, LPCSTR s, void **p, UINT *n) { (void)b; (void)s; *p = NULL; *n = 0; return FALSE; }
-static WINAPI DWORD tt_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeW(f, h); }
-static WINAPI BOOL tt_GetFileVersionInfoExW(DWORD fl, LPCWSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoW(f, h, n, d); }
 
 static WINAPI HANDLE tt_SetupDiGetClassDevsW(const GUID *g, LPCWSTR e, HWND p, DWORD f) { (void)g; (void)e; (void)p; (void)f; return INVALID_HANDLE_VALUE; }
 static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE s, void *d, const GUID *g, DWORD i, void *o) { (void)s; (void)d; (void)g; (void)i; (void)o; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
@@ -448,9 +505,6 @@ TT_EXPORTS("imm32", imm32,
     TT_X(ImmGetContext), TT_X(ImmReleaseContext), TT_X(ImmAssociateContext), TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME),
     TT_X(ImmGetCompositionStringW), TT_X(ImmSetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
     TT_X(ImmNotifyIME), TT_X(ImmGetDefaultIMEWnd), TT_X(ImmIsIME))
-TT_EXPORTS("version", version,
-    TT_X(GetFileVersionInfoSizeW), TT_X(GetFileVersionInfoSizeA), TT_X(GetFileVersionInfoW), TT_X(GetFileVersionInfoA), TT_X(VerQueryValueW),
-    TT_X(VerQueryValueA), TT_X(GetFileVersionInfoSizeExW), TT_X(GetFileVersionInfoExW))
 TT_EXPORTS("setupapi", setupapi,
     TT_X(SetupDiGetClassDevsW), TT_X(SetupDiEnumDeviceInterfaces), TT_X(SetupDiGetDeviceInterfaceDetailW), TT_X(SetupDiOpenDevRegKey),
     TT_X(SetupDiDestroyDeviceInfoList), TT_X(SetupDiEnumDeviceInfo), TT_X(SetupDiGetDeviceRegistryPropertyW), TT_X(HidD_GetHidGuid))
@@ -469,10 +523,10 @@ static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
 static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c) { extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set); return tt_thread_context(h, (CONTEXT *)c, true); }
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
-    (void)a; (void)i;
+    (void)a;
     extern HANDLE tt_spawn_open(DWORD pid);
-    if (pid == (DWORD)getpid()) return (HANDLE)(LONG_PTR)-1;
-    HANDLE h = pid ? tt_spawn_open(pid) : NULL;
+    HANDLE h = pid ? tt_spawn_open(pid) : NULL;   /* our own pid gets a real handle too, as on Windows */
+    if (h && i) tt_handle_set_flags(h, 1, 1);
     if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* what Windows returns for a process that does not exist */
     return h;
 }

@@ -1,0 +1,143 @@
+/* Directory change notifications: ReadDirectoryChangesW (sync, event, completion port, completion
+ * routine, subtree, renames, cancel, close) and FindFirst/NextChangeNotification. */
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static WCHAR root[MAX_PATH];
+static void path(WCHAR *out, const WCHAR *rel) { swprintf(out, MAX_PATH, L"%ls\\%ls", root, rel); }
+static void touch(const WCHAR *rel, const char *data)
+{
+    WCHAR p[MAX_PATH]; path(p, rel);
+    HANDLE f = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w; if (data) WriteFile(f, data, (DWORD)strlen(data), &w, NULL);
+    CloseHandle(f);
+}
+/* does the record chain contain (action, name)? */
+static int has(const BYTE *buf, DWORD n, DWORD act, const WCHAR *name)
+{
+    if (!n) return 0;
+    for (const FILE_NOTIFY_INFORMATION *r = (const void *)buf;; r = (const void *)((const BYTE *)r + r->NextEntryOffset)) {
+        if (r->Action == act && r->FileNameLength == wcslen(name) * 2 && !memcmp(r->FileName, name, r->FileNameLength)) return 1;
+        if (!r->NextEntryOffset) return 0;
+    }
+}
+static HANDLE open_dir(BOOL overlapped)
+{
+    return CreateFileW(root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | (overlapped ? FILE_FLAG_OVERLAPPED : 0), NULL);
+}
+
+static volatile LONG routine_calls; static DWORD routine_err, routine_bytes;
+static void WINAPI routine(DWORD err, DWORD bytes, OVERLAPPED *ov)
+{ (void)ov; routine_err = err; routine_bytes = bytes; InterlockedIncrement(&routine_calls); }
+
+static DWORD WINAPI make_later(void *p) { Sleep(100); touch((const WCHAR *)p, "x"); return 0; }
+
+int main(void)
+{
+    WCHAR tmp[MAX_PATH], p[MAX_PATH], q[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf(root, MAX_PATH, L"%lsttdw%lu", tmp, GetCurrentProcessId());
+    CHECK(CreateDirectoryW(root, NULL));
+    static BYTE buf[8192] __attribute__((aligned(8)));
+    DWORD n = 0;
+    const DWORD all = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+    /* synchronous: blocks until something changes */
+    HANDLE d = open_dir(FALSE);
+    CHECK(d != INVALID_HANDLE_VALUE);
+    HANDLE t = CreateThread(NULL, 0, make_later, (void *)L"a.txt", 0, NULL);
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, all, &n, NULL, NULL) && n > 0 && has(buf, n, FILE_ACTION_ADDED, L"a.txt"));
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    Sleep(50);
+    /* events between calls are kept (the MODIFIED of the write above, at least) */
+    path(p, L"a.txt"); path(q, L"b.txt");
+    CHECK(MoveFileW(p, q));
+    Sleep(50);
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, all, &n, NULL, NULL) && n > 0);
+    int found = has(buf, n, FILE_ACTION_RENAMED_OLD_NAME, L"a.txt") && has(buf, n, FILE_ACTION_RENAMED_NEW_NAME, L"b.txt");
+    if (!found) {   /* the MODIFIED may come first, in its own completion */
+        CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, all, &n, NULL, NULL) && n > 0);
+        found = has(buf, n, FILE_ACTION_RENAMED_OLD_NAME, L"a.txt") && has(buf, n, FILE_ACTION_RENAMED_NEW_NAME, L"b.txt");
+    }
+    CHECK(found);
+    /* a buffer too small for one record: 0 bytes, "enumerate again" */
+    CHECK(DeleteFileW(q));
+    Sleep(50);
+    CHECK(ReadDirectoryChangesW(d, buf, 8, FALSE, all, &n, NULL, NULL) && n == 0);
+    CHECK(!ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, 0, &n, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(d);
+
+    /* overlapped with an event; subtree; a directory created later is watched too */
+    d = open_dir(TRUE);
+    OVERLAPPED ov = {0}; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, all, NULL, &ov, NULL));
+    CHECK(WaitForSingleObject(ov.hEvent, 0) == WAIT_TIMEOUT);
+    path(p, L"sub"); CHECK(CreateDirectoryW(p, NULL));
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+    CHECK(GetOverlappedResult(d, &ov, &n, FALSE) && has(buf, n, FILE_ACTION_ADDED, L"sub"));
+    ResetEvent(ov.hEvent);
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, all, NULL, &ov, NULL));
+    touch(L"sub\\deep.txt", NULL);
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+    CHECK(GetOverlappedResult(d, &ov, &n, FALSE) && has(buf, n, FILE_ACTION_ADDED, L"sub\\deep.txt"));
+    /* CancelIoEx ends a pending request */
+    ResetEvent(ov.hEvent);
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, all, NULL, &ov, NULL));
+    CHECK(CancelIoEx(d, &ov));
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+    CHECK(!GetOverlappedResult(d, &ov, &n, FALSE) && GetLastError() == ERROR_OPERATION_ABORTED);
+    CloseHandle(d);
+
+    /* completion port */
+    d = open_dir(TRUE);
+    HANDLE port = CreateIoCompletionPort(d, NULL, 77, 0);
+    OVERLAPPED ov2 = {0};
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, all, NULL, &ov2, NULL));
+    path(p, L"sub\\deep.txt"); CHECK(DeleteFileW(p));
+    ULONG_PTR key = 0; OVERLAPPED *got = NULL;
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &got, 2000) && key == 77 && got == &ov2 && has(buf, n, FILE_ACTION_REMOVED, L"sub\\deep.txt"));
+    /* closing the handle completes the pending request */
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, all, NULL, &ov2, NULL));
+    CloseHandle(d);
+    got = NULL;
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &got, 2000) && got == &ov2 && GetLastError() == ERROR_OPERATION_ABORTED);
+    CloseHandle(port);
+
+    /* completion routine: an APC to the issuing thread */
+    d = open_dir(TRUE);
+    OVERLAPPED ov3 = {0};
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, all, NULL, &ov3, routine));
+    touch(L"c.txt", NULL);
+    for (int i = 0; i < 40 && !routine_calls; i++) SleepEx(50, TRUE);
+    CHECK(routine_calls == 1 && routine_err == 0 && has(buf, routine_bytes, FILE_ACTION_ADDED, L"c.txt"));
+    CloseHandle(d);
+    SleepEx(100, TRUE);
+
+    /* FindFirstChangeNotification */
+    HANDLE cn = FindFirstChangeNotificationW(root, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
+    CHECK(cn != INVALID_HANDLE_VALUE);
+    CHECK(WaitForSingleObject(cn, 0) == WAIT_TIMEOUT);
+    touch(L"d.txt", NULL);
+    CHECK(WaitForSingleObject(cn, 2000) == WAIT_OBJECT_0);
+    CHECK(FindNextChangeNotification(cn));
+    Sleep(100);
+    CHECK(WaitForSingleObject(cn, 0) == WAIT_TIMEOUT);
+    path(p, L"d.txt"); DeleteFileW(p);
+    CHECK(WaitForSingleObject(cn, 2000) == WAIT_OBJECT_0);
+    CHECK(FindCloseChangeNotification(cn));
+    path(p, L"nope\\x");
+    CHECK(FindFirstChangeNotificationW(p, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME) == INVALID_HANDLE_VALUE);
+
+    path(p, L"c.txt"); DeleteFileW(p);
+    path(p, L"sub"); RemoveDirectoryW(p);
+    RemoveDirectoryW(root);
+    if (!fails) printf("DIRWATCH OK\n");
+    return fails != 0;
+}

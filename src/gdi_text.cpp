@@ -1,0 +1,1136 @@
+/*
+ * gdi32: fonts and text on fontconfig and FreeType.
+ *
+ * A LOGFONT is matched through fontconfig (Windows family names map to the usual aliases:
+ * "MS Shell Dlg"/"Tahoma"/"Segoe UI" to sans-serif, "Courier New"/"Consolas" to monospace, ...).
+ * Faces are cached per font and device size. Characters a face lacks come from a fallback face
+ * fontconfig picks for that character, so mixed-script text renders like with Windows' font
+ * linking. Glyphs are rendered grayscale (monochrome for NONANTIALIASED_QUALITY) and blended
+ * with the text colour; advances are whole pixels, as GDI's are.
+ *
+ * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
+ */
+#include "gdi.h"
+#include <fontconfig/fontconfig.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_OUTLINE_H
+#include FT_TRUETYPE_TABLES_H
+#include FT_SFNT_NAMES_H
+#include <math.h>
+#include <wctype.h>
+#include <algorithm>
+#include <map>
+#include <string>
+#include <unordered_map>
+
+namespace {
+FT_Library ft;
+pthread_once_t ft_once = PTHREAD_ONCE_INIT;
+void ft_init() { FT_Init_FreeType(&ft); FcInit(); }
+
+struct glyph { int left = 0, top = 0, w = 0, h = 0, pitch = 0; int adv = 0; std::vector<uint8_t> bits; bool mono = false; };
+struct gdi_face_impl {
+    FT_Face face = nullptr;
+    std::vector<uint8_t> memory;   /* AddFontMemResourceEx data */
+    int em = 0;                    /* pixel size (device) */
+    int ascent = 0, descent = 0, ext_leading = 0, avg_width = 0, max_width = 0;
+    bool mono_render = false;
+    std::unordered_map<uint32_t, glyph> glyphs;   /* by glyph index */
+    std::string family, style, path;
+    int index = 0;
+    double xscale = 1;             /* lfWidth */
+};
+struct private_font { std::string family; std::vector<uint8_t> data; std::string path; int index; };
+std::vector<private_font> private_fonts;
+}
+struct gdi_face {
+    gdi_face_impl main;
+    std::map<uint32_t, gdi_face *> fallback;   /* by codepoint block */
+};
+namespace {
+struct font_cache { double sy, sx; gdi_face *face; };
+std::unordered_map<gdi_font *, std::vector<font_cache>> sized;
+
+std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
+/* Windows family names and their fontconfig counterparts */
+std::string family_for(const std::string &face, int pitch)
+{
+    std::string l = lower(face);
+    if (l.empty()) return (pitch & 3) == 1 ? "monospace" : "sans-serif";
+    static const struct { const char *win, *fc; } map[] = {
+        { "ms shell dlg", "sans-serif" }, { "ms shell dlg 2", "sans-serif" }, { "ms sans serif", "sans-serif" }, { "system", "sans-serif" },
+        { "tahoma", "sans-serif" }, { "segoe ui", "sans-serif" }, { "arial", "sans-serif" }, { "verdana", "sans-serif" }, { "microsoft sans serif", "sans-serif" },
+        { "courier new", "monospace" }, { "courier", "monospace" }, { "consolas", "monospace" }, { "lucida console", "monospace" },
+        { "fixedsys", "monospace" }, { "terminal", "monospace" }, { "times new roman", "serif" }, { "times", "serif" }, { "georgia", "serif" },
+        { "segoe ui emoji", "emoji" }, { "segoe ui symbol", "sans-serif" }, { "marlett", "sans-serif" },
+    };
+    for (auto &m : map) if (l == m.win) return m.fc;
+    return face;
+}
+bool load(gdi_face_impl &f, const std::string &path, int index, const std::vector<uint8_t> *mem)
+{
+    if (mem) { f.memory = *mem; return !FT_New_Memory_Face(ft, f.memory.data(), (FT_Long)f.memory.size(), index, &f.face); }
+    return !FT_New_Face(ft, path.c_str(), index, &f.face);
+}
+/* the file for a family, weight and slant (private fonts first) */
+bool find_file(const std::string &family, int weight, bool italic, int pitch, std::string *path, int *index, const std::vector<uint8_t> **mem, uint32_t need_char = 0)
+{
+    *mem = nullptr;
+    if (!need_char)
+        for (private_font &p : private_fonts)
+            if (lower(p.family) == lower(family)) { *path = p.path; *index = p.index; *mem = p.data.empty() ? nullptr : &p.data; return true; }
+    FcPattern *pat = FcPatternCreate();
+    std::string fam = family_for(family, pitch);
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam.c_str());
+    FcPatternAddInteger(pat, FC_WEIGHT, weight >= 700 ? FC_WEIGHT_BOLD : weight >= 600 ? FC_WEIGHT_DEMIBOLD : weight >= 500 ? FC_WEIGHT_MEDIUM : weight > 0 && weight <= 300 ? FC_WEIGHT_LIGHT : FC_WEIGHT_REGULAR);
+    FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
+    if ((pitch & 3) == 1) FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    if (need_char) { FcCharSet *cs = FcCharSetCreate(); FcCharSetAddChar(cs, need_char); FcPatternAddCharSet(pat, FC_CHARSET, cs); FcCharSetDestroy(cs); }
+    FcConfigSubstitute(nullptr, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res;
+    FcPattern *m = FcFontMatch(nullptr, pat, &res);
+    FcPatternDestroy(pat);
+    if (!m) return false;
+    FcChar8 *file = nullptr; int idx = 0;
+    bool ok = FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch;
+    if (ok) { *path = (const char *)file; FcPatternGetInteger(m, FC_INDEX, 0, &idx); *index = idx; }
+    FcPatternDestroy(m);
+    return ok;
+}
+void set_size(gdi_face_impl &f, int em, double xscale)
+{
+    f.em = em; f.xscale = xscale;
+    FT_Set_Pixel_Sizes(f.face, (FT_UInt)std::max(1L, lround(em * xscale)), (FT_UInt)std::max(1, em));
+    FT_Size_Metrics &sm = f.face->size->metrics;
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f.face, FT_SFNT_OS2);
+    double scale = (double)em / f.face->units_per_EM;
+    if (os2 && os2->usWinAscent + os2->usWinDescent > 0) {
+        f.ascent = (int)ceil(os2->usWinAscent * scale - 0.01);
+        f.descent = (int)ceil(os2->usWinDescent * scale - 0.01);
+        TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(f.face, FT_SFNT_HHEA);
+        int gap = hh ? (int)lround(std::max(0.0, (hh->Ascender - hh->Descender + hh->Line_Gap - (os2->usWinAscent + os2->usWinDescent)) * scale)) : 0;
+        f.ext_leading = std::max(0, gap);
+        f.avg_width = os2->xAvgCharWidth > 0 ? (int)lround(os2->xAvgCharWidth * scale * xscale) : 0;
+    } else {
+        f.ascent = (int)((sm.ascender + 63) >> 6); f.descent = (int)((-sm.descender + 63) >> 6);
+        f.ext_leading = 0;
+    }
+    f.max_width = (int)((sm.max_advance + 63) >> 6);
+    if (!f.avg_width) {
+        FT_UInt gi = FT_Get_Char_Index(f.face, 'x');
+        if (gi && !FT_Load_Glyph(f.face, gi, FT_LOAD_DEFAULT)) f.avg_width = (int)((f.face->glyph->advance.x + 32) >> 6);
+        else f.avg_width = std::max(1, em / 2);
+    }
+}
+/* the face for a font at the DC's scale */
+gdi_face *face_for(gdi_font *font, gdi_dc *dc)
+{
+    pthread_once(&ft_once, ft_init);
+    const LOGFONTW_ &lf = font->lf;
+    double sy = dc ? gdi_scale_y(dc) : 1, sx = dc ? gdi_scale_x(dc) : 1;
+    std::vector<font_cache> &cache = sized[font];
+    for (const font_cache &c : cache) if (c.sy == sy && c.sx == sx) return c.face;
+    gdi_face *f = new gdi_face();
+    tt::U8 name(lf.lfFaceName);
+    std::string path; int index = 0; const std::vector<uint8_t> *mem = nullptr;
+    if (!find_file(name.c_str(), lf.lfWeight, lf.lfItalic, lf.lfPitchAndFamily, &path, &index, &mem) || !load(f->main, path, index, mem)) {
+        if (!find_file("sans-serif", lf.lfWeight, lf.lfItalic, 0, &path, &index, &mem) || !load(f->main, path, index, mem)) { delete f; return nullptr; }
+    }
+    f->main.path = path; f->main.index = index;
+    f->main.family = f->main.face->family_name ? f->main.face->family_name : "";
+    f->main.style = f->main.face->style_name ? f->main.face->style_name : "Regular";
+    /* lfHeight < 0: the em size; > 0: the cell height (ascent + descent); 0: a default */
+    int em;
+    if (lf.lfHeight < 0) em = (int)lround(-lf.lfHeight * sy);
+    else {
+        int cell = lf.lfHeight ? (int)lround(lf.lfHeight * sy) : 16;
+        TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f->main.face, FT_SFNT_OS2);
+        double units = os2 && os2->usWinAscent + os2->usWinDescent ? os2->usWinAscent + os2->usWinDescent : f->main.face->height ? f->main.face->height : f->main.face->units_per_EM;
+        em = (int)lround(cell * (double)f->main.face->units_per_EM / units);
+    }
+    if (em < 1) em = 1;
+    set_size(f->main, em, 1);
+    if (lf.lfWidth > 0 && f->main.avg_width > 0) set_size(f->main, em, lf.lfWidth * sx / f->main.avg_width);
+    f->main.mono_render = lf.lfQuality == 3;   /* NONANTIALIASED_QUALITY */
+    cache.push_back({ sy, sx, f });
+    return f;
+}
+gdi_face_impl *fallback_for(gdi_face *f, uint32_t ch)
+{
+    uint32_t block = ch >> 8;
+    auto it = f->fallback.find(block);
+    if (it != f->fallback.end()) return it->second ? &it->second->main : nullptr;
+    std::string path; int index; const std::vector<uint8_t> *mem;
+    gdi_face *fb = nullptr;
+    if (find_file(f->main.family, 400, false, 0, &path, &index, &mem, ch) && path != f->main.path) {
+        fb = new gdi_face();
+        if (load(fb->main, path, index, nullptr)) { fb->main.path = path; fb->main.mono_render = f->main.mono_render; set_size(fb->main, f->main.em, f->main.xscale); }
+        else { delete fb; fb = nullptr; }
+    }
+    f->fallback[block] = fb;
+    return fb ? &fb->main : nullptr;
+}
+const glyph &render(gdi_face_impl &f, FT_UInt gi)
+{
+    auto it = f.glyphs.find(gi);
+    if (it != f.glyphs.end()) return it->second;
+    glyph &g = f.glyphs[gi];
+    int flags = FT_LOAD_DEFAULT | (f.mono_render ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
+    if (FT_Load_Glyph(f.face, gi, flags)) return g;
+    FT_GlyphSlot s = f.face->glyph;
+    g.adv = (int)((s->advance.x + 32) >> 6);
+    if (FT_Render_Glyph(s, f.mono_render ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return g;
+    FT_Bitmap &b = s->bitmap;
+    g.left = s->bitmap_left; g.top = s->bitmap_top; g.w = (int)b.width; g.h = (int)b.rows;
+    g.mono = b.pixel_mode == FT_PIXEL_MODE_MONO;
+    g.pitch = g.w;
+    g.bits.resize((size_t)g.w * g.h);
+    for (int y = 0; y < g.h; y++)
+        for (int x = 0; x < g.w; x++) {
+            const uint8_t *row = b.buffer + (long)y * b.pitch;
+            g.bits[(size_t)y * g.w + x] = g.mono ? (((row[x / 8] >> (7 - x % 8)) & 1) ? 255 : 0) : row[x];
+        }
+    return g;
+}
+/* a character: the face that has it and the glyph index */
+gdi_face_impl *char_face(gdi_face *f, uint32_t ch, FT_UInt *gi)
+{
+    *gi = FT_Get_Char_Index(f->main.face, ch);
+    if (*gi || ch < 0x20) return &f->main;
+    gdi_face_impl *fb = fallback_for(f, ch);
+    if (fb) { FT_UInt g = FT_Get_Char_Index(fb->face, ch); if (g) { *gi = g; return fb; } }
+    return &f->main;   /* .notdef */
+}
+uint32_t next_char(const WCHAR *s, int n, int *i)
+{
+    uint32_t c = s[*i];
+    if (c >= 0xD800 && c < 0xDC00 && *i + 1 < n && s[*i + 1] >= 0xDC00 && s[*i + 1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (s[*i + 1] - 0xDC00); (*i)++; }
+    (*i)++;
+    return c;
+}
+/* per-character device advances (one entry per UTF-16 unit; the second half of a pair gets 0) */
+void advances(gdi_dc *dc, gdi_face *f, const WCHAR *s, int n, bool glyph_indices, std::vector<int> &out)
+{
+    out.assign((size_t)n, 0);
+    int extra = (int)lround(dc->s.charextra * gdi_scale_x(dc));
+    for (int i = 0; i < n; ) {
+        int at = i;
+        FT_UInt gi; gdi_face_impl *fi;
+        if (glyph_indices) { gi = s[i++]; fi = &f->main; }
+        else { uint32_t c = next_char(s, n, &i); fi = char_face(f, c, &gi); }
+        out[at] = render(*fi, gi).adv + extra;
+    }
+    if (dc->s.break_count > 0 && dc->s.break_extra) {   /* SetTextJustification */
+        int breaks = 0;
+        for (int i = 0; i < n; i++) if (s[i] == ' ') breaks++;
+        int left = (int)lround(dc->s.break_extra * gdi_scale_x(dc));
+        for (int i = 0, k = 0; i < n && breaks; i++) if (s[i] == ' ') { int add = left / (breaks - k); out[i] += add; left -= add; k++; }
+    }
+}
+int dev_to_log_x(gdi_dc *dc, double v) { double s = gdi_scale_x(dc); return (int)lround(s ? v / s : v); }
+int dev_to_log_y(gdi_dc *dc, double v) { double s = gdi_scale_y(dc); return (int)lround(s ? v / s : v); }
+}
+
+void gdi_text_init(void) { pthread_once(&ft_once, ft_init); }
+void gdi_font_destroy(gdi_font *f)
+{
+    auto it = sized.find(f);
+    if (it == sized.end()) return;
+    for (font_cache &c : it->second) {
+        for (auto &fb : c.face->fallback) if (fb.second) { FT_Done_Face(fb.second->main.face); delete fb.second; }
+        FT_Done_Face(c.face->main.face);
+        delete c.face;
+    }
+    sized.erase(it);
+}
+
+/* ------------------------------------------------------------------ fonts */
+
+static WINAPI HGDIOBJ tt_CreateFontIndirectW(const LOGFONTW_ *lf)
+{
+    if (!lf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    tt_builtin_lookup("gdi32", "GetStockObject");
+    gdi_font *f = new gdi_font(); f->type = G_FONT; f->lf = *lf;
+    f->lf.lfFaceName[31] = 0;
+    return gdi_add(f);
+}
+typedef struct { LONG l[5]; BYTE b[8]; char face[32]; } LOGFONTA_;
+static LOGFONTW_ lf_from_a(const LOGFONTA_ *a)
+{
+    LOGFONTW_ w; memcpy(&w, a, 28);
+    memset(w.lfFaceName, 0, sizeof w.lfFaceName);
+    tt_utf8_to_utf16(a->face, -1, w.lfFaceName, 32);
+    return w;
+}
+static WINAPI HGDIOBJ tt_CreateFontIndirectA(const LOGFONTA_ *lf) { if (!lf) return nullptr; LOGFONTW_ w = lf_from_a(lf); return tt_CreateFontIndirectW(&w); }
+static WINAPI HGDIOBJ tt_CreateFontIndirectExW(const void *elf) { return tt_CreateFontIndirectW((const LOGFONTW_ *)elf); }   /* ENUMLOGFONTEXDVW starts with a LOGFONTW */
+static WINAPI HGDIOBJ tt_CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
+                                    DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCWSTR face)
+{
+    LOGFONTW_ lf = {};
+    lf.lfHeight = h; lf.lfWidth = w; lf.lfEscapement = esc; lf.lfOrientation = orient; lf.lfWeight = weight;
+    lf.lfItalic = (BYTE)italic; lf.lfUnderline = (BYTE)underline; lf.lfStrikeOut = (BYTE)strike; lf.lfCharSet = (BYTE)charset;
+    lf.lfOutPrecision = (BYTE)outprec; lf.lfClipPrecision = (BYTE)clipprec; lf.lfQuality = (BYTE)quality; lf.lfPitchAndFamily = (BYTE)pitch;
+    if (face) for (int i = 0; i < 31 && face[i]; i++) lf.lfFaceName[i] = face[i];
+    return tt_CreateFontIndirectW(&lf);
+}
+static WINAPI HGDIOBJ tt_CreateFontA(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
+                                    DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCSTR face)
+{
+    tt::U16 f(face);
+    return tt_CreateFontW(h, w, esc, orient, weight, italic, underline, strike, charset, outprec, clipprec, quality, pitch, face ? f.c_str() : nullptr);
+}
+
+/* ------------------------------------------------------------------ metrics */
+
+typedef struct {
+    LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth, tmWeight, tmOverhang, tmDigitizedAspectX, tmDigitizedAspectY;
+    WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+    BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
+} TEXTMETRICW_;
+static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
+static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *tm)
+{
+    memset(tm, 0, sizeof *tm);
+    gdi_face_impl &m = f->main;
+    tm->tmAscent = dev_to_log_y(dc, m.ascent); tm->tmDescent = dev_to_log_y(dc, m.descent);
+    tm->tmHeight = tm->tmAscent + tm->tmDescent;
+    tm->tmInternalLeading = std::max<LONG>(0, tm->tmHeight - dev_to_log_y(dc, m.em));
+    tm->tmExternalLeading = dev_to_log_y(dc, m.ext_leading);
+    tm->tmAveCharWidth = dev_to_log_x(dc, m.avg_width); tm->tmMaxCharWidth = dev_to_log_x(dc, m.max_width);
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
+    tm->tmWeight = font->lf.lfWeight ? font->lf.lfWeight : os2 ? os2->usWeightClass : (m.face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
+    tm->tmDigitizedAspectX = tm->tmDigitizedAspectY = 96;
+    tm->tmFirstChar = 0x1E; tm->tmLastChar = 0xFFFC; tm->tmDefaultChar = 0x1F; tm->tmBreakChar = 0x20;
+    tm->tmItalic = font->lf.lfItalic ? 255 : 0; tm->tmUnderlined = font->lf.lfUnderline ? 255 : 0; tm->tmStruckOut = font->lf.lfStrikeOut ? 255 : 0;
+    bool fixed = FT_IS_FIXED_WIDTH(m.face);
+    int family = font->lf.lfPitchAndFamily & 0xF0;
+    if (!family) family = fixed ? 0x30 /* FF_MODERN */ : 0x20 /* FF_SWISS */;
+    tm->tmPitchAndFamily = (BYTE)(family | (fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */) | 2 /* TMPF_VECTOR */ | 4 /* TMPF_TRUETYPE */);
+    tm->tmCharSet = font->lf.lfCharSet == 1 /* DEFAULT_CHARSET */ ? 0 : font->lf.lfCharSet;
+}
+static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face)
+{
+    *dc = gdi_get_dc(h);
+    if (!*dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    *font = static_cast<gdi_font *>(gdi_get((*dc)->s.font, G_FONT));
+    *face = *font ? face_for(*font, *dc) : nullptr;
+    return *face != nullptr;
+}
+static WINAPI BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!tm || !dc_font(h, &dc, &font, &f)) return FALSE;
+    fill_metrics(dc, font, f, tm);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
+{
+    TEXTMETRICW_ w;
+    if (!tt_GetTextMetricsW(h, &w)) return FALSE;
+    uint8_t *o = (uint8_t *)out;
+    memcpy(o, &w, 44);
+    o[44] = (BYTE)std::min<WCHAR>(w.tmFirstChar, 0x1E); o[45] = 0xFF; o[46] = 0x1F; o[47] = 0x20;
+    memcpy(o + 48, &w.tmItalic, 5);
+    return TRUE;
+}
+static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return 0;
+    /* the requested name when it was a known family, else the matched one */
+    std::u16string name;
+    if (font->lf.lfFaceName[0]) name = (const char16_t *)font->lf.lfFaceName;
+    else { tt::U16 w(f->main.family.c_str()); name = (const char16_t *)w.c_str(); }
+    if (!out) return (int)name.size() + 1;
+    int c = std::min<int>(n - 1, (int)name.size());
+    if (c < 0) return 0;
+    memcpy(out, name.data(), (size_t)c * 2); out[c] = 0;
+    return c;
+}
+static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
+{
+    WCHAR w[64];
+    int r = tt_GetTextFaceW(h, 64, w);
+    if (!r) return 0;
+    char b[256]; tt_utf16_to_utf8(w, -1, b, sizeof b);
+    if (!out) return (int)strlen(b) + 1;
+    int c = std::min<int>(n - 1, (int)strlen(b));
+    if (c < 0) return 0;
+    memcpy(out, b, (size_t)c); out[c] = 0;
+    return c;
+}
+static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f) || n < 0 || (n && !s)) return FALSE;
+    std::vector<int> adv; advances(dc, f, s, n, gi, adv);
+    int total = 0, fitted = 0;
+    for (int i = 0; i < n; i++) {
+        total += adv[i];
+        int lt = dev_to_log_x(dc, total);
+        if (dx) dx[i] = lt;
+        if (max_extent < 0 || lt <= max_extent) fitted = i + 1;
+    }
+    if (fit) *fit = fitted;
+    sz->cx = dev_to_log_x(dc, total);
+    sz->cy = dev_to_log_y(dc, f->main.ascent + f->main.descent);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz) { return sz && extent(h, s, n, false, -1, nullptr, nullptr, sz); }
+static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
+{
+    if (!sz) return FALSE;
+    std::string a(s ? s : "", s ? (size_t)std::max(n, 0) : 0);
+    tt::U16 w(a.c_str());
+    return extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, -1, nullptr, nullptr, sz);
+}
+static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, int *fit, int *dx, SIZE *sz) { return sz && extent(h, s, n, false, fit ? max : -1, fit, dx, sz); }
+static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int *fit, int *dx, SIZE *sz)
+{
+    std::string a(s ? s : "", s ? (size_t)std::max(n, 0) : 0);
+    tt::U16 w(a.c_str());
+    return sz && extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, fit ? max : -1, fit, dx, sz);
+}
+static WINAPI BOOL tt_GetTextExtentPointI(HDC h, const WORD *gi, int n, SIZE *sz) { return sz && extent(h, (const WCHAR *)gi, n, true, -1, nullptr, nullptr, sz); }
+static WINAPI BOOL tt_GetTextExtentExPointI(HDC h, const WORD *gi, int n, int max, int *fit, int *dx, SIZE *sz) { return sz && extent(h, (const WCHAR *)gi, n, true, fit ? max : -1, fit, dx, sz); }
+static WINAPI BOOL tt_GetCharWidth32W(HDC h, UINT first, UINT last, int *out)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!out || last < first || !dc_font(h, &dc, &font, &f)) return FALSE;
+    for (UINT c = first; c <= last; c++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, c, &gi); out[c - first] = dev_to_log_x(dc, render(*fi, gi).adv); }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, int *out)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!out || !dc_font(h, &dc, &font, &f)) return FALSE;
+    for (UINT i = 0; i < n; i++) out[i] = dev_to_log_x(dc, render(f->main, gis ? gis[i] : first + i).adv);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetCharWidthFloatW(HDC h, UINT first, UINT last, float *out)
+{
+    std::vector<int> w(last >= first ? last - first + 1 : 0);
+    if (w.empty() || !out || !tt_GetCharWidth32W(h, first, last, w.data())) return FALSE;
+    for (size_t i = 0; i < w.size(); i++) out[i] = (float)w[i];
+    return TRUE;
+}
+typedef struct { int abcA; UINT abcB; int abcC; } ABC_;
+static void abc_of(gdi_dc *dc, gdi_face_impl &fi, FT_UInt gi, ABC_ *abc)
+{
+    const glyph &gl = render(fi, gi);
+    int a = gl.w ? gl.left : 0, b = gl.w ? gl.w : 0, c = gl.adv - a - b;
+    if (!gl.w) { a = 0; b = 0; c = gl.adv; }
+    abc->abcA = dev_to_log_x(dc, a); abc->abcB = (UINT)dev_to_log_x(dc, b); abc->abcC = dev_to_log_x(dc, c);
+}
+static WINAPI BOOL tt_GetCharABCWidthsW(HDC h, UINT first, UINT last, ABC_ *out)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!out || last < first || !dc_font(h, &dc, &font, &f)) return FALSE;
+    for (UINT c = first; c <= last; c++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, c, &gi); abc_of(dc, *fi, gi, &out[c - first]); }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!out || !dc_font(h, &dc, &font, &f)) return FALSE;
+    for (UINT i = 0; i < n; i++) abc_of(dc, f->main, gis ? gis[i] : first + i, &out[i]);
+    return TRUE;
+}
+typedef struct { float A, B, C; } ABCFLOAT_;
+static WINAPI BOOL tt_GetCharABCWidthsFloatW(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
+{
+    std::vector<ABC_> a(last >= first ? last - first + 1 : 0);
+    if (a.empty() || !out || !tt_GetCharABCWidthsW(h, first, last, a.data())) return FALSE;
+    for (size_t i = 0; i < a.size(); i++) out[i] = { (float)a[i].abcA, (float)a[i].abcB, (float)a[i].abcC };
+    return TRUE;
+}
+static WINAPI DWORD tt_GetGlyphIndicesW(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!s || !out || !dc_font(h, &dc, &font, &f)) return 0xFFFFFFFF;
+    for (int i = 0; i < n; i++) {
+        FT_UInt gi = FT_Get_Char_Index(f->main.face, s[i]);
+        out[i] = gi ? (WORD)gi : (flags & 1 /* GGI_MARK_NONEXISTING_GLYPHS */) ? 0xFFFF : 0;
+    }
+    return (DWORD)n;
+}
+static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD flags)
+{
+    std::vector<WCHAR> w((size_t)std::max(n, 0));
+    for (int i = 0; i < n; i++) w[i] = (unsigned char)s[i];
+    return tt_GetGlyphIndicesW(h, w.data(), n, out, flags);
+}
+static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, DWORD n)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return 0xFFFFFFFF;
+    FT_ULong tag = table == 0x66637474 /* 'ttcf' */ ? 0 : __builtin_bswap32(table), len = 0;
+    if (FT_Load_Sfnt_Table(f->main.face, tag, 0, nullptr, &len)) return 0xFFFFFFFF;
+    if (offset > len) return 0xFFFFFFFF;
+    if (!out || !n) return (DWORD)(len - offset);
+    std::vector<uint8_t> all(len);
+    if (FT_Load_Sfnt_Table(f->main.face, tag, 0, all.data(), &len)) return 0xFFFFFFFF;
+    DWORD c = std::min<DWORD>(n, (DWORD)(len - offset));
+    memcpy(out, all.data() + offset, c);
+    return c;
+}
+static WINAPI DWORD tt_GetFontLanguageInfo(HDC h) { return gdi_get_dc(h) ? 0 : 0x80000000; }
+static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags) { (void)flags; if (sig) memset(sig, 0, 24); return gdi_get_dc(h) ? 0 /* ANSI_CHARSET */ : -1; }
+static WINAPI int tt_GetTextCharset(HDC h) { return tt_GetTextCharsetInfo(h, nullptr, 0); }
+static WINAPI DWORD tt_GetKerningPairsW(HDC h, DWORD n, void *pairs) { (void)n; (void)pairs; return gdi_get_dc(h) ? 0 : 0; }
+static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return 0;
+    /* GLYPHSET { cbThis, flAccel, cGlyphsSupported, cRanges, WCRANGE ranges[] { WCHAR wcLow; USHORT cGlyphs } } */
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    FT_UInt gi; FT_ULong c = FT_Get_First_Char(f->main.face, &gi);
+    uint32_t total = 0;
+    while (gi) {
+        if (c > 0xFFFF) break;
+        if (!ranges.empty() && ranges.back().first + ranges.back().second == c && ranges.back().second < 0xFFFF) ranges.back().second++;
+        else ranges.push_back({ (uint32_t)c, 1 });
+        total++;
+        c = FT_Get_Next_Char(f->main.face, c, &gi);
+    }
+    DWORD size = (DWORD)(16 + ranges.size() * 4);
+    if (!gs) return size;
+    uint8_t *o = (uint8_t *)gs;
+    DWORD v[4] = { size, 0, total, (DWORD)ranges.size() }; memcpy(o, v, 16);
+    for (size_t i = 0; i < ranges.size(); i++) { WORD r[2] = { (WORD)ranges[i].first, (WORD)ranges[i].second }; memcpy(o + 16 + i * 4, r, 4); }
+    return size;
+}
+static WINAPI BOOL tt_GetRasterizerCaps(void *st, UINT n) { if (st && n >= 6) { WORD v[3] = { 6, 3 /* TT_AVAILABLE | TT_ENABLED */, 0 }; memcpy(st, v, 6); } return TRUE; }
+
+/* OUTLINETEXTMETRICW */
+typedef struct { BYTE b[10]; } PANOSE_;
+typedef struct {
+    UINT otmSize; TEXTMETRICW_ otmTextMetrics; BYTE otmFiller; PANOSE_ otmPanoseNumber; UINT otmfsSelection, otmfsType;
+    int otmsCharSlopeRise, otmsCharSlopeRun, otmItalicAngle; UINT otmEMSquare; int otmAscent, otmDescent; UINT otmLineGap, otmsCapEmHeight, otmsXHeight;
+    RECT otmrcFontBox; int otmMacAscent, otmMacDescent; UINT otmMacLineGap, otmusMinimumPPEM;
+    POINT otmptSubscriptSize, otmptSubscriptOffset, otmptSuperscriptSize, otmptSuperscriptOffset; UINT otmsStrikeoutSize; int otmsStrikeoutPosition;
+    int otmsUnderscoreSize, otmsUnderscorePosition; char *otmpFamilyName, *otmpFaceName, *otmpStyleName, *otmpFullName;
+} OTM_;
+static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return 0;
+    gdi_face_impl &m = f->main;
+    tt::U16 fam(m.family.c_str()), sty(m.style.c_str());
+    std::u16string family = (const char16_t *)fam.c_str(), style = (const char16_t *)sty.c_str(), full = family + u" " + style;
+    UINT need = (UINT)(sizeof(OTM_) + (family.size() + 1 + family.size() + 1 + style.size() + 1 + full.size() + 1) * 2);
+    if (!out) return need;
+    if (n < sizeof(OTM_)) return 0;
+    OTM_ o = {};
+    o.otmSize = need;
+    fill_metrics(dc, font, f, &o.otmTextMetrics);
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
+    TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST);
+    TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(m.face, FT_SFNT_HHEA);
+    double s = (double)m.em / m.face->units_per_EM;
+    auto L = [&](double v) { return dev_to_log_y(dc, v * s); };
+    if (os2) {
+        memcpy(o.otmPanoseNumber.b, os2->panose, 10);
+        o.otmfsSelection = os2->fsSelection; o.otmfsType = os2->fsType;
+        o.otmAscent = L(os2->sTypoAscender); o.otmDescent = L(os2->sTypoDescender); o.otmLineGap = (UINT)L(os2->sTypoLineGap);
+        o.otmsCapEmHeight = (UINT)L(os2->sCapHeight); o.otmsXHeight = (UINT)L(os2->sxHeight);
+        o.otmptSubscriptSize = { L(os2->ySubscriptXSize), L(os2->ySubscriptYSize) }; o.otmptSubscriptOffset = { L(os2->ySubscriptXOffset), L(os2->ySubscriptYOffset) };
+        o.otmptSuperscriptSize = { L(os2->ySuperscriptXSize), L(os2->ySuperscriptYSize) }; o.otmptSuperscriptOffset = { L(os2->ySuperscriptXOffset), L(os2->ySuperscriptYOffset) };
+        o.otmsStrikeoutSize = (UINT)L(os2->yStrikeoutSize); o.otmsStrikeoutPosition = L(os2->yStrikeoutPosition);
+    } else { o.otmAscent = o.otmTextMetrics.tmAscent; o.otmDescent = -o.otmTextMetrics.tmDescent; }
+    o.otmsCharSlopeRise = 1; o.otmsCharSlopeRun = 0;
+    if (post) { o.otmItalicAngle = (int)(post->italicAngle >> 16) * 10; o.otmsUnderscoreSize = L(post->underlineThickness); o.otmsUnderscorePosition = L(post->underlinePosition); }
+    o.otmEMSquare = m.face->units_per_EM;
+    o.otmrcFontBox = { L(m.face->bbox.xMin), L(m.face->bbox.yMax), L(m.face->bbox.xMax), L(m.face->bbox.yMin) };
+    if (hh) { o.otmMacAscent = L(hh->Ascender); o.otmMacDescent = L(hh->Descender); o.otmMacLineGap = (UINT)L(hh->Line_Gap); }
+    o.otmusMinimumPPEM = 9;
+    /* the strings follow the structure; the pointers are offsets from its start */
+    size_t off = sizeof(OTM_);
+    std::vector<uint8_t> tail;
+    auto put = [&](const std::u16string &str) { size_t at = off + tail.size(); const uint8_t *p = (const uint8_t *)str.c_str(); tail.insert(tail.end(), p, p + (str.size() + 1) * 2); return (char *)(uintptr_t)at; };
+    o.otmpFamilyName = put(family); o.otmpFaceName = put(family); o.otmpStyleName = put(style); o.otmpFullName = put(full);
+    memcpy(out, &o, std::min<size_t>(n, sizeof o));
+    if (n > sizeof o) memcpy((uint8_t *)out + sizeof o, tail.data(), std::min<size_t>(n - sizeof o, tail.size()));
+    return need;
+}
+
+/* GetGlyphOutline: metrics, bitmaps (1 bpp and 2/4/8-bit gray) and outlines (TTPOLYGONHEADER) */
+typedef struct { UINT gmBlackBoxX, gmBlackBoxY; POINT gmptGlyphOrigin; short gmCellIncX, gmCellIncY; } GLYPHMETRICS_;
+typedef struct { WORD fract; short value; } FIXED_;
+typedef struct { FIXED_ eM11, eM12, eM21, eM22; } MAT2_;
+namespace {
+struct outline_writer { std::vector<uint8_t> out; size_t header = 0, curve = 0; int cur_type = 0; bool cubic; };
+int32_t fix(FT_Pos v) { return (int32_t)(v * 1024); }   /* 26.6 -> 16.16 */
+void put32(std::vector<uint8_t> &o, int32_t v) { uint8_t b[4]; memcpy(b, &v, 4); o.insert(o.end(), b, b + 4); }
+void close_curve(outline_writer &w) { w.cur_type = 0; }
+void add_point(outline_writer &w, int type, FT_Pos x, FT_Pos y)
+{
+    if (w.cur_type != type) {   /* a new TTPOLYCURVE { WORD wType, cpfx; POINTFX apfx[] } */
+        w.curve = w.out.size();
+        uint16_t hdr[2] = { (uint16_t)type, 0 };
+        w.out.insert(w.out.end(), (uint8_t *)hdr, (uint8_t *)hdr + 4);
+        w.cur_type = type;
+    }
+    put32(w.out, fix(x)); put32(w.out, fix(y));
+    uint16_t cnt; memcpy(&cnt, &w.out[w.curve + 2], 2); cnt++; memcpy(&w.out[w.curve + 2], &cnt, 2);
+    uint32_t cb; memcpy(&cb, &w.out[w.header], 4); cb = (uint32_t)(w.out.size() - w.header); memcpy(&w.out[w.header], &cb, 4);
+}
+int o_move(const FT_Vector *to, void *u)
+{
+    outline_writer &w = *(outline_writer *)u;
+    w.header = w.out.size();   /* TTPOLYGONHEADER { DWORD cb, dwType (TT_POLYGON_TYPE 24); POINTFX pfxStart } */
+    put32(w.out, 16); put32(w.out, 24); put32(w.out, fix(to->x)); put32(w.out, fix(to->y));
+    w.cur_type = 0;
+    return 0;
+}
+int o_line(const FT_Vector *to, void *u) { add_point(*(outline_writer *)u, 1, to->x, to->y); return 0; }   /* TT_PRIM_LINE */
+int o_conic(const FT_Vector *c, const FT_Vector *to, void *u)
+{
+    outline_writer &w = *(outline_writer *)u;
+    if (w.cubic) {   /* GGO_BEZIER: quadratics as cubics */
+        add_point(w, 3, c->x, c->y); add_point(w, 3, c->x, c->y); add_point(w, 3, to->x, to->y);
+        return 0;
+    }
+    close_curve(w);
+    add_point(w, 2, c->x, c->y); add_point(w, 2, to->x, to->y);   /* TT_PRIM_QSPLINE */
+    close_curve(w);
+    return 0;
+}
+int o_cubic(const FT_Vector *a, const FT_Vector *b, const FT_Vector *to, void *u)
+{
+    outline_writer &w = *(outline_writer *)u;
+    add_point(w, 3, a->x, a->y); add_point(w, 3, b->x, b->y); add_point(w, 3, to->x, to->y);   /* TT_PRIM_CSPLINE */
+    return 0;
+}
+}
+static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *mat)
+{
+    (void)mat;
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!gm || !dc_font(h, &dc, &font, &f)) return 0xFFFFFFFF;
+    FT_UInt gi; gdi_face_impl *fi;
+    if (fmt & 0x80 /* GGO_GLYPH_INDEX */) { gi = ch; fi = &f->main; } else fi = char_face(f, ch, &gi);
+    UINT kind = fmt & 0x7;
+    int load = (fmt & 0x100 /* GGO_UNHINTED */) ? FT_LOAD_NO_HINTING : FT_LOAD_DEFAULT;
+    if (FT_Load_Glyph(fi->face, gi, load)) return 0xFFFFFFFF;
+    FT_GlyphSlot s = fi->face->glyph;
+    FT_BBox bb; FT_Outline_Get_CBox(&s->outline, &bb);
+    long x0 = bb.xMin >> 6, y0 = bb.yMin >> 6, x1 = (bb.xMax + 63) >> 6, y1 = (bb.yMax + 63) >> 6;
+    gm->gmBlackBoxX = (UINT)std::max(1L, x1 - x0); gm->gmBlackBoxY = (UINT)std::max(1L, y1 - y0);
+    gm->gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
+    gm->gmCellIncX = (short)((s->advance.x + 32) >> 6); gm->gmCellIncY = 0;
+    if (kind == 0) return 1;   /* GGO_METRICS */
+    if (kind == 2 || kind == 3) {   /* GGO_NATIVE, GGO_BEZIER */
+        outline_writer w; w.cubic = kind == 3;
+        FT_Outline_Funcs fn = { o_move, o_line, o_conic, o_cubic, 0, 0 };
+        FT_Outline_Decompose(&s->outline, &fn, &w);
+        if (!buf || !n) return (DWORD)w.out.size();
+        if (n < w.out.size()) return 0xFFFFFFFF;
+        memcpy(buf, w.out.data(), w.out.size());
+        return (DWORD)w.out.size();
+    }
+    /* bitmaps: rows DWORD-aligned, top row first */
+    bool mono = kind == 1;
+    int levels = kind == 4 ? 4 : kind == 5 ? 16 : kind == 6 ? 64 : 1;   /* GGO_GRAY2/4/8 */
+    if (FT_Render_Glyph(s, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return 0xFFFFFFFF;
+    FT_Bitmap &b = s->bitmap;
+    int bw = std::max<int>(1, (int)b.width), bh = std::max<int>(1, (int)b.rows);
+    gm->gmBlackBoxX = (UINT)bw; gm->gmBlackBoxY = (UINT)bh; gm->gmptGlyphOrigin = { s->bitmap_left, s->bitmap_top };
+    int pitch = mono ? ((bw + 31) / 32) * 4 : ((bw + 3) / 4) * 4;
+    DWORD size = (DWORD)(pitch * bh);
+    if (!buf || !n) return size;
+    if (n < size) return 0xFFFFFFFF;
+    memset(buf, 0, size);
+    for (int y = 0; y < (int)b.rows; y++)
+        for (int x = 0; x < (int)b.width; x++) {
+            const uint8_t *row = b.buffer + (long)y * b.pitch;
+            uint8_t *o = (uint8_t *)buf + (long)y * pitch;
+            if (mono) { if ((row[x / 8] >> (7 - x % 8)) & 1) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
+            else o[x] = (uint8_t)((row[x] * levels + 127) / 255);
+        }
+    return size;
+}
+/* opengl.cpp: wglUseFontBitmaps */
+DWORD tt_gdi_glyph_outline(HDC h, UINT ch, UINT fmt, void *gm, DWORD n, void *buf, const void *mat)
+{ return tt_GetGlyphOutlineW(h, ch, fmt, (GLYPHMETRICS_ *)gm, n, buf, (const MAT2_ *)mat); }
+static WINAPI DWORD tt_GetGlyphOutlineA(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *mat) { return tt_GetGlyphOutlineW(h, ch, fmt, gm, n, buf, mat); }
+
+/* ------------------------------------------------------------------ drawing text */
+
+namespace {
+void blend_glyph(gdi_view &v, pixman_region32_t &clip, const glyph &gl, int x, int y, uint32_t color, RECT &touched)
+{
+    if (!gl.w || !gl.h) return;
+    int gx = x + gl.left, gy = y - gl.top;
+    int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
+    uint32_t cr = (color >> 16) & 0xFF, cg = (color >> 8) & 0xFF, cb = color & 0xFF;
+    for (int i = 0; i < n; i++) {
+        int x0 = std::max(gx, b[i].x1), y0 = std::max(gy, b[i].y1), x1 = std::min(gx + gl.w, b[i].x2), y1 = std::min(gy + gl.h, b[i].y2);
+        for (int yy = y0; yy < y1; yy++) {
+            const uint8_t *m = gl.bits.data() + (size_t)(yy - gy) * gl.pitch - gx;
+            uint32_t *row = v.px + (long)yy * v.pitch;
+            for (int xx = x0; xx < x1; xx++) {
+                uint32_t a = m[xx];
+                if (!a) continue;
+                if (a == 255) { row[xx] = color; continue; }
+                uint32_t d = row[xx];
+                uint32_t r = ((d >> 16) & 0xFF) + (((int)cr - (int)((d >> 16) & 0xFF)) * (int)a) / 255;
+                uint32_t gg = ((d >> 8) & 0xFF) + (((int)cg - (int)((d >> 8) & 0xFF)) * (int)a) / 255;
+                uint32_t bb = (d & 0xFF) + (((int)cb - (int)(d & 0xFF)) * (int)a) / 255;
+                row[xx] = (r << 16) | (gg << 8) | bb;
+            }
+        }
+    }
+    touched.left = std::min<LONG>(touched.left, gx); touched.top = std::min<LONG>(touched.top, gy);
+    touched.right = std::max<LONG>(touched.right, gx + gl.w); touched.bottom = std::max<LONG>(touched.bottom, gy + gl.h);
+}
+}
+static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return FALSE;
+    if (n < 0) return FALSE;
+    bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
+    UINT align = dc->s.textalign;
+    if (align & 1 /* TA_UPDATECP */) { x = (int)lround(dc->s.cur_x); y = (int)lround(dc->s.cur_y); }
+    /* advances in device pixels: the caller's dx (logical) or the font's */
+    std::vector<int> adv;
+    if (dx) {
+        adv.resize((size_t)n);
+        double sx = gdi_scale_x(dc);
+        for (int i = 0; i < n; i++) adv[i] = (int)lround(dx[pdy ? i * 2 : i] * sx);
+    } else advances(dc, f, s, n, gi, adv);
+    int width = 0;
+    for (int a : adv) width += a;
+    double ox, oy; gdi_lp_to_dp(dc, x, y, &ox, &oy);
+    int px = (int)lround(ox), py = (int)lround(oy);
+    gdi_face_impl &m = f->main;
+    /* horizontal and vertical alignment of the reference point */
+    if ((align & 6) == 6) px -= width / 2; else if (align & 2) px -= width;
+    int baseline = (align & 24) == 24 ? py : (align & 8) ? py - m.descent : py + m.ascent;
+    if (align & 1) { double lx, ly; gdi_dp_to_lp(dc, (align & 6) == 2 ? px : px + width, py, &lx, &ly); dc->s.cur_x = lx; }
+    gdi_view v;
+    if (!gdi_begin(dc, &v)) return TRUE;
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    int sx0 = dc->origin.x, sy0 = dc->origin.y;
+    RECT touched = { 1 << 30, 1 << 30, -(1 << 30), -(1 << 30) };
+    RECT drc = {};
+    if (rc) drc = gdi_rect_to_dev(dc, rc);
+    if (rc && (opts & 4 /* ETO_CLIPPED */)) {
+        pixman_region32_t r; pixman_region32_init_rect(&r, drc.left + sx0, drc.top + sy0, (unsigned)std::max<LONG>(0, drc.right - drc.left), (unsigned)std::max<LONG>(0, drc.bottom - drc.top));
+        pixman_region32_intersect(&clip, &clip, &r); pixman_region32_fini(&r);
+    }
+    gdi_paint bg; bg.color = gdi_pixel(dc->s.bk); bg.rop2 = 13;
+    if (rc && (opts & 2 /* ETO_OPAQUE */)) {
+        pixman_region32_t full; gdi_clip_region(dc, &full);
+        gdi_paint_box(&v, &full, &bg, drc.left + sx0, drc.top + sy0, drc.right + sx0, drc.bottom + sy0);
+        pixman_region32_fini(&full);
+        touched = { drc.left + sx0, drc.top + sy0, drc.right + sx0, drc.bottom + sy0 };
+    }
+    if (dc->s.bkmode == 2 /* OPAQUE */ && n) {
+        gdi_paint_box(&v, &clip, &bg, px + sx0, baseline - m.ascent + sy0, px + width + sx0, baseline + m.descent + sy0);
+        touched.left = std::min<LONG>(touched.left, px + sx0); touched.top = std::min<LONG>(touched.top, baseline - m.ascent + sy0);
+        touched.right = std::max<LONG>(touched.right, px + width + sx0); touched.bottom = std::max<LONG>(touched.bottom, baseline + m.descent + sy0);
+    }
+    uint32_t color = gdi_pixel(dc->s.text);
+    int pen_x = px;
+    for (int i = 0; i < n; ) {
+        int at = i;
+        FT_UInt g2; gdi_face_impl *fi;
+        if (gi) { g2 = s[i++]; fi = &m; }
+        else { uint32_t c = next_char(s, n, &i); fi = char_face(f, c, &g2); }
+        const glyph &gl = render(*fi, g2);
+        blend_glyph(v, clip, gl, pen_x + sx0, baseline + sy0, color, touched);
+        for (int k = at; k < i; k++) pen_x += adv[k];
+    }
+    if (font->lf.lfUnderline || font->lf.lfStrikeOut) {
+        TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST);
+        double sc = (double)m.em / m.face->units_per_EM;
+        int thick = std::max(1, post ? (int)lround(post->underlineThickness * sc) : m.em / 14);
+        gdi_paint line; line.color = color; line.rop2 = 13;
+        if (font->lf.lfUnderline) { int uy = baseline + std::max(1, post ? (int)lround(-post->underlinePosition * sc) : 1); gdi_paint_box(&v, &clip, &line, px + sx0, uy + sy0, px + width + sx0, uy + thick + sy0); }
+        if (font->lf.lfStrikeOut) { int sy = baseline - m.ascent / 3; gdi_paint_box(&v, &clip, &line, px + sx0, sy + sy0, px + width + sx0, sy + thick + sy0); }
+        touched.left = std::min<LONG>(touched.left, px + sx0); touched.right = std::max<LONG>(touched.right, px + width + sx0);
+        touched.top = std::min<LONG>(touched.top, baseline - m.ascent + sy0); touched.bottom = std::max<LONG>(touched.bottom, baseline + m.descent + sy0 + thick);
+    }
+    pixman_region32_fini(&clip);
+    gdi_end(dc, touched.right > touched.left ? &touched : nullptr);
+    return TRUE;
+}
+static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx) { return text_out(h, x, y, opts, rc, s ? s : (LPCWSTR)u"", s ? (int)n : 0, dx); }
+static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc, LPCSTR s, UINT n, const INT *dx)
+{
+    std::string a(s ? s : "", s ? n : 0);
+    tt::U16 w(a.c_str());
+    int len = (int)tt_wcslen(w.c_str());
+    std::vector<int> wdx;
+    if (dx && len != (int)n) {   /* multibyte input: one advance per character */
+        int bi = 0;
+        for (int i = 0; i < len; i++) { int sum = 0; int bytes = 1; unsigned char c = (unsigned char)a[bi]; if (c >= 0xF0) bytes = 4; else if (c >= 0xE0) bytes = 3; else if (c >= 0xC0) bytes = 2; for (int k = 0; k < bytes && bi < (int)n; k++) sum += dx[bi++]; wdx.push_back(sum); }
+        dx = wdx.data();
+    }
+    return text_out(h, x, y, opts, rc, w.c_str(), len, dx);
+}
+static WINAPI BOOL tt_TextOutW(HDC h, int x, int y, LPCWSTR s, int n) { return text_out(h, x, y, 0, nullptr, s ? s : (LPCWSTR)u"", s ? n : 0, nullptr); }
+static WINAPI BOOL tt_TextOutA(HDC h, int x, int y, LPCSTR s, int n) { return tt_ExtTextOutA(h, x, y, 0, nullptr, s, s ? (UINT)n : 0, nullptr); }
+typedef struct { int x, y; UINT n; LPCWSTR lpstr; UINT uiFlags; RECT rcl; int *pdx; } POLYTEXTW_;
+static WINAPI BOOL tt_PolyTextOutW(HDC h, const POLYTEXTW_ *t, int n)
+{
+    for (int i = 0; i < n; i++) if (!tt_ExtTextOutW(h, t[i].x, t[i].y, t[i].uiFlags, &t[i].rcl, t[i].lpstr, t[i].n, t[i].pdx)) return FALSE;
+    return TRUE;
+}
+typedef struct { DWORD lStructSize; LPWSTR lpOutString; UINT *lpOrder; int *lpDx; int *lpCaretPos; LPSTR lpClass; LPWSTR lpGlyphs; UINT nGlyphs; int nMaxFit; } GCP_RESULTSW_;
+static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, GCP_RESULTSW_ *r, DWORD flags)
+{
+    (void)flags;
+    SIZE sz; std::vector<int> part((size_t)std::max(n, 0)); int fit = n;
+    if (!extent(h, s, n, false, max, max ? &fit : nullptr, part.data(), &sz)) return 0;
+    if (r) {
+        int cnt = std::min<int>(n, (int)r->nGlyphs ? (int)r->nGlyphs : n);
+        for (int i = 0; i < cnt; i++) {
+            if (r->lpDx) r->lpDx[i] = part[i] - (i ? part[i - 1] : 0);
+            if (r->lpCaretPos) r->lpCaretPos[i] = i ? part[i - 1] : 0;
+            if (r->lpOrder) r->lpOrder[i] = (UINT)i;
+            if (r->lpOutString) r->lpOutString[i] = s[i];
+        }
+        if (r->lpGlyphs) tt_GetGlyphIndicesW(h, s, cnt, (WORD *)r->lpGlyphs, 0);
+        r->nGlyphs = (UINT)cnt; r->nMaxFit = fit;
+    }
+    return (DWORD)(sz.cx | (sz.cy << 16));
+}
+
+/* ------------------------------------------------------------------ font enumeration and resources */
+
+typedef struct { LOGFONTW_ elfLogFont; WCHAR elfFullName[64], elfStyle[32], elfScript[32]; } ENUMLOGFONTEXW_;
+typedef struct { TEXTMETRICW_ tm; DWORD ntmFlags; UINT ntmSizeEM, ntmCellHeight, ntmAvgWidth; DWORD fsUsb[4], fsCsb[2]; } NEWTEXTMETRICEXW_;
+typedef int (WINAPI *font_enum_w)(const ENUMLOGFONTEXW_ *, const NEWTEXTMETRICEXW_ *, DWORD, LPARAM);
+static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bool ex)
+{
+    pthread_once(&ft_once, ft_init);
+    (void)h;
+    FcPattern *pat = FcPatternCreate();
+    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_WEIGHT, FC_SLANT, FC_SPACING, (char *)nullptr);
+    FcFontSet *set = FcFontList(nullptr, pat, os);
+    FcObjectSetDestroy(os); FcPatternDestroy(pat);
+    std::string filter;
+    if (want && want->lfFaceName[0]) { tt::U8 f(want->lfFaceName); filter = lower(f.c_str()); }
+    std::vector<std::string> seen;
+    std::vector<std::pair<std::string, int>> families;   /* name, spacing */
+    for (int i = 0; set && i < set->nfont; i++) {
+        FcChar8 *fam = nullptr; int spacing = 0;
+        if (FcPatternGetString(set->fonts[i], FC_FAMILY, 0, &fam) != FcResultMatch) continue;
+        FcPatternGetInteger(set->fonts[i], FC_SPACING, 0, &spacing);
+        std::string n = (const char *)fam;
+        if (std::find(seen.begin(), seen.end(), n) != seen.end()) continue;
+        seen.push_back(n);
+        families.push_back({ n, spacing });
+    }
+    for (private_font &p : private_fonts) if (std::find(seen.begin(), seen.end(), p.family) == seen.end()) { seen.push_back(p.family); families.push_back({ p.family, 0 }); }
+    if (set) FcFontSetDestroy(set);
+    int r = 1;
+    for (auto &fam : families) {
+        if (!filter.empty() && lower(fam.first) != filter) continue;
+        ENUMLOGFONTEXW_ e = {}; NEWTEXTMETRICEXW_ tm = {};
+        e.elfLogFont.lfHeight = 16; e.elfLogFont.lfWeight = 400; e.elfLogFont.lfCharSet = want && want->lfCharSet != 1 ? want->lfCharSet : 0;
+        e.elfLogFont.lfOutPrecision = 3; e.elfLogFont.lfClipPrecision = 2; e.elfLogFont.lfQuality = 1;
+        bool mono = fam.second == FC_MONO;
+        e.elfLogFont.lfPitchAndFamily = mono ? 0x31 : 0x22;
+        tt::U16 w(fam.first.c_str());
+        for (int k = 0; k < 31 && w.c_str()[k]; k++) e.elfLogFont.lfFaceName[k] = w.c_str()[k];
+        for (int k = 0; k < 63 && w.c_str()[k]; k++) e.elfFullName[k] = w.c_str()[k];
+        memcpy(e.elfStyle, u"Regular", 16); memcpy(e.elfScript, u"Western", 16);
+        tm.tm.tmHeight = 16; tm.tm.tmAscent = 13; tm.tm.tmDescent = 3; tm.tm.tmAveCharWidth = 7; tm.tm.tmMaxCharWidth = 16; tm.tm.tmWeight = 400;
+        tm.tm.tmDigitizedAspectX = tm.tm.tmDigitizedAspectY = 96; tm.tm.tmFirstChar = 0x20; tm.tm.tmLastChar = 0xFFFC; tm.tm.tmDefaultChar = 0x1F; tm.tm.tmBreakChar = 0x20;
+        tm.tm.tmPitchAndFamily = (BYTE)((mono ? 0x30 : 0x21) | 6); tm.tm.tmCharSet = e.elfLogFont.lfCharSet;
+        tm.ntmFlags = 0x40 /* NTM_REGULAR */; tm.ntmSizeEM = 2048; tm.ntmCellHeight = 2400; tm.ntmAvgWidth = 900; tm.fsCsb[0] = 1;
+        (void)ex;
+        r = fn(&e, &tm, 4 /* TRUETYPE_FONTTYPE */, l);
+        if (!r) break;
+    }
+    return r;
+}
+static WINAPI int tt_EnumFontFamiliesExW(HDC h, const LOGFONTW_ *lf, font_enum_w fn, LPARAM l, DWORD flags) { (void)flags; return fn ? enum_fonts(h, lf, fn, l, true) : 0; }
+namespace { struct a_ctx { void *fn; LPARAM l; }; }
+static WINAPI int a_thunk(const ENUMLOGFONTEXW_ *e, const NEWTEXTMETRICEXW_ *tm, DWORD type, LPARAM l)
+{
+    a_ctx *c = (a_ctx *)l;
+    struct { LOGFONTA_ lf; char full[64], style[32], script[32]; } ea = {};
+    memcpy(&ea.lf, &e->elfLogFont, 28);
+    tt_utf16_to_utf8(e->elfLogFont.lfFaceName, -1, ea.lf.face, 32);
+    tt_utf16_to_utf8(e->elfFullName, -1, ea.full, 64); tt_utf16_to_utf8(e->elfStyle, -1, ea.style, 32); tt_utf16_to_utf8(e->elfScript, -1, ea.script, 32);
+    uint8_t tma[56 + 40] = {};
+    memcpy(tma, &tm->tm, 44); tma[44] = 0x20; tma[45] = 0xFF; tma[46] = 0x1F; tma[47] = 0x20; memcpy(tma + 48, &tm->tm.tmItalic, 5);
+    memcpy(tma + 56, &tm->ntmFlags, 40);
+    return ((int (WINAPI *)(const void *, const void *, DWORD, LPARAM))c->fn)(&ea, tma, type, c->l);
+}
+static WINAPI int tt_EnumFontFamiliesExA(HDC h, const LOGFONTA_ *lf, void *fn, LPARAM l, DWORD flags)
+{
+    (void)flags;
+    if (!fn) return 0;
+    LOGFONTW_ w = {}; if (lf) w = lf_from_a(lf);
+    a_ctx c = { fn, l };
+    return enum_fonts(h, lf ? &w : nullptr, a_thunk, (LPARAM)&c, true);
+}
+static WINAPI int tt_EnumFontFamiliesW(HDC h, LPCWSTR family, font_enum_w fn, LPARAM l)
+{
+    LOGFONTW_ lf = {}; lf.lfCharSet = 1;
+    if (family) for (int i = 0; i < 31 && family[i]; i++) lf.lfFaceName[i] = family[i];
+    return fn ? enum_fonts(h, &lf, fn, l, false) : 0;
+}
+static WINAPI int tt_EnumFontsW(HDC h, LPCWSTR face, font_enum_w fn, LPARAM l) { return tt_EnumFontFamiliesW(h, face, fn, l); }
+static WINAPI int tt_EnumFontFamiliesA(HDC h, LPCSTR family, void *fn, LPARAM l)
+{
+    LOGFONTA_ lf = {}; lf.b[3] = 1;
+    if (family) snprintf(lf.face, sizeof lf.face, "%s", family);
+    return tt_EnumFontFamiliesExA(h, &lf, fn, l, 0);
+}
+static int add_font_file(const char *unix_path)
+{
+    pthread_once(&ft_once, ft_init);
+    FT_Face f;
+    int added = 0;
+    for (int i = 0; ; i++) {
+        if (FT_New_Face(ft, unix_path, i, &f)) break;
+        int count = (int)f->num_faces;
+        if (f->family_name) { private_fonts.push_back({ f->family_name, {}, unix_path, i }); added++; }
+        FT_Done_Face(f);
+        if (i + 1 >= count) break;
+    }
+    FcConfigAppFontAddFile(nullptr, (const FcChar8 *)unix_path);
+    return added;
+}
+static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
+{
+    (void)flags; (void)res;
+    if (!name) return 0;
+    gdi_guard g;
+    tt::U8 n(name);
+    char *u = tt_win_to_unix(n.c_str());
+    if (!u) return 0;
+    int r = add_font_file(u);
+    free(u);
+    return r;
+}
+static WINAPI int tt_AddFontResourceW(LPCWSTR name) { return tt_AddFontResourceExW(name, 0, nullptr); }
+static WINAPI int tt_AddFontResourceA(LPCSTR name) { tt::U16 w(name); return tt_AddFontResourceExW(w.c_str(), 0, nullptr); }
+static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res) { tt::U16 w(name); return tt_AddFontResourceExW(w.c_str(), flags, res); }
+static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res) { (void)name; (void)flags; (void)res; return TRUE; }
+static WINAPI BOOL tt_RemoveFontResourceW(LPCWSTR name) { (void)name; return TRUE; }
+static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, DWORD *count)
+{
+    (void)res;
+    if (!data || !size) return nullptr;
+    pthread_once(&ft_once, ft_init);
+    gdi_guard g;
+    std::vector<uint8_t> copy((uint8_t *)data, (uint8_t *)data + size);
+    FT_Face f;
+    int added = 0;
+    for (int i = 0; ; i++) {
+        if (FT_New_Memory_Face(ft, copy.data(), (FT_Long)copy.size(), i, &f)) break;
+        int n = (int)f->num_faces;
+        if (f->family_name) { private_fonts.push_back({ f->family_name, copy, "", i }); added++; }
+        FT_Done_Face(f);
+        if (i + 1 >= n) break;
+    }
+    if (count) *count = (DWORD)added;
+    return added ? (HANDLE)(uintptr_t)(0xF0F00000 + private_fonts.size()) : nullptr;
+}
+static WINAPI BOOL tt_RemoveFontMemResourceEx(HANDLE h) { return h != nullptr; }
+
+/* ------------------------------------------------------------------ user32: DrawText and tabbed text */
+
+#define DT_CENTER 0x1
+#define DT_RIGHT 0x2
+#define DT_VCENTER 0x4
+#define DT_BOTTOM 0x8
+#define DT_WORDBREAK 0x10
+#define DT_SINGLELINE 0x20
+#define DT_EXPANDTABS 0x40
+#define DT_TABSTOP 0x80
+#define DT_NOCLIP 0x100
+#define DT_CALCRECT 0x400
+#define DT_NOPREFIX 0x800
+#define DT_PATH_ELLIPSIS 0x4000
+#define DT_END_ELLIPSIS 0x8000
+#define DT_MODIFYSTRING 0x10000
+#define DT_WORD_ELLIPSIS 0x40000
+#define DT_HIDEPREFIX 0x100000
+#define DT_PREFIXONLY 0x200000
+namespace {
+int text_width(HDC h, const std::u16string &s) { SIZE sz = {}; extent(h, (const WCHAR *)s.c_str(), (int)s.size(), false, -1, nullptr, nullptr, &sz); return sz.cx; }
+/* strip '&' prefixes; *underline gets the position of the underlined character */
+std::u16string strip_prefix(const std::u16string &s, int *underline)
+{
+    std::u16string o; *underline = -1;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == u'&' && i + 1 < s.size()) { if (s[i + 1] == u'&') { o += u'&'; i++; continue; } *underline = (int)o.size(); continue; }
+        o += s[i];
+    }
+    return o;
+}
+std::u16string expand_tabs(const std::u16string &s, int tabchars)
+{
+    std::u16string o;
+    for (char16_t c : s) { if (c == u'\t') { size_t n = tabchars - o.size() % tabchars; o.append(n, u' '); } else o += c; }
+    return o;
+}
+}
+static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, void *params)
+{
+    (void)params;
+    if (!str || !rc) return 0;
+    std::u16string text = n < 0 ? std::u16string((const char16_t *)str) : std::u16string((const char16_t *)str, (size_t)n);
+    TEXTMETRICW_ tm;
+    if (!tt_GetTextMetricsW(h, &tm)) return 0;
+    int lh = tm.tmHeight + ((fmt & 0x2000 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
+    int tabchars = (fmt & DT_TABSTOP) ? (int)((fmt >> 8) & 0xFF) : 8;
+    if (tabchars <= 0) tabchars = 8;
+    int maxw = rc->right - rc->left;
+    /* break into lines */
+    std::vector<std::u16string> lines;
+    if (fmt & DT_SINGLELINE) { std::u16string l; for (char16_t c : text) if (c != u'\r' && c != u'\n') l += c; lines.push_back(l); }
+    else {
+        std::u16string cur;
+        for (size_t i = 0; i <= text.size(); i++) {
+            if (i == text.size() || text[i] == u'\n' || text[i] == u'\r') {
+                lines.push_back(cur); cur.clear();
+                if (i < text.size() && text[i] == u'\r' && i + 1 < text.size() && text[i + 1] == u'\n') i++;
+                continue;
+            }
+            cur += text[i];
+        }
+        if (fmt & DT_WORDBREAK) {   /* wrap at spaces (or inside a word too long for the line) */
+            std::vector<std::u16string> wrapped;
+            for (std::u16string &l : lines) {
+                std::u16string rest = l;
+                while (!rest.empty()) {
+                    int u; std::u16string vis = (fmt & DT_NOPREFIX) ? rest : strip_prefix(rest, &u);
+                    if (fmt & DT_EXPANDTABS) vis = expand_tabs(vis, tabchars);
+                    if (text_width(h, vis) <= maxw) { wrapped.push_back(rest); break; }
+                    size_t cut = rest.size();
+                    for (size_t k = rest.size(); k > 0; k--) {
+                        if (rest[k - 1] != u' ') continue;
+                        std::u16string head = rest.substr(0, k - 1);
+                        std::u16string hv = (fmt & DT_NOPREFIX) ? head : strip_prefix(head, &u);
+                        if (text_width(h, hv) <= maxw) { cut = k; break; }
+                    }
+                    if (cut == rest.size()) {   /* no space fits: cut the word */
+                        cut = 1;
+                        while (cut < rest.size() && text_width(h, rest.substr(0, cut + 1)) <= maxw) cut++;
+                        wrapped.push_back(rest.substr(0, cut)); rest = rest.substr(cut);
+                    } else { wrapped.push_back(rest.substr(0, cut - 1)); rest = rest.substr(cut); }
+                }
+                if (l.empty()) wrapped.push_back(l);
+            }
+            lines.swap(wrapped);
+        }
+    }
+    int total_h = (int)lines.size() * lh, widest = 0;
+    std::vector<std::u16string> shown(lines.size()); std::vector<int> ul(lines.size(), -1);
+    for (size_t i = 0; i < lines.size(); i++) {
+        std::u16string s = (fmt & DT_NOPREFIX) ? lines[i] : strip_prefix(lines[i], &ul[i]);
+        if (fmt & DT_EXPANDTABS) s = expand_tabs(s, tabchars);
+        if ((fmt & (DT_END_ELLIPSIS | DT_WORD_ELLIPSIS | DT_PATH_ELLIPSIS)) && text_width(h, s) > maxw) {
+            std::u16string e = u"...";
+            while (!s.empty() && text_width(h, s + e) > maxw) s.pop_back();
+            s += e;
+            if ((fmt & DT_MODIFYSTRING) && n < 0 && lines.size() == 1) { size_t k = 0; for (; k < s.size() && k + 1 < text.size() + 4; k++) str[k] = s[k]; str[k] = 0; }
+        }
+        shown[i] = s;
+        widest = std::max(widest, text_width(h, s));
+    }
+    if (fmt & DT_CALCRECT) {
+        rc->right = rc->left + ((fmt & DT_WORDBREAK) && !(fmt & DT_SINGLELINE) ? std::min(widest, std::max(widest, maxw)) : widest);
+        if ((fmt & DT_WORDBREAK) && widest <= maxw) rc->right = rc->left + widest;
+        rc->bottom = rc->top + total_h;
+        return total_h;
+    }
+    int y = rc->top;
+    if (fmt & DT_SINGLELINE) {
+        if (fmt & DT_VCENTER) y = rc->top + ((rc->bottom - rc->top) - lh) / 2;
+        else if (fmt & DT_BOTTOM) y = rc->bottom - lh;
+    }
+    UINT opts = (fmt & DT_NOCLIP) ? 0 : 4 /* ETO_CLIPPED */;
+    for (size_t i = 0; i < shown.size(); i++, y += lh) {
+        int w = text_width(h, shown[i]);
+        int x = (fmt & DT_CENTER) ? rc->left + (maxw - w) / 2 : (fmt & DT_RIGHT) ? rc->right - w : rc->left;
+        if (!(fmt & DT_PREFIXONLY)) tt_ExtTextOutW(h, x, y, opts, rc, (LPCWSTR)shown[i].c_str(), (UINT)shown[i].size(), nullptr);
+        if (ul[i] >= 0 && !(fmt & DT_HIDEPREFIX) && ul[i] < (int)shown[i].size()) {   /* underline the prefixed character */
+            int x0 = x + text_width(h, shown[i].substr(0, (size_t)ul[i])), x1 = x + text_width(h, shown[i].substr(0, (size_t)ul[i] + 1));
+            gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+            if (dc) {
+                HGDIOBJ br = ((HGDIOBJ (WINAPI *)(COLORREF))tt_builtin_lookup("gdi32", "CreateSolidBrush"))(dc->s.text);
+                RECT u = { x0, y + tm.tmAscent + 1, x1, y + tm.tmAscent + 2 };
+                ((int (WINAPI *)(HDC, const RECT *, HGDIOBJ))tt_builtin_lookup("user32", "FillRect"))(h, &u, br);
+                ((BOOL (WINAPI *)(HGDIOBJ))tt_builtin_lookup("gdi32", "DeleteObject"))(br);
+            }
+        }
+    }
+    return total_h;
+}
+static WINAPI int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt) { return tt_DrawTextExW(h, (LPWSTR)s, n, rc, fmt & ~DT_MODIFYSTRING, nullptr); }
+static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt)
+{
+    if (!s) return 0;
+    std::string a = n < 0 ? std::string(s) : std::string(s, (size_t)n);
+    tt::U16 w(a.c_str());
+    return tt_DrawTextExW(h, (LPWSTR)w.c_str(), -1, rc, fmt & ~DT_MODIFYSTRING, nullptr);
+}
+static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, void *p) { (void)p; return tt_DrawTextA(h, s, n, rc, fmt); }
+/* tab stops: the given positions, then multiples of the last one (or of 8 average characters) */
+static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
+{
+    TEXTMETRICW_ tm; tt_GetTextMetricsW(h, &tm);
+    int defw = ntabs == 1 && tabs ? tabs[0] : 8 * tm.tmAveCharWidth;
+    if (defw <= 0) defw = 8 * std::max<LONG>(1, tm.tmAveCharWidth);
+    int pos = x, start = 0;
+    for (int i = 0; i <= n; i++) {
+        if (i < n && s[i] != '\t') continue;
+        std::u16string seg((const char16_t *)s + start, (size_t)(i - start));
+        if (draw && !seg.empty()) tt_ExtTextOutW(h, pos, y, 0, nullptr, (LPCWSTR)seg.c_str(), (UINT)seg.size(), nullptr);
+        pos += text_width(h, seg);
+        if (i < n) {
+            int next = -1;
+            for (int k = 0; ntabs > 1 && tabs && k < ntabs; k++) if (origin + tabs[k] > pos) { next = origin + tabs[k]; break; }
+            if (next < 0) next = origin + ((pos - origin) / defw + 1) * defw;
+            pos = next;
+        }
+        start = i + 1;
+    }
+    return pos - x;
+}
+static WINAPI LONG tt_TabbedTextOutW(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, const INT *tabs, int origin)
+{
+    if (!s) return 0;
+    TEXTMETRICW_ tm; tt_GetTextMetricsW(h, &tm);
+    int w = tab_extent(h, x, y, s, n, ntabs, tabs, origin, true);
+    return (LONG)((DWORD)w | ((DWORD)tm.tmHeight << 16));
+}
+static WINAPI DWORD tt_GetTabbedTextExtentW(HDC h, LPCWSTR s, int n, int ntabs, const INT *tabs)
+{
+    if (!s) return 0;
+    TEXTMETRICW_ tm; tt_GetTextMetricsW(h, &tm);
+    int w = tab_extent(h, 0, 0, s, n, ntabs, tabs, 0, false);
+    return (DWORD)w | ((DWORD)tm.tmHeight << 16);
+}
+
+TT_EXPORTS("gdi32", gdi_text,
+    TT_X(CreateFontIndirectW), TT_X(CreateFontIndirectA), TT_X(CreateFontIndirectExW), TT_X(CreateFontW), TT_X(CreateFontA),
+    TT_X(GetTextMetricsW), TT_X(GetTextMetricsA), TT_X(GetTextFaceW), TT_X(GetTextFaceA), TT_X(GetTextExtentPoint32W),
+    TT_X(GetTextExtentPoint32A), { "GetTextExtentPointW", (void *)tt_GetTextExtentPoint32W }, { "GetTextExtentPointA", (void *)tt_GetTextExtentPoint32A },
+    TT_X(GetTextExtentExPointW), TT_X(GetTextExtentExPointA), TT_X(GetTextExtentPointI), TT_X(GetTextExtentExPointI),
+    TT_X(GetCharWidth32W), { "GetCharWidthW", (void *)tt_GetCharWidth32W }, { "GetCharWidth32A", (void *)tt_GetCharWidth32W }, { "GetCharWidthA", (void *)tt_GetCharWidth32W },
+    TT_X(GetCharWidthI), TT_X(GetCharWidthFloatW), TT_X(GetCharABCWidthsW), { "GetCharABCWidthsA", (void *)tt_GetCharABCWidthsW }, TT_X(GetCharABCWidthsI),
+    TT_X(GetCharABCWidthsFloatW), TT_X(GetGlyphIndicesW), TT_X(GetGlyphIndicesA), TT_X(GetFontData), TT_X(GetFontLanguageInfo),
+    TT_X(GetTextCharsetInfo), TT_X(GetTextCharset), TT_X(GetKerningPairsW), { "GetKerningPairs", (void *)tt_GetKerningPairsW }, TT_X(GetFontUnicodeRanges),
+    TT_X(GetRasterizerCaps), TT_X(GetOutlineTextMetricsW), TT_X(GetGlyphOutlineW), TT_X(GetGlyphOutlineA),
+    TT_X(ExtTextOutW), TT_X(ExtTextOutA), TT_X(TextOutW), TT_X(TextOutA), TT_X(PolyTextOutW), TT_X(GetCharacterPlacementW),
+    TT_X(EnumFontFamiliesExW), TT_X(EnumFontFamiliesExA), TT_X(EnumFontFamiliesW), TT_X(EnumFontFamiliesA), TT_X(EnumFontsW),
+    TT_X(AddFontResourceExW), TT_X(AddFontResourceW), TT_X(AddFontResourceA), TT_X(AddFontResourceExA), TT_X(RemoveFontResourceExW),
+    TT_X(RemoveFontResourceW), TT_X(AddFontMemResourceEx), TT_X(RemoveFontMemResourceEx))
+TT_EXPORTS("user32", user32_text,
+    TT_X(DrawTextExW), TT_X(DrawTextW), TT_X(DrawTextA), TT_X(DrawTextExA), TT_X(TabbedTextOutW), TT_X(GetTabbedTextExtentW))

@@ -822,6 +822,8 @@ static WINAPI int tt_iswprint(WCHAR c) { return c == ' ' || (wide_mask(c) & 0x11
 static WINAPI int tt_iswgraph(WCHAR c) { return wide_mask(c) & 0x117; }
 static WINAPI int tt_iswcntrl(WCHAR c) { return wide_mask(c) & 0x20; }
 static WINAPI int tt_iswblank(WCHAR c) { return c == '\t' || (wide_mask(c) & 0x40); }
+static WINAPI int tt_iswascii(WCHAR c) { return c < 0x80; }
+static WINAPI int tt___isascii(int c) { return (unsigned)c < 0x80; }
 static WINAPI int tt_iswctype(WCHAR c, WORD m) { return wide_mask(c) & m; }
 static WINAPI int tt_is_wctype(WCHAR c, WORD m) { return wide_mask(c) & m; }
 /* wctype() names -> masks, as in the UCRT (_ALPHA includes _UPPER|_LOWER) */
@@ -1018,7 +1020,7 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(_wcsdup), TT_X(_wcslwr), TT_X(_wcsupr), TT_X(_wcslwr_s), TT_X(_wcsupr_s), TT_X(wcstok), TT_X(wcstok_s),
     TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp), TT_X(wmemchr), TT_X(towlower), TT_X(towupper),
     TT_X(iswspace), TT_X(iswdigit), TT_X(iswalpha), TT_X(iswalnum), TT_X(iswupper), TT_X(iswlower), TT_X(iswxdigit), TT_X(iswpunct),
-    TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(wcstod), TT_X(_wtoi), TT_X(_wtol), TT_X(_wtof),
+    TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii }, TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(wcstod), TT_X(_wtoi), TT_X(_wtol), TT_X(_wtof),
     TT_X(wcstombs), TT_X(mbstowcs), TT_X(mbtowc), TT_X(wctomb), TT_X(mbrtowc), TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs),
     TT_X(wcsrtombs), TT_X(btowc), TT_X(wctob), TT_X(fputwc), TT_X(fputws), TT_X(_putws), TT_X(fgetwc), TT_X(fgetws),
     TT_X(_time64), TT_X(_time32), { "time", (void *)tt__time64 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64), TT_X(_localtime64_s),

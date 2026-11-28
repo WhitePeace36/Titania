@@ -1,0 +1,400 @@
+/*
+ * Shell and COM pieces around the desktop: ShellExecute (documents and URLs open with the Linux
+ * desktop's handler, xdg-open; programs start as Titania processes), drag and drop registration,
+ * storage mediums, PROPVARIANT copies, agile references, and the parts of uxtheme, dwmapi,
+ * imm32, oleacc and UI Automation that report "not available" the way Windows does when a
+ * feature is switched off (no visual styles, no accessibility clients).
+ */
+#include "user.h"
+#include "com.h"
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <wctype.h>
+#include <string>
+#include <vector>
+
+extern char **environ;
+template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+
+#define E_NOTIMPL_ ((HRESULT)0x80004001)
+#define E_INVALIDARG_ ((HRESULT)0x80070057)
+#define E_HANDLE_ ((HRESULT)0x80070006)
+
+/* ------------------------------------------------------------------ ShellExecute */
+
+typedef struct {
+    DWORD cbSize; ULONG fMask; HWND hwnd; LPCWSTR lpVerb, lpFile, lpParameters, lpDirectory; int nShow;
+    HINSTANCE hInstApp; void *lpIDList; LPCWSTR lpClass; HANDLE hkeyClass; DWORD dwHotKey; HANDLE hIcon; HANDLE hProcess;
+} SEIW;
+static_assert(sizeof(SEIW) == 112, "SHELLEXECUTEINFOW layout");
+#define SEE_MASK_NOCLOSEPROCESS 0x40
+
+static void *reap(void *p) { int st; waitpid((pid_t)(intptr_t)p, &st, 0); return nullptr; }
+/* a host program, detached: the desktop's handler for documents and URLs */
+static bool xdg_open(const std::string &what)
+{
+    const char *argv[] = { "xdg-open", what.c_str(), nullptr };
+    pid_t pid;
+    if (posix_spawnp(&pid, "xdg-open", nullptr, nullptr, (char *const *)argv, environ)) return false;
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_create(&t, &a, reap, (void *)(intptr_t)pid);
+    pthread_attr_destroy(&a);
+    return true;
+}
+static bool ieq(const std::u16string &a, const char *b)
+{
+    size_t n = strlen(b);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; i++) if (towlower(a[i]) != (char16_t)tolower((unsigned char)b[i])) return false;
+    return true;
+}
+static bool is_url(const std::u16string &f)
+{
+    size_t c = f.find(u':');
+    if (c == std::u16string::npos || c < 2) return false;   /* "C:\..." is a path */
+    for (size_t i = 0; i < c; i++) { char16_t ch = f[i]; if (!((ch >= u'a' && ch <= u'z') || (ch >= u'A' && ch <= u'Z') || (ch >= u'0' && ch <= u'9') || ch == u'+' || ch == u'-' || ch == u'.')) return false; }
+    return true;
+}
+static int shell_execute(SEIW *e)
+{
+    if (!e->lpFile || !*e->lpFile) return 2;   /* SE_ERR_FNF */
+    std::u16string verb = e->lpVerb ? (const char16_t *)e->lpVerb : u"", file = (const char16_t *)e->lpFile;
+    if (!verb.empty() && !ieq(verb, "open") && !ieq(verb, "explore") && !ieq(verb, "runas") && !ieq(verb, "edit")) return 31;   /* SE_ERR_NOASSOC */
+    tt::U8 f8(e->lpFile);
+    if (is_url(file)) return xdg_open(f8.c_str()) ? 42 : 31;
+    /* a path: programs run as Windows processes, everything else opens in the desktop's handler */
+    std::u16string ext; size_t dot = file.rfind(u'.'), sl = file.find_last_of(u"\\/");
+    if (dot != std::u16string::npos && (sl == std::u16string::npos || dot > sl)) ext = file.substr(dot);
+    if (ieq(ext, ".exe") || ieq(ext, ".com") || ieq(ext, ".bat") || ieq(ext, ".cmd")) {
+        std::u16string cmd = u"\"" + file + u"\"";
+        if (e->lpParameters && *e->lpParameters) cmd += u" " + std::u16string((const char16_t *)e->lpParameters);
+        struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
+        si.cb = sizeof si; si.flags = 1 /* STARTF_USESHOWWINDOW */; si.show = (WORD)e->nShow;
+        struct { HANDLE p, t; DWORD pid, tid; } pi = {};
+        typedef BOOL (WINAPI *cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
+        std::vector<WCHAR> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+        if (!k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, e->lpDirectory, &si, &pi)) return 2;
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
+        if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = pi.p; else k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);
+        return 42;
+    }
+    char *u = tt_win_to_unix(f8.c_str());
+    if (!u) return 2;
+    struct stat st;
+    bool ok = !stat(u, &st) && xdg_open(u);
+    int missing = stat(u, &st) ? 2 : 31;
+    free(u);
+    return ok ? 42 : missing;
+}
+static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
+{
+    if (!e || e->cbSize != sizeof(SEIW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    e->hProcess = nullptr;
+    int r = shell_execute(e);
+    e->hInstApp = (HINSTANCE)(intptr_t)r;
+    if (r <= 32) { tt_set_last_error(r == 2 ? 2 : 1155 /* ERROR_NO_ASSOCIATION */); return FALSE; }
+    return TRUE;
+}
+static WINAPI HINSTANCE tt_ShellExecuteW(HWND h, LPCWSTR op, LPCWSTR file, LPCWSTR par, LPCWSTR dir, int show)
+{
+    SEIW e = {}; e.cbSize = sizeof e; e.hwnd = h; e.lpVerb = op; e.lpFile = file; e.lpParameters = par; e.lpDirectory = dir; e.nShow = show;
+    return (HINSTANCE)(intptr_t)shell_execute(&e);
+}
+static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR par, LPCSTR dir, int show)
+{
+    tt::U16 o(op), f(file), p(par), d(dir);
+    return tt_ShellExecuteW(h, op ? o.c_str() : nullptr, file ? f.c_str() : nullptr, par ? p.c_str() : nullptr, dir ? d.c_str() : nullptr, show);
+}
+
+/* ------------------------------------------------------------------ shell32: the rest */
+
+static WINAPI UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n) { (void)drop; (void)i; if (buf && n) buf[0] = 0; return 0; }
+static WINAPI void tt_DragAcceptFiles(HWND h, BOOL accept) { (void)h; (void)accept; }
+static WINAPI void tt_DragFinish(HANDLE drop) { (void)drop; }
+static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data) { (void)msg; (void)data; return 0; }   /* no taskbar */
+static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const void *b) { (void)ev; (void)flags; (void)a; (void)b; }
+static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) return E_INVALIDARG_; *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */ return 0; }
+static WINAPI BOOL tt_Shell_NotifyIconW(DWORD msg, void *data) { (void)msg; (void)data; return FALSE; }   /* no notification area yet */
+static WINAPI DWORD_PTR tt_SHGetFileInfoW(LPCWSTR path, DWORD attrs, void *info, UINT n, UINT flags) { (void)path; (void)attrs; (void)flags; if (info && n) memset(info, 0, n); return 0; }
+/* item ID lists are not built (the shell namespace is not implemented): creation fails */
+static WINAPI void *tt_ILCreateFromPathW(LPCWSTR path) { (void)path; return nullptr; }
+static WINAPI void tt_ILFree(void *pidl) { if (pidl) ((void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree"))(pidl); }
+static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg, int n, const void *entries) { (void)h; (void)src; (void)ev; (void)msg; (void)n; (void)entries; return 0; }
+static WINAPI BOOL tt_SHChangeNotifyDeregister(ULONG id) { (void)id; return FALSE; }
+static WINAPI BOOL tt_SHGetPathFromIDListW(const void *pidl, LPWSTR path) { (void)pidl; if (path) path[0] = 0; return FALSE; }
+#define SHELL_NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { return E_NOTIMPL_; }
+SHELL_NOTIMPL(SHGetDesktopFolder, void **out)
+SHELL_NOTIMPL(SHGetSpecialFolderLocation, HWND h, int csidl, void **out)
+SHELL_NOTIMPL(SHParseDisplayName, LPCWSTR name, void *bc, void **pidl, ULONG in, ULONG *out)
+SHELL_NOTIMPL(SHOpenFolderAndSelectItems, const void *folder, UINT n, const void **items, DWORD flags)
+SHELL_NOTIMPL(SHOpenWithDialog, HWND h, const void *info)
+SHELL_NOTIMPL(SHCreateAssociationRegistration, const GUID *iid, void **out)
+SHELL_NOTIMPL(SHGetStockIconInfo, int id, UINT flags, void *info)
+
+/* SHGetMalloc / CoGetMalloc: an IMalloc on the CoTaskMem heap */
+namespace {
+struct IMalloc_ : tt::IUnknown {
+    virtual void *WINAPI Alloc(SIZE_T) = 0;
+    virtual void *WINAPI Realloc(void *, SIZE_T) = 0;
+    virtual void WINAPI Free(void *) = 0;
+    virtual SIZE_T WINAPI GetSize(void *) = 0;
+    virtual int WINAPI DidAlloc(void *) = 0;
+    virtual void WINAPI HeapMinimize() = 0;
+};
+TT_GUID(IID_IMalloc_, 0x00000002, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_IUnknown_s, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+struct TaskMalloc final : IMalloc_ {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { if (iid == IID_IUnknown_s || iid == IID_IMalloc_) { *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
+    ULONG WINAPI AddRef() override { return 2; }   /* a static object */
+    ULONG WINAPI Release() override { return 1; }
+    void *WINAPI Alloc(SIZE_T n) override { return k32<void *(WINAPI *)(SIZE_T)>("CoTaskMemAlloc") ? ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n) : nullptr; }
+    void *WINAPI Realloc(void *p, SIZE_T n) override { return ((void *(WINAPI *)(void *, SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemRealloc"))(p, n); }
+    void WINAPI Free(void *p) override { ((void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree"))(p); }
+    SIZE_T WINAPI GetSize(void *p) override { return p ? tt_heap_size(p) : (SIZE_T)-1; }
+    int WINAPI DidAlloc(void *p) override { return p ? -1 : 0; }
+    void WINAPI HeapMinimize() override {}
+};
+TaskMalloc task_malloc;
+}
+static WINAPI HRESULT tt_SHGetMalloc(void **out) { if (!out) return E_INVALIDARG_; *out = &task_malloc; return 0; }
+static WINAPI HRESULT tt_CoGetMalloc(DWORD ctx, void **out) { (void)ctx; return tt_SHGetMalloc(out); }
+
+/* ------------------------------------------------------------------ ole32 */
+
+namespace { pthread_mutex_t drop_lock = PTHREAD_MUTEX_INITIALIZER; std::vector<std::pair<HWND, tt::IUnknown *>> drop_targets; }
+static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
+{
+    if (!target) return E_INVALIDARG_;
+    if (!tt_window_get(h)) return (HRESULT)0x80040100;   /* DRAGDROP_E_INVALIDHWND */
+    tt::ScopedLock l(drop_lock);
+    for (auto &d : drop_targets) if (d.first == h) return (HRESULT)0x80040101;   /* DRAGDROP_E_ALREADYREGISTERED */
+    target->AddRef();
+    drop_targets.push_back({ h, target });
+    return 0;
+}
+static WINAPI HRESULT tt_RevokeDragDrop(HWND h)
+{
+    tt::IUnknown *t = nullptr;
+    {
+        tt::ScopedLock l(drop_lock);
+        for (size_t k = 0; k < drop_targets.size(); k++) if (drop_targets[k].first == h) { t = drop_targets[k].second; drop_targets.erase(drop_targets.begin() + (long)k); break; }
+    }
+    if (!t) return (HRESULT)0x80040100;   /* DRAGDROP_E_NOTREGISTERED */
+    t->Release();
+    return 0;
+}
+static WINAPI HRESULT tt_DoDragDrop(void *data, void *source, DWORD ok, DWORD *effect)
+{
+    (void)data; (void)source; (void)ok;
+    if (effect) *effect = 0;   /* DROPEFFECT_NONE: dragging out of the window is not wired to Wayland yet */
+    return 0x00040101;         /* DRAGDROP_S_CANCEL */
+}
+typedef struct { DWORD tymed; void *ptr; tt::IUnknown *pUnkForRelease; } STGMEDIUM_;
+static WINAPI void tt_ReleaseStgMedium(STGMEDIUM_ *m)
+{
+    if (!m) return;
+    if (m->pUnkForRelease) m->pUnkForRelease->Release();
+    else switch (m->tymed) {
+    case 1: if (m->ptr) k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(m->ptr); break;                 /* TYMED_HGLOBAL */
+    case 2: if (m->ptr) { k32<BOOL (WINAPI *)(LPCWSTR)>("DeleteFileW")((LPCWSTR)m->ptr); tt_heap_free(m->ptr); } break;   /* TYMED_FILE */
+    case 4: case 8: if (m->ptr) ((tt::IUnknown *)m->ptr)->Release(); break;                         /* ISTREAM, ISTORAGE */
+    case 16: if (m->ptr) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(m->ptr); break;   /* TYMED_GDI */
+    }
+    m->tymed = 0; m->ptr = nullptr; m->pUnkForRelease = nullptr;
+}
+static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
+{
+    (void)fmt; (void)flags;
+    if (!src) return nullptr;
+    size_t n = tt_heap_size(src);
+    void *d = k32<void *(WINAPI *)(UINT, SIZE_T)>("GlobalAlloc")(0, n);
+    if (d) memcpy(d, src, n);
+    return d;
+}
+/* PROPVARIANT: 8 bytes of header, 16 of value */
+typedef struct { WORD vt, r1, r2, r3; union { struct { void *p; ULONG_PTR n; }; uint8_t raw[16]; }; } PROPVARIANT_;
+static_assert(sizeof(PROPVARIANT_) == 24, "PROPVARIANT layout");
+static void *co_alloc(size_t n) { return ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n); }
+static WINAPI HRESULT tt_PropVariantCopy(PROPVARIANT_ *dst, const PROPVARIANT_ *src)
+{
+    if (!dst || !src) return E_INVALIDARG_;
+    PROPVARIANT_ t = *src;
+    switch (src->vt) {
+    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 10: case 11: case 14:   /* EMPTY NULL I2 I4 R4 R8 CY DATE ERROR BOOL DECIMAL */
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 64:             /* I1 UI1 UI2 UI4 I8 UI8 INT UINT FILETIME */
+        break;
+    case 8: {   /* VT_BSTR */
+        typedef void *(WINAPI *sas_t)(const WCHAR *, UINT);
+        UINT len = src->p ? ((const UINT *)src->p)[-1] / 2 : 0;
+        t.p = src->p ? ((sas_t)tt_builtin_lookup("oleaut32", "SysAllocStringLen"))((const WCHAR *)src->p, len) : nullptr;
+        break;
+    }
+    case 30: { if (src->p) { size_t n = strlen((const char *)src->p) + 1; t.p = co_alloc(n); memcpy(t.p, src->p, n); } break; }        /* VT_LPSTR */
+    case 31: { if (src->p) { size_t n = (tt_wcslen((const WCHAR *)src->p) + 1) * 2; t.p = co_alloc(n); memcpy(t.p, src->p, n); } break; }   /* VT_LPWSTR */
+    case 72: { if (src->p) { t.p = co_alloc(16); memcpy(t.p, src->p, 16); } break; }                                          /* VT_CLSID */
+    case 9: case 13: if (src->p) ((tt::IUnknown *)src->p)->AddRef(); break;                                                      /* DISPATCH UNKNOWN */
+    case 65: {   /* VT_BLOB: { ULONG cbSize; BYTE *pBlobData } */
+        ULONG n; memcpy(&n, src->raw, 4); void *d; memcpy(&d, src->raw + 8, 8);
+        void *c = n && d ? co_alloc(n) : nullptr; if (c) memcpy(c, d, n); memcpy(t.raw + 8, &c, 8);
+        break;
+    }
+    default:
+        TT_FIXME("PropVariantCopy: VT %#x\n", src->vt);
+        return (HRESULT)0x80020008;   /* DISP_E_BADVARTYPE */
+    }
+    *dst = t;
+    return 0;
+}
+static WINAPI HRESULT tt_StringFromCLSID(const GUID *g, WCHAR **out)
+{
+    if (!g || !out) return E_INVALIDARG_;
+    WCHAR *s = (WCHAR *)co_alloc(39 * 2);
+    if (!s) return (HRESULT)0x8007000E;
+    ((int (WINAPI *)(const GUID *, WCHAR *, int))tt_builtin_lookup("ole32", "StringFromGUID2"))(g, s, 39);
+    *out = s;
+    return 0;
+}
+/* IInitializeSpy: registered and released; Titania does not call spies */
+static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *cookie)
+{
+    if (!spy || !cookie) return E_INVALIDARG_;
+    static uint64_t next = 1;
+    spy->AddRef();
+    *cookie = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) | ((uint64_t)(uintptr_t)spy << 16);
+    return 0;
+}
+static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
+{
+    tt::IUnknown *spy = (tt::IUnknown *)(uintptr_t)(cookie >> 16);
+    if (!spy) return E_INVALIDARG_;
+    spy->Release();
+    return 0;
+}
+static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r) { (void)unk; (void)r; return 0; }
+/* RoGetAgileReference: Titania's objects are agile, the reference just holds the object */
+namespace {
+TT_GUID(IID_IAgileReference_, 0xC03F6A43, 0x65A4, 0x9818, 0x98, 0x7E, 0xE0, 0xB8, 0x10, 0xD2, 0xA6, 0xF2);
+struct IAgileReference_ : tt::IUnknown { virtual HRESULT WINAPI Resolve(const GUID &, void **) = 0; };
+struct AgileRef final : IAgileReference_ {
+    LONG refs = 1; tt::IUnknown *obj;
+    explicit AgileRef(tt::IUnknown *o) : obj(o) { obj->AddRef(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { if (iid == IID_IUnknown_s || iid == IID_IAgileReference_) { AddRef(); *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { obj->Release(); delete this; } return (ULONG)r; }
+    HRESULT WINAPI Resolve(const GUID &iid, void **out) override { return obj->QueryInterface(iid, out); }
+};
+}
+static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID &iid, tt::IUnknown *unk, void **out)
+{
+    (void)options;
+    if (!unk || !out) return E_INVALIDARG_;
+    *out = nullptr;
+    void *probe = nullptr;
+    HRESULT hr = unk->QueryInterface(iid, &probe);
+    if (hr) return hr;
+    ((tt::IUnknown *)probe)->Release();
+    *out = static_cast<IAgileReference_ *>(new AgileRef(unk));
+    return 0;
+}
+
+/* ------------------------------------------------------------------ uxtheme, dwmapi, imm32 */
+
+/* no visual styles: applications draw the classic look */
+static WINAPI HANDLE tt_OpenThemeData(HWND h, LPCWSTR classes) { (void)h; (void)classes; tt_set_last_error(0x80070490 /* E_PROP_ID_UNSUPPORTED */); return nullptr; }
+static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi) { (void)dpi; return tt_OpenThemeData(h, classes); }
+static WINAPI HRESULT tt_CloseThemeData(HANDLE t) { (void)t; return 0; }
+static WINAPI BOOL tt_IsThemeActive(void) { return FALSE; }
+static WINAPI BOOL tt_IsAppThemed(void) { return FALSE; }
+static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id) { (void)h; (void)app; (void)id; return 0; }
+static WINAPI HRESULT tt_DrawThemeBackground(HANDLE t, HDC dc, int part, int state, const RECT *r, const RECT *clip) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)clip; return E_HANDLE_; }
+static WINAPI HRESULT tt_GetThemePartSize(HANDLE t, HDC dc, int part, int state, const RECT *r, int kind, SIZE *sz) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)kind; (void)sz; return E_HANDLE_; }
+static WINAPI HRESULT tt_GetThemeBackgroundContentRect(HANDLE t, HDC dc, int part, int state, const RECT *b, RECT *c) { (void)t; (void)dc; (void)part; (void)state; (void)b; (void)c; return E_HANDLE_; }
+static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE t, HDC dc, int part, int state, const RECT *r, const void *opts) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)opts; return E_HANDLE_; }
+static WINAPI BOOL tt_DwmDefWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *r) { (void)h; (void)m; (void)w; (void)l; if (r) *r = 0; return FALSE; }
+static WINAPI UINT tt_ImmGetIMEFileNameW(HANDLE hkl, LPWSTR buf, UINT n) { (void)hkl; if (buf && n) buf[0] = 0; return 0; }
+
+/* ------------------------------------------------------------------ accessibility */
+
+/* no accessibility clients are connected: raising events succeeds, client-side calls fail */
+static WINAPI LRESULT tt_LresultFromObject(const GUID *iid, WPARAM w, tt::IUnknown *unk) { (void)iid; (void)w; (void)unk; return (LRESULT)E_NOTIMPL_; }
+SHELL_NOTIMPL(AccessibleObjectFromWindow, HWND h, DWORD id, const GUID *iid, void **out)
+SHELL_NOTIMPL(CreateStdAccessibleObject, HWND h, LONG id, const GUID *iid, void **out)
+SHELL_NOTIMPL(AccessibleChildren, void *acc, LONG start, LONG n, void *out, LONG *got)
+SHELL_NOTIMPL(WindowFromAccessibleObject, void *acc, HWND *out)
+static WINAPI BOOL tt_UiaClientsAreListening(void) { return FALSE; }
+static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND h, WPARAM w, LPARAM l, void *el) { (void)h; (void)w; (void)l; (void)el; return 0; }
+SHELL_NOTIMPL(UiaHostProviderFromHwnd, HWND h, void **out)
+static WINAPI HRESULT tt_UiaRaiseAutomationEvent(void *p, int id) { (void)p; (void)id; return 0; }
+static WINAPI HRESULT tt_UiaRaiseAutomationPropertyChangedEvent(void *p, int id, uint8_t o[24], uint8_t n[24]) { (void)p; (void)id; (void)o; (void)n; return 0; }
+static WINAPI HRESULT tt_UiaRaiseStructureChangedEvent(void *p, int t, int *ids, int n) { (void)p; (void)t; (void)ids; (void)n; return 0; }
+static WINAPI HRESULT tt_UiaDisconnectProvider(void *p) { (void)p; return 0; }
+static WINAPI HRESULT tt_UiaDisconnectAllProviders(void) { return 0; }
+SHELL_NOTIMPL(UiaGetReservedMixedAttributeValue, void **out)
+SHELL_NOTIMPL(UiaGetReservedNotSupportedValue, void **out)
+
+/* ------------------------------------------------------------------ virtual desktops: there is one */
+
+namespace {
+TT_GUID(CLSID_VirtualDesktopManager_, 0xaa509086, 0x5ca9, 0x4c25, 0x8f, 0x95, 0x58, 0x9d, 0x3c, 0x07, 0xb4, 0x8a);
+TT_GUID(IID_IVirtualDesktopManager_, 0xa5cd92ff, 0x29be, 0x454c, 0x8d, 0x04, 0xd8, 0x28, 0x79, 0xfb, 0x3f, 0x1b);
+TT_GUID(desktop_id, 0x7469746e, 0x6961, 0x4400, 0x80, 0x00, 0x64, 0x65, 0x73, 0x6b, 0x00, 0x01);   /* the one desktop */
+struct IVirtualDesktopManager_ : tt::IUnknown {
+    virtual HRESULT WINAPI IsWindowOnCurrentVirtualDesktop(HWND, BOOL *) = 0;
+    virtual HRESULT WINAPI GetWindowDesktopId(HWND, GUID *) = 0;
+    virtual HRESULT WINAPI MoveWindowToDesktop(HWND, const GUID &) = 0;
+};
+struct VirtualDesktops final : tt::Com<VirtualDesktops, IVirtualDesktopManager_> {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IVirtualDesktopManager_ }); }
+    HRESULT WINAPI IsWindowOnCurrentVirtualDesktop(HWND h, BOOL *on) override
+    {
+        if (!on) return (HRESULT)0x80004003;
+        if (!tt_window_get(h)) return E_INVALIDARG_;
+        *on = TRUE;
+        return 0;
+    }
+    HRESULT WINAPI GetWindowDesktopId(HWND h, GUID *id) override
+    {
+        if (!id) return (HRESULT)0x80004003;
+        if (!tt_window_get(h)) return E_INVALIDARG_;
+        *id = desktop_id;
+        return 0;
+    }
+    HRESULT WINAPI MoveWindowToDesktop(HWND h, const GUID &id) override
+    {
+        if (!tt_window_get(h)) return E_INVALIDARG_;
+        return id == desktop_id ? 0 : E_INVALIDARG_;
+    }
+};
+HRESULT create_virtual_desktops(const GUID &iid, void **out)
+{
+    VirtualDesktops *v = new VirtualDesktops();
+    HRESULT hr = v->QueryInterface(iid, out);
+    v->Release();
+    return hr;
+}
+}
+TT_COM_CLASS(VirtualDesktopManager, CLSID_VirtualDesktopManager_, create_virtual_desktops)
+
+TT_EXPORTS("shell32", shell_ext,
+    TT_X(ShellExecuteExW), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragAcceptFiles), TT_X(DragFinish),
+    TT_X(SHAppBarMessage), TT_X(SHChangeNotify), TT_X(SHQueryUserNotificationState), TT_X(Shell_NotifyIconW), TT_X(SHGetFileInfoW),
+    TT_X(SHGetPathFromIDListW), TT_X(ILCreateFromPathW), TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetDesktopFolder), TT_X(SHGetSpecialFolderLocation), TT_X(SHParseDisplayName),
+    TT_X(SHOpenFolderAndSelectItems), TT_X(SHOpenWithDialog), TT_X(SHCreateAssociationRegistration), TT_X(SHGetStockIconInfo), TT_X(SHGetMalloc))
+TT_EXPORTS("ole32", ole32_ext,
+    TT_X(CoGetMalloc), TT_X(RegisterDragDrop), TT_X(RevokeDragDrop), TT_X(DoDragDrop), TT_X(ReleaseStgMedium), TT_X(OleDuplicateData),
+    TT_X(PropVariantCopy), TT_X(StringFromCLSID), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(CoAllowSetForegroundWindow),
+    TT_X(RoGetAgileReference))
+TT_EXPORTS("uxtheme", uxtheme,
+    TT_X(OpenThemeData), TT_X(OpenThemeDataForDpi), TT_X(CloseThemeData), TT_X(IsThemeActive), TT_X(IsAppThemed), TT_X(SetWindowTheme),
+    TT_X(DrawThemeBackground), TT_X(DrawThemeBackgroundEx), TT_X(GetThemePartSize), TT_X(GetThemeBackgroundContentRect))
+TT_EXPORTS("dwmapi", dwm_ext, TT_X(DwmDefWindowProc))
+TT_EXPORTS("imm32", imm_ext, TT_X(ImmGetIMEFileNameW))
+TT_EXPORTS("oleacc", oleacc,
+    TT_X(LresultFromObject), TT_X(AccessibleObjectFromWindow), TT_X(CreateStdAccessibleObject), TT_X(AccessibleChildren), TT_X(WindowFromAccessibleObject))
+TT_EXPORTS("uiautomationcore", uia,
+    TT_X(UiaClientsAreListening), TT_X(UiaReturnRawElementProvider), TT_X(UiaHostProviderFromHwnd), TT_X(UiaRaiseAutomationEvent),
+    TT_X(UiaRaiseAutomationPropertyChangedEvent), TT_X(UiaRaiseStructureChangedEvent), TT_X(UiaDisconnectProvider), TT_X(UiaDisconnectAllProviders),
+    TT_X(UiaGetReservedMixedAttributeValue), TT_X(UiaGetReservedNotSupportedValue))

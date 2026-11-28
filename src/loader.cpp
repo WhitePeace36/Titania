@@ -5,6 +5,9 @@
  */
 #include "titania.h"
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <string>
+#include <vector>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -71,7 +74,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" },
     { "synchronization", "kernel32" }, { "powrprof", "kernel32" }, { "version", "kernel32" }, { "psapi", "kernel32" },
     { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
-    { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" },
+    { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
     { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
@@ -82,16 +85,17 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "shcore", "user32" }, { "shell32", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "dcomp", "user32" },
-    { "uiautomationcore", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" },
+    { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" },
     { "opengl32", "user32" },
     /* media and input */
     { "winmm", "user32" }, { "avrt", "user32" }, { "dsound", "user32" }, { "hid", "user32" }, { "xinput1_1", "user32" },
     { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },
     /* network and web */
-    { "ws2_32", "user32" }, { "wsock32", "user32" }, { "iphlpapi", "user32" }, { "sensapi", "user32" }, { "winhttp", "user32" },
+    { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "sensapi", "user32" }, { "winhttp", "user32" },
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
     /* XML */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" },
+    { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" },
     /* graphics bridge */
     { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" },
 };
@@ -109,9 +113,9 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     if (!strncmp(lname, "api-ms-win-crt-", 15) || !strcmp(lname, "ucrtbase") || !strncmp(lname, "msvcr", 5))
         return "msvcrt";
     if (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11)) {
-        /* API sets whose host lives in the user32 group: user, GDI, shell, COM/WinRT and the
+        /* API sets whose host lives in the user32 group: user, GDI, shell, COM and the
          * "downlevel" sets named after user32/shell32/shlwapi/ole32/oleaut32 */
-        static const char *const user_sets[] = { "-ntuser-", "-gdi-", "-shell-", "-shcore-", "-shlwapi-", "-com-", "-winrt-",
+        static const char *const user_sets[] = { "-ntuser-", "-gdi-", "-shell-", "-shcore-", "-shlwapi-", "-com-",
             "-ole32-", "-oleaut32-", "-uxtheme-", "-dwmapi-", "-user32-", "-shell32-", "-ole-", "-imm-", "-dx-", "-kernel-user32" };
         for (const char *u : user_sets) if (strstr(lname, u)) return "user32";
         return "kernel32";
@@ -120,6 +124,9 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }
+
+/* a builtin DLL name (lowercase, without .dll): version.dll synthesises version resources for these */
+bool tt_is_builtin_dll(const char *lname) { return builtin_group(lname) != NULL; }
 
 static void base_name_lower(const char *in, char *out, size_t outsz, bool strip_ext)
 {
@@ -150,9 +157,12 @@ static void *builtin_lookup_name(const char *dll, const char *func);
 void *tt_builtin_lookup(const char *dll, const char *func)
 {
     void *fn = builtin_lookup_name(dll, func);
-    if (fn || func[0] != '#') return fn;
     char lname[64];
     base_name_lower(dll, lname, sizeof lname, true);
+    /* kernelbase (Windows 8+) also exports the shlwapi path/string and user32 character functions,
+     * which Titania keeps in the user32 group */
+    if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#') fn = builtin_lookup_name("shlwapi", func);
+    if (fn || func[0] != '#') return fn;
     const char *name = ordinal_name(lname, func);
     return name ? builtin_lookup_name(dll, name) : NULL;
 }
@@ -376,6 +386,95 @@ static void *rva(tt_module *m, DWORD r) { return m->base + r; }
 static bool resolve_imports(tt_module *m);
 static void tls_register(tt_module *m);
 
+/* An IL-only PE32 image (AnyCPU .NET assembly) in a 64-bit process: like the Windows loader, map
+ * its sections and rewrite the headers in memory as PE32+ (machine AMD64), without imports
+ * (mscoree!_CorDllMain), TLS, relocations or entry point: the runtime only reads it. Images that
+ * require 32 bits (COMIMAGE_FLAGS_32BITREQUIRED) or contain native code are refused. */
+#pragma pack(push, 1)
+struct OPT32 {
+    WORD Magic; BYTE MajorLinker, MinorLinker; DWORD SizeOfCode, SizeOfInitializedData, SizeOfUninitializedData, AddressOfEntryPoint, BaseOfCode, BaseOfData;
+    DWORD ImageBase, SectionAlignment, FileAlignment; WORD MajorOs, MinorOs, MajorImage, MinorImage, MajorSub, MinorSub;
+    DWORD Win32Version, SizeOfImage, SizeOfHeaders, CheckSum; WORD Subsystem, DllCharacteristics;
+    DWORD StackReserve, StackCommit, HeapReserve, HeapCommit, LoaderFlags, NumberOfRvaAndSizes;
+    IMAGE_DATA_DIRECTORY DataDirectory[16];
+};
+#pragma pack(pop)
+static_assert(sizeof(OPT32) == 224, "IMAGE_OPTIONAL_HEADER32");
+static tt_module *map_il_only(const char *path, const uint8_t *file, size_t fsize, DWORD *err)
+{
+    *err = 193;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)file;
+    const uint8_t *ntp = file + dos->e_lfanew;
+    const IMAGE_FILE_HEADER *fh = (const IMAGE_FILE_HEADER *)(ntp + 4);
+    const OPT32 *oh = (const OPT32 *)(ntp + 24);
+    if (fh->SizeOfOptionalHeader < sizeof(OPT32) || oh->NumberOfRvaAndSizes < 15) return NULL;
+    const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)((const uint8_t *)oh + fh->SizeOfOptionalHeader);
+    auto rva_to_file = [&](DWORD rva) -> const uint8_t * {
+        for (int i = 0; i < fh->NumberOfSections; i++)
+            if (rva >= sec[i].VirtualAddress && rva < sec[i].VirtualAddress + (sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData)) {
+                size_t off = sec[i].PointerToRawData + (rva - sec[i].VirtualAddress);
+                return off + 72 <= fsize ? file + off : NULL;
+            }
+        return NULL;
+    };
+    const IMAGE_DATA_DIRECTORY &clr = oh->DataDirectory[14];
+    const uint8_t *cor = clr.VirtualAddress ? rva_to_file(clr.VirtualAddress) : NULL;
+    if (!cor) return NULL;                                      /* not a .NET image */
+    DWORD cor_flags = *(const DWORD *)(cor + 16);
+    if (!(cor_flags & 1) || (cor_flags & 2)) {                  /* ILONLY required, 32BITREQUIRED refused */
+        tt_log("%s: 32-bit .NET image with native code or x86 requirement (flags %#x)\n", path, cor_flags);
+        return NULL;
+    }
+    size_t new_hdr_end = (size_t)dos->e_lfanew + 24 + 240 + (size_t)fh->NumberOfSections * 40;
+    if (new_hdr_end > oh->SizeOfHeaders) return NULL;           /* no room for the wider header */
+    size_t size = ((size_t)oh->SizeOfImage + 0xFFF) & ~(size_t)0xFFF;
+    uint8_t *raw = (uint8_t *)mmap(NULL, size + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    uint8_t *base = (uint8_t *)(((uintptr_t)raw + 0xFFFF) & ~(uintptr_t)0xFFFF);
+    if (base > raw) munmap(raw, base - raw);
+    munmap(base + size, (raw + size + 0x10000) - (base + size));
+    memcpy(base, file, dos->e_lfanew + 24);                     /* DOS header, stub, signature, file header */
+    for (int i = 0; i < fh->NumberOfSections; i++) {
+        size_t raw_sz = sec[i].SizeOfRawData;
+        if (sec[i].VirtualSize && raw_sz > sec[i].VirtualSize) raw_sz = sec[i].VirtualSize;
+        if (raw_sz && sec[i].PointerToRawData + raw_sz <= fsize && sec[i].VirtualAddress + raw_sz <= size)
+            memcpy(base + sec[i].VirtualAddress, file + sec[i].PointerToRawData, raw_sz);
+    }
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+    nt->FileHeader.Machine = 0x8664;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    IMAGE_OPTIONAL_HEADER64 *o = &nt->OptionalHeader;
+    memset(o, 0, sizeof *o);
+    o->Magic = 0x20B; o->MajorLinkerVersion = oh->MajorLinker; o->MinorLinkerVersion = oh->MinorLinker;
+    o->SizeOfCode = oh->SizeOfCode; o->SizeOfInitializedData = oh->SizeOfInitializedData; o->SizeOfUninitializedData = oh->SizeOfUninitializedData;
+    o->AddressOfEntryPoint = 0; o->BaseOfCode = oh->BaseOfCode; o->ImageBase = (ULONGLONG)(uintptr_t)base;
+    o->SectionAlignment = oh->SectionAlignment; o->FileAlignment = oh->FileAlignment;
+    o->MajorOperatingSystemVersion = oh->MajorOs; o->MinorOperatingSystemVersion = oh->MinorOs;
+    o->MajorImageVersion = oh->MajorImage; o->MinorImageVersion = oh->MinorImage;
+    o->MajorSubsystemVersion = oh->MajorSub; o->MinorSubsystemVersion = oh->MinorSub;
+    o->SizeOfImage = oh->SizeOfImage; o->SizeOfHeaders = oh->SizeOfHeaders; o->CheckSum = oh->CheckSum;
+    o->Subsystem = oh->Subsystem; o->DllCharacteristics = oh->DllCharacteristics;
+    o->SizeOfStackReserve = oh->StackReserve; o->SizeOfStackCommit = oh->StackCommit;
+    o->SizeOfHeapReserve = oh->HeapReserve; o->SizeOfHeapCommit = oh->HeapCommit;
+    o->NumberOfRvaAndSizes = 16;
+    memcpy(o->DataDirectory, oh->DataDirectory, sizeof o->DataDirectory);
+    o->DataDirectory[DIR_IMPORT].VirtualAddress = o->DataDirectory[DIR_IMPORT].Size = 0;   /* mscoree!_CorDllMain is not needed */
+    o->DataDirectory[DIR_BASERELOC].VirtualAddress = o->DataDirectory[DIR_BASERELOC].Size = 0;
+    o->DataDirectory[9].VirtualAddress = o->DataDirectory[9].Size = 0;                      /* TLS */
+    o->DataDirectory[12].VirtualAddress = o->DataDirectory[12].Size = 0;                    /* IAT */
+    memcpy((uint8_t *)o + sizeof *o, sec, (size_t)fh->NumberOfSections * 40);              /* the section table follows */
+    tt_module *m = (tt_module *)calloc(1, sizeof *m);
+    m->base = base; m->size = size;
+    m->unix_path = realpath(path, NULL);
+    char *wp = tt_unix_to_win(m->unix_path ? m->unix_path : path);
+    m->win_path = tt_u2w(wp, -1); free(wp);
+    base_name_lower(path, m->name, sizeof m->name, false);
+    m->entry = NULL; m->tls_index = -1; m->refcount = 1;
+    *err = 0;
+    TT_TRACE("%s: IL-only 32-bit image mapped as PE32+ at %p\n", path, base);
+    return m;
+}
+
 static tt_module *map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -390,6 +489,10 @@ static tt_module *map_pe(const char *path, DWORD *err)
     if (st.st_size < 0x200 || dos->e_magic != 0x5A4D) return bad();
     IMAGE_NT_HEADERS64 *nt = ((IMAGE_NT_HEADERS64*)(void *)(file + dos->e_lfanew));
     if (nt->Signature != 0x4550) return bad();
+    if (nt->FileHeader.Machine == 0x14C && nt->OptionalHeader.Magic == 0x10B) {
+        tt_module *m = map_il_only(path, file, (size_t)st.st_size, err);
+        if (m || *err != 193) return m;
+    }
     if (nt->FileHeader.Machine != 0x8664 || nt->OptionalHeader.Magic != 0x20B) {
         tt_log("%s: not an x86-64 PE image (machine %#x). 32-bit support is on the roadmap (docs/ARCHITECTURE.md).\n",
                path, nt->FileHeader.Machine);
@@ -526,12 +629,82 @@ static void *resolve_forwarder(const char *fwd, int depth)
     return find_export(t, dot + 1, 0, depth + 1);
 }
 
+/* TITANIA_RELAY=1: builtin functions handed to PE code go through a trampoline that records
+ * their name in a ring buffer (no call, only r10/r11/rax and flags, which the Windows x64
+ * convention lets a callee clobber); tt_relay_dump prints the most recent calls. */
+namespace {
+struct relay_ring { uint64_t idx; const char *names[4096]; uint32_t tids[4096]; };
+relay_ring *relay;
+int relay_on = -1;
+pthread_mutex_t relay_lock = PTHREAD_MUTEX_INITIALIZER;
+struct relay_entry { void *target; void *tramp; };
+std::vector<relay_entry> relay_cache;
+uint8_t *relay_pool; size_t relay_used, relay_cap;
+}
+static unsigned ordinal_or(WORD o) { return o; }
+static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
+{
+    if (relay_on < 0) relay_on = getenv("TITANIA_RELAY") ? 1 : 0;
+    if (!relay_on || !target) return target;
+    tt::ScopedLock l(relay_lock);
+    for (relay_entry &e : relay_cache) if (e.target == target) return e.tramp;
+    if (!relay) relay = (relay_ring *)calloc(1, sizeof *relay);
+    if (!relay_pool || relay_used + 80 > relay_cap) {
+        relay_cap = 1 << 20; relay_used = 0;
+        relay_pool = (uint8_t *)mmap(NULL, relay_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (relay_pool == MAP_FAILED) { relay_pool = NULL; return target; }
+    }
+    char label[160];
+    if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
+    const char *n = strdup(label);
+    uint8_t *t = relay_pool + relay_used; relay_used += 80;
+    uint8_t *c = t;
+    auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
+    *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)relay);                 /* mov r11, ring */
+    *c++ = 0x49; *c++ = 0xBA; imm64((uint64_t)(uintptr_t)n);                     /* mov r10, name */
+    *c++ = 0xB8; *c++ = 1; *c++ = 0; *c++ = 0; *c++ = 0;                         /* mov eax, 1 */
+    *c++ = 0xF0; *c++ = 0x49; *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x03;             /* lock xadd [r11], rax */
+    *c++ = 0x25; *c++ = 0xFF; *c++ = 0x0F; *c++ = 0; *c++ = 0;                   /* and eax, 0xfff */
+    *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
+    *c++ = 0x65; *c++ = 0x44; *c++ = 0x8B; *c++ = 0x14; *c++ = 0x25; *c++ = 0x48; *c++ = 0; *c++ = 0; *c++ = 0;   /* mov r10d, gs:[0x48] (TEB thread id) */
+    *c++ = 0x45; *c++ = 0x89; *c++ = 0x94; *c++ = 0x83; *c++ = 0x08; *c++ = 0x80; *c++ = 0; *c++ = 0;              /* mov [r11 + rax*4 + 0x8008], r10d */
+    *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
+    *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
+    relay_cache.push_back({ target, t });
+    return t;
+}
+/* the calling thread's most recent relayed calls, without the very frequent ones */
+void tt_relay_dump(int n)
+{
+    if (!relay) return;
+    static const char *const noise[] = { "!GetLastError", "!SetLastError", "SRWLock", "!timeGetTime", "!FlsGetValue", "!TlsGetValue", "!TlsSetValue",
+        "!GetCurrentThreadId", "!GetCurrentProcessId", "!InitOnceExecuteOnce", "CriticalSection", "!QueryPerformanceCounter", "ConditionVariable",
+        "!GetTickCount", "!HeapAlloc", "!HeapFree", "!HeapReAlloc", "!HeapSize", "!GetProcessHeap", "!RtlCaptureStackBackTrace", "!FlsSetValue" };
+    uint32_t me = (uint32_t)syscall(SYS_gettid);
+    uint64_t end = __atomic_load_n(&relay->idx, __ATOMIC_ACQUIRE);
+    std::vector<const char *> picked;
+    for (uint64_t i = end; i > 0 && end - i < 4096 && (int)picked.size() < n; i--) {
+        uint64_t k = (i - 1) & 4095;
+        const char *nm = relay->names[k];
+        if (!nm || relay->tids[k] != me) continue;
+        bool skip = false;
+        for (const char *z : noise) if (strstr(nm, z)) { skip = true; break; }
+        if (!skip) picked.push_back(nm);
+    }
+    std::string line = "relay, this thread (oldest first):";
+    for (size_t i = picked.size(); i > 0; i--) {
+        line += ' '; line += picked[i - 1];
+        if (line.size() > 900) { tt_log("%s\n", line.c_str()); line = "  "; }
+    }
+    tt_log("%s\n", line.c_str());
+}
+
 static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth)
 {
     if (m->builtin) {   /* builtin ordinal exports are registered as "#N" */
-        if (name) return tt_builtin_lookup(m->name, name);
+        if (name) return relay_wrap(tt_builtin_lookup(m->name, name), m->name, name, 0);
         char ord[16]; snprintf(ord, sizeof ord, "#%u", ordinal);
-        return tt_builtin_lookup(m->name, ord);
+        return relay_wrap(tt_builtin_lookup(m->name, ord), m->name, NULL, ordinal);
     }
     IMAGE_DATA_DIRECTORY *dd = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_EXPORT];
     if (!dd->Size) return NULL;
@@ -748,12 +921,13 @@ static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name)
 {
     DWORD err = 0;
     tt_module *m = tt_load_library(name, &err);
-    if (!m) { tt_set_last_error(err); return NULL; }
+    if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); tt_set_last_error(err); return NULL; }
     tt_process_attach_all();
     return m->base;
 }
 static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = tt_LoadLibraryA(s); free(s); return h; }
 static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { (void)f;
+    TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
     if (flags & 0x22 /* LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE) */) TT_FIXME("LoadLibraryEx datafile flags treated as normal load\n");
     return tt_LoadLibraryA(name); }
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = tt_LoadLibraryExA(s, f, flags); free(s); return h; }
@@ -791,7 +965,8 @@ static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     void *p = ((uintptr_t)name >> 16) ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     if (!p) {
-        TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", m->name, ((uintptr_t)name >> 16) ? name : "#ord");
+        if ((uintptr_t)name >> 16) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", m->name, name);
+        else TT_TRACE("GetProcAddress(%s, #%u) -> NULL\n", m->name, (unsigned)(uintptr_t)name);
         tt_set_last_error(ERROR_PROC_NOT_FOUND);
     }
     return p;

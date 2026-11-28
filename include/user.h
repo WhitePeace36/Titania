@@ -82,6 +82,8 @@ void  tt_wl_pointer_confine(tt_window *w, bool on);
 void  tt_wl_activate(struct tt_wl_window *ww);
 void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
 bool  tt_wl_has_tearing_control(void);
+bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag);   /* frame callback on the content surface (OpenGL pacing) */
+void *tt_wl_display(void);
 
 /* backend -> user32 events (called on the Wayland thread) */
 void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated);

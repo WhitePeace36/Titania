@@ -1,0 +1,167 @@
+/* gdi32 internals shared by gdi.cpp (objects, DCs, bitmaps, regions, blits), gdi_draw.cpp
+ * (lines, shapes, paths) and gdi_text.cpp (fonts and text).
+ *
+ * Painting model:
+ *   - every bitmap keeps the application's layout (DIB sections are read and written by the
+ *     application directly); drawing works on a 32 bpp view of it: the bits themselves for
+ *     32 bpp bitmaps, a converted shadow for the others, written back after the operation
+ *   - one span painter (paint_mask/paint_box) combines a colour or brush pattern with the
+ *     destination through the ROP2 code and the DC's clip region; shapes reach it as coverage
+ *     masks (cairo, antialiasing off) or boxes, blits go through rop3()
+ *   - COLORREFs become 0x00RRGGBB pixels: GDI leaves alpha 0 where it draws, as on Windows
+ */
+#pragma once
+#include "user.h"
+#include <pixman.h>
+#include <vector>
+
+typedef uint32_t COLORREF;
+typedef void *HGDIOBJ;
+
+enum {   /* GetObjectType values */
+    G_PEN = 1, G_BRUSH = 2, G_DC = 3, G_METADC = 4, G_PAL = 5, G_FONT = 6, G_BITMAP = 7, G_REGION = 8,
+    G_METAFILE = 9, G_MEMDC = 10, G_EXTPEN = 11, G_ENHMETADC = 12, G_ENHMETAFILE = 13,
+};
+
+struct gdi_obj {
+    int type = 0;
+    bool stock = false;
+    int selected = 0;          /* DCs that have it selected: DeleteObject waits */
+    bool doomed = false;       /* DeleteObject while selected */
+    HGDIOBJ handle = nullptr;
+    virtual ~gdi_obj() {}
+};
+
+struct gdi_bitmap : gdi_obj {
+    int w = 0, h = 0, bpp = 32;
+    int stride = 0;            /* bytes per row, positive */
+    uint8_t *top = nullptr;    /* the top row */
+    int pitch = 0;             /* signed byte step from one row to the next one down */
+    uint8_t *mem = nullptr;    /* what to free */
+    bool owned = false, dib = false;
+    void *map = nullptr; size_t map_len = 0;   /* a DIB section in a file mapping */
+    uint32_t pal[256] = {}; int ncolors = 0;   /* 0x00RRGGBB, for bpp <= 8 */
+    uint32_t masks[3] = {}; bool bitfields = false;
+    SIZE dim = {};             /* SetBitmapDimensionEx */
+    struct gdi_dc *in_dc = nullptr;   /* a bitmap is selected into one memory DC at a time */
+    bool window_surface = false;
+};
+
+struct gdi_pen : gdi_obj {
+    int style = 0;             /* PS_* incl. PS_GEOMETRIC/endcap/join bits for extended pens */
+    int width = 0;
+    COLORREF color = 0;
+    bool ext = false;
+    int brush_style = 0; ULONG_PTR hatch = 0;
+    std::vector<DWORD> user_style;
+};
+
+struct gdi_brush : gdi_obj {
+    int style = 0;             /* BS_SOLID 0, BS_NULL 1, BS_HATCHED 2, BS_PATTERN 3, BS_DIBPATTERN 5 */
+    COLORREF color = 0;
+    int hatch = 0;
+    std::vector<uint32_t> pattern; int pw = 0, ph = 0; bool mono = false;   /* pattern pixels, top-down */
+};
+
+struct gdi_palette : gdi_obj { std::vector<uint32_t> entries; };   /* PALETTEENTRY as 0x00BBGGRR | flags << 24 */
+
+struct gdi_region : gdi_obj {
+    pixman_region32_t r;
+    gdi_region() { pixman_region32_init(&r); }
+    ~gdi_region() override { pixman_region32_fini(&r); }
+};
+
+typedef struct { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; } LOGFONTW_;
+struct gdi_font : gdi_obj {
+    LOGFONTW_ lf = {};
+    struct gdi_face *face = nullptr;   /* gdi_text.cpp: resolved lazily */
+};
+
+struct gdi_xform { double m11 = 1, m12 = 0, m21 = 0, m22 = 1, dx = 0, dy = 0; };
+
+/* path: device-space points with PT_* types (PT_CLOSEFIGURE 1, PT_LINETO 2, PT_BEZIERTO 4, PT_MOVETO 6) */
+struct gdi_path { std::vector<double> x, y; std::vector<BYTE> type; bool open = false, closed = false, widened = false; };
+
+struct gdi_dcstate {
+    HGDIOBJ pen, brush, font, bitmap, palette;
+    COLORREF text = 0, bk = 0xFFFFFF, dc_brush = 0xFFFFFF, dc_pen = 0;
+    int bkmode = 2 /* OPAQUE */, rop2 = 13 /* R2_COPYPEN */, polyfill = 1 /* ALTERNATE */, stretch = 1 /* BLACKONWHITE */;
+    int graphics = 1 /* GM_COMPATIBLE */, mapmode = 1 /* MM_TEXT */, arcdir = 1 /* AD_COUNTERCLOCKWISE */, relabs = 1;
+    UINT textalign = 0; int charextra = 0, break_extra = 0, break_count = 0; DWORD layout = 0;
+    POINT wnd_org = {}, vp_org = {}; SIZE wnd_ext = { 1, 1 }, vp_ext = { 1, 1 };
+    gdi_xform world;
+    float miter = 10.0f;
+    POINT brush_org = {};
+    double cur_x = 0, cur_y = 0;   /* current position, logical */
+    gdi_region *clip = nullptr;    /* application clip region, device coordinates (owned copy) */
+};
+
+struct gdi_dc : gdi_obj {
+    int kind = 0;              /* 0 memory, 1 window, 2 screen, 3 information/printer, 4 enhanced metafile */
+    HWND hwnd = nullptr; bool whole_window = false;
+    gdi_bitmap *surface = nullptr;   /* where drawing lands */
+    POINT origin = {};         /* device (0,0) inside the surface */
+    RECT vis = {};             /* visible device area, relative to origin */
+    gdi_dcstate s;
+    std::vector<gdi_dcstate> saved;
+    gdi_path path;
+    RECT bounds = {}; bool track_bounds = false;
+    RECT dirty = {}; bool has_dirty = false;   /* window DCs: what changed, for presentation */
+};
+
+/* ---- handles */
+gdi_obj *gdi_get(HGDIOBJ h, int type = 0);   /* type 0 = any; G_DC also matches memory DCs */
+HGDIOBJ gdi_add(gdi_obj *o);
+gdi_dc *gdi_get_dc(HDC h);
+void gdi_lock(void);
+void gdi_unlock(void);
+struct gdi_guard { gdi_guard() { gdi_lock(); } ~gdi_guard() { gdi_unlock(); } };
+
+/* ---- 32 bpp drawing views */
+struct gdi_view { uint32_t *px; long pitch; int w, h; };   /* pitch in pixels, signed */
+bool gdi_begin(gdi_dc *dc, gdi_view *v);     /* false: nothing to draw on */
+void gdi_end(gdi_dc *dc, const RECT *changed_dev);   /* changed area in surface pixels (NULL: all) */
+uint32_t gdi_pixel(COLORREF c);              /* COLORREF -> 0x00RRGGBB */
+COLORREF gdi_colorref(uint32_t px);
+
+/* ---- coordinates */
+void gdi_lp_to_dp(const gdi_dc *dc, double x, double y, double *ox, double *oy);
+void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy);
+bool gdi_axis_aligned(const gdi_dc *dc);     /* no rotation or shear */
+double gdi_scale_x(const gdi_dc *dc);
+double gdi_scale_y(const gdi_dc *dc);
+RECT gdi_rect_to_dev(const gdi_dc *dc, const RECT *lr);   /* normalised device rect (axis-aligned transforms) */
+
+/* ---- clipping: the effective clip region in surface pixels */
+void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out);
+
+/* ---- the span painter (surface pixel coordinates, inside the clip) */
+struct gdi_paint {
+    bool solid = true; uint32_t color = 0;
+    const gdi_brush *brush = nullptr; uint32_t fg = 0, bg = 0; bool bg_transparent = false;   /* hatch/mono patterns */
+    int org_x = 0, org_y = 0;   /* brush origin in surface pixels */
+    int rop2 = 13;
+};
+bool gdi_brush_paint(gdi_dc *dc, gdi_paint *p);   /* false: NULL brush */
+bool gdi_pen_paint(gdi_dc *dc, gdi_paint *p);     /* false: NULL pen */
+void gdi_paint_box(gdi_view *v, pixman_region32_t *clip, const gdi_paint *p, int x0, int y0, int x1, int y1);
+void gdi_paint_mask(gdi_view *v, pixman_region32_t *clip, const gdi_paint *p, const uint8_t *mask, long mstride, int mx, int my, int mw, int mh);
+void gdi_paint_pixel(gdi_view *v, pixman_region32_t *clip, const gdi_paint *p, int x, int y);
+void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1);   /* surface pixels */
+
+/* ---- scanline rasteriser: polygons (device or surface coordinates, doubles) to pixel spans.
+ * A pixel is inside when its centre is; spans are [x0, x1). ALTERNATE (winding = false) or WINDING. */
+typedef void (*gdi_span_fn)(void *ctx, int y, int x0, int x1);
+void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx);
+/* the spans of an ellipse inscribed in [x0,x1) x [y0,y1) */
+void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn fn, void *ctx);
+void gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans);
+
+/* ---- window surfaces (gdi.cpp) and their presentation (wayland.cpp) */
+gdi_bitmap *gdi_window_surface(tt_window *top, bool create);
+void gdi_window_destroyed(tt_window *w);
+void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage);
+
+/* ---- text (gdi_text.cpp) */
+void gdi_text_init(void);
+void gdi_font_destroy(gdi_font *f);

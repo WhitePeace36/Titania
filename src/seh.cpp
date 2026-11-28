@@ -9,6 +9,8 @@
  * through RtlDispatchException / RtlpExecuteHandlerForUnwind.
  */
 #include "titania.h"
+#include <unwind.h>
+#include <dlfcn.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <sys/mman.h>
@@ -25,7 +27,8 @@
 /* implemented in seh_asm.S */
 extern "C" {
 extern WINAPI void tt_RtlCaptureContext(CONTEXT *);
-extern WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
+extern WINAPI void __attribute__((noreturn)) tt_restore_context_asm(CONTEXT *, EXCEPTION_RECORD *);
+WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
 extern WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern WINAPI void tt_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, void *);
@@ -136,6 +139,11 @@ typedef union { struct { BYTE CodeOffset; BYTE UnwindOp : 4; BYTE OpInfo : 4; };
 typedef struct { BYTE Version : 3; BYTE Flags : 5; BYTE SizeOfProlog; BYTE CountOfCodes; BYTE FrameRegister : 4; BYTE FrameOffset : 4; UNWIND_CODE codes[]; } UNWIND_INFO;
 
 static DWORD64 *int_reg(CONTEXT *c, int r) { return &c->Rax + r; }   /* Rax..R15 are consecutive in register-number order */
+/* KNONVOLATILE_CONTEXT_POINTERS: where each restored register was saved (CoreCLR's stack walker
+ * uses them to restore a parent frame's registers when it resumes after a catch) */
+struct ctx_ptrs { M128A *FloatingContext[16]; DWORD64 *IntegerContext[16]; };
+static void restore_int(CONTEXT *c, ctx_ptrs *p, int r, DWORD64 *at) { *int_reg(c, r) = *at; if (p) p->IntegerContext[r] = at; }
+static void restore_xmm(CONTEXT *c, ctx_ptrs *p, int r, void *at) { memcpy(&c->FltSave.XmmRegisters[r], at, 16); if (p) p->FloatingContext[r] = (M128A *)at; }
 
 static int opcode_slots(UNWIND_CODE c)
 {
@@ -148,39 +156,102 @@ static int opcode_slots(UNWIND_CODE c)
     }
 }
 
-static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret)
+/* Epilogs (x64 ABI): "add rsp, imm" or "lea rsp, [reg+disp]" (REX.W), then pops, then ret or a
+ * jmp (tail call / shared epilog). A pc inside one is unwound by executing the rest of it. */
+static bool in_epilog(const uint8_t *pc, DWORD64 base, const RUNTIME_FUNCTION *fe)
+{
+    if ((pc[0] & 0xF8) == 0x48) {
+        if (pc[1] == 0x81 && pc[0] == 0x48 && pc[2] == 0xC4) pc += 7;          /* add rsp, imm32 */
+        else if (pc[1] == 0x83 && pc[0] == 0x48 && pc[2] == 0xC4) pc += 4;     /* add rsp, imm8 */
+        else if (pc[1] == 0x8D) {                                               /* lea rsp, [reg+disp] */
+            if ((pc[0] & 0x06) || ((pc[2] >> 3) & 7) != 4 || (pc[2] & 7) == 4) return false;
+            if ((pc[2] >> 6) == 1) pc += 4;
+            else if ((pc[2] >> 6) == 2) pc += 7;
+            else return false;
+        }
+    }
+    for (int guard = 0; guard < 64; guard++) {
+        if ((*pc & 0xF0) == 0x40) pc++;                                         /* REX */
+        switch (*pc) {
+        case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: pc++; continue;   /* pop */
+        case 0xC2: case 0xC3: return true;                                      /* ret */
+        case 0xF3: return pc[1] == 0xC3;                                        /* rep ret */
+        case 0xE9: case 0xEB: {                                                 /* jmp: inside the function means a shared epilog */
+            const uint8_t *t = *pc == 0xE9 ? pc + 5 + *(const int32_t *)(pc + 1) : pc + 2 + (int8_t)pc[1];
+            DWORD64 rva = (DWORD64)t - base;
+            if (rva >= fe->BeginAddress && rva < fe->EndAddress) { pc = t; continue; }
+            return true;                                                        /* a tail call ends the epilog */
+        }
+        default: return false;
+        }
+    }
+    return false;
+}
+static void run_epilog(const uint8_t *pc, CONTEXT *ctx, DWORD64 base, const RUNTIME_FUNCTION *fe, ctx_ptrs *ptrs)
+{
+    for (int guard = 0; guard < 64; guard++) {
+        BYTE rex = 0;
+        if ((*pc & 0xF0) == 0x40) rex = *pc++ & 0x0F;
+        switch (*pc) {
+        case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+            restore_int(ctx, ptrs, (*pc - 0x58) + (rex & 1) * 8, (DWORD64 *)ctx->Rsp); ctx->Rsp += 8; pc++; continue;
+        case 0x81: ctx->Rsp += *(const int32_t *)(pc + 2); pc += 6; continue;
+        case 0x83: ctx->Rsp += (int8_t)pc[2]; pc += 3; continue;
+        case 0x8D:
+            if ((pc[1] >> 6) == 1) { ctx->Rsp = *int_reg(ctx, (pc[1] & 7) + (rex & 1) * 8) + (int8_t)pc[2]; pc += 3; }
+            else { ctx->Rsp = *int_reg(ctx, (pc[1] & 7) + (rex & 1) * 8) + *(const int32_t *)(pc + 2); pc += 6; }
+            continue;
+        case 0xC2: ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8 + *(const uint16_t *)(pc + 1); return;
+        case 0xC3: case 0xF3: ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8; return;
+        case 0xE9: case 0xEB: {
+            const uint8_t *t = *pc == 0xE9 ? pc + 5 + *(const int32_t *)(pc + 1) : pc + 2 + (int8_t)pc[1];
+            DWORD64 rva = (DWORD64)t - base;
+            if (rva >= fe->BeginAddress && rva < fe->EndAddress) { pc = t; continue; }   /* a shared epilog */
+            ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8;   /* a tail call: our frame is gone, unwind like ret */
+            return;
+        }
+        default: return;
+        }
+    }
+}
+
+static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret, ctx_ptrs *ptrs = NULL)
 {
     UNWIND_INFO *info;
     DWORD64 frame = ctx->Rsp;
-    bool mach_frame = false;
+    bool mach_frame = false, chained = false;
     *data = NULL;
     *frame_ret = ctx->Rsp;
     for (;;) {
         info = (UNWIND_INFO *)(base + fe->UnwindData);
-        DWORD64 off = pc - base - fe->BeginAddress;
+        /* in chained entries the pc is past their prolog: every code has been executed */
+        DWORD64 off = chained ? ~(DWORD64)0 : pc - base - fe->BeginAddress;
         if (info->Version != 1 && info->Version != 2) { tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", info->Version, (unsigned long long)pc); return NULL; }
-        if (!info->FrameRegister) *frame_ret = frame = ctx->Rsp;
-        else {
-            /* is the frame register already established at this pc? */
+        if (info->FrameRegister) {
+            /* is the frame register already established at this pc? (otherwise the frame is RSP) */
             bool set = off >= info->SizeOfProlog;
             if (!set)
                 for (int i = 0; i < info->CountOfCodes; i += opcode_slots(info->codes[i]))
                     if (info->codes[i].UnwindOp == 3 && off >= info->codes[i].CodeOffset) { set = true; break; }
             if (set) { frame = *int_reg(ctx, info->FrameRegister) - info->FrameOffset * 16; *frame_ret = frame; }
-            else *frame_ret = frame = ctx->Rsp;
+        }
+        /* an epilog of the primary function: finish it instead of reversing the prolog */
+        if (!chained && off >= info->SizeOfProlog && in_epilog((const uint8_t *)pc, base, fe)) {
+            run_epilog((const uint8_t *)pc, ctx, base, fe, ptrs);
+            return NULL;
         }
         for (int i = 0; i < info->CountOfCodes; i += opcode_slots(info->codes[i])) {
             UNWIND_CODE c = info->codes[i];
             if (off < info->SizeOfProlog && off < c.CodeOffset) continue;   /* not executed yet */
             switch (c.UnwindOp) {
-            case 0: *int_reg(ctx, c.OpInfo) = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8; break;
+            case 0: restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)ctx->Rsp); ctx->Rsp += 8; break;
             case 1: ctx->Rsp += c.OpInfo ? *(DWORD *)&info->codes[i + 1] : (DWORD)info->codes[i + 1].FrameOffset * 8; break;
             case 2: ctx->Rsp += (c.OpInfo + 1) * 8; break;
             case 3: ctx->Rsp = frame; break;
-            case 4: *int_reg(ctx, c.OpInfo) = *(DWORD64 *)(frame + info->codes[i + 1].FrameOffset * 8); break;
-            case 5: *int_reg(ctx, c.OpInfo) = *(DWORD64 *)(frame + *(DWORD *)&info->codes[i + 1]); break;
-            case 8: memcpy(&ctx->FltSave.XmmRegisters[c.OpInfo], (void *)(frame + info->codes[i + 1].FrameOffset * 16), 16); break;
-            case 9: memcpy(&ctx->FltSave.XmmRegisters[c.OpInfo], (void *)(frame + *(DWORD *)&info->codes[i + 1]), 16); break;
+            case 4: restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(frame + info->codes[i + 1].FrameOffset * 8)); break;
+            case 5: restore_int(ctx, ptrs, c.OpInfo, (DWORD64 *)(frame + *(DWORD *)&info->codes[i + 1])); break;
+            case 8: restore_xmm(ctx, ptrs, c.OpInfo, (void *)(frame + info->codes[i + 1].FrameOffset * 16)); break;
+            case 9: restore_xmm(ctx, ptrs, c.OpInfo, (void *)(frame + *(DWORD *)&info->codes[i + 1])); break;
             case 10: mach_frame = true; if (c.OpInfo) ctx->Rsp += 8; break;   /* PUSH_MACHFRAME */
             case 6: break;
             default: tt_log("unwind: unknown opcode %d\n", c.UnwindOp); break;
@@ -188,6 +259,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
         }
         if (!(info->Flags & UNW_FLAG_CHAININFO)) break;
         fe = (RUNTIME_FUNCTION *)&info->codes[(info->CountOfCodes + 1) & ~1];
+        chained = true;
     }
     if (mach_frame) {
         ctx->Rip = *(DWORD64 *)ctx->Rsp;
@@ -206,8 +278,7 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
 
 static WINAPI PEXCEPTION_ROUTINE tt_RtlVirtualUnwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame, void *ptrs)
 {
-    (void)ptrs;
-    return virtual_unwind(type, base, pc, fe, ctx, data, frame);
+    return virtual_unwind(type, base, pc, fe, ctx, data, frame, (ctx_ptrs *)ptrs);
 }
 
 /* one step up the stack; returns false at the end of PE code */
@@ -229,6 +300,28 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
 #define MAX_NEST 64
 static __thread CONTEXT *dstack[MAX_NEST];
 static __thread int ddepth;
+
+/* RtlRestoreContext. A consolidated unwind (STATUS_UNWIND_CONSOLIDATE, how MSVC's x64 C++ runtime
+ * runs catch blocks) first calls ExceptionInformation[0](rec), which runs the catch block in the
+ * target frame and returns where to continue. While it runs, the target context is on the
+ * dispatcher stack, so an exception from the catch block (a rethrow) unwinds into the target
+ * frame as on Windows, where a machine frame links the callback to it. */
+#define STATUS_UNWIND_CONSOLIDATE_ 0x80000029u
+extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
+{
+    if (rec && rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE_ && rec->NumberParameters >= 1) {
+        typedef void *(WINAPI *consolidate_t)(EXCEPTION_RECORD *);
+        consolidate_t cb = (consolidate_t)rec->ExceptionInformation[0];
+        CONTEXT target = *ctx;
+        int level = ddepth;
+        if (ddepth < MAX_NEST) dstack[ddepth++] = &target;
+        void *resume = cb(rec);
+        ddepth = level;
+        ctx->Rip = (DWORD64)resume;
+        TT_TRACE("consolidated unwind: callback %p resumes at %p\n", (void *)cb, resume);
+    }
+    tt_restore_context_asm(ctx, rec);
+}
 
 static bool stack_ok(DWORD64 frame)
 {
@@ -295,9 +388,40 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     tt_exit_process((int)rec->ExceptionCode);
 }
 
+static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
 static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
 {
-    TT_TRACE("dispatching exception %#x at %p\n", rec->ExceptionCode, rec->ExceptionAddress);
+    if (tt_debug) {
+        tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
+        char where[96] = "";
+        if (m) snprintf(where, sizeof where, " (%s+%#llx)", m->name, (unsigned long long)((uint8_t *)rec->ExceptionAddress - m->base));
+        if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2)
+            tt_log("dispatching exception %#x at %p%s, %s %#llx\n", rec->ExceptionCode, rec->ExceptionAddress, where,
+                   rec->ExceptionInformation[0] == 1 ? "write to" : rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
+                   (unsigned long long)rec->ExceptionInformation[1]);
+        else tt_log("dispatching exception %#x at %p%s\n", rec->ExceptionCode, rec->ExceptionAddress, where);
+        if (rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode & 0xF0000000) == 0xC0000000) {   /* breakpoints and errors: where from */
+            char line[1024]; int len = snprintf(line, sizeof line, "  stack:");
+            pe_frames(*orig, line, &len, (int)sizeof line);
+            tt_log("%s\n", line);
+            extern void tt_relay_dump(int n);
+            static int dumps;   /* breakpoints and writes to NULL (Chromium's CHECK crashes): the calls that led there */
+            bool deliberate = rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] == 0);
+            if (deliberate && dumps++ < 4) tt_relay_dump(200);
+        }
+        if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack */
+            const DWORD64 *sp = (const DWORD64 *)orig->Rsp;
+            char line[512]; int len = 0, found = 0;
+            for (int i = 0; i < 96 && found < 8; i++) {
+                tt_module *cm = tt_find_module_by_addr((void *)sp[i]);
+                if (!cm || cm->builtin) continue;
+                len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(sp[i] - (DWORD64)cm->base));
+                found++;
+                if (len > 440) break;
+            }
+            if (found) tt_log("  stack:%s\n", line);
+        }
+    }
     if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); tt_RtlRestoreContext(orig, rec); }
     int level = ddepth;
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
@@ -542,11 +666,84 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     uc->uc_mcontext.gregs[REG_RSI] = (greg_t)&ff->ctx;
 }
 
+/* ------------------------------------------------------------------ stack dumps (hang debugging) */
+/* Each Titania thread, on SIG_STACKDUMP, logs its Windows-side stack: module+offset per frame,
+ * walked with the same unwinder exceptions use. Host frames (Titania itself) end a walk. */
+#define SIG_STACKDUMP (SIGRTMIN + 6)
+/* a thread interrupted in Titania's own code: walk host frames with their DWARF CFI up to the
+ * first PE frame and recover the registers the PE unwinder needs there */
+struct host_walk { CONTEXT *ctx; char *line; int *len; int cap; DWORD64 prev_cfa; bool found; int frames; };
+static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
+{
+    host_walk *w = (host_walk *)arg;
+    DWORD64 ip = (DWORD64)_Unwind_GetIP(uc);
+    if (!ip || ++w->frames > 64) return _URC_END_OF_STACK;
+    DWORD64 base; bool known = false;
+    lookup_entry(ip, &base, &known);
+    if (known) {
+        CONTEXT *c = w->ctx;
+        c->Rip = ip; c->Rsp = w->prev_cfa;
+        c->Rbx = _Unwind_GetGR(uc, 3); c->Rsi = _Unwind_GetGR(uc, 4); c->Rdi = _Unwind_GetGR(uc, 5); c->Rbp = _Unwind_GetGR(uc, 6);
+        c->R12 = _Unwind_GetGR(uc, 12); c->R13 = _Unwind_GetGR(uc, 13); c->R14 = _Unwind_GetGR(uc, 14); c->R15 = _Unwind_GetGR(uc, 15);
+        w->found = true;
+        return _URC_END_OF_STACK;
+    }
+    { Dl_info di; if (*w->len < w->cap - 80 && dladdr((void *)ip, &di)) *w->len += snprintf(w->line + *w->len, w->cap - *w->len, " <%s:%#lx %s>", strrchr(di.dli_fname, 0x2f) ? strrchr(di.dli_fname, 0x2f) + 1 : di.dli_fname, (unsigned long)(ip - (DWORD64)di.dli_fbase), di.dli_sname ? di.dli_sname : ""); }
+    w->prev_cfa = (DWORD64)_Unwind_GetCFA(uc);
+    return _URC_NO_REASON;
+}
+/* PE frames from a context, appended to a log line */
+static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
+{
+    for (int depth = 0; depth < 24 && *len < cap - 64; depth++) {
+        tt_module *m = tt_find_module_by_addr((void *)ctx.Rip);
+        if (m) *len += snprintf(line + *len, cap - *len, " %s+%#llx", m->name, (unsigned long long)(ctx.Rip - (DWORD64)m->base));
+        else *len += snprintf(line + *len, cap - *len, " %#llx", (unsigned long long)ctx.Rip);
+        DWORD64 base; bool known;
+        lookup_entry(ctx.Rip, &base, &known);
+        if (!known) break;
+        CONTEXT next; DISPATCHER_CONTEXT dc = {};
+        if (!unwind_step(UNW_FLAG_NHANDLER, &ctx, &next, &dc) || !next.Rip) break;
+        ctx = next;
+    }
+}
+static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
+{
+    (void)sig; (void)si;
+    unsigned long gs = 0;
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
+    if (!gs) return;
+    CONTEXT ctx; ucontext_to_context((ucontext_t *)ucv, &ctx);
+    char line[1024]; int len = snprintf(line, sizeof line, "thread %d:", (int)syscall(SYS_gettid));
+    DWORD64 base0; bool known0;
+    lookup_entry(ctx.Rip, &base0, &known0);
+    if (!known0) {
+        len += snprintf(line + len, sizeof line - len, " (in titania %#llx)", (unsigned long long)ctx.Rip);
+        host_walk w = { &ctx, line, &len, (int)sizeof line, 0, false, 0 };
+        _Unwind_Backtrace(host_frame, &w);
+        if (!w.found) { tt_log("%s\n", line); return; }
+    }
+    pe_frames(ctx, line, &len, (int)sizeof line);
+    tt_log("%s\n", line);
+}
+void tt_dump_thread_stacks(void)
+{
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (!t->finished) syscall(SYS_tgkill, getpid(), t->tid, SIG_STACKDUMP);
+    pthread_mutex_unlock(&tt_threads_lock);
+}
+
 void tt_seh_init(void)
 {
     static bool done;
     if (done) return;
     done = true;
+    {
+        struct sigaction sd; memset(&sd, 0, sizeof sd);
+        sd.sa_sigaction = stackdump_handler; sd.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigaction(SIG_STACKDUMP, &sd, NULL);
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault_handler;

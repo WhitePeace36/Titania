@@ -1,0 +1,261 @@
+/*
+ * version.dll: version resources.
+ *
+ * GetFileVersionInfo reads RT_VERSION straight from the PE file on disk. Titania's builtin DLLs
+ * have no files: for them a version block is synthesised with the Windows 10 22H2 file version
+ * (10.0.19041.x, matching the build GetVersionEx reports), which is what programs that check
+ * kernel32.dll's version expect. VerQueryValue walks the VS_VERSIONINFO tree; the ANSI variant
+ * converts strings into the spare half of the buffer, as Windows does.
+ */
+#include "titania.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <wctype.h>
+#include <algorithm>
+#include <unistd.h>
+#include <string>
+#include <vector>
+
+extern bool tt_is_builtin_dll(const char *lname);
+
+namespace {
+/* ---- reading RT_VERSION from a PE file */
+bool read_file(const char *path, std::vector<uint8_t> &out)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size < 64 || st.st_size > (1LL << 31)) { close(fd); return false; }
+    out.resize((size_t)st.st_size);
+    size_t got = 0;
+    while (got < out.size()) { ssize_t r = read(fd, out.data() + got, out.size() - got); if (r <= 0) break; got += (size_t)r; }
+    close(fd);
+    return got == out.size();
+}
+template <class T> bool rd(const std::vector<uint8_t> &f, size_t off, T *v) { if (off + sizeof(T) > f.size()) return false; memcpy(v, f.data() + off, sizeof(T)); return true; }
+/* the file offset of an RVA */
+bool rva_to_off(const std::vector<uint8_t> &f, uint32_t sec_off, int nsec, uint32_t rva, size_t *off)
+{
+    for (int i = 0; i < nsec; i++) {
+        uint32_t vaddr, vsize, raw, rawsize;
+        size_t s = sec_off + (size_t)i * 40;
+        if (!rd(f, s + 12, &vaddr) || !rd(f, s + 8, &vsize) || !rd(f, s + 20, &raw) || !rd(f, s + 16, &rawsize)) return false;
+        uint32_t size = vsize > rawsize ? vsize : rawsize;
+        if (rva >= vaddr && rva < vaddr + size) { *off = raw + (rva - vaddr); return true; }
+    }
+    return false;
+}
+bool version_resource(const std::vector<uint8_t> &f, std::vector<uint8_t> &out)
+{
+    uint32_t pe; uint16_t nsec, optsize, magic;
+    if (f.size() < 64 || f[0] != 'M' || f[1] != 'Z' || !rd(f, 0x3C, &pe) || !rd(f, pe + 6, &nsec) || !rd(f, pe + 20, &optsize) || !rd(f, pe + 24, &magic)) return false;
+    size_t dd = pe + 24 + (magic == 0x20B ? 112 : 96);   /* the data directories */
+    uint32_t res_rva, res_size;
+    if (!rd(f, dd + 2 * 8, &res_rva) || !rd(f, dd + 2 * 8 + 4, &res_size) || !res_rva) return false;
+    uint32_t sec_off = pe + 24 + optsize;
+    size_t root;
+    if (!rva_to_off(f, sec_off, nsec, res_rva, &root)) return false;
+    /* type 16 (RT_VERSION) -> first name -> first language */
+    auto find = [&](size_t dir, bool by_id, uint32_t id, size_t *child) {
+        uint16_t named, ids;
+        if (!rd(f, dir + 12, &named) || !rd(f, dir + 14, &ids)) return false;
+        for (int i = 0; i < named + ids; i++) {
+            uint32_t name, data;
+            if (!rd(f, dir + 16 + (size_t)i * 8, &name) || !rd(f, dir + 20 + (size_t)i * 8, &data)) return false;
+            if (by_id && ((name & 0x80000000) || name != id)) continue;
+            *child = root + (data & 0x7FFFFFFF);
+            return true;
+        }
+        return false;
+    };
+    size_t t, n, l;
+    if (!find(root, true, 16, &t) || !find(t, false, 0, &n) || !find(n, false, 0, &l)) return false;
+    uint32_t data_rva, data_size;
+    size_t data_off;
+    if (!rd(f, l, &data_rva) || !rd(f, l + 4, &data_size) || !rva_to_off(f, sec_off, nsec, data_rva, &data_off) || data_off + data_size > f.size()) return false;
+    out.assign(f.begin() + (long)data_off, f.begin() + (long)(data_off + data_size));
+    return true;
+}
+
+/* ---- building a VS_VERSIONINFO */
+struct node { std::u16string key; std::vector<uint8_t> value; bool text; std::vector<node> children; };
+void align4(std::vector<uint8_t> &o) { while (o.size() % 4) o.push_back(0); }
+void emit(const node &n, std::vector<uint8_t> &o)
+{
+    size_t start = o.size();
+    uint16_t hdr[3] = { 0, (uint16_t)(n.text ? n.value.size() / 2 : n.value.size()), (uint16_t)(n.text ? 1 : 0) };
+    o.insert(o.end(), (uint8_t *)hdr, (uint8_t *)hdr + 6);
+    const uint8_t *k = (const uint8_t *)n.key.c_str();
+    o.insert(o.end(), k, k + (n.key.size() + 1) * 2);
+    align4(o);
+    o.insert(o.end(), n.value.begin(), n.value.end());
+    align4(o);
+    for (const node &c : n.children) { emit(c, o); align4(o); }
+    uint16_t len = (uint16_t)(o.size() - start);
+    memcpy(&o[start], &len, 2);
+}
+node str(const char16_t *k, const std::string &v)
+{
+    tt::U16 w(v.c_str());
+    node n; n.key = k; n.text = true;
+    const uint8_t *p = (const uint8_t *)w.c_str();
+    n.value.assign(p, p + (tt_wcslen(w.c_str()) + 1) * 2);
+    return n;
+}
+std::vector<uint8_t> synth(const std::string &file)
+{
+    const uint32_t ms = (10u << 16) | 0, ls = (19041u << 16) | 3636;
+    node root; root.key = u"VS_VERSION_INFO"; root.text = false;
+    uint32_t fixed[13] = { 0xFEEF04BD, 0x10000, ms, ls, ms, ls, 0x3F, 0, 0x40004 /* VOS_NT_WINDOWS32 */, 2 /* VFT_DLL */, 0, 0, 0 };
+    root.value.assign((uint8_t *)fixed, (uint8_t *)fixed + sizeof fixed);
+    node sfi; sfi.key = u"StringFileInfo"; sfi.text = true;
+    node table; table.key = u"040904B0"; table.text = true;
+    table.children = { str(u"CompanyName", "Titania"), str(u"FileDescription", "Titania builtin " + file),
+                       str(u"FileVersion", "10.0.19041.3636 (Titania)"), str(u"InternalName", file), str(u"OriginalFilename", file),
+                       str(u"ProductName", "Titania"), str(u"ProductVersion", "10.0.19041.3636") };
+    sfi.children = { table };
+    node vfi; vfi.key = u"VarFileInfo"; vfi.text = true;
+    node tr; tr.key = u"Translation"; tr.text = false;
+    uint16_t lang[2] = { 0x0409, 0x04B0 }; tr.value.assign((uint8_t *)lang, (uint8_t *)lang + 4);
+    vfi.children = { tr };
+    root.children = { sfi, vfi };
+    std::vector<uint8_t> o;
+    emit(root, o);
+    return o;
+}
+
+/* the version block of a file, or false with the error set */
+bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
+{
+    if (!file || !*file) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    tt::U8 name(file);
+    std::string n = name.c_str();
+    size_t slash = n.find_last_of("\\/");
+    std::string base = slash == std::string::npos ? n : n.substr(slash + 1), lbase;
+    for (char c : base) lbase += (char)tolower((unsigned char)c);
+    std::string stem = lbase.size() > 4 && lbase.compare(lbase.size() - 4, 4, ".dll") == 0 ? lbase.substr(0, lbase.size() - 4) : lbase;
+    char *u = tt_win_to_unix(n.c_str());
+    std::vector<uint8_t> f;
+    bool have_file = u && read_file(u, f);
+    free(u);
+    if (!have_file && slash == std::string::npos) {   /* a bare name: the module search path */
+        typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
+        WCHAR full[1024];
+        if (((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(nullptr, file, nullptr, 1024, full, nullptr)) {
+            tt::U8 fu(full); char *uu = tt_win_to_unix(fu.c_str());
+            have_file = uu && read_file(uu, f);
+            free(uu);
+        }
+    }
+    if (have_file && version_resource(f, out)) return true;
+    if (tt_is_builtin_dll(stem.c_str())) { out = synth(base); return true; }
+    tt_set_last_error(have_file ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 2);
+    return false;
+}
+
+/* ---- walking the tree */
+struct view { const uint8_t *p; uint16_t len, vlen, type; const char16_t *key; const uint8_t *value; const uint8_t *children; };
+bool parse(const uint8_t *p, const uint8_t *end, view *v)
+{
+    if (p + 6 > end) return false;
+    memcpy(&v->len, p, 2); memcpy(&v->vlen, p + 2, 2); memcpy(&v->type, p + 4, 2);
+    if (v->len < 6 || p + v->len > end) return false;
+    v->p = p; v->key = (const char16_t *)(p + 6);
+    const uint8_t *q = p + 6;
+    while (q + 1 < p + v->len && (q[0] || q[1])) q += 2;
+    q += 2;
+    q = p + ((q - p + 3) & ~3);
+    v->value = q;
+    size_t vbytes = v->type == 1 ? (size_t)v->vlen * 2 : v->vlen;
+    const uint8_t *c = q + vbytes;
+    v->children = p + ((c - p + 3) & ~3);
+    return true;
+}
+bool key_eq(const char16_t *k, const std::u16string &want)
+{
+    size_t i = 0;
+    for (; k[i] && i < want.size(); i++) if (towlower(k[i]) != towlower(want[i])) return false;
+    return !k[i] && i == want.size();
+}
+bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val, UINT *len, bool *text)
+{
+    view v;
+    uint16_t total; memcpy(&total, block, 2);
+    const uint8_t *end = block + total;
+    if (!parse(block, end, &v)) return false;
+    size_t pos = 0;
+    while (pos < path.size() && path[pos] == u'\\') pos++;
+    while (pos < path.size()) {
+        size_t next = path.find(u'\\', pos);
+        std::u16string part = path.substr(pos, next == std::u16string::npos ? std::u16string::npos : next - pos);
+        pos = next == std::u16string::npos ? path.size() : next + 1;
+        if (part.empty()) continue;
+        const uint8_t *c = v.children, *cend = v.p + v.len;
+        bool found = false;
+        while (c + 6 <= cend) {
+            view cv;
+            if (!parse(c, cend, &cv)) break;
+            if (key_eq(cv.key, part)) { v = cv; found = true; break; }
+            c += (cv.len + 3) & ~3;
+        }
+        if (!found) return false;
+    }
+    *val = v.value; *len = v.vlen; *text = v.type == 1;
+    return true;
+}
+}
+
+static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle)
+{
+    if (handle) *handle = 0;
+    std::vector<uint8_t> b;
+    if (!block_of(file, b)) return 0;
+    return (DWORD)(b.size() * 2 + 4);   /* room for ANSI copies of the strings */
+}
+static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::U16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
+static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, void *data)
+{
+    (void)handle;
+    std::vector<uint8_t> b;
+    if (!data || !block_of(file, b)) return FALSE;
+    memset(data, 0, n);
+    memcpy(data, b.data(), std::min<size_t>(n, b.size()));
+    if (n < b.size() + 4) return TRUE;
+    memcpy((uint8_t *)data + b.size(), "FE2X", 4);   /* marks the spare half, like Windows */
+    return TRUE;
+}
+static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD handle, DWORD n, void *data) { tt::U16 w(file); return tt_GetFileVersionInfoW(file ? w.c_str() : nullptr, handle, n, data); }
+static WINAPI DWORD tt_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeW(f, h); }
+static WINAPI BOOL tt_GetFileVersionInfoExW(DWORD fl, LPCWSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoW(f, h, n, d); }
+static WINAPI DWORD tt_GetFileVersionInfoSizeExA(DWORD fl, LPCSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeA(f, h); }
+static WINAPI BOOL tt_GetFileVersionInfoExA(DWORD fl, LPCSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoA(f, h, n, d); }
+static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
+{
+    if (!block || !sub || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const uint8_t *v; UINT n; bool text;
+    if (!query((const uint8_t *)block, (const char16_t *)sub, &v, &n, &text)) { *out = nullptr; if (len) *len = 0; tt_set_last_error(1813); return FALSE; }
+    *out = (void *)v;
+    if (len) *len = n;   /* characters for strings, bytes for binary values */
+    return TRUE;
+}
+static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
+{
+    if (!block || !sub || !out) return FALSE;
+    tt::U16 w(sub);
+    const uint8_t *v; UINT n; bool text;
+    if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) { *out = nullptr; if (len) *len = 0; return FALSE; }
+    if (!text) { *out = (void *)v; if (len) *len = n; return TRUE; }
+    /* the ANSI copy lives at the same offset in the spare half */
+    uint16_t total; memcpy(&total, block, 2);
+    size_t off = (size_t)(v - (const uint8_t *)block);
+    char *dst = (char *)block + total + off / 2;
+    tt_utf16_to_utf8((const WCHAR *)v, -1, dst, (int)n * 2 + 1);
+    *out = dst;
+    if (len) *len = (UINT)strlen(dst) + 1;
+    return TRUE;
+}
+
+TT_EXPORTS("version", version,
+    TT_X(GetFileVersionInfoSizeW), TT_X(GetFileVersionInfoSizeA), TT_X(GetFileVersionInfoW), TT_X(GetFileVersionInfoA),
+    TT_X(GetFileVersionInfoSizeExW), TT_X(GetFileVersionInfoExW), TT_X(GetFileVersionInfoSizeExA), TT_X(GetFileVersionInfoExA),
+    TT_X(VerQueryValueW), TT_X(VerQueryValueA))

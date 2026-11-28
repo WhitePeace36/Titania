@@ -14,6 +14,9 @@
  *  - only standard/staging protocols are required. Optional ones are used when present.
  *    Nothing here is compositor specific; see docs/ARCHITECTURE.md for the KDE notes.
  */
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <limits.h>
 #include "user.h"
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -57,6 +60,8 @@ struct tt_wl_window {
     bool configured, shown, fullscreen, maximized, activated, resizable, decorated;
     int pending_w, pending_h;
     bool pending_fs, pending_max, pending_act;
+    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy; } gdi[3];   /* GDI content (tt_wl_present_surface) */
+    int gdi_last;           /* the buffer holding the latest frame, -1 none */
 };
 
 static struct {
@@ -188,6 +193,12 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
 static void attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
+    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b) {   /* what GDI drew last, scaled to the surface */
+        wl_surface_attach(ww->surface, ww->gdi[ww->gdi_last].b, 0, 0);
+        if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+        wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+        return;
+    }
     if (wl.viewporter) {
         if (!ww->bg) ww->bg = solid_buffer(0xFF000000, 1, 1);
         wl_surface_attach(ww->surface, ww->bg, 0, 0);
@@ -198,6 +209,54 @@ static void attach_background(struct tt_wl_window *ww)
         wl_surface_attach(ww->surface, ww->bg, 0, 0);
     }
     wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+}
+
+/* GDI window content: copied into one of three shm buffers (a free one: the compositor releases
+ * them) and committed with its damage */
+static void gdi_buf_release(void *d, struct wl_buffer *b) { (void)b; ((tt_wl_window::gdi_buf *)d)->busy = false; }
+static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
+static void gdi_buf_free(tt_wl_window::gdi_buf *g)
+{
+    if (g->b) wl_buffer_destroy(g->b);
+    if (g->px) munmap(g->px, g->size);
+    memset(g, 0, sizeof *g);
+}
+static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h)
+{
+    size_t size = (size_t)w * h * 4;
+    int fd = memfd_create("titania-gdi", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { if (fd >= 0) close(fd); return false; }
+    void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return false; }
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
+    g->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = false;
+    wl_buffer_add_listener(g->b, &gdi_buf_listener, g);
+    return true;
+}
+void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
+{
+    if (!ww || !wl.ok || !wl.shm || w <= 0 || h <= 0) return;
+    tt_wl_lock();
+    int pick = -1;
+    for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h) pick = i;
+    for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy) { gdi_buf_free(&ww->gdi[i]); if (gdi_buf_create(&ww->gdi[i], w, h)) pick = i; }
+    if (pick < 0) { tt_wl_unlock(); return; }   /* all three still on screen: the next frame brings this one */
+    tt_wl_window::gdi_buf *g = &ww->gdi[pick];
+    for (int y = 0; y < h; y++) memcpy(g->px + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
+    ww->gdi_last = pick;
+    if (ww->configured && ww->shown && ww->surface) {
+        g->busy = true;
+        wl_surface_attach(ww->surface, g->b, 0, 0);
+        if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+        if (damage && (ww->surf_w == w && ww->surf_h == h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
+        else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+        wl_surface_commit(ww->surface);
+    }
+    tt_wl_unlock();
+    flush();
 }
 
 /* Vulkan subsurface: scale the app-sized swapchain to the on-screen size when they differ
@@ -320,6 +379,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     struct tt_wl_window *ww = ((tt_wl_window*)calloc(1, sizeof *ww));
     ww->win = w;
     ww->scale = 1.0;
+    ww->gdi_last = -1;
     ww->app_w = ww->surf_w = w->client.right - w->client.left;
     ww->app_h = ww->surf_h = w->client.bottom - w->client.top;
     if (ww->app_w <= 0) ww->app_w = ww->surf_w = 1;
@@ -363,6 +423,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     ww->win = NULL;
+    for (int i = 0; i < 3; i++) gdi_buf_free(&ww->gdi[i]);
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
     if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
     if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);
@@ -461,6 +522,32 @@ void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display)
     tt_wl_unlock();
     flush();
     return s;
+}
+
+/* OpenGL frame pacing: a frame callback on the content subsurface, requested before the commit
+ * eglSwapBuffers makes. *flag becomes 1 (futex-woken) when the compositor wants the next frame.
+ * `flag` must stay valid until then (opengl.cpp never frees its surface records). */
+static void content_frame_done(void *data, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    uint32_t *f = (uint32_t *)data;
+    __atomic_store_n(f, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, f, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    wl_callback_destroy(cb);
+}
+static const struct wl_callback_listener content_frame_listener = { content_frame_done };
+bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag)
+{
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    bool ok = ww->vk_surface != NULL;
+    if (ok) {
+        __atomic_store_n(flag, 0, __ATOMIC_RELEASE);
+        struct wl_callback *cb = wl_surface_frame(ww->vk_surface);
+        wl_callback_add_listener(cb, &content_frame_listener, flag);
+    }
+    tt_wl_unlock();
+    return ok;
 }
 
 bool tt_wl_has_tearing_control(void) { return wl.tearing_mgr != NULL; }

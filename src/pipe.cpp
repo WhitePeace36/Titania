@@ -31,7 +31,7 @@ struct listener { std::string path; int fd; int refs; bool message; DWORD max_in
 pthread_mutex_t pipes_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<listener *> listeners;
 }
-struct tt_pipe { listener *l; bool server; bool message; DWORD read_mode; DWORD out_size, in_size, max_inst; };
+struct tt_pipe { listener *l; bool server; bool message; DWORD read_mode; DWORD out_size, in_size, max_inst; std::string name; /* as given after \\.\pipe\ */ };
 
 namespace {
 constexpr DWORD ERROR_PIPE_BUSY_ = 231, ERROR_PIPE_CONNECTED_ = 535, ERROR_PIPE_LISTENING_ = 536, ERROR_BROKEN_PIPE_ = 109;
@@ -95,7 +95,7 @@ void tt_pipe_release(tt_object *o)
     if (p->l) {
         tt::ScopedLock l(pipes_lock);
         if (!--p->l->refs) {
-            close(p->l->fd); unlink(p->l->path.c_str());
+            close(p->l->fd);   /* the socket file stays: an inheriting process may still listen (stale files are detected at creation) */
             for (size_t i = 0; i < listeners.size(); i++) if (listeners[i] == p->l) { listeners[i] = listeners.back(); listeners.pop_back(); break; }
             delete p->l;
         }
@@ -107,11 +107,11 @@ void tt_pipe_release(tt_object *o)
 
 static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
-    (void)timeout; (void)sa;
+    (void)timeout;
     char *u = wname ? tt_w2u(wname, -1) : NULL;
     const char *name = u ? strip_prefix(u) : NULL;
     if (!name || !*name) { free(u); tt_set_last_error(123 /* ERROR_INVALID_NAME */); return (HANDLE)(LONG_PTR)-1; }
-    std::string path = pipe_path(name);
+    std::string path = pipe_path(name), pname = name;
     free(u);
     bool message = pipe_mode & 0x4;   /* PIPE_TYPE_MESSAGE */
     listener *l = NULL;
@@ -139,9 +139,9 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = -1;
     o->u.file.overlapped = (open_mode & 0x40000000) != 0;
-    o->u.file.pipe = new tt_pipe{ l, true, message, pipe_mode & 0x2 /* PIPE_READMODE_MESSAGE */, out_size, in_size, max_inst };
+    o->u.file.pipe = new tt_pipe{ l, true, message, pipe_mode & 0x2 /* PIPE_READMODE_MESSAGE */, out_size, in_size, max_inst, pname };
     tt_set_last_error(0);
-    return tt_handle_alloc(o);
+    return tt_handle_alloc_sa(o, sa);
 }
 static WINAPI HANDLE tt_CreateNamedPipeA(const char *name, DWORD om, DWORD pm, DWORD mi, DWORD os, DWORD is, DWORD to, void *sa)
 {
@@ -211,7 +211,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD flags)
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = s;
     o->u.file.overlapped = (flags & 0x40000000) != 0;
-    o->u.file.pipe = new tt_pipe{ NULL, false, message, 0 /* byte read mode until SetNamedPipeHandleState */, 0, 0, 0 };
+    o->u.file.pipe = new tt_pipe{ NULL, false, message, 0 /* byte read mode until SetNamedPipeHandleState */, 0, 0, 0, name };
     tt_set_last_error(0);
     return tt_handle_alloc(o);
 }
@@ -226,7 +226,7 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
     DWORD waited = 0;
     for (;;) {
         struct stat st;
-        if (!stat(path.c_str(), &st) && S_ISSOCK(st.st_mode)) return TRUE;
+        if (!stat(path.c_str(), &st) && S_ISSOCK(st.st_mode) && (alive(path, false) || alive(path, true))) return TRUE;
         if (timeout == 0 || timeout == 1 /* NMPWAIT_NOWAIT */ || waited >= (timeout == 0xFFFFFFFF ? 0xFFFFFFFF : timeout)) break;
         usleep(10000); waited += 10;
         if (timeout != 0xFFFFFFFF && waited >= timeout) break;
@@ -344,6 +344,60 @@ static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, 
     ch(h);
     tt_set_last_error(e);
     return ok;
+}
+
+/* CreateProcess inheritance of named pipe ends: a server instance travels as its listening
+ * socket (flags 4), a client or connected end as its socket; flags 8: message pipe */
+bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags)
+{
+    tt_pipe *p = o->u.file.pipe;
+    if (!p) return false;
+    *flags = 16 | (p->message ? 8 : 0);   /* 16: a pipe end */
+    if (p->server && o->u.file.fd < 0) { *fd = p->l->fd; *path = p->l->path; *flags |= 4; }
+    else { *fd = o->u.file.fd; path->clear(); }
+    *path += '\n'; *path += p->name;   /* "<socket path>\n<pipe name>" */
+    return *fd >= 0;
+}
+tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool overlapped)
+{
+    std::string sock = packed ? packed : "", pname;
+    size_t nl = sock.find('\n');
+    if (nl != std::string::npos) { pname = sock.substr(nl + 1); sock.resize(nl); }
+    const char *path = sock.c_str();
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    o->u.file.overlapped = overlapped;
+    bool message = flags & 8;
+    if (flags & 4) {
+        listener *l = new listener{ path ? path : "", fd, 1, message, 255 };
+        { tt::ScopedLock lk(pipes_lock); listeners.push_back(l); }
+        o->u.file.fd = -1;
+        o->u.file.pipe = new tt_pipe{ l, true, message, message ? 2u : 0u, 4096, 4096, 255, pname };
+    } else {
+        o->u.file.fd = fd;
+        o->u.file.pipe = new tt_pipe{ NULL, false, message, 0, 0, 0, 0, pname };
+    }
+    return o;
+}
+
+/* GetFileInformationByHandleEx on a pipe end (a waiting server instance has no fd):
+ * FileBasicInfo (0), FileStandardInfo (1), FileNameInfo (2, "\<pipe name>" as NPFS reports it) */
+bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok)
+{
+    tt_pipe *p = o->u.file.pipe;
+    if (!p) return false;
+    *ok = TRUE;
+    uint8_t *b = (uint8_t *)buf;
+    if (cls == 0 && size >= 40) { memset(b, 0, 40); *(DWORD *)(b + 32) = 0x80; /* FILE_ATTRIBUTE_NORMAL */ }
+    else if (cls == 1 && size >= 24) { memset(b, 0, 24); *(LONGLONG *)b = p->in_size; *(DWORD *)(b + 16) = 1; }
+    else if (cls == 2 && size >= 4) {
+        std::string n = "\\" + p->name;
+        WCHAR *w = tt_u2w(n.c_str(), -1); DWORD l = (DWORD)tt_wcslen(w) * 2;
+        *(DWORD *)b = l;
+        if (size < 4 + l) { *ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
+        else memcpy(b + 4, w, l);
+        free(w);
+    } else { *ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); }
+    return true;
 }
 
 TT_EXPORTS("kernel32", pipes,

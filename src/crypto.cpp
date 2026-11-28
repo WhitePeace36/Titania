@@ -25,6 +25,7 @@
 #include <time.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <deque>
 
 namespace {
@@ -474,6 +475,8 @@ struct cert_store;
 struct cert {
     CERT_CONTEXT_ ctx;                 /* first: PCCERT_CONTEXT points here */
     LONG refs = 1;
+    std::vector<unsigned char> sha1_cache, md5_cache;   /* computed once (CertFindCertificateInStore runs often) */
+    pthread_mutex_t hash_lock = PTHREAD_MUTEX_INITIALIZER;
     X509 *x = nullptr;
     std::vector<unsigned char> der;
     CERT_INFO_ info{};
@@ -601,7 +604,17 @@ cert_store *system_store(const std::string &name)
     system_stores->push_back(s);
     return s;
 }
+void sha_of_uncached(const cert *c, const EVP_MD *md, std::vector<unsigned char> &out);
 void sha_of(const cert *c, const EVP_MD *md, std::vector<unsigned char> &out)
+{
+    cert *m = const_cast<cert *>(c);
+    std::vector<unsigned char> *cache = md == EVP_sha1() ? &m->sha1_cache : md == EVP_md5() ? &m->md5_cache : nullptr;
+    if (!cache) { sha_of_uncached(c, md, out); return; }
+    tt::ScopedLock l(m->hash_lock);
+    if (cache->empty()) sha_of_uncached(c, md, *cache);
+    out = *cache;
+}
+void sha_of_uncached(const cert *c, const EVP_MD *md, std::vector<unsigned char> &out)
 {
     unsigned char h[EVP_MAX_MD_SIZE]; unsigned l = 0;
     EVP_Digest(c->der.data(), c->der.size(), h, &l, md, NULL);
@@ -639,6 +652,19 @@ static WINAPI void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR 
 }
 static WINAPI void *tt_CertOpenSystemStoreW(ULONG_PTR prov, const WCHAR *name) { (void)prov; return name ? system_store(wstr8(name)) : NULL; }
 static WINAPI void *tt_CertOpenSystemStoreA(ULONG_PTR prov, const char *name) { (void)prov; return name ? system_store(name) : NULL; }
+/* CertControlStore: the stores here are snapshots that never change behind the caller's back, so
+ * RESYNC/COMMIT succeed at once and a change-notification event is accepted and never signalled. */
+static WINAPI BOOL tt_CertControlStore(void *s, DWORD flags, DWORD ctrl, const void *para)
+{
+    (void)flags; (void)para;
+    if (!as_store(s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    switch (ctrl) {
+    case 1: /* CERT_STORE_CTRL_RESYNC */ case 2: /* NOTIFY_CHANGE */ case 3: /* COMMIT */
+    case 4: /* AUTO_RESYNC */ case 5: /* CANCEL_NOTIFY */
+        return TRUE;
+    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;   /* Windows: E_INVALIDARG */
+    }
+}
 static WINAPI void *tt_CertDuplicateStore(void *s) { cert_store *x = as_store(s); if (x) __atomic_add_fetch(&x->refs, 1, __ATOMIC_ACQ_REL); return s; }
 static WINAPI BOOL tt_CertCloseStore(void *s, DWORD flags)
 {
@@ -717,8 +743,16 @@ static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flag
     (void)flags; (void)prio;
     cert_store *c = as_store(coll), *s = as_store(sib);
     if (!c || !s) return FALSE;
-    tt::ScopedLock l(s->lock);
-    for (cert *x : s->certs) { tt::ScopedLock l2(c->lock); c->certs.push_back(cert_addref(x)); }
+    if (c == s) return TRUE;
+    std::vector<cert *> add;   /* one lock at a time: no lock-order inversion between stores */
+    { tt::ScopedLock l(s->lock); for (cert *x : s->certs) add.push_back(cert_addref(x)); }
+    tt::ScopedLock l2(c->lock);
+    /* one entry per certificate: ROOT and AuthRoot are the same store here, and a context that
+     * appeared twice would make CertEnum/CertFind(prev) cycle between its two positions forever */
+    for (cert *x : add) {
+        if (std::find(c->certs.begin(), c->certs.end(), x) != c->certs.end()) { cert_release(x); continue; }
+        c->certs.push_back(x);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_CertGetCertificateContextProperty(const CERT_CONTEXT_ *ctx, DWORD id, void *data, DWORD *len)
@@ -814,8 +848,20 @@ static WINAPI DWORD tt_CertNameToStrW(DWORD enc, const BLOB_ *name, DWORD type, 
 static WINAPI const CERT_CONTEXT_ *tt_CertFindCertificateInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CERT_CONTEXT_ *prev)
 {
     (void)enc; (void)fflags;
-    for (const CERT_CONTEXT_ *c = tt_CertEnumCertificatesInStore(s, prev); c; c = tt_CertEnumCertificatesInStore(s, c)) {
-        cert *x = as_cert(c); bool m = false;
+    cert_store *st = as_store(s);
+    if (!st) { tt_set_last_error((DWORD)E_INVALIDARG); return NULL; }
+    std::vector<cert *> snap;   /* one pass over a snapshot: no lock per step, no search for prev per step */
+    {
+        tt::ScopedLock l(st->lock);
+        size_t i = 0;
+        if (prev) { for (; i < st->certs.size(); i++) if (&st->certs[i]->ctx == prev) { i++; break; } }
+        for (; i < st->certs.size(); i++) snap.push_back(cert_addref(st->certs[i]));
+    }
+    if (prev) cert_release(as_cert(prev));
+    const CERT_CONTEXT_ *found = NULL;
+    for (cert *x : snap) {
+        const CERT_CONTEXT_ *c = &x->ctx; bool m = false;
+        if (found) { cert_release(x); continue; }
         switch (type) {
         case 0: m = true; break;                                                                  /* CERT_FIND_ANY */
         case 0x10000: case 0x40000: case 0x80000 + 0: {                                          /* SHA1_HASH / MD5_HASH */
@@ -839,10 +885,10 @@ static WINAPI const CERT_CONTEXT_ *tt_CertFindCertificateInStore(void *s, DWORD 
         case 0xD0000: { const CERT_CONTEXT_ *o = (const CERT_CONTEXT_ *)para; m = o && o->cbCertEncoded == c->cbCertEncoded && !memcmp(o->pbCertEncoded, c->pbCertEncoded, c->cbCertEncoded); break; }
         default: break;
         }
-        if (m) return c;
+        if (m) found = c; else cert_release(x);   /* the found one keeps its reference for the caller */
     }
-    tt_set_last_error((DWORD)CRYPT_E_NOT_FOUND);
-    return NULL;
+    if (!found) tt_set_last_error((DWORD)CRYPT_E_NOT_FOUND);
+    return found;
 }
 static WINAPI LONG tt_CertVerifyTimeValidity(const FT_ *t, const CERT_INFO_ *i)
 {
@@ -1184,7 +1230,7 @@ TT_EXPORTS("advapi32", capi,
     TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetUserKey),
     TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW))
 TT_EXPORTS("crypt32", crypt32,
-    TT_X(CertOpenStore), TT_X(CertOpenSystemStoreW), TT_X(CertOpenSystemStoreA), TT_X(CertDuplicateStore), TT_X(CertCloseStore),
+    TT_X(CertOpenStore), TT_X(CertOpenSystemStoreW), TT_X(CertOpenSystemStoreA), TT_X(CertDuplicateStore), TT_X(CertCloseStore), TT_X(CertControlStore),
     TT_X(CertEnumCertificatesInStore), TT_X(CertDuplicateCertificateContext), TT_X(CertFreeCertificateContext),
     TT_X(CertCreateCertificateContext), TT_X(CertAddEncodedCertificateToStore), TT_X(CertAddCertificateContextToStore),
     TT_X(CertDeleteCertificateFromStore), TT_X(CertAddStoreToCollection), TT_X(CertGetCertificateContextProperty),
@@ -1197,3 +1243,10 @@ TT_EXPORTS("crypt32", crypt32,
     TT_X(CryptProtectData), TT_X(CryptUnprotectData), TT_X(CryptProtectMemory), TT_X(CryptUnprotectMemory))
 TT_EXPORTS("ncrypt", ncrypt, TT_X(NCryptOpenStorageProvider), TT_X(NCryptFreeObject), TT_X(NCryptOpenKey), TT_X(NCryptIsKeyHandle))
 TT_EXPORTS("wintrust", wintrust, TT_X(WinVerifyTrust), TT_X(WinVerifyTrustEx))
+
+/* SHA-256 for other subsystems (AppContainer SIDs) */
+bool tt_sha256(const void *data, size_t n, uint8_t out[32])
+{
+    unsigned int len = 32;
+    return EVP_Digest(data, n, out, &len, EVP_sha256(), NULL) == 1 && len == 32;
+}

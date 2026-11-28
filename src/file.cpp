@@ -40,7 +40,9 @@ void tt_file_object_destroy(tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) {
         extern void tt_pipe_release(tt_object *o);
+        if (o->u.file.watch) tt_dirwatch_destroy(o);   /* completes a pending ReadDirectoryChangesW */
         if (o->u.file.pipe) tt_pipe_release(o);
+        if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
         if (o->u.file.fd > 2) close(o->u.file.fd);
         if (o->u.file.delete_on_close && o->u.file.path) { if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path); }
         free(o->u.file.path);
@@ -48,6 +50,8 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
         free(o->u.find.dirpath); free(o->u.find.pattern);
     } else if (o->type == TT_OBJ_MAPPING) {
+        extern void tt_named_section_release(int fd, const char *name);
+        if (o->u.mapping.fd >= 0 && o->name) tt_named_section_release(o->u.mapping.fd, o->name);   /* named sections only carry a name */
         if (o->u.mapping.fd >= 0) close(o->u.mapping.fd);
     }
 }
@@ -144,8 +148,9 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
     return tt_handle_alloc(o);
 }
 
-static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)sa; (void)t; return create_file(n, a, s, d, f); }
-static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)sa; (void)t; char *p = tt_w2u(n, -1); HANDLE h = create_file(p, a, s, d, f); free(p); return h; }
+static HANDLE inherit_from(HANDLE h, const void *sa) { if (h != INVALID_HANDLE_VALUE && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1); return h; }
+static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; DWORD e; HANDLE h = create_file(n, a, s, d, f); e = tt_get_last_error(); inherit_from(h, sa); tt_set_last_error(e); return h; }
+static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; char *p = tt_w2u(n, -1); HANDLE h = create_file(p, a, s, d, f); free(p); DWORD e = tt_get_last_error(); inherit_from(h, sa); tt_set_last_error(e); return h; }
 typedef struct { DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags; void *lpSecurityAttributes; HANDLE hTemplateFile; } CREATEFILE2_EXTENDED_PARAMETERS;
 static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATEFILE2_EXTENDED_PARAMETERS *ep)
 { char *p = tt_w2u(n, -1); HANDLE h = create_file(p, a, s, d, ep ? ep->dwFileFlags : 0); free(p); return h; }
@@ -170,6 +175,7 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
+    if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
     bool seek = ov && seekable(fd);
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
     ssize_t r;
@@ -191,6 +197,11 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
+    if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
+    if (fd > 2 && !o->u.file.pipe) {   /* a duplicate made without write rights */
+        DWORD a = tt_handle_access(h);
+        if (a && !(a & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { if (written) *written = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
     bool seek = ov && fd > 2 && seekable(fd);
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     ssize_t r;
@@ -232,7 +243,7 @@ static void nt_signal(HANDLE ev)
 {
     if (!ev) return;
     tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
-    if (e) { pthread_mutex_lock(&tt_sync_lock); e->u.event.signaled = true; tt_signal_object_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); }
+    if (e) { pthread_mutex_lock(&tt_sync_lock); tt_event_set_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); }
 }
 static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
                                       ULONG len, LONGLONG *off, ULONG *key)
@@ -352,9 +363,11 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
 static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf, DWORD size)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
-    struct stat st; fstat(fd, &st);
+    extern bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok);
     BOOL ok = TRUE;
+    if (o && o->u.file.pipe && buf && tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    struct stat st; fstat(fd, &st);
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
         unix_to_ft(&st.st_ctim, &ft); memcpy(b, &ft, 8); unix_to_ft(&st.st_atim, &ft); memcpy(b + 8, &ft, 8);
@@ -697,12 +710,24 @@ static WINAPI BOOL tt_FindClose(HANDLE h) { return tt_handle_close(h); }
 
 static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {
-    (void)sa;
     uint64_t size = ((uint64_t)hi << 32) | lo;
     int fd;
+    bool existed = false;
+    if (file == INVALID_HANDLE_VALUE && name && *name) {   /* named pagefile section: shared with other processes */
+        DWORD err = 0; uint64_t real = 0;
+        fd = tt_named_section(name, size, true, &existed, &real, &err);
+        if (fd < 0) { tt_set_last_error(err); return NULL; }
+        size = real;
+        tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+        o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
+        o->name = strdup(name);
+        HANDLE h = tt_handle_alloc_sa(o, sa);
+        tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
+        return h;
+    }
     if (file == INVALID_HANDLE_VALUE) {
-        if (name) { tt_object *ex = NULL; (void)ex; }
-        fd = memfd_create(name ? name : "titania-mapping", MFD_CLOEXEC);
+        if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        fd = memfd_create("titania-mapping", MFD_CLOEXEC);
         if (fd < 0 || ftruncate(fd, (off_t)size) != 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (fd >= 0) close(fd); return NULL; }
     } else {
         tt::Ref f = tt::handle(file, TT_OBJ_FILE);
@@ -714,8 +739,23 @@ static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DW
     }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
-    if (name) o->name = strdup(name);
-    return tt_handle_alloc(o);
+    tt_set_last_error(0);
+    return tt_handle_alloc_sa(o, sa);   /* file-backed sections keep any name process-private */
+}
+static WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name)
+{
+    (void)access;
+    if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    bool existed; uint64_t size = 0; DWORD err = 0;
+    int fd = tt_named_section(name, 0, false, &existed, &size, &err);
+    if (fd < 0) { tt_set_last_error(err); return NULL; }
+    tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+    o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = 0x04;
+    o->name = strdup(name);
+    HANDLE h = tt_handle_alloc(o);
+    if (inherit) tt_handle_set_flags(h, 1, 1);
+    tt_handle_set_access(h, tt_section_access(access));
+    return h;
 }
 static WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n) { char *a = tt_w2u(n, -1); HANDLE h = tt_CreateFileMappingA(f, sa, p, hi, lo, a); free(a); return h; }
 static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
@@ -724,38 +764,58 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     off_t off = ((off_t)hi << 32) | lo;
     if (!n) n = o->u.mapping.size - off;
+    DWORD granted = tt_handle_access(h);   /* a handle duplicated with fewer rights maps only what it may */
+    if (granted && (((access & 0x2) && !(granted & 0x2)) || ((access & 0x4) && !(granted & 0x4)) || ((access & 0x20) && !(granted & 0x8)))) {
+        tt_set_last_error(ERROR_ACCESS_DENIED); return NULL;
+    }
     int prot = PROT_READ, flags = MAP_SHARED;
+    /* FILE_MAP_WRITE wins over FILE_MAP_COPY (0x1, also part of FILE_MAP_ALL_ACCESS): copy-on-write
+     * only when write access is not requested */
     if (access & 0x2 /* FILE_MAP_WRITE */) prot |= PROT_WRITE;
-    if (access & 0x1 /* FILE_MAP_COPY */) { flags = MAP_PRIVATE; prot |= PROT_WRITE; }
+    else if (access & 0x1 /* FILE_MAP_COPY */) { flags = MAP_PRIVATE; prot |= PROT_WRITE; }
     if (access & 0x20 /* FILE_MAP_EXECUTE */) prot |= PROT_EXEC;
-    void *p = mmap(addr, n, prot, flags | (addr ? MAP_FIXED_NOREPLACE : 0), o->u.mapping.fd, off);
+    void *p;
+    if (addr) p = mmap(addr, n, prot, flags | MAP_FIXED_NOREPLACE, o->u.mapping.fd, off);
+    else {   /* views start on the 64 KiB allocation granularity, as on Windows (Chromium rounds down to find them) */
+        size_t span = ((n + 0xFFF) & ~0xFFFul) + 0x10000;
+        uint8_t *raw = (uint8_t *)mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (raw == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        uint8_t *al = (uint8_t *)(((uintptr_t)raw + 0xFFFF) & ~0xFFFFul);
+        p = mmap(al, n, prot, flags | MAP_FIXED, o->u.mapping.fd, off);
+        uint8_t *vend = al + ((n + 0xFFF) & ~0xFFFul);
+        if (al > raw) munmap(raw, (size_t)(al - raw));
+        if (raw + span > vend) munmap(vend, (size_t)(raw + span - vend));
+        if (p == MAP_FAILED) munmap(al, (size_t)(vend - al));
+    }
     if (p == MAP_FAILED) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
     tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, (prot & PROT_WRITE) ? 0x04 : 0x02, 0x40000 /* MEM_MAPPED */, p);
+    if (tt_debug > 1) TT_TRACE("MapViewOfFile -> %p (%#zx)\n", p, (size_t)n);
     return p;
 }
 static WINAPI void *tt_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n) { return tt_MapViewOfFileEx(h, access, hi, lo, n, NULL); }
 static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
 {
-    /* query our region table for the size */
-    typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; WORD PartitionId; SIZE_T RegionSize; DWORD State, Protect, Type; } MBI;
-    MBI mbi; memset(&mbi, 0, sizeof mbi);
-    auto vq = (SIZE_T (WINAPI *)(const void *, MBI *, SIZE_T))tt_builtin_lookup("kernel32", "VirtualQuery");
-    if (vq(p, &mbi, sizeof mbi) && mbi.RegionSize) munmap((void *)p, mbi.RegionSize);
+    /* only a view we mapped, and only its own extent: a stale or wrong address must not take
+     * whatever is mapped there now (a thread's TEB, for one) */
+    extern bool tt_memory_view_size(const void *p, size_t *size);
+    size_t n = 0;
+    if (!tt_memory_view_size(p, &n)) { TT_TRACE("UnmapViewOfFile(%p): not a view\n", p); { static int n; extern void tt_relay_dump(int); if (getenv("TITANIA_RELAY") && n++ < 2) tt_relay_dump(60); } tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
+    munmap((void *)p, n);
     tt_memory_unregister((void *)p);
     return TRUE;
 }
 static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f) { (void)f; return tt_UnmapViewOfFile(p); }
 static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n) { msync((void *)((uintptr_t)p & ~0xFFFul), n ? n : 4096, MS_ASYNC); return TRUE; }
-static WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n) { (void)a; (void)i; (void)n; tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+static WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n) { char *u = n ? tt_w2u(n, -1) : NULL; HANDLE h = tt_OpenFileMappingA(a, i, u); free(u); return h; }
 
 /* ------------------------------------------------------------------ pipes (anonymous) */
 
 static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
 {
-    (void)sa; (void)sz;
+    (void)sz;
     int fds[2];
     if (pipe2(fds, O_CLOEXEC)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-    *r = tt_handle_alloc(file_obj(fds[0], NULL)); *w = tt_handle_alloc(file_obj(fds[1], NULL));
+    *r = tt_handle_alloc_sa(file_obj(fds[0], NULL), sa); *w = tt_handle_alloc_sa(file_obj(fds[1], NULL), sa);
     return TRUE;
 }
 
@@ -792,5 +852,5 @@ TT_EXPORTS("kernel32", file,
     TT_X(GetVolumeInformationW),
     TT_X(FindFirstFileA), TT_X(FindFirstFileW), TT_X(FindFirstFileExA), TT_X(FindFirstFileExW), TT_X(FindNextFileA), TT_X(FindNextFileW), TT_X(FindClose),
     TT_X(CreateFileMappingA), TT_X(CreateFileMappingW), TT_X(MapViewOfFile), TT_X(MapViewOfFileEx), TT_X(UnmapViewOfFile),
-    TT_X(UnmapViewOfFileEx), TT_X(FlushViewOfFile), TT_X(OpenFileMappingW),
+    TT_X(UnmapViewOfFileEx), TT_X(FlushViewOfFile), TT_X(OpenFileMappingW), TT_X(OpenFileMappingA),
     TT_X(CreatePipe), TT_X(WriteConsoleA), TT_X(WriteConsoleW), TT_X(ReadConsoleA))

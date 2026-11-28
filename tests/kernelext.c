@@ -9,6 +9,8 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <objbase.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -145,6 +147,78 @@ int main(int argc, char **argv)
     CHECK(!InitializeProcThreadAttributeList(NULL, 2, 0, &asz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && asz > 0);
     GROUP_AFFINITY ga; CHECK(GetThreadGroupAffinity(GetCurrentThread(), &ga) && ga.Mask != 0 && ga.Group == 0);
     ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi); CHECK(lo < (ULONG_PTR)&lo && (ULONG_PTR)&lo < hi);
+
+    /* FindStringOrdinal (.NET's ordinal string search) */
+    CHECK(FindStringOrdinal(FIND_FROMSTART, L"abcabc", -1, L"bc", -1, FALSE) == 1);
+    CHECK(FindStringOrdinal(FIND_FROMEND, L"abcabc", -1, L"bc", -1, FALSE) == 4);
+    CHECK(FindStringOrdinal(FIND_STARTSWITH, L"Hello", -1, L"HE", -1, TRUE) == 0);
+    CHECK(FindStringOrdinal(FIND_STARTSWITH, L"Hello", -1, L"HE", -1, FALSE) == -1 && GetLastError() == ERROR_SUCCESS);
+    CHECK(FindStringOrdinal(FIND_ENDSWITH, L"file.TXT", -1, L".txt", -1, TRUE) == 4);
+    CHECK(FindStringOrdinal(FIND_FROMSTART, L"straße Été", -1, L"éTÉ", -1, TRUE) == 7);   /* Unicode upper case, not the C locale */
+    CHECK(FindStringOrdinal(FIND_FROMSTART, L"abc", 3, L"abcd", 4, FALSE) == -1);
+    CHECK(FindStringOrdinal(FIND_FROMSTART | FIND_FROMEND, L"abc", -1, L"a", -1, FALSE) == -1 && GetLastError() == ERROR_INVALID_FLAGS);
+
+    /* an image's data section is read/write (V8 makes its flags page read-only and checks that) */
+    {
+        static char data_page[8192] = { 1 };
+        MEMORY_BASIC_INFORMATION mi; DWORD old = 0;
+        char *pg = (char *)(((ULONG_PTR)data_page + 4095) & ~(ULONG_PTR)4095);
+        CHECK(VirtualQuery(pg, &mi, sizeof mi) && mi.Protect == PAGE_READWRITE && mi.Type == MEM_IMAGE);
+        CHECK(VirtualProtect(pg, 4096, PAGE_READONLY, &old) && old == PAGE_READWRITE);
+        CHECK(VirtualProtect(pg, 4096, PAGE_READWRITE, &old) && old == PAGE_READONLY);
+        pg[0] = 2;
+    }
+    /* V8's pattern: reserve, commit overlapping pieces, then protect across them */
+    {
+        char *r = (char *)VirtualAlloc(NULL, 16 * 4096, MEM_RESERVE, PAGE_NOACCESS);
+        DWORD old = 0; MEMORY_BASIC_INFORMATION mi;
+        CHECK(r && VirtualAlloc(r + 2 * 4096, 4 * 4096, MEM_COMMIT, PAGE_READWRITE) == r + 2 * 4096);
+        CHECK(VirtualAlloc(r + 4 * 4096, 5 * 4096, MEM_COMMIT, PAGE_READWRITE) == r + 4 * 4096);   /* spans the split */
+        CHECK(VirtualProtect(r + 3 * 4096, 5 * 4096, PAGE_EXECUTE_READ, &old) && old == PAGE_READWRITE);
+        CHECK(VirtualQuery(r + 6 * 4096, &mi, sizeof mi) && mi.Protect == PAGE_EXECUTE_READ && mi.State == MEM_COMMIT);
+        CHECK(VirtualQuery(r + 8 * 4096, &mi, sizeof mi) && mi.Protect == PAGE_READWRITE);
+        CHECK(VirtualProtect(r + 3 * 4096, 5 * 4096, PAGE_READWRITE, &old) && old == PAGE_EXECUTE_READ);
+        CHECK(VirtualFree(r + 4 * 4096, 2 * 4096, MEM_DECOMMIT));
+        CHECK(VirtualQuery(r + 5 * 4096, &mi, sizeof mi) && mi.State == MEM_RESERVE);
+        CHECK(VirtualQuery(r + 6 * 4096, &mi, sizeof mi) && mi.State == MEM_COMMIT && mi.Protect == PAGE_READWRITE);
+        r[6 * 4096] = 1;
+        CHECK(VirtualFree(r, 0, MEM_RELEASE));
+    }
+
+    /* section handles keep their access: a read-only duplicate cannot gain write access (Chromium's
+     * read-only shared memory relies on this) */
+    {
+        HANDLE rw = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL), ro = NULL, w2 = NULL, same = NULL;
+        CHECK(rw && DuplicateHandle(GetCurrentProcess(), rw, GetCurrentProcess(), &ro, FILE_MAP_READ | SECTION_QUERY, FALSE, 0));
+        CHECK(!DuplicateHandle(GetCurrentProcess(), ro, GetCurrentProcess(), &w2, FILE_MAP_WRITE, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(DuplicateHandle(GetCurrentProcess(), ro, GetCurrentProcess(), &same, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CHECK(!DuplicateHandle(GetCurrentProcess(), same, GetCurrentProcess(), &w2, FILE_MAP_WRITE, FALSE, 0));
+        CHECK(!MapViewOfFile(ro, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+        char *rv = (char *)MapViewOfFile(ro, FILE_MAP_READ, 0, 0, 0), *wv = (char *)MapViewOfFile(rw, FILE_MAP_WRITE, 0, 0, 0);
+        CHECK(rv && wv && !((ULONG_PTR)rv & 0xFFFF) && !((ULONG_PTR)wv & 0xFFFF));   /* 64 KiB allocation granularity */
+        if (rv && wv) { wv[10] = 42; CHECK(rv[10] == 42); UnmapViewOfFile(rv); UnmapViewOfFile(wv); }
+        CHECK(DuplicateHandle(GetCurrentProcess(), rw, GetCurrentProcess(), &w2, FILE_MAP_WRITE, FALSE, 0));   /* the original has all rights */
+        CloseHandle(w2); CloseHandle(same); CloseHandle(ro); CloseHandle(rw);
+    }
+
+    /* pdh: processor time needs two samples; memory is immediate; unknown counters fail */
+    {
+        PDH_HQUERY q; PDH_HCOUNTER cpu, mem, bad;
+        CHECK(PdhOpenQueryW(NULL, 0, &q) == ERROR_SUCCESS);
+        CHECK(PdhAddEnglishCounterW(q, L"\\Processor(_Total)\\% Processor Time", 0, &cpu) == ERROR_SUCCESS);
+        CHECK(PdhAddEnglishCounterW(q, L"\\Memory\\Available MBytes", 0, &mem) == ERROR_SUCCESS);
+        CHECK(PdhAddEnglishCounterW(q, L"\\Nonsense\\Nothing", 0, &bad) == PDH_CSTATUS_NO_COUNTER);
+        PDH_FMT_COUNTERVALUE v;
+        CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);
+        CHECK(PdhGetFormattedCounterValue(cpu, PDH_FMT_DOUBLE, NULL, &v) == PDH_INVALID_DATA);
+        CHECK(PdhGetFormattedCounterValue(mem, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.CStatus == 0 && v.largeValue > 0);
+        volatile double spin = 0; for (int i = 0; i < 20000000; i++) spin += i;
+        Sleep(50);
+        CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);
+        CHECK(PdhGetFormattedCounterValue(cpu, PDH_FMT_DOUBLE, NULL, &v) == ERROR_SUCCESS && v.doubleValue >= 0 && v.doubleValue <= 100);
+        CHECK(PdhRemoveCounter(cpu) == ERROR_SUCCESS && PdhCloseQuery(q) == ERROR_SUCCESS);
+        CHECK(RegisterApplicationRestart(L"--restarted", 0) == S_OK);
+    }
 
     if (!fails) printf("KERNELEXT OK\n");
     return fails;

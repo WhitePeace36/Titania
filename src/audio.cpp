@@ -725,8 +725,7 @@ private:
         consumed_ += n;
         if (event_mode_ && event_) {
             pthread_mutex_lock(&tt_sync_lock);
-            event_->u.event.signaled = true;
-            tt_signal_object_locked(event_);
+            tt_event_set_locked(event_);
             pthread_mutex_unlock(&tt_sync_lock);
         }
     }

@@ -1,0 +1,330 @@
+/*
+ * The user session and the system around it: extended user names (secur32), Terminal Services
+ * session queries (wtsapi32), power information and settings (powrprof), WinRT strings (HSTRING,
+ * combase), handle comparison and the precise interrupt-time queries.
+ */
+#include "titania.h"
+#include "com.h"
+#include <dirent.h>
+#include <pwd.h>
+#include <time.h>
+#include <unistd.h>
+#include <string>
+#include <vector>
+
+/* ------------------------------------------------------------------ secur32 */
+
+static std::string user_name() { const char *u = getenv("USER"); if (u && *u) return u; struct passwd *p = getpwuid(getuid()); return p ? p->pw_name : "user"; }
+static std::string full_name()
+{
+    struct passwd *p = getpwuid(getuid());
+    if (p && p->pw_gecos && *p->pw_gecos) { std::string g = p->pw_gecos; size_t c = g.find(','); if (c != std::string::npos) g.resize(c); if (!g.empty()) return g; }
+    return user_name();
+}
+static std::string computer_name()
+{
+    char h[256] = "";
+    gethostname(h, sizeof h);
+    for (char *p = h; *p; p++) { if (*p == '.') { *p = 0; break; } if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32); }
+    return h[0] ? h : "TITANIA";
+}
+/* EXTENDED_NAME_FORMAT: a machine outside a domain answers the SAM and display forms only */
+static bool user_name_ex(int fmt, std::string *out)
+{
+    switch (fmt) {
+    case 2: *out = computer_name() + "\\" + user_name(); return true;   /* NameSamCompatible */
+    case 3: *out = full_name(); return true;                             /* NameDisplay */
+    }
+    return false;
+}
+static WINAPI BOOLEAN tt_GetUserNameExW(int fmt, WCHAR *buf, ULONG *size)
+{
+    std::string s;
+    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!user_name_ex(fmt, &s)) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
+    tt::U16 w(s.c_str());
+    ULONG n = (ULONG)tt_wcslen(w.c_str());
+    if (!buf || *size < n + 1) { *size = n + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+    memcpy(buf, w.c_str(), (n + 1) * 2);
+    *size = n;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_GetUserNameExA(int fmt, char *buf, ULONG *size)
+{
+    std::string s;
+    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!user_name_ex(fmt, &s)) { tt_set_last_error(1332); return FALSE; }
+    if (!buf || *size < s.size() + 1) { *size = (ULONG)s.size() + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+    memcpy(buf, s.c_str(), s.size() + 1);
+    *size = (ULONG)s.size();
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_GetComputerObjectNameW(int fmt, WCHAR *buf, ULONG *size) { (void)fmt; (void)buf; (void)size; tt_set_last_error(1332); return FALSE; }
+
+/* SSPI and LSA logon: no security packages (NTLM, Kerberos, Negotiate) are installed */
+#define SEC_E_SECPKG_NOT_FOUND ((LONG)0x80090305)
+#define SEC_E_INVALID_HANDLE ((LONG)0x80090301)
+static WINAPI LONG tt_QuerySecurityPackageInfoW(LPCWSTR name, void **info) { (void)name; if (info) *info = nullptr; return SEC_E_SECPKG_NOT_FOUND; }
+static WINAPI LONG tt_AcquireCredentialsHandleW(LPCWSTR principal, LPCWSTR package, DWORD use, void *logon, void *auth, void *fn, void *arg, void *cred, void *expiry)
+{ (void)principal; (void)package; (void)use; (void)logon; (void)auth; (void)fn; (void)arg; (void)cred; (void)expiry; return SEC_E_SECPKG_NOT_FOUND; }
+static WINAPI LONG tt_InitializeSecurityContextW(void *cred, void *ctx, LPCWSTR target, DWORD req, DWORD r1, DWORD rep, void *in, DWORD r2, void *nctx, void *out, DWORD *attr, void *expiry)
+{ (void)cred; (void)ctx; (void)target; (void)req; (void)r1; (void)rep; (void)in; (void)r2; (void)nctx; (void)out; (void)attr; (void)expiry; return SEC_E_INVALID_HANDLE; }
+static WINAPI LONG tt_DeleteSecurityContext(void *ctx) { (void)ctx; return SEC_E_INVALID_HANDLE; }
+static WINAPI LONG tt_FreeCredentialsHandle(void *cred) { (void)cred; return SEC_E_INVALID_HANDLE; }
+static WINAPI LONG tt_QueryContextAttributesW(void *ctx, DWORD attr, void *buf) { (void)ctx; (void)attr; (void)buf; return SEC_E_INVALID_HANDLE; }
+static WINAPI LONG tt_FreeContextBuffer(void *p) { free(p); return 0; }
+static WINAPI LONG tt_LsaConnectUntrusted(HANDLE *h) { if (h) *h = nullptr; return (LONG)0xC00000BB; /* STATUS_NOT_SUPPORTED */ }
+static WINAPI LONG tt_LsaDeregisterLogonProcess(HANDLE h) { (void)h; return 0; }
+static WINAPI LONG tt_LsaFreeReturnBuffer(void *p) { free(p); return 0; }
+static WINAPI LONG tt_LsaLogonUser(HANDLE h, void *origin, int type, ULONG pkg, void *info, ULONG len, void *groups, void *src, void **prof, ULONG *plen, void *luid, HANDLE *tok, void *quotas, LONG *sub)
+{ (void)h; (void)origin; (void)type; (void)pkg; (void)info; (void)len; (void)groups; (void)src; (void)prof; (void)plen; (void)luid; (void)tok; (void)quotas; (void)sub; return (LONG)0xC00000BB; }
+
+/* ------------------------------------------------------------------ wtsapi32 */
+
+static WINAPI BOOL tt_WTSRegisterSessionNotification(HWND h, DWORD flags) { (void)h; (void)flags; return TRUE; }
+static WINAPI BOOL tt_WTSUnRegisterSessionNotification(HWND h) { (void)h; return TRUE; }
+static WINAPI BOOL tt_WTSRegisterSessionNotificationEx(HANDLE srv, HWND h, DWORD flags) { (void)srv; (void)h; (void)flags; return TRUE; }
+static WINAPI BOOL tt_WTSUnRegisterSessionNotificationEx(HANDLE srv, HWND h) { (void)srv; (void)h; return TRUE; }
+static WINAPI DWORD tt_WTSGetActiveConsoleSessionId(void) { return 1; }
+static WINAPI void tt_WTSFreeMemory(void *p) { free(p); }
+/* WTS_INFO_CLASS: strings are WCHAR, numbers DWORD (USHORT for the protocol type) */
+static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int cls, WCHAR **out, DWORD *bytes)
+{
+    (void)srv;
+    if (!out || !bytes) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (session != 1 && session != 0xFFFFFFFF) { tt_set_last_error(7022 /* ERROR_CTX_WINSTATION_NOT_FOUND */); return FALSE; }
+    auto str = [&](const std::string &s) {
+        tt::U16 w(s.c_str()); size_t n = (tt_wcslen(w.c_str()) + 1) * 2;
+        *out = (WCHAR *)malloc(n); memcpy(*out, w.c_str(), n); *bytes = (DWORD)n; return TRUE;
+    };
+    auto num = [&](DWORD v, DWORD sz) { *out = (WCHAR *)calloc(1, 8); memcpy(*out, &v, sz); *bytes = sz; return TRUE; };
+    switch (cls) {
+    case 1: return str("Console");          /* WTSWinStationName */
+    case 4: return num(1, 4);               /* WTSSessionId */
+    case 5: return str(user_name());        /* WTSUserName */
+    case 7: return str(computer_name());    /* WTSDomainName */
+    case 8: return num(0, 4);               /* WTSConnectState: WTSActive */
+    case 10: return str("");                /* WTSClientName */
+    case 16: return num(0, 2);              /* WTSClientProtocolType: console */
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int cls, char **out, DWORD *bytes)
+{
+    WCHAR *w = nullptr; DWORD n = 0;
+    if (!tt_WTSQuerySessionInformationW(srv, session, cls, &w, &n)) return FALSE;
+    if (cls == 4 || cls == 8 || cls == 16) { *out = (char *)w; *bytes = n; return TRUE; }
+    tt::U8 s(w); free(w);
+    size_t l = strlen(s.c_str()) + 1;
+    *out = (char *)malloc(l); memcpy(*out, s.c_str(), l); *bytes = (DWORD)l;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ power */
+
+struct PROC_POWER_INFO { ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState; };
+static long read_long(const std::string &p)
+{
+    FILE *f = fopen(p.c_str(), "r");
+    if (!f) return -1;
+    long v = -1;
+    if (fscanf(f, "%ld", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+static bool on_battery_machine()
+{
+    DIR *d = opendir("/sys/class/power_supply");
+    if (!d) return false;
+    bool bat = false;
+    while (dirent *e = readdir(d)) {
+        std::string t = std::string("/sys/class/power_supply/") + e->d_name + "/type";
+        FILE *f = fopen(t.c_str(), "r");
+        if (!f) continue;
+        char b[32] = ""; if (fgets(b, sizeof b, f) && !strncmp(b, "Battery", 7)) bat = true;
+        fclose(f);
+    }
+    closedir(d);
+    return bat;
+}
+static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, void *out, ULONG outl)
+{
+    (void)in; (void)inl;
+    switch (level) {
+    case 11: {   /* ProcessorInformation: one PROCESSOR_POWER_INFORMATION per CPU */
+        long n = sysconf(_SC_NPROCESSORS_CONF);
+        if (!out || outl < n * sizeof(PROC_POWER_INFO)) return (LONG)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
+        PROC_POWER_INFO *p = (PROC_POWER_INFO *)out;
+        for (long i = 0; i < n; i++) {
+            std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/";
+            long mx = read_long(base + "cpuinfo_max_freq"), cur = read_long(base + "scaling_cur_freq"), lim = read_long(base + "scaling_max_freq");
+            p[i] = {};
+            p[i].Number = (ULONG)i;
+            p[i].MaxMhz = mx > 0 ? (ULONG)(mx / 1000) : 2000;
+            p[i].CurrentMhz = cur > 0 ? (ULONG)(cur / 1000) : p[i].MaxMhz;
+            p[i].MhzLimit = lim > 0 ? (ULONG)(lim / 1000) : p[i].MaxMhz;
+            p[i].MaxIdleState = 1;
+        }
+        return 0;
+    }
+    case 14: case 15:   /* LastWakeTime, LastSleepTime: ULONGLONG in 100 ns */
+        if (!out || outl < 8) return (LONG)0xC0000023;
+        *(ULONGLONG *)out = 0;
+        return 0;
+    case 16:   /* SystemExecutionState */
+        if (!out || outl < 4) return (LONG)0xC0000023;
+        *(ULONG *)out = 0x80000000;   /* ES_CONTINUOUS */
+        return 0;
+    case 4: case 5:   /* SystemPowerCapabilities, SystemBatteryState: zeroed beyond the basics */
+        if (!out) return (LONG)0xC000000D;
+        memset(out, 0, outl);
+        if (level == 5 && outl >= 4) { ((BYTE *)out)[0] = 1; /* AcOnLine */ ((BYTE *)out)[1] = on_battery_machine(); }
+        if (level == 4 && outl >= 1) ((BYTE *)out)[0] = 1;   /* PowerButtonPresent */
+        return 0;
+    }
+    return (LONG)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+}
+static WINAPI int tt_PowerDeterminePlatformRoleEx(ULONG version) { (void)version; return on_battery_machine() ? 2 /* PlatformRoleMobile */ : 1 /* Desktop */; }
+static WINAPI int tt_PowerDeterminePlatformRole(void) { return tt_PowerDeterminePlatformRoleEx(1); }
+static const GUID balanced_scheme = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+static WINAPI DWORD tt_PowerGetActiveScheme(HANDLE root, GUID **out)
+{
+    (void)root;
+    if (!out) return ERROR_INVALID_PARAMETER;
+    *out = (GUID *)tt_local_alloc(sizeof(GUID), false);   /* the caller frees it with LocalFree */
+    **out = balanced_scheme;
+    return 0;
+}
+static WINAPI DWORD tt_PowerReadValue(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *type, BYTE *buf, DWORD *size)
+{ (void)root; (void)scheme; (void)sub; (void)setting; (void)type; (void)buf; (void)size; return 2; /* ERROR_FILE_NOT_FOUND: the default applies */ }
+static WINAPI DWORD tt_PowerReadACValueIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *v) { (void)root; (void)scheme; (void)sub; (void)setting; (void)v; return 2; }
+
+/* ------------------------------------------------------------------ handles and time */
+
+static WINAPI BOOL tt_CompareObjectHandles(HANDLE a, HANDLE b)
+{
+    if (a == b) return TRUE;
+    tt::Ref x = tt::handle(a), y = tt::handle(b);
+    return x && y && x.get() == y.get();
+}
+static ULONGLONG ticks(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (ULONGLONG)t.tv_sec * 10000000 + (ULONGLONG)t.tv_nsec / 100; }
+static WINAPI void tt_QueryInterruptTimePrecise(ULONGLONG *t) { *t = ticks(CLOCK_BOOTTIME); }          /* includes suspend */
+static WINAPI BOOL tt_QueryUnbiasedInterruptTimePrecise(ULONGLONG *t) { if (!t) return FALSE; *t = ticks(CLOCK_MONOTONIC); return TRUE; }
+
+/* ------------------------------------------------------------------ HSTRING
+ * A string is { flags, length, buffer, refs } followed by its characters; a reference string
+ * (WindowsCreateStringReference) keeps the same header inside the caller's HSTRING_HEADER and
+ * points at the caller's buffer. */
+
+namespace {
+struct hstr { uint32_t flags; uint32_t len; const WCHAR *buf; int refs; };   /* flags: 1 = reference */
+static_assert(sizeof(hstr) <= 24, "fits HSTRING_HEADER");
+const WCHAR empty_w[1] = { 0 };
+}
+static HRESULT make_hstring(const WCHAR *s, uint32_t n, hstr **out)
+{
+    hstr *h = (hstr *)malloc(sizeof(hstr) + (n + 1) * sizeof(WCHAR));
+    if (!h) return (HRESULT)0x8007000E;
+    WCHAR *d = (WCHAR *)(h + 1);
+    if (n) memcpy(d, s, n * sizeof(WCHAR));
+    d[n] = 0;
+    h->flags = 0; h->len = n; h->buf = d; h->refs = 1;
+    *out = h;
+    return 0;
+}
+static WINAPI HRESULT tt_WindowsCreateString(const WCHAR *s, uint32_t n, hstr **out)
+{
+    if (!out) return (HRESULT)0x80000003;   /* E_POINTER */
+    *out = nullptr;
+    if (!s && n) return (HRESULT)0x80000003;
+    if (!n) return 0;   /* the empty string is NULL */
+    return make_hstring(s, n, out);
+}
+static WINAPI HRESULT tt_WindowsCreateStringReference(const WCHAR *s, uint32_t n, void *header, hstr **out)
+{
+    if (!out || !header) return (HRESULT)0x80000003;
+    *out = nullptr;
+    if (!s && n) return (HRESULT)0x80000003;
+    if (!n) return 0;
+    if (s[n]) return (HRESULT)0x80070057;   /* E_INVALIDARG: must be NUL-terminated */
+    hstr *h = (hstr *)header;
+    h->flags = 1; h->len = n; h->buf = s; h->refs = 0;
+    *out = h;
+    return 0;
+}
+static WINAPI HRESULT tt_WindowsDeleteString(hstr *h)
+{
+    if (h && !(h->flags & 1) && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) free(h);
+    return 0;
+}
+static WINAPI HRESULT tt_WindowsDuplicateString(hstr *h, hstr **out)
+{
+    if (!out) return (HRESULT)0x80000003;
+    *out = nullptr;
+    if (!h) return 0;
+    if (h->flags & 1) return make_hstring(h->buf, h->len, out);   /* a reference becomes a real copy */
+    __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);
+    *out = h;
+    return 0;
+}
+static WINAPI const WCHAR *tt_WindowsGetStringRawBuffer(hstr *h, uint32_t *len)
+{
+    if (len) *len = h ? h->len : 0;
+    return h ? h->buf : empty_w;
+}
+static WINAPI uint32_t tt_WindowsGetStringLen(hstr *h) { return h ? h->len : 0; }
+static WINAPI BOOL tt_WindowsIsStringEmpty(hstr *h) { return !h || !h->len; }
+static WINAPI HRESULT tt_WindowsCompareStringOrdinal(hstr *a, hstr *b, int32_t *r)
+{
+    if (!r) return (HRESULT)0x80070057;
+    uint32_t la = a ? a->len : 0, lb = b ? b->len : 0;
+    const WCHAR *pa = a ? a->buf : empty_w, *pb = b ? b->buf : empty_w;
+    int c = 0;
+    for (uint32_t i = 0; i < la && i < lb && !c; i++) c = pa[i] < pb[i] ? -1 : pa[i] > pb[i] ? 1 : 0;
+    if (!c) c = la < lb ? -1 : la > lb ? 1 : 0;
+    *r = c;
+    return 0;
+}
+static WINAPI HRESULT tt_WindowsConcatString(hstr *a, hstr *b, hstr **out)
+{
+    if (!out) return (HRESULT)0x80000003;
+    uint32_t la = a ? a->len : 0, lb = b ? b->len : 0;
+    *out = nullptr;
+    if (!la && !lb) return 0;
+    std::vector<WCHAR> t(la + lb);
+    if (la) memcpy(t.data(), a->buf, la * 2);
+    if (lb) memcpy(t.data() + la, b->buf, lb * 2);
+    return make_hstring(t.data(), la + lb, out);
+}
+static WINAPI HRESULT tt_RoActivateInstance(hstr *cls, void **out)
+{
+    if (out) *out = nullptr;
+    if (cls) { tt::U8 n(cls->buf); TT_TRACE("RoActivateInstance(%s): no WinRT classes\n", n.c_str()); }
+    return (HRESULT)0x80040154;   /* REGDB_E_CLASSNOTREG, like RoGetActivationFactory */
+}
+
+/* Windows Error Reporting restart/recovery: there is no WER to restart anything; accept and forget */
+static WINAPI HRESULT tt_RegisterApplicationRestart(const WCHAR *cmd, DWORD flags) { (void)cmd; (void)flags; return 0; }
+static WINAPI HRESULT tt_UnregisterApplicationRestart(void) { return 0; }
+static WINAPI HRESULT tt_RegisterApplicationRecoveryCallback(void *cb, void *param, DWORD ping, DWORD flags)
+{ (void)cb; (void)param; (void)ping; (void)flags; return 0; }
+static WINAPI HRESULT tt_UnregisterApplicationRecoveryCallback(void) { return 0; }
+
+TT_EXPORTS("kernel32", session,
+    TT_X(RegisterApplicationRestart), TT_X(UnregisterApplicationRestart), TT_X(RegisterApplicationRecoveryCallback),
+    TT_X(UnregisterApplicationRecoveryCallback),
+    TT_X(GetUserNameExW), TT_X(GetUserNameExA), TT_X(GetComputerObjectNameW),
+    TT_X(QuerySecurityPackageInfoW), TT_X(AcquireCredentialsHandleW), TT_X(InitializeSecurityContextW), TT_X(DeleteSecurityContext),
+    TT_X(FreeCredentialsHandle), TT_X(QueryContextAttributesW), TT_X(FreeContextBuffer), TT_X(LsaConnectUntrusted),
+    TT_X(LsaDeregisterLogonProcess), TT_X(LsaFreeReturnBuffer), TT_X(LsaLogonUser),
+    TT_X(WTSRegisterSessionNotification), TT_X(WTSUnRegisterSessionNotification), TT_X(WTSRegisterSessionNotificationEx),
+    TT_X(WTSUnRegisterSessionNotificationEx), TT_X(WTSGetActiveConsoleSessionId), TT_X(WTSFreeMemory),
+    TT_X(WTSQuerySessionInformationW), TT_X(WTSQuerySessionInformationA),
+    TT_X(CallNtPowerInformation), TT_X(PowerDeterminePlatformRoleEx), TT_X(PowerDeterminePlatformRole), TT_X(PowerGetActiveScheme),
+    { "PowerReadACValue", (void *)tt_PowerReadValue }, { "PowerReadDCValue", (void *)tt_PowerReadValue },
+    TT_X(PowerReadACValueIndex), { "PowerReadDCValueIndex", (void *)tt_PowerReadACValueIndex },
+    TT_X(CompareObjectHandles), TT_X(QueryInterruptTimePrecise), TT_X(QueryUnbiasedInterruptTimePrecise),
+    TT_X(WindowsCreateString), TT_X(WindowsCreateStringReference), TT_X(WindowsDeleteString), TT_X(WindowsDuplicateString),
+    TT_X(WindowsGetStringRawBuffer), TT_X(WindowsGetStringLen), TT_X(WindowsIsStringEmpty), TT_X(WindowsCompareStringOrdinal),
+    TT_X(WindowsConcatString), TT_X(RoActivateInstance))

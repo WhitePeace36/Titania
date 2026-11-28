@@ -5,6 +5,7 @@
 #include <string.h>
 #include <windows.h>
 #include <oleauto.h>
+#include <objidl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -20,6 +21,70 @@ static HRESULT change(VARIANT *out, VARTYPE from_vt, LONGLONG ival, double dval,
     HRESULT hr = VariantChangeType(out, &in, 0, to);
     VariantClear(&in);
     return hr;
+}
+
+/* COM apartments and context tokens (.NET reads the apartment through IComThreadingInfo) */
+static int apt_fails;
+#define ACHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); apt_fails++; } } while (0)
+static APTTYPE token_apartment(void)
+{
+    ULONG_PTR tok = 0; IComThreadingInfo *ti = NULL; APTTYPE t = (APTTYPE)-5;
+    if (CoGetContextToken(&tok) != S_OK || !tok) return (APTTYPE)-4;
+    if (((IUnknown *)tok)->lpVtbl->QueryInterface((IUnknown *)tok, &IID_IComThreadingInfo, (void **)&ti) != S_OK || !ti) return (APTTYPE)-3;
+    ti->lpVtbl->GetCurrentApartmentType(ti, &t);
+    ti->lpVtbl->Release(ti);
+    return t;
+}
+static DWORD WINAPI implicit_thread(void *arg)
+{
+    (void)arg;
+    APTTYPE t; APTTYPEQUALIFIER q;
+    ACHECK(CoGetApartmentType(&t, &q) == S_OK && t == APTTYPE_MTA && q == APTTYPEQUALIFIER_IMPLICIT_MTA);
+    return 0;
+}
+static DWORD WINAPI sta_thread(void *arg)
+{
+    ULONG_PTR *other = (ULONG_PTR *)arg, mine = 0;
+    ACHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK);
+    ACHECK(token_apartment() == APTTYPE_STA || token_apartment() == APTTYPE_MAINSTA);
+    ACHECK(CoGetContextToken(&mine) == S_OK && mine != *other);   /* an STA has its own context */
+    ACHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == RPC_E_CHANGED_MODE);
+    /* an STA wait pumps messages and still ends when the handle is signalled from elsewhere */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL); DWORD idx = 9;
+    ACHECK(CoWaitForMultipleHandles(0, 30, 1, &ev, &idx) == RPC_S_CALLPENDING);
+    PostThreadMessageW(GetCurrentThreadId(), WM_USER, 0, 0);
+    HANDLE setter = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)SetEvent, ev, CREATE_SUSPENDED, NULL);
+    ResumeThread(setter);
+    ACHECK(CoWaitForMultipleHandles(0, 5000, 1, &ev, &idx) == S_OK && idx == 0);
+    WaitForSingleObject(setter, 5000); CloseHandle(setter); CloseHandle(ev);
+    CoUninitialize();
+    return 0;
+}
+static int apartment_tests(void)
+{
+    ULONG_PTR tok = 1;
+    ACHECK(CoGetContextToken(&tok) == CO_E_NOTINITIALIZED);       /* no COM yet, no MTA */
+    ACHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_OK);
+    ACHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_FALSE);
+    ACHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == RPC_E_CHANGED_MODE);
+    APTTYPE t; APTTYPEQUALIFIER q;
+    ACHECK(CoGetApartmentType(&t, &q) == S_OK && t == APTTYPE_MTA && q == APTTYPEQUALIFIER_NONE);
+    ACHECK(token_apartment() == APTTYPE_MTA);
+    ULONG_PTR mta = 0; ACHECK(CoGetContextToken(&mta) == S_OK && mta);
+    IComThreadingInfo *ti = NULL;
+    ACHECK(CoGetObjectContext(&IID_IComThreadingInfo, (void **)&ti) == S_OK && ti);
+    if (ti) ti->lpVtbl->Release(ti);
+    HANDLE evs[2] = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, TRUE, NULL) }; DWORD idx = 9;
+    ACHECK(CoWaitForMultipleHandles(0, 0, 2, evs, &idx) == S_OK && idx == 1);
+    ACHECK(CoWaitForMultipleHandles(COWAIT_WAITALL, 20, 2, evs, &idx) == RPC_S_CALLPENDING);
+    ACHECK(CoWaitForMultipleHandles(0, 0, 0, NULL, &idx) == RPC_E_NO_SYNC);
+    CloseHandle(evs[0]); CloseHandle(evs[1]);
+    HANDLE th = CreateThread(NULL, 0, implicit_thread, NULL, 0, NULL);
+    WaitForSingleObject(th, 5000); CloseHandle(th);
+    th = CreateThread(NULL, 0, sta_thread, &mta, 0, NULL);
+    WaitForSingleObject(th, 5000); CloseHandle(th);
+    CoUninitialize(); CoUninitialize();
+    return apt_fails;
 }
 
 int main(void)
@@ -94,6 +159,7 @@ int main(void)
     CHECK(VariantTimeToSystemTime(-1.25, &st) && st.wYear == 1899 && st.wMonth == 12 && st.wDay == 29 && st.wHour == 6);
     CHECK(VariantTimeToSystemTime(0.0, &st) && st.wYear == 1899 && st.wMonth == 12 && st.wDay == 30 && st.wDayOfWeek == 6);
 
+    fails += apartment_tests();
     if (!fails) printf("OLEAUT32 OK\n");
     return fails;
 }

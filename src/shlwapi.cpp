@@ -657,13 +657,14 @@ struct IStream_ : tt::IUnknown {
 /* one class for both: a file descriptor or a growable memory buffer */
 struct Stream final : IStream_ {
     LONG refs = 1; int fd = -1; std::vector<BYTE> mem; uint64_t pos = 0; std::u16string name;
+    void *hg = NULL; bool hg_delete = false;   /* CreateStreamOnHGlobal: the HGLOBAL GetHGlobalFromStream returns */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (iid == IID_IUnknown_ || iid == IID_ISequentialStream_ || iid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { if (fd >= 0) close(fd); delete this; } return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { if (fd >= 0) close(fd); if (hg && hg_delete) tt_heap_free(hg); delete this; } return (ULONG)r; }
     HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
     {
         ULONG r = 0;
@@ -742,6 +743,84 @@ static WINAPI IStream_ *tt_SHCreateMemStream(const BYTE *init, UINT n)
     if (init && n) s->mem.assign(init, init + n);
     return s;
 }
+
+/* ole32: streams on HGLOBALs. Titania's GlobalAlloc memory is not moveable (the handle is the
+ * pointer), so the stream keeps its data in a buffer and GetHGlobalFromStream writes it back. */
+static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    Stream *s = new Stream();
+    if (hg) { size_t n = tt_heap_size(hg); s->mem.assign((BYTE *)hg, (BYTE *)hg + n); }
+    s->hg = hg; s->hg_delete = del;
+    *out = s;
+    return S_OK;
+}
+static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
+{
+    if (!st || !out) return E_INVALIDARG;
+    Stream *s = static_cast<Stream *>(st);
+    if (s->fd >= 0) return E_INVALIDARG;
+    size_t n = s->mem.size();
+    if (!s->hg || tt_heap_size(s->hg) < n) {
+        void *nh = tt_heap_alloc(n ? n : 1, true);
+        if (s->hg && s->hg_delete) tt_heap_free(s->hg);
+        s->hg = nh; s->hg_delete = true;
+    }
+    if (n) memcpy(s->hg, s->mem.data(), n);
+    *out = s->hg;
+    return S_OK;
+}
+/* in-process marshalling: Titania's COM objects are free-threaded, so a marshalled interface is
+ * the pointer itself (with a reference) in the stream */
+namespace { const uint8_t marshal_magic[8] = { 'T', 'T', 'M', 'A', 'R', 'S', 'H', 'L' }; }
+static WINAPI LONG tt_CoMarshalInterface(IStream_ *st, const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pv, DWORD flags)
+{
+    (void)ctx; (void)pv; (void)flags;
+    if (!st || !unk) return E_INVALIDARG;
+    void *itf = NULL;
+    LONG hr = unk->QueryInterface(iid, &itf);
+    if (hr) return hr;
+    ULONG n;
+    st->Write(marshal_magic, 8, &n);
+    st->Write(&itf, sizeof itf, &n);
+    return S_OK;
+}
+static WINAPI LONG tt_CoUnmarshalInterface(IStream_ *st, const GUID &iid, void **out)
+{
+    if (!st || !out) return E_INVALIDARG;
+    *out = NULL;
+    uint8_t m[8]; tt::IUnknown *itf = NULL; ULONG n = 0;
+    if (st->Read(m, 8, &n) || n != 8 || memcmp(m, marshal_magic, 8) || st->Read(&itf, sizeof itf, &n) || !itf) return (LONG)0x80004005;
+    LONG hr = itf->QueryInterface(iid, out);
+    itf->Release();   /* the marshalled reference */
+    return hr;
+}
+static WINAPI LONG tt_CoReleaseMarshalData(IStream_ *st)
+{
+    uint8_t m[8]; tt::IUnknown *itf = NULL; ULONG n = 0;
+    if (!st || st->Read(m, 8, &n) || memcmp(m, marshal_magic, 8) || st->Read(&itf, sizeof itf, &n) || !itf) return E_INVALIDARG;
+    itf->Release();
+    return S_OK;
+}
+static WINAPI LONG tt_CoMarshalInterThreadInterfaceInStream(const GUID &iid, tt::IUnknown *unk, IStream_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    Stream *s = new Stream();
+    LONG hr = tt_CoMarshalInterface(s, iid, unk, 0, NULL, 0);
+    if (hr) { s->Release(); *out = NULL; return hr; }
+    s->pos = 0;
+    *out = s;
+    return S_OK;
+}
+static WINAPI LONG tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID &iid, void **out)
+{
+    if (!st) return E_INVALIDARG;
+    LONG hr = tt_CoUnmarshalInterface(st, iid, out);
+    st->Release();
+    return hr;
+}
+TT_EXPORTS("ole32", ole32_streams, TT_X(CreateStreamOnHGlobal), TT_X(GetHGlobalFromStream), TT_X(CoMarshalInterface), TT_X(CoUnmarshalInterface),
+    TT_X(CoReleaseMarshalData), TT_X(CoMarshalInterThreadInterfaceInStream), TT_X(CoGetInterfaceAndReleaseStream))
 
 TT_EXPORTS("shlwapi", shlwapi,
     TT_X(PathFileExistsW), TT_X(PathFileExistsA), TT_X(PathIsDirectoryW), TT_X(PathIsDirectoryA), TT_X(PathIsDirectoryEmptyW),

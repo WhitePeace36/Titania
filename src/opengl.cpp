@@ -1,0 +1,816 @@
+/*
+ * opengl32.dll: WGL on EGL, GL calls straight into the host driver.
+ *
+ * Why this design (performance first):
+ *  - Every GL call is one ms_abi -> SysV thunk (gen/gen_opengl.py) into the host driver's
+ *    dispatch: no translation layer, no extra copies, the same driver path native Linux games
+ *    take. GL-on-Vulkan (Zink) or a PE-side GL implementation would only add work.
+ *  - Host functions come from glvnd's eglGetProcAddress once, at the first context: dispatch
+ *    stubs valid for every context and thread, so a thunk is a load and an indirect jump.
+ *  - Presentation: the window's content subsurface (the one Vulkan uses) through wl_egl_window.
+ *    EGL's swap interval stays 0 and wglSwapIntervalEXT pacing is done here, with a frame
+ *    callback and a timeout: Mesa's interval-1 path waits for frame callbacks without one, so a
+ *    hidden or minimised window would hang SwapBuffers forever.
+ *  - Mesa reads its per-application options (drirc: workarounds, glthread for listed games) by
+ *    executable name; program_invocation_name is set to the game's .exe so they apply.
+ *  - Without a compositor (tests, headless runs) windows render into pbuffers on Mesa's
+ *    surfaceless platform; SwapBuffers then only flushes.
+ *
+ * WGL: pixel formats (fixed list matched to EGL configs; WGL_ARB_pixel_format, multisample,
+ * sRGB), wglCreateContext(AttribsARB) incl. core/compat/ES profiles, debug/robust/no-error flags,
+ * wglShareLists (before first use: the context is recreated sharing), make-current-read,
+ * swap control, wglUseFontBitmaps (GDI glyphs -> glBitmap lists). Debug message callbacks are
+ * trampolined (the app's callback is ms_abi; the driver may call it on a thread of its own).
+ *
+ * Limits: drawing to bitmaps (PFD_DRAW_TO_BITMAP), WGL_ARB_pbuffer, layer planes, overlays.
+ * Child windows render into their top-level's content surface (no offset yet).
+ */
+#define EGL_NO_X11
+#define GL_GLEXT_PROTOTYPES
+#include "titania.h"
+#include "user.h"
+#include <GL/gl.h>
+#include <GL/glext.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+extern char *program_invocation_name, *program_invocation_short_name;
+HWND tt_gdi_dc_window(HDC h);
+DWORD tt_gdi_glyph_outline(HDC h, UINT ch, UINT fmt, void *gm, DWORD n, void *buf, const void *mat);
+tt_thread *tt_ensure_thread(void);
+
+/* the hand-written GL functions (gen_opengl.py SPECIAL) */
+static WINAPI void tt_glDebugMessageCallback(GLDEBUGPROC cb, const void *user);
+static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *user);
+static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user);
+#include "gl_thunks.inc"
+
+enum : DWORD {
+    ERROR_INVALID_PIXEL_FORMAT = 2000, ERROR_BUSY_ = 170, ERROR_INVALID_OPERATION_ = 4317,
+    ERROR_INVALID_VERSION_ARB = 0x2095, ERROR_INVALID_PROFILE_ARB = 0x2096,
+};
+
+/* ------------------------------------------------------------------ host EGL */
+
+#define EGL_FUNCS(X) X(eglGetProcAddress) X(eglGetPlatformDisplay) X(eglInitialize) X(eglBindAPI) X(eglChooseConfig) \
+    X(eglGetConfigAttrib) X(eglCreateContext) X(eglDestroyContext) X(eglMakeCurrent) X(eglCreatePlatformWindowSurface) \
+    X(eglCreatePbufferSurface) X(eglDestroySurface) X(eglSwapBuffers) X(eglSwapInterval) X(eglGetError) X(eglQueryString) \
+    X(eglSurfaceAttrib)
+#define X(n) static decltype(&::n) h_##n;
+EGL_FUNCS(X)
+#undef X
+static struct wl_egl_window *(*h_wl_egl_window_create)(void *surface, int w, int h);
+static void (*h_wl_egl_window_destroy)(struct wl_egl_window *);
+static void (*h_wl_egl_window_resize)(struct wl_egl_window *, int w, int h, int dx, int dy);
+
+struct pixfmt { int depth, stencil, samples; bool dbl; EGLConfig cfg; };
+
+static pthread_once_t gl_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool gl_ok, gl_wayland, has_no_config, has_colorspace, has_no_error;
+static EGLDisplay dpy = EGL_NO_DISPLAY;
+static std::vector<pixfmt> fmts;   /* index + 1 = pixel format number */
+static std::unordered_map<HWND, int> win_format;
+
+static void name_for_drivers()
+{
+    /* Mesa matches drirc <application executable="..."> against this (Wine sets the same) */
+    if (!tt_main_module || !tt_main_module->unix_path) return;
+    const char *e = getenv("TITANIA_GL_EXE_NAME");
+    if (e && !strcmp(e, "0")) return;
+    char *p = strdup(tt_main_module->unix_path);
+    program_invocation_name = p;
+    const char *sl = strrchr(p, '/');
+    program_invocation_short_name = (char *)(sl ? sl + 1 : p);
+}
+
+static void build_formats()
+{
+    static const int ds[][2] = { { 24, 8 }, { 24, 0 }, { 16, 0 }, { 0, 0 } };
+    static const int samples[] = { 0, 2, 4, 8 };
+    for (int sm : samples)
+        for (int dbl = 1; dbl >= 0; dbl--)
+            for (auto &d : ds) {
+                EGLint a[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_SURFACE_TYPE, gl_wayland ? EGL_WINDOW_BIT : EGL_PBUFFER_BIT,
+                               EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, gl_wayland ? 0 : 8,
+                               EGL_DEPTH_SIZE, d[0], EGL_STENCIL_SIZE, d[1], EGL_SAMPLE_BUFFERS, sm ? 1 : 0, EGL_SAMPLES, sm,
+                               EGL_NONE };
+                EGLConfig cfgs[64]; EGLint n = 0;
+                if (!h_eglChooseConfig(dpy, a, cfgs, 64, &n)) continue;
+                for (int i = 0; i < n; i++) {
+                    EGLint r, al, dp, st, sa;
+                    h_eglGetConfigAttrib(dpy, cfgs[i], EGL_RED_SIZE, &r); h_eglGetConfigAttrib(dpy, cfgs[i], EGL_ALPHA_SIZE, &al);
+                    h_eglGetConfigAttrib(dpy, cfgs[i], EGL_DEPTH_SIZE, &dp); h_eglGetConfigAttrib(dpy, cfgs[i], EGL_STENCIL_SIZE, &st);
+                    h_eglGetConfigAttrib(dpy, cfgs[i], EGL_SAMPLES, &sa);
+                    /* opaque on Wayland: XRGB scans out directly and never blends */
+                    if (r != 8 || al != (gl_wayland ? 0 : 8) || dp != d[0] || st != d[1] || sa != sm) continue;
+                    fmts.push_back({ d[0], d[1], sm, dbl != 0, cfgs[i] });
+                    break;
+                }
+            }
+}
+
+static void gl_init()
+{
+    void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!egl) { TT_FIXME("OpenGL: libEGL.so.1 not found (%s)\n", dlerror()); return; }
+#define X(n) h_##n = (decltype(h_##n))dlsym(egl, #n);
+    EGL_FUNCS(X)
+#undef X
+    if (!h_eglGetPlatformDisplay || !h_eglInitialize) { TT_FIXME("OpenGL: libEGL lacks EGL 1.5\n"); return; }
+    name_for_drivers();
+    void *wl = tt_wl_available() ? tt_wl_display() : NULL;
+    if (wl) {
+        void *we = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (we) {
+            h_wl_egl_window_create = (decltype(h_wl_egl_window_create))dlsym(we, "wl_egl_window_create");
+            h_wl_egl_window_destroy = (decltype(h_wl_egl_window_destroy))dlsym(we, "wl_egl_window_destroy");
+            h_wl_egl_window_resize = (decltype(h_wl_egl_window_resize))dlsym(we, "wl_egl_window_resize");
+        }
+        if (h_wl_egl_window_create) dpy = h_eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wl, NULL);
+        gl_wayland = dpy != EGL_NO_DISPLAY;
+    }
+    if (dpy == EGL_NO_DISPLAY) dpy = h_eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    EGLint maj, min;
+    if (dpy == EGL_NO_DISPLAY || !h_eglInitialize(dpy, &maj, &min)) { TT_FIXME("OpenGL: no EGL display (error %#x)\n", h_eglGetError()); return; }
+    const char *ext = h_eglQueryString(dpy, EGL_EXTENSIONS);
+    has_no_config = ext && strstr(ext, "EGL_KHR_no_config_context");
+    has_colorspace = ext && strstr(ext, "EGL_KHR_gl_colorspace");
+    has_no_error = ext && strstr(ext, "EGL_KHR_create_context_no_error");
+    h_eglBindAPI(EGL_OPENGL_API);
+    build_formats();
+    if (fmts.empty()) { TT_FIXME("OpenGL: no usable EGL configs\n"); return; }
+    void *libgl = dlopen("libOpenGL.so.0", RTLD_NOW | RTLD_LOCAL);
+    for (const gl_func &f : gl_funcs) {
+        void *p = libgl ? dlsym(libgl, f.name) : NULL;
+        if (!p) p = (void *)h_eglGetProcAddress(f.name);
+        *f.host = p;
+    }
+    TT_TRACE("OpenGL: EGL %d.%d on %s, %zu pixel formats, vendor %s\n", maj, min, gl_wayland ? "Wayland" : "surfaceless",
+             fmts.size(), h_eglQueryString(dpy, EGL_VENDOR));
+    gl_ok = true;
+}
+static bool gl_ready() { pthread_once(&gl_once, gl_init); return gl_ok; }
+
+/* ------------------------------------------------------------------ contexts and surfaces */
+
+/* the app's debug callbacks: ms_abi, unlike the host's GLDEBUGPROC */
+typedef void (WINAPI *app_debugproc)(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *);
+typedef void (WINAPI *app_debugproc_amd)(GLuint, GLenum, GLenum, GLsizei, const GLchar *, void *);
+struct glctx {
+    uint32_t magic;
+    EGLContext ctx;
+    std::vector<EGLint> attrs;
+    EGLenum api;
+    glctx *share;
+    bool used;
+    pid_t owner;   /* thread it is current on, 0: none */
+    app_debugproc dbg; const void *dbg_user;
+    app_debugproc_amd dbg_amd; void *dbg_amd_user;
+};
+static const uint32_t CTX_MAGIC = 0x4c474c57;
+struct glsurf {   /* never freed: a pending frame callback may still write frame_flag */
+    HWND hwnd; int fmt;
+    EGLSurface surf = EGL_NO_SURFACE;
+    struct wl_egl_window *ew = nullptr;
+    struct tt_wl_window *ww = nullptr;
+    bool wayland = false;
+    int w = 0, h = 0;
+    uint32_t frame_flag = 1; bool frame_pending = false;
+    int interval = 1;
+    bool interval_applied = false;
+};
+static std::unordered_map<HWND, glsurf *> surfaces;
+
+static __thread glctx *cur_ctx;
+static __thread HDC cur_dc, cur_rdc;
+static __thread glsurf *cur_draw, *cur_read;
+
+static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale handle never touches freed memory) */
+static glctx *as_ctx(void *h)
+{
+    pthread_mutex_lock(&gl_lock);
+    auto it = contexts.find(h);
+    glctx *c = it != contexts.end() ? it->second : nullptr;
+    pthread_mutex_unlock(&gl_lock);
+    return c;
+}
+
+static tt_window *top_level(tt_window *w)
+{
+    for (int i = 0; w && !w->wl && w->parent && i < 64; i++) w = tt_window_get(w->parent);
+    return w;
+}
+static void client_size(HWND hwnd, int *cw, int *ch)
+{
+    tt_window *w = tt_window_get(hwnd);
+    *cw = w ? w->client.right - w->client.left : 1; *ch = w ? w->client.bottom - w->client.top : 1;
+    if (*cw < 1) *cw = 1;
+    if (*ch < 1) *ch = 1;
+}
+static EGLSurface make_pbuffer(const pixfmt &f, int w, int h)
+{
+    EGLint a[] = { EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE, EGL_NONE, EGL_NONE };
+    if (has_colorspace) { a[4] = EGL_GL_COLORSPACE_KHR; a[5] = EGL_GL_COLORSPACE_SRGB_KHR; }
+    EGLSurface s = h_eglCreatePbufferSurface(dpy, f.cfg, a);
+    if (s == EGL_NO_SURFACE && has_colorspace) { a[4] = EGL_NONE; s = h_eglCreatePbufferSurface(dpy, f.cfg, a); }
+    return s;
+}
+/* the surface of a window (gl_lock held) */
+static glsurf *surface_for(HWND hwnd, DWORD *err)
+{
+    auto it = surfaces.find(hwnd);
+    if (it != surfaces.end() && it->second->surf != EGL_NO_SURFACE) return it->second;
+    auto wf = win_format.find(hwnd);
+    if (wf == win_format.end()) { *err = ERROR_INVALID_PIXEL_FORMAT; return nullptr; }
+    const pixfmt &f = fmts[wf->second - 1];
+    glsurf *s = it != surfaces.end() ? it->second : new glsurf();
+    s->hwnd = hwnd; s->fmt = wf->second; s->interval_applied = false;
+    client_size(hwnd, &s->w, &s->h);
+    tt_window *top = top_level(tt_window_get(hwnd));
+    if (gl_wayland && top && top->wl) {
+        void *display = NULL;
+        void *wls = tt_wl_vulkan_surface(top->wl, &display);
+        if (wls) {
+            s->ww = top->wl;
+            s->ew = h_wl_egl_window_create(wls, s->w, s->h);
+            EGLAttrib a[] = { EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_SRGB_KHR, EGL_NONE };
+            s->surf = h_eglCreatePlatformWindowSurface(dpy, f.cfg, s->ew, has_colorspace ? a : a + 2);
+            if (s->surf == EGL_NO_SURFACE && has_colorspace) s->surf = h_eglCreatePlatformWindowSurface(dpy, f.cfg, s->ew, a + 2);
+            if (s->surf == EGL_NO_SURFACE) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
+            else s->wayland = true;
+        }
+    } else if (!gl_wayland) s->surf = make_pbuffer(f, s->w, s->h);
+    if (s->surf == EGL_NO_SURFACE) {
+        TT_FIXME("OpenGL: no surface for window %p (EGL error %#x)\n", hwnd, h_eglGetError());
+        if (it == surfaces.end()) delete s;
+        *err = ERROR_INVALID_PIXEL_FORMAT;
+        return nullptr;
+    }
+    if (it == surfaces.end()) surfaces[hwnd] = s;
+    return s;
+}
+/* follow the window size (gl_lock held). Pbuffers are recreated; returns true when the EGL
+ * surface changed and has to be made current again. */
+static bool track_size(glsurf *s)
+{
+    int w, h; client_size(s->hwnd, &w, &h);
+    if (w == s->w && h == s->h) return false;
+    s->w = w; s->h = h;
+    if (s->wayland) { h_wl_egl_window_resize(s->ew, w, h, 0, 0); return false; }
+    EGLSurface n = make_pbuffer(fmts[s->fmt - 1], w, h);
+    if (n == EGL_NO_SURFACE) return false;
+    h_eglDestroySurface(dpy, s->surf);   /* deferred by EGL while current */
+    s->surf = n;
+    return true;
+}
+static EGLSurface egl_surf(glsurf *s) { return s ? s->surf : EGL_NO_SURFACE; }
+
+static bool bind_current(glctx *c, glsurf *draw, glsurf *read)
+{
+    h_eglBindAPI(c->api);
+    if (!h_eglMakeCurrent(dpy, egl_surf(draw), egl_surf(read), c->ctx)) return false;
+    if (draw && draw->wayland && !draw->interval_applied) { h_eglSwapInterval(dpy, 0); draw->interval_applied = true; }
+    return true;
+}
+
+static bool make_current(HDC draw_dc, HDC read_dc, glctx *c)
+{
+    if (!c) {   /* release */
+        if (cur_ctx) { h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); cur_ctx->owner = 0; }
+        cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
+        return true;
+    }
+    pid_t me = (pid_t)syscall(SYS_gettid);
+    pthread_mutex_lock(&gl_lock);
+    if (c->owner && c->owner != me) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_BUSY_); return false; }
+    DWORD err = ERROR_INVALID_HANDLE;
+    HWND dw = tt_gdi_dc_window(draw_dc), rw = tt_gdi_dc_window(read_dc);
+    glsurf *ds = dw ? surface_for(dw, &err) : nullptr, *rs = rw == dw ? ds : rw ? surface_for(rw, &err) : nullptr;
+    if (!ds || !rs) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(err); return false; }
+    track_size(ds);
+    if (rs != ds) track_size(rs);
+    bool ok = bind_current(c, ds, rs);
+    if (ok) {
+        if (cur_ctx && cur_ctx != c) cur_ctx->owner = 0;
+        c->owner = me; c->used = true;
+        cur_ctx = c; cur_dc = draw_dc; cur_rdc = read_dc; cur_draw = ds; cur_read = rs;
+    }
+    pthread_mutex_unlock(&gl_lock);
+    if (!ok) { TT_TRACE("eglMakeCurrent failed: %#x\n", h_eglGetError()); tt_set_last_error(ERROR_INVALID_OPERATION_); }
+    return ok;
+}
+
+static void wait_frame(glsurf *s)
+{
+    /* at most ~100 ms: an invisible or minimised window gets no frame callbacks */
+    struct timespec end; clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_nsec += 100000000; if (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; }
+    while (!__atomic_load_n(&s->frame_flag, __ATOMIC_ACQUIRE)) {
+        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+        long ns = (end.tv_sec - now.tv_sec) * 1000000000L + (end.tv_nsec - now.tv_nsec);
+        if (ns <= 0) break;
+        struct timespec rel = { ns / 1000000000L, ns % 1000000000L };
+        syscall(SYS_futex, &s->frame_flag, FUTEX_WAIT_PRIVATE, 0, &rel, NULL, 0);
+    }
+    s->frame_pending = false;
+}
+
+static BOOL swap_buffers(HDC dc)
+{
+    if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return FALSE; }
+    HWND hw = tt_gdi_dc_window(dc);
+    pthread_mutex_lock(&gl_lock);
+    auto it = surfaces.find(hw);
+    glsurf *s = it != surfaces.end() && it->second->surf != EGL_NO_SURFACE ? it->second : nullptr;
+    pthread_mutex_unlock(&gl_lock);
+    if (!s) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!s->wayland) {
+        if (p_glFlush && cur_ctx) p_glFlush();
+        pthread_mutex_lock(&gl_lock);
+        bool rebind = track_size(s) && cur_draw == s;
+        if (rebind) bind_current(cur_ctx, cur_draw, cur_read);
+        pthread_mutex_unlock(&gl_lock);
+        return TRUE;
+    }
+    if (s->frame_pending) wait_frame(s);
+    if (s->interval > 0) s->frame_pending = tt_wl_content_frame(s->ww, &s->frame_flag);
+    BOOL ok = h_eglSwapBuffers(dpy, s->surf);
+    pthread_mutex_lock(&gl_lock);
+    track_size(s);   /* the next frame gets the new size */
+    pthread_mutex_unlock(&gl_lock);
+    if (!ok) tt_set_last_error(ERROR_INVALID_HANDLE);
+    return ok;
+}
+
+/* user32 DestroyWindow */
+void tt_gl_window_destroyed(HWND hwnd)
+{
+    if (!gl_ok) return;
+    pthread_mutex_lock(&gl_lock);
+    win_format.erase(hwnd);
+    auto it = surfaces.find(hwnd);
+    if (it != surfaces.end()) {
+        glsurf *s = it->second;
+        if (s->surf != EGL_NO_SURFACE) {
+            if (cur_draw == s || cur_read == s) { h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, cur_ctx ? cur_ctx->ctx : EGL_NO_CONTEXT); cur_draw = cur_read = nullptr; }
+            h_eglDestroySurface(dpy, s->surf);
+            s->surf = EGL_NO_SURFACE;
+        }
+        if (s->ew) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
+        s->hwnd = nullptr;
+        surfaces.erase(it);   /* the record itself stays allocated (frame callback) */
+    }
+    pthread_mutex_unlock(&gl_lock);
+}
+
+/* ------------------------------------------------------------------ pixel formats */
+
+struct PFD {
+    WORD nSize, nVersion; DWORD dwFlags; BYTE iPixelType, cColorBits, cRedBits, cRedShift, cGreenBits, cGreenShift,
+    cBlueBits, cBlueShift, cAlphaBits, cAlphaShift, cAccumBits, cAccumRedBits, cAccumGreenBits, cAccumBlueBits,
+    cAccumAlphaBits, cDepthBits, cStencilBits, cAuxBuffers, iLayerType, bReserved; DWORD dwLayerMask, dwVisibleMask, dwDamageMask;
+};
+static_assert(sizeof(PFD) == 40, "PIXELFORMATDESCRIPTOR");
+enum : DWORD {
+    PFD_DOUBLEBUFFER = 1, PFD_STEREO = 2, PFD_DRAW_TO_WINDOW = 4, PFD_DRAW_TO_BITMAP = 8, PFD_SUPPORT_GDI = 0x10,
+    PFD_SUPPORT_OPENGL = 0x20, PFD_SWAP_EXCHANGE = 0x200, PFD_SUPPORT_COMPOSITION = 0x8000,
+    PFD_DEPTH_DONTCARE = 0x20000000, PFD_DOUBLEBUFFER_DONTCARE = 0x40000000, PFD_STEREO_DONTCARE = 0x80000000,
+};
+static void describe(int i, PFD *p)
+{
+    const pixfmt &f = fmts[i - 1];
+    memset(p, 0, sizeof *p);
+    p->nSize = sizeof *p; p->nVersion = 1;
+    p->dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_SUPPORT_COMPOSITION | (f.dbl ? PFD_DOUBLEBUFFER | PFD_SWAP_EXCHANGE : 0);
+    p->iPixelType = 0;   /* PFD_TYPE_RGBA */
+    p->cColorBits = 32; p->cRedBits = 8; p->cRedShift = 16; p->cGreenBits = 8; p->cGreenShift = 8; p->cBlueBits = 8;
+    p->cAlphaBits = 8; p->cAlphaShift = 24;
+    p->cDepthBits = (BYTE)f.depth; p->cStencilBits = (BYTE)f.stencil;
+}
+static HWND format_window(HDC dc) { return tt_gdi_dc_window(dc); }
+
+static WINAPI int tt_wglDescribePixelFormat(HDC dc, int i, UINT n, PFD *p)
+{
+    if (!gl_ready()) return 0;
+    if (!p) return (int)fmts.size();
+    if (i < 1 || i > (int)fmts.size() || n < sizeof(PFD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    (void)dc;
+    describe(i, p);
+    return (int)fmts.size();
+}
+static WINAPI int tt_wglChoosePixelFormat(HDC dc, const PFD *want)
+{
+    (void)dc;
+    if (!gl_ready() || !want) return 0;
+    int best = 0, best_score = 1 << 30;
+    for (size_t i = 0; i < fmts.size(); i++) {
+        const pixfmt &f = fmts[i];
+        if (f.samples) continue;   /* ChoosePixelFormat never picks multisample formats */
+        int score = 0;
+        if (!(want->dwFlags & PFD_DOUBLEBUFFER_DONTCARE) && f.dbl != !!(want->dwFlags & PFD_DOUBLEBUFFER)) score += 10000;
+        if (!(want->dwFlags & PFD_DEPTH_DONTCARE) && want->cDepthBits) {
+            if (f.depth < want->cDepthBits) score += 1000 + (want->cDepthBits - f.depth);
+            else score += f.depth - want->cDepthBits;
+        }
+        if (want->cStencilBits) { if (f.stencil < want->cStencilBits) score += 2000; else score += f.stencil - want->cStencilBits; }
+        if (score < best_score) { best_score = score; best = (int)i + 1; }
+    }
+    return best;
+}
+static WINAPI BOOL tt_wglSetPixelFormat(HDC dc, int i, const PFD *p)
+{
+    (void)p;
+    if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return FALSE; }
+    HWND w = format_window(dc);
+    if (!w || i < 1 || i > (int)fmts.size()) { tt_set_last_error(w ? (DWORD)ERROR_INVALID_PIXEL_FORMAT : (DWORD)ERROR_INVALID_HANDLE); return FALSE; }
+    pthread_mutex_lock(&gl_lock);
+    auto it = win_format.find(w);
+    BOOL ok = it == win_format.end() || it->second == i;   /* a window's pixel format is set once */
+    if (ok) win_format[w] = i;
+    pthread_mutex_unlock(&gl_lock);
+    if (!ok) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+    return ok;
+}
+static WINAPI int tt_wglGetPixelFormat(HDC dc)
+{
+    HWND w = format_window(dc);
+    if (!w) return 0;
+    pthread_mutex_lock(&gl_lock);
+    auto it = win_format.find(w);
+    int r = it == win_format.end() ? 0 : it->second;
+    pthread_mutex_unlock(&gl_lock);
+    if (!r) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+    return r;
+}
+
+/* WGL_ARB_pixel_format */
+enum : int {
+    WGL_NUMBER_PIXEL_FORMATS_ARB = 0x2000, WGL_DRAW_TO_WINDOW_ARB = 0x2001, WGL_DRAW_TO_BITMAP_ARB = 0x2002,
+    WGL_ACCELERATION_ARB = 0x2003, WGL_NEED_PALETTE_ARB = 0x2004, WGL_NEED_SYSTEM_PALETTE_ARB = 0x2005,
+    WGL_SWAP_LAYER_BUFFERS_ARB = 0x2006, WGL_SWAP_METHOD_ARB = 0x2007, WGL_NUMBER_OVERLAYS_ARB = 0x2008,
+    WGL_NUMBER_UNDERLAYS_ARB = 0x2009, WGL_TRANSPARENT_ARB = 0x200A, WGL_SHARE_DEPTH_ARB = 0x200C,
+    WGL_SHARE_STENCIL_ARB = 0x200D, WGL_SHARE_ACCUM_ARB = 0x200E, WGL_SUPPORT_GDI_ARB = 0x200F,
+    WGL_SUPPORT_OPENGL_ARB = 0x2010, WGL_DOUBLE_BUFFER_ARB = 0x2011, WGL_STEREO_ARB = 0x2012, WGL_PIXEL_TYPE_ARB = 0x2013,
+    WGL_COLOR_BITS_ARB = 0x2014, WGL_RED_BITS_ARB = 0x2015, WGL_RED_SHIFT_ARB = 0x2016, WGL_GREEN_BITS_ARB = 0x2017,
+    WGL_GREEN_SHIFT_ARB = 0x2018, WGL_BLUE_BITS_ARB = 0x2019, WGL_BLUE_SHIFT_ARB = 0x201A, WGL_ALPHA_BITS_ARB = 0x201B,
+    WGL_ALPHA_SHIFT_ARB = 0x201C, WGL_ACCUM_BITS_ARB = 0x201D, WGL_ACCUM_RED_BITS_ARB = 0x201E, WGL_ACCUM_GREEN_BITS_ARB = 0x201F,
+    WGL_ACCUM_BLUE_BITS_ARB = 0x2020, WGL_ACCUM_ALPHA_BITS_ARB = 0x2021, WGL_DEPTH_BITS_ARB = 0x2022, WGL_STENCIL_BITS_ARB = 0x2023,
+    WGL_AUX_BUFFERS_ARB = 0x2024, WGL_DRAW_TO_PBUFFER_ARB = 0x202D, WGL_SAMPLE_BUFFERS_ARB = 0x2041, WGL_SAMPLES_ARB = 0x2042,
+    WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB = 0x20A9, WGL_COLORSPACE_EXT = 0x309D,
+    WGL_FULL_ACCELERATION_ARB = 0x2027, WGL_SWAP_EXCHANGE_ARB = 0x2028, WGL_SWAP_UNDEFINED_ARB = 0x202A,
+    WGL_TYPE_RGBA_ARB = 0x202B, WGL_COLORSPACE_SRGB_EXT = 0x3089,
+};
+static bool attrib_value(int fi, int a, int *v)
+{
+    const pixfmt &f = fmts[fi - 1];
+    switch (a) {
+    case WGL_NUMBER_PIXEL_FORMATS_ARB: *v = (int)fmts.size(); return true;
+    case WGL_DRAW_TO_WINDOW_ARB: case WGL_SUPPORT_OPENGL_ARB: *v = 1; return true;
+    case WGL_ACCELERATION_ARB: *v = WGL_FULL_ACCELERATION_ARB; return true;
+    case WGL_SWAP_METHOD_ARB: *v = f.dbl ? WGL_SWAP_EXCHANGE_ARB : WGL_SWAP_UNDEFINED_ARB; return true;
+    case WGL_DOUBLE_BUFFER_ARB: *v = f.dbl; return true;
+    case WGL_PIXEL_TYPE_ARB: *v = WGL_TYPE_RGBA_ARB; return true;
+    case WGL_COLOR_BITS_ARB: *v = 32; return true;
+    case WGL_RED_BITS_ARB: case WGL_GREEN_BITS_ARB: case WGL_BLUE_BITS_ARB: case WGL_ALPHA_BITS_ARB: *v = 8; return true;
+    case WGL_RED_SHIFT_ARB: *v = 16; return true;
+    case WGL_GREEN_SHIFT_ARB: *v = 8; return true;
+    case WGL_BLUE_SHIFT_ARB: *v = 0; return true;
+    case WGL_ALPHA_SHIFT_ARB: *v = 24; return true;
+    case WGL_DEPTH_BITS_ARB: *v = f.depth; return true;
+    case WGL_STENCIL_BITS_ARB: *v = f.stencil; return true;
+    case WGL_SAMPLE_BUFFERS_ARB: *v = f.samples ? 1 : 0; return true;
+    case WGL_SAMPLES_ARB: *v = f.samples; return true;
+    case WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB: *v = has_colorspace; return true;
+    case WGL_COLORSPACE_EXT: *v = WGL_COLORSPACE_SRGB_EXT; return true;
+    case WGL_DRAW_TO_BITMAP_ARB: case WGL_NEED_PALETTE_ARB: case WGL_NEED_SYSTEM_PALETTE_ARB: case WGL_SWAP_LAYER_BUFFERS_ARB:
+    case WGL_NUMBER_OVERLAYS_ARB: case WGL_NUMBER_UNDERLAYS_ARB: case WGL_TRANSPARENT_ARB: case WGL_SHARE_DEPTH_ARB:
+    case WGL_SHARE_STENCIL_ARB: case WGL_SHARE_ACCUM_ARB: case WGL_SUPPORT_GDI_ARB: case WGL_STEREO_ARB:
+    case WGL_ACCUM_BITS_ARB: case WGL_ACCUM_RED_BITS_ARB: case WGL_ACCUM_GREEN_BITS_ARB: case WGL_ACCUM_BLUE_BITS_ARB:
+    case WGL_ACCUM_ALPHA_BITS_ARB: case WGL_AUX_BUFFERS_ARB: case WGL_DRAW_TO_PBUFFER_ARB:
+        *v = 0; return true;
+    }
+    return false;
+}
+static WINAPI BOOL tt_wglGetPixelFormatAttribivARB(HDC dc, int fi, int layer, UINT n, const int *attrs, int *vals)
+{
+    (void)dc;
+    if (!gl_ready() || layer || !attrs || !vals) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    for (UINT i = 0; i < n; i++) {
+        if (attrs[i] == WGL_NUMBER_PIXEL_FORMATS_ARB) { vals[i] = (int)fmts.size(); continue; }
+        if (fi < 1 || fi > (int)fmts.size()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return FALSE; }
+        if (!attrib_value(fi, attrs[i], &vals[i])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_wglGetPixelFormatAttribfvARB(HDC dc, int fi, int layer, UINT n, const int *attrs, float *vals)
+{
+    std::vector<int> iv(n);
+    if (!tt_wglGetPixelFormatAttribivARB(dc, fi, layer, n, attrs, iv.data())) return FALSE;
+    for (UINT i = 0; i < n; i++) vals[i] = (float)iv[i];
+    return TRUE;
+}
+static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float *fa, UINT max, int *out, UINT *count)
+{
+    (void)dc;
+    if (!gl_ready() || !count) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<std::pair<int, int>> want;   /* attribute, value */
+    for (const int *p = ia; p && p[0]; p += 2) want.push_back({ p[0], p[1] });
+    for (const float *p = fa; p && p[0] != 0.0f; p += 2) want.push_back({ (int)p[0], (int)p[1] });
+    std::vector<std::pair<int, int>> ok;   /* score, format */
+    for (int fi = 1; fi <= (int)fmts.size(); fi++) {
+        bool fits = true; int score = 0;
+        for (auto [a, v] : want) {
+            int have;
+            if (!attrib_value(fi, a, &have)) continue;   /* unknown attributes do not restrict */
+            switch (a) {   /* exact matches; everything else is a minimum */
+            case WGL_DRAW_TO_WINDOW_ARB: case WGL_DRAW_TO_BITMAP_ARB: case WGL_SUPPORT_OPENGL_ARB: case WGL_SUPPORT_GDI_ARB:
+            case WGL_DOUBLE_BUFFER_ARB: case WGL_STEREO_ARB: case WGL_PIXEL_TYPE_ARB: case WGL_ACCELERATION_ARB:
+            case WGL_DRAW_TO_PBUFFER_ARB: case WGL_NEED_PALETTE_ARB: case WGL_TRANSPARENT_ARB:
+                if (a == WGL_ACCELERATION_ARB && v != WGL_FULL_ACCELERATION_ARB) fits = false;
+                else if (a != WGL_ACCELERATION_ARB && (have != 0) != (v != 0)) fits = false;
+                break;
+            case WGL_SWAP_METHOD_ARB: case WGL_COLORSPACE_EXT: break;
+            case WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB: if (v && !have) fits = false; break;
+            default:
+                if (have < v) fits = false;
+                else score += (have - v) * (a == WGL_SAMPLES_ARB || a == WGL_SAMPLE_BUFFERS_ARB ? 100 : 1);
+            }
+        }
+        if (fits) ok.push_back({ score, fi });
+    }
+    std::stable_sort(ok.begin(), ok.end(), [](auto &x, auto &y) { return x.first < y.first; });
+    UINT n = 0;
+    for (auto &[s, fi] : ok) { if (n >= max) break; if (out) out[n] = fi; n++; }
+    *count = n;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ WGL contexts */
+
+enum : int {
+    WGL_CONTEXT_MAJOR_VERSION_ARB = 0x2091, WGL_CONTEXT_MINOR_VERSION_ARB = 0x2092, WGL_CONTEXT_LAYER_PLANE_ARB = 0x2093,
+    WGL_CONTEXT_FLAGS_ARB = 0x2094, WGL_CONTEXT_PROFILE_MASK_ARB = 0x9126, WGL_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB = 0x8256,
+    WGL_CONTEXT_OPENGL_NO_ERROR_ARB = 0x31B3, WGL_CONTEXT_RELEASE_BEHAVIOR_ARB = 0x2097,
+    WGL_CONTEXT_DEBUG_BIT_ARB = 1, WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB = 2, WGL_CONTEXT_ROBUST_ACCESS_BIT_ARB = 4,
+    WGL_CONTEXT_CORE_PROFILE_BIT_ARB = 1, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB = 2, WGL_CONTEXT_ES2_PROFILE_BIT_EXT = 4,
+    WGL_LOSE_CONTEXT_ON_RESET_ARB = 0x8252,
+};
+
+static glctx *create_ctx(glctx *share, std::vector<EGLint> attrs, EGLenum api)
+{
+    h_eglBindAPI(api);
+    EGLConfig cfg = has_no_config ? EGL_NO_CONFIG_KHR : fmts[0].cfg;
+    EGLContext e = h_eglCreateContext(dpy, cfg, share ? share->ctx : EGL_NO_CONTEXT, attrs.data());
+    h_eglBindAPI(EGL_OPENGL_API);
+    if (e == EGL_NO_CONTEXT) { TT_TRACE("eglCreateContext failed: %#x\n", h_eglGetError()); return nullptr; }
+    glctx *c = new glctx();
+    c->magic = CTX_MAGIC; c->ctx = e; c->attrs = std::move(attrs); c->api = api; c->share = share;
+    pthread_mutex_lock(&gl_lock); contexts[c] = c; pthread_mutex_unlock(&gl_lock);
+    return c;
+}
+static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const int *a)
+{
+    (void)dc;
+    if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
+    glctx *share = share_h ? as_ctx(share_h) : nullptr;
+    if (share_h && !share) { tt_set_last_error(ERROR_INVALID_OPERATION_); return nullptr; }
+    int major = 1, minor = 0, flags = 0, profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB, reset = 0, no_error = 0;
+    for (const int *p = a; p && p[0]; p += 2) {
+        switch (p[0]) {
+        case WGL_CONTEXT_MAJOR_VERSION_ARB: major = p[1]; break;
+        case WGL_CONTEXT_MINOR_VERSION_ARB: minor = p[1]; break;
+        case WGL_CONTEXT_FLAGS_ARB: flags = p[1]; break;
+        case WGL_CONTEXT_PROFILE_MASK_ARB: profile = p[1]; break;
+        case WGL_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB: reset = p[1]; break;
+        case WGL_CONTEXT_OPENGL_NO_ERROR_ARB: no_error = p[1]; break;
+        case WGL_CONTEXT_LAYER_PLANE_ARB: if (p[1]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; } break;
+        case WGL_CONTEXT_RELEASE_BEHAVIOR_ARB: break;
+        default: tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+        }
+    }
+    if (profile & ~7 || !profile || (profile & (profile - 1))) { tt_set_last_error(ERROR_INVALID_PROFILE_ARB); return nullptr; }
+    EGLenum api = profile == WGL_CONTEXT_ES2_PROFILE_BIT_EXT ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
+    std::vector<EGLint> attrs = { EGL_CONTEXT_MAJOR_VERSION, major, EGL_CONTEXT_MINOR_VERSION, minor };
+    if (api == EGL_OPENGL_API && (major > 3 || (major == 3 && minor >= 2)))   /* profiles exist from 3.2 on */
+        attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_PROFILE_MASK, profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB ? EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT });
+    if (flags & WGL_CONTEXT_DEBUG_BIT_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE });
+    if ((flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB) && api == EGL_OPENGL_API && major >= 3) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE, EGL_TRUE });
+    if (flags & WGL_CONTEXT_ROBUST_ACCESS_BIT_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_ROBUST_ACCESS, EGL_TRUE });
+    if (reset == WGL_LOSE_CONTEXT_ON_RESET_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY, EGL_LOSE_CONTEXT_ON_RESET });
+    if (no_error && has_no_error) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE });
+    attrs.push_back(EGL_NONE);
+    glctx *c = create_ctx(share, attrs, api);
+    if (!c) { tt_set_last_error(ERROR_INVALID_VERSION_ARB); return nullptr; }
+    return c;
+}
+static WINAPI void *tt_wglCreateContext(HDC dc)
+{
+    (void)dc;
+    if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
+    /* the newest compatibility-profile version, like a Windows ICD */
+    glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API);
+    if (!c) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+    return c;
+}
+static WINAPI void *tt_wglCreateLayerContext(HDC dc, int layer)
+{
+    if (layer) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return tt_wglCreateContext(dc);
+}
+static WINAPI BOOL tt_wglDeleteContext(void *h)
+{
+    glctx *c = as_ctx(h);
+    if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    pid_t me = (pid_t)syscall(SYS_gettid);
+    if (c->owner && c->owner != me) { tt_set_last_error(ERROR_BUSY_); return FALSE; }
+    if (cur_ctx == c) make_current(nullptr, nullptr, nullptr);
+    pthread_mutex_lock(&gl_lock);
+    bool mine = contexts.erase(c) == 1;
+    pthread_mutex_unlock(&gl_lock);
+    if (!mine) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* deleted by another thread meanwhile */
+    h_eglDestroyContext(dpy, c->ctx);
+    c->magic = 0;
+    delete c;
+    return TRUE;
+}
+static WINAPI BOOL tt_wglMakeCurrent(HDC dc, void *h)
+{
+    if (!h) { if (gl_ok) make_current(nullptr, nullptr, nullptr); return TRUE; }
+    glctx *c = as_ctx(h);
+    if (!c || !gl_ready()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return make_current(dc, dc, c);
+}
+static WINAPI BOOL tt_wglMakeContextCurrentARB(HDC draw, HDC read, void *h)
+{
+    if (!h) { if (gl_ok) make_current(nullptr, nullptr, nullptr); return TRUE; }
+    glctx *c = as_ctx(h);
+    if (!c || !gl_ready()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return make_current(draw, read, c);
+}
+static WINAPI void *tt_wglGetCurrentContext(void) { return cur_ctx; }
+static WINAPI HDC tt_wglGetCurrentDC(void) { return cur_dc; }
+static WINAPI HDC tt_wglGetCurrentReadDCARB(void) { return cur_rdc; }
+/* EGL shares at creation: a context not used yet is recreated sharing with `a` */
+static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
+{
+    glctx *a = as_ctx(ha), *b = as_ctx(hb);
+    if (!a || !b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (b->used) { TT_FIXME("wglShareLists on a context already in use\n"); tt_set_last_error(ERROR_BUSY_); return FALSE; }
+    glctx *n = create_ctx(a, b->attrs, b->api);
+    if (!n) { tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
+    h_eglDestroyContext(dpy, b->ctx);
+    b->ctx = n->ctx; b->share = a;
+    pthread_mutex_lock(&gl_lock); contexts.erase(n); pthread_mutex_unlock(&gl_lock);
+    n->magic = 0; delete n;
+    return TRUE;
+}
+static WINAPI BOOL tt_wglCopyContext(void *a, void *b, UINT mask) { (void)a; (void)b; (void)mask; tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
+
+static WINAPI BOOL tt_wglSwapIntervalEXT(int n)
+{
+    if (!cur_draw) { tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
+    cur_draw->interval = n < 0 ? 1 : n;   /* adaptive (-1): late frames are not held back anyway */
+    return TRUE;
+}
+static WINAPI int tt_wglGetSwapIntervalEXT(void) { return cur_draw ? cur_draw->interval : 1; }
+
+static WINAPI BOOL tt_wglSwapBuffers(HDC dc) { return swap_buffers(dc); }
+static WINAPI BOOL tt_wglSwapLayerBuffers(HDC dc, UINT planes) { return (planes & 1) ? swap_buffers(dc) : TRUE; }
+struct WGLSWAP_ { HDC hdc; UINT flags; };
+static WINAPI DWORD tt_wglSwapMultipleBuffers(UINT n, const WGLSWAP_ *s) { DWORD r = 0; for (UINT i = 0; i < n; i++) if (swap_buffers(s[i].hdc)) r |= 1u << i; return r; }
+
+static const char wgl_extensions[] =
+    "WGL_ARB_extensions_string WGL_EXT_extensions_string WGL_ARB_create_context WGL_ARB_create_context_profile "
+    "WGL_ARB_create_context_robustness WGL_ARB_create_context_no_error WGL_EXT_create_context_es2_profile "
+    "WGL_EXT_create_context_es_profile WGL_ARB_pixel_format WGL_ARB_multisample WGL_ARB_framebuffer_sRGB "
+    "WGL_EXT_framebuffer_sRGB WGL_EXT_colorspace WGL_EXT_swap_control WGL_EXT_swap_control_tear WGL_ARB_make_current_read";
+static WINAPI const char *tt_wglGetExtensionsStringARB(HDC dc) { (void)dc; return wgl_extensions; }
+static WINAPI const char *tt_wglGetExtensionsStringEXT(void) { return wgl_extensions; }
+
+/* ------------------------------------------------------------------ debug callbacks */
+
+static void host_debug(GLenum src, GLenum type, GLuint id, GLenum sev, GLsizei len, const GLchar *msg, const void *user)
+{
+    const glctx *c = (const glctx *)user;
+    if (!c || c->magic != CTX_MAGIC || !c->dbg) return;
+    tt_ensure_thread();   /* the driver may report from a thread of its own (glthread) */
+    c->dbg(src, type, id, sev, len, msg, c->dbg_user);
+}
+static void host_debug_amd(GLuint id, GLenum cat, GLenum sev, GLsizei len, const GLchar *msg, void *user)
+{
+    glctx *c = (glctx *)user;
+    if (!c || c->magic != CTX_MAGIC || !c->dbg_amd) return;
+    tt_ensure_thread();
+    c->dbg_amd(id, cat, sev, len, msg, c->dbg_amd_user);
+}
+/* the app's callbacks are ms_abi: stored, and a SysV trampoline registered in their place */
+static WINAPI void tt_glDebugMessageCallback(GLDEBUGPROC cb, const void *user)
+{
+    if (!cur_ctx || !p_glDebugMessageCallback) return;
+    cur_ctx->dbg = (app_debugproc)cb; cur_ctx->dbg_user = user;
+    p_glDebugMessageCallback(cb ? host_debug : nullptr, cur_ctx);
+}
+static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *user)
+{
+    if (!cur_ctx || !p_glDebugMessageCallbackARB) return;
+    cur_ctx->dbg = (app_debugproc)cb; cur_ctx->dbg_user = user;
+    p_glDebugMessageCallbackARB(cb ? host_debug : nullptr, cur_ctx);
+}
+static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user)
+{
+    if (!cur_ctx || !p_glDebugMessageCallbackAMD) return;
+    cur_ctx->dbg_amd = (app_debugproc_amd)cb; cur_ctx->dbg_amd_user = user;
+    p_glDebugMessageCallbackAMD(cb ? host_debug_amd : nullptr, cur_ctx);
+}
+
+/* ------------------------------------------------------------------ fonts */
+
+struct GLYPHMETRICS_ { UINT gmBlackBoxX, gmBlackBoxY; POINT gmptGlyphOrigin; short gmCellIncX, gmCellIncY; };
+static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
+{
+    if (!cur_ctx || !p_glNewList) { tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
+    static const struct { WORD f; short v; } mat[4] = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };   /* identity MAT2 */
+    GLint align; p_glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    std::vector<uint8_t> buf, flip;
+    for (DWORD i = 0; i < count; i++) {
+        GLYPHMETRICS_ gm = {};
+        DWORD n = tt_gdi_glyph_outline(dc, first + i, 1 /* GGO_BITMAP */, &gm, 0, nullptr, mat);
+        if (n == 0xFFFFFFFF) { p_glPixelStorei(GL_UNPACK_ALIGNMENT, align); return FALSE; }
+        buf.assign(n ? n : 4, 0);
+        if (n) tt_gdi_glyph_outline(dc, first + i, 1, &gm, n, buf.data(), mat);
+        p_glNewList(base + i, GL_COMPILE);
+        if (!n) p_glBitmap(0, 0, 0, 0, gm.gmCellIncX, gm.gmCellIncY, nullptr);
+        else {   /* GDI rows go down, glBitmap rows go up */
+            size_t pitch = ((gm.gmBlackBoxX + 31) / 32) * 4;
+            flip.resize(pitch * gm.gmBlackBoxY);
+            for (UINT y = 0; y < gm.gmBlackBoxY; y++) memcpy(&flip[y * pitch], &buf[(gm.gmBlackBoxY - 1 - y) * pitch], pitch);
+            p_glBitmap((GLsizei)gm.gmBlackBoxX, (GLsizei)gm.gmBlackBoxY, (GLfloat)-gm.gmptGlyphOrigin.x,
+                       (GLfloat)((int)gm.gmBlackBoxY - gm.gmptGlyphOrigin.y), gm.gmCellIncX, gm.gmCellIncY, flip.data());
+        }
+        p_glEndList();
+    }
+    p_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+    return TRUE;
+}
+static WINAPI BOOL tt_wglUseFontBitmapsW(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base); }
+static WINAPI BOOL tt_wglUseFontBitmapsA(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base); }
+static WINAPI BOOL tt_wglUseFontOutlinesW(HDC dc, DWORD a, DWORD b, DWORD c, float d, float e, int f, void *g)
+{ (void)dc; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; TT_FIXME("wglUseFontOutlines\n"); tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
+static WINAPI BOOL tt_wglUseFontOutlinesA(HDC dc, DWORD a, DWORD b, DWORD c, float d, float e, int f, void *g) { return tt_wglUseFontOutlinesW(dc, a, b, c, d, e, f, g); }
+
+static WINAPI BOOL tt_wglDescribeLayerPlane(HDC dc, int a, int b, UINT c, void *d) { (void)dc; (void)a; (void)b; (void)c; (void)d; return FALSE; }
+static WINAPI int tt_wglGetLayerPaletteEntries(HDC dc, int a, int b, int c, void *d) { (void)dc; (void)a; (void)b; (void)c; (void)d; return 0; }
+static WINAPI int tt_wglSetLayerPaletteEntries(HDC dc, int a, int b, int c, const void *d) { (void)dc; (void)a; (void)b; (void)c; (void)d; return 0; }
+static WINAPI BOOL tt_wglRealizeLayerPalette(HDC dc, int a, BOOL b) { (void)dc; (void)a; (void)b; return FALSE; }
+static WINAPI void *tt_wglGetDefaultProcAddress(const char *n) { (void)n; return nullptr; }
+
+/* ------------------------------------------------------------------ wglGetProcAddress */
+
+static const struct { const char *name; void *fn; } wgl_ext[] = {
+    { "wglChoosePixelFormatARB", (void *)tt_wglChoosePixelFormatARB }, { "wglCreateContextAttribsARB", (void *)tt_wglCreateContextAttribsARB },
+    { "wglGetCurrentReadDCARB", (void *)tt_wglGetCurrentReadDCARB }, { "wglGetExtensionsStringARB", (void *)tt_wglGetExtensionsStringARB },
+    { "wglGetExtensionsStringEXT", (void *)tt_wglGetExtensionsStringEXT }, { "wglGetPixelFormatAttribfvARB", (void *)tt_wglGetPixelFormatAttribfvARB },
+    { "wglGetPixelFormatAttribivARB", (void *)tt_wglGetPixelFormatAttribivARB }, { "wglGetSwapIntervalEXT", (void *)tt_wglGetSwapIntervalEXT },
+    { "wglMakeContextCurrentARB", (void *)tt_wglMakeContextCurrentARB }, { "wglSwapIntervalEXT", (void *)tt_wglSwapIntervalEXT },
+};
+static WINAPI void *tt_wglGetProcAddress(const char *name)
+{
+    if (!name || !gl_ready()) return nullptr;
+    for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
+    size_t lo = 0, hi = sizeof gl_funcs / sizeof gl_funcs[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        int c = strcmp(name, gl_funcs[mid].name);
+        if (!c) return *gl_funcs[mid].host ? gl_funcs[mid].thunk : nullptr;
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return nullptr;
+}
+
+/* gdi32: the same functions under their GDI names */
+static WINAPI int tt_ChoosePixelFormat(HDC dc, const PFD *p) { return tt_wglChoosePixelFormat(dc, p); }
+static WINAPI int tt_DescribePixelFormat(HDC dc, int i, UINT n, PFD *p) { return tt_wglDescribePixelFormat(dc, i, n, p); }
+static WINAPI int tt_GetPixelFormat(HDC dc) { return tt_wglGetPixelFormat(dc); }
+static WINAPI BOOL tt_SetPixelFormat(HDC dc, int i, const PFD *p) { return tt_wglSetPixelFormat(dc, i, p); }
+static WINAPI BOOL tt_SwapBuffers(HDC dc) { return swap_buffers(dc); }
+
+TT_EXPORTS("opengl32", opengl32, GL11_EXPORTS,
+    TT_X(wglCreateContext), TT_X(wglCreateLayerContext), TT_X(wglDeleteContext), TT_X(wglMakeCurrent), TT_X(wglGetCurrentContext),
+    TT_X(wglGetCurrentDC), TT_X(wglShareLists), TT_X(wglCopyContext), TT_X(wglGetProcAddress), TT_X(wglGetDefaultProcAddress),
+    TT_X(wglChoosePixelFormat), TT_X(wglDescribePixelFormat), TT_X(wglGetPixelFormat), TT_X(wglSetPixelFormat), TT_X(wglSwapBuffers),
+    TT_X(wglSwapLayerBuffers), TT_X(wglSwapMultipleBuffers), TT_X(wglUseFontBitmapsA), TT_X(wglUseFontBitmapsW),
+    TT_X(wglUseFontOutlinesA), TT_X(wglUseFontOutlinesW), TT_X(wglDescribeLayerPlane), TT_X(wglGetLayerPaletteEntries),
+    TT_X(wglSetLayerPaletteEntries), TT_X(wglRealizeLayerPalette))
+TT_EXPORTS("gdi32", gdi32_gl, TT_X(ChoosePixelFormat), TT_X(DescribePixelFormat), TT_X(GetPixelFormat), TT_X(SetPixelFormat), TT_X(SwapBuffers))

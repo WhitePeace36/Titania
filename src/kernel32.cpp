@@ -97,9 +97,14 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
         { 0xC000014B, 109 },  /* PIPE_BROKEN -> BROKEN_PIPE */
         { 0xC0000184, 31 },   /* INVALID_DEVICE_STATE -> GEN_FAILURE */
         { 0xC0000194, 1131 }, /* POSSIBLE_DEADLOCK */
+        { 0xC000020A, 52 },   /* ADDRESS_ALREADY_EXISTS -> DUP_NAME */
+        { 0xC000020C, 64 },   /* CONNECTION_DISCONNECTED -> NETNAME_DELETED */
+        { 0xC000020D, 64 },   /* CONNECTION_RESET -> NETNAME_DELETED */
         { 0xC0000225, 1168 }, /* NOT_FOUND */
         { 0xC0000236, 1225 }, /* CONNECTION_REFUSED */
         { 0xC000023A, 1229 }, /* CONNECTION_INVALID */
+        { 0xC000023C, 1231 }, /* NETWORK_UNREACHABLE */
+        { 0xC000023D, 1232 }, /* HOST_UNREACHABLE */
         { 0xC0000241, 1236 }, /* CONNECTION_ABORTED */
     };
     DWORD u = (DWORD)s;
@@ -115,6 +120,8 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
 typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; } region;
 static region *regions; static int nregions, capregions;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline void mem_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); }
+static inline void mem_lock_leave(void) { pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave(); }
 
 #define MEM_COMMIT  0x1000
 #define MEM_RESERVE 0x2000
@@ -159,28 +166,73 @@ static int region_find(const void *a)
     }
     return -1;
 }
-static void region_remove_range(uint8_t *base, size_t size)
+
+/* set the protection (and the state, unless 0) of [a, a+len) across however many regions it
+ * covers: overlapping regions are split at the edges, each piece keeps its allocation */
+static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state)
 {
+    uint8_t *end = a + len;
+    region add[64]; int nadd = 0;
     for (int i = 0; i < nregions; ) {
-        if (regions[i].base >= base && regions[i].base + regions[i].size <= base + size) {
-            memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
-        } else i++;
+        region r = regions[i];
+        uint8_t *rb = r.base, *re = r.base + r.size;
+        if (re <= a || rb >= end) { i++; continue; }
+        if (nadd + 3 > 64) break;
+        memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
+        if (rb < a) add[nadd++] = (region){ rb, r.alloc_base, (size_t)(a - rb), r.prot, r.type, r.alloc_prot, r.state };
+        uint8_t *ob = rb > a ? rb : a, *oe = re < end ? re : end;
+        add[nadd++] = (region){ ob, r.alloc_base, (size_t)(oe - ob), prot, r.type, r.alloc_prot, state ? state : r.state };
+        if (re > end) add[nadd++] = (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state };
     }
+    for (int k = 0; k < nadd; k++) region_insert(add[k]);
 }
 
+/* the size of the mapped view that starts at p (all its pieces, VirtualProtect may have split it);
+ * false when p is not the start of a view */
+bool tt_memory_view_size(const void *p, size_t *size)
+{
+    mem_lock_enter();
+    size_t total = 0; bool found = false;
+    for (int k = 0; k < nregions; k++)
+        if (regions[k].alloc_base == (const uint8_t *)p && regions[k].type == 0x40000 /* MEM_MAPPED */) {
+            found = true;
+            size_t e = (size_t)(regions[k].base + regions[k].size - (const uint8_t *)p);
+            if (e > total) total = e;
+        }
+    mem_lock_leave();
+    if (found) *size = total;
+    return found;
+}
+
+/* cut [a, a+len) out of the table: overlapping regions keep only what lies outside */
+static void region_carve(uint8_t *a, size_t len)
+{
+    uint8_t *end = a + len;
+    region add[16]; int nadd = 0;
+    for (int i = 0; i < nregions; ) {
+        region r = regions[i];
+        uint8_t *rb = r.base, *re = r.base + r.size;
+        if (re <= a || rb >= end) { i++; continue; }
+        if (nadd + 2 > 16) break;
+        memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
+        if (rb < a) { add[nadd] = r; add[nadd].size = (size_t)(a - rb); nadd++; }
+        if (re > end) { add[nadd] = r; add[nadd].base = end; add[nadd].size = (size_t)(re - end); nadd++; }
+    }
+    for (int k = 0; k < nadd; k++) region_insert(add[k]);
+}
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base)
 {
-    pthread_mutex_lock(&mem_lock);
-    region_remove_range(((uint8_t*)base), size);
+    mem_lock_enter();
+    region_carve(((uint8_t*)base), size);   /* a section registered after its image: no overlaps */
     region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, prot, MEM_COMMIT });
-    pthread_mutex_unlock(&mem_lock);
+    mem_lock_leave();
 }
 void tt_memory_unregister(void *base)
 {
-    pthread_mutex_lock(&mem_lock);
+    mem_lock_enter();
     uint8_t *ab = ((uint8_t*)base);
     for (int i = 0; i < nregions; ) if (regions[i].alloc_base == ab) { memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--; } else i++;
-    pthread_mutex_unlock(&mem_lock);
+    mem_lock_leave();
 }
 
 static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
@@ -214,25 +266,17 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
 {
     size = (size + 0xFFF) & ~0xFFFul;
     if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    pthread_mutex_lock(&mem_lock);
+    mem_lock_enter();
     void *res = NULL;
     if (addr && !(type & MEM_RESERVE)) {
         /* commit (part of) an existing reservation */
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         int i = region_find(a);
-        if (i < 0) { pthread_mutex_unlock(&mem_lock); tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+        if (i < 0) { mem_lock_leave(); tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
         else if (mprotect(a, size, win_to_prot(prot)) == 0) {
             res = a;
-            region r = regions[i];
-            if (r.base == a && r.size == size) { regions[i].prot = prot; regions[i].state = MEM_COMMIT; }
-            else {
-                /* split */
-                region_remove_range(r.base, r.size);
-                if (a > r.base) region_insert((region){ r.base, r.alloc_base, (size_t)(a - r.base), r.prot, r.type, r.alloc_prot, r.state });
-                region_insert((region){ a, r.alloc_base, size, prot, r.type, r.alloc_prot, MEM_COMMIT });
-                if (a + size < r.base + r.size) region_insert((region){ a + size, r.alloc_base, (size_t)(r.base + r.size - a - size), r.prot, r.type, r.alloc_prot, r.state });
-            }
+            region_set(a, size, prot, MEM_COMMIT);   /* the range may span regions split earlier */
         }
     } else {
         void *hint = addr ? (void *)((uintptr_t)addr & ~0xFFFFul) : NULL;
@@ -243,7 +287,7 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
             region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE) });
         }
     }
-    pthread_mutex_unlock(&mem_lock);
+    mem_lock_leave();
     if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return res;
 }
@@ -252,21 +296,23 @@ static WINAPI void *tt_VirtualAlloc2(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD
 
 static WINAPI BOOL tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 {
-    pthread_mutex_lock(&mem_lock);
+    mem_lock_enter();
     int i = region_find(addr);
-    if (i < 0) { pthread_mutex_unlock(&mem_lock); tt_set_last_error(487); return FALSE; }
+    if (i < 0) { mem_lock_leave(); tt_set_last_error(487); return FALSE; }
     if (type & MEM_RELEASE) {
         uint8_t *ab = regions[i].alloc_base;
         size_t total = 0;
         for (int k = 0; k < nregions; k++) if (regions[k].alloc_base == ab) { uint8_t *e = regions[k].base + regions[k].size; if ((size_t)(e - ab) > total) total = e - ab; }
+        if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, regions[i].base, regions[i].size, regions[i].type);
         munmap(ab, total);
         for (int k = 0; k < nregions; ) if (regions[k].alloc_base == ab) { memmove(&regions[k], &regions[k + 1], sizeof(region) * (nregions - k - 1)); nregions--; } else k++;
     } else if (type & MEM_DECOMMIT) {
-        size = size ? (size + 0xFFF) & ~0xFFFul : regions[i].size;
-        mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-        if (regions[i].base == addr && regions[i].size == size) regions[i].state = MEM_RESERVE;
+        uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
+        size = size ? ((((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a) : (size_t)(regions[i].base + regions[i].size - a);
+        mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
     }
-    pthread_mutex_unlock(&mem_lock);
+    mem_lock_leave();
     return TRUE;
 }
 static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t) { (void)p; return tt_VirtualFree(a, s, t); }
@@ -275,23 +321,16 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
 {
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
-    pthread_mutex_lock(&mem_lock);
+    mem_lock_enter();
     int i = region_find(a);
     if (old) *old = i >= 0 ? regions[i].prot : 0x04;
-    pthread_mutex_unlock(&mem_lock);
+    if (i >= 0 && tt_debug && regions[i].prot != 0x04 && regions[i].prot != 0x08)
+        TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, regions[i].prot, regions[i].base, regions[i].size, regions[i].state, regions[i].type);
+    mem_lock_leave();
     if (mprotect(a, len, win_to_prot(prot)) != 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-    pthread_mutex_lock(&mem_lock);
-    if (i >= 0) {
-        region r = regions[i];
-        if (r.base == a && r.size == len) regions[i].prot = prot;
-        else if (a >= r.base && a + len <= r.base + r.size) {
-            region_remove_range(r.base, r.size);
-            if (a > r.base) region_insert((region){ r.base, r.alloc_base, (size_t)(a - r.base), r.prot, r.type, r.alloc_prot, r.state });
-            region_insert((region){ a, r.alloc_base, len, prot, r.type, r.alloc_prot, r.state });
-            if (a + len < r.base + r.size) region_insert((region){ a + len, r.alloc_base, (size_t)(r.base + r.size - a - len), r.prot, r.type, r.alloc_prot, r.state });
-        }
-    }
-    pthread_mutex_unlock(&mem_lock);
+    mem_lock_enter();
+    if (i >= 0) region_set(a, len, prot, 0);
+    mem_lock_leave();
     return TRUE;
 }
 static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o) { (void)p; return tt_VirtualProtect(a, s, pr, o); }
@@ -329,16 +368,16 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
 {
     if (len < sizeof *mbi) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     memset(mbi, 0, sizeof *mbi);
-    pthread_mutex_lock(&mem_lock);
+    mem_lock_enter();
     int i = region_find(addr);
     if (i >= 0) {
         region *r = &regions[i];
         mbi->BaseAddress = r->base; mbi->AllocationBase = r->alloc_base; mbi->AllocationProtect = r->alloc_prot;
         mbi->RegionSize = r->size; mbi->State = r->state; mbi->Protect = r->state == MEM_COMMIT ? r->prot : 0; mbi->Type = r->type;
-        pthread_mutex_unlock(&mem_lock);
+        mem_lock_leave();
         return sizeof *mbi;
     }
-    pthread_mutex_unlock(&mem_lock);
+    mem_lock_leave();
     if (!query_maps(addr, mbi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return sizeof *mbi;
 }
@@ -1029,3 +1068,6 @@ TT_EXPORTS("kernel32", k32misc,
 
 /* overridden by the Wayland driver when it is linked in */
 __attribute__((weak)) void tt_wl_idle_inhibit(bool on) { (void)on; }
+
+/* user32 exports these on Windows (they live here with the other NLS code) */
+TT_EXPORTS("user32", k32_char_user32, TT_X(CharUpperW), TT_X(CharLowerW), TT_X(CharUpperA), TT_X(CharLowerA))

@@ -9,6 +9,10 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include <string>
+#include <vector>
+#include <locale.h>
+#include <wctype.h>
 #include <dirent.h>
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
@@ -596,14 +600,24 @@ static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD 
 static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p) { (void)p; return TRUE; }
 static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p) { (void)p; return TRUE; }
 
-/* own-process memory: process_vm_readv reports faults instead of crashing */
-/* Titania hosts a single Windows process: every process handle refers to it */
-static bool is_self(HANDLE h) { (void)h; return true; }
+/* process memory through process_vm_readv/writev: faults are reported instead of crashing, and
+ * other Titania processes of the user are reachable (each allows it with PR_SET_PTRACER, see
+ * process.cpp), as with PROCESS_VM_READ/WRITE on Windows */
+static pid_t pid_of(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return getpid();
+    typedef DWORD (WINAPI *gpid_t)(HANDLE);
+    static gpid_t gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    return (pid_t)gpid(h);
+}
+static bool is_self(HANDLE h) { return pid_of(h) == getpid(); }
 static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
-    if (!is_self(p)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    pid_t pid = pid_of(p);
+    if (!pid) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     struct iovec l = { buf, n }, r = { (void *)addr, n };
-    ssize_t got = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
+    ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
+    if (got < 0 && errno == EPERM) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (done) *done = got > 0 ? (SIZE_T)got : 0;
     if (got != (ssize_t)n) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
     return TRUE;
@@ -611,9 +625,15 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
 /* WriteProcessMemory on read-only (code) pages works on Windows: patch through a writable mapping */
 static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
-    if (!is_self(p)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (done) *done = 0;
     struct iovec l = { (void *)buf, n }, r = { addr, n };
+    if (!is_self(p)) {   /* another process: no protection changes from here */
+        pid_t pid = pid_of(p);
+        if (!pid) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        ssize_t w = process_vm_writev(pid, &l, 1, &r, 1, 0);
+        if (w > 0 && done) *done = (SIZE_T)w;
+        return w == (ssize_t)n ? TRUE : set_error_ret(w < 0 && errno == EPERM ? ERROR_ACCESS_DENIED : ERROR_PARTIAL_COPY, FALSE);
+    }
     ssize_t put = process_vm_writev(getpid(), &l, 1, &r, 1, 0);
     if (put == (ssize_t)n) { if (done) *done = n; return TRUE; }
     /* find the protection of the target pages and make them writable for the copy */
@@ -1058,9 +1078,6 @@ static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len
 static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask) { (void)c; return (mask & ~3ull) ? set_error_ret(ERROR_NOT_SUPPORTED, FALSE) : TRUE; }
 static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask) { if (!c || !mask) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *mask = (c->ContextFlags & 8) ? 3 : 0; return TRUE; }
 
-/* COM context tokens: one apartment-less context per process */
-static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token) { if (!token) return (LONG)0x80004003; /* E_POINTER */ static char ctx; *token = (ULONG_PTR)&ctx; return 0; }
-
 TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(GetNumaHighestNodeNumber), TT_X(GetNumaProcessorNode), TT_X(GetNumaProcessorNodeEx), TT_X(GetNumaNodeProcessorMask),
     TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx),
@@ -1069,7 +1086,391 @@ TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(QueryMemoryResourceNotification), TT_X(GetEnabledXStateFeatures), TT_X(InitializeContext), TT_X(InitializeContext2),
     TT_X(CopyContext), TT_X(LocateXStateFeature), TT_X(SetXStateFeaturesMask), TT_X(GetXStateFeaturesMask))
 TT_EXPORTS("ntdll", ntdll_runtime, TT_X(RtlGetEnabledExtendedFeatures))
-TT_EXPORTS("ole32", ole32_runtime, TT_X(CoGetContextToken))
+
+/* ------------------------------------------------------------------ process/thread information classes */
+
+/* ThreadMemoryPriority (0), ThreadAbsoluteCpuPriority (1), ThreadDynamicCodePolicy (2), ThreadPowerThrottling (3) */
+static WINAPI BOOL tt_SetThreadInformation(HANDLE t, int cls, void *info, DWORD size) { (void)t; (void)cls; (void)info; (void)size; return TRUE; }
+static WINAPI BOOL tt_GetThreadInformation(HANDLE t, int cls, void *info, DWORD size)
+{
+    (void)t;
+    if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (cls == 0 && size >= 4) { *(ULONG *)info = 5; return TRUE; }            /* MEMORY_PRIORITY_NORMAL */
+    if ((cls == 1 || cls == 2) && size >= 4) { *(ULONG *)info = 0; return TRUE; }
+    if (cls == 3 && size >= 12) { memset(info, 0, 12); ((ULONG *)info)[0] = 1; return TRUE; }   /* THREAD_POWER_THROTTLING_STATE v1 */
+    return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+}
+/* ProcessMemoryPriority (0), ProcessPowerThrottling (4), ProcessProtectionLevelInfo (7),
+ * ProcessLeapSecondInfo (8), ProcessMachineTypeInfo (9) */
+static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD size)
+{
+    (void)p;
+    if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    switch (cls) {
+    case 0: if (size < 4) break; *(ULONG *)info = 5; return TRUE;
+    case 4: if (size < 12) break; memset(info, 0, 12); ((ULONG *)info)[0] = 1; return TRUE;
+    case 7: if (size < 4) break; *(DWORD *)info = 0xFFFFFFFE; return TRUE;   /* PROTECTION_LEVEL_NONE */
+    case 8: if (size < 8) break; memset(info, 0, 8); return TRUE;
+    case 9: if (size < 8) break; ((USHORT *)info)[0] = 0x8664; ((USHORT *)info)[1] = 0; ((DWORD *)info)[1] = 1 | 2; return TRUE;
+    }
+    return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+}
+static WINAPI BOOL tt_SetProcessInformation(HANDLE p, int cls, void *info, DWORD size) { (void)p; (void)cls; (void)info; (void)size; return TRUE; }
+/* no mitigations are enforced: every policy reads as off, and setting one is accepted */
+static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf, SIZE_T len)
+{
+    (void)p; (void)policy;
+    if (!buf || !len) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    memset(buf, 0, len);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T len) { (void)policy; (void)buf; (void)len; return TRUE; }
+static WINAPI BOOL tt_GetProcessHandleCount(HANDLE p, DWORD *count)
+{
+    (void)p;
+    if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    static HANDLE buf[65536];
+    *count = (DWORD)tt_handle_enum(buf, 65536, false);
+    return TRUE;
+}
+static DWORD shutdown_level = 0x280, shutdown_flags;
+static WINAPI BOOL tt_SetProcessShutdownParameters(DWORD level, DWORD flags) { shutdown_level = level; shutdown_flags = flags; return TRUE; }
+static WINAPI BOOL tt_GetProcessShutdownParameters(DWORD *level, DWORD *flags) { if (level) *level = shutdown_level; if (flags) *flags = shutdown_flags; return TRUE; }
+struct WIN32_MEMORY_RANGE_ENTRY_ { void *VirtualAddress; SIZE_T NumberOfBytes; };
+static WINAPI BOOL tt_PrefetchVirtualMemory(HANDLE p, ULONG_PTR n, WIN32_MEMORY_RANGE_ENTRY_ *r, ULONG flags)
+{
+    (void)p; (void)flags;
+    for (ULONG_PTR i = 0; r && i < n; i++) {
+        uintptr_t a = (uintptr_t)r[i].VirtualAddress & ~(uintptr_t)4095;
+        madvise((void *)a, r[i].NumberOfBytes + ((uintptr_t)r[i].VirtualAddress - a), MADV_WILLNEED);
+    }
+    return TRUE;
+}
+/* the NT path of the file mapped at an address: loaded modules first, then /proc/self/maps */
+static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, DWORD size)
+{
+    (void)p;
+    std::string unix_path;
+    tt_module *m = tt_find_module_by_addr(addr);
+    if (m && m->unix_path) unix_path = m->unix_path;
+    else {
+        FILE *f = fopen("/proc/self/maps", "r");
+        char line[4096];
+        while (f && fgets(line, sizeof line, f)) {
+            unsigned long lo, hi; char path[4096] = "";
+            if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %4095[^\n]", &lo, &hi, path) >= 2 && (uintptr_t)addr >= lo && (uintptr_t)addr < hi) { if (path[0] == '/') unix_path = path; break; }
+        }
+        if (f) fclose(f);
+    }
+    if (unix_path.empty()) return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
+    char *w = tt_unix_to_win(unix_path.c_str());
+    std::string nt = w[0] && w[1] == ':' ? std::string("\\Device\\HarddiskVolume1") + (w + 2) : std::string(w);
+    free(w);
+    WCHAR *ws = tt_u2w(nt.c_str(), -1); DWORD len = (DWORD)tt_wcslen(ws);
+    if (!buf || !size) { free(ws); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }
+    DWORD n = len < size ? len : size - 1;
+    memcpy(buf, ws, n * 2); buf[n] = 0; free(ws);
+    if (n < len) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    return n;
+}
+static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DWORD size)
+{
+    WCHAR w[1024]; DWORD n = tt_K32GetMappedFileNameW(p, addr, w, 1024);
+    if (!n) return 0;
+    char *u = tt_w2u(w, -1); DWORD l = (DWORD)strlen(u), c = l < size ? l : (size ? size - 1 : 0);
+    if (size) { memcpy(buf, u, c); buf[c] = 0; }
+    free(u);
+    return c;
+}
+/* PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress; VirtualAttributes }: bit 0 Valid (resident) */
+static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
+{
+    (void)p;
+    struct entry { void *va; ULONG_PTR attrs; } *e = (entry *)buf;
+    for (DWORD i = 0; e && i < size / sizeof *e; i++) {
+        unsigned char vec = 0;
+        void *page = (void *)((uintptr_t)e[i].va & ~(uintptr_t)4095);
+        e[i].attrs = mincore(page, 4096, &vec) == 0 && (vec & 1) ? (1 | (1ull << 1) /* ShareCount 1 */ | (4ull << 9) /* Win32Protection: READWRITE */) : 0;
+    }
+    return TRUE;
+}
+/* only into the current process: there is no way to start a thread inside another Titania */
+static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
+{
+    (void)attrs;
+    typedef DWORD (WINAPI *gpid_t)(HANDLE);
+    static gpid_t gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    if (gpid(p) != (DWORD)getpid()) return (HANDLE)(ULONG_PTR)set_error_ret(ERROR_ACCESS_DENIED, 0);
+    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, void *, void *, DWORD, DWORD *);
+    static ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
+    return ct(sa, stack, start, param, flags, tid);
+}
+static WINAPI HANDLE tt_CreateRemoteThread(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, DWORD *tid)
+{ return tt_CreateRemoteThreadEx(p, sa, stack, start, param, flags, NULL, tid); }
+static WINAPI BOOL tt_Wow64GetThreadContext(HANDLE t, void *c) { (void)t; (void)c; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }   /* no WOW64 threads */
+static WINAPI BOOL tt_Wow64SetThreadContext(HANDLE t, const void *c) { (void)t; (void)c; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+
+TT_EXPORTS("kernel32", kernel32_info,
+    TT_X(SetThreadInformation), TT_X(GetThreadInformation), TT_X(GetProcessInformation), TT_X(SetProcessInformation),
+    TT_X(GetProcessMitigationPolicy), TT_X(SetProcessMitigationPolicy), TT_X(GetProcessHandleCount),
+    TT_X(SetProcessShutdownParameters), TT_X(GetProcessShutdownParameters), TT_X(PrefetchVirtualMemory),
+    TT_X(K32GetMappedFileNameW), TT_X(K32GetMappedFileNameA), TT_X(K32QueryWorkingSetEx), TT_X(CreateRemoteThread),
+    TT_X(CreateRemoteThreadEx), TT_X(Wow64GetThreadContext), TT_X(Wow64SetThreadContext))
+TT_EXPORTS("psapi", psapi_more, { "GetMappedFileNameW", (void *)tt_K32GetMappedFileNameW }, { "GetMappedFileNameA", (void *)tt_K32GetMappedFileNameA },
+    { "QueryWorkingSetEx", (void *)tt_K32QueryWorkingSetEx })
+
+/* ------------------------------------------------------------------ ordinal string search */
+
+/* Windows' ordinal ignore-case is the Unicode uppercase mapping (RtlUpcaseUnicodeChar), independent
+ * of any locale: towupper in the "C.UTF-8" locale object gives it (the process locale may be "C") */
+static WCHAR upcase(WCHAR c)
+{
+    if (c < 0x80) return (WCHAR)(c >= 'a' && c <= 'z' ? c - 32 : c);
+    static locale_t loc;
+    locale_t l = __atomic_load_n(&loc, __ATOMIC_ACQUIRE);
+    if (!l) {
+        locale_t n = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+        if (!n) return c;
+        locale_t expected = NULL;
+        if (!__atomic_compare_exchange_n(&loc, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { freelocale(n); n = expected; }
+        l = n;
+    }
+    wint_t u = towupper_l(c, l);
+    return u <= 0xFFFF ? (WCHAR)u : c;
+}
+/* FIND_STARTSWITH 0x100000, FIND_ENDSWITH 0x200000, FIND_FROMSTART 0x400000, FIND_FROMEND 0x800000 */
+static WINAPI int tt_FindStringOrdinal(DWORD flags, const WCHAR *src, int ns, const WCHAR *val, int nv, BOOL ci)
+{
+    if (!src || !val) return set_error_ret(ERROR_INVALID_PARAMETER, -1);
+    if (ns < 0) ns = (int)tt_wcslen(src);
+    if (nv < 0) nv = (int)tt_wcslen(val);
+    DWORD mode = flags & 0xF00000;
+    if (flags & ~0xF00000u || (mode & (mode - 1))) return set_error_ret(ERROR_INVALID_FLAGS, -1);
+    if (!mode) mode = 0x400000;
+    tt_set_last_error(0);
+    if (nv > ns) return -1;
+    auto at = [&](int i) { for (int k = 0; k < nv; k++) { WCHAR a = src[i + k], b = val[k]; if (ci ? upcase(a) != upcase(b) : a != b) return false; } return true; };
+    switch (mode) {
+    case 0x100000: return at(0) ? 0 : -1;
+    case 0x200000: return at(ns - nv) ? ns - nv : -1;
+    case 0x800000: for (int i = ns - nv; i >= 0; i--) if (at(i)) return i; return -1;
+    default: for (int i = 0; i + nv <= ns; i++) if (at(i)) return i; return -1;
+    }
+}
+TT_EXPORTS("kernel32", kernel32_findstr, TT_X(FindStringOrdinal))
+
+/* ------------------------------------------------------------------ app model policies (a desktop app) */
+
+static WINAPI LONG tt_AppPolicyGetProcessTerminationMethod(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* ExitProcess */ return 0; }
+static WINAPI LONG tt_AppPolicyGetThreadInitializationType(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* None */ return 0; }
+static WINAPI LONG tt_AppPolicyGetShowDeveloperDiagnostic(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 1; /* ShowUI */ return 0; }
+static WINAPI LONG tt_AppPolicyGetWindowingModel(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 2; /* ClassicDesktop */ return 0; }
+
+/* WinRT initialisation is COM initialisation (no Windows Runtime classes are provided) */
+static WINAPI LONG tt_RoInitialize(int type)
+{
+    typedef LONG (WINAPI *coinit_t)(void *, DWORD);
+    static coinit_t ci = (coinit_t)tt_builtin_lookup("ole32", "CoInitializeEx");
+    return ci ? ci(NULL, type == 1 ? 0 /* COINIT_MULTITHREADED */ : 2 /* COINIT_APARTMENTTHREADED */) : 0;
+}
+static WINAPI void tt_RoUninitialize(void)
+{
+    typedef void (WINAPI *couninit_t)(void);
+    static couninit_t cu = (couninit_t)tt_builtin_lookup("ole32", "CoUninitialize");
+    if (cu) cu();
+}
+
+/* netapi32: the machine is not joined to Azure AD (NULL information, S_OK) */
+static WINAPI LONG tt_NetGetAadJoinInformation(const WCHAR *tenant, void **info) { (void)tenant; if (!info) return (LONG)0x80070057; *info = NULL; return 0; }
+static WINAPI void tt_NetFreeAadJoinInformation(void *info) { (void)info; }
+
+/* netapi32: a standalone workstation in the workgroup "WORKGROUP"; buffers come from the process
+ * heap and go back through NetApiBufferFree / DsRoleFreeMemory */
+static WCHAR *heap_wcs(const char *s)
+{
+    WCHAR *w = tt_u2w(s, -1); size_t n = (tt_wcslen(w) + 1) * 2;
+    WCHAR *r = (WCHAR *)tt_heap_alloc(n, false); memcpy(r, w, n); free(w);
+    return r;
+}
+static WINAPI DWORD tt_NetApiBufferFree(void *p) { if (p) tt_heap_free(p); return 0; }
+static WINAPI DWORD tt_NetGetJoinInformation(const WCHAR *server, WCHAR **name, int *status)
+{
+    (void)server;
+    if (!name || !status) return ERROR_INVALID_PARAMETER;
+    *name = heap_wcs("WORKGROUP");
+    *status = 2;   /* NetSetupWorkgroupName */
+    return 0;
+}
+/* USER_INFO_0 { name }, _1 { name, password, password_age, priv, home_dir, comment, flags, script_path },
+ * _10 { name, comment, usr_comment, full_name } for the current user */
+static WINAPI DWORD tt_NetUserGetInfo(const WCHAR *server, const WCHAR *user, DWORD level, BYTE **buf)
+{
+    (void)server;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    *buf = NULL;
+    char me[256] = "user";
+    typedef BOOL (WINAPI *gun_t)(char *, DWORD *);
+    static gun_t gun = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameA");
+    DWORD n = sizeof me; if (gun) gun(me, &n);
+    char *u = user ? tt_w2u(user, -1) : NULL;
+    bool self = !u || !strcasecmp(u, me);
+    free(u);
+    if (!self) return 2221;   /* NERR_UserNotFound */
+    WCHAR *w = tt_u2w(me, -1); size_t nl = (tt_wcslen(w) + 1) * 2;
+    if (level == 0) {
+        BYTE *b = (BYTE *)tt_heap_alloc(8 + nl, true);
+        *(WCHAR **)b = (WCHAR *)(b + 8); memcpy(b + 8, w, nl);
+        *buf = b;
+    } else if (level == 1) {
+        BYTE *b = (BYTE *)tt_heap_alloc(64 + nl, true);
+        *(WCHAR **)b = (WCHAR *)(b + 64); memcpy(b + 64, w, nl);
+        *(DWORD *)(b + 16) = 1;          /* usri1_priv: USER_PRIV_USER */
+        *(DWORD *)(b + 40) = 0x201;      /* usri1_flags: UF_SCRIPT | UF_NORMAL_ACCOUNT */
+        *buf = b;
+    } else if (level == 10) {
+        BYTE *b = (BYTE *)tt_heap_alloc(32 + 2 * nl + 2, true);
+        WCHAR *name = (WCHAR *)(b + 32), *empty = (WCHAR *)(b + 32 + nl), *full = (WCHAR *)(b + 32 + nl + 2);
+        memcpy(name, w, nl); empty[0] = 0; memcpy(full, w, nl);
+        ((WCHAR **)b)[0] = name; ((WCHAR **)b)[1] = empty; ((WCHAR **)b)[2] = empty; ((WCHAR **)b)[3] = full;
+        *buf = b;
+    } else { free(w); return 124; }   /* ERROR_INVALID_LEVEL */
+    free(w);
+    return 0;
+}
+/* DsRolePrimaryDomainInfoBasic (1): { MachineRole, Flags, DomainNameFlat, DomainNameDns, DomainForestName, DomainGuid } */
+static WINAPI DWORD tt_DsRoleGetPrimaryDomainInformation(const WCHAR *server, int level, BYTE **buf)
+{
+    (void)server;
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    *buf = NULL;
+    if (level != 1) return ERROR_INVALID_PARAMETER;
+    static const char16_t wg[] = u"WORKGROUP";
+    BYTE *b = (BYTE *)tt_heap_alloc(48 + sizeof wg, true);
+    *(DWORD *)b = 0;   /* DsRole_RoleStandaloneWorkstation */
+    *(WCHAR **)(b + 8) = (WCHAR *)(b + 48);
+    memcpy(b + 48, wg, sizeof wg);
+    *buf = b;
+    return 0;
+}
+static WINAPI void tt_DsRoleFreeMemory(void *p) { if (p) tt_heap_free(p); }
+
+/* ------------------------------------------------------------------ userenv */
+
+static WINAPI BOOL tt_GetProfileType(DWORD *flags) { if (!flags) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *flags = 0; /* a local profile */ return TRUE; }
+/* the current environment as a block (CREATE_UNICODE_ENVIRONMENT), freed by DestroyEnvironmentBlock */
+static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inherit)
+{
+    (void)token; (void)inherit;
+    if (!env) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    typedef WCHAR *(WINAPI *ges_t)(void);
+    typedef BOOL (WINAPI *fes_t)(WCHAR *);
+    static ges_t ges = (ges_t)tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
+    static fes_t fes = (fes_t)tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
+    WCHAR *s = ges(), *p = s;
+    while (*p) p += tt_wcslen(p) + 1;
+    size_t n = (size_t)(p - s + 1) * 2;
+    void *b = tt_heap_alloc(n, false);
+    memcpy(b, s, n);
+    fes(s);
+    *env = b;
+    return TRUE;
+}
+static WINAPI BOOL tt_DestroyEnvironmentBlock(void *env) { if (env) tt_heap_free(env); return TRUE; }
+static WINAPI HANDLE tt_EnterCriticalPolicySection(BOOL machine)
+{
+    (void)machine;
+    typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
+    static ce_t ce = (ce_t)tt_builtin_lookup("kernel32", "CreateEventW");
+    return ce(NULL, TRUE, TRUE, NULL);
+}
+static WINAPI BOOL tt_LeaveCriticalPolicySection(HANDLE h)
+{
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    return h ? ch(h) : set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+}
+static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *size)
+{
+    (void)token;
+    if (!size) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    WCHAR tmp[MAX_PATH];
+    typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
+    static gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableW");
+    static const WCHAR up[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
+    DWORD n = gev(up, tmp, MAX_PATH);
+    if (!n || n >= MAX_PATH) return set_error_ret(ERROR_FILE_NOT_FOUND, FALSE);
+    if (!buf || *size < n + 1) { *size = n + 1; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    memcpy(buf, tmp, (n + 1) * 2); *size = n + 1;
+    return TRUE;
+}
+/* S-1-15-2-h1..h7: the first 28 bytes of SHA-256 over the lower-case name (Windows' derivation);
+ * the caller frees the SID with FreeSid */
+extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
+static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *name, void **sid)
+{
+    if (!name || !sid) return (LONG)0x80070057;
+    size_t n = tt_wcslen(name);
+    if (!n || n > 64) return (LONG)0x80070057;
+    std::vector<WCHAR> lower(name, name + n);
+    for (WCHAR &c : lower) if (c >= 0x41 && c <= 0x5A) c = (WCHAR)(c + 32);   /* app container names are ASCII */
+    uint8_t h[32];
+    if (!tt_sha256(lower.data(), n * 2, h)) return (LONG)0x80004005;
+    DWORD sub[8] = { 2 };
+    memcpy(&sub[1], h, 28);
+    typedef BOOL (WINAPI *aais_t)(const BYTE *, BYTE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void **);
+    static aais_t aais = (aais_t)tt_builtin_lookup("advapi32", "AllocateAndInitializeSid");
+    static const BYTE app_package_authority[6] = { 0, 0, 0, 0, 0, 15 };
+    return aais(app_package_authority, 8, sub[0], sub[1], sub[2], sub[3], sub[4], sub[5], sub[6], sub[7], sid) ? 0 : (LONG)0x8007000E;
+}
+
+/* ------------------------------------------------------------------ memory reuse hints, power status */
+
+static WINAPI DWORD tt_DiscardVirtualMemory(void *addr, SIZE_T size)
+{
+    uintptr_t a = (uintptr_t)addr;
+    if (a & 4095) return ERROR_INVALID_PARAMETER;
+    madvise(addr, (size + 4095) & ~(SIZE_T)4095, MADV_DONTNEED);   /* contents become zero, as Windows allows */
+    return 0;
+}
+/* offered memory may be discarded on Windows; keeping it is always valid, so Reclaim never reports loss */
+static WINAPI DWORD tt_OfferVirtualMemory(void *addr, SIZE_T size, int priority) { (void)addr; (void)size; (void)priority; return 0; }
+static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { (void)addr; (void)size; return 0; }
+/* SYSTEM_POWER_STATUS from /sys/class/power_supply: AC line, battery level and charging state */
+static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
+{
+    if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    memset(st, 0, 12);
+    int ac = -1, percent = -1; bool charging = false, battery = false;
+    DIR *d = opendir("/sys/class/power_supply");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        std::string base = std::string("/sys/class/power_supply/") + e->d_name + "/";
+        auto rd = [&](const char *f) { std::string v; FILE *fp = fopen((base + f).c_str(), "r"); char b[64]; if (fp) { if (fgets(b, sizeof b, fp)) v = b; fclose(fp); } while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back(); return v; };
+        std::string type = rd("type");
+        if (type == "Mains") { std::string o = rd("online"); if (!o.empty()) ac = (ac == 1) ? 1 : atoi(o.c_str()); }
+        else if (type == "Battery") { battery = true; std::string c = rd("capacity"); if (!c.empty()) percent = atoi(c.c_str()); charging = rd("status") == "Charging"; }
+    }
+    if (d) closedir(d);
+    st[0] = (BYTE)(ac < 0 ? (battery ? 255 : 1) : ac);                      /* ACLineStatus: no supply info on a desktop: online */
+    if (!battery) st[1] = 128;                                              /* BatteryFlag: no battery */
+    else st[1] = (BYTE)((percent >= 66 ? 1 : percent < 33 ? (percent < 5 ? 4 : 2) : 0) | (charging ? 8 : 0));
+    st[2] = (BYTE)(battery && percent >= 0 ? percent : 255);                /* BatteryLifePercent */
+    *(DWORD *)(st + 4) = 0xFFFFFFFF; *(DWORD *)(st + 8) = 0xFFFFFFFF;       /* lifetimes unknown */
+    return TRUE;
+}
+
+/* user32 power notifications: Titania has no suspend/resume broadcasts, so nothing is ever sent */
+static WINAPI HANDLE tt_RegisterSuspendResumeNotification(HANDLE recipient, DWORD flags) { (void)flags; return recipient ? (HANDLE)(uintptr_t)0x5D00 : NULL; }
+static WINAPI BOOL tt_UnregisterSuspendResumeNotification(HANDLE h) { (void)h; return TRUE; }
+
+TT_EXPORTS("kernel32", kernel32_appmodel,
+    TT_X(AppPolicyGetProcessTerminationMethod), TT_X(AppPolicyGetThreadInitializationType), TT_X(AppPolicyGetShowDeveloperDiagnostic),
+    TT_X(AppPolicyGetWindowingModel), TT_X(RoInitialize), TT_X(RoUninitialize), TT_X(NetGetAadJoinInformation), TT_X(NetFreeAadJoinInformation),
+    TT_X(NetApiBufferFree), TT_X(NetGetJoinInformation), TT_X(NetUserGetInfo), TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
+TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironmentBlock), TT_X(DestroyEnvironmentBlock),
+    TT_X(EnterCriticalPolicySection), TT_X(LeaveCriticalPolicySection), TT_X(GetUserProfileDirectoryW), TT_X(DeriveAppContainerSidFromAppContainerName))
+TT_EXPORTS("kernel32", kernel32_memhints, TT_X(DiscardVirtualMemory), TT_X(OfferVirtualMemory), TT_X(ReclaimVirtualMemory), TT_X(GetSystemPowerStatus))
+TT_EXPORTS("user32", user32_power, TT_X(RegisterSuspendResumeNotification), TT_X(UnregisterSuspendResumeNotification))
 
 TT_EXPORTS("kernel32", kernel32_machine, TT_X(GetProductInfo), TT_X(IsWow64Process2), TT_X(IsWow64GuestMachineSupported),
     TT_X(GetMachineTypeAttributes))

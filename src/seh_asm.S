@@ -71,9 +71,9 @@ tt_RtlCaptureContext:
     ret
 
 /* void RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec) -- never returns */
-    .globl tt_RtlRestoreContext
-    .type tt_RtlRestoreContext, @function
-tt_RtlRestoreContext:
+    .globl tt_restore_context_asm
+    .type tt_restore_context_asm, @function
+tt_restore_context_asm:
     ldmxcsr 0x34(%rcx)
     fxrstor 0x100(%rcx)
     movq 0x98(%rcx), %r11

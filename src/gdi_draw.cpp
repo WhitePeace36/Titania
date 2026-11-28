@@ -1,0 +1,638 @@
+/*
+ * gdi32: lines, shapes and paths.
+ *
+ * Every primitive becomes figures: polylines in device coordinates (doubles), open or closed.
+ * Inside BeginPath/EndPath they are recorded in the DC's path; otherwise closed figures are
+ * filled with the brush (the scanline rasteriser) and all figures are stroked with the pen:
+ *   - cosmetic pens (one pixel wide): Bresenham lines that leave out their last point, as GDI
+ *     does, with the cosmetic dash patterns (gaps in the background colour when OPAQUE)
+ *   - wide pens: the outline of every segment plus round joins and caps, filled with WINDING
+ * Shapes follow GDI's conventions: Rectangle/Ellipse/RoundRect fill one pixel less on the right
+ * and bottom, which the outline then covers.
+ */
+#include "gdi.h"
+#include <math.h>
+#include <algorithm>
+
+#define ERROR_CAN_NOT_COMPLETE 1003
+
+namespace {
+struct figure { std::vector<double> x, y; bool closed = false; };
+typedef std::vector<figure> figures;
+
+struct painter {
+    gdi_dc *dc; gdi_view v; pixman_region32_t clip; bool ok = false;
+    int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -(1 << 30), by1 = -(1 << 30);
+    explicit painter(gdi_dc *d) : dc(d) { ok = gdi_begin(dc, &v); if (ok) gdi_clip_region(dc, &clip); }
+    ~painter()
+    {
+        if (!ok) return;
+        pixman_region32_fini(&clip);
+        RECT r = { bx0, by0, bx1, by1 };
+        gdi_end(dc, bx1 > bx0 ? &r : nullptr);
+    }
+    void touch(int x0, int y0, int x1, int y1) { bx0 = std::min(bx0, x0); by0 = std::min(by0, y0); bx1 = std::max(bx1, x1); by1 = std::max(by1, y1); }
+};
+struct span_ctx { painter *p; const gdi_paint *paint; };
+void paint_span_cb(void *c, int y, int x0, int x1)
+{
+    span_ctx *s = (span_ctx *)c;
+    int ox = s->p->dc->origin.x, oy = s->p->dc->origin.y;
+    gdi_paint_box(&s->p->v, &s->p->clip, s->paint, x0 + ox, y + oy, x1 + ox, y + oy + 1);
+    s->p->touch(x0 + ox, y + oy, x1 + ox, y + oy + 1);
+}
+
+/* ---- the pen */
+struct pen_info { bool null = true, cosmetic = true; double width = 1; int style = 0, endcap = 0, join = 0; std::vector<int> dashes; bool inside = false; };
+pen_info pen_of(gdi_dc *dc)
+{
+    pen_info pi;
+    gdi_pen *p = static_cast<gdi_pen *>(gdi_get(dc->s.pen, G_PEN));
+    if (!p) return pi;
+    int st = p->style & 0xF;
+    if (st == 5) return pi;
+    pi.null = false;
+    pi.style = st;
+    pi.endcap = (p->style >> 8) & 0xF;   /* PS_ENDCAP_ROUND 0, SQUARE 0x100, FLAT 0x200 */
+    pi.join = (p->style >> 12) & 0xF;    /* PS_JOIN_ROUND 0, BEVEL 0x1000, MITER 0x2000 */
+    bool geometric = p->ext ? (p->style & 0x10000) != 0 : p->width > 1;
+    double w = p->width * std::max(gdi_scale_x(dc), 0.0);
+    if (p->ext && !(p->style & 0x10000)) w = 1;
+    if (!p->ext && p->width <= 1) w = 1;
+    pi.cosmetic = !geometric || w <= 1.5;
+    pi.width = pi.cosmetic ? 1 : w;
+    pi.inside = st == 6;
+    if (pi.cosmetic) {
+        switch (st) {
+        case 1: pi.dashes = { 18, 6 }; break;                     /* PS_DASH */
+        case 2: pi.dashes = { 3, 3 }; break;                      /* PS_DOT */
+        case 3: pi.dashes = { 9, 6, 3, 6 }; break;                /* PS_DASHDOT */
+        case 4: pi.dashes = { 9, 3, 3, 3, 3, 3 }; break;          /* PS_DASHDOTDOT */
+        case 8: pi.dashes = { 1, 1 }; break;                      /* PS_ALTERNATE */
+        case 7: for (DWORD d : p->user_style) pi.dashes.push_back((int)std::max<DWORD>(d, 1)); break;   /* PS_USERSTYLE */
+        }
+    }
+    return pi;
+}
+
+/* ---- cosmetic lines */
+struct dash_state { size_t i = 0; int left = 0; bool on = true; };
+void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, const pen_info &pi, dash_state &ds, int x0, int y0, int x1, int y1)
+{
+    int ox = pt.dc->origin.x, oy = pt.dc->origin.y;
+    int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    int x = x0, y = y0;
+    while (x != x1 || y != y1) {   /* the end point is not drawn */
+        bool draw = true;
+        if (!pi.dashes.empty()) {
+            if (ds.left <= 0) { ds.left = pi.dashes[ds.i]; ds.on = (ds.i % 2) == 0; ds.i = (ds.i + 1) % pi.dashes.size(); }
+            draw = ds.on;
+            ds.left--;
+        }
+        if (draw) gdi_paint_pixel(&pt.v, &pt.clip, &pen, x + ox, y + oy);
+        else if (gap) gdi_paint_pixel(&pt.v, &pt.clip, gap, x + ox, y + oy);
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x += sx; }
+        if (e2 <= dx) { err += dx; y += sy; }
+    }
+    pt.touch(std::min(x0, x1) + ox, std::min(y0, y1) + oy, std::max(x0, x1) + ox + 1, std::max(y0, y1) + oy + 1);
+}
+long rnd(double v) { return (long)floor(v + 0.5); }
+
+/* ---- wide lines: polygons, all counter-clockwise so WINDING unites them */
+void add_poly(std::vector<double> &X, std::vector<double> &Y, std::vector<int> &counts, const double *x, const double *y, int n)
+{
+    double area = 0;
+    for (int i = 0; i < n; i++) { int j = (i + 1) % n; area += x[i] * y[j] - x[j] * y[i]; }
+    for (int i = 0; i < n; i++) { int k = area < 0 ? n - 1 - i : i; X.push_back(x[k]); Y.push_back(y[k]); }
+    counts.push_back(n);
+}
+void add_circle(std::vector<double> &X, std::vector<double> &Y, std::vector<int> &counts, double cx, double cy, double r)
+{
+    int n = std::max(8, std::min(64, (int)(r * 2)));
+    std::vector<double> x(n), y(n);
+    for (int i = 0; i < n; i++) { double a = 2 * M_PI * i / n; x[i] = cx + r * cos(a); y[i] = cy + r * sin(a); }
+    add_poly(X, Y, counts, x.data(), y.data(), n);
+}
+void wide_stroke(painter &pt, const gdi_paint &pen, const pen_info &pi, const figures &figs)
+{
+    std::vector<double> X, Y; std::vector<int> counts;
+    double hw = pi.width / 2;
+    for (const figure &f : figs) {
+        size_t n = f.x.size();
+        if (n == 0) continue;
+        size_t segs = f.closed ? n : n - 1;
+        for (size_t i = 0; i < segs; i++) {
+            size_t j = (i + 1) % n;
+            double ax = f.x[i], ay = f.y[i], bx = f.x[j], by = f.y[j];
+            double dx = bx - ax, dy = by - ay, len = hypot(dx, dy);
+            if (len == 0) continue;
+            double nx = -dy / len * hw, ny = dx / len * hw, ex = 0, ey = 0;
+            if (!f.closed && pi.endcap == 1) { ex = dx / len * hw; ey = dy / len * hw; }   /* square caps extend the ends */
+            double sx0 = i == 0 && !f.closed ? ex : 0, sx1 = j == n - 1 && !f.closed ? ex : 0;
+            double sy0 = i == 0 && !f.closed ? ey : 0, sy1 = j == n - 1 && !f.closed ? ey : 0;
+            double qx[4] = { ax - sx0 + nx, bx + sx1 + nx, bx + sx1 - nx, ax - sx0 - nx };
+            double qy[4] = { ay - sy0 + ny, by + sy1 + ny, by + sy1 - ny, ay - sy0 - ny };
+            add_poly(X, Y, counts, qx, qy, 4);
+        }
+        for (size_t i = 0; i < n; i++) {
+            bool end = !f.closed && (i == 0 || i == n - 1);
+            if (end ? pi.endcap == 0 : true) add_circle(X, Y, counts, f.x[i], f.y[i], hw);   /* round joins (and round caps) */
+        }
+    }
+    /* pen coordinates are pixel centres: the outline sits half a pixel further down and right */
+    for (double &v : X) v += 0.5;
+    for (double &v : Y) v += 0.5;
+    span_ctx c = { &pt, &pen };
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), true, paint_span_cb, &c);
+}
+void stroke(gdi_dc *dc, painter &pt, const figures &figs)
+{
+    pen_info pi = pen_of(dc);
+    gdi_paint pen;
+    if (pi.null || !gdi_pen_paint(dc, &pen)) return;
+    if (!pi.cosmetic) { wide_stroke(pt, pen, pi, figs); return; }
+    gdi_paint gap; gap.color = gdi_pixel(dc->s.bk); gap.rop2 = dc->s.rop2;
+    const gdi_paint *gp = dc->s.bkmode == 2 && !pi.dashes.empty() ? &gap : nullptr;
+    for (const figure &f : figs) {
+        size_t n = f.x.size();
+        if (n == 0) continue;
+        dash_state ds;
+        if (n == 1) continue;
+        size_t segs = f.closed ? n : n - 1;
+        for (size_t i = 0; i < segs; i++) {
+            size_t j = (i + 1) % n;
+            cosmetic_segment(pt, pen, gp, pi, ds, (int)rnd(f.x[i]), (int)rnd(f.y[i]), (int)rnd(f.x[j]), (int)rnd(f.y[j]));
+        }
+    }
+}
+void fill(gdi_dc *dc, painter &pt, const figures &figs, bool winding)
+{
+    gdi_paint br;
+    if (!gdi_brush_paint(dc, &br)) return;
+    std::vector<double> X, Y; std::vector<int> counts;
+    for (const figure &f : figs) {
+        if (f.x.size() < 3) continue;
+        X.insert(X.end(), f.x.begin(), f.x.end()); Y.insert(Y.end(), f.y.begin(), f.y.end());
+        counts.push_back((int)f.x.size());
+    }
+    span_ctx c = { &pt, &br };
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), winding, paint_span_cb, &c);
+}
+
+/* ---- geometry */
+void dev(gdi_dc *dc, double x, double y, double *ox, double *oy) { gdi_lp_to_dp(dc, x, y, ox, oy); }
+void bezier(std::vector<double> &X, std::vector<double> &Y, double x0, double y0, double x1, double y1, double x2, double y2, double x3, double y3, int depth = 0)
+{
+    double d = fabs((x1 - x3) * (y0 - y3) - (y1 - y3) * (x0 - x3)) + fabs((x2 - x3) * (y0 - y3) - (y2 - y3) * (x0 - x3));
+    if (depth > 12 || d * d < 0.25 * ((x3 - x0) * (x3 - x0) + (y3 - y0) * (y3 - y0)) + 1e-9) { X.push_back(x3); Y.push_back(y3); return; }
+    double ax = (x0 + x1) / 2, ay = (y0 + y1) / 2, bx = (x1 + x2) / 2, by = (y1 + y2) / 2, cx = (x2 + x3) / 2, cy = (y2 + y3) / 2;
+    double dx = (ax + bx) / 2, dy = (ay + by) / 2, ex = (bx + cx) / 2, ey = (by + cy) / 2, fx = (dx + ex) / 2, fy = (dy + ey) / 2;
+    bezier(X, Y, x0, y0, ax, ay, dx, dy, fx, fy, depth + 1);
+    bezier(X, Y, fx, fy, ex, ey, cx, cy, x3, y3, depth + 1);
+}
+/* points on an ellipse (logical box), from angle a0 sweeping by 'sweep' (radians, counter-clockwise with y up) */
+void ellipse_points(gdi_dc *dc, double l, double t, double r, double b, double a0, double sweep, std::vector<double> &X, std::vector<double> &Y)
+{
+    double cx = (l + r) / 2, cy = (t + b) / 2, rx = (r - l) / 2, ry = (b - t) / 2;
+    double dr = std::max(fabs(rx * gdi_scale_x(dc)), fabs(ry * gdi_scale_y(dc)));
+    int n = std::max(8, std::min(720, (int)(fabs(sweep) * std::max(dr, 1.0) / 2)));
+    for (int i = 0; i <= n; i++) {
+        double a = a0 + sweep * i / n, x, y;
+        dev(dc, cx + rx * cos(a), cy - ry * sin(a), &x, &y);
+        X.push_back(x); Y.push_back(y);
+    }
+}
+double radial_angle(double l, double t, double r, double b, double x, double y)
+{
+    double cx = (l + r) / 2, cy = (t + b) / 2, rx = (r - l) / 2, ry = (b - t) / 2;
+    if (rx == 0 || ry == 0) return 0;
+    return atan2(-(y - cy) / ry, (x - cx) / rx);
+}
+/* the sweep from a0 to a1 in the DC's arc direction (AD_COUNTERCLOCKWISE 1: increasing angle) */
+double sweep_of(gdi_dc *dc, double a0, double a1)
+{
+    double s = a1 - a0;
+    bool ccw = dc->s.arcdir == 1;
+    double sy = 1;
+    { double x0, y0, x1, y1; gdi_lp_to_dp(dc, 0, 0, &x0, &y0); gdi_lp_to_dp(dc, 0, 1, &x1, &y1); sy = y1 - y0; }
+    if (sy < 0) ccw = !ccw;   /* y up in device space flips the visual direction */
+    if (ccw) { while (s <= 0) s += 2 * M_PI; }
+    else { while (s >= 0) s -= 2 * M_PI; }
+    return s;
+}
+
+/* ---- path recording */
+bool recording(gdi_dc *dc) { return dc->path.open; }
+void path_add(gdi_dc *dc, const figures &figs, bool beziers_flat = true)
+{
+    (void)beziers_flat;
+    gdi_path &p = dc->path;
+    for (const figure &f : figs) {
+        for (size_t i = 0; i < f.x.size(); i++) { p.x.push_back(f.x[i]); p.y.push_back(f.y[i]); p.type.push_back(i == 0 ? 6 : 2); }
+        if (f.closed && !p.type.empty()) p.type.back() |= 1;
+    }
+}
+/* the path's figures (beziers flattened) */
+figures path_figures(const gdi_path &p)
+{
+    figures out;
+    for (size_t i = 0; i < p.type.size(); ) {
+        BYTE t = p.type[i] & ~1;
+        if (t == 6 || out.empty()) { out.push_back(figure()); out.back().x.push_back(p.x[i]); out.back().y.push_back(p.y[i]); }
+        else if (t == 2) { out.back().x.push_back(p.x[i]); out.back().y.push_back(p.y[i]); }
+        else if (t == 4 && i + 2 < p.type.size()) {
+            figure &f = out.back();
+            double x0 = f.x.back(), y0 = f.y.back();
+            bezier(f.x, f.y, x0, y0, p.x[i], p.y[i], p.x[i + 1], p.y[i + 1], p.x[i + 2], p.y[i + 2]);
+            if (p.type[i + 2] & 1) f.closed = true;
+            i += 3;
+            continue;
+        }
+        if (p.type[i] & 1) out.back().closed = true;
+        i++;
+    }
+    return out;
+}
+/* draw or record */
+BOOL emit(gdi_dc *dc, const figures &figs, bool filled, bool winding = false)
+{
+    if (recording(dc)) { path_add(dc, figs); return TRUE; }
+    painter pt(dc);
+    if (!pt.ok) return TRUE;
+    if (filled) fill(dc, pt, figs, winding);
+    stroke(dc, pt, figs);
+    return TRUE;
+}
+figure rect_figure(gdi_dc *dc, double l, double t, double r, double b)
+{
+    figure f;
+    double xs[4] = { l, r, r, l }, ys[4] = { t, t, b, b };
+    for (int i = 0; i < 4; i++) { double x, y; dev(dc, xs[i], ys[i], &x, &y); f.x.push_back(x); f.y.push_back(y); }
+    f.closed = true;
+    return f;
+}
+/* GDI's box conventions: a one-pixel pen outlines [l, r-1] x [t, b-1]; PS_INSIDEFRAME keeps wide pens inside */
+void normalize(gdi_dc *dc, int *l, int *t, int *r, int *b, bool for_path)
+{
+    if (*l > *r) std::swap(*l, *r);
+    if (*t > *b) std::swap(*t, *b);
+    if (for_path) return;
+    pen_info pi = pen_of(dc);
+    if (!pi.null && pi.inside && !pi.cosmetic) {
+        int inset = (int)(pi.width / 2 / std::max(gdi_scale_x(dc), 1e-9));
+        *l += inset; *t += inset; *r -= inset; *b -= inset;
+    }
+    if (*r > *l) (*r)--;
+    if (*b > *t) (*b)--;
+}
+}
+
+/* ------------------------------------------------------------------ lines */
+
+static WINAPI BOOL tt_MoveToEx(HDC h, int x, int y, POINT *old)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    if (old) { old->x = rnd(dc->s.cur_x); old->y = rnd(dc->s.cur_y); }
+    dc->s.cur_x = x; dc->s.cur_y = y;
+    if (recording(dc)) { double dx, dy; dev(dc, x, y, &dx, &dy); dc->path.x.push_back(dx); dc->path.y.push_back(dy); dc->path.type.push_back(6); }
+    return TRUE;
+}
+static void path_lineto(gdi_dc *dc, double x, double y)
+{
+    gdi_path &p = dc->path;
+    if (p.type.empty() || (p.type.back() & 1)) {   /* a figure starts at the current position */
+        double cx, cy; dev(dc, dc->s.cur_x, dc->s.cur_y, &cx, &cy);
+        p.x.push_back(cx); p.y.push_back(cy); p.type.push_back(6);
+    }
+    double dx, dy; dev(dc, x, y, &dx, &dy);
+    p.x.push_back(dx); p.y.push_back(dy); p.type.push_back(2);
+}
+static WINAPI BOOL tt_LineTo(HDC h, int x, int y)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    if (recording(dc)) { path_lineto(dc, x, y); dc->s.cur_x = x; dc->s.cur_y = y; return TRUE; }
+    figure f;
+    double ax, ay, bx, by; dev(dc, dc->s.cur_x, dc->s.cur_y, &ax, &ay); dev(dc, x, y, &bx, &by);
+    f.x = { ax, bx }; f.y = { ay, by };
+    dc->s.cur_x = x; dc->s.cur_y = y;
+    return emit(dc, { f }, false);
+}
+static figure points_figure(gdi_dc *dc, const POINT *pts, int n)
+{
+    figure f;
+    for (int i = 0; i < n; i++) { double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y); f.x.push_back(x); f.y.push_back(y); }
+    return f;
+}
+static WINAPI BOOL tt_Polyline(HDC h, const POINT *pts, int n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts || n < 2) return FALSE;
+    return emit(dc, { points_figure(dc, pts, n) }, false);
+}
+static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts) return FALSE;
+    if (recording(dc)) { for (DWORD i = 0; i < n; i++) path_lineto(dc, pts[i].x, pts[i].y); }
+    else {
+        figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y);
+        figure rest = points_figure(dc, pts, (int)n);
+        f.x.insert(f.x.end(), rest.x.begin(), rest.x.end()); f.y.insert(f.y.end(), rest.y.begin(), rest.y.end());
+        emit(dc, { f }, false);
+    }
+    if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
+    return TRUE;
+}
+static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts, DWORD n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts || !counts) return FALSE;
+    figures figs;
+    for (DWORD i = 0; i < n; i++) { if (counts[i] < 2) return FALSE; figs.push_back(points_figure(dc, pts, (int)counts[i])); pts += counts[i]; }
+    return emit(dc, figs, false);
+}
+static WINAPI BOOL tt_Polygon(HDC h, const POINT *pts, int n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts || n < 2) return FALSE;
+    figure f = points_figure(dc, pts, n); f.closed = true;
+    return emit(dc, { f }, true, dc->s.polyfill == 2);
+}
+static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, int n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts || !counts) return FALSE;
+    figures figs;
+    for (int i = 0; i < n; i++) { if (counts[i] < 2) return FALSE; figure f = points_figure(dc, pts, counts[i]); f.closed = true; figs.push_back(f); pts += counts[i]; }
+    return emit(dc, figs, true, dc->s.polyfill == 2);
+}
+static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts || n < 4 || (n - 1) % 3) return FALSE;
+    figure f; double x, y; dev(dc, pts[0].x, pts[0].y, &x, &y); f.x.push_back(x); f.y.push_back(y);
+    for (DWORD i = 1; i + 2 < n; i += 3) {
+        double p[6]; for (int k = 0; k < 3; k++) dev(dc, pts[i + k].x, pts[i + k].y, &p[k * 2], &p[k * 2 + 1]);
+        bezier(f.x, f.y, f.x.back(), f.y.back(), p[0], p[1], p[2], p[3], p[4], p[5]);
+    }
+    return emit(dc, { f }, false);
+}
+static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts || n % 3) return FALSE;
+    if (recording(dc)) {
+        gdi_path &p = dc->path;
+        if (p.type.empty() || (p.type.back() & 1)) { double cx, cy; dev(dc, dc->s.cur_x, dc->s.cur_y, &cx, &cy); p.x.push_back(cx); p.y.push_back(cy); p.type.push_back(6); }
+        for (DWORD i = 0; i < n; i++) { double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y); p.x.push_back(x); p.y.push_back(y); p.type.push_back(4); }
+    } else {
+        figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y);
+        for (DWORD i = 0; i + 2 < n; i += 3) {
+            double p[6]; for (int k = 0; k < 3; k++) dev(dc, pts[i + k].x, pts[i + k].y, &p[k * 2], &p[k * 2 + 1]);
+            bezier(f.x, f.y, f.x.back(), f.y.back(), p[0], p[1], p[2], p[3], p[4], p[5]);
+        }
+        emit(dc, { f }, false);
+    }
+    if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
+    return TRUE;
+}
+static WINAPI BOOL tt_PolyDraw(HDC h, const POINT *pts, const BYTE *types, int n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts || !types) return FALSE;
+    figures figs; figure cur;
+    double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); cur.x.push_back(x); cur.y.push_back(y);
+    for (int i = 0; i < n; i++) {
+        BYTE t = types[i] & ~1;
+        if (t == 6) { if (cur.x.size() > 1) figs.push_back(cur); cur = figure(); dev(dc, pts[i].x, pts[i].y, &x, &y); cur.x.push_back(x); cur.y.push_back(y); }
+        else if (t == 2) { dev(dc, pts[i].x, pts[i].y, &x, &y); cur.x.push_back(x); cur.y.push_back(y); }
+        else if (t == 4 && i + 2 < n) {
+            double p[6]; for (int k = 0; k < 3; k++) dev(dc, pts[i + k].x, pts[i + k].y, &p[k * 2], &p[k * 2 + 1]);
+            bezier(cur.x, cur.y, cur.x.back(), cur.y.back(), p[0], p[1], p[2], p[3], p[4], p[5]);
+            i += 2;
+        } else return FALSE;
+        if (types[i] & 1) { cur.closed = true; figs.push_back(cur); double lx = cur.x[0], ly = cur.y[0]; cur = figure(); cur.x.push_back(lx); cur.y.push_back(ly); }
+    }
+    if (cur.x.size() > 1) figs.push_back(cur);
+    if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
+    return emit(dc, figs, false);
+}
+
+/* ------------------------------------------------------------------ shapes */
+
+static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    normalize(dc, &l, &t, &r, &b, recording(dc));
+    if (recording(dc)) return emit(dc, { rect_figure(dc, l, t, r, b) }, true);
+    figure f = rect_figure(dc, l, t, r, b);
+    painter pt(dc);
+    if (!pt.ok) return TRUE;
+    fill(dc, pt, { f }, false);
+    stroke(dc, pt, { f });
+    return TRUE;
+}
+static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    normalize(dc, &l, &t, &r, &b, recording(dc));
+    figure f; f.closed = true;
+    ellipse_points(dc, l, t, r, b, 0, 2 * M_PI, f.x, f.y);
+    f.x.pop_back(); f.y.pop_back();
+    return emit(dc, { f }, true);
+}
+static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int eh)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    normalize(dc, &l, &t, &r, &b, recording(dc));
+    double rx = std::min(abs(ew), r - l) / 2.0, ry = std::min(abs(eh), b - t) / 2.0;
+    if (rx < 1 || ry < 1) return tt_Rectangle(h, l, t, r + 1, b + 1);
+    figure f; f.closed = true;
+    /* four quarter ellipses, counter-clockwise from the top right */
+    ellipse_points(dc, r - 2 * rx, t, r, t + 2 * ry, 0, M_PI / 2, f.x, f.y);
+    ellipse_points(dc, l, t, l + 2 * rx, t + 2 * ry, M_PI / 2, M_PI / 2, f.x, f.y);
+    ellipse_points(dc, l, b - 2 * ry, l + 2 * rx, b, M_PI, M_PI / 2, f.x, f.y);
+    ellipse_points(dc, r - 2 * rx, b - 2 * ry, r, b, 3 * M_PI / 2, M_PI / 2, f.x, f.y);
+    return emit(dc, { f }, true);
+}
+/* kind: 0 Arc, 1 Chord, 2 Pie, 3 ArcTo */
+static BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    if (l > r) std::swap(l, r);
+    if (t > b) std::swap(t, b);
+    if (!recording(dc)) { r--; b--; }
+    double a0 = radial_angle(l, t, r, b, xs, ys), a1 = radial_angle(l, t, r, b, xe, ye);
+    double sw = sweep_of(dc, a0, a1);
+    figure f;
+    if (kind == 3) { double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y); }
+    ellipse_points(dc, l, t, r, b, a0, sw, f.x, f.y);
+    if (kind == 2) { double x, y; dev(dc, (l + r) / 2.0, (t + b) / 2.0, &x, &y); f.x.push_back(x); f.y.push_back(y); }
+    f.closed = kind == 1 || kind == 2;
+    if (kind == 3) {
+        double cx = (l + r) / 2.0, cy = (t + b) / 2.0, rx = (r - l) / 2.0, ry = (b - t) / 2.0, ae = a0 + sw;
+        dc->s.cur_x = cx + rx * cos(ae); dc->s.cur_y = cy - ry * sin(ae);
+    }
+    return emit(dc, { f }, kind == 1 || kind == 2);
+}
+static WINAPI BOOL tt_Arc(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 0); }
+static WINAPI BOOL tt_Chord(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 1); }
+static WINAPI BOOL tt_Pie(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 2); }
+static WINAPI BOOL tt_ArcTo(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 3); }
+static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, float sweep)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    double rr = radius, a0 = start * M_PI / 180, sw = sweep * M_PI / 180;
+    figure f; double px, py; dev(dc, dc->s.cur_x, dc->s.cur_y, &px, &py); f.x.push_back(px); f.y.push_back(py);
+    ellipse_points(dc, x - rr, y - rr, x + rr, y + rr, a0, sw, f.x, f.y);
+    dc->s.cur_x = x + rr * cos(a0 + sw); dc->s.cur_y = y - rr * sin(a0 + sw);
+    return emit(dc, { f }, false);
+}
+
+/* ------------------------------------------------------------------ paths */
+
+static WINAPI BOOL tt_BeginPath(HDC h)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    dc->path = gdi_path(); dc->path.open = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_EndPath(HDC h)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    dc->path.open = false; dc->path.closed = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_AbortPath(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; dc->path = gdi_path(); return TRUE; }
+static WINAPI BOOL tt_CloseFigure(HDC h)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !dc->path.open || dc->path.type.empty()) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    dc->path.type.back() |= 1;
+    return TRUE;
+}
+static bool take_path(gdi_dc *dc, figures *out, bool *widened)
+{
+    if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return false; }
+    *out = path_figures(dc->path);
+    *widened = dc->path.widened;
+    dc->path = gdi_path();
+    return true;
+}
+static BOOL path_op(HDC h, bool do_fill, bool do_stroke)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    figures figs; bool widened;
+    if (!take_path(dc, &figs, &widened)) return FALSE;
+    painter pt(dc);
+    if (!pt.ok) return TRUE;
+    if (widened && do_fill) {   /* a widened path fills as the pen's outline */
+        pen_info pi = pen_of(dc);
+        gdi_paint br;
+        if (gdi_brush_paint(dc, &br)) { pi.cosmetic = false; if (pi.width < 1) pi.width = 1; wide_stroke(pt, br, pi, figs); }
+        return TRUE;
+    }
+    if (do_fill) { for (figure &f : figs) f.closed = true; fill(dc, pt, figs, dc->s.polyfill == 2); }
+    if (do_stroke) stroke(dc, pt, figs);
+    return TRUE;
+}
+static WINAPI BOOL tt_FillPath(HDC h) { return path_op(h, true, false); }
+static WINAPI BOOL tt_StrokePath(HDC h) { return path_op(h, false, true); }
+static WINAPI BOOL tt_StrokeAndFillPath(HDC h) { return path_op(h, true, true); }
+static WINAPI BOOL tt_FlattenPath(HDC h)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !dc->path.closed) return FALSE;
+    figures figs = path_figures(dc->path);
+    bool w = dc->path.widened;
+    dc->path = gdi_path(); dc->path.open = true; path_add(dc, figs); dc->path.open = false; dc->path.closed = true; dc->path.widened = w;
+    return TRUE;
+}
+static WINAPI BOOL tt_WidenPath(HDC h)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !dc->path.closed) return FALSE;
+    dc->path.widened = true;
+    return TRUE;
+}
+namespace { void region_span(void *c, int y, int x0, int x1) { ((std::vector<pixman_box32_t> *)c)->push_back({ x0, y, x1, y + 1 }); } }
+static void path_region(gdi_dc *dc, const figures &figs, bool widened, pixman_region32_t *r)
+{
+    std::vector<pixman_box32_t> spans;
+    std::vector<double> X, Y; std::vector<int> counts;
+    if (widened) {
+        pen_info pi = pen_of(dc);
+        double hw = std::max(pi.width, 1.0) / 2;
+        for (const figure &f : figs)
+            for (size_t i = 0; i + 1 < f.x.size() + (f.closed ? 1 : 0); i++) {
+                size_t j = (i + 1) % f.x.size();
+                double dx = f.x[j] - f.x[i], dy = f.y[j] - f.y[i], len = hypot(dx, dy);
+                if (len == 0) continue;
+                double nx = -dy / len * hw, ny = dx / len * hw;
+                double qx[4] = { f.x[i] + nx, f.x[j] + nx, f.x[j] - nx, f.x[i] - nx }, qy[4] = { f.y[i] + ny, f.y[j] + ny, f.y[j] - ny, f.y[i] - ny };
+                add_poly(X, Y, counts, qx, qy, 4);
+            }
+        gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), true, region_span, &spans);
+    } else {
+        for (const figure &f : figs) { if (f.x.size() < 3) continue; X.insert(X.end(), f.x.begin(), f.x.end()); Y.insert(Y.end(), f.y.begin(), f.y.end()); counts.push_back((int)f.x.size()); }
+        gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), dc->s.polyfill == 2, region_span, &spans);
+    }
+    gdi_region_from_spans(r, spans);
+}
+static WINAPI HGDIOBJ tt_PathToRegion(HDC h)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return nullptr;
+    figures figs; bool widened;
+    if (!take_path(dc, &figs, &widened)) return nullptr;
+    gdi_region *r = new gdi_region(); r->type = G_REGION;
+    path_region(dc, figs, widened, &r->r);
+    return gdi_add(r);
+}
+static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    figures figs; bool widened;
+    if (!take_path(dc, &figs, &widened)) return FALSE;
+    gdi_region *t = new gdi_region(); t->type = G_REGION;
+    path_region(dc, figs, widened, &t->r);
+    HGDIOBJ tmp = gdi_add(t);
+    typedef int (WINAPI *esc_t)(HDC, HGDIOBJ, int);
+    static esc_t esc = (esc_t)tt_builtin_lookup("gdi32", "ExtSelectClipRgn");
+    static BOOL (WINAPI *del)(HGDIOBJ) = (BOOL (WINAPI *)(HGDIOBJ))tt_builtin_lookup("gdi32", "DeleteObject");
+    int res = esc(h, tmp, mode);
+    del(tmp);
+    return res != 0;
+}
+static WINAPI int tt_GetPath(HDC h, POINT *pts, BYTE *types, int n)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return -1;
+    if (!dc->path.closed && !dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return -1; }
+    int total = (int)dc->path.type.size();
+    if (!n) return total;
+    if (n < total || !pts || !types) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    for (int i = 0; i < total; i++) {
+        double x, y; gdi_dp_to_lp(dc, dc->path.x[i], dc->path.y[i], &x, &y);
+        pts[i] = { (LONG)rnd(x), (LONG)rnd(y) }; types[i] = dc->path.type[i];
+    }
+    return total;
+}
+
+TT_EXPORTS("gdi32", gdi_draw,
+    TT_X(MoveToEx), TT_X(LineTo), TT_X(Polyline), TT_X(PolylineTo), TT_X(PolyPolyline), TT_X(Polygon), TT_X(PolyPolygon),
+    TT_X(PolyBezier), TT_X(PolyBezierTo), TT_X(PolyDraw), TT_X(Rectangle), TT_X(Ellipse), TT_X(RoundRect), TT_X(Arc), TT_X(Chord),
+    TT_X(Pie), TT_X(ArcTo), TT_X(AngleArc), TT_X(BeginPath), TT_X(EndPath), TT_X(AbortPath), TT_X(CloseFigure), TT_X(FillPath),
+    TT_X(StrokePath), TT_X(StrokeAndFillPath), TT_X(FlattenPath), TT_X(WidenPath), TT_X(PathToRegion), TT_X(SelectClipPath), TT_X(GetPath))

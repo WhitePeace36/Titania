@@ -3,6 +3,7 @@
  * command line, UTF-16 conversion, Windows<->Unix path mapping, entry point.
  */
 #include "titania.h"
+#include <dlfcn.h>
 #include <string>
 #include <vector>
 #include <asm/prctl.h>
@@ -23,6 +24,8 @@
 #include <limits.h>
 #include <ctype.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/prctl.h>
 
 uint8_t *tt_peb;
 int tt_debug;
@@ -46,7 +49,11 @@ void tt_log(const char *fmt, ...)
     if (n >= (int)sizeof buf) n = sizeof buf - 1;
     char out[2100];
     int m = snprintf(out, sizeof out, "[titania:%d] %s", (int)syscall(SYS_gettid), buf);
-    if (write(2, out, m) < 0) {}
+    /* TITANIA_LOG=<file>: every Titania process appends there, including children whose stderr
+     * was redirected (the fd is opened once; O_APPEND keeps lines whole across processes) */
+    static int log_fd = -2;
+    if (log_fd == -2) { const char *p = getenv("TITANIA_LOG"); log_fd = p && *p ? open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1; }
+    if (write(log_fd >= 0 ? log_fd : 2, out, m) < 0) {}
 }
 
 int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
@@ -478,7 +485,7 @@ static void thread_bind(tt_thread *t)
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
     stack_t ss = {}; ss.ss_sp = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); ss.ss_size = 1 << 16;
     sigaltstack(&ss, NULL);
-    t->tid = (pid_t)syscall(SYS_gettid);
+    __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
     t->pthread = pthread_self();
     *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)getpid();
     *(ULONG_PTR *)(t->teb + TEB_ClientId + 8) = (ULONG_PTR)t->tid;
@@ -584,15 +591,29 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
     if (!gs) return;   /* not a Titania thread */
+    if (tt_nosuspend) { tt_suspend_pending = 1; return; }   /* stops when it leaves the region */
     int saved_errno = errno;
     tt_thread *t = tt_current();
     tt_ucontext_to_context(ucv, t->susp_ctx);
-    __atomic_store_n(&t->susp_ack, 1, __ATOMIC_RELEASE);
-    futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
-    for (int c; (c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE)) > 0; ) futex_op(&t->susp_count, FUTEX_WAIT_PRIVATE, c, NULL);
+    __atomic_store_n(&t->susp_in, 1, __ATOMIC_RELEASE);
+    /* acknowledge the newest request each time round: a ResumeThread followed at once by another
+     * SuspendThread can find this thread still here, and that suspender waits for its own ack */
+    for (;;) {   /* susp_req changes on every SuspendThread and ResumeThread: the one word to wait on */
+        uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
+        futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
+    }
     if (t->susp_dirty) { tt_context_to_ucontext(t->susp_ctx, ucv); t->susp_dirty = false; }
-    __atomic_store_n(&t->susp_ack, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
     errno = saved_errno;
+}
+__thread int tt_nosuspend, tt_suspend_pending;
+void tt_nosuspend_leave_slow(void)
+{
+    tt_suspend_pending = 0;
+    syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIG_SUSPEND);   /* the deferred suspension */
 }
 void tt_suspend_init(void)
 {
@@ -621,7 +642,10 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
         int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
         if (c > 0) {
             DWORD prev_all = (DWORD)c + (t->suspended ? 1 : 0);
-            if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) futex_op(&t->susp_count, FUTEX_WAKE_PRIVATE, 1, NULL);
+            if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) {
+                __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+                futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);
+            }
             pthread_mutex_unlock(&suspend_lock);
             return prev_all;
         }
@@ -642,11 +666,14 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
     bool stop = __atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0 && !t->suspended;
     if (stop) {
         if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
-        __atomic_store_n(&t->susp_ack, 0, __ATOMIC_RELEASE);
+        uint32_t gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+        futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
         if (t == tt_current()) { pthread_mutex_unlock(&suspend_lock); syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND); return prev; }   /* sleeps here until resumed */
+        while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) sched_yield();   /* just created: not started yet */
         if (syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0) {
             struct timespec ts = { 0, 50 * 1000000 };
-            while (!__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) && !t->finished) futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, 0, &ts);
+            for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; )
+                futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
         }
     }
     pthread_mutex_unlock(&suspend_lock);
@@ -666,7 +693,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (t == tt_current()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the current thread is handled by the caller */
     bool temp = false;
-    if (!__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
         if (set || t->suspended) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* not started, or not suspended */
         if (tt_SuspendThread(h) == (DWORD)-1) return FALSE;
         temp = true;
@@ -744,9 +771,44 @@ static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR 
 }
 static WINAPI BOOL tt_SwitchToThread(void) { sched_yield(); return TRUE; }
 static WINAPI DWORD tt_GetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0 : (DWORD)c; }
+/* descriptions are kept per thread (GetThreadDescription) and become the host thread name
+ * (15 characters: what tools like top and gdb show) */
+static pthread_mutex_t desc_lock = PTHREAD_MUTEX_INITIALIZER;
 static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
 {
-    if (h == (HANDLE)(LONG_PTR)-2) { char *s = tt_w2u(d, -1); s[strlen(s) > 15 ? 15 : strlen(s)] = 0; pthread_setname_np(pthread_self(), s); free(s); }
+    tt_thread *t = h == (HANDLE)(LONG_PTR)-2 ? tt_current() : NULL;
+    tt::Ref o;
+    if (!t) { o = tt::handle(h, TT_OBJ_THREAD); if (o) t = o->u.thread.t; }
+    if (!t || !d) return (LONG)0x80070006;   /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
+    size_t n = tt_wcslen(d);
+    WCHAR *copy = (WCHAR *)malloc((n + 1) * 2);
+    memcpy(copy, d, (n + 1) * 2);
+    pthread_mutex_lock(&desc_lock);
+    WCHAR *old = t->description; t->description = copy;
+    pthread_mutex_unlock(&desc_lock);
+    free(old);
+    char *s = tt_w2u(d, -1);
+    if (strlen(s) > 15) s[15] = 0;
+    pthread_setname_np(t->pthread, s);
+    free(s);
+    return 0;
+}
+static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
+{
+    if (!out) return (LONG)0x80070057;   /* E_INVALIDARG */
+    *out = NULL;
+    tt_thread *t = h == (HANDLE)(LONG_PTR)-2 ? tt_current() : NULL;
+    tt::Ref o;
+    if (!t) { o = tt::handle(h, TT_OBJ_THREAD); if (o) t = o->u.thread.t; }
+    if (!t) return (LONG)0x80070006;
+    pthread_mutex_lock(&desc_lock);
+    const WCHAR *d = t->description;
+    size_t n = d ? tt_wcslen(d) : 0;
+    WCHAR *r = (WCHAR *)tt_local_alloc((n + 1) * 2, false);   /* the caller frees it with LocalFree */
+    if (r) { if (n) memcpy(r, d, n * 2); r[n] = 0; }
+    pthread_mutex_unlock(&desc_lock);
+    if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
+    *out = r;
     return 0;
 }
 static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w) { (void)h; *w = FALSE; return TRUE; }
@@ -760,10 +822,12 @@ void tt_exit_process(int code)
     if (tt_spawn_info) { tt_spawn_info->exit_code = (uint32_t)code; __atomic_store_n(&tt_spawn_info->exited, 1, __ATOMIC_RELEASE); }
     _exit(code);
 }
-static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); tt_exit_process((int)code); }
+static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_exit_process((int)code); }
 static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
 {
-    if (h == (HANDLE)(LONG_PTR)-1) tt_exit_process((int)code);
+    TT_TRACE("TerminateProcess(%p, %u)\n", h, code);
+    { static int n; if (tt_debug && getenv("TITANIA_RELAY") && n++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(120); } }
+    if (h == (HANDLE)(LONG_PTR)-1) { if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_exit_process((int)code); }
     extern bool tt_spawn_terminate(HANDLE h, UINT code);
     if (tt_spawn_terminate(h, code)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
@@ -897,9 +961,29 @@ int main(int argc, char **argv)
     exe_path = argv[ai];
     if (access(exe_path, R_OK) != 0) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; }
     signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */
+    /* TITANIA_ABORT_AFTER=<seconds>: after that long, log every Windows thread's stack
+     * (module+offset frames) and dump core (host stacks through coredumpctl; gdb cannot attach) */
+    if (const char *s = getenv("TITANIA_ABORT_AFTER")) {
+        static unsigned secs; secs = (unsigned)atoi(s);
+        pthread_t th;
+        if (secs) pthread_create(&th, NULL, [](void *) -> void * {
+            sleep(secs);
+            extern void tt_dump_thread_stacks(void);
+            tt_log("TITANIA_ABORT_AFTER: thread stacks\n");
+            tt_dump_thread_stacks();
+            sleep(1);
+            tt_log("TITANIA_ABORT_AFTER: aborting\n");
+            signal(SIGABRT, SIG_DFL); abort();
+        }, NULL);
+    }
+    /* other processes of this user may read our memory (ReadProcessMemory: crash reporters,
+     * debuggers, anti-cheat-free tools), as same-user processes can on Windows; under Yama
+     * ptrace_scope 1 that otherwise works only from an ancestor */
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
     tt_suspend_init();
     peb_init();
     tt_spawn_child_init();
+    { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     tt_init_environment(argc - ai, argv + ai, exe_path);
     pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 16u << 20);
@@ -914,7 +998,7 @@ TT_EXPORTS("kernel32", process,
     TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId), TT_X(GetCurrentThread), TT_X(GetCurrentProcess),
     TT_X(NtCurrentTeb), TT_X(GetProcessId), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
     TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask),
-    TT_X(SwitchToThread), TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(IsWow64Process),
+    TT_X(SwitchToThread), TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process),
     TT_X(ExitProcess), TT_X(TerminateProcess), TT_X(TerminateThread),
     TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA), TT_X(SetEnvironmentVariableW),
     TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW), TT_X(FreeEnvironmentStringsA), TT_X(FreeEnvironmentStringsW),
@@ -928,3 +1012,26 @@ static WINAPI BOOLEAN tt_RtlDllShutdownInProgress(void) { return shutdown_in_pro
 static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur) { *min = 156250; *max = 5000; *cur = 5000; return 0; }
 static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *cur) { (void)set; *cur = want < 5000 ? 5000 : want; return 0; }
 TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))
+
+/* TITANIA_DEBUG: catch unmaps (from Titania code: libc's internal ones are not interposed) that
+ * would take a live thread's TEB with them */
+extern "C" int munmap(void *addr, size_t len)
+{
+    if (tt_debug) {
+        uint8_t *a = (uint8_t *)addr, *e = a + len;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (!t->finished && t->teb && t->teb < e && t->teb + TEB_SIZE > a) {
+                pthread_mutex_unlock(&tt_threads_lock);
+                void *c0 = __builtin_return_address(0);
+                Dl_info di = {};
+                dladdr(c0, &di);
+                tt_log("munmap(%p, %#zx) would unmap the TEB of thread %d; caller %p (%s+%#lx)\n", addr, len, (int)t->tid, c0,
+                       di.dli_sname ? di.dli_sname : "titania", (unsigned long)((uint8_t *)c0 - (uint8_t *)(di.dli_sname ? di.dli_saddr : di.dli_fbase)));
+                errno = EINVAL;
+                return -1;
+            }
+        pthread_mutex_unlock(&tt_threads_lock);
+    }
+    return (int)syscall(SYS_munmap, addr, len);
+}

@@ -1,0 +1,169 @@
+/*
+ * Fibers: cooperative contexts on their own stacks (job systems in engines use them).
+ *
+ * The switch saves only the SysV callee-saved registers (rbx, rbp, r12-r15, MXCSR, x87 control
+ * word): SwitchToFiber is an ms_abi function calling a SysV routine, so the compiler already keeps
+ * rsi, rdi and xmm6-15 in SwitchToFiber's own frame, which lives on the fiber's stack. No signal
+ * mask syscall (unlike swapcontext), so a switch costs a few dozen nanoseconds.
+ *
+ * Per fiber, as on Windows: the TEB stack bounds (StackBase/StackLimit/DeallocationStack), the
+ * fiber pointer (NtTib.FiberData, read by GetCurrentFiber/GetFiberData) and the FLS values.
+ */
+#include "titania.h"
+#include <sys/mman.h>
+
+#define TEB_FiberData    0x020
+#define TEB_SameTebFlags 0x17EE   /* bit 2: HasFiberData (IsThreadAFiber) */
+
+struct tt_fiber {
+    void *param;                  /* first: GetFiberData() reads *(void **)GetCurrentFiber() */
+    void *rsp;                    /* saved stack pointer while not running */
+    void *stack_base, *stack_limit, *dealloc;
+    size_t alloc_size;            /* 0 for a converted thread (its stack is not ours) */
+    void (WINAPI *proc)(void *);
+    void **fls;                   /* FLS values while not running */
+    uint32_t magic;
+};
+constexpr uint32_t FIBER_MAGIC = 0x52424946;   /* "FIBR" */
+
+extern "C" void tt_fiber_switch(void **save_rsp, void *new_rsp);
+extern "C" void tt_fiber_trampoline(void);
+extern void **tt_fls_swap(void **values);
+extern void tt_fls_destroy(void **values);
+
+/* rdi: where to store the old stack pointer, rsi: the new one. Frame: [rsp] MXCSR, [rsp+4] x87 CW,
+ * then r15, r14, r13, r12, rbx, rbp, return address. */
+__asm__(
+    ".text\n"
+    ".globl tt_fiber_switch\n"
+    ".type tt_fiber_switch, @function\n"
+    "tt_fiber_switch:\n"
+    "    pushq %rbp\n"
+    "    pushq %rbx\n"
+    "    pushq %r12\n"
+    "    pushq %r13\n"
+    "    pushq %r14\n"
+    "    pushq %r15\n"
+    "    subq $8, %rsp\n"
+    "    stmxcsr (%rsp)\n"
+    "    fnstcw 4(%rsp)\n"
+    "    movq %rsp, (%rdi)\n"
+    "    movq %rsi, %rsp\n"
+    "    ldmxcsr (%rsp)\n"
+    "    fldcw 4(%rsp)\n"
+    "    addq $8, %rsp\n"
+    "    popq %r15\n"
+    "    popq %r14\n"
+    "    popq %r13\n"
+    "    popq %r12\n"
+    "    popq %rbx\n"
+    "    popq %rbp\n"
+    "    ret\n"
+    ".size tt_fiber_switch, .-tt_fiber_switch\n"
+    /* first switch into a new fiber lands here with the fiber in r12 */
+    ".globl tt_fiber_trampoline\n"
+    ".type tt_fiber_trampoline, @function\n"
+    "tt_fiber_trampoline:\n"
+    "    movq %r12, %rdi\n"
+    "    call tt_fiber_entry\n"
+    "    ud2\n"
+    ".size tt_fiber_trampoline, .-tt_fiber_trampoline\n");
+
+/* a fiber procedure that returns ends the thread, as on Windows */
+extern "C" __attribute__((noreturn, used)) void tt_fiber_entry(tt_fiber *f)
+{
+    f->proc(f->param);
+    typedef void (WINAPI *exit_t)(DWORD);
+    ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(0);
+    __builtin_unreachable();
+}
+
+static tt_fiber *current(void) { tt_fiber *f = TEB_FIELD(tt_fiber *, TEB_FiberData); return f && (TEB_FIELD(BYTE, TEB_SameTebFlags) & 4) ? f : NULL; }
+
+static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
+{
+    (void)flags;   /* FIBER_FLAG_FLOAT_SWITCH: floating-point state is always switched */
+    if (current()) { tt_set_last_error(1280 /* ERROR_ALREADY_FIBER */); return NULL; }
+    tt_fiber *f = (tt_fiber *)calloc(1, sizeof *f);
+    if (!f) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    f->param = param; f->magic = FIBER_MAGIC;
+    f->stack_base = TEB_FIELD(void *, TEB_StackBase); f->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
+    f->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
+    TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
+    TEB_FIELD(BYTE, TEB_SameTebFlags) |= 4;
+    return f;
+}
+static WINAPI void *tt_ConvertThreadToFiber(void *param) { return tt_ConvertThreadToFiberEx(param, 0); }
+static WINAPI BOOL tt_ConvertFiberToThread(void)
+{
+    tt_fiber *f = current();
+    if (!f) { tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
+    TEB_FIELD(BYTE, TEB_SameTebFlags) &= (BYTE)~4;
+    TEB_FIELD(void *, TEB_FiberData) = NULL;
+    if (!f->alloc_size) free(f);   /* a fiber created by CreateFiber stays until DeleteFiber */
+    return TRUE;
+}
+static WINAPI BOOL tt_IsThreadAFiber(void) { return current() != NULL; }
+
+static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
+{
+    (void)flags;
+    if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    size_t size = reserve > commit ? reserve : commit;
+    if (size < (256u << 10)) size = 1u << 20;              /* the usual 1 MiB image default */
+    size = (size + 0xFFFF) & ~(size_t)0xFFFF;
+    uint8_t *mem = (uint8_t *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+    if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    mprotect(mem, 4096, PROT_NONE);                          /* guard page */
+    tt_fiber *f = (tt_fiber *)calloc(1, sizeof *f);
+    if (!f) { munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    f->param = param; f->proc = proc; f->magic = FIBER_MAGIC;
+    f->dealloc = mem; f->alloc_size = size;
+    f->stack_limit = mem + 4096; f->stack_base = mem + size;
+    /* the initial frame tt_fiber_switch pops: after its ret the stack is 16-byte aligned, as the
+     * call in the trampoline needs */
+    uint64_t *sp = (uint64_t *)(mem + size - 64);            /* (base - 64) + 64 = base: aligned */
+    ((uint32_t *)sp)[0] = 0x1F80;                            /* MXCSR default */
+    ((uint16_t *)sp)[2] = 0x027F;                            /* x87 control word default */
+    sp[1] = 0; sp[2] = 0; sp[3] = 0;                         /* r15 r14 r13 */
+    sp[4] = (uint64_t)(uintptr_t)f;                          /* r12: the fiber */
+    sp[5] = 0; sp[6] = 0;                                    /* rbx rbp */
+    sp[7] = (uint64_t)(uintptr_t)tt_fiber_trampoline;        /* return address */
+    f->rsp = sp;
+    return f;
+}
+static WINAPI void *tt_CreateFiber(SIZE_T stack, void (WINAPI *proc)(void *), void *param) { return tt_CreateFiberEx(stack, 0, 0, proc, param); }
+
+static WINAPI void tt_SwitchToFiber(void *target)
+{
+    tt_fiber *to = (tt_fiber *)target, *from = current();
+    if (!to || to->magic != FIBER_MAGIC || !from || from == to) return;
+    from->stack_base = TEB_FIELD(void *, TEB_StackBase); from->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
+    from->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
+    from->fls = tt_fls_swap(to->fls);
+    to->fls = NULL;
+    TEB_FIELD(void *, TEB_StackBase) = to->stack_base; TEB_FIELD(void *, TEB_StackLimit) = to->stack_limit;
+    TEB_FIELD(void *, TEB_DeallocationStack) = to->dealloc;
+    tt_thread *t = tt_current();
+    t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
+    TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
+    tt_fiber_switch(&from->rsp, to->rsp);
+}
+static WINAPI void tt_DeleteFiber(void *fiber)
+{
+    tt_fiber *f = (tt_fiber *)fiber;
+    if (!f || f->magic != FIBER_MAGIC) return;
+    if (f == current()) {   /* the running fiber deletes itself: its thread exits */
+        typedef void (WINAPI *exit_t)(DWORD);
+        ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(1);
+        __builtin_unreachable();
+    }
+    if (f->fls) tt_fls_destroy(f->fls);   /* FLS callbacks run for the deleted fiber's values */
+    f->magic = 0;
+    if (f->alloc_size) munmap(f->dealloc, f->alloc_size);
+    free(f);
+}
+
+TT_EXPORTS("kernel32", fibers,
+    TT_X(ConvertThreadToFiber), TT_X(ConvertThreadToFiberEx), TT_X(ConvertFiberToThread), TT_X(IsThreadAFiber),
+    TT_X(CreateFiber), TT_X(CreateFiberEx), TT_X(SwitchToFiber), TT_X(DeleteFiber))

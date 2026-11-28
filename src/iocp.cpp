@@ -85,7 +85,7 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
     HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
     if (ev) {
         tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
-        if (e) { pthread_mutex_lock(&tt_sync_lock); e->u.event.signaled = true; tt_signal_object_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); }
+        if (e) { pthread_mutex_lock(&tt_sync_lock); tt_event_set_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); }
     }
     if (o && o->port && !no_port && !(sync_success && (o->port_flags & 1))) tt_iocp_post(o->port, o->port_key, ov, status, bytes);
 }
@@ -286,7 +286,9 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
 {
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!cancel_matching(h, o.get(), ov)) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
+    bool sock = o->type == TT_OBJ_FILE && o->u.file.sock && tt_sock_cancel(o.get(), ov);
+    if (o->type == TT_OBJ_FILE && o->u.file.watch && tt_dirwatch_cancel(o.get(), ov)) sock = true;
+    if (!cancel_matching(h, o.get(), ov) && !sock) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_CancelIo(HANDLE h)
@@ -294,6 +296,8 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     cancel_matching(h, o.get(), NULL);
+    if (o->type == TT_OBJ_FILE && o->u.file.sock) tt_sock_cancel(o.get(), NULL);
+    if (o->type == TT_OBJ_FILE && o->u.file.watch) tt_dirwatch_cancel(o.get(), NULL);
     return TRUE;
 }
 static WINAPI BOOL tt_CancelSynchronousIo(HANDLE t) { (void)t; tt_set_last_error(1168); return FALSE; }

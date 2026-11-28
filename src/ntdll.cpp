@@ -14,6 +14,8 @@
  */
 #include "titania.h"
 #include <dirent.h>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -670,7 +672,17 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
     case 0: {   /* ObjectBasicInformation */
         if (ret) *ret = 56;
         if (len < 56 || !b) return ST_INFO_LENGTH_MISMATCH;
-        memset(b, 0, 56); ((ULONG *)b)[1] = 0x1F0003; ((ULONG *)b)[2] = 1; ((ULONG *)b)[3] = (ULONG)o->refs;
+        /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
+         * checks that a "read-only" file handle cannot write) */
+        ULONG granted = tt_handle_access(h);
+        if (!granted && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
+            int fl = fcntl(o->u.file.fd, F_GETFL);
+            int acc = fl < 0 ? O_RDWR : fl & O_ACCMODE;
+            granted = acc == O_RDONLY ? 0x120089 /* FILE_GENERIC_READ */ : acc == O_WRONLY ? 0x120116 /* FILE_GENERIC_WRITE */ : 0x12019F;
+            if (o->u.file.is_dir) granted = 0x120089;
+        }
+        if (!granted) granted = o->type == TT_OBJ_MAPPING ? 0xF001F : 0x1F0003;
+        memset(b, 0, 56); ((ULONG *)b)[1] = granted; ((ULONG *)b)[2] = 1; ((ULONG *)b)[3] = (ULONG)o->refs;
         return ST_SUCCESS;
     }
     case 1: case 2: {   /* ObjectNameInformation / ObjectTypeInformation: UNICODE_STRING + text */
@@ -1044,6 +1056,66 @@ typedef void *(WINAPI *fls_get_t)(DWORD);
 typedef BOOL (WINAPI *fls_set_t)(DWORD, void *);
 static WINAPI void *tt_FlsGetValue2(DWORD i) { static fls_get_t g = k32<fls_get_t>("kernel32", "FlsGetValue"); return g(i); }
 static WINAPI BOOL tt_FlsSetValue2(DWORD i, void *v) { static fls_set_t s = k32<fls_set_t>("kernel32", "FlsSetValue"); return s(i, v); }
+
+/* SectionBasicInformation (0): { BaseAddress, Attributes, MaximumSize }; image sections are not
+ * file mappings here (the loader maps PE images itself) */
+static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T len, SIZE_T *ret)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
+    if (!o) return ST_INVALID_HANDLE;
+    if (cls == 1) return (NTSTATUS_)0xC0000049;   /* SectionImageInformation: STATUS_SECTION_NOT_IMAGE */
+    if (cls != 0) return ST_INVALID_INFO_CLASS;
+    if (ret) *ret = 24;
+    if (!buf || len < 24) return ST_INFO_LENGTH_MISMATCH;
+    uint8_t *b = (uint8_t *)buf;
+    *(void **)b = NULL;
+    *(ULONG *)(b + 8) = 0x8000000;   /* SEC_COMMIT */
+    *(ULONG *)(b + 12) = 0;
+    *(int64_t *)(b + 16) = (int64_t)o->u.mapping.size;
+    return ST_SUCCESS;
+}
+
+/* NtSuspendProcess/NtResumeProcess: another process stops and continues as a whole (SIGSTOP and
+ * SIGCONT through its pidfd); suspending our own process is not supported */
+static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
+{
+    typedef DWORD (WINAPI *gpid_t)(HANDLE);
+    static gpid_t gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    pid_t pid = h == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)gpid(h);
+    if (!pid) return ST_INVALID_HANDLE;
+    if (pid == getpid()) return ST_NOT_SUPPORTED;
+    int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+    int r = fd >= 0 ? (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) : kill(pid, sig);
+    if (fd >= 0) close(fd);
+    return r ? ST_ACCESS_DENIED : ST_SUCCESS;
+}
+static WINAPI NTSTATUS_ tt_NtSuspendProcess(HANDLE h) { return process_signal(h, SIGSTOP); }
+static WINAPI NTSTATUS_ tt_NtResumeProcess(HANDLE h) { return process_signal(h, SIGCONT); }
+static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
+{
+    typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+    static rpm_t rpm = (rpm_t)tt_builtin_lookup("kernel32", "ReadProcessMemory");
+    if (rpm(h, addr, buf, n, done)) return ST_SUCCESS;
+    return tt_get_last_error() == ERROR_PARTIAL_COPY ? (NTSTATUS_)0x8000000D /* STATUS_PARTIAL_COPY */ : ST_ACCESS_DENIED;
+}
+static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
+{
+    typedef BOOL (WINAPI *wpm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
+    static wpm_t wpm = (wpm_t)tt_builtin_lookup("kernel32", "WriteProcessMemory");
+    if (wpm(h, addr, buf, n, done)) return ST_SUCCESS;
+    return tt_get_last_error() == ERROR_PARTIAL_COPY ? (NTSTATUS_)0x8000000D : ST_ACCESS_DENIED;
+}
+
+TT_EXPORTS("ntdll", ntdll_section, TT_X(NtQuerySection), { "ZwQuerySection", (void *)tt_NtQuerySection },
+    TT_X(NtSuspendProcess), TT_X(NtResumeProcess), TT_X(NtReadVirtualMemory), TT_X(NtWriteVirtualMemory),
+    { "ZwReadVirtualMemory", (void *)tt_NtReadVirtualMemory }, { "ZwWriteVirtualMemory", (void *)tt_NtWriteVirtualMemory })
+
+/* Group Policy change notifications: no policy engine, so nothing is ever signalled */
+static WINAPI BOOL tt_RegisterGPNotification(HANDLE ev, BOOL machine) { (void)ev; (void)machine; return TRUE; }
+static WINAPI BOOL tt_UnregisterGPNotification(HANDLE ev) { (void)ev; return TRUE; }
+static WINAPI BOOL tt_RefreshPolicy(BOOL machine) { (void)machine; return TRUE; }
+static WINAPI BOOL tt_RefreshPolicyEx(BOOL machine, DWORD opts) { (void)machine; (void)opts; return TRUE; }
+TT_EXPORTS("userenv", userenv_gp, TT_X(RegisterGPNotification), TT_X(UnregisterGPNotification), TT_X(RefreshPolicy), TT_X(RefreshPolicyEx))
 
 TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(NtCreateFile), TT_X(NtOpenFile), TT_X(NtClose), TT_X(NtQueryInformationFile), TT_X(NtSetInformationFile),

@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "dgSpecHash": "wUXNxU9eFzg=",
+  "success": true,
+  "projectFilePath": "/home/timon/Projects/Titania/.claude/worktrees/winapi/tests/dotnet/rtprobe/rtprobe.csproj",
+  "expectedPackageFiles": [
+    "/home/timon/.nuget/packages/microsoft.netcore.app.runtime.win-x64/9.0.23/microsoft.netcore.app.runtime.win-x64.9.0.23.nupkg.sha512",
+    "/home/timon/.nuget/packages/microsoft.aspnetcore.app.runtime.win-x64/9.0.23/microsoft.aspnetcore.app.runtime.win-x64.9.0.23.nupkg.sha512",
+    "/home/timon/.nuget/packages/microsoft.netcore.app.host.win-x64/9.0.23/microsoft.netcore.app.host.win-x64.9.0.23.nupkg.sha512"
+  ],
+  "logs": []
+}

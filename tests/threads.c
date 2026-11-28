@@ -55,6 +55,20 @@ static int suspend_tests(void)
     T(ResumeThread(t) == 1);
     T(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 11);
     CloseHandle(t); CloseHandle(ev2);
+    /* a sampling profiler: back-to-back suspend/resume must never lose an acknowledgement */
+    stop_spin = 0;
+    t = CreateThread(NULL, 0, spinner, NULL, 0, NULL);
+    int cycles = 0;
+    for (; cycles < 20000; cycles++) {
+        if (SuspendThread(t) != 0) break;
+        c.ContextFlags = CONTEXT_CONTROL;
+        if (!GetThreadContext(t, &c) || !c.Rip) break;
+        if (ResumeThread(t) != 1) break;
+    }
+    T(cycles == 20000);
+    stop_spin = 1;
+    T(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t);
 #undef T
     return ok;
 }

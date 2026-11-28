@@ -295,6 +295,16 @@ static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *w
     wc->hIcon = c->icon; wc->hCursor = c->cursor; wc->hbrBackground = c->background; wc->lpszMenuName = NULL; wc->lpszClassName = n; wc->hIconSm = c->icon_sm;
     return TRUE;
 }
+static WINAPI BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
+{
+    WNDCLASSEXW ex;
+    if (!tt_GetClassInfoExW(i, n, &ex)) return FALSE;
+    /* WNDCLASSW: WNDCLASSEXW without cbSize and hIconSm (the padding differs: copy by field) */
+    struct wcw { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCWSTR menu, name; } *w = (wcw *)wcp;
+    w->style = ex.style; w->proc = ex.lpfnWndProc; w->cls_extra = ex.cbClsExtra; w->wnd_extra = ex.cbWndExtra; w->inst = ex.hInstance;
+    w->icon = ex.hIcon; w->cursor = ex.hCursor; w->bg = ex.hbrBackground; w->menu = (LPCWSTR)ex.lpszMenuName; w->name = (LPCWSTR)ex.lpszClassName;
+    return TRUE;
+}
 static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 { tt_class *c = find_class(n, false); if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; } (void)i; wc->lpfnWndProc = c->proc; wc->style = c->style; wc->hInstance = c->inst; wc->cbWndExtra = c->wnd_extra; wc->hCursor = c->cursor; return TRUE; }
 static WINAPI int tt_GetClassNameW(HWND h, LPWSTR buf, int n)
@@ -487,6 +497,8 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     call_wndproc(w, WM_NCDESTROY, 0, 0);
     w->destroyed = true;
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
+    { extern void tt_gl_window_destroyed(HWND); tt_gl_window_destroyed(w->hwnd); }   /* its EGL surface, before the Wayland one goes */
+    { extern void tt_gdi_window_destroyed(tt_window *); tt_gdi_window_destroyed(w); }   /* its surface and own DC */
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
     if (focus_hwnd == h) focus_hwnd = NULL;
     if (active_hwnd == h) active_hwnd = NULL;
@@ -845,12 +857,18 @@ static bool queue_ready(void)
 }
 
 static void handle_internal(MSG *m);
+static __thread DWORD last_msg_time;   /* GetMessageTime/GetMessagePos: the last message retrieved */
+static __thread POINT last_msg_pt;
+static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
+static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
+static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return 0; }
 
 static WINAPI BOOL tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
     for (;;) {
         if (!peek(m, h, a, b, flags & PM_REMOVE)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); handle_internal(m); continue; }
+        if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; }
         return TRUE;
     }
 }
@@ -927,8 +945,14 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case WM_NCCREATE: return TRUE;
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
-    case WM_PAINT: if (w) w->needs_paint = false; return 0;
-    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {   /* validate (and erase) like BeginPaint/EndPaint */
+        struct { HDC hdc; BOOL fErase; RECT rc; BOOL r1, r2; BYTE res[32]; } ps;
+        typedef HDC (WINAPI *bp_t)(HWND, void *); typedef BOOL (WINAPI *ep_t)(HWND, const void *);
+        static bp_t bp = (bp_t)tt_builtin_lookup("user32", "BeginPaint"); static ep_t ep = (ep_t)tt_builtin_lookup("user32", "EndPaint");
+        if (w && bp && bp(h, &ps)) ep(h, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: { extern bool tt_gdi_erase_background(HWND, HDC); return tt_gdi_erase_background(h, (HDC)wp) ? 1 : 0; }
     case WM_NCHITTEST: return 1;  /* HTCLIENT */
     case WM_SETCURSOR:
         if (w && (LOWORD_(lp) == 1)) { extern HCURSOR tt_set_cursor_internal(HCURSOR c); tt_set_cursor_internal(w->cls->cursor); return TRUE; }
@@ -1542,6 +1566,17 @@ static WINAPI BOOL tt_IsValidDpiAwarenessContext(HANDLE c) { (void)c; return TRU
 static WINAPI UINT tt_GetDpiForWindow(HWND h) { tt_window *w = tt_window_get(h); int m = w ? monitor_from_rect(&w->rect) : 0; return dpi_aware ? (UINT)lround(96 * tt_wl_monitor(m)->scale) : 96; }
 static WINAPI UINT tt_GetDpiForSystem(void) { return dpi_aware ? (UINT)lround(96 * tt_wl_monitor(0)->scale) : 96; }
 static WINAPI LONG tt_GetDpiForMonitor(HMONITOR h, int t, UINT *x, UINT *y) { (void)t; int i = monitor_index(h); UINT d = dpi_aware ? (UINT)lround(96 * tt_wl_monitor(i < 0 ? 0 : i)->scale) : 96; *x = *y = d; return 0; }
+/* DEVICE_SCALE_FACTOR: the nearest of the values Windows uses */
+static WINAPI LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
+{
+    if (!scale) return (LONG)0x80070057;
+    UINT x, y; tt_GetDpiForMonitor(h, 0, &x, &y);
+    static const int steps[] = { 100, 120, 125, 140, 150, 160, 175, 180, 200, 225, 250, 300, 350, 400, 450, 500 };
+    int want = (int)(x * 100 / 96), best = 100;
+    for (int v : steps) if (abs(v - want) < abs(best - want)) best = v;
+    *scale = best;
+    return 0;
+}
 static WINAPI LONG tt_SetProcessDpiAwareness(int v) { dpi_aware = v; return 0; }
 static WINAPI LONG tt_GetProcessDpiAwareness(HANDLE p, int *v) { (void)p; *v = dpi_aware; return 0; }
 static WINAPI BOOL tt_EnableNonClientDpiScaling(HWND h) { (void)h; return TRUE; }
@@ -1601,8 +1636,6 @@ static WINAPI BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f)
 }
 static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f) { return tt_SystemParametersInfoW(a, b, p, f); }
 static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f, UINT d) { (void)d; return tt_SystemParametersInfoW(a, b, p, f); }
-static WINAPI DWORD tt_GetSysColor(int i) { (void)i; return 0x00F0F0F0; }
-static WINAPI HBRUSH tt_GetSysColorBrush(int i) { return (HBRUSH)(uintptr_t)(0x30000 + i); }
 
 /* ------------------------------------------------------------------ misc user32 */
 
@@ -1627,13 +1660,6 @@ static WINAPI HANDLE tt_SetWinEventHook(DWORD a, DWORD b, HMODULE m, void *f, DW
 static WINAPI BOOL tt_UnhookWinEvent(HANDLE h) { (void)h; return TRUE; }
 static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n) { (void)n; static UINT next = 0xC000; return ++next; }
 static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n) { (void)n; static UINT next = 0xD000; return ++next; }
-static WINAPI UINT tt_RegisterClipboardFormatW(LPCWSTR n) { (void)n; static UINT next = 0xC100; return ++next; }
-static WINAPI BOOL tt_OpenClipboard(HWND h) { (void)h; return TRUE; }
-static WINAPI BOOL tt_CloseClipboard(void) { return TRUE; }
-static WINAPI BOOL tt_EmptyClipboard(void) { return TRUE; }
-static WINAPI HANDLE tt_GetClipboardData(UINT f) { (void)f; return NULL; }
-static WINAPI HANDLE tt_SetClipboardData(UINT f, HANDLE h) { (void)f; return h; }
-static WINAPI BOOL tt_IsClipboardFormatAvailable(UINT f) { (void)f; return FALSE; }
 static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE r, void *f, DWORD fl) { (void)r; (void)f; (void)fl; return (HANDLE)(uintptr_t)0x4D00; }
 static WINAPI BOOL tt_UnregisterDeviceNotification(HANDLE h) { (void)h; return TRUE; }
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE r, const void *g, DWORD f) { (void)r; (void)g; (void)f; return (HANDLE)(uintptr_t)0x4D01; }
@@ -1641,17 +1667,7 @@ static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { (void)h; re
 static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG f) { (void)h; (void)f; return TRUE; }
 static WINAPI BOOL tt_AllowSetForegroundWindow(DWORD p) { (void)p; return TRUE; }
 static WINAPI BOOL tt_LockSetForegroundWindow(UINT c) { (void)c; return TRUE; }
-static WINAPI HMENU tt_GetMenu(HWND h) { (void)h; return NULL; }
-static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL r) { (void)h; (void)r; return NULL; }
-static WINAPI BOOL tt_SetMenu(HWND h, HMENU m) { (void)h; (void)m; return TRUE; }
-static WINAPI BOOL tt_DestroyMenu(HMENU m) { (void)m; return TRUE; }
-static WINAPI BOOL tt_EnableMenuItem(HMENU m, UINT i, UINT e) { (void)m; (void)i; (void)e; return TRUE; }
-static WINAPI BOOL tt_DrawMenuBar(HWND h) { (void)h; return TRUE; }
-static WINAPI HANDLE tt_LoadAcceleratorsW(HINSTANCE i, LPCWSTR n) { (void)i; (void)n; return NULL; }
-static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE a, MSG *m) { (void)h; (void)a; (void)m; return 0; }
 static WINAPI BOOL tt_IsDialogMessageW(HWND h, MSG *m) { (void)h; (void)m; return FALSE; }
-static WINAPI int tt_LoadStringW(HINSTANCE i, UINT id, LPWSTR b, int n) { (void)i; (void)id; if (n > 0 && b) b[0] = 0; return 0; }
-static WINAPI int tt_LoadStringA(HINSTANCE i, UINT id, LPSTR b, int n) { (void)i; (void)id; if (n > 0 && b) b[0] = 0; return 0; }
 /* Window stations and desktops: one interactive station "WinSta0" with the desktop "Default";
  * sandboxes create others, which exist as names only (all windows stay on the Wayland session).
  * Handles are small pseudo values: 0x4E00 + index. */
@@ -1888,7 +1904,7 @@ static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
-    TT_X(GetClassInfoExW), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
+    TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
     { "GetClassLongW", (void *)tt_GetClassLongPtrW }, { "SetClassLongW", (void *)tt_SetClassLongPtrW }, { "GetClassLongPtrA", (void *)tt_GetClassLongPtrW },
     TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
     TT_X(IsWindowVisible), TT_X(IsWindowEnabled), TT_X(EnableWindow), TT_X(IsIconic), TT_X(IsZoomed), TT_X(IsWindowUnicode), TT_X(IsChild),
@@ -1926,19 +1942,15 @@ TT_EXPORTS("user32", user32,
     TT_X(EnumDisplayDevicesW), TT_X(EnumDisplayDevicesA), TT_X(GetDisplayConfigBufferSizes), TT_X(QueryDisplayConfig), TT_X(DisplayConfigGetDeviceInfo),
     TT_X(SetProcessDPIAware), TT_X(IsProcessDPIAware), TT_X(SetProcessDpiAwarenessContext), TT_X(SetThreadDpiAwarenessContext),
     TT_X(GetThreadDpiAwarenessContext), TT_X(GetWindowDpiAwarenessContext), TT_X(GetAwarenessFromDpiAwarenessContext),
-    TT_X(AreDpiAwarenessContextsEqual), TT_X(IsValidDpiAwarenessContext), TT_X(GetDpiForWindow), TT_X(GetDpiForSystem), TT_X(GetDpiForMonitor),
+    TT_X(AreDpiAwarenessContextsEqual), TT_X(IsValidDpiAwarenessContext), TT_X(GetDpiForWindow), TT_X(GetDpiForSystem), TT_X(GetDpiForMonitor), TT_X(GetScaleFactorForMonitor),
     TT_X(SetProcessDpiAwareness), TT_X(GetProcessDpiAwareness), TT_X(EnableNonClientDpiScaling),
     TT_X(GetSystemMetrics), TT_X(GetSystemMetricsForDpi), TT_X(SystemParametersInfoW), TT_X(SystemParametersInfoA), TT_X(SystemParametersInfoForDpi),
-    TT_X(GetSysColor), TT_X(GetSysColorBrush),
     TT_X(MessageBoxW), TT_X(MessageBoxA), TT_X(MessageBoxExW), TT_X(MessageBoxTimeoutW), TT_X(MessageBeep),
     TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx), TT_X(SetWinEventHook), TT_X(UnhookWinEvent),
-    TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA), TT_X(RegisterClipboardFormatW), TT_X(OpenClipboard), TT_X(CloseClipboard),
-    TT_X(EmptyClipboard), TT_X(GetClipboardData), TT_X(SetClipboardData), TT_X(IsClipboardFormatAvailable),
+    TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
     TT_X(RegisterDeviceNotificationW), { "RegisterDeviceNotificationA", (void *)tt_RegisterDeviceNotificationW }, TT_X(UnregisterDeviceNotification),
     TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification), TT_X(RegisterTouchWindow),
-    TT_X(AllowSetForegroundWindow), TT_X(LockSetForegroundWindow), TT_X(GetMenu), TT_X(GetSystemMenu), TT_X(SetMenu), TT_X(DestroyMenu),
-    TT_X(EnableMenuItem), TT_X(DrawMenuBar), TT_X(LoadAcceleratorsW), TT_X(TranslateAcceleratorW), TT_X(IsDialogMessageW), TT_X(LoadStringW),
-    TT_X(LoadStringA), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
+    TT_X(AllowSetForegroundWindow), TT_X(LockSetForegroundWindow), TT_X(IsDialogMessageW), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
     TT_X(WaitForInputIdle), TT_X(GetLastInputInfo), TT_X(EndDialog), TT_X(DialogBoxParamW), TT_X(DialogBoxParamA), TT_X(CreateDialogParamW),
     TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW), TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA),
     TT_X(SetLayeredWindowAttributes), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo), TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint),

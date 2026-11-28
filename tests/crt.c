@@ -53,6 +53,7 @@ int main(int argc, char **argv) {
     CHECK(alpha && upper && space); CHECK(wctype("nonsense") == 0);
     CHECK(iswctype(0xE9, alpha)); CHECK(!iswctype(0xE9, upper)); CHECK(iswctype(L'Q', upper));
     CHECK(iswctype(0x3000, space)); CHECK(!iswctype(L'1', alpha));
+    CHECK(iswascii(L'A') && !iswascii(0xE9));
 
     /* old msvcrt putc/getc macros call _flsbuf/_filbuf (VLC's plugins use them) */
     {

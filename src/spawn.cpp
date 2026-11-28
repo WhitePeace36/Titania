@@ -55,6 +55,85 @@ int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd,
 
 /* ================================================================== child side */
 
+static void monitor_add(tt_object *o);
+/* handles crossing a process boundary (inheritance, DuplicateHandle through the broker): an
+ * object as a record plus an fd, and back. Threads, ports, keys and the like stay home. */
+static void monitor_add(tt_object *o);
+bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path)
+{
+    *fd_out = -1; path->clear();
+    tt::Ref o = tt::handle(h, 0);
+    if (!o) return false;
+    *e = tt_inherit_entry();
+    e->handle = (uint32_t)(uintptr_t)h; e->type = (uint32_t)o->type;
+    e->pad = tt_handle_access(h);   /* granted access (sections): a read-only handle stays read-only */
+    int src = -1;
+    switch (o->type) {
+    case TT_OBJ_FILE: {
+        e->flags = (o->u.file.overlapped ? 1 : 0) | (o->u.file.append ? 2 : 0);
+        extern bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags);
+        if (o->u.file.pipe) {   /* named pipe end: a waiting server instance passes its listening socket */
+            uint32_t pflags = 0;
+            if (!tt_pipe_inherit_info(o.get(), &src, path, &pflags)) return false;
+            e->flags |= pflags;
+            break;
+        }
+        src = o->u.file.fd;
+        if (o->u.file.path) *path = o->u.file.path;
+        break;
+    }
+    case TT_OBJ_MAPPING: src = o->u.mapping.fd; e->a = o->u.mapping.size; e->b = o->u.mapping.prot; break;
+    case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: {
+        pthread_mutex_lock(&tt_sync_lock);
+        bool ok = tt_shobj_promote(o.get());
+        pthread_mutex_unlock(&tt_sync_lock);
+        if (ok) src = o->sh->fd;
+        break;
+    }
+    case TT_OBJ_PROCESS: e->a = (uint64_t)o->u.process.pid; return true;
+    default: return false;
+    }
+    if (src < 0) return false;
+    *fd_out = fcntl(src, F_DUPFD_CLOEXEC, 1024);   /* our own copy: the object may go away meanwhile */
+    return *fd_out >= 0;
+}
+/* takes the fd */
+tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
+{
+    tt_object *o = NULL;
+    switch (e->type) {
+    case TT_OBJ_FILE:
+        if (e->flags & 16) {   /* named pipe end */
+            extern tt_object *tt_pipe_inherited(int fd, const char *path, uint32_t flags, bool overlapped);
+            o = tt_pipe_inherited(fd, path, e->flags, e->flags & 1);
+            break;
+        }
+        o = tt_object_new(TT_OBJ_FILE);
+        o->u.file.fd = fd;
+        o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
+        if (path) o->u.file.path = strdup(path);
+        break;
+    case TT_OBJ_MAPPING:
+        o = tt_object_new(TT_OBJ_MAPPING);
+        o->u.mapping.fd = fd; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
+        break;
+    case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE:
+        o = tt_shobj_attach(fd);
+        break;
+    case TT_OBJ_PROCESS: {
+        if ((pid_t)e->a == getpid()) { o = tt_object_new(TT_OBJ_PROCESS); o->u.process.pid = getpid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_; break; }
+        int pfd = pidfd_open((pid_t)e->a);
+        if (pfd < 0) break;
+        o = tt_object_new(TT_OBJ_PROCESS);
+        o->u.process.pid = (pid_t)e->a; o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
+        monitor_add(o);
+        break;
+    }
+    }
+    if (!o && fd >= 0) close(fd);
+    return o;
+}
+
 void tt_spawn_child_init(void)
 {
     const char *fd_s = getenv("TITANIA_SPAWN_FD");
@@ -67,6 +146,17 @@ void tt_spawn_child_init(void)
     close(fd);
     if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
     tt_spawn_info = (tt_spawn_shared *)m;
+
+    TT_TRACE("started by CreateProcess: %u inherited handles\n", tt_spawn_info->inherit_count);
+    /* inherited handles, at the values the parent used, before anything else allocates one */
+    const tt_inherit_entry *e = (const tt_inherit_entry *)((const BYTE *)m + tt_spawn_info->inherit_off);
+    for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
+        int ifd = e->type == TT_OBJ_PROCESS ? -1 : 4 + (int)e->fd_slot;
+        if (ifd >= 0) fcntl(ifd, F_SETFD, FD_CLOEXEC);
+        tt_object *o = tt_object_import(e, ifd, e->path_off ? (const char *)m + e->path_off : NULL);
+        if (o && !tt_handle_install((HANDLE)(uintptr_t)e->handle, o, 1)) tt_object_release(o);
+        else if (o && e->pad) tt_handle_set_access((HANDLE)(uintptr_t)e->handle, e->pad);
+    }
 }
 void tt_spawn_child_wait_resume(void)
 {
@@ -108,6 +198,7 @@ static void *monitor_main(void *)
             bool have = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED) == 0;
             epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, o->u.process.pidfd, NULL);
             DWORD code = exit_code_of(o, &si, have);
+            TT_TRACE("child %d ended: exit code %#x%s\n", (int)o->u.process.pid, code, have && si.si_code != CLD_EXITED ? " (signal)" : "");
             pthread_mutex_lock(&tt_sync_lock);
             o->u.process.status = code;
             o->u.process.exited = true;
@@ -260,10 +351,37 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         cwd = x; free(x);
     }
 
+    /* inherited handles: the explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST or every inheritable one */
+    std::vector<tt_inherit_entry> inh;
+    std::vector<int> inh_fds;        /* temporary high copies, one per fd_slot */
+    std::string inh_paths;           /* NUL-separated, offsets relative to the table end */
+    if (inherit) {
+        std::vector<HANDLE> hs;
+        bool listed = false;
+        if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && si && si->cb >= 112) {
+            struct attr_list_ { DWORD count, used; struct { DWORD_PTR attr; void *value; SIZE_T size; } a[1]; };
+            const attr_list_ *al = *(attr_list_ *const *)((const BYTE *)si + 104);
+            for (DWORD i = 0; al && i < al->used; i++)
+                if (al->a[i].attr == 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */) {
+                    listed = true;
+                    for (SIZE_T k = 0; k < al->a[i].size / sizeof(HANDLE); k++) hs.push_back(((HANDLE *)al->a[i].value)[k]);
+                }
+        }
+        if (!listed) { HANDLE buf[4096]; int n = tt_handle_enum(buf, 4096, true); hs.assign(buf, buf + n); }
+        for (HANDLE h : hs) {
+            tt_inherit_entry e; int fd; std::string path;
+            if ((uintptr_t)h & 3 || !tt_object_export(h, &e, &fd, &path)) continue;
+            if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
+            if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
+            inh.push_back(e);
+        }
+    }
+
     /* the shared page */
     ws envb = env ? env_block_from(env, flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) : env_block_of_parent();
     uint32_t hdr = (sizeof(tt_spawn_shared) + 15) & ~15u;
-    uint32_t size = hdr + (uint32_t)(cmd.size() + 1) * 2 + (uint32_t)envb.size() * 2;
+    uint32_t inh_off = (hdr + (uint32_t)(cmd.size() + 1) * 2 + (uint32_t)envb.size() * 2 + 7) & ~7u;
+    uint32_t size = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry)) + (uint32_t)inh_paths.size() + 1;
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
     if (mfd < 0 || ftruncate(mfd, size)) { if (mfd >= 0) close(mfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
@@ -274,8 +392,13 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     memcpy((BYTE *)sh + hdr, cmd.c_str(), (cmd.size() + 1) * 2);
     sh->env_off = hdr + (uint32_t)(cmd.size() + 1) * 2; sh->env_chars = (uint32_t)envb.size();
     memcpy((BYTE *)sh + sh->env_off, envb.data(), envb.size() * 2);
+    sh->inherit_off = inh_off; sh->inherit_count = (uint32_t)inh.size();
+    uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
+    for (tt_inherit_entry &e : inh) if (e.path_off) e.path_off = paths_base + e.path_off - 1;
+    if (!inh.empty()) memcpy((BYTE *)sh + inh_off, inh.data(), inh.size() * sizeof(tt_inherit_entry));
+    if (!inh_paths.empty()) memcpy((BYTE *)sh + paths_base, inh_paths.data(), inh_paths.size());
 
-    /* descriptors: 0-2, the shared page at 3, nothing else */
+    /* descriptors: 0-2, the shared page at 3, inherited objects at 4.., nothing else */
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
     int std_fd[3] = { 0, 1, 2 };
     if (si && (si->dwFlags & 0x100 /* STARTF_USESTDHANDLES */)) { std_fd[0] = fd_of(si->hStdInput); std_fd[1] = fd_of(si->hStdOutput); std_fd[2] = fd_of(si->hStdError); }
@@ -284,7 +407,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         else if (std_fd[i] != i) posix_spawn_file_actions_adddup2(&fa, std_fd[i], i);
     }
     posix_spawn_file_actions_adddup2(&fa, mfd, 3);
-    posix_spawn_file_actions_addclosefrom_np(&fa, 4);
+    for (size_t i = 0; i < inh_fds.size(); i++) posix_spawn_file_actions_adddup2(&fa, inh_fds[i], 4 + (int)i);
+    posix_spawn_file_actions_addclosefrom_np(&fa, 4 + (int)inh_fds.size());
     if (!cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
 
     std::vector<char *> envp;
@@ -300,6 +424,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     int r = posix_spawn(&pid, self, &fa, NULL, argv, envp.data());
     posix_spawn_file_actions_destroy(&fa);
     close(mfd);
+    for (int f : inh_fds) close(f);
     if (r) { munmap(sh, size); tt_set_last_error(r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED); return FALSE; }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, exe.c_str());
 
@@ -355,6 +480,8 @@ bool tt_spawn_terminate(HANDLE h, UINT code)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) return false;
+    if (o->u.process.pid == getpid()) tt_exit_process((int)code);   /* a handle to ourselves */
+    TT_TRACE("TerminateProcess: pid %d refs %d shared %p exited %d\n", (int)o->u.process.pid, o->refs, (void *)o->u.process.shared, (int)o->u.process.exited);
     if (o->u.process.exited) return true;
     if (o->u.process.shared) { o->u.process.shared->exit_code = code; __atomic_store_n(&o->u.process.shared->exited, 1, __ATOMIC_RELEASE); }
     if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL); else kill(o->u.process.pid, SIGKILL);
@@ -368,6 +495,11 @@ DWORD tt_spawn_pid(HANDLE h)
 /* our own children share their exit page; any other live process gets a pidfd-backed handle */
 HANDLE tt_spawn_open(DWORD pid)
 {
+    if (pid == (DWORD)getpid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
+        tt_object *o = tt_object_new(TT_OBJ_PROCESS);
+        o->u.process.pid = getpid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
+        return tt_handle_alloc(o);
+    }
     {
         tt::ScopedLock l(children_lock);
         for (tt_object *c : children) if ((DWORD)c->u.process.pid == pid && !c->u.process.exited) { __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL); return tt_handle_alloc(c); }

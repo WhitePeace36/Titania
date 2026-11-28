@@ -1,0 +1,246 @@
+/* OpenGL through opengl32.dll/WGL: pixel formats, legacy and core contexts, rendering and read-back,
+ * buffer objects, debug callbacks, shared lists, font display lists, swap control and pacing.
+ * Headless it renders into pbuffers; on Wayland into the window. "opengl.exe bench" times thunks. */
+#include <windows.h>
+#include <GL/gl.h>
+#include <GL/glext.h>
+#include <GL/wglext.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static PFNWGLGETEXTENSIONSSTRINGARBPROC pGetExt;
+static PFNWGLCREATECONTEXTATTRIBSARBPROC pCreateAttribs;
+static PFNWGLCHOOSEPIXELFORMATARBPROC pChooseARB;
+static PFNWGLGETPIXELFORMATATTRIBIVARBPROC pAttribiv;
+static PFNWGLSWAPINTERVALEXTPROC pSwapInterval;
+static PFNGLGENBUFFERSPROC pGenBuffers;
+static PFNGLBINDBUFFERPROC pBindBuffer;
+static PFNGLBUFFERDATAPROC pBufferData;
+static PFNGLGETBUFFERSUBDATAPROC pGetBufferSubData;
+static PFNGLDELETEBUFFERSPROC pDeleteBuffers;
+static PFNGLDEBUGMESSAGECALLBACKPROC pDebugCallback;
+static PFNGLDEBUGMESSAGEINSERTPROC pDebugInsert;
+
+static HWND make_window(const char *title)
+{
+    HWND h = CreateWindowExA(0, "TitaniaGL", title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 256, 256, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m);
+    return h;
+}
+static void pump(void) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); }
+
+static volatile LONG dbg_calls; static const void *dbg_user; static char dbg_msg[64];
+static void APIENTRY on_debug(GLenum src, GLenum type, GLuint id, GLenum sev, GLsizei len, const GLchar *msg, const void *user)
+{
+    (void)src; (void)type; (void)sev; (void)len;
+    if (id == 4242) { dbg_user = user; lstrcpynA(dbg_msg, msg, sizeof dbg_msg); InterlockedIncrement(&dbg_calls); }
+}
+
+static int pixel_is(int x, int y, BYTE r, BYTE g, BYTE b)
+{
+    BYTE px[4] = {0};
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    return abs(px[0] - r) < 3 && abs(px[1] - g) < 3 && abs(px[2] - b) < 3;
+}
+
+static void bench(HDC dc)
+{
+    /* thunk cost: a cheap state call, many times */
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    const int N = 10000000;
+    QueryPerformanceCounter(&a);
+    for (int i = 0; i < N; i++) glColor4ub((GLubyte)i, 0, 0, 255);
+    QueryPerformanceCounter(&b);
+    printf("glColor4ub: %.1f ns/call\n", (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / N);
+    QueryPerformanceCounter(&a);
+    for (int i = 0; i < N; i++) glIsEnabled(GL_BLEND);
+    QueryPerformanceCounter(&b);
+    printf("glIsEnabled: %.1f ns/call\n", (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / N);
+    (void)dc;
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    WNDCLASSA wc = {0}; wc.style = CS_OWNDC; wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "TitaniaGL";
+    RegisterClassA(&wc);
+    HWND w = make_window("gl legacy");
+    HDC dc = GetDC(w);
+
+    /* ---- pixel formats */
+    PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+    pfd.cDepthBits = 24; pfd.cStencilBits = 8;
+    int count = DescribePixelFormat(dc, 1, 0, NULL);
+    CHECK(count > 0);
+    int fmt = ChoosePixelFormat(dc, &pfd);
+    CHECK(fmt > 0);
+    PIXELFORMATDESCRIPTOR got;
+    CHECK(DescribePixelFormat(dc, fmt, sizeof got, &got) == count);
+    CHECK((got.dwFlags & (PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER)) == (PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER));
+    CHECK(got.cColorBits == 32 && got.cDepthBits >= 24 && got.cStencilBits >= 8 && got.iPixelType == PFD_TYPE_RGBA);
+    CHECK(GetPixelFormat(dc) == 0);
+    CHECK(SetPixelFormat(dc, fmt, &got));
+    CHECK(GetPixelFormat(dc) == fmt);
+    CHECK(SetPixelFormat(dc, fmt, &got));   /* the same again: fine */
+    if (count > 1) CHECK(!SetPixelFormat(dc, fmt == 1 ? 2 : 1, &got));
+
+    /* ---- legacy context: immediate mode, read-back */
+    CHECK(wglGetCurrentContext() == NULL);
+    HGLRC rc = wglCreateContext(dc);
+    CHECK(rc != NULL);
+    CHECK(wglMakeCurrent(dc, rc));
+    CHECK(wglGetCurrentContext() == rc && wglGetCurrentDC() == dc);
+    const char *ver = (const char *)glGetString(GL_VERSION), *ren = (const char *)glGetString(GL_RENDERER);
+    CHECK(ver && ren);
+    printf("GL_VERSION %s\nGL_RENDERER %s\n", ver ? ver : "?", ren ? ren : "?");
+    if (argc > 1 && !strcmp(argv[1], "bench")) { bench(dc); wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "present")) {   /* for the runner's screenshot: 3 s of sky blue */
+        DWORD end = GetTickCount() + 3000; int frames = 0;
+        while (GetTickCount() < end) { glClearColor(0, 0.5f, 1, 1); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc); pump(); frames++; }
+        printf("%d frames\nOPENGL PRESENT OK\n", frames);
+        wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); return 0;
+    }
+    glViewport(0, 0, 256, 256);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(pixel_is(10, 10, 255, 0, 0));
+    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glColor3f(0, 1, 0);
+    glBegin(GL_QUADS); glVertex2f(-0.5f, -0.5f); glVertex2f(0.5f, -0.5f); glVertex2f(0.5f, 0.5f); glVertex2f(-0.5f, 0.5f); glEnd();
+    CHECK(pixel_is(128, 128, 0, 255, 0) && pixel_is(10, 10, 255, 0, 0));
+    CHECK(glGetError() == GL_NO_ERROR);
+    /* GL 1.1 functions come from GetProcAddress; extensions from wglGetProcAddress */
+    HMODULE gl = GetModuleHandleA("opengl32.dll");
+    CHECK(gl && GetProcAddress(gl, "glClear") && !GetProcAddress(gl, "glGenBuffers"));
+    pGetExt = (PFNWGLGETEXTENSIONSSTRINGARBPROC)wglGetProcAddress("wglGetExtensionsStringARB");
+    CHECK(pGetExt && strstr(pGetExt(dc), "WGL_ARB_create_context_profile") && strstr(pGetExt(dc), "WGL_EXT_swap_control"));
+    CHECK(wglGetProcAddress("glNoSuchFunctionTitania") == NULL);
+    pCreateAttribs = (PFNWGLCREATECONTEXTATTRIBSARBPROC)wglGetProcAddress("wglCreateContextAttribsARB");
+    pChooseARB = (PFNWGLCHOOSEPIXELFORMATARBPROC)wglGetProcAddress("wglChoosePixelFormatARB");
+    pAttribiv = (PFNWGLGETPIXELFORMATATTRIBIVARBPROC)wglGetProcAddress("wglGetPixelFormatAttribivARB");
+    pSwapInterval = (PFNWGLSWAPINTERVALEXTPROC)wglGetProcAddress("wglSwapIntervalEXT");
+    CHECK(pCreateAttribs && pChooseARB && pAttribiv && pSwapInterval);
+
+    /* ---- font display lists */
+    SelectObject(dc, GetStockObject(SYSTEM_FONT));
+    CHECK(wglUseFontBitmapsA(dc, 32, 96, 1000));
+    CHECK(glIsList(1000 + 'A' - 32));
+    glColor3f(1, 1, 1); glRasterPos2f(-0.9f, -0.9f); glListBase(1000 - 32); glCallLists(5, GL_UNSIGNED_BYTE, "TITAN");
+    CHECK(glGetError() == GL_NO_ERROR);
+
+    /* ---- shared lists: recreated before first use */
+    HGLRC rc2 = wglCreateContext(dc);
+    CHECK(rc2 && wglShareLists(rc, rc2));
+    GLuint tex; glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
+    CHECK(wglMakeCurrent(dc, rc2));
+    CHECK(glIsTexture(tex));
+    CHECK(!wglShareLists(rc, rc2));   /* in use now */
+    CHECK(wglMakeCurrent(dc, rc));
+    CHECK(wglDeleteContext(rc2));
+
+    /* ---- pixel format attributes, multisample */
+    int qa[] = { WGL_NUMBER_PIXEL_FORMATS_ARB, WGL_DEPTH_BITS_ARB, WGL_DOUBLE_BUFFER_ARB, WGL_ACCELERATION_ARB }, qv[4];
+    CHECK(pAttribiv(dc, fmt, 0, 4, qa, qv) && qv[0] == count && qv[1] >= 24 && qv[2] == 1 && qv[3] == WGL_FULL_ACCELERATION_ARB);
+    int ms_attr[] = { WGL_DRAW_TO_WINDOW_ARB, 1, WGL_SUPPORT_OPENGL_ARB, 1, WGL_DOUBLE_BUFFER_ARB, 1, WGL_PIXEL_TYPE_ARB, WGL_TYPE_RGBA_ARB,
+                      WGL_COLOR_BITS_ARB, 24, WGL_DEPTH_BITS_ARB, 24, WGL_SAMPLE_BUFFERS_ARB, 1, WGL_SAMPLES_ARB, 4, 0 };
+    int msf[8]; UINT nms = 0;
+    CHECK(pChooseARB(dc, ms_attr, NULL, 8, msf, &nms));
+    if (nms) {
+        int sa[] = { WGL_SAMPLES_ARB }, sv;
+        CHECK(pAttribiv(dc, msf[0], 0, 1, sa, &sv) && sv == 4);
+        HWND w3 = make_window("gl msaa"); HDC dc3 = GetDC(w3);
+        PIXELFORMATDESCRIPTOR p3; DescribePixelFormat(dc3, msf[0], sizeof p3, &p3);
+        CHECK(SetPixelFormat(dc3, msf[0], &p3));
+        HGLRC rc3 = wglCreateContext(dc3);
+        CHECK(rc3 && wglMakeCurrent(dc3, rc3));
+        GLint samples = 0; glGetIntegerv(GL_SAMPLES, &samples);
+        CHECK(samples == 4);
+        wglMakeCurrent(NULL, NULL); wglDeleteContext(rc3); ReleaseDC(w3, dc3); DestroyWindow(w3);
+        CHECK(wglMakeCurrent(dc, rc));
+    } else printf("no 4x multisample format (driver)\n");
+    int none_attr[] = { WGL_SAMPLES_ARB, 64, 0 };
+    CHECK(pChooseARB(dc, none_attr, NULL, 8, msf, &nms) && nms == 0);
+
+    /* ---- core profile 3.3: buffers; debug context 4.3: callback trampoline */
+    int core[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 3, WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0 };
+    HGLRC cc = pCreateAttribs(dc, NULL, core);
+    CHECK(cc != NULL);
+    CHECK(wglMakeCurrent(dc, cc));
+    GLint maj = 0, mask = 0; glGetIntegerv(GL_MAJOR_VERSION, &maj); glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &mask);
+    CHECK(maj >= 3 && (mask & GL_CONTEXT_CORE_PROFILE_BIT));
+    pGenBuffers = (PFNGLGENBUFFERSPROC)wglGetProcAddress("glGenBuffers");
+    pBindBuffer = (PFNGLBINDBUFFERPROC)wglGetProcAddress("glBindBuffer");
+    pBufferData = (PFNGLBUFFERDATAPROC)wglGetProcAddress("glBufferData");
+    pGetBufferSubData = (PFNGLGETBUFFERSUBDATAPROC)wglGetProcAddress("glGetBufferSubData");
+    pDeleteBuffers = (PFNGLDELETEBUFFERSPROC)wglGetProcAddress("glDeleteBuffers");
+    CHECK(pGenBuffers && pBindBuffer && pBufferData && pGetBufferSubData && pDeleteBuffers);
+    if (pGenBuffers && pGetBufferSubData) {
+        GLuint b; float in[4] = { 1.5f, -2.25f, 3.0f, 1e9f }, out[4] = {0};
+        pGenBuffers(1, &b); pBindBuffer(GL_ARRAY_BUFFER, b); pBufferData(GL_ARRAY_BUFFER, sizeof in, in, GL_STATIC_DRAW);
+        pGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof out, out);
+        CHECK(!memcmp(in, out, sizeof in));
+        pDeleteBuffers(1, &b);
+    }
+    glClearColor(0, 0, 1, 1); glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(pixel_is(20, 20, 0, 0, 255));
+    int bad[] = { WGL_CONTEXT_PROFILE_MASK_ARB, 3, 0 };
+    CHECK(!pCreateAttribs(dc, NULL, bad) && GetLastError() == ERROR_INVALID_PROFILE_ARB);
+    int dbg[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 4, WGL_CONTEXT_MINOR_VERSION_ARB, 3, WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_DEBUG_BIT_ARB,
+                  WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0 };
+    HGLRC dcx = pCreateAttribs(dc, cc, dbg);
+    if (dcx) {
+        CHECK(wglMakeCurrent(dc, dcx));
+        pDebugCallback = (PFNGLDEBUGMESSAGECALLBACKPROC)wglGetProcAddress("glDebugMessageCallback");
+        pDebugInsert = (PFNGLDEBUGMESSAGEINSERTPROC)wglGetProcAddress("glDebugMessageInsert");
+        CHECK(pDebugCallback && pDebugInsert);
+        if (pDebugCallback && pDebugInsert) {
+            static int marker;
+            glEnable(GL_DEBUG_OUTPUT); glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+            pDebugCallback(on_debug, &marker);
+            pDebugInsert(GL_DEBUG_SOURCE_APPLICATION, GL_DEBUG_TYPE_OTHER, 4242, GL_DEBUG_SEVERITY_HIGH, -1, "hello from the app");
+            glFinish();
+            CHECK(dbg_calls == 1 && dbg_user == &marker && !strcmp(dbg_msg, "hello from the app"));
+            pDebugCallback(NULL, NULL);
+        }
+        CHECK(wglMakeCurrent(dc, cc));
+        CHECK(wglDeleteContext(dcx));
+    } else printf("no GL 4.3 debug context (driver)\n");
+
+    /* ---- swap control: interval 1 is paced by the compositor, 0 is not */
+    CHECK(pSwapInterval(1));
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    for (int i = 0; i < 30; i++) { glClear(GL_COLOR_BUFFER_BIT); CHECK(SwapBuffers(dc)); pump(); }
+    QueryPerformanceCounter(&t1);
+    double ms1 = (double)(t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart;
+    CHECK(pSwapInterval(0));
+    QueryPerformanceCounter(&t0);
+    for (int i = 0; i < 30; i++) { glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc); pump(); }
+    QueryPerformanceCounter(&t1);
+    double ms0 = (double)(t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart;
+    printf("30 swaps: %.0f ms at interval 1, %.0f ms at interval 0\n", ms1, ms0);
+    /* ~60 Hz where the compositor sends frame callbacks (the runner sets this for Weston; KWin's
+     * virtual backend withholds them, for native clients too, and every swap then ends on the
+     * 100 ms timeout instead of hanging) */
+    const char *pacing = getenv("TT_GL_PACING");
+    if (pacing && *pacing) CHECK(ms1 > 200 && ms1 < 2000);
+    else CHECK(ms1 < 30 * 150);
+    /* a resized window keeps rendering at the new size */
+    SetWindowPos(w, NULL, 0, 0, 320, 200, SWP_NOMOVE | SWP_NOZORDER); pump();
+    RECT cr; GetClientRect(w, &cr);
+    SwapBuffers(dc);
+    glViewport(0, 0, cr.right, cr.bottom); glClearColor(1, 1, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    CHECK(pixel_is(cr.right - 2, cr.bottom - 2, 255, 255, 0));
+    SwapBuffers(dc);
+
+    CHECK(wglMakeCurrent(NULL, NULL) && wglGetCurrentContext() == NULL);
+    CHECK(wglDeleteContext(cc) && wglDeleteContext(rc));
+    CHECK(!wglDeleteContext(rc) && GetLastError() == ERROR_INVALID_HANDLE);
+    ReleaseDC(w, dc);
+    DestroyWindow(w);
+    if (!fails) printf("OPENGL OK\n");
+    return fails != 0;
+}

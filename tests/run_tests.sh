@@ -32,6 +32,13 @@ run "shlwapi (Path*, Str*, SH* registry, colors, streams, wsprintf)" "SHLWAPI OK
 run "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs)" "PROCESS OK" env TITANIA_STRICT=1 ../titania process.exe
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
+run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes)" "SHARED OK" env TITANIA_STRICT=1 ../titania shared.exe
+run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "FIBER OK" env TITANIA_STRICT=1 ../titania fiber.exe
+run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop)" "DWRITE OK" env TITANIA_STRICT=1 ../titania dwrite.exe
+run "comctl32 (control classes, subclass chains, image lists, ordinals)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
+run "user32 resources, menus, accelerators, clipboard" "USER32EXT OK" ../titania user32ext.exe
+run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 ../titania opengl.exe
+run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs)" "GDI OK" ../titania gdi.exe
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
 run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" ../titania threads.exe
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
@@ -39,6 +46,9 @@ run "cxx (C++ exceptions, std::thread)"             "CXX OK"     ../titania cxx.
 run "registry (A/W, enum, RegGetValue, defaults)"  "REGISTRY OK" ../titania registry.exe
 run "registry persistence (second process)"        "REGISTRY PERSIST OK" ../titania registry.exe verify
 run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania sockets.exe
+run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
+run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
+run "IP helper (adapters, interface tables, LUIDs, notifications)" "IPHLPAPI OK" ../titania iphlpapi.exe
 # audio: WASAPI into PulseAudio/PipeWire; with pulseaudio installed a private server with a null
 # sink is started and the sink's monitor is recorded to prove the tone actually arrived
 APID=
@@ -93,6 +103,29 @@ run_dxvk() {  # name marker command...
 wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
+    run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
+    # the pixels themselves: a compositor screenshot (Weston started with --debug) while it runs
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania gdiwl.exe 3000 >/dev/null 2>&1) & gp=$!
+        sleep 2; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp
+        png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+        if [ -n "$png" ]; then
+            run "GDI pixels on screen (WM_PAINT fill, GetDC drawing)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0080:20000 00c800:5000 0000ff:5000 && echo ok"
+        else skip "GDI pixels on screen" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
+    run "opengl on Wayland (window surface, swap pacing, resize)" "OPENGL OK" env TT_GL_PACING=$WL_SHOT ../titania opengl.exe
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania opengl.exe present >/dev/null 2>&1) & gp=$!
+        sleep 2; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp
+        png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+        if [ -n "$png" ]; then
+            run "OpenGL pixels on screen (wglSwapBuffers -> wl_egl_window)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' 0080ff:20000 && echo ok"
+        else skip "OpenGL pixels on screen" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
     run "vkclear (win32 surface -> wayland, FIFO)"   "VKCLEAR OK" ../titania vkclear.exe 120
     run "vkclear fullscreen 800x600 mode emulation"  "VKCLEAR OK" ../titania vkclear.exe 60 fs
     if have_dll d3d11.dll && have_dll dxgi.dll; then
@@ -115,13 +148,13 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
     # needs to present. pixman only offers wl_shm, which only software drivers (lavapipe) can use.
     WPID=
     for r in ${TITANIA_WESTON_RENDERER:-gl pixman}; do
-        weston --backend=headless --renderer=$r --width=1280 --height=720 --socket=titania-weston-$$ --idle-time=0 >/dev/null 2>&1 &
+        weston --backend=headless --renderer=$r --width=1280 --height=720 --socket=titania-weston-$$ --idle-time=0 --debug >/dev/null 2>&1 &
         WPID=$!; sleep 2
         if kill -0 $WPID 2>/dev/null; then break; fi
         WPID=
     done
     if [ -n "$WPID" ]; then
-        WAYLAND_DISPLAY=titania-weston-$$ wayland_tests "headless Weston, $r renderer"; ran_wayland=1
+        WL_SHOT=1 WAYLAND_DISPLAY=titania-weston-$$ wayland_tests "headless Weston, $r renderer"; ran_wayland=1
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else skip "Wayland tests on Weston" "weston failed to start"; fi
 fi

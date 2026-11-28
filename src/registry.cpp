@@ -327,6 +327,10 @@ void seed_defaults()
     }
     walk(m, u"Software\\Classes", true);
     walk(m, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment", true);
+    /* present on every Windows; Chromium's DNS config watcher refuses to start without them */
+    walk(m, u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", true);
+    walk(m, u"System\\CurrentControlSet\\Services\\Tcpip6\\Parameters", true);
+    walk(m, u"System\\CurrentControlSet\\Services\\Dnscache\\Parameters", true);
     Key *desk = walk(reg.current_user, u"Control Panel\\Desktop", true);
     if (!has(desk, u"LogPixels")) set_dword(desk, u"LogPixels", 96);
     walk(reg.current_user, u"Software", true);

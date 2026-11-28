@@ -34,22 +34,32 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **Direct3D 12 via VKD3D-Proton 3.1** (d3d12 + d3d12core, DXGI from DXVK, swapchain on the queue) | ✅ |
 | **Games: Godot 4.7.2** (official Windows build; Vulkan and D3D12 renderers). Faster than Wine 11 when CPU-bound, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | ✅ |
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
-| Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`, option and error translation | ✅ (overlapped I/O: roadmap) |
+| Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
+| IP Helper: adapters, interface tables, LUIDs, change notifications (netlink) | ✅ |
 | Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume) on PipeWire/PulseAudio | ✅ (capture, XAudio2 builtin: roadmap) |
 | Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx` | ✅ (WGI/DirectInput: roadmap) |
 | COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes; OLE Automation (BSTR, VARIANT, SAFEARRAY) | ✅ |
 | MSXML 3/6 (`IXMLDOMDocument3`, XPath `selectNodes`) on libxml2 | ✅ |
-| Processes: `CreateProcess` (exact command line, environment block, std handles, `CREATE_SUSPENDED`, 32-bit exit codes), job objects | ✅ (handle inheritance beyond stdio: roadmap) |
-| I/O completion ports, overlapped file/pipe I/O with cancel, named pipes (also across processes) | ✅ (overlapped sockets: roadmap) |
+| Processes: `CreateProcess` (exact command line, environment block, std handles, `CREATE_SUSPENDED`, 32-bit exit codes), job objects | ✅ |
+| Cross-process kernel objects: handle inheritance, named events/mutexes/sections, `DuplicateHandle` between processes (handle broker), access rights on sections and files | ✅ |
+| I/O completion ports, overlapped file/pipe/socket I/O with cancel, named pipes (also across processes) | ✅ |
+| Directory change notifications: `ReadDirectoryChangesW` (sync, overlapped, IOCP, completion routines, subtrees), `FindFirstChangeNotification` on inotify | ✅ |
 | ntdll system calls (`Nt*` file, directory, registry, process, thread, memory classes); `SuspendThread`, `Get/SetThreadContext` | ✅ |
 | Security: tokens, SIDs, ACLs/aclapi, `AccessCheck`; CNG, CryptoAPI, crypt32 (system CA store), DPAPI | ✅ |
 | shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, window stations/desktops | ✅ |
-| MSVC runtime builtins, overlapped sockets, cross-process kernel objects, OpenGL, 32-bit apps | ❌ roadmap |
+| **GDI**: DCs, DIBs, blits/ROPs, shapes, regions, paths, mapping modes, alpha, FreeType text; window DCs presented through `wl_shm` | ✅ |
+| **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control | ✅ |
+| user32 resources (strings, menus, accelerators), clipboard (in-process), version resources, pdh counters | ✅ |
+| **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
+| MSVC runtime builtins, 32-bit apps, Media Foundation, IME, Wayland clipboard | ❌ roadmap |
 
 ## Build
 
 Requirements: g++ (C++20), make, python3, `libwayland-dev`, `wayland-protocols`,
-`libxkbcommon-dev`, `libpulse-dev`, and a Vulkan loader + driver at runtime. Vulkan headers
+`libxkbcommon-dev`, `libpulse-dev`, `libpixman-1-dev`, FreeType, fontconfig, libxml2, the
+Mesa/glvnd GL and EGL headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come
+from them), and a Vulkan loader + driver at runtime. OpenGL needs `libEGL.so.1`,
+`libOpenGL.so.0` and `libwayland-egl.so.1` at runtime (loaded on first use). Vulkan headers
 are vendored. Audio goes through PipeWire (pipewire-pulse) or PulseAudio.
 
 ```sh
@@ -151,7 +161,11 @@ src/xinput.cpp    XInput on evdev
 src/user32.cpp    windows, messages, input, monitors, display modes, DPI
 src/wayland.cpp   Wayland backend (xdg-shell, subsurfaces, viewporter, seat, outputs)
 src/vulkan.cpp    vulkan-1.dll bridge (+ gen/gen_vulkan.py generated thunks)
-src/misc.cpp      gdi32 (+D3DKMT), shell32, ole32 (COM class registry), winmm, dwmapi, imm32, ...
+src/opengl.cpp    opengl32.dll: WGL on EGL (+ gen/gen_opengl.py generated GL thunks)
+src/gdi*.cpp      gdi32: objects, DCs, drawing, regions, paths, text (FreeType)
+src/dirwatch.cpp  ReadDirectoryChangesW / FindFirstChangeNotification on inotify
+src/hbroker.cpp   cross-process DuplicateHandle (SCM_RIGHTS broker)
+src/misc.cpp      shell32, ole32 (COM class registry), winmm, D3DKMT, ...
 include/          titania.h (core types, tt:: helpers), user.h, com.h (COM base classes)
 tests/            Windows test programs (mingw), fake_pad.py, tone_check.py, run_tests.sh
 docs/             architecture, language choice, analysis prompt for Wine/Proton-GE, DXVK patch

@@ -2,22 +2,15 @@
  * Honest failures for COM/HRESULT factory functions that are not implemented yet.
  *
  * The generic unimplemented-import stub (src/loader.cpp) returns 0, which for these functions
- * means S_OK with an unwritten output pointer: Godot dereferenced the "factory" it got from
- * DWriteCreateFactory and crashed. These return E_NOTIMPL and clear the output instead, so
- * callers take their fallback paths (Godot then uses its built-in fonts, no WinRT, ...).
+ * means S_OK with an unwritten output pointer (Godot once dereferenced such a "factory" and
+ * crashed). These return E_NOTIMPL and clear the output instead, so callers take their fallback
+ * paths. (DirectWrite has its own implementation now: src/dwrite.cpp.)
  */
 #include "titania.h"
 #include "com.h"
 
 static constexpr HRESULT E_NOTIMPL_ = (HRESULT)0x80004001;
 
-/* dwrite: DWriteCreateFactory(type, riid, IUnknown **factory) */
-static WINAPI HRESULT tt_DWriteCreateFactory(int type, const GUID *iid, void **out)
-{
-    (void)type; (void)iid;
-    if (out) *out = NULL;
-    return E_NOTIMPL_;
-}
 /* combase / WinRT: no Windows Runtime classes (RoGetActivationFactory(HSTRING, riid, out)) */
 static WINAPI HRESULT tt_RoGetActivationFactory(void *cls, const GUID *iid, void **out)
 {
@@ -57,10 +50,14 @@ static WINAPI HRESULT tt_DCompositionCreateDevice(void *dxgi_device, const GUID 
     return E_NOTIMPL_;
 }
 
-TT_EXPORTS("dwrite", hresult_dwrite, TT_X(DWriteCreateFactory))
 TT_EXPORTS("dcomp", hresult_dcomp, TT_X(DCompositionCreateDevice), { "DCompositionCreateDevice2", (void *)tt_DCompositionCreateDevice },
     { "DCompositionCreateDevice3", (void *)tt_DCompositionCreateDevice })
 TT_EXPORTS("kernel32", hresult_winrt, TT_X(RoGetActivationFactory), TT_X(RoOriginateLanguageException))
 TT_EXPORTS("shell32", hresult_shell32, TT_X(SHCreateItemFromParsingName), TT_X(SHGetPropertyStoreForWindow),
     TT_X(SetCurrentProcessExplicitAppUserModelID))
-TT_EXPORTS("ole32", hresult_ole32, TT_X(CoCreateFreeThreadedMarshaler))
+/* structured storage (compound files) is not implemented */
+static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, void **out) { (void)hg; (void)del; if (out) *out = NULL; return E_NOTIMPL; }
+static WINAPI HRESULT tt_GetHGlobalFromILockBytes(void *lb, void **out) { (void)lb; if (out) *out = NULL; return E_NOTIMPL; }
+static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(void *lb, DWORD mode, DWORD r, void **out) { (void)lb; (void)mode; (void)r; if (out) *out = NULL; return E_NOTIMPL; }
+TT_EXPORTS("ole32", hresult_ole32, TT_X(CoCreateFreeThreadedMarshaler), TT_X(CreateILockBytesOnHGlobal), TT_X(GetHGlobalFromILockBytes),
+    TT_X(StgCreateDocfileOnILockBytes))

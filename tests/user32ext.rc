@@ -1,0 +1,48 @@
+#include <windows.h>
+STRINGTABLE
+BEGIN
+    1, "Hello"
+    2, "World string"
+    17, "Seventeen"
+END
+100 MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&Open\tCtrl+O", 1001
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit", 1002, GRAYED
+    END
+    MENUITEM "&Help", 1003
+END
+101 MENUEX
+BEGIN
+    POPUP "&Edit", 200
+    BEGIN
+        MENUITEM "&Copy", 2001, MFT_STRING, MFS_CHECKED
+        MENUITEM "&Paste", 2002
+    END
+END
+102 ACCELERATORS
+BEGIN
+    "O", 1001, VIRTKEY, CONTROL
+    "^Q", 1002
+END
+1 VERSIONINFO
+FILEVERSION 1,2,3,4
+PRODUCTVERSION 1,2,0,0
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "Titania Test"
+            VALUE "FileVersion", "1.2.3.4"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
