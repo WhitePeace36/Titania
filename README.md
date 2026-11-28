@@ -52,7 +52,8 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control | ✅ |
 | user32 resources (strings, menus, accelerators), clipboard (in-process), version resources, pdh counters | ✅ |
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
-| MSVC runtime builtins, 32-bit apps, Media Foundation, IME, Wayland clipboard | ❌ roadmap |
+| **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through Wine's wined3d on Titania's OpenGL | ✅ (32-bit Vulkan/DXVK: in progress) |
+| MSVC runtime builtins, Media Foundation, IME, Wayland clipboard | ❌ roadmap |
 
 ## Build
 
@@ -65,6 +66,9 @@ are vendored. Audio goes through PipeWire (pipewire-pulse) or PulseAudio.
 
 ```sh
 make                      # -> build/titania
+make all32                # -> build32/titania, the 32-bit runtime (needs lib32-libpulse, lib32-pixman,
+                          #    lib32 Mesa/Vulkan, lib32-wayland ...; titania starts it for 32-bit programs)
+make check32              # the test suite as 32-bit programs (i686-w64-mingw32)
 ```
 
 Tests need `mingw-w64`. Optional: `clang` for the `__try` test, `weston` for the headless

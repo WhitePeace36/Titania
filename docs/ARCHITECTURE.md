@@ -276,6 +276,29 @@ the factory. The effects framework and the shader compiler entry points return `
 - A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
   the toplevel; the runner checks the pixels with a Weston screenshot.
 
+### 32-bit programs (`make all32`, `src/seh32.cpp`)
+
+32-bit PE programs run in a 32-bit build of the runtime (multilib, as Wine did for 20 years): the
+program calls the runtime directly, without per-call thunks or structure translation. The 64-bit
+`titania` re-executes a PE32 program in it (`TITANIA32`, `./titania32` or `build32/titania`) and
+the reverse, so `CreateProcess` works across architectures; .NET IL-only images stay 64-bit.
+
+- `WINAPI` is `stdcall` on i386, `CDECL` marks the C runtime and varargs exports
+  (`gen/cdecl_exports.py`); 64-bit members are 8-aligned typedefs (MSVC layout); `TT_PAD64` marks
+  padding that only exists on x64; TEB/PEB offsets per architecture.
+- The TEB is a per-thread GDT TLS entry (`set_thread_area`) in `%fs`; glibc keeps `%gs`.
+- Frame-based SEH: signals become exceptions dispatched on the faulting stack through the
+  `fs:[0]` chain; `RtlUnwind`, `RaiseException`, contexts and `setjmp` in `seh_asm.S`. The kernel
+  restores `esp` from `REG_ESP` of the sigcontext.
+- Built with `-mincoming-stack-boundary=2`: Windows only guarantees 4-byte stack alignment on x86.
+- Unimplemented imports return like `cdecl` functions (the argument count of an unknown stdcall
+  import is unknown; Wine's .spec files could provide it).
+- Direct3D 8/9: Wine's wined3d DLLs (from a Wine/Proton install, via `TITANIA_DLL_PATH`) on
+  Titania's OpenGL; they need the adapter-level D3DKMT calls (`misc.cpp`).
+- Not done: 32-bit Vulkan (structures with 64-bit members differ between Windows and Linux on
+  i386 and need generated converters), so DXVK x86 does not run yet; msvcrt's x86 SEH helpers
+  (`_except_handler3`, `__CxxFrameHandler`) for programs linked against the system msvcrt.dll.
+
 ## 9. CRT
 
 `src/msvcrt.cpp` implements the msvcrt/UCRT subset mingw-w64 and MSVC programs import. That
