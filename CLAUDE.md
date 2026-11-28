@@ -38,8 +38,17 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
 ## Verification
 - Always verify with `make check` (it rebuilds). Never trust an old binary after a failed build.
 - Parse compiler output with `LC_ALL=C`.
+- **Every API function gets unit tests, for both outcomes**: at least one call whose expected
+  result is an error (invalid handle/parameter, too-small buffer, missing object, ...; check the
+  return value *and* `GetLastError()`/NTSTATUS/HRESULT against the documented or Windows-observed
+  value) and the matching call that succeeds (check the return value and every output). This
+  applies to new functions and to existing ones you change. Put the tests in the subsystem's
+  test program (`tests/<subsystem>.c`), grouped per function.
 - Every new subsystem gets a mingw test in `tests/`, added to `TESTS` in the Makefile and to
-  `tests/run_tests.sh`. Write tests against the real SDK headers (they catch vtable/GUID
+  `tests/run_tests.sh`.
+- Wine parity: `gen/wine_gap.py WINE/dlls --summary` lists the Wine exports the builtins do not
+  resolve (it asks `build/titania --resolve`); `gen/import_census.py DIRS` counts which imports
+  real PE files use, to rank what to implement next. Write tests against the real SDK headers (they catch vtable/GUID
   mistakes); check HRESULT values against the SDK headers.
 - Full run on a machine with a GPU:
   `TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`

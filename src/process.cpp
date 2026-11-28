@@ -1053,6 +1053,18 @@ int main(int argc, char **argv)
         if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;
         else if (!strcmp(argv[ai], "--imports")) tt_list_imports = true;
         else if (!strcmp(argv[ai], "--version")) { printf("titania 0.1.0 (%s, Wayland-only)\n", TT_64 ? "x86-64" : "i386"); return 0; }
+        else if (!strcmp(argv[ai], "--resolve")) {
+            /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */
+            char line[512];
+            while (fgets(line, sizeof line, stdin)) {
+                line[strcspn(line, "\r\n")] = 0;
+                char *bang = strchr(line, '!');
+                if (!bang) continue;
+                *bang = 0;
+                if (!tt_builtin_lookup(line, bang + 1)) printf("%s!%s\n", line, bang + 1);
+            }
+            return 0;
+        }
         else if (!strcmp(argv[ai], "--")) { ai++; break; }
         else break;
         ai++;
@@ -1061,6 +1073,7 @@ int main(int argc, char **argv)
     if (ai >= argc) {
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"
+                        "       titania --resolve < names       (print the dll!name lines no builtin resolves)\n"
                         "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_DEBUG, TITANIA_STRICT\n");
         return 2;
     }
