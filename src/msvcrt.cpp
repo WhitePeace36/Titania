@@ -283,28 +283,7 @@ static CDECL int tt___stdio_common_vswprintf(uint64_t opt, WCHAR *buf, size_t c,
 { (void)loc; size_t n; WCHAR *w = format_w(fmt, args, &n); int r = copy_bounded_w(buf, c, w, n, (opt & 2) != 0); free(w); return r; }
 static CDECL int tt___stdio_common_vswprintf_s(uint64_t opt, WCHAR *buf, size_t c, const WCHAR *fmt, void *loc, uint64_t *args) { (void)opt; (void)loc; return tt_vswprintf_s(buf, c, fmt, args); }
 
-/* scanf family: all variadic args are pointers, so forwarding up to 32 of them is exact. */
-static int do_vsscanf(const char *s, const char *fmt, uint64_t *a)
-{
-    /* translate MS length modifiers (I64 -> ll, l is 32-bit) */
-    char f2[1024]; size_t o = 0;
-    for (const char *p = fmt; *p && o < sizeof f2 - 4; p++) {
-        f2[o++] = *p;
-        if (*p == '%') {
-            while (p[1] && strchr("*0123456789", p[1])) f2[o++] = *++p;
-            if (p[1] == 'I' && p[2] == '6' && p[3] == '4') { p += 3; f2[o++] = 'l'; f2[o++] = 'l'; }
-            else if (p[1] == 'l' && p[2] != 'l' && strchr("diuxXon", p[2])) { p++; }
-            else if (p[1] == 'l' && strchr("fFeEgG", p[2])) { f2[o++] = *++p; }
-        }
-    }
-    f2[o] = 0;
-    return sscanf(s, f2, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
-                  a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23], a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]);
-}
-static CDECL int tt_sscanf(const char *s, const char *fmt, ...) { VA_BEGIN(fmt); uint64_t a[32]; for (int i = 0; i < 32; i++) a[i] = args[i]; int r = do_vsscanf(s, fmt, a); VA_END(); return r; }
-static CDECL int tt_vsscanf(const char *s, const char *fmt, uint64_t *args) { uint64_t a[32]; for (int i = 0; i < 32; i++) a[i] = args[i]; return do_vsscanf(s, fmt, a); }
-static CDECL int tt___stdio_common_vsscanf(uint64_t opt, const char *s, size_t n, const char *fmt, void *loc, uint64_t *args)
-{ (void)opt; (void)loc; char *c = n == (size_t)-1 ? (char *)s : strndup(s, n); int r = tt_vsscanf(c, fmt, args); if (c != s) free(c); return r; }
+/* the scanf family lives in msvcrt_scanf.cpp */
 
 /* ------------------------------------------------------------------ stdio */
 
@@ -610,8 +589,10 @@ static CDECL intptr_t tt__cwait(int *status, intptr_t h, int action)
 }
 static CDECL int tt__commit(int fd) { return fsync(fd) && errno != EINVAL ? -1 : 0; }
 
-/* MS struct _stat64 */
-typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int64_t st_size, st_atime_, st_mtime_, st_ctime_; } ms_stat64;
+/* MS struct _stat64. MSVC aligns 64-bit members to 8 bytes on i386 too (GCC would use 4). */
+typedef int64_t ms_i64 __attribute__((aligned(8)));
+typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size, st_atime_, st_mtime_, st_ctime_; } ms_stat64;
+static_assert(sizeof(ms_stat64) == 56, "struct _stat64");
 static void conv_stat(const struct stat *s, ms_stat64 *m)
 {
     memset(m, 0, sizeof *m);
@@ -623,7 +604,8 @@ static void conv_stat(const struct stat *s, ms_stat64 *m)
 static CDECL int tt__stat64(const char *p, ms_stat64 *m) { char *u = tt_win_to_unix(p); struct stat s; int r = stat(u, &s); free(u); if (!r) conv_stat(&s, m); return r; }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { char *a = tt_w2u(p, -1); int r = tt__stat64(a, m); free(a); return r; }
 /* _fstati64: 32-bit times, 64-bit size */
-typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int64_t st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;
+typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;
+static_assert(sizeof(ms_stati64) == 48, "struct _stat32i64");
 static CDECL int tt__fstat64(int fd, ms_stat64 *m) { struct stat s; int r = fstat(fd, &s); if (!r) conv_stat(&s, m); return r; }
 static CDECL int tt__fstati64(int fd, ms_stati64 *m)
 {
@@ -1491,8 +1473,7 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(vfwprintf), TT_X(fwprintf), TT_X(wprintf), TT_X(_vsnwprintf), TT_X(_snwprintf), TT_X(vswprintf_s), TT_X(swprintf_s),
     { "_vswprintf", (void *)tt__vswprintf }, TT_X(swprintf), { "_swprintf", (void *)tt_swprintf }, TT_X(_vscwprintf),
     TT_X(__stdio_common_vfprintf), TT_X(__stdio_common_vsprintf), TT_X(__stdio_common_vsprintf_s), TT_X(__stdio_common_vsnprintf_s),
-    TT_X(__stdio_common_vfwprintf), TT_X(__stdio_common_vswprintf), TT_X(__stdio_common_vswprintf_s), TT_X(__stdio_common_vsscanf),
-    TT_X(sscanf), TT_X(vsscanf),
+    TT_X(__stdio_common_vfwprintf), TT_X(__stdio_common_vswprintf), TT_X(__stdio_common_vswprintf_s),
     TT_X(fputc), TT_X(putc), TT_X(putchar), TT_X(fputs), TT_X(puts), TT_X(fwrite), TT_X(fread), TT_X(fgetc), TT_X(getc), TT_X(getchar),
     TT_X(ungetc), TT_X(fgets), TT_X(fflush), TT_X(feof), TT_X(ferror), TT_X(clearerr), TT_X(fseek), TT_X(_fseeki64), TT_X(ftell),
     TT_X(_ftelli64), TT_X(rewind), TT_X(fgetpos), TT_X(fsetpos), TT_X(setvbuf), TT_X(setbuf), TT_X(_fileno), TT_X(_lock_file), TT_X(_unlock_file),
@@ -1583,7 +1564,8 @@ static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n)
 }
 static CDECL int tt__wchdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = tt__chdir(a); free(a); return r; }
 /* msvcrt x64 _fstat: struct _stat64i32 (32-bit size, 64-bit times), 48 bytes */
-typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int32_t st_size; int64_t st_atime_, st_mtime_, st_ctime_; } ms_stat64i32;
+typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int32_t st_size; ms_i64 st_atime_, st_mtime_, st_ctime_; } ms_stat64i32;
+static_assert(sizeof(ms_stat64i32) == 48, "struct _stat64i32");
 static_assert(sizeof(ms_stat64i32) == 48);
 static CDECL int tt__fstat64i32(int fd, ms_stat64i32 *m)
 {

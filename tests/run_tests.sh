@@ -42,6 +42,7 @@ run "proton (Proton-only ntdll/kernel32/opengl32 exports: unix env, paths, ftrac
 run "unixcall (Wine/Proton unix libraries: winecrt0 handshake, host functions, foreign threads, callbacks)" "UNIXCALL OK" env TITANIA_STRICT=1 ../titania unixcall.exe
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
+run "crtext (scanf with MSVC rules; _sopen/_stat/_locking/_utime; paths, temp names, time, wide numbers, UTF-8 conversions, _XcptFilter)" "CRTEXT OK" env TITANIA_STRICT=1 ../titania crtext.exe
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe

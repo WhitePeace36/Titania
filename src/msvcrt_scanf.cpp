@@ -1,0 +1,280 @@
+/*
+ * The scanf family (msvcrt, UCRT) with MSVC's rules, for char and WCHAR input from strings and streams:
+ *   - size prefixes hh h l ll L I I32 I64 j z t w; "l" is 32-bit (LLP64); long double is double;
+ *   - %s %c %[ store narrow or wide text by prefix and function width: in narrow functions %S/%C and
+ *     %ls are wide; in wide functions %s is wide unless the UCRT caller asked for ISO behaviour
+ *     (no _CRT_INTERNAL_SCANF_LEGACY_WIDE_SPECIFIERS), then %s is narrow and %ls wide;
+ *   - the secure variants (_s, _CRT_INTERNAL_SCANF_SECURECRT) take a buffer size in characters after
+ *     each %s %c %[ pointer; a too-small buffer gets an empty string and ends the scan;
+ *   - %n stores the characters read so far; %p reads a pointer in hex; %i detects 0x and 0;
+ *   - the result counts assignments; EOF if the input ends before the first conversion.
+ * Arguments are read in pointer-sized slots, which matches the variadic ABI of both architectures.
+ */
+#include "titania.h"
+#include <math.h>
+#include <string>
+#include <type_traits>
+
+namespace {
+
+constexpr int EOF_ = -1;
+constexpr uint64_t SCANF_SECURECRT = 1, SCANF_LEGACY_WIDE = 2;
+
+template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
+
+struct args_cursor {
+    const uint8_t *p;
+    void *ptr() { void *v; memcpy(&v, p, sizeof v); p += sizeof(void *); return v; }
+    unsigned size() { ULONG_PTR v; memcpy(&v, p, sizeof v); p += sizeof(void *); return (unsigned)v; }
+};
+
+/* input sources: a counted string, or a CRT stream (fgetc/ungetc) */
+template <class C> struct str_src {
+    const C *s; size_t n, pos = 0;
+    int get() { if (pos >= n || !s[pos]) { pos++; return EOF_; } return (int)(unsigned)(typename std::make_unsigned<C>::type)s[pos++]; }
+    void unget(int c) { pos--; (void)c; }
+};
+struct file_src {
+    void *f; size_t pos = 0;
+    int get() { static int (CDECL *g)(void *); if (!g) g = crt<int (CDECL *)(void *)>("fgetc"); int c = g(f); pos++; return c; }
+    void unget(int c) { static int (CDECL *u)(int, void *); if (!u) u = crt<int (CDECL *)(int, void *)>("ungetc"); pos--; if (c != EOF_) u(c, f); }
+};
+struct wfile_src {
+    void *f; size_t pos = 0;
+    int get() { static unsigned short (CDECL *g)(void *); if (!g) g = crt<unsigned short (CDECL *)(void *)>("fgetwc"); unsigned short c = g(f); pos++; return c == 0xFFFF ? EOF_ : c; }
+    void unget(int c) { static unsigned short (CDECL *u)(unsigned short, void *); if (!u) u = crt<unsigned short (CDECL *)(unsigned short, void *)>("ungetwc"); pos--; if (c != EOF_) u((unsigned short)c, f); }
+};
+
+bool is_space(int c) { return c == ' ' || (c >= 9 && c <= 13); }
+int digit_val(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : 99; }
+
+/* text converted between widths for %s/%c/%[ stores (the ANSI code page is UTF-8 here) */
+std::u16string to_wide(const std::string &s) { std::u16string w(s.size() + 1, u'\0'); int n = tt_utf8_to_utf16(s.data(), (int)s.size(), (WCHAR *)w.data(), (int)w.size()); w.resize(n > 0 ? (size_t)n : 0); return w; }
+std::string to_narrow(const std::u16string &w) { std::string s(w.size() * 3 + 1, '\0'); int n = tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), s.data(), (int)s.size()); s.resize(n > 0 ? (size_t)n : 0); return s; }
+
+struct set_t { bool neg = false; std::u16string ranges; };   /* pairs lo,hi */
+bool in_set(const set_t &s, int c)
+{
+    bool hit = false;
+    for (size_t i = 0; i + 1 < s.ranges.size(); i += 2) if (c >= s.ranges[i] && c <= s.ranges[i + 1]) { hit = true; break; }
+    return hit != s.neg;
+}
+
+template <class C, class Src>
+int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
+{
+    int assigned = 0, conversions = 0;
+    bool secure = opt & SCANF_SECURECRT, legacy = !wide_fn || (opt & SCANF_LEGACY_WIDE);
+    auto at_eof_failure = [&]() { return conversions == 0 && assigned == 0 ? EOF_ : assigned; };
+    for (const C *f = fmt; *f; f++) {
+        if (is_space(*f)) {                                  /* whitespace matches any amount */
+            int c; while ((c = in.get()) != EOF_ && is_space(c)) {}
+            in.unget(c);
+            continue;
+        }
+        if (*f != '%') {
+            int c = in.get();
+            if (c == EOF_) return at_eof_failure();
+            if (c != (int)(unsigned)*f) { in.unget(c); return assigned; }
+            continue;
+        }
+        f++;
+        if (*f == '%') {
+            int c; while ((c = in.get()) != EOF_ && is_space(c)) {}
+            if (c == EOF_) return at_eof_failure();
+            if (c != '%') { in.unget(c); return assigned; }
+            continue;
+        }
+        bool suppress = false;
+        if (*f == '*') { suppress = true; f++; }
+        size_t width = 0;
+        while (*f >= '0' && *f <= '9') width = width * 10 + (size_t)(*f++ - '0');
+        /* size prefix */
+        int size = 0;                                      /* 0 int, 1 short, 2 char, 3 long(32), 4 64-bit, 5 ptr-size, 6 long double */
+        int text_w = 0;                                    /* 0: by specifier, 1: narrow, 2: wide */
+        for (;;) {
+            if (*f == 'h') { f++; if (*f == 'h') { size = 2; f++; } else { size = 1; text_w = 1; } }
+            else if (*f == 'l') { f++; if (*f == 'l') { size = 4; f++; } else { size = 3; text_w = 2; } }
+            else if (*f == 'L') { size = 6; f++; }
+            else if (*f == 'w') { text_w = 2; f++; }
+            else if (*f == 'j' || *f == 'z' || *f == 't') { size = (*f == 'j') ? 4 : 5; f++; }
+            else if (*f == 'I') {
+                if (f[1] == '6' && f[2] == '4') { size = 4; f += 3; }
+                else if (f[1] == '3' && f[2] == '2') { size = 0; f += 3; }
+                else { size = 5; f++; }
+            }
+            else break;
+        }
+        int type = *f;
+        if (!type) break;
+        if (type == 'n') {
+            if (!suppress) { int *p = (int *)ap.ptr(); *p = (int)in.pos; }
+            continue;
+        }
+        /* text conversions */
+        if (type == 's' || type == 'c' || type == '[' || type == 'S' || type == 'C') {
+            bool wide_store;
+            if (text_w) wide_store = text_w == 2;
+            else if (type == 'S' || type == 'C') wide_store = !(wide_fn && legacy);
+            else wide_store = wide_fn && legacy;
+            set_t set;
+            if (type == '[') {
+                f++;
+                if (*f == '^') { set.neg = true; f++; }
+                if (*f == ']') { set.ranges += u']'; set.ranges += u']'; f++; }
+                while (*f && *f != ']') {
+                    int lo = (int)(unsigned)*f;
+                    if (f[1] == '-' && f[2] && f[2] != ']') { int hi = (int)(unsigned)f[2]; if (hi < lo) { int t = lo; lo = hi; hi = t; } set.ranges += (char16_t)lo; set.ranges += (char16_t)hi; f += 3; }
+                    else { set.ranges += (char16_t)lo; set.ranges += (char16_t)lo; f++; }
+                }
+                if (!*f) return assigned;
+            }
+            bool is_c = type == 'c' || type == 'C';
+            if (!width) width = is_c ? 1 : (size_t)-1;
+            int c = 0;
+            if (!is_c && type != '[') { while ((c = in.get()) != EOF_ && is_space(c)) {} in.unget(c); }
+            std::u16string token;
+            while (token.size() < width) {
+                c = in.get();
+                if (c == EOF_) break;
+                bool ok = is_c ? true : type == '[' ? in_set(set, c) : !is_space(c);
+                if (!ok) { in.unget(c); break; }
+                token += (char16_t)c;
+            }
+            if (token.empty()) return c == EOF_ ? at_eof_failure() : assigned;
+            if (is_c && token.size() < width && c == EOF_ && !token.size()) return at_eof_failure();
+            conversions++;
+            if (suppress) continue;
+            void *dst = ap.ptr();
+            unsigned cap = secure ? ap.size() : 0xFFFFFFFFu;
+            /* the token's characters are input characters: narrow input bytes form UTF-8 */
+            std::u16string wtok; std::string ntok;
+            if (sizeof(C) == 1) { ntok.assign(token.begin(), token.end()); if (wide_store) wtok = to_wide(ntok); }
+            else { wtok = token; if (!wide_store) ntok = to_narrow(token); }
+            size_t len = wide_store ? wtok.size() : ntok.size(), need = len + (is_c ? 0 : 1);
+            if (need > cap) { if (cap) { if (wide_store) *(WCHAR *)dst = 0; else *(char *)dst = 0; } return assigned; }
+            if (wide_store) { memcpy(dst, wtok.data(), len * 2); if (!is_c) ((WCHAR *)dst)[len] = 0; }
+            else { memcpy(dst, ntok.data(), len); if (!is_c) ((char *)dst)[len] = 0; }
+            assigned++;
+            continue;
+        }
+        /* numbers: skip whitespace, then collect the longest valid prefix within the width */
+        int c;
+        while ((c = in.get()) != EOF_ && is_space(c)) {}
+        if (c == EOF_) return at_eof_failure();
+        if (!width) width = (size_t)-1;
+        std::string num;
+        auto take = [&](int ch) { num += (char)ch; c = num.size() < width ? in.get() : EOF_; };
+        auto done = [&]() { if (c != EOF_ || num.size() < width) in.unget(c); };
+        if (strchr("eEfFgGaA", type) && type) {
+            if (c == '+' || c == '-') take(c);
+            int hexf = 0;
+            if (c == '0' && num.size() < width) { take(c); if ((c == 'x' || c == 'X') && num.size() < width) { take(c); hexf = 1; } }
+            bool digits = num.size() && num.back() == '0';
+            auto isd = [&](int ch) { return hexf ? digit_val(ch) < 16 : (ch >= '0' && ch <= '9'); };
+            if ((c | 0x20) == 'i' || (c | 0x20) == 'n') {        /* inf, infinity, nan */
+                const char *words[] = { "infinity", "inf", "nan" };
+                std::string w;
+                while (c != EOF_ && isalpha(c) && w.size() < 8 && num.size() < width) { w += (char)(c | 0x20); take(c); }
+                bool ok = false;
+                for (const char *x : words) if (w == x) ok = true;
+                if (!ok) { done(); return assigned; }
+            } else {
+                while (c != EOF_ && isd(c)) { digits = true; take(c); }
+                if (c == '.') { take(c); while (c != EOF_ && isd(c)) { digits = true; take(c); } }
+                if (!digits) { done(); return assigned; }
+                if ((!hexf && (c == 'e' || c == 'E')) || (hexf && (c == 'p' || c == 'P'))) {
+                    take(c);
+                    if (c == '+' || c == '-') take(c);
+                    while (c != EOF_ && c >= '0' && c <= '9') take(c);
+                }
+            }
+            done();
+            conversions++;
+            if (suppress) continue;
+            double v = strtod(num.c_str(), nullptr);
+            void *dst = ap.ptr();
+            if (size == 3 || size == 6) *(double *)dst = v; else *(float *)dst = (float)v;
+            assigned++;
+            continue;
+        }
+        int base = type == 'd' || type == 'u' ? 10 : type == 'o' ? 8 : type == 'x' || type == 'X' || type == 'p' ? 16 : type == 'i' ? 0 : -1;
+        if (base < 0) return assigned;                      /* unknown conversion */
+        bool neg = false;
+        if (c == '+' || c == '-') { neg = c == '-'; take(c); }
+        if ((base == 0 || base == 16) && c == '0' && num.size() < width) {
+            take(c);
+            if ((c == 'x' || c == 'X') && num.size() < width) { take(c); base = 16; }
+            else if (base == 0) base = 8;
+        }
+        if (base == 0) base = 10;
+        bool digits = !num.empty() && (num.back() == '0');
+        uint64_t v = 0;
+        while (c != EOF_ && digit_val(c) < base) { v = v * (uint64_t)base + (uint64_t)digit_val(c); digits = true; take(c); }
+        done();
+        if (!digits) return assigned;
+        conversions++;
+        if (suppress) continue;
+        if (neg) v = (uint64_t)(-(int64_t)v);
+        void *dst = ap.ptr();
+        if (type == 'p') size = 5;
+        switch (size) {
+        case 1: *(short *)dst = (short)v; break;
+        case 2: *(char *)dst = (char)v; break;
+        case 4: *(uint64_t *)dst = v; break;
+        case 5: *(ULONG_PTR *)dst = (ULONG_PTR)v; break;
+        default: *(int *)dst = (int)v; break;                /* int and long are 32-bit */
+        }
+        assigned++;
+    }
+    return assigned;
+}
+
+template <class C> int scan_string(const C *s, size_t n, const C *fmt, const void *va, bool wide_fn, uint64_t opt)
+{
+    if (!s || !fmt) { errno = EINVAL; return EOF_; }
+    str_src<C> in{ s, n };
+    args_cursor ap{ (const uint8_t *)va };
+    return scan(in, fmt, ap, wide_fn, opt);
+}
+
+} // namespace
+
+/* ---- UCRT entry points ---- */
+static CDECL int tt___stdio_common_vsscanf(uint64_t opt, const char *s, size_t n, const char *fmt, void *loc, const void *va)
+{ (void)loc; return scan_string(s, n, fmt, va, false, opt); }
+static CDECL int tt___stdio_common_vswscanf(uint64_t opt, const WCHAR *s, size_t n, const WCHAR *fmt, void *loc, const void *va)
+{ (void)loc; return scan_string(s, n, fmt, va, true, opt); }
+static CDECL int tt___stdio_common_vfscanf(uint64_t opt, void *f, const char *fmt, void *loc, const void *va)
+{ (void)loc; if (!f || !fmt) { errno = EINVAL; return EOF_; } file_src in{ f }; args_cursor ap{ (const uint8_t *)va }; return scan(in, fmt, ap, false, opt); }
+static CDECL int tt___stdio_common_vfwscanf(uint64_t opt, void *f, const WCHAR *fmt, void *loc, const void *va)
+{ (void)loc; if (!f || !fmt) { errno = EINVAL; return EOF_; } wfile_src in{ f }; args_cursor ap{ (const uint8_t *)va }; return scan(in, fmt, ap, true, opt | SCANF_LEGACY_WIDE); }
+
+/* ---- msvcrt entry points (legacy wide specifiers) ---- */
+#define VARIADIC(name, C, wide, opt, srcparams, call) \
+    static CDECL int tt_##name srcparams { tt_va_list ap; tt_va_start(ap, fmt); int r = call; tt_va_end(ap); return r; }
+VARIADIC(sscanf, char, false, 0, (const char *s, const char *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, false, 0))
+VARIADIC(sscanf_s, char, false, 1, (const char *s, const char *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_SECURECRT))
+VARIADIC(swscanf, WCHAR, true, 2, (const WCHAR *s, const WCHAR *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE))
+VARIADIC(swscanf_s, WCHAR, true, 3, (const WCHAR *s, const WCHAR *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_SECURECRT))
+static CDECL int tt__sscanf_l(const char *s, const char *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, false, 0); tt_va_end(ap); return r; }
+static CDECL int tt__swscanf_l(const WCHAR *s, const WCHAR *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE); tt_va_end(ap); return r; }
+static CDECL int tt__sscanf_s_l(const char *s, const char *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_SECURECRT); tt_va_end(ap); return r; }
+static CDECL int tt__snscanf(const char *s, size_t n, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, false, 0); tt_va_end(ap); return r; }
+static CDECL int tt__snwscanf(const WCHAR *s, size_t n, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE); tt_va_end(ap); return r; }
+static CDECL int tt__snscanf_s(const char *s, size_t n, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, false, SCANF_SECURECRT); tt_va_end(ap); return r; }
+static CDECL int tt_vsscanf(const char *s, const char *fmt, const void *va) { return scan_string(s, (size_t)-1, fmt, va, false, 0); }
+static CDECL int tt_vswscanf(const WCHAR *s, const WCHAR *fmt, const void *va) { return scan_string(s, (size_t)-1, fmt, va, true, SCANF_LEGACY_WIDE); }
+static CDECL int tt_fscanf(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(0, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_fscanf_s(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_fwscanf(void *f, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(0, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_vfscanf(void *f, const char *fmt, const void *va) { return tt___stdio_common_vfscanf(0, f, fmt, nullptr, va); }
+static void *crt_stdin() { return crt<void *(CDECL *)(unsigned)>("__acrt_iob_func")(0); }
+static CDECL int tt_scanf(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(0, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_wscanf(const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(0, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+
+TT_EXPORTS("msvcrt", msvcrt_scanf,
+    TT_X(__stdio_common_vsscanf), TT_X(__stdio_common_vswscanf), TT_X(__stdio_common_vfscanf), TT_X(__stdio_common_vfwscanf),
+    TT_X(sscanf), TT_X(sscanf_s), TT_X(swscanf), TT_X(swscanf_s), TT_X(_sscanf_l), TT_X(_swscanf_l), TT_X(_sscanf_s_l), TT_X(_snscanf),
+    TT_X(_snwscanf), TT_X(_snscanf_s), TT_X(vsscanf), TT_X(vswscanf), TT_X(fscanf), TT_X(fscanf_s), TT_X(fwscanf), TT_X(vfscanf),
+    TT_X(scanf), TT_X(wscanf))
