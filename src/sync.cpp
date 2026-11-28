@@ -9,6 +9,9 @@
  * caller's memory, as on Windows.
  */
 #include "titania.h"
+#include <stddef.h>
+#include <string>
+#include <unordered_map>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -28,15 +31,41 @@ static DWORD handle_access[MAX_HANDLES];    /* granted access; 0: unrestricted (
 static int handle_hint = 1;
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Objects are type-stable: freed ones go to a free list and are reused as objects, never handed
+ * back to malloc. tt_handle_get reads handle slots without a lock, so it can race with a close;
+ * a stale pointer still points at a tt_object, whose reference count it only increments when
+ * non-zero, and it re-checks the slot afterwards. */
+static tt_object *free_objects;
+static pthread_mutex_t free_objects_lock = PTHREAD_MUTEX_INITIALIZER;
 tt_object *tt_object_new(int type)
 {
-    tt_object *o = ((tt_object*)calloc(1, sizeof *o));
+    pthread_mutex_lock(&free_objects_lock);
+    tt_object *o = free_objects;
+    if (o) free_objects = *(tt_object **)&o->name;
+    pthread_mutex_unlock(&free_objects_lock);
+    if (o) {
+        /* refs stays 0 until the rest is clear: a racing tt_handle_get never revives it early */
+        memset((char *)o + offsetof(tt_object, name), 0, sizeof *o - offsetof(tt_object, name));
+        o->type = type;
+        __atomic_store_n(&o->refs, 1, __ATOMIC_RELEASE);
+        return o;
+    }
+    o = ((tt_object*)calloc(1, sizeof *o));
     o->type = type; o->refs = 1;
     return o;
 }
+static void object_recycle(tt_object *o)
+{
+    pthread_mutex_lock(&free_objects_lock);
+    *(tt_object **)&o->name = free_objects;
+    free_objects = o;
+    pthread_mutex_unlock(&free_objects_lock);
+}
 
+static void named_unregister(tt_object *o);
 static void object_destroy(tt_object *o)
 {
+    if (o->name) named_unregister(o);
     extern void tt_file_object_destroy(tt_object *o);
     if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_FIND || o->type == TT_OBJ_MAPPING) tt_file_object_destroy(o);
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.destroy) o->u.custom.destroy(o->u.custom.data);
@@ -46,7 +75,7 @@ static void object_destroy(tt_object *o)
     if (o->sh) tt_shobj_destroy(o);
     free(o->waiters.v);
     free(o->name);
-    free(o);
+    object_recycle(o);
 }
 
 void tt_object_release(tt_object *o)
@@ -60,9 +89,9 @@ HANDLE tt_handle_alloc(tt_object *o)
     for (int n = 0; n < MAX_HANDLES; n++) {
         int i = (handle_hint + n) % MAX_HANDLES;
         if (i == 0 || handles[i]) continue;
-        handles[i] = o;
         handle_flags[i] = 0;
         handle_access[i] = 0;
+        __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
         handle_hint = i + 1;
         pthread_mutex_unlock(&handle_lock);
         return (HANDLE)(uintptr_t)(i * 4);
@@ -80,12 +109,17 @@ tt_object *tt_handle_get(HANDLE h, int type)
         return (!type || type == TT_OBJ_THREAD) ? o : NULL;
     }
     if (v & 3 || v / 4 >= MAX_HANDLES) return NULL;
-    pthread_mutex_lock(&handle_lock);
-    tt_object *o = handles[v / 4];
-    if (o && type && o->type != type) o = NULL;
-    if (o) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    pthread_mutex_unlock(&handle_lock);
-    return o;
+    /* lock-free: every wait, signal and I/O call looks a handle up, from every thread */
+    for (;;) {
+        tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
+        if (!o) return NULL;
+        int n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+        do { if (n <= 0) break; } while (!__atomic_compare_exchange_n(&o->refs, &n, n + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+        if (n <= 0) return NULL;   /* being destroyed: its handle is already closed */
+        if (__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) != o) { tt_object_release(o); continue; }   /* closed (and maybe reused) meanwhile */
+        if (type && o->type != type) { tt_object_release(o); return NULL; }
+        return o;
+    }
 }
 
 bool tt_handle_close(HANDLE h)
@@ -95,7 +129,7 @@ bool tt_handle_close(HANDLE h)
     pthread_mutex_lock(&handle_lock);
     tt_object *o = handles[v / 4];
     if (handle_flags[v / 4] & 2) o = NULL;   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
-    else handles[v / 4] = NULL;
+    else __atomic_store_n(&handles[v / 4], (tt_object *)NULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&handle_lock);
     if (!o) return false;
     tt_object_release(o);
@@ -114,10 +148,7 @@ uint8_t tt_handle_flags(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
     if (v & 3 || v / 4 >= MAX_HANDLES || !v) return 0;
-    pthread_mutex_lock(&handle_lock);
-    uint8_t f = handles[v / 4] ? handle_flags[v / 4] : 0;
-    pthread_mutex_unlock(&handle_lock);
-    return f;
+    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) : 0;
 }
 /* SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } */
 bool tt_sa_inherit(const void *sa) { return sa && *(const DWORD *)sa >= 20 && *(const BOOL *)((const BYTE *)sa + 16); }
@@ -134,7 +165,7 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
     if (v & 3 || v / 4 >= MAX_HANDLES || !v) return false;
     pthread_mutex_lock(&handle_lock);
     bool ok = !handles[v / 4];
-    if (ok) { handles[v / 4] = o; handle_flags[v / 4] = flags; if ((int)(v / 4) >= handle_hint) handle_hint = (int)(v / 4) + 1; }
+    if (ok) { handle_flags[v / 4] = flags; __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); if ((int)(v / 4) >= handle_hint) handle_hint = (int)(v / 4) + 1; }
     pthread_mutex_unlock(&handle_lock);
     return ok;
 }
@@ -167,10 +198,7 @@ DWORD tt_handle_access(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
     if (v % 4 || v / 4 >= MAX_HANDLES) return 0;
-    pthread_mutex_lock(&handle_lock);
-    DWORD a = handles[v / 4] ? handle_access[v / 4] : 0;
-    pthread_mutex_unlock(&handle_lock);
-    return a;
+    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED) : 0;   /* WriteFile checks it */
 }
 /* section rights: generic rights mapped, SECTION_ALL_ACCESS for "everything" */
 DWORD tt_section_access(DWORD a)
@@ -289,21 +317,41 @@ static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
     return TRUE;
 }
 
-/* named objects: process-local namespace */
+/* named objects: an index of this process's named objects (the shared namespace behind it is
+ * shobj.cpp). A lookup is a hash probe; it used to walk all 65536 handle slots under
+ * handle_lock (30 us, and every other thread's handle lookups waited) - Godot asks for
+ * OpenMutex("NarratorRunning") every frame. Entries are weak: an object being destroyed
+ * (refs 0) is skipped, and object_destroy removes its entry before freeing it. */
+static std::unordered_map<std::string, tt_object *> named_index;
+static pthread_mutex_t named_lock = PTHREAD_MUTEX_INITIALIZER;
+void tt_named_register(tt_object *o)
+{
+    if (!o || !o->name) return;
+    pthread_mutex_lock(&named_lock);
+    named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
+    pthread_mutex_unlock(&named_lock);
+}
+static void named_unregister(tt_object *o)
+{
+    pthread_mutex_lock(&named_lock);
+    auto it = named_index.find(o->name);
+    if (it != named_index.end() && it->second == o) named_index.erase(it);
+    pthread_mutex_unlock(&named_lock);
+}
 static tt_object *named_find(const char *name, int type)
 {
     if (!name) return NULL;
-    pthread_mutex_lock(&handle_lock);
-    for (int i = 1; i < MAX_HANDLES; i++) {
-        tt_object *o = handles[i];
-        if (o && o->name && !strcmp(o->name, name) && (!type || o->type == type)) {
-            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-            pthread_mutex_unlock(&handle_lock);
-            return o;
-        }
+    tt_object *r = NULL;
+    pthread_mutex_lock(&named_lock);
+    auto it = named_index.find(name);
+    if (it != named_index.end() && (!type || it->second->type == type)) {
+        tt_object *o = it->second;
+        auto n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+        while (n > 0 && !__atomic_compare_exchange_n(&o->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        if (n > 0) r = o;
     }
-    pthread_mutex_unlock(&handle_lock);
-    return NULL;
+    pthread_mutex_unlock(&named_lock);
+    return r;
 }
 
 /* ------------------------------------------------------------------ waits */

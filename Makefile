@@ -76,7 +76,7 @@ $(BUILD) $(BUILD)/proto:
 MINGW   ?= x86_64-w64-mingw32-gcc
 MINGWXX ?= x86_64-w64-mingw32-g++
 CLANG   ?= clang
-TESTS   := hello dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear bench registry sockets sockasync iphlpapi audio xinput
+TESTS   := hello dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear bench mtbench registry sockets sockasync iphlpapi audio xinput
 TEST_LIBS := -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(BUILD)/tests/seh.exe
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests

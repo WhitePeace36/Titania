@@ -422,6 +422,7 @@ void tt_handle_set_access(HANDLE h, DWORD access);   /* granted access of a sect
 DWORD tt_handle_access(HANDLE h);
 void tt_dirwatch_destroy(tt_object *o);           /* dirwatch.cpp: ReadDirectoryChangesW state */
 bool tt_dirwatch_cancel(tt_object *o, void *ov);
+void tt_named_register(tt_object *o);           /* sync.cpp: index a named object for lookups by name */
 DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rights */
 DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
 

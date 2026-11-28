@@ -8,6 +8,8 @@
 #include <sys/syscall.h>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <algorithm>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -166,7 +168,26 @@ void *tt_builtin_lookup(const char *dll, const char *func)
     const char *name = ordinal_name(lname, func);
     return name ? builtin_lookup_name(dll, name) : NULL;
 }
+/* builtin export tables are fixed after the constructors ran: lookups (misses too) are memoised.
+ * The scan below is linear over every table of a group; GetProcAddress on a builtin cost ~25 us,
+ * and games call it per frame (Godot probes hid.dll every other frame). */
+static void *builtin_lookup_scan(const char *dll, const char *func);
+static std::unordered_map<std::string, void *> builtin_memo;
+static pthread_mutex_t builtin_memo_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *builtin_lookup_name(const char *dll, const char *func)
+{
+    std::string key = dll; key += '!'; key += func;
+    pthread_mutex_lock(&builtin_memo_lock);
+    auto it = builtin_memo.find(key);
+    if (it != builtin_memo.end()) { void *fn = it->second; pthread_mutex_unlock(&builtin_memo_lock); return fn; }
+    pthread_mutex_unlock(&builtin_memo_lock);
+    void *fn = builtin_lookup_scan(dll, func);
+    pthread_mutex_lock(&builtin_memo_lock);
+    builtin_memo.emplace(std::move(key), fn);
+    pthread_mutex_unlock(&builtin_memo_lock);
+    return fn;
+}
+static void *builtin_lookup_scan(const char *dll, const char *func)
 {
     char lname[64];
     base_name_lower(dll, lname, sizeof lname, true);
@@ -642,12 +663,48 @@ std::vector<relay_entry> relay_cache;
 uint8_t *relay_pool; size_t relay_used, relay_cap;
 }
 static unsigned ordinal_or(WORD o) { return o; }
+/* TITANIA_RELAY=count: a call counter per function instead of the ring; tt_relay_counts_dump
+ * prints the busiest ones at exit (profiling without perf) */
+struct relay_counter { const char *name; uint64_t n; };
+static std::vector<relay_counter *> relay_counters;
+static void *relay_count_wrap(void *target, const char *dll, const char *name, WORD ord)
+{
+    if (!relay_pool || relay_used + 32 > relay_cap) {
+        relay_cap = 1 << 20; relay_used = 0;
+        relay_pool = (uint8_t *)mmap(NULL, relay_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (relay_pool == MAP_FAILED) { relay_pool = NULL; return target; }
+    }
+    char label[160];
+    if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
+    relay_counter *rc = new relay_counter{ strdup(label), 0 };
+    relay_counters.push_back(rc);
+    uint8_t *t = relay_pool + relay_used; relay_used += 32;
+    uint8_t *c = t;
+    auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
+    *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)&rc->n);               /* mov r11, &counter */
+    *c++ = 0xF0; *c++ = 0x49; *c++ = 0xFF; *c++ = 0x03;                         /* lock inc qword [r11] */
+    *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
+    *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
+    relay_cache.push_back({ target, t });
+    return t;
+}
+void tt_relay_counts_dump(void)
+{
+    if (relay_on != 2) return;
+    tt::ScopedLock l(relay_lock);
+    std::vector<relay_counter *> v = relay_counters;
+    std::sort(v.begin(), v.end(), [](relay_counter *a, relay_counter *b) { return a->n > b->n; });
+    uint64_t total = 0; for (auto *r : v) total += r->n;
+    tt_log("relay counts: %llu calls\n", (unsigned long long)total);
+    for (size_t i = 0; i < v.size() && i < 40 && v[i]->n; i++) tt_log("  %12llu  %s\n", (unsigned long long)v[i]->n, v[i]->name);
+}
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
 {
-    if (relay_on < 0) relay_on = getenv("TITANIA_RELAY") ? 1 : 0;
+    if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = !r ? 0 : !strcmp(r, "count") ? 2 : 1; }
     if (!relay_on || !target) return target;
     tt::ScopedLock l(relay_lock);
     for (relay_entry &e : relay_cache) if (e.target == target) return e.tramp;
+    if (relay_on == 2) return relay_count_wrap(target, dll, name, ord);
     if (!relay) relay = (relay_ring *)calloc(1, sizeof *relay);
     if (!relay_pool || relay_used + 80 > relay_cap) {
         relay_cap = 1 << 20; relay_used = 0;

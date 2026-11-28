@@ -816,6 +816,7 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w) { (void)h; *w = FALSE; r
 
 void tt_exit_process(int code)
 {
+    { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_registry_save();
     fflush(stdout); fflush(stderr);
     extern void tt_crt_flush_all(void);

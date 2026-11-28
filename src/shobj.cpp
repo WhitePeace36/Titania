@@ -281,6 +281,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     }
     tt_object *o = wrap(fd, p, path.c_str());
     o->name = strdup(name);
+    tt_named_register(o);
     return o;
 }
 
