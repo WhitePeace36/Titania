@@ -862,11 +862,21 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
 }
 static WINAPI int tt_WSAConnect(SOCKET h, const void *a, int len, void *caller, void *callee, void *sqos, void *gqos)
 { (void)caller; (void)callee; (void)sqos; (void)gqos; return tt_connect(h, a, len); }
+/* TITANIA_DEBUG=3: what goes over stream sockets, printable */
+static void trace_data(const char *what, SOCKET h, const char *b, long n)
+{
+    if (tt_debug < 3 || n <= 0) return;
+    char out[310]; int o = 0;
+    for (long i = 0; i < n && o < 300; i++) { unsigned char c = (unsigned char)b[i]; out[o++] = c >= 32 && c < 127 ? (char)c : c == '\n' ? '|' : '.'; }
+    out[o] = 0;
+    TT_TRACE("%s(%p) %ld: %s\n", what, (void *)h, n, out);
+}
 static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
     ssize_t k = do_sendmsg(r, &v, 1, nullptr, 0, flags);
+    trace_data("send", h, b, (long)k);
     return k < 0 ? fail() : (int)k;
 }
 static int host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }   /* MSG_OOB, MSG_PEEK, MSG_WAITALL */
@@ -880,6 +890,7 @@ static WINAPI int tt_recv(SOCKET h, char *b, int len, int flags)
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
         if (tt_debug > 1) TT_TRACE("recv(%p fd %d, %d) -> %zd%s\n", (void *)h, r.fd, len, k, k < 0 ? strerror(errno) : "");
         if (k < 0) { if (got) break; return fail(); }
+        trace_data("recv", h, b + got, (long)k);
         got += (size_t)k;
         if (!(flags & 8) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
     }
@@ -1677,11 +1688,22 @@ static WINAPI ws_hostent *tt_gethostbyaddr(const char *addr, int len, int type)
 static WINAPI int tt_gethostname(char *n, int len) { return gethostname(n, (size_t)len) ? fail() : 0; }
 static WINAPI int tt_GetHostNameW(LPWSTR n, int len) { char b[256]; if (gethostname(b, sizeof b)) return fail(); tt_utf8_to_utf16(b, -1, n, len); return 0; }
 
+#if TT_64
 typedef struct { char *s_name; char **s_aliases; char *s_proto; short s_port; } ws_servent;   /* x64 layout: s_proto before s_port */
+#else
+typedef struct { char *s_name; char **s_aliases; short s_port; char *s_proto; } ws_servent;
+#endif
 static __thread ws_servent serv_buf;
 static WINAPI ws_servent *tt_getservbyname(const char *name, const char *proto)
 {
     struct servent *s = getservbyname(name, proto);
+    if (!s) { set_wsa(WSANO_DATA); return nullptr; }
+    serv_buf.s_name = s->s_name; serv_buf.s_aliases = s->s_aliases; serv_buf.s_proto = s->s_proto; serv_buf.s_port = (short)s->s_port;
+    return &serv_buf;
+}
+static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
+{
+    struct servent *s = getservbyport(port, proto);   /* port in network byte order on both sides */
     if (!s) { set_wsa(WSANO_DATA); return nullptr; }
     serv_buf.s_name = s->s_name; serv_buf.s_aliases = s->s_aliases; serv_buf.s_proto = s->s_proto; serv_buf.s_port = (short)s->s_port;
     return &serv_buf;
@@ -1874,7 +1896,7 @@ TT_EXPORTS("ws2_32", ws2_32,
     TT_X(WSASetEvent), TT_X(WSAResetEvent), TT_X(WSAWaitForMultipleEvents),
     TT_X(getaddrinfo), TT_X(freeaddrinfo), TT_X(GetAddrInfoW), TT_X(FreeAddrInfoW), TT_X(GetAddrInfoExW), TT_X(FreeAddrInfoExW),
     { "FreeAddrInfoEx", (void *)tt_FreeAddrInfoExW }, TT_X(GetAddrInfoExCancel), TT_X(GetAddrInfoExOverlappedResult),
-    TT_X(getnameinfo), TT_X(gethostbyname), TT_X(gethostbyaddr), TT_X(gethostname), TT_X(GetHostNameW), TT_X(getservbyname),
+    TT_X(getnameinfo), TT_X(gethostbyname), TT_X(gethostbyaddr), TT_X(gethostname), TT_X(GetHostNameW), TT_X(getservbyname), TT_X(getservbyport),
     TT_X(inet_addr), TT_X(inet_ntoa), TT_X(inet_pton), TT_X(inet_ntop), TT_X(InetPtonW), TT_X(InetNtopW), TT_X(htons), TT_X(htonl),
     { "ntohs", (void *)tt_htons }, { "ntohl", (void *)tt_htonl }, TT_X(WSAHtons), TT_X(WSANtohs),
     TT_X(WSAAddressToStringW), TT_X(WSAAddressToStringA), TT_X(WSAStringToAddressW), TT_X(WSAStringToAddressA),

@@ -350,6 +350,25 @@ static WINAPI BOOL tt_CryptGenRandom(ULONG_PTR h, DWORD n, BYTE *buf)
     for (DWORD o = 0; o < n;) { ssize_t r = getrandom(buf + o, n - o, 0); if (r <= 0) return fail(NTE_BAD_UID); o += (DWORD)r; }
     return TRUE;
 }
+/* CryptEnumProviders: the providers every Windows has (CryptAcquireContext accepts them all) */
+static const struct { const char *name; DWORD type; } providers[] = {
+    { "Microsoft Base Cryptographic Provider v1.0", 1 }, { "Microsoft Enhanced Cryptographic Provider v1.0", 1 },
+    { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 }, { "Microsoft Strong Cryptographic Provider", 1 },
+};
+template <class C> static BOOL enum_providers(DWORD i, DWORD *type, C *name, DWORD *len)
+{
+    if (i >= sizeof providers / sizeof providers[0]) { tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */); return FALSE; }
+    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t l = strlen(providers[i].name), need = (l + 1) * sizeof(C);
+    if (type) *type = providers[i].type;
+    if (!name) { *len = (DWORD)need; return TRUE; }
+    if (*len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+    for (size_t k = 0; k <= l; k++) name[k] = (C)providers[i].name[k];
+    *len = (DWORD)need;
+    return TRUE;
+}
+static WINAPI BOOL tt_CryptEnumProvidersW(DWORD i, DWORD *r, DWORD f, DWORD *type, WCHAR *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
+static WINAPI BOOL tt_CryptEnumProvidersA(DWORD i, DWORD *r, DWORD f, DWORD *type, char *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
 static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
 {
     (void)flags;
@@ -1642,7 +1661,7 @@ TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptDeriveKeyPBKDF2), TT_X(BCryptGetFipsAlgorithmMode))
 TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
-    TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),
+    TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),
     TT_X(CryptGetHashParam), TT_X(CryptDestroyHash), TT_X(CryptDuplicateHash), TT_X(CryptImportKey), TT_X(CryptDestroyKey),
     TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetUserKey),
     TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW))

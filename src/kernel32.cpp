@@ -536,6 +536,22 @@ static WINAPI void *tt_GlobalLock(void *p) { return p; }
 static WINAPI BOOL tt_GlobalUnlock(void *p) { (void)p; return TRUE; }
 
 typedef struct { DWORD dwLength, dwMemoryLoad; ULONGLONG ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; } MEMORYSTATUSEX;
+static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m);
+/* GlobalMemoryStatus: SIZE_T fields; 32-bit programs see values above 4 GiB clamped, as on Windows */
+typedef struct { DWORD dwLength, dwMemoryLoad; SIZE_T dwTotalPhys, dwAvailPhys, dwTotalPageFile, dwAvailPageFile, dwTotalVirtual, dwAvailVirtual; } MEMORYSTATUS_;
+static WINAPI void tt_GlobalMemoryStatus(MEMORYSTATUS_ *m)
+{
+    if (!m) return;
+    MEMORYSTATUSEX x = {}; x.dwLength = sizeof x;
+    tt_GlobalMemoryStatusEx(&x);
+    auto clamp = [](ULONGLONG v) { return (SIZE_T)(TT_64 || v <= 0xFFFFFFFFull ? v : 0xFFFFFFFFull); };
+    m->dwLength = sizeof *m; m->dwMemoryLoad = x.dwMemoryLoad;
+    m->dwTotalPhys = clamp(x.ullTotalPhys); m->dwAvailPhys = clamp(x.ullAvailPhys);
+    m->dwTotalPageFile = clamp(x.ullTotalPageFile); m->dwAvailPageFile = clamp(x.ullAvailPageFile);
+    extern uintptr_t tt_max_app_address(void);
+    m->dwTotalVirtual = TT_64 ? (SIZE_T)x.ullTotalVirtual : (SIZE_T)(tt_max_app_address() + 1 - 0x10000);
+    m->dwAvailVirtual = TT_64 ? (SIZE_T)x.ullAvailVirtual : m->dwTotalVirtual / 2;
+}
 static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m)
 {
     struct sysinfo si; sysinfo(&si);
@@ -1268,7 +1284,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(RtlAllocateHeap), TT_X(RtlFreeHeap), TT_X(RtlReAllocateHeap), TT_X(RtlSizeHeap),
     TT_X(LocalAlloc), TT_X(LocalFree), TT_X(LocalReAlloc), TT_X(LocalSize), TT_X(LocalLock), TT_X(LocalUnlock),
     TT_X(GlobalAlloc), TT_X(GlobalFree), TT_X(GlobalReAlloc), TT_X(GlobalSize), TT_X(GlobalLock), TT_X(GlobalUnlock),
-    TT_X(GlobalMemoryStatusEx),
+    TT_X(GlobalMemoryStatusEx), TT_X(GlobalMemoryStatus),
     TT_X(QueryPerformanceCounter), TT_X(QueryPerformanceFrequency), TT_X(GetTickCount), TT_X(GetTickCount64), TT_X(timeGetTime),
     TT_X(GetSystemTimeAsFileTime), TT_X(GetSystemTimePreciseAsFileTime), TT_X(QueryInterruptTime), TT_X(QueryUnbiasedInterruptTime),
     TT_X(NtQuerySystemTime), TT_X(NtQueryPerformanceCounter), TT_X(GetSystemTime), TT_X(GetLocalTime),

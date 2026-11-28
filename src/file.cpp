@@ -328,6 +328,23 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
     for (size_t i = 0; i <= r.size(); i++) out[i] = i < r.size() ? r[i] : 0;
     return TRUE;
 }
+/* GetVolumeNameForVolumeMountPoint: "\\\\?\\Volume{GUID}\\", a stable GUID per drive letter */
+static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHAR *out, DWORD n)
+{
+    if (!mount || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WCHAR d = mount[0] >= 'a' && mount[0] <= 'z' ? (WCHAR)(mount[0] - 32) : mount[0];
+    if (d < 'A' || d > 'Z' || mount[1] != ':') { tt_set_last_error(4390 /* ERROR_NOT_A_REPARSE_POINT */); return FALSE; }
+    char b[64];
+    snprintf(b, sizeof b, "\\\\?\\Volume{7174616e-6961-%04x-8000-%012x}\\", 0x4000 | (d - 'A'), (unsigned)(d - 'A' + 1));
+    size_t l = strlen(b);
+    if (n < l + 1) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
+    for (size_t i = 0; i <= l; i++) out[i] = (WCHAR)b[i];
+    return TRUE;
+}
+/* hard-link enumeration: not offered (programs fall back to the path they have) */
+static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *len, WCHAR *name)
+{ (void)f; (void)flags; (void)len; (void)name; tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return (HANDLE)(LONG_PTR)-1; }
+static WINAPI BOOL tt_FindNextFileNameW(HANDLE h, DWORD *len, WCHAR *name) { (void)h; (void)len; (void)name; tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
 static WINAPI BOOL tt_GetVolumePathNameW(const WCHAR *p, WCHAR *out, DWORD n) { return volume_path(p, out, n); }
 static WINAPI BOOL tt_GetVolumePathNameA(const char *p, char *out, DWORD n) { return volume_path(p, out, n); }
 static WINAPI DWORD tt_GetFileSize(HANDLE h, DWORD *hi)
@@ -903,6 +920,7 @@ static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c
 
 TT_EXPORTS("kernel32", file,
     TT_X(GetCompressedFileSizeW), TT_X(GetCompressedFileSizeA), TT_X(GetVolumePathNameW), TT_X(GetVolumePathNameA),
+    TT_X(GetVolumeNameForVolumeMountPointW), TT_X(FindFirstFileNameW), TT_X(FindNextFileNameW),
     TT_X(GetStdHandle), TT_X(SetStdHandle), TT_X(CreateFileA), TT_X(CreateFileW), TT_X(CreateFile2),
     TT_X(ReadFile), TT_X(WriteFile), TT_X(ReadFileEx), TT_X(WriteFileEx),
     TT_X(SetFilePointer), TT_X(SetFilePointerEx), TT_X(GetFileSize), TT_X(GetFileSizeEx), TT_X(GetFileType), TT_X(FlushFileBuffers),
