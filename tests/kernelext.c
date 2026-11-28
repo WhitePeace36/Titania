@@ -9,6 +9,7 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <objbase.h>
+#include <mmsystem.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 
@@ -218,6 +219,35 @@ int main(int argc, char **argv)
         CHECK(PdhGetFormattedCounterValue(cpu, PDH_FMT_DOUBLE, NULL, &v) == ERROR_SUCCESS && v.doubleValue >= 0 && v.doubleValue <= 100);
         CHECK(PdhRemoveCounter(cpu) == ERROR_SUCCESS && PdhCloseQuery(q) == ERROR_SUCCESS);
         CHECK(RegisterApplicationRestart(L"--restarted", 0) == S_OK);
+    }
+
+    /* KUSER_SHARED_DATA: code reads 0x7FFE0000 directly */
+    {
+        const volatile BYTE *k = (const volatile BYTE *)0x7FFE0000;
+        #define KU32(o) (*(const volatile ULONG *)(k + (o)))
+        CHECK(KU32(0x26C) == 10 && KU32(0x270) == 0 && KU32(0x260) >= 19041);   /* NtMajor/MinorVersion, NtBuildNumber */
+        CHECK(!memcmp((const void *)(k + 0x30), L"C:\\Windows", 22));          /* NtSystemRoot */
+        CHECK(k[0x274 + PF_XMMI64_INSTRUCTIONS_AVAILABLE] == (BYTE)IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE));
+        CHECK(k[0x274 + PF_AVX_INSTRUCTIONS_AVAILABLE] == (BYTE)IsProcessorFeaturePresent(PF_AVX_INSTRUCTIONS_AVAILABLE));
+        CHECK(IsProcessorFeaturePresent(PF_XSAVE_ENABLED) || !IsProcessorFeaturePresent(PF_AVX_INSTRUCTIONS_AVAILABLE));
+        ULONGLONG tq = *(const volatile ULONGLONG *)(k + 0x320) * KU32(0x4) >> 24, tc = GetTickCount64();
+        CHECK(tq <= tc + 1 && tc - tq < 40);                                     /* TickCountQuad, in ms */
+        ULONG hi1, lo, hi2;
+        do { hi1 = KU32(0x18); lo = KU32(0x14); hi2 = KU32(0x1C); } while (hi1 != hi2);   /* SystemTime */
+        FILETIME ft; GetSystemTimeAsFileTime(&ft);
+        ULONGLONG st = ((ULONGLONG)hi1 << 32) | lo, now = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        CHECK(st <= now && now - st < 400000);                                   /* within 40 ms */
+        CHECK(*(const volatile LONGLONG *)(k + 0x300) == 10000000);              /* QpcFrequency */
+        /* timeBeginPeriod(1): the interrupt time advances in ~1 ms steps */
+        CHECK(timeBeginPeriod(1) == TIMERR_NOERROR);
+        Sleep(30);
+        ULONGLONG it0 = *(const volatile ULONGLONG *)(k + 0x8), it1 = it0;
+        DWORD t0 = GetTickCount();
+        while (it1 == it0 && GetTickCount() - t0 < 100) it1 = *(const volatile ULONGLONG *)(k + 0x8);
+        Sleep(3);
+        ULONGLONG it2 = *(const volatile ULONGLONG *)(k + 0x8);
+        CHECK(it2 > it1 && it2 - it1 < 80000);                                    /* refreshed within 8 ms */
+        CHECK(timeEndPeriod(1) == TIMERR_NOERROR && timeEndPeriod(1) == TIMERR_NOCANDO);
     }
 
     if (!fails) printf("KERNELEXT OK\n");

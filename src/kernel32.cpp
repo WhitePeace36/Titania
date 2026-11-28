@@ -591,10 +591,16 @@ static WINAPI void tt_GetSystemInfo(SYSTEM_INFO *si)
 }
 static WINAPI void tt_GetNativeSystemInfo(SYSTEM_INFO *si) { tt_GetSystemInfo(si); }
 
-static WINAPI BOOL tt_IsProcessorFeaturePresent(DWORD f)
+/* features that need OS support count only when the OS saves their registers (XCR0), as on
+ * Windows: a CPU with AVX under a hypervisor that hides XSAVE reports no AVX */
+BOOL tt_processor_feature(DWORD f)
 {
     unsigned a, b, c, d; __cpuid(1, a, b, c, d);
     unsigned b7 = 0, c7 = 0, d7 = 0, a7 = 0; __cpuid_count(7, 0, a7, b7, c7, d7);
+    bool osxsave = (c >> 27) & 1;
+    uint64_t xcr0 = 0;
+    if (osxsave) { unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); xcr0 = ((uint64_t)hi << 32) | lo; }
+    bool ymm = (xcr0 & 6) == 6, zmm = ymm && (xcr0 & 0xE0) == 0xE0;
     switch (f) {
     case 2: return 1;                 /* PF_COMPARE_EXCHANGE_DOUBLE */
     case 3: return (d >> 23) & 1;     /* MMX */
@@ -606,17 +612,18 @@ static WINAPI BOOL tt_IsProcessorFeaturePresent(DWORD f)
     case 12: return 1;                /* NX */
     case 13: return c & 1;            /* SSE3 */
     case 14: return (c >> 13) & 1;    /* CMPXCHG16B */
-    case 17: return 1;                /* XSAVE enabled */
+    case 17: return osxsave;          /* XSAVE enabled */
     case 23: return 1;                /* FASTFAIL */
     case 36: return (c >> 9) & 1;     /* SSSE3 */
     case 37: return (c >> 19) & 1;    /* SSE4_1 */
     case 38: return (c >> 20) & 1;    /* SSE4_2 */
-    case 39: return (c >> 28) & 1;    /* AVX */
-    case 40: return (b7 >> 5) & 1;    /* AVX2 */
-    case 41: return (b7 >> 16) & 1;   /* AVX512F */
+    case 39: return ymm && ((c >> 28) & 1);      /* AVX */
+    case 40: return ymm && ((b7 >> 5) & 1);      /* AVX2 */
+    case 41: return zmm && ((b7 >> 16) & 1);     /* AVX512F */
     default: return 0;
     }
 }
+static WINAPI BOOL tt_IsProcessorFeaturePresent(DWORD f) { return tt_processor_feature(f); }
 
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;

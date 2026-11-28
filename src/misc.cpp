@@ -428,8 +428,35 @@ TT_EXPORTS("ole32", ole32,
 
 /* ------------------------------------------------------------------ winmm, dwmapi, imm32, version, setupapi, dbghelp, hid */
 
-static WINAPI UINT tt_timeBeginPeriod(UINT p) { (void)p; return 0; }
-static WINAPI UINT tt_timeEndPeriod(UINT p) { (void)p; return 0; }
+/* the finest period any caller asked for drives the KUSER_SHARED_DATA clocks (kuser.cpp), as
+ * timeBeginPeriod drives the clock interrupt on Windows */
+static int period_refs[16];   /* periods 1..15 ms; coarser ones change nothing */
+static pthread_mutex_t period_lock = PTHREAD_MUTEX_INITIALIZER;
+static void period_apply_locked(void)
+{
+    extern void tt_kuser_set_period(UINT ms);
+    UINT best = 0;
+    for (UINT i = 1; i < 16 && !best; i++) if (period_refs[i]) best = i;
+    tt_kuser_set_period(best);
+}
+static WINAPI UINT tt_timeBeginPeriod(UINT p)
+{
+    if (!p) return 97;   /* TIMERR_NOCANDO */
+    if (p < 16) { pthread_mutex_lock(&period_lock); period_refs[p]++; period_apply_locked(); pthread_mutex_unlock(&period_lock); }
+    return 0;
+}
+static WINAPI UINT tt_timeEndPeriod(UINT p)
+{
+    if (!p) return 97;
+    if (p < 16) {
+        pthread_mutex_lock(&period_lock);
+        bool ok = period_refs[p] > 0;
+        if (ok) { period_refs[p]--; period_apply_locked(); }
+        pthread_mutex_unlock(&period_lock);
+        if (!ok) return 97;
+    }
+    return 0;
+}
 static WINAPI UINT tt_timeGetDevCaps(UINT *c, UINT n) { if (n >= 8) { c[0] = 1; c[1] = 1000000; } return 0; }
 static WINAPI DWORD tt_winmm_timeGetTime(void) { return (DWORD)(tt_monotonic_100ns() / 10000); }
 static WINAPI UINT tt_waveOutGetNumDevs(void) { return 0; }
