@@ -229,6 +229,20 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, DWORD *h) 
 static WINAPI BOOL tt_GetFileVersionInfoExW(DWORD fl, LPCWSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoW(f, h, n, d); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeExA(DWORD fl, LPCSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeA(f, h); }
 static WINAPI BOOL tt_GetFileVersionInfoExA(DWORD fl, LPCSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoA(f, h, n, d); }
+/* undocumented (version.dll, kernelbase): GetFileVersionInfo on an open file handle */
+static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD flags, HANDLE file, DWORD n, void *data)
+{
+    (void)flags;
+    if (!data || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    typedef DWORD (WINAPI *gfp_t)(HANDLE, WCHAR *, DWORD, DWORD);
+    auto gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFinalPathNameByHandleW");
+    WCHAR path[1024];
+    DWORD len = gfp ? gfp(file, path, 1024, 0) : 0;
+    if (!len || len >= 1024) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const WCHAR *p = path;
+    if (len > 4 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') p += 4;   /* \\?\C:\... */
+    return tt_GetFileVersionInfoW(p, 0, n, data);
+}
 static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
 {
     if (!block || !sub || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -257,5 +271,5 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
 
 TT_EXPORTS("version", version,
     TT_X(GetFileVersionInfoSizeW), TT_X(GetFileVersionInfoSizeA), TT_X(GetFileVersionInfoW), TT_X(GetFileVersionInfoA),
-    TT_X(GetFileVersionInfoSizeExW), TT_X(GetFileVersionInfoExW), TT_X(GetFileVersionInfoSizeExA), TT_X(GetFileVersionInfoExA),
+    TT_X(GetFileVersionInfoSizeExW), TT_X(GetFileVersionInfoExW), TT_X(GetFileVersionInfoSizeExA), TT_X(GetFileVersionInfoExA), TT_X(GetFileVersionInfoByHandle),
     TT_X(VerQueryValueW), TT_X(VerQueryValueA))

@@ -1196,6 +1196,13 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
     *n = avail > 0 ? (DWORD)avail : 0;
     return TRUE;
 }
+/* terminals select text themselves: the console never has a selection (CONSOLE_SELECTION_INFO) */
+static WINAPI BOOL tt_GetConsoleSelectionInfo(void *info)
+{
+    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(info, 0, 16);                  /* dwFlags = CONSOLE_NO_SELECTION, anchor and rectangle 0 */
+    return TRUE;
+}
 static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a) { (void)a; if (console_kind(h) != 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
 /* CONSOLE_SCREEN_BUFFER_INFO with the terminal's real size */
 static WINAPI BOOL tt_GetConsoleScreenBufferInfo(HANDLE h, void *i)
@@ -1253,8 +1260,13 @@ static WINAPI BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { (void)h; *c =
 static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { (void)h; *c = __builtin_ia32_rdtsc(); return TRUE; }
 static WINAPI UINT tt_GetSystemFirmwareTable(DWORD p, DWORD id, void *b, DWORD s) { (void)p; (void)id; (void)b; (void)s; return 0; }
 static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb) { struct sysinfo si; sysinfo(&si); *kb = (ULONGLONG)si.totalram * si.mem_unit / 1024; return TRUE; }
-static WINAPI LONG tt_GetCurrentPackageId(uint32_t *len, BYTE *b) { (void)len; (void)b; return 15700; /* APPMODEL_ERROR_NO_PACKAGE */ }
-static WINAPI LONG tt_GetCurrentPackageFullName(uint32_t *len, WCHAR *b) { (void)len; (void)b; return 15700; }
+/* not booted from a VHD; Wine's version reports failure instead */
+static WINAPI BOOL tt_IsNativeVhdBoot(BOOL *native)
+{
+    if (!native) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *native = FALSE;
+    return TRUE;
+}
 static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f) { (void)f; return TRUE; }
 static WINAPI BOOL tt_SetProcessWorkingSetSize(HANDLE h, SIZE_T a, SIZE_T b) { (void)h; (void)a; (void)b; return TRUE; }
 static WINAPI BOOL tt_SetProcessPriorityBoost(HANDLE h, BOOL b) { (void)h; (void)b; return TRUE; }
@@ -1309,12 +1321,12 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(OutputDebugStringA), TT_X(OutputDebugStringW), TT_X(IsDebuggerPresent), TT_X(CheckRemoteDebuggerPresent), TT_X(DebugBreak),
     TT_X(SetConsoleCtrlHandler), TT_X(GetConsoleMode), TT_X(SetConsoleMode), TT_X(SetConsoleTitleW), TT_X(SetConsoleTitleA),
     TT_X(GetConsoleWindow), TT_X(AllocConsole), TT_X(FreeConsole), TT_X(AttachConsole), TT_X(FlushConsoleInputBuffer),
-    TT_X(GetNumberOfConsoleInputEvents), TT_X(SetConsoleTextAttribute), TT_X(GetConsoleScreenBufferInfo),
+    TT_X(GetNumberOfConsoleInputEvents), TT_X(SetConsoleTextAttribute), TT_X(GetConsoleScreenBufferInfo), TT_X(GetConsoleSelectionInfo),
     TT_X(FormatMessageA), TT_X(FormatMessageW),
     TT_X(EncodePointer), TT_X(DecodePointer), TT_X(EncodeSystemPointer), TT_X(DecodeSystemPointer), TT_X(RtlEncodePointer), TT_X(RtlDecodePointer),
     TT_X(RtlCaptureStackBackTrace), TT_X(RtlZeroMemory), TT_X(RtlFillMemory), TT_X(RtlMoveMemory), TT_X(RtlCopyMemory), TT_X(RtlCompareMemory),
     TT_X(RtlInitUnicodeString), TT_X(QueryThreadCycleTime), TT_X(QueryProcessCycleTime), TT_X(GetSystemFirmwareTable),
-    TT_X(GetPhysicallyInstalledSystemMemory), TT_X(GetCurrentPackageId), TT_X(GetCurrentPackageFullName), TT_X(SetProcessDEPPolicy),
+    TT_X(GetPhysicallyInstalledSystemMemory), TT_X(IsNativeVhdBoot), TT_X(SetProcessDEPPolicy),
     TT_X(SetProcessWorkingSetSize), TT_X(SetProcessPriorityBoost),
     TT_X(RegisterEventSourceW), TT_X(DeregisterEventSource), TT_X(ReportEventW), TT_X(EventRegister), TT_X(EventUnregister),
     TT_X(EventWriteTransfer), TT_X(EventSetInformation), TT_X(EventEnabled), TT_X(EventProviderEnabled),

@@ -824,6 +824,8 @@ static WINAPI BOOL tt_UpdateLayeredWindowIndirect(HWND h, const void *info)
 static WINAPI BOOL tt_GetPointerDevices(UINT32 *count, void *devs) { (void)devs; if (!count) return FALSE; *count = 0; return TRUE; }
 static WINAPI BOOL tt_GetPointerDevice(HANDLE dev, void *info) { (void)dev; (void)info; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 static WINAPI BOOL tt_GetPointerType(UINT32 id, int *type) { if (!type) return FALSE; *type = 4; /* PT_MOUSE */ (void)id; return TRUE; }
+/* no pointer frames are queued (pointer IDs never exist), so there is nothing to skip */
+static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 id) { (void)id; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 static WINAPI BOOL tt_GetPointerPenInfo(UINT32 id, void *info) { (void)id; (void)info; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 static WINAPI BOOL tt_RegisterPointerDeviceNotifications(HWND h, BOOL all) { (void)all; return tt_window_get(h) != nullptr; }
 static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE h) { (void)h; return TRUE; }
@@ -871,7 +873,7 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(GetClipboardOwner), TT_X(GetOpenClipboardWindow), TT_X(AddClipboardFormatListener), TT_X(RemoveClipboardFormatListener),
     TT_X(SetClipboardViewer), TT_X(ChangeClipboardChain),
     TT_X(GetCaretBlinkTime), TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes),
-    TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(GetPointerPenInfo),
+    TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(SkipPointerFrameMessages), TT_X(GetPointerPenInfo),
     TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(NotifyWinEvent), TT_X(RegisterHotKey), TT_X(UnregisterHotKey),
     TT_X(OemToCharBuffA), TT_X(OemToCharA), TT_X(CharToOemBuffW), TT_X(CharToOemW),

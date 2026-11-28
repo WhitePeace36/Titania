@@ -675,6 +675,16 @@ static WINAPI HANDLE tt_SetupDiOpenDevRegKey(HANDLE s, void *d, DWORD sc, DWORD 
 static WINAPI BOOL tt_SetupDiDestroyDeviceInfoList(HANDLE s) { (void)s; return TRUE; }
 static WINAPI BOOL tt_SetupDiEnumDeviceInfo(HANDLE s, DWORD i, void *d) { (void)s; (void)i; (void)d; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
 static WINAPI BOOL tt_SetupDiGetDeviceRegistryPropertyW(HANDLE s, void *d, DWORD p, DWORD *t, BYTE *b, DWORD n, DWORD *r) { (void)s; (void)d; (void)p; (void)t; (void)b; (void)n; (void)r; return FALSE; }
+/* the alias of a device interface in another interface class. No device set holds interfaces yet
+ * (SetupDiGetClassDevs fails), so a set handle is never valid. */
+static WINAPI BOOL tt_SetupDiGetDeviceInterfaceAlias(HANDLE set, void *iface, const GUID *alias_class, void *alias)
+{
+    (void)alias_class; (void)alias;
+    if (!set || set == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!iface) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
 static WINAPI void tt_HidD_GetHidGuid(GUID *g) { memset(g, 0, sizeof *g); g->d1 = 0x4D1E55B2; g->d2 = 0xF16F; g->d3 = 0x11CF; }
 
 static WINAPI BOOL tt_SymInitialize(HANDLE p, LPCSTR s, BOOL i) { (void)p; (void)s; (void)i; return TRUE; }
@@ -696,7 +706,7 @@ TT_EXPORTS("imm32", imm32,
     TT_X(ImmNotifyIME), TT_X(ImmGetDefaultIMEWnd), TT_X(ImmIsIME))
 TT_EXPORTS("setupapi", setupapi,
     TT_X(SetupDiGetClassDevsW), TT_X(SetupDiGetClassDevsA), TT_X(SetupDiEnumDeviceInterfaces), TT_X(SetupDiGetDeviceInterfaceDetailW), TT_X(SetupDiOpenDevRegKey),
-    TT_X(SetupDiDestroyDeviceInfoList), TT_X(SetupDiEnumDeviceInfo), TT_X(SetupDiGetDeviceRegistryPropertyW), TT_X(HidD_GetHidGuid))
+    TT_X(SetupDiDestroyDeviceInfoList), TT_X(SetupDiEnumDeviceInfo), TT_X(SetupDiGetDeviceRegistryPropertyW), TT_X(SetupDiGetDeviceInterfaceAlias), TT_X(HidD_GetHidGuid))
 TT_EXPORTS("dbghelp", dbghelp,
     TT_X(SymInitialize), TT_X(SymCleanup), TT_X(SymSetOptions), TT_X(SymFromAddr), TT_X(MiniDumpWriteDump), TT_X(StackWalk64))
 
