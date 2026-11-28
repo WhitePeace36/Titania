@@ -3,6 +3,8 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "titania.h"
+#include <sys/xattr.h>
+#include <vector>
 #include <ctype.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -45,7 +47,9 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.watch) tt_dirwatch_destroy(o);   /* completes a pending ReadDirectoryChangesW */
         if (o->u.file.pipe) tt_pipe_release(o);
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
-        if (o->u.file.fd > 2) close(o->u.file.fd);
+        if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
+        extern void tt_flocks_free(struct tt_flocks *);
+        if (o->u.file.locks) tt_flocks_free(o->u.file.locks);
         if (o->u.file.delete_on_close && o->u.file.path) { if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path); }
         free(o->u.file.path);
     } else if (o->type == TT_OBJ_FIND) {
@@ -371,24 +375,129 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
     int r = ftruncate(fd, lseek(fd, 0, SEEK_CUR));
     return r == 0;
 }
-static WINAPI BOOL tt_LockFile(HANDLE h, DWORD a, DWORD b, DWORD c, DWORD d) { (void)h; (void)a; (void)b; (void)c; (void)d; return TRUE; }
-static WINAPI BOOL tt_UnlockFile(HANDLE h, DWORD a, DWORD b, DWORD c, DWORD d) { (void)h; (void)a; (void)b; (void)c; (void)d; return TRUE; }
-static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD f, DWORD r, DWORD l, DWORD hi, OVERLAPPED *o) { (void)h; (void)f; (void)r; (void)l; (void)hi; (void)o; return TRUE; }
-static WINAPI BOOL tt_UnlockFileEx(HANDLE h, DWORD r, DWORD l, DWORD hi, OVERLAPPED *o) { (void)h; (void)r; (void)l; (void)hi; (void)o; return TRUE; }
+/* ---- byte-range locks (LockFile/LockFileEx) on Linux open-file-description locks, with Windows'
+ * rules kept per handle: overlapping locks of one handle conflict unless both are shared, an unlock must
+ * name exactly a locked range (ERROR_NOT_LOCKED), zero-length locks are allowed and conflict with
+ * nothing. Different handles (and processes) conflict through the kernel. Windows locks are mandatory,
+ * Linux ones advisory: Windows programs only see the difference with non-Windows writers. */
+#ifndef ERROR_LOCK_VIOLATION
+#define ERROR_LOCK_VIOLATION 33
+#endif
+struct tt_flock_rec { uint64_t off, len; bool excl; };
+struct tt_flocks { pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; std::vector<tt_flock_rec> r; };
+void tt_flocks_free(tt_flocks *l) { delete l; }
+static pthread_mutex_t flocks_create = PTHREAD_MUTEX_INITIALIZER;
+static bool kernel_range(uint64_t off, uint64_t len, struct flock *fl)
+{
+    const uint64_t max = (uint64_t)INT64_MAX;
+    if (off >= max) return false;                          /* beyond off_t: only Titania's own records */
+    if (len > max - off) len = max - off;
+    fl->l_whence = SEEK_SET; fl->l_start = (off_t)off; fl->l_len = (off_t)len; fl->l_pid = 0;
+    return len != 0;
+}
+static int ofd_lock(int fd, uint64_t off, uint64_t len, short type, bool wait)
+{
+    struct flock fl;
+    if (!kernel_range(off, len, &fl)) return 0;
+    fl.l_type = type;
+    if (!fcntl(fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &fl)) return 0;
+    if (errno == EBADF && type != F_UNLCK) {               /* a lock type the access mode cannot take: use the other */
+        fl.l_type = type == F_WRLCK ? F_RDLCK : F_WRLCK;
+        if (!fcntl(fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &fl)) return 0;
+    }
+    return errno;
+}
+static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wait)
+{
+    tt::Ref o = file_handle(h);
+    if (!o || o->u.file.fd < 0 || o->u.file.is_dir || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!len) return TRUE;
+    if (off + len < off) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&flocks_create);
+    if (!o->u.file.locks) o->u.file.locks = new tt_flocks();
+    tt_flocks *l = o->u.file.locks;
+    pthread_mutex_unlock(&flocks_create);
+    tt::ScopedLock g(l->m);
+    for (auto &r : l->r)
+        if (off < r.off + r.len && r.off < off + len && (excl || r.excl)) { tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
+    int e = ofd_lock(o->u.file.fd, off, len, excl ? F_WRLCK : F_RDLCK, wait);
+    if (e) { tt_set_last_error(e == EAGAIN || e == EACCES ? ERROR_LOCK_VIOLATION : tt_errno_to_win(e)); return FALSE; }
+    l->r.push_back({ off, len, excl });
+    return TRUE;
+}
+static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len)
+{
+    tt::Ref o = file_handle(h);
+    if (!o || o->u.file.fd < 0 || o->u.file.is_dir || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_flocks *l = o->u.file.locks;
+    if (!len) return TRUE;
+    if (!l) { tt_set_last_error(158 /* ERROR_NOT_LOCKED */); return FALSE; }
+    tt::ScopedLock g(l->m);
+    for (size_t i = 0; i < l->r.size(); i++) {
+        if (l->r[i].off != off || l->r[i].len != len) continue;
+        l->r.erase(l->r.begin() + (long)i);
+        ofd_lock(o->u.file.fd, off, len, F_UNLCK, false);
+        for (auto &r : l->r)                               /* the kernel merged ranges of this handle: restore the others */
+            if (off < r.off + r.len && r.off < off + len) ofd_lock(o->u.file.fd, r.off, r.len, r.excl ? F_WRLCK : F_RDLCK, false);
+        return TRUE;
+    }
+    tt_set_last_error(158 /* ERROR_NOT_LOCKED */);
+    return FALSE;
+}
+static uint64_t u64(DWORD lo, DWORD hi) { return (uint64_t)hi << 32 | lo; }
+/* LockFile: exclusive, fails at once */
+static WINAPI BOOL tt_LockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) { return lock_range(h, u64(lo, hi), u64(nlo, nhi), true, false); }
+static WINAPI BOOL tt_UnlockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) { return unlock_range(h, u64(lo, hi), u64(nlo, nhi)); }
+static void overlapped_done(OVERLAPPED *o)
+{
+    o->Internal = 0; o->InternalHigh = 0;
+    if (o->hEvent) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent"))(o->hEvent);
+}
+static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
+{
+    if (!o || reserved || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BOOL ok = lock_range(h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi), flags & 2 /* LOCKFILE_EXCLUSIVE_LOCK */, !(flags & 1 /* FAIL_IMMEDIATELY */));
+    if (ok) overlapped_done(o);
+    return ok;
+}
+static WINAPI BOOL tt_UnlockFileEx(HANDLE h, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
+{
+    if (!o || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BOOL ok = unlock_range(h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi));
+    if (ok) overlapped_done(o);
+    return ok;
+}
 
 static void unix_to_ft(const struct timespec *ts, FILETIME *ft)
 {
     uint64_t t = (uint64_t)ts->tv_sec * 10000000ull + ts->tv_nsec / 100 + 116444736000000000ull;
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
 }
-static DWORD attrs_from_stat(const struct stat *st, const char *name)
+/* DOS attributes beyond what the mode bits say live in the "user.DOSATTRIB" extended attribute as
+ * "0x%x", where Wine and Samba keep them, so prefixes stay interchangeable */
+static const DWORD DOSATTRIB_STORED = 0x2 /* HIDDEN */ | 0x4 /* SYSTEM */ | 0x20 /* ARCHIVE */ | 0x100 /* TEMPORARY */ |
+                                      0x1000 /* OFFLINE */ | 0x2000 /* NOT_CONTENT_INDEXED */;
+static bool read_dosattrib(const char *path, DWORD *out)
 {
-    DWORD a = S_ISDIR(st->st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
-    if (!(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
+    char v[32];
+    ssize_t n = path ? getxattr(path, "user.DOSATTRIB", v, sizeof v - 1) : -1;
+    if (n <= 0) return false;
+    v[n] = 0;
+    unsigned long x = strtoul(v, nullptr, 0);
+    *out = (DWORD)x & (DOSATTRIB_STORED | 0x1 /* READONLY, for directories */);
+    return true;
+}
+static __thread char find_full_path[PATH_MAX];   /* the entry next_entry stat()ed, for attrs_from_stat */
+static DWORD attrs_from_stat(const struct stat *st, const char *name, const char *full = nullptr)
+{
+    bool dir = S_ISDIR(st->st_mode);
+    DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored;
+    if (read_dosattrib(full ? full : name, &stored)) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
+    if (!dir && !(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
     const char *b = name ? strrchr(name, '/') : NULL;
     b = b ? b + 1 : name;
     if (b && b[0] == '.' && strcmp(b, ".") && strcmp(b, "..")) a |= FILE_ATTRIBUTE_HIDDEN;
-    return a;
+    return a ? a : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
 }
 
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow; } BY_HANDLE_FILE_INFORMATION;
@@ -410,7 +519,28 @@ static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *
     if (c) *c = fi.ftCreationTime; if (a) *a = fi.ftLastAccessTime; if (w) *w = fi.ftLastWriteTime;
     return TRUE;
 }
-static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w) { (void)h; (void)c; (void)a; (void)w; return TRUE; }
+/* NULL, 0 and 0xFFFFFFFF'FFFFFFFF leave a time unchanged; Linux has no settable creation time, so that one
+ * is accepted without effect */
+static bool ft_to_timespec(const FILETIME *f, struct timespec *t)
+{
+    uint64_t v = f ? (uint64_t)f->dwHighDateTime << 32 | f->dwLowDateTime : 0;
+    if (!v || v == ~0ull) { t->tv_sec = 0; t->tv_nsec = UTIME_OMIT; return false; }
+    const uint64_t epoch = 116444736000000000ull;
+    int64_t d = (int64_t)(v - epoch);
+    t->tv_sec = d / 10000000; t->tv_nsec = (long)(d % 10000000) * 100;
+    if (t->tv_nsec < 0) { t->tv_nsec += 1000000000; t->tv_sec--; }
+    return true;
+}
+static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)
+{
+    (void)c;
+    tt::Ref o = file_handle(h);
+    if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    struct timespec ts[2];
+    bool any = ft_to_timespec(a, &ts[0]) | ft_to_timespec(w, &ts[1]);
+    if (any && futimens(o->u.file.fd, ts)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf, DWORD size)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
@@ -488,8 +618,34 @@ static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p)
     return a;
 }
 static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { char *a = tt_w2u(p, -1); DWORD r = tt_GetFileAttributesA(a); free(a); return r; }
-static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a) { (void)p; (void)a; return TRUE; }
-static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a) { (void)p; (void)a; return TRUE; }
+/* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
+ * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
+static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *u = tt_win_to_unix(p);
+    struct stat st;
+    if (!u || stat(u, &st)) { tt_set_last_error(tt_errno_to_win(u ? errno : ENOENT)); free(u); return FALSE; }
+    if (a == 0x80) a = 0;
+    bool dir = S_ISDIR(st.st_mode);
+    /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
+    mode_t m = dir ? st.st_mode : (a & FILE_ATTRIBUTE_READONLY) ? st.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : st.st_mode | S_IWUSR;
+    bool unlock = !dir && !(st.st_mode & S_IWUSR);
+    if (unlock && chmod(u, (st.st_mode | S_IWUSR) & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
+    DWORD keep = a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0));
+    char v[16];
+    int n = snprintf(v, sizeof v, "0x%x", (unsigned)keep);
+    int xe = setxattr(u, "user.DOSATTRIB", v, (size_t)n, 0) ? errno : 0;
+    if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
+    free(u);
+    if (xe && xe != ENOTSUP && xe != EPERM) { tt_set_last_error(tt_errno_to_win(xe)); return FALSE; }   /* no xattrs: mode bits only */
+    return TRUE;
+}
+static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *s = tt_w2u(p, -1); BOOL r = tt_SetFileAttributesA(s, a); free(s); return r;
+}
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
 static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
 {
@@ -715,6 +871,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
         snprintf(name, n, "%s", de->d_name);
         char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", o->u.find.dirpath, de->d_name);
         if (stat(full, st) != 0) memset(st, 0, sizeof *st);
+        snprintf(find_full_path, sizeof find_full_path, "%s", full);
         return true;
     }
     return false;
@@ -722,7 +879,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
 static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
 {
     memset(fd, 0, sizeof *fd);
-    fd->dwFileAttributes = attrs_from_stat(st, name);
+    fd->dwFileAttributes = attrs_from_stat(st, name, find_full_path);
     unix_to_ft(&st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
     fd->nFileSizeHigh = (DWORD)(st->st_size >> 32); fd->nFileSizeLow = (DWORD)st->st_size;
     snprintf(fd->cFileName, MAX_PATH, "%s", name);

@@ -79,6 +79,59 @@ static int suspend_tests(void)
 #undef T
     return ok;
 }
+
+/* priorities and affinity: at least one successful and one failing case each */
+static int pfails;
+#define PCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); pfails++; } } while (0)
+static DWORD WINAPI idle_thread(void *p) { WaitForSingleObject((HANDLE)p, INFINITE); return 0; }
+static int test_priority_affinity(void)
+{
+    HANDLE me = GetCurrentThread(), bad = (HANDLE)(ULONG_PTR)0xdead0;
+    SetLastError(0);
+    PCHECK(!SetThreadPriority(bad, THREAD_PRIORITY_LOWEST) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    PCHECK(!SetThreadPriority(me, 7) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(SetThreadPriority(me, THREAD_PRIORITY_BELOW_NORMAL) && GetThreadPriority(me) == THREAD_PRIORITY_BELOW_NORMAL);
+    SetLastError(0);
+    PCHECK(GetThreadPriority(bad) == THREAD_PRIORITY_ERROR_RETURN && GetLastError() == ERROR_INVALID_HANDLE);
+    PCHECK(SetThreadPriority(me, THREAD_MODE_BACKGROUND_BEGIN));
+    SetLastError(0);
+    PCHECK(!SetThreadPriority(me, THREAD_MODE_BACKGROUND_BEGIN) && GetLastError() == ERROR_THREAD_MODE_ALREADY_BACKGROUND);
+    PCHECK(SetThreadPriority(me, THREAD_MODE_BACKGROUND_END));
+    SetLastError(0);
+    PCHECK(!SetThreadPriority(me, THREAD_MODE_BACKGROUND_END) && GetLastError() == ERROR_THREAD_MODE_NOT_BACKGROUND);
+    /* a suspended thread: the priority waits for it to start */
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, idle_thread, ev, CREATE_SUSPENDED, NULL);
+    PCHECK(t && SetThreadPriority(t, THREAD_PRIORITY_IDLE) && GetThreadPriority(t) == THREAD_PRIORITY_IDLE);
+    ResumeThread(t);
+    PCHECK(GetThreadPriority(t) == THREAD_PRIORITY_IDLE);
+    SetEvent(ev); WaitForSingleObject(t, 5000); CloseHandle(t); CloseHandle(ev);
+    PCHECK(SetThreadPriority(me, THREAD_PRIORITY_NORMAL));
+    /* priority classes */
+    SetLastError(0);
+    PCHECK(!SetPriorityClass(GetCurrentProcess(), 0x1234) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS);
+    PCHECK(SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS);
+    SetLastError(0);
+    PCHECK(!GetPriorityClass(bad) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* affinity */
+    DWORD_PTR pm = 0, sm = 0;
+    SetLastError(0);
+    PCHECK(!GetProcessAffinityMask(GetCurrentProcess(), NULL, &sm) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm && pm == sm);
+    SetLastError(0);
+    PCHECK(!SetThreadAffinityMask(me, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(SetThreadAffinityMask(me, 1) == pm);                                   /* returns the previous mask */
+    PCHECK(SetThreadAffinityMask(me, pm) == 1);
+    SetLastError(0);
+    PCHECK(!SetProcessAffinityMask(GetCurrentProcess(), 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(SetProcessAffinityMask(GetCurrentProcess(), 1) && GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm == 1);
+    SetLastError(0);
+    PCHECK(!SetThreadAffinityMask(me, 2) && GetLastError() == ERROR_INVALID_PARAMETER || sm == 1);   /* outside the process mask */
+    PCHECK(SetProcessAffinityMask(GetCurrentProcess(), sm));
+    return pfails;
+}
 int main(void) {
     int sus_ok = suspend_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
@@ -103,6 +156,7 @@ int main(void) {
     volatile LONG addr = 0;
     LONG cmp = 0; printf("WaitOnAddress timeout: %d\n", WaitOnAddress(&addr, &cmp, sizeof addr, 10));
     ok = ok && sus_ok && counter == 400000 && plain == 400000 && srw_plain == 400000;
+    if (test_priority_affinity()) ok = 0;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }

@@ -1,6 +1,66 @@
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+
+/* byte-range locks, attributes, file times: at least one successful and one failing case each */
+static int rfails;
+#define RCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); rfails++; } } while (0)
+static int test_locks_attrs_times(void)
+{
+    HANDLE a = CreateFileA("locktest.bin", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE b = CreateFileA("locktest.bin", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE);
+    OVERLAPPED o = { 0 };
+    /* LockFile / UnlockFile */
+    SetLastError(0);
+    RCHECK(!LockFile((HANDLE)(ULONG_PTR)0xdead0, 0, 0, 10, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    RCHECK(LockFile(a, 0, 0, 100, 0));
+    SetLastError(0);
+    RCHECK(!LockFile(b, 50, 0, 10, 0) && GetLastError() == ERROR_LOCK_VIOLATION);        /* another handle */
+    SetLastError(0);
+    RCHECK(!LockFile(a, 99, 0, 2, 0) && GetLastError() == ERROR_LOCK_VIOLATION);         /* overlapping, same handle */
+    RCHECK(LockFile(b, 100, 0, 10, 0));                                                   /* adjacent */
+    RCHECK(LockFile(a, 0, 0, 0, 0));                                                      /* zero length: allowed */
+    SetLastError(0);
+    RCHECK(!UnlockFile(a, 0, 0, 50, 0) && GetLastError() == ERROR_NOT_LOCKED);            /* not the locked range */
+    RCHECK(UnlockFile(a, 0, 0, 100, 0));
+    RCHECK(LockFile(b, 50, 0, 10, 0));                                                    /* free now */
+    RCHECK(UnlockFile(b, 50, 0, 10, 0) && UnlockFile(b, 100, 0, 10, 0));
+    /* LockFileEx: shared locks coexist, exclusive conflicts */
+    SetLastError(0);
+    RCHECK(!LockFileEx(a, 0, 0, 10, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    o.Offset = 1000;
+    RCHECK(LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));
+    RCHECK(LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));                       /* shared + shared */
+    SetLastError(0);
+    RCHECK(!LockFileEx(b, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 5, 0, &o) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFileEx(a, 0, 10, 0, &o) && UnlockFileEx(b, 0, 10, 0, &o));
+    RCHECK(LockFileEx(b, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 5, 0, &o));
+    SetLastError(0);
+    RCHECK(!UnlockFileEx(b, 0, 6, 0, &o) && GetLastError() == ERROR_NOT_LOCKED);
+    RCHECK(UnlockFileEx(b, 0, 5, 0, &o));
+    /* SetFileTime */
+    FILETIME w = { 0x12345000, 0x01d00000 }, got, zero = { 0, 0 };
+    SetLastError(0);
+    RCHECK(!SetFileTime((HANDLE)(ULONG_PTR)0xdead0, NULL, NULL, &w) && GetLastError() == ERROR_INVALID_HANDLE);
+    RCHECK(SetFileTime(a, NULL, NULL, &w) && GetFileTime(a, NULL, NULL, &got) && got.dwHighDateTime == w.dwHighDateTime && got.dwLowDateTime == w.dwLowDateTime);
+    RCHECK(SetFileTime(a, NULL, NULL, &zero) && GetFileTime(a, NULL, NULL, &got) && got.dwLowDateTime == w.dwLowDateTime);   /* 0: unchanged */
+    CloseHandle(a); CloseHandle(b);
+    /* SetFileAttributes */
+    SetLastError(0);
+    RCHECK(!SetFileAttributesA("no_such_file.bin", FILE_ATTRIBUTE_HIDDEN) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    RCHECK(SetFileAttributesA("locktest.bin", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY));
+    DWORD at = GetFileAttributesA("locktest.bin");
+    RCHECK(at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_READONLY) && (at & FILE_ATTRIBUTE_HIDDEN) && (at & FILE_ATTRIBUTE_SYSTEM) && !(at & FILE_ATTRIBUTE_ARCHIVE));
+    WIN32_FIND_DATAA fd; HANDLE fh = FindFirstFileA("locktest.bin", &fd);
+    RCHECK(fh != INVALID_HANDLE_VALUE && (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN));    /* the same attributes when listing */
+    if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
+    SetLastError(0);
+    RCHECK(CreateFileA("locktest.bin", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE);   /* read-only for real */
+    RCHECK(SetFileAttributesA("locktest.bin", FILE_ATTRIBUTE_NORMAL) && GetFileAttributesA("locktest.bin") == FILE_ATTRIBUTE_NORMAL);
+    RCHECK(DeleteFileA("locktest.bin"));
+    return rfails;
+}
 int main(void) {
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
@@ -71,6 +131,7 @@ int main(void) {
     if (GetCompressedFileSizeW(L"csize.txt", &chi) != 10 || chi) { printf("GetCompressedFileSizeW\n"); ok2 = 0; }
     if (GetCompressedFileSizeW(L"no-such-file.txt", NULL) != INVALID_FILE_SIZE || GetLastError() != ERROR_FILE_NOT_FOUND) { printf("GetCompressedFileSizeW missing\n"); ok2 = 0; }
     DeleteFileA("csize.txt");
-    printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 ? "FILES OK" : "FILES FAIL");
+    int rf = test_locks_attrs_times();
+    printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;
 }

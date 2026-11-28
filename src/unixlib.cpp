@@ -103,7 +103,7 @@ const unixlib_entry_t *load_lib(const std::string &path)
 
 std::string lower(std::string s) { for (auto &c : s) c = (char)tolower((unsigned char)c); return s; }
 
-const unixlib_entry_t *lib_for_module(const void *base)
+[[maybe_unused]] const unixlib_entry_t *lib_for_module(const void *base)
 {
     tt_module *m = tt_find_module_by_addr(base);
     if (!m || !m->unix_path || m->base != base) return nullptr;

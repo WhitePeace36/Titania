@@ -266,6 +266,52 @@ int main(int argc, char **argv)
         CloseHandle(wt);
     }
 
+
+    /* VerSetConditionMask / VerifyVersionInfo against Windows 10.0.19045 */
+    {
+        OSVERSIONINFOEXW v = { sizeof v };
+        ULONGLONG m = 0;
+        CHECK(VerSetConditionMask(0, 0, VER_EQUAL) == 0);
+        m = VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL);
+        CHECK(m == ((ULONGLONG)VER_GREATER_EQUAL << 3));
+        m = VerSetConditionMask(m, VER_MINORVERSION, VER_GREATER_EQUAL);
+        SetLastError(0);
+        CHECK(!VerifyVersionInfoW(&v, 0, m) && GetLastError() == ERROR_BAD_ARGUMENTS);
+        v.dwMajorVersion = 6; v.dwMinorVersion = 3;                                      /* "Windows 8.1 or later" */
+        CHECK(VerifyVersionInfoW(&v, VER_MAJORVERSION | VER_MINORVERSION, m));
+        v.dwMajorVersion = 10; v.dwMinorVersion = 0;
+        CHECK(VerifyVersionInfoW(&v, VER_MAJORVERSION | VER_MINORVERSION, m));
+        v.dwMajorVersion = 10; v.dwMinorVersion = 1;                                     /* the minor part matters once major is equal */
+        SetLastError(0);
+        CHECK(!VerifyVersionInfoW(&v, VER_MAJORVERSION | VER_MINORVERSION, m) && GetLastError() == ERROR_OLD_WIN_VERSION);
+        v.dwMajorVersion = 11;
+        SetLastError(0);
+        CHECK(!VerifyVersionInfoW(&v, VER_MAJORVERSION, VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL)) && GetLastError() == ERROR_OLD_WIN_VERSION);
+        v.dwBuildNumber = 22000;                                                          /* "Windows 11 build" */
+        CHECK(!VerifyVersionInfoW(&v, VER_BUILDNUMBER, VerSetConditionMask(0, VER_BUILDNUMBER, VER_GREATER_EQUAL)));
+        v.dwBuildNumber = 19041;
+        CHECK(VerifyVersionInfoW(&v, VER_BUILDNUMBER, VerSetConditionMask(0, VER_BUILDNUMBER, VER_GREATER_EQUAL)));
+        v.wProductType = VER_NT_WORKSTATION;
+        CHECK(VerifyVersionInfoW(&v, VER_PRODUCT_TYPE, VerSetConditionMask(0, VER_PRODUCT_TYPE, VER_EQUAL)));
+        v.wProductType = VER_NT_SERVER;
+        CHECK(!VerifyVersionInfoW(&v, VER_PRODUCT_TYPE, VerSetConditionMask(0, VER_PRODUCT_TYPE, VER_EQUAL)));
+    }
+
+    /* RtlCaptureStackBackTrace: this program's frames */
+    {
+        void *frames[16] = { 0 }; ULONG hash = 0;
+        USHORT n = RtlCaptureStackBackTrace(0, 16, frames, &hash);
+        HMODULE self = GetModuleHandleW(NULL);
+        IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)((BYTE *)self + ((IMAGE_DOS_HEADER *)self)->e_lfanew);
+        BYTE *lo = (BYTE *)self, *hi = lo + nh->OptionalHeader.SizeOfImage;
+        CHECK(n >= 1 && (BYTE *)frames[0] >= lo && (BYTE *)frames[0] < hi);              /* the first frame is main itself */
+        ULONG sum = 0; for (USHORT i = 0; i < n; i++) sum += (ULONG)(ULONG_PTR)frames[i];
+        CHECK(hash == sum);
+        void *f2[16];
+        CHECK(n < 2 || (RtlCaptureStackBackTrace(1, 16, f2, NULL) == n - 1));             /* skipping */
+        CHECK(RtlCaptureStackBackTrace(0, 0, frames, NULL) == 0);                         /* nothing asked for */
+        CHECK(RtlCaptureStackBackTrace(500, 4, frames, NULL) == 0);                       /* skipping more than there is */
+    }
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }

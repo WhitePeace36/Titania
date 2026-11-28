@@ -3,6 +3,7 @@
  * command line, UTF-16 conversion, Windows<->Unix path mapping, entry point.
  */
 #include "titania.h"
+#include <sys/resource.h>
 #include <dlfcn.h>
 #include <string>
 #include <vector>
@@ -572,12 +573,14 @@ tt_thread *tt_ensure_thread(void)
 typedef struct tt_fls_cb { void (WINAPI *cb)(void *); } tt_fls_cb;
 extern void tt_fls_thread_exit(tt_thread *t);
 
+static void apply_pending(tt_thread *t);
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
     thread_bind(t);
     while (__atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == 0) tt_futex_wait(&t->resume_futex, 0, NULL);
     tt_tls_alloc_for_thread(t);
+    apply_pending(t);   /* priority/affinity set before it ran */
     tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
     sigjmp_buf jb;
     t->exit_jmp = &jb;
@@ -795,16 +798,137 @@ static WINAPI DWORD tt_GetProcessId(HANDLE h)
     if (!pid) tt_set_last_error(ERROR_INVALID_HANDLE);
     return pid;
 }
-static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p) { (void)h; (void)p; return TRUE; }
-static WINAPI int tt_GetThreadPriority(HANDLE h) { (void)h; return 0; }
-static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b) { (void)h; (void)b; return TRUE; }
-static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c) { (void)h; (void)c; return TRUE; }
-static WINAPI DWORD tt_GetPriorityClass(HANDLE h) { (void)h; return 0x20; }
-static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m) { (void)h; (void)m; return 1; }
+/* ---- priorities and affinity: kept as Windows reports them and applied to the Linux thread as far as the
+ * system allows (lowering always works; raising needs CAP_SYS_NICE or RLIMIT_NICE, otherwise the value is
+ * only recorded, as a non-elevated Windows process would see a clamp) */
+static DWORD prio_class = 0x20;                 /* NORMAL_PRIORITY_CLASS */
+static bool proc_background;
+static DWORD_PTR proc_affinity;                 /* 0: every CPU */
+/* the CPUs Windows reports: fixed at the first query (tt_ncpus follows the current affinity, which we change) */
+static DWORD_PTR system_mask(void)
+{
+    static DWORD_PTR m;
+    if (!__atomic_load_n(&m, __ATOMIC_ACQUIRE)) {
+        int n = tt_ncpus();
+        __atomic_store_n(&m, n >= (int)(8 * sizeof(DWORD_PTR)) ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1), __ATOMIC_RELEASE);
+    }
+    return m;
+}
+static DWORD_PTR process_mask(void) { return proc_affinity ? proc_affinity : system_mask(); }
+static int class_nice(DWORD c)
+{
+    switch (c) { case 0x40: return 10; case 0x4000: return 5; case 0x8000: return -5; case 0x80: return -10; case 0x100: return -15; default: return 0; }
+}
+static int thread_nice(const tt_thread *t)
+{
+    if (t->background || proc_background) return 19;
+    if (t->priority == -15) return 19;                                        /* THREAD_PRIORITY_IDLE */
+    if (t->priority == 15) return -15;                                        /* THREAD_PRIORITY_TIME_CRITICAL */
+    int n = class_nice(prio_class) - 2 * t->priority;
+    return n < -20 ? -20 : n > 19 ? 19 : n;
+}
+static void apply_thread(tt_thread *t)
+{
+    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (!tid) return;                                                         /* applied when it starts (thread_trampoline) */
+    setpriority(PRIO_PROCESS, (id_t)tid, thread_nice(t));
+    DWORD_PTR m = t->affinity ? t->affinity & process_mask() : (proc_affinity ? proc_affinity : 0);
+    if (m) {
+        cpu_set_t set; CPU_ZERO(&set);
+        for (unsigned i = 0; i < 8 * sizeof m; i++) if (m >> i & 1) CPU_SET(i, &set);
+        sched_setaffinity(tid, sizeof set, &set);
+    }
+}
+static tt_thread *thread_of(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    return o ? o->u.thread.t : nullptr;
+}
+static bool is_current_process(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return true;
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    return o && ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h) == (DWORD)getpid();
+}
+static void apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->background || prio_class != 0x20 || proc_affinity || proc_background) apply_thread(t); }
+static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
+{
+    tt_thread *t = thread_of(h);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (p == 0x10000 || p == 0x20000) {                                       /* THREAD_MODE_BACKGROUND_BEGIN/END: the current thread only */
+        if (t != tt_current()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        bool begin = p == 0x10000;
+        if (t->background == begin) { tt_set_last_error(begin ? 400 /* THREAD_MODE_ALREADY_BACKGROUND */ : 401 /* THREAD_MODE_NOT_BACKGROUND */); return FALSE; }
+        t->background = begin;
+        apply_thread(t);
+        return TRUE;
+    }
+    if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    t->priority = p;
+    apply_thread(t);
+    return TRUE;
+}
+static WINAPI int tt_GetThreadPriority(HANDLE h)
+{
+    tt_thread *t = thread_of(h);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0x7FFFFFFF; /* THREAD_PRIORITY_ERROR_RETURN */ }
+    return t->priority;
+}
+static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b) { (void)b; if (!thread_of(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
+{
+    if (!is_current_process(h)) {
+        tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        DWORD pid = ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h);
+        if (pid) setpriority(PRIO_PROCESS, (id_t)pid, class_nice(c));      /* another process: its main thread */
+        return TRUE;
+    }
+    if (c == 0x100000 || c == 0x200000) {                                    /* PROCESS_MODE_BACKGROUND_BEGIN/END */
+        bool begin = c == 0x100000;
+        if (proc_background == begin) { tt_set_last_error(begin ? 402 /* PROCESS_MODE_ALREADY_BACKGROUND */ : 403 /* PROCESS_MODE_NOT_BACKGROUND */); return FALSE; }
+        proc_background = begin;
+    } else if (c == 0x40 || c == 0x4000 || c == 0x20 || c == 0x8000 || c == 0x80 || c == 0x100) prio_class = c;
+    else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) apply_thread(t);
+    pthread_mutex_unlock(&tt_threads_lock);
+    return TRUE;
+}
+static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
+{
+    if (is_current_process(h)) return prio_class;
+    if (!tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return 0x20;
+}
+static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
+{
+    tt_thread *t = thread_of(h);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!m || (m & ~process_mask())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    DWORD_PTR prev = t->affinity ? t->affinity : process_mask();
+    t->affinity = m;
+    apply_thread(t);
+    return prev;
+}
+static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
+{
+    if (!is_current_process(h)) { tt_set_last_error(tt::handle(h, TT_OBJ_PROCESS) ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE); return FALSE; }
+    if (!m || (m & ~system_mask())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    proc_affinity = m;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) { if (t->affinity && !(t->affinity & m)) t->affinity = 0; apply_thread(t); }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return TRUE;
+}
 static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
 {
-    (void)h; int n = tt_ncpus(); DWORD_PTR m = n >= 64 ? ~0ull : ((1ull << n) - 1);
-    if (pm) *pm = m; if (sm) *sm = m; return TRUE;
+    if (!pm || !sm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!is_current_process(h) && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *sm = system_mask();
+    *pm = is_current_process(h) ? process_mask() : *sm;
+    return TRUE;
 }
 static WINAPI BOOL tt_SwitchToThread(void) { sched_yield(); return TRUE; }
 static WINAPI DWORD tt_GetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0 : (DWORD)c; }
@@ -1125,7 +1249,7 @@ int main(int argc, char **argv)
 TT_EXPORTS("kernel32", process,
     TT_X(CreateThread), TT_X(ResumeThread), TT_X(SuspendThread), TT_X(GetThreadPriorityBoost), TT_X(ExitThread), TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread),
     TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId), TT_X(GetCurrentThread), TT_X(GetCurrentProcess),
-    TT_X(NtCurrentTeb), TT_X(GetProcessId), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
+    TT_X(NtCurrentTeb), TT_X(GetProcessId), TT_X(SetProcessAffinityMask), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
     TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask),
     TT_X(SwitchToThread), TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process),
     TT_X(ExitProcess), TT_X(TerminateProcess), TT_X(TerminateThread),

@@ -242,6 +242,33 @@ tt_longjmp:
     jmp *0x50(%rcx)
 
 
+
+/* USHORT RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **frames, ULONG *hash): the caller's context
+ * (registers as at the call, Rip = return address, Rsp = after the return) -> tt_backtrace_from */
+    .globl tt_RtlCaptureStackBackTrace
+    .type tt_RtlCaptureStackBackTrace, @function
+tt_RtlCaptureStackBackTrace:
+    subq $0x508, %rsp                  /* shadow 0x20, 5th argument 0x20, CONTEXT at 0x30 (16-aligned) */
+    movq %rcx, 0x510(%rsp)             /* the caller's home slots keep our arguments */
+    movq %rdx, 0x518(%rsp)
+    movq %r8, 0x520(%rsp)
+    movq %r9, 0x528(%rsp)
+    leaq 0x30(%rsp), %rcx
+    call tt_RtlCaptureContext
+    leaq 0x508(%rsp), %rax
+    movq (%rax), %rdx
+    movq %rdx, 0x30+0xf8(%rsp)         /* Rip */
+    addq $8, %rax
+    movq %rax, 0x30+0x98(%rsp)         /* Rsp */
+    leaq 0x30(%rsp), %rcx
+    movl 0x510(%rsp), %edx
+    movl 0x518(%rsp), %r8d
+    movq 0x520(%rsp), %r9
+    movq 0x528(%rsp), %rax
+    movq %rax, 0x20(%rsp)
+    call tt_backtrace_from
+    addq $0x508, %rsp
+    ret
 #else   /* ======================================================================= i386 */
 /*
  * x86: stdcall entry points that capture their caller's context and continue in C.
@@ -434,6 +461,23 @@ tt_longjmp:
     movl 12(%ecx), %esi
     movl 16(%ecx), %esp
     jmp *20(%ecx)
+
+/* USHORT __stdcall RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **frames, ULONG *hash) */
+    .globl tt_RtlCaptureStackBackTrace
+    .type tt_RtlCaptureStackBackTrace, @function
+tt_RtlCaptureStackBackTrace:
+    movl (%esp), %eax                  /* return address */
+    pushl %eax
+    pushl %ebp                         /* the caller's frame */
+    movl %esp, %ecx                    /* {ebp, ret} */
+    pushl 24(%esp)                     /* hash */
+    pushl 24(%esp)                     /* frames */
+    pushl 24(%esp)                     /* n */
+    pushl 24(%esp)                     /* skip */
+    pushl %ecx
+    call tt_backtrace_from             /* stdcall: pops its 20 bytes */
+    addl $8, %esp
+    ret $16
 #endif
 
     .section .note.GNU-stack,"",@progbits

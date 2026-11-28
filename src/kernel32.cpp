@@ -742,8 +742,51 @@ static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
 }
 static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v) { tt_GetVersionExW(v); return 0; }
 static WINAPI DWORD tt_GetVersion(void) { return (19045u << 16) | 10; }
-static WINAPI BOOL tt_VerifyVersionInfoW(void *v, DWORD t, ULONGLONG c) { (void)v; (void)t; (void)c; return TRUE; }
-static WINAPI ULONGLONG tt_VerSetConditionMask(ULONGLONG m, DWORD t, BYTE c) { (void)t; (void)c; return m; }
+/* VerSetConditionMask: three bits of condition per VER_* type bit, in bit order */
+static WINAPI ULONGLONG tt_VerSetConditionMask(ULONGLONG m, DWORD types, BYTE cond)
+{
+    if (!types || !(cond & 7)) return m;
+    for (int i = 0; i < 8; i++) if (types >> i & 1) { m &= ~(7ull << (3 * i)); m |= (ULONGLONG)(cond & 7) << (3 * i); }
+    return m;
+}
+/* VerifyVersionInfo against what Titania reports: Windows 10.0.19045, no service pack, workstation.
+ * Major/minor/service pack form one ordered tuple compared with the condition of its most significant
+ * named part, as Windows does; build, platform, product type and suite are compared on their own. */
+struct OSVERSIONINFOEXW_ { DWORD size, major, minor, build, platform; WCHAR csd[128]; WORD sp_major, sp_minor, suite; BYTE product, reserved; };
+static bool ver_cmp(uint64_t have, uint64_t want, int cond)
+{
+    switch (cond) { case 1: return have == want; case 2: return have > want; case 3: return have >= want; case 4: return have < want; case 5: return have <= want; }
+    return false;
+}
+static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
+{
+    if (!v || !types || !mask) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
+    auto cond = [&](int bit) { return (int)(mask >> (3 * bit) & 7); };
+    const uint64_t have_major = 10, have_minor = 0, have_build = 19045, have_platform = 2, have_product = 1 /* VER_NT_WORKSTATION */;
+    bool ok = true;
+    /* the tuple: bits 1 (MAJOR), 0 (MINOR), 5 (SERVICEPACKMAJOR), 4 (SERVICEPACKMINOR) */
+    static const int order[4] = { 1, 0, 5, 4 };
+    int tc = 0;
+    uint64_t have = 0, want = 0;
+    for (int k = 0; k < 4; k++) {
+        int bit = order[k];
+        uint64_t hv = k == 0 ? have_major : k == 1 ? have_minor : 0, wv = k == 0 ? v->major : k == 1 ? v->minor : k == 2 ? v->sp_major : v->sp_minor;
+        have = have << 16 | (hv & 0xFFFF); want = want << 16 | (wv & 0xFFFF);
+        if ((types >> bit & 1) && !tc) tc = cond(bit);
+        if (!(types >> bit & 1)) { want = (want & ~0xFFFFull) | (have & 0xFFFF); }   /* unnamed parts compare equal */
+    }
+    if (types & (0x1 | 0x2 | 0x10 | 0x20)) ok &= tc ? ver_cmp(have, want, tc) : false;
+    if (types & 0x4) ok &= ver_cmp(have_build, v->build, cond(2));
+    if (types & 0x8) ok &= ver_cmp(have_platform, v->platform, cond(3));
+    if (types & 0x80) ok &= ver_cmp(have_product, v->product, cond(7));
+    if (types & 0x40) {                                    /* suite: AND = all named bits present, OR = any */
+        const WORD have_suite = 0x100 /* VER_SUITE_SINGLEUSERTS */;
+        int c = cond(6);
+        ok &= c == 7 ? (have_suite & v->suite) != 0 : (have_suite & v->suite) == v->suite;
+    }
+    if (!ok) { tt_set_last_error(1150 /* ERROR_OLD_WIN_VERSION */); return FALSE; }
+    return TRUE;
+}
 static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build) { if (maj) *maj = 10; if (min) *min = 0; if (build) *build = 0xF0000000 | 19045; }
 
 static WINAPI BOOL tt_GetComputerNameA(LPSTR b, DWORD *n) { const char *c = "TITANIA"; if (*n < 8) { *n = 8; tt_set_last_error(234); return FALSE; } strcpy(b, c); *n = 7; return TRUE; }
@@ -1249,7 +1292,48 @@ static WINAPI void *tt_EncodeSystemPointer(void *p) { return p; }
 static WINAPI void *tt_DecodeSystemPointer(void *p) { return p; }
 static WINAPI void *tt_RtlEncodePointer(void *p) { return p; }
 static WINAPI void *tt_RtlDecodePointer(void *p) { return p; }
-static WINAPI USHORT tt_RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **bt, ULONG *hash) { (void)skip; (void)n; (void)bt; if (hash) *hash = 0; return 0; }
+/* RtlCaptureStackBackTrace: seh_asm.S captures the caller's registers and calls this. x86-64 unwinds
+ * through the PE unwind tables (a frame without one is a leaf); i386 follows the EBP chain like Windows.
+ * The walk stays inside the thread's stack and stops at the first frame outside any module. */
+extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void **frames, ULONG *hash)
+{
+    ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
+    USHORT got = 0;
+    ULONG sum = 0;
+    if (!frames) n = 0;
+#ifdef __x86_64__
+    CONTEXT *ctx = (CONTEXT *)ctxp;
+    typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
+    typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
+    static lookup_t lookup; static unwind_t unwind;
+    if (!lookup) { lookup = (lookup_t)tt_builtin_lookup("kernel32", "RtlLookupFunctionEntry"); unwind = (unwind_t)tt_builtin_lookup("kernel32", "RtlVirtualUnwind"); }
+    for (ULONG i = 0; got < n && i < skip + n; i++) {
+        DWORD64 pc = ctx->Rip;
+        if (!pc || !tt_find_module_by_addr((void *)pc)) break;
+        if (i >= skip) { frames[got++] = (void *)pc; sum += (ULONG)pc; }
+        DWORD64 base = 0, frame = 0; void *data;
+        RUNTIME_FUNCTION *fe = lookup(pc, &base, nullptr);
+        if (fe) unwind(0, base, pc, fe, ctx, &data, &frame, nullptr);
+        else { if (ctx->Rsp < lo || ctx->Rsp + 8 > hi) break; ctx->Rip = *(DWORD64 *)ctx->Rsp; ctx->Rsp += 8; }
+        if (ctx->Rsp < lo || ctx->Rsp > hi) break;
+    }
+#else
+    ULONG_PTR *r = (ULONG_PTR *)ctxp;                    /* [0] = caller's EBP, [1] = return address */
+    ULONG_PTR ebp = r[0], pc = r[1];
+    for (ULONG i = 0; got < n && i < skip + n; i++) {
+        if (!pc || !tt_find_module_by_addr((void *)pc)) break;
+        if (i >= skip) { frames[got++] = (void *)pc; sum += (ULONG)pc; }
+        if (ebp < lo || ebp + 8 > hi || (ebp & 3)) break;
+        pc = ((ULONG_PTR *)ebp)[1];
+        ULONG_PTR next = ((ULONG_PTR *)ebp)[0];
+        if (next <= ebp) break;                            /* frames grow upwards */
+        ebp = next;
+    }
+#endif
+    if (hash) *hash = sum;
+    return got;
+}
+extern "C" WINAPI USHORT tt_RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **bt, ULONG *hash);   /* seh_asm.S */
 static WINAPI void tt_RtlZeroMemory(void *d, SIZE_T n) { memset(d, 0, n); }
 static WINAPI void tt_RtlFillMemory(void *d, SIZE_T n, BYTE v) { memset(d, v, n); }
 static WINAPI void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n) { memmove(d, s, n); }

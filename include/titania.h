@@ -330,6 +330,9 @@ typedef struct tt_thread {
     uint8_t *teb;
     pthread_t pthread;
     pid_t tid;
+    int priority;                   /* SetThreadPriority value (THREAD_PRIORITY_*) */
+    bool background;                /* THREAD_MODE_BACKGROUND_BEGIN */
+    DWORD_PTR affinity;             /* SetThreadAffinityMask, 0: the process mask */
     struct tt_object *handle_obj;   /* thread object (waitable) */
     DWORD (WINAPI *start)(void *);
     void *arg;
@@ -452,7 +455,7 @@ typedef struct tt_object {
     char *name;
     struct tt_waiter_list waiters;
     union {
-        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp) */
+        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp) */
         struct tt_event_state event;
         struct tt_mutex_state mutex;
         struct tt_sem_state sem;

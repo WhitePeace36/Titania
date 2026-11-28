@@ -729,7 +729,6 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
     return h;
 }
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s) { (void)pid; *s = 1; return TRUE; }
-static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m) { (void)h; (void)m; return TRUE; }
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }
 static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL s, DWORD f, HANDLE e, BOOL a) { (void)k; (void)s; (void)f; (void)e; (void)a; return 0; }
 static WINAPI BOOL tt_GetModuleInformation(HANDLE p, HMODULE m, void *mi, DWORD n)
@@ -787,7 +786,7 @@ static CDECL WCHAR tt_ungetwc(WCHAR c, void *f) { int (CDECL *u)(int, void *) = 
 
 TT_EXPORTS("kernel32", k32extra,
     TT_X(DeviceIoControl), TT_X(GetThreadContext), TT_X(SetThreadContext), TT_X(OpenProcess), TT_X(ProcessIdToSessionId),
-    TT_X(SetProcessAffinityMask), TT_X(AllocateLocallyUniqueId), TT_X(RegNotifyChangeKeyValue), { "K32GetModuleInformation", (void *)tt_GetModuleInformation },
+    TT_X(AllocateLocallyUniqueId), TT_X(RegNotifyChangeKeyValue), { "K32GetModuleInformation", (void *)tt_GetModuleInformation },
     { "GetModuleInformation", (void *)tt_GetModuleInformation }, TT_X(K32EnumProcessModules), { "EnumProcessModules", (void *)tt_K32EnumProcessModules },
     TT_X(K32GetModuleBaseNameW), TT_X(K32GetProcessMemoryInfo), { "GetProcessMemoryInfo", (void *)tt_K32GetProcessMemoryInfo })
 TT_EXPORTS("msvcrt", crtextra,
