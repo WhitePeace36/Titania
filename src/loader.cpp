@@ -444,7 +444,7 @@ std::vector<std::string> tt_proton_wine_dirs(void);
 static bool wine_dll_allowed(const char *fname)
 {
     static const char *const ok[] = {
-        "gdiplus.dll", "mlang.dll", "mfplat.dll", "mfreadwrite.dll", "rtworkq.dll",
+        "gdiplus.dll", "mlang.dll", "mfplat.dll", "mfreadwrite.dll", "rtworkq.dll", "lsteamclient.dll",
         "libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll", "xactengine3_7.dll", NULL };
     /* never wined3d or what imports it (Wine's d3dcompiler_47, d3d8/9, dxgi, ddraw): Titania's d3dcompiler
      * (vkd3d-shader), DXVK, VKD3D-Proton and d7vk serve those */
@@ -541,6 +541,8 @@ static IMAGE_NT_HEADERS_N *nt_headers(uint8_t *base) { return ((IMAGE_NT_HEADERS
 static void *rva(tt_module *m, DWORD r) { return m->base + r; }
 
 static bool resolve_imports(tt_module *m);
+static bool steam_redirect(tt_module *m, const char *path);
+static bool lsteamclient_enabled(void) { const char *v = getenv("PROTON_DISABLE_LSTEAMCLIENT"); return !v || !*v || !strcmp(v, "0"); }
 static void tls_register(tt_module *m);
 
 /* An IL-only PE32 image (AnyCPU .NET assembly) in a 64-bit process: like the Windows loader, map
@@ -760,9 +762,10 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         m = map_pe(path, err);
         if (m) {
             module_link(m);
-            if (!resolve_imports(m)) { module_unlink(m); pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_MOD_NOT_FOUND; return NULL; }
+            bool skip_imports = steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
+            if (!skip_imports && !resolve_imports(m)) { module_unlink(m); pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_MOD_NOT_FOUND; return NULL; }
             protect_sections(m);
-            tls_register(m);
+            if (!skip_imports) tls_register(m);   /* unresolved imports: no TLS callbacks either (LDR_DONT_RESOLVE_REFS) */
         }
     } else if (builtin_group(lname) || only_builtin) {
         m = builtin_module(lname);
@@ -930,6 +933,56 @@ void tt_relay_dump(int n)
     tt_log("%s\n", line.c_str());
 }
 
+/* Proton's Steam integration: a Windows steamclient(64).dll or gameoverlayrenderer(64).dll gets a jump
+ * at every export lsteamclient.dll also has (and at its entry point), so games talk to the Linux Steam
+ * client through lsteamclient (src/unixlib.cpp hosts its Linux half). 64-bit: DllMain is not run;
+ * 32-bit steamclient.dll: its imports are not resolved either and the header keeps the file's
+ * ImageBase, as in Proton. Returns true if imports must not be resolved. PROTON_DISABLE_LSTEAMCLIENT=1
+ * turns it off. */
+static bool steam_redirect(tt_module *m, const char *path)
+{
+    char base[64];
+    snprintf(base, sizeof base, "%s", m->name);
+    size_t bl = strlen(base);
+    if (bl > 4 && !strcmp(base + bl - 4, ".dll")) base[bl - 4] = 0;
+    bool is32 = !strcmp(base, "steamclient");
+    if (!lsteamclient_enabled() || !(is32 || !strcmp(base, "steamclient64") || !strcmp(base, "gameoverlayrenderer") || !strcmp(base, "gameoverlayrenderer64")))
+        return false;
+    DWORD err = 0;
+    tt_module *ls = tt_load_library("lsteamclient.dll", &err);
+    if (!ls || ls == m) { tt_log("%s: lsteamclient.dll not found; the Windows Steam client runs unredirected\n", m->name); return false; }
+    IMAGE_DATA_DIRECTORY *dd = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_EXPORT];
+    auto jump = [](uint8_t *at, void *to) {
+#ifdef __x86_64__
+        at[0] = 0x48; at[1] = 0xB8; memcpy(at + 2, &to, 8); at[10] = 0xFF; at[11] = 0xE0;   /* movabs rax, to; jmp rax */
+#else
+        at[0] = 0xB8; memcpy(at + 1, &to, 4); at[5] = 0xFF; at[6] = 0xE0;                   /* mov eax, to; jmp eax */
+#endif
+    };
+    int n = 0;
+    if (dd->Size) {
+        IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)rva(m, dd->VirtualAddress);
+        DWORD *names = (DWORD *)rva(m, ed->AddressOfNames), *funcs = (DWORD *)rva(m, ed->AddressOfFunctions);
+        WORD *ords = (WORD *)rva(m, ed->AddressOfNameOrdinals);
+        for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+            DWORD f = funcs[ords[i]];
+            if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size) continue;      /* a forwarder, not code */
+            void *to = find_export(ls, (const char *)rva(m, names[i]), 0, 0);
+            if (to) { jump(m->base + f, to); n++; }
+        }
+    }
+    if (m->entry && ls->entry) jump((uint8_t *)m->entry, ls->entry);
+    m->entry = NULL;                                       /* DllMain is not run */
+    if (is32) {                                            /* the header shows the preferred base from the file */
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;
+        PE_ULONG_PTR *ib = &nt_headers(m->base)->OptionalHeader.ImageBase;
+        if (fd >= 0) { if (pread(fd, ib, sizeof *ib, (off_t)((uint8_t *)ib - m->base))) {} close(fd); }
+        (void)dos;
+    }
+    tt_log("%s: %d exports redirected to lsteamclient.dll\n", m->name, n);
+    return is32;
+}
 static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth)
 {
     if (m->builtin) {   /* builtin ordinal exports are registered as "#N" */
@@ -987,8 +1040,11 @@ static bool resolve_imports(tt_module *m)
 {
     IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
     if (!id->Size) return true;
+    /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
+    bool steam64 = lsteamclient_enabled() && (!strcmp(m->name, "steamclient64.dll") || !strcmp(m->name, "gameoverlayrenderer64.dll"));
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
         const char *dll = ((const char*)rva(m, d->Name));
+        if (steam64 && (!strcasecmp(dll, "tier0_s64.dll") || !strcasecmp(dll, "vstdlib_s64.dll"))) dll = "ntdll.dll";
         DWORD err = 0;
         tt_module *dep = tt_load_library(dll, &err);
         PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
