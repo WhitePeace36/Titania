@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -129,6 +130,58 @@ int main(void)
     for (int i = 0; i < 200 && !initial_seen; i++) Sleep(10);
     CHECK(initial_seen && initial_tid != GetCurrentThreadId());
     CHECK(CancelMibChangeNotify2(sub) == NO_ERROR);
+
+    /* connection tables: our listener, both ends of a connection and a UDP socket, with our PID */
+    {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, 0), cs = socket(AF_INET, SOCK_STREAM, 0), us = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in a = { 0 }; int al = sizeof a;
+        a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(!bind(ls, (struct sockaddr *)&a, sizeof a) && !listen(ls, 1) && !getsockname(ls, (struct sockaddr *)&a, &al));
+        CHECK(!connect(cs, (struct sockaddr *)&a, sizeof a));
+        SOCKET as = accept(ls, NULL, NULL);
+        struct sockaddr_in ua = { 0 }; int ual = sizeof ua;
+        ua.sin_family = AF_INET; ua.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(!bind(us, (struct sockaddr *)&ua, sizeof ua) && !getsockname(us, (struct sockaddr *)&ua, &ual));
+        DWORD pid = GetCurrentProcessId(), tsz = 0;
+        CHECK(GetExtendedTcpTable(NULL, &tsz, TRUE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) == ERROR_INSUFFICIENT_BUFFER && tsz >= sizeof(DWORD));
+        MIB_TCPTABLE_OWNER_PID *tt = (MIB_TCPTABLE_OWNER_PID *)malloc(tsz + 4096); tsz += 4096;
+        CHECK(GetExtendedTcpTable(tt, &tsz, TRUE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR);
+        int listener = 0, established = 0;
+        for (DWORD i = 0; i < tt->dwNumEntries; i++)
+            if (tt->table[i].dwLocalPort == (DWORD)a.sin_port && tt->table[i].dwState == MIB_TCP_STATE_LISTEN && tt->table[i].dwOwningPid == pid &&
+                tt->table[i].dwLocalAddr == htonl(INADDR_LOOPBACK)) listener++;
+        CHECK(listener == 1);
+        tsz = 0; GetExtendedTcpTable(NULL, &tsz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+        tt = (MIB_TCPTABLE_OWNER_PID *)realloc(tt, tsz + 4096); tsz += 4096;
+        CHECK(GetExtendedTcpTable(tt, &tsz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) == NO_ERROR);
+        for (DWORD i = 0; i < tt->dwNumEntries; i++)
+            if (tt->table[i].dwState == MIB_TCP_STATE_ESTAB && tt->table[i].dwOwningPid == pid &&
+                (tt->table[i].dwLocalPort == (DWORD)a.sin_port || tt->table[i].dwRemotePort == (DWORD)a.sin_port)) established++;
+        CHECK(established == 2);
+        free(tt);
+        DWORD usz = 0; GetExtendedUdpTable(NULL, &usz, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0);
+        MIB_UDPTABLE_OWNER_PID *ut = (MIB_UDPTABLE_OWNER_PID *)malloc(usz + 4096); usz += 4096;
+        CHECK(GetExtendedUdpTable(ut, &usz, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0) == NO_ERROR);
+        int udp = 0;
+        for (DWORD i = 0; i < ut->dwNumEntries; i++) if (ut->table[i].dwLocalPort == (DWORD)ua.sin_port && ut->table[i].dwOwningPid == pid) udp++;
+        CHECK(udp == 1);
+        free(ut);
+        SOCKET l6 = socket(AF_INET6, SOCK_STREAM, 0);
+        struct sockaddr_in6 a6 = { 0 }; int a6l = sizeof a6;
+        a6.sin6_family = AF_INET6; a6.sin6_addr = in6addr_loopback;
+        if (l6 != INVALID_SOCKET && !bind(l6, (struct sockaddr *)&a6, sizeof a6) && !listen(l6, 1) && !getsockname(l6, (struct sockaddr *)&a6, &a6l)) {
+            DWORD t6 = 0; GetExtendedTcpTable(NULL, &t6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            MIB_TCP6TABLE_OWNER_PID *t = (MIB_TCP6TABLE_OWNER_PID *)malloc(t6 + 4096); t6 += 4096;
+            CHECK(GetExtendedTcpTable(t, &t6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR);
+            int v6 = 0;
+            for (DWORD i = 0; i < t->dwNumEntries; i++)
+                if (t->table[i].dwLocalPort == (DWORD)a6.sin6_port && t->table[i].dwOwningPid == pid && t->table[i].ucLocalAddr[15] == 1) v6++;
+            CHECK(v6 == 1);
+            free(t);
+        }
+        CHECK(GetExtendedTcpTable(NULL, &tsz, FALSE, AF_INET6, TCP_TABLE_BASIC_ALL, 0) == ERROR_INVALID_PARAMETER);
+        closesocket(l6); closesocket(as); closesocket(cs); closesocket(ls); closesocket(us);
+    }
 
     WSACleanup();
     if (!fails) printf("IPHLPAPI OK\n");

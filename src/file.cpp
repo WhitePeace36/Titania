@@ -14,6 +14,7 @@
 #include <fnmatch.h>
 #include <strings.h>
 #include <limits.h>
+#include <string>
 
 #define GENERIC_READ    0x80000000u
 #define GENERIC_WRITE   0x40000000u
@@ -297,6 +298,38 @@ static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
     *sz = st.st_size;
     return TRUE;
 }
+/* GetCompressedFileSize: no compression or sparse files to account for: the size on disk is the file size */
+static DWORD compressed_size(const char *path, DWORD *hi)
+{
+    char *u = path ? tt_win_to_unix(path) : nullptr;
+    struct stat st;
+    bool ok = u && !stat(u, &st);
+    free(u);
+    if (!ok) { tt_set_last_error(2); if (hi) *hi = 0; return 0xFFFFFFFF; }
+    if (hi) *hi = (DWORD)((uint64_t)st.st_size >> 32);
+    tt_set_last_error(0);
+    return (DWORD)st.st_size;
+}
+static WINAPI DWORD tt_GetCompressedFileSizeW(const WCHAR *f, DWORD *hi) { char *p = f ? tt_w2u(f, -1) : nullptr; DWORD r = compressed_size(p, hi); free(p); return r; }
+static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return compressed_size(f, hi); }
+/* GetVolumePathName: the drive root ("C:\\") or the UNC share ("\\\\server\\share\\") a path lives on */
+template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
+{
+    if (!p || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::basic_string<C> r;
+    if (p[0] && p[1] == ':') { r += p[0]; r += (C)':'; r += (C)'\\'; }
+    else if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
+        size_t i = 2; int parts = 0;
+        r += (C)'\\'; r += (C)'\\';
+        for (; p[i] && parts < 2; i++) { if (p[i] == '\\' || p[i] == '/') { parts++; r += (C)'\\'; } else r += p[i]; }
+        if (parts < 2) r += (C)'\\';
+    } else r = { (C)'C', (C)':', (C)'\\' };   /* relative paths: the current drive */
+    if (r.size() + 1 > n) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
+    for (size_t i = 0; i <= r.size(); i++) out[i] = i < r.size() ? r[i] : 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetVolumePathNameW(const WCHAR *p, WCHAR *out, DWORD n) { return volume_path(p, out, n); }
+static WINAPI BOOL tt_GetVolumePathNameA(const char *p, char *out, DWORD n) { return volume_path(p, out, n); }
 static WINAPI DWORD tt_GetFileSize(HANDLE h, DWORD *hi)
 {
     LONGLONG s;
@@ -869,6 +902,7 @@ static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const void *b, DWORD n, DWORD *w, 
 static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c) { (void)c; return tt_ReadFile(h, b, n, r, NULL); }
 
 TT_EXPORTS("kernel32", file,
+    TT_X(GetCompressedFileSizeW), TT_X(GetCompressedFileSizeA), TT_X(GetVolumePathNameW), TT_X(GetVolumePathNameA),
     TT_X(GetStdHandle), TT_X(SetStdHandle), TT_X(CreateFileA), TT_X(CreateFileW), TT_X(CreateFile2),
     TT_X(ReadFile), TT_X(WriteFile), TT_X(ReadFileEx), TT_X(WriteFileEx),
     TT_X(SetFilePointer), TT_X(SetFilePointerEx), TT_X(GetFileSize), TT_X(GetFileSizeEx), TT_X(GetFileType), TT_X(FlushFileBuffers),

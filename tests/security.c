@@ -274,6 +274,18 @@ int main(void)
         CHECK(OpenDesktopW(L"NoSuchDesktop", 0, FALSE, GENERIC_ALL) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
     }
 
+    /* GetFileSecurity: size query, then an owner the process user holds */
+    {
+        WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
+        DWORD need = 0;
+        CHECK(!GetFileSecurityW(self, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 20);
+        PSECURITY_DESCRIPTOR fsd = malloc(need);
+        CHECK(GetFileSecurityW(self, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, fsd, need, &need));
+        PSID fowner = NULL; BOOL fdef = FALSE;
+        CHECK(GetSecurityDescriptorOwner(fsd, &fowner, &fdef) && fowner && IsValidSid(fowner));
+        free(fsd);
+        CHECK(!GetFileSecurityW(L"C:\\no\\such\\file", OWNER_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    }
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

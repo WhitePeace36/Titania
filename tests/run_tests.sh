@@ -70,6 +70,11 @@ if command -v openssl >/dev/null; then
     run "Schannel (SSPI TLS client: handshake, stream messages, certificates)" "SCHANNEL OK" ../titania schannel.exe "$(cat $TLSPORT)"
     kill $TLSPID 2>/dev/null; rm -f "$TLSPORT"
 else skip schannel "no openssl command for the test certificate"; fi
+# Authenticode: a copy of hello.exe signed with a throwaway certificate, one with a changed byte
+if command -v openssl >/dev/null && python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed.exe 2>/dev/null; then
+    python3 -I -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[0x400]^=1; open(sys.argv[2],'wb').write(d)" $T/signed.exe $T/tampered.exe
+    run "Authenticode (WinVerifyTrust, CryptQueryObject, signer info)" "AUTHENTICODE OK" env TITANIA_STRICT=1 ../titania authenticode.exe signed.exe tampered.exe hello.exe
+else skip authenticode "no openssl command to sign the test program"; fi
 # audio: WASAPI into PulseAudio/PipeWire; with pulseaudio installed a private server with a null
 # sink is started and the sink's monitor is recorded to prove the tone actually arrived
 APID=

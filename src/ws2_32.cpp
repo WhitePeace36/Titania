@@ -314,7 +314,7 @@ static void update_interest(tt_sock *s)
     LONG act = s->ev && !s->quiet ? (s->mask & s->enabled) : 0;
     uint32_t want = 0;
     if (s->state == ST_LISTENING) { if (act & WS_FD_ACCEPT) want |= EPOLLIN; }
-    else if (s->state == ST_CONNECTING) { if (act & WS_FD_CONNECT) want |= EPOLLOUT; }
+    else if (s->state == ST_CONNECTING) { if (s->ev) want |= EPOLLOUT; }   /* completion changes what is watched, whatever the mask */
     else if ((s->type != SOCK_STREAM || s->state == ST_CONNECTED) && !s->dead) {
         if (!s->rd_eof) {
             if (act & WS_FD_READ) want |= EPOLLIN;
@@ -449,6 +449,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out)
     if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, out);
     if (e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) run_queue(s, s->wq, out);
     LONG fire = 0;
+    bool was_connecting = s->state == ST_CONNECTING;
     if (s->state == ST_CONNECTING) {
         if (e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) {
             int err = 0; socklen_t l = sizeof err; getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l);
@@ -474,8 +475,9 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out)
     }
     if (s->ev) {
         LONG f = fire & s->mask & s->enabled;
+        if (tt_debug > 1) TT_TRACE("socket fd %d: epoll %#x fire %#x mask %#x enabled %#x\n", fd, e, (unsigned)fire, (unsigned)s->mask, (unsigned)s->enabled);
         if (f) { s->recorded |= f; s->enabled &= ~f; signal_event(s->ev); }
-        else {   /* readiness the app has not consumed yet (unread data, a hangup): stop listening until it acts */
+        else if (!(was_connecting && s->state != ST_CONNECTING)) {   /* readiness the app has not consumed yet (unread data, a hangup): stop listening until it acts */
             uint32_t ops = (s->rq.empty() ? 0u : (uint32_t)(EPOLLIN | EPOLLRDHUP)) | (s->wq.empty() ? 0u : (uint32_t)EPOLLOUT);
             if (e & ((s->armed & ~ops) | EPOLLERR | EPOLLHUP)) s->quiet = true;
         }
@@ -876,6 +878,7 @@ static WINAPI int tt_recv(SOCKET h, char *b, int len, int flags)
         iovec v = { b + got, want - got };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
+        if (tt_debug > 1) TT_TRACE("recv(%p fd %d, %d) -> %zd%s\n", (void *)h, r.fd, len, k, k < 0 ? strerror(errno) : "");
         if (k < 0) { if (got) break; return fail(); }
         got += (size_t)k;
         if (!(flags & 8) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
@@ -1449,6 +1452,7 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
     pthread_mutex_lock(&s->m);
     tt_object *old = s->ev;
     s->ev = e; s->mask = mask; s->enabled = 0x3FF; s->recorded = 0; s->quiet = false;
+    if (tt_debug > 1) TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
     memset(s->errs, 0, sizeof s->errs);
     s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
     update_interest(s);
@@ -1462,6 +1466,7 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     if (!ne) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     pthread_mutex_lock(&r.s->m);
     ne->lNetworkEvents = r.s->recorded;
+    if (tt_debug > 1 && r.s->recorded) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)r.s->recorded);
     for (int i = 0; i < 10; i++) ne->iErrorCode[i] = (r.s->recorded >> i) & 1 ? r.s->errs[i] : 0;
     r.s->recorded = 0;
     if (ev) k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent")(ev);   /* under the lock: a new event cannot slip between */

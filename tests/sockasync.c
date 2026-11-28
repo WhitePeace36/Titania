@@ -248,10 +248,34 @@ static void misc(void)
     CHECK(closesocket((SOCKET)GetCurrentThread()) == SOCKET_ERROR && WSAGetLastError() == WSAENOTSOCK);
 }
 
+/* connect in progress, then only FD_READ|FD_CLOSE selected (Battle.net's pattern): completion is
+ * still noticed, and the reply signals FD_READ */
+static void event_select_switch(void)
+{
+    struct sockaddr_in a; SOCKET l = listener(&a);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    WSAEVENT ce = WSACreateEvent();
+    CHECK(WSAEventSelect(c, ce, FD_CONNECT | FD_WRITE | FD_CLOSE) == 0);
+    int r = connect(c, (struct sockaddr *)&a, sizeof a);
+    CHECK(r == 0 || WSAGetLastError() == WSAEWOULDBLOCK);
+    CHECK(WSAEventSelect(c, NULL, 0) == 0);
+    CHECK(WSAEventSelect(c, ce, FD_READ | FD_OOB | FD_CLOSE) == 0);
+    SOCKET s = accept(l, NULL, NULL);
+    CHECK(send(s, "reply", 5, 0) == 5);
+    CHECK(WSAWaitForMultipleEvents(1, &ce, FALSE, 3000, FALSE) == WSA_WAIT_EVENT_0);
+    WSANETWORKEVENTS ne; CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 && (ne.lNetworkEvents & FD_READ));
+    char buf[8]; CHECK(recv(c, buf, sizeof buf, 0) == 5);
+    closesocket(s);
+    CHECK(WSAWaitForMultipleEvents(1, &ce, FALSE, 3000, FALSE) == WSA_WAIT_EVENT_0);
+    CHECK(WSAEnumNetworkEvents(c, ce, &ne) == 0 && (ne.lNetworkEvents & FD_CLOSE));
+    closesocket(c); closesocket(l); WSACloseEvent(ce);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
     event_select();
+    event_select_switch();
     completion_port();
     extensions();
     routines_and_udp();

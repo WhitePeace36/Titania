@@ -21,6 +21,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -787,8 +789,140 @@ static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
     fclose(f);
     return r;
 }
+
+/* ---- connection tables: /proc/net/{tcp,tcp6,udp,udp6}, owners from /proc/<pid>/fd ---- */
+/* GetExtendedTcpTable / GetExtendedUdpTable / GetTcpTable / GetUdpTable. Programs find their own
+ * helper processes' ports this way (Battle.net's setup looks for its Update Agent's listener).
+ * Addresses and ports in network byte order, states as MIB_TCP_STATE; process IDs are host PIDs,
+ * like Titania's GetCurrentProcessId. Owners are found for the user's own processes. */
+namespace {
+struct conn { bool v6; uint8_t laddr[16], raddr[16]; uint32_t lport, rport, state, scope, pid; unsigned long inode; };
+DWORD mib_state(unsigned st)
+{
+    static const DWORD map[] = { 0, 5, 3, 4, 6, 7, 11, 1, 8, 10, 2, 9 };   /* Linux TCP_* -> MIB_TCP_STATE */
+    return st < sizeof map / sizeof map[0] ? map[st] : 1;
+}
+void hex_addr(const char *h, bool v6, uint8_t *out)
+{
+    memset(out, 0, 16);
+    int words = v6 ? 4 : 1;
+    for (int w = 0; w < words; w++) {   /* each 32-bit word printed in host (little-endian) order */
+        char b[9]; memcpy(b, h + w * 8, 8); b[8] = 0;
+        uint32_t v = (uint32_t)strtoul(b, nullptr, 16);
+        memcpy(out + w * 4, &v, 4);
+    }
+}
+void read_proc_net(const char *file, bool v6, bool tcp, std::vector<conn> &out)
+{
+    FILE *f = fopen(file, "r");
+    if (!f) return;
+    char line[512];
+    if (!fgets(line, sizeof line, f)) { fclose(f); return; }
+    while (fgets(line, sizeof line, f)) {
+        char la[64], ra[64]; unsigned st; unsigned long inode;
+        if (sscanf(line, "%*d: %63s %63s %x %*s %*s %*s %*d %*d %lu", la, ra, &st, &inode) != 4) continue;
+        conn c = {};
+        c.v6 = v6;
+        char *lp = strchr(la, ':'), *rp = strchr(ra, ':');
+        if (!lp || !rp) continue;
+        *lp++ = 0; *rp++ = 0;
+        hex_addr(la, v6, c.laddr); hex_addr(ra, v6, c.raddr);
+        c.lport = htons((uint16_t)strtoul(lp, nullptr, 16)); c.rport = htons((uint16_t)strtoul(rp, nullptr, 16));
+        c.state = tcp ? mib_state(st) : 0;
+        c.inode = inode;
+        out.push_back(c);
+    }
+    fclose(f);
+}
+/* socket inode -> owning pid, for the processes we may look into */
+void find_owners(std::vector<conn> &v)
+{
+    if (v.empty()) return;
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    while (dirent *e = readdir(d)) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        char path[64]; snprintf(path, sizeof path, "/proc/%s/fd", e->d_name);
+        DIR *fd = opendir(path);
+        if (!fd) continue;
+        while (dirent *x = readdir(fd)) {
+            char l[96], t[64];
+            snprintf(l, sizeof l, "%s/%s", path, x->d_name);
+            ssize_t n = readlink(l, t, sizeof t - 1);
+            if (n <= 8 || strncmp(t, "socket:[", 8)) continue;
+            t[n] = 0;
+            unsigned long ino = strtoul(t + 8, nullptr, 10);
+            for (conn &c : v) if (c.inode == ino) c.pid = (uint32_t)atoi(e->d_name);
+        }
+        closedir(fd);
+    }
+    closedir(d);
+}
+bool by_local(const conn &a, const conn &b)
+{
+    int r = memcmp(a.laddr, b.laddr, 16);
+    if (r) return r < 0;
+    if (ntohs((uint16_t)a.lport) != ntohs((uint16_t)b.lport)) return ntohs((uint16_t)a.lport) < ntohs((uint16_t)b.lport);
+    r = memcmp(a.raddr, b.raddr, 16);
+    return r ? r < 0 : ntohs((uint16_t)a.rport) < ntohs((uint16_t)b.rport);
+}
+std::vector<conn> connections(bool tcp, bool v6, bool owners)
+{
+    std::vector<conn> v;
+    read_proc_net(tcp ? (v6 ? "/proc/net/tcp6" : "/proc/net/tcp") : (v6 ? "/proc/net/udp6" : "/proc/net/udp"), v6, tcp, v);
+    if (owners) find_owners(v);
+    return v;
+}
+DWORD put_table(void *buf, DWORD *size, const std::vector<conn> &rows, size_t rowsz, size_t align, void (*row)(const conn &, BYTE *))
+{
+    if (!size) return ERROR_INVALID_PARAMETER;
+    size_t head = align > 4 ? align : 4, need = head + rowsz * rows.size();
+    if (!buf || *size < need) { *size = (DWORD)need; return 122 /* ERROR_INSUFFICIENT_BUFFER */; }
+    memset(buf, 0, need);
+    *(DWORD *)buf = (DWORD)rows.size();
+    for (size_t i = 0; i < rows.size(); i++) row(rows[i], (BYTE *)buf + head + rowsz * i);
+    *size = (DWORD)need;
+    return 0;
+}
+void put32(BYTE *p, size_t off, uint32_t v) { memcpy(p + off, &v, 4); }
+/* MIB_TCPROW(_OWNER_PID/_OWNER_MODULE): state, local addr, local port, remote addr, remote port, pid */
+void tcp4_row(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 4); put32(p, 8, c.lport); memcpy(p + 12, c.raddr, 4); put32(p, 16, c.rport); put32(p, 20, c.pid); }
+/* MIB_TCP6ROW_OWNER_PID: local addr, scope, port, remote addr, scope, port, state, pid */
+void tcp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, c.pid); }
+void udp4_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 4); put32(p, 4, c.lport); put32(p, 8, c.pid); }
+void udp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); put32(p, 24, c.pid); }
+} // namespace
+
+static WINAPI DWORD tt_GetExtendedTcpTable(void *buf, DWORD *size, BOOL order, ULONG af, int cls, ULONG reserved)
+{
+    (void)reserved;
+    if (af != AF_INET && af != 23 /* AF_INET6 */) return ERROR_INVALID_PARAMETER;
+    bool v6 = af != AF_INET;
+    if (cls < 0 || cls > 8 || (v6 && cls < 3)) return ERROR_INVALID_PARAMETER;   /* IPv6 has only the owner classes */
+    int kind = cls % 3;   /* 0 listeners, 1 connections, 2 all */
+    std::vector<conn> all = connections(true, v6, cls >= 3), rows;
+    for (const conn &c : all) if (kind == 2 || (kind == 0) == (c.state == 2 /* LISTEN */)) rows.push_back(c);
+    if (order) std::sort(rows.begin(), rows.end(), by_local);
+    bool module = cls >= 6;   /* OWNER_MODULE rows: + creation time and 16 module words */
+    if (!v6) return put_table(buf, size, rows, cls < 3 ? 20 : module ? 160 : 24, module ? 8 : 4, tcp4_row);
+    return put_table(buf, size, rows, module ? 192 : 56, module ? 8 : 4, tcp6_row);
+}
+static WINAPI DWORD tt_GetExtendedUdpTable(void *buf, DWORD *size, BOOL order, ULONG af, int cls, ULONG reserved)
+{
+    (void)reserved;
+    if ((af != AF_INET && af != 23) || cls < 0 || cls > 2) return ERROR_INVALID_PARAMETER;
+    bool v6 = af != AF_INET;
+    std::vector<conn> rows = connections(false, v6, cls >= 1);
+    if (order) std::sort(rows.begin(), rows.end(), by_local);
+    bool module = cls == 2;
+    if (!v6) return put_table(buf, size, rows, cls == 0 ? 8 : module ? 160 : 12, module ? 8 : 4, udp4_row);
+    return put_table(buf, size, rows, module ? 176 : 28, module ? 8 : 4, udp6_row);
+}
+static WINAPI DWORD tt_GetTcpTable(void *buf, DWORD *size, BOOL order) { return tt_GetExtendedTcpTable(buf, size, order, AF_INET, 2 /* TCP_TABLE_BASIC_ALL */, 0); }
+static WINAPI DWORD tt_GetUdpTable(void *buf, DWORD *size, BOOL order) { return tt_GetExtendedUdpTable(buf, size, order, AF_INET, 0, 0); }
+
 TT_EXPORTS("iphlpapi", iphlpapi,
-    TT_X(SendARP),
+    TT_X(SendARP), TT_X(GetExtendedTcpTable), TT_X(GetExtendedUdpTable), TT_X(GetTcpTable), TT_X(GetUdpTable),
     TT_X(GetAdaptersAddresses), TT_X(GetAdaptersInfo), TT_X(GetIfTable2), TT_X(GetIfTable2Ex), TT_X(FreeMibTable), TT_X(GetIfEntry2),
     TT_X(GetIfEntry2Ex), TT_X(GetNumberOfInterfaces), TT_X(GetInterfaceInfo), TT_X(GetIpAddrTable), TT_X(GetNetworkParams),
     TT_X(if_nametoindex), TT_X(if_indextoname), TT_X(ConvertInterfaceIndexToLuid), TT_X(ConvertInterfaceLuidToIndex),

@@ -61,6 +61,16 @@ int main(void) {
     GetModuleFileNameW(NULL, mod, MAX_PATH);
     if (!QueryFullProcessImageNameW(GetCurrentProcess(), 0, img, &isz) || wcscmp(img, mod) || isz != wcslen(mod)) { printf("QueryFullProcessImageNameW '%ls' %lu\n", img, isz); ok2 = 0; }
     if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, img, &tiny) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) { printf("QueryFullProcessImageNameW small buffer\n"); ok2 = 0; }
+    /* volume roots and on-disk sizes */
+    WCHAR vol[MAX_PATH];
+    if (!GetVolumePathNameW(L"C:\\windows\\system32\\x.dll", vol, MAX_PATH) || wcscmp(vol, L"C:\\")) { printf("GetVolumePathNameW '%ls'\n", vol); ok2 = 0; }
+    if (!GetVolumePathNameW(L"\\\\srv\\share\\dir\\f", vol, MAX_PATH) || wcscmp(vol, L"\\\\srv\\share\\")) { printf("GetVolumePathNameW UNC '%ls'\n", vol); ok2 = 0; }
+    HANDLE cf = CreateFileA("csize.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD cw; WriteFile(cf, "0123456789", 10, &cw, NULL); CloseHandle(cf);
+    DWORD chi = 1;
+    if (GetCompressedFileSizeW(L"csize.txt", &chi) != 10 || chi) { printf("GetCompressedFileSizeW\n"); ok2 = 0; }
+    if (GetCompressedFileSizeW(L"no-such-file.txt", NULL) != INVALID_FILE_SIZE || GetLastError() != ERROR_FILE_NOT_FOUND) { printf("GetCompressedFileSizeW missing\n"); ok2 = 0; }
+    DeleteFileA("csize.txt");
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 ? "FILES OK" : "FILES FAIL");
     return 0;
 }

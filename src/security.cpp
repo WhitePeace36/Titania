@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 #include "com.h"
 #include <ctype.h>
@@ -614,6 +615,26 @@ static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, 
 static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, void *o, void *g, void *d, void *s) { (void)n; return tt_SetSecurityInfo(NULL, type, what, o, g, d, s); }
 static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, void *sd) { (void)h; (void)what; (void)sd; return TRUE; }
 static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, void *sd) { (void)f; (void)what; (void)sd; return TRUE; }
+/* GetFileSecurity: what GetSecurityInfo reports (the user owns it, a NULL DACL), self-relative */
+static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWORD *need)
+{
+    (void)what;
+    char *u = path ? tt_win_to_unix(path) : nullptr;
+    struct stat st;
+    bool ok = u && !stat(u, &st);
+    free(u);
+    if (!ok) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return FALSE; }
+    sid_buf us = user_sid(); DWORD ul = sid_len(us.b), total = 20 + ul;
+    if (need) *need = total;
+    if (!sd || len < total) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
+    memset(sd, 0, total);
+    sd[0] = 1; *(WORD *)(sd + 2) = 0x8000 | 0x4;   /* SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL) */
+    *(DWORD *)(sd + 4) = 20; memcpy(sd + 20, us.b, ul);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetFileSecurityW(const WCHAR *f, DWORD what, BYTE *sd, DWORD len, DWORD *need)
+{ char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = file_security(p, what, sd, len, need); free(p); return r; }
+static WINAPI BOOL tt_GetFileSecurityA(const char *f, DWORD what, BYTE *sd, DWORD len, DWORD *need) { return file_security(f, what, sd, len, need); }
 /* SDDL strings: a self-relative descriptor with the owner and a DACL present but empty of restrictions */
 static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorW(const WCHAR *s, DWORD rev, void **out, DWORD *len)
 {
@@ -1165,7 +1186,7 @@ TT_EXPORTS("advapi32", security,
     TT_X(SetSecurityDescriptorGroup), TT_X(SetSecurityDescriptorSacl), TT_X(InitializeAcl), TT_X(AddAccessAllowedAce),
     TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddMandatoryAce), TT_X(GetAce), TT_X(IsValidAcl),
     TT_X(GetSecurityInfo), TT_X(GetNamedSecurityInfoW), TT_X(GetNamedSecurityInfoA), TT_X(SetSecurityInfo),
-    TT_X(SetNamedSecurityInfoW), TT_X(SetKernelObjectSecurity), TT_X(SetFileSecurityW),
+    TT_X(SetNamedSecurityInfoW), TT_X(SetKernelObjectSecurity), TT_X(SetFileSecurityW), TT_X(GetFileSecurityW), TT_X(GetFileSecurityA),
     TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorW), TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorA),
     TT_X(SetEntriesInAclW), TT_X(EventWrite), TT_X(EventWriteEx), TT_X(EventWriteString), TT_X(EventActivityIdControl),
     TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),
