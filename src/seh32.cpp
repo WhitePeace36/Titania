@@ -121,6 +121,32 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     tt_exit_process((int)rec->ExceptionCode);
 }
 
+/* Like RtlpExecuteHandlerForException, every handler runs with a registration record of the
+ * dispatcher's own on top of the chain. MSVC's x86 runtime depends on it: _UnwindNestedFrames
+ * takes fs:[0] as "the dispatcher's record", unwinds, and links that record back on top
+ * (saved->Next = fs:[0]; fs:[0] = saved), and _JumpToContinuation pops it again. Without the
+ * record it relinks an application frame, which points at itself when the catching function is
+ * the top frame, and the next exception loops forever. A nested exception raised inside a
+ * handler meets the record and is told which frame was being handled (ExceptionNestedException). */
+#define EXCEPTION_NESTED_CALL 0x10
+struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
+static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
+{
+    (void)ctx;
+    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+    *(EXCEPTION_REGISTRATION_RECORD **)dc = ((nest_record *)frame)->frame;
+    return ExceptionNestedException;
+}
+static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **dc)
+{
+    nest_record n;
+    n.r.Next = chain_head(); n.r.Handler = nested_handler; n.frame = f;
+    chain_set(&n.r);
+    EXCEPTION_DISPOSITION r = f->Handler(rec, f, ctx, dc);
+    chain_set(((volatile nest_record *)&n)->r.Next);   /* the handler may have relinked it (see above) */
+    return r;
+}
+
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     if (tt_debug) {
@@ -137,10 +163,17 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         }
     }
     if (call_veh(veh_list, rec, ctx) == -1) { call_veh(vch_list, rec, ctx); restore_context(ctx); }
+    EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
         if (!frame_ok(f)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         void *dispatcher = nullptr;
-        EXCEPTION_DISPOSITION r = f->Handler(rec, f, ctx, &dispatcher);
+        EXCEPTION_DISPOSITION r = call_handler(f, rec, ctx, &dispatcher);
+        if (f == nested) { rec->ExceptionFlags &= ~EXCEPTION_NESTED_CALL; nested = nullptr; }
+        if (r == ExceptionNestedException) {
+            rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
+            if ((uintptr_t)dispatcher > (uintptr_t)nested) nested = (EXCEPTION_REGISTRATION_RECORD *)dispatcher;
+            continue;
+        }
         if (r == ExceptionContinueExecution) {
             if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                 EXCEPTION_RECORD nr = { STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
