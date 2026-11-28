@@ -51,8 +51,9 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **GDI**: DCs, DIBs, blits/ROPs, shapes, regions, paths, mapping modes, alpha, FreeType text; window DCs presented through `wl_shm` | ✅ |
 | **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control | ✅ |
 | user32 resources (strings, menus, accelerators), clipboard (in-process), version resources, pdh counters | ✅ |
+| Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, `LISTBOX`, scroll bars, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ (dialog manager, `BUTTON`/`EDIT`/`STATIC`: roadmap) |
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
-| **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through Wine's wined3d on Titania's OpenGL | ✅ (32-bit Vulkan/DXVK: in progress) |
+| **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through Wine's wined3d on Titania's OpenGL; Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
 | MSVC runtime builtins, Media Foundation, IME, Wayland clipboard | ❌ roadmap |
 
 ## Build

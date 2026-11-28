@@ -291,13 +291,25 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
   `fs:[0]` chain; `RtlUnwind`, `RaiseException`, contexts and `setjmp` in `seh_asm.S`. The kernel
   restores `esp` from `REG_ESP` of the sigcontext.
 - Built with `-mincoming-stack-boundary=2`: Windows only guarantees 4-byte stack alignment on x86.
-- Unimplemented imports return like `cdecl` functions (the argument count of an unknown stdcall
-  import is unknown; Wine's .spec files could provide it).
+- Unimplemented stdcall imports pop their arguments (`ret N`): the sizes come from Wine's .spec
+  files (`gen/gen_stub_args.py` -> `src/stub_args.inc`).
+- msvcrt's x86 exception helpers (`src/msvcrt_eh32.cpp`) for programs linked against the system
+  msvcrt.dll: `_except_handler3/4`, `_local_unwind2/4`, `__CxxFrameHandler3`, `_CxxThrowException`,
+  rethrow, `type_info`. After a catch block the function's saved ESP is put back, as MSVC's
+  `CallCatchBlock` does (catch funclets overwrite it). `tests/msvceh32.cpp` is built by clang for
+  `i686-pc-windows-msvc` without a CRT, so it exercises exactly these helpers.
+- Vulkan (`gen/gen_vulkan32.py`, `src/vulkan32.h`): MSVC aligns 64-bit members to 8 bytes and the
+  Linux i386 ABI to 4, so 172 structures differ. The generator lays out every structure of the
+  vendored headers for both ABIs and emits member programs (copy, inline struct, struct array with
+  its count member, array of struct pointers, pNext); an interpreter converts parameters in and
+  outputs back per call, using an arena. Thunks are stdcall (VKAPI_CALL on x86). Array lengths come
+  from the naming convention (`stageCount`/`pStages`, or the count directly before the pointer).
+  Unions are copied verbatim, so the extensions that select a union member through another field
+  (descriptor heap/buffer, acceleration structures, device-generated commands) are not offered to
+  32-bit programs.
 - Direct3D 8/9: Wine's wined3d DLLs (from a Wine/Proton install, via `TITANIA_DLL_PATH`) on
   Titania's OpenGL; they need the adapter-level D3DKMT calls (`misc.cpp`).
-- Not done: 32-bit Vulkan (structures with 64-bit members differ between Windows and Linux on
-  i386 and need generated converters), so DXVK x86 does not run yet; msvcrt's x86 SEH helpers
-  (`_except_handler3`, `__CxxFrameHandler`) for programs linked against the system msvcrt.dll.
+- DXVK x86 runs on the converted Vulkan bridge (d3d8/9/10/11).
 
 ## 9. CRT
 
@@ -503,7 +515,7 @@ screenshot pixel checks for GDI and OpenGL):
 5. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
    on the WASAPI layer; audio capture; `IAudioEndpointVolume` (VLC asks for it).
 6. Windows.Gaming.Input, DirectInput 8, raw HID; `winmm` joysticks.
-7. 32-bit applications (WoW64-style thunking in the loader and the Vulkan bridge).
+7. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
 8. Media Foundation, IME (`text-input-v3`), Wayland clipboard (`wl_data_device`), custom
    cursor images, GL in child windows at their offset, `WGL_ARB_pbuffer`.
 9. Per-object locks for waits and signals (`tt_sync_lock` is global; BENCHMARKS.md).

@@ -14,7 +14,10 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
+#include "vulkan32.h"      /* 32-bit: struct conversion declarations */
 #include "vk_thunks.inc"
+#define VK32_IMPLEMENTATION
+#include "vulkan32.h"
 
 static void *libvk;
 static PFN_vkGetInstanceProcAddr host_gipa;
@@ -64,6 +67,18 @@ static bool hidden_ext(const char *n)
         "VK_KHR_display_swapchain", "VK_EXT_direct_mode_display", "VK_EXT_display_surface_counter", "VK_EXT_display_control",
         "VK_KHR_get_display_properties2", "VK_EXT_image_drm_format_modifier", "VK_EXT_external_memory_acquire_unmodified", NULL };
     for (int i = 0; hide[i]; i++) if (!strcmp(n, hide[i])) return true;
+#ifndef __x86_64__
+    /* 32-bit: these extensions pass structures through unions whose active member depends on another
+     * field (descriptor data, acceleration structure geometry, indirect execution sets); the layout
+     * conversion copies unions verbatim, so they are not offered. DXVK falls back to descriptor sets. */
+    static const char *const hide32[] = {
+        "VK_EXT_descriptor_heap", "VK_EXT_descriptor_buffer", "VK_ARM_tensors", "VK_EXT_device_generated_commands",
+        "VK_NV_cluster_acceleration_structure", "VK_KHR_acceleration_structure", "VK_KHR_ray_tracing_pipeline",
+        "VK_KHR_ray_query", "VK_KHR_ray_tracing_maintenance1", "VK_KHR_ray_tracing_position_fetch",
+        "VK_NV_ray_tracing_motion_blur", "VK_NV_partitioned_acceleration_structure", "VK_NV_displacement_micromap",
+        "VK_EXT_opacity_micromap", "VK_NV_ray_tracing_linear_swept_spheres", NULL };
+    for (int i = 0; hide32[i]; i++) if (!strcmp(n, hide32[i])) return true;
+#endif
     return false;
 }
 static bool hidden_func(const char *n)
@@ -168,7 +183,15 @@ typedef struct { void *cb; void *user; } cb_wrap;
 static VkBool32 VKAPI_PTR utils_tramp(VkDebugUtilsMessageSeverityFlagBitsEXT s, VkDebugUtilsMessageTypeFlagsEXT t, const VkDebugUtilsMessengerCallbackDataEXT *d, void *u)
 {
     cb_wrap *w = ((cb_wrap*)u); tt_ensure_thread();
+#ifndef __x86_64__   /* the callback data (object names with 64-bit handles) in the Windows layout */
+    vk32_arena ar; vk32_arena_init(&ar);
+    const VkDebugUtilsMessengerCallbackDataEXT *wd = (const VkDebugUtilsMessengerCallbackDataEXT *)vk32_to_win(&ar, VK32_S_VkDebugUtilsMessengerCallbackDataEXT, d, 1);
+    VkBool32 r = ((ms_utils_cb)w->cb)(s, t, wd, w->user);
+    vk32_arena_free(&ar);
+    return r;
+#else
     return ((ms_utils_cb)w->cb)(s, t, d, w->user);
+#endif
 }
 static VkBool32 VKAPI_PTR report_tramp(VkDebugReportFlagsEXT f, VkDebugReportObjectTypeEXT ot, uint64_t o, size_t l, int32_t c, const char *p, const char *m, void *u)
 {

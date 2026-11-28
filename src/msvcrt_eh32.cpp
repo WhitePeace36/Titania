@@ -1,0 +1,373 @@
+/*
+ * msvcrt's x86 exception-handling helpers (32-bit runtime only). Programs built with MSVC against
+ * the system msvcrt.dll import them; newer ones link their own copies (vcruntime) or use DW2.
+ *
+ * SEH (__try/__except/__finally), VC6 frame layout, registration record at ebp-0x10:
+ *   [ebp-0x18] saved esp  [ebp-0x14] EXCEPTION_POINTERS*  [ebp-0x10] Next  [ebp-0xC] handler
+ *   [ebp-0x08] scope table (eh4: XOR security cookie)  [ebp-0x04] try level  [ebp] caller's ebp
+ *   - _except_handler3 / _except_handler4_common: walk the scope table from the current try level;
+ *     a filter runs with the function's ebp; EXECUTE_HANDLER unwinds globally (RtlUnwind) and
+ *     locally (__finally blocks of inner levels), then jumps into the __except block with the
+ *     function's esp and ebp. Top level is -1 (eh3) / -2 (eh4).
+ *   - _local_unwind2/4, _global_unwind2, _abnormal_termination, _EH_prolog.
+ *
+ * C++ (/EH): the compiler's thunk loads the function's FuncInfo into eax and jumps to
+ * __CxxFrameHandler(3). Frame: registration record, try level (+8), the function's ebp (+12);
+ * the saved esp is at frame-4.
+ *   - A thrown object arrives as exception 0xE06D7363 { magic, object, ThrowInfo }. The handler
+ *     finds a try block covering the current level and a catch whose type matches one of the
+ *     thrown type's catchable types (by mangled name, honouring const/volatile and references;
+ *     catch(...) takes anything, also SEH exceptions unless the function is /EHs-synchronous),
+ *     copies the object into the catch variable (memcpy, copy constructor, virtual bases),
+ *     unwinds globally and locally (destructors of the unwind map), runs the catch block with
+ *     the function's ebp, destroys the object unless it was rethrown, and continues at the
+ *     address the catch block returned.
+ *   - _CxxThrowException, rethrow (throw;), __CxxDetectRethrow, __CxxExceptionFilter,
+ *     __CxxQueryExceptionSize, and msvcrt's type_info members and vtable.
+ */
+#ifndef __x86_64__
+#include "titania.h"
+
+#define EH_NONCONTINUABLE 0x01
+#define EH_UNWINDING      0x02
+#define EH_EXIT_UNWIND    0x04
+#define CXX_EXCEPTION     0xE06D7363u
+#define CXX_MAGIC_1       0x19930520u
+#define CXX_MAGIC_2       0x19930521u
+#define CXX_MAGIC_3       0x19930522u
+#define TYPE_FLAG_CONST     1
+#define TYPE_FLAG_VOLATILE  2
+#define TYPE_FLAG_REFERENCE 8
+#define CLASS_IS_SIMPLE_TYPE          1
+#define CLASS_HAS_VIRTUAL_BASE_CLASS  4
+#define FUNC_DESCR_SYNCHRONOUS 1
+
+extern "C" WINAPI void tt_RtlUnwind(void *, void *, EXCEPTION_RECORD *, void *);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
+/* ------------------------------------------------------------------ assembly helpers */
+
+extern "C" DWORD call_ebp_func(void *func, void *ebp);
+extern "C" void __attribute__((noreturn)) jump_to_handler(void *handler, void *ebp, void *esp);
+extern "C" void __attribute__((noreturn)) continue_after_catch(void *frame, void *addr);
+__asm__(
+    ".text\n"
+    /* DWORD call_ebp_func(void *func, void *ebp): call a code block of a function with its ebp */
+    ".globl call_ebp_func\n"
+    "call_ebp_func:\n"
+    "    pushl %ebp\n"
+    "    pushl %ebx\n"
+    "    pushl %esi\n"
+    "    pushl %edi\n"
+    "    movl 20(%esp), %eax\n"
+    "    movl 24(%esp), %ebp\n"
+    "    call *%eax\n"
+    "    popl %edi\n"
+    "    popl %esi\n"
+    "    popl %ebx\n"
+    "    popl %ebp\n"
+    "    ret\n"
+    /* noreturn jump_to_handler(handler, ebp, esp) */
+    ".globl jump_to_handler\n"
+    "jump_to_handler:\n"
+    "    movl 4(%esp), %eax\n"
+    "    movl 12(%esp), %ecx\n"
+    "    movl 8(%esp), %ebp\n"
+    "    movl %ecx, %esp\n"
+    "    jmp *%eax\n"
+    /* noreturn continue_after_catch(frame, addr): esp = frame[-1], ebp = &frame->ebp */
+    ".globl continue_after_catch\n"
+    "continue_after_catch:\n"
+    "    movl 4(%esp), %edx\n"
+    "    movl 8(%esp), %eax\n"
+    "    movl -4(%edx), %esp\n"
+    "    leal 12(%edx), %ebp\n"
+    "    jmp *%eax\n"
+    /* __CxxFrameHandler(rec, frame, ctx, dispatch) with the FuncInfo in eax */
+    ".globl tt___CxxFrameHandler\n"
+    "tt___CxxFrameHandler:\n"
+    "    pushl %eax\n"
+    "    pushl 20(%esp)\n"
+    "    pushl 20(%esp)\n"
+    "    pushl 20(%esp)\n"
+    "    pushl 20(%esp)\n"
+    "    call cxx_frame_handler\n"
+    "    addl $20, %esp\n"
+    "    ret\n"
+    /* _EH_prolog: the standard frame setup helper of older MSVC code (eax: handler) */
+    ".globl tt__EH_prolog\n"
+    "tt__EH_prolog:\n"
+    "    pushl $-1\n"
+    "    pushl %eax\n"
+    "    movl %fs:0, %eax\n"
+    "    pushl %eax\n"
+    "    movl 12(%esp), %eax\n"
+    "    movl %esp, %fs:0\n"
+    "    movl %ebp, 12(%esp)\n"
+    "    leal 12(%esp), %ebp\n"
+    "    pushl %eax\n"
+    "    ret\n");
+extern "C" EXCEPTION_DISPOSITION tt___CxxFrameHandler(EXCEPTION_RECORD *, void *, CONTEXT *, void *);
+extern "C" void tt__EH_prolog(void);
+
+/* ------------------------------------------------------------------ SEH: _except_handler3/4 */
+
+struct scope_entry { int prev; void *filter; void *handler; };
+struct seh_frame { EXCEPTION_REGISTRATION_RECORD reg; void *scopetable; int trylevel; DWORD ebp; };
+struct eh4_scopetable { DWORD gs_off, gs_xor, eh_off, eh_xor; scope_entry rec[1]; };
+
+static inline void *frame_ebp(seh_frame *f) { return &f->ebp; }
+static inline void *frame_esp(seh_frame *f) { return *(void **)((char *)f - 8); }   /* [ebp-0x18] */
+
+/* run the __finally blocks from the current level down to (excluding) 'stop' */
+static void local_unwind(seh_frame *f, const scope_entry *table, int stop, int top)
+{
+    while (f->trylevel != top && f->trylevel != stop) {
+        const scope_entry *e = &table[f->trylevel];
+        f->trylevel = e->prev;
+        if (!e->filter && e->handler) call_ebp_func(e->handler, frame_ebp(f));
+    }
+}
+static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CONTEXT *ctx, const scope_entry *table, int top)
+{
+    if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) { local_unwind(f, table, top, top); return ExceptionContinueSearch; }
+    EXCEPTION_POINTERS ep = { rec, ctx };
+    *(EXCEPTION_POINTERS **)((char *)f - 4) = &ep;   /* GetExceptionInformation() */
+    if (tt_debug > 1) TT_TRACE("except_handler3: code %#x frame %p trylevel %d\n", rec->ExceptionCode, (void *)f, f->trylevel);
+    for (int level = f->trylevel; level != top; level = table[level].prev) {
+        const scope_entry *e = &table[level];
+        if (!e->filter) continue;   /* a __finally */
+        LONG r = (LONG)call_ebp_func(e->filter, frame_ebp(f));
+        if (tt_debug > 1) TT_TRACE("except_handler3: level %d filter %p -> %d\n", level, e->filter, (int)r);
+        if (r < 0) return ExceptionContinueExecution;   /* EXCEPTION_CONTINUE_EXECUTION */
+        if (r > 0) {                                    /* EXCEPTION_EXECUTE_HANDLER */
+            tt_RtlUnwind(&f->reg, NULL, rec, NULL);
+            local_unwind(f, table, level, top);
+            f->trylevel = e->prev;
+            jump_to_handler(e->handler, frame_ebp(f), frame_esp(f));
+        }
+    }
+    return ExceptionContinueSearch;
+}
+static CDECL EXCEPTION_DISPOSITION tt__except_handler3(EXCEPTION_RECORD *rec, seh_frame *f, CONTEXT *ctx, void *dispatch)
+{
+    (void)dispatch;
+    return seh_handler(rec, f, ctx, (const scope_entry *)f->scopetable, -1);
+}
+static CDECL EXCEPTION_DISPOSITION tt__except_handler4_common(ULONG_PTR *cookie, void (*check)(ULONG_PTR), EXCEPTION_RECORD *rec,
+                                                              seh_frame *f, CONTEXT *ctx, void *dispatch)
+{
+    (void)check; (void)dispatch;
+    const eh4_scopetable *t = (const eh4_scopetable *)((ULONG_PTR)f->scopetable ^ *cookie);
+    return seh_handler(rec, f, ctx, t->rec, -2);
+}
+static CDECL void tt__local_unwind2(seh_frame *f, int trylevel) { local_unwind(f, (const scope_entry *)f->scopetable, trylevel, -1); }
+static CDECL void tt__local_unwind4(ULONG_PTR *cookie, seh_frame *f, int trylevel)
+{
+    const eh4_scopetable *t = (const eh4_scopetable *)((ULONG_PTR)f->scopetable ^ *cookie);
+    local_unwind(f, t->rec, trylevel, -2);
+}
+static CDECL void tt__global_unwind2(EXCEPTION_REGISTRATION_RECORD *f) { tt_RtlUnwind(f, NULL, NULL, NULL); }
+static CDECL int tt__abnormal_termination(void) { return 0; }
+
+/* ------------------------------------------------------------------ C++ */
+
+struct type_info_ { const void *vtable; char *name; char mangled[1]; };
+struct this_ptr_offsets { int this_offset, vbase_descr, vbase_offset; };
+struct cxx_type_info { UINT flags; const type_info_ *type_info; this_ptr_offsets offsets; UINT size; void *copy_ctor; };
+struct cxx_type_info_table { UINT count; const cxx_type_info *info[3]; };
+struct cxx_exception_type { UINT flags; void *destructor; void *custom_handler; const cxx_type_info_table *type_info_table; };
+struct unwind_info { int prev; void *handler; };
+struct catchblock_info { UINT flags; const type_info_ *type_info; int offset; void *handler; };
+struct tryblock_info { int start_level, end_level, catch_level; UINT catchblock_count; const catchblock_info *catchblock; };
+struct cxx_function_descr { UINT magic, unwind_count; const unwind_info *unwind_table; UINT tryblock_count; const tryblock_info *tryblock;
+                            UINT ipmap_count; const void *ipmap; const void *expect_list; UINT flags; };
+struct cxx_frame { EXCEPTION_REGISTRATION_RECORD reg; int trylevel; DWORD ebp; };
+
+typedef void (__attribute__((thiscall)) *copy_ctor_t)(void *dst, const void *src);
+typedef void (__attribute__((thiscall)) *copy_ctor_vb_t)(void *dst, const void *src, int vbase);
+typedef void (__attribute__((thiscall)) *dtor_t)(void *obj);
+
+/* the exception being handled by a running catch block of this thread (for "throw;") */
+static __thread EXCEPTION_RECORD *cur_rec;
+static __thread bool cur_rethrown;
+
+static void *get_this_pointer(const this_ptr_offsets *off, void *object)
+{
+    if (!object) return NULL;
+    char *o = (char *)object;
+    if (off->vbase_descr >= 0) {
+        o += off->vbase_descr;
+        o += *(int *)(*(char **)o + off->vbase_offset);
+    }
+    return o + off->this_offset;
+}
+static bool is_cxx(const EXCEPTION_RECORD *rec)
+{
+    return rec->ExceptionCode == CXX_EXCEPTION && rec->NumberParameters == 3 &&
+           rec->ExceptionInformation[0] >= CXX_MAGIC_1 && rec->ExceptionInformation[0] <= CXX_MAGIC_3;
+}
+static const cxx_type_info *find_caught_type(const cxx_exception_type *exc, const catchblock_info *cb)
+{
+    for (UINT i = 0; i < exc->type_info_table->count; i++) {
+        const cxx_type_info *t = exc->type_info_table->info[i];
+        if (!cb->type_info) return t;   /* catch(...) */
+        if (cb->type_info != t->type_info && strcmp(cb->type_info->mangled, t->type_info->mangled)) continue;
+        /* a const/volatile object cannot bind to a less qualified catch */
+        if ((cb->flags & TYPE_FLAG_CONST) < (exc->flags & TYPE_FLAG_CONST)) continue;
+        if ((cb->flags & TYPE_FLAG_VOLATILE) < (exc->flags & TYPE_FLAG_VOLATILE)) continue;
+        return t;
+    }
+    return NULL;
+}
+static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb, const cxx_type_info *t)
+{
+    if (!cb->type_info || !cb->type_info->mangled[0] || !cb->offset) return;
+    void **dest = (void **)((char *)&f->ebp + cb->offset);
+    if (cb->flags & TYPE_FLAG_REFERENCE) *dest = get_this_pointer(&t->offsets, object);
+    else if (t->flags & CLASS_IS_SIMPLE_TYPE) {
+        memmove(dest, object, t->size);
+        if (t->size == sizeof(void *)) *dest = get_this_pointer(&t->offsets, *dest);   /* a pointer: adjust to the base */
+    } else if (t->copy_ctor) {
+        void *src = get_this_pointer(&t->offsets, object);
+        if (t->flags & CLASS_HAS_VIRTUAL_BASE_CLASS) ((copy_ctor_vb_t)t->copy_ctor)(dest, src, 1);
+        else ((copy_ctor_t)t->copy_ctor)(dest, src);
+    } else memmove(dest, get_this_pointer(&t->offsets, object), t->size);
+}
+static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last)
+{
+    int level = f->trylevel;
+    while (level != last && level >= 0 && (UINT)level < d->unwind_count) {
+        const unwind_info *u = &d->unwind_table[level];
+        level = u->prev;
+        f->trylevel = level;
+        if (u->handler) call_ebp_func(u->handler, &f->ebp);
+    }
+    f->trylevel = last;
+}
+
+extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_frame *f, CONTEXT *ctx, void *dispatch,
+                                                   const cxx_function_descr *d)
+{
+    (void)ctx; (void)dispatch;
+    UINT magic = d->magic & 0x1FFFFFFF;
+    if (magic < CXX_MAGIC_1 || magic > CXX_MAGIC_3) return ExceptionContinueSearch;
+    if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) {
+        if (d->unwind_count) cxx_local_unwind(f, d, -1);
+        return ExceptionContinueSearch;
+    }
+    if (!d->tryblock_count) return ExceptionContinueSearch;
+    bool cxx = is_cxx(rec);
+    const cxx_exception_type *exc = cxx ? (const cxx_exception_type *)rec->ExceptionInformation[2] : NULL;
+    if (cxx && !exc) return ExceptionContinueSearch;
+    if (!cxx && magic >= CXX_MAGIC_3 && (d->flags & FUNC_DESCR_SYNCHRONOUS)) return ExceptionContinueSearch;   /* /EHs */
+    int trylevel = f->trylevel;
+    for (UINT i = 0; i < d->tryblock_count; i++) {
+        const tryblock_info *tb = &d->tryblock[i];
+        if (trylevel < tb->start_level || trylevel > tb->end_level) continue;
+        for (UINT j = 0; j < tb->catchblock_count; j++) {
+            const catchblock_info *cb = &tb->catchblock[j];
+            const cxx_type_info *t = NULL;
+            if (cxx) { if (!(t = find_caught_type(exc, cb))) continue; }
+            else if (cb->type_info) continue;   /* SEH exceptions: only catch(...) */
+            void *object = cxx ? (void *)rec->ExceptionInformation[1] : NULL;
+            if (cxx) copy_exception(object, f, cb, t);
+            tt_RtlUnwind(&f->reg, NULL, rec, NULL);
+            cxx_local_unwind(f, d, tb->start_level);
+            f->trylevel = tb->end_level + 1;
+            /* the record lives in this (abandoned) dispatch frame: keep a copy for "throw;" */
+            EXCEPTION_RECORD saved = *rec;
+            EXCEPTION_RECORD *prev = cur_rec; bool prev_rethrown = cur_rethrown;
+            cur_rec = &saved; cur_rethrown = false;
+            /* catch funclets (clang's, MSVC's nested handling) store their own esp in the saved-esp slot;
+             * like MSVC's CallCatchBlock, put the function's back before continuing there */
+            void *saved_esp = ((void **)f)[-1];
+            void *addr = (void *)(uintptr_t)call_ebp_func(cb->handler, &f->ebp);
+            ((void **)f)[-1] = saved_esp;
+            bool rethrown = cur_rethrown;
+            cur_rec = prev; cur_rethrown = prev_rethrown;
+            if (cxx && !rethrown && exc->destructor && object) ((dtor_t)exc->destructor)(object);
+            continue_after_catch(f, addr);
+        }
+    }
+    return ExceptionContinueSearch;
+}
+
+static WINAPI void tt__CxxThrowException(void *object, const cxx_exception_type *type)
+{
+    if (!type) {   /* throw; */
+        if (!cur_rec) { tt_log("throw; outside a catch block: terminate\n"); tt_exit_process(3); }
+        cur_rethrown = true;
+        tt_RaiseException(cur_rec->ExceptionCode, cur_rec->ExceptionFlags, cur_rec->NumberParameters, cur_rec->ExceptionInformation);
+        return;
+    }
+    ULONG_PTR args[3] = { CXX_MAGIC_1, (ULONG_PTR)object, (ULONG_PTR)type };
+    tt_RaiseException(CXX_EXCEPTION, EH_NONCONTINUABLE, 3, args);
+}
+static CDECL BOOL tt___CxxDetectRethrow(EXCEPTION_POINTERS *ep)
+{
+    if (!ep || !ep->ExceptionRecord || !is_cxx(ep->ExceptionRecord)) return FALSE;
+    if (!ep->ExceptionRecord->ExceptionInformation[2] && cur_rec) { *ep->ExceptionRecord = *cur_rec; return TRUE; }
+    return cur_rec && cur_rec->ExceptionInformation[1] == ep->ExceptionRecord->ExceptionInformation[1];
+}
+/* /EHa filters: does the exception match catch type 'ti' (NULL: any)? */
+static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ep, const type_info_ *ti, int flags, void **copy)
+{
+    if (!ep || !is_cxx(ep->ExceptionRecord)) return 0;
+    const cxx_exception_type *exc = (const cxx_exception_type *)ep->ExceptionRecord->ExceptionInformation[2];
+    if (!exc) return 0;
+    catchblock_info cb = { (UINT)flags, ti, 0, NULL };
+    const cxx_type_info *t = find_caught_type(exc, &cb);
+    if (!t) return 0;
+    if (copy && ti) {
+        void *obj = (void *)ep->ExceptionRecord->ExceptionInformation[1];
+        if (flags & TYPE_FLAG_REFERENCE) *copy = get_this_pointer(&t->offsets, obj);
+        else memmove(copy, get_this_pointer(&t->offsets, obj), t->size);
+    }
+    return 1;   /* EXCEPTION_EXECUTE_HANDLER */
+}
+static CDECL unsigned tt___CxxQueryExceptionSize(void) { return sizeof(EXCEPTION_RECORD) + sizeof(void *); }
+static CDECL BOOL tt___uncaught_exception(void) { return FALSE; }
+
+/* ------------------------------------------------------------------ type_info (msvcrt exports) */
+
+static void __attribute__((thiscall)) ti_dtor(type_info_ *ti) { free(ti->name); ti->name = NULL; }
+static void *__attribute__((thiscall)) ti_vector_dtor(type_info_ *ti, unsigned flags)
+{
+    ti_dtor(ti);
+    if (flags & 1) free(ti);
+    return ti;
+}
+static const void *type_info_vtable[2] = { (void *)ti_vector_dtor, NULL };   /* ??_7type_info@@6B@ (data) */
+static const char *__attribute__((thiscall)) ti_raw_name(type_info_ *ti) { return ti->mangled; }
+/* undecorated name: ".?AVFoo@@" -> "class Foo", ".?AUBar@@" -> "struct Bar"; others as stored */
+static const char *__attribute__((thiscall)) ti_name(type_info_ *ti)
+{
+    if (ti->name) return ti->name;
+    const char *m = ti->mangled;
+    char buf[256];
+    if (!strncmp(m, ".?AV", 4) || !strncmp(m, ".?AU", 4)) {
+        const char *e = strstr(m + 4, "@@");
+        int n = e ? (int)(e - (m + 4)) : (int)strlen(m + 4);
+        snprintf(buf, sizeof buf, "%s %.*s", m[3] == 'V' ? "class" : "struct", n, m + 4);
+    } else snprintf(buf, sizeof buf, "%s", m);
+    char *s = strdup(buf);
+    char *expected = NULL;
+    if (!__atomic_compare_exchange_n(&ti->name, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(s);
+    return ti->name;
+}
+static int __attribute__((thiscall)) ti_eq(type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->mangled, b->mangled); }
+static int __attribute__((thiscall)) ti_ne(type_info_ *a, const type_info_ *b) { return !ti_eq(a, b); }
+static int __attribute__((thiscall)) ti_before(type_info_ *a, const type_info_ *b) { return strcmp(a->mangled, b->mangled) < 0; }
+
+TT_EXPORTS("msvcrt", eh32,
+    TT_X(_except_handler3), { "_except_handler2", (void *)tt__except_handler3 }, TT_X(_except_handler4_common),
+    TT_X(_local_unwind2), TT_X(_local_unwind4), TT_X(_global_unwind2), TT_X(_abnormal_termination), TT_X(_EH_prolog),
+    TT_X(_CxxThrowException), TT_X(__CxxFrameHandler), { "__CxxFrameHandler2", (void *)tt___CxxFrameHandler },
+    { "__CxxFrameHandler3", (void *)tt___CxxFrameHandler }, TT_X(__CxxDetectRethrow), TT_X(__CxxExceptionFilter),
+    TT_X(__CxxQueryExceptionSize), TT_X(__uncaught_exception),
+    { "??_7type_info@@6B@", (void *)type_info_vtable }, { "??1type_info@@UAE@XZ", (void *)ti_dtor },
+    { "?raw_name@type_info@@QBEPBDXZ", (void *)ti_raw_name }, { "?name@type_info@@QBEPBDXZ", (void *)ti_name },
+    { "??8type_info@@QBEHABV0@@Z", (void *)ti_eq }, { "??9type_info@@QBEHABV0@@Z", (void *)ti_ne },
+    { "?before@type_info@@QBEHABV1@@Z", (void *)ti_before })
+#endif
