@@ -17,6 +17,7 @@
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
 #include <openssl/bn.h>
+#include <openssl/pkcs7.h>
 #include <wctype.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -882,6 +883,10 @@ static WINAPI const CERT_CONTEXT_ *tt_CertFindCertificateInStore(void *s, DWORD 
             m = b && b->cbData == n.cbData && !memcmp(b->pbData, n.pbData, n.cbData);
             break;
         }
+        case 0xB0000: { const CERT_INFO_ *ci = (const CERT_INFO_ *)para;                         /* SUBJECT_CERT: issuer + serial */
+            m = ci && ci->Issuer.cbData == x->info.Issuer.cbData && !memcmp(ci->Issuer.pbData, x->info.Issuer.pbData, ci->Issuer.cbData) &&
+                ci->SerialNumber.cbData == x->info.SerialNumber.cbData && !memcmp(ci->SerialNumber.pbData, x->info.SerialNumber.pbData, ci->SerialNumber.cbData);
+            break; }
         case 0xD0000: { const CERT_CONTEXT_ *o = (const CERT_CONTEXT_ *)para; m = o && o->cbCertEncoded == c->cbCertEncoded && !memcmp(o->pbCertEncoded, c->pbCertEncoded, c->cbCertEncoded); break; }
         default: break;
         }
@@ -1133,8 +1138,6 @@ static WINAPI BOOL tt_CryptStringToBinaryW(const WCHAR *s, DWORD n, DWORD flags,
     return string_to_binary(a, flags, out, cb, skip, used);
 }
 /* ASN.1 encoding/decoding and object queries need a full CryptoAPI ASN.1 layer */
-static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD eft, DWORD f, DWORD *et, DWORD *ct, DWORD *ft, void **s, void **m, const void **c)
-{ (void)t; (void)o; (void)ect; (void)eft; (void)f; (void)et; (void)ct; (void)ft; if (s) *s = NULL; if (m) *m = NULL; if (c) *c = NULL; tt_set_last_error((DWORD)CRYPT_E_NO_MATCH); return FALSE; }
 static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD e, const char *t, const BYTE *d, DWORD n, DWORD f, void *p, void *o, DWORD *l)
 { (void)e; (void)t; (void)d; (void)n; (void)f; (void)p; (void)o; (void)l; tt_set_last_error((DWORD)CRYPT_E_ASN1_BADTAG); return FALSE; }
 static WINAPI BOOL tt_CryptDecodeObject(DWORD e, const char *t, const BYTE *d, DWORD n, DWORD f, void *o, DWORD *l)
@@ -1215,8 +1218,422 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(void **p, const WCHAR *n, DWORD 
 static WINAPI LONG tt_NCryptFreeObject(void *o) { (void)o; return 0; }
 static WINAPI LONG tt_NCryptOpenKey(void *p, void **k, const WCHAR *n, DWORD s, DWORD f) { (void)p; (void)n; (void)s; (void)f; if (k) *k = NULL; return (LONG)0x80090016 /* NTE_BAD_KEYSET */; }
 static WINAPI LONG tt_NCryptIsKeyHandle(void *k) { (void)k; return FALSE; }
-static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data) { (void)h; (void)action; (void)data; return TRUST_E_NOSIGNATURE; }
-static WINAPI LONG tt_WinVerifyTrustEx(HWND h, const GUID *action, void *data) { (void)h; (void)action; (void)data; return TRUST_E_NOSIGNATURE; }
+
+
+/* ================================================================== Authenticode and PKCS#7 messages */
+/* WinVerifyTrust checks a PE file's embedded signature: the image hash (the file without its
+ * checksum, its security directory entry and the signature) against the digest in the signed
+ * SpcIndirectDataContent, the signer's messageDigest attribute against that content, and the
+ * signature over the authenticated attributes. The chain to a trusted root is checked against
+ * the host's CA store but not enforced: the roots Windows uses for code signing are mostly not
+ * in Linux CA bundles. CryptQueryObject and CryptMsgGetParam expose the signature the way
+ * programs read the publisher (signer info, certificates). */
+namespace {
+struct crypt_msg { DWORD magic = 0x4D534743; PKCS7 *p7 = nullptr; std::vector<unsigned char> der; };
+crypt_msg *as_msg(void *h) { crypt_msg *m = (crypt_msg *)h; return m && m->magic == 0x4D534743 ? m : nullptr; }
+crypt_msg *msg_from_der(const unsigned char *d, size_t n)
+{
+    const unsigned char *p = d;
+    PKCS7 *p7 = d2i_PKCS7(NULL, &p, (long)n);
+    if (!p7) return nullptr;
+    if (!PKCS7_type_is_signed(p7)) { PKCS7_free(p7); return nullptr; }
+    crypt_msg *m = new crypt_msg;
+    m->p7 = p7; m->der.assign(d, d + n);
+    return m;
+}
+uint32_t rd32(const std::vector<unsigned char> &f, size_t o) { return o + 4 <= f.size() ? (uint32_t)f[o] | f[o + 1] << 8 | f[o + 2] << 16 | (uint32_t)f[o + 3] << 24 : 0; }
+uint16_t rd16(const std::vector<unsigned char> &f, size_t o) { return o + 2 <= f.size() ? (uint16_t)(f[o] | f[o + 1] << 8) : 0; }
+/* the PE's security directory: offset of its entry, the certificate table, the PKCS#7 inside */
+bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig)
+{
+    if (f.size() < 0x40 || f[0] != 'M' || f[1] != 'Z') return false;
+    uint32_t pe = rd32(f, 0x3c);
+    if ((size_t)pe + 24 + 96 > f.size() || memcmp(&f[pe], "PE\0\0", 4)) return false;
+    uint16_t magic = rd16(f, pe + 24);
+    size_t dd = pe + 24 + (magic == 0x20b ? 112 : 96);
+    *dir = dd + 4 * 8;   /* IMAGE_DIRECTORY_ENTRY_SECURITY */
+    *off = rd32(f, *dir); *len = rd32(f, *dir + 4);
+    if (!*off || *len < 8 || (size_t)*off + *len > f.size()) return false;
+    uint32_t wl = rd32(f, *off);
+    if (rd16(f, *off + 6) != 2 /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */ || wl < 8 || wl > *len) return false;
+    if (sig) sig->assign(f.begin() + *off + 8, f.begin() + *off + wl);
+    return true;
+}
+bool pe_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out)
+{
+    size_t dir; uint32_t off, len;
+    if (!pe_signature(f, &dir, &off, &len, nullptr)) return false;
+    size_t cks = rd32(f, 0x3c) + 24 + 64;   /* OptionalHeader.CheckSum */
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(c, md, NULL);
+    EVP_DigestUpdate(c, f.data(), cks);
+    EVP_DigestUpdate(c, f.data() + cks + 4, dir - (cks + 4));
+    EVP_DigestUpdate(c, f.data() + dir + 8, off - (dir + 8));
+    if ((size_t)off + len < f.size()) EVP_DigestUpdate(c, f.data() + off + len, f.size() - off - len);
+    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    EVP_DigestFinal_ex(c, h, &hl);
+    EVP_MD_CTX_free(c);
+    out.assign(h, h + hl);
+    return true;
+}
+/* the signed content: DER of SpcIndirectDataContent (Authenticode) or the data octets */
+bool signed_content(PKCS7 *p7, std::vector<unsigned char> &der, bool *whole = nullptr)
+{
+    PKCS7 *c = p7->d.sign->contents;
+    if (!c) return false;
+    if (whole) *whole = true;   /* digest over all the bytes (CMS: an OCTET STRING), or over the SEQUENCE's value (Authenticode) */
+    if (c->d.other && c->d.other->type == V_ASN1_OCTET_STRING && !PKCS7_type_is_data(c)) {
+        ASN1_STRING *o = c->d.other->value.octet_string;
+        der.assign(ASN1_STRING_get0_data(o), ASN1_STRING_get0_data(o) + asn1_len(o));
+        return true;
+    }
+    if (PKCS7_type_is_data(c) && c->d.data) { der.assign(ASN1_STRING_get0_data(c->d.data), ASN1_STRING_get0_data(c->d.data) + asn1_len(c->d.data)); return true; }
+    if (c->d.other && c->d.other->type == V_ASN1_SEQUENCE) {
+        ASN1_STRING *s = c->d.other->value.sequence;
+        der.assign(ASN1_STRING_get0_data(s), ASN1_STRING_get0_data(s) + asn1_len(s));
+        if (whole) *whole = false;
+        return true;
+    }
+    return false;
+}
+/* SpcIndirectDataContent ::= SEQUENCE { data SpcAttributeTypeAndOptionalValue, messageDigest DigestInfo } */
+bool indirect_digest(const std::vector<unsigned char> &der, const EVP_MD **md, std::vector<unsigned char> &dig)
+{
+    const unsigned char *p = der.data(), *end = p + der.size();
+    long l; int tag, cls;
+    if (ASN1_get_object(&p, &l, &tag, &cls, end - p) & 0x80 || tag != V_ASN1_SEQUENCE) return false;
+    const unsigned char *q = p;   /* first element: skip */
+    if (ASN1_get_object(&q, &l, &tag, &cls, end - q) & 0x80) return false;
+    q += l;
+    if (ASN1_get_object(&q, &l, &tag, &cls, end - q) & 0x80 || tag != V_ASN1_SEQUENCE) return false;   /* DigestInfo */
+    const unsigned char *di_end = q + l;
+    X509_ALGOR *alg = d2i_X509_ALGOR(NULL, &q, di_end - q);
+    if (!alg) return false;
+    const ASN1_OBJECT *obj; X509_ALGOR_get0(&obj, NULL, NULL, alg);
+    *md = EVP_get_digestbyobj(obj);
+    X509_ALGOR_free(alg);
+    ASN1_OCTET_STRING *os = d2i_ASN1_OCTET_STRING(NULL, &q, di_end - q);
+    if (!os || !*md) { ASN1_OCTET_STRING_free(os); return false; }
+    dig.assign(ASN1_STRING_get0_data(os), ASN1_STRING_get0_data(os) + asn1_len(os));
+    ASN1_OCTET_STRING_free(os);
+    return true;
+}
+/* the signer's checks: messageDigest over the content's value bytes, signature over the attributes */
+long verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
+{
+    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
+    if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
+    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
+    X509 *signer = X509_find_by_issuer_and_serial(p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
+    if (!signer) return 0x800B0100;
+    if (signer_out) *signer_out = signer;
+    const EVP_MD *md = EVP_get_digestbyobj(si->digest_alg->algorithm);
+    if (!md) return 0x80096010;
+    /* the content's value: without the outer tag and length */
+    const unsigned char *p = content.data(); long l = (long)content.size(); int tag, cls;
+    if (!whole && ASN1_get_object(&p, &l, &tag, &cls, (long)content.size()) & 0x80) return 0x80096010;
+    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    EVP_Digest(p, (size_t)l, h, &hl, md, NULL);
+    const ASN1_OCTET_STRING *want = PKCS7_digest_from_attributes(si->auth_attr);
+    if (!want || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl)) return 0x80096010;   /* TRUST_E_BAD_DIGEST */
+    unsigned char *abuf = NULL;
+    int alen = ASN1_item_i2d((ASN1_VALUE *)si->auth_attr, &abuf, ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    int ok = alen > 0 && EVP_DigestVerifyInit(c, NULL, md, NULL, X509_get0_pubkey(signer)) == 1 &&
+             EVP_DigestVerify(c, ASN1_STRING_get0_data(si->enc_digest), (size_t)asn1_len(si->enc_digest), abuf, (size_t)alen) == 1;
+    EVP_MD_CTX_free(c);
+    OPENSSL_free(abuf);
+    return ok ? 0 : 0x80096010;
+}
+bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out)
+{
+    std::string w = wstr8(path);
+    char *u = tt_win_to_unix(w.c_str());
+    if (!u) return false;
+    int fd = open(u, O_RDONLY | O_CLOEXEC);
+    free(u);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size > (off_t)1 << 31) { close(fd); return false; }
+    out.resize((size_t)st.st_size);
+    size_t got = 0;
+    while (got < out.size()) { ssize_t r = read(fd, out.data() + got, out.size() - got); if (r <= 0) break; got += (size_t)r; }
+    close(fd);
+    out.resize(got);
+    return true;
+}
+/* WinVerifyTrust on one file: 0 or a TRUST_E_* code */
+long verify_pe(const std::vector<unsigned char> &f, const std::string &name)
+{
+    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
+    if (!pe_signature(f, &dir, &off, &len, &sig)) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
+    crypt_msg *m = msg_from_der(sig.data(), sig.size());
+    if (!m) return 0x80096010;
+    std::vector<unsigned char> content, want, have;
+    const EVP_MD *md = nullptr;
+    long r = 0;
+    bool whole = true;
+    if (!signed_content(m->p7, content, &whole) || !indirect_digest(content, &md, want)) r = 0x80096010;
+    else if (!pe_image_hash(f, md, have) || have != want) r = 0x80096010;   /* the file was changed after signing */
+    X509 *signer = nullptr;
+    if (!r) r = verify_signer(m->p7, content, whole, &signer);
+    if (!r && signer && tt_debug) {   /* the chain: reported, not enforced (see above) */
+        X509_STORE *trust = X509_STORE_new();
+        cert_store *root = system_store("ROOT");
+        { tt::ScopedLock l(root->lock); for (cert *c : root->certs) X509_STORE_add_cert(trust, c->x); }
+        X509_STORE_CTX *ctx = X509_STORE_CTX_new();
+        X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert);
+        X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
+        X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_NO_CHECK_TIME);
+        int ok = X509_verify_cert(ctx);
+        char sub[256]; X509_NAME_oneline(X509_get_subject_name(signer), sub, sizeof sub);
+        TT_TRACE("WinVerifyTrust(%s): signed by %s, chain %s\n", name.c_str(), sub, ok == 1 ? "trusted" : X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx)));
+        X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
+    }
+    if (r) TT_TRACE("WinVerifyTrust(%s): %#lx\n", name.c_str(), r);
+    PKCS7_free(m->p7); delete m;
+    return r;
+}
+
+/* building CryptoAPI structures in the caller's buffer: a size pass (base NULL), then a fill pass */
+struct packer {
+    BYTE *base; size_t cap, pos = 0;
+    void *take(size_t n, size_t align)
+    {
+        pos = (pos + align - 1) & ~(align - 1);
+        void *p = base && pos + n <= cap ? base + pos : nullptr;
+        pos += n;
+        return p;
+    }
+    BYTE *bytes(const unsigned char *d, size_t n) { BYTE *p = (BYTE *)take(n ? n : 1, 1); if (p && n) memcpy(p, d, n); return n ? p : nullptr; }
+    char *str(const std::string &s) { return (char *)bytes((const unsigned char *)s.c_str(), s.size() + 1); }
+};
+struct ATTR_ { char *pszObjId; DWORD cValue; BLOB_ *rgValue; };
+struct ATTRS_ { DWORD cAttr; ATTR_ *rgAttr; };
+struct SIGNER_INFO_ { DWORD dwVersion; BLOB_ Issuer, SerialNumber; ALGID_ HashAlgorithm, HashEncryptionAlgorithm; BLOB_ EncryptedHash; ATTRS_ AuthAttrs, UnauthAttrs; };
+std::string oid_text(const ASN1_OBJECT *o) { char b[128]; OBJ_obj2txt(b, sizeof b, o, 1); return b; }
+void pack_blob(packer &pk, BLOB_ *b, const unsigned char *d, size_t n) { BYTE *p = pk.bytes(d, n); if (b) { b->cbData = (DWORD)n; b->pbData = p; } }
+std::vector<unsigned char> le_serial(const ASN1_INTEGER *sn)
+{
+    BIGNUM *bn = ASN1_INTEGER_to_BN(sn, NULL);
+    std::vector<unsigned char> s(BN_num_bytes(bn) ? BN_num_bytes(bn) : 1);
+    BN_bn2bin(bn, s.data()); BN_free(bn);
+    if (s[0] & 0x80) s.insert(s.begin(), 0);
+    return std::vector<unsigned char>(s.rbegin(), s.rend());
+}
+void pack_algid(packer &pk, ALGID_ *a, const X509_ALGOR *alg)
+{
+    const ASN1_OBJECT *o; int pt; const void *pv; X509_ALGOR_get0(&o, &pt, &pv, alg);
+    char *s = pk.str(oid_text(o));
+    std::vector<unsigned char> par;
+    if (pt != V_ASN1_UNDEF) {
+        ASN1_TYPE *t = ASN1_TYPE_new(); ASN1_TYPE_set1(t, pt, pv);
+        unsigned char *d = NULL; int n = i2d_ASN1_TYPE(t, &d);
+        if (n > 0) par.assign(d, d + n);
+        OPENSSL_free(d); ASN1_TYPE_free(t);
+    }
+    BYTE *pp = par.empty() ? nullptr : pk.bytes(par.data(), par.size());
+    if (a) { a->pszObjId = s; a->Parameters.cbData = (DWORD)par.size(); a->Parameters.pbData = pp; }
+}
+void pack_attrs(packer &pk, ATTRS_ *out, STACK_OF(X509_ATTRIBUTE) *attrs)
+{
+    int n = attrs ? sk_X509_ATTRIBUTE_num(attrs) : 0;
+    ATTR_ *arr = (ATTR_ *)pk.take(sizeof(ATTR_) * (n ? n : 1), sizeof(void *));
+    if (out) { out->cAttr = (DWORD)n; out->rgAttr = n ? arr : nullptr; }
+    for (int i = 0; i < n; i++) {
+        X509_ATTRIBUTE *a = sk_X509_ATTRIBUTE_value(attrs, i);
+        int nv = X509_ATTRIBUTE_count(a);
+        char *oid = pk.str(oid_text(X509_ATTRIBUTE_get0_object(a)));
+        BLOB_ *vals = (BLOB_ *)pk.take(sizeof(BLOB_) * (nv ? nv : 1), sizeof(void *));
+        if (arr) { arr[i].pszObjId = oid; arr[i].cValue = (DWORD)nv; arr[i].rgValue = vals; }
+        for (int k = 0; k < nv; k++) {
+            unsigned char *d = NULL; int dl = i2d_ASN1_TYPE(X509_ATTRIBUTE_get0_type(a, k), &d);
+            pack_blob(pk, vals ? &vals[k] : nullptr, d, dl > 0 ? (size_t)dl : 0);
+            OPENSSL_free(d);
+        }
+    }
+}
+size_t pack_signer_info(packer &pk, PKCS7_SIGNER_INFO *si)
+{
+    SIGNER_INFO_ *s = (SIGNER_INFO_ *)pk.take(sizeof(SIGNER_INFO_), sizeof(void *));
+    if (s) memset(s, 0, sizeof *s);
+    if (s) s->dwVersion = (DWORD)ASN1_INTEGER_get(si->version);
+    unsigned char *d = NULL; int dl = i2d_X509_NAME(si->issuer_and_serial->issuer, &d);
+    pack_blob(pk, s ? &s->Issuer : nullptr, d, dl > 0 ? (size_t)dl : 0); OPENSSL_free(d);
+    std::vector<unsigned char> sn = le_serial(si->issuer_and_serial->serial);
+    pack_blob(pk, s ? &s->SerialNumber : nullptr, sn.data(), sn.size());
+    pack_algid(pk, s ? &s->HashAlgorithm : nullptr, si->digest_alg);
+    pack_algid(pk, s ? &s->HashEncryptionAlgorithm : nullptr, si->digest_enc_alg);
+    pack_blob(pk, s ? &s->EncryptedHash : nullptr, ASN1_STRING_get0_data(si->enc_digest), (size_t)asn1_len(si->enc_digest));
+    pack_attrs(pk, s ? &s->AuthAttrs : nullptr, si->auth_attr);
+    pack_attrs(pk, s ? &s->UnauthAttrs : nullptr, si->unauth_attr);
+    return pk.pos;
+}
+size_t pack_signer_cert_info(packer &pk, PKCS7_SIGNER_INFO *si)
+{
+    CERT_INFO_ *ci = (CERT_INFO_ *)pk.take(sizeof(CERT_INFO_), sizeof(void *));
+    if (ci) memset(ci, 0, sizeof *ci);
+    unsigned char *d = NULL; int dl = i2d_X509_NAME(si->issuer_and_serial->issuer, &d);
+    pack_blob(pk, ci ? &ci->Issuer : nullptr, d, dl > 0 ? (size_t)dl : 0); OPENSSL_free(d);
+    std::vector<unsigned char> sn = le_serial(si->issuer_and_serial->serial);
+    pack_blob(pk, ci ? &ci->SerialNumber : nullptr, sn.data(), sn.size());
+    return pk.pos;
+}
+/* fill or size: the usual (pvData, pcbData) protocol */
+template <class F> BOOL fill(void *buf, DWORD *len, F build)
+{
+    if (!len) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
+    packer sz{ nullptr, 0 };
+    size_t need = build(sz);
+    if (!buf) { *len = (DWORD)need; return TRUE; }
+    if (*len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+    memset(buf, 0, need);
+    packer pk{ (BYTE *)buf, *len };
+    build(pk);
+    *len = (DWORD)need;
+    return TRUE;
+}
+cert_store *store_of_msg(crypt_msg *m)
+{
+    cert_store *s = new cert_store();
+    STACK_OF(X509) *certs = m->p7->d.sign->cert;
+    for (int i = 0; certs && i < sk_X509_num(certs); i++) {
+        unsigned char *d = NULL; int dl = i2d_X509(sk_X509_value(certs, i), &d);
+        if (dl > 0) if (cert *c = cert_from_der(d, (DWORD)dl)) { c->ctx.hCertStore = s; s->certs.push_back(c); }
+        OPENSSL_free(d);
+    }
+    return s;
+}
+} // namespace
+
+static WINAPI BOOL tt_CryptMsgGetParam(void *h, DWORD type, DWORD index, void *buf, DWORD *len)
+{
+    crypt_msg *m = as_msg(h);
+    if (!m) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
+    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
+    int nsig = sis ? sk_PKCS7_SIGNER_INFO_num(sis) : 0;
+    STACK_OF(X509) *certs = m->p7->d.sign->cert;
+    int ncert = certs ? sk_X509_num(certs) : 0;
+    auto dword = [&](DWORD v) { return fill(buf, len, [&](packer &p) { DWORD *d = (DWORD *)p.take(4, 4); if (d) *d = v; return p.pos; }); };
+    auto bytes = [&](const unsigned char *d, size_t n) { return fill(buf, len, [&](packer &p) { p.bytes(d, n); return p.pos; }); };
+    switch (type) {
+    case 1: return dword(2);                       /* CMSG_TYPE_PARAM: CMSG_SIGNED */
+    case 5: return dword((DWORD)nsig);             /* CMSG_SIGNER_COUNT_PARAM */
+    case 11: return dword((DWORD)ncert);           /* CMSG_CERT_COUNT_PARAM */
+    case 2: { std::vector<unsigned char> c; if (!signed_content(m->p7, c)) break;   /* CMSG_CONTENT_PARAM: the eContent value */
+              const unsigned char *p = c.data(); long l; int t, cl;
+              if (!PKCS7_type_is_data(m->p7->d.sign->contents) && !(ASN1_get_object(&p, &l, &t, &cl, (long)c.size()) & 0x80)) return bytes(c.data(), c.size());
+              return bytes(c.data(), c.size()); }
+    case 4: { std::string o = oid_text(m->p7->d.sign->contents->type);   /* CMSG_INNER_CONTENT_TYPE_PARAM */
+              return bytes((const unsigned char *)o.c_str(), o.size() + 1); }
+    case 6: case 7:                                /* CMSG_SIGNER_INFO_PARAM, CMSG_SIGNER_CERT_INFO_PARAM */
+        if ((int)index >= nsig) { tt_set_last_error((DWORD)0x80091008 /* CRYPT_E_INVALID_INDEX */); return FALSE; }
+        return fill(buf, len, [&](packer &p) { PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, (int)index); return type == 6 ? pack_signer_info(p, si) : pack_signer_cert_info(p, si); });
+    case 12: {                                     /* CMSG_CERT_PARAM */
+        if ((int)index >= ncert) { tt_set_last_error((DWORD)0x80091008); return FALSE; }
+        unsigned char *d = NULL; int dl = i2d_X509(sk_X509_value(certs, (int)index), &d);
+        BOOL r = bytes(d, dl > 0 ? (size_t)dl : 0); OPENSSL_free(d); return r;
+    }
+    }
+    tt_set_last_error((DWORD)0x80091004 /* CRYPT_E_INVALID_MSG_TYPE */);
+    return FALSE;
+}
+static WINAPI BOOL tt_CryptMsgClose(void *h)
+{
+    crypt_msg *m = as_msg(h);
+    if (!m) return TRUE;
+    if (m->p7) PKCS7_free(m->p7);
+    m->magic = 0; delete m;
+    return TRUE;
+}
+/* decoding a message given in pieces: CryptMsgOpenToDecode, CryptMsgUpdate (final) */
+static WINAPI void *tt_CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD type, ULONG_PTR prov, void *recip, void *stream)
+{ (void)enc; (void)flags; (void)type; (void)prov; (void)recip; if (stream) { tt_set_last_error((DWORD)E_INVALIDARG); return NULL; } return new crypt_msg; }
+static WINAPI BOOL tt_CryptMsgUpdate(void *h, const BYTE *d, DWORD n, BOOL final)
+{
+    crypt_msg *m = as_msg(h);
+    if (!m || m->p7) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
+    m->der.insert(m->der.end(), d, d + n);
+    if (!final) return TRUE;
+    const unsigned char *p = m->der.data();
+    m->p7 = d2i_PKCS7(NULL, &p, (long)m->der.size());
+    if (!m->p7 || !PKCS7_type_is_signed(m->p7)) { if (m->p7) PKCS7_free(m->p7); m->p7 = nullptr; tt_set_last_error((DWORD)0x8009310B /* CRYPT_E_ASN1_BADTAG */); return FALSE; }
+    return TRUE;
+}
+
+/* CryptQueryObject: a file or blob holding a signed PE, a PKCS#7 message or a certificate */
+static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD eft, DWORD f, DWORD *et, DWORD *ct, DWORD *ft, void **s, void **m, const void **c)
+{
+    (void)eft; (void)f;
+    if (s) *s = NULL;
+    if (m) *m = NULL;
+    if (c) *c = NULL;
+    std::vector<unsigned char> data;
+    if (t == 1 /* CERT_QUERY_OBJECT_FILE */) { if (!read_file_w((const WCHAR *)o, data)) { tt_set_last_error(2); return FALSE; } }
+    else if (t == 2 /* CERT_QUERY_OBJECT_BLOB */ && o) { const BLOB_ *b = (const BLOB_ *)o; data.assign(b->pbData, b->pbData + b->cbData); }
+    else { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
+    auto out_msg = [&](crypt_msg *msg, DWORD type) {
+        if (et) *et = 0x10001;   /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
+        if (ct) *ct = type;
+        if (ft) *ft = 1;         /* CERT_QUERY_FORMAT_BINARY */
+        if (s) *s = store_of_msg(msg);
+        if (m) *m = msg; else tt_CryptMsgClose(msg);
+        return TRUE;
+    };
+    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
+    if ((ect & (1u << 10)) && pe_signature(data, &dir, &off, &len, &sig)) {   /* CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED */
+        if (crypt_msg *msg = msg_from_der(sig.data(), sig.size())) return out_msg(msg, 10);
+    }
+    if (ect & (1u << 8)) if (crypt_msg *msg = msg_from_der(data.data(), data.size())) return out_msg(msg, 8);   /* PKCS7_SIGNED */
+    if (ect & (1u << 1)) {   /* CERT_QUERY_CONTENT_FLAG_CERT: DER or PEM */
+        std::vector<unsigned char> der = data;
+        if (data.size() > 10 && !memcmp(data.data(), "-----BEGIN", 10)) {
+            BIO *b = BIO_new_mem_buf(data.data(), (int)data.size());
+            X509 *x = PEM_read_bio_X509(b, NULL, NULL, NULL);
+            BIO_free(b);
+            der.clear();
+            if (x) { unsigned char *d = NULL; int dl = i2d_X509(x, &d); if (dl > 0) der.assign(d, d + dl); OPENSSL_free(d); X509_free(x); }
+        }
+        if (cert *x = der.empty() ? nullptr : cert_from_der(der.data(), (DWORD)der.size())) {
+            if (et) *et = 1;
+            if (ct) *ct = 1;    /* CERT_QUERY_CONTENT_CERT */
+            if (ft) *ft = 1;
+            cert_store *st = new cert_store();
+            x->ctx.hCertStore = st; st->certs.push_back(cert_addref(x));
+            if (s) *s = st;
+            if (c) *c = &x->ctx; else cert_release(x);
+            return TRUE;
+        }
+    }
+    tt_set_last_error((DWORD)CRYPT_E_NO_MATCH);
+    return FALSE;
+}
+
+/* WinVerifyTrust with WINTRUST_ACTION_GENERIC_VERIFY_V2-style data for a file */
+struct WINTRUST_FILE_INFO_ { DWORD cbStruct; const WCHAR *pcwszFilePath; HANDLE hFile; const GUID *pgKnownSubject; };
+struct WINTRUST_DATA_ { DWORD cbStruct; void *pPolicyCallbackData, *pSIPClientData; DWORD dwUIChoice, fdwRevocationChecks, dwUnionChoice; void *pChoice;
+                        DWORD dwStateAction; HANDLE hWVTStateData; WCHAR *pwszURLReference; DWORD dwProvFlags, dwUIContext; void *pSignatureSettings; };
+static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
+{
+    (void)h; (void)action;
+    WINTRUST_DATA_ *d = (WINTRUST_DATA_ *)data;
+    if (!d) return (LONG)0x80070057;
+    if (d->dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) { d->hWVTStateData = NULL; return 0; }
+    if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice) return (LONG)TRUST_E_NOSIGNATURE;   /* catalogs, blobs: not here */
+    WINTRUST_FILE_INFO_ *fi = (WINTRUST_FILE_INFO_ *)d->pChoice;
+    std::vector<unsigned char> f;
+    if (!fi->pcwszFilePath || !read_file_w(fi->pcwszFilePath, f)) return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
+    long r = verify_pe(f, wstr8(fi->pcwszFilePath));
+    if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) d->hWVTStateData = (HANDLE)(intptr_t)0x57565453;
+    return r;
+}
+static WINAPI LONG tt_WinVerifyTrustEx(HWND h, const GUID *action, void *data) { return tt_WinVerifyTrust(h, action, data); }
+
+/* chain engines: chains always build against the ROOT store */
+static WINAPI BOOL tt_CertCreateCertificateChainEngine(void *config, void **engine) { (void)config; if (!engine) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; } *engine = (void *)(intptr_t)0x43454E47; return TRUE; }
+static WINAPI void tt_CertFreeCertificateChainEngine(void *engine) { (void)engine; }
+static WINAPI void *tt_PFXImportCertStore(BLOB_ *pfx, const WCHAR *pw, DWORD flags)
+{ (void)pfx; (void)pw; (void)flags; TT_FIXME("PFXImportCertStore: not implemented\n"); tt_set_last_error((DWORD)0x80092002 /* CRYPT_E_BAD_ENCODE */); return NULL; }
 
 TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptOpenAlgorithmProvider), TT_X(BCryptCloseAlgorithmProvider), TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
@@ -1239,7 +1656,7 @@ TT_EXPORTS("crypt32", crypt32,
     TT_X(CertFindExtension), TT_X(CertGetIntendedKeyUsage), TT_X(CertGetEnhancedKeyUsage), TT_X(CertGetCertificateChain),
     TT_X(CertFreeCertificateChain), TT_X(CertDuplicateCertificateChain), TT_X(CertVerifyCertificateChainPolicy),
     TT_X(CryptBinaryToStringA), TT_X(CryptBinaryToStringW), TT_X(CryptStringToBinaryA), TT_X(CryptStringToBinaryW),
-    TT_X(CryptQueryObject), TT_X(CryptDecodeObjectEx), TT_X(CryptDecodeObject), TT_X(CryptEncodeObjectEx),
+    TT_X(CryptQueryObject), TT_X(CryptMsgGetParam), TT_X(CryptMsgClose), TT_X(CryptMsgOpenToDecode), TT_X(CryptMsgUpdate), TT_X(CertCreateCertificateChainEngine), TT_X(CertFreeCertificateChainEngine), TT_X(PFXImportCertStore), TT_X(CryptDecodeObjectEx), TT_X(CryptDecodeObject), TT_X(CryptEncodeObjectEx),
     TT_X(CryptProtectData), TT_X(CryptUnprotectData), TT_X(CryptProtectMemory), TT_X(CryptUnprotectMemory))
 TT_EXPORTS("ncrypt", ncrypt, TT_X(NCryptOpenStorageProvider), TT_X(NCryptFreeObject), TT_X(NCryptOpenKey), TT_X(NCryptIsKeyHandle))
 TT_EXPORTS("wintrust", wintrust, TT_X(WinVerifyTrust), TT_X(WinVerifyTrustEx))
