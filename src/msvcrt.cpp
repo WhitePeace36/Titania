@@ -622,7 +622,19 @@ static void conv_stat(const struct stat *s, ms_stat64 *m)
 }
 static CDECL int tt__stat64(const char *p, ms_stat64 *m) { char *u = tt_win_to_unix(p); struct stat s; int r = stat(u, &s); free(u); if (!r) conv_stat(&s, m); return r; }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { char *a = tt_w2u(p, -1); int r = tt__stat64(a, m); free(a); return r; }
+/* _fstati64: 32-bit times, 64-bit size */
+typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int64_t st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;
 static CDECL int tt__fstat64(int fd, ms_stat64 *m) { struct stat s; int r = fstat(fd, &s); if (!r) conv_stat(&s, m); return r; }
+static CDECL int tt__fstati64(int fd, ms_stati64 *m)
+{
+    ms_stat64 t; int r = tt__fstat64(fd, &t);
+    if (r) return r;
+    memset(m, 0, sizeof *m);
+    m->st_dev = t.st_dev; m->st_ino = t.st_ino; m->st_mode = t.st_mode; m->st_nlink = t.st_nlink; m->st_uid = t.st_uid; m->st_gid = t.st_gid;
+    m->st_rdev = t.st_rdev; m->st_size = t.st_size;
+    m->st_atime_ = (int32_t)t.st_atime_; m->st_mtime_ = (int32_t)t.st_mtime_; m->st_ctime_ = (int32_t)t.st_ctime_;
+    return 0;
+}
 
 /* ------------------------------------------------------------------ errno / locks / startup */
 
@@ -704,6 +716,7 @@ static CDECL int tt__set_new_mode(int m) { (void)m; return 0; }
 static CDECL int tt__configthreadlocale(int m) { (void)m; return 1; }
 static CDECL unsigned tt____lc_codepage_func(void) { return 65001; }
 static CDECL int tt____mb_cur_max_func(void) { return 1; }
+static int mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
 static CDECL unsigned tt___lc_codepage_func_dummy(void) { return 65001; }
 static CDECL int tt_mbtowc(WCHAR *d, const char *s, size_t n);
 static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n);
@@ -785,7 +798,9 @@ static CDECL int tt_raise(int sig) { void (CDECL *h)(int) = (void (CDECL *)(int)
 static CDECL void *tt___pxcptinfoptrs(void) { static __thread void *p; return &p; }
 
 static struct { const char *decimal_point, *thousands_sep, *grouping, *int_curr_symbol, *currency_symbol, *mon_decimal_point, *mon_thousands_sep,
-                *mon_grouping, *positive_sign, *negative_sign; char frac[8]; WCHAR *w[6]; } crt_lconv = { ".", "", "", "", "", "", "", "", "", "", { 127, 127, 127, 127, 127, 127, 127, 127 }, { 0 } };
+                *mon_grouping, *positive_sign, *negative_sign; char frac[8]; WCHAR *w[8]; } crt_lconv = { ".", "", "", "", "", "", "", "", "", "", { 127, 127, 127, 127, 127, 127, 127, 127 },
+    /* the UCRT's wide fields (_W_decimal_point ... _W_negative_sign): msvcp140's numpunct reads them */
+    { (WCHAR *)u".", (WCHAR *)u"", (WCHAR *)u"", (WCHAR *)u"", (WCHAR *)u"", (WCHAR *)u"", (WCHAR *)u"", (WCHAR *)u"" } };
 static CDECL void *tt_localeconv(void) { return &crt_lconv; }
 static CDECL char *tt_setlocale(int cat, const char *loc) { (void)cat; (void)loc; static char c[] = "C"; return c; }
 static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *loc) { (void)cat; (void)loc; static WCHAR c[2] = { 'C', 0 }; return c; }
@@ -1208,6 +1223,127 @@ static CDECL size_t tt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm 
     b[w] = 0;
     return (size_t)w;
 }
+static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);
+
+/* ---- locale time data for the C++ library (msvcp140 asks the CRT): the "C" names ---- */
+static const char *const lc_wday_abbr[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const lc_wday[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+static const char *const lc_mon_abbr[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+static const char *const lc_mon[12] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+/* _Getdays / _Getmonths: ":Sun:Sunday:Mon:Monday..." in CRT-heap memory the caller frees */
+template <class C> static C *names_string(const char *const *abbr, const char *const *full, int n)
+{
+    std::string s;
+    for (int i = 0; i < n; i++) { s += ':'; s += abbr[i]; s += ':'; s += full[i]; }
+    C *r = (C *)tt_malloc((s.size() + 1) * sizeof(C));
+    if (r) for (size_t i = 0; i <= s.size(); i++) r[i] = (C)(unsigned char)s[i];
+    return r;
+}
+static CDECL char *tt__Getdays(void) { return names_string<char>(lc_wday_abbr, lc_wday, 7); }
+static CDECL char *tt__Getmonths(void) { return names_string<char>(lc_mon_abbr, lc_mon, 12); }
+static CDECL WCHAR *tt__W_Getdays(void) { return names_string<WCHAR>(lc_wday_abbr, lc_wday, 7); }
+static CDECL WCHAR *tt__W_Getmonths(void) { return names_string<WCHAR>(lc_mon_abbr, lc_mon, 12); }
+/* _Gettnames: the UCRT's __crt_lc_time_data, strings in the same CRT-heap block */
+struct lc_time_data {
+    char *wday_abbr[7], *wday[7], *month_abbr[12], *month[12], *ampm[2], *ww_sdatefmt, *ww_ldatefmt, *ww_timefmt;
+    int ww_caltype; long refcount;
+    WCHAR *W_wday_abbr[7], *W_wday[7], *W_month_abbr[12], *W_month[12], *W_ampm[2], *W_ww_sdatefmt, *W_ww_ldatefmt, *W_ww_timefmt, *W_ww_locale_name;
+};
+static CDECL void *tt__Gettnames(void)
+{
+    std::vector<std::string> strs;
+    for (int i = 0; i < 7; i++) strs.push_back(lc_wday_abbr[i]);
+    for (int i = 0; i < 7; i++) strs.push_back(lc_wday[i]);
+    for (int i = 0; i < 12; i++) strs.push_back(lc_mon_abbr[i]);
+    for (int i = 0; i < 12; i++) strs.push_back(lc_mon[i]);
+    strs.push_back("AM"); strs.push_back("PM");
+    strs.push_back("MM/dd/yy"); strs.push_back("dddd, MMMM dd, yyyy"); strs.push_back("HH:mm:ss");
+    size_t narrow = 0, wide = 0;
+    for (const std::string &x : strs) { narrow += x.size() + 1; wide += (x.size() + 1) * 2; }
+    wide += 2 * (strlen("en-US") + 1);
+    size_t total = sizeof(lc_time_data) + narrow + wide + 8;
+    lc_time_data *d = (lc_time_data *)tt_malloc(total);
+    if (!d) return nullptr;
+    memset(d, 0, total);
+    char *np = (char *)(d + 1);
+    WCHAR *wp = (WCHAR *)(((uintptr_t)(np + narrow) + 1) & ~(uintptr_t)1);
+    char **nslots[] = { d->wday_abbr, d->wday, d->month_abbr, d->month };
+    WCHAR **wslots[] = { d->W_wday_abbr, d->W_wday, d->W_month_abbr, d->W_month };
+    int counts[] = { 7, 7, 12, 12 }, k = 0;
+    auto put = [&](const std::string &x, char **n, WCHAR **w) {
+        *n = np; memcpy(np, x.c_str(), x.size() + 1); np += x.size() + 1;
+        *w = wp; for (size_t i = 0; i <= x.size(); i++) wp[i] = (WCHAR)(unsigned char)x[i]; wp += x.size() + 1;
+    };
+    for (int g = 0; g < 4; g++) for (int i = 0; i < counts[g]; i++, k++) put(strs[k], &nslots[g][i], &wslots[g][i]);
+    put(strs[k++], &d->ampm[0], &d->W_ampm[0]); put(strs[k++], &d->ampm[1], &d->W_ampm[1]);
+    put(strs[k++], &d->ww_sdatefmt, &d->W_ww_sdatefmt); put(strs[k++], &d->ww_ldatefmt, &d->W_ww_ldatefmt); put(strs[k++], &d->ww_timefmt, &d->W_ww_timefmt);
+    d->W_ww_locale_name = wp; for (const char *c = "en-US"; ; c++) { *wp++ = (WCHAR)*c; if (!*c) break; }
+    d->ww_caltype = 1; d->refcount = 1;
+    return d;
+}
+static CDECL void *tt__W_Gettnames(void) { return tt__Gettnames(); }
+static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc) { (void)lc; return tt_strftime(b, n, f, t); }
+static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { (void)lc; return tt_wcsftime(b, n, f, t); }
+
+/* ---- smaller CRT functions ---- */
+typedef int (CDECL *new_handler_t)(size_t);
+static new_handler_t new_handler;
+static CDECL new_handler_t tt__set_new_handler(new_handler_t h) { new_handler_t o = new_handler; new_handler = h; return o; }
+typedef void (CDECL *terminate_t)(void);
+static terminate_t terminate_handler;
+static CDECL terminate_t tt_set_terminate(terminate_t h) { terminate_t o = terminate_handler; terminate_handler = h; return o; }
+static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
+static CDECL int tt__wrmdir(const WCHAR *p) { char *a = tt_w2u(p, -1); char *u = a ? tt_win_to_unix(a) : nullptr; int r = u ? rmdir(u) : -1; if (!u) errno = ENOENT; free(a); free(u); return r; }
+static CDECL int tt_wcsncat_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
+{
+    if (!d || !dn || (!s && n)) return EINVAL;
+    size_t dl = 0; while (dl < dn && d[dl]) dl++;
+    if (dl == dn) { d[0] = 0; return EINVAL; }
+    bool trunc = n == (size_t)-1;   /* _TRUNCATE: as much as fits */
+    size_t i = 0;
+    while (s && s[i] && (trunc || i < n)) {
+        if (dl + i + 1 >= dn) {
+            if (trunc) { d[dl + i] = 0; return 80; /* STRUNCATE */ }
+            d[0] = 0; return ERANGE;
+        }
+        d[dl + i] = s[i]; i++;
+    }
+    d[dl + i] = 0;
+    return 0;
+}
+static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
+{
+    if (!n) return 0;
+    if (!d || !s) return EINVAL;
+    if (n > dn) return ERANGE;
+    memmove(d, s, n * sizeof(WCHAR));
+    return 0;
+}
+static CDECL int tt__wgetenv_s(size_t *req, WCHAR *buf, size_t n, const WCHAR *name)
+{
+    if (!req || !name) return EINVAL;
+    WCHAR *v = tt__wgetenv(name);
+    if (!v) { *req = 0; if (buf && n) buf[0] = 0; return 0; }
+    size_t l = tt_wcslen_impl(v) + 1;
+    *req = l;
+    if (!buf) return 0;
+    if (n < l) { if (n) buf[0] = 0; return ERANGE; }
+    memcpy(buf, v, l * sizeof(WCHAR));
+    return 0;
+}
+static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n) { (void)drive; return tt__wgetcwd(b, n); }
+static CDECL int tt_wcstombs_s(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t n)
+{
+    if (!s) { if (conv) *conv = 0; return d && dn ? (d[0] = 0, EINVAL) : EINVAL; }
+    std::string u; { char *t = tt_w2u(s, -1); u = t ? t : ""; free(t); }
+    if (n != (size_t)-1 && u.size() > n) u.resize(n);   /* _TRUNCATE-like: at most n bytes */
+    if (!d) { if (conv) *conv = u.size() + 1; return 0; }
+    if (u.size() + 1 > dn) { if (n == (size_t)-1) { memcpy(d, u.data(), dn - 1); d[dn - 1] = 0; if (conv) *conv = dn; return 80 /* STRUNCATE */; } d[0] = 0; return ERANGE; }
+    memcpy(d, u.c_str(), u.size() + 1);
+    if (conv) *conv = u.size() + 1;
+    return 0;
+}
+
 static __thread char asc_buf[32];
 static CDECL char *tt_asctime(const ms_tm *t)
 {
@@ -1304,7 +1440,7 @@ static int crt_argc_data;
 static CDECL int *tt___p__dummy(void) { return &crt_argc_data; }
 
 TT_EXPORTS("msvcrt", crt,
-    TT_X(__iob_func), TT_X(__acrt_iob_func),
+    TT_X(__iob_func), TT_X(__acrt_iob_func), TT_X(_Getdays), TT_X(_Getmonths), TT_X(_W_Getdays), TT_X(_W_Getmonths), TT_X(_Gettnames), TT_X(_W_Gettnames), TT_X(_Strftime), TT_X(_Wcsftime), TT_X(_set_new_handler), TT_X(set_terminate), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), { "_iob", (void *)iob }, { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstati64),
     TT_X(vfprintf), TT_X(fprintf), TT_X(vprintf), TT_X(printf), TT_X(vsprintf), TT_X(sprintf), TT_X(vsnprintf), TT_X(snprintf),
     TT_X(_vsnprintf), TT_X(_snprintf), TT_X(sprintf_s), TT_X(vsprintf_s), TT_X(_vscprintf), TT_X(_scprintf),
     TT_X(vfwprintf), TT_X(fwprintf), TT_X(wprintf), TT_X(_vsnwprintf), TT_X(_snwprintf), TT_X(vswprintf_s), TT_X(swprintf_s),

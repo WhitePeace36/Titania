@@ -24,6 +24,16 @@ __attribute__((noinline)) static double xmm_work(double x) {
     return a + b + c + round;
 }
 
+#ifndef _WIN64
+/* _libm_sse2_*: operands in XMM0/XMM1, result in XMM0 */
+__attribute__((target("sse2"), noinline)) static double sse_call2(void *fn, double a, double b)
+{
+    double r;
+    __asm__ volatile("movsd %1, %%xmm0\n\tmovsd %2, %%xmm1\n\tcall *%3\n\tmovsd %%xmm0, %0" : "=m"(r) : "m"(a), "m"(b), "r"(fn)
+                     : "eax", "ecx", "edx", "xmm0", "xmm1", "memory");
+    return r;
+}
+#endif
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "fastfail")) {           /* __fastfail(FAST_FAIL_FATAL_APP_EXIT) */
         __asm__ volatile("int $0x29" :: "c"(7));
@@ -96,6 +106,24 @@ int main(int argc, char **argv) {
         CHECK(wcstof(L"2.5e1x", &end) == 25.0f && *end == L'x');
     }
 
+#ifndef _WIN64
+    /* x86 math helpers with private conventions: x87 stack (_CI*) and XMM0/XMM1 (_libm_sse2_*) */
+    {
+        HMODULE crt = GetModuleHandleA("msvcrt.dll");
+        void *cipow = GetProcAddress(crt, "_CIpow"), *cisin = GetProcAddress(crt, "_CIsin");
+        void *ssepow = GetProcAddress(crt, "_libm_sse2_pow_precise"), *ssesqrt = GetProcAddress(crt, "_libm_sse2_sqrt_precise");
+        CHECK(cipow && cisin && ssepow && ssesqrt);
+        if (cipow && cisin && ssepow && ssesqrt) {
+            double x = 2.0, y = 10.0, r = 0, z = 0.0;
+            __asm__ volatile("fldl %1\n\tfldl %2\n\tcall *%3\n\tfstpl %0" : "=m"(r) : "m"(x), "m"(y), "r"(cipow) : "eax", "ecx", "edx", "memory");
+            CHECK(r == 1024.0);
+            __asm__ volatile("fldl %1\n\tcall *%2\n\tfstpl %0" : "=m"(r) : "m"(z), "r"(cisin) : "eax", "ecx", "edx", "memory");
+            CHECK(r == 0.0);
+            CHECK(sse_call2(ssepow, x, y) == 1024.0);
+            CHECK(sse_call2(ssesqrt, 16.0, 0.0) == 4.0);
+        }
+    }
+#endif
     if (!fails) printf("CRT OK\n");
     return fails;
 }
