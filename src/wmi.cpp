@@ -76,6 +76,9 @@ namespace {
 struct prop { std::string name; int cim; std::string s; long long n = 0; bool null = false; };
 struct object { std::string cls; std::vector<prop> props; };
 }
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
+namespace {
+}
 static void add_s(object &o, const char *n, const std::string &v) { o.props.push_back({ n, CIM_STRING, v, 0, false }); }
 static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), 0, false }); }
 static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false }); }
@@ -458,7 +461,25 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "DeviceID", "HDAUDIO\\FUNC_01&VEN_0000&DEV_0000\\0");
         add_s(o, "Status", "OK");
         out.push_back(o);
-    } else if (ieq(cls, "Win32_Process") || ieq(cls, "Win32_Service") || ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
+    } else if (ieq(cls, "Win32_Process")) {   /* the prefix's Titania processes (proclist.cpp) */
+        extern std::vector<tt_procinfo> tt_proclist(void);
+        std::vector<tt_procinfo> ps = tt_proclist();
+        bool self = false;
+        for (const tt_procinfo &p : ps) if (p.pid == (DWORD)getpid()) self = true;
+        if (!self && tt_main_module && tt_main_module->win_path) {
+            char *img = tt_w2u(tt_main_module->win_path, -1);
+            ps.push_back({ (DWORD)getpid(), (DWORD)getppid(), img ? img : "", "" });
+            free(img);
+        }
+        for (const tt_procinfo &p : ps) {
+            object o; o.cls = "Win32_Process";
+            std::string name = p.image.substr(p.image.find_last_of("\\/") == std::string::npos ? 0 : p.image.find_last_of("\\/") + 1);
+            add_i(o, "ProcessId", p.pid); add_i(o, "ParentProcessId", p.ppid); add_i(o, "Handle", p.pid);
+            add_s(o, "Name", name); add_s(o, "Caption", name); add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
+            add_i(o, "SessionId", 1); add_i(o, "ThreadCount", 1);
+            out.push_back(o);
+        }
+    } else if (ieq(cls, "Win32_Service") || ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
                ieq(cls, "AntiVirusProduct") || ieq(cls, "FirewallProduct") || ieq(cls, "AntiSpywareProduct") || ieq(cls, "Win32_QuickFixEngineering") ||
                ieq(cls, "Win32_Battery") || ieq(cls, "MSAcpi_ThermalZoneTemperature") || ieq(cls, "Win32_PnPSignedDriver")) {
         /* known classes without instances here */

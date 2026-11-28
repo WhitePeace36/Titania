@@ -98,7 +98,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
-    { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
+    { "secur32", "kernel32" }, { "credui", "kernel32" }, { "cryptui", "kernel32" }, { "dhcpcsvc", "kernel32" }, { "dxva2", "kernel32" }, { "esent", "kernel32" }, { "wevtapi", "kernel32" }, { "dinput8", "dinput8" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
     /* C runtime */
     { "msvcrt", "msvcrt" },
     /* windowing, shell, COM */
@@ -343,6 +343,17 @@ static void module_link(tt_module *m)
     list_append(&ldr_data->InLoadOrderModuleList, &e->InLoadOrderLinks);
     list_append(&ldr_data->InMemoryOrderModuleList, &e->InMemoryOrderLinks);
     m->ldr = e;
+}
+
+/* a module whose imports could not be resolved: never found again, never attached (its mapping stays) */
+static void module_unlink(tt_module *m)
+{
+    for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { *pp = m->next; break; }
+    if (m->ldr) {
+        LIST_ENTRY *ls[2] = { &m->ldr->InLoadOrderLinks, &m->ldr->InMemoryOrderLinks };
+        for (LIST_ENTRY *e : ls) if (e->Flink && e->Blink) { e->Blink->Flink = e->Flink; e->Flink->Blink = e->Blink; e->Flink = e->Blink = nullptr; }
+    }
+    m->next = nullptr;
 }
 
 tt_module *tt_find_module_by_name(const char *name)
@@ -748,7 +759,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         m = map_pe(path, err);
         if (m) {
             module_link(m);
-            if (!resolve_imports(m)) { pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_MOD_NOT_FOUND; return NULL; }
+            if (!resolve_imports(m)) { module_unlink(m); pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_MOD_NOT_FOUND; return NULL; }
             protect_sections(m);
             tls_register(m);
         }
@@ -1321,21 +1332,37 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 }
 /* There is only one process; *size is in characters, without the terminator. PROCESS_NAME_NATIVE
  * would want an NT device path, the Win32 path is returned for it too. */
+/* the image of the process a handle refers to: ours, or another Titania process (proclist.cpp) */
+static WCHAR *image_of(HANDLE process)
+{
+    extern DWORD tt_spawn_pid(HANDLE h);
+    extern WCHAR *tt_process_image_path(DWORD pid);
+    DWORD pid = process == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(process);
+    if (!pid) pid = (DWORD)getpid();
+    return tt_process_image_path(pid);
+}
 static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR buf, DWORD *size)
 {
     (void)flags;
     if (!process || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t n = tt_wcslen(tt_main_module->win_path);
-    if (n + 1 > *size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, tt_main_module->win_path, (n + 1) * 2);
+    WCHAR *img = image_of(process);
+    if (!img) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* a host process, not a Windows one */
+    size_t n = tt_wcslen(img);
+    if (n + 1 > *size) { free(img); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, img, (n + 1) * 2);
+    free(img);
     *size = (DWORD)n;
     return TRUE;
 }
+WCHAR *tt_image_of_handle(HANDLE process) { return image_of(process); }
 static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
 {
     (void)flags;
     if (!process || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    char *s = tt_w2u(tt_main_module->win_path, -1);
+    WCHAR *img = image_of(process);
+    if (!img) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    char *s = tt_w2u(img, -1);
+    free(img);
     size_t n = strlen(s);
     BOOL ok = n + 1 <= *size;
     if (ok) { memcpy(buf, s, n + 1); *size = (DWORD)n; } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);

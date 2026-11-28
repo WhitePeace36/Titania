@@ -365,6 +365,7 @@ static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
 
 /* ------------------------------------------------------------------ toolhelp32 */
 
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 struct PROCESSENTRY32W_ { DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID; LONG pcPriClassBase; DWORD dwFlags; WCHAR szExeFile[260]; };
 struct PROCESSENTRY32_ { DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID; LONG pcPriClassBase; DWORD dwFlags; char szExeFile[260]; };
 struct MODULEENTRY32W_ { DWORD dwSize, th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage; BYTE *modBaseAddr; DWORD modBaseSize; HMODULE hModule; WCHAR szModule[256]; WCHAR szExePath[260]; };
@@ -373,12 +374,12 @@ struct THREADENTRY32_ { DWORD dwSize, cntUsage, th32ThreadID, th32OwnerProcessID
 TT_ASSERT64(sizeof(PROCESSENTRY32W_) == 568 && sizeof(MODULEENTRY32W_) == 1080 && sizeof(THREADENTRY32_) == 28);
 
 struct snapshot {
-    PROCESSENTRY32W_ proc; bool has_proc;
+    PROCESSENTRY32W_ *procs; int nprocs;
     MODULEENTRY32W_ *mods; int nmods;
     THREADENTRY32_ *threads; int nthreads;
     int pi, mi, ti;
 };
-static void snapshot_destroy(void *p) { snapshot *s = (snapshot *)p; free(s->mods); free(s->threads); free(s); }
+static void snapshot_destroy(void *p) { snapshot *s = (snapshot *)p; free(s->procs); free(s->mods); free(s->threads); free(s); }
 static void copy_wstr(WCHAR *dst, const WCHAR *src, size_t cap) { size_t n = src ? tt_wcslen(src) : 0; if (n >= cap) n = cap - 1; if (n) memcpy(dst, src, n * 2); dst[n] = 0; }
 static const WCHAR *base_name(const WCHAR *p) { const WCHAR *b = p; for (; p && *p; p++) if (*p == '\\' || *p == '/') b = p + 1; return b; }
 static void wide_from_ascii(WCHAR *dst, const char *src, size_t cap) { size_t i = 0; for (; src[i] && i + 1 < cap; i++) dst[i] = (WCHAR)(unsigned char)src[i]; dst[i] = 0; }
@@ -387,14 +388,24 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
 {
     if (pid && pid != (DWORD)getpid() && (flags & (0x8 | 0x10))) { tt_set_last_error(ERROR_ACCESS_DENIED); return (HANDLE)(LONG_PTR)-1; }
     snapshot *s = (snapshot *)calloc(1, sizeof *s);
-    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: this process */
-        PROCESSENTRY32W_ &p = s->proc;
+    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: this process first, then the prefix's other Titania processes */
+        extern std::vector<tt_procinfo> tt_proclist(void);
+        std::vector<tt_procinfo> others = tt_proclist();
+        s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
+        PROCESSENTRY32W_ &p = s->procs[s->nprocs++];
         p.dwSize = sizeof p; p.th32ProcessID = (DWORD)getpid(); p.th32ParentProcessID = (DWORD)getppid(); p.pcPriClassBase = 8;
         if (tt_main_module && tt_main_module->win_path) copy_wstr(p.szExeFile, base_name(tt_main_module->win_path), 260);
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) p.cntThreads++;
         pthread_mutex_unlock(&tt_threads_lock);
-        s->has_proc = true;
+        for (const tt_procinfo &o : others) {
+            if (o.pid == (DWORD)getpid()) continue;
+            PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
+            q.dwSize = sizeof q; q.th32ProcessID = o.pid; q.th32ParentProcessID = o.ppid; q.pcPriClassBase = 8; q.cntThreads = 1;
+            WCHAR *w = tt_u2w(o.image.c_str(), -1);
+            copy_wstr(q.szExeFile, base_name(w), 260);
+            free(w);
+        }
     }
     if (flags & (0x8 | 0x10)) {   /* modules */
         pthread_mutex_lock(&tt_loader_lock);
@@ -433,8 +444,8 @@ static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s || !pe || pe->dwSize < sizeof *pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (!s->has_proc || s->pi >= 1) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-    *pe = s->proc; s->pi++;
+    if (s->pi >= s->nprocs) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
+    *pe = s->procs[s->pi++];
     return TRUE;
 }
 static WINAPI BOOL tt_Process32FirstW(HANDLE h, PROCESSENTRY32W_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32NextW(h, pe); }
@@ -517,14 +528,33 @@ static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWO
 }
 static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
-    (void)p;
+    extern DWORD tt_spawn_pid(HANDLE h);
+    DWORD pid = p && p != (HANDLE)(LONG_PTR)-1 ? tt_spawn_pid(p) : 0;
+    if (pid && pid != (DWORD)getpid() && !h) {   /* another process's main image */
+        extern WCHAR *tt_image_of_handle(HANDLE process);
+        WCHAR *img = tt_image_of_handle(p);
+        if (!img) return set_error_ret(ERROR_ACCESS_DENIED, 0);
+        size_t n = tt_wcslen(img);
+        if (!len) { free(img); return 0; }
+        if (n >= len) n = len - 1;
+        memcpy(buf, img, n * 2); buf[n] = 0; free(img);
+        return (DWORD)n;
+    }
     typedef DWORD (WINAPI *gmfn_fn)(HMODULE, WCHAR *, DWORD);
     K32(gmfn, gmfn_fn, "GetModuleFileNameW");
     return gmfn ? gmfn(h, buf, len) : 0;
 }
 static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
-    (void)p;
+    extern DWORD tt_spawn_pid(HANDLE h);
+    DWORD pid = p && p != (HANDLE)(LONG_PTR)-1 ? tt_spawn_pid(p) : 0;
+    if (pid && pid != (DWORD)getpid() && !h) {
+        WCHAR w[1024]; DWORD n = tt_K32GetModuleFileNameExW(p, NULL, w, 1024);
+        if (!n || !len) return 0;
+        char *u = tt_w2u(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
+        memcpy(buf, u, l); buf[l] = 0; free(u);
+        return (DWORD)l;
+    }
     typedef DWORD (WINAPI *gmfn_fn)(HMODULE, char *, DWORD);
     K32(gmfn, gmfn_fn, "GetModuleFileNameA");
     return gmfn ? gmfn(h, buf, len) : 0;

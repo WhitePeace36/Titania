@@ -772,6 +772,39 @@ static bool trustee_sid(const TRUSTEE_W_ *t, sid_buf &out)
 }
 /* Windows' merge: REVOKE and SET drop the trustee's existing explicit ACEs; new denies go first,
  * then the kept explicit ACEs, new grants, and finally the inherited ACEs */
+static WINAPI DWORD tt_GetExplicitEntriesFromAclW(ACL_ *acl, ULONG *count, EXPLICIT_ACCESS_W_ **out)
+{
+    if (!count || !out) return ERROR_INVALID_PARAMETER;
+    *count = 0; *out = NULL;
+    if (!acl) return 0;   /* a NULL DACL: no entries */
+    std::vector<BYTE *> aces;
+    size_t sidbytes = 0;
+    BYTE *p = (BYTE *)(acl + 1);
+    for (WORD i = 0; i < acl->AceCount; i++, p += *(WORD *)(p + 2)) {
+        if (p[1] & 0x10 /* INHERITED_ACE */) continue;
+        if (p[0] > 3) continue;   /* allowed, denied, audit, alarm: the SID follows the mask */
+        aces.push_back(p);
+        sidbytes += (sid_len(p + 8) + 7) & ~7u;
+    }
+    if (aces.empty()) return 0;
+    BYTE *block = (BYTE *)tt_local_alloc(sizeof(EXPLICIT_ACCESS_W_) * aces.size() + sidbytes, true);
+    if (!block) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+    EXPLICIT_ACCESS_W_ *e = (EXPLICIT_ACCESS_W_ *)block;
+    BYTE *sids = block + sizeof(EXPLICIT_ACCESS_W_) * aces.size();
+    for (size_t i = 0; i < aces.size(); i++) {
+        BYTE *a = aces[i];
+        DWORD l = sid_len(a + 8);
+        memcpy(sids, a + 8, l);
+        e[i].grfAccessPermissions = *(DWORD *)(a + 4);
+        e[i].grfAccessMode = a[0] == 0 ? GRANT_ACCESS : a[0] == 1 ? DENY_ACCESS : (a[1] & 0x40) ? SET_AUDIT_SUCCESS : SET_AUDIT_FAILURE;
+        e[i].grfInheritance = a[1] & 0x1F;
+        e[i].Trustee.TrusteeForm = TRUSTEE_IS_SID; e[i].Trustee.TrusteeType = 0 /* TRUSTEE_IS_UNKNOWN */;
+        e[i].Trustee.ptstrName = (WCHAR *)sids;
+        sids += (l + 7) & ~7u;
+    }
+    *count = (ULONG)aces.size(); *out = e;
+    return 0;
+}
 static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, ACL_ *old, ACL_ **out)
 {
     if (!out || (n && !entries)) return ERROR_INVALID_PARAMETER;
@@ -918,40 +951,8 @@ static WINAPI BOOL tt_CreateProcessAsUserW(HANDLE tok, const WCHAR *app, WCHAR *
 static WINAPI BOOL tt_CreateProcessWithTokenW(HANDLE tok, DWORD logon, const WCHAR *app, WCHAR *cmd, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 { (void)tok; (void)logon; return create_process_w(app, cmd, NULL, NULL, FALSE, flags, env, dir, si, pi); }
 
-/* ------------------------------------------------------------------ service control manager */
+/* ------------------------------------------------------------------ handles for LSA policies and event sources */
 
-/* The standard Windows services programs look for, read-only: Titania has no service processes,
- * but installers and launchers refuse to run when, say, Secondary Logon (CreateProcessWithTokenW)
- * or WMI looks missing or disabled. Demand-start services report "running" once started. */
-namespace {
-struct svc_info { const char *name, *display; DWORD type, start; bool running; const char *binary; };
-const svc_info services[] = {
-    { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p" },
-    { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
-    { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
-    { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
-    { "Dnscache", "DNS Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
-    { "Dhcp", "DHCP Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
-    { "nsi", "Network Store Interface Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalService -p" },
-    { "LanmanWorkstation", "Workstation", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k NetworkService -p" },
-    { "W32Time", "Windows Time", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k LocalService" },
-    { "Themes", "Themes", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "ProfSvc", "User Profile Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "PlugPlay", "Plug and Play", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
-    { "Power", "Power", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
-};
-constexpr int NSERVICES = sizeof services / sizeof services[0];
-bool started[NSERVICES];
-int find_service(const std::string &n) { for (int i = 0; i < NSERVICES; i++) if (!strcasecmp(services[i].name, n.c_str())) return i; return -1; }
-DWORD svc_state(int i) { return services[i].running || started[i] ? 4 /* RUNNING */ : 1 /* STOPPED */; }
-DWORD svc_pid(int i) { return svc_state(i) == 4 ? 900 + (DWORD)i * 4 : 0; }   /* a stable fake svchost PID */
-std::string w8(const WCHAR *w) { if (!w) return ""; tt::U8 s(w); return s.c_str() ? s.c_str() : ""; }
-}
 static void scm_destroy(void *p) { (void)p; }
 static HANDLE scm_handle(int kind, intptr_t data = 0)
 {
@@ -959,171 +960,11 @@ static HANDLE scm_handle(int kind, intptr_t data = 0)
     o->u.custom.kind = kind; o->u.custom.destroy = scm_destroy; o->u.custom.data = (void *)data;
     return tt_handle_alloc(o);
 }
-static bool is_scm(HANDLE h) { tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM); return r && r->u.custom.kind == 'M'; }
-static int service_of(HANDLE h) { tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM); return r && r->u.custom.kind == 'S' ? (int)(intptr_t)r->u.custom.data : -1; }
-static WINAPI HANDLE tt_OpenSCManagerW(const WCHAR *machine, const WCHAR *db, DWORD access) { (void)machine; (void)db; (void)access; return scm_handle('M'); }
-static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWORD access) { (void)machine; (void)db; (void)access; return scm_handle('M'); }
-static HANDLE open_service(HANDLE scm, const std::string &name)
-{
-    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    int i = find_service(name);
-    if (i < 0) { TT_TRACE("OpenService(%s): no such service\n", name.c_str()); tt_set_last_error(1060 /* ERROR_SERVICE_DOES_NOT_EXIST */); return NULL; }
-    return scm_handle('S', i);
-}
-static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access) { (void)access; return open_service(scm, w8(name)); }
-static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access) { (void)access; return open_service(scm, name ? name : ""); }
-static WINAPI HANDLE tt_CreateServiceW(HANDLE scm, const WCHAR *n, const WCHAR *d, DWORD a, DWORD t, DWORD s, DWORD e, const WCHAR *p, const WCHAR *g, DWORD *tag, const WCHAR *dep, const WCHAR *u, const WCHAR *pw)
-{
-    (void)scm; (void)n; (void)d; (void)a; (void)t; (void)s; (void)e; (void)p; (void)g; (void)tag; (void)dep; (void)u; (void)pw;
-    tt_set_last_error(ERROR_ACCESS_DENIED);   /* installing services needs administrator rights */
-    return NULL;
-}
-static WINAPI BOOL tt_CloseServiceHandle(HANDLE h)
+static BOOL close_custom(HANDLE h)
 {
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
     if (!tt::handle(h, TT_OBJ_CUSTOM)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    return ch(h);
-}
-static void fill_status(int i, DWORD *st)   /* SERVICE_STATUS: type, state, controls, exit codes, checkpoint, wait hint */
-{
-    st[0] = services[i].type; st[1] = svc_state(i); st[2] = st[1] == 4 ? 1 /* ACCEPT_STOP */ : 0;
-    st[3] = 0; st[4] = 0; st[5] = 0; st[6] = 0;
-}
-static WINAPI BOOL tt_QueryServiceStatus(HANDLE svc, DWORD *st)
-{
-    int i = service_of(svc);
-    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!st) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    fill_status(i, st);
-    return TRUE;
-}
-static WINAPI BOOL tt_QueryServiceStatusEx(HANDLE svc, int level, BYTE *buf, DWORD size, DWORD *need)
-{
-    int i = service_of(svc);
-    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (level != 0 /* SC_STATUS_PROCESS_INFO */) { tt_set_last_error(124 /* ERROR_INVALID_LEVEL */); return FALSE; }
-    if (need) *need = 36;
-    if (!buf || size < 36) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
-    DWORD *st = (DWORD *)buf;
-    fill_status(i, st);
-    st[7] = svc_pid(i); st[8] = 0;   /* dwProcessId, dwServiceFlags */
-    return TRUE;
-}
-/* QUERY_SERVICE_CONFIG(A/W): fixed part, then the strings in the same buffer */
-template <class C> static BOOL query_config(HANDLE svc, BYTE *buf, DWORD size, DWORD *need)
-{
-    int i = service_of(svc);
-    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    const svc_info &s = services[i];
-    const char *strs[5] = { s.binary, "", "", "LocalSystem", s.display };   /* path, group, dependencies (double NUL), account, display */
-    struct qsc { DWORD type, start, error; void *binary, *group; DWORD tag; void *deps, *account, *display; };
-    size_t fixed = sizeof(qsc);
-    size_t total = fixed;
-    for (int k = 0; k < 5; k++) total += (strlen(strs[k]) + 1 + (k == 2 ? 1 : 0)) * sizeof(C);
-    if (need) *need = (DWORD)total;
-    if (!buf || size < total) { tt_set_last_error(122); return FALSE; }
-    memset(buf, 0, total);
-    C *p = (C *)(buf + fixed);
-    C *ptrs[5];
-    for (int k = 0; k < 5; k++) {
-        ptrs[k] = p;
-        if (sizeof(C) == 1) { strcpy((char *)p, strs[k]); p += strlen(strs[k]) + 1; }
-        else { tt::U16 w(strs[k]); size_t n = tt_wcslen(w.c_str()); memcpy(p, w.c_str(), (n + 1) * 2); p += n + 1; }
-        if (k == 2) *p++ = 0;
-    }
-    qsc *q = (qsc *)buf;
-    q->type = s.type; q->start = s.start; q->error = 1 /* SERVICE_ERROR_NORMAL */;
-    q->binary = ptrs[0]; q->group = ptrs[1]; q->tag = 0; q->deps = ptrs[2]; q->account = ptrs[3]; q->display = ptrs[4];
-    return TRUE;
-}
-static WINAPI BOOL tt_QueryServiceConfigW(HANDLE svc, BYTE *buf, DWORD size, DWORD *need) { return query_config<WCHAR>(svc, buf, size, need); }
-static WINAPI BOOL tt_QueryServiceConfigA(HANDLE svc, BYTE *buf, DWORD size, DWORD *need) { return query_config<char>(svc, buf, size, need); }
-static WINAPI BOOL tt_QueryServiceConfig2W(HANDLE svc, DWORD level, BYTE *buf, DWORD size, DWORD *need)
-{
-    int i = service_of(svc);
-    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (level == 1 /* SERVICE_CONFIG_DESCRIPTION */) {
-        tt::U16 w(services[i].display);
-        size_t n = (tt_wcslen(w.c_str()) + 1) * 2, total = sizeof(void *) + n;
-        if (need) *need = (DWORD)total;
-        if (!buf || size < total) { tt_set_last_error(122); return FALSE; }
-        WCHAR *str = (WCHAR *)(buf + sizeof(void *));
-        memcpy(str, w.c_str(), n);
-        *(WCHAR **)buf = str;
-        return TRUE;
-    }
-    tt_set_last_error(124);
-    return FALSE;
-}
-static WINAPI BOOL tt_StartServiceW(HANDLE svc, DWORD argc, const WCHAR **argv)
-{
-    (void)argc; (void)argv;
-    int i = service_of(svc);
-    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (svc_state(i) == 4) { tt_set_last_error(1056 /* ERROR_SERVICE_ALREADY_RUNNING */); return FALSE; }
-    started[i] = true;
-    return TRUE;
-}
-static WINAPI BOOL tt_StartServiceA(HANDLE svc, DWORD argc, const char **argv) { (void)argv; return tt_StartServiceW(svc, argc, nullptr); }
-static WINAPI BOOL tt_ControlService(HANDLE svc, DWORD code, DWORD *st)
-{
-    int i = service_of(svc);
-    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (st) fill_status(i, st);
-    if (code == 4 /* SERVICE_CONTROL_INTERROGATE */) return TRUE;
-    tt_set_last_error(ERROR_ACCESS_DENIED);   /* system services: not ours to stop */
-    return FALSE;
-}
-template <class C> static BOOL name_lookup(HANDLE scm, const std::string &in, C *out, DWORD *len, bool display)
-{
-    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    int i = -1;
-    for (int k = 0; k < NSERVICES; k++) if (!strcasecmp(display ? services[k].name : services[k].display, in.c_str())) i = k;
-    if (i < 0) { tt_set_last_error(1060); return FALSE; }
-    std::string r = display ? services[i].display : services[i].name;
-    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!out || *len < r.size() + 1) { *len = (DWORD)r.size(); tt_set_last_error(122); return FALSE; }
-    for (size_t k = 0; k <= r.size(); k++) out[k] = (C)(unsigned char)r[k];
-    *len = (DWORD)r.size();
-    return TRUE;
-}
-static WINAPI BOOL tt_GetServiceDisplayNameW(HANDLE scm, const WCHAR *n, WCHAR *out, DWORD *len) { return name_lookup(scm, w8(n), out, len, true); }
-static WINAPI BOOL tt_GetServiceDisplayNameA(HANDLE scm, const char *n, char *out, DWORD *len) { return name_lookup(scm, n ? n : "", out, len, true); }
-static WINAPI BOOL tt_GetServiceKeyNameW(HANDLE scm, const WCHAR *n, WCHAR *out, DWORD *len) { return name_lookup(scm, w8(n), out, len, false); }
-static WINAPI BOOL tt_GetServiceKeyNameA(HANDLE scm, const char *n, char *out, DWORD *len) { return name_lookup(scm, n ? n : "", out, len, false); }
-/* ENUM_SERVICE_STATUS_PROCESSW array, strings after it */
-static WINAPI BOOL tt_EnumServicesStatusExW(HANDLE scm, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const WCHAR *group)
-{
-    (void)group;
-    if (!is_scm(scm) || !need || !count) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (level != 0) { tt_set_last_error(124); return FALSE; }
-    std::vector<int> pick;
-    for (int i = 0; i < NSERVICES; i++) {
-        if (!(services[i].type & type)) continue;
-        bool active = svc_state(i) == 4;
-        if ((state == 1 && !active) || (state == 2 && active)) pick.push_back(i);   /* SERVICE_ACTIVE / SERVICE_INACTIVE */
-        else if (state == 3) pick.push_back(i);
-    }
-    size_t entry = sizeof(void *) * 2 + 36;
-    entry = (entry + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
-    size_t total = entry * pick.size();
-    for (int i : pick) total += (strlen(services[i].name) + strlen(services[i].display) + 2) * 2;
-    *count = 0; if (resume) *resume = 0;
-    if (!buf || size < total) { *need = (DWORD)total; tt_set_last_error(234 /* ERROR_MORE_DATA */); return FALSE; }
-    *need = 0;
-    WCHAR *str = (WCHAR *)(buf + entry * pick.size());
-    for (size_t k = 0; k < pick.size(); k++) {
-        int i = pick[k];
-        BYTE *e = buf + entry * k;
-        auto put = [&](const char *s) { WCHAR *start = str; for (const char *c = s; *c; c++) *str++ = (WCHAR)*c; *str++ = 0; return start; };
-        WCHAR *n = put(services[i].name), *d = put(services[i].display);
-        memcpy(e, &n, sizeof n); memcpy(e + sizeof n, &d, sizeof d);
-        DWORD *st = (DWORD *)(e + 2 * sizeof(void *));
-        fill_status(i, st); st[7] = svc_pid(i); st[8] = 0;
-    }
-    *count = (DWORD)pick.size();
-    return TRUE;
+    return ((ch_t)tt_builtin_lookup("kernel32", "CloseHandle"))(h);
 }
 
 /* ------------------------------------------------------------------ LSA policy */
@@ -1135,7 +976,7 @@ static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HAN
     *out = scm_handle('L');
     return 0;
 }
-static WINAPI LONG tt_LsaClose(HANDLE h) { tt_CloseServiceHandle(h); return 0; }
+static WINAPI LONG tt_LsaClose(HANDLE h) { close_custom(h); return 0; }
 static WINAPI LONG tt_LsaFreeMemory(void *p) { if (p) tt_heap_free(p); return 0; }
 static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, ULONG n) { (void)pol; (void)sid; (void)rights; (void)n; return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */ }
 static WINAPI LONG tt_LsaRemoveAccountRights(HANDLE pol, void *sid, BOOLEAN all, void *rights, ULONG n) { (void)pol; (void)sid; (void)all; (void)rights; (void)n; return (LONG)0xC0000022; }
@@ -1172,7 +1013,7 @@ static WINAPI ULONG tt_GetTraceEnableFlags(ULONG64 h) { (void)h; return 0; }
 static WINAPI UCHAR tt_GetTraceEnableLevel(ULONG64 h) { (void)h; return 0; }
 
 TT_EXPORTS("advapi32", security,
-    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(OpenSCManagerW), TT_X(OpenSCManagerA), TT_X(OpenServiceW), TT_X(OpenServiceA), TT_X(CreateServiceW), TT_X(CloseServiceHandle), TT_X(QueryServiceStatus), TT_X(QueryServiceStatusEx), TT_X(QueryServiceConfigW), TT_X(QueryServiceConfigA), TT_X(QueryServiceConfig2W), TT_X(StartServiceW), TT_X(StartServiceA), TT_X(ControlService), TT_X(GetServiceDisplayNameW), TT_X(GetServiceDisplayNameA), TT_X(GetServiceKeyNameW), TT_X(GetServiceKeyNameA), TT_X(EnumServicesStatusExW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
+    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
     TT_X(OpenProcessToken), TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf),
     TT_X(RevertToSelf), TT_X(SetThreadToken), TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation),
     TT_X(CheckTokenMembership), TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW),
@@ -1186,7 +1027,7 @@ TT_EXPORTS("advapi32", security,
     TT_X(SetSecurityDescriptorGroup), TT_X(SetSecurityDescriptorSacl), TT_X(InitializeAcl), TT_X(AddAccessAllowedAce),
     TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddMandatoryAce), TT_X(GetAce), TT_X(IsValidAcl),
     TT_X(GetSecurityInfo), TT_X(GetNamedSecurityInfoW), TT_X(GetNamedSecurityInfoA), TT_X(SetSecurityInfo),
-    TT_X(SetNamedSecurityInfoW), TT_X(SetKernelObjectSecurity), TT_X(SetFileSecurityW), TT_X(GetFileSecurityW), TT_X(GetFileSecurityA),
+    TT_X(SetNamedSecurityInfoW), TT_X(SetKernelObjectSecurity), TT_X(GetExplicitEntriesFromAclW), TT_X(SetFileSecurityW), TT_X(GetFileSecurityW), TT_X(GetFileSecurityA),
     TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorW), TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorA),
     TT_X(SetEntriesInAclW), TT_X(EventWrite), TT_X(EventWriteEx), TT_X(EventWriteString), TT_X(EventActivityIdControl),
     TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),

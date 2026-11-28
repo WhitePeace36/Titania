@@ -256,7 +256,13 @@ int main(void)
         BYTE *enb = (BYTE *)malloc(en);
         CHECK(EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, enb, en, &en, &ec, NULL, NULL) && ec >= 10);
         free(enb);
-        CHECK(CreateServiceW(scm, L"x", L"x", 0, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, 0, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL) == NULL);
+        /* installing a service needs an elevated administrator */
+        SC_HANDLE old = OpenServiceW(scm, L"TitaniaSecurityTestSvc", DELETE);
+        if (old) { DeleteService(old); CloseServiceHandle(old); }
+        SC_HANDLE ns = CreateServiceW(scm, L"TitaniaSecurityTestSvc", L"x", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, 0,
+                                      L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL);
+        if (uac) CHECK(ns == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        else { CHECK(ns != NULL); if (ns) { CHECK(DeleteService(ns)); CloseServiceHandle(ns); } }
         CHECK(CloseServiceHandle(scm));
         CHECK(LsaNtStatusToWinError((NTSTATUS)0xC0000022) == ERROR_ACCESS_DENIED);
 

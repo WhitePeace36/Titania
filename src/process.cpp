@@ -868,6 +868,7 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 
 void tt_exit_process(int code)
 {
+    { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_registry_save();
     fflush(stdout); fflush(stderr);
@@ -991,6 +992,7 @@ static void *win_main_thread(void *p)
     tt_module *m = tt_load_exe(exe_path);
     if (!m) { tt_log("failed to load %s\n", exe_path); exit_status = 1; return NULL; }
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
+    { extern void tt_proclist_register(void); tt_proclist_register(); }
     tt_process_attach_all();
     if (!m->entry) {
         /* a .NET Framework executable starts in mscoree!_CorExeMain, i.e. the CLR: Titania has none yet */
