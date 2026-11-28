@@ -23,36 +23,43 @@ cut -f2 census.txt | build32/titania --resolve        # the same for the 32-bit 
   the census: how many real binaries import a missing function.
 - 32-bit-only names (stdcall/thiscall manglings, `Interlocked*`) only resolve in `build32/titania`.
 
-## State (2026-11-28, Wine 11.23, Proton Wine a47c73f5)
+## State (2026-11-29, Wine 11.23, Proton Wine a47c73f5)
 
-| | before | after |
-|---|---|---|
-| Wine exports resolved (14976 for Titania's builtin DLLs) | 46.1% | 47.3% |
-| Proton's fork (14903) | 46.2% | 47.4% |
-| Missing functions imported by the 5300-file census | 2489 | 2383 |
-| Import references to missing functions | 8941 | 7944 |
+| | start (11-28) | round 1 | round 2 |
+|---|---|---|---|
+| Wine exports resolved (14976 for Titania's builtin DLLs) | 46.1% | 47.3% | 48.2% |
+| Proton's fork (14903) | 46.2% | 47.4% | 48.4% |
+| Proton-only exports unresolved | 22 | 13 | 0 |
+| Missing functions imported by the 5300-file census | 2489 | 2383 | 2208 |
+| Import references to missing functions | 8941 | 7944 | 6950 |
 
-Done in this round (one commit each, every function with an error and a success test):
-AppModel package identity and the Proton-only kernel32/version/setupapi/user32 exports; ntdll Rtl
-helpers (Ldr, bitmaps, CRC32, GUIDs, NT time, image, IPv4, number formats); the dialog manager with
-BUTTON/STATIC/EDIT, caret and window z-order; winmm waveOut on WASAPI; msvcrt C++ entry points and
-32-bit Interlocked exports.
+Round 1: AppModel package identity; ntdll Rtl helpers; dialog manager with BUTTON/STATIC/EDIT, caret
+and window z-order; winmm waveOut on WASAPI; msvcrt C++ entry points and 32-bit Interlocked exports.
 
-Proton-only exports left on purpose: `__wine_*`/`wine_nt_to_unix_file_name` (Wine's unix-call
-bridge, used only by Wine's own DLLs) and `wglWine*DmaBuf*` (Proton's private GL/wined3d interop).
+Round 2: no wined3d (d3dcompiler_33-47 on vkd3d-shader); Proton's extra exports for real (unix
+environment, NT->Linux paths, ftrace, UTF-8, tokens, GL->dmabuf export); the Wine/Proton unix-library
+host (lsteamclient, vrclient, wineopenxr load and resolve) and Proton's steamclient trampolines;
+real kernel32 file locks, attributes, file times, priorities, affinity, version checks and stack back
+traces; a scanf engine with MSVC's rules and ~80 CRT functions; console input events. Bugs found on
+the way: a WASAPI stream started right after Initialize could stall; host threads shared their
+creator's TEB; i386 msvcrt stat structures had GCC's layout.
+
+Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
+behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
+between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan windows itself.
 
 ## Next, by census weight (import references / missing functions)
 
-1. **msvcr\*/ucrtbase (1616 / 450)**: `__stdio_common_vswscanf`, the rest of the msvcr100-120 C++
-   runtime for builtin fallback, x64 C++ EH (`__CxxFrameHandler3`, `_CxxThrowException`) in the
-   builtin-only msvcrt.dll (32-bit already has them in `msvcrt_eh32.cpp`).
+1. **msvcr100-120 C++ runtime (builtin fallback)** and x64 C++ EH (`__CxxFrameHandler3`,
+   `_CxxThrowException`) in the builtin-only msvcrt.dll (32-bit has them in `msvcrt_eh32.cpp`);
+   `_popen`/`_wpopen`, `__unDName`, `__pioinfo`.
 2. **rpcrt4 NDR proxies/stubs (715 / 55)** and **oleaut32/ole32 marshalling (1052)**:
    `NdrDllGetClassObject`, `CStdStubBuffer_*`, `IUnknown_*_Proxy`, `BSTR/VARIANT/HWND_User*`,
    `CoRegisterClassObject`, `CreateBindCtx`. Needed by MIDL-generated proxy DLLs (installers,
    launchers, out-of-process COM).
-3. **kernel32/kernelbase (939)**: console input (`ReadConsoleInputW/A`, `PeekConsoleInput*`),
-   volume enumeration (`FindFirstVolumeW`, `GetVolumePathNamesForVolumeNameW`), `VerFindFile*`,
-   `EnumDynamicTimeZoneInformation`, `_lclose`/LZ*.
+3. **kernel32/kernelbase**: volume enumeration (`FindFirstVolumeW`, `GetVolumePathNamesForVolumeNameW`),
+   `VerFindFile*`, `EnumDynamicTimeZoneInformation`, `_lclose`/LZ*; console screen-buffer output
+   (`FillConsoleOutput*`, `ScrollConsoleScreenBuffer*`, `ReadConsoleOutput*`, pseudo consoles).
 4. **hid (300 / 25)**: `HidD_*` on hidraw and `HidP_*` report-descriptor parsing; with setupapi
    device enumeration (today `SetupDiGetClassDevs` returns no devices). Game controllers and
    launchers probe these.
@@ -62,3 +69,8 @@ bridge, used only by Wine's own DLLs) and `wglWine*DmaBuf*` (Proton's private GL
    **shell32 shell items (215)**, **advapi32 crypto/registry hives (214)**, **imm32 (129)**.
 7. Locale data: GetLocaleInfo/number formats are en-US only; a real NLS table is its own project.
 8. waveIn needs capture endpoints in `src/audio.cpp`; MIDI needs a synthesiser (e.g. FluidSynth).
+9. Stubs that still fake success (`python3 gen/... stub scan` in this round's notes): `TrackMouseEvent`,
+   `DrawIconEx`, `RegNotifyChangeKeyValue`, dbghelp `Sym*`/`StackWalk64`, `SetWindowRgn`, IME
+   (`Imm*` on zwp_text_input_v3), file dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`; the
+   xdg-desktop-portal is the Wayland way), setupapi/HID device enumeration.
+10. DirectDraw without D3D (2D ddraw): d7vk covers D3D7 only; a Titania ddraw for 2D is needed.

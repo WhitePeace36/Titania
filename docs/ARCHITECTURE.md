@@ -307,9 +307,9 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
   Unions are copied verbatim, so the extensions that select a union member through another field
   (descriptor heap/buffer, acceleration structures, device-generated commands) are not offered to
   32-bit programs.
-- Direct3D 8/9: Wine's wined3d DLLs (from a Wine/Proton install, via `TITANIA_DLL_PATH`) on
-  Titania's OpenGL; they need the adapter-level D3DKMT calls (`misc.cpp`).
-- DXVK x86 runs on the converted Vulkan bridge (d3d8/9/10/11).
+- Direct3D 8/9: DXVK on the converted Vulkan bridge (d3d8/9/10/11); ddraw/D3D7 through d7vk.
+  Titania never uses wined3d (nor Wine's d3dcompiler_47, which imports it): `d3dcompiler_*` are
+  Titania's own fallback builtins on vkd3d-shader (`src/d3dcompiler.cpp`).
 
 ## 9. CRT
 
