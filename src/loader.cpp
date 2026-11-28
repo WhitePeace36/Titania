@@ -88,7 +88,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "dcomp", "user32" },
     { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" },
-    { "opengl32", "user32" },
+    { "opengl32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },
     /* media and input */
     { "winmm", "user32" }, { "avrt", "user32" }, { "dsound", "user32" }, { "hid", "user32" }, { "xinput1_1", "user32" },
     { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },

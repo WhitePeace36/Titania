@@ -131,6 +131,12 @@ wayland_tests() {  # compositor-label
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
     else skip d3d11clear "set TITANIA_DLL_PATH to a DXVK build"; fi
+    # the same draw-heavy workload on every DXVK front end (d3d10.dll is Titania's, over d3d10core)
+    if have_dll d3d8.dll && have_dll d3d9.dll && have_dll d3d10core.dll && have_dll d3d11.dll; then
+        for api in d3d8 d3d9 d3d10 d3d11; do
+            run_dxvk "d3dbench $api (2000 draws/frame, DXVK)" "D3DBENCH OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3dbench.exe $api 2 2000
+        done
+    else skip "d3dbench d3d8/9/10/11" "set TITANIA_DLL_PATH to a DXVK build with d3d8/d3d9/d3d10core/d3d11"; fi
     # D3D12: VKD3D-Proton (d3d12 + d3d12core) presents itself; DXGI comes from DXVK's dxgi.dll
     if have_dll d3d12.dll && have_dll d3d12core.dll && have_dll dxgi.dll; then
         run "d3d12clear (VKD3D-Proton d3d12, DXVK dxgi)" "D3D12 OK" ../titania d3d12clear.exe 120

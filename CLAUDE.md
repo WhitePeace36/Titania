@@ -69,6 +69,9 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
   and always optional (today only `kde_output_order_v1`).
 
 ## Known gotchas
+- COM interfaces that Titania *calls* on objects from apps or native DLLs (DXGI, app callbacks)
+  must not be declared in an anonymous namespace: with internal linkage and no implementation in
+  the file, GCC devirtualises the call to `__cxa_pure_virtual` ("pure virtual method called").
 - An idle PulseAudio null sink renders up to 2 s ahead; tests keep a low-latency `pacat`
   silence stream and wait 2.5 s. Real hardware and PipeWire don't do this.
 - Predefined `HKEY`s arrive sign-extended from 64-bit code (`0xFFFFFFFF80000002`).
