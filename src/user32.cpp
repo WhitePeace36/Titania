@@ -266,6 +266,26 @@ static tt_class *find_class(const void *name, bool unicode)
 }
 
 static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp);
+static ATOM register_class(const WNDCLASSEXW *wc, bool unicode);
+/* system classes with a real window procedure (controls.cpp), registered on first use */
+WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style);
+static tt_class *find_or_system_class(const void *name, bool unicode)
+{
+    pthread_mutex_lock(&win_lock);
+    tt_class *c = find_class(name, unicode);
+    pthread_mutex_unlock(&win_lock);
+    if (c || (uintptr_t)name < 0x10000) return c;
+    WCHAR n[128]; class_name_from(name, unicode, n);
+    int extra = 0; UINT style = 0;
+    WNDPROC proc = tt_system_class_proc(n, &extra, &style);
+    if (!proc) return NULL;
+    WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
+    register_class(&wc, true);   /* fails harmlessly if another thread won the race */
+    pthread_mutex_lock(&win_lock);
+    c = find_class(n, true);
+    pthread_mutex_unlock(&win_lock);
+    return c;
+}
 static ATOM register_class(const WNDCLASSEXW *wc, bool unicode)
 {
     pthread_mutex_lock(&win_lock);
@@ -289,7 +309,7 @@ static WINAPI BOOL tt_UnregisterClassW(const void *n, HINSTANCE i) { (void)i; pt
 static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { (void)i; pthread_mutex_lock(&win_lock); tt_class *c = find_class(n, false); for (tt_class **pp = &classes; *pp; pp = &(*pp)->next) if (*pp == c) { *pp = c->next; break; } pthread_mutex_unlock(&win_lock); return TRUE; }
 static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
-    (void)i; tt_class *c = find_class(n, true);
+    (void)i; tt_class *c = find_or_system_class(n, true);
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     wc->style = c->style; wc->lpfnWndProc = c->proc; wc->cbClsExtra = c->cls_extra; wc->cbWndExtra = c->wnd_extra; wc->hInstance = c->inst;
     wc->hIcon = c->icon; wc->hCursor = c->cursor; wc->hbrBackground = c->background; wc->lpszMenuName = NULL; wc->lpszClassName = n; wc->hIconSm = c->icon_sm;
@@ -306,7 +326,17 @@ static WINAPI BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
     return TRUE;
 }
 static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
-{ tt_class *c = find_class(n, false); if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; } (void)i; wc->lpfnWndProc = c->proc; wc->style = c->style; wc->hInstance = c->inst; wc->cbWndExtra = c->wnd_extra; wc->hCursor = c->cursor; return TRUE; }
+{ tt_class *c = find_or_system_class(n, false); if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; } (void)i; wc->lpfnWndProc = c->proc; wc->style = c->style; wc->hInstance = c->inst; wc->cbWndExtra = c->wnd_extra; wc->hCursor = c->cursor; return TRUE; }
+static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
+{
+    tt_class *c = find_or_system_class(n, false);
+    if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
+    (void)i;
+    struct wca { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCSTR menu, name; } *w = (wca *)wcp;
+    w->style = c->style; w->proc = c->proc; w->cls_extra = c->cls_extra; w->wnd_extra = c->wnd_extra; w->inst = c->inst;
+    w->icon = c->icon; w->cursor = c->cursor; w->bg = c->background; w->menu = NULL; w->name = (LPCSTR)n;
+    return TRUE;
+}
 static WINAPI int tt_GetClassNameW(HWND h, LPWSTR buf, int n)
 { tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1; memcpy(buf, w->cls->name, l * 2); buf[l] = 0; return l; }
 static WINAPI int tt_GetClassNameA(HWND h, LPSTR buf, int n)
@@ -422,11 +452,70 @@ static void send_size_move(tt_window *w)
 
 static WINAPI BOOL tt_ShowWindow(HWND h, int cmd);
 
+typedef LRESULT (WINAPI *HOOKPROC_)(int, WPARAM, LPARAM);
+/* ------------------------------------------------------------------ window hooks
+ * SetWindowsHookEx chains, newest first, filtered by thread (tid 0: every thread of the process).
+ * Called today: WH_CBT (HCBT_CREATEWND before WM_NCCREATE - MFC attaches and subclasses its CWnd
+ * there - and HCBT_DESTROYWND). Other types are recorded so CallNextHookEx/Unhook work. */
+struct tt_hook { int id; HOOKPROC_ fn; DWORD tid; bool dead; tt_hook *next; };
+static tt_hook *hook_list;
+static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int hook_depth[16];
+static tt_hook *hook_next(tt_hook *from, int id, DWORD tid)
+{
+    for (tt_hook *h = from; h; h = h->next) if (!h->dead && h->id == id && (!h->tid || h->tid == tid)) return h;
+    return NULL;
+}
+static LRESULT call_hooks(int id, int code, WPARAM wp, LPARAM lp)
+{
+    if (!__atomic_load_n(&hook_list, __ATOMIC_ACQUIRE) || id < -1 || id > 14 || hook_depth[id + 1]) return 0;
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    pthread_mutex_lock(&hook_lock);
+    tt_hook *h = hook_next(hook_list, id, tid);
+    pthread_mutex_unlock(&hook_lock);
+    if (!h) return 0;
+    hook_depth[id + 1]++;
+    LRESULT r = h->fn(code, wp, lp);
+    hook_depth[id + 1]--;
+    return r;
+}
+static WINAPI HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid)
+{
+    (void)m;
+    if (!fn || id < -1 || id > 14) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    tt_hook *h = (tt_hook *)calloc(1, sizeof *h);
+    h->id = id; h->fn = (HOOKPROC_)fn; h->tid = tid;
+    pthread_mutex_lock(&hook_lock);
+    h->next = hook_list;
+    __atomic_store_n(&hook_list, h, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&hook_lock);
+    TT_TRACE("SetWindowsHookEx(%d, tid %u) -> %p\n", id, tid, (void *)h);
+    return (HANDLE)h;
+}
+static WINAPI HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return tt_SetWindowsHookExW(id, fn, m, tid); }
+/* unhooked entries stay in the list (marked dead): a chain may be running on another thread */
+static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
+{
+    pthread_mutex_lock(&hook_lock);
+    for (tt_hook *h = hook_list; h; h = h->next) if (h == (tt_hook *)hh && !h->dead) { h->dead = true; pthread_mutex_unlock(&hook_lock); return TRUE; }
+    pthread_mutex_unlock(&hook_lock);
+    tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */);
+    return FALSE;
+}
+static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int c, WPARAM w, LPARAM l)
+{
+    tt_hook *cur = (tt_hook *)hh, *n = NULL;
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    pthread_mutex_lock(&hook_lock);
+    for (tt_hook *h = hook_list; h; h = h->next) if (h == cur) { n = hook_next(h->next, h->id, tid); break; }
+    pthread_mutex_unlock(&hook_lock);
+    return n ? n->fn(c, w, l) : 0;
+}
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode)
 {
     tt_thread *me = tt_ensure_thread();
-    tt_class *cls = find_class(cls_name, unicode);
+    tt_class *cls = find_or_system_class(cls_name, unicode);
     if (!cls) {
         /* system classes used by games/launchers for hidden helper windows */
         WNDCLASSEXW wc = { sizeof wc, 0, tt_DefWindowProcW, 0, 0, NULL, NULL, NULL, NULL, NULL, cls_name, NULL };
@@ -456,9 +545,18 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     pthread_mutex_unlock(&win_lock);
 
     w->in_create = true;
+    CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, ex };
+    {   /* WH_CBT HCBT_CREATEWND: nonzero cancels the creation */
+        struct { CREATESTRUCTW *lpcs; HWND insert_after; } cbt = { &cs, NULL };
+        if (call_hooks(5 /* WH_CBT */, 3 /* HCBT_CREATEWND */, (WPARAM)w->hwnd, (LPARAM)&cbt)) {
+            TT_TRACE("CreateWindow cancelled by a CBT hook\n");
+            w->destroyed = true;
+            pthread_mutex_lock(&win_lock); windows[idx] = NULL; pthread_mutex_unlock(&win_lock);
+            return NULL;
+        }
+    }
     MINMAXINFO mmi = { { 0, 0 }, { mr.right - mr.left, mr.bottom - mr.top }, { 0, 0 }, { 1, 1 }, { 32767, 32767 } };
     call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
-    CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, ex };
     if (!call_wndproc(w, WM_NCCREATE, 0, (LPARAM)&cs)) {
         TT_TRACE("WM_NCCREATE returned FALSE\n");
         w->destroyed = true; return NULL;
@@ -492,6 +590,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     /* children first */
     for (int i = 0; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && (windows[i]->parent == h || windows[i]->owner == h)) tt_DestroyWindow(windows[i]->hwnd);
+    if (call_hooks(5 /* WH_CBT */, 4 /* HCBT_DESTROYWND */, (WPARAM)h, 0)) return FALSE;
     if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
     call_wndproc(w, WM_DESTROY, 0, 0);
     call_wndproc(w, WM_NCDESTROY, 0, 0);
@@ -993,7 +1092,7 @@ static void handle_internal(MSG *m)
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return;
     int cw = (int)(m->wParam & 0xFFFF), ch = (int)((m->wParam >> 16) & 0xFFFF);
-    int flags = (int)(m->wParam >> 32);
+    int flags = (int)m->lParam;   /* fullscreen 1, maximized 2 */
     bool fs = flags & 1, mx = flags & 2;
     w->maximized = mx;
     if (cw > 0 && ch > 0 && (cw != w->client.right - w->client.left || ch != w->client.bottom - w->client.top)) {
@@ -1010,8 +1109,8 @@ static void handle_internal(MSG *m)
 
 void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated)
 {
-    WPARAM wp = ((WPARAM)(width & 0xFFFF)) | ((WPARAM)(height & 0xFFFF) << 16) | ((WPARAM)((fullscreen ? 1 : 0) | (maximized ? 2 : 0)) << 32);
-    queue_post(w->thread, w->hwnd, TT_WM_CONFIGURE, wp, 0);
+    WPARAM wp = ((WPARAM)(width & 0xFFFF)) | ((WPARAM)(height & 0xFFFF) << 16);
+    queue_post(w->thread, w->hwnd, TT_WM_CONFIGURE, wp, (LPARAM)((fullscreen ? 1 : 0) | (maximized ? 2 : 0)));
     (void)activated;
 }
 void tt_user_on_close(tt_window *w) { queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF060, 0); }
@@ -1308,7 +1407,15 @@ static WINAPI HICON tt_CreateIconIndirect(void *ii) { (void)ii; TT_FIXME("custom
 static WINAPI BOOL tt_DestroyCursor(HCURSOR c) { (void)c; return TRUE; }
 static WINAPI BOOL tt_DestroyIcon(HICON c) { (void)c; return TRUE; }
 static WINAPI HCURSOR tt_CopyIcon(HICON c) { return c; }
-static WINAPI BOOL tt_GetIconInfo(HICON c, void *ii) { (void)c; memset(ii, 0, 32); return TRUE; }
+/* ICONINFO { BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; }: 32 bytes on x64, 20 on x86 */
+static WINAPI BOOL tt_GetIconInfo(HICON c, void *ii)
+{
+    struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColor; } *o = (ICONINFO_ *)ii;
+    if (!o || !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(o, 0, sizeof *o);
+    o->fIcon = TRUE; o->xHotspot = o->yHotspot = 16;
+    return TRUE;
+}
 
 /* raw input */
 typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } RAWINPUTDEVICE;
@@ -1644,6 +1751,7 @@ static WINAPI int tt_MessageBoxW(HWND h, LPCWSTR text, LPCWSTR cap, UINT type)
     (void)h;
     char *t = tt_w2u(text ? text : (LPCWSTR)u"", -1), *c = tt_w2u(cap ? cap : (LPCWSTR)u"", -1);
     tt_log("MessageBox [%s]: %s\n", c, t);
+    if (getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(300); }   /* the calls that led to the message */
     free(t); free(c);
     /* return the affirmative default: IDOK / IDYES */
     switch (type & 0xF) { case 4: case 3: return 6; case 2: return 5; default: return 1; }
@@ -1652,14 +1760,16 @@ static WINAPI int tt_MessageBoxA(HWND h, LPCSTR text, LPCSTR cap, UINT type) { W
 static WINAPI int tt_MessageBoxExW(HWND h, LPCWSTR t, LPCWSTR c, UINT ty, WORD l) { (void)l; return tt_MessageBoxW(h, t, c, ty); }
 static WINAPI int tt_MessageBoxTimeoutW(HWND h, LPCWSTR t, LPCWSTR c, UINT ty, WORD l, DWORD ms) { (void)l; (void)ms; return tt_MessageBoxW(h, t, c, ty); }
 static WINAPI BOOL tt_MessageBeep(UINT t) { (void)t; return TRUE; }
-static WINAPI HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid) { (void)id; (void)fn; (void)m; (void)tid; return (HANDLE)(uintptr_t)0x4B00; }
-static WINAPI HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return tt_SetWindowsHookExW(id, fn, m, tid); }
-static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE h) { (void)h; return TRUE; }
-static WINAPI LRESULT tt_CallNextHookEx(HANDLE h, int c, WPARAM w, LPARAM l) { (void)h; (void)c; (void)w; (void)l; return 0; }
 static WINAPI HANDLE tt_SetWinEventHook(DWORD a, DWORD b, HMODULE m, void *f, DWORD p, DWORD t, DWORD fl) { (void)a; (void)b; (void)m; (void)f; (void)p; (void)t; (void)fl; return (HANDLE)(uintptr_t)0x4B01; }
 static WINAPI BOOL tt_UnhookWinEvent(HANDLE h) { (void)h; return TRUE; }
-static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n) { (void)n; static UINT next = 0xC000; return ++next; }
-static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n) { (void)n; static UINT next = 0xD000; return ++next; }
+static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n)
+{
+    typedef WORD (WINAPI *add_t)(LPCWSTR);
+    static add_t add; if (!add) add = (add_t)tt_builtin_lookup("kernel32", "GlobalAddAtomW");
+    if (!n || !*n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return add ? add(n) : 0;
+}
+static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n) { if (!n) return 0; WCHAR *w = tt_u2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r; }
 static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE r, void *f, DWORD fl) { (void)r; (void)f; (void)fl; return (HANDLE)(uintptr_t)0x4D00; }
 static WINAPI BOOL tt_UnregisterDeviceNotification(HANDLE h) { (void)h; return TRUE; }
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE r, const void *g, DWORD f) { (void)r; (void)g; (void)f; return (HANDLE)(uintptr_t)0x4D01; }
@@ -1762,9 +1872,10 @@ static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWO
     (void)what;
     if (!user_obj(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     /* an absolute descriptor without owner or DACL: unrestricted */
-    if (needed) *needed = 40;
-    if (!sd || len < 40) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memset(sd, 0, 40); ((BYTE *)sd)[0] = 1;
+    const DWORD sz = TT_64 ? 40 : 20;   /* SECURITY_DESCRIPTOR: revision, control, 4 pointers */
+    if (needed) *needed = sz;
+    if (!sd || len < sz) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memset(sd, 0, sz); ((BYTE *)sd)[0] = 1;
     return TRUE;
 }
 static WINAPI BOOL tt_SetUserObjectSecurity(HANDLE h, DWORD *what, void *sd) { (void)what; (void)sd; return user_obj(h) != NULL; }
@@ -1906,7 +2017,7 @@ TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
     { "GetClassLongW", (void *)tt_GetClassLongPtrW }, { "SetClassLongW", (void *)tt_SetClassLongPtrW }, { "GetClassLongPtrA", (void *)tt_GetClassLongPtrW },
-    TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
+    TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(GetClassInfoA), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
     TT_X(IsWindowVisible), TT_X(IsWindowEnabled), TT_X(EnableWindow), TT_X(IsIconic), TT_X(IsZoomed), TT_X(IsWindowUnicode), TT_X(IsChild),
     TT_X(GetParent), TT_X(GetAncestor), TT_X(SetParent), TT_X(GetDesktopWindow), TT_X(GetShellWindow), TT_X(GetWindow), TT_X(GetTopWindow),
     TT_X(GetLastActivePopup), TT_X(GetWindowThreadProcessId), TT_X(FindWindowW), TT_X(FindWindowA), TT_X(FindWindowExW), TT_X(EnumWindows),

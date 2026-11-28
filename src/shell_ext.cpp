@@ -74,7 +74,10 @@ static int shell_execute(SEIW *e)
         struct { HANDLE p, t; DWORD pid, tid; } pi = {};
         typedef BOOL (WINAPI *cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
         std::vector<WCHAR> buf(cmd.begin(), cmd.end()); buf.push_back(0);
-        if (!k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, e->lpDirectory, &si, &pi)) return 2;
+        tt_spawn_elevate = ieq(verb, "runas");   /* UAC: the child runs elevated */
+        BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, e->lpDirectory, &si, &pi);
+        tt_spawn_elevate = false;
+        if (!ok) return 2;
         k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
         if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = pi.p; else k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);
         return 42;
@@ -236,8 +239,9 @@ static WINAPI HRESULT tt_PropVariantCopy(PROPVARIANT_ *dst, const PROPVARIANT_ *
     case 72: { if (src->p) { t.p = co_alloc(16); memcpy(t.p, src->p, 16); } break; }                                          /* VT_CLSID */
     case 9: case 13: if (src->p) ((tt::IUnknown *)src->p)->AddRef(); break;                                                      /* DISPATCH UNKNOWN */
     case 65: {   /* VT_BLOB: { ULONG cbSize; BYTE *pBlobData } */
-        ULONG n; memcpy(&n, src->raw, 4); void *d; memcpy(&d, src->raw + 8, 8);
-        void *c = n && d ? co_alloc(n) : nullptr; if (c) memcpy(c, d, n); memcpy(t.raw + 8, &c, 8);
+        const size_t P = sizeof(void *);   /* the pointer follows cbSize at pointer alignment */
+        ULONG n; memcpy(&n, src->raw, 4); void *d; memcpy(&d, src->raw + P, P);
+        void *c = n && d ? co_alloc(n) : nullptr; if (c) memcpy(c, d, n); memcpy(t.raw + P, &c, P);
         break;
     }
     default:
@@ -313,6 +317,56 @@ static WINAPI HRESULT tt_DrawThemeBackground(HANDLE t, HDC dc, int part, int sta
 static WINAPI HRESULT tt_GetThemePartSize(HANDLE t, HDC dc, int part, int state, const RECT *r, int kind, SIZE *sz) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)kind; (void)sz; return E_HANDLE_; }
 static WINAPI HRESULT tt_GetThemeBackgroundContentRect(HANDLE t, HDC dc, int part, int state, const RECT *b, RECT *c) { (void)t; (void)dc; (void)part; (void)state; (void)b; (void)c; return E_HANDLE_; }
 static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE t, HDC dc, int part, int state, const RECT *r, const void *opts) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)opts; return E_HANDLE_; }
+/* buffered paint (Vista+): the "buffer" is the target DC itself, so the result is the same, only without
+ * flicker protection. Delphi's VCL delay-loads these and raises 0xC06D007F if any is missing. */
+struct paint_buffer { HDC target; RECT rc; };
+static WINAPI HRESULT tt_BufferedPaintInit(void) { return 0; }
+static WINAPI HRESULT tt_BufferedPaintUnInit(void) { return 0; }
+static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int format, const void *params, HDC *out)
+{
+    (void)format; (void)params;
+    if (!target || !rc || !out) { if (out) *out = nullptr; return nullptr; }
+    paint_buffer *b = new paint_buffer{ target, *rc };
+    *out = target;
+    return (HANDLE)b;
+}
+static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update) { (void)update; if (!h) return E_INVALIDARG_; delete (paint_buffer *)h; return 0; }
+static WINAPI HDC tt_GetBufferedPaintDC(HANDLE h) { return h ? ((paint_buffer *)h)->target : nullptr; }
+static WINAPI HDC tt_GetBufferedPaintTargetDC(HANDLE h) { return h ? ((paint_buffer *)h)->target : nullptr; }
+static WINAPI HRESULT tt_GetBufferedPaintTargetRect(HANDLE h, RECT *r) { if (!h || !r) return E_INVALIDARG_; *r = ((paint_buffer *)h)->rc; return 0; }
+static WINAPI HRESULT tt_GetBufferedPaintBits(HANDLE h, void **bits, int *row) { (void)h; if (bits) *bits = nullptr; if (row) *row = 0; return (HRESULT)0x80004005; }
+static WINAPI HRESULT tt_BufferedPaintClear(HANDLE h, const RECT *r) { (void)r; return h ? 0 : E_INVALIDARG_; }
+static WINAPI HRESULT tt_BufferedPaintSetAlpha(HANDLE h, const RECT *r, BYTE a) { (void)r; (void)a; return h ? 0 : E_INVALIDARG_; }
+static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc) { (void)w; (void)dc; return FALSE; }
+static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w) { (void)w; return 0; }
+static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *rc, int fmt, const void *pp, const void *ap, HDC *from, HDC *to)
+{
+    (void)w; (void)target; (void)rc; (void)fmt; (void)pp; (void)ap;   /* NULL: the caller paints without animation */
+    if (from) *from = nullptr;
+    if (to) *to = nullptr;
+    return nullptr;
+}
+static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update) { (void)h; (void)update; return E_INVALIDARG_; }
+/* no theme handles exist (OpenThemeData fails), so the per-part functions report E_HANDLE */
+static WINAPI HRESULT tt_DrawThemeText(HANDLE t, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, DWORD f2, const RECT *r)
+{ (void)t; (void)dc; (void)part; (void)state; (void)s; (void)n; (void)f; (void)f2; (void)r; return E_HANDLE_; }
+static WINAPI HRESULT tt_DrawThemeTextEx(HANDLE t, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, RECT *r, const void *o)
+{ (void)t; (void)dc; (void)part; (void)state; (void)s; (void)n; (void)f; (void)r; (void)o; return E_HANDLE_; }
+static WINAPI HRESULT tt_GetThemeTextExtent(HANDLE t, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, const RECT *b, RECT *e)
+{ (void)t; (void)dc; (void)part; (void)state; (void)s; (void)n; (void)f; (void)b; (void)e; return E_HANDLE_; }
+static WINAPI HRESULT tt_GetThemeColor(HANDLE t, int part, int state, int prop, DWORD *c) { (void)t; (void)part; (void)state; (void)prop; (void)c; return E_HANDLE_; }
+static WINAPI BOOL tt_IsThemeBackgroundPartiallyTransparent(HANDLE t, int part, int state) { (void)t; (void)part; (void)state; return FALSE; }
+static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r) { (void)w; (void)dc; (void)r; return 0; }
+static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f) { (void)w; (void)f; return 0; }
+static WINAPI HANDLE tt_GetWindowTheme(HWND w) { (void)w; return nullptr; }
+static WINAPI BOOL tt_IsCompositionActive(void) { return FALSE; }
+static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, int nc, LPWSTR size, int ns)
+{
+    if (name && nn > 0) name[0] = 0;
+    if (color && nc > 0) color[0] = 0;
+    if (size && ns > 0) size[0] = 0;
+    return (HRESULT)0x80070490;   /* no theme active */
+}
 static WINAPI BOOL tt_DwmDefWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *r) { (void)h; (void)m; (void)w; (void)l; if (r) *r = 0; return FALSE; }
 static WINAPI UINT tt_ImmGetIMEFileNameW(HANDLE hkl, LPWSTR buf, UINT n) { (void)hkl; if (buf && n) buf[0] = 0; return 0; }
 
@@ -389,7 +443,13 @@ TT_EXPORTS("ole32", ole32_ext,
     TT_X(RoGetAgileReference))
 TT_EXPORTS("uxtheme", uxtheme,
     TT_X(OpenThemeData), TT_X(OpenThemeDataForDpi), TT_X(CloseThemeData), TT_X(IsThemeActive), TT_X(IsAppThemed), TT_X(SetWindowTheme),
-    TT_X(DrawThemeBackground), TT_X(DrawThemeBackgroundEx), TT_X(GetThemePartSize), TT_X(GetThemeBackgroundContentRect))
+    TT_X(DrawThemeBackground), TT_X(DrawThemeBackgroundEx), TT_X(GetThemePartSize), TT_X(GetThemeBackgroundContentRect),
+    TT_X(BufferedPaintInit), TT_X(BufferedPaintUnInit), TT_X(BeginBufferedPaint), TT_X(EndBufferedPaint), TT_X(GetBufferedPaintDC),
+    TT_X(GetBufferedPaintTargetDC), TT_X(GetBufferedPaintTargetRect), TT_X(GetBufferedPaintBits), TT_X(BufferedPaintClear),
+    TT_X(BufferedPaintSetAlpha), TT_X(BufferedPaintRenderAnimation), TT_X(BufferedPaintStopAllAnimations), TT_X(BeginBufferedAnimation),
+    TT_X(EndBufferedAnimation), TT_X(DrawThemeText), TT_X(DrawThemeTextEx), TT_X(GetThemeTextExtent), TT_X(GetThemeColor),
+    TT_X(IsThemeBackgroundPartiallyTransparent), TT_X(DrawThemeParentBackground), TT_X(EnableThemeDialogTexture), TT_X(GetWindowTheme),
+    TT_X(IsCompositionActive), TT_X(GetCurrentThemeName))
 TT_EXPORTS("dwmapi", dwm_ext, TT_X(DwmDefWindowProc))
 TT_EXPORTS("imm32", imm_ext, TT_X(ImmGetIMEFileNameW))
 TT_EXPORTS("oleacc", oleacc,

@@ -764,7 +764,31 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
     return ERR_INVALID_PARAMETER;
 }
 
+/* SendARP(dest, src, mac, len): from /proc/net/arp (no packet is sent; the kernel table is current
+ * for gateways and recently contacted hosts) */
+static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
+{
+    (void)src;
+    if (!mac || !len || *len < 6) return ERROR_INVALID_PARAMETER;
+    FILE *f = fopen("/proc/net/arp", "r");
+    if (!f) return 31;   /* ERROR_GEN_FAILURE */
+    char line[256]; DWORD r = 67;   /* ERROR_BAD_NET_NAME: not in the table */
+    unsigned char ip[4]; memcpy(ip, &dest, 4);
+    char want[20]; snprintf(want, sizeof want, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+    while (fgets(line, sizeof line, f)) {
+        char addr[64], hw[64]; unsigned type, flags;
+        if (sscanf(line, "%63s 0x%x 0x%x %63s", addr, &type, &flags, hw) != 4 || strcmp(addr, want) || !(flags & 2)) continue;
+        unsigned m[6];
+        if (sscanf(hw, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) continue;
+        for (int k = 0; k < 6; k++) ((BYTE *)mac)[k] = (BYTE)m[k];
+        *len = 6; r = 0;
+        break;
+    }
+    fclose(f);
+    return r;
+}
 TT_EXPORTS("iphlpapi", iphlpapi,
+    TT_X(SendARP),
     TT_X(GetAdaptersAddresses), TT_X(GetAdaptersInfo), TT_X(GetIfTable2), TT_X(GetIfTable2Ex), TT_X(FreeMibTable), TT_X(GetIfEntry2),
     TT_X(GetIfEntry2Ex), TT_X(GetNumberOfInterfaces), TT_X(GetInterfaceInfo), TT_X(GetIpAddrTable), TT_X(GetNetworkParams),
     TT_X(if_nametoindex), TT_X(if_indextoname), TT_X(ConvertInterfaceIndexToLuid), TT_X(ConvertInterfaceLuidToIndex),

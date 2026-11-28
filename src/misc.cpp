@@ -119,29 +119,74 @@ TT_EXPORTS("gdi32", gdi32, TT_X(SetWindowRgn),
 
 /* ------------------------------------------------------------------ shell32: known folders */
 
-static void ensure_dir(const char *winpath) { char *u = tt_win_to_unix(winpath); char cmd[8]; (void)cmd; mkdir(u, 0755); free(u); }
+/* create a folder and its missing parents (CSIDL_FLAG_CREATE) */
+static void ensure_dir(const char *winpath)
+{
+    char *u = tt_win_to_unix(winpath);
+    if (!u) return;
+    for (char *p = u + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(u, 0755); *p = '/'; }
+    mkdir(u, 0755);
+    free(u);
+}
 
+/* CSIDL -> default Windows location; base: an environment variable (or a literal path) plus a suffix */
 static bool folder_path(int csidl, char *out, size_t n)
 {
-    char *v = NULL;
-    switch (csidl & 0xFF) {
-    case 0x1A: v = tt_env_get("APPDATA"); break;                         /* CSIDL_APPDATA */
-    case 0x1C: v = tt_env_get("LOCALAPPDATA"); break;                    /* CSIDL_LOCAL_APPDATA */
-    case 0x23: v = strdup("C:\\ProgramData"); break;                     /* CSIDL_COMMON_APPDATA */
-    case 0x28: v = tt_env_get("USERPROFILE"); break;                     /* CSIDL_PROFILE */
-    case 0x24: v = strdup("C:\\windows"); break;
-    case 0x25: case 0x29: v = strdup("C:\\windows\\system32"); break;
-    case 0x26: case 0x2A: v = strdup("C:\\Program Files"); break;
-    case 0x2B: v = strdup("C:\\Program Files\\Common Files"); break;
-    case 0x14: v = strdup("C:\\windows\\Fonts"); break;
-    case 0x05: case 0x2E: { char *p = tt_env_get("USERPROFILE"); snprintf(out, n, "%s\\Documents", p); free(p); ensure_dir(out); return true; }
-    case 0x10: case 0x00: { char *p = tt_env_get("USERPROFILE"); snprintf(out, n, "%s\\Desktop", p); free(p); ensure_dir(out); return true; }
-    case 0x0D: case 0x0E: case 0x27: { char *p = tt_env_get("USERPROFILE"); snprintf(out, n, "%s\\Documents", p); free(p); return true; }
-    default: return false;
+    static const struct { int id; const char *base, *sub; } map[] = {
+        { 0x00, "USERPROFILE", "\\Desktop" },                                       /* CSIDL_DESKTOP */
+        { 0x10, "USERPROFILE", "\\Desktop" },                                       /* CSIDL_DESKTOPDIRECTORY */
+        { 0x02, "APPDATA", "\\Microsoft\\Windows\\Start Menu\\Programs" },          /* CSIDL_PROGRAMS */
+        { 0x05, "USERPROFILE", "\\Documents" },                                     /* CSIDL_PERSONAL */
+        { 0x06, "USERPROFILE", "\\Favorites" },                                     /* CSIDL_FAVORITES */
+        { 0x07, "APPDATA", "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" }, /* CSIDL_STARTUP */
+        { 0x08, "APPDATA", "\\Microsoft\\Windows\\Recent" },                        /* CSIDL_RECENT */
+        { 0x09, "APPDATA", "\\Microsoft\\Windows\\SendTo" },                        /* CSIDL_SENDTO */
+        { 0x0B, "APPDATA", "\\Microsoft\\Windows\\Start Menu" },                    /* CSIDL_STARTMENU */
+        { 0x0D, "USERPROFILE", "\\Music" },                                         /* CSIDL_MYMUSIC */
+        { 0x0E, "USERPROFILE", "\\Videos" },                                        /* CSIDL_MYVIDEO */
+        { 0x13, "APPDATA", "\\Microsoft\\Windows\\Network Shortcuts" },             /* CSIDL_NETHOOD */
+        { 0x14, "C:\\windows", "\\Fonts" },                                         /* CSIDL_FONTS */
+        { 0x15, "APPDATA", "\\Microsoft\\Windows\\Templates" },                     /* CSIDL_TEMPLATES */
+        { 0x16, "C:\\ProgramData", "\\Microsoft\\Windows\\Start Menu" },            /* CSIDL_COMMON_STARTMENU */
+        { 0x17, "C:\\ProgramData", "\\Microsoft\\Windows\\Start Menu\\Programs" },  /* CSIDL_COMMON_PROGRAMS */
+        { 0x18, "C:\\ProgramData", "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" },   /* CSIDL_COMMON_STARTUP */
+        { 0x19, "C:\\users\\Public", "\\Desktop" },                                /* CSIDL_COMMON_DESKTOPDIRECTORY */
+        { 0x1A, "APPDATA", "" },                                                    /* CSIDL_APPDATA */
+        { 0x1B, "APPDATA", "\\Microsoft\\Windows\\Printer Shortcuts" },             /* CSIDL_PRINTHOOD */
+        { 0x1C, "LOCALAPPDATA", "" },                                               /* CSIDL_LOCAL_APPDATA */
+        { 0x20, "LOCALAPPDATA", "\\Microsoft\\Windows\\INetCache" },                /* CSIDL_INTERNET_CACHE */
+        { 0x21, "LOCALAPPDATA", "\\Microsoft\\Windows\\INetCookies" },              /* CSIDL_COOKIES */
+        { 0x22, "LOCALAPPDATA", "\\Microsoft\\Windows\\History" },                  /* CSIDL_HISTORY */
+        { 0x23, "C:\\ProgramData", "" },                                            /* CSIDL_COMMON_APPDATA */
+        { 0x24, "C:\\windows", "" },                                                /* CSIDL_WINDOWS */
+        { 0x25, "C:\\windows", "\\system32" },                                      /* CSIDL_SYSTEM */
+        { 0x29, "C:\\windows", "\\system32" },                                      /* CSIDL_SYSTEMX86 */
+        { 0x26, "C:\\Program Files", "" },                                          /* CSIDL_PROGRAM_FILES */
+        { 0x2A, "C:\\Program Files", "" },                                          /* CSIDL_PROGRAM_FILESX86 */
+        { 0x27, "USERPROFILE", "\\Pictures" },                                      /* CSIDL_MYPICTURES */
+        { 0x28, "USERPROFILE", "" },                                                /* CSIDL_PROFILE */
+        { 0x2B, "C:\\Program Files", "\\Common Files" },                            /* CSIDL_PROGRAM_FILES_COMMON */
+        { 0x2C, "C:\\Program Files", "\\Common Files" },                            /* CSIDL_PROGRAM_FILES_COMMONX86 */
+        { 0x2D, "C:\\ProgramData", "\\Microsoft\\Windows\\Templates" },             /* CSIDL_COMMON_TEMPLATES */
+        { 0x2E, "C:\\users\\Public", "\\Documents" },                              /* CSIDL_COMMON_DOCUMENTS */
+        { 0x2F, "C:\\ProgramData", "\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" },   /* CSIDL_COMMON_ADMINTOOLS */
+        { 0x30, "APPDATA", "\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" },              /* CSIDL_ADMINTOOLS */
+        { 0x35, "C:\\users\\Public", "\\Music" },                                  /* CSIDL_COMMON_MUSIC */
+        { 0x36, "C:\\users\\Public", "\\Pictures" },                               /* CSIDL_COMMON_PICTURES */
+        { 0x37, "C:\\users\\Public", "\\Videos" },                                 /* CSIDL_COMMON_VIDEO */
+        { 0x38, "C:\\windows", "\\Resources" },                                     /* CSIDL_RESOURCES */
+        { 0x3B, "LOCALAPPDATA", "\\Microsoft\\CD Burning" },                         /* CSIDL_CDBURN_AREA */
+    };
+    for (const auto &e : map) {
+        if (e.id != (csidl & 0xFF)) continue;
+        char *v = e.base[1] == ':' ? strdup(e.base) : tt_env_get(e.base);
+        if (!v) return false;
+        snprintf(out, n, "%s%s", v, e.sub);
+        free(v);
+        if (e.id == 0x00 || e.id == 0x05 || e.id == 0x10) ensure_dir(out);   /* Desktop and Documents always exist */
+        return true;
     }
-    if (!v) return false;
-    snprintf(out, n, "%s", v); free(v);
-    return true;
+    return false;
 }
 static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, LPWSTR path)
 {
@@ -213,7 +258,7 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
     argv[c] = NULL; *argc = c;
     return argv;
 }
-static WINAPI BOOL tt_IsUserAnAdmin(void) { return FALSE; }
+static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_elevated; }
 
 TT_EXPORTS("shell32", shell32,
     TT_X(SHGetFolderPathW), TT_X(SHGetFolderPathA), TT_X(SHGetSpecialFolderPathW), TT_X(SHGetSpecialFolderPathA), TT_X(SHGetKnownFolderPath),

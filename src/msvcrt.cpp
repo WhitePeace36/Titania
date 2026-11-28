@@ -939,6 +939,7 @@ static CDECL LONG tt_lrintf(float x) { return (LONG)lrintf(x); }
 static CDECL double tt__copysign(double x, double y) { return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { return -x; }
 static CDECL double tt__hypot(double x, double y) { return hypot(x, y); }
+static CDECL float tt__hypotf(float x, float y) { return hypotf(x, y); }
 static CDECL double tt__logb(double x) { return logb(x); }
 static CDECL double tt__nextafter(double x, double y) { return nextafter(x, y); }
 static CDECL int tt__dclass(double x) { return fpclassify(x) == FP_NAN ? 2 : fpclassify(x) == FP_INFINITE ? 1 : fpclassify(x) == FP_ZERO ? 0 : fpclassify(x) == FP_SUBNORMAL ? -2 : -1; }
@@ -1050,7 +1051,7 @@ TT_EXPORTS("msvcrt", crt,
     TT_M(sqrtf), TT_M(floorf), TT_M(ceilf), TT_M(roundf), TT_M(truncf), TT_M(fabsf), TT_M(sinhf), TT_M(coshf), TT_M(tanhf), TT_M(cbrtf), TT_M(rintf),
     TT_M(powf), TT_M(atan2f), TT_M(fmodf), TT_M(hypotf), TT_M(fminf), TT_M(fmaxf), TT_M(copysignf),
     TT_X(ldexp), TT_X(frexp), TT_X(modf), TT_X(modff), TT_X(ldexpf), TT_X(frexpf), TT_X(fma), TT_X(fmaf), TT_X(lround), TT_X(lrint),
-    TT_X(llround), TT_X(llrint), TT_X(lroundf), TT_X(lrintf), TT_X(_copysign), TT_X(_chgsign), TT_X(_hypot), TT_X(_logb), TT_X(_nextafter),
+    TT_X(llround), TT_X(llrint), TT_X(lroundf), TT_X(lrintf), TT_X(_copysign), TT_X(_chgsign), TT_X(_hypot), TT_X(_hypotf), TT_X(_logb), TT_X(_nextafter),
     TT_X(_dclass), TT_X(_fdclass), TT_X(_dsign), TT_X(_fdsign), { "_HUGE", (void *)&crt_huge },
     TT_X(_rotl), TT_X(_rotr), TT_X(_rotl64), TT_X(_byteswap_ushort), TT_X(_byteswap_ulong), TT_X(_byteswap_uint64),
     TT_X(_getpid), TT_X(_getdrive), TT_X(system), TT_X(_sleep), TT_X(_fullpath), TT_X(_splitpath), TT_X(_splitpath_s),

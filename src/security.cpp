@@ -13,6 +13,9 @@
 #include <ctype.h>
 #include <unistd.h>
 
+bool tt_elevated;
+__thread bool tt_spawn_elevate;
+
 namespace {
 
 /* ---- SIDs (binary layout: revision, count, 6-byte authority, count x DWORD) ---- */
@@ -108,7 +111,8 @@ int token_groups(group_def *out)
     out[n++] = { make_sid(5, { 15 }), 7 };                /* This Organization */
     out[n++] = { make_sid(2, { 0 }), 7 };                 /* LOCAL */
     out[n++] = { make_sid(5, { 5, 0, 0x10000 + (DWORD)(getpid() & 0xffff) }), 0xC0000007 };   /* logon SID */
-    out[n++] = { make_sid(16, { 8192 }), 0x60 };          /* Medium Mandatory Level (SE_GROUP_INTEGRITY|ENABLED) */
+    if (tt_elevated) out[n++] = { make_sid(5, { 32, 544 }), 0xF };   /* BUILTIN\Administrators (mandatory, default, enabled, owner) */
+    out[n++] = { make_sid(16, { tt_elevated ? 12288u : 8192u }), 0x60 };   /* High / Medium Mandatory Level (SE_GROUP_INTEGRITY|ENABLED) */
     return n;
 }
 bool is_token(HANDLE h)
@@ -186,16 +190,17 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     out_buf o = { (uint8_t *)info, len, 0 };
     switch (cls) {
     case 1: {   /* TokenUser: { SID_AND_ATTRIBUTES } */
-        void **hdr = (void **)reserve(o, 16);
+        void **hdr = (void **)reserve(o, 2 * sizeof(void *));
         void *s = put_sid(o, user_sid());
-        if (hdr && s) { hdr[0] = s; ((DWORD *)hdr)[2] = 0; }
+        if (hdr && s) { hdr[0] = s; *(DWORD *)&hdr[1] = 0; }
         return finish(o, ret);
     }
     case 2: case 28: case 11: {   /* TokenGroups / TokenLogonSid / TokenRestrictedSids: { count, SID_AND_ATTRIBUTES[] } */
         group_def g[16]; int n = cls == 2 ? token_groups(g) : 0;
         if (cls == 28) { group_def all[16]; int k = token_groups(all); for (int i = 0; i < k; i++) if (all[i].attrs & 0xC0000000) g[n++] = all[i]; }
-        DWORD *count = (DWORD *)reserve(o, 8 + 16 * n);
-        void **slots = count ? (void **)(count + 2) : nullptr;
+        /* { DWORD count; SID_AND_ATTRIBUTES { PSID; DWORD } [] } at pointer alignment: 8 + 16n on x64, 4 + 8n on x86 */
+        DWORD *count = (DWORD *)reserve(o, sizeof(void *) + 2 * sizeof(void *) * n);
+        void **slots = count ? (void **)((BYTE *)count + sizeof(void *)) : nullptr;
         for (int i = 0; i < n; i++) {
             void *s = put_sid(o, g[i].sid);
             if (slots && s) { slots[2 * i] = s; ((DWORD *)&slots[2 * i + 1])[0] = g[i].attrs; }
@@ -210,7 +215,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         return finish(o, ret);
     }
     case 4: case 5: {   /* TokenOwner / TokenPrimaryGroup: { PSID } */
-        void **hdr = (void **)reserve(o, 8);
+        void **hdr = (void **)reserve(o, sizeof(void *));
         void *s = put_sid(o, cls == 4 ? user_sid() : none_group_sid());
         if (hdr && s) *hdr = s;
         return finish(o, ret);
@@ -218,7 +223,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     case 6: {   /* TokenDefaultDacl: { PACL } -> ACL allowing the user and SYSTEM full access */
         sid_buf u = user_sid(), sys = make_sid(5, { 18 });
         DWORD ul = sid_len(u.b), sl = sid_len(sys.b), size = 8 + (8 + ul) + (8 + sl);
-        void **hdr = (void **)reserve(o, 8);
+        void **hdr = (void **)reserve(o, sizeof(void *));
         BYTE *acl = (BYTE *)reserve(o, size, 4);
         if (hdr && acl) {
             *hdr = acl;
@@ -250,18 +255,19 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     }
     case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return finish(o, ret); }       /* TokenSessionId */
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return finish(o, ret); }   /* TokenOrigin */
-    case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return finish(o, ret); }       /* TokenElevationType: Default */
-    case 20: case 21: case 23: case 24: case 26: case 29: case 32: {                               /* Elevation, HasRestrictions, Virtualization*, UIAccess, IsAppContainer, AppContainerNumber */
+    case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated ? 2 : 1; return finish(o, ret); }   /* TokenElevationType: Full / Default */
+    case 20: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated; return finish(o, ret); }   /* TokenElevation */
+    case 21: case 23: case 24: case 26: case 29: case 32: {                               /* Elevation, HasRestrictions, Virtualization*, UIAccess, IsAppContainer, AppContainerNumber */
         DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 0; return finish(o, ret);
     }
     case 27: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return finish(o, ret); }       /* TokenMandatoryPolicy: NO_WRITE_UP */
     case 25: {   /* TokenIntegrityLevel: TOKEN_MANDATORY_LABEL */
-        void **hdr = (void **)reserve(o, 16);
-        void *s = put_sid(o, make_sid(16, { 8192 }));
-        if (hdr && s) { hdr[0] = s; ((DWORD *)hdr)[2] = 0x60; }
+        void **hdr = (void **)reserve(o, 2 * sizeof(void *));
+        void *s = put_sid(o, make_sid(16, { tt_elevated ? 12288u : 8192u }));
+        if (hdr && s) { hdr[0] = s; *(DWORD *)&hdr[1] = 0x60; }
         return finish(o, ret);
     }
-    case 31: { void **v = (void **)reserve(o, 8); if (v) *v = NULL; return finish(o, ret); }       /* TokenAppContainerSid: none */
+    case 31: { void **v = (void **)reserve(o, sizeof(void *)); if (v) *v = NULL; return finish(o, ret); }       /* TokenAppContainerSid: none */
     default:
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

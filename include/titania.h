@@ -550,7 +550,13 @@ struct tt_spawn_shared {
     uint32_t suspended;              /* futex: the child waits while nonzero */
     uint32_t cmdline_off, cmdline_chars, env_off, env_chars;   /* UTF-16 at byte offsets; env: NUL-separated, NUL-terminated */
     uint32_t inherit_off, inherit_count;      /* tt_inherit_entry[]: handles the child gets at the same values */
+    uint32_t flags;                           /* TT_SPAWN_ELEVATED */
 };
+#define TT_SPAWN_ELEVATED 1
+/* UAC emulation (security.cpp): processes started with ShellExecute's "runas" verb, and the children of
+ * elevated processes, get an elevated token that includes BUILTIN\Administrators */
+extern bool tt_elevated;
+extern __thread bool tt_spawn_elevate;   /* set around CreateProcess by ShellExecute("runas") */
 /* an inherited handle: fd-backed objects arrive at fd 4 + fd_slot in the child */
 struct tt_inherit_entry {
     uint32_t handle, type, fd_slot, flags;    /* flags: 1 overlapped, 2 append, 4 pipe server, 8 message pipe, 16 pipe end */

@@ -98,13 +98,13 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
-    { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
+    { "secur32", "kernel32" }, { "sspicli", "kernel32" }, { "ktmw32", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
     /* C runtime */
     { "msvcrt", "msvcrt" },
     /* windowing, shell, COM */
     { "user32", "user32" }, { "gdi32", "user32" }, { "imm32", "user32" }, { "dwmapi", "user32" }, { "uxtheme", "user32" },
-    { "shcore", "user32" }, { "shell32", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
-    { "comctl32", "user32" }, { "comdlg32", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" },
+    { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
+    { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "dcomp", "user32" },
     { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" },
     { "opengl32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },
@@ -116,7 +116,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
     /* XML */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" },
-    { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" },
+    { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" }, { "normaliz", "kernel32" },
     /* graphics bridge */
     { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" },
 };
@@ -185,6 +185,8 @@ void *tt_builtin_lookup(const char *dll, const char *func)
     if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#') fn = builtin_lookup_name("shlwapi", func);
     /* ntdll also exports a C-runtime subset (_vsnprintf, memcpy, _wcsicmp, ...): the msvcrt implementations */
     if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_name("msvcrt", func);
+    /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32 group) */
+    if (!fn && !strcmp(lname, "combase") && func[0] != '#') fn = builtin_lookup_name("kernel32", func);
     if (fn || func[0] != '#') return fn;
     const char *name = ordinal_name(lname, func);
     return name ? builtin_lookup_name(dll, name) : NULL;
@@ -242,6 +244,32 @@ static WINAPI uint64_t tt_unimplemented(stub_info *si)
     return 0;
 }
 
+#ifndef __x86_64__
+#include "stub_args.inc"
+static uint16_t stub_arg_lookup(const char *key)
+{
+    size_t lo = 0, hi = sizeof stub_args / sizeof stub_args[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        int c = strcmp(key, stub_args[mid].name);
+        if (!c) return stub_args[mid].bytes;
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return 0;
+}
+/* the stdcall argument bytes of dll!func, 0 if unknown (cdecl or not listed) */
+static uint16_t stub_arg_bytes(const char *dll, const char *func)
+{
+    char lname[64], key[160];
+    base_name_lower(dll, lname, sizeof lname, true);
+    snprintf(key, sizeof key, "%s!%s", lname, func);
+    uint16_t n = stub_arg_lookup(key);
+    if (n || strncmp(lname, "api-ms-", 7)) return n;
+    static const char *const hosts[] = { "kernel32", "kernelbase", "ntdll", "advapi32", "user32" };   /* API sets */
+    for (const char *h : hosts) { snprintf(key, sizeof key, "%s!%s", h, func); if ((n = stub_arg_lookup(key))) return n; }
+    return 0;
+}
+#endif
 static void *make_stub(const char *dll, const char *func)
 {
     static uint8_t *pool; static size_t used, cap;
@@ -261,12 +289,15 @@ static void *make_stub(const char *dll, const char *func)
     p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &target, 8);
     p[20] = 0xFF; p[21] = 0xE0;
 #else
-    /* push si ; mov eax, tt_unimplemented (stdcall: pops si) ; call eax ; ret
-     * The import's own argument count is unknown, so the stub returns like a cdecl function. */
+    /* push si ; mov eax, tt_unimplemented (stdcall: pops si) ; call eax ; ret N
+     * N: the stdcall argument bytes of the real function (src/stub_args.inc, from Wine's specs);
+     * unknown functions (cdecl, ordinals) return without popping */
+    uint16_t pop = stub_arg_bytes(dll, func);
     p[0] = 0x68; memcpy(p + 1, &si, 4);
     p[5] = 0xB8; memcpy(p + 6, &target, 4);
     p[10] = 0xFF; p[11] = 0xD0;
-    p[12] = 0xC3;
+    if (pop) { p[12] = 0xC2; memcpy(p + 13, &pop, 2); }
+    else p[12] = 0xC3;
 #endif
     pthread_mutex_unlock(&tt_loader_lock);
     return p;
@@ -713,11 +744,19 @@ static void *relay_count_wrap(void *target, const char *dll, const char *name, W
     relay_counters.push_back(rc);
     uint8_t *t = relay_pool + relay_used; relay_used += 32;
     uint8_t *c = t;
+#ifdef __x86_64__
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)&rc->n);               /* mov r11, &counter */
     *c++ = 0xF0; *c++ = 0x49; *c++ = 0xFF; *c++ = 0x03;                         /* lock inc qword [r11] */
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
+#else
+    auto imm32 = [&](uint32_t v) { memcpy(c, &v, 4); c += 4; };
+    uint32_t lo = (uint32_t)(uintptr_t)&rc->n;
+    *c++ = 0xF0; *c++ = 0x83; *c++ = 0x05; imm32(lo); *c++ = 1;                 /* lock add dword [counter], 1 */
+    *c++ = 0xF0; *c++ = 0x83; *c++ = 0x15; imm32(lo + 4); *c++ = 0;             /* lock adc dword [counter+4], 0 */
+    *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
+#endif
     relay_cache.push_back({ target, t });
     return t;
 }
@@ -729,12 +768,23 @@ void tt_relay_counts_dump(void)
     std::sort(v.begin(), v.end(), [](relay_counter *a, relay_counter *b) { return a->n > b->n; });
     uint64_t total = 0; for (auto *r : v) total += r->n;
     tt_log("relay counts: %llu calls\n", (unsigned long long)total);
-    for (size_t i = 0; i < v.size() && i < 40 && v[i]->n; i++) tt_log("  %12llu  %s\n", (unsigned long long)v[i]->n, v[i]->name);
+    const char *lim = getenv("TITANIA_RELAY_DUMP_N");
+    size_t max = lim ? (size_t)atoi(lim) : 40;
+    for (size_t i = 0; i < v.size() && i < max && v[i]->n; i++) tt_log("  %12llu  %s\n", (unsigned long long)v[i]->n, v[i]->name);
+}
+/* TITANIA_RELAY_DUMP_SECS=N: dump the counts after N seconds too (for programs killed, not exited) */
+static void *relay_dump_timer(void *arg) { sleep((unsigned)(uintptr_t)arg); tt_relay_counts_dump(); return NULL; }
+static void relay_start_timer(void)
+{
+    const char *s = getenv("TITANIA_RELAY_DUMP_SECS");
+    if (!s || atoi(s) <= 0) return;
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_create(&t, &a, relay_dump_timer, (void *)(uintptr_t)atoi(s));
+    pthread_attr_destroy(&a);
 }
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
 {
-    if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = !r ? 0 : !strcmp(r, "count") ? 2 : 1; }
-    if (!TT_64) return target;   /* the trampolines are x86-64 code */
+    if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = !r ? 0 : !strcmp(r, "count") ? 2 : 1; if (relay_on == 2) relay_start_timer(); }
     if (!relay_on || !target) return target;
     tt::ScopedLock l(relay_lock);
     for (relay_entry &e : relay_cache) if (e.target == target) return e.tramp;
@@ -750,6 +800,21 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     const char *n = strdup(label);
     uint8_t *t = relay_pool + relay_used; relay_used += 80;
     uint8_t *c = t;
+#ifndef __x86_64__   /* x86: ring { u64 idx; names[4096] at 8; tids[4096] at 0x4008 } */
+    auto imm32 = [&](uint32_t v) { memcpy(c, &v, 4); c += 4; };
+    uint32_t ring = (uint32_t)(uintptr_t)relay;
+    *c++ = 0x50; *c++ = 0x51;                                                   /* push eax; push ecx */
+    *c++ = 0xB8; imm32(1);                                                       /* mov eax, 1 */
+    *c++ = 0xF0; *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x05; imm32(ring);            /* lock xadd [ring], eax */
+    *c++ = 0x25; imm32(0xFFF);                                                   /* and eax, 0xfff */
+    *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
+    *c++ = 0x64; *c++ = 0x8B; *c++ = 0x0D; imm32(0x24);                         /* mov ecx, fs:[0x24] (TEB thread id) */
+    *c++ = 0x89; *c++ = 0x0C; *c++ = 0x85; imm32(ring + 0x4008);                /* mov [eax*4+tids], ecx */
+    *c++ = 0x59; *c++ = 0x58;                                                   /* pop ecx; pop eax */
+    *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
+    relay_cache.push_back({ target, t });
+    return t;
+#endif
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)relay);                 /* mov r11, ring */
     *c++ = 0x49; *c++ = 0xBA; imm64((uint64_t)(uintptr_t)n);                     /* mov r10, name */
@@ -886,15 +951,23 @@ static bool resolve_imports(tt_module *m)
 
 /* ------------------------------------------------------------------ static TLS */
 
+/* The main executable always gets TLS index 0, as on Windows: linkers resolve an EXE's
+ * __declspec(thread) accesses with a hardcoded slot 0 (no _tls_index load), and its imports are
+ * set up before it. DLLs take indexes from 1. */
 static void tls_register(tt_module *m)
 {
     IMAGE_DATA_DIRECTORY *td = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_TLS];
     if (!td->Size) return;
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)rva(m, td->VirtualAddress));
     m->tls_dir = tls;
-    if (tls_module_count >= 64) { tt_log("too many TLS modules\n"); return; }
-    m->tls_index = tls_module_count;
-    tls_modules[tls_module_count++] = m;
+    bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
+    if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
+    if (exe && !tls_modules[0]) m->tls_index = 0;
+    else {
+        if (tls_module_count >= 64) { tt_log("too many TLS modules\n"); return; }
+        m->tls_index = tls_module_count++;
+    }
+    tls_modules[m->tls_index] = m;
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
     /* existing threads need a block for this module too */
     pthread_mutex_lock(&tt_threads_lock);
@@ -902,12 +975,12 @@ static void tls_register(tt_module *m)
     pthread_mutex_unlock(&tt_threads_lock);
 }
 
+/* every registered module's block (slot 0 may be filled after later ones) */
 void tt_tls_alloc_for_thread(tt_thread *t)
 {
-    if (t->tls_count >= tls_module_count && t->tls_blocks) return;
-    void **blocks = ((void**)calloc(64, sizeof(void *)));
-    if (t->tls_blocks) memcpy(blocks, t->tls_blocks, sizeof(void *) * t->tls_count);
-    for (int i = t->tls_count; i < tls_module_count; i++) {
+    void **blocks = t->tls_blocks ? t->tls_blocks : ((void**)calloc(64, sizeof(void *)));
+    for (int i = 0; i < tls_module_count; i++) {
+        if (blocks[i] || !tls_modules[i]) continue;
         IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)tls_modules[i]->tls_dir);
         size_t data = tls->EndAddressOfRawData - tls->StartAddressOfRawData;
         uint8_t *b = ((uint8_t*)calloc(1, data + tls->SizeOfZeroFill + 16));
@@ -1064,6 +1137,58 @@ static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
     return p;
 }
 
+/* delay-load helpers (kernel32/kernelbase): what the linker's __delayLoadHelper2 does, for DLLs built
+ * with /DELAYLOAD against the system helper (Wine's PE DLLs, newer MSVC code) */
+struct delay_desc { DWORD attrs, dll_name, module_handle, iat, int_, bound_iat, unload_iat, timestamp; };
+struct delay_info { DWORD size; const delay_desc *desc; void **thunk; LPCSTR dll; struct { BOOL by_name; union { LPCSTR name; DWORD ordinal; }; } proc; HMODULE mod; void *result; DWORD error; };
+typedef void *(WINAPI *delay_hook_t)(unsigned reason, delay_info *info);
+typedef void *(WINAPI *delay_sys_hook_t)(LPCSTR dll, LPCSTR proc);
+static LONG_PTR WINAPI delay_failed_proc(void) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return 0; }
+static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
+{
+    if ((uintptr_t)proc >> 16) tt_log("delay load failed: %s!%s\n", dll, proc);
+    else tt_log("delay load failed: %s!#%u\n", dll, (unsigned)(uintptr_t)proc);
+    return (void *)delay_failed_proc;
+}
+static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, delay_hook_t dll_hook, delay_sys_hook_t sys_hook, void **thunk, ULONG flags)
+{
+    (void)flags;
+    uint8_t *b = (uint8_t *)base;
+    void **iat = (void **)(b + d->iat);
+    const ULONG_PTR *names = (const ULONG_PTR *)(b + d->int_);
+    size_t idx = (size_t)(thunk - iat);
+    delay_info info = {};
+    info.size = sizeof info; info.desc = d; info.thunk = thunk; info.dll = (LPCSTR)(b + d->dll_name);
+    ULONG_PTR n = names[idx];
+    if (n & ((ULONG_PTR)1 << (sizeof(ULONG_PTR) * 8 - 1))) { info.proc.by_name = FALSE; info.proc.ordinal = (DWORD)(n & 0xFFFF); }
+    else { info.proc.by_name = TRUE; info.proc.name = (LPCSTR)(b + (DWORD)n + 2); }   /* IMAGE_IMPORT_BY_NAME: Hint, Name */
+    LPCSTR proc = info.proc.by_name ? info.proc.name : (LPCSTR)(uintptr_t)info.proc.ordinal;
+    HMODULE *slot = d->module_handle ? (HMODULE *)(b + d->module_handle) : nullptr;
+    HMODULE m = slot ? *slot : nullptr;
+    if (!m) {
+        m = tt_LoadLibraryA(info.dll);
+        if (!m) {
+            info.error = ERROR_MOD_NOT_FOUND;
+            void *r = dll_hook ? dll_hook(3 /* dliFailLoadLib */, &info) : nullptr;
+            if (r) m = (HMODULE)r;
+            else { void *f = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc); *thunk = f; return f; }
+        }
+        if (slot) {
+            HMODULE prev = __atomic_exchange_n(slot, m, __ATOMIC_ACQ_REL);
+            if (prev && prev != m) tt_FreeLibrary(m), m = prev;
+        }
+    }
+    info.mod = m;
+    void *p = (void *)tt_GetProcAddress(m, proc);
+    if (!p) {
+        info.error = ERROR_PROC_NOT_FOUND;
+        p = dll_hook ? dll_hook(4 /* dliFailGetProc */, &info) : nullptr;
+        if (!p) p = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc);
+    }
+    *thunk = p;
+    return p;
+}
+
 static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {
     tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
@@ -1170,6 +1295,7 @@ static WINAPI BOOL tt_FreeResource(HANDLE h) { (void)h; return FALSE; }
 
 TT_EXPORTS("kernel32", loader,
     TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(LoadLibraryExA), TT_X(LoadLibraryExW), TT_X(FreeLibrary),
+    TT_X(ResolveDelayLoadedAPI), TT_X(DelayLoadFailureHook),
     TT_X(GetModuleHandleA), TT_X(GetModuleHandleW), TT_X(GetModuleHandleExA), TT_X(GetModuleHandleExW),
     TT_X(GetProcAddress), TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA), TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls),
     TT_X(RtlPcToFileHeader), TT_X(RtlImageNtHeader),

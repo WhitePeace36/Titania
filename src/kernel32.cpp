@@ -2,6 +2,8 @@
  * kernel32 / ntdll: memory, heap, time, system information, NLS, strings, console, misc.
  */
 #include "titania.h"
+#include <vector>
+#include <string>
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <termios.h>
@@ -317,13 +319,43 @@ static WINAPI BOOL tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 }
 static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t) { (void)p; return tt_VirtualFree(a, s, t); }
 
+/* protection of host memory (Titania itself, libraries) from /proc/self/maps, as PAGE_* */
+static DWORD host_prot(const void *a)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0x04;
+    char line[512], perms[8]; DWORD r = 0x04;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long lo, hi;
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
+        if ((uint64_t)(uintptr_t)a < lo || (uint64_t)(uintptr_t)a >= hi) continue;
+        bool rd = perms[0] == 'r', wr = perms[1] == 'w', ex = perms[2] == 'x';
+        r = ex ? (wr ? 0x40 : rd ? 0x20 : 0x10) : (wr ? 0x04 : rd ? 0x02 : 0x01);
+        break;
+    }
+    fclose(f);
+    return r;
+}
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     mem_lock_enter();
     int i = region_find(a);
-    if (old) *old = i >= 0 ? regions[i].prot : 0x04;
+    if (i < 0) {
+        /* host code: programs patch exported functions in place (crash reporters hook
+         * SetUnhandledExceptionFilter, overlays hook Present) and may ask for PAGE_READWRITE. The
+         * rest of the page is still Titania's code, so it stays executable. */
+        mem_lock_leave();
+        DWORD cur = host_prot(a);
+        if (old) *old = cur;
+        if ((cur & 0xF0) && prot != 0x01 /* PAGE_NOACCESS */ && !(prot & 0xF0))
+            prot = (prot & 0x0C) ? 0x40 : 0x20;   /* RW/WC -> RWX, R -> RX */
+        TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x\n", addr, size, cur, prot);
+        if (mprotect(a, len, win_to_prot(prot)) != 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+        return TRUE;
+    }
+    if (old) *old = regions[i].prot;
     if (i >= 0 && tt_debug && regions[i].prot != 0x04 && regions[i].prot != 0x08)
         TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, regions[i].prot, regions[i].base, regions[i].size, regions[i].state, regions[i].type);
     mem_lock_leave();
@@ -352,7 +384,9 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
     char line[512]; uintptr_t lo, hi, prev_hi = 0; char perms[8];
     bool found = false;
     while (fgets(line, sizeof line, f)) {
-        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3) continue;
+        unsigned long long lo_, hi_;
+        if (sscanf(line, "%llx-%llx %7s", &lo_, &hi_, perms) != 3) continue;
+        lo = (uintptr_t)lo_; hi = (uintptr_t)hi_;
         if ((uintptr_t)a < lo) { /* in a hole */
             mbi->BaseAddress = (void *)prev_hi; mbi->AllocationBase = NULL; mbi->RegionSize = lo - prev_hi;
             mbi->State = MEM_FREE; mbi->Protect = 0x01; mbi->Type = 0; mbi->AllocationProtect = 0;
@@ -426,7 +460,7 @@ bool tt_heap_free_checked(void *p)
     if (!p) return true;
     if (heap_owned(p)) { heap_hdr(p)[1] = 0; free(heap_hdr(p)); return true; }   /* clearing the magic catches double frees */
     size_t sz = ((const size_t *)p)[-1] & ~(size_t)7;
-    if (((uintptr_t)p & 15) || sz < 32 || sz > ((size_t)1 << 40)) {
+    if (((uintptr_t)p & 15) || sz < 32 || (uint64_t)sz > ((uint64_t)1 << 40)) {
         static int warned;
         if (warned++ < 3) TT_TRACE("free of an invalid heap pointer %p refused\n", p);
         return false;
@@ -593,22 +627,37 @@ typedef struct {
     WORD wProcessorArchitecture, wReserved; DWORD dwPageSize; void *lpMinimumApplicationAddress, *lpMaximumApplicationAddress;
     DWORD_PTR dwActiveProcessorMask; DWORD dwNumberOfProcessors, dwProcessorType, dwAllocationGranularity; WORD wProcessorLevel, wProcessorRevision;
 } SYSTEM_INFO;
-static WINAPI void tt_GetSystemInfo(SYSTEM_INFO *si)
+/* highest user address: x64 0x7FFFFFFEFFFF; x86 as under WOW64: 0xFFFEFFFF for large-address-aware
+ * executables, else 0x7FFEFFFF */
+uintptr_t tt_max_app_address(void)
+{
+#ifdef __x86_64__
+    return (uintptr_t)0x7FFFFFFEFFFFull;
+#else
+    const uint8_t *b = tt_main_module ? (const uint8_t *)tt_main_module->base : nullptr;
+    bool laa = b && (*(const WORD *)(b + *(const DWORD *)(b + 0x3C) + 4 + 18) & 0x20 /* IMAGE_FILE_LARGE_ADDRESS_AWARE */);
+    return laa ? 0xFFFEFFFFu : 0x7FFEFFFFu;
+#endif
+}
+static void system_info(SYSTEM_INFO *si, bool native)
 {
     memset(si, 0, sizeof *si);
-    si->wProcessorArchitecture = 9; /* AMD64 */
+    bool x64 = TT_64 || native;   /* a 32-bit process sees an Intel x86 system, GetNativeSystemInfo the real one */
+    si->wProcessorArchitecture = x64 ? 9 /* AMD64 */ : 0 /* INTEL */;
     si->dwPageSize = 4096;
     si->lpMinimumApplicationAddress = (void *)0x10000;
-    si->lpMaximumApplicationAddress = (void *)0x7FFFFFFEFFFFull;
+    si->lpMaximumApplicationAddress = (void *)tt_max_app_address();
     int n = get_nprocs();
-    si->dwActiveProcessorMask = n >= 64 ? ~0ull : (1ull << n) - 1;
-    si->dwNumberOfProcessors = (DWORD)n;
-    si->dwProcessorType = 8664;
+    int bits = 8 * (int)sizeof(ULONG_PTR);
+    si->dwActiveProcessorMask = n >= bits ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+    si->dwNumberOfProcessors = (DWORD)(n > bits ? bits : n);
+    si->dwProcessorType = x64 ? 8664 : 586;
     si->dwAllocationGranularity = 0x10000;
     unsigned a, b, c, d; __cpuid(1, a, b, c, d);
     si->wProcessorLevel = (WORD)((a >> 8) & 0xF); si->wProcessorRevision = (WORD)(a & 0xFFFF);
 }
-static WINAPI void tt_GetNativeSystemInfo(SYSTEM_INFO *si) { tt_GetSystemInfo(si); }
+static WINAPI void tt_GetSystemInfo(SYSTEM_INFO *si) { system_info(si, false); }
+static WINAPI void tt_GetNativeSystemInfo(SYSTEM_INFO *si) { system_info(si, true); }
 
 /* features that need OS support count only when the OS saves their registers (XCR0), as on
  * Windows: a CPU with AVX under a hypervisor that hides XSAVE reports no AVX */
@@ -683,30 +732,168 @@ static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
     if (*n < l) { *n = l; free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(b, w, l * 2); *n = l; free(w); return TRUE;
 }
+/* ------------------------------------------------------------------ processor topology
+ * From /sys/devices/system/cpu (cores, packages, caches) and /sys/devices/system/node (NUMA).
+ * Online CPUs are numbered 0..n-1 in group 0 (at most one KAFFINITY's worth of bits). Thread pools
+ * and schedulers (ConcRT, the Windows thread pool users, engines' job systems) build their worker
+ * layout from these records, so the relation filter and the record layouts matter. */
+namespace {
+struct topo_cache { int level, type; DWORD size, line, ways; uint64_t mask; };
+struct topo { int n = 0; std::vector<uint64_t> cores, packages, nodes; std::vector<bool> smt; std::vector<topo_cache> caches; };
+}
+static int read_int_file(const char *path, int def)
+{
+    FILE *f = fopen(path, "r"); if (!f) return def;
+    int v = def; if (fscanf(f, "%d", &v) != 1) v = def;
+    fclose(f); return v;
+}
+static bool read_str_file(const char *path, char *out, size_t n)
+{
+    FILE *f = fopen(path, "r"); if (!f) return false;
+    bool ok = fgets(out, (int)n, f) != NULL;
+    fclose(f);
+    if (ok) { size_t l = strlen(out); while (l && (out[l - 1] == '\n' || out[l - 1] == ' ')) out[--l] = 0; }
+    return ok;
+}
+/* "0-3,8,10-11" -> ids */
+static std::vector<int> parse_cpulist(const char *s)
+{
+    std::vector<int> r;
+    while (*s) {
+        char *e; long a = strtol(s, &e, 10); if (e == s) break;
+        long z = a; s = e;
+        if (*s == '-') { z = strtol(s + 1, &e, 10); s = e; }
+        for (long i = a; i <= z && i - a < 4096; i++) r.push_back((int)i);
+        if (*s == ',') s++; else if (*s) s++;
+    }
+    return r;
+}
+static const topo &get_topo(void)
+{
+    static topo *t;
+    if (__atomic_load_n(&t, __ATOMIC_ACQUIRE)) return *t;
+    topo *nt = new topo();
+    char buf[1024];
+    std::vector<int> ids;
+    if (read_str_file("/sys/devices/system/cpu/online", buf, sizeof buf)) ids = parse_cpulist(buf);
+    if (ids.empty()) for (int i = 0; i < get_nprocs(); i++) ids.push_back(i);
+    if (ids.size() > 8 * sizeof(ULONG_PTR)) ids.resize(8 * sizeof(ULONG_PTR));
+    nt->n = (int)ids.size();
+    auto bit = [](int i) { return (uint64_t)1 << i; };
+    auto index_of = [&](int cpu) { for (size_t i = 0; i < ids.size(); i++) if (ids[i] == cpu) return (int)i; return -1; };
+    auto mask_of_list = [&](const char *list) { uint64_t m = 0; for (int c : parse_cpulist(list)) { int i = index_of(c); if (i >= 0) m |= bit(i); } return m; };
+    std::vector<std::pair<long, uint64_t>> core_keys, pkg_keys;   /* key -> mask */
+    for (int i = 0; i < nt->n; i++) {
+        char p[160];
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", ids[i]);
+        long pkg = read_int_file(p, 0);
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/core_id", ids[i]);
+        long core = read_int_file(p, i) + pkg * 65536;
+        bool found = false;
+        for (auto &k : core_keys) if (k.first == core) { k.second |= bit(i); found = true; }
+        if (!found) core_keys.push_back({ core, bit(i) });
+        found = false;
+        for (auto &k : pkg_keys) if (k.first == pkg) { k.second |= bit(i); found = true; }
+        if (!found) pkg_keys.push_back({ pkg, bit(i) });
+        for (int c = 0; c < 8; c++) {
+            char base[160], v[64];
+            snprintf(base, sizeof base, "/sys/devices/system/cpu/cpu%d/cache/index%d/", ids[i], c);
+            std::string b(base);
+            if (!read_str_file((b + "level").c_str(), v, sizeof v)) break;
+            topo_cache tc = {};
+            tc.level = atoi(v);
+            tc.type = read_str_file((b + "type").c_str(), v, sizeof v) ? (!strcmp(v, "Data") ? 2 : !strcmp(v, "Instruction") ? 1 : 0) : 0;
+            if (read_str_file((b + "size").c_str(), v, sizeof v)) { tc.size = (DWORD)atoi(v); if (strchr(v, 'K')) tc.size *= 1024; else if (strchr(v, 'M')) tc.size *= 1024 * 1024; }
+            tc.line = (DWORD)read_int_file((b + "coherency_line_size").c_str(), 64);
+            tc.ways = (DWORD)read_int_file((b + "ways_of_associativity").c_str(), 8);
+            char list[1024];
+            tc.mask = read_str_file((b + "shared_cpu_list").c_str(), list, sizeof list) ? mask_of_list(list) : bit(i);
+            bool dup = false;
+            for (auto &x : nt->caches) if (x.level == tc.level && x.type == tc.type && x.mask == tc.mask) dup = true;
+            if (!dup) nt->caches.push_back(tc);
+        }
+    }
+    for (auto &k : core_keys) { nt->cores.push_back(k.second); nt->smt.push_back(__builtin_popcountll(k.second) > 1); }
+    for (auto &k : pkg_keys) nt->packages.push_back(k.second);
+    for (int nn = 0; nn < 64; nn++) {
+        char p[96]; snprintf(p, sizeof p, "/sys/devices/system/node/node%d/cpulist", nn);
+        if (!read_str_file(p, buf, sizeof buf)) continue;
+        while ((int)nt->nodes.size() < nn) nt->nodes.push_back(0);
+        nt->nodes.push_back(mask_of_list(buf));
+    }
+    uint64_t all = nt->n >= 64 ? ~0ull : bit(nt->n) - 1;
+    if (nt->nodes.empty()) nt->nodes.push_back(all);
+    topo *expected = NULL;
+    if (!__atomic_compare_exchange_n(&t, &expected, nt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) delete nt;
+    return *t;
+}
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: { ULONG_PTR mask; DWORD relationship; union (16 bytes, 8-aligned) } */
 static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 {
-    /* one entry per logical CPU core relation (minimal but valid) */
-    int n = get_nprocs();
-    DWORD need = (DWORD)(n * 32);
-    if (*len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const topo &t = get_topo();
+    const DWORD esz = TT_64 ? 32 : 24, uoff = 8 + (TT_64 ? 8 : 0);
+    size_t count = t.cores.size() + t.packages.size() + t.nodes.size() + t.caches.size();
+    DWORD need = (DWORD)(count * esz);
+    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memset(buf, 0, need);
-    for (int i = 0; i < n; i++) { uint8_t *e = (uint8_t *)buf + i * 32; *(ULONG_PTR *)e = 1ull << i; *(DWORD *)(e + 8) = 0; /* RelationProcessorCore */ }
+    uint8_t *e = (uint8_t *)buf;
+    auto rec = [&](uint64_t mask, DWORD rel) { *(ULONG_PTR *)e = (ULONG_PTR)mask; *(DWORD *)(e + sizeof(ULONG_PTR)) = rel; uint8_t *u = e + uoff; e += esz; return u; };
+    for (size_t i = 0; i < t.cores.size(); i++) { uint8_t *u = rec(t.cores[i], 0); u[0] = t.smt[i] ? 1 : 0; }   /* RelationProcessorCore, Flags LTP_PC_SMT */
+    for (auto &c : t.caches) {                                                                               /* RelationCache: CACHE_DESCRIPTOR */
+        uint8_t *u = rec(c.mask, 2);
+        u[0] = (BYTE)c.level; u[1] = (BYTE)(c.ways > 255 ? 255 : c.ways); *(WORD *)(u + 2) = (WORD)c.line; *(DWORD *)(u + 4) = c.size; *(DWORD *)(u + 8) = (DWORD)c.type;
+    }
+    for (auto m : t.packages) rec(m, 3);                                                                     /* RelationProcessorPackage */
+    for (size_t i = 0; i < t.nodes.size(); i++) { uint8_t *u = rec(t.nodes[i], 1); *(DWORD *)u = (DWORD)i; } /* RelationNumaNode */
     *len = need;
     return TRUE;
 }
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records; GROUP_AFFINITY is { KAFFINITY Mask; WORD Group; WORD Reserved[3]; } */
 static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
 {
-    (void)rel;
-    int n = get_nprocs();
-    DWORD esz = 48, need = esz * (DWORD)n;
-    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memset(buf, 0, need);
-    for (int i = 0; i < n; i++) {
-        uint8_t *e = (uint8_t *)buf + i * esz;
-        *(DWORD *)e = 0; /* RelationProcessorCore */ *(DWORD *)(e + 4) = esz;
-        *(WORD *)(e + 30) = 1;              /* GroupCount */
-        *(ULONG_PTR *)(e + 32) = 1ull << (i % 64);   /* GROUP_AFFINITY.Mask */
+    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const topo &t = get_topo();
+    const DWORD ga = TT_64 ? 16 : 12;                          /* sizeof(GROUP_AFFINITY) */
+    const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
+    bool all = rel == 0xFFFF;
+    std::vector<uint8_t> out;
+    auto add = [&](DWORD r, DWORD size) { size_t o = out.size(); out.resize(o + size); *(DWORD *)&out[o] = r; *(DWORD *)&out[o + 4] = size; return o; };
+    auto put_group_affinity = [&](size_t at, uint64_t mask) { *(ULONG_PTR *)&out[at] = (ULONG_PTR)mask; *(WORD *)&out[at + sizeof(ULONG_PTR)] = 0; };
+    if (all || rel == 0) for (size_t i = 0; i < t.cores.size(); i++) {             /* RelationProcessorCore: PROCESSOR_RELATIONSHIP */
+        size_t o = add(0, proc_sz);
+        out[o + 8] = t.smt[i] ? 1 : 0;                                                /* Flags: LTP_PC_SMT */
+        *(WORD *)&out[o + 30] = 1;                                                    /* GroupCount */
+        put_group_affinity(o + 32, t.cores[i]);
     }
+    if (all || rel == 1 || rel == 6) for (size_t i = 0; i < t.nodes.size(); i++) {  /* RelationNumaNode(Ex): NUMA_NODE_RELATIONSHIP */
+        size_t o = add((DWORD)(rel == 6 ? 6 : 1), proc_sz);
+        *(DWORD *)&out[o + 8] = (DWORD)i;
+        *(WORD *)&out[o + 30] = 1;
+        put_group_affinity(o + 32, t.nodes[i]);
+    }
+    if (all || rel == 2) for (auto &c : t.caches) {                                  /* RelationCache: CACHE_RELATIONSHIP */
+        size_t o = add(2, cache_sz);
+        out[o + 8] = (BYTE)c.level; out[o + 9] = (BYTE)(c.ways > 255 ? 255 : c.ways);
+        *(WORD *)&out[o + 10] = (WORD)c.line; *(DWORD *)&out[o + 12] = c.size; *(DWORD *)&out[o + 16] = (DWORD)c.type;
+        *(WORD *)&out[o + 38] = 1;
+        put_group_affinity(o + 40, c.mask);
+    }
+    if (all || rel == 3 || rel == 5) for (auto m : t.packages) {                     /* RelationProcessorPackage / -Die */
+        size_t o = add((DWORD)(rel == 5 ? 5 : 3), proc_sz);
+        *(WORD *)&out[o + 30] = 1;
+        put_group_affinity(o + 32, m);
+    }
+    if (all || rel == 4) {                                                           /* RelationGroup: GROUP_RELATIONSHIP */
+        size_t o = add(4, group_sz);
+        *(WORD *)&out[o + 8] = 1; *(WORD *)&out[o + 10] = 1;                          /* Maximum/ActiveGroupCount */
+        out[o + 32] = (BYTE)t.n; out[o + 33] = (BYTE)t.n;                             /* Maximum/ActiveProcessorCount */
+        *(ULONG_PTR *)&out[o + 32 + 40] = (ULONG_PTR)(t.n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << t.n) - 1);
+    }
+    if (!all && rel != 0 && rel != 1 && rel != 2 && rel != 3 && rel != 4 && rel != 5 && rel != 6 && rel != 7) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD need = (DWORD)out.size();
+    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, out.data(), need);
     *len = need;
     return TRUE;
 }
@@ -791,7 +978,10 @@ static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wl
 
 static WINAPI DWORD tt_GetUserDefaultLCID(void) { return 0x409; }
 static WINAPI DWORD tt_GetSystemDefaultLCID(void) { return 0x409; }
-static WINAPI DWORD tt_GetThreadLocale(void) { return 0x409; }
+/* per-thread locale: kept so GetThreadLocale returns what was set (formatting stays en-US) */
+static __thread DWORD thread_lcid;
+static WINAPI DWORD tt_GetThreadLocale(void) { return thread_lcid ? thread_lcid : 0x409; }
+static WINAPI BOOL tt_SetThreadLocale(DWORD lcid) { thread_lcid = lcid; return TRUE; }
 static WINAPI WORD tt_GetUserDefaultLangID(void) { return 0x409; }
 static WINAPI WORD tt_GetSystemDefaultLangID(void) { return 0x409; }
 static WINAPI WORD tt_GetUserDefaultUILanguage(void) { return 0x409; }
@@ -1070,7 +1260,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetACP), TT_X(GetOEMCP), TT_X(GetConsoleCP), TT_X(GetConsoleOutputCP), TT_X(SetConsoleCP), TT_X(SetConsoleOutputCP),
     TT_X(IsValidCodePage), TT_X(GetCPInfo), TT_X(IsDBCSLeadByte), TT_X(IsDBCSLeadByteEx),
     TT_X(MultiByteToWideChar), TT_X(WideCharToMultiByte),
-    TT_X(GetUserDefaultLCID), TT_X(GetSystemDefaultLCID), TT_X(GetThreadLocale), TT_X(GetUserDefaultLangID), TT_X(GetSystemDefaultLangID),
+    TT_X(GetUserDefaultLCID), TT_X(GetSystemDefaultLCID), TT_X(GetThreadLocale), TT_X(SetThreadLocale), TT_X(GetUserDefaultLangID), TT_X(GetSystemDefaultLangID),
     TT_X(GetUserDefaultUILanguage), TT_X(GetSystemDefaultUILanguage), TT_X(GetUserDefaultLocaleName), TT_X(GetSystemDefaultLocaleName),
     TT_X(IsValidLocale), TT_X(GetUserPreferredUILanguages), TT_X(GetLocaleInfoA), TT_X(GetLocaleInfoW), TT_X(GetLocaleInfoEx),
     TT_X(LocaleNameToLCID), TT_X(LCIDToLocaleName),

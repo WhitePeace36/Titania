@@ -337,13 +337,14 @@ static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
     memcpy(o + 48, &w.tmItalic, 5);
     return TRUE;
 }
+static bool known_family(const WCHAR *face);
 static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return 0;
     /* the requested name when it was a known family, else the matched one */
     std::u16string name;
-    if (font->lf.lfFaceName[0]) name = (const char16_t *)font->lf.lfFaceName;
+    if (font->lf.lfFaceName[0] && known_family(font->lf.lfFaceName)) name = (const char16_t *)font->lf.lfFaceName;
     else { tt::U16 w(f->main.family.c_str()); name = (const char16_t *)w.c_str(); }
     if (!out) return (int)name.size() + 1;
     int c = std::min<int>(n - 1, (int)name.size());
@@ -808,6 +809,37 @@ static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, 
 typedef struct { LOGFONTW_ elfLogFont; WCHAR elfFullName[64], elfStyle[32], elfScript[32]; } ENUMLOGFONTEXW_;
 typedef struct { TEXTMETRICW_ tm; DWORD ntmFlags; UINT ntmSizeEM, ntmCellHeight, ntmAvgWidth; DWORD fsUsb[4], fsCsb[2]; } NEWTEXTMETRICEXW_;
 typedef int (WINAPI *font_enum_w)(const ENUMLOGFONTEXW_ *, const NEWTEXTMETRICEXW_ *, DWORD, LPARAM);
+static bool is_core_font(const std::string &lname)
+{
+    static const char *const core[] = {
+        "arial", "arial black", "arial narrow", "tahoma", "verdana", "times new roman", "courier new", "courier", "segoe ui",
+        "segoe ui symbol", "microsoft sans serif", "ms sans serif", "ms serif", "ms shell dlg", "ms shell dlg 2", "calibri", "cambria",
+        "consolas", "georgia", "trebuchet ms", "lucida console", "lucida sans unicode", "comic sans ms", "impact", "palatino linotype",
+        "book antiqua", "century gothic", "franklin gothic medium", "garamond", "system", "fixedsys", "terminal", "small fonts",
+        "gulim", "gulimche", "dotum", "dotumche", "batang", "batangche", "gungsuh", "malgun gothic", "ms gothic", "ms pgothic",
+        "ms ui gothic", "ms mincho", "ms pmincho", "meiryo", "meiryo ui", "yu gothic", "simsun", "nsimsun", "simhei",
+        "microsoft yahei", "microsoft jhenghei", "pmingliu", "mingliu", "symbol", "wingdings", "webdings", "marlett" };
+    for (const char *c : core) if (lname == c) return true;
+    return false;
+}
+/* a family GDI would report under its own name: installed (fontconfig), added by the program, or a core Windows font */
+static bool known_family(const WCHAR *face)
+{
+    pthread_once(&ft_once, ft_init);
+    tt::U8 u(face);
+    std::string l = lower(u.c_str());
+    if (l.empty()) return false;
+    if (is_core_font(l)) return true;
+    for (private_font &p : private_fonts) if (lower(p.family) == l) return true;
+    FcPattern *pat = FcPatternCreate();
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)u.c_str());
+    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, (char *)nullptr);
+    FcFontSet *set = FcFontList(nullptr, pat, os);
+    bool found = set && set->nfont > 0;
+    if (set) FcFontSetDestroy(set);
+    FcObjectSetDestroy(os); FcPatternDestroy(pat);
+    return found;
+}
 static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bool ex)
 {
     pthread_once(&ft_once, ft_init);
@@ -831,6 +863,19 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
     }
     for (private_font &p : private_fonts) if (std::find(seen.begin(), seen.end(), p.family) == seen.end()) { seen.push_back(p.family); families.push_back({ p.family, 0 }); }
     if (set) FcFontSetDestroy(set);
+    /* the core fonts of Windows (and FontSubstitutes aliases) always exist there: report a requested
+     * one under its own name when no family matches exactly; CreateFont maps it through fontconfig */
+    if (!filter.empty()) {
+        bool exact = false;
+        for (auto &f : families) if (lower(f.first) == filter) exact = true;
+        bool is_core = is_core_font(filter);
+        if (!exact && is_core) {
+            tt::U8 f(want->lfFaceName);
+            families.push_back({ f.c_str(), (filter.find("courier") != std::string::npos || filter == "consolas" || filter == "lucida console" ||
+                                             filter == "fixedsys" || filter == "terminal" || filter.find("che") != std::string::npos) ? FC_MONO : 0 });
+        }
+        if (!exact && !is_core) TT_TRACE("EnumFontFamilies: no font family \"%s\"\n", filter.c_str());
+    }
     int r = 1;
     for (auto &fam : families) {
         if (!filter.empty() && lower(fam.first) != filter) continue;

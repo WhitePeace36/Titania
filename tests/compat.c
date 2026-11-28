@@ -1,0 +1,452 @@
+/* Compatibility subsystems found while bringing up an MFC/Inno-Setup game (4Classic): atoms, INI
+ * files, activation contexts, mmio/RIFF, Unicode normalization and IDN, processor topology, WMI,
+ * the LISTBOX control, CBT hooks, registered messages, scroll bars, critical-section debug info,
+ * KTM transactions, VirtualProtect on system code, delay-load forwarders (shfolder, combase). */
+#define COBJMACROS
+#define _WIN32_DCOM
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <mmsystem.h>
+#include <objbase.h>
+#include <wbemidl.h>
+#include <shlobj.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static void test_atoms(void)
+{
+    ATOM a = GlobalAddAtomW(L"Titania.Test"), b = GlobalAddAtomW(L"titania.test");
+    CHECK(a >= 0xC000 && a == b);                                   /* case-insensitive, refcounted */
+    WCHAR name[64];
+    CHECK(GlobalGetAtomNameW(a, name, 64) == 12 && !wcscmp(name, L"Titania.Test"));
+    CHECK(GlobalFindAtomW(L"TITANIA.TEST") == a);
+    CHECK(GlobalDeleteAtom(a) == 0 && GlobalFindAtomW(L"Titania.Test") == a);   /* one reference left */
+    CHECK(GlobalDeleteAtom(a) == 0 && GlobalFindAtomW(L"Titania.Test") == 0);
+    CHECK(AddAtomA("#123") == 123 && AddAtomA((LPCSTR)MAKEINTATOM(77)) == 77);
+    char an[16]; CHECK(GetAtomNameA(123, an, sizeof an) == 4 && !strcmp(an, "#123"));
+    CHECK(FindAtomA("not-there") == 0 && GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
+static void test_ini(void)
+{
+    char dir[MAX_PATH], path[MAX_PATH], buf[256];
+    GetTempPathA(MAX_PATH, dir);
+    snprintf(path, sizeof path, "%stitania_compat.ini", dir);
+    DeleteFileA(path);
+    FILE *f = fopen(path, "wb");
+    fputs("; comment\r\n[Main]\r\nName = \"Quoted Value\" \r\nCount=42\r\nHex=0x1F\r\n\r\n[Other]\r\nKey=v\r\n", f);
+    fclose(f);
+    CHECK(GetPrivateProfileStringA("main", "NAME", "x", buf, sizeof buf, path) == 12 && !strcmp(buf, "Quoted Value"));
+    CHECK(GetPrivateProfileIntA("Main", "Count", 7, path) == 42);
+    CHECK(GetPrivateProfileIntA("Main", "Hex", 7, path) == 0x1F);
+    CHECK(GetPrivateProfileIntA("Main", "Missing", 7, path) == 7);
+    CHECK(GetPrivateProfileStringA("Main", "Missing", "def  ", buf, sizeof buf, path) == 3 && !strcmp(buf, "def"));
+    CHECK(GetPrivateProfileStringA("Main", "Name", "", buf, 5, path) == 4 && !strcmp(buf, "Quot"));   /* truncated: size - 1 */
+    /* section names and keys as double-NUL lists */
+    DWORD n = GetPrivateProfileSectionNamesA(buf, sizeof buf, path);
+    CHECK(n == 11 && !strcmp(buf, "Main") && !strcmp(buf + 5, "Other") && buf[11] == 0);
+    n = GetPrivateProfileStringA("Main", NULL, "", buf, sizeof buf, path);
+    CHECK(n == 15 && !strcmp(buf, "Name") && !strcmp(buf + 5, "Count") && !strcmp(buf + 11, "Hex"));
+    /* writing keeps the rest of the file */
+    CHECK(WritePrivateProfileStringA("Main", "Count", "43", path));
+    CHECK(WritePrivateProfileStringA("New", "K", "1", path));
+    CHECK(WritePrivateProfileStringA("Other", NULL, NULL, path));   /* delete a section */
+    CHECK(GetPrivateProfileIntA("Main", "Count", 0, path) == 43);
+    CHECK(GetPrivateProfileIntA("New", "K", 0, path) == 1);
+    CHECK(GetPrivateProfileStringA("Other", "Key", "gone", buf, sizeof buf, path) == 4 && !strcmp(buf, "gone"));
+    f = fopen(path, "rb"); size_t got = fread(buf, 1, sizeof buf - 1, f); buf[got] = 0; fclose(f);
+    CHECK(strstr(buf, "; comment\r\n[Main]\r\n") == buf);
+    /* structs carry a checksum */
+    struct { int a; short b; } s = { 0x12345678, 0x55 }, t = { 0, 0 };
+    CHECK(WritePrivateProfileStructA("S", "v", &s, sizeof s, path));
+    CHECK(GetPrivateProfileStructA("S", "v", &t, sizeof t, path) && t.a == s.a && t.b == s.b);
+    CHECK(!GetPrivateProfileStructA("S", "v", &t, sizeof t - 2, path));
+    /* Unicode file (UTF-16 with BOM) stays UTF-16 */
+    snprintf(path, sizeof path, "%stitania_compat16.ini", dir);
+    f = fopen(path, "wb"); fwrite("\xFF\xFE[\0A\0]\0\r\0\n\0k\0=\0\xE4\0\r\0\n\0", 1, 24, f); fclose(f);
+    WCHAR wpath[MAX_PATH], wb[32]; MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH);
+    CHECK(GetPrivateProfileStringW(L"A", L"k", L"", wb, 32, wpath) == 1 && wb[0] == 0xE4);
+    CHECK(WritePrivateProfileStringW(L"A", L"j", L"\x00F6", wpath));
+    f = fopen(path, "rb"); unsigned char head[2]; CHECK(fread(head, 1, 2, f) == 2 && head[0] == 0xFF && head[1] == 0xFE); fclose(f);
+    CHECK(GetPrivateProfileStringW(L"A", L"j", L"", wb, 32, wpath) == 1 && wb[0] == 0xF6);
+    DeleteFileA(path);
+}
+
+static void test_actctx(void)
+{
+    WCHAR exe[MAX_PATH]; GetModuleFileNameW(NULL, exe, MAX_PATH);
+    ACTCTXW ac = { sizeof ac };
+    ac.lpSource = exe;
+    HANDLE h = CreateActCtxW(&ac);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    ULONG_PTR c1 = 0, c2 = 0;
+    CHECK(ActivateActCtx(h, &c1) && c1);
+    CHECK(ActivateActCtx(NULL, &c2) && c2 && c2 != c1);
+    HANDLE cur = (HANDLE)1; CHECK(GetCurrentActCtx(&cur) && cur == NULL);
+    CHECK(DeactivateActCtx(0, c2));
+    CHECK(GetCurrentActCtx(&cur) && cur == h); ReleaseActCtx(cur);
+    ACTIVATION_CONTEXT_BASIC_INFORMATION bi; SIZE_T w = 0;
+    CHECK(QueryActCtxW(QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX, NULL, NULL, ActivationContextBasicInformation, &bi, sizeof bi, &w) && bi.hActCtx == h);
+    ReleaseActCtx(bi.hActCtx);
+    ACTCTX_SECTION_KEYED_DATA kd = { sizeof kd };
+    CHECK(!FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"comctl32.dll", &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+    CHECK(DeactivateActCtx(0, c1));
+    ReleaseActCtx(h);
+    ac.lpSource = L"C:\\does\\not\\exist.manifest";
+    CHECK(CreateActCtxW(&ac) == INVALID_HANDLE_VALUE);
+}
+
+static void test_mmio(void)
+{
+    /* write a WAV into a growable memory file, read it back with chunk navigation */
+    MMIOINFO mi = { 0 };
+    mi.fccIOProc = FOURCC_MEM; mi.cchBuffer = 64; mi.adwInfo[0] = 256;
+    HMMIO h = mmioOpenA(NULL, &mi, MMIO_READWRITE | MMIO_CREATE);
+    CHECK(h != NULL);
+    MMCKINFO riff = { 0 }, fmt = { 0 }, data = { 0 };
+    riff.fccType = mmioFOURCC('W', 'A', 'V', 'E');
+    CHECK(mmioCreateChunk(h, &riff, MMIO_CREATERIFF) == 0);
+    fmt.ckid = mmioFOURCC('f', 'm', 't', ' ');
+    CHECK(mmioCreateChunk(h, &fmt, 0) == 0);
+    PCMWAVEFORMAT pf = { { WAVE_FORMAT_PCM, 1, 22050, 44100, 2 }, 16 };
+    CHECK(mmioWrite(h, (char *)&pf, sizeof pf) == sizeof pf);
+    CHECK(mmioAscend(h, &fmt, 0) == 0 && fmt.cksize == sizeof pf);
+    data.ckid = mmioFOURCC('d', 'a', 't', 'a');
+    CHECK(mmioCreateChunk(h, &data, 0) == 0);
+    short samples[200]; for (int i = 0; i < 200; i++) samples[i] = (short)(i * 100);
+    CHECK(mmioWrite(h, (char *)samples, sizeof samples) == sizeof samples);
+    CHECK(mmioAscend(h, &data, 0) == 0 && mmioAscend(h, &riff, 0) == 0);
+    CHECK(riff.cksize == 4 + 8 + sizeof pf + 8 + sizeof samples);
+    CHECK(mmioSeek(h, 0, SEEK_SET) == 0);
+    MMCKINFO r2 = { 0 }, c2 = { 0 };
+    r2.fccType = mmioFOURCC('W', 'A', 'V', 'E');
+    CHECK(mmioDescend(h, &r2, NULL, MMIO_FINDRIFF) == 0 && r2.cksize == riff.cksize);
+    c2.ckid = mmioFOURCC('d', 'a', 't', 'a');
+    CHECK(mmioDescend(h, &c2, &r2, MMIO_FINDCHUNK) == 0 && c2.cksize == sizeof samples);
+    short back[200] = { 0 };
+    CHECK(mmioRead(h, (char *)back, sizeof back) == sizeof back && !memcmp(back, samples, sizeof back));
+    c2.ckid = mmioFOURCC('n', 'o', 'n', 'e');
+    mmioSeek(h, r2.dwDataOffset + 4, SEEK_SET);
+    CHECK(mmioDescend(h, &c2, &r2, MMIO_FINDCHUNK) == MMIOERR_CHUNKNOTFOUND);
+    /* copy the bytes to a file, then read it buffered the way the DirectX SDK samples do */
+    LONG size = riff.cksize + 8;
+    char *bytes = malloc(size);
+    mmioSeek(h, 0, SEEK_SET);
+    CHECK(mmioRead(h, bytes, size) == size);
+    mmioClose(h, 0);
+    char path[MAX_PATH]; GetTempPathA(MAX_PATH, path); strcat(path, "titania_compat.wav");
+    FILE *f = fopen(path, "wb"); fwrite(bytes, 1, size, f); fclose(f);
+    h = mmioOpenA(path, NULL, MMIO_READ | MMIO_ALLOCBUF);
+    CHECK(h != NULL);
+    MMCKINFO r3 = { 0 }, d3 = { 0 };
+    CHECK(mmioDescend(h, &r3, NULL, 0) == 0 && r3.ckid == FOURCC_RIFF);
+    d3.ckid = mmioFOURCC('d', 'a', 't', 'a');
+    CHECK(mmioDescend(h, &d3, &r3, MMIO_FINDCHUNK) == 0);
+    MMIOINFO info;
+    CHECK(mmioGetInfo(h, &info, 0) == 0 && info.pchBuffer);
+    unsigned char *dst = (unsigned char *)back; memset(back, 0, sizeof back);
+    for (DWORD i = 0; i < d3.cksize; i++) {
+        if (info.pchNext == info.pchEndRead) { CHECK(mmioAdvance(h, &info, MMIO_READ) == 0); if (info.pchNext == info.pchEndRead) break; }
+        dst[i] = *(unsigned char *)info.pchNext++;
+    }
+    CHECK(mmioSetInfo(h, &info, 0) == 0);
+    CHECK(!memcmp(back, samples, sizeof back));
+    mmioClose(h, 0);
+    CHECK(mmioOpenA(path, NULL, MMIO_EXIST) != NULL);
+    CHECK(mmioOpenA(path, NULL, MMIO_DELETE) != NULL);
+    CHECK(mmioOpenA(path, NULL, MMIO_EXIST) == NULL);
+    free(bytes);
+    CHECK(mmioStringToFOURCCA("wave", MMIO_TOUPPER) == mmioFOURCC('W', 'A', 'V', 'E'));
+}
+
+static void test_normalize(void)
+{
+    typedef int (WINAPI *norm_t)(int, LPCWSTR, int, LPWSTR, int);
+    typedef BOOL (WINAPI *isnorm_t)(int, LPCWSTR, int);
+    typedef int (WINAPI *idn_t)(DWORD, LPCWSTR, int, LPWSTR, int);
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    norm_t norm = (norm_t)GetProcAddress(k, "NormalizeString");
+    isnorm_t isnorm = (isnorm_t)GetProcAddress(k, "IsNormalizedString");
+    idn_t to_ascii = (idn_t)GetProcAddress(k, "IdnToAscii"), to_uni = (idn_t)GetProcAddress(k, "IdnToUnicode");
+    CHECK(norm && isnorm && to_ascii && to_uni);
+    CHECK(LoadLibraryA("normaliz.dll") != NULL);
+    if (!norm || !isnorm || !to_ascii || !to_uni) return;
+    WCHAR out[64];
+    CHECK(norm(NormalizationC, L"abc", -1, out, 64) == 4 && !wcscmp(out, L"abc"));
+    /* the rest needs the host's ICU */
+    int n = norm(NormalizationD, L"\x00E9", 1, out, 64);
+    if (!n && GetLastError() == ERROR_NOT_SUPPORTED) { printf("  (no ICU: non-ASCII normalization skipped)\n"); return; }
+    CHECK(n == 2 && out[0] == 'e' && out[1] == 0x301);
+    CHECK(norm(NormalizationC, L"e\x0301", 2, out, 64) == 1 && out[0] == 0xE9);
+    CHECK(norm(NormalizationKC, L"\xFB01", 1, out, 64) == 2 && out[0] == 'f' && out[1] == 'i');
+    CHECK(norm(NormalizationC, L"e\x0301", -1, NULL, 0) >= 2);
+    CHECK(isnorm(NormalizationC, L"\x00E9", 1) && !isnorm(NormalizationD, L"\x00E9", 1));
+    CHECK(to_ascii(0, L"b\x00FC" L"cher.example", -1, out, 64) && !wcscmp(out, L"xn--bcher-kva.example"));
+    CHECK(to_uni(0, L"xn--bcher-kva.example", -1, out, 64) && !wcscmp(out, L"b\x00FC" L"cher.example"));
+}
+
+static void test_topology(void)
+{
+    DWORD len = 0, cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    CHECK(!GetLogicalProcessorInformation(NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len % sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) == 0);
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION *lpi = malloc(len);
+    CHECK(GetLogicalProcessorInformation(lpi, &len));
+    DWORD logical = 0, cores = 0, packages = 0, nodes = 0;
+    for (DWORD i = 0; i < len / sizeof *lpi; i++) {
+        if (lpi[i].Relationship == RelationProcessorCore) { cores++; logical += __builtin_popcountll(lpi[i].ProcessorMask); }
+        if (lpi[i].Relationship == RelationProcessorPackage) packages++;
+        if (lpi[i].Relationship == RelationNumaNode) nodes++;
+    }
+    CHECK(logical == cpus && cores >= 1 && packages >= 1 && nodes >= 1);
+    free(lpi);
+    /* the Ex records: each relation alone, and all of them */
+    LOGICAL_PROCESSOR_RELATIONSHIP rels[] = { RelationProcessorCore, RelationNumaNode, RelationProcessorPackage, RelationGroup, RelationAll };
+    for (int r = 0; r < 5; r++) {
+        len = 0;
+        CHECK(!GetLogicalProcessorInformationEx(rels[r], NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len);
+        BYTE *buf = malloc(len);
+        CHECK(GetLogicalProcessorInformationEx(rels[r], (void *)buf, &len));
+        DWORD count = 0, bits = 0;
+        for (DWORD o = 0; o < len; count++) {
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (void *)(buf + o);
+            CHECK(rels[r] == RelationAll || e->Relationship == rels[r]);
+            if (e->Relationship == RelationProcessorCore) bits += __builtin_popcountll(e->Processor.GroupMask[0].Mask);
+            if (e->Relationship == RelationGroup) CHECK(e->Group.ActiveGroupCount == 1 && e->Group.GroupInfo[0].ActiveProcessorCount == cpus);
+            if (e->Relationship == RelationNumaNode) CHECK(e->NumaNode.GroupMask.Mask != 0);
+            CHECK(e->Size >= 8);
+            o += e->Size;
+        }
+        CHECK(count >= 1);
+        if (rels[r] == RelationProcessorCore) CHECK(bits == cpus);
+        free(buf);
+    }
+}
+
+static void test_wmi(void)
+{
+    CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
+    CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE, NULL);
+    IWbemLocator *loc = NULL;
+    CHECK(SUCCEEDED(CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (void **)&loc)) && loc);
+    if (!loc) return;
+    IWbemServices *svc = NULL;
+    BSTR ns = SysAllocString(L"ROOT\\CIMV2");
+    CHECK(SUCCEEDED(IWbemLocator_ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &svc)) && svc);
+    SysFreeString(ns);
+    ns = SysAllocString(L"ROOT\\nonsense");
+    IWbemServices *bad = NULL;
+    CHECK(IWbemLocator_ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &bad) == WBEM_E_INVALID_NAMESPACE);
+    SysFreeString(ns);
+    if (!svc) { IWbemLocator_Release(loc); return; }
+    CHECK(SUCCEEDED(CoSetProxyBlanket((IUnknown *)svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE)));
+    BSTR lang = SysAllocString(L"WQL");
+    BSTR q = SysAllocString(L"SELECT Name, NumberOfLogicalProcessors FROM Win32_Processor");
+    IEnumWbemClassObject *en = NULL;
+    CHECK(SUCCEEDED(IWbemServices_ExecQuery(svc, lang, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &en)) && en);
+    if (en) {
+        IWbemClassObject *o = NULL; ULONG got = 0;
+        CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &got) == WBEM_S_NO_ERROR && got == 1);
+        if (o) {
+            VARIANT v; CIMTYPE t;
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"Name", 0, &v, &t, NULL)) && V_VT(&v) == VT_BSTR && t == CIM_STRING && SysStringLen(V_BSTR(&v)) > 0);
+            VariantClear(&v);
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"NumberOfLogicalProcessors", 0, &v, &t, NULL)) && V_VT(&v) == VT_I4 &&
+                  (DWORD)V_I4(&v) == GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+            CHECK(IWbemClassObject_Get(o, L"Manufacturer", 0, &v, NULL, NULL) == WBEM_E_NOT_FOUND);   /* not selected */
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"__CLASS", 0, &v, NULL, NULL)) && !wcscmp(V_BSTR(&v), L"Win32_Processor"));
+            VariantClear(&v);
+            IWbemClassObject_Release(o);
+        }
+        CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &got) == WBEM_S_FALSE && got == 0);
+        IEnumWbemClassObject_Release(en);
+    }
+    SysFreeString(q);
+    /* WHERE clauses, uint64 as strings, unknown classes */
+    q = SysAllocString(L"SELECT * FROM Win32_OperatingSystem WHERE Primary = TRUE AND Caption LIKE '%Windows%'");
+    en = NULL;
+    CHECK(SUCCEEDED(IWbemServices_ExecQuery(svc, lang, q, 0, NULL, &en)) && en);
+    if (en) {
+        IWbemClassObject *o = NULL; ULONG got = 0;
+        CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &got) == S_OK && got == 1);
+        if (o) {
+            VARIANT v; CIMTYPE t;
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"TotalVisibleMemorySize", 0, &v, &t, NULL)) && V_VT(&v) == VT_BSTR && t == CIM_UINT64);
+            VariantClear(&v);
+            IWbemClassObject_Release(o);
+        }
+        IEnumWbemClassObject_Release(en);
+    }
+    SysFreeString(q);
+    q = SysAllocString(L"SELECT * FROM Win32_NoSuchClass");
+    en = NULL;
+    CHECK(IWbemServices_ExecQuery(svc, lang, q, 0, NULL, &en) == WBEM_E_INVALID_CLASS);
+    SysFreeString(q);
+    q = SysAllocString(L"SELECT FROM");
+    CHECK(IWbemServices_ExecQuery(svc, lang, q, 0, NULL, &en) == WBEM_E_INVALID_QUERY);
+    SysFreeString(q);
+    SysFreeString(lang);
+    BSTR path = SysAllocString(L"Win32_LogicalDisk.DeviceID='C:'");
+    IWbemClassObject *disk = NULL;
+    CHECK(SUCCEEDED(IWbemServices_GetObject(svc, path, 0, NULL, &disk, NULL)) && disk);
+    if (disk) {
+        VARIANT v;
+        CHECK(SUCCEEDED(IWbemClassObject_Get(disk, L"VolumeSerialNumber", 0, &v, NULL, NULL)) && V_VT(&v) == VT_BSTR);
+        DWORD serial = 0; GetVolumeInformationA("C:\\", NULL, 0, &serial, NULL, NULL, NULL, 0);
+        char want[16]; snprintf(want, sizeof want, "%08lX", (unsigned long)serial);
+        char got[16]; WideCharToMultiByte(CP_ACP, 0, V_BSTR(&v), -1, got, sizeof got, NULL, NULL);
+        CHECK(!strcmp(want, got));   /* the same serial as the file system API */
+        VariantClear(&v);
+        IWbemClassObject_Release(disk);
+    }
+    SysFreeString(path);
+    IWbemServices_Release(svc);
+    IWbemLocator_Release(loc);
+    CoUninitialize();
+}
+
+static int cbt_creates, cbt_destroys;
+static HHOOK cbt_hook;
+static LRESULT CALLBACK cbt_proc(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HCBT_CREATEWND) {
+        CBT_CREATEWNDW *c = (CBT_CREATEWNDW *)lp;
+        if (IsWindow((HWND)wp) && c->lpcs) cbt_creates++;
+        if (c->lpcs && c->lpcs->lpszName && !wcscmp(c->lpcs->lpszName, L"veto")) return 1;
+    }
+    if (code == HCBT_DESTROYWND) cbt_destroys++;
+    return CallNextHookEx(cbt_hook, code, wp, lp);
+}
+static int measured, deleted;
+static LRESULT CALLBACK owner_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_MEASUREITEM) { ((MEASUREITEMSTRUCT *)lp)->itemHeight = 20; measured++; return TRUE; }
+    if (m == WM_DELETEITEM) { deleted++; return TRUE; }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void test_windows(void)
+{
+    /* system classes have real window procedures (superclassing reads them) */
+    WNDCLASSA wca; WNDCLASSW wcw;
+    CHECK(GetClassInfoA(NULL, "LISTBOX", &wca) && wca.lpfnWndProc && wca.lpfnWndProc != (WNDPROC)DefWindowProcA);
+    CHECK(GetClassInfoW(NULL, L"ListBox", &wcw) && wcw.lpfnWndProc);
+    /* registered messages: one value per name */
+    UINT m1 = RegisterWindowMessageA("TitaniaCompatMsg"), m2 = RegisterWindowMessageW(L"titaniacompatmsg");
+    CHECK(m1 >= 0xC000 && m1 == m2 && m1 != RegisterWindowMessageA("OtherMsg"));
+    /* CBT hooks see creation and destruction and can veto */
+    cbt_hook = SetWindowsHookExW(WH_CBT, cbt_proc, NULL, GetCurrentThreadId());
+    CHECK(cbt_hook != NULL);
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = owner_proc; wc.lpszClassName = L"CompatOwner"; wc.hInstance = GetModuleHandleW(NULL);
+    RegisterClassW(&wc);
+    HWND owner = CreateWindowW(L"CompatOwner", L"owner", WS_OVERLAPPED, 0, 0, 300, 300, NULL, NULL, wc.hInstance, NULL);
+    CHECK(owner && cbt_creates == 1);
+    CHECK(CreateWindowW(L"CompatOwner", L"veto", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, wc.hInstance, NULL) == NULL);
+    /* LISTBOX: sorted strings, data, find, selection */
+    HWND lb = CreateWindowW(L"LISTBOX", NULL, WS_CHILD | LBS_SORT | LBS_NOTIFY | LBS_HASSTRINGS, 0, 0, 100, 100, owner, (HMENU)7, NULL, NULL);
+    CHECK(lb != NULL);
+    CHECK(SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"pear") == 0);
+    CHECK(SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"Apple") == 0);
+    CHECK(SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"zucchini") == 2);
+    CHECK(SendMessageW(lb, LB_INSERTSTRING, 1, (LPARAM)L"banana") == 1);   /* inserts at the index, no sorting */
+    CHECK(SendMessageW(lb, LB_GETCOUNT, 0, 0) == 4);
+    WCHAR t[32];
+    CHECK(SendMessageW(lb, LB_GETTEXT, 0, (LPARAM)t) == 5 && !wcscmp(t, L"Apple"));
+    CHECK(SendMessageW(lb, LB_GETTEXTLEN, 3, 0) == 8);
+    CHECK(SendMessageW(lb, LB_FINDSTRING, -1, (LPARAM)L"PE") == 2);
+    CHECK(SendMessageW(lb, LB_FINDSTRINGEXACT, -1, (LPARAM)L"pe") == LB_ERR);
+    CHECK(SendMessageW(lb, LB_SETITEMDATA, 2, 1234) == 0 && SendMessageW(lb, LB_GETITEMDATA, 2, 0) == 1234);
+    CHECK(SendMessageW(lb, LB_SETCURSEL, 3, 0) == 3 && SendMessageW(lb, LB_GETCURSEL, 0, 0) == 3);
+    CHECK(SendMessageW(lb, LB_GETSEL, 3, 0) > 0 && SendMessageW(lb, LB_GETSEL, 2, 0) == 0);
+    CHECK(SendMessageW(lb, LB_DELETESTRING, 0, 0) == 3 && SendMessageW(lb, LB_GETCURSEL, 0, 0) == 2);
+    CHECK(SendMessageW(lb, LB_GETTEXT, 9, (LPARAM)t) == LB_ERR);
+    CHECK(SendMessageA(lb, LB_GETTEXTLEN, 0, 0) == 6);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    CHECK(SendMessageW(lb, LB_GETCOUNT, 0, 0) == 0);
+    CHECK(deleted == 1);   /* WM_DELETEITEM also goes out for items with nonzero data */
+    deleted = 0;
+    /* owner-draw variable: measured per item, data-only items deleted with WM_DELETEITEM */
+    HWND od = CreateWindowW(L"LISTBOX", NULL, WS_CHILD | LBS_OWNERDRAWVARIABLE | LBS_EXTENDEDSEL, 0, 0, 100, 100, owner, (HMENU)8, NULL, NULL);
+    CHECK(SendMessageW(od, LB_ADDSTRING, 0, 0x1111) == 0 && SendMessageW(od, LB_ADDSTRING, 0, 0x2222) == 1);
+    CHECK(measured == 2 && SendMessageW(od, LB_GETITEMHEIGHT, 1, 0) == 20);
+    CHECK(SendMessageW(od, LB_GETITEMDATA, 1, 0) == 0x2222);
+    CHECK(SendMessageW(od, LB_SELITEMRANGEEX, 0, 1) == 0 && SendMessageW(od, LB_GETSELCOUNT, 0, 0) == 2);
+    RECT r; CHECK(SendMessageW(od, LB_GETITEMRECT, 1, (LPARAM)&r) == 0 && r.top == 20 && r.bottom == 40);
+    DestroyWindow(od);
+    CHECK(deleted == 2);
+    /* scroll bars keep their state */
+    SCROLLINFO si = { sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS, 0, 99, 10, 95 };
+    CHECK(SetScrollInfo(owner, SB_VERT, &si, FALSE) == 90);            /* clamped to max - page + 1 */
+    CHECK(GetScrollPos(owner, SB_VERT) == 90 && SetScrollPos(owner, SB_VERT, 5, FALSE) == 90);
+    int lo, hi; CHECK(GetScrollRange(owner, SB_VERT, &lo, &hi) && lo == 0 && hi == 99);
+    CHECK(GetDlgCtrlID(lb) == 7);
+    int before = cbt_destroys;
+    DestroyWindow(owner);
+    CHECK(cbt_destroys > before);
+    CHECK(UnhookWindowsHookEx(cbt_hook) && !UnhookWindowsHookEx(cbt_hook));
+}
+
+static void test_misc(void)
+{
+    /* RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO gives a real debug block (Wine's DLLs name locks there) */
+    CRITICAL_SECTION cs;
+    CHECK(InitializeCriticalSectionEx(&cs, 0, 0x10000000));
+    CHECK(cs.DebugInfo && cs.DebugInfo != (void *)(LONG_PTR)-1 && cs.DebugInfo->CriticalSection == &cs);
+    *(DWORD_PTR *)&cs.DebugInfo->Flags = (DWORD_PTR)"compat lock";   /* Wine: Spare[0] */
+    EnterCriticalSection(&cs); LeaveCriticalSection(&cs);
+    DeleteCriticalSection(&cs);
+    /* KTM: transactions and transacted registry calls */
+    typedef HANDLE (WINAPI *ct_t)(void *, void *, DWORD, DWORD, DWORD, DWORD, LPWSTR);
+    typedef BOOL (WINAPI *tx_t)(HANDLE);
+    HMODULE ktm = LoadLibraryA("ktmw32.dll");
+    CHECK(ktm != NULL);
+    if (ktm) {
+        ct_t create = (ct_t)GetProcAddress(ktm, "CreateTransaction");
+        tx_t commit = (tx_t)GetProcAddress(ktm, "CommitTransaction");
+        HANDLE tx = create ? create(NULL, NULL, 0, 0, 0, 0, NULL) : INVALID_HANDLE_VALUE;
+        CHECK(tx != INVALID_HANDLE_VALUE);
+        HKEY k = NULL;
+        CHECK(RegCreateKeyTransactedW(HKEY_CURRENT_USER, L"Software\\TitaniaCompatTx", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL, tx, NULL) == ERROR_SUCCESS);
+        if (k) RegCloseKey(k);
+        CHECK(commit && commit(tx));
+        CloseHandle(tx);
+        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaCompatTx");
+    }
+    /* patching system code (crash reporters, overlays): the old protection is executable */
+    void *fn = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetUnhandledExceptionFilter");
+    DWORD old = 0, old2 = 0;
+    CHECK(fn && VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old) && (old == PAGE_EXECUTE_READ || old == PAGE_EXECUTE_READWRITE));
+    CHECK(VirtualProtect(fn, 5, old, &old2) && old2 == PAGE_EXECUTE_READWRITE);
+    SetUnhandledExceptionFilter(NULL);   /* still callable */
+    /* forwarder DLLs */
+    HMODULE shf = LoadLibraryA("shfolder.dll");
+    typedef HRESULT (WINAPI *sgfp_t)(HWND, int, HANDLE, DWORD, LPSTR);
+    char p[MAX_PATH];
+    CHECK(shf && GetProcAddress(shf, "SHGetFolderPathA") && ((sgfp_t)GetProcAddress(shf, "SHGetFolderPathA"))(NULL, CSIDL_COMMON_PROGRAMS, NULL, 0, p) == S_OK &&
+          strstr(p, "Start Menu\\Programs"));
+    HMODULE cb = LoadLibraryExA("combase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    CHECK(cb && GetProcAddress(cb, "RoInitialize") && GetProcAddress(cb, "CoCreateInstance"));
+    /* wininet's connection state is answered */
+    HMODULE wi = LoadLibraryA("wininet.dll");
+    typedef BOOL (WINAPI *gcs_t)(DWORD *, DWORD);
+    DWORD flags = 0;
+    CHECK(wi && GetProcAddress(wi, "InternetGetConnectedState"));
+    if (wi) { ((gcs_t)GetProcAddress(wi, "InternetGetConnectedState"))(&flags, 0); CHECK(flags & 0x40 /* INTERNET_CONNECTION_CONFIGURED */); }
+}
+
+int main(void)
+{
+    test_atoms();
+    test_ini();
+    test_actctx();
+    test_mmio();
+    test_normalize();
+    test_topology();
+    test_wmi();
+    test_windows();
+    test_misc();
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("COMPAT OK\n");
+    return 0;
+}

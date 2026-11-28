@@ -42,7 +42,7 @@ static bool type_matches(int want, int have)
 gdi_obj *gdi_get(HGDIOBJ h, int type)
 {
     uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFF;
-    if ((uintptr_t)h >> 32 && (uintptr_t)h >> 32 != 0xFFFFFFFF) return nullptr;
+    if ((uint64_t)(uintptr_t)h >> 32 && (uint64_t)(uintptr_t)h >> 32 != 0xFFFFFFFF) return nullptr;
     gdi_guard g;
     if (!i || i >= table.size() || !table[i] || table[i]->handle != (HGDIOBJ)(uintptr_t)v) return nullptr;
     return type_matches(type, table[i]->type) ? table[i] : nullptr;
@@ -958,6 +958,34 @@ static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
     if (!dc || !x) return FALSE;
     const gdi_xform &w = dc->s.world;
     *x = { (float)w.m11, (float)w.m12, (float)w.m21, (float)w.m22, (float)w.dx, (float)w.dy };
+    return TRUE;
+}
+/* GetTransform (undocumented, used by gdiplus): 0x203 world-to-page, 0x304 page-to-device, 0x204 world-to-device,
+ * 0x402 device-to-world (the inverse of 0x204) */
+static WINAPI BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !x) return FALSE;
+    const gdi_xform &w = dc->s.world;
+    double sx = dc->s.wnd_ext.cx ? (double)dc->s.vp_ext.cx / dc->s.wnd_ext.cx : 1, sy = dc->s.wnd_ext.cy ? (double)dc->s.vp_ext.cy / dc->s.wnd_ext.cy : 1;
+    gdi_xform page = { sx, 0, 0, sy, dc->s.vp_org.x - dc->s.wnd_org.x * sx, dc->s.vp_org.y - dc->s.wnd_org.y * sy };
+    gdi_xform both = { w.m11 * page.m11, w.m12 * page.m22, w.m21 * page.m11, w.m22 * page.m22,
+                       w.dx * page.m11 + page.dx, w.dy * page.m22 + page.dy };
+    gdi_xform r;
+    switch (which) {
+    case 0x203: r = w; break;
+    case 0x304: r = page; break;
+    case 0x204: r = both; break;
+    case 0x402: {
+        double det = both.m11 * both.m22 - both.m12 * both.m21;
+        if (det == 0) return FALSE;
+        r = { both.m22 / det, -both.m12 / det, -both.m21 / det, both.m11 / det,
+              (both.m21 * both.dy - both.m22 * both.dx) / det, (both.m12 * both.dx - both.m11 * both.dy) / det };
+        break;
+    }
+    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    *x = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
     return TRUE;
 }
 static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
@@ -2490,7 +2518,7 @@ TT_EXPORTS("gdi32", gdi32_core,
     TT_X(GetMiterLimit), TT_X(GetBrushOrgEx), TT_X(SetBrushOrgEx), TT_X(SetTextJustification), TT_X(GetCurrentPositionEx), TT_X(GetDCOrgEx),
     TT_X(LPtoDP), TT_X(DPtoLP), TT_X(GetMapMode), TT_X(SetMapMode), TT_X(GetWindowOrgEx), TT_X(SetWindowOrgEx), TT_X(OffsetWindowOrgEx),
     TT_X(GetViewportOrgEx), TT_X(SetViewportOrgEx), TT_X(OffsetViewportOrgEx), TT_X(GetWindowExtEx), TT_X(GetViewportExtEx),
-    TT_X(SetWindowExtEx), TT_X(SetViewportExtEx), TT_X(ScaleViewportExtEx), TT_X(ScaleWindowExtEx), TT_X(GetWorldTransform),
+    TT_X(SetWindowExtEx), TT_X(SetViewportExtEx), TT_X(ScaleViewportExtEx), TT_X(ScaleWindowExtEx), TT_X(GetWorldTransform), TT_X(GetTransform),
     TT_X(SetWorldTransform), TT_X(ModifyWorldTransform), TT_X(CombineTransform), TT_X(GetDeviceCaps), TT_X(SelectObject),
     TT_X(GetCurrentObject), TT_X(SelectPalette), TT_X(RealizePalette), TT_X(GetSystemPaletteEntries), TT_X(GetSystemPaletteUse),
     TT_X(GetNearestColor), TT_X(CreateRectRgn), TT_X(CreateRectRgnIndirect), TT_X(CreateEllipticRgn), TT_X(CreateEllipticRgnIndirect),

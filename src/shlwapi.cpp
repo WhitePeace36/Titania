@@ -163,6 +163,57 @@ static WINAPI BOOL tt_PathIsURLW(const WCHAR *p) { if (!p) return FALSE; const W
 static WINAPI BOOL tt_PathIsFileSpecW(const WCHAR *p) { if (!p) return FALSE; for (; *p; p++) if (*p == '\\' || *p == ':') return FALSE; return TRUE; }
 static WINAPI WCHAR *tt_PathSkipRootW(const WCHAR *p) { if (!p) return NULL; size_t r = root_len(W(p)); return r ? (WCHAR *)p + r : NULL; }
 static WINAPI BOOL tt_PathStripToRootW(WCHAR *p) { if (!p) return FALSE; ws s = W(p); size_t r = root_len(s); if (!r) return FALSE; p[r] = 0; return TRUE; }
+static WINAPI BOOL tt_PathStripToRootA(char *p)
+{
+    if (!p) return FALSE;
+    WCHAR *w = tt_u2w(p, -1);
+    BOOL r = tt_PathStripToRootW(w);
+    if (r) { char *u = tt_w2u(w, -1); strcpy(p, u); free(u); }
+    free(w);
+    return r;
+}
+/* UrlEscape: percent-encode unsafe characters; the query/fragment stays as is unless
+ * URL_ESCAPE_SEGMENT_ONLY (0x2000); URL_ESCAPE_PERCENT (0x1000) also encodes '%',
+ * URL_ESCAPE_SPACES_ONLY (0x4000000) encodes only spaces */
+static WINAPI LONG tt_UrlEscapeW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
+{
+    if (!url || !out || !len) return (LONG)0x80070057;
+    bool seg = flags & 0x2000, pct = flags & 0x1000, spaces = flags & 0x4000000;
+    ws r; bool in_query = false;
+    for (const WCHAR *p = url; *p; p++) {
+        WCHAR c = *p;
+        if (!seg && (c == '?' || c == '#')) in_query = true;
+        bool unsafe = spaces ? c == ' ' : (c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' ||
+                                           c == '{' || c == '|' || c == '}' || (pct && c == '%') || (seg && (c == '/' || c == '?' || c == '#')));
+        if (in_query && !seg && c != ' ') unsafe = false;
+        if (!unsafe) { r += (char16_t)c; continue; }
+        char buf[16]; int n;
+        if (c < 0x80) n = snprintf(buf, sizeof buf, "%%%02X", c);
+        else {   /* UTF-8 bytes */
+            char u8[8]; WCHAR one[2] = { c, 0 }; char *t = tt_w2u(one, 1); snprintf(u8, sizeof u8, "%s", t); free(t);
+            n = 0; for (char *q = u8; *q; q++) n += snprintf(buf + n, sizeof buf - n, "%%%02X", (unsigned char)*q);
+        }
+        for (int k = 0; k < n; k++) r += (char16_t)buf[k];
+    }
+    if (r.size() + 1 > *len) { *len = (DWORD)r.size() + 1; return (LONG)0x80004003; }   /* E_POINTER */
+    memcpy(out, r.c_str(), (r.size() + 1) * 2);
+    *len = (DWORD)r.size();
+    return 0;
+}
+static WINAPI LONG tt_UrlEscapeA(const char *url, char *out, DWORD *len, DWORD flags)
+{
+    if (!url || !out || !len) return (LONG)0x80070057;
+    WCHAR *w = tt_u2w(url, -1);
+    WCHAR tmp[4096]; DWORD n = 4096;
+    LONG hr = tt_UrlEscapeW(w, tmp, &n, flags);
+    free(w);
+    if (hr) return hr;
+    char *u = tt_w2u(tmp, -1);
+    size_t l = strlen(u);
+    if (l + 1 > *len) { *len = (DWORD)l + 1; free(u); return (LONG)0x80004003; }
+    memcpy(out, u, l + 1); *len = (DWORD)l; free(u);
+    return 0;
+}
 static WINAPI int tt_PathGetDriveNumberW(const WCHAR *p) { if (p && iswalpha(p[0]) && p[1] == ':') return towupper(p[0]) - 'A'; return -1; }
 static WINAPI WCHAR *tt_PathBuildRootW(WCHAR *p, int d) { if (!p || d < 0 || d > 25) return p; p[0] = (WCHAR)('A' + d); p[1] = ':'; p[2] = '\\'; p[3] = 0; return p; }
 static WINAPI BOOL tt_PathIsSameRootW(const WCHAR *a, const WCHAR *b)
@@ -829,7 +880,7 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(PathRemoveExtensionA), TT_X(PathRenameExtensionW), TT_X(PathAddExtensionW), TT_X(PathAddBackslashW), TT_X(PathAddBackslashA),
     TT_X(PathRemoveBackslashW), TT_X(PathIsRelativeW), TT_X(PathIsRelativeA), TT_X(PathIsRootW), TT_X(PathIsUNCW), TT_X(PathIsUNCA),
     TT_X(PathIsNetworkPathW), TT_X(PathIsNetworkPathA), TT_X(PathIsURLW), TT_X(PathIsFileSpecW), TT_X(PathSkipRootW),
-    TT_X(PathStripToRootW), TT_X(PathGetDriveNumberW), TT_X(PathBuildRootW), TT_X(PathIsSameRootW), TT_X(PathCanonicalizeW),
+    TT_X(PathStripToRootW), TT_X(PathStripToRootA), TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(PathGetDriveNumberW), TT_X(PathBuildRootW), TT_X(PathIsSameRootW), TT_X(PathCanonicalizeW),
     TT_X(PathCanonicalizeA), TT_X(PathCombineW), TT_X(PathCombineA), TT_X(PathAppendW), TT_X(PathAppendA),
     { "PathQuoteSpacesW", (void *)tt_PathQuoteSpaces2 }, TT_X(PathUnquoteSpacesW), TT_X(PathGetArgsW), TT_X(PathRemoveArgsW),
     TT_X(PathRemoveBlanksW), TT_X(PathMatchSpecW), TT_X(PathMatchSpecA), TT_X(PathMatchSpecExW), TT_X(PathCommonPrefixW),

@@ -31,7 +31,6 @@
 #define EXCEPTION_EXIT_UNWIND    0x04
 #define EXCEPTION_STACK_INVALID  0x08
 #define STATUS_UNWIND            0xC0000027u
-#define STATUS_INVALID_DISPOSITION 0xC0000026u
 #define STATUS_NONCONTINUABLE_EXCEPTION_ 0xC0000025u
 #define REG_END ((EXCEPTION_REGISTRATION_RECORD *)(intptr_t)-1)
 
@@ -126,6 +125,9 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
         tt_log("dispatching exception %#x at %p (%s+%#lx)\n", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
                m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
+        if (getenv("TITANIA_PAUSE_ON_FAULT")) { static int paused; if (!paused++) { tt_log("pausing 30 s (TITANIA_PAUSE_ON_FAULT)\n"); sleep(30); } }
+        static int dumps;   /* the calls that led to the first exceptions */
+        if (getenv("TITANIA_RELAY") && dumps++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
     }
     if (call_veh(veh_list, rec, ctx) == -1) { call_veh(vch_list, rec, ctx); restore_context(ctx); }
     for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
@@ -171,7 +173,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     while (f && f != REG_END && f != end) {
         if (!frame_ok(f)) {
-            EXCEPTION_RECORD nr = { STATUS_INVALID_DISPOSITION, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
+            EXCEPTION_RECORD nr = { 0xC0000026u, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
             tt_RtlRaiseException(&nr);
         }
         void *dispatcher = nullptr;
@@ -277,7 +279,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         break;
     }
     if (tt_debug > 1) {
-        tt_log("signal %d at %#lx esp %#lx -> frame %p code %#x\n", sig, (unsigned long)pc, (unsigned long)esp, (void *)ff, rec->ExceptionCode);
+        tt_log("signal %d at %#lx addr %p err %#lx esp %#lx -> frame %p code %#x\n", sig, (unsigned long)pc, si->si_addr, (unsigned long)g[REG_ERR], (unsigned long)esp, (void *)ff, rec->ExceptionCode);
+        const uint8_t *code = (const uint8_t *)pc;
+        tt_log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x  code %02x %02x %02x %02x %02x %02x %02x %02x\n",
+               (unsigned)g[REG_EAX], (unsigned)g[REG_EBX], (unsigned)g[REG_ECX], (unsigned)g[REG_EDX], (unsigned)g[REG_ESI],
+               (unsigned)g[REG_EDI], (unsigned)g[REG_EBP], code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
         const uint32_t *w = (const uint32_t *)esp;
         tt_log("  stack: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);

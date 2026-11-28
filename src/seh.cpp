@@ -401,14 +401,26 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig)
                    rec->ExceptionInformation[0] == 1 ? "write to" : rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
                    (unsigned long long)rec->ExceptionInformation[1]);
         else tt_log("dispatching exception %#x at %p%s\n", rec->ExceptionCode, rec->ExceptionAddress, where);
-        if (rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode & 0xF0000000) == 0xC0000000) {   /* breakpoints and errors: where from */
+        if (rec->ExceptionCode == 0xE06D7363 && rec->NumberParameters >= 4 && rec->ExceptionInformation[2] && rec->ExceptionInformation[3]) {
+            /* MSVC C++ exception: { magic, object, ThrowInfo, image base } with image-relative pointers */
+            const uint8_t *base = (const uint8_t *)rec->ExceptionInformation[3];
+            const int *ti = (const int *)rec->ExceptionInformation[2];
+            const int *cta = ti[3] ? (const int *)(base + ti[3]) : nullptr;
+            const char *name = "?";
+            if (cta && cta[0] > 0) { const int *ct = (const int *)(base + cta[1]); if (ct[1]) name = (const char *)(base + ct[1] + 16); }
+            const char *what = nullptr;
+            void **obj = (void **)rec->ExceptionInformation[1];
+            if (obj && strstr(name, "exception")) what = (const char *)obj[1];   /* std::exception: { vtable, what, do_free } */
+            tt_log("  C++ exception %s%s%s\n", name, what ? ": " : "", what ? what : "");
+        }
+        if (rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode & 0xF0000000) == 0xC0000000 || getenv("TITANIA_RELAY")) {   /* breakpoints and errors: where from */
             char line[1024]; int len = snprintf(line, sizeof line, "  stack:");
             pe_frames(*orig, line, &len, (int)sizeof line);
             tt_log("%s\n", line);
             extern void tt_relay_dump(int n);
             static int dumps;   /* breakpoints and writes to NULL (Chromium's CHECK crashes): the calls that led there */
             bool deliberate = rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] == 0);
-            if (deliberate && dumps++ < 4) tt_relay_dump(200);
+            if ((deliberate || getenv("TITANIA_RELAY")) && dumps++ < 4) tt_relay_dump(200);
         }
         if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack */
             const DWORD64 *sp = (const DWORD64 *)orig->Rsp;

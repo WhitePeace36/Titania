@@ -494,13 +494,21 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
     auto need = [&](ULONG n) { if (ret) *ret = n; return len >= n && b; };
     switch (cls) {
     case 0: {   /* SystemBasicInformation */
-        if (!need(64)) return ST_INFO_LENGTH_MISMATCH;
-        memset(b, 0, 64);
+        struct SBI { ULONG Reserved, TimerResolution, PageSize, NumberOfPhysicalPages, LowestPhysicalPageNumber,
+                     HighestPhysicalPageNumber, AllocationGranularity; ULONG_PTR MinimumUserModeAddress, MaximumUserModeAddress,
+                     ActiveProcessorsAffinityMask; char NumberOfProcessors; };
+        static_assert(sizeof(SBI) == (TT_64 ? 64 : 44), "SYSTEM_BASIC_INFORMATION");
+        if (!need(sizeof(SBI))) return ST_INFO_LENGTH_MISMATCH;
+        SBI *o = (SBI *)b;
+        memset(o, 0, sizeof *o);
         struct sysinfo si; sysinfo(&si);
-        ((ULONG *)b)[1] = 156250; ((ULONG *)b)[2] = 4096; ((ULONG *)b)[3] = (ULONG)(si.totalram * si.mem_unit / 4096);
-        ((ULONG *)b)[4] = 1; ((ULONG *)b)[5] = (ULONG)(si.totalram * si.mem_unit / 4096); ((ULONG *)b)[6] = 0x10000;
-        *(ULONG_PTR *)(b + 32) = 0x10000; *(ULONG_PTR *)(b + 40) = 0x7FFFFFFEFFFFull;
-        int n = get_nprocs(); *(ULONG_PTR *)(b + 48) = n >= 64 ? ~0ull : (1ull << n) - 1; b[56] = (char)n;
+        ULONG pages = (ULONG)((uint64_t)si.totalram * si.mem_unit / 4096);
+        o->TimerResolution = 156250; o->PageSize = 4096; o->NumberOfPhysicalPages = pages;
+        o->LowestPhysicalPageNumber = 1; o->HighestPhysicalPageNumber = pages; o->AllocationGranularity = 0x10000;
+        o->MinimumUserModeAddress = 0x10000;
+        { extern uintptr_t tt_max_app_address(void); o->MaximumUserModeAddress = (ULONG_PTR)tt_max_app_address(); }
+        int n = get_nprocs(); o->ActiveProcessorsAffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        o->NumberOfProcessors = (char)n;
         return ST_SUCCESS;
     }
     case 3: {   /* SystemTimeOfDayInformation */

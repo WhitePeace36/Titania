@@ -357,7 +357,7 @@ void ensure_loaded()
 HANDLE predefined(HANDLE h)
 {
     ULONG_PTR v = (ULONG_PTR)h;
-    if ((v >> 32) == 0xFFFFFFFFu) v &= 0xFFFFFFFFu;
+    if (((uint64_t)v >> 32) == 0xFFFFFFFFu) v &= 0xFFFFFFFFu;
     return (HANDLE)v;
 }
 
@@ -687,6 +687,21 @@ static WINAPI LONG tt_RegQueryInfoKeyA(HANDLE k, LPSTR cls, DWORD *cl, DWORD *re
                                        DWORD *nval, DWORD *maxvn, DWORD *maxvd, DWORD *sd, void *ft)
 { if (cls && cl && *cl) cls[0] = 0; return tt_RegQueryInfoKeyW(k, nullptr, cl, res, nsub, maxsub, maxcls, nval, maxvn, maxvd, sd, ft); }
 
+/* transacted registry calls (Vista+): KTM transactions are not atomic here (see ktm.cpp), so these
+ * operate directly on the keys */
+static WINAPI LONG tt_RegCreateKeyTransactedW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, HANDLE tx, void *ext)
+{ (void)tx; (void)ext; return tt_RegCreateKeyExW(k, sub, r, cls, opt, sam, sa, out, disp); }
+static WINAPI LONG tt_RegCreateKeyTransactedA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, HANDLE tx, void *ext)
+{ (void)tx; (void)ext; return tt_RegCreateKeyExA(k, sub, r, cls, opt, sam, sa, out, disp); }
+static WINAPI LONG tt_RegOpenKeyTransactedW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out, HANDLE tx, void *ext)
+{ (void)tx; (void)ext; return tt_RegOpenKeyExW(k, sub, opt, sam, out); }
+static WINAPI LONG tt_RegOpenKeyTransactedA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out, HANDLE tx, void *ext)
+{ (void)tx; (void)ext; return tt_RegOpenKeyExA(k, sub, opt, sam, out); }
+static WINAPI LONG tt_RegDeleteKeyTransactedW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r, HANDLE tx, void *ext)
+{ (void)tx; (void)ext; return tt_RegDeleteKeyExW(k, sub, sam, r); }
+TT_EXPORTS("advapi32", registry_tx,
+    TT_X(RegCreateKeyTransactedW), TT_X(RegCreateKeyTransactedA), TT_X(RegOpenKeyTransactedW), TT_X(RegOpenKeyTransactedA),
+    TT_X(RegDeleteKeyTransactedW))
 TT_EXPORTS("advapi32", registry,
     TT_X(RegOpenKeyExW), TT_X(RegOpenKeyExA), TT_X(RegOpenKeyW), TT_X(RegOpenKeyA), TT_X(RegCreateKeyExW), TT_X(RegCreateKeyExA),
     TT_X(RegCreateKeyW), TT_X(RegCreateKeyA), TT_X(RegCloseKey), TT_X(RegFlushKey), TT_X(RegOpenCurrentUser), TT_X(RegOverridePredefKey),

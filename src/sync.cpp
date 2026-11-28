@@ -841,8 +841,25 @@ static WINAPI void tt_InitializeCriticalSection(CRITICAL_SECTION *cs)
     memset(cs, 0, sizeof *cs); cs->LockCount = -1; cs->DebugInfo = (void *)(LONG_PTR)-1; cs->SpinCount = 4000;
 }
 static WINAPI BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin) { tt_InitializeCriticalSection(cs); cs->SpinCount = spin; return TRUE; }
-static WINAPI BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD spin, DWORD flags) { (void)flags; return tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin : 4000); }
-static WINAPI void tt_DeleteCriticalSection(CRITICAL_SECTION *cs) { (void)cs; }
+/* RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO: a real RTL_CRITICAL_SECTION_DEBUG block (Wine's DLLs name
+ * their locks through DebugInfo->Spare[0]). Ours carry a tag so DeleteCriticalSection frees only them. */
+#define CS_DEBUG_TAG 0x5454435344424755ull   /* "UGBDSCTT" */
+static WINAPI BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD spin, DWORD flags)
+{
+    tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin & 0x00FFFFFF : 4000);
+    if (flags & 0x10000000) {
+        uint64_t *d = (uint64_t *)calloc(1, 64 + 8);
+        if (d) { ((void **)d)[1] = cs; d[8] = CS_DEBUG_TAG; cs->DebugInfo = d; }   /* CriticalSection at offset sizeof(void *) */
+    }
+    return TRUE;
+}
+static WINAPI void tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
+{
+    if (!cs) return;
+    uint64_t *d = (uint64_t *)cs->DebugInfo;
+    if (d && d != (uint64_t *)(LONG_PTR)-1 && ((void **)d)[1] == cs && d[8] == CS_DEBUG_TAG) { d[8] = 0; free(d); }
+    cs->DebugInfo = NULL; cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = NULL;
+}
 static WINAPI DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
 
 static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
@@ -996,7 +1013,7 @@ static WINAPI void tt_WakeAllConditionVariable(CONDITION_VARIABLE *cv) { __atomi
 /* ------------------------------------------------------------------ WaitOnAddress */
 
 static uint32_t addr_buckets[256];
-static inline uint32_t *bucket(const volatile void *a) { uintptr_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B97F4A7C15ull; return &addr_buckets[x >> 56]; }
+static inline uint32_t *bucket(const volatile void *a) { uint64_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B97F4A7C15ull; return &addr_buckets[x >> 56]; }
 
 static WINAPI BOOL tt_WaitOnAddress(volatile void *addr, void *cmp, SIZE_T size, DWORD ms)
 {

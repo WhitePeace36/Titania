@@ -146,6 +146,7 @@ void tt_spawn_child_init(void)
     close(fd);
     if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
     tt_spawn_info = (tt_spawn_shared *)m;
+    if (tt_spawn_info->flags & TT_SPAWN_ELEVATED) tt_elevated = true;
 
     TT_TRACE("started by CreateProcess: %u inherited handles\n", tt_spawn_info->inherit_count);
     /* inherited handles, at the values the parent used, before anything else allocates one */
@@ -393,6 +394,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     sh->env_off = hdr + (uint32_t)(cmd.size() + 1) * 2; sh->env_chars = (uint32_t)envb.size();
     memcpy((BYTE *)sh + sh->env_off, envb.data(), envb.size() * 2);
     sh->inherit_off = inh_off; sh->inherit_count = (uint32_t)inh.size();
+    sh->flags = (tt_elevated || tt_spawn_elevate) ? TT_SPAWN_ELEVATED : 0;
     uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
     for (tt_inherit_entry &e : inh) if (e.path_off) e.path_off = paths_base + e.path_off - 1;
     if (!inh.empty()) memcpy((BYTE *)sh + inh_off, inh.data(), inh.size() * sizeof(tt_inherit_entry));
