@@ -77,7 +77,7 @@ struct POINT2F { FLOAT x, y; };
 struct BEZIER { POINT2F p1, p2, p3; };
 struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
 struct RECT_ { LONG left, top, right, bottom; };
-static_assert(sizeof(DWRITE_GLYPH_RUN_) == 48 && sizeof(LOGFONTW_) == 92, "DirectWrite layouts");
+TT_ASSERT64(sizeof(DWRITE_GLYPH_RUN_) == 48 && sizeof(LOGFONTW_) == 92, "DirectWrite layouts");
 
 struct IDWriteGeometrySink : tt::IUnknown {   /* ID2D1SimplifiedGeometrySink, implemented by the caller */
     virtual void WINAPI SetFillMode(int mode) = 0;

@@ -3,6 +3,7 @@
  * CONTEXT offsets: Rax 0x78 Rcx 0x80 Rdx 0x88 Rbx 0x90 Rsp 0x98 Rbp 0xa0 Rsi 0xa8 Rdi 0xb0
  *                  R8 0xb8 .. R15 0xf0, Rip 0xf8, FltSave 0x100, MxCsr 0x34, EFlags 0x44
  */
+#ifdef __x86_64__
     .text
 
 /* save callee-saved + argument registers of the caller into CONTEXT at %rax (uses %r10/%r11) */
@@ -239,5 +240,200 @@ tt_longjmp:
     movdqu 0xf0(%rcx), %xmm15
     movq 0x10(%rcx), %rsp
     jmp *0x50(%rcx)
+
+
+#else   /* ======================================================================= i386 */
+/*
+ * x86: stdcall entry points that capture their caller's context and continue in C.
+ * CONTEXT offsets: Edi 0x9c Esi 0xa0 Ebx 0xa4 Edx 0xa8 Ecx 0xac Eax 0xb0 Ebp 0xb4 Eip 0xb8
+ *                  SegCs 0xbc EFlags 0xc0 Esp 0xc4 SegSs 0xc8, segments Gs 0x8c Fs 0x90 Es 0x94 Ds 0x98
+ */
+    .text
+
+/* fill the CONTEXT at %eax with the current registers (Eip/Esp are fixed up by the caller);
+ * clobbers %ecx */
+.macro SAVE32
+    movl $0x10007, 0x00(%eax)          /* CONTEXT_FULL */
+    movl %edi, 0x9c(%eax)
+    movl %esi, 0xa0(%eax)
+    movl %ebx, 0xa4(%eax)
+    movl %edx, 0xa8(%eax)
+    movl %ebp, 0xb4(%eax)
+    pushfl
+    popl 0xc0(%eax)
+    xorl %ecx, %ecx
+    movw %cs, %cx;  movl %ecx, 0xbc(%eax)
+    movw %ss, %cx;  movl %ecx, 0xc8(%eax)
+    movw %ds, %cx;  movl %ecx, 0x98(%eax)
+    movw %es, %cx;  movl %ecx, 0x94(%eax)
+    movw %fs, %cx;  movl %ecx, 0x90(%eax)
+    movw %gs, %cx;  movl %ecx, 0x8c(%eax)
+.endm
+
+/* void WINAPI RtlCaptureContext(CONTEXT *) */
+    .globl tt_RtlCaptureContext
+    .type tt_RtlCaptureContext, @function
+tt_RtlCaptureContext:
+    pushl %eax
+    movl 8(%esp), %eax
+    movl %ecx, 0xac(%eax)
+    popl %ecx                          /* the caller's eax */
+    movl %ecx, 0xb0(%eax)
+    pushl %ecx
+    SAVE32
+    movl 0xac(%eax), %ecx              /* restore ecx */
+    movl 4(%esp), %edx
+    movl %edx, 0xb8(%eax)              /* Eip: the return address */
+    leal 12(%esp), %edx
+    movl %edx, 0xc4(%eax)              /* Esp after "ret 4" */
+    movl 0xa8(%eax), %edx
+    popl %eax
+    ret $4
+
+/* noreturn: jump into a context (cdecl, CONTEXT * at 4(%esp)). Restores the integer and
+ * control registers; the FPU/SSE state is restored by the C caller beforehand. */
+    .globl tt_restore_context32
+    .type tt_restore_context32, @function
+tt_restore_context32:
+    movl 4(%esp), %eax
+    movl 0xc4(%eax), %edx
+    subl $20, %edx                     /* [eax][ecx][edx][eflags][eip] below the target esp */
+    movl 0xb0(%eax), %ecx; movl %ecx, 0(%edx)
+    movl 0xac(%eax), %ecx; movl %ecx, 4(%edx)
+    movl 0xa8(%eax), %ecx; movl %ecx, 8(%edx)
+    movl 0xc0(%eax), %ecx; movl %ecx, 12(%edx)
+    movl 0xb8(%eax), %ecx; movl %ecx, 16(%edx)
+    movl 0x9c(%eax), %edi
+    movl 0xa0(%eax), %esi
+    movl 0xa4(%eax), %ebx
+    movl 0xb4(%eax), %ebp
+    movl %edx, %esp
+    popl %eax
+    popl %ecx
+    popl %edx
+    popfl
+    ret
+
+/* a CONTEXT on the stack for the stdcall entries below: 0x2d0 bytes (0x2cc rounded) */
+#define CTX 0x2d0
+
+/* void WINAPI RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
+    .globl tt_RaiseException
+    .type tt_RaiseException, @function
+tt_RaiseException:
+    subl $CTX, %esp
+    movl %eax, 0xb0(%esp)
+    movl %ecx, 0xac(%esp)
+    movl %esp, %eax
+    SAVE32
+    movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)     /* Eip: our return address */
+    leal CTX+20(%esp), %ecx; movl %ecx, 0xc4(%esp)     /* Esp after "ret 16" */
+    movl %esp, %eax
+    pushl %eax                                         /* ctx */
+    pushl CTX+16+4(%esp)                               /* args */
+    pushl CTX+12+8(%esp)                               /* nargs */
+    pushl CTX+8+12(%esp)                               /* flags */
+    pushl CTX+4+16(%esp)                               /* code */
+    call tt_raise_exception_impl32                     /* does not return */
+    ud2
+
+/* void WINAPI RtlRaiseException(EXCEPTION_RECORD *rec) */
+    .globl tt_RtlRaiseException
+    .type tt_RtlRaiseException, @function
+tt_RtlRaiseException:
+    subl $CTX, %esp
+    movl %eax, 0xb0(%esp)
+    movl %ecx, 0xac(%esp)
+    movl %esp, %eax
+    SAVE32
+    movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)
+    leal CTX+8(%esp), %ecx;  movl %ecx, 0xc4(%esp)     /* Esp after "ret 4" */
+    movl %esp, %eax
+    pushl %eax
+    pushl CTX+4+4(%esp)
+    call tt_rtl_raise_impl32
+    ud2
+
+/* void WINAPI RtlUnwind(void *frame, void *ip, EXCEPTION_RECORD *rec, void *retval):
+ * calls the handlers of the frames above 'frame' with EXCEPTION_UNWINDING, removes them from
+ * fs:[0] and returns to the caller with eax = retval (callee-saved registers as they were) */
+    .globl tt_RtlUnwind
+    .type tt_RtlUnwind, @function
+tt_RtlUnwind:
+    subl $CTX, %esp
+    movl %eax, 0xb0(%esp)
+    movl %ecx, 0xac(%esp)
+    movl %esp, %eax
+    SAVE32
+    movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)
+    leal CTX+20(%esp), %ecx; movl %ecx, 0xc4(%esp)     /* Esp after "ret 16" */
+    movl %esp, %eax
+    pushl %eax
+    pushl CTX+16+4(%esp)
+    pushl CTX+12+8(%esp)
+    pushl CTX+8+12(%esp)
+    pushl CTX+4+16(%esp)
+    call tt_rtl_unwind_impl32
+    ud2
+
+/* MSVC x86 jmp_buf: Ebp, Ebx, Edi, Esi, Esp, Eip, Registration, TryLevel, Cookie, UnwindFunc, ... */
+    .globl tt__setjmp
+    .type tt__setjmp, @function
+tt__setjmp:
+    movl 4(%esp), %ecx
+    movl %ebp, 0(%ecx)
+    movl %ebx, 4(%ecx)
+    movl %edi, 8(%ecx)
+    movl %esi, 12(%ecx)
+    leal 4(%esp), %eax
+    movl %eax, 16(%ecx)                /* esp after the (cdecl) return */
+    movl (%esp), %eax
+    movl %eax, 20(%ecx)
+    movl %fs:0, %eax
+    movl %eax, 24(%ecx)
+    movl $0, 28(%ecx)
+    movl $0, 32(%ecx)
+    xorl %eax, %eax
+    ret
+
+/* int _setjmp3(jmp_buf, int count, ...): the same, with the "VC20" cookie */
+    .globl tt__setjmp3
+    .type tt__setjmp3, @function
+tt__setjmp3:
+    movl 4(%esp), %ecx
+    movl %ebp, 0(%ecx)
+    movl %ebx, 4(%ecx)
+    movl %edi, 8(%ecx)
+    movl %esi, 12(%ecx)
+    leal 4(%esp), %eax
+    movl %eax, 16(%ecx)
+    movl (%esp), %eax
+    movl %eax, 20(%ecx)
+    movl %fs:0, %eax
+    movl %eax, 24(%ecx)
+    movl $-1, 28(%ecx)
+    movl $0x56433230, 32(%ecx)
+    movl $0, 36(%ecx)
+    xorl %eax, %eax
+    ret
+
+/* void longjmp(jmp_buf, int): back to the setjmp frame; SEH frames registered since are dropped */
+    .globl tt_longjmp
+    .type tt_longjmp, @function
+tt_longjmp:
+    movl 4(%esp), %ecx
+    movl 8(%esp), %eax
+    testl %eax, %eax
+    jnz 1f
+    incl %eax
+1:  movl 24(%ecx), %edx
+    movl %edx, %fs:0
+    movl 0(%ecx), %ebp
+    movl 4(%ecx), %ebx
+    movl 8(%ecx), %edi
+    movl 12(%ecx), %esi
+    movl 16(%ecx), %esp
+    jmp *20(%ecx)
+#endif
 
     .section .note.GNU-stack,"",@progbits

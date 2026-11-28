@@ -544,7 +544,7 @@ TT_EXPORTS("dbghelp", dbghelp,
 static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov) { (void)h; (void)c; (void)i; (void)in; (void)o; (void)on; (void)ov; if (r) *r = 0; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
 static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
 {
-    if (h == (HANDLE)(LONG_PTR)-2) { void (WINAPI *cap)(CONTEXT *) = ((void (__attribute__((ms_abi)) *)(CONTEXT*))tt_builtin_lookup("kernel32", "RtlCaptureContext")); DWORD f = c->ContextFlags; cap(c); c->ContextFlags = f; return TRUE; }
+    if (h == (HANDLE)(LONG_PTR)-2) { void (WINAPI *cap)(CONTEXT *) = ((void (WINAPI *)(CONTEXT*))tt_builtin_lookup("kernel32", "RtlCaptureContext")); DWORD f = c->ContextFlags; cap(c); c->ContextFlags = f; return TRUE; }
     extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
     return tt_thread_context(h, c, false);
 }
@@ -592,23 +592,23 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PMC *c, DWORD n)
     return TRUE;
 }
 typedef unsigned (WINAPI *beginthread_fn)(void *);
-static WINAPI uintptr_t tt__beginthreadex(void *sec, unsigned stack, beginthread_fn fn, void *arg, unsigned flags, unsigned *tid)
+static CDECL uintptr_t tt__beginthreadex(void *sec, unsigned stack, beginthread_fn fn, void *arg, unsigned flags, unsigned *tid)
 {
-    HANDLE (WINAPI *ct)(void *, SIZE_T, void *, void *, DWORD, DWORD *) = ((void* (__attribute__((ms_abi)) *)(void*, SIZE_T, void*, void*, DWORD, DWORD*))tt_builtin_lookup("kernel32", "CreateThread"));
+    HANDLE (WINAPI *ct)(void *, SIZE_T, void *, void *, DWORD, DWORD *) = ((void* (WINAPI *)(void*, SIZE_T, void*, void*, DWORD, DWORD*))tt_builtin_lookup("kernel32", "CreateThread"));
     DWORD t = 0; HANDLE h = ct(sec, stack, (void *)fn, arg, flags, &t);
     if (tid) *tid = t;
     return (uintptr_t)h;
 }
-static WINAPI void tt__endthreadex(unsigned code) { void (WINAPI *et)(DWORD) = ((void (__attribute__((ms_abi)) *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread")); et(code); }
-static WINAPI uintptr_t tt__beginthread(void (WINAPI *fn)(void *), unsigned stack, void *arg) { return tt__beginthreadex(NULL, stack, (beginthread_fn)(void *)fn, arg, 0, NULL); }
-static WINAPI void tt__endthread(void) { tt__endthreadex(0); }
-static WINAPI void tt__assert(const char *m, const char *f, unsigned l) { tt_log("assertion failed: %s (%s:%u)\n", m, f, l); tt_exit_process(3); }
-static WINAPI void tt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { char *a = tt_w2u(m, -1), *b = tt_w2u(f, -1); tt__assert(a, b, l); }
-static WINAPI int64_t tt__filelengthi64(int fd) { struct stat st; return fstat(fd, &st) ? -1 : st.st_size; }
-static WINAPI LONG tt__filelength(int fd) { return (LONG)tt__filelengthi64(fd); }
-static WINAPI int tt_wcscoll(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return *a - *b; }
-static WINAPI size_t tt_wcsxfrm(WCHAR *d, const WCHAR *s, size_t n) { size_t l = tt_wcslen(s); if (d && n) { size_t c = l < n ? l + 1 : n; memcpy(d, s, c * 2); } return l; }
-static WINAPI size_t tt_wcsftime(WCHAR *d, size_t n, const WCHAR *f, const struct tm *t)
+static CDECL void tt__endthreadex(unsigned code) { void (WINAPI *et)(DWORD) = ((void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread")); et(code); }
+static CDECL uintptr_t tt__beginthread(void (WINAPI *fn)(void *), unsigned stack, void *arg) { return tt__beginthreadex(NULL, stack, (beginthread_fn)(void *)fn, arg, 0, NULL); }
+static CDECL void tt__endthread(void) { tt__endthreadex(0); }
+static CDECL void tt__assert(const char *m, const char *f, unsigned l) { tt_log("assertion failed: %s (%s:%u)\n", m, f, l); tt_exit_process(3); }
+static CDECL void tt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { char *a = tt_w2u(m, -1), *b = tt_w2u(f, -1); tt__assert(a, b, l); }
+static CDECL int64_t tt__filelengthi64(int fd) { struct stat st; return fstat(fd, &st) ? -1 : st.st_size; }
+static CDECL LONG tt__filelength(int fd) { return (LONG)tt__filelengthi64(fd); }
+static CDECL int tt_wcscoll(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return *a - *b; }
+static CDECL size_t tt_wcsxfrm(WCHAR *d, const WCHAR *s, size_t n) { size_t l = tt_wcslen(s); if (d && n) { size_t c = l < n ? l + 1 : n; memcpy(d, s, c * 2); } return l; }
+static CDECL size_t tt_wcsftime(WCHAR *d, size_t n, const WCHAR *f, const struct tm *t)
 {
     char *fa = tt_w2u(f, -1), buf[1024];
     size_t r = strftime(buf, sizeof buf, fa, t); free(fa);
@@ -616,9 +616,9 @@ static WINAPI size_t tt_wcsftime(WCHAR *d, size_t n, const WCHAR *f, const struc
     return (size_t)tt_utf8_to_utf16(buf, (int)r, d, (int)n);
 }
 extern void *tt_builtin_lookup(const char *, const char *);
-static WINAPI WCHAR tt_getwc(void *f) { WCHAR (WINAPI *g)(void *) = ((WCHAR (__attribute__((ms_abi)) *)(void*))tt_builtin_lookup("msvcrt", "fgetwc")); return g(f); }
-static WINAPI WCHAR tt_putwc(WCHAR c, void *f) { int (WINAPI *p)(WCHAR, void *) = ((int (__attribute__((ms_abi)) *)(WCHAR, void*))tt_builtin_lookup("msvcrt", "fputwc")); return (WCHAR)p(c, f); }
-static WINAPI WCHAR tt_ungetwc(WCHAR c, void *f) { int (WINAPI *u)(int, void *) = ((int (__attribute__((ms_abi)) *)(int, void*))tt_builtin_lookup("msvcrt", "ungetc")); return u(c, f) < 0 ? 0xFFFF : c; }
+static CDECL WCHAR tt_getwc(void *f) { WCHAR (CDECL *g)(void *) = ((WCHAR (CDECL *)(void*))tt_builtin_lookup("msvcrt", "fgetwc")); return g(f); }
+static CDECL WCHAR tt_putwc(WCHAR c, void *f) { int (CDECL *p)(WCHAR, void *) = ((int (CDECL *)(WCHAR, void*))tt_builtin_lookup("msvcrt", "fputwc")); return (WCHAR)p(c, f); }
+static CDECL WCHAR tt_ungetwc(WCHAR c, void *f) { int (CDECL *u)(int, void *) = ((int (CDECL *)(int, void*))tt_builtin_lookup("msvcrt", "ungetc")); return u(c, f) < 0 ? 0xFFFF : c; }
 
 TT_EXPORTS("kernel32", k32extra,
     TT_X(DeviceIoControl), TT_X(GetThreadContext), TT_X(SetThreadContext), TT_X(OpenProcess), TT_X(ProcessIdToSessionId),

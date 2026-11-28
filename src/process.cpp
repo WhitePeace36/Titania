@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <asm/prctl.h>
+#include <asm/ldt.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -419,10 +420,43 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
 
 /* ------------------------------------------------------------------ TEB / PEB */
 
+#ifdef __x86_64__
 static void set_gs(void *teb)
 {
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb) != 0) { perror("arch_prctl(ARCH_SET_GS)"); abort(); }
 }
+/* async-signal-safe: does this thread have a TEB (a Windows thread)? */
+bool tt_thread_has_teb(void)
+{
+    unsigned long gs = 0;
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
+    return gs != 0;
+}
+#else
+/* 32-bit: the TEB is reached through %fs (glibc uses %gs). Each thread gets its own copy of a
+ * GDT TLS entry (set_thread_area) whose base is its TEB; the selector goes into %fs. */
+static int teb_gdt_entry = -1;
+static void set_gs(void *teb)
+{
+    struct user_desc d;
+    memset(&d, 0, sizeof d);
+    d.entry_number = (unsigned)__atomic_load_n(&teb_gdt_entry, __ATOMIC_ACQUIRE);
+    d.base_addr = (unsigned)(uintptr_t)teb;
+    d.limit = TEB_SIZE - 1;
+    d.seg_32bit = 1;
+    d.useable = 1;
+    if (syscall(SYS_set_thread_area, &d) != 0) { perror("set_thread_area"); abort(); }
+    __atomic_store_n(&teb_gdt_entry, (int)d.entry_number, __ATOMIC_RELEASE);
+    unsigned short sel = (unsigned short)((d.entry_number << 3) | 3);
+    __asm__ volatile("movw %0, %%fs" : : "r"(sel));
+}
+bool tt_thread_has_teb(void)
+{
+    unsigned short fs;
+    __asm__ volatile("movw %%fs, %0" : "=r"(fs));
+    return fs != 0;
+}
+#endif
 
 static void peb_init(void)
 {
@@ -516,9 +550,7 @@ tt_thread *tt_thread_setup(void *sb, void *sl)
 /* Foreign host threads (driver/audio threads) that call into PE code get a TEB on demand. */
 tt_thread *tt_ensure_thread(void)
 {
-    unsigned long gs = 0;
-    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
-    if (gs) return tt_current();
+    if (tt_thread_has_teb()) return tt_current();
     tt_thread *t = tt_thread_setup(NULL, NULL);
     extern tt_object *tt_thread_object_new(tt_thread *t);
     t->handle_obj = tt_thread_object_new(t);
@@ -589,9 +621,7 @@ static long futex_op(void *a, int op, int v, const struct timespec *t) { return 
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
     (void)sig; (void)si;
-    unsigned long gs = 0;
-    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
-    if (!gs) return;   /* not a Titania thread */
+    if (!tt_thread_has_teb()) return;   /* not a Titania thread */
     if (tt_nosuspend) { tt_suspend_pending = 1; return; }   /* stops when it leaves the region */
     int saved_errno = errno;
     tt_thread *t = tt_current();
@@ -702,12 +732,8 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     if (!set) { DWORD f = c->ContextFlags; memcpy(c, t->susp_ctx, sizeof *c); c->ContextFlags = f; }
     else {
         DWORD f = c->ContextFlags; CONTEXT *s = t->susp_ctx;
-        if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { s->Rip = c->Rip; s->Rsp = c->Rsp; s->EFlags = c->EFlags; s->Rbp = c->Rbp; }
-        if ((f & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
-            s->Rax = c->Rax; s->Rcx = c->Rcx; s->Rdx = c->Rdx; s->Rbx = c->Rbx; s->Rbp = c->Rbp; s->Rsi = c->Rsi; s->Rdi = c->Rdi;
-            s->R8 = c->R8; s->R9 = c->R9; s->R10 = c->R10; s->R11 = c->R11; s->R12 = c->R12; s->R13 = c->R13; s->R14 = c->R14; s->R15 = c->R15;
-        }
-        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) { memcpy(&s->FltSave, &c->FltSave, 512); s->MxCsr = c->MxCsr; }
+        extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+        tt_context_copy(s, c, f);
         s->ContextFlags = f;
         t->susp_dirty = true;
     }
@@ -937,9 +963,45 @@ static void *win_main_thread(void *p)
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
     tt_process_attach_all();
     TT_TRACE("calling entry point %p\n", m->entry);
-    int (WINAPI *entry)(void *) = ((int (__attribute__((ms_abi)) *)(void*))m->entry);
+    int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))m->entry);
     int code = entry(tt_peb);
     tt_exit_process(code);
+}
+
+/* A program of the other architecture runs in the other runtime: the 64-bit titania hands 32-bit
+ * programs to the 32-bit one (and back). .NET IL-only images stay in the 64-bit runtime, which
+ * maps them as PE32+. Found through TITANIA32/TITANIA64, then next to this binary
+ * ("titania32" / "titania"), then in the build tree (build32/titania, build/titania). */
+static void run_in_other_runtime(char **argv, const char *exe)
+{
+    int fd = open(exe, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    uint8_t h[1024]; ssize_t n = read(fd, h, sizeof h); close(fd);
+    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return;
+    uint32_t pe = *(uint32_t *)(h + 0x3C);
+    if (pe + 24 + 0xE0 > (uint32_t)n || memcmp(h + pe, "PE\0\0", 4)) return;
+    uint16_t machine = *(uint16_t *)(h + pe + 4);
+    const uint8_t *oh = h + pe + 24;
+    bool managed = machine == 0x14C && *(uint16_t *)oh == 0x10B && *(uint32_t *)(oh + 96 + 14 * 8) != 0;   /* CLR header */
+    bool other = TT_64 ? (machine == 0x14C && !managed) : machine == 0x8664;
+    if (!other) return;
+    const char *env = getenv(TT_64 ? "TITANIA32" : "TITANIA64");
+    char self[PATH_MAX], cand[3][PATH_MAX];
+    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (sl <= 0) return;
+    self[sl] = 0;
+    char *slash = strrchr(self, '/'); *slash = 0;
+    snprintf(cand[0], PATH_MAX, "%s", env ? env : "");
+    snprintf(cand[1], PATH_MAX, "%s/%s", self, TT_64 ? "titania32" : "titania");
+    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "build32" : "build");
+    for (auto &c : cand) {
+        if (!c[0] || access(c, X_OK)) continue;
+        argv[0] = c;
+        execv(c, argv);
+    }
+    fprintf(stderr, "titania: %s is a %d-bit program and the %d-bit runtime was not found (make %s; or set %s)\n", exe,
+            TT_64 ? 32 : 64, TT_64 ? 32 : 64, TT_64 ? "all32" : "all", TT_64 ? "TITANIA32" : "TITANIA64");
+    exit(2);
 }
 
 int main(int argc, char **argv)
@@ -948,7 +1010,7 @@ int main(int argc, char **argv)
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;
         else if (!strcmp(argv[ai], "--imports")) tt_list_imports = true;
-        else if (!strcmp(argv[ai], "--version")) { printf("titania 0.1.0 (x86-64, Wayland-only)\n"); return 0; }
+        else if (!strcmp(argv[ai], "--version")) { printf("titania 0.1.0 (%s, Wayland-only)\n", TT_64 ? "x86-64" : "i386"); return 0; }
         else if (!strcmp(argv[ai], "--")) { ai++; break; }
         else break;
         ai++;
@@ -962,6 +1024,7 @@ int main(int argc, char **argv)
     }
     exe_path = argv[ai];
     if (access(exe_path, R_OK) != 0) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; }
+    run_in_other_runtime(argv, exe_path);
     signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */
     /* TITANIA_ABORT_AFTER=<seconds>: after that long, log every Windows thread's stack
      * (module+offset frames) and dump core (host stacks through coredumpctl; gdb cannot attach) */

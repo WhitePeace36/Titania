@@ -27,7 +27,7 @@ typedef struct {
     DWORD cbSize; ULONG fMask; HWND hwnd; LPCWSTR lpVerb, lpFile, lpParameters, lpDirectory; int nShow;
     HINSTANCE hInstApp; void *lpIDList; LPCWSTR lpClass; HANDLE hkeyClass; DWORD dwHotKey; HANDLE hIcon; HANDLE hProcess;
 } SEIW;
-static_assert(sizeof(SEIW) == 112, "SHELLEXECUTEINFOW layout");
+TT_ASSERT64(sizeof(SEIW) == 112, "SHELLEXECUTEINFOW layout");
 #define SEE_MASK_NOCLOSEPROCESS 0x40
 
 static void *reap(void *p) { int st; waitpid((pid_t)(intptr_t)p, &st, 0); return nullptr; }

@@ -1,18 +1,29 @@
 # Titania - Wayland-native Windows compatibility runtime (x86-64 Linux)
 CC      ?= gcc
 CXX     ?= g++
+# ARCH=i386 builds the 32-bit runtime (build32/titania) for 32-bit PE programs; the 64-bit
+# titania starts it for them. Headers are shared, libraries come from /usr/lib32.
+ARCH    ?= x86_64
+ifeq ($(ARCH),i386)
+BUILD   := build32
+ARCHFLAGS := -m32 -march=i686 -msse2 -mfpmath=sse -mincoming-stack-boundary=2
+PKGLIBS := PKG_CONFIG_LIBDIR=/usr/lib32/pkgconfig:/usr/share/pkgconfig pkg-config
+else
 BUILD   := build
+ARCHFLAGS := -mcx16
+PKGLIBS := pkg-config
+endif
 WLPROTO := $(shell pkg-config --variable=pkgdatadir wayland-protocols)
 WLSCAN  := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/null || echo wayland-scanner)
 
 CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
-           -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE -mcx16 -fasynchronous-unwind-tables \
+           -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) -fasynchronous-unwind-tables \
            $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics $(COMMON)
-LDLIBS  += -lpthread -lm -ldl $(shell pkg-config --libs wayland-client xkbcommon libpulse libcrypto libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1)
+LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libpulse libcrypto libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1)
 
 # Wayland protocols used by the windowing layer (all standard or staging; see docs/ARCHITECTURE.md)
 PROTOCOLS := \
@@ -39,6 +50,8 @@ SRCS := $(wildcard src/*.cpp)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
 
 all: $(BUILD)/titania
+all32:
+	$(MAKE) ARCH=i386 all
 
 $(BUILD)/titania: $(OBJS)
 	$(CXX) -o $@ $^ $(LDLIBS)
@@ -47,7 +60,7 @@ $(BUILD)/%.o: src/%.cpp $(wildcard include/*.h) $(PROTO_H) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 $(BUILD)/seh_asm.o: src/seh_asm.S | $(BUILD)
-	$(CC) -c -o $@ $<
+	$(CC) $(ARCHFLAGS) -c -o $@ $<
 
 # Vulkan bridge thunks are generated from the vendored Vulkan headers (third_party/vulkan)
 VK_CORE := third_party/vulkan/vulkan/vulkan_core.h

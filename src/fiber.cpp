@@ -12,12 +12,18 @@
 #include "titania.h"
 #include <sys/mman.h>
 
+#ifdef __x86_64__
 #define TEB_FiberData    0x020
 #define TEB_SameTebFlags 0x17EE   /* bit 2: HasFiberData (IsThreadAFiber) */
+#else
+#define TEB_FiberData    0x010
+#define TEB_SameTebFlags 0xFCA
+#endif
 
 struct tt_fiber {
     void *param;                  /* first: GetFiberData() reads *(void **)GetCurrentFiber() */
     void *rsp;                    /* saved stack pointer while not running */
+    void *seh;                    /* x86: the fiber's fs:[0] SEH chain while not running */
     void *stack_base, *stack_limit, *dealloc;
     size_t alloc_size;            /* 0 for a converted thread (its stack is not ours) */
     void (WINAPI *proc)(void *);
@@ -33,6 +39,7 @@ extern void tt_fls_destroy(void **values);
 
 /* rdi: where to store the old stack pointer, rsi: the new one. Frame: [rsp] MXCSR, [rsp+4] x87 CW,
  * then r15, r14, r13, r12, rbx, rbp, return address. */
+#ifdef __x86_64__
 __asm__(
     ".text\n"
     ".globl tt_fiber_switch\n"
@@ -68,6 +75,41 @@ __asm__(
     "    call tt_fiber_entry\n"
     "    ud2\n"
     ".size tt_fiber_trampoline, .-tt_fiber_trampoline\n");
+#else
+__asm__(
+    ".text\n"
+    ".globl tt_fiber_switch\n"
+    ".type tt_fiber_switch, @function\n"
+    "tt_fiber_switch:\n"            /* cdecl (void **save_esp, void *new_esp) */
+    "    movl 4(%esp), %eax\n"
+    "    movl 8(%esp), %edx\n"
+    "    pushl %ebp\n"
+    "    pushl %ebx\n"
+    "    pushl %esi\n"
+    "    pushl %edi\n"
+    "    subl $8, %esp\n"
+    "    stmxcsr (%esp)\n"
+    "    fnstcw 4(%esp)\n"
+    "    movl %esp, (%eax)\n"
+    "    movl %edx, %esp\n"
+    "    ldmxcsr (%esp)\n"
+    "    fldcw 4(%esp)\n"
+    "    addl $8, %esp\n"
+    "    popl %edi\n"
+    "    popl %esi\n"
+    "    popl %ebx\n"
+    "    popl %ebp\n"
+    "    ret\n"
+    ".size tt_fiber_switch, .-tt_fiber_switch\n"
+    /* first switch into a new fiber lands here with the fiber in edi */
+    ".globl tt_fiber_trampoline\n"
+    ".type tt_fiber_trampoline, @function\n"
+    "tt_fiber_trampoline:\n"
+    "    pushl %edi\n"
+    "    call tt_fiber_entry\n"
+    "    ud2\n"
+    ".size tt_fiber_trampoline, .-tt_fiber_trampoline\n");
+#endif
 
 /* a fiber procedure that returns ends the thread, as on Windows */
 extern "C" __attribute__((noreturn, used)) void tt_fiber_entry(tt_fiber *f)
@@ -122,6 +164,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     f->stack_limit = mem + 4096; f->stack_base = mem + size;
     /* the initial frame tt_fiber_switch pops: after its ret the stack is 16-byte aligned, as the
      * call in the trampoline needs */
+#ifdef __x86_64__
     uint64_t *sp = (uint64_t *)(mem + size - 64);            /* (base - 64) + 64 = base: aligned */
     ((uint32_t *)sp)[0] = 0x1F80;                            /* MXCSR default */
     ((uint16_t *)sp)[2] = 0x027F;                            /* x87 control word default */
@@ -129,6 +172,14 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     sp[4] = (uint64_t)(uintptr_t)f;                          /* r12: the fiber */
     sp[5] = 0; sp[6] = 0;                                    /* rbx rbp */
     sp[7] = (uint64_t)(uintptr_t)tt_fiber_trampoline;        /* return address */
+#else
+    uint32_t *sp = (uint32_t *)(mem + size - 64);
+    sp[0] = 0x1F80; ((uint16_t *)sp)[2] = 0x027F;            /* MXCSR, x87 control word */
+    sp[2] = (uint32_t)(uintptr_t)f;                          /* edi: the fiber */
+    sp[3] = 0; sp[4] = 0; sp[5] = 0;                         /* esi ebx ebp */
+    sp[6] = (uint32_t)(uintptr_t)tt_fiber_trampoline;        /* return address */
+    f->seh = (void *)(intptr_t)-1;                           /* empty SEH chain */
+#endif
     f->rsp = sp;
     return f;
 }
@@ -147,6 +198,10 @@ static WINAPI void tt_SwitchToFiber(void *target)
     tt_thread *t = tt_current();
     t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
     TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
+#ifndef __x86_64__   /* each fiber has its own SEH chain */
+    from->seh = TEB_FIELD(void *, TEB_ExceptionList);
+    TEB_FIELD(void *, TEB_ExceptionList) = to->seh;
+#endif
     tt_fiber_switch(&from->rsp, to->rsp);
 }
 static WINAPI void tt_DeleteFiber(void *fiber)

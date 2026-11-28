@@ -498,12 +498,12 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
     return r;
 }
-static WINAPI int tt_wnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, ...) { __builtin_ms_va_list ap; __builtin_ms_va_start(ap, fmt); int r = tt_wvnsprintfW(buf, cap, fmt, (uint64_t *)ap); __builtin_ms_va_end(ap); return r; }
-static WINAPI int tt_wnsprintfA(char *buf, int cap, const char *fmt, ...) { __builtin_ms_va_list ap; __builtin_ms_va_start(ap, fmt); int r = tt_wvnsprintfA(buf, cap, fmt, (uint64_t *)ap); __builtin_ms_va_end(ap); return r; }
+static CDECL int tt_wnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfW(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_wnsprintfA(char *buf, int cap, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfA(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static WINAPI int tt_wvsprintfW(WCHAR *buf, const WCHAR *fmt, uint64_t *ap) { int r = tt_wvnsprintfW(buf, 1024, fmt, ap); return r < 0 ? (int)tt_wcslen(buf) : r; }
 static WINAPI int tt_wvsprintfA(char *buf, const char *fmt, uint64_t *ap) { int r = tt_wvnsprintfA(buf, 1024, fmt, ap); return r < 0 ? (int)strlen(buf) : r; }
-static WINAPI int tt_wsprintfW(WCHAR *buf, const WCHAR *fmt, ...) { __builtin_ms_va_list ap; __builtin_ms_va_start(ap, fmt); int r = tt_wvsprintfW(buf, fmt, (uint64_t *)ap); __builtin_ms_va_end(ap); return r; }
-static WINAPI int tt_wsprintfA(char *buf, const char *fmt, ...) { __builtin_ms_va_list ap; __builtin_ms_va_start(ap, fmt); int r = tt_wvsprintfA(buf, fmt, (uint64_t *)ap); __builtin_ms_va_end(ap); return r; }
+static CDECL int tt_wsprintfW(WCHAR *buf, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfW(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_wsprintfA(char *buf, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfA(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 
 /* ------------------------------------------------------------------ SH* registry helpers */
 

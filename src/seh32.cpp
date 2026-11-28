@@ -1,0 +1,319 @@
+/*
+ * Structured exception handling for 32-bit programs (titania built with ARCH=i386).
+ *
+ * x86 SEH is frame based: each function with a handler pushes an EXCEPTION_REGISTRATION_RECORD
+ * { Next, Handler } and links it at fs:[0]; the chain ends with (void *)-1. Dispatch walks the
+ * chain calling each handler (__cdecl) with the record, the frame and the context:
+ *   ExceptionContinueExecution  resume at the (possibly modified) context
+ *   ExceptionContinueSearch     try the next frame
+ * A handler that takes the exception unwinds with RtlUnwind(frame, ...): every handler above the
+ * target is called again with EXCEPTION_UNWINDING, removed from the chain, and RtlUnwind returns
+ * to its caller (MSVC's _global_unwind2 / __CxxFrameHandler then jump into the __except block or
+ * catch funclet themselves).
+ *
+ *  - Hardware faults arrive as signals; the record and context are built on the faulting
+ *    thread's stack and the dispatch runs there (not on the signal stack), as on x64.
+ *  - Vectored handlers run before the frame handlers; continue handlers after a resume.
+ *  - RaiseException/RtlRaiseException/RtlUnwind/RtlCaptureContext are in seh_asm.S: they
+ *    capture the caller's registers, then continue in the *_impl32 functions below.
+ *  - Unhandled: the SetUnhandledExceptionFilter filter, then the process ends with the code.
+ */
+#ifndef __x86_64__
+#include "titania.h"
+#include <signal.h>
+#include <ucontext.h>
+#include <dlfcn.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define EXCEPTION_NONCONTINUABLE 0x01
+#define EXCEPTION_UNWINDING      0x02
+#define EXCEPTION_EXIT_UNWIND    0x04
+#define EXCEPTION_STACK_INVALID  0x08
+#define STATUS_UNWIND            0xC0000027u
+#define STATUS_INVALID_DISPOSITION 0xC0000026u
+#define STATUS_NONCONTINUABLE_EXCEPTION_ 0xC0000025u
+#define REG_END ((EXCEPTION_REGISTRATION_RECORD *)(intptr_t)-1)
+
+extern "C" WINAPI void tt_RtlCaptureContext(CONTEXT *);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+extern "C" WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
+extern "C" WINAPI void tt_RtlUnwind(void *, void *, EXCEPTION_RECORD *, void *);
+extern "C" void __attribute__((noreturn)) tt_restore_context32(CONTEXT *);
+extern "C" CDECL int tt__setjmp(void *);
+extern "C" CDECL int tt__setjmp3(void *, int, ...);
+extern "C" CDECL void tt_longjmp(void *, int);
+
+/* ------------------------------------------------------------------ vectored handlers */
+
+typedef LONG (WINAPI *veh_fn)(EXCEPTION_POINTERS *);
+struct veh { veh_fn fn; veh *next; };
+static veh *veh_list, *vch_list;
+static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
+static veh_fn top_filter;
+
+static void *add_veh(veh **list, ULONG first, veh_fn fn)
+{
+    veh *v = (veh *)calloc(1, sizeof *v);
+    v->fn = fn;
+    pthread_mutex_lock(&veh_lock);
+    if (first || !*list) { v->next = *list; *list = v; }
+    else { veh *t = *list; while (t->next) t = t->next; t->next = v; }
+    pthread_mutex_unlock(&veh_lock);
+    return v;
+}
+static ULONG remove_veh(veh **list, void *h)
+{
+    pthread_mutex_lock(&veh_lock);
+    for (veh **p = list; *p; p = &(*p)->next)
+        if (*p == h) { *p = ((veh *)h)->next; pthread_mutex_unlock(&veh_lock); free(h); return 1; }
+    pthread_mutex_unlock(&veh_lock);
+    return 0;
+}
+static LONG call_veh(veh *list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    EXCEPTION_POINTERS ep = { rec, ctx };
+    for (veh *v = list; v; v = v->next) if (v->fn(&ep) == -1) return -1;
+    return 0;
+}
+static WINAPI void *tt_AddVectoredExceptionHandler(ULONG first, veh_fn fn) { return add_veh(&veh_list, first, fn); }
+static WINAPI ULONG tt_RemoveVectoredExceptionHandler(void *h) { return remove_veh(&veh_list, h); }
+static WINAPI void *tt_AddVectoredContinueHandler(ULONG first, veh_fn fn) { return add_veh(&vch_list, first, fn); }
+static WINAPI ULONG tt_RemoveVectoredContinueHandler(void *h) { return remove_veh(&vch_list, h); }
+static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { veh_fn o = top_filter; top_filter = f; return o; }
+static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep) { (void)ep; return 1; }
+
+/* ------------------------------------------------------------------ contexts */
+
+static void __attribute__((noreturn)) restore_context(CONTEXT *c)
+{
+    if ((c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS) {
+        alignas(16) uint8_t fx[512];
+        memcpy(fx, c->ExtendedRegisters, 512);
+        __asm__ volatile("fxrstor %0" : : "m"(*fx));
+    }
+    tt_restore_context32(c);
+}
+
+static EXCEPTION_REGISTRATION_RECORD *chain_head(void) { return *(EXCEPTION_REGISTRATION_RECORD **)(tt_teb() + TEB_ExceptionList); }
+static void chain_set(EXCEPTION_REGISTRATION_RECORD *r) { *(EXCEPTION_REGISTRATION_RECORD **)(tt_teb() + TEB_ExceptionList) = r; }
+static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
+{
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_StackLimit), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t a = (uintptr_t)f;
+    return !(a & 3) && (!lo || !hi || (a >= lo && a + sizeof *f <= hi));
+}
+
+/* ------------------------------------------------------------------ dispatch */
+
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    EXCEPTION_POINTERS ep = { rec, ctx };
+    if (top_filter && top_filter(&ep) == -1) restore_context(ctx);   /* EXCEPTION_CONTINUE_EXECUTION */
+    tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
+    tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
+           m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
+    if (rec->ExceptionCode == 0xC0000005u && rec->NumberParameters >= 2)
+        tt_log("  %s of address %#lx\n", rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
+               (unsigned long)rec->ExceptionInformation[1]);
+    else tt_log("\n");
+    tt_exit_process((int)rec->ExceptionCode);
+}
+
+static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    if (tt_debug) {
+        tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
+        tt_log("dispatching exception %#x at %p (%s+%#lx)\n", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
+               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
+    }
+    if (call_veh(veh_list, rec, ctx) == -1) { call_veh(vch_list, rec, ctx); restore_context(ctx); }
+    for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
+        if (!frame_ok(f)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+        void *dispatcher = nullptr;
+        EXCEPTION_DISPOSITION r = f->Handler(rec, f, ctx, &dispatcher);
+        if (r == ExceptionContinueExecution) {
+            if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
+                EXCEPTION_RECORD nr = { STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
+                tt_RtlRaiseException(&nr);
+            }
+            call_veh(vch_list, rec, ctx);
+            restore_context(ctx);
+        }
+        if (r != ExceptionContinueSearch && r != ExceptionNestedException)
+            tt_log("exception handler %p returned invalid disposition %d\n", (void *)f->Handler, r);
+    }
+    unhandled(rec, ctx);
+}
+
+extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+{
+    EXCEPTION_RECORD rec = {};
+    rec.ExceptionCode = code;
+    rec.ExceptionFlags = flags & EXCEPTION_NONCONTINUABLE;
+    rec.ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
+    if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
+    rec.NumberParameters = args ? nargs : 0;
+    for (DWORD i = 0; i < rec.NumberParameters; i++) rec.ExceptionInformation[i] = args[i];
+    dispatch_exception(&rec, ctx);
+}
+extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
+    dispatch_exception(rec, ctx);
+}
+extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx)
+{
+    (void)ip;   /* x86 RtlUnwind returns to its caller; the caller jumps to the target itself */
+    EXCEPTION_RECORD local = {};
+    if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)(uintptr_t)ctx->Eip; rec = &local; }
+    rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    while (f && f != REG_END && f != end) {
+        if (!frame_ok(f)) {
+            EXCEPTION_RECORD nr = { STATUS_INVALID_DISPOSITION, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
+            tt_RtlRaiseException(&nr);
+        }
+        void *dispatcher = nullptr;
+        f->Handler(rec, f, ctx, &dispatcher);
+        EXCEPTION_REGISTRATION_RECORD *next = f->Next;
+        chain_set(next);
+        f = next;
+    }
+    ctx->Eax = (DWORD)(uintptr_t)retval;
+    restore_context(ctx);
+}
+
+/* ------------------------------------------------------------------ signals */
+
+void tt_ucontext_to_context(const void *ucv, CONTEXT *c)
+{
+    const ucontext_t *uc = (const ucontext_t *)ucv;
+    const greg_t *g = uc->uc_mcontext.gregs;
+    memset(c, 0, sizeof *c);
+    c->ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT;
+    c->Eax = g[REG_EAX]; c->Ecx = g[REG_ECX]; c->Edx = g[REG_EDX]; c->Ebx = g[REG_EBX];
+    c->Esp = g[REG_UESP]; c->Ebp = g[REG_EBP]; c->Esi = g[REG_ESI]; c->Edi = g[REG_EDI];
+    c->Eip = g[REG_EIP]; c->EFlags = g[REG_EFL];
+    c->SegCs = g[REG_CS] & 0xffff; c->SegSs = g[REG_SS] & 0xffff; c->SegDs = g[REG_DS] & 0xffff;
+    c->SegEs = g[REG_ES] & 0xffff; c->SegFs = g[REG_FS] & 0xffff; c->SegGs = g[REG_GS] & 0xffff;
+    if (uc->uc_mcontext.fpregs) {
+        const uint8_t *fp = (const uint8_t *)uc->uc_mcontext.fpregs;
+        memcpy(&c->FloatSave, fp, 108);                       /* the FSAVE part */
+        if (*(const uint16_t *)(fp + 110) != 0xffff) {         /* magic: an FXSAVE image follows */
+            memcpy(c->ExtendedRegisters, fp + 112, 512);
+            c->ContextFlags |= CONTEXT_EXTENDED_REGISTERS;
+        }
+    }
+}
+/* SetThreadContext on a suspended thread: the parts named by ContextFlags go back into the signal frame */
+void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    greg_t *g = uc->uc_mcontext.gregs;
+    DWORD f = c->ContextFlags;
+    if ((f & CONTEXT_CONTROL) == CONTEXT_CONTROL) { g[REG_EIP] = c->Eip; g[REG_UESP] = c->Esp; g[REG_EFL] = c->EFlags; g[REG_EBP] = c->Ebp; }
+    if ((f & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
+        g[REG_EAX] = c->Eax; g[REG_ECX] = c->Ecx; g[REG_EDX] = c->Edx; g[REG_EBX] = c->Ebx; g[REG_ESI] = c->Esi; g[REG_EDI] = c->Edi;
+    }
+    if (uc->uc_mcontext.fpregs) {
+        uint8_t *fp = (uint8_t *)uc->uc_mcontext.fpregs;
+        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) memcpy(fp, &c->FloatSave, 108);
+        if ((f & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS && *(uint16_t *)(fp + 110) != 0xffff) memcpy(fp + 112, c->ExtendedRegisters, 512);
+    }
+}
+
+struct fault_frame { void *ret; EXCEPTION_RECORD *rec_arg; CONTEXT *ctx_arg; EXCEPTION_RECORD rec; CONTEXT ctx; };
+static struct sigaction prev_actions[32];
+
+/* entered with a fake return address on the faulting thread's stack (cdecl) */
+extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
+
+static bool in_host_code(uintptr_t pc)
+{
+    tt_module *m = tt_find_module_by_addr((void *)pc);
+    if (m) return m->builtin;
+    Dl_info di;
+    return dladdr((void *)pc, &di) && di.dli_fname;   /* titania itself or a host library */
+}
+static void fault_handler(int sig, siginfo_t *si, void *ucv)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    greg_t *g = uc->uc_mcontext.gregs;
+    uintptr_t pc = (uintptr_t)g[REG_EIP];
+    bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
+    if (!pe_thread || in_host_code(pc)) {
+        if (pe_thread && tt_debug) tt_log("fatal signal %d in host code at %#lx (addr %p)\n", sig, (unsigned long)pc, si->si_addr);
+        sigaction(sig, &prev_actions[sig], NULL);
+        return;
+    }
+    if (sig == SIGSEGV && ((const uint8_t *)pc)[0] == 0xCD && ((const uint8_t *)pc)[1] == 0x29) {   /* __fastfail */
+        tt_log("__fastfail(%#lx): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n", (unsigned long)g[REG_ECX]);
+        _exit((int)0xC0000409);
+    }
+    uintptr_t esp = (uintptr_t)g[REG_UESP];
+    fault_frame *ff = (fault_frame *)((esp - 512 - sizeof(fault_frame)) & ~(uintptr_t)15);
+    memset(&ff->rec, 0, sizeof ff->rec);
+    tt_ucontext_to_context(uc, &ff->ctx);
+    EXCEPTION_RECORD *rec = &ff->rec;
+    rec->ExceptionAddress = (void *)pc;
+    switch (sig) {
+    case SIGSEGV: case SIGBUS:
+        rec->ExceptionCode = 0xC0000005u;
+        rec->NumberParameters = 2;
+        rec->ExceptionInformation[0] = (g[REG_ERR] & 0x10) ? 8 : (g[REG_ERR] & 2) ? 1 : 0;
+        rec->ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
+        break;
+    case SIGILL: rec->ExceptionCode = 0xC000001Du; break;
+    case SIGFPE: rec->ExceptionCode = si->si_code == FPE_INTDIV ? 0xC0000094u : 0xC000008Eu; break;
+    case SIGTRAP:
+        rec->ExceptionCode = 0x80000003u;
+        ff->ctx.Eip--; rec->ExceptionAddress = (void *)(uintptr_t)ff->ctx.Eip;
+        rec->NumberParameters = 1;
+        break;
+    }
+    ff->ret = nullptr; ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
+    g[REG_UESP] = (greg_t)(uintptr_t)ff;
+    g[REG_EIP] = (greg_t)(uintptr_t)tt_dispatch_signal;
+}
+
+void tt_dump_thread_stacks(void) { }
+
+void tt_seh_init(void)
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = fault_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
+    for (int s : sigs) sigaction(s, &sa, &prev_actions[s]);
+}
+
+static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
+{
+    void (WINAPI *et)(DWORD) = (void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread");
+    et(code);
+    __builtin_unreachable();
+}
+static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
+static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f)
+{ (void)c; (void)f; tt_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); tt_exit_process((int)0xC0000409); }
+
+TT_EXPORTS("kernel32", seh,
+    { "RtlCaptureContext", (void *)tt_RtlCaptureContext },
+    { "RaiseException", (void *)tt_RaiseException }, { "RtlRaiseException", (void *)tt_RtlRaiseException },
+    { "RtlUnwind", (void *)tt_RtlUnwind },
+    TT_X(AddVectoredExceptionHandler), TT_X(RemoveVectoredExceptionHandler), TT_X(AddVectoredContinueHandler),
+    TT_X(RemoveVectoredContinueHandler), TT_X(SetUnhandledExceptionFilter), TT_X(UnhandledExceptionFilter),
+    { "RtlAddVectoredExceptionHandler", (void *)tt_AddVectoredExceptionHandler },
+    { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
+    TT_X(RtlExitUserThread), TT_X(RaiseFailFastException))
+
+TT_EXPORTS("msvcrt", seh_crt,
+    { "_setjmp", (void *)tt__setjmp }, { "_setjmp3", (void *)tt__setjmp3 }, { "setjmp", (void *)tt__setjmp },
+    { "longjmp", (void *)tt_longjmp }, TT_X(__fastfail))
+#endif

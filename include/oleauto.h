@@ -9,7 +9,7 @@
 typedef WCHAR *BSTR;
 typedef unsigned short VARTYPE;
 typedef short VARIANT_BOOL;
-typedef double DATE;
+typedef DOUBLE DATE;
 typedef LONG SCODE;
 typedef LONG DISPID;
 typedef DWORD LCID;
@@ -41,7 +41,7 @@ struct VARIANT {
             VARTYPE vt;
             WORD wReserved1, wReserved2, wReserved3;
             union {
-                LONGLONG llVal; LONG lVal; BYTE bVal; SHORT iVal; float fltVal; double dblVal; VARIANT_BOOL boolVal;
+                LONGLONG llVal; LONG lVal; BYTE bVal; SHORT iVal; float fltVal; DOUBLE dblVal; VARIANT_BOOL boolVal;
                 SCODE scode; CY_ cyVal; DATE date; BSTR bstrVal; IUnknown *punkVal; IDispatch *pdispVal;
                 SAFEARRAY *parray; char cVal; USHORT uiVal; ULONG ulVal; ULONGLONG ullVal; INT intVal; UINT uintVal;
                 void *byref; VARIANT *pvarVal; BSTR *pbstrVal; LONG *plVal; VARIANT_BOOL *pboolVal;
@@ -51,7 +51,7 @@ struct VARIANT {
         DECIMAL_ decVal;
     };
 };
-static_assert(sizeof(VARIANT) == 24, "VARIANT is 24 bytes on x64");
+static_assert(sizeof(VARIANT) == (TT_64 ? 24 : 16), "VARIANT is 24 bytes on x64, 16 on x86");
 typedef VARIANT VARIANTARG;
 
 struct SAFEARRAYBOUND { ULONG cElements; LONG lLbound; };

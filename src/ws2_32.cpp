@@ -1706,7 +1706,7 @@ typedef struct ws_addrinfoexw {
     void *ai_blob; size_t ai_bloblen; WS_GUID *ai_provider;
     struct ws_addrinfoexw *ai_next;
 } ws_addrinfoexw;
-static_assert(sizeof(ws_addrinfoexw) == 72, "ADDRINFOEXW layout");
+TT_ASSERT64(sizeof(ws_addrinfoexw) == 72, "ADDRINFOEXW layout");
 
 static WINAPI void tt_FreeAddrInfoExW(ws_addrinfoexw *a) { while (a) { ws_addrinfoexw *n = a->ai_next; free(a); a = n; } }
 static int gai_ex(const WCHAR *name, const WCHAR *service, const ws_addrinfoexw *hints, ws_addrinfoexw **out)

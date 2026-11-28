@@ -370,7 +370,7 @@ struct PROCESSENTRY32_ { DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR th32De
 struct MODULEENTRY32W_ { DWORD dwSize, th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage; BYTE *modBaseAddr; DWORD modBaseSize; HMODULE hModule; WCHAR szModule[256]; WCHAR szExePath[260]; };
 struct MODULEENTRY32_ { DWORD dwSize, th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage; BYTE *modBaseAddr; DWORD modBaseSize; HMODULE hModule; char szModule[256]; char szExePath[260]; };
 struct THREADENTRY32_ { DWORD dwSize, cntUsage, th32ThreadID, th32OwnerProcessID; LONG tpBasePri, tpDeltaPri; DWORD dwFlags; };
-static_assert(sizeof(PROCESSENTRY32W_) == 568 && sizeof(MODULEENTRY32W_) == 1080 && sizeof(THREADENTRY32_) == 28);
+TT_ASSERT64(sizeof(PROCESSENTRY32W_) == 568 && sizeof(MODULEENTRY32W_) == 1080 && sizeof(THREADENTRY32_) == 28);
 
 struct snapshot {
     PROCESSENTRY32W_ proc; bool has_proc;
@@ -1032,7 +1032,7 @@ static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 /* ------------------------------------------------------------------ extended processor state (XState) */
 /* Contexts carry the legacy x87/SSE state (FXSAVE in CONTEXT.FltSave); AVX and later XSAVE
  * components are not saved, so only features 0 and 1 are enabled and CONTEXT_XSTATE is refused. */
-#define CONTEXT_XSTATE_ (CONTEXT_AMD64 | 0x40)
+#define CONTEXT_XSTATE_ (CONTEXT_ARCH | 0x40)
 static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return 3; }
 static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & 3; }
 static BOOL init_context(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len)
@@ -1054,7 +1054,8 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
 {
     if (!d || !s) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
-    DWORD f = flags & ~CONTEXT_AMD64;
+    DWORD f = flags & ~CONTEXT_ARCH;
+#ifdef __x86_64__
     if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Rsp = s->Rsp; d->Rip = s->Rip; }
     if (f & 2) {
         d->Rax = s->Rax; d->Rcx = s->Rcx; d->Rdx = s->Rdx; d->Rbx = s->Rbx; d->Rbp = s->Rbp; d->Rsi = s->Rsi; d->Rdi = s->Rdi;
@@ -1062,16 +1063,30 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
     }
     if (f & 4) { d->SegDs = s->SegDs; d->SegEs = s->SegEs; d->SegFs = s->SegFs; d->SegGs = s->SegGs; }
     if (f & 8) { memcpy(&d->FltSave, &s->FltSave, sizeof d->FltSave); d->MxCsr = s->MxCsr; }
+#else
+    if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Esp = s->Esp; d->Eip = s->Eip; d->Ebp = s->Ebp; }
+    if (f & 2) { d->Eax = s->Eax; d->Ecx = s->Ecx; d->Edx = s->Edx; d->Ebx = s->Ebx; d->Esi = s->Esi; d->Edi = s->Edi; }
+    if (f & 4) { d->SegDs = s->SegDs; d->SegEs = s->SegEs; d->SegFs = s->SegFs; d->SegGs = s->SegGs; }
+    if (f & 8) memcpy(&d->FloatSave, &s->FloatSave, sizeof d->FloatSave);
+    if (f & 0x20) memcpy(d->ExtendedRegisters, s->ExtendedRegisters, sizeof d->ExtendedRegisters);
+#endif
     if (f & 0x10) { d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7; }
     d->ContextFlags = (d->ContextFlags & s->ContextFlags) | (flags & s->ContextFlags);
     return TRUE;
 }
+/* SetThreadContext (process.cpp): the parts named by flags */
+void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags) { tt_CopyContext(d, flags, s); }
 /* feature 0: the x87 part of FltSave, feature 1: the XMM registers */
 static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len)
 {
     if (!c) return NULL;
+#ifdef __x86_64__
     if (feature == 0) { if (len) *len = 160; return &c->FltSave; }
     if (feature == 1) { if (len) *len = 256; return c->FltSave.XmmRegisters; }
+#else   /* the FXSAVE image in ExtendedRegisters: x87 part, then 8 XMM registers at 160 */
+    if (feature == 0) { if (len) *len = 160; return c->ExtendedRegisters; }
+    if (feature == 1) { if (len) *len = 128; return c->ExtendedRegisters + 160; }
+#endif
     if (len) *len = 0;
     return NULL;
 }

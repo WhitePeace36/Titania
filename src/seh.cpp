@@ -1,3 +1,4 @@
+#ifdef __x86_64__   /* x64 SEH; the 32-bit runtime uses seh32.cpp */
 /*
  * x64 structured exception handling: table-based unwinding, two-phase dispatch,
  * RtlUnwindEx (incl. collided unwinds), __C_specific_handler, vectored handlers,
@@ -34,8 +35,8 @@ extern WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern WINAPI void tt_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, void *);
 extern WINAPI void tt_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
 extern void tt_signal_trampoline(void);
-extern WINAPI int tt__setjmp(void *, void *);
-extern WINAPI void tt_longjmp(void *, int);
+extern CDECL int tt__setjmp(void *, void *);
+extern CDECL void tt_longjmp(void *, int);
 }
 
 /* ------------------------------------------------------------------ function tables */
@@ -103,7 +104,7 @@ static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 bas
 {
     (void)dll;
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
-    d->table = (RUNTIME_FUNCTION *)(id | 3); d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (__attribute__((ms_abi)) *)(DWORD64, void*))cb); d->ctx = ctx;
+    d->table = (RUNTIME_FUNCTION *)(id | 3); d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (WINAPI *)(DWORD64, void*))cb); d->ctx = ctx;
     pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
     return TRUE;
 }
@@ -530,7 +531,7 @@ typedef struct { DWORD Count; struct { DWORD BeginAddress, EndAddress, HandlerAd
 typedef LONG (WINAPI *filter_fn)(EXCEPTION_POINTERS *, DWORD64);
 typedef void (WINAPI *termination_fn)(BOOLEAN, DWORD64);
 
-static WINAPI EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
     SCOPE_TABLE *t = ((SCOPE_TABLE*)dc->HandlerData);
     DWORD64 base = dc->ImageBase, pc = dc->ControlPc - base;
@@ -755,11 +756,11 @@ void tt_seh_init(void)
 
 static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
 {
-    void (WINAPI *et)(DWORD) = ((void (__attribute__((ms_abi)) *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread"));
+    void (WINAPI *et)(DWORD) = ((void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread"));
     et(code);
     __builtin_unreachable();
 }
-static WINAPI void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
+static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
 static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f) { (void)c; (void)f; tt_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); tt_exit_process((int)0xC0000409); }
 
 TT_EXPORTS("kernel32", seh,
@@ -779,3 +780,4 @@ TT_EXPORTS("msvcrt", seh_crt,
     { "setjmp", (void *)tt__setjmp }, { "longjmp", (void *)tt_longjmp }, TT_X(__fastfail),
     /* UCRT x64: same contract as _setjmp(buf, frame) */
     { "__intrinsic_setjmp", (void *)tt__setjmp }, { "__intrinsic_setjmpex", (void *)tt__setjmp })
+#endif

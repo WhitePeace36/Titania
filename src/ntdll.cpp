@@ -332,7 +332,7 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
         if (len < 20 || !o->u.file.path) return io->Status = ST_INVALID_PARAMETER;
         ULONG flags = cls == 65 ? *(ULONG *)b : b[0], nl = *(ULONG *)(b + 16);
         if (20 + nl > len) return io->Status = ST_INFO_LENGTH_MISMATCH;
-        UNICODE_STRING us = { (USHORT)nl, (USHORT)nl, 0, (WCHAR *)(b + 20) };
+        UNICODE_STRING us = {}; us.Length = us.MaximumLength = (USHORT)nl; us.Buffer = (WCHAR *)(b + 20);
         OBJECT_ATTRIBUTES_ oa = { sizeof oa, *(HANDLE *)(b + 8), &us, 0, NULL, NULL };
         std::u16string dst; NTSTATUS_ s = nt_to_win32(&oa, dst);
         if (s) return io->Status = s;
@@ -954,7 +954,7 @@ static WINAPI NTSTATUS_ tt_RtlOpenCurrentUser(DWORD access, HANDLE *out)
 
 /* ================================================================== Rtl strings and paths */
 
-struct ANSI_STRING_ { USHORT Length, MaximumLength; uint32_t pad; char *Buffer; };
+struct ANSI_STRING_ { USHORT Length, MaximumLength; TT_PAD64(pad) char *Buffer; };
 static WINAPI void tt_RtlFreeUnicodeString(UNICODE_STRING *s) { if (s && s->Buffer) { tt_heap_free(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
 static WINAPI void tt_RtlFreeAnsiString(ANSI_STRING_ *s) { if (s && s->Buffer) { tt_heap_free(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
 static WINAPI void tt_RtlInitAnsiString(ANSI_STRING_ *s, const char *src) { size_t n = src ? strlen(src) : 0; s->Length = (USHORT)n; s->MaximumLength = (USHORT)(src ? n + 1 : 0); s->Buffer = (char *)src; }

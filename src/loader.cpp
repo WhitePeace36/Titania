@@ -23,6 +23,11 @@
 typedef struct { WORD e_magic; WORD pad[29]; LONG e_lfanew; } IMAGE_DOS_HEADER;
 typedef struct { WORD Machine, NumberOfSections; DWORD TimeDateStamp, PointerToSymbolTable, NumberOfSymbols; WORD SizeOfOptionalHeader, Characteristics; } IMAGE_FILE_HEADER;
 typedef struct { DWORD VirtualAddress, Size; } IMAGE_DATA_DIRECTORY;
+/* the headers of this runtime's architecture: PE32+ on x64, PE32 in the 32-bit runtime */
+#ifdef __x86_64__
+typedef ULONGLONG PE_ULONG_PTR;
+#define PE_MACHINE 0x8664
+#define PE_MAGIC   0x20B
 typedef struct {
     WORD Magic; BYTE MajorLinkerVersion, MinorLinkerVersion;
     DWORD SizeOfCode, SizeOfInitializedData, SizeOfUninitializedData, AddressOfEntryPoint, BaseOfCode;
@@ -31,12 +36,26 @@ typedef struct {
     DWORD Win32VersionValue, SizeOfImage, SizeOfHeaders, CheckSum; WORD Subsystem, DllCharacteristics;
     ULONGLONG SizeOfStackReserve, SizeOfStackCommit, SizeOfHeapReserve, SizeOfHeapCommit;
     DWORD LoaderFlags, NumberOfRvaAndSizes; IMAGE_DATA_DIRECTORY DataDirectory[16];
-} IMAGE_OPTIONAL_HEADER64;
-typedef struct { DWORD Signature; IMAGE_FILE_HEADER FileHeader; IMAGE_OPTIONAL_HEADER64 OptionalHeader; } IMAGE_NT_HEADERS64;
+} IMAGE_OPTIONAL_HEADER_N;
+#else
+typedef DWORD PE_ULONG_PTR;
+#define PE_MACHINE 0x14C
+#define PE_MAGIC   0x10B
+typedef struct {
+    WORD Magic; BYTE MajorLinkerVersion, MinorLinkerVersion;
+    DWORD SizeOfCode, SizeOfInitializedData, SizeOfUninitializedData, AddressOfEntryPoint, BaseOfCode, BaseOfData;
+    DWORD ImageBase; DWORD SectionAlignment, FileAlignment;
+    WORD MajorOperatingSystemVersion, MinorOperatingSystemVersion, MajorImageVersion, MinorImageVersion, MajorSubsystemVersion, MinorSubsystemVersion;
+    DWORD Win32VersionValue, SizeOfImage, SizeOfHeaders, CheckSum; WORD Subsystem, DllCharacteristics;
+    DWORD SizeOfStackReserve, SizeOfStackCommit, SizeOfHeapReserve, SizeOfHeapCommit;
+    DWORD LoaderFlags, NumberOfRvaAndSizes; IMAGE_DATA_DIRECTORY DataDirectory[16];
+} IMAGE_OPTIONAL_HEADER_N;
+#endif
+typedef struct { DWORD Signature; IMAGE_FILE_HEADER FileHeader; IMAGE_OPTIONAL_HEADER_N OptionalHeader; } IMAGE_NT_HEADERS_N;
 typedef struct { BYTE Name[8]; DWORD VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData, PointerToRelocations, PointerToLinenumbers; WORD NumberOfRelocations, NumberOfLinenumbers; DWORD Characteristics; } IMAGE_SECTION_HEADER;
 typedef struct { DWORD OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name, FirstThunk; } IMAGE_IMPORT_DESCRIPTOR;
 typedef struct { DWORD Characteristics, TimeDateStamp; WORD MajorVersion, MinorVersion; DWORD Name, Base, NumberOfFunctions, NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals; } IMAGE_EXPORT_DIRECTORY;
-typedef struct { ULONGLONG StartAddressOfRawData, EndAddressOfRawData, AddressOfIndex, AddressOfCallBacks; DWORD SizeOfZeroFill, Characteristics; } IMAGE_TLS_DIRECTORY64;
+typedef struct { PE_ULONG_PTR StartAddressOfRawData, EndAddressOfRawData, AddressOfIndex, AddressOfCallBacks; DWORD SizeOfZeroFill, Characteristics; } IMAGE_TLS_DIRECTORY_N;
 #pragma pack(pop)
 
 #define DIR_EXPORT 0
@@ -233,11 +252,20 @@ static void *make_stub(const char *dll, const char *func)
     snprintf(si->dll, sizeof si->dll, "%s", dll);
     snprintf(si->func, sizeof si->func, "%s", func);
     uint8_t *p = pool + used; used += 32;
+    void *target = (void *)tt_unimplemented;
+#ifdef __x86_64__
     /* movabs rcx, si ; movabs rax, tt_unimplemented ; jmp rax */
     p[0] = 0x48; p[1] = 0xB9; memcpy(p + 2, &si, 8);
-    void *target = (void *)tt_unimplemented;
     p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &target, 8);
     p[20] = 0xFF; p[21] = 0xE0;
+#else
+    /* push si ; mov eax, tt_unimplemented (stdcall: pops si) ; call eax ; ret
+     * The import's own argument count is unknown, so the stub returns like a cdecl function. */
+    p[0] = 0x68; memcpy(p + 1, &si, 4);
+    p[5] = 0xB8; memcpy(p + 6, &target, 4);
+    p[10] = 0xFF; p[11] = 0xD0;
+    p[12] = 0xC3;
+#endif
     pthread_mutex_unlock(&tt_loader_lock);
     return p;
 }
@@ -315,10 +343,10 @@ static tt_module *builtin_module(const char *lname_noext)
     m->base = ((uint8_t*)mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;
     dos->e_magic = 0x5A4D; dos->e_lfanew = 0x40;
-    IMAGE_NT_HEADERS64 *nt = ((IMAGE_NT_HEADERS64*)(void *)(m->base + 0x40));
-    nt->Signature = 0x4550; nt->FileHeader.Machine = 0x8664; nt->FileHeader.Characteristics = 0x2022;
-    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
-    nt->OptionalHeader.Magic = 0x20B; nt->OptionalHeader.ImageBase = (ULONGLONG)m->base;
+    IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(m->base + 0x40));
+    nt->Signature = 0x4550; nt->FileHeader.Machine = PE_MACHINE; nt->FileHeader.Characteristics = TT_64 ? 0x2022 : 0x2102;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER_N);
+    nt->OptionalHeader.Magic = PE_MAGIC; nt->OptionalHeader.ImageBase = (PE_ULONG_PTR)(uintptr_t)m->base;
     nt->OptionalHeader.SizeOfImage = 0x1000; nt->OptionalHeader.MajorOperatingSystemVersion = 10;
     mprotect(m->base, m->size, PROT_READ);
     char wp[MAX_PATH];
@@ -401,7 +429,7 @@ static DWORD prot_to_win(int p)
     return p ? 0x02 : 0x01;
 }
 
-static IMAGE_NT_HEADERS64 *nt_headers(uint8_t *base) { return ((IMAGE_NT_HEADERS64*)(void *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew)); }
+static IMAGE_NT_HEADERS_N *nt_headers(uint8_t *base) { return ((IMAGE_NT_HEADERS_N*)(void *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew)); }
 static void *rva(tt_module *m, DWORD r) { return m->base + r; }
 
 static bool resolve_imports(tt_module *m);
@@ -421,7 +449,7 @@ struct OPT32 {
 };
 #pragma pack(pop)
 static_assert(sizeof(OPT32) == 224, "IMAGE_OPTIONAL_HEADER32");
-static tt_module *map_il_only(const char *path, const uint8_t *file, size_t fsize, DWORD *err)
+static __attribute__((unused)) tt_module *map_il_only(const char *path, const uint8_t *file, size_t fsize, DWORD *err)
 {
     *err = 193;
     const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)file;
@@ -461,10 +489,10 @@ static tt_module *map_il_only(const char *path, const uint8_t *file, size_t fsiz
         if (raw_sz && sec[i].PointerToRawData + raw_sz <= fsize && sec[i].VirtualAddress + raw_sz <= size)
             memcpy(base + sec[i].VirtualAddress, file + sec[i].PointerToRawData, raw_sz);
     }
-    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+    IMAGE_NT_HEADERS_N *nt = (IMAGE_NT_HEADERS_N *)(base + dos->e_lfanew);
     nt->FileHeader.Machine = 0x8664;
-    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
-    IMAGE_OPTIONAL_HEADER64 *o = &nt->OptionalHeader;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER_N);
+    IMAGE_OPTIONAL_HEADER_N *o = &nt->OptionalHeader;
     memset(o, 0, sizeof *o);
     o->Magic = 0x20B; o->MajorLinkerVersion = oh->MajorLinker; o->MinorLinkerVersion = oh->MinorLinker;
     o->SizeOfCode = oh->SizeOfCode; o->SizeOfInitializedData = oh->SizeOfInitializedData; o->SizeOfUninitializedData = oh->SizeOfUninitializedData;
@@ -508,18 +536,21 @@ static tt_module *map_pe(const char *path, DWORD *err)
     auto bad = [err]() -> tt_module * { *err = 193; /* ERROR_BAD_EXE_FORMAT */ return NULL; };
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)file;
     if (st.st_size < 0x200 || dos->e_magic != 0x5A4D) return bad();
-    IMAGE_NT_HEADERS64 *nt = ((IMAGE_NT_HEADERS64*)(void *)(file + dos->e_lfanew));
+    IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(file + dos->e_lfanew));
     if (nt->Signature != 0x4550) return bad();
-    if (nt->FileHeader.Machine == 0x14C && nt->OptionalHeader.Magic == 0x10B) {
+#ifdef __x86_64__
+    if (nt->FileHeader.Machine == 0x14C && nt->OptionalHeader.Magic == 0x10B) {   /* .NET IL-only images run as PE32+ */
         tt_module *m = map_il_only(path, file, (size_t)st.st_size, err);
         if (m || *err != 193) return m;
     }
-    if (nt->FileHeader.Machine != 0x8664 || nt->OptionalHeader.Magic != 0x20B) {
-        tt_log("%s: not an x86-64 PE image (machine %#x). 32-bit support is on the roadmap (docs/ARCHITECTURE.md).\n",
-               path, nt->FileHeader.Machine);
+#endif
+    if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) {
+        tt_log("%s: a %s image (machine %#x) cannot be loaded into a %s process\n", path,
+               nt->FileHeader.Machine == 0x14C ? "32-bit" : nt->FileHeader.Machine == 0x8664 ? "64-bit" : "foreign",
+               nt->FileHeader.Machine, TT_64 ? "64-bit" : "32-bit");
         return bad();
     }
-    IMAGE_OPTIONAL_HEADER64 *oh = &nt->OptionalHeader;
+    IMAGE_OPTIONAL_HEADER_N *oh = &nt->OptionalHeader;
     size_t size = (oh->SizeOfImage + 0xFFF) & ~0xFFFul;
     uint8_t *base = ((uint8_t*)mmap((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0));
     if (base == MAP_FAILED || base != (void *)oh->ImageBase) {
@@ -557,12 +588,12 @@ static tt_module *map_pe(const char *path, DWORD *err)
             for (DWORD k = 0; k < (blk - 8) / 2; k++) {
                 int type = e[k] >> 12, off = e[k] & 0xFFF;
                 uint8_t *at = base + page + off;
-                if (type == 10) *(uint64_t *)at += delta;           /* DIR64 */
+                if (type == 10 && TT_64) *(uint64_t *)at += delta;  /* DIR64 */
                 else if (type == 3) *(uint32_t *)at += (uint32_t)delta; /* HIGHLOW */
             }
             p += blk;
         }
-        ((IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew))->OptionalHeader.ImageBase = (ULONGLONG)(uintptr_t)base;
+        ((IMAGE_NT_HEADERS_N *)(base + dos->e_lfanew))->OptionalHeader.ImageBase = (ULONGLONG)(uintptr_t)base;
     }
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
     m->base = base; m->size = size;
@@ -580,7 +611,7 @@ static tt_module *map_pe(const char *path, DWORD *err)
 
 static void protect_sections(tt_module *m)
 {
-    IMAGE_NT_HEADERS64 *nt = nt_headers(m->base);
+    IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));
     mprotect(m->base, (nt->OptionalHeader.SizeOfHeaders + 0xFFF) & ~0xFFFul, PROT_READ);
     tt_memory_register(m->base, m->size, 0x02, 0x1000000 /* MEM_IMAGE */, m->base);
@@ -701,6 +732,7 @@ void tt_relay_counts_dump(void)
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
 {
     if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = !r ? 0 : !strcmp(r, "count") ? 2 : 1; }
+    if (!TT_64) return target;   /* the trampolines are x86-64 code */
     if (!relay_on || !target) return target;
     tt::ScopedLock l(relay_lock);
     for (relay_entry &e : relay_cache) if (e.target == target) return e.tramp;
@@ -817,11 +849,12 @@ static bool resolve_imports(tt_module *m)
         const char *dll = ((const char*)rva(m, d->Name));
         DWORD err = 0;
         tt_module *dep = tt_load_library(dll, &err);
-        uint64_t *iat = ((uint64_t*)rva(m, d->FirstThunk));
-        uint64_t *ilt = d->OriginalFirstThunk ? (uint64_t *)rva(m, d->OriginalFirstThunk) : iat;
+        PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
+        PE_ULONG_PTR *ilt = d->OriginalFirstThunk ? (PE_ULONG_PTR *)rva(m, d->OriginalFirstThunk) : iat;
+        const int ord_bit = (int)sizeof(PE_ULONG_PTR) * 8 - 1;   /* IMAGE_ORDINAL_FLAG32/64 */
         if (!dep && tt_list_imports) {            /* report the whole DLL as missing, keep scanning */
             for (; *ilt; ilt++) {
-                if (*ilt >> 63) printf("%s!#%u\t%s\tmissing-dll\n", dll, (unsigned)(*ilt & 0xFFFF), m->name);
+                if (*ilt >> ord_bit) printf("%s!#%u\t%s\tmissing-dll\n", dll, (unsigned)(*ilt & 0xFFFF), m->name);
                 else printf("%s!%s\t%s\tmissing-dll\n", dll, (const char *)rva(m, (DWORD)*ilt) + 2, m->name);
             }
             continue;
@@ -829,7 +862,7 @@ static bool resolve_imports(tt_module *m)
         if (!dep) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); return false; }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];
-            if (*ilt >> 63) {
+            if (*ilt >> ord_bit) {
                 WORD ord = (WORD)(*ilt & 0xFFFF);
                 snprintf(fname, sizeof fname, "#%u", ord);
                 fn = find_export(dep, NULL, ord, 0);
@@ -843,7 +876,7 @@ static bool resolve_imports(tt_module *m)
                 if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", dll, fname, m->name);
                 fn = make_stub(dll, fname);
             }
-            *iat = (uint64_t)fn;
+            *iat = (PE_ULONG_PTR)(uintptr_t)fn;
         }
     }
     return true;
@@ -855,7 +888,7 @@ static void tls_register(tt_module *m)
 {
     IMAGE_DATA_DIRECTORY *td = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_TLS];
     if (!td->Size) return;
-    IMAGE_TLS_DIRECTORY64 *tls = ((IMAGE_TLS_DIRECTORY64*)rva(m, td->VirtualAddress));
+    IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)rva(m, td->VirtualAddress));
     m->tls_dir = tls;
     if (tls_module_count >= 64) { tt_log("too many TLS modules\n"); return; }
     m->tls_index = tls_module_count;
@@ -873,7 +906,7 @@ void tt_tls_alloc_for_thread(tt_thread *t)
     void **blocks = ((void**)calloc(64, sizeof(void *)));
     if (t->tls_blocks) memcpy(blocks, t->tls_blocks, sizeof(void *) * t->tls_count);
     for (int i = t->tls_count; i < tls_module_count; i++) {
-        IMAGE_TLS_DIRECTORY64 *tls = ((IMAGE_TLS_DIRECTORY64*)tls_modules[i]->tls_dir);
+        IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)tls_modules[i]->tls_dir);
         size_t data = tls->EndAddressOfRawData - tls->StartAddressOfRawData;
         uint8_t *b = ((uint8_t*)calloc(1, data + tls->SizeOfZeroFill + 16));
         memcpy(b, (void *)(uintptr_t)tls->StartAddressOfRawData, data);
@@ -886,7 +919,7 @@ void tt_tls_alloc_for_thread(tt_thread *t)
 
 static void call_tls_callbacks(tt_module *m, DWORD reason)
 {
-    IMAGE_TLS_DIRECTORY64 *tls = ((IMAGE_TLS_DIRECTORY64*)m->tls_dir);
+    IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
     if (!tls || !tls->AddressOfCallBacks) return;
     for (tls_cb_t *cb = (tls_cb_t *)(uintptr_t)tls->AddressOfCallBacks; *cb; cb++) (*cb)(m->base, reason, NULL);
 }
@@ -917,7 +950,7 @@ static void init_module(tt_module *m)
  * shows its owner while DllMain and TLS callbacks run, so "do I hold the loader lock?" checks
  * (Chromium's chrome_elf reads LoaderLock->OwningThread directly) see what they would on Windows. */
 struct rtl_cs { void *DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore; ULONG_PTR SpinCount; };
-static_assert(sizeof(rtl_cs) == 40, "RTL_CRITICAL_SECTION");
+TT_ASSERT64(sizeof(rtl_cs) == 40, "RTL_CRITICAL_SECTION");
 static rtl_cs loader_lock_mirror = { NULL, -1, 0, NULL, NULL, 0 };
 static void loader_mirror_enter(void)
 {

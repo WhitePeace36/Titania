@@ -146,7 +146,7 @@ const EVP_CIPHER *aes_cipher(const std::string &mode, size_t keylen)
 /* BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO (x64) */
 struct auth_info { ULONG cbSize, dwInfoVersion; BYTE *pbNonce; ULONG cbNonce; BYTE *pbAuthData; ULONG cbAuthData; BYTE *pbTag; ULONG cbTag;
                    BYTE *pbMacContext; ULONG cbMacContext, cbAAD; ULONGLONG cbData; ULONG dwFlags; };
-static_assert(sizeof(auth_info) == 88, "BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO");
+TT_ASSERT64(sizeof(auth_info) == 88, "BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO");
 NTSTATUS_ aes_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
     const EVP_CIPHER *c = aes_cipher(k->mode, k->key.size());
@@ -469,7 +469,7 @@ struct FT_ { DWORD lo, hi; };
 struct CERT_INFO_ { DWORD dwVersion; BLOB_ SerialNumber; ALGID_ SignatureAlgorithm; BLOB_ Issuer; FT_ NotBefore, NotAfter; BLOB_ Subject;
                     SPKI_ SubjectPublicKeyInfo; BITBLOB_ IssuerUniqueId, SubjectUniqueId; DWORD cExtension; EXT_ *rgExtension; };
 struct CERT_CONTEXT_ { DWORD dwCertEncodingType; BYTE *pbCertEncoded; DWORD cbCertEncoded; CERT_INFO_ *pCertInfo; void *hCertStore; };
-static_assert(sizeof(CERT_INFO_) == 208 && sizeof(CERT_CONTEXT_) == 40, "crypt32 x64 layouts");
+TT_ASSERT64(sizeof(CERT_INFO_) == 208 && sizeof(CERT_CONTEXT_) == 40, "crypt32 x64 layouts");
 
 struct cert_store;
 struct cert {

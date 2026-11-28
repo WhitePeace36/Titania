@@ -302,7 +302,7 @@ static WINAPI UINT tt_GetMenuDefaultItem(HMENU h, UINT bypos, UINT flags)
     return (UINT)-1;
 }
 typedef struct { UINT cbSize, fMask, fType, fState, wID; HMENU hSubMenu; HANDLE hbmpChecked, hbmpUnchecked; ULONG_PTR dwItemData; LPWSTR dwTypeData; UINT cch; HANDLE hbmpItem; } MII;
-static_assert(sizeof(MII) == 80, "MENUITEMINFOW layout");
+TT_ASSERT64(sizeof(MII) == 80, "MENUITEMINFOW layout");
 static void set_info(item *i, const MII *mi, bool ansi)
 {
     UINT f = mi->fMask;

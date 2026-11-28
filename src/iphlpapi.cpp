@@ -218,8 +218,8 @@ struct ADAPTER {
     BYTE Dhcpv6ClientDuid[130]; ULONG Dhcpv6ClientDuidLength, Dhcpv6Iaid;
     DNS_SUFFIX_NODE *FirstDnsSuffix;
 };
-static_assert(sizeof(ADAPTER) == 448 && offsetof(ADAPTER, Luid) == 224 && offsetof(ADAPTER, FirstDnsSuffix) == 440, "IP_ADAPTER_ADDRESSES_LH layout");
-static_assert(sizeof(UNICAST_NODE) == 64 && sizeof(ADDR_NODE) == 32 && sizeof(PREFIX_NODE) == 40, "address node layouts");
+TT_ASSERT64(sizeof(ADAPTER) == 448 && offsetof(ADAPTER, Luid) == 224 && offsetof(ADAPTER, FirstDnsSuffix) == 440, "IP_ADAPTER_ADDRESSES_LH layout");
+TT_ASSERT64(sizeof(UNICAST_NODE) == 64 && sizeof(ADDR_NODE) == 32 && sizeof(PREFIX_NODE) == 40, "address node layouts");
 
 static WCHAR *put_wstr(bump &b, const std::string &s)
 {
@@ -347,7 +347,7 @@ struct ADAPTER_INFO {
     IP_ADDR_STR PrimaryWinsServer, SecondaryWinsServer;
     int64_t LeaseObtained, LeaseExpires;
 };
-static_assert(sizeof(ADAPTER_INFO) == 704 && sizeof(IP_ADDR_STR) == 48, "IP_ADAPTER_INFO layout");
+TT_ASSERT64(sizeof(ADAPTER_INFO) == 704 && sizeof(IP_ADDR_STR) == 48, "IP_ADAPTER_INFO layout");
 
 static void ipstr(char out[16], const sockaddr_storage *a) { inet_ntop(AF_INET, &((const sockaddr_in *)a)->sin_addr, out, 16); }
 static void maskstr(char out[16], int prefix) { in_addr m; m.s_addr = prefix ? htonl(0xFFFFFFFFu << (32 - prefix)) : 0; inet_ntop(AF_INET, &m, out, 16); }
@@ -499,7 +499,7 @@ static WINAPI DWORD tt_GetIpAddrTable(void *buf, ULONG *size, BOOL order)
 
 /* FIXED_INFO: host name, domain, DNS servers */
 struct FIXED_INFO_ { char HostName[132], DomainName[132]; IP_ADDR_STR *CurrentDnsServer; IP_ADDR_STR DnsServerList; UINT NodeType; char ScopeId[260]; UINT EnableRouting, EnableProxy, EnableDns; };
-static_assert(sizeof(FIXED_INFO_) == 600, "FIXED_INFO layout");
+TT_ASSERT64(sizeof(FIXED_INFO_) == 600, "FIXED_INFO layout");
 static WINAPI DWORD tt_GetNetworkParams(FIXED_INFO_ *fi, ULONG *size)
 {
     if (!size) return ERR_INVALID_PARAMETER;

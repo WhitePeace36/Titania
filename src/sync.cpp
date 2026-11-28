@@ -1121,51 +1121,61 @@ void tt_fls_thread_exit(tt_thread *t)
 /* ------------------------------------------------------------------ interlocked SLIST */
 
 typedef struct SLIST_ENTRY { struct SLIST_ENTRY *Next; } SLIST_ENTRY;
+/* Windows layouts. x64: 16 bytes { Alignment = depth(16) | sequence(48), Region = first entry },
+ * updated with cmpxchg16b (-mcx16). x86: 8 bytes { Next, Depth(16), Sequence(16) }, cmpxchg8b. */
+#ifdef __x86_64__
 typedef union { struct { ULONGLONG Alignment, Region; } s; unsigned __int128 v; } __attribute__((aligned(16))) SLIST_HEADER;
-/* layout (x64): low 16 bits depth, next 48 sequence ... we use: Alignment = depth(16) | seq(48)<<16? Keep it simple:
- * Alignment low 16 = depth, high 48 = sequence; Region = pointer to first entry. */
-static WINAPI void tt_InitializeSListHead(SLIST_HEADER *h) { h->v = 0; }
-/* 16-byte CAS inlined as cmpxchg16b (-mcx16); a torn initial read is caught by the CAS */
-static inline bool cas128(SLIST_HEADER *h, SLIST_HEADER *expected, SLIST_HEADER desired)
+typedef unsigned __int128 slist_raw;
+static inline SLIST_ENTRY *raw_first(slist_raw v) { return (SLIST_ENTRY *)(uintptr_t)(uint64_t)(v >> 64); }
+static inline uint32_t raw_depth(slist_raw v) { return (uint32_t)(v & 0xFFFF); }
+static inline uint64_t raw_seq(slist_raw v) { return (uint64_t)v >> 16; }
+static inline slist_raw raw_make(SLIST_ENTRY *f, uint32_t depth, uint64_t seq)
+{ return ((slist_raw)(uintptr_t)f << 64) | (uint64_t)((depth & 0xFFFF) | (seq << 16)); }
+/* a torn initial read is caught by the CAS */
+static inline slist_raw raw_load(SLIST_HEADER *h)
+{ SLIST_HEADER r; r.s.Alignment = ((volatile SLIST_HEADER *)h)->s.Alignment; r.s.Region = ((volatile SLIST_HEADER *)h)->s.Region; return r.v; }
+#else
+typedef union { struct { SLIST_ENTRY *Next; WORD Depth, Sequence; } s; uint64_t v; } __attribute__((aligned(8))) SLIST_HEADER;
+typedef uint64_t slist_raw;
+static inline SLIST_ENTRY *raw_first(slist_raw v) { return (SLIST_ENTRY *)(uintptr_t)(uint32_t)v; }
+static inline uint32_t raw_depth(slist_raw v) { return (uint32_t)(v >> 32) & 0xFFFF; }
+static inline uint64_t raw_seq(slist_raw v) { return v >> 48; }
+static inline slist_raw raw_make(SLIST_ENTRY *f, uint32_t depth, uint64_t seq)
+{ return (uint64_t)(uintptr_t)f | (uint64_t)(depth & 0xFFFF) << 32 | (seq & 0xFFFF) << 48; }
+static inline slist_raw raw_load(SLIST_HEADER *h) { return __atomic_load_n(&h->v, __ATOMIC_ACQUIRE); }
+#endif
+static inline bool raw_cas(SLIST_HEADER *h, slist_raw *expected, slist_raw desired)
 {
-    unsigned __int128 old = __sync_val_compare_and_swap(&h->v, expected->v, desired.v);
-    if (old == expected->v) return true;
-    expected->v = old;
+    slist_raw old = __sync_val_compare_and_swap(&h->v, *expected, desired);
+    if (old == *expected) return true;
+    *expected = old;
     return false;
 }
-static inline unsigned __int128 load128(SLIST_HEADER *h) { SLIST_HEADER r; r.s.Alignment = ((volatile SLIST_HEADER *)h)->s.Alignment; r.s.Region = ((volatile SLIST_HEADER *)h)->s.Region; return r.v; }
+static WINAPI void tt_InitializeSListHead(SLIST_HEADER *h) { h->v = 0; }
 static WINAPI SLIST_ENTRY *tt_InterlockedPushEntrySList(SLIST_HEADER *h, SLIST_ENTRY *e)
 {
-    SLIST_HEADER o, n;
-    o.v = load128(h);
-    do {
-        e->Next = (SLIST_ENTRY *)(uintptr_t)o.s.Region;
-        n.s.Region = (ULONGLONG)(uintptr_t)e;
-        n.s.Alignment = ((o.s.Alignment & 0xFFFF) + 1) | ((o.s.Alignment >> 16) + 1) << 16;
-    } while (!cas128(h, &o, n));
-    return (SLIST_ENTRY *)(uintptr_t)o.s.Region;
+    slist_raw o = raw_load(h);
+    do e->Next = raw_first(o);
+    while (!raw_cas(h, &o, raw_make(e, raw_depth(o) + 1, raw_seq(o) + 1)));
+    return raw_first(o);
 }
 static WINAPI SLIST_ENTRY *tt_InterlockedPopEntrySList(SLIST_HEADER *h)
 {
-    SLIST_HEADER o, n;
-    o.v = load128(h);
+    slist_raw o = raw_load(h);
+    SLIST_ENTRY *first;
     do {
-        SLIST_ENTRY *first = (SLIST_ENTRY *)(uintptr_t)o.s.Region;
+        first = raw_first(o);
         if (!first) return NULL;
-        n.s.Region = (ULONGLONG)(uintptr_t)first->Next;
-        n.s.Alignment = ((o.s.Alignment & 0xFFFF) - 1) | ((o.s.Alignment >> 16) + 1) << 16;
-    } while (!cas128(h, &o, n));
-    return (SLIST_ENTRY *)(uintptr_t)o.s.Region;
+    } while (!raw_cas(h, &o, raw_make(first->Next, raw_depth(o) - 1, raw_seq(o) + 1)));
+    return first;
 }
 static WINAPI SLIST_ENTRY *tt_InterlockedFlushSList(SLIST_HEADER *h)
 {
-    SLIST_HEADER o, n;
-    o.v = load128(h);
-    do { n.s.Region = 0; n.s.Alignment = ((o.s.Alignment >> 16) + 1) << 16; }
-    while (!cas128(h, &o, n));
-    return (SLIST_ENTRY *)(uintptr_t)o.s.Region;
+    slist_raw o = raw_load(h);
+    while (!raw_cas(h, &o, raw_make(NULL, 0, raw_seq(o) + 1))) {}
+    return raw_first(o);
 }
-static WINAPI USHORT tt_QueryDepthSList(SLIST_HEADER *h) { return (USHORT)(h->s.Alignment & 0xFFFF); }
+static WINAPI USHORT tt_QueryDepthSList(SLIST_HEADER *h) { return (USHORT)raw_depth(raw_load(h)); }
 
 TT_EXPORTS("kernel32", sync,
     TT_X(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),

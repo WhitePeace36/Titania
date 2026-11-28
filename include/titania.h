@@ -17,8 +17,28 @@
 #include <string.h>
 #include <pthread.h>
 
+#ifdef __x86_64__
 #define WINAPI   __attribute__((ms_abi))
+#define CDECL    __attribute__((ms_abi))      /* C runtime and varargs exports: one convention on x64 */
+#define TT_64 1
+#else
+#define WINAPI   __attribute__((stdcall))     /* 32-bit Windows: callee pops the arguments */
+#define CDECL    __attribute__((cdecl))       /* the C runtime, wsprintf and every varargs export */
+#define TT_64 0
+#endif
 #define TT_UNUSED __attribute__((unused))
+/* a layout check written with the x64 sizes */
+#define TT_ASSERT64(cond, ...) static_assert(!TT_64 || (cond), "" __VA_ARGS__)
+/* the variable arguments of a WINAPI/CDECL varargs export */
+#ifdef __x86_64__
+#define tt_va_list  __builtin_ms_va_list
+#define tt_va_start __builtin_ms_va_start
+#define tt_va_end   __builtin_ms_va_end
+#else
+#define tt_va_list  __builtin_va_list
+#define tt_va_start __builtin_va_start
+#define tt_va_end   __builtin_va_end
+#endif
 
 /* ---- basic Windows types (LLP64) ---- */
 typedef uint8_t  BYTE, BOOLEAN, UCHAR;
@@ -28,8 +48,20 @@ typedef uint32_t UINT32;
 typedef uint64_t UINT64;
 typedef int32_t  LONG, INT, BOOL;
 typedef int16_t  SHORT;
-typedef int64_t  LONGLONG, LONG_PTR, INT_PTR, SSIZE_T;
-typedef uint64_t ULONGLONG, ULONG_PTR, UINT_PTR, SIZE_T, DWORD64, ULONG64, DWORD_PTR;
+#ifdef __x86_64__
+typedef int64_t  LONGLONG;
+typedef uint64_t ULONGLONG, DWORD64, ULONG64;
+typedef double   DOUBLE;
+#define TT_PAD64(name) uint32_t name;   /* padding that exists only in the 64-bit layout */
+#else
+/* MSVC aligns 64-bit members to 8 also on x86; i386 Linux aligns them to 4 (as Wine does) */
+typedef int64_t  LONGLONG __attribute__((aligned(8)));
+typedef uint64_t ULONGLONG __attribute__((aligned(8))), DWORD64 __attribute__((aligned(8))), ULONG64 __attribute__((aligned(8)));
+typedef double   DOUBLE __attribute__((aligned(8)));
+#define TT_PAD64(name)
+#endif
+typedef intptr_t  LONG_PTR, INT_PTR, SSIZE_T;
+typedef uintptr_t ULONG_PTR, UINT_PTR, SIZE_T, DWORD_PTR;
 typedef void    *HANDLE, *HMODULE, *HINSTANCE, *LPVOID, *PVOID, *HWND, *HDC, *HMONITOR, *HICON, *HCURSOR, *HBRUSH, *HMENU, *FARPROC;
 typedef const void *LPCVOID;
 typedef char    *LPSTR;  typedef const char *LPCSTR;
@@ -120,6 +152,7 @@ typedef struct _EXCEPTION_RECORD {
     ULONG_PTR ExceptionInformation[EXCEPTION_MAXIMUM_PARAMETERS];
 } EXCEPTION_RECORD;
 
+#ifdef __x86_64__
 typedef struct { ULONGLONG Low; LONGLONG High; } __attribute__((aligned(16))) M128A;
 
 typedef struct _CONTEXT {
@@ -149,10 +182,46 @@ static_assert(offsetof(CONTEXT, FltSave) == 0x100, "CONTEXT.FltSave");
 static_assert(sizeof(CONTEXT) == 0x4D0, "CONTEXT size");
 
 #define CONTEXT_AMD64   0x00100000
+#define CONTEXT_ARCH    CONTEXT_AMD64
 #define CONTEXT_CONTROL (CONTEXT_AMD64 | 0x1)
 #define CONTEXT_INTEGER (CONTEXT_AMD64 | 0x2)
 #define CONTEXT_FLOATING_POINT (CONTEXT_AMD64 | 0x8)
 #define CONTEXT_FULL (CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT)
+#else
+typedef struct {
+    DWORD ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
+    BYTE RegisterArea[80];
+    DWORD Cr0NpxState;
+} FLOATING_SAVE_AREA;
+typedef struct _CONTEXT {
+    DWORD ContextFlags;
+    DWORD Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    FLOATING_SAVE_AREA FloatSave;
+    DWORD SegGs, SegFs, SegEs, SegDs;
+    DWORD Edi, Esi, Ebx, Edx, Ecx, Eax;
+    DWORD Ebp, Eip, SegCs, EFlags, Esp, SegSs;
+    BYTE ExtendedRegisters[512];   /* FXSAVE image */
+} CONTEXT;
+static_assert(offsetof(CONTEXT, Eax) == 0xB0, "CONTEXT.Eax");
+static_assert(offsetof(CONTEXT, Eip) == 0xB8, "CONTEXT.Eip");
+static_assert(offsetof(CONTEXT, Esp) == 0xC4, "CONTEXT.Esp");
+static_assert(sizeof(CONTEXT) == 0x2CC, "CONTEXT size");
+
+#define CONTEXT_i386    0x00010000
+#define CONTEXT_ARCH    CONTEXT_i386
+#define CONTEXT_CONTROL (CONTEXT_i386 | 0x1)
+#define CONTEXT_INTEGER (CONTEXT_i386 | 0x2)
+#define CONTEXT_SEGMENTS (CONTEXT_i386 | 0x4)
+#define CONTEXT_FLOATING_POINT (CONTEXT_i386 | 0x8)
+#define CONTEXT_EXTENDED_REGISTERS (CONTEXT_i386 | 0x20)
+#define CONTEXT_FULL (CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS)
+
+/* x86 SEH: a chain of registration records on the stack, head at fs:[0], end (void *)-1 */
+typedef struct _EXCEPTION_REGISTRATION_RECORD {
+    struct _EXCEPTION_REGISTRATION_RECORD *Next;
+    EXCEPTION_DISPOSITION (CDECL *Handler)(EXCEPTION_RECORD *, struct _EXCEPTION_REGISTRATION_RECORD *, CONTEXT *, void *);
+} EXCEPTION_REGISTRATION_RECORD;
+#endif
 
 typedef struct { EXCEPTION_RECORD *ExceptionRecord; CONTEXT *ContextRecord; } EXCEPTION_POINTERS;
 
@@ -172,13 +241,13 @@ typedef struct _DISPATCHER_CONTEXT {
 } DISPATCHER_CONTEXT;
 
 /* ---- strings ---- */
-typedef struct { USHORT Length, MaximumLength; uint32_t pad; WCHAR *Buffer; } UNICODE_STRING;
+typedef struct { USHORT Length, MaximumLength; TT_PAD64(pad) WCHAR *Buffer; } UNICODE_STRING;
 typedef struct LIST_ENTRY { struct LIST_ENTRY *Flink, *Blink; } LIST_ENTRY;
 
 /* ---- loader data (enough for code that walks PEB->Ldr) ---- */
 typedef struct {
     LIST_ENTRY InLoadOrderLinks, InMemoryOrderLinks, InInitializationOrderLinks;
-    PVOID DllBase, EntryPoint; ULONG SizeOfImage, pad0;
+    PVOID DllBase, EntryPoint; ULONG SizeOfImage; TT_PAD64(pad0)
     UNICODE_STRING FullDllName, BaseDllName;
     ULONG Flags; USHORT LoadCount, TlsIndex;
     LIST_ENTRY HashLinks;
@@ -191,18 +260,19 @@ typedef struct {
 
 typedef struct {
     ULONG MaximumLength, Length, Flags, DebugFlags;
-    HANDLE ConsoleHandle; ULONG ConsoleFlags, pad0;
+    HANDLE ConsoleHandle; ULONG ConsoleFlags; TT_PAD64(pad0)
     HANDLE StdInput, StdOutput, StdError;
     UNICODE_STRING CurrentDirectoryPath; HANDLE CurrentDirectoryHandle;
     UNICODE_STRING DllPath, ImagePathName, CommandLine;
     PVOID Environment;
 } RTL_USER_PROCESS_PARAMETERS;
-static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, ImagePathName) == 0x60, "RUPP.ImagePathName");
-static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == 0x70, "RUPP.CommandLine");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, ImagePathName) == (TT_64 ? 0x60 : 0x38), "RUPP.ImagePathName");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == (TT_64 ? 0x70 : 0x40), "RUPP.CommandLine");
 
 /* PEB/TEB are accessed by raw offset: apps and CRTs read fixed offsets. */
 #define PEB_SIZE 0x1000
 #define PEB_BeingDebugged     0x002
+#ifdef __x86_64__
 #define PEB_ImageBaseAddress  0x010
 #define PEB_Ldr               0x018
 #define PEB_ProcessParameters 0x020
@@ -213,9 +283,22 @@ static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == 0x70, "RUPP.
 #define PEB_OSMinorVersion    0x11C
 #define PEB_OSBuildNumber     0x120
 #define PEB_OSPlatformId      0x124
+#else   /* 32-bit PEB */
+#define PEB_ImageBaseAddress  0x008
+#define PEB_Ldr               0x00C
+#define PEB_ProcessParameters 0x010
+#define PEB_ProcessHeap       0x018
+#define PEB_NumberOfProcessors 0x064
+#define PEB_NtGlobalFlag      0x068
+#define PEB_OSMajorVersion    0x0A4
+#define PEB_OSMinorVersion    0x0A8
+#define PEB_OSBuildNumber     0x0AC
+#define PEB_OSPlatformId      0x0B0
+#endif
 
-#define TEB_SIZE              0x2000
+#define TEB_SIZE              0x2000   /* also on 32-bit: the tt_thread pointer lives at 0x1FF8 */
 #define TEB_ExceptionList     0x000
+#ifdef __x86_64__
 #define TEB_StackBase         0x008
 #define TEB_StackLimit        0x010
 #define TEB_Self              0x030
@@ -226,6 +309,18 @@ static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == 0x70, "RUPP.
 #define TEB_DeallocationStack 0x1478
 #define TEB_TlsSlots          0x1480
 #define TEB_TlsExpansionSlots 0x1780
+#else   /* 32-bit TEB, reached through %fs */
+#define TEB_StackBase         0x004
+#define TEB_StackLimit        0x008
+#define TEB_Self              0x018
+#define TEB_ClientId          0x020
+#define TEB_ThreadLocalStoragePointer 0x02C
+#define TEB_Peb               0x030
+#define TEB_LastErrorValue    0x034
+#define TEB_DeallocationStack 0xE0C
+#define TEB_TlsSlots          0xE10
+#define TEB_TlsExpansionSlots 0xF94
+#endif
 #define TLS_MINIMUM_AVAILABLE 64
 #define TLS_EXPANSION_SLOTS   1024
 
@@ -260,7 +355,11 @@ typedef struct tt_thread {
     struct tt_thread *next;
 } tt_thread;
 
+#ifdef __x86_64__
 static inline uint8_t *tt_teb(void) { uint8_t *p; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(p)); return p; }
+#else
+static inline uint8_t *tt_teb(void) { uint8_t *p; __asm__ volatile("movl %%fs:0x18, %0" : "=r"(p)); return p; }
+#endif
 #define TEB_FIELD(type, off) (*(type *)(tt_teb() + (off)))
 static inline tt_thread *tt_current(void) { return *(tt_thread **)(tt_teb() + 0x1FF8); }
 
@@ -331,7 +430,8 @@ void tt_loader_publish_lock(void);   /* PEB.LoaderLock -> mirror of the loader l
 extern int tt_debug;
 extern bool tt_list_imports;   /* --imports: report unresolved imports and exit before running */
 tt_thread *tt_thread_setup(void *stack_base, void *stack_limit);  /* alloc TEB and set GS for the calling host thread */
-tt_thread *tt_ensure_thread(void);                                /* for foreign host threads calling into PE code */
+tt_thread *tt_ensure_thread(void);
+bool tt_thread_has_teb(void);   /* async-signal-safe */                                /* for foreign host threads calling into PE code */
 void tt_thread_list_add(tt_thread *t);
 extern tt_thread *tt_threads;
 extern pthread_mutex_t tt_threads_lock;

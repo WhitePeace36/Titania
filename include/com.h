@@ -52,7 +52,7 @@ struct PROPVARIANT {
         struct { ULONG cbSize; BYTE *pBlobData; } blob;
     };
 };
-static_assert(sizeof(PROPVARIANT) == 24);
+static_assert(sizeof(PROPVARIANT) == (TT_64 ? 24 : 16));
 struct PROPERTYKEY { GUID fmtid; DWORD pid; };
 inline bool operator==(const PROPERTYKEY &a, const PROPERTYKEY &b) { return a.fmtid == b.fmtid && a.pid == b.pid; }
 
