@@ -1179,6 +1179,7 @@ __declspec(dllimport) wchar_t __cdecl _Towupper(wchar_t, const _Ctypevec *);
 }
 struct _iobuf;
 static void test_locale();
+static void test_time_get();
 static void test_ios_base();
 namespace std {
 typedef long long streamsize, streamoff;
@@ -1265,6 +1266,7 @@ public:
         __declspec(dllimport) static _Locimp *_Clocptr;
         friend class locale;
         friend void ::test_locale();
+        friend void ::test_time_get();
         __declspec(dllimport) static _Locimp *__cdecl _New_Locimp(bool = false);
         __declspec(dllimport) static _Locimp *__cdecl _New_Locimp(const _Locimp &);
         __declspec(dllimport) static _Locimp *__cdecl _Makeloc(const _Locinfo &, int, _Locimp *, const locale *);
@@ -2405,6 +2407,73 @@ static void test_time_put_codecvt()
     CHECK(in32(f32, &st, utf8, utf8 + 7, &m1, u32, u32 + 4, &m3) == std::codecvt_base::ok && m3 == u32 + 3 && u32[2] == 0x1F600);
 }
 
+/* time_get<char>: the classic locale's names and a named locale's (through the decorated exports) */
+namespace std { template <class E> struct istreambuf_iterator_ { basic_streambuf<E, char_traits<E>> *_Strbuf; bool _Got; E _Val; }; }
+typedef std::istreambuf_iterator_<char> in_it;
+extern "C" {
+__declspec(dllimport) size_t __cdecl time_get_Getcat(const std::locale::facet **, const std::locale *) __asm__("?_Getcat@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+__declspec(dllimport) in_it *__cdecl time_get_fmt(const void *, in_it *, in_it *, in_it *, std::ios_base *, int *, tm_ *, const char *, const char *) __asm__("?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD4@Z");
+}
+typedef in_it *(__stdcall *tg_fn)(const void *, in_it *, in_it *, in_it *, std::ios_base *, int *, tm_ *);
+typedef in_it *(__stdcall *tg_get_fn)(const void *, in_it *, in_it *, in_it *, std::ios_base *, int *, tm_ *, char, char);
+static int tg_run(const std::locale::facet *f, int slot, const char *text, tm_ *t, std::istream &, test_buf &)
+{
+    test_buf b(text);
+    std::istream is(&b);
+    in_it first = { &b, false, 0 }, last = { nullptr, false, 0 }, ret;
+    int st = 0;
+    ((tg_fn)(*(void ***)f)[slot])(f, &ret, &first, &last, &is, &st, t);
+    return st;
+}
+static void test_time_get()
+{
+    const std::locale &c = std::locale::classic();
+    const std::locale::facet *tg = nullptr;
+    CHECK(time_get_Getcat(&tg, &c) == 5 && tg != nullptr);
+    test_buf b("");
+    std::istream is(&b);
+    typedef int (__stdcall *order_fn)(const void *);
+    CHECK(((order_fn)(*(void ***)tg)[3])(tg) == 2);                         /* mdy */
+    tm_ t = {};
+    int st = tg_run(tg, 5, "01/02/2024", &t, is, b);
+    CHECK(!(st & 2) && t.tm_mon == 0 && t.tm_mday == 2 && t.tm_year == 124);
+    st = tg_run(tg, 5, "13/40/2024", &t, is, b);
+    CHECK(st & 2);                                                          /* no 13th month */
+    st = tg_run(tg, 6, "Tuesday!", &t, is, b); CHECK(!(st & 2) && t.tm_wday == 2);
+    st = tg_run(tg, 6, "fri", &t, is, b); CHECK(!(st & 2) && t.tm_wday == 5);      /* case-blind, abbreviated */
+    st = tg_run(tg, 6, "Fry", &t, is, b); CHECK(st & 2);
+    st = tg_run(tg, 7, "Feb", &t, is, b); CHECK(!(st & 2) && t.tm_mon == 1);
+    st = tg_run(tg, 4, "03:04:05", &t, is, b); CHECK(!(st & 2) && t.tm_hour == 3 && t.tm_min == 4 && t.tm_sec == 5);
+    st = tg_run(tg, 4, "03-04", &t, is, b); CHECK(st & 2);
+    st = tg_run(tg, 8, "99", &t, is, b); CHECK(!(st & 2) && t.tm_year == 99);
+    st = tg_run(tg, 8, "05", &t, is, b); CHECK(!(st & 2) && t.tm_year == 105);
+    {
+        test_buf b1("2024-03-15 1:45 PM"), b2("12:30"), b3("x");
+        in_it first = { &b1, false, 0 }, last = { nullptr, false, 0 }, ret;
+        const char fmt[] = "%Y-%m-%d %I:%M %p";
+        st = 0; tm_ u = {};
+        time_get_fmt(tg, &ret, &first, &last, &is, &st, &u, fmt, fmt + sizeof fmt - 1);
+        CHECK(!(st & 2) && u.tm_year == 124 && u.tm_mon == 2 && u.tm_mday == 15 && u.tm_hour == 13 && u.tm_min == 45);
+        first = { &b2, false, 0 }; st = 0;
+        typedef in_it *(__stdcall *get_fn)(const void *, in_it *, in_it *, in_it *, std::ios_base *, int *, tm_ *, char, char);
+        ((get_fn)(*(void ***)tg)[9])(tg, &ret, &first, &last, &is, &st, &u, 'R', 0);
+        CHECK(!(st & 2) && u.tm_hour == 12 && u.tm_min == 30);
+        first = { &b3, false, 0 }; st = 0;
+        ((get_fn)(*(void ***)tg)[9])(tg, &ret, &first, &last, &is, &st, &u, 'Q', 0);
+        CHECK(st & 2);                                                      /* unknown specifier */
+    }
+    /* a named locale: its month names and date order */
+    std::locale::_Locimp *imp = std::locale::_Locimp::_New_Locimp(false);
+    { std::_Locinfo li("de-DE"); std::locale::_Locimp::_Makeloc(li, 0x3f, imp, nullptr); }
+    std::locale de(imp);
+    const std::locale::facet *dg = nullptr;
+    CHECK(time_get_Getcat(&dg, &de) == 5 && dg != nullptr && ((order_fn)(*(void ***)dg)[3])(dg) == 1);   /* dmy */
+    st = tg_run(dg, 7, "M\xc3\xa4rz", &t, is, b); CHECK(!(st & 2) && t.tm_mon == 2);
+    st = tg_run(dg, 6, "Mittwoch", &t, is, b); CHECK(!(st & 2) && t.tm_wday == 3);
+    st = tg_run(dg, 5, "15/03/2024", &t, is, b); CHECK(!(st & 2) && t.tm_mday == 15 && t.tm_mon == 2 && t.tm_year == 124);
+    CHECK(!strcmp(setlocale(0, nullptr), "C"));                             /* making the facet left the CRT alone */
+}
+
 /* ================================================================== experimental filesystem, __crt*, time_base, special math, tzdb */
 extern "C" {
 __declspec(dllimport) void *__stdcall LoadLibraryA(const char *);
@@ -2918,6 +2987,7 @@ int main(void)
     test_std_streams();
     test_misc();
     test_time_put_codecvt();
+    test_time_get();
     test_filesystem();
     test_crt_wrappers();
     test_time_base();

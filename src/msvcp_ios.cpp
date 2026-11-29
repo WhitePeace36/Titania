@@ -1546,9 +1546,11 @@ template <class C> static WINAPI time_put_obj<C> *time_put_ctor(time_put_obj<C> 
 template <class C> static WINAPI time_put_obj<C> *time_put_ctor_name(time_put_obj<C> *f, const char *, size_t refs) { return time_put_ctor_locinfo(f, nullptr, refs); }
 template <class C> static WINAPI time_put_obj<C> *time_put_ctor_default(time_put_obj<C> *f) { return time_put_ctor(f, 0); }
 template <class C> static WINAPI void time_put_dtor(time_put_obj<C> *f) { crt_free(f->tnames); f->tnames = nullptr; }
-template <class C> static WINAPI size_t time_put_Getcat(const facet **pp, const locale_obj *)
+template <class C> static facet *make_time_put(const char *) { time_put_obj<C> *f = crt_new<time_put_obj<C>>(); return f ? time_put_ctor(f, 0) : nullptr; }
+/* the facet of the locale's name (its LC_TIME names), as _Getcat does with _Locinfo(_Ploc->c_str()) */
+template <class C> static WINAPI size_t time_put_Getcat(const facet **pp, const locale_obj *loc)
 {
-    if (pp && !*pp) { time_put_obj<C> *f = crt_new<time_put_obj<C>>(); if (f) *pp = time_put_ctor(f, 0); }
+    if (pp && !*pp) *pp = make_with_locinfo(loc, make_time_put<C>);
     return CAT_TIME;
 }
 template <class C> static WINAPI ostreambuf_iter<C> *time_put_put(const time_put_obj<C> *f, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, ios_base_obj *ios, C fill, const void *tm, char fmt, char mod)
@@ -1568,6 +1570,327 @@ template <class C> static WINAPI ostreambuf_iter<C> *time_put_put_pattern(const 
     }
     *ret = it;
     return ret;
+}
+
+/* ================================================================== time_get */
+/* Microsoft's xloctime, with the names of the locale the facet was made for: _Days ":Sun:Sunday:...",
+ * _Months, _Ampm ":AM:am:PM:pm", the date order and the conversion data */
+namespace {
+template <class C> struct time_get_obj : facet { const C *days, *months, *ampm; int dateorder; cvtvec cvt; };
+static_assert(sizeof(time_get_obj<char>) == 88, "time_get layout");
+struct ms_tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
+enum { TG_DATE_ORDER = 3, TG_TIME, TG_DATE, TG_WEEKDAY, TG_MONTHNAME, TG_YEAR, TG_GET };
+template <class C> C tg_lower(C c)
+{
+    if (c < 0x80) return c >= 'A' && c <= 'Z' ? (C)(c + 32) : c;
+    if (kind_of<C>() == 0) return c;
+    WCHAR in = (WCHAR)c, out = (WCHAR)c;
+    if (in >= 0xC0 && in <= 0xDE && in != 0xD7) out = (WCHAR)(in + 32);   /* Latin-1; others via towlower */
+    else out = (WCHAR)MSVCP_API("msvcrt", "towlower", uint16_t (CDECL *)(uint16_t))(in);
+    return (C)out;
+}
+/* _Getloctxt: the field of fields ("<sep>f0<sep>f1...") that matches the input longest, case-blind; -1 if none */
+template <class C> int getloctxt(istreambuf_iter<C> *first, const C *fields)
+{
+    size_t nf = 0;
+    for (size_t i = 0; fields[i]; i++) if (fields[i] == fields[0]) nf++;
+    char col[64] = { 0 };
+    if (nf > sizeof col) nf = sizeof col;
+    int ans = -2;
+    for (size_t column = 1;; column++, it_inc(first), ans = -1) {
+        bool prefix = false;
+        size_t off = 0;
+        for (size_t f = 0; f < nf; f++) {
+            while (fields[off] && fields[off] != fields[0]) off++;
+            if (col[f]) off += (size_t)col[f];
+            else if (fields[off += column] == fields[0] || !fields[off]) { col[f] = (char)(column < 127 ? column : 127); ans = (int)f; }
+            else if (it_at_end(first) || tg_lower(fields[off]) != tg_lower(it_get(first))) col[f] = (char)(column < 127 ? column : 127);
+            else prefix = true;
+        }
+        if (!prefix || it_at_end(first)) break;
+    }
+    return ans;
+}
+/* _Getint_v2: an integer in [lo, hi] of at most as many digits as hi has (spaces count too) */
+template <class C> int getint(istreambuf_iter<C> *first, int lo, int hi, int *val, int *digits, const facet *ct)
+{
+    int hid = hi <= 9 ? 1 : hi <= 99 ? 2 : hi <= 999 ? 3 : 4;
+    char buf[32], *p = buf;
+    int n = 0;
+    while (!it_at_end(first) && n < hid && ctype_is<C>(ct, 0x48 /* space */, it_get(first))) { it_inc(first); n++; }
+    if (!it_at_end(first) && n < hid) {
+        char ch = ctype_narrow<C>(ct, it_get(first), 0);
+        if (ch == '+' || ch == '-') { *p++ = ch; it_inc(first); }
+    }
+    for (; !it_at_end(first) && n < hid && ctype_narrow<C>(ct, it_get(first), 0) == '0'; it_inc(first)) n++;
+    if (n > 0) *p++ = '0';
+    char ch;
+    for (; !it_at_end(first) && (ch = ctype_narrow<C>(ct, it_get(first), 0)) >= '0' && ch <= '9' && n < hid; n++, it_inc(first)) if (p < buf + sizeof buf - 1) *p++ = ch;
+    if (!n) p = buf;
+    *p = 0;
+    *digits = n;
+    char *end; errno = 0;
+    long v = strtol(buf, &end, 10);
+    int st = it_at_end(first) ? S_EOF : S_GOOD;
+    if (end == buf || errno || v < lo || v > hi) st |= S_FAIL;
+    else *val = (int)v;
+    return st;
+}
+template <class C> void tg_skip_spaces(istreambuf_iter<C> *it, const facet *ct) { while (!it_at_end(it) && ctype_is<C>(ct, 0x48, it_get(it))) it_inc(it); }
+template <class C> C *dup_narrow_names(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    C *d = (C *)tt_heap_alloc(n * sizeof(C), false);
+    if (d) for (size_t i = 0; i < n; i++) d[i] = (C)(unsigned char)s[i];
+    return d;
+}
+}
+template <class C> static WINAPI void time_get_Tidy(time_get_obj<C> *f)
+{
+    crt_free((void *)f->days); crt_free((void *)f->months); crt_free((void *)f->ampm);
+    f->days = f->months = f->ampm = nullptr;
+}
+/* the C runtime's current locale is the one a _Locinfo switched to */
+template <class C> static WINAPI void time_get_Init(time_get_obj<C> *f, const locinfo *)
+{
+    f->days = f->months = f->ampm = nullptr;
+    MSVCP_API("msvcp140", "_Getcvt", cvtvec *(WINAPI *)(cvtvec *))(&f->cvt);
+    if (kind_of<C>() == 0) {
+        f->days = (const C *)api<char *(CDECL *)(void)>("msvcrt", "_Getdays")();
+        f->months = (const C *)api<char *(CDECL *)(void)>("msvcrt", "_Getmonths")();
+    } else {
+        f->days = (const C *)api<char16_t *(CDECL *)(void)>("msvcrt", "_W_Getdays")();
+        f->months = (const C *)api<char16_t *(CDECL *)(void)>("msvcrt", "_W_Getmonths")();
+    }
+    f->ampm = dup_narrow_names<C>(":AM:am:PM:pm");
+    f->dateorder = MSVCP_API("msvcp140", "_Getdateorder", int (WINAPI *)(void))();
+}
+template <class C> static WINAPI void *time_get_vdtor(time_get_obj<C> *f, unsigned flags) { time_get_Tidy(f); if (flags & 1) crt_free(f); return f; }
+template <class C> static WINAPI int time_get_do_date_order(const time_get_obj<C> *f) { return f->dateorder; }
+template <class C> static WINAPI istreambuf_iter<C> *time_get_do_get_time(const time_get_obj<C> *, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *, ios_base_obj *ios, int *state, ms_tm *t)
+{
+    const facet *ct = use_ctype<C>(ios->ploc);
+    int d;
+    istreambuf_iter<C> it = *first;
+    *state |= getint(&it, 0, 23, &t->tm_hour, &d, ct);
+    if (*state != S_GOOD || ctype_narrow<C>(ct, it_get(&it), 0) != ':') *state |= S_FAIL;
+    else { it_inc(&it); *state |= getint(&it, 0, 59, &t->tm_min, &d, ct); }
+    if (*state != S_GOOD || ctype_narrow<C>(ct, it_get(&it), 0) != ':') *state |= S_FAIL;
+    else { it_inc(&it); *state |= getint(&it, 0, 60, &t->tm_sec, &d, ct); }
+    *ret = it;
+    return ret;
+}
+template <class C> static WINAPI istreambuf_iter<C> *time_get_do_get_weekday(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *, ios_base_obj *, int *state, ms_tm *t)
+{
+    istreambuf_iter<C> it = *first;
+    int n = getloctxt(&it, f->days);
+    if (n < 0) *state |= S_FAIL; else t->tm_wday = n >> 1;
+    *ret = it;
+    return ret;
+}
+template <class C> static WINAPI istreambuf_iter<C> *time_get_do_get_monthname(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *, ios_base_obj *, int *state, ms_tm *t)
+{
+    istreambuf_iter<C> it = *first;
+    int n = getloctxt(&it, f->months);
+    if (n < 0) *state |= S_FAIL; else t->tm_mon = n >> 1;
+    *ret = it;
+    return ret;
+}
+template <class C> static WINAPI istreambuf_iter<C> *time_get_do_get_year(const time_get_obj<C> *, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *, ios_base_obj *ios, int *state, ms_tm *t)
+{
+    const facet *ct = use_ctype<C>(ios->ploc);
+    istreambuf_iter<C> it = *first;
+    int v = 0, d;
+    int r = getint(&it, 0, 9999, &v, &d, ct);
+    *state |= r;
+    if (!(r & S_FAIL)) {
+        if (d <= 2) { if (v < 69) t->tm_year = v + 100; else if (v < 100) t->tm_year = v; }
+        else t->tm_year = v - 1900;
+    }
+    *ret = it;
+    return ret;
+}
+/* the public members call the virtual functions */
+#define TG_VCALL(name, slot) \
+    template <class C> static WINAPI istreambuf_iter<C> *time_get_##name(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *last, ios_base_obj *ios, int *state, ms_tm *t) \
+    { return vcall<istreambuf_iter<C> *>(f, slot, ret, first, last, ios, state, t); }
+TG_VCALL(get_time, TG_TIME) TG_VCALL(get_date, TG_DATE) TG_VCALL(get_weekday, TG_WEEKDAY) TG_VCALL(get_monthname, TG_MONTHNAME) TG_VCALL(get_year, TG_YEAR)
+template <class C> static void tg_call(const time_get_obj<C> *f, int slot, istreambuf_iter<C> *it, istreambuf_iter<C> *last, ios_base_obj *ios, int *state, ms_tm *t)
+{
+    istreambuf_iter<C> next;
+    vcall<istreambuf_iter<C> *>(f, slot, &next, it, last, ios, state, t);
+    *it = next;
+}
+template <class C> static WINAPI istreambuf_iter<C> *time_get_do_get_date(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *last, ios_base_obj *ios, int *state, ms_tm *t)
+{
+    enum { no_order, dmy, mdy, ymd, ydm };
+    const facet *ct = use_ctype<C>(ios->ploc);
+    istreambuf_iter<C> it = *first;
+    int order = vcall<int>(f, TG_DATE_ORDER), d;
+    if (order == no_order) order = mdy;
+    auto skip_sep = [&]() {
+        tg_skip_spaces(&it, ct);
+        if (!it_at_end(&it)) { char ch = ctype_narrow<C>(ct, it_get(&it), 0); if (ch == ':' || ch == ',' || ch == '/') it_inc(&it); }
+        tg_skip_spaces(&it, ct);
+    };
+    if (!it_at_end(&it)) {
+        if (!ctype_is<C>(ct, 4 /* digit */, it_get(&it))) { tg_call(f, TG_MONTHNAME, &it, last, ios, state, t); order = mdy; }
+        else if (order == mdy) { *state |= getint(&it, 1, 12, &t->tm_mon, &d, ct); t->tm_mon--; }
+        else if (order == dmy) *state |= getint(&it, 1, 31, &t->tm_mday, &d, ct);
+        else tg_call(f, TG_YEAR, &it, last, ios, state, t);
+    }
+    skip_sep();
+    if (!it_at_end(&it)) {
+        if (!ctype_is<C>(ct, 4, it_get(&it))) {
+            if (order == mdy) *state |= S_FAIL;
+            else { tg_call(f, TG_MONTHNAME, &it, last, ios, state, t); if (order == ydm) order = ymd; }
+        } else if (order == dmy || order == ymd) { *state |= getint(&it, 1, 12, &t->tm_mon, &d, ct); t->tm_mon--; }
+        else *state |= getint(&it, 1, 31, &t->tm_mday, &d, ct);
+    }
+    skip_sep();
+    if (it_at_end(&it)) *state |= S_FAIL;
+    else if (!ctype_is<C>(ct, 4, it_get(&it))) {
+        if (order != ydm) *state |= S_FAIL;
+        else tg_call(f, TG_MONTHNAME, &it, last, ios, state, t);
+    } else if (order == ydm) { *state |= getint(&it, 1, 12, &t->tm_mon, &d, ct); t->tm_mon--; }
+    else if (order == ymd) *state |= getint(&it, 1, 31, &t->tm_mday, &d, ct);
+    else tg_call(f, TG_YEAR, &it, last, ios, state, t);
+    if (it_at_end(&it)) *state |= S_EOF;
+    *ret = it;
+    return ret;
+}
+template <class C> static WINAPI istreambuf_iter<C> *time_get_do_get(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *last, ios_base_obj *ios, int *state, ms_tm *t, char spec, char);
+/* _Getfmt: a fixed pattern ("%H : %M : %S"): ' ' skips spaces, '%' converts a field */
+template <class C> static WINAPI istreambuf_iter<C> *time_get_Getfmt(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *last, ios_base_obj *ios, int *state, ms_tm *t, const char *fmt)
+{
+    const facet *ct = use_ctype<C>(ios->ploc);
+    istreambuf_iter<C> it = *first;
+    for (; *fmt; fmt++) {
+        if (it_at_end(&it)) { *state |= S_FAIL; break; }
+        if (*fmt == '%') {
+            istreambuf_iter<C> next;
+            vcall<istreambuf_iter<C> *>(f, TG_GET, &next, &it, last, ios, state, t, *++fmt, (char)0);
+            it = next;
+        } else if (*fmt == ' ') tg_skip_spaces(&it, ct);
+        else if (ctype_narrow<C>(ct, it_get(&it), 0) != *fmt) { *state |= S_FAIL; break; }
+        else it_inc(&it);
+    }
+    if (it_at_end(&it)) *state |= S_EOF;
+    *ret = it;
+    return ret;
+}
+template <class C> static WINAPI istreambuf_iter<C> *time_get_do_get(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *last, ios_base_obj *ios, int *state, ms_tm *t, char spec, char)
+{
+    const facet *ct = use_ctype<C>(ios->ploc);
+    istreambuf_iter<C> it = *first;
+    int ans = 0, d;
+    *state = S_GOOD;
+    auto fmt = [&](const char *p) { istreambuf_iter<C> next; time_get_Getfmt(f, &next, &it, last, ios, state, t, p); it = next; };
+    switch (spec) {
+    case 'a': case 'A': tg_call(f, TG_WEEKDAY, &it, last, ios, state, t); break;
+    case 'b': case 'B': case 'h': tg_call(f, TG_MONTHNAME, &it, last, ios, state, t); break;
+    case 'c': fmt("%a %b %e %T %Y"); break;
+    case 'C': *state |= getint(&it, 0, 99, &ans, &d, ct); if (!(*state & S_FAIL)) t->tm_year = ans * 100 - 1900; break;
+    case 'd': case 'e': *state |= getint(&it, 1, 31, &t->tm_mday, &d, ct); break;
+    case 'D': case 'x': fmt("%m / %d / %y"); break;
+    case 'H': *state |= getint(&it, 0, 23, &t->tm_hour, &d, ct); break;
+    case 'I': *state |= getint(&it, 1, 12, &ans, &d, ct); if (!(*state & S_FAIL)) t->tm_hour = ans == 12 ? 0 : ans; break;
+    case 'j': *state |= getint(&it, 1, 366, &t->tm_yday, &d, ct); break;
+    case 'm': *state |= getint(&it, 1, 12, &ans, &d, ct); if (!(*state & S_FAIL)) t->tm_mon = ans - 1; break;
+    case 'M': *state |= getint(&it, 0, 59, &t->tm_min, &d, ct); break;
+    case 'n': case 't': fmt(" "); break;
+    case 'p': ans = getloctxt(&it, f->ampm); if (ans < 0) *state |= S_FAIL; else if (ans > 1) t->tm_hour += 12; break;
+    case 'r': fmt("%I : %M : %S %p"); break;
+    case 'R': fmt("%H : %M"); break;
+    case 'S': *state |= getint(&it, 0, 60, &t->tm_sec, &d, ct); break;
+    case 'T': case 'X': fmt("%H : %M : %S"); break;
+    case 'U': case 'W': *state |= getint(&it, 0, 53, &t->tm_yday, &d, ct); break;
+    case 'w': *state |= getint(&it, 0, 6, &t->tm_wday, &d, ct); break;
+    case 'y': *state |= getint(&it, 0, 99, &ans, &d, ct); if (!(*state & S_FAIL)) t->tm_year = ans < 69 ? ans + 100 : ans; break;
+    case 'Y': *state |= getint(&it, 0, 9999, &ans, &d, ct); if (!(*state & S_FAIL)) t->tm_year = ans - 1900; break;
+    case '%': if (it_at_end(&it) || ctype_narrow<C>(ct, it_get(&it), 0) != '%') *state |= S_FAIL; else it_inc(&it); break;
+    default: *state |= S_FAIL; break;
+    }
+    if (it_at_end(&it)) *state |= S_EOF;
+    *ret = it;
+    return ret;
+}
+template <class C> static WINAPI istreambuf_iter<C> *time_get_get_spec(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *last, ios_base_obj *ios, int *state, ms_tm *t, char spec, char mod)
+{ return vcall<istreambuf_iter<C> *>(f, TG_GET, ret, first, last, ios, state, t, spec, mod); }
+/* get with a format string: literals match case-blind, whitespace skips whitespace, %[EOQ#]x converts */
+template <class C> static WINAPI istreambuf_iter<C> *time_get_get_format(const time_get_obj<C> *f, istreambuf_iter<C> *ret, istreambuf_iter<C> *first, istreambuf_iter<C> *last, ios_base_obj *ios, int *state, ms_tm *t, const C *fb, const C *fe)
+{
+    const facet *ct = use_ctype<C>(ios->ploc);
+    istreambuf_iter<C> it = *first;
+    *state = S_GOOD;
+    for (; fb != fe; fb++) {
+        if (*state != S_GOOD) break;
+        if (it_at_end(&it)) { *state = S_EOF | S_FAIL; break; }
+        if (ctype_narrow<C>(ct, *fb, 0) != '%') {
+            if (ctype_is<C>(ct, 0x48, *fb)) tg_skip_spaces(&it, ct);
+            else if (tg_lower(it_get(&it)) != tg_lower(*fb)) { *state |= S_FAIL; break; }
+            else it_inc(&it);
+        } else if (++fb == fe) { *state = S_FAIL; break; }
+        else {
+            char spec = ctype_narrow<C>(ct, *fb, 0), mod = 0;
+            if (spec == 'E' || spec == 'O' || spec == 'Q' || spec == '#') {
+                if (++fb == fe) { *state = S_FAIL; break; }
+                mod = spec; spec = ctype_narrow<C>(ct, *fb, 0);
+            }
+            istreambuf_iter<C> next;
+            vcall<istreambuf_iter<C> *>(f, TG_GET, &next, &it, last, ios, state, t, spec, mod);
+            it = next;
+        }
+    }
+    *ret = it;
+    return ret;
+}
+template <class C> static WINAPI int time_get_date_order(const time_get_obj<C> *f) { return vcall<int>(f, TG_DATE_ORDER); }
+/* _Getint(_First, _Last, lo, hi, val, ctype) */
+template <class C> static WINAPI int time_get_Getint(const time_get_obj<C> *, istreambuf_iter<C> *first, istreambuf_iter<C> *, int lo, int hi, int *val, const facet *ct)
+{ int d; return getint(first, lo, hi, val, &d, ct); }
+template <class C> struct time_get_class {
+    static inline const void *vtable[11] = { nullptr, (const void *)time_get_vdtor<C>, (const void *)facet_incref_call, (const void *)facet_decref_call,
+        (const void *)time_get_do_date_order<C>, (const void *)time_get_do_get_time<C>, (const void *)time_get_do_get_date<C>,
+        (const void *)time_get_do_get_weekday<C>, (const void *)time_get_do_get_monthname<C>, (const void *)time_get_do_get_year<C>,
+        (const void *)time_get_do_get<C> };
+    static inline rtti_class rtti = { kind_of<C>() == 0 ? ".?AV?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@"
+        : kind_of<C>() == 1 ? ".?AV?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@"
+        : ".?AV?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@", &rtti_facet, sizeof(time_get_obj<C>), nullptr, nullptr, vtable };
+    static inline locale_id id;
+};
+MSVCP_RTTI_T(time_get_c, time_get_class<char>::rtti) MSVCP_RTTI_T(time_get_w, time_get_class<char16_t>::rtti) MSVCP_RTTI_T(time_get_s, time_get_class<uint16_t>::rtti)
+template <class C> static WINAPI time_get_obj<C> *time_get_ctor_locinfo(time_get_obj<C> *f, const locinfo *li, size_t refs)
+{
+    init();
+    f->vptr = vptr_of(time_get_class<C>::rtti);
+    f->refs = (uint32_t)refs;
+    time_get_Init(f, li);
+    return f;
+}
+/* the "C" locale's names, or the named locale's */
+template <class C> static WINAPI time_get_obj<C> *time_get_ctor_name(time_get_obj<C> *f, const char *name, size_t refs)
+{
+    locinfo li;
+    auto ctor = MSVCP_API("msvcp140", "?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@PEBD@Z", void (WINAPI *)(locinfo *, const char *));
+    auto dtor = MSVCP_API("msvcp140", "?_Locinfo_dtor@_Locinfo@std@@SAXPEAV12@@Z", void (WINAPI *)(locinfo *));
+    ctor(&li, name ? name : "C");
+    time_get_ctor_locinfo(f, &li, refs);
+    dtor(&li);
+    return f;
+}
+template <class C> static WINAPI time_get_obj<C> *time_get_ctor(time_get_obj<C> *f, size_t refs) { return time_get_ctor_name(f, "C", refs); }
+template <class C> static WINAPI time_get_obj<C> *time_get_ctor_default(time_get_obj<C> *f) { return time_get_ctor(f, 0); }
+template <class C> static WINAPI void time_get_dtor(time_get_obj<C> *f) { time_get_Tidy(f); }
+template <class C> static facet *make_time_get(const char *)
+{
+    time_get_obj<C> *f = crt_new<time_get_obj<C>>();
+    return f ? time_get_ctor_locinfo(f, nullptr, 0) : nullptr;
+}
+template <class C> static WINAPI size_t time_get_Getcat(const facet **pp, const locale_obj *loc)
+{
+    if (pp && !*pp) *pp = make_with_locinfo(loc, make_time_get<C>);
+    return CAT_TIME;
 }
 
 /* ================================================================== the standard streams */
@@ -1868,6 +2191,29 @@ TT_EXPORTS("msvcp140", msvcp_ios_streams,
     { "??_8?$basic_iostream@_WU?$char_traits@_W@std@@@std@@7B?$basic_ostream@_WU?$char_traits@_W@std@@@1@@", (void *)iostream_vbtable_o },
     { "??_8?$basic_iostream@GU?$char_traits@G@std@@@std@@7B?$basic_istream@GU?$char_traits@G@std@@@1@@", (void *)iostream_vbtable_i },
     { "??_8?$basic_iostream@GU?$char_traits@G@std@@@std@@7B?$basic_ostream@GU?$char_traits@G@std@@@1@@", (void *)iostream_vbtable_o })
+
+#define TG "?$time_get@#V?$istreambuf_iterator@#U?$char_traits@#@std@@@std@@@std@@"
+#define TGI "?AV?$istreambuf_iterator@#U?$char_traits@#@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@"
+TT_EXPORTS("msvcp140", msvcp_timeget,
+    X3("??0" TG "QEAA@AEBV_Locinfo@1@_K@Z", time_get_ctor_locinfo), X3("??0" TG "QEAA@_K@Z", time_get_ctor), X3("??0" TG "IEAA@PEBD_K@Z", time_get_ctor_name),
+    X3("??_F" TG "QEAAXXZ", time_get_ctor_default), X3("??1" TG "MEAA@XZ", time_get_dtor), X3("?_Init@" TG "IEAAXAEBV_Locinfo@2@@Z", time_get_Init),
+    X3("?_Tidy@" TG "AEAAXXZ", time_get_Tidy), X3("?_Getcat@" TG "SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", time_get_Getcat),
+    { MSVCP_N("??_7" TG "6B@", 0), (void *)&time_get_class<char>::vtable[1] }, { MSVCP_N("??_7" TG "6B@", 1), (void *)&time_get_class<char16_t>::vtable[1] },
+    { MSVCP_N("??_7" TG "6B@", 2), (void *)&time_get_class<uint16_t>::vtable[1] },
+    { MSVCP_N("?id@" TG "2V0locale@2@A", 0), (void *)&time_get_class<char>::id }, { MSVCP_N("?id@" TG "2V0locale@2@A", 1), (void *)&time_get_class<char16_t>::id },
+    { MSVCP_N("?id@" TG "2V0locale@2@A", 2), (void *)&time_get_class<uint16_t>::id },
+    X3("?date_order@" TG "QEBA?AW4dateorder@time_base@2@XZ", time_get_date_order), X3("?do_date_order@" TG "MEBA?AW4dateorder@time_base@2@XZ", time_get_do_date_order),
+    X3("?do_get@" TG "MEBA" TGI "DD@Z", time_get_do_get), X3("?get@" TG "QEBA" TGI "DD@Z", time_get_get_spec),
+    X3("?do_get_date@" TG "MEBA" TGI "@Z", time_get_do_get_date), X3("?do_get_time@" TG "MEBA" TGI "@Z", time_get_do_get_time),
+    X3("?do_get_weekday@" TG "MEBA" TGI "@Z", time_get_do_get_weekday), X3("?do_get_monthname@" TG "MEBA" TGI "@Z", time_get_do_get_monthname),
+    X3("?do_get_year@" TG "MEBA" TGI "@Z", time_get_do_get_year), X3("?get_date@" TG "QEBA" TGI "@Z", time_get_get_date),
+    X3("?get_time@" TG "QEBA" TGI "@Z", time_get_get_time), X3("?get_weekday@" TG "QEBA" TGI "@Z", time_get_get_weekday),
+    X3("?get_monthname@" TG "QEBA" TGI "@Z", time_get_get_monthname), X3("?get_year@" TG "QEBA" TGI "@Z", time_get_get_year),
+    { MSVCP_N("?get@" TG "QEBA" TGI "PEBD4@Z", 0), (void *)time_get_get_format<char> },
+    { MSVCP_N("?get@" TG "QEBA" TGI "PEB_W4@Z", 1), (void *)time_get_get_format<char16_t> },
+    { MSVCP_N("?get@" TG "QEBA" TGI "PEBG4@Z", 2), (void *)time_get_get_format<uint16_t> },
+    X3("?_Getfmt@" TG "IEBA" TGI "PEBD@Z", time_get_Getfmt),
+    X3("?_Getint@" TG "AEBAHAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@2@0HHAEAHAEBV?$ctype@#@2@@Z", time_get_Getint))
 
 #define TP "?$time_put@#V?$ostreambuf_iterator@#U?$char_traits@#@std@@@std@@@std@@"
 #define TPI "?AV?$ostreambuf_iterator@#U?$char_traits@#@std@@@2@V32@AEAVios_base@2@#PEBUtm@@"
