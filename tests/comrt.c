@@ -383,6 +383,53 @@ static void test_rot(void)
     IRunningObjectTable_Release(rot);
 }
 
+/* COM server helpers MicrosoftEdgeUpdate.exe delay-loads (0xC06D007F while missing): call context
+ * (no call in progress), server process references, class streams, OleLockRunning, CoGetObject */
+static void test_server_helpers(void)
+{
+    IUnknown *ctx = (IUnknown *)1;
+    CHECK_HR(CoGetCallContext(&IID_IUnknown, (void **)&ctx), RPC_E_CALL_COMPLETE);
+    CHECK(ctx == NULL);
+    CHECK_HR(CoImpersonateClient(), RPC_E_CALL_COMPLETE);
+    CHECK_HR(CoRevertToSelf(), RPC_E_CALL_COMPLETE);
+    CHECK(CoAddRefServerProcess() == 1 && CoAddRefServerProcess() == 2);
+    CHECK(CoReleaseServerProcess() == 1 && CoReleaseServerProcess() == 0 && CoReleaseServerProcess() == 0);
+    /* WriteClassStm / ReadClassStm / OleSaveToStream */
+    IStream *s = NULL;
+    CHECK_HR(CreateStreamOnHGlobal(NULL, TRUE, &s), S_OK);
+    if (s) {
+        CLSID got;
+        LARGE_INTEGER zero = { 0 };
+        CHECK_HR(WriteClassStm(s, &CLSID_Mine), S_OK);
+        CHECK_HR(OleSaveToStream(NULL, s), S_OK);   /* no object: CLSID_NULL */
+        IStream_Seek(s, zero, STREAM_SEEK_SET, NULL);
+        CHECK_HR(ReadClassStm(s, &got), S_OK);
+        CHECK(IsEqualGUID(&got, &CLSID_Mine));
+        CHECK_HR(ReadClassStm(s, &got), S_OK);
+        CHECK(IsEqualGUID(&got, &CLSID_NULL));
+        CHECK_HR(ReadClassStm(s, &got), STG_E_READFAULT);   /* the end of the stream */
+        CHECK_HR(WriteClassStm(NULL, &CLSID_Mine), E_INVALIDARG);
+        CHECK_HR(OleSaveToStream(NULL, NULL), E_INVALIDARG);
+        IStream_Release(s);
+    }
+    /* OleLockRunning: an object without IRunnableObject is fine */
+    CHECK_HR(OleLockRunning((IUnknown *)&my_factory, TRUE, FALSE), S_OK);
+    CHECK_HR(OleLockRunning(NULL, TRUE, FALSE), E_INVALIDARG);
+    /* CoGetObject: class monikers create the object, other names do not parse */
+    DWORD cookie = 0;
+    CHECK_HR(CoRegisterClassObject(&CLSID_Mine, (IUnknown *)&my_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie), S_OK);
+    IUnknown *made = NULL;
+    CHECK_HR(CoGetObject(L"new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, (void **)&made), S_OK);
+    CHECK(made == &outer_obj);
+    if (made) IUnknown_Release(made);
+    made = NULL;
+    CHECK_HR(CoGetObject(L"Elevation:Administrator!new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, (void **)&made), S_OK);
+    if (made) IUnknown_Release(made);
+    CoRevokeClassObject(cookie);
+    CHECK_HR(CoGetObject(L"winmgmts:\\\\.\\root\\nothing", NULL, &IID_IUnknown, (void **)&made), MK_E_SYNTAX);
+    CHECK_HR(CoGetObject(L"new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, NULL), E_POINTER);
+}
+
 int main(void)
 {
     DWORD c;
@@ -395,6 +442,7 @@ int main(void)
     test_mta_usage();
     test_bind_ctx();
     test_rot();
+    test_server_helpers();
     CoUninitialize();
     if (!fails) printf("COMRT OK\n");
     return fails;

@@ -292,6 +292,86 @@ int main(void)
         free(fsd);
         CHECK(!GetFileSecurityW(L"C:\\no\\such\\file", OWNER_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_FILE_NOT_FOUND);
     }
+    /* AddAce: MicrosoftEdgeUpdate.exe (WebView2 bootstrapper) delay-loads it and died with 0xC06D007F
+     * while it was missing */
+    {
+        BYTE ab[256], src[256]; ACL *a = (ACL *)ab, *s = (ACL *)src;
+        PSID everyone = NULL, system = NULL;
+        SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY, nt = SECURITY_NT_AUTHORITY;
+        CHECK(AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone));
+        CHECK(AllocateAndInitializeSid(&nt, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &system));
+        /* two ACEs built in a scratch ACL, then copied as a list */
+        CHECK(InitializeAcl(s, sizeof src, ACL_REVISION));
+        CHECK(AddAccessAllowedAce(s, ACL_REVISION, GENERIC_READ, everyone));
+        CHECK(AddAccessDeniedAce(s, ACL_REVISION, GENERIC_WRITE, system));
+        void *first = NULL, *second = NULL;
+        CHECK(GetAce(s, 0, &first) && GetAce(s, 1, &second));
+        DWORD list_len = ((ACE_HEADER *)first)->AceSize + ((ACE_HEADER *)second)->AceSize;
+        CHECK(InitializeAcl(a, sizeof ab, ACL_REVISION));
+        CHECK(AddAccessAllowedAce(a, ACL_REVISION, GENERIC_ALL, system));
+        CHECK(AddAce(a, ACL_REVISION, 0, first, list_len) && a->AceCount == 3);   /* inserted before the existing one */
+        ACCESS_ALLOWED_ACE *e = NULL;
+        CHECK(GetAce(a, 0, (void **)&e) && e->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && e->Mask == GENERIC_READ && EqualSid(&e->SidStart, everyone));
+        CHECK(GetAce(a, 1, (void **)&e) && e->Header.AceType == ACCESS_DENIED_ACE_TYPE && e->Mask == GENERIC_WRITE);
+        CHECK(GetAce(a, 2, (void **)&e) && e->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && e->Mask == GENERIC_ALL && EqualSid(&e->SidStart, system));
+        CHECK(AddAce(a, ACL_REVISION, MAXDWORD, first, ((ACE_HEADER *)first)->AceSize) && a->AceCount == 4);   /* MAXDWORD: appended */
+        CHECK(GetAce(a, 3, (void **)&e) && e->Mask == GENERIC_READ);
+        CHECK(AddAce(a, ACL_REVISION_DS, MAXDWORD, NULL, 0) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(AddAce(a, ACL_REVISION_DS, MAXDWORD, first, 0) && a->AceCount == 4 && a->AclRevision == ACL_REVISION_DS);   /* revision raised */
+        /* no room */
+        BYTE small[sizeof(ACL) + 8]; ACL *sm = (ACL *)small;
+        CHECK(InitializeAcl(sm, sizeof small, ACL_REVISION));
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAce(sm, ACL_REVISION, 0, first, list_len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sm->AceCount == 0);
+        /* a list whose sizes do not add up */
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAce(a, ACL_REVISION, 0, first, list_len - 1) && GetLastError() == ERROR_INVALID_PARAMETER && a->AceCount == 4);
+        /* an object ACE (type 5) needs ACL_REVISION_DS */
+        BYTE obj[sizeof(ACCESS_ALLOWED_OBJECT_ACE) + 16] = { 0 };
+        ((ACE_HEADER *)obj)->AceType = ACCESS_ALLOWED_OBJECT_ACE_TYPE; ((ACE_HEADER *)obj)->AceSize = sizeof obj;
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAce(sm, ACL_REVISION, 0, obj, sizeof obj) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* GetAclInformation (delay-loaded by MicrosoftEdgeUpdate.exe, too) */
+        ACL_SIZE_INFORMATION si; ACL_REVISION_INFORMATION ri;
+        CHECK(GetAclInformation(s, &si, sizeof si, AclSizeInformation) && si.AceCount == 2 &&
+              si.AclBytesInUse == sizeof(ACL) + list_len && si.AclBytesFree == sizeof src - si.AclBytesInUse);
+        CHECK(GetAclInformation(a, &ri, sizeof ri, AclRevisionInformation) && ri.AclRevision == ACL_REVISION_DS);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetAclInformation(s, &si, 8, AclSizeInformation) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetAclInformation(s, &si, sizeof si, (ACL_INFORMATION_CLASS)7) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* MakeAbsoluteSD: size query, then the split parts of a self-relative descriptor */
+        SECURITY_DESCRIPTOR asd; BYTE rel[512]; DWORD rl = sizeof rel;
+        CHECK(InitializeSecurityDescriptor(&asd, SECURITY_DESCRIPTOR_REVISION) && SetSecurityDescriptorOwner(&asd, system, FALSE) &&
+              SetSecurityDescriptorDacl(&asd, TRUE, s, FALSE) && MakeSelfRelativeSD(&asd, rel, &rl));
+        SECURITY_DESCRIPTOR out; BYTE od[256], os[64], og[64], osa[64];
+        DWORD ol = 0, odl = 0, osl = 0, ogl = 0, osal = 0;
+        SetLastError(0xdeadbeef);
+        CHECK(!MakeAbsoluteSD(rel, NULL, &ol, NULL, &odl, NULL, &osal, NULL, &osl, NULL, &ogl) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+              ol == sizeof(SECURITY_DESCRIPTOR) && odl == ((ACL *)s)->AclSize && osl == GetLengthSid(system) && ogl == 0 && osal == 0);
+        CHECK(MakeAbsoluteSD(rel, &out, &ol, (PACL)od, &odl, (PACL)osa, &osal, os, &osl, og, &ogl));
+        PSID o2 = NULL; BOOL d2, p2; PACL dl2 = NULL;
+        CHECK(GetSecurityDescriptorOwner(&out, &o2, &d2) && o2 == (PSID)os && EqualSid(o2, system));
+        CHECK(GetSecurityDescriptorDacl(&out, &p2, &dl2, &d2) && p2 && dl2 == (PACL)od && dl2->AceCount == 2);
+        CHECK(!(out.Control & SE_SELF_RELATIVE));
+        SetLastError(0xdeadbeef);   /* an absolute descriptor as input */
+        CHECK(!MakeAbsoluteSD(&asd, &out, &ol, (PACL)od, &odl, (PACL)osa, &osal, os, &osl, og, &ogl) && GetLastError() == ERROR_BAD_DESCRIPTOR_FORMAT);
+        FreeSid(everyone); FreeSid(system);
+    }
+    /* GetNamedSecurityInfo on a registry key: Administrators own it, a DACL with SYSTEM/Administrators
+     * full control and Users read (MicrosoftEdgeUpdate.exe rolled back on the user owner + NULL DACL) */
+    {
+        PSID owner = NULL, group = NULL; PACL dacl = NULL; PSECURITY_DESCRIPTOR ksd = NULL;
+        CHECK(GetNamedSecurityInfoW(L"MACHINE\\SOFTWARE", SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                    &owner, &group, &dacl, NULL, &ksd) == ERROR_SUCCESS && ksd);
+        CHECK(owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) && group && IsWellKnownSid(group, WinLocalSystemSid));
+        CHECK(dacl && IsValidAcl(dacl) && dacl->AceCount == 3);
+        ACCESS_ALLOWED_ACE *e = NULL;
+        CHECK(GetAce(dacl, 0, (void **)&e) && e->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && e->Mask == KEY_ALL_ACCESS && IsWellKnownSid(&e->SidStart, WinLocalSystemSid));
+        CHECK(GetAce(dacl, 2, (void **)&e) && e->Mask == KEY_READ && IsWellKnownSid(&e->SidStart, WinBuiltinUsersSid));
+        CHECK(IsValidSecurityDescriptor(ksd) && GetSecurityDescriptorLength(ksd) > 20);
+        LocalFree(ksd);
+    }
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

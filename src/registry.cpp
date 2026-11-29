@@ -949,9 +949,37 @@ static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filt
     return ERROR_SUCCESS;
 }
 
+/* key security: keys have no access control here (one user owns the prefix), so RegGetKeySecurity
+ * reports what Windows reports for HKLM\SOFTWARE (security.cpp's tt_key_security: owner
+ * Administrators, group SYSTEM, SYSTEM/Administrators full control, Users read), only the parts
+ * asked for; RegSetKeySecurity checks its arguments and accepts the descriptor */
+static WINAPI LONG tt_RegGetKeySecurity(HANDLE k, DWORD what, void *sd, DWORD *len)
+{
+    if (!len) return ERROR_INVALID_PARAMETER;   /* NOACCESS on Windows (the pointer is probed) */
+    {
+        tt::ScopedLock l(reg.lock);
+        Key *key = key_of(k);
+        if (!key) return ERROR_INVALID_HANDLE;
+    }
+    extern std::vector<BYTE> tt_key_security(DWORD what);   /* security.cpp */
+    std::vector<BYTE> d = tt_key_security(what & 7);
+    DWORD need = (DWORD)d.size();
+    if (!sd || *len < need) { *len = need; return ERROR_INSUFFICIENT_BUFFER; }
+    memcpy(sd, d.data(), need);
+    *len = need;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
+{
+    if (!(what & 0xF)) return ERROR_INVALID_PARAMETER;
+    if (!sd || ((BYTE *)sd)[0] != 1) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
+    tt::ScopedLock l(reg.lock);
+    return key_of(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+
 TT_EXPORTS("advapi32", registry_tx,
     TT_X(RegCreateKeyTransactedW), TT_X(RegCreateKeyTransactedA), TT_X(RegOpenKeyTransactedW), TT_X(RegOpenKeyTransactedA),
-    TT_X(RegDeleteKeyTransactedW))
+    TT_X(RegDeleteKeyTransactedW), TT_X(RegGetKeySecurity), TT_X(RegSetKeySecurity))
 TT_EXPORTS("advapi32", registry, TT_X(RegNotifyChangeKeyValue),
     TT_X(RegOpenKeyExW), TT_X(RegOpenKeyExA), TT_X(RegOpenKeyW), TT_X(RegOpenKeyA), TT_X(RegCreateKeyExW), TT_X(RegCreateKeyExA),
     TT_X(RegCreateKeyW), TT_X(RegCreateKeyA), TT_X(RegCloseKey), TT_X(RegFlushKey), TT_X(RegOpenCurrentUser), TT_X(RegOverridePredefKey),

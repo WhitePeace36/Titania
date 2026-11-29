@@ -594,12 +594,78 @@ static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
     *ace = p;
     return TRUE;
 }
+/* AddAce (RtlAddAce): copies a list of ready-made ACEs in before index `start` (past the end:
+ * appended). Object ACE types (5-8) need ACL_REVISION_DS, compound ACEs (4) revision 3; the ACL's
+ * revision is raised to the one given. */
+static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
+{
+    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *l = (BYTE *)list, *p = l;
+    WORD n = 0;
+    while (p < l + list_len) {
+        if (p + 4 > l + list_len || *(WORD *)(p + 2) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        BYTE type = p[0];
+        if ((type >= 5 && type <= 8 && rev < 4) || (type == 4 && rev < 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        p += *(WORD *)(p + 2); n++;
+    }
+    if (p != l + list_len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *end = acl_end(acl);
+    if ((size_t)(end - (BYTE *)acl) + list_len > acl->AclSize) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    BYTE *at = (BYTE *)(acl + 1);
+    for (DWORD i = 0; i < start && i < acl->AceCount; i++) at += *(WORD *)(at + 2);
+    memmove(at + list_len, at, (size_t)(end - at));
+    memcpy(at, list, list_len);
+    acl->AceCount = (WORD)(acl->AceCount + n);
+    if (acl->AclRevision < rev) acl->AclRevision = (BYTE)rev;
+    return TRUE;
+}
 static WINAPI BOOL tt_IsValidAcl(const ACL_ *acl) { return acl && (acl->AclRevision == 2 || acl->AclRevision == 4); }
 /* Get/SetSecurityInfo on files and kernel objects: the owner is the user, access is not restricted */
 static void *sid_copy_local(const sid_buf &s) { DWORD l = sid_len(s.b); void *p = tt_local_alloc(l, false); memcpy(p, s.b, l); return p; }
+/* the security of a registry key as Windows reports it for HKLM\SOFTWARE: owned by Administrators,
+ * group SYSTEM, a DACL with SYSTEM and Administrators full control and Users read access. Keys are
+ * not access-controlled here; installers check these (MicrosoftEdgeUpdate.exe rolled its install
+ * back when the key's owner was the user and its DACL NULL). Self-relative, only the parts asked for. */
+std::vector<BYTE> tt_key_security(DWORD what)
+{
+    sid_buf admins = make_sid(5, { 32, 544 }), system = make_sid(5, { 18 }), users = make_sid(5, { 32, 545 });
+    std::vector<BYTE> acl;
+    if (what & 4) {
+        const struct { const sid_buf *sid; DWORD mask; } aces[] = { { &system, 0xF003F /* KEY_ALL_ACCESS */ }, { &admins, 0xF003F }, { &users, 0x20019 /* KEY_READ */ } };
+        acl.assign(8, 0);
+        for (auto &a : aces) {
+            DWORD l = 8 + sid_len(a.sid->b);
+            size_t at = acl.size(); acl.resize(at + l);
+            acl[at] = 0; acl[at + 1] = 2 /* CONTAINER_INHERIT_ACE */; *(WORD *)&acl[at + 2] = (WORD)l; *(DWORD *)&acl[at + 4] = a.mask;
+            memcpy(&acl[at + 8], a.sid->b, sid_len(a.sid->b));
+        }
+        acl[0] = 2; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = 3;
+    }
+    std::vector<BYTE> sd(20, 0);
+    sd[0] = 1;
+    WORD control = 0x8000 | ((what & 4) ? 0x4 : 0);   /* SE_SELF_RELATIVE, SE_DACL_PRESENT */
+    *(WORD *)&sd[2] = control;
+    auto put = [&](int slot, const BYTE *p, size_t n) { *(DWORD *)&sd[4 + 4 * slot] = (DWORD)sd.size(); sd.insert(sd.end(), p, p + n); };
+    if (what & 1) put(0, admins.b, sid_len(admins.b));
+    if (what & 2) put(1, system.b, sid_len(system.b));
+    if (what & 4) put(3, acl.data(), acl.size());
+    return sd;
+}
 static WINAPI DWORD tt_GetSecurityInfo(HANDLE h, int type, DWORD what, void **owner, void **group, void **dacl, void **sacl, void **sd)
 {
-    (void)h; (void)type;
+    (void)h;
+    if (type == 4 /* SE_REGISTRY_KEY */ || type == 12 /* SE_REGISTRY_WOW64_32KEY */ || type == 13 /* SE_REGISTRY_WOW64_64KEY */) {
+        std::vector<BYTE> k = tt_key_security(what & 7);
+        BYTE *b = (BYTE *)tt_local_alloc(k.size(), false);
+        memcpy(b, k.data(), k.size());
+        const DWORD *off = (const DWORD *)(b + 4);
+        if ((what & 1) && owner) *owner = off[0] ? b + off[0] : NULL;
+        if ((what & 2) && group) *group = off[1] ? b + off[1] : NULL;
+        if ((what & 4) && dacl) *dacl = off[3] ? b + off[3] : NULL;
+        if ((what & 8) && sacl) *sacl = NULL;
+        if (sd) *sd = b; else tt_heap_free(b);
+        return 0;
+    }
     SD_ *d = (SD_ *)tt_local_alloc(sizeof(SD_) + 160, true);
     d->Revision = 1; d->Control = 0x8004 & ~0x8000;   /* absolute, DACL present (NULL = everyone) */
     if ((what & 1) && owner) *owner = d->Owner = sid_copy_local(user_sid());
@@ -725,6 +791,48 @@ static WINAPI BOOL tt_MakeSelfRelativeSD(SD_ *abs, void *rel, DWORD *len)
     *len = n; tt_heap_free(b);
     if (!fits) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
+}
+/* MakeAbsoluteSD: a self-relative descriptor split into the header and its four parts; any buffer
+ * that is too small makes all sizes report what they need */
+static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *dacl, DWORD *dacl_len, void *sacl, DWORD *sacl_len,
+                                     void *owner, DWORD *owner_len, void *group, DWORD *group_len)
+{
+    if (!rel || !abs_len || !dacl_len || !sacl_len || !owner_len || !group_len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (rel->Revision != 1 || !(rel->Control & 0x8000)) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
+    void *p[4]; sd_parts(rel, &p[0], &p[1], &p[2], &p[3]);
+    if (!(rel->Control & 0x4)) p[3] = NULL;
+    if (!(rel->Control & 0x10)) p[2] = NULL;
+    DWORD need[5] = { (DWORD)sizeof(SD_), p[0] ? sid_len(p[0]) : 0, p[1] ? sid_len(p[1]) : 0,
+                      p[2] ? ((ACL_ *)p[2])->AclSize : 0u, p[3] ? ((ACL_ *)p[3])->AclSize : 0u };
+    DWORD *have[5] = { abs_len, owner_len, group_len, sacl_len, dacl_len };
+    void *buf[5] = { abs, owner, group, sacl, dacl };
+    bool fits = true;
+    for (int i = 0; i < 5; i++) if (*have[i] < need[i] || (need[i] && !buf[i])) fits = false;
+    if (!fits) { for (int i = 0; i < 5; i++) *have[i] = need[i]; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    for (int i = 1; i < 5; i++) if (need[i]) memcpy(buf[i], p[i - 1], need[i]);
+    abs->Revision = 1; abs->Sbz1 = rel->Sbz1; abs->Control = (WORD)(rel->Control & ~0x8000);
+    abs->Owner = need[1] ? owner : NULL; abs->Group = need[2] ? group : NULL;
+    abs->Sacl = need[3] ? sacl : NULL; abs->Dacl = need[4] ? dacl : NULL;
+    for (int i = 0; i < 5; i++) *have[i] = need[i];
+    return TRUE;
+}
+/* GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2) */
+static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cls)
+{
+    if (!acl || !info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (cls == 1) {
+        if (len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        *(DWORD *)info = acl->AclRevision;
+        return TRUE;
+    }
+    if (cls == 2) {
+        if (len < 12) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        DWORD used = (DWORD)(acl_end(acl) - (BYTE *)acl);
+        DWORD *o = (DWORD *)info; o[0] = acl->AceCount; o[1] = used; o[2] = acl->AclSize > used ? acl->AclSize - used : 0;
+        return TRUE;
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
 }
 
 /* ------------------------------------------------------------------ trustees and explicit access (aclapi) */
@@ -1025,7 +1133,7 @@ TT_EXPORTS("advapi32", security,
     TT_X(InitializeSecurityDescriptor), TT_X(IsValidSecurityDescriptor), TT_X(GetSecurityDescriptorLength),
     TT_X(SetSecurityDescriptorDacl), TT_X(GetSecurityDescriptorDacl), TT_X(SetSecurityDescriptorOwner),
     TT_X(SetSecurityDescriptorGroup), TT_X(SetSecurityDescriptorSacl), TT_X(InitializeAcl), TT_X(AddAccessAllowedAce),
-    TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddMandatoryAce), TT_X(GetAce), TT_X(IsValidAcl),
+    TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddMandatoryAce), TT_X(AddAce), TT_X(GetAce), TT_X(GetAclInformation), TT_X(MakeAbsoluteSD), TT_X(IsValidAcl),
     TT_X(GetSecurityInfo), TT_X(GetNamedSecurityInfoW), TT_X(GetNamedSecurityInfoA), TT_X(SetSecurityInfo),
     TT_X(SetNamedSecurityInfoW), TT_X(SetKernelObjectSecurity), TT_X(GetExplicitEntriesFromAclW), TT_X(SetFileSecurityW), TT_X(GetFileSecurityW), TT_X(GetFileSecurityA),
     TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorW), TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorA),

@@ -245,6 +245,28 @@ int main(int argc, char **argv) {
     CHECK(r == ERROR_UNSUPPORTED_TYPE, "RRF type filter %ld", r);
     DWORD nsub = 0, nval = 0; RegQueryInfoKeyW(k, NULL, NULL, NULL, &nsub, NULL, NULL, &nval, NULL, NULL, NULL, NULL);
     CHECK(nsub == 1 && nval == 5, "query info subkeys=%lu values=%lu", nsub, nval);
+    /* RegGetKeySecurity / RegSetKeySecurity: delay-loaded by MicrosoftEdgeUpdate.exe (0xC06D007F while missing) */
+    {
+        BYTE sdb[256]; DWORD sl = 4;
+        r = RegGetKeySecurity(k, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, sdb, &sl);
+        CHECK(r == ERROR_INSUFFICIENT_BUFFER && sl > 20, "RegGetKeySecurity size query r=%ld len=%lu", r, sl);
+        DWORD need = sl;
+        r = RegGetKeySecurity(k, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, sdb, &sl);
+        CHECK(r == 0 && sl == need && IsValidSecurityDescriptor(sdb) && GetSecurityDescriptorLength(sdb) == need, "RegGetKeySecurity r=%ld", r);
+        PSID owner = NULL, group = NULL; BOOL def, present = FALSE; PACL dacl = (PACL)1;
+        CHECK(GetSecurityDescriptorOwner(sdb, &owner, &def) && owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid), "key owner");
+        CHECK(GetSecurityDescriptorGroup(sdb, &group, &def) && group && IsWellKnownSid(group, WinLocalSystemSid), "key group");
+        CHECK(GetSecurityDescriptorDacl(sdb, &present, &dacl, &def) && present && dacl && dacl->AceCount == 3, "key DACL: SYSTEM, Administrators, Users");
+        sl = sizeof sdb;
+        r = RegGetKeySecurity(k, OWNER_SECURITY_INFORMATION, sdb, &sl);
+        CHECK(r == 0 && GetSecurityDescriptorGroup(sdb, &group, &def) && !group && GetSecurityDescriptorOwner(sdb, &owner, &def) && owner, "owner only");
+        r = RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, sdb);
+        CHECK(r == 0, "RegSetKeySecurity %ld", r);
+        sl = sizeof sdb;
+        CHECK(RegGetKeySecurity((HKEY)(ULONG_PTR)0x1234, OWNER_SECURITY_INFORMATION, sdb, &sl) == ERROR_INVALID_HANDLE, "RegGetKeySecurity bad key");
+        CHECK(RegSetKeySecurity((HKEY)(ULONG_PTR)0x1234, DACL_SECURITY_INFORMATION, sdb) == ERROR_INVALID_HANDLE, "RegSetKeySecurity bad key");
+        CHECK(RegSetKeySecurity(k, 0, sdb) == ERROR_INVALID_PARAMETER, "RegSetKeySecurity no information");
+    }
     int seen = 0; WCHAR name[64]; DWORD nl;
     for (DWORD i = 0; nl = 64, RegEnumValueW(k, i, name, &nl, NULL, NULL, NULL, NULL) == 0; i++) seen++;
     CHECK(seen == 5, "enum values %d", seen);

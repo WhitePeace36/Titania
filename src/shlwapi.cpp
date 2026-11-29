@@ -215,6 +215,47 @@ static WINAPI LONG tt_UrlEscapeA(const char *url, char *out, DWORD *len, DWORD f
     memcpy(out, u, l + 1); *len = (DWORD)l; free(u);
     return 0;
 }
+/* UrlUnescape: %XX -> the character with that code (each escape one byte in the A version, one WCHAR
+ * in the W version; URL_UNESCAPE_AS_UTF8 (0x40000, W only) decodes runs of escapes as UTF-8).
+ * URL_DONT_UNESCAPE_EXTRA_INFO (0x2000000) stops at '?' or '#'; URL_UNESCAPE_INPLACE (0x100000)
+ * writes over the input and ignores out/len. A too small buffer gives E_POINTER with the size
+ * needed (with the NUL) in *len; on success *len is the length without it. */
+template <typename C> static LONG url_unescape(C *url, C *out, DWORD *len, DWORD flags, bool utf8)
+{
+    if (!url) return (LONG)0x80070057;
+    bool inplace = flags & 0x100000, extra = flags & 0x2000000;
+    if (!inplace && (!out || !len)) return (LONG)0x80070057;
+    auto hex = [](C c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    auto esc = [&](const C *p) { return p[0] == '%' && hex(p[1]) >= 0 && hex(p[2]) >= 0 ? hex(p[1]) * 16 + hex(p[2]) : -1; };
+    std::basic_string<C> r;
+    bool stop = false;
+    for (const C *p = url; *p; ) {
+        if (extra && (*p == '?' || *p == '#')) stop = true;
+        int b = stop ? -1 : esc(p);
+        if (b < 0) { r += *p++; continue; }
+        if (utf8 && b >= 0xC2 && b <= 0xF4) {   /* a UTF-8 sequence of escapes */
+            int n = b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : 1, k = 0;
+            uint32_t cp = (uint32_t)b & (0x3F >> n);
+            for (; k < n; k++) { int c = esc(p + 3 * (k + 1)); if (c < 0x80 || c > 0xBF) break; cp = cp << 6 | (uint32_t)(c & 0x3F); }
+            if (k == n && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) && cp >= (n == 1 ? 0x80u : n == 2 ? 0x800u : 0x10000u)) {
+                if (cp >= 0x10000) { r += (C)(0xD800 + ((cp - 0x10000) >> 10)); r += (C)(0xDC00 + ((cp - 0x10000) & 0x3FF)); }
+                else r += (C)cp;
+                p += 3 * (n + 1);
+                continue;
+            }
+        }
+        r += (utf8 && b >= 0x80) ? (C)0xFFFD : (C)b;
+        p += 3;
+    }
+    if (inplace) { memcpy(url, r.c_str(), (r.size() + 1) * sizeof(C)); return 0; }
+    if (r.size() + 1 > *len) { *len = (DWORD)r.size() + 1; return (LONG)0x80004003; }   /* E_POINTER */
+    memcpy(out, r.c_str(), (r.size() + 1) * sizeof(C));
+    *len = (DWORD)r.size();
+    return 0;
+}
+static WINAPI LONG tt_UrlUnescapeW(WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
+{ return url_unescape<char16_t>((char16_t *)url, (char16_t *)out, len, flags, flags & 0x40000); }
+static WINAPI LONG tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags) { return url_unescape<char>(url, out, len, flags, false); }
 static WINAPI int tt_PathGetDriveNumberW(const WCHAR *p) { if (p && iswalpha(p[0]) && p[1] == ':') return towupper(p[0]) - 'A'; return -1; }
 static WINAPI WCHAR *tt_PathBuildRootW(WCHAR *p, int d) { if (!p || d < 0 || d > 25) return p; p[0] = (WCHAR)('A' + d); p[1] = ':'; p[2] = '\\'; p[3] = 0; return p; }
 static WINAPI BOOL tt_PathIsSameRootW(const WCHAR *a, const WCHAR *b)
@@ -599,6 +640,58 @@ static WINAPI LONG tt_SHRegGetValueW(HANDLE k, const WCHAR *sub, const WCHAR *va
     return f(k, sub, val, (DWORD)flags, type, data, len);
 }
 
+/* SHQueryValueEx: RegQueryValueEx, but REG_EXPAND_SZ comes back expanded as REG_SZ (sizes are those
+ * of the expanded string); MicrosoftEdgeUpdate.exe delay-loads the W version */
+static WINAPI LONG tt_SHQueryValueExW(HANDLE k, const WCHAR *name, DWORD *reserved, DWORD *type, void *data, DWORD *len)
+{
+    typedef LONG (WINAPI *rqv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    static rqv_t rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    (void)reserved;
+    DWORD t = 0, n = 0;
+    LONG r = rqv(k, name, nullptr, &t, nullptr, &n);
+    if (r) return r;
+    std::vector<BYTE> raw(n + 2);
+    r = rqv(k, name, nullptr, &t, raw.data(), &n);
+    if (r) return r;
+    if (t == 2 /* REG_EXPAND_SZ */) {
+        typedef DWORD (WINAPI *ees_t)(const WCHAR *, WCHAR *, DWORD);
+        static ees_t ees = (ees_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
+        raw[n] = raw[n + 1] = 0;
+        DWORD need = ees((const WCHAR *)raw.data(), nullptr, 0);
+        std::vector<BYTE> exp((size_t)need * 2 + 2);
+        ees((const WCHAR *)raw.data(), (WCHAR *)exp.data(), need);
+        raw = exp; n = need * 2; t = 1 /* REG_SZ */;
+    }
+    if (type) *type = t;
+    if (!len) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
+    if (data && *len < n) { *len = n; return 234 /* ERROR_MORE_DATA */; }
+    if (data) memcpy(data, raw.data(), n);
+    *len = n;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_SHQueryValueExA(HANDLE k, const char *name, DWORD *reserved, DWORD *type, void *data, DWORD *len)
+{
+    WCHAR *w = name ? tt_u2w(name, -1) : nullptr;
+    DWORD t = 0, n = 0;
+    LONG r = tt_SHQueryValueExW(k, w, reserved, &t, nullptr, &n);
+    std::vector<BYTE> buf(n + 2);
+    if (!r) r = tt_SHQueryValueExW(k, w, reserved, &t, buf.data(), &n);
+    free(w);
+    if (r) return r;
+    if (t == 1 || t == 7) {   /* strings come back narrow (ANSI code page: UTF-8), same layout */
+        int need = tt_utf16_to_utf8((const WCHAR *)buf.data(), (int)(n / 2), nullptr, 0);
+        std::vector<BYTE> nb((size_t)need + 1, 0);
+        tt_utf16_to_utf8((const WCHAR *)buf.data(), (int)(n / 2), (char *)nb.data(), need);
+        buf = nb; n = (DWORD)need;
+    }
+    if (type) *type = t;
+    if (!len) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
+    if (data && *len < n) { *len = n; return 234; }
+    if (data) memcpy(data, buf.data(), n);
+    *len = n;
+    return ERROR_SUCCESS;
+}
+
 /* ------------------------------------------------------------------ colors, misc */
 
 static WORD hue_to_rgb(WORD m1, WORD m2, int h)
@@ -818,7 +911,7 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(PathRemoveExtensionA), TT_X(PathRenameExtensionW), TT_X(PathAddExtensionW), TT_X(PathAddBackslashW), TT_X(PathAddBackslashA),
     TT_X(PathRemoveBackslashW), TT_X(PathIsRelativeW), TT_X(PathIsRelativeA), TT_X(PathIsRootW), TT_X(PathIsUNCW), TT_X(PathIsUNCA),
     TT_X(PathIsNetworkPathW), TT_X(PathIsNetworkPathA), TT_X(PathIsURLW), TT_X(PathIsFileSpecW), TT_X(PathSkipRootW),
-    TT_X(PathStripToRootW), TT_X(PathStripToRootA), TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(PathGetDriveNumberW), TT_X(PathBuildRootW), TT_X(PathIsSameRootW), TT_X(PathCanonicalizeW),
+    TT_X(PathStripToRootW), TT_X(PathStripToRootA), TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(UrlUnescapeW), TT_X(UrlUnescapeA), TT_X(PathGetDriveNumberW), TT_X(PathBuildRootW), TT_X(PathIsSameRootW), TT_X(PathCanonicalizeW),
     TT_X(PathCanonicalizeA), TT_X(PathCombineW), TT_X(PathCombineA), TT_X(PathAppendW), TT_X(PathAppendA),
     { "PathQuoteSpacesW", (void *)tt_PathQuoteSpaces2 }, TT_X(PathUnquoteSpacesW), TT_X(PathGetArgsW), TT_X(PathRemoveArgsW),
     TT_X(PathRemoveBlanksW), TT_X(PathMatchSpecW), TT_X(PathMatchSpecA), TT_X(PathMatchSpecExW), TT_X(PathCommonPrefixW),
@@ -831,7 +924,7 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(StrToIntExW), TT_X(StrToIntW), TT_X(StrToIntA), TT_X(StrToIntExA), TT_X(StrTrimW), TT_X(StrCmpLogicalW),
     TT_X(StrFormatByteSizeW), TT_X(StrFormatByteSizeEx), TT_X(StrFormatByteSize64A), { "StrFormatByteSizeA", (void *)tt_StrFormatByteSize64A },
     TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA),
-    TT_X(SHGetValueW), TT_X(SHGetValueA), TT_X(SHSetValueW), TT_X(SHDeleteKeyW), TT_X(SHDeleteValueW), TT_X(SHRegGetValueW),
+    TT_X(SHGetValueW), TT_X(SHGetValueA), TT_X(SHQueryValueExW), TT_X(SHQueryValueExA), TT_X(SHSetValueW), TT_X(SHDeleteKeyW), TT_X(SHDeleteValueW), TT_X(SHRegGetValueW),
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),
     TT_X(SHLoadIndirectString), TT_X(SHAutoComplete), TT_X(AssocQueryStringW), TT_X(AssocQueryStringA),
     TT_X(SHCreateStreamOnFileEx), TT_X(SHCreateStreamOnFileW), TT_X(SHCreateStreamOnFileA), TT_X(SHCreateMemStream))

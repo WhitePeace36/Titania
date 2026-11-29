@@ -79,6 +79,26 @@ int main(void)
     DWORD val = 77, type = 0, size = sizeof val, out = 0;
     CHECK(SHSetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi", L"N", REG_DWORD, &val, sizeof val) == ERROR_SUCCESS);
     CHECK(SHGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi", L"N", &type, &out, &size) == ERROR_SUCCESS && type == REG_DWORD && out == 77);
+    /* SHQueryValueEx: REG_EXPAND_SZ expanded to REG_SZ (MicrosoftEdgeUpdate.exe delay-loads it) */
+    {
+        HKEY k; WCHAR wv[260]; char av[260]; DWORD n;
+        CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi", 0, KEY_ALL_ACCESS, &k) == ERROR_SUCCESS);
+        const WCHAR ex[] = L"%SystemRoot%\\x";
+        RegSetValueExW(k, L"E", 0, REG_EXPAND_SZ, (const BYTE *)ex, sizeof ex);
+        n = sizeof wv;
+        CHECK(SHQueryValueExW(k, L"E", NULL, &type, wv, &n) == ERROR_SUCCESS && type == REG_SZ && WEQ(wv, L"C:\\windows\\x") && n == sizeof(L"C:\\windows\\x"));
+        n = 0;   /* size query: the expanded size */
+        CHECK(SHQueryValueExW(k, L"E", NULL, &type, NULL, &n) == ERROR_SUCCESS && n == sizeof(L"C:\\windows\\x"));
+        n = 4;
+        CHECK(SHQueryValueExW(k, L"E", NULL, &type, wv, &n) == ERROR_MORE_DATA && n == sizeof(L"C:\\windows\\x"));
+        n = sizeof out;
+        CHECK(SHQueryValueExW(k, L"N", NULL, &type, &out, &n) == ERROR_SUCCESS && type == REG_DWORD && out == 77 && n == 4);
+        n = sizeof av;
+        CHECK(SHQueryValueExA(k, "E", NULL, &type, av, &n) == ERROR_SUCCESS && type == REG_SZ && !strcmp(av, "C:\\windows\\x") && n == 13);
+        n = sizeof wv;
+        CHECK(SHQueryValueExW(k, L"Missing", NULL, &type, wv, &n) == ERROR_FILE_NOT_FOUND);
+        RegCloseKey(k);
+    }
     CHECK(SHDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi") == ERROR_SUCCESS);
     CHECK(SHGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaShlwapi", L"N", &type, &out, &size) == ERROR_FILE_NOT_FOUND);
 
@@ -109,6 +129,35 @@ int main(void)
     CHECK(DeleteFileW(L"shlwapi_stream.bin"));
     CHECK(SHCreateStreamOnFileW(L"missing_dir\\x.bin", STGM_READ, &fs) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) ||
           SHCreateStreamOnFileW(L"missing_dir\\x.bin", STGM_READ, &fs) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+
+    /* UrlUnescapeA/W: MicrosoftEdgeUpdate.exe (WebView2 bootstrapper) delay-loads UrlUnescapeA and died
+     * with 0xC06D007F while it was missing */
+    {
+        char a[64]; DWORD n = sizeof a;
+        CHECK(UrlUnescapeA((char *)"a%20b%2fc%zz%4", a, &n, 0) == S_OK && !strcmp(a, "a b/c%zz%4") && n == 10);
+        n = sizeof a;
+        CHECK(UrlUnescapeA((char *)"x%41?y%42#z%43", a, &n, URL_DONT_UNESCAPE_EXTRA_INFO) == S_OK && !strcmp(a, "xA?y%42#z%43") && n == 12);
+        n = 3;   /* too small: E_POINTER and the size with the NUL */
+        CHECK(UrlUnescapeA((char *)"ab%41cd", a, &n, 0) == E_POINTER && n == 6);
+        n = 6;
+        CHECK(UrlUnescapeA((char *)"ab%41cd", a, &n, 0) == S_OK && !strcmp(a, "abAcd") && n == 5);
+        char in[] = "p%3Fq%25r";
+        CHECK(UrlUnescapeA(in, NULL, NULL, URL_UNESCAPE_INPLACE) == S_OK && !strcmp(in, "p?q%r"));
+        CHECK(UrlUnescapeA(NULL, a, &n, 0) == E_INVALIDARG);
+        CHECK(UrlUnescapeA((char *)"x", NULL, &n, 0) == E_INVALIDARG);
+        CHECK(UrlUnescapeA((char *)"x", a, NULL, 0) == E_INVALIDARG);
+
+        WCHAR w[64]; n = 64;
+        CHECK(UrlUnescapeW((WCHAR *)L"%e4%C3%A4", w, &n, 0) == S_OK && w[0] == 0xE4 && w[1] == 0xC3 && w[2] == 0xA4 && !w[3] && n == 3);
+        n = 64;   /* URL_UNESCAPE_AS_UTF8 (0x40000): runs of escapes are UTF-8, a lone byte >= 0x80 is U+FFFD */
+        CHECK(UrlUnescapeW((WCHAR *)L"%C3%A4%F0%9F%98%80%e4x", w, &n, 0x40000) == S_OK &&
+              w[0] == 0xE4 && w[1] == 0xD83D && w[2] == 0xDE00 && w[3] == 0xFFFD && w[4] == 'x' && !w[5] && n == 5);
+        n = 1;
+        CHECK(UrlUnescapeW((WCHAR *)L"abc", w, &n, 0) == E_POINTER && n == 4);
+        WCHAR iw[] = L"%41%42";
+        CHECK(UrlUnescapeW(iw, NULL, NULL, URL_UNESCAPE_INPLACE) == S_OK && WEQ(iw, L"AB"));
+        CHECK(UrlUnescapeW(NULL, w, &n, 0) == E_INVALIDARG);
+    }
 
     if (!fails) printf("SHLWAPI OK\n");
     return fails;

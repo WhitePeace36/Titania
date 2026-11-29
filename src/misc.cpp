@@ -6,6 +6,7 @@
 #include "user.h"
 #include "hid.h"
 #include "com.h"
+#include "istream.h"
 #include <initializer_list>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -590,12 +591,101 @@ static WINAPI LONG tt_PropVariantClear(PROPVARIANT *p)
 static WINAPI LONG tt_CoInitializeSecurity(void *a, LONG b, void *c, void *d, DWORD e, DWORD f, void *g, DWORD h, void *i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
 static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return S_OK; }
 static WINAPI LONG tt_CoRegisterMessageFilter(void *a, void **b) { (void)a; if (b) *b = NULL; return S_OK; }
+/* COM server security: there is no cross-process COM call in progress on any thread here, so the call
+ * context calls fail with RPC_E_CALL_COMPLETE as on Windows outside a call (MicrosoftEdgeUpdate.exe
+ * delay-loads them) */
+#define RPC_E_CALL_COMPLETE_ ((LONG)0x80010117)
+static WINAPI LONG tt_CoGetCallContext(const GUID &iid, void **out) { (void)iid; if (out) *out = NULL; return RPC_E_CALL_COMPLETE_; }
+static WINAPI LONG tt_CoImpersonateClient(void) { return RPC_E_CALL_COMPLETE_; }
+static WINAPI LONG tt_CoRevertToSelf(void) { return RPC_E_CALL_COMPLETE_; }
+/* the server process reference count (CoAddRefServerProcess/CoReleaseServerProcess) */
+static volatile LONG server_refs;
+static WINAPI ULONG tt_CoAddRefServerProcess(void) { return (ULONG)__atomic_add_fetch(&server_refs, 1, __ATOMIC_ACQ_REL); }
+static WINAPI ULONG tt_CoReleaseServerProcess(void)
+{
+    LONG n = __atomic_load_n(&server_refs, __ATOMIC_ACQUIRE);
+    while (n > 0 && !__atomic_compare_exchange_n(&server_refs, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    return (ULONG)(n > 0 ? n - 1 : 0);
+}
+/* streams of a CLSID (WriteClassStm/ReadClassStm, OleSaveToStream) */
+struct IPersistStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(IStream_ *) = 0;
+    virtual HRESULT WINAPI Save(IStream_ *, BOOL) = 0;
+    virtual HRESULT WINAPI GetSizeMax(uint64_t *) = 0;
+};
+TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+static WINAPI LONG tt_WriteClassStm(IStream_ *s, const GUID *clsid)
+{
+    if (!s || !clsid) return E_INVALIDARG;
+    return s->Write(clsid, 16, NULL);
+}
+static WINAPI LONG tt_ReadClassStm(IStream_ *s, GUID *clsid)
+{
+    if (!s || !clsid) return E_INVALIDARG;
+    ULONG got = 0;
+    LONG hr = s->Read(clsid, 16, &got);
+    if (hr < 0) return hr;
+    return got == 16 ? S_OK : (LONG)0x8003001E /* STG_E_READFAULT */;
+}
+static WINAPI LONG tt_OleSaveToStream(IPersistStream_ *obj, IStream_ *s)
+{
+    static const GUID null_clsid = {};
+    if (!s) return E_INVALIDARG;
+    if (!obj) return tt_WriteClassStm(s, &null_clsid);
+    GUID clsid;
+    LONG hr = obj->GetClassID(&clsid);
+    if (hr >= 0) hr = tt_WriteClassStm(s, &clsid);
+    if (hr >= 0) hr = obj->Save(s, TRUE);
+    return hr;
+}
+/* OleLockRunning: through IRunnableObject when the object has it */
+struct IRunnableObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetRunningClass(GUID *) = 0;
+    virtual HRESULT WINAPI Run(void *) = 0;
+    virtual BOOL WINAPI IsRunning() = 0;
+    virtual HRESULT WINAPI LockRunning(BOOL, BOOL) = 0;
+    virtual HRESULT WINAPI SetContainedObject(BOOL) = 0;
+};
+TT_GUID(IID_IRunnableObject_, 0x00000126, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+static WINAPI LONG tt_OleLockRunning(tt::IUnknown *obj, BOOL lock, BOOL last)
+{
+    if (!obj) return E_INVALIDARG;
+    IRunnableObject_ *r = NULL;
+    if (obj->QueryInterface(IID_IRunnableObject_, (void **)&r) < 0 || !r) return S_OK;
+    LONG hr = r->LockRunning(lock, last);
+    r->Release();
+    return hr;
+}
+/* CoGetObject: the class monikers "new:{clsid}" and "Elevation:Administrator!new:{clsid}" (the process
+ * is elevated already) create the object; other display names have no moniker here */
+static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID &iid, void **out)
+{
+    (void)bind_opts;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!name) return E_INVALIDARG;
+    std::u16string n((const char16_t *)name);
+    auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (towlower(n[i]) != towlower(p[i])) return false; return true; };
+    if (starts(u"Elevation:")) { size_t bang = n.find(u'!'); if (bang == std::u16string::npos) return (LONG)0x800401E4 /* MK_E_SYNTAX */; n = n.substr(bang + 1); }
+    if (!starts(u"new:")) return (LONG)0x800401E4;
+    std::u16string g = n.substr(4);
+    if (!g.empty() && g[0] != u'{') g = u"{" + g + u"}";
+    GUID clsid;
+    if (tt_CLSIDFromString((const WCHAR *)g.c_str(), &clsid) < 0) return (LONG)0x800401E4;
+    typedef LONG (WINAPI *cci_t)(const GUID &, void *, DWORD, const GUID &, void **);
+    static cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+    return cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, iid, out);
+}
 
 TT_EXPORTS("ole32", ole32,
     TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(OleInitialize), TT_X(OleUninitialize),
     TT_X(CoIncrementMTAUsage), TT_X(CoDecrementMTAUsage), TT_X(CoTaskMemAlloc), TT_X(CoTaskMemRealloc), TT_X(CoTaskMemFree), TT_X(CoCreateGuid),
     TT_X(StringFromGUID2), TT_X(CLSIDFromString), { "IIDFromString", (void *)tt_CLSIDFromString }, TT_X(PropVariantClear),
-    TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter))
+    TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter), TT_X(CoGetCallContext), TT_X(CoImpersonateClient),
+    TT_X(CoRevertToSelf), TT_X(CoAddRefServerProcess), TT_X(CoReleaseServerProcess), TT_X(WriteClassStm), TT_X(ReadClassStm), TT_X(OleSaveToStream),
+    TT_X(OleLockRunning), TT_X(CoGetObject))
 
 /* ------------------------------------------------------------------ winmm, dwmapi, imm32, version */
 
