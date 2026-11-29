@@ -154,6 +154,7 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins */
     if (!strncmp(lname, "d3dcompiler_", 12)) return "d3dcompiler";
     if (!strcmp(lname, "dinput8") || !strcmp(lname, "dinput")) return "dinput8";      /* mod loaders ship proxy dinput8.dll files */
+    if (!strncmp(lname, "xaudio2_", 8) || !strncmp(lname, "x3daudio1_", 10) || !strncmp(lname, "xapofx1_", 8)) return "user32";   /* src/xaudio2.cpp */
     if (!strcmp(lname, "vcruntime140") || !strcmp(lname, "vcruntime140_1")) return "msvcrt";   /* C++ runtime support: src/cxx_eh64.cpp, src/vcruntime.cpp */
 #ifdef __x86_64__
     if (!strncmp(lname, "msvcp140", 8) && (!lname[8] || lname[8] == '_')) return "msvcp140";   /* C++ library: src/msvcp*.cpp */
@@ -462,7 +463,7 @@ static bool wine_dll_allowed(const char *fname)
         "libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll", "xactengine3_7.dll", NULL };
     /* never wined3d or what imports it (Wine's d3dcompiler_47, d3d8/9, dxgi, ddraw): Titania's d3dcompiler
      * (vkd3d-shader), DXVK, VKD3D-Proton and d7vk serve those */
-    static const char *const prefixes[] = { "xaudio2_", "x3daudio1_", "xapofx1_", "d3dx9_", "d3dx10_", "d3dx11_", NULL };
+    static const char *const prefixes[] = { "d3dx9_", "d3dx10_", "d3dx11_", NULL };   /* XAudio2/X3DAudio: builtin (xaudio2.cpp) */
     char l[128]; size_t i = 0;
     for (; fname[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)fname[i]);
     l[i] = 0;

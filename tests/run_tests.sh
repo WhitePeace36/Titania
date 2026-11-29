@@ -263,6 +263,7 @@ if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "Wayland tests on KWin" "kwin_wayland failed to start"; fi
 fi
+run "xaudio2 (builtin XAudio2 2.9/2.7: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]
