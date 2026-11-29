@@ -1329,7 +1329,7 @@ static bool queue_ready(void)
 }
 
 static void handle_internal(MSG *m);
-static bool hit_test_input(MSG *m);
+static bool hit_test_input(MSG *m, bool remove);
 static __thread DWORD last_msg_time;   /* GetMessageTime/GetMessagePos: the last message retrieved */
 static __thread POINT last_msg_pt;
 static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
@@ -1343,7 +1343,7 @@ static WINAPI BOOL tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
         bool hw;
         if (!peek(m, h, a, b, flags & PM_REMOVE, &hw)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); handle_internal(m); continue; }
-        if (hw && !hit_test_input(m)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); continue; }   /* nowhere to go: dropped */
+        if (hw && !hit_test_input(m, flags & PM_REMOVE)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); continue; }   /* nowhere to go: dropped */
         if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; }
         return TRUE;
     }
@@ -1439,9 +1439,37 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_ERASEBKGND: { extern bool tt_gdi_erase_background(HWND, HDC); return tt_gdi_erase_background(h, (HDC)wp) ? 1 : 0; }
     case WM_NCHITTEST: { POINT pt = { (short)LOWORD_(lp), (short)HIWORD_(lp) }; return tt_nc_hittest(h, pt); }
-    case WM_SETCURSOR:
-        if (w && (LOWORD_(lp) == 1)) { extern HCURSOR tt_set_cursor_internal(HCURSOR c); tt_set_cursor_internal(w->cls->cursor); return TRUE; }
-        return FALSE;
+    case WM_SETCURSOR: {
+        /* a child asks its parent first, except over a sizing border */
+        short hit = (short)LOWORD_(lp);
+        if (w && (w->style & WS_CHILD) && (hit < 10 /* HTSIZEFIRST */ || hit > 17 /* HTSIZELAST */) && tt_window_get(w->parent)
+            && send_message(w->parent, WM_SETCURSOR, wp, lp)) return TRUE;
+        extern HCURSOR tt_set_cursor_internal(HCURSOR c);
+        UINT id = 32512;   /* IDC_ARROW */
+        switch (hit) {
+        case -2: {   /* HTERROR: a press beeps */
+            WORD m = HIWORD_(lp);
+            if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN) { typedef BOOL (WINAPI *mb_t)(UINT); static mb_t mb = (mb_t)tt_builtin_lookup("user32", "MessageBeep"); if (mb) mb(0); }
+            break;
+        }
+        case 1: {   /* HTCLIENT: the class cursor of the window under the pointer */
+            tt_window *t = tt_window_get((HWND)wp);
+            HCURSOR c = t ? t->cls->cursor : NULL;
+            if (!c) return FALSE;
+            tt_set_cursor_internal(c);
+            return TRUE;
+        }
+        case 10: case 11: id = 32644; break;   /* HTLEFT, HTRIGHT: IDC_SIZEWE */
+        case 12: case 15: id = 32645; break;   /* HTTOP, HTBOTTOM: IDC_SIZENS */
+        case 13: case 17: id = 32642; break;   /* HTTOPLEFT, HTBOTTOMRIGHT: IDC_SIZENWSE */
+        case 14: case 16: id = 32643; break;   /* HTTOPRIGHT, HTBOTTOMLEFT: IDC_SIZENESW */
+        }
+        typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, LPCWSTR);
+        static lc_t lc = (lc_t)tt_builtin_lookup("user32", "LoadCursorW");
+        HCURSOR c = lc ? lc(NULL, (LPCWSTR)(uintptr_t)id) : NULL;
+        HCURSOR old = tt_set_cursor_internal(c ? c : (HCURSOR)(uintptr_t)id);
+        return (LRESULT)old;
+    }
     case WM_GETTEXT: return title_text_w(h, (LPWSTR)lp, (int)wp);
     case WM_GETTEXTLENGTH: return title_len_w(h);
     case WM_SETTEXT: if (w) set_title(w, (LPCWSTR)lp); return w != NULL;
@@ -1477,7 +1505,11 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (w && (w->style & WS_CHILD) && w->parent) send_message(w->parent, 0x007B, wp, lp);
         return 0;
     case WM_NCACTIVATE: return TRUE;
-    case WM_MOUSEACTIVATE_: return 1;
+    case WM_MOUSEACTIVATE_: {
+        /* a child lets its parent decide; caption clicks do not activate here (the frame does) */
+        if (w && (w->style & WS_CHILD) && tt_window_get(w->parent)) { LRESULT r = send_message(w->parent, WM_MOUSEACTIVATE_, wp, lp); if (r) return r; }
+        return HIWORD_(lp) == WM_LBUTTONDOWN && LOWORD_(lp) == 2 /* HTCAPTION */ ? 3 /* MA_NOACTIVATE */ : 1 /* MA_ACTIVATE */;
+    }
     case WM_WINDOWPOSCHANGED: return 0;
     }
     return 0;
@@ -1825,6 +1857,12 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
 {
     HCURSOR o = current_cursor;
     current_cursor = c;
+    /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor */
+    static HCURSOR applied = (HCURSOR)(intptr_t)-1;
+    static bool applied_visible;
+    bool visible = !(show_cursor_count < 0 || !c);
+    if (c == applied && visible == applied_visible) return o;
+    applied = c; applied_visible = visible;
     int idc = (show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
     if (!idc || (uintptr_t)c < 0x10000 || !tt_cursoricon_show(c)) tt_wl_set_cursor_shape(idc);   /* custom images: cursoricon.cpp */
     update_pointer_mode();
@@ -3086,10 +3124,42 @@ static void retarget(MSG *m, tt_window *w)
     m->hwnd = w->hwnd;
     m->lParam = (LPARAM)((((m->pt.y - oy) & 0xFFFF) << 16) | ((m->pt.x - ox) & 0xFFFF));
 }
+/* WM_PARENTNOTIFY for a button press: up the WS_CHILD chain until WS_EX_NOPARENTNOTIFY, the point in
+ * each parent's client coordinates */
+static void send_parent_notify(tt_window *w, UINT event, POINT spt)
+{
+    for (int depth = 0; w && depth < 64; depth++) {
+        if (!(w->style & WS_CHILD) || (w->exstyle & 0x4 /* WS_EX_NOPARENTNOTIFY */)) break;
+        tt_window *p = tt_window_get(w->parent);
+        if (!p) break;
+        LONG ox, oy; client_origin(p, &ox, &oy);
+        send_message(p->hwnd, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)event, (LPARAM)((((spt.y - oy) & 0xFFFF) << 16) | ((spt.x - ox) & 0xFFFF)));
+        w = p;
+    }
+}
+/* MA_ACTIVATE on a click into an inactive toplevel: it becomes the active window (WM_NCACTIVATE,
+ * WM_ACTIVATE with WA_CLICKACTIVE); the compositor's focus event that follows finds it active */
+static void mouse_activate(tt_window *top)
+{
+    if (!top || active_hwnd == top->hwnd) return;
+    HWND prev = active_hwnd;
+    tt_window *pw = tt_window_get(prev);
+    active_hwnd = top->hwnd;
+    if (pw && pw->thread == top->thread) { send_message(prev, WM_NCACTIVATE, FALSE, 0); send_message(prev, WM_ACTIVATE, 0 /* WA_INACTIVE */, (LPARAM)top->hwnd); }
+    send_message(top->hwnd, WM_NCACTIVATE, TRUE, 0);
+    send_message(top->hwnd, WM_ACTIVATE, 2 /* WA_CLICKACTIVE */, (LPARAM)prev);
+    tt_wl_activate(top->wl);
+}
+/* the last button press of this thread, for double clicks */
+static __thread struct { UINT msg; HWND hwnd; DWORD time; POINT pt; WPARAM x; } last_click;
 /* Mouse input is hit-tested on the receiving thread, as Windows does: WM_NCHITTEST picks client or
  * non-client messages (WM_NCLBUTTONDOWN with the hit code and screen coordinates), HTTRANSPARENT
- * passes the input to the parent. False: the input is dropped. */
-static bool hit_test_input(MSG *m)
+ * passes the input to the parent. When the message is removed (and the mouse is not captured) a
+ * press becomes a double click for CS_DBLCLKS windows and non-client areas, sends WM_PARENTNOTIFY
+ * and WM_MOUSEACTIVATE (MA_* decides about activation and whether the click is eaten), and every
+ * message is preceded by WM_SETCURSOR(hwnd, MAKELONG(hit, message)). HTNOWHERE and HTERROR only get
+ * WM_SETCURSOR. False: the input is dropped. */
+static bool hit_test_input(MSG *m, bool remove)
 {
     UINT msg = m->message;
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
@@ -3097,18 +3167,62 @@ static bool hit_test_input(MSG *m)
     if (!w) return false;
     if (tt_window *c = tt_window_get(capture_hwnd)) { retarget(m, c); return true; }   /* captured since it was queued */
     LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
-    for (int depth = 0; depth < 64; depth++) {
-        LRESULT ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
+    LRESULT ht = 0;
+    for (int depth = 0;; depth++) {
+        if (depth >= 64) return false;
+        ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
         if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (w->style & WS_CHILD) ? tt_window_get(w->parent) : NULL; if (!p) return false; w = p; continue; }
-        if (ht == 1 /* HTCLIENT */) { retarget(m, w); return true; }
-        if (ht == -2 /* HTERROR */) return false;
+        break;
+    }
+    if (ht == -2 /* HTERROR */ || ht == 0 /* HTNOWHERE */) {
+        send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
+        return false;
+    }
+    UINT out = msg;   /* the message delivered: double clicks, then the client or non-client form */
+    bool press = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
+    if (press) {
+        bool update = remove;
+        if ((w->cls->style & 0x8 /* CS_DBLCLKS */) || ht != 1) {
+            UINT dt = tt_GetDoubleClickTime();
+            int cx = tt_GetSystemMetrics(36 /* SM_CXDOUBLECLK */) / 2, cy = tt_GetSystemMetrics(37 /* SM_CYDOUBLECLK */) / 2;
+            if (last_click.msg == msg && last_click.hwnd == w->hwnd && m->time - last_click.time < dt && abs(m->pt.x - last_click.pt.x) < cx
+                && abs(m->pt.y - last_click.pt.y) < cy && (msg != WM_XBUTTONDOWN || (last_click.x >> 16) == (m->wParam >> 16))) {
+                out = msg + 2;   /* WM_xBUTTONDBLCLK */
+                if (update) { last_click.msg = 0; update = false; }
+            }
+        }
+        if (update) { last_click.msg = msg; last_click.hwnd = w->hwnd; last_click.time = m->time; last_click.pt = m->pt; last_click.x = m->wParam; }
+    }
+    if (ht == 1 /* HTCLIENT */) { retarget(m, w); m->message = out; }
+    else {
         m->hwnd = w->hwnd;
-        m->message = msg - WM_MOUSEMOVE + 0x00A0;   /* WM_NCMOUSEMOVE ... WM_NCXBUTTONDBLCLK */
+        m->message = out - WM_MOUSEMOVE + 0x00A0;   /* WM_NCMOUSEMOVE ... WM_NCXBUTTONDBLCLK */
         m->wParam = (WPARAM)(UINT)ht | (msg >= WM_XBUTTONDOWN ? (m->wParam & 0xFFFF0000) : 0);
         m->lParam = spt;
-        return true;
     }
-    return false;
+    if (!remove) return true;
+    bool eat = false;
+    if (press) {
+        send_parent_notify(w, msg | (msg == WM_XBUTTONDOWN ? (UINT)(m->wParam & 0xFFFF0000) : 0), m->pt);
+        if (!tt_window_get(w->hwnd)) return false;
+        if (w->hwnd != active_hwnd) {
+            tt_window *top = w;
+            while ((top->style & WS_CHILD) && tt_window_get(top->parent)) top = tt_window_get(top->parent);
+            if ((top->style & (WS_POPUP | WS_CHILD)) != WS_CHILD) {
+                LRESULT ma = send_message(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
+                switch (ma) {
+                case 4: eat = true; break;                      /* MA_NOACTIVATEANDEAT */
+                case 3: break;                                  /* MA_NOACTIVATE */
+                case 2: eat = true; mouse_activate(top); break; /* MA_ACTIVATEANDEAT */
+                default: mouse_activate(top); break;            /* MA_ACTIVATE, 0 */
+                }
+            }
+        }
+    }
+    if (!tt_window_get(w->hwnd)) return false;
+    /* the raw message, even for non-client input */
+    send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
+    return !eat;
 }
 static WINAPI HWND tt_ChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 0, false); }
 static WINAPI HWND tt_ChildWindowFromPointEx(HWND h, POINT p, UINT f) { return child_from_point(h, p, f, false); }

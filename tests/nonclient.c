@@ -874,6 +874,148 @@ static void test_metrics(void)
     CHECK(GetSystemMetrics(-5) == 0 && GetSystemMetrics(100000) == 0);   /* unknown indices */
 }
 
+/* ------------------------------------------------------------------ WM_SETCURSOR, WM_MOUSEACTIVATE, WM_PARENTNOTIFY, double clicks */
+
+static LRESULT CALLBACK mouse_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m) {
+    case WM_SETCURSOR: case WM_MOUSEACTIVATE: case WM_PARENTNOTIFY: case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_MOUSEMOVE:
+    case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK: case WM_ACTIVATE: case WM_RBUTTONDOWN:
+        log_add(h, m, w, l);
+        if (m == WM_MOUSEACTIVATE && GetPropW(h, L"ma")) return (LRESULT)GetPropW(h, L"ma");
+        if (m == WM_SETCURSOR && GetPropW(h, L"eatcursor")) return TRUE;
+        break;
+    case WM_NCHITTEST:
+        if (GetPropW(h, L"nowhere")) return HTNOWHERE;
+        break;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static int log_index(HWND h, UINT m) { return log_find(h, m, 0); }
+static void move_to(int x, int y) { SetCursorPos(x, y); INPUT in = { INPUT_MOUSE }; in.mi.dwFlags = MOUSEEVENTF_MOVE; SendInput(1, &in, sizeof in); }
+
+static void test_mouse_messages(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = mouse_proc; wc.lpszClassName = L"MouseTest"; wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    RegisterClassW(&wc);
+    wc.lpszClassName = L"MouseTestDbl"; wc.style = CS_DBLCLKS;
+    RegisterClassW(&wc);
+    wc.lpszClassName = L"MouseTestNoCursor"; wc.style = 0; wc.hCursor = NULL;
+    RegisterClassW(&wc);
+    HWND mt = CreateWindowExW(0, L"MouseTest", L"mouse test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60, 60, 300, 200, NULL, NULL, NULL, NULL);
+    HWND c = CreateWindowExW(0, L"MouseTest", L"", WS_CHILD | WS_VISIBLE, 20, 20, 100, 60, mt, (HMENU)7, NULL, NULL);
+    pump();
+    /* a click: WM_PARENTNOTIFY, WM_MOUSEACTIVATE (the child asks its parent), WM_SETCURSOR (the parent first), then the click */
+    POINT p = { 5, 6 }; ClientToScreen(c, &p);
+    log_clear();
+    click_at(p.x, p.y);
+    pump();
+    int pn = log_index(mt, WM_PARENTNOTIFY), ma = log_index(c, WM_MOUSEACTIVATE), map = log_index(mt, WM_MOUSEACTIVATE), sc = log_index(c, WM_SETCURSOR),
+        scp = log_index(mt, WM_SETCURSOR), down = log_index(c, WM_LBUTTONDOWN);
+    CHECK(pn >= 0 && logv[pn].wp == MAKEWPARAM(WM_LBUTTONDOWN, 0) && logv[pn].lp == MAKELPARAM(25, 26));
+    CHECK(ma > pn && logv[ma].wp == (WPARAM)mt && logv[ma].lp == MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN) && map > ma);
+    CHECK(sc > ma && logv[sc].wp == (WPARAM)c && logv[sc].lp == MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN) && scp > sc && logv[scp].wp == (WPARAM)c);
+    CHECK(down > sc && logv[down].lp == MAKELPARAM(5, 6));
+    /* a move: WM_SETCURSOR with WM_MOUSEMOVE, no activation */
+    log_clear();
+    move_to(p.x + 3, p.y + 3);
+    pump();
+    sc = log_index(c, WM_SETCURSOR);
+    CHECK(sc >= 0 && logv[sc].lp == MAKELPARAM(HTCLIENT, WM_MOUSEMOVE) && log_index(c, WM_MOUSEACTIVATE) < 0 && log_index(c, WM_MOUSEMOVE) > sc);
+    /* MA_NOACTIVATEANDEAT: the click is dropped, WM_SETCURSOR still comes */
+    SetPropW(c, L"ma", (HANDLE)MA_NOACTIVATEANDEAT);
+    log_clear();
+    click_at(p.x, p.y);
+    pump();
+    CHECK(log_index(c, WM_MOUSEACTIVATE) >= 0 && log_index(c, WM_SETCURSOR) >= 0 && log_index(c, WM_LBUTTONDOWN) < 0);
+    RemovePropW(c, L"ma");
+    /* activation: a click into an inactive toplevel activates it (WA_CLICKACTIVE); MA_NOACTIVATE does not */
+    HWND other = CreateWindowExW(0, L"MouseTest", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 400, 60, 200, 100, NULL, NULL, NULL, NULL);
+    pump();
+    CHECK(GetActiveWindow() == other);
+    SetPropW(c, L"ma", (HANDLE)MA_NOACTIVATE);
+    click_at(p.x, p.y);
+    pump();
+    CHECK(GetActiveWindow() == other);
+    RemovePropW(c, L"ma");
+    log_clear();
+    click_at(p.x, p.y);
+    pump();
+    int act = log_index(mt, WM_ACTIVATE);
+    CHECK(GetActiveWindow() == mt && act >= 0 && LOWORD(logv[act].wp) == WA_CLICKACTIVE && logv[act].lp == (LPARAM)other);
+    CHECK(log_index(c, WM_LBUTTONDOWN) > act);
+    DestroyWindow(other);
+    /* WS_EX_NOPARENTNOTIFY: no WM_PARENTNOTIFY */
+    HWND quiet = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"MouseTest", L"", WS_CHILD | WS_VISIBLE, 150, 20, 60, 40, mt, NULL, NULL, NULL);
+    POINT q = { 4, 4 }; ClientToScreen(quiet, &q);
+    log_clear();
+    click_at(q.x, q.y);
+    pump();
+    CHECK(log_index(quiet, WM_LBUTTONDOWN) >= 0 && log_index(mt, WM_PARENTNOTIFY) < 0);
+    /* double clicks: CS_DBLCLKS windows get WM_LBUTTONDBLCLK for the second press, others two presses */
+    HWND dbl = CreateWindowExW(0, L"MouseTestDbl", L"", WS_CHILD | WS_VISIBLE, 20, 100, 60, 40, mt, NULL, NULL, NULL);
+    POINT d = { 5, 5 }; ClientToScreen(dbl, &d);
+    pump(); log_clear();
+    click_at(d.x, d.y); click_at(d.x, d.y); click_at(d.x, d.y);
+    pump();
+    CHECK(log_count(dbl, WM_LBUTTONDOWN, LOWORD(MK_LBUTTON)) + log_count(dbl, WM_LBUTTONDOWN, 0) == 2 && log_find(dbl, WM_LBUTTONDBLCLK, 0) >= 0);
+    int d1 = log_find(dbl, WM_LBUTTONDOWN, 0), d2 = log_find(dbl, WM_LBUTTONDBLCLK, 0), d3 = log_find(dbl, WM_LBUTTONDOWN, d1 + 1);
+    CHECK(d1 >= 0 && d2 > d1 && d3 > d2);   /* down, double click, down again */
+    sc = -1; for (int k = d2 - 1; k > d1 && sc < 0; k--) if (logv[k].hwnd == dbl && logv[k].msg == WM_SETCURSOR) sc = k;
+    CHECK(sc >= 0 && sc < d2 && HIWORD(logv[sc].lp) == WM_LBUTTONDOWN);   /* WM_SETCURSOR carries the raw press */
+    log_clear();
+    click_at(p.x, p.y); click_at(p.x, p.y);
+    pump();
+    CHECK(log_find(c, WM_LBUTTONDBLCLK, 0) < 0 && log_find(c, WM_LBUTTONDOWN, log_find(c, WM_LBUTTONDOWN, 0) + 1) >= 0);
+    /* non-client areas double-click without CS_DBLCLKS */
+    HWND bordered = CreateWindowExW(0, L"MouseTest", L"", WS_CHILD | WS_VISIBLE | WS_THICKFRAME, 150, 90, 80, 60, mt, NULL, NULL, NULL);
+    RECT br; GetWindowRect(bordered, &br);
+    pump(); log_clear();
+    click_at(br.left + 1, br.top + 30); click_at(br.left + 1, br.top + 30);
+    pump();
+    int n1 = log_find(bordered, WM_NCLBUTTONDOWN, 0), n2 = log_find(bordered, WM_NCLBUTTONDBLCLK, 0);
+    CHECK(n1 >= 0 && n2 > n1 && logv[n2].wp == HTLEFT);
+    sc = log_find(bordered, WM_SETCURSOR, 0);
+    CHECK(sc >= 0 && LOWORD(logv[sc].lp) == HTLEFT && HIWORD(logv[sc].lp) == WM_LBUTTONDOWN);
+    /* DefWindowProc: the sizing cursors, the class cursor of wParam's window, FALSE without one */
+    SendMessageW(c, WM_SETCURSOR, (WPARAM)c, MAKELPARAM(HTLEFT, WM_MOUSEMOVE));
+    CHECK(GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE));
+    SendMessageW(c, WM_SETCURSOR, (WPARAM)c, MAKELPARAM(HTBOTTOMRIGHT, WM_MOUSEMOVE));
+    CHECK(GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_SIZENWSE));
+    CHECK(SendMessageW(c, WM_SETCURSOR, (WPARAM)c, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)) == TRUE && GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+    HWND nc = CreateWindowExW(0, L"MouseTestNoCursor", L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(DefWindowProcW(nc, WM_SETCURSOR, (WPARAM)nc, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)) == FALSE);   /* no class cursor */
+    DestroyWindow(nc);
+    /* a parent that sets the cursor itself stops the child's default */
+    SetPropW(mt, L"eatcursor", (HANDLE)1);
+    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+    CHECK(SendMessageW(c, WM_SETCURSOR, (WPARAM)c, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)) == TRUE && GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+    RemovePropW(mt, L"eatcursor");
+    /* DefWindowProc WM_MOUSEACTIVATE: MA_ACTIVATE, MA_NOACTIVATE for a caption click */
+    CHECK(DefWindowProcW(mt, WM_MOUSEACTIVATE, (WPARAM)mt, MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)) == MA_ACTIVATE);
+    CHECK(DefWindowProcW(mt, WM_MOUSEACTIVATE, (WPARAM)mt, MAKELPARAM(HTCAPTION, WM_LBUTTONDOWN)) == MA_NOACTIVATE);
+    SetPropW(mt, L"ma", (HANDLE)MA_ACTIVATEANDEAT);
+    CHECK(DefWindowProcW(c, WM_MOUSEACTIVATE, (WPARAM)mt, MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)) == MA_ACTIVATEANDEAT);   /* the parent's answer */
+    RemovePropW(mt, L"ma");
+    /* HTNOWHERE: only WM_SETCURSOR, the click is dropped */
+    SetPropW(c, L"nowhere", (HANDLE)1);
+    log_clear();
+    click_at(p.x, p.y);
+    pump();
+    sc = log_index(c, WM_SETCURSOR);
+    CHECK(sc >= 0 && LOWORD(logv[sc].lp) == HTNOWHERE && log_index(c, WM_LBUTTONDOWN) < 0 && log_index(c, WM_NCLBUTTONDOWN) < 0 && log_index(c, WM_MOUSEACTIVATE) < 0);
+    RemovePropW(c, L"nowhere");
+    /* captured input gets no WM_SETCURSOR */
+    SetCapture(c);
+    log_clear();
+    move_to(p.x + 1, p.y + 1);
+    pump();
+    CHECK(log_index(c, WM_MOUSEMOVE) >= 0 && log_index(c, WM_SETCURSOR) < 0);
+    ReleaseCapture();
+    DestroyWindow(mt);
+}
+
 int main(void)
 {
     WNDCLASSW wc = { 0 };
@@ -895,6 +1037,7 @@ int main(void)
     test_popup();
     test_contextmenu();
     test_menu_api();
+    test_mouse_messages();
     DestroyWindow(top);
     if (!fails) printf("NONCLIENT OK\n");
     return fails;
