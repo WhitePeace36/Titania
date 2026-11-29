@@ -485,6 +485,21 @@ static void test_scrollwindow(void)
     CHECK(ScrollWindow(w, 1, 1, NULL, NULL));
     SetLastError(0xdeadbeef);
     CHECK(ScrollWindowEx((HWND)0x7654, 0, 1, NULL, NULL, NULL, NULL, 0) == ERROR && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    /* ScrollDC: the same on a device context */
+    BITMAPINFO bi = { { sizeof bi.bmiHeader, 50, -50, 1, 32, BI_RGB } };
+    void *bits; HBITMAP bmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HDC mem = CreateCompatibleDC(NULL); SelectObject(mem, bmp);
+    RECT th = { 0, 0, 50, 25 }, bh = { 0, 25, 50, 50 };
+    FillRect(mem, &th, red); FillRect(mem, &bh, blue);
+    CHECK(ScrollDC(mem, 0, -10, NULL, NULL, rgn, &upd) && upd.left == 0 && upd.top == 40 && upd.right == 50 && upd.bottom == 50);
+    CHECK(GetRgnBox(rgn, &box) == SIMPLEREGION && EqualRect(&box, &upd));
+    CHECK(GetPixel(mem, 25, 14) == RGB(255, 0, 0) && GetPixel(mem, 25, 15) == RGB(0, 0, 255));
+    RECT sc = { 0, 0, 20, 50 }, cl2 = { 0, 0, 50, 30 };
+    CHECK(ScrollDC(mem, 5, 0, &sc, &cl2, NULL, &upd) && upd.left == 0 && upd.right == 5 && upd.top == 0 && upd.bottom == 30);
+    SetLastError(0xdeadbeef);
+    CHECK(!ScrollDC(NULL, 0, 1, NULL, NULL, NULL, &upd) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!ScrollDC((HDC)0x7654, 0, 1, NULL, NULL, NULL, &upd));
+    DeleteDC(mem); DeleteObject(bmp);
     DeleteObject(rgn); DeleteObject(red); DeleteObject(blue);
     DestroyWindow(w);
 }

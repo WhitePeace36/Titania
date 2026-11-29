@@ -163,6 +163,16 @@ to step host frames with their DWARF CFI (roadmap).
   matches Windows.
 - **Monitors.** `wl_output` + `xdg_output` (logical position/size). The primary monitor is
   normalized to virtual-desktop origin (0,0), as Windows guarantees.
+- **Non-client area** (`src/nonclient.cpp`, `src/scrollbar.cpp`, `src/menu.cpp`). The compositor
+  draws a toplevel's caption and borders; its Wayland surface shows the rest of the window, so the
+  menu bar, the client edge and the scroll bars are drawn by Titania into the surface around the
+  client area (GDI surfaces, pointer coordinates and the Vulkan subsurface's offset follow; a window
+  without them is unchanged). Child windows get their whole frame from user32. WM_NCCALCSIZE is
+  honoured; mouse input goes to the deepest child under the pointer and is hit-tested
+  (WM_NCHITTEST) by the receiving thread, which turns non-client hits into WM_NC* messages.
+  Scroll bars and menus track in modal loops as on Windows. Popup menus (class `#32768`) are
+  drawn into their owner's surface, so they stay inside the owner's window; an `xdg_popup` would
+  let them leave it.
 - **File dialogs** (`src/portal.cpp`, `src/comdlg.cpp`) are the desktop's own, through
   xdg-desktop-portal's FileChooser over D-Bus (libdbus opened at run time). The calling thread keeps
   dispatching its messages while the dialog is up and the owner window is disabled, as a modal

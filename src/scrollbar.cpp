@@ -524,6 +524,30 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
     DeleteObject_(all); DeleteObject_(got);
     return type;
 }
+/* ScrollDC: the same on a device context, in its (MM_TEXT) coordinates; without a scroll rectangle
+ * the DC's clip box is scrolled */
+static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const RECT *clip, HANDLE rgn, RECT *upd)
+{
+    UI("gdi32", GetClipBox, int (WINAPI *)(HDC, RECT *));
+    UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
+    UI("gdi32", CombineRgn, int (WINAPI *)(HANDLE, HANDLE, HANDLE, int));
+    UI("gdi32", GetRgnBox, int (WINAPI *)(HANDLE, RECT *));
+    UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+    UI("user32", IntersectRect, BOOL (WINAPI *)(RECT *, const RECT *, const RECT *));
+    RECT box;
+    if (!dc || GetClipBox_(dc, &box) == 0 /* ERROR */) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    RECT src = scroll ? *scroll : box, cl = clip ? *clip : src;
+    RECT moved; if (!IntersectRect_(&moved, &src, &cl)) moved = {};
+    RECT dst = { moved.left + dx, moved.top + dy, moved.right + dx, moved.bottom + dy };
+    if (!IntersectRect_(&dst, &dst, &cl)) dst = {};
+    if (!rect_empty(dst)) gdi(dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, dc, dst.left - dx, dst.top - dy);
+    HANDLE all = CreateRectRgn_(moved.left, moved.top, moved.right, moved.bottom), got = CreateRectRgn_(dst.left, dst.top, dst.right, dst.bottom);
+    CombineRgn_(all, all, got, 4 /* RGN_DIFF */);
+    if (rgn) CombineRgn_(rgn, all, nullptr, 5 /* RGN_COPY */);
+    if (upd) GetRgnBox_(all, upd);
+    DeleteObject_(all); DeleteObject_(got);
+    return TRUE;
+}
 static WINAPI BOOL tt_ScrollWindow(HWND h, int dx, int dy, const RECT *r, const RECT *clip)
 {
     return tt_ScrollWindowEx(h, dx, dy, r, clip, nullptr, nullptr, 0x2 | 0x4 | (r ? 0 : 0x1)) != 0;
@@ -640,7 +664,7 @@ static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v) { (void)h; (v
 
 TT_EXPORTS("user32", scrollbar,
     TT_X(SetScrollInfo), TT_X(GetScrollInfo), TT_X(SetScrollPos), TT_X(GetScrollPos), TT_X(SetScrollRange), TT_X(GetScrollRange),
-    TT_X(ShowScrollBar), TT_X(EnableScrollBar), TT_X(GetScrollBarInfo), TT_X(ScrollWindow), TT_X(ScrollWindowEx))
+    TT_X(ShowScrollBar), TT_X(EnableScrollBar), TT_X(GetScrollBarInfo), TT_X(ScrollWindow), TT_X(ScrollWindowEx), TT_X(ScrollDC))
 TT_EXPORTS("comctl32", flatsb,
     TT_X(InitializeFlatSB), TT_X(UninitializeFlatSB), TT_X(FlatSB_SetScrollInfo), TT_X(FlatSB_GetScrollInfo), TT_X(FlatSB_SetScrollPos),
     TT_X(FlatSB_GetScrollPos), TT_X(FlatSB_SetScrollRange), TT_X(FlatSB_GetScrollRange), TT_X(FlatSB_ShowScrollBar),
