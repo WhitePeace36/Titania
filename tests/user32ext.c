@@ -240,6 +240,24 @@ int main(void)
         DestroyWindow(a); DestroyWindow(b);
     }
     DisableProcessWindowsGhosting();   /* Godot: no return value, nothing to break */
+    /* UiaLookupId (uiautomationcore): Godot's accessibility layer */
+    {
+        HMODULE uia = LoadLibraryW(L"uiautomationcore.dll");
+        int (WINAPI *lookup)(int, const GUID *) = uia ? (void *)GetProcAddress(uia, "UiaLookupId") : NULL;
+        static const GUID name_prop = { 0xc3a6921b, 0x4a99, 0x44f1, { 0xbc, 0xa6, 0x61, 0x18, 0x70, 0x52, 0xc4, 0x31 } };    /* Name_Property_GUID */
+        static const GUID invoke_pat = { 0xd976c2fc, 0x66ea, 0x4a6e, { 0xb2, 0x8f, 0xc2, 0x4c, 0x75, 0x46, 0xad, 0x37 } };   /* Invoke_Pattern_GUID */
+        static const GUID button_ct = { 0x5a78e369, 0xc6a1, 0x4f33, { 0xa9, 0xd7, 0x79, 0xf2, 0x0d, 0x0c, 0x78, 0x8e } };    /* Button_Control_GUID */
+        static const GUID bogus = { 0x12345678 };
+        CHECK(lookup != NULL);
+        if (lookup) {
+            CHECK(lookup(0, &name_prop) == 30005);    /* UIA_NamePropertyId */
+            CHECK(lookup(1, &invoke_pat) == 10000);   /* UIA_InvokePatternId */
+            CHECK(lookup(3, &button_ct) == 50000);    /* UIA_ButtonControlTypeId */
+            CHECK(lookup(0, &bogus) == 0);
+            CHECK(lookup(1, &name_prop) == 0);        /* a property GUID is no pattern */
+            CHECK(lookup(0, NULL) == 0);
+        }
+    }
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

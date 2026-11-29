@@ -428,6 +428,23 @@ SHELL_NOTIMPL(CreateStdAccessibleObject, HWND h, LONG id, const GUID *iid, void 
 SHELL_NOTIMPL(AccessibleChildren, void *acc, LONG start, LONG n, void *out, LONG *got)
 SHELL_NOTIMPL(WindowFromAccessibleObject, void *acc, HWND *out)
 static WINAPI BOOL tt_UiaClientsAreListening(void) { return FALSE; }
+/* UiaLookupId: the UIA_*Id of a property/pattern/event/control type/text attribute GUID (0: unknown) */
+#include "uia_ids.h"
+static WINAPI int tt_UiaLookupId(int type, const GUID *guid)
+{
+    if (!guid) return 0;
+    const tt_uia_id *t; size_t n;
+    switch (type) {
+    case 0: t = uia_property_ids; n = sizeof uia_property_ids / sizeof *t; break;   /* AutomationIdentifierType_Property */
+    case 1: t = uia_pattern_ids; n = sizeof uia_pattern_ids / sizeof *t; break;
+    case 2: t = uia_event_ids; n = sizeof uia_event_ids / sizeof *t; break;
+    case 3: t = uia_controltype_ids; n = sizeof uia_controltype_ids / sizeof *t; break;
+    case 4: t = uia_textattribute_ids; n = sizeof uia_textattribute_ids / sizeof *t; break;
+    default: return 0;   /* landmark types, annotations, changes, styles */
+    }
+    for (size_t i = 0; i < n; i++) if (!memcmp(&t[i].guid, guid, sizeof *guid)) return t[i].id;
+    return 0;
+}
 static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND h, WPARAM w, LPARAM l, void *el) { (void)h; (void)w; (void)l; (void)el; return 0; }
 SHELL_NOTIMPL(UiaHostProviderFromHwnd, HWND h, void **out)
 static WINAPI HRESULT tt_UiaRaiseAutomationEvent(void *p, int id) { (void)p; (void)id; return 0; }
@@ -570,6 +587,6 @@ TT_EXPORTS("dwmapi", dwm_ext, TT_X(DwmDefWindowProc))
 TT_EXPORTS("oleacc", oleacc,
     TT_X(LresultFromObject), TT_X(AccessibleObjectFromWindow), TT_X(CreateStdAccessibleObject), TT_X(AccessibleChildren), TT_X(WindowFromAccessibleObject))
 TT_EXPORTS("uiautomationcore", uia,
-    TT_X(UiaClientsAreListening), TT_X(UiaReturnRawElementProvider), TT_X(UiaHostProviderFromHwnd), TT_X(UiaRaiseAutomationEvent),
+    TT_X(UiaClientsAreListening), TT_X(UiaLookupId), TT_X(UiaReturnRawElementProvider), TT_X(UiaHostProviderFromHwnd), TT_X(UiaRaiseAutomationEvent),
     TT_X(UiaRaiseAutomationPropertyChangedEvent), TT_X(UiaRaiseStructureChangedEvent), TT_X(UiaDisconnectProvider), TT_X(UiaDisconnectAllProviders),
     TT_X(UiaGetReservedMixedAttributeValue), TT_X(UiaGetReservedNotSupportedValue))
