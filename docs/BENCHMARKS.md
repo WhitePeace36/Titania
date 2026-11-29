@@ -7,6 +7,46 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-11-29 (evening): program start-up
+
+Wall time from launch to exit of short, real runs (no compositor), Titania before (the stacked
+round-2 build plus the ordinal fix, without which 7-Zip and the Python import run crash), Titania
+after and Wine 11.23 (ntsync, persistent wineserver), alternated, median of 5, SCHED_OTHER nice 0.
+The other agents were building at the same time: load average 1.1-1.8 of 6 CPUs.
+
+| Program and run | Titania before | Titania after | Wine 11.23 |
+|---|---|---|---|
+| Chromium 160 headless `--dump-dom about:blank` (several processes) | 970 ms | **562 ms** | 1148 ms |
+| Godot 4.7.2 `--headless --quit`, empty project (console launcher + 172 MB exe) | 207 ms | **194 ms** | does not exit (killed at 60 s) |
+| Godot 4.7.2 `--version` | 70 ms | **41 ms** | does not exit (killed at 60 s) |
+| Python 3.14 (embeddable) importing 12 stdlib packages | 111 ms | 122 ms (noise, see below) | 407 ms |
+| Python 3.14 `-c pass` | 21 ms | 20 ms | 34 ms |
+| 7-Zip 23.01 `7z i` | 9 ms | 9 ms | 51 ms |
+| .NET 10 self-contained console probe | 43 ms | 43 ms | 128 ms |
+
+- **Image cache** (ARCHITECTURE.md §3): Chromium's chrome.dll and Godot's executable used to be
+  copied section by section into private memory in every process. Mapped from the page-aligned
+  cache entry they fault in lazily and are shared: Godot's start goes from 56k to 12.7k page
+  faults and from ~210 to ~130 ms of CPU time (`perf stat`, quiet machine: 250 -> 160 ms wall).
+  The first start of a new image writes its entry (Chromium: 572 ms on that run).
+- **DirectWrite aliases**: Godot builds the system font collection at start; the 30 Windows
+  family aliases cost 13 ms of FcFontMatch calls and now cost ~2 ms.
+- Python is dominated by its own work (Titania's code is ~2 % of the profile); the after/before
+  difference changes sign between rounds (111/110, 118/111 in a direct A/B with and without the
+  cache).
+
+**Loading microbenchmarks** (`tests/bench.c`, median of 3):
+
+| | Titania before | Titania after | Wine 11.23 |
+|---|---|---|---|
+| LoadLibrary + FreeLibrary of a 2 MiB DLL | 519 µs | **83 µs** | 808 µs |
+| GetProcAddress on a builtin, by ordinal | 311 ns | 71 ns | **20 ns** |
+| GetProcAddress on a builtin, by name | 98 ns | 73 ns | **61 ns** |
+| overlapped pipe read that pends, then gets data | 27.3 µs | **14.5 µs** | 31-84 µs |
+
+Wine's GetProcAddress is faster: its oleaut32 is a PE file, so an ordinal is an array index;
+Titania's builtins are looked up by name in a memo (one hash probe, no lock).
+
 ## 2026-11-29 (later): clocks from KUSER_SHARED_DATA, condition-variable spin, io_uring
 
 Same VM and method: SCHED_OTHER at nice 0 (checked), Titania before (the per-object locks build),

@@ -80,6 +80,14 @@ resolves imports, applies section protections, and handles:
   `TITANIA_STRICT=1` aborts instead, and `GetProcAddress` returns NULL for unknown names
   so feature detection works.
 - **PEB->Ldr lists** and resource lookup (`FindResource*`) for code that walks them.
+- **Image cache.** Most PE files use a 0x200 file alignment, so sections cannot be mapped from
+  the file directly. Images of 1 MiB and more are laid out once, as in memory, in
+  `$XDG_CACHE_HOME/titania/images` and mapped `MAP_PRIVATE` from there: pages arrive lazily from
+  the page cache, relocations and writes copy only the pages they touch, and processes share
+  the clean pages (Windows also pages images in lazily). Entries are keyed by path, inode, size
+  and mtime and trimmed to 4 GiB; `TITANIA_IMAGE_CACHE=0` copies sections as before.
+- **Builtin lookups** (GetProcAddress, import binding) go through a lock-free memo of the final
+  answer per `dll!name`; ordinals only resolve in their own DLL's tables.
 
 ## 4. Structured exception handling (`src/seh.cpp`, `src/seh_asm.S`)
 

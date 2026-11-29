@@ -46,6 +46,32 @@ int main(void) {
     CloseHandle(f); DeleteFileA(path);
 
     /* timer resolution as a game loop sees it */
+    /* loading: a 2 MiB DLL (the image cache), import-by-ordinal and by-name lookups */
+    if (GetFileAttributesA("imgcache_dll.dll") != INVALID_FILE_ATTRIBUTES) {
+        int L = 200; t = now_ns();
+        for (int i = 0; i < L; i++) { HMODULE m = LoadLibraryA("imgcache_dll.dll"); FreeLibrary(m); }
+        printf("LoadLibrary+FreeLibrary 2 MiB %7.1f us\n", (now_ns() - t) / L / 1000);
+    }
+    HMODULE oa = LoadLibraryA("oleaut32.dll");
+    t = now_ns(); for (int i = 0; i < N / 10; i++) GetProcAddress(oa, (LPCSTR)(ULONG_PTR)(2 + (i & 7))); printf("GetProcAddress by ordinal     %7.1f ns\n", (now_ns() - t) / (N / 10));
+    t = now_ns(); for (int i = 0; i < N / 10; i++) GetProcAddress(oa, "SysAllocString"); printf("GetProcAddress by name        %7.1f ns\n", (now_ns() - t) / (N / 10));
+    /* an overlapped pipe read that pends, then the data arrives (io_uring poll vs a thread per read) */
+    {
+        HANDLE ps = CreateNamedPipeA("\\\\.\\pipe\\titania_bench", PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+        HANDLE pc = CreateFileA("\\\\.\\pipe\\titania_bench", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        OVERLAPPED po = { 0 }; po.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        ConnectNamedPipe(ps, &po);
+        char pb[8]; DWORD pn; int P = 5000;
+        t = now_ns();
+        for (int i = 0; i < P; i++) {
+            ResetEvent(po.hEvent);
+            ReadFile(ps, pb, 1, NULL, &po);
+            WriteFile(pc, "x", 1, &pn, NULL);
+            GetOverlappedResult(ps, &po, &pn, TRUE);
+        }
+        printf("overlapped pipe read (pending)%7.1f us\n", (now_ns() - t) / P / 1000);
+        CloseHandle(pc); CloseHandle(ps); CloseHandle(po.hEvent);
+    }
     timeBeginPeriod(1);
     int S = 200; t = now_ns(); for (int i = 0; i < S; i++) Sleep(1); printf("Sleep(1) actual               %7.1f us\n", (now_ns() - t) / S / 1000);
     timeEndPeriod(1);
