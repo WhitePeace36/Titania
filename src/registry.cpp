@@ -3,7 +3,10 @@
  *
  * - One in-memory tree per hive, case-insensitive names that keep their original case.
  * - HKLM is stored in $PREFIX/system.reg and HKCU in $PREFIX/user.reg, in a line-based text
- *   format, written atomically (tmp + rename) when dirty: on RegFlushKey and at process exit.
+ *   format. All processes of a prefix share them like Windows' one registry: each process keeps a
+ *   journal of its own changes and saves (RegFlushKey, process exit) by replaying it onto the file's
+ *   current contents under flock("<hive>.lock"), written atomically (tmp + rename); opening a key
+ *   picks up a file another process wrote since (one stat per hive).
  * - HKCR is HKLM\Software\Classes (the per-user merge is not modelled), and HKCU maps
  *   to HKEY_USERS\.Default.
  * - Open keys are real kernel-object handles (TT_OBJ_KEY), so CloseHandle works too.
@@ -22,6 +25,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <errno.h>
 #include <time.h>
 
 using u16 = std::u16string;
@@ -74,13 +80,49 @@ struct Registry {
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     Key machine, users;
     Key *current_user = nullptr;
-    bool dirty[2] = { false, false };
     bool loaded = false;
+    bool loading = false;                /* building a tree from a file or seeding volatile keys: no journal */
+    struct FileId { dev_t dev; ino_t ino; int64_t mtime_ns; off_t size; bool valid; } seen[2] = {};   /* the hive files last read */
+    /* "<prefix>/registry.gen", shared by the prefix's processes: a counter per hive that every save
+     * bumps, so checking for other processes' changes costs no system call */
+    uint64_t *gen = nullptr;
+    uint64_t seen_gen[2] = {};
 } reg;
 
 uint64_t now_ft() { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + 116444736000000000ull; }
 
-void touch(Key *k) { k->write_time = now_ft(); reg.dirty[k->hive] = true; }
+void touch(Key *k) { k->write_time = now_ft(); }
+
+/* ---- change journal: this process's changes since its last save. Saving replays them onto the
+ * hive file's current contents under a lock, so processes never overwrite each other's changes
+ * (every process used to rewrite the whole hive from its own snapshot at exit: keys an installer
+ * wrote vanished when a child process that had started earlier exited after it). ---- */
+enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR };
+struct Op { OpKind kind; int hive; u16 path; Value val; uint64_t time; };
+std::vector<Op> journal;
+/* the path of k below its hive's root (HKLM, or HKCU = HKU\.Default); false: not in a stored hive */
+bool key_path(Key *k, int *hive, u16 *path)
+{
+    std::vector<const u16 *> parts;
+    for (Key *a = k; a; a = a->parent) {
+        if (a == &reg.machine || a == reg.current_user) {
+            *hive = a == &reg.machine ? 0 : 1;
+            path->clear();
+            for (size_t i = parts.size(); i-- > 0; ) { if (!path->empty()) *path += u'\\'; *path += *parts[i]; }
+            return true;
+        }
+        parts.push_back(&a->name);
+    }
+    return false;
+}
+void record(OpKind kind, Key *k, const Value *v = nullptr)
+{
+    if (reg.loading) return;
+    Op op; op.kind = kind; op.time = now_ft();
+    if (!key_path(k, &op.hive, &op.path)) return;
+    if (v) op.val = *v;
+    journal.push_back(std::move(op));
+}
 
 /* ---- change notifications (RegNotifyChangeKeyValue); reg.lock held ---- */
 enum : DWORD { NOTIFY_NAME = 1, NOTIFY_ATTRIBUTES = 2, NOTIFY_LAST_SET = 4, NOTIFY_SECURITY = 8 };
@@ -117,7 +159,7 @@ Key *child(Key *k, const u16 &name, bool create, bool *created = nullptr)
     Key *c = new Key;
     c->name = name; c->parent = k; c->hive = k->hive; c->write_time = now_ft();
     k->children[l] = c;
-    reg.dirty[k->hive] = true;
+    record(OP_CREATE, c);
     notify(k, NOTIFY_NAME);
     if (created) *created = true;
     return c;
@@ -148,6 +190,12 @@ void free_tree(Key *k)
     k->values.clear();
     k->deleted = true;
     /* the Key itself may still be referenced by open handles; it is leaked intentionally */
+}
+/* a private tree (a hive file being merged): nothing refers to it, so its nodes are freed */
+void destroy_children(Key *k)
+{
+    for (auto &c : k->children) { destroy_children(c.second); delete c.second; }
+    k->children.clear();
 }
 
 /* ------------------------------------------------------------------ persistence */
@@ -214,25 +262,15 @@ std::string hive_path(int hive)
     return std::string(tt_prefix) + (hive == 0 ? "/system.reg" : "/user.reg");
 }
 
-void save_hive(int hive)
-{
-    std::string path = hive_path(hive), tmp = path + ".tmp";
-    FILE *f = fopen(tmp.c_str(), "w");
-    if (!f) { tt_log("registry: cannot write %s\n", tmp.c_str()); return; }
-    fprintf(f, "TITANIA REGISTRY 1\n");
-    Key *root = hive == 0 ? &reg.machine : reg.current_user;
-    write_key(f, root, u16());
-    fflush(f); fsync(fileno(f)); fclose(f);
-    rename(tmp.c_str(), path.c_str());
-    reg.dirty[hive] = false;
-}
-
-void load_hive(int hive)
+/* read a hive file into root (reg.loading set by the caller); id: the file that was read */
+void load_file(Key *root, int hive, Registry::FileId *id)
 {
     std::string path = hive_path(hive);
+    if (id) id->valid = false;
     FILE *f = fopen(path.c_str(), "r");
     if (!f) return;
-    Key *root = hive == 0 ? &reg.machine : reg.current_user;
+    struct stat st;
+    if (id && !fstat(fileno(f), &st)) *id = { st.st_dev, st.st_ino, (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec, st.st_size, true };
     Key *cur = nullptr;
     char *line = nullptr; size_t cap = 0; ssize_t n;
     while ((n = getline(&line, &cap, f)) > 0) {
@@ -284,19 +322,22 @@ void set_sz(Key *k, const char16_t *name, const std::string &val, DWORD type = R
     u16 s = utf16(val);
     Value v; v.name = name; v.type = type;
     v.data.assign((const uint8_t *)s.c_str(), (const uint8_t *)(s.c_str() + s.size() + 1));
+    record(OP_SET, k, &v);
     k->values[lower(name)] = std::move(v);
 }
 void set_dword(Key *k, const char16_t *name, uint32_t d)
 {
     Value v; v.name = name; v.type = REG_DWORD; v.data.assign((uint8_t *)&d, (uint8_t *)&d + 4);
+    record(OP_SET, k, &v);
     k->values[lower(name)] = std::move(v);
 }
 bool has(Key *k, const char16_t *name) { return k->values.count(lower(name)) != 0; }
 
-void seed_defaults()
+/* volatile hardware information (HKLM\HARDWARE): built from the host by every process, never stored */
+void seed_volatile(Key *m)
 {
-    Key *m = &reg.machine;
-    /* volatile hardware information: always refreshed from the host */
+    bool was = reg.loading;
+    reg.loading = true;
     Key *cpu = walk(m, u"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", true);
     std::string model = "Unknown CPU", vendor = "GenuineIntel";
     double mhz = 0;
@@ -322,7 +363,13 @@ void seed_defaults()
         Key *c = walk(m, utf16(p).c_str(), true);
         set_sz(c, u"ProcessorNameString", model); set_dword(c, u"~MHz", (uint32_t)(mhz > 0 ? mhz : 3000));
     }
-    /* persistent defaults: only written when missing so users/games can change them */
+    reg.loading = was;
+}
+/* persistent defaults: only written when missing so users/games can change them */
+void seed_defaults()
+{
+    Key *m = &reg.machine;
+    seed_volatile(m);
     Key *nt = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion", true);
     if (!has(nt, u"ProductName")) {
         set_sz(nt, u"ProductName", "Windows 10 Pro");
@@ -376,10 +423,136 @@ void ensure_loaded()
     reg.users.name = u"USER"; reg.users.hive = 1;
     reg.current_user = walk(&reg.users, u".Default", true);
     reg.current_user->hive = 1;
-    load_hive(0);
-    load_hive(1);
+    int gfd = open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (gfd >= 0) {
+        struct stat st;
+        if (!fstat(gfd, &st) && (st.st_size >= 4096 || !ftruncate(gfd, 4096))) {
+            void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, gfd, 0);
+            if (m != MAP_FAILED) reg.gen = (uint64_t *)m;
+        }
+        close(gfd);
+    }
+    for (int h = 0; h < 2; h++) if (reg.gen) reg.seen_gen[h] = __atomic_load_n(&reg.gen[h], __ATOMIC_ACQUIRE);
+    reg.loading = true;
+    load_file(&reg.machine, 0, &reg.seen[0]);
+    load_file(reg.current_user, 1, &reg.seen[1]);
+    reg.loading = false;
     seed_defaults();
 }
+
+Key *hive_root(int hive) { return hive == 0 ? &reg.machine : reg.current_user; }
+
+/* replay one journal entry onto a private tree */
+void apply(Key *root, const Op &op)
+{
+    Key *k = walk(root, op.path.c_str(), op.kind == OP_CREATE || op.kind == OP_SET);
+    if (!k) return;
+    switch (op.kind) {
+    case OP_CREATE: break;
+    case OP_SET: k->values[lower(op.val.name)] = op.val; k->write_time = op.time; break;
+    case OP_DELVAL: k->values.erase(lower(op.val.name)); k->write_time = op.time; break;
+    case OP_CLEAR: destroy_children(k); k->values.clear(); k->write_time = op.time; break;
+    case OP_DELKEY:
+        if (k == root || !k->parent) break;
+        k->parent->children.erase(lower(k->name));
+        k->parent->write_time = op.time;
+        destroy_children(k); delete k;
+        break;
+    }
+}
+
+/* make the live tree look like `fresh` (the hive file, with this process's changes in it), keeping
+ * the nodes open handles point at; watchers see the changes */
+bool same_values(const Key *a, const Key *b)
+{
+    if (a->values.size() != b->values.size()) return false;
+    for (auto ia = a->values.begin(), ib = b->values.begin(); ia != a->values.end(); ++ia, ++ib)
+        if (ia->first != ib->first || ia->second.name != ib->second.name || ia->second.type != ib->second.type || ia->second.data != ib->second.data) return false;
+    return true;
+}
+void sync(Key *live, Key *fresh)
+{
+    if (!same_values(live, fresh)) { live->values = fresh->values; notify(live, NOTIFY_LAST_SET); }
+    if (fresh->write_time) live->write_time = fresh->write_time;
+    std::vector<u16> gone;
+    for (auto &c : live->children) if (!fresh->children.count(c.first)) gone.push_back(c.first);
+    for (auto &g : gone) { Key *c = live->children[g]; live->children.erase(g); free_tree(c); notify(live, NOTIFY_NAME); }
+    for (auto &c : fresh->children) {
+        auto it = live->children.find(c.first);
+        Key *l;
+        if (it == live->children.end()) {
+            l = new Key; l->name = c.second->name; l->parent = live; l->hive = live->hive;
+            live->children[c.first] = l;
+            notify(live, NOTIFY_NAME);
+        } else l = it->second;
+        sync(l, c.second);
+    }
+}
+void adopt(int hive, Key *fresh)
+{
+    reg.loading = true;
+    if (hive == 0) seed_volatile(fresh);
+    sync(hive_root(hive), fresh);
+    reg.loading = false;
+}
+
+/* write this process's changes to a hive: under an exclusive lock on "<hive>.lock", read the file as
+ * other processes left it, replay the journal onto it, write it (tmp + rename) and take the result
+ * (with the other processes' changes) as the live tree */
+void save_hive(int hive)
+{
+    bool any = false;
+    for (auto &op : journal) if (op.hive == hive) { any = true; break; }
+    if (!any) return;
+    std::string path = hive_path(hive), tmp = path + ".tmp", lockp = path + ".lock";
+    int lfd = open(lockp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lfd >= 0) while (flock(lfd, LOCK_EX) && errno == EINTR) {}
+    Key fresh; fresh.name = hive_root(hive)->name; fresh.hive = hive;
+    reg.loading = true;
+    load_file(&fresh, hive, nullptr);
+    for (auto &op : journal) if (op.hive == hive) apply(&fresh, op);
+    reg.loading = false;
+    FILE *f = fopen(tmp.c_str(), "w");
+    if (!f) tt_log("registry: cannot write %s\n", tmp.c_str());
+    else {
+        fprintf(f, "TITANIA REGISTRY 1\n");
+        write_key(f, &fresh, u16());
+        fflush(f); fsync(fileno(f)); fclose(f);
+        if (!rename(tmp.c_str(), path.c_str())) {
+            if (reg.gen) reg.seen_gen[hive] = __atomic_add_fetch(&reg.gen[hive], 1, __ATOMIC_ACQ_REL);   /* under the lock: no other save in between */
+            struct stat st;
+            if (!stat(path.c_str(), &st)) reg.seen[hive] = { st.st_dev, st.st_ino, (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec, st.st_size, true };
+            for (size_t i = 0; i < journal.size(); ) if (journal[i].hive == hive) journal.erase(journal.begin() + (long)i); else i++;
+        }
+    }
+    if (lfd >= 0) { flock(lfd, LOCK_UN); close(lfd); }
+    adopt(hive, &fresh);
+    destroy_children(&fresh);
+}
+
+/* another process changed a hive file since it was read: take its contents (after writing ours, so
+ * nothing is lost). One stat per check: done where keys are opened, not on every value query. */
+void refresh(int hive)
+{
+    uint64_t g = 0;
+    if (reg.gen) {
+        g = __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE);
+        if (g == reg.seen_gen[hive]) return;
+    }
+    struct stat st;
+    if (stat(hive_path(hive).c_str(), &st)) { reg.seen_gen[hive] = g; return; }
+    const Registry::FileId &s = reg.seen[hive];
+    if (s.valid && s.dev == st.st_dev && s.ino == st.st_ino && s.size == st.st_size && s.mtime_ns == (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec) { reg.seen_gen[hive] = g; return; }
+    for (auto &op : journal) if (op.hive == hive) { save_hive(hive); return; }
+    Key fresh; fresh.name = hive_root(hive)->name; fresh.hive = hive;
+    reg.loading = true;
+    load_file(&fresh, hive, &reg.seen[hive]);
+    reg.loading = false;
+    reg.seen_gen[hive] = g;
+    adopt(hive, &fresh);
+    destroy_children(&fresh);
+}
+void refresh_all() { ensure_loaded(); refresh(0); refresh(1); }
 
 /* ------------------------------------------------------------------ handles */
 
@@ -463,6 +636,7 @@ LONG copy_out(const std::vector<uint8_t> &data, DWORD type, DWORD *ptype, BYTE *
 LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp)
 {
     tt::ScopedLock l(reg.lock);
+    refresh_all();
     Key *p = key_of(parent);
     if (!p) return ERROR_INVALID_HANDLE;
     bool created = false;
@@ -499,6 +673,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
         if (v.data.size() % 2) v.data.push_back(0);
         v.data.push_back(0); v.data.push_back(0);
     }
+    record(OP_SET, k, &v);
     k->values[lower(v.name)] = std::move(v);
     touch(k);
     notify(k, NOTIFY_LAST_SET);
@@ -598,6 +773,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree)
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (!tree && !k->children.empty()) return ERROR_ACCESS_DENIED;   /* RegDeleteKey requires no subkeys */
     if (tree && k == p) {   /* RegDeleteTree(h, NULL): delete contents, keep key */
+        record(OP_CLEAR, k);
         for (auto &c : k->children) free_tree(c.second);
         k->children.clear(); k->values.clear(); touch(k);
         notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
@@ -605,6 +781,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree)
     }
     if (!k->parent) return ERROR_ACCESS_DENIED;
     Key *parent = k->parent;
+    record(OP_DELKEY, k);
     parent->children.erase(lower(k->name));
     free_tree(k);
     touch(parent);
@@ -618,7 +795,7 @@ void tt_registry_save(void)
 {
     if (!reg.loaded) return;
     tt::ScopedLock l(reg.lock);
-    for (int h = 0; h < 2; h++) if (reg.dirty[h]) save_hive(h);
+    for (int h = 0; h < 2; h++) save_hive(h);
 }
 
 /* ------------------------------------------------------------------ exports */
@@ -671,7 +848,9 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
 {
     tt::ScopedLock l(reg.lock);
     Key *key = key_of(k); if (!key) return ERROR_INVALID_HANDLE;
-    if (!key->values.erase(lower(n ? u16((const char16_t *)n) : u16()))) return ERROR_FILE_NOT_FOUND;
+    Value gone; gone.name = n ? u16((const char16_t *)n) : u16();
+    if (!key->values.erase(lower(gone.name))) return ERROR_FILE_NOT_FOUND;
+    record(OP_DELVAL, key, &gone);
     touch(key); notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { u16 s = from_a(n); return tt_RegDeleteValueW(k, (LPCWSTR)s.c_str()); }

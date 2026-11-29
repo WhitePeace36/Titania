@@ -58,8 +58,100 @@ static void test_notify(void)
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaNotify");
     CloseHandle(ev);
 }
+/* ---- several processes on one registry ---- */
+#define SHARED L"Software\\TitaniaShared"
+static HANDLE spawn_self(const char *args)
+{
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 2048];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 2048, L"\"%ls\" %hs", self, args);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return NULL;
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+static DWORD run_self(const char *args)
+{
+    HANDLE p = spawn_self(args); DWORD code = 99;
+    if (!p) return 98;
+    WaitForSingleObject(p, 60000); GetExitCodeProcess(p, &code); CloseHandle(p);
+    return code;
+}
+static void set_shared(const WCHAR *name, DWORD v)
+{
+    HKEY k;
+    if (!RegCreateKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) { RegSetValueExW(k, name, 0, REG_DWORD, (BYTE *)&v, 4); RegCloseKey(k); }
+}
+static BOOL has_shared(const WCHAR *name)
+{
+    HKEY k; DWORD v, l = 4; BOOL ok = FALSE;
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, KEY_READ, &k)) { ok = !RegQueryValueExW(k, name, NULL, NULL, (BYTE *)&v, &l); RegCloseKey(k); }
+    return ok;
+}
+static int child_mode(int argc, char **argv)
+{
+    WCHAR name[64];
+    if (!strcmp(argv[1], "child-write")) { swprintf(name, 64, L"%hs", argv[2]); set_shared(name, 1); return 0; }   /* saved at exit */
+    if (!strcmp(argv[1], "child-hold")) {   /* loads the registry, waits for the go file, then changes something else */
+        swprintf(name, 64, L"%hs", argv[2]);
+        HKEY k; RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, KEY_READ, &k); RegCloseKey(k);
+        set_shared(name, 1);
+        for (int i = 0; i < 600 && GetFileAttributesW(L"registry_go.flag") == INVALID_FILE_ATTRIBUTES; i++) Sleep(50);
+        return 0;
+    }
+    if (!strcmp(argv[1], "child-many")) {   /* concurrent writers, each flushing every change */
+        for (int i = 0; i < 20; i++) {
+            swprintf(name, 64, L"w%hs_%d", argv[2], i);
+            set_shared(name, (DWORD)i);
+            HKEY k; if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, KEY_READ, &k)) { RegFlushKey(k); RegCloseKey(k); }
+        }
+        return 0;
+    }
+    if (!strcmp(argv[1], "child-check")) {   /* every name given must be there, in a fresh process */
+        for (int i = 2; i < argc; i++) { swprintf(name, 64, L"%hs", argv[i]); if (!has_shared(name)) { printf("child-check: %s missing\n", argv[i]); return 1; } }
+        return 0;
+    }
+    return 2;
+}
+static void test_shared(void)
+{
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+    HKEY k; if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, KEY_READ, &k)) { RegFlushKey(k); RegCloseKey(k); }
+    DeleteFileW(L"registry_go.flag");
+    /* lost update: a process that loaded the registry before another one wrote a key, and exits after
+     * it, kept rewriting the whole hive from its snapshot (the 4Classic installer's HKLM keys vanished
+     * when a child it had started earlier exited) */
+    HANDLE hold = spawn_self("child-hold H");
+    CHECK(hold != NULL, "spawn child-hold");
+    Sleep(1000);   /* it has loaded the registry */
+    CHECK(run_self("child-write B") == 0, "child-write B");
+    CloseHandle(CreateFileW(L"registry_go.flag", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+    if (hold) { WaitForSingleObject(hold, 60000); CloseHandle(hold); }
+    DeleteFileW(L"registry_go.flag");
+    CHECK(run_self("child-check H B") == 0, "both processes' keys survive (lost update)");
+    /* this process: its own change, then another process's change shows up when a key is opened */
+    set_shared(L"A", 1);
+    CHECK(run_self("child-write C") == 0, "child-write C");
+    CHECK(has_shared(L"C") && has_shared(L"A") && has_shared(L"B"), "reader sees the other process's change and keeps its own");
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, KEY_READ, &k)) { RegFlushKey(k); RegCloseKey(k); }
+    CHECK(run_self("child-check A B C H") == 0, "flushed: all four in the file");
+    /* a delete in one process reaches the others, and is not undone by a later save of ours */
+    HANDLE d;
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, KEY_ALL_ACCESS, (HKEY *)&d)) { RegDeleteValueW((HKEY)d, L"H"); RegFlushKey((HKEY)d); RegCloseKey((HKEY)d); }
+    CHECK(run_self("child-check H") == 1 && run_self("child-check A B C") == 0, "deleted value gone for other processes");
+    /* concurrent writers */
+    HANDLE w[4]; char a[32];
+    for (int i = 0; i < 4; i++) { snprintf(a, sizeof a, "child-many %d", i); w[i] = spawn_self(a); }
+    for (int i = 0; i < 4; i++) if (w[i]) { WaitForSingleObject(w[i], 60000); CloseHandle(w[i]); }
+    char check[2048] = "child-check";
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 20; j++) { size_t n = strlen(check); snprintf(check + n, sizeof check - n, " w%d_%d", i, j); }
+    CHECK(run_self(check) == 0, "four concurrent writers: all 80 values stored");
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
+    if (argc > 2 && !strncmp(argv[1], "child-", 6)) return child_mode(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "verify")) {   /* second process: values written by the first must persist */
         r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest", 0, KEY_READ, &k);
         CHECK(r == 0, "reopen persisted key: %ld", r);
@@ -110,6 +202,7 @@ int main(int argc, char **argv) {
     CHECK(r == 0, "CPU name %ld", r);
     printf("ProductName=%s, CPU=%s\n", prod, cpu);
     test_notify();
+    test_shared();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }
