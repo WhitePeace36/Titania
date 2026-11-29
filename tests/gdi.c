@@ -212,6 +212,21 @@ int main(void)
     clear(p, 64 * 64, 0);
     CHECK(TransparentBlt(dc, 0, 0, 2, 1, dc2, 0, 0, 2, 1, RGB(255, 0, 255)));
     CHECK(PX(p, 64, 0, 0) == 0 && PX(p, 64, 1, 0) == 0xFFFFFF);
+    /* MaskBlt: the source where the mask is 1, the destination where it is 0. Regression: the mask
+     * offset (mx, my) was ignored, so image-list strips used the first image's mask for all */
+    {
+        BYTE mbits[2 * 8] = { 0 };   /* 16x8, word-aligned rows: left 8 columns 0, right 8 columns 1 */
+        for (int y = 0; y < 8; y++) mbits[y * 2 + 1] = 0xFF;
+        HBITMAP mk = CreateBitmap(16, 8, 1, 1, mbits);
+        clear(q, 256, 0x00FF00);
+        clear(p, 64 * 64, 0x0000FF);
+        CHECK(MaskBlt(dc, 0, 0, 4, 4, dc2, 0, 0, mk, 8, 0, MAKEROP4(SRCCOPY, 0x00AA0029)));
+        CHECK(PX(p, 64, 1, 1) == 0x00FF00);   /* the mask from column 8: 1, so the source */
+        clear(p, 64 * 64, 0x0000FF);
+        CHECK(MaskBlt(dc, 0, 0, 4, 4, dc2, 0, 0, mk, 0, 0, MAKEROP4(SRCCOPY, 0x00AA0029)));
+        CHECK(PX(p, 64, 1, 1) == 0x0000FF);   /* column 0: 0, so the destination stays */
+        DeleteObject(mk);
+    }
 
     /* text */
     HFONT f = CreateFontW(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial");

@@ -2064,7 +2064,8 @@ static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx,
 }
 static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, HGDIOBJ mask, int mx, int my, DWORD rop)
 {
-    (void)mx; (void)my;
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
     if (!mask) return tt_BitBlt(hd, x, y, w, h, hs, sx, sy, rop & 0xFFFFFF);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
@@ -2092,9 +2093,9 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
     gdi_end(dc, nullptr);
     tt_BitBlt(hd, x, y, w, h, hs, sx, sy, fg);
     gdi_begin(dc, &v);
-    for (int yy = 0; yy < dh && yy < m->h; yy++) for (int xx = 0; xx < dw && xx < m->w; xx++) {
+    for (int yy = 0; yy < dh && my + yy < m->h; yy++) for (int xx = 0; xx < dw && mx + xx < m->w; xx++) {   /* the mask from (mx, my) */
         int px = d.left + dc->origin.x + xx, py = d.top + dc->origin.y + yy;
-        bool bit = (m->top[(long)yy * m->pitch + xx / 8] >> (7 - xx % 8)) & 1;
+        bool bit = (m->top[(long)(my + yy) * m->pitch + (mx + xx) / 8] >> (7 - (mx + xx) % 8)) & 1;
         if (!bit && px >= 0 && py >= 0 && px < v.w && py < v.h) v.px[(long)py * v.pitch + px] = bgres[(size_t)yy * dw + xx];
     }
     RECT ch = { d.left + dc->origin.x, d.top + dc->origin.y, d.right + dc->origin.x, d.bottom + dc->origin.y };
