@@ -206,7 +206,12 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
 static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (o && o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
+    if (!o) {   /* an off-screen console screen buffer (console_output.cpp) */
+        extern bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written, BOOL *ok);
+        BOOL ok; if (tt_console_buffer_write(h, buf, n, written, &ok)) return ok;
+        return FALSE;
+    }
+    if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
     if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
     if (fd > 2 && !o->u.file.pipe) {   /* a duplicate made without write rights */
@@ -220,6 +225,7 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
     else { if (o->u.file.append) lseek(fd, 0, SEEK_END); do r = write(fd, buf, n); while (r < 0 && errno == EINTR); }
     if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : tt_errno_to_win(errno); TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno)); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
     if (written) *written = (DWORD)r;
+    if (fd >= 1 && fd <= 2) { extern void tt_console_written(int, const void *, size_t); tt_console_written(fd, buf, (size_t)r); }   /* the screen buffer model */
     if (ov) tt_overlapped_complete(o.get(), ov, 0, (DWORD)r, true);
     return TRUE;
 }
@@ -1067,17 +1073,7 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
     return TRUE;
 }
 
-/* console writes go straight to the fd */
-static WINAPI BOOL tt_WriteConsoleA(HANDLE h, const void *b, DWORD n, DWORD *w, void *r) { (void)r; return tt_WriteFile(h, b, n, w, NULL); }
-static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const void *b, DWORD n, DWORD *w, void *r)
-{
-    (void)r;
-    char *s = tt_w2u(((const WCHAR*)b), (int)n);
-    DWORD x; BOOL ok = tt_WriteFile(h, s, (DWORD)strlen(s), &x, NULL);
-    free(s);
-    if (w) *w = n;
-    return ok;
-}
+/* WriteConsole: console_output.cpp */
 static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c) { (void)c; return tt_ReadFile(h, b, n, r, NULL); }
 
 TT_EXPORTS("kernel32", file,
@@ -1104,4 +1100,4 @@ TT_EXPORTS("kernel32", file,
     TT_X(FindFirstFileA), TT_X(FindFirstFileW), TT_X(FindFirstFileExA), TT_X(FindFirstFileExW), TT_X(FindNextFileA), TT_X(FindNextFileW), TT_X(FindClose),
     TT_X(CreateFileMappingA), TT_X(CreateFileMappingW), TT_X(MapViewOfFile), TT_X(MapViewOfFileEx), TT_X(UnmapViewOfFile),
     TT_X(UnmapViewOfFileEx), TT_X(FlushViewOfFile), TT_X(OpenFileMappingW), TT_X(OpenFileMappingA),
-    TT_X(CreatePipe), TT_X(WriteConsoleA), TT_X(WriteConsoleW), TT_X(ReadConsoleA))
+    TT_X(CreatePipe), TT_X(ReadConsoleA))

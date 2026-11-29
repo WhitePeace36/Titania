@@ -16,6 +16,163 @@ static INPUT_RECORD key(WORD vk, WCHAR ch, BOOL down)
     return r;
 }
 
+/* ---- screen buffers (console_output.cpp) ---- */
+static int cells_are(HANDLE b, short x, short y, const WCHAR *want)
+{
+    WCHAR got[128] = { 0 }; DWORD n = 0; COORD c = { x, y };
+    DWORD len = (DWORD)wcslen(want);
+    return ReadConsoleOutputCharacterW(b, got, len, c, &n) && n == len && !memcmp(got, want, len * 2);
+}
+static COORD at(short x, short y) { COORD c = { x, y }; return c; }
+static void test_screen_buffer(void)
+{
+    SetLastError(0);
+    CHECK(CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    HANDLE b = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    CHECK(b != INVALID_HANDLE_VALUE);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    CHECK(GetConsoleScreenBufferInfo(b, &info) && info.dwCursorPosition.X == 0 && info.dwCursorPosition.Y == 0 && info.wAttributes == 7);
+    short W = info.dwSize.X, H = info.dwSize.Y;
+    CHECK(W >= 20 && H >= 10 && info.srWindow.Right == W - 1 && info.srWindow.Bottom == H - 1);
+    SetLastError(0);
+    CHECK(!GetConsoleScreenBufferInfo((HANDLE)(ULONG_PTR)0xdead0, &info) && GetLastError() == ERROR_INVALID_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFOEX ex = { sizeof ex };
+    CHECK(GetConsoleScreenBufferInfoEx(b, &ex) && ex.ColorTable[7] == 0xc0c0c0 && ex.dwSize.X == W);
+    ex.cbSize = 10;
+    SetLastError(0);
+    CHECK(!GetConsoleScreenBufferInfoEx(b, &ex) && GetLastError() == ERROR_INVALID_PARAMETER);
+    DWORD mode = 0;
+    CHECK(GetConsoleMode(b, &mode) && (mode & ENABLE_PROCESSED_OUTPUT) && (mode & ENABLE_WRAP_AT_EOL_OUTPUT));
+
+    /* WriteConsole: processed output, attributes, wrapping */
+    DWORD n = 0;
+    CHECK(WriteConsoleW(b, L"ab\r\ncd", 6, &n, NULL) && n == 6);
+    CHECK(GetConsoleScreenBufferInfo(b, &info) && info.dwCursorPosition.X == 2 && info.dwCursorPosition.Y == 1);
+    CHECK(cells_are(b, 0, 0, L"ab") && cells_are(b, 0, 1, L"cd"));
+    CHECK(SetConsoleTextAttribute(b, 0x1E) && WriteConsoleA(b, "x", 1, &n, NULL) && n == 1);
+    WORD attr = 0;
+    CHECK(ReadConsoleOutputAttribute(b, &attr, 1, at(2, 1), &n) && n == 1 && attr == 0x1E);
+    SetLastError(0);
+    CHECK(!SetConsoleTextAttribute((HANDLE)(ULONG_PTR)0xdead0, 7) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetConsoleTextAttribute(b, 7);
+    CHECK(SetConsoleCursorPosition(b, at(W - 2, 2)) && WriteConsoleW(b, L"WXYZ", 4, &n, NULL));
+    CHECK(cells_are(b, W - 2, 2, L"WX") && cells_are(b, 0, 3, L"YZ"));
+    CHECK(GetConsoleScreenBufferInfo(b, &info) && info.dwCursorPosition.X == 2 && info.dwCursorPosition.Y == 3);
+    CHECK(SetConsoleMode(b, ENABLE_PROCESSED_OUTPUT) && SetConsoleCursorPosition(b, at(W - 2, 4)) && WriteConsoleW(b, L"123", 3, &n, NULL));
+    CHECK(cells_are(b, W - 2, 4, L"13") && GetConsoleScreenBufferInfo(b, &info) && info.dwCursorPosition.X == W - 1 && info.dwCursorPosition.Y == 4);
+    SetConsoleMode(b, mode);
+    CHECK(SetConsoleCursorPosition(b, at(0, 5)) && WriteConsoleW(b, L"\tz ab\bc", 7, &n, NULL) && cells_are(b, 8, 5, L"z ac"));
+    /* a newline at the bottom scrolls */
+    CHECK(SetConsoleCursorPosition(b, at(0, H - 1)) && WriteConsoleW(b, L"last\nnew", 8, &n, NULL));
+    CHECK(cells_are(b, 0, H - 2, L"last") && cells_are(b, 0, H - 1, L"new") && cells_are(b, 0, 4, L"   "));
+    /* WriteFile reaches the buffer too */
+    CHECK(SetConsoleCursorPosition(b, at(0, 6)) && WriteFile(b, "file", 4, &n, NULL) && n == 4 && cells_are(b, 0, 6, L"file"));
+
+    /* SetConsoleCursorPosition: inside the buffer only */
+    SetLastError(0);
+    CHECK(!SetConsoleCursorPosition(b, at(W, 0)) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!SetConsoleCursorPosition(b, at(0, -1)) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!SetConsoleCursorPosition(NULL, at(0, 0)) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* cursor info */
+    CONSOLE_CURSOR_INFO ci = { 0 };
+    CHECK(GetConsoleCursorInfo(b, &ci) && ci.dwSize == 25 && ci.bVisible);
+    ci.dwSize = 50; ci.bVisible = FALSE;
+    CHECK(SetConsoleCursorInfo(b, &ci) && GetConsoleCursorInfo(b, &ci) && ci.dwSize == 50 && !ci.bVisible);
+    ci.dwSize = 0;
+    SetLastError(0);
+    CHECK(!SetConsoleCursorInfo(b, &ci) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ci.dwSize = 101;
+    SetLastError(0);
+    CHECK(!SetConsoleCursorInfo(b, &ci) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!GetConsoleCursorInfo(NULL, &ci) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* Fill: wraps over rows, stops at the end of the buffer */
+    CHECK(FillConsoleOutputCharacterW(b, L'#', W + 5, at(0, 10), &n) && n == (DWORD)W + 5 && cells_are(b, W - 1, 10, L"#") && cells_are(b, 0, 11, L"#####"));
+    CHECK(FillConsoleOutputCharacterA(b, '=', 10, at(W - 2, H - 1), &n) && n == 2 && cells_are(b, W - 2, H - 1, L"=="));
+    CHECK(FillConsoleOutputAttribute(b, 0x47, 3, at(0, 11), &n) && n == 3 && ReadConsoleOutputAttribute(b, &attr, 1, at(2, 11), &n) && attr == 0x47);
+    CHECK(FillConsoleOutputCharacterW(b, L'a', 0, at(0, 0), &n) && n == 0);
+    SetLastError(0);
+    CHECK(!FillConsoleOutputCharacterW(b, L'a', 1, at(0, 0), NULL) && GetLastError() == ERROR_INVALID_ACCESS);
+    n = 99; SetLastError(0);
+    CHECK(!FillConsoleOutputCharacterW(INVALID_HANDLE_VALUE, L'a', 1, at(0, 0), &n) && GetLastError() == ERROR_INVALID_HANDLE && n == 0);
+    /* WriteConsoleOutputCharacter / Attribute, ReadConsoleOutputCharacterA */
+    CHECK(WriteConsoleOutputCharacterW(b, L"hello", 5, at(5, 12), &n) && n == 5 && cells_are(b, 5, 12, L"hello"));
+    CHECK(WriteConsoleOutputCharacterA(b, "AB", 2, at(0, 12), &n) && n == 2 && cells_are(b, 0, 12, L"AB"));
+    WORD attrs[2] = { 0x12, 0x34 }, back[2] = { 0 };
+    CHECK(WriteConsoleOutputAttribute(b, attrs, 2, at(5, 12), &n) && n == 2 && ReadConsoleOutputAttribute(b, back, 2, at(5, 12), &n) && back[0] == 0x12 && back[1] == 0x34);
+    char ca[6] = { 0 };
+    CHECK(ReadConsoleOutputCharacterA(b, ca, 5, at(5, 12), &n) && n == 5 && !strcmp(ca, "hello"));
+    SetLastError(0);
+    CHECK(!WriteConsoleOutputCharacterW(b, L"x", 1, at(0, 0), NULL) && GetLastError() == ERROR_INVALID_ACCESS);
+    SetLastError(0);
+    CHECK(!ReadConsoleOutputAttribute((HANDLE)(ULONG_PTR)0xdead0, back, 1, at(0, 0), &n) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(WriteConsoleOutputCharacterW(b, L"x", 1, at(W, 0), &n) && n == 0);   /* outside: nothing written */
+
+    /* rectangles: WriteConsoleOutput / ReadConsoleOutput, clipped to the buffer */
+    CHAR_INFO rect[6], out[6];
+    for (int i = 0; i < 6; i++) { rect[i].Char.UnicodeChar = (WCHAR)('p' + i); rect[i].Attributes = (WORD)(0x10 + i); }
+    SMALL_RECT r = { 10, 14, 12, 15 };
+    CHECK(WriteConsoleOutputW(b, rect, at(3, 2), at(0, 0), &r) && r.Left == 10 && r.Right == 12 && r.Bottom == 15);
+    CHECK(cells_are(b, 10, 14, L"pqr") && cells_are(b, 10, 15, L"stu"));
+    memset(out, 0, sizeof out);
+    r.Left = 10; r.Top = 14; r.Right = 12; r.Bottom = 15;
+    CHECK(ReadConsoleOutputW(b, out, at(3, 2), at(0, 0), &r) && out[4].Char.UnicodeChar == 't' && out[4].Attributes == 0x14);
+    SMALL_RECT edge = { (short)(W - 2), 14, (short)(W + 2), 14 };
+    CHECK(WriteConsoleOutputW(b, rect, at(3, 2), at(0, 0), &edge) && edge.Right == W - 1 && cells_are(b, W - 2, 14, L"pq"));
+    SetLastError(0);
+    CHECK(!WriteConsoleOutputW(b, NULL, at(3, 2), at(0, 0), &r) && GetLastError() == ERROR_INVALID_ACCESS);
+    CHAR_INFO ra[1] = { { { 'Q' }, 7 } };
+    SMALL_RECT one = { 0, 13, 0, 13 };
+    CHECK(WriteConsoleOutputA(b, ra, at(1, 1), at(0, 0), &one) && cells_are(b, 0, 13, L"Q"));
+
+    /* ScrollConsoleScreenBuffer */
+    WriteConsoleOutputCharacterW(b, L"ABC", 3, at(0, 16), &n);
+    SMALL_RECT src = { 0, 16, 2, 16 };
+    CHAR_INFO fill; fill.Char.UnicodeChar = '.'; fill.Attributes = 7;
+    CHECK(ScrollConsoleScreenBufferW(b, &src, NULL, at(0, 17), &fill) && cells_are(b, 0, 17, L"ABC") && cells_are(b, 0, 16, L"..."));
+    SMALL_RECT clip = { 0, 16, (short)(W - 1), 16 };   /* the destination outside the clip: only the source is cleared */
+    WriteConsoleOutputCharacterW(b, L"DEF", 3, at(0, 16), &n);
+    fill.Char.UnicodeChar = '-';
+    CHECK(ScrollConsoleScreenBufferW(b, &src, &clip, at(0, 17), &fill) && cells_are(b, 0, 16, L"---") && cells_are(b, 0, 17, L"ABC"));
+    SetLastError(0);
+    CHECK(!ScrollConsoleScreenBufferW(b, &src, NULL, at(0, 17), NULL) && GetLastError() == ERROR_INVALID_ACCESS);
+    fill.Char.AsciiChar = '+';
+    CHECK(ScrollConsoleScreenBufferA(b, &src, NULL, at(5, 16), &fill) && cells_are(b, 0, 16, L"+++"));
+
+    /* sizes and the window */
+    CHECK(SetConsoleScreenBufferSize(b, at(W + 20, H + 5)) && GetConsoleScreenBufferInfo(b, &info) && info.dwSize.X == W + 20 && info.dwSize.Y == H + 5);
+    CHECK(cells_are(b, 0, 12, L"AB"));   /* the content stays */
+    SetLastError(0);
+    CHECK(!SetConsoleScreenBufferSize(b, at(10, 5)) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SMALL_RECT win = { 10, 5, (short)(W + 9), (short)(H + 4) };
+    CHECK(SetConsoleWindowInfo(b, TRUE, &win) && GetConsoleScreenBufferInfo(b, &info) && info.srWindow.Left == 10 && info.srWindow.Bottom == H + 4);
+    SMALL_RECT bad = { 0, 0, (short)(W + 40), 3 };
+    SetLastError(0);
+    CHECK(!SetConsoleWindowInfo(b, TRUE, &bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetLargestConsoleWindowSize(b).X > 0);
+    SetLastError(0);
+    CHECK(GetLargestConsoleWindowSize((HANDLE)(ULONG_PTR)0xdead0).X == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(SetConsoleActiveScreenBuffer(b));
+    SetLastError(0);
+    CHECK(!SetConsoleActiveScreenBuffer((HANDLE)(ULONG_PTR)0xdead0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(CloseHandle(b));
+
+    /* titles: the program's path, then what was set */
+    WCHAR t[MAX_PATH]; char ta[MAX_PATH];
+    CHECK(GetConsoleOriginalTitleW(t, MAX_PATH) && wcsstr(t, L"console.exe"));
+    CHECK(SetConsoleTitleW(L"Titania test") && GetConsoleTitleW(t, MAX_PATH) == 12 && !wcscmp(t, L"Titania test"));
+    CHECK(GetConsoleTitleA(ta, MAX_PATH) == 12 && !strcmp(ta, "Titania test") && GetConsoleTitleW(t, 5) == 4 && !wcscmp(t, L"Tita"));
+    CHECK(GetConsoleOriginalTitleA(ta, MAX_PATH) && strstr(ta, "console.exe"));
+    CHECK(SetConsoleTitleA("ansi title") && GetConsoleTitleW(t, MAX_PATH) == 10);
+    SetLastError(0);
+    CHECK(!SetConsoleTitleW(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(GetConsoleTitleW(t, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
 int main(int argc, char **argv)
 {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -33,6 +190,11 @@ int main(int argc, char **argv)
         CHECK(!WriteConsoleInputW(in, &k, 1, &n) && GetLastError() == ERROR_INVALID_HANDLE);
         SetLastError(0);
         CHECK(!FlushConsoleInputBuffer((HANDLE)(ULONG_PTR)0xdead0) && GetLastError() == ERROR_INVALID_HANDLE);
+        /* stdout is not a terminal: not a screen buffer */
+        CONSOLE_SCREEN_BUFFER_INFO si;
+        SetLastError(0);
+        CHECK(!GetConsoleScreenBufferInfo(out, &si) && GetLastError() == ERROR_INVALID_HANDLE);
+        test_screen_buffer();
         if (!fails) printf("CONSOLE OK\n");
         return fails;
     }
@@ -87,6 +249,20 @@ int main(int argc, char **argv)
     SetLastError(0);
     CHECK(!WriteConsoleInputW(in, NULL, 1, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
 
+    /* ---- the terminal's screen buffer: its size, the cursor following the text ---- */
+    CONSOLE_SCREEN_BUFFER_INFO si, si2;
+    CHECK(GetConsoleScreenBufferInfo(out, &si) && si.dwSize.X > 0 && si.dwSize.Y > 0);
+    CHECK(SetConsoleCursorPosition(out, at(0, si.dwSize.Y - 2)));
+    CHECK(WriteConsoleW(out, L"xy", 2, &n, NULL) && WriteFile(out, "z", 1, &n, NULL));
+    CHECK(GetConsoleScreenBufferInfo(out, &si2) && si2.dwCursorPosition.X == 3 && si2.dwCursorPosition.Y == si.dwSize.Y - 2);
+    CHECK(cells_are(out, 0, si.dwSize.Y - 2, L"xyz"));
+    CHECK(FillConsoleOutputCharacterW(out, L'-', 4, at(0, si.dwSize.Y - 1), &n) && n == 4 && cells_are(out, 0, si.dwSize.Y - 1, L"----"));
+    CHECK(SetConsoleTextAttribute(out, 0x0A) && SetConsoleTextAttribute(out, 0x07));
+    DWORD om = 0;
+    CHECK(GetConsoleMode(out, &om) && (om & ENABLE_PROCESSED_OUTPUT));
+    WriteConsoleW(out, L"\r\n", 2, &n, NULL);
+
+    test_screen_buffer();
     if (!fails) printf("CONSOLE OK\n");
     return fails;
 }

@@ -98,6 +98,11 @@ format, default extensions, buffer-size errors, the working directory), SHBrowse
 IFileOpenDialog/IFileSaveDialog (types, options, folders, names, labels, events with OnFileOk refusals,
 results), with real shell items and file system item ID lists (all were stubs or missing; comdlg32 did
 not exist).
+Console screen buffers: the Windows cell model of the terminal (size, the cursor the terminal reports,
+text written through WriteConsole/WriteFile followed with processed output and wrapping) drawn with
+escape sequences: Fill/Read/WriteConsoleOutput*, ScrollConsoleScreenBuffer, cursor position and info,
+text attributes, buffer and window sizes, ScreenBufferInfoEx, off-screen buffers on the alternate
+screen, titles (OSC 0). Before, only the size was reported and the rest was missing or ignored.
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -111,9 +116,8 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
    `NdrDllGetClassObject`, `CStdStubBuffer_*`, `IUnknown_*_Proxy`, `BSTR/VARIANT/HWND_User*`,
    `CoRegisterClassObject`, `CreateBindCtx`. Needed by MIDL-generated proxy DLLs (installers,
    launchers, out-of-process COM).
-3. **kernel32/kernelbase**: volume enumeration (`FindFirstVolumeW`, `GetVolumePathNamesForVolumeNameW`),
-   `VerFindFile*`, `EnumDynamicTimeZoneInformation`, `_lclose`/LZ*; console screen-buffer output
-   (`FillConsoleOutput*`, `ScrollConsoleScreenBuffer*`, `ReadConsoleOutput*`, pseudo consoles).
+3. **kernel32/kernelbase**: `VerFindFile*`, `EnumDynamicTimeZoneInformation`, `_lclose`/LZ*; pseudo
+   consoles (`CreatePseudoConsole`), console fonts.
 4. **setupapi beyond HID and displays**: audio endpoints (MMDevices as devnodes), installer functions
    (`SetupDiCallClassInstaller`, INF queues); `SetDisplayConfig`; the adapter's Video registry key
    contents (`HardwareInformation.*`).

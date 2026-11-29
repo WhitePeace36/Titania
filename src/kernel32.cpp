@@ -1203,7 +1203,8 @@ static WINAPI BOOL tt_SetConsoleCtrlHandler(void *h, BOOL add) { (void)h; (void)
  * CPython and .NET pick console or file I/O from GetConsoleMode/GetNumberOfConsoleInputEvents. */
 static int console_kind(HANDLE h);
 int tt_console_kind(HANDLE h) { return console_kind(h); }
-static int console_kind(HANDLE h)
+/* a terminal handle ('i'/'o') */
+int tt_console_tty_kind(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
@@ -1213,12 +1214,21 @@ static int console_kind(HANDLE h)
     int fl = fcntl(o->u.file.fd, F_GETFL);
     return (fl & O_ACCMODE) == O_RDONLY ? 'i' : 'o';
 }
+/* terminal handles and off-screen screen buffers (console_output.cpp) */
+static int console_kind(HANDLE h)
+{
+    extern int tt_console_buffer_kind(HANDLE h);
+    if (int k = tt_console_buffer_kind(h)) return k;
+    return tt_console_tty_kind(h);
+}
 static DWORD console_input_mode = 0x1F7, console_output_mode = 0x7;   /* defaults; output includes VIRTUAL_TERMINAL_PROCESSING */
 DWORD tt_console_input_mode(void) { return console_input_mode; }
 static WINAPI BOOL tt_GetConsoleMode(HANDLE h, DWORD *m)
 {
     int k = console_kind(h);
     if (!k || !m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    extern bool tt_console_buffer_mode(HANDLE h, DWORD *get, const DWORD *set);
+    if (k == 'o' && tt_console_buffer_mode(h, m, nullptr)) return TRUE;
     *m = k == 'i' ? console_input_mode : console_output_mode;
     return TRUE;
 }
@@ -1226,11 +1236,10 @@ static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
 {
     int k = console_kind(h);
     if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (k == 'i') console_input_mode = m; else console_output_mode = m;
+    extern bool tt_console_buffer_mode(HANDLE h, DWORD *get, const DWORD *set);
+    if (k == 'i') console_input_mode = m; else { console_output_mode = m; tt_console_buffer_mode(h, nullptr, &m); }
     return TRUE;
 }
-static WINAPI BOOL tt_SetConsoleTitleW(LPCWSTR t) { (void)t; return TRUE; }
-static WINAPI BOOL tt_SetConsoleTitleA(LPCSTR t) { (void)t; return TRUE; }
 static WINAPI HWND tt_GetConsoleWindow(void) { return NULL; }
 static WINAPI BOOL tt_AllocConsole(void) { return TRUE; }
 static WINAPI BOOL tt_FreeConsole(void) { return TRUE; }
@@ -1240,22 +1249,6 @@ static WINAPI BOOL tt_GetConsoleSelectionInfo(void *info)
 {
     if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memset(info, 0, 16);                  /* dwFlags = CONSOLE_NO_SELECTION, anchor and rectangle 0 */
-    return TRUE;
-}
-static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a) { (void)a; if (console_kind(h) != 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
-/* CONSOLE_SCREEN_BUFFER_INFO with the terminal's real size */
-static WINAPI BOOL tt_GetConsoleScreenBufferInfo(HANDLE h, void *i)
-{
-    if (console_kind(h) != 'o' || !i) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    struct winsize ws = {}; tt::Ref o = tt::handle(h == (HANDLE)(LONG_PTR)-11 ? tt_std_handle(1) : h == (HANDLE)(LONG_PTR)-12 ? tt_std_handle(2) : h, TT_OBJ_FILE);
-    WORD cols = 80, rows = 25;
-    if (o && !ioctl(o->u.file.fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) { cols = ws.ws_col; rows = ws.ws_row; }
-    WORD *w = (WORD *)i;
-    memset(i, 0, 22);
-    w[0] = cols; w[1] = rows;             /* dwSize */
-    w[4] = 0x07;                          /* wAttributes: light grey on black */
-    w[7] = (WORD)(cols - 1); w[8] = (WORD)(rows - 1);   /* srWindow right/bottom */
-    w[9] = cols; w[10] = rows;            /* dwMaximumWindowSize */
     return TRUE;
 }
 
@@ -1399,9 +1392,9 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(lstrlenA), TT_X(lstrlenW), TT_X(lstrcpyA), TT_X(lstrcpyW), TT_X(lstrcpynA), TT_X(lstrcpynW), TT_X(lstrcatA), TT_X(lstrcatW),
     TT_X(lstrcmpA), TT_X(lstrcmpiA), TT_X(lstrcmpW), TT_X(lstrcmpiW),
     TT_X(OutputDebugStringA), TT_X(OutputDebugStringW), TT_X(IsDebuggerPresent), TT_X(CheckRemoteDebuggerPresent), TT_X(DebugBreak),
-    TT_X(SetConsoleCtrlHandler), TT_X(GetConsoleMode), TT_X(SetConsoleMode), TT_X(SetConsoleTitleW), TT_X(SetConsoleTitleA),
+    TT_X(SetConsoleCtrlHandler), TT_X(GetConsoleMode), TT_X(SetConsoleMode),
     TT_X(GetConsoleWindow), TT_X(AllocConsole), TT_X(FreeConsole), TT_X(AttachConsole),
-    TT_X(SetConsoleTextAttribute), TT_X(GetConsoleScreenBufferInfo), TT_X(GetConsoleSelectionInfo),
+    TT_X(GetConsoleSelectionInfo),
     TT_X(FormatMessageA), TT_X(FormatMessageW),
     TT_X(EncodePointer), TT_X(DecodePointer), TT_X(EncodeSystemPointer), TT_X(DecodeSystemPointer), TT_X(RtlEncodePointer), TT_X(RtlDecodePointer),
     TT_X(RtlCaptureStackBackTrace), TT_X(RtlZeroMemory), TT_X(RtlFillMemory), TT_X(RtlMoveMemory), TT_X(RtlCopyMemory), TT_X(RtlCompareMemory),

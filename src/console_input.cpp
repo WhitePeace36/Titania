@@ -107,6 +107,10 @@ int parse_escape(const std::string &s, size_t i)
     }
     return (int)(j - i + 1);                                              /* unknown sequence: consumed, no key */
 }
+}   /* namespace */
+/* console_output.cpp: terminal bytes read while asking for the cursor position belong to the input */
+void tt_console_input_unread(const char *bytes, size_t n) { std::lock_guard<std::mutex> l(qlock); pending.append(bytes, n); }
+namespace {
 /* turn the pending bytes into key records; a lone ESC is a key only once nothing follows it */
 void parse_pending(bool flush_escape)
 {
