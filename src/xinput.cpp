@@ -206,9 +206,10 @@ void commit(Pad &p)
 
 /* ------------------------------------------------------------------ rumble */
 
-void rumble(Pad &p)
+void rumble(Pad &p, bool xinput = true)
 {
-    WORD strong = xi.enabled ? p.vib.wLeftMotorSpeed : 0, weak = xi.enabled ? p.vib.wRightMotorSpeed : 0;
+    bool on = xi.enabled || !xinput;   /* XInputEnable(FALSE) only silences XInput's own requests */
+    WORD strong = on ? p.vib.wLeftMotorSpeed : 0, weak = on ? p.vib.wRightMotorSpeed : 0;
     if (p.synthetic) {
         if (p.fflog) { fprintf(p.fflog, "rumble %u %u\n", strong, weak); fflush(p.fflog); }
         return;
@@ -341,6 +342,7 @@ void open_device(const std::string &path)
     p->id = ++xi.next_id;
     commit(*p);
     xi.pads.push_back(p);
+    notify(*p, TT_JOY_ADDED, 0, 0);
     pthread_mutex_unlock(&xi.lock);
     tt_log("xinput: %s \"%s\" (%04x:%04x%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product, p->ff ? ", rumble" : "", p->slot);
 }
@@ -700,6 +702,58 @@ int tt_joy_ff_set(uint32_t id, int code, int value)
     }
     pthread_mutex_unlock(&xi.lock);
     return r;
+}
+
+bool tt_joy_is_gamepad(const tt_joy_info *j)
+{
+    return tt_joy_bit(j->keys, BTN_SOUTH) && j->abs[ABS_X].present && j->abs[ABS_Y].present;
+}
+bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    if (p) {
+        out->buttons = p->cur.wButtons; out->lt = p->cur.bLeftTrigger; out->rt = p->cur.bRightTrigger;
+        out->lx = p->cur.sThumbLX; out->ly = p->cur.sThumbLY; out->rx = p->cur.sThumbRX; out->ry = p->cur.sThumbRY;
+        out->guide = p->guide; out->packet = p->packet;
+    }
+    pthread_mutex_unlock(&xi.lock);
+    return p != nullptr;
+}
+int tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    if (p) { p->vib.wLeftMotorSpeed = strong; p->vib.wRightMotorSpeed = weak; rumble(*p, false); }
+    pthread_mutex_unlock(&xi.lock);
+    return p ? 0 : -ENODEV;
+}
+void tt_joy_layout_of(const tt_joy_info *j, tt_joy_layout *l)
+{
+    static const int axes[] = { ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_THROTTLE, ABS_RUDDER, ABS_WHEEL, ABS_GAS, ABS_BRAKE };
+    memset(l, 0, sizeof *l);
+    for (int a : axes) if (j->abs[a].present && l->naxes < 16) l->axes[l->naxes++] = a;
+    for (int h = 0; h < 4; h++) if (j->abs[ABS_HAT0X + 2 * h].present || j->abs[ABS_HAT0Y + 2 * h].present) l->hats[l->nhats++] = h;
+    bool dpad = tt_joy_bit(j->keys, BTN_DPAD_UP) && tt_joy_bit(j->keys, BTN_DPAD_DOWN);
+    if (dpad && !j->abs[ABS_HAT0X].present && l->nhats < 4) { l->dpad_hat = true; l->hats[l->nhats++] = -1; }
+    auto add = [&](int k) { if (tt_joy_bit(j->keys, k) && l->nbuttons < 128) l->buttons[l->nbuttons++] = k; };
+    for (int k = BTN_JOYSTICK; k < BTN_DIGI; k++) add(k);
+    for (int k = BTN_MISC; k < BTN_MOUSE; k++) add(k);
+    for (int k = BTN_TRIGGER_HAPPY; k < KEY_CNT; k++) add(k);
+    if (!l->dpad_hat) for (int k = BTN_DPAD_UP; k <= BTN_DPAD_RIGHT; k++) add(k);
+}
+void tt_joy_hat_state(const tt_joy_layout *l, int hat, const int *abs, const uint8_t *keys, int *x, int *y)
+{
+    *x = *y = 0;
+    if (hat < 0 || hat >= l->nhats) return;
+    int h = l->hats[hat];
+    if (h < 0) {   /* the d-pad's buttons */
+        *x = tt_joy_bit(keys, BTN_DPAD_LEFT) ? -1 : tt_joy_bit(keys, BTN_DPAD_RIGHT) ? 1 : 0;
+        *y = tt_joy_bit(keys, BTN_DPAD_UP) ? -1 : tt_joy_bit(keys, BTN_DPAD_DOWN) ? 1 : 0;
+        return;
+    }
+    int vx = abs[ABS_HAT0X + 2 * h], vy = abs[ABS_HAT0Y + 2 * h];
+    *x = vx < 0 ? -1 : vx > 0; *y = vy < 0 ? -1 : vy > 0;
 }
 
 TT_EXPORTS("xinput", xinput,

@@ -11,14 +11,6 @@
 
 static constexpr HRESULT E_NOTIMPL_ = (HRESULT)0x80004001;
 
-/* combase / WinRT: no Windows Runtime classes (RoGetActivationFactory(HSTRING, riid, out)) */
-static WINAPI HRESULT tt_RoGetActivationFactory(void *cls, const GUID *iid, void **out)
-{
-    (void)cls; (void)iid;
-    if (out) *out = NULL;
-    return (HRESULT)0x80040154;                      /* REGDB_E_CLASSNOTREG, as for an unknown class */
-}
-static WINAPI BOOL tt_RoOriginateLanguageException(HRESULT hr, void *msg, void *err) { (void)hr; (void)msg; (void)err; return FALSE; }
 /* shell32 */
 static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, void **out)
 {
@@ -38,7 +30,6 @@ static WINAPI HRESULT tt_DCompositionCreateDevice(void *dxgi_device, const GUID 
 
 TT_EXPORTS("dcomp", hresult_dcomp, TT_X(DCompositionCreateDevice), { "DCompositionCreateDevice2", (void *)tt_DCompositionCreateDevice },
     { "DCompositionCreateDevice3", (void *)tt_DCompositionCreateDevice })
-TT_EXPORTS("kernel32", hresult_winrt, TT_X(RoGetActivationFactory), TT_X(RoOriginateLanguageException))
 TT_EXPORTS("shell32", hresult_shell32, TT_X(SHGetPropertyStoreForWindow),
     TT_X(SetCurrentProcessExplicitAppUserModelID))
 /* structured storage (compound files) is not implemented */

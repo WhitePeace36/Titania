@@ -636,9 +636,6 @@ static WINAPI DWORD tt_winmm_timeGetTime(void)   /* as kernel32's timeGetTime */
     return (DWORD)(ms_monotonic_100ns() / 10000);
 }
 static WINAPI UINT tt_midiOutGetNumDevs(void) { return 0; }
-static WINAPI UINT tt_joyGetNumDevs(void) { return 0; }
-static WINAPI UINT tt_joyGetPosEx(UINT i, void *p) { (void)i; (void)p; return 167; /* JOYERR_UNPLUGGED */ }
-static WINAPI UINT tt_joyGetDevCapsW(UINT_PTR i, void *c, UINT n) { (void)i; (void)c; (void)n; return 167; }
 static WINAPI UINT tt_timeSetEvent(UINT d, UINT r, void *cb, DWORD_PTR u, UINT f) { (void)d; (void)r; (void)cb; (void)u; (void)f; TT_FIXME("timeSetEvent\n"); return 1; }
 static WINAPI UINT tt_timeKillEvent(UINT id) { (void)id; return 0; }
 
@@ -682,7 +679,7 @@ static WINAPI BOOL tt_ImmIsIME(HANDLE l) { (void)l; return FALSE; }
 
 TT_EXPORTS("winmm", winmm,
     TT_X(timeBeginPeriod), TT_X(timeEndPeriod), TT_X(timeGetDevCaps), { "timeGetTime", (void *)tt_winmm_timeGetTime },
-    TT_X(midiOutGetNumDevs), TT_X(joyGetNumDevs), TT_X(joyGetPosEx), TT_X(joyGetDevCapsW), TT_X(timeSetEvent), TT_X(timeKillEvent))
+    TT_X(midiOutGetNumDevs), TT_X(timeSetEvent), TT_X(timeKillEvent))
 TT_EXPORTS("dwmapi", dwmapi,
     TT_X(DwmIsCompositionEnabled), TT_X(DwmFlush), TT_X(DwmGetWindowAttribute), TT_X(DwmSetWindowAttribute), TT_X(DwmExtendFrameIntoClientArea),
     TT_X(DwmEnableMMCSS), TT_X(DwmGetCompositionTimingInfo), TT_X(DwmGetColorizationColor), TT_X(DwmEnableBlurBehindWindow))

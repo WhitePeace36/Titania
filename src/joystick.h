@@ -28,7 +28,9 @@ bool tt_joy_info_of(uint32_t id, tt_joy_info *out);
 /* current raw values: abs[ABS_CNT] and key bits; false once the device is gone */
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys);
 
-/* type EV_KEY / EV_ABS / EV_SYN (SYN_REPORT), or -1 when the device disconnects */
+/* type EV_KEY / EV_ABS / EV_SYN (SYN_REPORT), TT_JOY_ADDED when a device connects (after the listener
+ * registered), or -1 when the device disconnects */
+#define TT_JOY_ADDED 0x100
 typedef void (*tt_joy_listener)(void *ctx, uint32_t id, int type, int code, int value);
 void tt_joy_listen(tt_joy_listener fn, void *ctx);
 /* the HID device path Windows would show for a controller ("\\?\hid#vid_..&pid_..[&ig_0N]#...#{hid class}") */
@@ -40,3 +42,20 @@ int tt_joy_ff_upload(uint32_t id, struct ff_effect *e);
 int tt_joy_ff_play(uint32_t id, int effect, int count);
 int tt_joy_ff_erase(uint32_t id, int effect);
 int tt_joy_ff_set(uint32_t id, int code, int value);
+
+/* gamepads (BTN_SOUTH plus sticks): the XInput mapping of the current state (buttons in XINPUT_GAMEPAD
+ * bits, triggers 0..255, sticks -32768..32767 with up positive); false if the device is gone */
+struct tt_joy_pad { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; bool guide; uint32_t packet; };
+bool tt_joy_is_gamepad(const tt_joy_info *j);
+bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out);
+/* the rumble motors (0..65535, low-frequency strong and high-frequency weak), independent of
+ * XInputEnable; 0 or -ENODEV */
+int tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak);
+
+/* the Windows (HID) numbering of a device's controls, as DirectInput and winmm present them: axes X,
+ * Y, Z, Rx, Ry, Rz, then sliders; hats as POVs (a d-pad made of buttons as one more); buttons from
+ * the joystick/gamepad range, then misc and trigger-happy buttons (BTN_DPAD_* when they are no hat) */
+struct tt_joy_layout { int axes[16]; int naxes; int hats[4]; int nhats; bool dpad_hat; int buttons[128]; int nbuttons; };
+void tt_joy_layout_of(const tt_joy_info *j, tt_joy_layout *l);
+/* a hat (index into l->hats, or the d-pad hat) from the current state: x, y in -1..1 */
+void tt_joy_hat_state(const tt_joy_layout *l, int hat, const int *abs, const uint8_t *keys, int *x, int *y);

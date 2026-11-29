@@ -521,7 +521,7 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
 - Not yet: ducking, spatial audio (`ISpatialAudioClient`), PipeWire device Routes (hardware sinks get
   their node volume).
 
-## 13. Gamepads (`src/xinput.cpp`)
+## 13. Gamepads (`src/xinput.cpp`, `src/wgi.cpp`, `src/winmm_joy.cpp`)
 
 XInput reads evdev nodes directly. logind's `uaccess` rules give the seat user access to
 joystick devices, so this needs no root and no compositor support. Steam Input's virtual
@@ -545,8 +545,20 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   (#108, vendor/product ids). Builtin modules resolve ordinal imports through `"#N"`
   export names.
 - Nodes are never grabbed, so Steam and the desktop keep working.
-- **Roadmap:** Windows.Gaming.Input, `winmm` joystick APIs, and battery levels from
-  `/sys/class/power_supply`.
+- **Windows.Gaming.Input** (`src/wgi.cpp`, activated through `RoGetActivationFactory` from
+  `src/winrt.cpp`'s runtime class registry): `Gamepad` (the devices XInput maps; readings in WGI
+  units, `Vibration` on the rumble motors, vendor button labels), `RawGameController` (every
+  controller, numbered like DirectInput: axes 0..1, buttons, hats as eight-way switches, hardware ids),
+  `RacingWheel` (`ABS_WHEEL`, gear buttons or "wheel" in the name) and `FlightStick` (a trigger button
+  and X/Y); `ArcadeStick` lists nothing. Added/Removed events run on a dispatcher thread that the
+  input thread's listener only signals. Lists are snapshots; a controller's objects stay the same
+  while it is connected. Evdev has no trigger rumble motors (their values are kept, nothing moves),
+  and WGI's `ForceFeedbackMotor` objects are not provided (DirectInput has the effects).
+- **winmm joysticks** (`src/winmm_joy.cpp`): 16 ids, a controller keeps the lowest free one while
+  connected; `joyGetPosEx` with every flag (raw data, dead zone, four-way and continuous POV),
+  `joyGetDevCaps` A/W, thresholds, and `joySetCapture` posting `MM_JOY1/2*` messages from a window timer.
+- **Roadmap:** battery levels from `/sys/class/power_supply` (XInput and WGI report none), DirectInput
+  custom forces (`FF_CUSTOM`) and action mapping.
 
 **Raw HID** (`src/hid.cpp`, `src/devenum.cpp`): hidapi (SDL's HIDAPI drivers, launchers, controller
 tools) talks to `/dev/hidraw*`.

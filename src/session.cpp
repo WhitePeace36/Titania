@@ -286,12 +286,6 @@ static WINAPI HRESULT tt_WindowsConcatString(hstr *a, hstr *b, hstr **out)
     if (lb) memcpy(t.data() + la, b->buf, lb * 2);
     return make_hstring(t.data(), la + lb, out);
 }
-static WINAPI HRESULT tt_RoActivateInstance(hstr *cls, void **out)
-{
-    if (out) *out = nullptr;
-    if (cls) { tt::U8 n(cls->buf); TT_TRACE("RoActivateInstance(%s): no WinRT classes\n", n.c_str()); }
-    return (HRESULT)0x80040154;   /* REGDB_E_CLASSNOTREG, like RoGetActivationFactory */
-}
 
 /* Windows Error Reporting restart/recovery: there is no WER to restart anything; accept and forget */
 static WINAPI HRESULT tt_RegisterApplicationRestart(const WCHAR *cmd, DWORD flags) { (void)cmd; (void)flags; return 0; }
@@ -315,4 +309,4 @@ TT_EXPORTS("kernel32", session,
     TT_X(CompareObjectHandles), TT_X(QueryInterruptTimePrecise), TT_X(QueryUnbiasedInterruptTimePrecise),
     TT_X(WindowsCreateString), TT_X(WindowsCreateStringReference), TT_X(WindowsDeleteString), TT_X(WindowsDuplicateString),
     TT_X(WindowsGetStringRawBuffer), TT_X(WindowsGetStringLen), TT_X(WindowsIsStringEmpty), TT_X(WindowsCompareStringOrdinal),
-    TT_X(WindowsConcatString), TT_X(RoActivateInstance))
+    TT_X(WindowsConcatString))   /* RoActivateInstance: src/winrt.cpp */
