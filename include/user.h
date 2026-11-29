@@ -48,6 +48,7 @@ typedef struct tt_window {
     int64_t zorder;            /* sibling order, smaller = higher (GetWindow, tab order); see user32.cpp */
     bool message_only;         /* created with HWND_MESSAGE: hidden from EnumWindows, FindWindow and hit-testing */
     bool needs_ncpaint;        /* the non-client area needs WM_NCPAINT (sent by BeginPaint) */
+    bool overlay;              /* a popup drawn into its owner's surface (menus): no Wayland surface of its own */
 } tt_window;
 
 /* monitors as seen by the application (after mode emulation / DPI policy) */

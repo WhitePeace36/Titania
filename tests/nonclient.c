@@ -35,15 +35,50 @@ static const char *scroll_codes(HWND h, UINT m)
     return s;
 }
 
+static HWND top;
 static int nccalc_inset;   /* NcCustom: WM_NCCALCSIZE takes this much on every side */
+static LRESULT menuchar_result;                       /* what WM_MENUCHAR answers */
+static RECT sel_rect; static COLORREF sel_pixel;      /* at the last WM_MENUSELECT: the item's screen rectangle and its colour */
+static int end_on_select, nested_result = -1, nested_error;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_VSCROLL: case WM_HSCROLL: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_NCLBUTTONDOWN: case WM_SIZE: case WM_MOUSEMOVE: case WM_NCMOUSEMOVE:
-    case WM_SYSCOMMAND: case WM_COMMAND: case WM_INITMENU: case WM_INITMENUPOPUP: case WM_MENUSELECT: case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
-    case WM_UNINITMENUPOPUP: case WM_MENUCHAR: case WM_CONTEXTMENU: case WM_MENUCOMMAND:
+    case WM_SYSCOMMAND: case WM_COMMAND: case WM_INITMENU: case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
+    case WM_UNINITMENUPOPUP: case WM_CONTEXTMENU: case WM_MENUCOMMAND:
         log_add(h, m, w, l);
         break;
+    case WM_INITMENUPOPUP:
+        log_add(h, m, w, l);
+        if (nested_result == -2) { SetLastError(0xdeadbeef); nested_result = TrackPopupMenu((HMENU)w, 0, 0, 0, 0, h, NULL); nested_error = GetLastError(); }
+        break;
+    case WM_MENUSELECT:
+        log_add(h, m, w, l);
+        if (l && !(HIWORD(w) & MF_POPUP)) {
+            int idx = -1;   /* the selected item, found by its id */
+            for (int k = 0; k < GetMenuItemCount((HMENU)l); k++) if (GetMenuItemID((HMENU)l, k) == LOWORD(w)) idx = k;
+            if (idx >= 0 && GetMenuItemRect(NULL, (HMENU)l, idx, &sel_rect)) {
+                POINT p = { sel_rect.left + 2, sel_rect.top + 2 }; ScreenToClient(top, &p);
+                HDC dc = GetDC(top); sel_pixel = GetPixel(dc, p.x, p.y); ReleaseDC(top, dc);
+            }
+        }
+        if (end_on_select) EndMenu();
+        break;
+    case WM_MENUCHAR:
+        log_add(h, m, w, l);
+        return menuchar_result;
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT *mi = (MEASUREITEMSTRUCT *)l;
+        log_add(h, m, mi->itemID, (LPARAM)mi->itemData);
+        if (mi->CtlType == ODT_MENU) { mi->itemWidth = 60; mi->itemHeight = 25; return TRUE; }
+        break;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT *)l;
+        log_add(h, m, di->itemID, (LPARAM)di->hwndItem);
+        if (di->CtlType == ODT_MENU) return TRUE;
+        break;
+    }
     case WM_NCCALCSIZE:
         if (GetPropW(h, L"custom")) { RECT *r = (RECT *)l; InflateRect(r, -nccalc_inset, -nccalc_inset); return 0; }
         break;
@@ -54,7 +89,6 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 static void pump(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } }
-static HWND top;
 static HWND child(DWORD style, DWORD ex, int x, int y, int cx, int cy, HWND parent)
 {
     return CreateWindowExW(ex, L"NcTest", L"child", WS_CHILD | WS_VISIBLE | style, x, y, cx, cy, parent ? parent : top, NULL, NULL, NULL);
@@ -477,6 +511,309 @@ static void test_frame_control(void)
     DeleteDC(dc); DeleteObject(bmp);
 }
 
+/* ------------------------------------------------------------------ menus */
+
+static HMENU file_menu, edit_menu, more_menu, bar_menu;
+static void build_bar(void)
+{
+    file_menu = CreatePopupMenu();
+    AppendMenuW(file_menu, MF_STRING, 101, L"&Open\tCtrl+O");
+    AppendMenuW(file_menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(file_menu, MF_STRING, 102, L"E&xit");
+    more_menu = CreatePopupMenu();
+    AppendMenuW(more_menu, MF_STRING, 301, L"&Deep");
+    edit_menu = CreatePopupMenu();
+    AppendMenuW(edit_menu, MF_STRING | MF_GRAYED, 201, L"&Copy");
+    AppendMenuW(edit_menu, MF_STRING, 202, L"&Paste");
+    AppendMenuW(edit_menu, MF_POPUP, (UINT_PTR)more_menu, L"&More");
+    bar_menu = CreateMenu();
+    AppendMenuW(bar_menu, MF_POPUP, (UINT_PTR)file_menu, L"&File");
+    AppendMenuW(bar_menu, MF_POPUP, (UINT_PTR)edit_menu, L"&Edit");
+    AppendMenuW(bar_menu, MF_STRING | MF_RIGHTJUSTIFY, 401, L"&Help");
+}
+static int command_id(void) { int i = log_find(top, WM_COMMAND, 0); return i < 0 ? -1 : (int)LOWORD(logv[i].wp); }
+static int count_msg(HWND h, UINT m, WPARAM wp) { int n = 0; for (int i = 0; i < nlog; i++) if (logv[i].msg == m && logv[i].hwnd == h && logv[i].wp == wp) n++; return n; }
+static void post_key(UINT msg, WPARAM vk, LPARAM lp) { PostMessageW(top, msg, vk, lp); }
+static COLORREF top_pixel_at(int sx, int sy) { RECT wr; GetWindowRect(top, &wr); return window_pixel(top, sx - wr.left, sy - wr.top); }
+
+static void test_menu_bar(void)
+{
+    build_bar();
+    SIZE before = client_size(top);
+    log_clear();
+    CHECK(SetMenu(top, bar_menu));
+    SIZE after = client_size(top);
+    CHECK(after.cx == before.cx && after.cy == before.cy - GetSystemMetrics(SM_CYMENU));
+    CHECK(log_find(top, WM_SIZE, 0) >= 0);
+    UpdateWindow(top);
+    /* geometry: the bar sits right above the client area, the right-justified item at its end */
+    POINT co = { 0, 0 }; ClientToScreen(top, &co);
+    RECT r0, r1, r2, rx;
+    CHECK(GetMenuItemRect(top, bar_menu, 0, &r0) && r0.bottom == co.y && r0.top == co.y - 20 && r0.left == co.x);
+    CHECK(GetMenuItemRect(top, bar_menu, 1, &r1) && r1.left == r0.right);
+    CHECK(GetMenuItemRect(top, bar_menu, 2, &r2) && r2.right == co.x + after.cx);
+    CHECK(!GetMenuItemRect(top, bar_menu, 3, &rx));
+    SetLastError(0xdeadbeef);
+    CHECK(!GetMenuItemRect(top, (HMENU)0x7654, 0, &rx) && GetLastError() == ERROR_INVALID_MENU_HANDLE);
+    POINT p = { (r1.left + r1.right) / 2, (r1.top + r1.bottom) / 2 };
+    CHECK(MenuItemFromPoint(top, bar_menu, p) == 1);
+    p.y = co.y + 30;
+    CHECK(MenuItemFromPoint(top, bar_menu, p) == -1);
+    MENUBARINFO mbi = { sizeof mbi };
+    CHECK(GetMenuBarInfo(top, OBJID_MENU, 0, &mbi) && mbi.hMenu == bar_menu && mbi.rcBar.top == r0.top && mbi.rcBar.bottom == r0.bottom && !mbi.fBarFocused);
+    CHECK(GetMenuBarInfo(top, OBJID_MENU, 2, &mbi) && EqualRect(&mbi.rcBar, &r1));
+    SetLastError(0xdeadbeef);
+    CHECK(!GetMenuBarInfo(top, OBJID_MENU, 9, &mbi) && GetLastError() == ERROR_INVALID_PARAMETER);
+    MENUBARINFO small = { 8 };
+    SetLastError(0xdeadbeef);
+    CHECK(!GetMenuBarInfo(top, OBJID_MENU, 0, &small) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* drawing: the bar's colour, a highlighted item */
+    CHECK(top_pixel_at(r2.left - 5, r0.top + 2) == GetSysColor(COLOR_MENU));
+    CHECK(HiliteMenuItem(top, bar_menu, 0, MF_BYPOSITION | MF_HILITE));
+    CHECK(GetMenuState(bar_menu, 0, MF_BYPOSITION) & MF_HILITE);
+    UpdateWindow(top);
+    CHECK(top_pixel_at(r0.left + 1, r0.top + 1) == GetSysColor(COLOR_HIGHLIGHT));
+    CHECK(HiliteMenuItem(top, bar_menu, 0, MF_BYPOSITION | MF_UNHILITE) && !(GetMenuState(bar_menu, 0, MF_BYPOSITION) & MF_HILITE));
+    SetLastError(0xdeadbeef);
+    CHECK(!HiliteMenuItem(top, (HMENU)0x7654, 0, MF_BYPOSITION) && GetLastError() == ERROR_INVALID_MENU_HANDLE);
+    CHECK(!HiliteMenuItem(top, bar_menu, 7, MF_BYPOSITION));
+    UpdateWindow(top);
+
+    /* the mouse: a click on File opens it, a click on Open chooses it */
+    pump(); log_clear();
+    click_at((r0.left + r0.right) / 2, (r0.top + r0.bottom) / 2);
+    click_at(r0.left + 10, r0.bottom + 3 + 6);   /* the popup opens below the item: its first item */
+    pump();
+    int i = log_find(top, WM_NCLBUTTONDOWN, 0);
+    CHECK(i >= 0 && logv[i].wp == HTMENU);
+    i = log_find(top, WM_ENTERMENULOOP, 0); CHECK(i >= 0 && logv[i].wp == FALSE);
+    i = log_find(top, WM_INITMENU, 0); CHECK(i >= 0 && logv[i].wp == (WPARAM)bar_menu);
+    i = log_find(top, WM_INITMENUPOPUP, 0); CHECK(i >= 0 && logv[i].wp == (WPARAM)file_menu && logv[i].lp == MAKELPARAM(0, FALSE));
+    i = log_find(top, WM_MENUSELECT, 0); CHECK(i >= 0 && logv[i].lp == (LPARAM)bar_menu && LOWORD(logv[i].wp) == 0 && (HIWORD(logv[i].wp) & MF_POPUP));
+    i = log_find(top, WM_UNINITMENUPOPUP, 0); CHECK(i >= 0 && logv[i].wp == (WPARAM)file_menu);
+    CHECK(log_find(top, WM_EXITMENULOOP, 0) >= 0);
+    CHECK(command_id() == 101);
+    CHECK(log_find(top, WM_COMMAND, 0) > log_find(top, WM_EXITMENULOOP, 0));   /* posted: it comes after the menu closed */
+    CHECK(GetCapture() == NULL && FindWindowW(L"#32768", NULL) == NULL);
+
+    /* the keyboard: Alt alone selects the bar, Right moves to Edit, Down opens it, Down, Enter */
+    log_clear();
+    post_key(WM_SYSKEYDOWN, VK_MENU, 1 << 29);
+    post_key(WM_SYSKEYUP, VK_MENU, (1 << 29) | (1u << 30) | (1u << 31));
+    post_key(WM_KEYDOWN, VK_RIGHT, 0);
+    post_key(WM_KEYDOWN, VK_DOWN, 0);   /* opens Edit, its first item (Copy, greyed) selected */
+    post_key(WM_KEYDOWN, VK_RETURN, 0); /* a greyed item does nothing */
+    post_key(WM_KEYDOWN, VK_DOWN, 0);
+    post_key(WM_KEYDOWN, VK_RETURN, 0);
+    pump();
+    i = log_find(top, WM_SYSCOMMAND, 0); CHECK(i >= 0 && logv[i].wp == SC_KEYMENU && logv[i].lp == 0);
+    CHECK(command_id() == 202);
+    i = log_find(top, WM_INITMENUPOPUP, 0); CHECK(i >= 0 && logv[i].wp == (WPARAM)edit_menu && LOWORD(logv[i].lp) == 1);
+    /* Alt+letter opens that menu; a letter in it opens a submenu (selecting its first item), Enter chooses */
+    log_clear();
+    post_key(WM_SYSCHAR, 'e', 1 << 29);
+    post_key(WM_CHAR, 'm', 0);
+    post_key(WM_KEYDOWN, VK_RETURN, 0);
+    pump();
+    CHECK(command_id() == 301);
+    i = log_find(top, WM_INITMENUPOPUP, 0); i = log_find(top, WM_INITMENUPOPUP, i + 1);
+    CHECK(i >= 0 && logv[i].wp == (WPARAM)more_menu && LOWORD(logv[i].lp) == 2);
+    CHECK(count_msg(top, WM_UNINITMENUPOPUP, (WPARAM)more_menu) == 1);
+    /* F10, Down opens File, Escape closes the popup, Escape the bar */
+    log_clear();
+    post_key(WM_SYSKEYDOWN, VK_F10, 0);
+    post_key(WM_SYSKEYUP, VK_F10, 0);
+    post_key(WM_KEYDOWN, VK_DOWN, 0);
+    post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    pump();
+    CHECK(command_id() == -1 && log_find(top, WM_INITMENUPOPUP, 0) >= 0 && log_find(top, WM_EXITMENULOOP, 0) >= 0);
+    /* a letter no item has: WM_MENUCHAR decides (here: execute item 1 of the popup) */
+    log_clear();
+    menuchar_result = MAKELRESULT(1, MNC_EXECUTE);
+    post_key(WM_SYSCHAR, 'e', 1 << 29);
+    post_key(WM_CHAR, 'z', 0);
+    pump();
+    i = log_find(top, WM_MENUCHAR, 0);
+    CHECK(i >= 0 && LOWORD(logv[i].wp) == 'z' && HIWORD(logv[i].wp) == MF_POPUP && logv[i].lp == (LPARAM)edit_menu);
+    CHECK(command_id() == 202);
+    menuchar_result = 0;
+    /* a press outside the menus closes them without a command */
+    log_clear();
+    post_key(WM_SYSCHAR, 'f', 1 << 29);
+    SetCursorPos(co.x + after.cx - 5, co.y + after.cy - 5);
+    PostMessageW(top, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+    pump();
+    CHECK(log_find(top, WM_INITMENUPOPUP, 0) >= 0 && command_id() == -1 && FindWindowW(L"#32768", NULL) == NULL);
+    /* Alt+letter without a match does nothing */
+    log_clear();
+    post_key(WM_SYSCHAR, 'q', 1 << 29);
+    pump();
+    CHECK(log_find(top, WM_ENTERMENULOOP, 0) < 0);
+    /* a window without a menu bar ignores the menu keys */
+    SetMenu(top, NULL);
+    CHECK(client_size(top).cy == before.cy);
+    HWND plain = child(0, 0, 0, 0, 20, 20, NULL);
+    log_clear();
+    PostMessageW(plain, WM_SYSKEYDOWN, VK_MENU, 1 << 29);
+    PostMessageW(plain, WM_SYSKEYUP, VK_MENU, (1 << 29) | (1u << 30) | (1u << 31));
+    pump();
+    CHECK(log_find(NULL, WM_ENTERMENULOOP, 0) < 0);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetMenuBarInfo(top, OBJID_MENU, 0, &mbi) && GetLastError() == ERROR_INVALID_MENU_HANDLE);   /* no menu now */
+    DestroyWindow(plain);
+}
+
+static void test_popup(void)
+{
+    HMENU pm = CreatePopupMenu();
+    AppendMenuW(pm, MF_STRING, 11, L"&First");
+    AppendMenuW(pm, MF_STRING | MF_CHECKED, 12, L"&Second");
+    AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(pm, MF_POPUP, (UINT_PTR)more_menu, L"S&ub");
+    AppendMenuW(pm, MF_OWNERDRAW, 14, (LPCWSTR)0x5150);
+    POINT co = { 0, 0 }; ClientToScreen(top, &co);
+    /* failures */
+    SetLastError(0xdeadbeef);
+    CHECK(!TrackPopupMenu((HMENU)0x7654, 0, co.x, co.y, 0, top, NULL) && GetLastError() == ERROR_INVALID_MENU_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!TrackPopupMenu(pm, 0, co.x, co.y, 0, (HWND)0x7654, NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    TPMPARAMS tp = { 4 };
+    SetLastError(0xdeadbeef);
+    CHECK(!TrackPopupMenuEx(pm, 0, co.x, co.y, top, &tp) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* TPM_RETURNCMD: Down, Down, Enter chooses the second item; nothing is posted */
+    pump(); log_clear();
+    post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 12);
+    CHECK(GetUpdateRect(top, NULL, FALSE));   /* the window under the popup repaints */
+    pump();
+    CHECK(command_id() == -1);
+    int i = log_find(top, WM_ENTERMENULOOP, 0); CHECK(i >= 0 && logv[i].wp == TRUE);
+    i = log_find(top, WM_INITMENU, 0); CHECK(i >= 0 && logv[i].wp == (WPARAM)pm);
+    i = log_find(top, WM_INITMENUPOPUP, 0); CHECK(i >= 0 && logv[i].wp == (WPARAM)pm);
+    i = log_find(top, WM_MEASUREITEM, 0); CHECK(i >= 0 && logv[i].wp == 14 && logv[i].lp == 0x5150);   /* the owner-drawn item */
+    i = log_find(top, WM_DRAWITEM, 0); CHECK(i >= 0 && logv[i].wp == 14 && logv[i].lp == (LPARAM)pm);
+    i = log_find(top, WM_MENUSELECT, 0); CHECK(i >= 0 && LOWORD(logv[i].wp) == 11 && (HIWORD(logv[i].wp) & MF_HILITE) && logv[i].lp == (LPARAM)pm);
+    /* where it was: the point is its top-left corner, the selected item is drawn highlighted
+     * (the popup is drawn into the owner's surface) */
+    CHECK(sel_rect.left == co.x + 20 + 3 && sel_rect.top > co.y + 10 + 3);   /* the second item */
+    CHECK(sel_pixel == GetSysColor(COLOR_HIGHLIGHT));
+    CHECK(FindWindowW(L"#32768", NULL) == NULL);   /* gone afterwards */
+    pump();
+    /* without TPM_RETURNCMD the command is posted */
+    log_clear();
+    post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(TrackPopupMenu(pm, 0, co.x + 20, co.y + 10, 0, top, NULL) == TRUE);
+    pump();
+    CHECK(command_id() == 11);
+    /* Escape cancels */
+    post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 0);
+    /* TPM_NONOTIFY: no notifications */
+    log_clear();
+    post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    TrackPopupMenu(pm, TPM_RETURNCMD | TPM_NONOTIFY, co.x + 20, co.y + 10, 0, top, NULL);
+    CHECK(log_find(top, WM_INITMENUPOPUP, 0) < 0 && log_find(top, WM_ENTERMENULOOP, 0) < 0 && log_find(top, WM_MENUSELECT, 0) < 0);
+    /* a submenu: Right opens it with its first item, Left closes it, Enter chooses in it */
+    log_clear();
+    post_key(WM_KEYDOWN, VK_UP, 0);     /* from nothing: the last item... */
+    post_key(WM_KEYDOWN, VK_UP, 0);     /* ...then Sub (the separator is skipped later) */
+    post_key(WM_KEYDOWN, VK_RIGHT, 0);
+    post_key(WM_KEYDOWN, VK_LEFT, 0);
+    post_key(WM_KEYDOWN, VK_RIGHT, 0);
+    post_key(WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 301);
+    CHECK(count_msg(top, WM_UNINITMENUPOPUP, (WPARAM)more_menu) == 2);
+    /* the mouse: hovering selects (MF_MOUSESELECT) */
+    log_clear();
+    SetCursorPos(co.x + 30, co.y + 13 + 6); PostMessageW(top, WM_MOUSEMOVE, 0, 0);   /* over First */
+    post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 0);
+    i = log_find(top, WM_MENUSELECT, 0); CHECK(i >= 0 && LOWORD(logv[i].wp) == 11 && (HIWORD(logv[i].wp) & MF_MOUSESELECT));
+    /* a press and release on an item chooses it */
+    SetCursorPos(co.x + 30, co.y + 13 + 6);
+    PostMessageW(top, WM_LBUTTONDOWN, MK_LBUTTON, 0); PostMessageW(top, WM_LBUTTONUP, 0, 0);
+    CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 11);
+    /* a press outside the menu closes it */
+    SetCursorPos(co.x + 380, co.y + 200); PostMessageW(top, WM_LBUTTONDOWN, MK_LBUTTON, 0);
+    CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 0);
+    /* near the window's right and bottom edges the menu opens to the left of and above the point */
+    SIZE cs = client_size(top);
+    post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    TrackPopupMenu(pm, TPM_RETURNCMD, co.x + cs.cx - 5, co.y + cs.cy - 5, 0, top, NULL);
+    CHECK(sel_rect.right <= co.x + cs.cx - 5 && sel_rect.bottom < co.y + cs.cy - 5);
+    /* TPM_RIGHTALIGN | TPM_BOTTOMALIGN put the point at the bottom-right corner */
+    post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    TrackPopupMenu(pm, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_BOTTOMALIGN, co.x + 300, co.y + 200, 0, top, NULL);
+    CHECK(sel_rect.right + 3 == co.x + 300 && sel_rect.bottom < co.y + 200);
+    /* EndMenu from inside the loop */
+    log_clear();
+    end_on_select = 1;
+    post_key(WM_KEYDOWN, VK_DOWN, 0);
+    CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 0);
+    end_on_select = 0;
+    CHECK(log_find(top, WM_EXITMENULOOP, 0) >= 0);
+    CHECK(EndMenu());   /* no menu: nothing to do */
+    /* one menu at a time per thread */
+    nested_result = -2;
+    post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL);
+    CHECK(nested_result == FALSE && nested_error == ERROR_POPUP_ALREADY_ACTIVE);
+    nested_result = -1;
+    /* MNS_NOTIFYBYPOS: WM_MENUCOMMAND with the position and the menu */
+    MENUINFO mi = { sizeof mi, MIM_STYLE, MNS_NOTIFYBYPOS };
+    CHECK(SetMenuInfo(pm, &mi));
+    log_clear();
+    post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(TrackPopupMenu(pm, 0, co.x + 20, co.y + 10, 0, top, NULL));
+    pump();
+    i = log_find(top, WM_MENUCOMMAND, 0);
+    CHECK(i >= 0 && logv[i].wp == 1 && logv[i].lp == (LPARAM)pm && command_id() == -1);
+    RemoveMenu(pm, 3, MF_BYPOSITION);   /* the submenu belongs to the edit menu */
+    DestroyMenu(pm);
+}
+
+/* the smaller menu functions */
+static void test_menu_api(void)
+{
+    CHECK(GetMenuCheckMarkDimensions() == MAKELONG(GetSystemMetrics(SM_CXMENUCHECK), GetSystemMetrics(SM_CYMENUCHECK)));
+    HMENU m = CreatePopupMenu();
+    AppendMenuA(m, MF_STRING, 5, "&Alpha");
+    CHECK(SetMenuContextHelpId(m, 77) && GetMenuContextHelpId(m) == 77);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetMenuContextHelpId((HMENU)0x7654, 1) && GetLastError() == ERROR_INVALID_MENU_HANDLE);
+    CHECK(GetMenuContextHelpId((HMENU)0x7654) == 0);
+    char buf[16];
+    CHECK(GetMenuStringA(m, 5, buf, sizeof buf, MF_BYCOMMAND) == 6 && !strcmp(buf, "&Alpha"));
+    CHECK(GetMenuStringA(m, 0, buf, 4, MF_BYPOSITION) == 3 && !strcmp(buf, "&Al"));
+    CHECK(GetMenuStringA(m, 0, NULL, 0, MF_BYPOSITION) == 6);
+    CHECK(GetMenuStringA(m, 9, buf, sizeof buf, MF_BYCOMMAND) == 0);
+    CHECK(ModifyMenuA(m, 5, MF_BYCOMMAND | MF_STRING, 6, "Beta"));
+    CHECK(GetMenuItemID(m, 0) == 6 && GetMenuStringA(m, 6, buf, sizeof buf, MF_BYCOMMAND) == 4 && !strcmp(buf, "Beta"));
+    SetLastError(0xdeadbeef);
+    CHECK(!ModifyMenuA(m, 99, MF_BYCOMMAND, 1, "x") && GetLastError() == ERROR_MENU_ITEM_NOT_FOUND);
+    HBITMAP a = CreateBitmap(8, 8, 1, 32, NULL), b = CreateBitmap(8, 8, 1, 32, NULL);
+    CHECK(SetMenuItemBitmaps(m, 0, MF_BYPOSITION, a, b));
+    MENUITEMINFOW ii = { sizeof ii, MIIM_CHECKMARKS };
+    CHECK(GetMenuItemInfoW(m, 0, TRUE, &ii) && ii.hbmpUnchecked == a && ii.hbmpChecked == b);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetMenuItemBitmaps(m, 3, MF_BYPOSITION, a, b) && GetLastError() == ERROR_MENU_ITEM_NOT_FOUND);
+    /* LoadMenuIndirectA takes the same (Unicode) template */
+    static const WORD tpl[] = { 0, 0, MF_END, 9, 'Z', 0 };
+    HMENU t = LoadMenuIndirectA(tpl);
+    CHECK(t && GetMenuItemCount(t) == 1 && GetMenuItemID(t, 0) == 9);
+    DestroyMenu(t); DestroyMenu(m); DeleteObject(a); DeleteObject(b);
+    /* Bug: ShowWindow(SW_SHOWNA) and SW_SHOWNOACTIVATE activated (and focused) the window */
+    HWND act = GetActiveWindow(), foc = GetFocus();
+    HWND pop = CreateWindowExW(0, L"NcTest", L"popup", WS_POPUP, 0, 0, 30, 30, top, NULL, NULL, NULL);
+    ShowWindow(pop, SW_SHOWNA);
+    CHECK(GetActiveWindow() == act && GetFocus() == foc && IsWindowVisible(pop));
+    ShowWindow(pop, SW_HIDE);
+    ShowWindow(pop, SW_SHOWNOACTIVATE);
+    CHECK(GetActiveWindow() == act && GetFocus() == foc);
+    DestroyWindow(pop);
+}
+
 /* the metrics the frame is built from */
 static void test_metrics(void)
 {
@@ -505,6 +842,9 @@ int main(void)
     test_scrollwindow();
     test_frame_control();
     test_metrics();
+    test_menu_bar();
+    test_popup();
+    test_menu_api();
     DestroyWindow(top);
     if (!fails) printf("NONCLIENT OK\n");
     return fails;

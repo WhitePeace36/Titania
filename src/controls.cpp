@@ -569,6 +569,8 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     extern WNDPROC tt_dialog_class_proc(const WCHAR *, int *, UINT *);    /* dialog.cpp */
     extern WNDPROC tt_combobox_class_proc(const WCHAR *, int *, UINT *);  /* combobox.cpp */
     extern WNDPROC tt_scrollbar_class_proc(const WCHAR *, int *, UINT *); /* scrollbar.cpp */
+    extern WNDPROC tt_menu_class_proc(const WCHAR *, int *, UINT *);      /* menu.cpp: #32768 */
+    if (WNDPROC p = tt_menu_class_proc(name, wnd_extra, style)) return p;
     if (WNDPROC p = tt_scrollbar_class_proc(name, wnd_extra, style)) return p;
     if (WNDPROC p = tt_stdctrl_class_proc(name, wnd_extra, style)) return p;
     if (WNDPROC p = tt_combobox_class_proc(name, wnd_extra, style)) return p;

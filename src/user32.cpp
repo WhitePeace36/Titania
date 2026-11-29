@@ -618,6 +618,7 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int c, WPARAM w, LPARAM l)
     pthread_mutex_unlock(&hook_lock);
     return n ? n->fn(c, w, l) : 0;
 }
+static WINAPI HWND tt_GetAncestor(HWND h, UINT f);
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode)
 {
@@ -675,7 +676,11 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     update_client(w, true);
     if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) { w->destroyed = true; return NULL; }
     w->in_create = false;
-    if (!(style & WS_CHILD)) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
+    if (!(style & WS_CHILD) && w->owner && !wcscmp_ci(cls->name, (const WCHAR *)u"#32768")) {   /* a menu: drawn into its owner's surface when that is shown */
+        tt_window *o = tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */));
+        w->overlay = o && o->visible;
+    }
+    if (!(style & WS_CHILD) && !w->overlay) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
     send_size_move(w);
     TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, tt_w2u(cls->name, -1), style, cx, cy);
     if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
@@ -738,7 +743,8 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         tt_wl_show(w->wl, show);
     }
     if (show && !was) { w->needs_ncpaint = true; mark_needs_paint(w); }
-    if (show && !was && !(w->style & WS_CHILD)) {
+    bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ && !w->overlay;
+    if (show && !was && !(w->style & WS_CHILD) && activate) {
         HWND prev = active_hwnd;
         active_hwnd = h; focus_hwnd = h;
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
@@ -1065,7 +1071,7 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
     update_client(w, true);
     bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || (flags & SWP_FRAMECHANGED);
     bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
-    if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, SW_SHOWNORMAL);
+    if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL);
     else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
     if (changed) { if (w->visible) sync_backend(w); send_size_move(w); }
     if (resized || (flags & SWP_FRAMECHANGED) || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */

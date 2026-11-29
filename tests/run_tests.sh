@@ -163,7 +163,7 @@ if [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults)" "SEH 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe
-run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
+run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
 
 have_dll() {  # is $1 in one of the colon-separated TITANIA_DLL_PATH directories?
     ( IFS=:; for d in $TITANIA_DLL_PATH; do [ -f "$d/$1" ] && exit 0; done; exit 1 )
@@ -184,6 +184,7 @@ wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
+    run "nonclient on Wayland (frames, scroll bars, menus drawn into the surface)" "NONCLIENT OK" env TITANIA_STRICT=1 ../titania nonclient.exe
     # the pixels themselves: a compositor screenshot (Weston started with --debug) while it runs
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
         sd=$(mktemp -d)

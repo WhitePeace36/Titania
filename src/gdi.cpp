@@ -1635,6 +1635,7 @@ std::vector<std::pair<HWND, HDC>> own_dcs;   /* CS_OWNDC / CS_CLASSDC windows ke
 static tt_window *toplevel_of(tt_window *w)
 {
     for (int i = 0; w && i < 64; i++) {
+        if (w->overlay && !(w->style & 0x40000000)) { tt_window *o = tt_window_get(w->owner); if (!o) return w; w = o; continue; }   /* menus draw into their owner's surface */
         if (!(w->style & 0x40000000 /* WS_CHILD */) || !w->parent) return w;
         tt_window *p = tt_window_get(w->parent);
         if (!p) return w;
