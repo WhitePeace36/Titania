@@ -28,7 +28,8 @@
  * per-application volume on the desktop stays independent. IAudioEndpointVolume is the device's
  * real volume on the server (what Plasma/pavucontrol show), with change notifications both ways.
  * Notifications run on one notification thread, never on the caller's or the server's thread,
- * like on Windows.
+ * like on Windows. IAudioMeterInformation (endpoint and session meters) reports the peaks of the
+ * last period of this process's streams.
  *
  * Without a reachable sound server (or TITANIA_AUDIO=null) a null render endpoint consumes audio
  * at real time, so games that require an audio device still run; there are no capture endpoints.
@@ -96,6 +97,7 @@ TT_GUID(IID_IAudioSessionManager2, 0x77AA99A0, 0x1BD6, 0x484F, 0x8B, 0xC7, 0x2C,
 TT_GUID(IID_IAudioSessionEnumerator, 0xE2F5BB11, 0x0570, 0x40CA, 0xAC, 0xDD, 0x3A, 0xA0, 0x12, 0x77, 0xDE, 0xE8);
 TT_GUID(IID_IAudioEndpointVolume, 0x5CDF2C82, 0x841E, 0x4546, 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A);
 TT_GUID(IID_IAudioEndpointVolumeEx, 0x66E11784, 0xF695, 0x4F28, 0xA5, 0x05, 0xA7, 0x08, 0x00, 0x81, 0xA7, 0x8F);
+TT_GUID(IID_IAudioMeterInformation, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64);
 TT_GUID(KSDATAFORMAT_SUBTYPE_PCM, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 TT_GUID(FMTID_Device, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
@@ -624,6 +626,13 @@ struct IAudioEndpointVolumeEx : tt::IUnknown {
     virtual HRESULT WINAPI GetVolumeRangeChannel(UINT ch, float *min, float *max, float *inc) = 0;
 };
 
+struct IAudioMeterInformation : tt::IUnknown {
+    virtual HRESULT WINAPI GetPeakValue(float *peak) = 0;
+    virtual HRESULT WINAPI GetMeteringChannelCount(UINT *n) = 0;
+    virtual HRESULT WINAPI GetChannelsPeakValues(UINT32 n, float *peaks) = 0;
+    virtual HRESULT WINAPI QueryHardwareSupport(DWORD *mask) = 0;
+};
+
 const WCHAR empty_w[] = { 0 };
 bool vol_ok(float v) { return v >= 0.0f && v <= 1.0f; }
 
@@ -1085,14 +1094,17 @@ private:
                  * buffer; the rest waits in the server stream, which drops data if the reader stalls */
                 UINT32 budget = bufsize_ - held_;
                 staging2_.resize((size_t)period_frames_ * fmt_.block);
+                float pk[32] = {};
+                bool any = false;
                 while (budget) {
                     UINT32 want = budget < period_frames_ ? budget : period_frames_;
                     UINT32 got = stream_->read(staging2_.data(), want);
-                    if (got) put_frames(staging2_.data(), got);
+                    if (got) { put_frames(staging2_.data(), got); measure_peaks(staging2_.data(), got, pk); any = true; }
                     budget -= got;
                     if (got < want) break;
                 }
-            } else put_frames(nullptr, period_frames_);   /* the null endpoint records silence in real time */
+                if (any) store_peaks(pk);   /* servers deliver in quanta larger than the period: keep the last ones until they expire */
+            } else { put_frames(nullptr, period_frames_); float pk[32] = {}; store_peaks(pk); }   /* the null endpoint records silence in real time */
             if (event_mode_ && event_ && held_ >= period_frames_) signal_event();
             return;
         }
@@ -1111,13 +1123,66 @@ private:
                 stream_->write(dst, n);
                 written_ += n;
             }
+            if (n) { float pk[32] = {}; measure_peaks(staging2_.data(), n, pk); store_peaks(pk); }   /* the server takes quanta, not every period */
             if (tt_debug > 2) tt_log("audio tick n=%u held=%u written=%llu played=%llu latency=%llu\n", n, held_, (unsigned long long)written_,
                                      (unsigned long long)played_frames(), (unsigned long long)device_latency_frames());
-        } else if (n > held_) n = held_;
+        } else {
+            if (n > held_) n = held_;
+            /* the null endpoint: what would have gone out, for the meters */
+            float pk[32] = {};
+            if (n) {
+                staging2_.resize((size_t)n * fmt_.block);
+                UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_, first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
+                memcpy(staging2_.data(), ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
+                memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
+                apply_volume(staging2_.data(), n);
+                measure_peaks(staging2_.data(), n, pk);
+            }
+            store_peaks(pk);
+        }
         held_ -= n;
         consumed_ += n;
         if (event_mode_ && event_) signal_event();
     }
+    /* per-channel peaks of frames that went to (or came from) the device: IAudioMeterInformation */
+    void measure_peaks(const BYTE *p, UINT32 frames, float *pk)
+    {
+        unsigned ch = fmt_.channels < 32 ? fmt_.channels : 32;
+        size_t n = (size_t)frames * fmt_.channels;
+        for (size_t i = 0; i < n; i++) {
+            unsigned c = (unsigned)(i % fmt_.channels);
+            if (c >= ch) continue;
+            float v;
+            switch (fmt_.fmt) {
+            case tt_audio_be::FMT_F32: v = ((const float *)p)[i]; break;
+            case tt_audio_be::FMT_S16: v = ((const int16_t *)p)[i] / 32768.0f; break;
+            case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: v = (float)((const int32_t *)p)[i] / 2147483648.0f; break;
+            case tt_audio_be::FMT_U8: v = (p[i] - 128) / 128.0f; break;
+            default: { const BYTE *b = p + i * 3; v = (float)(int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) / 2147483648.0f; break; }
+            }
+            v = fabsf(v);
+            if (v > pk[c]) pk[c] = v;
+        }
+    }
+    void store_peaks(const float *pk)
+    {
+        for (unsigned c = 0; c < 32; c++) { uint32_t b; memcpy(&b, &pk[c], 4); __atomic_store_n(&peak_bits_[c], b, __ATOMIC_RELAXED); }
+        __atomic_store_n(&peak_at_, now_100ns(), __ATOMIC_RELEASE);
+    }
+public:
+    /* the latest period's peaks, while the stream runs (any thread, no lock: the meters read under sess_lock) */
+    bool peaks(float *out, unsigned n, UINT64 now)
+    {
+        UINT64 at = __atomic_load_n(&peak_at_, __ATOMIC_ACQUIRE);
+        UINT64 window = (UINT64)period_ * 3 > 1000000 ? (UINT64)period_ * 3 : 1000000;   /* 3 periods, at least 100 ms */
+        if (!at || now - at > window) return false;
+        for (unsigned c = 0; c < n && c < 32; c++) { uint32_t b = __atomic_load_n(&peak_bits_[c], __ATOMIC_RELAXED); memcpy(&out[c], &b, 4); }
+        return true;
+    }
+    bool loopback() const { return loopback_; }
+private:
+    uint32_t peak_bits_[32] = {};
+    UINT64 peak_at_ = 0;
     void signal_event()
     {
         pthread_mutex_lock(&tt_sync_lock);
@@ -1326,11 +1391,77 @@ public:
 
 WCHAR *co_u16dup(const std::u16string &s) { return tt_co_wcsdup(s.empty() ? empty_w : (const WCHAR *)s.c_str()); }
 
+/* IAudioMeterInformation: the peak sample values of the most recent period of this process's streams on
+ * the endpoint (render: after session and stream volume, as they go out; capture: as recorded), for
+ * the whole endpoint or one session. Like on Windows a meter reads 0 while no stream runs; other
+ * processes' streams are not seen (the server mixes them). */
+class Meter final : public tt::Com<Meter, IAudioMeterInformation> {
+    Device *d_;
+    Session *s_;   /* nullptr: every session on the endpoint */
+public:
+    Meter(Device *d, Session *s) : d_(d), s_(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioMeterInformation }); }
+    unsigned channels() const { return d_->channels; }
+    HRESULT collect(float *pk, unsigned n)
+    {
+        for (unsigned c = 0; c < n; c++) pk[c] = 0.0f;
+        if (d_->state != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
+        UINT64 now = now_100ns();
+        tt::ScopedLock l(sess_lock);
+        for (Session *s : sessions) {
+            if (s_ ? s != s_ : s->dev != d_) continue;
+            for (AudioClient *c : s->clients) {
+                if (c->loopback()) continue;   /* loopback reads the endpoint's output, it adds nothing to it */
+                float cp[32];
+                unsigned cch = c->channels();
+                if (!cch || !c->peaks(cp, cch, now)) continue;
+                for (unsigned k = 0; k < n; k++) {   /* mono streams play on every channel */
+                    float v = cch == 1 ? cp[0] : k < cch ? cp[k] : 0.0f;
+                    if (v > pk[k]) pk[k] = v;
+                }
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetPeakValue(float *peak) override
+    {
+        if (!peak) return E_POINTER;
+        float pk[32];
+        unsigned n = channels();
+        HRESULT hr = collect(pk, n);
+        *peak = 0.0f;
+        for (unsigned c = 0; c < n; c++) if (pk[c] > *peak) *peak = pk[c];
+        return hr;
+    }
+    HRESULT WINAPI GetMeteringChannelCount(UINT *n) override
+    {
+        if (!n) return E_POINTER;
+        *n = channels();
+        return d_->state == DEVICE_STATE_ACTIVE ? S_OK : AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+    HRESULT WINAPI GetChannelsPeakValues(UINT32 n, float *peaks) override
+    {
+        if (!peaks) return E_POINTER;
+        if (n != channels()) return E_INVALIDARG;
+        return collect(peaks, n);
+    }
+    HRESULT WINAPI QueryHardwareSupport(DWORD *mask) override
+    {
+        if (!mask) return E_POINTER;
+        *mask = 0;   /* metered in software */
+        return S_OK;
+    }
+};
+
 class SessionControl final : public tt::Com<SessionControl, IAudioSessionControl2> {
     Session *s_;
 public:
     explicit SessionControl(Session *s) : s_(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_IAudioMeterInformation) { *out = static_cast<IAudioMeterInformation *>(new Meter(s_->dev, s_)); return S_OK; }
+        return qi(iid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
+    }
     HRESULT WINAPI GetState(int *st) override { if (!st) return E_POINTER; tt::ScopedLock l(sess_lock); *st = s_->state; return S_OK; }
     HRESULT WINAPI GetDisplayName(LPWSTR *n) override { if (!n) return E_POINTER; tt::ScopedLock l(sess_lock); *n = co_u16dup(s_->display); return S_OK; }
     HRESULT WINAPI SetDisplayName(LPCWSTR n, const GUID *ctx) override
@@ -1796,6 +1927,7 @@ public:
         if (iid == IID_IAudioClient || iid == IID_IAudioClient2 || iid == IID_IAudioClient3) o = new AudioClient(d_, follow_default_);
         else if (iid == IID_IAudioEndpointVolume || iid == IID_IAudioEndpointVolumeEx) o = new EndpointVolume(d_);
         else if (iid == IID_IAudioSessionManager || iid == IID_IAudioSessionManager2) o = new SessionManager(d_);
+        else if (iid == IID_IAudioMeterInformation) o = new Meter(d_, nullptr);
         else {
             TT_TRACE("audio: IMMDevice::Activate({%08x-%04x-...}) not supported\n", iid.d1, iid.d2);
             return E_NOINTERFACE;

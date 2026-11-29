@@ -1,7 +1,7 @@
 /* WASAPI: enumerate endpoints, read properties, play a 440 Hz tone event-driven and timer-driven,
  * check clock and padding behaviour and the main error codes; capture (a test source fed with a
  * 1 kHz tone) and loopback capture; endpoint volume on the server with change notifications;
- * sessions (shared session volume, session events); device hotplug notifications.
+ * sessions (shared session volume, session events); endpoint and session meters; device hotplug notifications.
  * With TITANIA_TEST_DEVICES=1 the runner provides "TitaniaTestSink", "TitaniaTestMic" and a hotplug
  * sink (tests/audio_devices.sh); otherwise those parts run on whatever endpoints exist. */
 #define COBJMACROS
@@ -387,6 +387,138 @@ static int read_packets(IAudioCaptureClient *cc, float *out, int max_frames, int
 }
 
 /* a 1 kHz tone from the runner's test source, event-driven, in the mix format */
+/* IAudioMeterInformation: only forward-declared in mingw-w64's endpointvolume.h (SDK vtable order) */
+DEFINE_GUID(IID_IAudioMeterInformation, 0xc02216f6, 0x8c67, 0x4b5b, 0x9d, 0x00, 0xd0, 0x08, 0xe7, 0x3e, 0x00, 0x64);
+typedef struct IAudioMeterInformationVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IAudioMeterInformation *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IAudioMeterInformation *);
+    ULONG (STDMETHODCALLTYPE *Release)(IAudioMeterInformation *);
+    HRESULT (STDMETHODCALLTYPE *GetPeakValue)(IAudioMeterInformation *, float *);
+    HRESULT (STDMETHODCALLTYPE *GetMeteringChannelCount)(IAudioMeterInformation *, UINT *);
+    HRESULT (STDMETHODCALLTYPE *GetChannelsPeakValues)(IAudioMeterInformation *, UINT32, float *);
+    HRESULT (STDMETHODCALLTYPE *QueryHardwareSupport)(IAudioMeterInformation *, DWORD *);
+} IAudioMeterInformationVtbl;
+interface IAudioMeterInformation { const IAudioMeterInformationVtbl *lpVtbl; };
+#define IAudioMeterInformation_Release(p) (p)->lpVtbl->Release(p)
+#define IAudioMeterInformation_GetPeakValue(p, a) (p)->lpVtbl->GetPeakValue(p, a)
+#define IAudioMeterInformation_GetMeteringChannelCount(p, a) (p)->lpVtbl->GetMeteringChannelCount(p, a)
+#define IAudioMeterInformation_GetChannelsPeakValues(p, a, b) (p)->lpVtbl->GetChannelsPeakValues(p, a, b)
+#define IAudioMeterInformation_QueryHardwareSupport(p, a) (p)->lpVtbl->QueryHardwareSupport(p, a)
+
+/* ---- IAudioMeterInformation: the endpoint's and a session's peaks of this process's streams */
+static const GUID meter_session = { 0x5ee7e7e7, 0x1234, 0x4321, { 9, 8, 7, 6, 5, 4, 3, 2 } };
+static void meter_fill(IAudioClient *ac, IAudioRenderClient *rc, double *ph)
+{
+    UINT32 size = 0, pad = 0;
+    BYTE *p;
+    IAudioClient_GetBufferSize(ac, &size);
+    IAudioClient_GetCurrentPadding(ac, &pad);
+    if (size - pad && IAudioRenderClient_GetBuffer(rc, size - pad, &p) == S_OK) {
+        float *f = (float *)p;
+        for (UINT32 i = 0; i < size - pad; i++, *ph += 2 * M_PI * 440 / 48000) { f[2 * i] = (float)(0.5 * sin(*ph)); f[2 * i + 1] = (float)(0.25 * sin(*ph)); }
+        IAudioRenderClient_ReleaseBuffer(rc, size - pad, 0);
+    }
+}
+static void meter_run(IAudioClient *ac, IAudioRenderClient *rc, double *ph, DWORD ms)
+{
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < ms) { meter_fill(ac, rc, ph); Sleep(10); }
+}
+static void test_meter(IMMDevice *dev, IMMDevice *mic)
+{
+    IAudioMeterInformation *m = NULL, *sm = NULL;
+    CHECK(IMMDevice_Activate(dev, &IID_IAudioMeterInformation, CLSCTX_ALL, NULL, (void **)&m) == S_OK && m, "Activate(IAudioMeterInformation)");
+    if (!m) return;
+    UINT n = 0;
+    float pk = -1, pks[8] = { -1, -1 };
+    DWORD hw = 7;
+    CHECK(IAudioMeterInformation_GetMeteringChannelCount(m, NULL) == E_POINTER, "GetMeteringChannelCount(NULL)");
+    CHECK(IAudioMeterInformation_GetMeteringChannelCount(m, &n) == S_OK && n >= 1 && n <= 8, "GetMeteringChannelCount %u", n);
+    CHECK(IAudioMeterInformation_GetPeakValue(m, NULL) == E_POINTER, "GetPeakValue(NULL)");
+    CHECK(IAudioMeterInformation_QueryHardwareSupport(m, NULL) == E_POINTER, "meter QueryHardwareSupport(NULL)");
+    CHECK(IAudioMeterInformation_QueryHardwareSupport(m, &hw) == S_OK && hw == 0, "meter QueryHardwareSupport: software (%lu)", hw);
+    CHECK(IAudioMeterInformation_GetChannelsPeakValues(m, n, NULL) == E_POINTER, "GetChannelsPeakValues(NULL)");
+    CHECK(IAudioMeterInformation_GetChannelsPeakValues(m, n + 1, pks) == E_INVALIDARG, "GetChannelsPeakValues(wrong count)");
+    Sleep(100);
+    CHECK(IAudioMeterInformation_GetPeakValue(m, &pk) == S_OK && pk == 0.0f, "the meter reads 0 while nothing plays (%f)", pk);
+    /* a stream in its own session: left 0.5, right 0.25 */
+    IAudioClient *ac = NULL;
+    IAudioRenderClient *rc = NULL;
+    WAVEFORMATEX f = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0 };
+    double ph = 0;
+    IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+    CHECK(ac && IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, &f, &meter_session) == S_OK, "meter stream Initialize");
+    if (!ac || IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc) != S_OK) { if (ac) IAudioClient_Release(ac); IAudioMeterInformation_Release(m); return; }
+    meter_fill(ac, rc, &ph);
+    IAudioClient_Start(ac);
+    meter_run(ac, rc, &ph, 200);
+    CHECK(IAudioMeterInformation_GetPeakValue(m, &pk) == S_OK && fabsf(pk - 0.5f) < 0.02f, "the meter has the stream's peak (%f)", pk);
+    CHECK(IAudioMeterInformation_GetChannelsPeakValues(m, n, pks) == S_OK, "GetChannelsPeakValues");
+    if (n >= 2) CHECK(fabsf(pks[0] - 0.5f) < 0.02f && fabsf(pks[1] - 0.25f) < 0.02f, "per-channel peaks %f %f", pks[0], pks[1]);
+    /* the session's meter, through its IAudioSessionControl; another session's stays silent */
+    IAudioSessionManager2 *mgr = NULL;
+    IAudioSessionControl *ctl = NULL, *other = NULL;
+    IMMDevice_Activate(dev, &IID_IAudioSessionManager2, CLSCTX_ALL, NULL, (void **)&mgr);
+    if (mgr) {
+        IAudioSessionManager2_GetAudioSessionControl(mgr, &meter_session, 0, &ctl);
+        IAudioSessionManager2_GetAudioSessionControl(mgr, &test_ctx, 0, &other);
+    }
+    CHECK(ctl && IAudioSessionControl_QueryInterface(ctl, &IID_IAudioMeterInformation, (void **)&sm) == S_OK && sm, "session meter");
+    if (sm) {
+        CHECK(IAudioMeterInformation_GetPeakValue(sm, &pk) == S_OK && fabsf(pk - 0.5f) < 0.02f, "the session meter has the peak (%f)", pk);
+        IAudioMeterInformation *om = NULL;
+        if (other && IAudioSessionControl_QueryInterface(other, &IID_IAudioMeterInformation, (void **)&om) == S_OK) {
+            CHECK(IAudioMeterInformation_GetPeakValue(om, &pk) == S_OK && pk == 0.0f, "another session's meter is silent (%f)", pk);
+            IAudioMeterInformation_Release(om);
+        }
+    }
+    /* meters follow the volume: half the session volume, half the peak */
+    ISimpleAudioVolume *sv = NULL;
+    IAudioClient_GetService(ac, &IID_ISimpleAudioVolume, (void **)&sv);
+    if (sv) {
+        ISimpleAudioVolume_SetMasterVolume(sv, 0.5f, NULL);
+        meter_run(ac, rc, &ph, 150);
+        CHECK(IAudioMeterInformation_GetPeakValue(m, &pk) == S_OK && fabsf(pk - 0.25f) < 0.02f, "the meter is after the session volume (%f)", pk);
+        ISimpleAudioVolume_SetMasterVolume(sv, 1.0f, NULL);
+        ISimpleAudioVolume_Release(sv);
+    }
+    /* stopped: back to 0 */
+    IAudioClient_Stop(ac);
+    Sleep(150);
+    CHECK(IAudioMeterInformation_GetPeakValue(m, &pk) == S_OK && pk == 0.0f, "the meter falls to 0 when the stream stops (%f)", pk);
+    if (sm) IAudioMeterInformation_Release(sm);
+    if (ctl) IAudioSessionControl_Release(ctl);
+    if (other) IAudioSessionControl_Release(other);
+    if (mgr) IAudioSessionManager2_Release(mgr);
+    IAudioRenderClient_Release(rc);
+    IAudioClient_Release(ac);
+    IAudioMeterInformation_Release(m);
+    /* a capture endpoint's meter reads what a running capture stream records */
+    if (mic) {
+        IAudioMeterInformation *cm = NULL;
+        IAudioClient *cc = NULL;
+        IMMDevice_Activate(mic, &IID_IAudioMeterInformation, CLSCTX_ALL, NULL, (void **)&cm);
+        IMMDevice_Activate(mic, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&cc);
+        CHECK(cm && cc && IAudioClient_Initialize(cc, AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, &f, NULL) == S_OK, "capture meter setup");
+        if (cm && cc) {
+            IAudioCaptureClient *cap = NULL;
+            IAudioClient_GetService(cc, &IID_IAudioCaptureClient, (void **)&cap);
+            IAudioClient_Start(cc);
+            DWORD t0 = GetTickCount();
+            while (GetTickCount() - t0 < 400) {   /* keep reading so nothing overruns */
+                BYTE *d; UINT32 fr; DWORD fl;
+                while (cap && IAudioCaptureClient_GetBuffer(cap, &d, &fr, &fl, NULL, NULL) == S_OK && fr) IAudioCaptureClient_ReleaseBuffer(cap, fr);
+                Sleep(10);
+            }
+            CHECK(IAudioMeterInformation_GetPeakValue(cm, &pk) == S_OK && pk > 0.05f, "the capture meter has the test source's tone (%f)", pk);
+            IAudioClient_Stop(cc);
+            if (cap) IAudioCaptureClient_Release(cap);
+        }
+        if (cc) IAudioClient_Release(cc);
+        if (cm) IAudioMeterInformation_Release(cm);
+    }
+}
+
 static void test_capture(IMMDeviceEnumerator *en)
 {
     IMMDevice *mic = find_endpoint(en, eCapture, DEVICE_STATE_ACTIVE, L"TitaniaTestMic");
@@ -747,6 +879,7 @@ int main(int argc, char **argv) {
     test_sessions(dev);
     test_loopback(dev, !null_mode);
     test_capture(en);
+    test_meter(dev, tmic);
 
     /* ---- notifications from outside: a sink added and removed, the test sink's volume set to 30 % */
     if (devices_mode) {

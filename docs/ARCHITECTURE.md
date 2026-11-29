@@ -466,7 +466,10 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
   primary buffer (secondary buffers are lost until `Restore`). Capture buffers sit on a WASAPI capture
   stream in their own format; capture effects (AEC, noise suppression) answer `DSERR_FXUNAVAILABLE`.
   `IKsPropertySet` exists and supports no property sets (no EAX), like Windows since Vista.
-- Not yet: `IAudioMeterInformation`, ducking, spatial audio (`ISpatialAudioClient`), the xapofx
+- `IAudioMeterInformation` (from the endpoint or a session's `IAudioSessionControl`): the peaks of
+  the last period of this process's streams, after session/stream volume; 0 while nothing runs.
+  Other processes' audio is mixed by the server and not metered.
+- Not yet: ducking, spatial audio (`ISpatialAudioClient`), the xapofx
   effects, PipeWire device Routes (hardware sinks get their node volume).
 
 ## 13. Gamepads (`src/xinput.cpp`)
