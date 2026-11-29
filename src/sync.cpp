@@ -22,6 +22,7 @@
 
 pthread_mutex_t tt_sync_lock = PTHREAD_MUTEX_INITIALIZER;   /* legacy, guards nothing (titania.h) */
 
+
 /* ------------------------------------------------------------------ handle table */
 
 #define MAX_HANDLES 65536
@@ -1648,15 +1649,47 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
 
 typedef struct { void *Ptr; } CONDITION_VARIABLE;
 
+/* Spin before sleeping (the adaptive budget of the kernel-object waits): watch the futex word for
+ * a change; true if it changed. */
+static TT_AI bool spin_for_change(const uint32_t *word, uint32_t v)
+{
+    int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+    if (n < 0) n = ms_wait_spin_init();
+    if (!n || (spin_misses >= 4 && ++spin_skips < 16)) return false;
+    spin_skips = 0;
+    for (int i = 0; i < n; i++) {
+        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != v) { spin_misses = 0; return true; }
+        __builtin_ia32_pause();
+    }
+    if (spin_misses < 8) spin_misses++;
+    return false;
+}
+/* Sleepers are counted so a wake with nobody asleep (the partner is still spinning) skips the
+ * futex syscall: a condition variable keeps the count in the upper half of its pointer-sized
+ * word (64-bit; 32-bit always wakes), WaitOnAddress per bucket. A sleeper counts itself before
+ * futex_wait compares the word, a waker bumps the word before reading the count, so a waker
+ * that sees no sleeper made any later futex_wait return at once. */
+#ifdef __x86_64__
+static TT_AI uint32_t *cv_sleepers(CONDITION_VARIABLE *cv) { return (uint32_t *)cv + 1; }
+#endif
 static bool cv_sleep(CONDITION_VARIABLE *cv, DWORD ms, void (*unlock)(void *), void (*lock)(void *), void *arg)
 {
     uint32_t *seq = (uint32_t *)cv;
     uint32_t v = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
     unlock(arg);
-    int r;
-    if (ms == INFINITE) r = ms_futex_wait(seq, v, NULL);
-    else { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; r = ms_futex_wait(seq, v, &ts); }
-    bool timed_out = r != 0 && ms_errno() == ETIMEDOUT;
+    bool timed_out = false;
+    if (ms == 0 || !spin_for_change(seq, v)) {
+#ifdef __x86_64__
+        __atomic_add_fetch(cv_sleepers(cv), 1, __ATOMIC_SEQ_CST);
+#endif
+        int r;
+        if (ms == INFINITE) r = ms_futex_wait(seq, v, NULL);
+        else { struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L }; r = ms_futex_wait(seq, v, &ts); }
+        timed_out = r != 0 && ms_errno() == ETIMEDOUT;
+#ifdef __x86_64__
+        __atomic_sub_fetch(cv_sleepers(cv), 1, __ATOMIC_RELAXED);
+#endif
+    }
     lock(arg);
     return !timed_out;
 }
@@ -1687,26 +1720,55 @@ static WINAPI BOOL tt_SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_
     if (!ok) tt_set_last_error(ERROR_TIMEOUT);
     return ok;
 }
-static WINAPI void tt_WakeConditionVariable(CONDITION_VARIABLE *cv) { __atomic_add_fetch((uint32_t *)cv, 1, __ATOMIC_RELEASE); ms_futex_wake((uint32_t *)cv, 1); }
-static WINAPI void tt_WakeAllConditionVariable(CONDITION_VARIABLE *cv) { __atomic_add_fetch((uint32_t *)cv, 1, __ATOMIC_RELEASE); ms_futex_wake((uint32_t *)cv, INT32_MAX); }
+static TT_AI void cv_wake(CONDITION_VARIABLE *cv, int n)
+{
+    __atomic_add_fetch((uint32_t *)cv, 1, __ATOMIC_SEQ_CST);
+#ifdef __x86_64__
+    if (!__atomic_load_n(cv_sleepers(cv), __ATOMIC_SEQ_CST)) return;
+#endif
+    ms_futex_wake((uint32_t *)cv, n);
+}
+static WINAPI void tt_WakeConditionVariable(CONDITION_VARIABLE *cv) { cv_wake(cv, 1); }
+static WINAPI void tt_WakeAllConditionVariable(CONDITION_VARIABLE *cv) { cv_wake(cv, INT32_MAX); }
 
 /* ------------------------------------------------------------------ WaitOnAddress */
 
-static uint32_t addr_buckets[256];
-static inline uint32_t *bucket(const volatile void *a) { uint64_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B97F4A7C15ull; return &addr_buckets[x >> 56]; }
+/* buckets on their own cache lines: a sequence word and its sleeper count */
+struct alignas(64) addr_bucket { uint32_t seq, sleepers; };
+static addr_bucket addr_buckets[256];
+static inline addr_bucket *bucket(const volatile void *a) { uint64_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B97F4A7C15ull; return &addr_buckets[x >> 56]; }
+static TT_AI bool addr_differs(volatile void *addr, const void *cmp, SIZE_T size)
+{
+    switch (size) {   /* the sizes Windows accepts: one load instead of a memcmp call */
+    case 1: return *(volatile uint8_t *)addr != *(const uint8_t *)cmp;
+    case 2: return *(volatile uint16_t *)addr != *(const uint16_t *)cmp;
+    case 4: return *(volatile uint32_t *)addr != *(const uint32_t *)cmp;
+    default: return *(volatile uint64_t *)addr != *(const uint64_t *)cmp;
+    }
+}
 
+/* AddressSize 1, 2, 4 or 8; anything else: ERROR_INVALID_PARAMETER */
 static WINAPI BOOL tt_WaitOnAddress(volatile void *addr, void *cmp, SIZE_T size, DWORD ms)
 {
-    uint32_t *b = bucket(addr);
-    uint32_t seq = __atomic_load_n(b, __ATOMIC_ACQUIRE);
-    if (memcmp((const void *)addr, cmp, size)) return TRUE;
+    if (size != 1 && size != 2 && size != 4 && size != 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    addr_bucket *b = bucket(addr);
+    uint32_t seq = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
+    if (addr_differs(addr, cmp, size)) return TRUE;
+    if (ms && spin_for_change(&b->seq, seq)) return TRUE;   /* woken while spinning (a wake for this bucket) */
+    __atomic_add_fetch(&b->sleepers, 1, __ATOMIC_SEQ_CST);
     int r;
-    if (ms == INFINITE) r = ms_futex_wait(b, seq, NULL);
-    else { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; r = ms_futex_wait(b, seq, &ts); }
+    if (ms == INFINITE) r = ms_futex_wait(&b->seq, seq, NULL);
+    else { struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L }; r = ms_futex_wait(&b->seq, seq, &ts); }
+    __atomic_sub_fetch(&b->sleepers, 1, __ATOMIC_RELAXED);
     if (r != 0 && ms_errno() == ETIMEDOUT) { tt_set_last_error(ERROR_TIMEOUT); return FALSE; }
     return TRUE;
 }
-static WINAPI void tt_WakeByAddressAll(void *addr) { uint32_t *b = bucket(addr); __atomic_add_fetch(b, 1, __ATOMIC_RELEASE); ms_futex_wake(b, INT32_MAX); }
+static WINAPI void tt_WakeByAddressAll(void *addr)
+{
+    addr_bucket *b = bucket(addr);
+    __atomic_add_fetch(&b->seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&b->sleepers, __ATOMIC_SEQ_CST)) ms_futex_wake(&b->seq, INT32_MAX);
+}
 static WINAPI void tt_WakeByAddressSingle(void *addr) { tt_WakeByAddressAll(addr); /* same bucket may hold other addresses */ }
 
 /* ------------------------------------------------------------------ InitOnce */

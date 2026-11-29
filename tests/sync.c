@@ -512,6 +512,117 @@ static void test_timers(void)
     CloseHandle(ev);
 }
 
+/* ------------------------------------------------------------------ condition variables, WaitOnAddress */
+
+static SRWLOCK cv_srw = SRWLOCK_INIT; static CRITICAL_SECTION cv_cs; static CONDITION_VARIABLE cv_a = CONDITION_VARIABLE_INIT;
+static volatile LONG cv_flag;
+static DWORD WINAPI cv_setter(void *p)
+{
+    Sleep((DWORD)(ULONG_PTR)p);
+    AcquireSRWLockExclusive(&cv_srw); cv_flag = 1; ReleaseSRWLockExclusive(&cv_srw);
+    WakeConditionVariable(&cv_a);
+    return 0;
+}
+static volatile LONG addr_word;
+static DWORD WINAPI addr_setter(void *p) { Sleep((DWORD)(ULONG_PTR)p); InterlockedExchange(&addr_word, 1); WakeByAddressSingle((void *)&addr_word); return 0; }
+
+static void test_condvars(void)
+{
+    InitializeCriticalSection(&cv_cs);
+    /* timeouts: FALSE with ERROR_TIMEOUT, the lock held again */
+    AcquireSRWLockExclusive(&cv_srw);
+    SetLastError(0xdeadbeef); CHECK(!SleepConditionVariableSRW(&cv_a, &cv_srw, 0, 0) && GetLastError() == ERROR_TIMEOUT);
+    SetLastError(0xdeadbeef); CHECK(!SleepConditionVariableSRW(&cv_a, &cv_srw, 30, 0) && GetLastError() == ERROR_TIMEOUT);
+    CHECK(!TryAcquireSRWLockShared(&cv_srw));   /* still owned exclusively */
+    ReleaseSRWLockExclusive(&cv_srw);
+    EnterCriticalSection(&cv_cs); EnterCriticalSection(&cv_cs);
+    SetLastError(0xdeadbeef); CHECK(!SleepConditionVariableCS(&cv_a, &cv_cs, 20) && GetLastError() == ERROR_TIMEOUT);
+    CHECK(cv_cs.RecursionCount == 2);           /* the recursion survives the wait */
+    LeaveCriticalSection(&cv_cs); LeaveCriticalSection(&cv_cs);
+    AcquireSRWLockShared(&cv_srw);
+    SetLastError(0xdeadbeef); CHECK(!SleepConditionVariableSRW(&cv_a, &cv_srw, 10, CONDITION_VARIABLE_LOCKMODE_SHARED) && GetLastError() == ERROR_TIMEOUT);
+    ReleaseSRWLockShared(&cv_srw);
+    /* a wake from another thread, after the waiter is asleep (beyond the spin) and while it spins */
+    for (int delay = 0; delay <= 100; delay += 100) {
+        cv_flag = 0;
+        HANDLE t = thread(cv_setter, (void *)(ULONG_PTR)delay);
+        AcquireSRWLockExclusive(&cv_srw);
+        BOOL ok = TRUE;
+        while (!cv_flag && ok) ok = SleepConditionVariableSRW(&cv_a, &cv_srw, 5000, 0);
+        ReleaseSRWLockExclusive(&cv_srw);
+        CHECK(ok && cv_flag);
+        join(t);
+    }
+    /* WaitOnAddress: bad size, a value that already differs, timeout, a wake */
+    LONG cmp = 0; addr_word = 0;
+    SetLastError(0xdeadbeef); CHECK(!WaitOnAddress(&addr_word, &cmp, 3, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!WaitOnAddress(&addr_word, &cmp, 16, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    LONG other = 5;
+    CHECK(WaitOnAddress(&addr_word, &other, sizeof other, INFINITE));   /* differs: returns at once */
+    BYTE b0 = 0; CHECK(WaitOnAddress(&addr_word, &b0, 1, 0) == FALSE && GetLastError() == ERROR_TIMEOUT);
+    SetLastError(0xdeadbeef); CHECK(!WaitOnAddress(&addr_word, &cmp, sizeof cmp, 20) && GetLastError() == ERROR_TIMEOUT);
+    for (int delay = 0; delay <= 100; delay += 100) {
+        addr_word = 0;
+        HANDLE t = thread(addr_setter, (void *)(ULONG_PTR)delay);
+        BOOL ok = TRUE;
+        while (addr_word == 0 && ok) ok = WaitOnAddress(&addr_word, &cmp, sizeof cmp, 5000);
+        CHECK(ok && addr_word == 1);
+        join(t);
+    }
+    DeleteCriticalSection(&cv_cs);
+}
+
+/* condition-variable and WaitOnAddress ping-pong: a wake that skips the futex syscall because
+ * nobody was counted asleep must never be lost (the sleeper-count protocol) */
+#define CVP_ROUNDS 100000
+static SRWLOCK cvp_lock = SRWLOCK_INIT; static CONDITION_VARIABLE cvp_cv = CONDITION_VARIABLE_INIT; static volatile LONG cvp_turn;
+static DWORD WINAPI cvp_partner(void *p)
+{
+    (void)p;
+    AcquireSRWLockExclusive(&cvp_lock);
+    for (int i = 0; i < CVP_ROUNDS; i++) {
+        while (cvp_turn != 1) if (!SleepConditionVariableSRW(&cvp_cv, &cvp_lock, 10000, 0)) { ReleaseSRWLockExclusive(&cvp_lock); return 1; }
+        cvp_turn = 0; WakeAllConditionVariable(&cvp_cv);
+    }
+    ReleaseSRWLockExclusive(&cvp_lock);
+    return 0;
+}
+static volatile LONG wap_word;
+static DWORD WINAPI wap_partner(void *p)
+{
+    (void)p;
+    for (int i = 0; i < CVP_ROUNDS; i++) {
+        LONG one = 1;
+        while (wap_word != 0) if (!WaitOnAddress(&wap_word, &one, sizeof one, 10000)) return 1;
+        InterlockedExchange(&wap_word, 1); WakeByAddressSingle((void *)&wap_word);
+    }
+    return 0;
+}
+static void stress_condvars(void)
+{
+    cvp_turn = 0;
+    HANDLE t = thread(cvp_partner, NULL);
+    int bad = 0;
+    AcquireSRWLockExclusive(&cvp_lock);
+    for (int i = 0; i < CVP_ROUNDS && !bad; i++) {
+        cvp_turn = 1; WakeAllConditionVariable(&cvp_cv);
+        while (cvp_turn != 0) if (!SleepConditionVariableSRW(&cvp_cv, &cvp_lock, 10000, 0)) { bad = 1; break; }
+    }
+    ReleaseSRWLockExclusive(&cvp_lock);
+    DWORD c = 9; WaitForSingleObject(t, 30000); GetExitCodeThread(t, &c); CloseHandle(t);
+    CHECK(!bad && c == 0);
+    wap_word = 1;
+    t = thread(wap_partner, NULL);
+    bad = 0;
+    for (int i = 0; i < CVP_ROUNDS && !bad; i++) {
+        LONG zero = 0;
+        InterlockedExchange(&wap_word, 0); WakeByAddressSingle((void *)&wap_word);
+        while (wap_word == 0) if (!WaitOnAddress(&wap_word, &zero, sizeof zero, 10000)) { bad = 1; break; }
+    }
+    c = 9; WaitForSingleObject(t, 30000); GetExitCodeThread(t, &c); CloseHandle(t);
+    CHECK(!bad && c == 0);
+}
+
 /* ------------------------------------------------------------------ stress */
 
 /* Wait-all atomicity under concurrent signals: producers release two semaphores, wait-all
@@ -709,12 +820,14 @@ int main(int argc, char **argv)
     test_signal_and_wait();
     test_apcs();
     test_timers();
+    test_condvars();
     for (int i = 0; i < stress_reps; i++) {
         stress_wait_all();
         stress_handoff();
         stress_abandon();
         stress_signal_and_wait();
         stress_thread_objects();
+        stress_condvars();
     }
     printf("%s\n", fails ? "SYNC FAIL" : "SYNC OK");
     return fails ? 1 : 0;
