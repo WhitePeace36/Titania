@@ -506,6 +506,32 @@ int main(int argc, char **argv)
         CHECK(!DeleteFileA(tmp) && GetLastError() == ERROR_ACCESS_DENIED);   /* a directory */
     }
 
+    /* restart registration (Notepad++ asks GetApplicationRestartSettings at start-up) */
+    {
+        WCHAR cmd[64]; DWORD size = 64, flags = 99;
+        CHECK(GetApplicationRestartSettings(GetCurrentProcess(), cmd, &size, &flags) == S_OK && !wcscmp(cmd, L"--restarted") && flags == 0);   /* registered above */
+        CHECK(UnregisterApplicationRestart() == S_OK);
+        size = 64;
+        CHECK(GetApplicationRestartSettings(GetCurrentProcess(), cmd, &size, &flags) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+        CHECK(RegisterApplicationRestart(L"/restart now", RESTART_NO_PATCH) == S_OK);
+        size = 0;
+        CHECK(GetApplicationRestartSettings(GetCurrentProcess(), NULL, &size, &flags) == S_OK && size == 13 && flags == RESTART_NO_PATCH);
+        size = 4;
+        CHECK(GetApplicationRestartSettings(GetCurrentProcess(), cmd, &size, NULL) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && size == 13);
+        size = 64;
+        CHECK(GetApplicationRestartSettings(GetCurrentProcess(), cmd, &size, &flags) == S_OK && size == 13 && !wcscmp(cmd, L"/restart now"));
+        CHECK(GetApplicationRestartSettings(GetCurrentProcess(), cmd, NULL, &flags) == E_INVALIDARG);
+        CHECK(RegisterApplicationRestart(L"x", 0x100) == E_INVALIDARG);
+        WCHAR longcmd[1100];
+        for (int i = 0; i < 1099; i++) longcmd[i] = 'a';
+        longcmd[1099] = 0;
+        CHECK(RegisterApplicationRestart(longcmd, 0) == E_INVALIDARG);
+        CHECK(UnregisterApplicationRestart() == S_OK);
+        size = 64;
+        CHECK(GetApplicationRestartSettings(GetCurrentProcess(), cmd, &size, &flags) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    }
+    /* SetHandleCount: Win32 has no limit (Unigine Heaven calls it) */
+    CHECK(SetHandleCount(20) == 20 && SetHandleCount(255) == 255);
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }

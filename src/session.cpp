@@ -287,15 +287,63 @@ static WINAPI HRESULT tt_WindowsConcatString(hstr *a, hstr *b, hstr **out)
     return make_hstring(t.data(), la + lb, out);
 }
 
-/* Windows Error Reporting restart/recovery: there is no WER to restart anything; accept and forget */
-static WINAPI HRESULT tt_RegisterApplicationRestart(const WCHAR *cmd, DWORD flags) { (void)cmd; (void)flags; return 0; }
-static WINAPI HRESULT tt_UnregisterApplicationRestart(void) { return 0; }
+/* Windows Error Reporting restart registration: nothing restarts programs here, but the registration
+ * is kept and reported back like on Windows (GetApplicationRestartSettings) */
+static pthread_mutex_t restart_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool restart_registered;
+static std::vector<WCHAR> restart_cmd;   /* with the terminator */
+static DWORD restart_flags;
+static WINAPI HRESULT tt_RegisterApplicationRestart(const WCHAR *cmd, DWORD flags)
+{
+    size_t n = cmd ? tt_wcslen(cmd) : 0;
+    if (n >= 1024 /* RESTART_MAX_CMD_LINE */ || (flags & ~0xFu)) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    pthread_mutex_lock(&restart_lock);
+    static const WCHAR empty[1] = { 0 };
+    const WCHAR *c = cmd ? cmd : empty;
+    restart_cmd.assign(c, c + n + 1);
+    restart_flags = flags;
+    restart_registered = true;
+    pthread_mutex_unlock(&restart_lock);
+    return 0;
+}
+static WINAPI HRESULT tt_UnregisterApplicationRestart(void)
+{
+    pthread_mutex_lock(&restart_lock);
+    restart_registered = false;
+    restart_cmd.clear();
+    pthread_mutex_unlock(&restart_lock);
+    return 0;
+}
+static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cmd, DWORD *size, DWORD *flags)
+{
+    if (!size) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    typedef DWORD (WINAPI *gpi_t)(HANDLE);
+    DWORD pid = ((gpi_t)tt_builtin_lookup("kernel32", "GetProcessId"))(process);
+    if (!pid) return (HRESULT)0x80070006;    /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
+    if (pid != ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentProcessId"))())
+        return (HRESULT)0x80070490;          /* another process's registration: not visible here (ERROR_NOT_FOUND) */
+    pthread_mutex_lock(&restart_lock);
+    HRESULT hr = 0;
+    if (!restart_registered) hr = (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    else {
+        DWORD need = (DWORD)restart_cmd.size();
+        if (cmd && *size < need) hr = (HRESULT)0x8007007A;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+        else if (cmd) memcpy(cmd, restart_cmd.data(), need * sizeof(WCHAR));
+        *size = need;
+        if (flags) *flags = restart_flags;
+    }
+    pthread_mutex_unlock(&restart_lock);
+    return hr;
+}
+/* the handle limit of the 16-bit file API: Win32 has none, the count asked for is the count available */
+static WINAPI UINT tt_SetHandleCount(UINT n) { return n; }
 static WINAPI HRESULT tt_RegisterApplicationRecoveryCallback(void *cb, void *param, DWORD ping, DWORD flags)
 { (void)cb; (void)param; (void)ping; (void)flags; return 0; }
 static WINAPI HRESULT tt_UnregisterApplicationRecoveryCallback(void) { return 0; }
 
 TT_EXPORTS("kernel32", session,
-    TT_X(RegisterApplicationRestart), TT_X(UnregisterApplicationRestart), TT_X(RegisterApplicationRecoveryCallback),
+    TT_X(RegisterApplicationRestart), TT_X(UnregisterApplicationRestart), TT_X(GetApplicationRestartSettings), TT_X(SetHandleCount),
+    TT_X(RegisterApplicationRecoveryCallback),
     TT_X(UnregisterApplicationRecoveryCallback),
     TT_X(GetUserNameExW), TT_X(GetUserNameExA), TT_X(GetComputerObjectNameW),
     TT_X(LsaConnectUntrusted),
