@@ -155,6 +155,9 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     if (!strncmp(lname, "d3dcompiler_", 12)) return "d3dcompiler";
     if (!strcmp(lname, "dinput8") || !strcmp(lname, "dinput")) return "dinput8";      /* mod loaders ship proxy dinput8.dll files */
     if (!strcmp(lname, "vcruntime140") || !strcmp(lname, "vcruntime140_1")) return "msvcrt";   /* C++ runtime support: src/cxx_eh64.cpp, src/vcruntime.cpp */
+#ifdef __x86_64__
+    if (!strncmp(lname, "msvcp140", 8) && (!lname[8] || lname[8] == '_')) return "msvcp140";   /* C++ library: src/msvcp*.cpp */
+#endif
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }

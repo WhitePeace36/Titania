@@ -114,7 +114,7 @@ endif
 CLANG   ?= clang
 TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg unload mfplat marshal nonclient
 TEST_LIBS := -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
-test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe)
+test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
 # MSVC-ABI C++ on x64 through the builtin vcruntime140.dll: clang for x86_64-pc-windows-msvc + lld-link
 $(BUILD)/tests/msvceh64.exe: tests/msvceh64.cpp | $(BUILD)/tests
@@ -126,6 +126,23 @@ $(BUILD)/tests/msvceh64.exe: tests/msvceh64.cpp | $(BUILD)/tests
 	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib $(BUILD)/tests/msvceh64.o \
 	    $(BUILD)/tests/libvcruntime140.a /usr/x86_64-w64-mingw32/lib/libmsvcrt.a /usr/x86_64-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvceh64.exe"; fi
+# the builtin msvcp140.dll as MSVC-compiled C++ uses it: clang for x86_64-pc-windows-msvc + lld-link
+$(BUILD)/tests/msvcp.exe: tests/msvcp.cpp tests/msvcp140.def | $(BUILD)/tests
+	@if command -v $(CLANG) >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then \
+	  printf 'LIBRARY vcruntime140.dll\nEXPORTS\n__CxxFrameHandler3\n_CxxThrowException\n__RTDynamicCast\n__RTtypeid\n__C_specific_handler\n__std_terminate\n__std_type_info_compare\n__std_type_info_name\n__std_exception_copy\n__std_exception_destroy\n_purecall\n??_7type_info@@6B@ DATA\n' > $(BUILD)/tests/vcruntime140_p.def && \
+	  $(DLLTOOL) -d $(BUILD)/tests/vcruntime140_p.def -l $(BUILD)/tests/libvcruntime140_p.a && \
+	  $(DLLTOOL) -d tests/msvcp140.def -l $(BUILD)/tests/libmsvcp140.a && \
+	  $(CLANG) --target=x86_64-pc-windows-msvc -std=c++20 -fms-extensions -fexceptions -fcxx-exceptions -fno-stack-protector -O1 \
+	    -Wno-implicit-exception-spec-mismatch -c -o $(BUILD)/tests/msvcp.o $< && \
+	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib $(BUILD)/tests/msvcp.o \
+	    $(BUILD)/tests/libmsvcp140.a $(BUILD)/tests/libvcruntime140_p.a /usr/x86_64-w64-mingw32/lib/libmsvcrt.a /usr/x86_64-w64-mingw32/lib/libkernel32.a; \
+	else echo "clang/lld-link not found: skipping msvcp.exe"; fi
+# a program shipping its own msvcp140.dll (the builtin is a fallback)
+$(BUILD)/tests/msvcp_native/msvcp_native.exe: tests/msvcp_native.c tests/msvcp_native_dll.c | $(BUILD)/tests
+	mkdir -p $(dir $@)
+	printf 'LIBRARY msvcp140.dll\nEXPORTS\n?_Random_device@std@@YAIXZ=fake_random_device\n' > $(dir $@)msvcp140.def
+	$(MINGW) -O2 -shared -static -o $(dir $@)msvcp140.dll tests/msvcp_native_dll.c $(dir $@)msvcp140.def
+	$(MINGW) -O2 -static -o $@ tests/msvcp_native.c
 $(BUILD)/tests/msvceh32.exe: tests/msvceh32.cpp | $(BUILD)/tests
 	@if command -v $(CLANG) >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then \
 	  $(CLANG) --target=i686-pc-windows-msvc -fms-extensions -fexceptions -fcxx-exceptions -fno-stack-protector -O1 \

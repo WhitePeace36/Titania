@@ -1,0 +1,138 @@
+LIBRARY msvcp140.dll
+EXPORTS
+??0_Init_locks@std@@QEAA@XZ
+??0_Lockit@std@@QEAA@H@Z
+??0_Lockit@std@@QEAA@XZ
+??1_Init_locks@std@@QEAA@XZ
+??1_Lockit@std@@QEAA@XZ
+?_BADOFF@std@@3_JB DATA
+_Cnd_broadcast
+_Cnd_destroy
+_Cnd_destroy_in_situ
+_Cnd_do_broadcast_at_thread_exit
+_Cnd_init
+_Cnd_init_in_situ
+_Cnd_register_at_thread_exit
+_Cnd_signal
+_Cnd_timedwait
+_Cnd_unregister_at_thread_exit
+_Cnd_wait
+_Cosh
+_Denorm DATA
+_Dtest
+?__ExceptionPtrAssign@@YAXPEAXPEBX@Z
+?__ExceptionPtrCompare@@YA_NPEBX0@Z
+?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z
+?__ExceptionPtrCopy@@YAXPEAXPEBX@Z
+?__ExceptionPtrCreate@@YAXPEAX@Z
+?__ExceptionPtrCurrentException@@YAXPEAX@Z
+?__ExceptionPtrDestroy@@YAXPEAX@Z
+?__ExceptionPtrRethrow@@YAXPEBX@Z
+?__ExceptionPtrSwap@@YAXPEAX0@Z
+?__ExceptionPtrToBool@@YA_NPEBX@Z
+?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z
+_Exp
+_FDenorm DATA
+_FDtest
+_FInf DATA
+_FNan DATA
+_FSinh
+?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ
+_Hugeval DATA
+_Inf DATA
+?_IsNonBlockingThread@_Task_impl_base@details@Concurrency@@SA_NXZ
+_LInf DATA
+?_Lockit_ctor@_Lockit@std@@SAXH@Z
+?_Lockit_dtor@_Lockit@std@@SAXH@Z
+_Mtx_current_owns
+_Mtx_destroy
+_Mtx_destroy_in_situ
+_Mtx_getconcrtcs
+_Mtx_init
+_Mtx_init_in_situ
+_Mtx_lock
+_Mtx_timedlock
+_Mtx_trylock
+_Mtx_unlock
+_Nan DATA
+_Query_perf_counter
+_Query_perf_frequency
+?_Random_device@std@@YAIXZ
+?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z
+?_Reschedule_chore@details@Concurrency@@YAHPEBU_Threadpool_chore@12@@Z
+?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z
+?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z
+_Sinh
+_Snan DATA
+_Stod
+_Stodx
+_Stofx
+_Stollx
+_Stolx
+_Stoull
+_Stoulx
+?_Syserror_map@std@@YAPEBDH@Z
+_Thrd_create
+_Thrd_current
+_Thrd_detach
+_Thrd_equal
+_Thrd_hardware_concurrency
+_Thrd_id
+_Thrd_join
+_Thrd_sleep
+_Thrd_start
+_Thrd_yield
+?_Throw_C_error@std@@YAXH@Z
+?_Throw_Cpp_error@std@@YAXH@Z
+?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z
+?uncaught_exceptions@std@@YAHXZ
+?uncaught_exception@std@@YA_NXZ
+?_Winerror_map@std@@YAHH@Z
+?_Winerror_message@std@@YAKKPEADK@Z
+?_Xbad_alloc@std@@YAXXZ
+?_Xbad_function_call@std@@YAXXZ
+?_Xinvalid_argument@std@@YAXPEBD@Z
+?_Xlength_error@std@@YAXPEBD@Z
+?_Xout_of_range@std@@YAXPEBD@Z
+?_Xoverflow_error@std@@YAXPEBD@Z
+?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z
+?_Xruntime_error@std@@YAXPEBD@Z
+_Xtime_diff_to_millis
+_Xtime_diff_to_millis2
+xtime_get
+_Xtime_get_ticks
+??0task_continuation_context@Concurrency@@AEAA@XZ
+??4_Init_locks@std@@QEAAAEAV01@AEBV01@@Z
+?CaptureCallstack@platform@details@Concurrency@@YA_KPEAPEAX_K1@Z
+?GetNextAsyncId@platform@details@Concurrency@@YAIXZ
+?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ
+?_Init_locks_ctor@_Init_locks@std@@CAXPEAV12@@Z
+?_Init_locks_dtor@_Init_locks@std@@CAXPEAV12@@Z
+?_Lockit_ctor@_Lockit@std@@CAXPEAV12@@Z
+?_Lockit_ctor@_Lockit@std@@CAXPEAV12@H@Z
+?_Lockit_dtor@_Lockit@std@@CAXPEAV12@@Z
+?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ
+?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z
+?_LogTaskCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ
+?_LogTaskExecutionCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ
+?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ
+?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QEAAXXZ
+_FCosh
+_FExp
+_FSnan DATA
+_LCosh
+_LDenorm DATA
+_LDtest
+_LExp
+_LNan DATA
+_LSinh
+_LSnan DATA
+_Mtx_clear_owner
+_Mtx_reset_owner
+_Stof
+_Stold
+_Stoldx
+_Stoll
+_Stoul
+_Stoullx
+_Thrd_exit
