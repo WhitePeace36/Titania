@@ -7,6 +7,76 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-11-29: per-object locks for kernel objects
+
+`tt_sync_lock`, one lock around every event, mutex, semaphore, thread and process object and
+every wait, is gone: each object has its own futex lock and waiter list, signallers hand objects
+directly to waiters, and a waiter about to sleep spins up to 20 µs first (ARCHITECTURE.md §5).
+Same VM (6 vCPU, kernel 7.3.6-lunar), SCHED_OTHER at nice 0 (`chrt -o -p 0`, `renice -n 0`, checked
+before measuring; wineserver reniced the same way). Titania before (origin/main 9fa2c10), Titania
+after and **Wine 11.23 with ntsync** alternated, median of 5 rounds. Wine ran in its own prefix with
+`WINEDEBUG=-all` and a persistent wineserver; it uses ntsync here (`/dev/ntsync` is world-writable,
+wineserver held ~440-540 descriptors on it and the test process 2). Two other agents were building
+and testing on the machine: the load average rose from 0.5 to 2.2 (of 6 CPUs) during the runs, so
+single runs vary by ±10 %.
+
+**Microbenchmarks** (`tests/bench.c`):
+
+| Operation | Titania before | Titania after | Wine 11.23 (ntsync) |
+|---|---|---|---|
+| WaitForSingleObject (signaled) | 37.2 ns | **7.1 ns** | 222.9 ns |
+| SetEvent+ResetEvent | 29.3 ns | **14.0 ns** | 236.1 ns |
+| Mutex wait+release | 43.7 ns | **18.5 ns** | 325.8 ns |
+| event ping-pong round trip (2 threads) | 11.6 µs | **0.30 µs** | 11.7 µs |
+| SRW+CONDVAR ping-pong | 11.7 µs | 11.8 µs (unchanged code) | 11.8 µs |
+| CreateThread+join | 35.7 µs | 28.8 µs | 303.3 µs |
+| GetTickCount64 | 8.8 ns | 8.8 ns | **1.9 ns** |
+
+**Threads, own objects** (`tests/mtbench.c`, ns per operation per thread at 1 / 2 / 4 threads):
+
+| | Titania before | Titania after | Wine 11.23 (ntsync) |
+|---|---|---|---|
+| SetEvent + Wait | 54.3 / 67.1 / 317.8 | **13.8 / 14.1 / 14.3** | 355.8 / 383.0 / 397.3 |
+| ReleaseSemaphore + Wait | 55.7 / 67.5 / 326.4 | **15.4 / 15.5 / 15.8** | 358.9 / 382.9 / 400.4 |
+| Mutex wait + release | 44.2 / 176.3 / 419.7 | **17.9 / 18.1 / 18.3** | 342.1 / 367.2 / 423.7 |
+| 2x SetEvent + wait-all | 76.8 / 269.9 / 665.7 | **54.3 / 55.0 / 55.7** | 514.4 / 552.5 / 573.2 |
+| GetHandleInformation | 7.9 / 8.0 / 8.1 | 7.9 / 7.9 / 8.1 | 12214 / 12246 / 11001 (server call) |
+
+Flat: threads that work on their own objects no longer share anything.
+
+**Threads, contended patterns** (new in `tests/mtbench.c`):
+
+| | Titania before | Titania after | Wine 11.23 (ntsync) |
+|---|---|---|---|
+| event ping-pong, 1 / 2 / 3 independent thread pairs (round trip) | 11.7 / 18.6 / 31.8 µs | **0.30 / 0.30 / 0.32 µs** | 11.7 / 12.3 / 12.5 µs |
+| one producer -> 1 / 2 / 4 consumers on one semaphore (per item) | 165 / 141 / 1470 ns | 138 / 284 / **314** ns | 284 / 420 / 2119 ns |
+| wait-any over 64 shared semaphores, 1 / 2 / 4 threads | 451 / 2409 / 3865 ns | 427 / 1613 / 4404 ns | 2398 / 5141 / 8607 ns |
+| one shared mutex, 1 / 2 / 4 threads (per acquisition) | 43.6 / 470 / 1668 ns | **19.9 / 200 / 399** ns | 345 / 5768 / 6200 ns |
+
+Titania is now ahead of Wine in every kernel-object row. Where Wine still wins: `GetTickCount64`
+(Wine reads `KUSER_SHARED_DATA`'s tick count directly; Titania pays the ms_abi -> vDSO spill, item 2
+of the list below). Against Titania's own old code, one producer feeding two consumers and wait-any
+over 64 shared objects at 4 threads got slower (explained below); both are still faster than Wine.
+
+- Ping-pong: the waiter is still spinning on its wait block when the partner signals, so neither
+  side enters the scheduler and the signaller skips the futex wake. Without the spin
+  (`TITANIA_WAIT_SPIN_US=0`) a round trip stays at two context switches (~11.7 µs), but pairs no
+  longer slow each other down (11.8 / 12.4 / 13.0 µs).
+- One producer and two consumers is slower: the old code woke every waiter and let them race for
+  the units (so a consumer usually found several waiting), the new code hands each unit to the
+  oldest waiter, as Windows does, which costs a hand-off per unit while the consumers keep up.
+- The shared mutex is handed to the oldest waiter (FIFO, as on Windows). Without the spin that
+  turns into a convoy at 4 threads (~6 µs per acquisition); the 20 µs budget keeps the hand-off
+  chain out of the scheduler. 4 µs is enough for two threads.
+- Wait-any over 64 shared objects now locks 64 objects to queue (the old code took one global
+  lock): about 10 % slower at 4 threads, faster at 1 and 2.
+
+**ntsync for comparison** (raw `/dev/ntsync` ioctls from a native C program on the same kernel,
+the floor under Wine's numbers above): auto-reset event set + wait(0) 217 / 246 / 258 ns at 1 / 2 / 4
+threads (Titania 13.9 / 14.1 / 14.2 ns), two-thread event ping-pong 11.8 µs (Titania 0.30 µs).
+Every ntsync operation is a syscall; an ntsync backend would only pay off for objects shared with
+other processes, so none is built.
+
 ## 2026-11-28: re-measurement after OpenGL, D3D10 and the lookup fixes
 
 Same machine and method. Wine's OpenGL runs through its X11 driver on XWayland (GLX), the way
@@ -59,7 +129,8 @@ Its command-line benchmark is a paid (Pro) feature, so no scored runs.
 | handle lookup, Titania before -> now | 19.3 -> 7.7 | 139.8 -> 7.6 | 305.3 -> 8.5 |
 
 Handle lookups are lock-free now. The remaining growth is the global `tt_sync_lock`; per-object
-locks are the next step for engines that signal events from many threads.
+locks are the next step for engines that signal events from many threads (done 2026-11-29: 13.9 /
+14.1 / 14.2 ns, see above).
 
 ## Game: Godot 4.7.2 (official Windows build)
 
