@@ -1,0 +1,334 @@
+/*
+ * FormatMessageA/W.
+ *
+ * Message sources: a string (FROM_STRING), a module's RT_MESSAGETABLE resource (FROM_HMODULE; the
+ * builtin ntdll serves NTSTATUS texts, kernel32/kernelbase the system table), the system table
+ * (FROM_SYSTEM: Win32 errors, HRESULTs; HRESULT_FROM_WIN32 codes map to their Win32 text). The
+ * system tables are generated (gen/gen_messages.py -> messages.inc) and are English (0x409).
+ *
+ * Formatting follows Windows: inserts %1..%99 with an optional !printf format! ("!s!" by default;
+ * '*' width/precision take further arguments), %0 ends the output, %n and %r are hard line breaks,
+ * %t a tab, %x any other character x; a regular line break in the message becomes CRLF, or a space
+ * when a width is given (the low byte of the flags), and width 1..254 wraps lines.
+ * IGNORE_INSERTS keeps inserts (and everything but %0 %n %r %t) literally. Arguments come from a
+ * DWORD_PTR array (ARGUMENT_ARRAY) or from the caller's va_list, one pointer-sized slot each.
+ * ALLOCATE_BUFFER allocates with LocalAlloc (tt_local_alloc): the caller frees with LocalFree.
+ */
+#include "titania.h"
+#include <string>
+#include <vector>
+
+namespace {
+struct tt_message { DWORD id; const char *text; };
+#include "messages.inc"
+
+constexpr DWORD F_ALLOCATE = 0x100, F_IGNORE = 0x200, F_STRING = 0x400, F_HMODULE = 0x800, F_SYSTEM = 0x1000,
+                F_ARRAY = 0x2000, F_WIDTH = 0xFF;
+constexpr DWORD E_MR_MID_NOT_FOUND = 317, E_RES_TYPE = 1813, E_RES_LANG = 1815, E_NO_WORK = 235;
+
+const char *table_find(const tt_message *t, size_t n, DWORD id)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) { size_t m = (lo + hi) / 2; if (t[m].id == id) return t[m].text; if (t[m].id < id) lo = m + 1; else hi = m; }
+    return nullptr;
+}
+const char *system_message(DWORD id)
+{
+    const char *s = table_find(system_messages, sizeof system_messages / sizeof *system_messages, id);
+    if (!s && (id & 0xFFFF0000) == 0x80070000) s = table_find(system_messages, sizeof system_messages / sizeof *system_messages, id & 0xFFFF);
+    return s;
+}
+/* the system tables exist in English only; a request for another specific language fails */
+bool english_ok(DWORD lang)
+{
+    WORD primary = lang & 0x3FF;
+    return !lang || primary == 0 /* LANG_NEUTRAL */ || lang == 0x409 || lang == 0x400 /* LANG_USER_DEFAULT */ || lang == 0x800 /* LANG_SYSTEM_DEFAULT */ || (primary == 9 /* LANG_ENGLISH, neutral sublanguage */ && !(lang >> 10));
+}
+
+template <typename F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
+
+/* a message out of a module's message table: UTF-16 in *out; 0 or the error */
+DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool *ascii_table, const char **ascii)
+{
+    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
+    *ascii = nullptr;
+    if (!m) return E_RES_TYPE;
+    if (m->builtin) {
+        bool nt = !strcmp(m->name, "ntdll.dll"), sys = !strcmp(m->name, "kernel32.dll") || !strcmp(m->name, "kernelbase.dll");
+        if (!nt && !sys) return E_RES_TYPE;
+        if (!english_ok(lang)) return E_RES_LANG;
+        *ascii = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id) : system_message(id);
+        *ascii_table = true;
+        return *ascii ? 0 : E_MR_MID_NOT_FOUND;
+    }
+    auto find = k32<HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, WORD)>("FindResourceExW");
+    auto load = k32<void *(WINAPI *)(HMODULE, HANDLE)>("LoadResource");
+    auto lasterr = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    HANDLE r = find((HMODULE)m->base, (LPCWSTR)(uintptr_t)11 /* RT_MESSAGETABLE */, (LPCWSTR)(uintptr_t)1, (WORD)lang);
+    if (!r) { DWORD e = lasterr(); return e == E_RES_LANG ? E_RES_LANG : E_RES_TYPE; }
+    const uint8_t *d = (const uint8_t *)load((HMODULE)m->base, r);
+    if (!d) return E_RES_TYPE;
+    DWORD nblocks = *(const DWORD *)d;
+    const DWORD *b = (const DWORD *)(d + 4);
+    for (DWORD i = 0; i < nblocks; i++, b += 3) {
+        if (id < b[0] || id > b[1]) continue;
+        const uint8_t *e = d + b[2];
+        for (DWORD k = b[0]; k < id; k++) e += *(const WORD *)e;
+        WORD len = *(const WORD *)e, flags = *(const WORD *)(e + 2);
+        const uint8_t *t = e + 4;
+        size_t n = len >= 4 ? len - 4 : 0;
+        out->clear();
+        if (flags & 1) { const char16_t *w = (const char16_t *)t; for (size_t j = 0; j < n / 2 && w[j]; j++) out->push_back(w[j]); }
+        else { WCHAR *w = tt_u2w(std::string((const char *)t, strnlen((const char *)t, n)).c_str(), -1); for (WCHAR *p = w; *p; p++) out->push_back(*p); free(w); }
+        *ascii_table = false;
+        return 0;
+    }
+    return E_MR_MID_NOT_FOUND;
+}
+
+/* ---- the formatter, on char16_t; the A version converts in and out ---- */
+struct args_t {
+    const ULONG_PTR *slots;   /* argument i (1-based) is slots[i - 1] */
+};
+
+void put_num(std::u16string *o, const char *fmt_flags, int width, int prec, bool have_w, bool have_p, const char *len, char conv, ULONG_PTR v)
+{
+    char f[32], buf[128];
+    snprintf(f, sizeof f, "%%%s%s%s%s%c", fmt_flags, have_w ? "*" : "", have_p ? ".*" : "", len, conv);
+    int n;
+    if (!strcmp(len, "ll")) {
+        if (have_w && have_p) n = snprintf(buf, sizeof buf, f, width, prec, (unsigned long long)v);
+        else if (have_w) n = snprintf(buf, sizeof buf, f, width, (unsigned long long)v);
+        else if (have_p) n = snprintf(buf, sizeof buf, f, prec, (unsigned long long)v);
+        else n = snprintf(buf, sizeof buf, f, (unsigned long long)v);
+    } else if (!strcmp(len, "h")) {
+        unsigned short s = (unsigned short)v;
+        if (have_w && have_p) n = snprintf(buf, sizeof buf, f, width, prec, s);
+        else if (have_w) n = snprintf(buf, sizeof buf, f, width, s);
+        else if (have_p) n = snprintf(buf, sizeof buf, f, prec, s);
+        else n = snprintf(buf, sizeof buf, f, s);
+    } else {
+        unsigned int u = (unsigned int)v;
+        if (have_w && have_p) n = snprintf(buf, sizeof buf, f, width, prec, u);
+        else if (have_w) n = snprintf(buf, sizeof buf, f, width, u);
+        else if (have_p) n = snprintf(buf, sizeof buf, f, prec, u);
+        else n = snprintf(buf, sizeof buf, f, u);
+    }
+    for (int i = 0; i < n && i < (int)sizeof buf - 1; i++) o->push_back((unsigned char)buf[i]);
+}
+
+void put_str(std::u16string *o, const std::u16string &s, bool left, int width, int prec)
+{
+    size_t n = s.size();
+    if (prec >= 0 && (size_t)prec < n) n = (size_t)prec;
+    size_t pad = width > 0 && (size_t)width > n ? (size_t)width - n : 0;
+    if (!left) o->append(pad, u' ');
+    o->append(s, 0, n);
+    if (left) o->append(pad, u' ');
+}
+
+/* one insert's text. narrow_default: the A function ("!s!" is a narrow string) */
+bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *last, bool narrow_default, std::u16string *o)
+{
+    std::string fl, len; int width = 0, prec = -1; bool have_w = false, have_p = false, star_w = false, star_p = false;
+    char conv = 's';
+    if (*p == u'!') {
+        const char16_t *q = p + 1;
+        while (*q == u'-' || *q == u'+' || *q == u' ' || *q == u'#' || *q == u'0') fl += (char)*q++;
+        if (*q == u'*') { star_w = have_w = true; q++; } else while (*q >= u'0' && *q <= u'9') { width = width * 10 + (*q++ - u'0'); have_w = true; }
+        if (*q == u'.') { q++; have_p = true; prec = 0; if (*q == u'*') { star_p = true; q++; } else while (*q >= u'0' && *q <= u'9') prec = prec * 10 + (*q++ - u'0'); }
+        /* size prefixes */
+        if (q[0] == u'I' && q[1] == u'6' && q[2] == u'4') { len = "ll"; q += 3; }
+        else if (q[0] == u'I' && q[1] == u'3' && q[2] == u'2') { len = ""; q += 3; }
+        else if (q[0] == u'I') { len = sizeof(void *) == 8 ? "ll" : ""; q++; }
+        else if (q[0] == u'l' && q[1] == u'l') { len = "ll"; q += 2; }
+        else if (q[0] == u'h' || q[0] == u'l' || q[0] == u'w' || q[0] == u'L') len = (char)*q++;
+        conv = (char)*q;
+        if (!*q) return false;
+        q++;
+        if (*q != u'!') return false;
+        p = q + 1;
+    }
+    /* arguments: the first at n, '*' extras and the value after the furthest one used so far */
+    unsigned idx = n;
+    auto next = [&](bool first) -> ULONG_PTR { if (!first) { idx = (idx > *last ? idx : *last) + 1; } *last = idx > *last ? idx : *last; return a.slots[idx - 1]; };
+    bool first = true;
+    if (star_w) { width = (int)next(first); first = false; if (width < 0) { fl += '-'; width = -width; } }
+    if (star_p) { prec = (int)next(first); first = false; }
+    ULONG_PTR v = next(first);
+    bool left = fl.find('-') != std::string::npos;
+    switch (conv) {
+    case 's': case 'S': {
+        bool wide = conv == 'S' ? narrow_default : !narrow_default;
+        if (len == "l" || len == "w") wide = true;
+        if (len == "h") wide = false;
+        std::u16string s;
+        if (!v) s = u"(null)";
+        else if (wide) for (const char16_t *w = (const char16_t *)v; *w; w++) s.push_back(*w);
+        else { WCHAR *w = tt_u2w((const char *)v, -1); for (WCHAR *t = w; t && *t; t++) s.push_back(*t); free(w); }
+        put_str(o, s, left, width, have_p ? prec : -1);
+        break;
+    }
+    case 'c': case 'C': {
+        bool wide = conv == 'C' ? narrow_default : !narrow_default;
+        if (len == "l" || len == "w") wide = true;
+        if (len == "h") wide = false;
+        std::u16string s(1, wide ? (char16_t)(v & 0xFFFF) : (char16_t)(unsigned char)(v & 0xFF));
+        put_str(o, s, left, width, -1);
+        break;
+    }
+    case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': {
+        const char *l = len == "ll" ? "ll" : len == "h" ? "h" : "";
+        if (!strcmp(l, "") && (conv == 'd' || conv == 'i')) v = (ULONG_PTR)(unsigned int)v;
+        put_num(o, fl.c_str(), width, prec, have_w, have_p, l, conv, v);
+        break;
+    }
+    case 'p': {
+        char buf[32]; snprintf(buf, sizeof buf, sizeof(void *) == 8 ? "%016llX" : "%08llX", (unsigned long long)v);
+        std::u16string s; for (char *c = buf; *c; c++) s.push_back((unsigned char)*c);
+        put_str(o, s, left, width, -1);
+        break;
+    }
+    case 'e': case 'E': case 'f': case 'g': case 'G': {
+        double dv; memcpy(&dv, &v, sizeof dv < sizeof v ? sizeof dv : sizeof v);
+        char f[32], buf[256];
+        snprintf(f, sizeof f, "%%%s%s%s%c", fl.c_str(), have_w ? "*" : "", have_p ? ".*" : "", conv);
+        int k = have_w && have_p ? snprintf(buf, sizeof buf, f, width, prec, dv) : have_w ? snprintf(buf, sizeof buf, f, width, dv) : have_p ? snprintf(buf, sizeof buf, f, prec, dv) : snprintf(buf, sizeof buf, f, dv);
+        for (int i = 0; i < k && i < (int)sizeof buf - 1; i++) o->push_back((unsigned char)buf[i]);
+        break;
+    }
+    default: return false;
+    }
+    return true;
+}
+
+/* line output with wrapping at `width` (0: none) */
+struct emitter {
+    std::u16string out, line;
+    unsigned width;
+    void ch(char16_t c)
+    {
+        line.push_back(c);
+        if (width && line.size() >= width) wrap();
+    }
+    void wrap()
+    {
+        size_t k = line.rfind(u' ');
+        if (k == std::u16string::npos) { out += line; out += u"\r\n"; line.clear(); return; }
+        size_t e = k; while (e > 0 && line[e - 1] == u' ') e--;
+        out.append(line, 0, e); out += u"\r\n";
+        line.erase(0, k + 1);
+    }
+    void str(const std::u16string &s) { for (char16_t c : s) ch(c); }
+    void hard(const char16_t *brk) { out += line; line.clear(); out += brk; }
+    std::u16string done() { out += line; line.clear(); return out; }
+};
+
+/* returns false with *err */
+bool format(const std::u16string &msg, DWORD flags, const args_t *a, bool narrow, std::u16string *res, DWORD *err)
+{
+    unsigned w = flags & F_WIDTH;
+    emitter em; em.width = w == F_WIDTH ? 0 : w;
+    unsigned last = 0;
+    const char16_t *p = msg.c_str();
+    while (*p) {
+        char16_t c = *p;
+        if (c == u'\r' || c == u'\n') {   /* a regular line break */
+            if (c == u'\r' && p[1] == u'\n') p++;
+            p++;
+            if (w) em.ch(u' '); else em.hard(u"\r\n");
+            continue;
+        }
+        if (c != u'%') { em.ch(c); p++; continue; }
+        char16_t d = p[1];
+        if (!d) { *err = ERROR_INVALID_PARAMETER; return false; }
+        if (d == u'0') break;
+        if (d == u'n') { em.hard(u"\r\n"); p += 2; continue; }
+        if (d == u'r') { em.hard(u"\r"); p += 2; continue; }
+        if (d == u't') { em.ch(u'\t'); p += 2; continue; }
+        if (flags & F_IGNORE) { em.ch(u'%'); em.ch(d); p += 2; continue; }
+        if (d >= u'1' && d <= u'9') {
+            unsigned n = d - u'0';
+            p += 2;
+            if (*p >= u'0' && *p <= u'9') n = n * 10 + (*p++ - u'0');
+            if (!a) { *err = ERROR_INVALID_PARAMETER; return false; }
+            std::u16string ins;
+            if (!format_insert(p, n, *a, &last, narrow, &ins)) { *err = ERROR_INVALID_PARAMETER; return false; }
+            em.str(ins);
+            continue;
+        }
+        em.ch(d);   /* %% %. %! %space and any other character */
+        p += 2;
+    }
+    *res = em.done();
+    return true;
+}
+
+std::u16string widen(const char *s, bool utf8)
+{
+    std::u16string r;
+    if (!utf8) { for (; *s; s++) r.push_back((unsigned char)*s); return r; }
+    WCHAR *w = tt_u2w(s, -1);
+    for (WCHAR *p = w; p && *p; p++) r.push_back(*p);
+    free(w);
+    return r;
+}
+
+/* the common body: returns the TCHAR count, or 0 with the last error set */
+DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *buf, DWORD size, void *va, bool narrow)
+{
+    if (flags & F_ALLOCATE) { if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; } *(void **)buf = nullptr; }
+    if (!(flags & (F_STRING | F_HMODULE | F_SYSTEM))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    std::u16string msg;
+    if (flags & F_STRING) {
+        if (!src) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (narrow) msg = widen((const char *)src, true);
+        else for (const char16_t *w = (const char16_t *)src; *w; w++) msg.push_back(*w);
+    } else {
+        DWORD e = E_MR_MID_NOT_FOUND;
+        bool found = false;
+        if (flags & F_HMODULE) {
+            bool ascii_table; const char *ascii;
+            e = module_message((HMODULE)src, id, lang, &msg, &ascii_table, &ascii);
+            if (!e) { found = true; if (ascii) msg = widen(ascii, false); }
+        }
+        if (!found && (flags & F_SYSTEM)) {
+            if (!english_ok(lang)) e = E_RES_LANG;
+            else if (const char *s = system_message(id)) { msg = widen(s, false); found = true; }
+            else e = E_MR_MID_NOT_FOUND;
+        }
+        if (!found) { tt_set_last_error(e); return 0; }
+    }
+    args_t a;
+    const args_t *ap = nullptr;
+    if (va) {
+        a.slots = (flags & F_ARRAY) ? (const ULONG_PTR *)va : *(const ULONG_PTR *const *)va;   /* a va_list is a pointer to the slots */
+        ap = &a;
+    }
+    std::u16string res; DWORD err;
+    if (!format(msg, flags, ap, narrow, &res, &err)) { tt_set_last_error(err); return 0; }
+    std::string nres;
+    size_t len = res.size();
+    if (narrow) { char *s = tt_w2u((const WCHAR *)res.c_str(), (int)res.size()); nres = s ? s : ""; free(s); len = nres.size(); }
+    if (!len) { tt_set_last_error(E_NO_WORK); return 0; }
+    size_t unit = narrow ? 1 : 2;
+    if (flags & F_ALLOCATE) {
+        size_t n = len + 1 > size ? len + 1 : size;
+        void *p = tt_local_alloc(n * unit, true);
+        if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        memcpy(p, narrow ? (const void *)nres.c_str() : (const void *)res.c_str(), (len + 1) * unit);
+        *(void **)buf = p;
+        return (DWORD)len;
+    }
+    if (len + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    memcpy(buf, narrow ? (const void *)nres.c_str() : (const void *)res.c_str(), (len + 1) * unit);
+    return (DWORD)len;
+}
+}
+
+static WINAPI DWORD tt_FormatMessageA(DWORD flags, LPCVOID src, DWORD id, DWORD lang, LPSTR buf, DWORD size, void *args)
+{ return format_message(flags, src, id, lang, buf, size, args, true); }
+static WINAPI DWORD tt_FormatMessageW(DWORD flags, LPCVOID src, DWORD id, DWORD lang, LPWSTR buf, DWORD size, void *args)
+{ return format_message(flags, src, id, lang, buf, size, args, false); }
+
+TT_EXPORTS("kernel32", formatmsg, TT_X(FormatMessageA), TT_X(FormatMessageW))

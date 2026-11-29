@@ -1802,19 +1802,37 @@ static uint8_t *res_root(HMODULE h)
     IMAGE_DATA_DIRECTORY *rd = &nt_headers(base)->OptionalHeader.DataDirectory[2];
     return rd->Size ? base + rd->VirtualAddress : NULL;
 }
+/* Languages: a specific language matches exactly, then by primary language, then a neutral
+ * resource; otherwise ERROR_RESOURCE_LANG_NOT_FOUND. Language 0 (LANG_NEUTRAL/SUBLANG_NEUTRAL,
+ * FindResource) takes neutral, then the user's language (en-US here), any English one, then the
+ * first. */
 static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
 {
-    (void)lang;
     uint8_t *root = res_root(h);
     if (!root) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL; }
     RES_ENTRY *e = res_find(root, (RES_DIR *)root, type);
-    if (!e || !(e->OffsetToData & 0x80000000)) return NULL;
+    if (!e || !(e->OffsetToData & 0x80000000)) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL; }
     e = res_find(root, (RES_DIR *)(root + (e->OffsetToData & 0x7FFFFFFF)), name);
-    if (!e || !(e->OffsetToData & 0x80000000)) return NULL;
+    if (!e || !(e->OffsetToData & 0x80000000)) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL; }
     RES_DIR *ld = (RES_DIR *)(root + (e->OffsetToData & 0x7FFFFFFF));
-    if (ld->NumberOfNamedEntries + ld->NumberOfIdEntries == 0) return NULL;
-    RES_ENTRY *le = (RES_ENTRY *)(ld + 1);   /* first language */
-    return root + le->OffsetToData;
+    int n = ld->NumberOfNamedEntries + ld->NumberOfIdEntries;
+    RES_ENTRY *le = (RES_ENTRY *)(ld + 1);
+    if (!n) { tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL; }
+    auto find_lang = [&](auto pred) -> RES_ENTRY * { for (int i = 0; i < n; i++) if (!(le[i].Name & 0x80000000) && pred((WORD)le[i].Name)) return &le[i]; return nullptr; };
+    RES_ENTRY *hit = nullptr;
+    if (lang && (lang & 0x3FF) != 0 /* a specific language */) {
+        hit = find_lang([&](WORD l) { return l == lang; });
+        if (!hit) hit = find_lang([&](WORD l) { return (l & 0x3FF) == (lang & 0x3FF); });
+        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
+        if (!hit) { tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL; }
+    } else {
+        hit = find_lang([&](WORD l) { return l == lang; });
+        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
+        if (!hit) hit = find_lang([](WORD l) { return l == 0x409; });
+        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 9; });
+        if (!hit) hit = &le[0];
+    }
+    return root + hit->OffsetToData;
 }
 static WINAPI HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
 static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type)

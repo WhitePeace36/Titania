@@ -1271,27 +1271,6 @@ static WINAPI BOOL tt_GetConsoleSelectionInfo(void *info)
     return TRUE;
 }
 
-static WINAPI DWORD tt_FormatMessageA(DWORD flags, LPCVOID src, DWORD id, DWORD lang, LPSTR buf, DWORD size, void *args)
-{
-    (void)src; (void)lang; (void)args;
-    char msg[128]; snprintf(msg, sizeof msg, "Error %u.\r\n", id);
-    size_t l = strlen(msg);
-    if (flags & 0x100 /* ALLOCATE_BUFFER */) { char *p = ((char*)tt_LocalAlloc(0, l + 1)); memcpy(p, msg, l + 1); *(char **)buf = p; return (DWORD)l; }
-    if (size <= l) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(buf, msg, l + 1);
-    return (DWORD)l;
-}
-static WINAPI DWORD tt_FormatMessageW(DWORD flags, LPCVOID src, DWORD id, DWORD lang, LPWSTR buf, DWORD size, void *args)
-{
-    (void)src; (void)lang; (void)args;
-    char msg[128]; snprintf(msg, sizeof msg, "Error %u.\r\n", id);
-    WCHAR *w = tt_u2w(msg, -1); size_t l = tt_wcslen(w);
-    if (flags & 0x100) { WCHAR *p = ((WCHAR*)tt_LocalAlloc(0, (l + 1) * 2)); memcpy(p, w, (l + 1) * 2); *(WCHAR **)buf = p; free(w); return (DWORD)l; }
-    if (size <= l) { free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(buf, w, (l + 1) * 2); free(w);
-    return (DWORD)l;
-}
-
 /* ------------------------------------------------------------------ misc */
 
 static WINAPI void *tt_EncodePointer(void *p) { return p; }
@@ -1414,7 +1393,6 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(SetConsoleCtrlHandler), TT_X(GetConsoleMode), TT_X(SetConsoleMode),
     TT_X(GetConsoleWindow), TT_X(AllocConsole), TT_X(FreeConsole), TT_X(AttachConsole),
     TT_X(GetConsoleSelectionInfo),
-    TT_X(FormatMessageA), TT_X(FormatMessageW),
     TT_X(EncodePointer), TT_X(DecodePointer), TT_X(EncodeSystemPointer), TT_X(DecodeSystemPointer), TT_X(RtlEncodePointer), TT_X(RtlDecodePointer),
     TT_X(RtlCaptureStackBackTrace), TT_X(RtlZeroMemory), TT_X(RtlFillMemory), TT_X(RtlMoveMemory), TT_X(RtlCopyMemory), TT_X(RtlCompareMemory),
     TT_X(RtlInitUnicodeString), TT_X(QueryThreadCycleTime), TT_X(QueryProcessCycleTime), TT_X(GetSystemFirmwareTable),

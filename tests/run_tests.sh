@@ -361,6 +361,7 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
     run "mfsession playback (FFmpeg: source resolver, media source, decoder/converter MFTs, session into sample grabbers, pause/seek/stop/rate, audio renderer, video renderer)" "MFSESSION MEDIA OK" \
         env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfsession.exe media
 else skip "mfsession playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]

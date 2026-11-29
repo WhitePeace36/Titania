@@ -468,6 +468,9 @@ static void test_error_maps()
     unsigned long n = std::_Winerror_message(2, buf, sizeof buf);
     unsigned long nf = FormatMessageA(0x1000 | 0x200, nullptr, 2, 0, fm, sizeof fm, nullptr);
     CHECK(n > 0 && n <= nf && !memcmp(buf, fm, n) && buf[n] == 0 && buf[n - 1] != '\n');
+    CHECK(!strcmp(buf, "The system cannot find the file specified."));   /* the system message table, Windows wording */
+    CHECK(std::_Winerror_message(5, buf, sizeof buf) == 17 && !strcmp(buf, "Access is denied."));
+    CHECK(std::_Winerror_message(3044, buf, sizeof buf) == 0);           /* no such message */
     memset(buf, 'a', sizeof buf);                         /* too small: 0, buffer untouched */
     CHECK(std::_Winerror_message(2, buf, 2) == 0 && buf[0] == 'a');
 }

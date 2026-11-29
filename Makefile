@@ -118,7 +118,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession repaint
+TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession repaint formatmsg
 TEST_LIBS := -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -188,6 +188,12 @@ $(BUILD)/tests/display.exe: tests/display.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lcfgmgr32
 $(BUILD)/tests/filedlg.exe: tests/filedlg.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lcomdlg32 -lshell32
+# FormatMessage: a message table in two languages (windmc)
+$(BUILD)/tests/formatmsg.exe: tests/formatmsg.c tests/formatmsg.mc | $(BUILD)/tests
+	mkdir -p $(BUILD)/tests/formatmsg_mc
+	$(WINDRES:windres=windmc) -h $(BUILD)/tests/formatmsg_mc -r $(BUILD)/tests/formatmsg_mc tests/formatmsg.mc
+	$(WINDRES) -I $(BUILD)/tests/formatmsg_mc -o $(BUILD)/tests/formatmsg_rc.o $(BUILD)/tests/formatmsg_mc/formatmsg.rc
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/formatmsg_rc.o $(TEST_LIBS)
 # the image cache: a DLL above its size threshold
 $(BUILD)/tests/imgcache.exe: tests/imgcache.c $(BUILD)/tests/imgcache_dll.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
