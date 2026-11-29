@@ -4,6 +4,60 @@
 #include <windows.h>
 static int ok = 1;
 #define CHECK(c, ...) do { if (!(c)) { ok = 0; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
+/* RegNotifyChangeKeyValue: one-shot, filters, subtrees, deletion, synchronous waits */
+static HKEY sync_key;
+static DWORD WINAPI later_set(void *arg) { (void)arg; Sleep(150); DWORD v = 7; RegSetValueExW(sync_key, L"Late", 0, REG_DWORD, (BYTE *)&v, 4); return 0; }
+static void test_notify(void)
+{
+    HKEY root, child;
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaNotify");
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNotify", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &root, NULL) == 0, "notify root");
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    DWORD v = 1;
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_SUCCESS, "notify async");
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "notify: no change yet");
+    RegSetValueExW(root, L"A", 0, REG_DWORD, (BYTE *)&v, 4);
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "notify: value set signals");
+    RegSetValueExW(root, L"A", 0, REG_DWORD, (BYTE *)&v, 4);
+    CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "notify is one-shot");
+    /* filters: a name watch ignores values, sees new subkeys */
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_NAME, ev, TRUE) == ERROR_SUCCESS, "notify name");
+    RegSetValueExW(root, L"B", 0, REG_DWORD, (BYTE *)&v, 4);
+    CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "name watch ignores values");
+    RegCreateKeyExW(root, L"Child", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &child, NULL);
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "name watch sees a new subkey");
+    /* subtrees */
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_SUCCESS, "notify no subtree");
+    RegSetValueExW(child, L"C", 0, REG_DWORD, (BYTE *)&v, 4);
+    CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "without bWatchSubtree a child change is ignored");
+    RegDeleteValueW(root, L"B");
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "deleting a value signals");
+    CHECK(RegNotifyChangeKeyValue(root, TRUE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_SUCCESS, "notify subtree");
+    RegSetValueExW(child, L"C", 0, REG_DWORD, (BYTE *)&v, 4);
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "subtree watch sees a child change");
+    /* deleting the watched key completes its notification */
+    CHECK(RegNotifyChangeKeyValue(child, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_SUCCESS, "notify child");
+    RegDeleteKeyW(root, L"Child");
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "deleting the key signals");
+    RegCloseKey(child);
+    /* synchronous */
+    sync_key = root;
+    HANDLE t = CreateThread(NULL, 0, later_set, NULL, 0, NULL);
+    DWORD t0 = GetTickCount();
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_LAST_SET, NULL, FALSE) == ERROR_SUCCESS, "notify sync");
+    CHECK(GetTickCount() - t0 >= 100, "sync notify waited for the change");
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    /* errors */
+    CHECK(RegNotifyChangeKeyValue((HKEY)0x1234, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_INVALID_HANDLE, "notify bad key");
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, 0, ev, TRUE) == ERROR_INVALID_PARAMETER, "notify no filter");
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, 0x100, ev, TRUE) == ERROR_INVALID_PARAMETER, "notify bad filter");
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_LAST_SET, NULL, TRUE) == ERROR_INVALID_PARAMETER, "notify async without event");
+    CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_LAST_SET, (HANDLE)0x5678, TRUE) == ERROR_INVALID_HANDLE, "notify bad event");
+    RegCloseKey(root);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaNotify");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaNotify");
+    CloseHandle(ev);
+}
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strcmp(argv[1], "verify")) {   /* second process: values written by the first must persist */
@@ -55,6 +109,7 @@ int main(int argc, char **argv) {
     r = RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString", RRF_RT_REG_SZ, NULL, cpu, &len);
     CHECK(r == 0, "CPU name %ld", r);
     printf("ProductName=%s, CPU=%s\n", prod, cpu);
+    test_notify();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

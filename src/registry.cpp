@@ -11,6 +11,8 @@
  *   code page (UTF-8), as Windows does.
  * - System keys games query (Windows version, CPU, DirectX) are seeded and refreshed from the
  *   host at startup.
+ * - RegNotifyChangeKeyValue watches keys (and subtrees) for name, value and security changes made
+ *   in this process; notifications are one-shot, as on Windows.
  */
 #include "titania.h"
 #include <map>
@@ -80,6 +82,34 @@ uint64_t now_ft() { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); retu
 
 void touch(Key *k) { k->write_time = now_ft(); reg.dirty[k->hive] = true; }
 
+/* ---- change notifications (RegNotifyChangeKeyValue); reg.lock held ---- */
+enum : DWORD { NOTIFY_NAME = 1, NOTIFY_ATTRIBUTES = 2, NOTIFY_LAST_SET = 4, NOTIFY_SECURITY = 8 };
+struct Watch { Key *key; bool subtree; DWORD filter; tt_object *event; };
+std::vector<Watch> watches;
+void fire(size_t i)
+{
+    tt_object *ev = watches[i].event;
+    watches.erase(watches.begin() + (long)i);
+    pthread_mutex_lock(&tt_sync_lock);
+    tt_event_set_locked(ev);
+    pthread_mutex_unlock(&tt_sync_lock);
+    tt_object_release(ev);
+}
+void notify(Key *k, DWORD what)
+{
+    for (size_t i = 0; i < watches.size();) {
+        const Watch &w = watches[i];
+        bool hit = false;
+        if (w.filter & what) {
+            if (w.key == k) hit = true;
+            else if (w.subtree) for (Key *a = k->parent; a && !hit; a = a->parent) hit = a == w.key;
+        }
+        if (hit) fire(i); else i++;
+    }
+}
+/* a deleted key completes every notification pending on it */
+void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watches[i].key == k) fire(i); else i++; }
+
 Key *child(Key *k, const u16 &name, bool create, bool *created = nullptr)
 {
     u16 l = lower(name);
@@ -90,6 +120,7 @@ Key *child(Key *k, const u16 &name, bool create, bool *created = nullptr)
     c->name = name; c->parent = k; c->hive = k->hive; c->write_time = now_ft();
     k->children[l] = c;
     reg.dirty[k->hive] = true;
+    notify(k, NOTIFY_NAME);
     if (created) *created = true;
     return c;
 }
@@ -113,6 +144,7 @@ Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr)
 
 void free_tree(Key *k)
 {
+    notify_deleted(k);
     for (auto &c : k->children) free_tree(c.second);
     k->children.clear();
     k->values.clear();
@@ -471,6 +503,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     }
     k->values[lower(v.name)] = std::move(v);
     touch(k);
+    notify(k, NOTIFY_LAST_SET);
     return ERROR_SUCCESS;
 }
 
@@ -569,6 +602,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree)
     if (tree && k == p) {   /* RegDeleteTree(h, NULL): delete contents, keep key */
         for (auto &c : k->children) free_tree(c.second);
         k->children.clear(); k->values.clear(); touch(k);
+        notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
         return ERROR_SUCCESS;
     }
     if (!k->parent) return ERROR_ACCESS_DENIED;
@@ -576,6 +610,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree)
     parent->children.erase(lower(k->name));
     free_tree(k);
     touch(parent);
+    notify(parent, NOTIFY_NAME);
     return ERROR_SUCCESS;
 }
 
@@ -639,7 +674,7 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
     tt::ScopedLock l(reg.lock);
     Key *key = key_of(k); if (!key) return ERROR_INVALID_HANDLE;
     if (!key->values.erase(lower(n ? u16((const char16_t *)n) : u16()))) return ERROR_FILE_NOT_FOUND;
-    touch(key); return ERROR_SUCCESS;
+    touch(key); notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { u16 s = from_a(n); return tt_RegDeleteValueW(k, (LPCWSTR)s.c_str()); }
 static WINAPI LONG tt_RegDeleteKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n)
@@ -699,10 +734,38 @@ static WINAPI LONG tt_RegOpenKeyTransactedA(HANDLE k, LPCSTR sub, DWORD opt, DWO
 { (void)tx; (void)ext; return tt_RegOpenKeyExA(k, sub, opt, sam, out); }
 static WINAPI LONG tt_RegDeleteKeyTransactedW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r, HANDLE tx, void *ext)
 { (void)tx; (void)ext; return tt_RegDeleteKeyExW(k, sub, sam, r); }
+/* RegNotifyChangeKeyValue: asynchronous calls signal the event once; synchronous ones block until a change */
+static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filter, HANDLE event, BOOL async)
+{
+    if ((filter & ~(0xFu | 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) || !(filter & 0xF)) return ERROR_INVALID_PARAMETER;
+    if (async && !event) return ERROR_INVALID_PARAMETER;
+    HANDLE own = nullptr;
+    if (!async) {
+        typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, LPCWSTR);
+        own = ((ce_t)tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr);
+        if (!own) return ERROR_NOT_ENOUGH_MEMORY;
+        event = own;
+    }
+    tt::Ref ev = tt::handle(event, TT_OBJ_EVENT);
+    if (!ev) return ERROR_INVALID_HANDLE;
+    {
+        tt::ScopedLock l(reg.lock);
+        Key *key = key_of(k);
+        if (!key || key->deleted) { if (own) tt_handle_close(own); return key ? ERROR_KEY_DELETED : ERROR_INVALID_HANDLE; }
+        watches.push_back({ key, subtree != FALSE, filter & 0xF, ev.release() });
+    }
+    if (own) {
+        typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+        ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(own, 0xFFFFFFFF);
+        tt_handle_close(own);
+    }
+    return ERROR_SUCCESS;
+}
+
 TT_EXPORTS("advapi32", registry_tx,
     TT_X(RegCreateKeyTransactedW), TT_X(RegCreateKeyTransactedA), TT_X(RegOpenKeyTransactedW), TT_X(RegOpenKeyTransactedA),
     TT_X(RegDeleteKeyTransactedW))
-TT_EXPORTS("advapi32", registry,
+TT_EXPORTS("advapi32", registry, TT_X(RegNotifyChangeKeyValue),
     TT_X(RegOpenKeyExW), TT_X(RegOpenKeyExA), TT_X(RegOpenKeyW), TT_X(RegOpenKeyA), TT_X(RegCreateKeyExW), TT_X(RegCreateKeyExA),
     TT_X(RegCreateKeyW), TT_X(RegCreateKeyA), TT_X(RegCloseKey), TT_X(RegFlushKey), TT_X(RegOpenCurrentUser), TT_X(RegOverridePredefKey),
     TT_X(RegDisablePredefinedCache), TT_X(RegQueryValueExW), TT_X(RegQueryValueExA), TT_X(RegQueryValueW), TT_X(RegQueryValueA),
