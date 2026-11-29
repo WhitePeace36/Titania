@@ -308,13 +308,16 @@ struct NMLVCUSTOMDRAW_ { NMCUSTOMDRAW_ nmcd; COLORREF clrText, clrTextBk; int iS
 enum { LVIF_TEXT = 1, LVIF_IMAGE = 2, LVIF_PARAM = 4, LVIF_STATE = 8, LVIF_INDENT = 0x10, LVIF_NORECOMPUTE = 0x800, LVIF_DI_SETITEM = 0x1000 };
 enum { LVIS_FOCUSED = 1, LVIS_SELECTED = 2, LVIS_CUT = 4, LVIS_DROPHILITED = 8, LVIS_OVERLAYMASK = 0xF00, LVIS_STATEIMAGEMASK = 0xF000 };
 enum { LVS_TYPEMASK = 3, LVS_SINGLESEL = 4, LVS_SHOWSELALWAYS = 8, LVS_SORTASCENDING = 0x10, LVS_SORTDESCENDING = 0x20, LVS_OWNERDATA = 0x1000,
-       LVS_NOSCROLL = 0x2000, LVS_NOCOLUMNHEADER = 0x4000, LVS_NOSORTHEADER = 0x8000 };
+       LVS_NOSCROLL = 0x2000, LVS_NOCOLUMNHEADER = 0x4000, LVS_NOSORTHEADER = 0x8000, LVS_EDITLABELS = 0x200 };
 enum { LV_ICON = 0, LV_REPORT = 1, LV_SMALLICON = 2, LV_LIST = 3 };
 enum { LVS_EX_GRIDLINES = 1, LVS_EX_SUBITEMIMAGES = 2, LVS_EX_CHECKBOXES = 4, LVS_EX_FULLROWSELECT = 0x20 };
 enum { LVCF_FMT = 1, LVCF_WIDTH = 2, LVCF_TEXT = 4, LVCF_SUBITEM = 8, LVCF_IMAGE = 0x10, LVCF_ORDER = 0x20 };
 enum { LVHT_NOWHERE = 1, LVHT_ONITEMICON = 2, LVHT_ONITEMLABEL = 4, LVHT_ONITEMSTATEICON = 8, LVHT_ABOVE = 8, LVHT_BELOW = 0x10, LVHT_TORIGHT = 0x20, LVHT_TOLEFT = 0x40 };
 enum { LVN_ITEMCHANGING = -100, LVN_ITEMCHANGED = -101, LVN_INSERTITEM = -102, LVN_DELETEITEM = -103, LVN_DELETEALLITEMS = -104, LVN_COLUMNCLICK = -108,
-       LVN_BEGINDRAG = -109, LVN_BEGINRDRAG = -111, LVN_ITEMACTIVATE = -114, LVN_GETDISPINFOA = -150, LVN_GETDISPINFOW = -177, LVN_KEYDOWN = -155 };
+       LVN_BEGINDRAG = -109, LVN_BEGINRDRAG = -111, LVN_ITEMACTIVATE = -114, LVN_GETDISPINFOA = -150, LVN_GETDISPINFOW = -177, LVN_KEYDOWN = -155,
+       LVN_BEGINLABELEDITA = -105, LVN_ENDLABELEDITA = -106, LVN_BEGINLABELEDITW = -175, LVN_ENDLABELEDITW = -176 };
+struct LVINSERTMARK_ { UINT cbSize; DWORD dwFlags; int iItem; DWORD dwReserved; };
+constexpr UINT_PTR EDIT_TIMER = 0x7F11;
 enum { NM_CLICK = -2, NM_DBLCLK = -3, NM_RETURN = -4, NM_RCLICK = -5, NM_RDBLCLK = -6, NM_SETFOCUS = -7, NM_KILLFOCUS = -8, NM_CUSTOMDRAW = -12 };
 
 struct lv_sub { std::u16string text; bool cb = false; int image = 0; };
@@ -336,6 +339,9 @@ struct listview {
     UINT cbmask = 0;                   /* LVM_SETCALLBACKMASK */
     POINT down = {}; int down_item = -1;
     std::u16string search; uint64_t search_time = 0;
+    HWND edit = nullptr; int edit_item = -1, click_item = -1;   /* label editing; a click on the selected label starts it */
+    LVINSERTMARK_ mark_im = { sizeof(LVINSERTMARK_), 0, -1, 0 };
+    COLORREF mark_color = 0;
 };
 listview *lv_get(HWND h) { tt_window *w = tt_window_get(h); return w && w->extra ? *(listview **)w->extra : nullptr; }
 DWORD lv_style(listview *v) { return style_of(v->hwnd); }
@@ -973,6 +979,7 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
     }
     if (cd_items && (r & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) { cd.nmcd.dwDrawStage = 0x10002 /* CDDS_ITEMPOSTPAINT */; cd.iSubItem = 0; cd.nmcd.rc = bounds(v, i); lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
 }
+bool mark_rect(listview *v, RECT *out);
 void paint(listview *v, HDC dc)
 {
     gdi g(dc);
@@ -1000,6 +1007,8 @@ void paint(listview *v, HDC dc)
             for (int y = c.top + rh - 1; y < c.bottom; y += rh) g.line(c.left, y, c.right, y + 1, gc);
         }
     }
+    RECT mr;
+    if (mark_rect(v, &mr)) g.fill_color(mr, v->mark_color);
     if (r & 0x10 /* CDRF_NOTIFYPOSTPAINT */) { cd.nmcd.dwDrawStage = 2 /* CDDS_POSTPAINT */; lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
     g.select(of);
 }
@@ -1032,10 +1041,63 @@ void click(listview *v, POINT pt, bool right)
     else if (multi && shift && valid(v, v->mark)) { select_range(v, v->mark, i); set_state(v, i, LVIS_FOCUSED, LVIS_FOCUSED); }
     else { select_only(v, i); v->mark = i; }
 }
+/* label editing: LVN_BEGINLABELEDIT may refuse; LVN_ENDLABELEDIT gets the new text (NULL when cancelled)
+ * and a non-zero answer keeps it */
+void end_edit(listview *v, bool cancel)
+{
+    if (!v->edit) return;
+    HWND e = v->edit; int i = v->edit_item;
+    v->edit = nullptr; v->edit_item = -1;
+    bool had_focus = get_focus() == e;
+    std::u16string t = label_edit_finish(e);
+    if (had_focus || !get_focus()) set_focus(v->hwnd);
+    NMLVDISPINFOW_ di = {};
+    di.item.mask = LVIF_PARAM | LVIF_STATE | LVIF_TEXT; di.item.iItem = i; di.item.stateMask = ~0u;
+    if (valid(v, i)) { di.item.state = state_of(v, i); if (!owner_data(v)) di.item.lParam = v->items[(size_t)i].lparam; }
+    std::vector<WCHAR> wbuf(t.size() + 1); std::vector<char> abuf(t.size() * 3 + 1);
+    if (!cancel) {
+        if (v->unicode_notify) { text_out(t, wbuf.data(), (int)wbuf.size(), false); di.item.pszText = wbuf.data(); di.item.cchTextMax = (int)wbuf.size(); }
+        else { text_out(t, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
+    }
+    LRESULT r = lv_notify(v, &di.hdr, v->unicode_notify ? LVN_ENDLABELEDITW : LVN_ENDLABELEDITA);
+    if (!cancel && r && valid(v, i) && !owner_data(v) && !v->items[(size_t)i].cb) { v->items[(size_t)i].text = t; redraw(v); }
+}
+HWND edit_label(listview *v, int i)
+{
+    kill_timer(v->hwnd, EDIT_TIMER);
+    if (v->edit) end_edit(v, true);
+    if (!valid(v, i)) return nullptr;
+    set_focus(v->hwnd);
+    std::u16string t = item_text(v, i, 0);
+    NMLVDISPINFOW_ di = {};
+    di.item.mask = LVIF_PARAM | LVIF_STATE | LVIF_TEXT; di.item.iItem = i; di.item.stateMask = ~0u; di.item.state = state_of(v, i);
+    if (!owner_data(v)) di.item.lParam = v->items[(size_t)i].lparam;
+    WCHAR wbuf[1024]; char abuf[1024];
+    text_out(t, v->unicode_notify ? (void *)wbuf : (void *)abuf, 1024, !v->unicode_notify);
+    di.item.pszText = v->unicode_notify ? (void *)wbuf : (void *)abuf; di.item.cchTextMax = 1024;
+    if (lv_notify(v, &di.hdr, v->unicode_notify ? LVN_BEGINLABELEDITW : LVN_BEGINLABELEDITA)) return nullptr;
+    if (!valid(v, i)) return nullptr;
+    RECT r = part(v, i, 2 /* LVIR_LABEL */);
+    v->edit = label_edit_create(v->hwnd, t, r, v->font, false);
+    v->edit_item = v->edit ? i : -1;
+    return v->edit;
+}
+/* the insert mark: a two-pixel bar before or after an item (along the rows in report and list views) */
+bool mark_rect(listview *v, RECT *out)
+{
+    int i = v->mark_im.iItem;
+    if (!valid(v, i)) return false;
+    RECT b = bounds(v, i);
+    bool after = v->mark_im.dwFlags & 1 /* LVIM_AFTER */;
+    if (view(v) == LV_REPORT || view(v) == LV_LIST) { int y = after ? b.bottom : b.top; *out = { b.left, y - 1, b.right, y + 1 }; }
+    else { int x = after ? b.right : b.left; *out = { x - 1, b.top, x + 1, b.bottom }; }
+    return true;
+}
 void key(listview *v, WPARAM vk)
 {
     NMLVKEYDOWN_ kd = {}; kd.wVKey = (WORD)vk;
     lv_notify(v, &kd.hdr, LVN_KEYDOWN);
+    if (vk == 0x71 /* VK_F2 */ && (lv_style(v) & LVS_EDITLABELS)) { if (valid(v, v->focus)) edit_label(v, v->focus); return; }
     int n = count(v);
     if (!n) return;
     int cur = valid(v, v->focus) ? v->focus : -1, nw = cur;
@@ -1152,8 +1214,14 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0100: key(v, wp); return 0;
     case 0x0102: type_ahead(v, (WCHAR)wp); return 0;
     case 0x0201: case 0x0204: {   /* WM_LBUTTONDOWN, WM_RBUTTONDOWN */
+        kill_timer(h, EDIT_TIMER);
         set_focus(h);
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
+        {   /* a plain click on the label of the selected, focused item may start editing it */
+            UINT f0; int i0 = hittest(v, pt, &f0, nullptr);
+            v->click_item = m == 0x0201 && valid(v, i0) && (f0 & LVHT_ONITEMLABEL) && (state_of(v, i0) & (LVIS_SELECTED | LVIS_FOCUSED)) == (LVIS_SELECTED | LVIS_FOCUSED)
+                            && !key_down(0x10) && !key_down(0x11) ? i0 : -1;
+        }
         click(v, pt, m == 0x0204);
         UINT f; v->down = pt; v->down_item = hittest(v, pt, &f, nullptr); v->dragging = false;
         set_capture(h);
@@ -1175,10 +1243,15 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!was || v->dragging) { v->dragging = false; return m == 0x0205 ? defproc(h, m, wp, lp) : 0; }
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         UINT f; int sub; int i = hittest(v, pt, &f, &sub);
+        if (m == 0x0202 && i >= 0 && i == v->click_item && (f & LVHT_ONITEMLABEL) && (lv_style(v) & LVS_EDITLABELS)) {
+            UI("user32", GetDoubleClickTime, UINT (WINAPI *)(void));
+            set_timer(h, EDIT_TIMER, GetDoubleClickTime_());   /* unless a double click follows */
+        }
         activate(v, i, sub, pt, m == 0x0202 ? NM_CLICK : NM_RCLICK);
         return m == 0x0205 ? defproc(h, m, wp, lp) : 0;   /* WM_CONTEXTMENU follows a right click */
     }
     case 0x0203: case 0x0206: {   /* WM_LBUTTONDBLCLK, WM_RBUTTONDBLCLK */
+        kill_timer(h, EDIT_TIMER); v->click_item = -1;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         UINT f; int sub; int i = hittest(v, pt, &f, &sub);
         if (m == 0x0203 && i >= 0 && (f & LVHT_ONITEMSTATEICON) && (v->ex & LVS_EX_CHECKBOXES)) { toggle_check(v, i); return 0; }
@@ -1234,8 +1307,8 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1005: case 0x104B: return get_item(v, (LVITEMW_ *)lp, m == 0x1005);               /* LVM_GETITEMA/W */
     case 0x1006: case 0x104C: return set_item(v, (const LVITEMW_ *)lp, m == 0x1006);         /* LVM_SETITEMA/W */
     case 0x1007: case 0x104D: return insert_item(v, (const LVITEMW_ *)lp, m == 0x1007);      /* LVM_INSERTITEMA/W */
-    case 0x1008: return delete_item(v, (int)wp);                                               /* LVM_DELETEITEM */
-    case 0x1009: return delete_all(v);                                                         /* LVM_DELETEALLITEMS */
+    case 0x1008: if ((int)wp == v->edit_item) end_edit(v, true); return delete_item(v, (int)wp);                                               /* LVM_DELETEITEM */
+    case 0x1009: end_edit(v, true); return delete_all(v);                                                         /* LVM_DELETEALLITEMS */
     case 0x100A: return v->cbmask;                                                             /* LVM_GETCALLBACKMASK */
     case 0x100B: v->cbmask = (UINT)wp; return TRUE;                                            /* LVM_SETCALLBACKMASK */
     case 0x100C: return next_item(v, (int)wp, (UINT)UI_LOWORD(lp));                           /* LVM_GETNEXTITEM */
@@ -1278,7 +1351,45 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x1015: if ((int)wp > (int)lp) return FALSE; redraw(v); return TRUE;                 /* LVM_REDRAWITEMS */
     case 0x1016: if (!owner_data(v)) for (lv_item &it : v->items) it.placed = false; update_scroll(v); redraw(v); return TRUE;   /* LVM_ARRANGE */
-    case 0x1018: return 0;                                                                     /* LVM_GETEDITCONTROL: no label editing */
+    case 0x1018: return (LRESULT)v->edit;                                                      /* LVM_GETEDITCONTROL */
+    case 0x1017: case 0x1076: return (LRESULT)edit_label(v, (int)wp);                           /* LVM_EDITLABELA/W: -1 cancels */
+    case 0x10B3: end_edit(v, true); return 0;                                                  /* LVM_CANCELEDITLABEL */
+    case LABEL_EDIT_END: if ((HWND)lp == v->edit) end_edit(v, wp != 0); return 0;
+    case 0x0113:   /* WM_TIMER: the delayed start of editing after a click */
+        if (wp == EDIT_TIMER) { kill_timer(h, EDIT_TIMER); if ((lv_style(v) & LVS_EDITLABELS) && valid(v, v->click_item)) edit_label(v, v->click_item); v->click_item = -1; }
+        return 0;
+    case 0x10A6: {   /* LVM_SETINSERTMARK */
+        const LVINSERTMARK_ *im = (const LVINSERTMARK_ *)lp;
+        if (!im || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
+        RECT o; bool had = mark_rect(v, &o);
+        v->mark_im = *im;
+        if (had) invalidate_rect(h, o);
+        if (mark_rect(v, &o)) invalidate_rect(h, o);
+        return TRUE;
+    }
+    case 0x10A7: {   /* LVM_GETINSERTMARK */
+        LVINSERTMARK_ *im = (LVINSERTMARK_ *)lp;
+        if (!im || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
+        im->dwFlags = v->mark_im.dwFlags; im->iItem = v->mark_im.iItem; im->dwReserved = 0;
+        return TRUE;
+    }
+    case 0x10A8: {   /* LVM_INSERTMARKHITTEST: the item nearest to the point, and its side */
+        const POINT *pt = (const POINT *)wp; LVINSERTMARK_ *im = (LVINSERTMARK_ *)lp;
+        if (!pt || !im || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
+        int best = -1; long bestd = 0x7FFFFFFF;
+        bool rows = view(v) == LV_REPORT || view(v) == LV_LIST;
+        for (int i = 0; i < count(v); i++) {
+            RECT b = bounds(v, i);
+            long cx = (b.left + b.right) / 2 - pt->x, cy = (b.top + b.bottom) / 2 - pt->y, d = cx * cx + cy * cy;
+            if (d < bestd) { bestd = d; best = i; }
+        }
+        im->iItem = best; im->dwFlags = 0;
+        if (best >= 0) { RECT b = bounds(v, best); if (rows ? pt->y >= (b.top + b.bottom) / 2 : pt->x >= (b.left + b.right) / 2) im->dwFlags = 1; }
+        return best >= 0;
+    }
+    case 0x10A9: { RECT r; if (!lp || !mark_rect(v, &r)) return FALSE; *(RECT *)lp = r; return TRUE; }   /* LVM_GETINSERTMARKRECT */
+    case 0x10AA: { COLORREF o = v->mark_color; v->mark_color = (COLORREF)lp; RECT r; if (mark_rect(v, &r)) invalidate_rect(h, r); return o; }   /* LVM_SETINSERTMARKCOLOR */
+    case 0x10AB: return v->mark_color;   /* LVM_GETINSERTMARKCOLOR */
     case 0x1019: case 0x105F: return get_column(v, (int)wp, (LVCOLUMNW_ *)lp, m == 0x1019);  /* LVM_GETCOLUMNA/W */
     case 0x101A: case 0x1060: return set_column(v, (int)wp, (const LVCOLUMNW_ *)lp, m == 0x101A);   /* LVM_SETCOLUMNA/W */
     case 0x101B: case 0x1061: return insert_column(v, (int)wp, (const LVCOLUMNW_ *)lp, m == 0x101B);   /* LVM_INSERTCOLUMNA/W */

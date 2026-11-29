@@ -84,7 +84,7 @@ run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, 
 run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes)" "SHARED OK" env TITANIA_STRICT=1 ../titania shared.exe
 run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "FIBER OK" env TITANIA_STRICT=1 ../titania fiber.exe
 run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop)" "DWRITE OK" env TITANIA_STRICT=1 ../titania dwrite.exe
-run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
+run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards, label editing, insert marks, SysLink, DPA/DSA)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
 run "user32 resources, menus, accelerators, clipboard" "USER32EXT OK" ../titania user32ext.exe
 run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 ../titania opengl.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs)" "GDI OK" ../titania gdi.exe

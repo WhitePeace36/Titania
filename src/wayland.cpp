@@ -446,8 +446,10 @@ static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, 
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_wl_lock();
-    /* a configure for an older placement than the last one asked for is stale */
-    if (ww->popup == p && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token) {
+    /* a configure for an older placement than the last one asked for is stale; tooltips (no input)
+     * keep the place the application gave them: a quickly moved tooltip (tracking) could otherwise
+     * take an earlier configure's position */
+    if (ww->popup == p && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token && ww->grab) {
         if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; }
         RECT pr; tt_window_surface_rect(ww->parent->win, &pr);
         tt_user_on_popup_configure(ww->win, pr.left + x, pr.top + y, w, h);

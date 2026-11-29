@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "user.h"
 #include <string>
+#include <vector>
 #include <wctype.h>
 
 typedef DWORD COLORREF;
@@ -218,6 +219,58 @@ inline bool is_visible(HWND h) { tt_window *w = tt_window_get(h); return w && w-
 inline void command(HWND h, UINT code) { HWND p = parent_of(h); if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(h), code), (LPARAM)h); }
 /* the paint DC of WM_PAINT/WM_PRINTCLIENT: wParam's DC, or BeginPaint */
 template <class F> inline void paint_with(HWND h, WPARAM wp, F f) { if (wp) { f((HDC)wp); return; } painter p(h); if (p.dc) f(p.dc); }
+
+/* in-place label editing (list view, tree view): an EDIT child over the label. Enter accepts, Escape
+ * cancels, losing the focus accepts; the control gets LABEL_EDIT_END (wParam TRUE: cancelled). */
+constexpr UINT LABEL_EDIT_END = 0x7F10;
+inline LRESULT WINAPI label_edit_subclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
+{
+    UI("comctl32", DefSubclassProc, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    HWND owner = (HWND)ref;
+    switch (m) {
+    case 0x0087: return DefSubclassProc_(h, m, wp, lp) | 0x4 /* DLGC_WANTALLKEYS */;
+    case 0x0100:   /* WM_KEYDOWN */
+        if (wp == 0x0D || wp == 0x1B) { post(owner, LABEL_EDIT_END, wp == 0x1B, (LPARAM)h); return 0; }
+        break;
+    case 0x0102: if (wp == '\r' || wp == 0x1B) return 0; break;   /* no beep */
+    case 0x0008: post(owner, LABEL_EDIT_END, FALSE, (LPARAM)h); break;   /* WM_KILLFOCUS */
+    }
+    return DefSubclassProc_(h, m, wp, lp);
+}
+inline HWND label_edit_create(HWND owner, const std::u16string &text, RECT r, HANDLE font, bool ansi)
+{
+    UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
+    UI("user32", CreateWindowExA, HWND (WINAPI *)(DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
+    UI("comctl32", SetWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR, DWORD_PTR));
+    int lh = font_height(owner, font) + 4;
+    if (r.bottom - r.top < lh) r.bottom = r.top + lh;
+    DWORD st = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
+    HWND e;
+    if (ansi) { tt::U8 a((const WCHAR *)text.c_str()); e = CreateWindowExA_(0, "Edit", a.c_str(), st, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr, nullptr, nullptr); }
+    else e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)text.c_str(), st, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr, nullptr, nullptr);
+    if (!e) return nullptr;
+    send(e, 0x0030 /* WM_SETFONT */, (WPARAM)(font ? font : default_font()), FALSE);
+    SetWindowSubclass_(e, (void *)label_edit_subclass, 1, (DWORD_PTR)owner);
+    send(e, 0x00B1 /* EM_SETSEL */, 0, -1);
+    UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
+    ShowWindow_(e, 5);
+    set_focus(e);
+    return e;
+}
+/* the edit's text, and the window gone (without its focus loss ending the edit again) */
+inline std::u16string label_edit_finish(HWND e)
+{
+    UI("comctl32", RemoveWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR));
+    UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+    UI("user32", GetWindowTextLengthW, int (WINAPI *)(HWND));
+    UI("user32", GetWindowTextW, int (WINAPI *)(HWND, WCHAR *, int));
+    int n = GetWindowTextLengthW_(e);
+    std::u16string s((size_t)(n > 0 ? n : 0), u'\0');
+    if (n > 0) { std::vector<WCHAR> b((size_t)n + 1); GetWindowTextW_(e, b.data(), n + 1); s.assign((const char16_t *)b.data(), (size_t)n); }
+    RemoveWindowSubclass_(e, (void *)label_edit_subclass, 1);
+    DestroyWindow_(e);
+    return s;
+}
 
 enum { COLOR_SCROLLBAR = 0, COLOR_ACTIVECAPTION = 2, COLOR_MENU = 4, COLOR_WINDOW = 5, COLOR_WINDOWFRAME = 6, COLOR_MENUTEXT = 7, COLOR_WINDOWTEXT = 8,
        COLOR_CAPTIONTEXT = 9, COLOR_HIGHLIGHT = 13, COLOR_HIGHLIGHTTEXT = 14, COLOR_BTNFACE = 15, COLOR_BTNSHADOW = 16, COLOR_GRAYTEXT = 17,

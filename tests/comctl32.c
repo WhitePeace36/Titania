@@ -658,6 +658,7 @@ static void test_treeview(void)
 typedef struct { UINT msg; WPARAM wp; LPARAM lp; int code; int a, b; } ccnote;
 static ccnote ccn[512]; static int nccn;
 static int deltapos_refuse, deltapos_override = -12345, cc_ansi, tip_setitem, tip_place, dropdown_ret;
+static POINT tip_org;   /* the parent's client origin: tooltips placed inside it stay where they are put (an xdg_popup near a screen edge may slide) */
 static HWND ccparent;
 static LRESULT CALLBACK ccparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -684,7 +685,7 @@ static LRESULT CALLBACK ccparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_GETDISPINFOA) { NMTTDISPINFOA *di = (NMTTDISPINFOA *)l; strcpy(di->szText, "ansi callback"); di->lpszText = di->szText; }
         if (m == WM_NOTIFY && ((NMHDR *)l)->code == TBN_GETINFOTIPW && ((NMTBGETINFOTIPW *)l)->iItem == 101) { wcscpy(((NMTBGETINFOTIPW *)l)->pszText, L"info tip"); return 0; }
         if (m == WM_NOTIFY && ((NMHDR *)l)->code == TBN_DROPDOWN) return dropdown_ret;
-        if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_SHOW && tip_place) { SetWindowPos(((NMHDR *)l)->hwndFrom, NULL, 5, 6, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); return TRUE; }
+        if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_SHOW && tip_place) { SetWindowPos(((NMHDR *)l)->hwndFrom, NULL, tip_org.x + 5, tip_org.y + 6, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); return TRUE; }
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -1074,6 +1075,7 @@ static void wait_pump(int ms) { DWORD end = GetTickCount() + (DWORD)ms; while ((
 
 static void test_tooltips(void)
 {
+    tip_org.x = tip_org.y = 0; ClientToScreen(ccparent, &tip_org);
     HWND tt = CreateWindowExW(0, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                               ccparent, NULL, NULL, NULL);
     CHECK(tt != NULL);
@@ -1186,18 +1188,19 @@ static void test_tooltips(void)
     /* tracking: shown at once at the tracking position, TTN_SHOW may place it itself */
     TTTOOLINFOW tr = { sizeof tr }; tr.uFlags = TTF_TRACK | TTF_ABSOLUTE; tr.hwnd = ccparent; tr.uId = 4; tr.lpszText = L"tracking";
     CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&tr));
-    SendMessageW(tt, TTM_TRACKPOSITION, 0, MAKELPARAM(40, 50));
+    SendMessageW(tt, TTM_TRACKPOSITION, 0, MAKELPARAM(tip_org.x + 40, tip_org.y + 50));
     SendMessageW(tt, TTM_TRACKACTIVATE, TRUE, (LPARAM)&tr);
     GetWindowRect(tt, &wr);
-    CHECK(IsWindowVisible(tt) && wr.left == 40 && wr.top == 50);
-    SendMessageW(tt, TTM_TRACKPOSITION, 0, MAKELPARAM(70, 80));
+    CHECK(IsWindowVisible(tt) && wr.left == tip_org.x + 40 && wr.top == tip_org.y + 50);
+    SendMessageW(tt, TTM_TRACKPOSITION, 0, MAKELPARAM(tip_org.x + 70, tip_org.y + 80));
     GetWindowRect(tt, &wr);
-    CHECK(wr.left == 70 && wr.top == 80);
+    CHECK(wr.left == tip_org.x + 70 && wr.top == tip_org.y + 80);
     tip_place = 1;
     SendMessageW(tt, TTM_UPDATE, 0, 0);
     tip_place = 0;
+    wait_pump(150);   /* an xdg_popup: the compositor confirms the place (configure) */
     GetWindowRect(tt, &wr);
-    CHECK(wr.left == 5 && wr.top == 6);
+    CHECK(wr.left == tip_org.x + 5 && wr.top == tip_org.y + 6);
     SendMessageW(tt, TTM_TRACKACTIVATE, FALSE, (LPARAM)&tr);
     CHECK(!IsWindowVisible(tt));
     /* title */
@@ -1833,6 +1836,288 @@ static void test_propsheet(void)
     CHECK(PropertySheetW(&badh) == -1);   /* failure: header too small */
 }
 
+/* ------------------------------------------------------------------ label editing, insert marks */
+
+static int le_refuse_begin, le_accept_end = 1, le_begin_count, le_end_count, le_end_null;
+static WCHAR le_end_text[64], le_begin_text[64];
+static LRESULT CALLBACK leparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_NOTIFYFORMAT && l == NF_QUERY) return NFR_UNICODE;
+    if (m != WM_NOTIFY) return DefWindowProcW(h, m, w, l);
+    NMHDR *nm = (NMHDR *)l;
+    switch ((int)nm->code) {
+    case LVN_BEGINLABELEDITW: { NMLVDISPINFOW *di = (NMLVDISPINFOW *)l; le_begin_count++; wcscpy(le_begin_text, di->item.pszText ? di->item.pszText : L"(null)"); return le_refuse_begin; }
+    case LVN_ENDLABELEDITW: { NMLVDISPINFOW *di = (NMLVDISPINFOW *)l; le_end_count++; le_end_null = !di->item.pszText; if (di->item.pszText) wcscpy(le_end_text, di->item.pszText); return le_accept_end; }
+    case TVN_BEGINLABELEDITW: { NMTVDISPINFOW *di = (NMTVDISPINFOW *)l; le_begin_count++; wcscpy(le_begin_text, di->item.pszText ? di->item.pszText : L"(null)"); return le_refuse_begin; }
+    case TVN_ENDLABELEDITW: { NMTVDISPINFOW *di = (NMTVDISPINFOW *)l; le_end_count++; le_end_null = !di->item.pszText; if (di->item.pszText) wcscpy(le_end_text, di->item.pszText); return le_accept_end; }
+    }
+    return 0;
+}
+
+static void test_label_edit(void)
+{
+    WNDCLASSW pc = { 0 }; pc.lpfnWndProc = leparent_proc; pc.lpszClassName = L"LeParent";
+    RegisterClassW(&pc);
+    HWND parent = CreateWindowExW(0, L"LeParent", L"label edit", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
+    /* list view */
+    HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_EDITLABELS, 0, 0, 300, 200, parent, (HMENU)5, NULL, NULL);
+    LVCOLUMNW col = { LVCF_TEXT | LVCF_WIDTH }; col.pszText = L"Name"; col.cx = 120;
+    ListView_InsertColumn(lv, 0, &col);
+    insert(lv, 0, L"alpha", 1); insert(lv, 1, L"beta", 2);
+    WCHAR buf[64];
+    /* LVM_EDITLABEL: LVN_BEGINLABELEDIT with the text, an EDIT child with it selected */
+    le_begin_count = le_end_count = 0;
+    HWND e = ListView_EditLabel(lv, 1);
+    CHECK(e != NULL && le_begin_count == 1 && !wcscmp(le_begin_text, L"beta"));
+    CHECK(ListView_GetEditControl(lv) == e && GetParent(e) == lv && GetFocus() == e);
+    GetClassNameW(e, buf, 64);
+    CHECK(!lstrcmpiW(buf, L"Edit"));
+    GetWindowTextW(e, buf, 64);
+    CHECK(!wcscmp(buf, L"beta"));
+    RECT lr, er; ListView_GetItemRect(lv, 1, &lr, LVIR_LABEL); GetWindowRect(e, &er); MapWindowPoints(NULL, lv, (POINT *)&er, 2);
+    CHECK(er.left == lr.left && er.top == lr.top);
+    /* Enter accepts: LVN_ENDLABELEDIT with the new text, which the item keeps when the parent says so */
+    SetWindowTextW(e, L"gamma");
+    SendMessageW(e, WM_KEYDOWN, VK_RETURN, 0);
+    pump_msgs();
+    CHECK(le_end_count == 1 && !le_end_null && !wcscmp(le_end_text, L"gamma") && !IsWindow(e) && ListView_GetEditControl(lv) == NULL);
+    CHECK(!wcscmp(text_of(lv, 1, 0), L"gamma") && GetFocus() == lv);
+    /* the parent may reject the new text */
+    le_accept_end = 0;
+    e = ListView_EditLabel(lv, 1);
+    SetWindowTextW(e, L"rejected");
+    SendMessageW(e, WM_KEYDOWN, VK_RETURN, 0);
+    pump_msgs();
+    CHECK(!wcscmp(text_of(lv, 1, 0), L"gamma"));
+    le_accept_end = 1;
+    /* Escape cancels: pszText NULL, the text stays */
+    le_end_count = 0;
+    e = ListView_EditLabel(lv, 0);
+    SetWindowTextW(e, L"nope");
+    SendMessageW(e, WM_KEYDOWN, VK_ESCAPE, 0);
+    pump_msgs();
+    CHECK(le_end_count == 1 && le_end_null && !wcscmp(text_of(lv, 0, 0), L"alpha"));
+    /* losing the focus accepts */
+    e = ListView_EditLabel(lv, 0);
+    SetWindowTextW(e, L"delta");
+    SetFocus(lv);
+    pump_msgs();
+    CHECK(!IsWindow(e) && !wcscmp(text_of(lv, 0, 0), L"delta"));
+    /* LVN_BEGINLABELEDIT can refuse; a bad index fails */
+    le_refuse_begin = 1;
+    CHECK(ListView_EditLabel(lv, 0) == NULL && ListView_GetEditControl(lv) == NULL);
+    le_refuse_begin = 0;
+    CHECK(ListView_EditLabel(lv, 9) == NULL);
+    /* LVM_CANCELEDITLABEL, F2 */
+    e = ListView_EditLabel(lv, 0);
+    le_end_count = 0;
+    ListView_CancelEditLabel(lv);
+    CHECK(!IsWindow(e) && le_end_count == 1 && le_end_null);
+    ListView_SetItemState(lv, 0, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+    SendMessageW(lv, WM_KEYDOWN, VK_F2, 0);
+    e = ListView_GetEditControl(lv);
+    CHECK(e != NULL);
+    /* deleting the edited item cancels */
+    ListView_DeleteItem(lv, 0);
+    CHECK(!IsWindow(e) && ListView_GetEditControl(lv) == NULL);
+    /* a second click on the selected item's label starts editing after the double-click time */
+    ListView_SetItemState(lv, 0, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+    ListView_GetItemRect(lv, 0, &lr, LVIR_LABEL);
+    SendMessageW(lv, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(lr.left + 3, lr.top + 3));
+    SendMessageW(lv, WM_LBUTTONUP, 0, MAKELPARAM(lr.left + 3, lr.top + 3));
+    CHECK(ListView_GetEditControl(lv) == NULL);
+    wait_pump(GetDoubleClickTime() + 150);
+    e = ListView_GetEditControl(lv);
+    CHECK(e != NULL);
+    if (e) SendMessageW(e, WM_KEYDOWN, VK_ESCAPE, 0);
+    pump_msgs();
+    /* insert marks */
+    insert(lv, 1, L"two", 0); insert(lv, 2, L"three", 0);
+    LVINSERTMARK im = { sizeof im, LVIM_AFTER, 1 };
+    CHECK(ListView_SetInsertMark(lv, &im));
+    LVINSERTMARK got = { sizeof got };
+    CHECK(ListView_GetInsertMark(lv, &got) && got.iItem == 1 && got.dwFlags == LVIM_AFTER);
+    RECT mr, ir; ListView_GetItemRect(lv, 1, &ir, LVIR_BOUNDS);
+    CHECK(ListView_GetInsertMarkRect(lv, &mr) && mr.top == ir.bottom - 1 && mr.bottom == ir.bottom + 1);
+    LVINSERTMARK badim = { 4 };
+    CHECK(!ListView_SetInsertMark(lv, &badim));   /* failure: cbSize */
+    POINT hp = { ir.left + 5, ir.top + 1 };
+    LVINSERTMARK hit = { sizeof hit };
+    CHECK(ListView_InsertMarkHitTest(lv, &hp, &hit) && hit.iItem == 1 && hit.dwFlags == 0);
+    hp.y = ir.bottom - 1;
+    CHECK(ListView_InsertMarkHitTest(lv, &hp, &hit) && hit.iItem == 1 && hit.dwFlags == LVIM_AFTER);
+    CHECK(ListView_SetInsertMarkColor(lv, RGB(255, 0, 0)) == 0 && ListView_GetInsertMarkColor(lv) == RGB(255, 0, 0));
+    UpdateWindow(lv);
+    CHECK(pixel_of(lv, (mr.left + mr.right) / 2 + 20, mr.top) == RGB(255, 0, 0));
+    im.iItem = -1;
+    ListView_SetInsertMark(lv, &im);
+    CHECK(!ListView_GetInsertMarkRect(lv, &mr));   /* no mark */
+    DestroyWindow(lv);
+
+    /* tree view */
+    HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_EDITLABELS | TVS_HASLINES, 0, 0, 250, 200, parent, (HMENU)6, NULL, NULL);
+    HTREEITEM a = tv_add(tv, TVI_ROOT, TVI_LAST, L"apple", 1), b = tv_add(tv, TVI_ROOT, TVI_LAST, L"banana", 2);
+    le_begin_count = le_end_count = 0;
+    e = TreeView_EditLabel(tv, b);
+    CHECK(e != NULL && le_begin_count == 1 && !wcscmp(le_begin_text, L"banana") && TreeView_GetEditControl(tv) == e && GetFocus() == e);
+    SetWindowTextW(e, L"cherry");
+    SendMessageW(e, WM_KEYDOWN, VK_RETURN, 0);
+    pump_msgs();
+    CHECK(le_end_count == 1 && !wcscmp(le_end_text, L"cherry") && !wcscmp(tv_text(tv, b), L"cherry") && !IsWindow(e));
+    /* TVM_ENDEDITLABELNOW: TRUE cancels; FALSE without an edit */
+    e = TreeView_EditLabel(tv, a);
+    SetWindowTextW(e, L"nope");
+    CHECK(TreeView_EndEditLabelNow(tv, TRUE) && le_end_null && !wcscmp(tv_text(tv, a), L"apple") && !IsWindow(e));
+    CHECK(!TreeView_EndEditLabelNow(tv, FALSE));   /* failure: nothing to end */
+    e = TreeView_EditLabel(tv, a);
+    SetWindowTextW(e, L"apricot");
+    CHECK(TreeView_EndEditLabelNow(tv, FALSE) && !wcscmp(tv_text(tv, a), L"apricot"));
+    le_refuse_begin = 1;
+    CHECK(TreeView_EditLabel(tv, a) == NULL);
+    le_refuse_begin = 0;
+    CHECK(TreeView_EditLabel(tv, (HTREEITEM)(ULONG_PTR)0x1234) == NULL);   /* failure: not an item */
+    TreeView_SelectItem(tv, b);
+    SendMessageW(tv, WM_KEYDOWN, VK_F2, 0);
+    CHECK(TreeView_GetEditControl(tv) != NULL);
+    TreeView_EndEditLabelNow(tv, TRUE);
+    /* insert mark */
+    CHECK(TreeView_SetInsertMark(tv, a, TRUE));
+    CHECK(TreeView_SetInsertMarkColor(tv, RGB(0, 0, 255)) == 0 && TreeView_GetInsertMarkColor(tv) == RGB(0, 0, 255));
+    RECT tr; TreeView_GetItemRect(tv, a, &tr, TRUE);
+    UpdateWindow(tv);
+    CHECK(pixel_of(tv, tr.left + 4, tr.bottom) == RGB(0, 0, 255));
+    CHECK(!TreeView_SetInsertMark(tv, (HTREEITEM)(ULONG_PTR)0x1234, FALSE));   /* failure */
+    CHECK(TreeView_SetInsertMark(tv, NULL, FALSE));   /* removes it */
+    DestroyWindow(tv);
+    DestroyWindow(parent);
+}
+
+/* ------------------------------------------------------------------ DPA, DSA, Str_SetPtr */
+
+static int CALLBACK dpa_cmp(void *a, void *b, LPARAM lp) { (void)lp; return (int)(INT_PTR)a - (int)(INT_PTR)b; }
+static int dpa_enum_sum;
+static int CALLBACK dpa_enum(void *p, void *data) { dpa_enum_sum += (int)(INT_PTR)p; return (INT_PTR)data != (INT_PTR)p; }   /* stops at `data` */
+static int CALLBACK dsa_enum(void *p, void *data) { (void)data; dpa_enum_sum += *(int *)p; return 1; }
+static void *CALLBACK dpa_merge_cb(UINT msg, void *a, void *b, LPARAM lp) { (void)b; (void)lp; return msg == DPAMM_INSERT ? a : msg == DPAMM_MERGE ? a : NULL; }
+typedef BOOL (WINAPI *str_setptrw_t)(WCHAR **, const WCHAR *);
+typedef int (WINAPI *str_getptrw_t)(const WCHAR *, WCHAR *, int);
+
+static void test_dpa_dsa(void)
+{
+    HDPA d = DPA_Create(4);
+    CHECK(d != NULL && DPA_GetPtrCount(d) == 0);
+    CHECK(DPA_InsertPtr(d, 0, (void *)30) == 0 && DPA_InsertPtr(d, 99, (void *)10) == 1 && DPA_InsertPtr(d, 1, (void *)20) == 1);
+    CHECK(DPA_GetPtrCount(d) == 3 && DPA_GetPtr(d, 1) == (void *)20 && DPA_GetPtrPtr(d)[2] == (void *)10);   /* the header layout the SDK macros read */
+    CHECK(DPA_InsertPtr(d, -1, (void *)1) == -1);   /* failure: negative index */
+    CHECK(DPA_GetPtr(d, 3) == NULL && DPA_GetPtrIndex(d, (void *)10) == 2 && DPA_GetPtrIndex(d, (void *)77) == -1);
+    CHECK(DPA_Sort(d, dpa_cmp, 0) && DPA_GetPtr(d, 0) == (void *)10 && DPA_GetPtr(d, 2) == (void *)30);
+    CHECK(DPA_Search(d, (void *)20, 0, dpa_cmp, 0, DPAS_SORTED) == 1);
+    CHECK(DPA_Search(d, (void *)25, 0, dpa_cmp, 0, DPAS_SORTED) == -1);
+    CHECK(DPA_Search(d, (void *)25, 0, dpa_cmp, 0, DPAS_SORTED | DPAS_INSERTAFTER) == 2);   /* where it would go */
+    CHECK(DPA_Search(d, (void *)30, 1, dpa_cmp, 0, 0) == 2);
+    CHECK(DPA_SetPtr(d, 5, (void *)50) && DPA_GetPtrCount(d) == 6 && DPA_GetPtr(d, 4) == NULL);   /* past the end: grows */
+    CHECK(!DPA_SetPtr(d, -1, NULL));
+    CHECK(DPA_DeletePtr(d, 5) == (void *)50 && DPA_DeletePtr(d, 9) == NULL);
+    DPA_DeletePtr(d, 4); DPA_DeletePtr(d, 3);
+    dpa_enum_sum = 0;
+    DPA_EnumCallback(d, dpa_enum, (void *)20);   /* stops after 20 */
+    CHECK(dpa_enum_sum == 30);
+    HDPA c = DPA_Clone(d, NULL);
+    CHECK(c && DPA_GetPtrCount(c) == 3 && DPA_GetPtr(c, 2) == (void *)30);
+    /* merge: the union of two sorted arrays */
+    HDPA m = DPA_Create(4);
+    DPA_InsertPtr(m, 0, (void *)15); DPA_InsertPtr(m, 1, (void *)30); DPA_InsertPtr(m, 2, (void *)40);
+    CHECK(DPA_Merge(c, m, DPAM_SORTED | DPAM_UNION, dpa_cmp, dpa_merge_cb, 0));
+    CHECK(DPA_GetPtrCount(c) == 5 && DPA_GetPtr(c, 1) == (void *)15 && DPA_GetPtr(c, 4) == (void *)40);
+    CHECK(DPA_DeleteAllPtrs(c) && DPA_GetPtrCount(c) == 0);
+    CHECK(DPA_Destroy(c) && DPA_Destroy(m) && DPA_Destroy(d));
+    /* DSA: fixed-size items */
+    HDSA s = DSA_Create(sizeof(int) * 2, 2);
+    CHECK(s != NULL && DSA_GetItemCount(s) == 0);
+    int a[2] = { 1, 2 }, b2[2] = { 3, 4 }, out[2] = { 0 };
+    CHECK(DSA_InsertItem(s, 0, a) == 0 && DSA_InsertItem(s, 0, b2) == 0 && DSA_InsertItem(s, 99, a) == 2);
+    CHECK(DSA_GetItemCount(s) == 3 && DSA_GetItem(s, 0, out) && out[0] == 3 && out[1] == 4);
+    CHECK(((int *)DSA_GetItemPtr(s, 1))[1] == 2 && DSA_GetItemPtr(s, 3) == NULL);
+    CHECK(!DSA_GetItem(s, 7, out));   /* failure */
+    b2[0] = 9;
+    CHECK(DSA_SetItem(s, 2, b2) && ((int *)DSA_GetItemPtr(s, 2))[0] == 9);
+    CHECK(DSA_DeleteItem(s, 0) == 0 && DSA_GetItemCount(s) == 2 && DSA_DeleteItem(s, 5) == -1);
+    dpa_enum_sum = 0;
+    DSA_EnumCallback(s, dsa_enum, NULL);
+    CHECK(dpa_enum_sum == 1 + 9);
+    CHECK(DSA_DeleteAllItems(s) && DSA_GetItemCount(s) == 0);
+    CHECK(DSA_Destroy(s));
+    CHECK(DSA_Create(0, 1) == NULL);   /* failure: no item size */
+    /* Str_SetPtrW / Str_GetPtrW (ordinals 236 / 235) */
+    HMODULE cc = GetModuleHandleW(L"comctl32.dll");
+    str_setptrw_t setp = (str_setptrw_t)GetProcAddress(cc, (LPCSTR)236);
+    str_getptrw_t getp = (str_getptrw_t)GetProcAddress(cc, (LPCSTR)235);
+    CHECK(setp && getp);
+    if (setp && getp) {
+        WCHAR *str = NULL, buf[8];
+        CHECK(setp(&str, L"hello") && str && !wcscmp(str, L"hello"));
+        CHECK(getp(str, NULL, 0) == 6 && getp(str, buf, 4) == 3 && !wcscmp(buf, L"hel"));
+        CHECK(setp(&str, NULL) && str == NULL);
+        CHECK(!setp(NULL, L"x"));   /* failure */
+    }
+}
+
+/* ------------------------------------------------------------------ SysLink */
+
+static void test_syslink(void)
+{
+    nccn = 0;
+    HWND lk = CreateWindowExW(0, WC_LINK, L"See <a href=\"https://example.org\" id=\"site\">the site</a> or <a>help</a>.",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP, 10, 10, 300, 40, ccparent, (HMENU)95, NULL, NULL);
+    CHECK(lk != NULL);
+    WCHAR buf[128];
+    GetWindowTextW(lk, buf, 128);
+    CHECK(!wcsncmp(buf, L"See <a href=", 12));   /* WM_GETTEXT keeps the markup */
+    /* LM_GETITEM by index and by id */
+    LITEM it = { LIF_ITEMINDEX | LIF_ITEMID | LIF_URL | LIF_STATE }; it.iLink = 0; it.stateMask = LIS_ENABLED | LIS_FOCUSED | LIS_VISITED;
+    CHECK(SendMessageW(lk, LM_GETITEM, 0, (LPARAM)&it) && !wcscmp(it.szID, L"site") && !wcscmp(it.szUrl, L"https://example.org") && (it.state & LIS_ENABLED));
+    LITEM byid = { LIF_ITEMID | LIF_URL }; wcscpy(byid.szID, L"site");
+    CHECK(SendMessageW(lk, LM_GETITEM, 0, (LPARAM)&byid) && !wcscmp(byid.szUrl, L"https://example.org"));
+    it.iLink = 2;
+    CHECK(!SendMessageW(lk, LM_GETITEM, 0, (LPARAM)&it));   /* failure: two links */
+    /* LM_SETITEM: state and URL */
+    LITEM set = { LIF_ITEMINDEX | LIF_STATE | LIF_URL }; set.iLink = 1; set.state = LIS_VISITED; set.stateMask = LIS_VISITED; wcscpy(set.szUrl, L"help.html");
+    CHECK(SendMessageW(lk, LM_SETITEM, 0, (LPARAM)&set));
+    LITEM g1 = { LIF_ITEMINDEX | LIF_STATE | LIF_URL }; g1.iLink = 1; g1.stateMask = LIS_VISITED;
+    CHECK(SendMessageW(lk, LM_GETITEM, 0, (LPARAM)&g1) && (g1.state & LIS_VISITED) && !wcscmp(g1.szUrl, L"help.html"));
+    /* the ideal height: one line here, more when narrow */
+    LRESULT one = SendMessageW(lk, LM_GETIDEALHEIGHT, 0, 0);
+    SIZE sz;
+    LRESULT narrow = SendMessageW(lk, LM_GETIDEALHEIGHT, 40, (LPARAM)&sz);
+    CHECK(one > 5 && narrow > one && sz.cy == narrow);
+    /* hit-testing and a click: NM_CLICK with the link (NMLINK) on release */
+    LHITTESTINFO hi = { { 0, 0 } };
+    int found = -1, fx = 0, fy = 0;
+    for (int x = 0; x < 300 && found < 0; x += 2) { hi.pt.x = x; hi.pt.y = one / 2; if (SendMessageW(lk, LM_HITTEST, 0, (LPARAM)&hi)) { found = hi.item.iLink; fx = x; fy = one / 2; } }
+    CHECK(found == 0 && !wcscmp(hi.item.szID, L"site"));
+    hi.pt.x = 1; hi.pt.y = one / 2;
+    CHECK(!SendMessageW(lk, LM_HITTEST, 0, (LPARAM)&hi));   /* "See" is no link */
+    nccn = 0;
+    SendMessageW(lk, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(fx, fy));
+    SendMessageW(lk, WM_LBUTTONUP, 0, MAKELPARAM(fx, fy));
+    int i = find_cc(WM_NOTIFY, NM_CLICK, 0);
+    CHECK(i >= 0 && ccn[i].wp == 95);
+    /* keyboard: Tab moves to the second link, Enter sends NM_RETURN */
+    SendMessageW(lk, WM_KEYDOWN, VK_TAB, 0);
+    LITEM f = { LIF_ITEMINDEX | LIF_STATE }; f.iLink = 1; f.stateMask = LIS_FOCUSED;
+    CHECK(SendMessageW(lk, LM_GETITEM, 0, (LPARAM)&f) && (f.state & LIS_FOCUSED));
+    nccn = 0;
+    SendMessageW(lk, WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(find_cc(WM_NOTIFY, NM_RETURN, 0) >= 0);
+    /* WM_SETTEXT parses again */
+    SetWindowTextW(lk, L"<a id=\"x\">only</a>");
+    LITEM x = { LIF_ITEMINDEX | LIF_ITEMID }; x.iLink = 0;
+    CHECK(SendMessageW(lk, LM_GETITEM, 0, (LPARAM)&x) && !wcscmp(x.szID, L"x"));
+    x.iLink = 1;
+    CHECK(!SendMessageW(lk, LM_GETITEM, 0, (LPARAM)&x));
+    DestroyWindow(lk);
+}
+
 int main(void)
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
@@ -1902,6 +2187,9 @@ int main(void)
     test_toolbar();
     test_tab();
     test_propsheet();
+    test_label_edit();
+    test_dpa_dsa();
+    test_syslink();
 
     /* ordinal-only imports resolve */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");

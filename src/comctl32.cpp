@@ -5,7 +5,7 @@
  * Common controls are registered as window classes so CreateWindow on them succeeds. Real
  * controls, one file each: list view and header (listview.cpp), tree view (treeview.cpp), progress
  * bar, status bar, trackbar, up-down, hot key, tooltips, toolbar, tab control (and property sheets,
- * propsheet.cpp); the others act like plain windows for
+ * propsheet.cpp), SysLink; DPA/DSA in dpa.cpp; the others act like plain windows for
  * now. Image lists keep their images (icons and bitmap strips) and answer every query;
  * drawing them goes through DrawIconEx/BitBlt. Task dialogs are shown as message boxes.
  */
@@ -42,12 +42,12 @@ static void register_classes(void)
         "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
     /* the controls Titania implements (one source file each) */
     extern WNDPROC_ tt_listview_proc(void), tt_header_proc(void), tt_treeview_proc(void), tt_progress_proc(void), tt_status_proc(void),
-        tt_trackbar_proc(void), tt_updown_proc(void), tt_hotkey_proc(void), tt_tooltip_proc(void), tt_toolbar_proc(void), tt_tab_proc(void);
+        tt_trackbar_proc(void), tt_updown_proc(void), tt_hotkey_proc(void), tt_tooltip_proc(void), tt_toolbar_proc(void), tt_tab_proc(void), tt_syslink_proc(void);
     static const struct { const char *name; WNDPROC_ (*proc)(void); } procs[] = {
         { "SysListView32", tt_listview_proc }, { "SysHeader32", tt_header_proc }, { "SysTreeView32", tt_treeview_proc },
         { "msctls_progress32", tt_progress_proc }, { "msctls_statusbar32", tt_status_proc }, { "msctls_trackbar32", tt_trackbar_proc },
         { "msctls_updown32", tt_updown_proc }, { "msctls_hotkey32", tt_hotkey_proc }, { "tooltips_class32", tt_tooltip_proc },
-        { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc },
+        { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc }, { "SysLink", tt_syslink_proc },
     };
     for (const char *n : names) {
         WCHAR *w = tt_u2w(n, -1);

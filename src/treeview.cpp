@@ -43,6 +43,8 @@ enum { TVS_HASBUTTONS = 1, TVS_HASLINES = 2, TVS_LINESATROOT = 4, TVS_DISABLEDRA
 enum { TVHT_NOWHERE = 1, TVHT_ONITEMICON = 2, TVHT_ONITEMLABEL = 4, TVHT_ONITEMINDENT = 8, TVHT_ONITEMBUTTON = 0x10, TVHT_ONITEMRIGHT = 0x20,
        TVHT_ONITEMSTATEICON = 0x40, TVHT_ABOVE = 0x100, TVHT_BELOW = 0x200, TVHT_TORIGHT = 0x400, TVHT_TOLEFT = 0x800 };
 /* notification codes: the ANSI ones; the Unicode codes are 49 lower */
+enum { TVN_BEGINLABELEDIT = -410, TVN_ENDLABELEDIT = -411, TVS_EDITLABELS = 8 };
+constexpr UINT_PTR EDIT_TIMER = 0x7F11;
 enum { TVN_SELCHANGING = -401, TVN_SELCHANGED = -402, TVN_GETDISPINFO = -403, TVN_ITEMEXPANDING = -405, TVN_ITEMEXPANDED = -406,
        TVN_BEGINDRAG = -407, TVN_BEGINRDRAG = -408, TVN_DELETEITEM = -409, TVN_KEYDOWN = -412 };
 enum { NM_CLICK = -2, NM_DBLCLK = -3, NM_RETURN = -4, NM_RCLICK = -5, NM_SETFOCUS = -7, NM_KILLFOCUS = -8, NM_CUSTOMDRAW = -12 };
@@ -84,6 +86,8 @@ struct treeview {
     bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, deleting = false;
     POINT down = {}; node *down_item = nullptr;
     std::u16string search; uint64_t search_time = 0;
+    HWND edit = nullptr; node *edit_item = nullptr, *click_item = nullptr;   /* label editing */
+    node *mark = nullptr; bool mark_after = false; COLORREF mark_color = 0;   /* the insert mark */
 };
 treeview *tv_get(HWND h) { tt_window *w = tt_window_get(h); return w && w->extra ? *(treeview **)w->extra : nullptr; }
 DWORD tv_style(treeview *t) { return style_of(t->hwnd); }
@@ -503,8 +507,65 @@ void paint(treeview *t, HDC dc)
         if (n == t->sel && t->focused) g.focus(tr);
         if (ri & 0x10 /* CDRF_NOTIFYPOSTPAINT */) { cd.nmcd.dwDrawStage = 0x10002; tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
     }
+    if (t->mark && t->live.count(t->mark)) {   /* the insert mark: a bar above or below the item's label */
+        int row = row_of(t, t->mark);
+        if (row >= 0) {
+            RECT tr = text_rect(t, t->mark, row);
+            int yy = t->mark_after ? tr.bottom : tr.top;
+            RECT mr = { item_x(t, t->mark), yy - 1, tr.right, yy + 1 };
+            g.fill_color(mr, t->mark_color);
+        }
+    }
     if (r & 0x10) { cd.nmcd.dwDrawStage = 2 /* CDDS_POSTPAINT */; tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
     g.select(of);
+}
+
+/* ------------------------------------------------------------------ label editing */
+
+/* TVN_BEGINLABELEDIT may refuse; TVN_ENDLABELEDIT gets the new text (NULL when cancelled) and a
+ * non-zero answer keeps it */
+void end_edit(treeview *t, bool cancel)
+{
+    if (!t->edit) return;
+    HWND e = t->edit; node *n = t->edit_item;
+    t->edit = nullptr; t->edit_item = nullptr;
+    bool had_focus = get_focus() == e;
+    std::u16string s = label_edit_finish(e);
+    if (had_focus || !get_focus()) set_focus(t->hwnd);
+    if (!item_of(t, n)) return;
+    NMTVDISPINFO_ di = {};
+    di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | TVIF_TEXT; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
+    std::vector<WCHAR> wbuf(s.size() + 1); std::vector<char> abuf(s.size() * 3 + 1);
+    if (!cancel) {
+        if (t->unicode_notify) { text_out(s, wbuf.data(), (int)wbuf.size(), false); di.item.pszText = wbuf.data(); di.item.cchTextMax = (int)wbuf.size(); }
+        else { text_out(s, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
+    }
+    LRESULT r = tv_notify(t, &di.hdr, (int)code(t, TVN_ENDLABELEDIT));
+    if (!cancel && r && item_of(t, n) && !n->cb) { n->text = s; changed(t); }
+}
+HWND edit_label(treeview *t, node *n)
+{
+    kill_timer(t->hwnd, EDIT_TIMER);
+    if (t->edit) end_edit(t, true);
+    if (!n) return nullptr;
+    set_focus(t->hwnd);
+    std::u16string s = text_of(t, n);
+    NMTVDISPINFO_ di = {};
+    di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | TVIF_TEXT; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
+    WCHAR wbuf[1024]; char abuf[1024];
+    text_out(s, t->unicode_notify ? (void *)wbuf : (void *)abuf, 1024, !t->unicode_notify);
+    di.item.pszText = t->unicode_notify ? (void *)wbuf : (void *)abuf; di.item.cchTextMax = 1024;
+    if (tv_notify(t, &di.hdr, (int)code(t, TVN_BEGINLABELEDIT))) return nullptr;
+    if (!item_of(t, n)) return nullptr;
+    ensure_visible(t, n);
+    int row = row_of(t, n);
+    if (row < 0) return nullptr;
+    RECT r = text_rect(t, n, row);
+    RECT c; client_rect(t->hwnd, &c);
+    if (r.right < r.left + 80) r.right = std::min((int)c.right, (int)r.left + 80);   /* room to type */
+    t->edit = label_edit_create(t->hwnd, s, r, t->font, false);
+    t->edit_item = t->edit ? n : nullptr;
+    return t->edit;
 }
 
 /* ------------------------------------------------------------------ input */
@@ -519,6 +580,7 @@ void key(treeview *t, WPARAM vk)
 {
     NMTVKEYDOWN_ kd = {}; kd.wVKey = (WORD)vk;
     tv_notify(t, &kd.hdr, TVN_KEYDOWN);
+    if (vk == 0x71 /* VK_F2 */ && (tv_style(t) & TVS_EDITLABELS)) { if (t->sel) edit_label(t, t->sel); return; }
     std::vector<node *> v; visible(t, v);
     if (v.empty()) return;
     node *n = t->sel;
@@ -610,6 +672,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t->down = pt; t->down_item = nullptr; t->dragging = false;
         if (n && m == 0x0201 && (f & TVHT_ONITEMBUTTON)) { expand(t, n, 3, true); return 0; }
         if (n && m == 0x0201 && (f & TVHT_ONITEMSTATEICON) && (tv_style(t) & TVS_CHECKBOXES)) { toggle_check(t, n); return 0; }
+        kill_timer(h, EDIT_TIMER);
+        t->click_item = n && m == 0x0201 && (f & TVHT_ONITEMLABEL) && n == t->sel ? n : nullptr;   /* a second click on the selection */
         if (n && ((f & (TVHT_ONITEMICON | TVHT_ONITEMLABEL | TVHT_ONITEMSTATEICON)) || (tv_style(t) & TVS_FULLROWSELECT))) {
             if (m == 0x0201) select(t, n, TVC_BYMOUSE);
             t->down_item = n;
@@ -632,6 +696,12 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (was) release_capture();
         if (!was || t->dragging) { t->dragging = false; return 0; }
         NMHDR_ nm = {};
+        if (m == 0x0202 && t->click_item && (tv_style(t) & TVS_EDITLABELS)) {
+            POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
+            UINT f; node *n = hittest(t, pt, &f);
+            UI("user32", GetDoubleClickTime, UINT (WINAPI *)(void));
+            if (n == t->click_item && (f & TVHT_ONITEMLABEL)) set_timer(h, EDIT_TIMER, GetDoubleClickTime_());
+        }
         LRESULT r = tv_notify(t, &nm, m == 0x0202 ? NM_CLICK : NM_RCLICK);
         if (m == 0x0205 && !r) {   /* not handled: the context menu */
             POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) }; client_to_screen(h, &pt);
@@ -640,6 +710,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0203: {   /* WM_LBUTTONDBLCLK */
+        kill_timer(h, EDIT_TIMER); t->click_item = nullptr;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         UINT f; node *n = hittest(t, pt, &f);
         NMHDR_ nm = {};
@@ -722,7 +793,13 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         changed(t);
         return TRUE;
     }
-    case 0x110E: case 0x1141: case 0x110F: case 0x1116: return 0;                                    /* label editing: none */
+    case 0x110E: case 0x1141: return (LRESULT)edit_label(t, item_of(t, (void *)lp));             /* TVM_EDITLABELA/W */
+    case 0x110F: return (LRESULT)t->edit;                                                           /* TVM_GETEDITCONTROL */
+    case 0x1116: { bool was = t->edit != nullptr; end_edit(t, wp != 0); return was; }                /* TVM_ENDEDITLABELNOW: wParam TRUE cancels */
+    case LABEL_EDIT_END: if ((HWND)lp == t->edit) end_edit(t, wp != 0); return 0;
+    case 0x0113:   /* WM_TIMER: the delayed start of editing after a click */
+        if (wp == EDIT_TIMER) { kill_timer(h, EDIT_TIMER); if ((tv_style(t) & TVS_EDITLABELS) && item_of(t, t->click_item) && t->click_item == t->sel) edit_label(t, t->click_item); t->click_item = nullptr; }
+        return 0;
     case 0x1110: return rows_visible(t);                                                             /* TVM_GETVISIBLECOUNT */
     case 0x1111: {                                                                                    /* TVM_HITTEST */
         TVHITTESTINFO_ *hi = (TVHITTESTINFO_ *)lp;
@@ -746,7 +823,15 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         sort_kids(t, p, s->lpfnCompare, s->lParam, wp != 0); changed(t);
         return TRUE;
     }
-    case 0x111A: return TRUE;                                                                        /* TVM_SETINSERTMARK */
+    case 0x111A: {   /* TVM_SETINSERTMARK: wParam TRUE after the item; no item removes the mark */
+        node *n = item_of(t, (void *)lp);
+        if (lp && !n) return FALSE;
+        t->mark = n; t->mark_after = wp != 0;
+        redraw(t);
+        return TRUE;
+    }
+    case 0x1125: { COLORREF o = t->mark_color; t->mark_color = (COLORREF)lp; redraw(t); return o; }   /* TVM_SETINSERTMARKCOLOR */
+    case 0x1126: return t->mark_color;                                                               /* TVM_GETINSERTMARKCOLOR */
     case 0x111B: {                                                                                    /* TVM_SETITEMHEIGHT */
         int o = item_height(t);
         int nh = (int)(short)wp;

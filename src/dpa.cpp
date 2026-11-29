@@ -1,0 +1,310 @@
+/*
+ * comctl32: dynamic pointer and structure arrays (DPA_*, DSA_*), the comctl32 heap (Alloc,
+ * ReAlloc, Free, GetSize) and the string helpers Str_GetPtr / Str_SetPtr.
+ *
+ * The array headers have Windows' layout, because the SDK's DPA_GetPtrCount, DPA_GetPtrPtr and
+ * DSA_GetItemCount macros read them directly: the item count first, then the data pointer.
+ * Memory comes from LocalAlloc, as comctl32's own heap functions do on Windows.
+ */
+#include "titania.h"
+#include <algorithm>
+#include <string.h>
+
+namespace {
+
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+void *mem_alloc(size_t n)
+{
+    typedef void *(WINAPI *la_t)(UINT, SIZE_T);
+    static la_t la = k32<la_t>("LocalAlloc");
+    return la(0x40 /* LMEM_ZEROINIT */, n);
+}
+void *mem_realloc(void *p, size_t n)
+{
+    typedef void *(WINAPI *lr_t)(void *, SIZE_T, UINT);
+    if (!p) return mem_alloc(n);
+    static lr_t lr = k32<lr_t>("LocalReAlloc");
+    return lr(p, n, 0x40 | 0x2 /* LMEM_ZEROINIT | LMEM_MOVEABLE */);
+}
+void mem_free(void *p)
+{
+    typedef void *(WINAPI *lf_t)(void *);
+    static lf_t lf = k32<lf_t>("LocalFree");
+    if (p) lf(p);
+}
+size_t mem_size(void *p)
+{
+    typedef SIZE_T (WINAPI *ls_t)(void *);
+    static ls_t ls = k32<ls_t>("LocalSize");
+    return p ? ls(p) : 0;
+}
+
+struct DPA { int count; void **ptrs; HANDLE heap; int grow, max; };
+struct DSA { int count; void *data; int max, item_size, grow; };
+typedef int (WINAPI *dpa_compare_t)(void *, void *, LPARAM);
+typedef int (WINAPI *enum_t)(void *, void *);
+typedef void *(WINAPI *merge_t)(UINT, void *, void *, LPARAM);
+
+bool dpa_reserve(DPA *d, int n)
+{
+    if (n <= d->max) return true;
+    int grow = d->grow > 0 ? d->grow : 8;
+    int nmax = ((n + grow - 1) / grow) * grow;
+    void **p = (void **)mem_realloc(d->ptrs, (size_t)nmax * sizeof(void *));
+    if (!p) return false;
+    d->ptrs = p; d->max = nmax;
+    return true;
+}
+
+}   // namespace
+
+static WINAPI void *tt_Alloc(DWORD n) { return mem_alloc(n); }
+static WINAPI void *tt_ReAlloc(void *p, DWORD n) { return mem_realloc(p, n); }
+static WINAPI BOOL tt_Free(void *p) { mem_free(p); return TRUE; }
+static WINAPI DWORD tt_GetSize(void *p) { return (DWORD)mem_size(p); }
+
+/* ---- DPA ---- */
+static WINAPI DPA *tt_DPA_CreateEx(int grow, HANDLE heap)
+{
+    DPA *d = (DPA *)mem_alloc(sizeof *d);
+    if (!d) return nullptr;
+    d->grow = grow > 0 ? grow : 8; d->heap = heap;
+    return d;
+}
+static WINAPI DPA *tt_DPA_Create(int grow) { return tt_DPA_CreateEx(grow, nullptr); }
+static WINAPI BOOL tt_DPA_Destroy(DPA *d) { if (!d) return TRUE; mem_free(d->ptrs); mem_free(d); return TRUE; }
+static WINAPI BOOL tt_DPA_Grow(DPA *d, int grow) { if (!d) return FALSE; if (grow > 0) d->grow = std::max(8, (grow + 7) & ~7); return TRUE; }
+static WINAPI void *tt_DPA_GetPtr(DPA *d, INT_PTR i) { return d && i >= 0 && i < d->count ? d->ptrs[i] : nullptr; }
+static WINAPI int tt_DPA_GetPtrIndex(DPA *d, const void *p)
+{
+    if (!d) return -1;
+    for (int i = 0; i < d->count; i++) if (d->ptrs[i] == p) return i;
+    return -1;
+}
+static WINAPI BOOL tt_DPA_SetPtr(DPA *d, int i, void *p)
+{
+    if (!d || i < 0) return FALSE;
+    if (i >= d->count) {   /* grows the array, the gap is zeroed */
+        if (!dpa_reserve(d, i + 1)) return FALSE;
+        for (int k = d->count; k < i; k++) d->ptrs[k] = nullptr;
+        d->count = i + 1;
+    }
+    d->ptrs[i] = p;
+    return TRUE;
+}
+static WINAPI int tt_DPA_InsertPtr(DPA *d, int i, void *p)
+{
+    if (!d || i < 0) return -1;
+    if (i > d->count) i = d->count;
+    if (!dpa_reserve(d, d->count + 1)) return -1;
+    memmove(d->ptrs + i + 1, d->ptrs + i, (size_t)(d->count - i) * sizeof(void *));
+    d->ptrs[i] = p; d->count++;
+    return i;
+}
+static WINAPI void *tt_DPA_DeletePtr(DPA *d, int i)
+{
+    if (!d || i < 0 || i >= d->count) return nullptr;
+    void *p = d->ptrs[i];
+    memmove(d->ptrs + i, d->ptrs + i + 1, (size_t)(d->count - i - 1) * sizeof(void *));
+    d->count--;
+    return p;
+}
+static WINAPI BOOL tt_DPA_DeleteAllPtrs(DPA *d) { if (!d) return FALSE; d->count = 0; return TRUE; }
+static WINAPI DPA *tt_DPA_Clone(DPA *src, DPA *dst)
+{
+    if (!src) return nullptr;
+    if (!dst) { dst = tt_DPA_CreateEx(src->grow, src->heap); if (!dst) return nullptr; }
+    if (!dpa_reserve(dst, src->count)) return nullptr;
+    memcpy(dst->ptrs, src->ptrs, (size_t)src->count * sizeof(void *));
+    dst->count = src->count;
+    return dst;
+}
+/* a stable sort, as Windows' merge sort */
+static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
+{
+    if (!d || !cmp) return FALSE;
+    std::stable_sort(d->ptrs, d->ptrs + d->count, [&](void *a, void *b) { return cmp(a, b, lp) < 0; });
+    return TRUE;
+}
+static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp, LPARAM lp, UINT opts)
+{
+    if (!d || !cmp || !find) return -1;
+    if (opts & 1 /* DPAS_SORTED */) {
+        int l = 0, r = d->count - 1;
+        while (r >= l) {
+            int x = l + (r - l) / 2, n = cmp(find, d->ptrs[x], lp);
+            if (n == 0) return x;
+            if (n < 0) r = x - 1; else l = x + 1;
+        }
+        if (opts & (2 | 4) /* DPAS_INSERTBEFORE | DPAS_INSERTAFTER */) return l;
+        return -1;
+    }
+    for (int i = start == -1 ? 0 : start; i < d->count; i++) if (cmp(find, d->ptrs[i], lp) == 0) return i;
+    return -1;
+}
+static WINAPI void tt_DPA_EnumCallback(DPA *d, enum_t f, void *data)
+{
+    if (!d || !f) return;
+    for (int i = 0; i < d->count; i++) if (!f(d->ptrs[i], data)) return;
+}
+static WINAPI void tt_DPA_DestroyCallback(DPA *d, enum_t f, void *data) { tt_DPA_EnumCallback(d, f, data); tt_DPA_Destroy(d); }
+static WINAPI ULONGLONG tt_DPA_GetSize(DPA *d) { return d ? sizeof *d + (ULONGLONG)d->max * sizeof(void *) : 0; }
+/* DPA_Merge: both arrays sorted by cmp (DPAM_SORTED: already); items of 2 not in 1 are inserted
+ * (DPAM_UNION) or items of 1 not in 2 deleted (DPAM_INTERSECT); matching ones are merged */
+static WINAPI BOOL tt_DPA_Merge(DPA *d1, DPA *d2, DWORD flags, dpa_compare_t cmp, merge_t merge, LPARAM lp)
+{
+    enum { DPAM_SORTED = 1, DPAM_NORMAL = 2, DPAM_UNION = 4, DPAM_INTERSECT = 8 };
+    enum { DPAMM_MERGE = 1, DPAMM_DELETE = 2, DPAMM_INSERT = 3 };
+    if (!d1 || !d2 || !cmp || !merge) return FALSE;
+    if (!(flags & DPAM_SORTED)) { tt_DPA_Sort(d1, cmp, lp); tt_DPA_Sort(d2, cmp, lp); }
+    int i = d1->count - 1, j = d2->count - 1;
+    while (i >= 0 || j >= 0) {   /* from the ends, so insertions do not move what is still to come */
+        int n = i < 0 ? -1 : j < 0 ? 1 : cmp(d1->ptrs[i], d2->ptrs[j], lp);
+        if (n == 0) {
+            void *m = merge(DPAMM_MERGE, d1->ptrs[i], d2->ptrs[j], lp);
+            if (m) d1->ptrs[i] = m;
+            i--; j--;
+        } else if (n > 0) {   /* only in 1 */
+            if (flags & DPAM_INTERSECT) { void *p = tt_DPA_DeletePtr(d1, i); merge(DPAMM_DELETE, p, nullptr, lp); }
+            i--;
+        } else {              /* only in 2 */
+            if (flags & DPAM_UNION) { void *p = merge(DPAMM_INSERT, d2->ptrs[j], nullptr, lp); if (p) tt_DPA_InsertPtr(d1, i + 1, p); }
+            j--;
+        }
+    }
+    return TRUE;
+}
+
+/* ---- DSA ---- */
+static WINAPI DSA *tt_DSA_Create(int size, int grow)
+{
+    if (size <= 0) return nullptr;
+    DSA *d = (DSA *)mem_alloc(sizeof *d);
+    if (!d) return nullptr;
+    d->item_size = size; d->grow = grow > 0 ? grow : 1;
+    return d;
+}
+static WINAPI BOOL tt_DSA_Destroy(DSA *d) { if (!d) return TRUE; mem_free(d->data); mem_free(d); return TRUE; }
+static WINAPI void *tt_DSA_GetItemPtr(DSA *d, int i) { return d && i >= 0 && i < d->count ? (BYTE *)d->data + (size_t)i * d->item_size : nullptr; }
+static WINAPI BOOL tt_DSA_GetItem(DSA *d, int i, void *dst)
+{
+    void *p = tt_DSA_GetItemPtr(d, i);
+    if (!p || !dst) return FALSE;
+    memmove(dst, p, (size_t)d->item_size);
+    return TRUE;
+}
+static bool dsa_reserve(DSA *d, int n)
+{
+    if (n <= d->max) return true;
+    int nmax = ((n + d->grow - 1) / d->grow) * d->grow;
+    void *p = mem_realloc(d->data, (size_t)nmax * d->item_size);
+    if (!p) return false;
+    d->data = p; d->max = nmax;
+    return true;
+}
+static WINAPI BOOL tt_DSA_SetItem(DSA *d, int i, void *src)
+{
+    if (!d || i < 0 || !src) return FALSE;
+    if (i >= d->count) { if (!dsa_reserve(d, i + 1)) return FALSE; d->count = i + 1; }
+    memmove((BYTE *)d->data + (size_t)i * d->item_size, src, (size_t)d->item_size);
+    return TRUE;
+}
+static WINAPI int tt_DSA_InsertItem(DSA *d, int i, void *src)
+{
+    if (!d || i < 0) return -1;
+    if (i > d->count) i = d->count;
+    if (!dsa_reserve(d, d->count + 1)) return -1;
+    BYTE *at = (BYTE *)d->data + (size_t)i * d->item_size;
+    memmove(at + d->item_size, at, (size_t)(d->count - i) * d->item_size);
+    if (src) memmove(at, src, (size_t)d->item_size); else memset(at, 0, (size_t)d->item_size);
+    d->count++;
+    return i;
+}
+static WINAPI int tt_DSA_DeleteItem(DSA *d, int i)
+{
+    if (!d || i < 0 || i >= d->count) return -1;
+    BYTE *at = (BYTE *)d->data + (size_t)i * d->item_size;
+    memmove(at, at + d->item_size, (size_t)(d->count - i - 1) * d->item_size);
+    d->count--;
+    return i;
+}
+static WINAPI BOOL tt_DSA_DeleteAllItems(DSA *d) { if (!d) return FALSE; d->count = 0; return TRUE; }
+static WINAPI void tt_DSA_EnumCallback(DSA *d, enum_t f, void *data)
+{
+    if (!d || !f) return;
+    for (int i = 0; i < d->count; i++) if (!f((BYTE *)d->data + (size_t)i * d->item_size, data)) return;
+}
+static WINAPI void tt_DSA_DestroyCallback(DSA *d, enum_t f, void *data) { tt_DSA_EnumCallback(d, f, data); tt_DSA_Destroy(d); }
+static WINAPI DSA *tt_DSA_Clone(DSA *d)
+{
+    if (!d) return nullptr;
+    DSA *c = tt_DSA_Create(d->item_size, d->grow);
+    if (!c || !dsa_reserve(c, d->count)) { tt_DSA_Destroy(c); return nullptr; }
+    memcpy(c->data, d->data, (size_t)d->count * d->item_size);
+    c->count = d->count;
+    return c;
+}
+static WINAPI ULONGLONG tt_DSA_GetSize(DSA *d) { return d ? sizeof *d + (ULONGLONG)d->max * d->item_size : 0; }
+
+/* ---- strings: Str_SetPtr replaces *dst with a copy (NULL frees it) ---- */
+static WINAPI BOOL tt_Str_SetPtrW(WCHAR **dst, const WCHAR *src)
+{
+    if (!dst) return FALSE;
+    WCHAR *n = nullptr;
+    if (src) {
+        size_t len = 0; while (src[len]) len++;
+        n = (WCHAR *)mem_alloc((len + 1) * sizeof(WCHAR));
+        if (!n) return FALSE;
+        memcpy(n, src, (len + 1) * sizeof(WCHAR));
+    }
+    mem_free(*dst);
+    *dst = n;
+    return TRUE;
+}
+static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
+{
+    if (!dst) return FALSE;
+    char *n = nullptr;
+    if (src) { size_t len = strlen(src); n = (char *)mem_alloc(len + 1); if (!n) return FALSE; memcpy(n, src, len + 1); }
+    mem_free(*dst);
+    *dst = n;
+    return TRUE;
+}
+/* Str_GetPtr: copies into a buffer of n characters; the length copied, or the length needed when
+ * the buffer is NULL */
+static WINAPI int tt_Str_GetPtrW(const WCHAR *src, WCHAR *dst, int n)
+{
+    if (!dst) { if (!src) return 0; int len = 0; while (src[len]) len++; return len + 1; }
+    if (n <= 0) return 0;
+    if (!src) { dst[0] = 0; return 0; }
+    int len = 0; while (src[len] && len < n - 1) { dst[len] = src[len]; len++; }
+    dst[len] = 0;
+    return len;
+}
+static WINAPI int tt_Str_GetPtrA(const char *src, char *dst, int n)
+{
+    if (!dst) return src ? (int)strlen(src) + 1 : 0;
+    if (n <= 0) return 0;
+    if (!src) { dst[0] = 0; return 0; }
+    int len = (int)strlen(src); if (len > n - 1) len = n - 1;
+    memcpy(dst, src, (size_t)len); dst[len] = 0;
+    return len;
+}
+
+TT_EXPORTS("comctl32", comctl32_dpa,
+    TT_X(Alloc), TT_X(ReAlloc), TT_X(Free), TT_X(GetSize), { "#71", (void *)tt_Alloc }, { "#72", (void *)tt_ReAlloc }, { "#73", (void *)tt_Free },
+    { "#74", (void *)tt_GetSize },
+    TT_X(DPA_Create), TT_X(DPA_CreateEx), TT_X(DPA_Destroy), TT_X(DPA_Grow), TT_X(DPA_Clone), TT_X(DPA_GetPtr), TT_X(DPA_GetPtrIndex),
+    TT_X(DPA_InsertPtr), TT_X(DPA_SetPtr), TT_X(DPA_DeletePtr), TT_X(DPA_DeleteAllPtrs), TT_X(DPA_Sort), TT_X(DPA_Search), TT_X(DPA_EnumCallback),
+    TT_X(DPA_DestroyCallback), TT_X(DPA_GetSize), TT_X(DPA_Merge),
+    { "#328", (void *)tt_DPA_Create }, { "#329", (void *)tt_DPA_Destroy }, { "#330", (void *)tt_DPA_Grow }, { "#331", (void *)tt_DPA_Clone },
+    { "#332", (void *)tt_DPA_GetPtr }, { "#333", (void *)tt_DPA_GetPtrIndex }, { "#334", (void *)tt_DPA_InsertPtr }, { "#335", (void *)tt_DPA_SetPtr },
+    { "#336", (void *)tt_DPA_DeletePtr }, { "#337", (void *)tt_DPA_DeleteAllPtrs }, { "#338", (void *)tt_DPA_Sort }, { "#339", (void *)tt_DPA_Search },
+    { "#340", (void *)tt_DPA_CreateEx }, { "#385", (void *)tt_DPA_EnumCallback }, { "#386", (void *)tt_DPA_DestroyCallback },
+    TT_X(DSA_Create), TT_X(DSA_Destroy), TT_X(DSA_GetItem), TT_X(DSA_GetItemPtr), TT_X(DSA_InsertItem), TT_X(DSA_SetItem), TT_X(DSA_DeleteItem),
+    TT_X(DSA_DeleteAllItems), TT_X(DSA_EnumCallback), TT_X(DSA_DestroyCallback), TT_X(DSA_Clone), TT_X(DSA_GetSize),
+    { "#320", (void *)tt_DSA_Create }, { "#321", (void *)tt_DSA_Destroy }, { "#322", (void *)tt_DSA_GetItem }, { "#323", (void *)tt_DSA_GetItemPtr },
+    { "#324", (void *)tt_DSA_InsertItem }, { "#325", (void *)tt_DSA_SetItem }, { "#326", (void *)tt_DSA_DeleteItem }, { "#327", (void *)tt_DSA_DeleteAllItems },
+    { "#387", (void *)tt_DSA_EnumCallback }, { "#388", (void *)tt_DSA_DestroyCallback },
+    TT_X(Str_SetPtrW), TT_X(Str_SetPtrA), TT_X(Str_GetPtrW), TT_X(Str_GetPtrA), { "#233", (void *)tt_Str_GetPtrA }, { "#234", (void *)tt_Str_SetPtrA },
+    { "#235", (void *)tt_Str_GetPtrW }, { "#236", (void *)tt_Str_SetPtrW })
