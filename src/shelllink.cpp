@@ -5,12 +5,14 @@
  * ID list is derived from it, except for lists that name no file system path (kept as given).
  *
  * Interfaces other than IShellLinkW are tear-offs embedded in the object (one identity, one
- * reference count).
+ * reference count). Saving a .lnk tells the desktop integration (src/shortcuts.cpp) that the
+ * shortcuts changed.
  */
 #include "com.h"
 #include "istream.h"
 #include "lnk.h"
 
+extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 extern void *tt_pidl_from_path(const WCHAR *path);      /* comdlg.cpp: an item ID list for any path */
 
 namespace {
@@ -494,6 +496,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
         tt::ScopedLock g(o->lock);
         if (remember || !name) { o->cur_file = target; o->dirty = false; }
     }
+    tt_shortcuts_changed(target.c_str());
     set_error(0);
     return S_OK;
 }

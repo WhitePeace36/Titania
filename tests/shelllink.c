@@ -514,6 +514,9 @@ static int make_link(int argc, WCHAR **argv)
     if (argc > 6) IShellLinkW_SetIconLocation(sl, argv[6], 0);
     IShellLinkW_SetDescription(sl, L"made by shelllink.exe");
     IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf);
+    WCHAR dir[MAX_PATH];
+    wcscpy(dir, argv[2]);
+    if (wcsrchr(dir, L'\\')) { *wcsrchr(dir, L'\\') = 0; SHCreateDirectoryExW(NULL, dir, NULL); }   /* as installers do */
     HRESULT hr = IPersistFile_Save(pf, argv[2], TRUE);
     IPersistFile_Release(pf);
     IShellLinkW_Release(sl);

@@ -59,6 +59,13 @@ static int test_locks_attrs_times(void)
     RCHECK(CreateFileA("locktest.bin", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE);   /* read-only for real */
     RCHECK(SetFileAttributesA("locktest.bin", FILE_ATTRIBUTE_NORMAL) && GetFileAttributesA("locktest.bin") == FILE_ATTRIBUTE_NORMAL);
     RCHECK(DeleteFileA("locktest.bin"));
+    /* MoveFileEx with no new name deletes; a missing file fails with ERROR_FILE_NOT_FOUND (bug: the
+     * error was not set) */
+    HANDLE mf = CreateFileA("mvdel.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CloseHandle(mf);
+    RCHECK(MoveFileExA("mvdel.bin", NULL, 0) && GetFileAttributesA("mvdel.bin") == INVALID_FILE_ATTRIBUTES);
+    SetLastError(0);
+    RCHECK(!MoveFileExA("mvdel.bin", NULL, 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
     return rfails;
 }
 int main(void) {

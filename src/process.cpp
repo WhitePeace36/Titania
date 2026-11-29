@@ -411,6 +411,20 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
 
     if (tt_spawn_info) { spawn_environment(); return; }
 
+    /* titania --open of a .lnk: the shortcut's arguments verbatim, as Windows passes them */
+    if (const char *raw = getenv("TITANIA_RAW_ARGS")) {
+        char *w = tt_unix_to_win(exe_unix);
+        size_t len = 0;
+        append_arg(&tt_cmdline_a, &len, w);
+        free(w);
+        tt_cmdline_a = (char *)realloc(tt_cmdline_a, len + strlen(raw) + 2);
+        if (*raw) { tt_cmdline_a[len] = ' '; strcpy(tt_cmdline_a + len + 1, raw); }
+        split_command_line(tt_cmdline_a);
+        tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
+        tt_env_set("TITANIA_RAW_ARGS", NULL);   /* not for child processes */
+        unsetenv("TITANIA_RAW_ARGS");
+        return;
+    }
     tt_argc = argc;
     tt_argv = ((char**)calloc(argc + 1, sizeof(char *)));
     tt_argv[0] = tt_unix_to_win(exe_unix);
@@ -1005,6 +1019,7 @@ void tt_exit_process(int code)
     { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_registry_save();
+    { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
     fflush(stdout); fflush(stderr);
     extern void tt_crt_flush_all(void);
     tt_crt_flush_all();
@@ -1190,6 +1205,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[ai], "--imports")) tt_list_imports = true;
         else if (!strcmp(argv[ai], "--version")) { printf("titania 0.1.0 (%s, Wayland-only)\n", TT_64 ? "x86-64" : "i386"); return 0; }
         else if (!strcmp(argv[ai], "--clean-cache")) { extern int tt_image_cache_clean(void); return tt_image_cache_clean(); }
+        else if (!strcmp(argv[ai], "--open") || !strcmp(argv[ai], "--sync-shortcuts") || !strcmp(argv[ai], "--remove-shortcuts")) {
+            extern int tt_shortcuts_main(int argc, char **argv, int ai);
+            return tt_shortcuts_main(argc, argv, ai);
+        }
         else if (!strcmp(argv[ai], "--resolve")) {
             /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */
             char line[512];
@@ -1212,6 +1231,9 @@ int main(int argc, char **argv)
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"
                         "       titania --resolve < names       (print the dll!name lines no builtin resolves)\n"
                         "       titania --clean-cache           (delete the image cache, ~/.cache/titania/images)\n"
+                        "       titania --open FILE             (run a .exe/.lnk from the desktop; the prefix is the one FILE is in)\n"
+                        "       titania --sync-shortcuts [PFX]  (menu entries for the Windows shortcuts of a prefix)\n"
+                        "       titania --remove-shortcuts [PFX] (remove the menu entries Titania made, for PFX or all)\n"
                         "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_DEBUG, TITANIA_STRICT\n");
         return 2;
     }

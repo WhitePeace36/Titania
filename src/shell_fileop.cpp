@@ -207,7 +207,9 @@ static bool remove_tree(const std::string &p)
         }
         return rmdir(p.c_str()) == 0;
     }
-    return unlink(p.c_str()) == 0;
+    if (unlink(p.c_str())) return false;
+    tt_shortcuts_changed_unix(p.c_str());
+    return true;
 }
 static bool copy_file(const std::string &a, const std::string &b)
 {
@@ -258,7 +260,7 @@ static WINAPI int tt_SHFileOperationW(SHFILEOPSTRUCTW_ *op)
         for (const std::string &src : srcs) {
             switch (op->wFunc) {
             case FO_DELETE: if (!remove_tree(src)) err = 2; break;
-            case FO_RENAME: if (rename(src.c_str(), dst.c_str())) err = 0x71 /* DE_SAMEFILE */; break;
+            case FO_RENAME: if (rename(src.c_str(), dst.c_str())) err = 0x71 /* DE_SAMEFILE */; else tt_shortcuts_changed_unix(is_dir(dst) ? nullptr : dst.c_str()); break;
             case FO_COPY: case FO_MOVE: {
                 /* into an existing directory (or several sources, or a wildcard): keep the name */
                 bool into = is_dir(dst) || srcs.size() > 1 || (from.size() > 1 && !multi);
@@ -268,6 +270,7 @@ static WINAPI int tt_SHFileOperationW(SHFILEOPSTRUCTW_ *op)
                 bool ok = op->wFunc == FO_MOVE ? (rename(src.c_str(), target.c_str()) == 0 || (copy_tree(src, target) && remove_tree(src)))
                                                : copy_tree(src, target);
                 if (!ok) err = 0x75 /* DE_OPCANCELLED-like: could not copy */;
+                else tt_shortcuts_changed_unix(is_dir(target) ? nullptr : target.c_str());   /* folders may hold shortcuts */
                 break;
             }
             default: return ERROR_INVALID_PARAMETER;

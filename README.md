@@ -103,6 +103,15 @@ titania --clean-cache                 # delete your image cache (~/.cache/titani
 nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 GiB in
 `~/.cache/titania/images`) are per-user data and stay; uninstall prints how to remove the cache.
 
+Desktop integration: `make install` adds a hidden `titania.desktop` for the Windows MIME types
+(.exe, .msi, .lnk, .bat), so a double-click runs `titania --open FILE` (in the prefix the file
+lies in). Shortcuts that installers save (Start Menu\Programs, Desktop) become menu entries
+`~/.local/share/applications/titania-<id>.desktop` with icons from the program when the installer
+exits; they go away when the `.lnk` is deleted or renamed, with `titania --remove-shortcuts
+[prefix]`, and, through a small per-user sweep run at login (`~/.local/share/titania/
+shortcut-sweep.sh`), when the prefix is deleted or Titania is uninstalled. `titania
+--sync-shortcuts [prefix]` rebuilds them; `TITANIA_SHORTCUTS=0` turns the automatic sync off.
+
 Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source with
 the patch, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that
 directory. The pins are the same as in `packaging/deps.sh`; change both together and regenerate
@@ -128,6 +137,7 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_RELAY` | `1`: ring of recent builtin calls, printed on crashes (with `TITANIA_DEBUG`); `count`: call counts per function, printed at exit |
 | `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables); before Titania's own DXVK/VKD3D-Proton |
 | `TITANIA_BUNDLED` | `0` = do not use Titania's own DXVK/VKD3D-Proton |
+| `TITANIA_SHORTCUTS` | `0` = do not turn Windows shortcuts into menu entries when a program exits |
 | `TITANIA_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
 | `TITANIA_STRICT` | abort on the first call to an unimplemented import |
 | `TITANIA_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |

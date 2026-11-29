@@ -52,7 +52,10 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
         extern void tt_flocks_free(struct tt_flocks *);
         if (o->u.file.locks) tt_flocks_free(o->u.file.locks);
-        if (o->u.file.delete_on_close && o->u.file.path) { if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path); }
+        if (o->u.file.delete_on_close && o->u.file.path) {
+            if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path);
+            tt_shortcuts_changed_unix(o->u.file.path);
+        }
         free(o->u.file.path);
     } else if (o->type == TT_OBJ_FIND) {
         if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
@@ -148,6 +151,7 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         tt_set_last_error(e);
         return INVALID_HANDLE_VALUE;
     }
+    if (wr) tt_shortcuts_changed_unix(up);
     tt_object *o = file_obj(fd, up);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
@@ -683,7 +687,9 @@ static BOOL delete_file(const char *u)
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    return set_err(unlink(u) == 0);
+    if (!set_err(unlink(u) == 0)) return FALSE;
+    tt_shortcuts_changed_unix(u);
+    return TRUE;
 }
 PATH_API_A(DeleteFile, delete_file(u))
 PATH_API_W(DeleteFile)
@@ -747,11 +753,13 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
 static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags)
 {
     char *ua = tt_win_to_unix(a);
-    if (!b) { int r = unlink(ua); free(ua); return r == 0; }
+    /* no new name: delete (the error was not set: bug, tests/files.c checks it) */
+    if (!b) { BOOL ok = set_err(unlink(ua) == 0); if (ok) tt_shortcuts_changed_unix(ua); free(ua); return ok; }
     char *ub = tt_win_to_unix(b);
     BOOL ok;
     if (!(flags & 1 /* REPLACE_EXISTING */) && access(ub, F_OK) == 0) { tt_set_last_error(ERROR_ALREADY_EXISTS); ok = FALSE; }
     else ok = set_err(rename(ua, ub) == 0);
+    if (ok) { tt_shortcuts_changed_unix(ua); tt_shortcuts_changed_unix(ub); }
     free(ua); free(ub);
     return ok;
 }
@@ -791,6 +799,7 @@ static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail)
     } else tt_set_last_error(errno == EEXIST ? ERROR_FILE_EXISTS : tt_errno_to_win(errno));
     if (in >= 0) close(in);
     if (out >= 0) close(out);
+    if (ok) tt_shortcuts_changed_unix(ub);
     free(ua); free(ub);
     return ok;
 }

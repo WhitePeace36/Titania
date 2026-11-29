@@ -10,6 +10,8 @@
 #   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so
 #   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
 #   $LIBDIR/titania/vkd3d-proton/{x64,x86}
+#   $DATADIR/applications/titania.desktop   MIME handler (hidden from menus): double-click on .exe,
+#                                           .msi, .lnk, .bat runs `titania --open FILE`
 #   $LIBDIR/titania/install-manifest        every installed path (one per line, without DESTDIR);
 #                                           directories the install owns end in "/"
 #
@@ -94,6 +96,15 @@ do_install() {
         echo "install.sh: $BUILD32/titania not built (make all32): 32-bit programs will not run" >&2
     fi
     link "$TTLIB/x86_64/titania" "$BINDIR/titania"
+    # the desktop's handler for Windows programs and shortcuts (the MIME types of shared-mime-info)
+    desktop=$(mktemp)
+    printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Titania' 'GenericName=Windows program runner' \
+        'Comment=Run Windows programs and shortcuts on Wayland' "Exec=$BINDIR/titania --open %f" \
+        'Icon=application-x-ms-dos-executable' 'Terminal=false' 'NoDisplay=true' \
+        'MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msdos-program;application/x-ms-ne-executable;application/x-msi;application/x-ms-shortcut;application/x-bat;' \
+        >"$desktop"
+    file 644 "$desktop" "$DATADIR/applications/titania.desktop"
+    rm -f "$desktop"
     # Titania's own DXVK and VKD3D-Proton (packaging/deps.sh), found by the runtime at ../dxvk etc.
     if [ -d "$DEPS/dxvk/x64" ] && [ -d "$DEPS/vkd3d-proton/x64" ]; then
         tree "$DEPS/dxvk" "$TTLIB/dxvk"
@@ -106,6 +117,9 @@ do_install() {
     mkdir -p "$DESTDIR$TTLIB"
     cp "$tmpman" "$DESTDIR$MANIFEST"
     chmod 644 "$DESTDIR$MANIFEST"
+    if [ -z "$DESTDIR" ] && command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q "$DATADIR/applications" 2>/dev/null || true
+    fi
     echo "installed Titania into ${DESTDIR}$PREFIX ($(wc -l <"$DESTDIR$MANIFEST") entries, manifest $MANIFEST)"
 }
 
@@ -144,6 +158,14 @@ do_uninstall() {
         echo "  (or run 'titania --clean-cache' before uninstalling; other users have their own cache)"
     fi
     echo "kept prefixes and settings under ${XDG_DATA_HOME:-~/.local/share}/titania"
+    if [ -z "$DESTDIR" ] && command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q "$DATADIR/applications" 2>/dev/null || true
+    fi
+    # menu entries made for Windows shortcuts (titania --sync-shortcuts) point at the runtime just
+    # removed: the per-user sweep removes them (now for this user, at the next login for others)
+    sweep=${XDG_DATA_HOME:-${HOME:-}/.local/share}/titania/shortcut-sweep.sh
+    if [ -z "$DESTDIR" ] && [ -f "$sweep" ]; then sh "$sweep" && echo "removed your menu entries of Windows shortcuts whose runtime is gone"; fi
+    echo "menu entries of Windows shortcuts go away at each user's next login (or now: sh ~/.local/share/titania/shortcut-sweep.sh)"
 }
 
 case $cmd in

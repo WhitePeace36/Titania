@@ -37,6 +37,11 @@ ck "runtime and ntdll.so installed" '[ -x "$D/usr/lib/titania/x86_64/titania" ] 
 grep -v '/$' "$M" | LC_ALL=C sort >"$T/listed"
 ck "manifest lists exactly the installed files" 'cmp -s "$T/files" "$T/listed" || { diff "$T/files" "$T/listed"; false; }'
 ck "manifest entries are absolute, no DESTDIR" '! grep -v "^/usr/" "$M" | grep -q . && ! grep -q "$D" "$M"'
+A=$D/usr/share/applications/titania.desktop
+ck "MIME handler installed and listed" '[ -f "$A" ] && grep -qx /usr/share/applications/titania.desktop "$M"'
+ck "MIME handler runs titania --open, hidden from menus" 'grep -qx "Exec=/usr/bin/titania --open %f" "$A" && grep -qx NoDisplay=true "$A"'
+ck "MIME handler passes desktop-file-validate" '! command -v desktop-file-validate >/dev/null || desktop-file-validate "$A"'
+ck "MIME handler takes .exe, .msi, .lnk, .bat" '[ "$(sed -n "s/^MimeType=//p" "$A" | tr ";" "\n" | grep -c -x -e application/x-ms-dos-executable -e application/x-msi -e application/x-ms-shortcut -e application/x-bat -e application/vnd.microsoft.portable-executable)" = 5 ]'
 ck "the 32-bit runtime is installed when built" '[ ! -x "${B}32/titania" ] || grep -qx /usr/lib/titania/i386/titania "$M"'
 
 # the installed runtime runs a program (32-bit too, through ../i386/titania)
@@ -96,7 +101,7 @@ inst uninstall >"$T/out2" 2>&1; ck "uninstall succeeds" '[ $? -eq 0 ]'
 ck "uninstall keeps the image cache" '[ -f "$C/1111111111111111.img" ]'
 ck "uninstall prints the cache hint" 'grep -q "kept the image cache" "$T/out2" && grep -q -- "--clean-cache" "$T/out2"'
 ck "foreign file survives" '[ -f "$D/usr/bin/other-tool" ]'
-left=$(cd "$D" && find . -mindepth 1 | grep -v -e '^\./usr$' -e '^\./usr/bin$' -e '^\./usr/bin/other-tool$' -e '^\./usr/lib$')
+left=$(cd "$D" && find . -mindepth 1 | grep -v -e '^\./usr$' -e '^\./usr/bin$' -e '^\./usr/bin/other-tool$' -e '^\./usr/lib$' -e '^\./usr/share$' -e '^\./usr/share/applications$')
 ck "nothing of Titania is left" '[ -z "$left" ] || { echo "$left"; false; }'
 inst uninstall >/dev/null 2>&1; ck "uninstall without a manifest fails" '[ $? -ne 0 ]'
 

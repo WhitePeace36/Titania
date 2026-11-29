@@ -610,6 +610,9 @@ int    tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen);
 char  *tt_win_to_unix(const char *win);          /* malloc'd; resolves case-insensitively */
 char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
 extern char *tt_prefix;                           /* unix path of prefix root */
+/* shortcuts.cpp: a file was written, deleted or renamed; a .lnk among them (or NULL: maybe) makes
+ * this process bring the desktop menu up to date when it exits */
+void   tt_shortcuts_changed_unix(const char *unix_path);
 char  *tt_env_get(const char *name);             /* Windows environment, malloc'd or NULL */
 void   tt_env_set(const char *name, const char *value);
 extern int tt_argc;

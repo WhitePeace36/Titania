@@ -15,6 +15,8 @@ TT_PROTON_DIR=${TITANIA_PROTON:-}; [ "$TT_PROTON_DIR" = 0 ] && TT_PROTON_DIR=
 export TITANIA_PROTON=0
 # so are Titania's own DXVK/VKD3D-Proton (deps/, `make deps`): the Direct3D tests use TITANIA_DLL_PATH
 export TITANIA_BUNDLED=0
+# no menu entries from the shortcuts tests save (tests/shortcuts.sh turns it on in its own XDG dirs)
+export TITANIA_SHORTCUTS=0
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
 
 run() {  # name expected-marker command...
@@ -28,6 +30,7 @@ skip() { skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
 echo "== core runtime"
 run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hello.exe a "b c"
 [ "$B" = build ] && run "install (make install/uninstall into a DESTDIR: manifest, layout, 32-bit hand-over, --clean-cache, image cache kept)" "INSTALL OK" sh ../../tests/install.sh "$PWD/$B"
+[ "$B" = build ] && run "shortcuts (.lnk -> menu entries with icons, removed with the .lnk/prefix/runtime, titania --open, sweep)" "SHORTCUTS OK" sh ../../tests/shortcuts.sh "$PWD/$B"
 run "crt (setjmp/longjmp, Unicode wide ctype, strict imports)" "CRT OK" env TITANIA_STRICT=1 ../titania crt.exe
 run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail
 run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRICT=1 ../titania oleaut32.exe

@@ -342,7 +342,7 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
         bool replace = flags & 1;
         if (!replace && access(ux, F_OK) == 0) { free(ux); return io->Status = ST_OBJECT_NAME_COLLISION; }
         int r = rename(o->u.file.path, ux);
-        if (!r) { free(o->u.file.path); o->u.file.path = ux; } else free(ux);
+        if (!r) { tt_shortcuts_changed_unix(o->u.file.path); tt_shortcuts_changed_unix(ux); free(o->u.file.path); o->u.file.path = ux; } else free(ux);
         if (r) return io->Status = win32_to_status(tt_errno_to_win(errno));
         break;
     }

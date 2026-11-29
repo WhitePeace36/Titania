@@ -11,4 +11,6 @@ post_remove() {
   echo ':: Titania removed. Per-user data was kept:'
   echo '   - prefixes and settings: ~/.local/share/titania'
   echo '   - the image cache: ~/.cache/titania/images (rm -rf it, or run titania --clean-cache before removing)'
+  echo '   Menu entries made for Windows shortcuts go away at the next login'
+  echo '   (or now, per user: sh ~/.local/share/titania/shortcut-sweep.sh).'
 }
