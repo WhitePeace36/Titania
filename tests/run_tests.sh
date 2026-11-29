@@ -287,13 +287,19 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
     else skip "Wayland tests on Weston" "weston failed to start"; fi
 fi
 if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
-    # KDE's compositor on its virtual backend (also exercises kde_output_order_v1)
-    kwin_wayland --virtual --socket titania-kwin-$$ --width 1280 --height 720 >/dev/null 2>&1 &
-    KPID=$!; sleep 4
-    if kill -0 $KPID 2>/dev/null; then
+    # KDE's compositor on its virtual backend (also exercises kde_output_order_v1), on a private D-Bus:
+    # on the user's session bus it would take org.kde.KWin and org.freedesktop.ScreenSaver from Plasma
+    KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
+    if [ -n "$KBUS_ADDR" ]; then
+        DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --socket titania-kwin-$$ --width 1280 --height 720 >/dev/null 2>&1 &
+        KPID=$!; sleep 4
+    else KPID=; fi
+    if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         WAYLAND_DISPLAY=titania-kwin-$$ wayland_tests "KWin virtual"; ran_wayland=1
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
-    else skip "Wayland tests on KWin" "kwin_wayland failed to start"; fi
+    else skip "Wayland tests on KWin" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
+    [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
 fi
 run "xaudio2 (builtin XAudio2 2.9/2.7: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
 run "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
