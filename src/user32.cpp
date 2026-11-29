@@ -1393,7 +1393,7 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case WM_NCCALCSIZE: if (w && lp) nc_calc(w, w->style, w->exstyle, (RECT *)lp); return 0;
     case 0x0085 /* WM_NCPAINT */: if (w) tt_nc_paint(h); return 0;
-    case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A5: case 0x00A6:   /* WM_NCMOUSEMOVE ... */
+    case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A6:   /* WM_NCMOUSEMOVE ... */
         return tt_nc_mouse(h, m, wp, lp);
     case WM_NCCREATE: return TRUE;
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
@@ -1425,8 +1425,23 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (wp == 0x73 /* VK_F4 */ && (lp & (1 << 29))) { tt_PostMessageW(h, WM_SYSCOMMAND, 0xF060, 0); return 0; }
         tt_nc_key(h, m, wp, lp);
         return 0;
-    case WM_SYSKEYUP: case WM_SYSCHAR: case WM_KEYUP:
+    case WM_SYSKEYUP: case WM_SYSCHAR:
+        if (m == WM_SYSKEYUP && wp == 0x79 /* VK_F10 */ && (key_state[0x10] & 0x80)) { send_message(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, (LPARAM)-1); return 0; }   /* Shift+F10 */
         tt_nc_key(h, m, wp, lp);   /* Alt, F10 and Alt+letter open the menu bar */
+        return 0;
+    case WM_KEYUP:   /* the context menu key */
+        if (wp == 0x5D /* VK_APPS */) send_message(h, 0x007B, (WPARAM)h, (LPARAM)-1);
+        return 0;
+    case WM_RBUTTONUP: {   /* a right click asks for the context menu, at the screen position */
+        LONG ox = 0, oy = 0;
+        if (w) client_origin(w, &ox, &oy);
+        LONG x = (short)LOWORD_(lp) + ox, y = (short)HIWORD_(lp) + oy;
+        send_message(h, 0x007B, (WPARAM)h, (LPARAM)(((y & 0xFFFF) << 16) | (x & 0xFFFF)));
+        return 0;
+    }
+    case 0x00A5 /* WM_NCRBUTTONUP */: send_message(h, 0x007B, (WPARAM)h, lp); return 0;
+    case 0x007B /* WM_CONTEXTMENU */:   /* not handled by a child: its parent may */
+        if (w && (w->style & WS_CHILD) && w->parent) send_message(w->parent, 0x007B, wp, lp);
         return 0;
     case WM_NCACTIVATE: return TRUE;
     case WM_MOUSEACTIVATE_: return 1;

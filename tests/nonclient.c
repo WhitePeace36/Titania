@@ -45,8 +45,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m) {
     case WM_VSCROLL: case WM_HSCROLL: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_NCLBUTTONDOWN: case WM_SIZE: case WM_MOUSEMOVE: case WM_NCMOUSEMOVE:
     case WM_SYSCOMMAND: case WM_COMMAND: case WM_INITMENU: case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
-    case WM_UNINITMENUPOPUP: case WM_CONTEXTMENU: case WM_MENUCOMMAND:
+    case WM_UNINITMENUPOPUP: case WM_MENUCOMMAND:
         log_add(h, m, w, l);
+        break;
+    case WM_CONTEXTMENU:
+        log_add(h, m, w, l);
+        if (GetPropW(h, L"eat")) return 0;
         break;
     case WM_INITMENUPOPUP:
         log_add(h, m, w, l);
@@ -773,6 +777,36 @@ static void test_popup(void)
     DestroyMenu(pm);
 }
 
+/* DefWindowProc asks for context menus: right button up, the menu key, Shift+F10; children pass it on */
+static void test_contextmenu(void)
+{
+    HWND c = child(0, 0, 40, 30, 50, 50, NULL);
+    POINT o = { 0, 0 }; ClientToScreen(c, &o);
+    log_clear();
+    SendMessageW(c, WM_RBUTTONUP, 0, MAKELPARAM(3, 4));
+    int i = log_find(c, WM_CONTEXTMENU, 0);
+    CHECK(i >= 0 && logv[i].wp == (WPARAM)c && logv[i].lp == MAKELPARAM(o.x + 3, o.y + 4));
+    i = log_find(top, WM_CONTEXTMENU, 0);
+    CHECK(i >= 0 && logv[i].wp == (WPARAM)c && logv[i].lp == MAKELPARAM(o.x + 3, o.y + 4));   /* the parent hears it too */
+    log_clear();
+    SendMessageW(c, WM_KEYUP, VK_APPS, 0);
+    i = log_find(c, WM_CONTEXTMENU, 0); CHECK(i >= 0 && logv[i].lp == -1);
+    BYTE ks[256]; GetKeyboardState(ks); BYTE saved = ks[VK_SHIFT]; ks[VK_SHIFT] = 0x80; SetKeyboardState(ks);
+    log_clear();
+    SendMessageW(c, WM_SYSKEYUP, VK_F10, 0);
+    i = log_find(c, WM_CONTEXTMENU, 0); CHECK(i >= 0 && logv[i].lp == -1);
+    ks[VK_SHIFT] = saved; SetKeyboardState(ks);
+    /* a child that handles it keeps it */
+    SetPropW(c, L"eat", (HANDLE)1);
+    log_clear();
+    SendMessageW(c, WM_RBUTTONUP, 0, MAKELPARAM(3, 4));
+    CHECK(log_find(c, WM_CONTEXTMENU, 0) >= 0 && log_find(top, WM_CONTEXTMENU, 0) < 0);
+    log_clear();
+    SendMessageW(c, WM_KEYUP, 'A', 0);   /* other keys ask for nothing */
+    CHECK(log_find(c, WM_CONTEXTMENU, 0) < 0);
+    DestroyWindow(c);
+}
+
 /* the smaller menu functions */
 static void test_menu_api(void)
 {
@@ -844,6 +878,7 @@ int main(void)
     test_metrics();
     test_menu_bar();
     test_popup();
+    test_contextmenu();
     test_menu_api();
     DestroyWindow(top);
     if (!fails) printf("NONCLIENT OK\n");
