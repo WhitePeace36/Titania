@@ -245,6 +245,30 @@ static void test_load(void)
     HCURSOR ani = LoadCursorFromFileA("test.ani");
     CHECK(ani && GetIconInfo(ani, &ii) && ii.xHotspot == 3 && ii.yHotspot == 4);   /* first frame */
     DeleteObject(ii.hbmMask);
+    /* animated cursors keep every frame: the steps, their rates, DrawIconEx of a step */
+    typedef HCURSOR (WINAPI *gcfi_t)(HCURSOR, DWORD, DWORD, DWORD *, DWORD *);
+    gcfi_t gcfi = (gcfi_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetCursorFrameInfo");
+    DWORD rate = 0, steps = 0;
+    CHECK(gcfi && gcfi(ani, 0, 1, &rate, &steps) == ani && steps == 2 && rate == 10);
+    HCURSOR ani2 = LoadCursorFromFileA("test2.ani");
+    CHECK(ani2 && GetIconInfo(ani2, &ii) && ii.xHotspot == 9 && ii.yHotspot == 9);   /* step 0 shows frame 1 */
+    DeleteObject(ii.hbmMask);
+    CHECK(gcfi && gcfi(ani2, 0, 1, &rate, &steps) == ani2 && steps == 3 && rate == 6);
+    CHECK(gcfi && gcfi(ani2, 0, 3, &rate, &steps) == NULL);   /* failure: past the last step */
+    {
+        HDC adc = CreateCompatibleDC(NULL);
+        BITMAPINFO abi = { { sizeof(BITMAPINFOHEADER), 32, -32, 1, 32, BI_RGB } }; void *abits;
+        HBITMAP abm = CreateDIBSection(NULL, &abi, DIB_RGB_COLORS, &abits, NULL, 0);
+        SelectObject(adc, abm);
+        CHECK(DrawIconEx(adc, 0, 0, ani2, 0, 0, 2, NULL, DI_NORMAL));
+        SetLastError(0);
+        CHECK(!DrawIconEx(adc, 0, 0, ani2, 0, 0, 3, NULL, DI_NORMAL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        DeleteDC(adc); DeleteObject(abm);
+    }
+    HCURSOR prev = SetCursor(ani2);   /* plays on a timer thread; the next SetCursor stops it */
+    Sleep(250);
+    SetCursor(prev);
+    CHECK(DestroyCursor(ani2));
     SetLastError(0xdeadbeef);
     CHECK(LoadImageA(NULL, "missing.ico", IMAGE_ICON, 0, 0, LR_LOADFROMFILE) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
     CHECK(LoadCursorFromFileA("missing.cur") == NULL);

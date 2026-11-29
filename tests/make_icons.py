@@ -3,7 +3,8 @@
 test.ico: 16x16 and 32x32 32-bit DIB images (opaque red square on a transparent border, colour
           keyed by size: red at 32, green at 16) and a 48x48 PNG image (blue)
 test.cur: a 32x32 monochrome cursor, hotspot (5, 7), with inverting pixels in the top-left corner
-test.ani: RIFF ACON with two .cur frames (the first one has hotspot (3, 4))"""
+test.ani: RIFF ACON with two .cur frames (the first one has hotspot (3, 4))
+test2.ani: the same frames in three steps, sequence 1 0 1, rates 3 6 9 jiffies"""
 import struct, sys, zlib, os
 
 out = sys.argv[1]
@@ -70,6 +71,10 @@ anih = struct.pack("<9I", 36, 2, 2, 0, 0, 0, 0, 10, 1)
 fram = b"fram" + riff_chunk(b"icon", frame1) + riff_chunk(b"icon", frame2)
 body = b"ACON" + riff_chunk(b"anih", anih) + riff_chunk(b"LIST", fram)
 ani = b"RIFF" + struct.pack("<I", len(body)) + body
-for name, data in (("test.ico", ico), ("test.cur", cur), ("test.ani", ani)):
+# test2.ani: three steps over the two frames (sequence 1, 0, 1) with their own rates
+anih2 = struct.pack("<9I", 36, 2, 3, 0, 0, 0, 0, 10, 3)
+body2 = b"ACON" + riff_chunk(b"anih", anih2) + riff_chunk(b"rate", struct.pack("<3I", 3, 6, 9)) + riff_chunk(b"seq ", struct.pack("<3I", 1, 0, 1)) + riff_chunk(b"LIST", fram)
+ani2 = b"RIFF" + struct.pack("<I", len(body2)) + body2
+for name, data in (("test.ico", ico), ("test.cur", cur), ("test.ani", ani), ("test2.ani", ani2)):
     with open(os.path.join(out, name), "wb") as f:
         f.write(data)

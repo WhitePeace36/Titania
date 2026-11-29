@@ -11,10 +11,14 @@
  *    cursors (IDC_*) stay cursor-shape-v1 shapes.
  *
  * LoadIcon/LoadCursor and LR_SHARED images are shared: one object per module and name, never
- * destroyed by DestroyIcon. Animated cursors show their first frame.
+ * destroyed by DestroyIcon. Animated cursors (.ani, RT_ANICURSOR) keep every frame with the
+ * sequence and rates of the file: SetCursor plays them on a timer thread, DrawIconEx draws the step
+ * it is asked for.
  */
 #include "titania.h"
 #include <png.h>
+#include <atomic>
+#include <time.h>
 #include <pthread.h>
 #include <string>
 #include <vector>
@@ -43,6 +47,8 @@ struct icon_obj {
     bool shared = false;
     HMODULE module = nullptr;
     wstring16 res_name; WORD res_id = 0;
+    std::vector<icon_obj> frames;             /* animated cursors: the frames, */
+    std::vector<int> seq, rate_ms, rate_jiffies;   /* and per step the frame and its time (ms, 1/60 s) */
 };
 pthread_mutex_t icons_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<icon_obj *> icons;                /* handle = BASE + 4 * index */
@@ -258,30 +264,70 @@ const BYTE *resource(HMODULE m, LPCWSTR name, LPCWSTR type, DWORD *size)
     *size = api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource")(m, r);
     return (const BYTE *)api<void *(WINAPI *)(HMODULE, HANDLE)>("kernel32", "LoadResource")(m, r);
 }
-/* the first frame of a RIFF ACON (.ani) file or RT_ANICURSOR resource: an embedded .ico/.cur */
-bool ani_first_frame(const BYTE *d, size_t n, const BYTE **frame, size_t *fsize)
+/* a whole RIFF ACON: the frames (embedded .ico/.cur), the step sequence and the step times
+ * (jiffies of 1/60 s: the "rate" chunk, else the header's display rate) */
+struct ani_info { std::vector<std::pair<const BYTE *, size_t>> frames; std::vector<int> seq, rate; int steps = 0, disp = 10; };
+bool ani_parse(const BYTE *d, size_t n, ani_info *a)
 {
     if (n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "ACON", 4)) return false;
-    size_t p = 12;
-    while (p + 8 <= n) {
+    for (size_t p = 12; p + 8 <= n;) {
         DWORD len = *(const DWORD *)(d + p + 4);
-        if (!memcmp(d + p, "LIST", 4) && p + 12 <= n && !memcmp(d + p + 8, "fram", 4)) {
-            size_t q = p + 12, end = p + 8 + len < n ? p + 8 + len : n;
-            while (q + 8 <= end) {
+        size_t body = p + 8, end = body + len < n ? body + len : n;
+        if (!memcmp(d + p, "anih", 4) && len >= 36) { a->steps = (int)*(const DWORD *)(d + body + 8); a->disp = (int)*(const DWORD *)(d + body + 28); }
+        else if (!memcmp(d + p, "rate", 4)) for (size_t q = body; q + 4 <= end; q += 4) a->rate.push_back((int)*(const DWORD *)(d + q));
+        else if (!memcmp(d + p, "seq ", 4)) for (size_t q = body; q + 4 <= end; q += 4) a->seq.push_back((int)*(const DWORD *)(d + q));
+        else if (!memcmp(d + p, "LIST", 4) && len >= 4 && !memcmp(d + body, "fram", 4)) {
+            for (size_t q = body + 4; q + 8 <= end;) {
                 DWORD l2 = *(const DWORD *)(d + q + 4);
-                if (!memcmp(d + q, "icon", 4) && q + 8 + l2 <= end) { *frame = d + q + 8; *fsize = l2; return true; }
+                if (!memcmp(d + q, "icon", 4) && q + 8 + l2 <= end) a->frames.push_back({ d + q + 8, l2 });
                 q += 8 + l2 + (l2 & 1);
             }
         }
         p += 8 + len + (len & 1);
     }
-    return false;
+    return !a->frames.empty();
+}
+HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags);
+/* a frame's temporary handle: the object goes, its copy stays in the animation */
+void drop_temp(HICON h)
+{
+    uintptr_t i = ((uintptr_t)h - ICON_BASE) / 4;
+    pthread_mutex_lock(&icons_lock);
+    icon_obj *o = i < icons.size() ? icons[i] : nullptr;
+    if (o) icons[i] = nullptr;
+    pthread_mutex_unlock(&icons_lock);
+    delete o;
+}
+/* an animated cursor: every frame decoded; the object itself shows the first step */
+HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
+{
+    icon_obj *o = new icon_obj();
+    for (auto &f : a.frames) {
+        HICON h = from_file_data(f.first, f.second, icon, cx, cy, flags);
+        icon_obj *fo = get_icon(h);
+        if (!fo) { delete o; return nullptr; }
+        o->frames.push_back(*fo);
+        drop_temp(h);
+    }
+    int steps = a.steps > 0 ? a.steps : (int)(a.seq.empty() ? a.frames.size() : a.seq.size());
+    for (int i = 0; i < steps; i++) {
+        int f = i < (int)a.seq.size() ? a.seq[(size_t)i] : i;
+        if (f < 0 || f >= (int)o->frames.size()) f = 0;
+        int j = i < (int)a.rate.size() ? a.rate[(size_t)i] : a.disp;
+        o->seq.push_back(f);
+        o->rate_ms.push_back((j > 0 ? j : 1) * 1000 / 60);
+        o->rate_jiffies.push_back(j > 0 ? j : 1);
+    }
+    icon_obj &first = o->frames[(size_t)o->seq[0]];
+    o->w = first.w; o->h = first.h; o->hx = first.hx; o->hy = first.hy; o->is_icon = first.is_icon;
+    o->argb = first.argb; o->and_mask = first.and_mask; o->xor_mono = first.xor_mono; o->alpha = first.alpha;
+    return add_icon(o);
 }
 /* an .ico/.cur file image: pick an entry, decode it */
 HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags)
 {
-    const BYTE *fr; size_t fsz;
-    if (ani_first_frame(d, n, &fr, &fsz)) { d = fr; n = fsz; }
+    ani_info ani;
+    if (ani_parse(d, n, &ani)) return from_ani(ani, icon, cx, cy, flags);
     if (n < sizeof(icondir)) { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
     const icondir *dir = (const icondir *)d;
     if (dir->reserved || (dir->type != 1 && dir->type != 2) || !dir->count || sizeof(icondir) + dir->count * sizeof(icondirentry) > n) {
@@ -584,8 +630,11 @@ static WINAPI BOOL tt_GetIconInfoExA(HICON h, ICONINFOEX_<char> *ii) { return ic
 /* ---- drawing ---- */
 static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, UINT step, HBRUSH brush, UINT flags)
 {
-    (void)step;
     icon_obj *o = get_icon(h);
+    if (o && !o->frames.empty()) {   /* an animated cursor: the step's frame; past the last step fails */
+        if (step >= o->seq.size()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        o = &o->frames[(size_t)o->seq[step]];
+    }
     if (!o) {
         if (is_stock(h)) return TRUE;                          /* themed system images: nothing to draw here */
         tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_);
@@ -651,23 +700,74 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
     return TRUE;
 }
 
-/* SetCursor with a custom cursor: hand its image to the compositor; false for system cursors */
-bool tt_cursoricon_show(HCURSOR c)
+namespace {
+std::vector<uint32_t> premultiplied(const icon_obj *o)
 {
-    icon_obj *o = get_icon((HICON)c);
-    if (!o) return false;
     std::vector<uint32_t> pm(o->argb.size());
     for (size_t i = 0; i < pm.size(); i++) {
         uint32_t p = o->argb[i], a = p >> 24;
         if (!o->xor_mono.empty() && o->and_mask[i] && o->xor_mono[i]) { pm[i] = 0xFF000000; continue; }   /* inverting: black */
         pm[i] = (a << 24) | (((p >> 16 & 255) * a / 255) << 16) | (((p >> 8 & 255) * a / 255) << 8) | ((p & 255) * a / 255);
     }
+    return pm;
+}
+/* the animation: a native thread steps through prepared frames until another cursor is set */
+struct anim_frame { std::vector<uint32_t> px; int w, h, hx, hy, ms; };
+std::atomic<unsigned> anim_gen{ 0 };
+std::atomic<int> anim_steps{ 0 };   /* frames shown by the running animation (tests read it via GetCursorFrameInfo) */
+struct anim_job { std::vector<anim_frame> steps; unsigned gen; };
+void *animate(void *p)
+{
+    anim_job *j = (anim_job *)p;
+    for (size_t i = 1; anim_gen.load() == j->gen; i = (i + 1) % j->steps.size()) {
+        struct timespec ts = { j->steps[(i + j->steps.size() - 1) % j->steps.size()].ms / 1000, (j->steps[(i + j->steps.size() - 1) % j->steps.size()].ms % 1000) * 1000000L };
+        nanosleep(&ts, nullptr);
+        if (anim_gen.load() != j->gen) break;
+        const anim_frame &f = j->steps[i];
+        tt_wl_set_cursor_image(f.px.data(), f.w, f.h, f.hx, f.hy);
+        anim_steps.fetch_add(1);
+    }
+    delete j;
+    return nullptr;
+}
+}
+/* SetCursor with a custom cursor: hand its image to the compositor (animated ones step on a timer
+ * thread); false for system cursors */
+bool tt_cursoricon_show(HCURSOR c)
+{
+    unsigned gen = anim_gen.fetch_add(1) + 1;   /* any running animation stops */
+    icon_obj *o = get_icon((HICON)c);
+    if (!o) return false;
+    std::vector<uint32_t> pm = premultiplied(o);
     tt_wl_set_cursor_image(pm.data(), o->w, o->h, o->hx, o->hy);
+    if (o->seq.size() > 1) {
+        anim_job *j = new anim_job{ {}, gen };
+        for (size_t i = 0; i < o->seq.size(); i++) {
+            const icon_obj &f = o->frames[(size_t)o->seq[i]];
+            j->steps.push_back({ premultiplied(&f), f.w, f.h, f.hx, f.hy, o->rate_ms[i] });
+        }
+        anim_steps.store(0);
+        pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&t, &a, animate, j)) delete j;
+        pthread_attr_destroy(&a);
+    }
     return true;
 }
+/* GetCursorFrameInfo (undocumented): the step's display rate (jiffies) and the step count */
+static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD step, DWORD *rate, DWORD *steps)
+{
+    (void)reserved;
+    icon_obj *o = get_icon((HICON)c);
+    if (!o || !rate || !steps) return nullptr;
+    if (o->seq.empty()) { *rate = 0; *steps = 1; return c; }
+    if (step >= o->seq.size()) return nullptr;
+    *rate = (DWORD)o->rate_jiffies[step]; *steps = (DWORD)o->seq.size();
+    return c;
+}
+int tt_cursor_anim_steps(void) { return anim_steps.load(); }
 
 TT_EXPORTS("user32", cursoricon,
     TT_X(LookupIconIdFromDirectoryEx), TT_X(LookupIconIdFromDirectory), TT_X(CreateIconFromResourceEx), TT_X(CreateIconFromResource),
     TT_X(LoadIconW), TT_X(LoadIconA), TT_X(LoadCursorW), TT_X(LoadCursorA), TT_X(LoadCursorFromFileW), TT_X(LoadCursorFromFileA),
     TT_X(CreateIconIndirect), TT_X(CreateCursor), TT_X(CreateIcon), TT_X(CopyIcon), TT_X(DestroyIcon), TT_X(DestroyCursor),
-    TT_X(GetIconInfo), TT_X(GetIconInfoExW), TT_X(GetIconInfoExA), TT_X(DrawIconEx))
+    TT_X(GetIconInfo), TT_X(GetIconInfoExW), TT_X(GetIconInfoExA), TT_X(DrawIconEx), TT_X(GetCursorFrameInfo))
