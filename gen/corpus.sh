@@ -27,6 +27,8 @@ PF="$PREFIX/drive_c/Program Files"
 L=$CORPUS/logs/${1:-run}
 mkdir -p "$L"
 export WAYLAND_DISPLAY=tt-corpus TITANIA_MILESTONES=1 DXVK_LOG_LEVEL=info VKD3D_DEBUG=warn
+# credentials the programs save stay in the prefix instead of the desktop's Secret Service (KWallet, ...)
+export TITANIA_CREDENTIALS=${TITANIA_CREDENTIALS:-file}
 unset DISPLAY
 RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 WPID=

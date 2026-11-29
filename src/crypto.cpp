@@ -1187,6 +1187,7 @@ bool dpapi_key(unsigned char key[32])
     return have;
 }
 }
+bool tt_dpapi_key(unsigned char key[32]) { return dpapi_key(key); }   /* the credential manager's file store (credman.cpp) */
 /* blob: "TTDP" | u32 desc bytes | desc (UTF-16) | nonce[12] | tag[16] | ciphertext; header and entropy are authenticated */
 static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_BLOB_ *entropy, void *res, void *prompt, DWORD flags, DATA_BLOB_ *out)
 {

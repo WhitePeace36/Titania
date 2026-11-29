@@ -66,6 +66,12 @@ else skip "console on a pseudo-terminal" "script(1) not installed"; fi
 if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
     run "filedlg (portal file dialogs: GetOpenFileName/GetSaveFileName, SHBrowseForFolder, IFileOpenDialog/IFileSaveDialog, PIDLs, shell items)" "FILEDLG OK" dbus-run-session -- sh -c "python3 -I ../../tests/fake_portal.py 60 >../fake-portal.log 2>&1 & P=\$!; sleep 1; TITANIA_STRICT=1 ../titania filedlg.exe; R=\$?; kill \$P; exit \$R"
 else skip "filedlg" "dbus-run-session or python3-dbus/gi missing"; fi
+CREDP=$PWD/$B/cred-prefix; rm -rf "$CREDP"; mkdir -p "$CREDP"
+run "credman without a Secret Service (encrypted 0600 file store in the prefix, cross-process)" "CREDFILE OK" sh -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe && [ \"\$(stat -c %a '$CREDP/credentials.dat')\" = 600 ] && ! grep -qaP 'k\\x00e\\x00p\\x00t' '$CREDP/credentials.dat' && echo CREDFILE OK"
+if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null && { if [ "$B" = build32 ]; then ls /usr/lib32/libsecret-1.so.0 /usr/lib/i386-linux-gnu/libsecret-1.so.0; else ls /usr/lib/libsecret-1.so.0 /usr/lib64/libsecret-1.so.0 /usr/lib/x86_64-linux-gnu/libsecret-1.so.0; fi; } 2>/dev/null | grep -q .; then
+    rm -rf "$CREDP"; mkdir -p "$CREDP"
+    run "credman on a Secret Service (libsecret, private fake service, nothing in the prefix)" "CREDSS OK" dbus-run-session -- sh -c "python3 -I ../../tests/fake_secrets.py 60 >../fake-secrets.log 2>&1 & P=\$!; sleep 1; TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe; R=\$?; kill \$P; [ \$R = 0 ] && grep -q 'CreateItem Titania: titania/kept' ../fake-secrets.log && [ ! -e '$CREDP/credentials.dat' ] && echo CREDSS OK"
+else skip "credman on a Secret Service" "dbus-run-session, python3-dbus/gi or libsecret missing"; fi
 run "filedlg without a portal (dialogs fail cleanly)" "FILEDLG NOPORTAL OK" env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania filedlg.exe noportal
 run "marshal (CoMarshalInterface, free-threaded marshaller, BSTR/VARIANT/SAFEARRAY/handle wire formats, proxy/stub DLLs)" "MARSHAL OK" env TITANIA_STRICT=1 ../titania marshal.exe
 run "mfplat (Media Foundation attributes, media types, buffers, samples, async results, events, MFTs, PropVariantTo*)" "MFPLAT OK" env TITANIA_STRICT=1 ../titania mfplat.exe
