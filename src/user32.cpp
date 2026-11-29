@@ -5,6 +5,7 @@
  */
 #include "user.h"
 #include "joystick.h"
+#include "display.h"
 #include <unistd.h>
 #include <time.h>
 #include <math.h>
@@ -389,7 +390,7 @@ static int monitor_from_rect(const RECT *r)
     return best;
 }
 
-void tt_user_on_monitors_changed(void) {}
+void tt_user_on_monitors_changed(void) { tt_devenum_kick(); }   /* monitor device notifications */
 
 /* ------------------------------------------------------------------ geometry helpers */
 
@@ -2156,40 +2157,232 @@ static WINAPI LONG tt_ChangeDisplaySettingsExA(LPCSTR dev, DEVMODEA *dm, HWND h,
 }
 static WINAPI LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f) { return tt_ChangeDisplaySettingsExA(NULL, dm, NULL, f, NULL); }
 
+/* Display devices and the display configuration. Adapter and monitor identity come from
+ * src/display.cpp; the IDs and interface paths are the ones setupapi/cfgmgr32 report (src/devenum.cpp). */
 typedef struct { DWORD cb; WCHAR DeviceName[32]; WCHAR DeviceString[128]; DWORD StateFlags; WCHAR DeviceID[128]; WCHAR DeviceKey[128]; } DISPLAY_DEVICEW;
+static void put_w(WCHAR *dst, int cap, const char *s) { int n = tt_utf8_to_utf16(s, -1, dst, cap); if (n <= 0 || n > cap) dst[cap - 1] = 0; }
+static const char kMonitorClass[] = "{4d36e96e-e325-11ce-bfc1-08002be10318}";
+static std::string adapter_video_guid(const tt_display_adapter &a)
+{
+    char b[64];
+    snprintf(b, sizeof b, "{%08X-%04X-%04X-%04X-%04X%08X}", a.hash, a.ven, a.dev, 0x5454, a.sven, (unsigned)a.sdev << 16 | a.rev);
+    return b;
+}
 static WINAPI BOOL tt_EnumDisplayDevicesW(LPCWSTR dev, DWORD idx, DISPLAY_DEVICEW *dd, DWORD flags)
 {
-    (void)flags;
-    if (dev) {   /* monitor attached to an adapter */
+    if (!dd || dd->cb < offsetof(DISPLAY_DEVICEW, DeviceID)) return FALSE;
+    bool full = dd->cb >= sizeof(DISPLAY_DEVICEW);
+    char b[256];
+    if (dev && *dev) {   /* the monitor attached to a display */
         int mon = device_monitor(dev);
         if (mon < 0 || idx > 0) return FALSE;
-        char name[160]; snprintf(name, sizeof name, "%s\\Monitor0", "\\\\.\\DISPLAY1");
-        tt_utf8_to_utf16(name, -1, dd->DeviceName, 32);
-        tt_utf8_to_utf16(tt_wl_monitor(mon)->name[0] ? tt_wl_monitor(mon)->name : "Generic Monitor", -1, dd->DeviceString, 128);
-        dd->StateFlags = 3;
-        tt_utf8_to_utf16("MONITOR\\HCN0001", -1, dd->DeviceID, 128);
+        tt_display_mon m;
+        tt_display_monitor(mon, &m);
+        char *dn = tt_w2u(tt_wl_monitor(mon)->device, -1);
+        snprintf(b, sizeof b, "%s\\Monitor0", dn);
+        free(dn);
+        put_w(dd->DeviceName, 32, b);
+        put_w(dd->DeviceString, 128, m.edid_ok ? "Generic PnP Monitor" : "Generic Non-PnP Monitor");
+        dd->StateFlags = 3;   /* DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED */
+        if (full) {
+            std::string id = tt_display_monitor_id(m);
+            int drv = tt_devenum_driver_index(id);
+            if (flags & 1 /* EDD_GET_DEVICE_INTERFACE_NAME */) put_w(dd->DeviceID, 128, tt_devenum_iface_path(id).c_str());
+            else { snprintf(b, sizeof b, "MONITOR\\%s\\%s\\%04d", m.hwid, kMonitorClass, drv); put_w(dd->DeviceID, 128, b); }
+            snprintf(b, sizeof b, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\%s\\%04d", kMonitorClass, drv);
+            put_w(dd->DeviceKey, 128, b);
+        }
         return TRUE;
     }
     if ((int)idx >= tt_wl_monitor_count()) return FALSE;
+    tt_display_adapter a;
+    tt_display_adapter_info(&a);
     memcpy(dd->DeviceName, tt_wl_monitor((int)idx)->device, 64);
-    tt_utf8_to_utf16("Titania Wayland Display", -1, dd->DeviceString, 128);
-    dd->StateFlags = 1 /* ATTACHED_TO_DESKTOP */ | (tt_wl_monitor((int)idx)->primary ? 4 : 0);
-    tt_utf8_to_utf16("PCI\\VEN_0000&DEV_0000", -1, dd->DeviceID, 128);
-    dd->DeviceKey[0] = 0;
+    put_w(dd->DeviceString, 128, a.name);
+    dd->StateFlags = 1 /* ATTACHED_TO_DESKTOP */ | (idx == 0 ? 4 /* PRIMARY_DEVICE */ : 0);
+    if (full) {
+        put_w(dd->DeviceID, 128, tt_display_adapter_hwid(a).c_str());
+        snprintf(b, sizeof b, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\%s\\%04u", adapter_video_guid(a).c_str(), idx);
+        put_w(dd->DeviceKey, 128, b);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD f)
 {
-    DISPLAY_DEVICEW w = { sizeof w }; WCHAR *d = dev ? tt_u2w(dev, -1) : NULL;
-    BOOL ok = tt_EnumDisplayDevicesW(d, idx, &w, f); free(d);
+    struct A { DWORD cb; char DeviceName[32]; char DeviceString[128]; DWORD StateFlags; char DeviceID[128]; char DeviceKey[128]; } *a = (A *)dd;
+    if (!a || a->cb < offsetof(A, DeviceID)) return FALSE;
+    DISPLAY_DEVICEW w; memset(&w, 0, sizeof w); w.cb = sizeof w;
+    WCHAR *d = dev ? tt_u2w(dev, -1) : NULL;
+    BOOL ok = tt_EnumDisplayDevicesW(d, idx, &w, f);
+    free(d);
     if (!ok) return FALSE;
-    uint8_t *o = ((uint8_t*)dd); tt_utf16_to_utf8(w.DeviceName, -1, (char *)o + 4, 32); tt_utf16_to_utf8(w.DeviceString, -1, (char *)o + 36, 128);
-    *(DWORD *)(o + 164) = w.StateFlags;
+    tt_utf16_to_utf8(w.DeviceName, -1, a->DeviceName, 32);
+    tt_utf16_to_utf8(w.DeviceString, -1, a->DeviceString, 128);
+    a->StateFlags = w.StateFlags;
+    if (a->cb >= sizeof *a) { tt_utf16_to_utf8(w.DeviceID, -1, a->DeviceID, 128); tt_utf16_to_utf8(w.DeviceKey, -1, a->DeviceKey, 128); }
     return TRUE;
 }
-static WINAPI LONG tt_GetDisplayConfigBufferSizes(UINT f, UINT *np, UINT *nm) { (void)f; *np = (UINT)tt_wl_monitor_count(); *nm = (UINT)tt_wl_monitor_count() * 2; return 0; }
-static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, void *p, UINT *nm, void *m, void *t) { (void)f; (void)p; (void)m; (void)t; *np = 0; *nm = 0; return 0; }
-static WINAPI LONG tt_DisplayConfigGetDeviceInfo(void *p) { (void)p; return 50; }
+
+/* ---- QueryDisplayConfig: one source and one target per monitor on the D3DKMT adapter (misc.cpp's LUID) ---- */
+namespace {
+struct DC_LUID { DWORD LowPart; LONG HighPart; };
+const DC_LUID dc_luid = { 0x54540001, 0 };
+struct DC_RATIONAL { UINT Numerator, Denominator; };
+struct DC_PATH {
+    struct { DC_LUID adapterId; UINT id, modeInfoIdx, statusFlags; } src;
+    struct { DC_LUID adapterId; UINT id, modeInfoIdx, outputTechnology, rotation, scaling; DC_RATIONAL refreshRate; UINT scanLineOrdering; BOOL targetAvailable; UINT statusFlags; } tgt;
+    UINT flags;
+};
+struct DC_SIGNAL {
+    uint64_t pixelRate;
+    DC_RATIONAL hSyncFreq, vSyncFreq;
+    UINT activeW, activeH, totalW, totalH;
+    UINT videoStandard, scanLineOrdering;
+};
+struct DC_MODE {
+    UINT infoType, id;
+    DC_LUID adapterId;
+    union { DC_SIGNAL target; struct { UINT width, height, pixelFormat; LONG x, y; } source; UINT raw[12]; } u;
+};
+static_assert(sizeof(DC_PATH) == 72 && sizeof(DC_SIGNAL) == 48 && sizeof(DC_MODE) == 64, "wingdi.h DISPLAYCONFIG layouts");
+struct DC_HEADER { UINT type, size; DC_LUID adapterId; UINT id; };
+enum { QDC_ALL_PATHS = 1, QDC_ONLY_ACTIVE_PATHS = 2, QDC_DATABASE_CURRENT = 4, QDC_VIRTUAL_MODE_AWARE = 0x10 };
+
+bool qdc_flags_ok(UINT f)
+{
+    UINT base = f & 7;
+    if (base != QDC_ALL_PATHS && base != QDC_ONLY_ACTIVE_PATHS && base != QDC_DATABASE_CURRENT) return false;
+    return !(f & ~(7u | 0x10 | 0x20 | 0x40));
+}
+/* the signal of monitor i's current (physical) mode; EDID timings when it runs the preferred mode */
+DC_SIGNAL signal_of(int i, int w, int h)
+{
+    tt_monitor *m = tt_wl_monitor(i);
+    tt_display_mon dm;
+    tt_display_monitor(i, &dm);
+    DC_SIGNAL s;
+    memset(&s, 0, sizeof s);
+    UINT refresh = m->refresh_mhz ? (UINT)m->refresh_mhz : 60000;
+    s.activeW = (UINT)w; s.activeH = (UINT)h;
+    if (dm.pref_w == w && dm.pref_h == h && dm.pref_pixel_rate) {
+        s.totalW = (UINT)dm.pref_htotal; s.totalH = (UINT)dm.pref_vtotal; s.pixelRate = dm.pref_pixel_rate;
+    } else {
+        s.totalW = (UINT)w; s.totalH = (UINT)h; s.pixelRate = (uint64_t)w * h * refresh / 1000;
+    }
+    s.hSyncFreq = { (UINT)s.pixelRate, s.totalW ? s.totalW : 1 };
+    s.vSyncFreq = { refresh, 1000 };
+    s.videoStandard = 255;   /* D3DKMDT_VSS_OTHER */
+    s.scanLineOrdering = 1;  /* progressive */
+    return s;
+}
+}
+
+static WINAPI LONG tt_GetDisplayConfigBufferSizes(UINT f, UINT *np, UINT *nm)
+{
+    if (!np || !nm) return ERROR_INVALID_PARAMETER;
+    *np = 0;
+    if (!qdc_flags_ok(f)) return ERROR_INVALID_PARAMETER;
+    *np = (UINT)tt_wl_monitor_count();
+    *nm = *np * 2;
+    return 0;
+}
+static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm, DC_MODE *mi, UINT *topo)
+{
+    if (!np || !nm || !pi || !mi || !qdc_flags_ok(f)) return ERROR_INVALID_PARAMETER;
+    if (!(f & QDC_DATABASE_CURRENT) != !topo) return ERROR_INVALID_PARAMETER;   /* the topology only with QDC_DATABASE_CURRENT */
+    if (!*np || !*nm) return ERROR_INVALID_PARAMETER;
+    UINT n = (UINT)tt_wl_monitor_count();
+    if (*np < n || *nm < 2 * n) return ERROR_INSUFFICIENT_BUFFER;
+    bool virt = f & QDC_VIRTUAL_MODE_AWARE;
+    bool internal = false;
+    for (UINT i = 0; i < n; i++) {
+        tt_monitor *m = tt_wl_monitor((int)i);
+        tt_display_mon dm;
+        tt_display_monitor((int)i, &dm);
+        if (dm.otech == 6 || dm.otech == 11 || dm.otech == (int)0x80000000) internal = true;
+        RECT r = monitor_rect((int)i);
+        DC_PATH *p = &pi[i];
+        memset(p, 0, sizeof *p);
+        p->src.adapterId = dc_luid; p->src.id = i;
+        p->src.modeInfoIdx = virt ? (2 * i) << 16 | 0xffff /* no clone group */ : 2 * i;
+        p->src.statusFlags = 1;   /* DISPLAYCONFIG_SOURCE_IN_USE */
+        p->tgt.adapterId = dc_luid; p->tgt.id = i;
+        p->tgt.modeInfoIdx = virt ? (2 * i + 1) << 16 | 0xffff /* no desktop image mode */ : 2 * i + 1;
+        p->tgt.outputTechnology = (UINT)dm.otech;
+        p->tgt.rotation = 1; p->tgt.scaling = 1;   /* identity */
+        p->tgt.refreshRate = { m->refresh_mhz ? (UINT)m->refresh_mhz : 60000, 1000 };
+        p->tgt.scanLineOrdering = 1;
+        p->tgt.targetAvailable = TRUE;
+        p->tgt.statusFlags = 1;   /* DISPLAYCONFIG_TARGET_IN_USE */
+        p->flags = 1 | (virt ? 8 : 0);   /* DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE */
+        DC_MODE *s = &mi[2 * i], *t = &mi[2 * i + 1];
+        memset(s, 0, sizeof *s); memset(t, 0, sizeof *t);
+        s->infoType = 1; s->id = i; s->adapterId = dc_luid;
+        s->u.source.width = (UINT)(r.right - r.left); s->u.source.height = (UINT)(r.bottom - r.top);
+        s->u.source.pixelFormat = 4;   /* DISPLAYCONFIG_PIXELFORMAT_32BPP */
+        s->u.source.x = r.left; s->u.source.y = r.top;
+        t->infoType = 2; t->id = i; t->adapterId = dc_luid;
+        t->u.target = signal_of((int)i, m->native_w, m->native_h);
+    }
+    *np = n; *nm = 2 * n;
+    if (topo) *topo = n > 1 ? 4 /* EXTEND */ : internal ? 1 /* INTERNAL */ : 8 /* EXTERNAL */;
+    return 0;
+}
+static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
+{
+    if (!h || h->size < sizeof *h) return 31;   /* ERROR_GEN_FAILURE */
+    static const struct { UINT type, size; } sizes[] = { { 1, 84 }, { 2, 420 }, { 3, 80 }, { 4, 276 }, { 6, 24 }, { 9, 32 }, { 11, 24 } };
+    bool known = false;
+    for (auto &s : sizes) if (s.type == h->type) { if (s.size != h->size) return ERROR_INVALID_PARAMETER; known = true; }
+    if (!known) return ERROR_INVALID_PARAMETER;
+    if (h->adapterId.LowPart != dc_luid.LowPart || h->adapterId.HighPart != dc_luid.HighPart) return 31;
+    int n = tt_wl_monitor_count();
+    if (h->type != 4 && h->id >= (UINT)n) return ERROR_INVALID_PARAMETER;
+    uint8_t *body = (uint8_t *)(h + 1);
+    tt_display_mon dm;
+    if (h->type != 4) tt_display_monitor((int)h->id, &dm);
+    switch (h->type) {
+    case 1:   /* GET_SOURCE_NAME */
+        memcpy(body, tt_wl_monitor((int)h->id)->device, 64);
+        return 0;
+    case 2: {   /* GET_TARGET_NAME */
+        struct T { UINT flags, outputTechnology; USHORT edidManufactureId, edidProductCodeId; UINT connectorInstance; WCHAR friendly[64]; WCHAR path[128]; } *t = (T *)body;
+        memset(t, 0, sizeof *t);
+        t->flags = (dm.edid_ok ? 4 /* edidIdsValid */ : 0) | (dm.name[0] ? 1 /* friendlyNameFromEdid */ : 0);
+        t->outputTechnology = (UINT)dm.otech;
+        if (dm.edid_ok) { t->edidManufactureId = dm.mfg_raw; t->edidProductCodeId = dm.product; }
+        t->connectorInstance = dm.conn_instance;
+        put_w(t->friendly, 64, dm.name);
+        put_w(t->path, 128, tt_devenum_iface_path(tt_display_monitor_id(dm)).c_str());
+        return 0;
+    }
+    case 3: {   /* GET_TARGET_PREFERRED_MODE */
+        /* the mode's 64-bit pixel rate aligns it to 8 (offset 32 from the header) on Win32 as well */
+        struct P { UINT width, height, pad; DC_SIGNAL mode; } __attribute__((packed)) *p = (P *)body;
+        tt_monitor *m = tt_wl_monitor((int)h->id);
+        int w = dm.pref_w ? dm.pref_w : m->native_w, hh = dm.pref_h ? dm.pref_h : m->native_h;
+        p->width = (UINT)w; p->height = (UINT)hh;
+        p->mode = signal_of((int)h->id, w, hh);
+        return 0;
+    }
+    case 4: {   /* GET_ADAPTER_NAME */
+        tt_display_adapter a;
+        tt_display_adapter_info(&a);
+        put_w((WCHAR *)body, 128, tt_devenum_iface_path(tt_display_adapter_id(a)).c_str());
+        return 0;
+    }
+    case 6:   /* GET_TARGET_BASE_TYPE */
+        *(UINT *)body = (UINT)dm.otech;
+        return 0;
+    case 9:   /* GET_ADVANCED_COLOR_INFO: SDR, RGB, 8 bits */
+        ((UINT *)body)[0] = 0; ((UINT *)body)[1] = 0; ((UINT *)body)[2] = 8;
+        return 0;
+    case 11:   /* GET_SDR_WHITE_LEVEL: 1000 = 80 nits */
+        *(ULONG *)body = 1000;
+        return 0;
+    }
+    return ERROR_INVALID_PARAMETER;
+}
 
 /* ------------------------------------------------------------------ DPI & metrics */
 

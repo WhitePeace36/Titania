@@ -163,6 +163,14 @@ to step host frames with their DWARF CFI (roadmap).
   matches Windows.
 - **Monitors.** `wl_output` + `xdg_output` (logical position/size). The primary monitor is
   normalized to virtual-desktop origin (0,0), as Windows guarantees.
+- **Monitor identity** (`src/display.cpp`): compositors name outputs after DRM connectors, so
+  `/sys/class/drm/card*-<output>/edid` gives the real EDID (no root needed) and the card's PCI
+  device the adapter's IDs (names from `pci.ids`). `EnumDisplayDevices`, `QueryDisplayConfig`,
+  `DisplayConfigGetDeviceInfo` (EDID name, manufacturer/product IDs, connector type, preferred mode)
+  and the setupapi Monitor/Display devices (EDID in the device's hardware key, GPU LUID and output ID
+  properties) all use it, with the D3DKMT adapter LUID. Outputs without a DRM connector (nested or
+  remote sessions, headless) are Windows' "Default_Monitor" without EDID. `TITANIA_DRM_ROOT`
+  points at a fake tree (tests/fake_drm.py).
 
 ## 7. Wayland protocols
 

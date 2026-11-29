@@ -199,8 +199,10 @@ static void test_setupapi(void)
     CHECK(SetupDiEnumDeviceInfo(set, 0, &dev) && !SetupDiEnumDeviceInfo(set, 1, &dev));
     SetupDiDestroyDeviceInfoList(set);
     set = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
-    for (i = 0; dev.cbSize = sizeof dev, SetupDiEnumDeviceInfo(set, i, &dev); i++) {}
-    CHECK(i == 6);
+    DWORD hid_devices = 0;   /* the display adapter and monitors (tests/display.c) are in there too */
+    for (i = 0; dev.cbSize = sizeof dev, SetupDiEnumDeviceInfo(set, i, &dev); i++)
+        if (!IsEqualGUID(&dev.ClassGuid, &GUID_DEVCLASS_DISPLAY) && !IsEqualGUID(&dev.ClassGuid, &GUID_DEVCLASS_MONITOR)) hid_devices++;
+    CHECK(hid_devices == 6 && i >= 8);
     SetupDiDestroyDeviceInfoList(set);
     /* an enumerator narrows the set */
     set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);

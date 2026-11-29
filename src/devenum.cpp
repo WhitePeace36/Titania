@@ -13,11 +13,18 @@
  *     BTHENUM\{00001124-...}_VID&0002v_PID&p\..  Bluetooth HID device
  *       HID\{00001124-...}_VID&0002v_PID&p\..
  *
+ *   PCI\VEN_v&DEV_d&SUBSYS_..&REV_..\3&..    the display adapter (class Display, interface {5b45201d-...})
+ *     DISPLAY\DEL40A3\5&..&0&UID..            each monitor (class Monitor, interface {e6f07b5f-...}, EDID in
+ *                                              its hardware key); src/display.cpp says who they are
+ *
  * A DEVINST is the node's index + 1. Nodes are never removed: a device that went away stays as a
  * non-present ("phantom") node with the same DEVINST, as on Windows.
  */
 #include "hid.h"
+#include "display.h"
 #include "com.h"
+#include "user.h"
+#include <sys/eventfd.h>
 #include <pthread.h>
 #include <poll.h>
 #include <ctype.h>
@@ -56,6 +63,12 @@ static const GUID GUID_USBCLASS = { 0x36fc9e60, 0xc465, 0x11cf, { 0x80, 0x56, 0x
 static const GUID GUID_KEYBOARD = { 0x4d36e96b, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 static const GUID GUID_MOUSE = { 0x4d36e96f, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 static const GUID GUID_SYSTEM = { 0x4d36e97d, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+static const GUID GUID_DEVINTERFACE_MONITOR = { 0xe6f07b5f, 0xee97, 0x4a90, { 0xb0, 0x76, 0x33, 0xf5, 0x7b, 0xf4, 0xea, 0xa7 } };
+static const GUID GUID_DEVINTERFACE_DISPLAY_ADAPTER = { 0x5b45201d, 0xf2f2, 0x4f3b, { 0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99 } };
+static const GUID GUID_MONITORCLASS = { 0x4d36e96e, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+static const GUID GUID_DISPLAYCLASS = { 0x4d36e968, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+static const GUID GUID_BUS_PCI = { 0xc8ebdfb0, 0xb510, 0x11d0, { 0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3 } };
+static const GUID DEVPKEY_MONITOR = { 0xca085853, 0x16ce, 0x48aa, { 0xb1, 0x14, 0xde, 0x9c, 0x72, 0x33, 0x42, 0x23 } };     /* 1 GPU LUID, 2 output ID */
 static const GUID GUID_BUS_USB = { 0x9d7debbc, 0xc85d, 0x11d1, { 0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a } };
 static const GUID GUID_BUS_HID = { 0xeeaf37d0, 0x1963, 0x47c4, { 0xaa, 0x48, 0x72, 0x47, 0x6d, 0xb7, 0xcf, 0x49 } };
 static const GUID GUID_BUS_BT = { 0x2bd67d8b, 0x8beb, 0x48d5, { 0x87, 0xe0, 0x6c, 0xda, 0x34, 0x28, 0x04, 0x0a } };
@@ -86,13 +99,24 @@ static const struct { const char *name; GUID guid; const char *desc; } classes[]
     { "Keyboard", GUID_KEYBOARD, "Keyboards" },
     { "Mouse", GUID_MOUSE, "Mice and other pointing devices" },
     { "System", GUID_SYSTEM, "System devices" },
+    { "Monitor", GUID_MONITORCLASS, "Monitors" },
+    { "Display", GUID_DISPLAYCLASS, "Display adapters" },
 };
 
 /* ================================================================== device nodes */
 
 namespace {
-enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID };
-struct Node { std::string id; int parent; Kind kind; int dev, coll; bool present; bool notified; /* what the watcher last reported */ };
+enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR };
+struct Node {
+    std::string id; int parent; Kind kind; int dev, coll; bool present; bool notified;   /* notified: what the watcher last reported */
+    tt_display_mon *mon;          /* K_MONITOR: identity as of the last scan (kept for phantoms) */
+    tt_display_adapter *adapter;  /* K_ADAPTER */
+};
+/* the device interface class a node exposes, or NULL */
+const GUID *iface_class(Kind k)
+{
+    return k == K_HID ? &GUID_DEVINTERFACE_HID : k == K_MONITOR ? &GUID_DEVINTERFACE_MONITOR : k == K_ADAPTER ? &GUID_DEVINTERFACE_DISPLAY_ADAPTER : nullptr;
+}
 
 pthread_mutex_t nodes_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Node> nodes;
@@ -118,7 +142,7 @@ int add_node_locked(const std::string &id, int parent, Kind k, int dev, int coll
 {
     for (size_t i = 0; i < nodes.size(); i++)
         if (!strcasecmp(nodes[i].id.c_str(), id.c_str())) { nodes[i].present = true; nodes[i].parent = parent; nodes[i].dev = dev; nodes[i].coll = coll; return (int)i; }
-    nodes.push_back({ id, parent, k, dev, coll, true, false });
+    nodes.push_back({ id, parent, k, dev, coll, true, false, nullptr, nullptr });
     return (int)nodes.size() - 1;
 }
 
@@ -127,7 +151,7 @@ void sync_nodes()
 {
     int n = tt_hid_refresh();
     tt::ScopedLock l(nodes_lock);
-    if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true });
+    if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr });
     for (size_t i = 1; i < nodes.size(); i++) nodes[i].present = false;
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
@@ -153,6 +177,19 @@ void sync_nodes()
             add_node_locked(fmt("%s%s\\8&%08X&0&%04X", hid_prefix.c_str(), col.c_str(), d->hash, c), parent, K_HID, di, c);
         }
     }
+    /* the display adapter and its monitors */
+    tt_display_adapter ad;
+    tt_display_adapter_info(&ad);
+    int an = add_node_locked(tt_display_adapter_id(ad), 0, K_ADAPTER, -1, -1);
+    if (!nodes[an].adapter) nodes[an].adapter = new tt_display_adapter;
+    *nodes[an].adapter = ad;
+    for (int i = 0; i < tt_wl_monitor_count(); i++) {
+        tt_display_mon m;
+        tt_display_monitor(i, &m);
+        int mn = add_node_locked(tt_display_monitor_id(m), an, K_MONITOR, i, -1);
+        if (!nodes[mn].mon) nodes[mn].mon = new tt_display_mon;
+        *nodes[mn].mon = m;
+    }
 }
 /* the node of a DEVINST, or -1 */
 int node_of(DWORD devinst)
@@ -163,11 +200,14 @@ int node_of(DWORD devinst)
 Node node_copy(int i) { tt::ScopedLock l(nodes_lock); return nodes[i]; }
 int node_count() { tt::ScopedLock l(nodes_lock); return (int)nodes.size(); }
 
+/* "\\?\<instance ID, # for \>#{interface class}"; HID paths are lower case on Windows, monitor and
+ * adapter paths keep the instance ID's case */
 std::string iface_path(const Node &n)
 {
+    const GUID *g = iface_class(n.kind);
     std::string p = "\\\\?\\" + n.id;
-    for (size_t i = 4; i < p.size(); i++) p[i] = p[i] == '\\' ? '#' : (char)tolower((unsigned char)p[i]);
-    return p + "#" + guid_str(GUID_DEVINTERFACE_HID);
+    for (size_t i = 4; i < p.size(); i++) p[i] = p[i] == '\\' ? '#' : n.kind == K_HID ? (char)tolower((unsigned char)p[i]) : p[i];
+    return p + "#" + guid_str(g ? *g : GUID_DEVINTERFACE_HID);
 }
 int find_iface(const char *path, bool sync)
 {
@@ -175,7 +215,7 @@ int find_iface(const char *path, bool sync)
     if (!strncmp(path, "\\\\.\\", 4)) path += 4; else if (!strncmp(path, "\\\\?\\", 4)) path += 4;
     tt::ScopedLock l(nodes_lock);
     for (size_t i = 0; i < nodes.size(); i++)
-        if (nodes[i].kind == K_HID && !strcasecmp(iface_path(nodes[i]).c_str() + 4, path)) return (int)i;
+        if (iface_class(nodes[i].kind) && !strcasecmp(iface_path(nodes[i]).c_str() + 4, path)) return (int)i;
     return -1;
 }
 int find_id(const char *id)
@@ -195,6 +235,23 @@ void node_info(const Node &n, Info &i)
 {
     i.mfg = "(Standard system devices)";
     if (n.kind == K_ROOT) { i.desc = "Root"; i.cls = GUID_SYSTEM; i.cls_name = "System"; return; }
+    if (n.kind == K_ADAPTER && n.adapter) {
+        const tt_display_adapter &a = *n.adapter;
+        std::string v = fmt("PCI\\VEN_%04X", a.ven), vd = v + fmt("&DEV_%04X", a.dev), cc = fmt("&CC_%06X", a.cls), cc4 = fmt("&CC_%04X", a.cls >> 8);
+        i.desc = a.name; i.mfg = a.vendor; i.bus_desc = a.name; i.bus = GUID_BUS_PCI;
+        i.cls = GUID_DISPLAYCLASS; i.cls_name = "Display";
+        i.hwids = { tt_display_adapter_hwid(a), vd + fmt("&SUBSYS_%04X%04X", a.sdev, a.sven), vd + cc, vd + cc4 };
+        i.compat = { vd + fmt("&REV_%02X", a.rev), vd, v + cc, v + cc4, v, fmt("PCI\\CC_%06X", a.cls), fmt("PCI\\CC_%04X", a.cls >> 8) };
+        return;
+    }
+    if (n.kind == K_MONITOR && n.mon) {
+        const tt_display_mon &m = *n.mon;
+        i.desc = m.edid_ok ? "Generic PnP Monitor" : "Generic Non-PnP Monitor"; i.mfg = "(Standard monitor types)"; i.service = "monitor";
+        i.cls = GUID_MONITORCLASS; i.cls_name = "Monitor"; i.bus = GUID_BUS_PCI;
+        i.hwids = { std::string("MONITOR\\") + m.hwid };
+        i.compat = { "*PNP09FF" };
+        return;
+    }
     tt_hid_dev *d = tt_hid_get(n.dev);
     if (!d) return;
     std::string ifcls = fmt("Class_%02X&SubClass_%02X&Prot_%02X", d->if_class[0], d->if_class[1], d->if_class[2]);
@@ -253,6 +310,15 @@ void node_info(const Node &n, Info &i)
     }
 }
 
+/* the node's number among the nodes of its setup class: its driver key (...\\Class\\{class}\\NNNN) */
+int class_ordinal(int ni)
+{
+    Info mine; node_info(node_copy(ni), mine);
+    int k = 0;
+    for (int i = 0; i < ni; i++) { Info o; node_info(node_copy(i), o); if (guid_eq(o.cls, mine.cls)) k++; }
+    return k;
+}
+
 /* ---- properties ---- */
 struct Prop { DEVPROPTYPE type = 0; std::vector<uint8_t> d; };
 void prop_wstr(Prop &p, const std::string &s, DEVPROPTYPE t = DEVPROP_TYPE_STRING)
@@ -289,8 +355,9 @@ bool node_prop(int ni, const DEVPROPKEY &k, Prop &p)
         case 6: if (i.service.empty()) return false; prop_wstr(p, i.service); return true;
         case 9: prop_wstr(p, i.cls_name); return true;
         case 10: prop_wstr(p, guid_str(i.cls)); return true;
-        case 11: prop_wstr(p, guid_str(i.cls) + fmt("\\%04d", ni)); return true;
+        case 11: prop_wstr(p, guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni))); return true;
         case 13: prop_wstr(p, i.mfg); return true;
+        case 14: if (n.kind != K_MONITOR || !n.mon || !n.mon->name[0]) return false; prop_wstr(p, n.mon->name); return true;   /* FriendlyName: the EDID name */
         case 21: if (n.kind == K_ROOT) return false; prop_val(p, DEVPROP_TYPE_GUID, i.bus); return true;
         case 24: prop_wstr(p, n.id.substr(0, n.id.find('\\'))); return true;
         }
@@ -310,19 +377,25 @@ bool node_prop(int ni, const DEVPROPKEY &k, Prop &p)
         }
         return false;
     }
-    if (guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2 && n.dev >= 0) { prop_val(p, DEVPROP_TYPE_GUID, container_of(tt_hid_get(n.dev))); return true; }
+    if (guid_eq(g, DEVPKEY_MONITOR) && n.kind == K_MONITOR) {
+        if (k.pid == 1) { struct { DWORD lo; LONG hi; } luid = { 0x54540001, 0 }; prop_val(p, 9 /* DEVPROP_TYPE_UINT64 */, luid); return true; }   /* the D3DKMT/DISPLAYCONFIG adapter */
+        if (k.pid == 2) { prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)n.dev); return true; }   /* DISPLAYCONFIG target ID */
+        return false;
+    }
+    if (guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2 && n.kind != K_ADAPTER && n.kind != K_MONITOR && n.dev >= 0) { prop_val(p, DEVPROP_TYPE_GUID, container_of(tt_hid_get(n.dev))); return true; }
     if (guid_eq(g, DEVPKEY_BUSDESC) && k.pid == 4 && !i.bus_desc.empty() && n.kind != K_HID) { prop_wstr(p, i.bus_desc); return true; }
     return false;
 }
 bool iface_prop(int ni, const DEVPROPKEY &k, Prop &p)
 {
     Node n = node_copy(ni);
-    if (n.kind != K_HID) return false;
-    tt_hid_dev *d = tt_hid_get(n.dev);
+    if (!iface_class(n.kind)) return false;
     const GUID &g = k.fmtid;
     if (guid_eq(g, DEVPKEY_INSTANCEID) && k.pid == 256) { prop_wstr(p, n.id); return true; }
     if (guid_eq(g, DEVPKEY_IFACE) && k.pid == 3) { prop_val(p, DEVPROP_TYPE_BOOLEAN, (BYTE)(n.present ? 0xFF : 0)); return true; }
-    if (guid_eq(g, DEVPKEY_IFACE) && k.pid == 4) { prop_val(p, DEVPROP_TYPE_GUID, GUID_DEVINTERFACE_HID); return true; }
+    if (guid_eq(g, DEVPKEY_IFACE) && k.pid == 4) { prop_val(p, DEVPROP_TYPE_GUID, *iface_class(n.kind)); return true; }
+    if (n.kind != K_HID) return false;
+    tt_hid_dev *d = tt_hid_get(n.dev);
     if (guid_eq(g, DEVPKEY_IFACE_HID)) {
         tt_hid_coll *c = &d->coll[n.coll];
         switch (k.pid) {
@@ -352,11 +425,24 @@ DWORD put_a(const std::string &s, char *out, DWORD cap)
 }
 }   /* namespace */
 
+std::string tt_devenum_iface_path(const std::string &id)
+{
+    int ni = find_id(id.c_str());
+    if (ni < 0) { sync_nodes(); ni = find_id(id.c_str()); }
+    return ni < 0 ? std::string() : iface_path(node_copy(ni));
+}
+int tt_devenum_driver_index(const std::string &id)
+{
+    int ni = find_id(id.c_str());
+    if (ni < 0) { sync_nodes(); ni = find_id(id.c_str()); }
+    return ni < 0 ? 0 : class_ordinal(ni);
+}
+
 bool tt_hid_path_lookup(const char *path, int *dev, int *coll)
 {
     int ni = find_iface(path, false);
     if (ni < 0 || !node_copy(ni).present) ni = find_iface(path, true);
-    if (ni < 0) return false;
+    if (ni < 0 || node_copy(ni).kind != K_HID) return false;
     Node n = node_copy(ni);
     if (!n.present) return false;
     *dev = n.dev; *coll = n.coll;
@@ -435,8 +521,9 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, HANDLE exist
         if ((flags & DIGCF_PRESENT) && !nd.present) continue;
         if (!enum_match(nd, enumerator)) continue;
         if (flags & DIGCF_DEVICEINTERFACE) {
-            if (nd.kind != K_HID) continue;
-            if (!(flags & DIGCF_ALLCLASSES) && !guid_eq(*g, GUID_DEVINTERFACE_HID)) continue;
+            const GUID *ic = iface_class(nd.kind);
+            if (!ic) continue;
+            if (!(flags & DIGCF_ALLCLASSES) && !guid_eq(*g, *ic)) continue;
         } else if (!(flags & DIGCF_ALLCLASSES)) {
             Info inf; node_info(nd, inf);
             if (!guid_eq(inf.cls, *g)) continue;
@@ -488,17 +575,17 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev
     int only = -1;
     if (dev && (only = devinfo_node(s, dev)) < 0) return FALSE;
     DWORD k = 0;
-    if (guid_eq(*g, GUID_DEVINTERFACE_HID))
-        for (int ni : s->nodes) {
-            if (only >= 0 && ni != only) continue;
-            if (node_copy(ni).kind != K_HID) continue;
-            if (k++ == index) {
-                out->InterfaceClassGuid = GUID_DEVINTERFACE_HID;
-                out->Flags = node_copy(ni).present ? 1 /* SPINT_ACTIVE */ : 0;
-                out->Reserved = (ULONG_PTR)ni + 1;
-                return TRUE;
-            }
+    for (int ni : s->nodes) {
+        if (only >= 0 && ni != only) continue;
+        const GUID *ic = iface_class(node_copy(ni).kind);
+        if (!ic || !guid_eq(*ic, *g)) continue;
+        if (k++ == index) {
+            out->InterfaceClassGuid = *g;
+            out->Flags = node_copy(ni).present ? 1 /* SPINT_ACTIVE */ : 0;
+            out->Reserved = (ULONG_PTR)ni + 1;
+            return TRUE;
         }
+    }
     tt_set_last_error(ERROR_NO_MORE_ITEMS);
     return FALSE;
 }
@@ -544,7 +631,7 @@ static WINAPI BOOL tt_SetupDiGetDeviceInstanceIdA(HANDLE h, SP_DEVINFO_DATA *d, 
 /* SPDRP_* -> DEVPKEY; registry types */
 static bool spdrp_key(DWORD prop, DEVPROPKEY *k)
 {
-    static const ULONG map[] = { 2, 3, 4, 0, 6, 0, 0, 9, 10, 11, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24 };
+    static const ULONG map[] = { 2, 3, 4, 0, 6, 0, 0, 9, 10, 11, 0, 13, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24 };
     if (prop >= sizeof map / sizeof map[0] || !map[prop]) return false;
     k->fmtid = DEVPKEY_DEVICE; k->pid = map[prop];
     return true;
@@ -628,7 +715,7 @@ static BOOL open_iface(HANDLE h, const std::string &path, SP_DEVICE_INTERFACE_DA
     int ni = find_iface(path.c_str(), true);
     if (ni < 0) { tt_set_last_error(ERROR_NO_SUCH_DEVICE_INTERFACE); return FALSE; }
     add_to_set(s, ni);
-    if (out) { out->InterfaceClassGuid = GUID_DEVINTERFACE_HID; out->Flags = node_copy(ni).present ? 1 : 0; out->Reserved = (ULONG_PTR)ni + 1; }
+    if (out) { out->InterfaceClassGuid = *iface_class(node_copy(ni).kind); out->Flags = node_copy(ni).present ? 1 : 0; out->Reserved = (ULONG_PTR)ni + 1; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiOpenDeviceInterfaceW(HANDLE h, const WCHAR *path, DWORD f, SP_DEVICE_INTERFACE_DATA *out) { (void)f; return open_iface(h, w2s(path), out); }
@@ -642,7 +729,8 @@ static WINAPI BOOL tt_SetupDiGetDeviceInterfaceAlias(HANDLE h, SP_DEVICE_INTERFA
     int ni = iface_node(s, ifd);
     if (ni < 0) return FALSE;
     if (!alias_class || !alias || alias->cbSize != sizeof *alias) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!guid_eq(*alias_class, GUID_DEVINTERFACE_HID)) { tt_set_last_error(ERROR_NO_SUCH_DEVICE_INTERFACE); return FALSE; }
+    const GUID *ic = iface_class(node_copy(ni).kind);
+    if (!ic || !guid_eq(*alias_class, *ic)) { tt_set_last_error(ERROR_NO_SUCH_DEVICE_INTERFACE); return FALSE; }
     *alias = *ifd;
     return TRUE;
 }
@@ -657,7 +745,7 @@ static WINAPI HANDLE tt_SetupDiOpenDevRegKey(HANDLE h, SP_DEVINFO_DATA *dev, DWO
     if (scope != 1 /* DICS_FLAG_GLOBAL */ && scope != 2 /* DICS_FLAG_CONFIGSPECIFIC */) { tt_set_last_error(ERROR_INVALID_FLAGS); return INVALID_HANDLE_VALUE; }
     std::string path;
     if (keytype == 1) path = "SYSTEM\\CurrentControlSet\\Enum\\" + node_copy(ni).id + "\\Device Parameters";
-    else if (keytype == 2) { Info i; node_info(node_copy(ni), i); path = "SYSTEM\\CurrentControlSet\\Control\\Class\\" + guid_str(i.cls) + fmt("\\%04d", ni); }
+    else if (keytype == 2) { Info i; node_info(node_copy(ni), i); path = "SYSTEM\\CurrentControlSet\\Control\\Class\\" + guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni)); }
     else { tt_set_last_error(ERROR_INVALID_FLAGS); return INVALID_HANDLE_VALUE; }
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     create_t create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
@@ -665,6 +753,18 @@ static WINAPI HANDLE tt_SetupDiOpenDevRegKey(HANDLE h, SP_DEVINFO_DATA *dev, DWO
     HANDLE key = NULL;
     LONG r = create ? create((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, wp, 0, NULL, 0, access, NULL, &key, NULL) : 2;
     if (r) { tt_set_last_error((DWORD)r); return INVALID_HANDLE_VALUE; }
+    Node n = node_copy(ni);
+    if (keytype == 1 && n.kind == K_MONITOR && n.mon && n.mon->edid_ok) {   /* the monitor's EDID, where Windows keeps it */
+        typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+        typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+        typedef LONG (WINAPI *close_t)(HANDLE);
+        HANDLE w = NULL;
+        if (!((open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))((HANDLE)(ULONG_PTR)0x80000002, wp, 0, 0x20006 /* KEY_WRITE */, &w)) {
+            static const WCHAR edid_name[] = { 'E', 'D', 'I', 'D', 0 };
+            ((set_t)tt_builtin_lookup("advapi32", "RegSetValueExW"))(w, edid_name, 0, 3 /* REG_BINARY */, n.mon->edid, (DWORD)n.mon->edid_len);
+            ((close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(w);
+        }
+    }
     return key;
 }
 static BOOL class_guids_from_name(const std::string &name, GUID *out, DWORD size, DWORD *req)
@@ -857,10 +957,11 @@ static std::string iface_list(const GUID *g, const std::string &dev, ULONG flags
 {
     sync_nodes();
     std::string all;
-    if (g && guid_eq(*g, GUID_DEVINTERFACE_HID)) {
+    if (g) {
         tt::ScopedLock l(nodes_lock);
         for (auto &n : nodes) {
-            if (n.kind != K_HID) continue;
+            const GUID *ic = iface_class(n.kind);
+            if (!ic || !guid_eq(*ic, *g)) continue;
             if (!(flags & 1 /* CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES */) && !n.present) continue;
             if (!dev.empty() && strcasecmp(n.id.c_str(), dev.c_str())) continue;
             all += iface_path(n); all.push_back('\0');
@@ -986,11 +1087,13 @@ pthread_cond_t notif_cond = PTHREAD_COND_INITIALIZER;
 std::vector<Notif *> notifs;
 DWORD watcher_tid;
 bool watcher_started;
+int kick_fd = -1;   /* written by tt_devenum_kick, read by the watcher */
 
 /* deliver one event to the registrations that want it; runs on the watcher (a Windows thread) */
 void deliver(const Node &n, bool arrival)
 {
-    std::string path = n.kind == K_HID ? iface_path(n) : "";
+    const GUID *ic = iface_class(n.kind);
+    std::string path = ic ? iface_path(n) : "";
     std::vector<Notif *> list;
     { tt::ScopedLock l(notif_lock); for (Notif *r : notifs) if (!r->dead) { r->busy++; list.push_back(r); } }
     for (Notif *r : list) {
@@ -999,10 +1102,10 @@ void deliver(const Node &n, bool arrival)
             data.assign(off + put_w(s, NULL, 0) * 2, 0);
             put_w(s, (WCHAR *)(data.data() + off), (DWORD)(data.size() - off) / 2);
         };
-        if (r->type == 0 && n.kind == K_HID && (r->all || guid_eq(r->guid, GUID_DEVINTERFACE_HID))) {
+        if (r->type == 0 && ic && (r->all || guid_eq(r->guid, *ic))) {
             with_string(24, path);
             *(DWORD *)data.data() = 0;
-            memcpy(data.data() + 8, &GUID_DEVINTERFACE_HID, 16);
+            memcpy(data.data() + 8, ic, 16);
             r->cb((HANDLE)r, r->ctx, arrival ? 0 /* DEVICEINTERFACEARRIVAL */ : 1 /* REMOVAL */, data.data(), (DWORD)data.size());
         } else if (r->type == 2 && (r->all || !strcasecmp(r->inst.c_str(), n.id.c_str()))) {
             with_string(8, n.id);
@@ -1015,12 +1118,12 @@ void deliver(const Node &n, bool arrival)
             data.assign(32, 0);
             *(DWORD *)data.data() = 1;
             r->cb((HANDLE)r, r->ctx, 6 /* DEVICEREMOVECOMPLETE */, data.data(), (DWORD)data.size());
-        } else if (r->type == 3 && n.kind == K_HID && (r->all || guid_eq(r->guid, GUID_DEVINTERFACE_HID))) {
+        } else if (r->type == 3 && ic && (r->all || guid_eq(r->guid, *ic))) {
             /* DEV_BROADCAST_DEVICEINTERFACE_W: size, type 5, reserved, class GUID, name */
             with_string(28, path);
             DWORD hdr[3] = { (DWORD)data.size(), 5, 0 };
             memcpy(data.data(), hdr, 12);
-            memcpy(data.data() + 12, &GUID_DEVINTERFACE_HID, 16);
+            memcpy(data.data() + 12, ic, 16);
             typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
             static smto_t smto;
             if (!smto) smto = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
@@ -1063,6 +1166,13 @@ WINAPI DWORD watcher(void *)
     rescan_and_notify();   /* anything that changed between the registration and the watch */
     char buf[4096] __attribute__((aligned(8)));
     for (;;) {
+        struct pollfd w[2] = { { in, POLLIN, 0 }, { kick_fd, POLLIN, 0 } };
+        if (poll(w, kick_fd >= 0 ? 2 : 1, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (w[1].revents & POLLIN) {   /* monitors changed (tt_devenum_kick) */
+            uint64_t v; if (read(kick_fd, &v, 8) != 8) {}
+            rescan_and_notify();
+            if (!(w[0].revents & POLLIN)) continue;
+        }
         ssize_t r = read(in, buf, sizeof buf);
         if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
         bool hid = false;
@@ -1085,6 +1195,7 @@ void start_watcher()
     tt::ScopedLock l(notif_lock);
     if (watcher_started) return;
     watcher_started = true;
+    kick_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     HANDLE t = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(NULL, 0, watcher, NULL, 0, NULL);
@@ -1195,3 +1306,11 @@ TT_EXPORTS("setupapi", setupapi,
     CM_EXPORTS)
 TT_EXPORTS("user32", devnotify,
     TT_X(RegisterDeviceNotificationW), { "RegisterDeviceNotificationA", (void *)tt_RegisterDeviceNotificationW }, TT_X(UnregisterDeviceNotification))
+
+/* monitors changed: let the watcher rescan and notify (callable from native threads) */
+void tt_devenum_kick(void)
+{
+    int fd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
+    uint64_t one = 1;
+    if (fd >= 0 && write(fd, &one, 8) != 8) {}
+}

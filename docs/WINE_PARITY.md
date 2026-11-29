@@ -82,6 +82,12 @@ hidapi/SDL find bus types, interface numbers and serials, `SetupDi*` sets, inter
 `CM_*` device nodes, interface lists and properties, and hotplug through `CM_Register_Notification`
 and `WM_DEVICECHANGE` (`RegisterDeviceNotification` returned a handle and never notified, so SDL2
 never re-scanned). Not available through hidraw: indexed string descriptors and physical descriptors.
+Display devices: `EnumDisplayDevices` reported canned IDs ("MONITOR\HCN0001", "PCI\VEN_0000"),
+`QueryDisplayConfig` no paths and `DisplayConfigGetDeviceInfo` failed. Now monitors carry their EDID
+(from the DRM connector of the Wayland output) and the adapter its PCI IDs, the same across
+EnumDisplayDevices (IDs, keys, interface names), QueryDisplayConfig/DisplayConfigGetDeviceInfo (paths,
+modes with EDID timings, monitor names, device paths, D3DKMT's LUID) and setupapi/cfgmgr32 (Monitor
+and Display devices, EDID in the hardware key, monitor interface notifications).
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -98,9 +104,9 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 3. **kernel32/kernelbase**: volume enumeration (`FindFirstVolumeW`, `GetVolumePathNamesForVolumeNameW`),
    `VerFindFile*`, `EnumDynamicTimeZoneInformation`, `_lclose`/LZ*; console screen-buffer output
    (`FillConsoleOutput*`, `ScrollConsoleScreenBuffer*`, `ReadConsoleOutput*`, pseudo consoles).
-4. **setupapi beyond HID**: monitors (`GUID_DEVCLASS_MONITOR` + `SetupDiOpenDevRegKey` "EDID", which
-   games read for monitor names and sizes), display adapters, audio endpoints; installer functions
-   (`SetupDiCallClassInstaller`, INF queues).
+4. **setupapi beyond HID and displays**: audio endpoints (MMDevices as devnodes), installer functions
+   (`SetupDiCallClassInstaller`, INF queues); `SetDisplayConfig`; the adapter's Video registry key
+   contents (`HardwareInformation.*`).
 5. **user32 (306)**: `DeferWindowPos` family, `InvalidateRgn`, `GetGUIThreadInfo`, clipboard viewer;
    COMBOBOX (dialog templates use it; LISTBOX exists).
 6. **gdi32 metafiles + usp10 (235)**, **dbghelp symbols (213)**, **winspool (184)**,
