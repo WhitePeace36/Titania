@@ -745,8 +745,6 @@ static CDECL void tt__assert(const char *m, const char *f, unsigned l) { tt_log(
 static CDECL void tt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { char *a = tt_w2u(m, -1), *b = tt_w2u(f, -1); tt__assert(a, b, l); }
 static CDECL int64_t tt__filelengthi64(int fd) { struct stat st; return fstat(fd, &st) ? -1 : st.st_size; }
 static CDECL LONG tt__filelength(int fd) { return (LONG)tt__filelengthi64(fd); }
-static CDECL int tt_wcscoll(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return *a - *b; }
-static CDECL size_t tt_wcsxfrm(WCHAR *d, const WCHAR *s, size_t n) { size_t l = tt_wcslen(s); if (d && n) { size_t c = l < n ? l + 1 : n; memcpy(d, s, c * 2); } return l; }
 extern void *tt_builtin_lookup(const char *, const char *);
 static CDECL WCHAR tt_getwc(void *f) { WCHAR (CDECL *g)(void *) = ((WCHAR (CDECL *)(void*))tt_builtin_lookup("msvcrt", "fgetwc")); return g(f); }
 static CDECL WCHAR tt_putwc(WCHAR c, void *f) { int (CDECL *p)(WCHAR, void *) = ((int (CDECL *)(WCHAR, void*))tt_builtin_lookup("msvcrt", "fputwc")); return (WCHAR)p(c, f); }
@@ -759,7 +757,7 @@ TT_EXPORTS("kernel32", k32extra,
     TT_X(K32GetModuleBaseNameW), TT_X(K32GetProcessMemoryInfo), { "GetProcessMemoryInfo", (void *)tt_K32GetProcessMemoryInfo })
 TT_EXPORTS("msvcrt", crtextra,
     TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread), TT_X(_assert), TT_X(_wassert), TT_X(_filelengthi64),
-    TT_X(_filelength), TT_X(wcscoll), TT_X(wcsxfrm), TT_X(getwc), TT_X(putwc), TT_X(ungetwc))
+    TT_X(_filelength), TT_X(getwc), TT_X(putwc), TT_X(ungetwc))
 
 /* ---- ProgIDs: HKCR\<ProgID>\CLSID first (native COM servers), then the builtin classes ---- */
 struct progid_entry { const char *progid; const GUID *clsid; progid_entry *next; };

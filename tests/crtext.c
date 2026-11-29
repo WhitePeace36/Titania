@@ -35,6 +35,115 @@ static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(co
 static volatile int segv_seen;
 static void on_segv(int s) { segv_seen = s; }
 
+/* ---- locales: setlocale, _create_locale, localeconv, collation, strftime, decimal points (src/crt_locale.cpp) ---- */
+_CRTIMP wchar_t **__cdecl ___lc_locale_name_func(void);
+static volatile int thread_saw_c;
+static DWORD WINAPI locale_thread(void *p) { (void)p; const char *n = setlocale(LC_ALL, NULL); thread_saw_c = n && !strcmp(n, "C"); return 0; }
+static void test_locale(void)
+{
+    char b[256]; wchar_t w[128]; char *e;
+    struct tm t = { 9, 5, 13, 2, 2, 103, 0, 60, 0 };   /* Sunday, 2 March 2003 13:05:09 */
+    CHECK(!strcmp(setlocale(LC_ALL, NULL), "C"));
+    /* "C": ordinal collation, '.' decimal point, the C time names */
+    CHECK(strcoll("a", "B") > 0 && wcscoll(L"\x00e4", L"b") > 0 && _stricoll("abc", "ABD") < 0);
+    CHECK(strftime(b, sizeof b, "%a %B %x %X %p", &t) && !strcmp(b, "Sun March 03/02/03 13:05:09 PM"));
+    CHECK(towupper(0x00e9) == 0x00e9 && towupper('a') == 'A');      /* "C": ASCII only */
+    CHECK(MB_CUR_MAX == 1 && !strcmp(localeconv()->decimal_point, "."));
+    {
+        /* regression: the 64-bit __crt_lc_time_data had an 8-byte refcount (host long), so the wide names sat 8 bytes off */
+        struct lc_time { char *wday_abbr[7], *wday[7], *month_abbr[12], *month[12], *ampm[2], *sdate, *ldate, *time; int caltype; long refcount;
+                         wchar_t *W_wday_abbr[7], *W_wday[7], *W_month_abbr[12], *W_month[12], *W_ampm[2], *W_sdate, *W_ldate, *W_time, *W_locale; };
+        struct lc_time *(CDECL *gettnames)(void) = (struct lc_time *(CDECL *)(void))crt("_Gettnames");
+        struct lc_time *td = gettnames ? gettnames() : NULL;
+        CHECK(td && !strcmp(td->wday[1], "Monday") && !wcscmp(td->W_wday_abbr[0], L"Sun") && !wcscmp(td->W_time, L"HH:mm:ss") && td->refcount == 1);
+        free(td);
+    }
+
+    /* a Windows-style name with a code page */
+    CHECK(setlocale(LC_ALL, "German_Germany.1252") && !strcmp(setlocale(LC_ALL, NULL), "German_Germany.1252"));
+    struct lconv *lc = localeconv();
+    CHECK(!strcmp(lc->decimal_point, ",") && !strcmp(lc->thousands_sep, ".") && !strcmp(lc->grouping, "\3") && !strcmp(lc->int_curr_symbol, "EUR"));
+    CHECK(!wcscmp(lc->_W_decimal_point, L",") && !wcscmp(lc->_W_currency_symbol, L"\x20ac") && lc->frac_digits == 2 && lc->p_cs_precedes == 0);
+    CHECK(___lc_codepage_func() == 1252 && MB_CUR_MAX == 1 && !wcscmp(___lc_locale_name_func()[LC_COLLATE], L"de-DE"));
+    snprintf(b, sizeof b, "%.2f|%g|%d", 1.5, 0.25, 7);
+    CHECK(!strcmp(b, "1,50|0,25|7"));                                 /* printf uses LC_NUMERIC's decimal point */
+    CHECK(atof("1,5") == 1.5 && strtod("2,25x", &e) == 2.25 && *e == 'x');
+    CHECK(strtod("1.5", &e) == 1.0 && *e == '.');                     /* '.' is not the decimal point here */
+    CHECK(wcstod(L"3,5", NULL) == 3.5);
+    CHECK(strcoll("a", "B") < 0 && strcoll("\xc3\xa4", "b") < 0 && _stricoll("abc", "ABC") == 0 && _strncoll("abcX", "abcY", 3) == 0);
+    CHECK(wcscoll(L"\x00e4", L"b") < 0 && _wcsicoll(L"\x00e4", L"\x00c4") == 0 && _wcsnicoll(L"ABx", L"aby", 2) == 0);
+    CHECK(strcoll(NULL, "a") == _NLSCMPERROR && errno == EINVAL);
+    {
+        char k1[128], k2[128]; size_t n1 = strxfrm(NULL, "apple", 0), n2;
+        CHECK(n1 > 5 && n1 < 100 && strxfrm(k1, "apple", sizeof k1) == n1 && strlen(k1) == n1);
+        n2 = strxfrm(k2, "Banana", sizeof k2);
+        CHECK(n2 < sizeof k2 && strcmp(k1, k2) < 0 && strxfrm(k2, "Banana", 3) == n2);   /* too small: the size, nothing written */
+        wchar_t wk1[128], wk2[128];
+        CHECK(wcsxfrm(wk1, L"\x00e4pfel", 128) < 128 && wcsxfrm(wk2, L"birne", 128) < 128 && wcscmp(wk1, wk2) < 0);
+    }
+    CHECK(strftime(b, sizeof b, "%A %B %x %X", &t) && !strcmp(b, "Sonntag M\xc3\xa4rz 02.03.2003 13:05:09"));
+    CHECK(strftime(b, sizeof b, "%#x", &t) && !strcmp(b, "Sonntag, 2. M\xc3\xa4rz 2003"));
+    CHECK(strftime(b, sizeof b, "%c|%#d", &t) && !strcmp(b, "02.03.2003 13:05:09|2"));
+    CHECK(wcsftime(w, 128, L"%a %b", &t) && !wcscmp(w, L"So. M\x00e4r"));
+    CHECK(strftime(b, 5, "%A", &t) == 0);                              /* too small */
+    CHECK(towupper(0x00e9) == 0x00c9 && towlower(0x00c4) == 0x00e4);
+    wcscpy(w, L"stra\x00dfe \x00e9t\x00e9"); CHECK(_wcsupr(w) == w && !wcscmp(w, L"STRA\x00dfE \x00c9T\x00c9"));
+    CHECK(_wcslwr_s(w, 3) == EINVAL && w[0] == 0);
+    {
+        char *(CDECL *getdays)(void) = (char *(CDECL *)(void))crt("_Getdays");
+        char *d = getdays ? getdays() : NULL;
+        CHECK(d && strstr(d, ":Sonntag:") && strstr(d, ":Montag")); free(d);
+    }
+
+    /* single categories and the composite name */
+    CHECK(!strcmp(setlocale(LC_TIME, "C"), "C") && !strcmp(setlocale(LC_TIME, NULL), "C"));
+    strcpy(b, setlocale(LC_ALL, NULL));
+    CHECK(!strcmp(b, "LC_COLLATE=German_Germany.1252;LC_CTYPE=German_Germany.1252;LC_MONETARY=German_Germany.1252;LC_NUMERIC=German_Germany.1252;LC_TIME=C"));
+    CHECK(setlocale(LC_ALL, "C") && setlocale(LC_ALL, b) && !strcmp(setlocale(LC_NUMERIC, NULL), "German_Germany.1252") && !strcmp(setlocale(LC_TIME, NULL), "C"));
+    /* other spellings */
+    CHECK(setlocale(LC_ALL, "de-DE") && !strcmp(setlocale(LC_ALL, NULL), "de-DE") && ___lc_codepage_func() == CP_UTF8 && MB_CUR_MAX == 4);
+    CHECK(setlocale(LC_ALL, "fr-FR.1252") && !strcmp(setlocale(LC_ALL, NULL), "fr-FR.1252"));
+    CHECK(setlocale(LC_ALL, "english_united states.1252") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
+    CHECK(setlocale(LC_ALL, "american") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.utf8"));
+    CHECK(setlocale(LC_ALL, "deu_deu") && !strcmp(setlocale(LC_ALL, NULL), "German_Germany.utf8"));
+    CHECK(setlocale(LC_ALL, "") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.utf8"));   /* TITANIA_LOCALE=en-US */
+    CHECK(setlocale(LC_ALL, ".1252") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
+    CHECK(_wsetlocale(LC_ALL, L"Swedish_Sweden.1252") && !wcscmp(_wsetlocale(LC_ALL, NULL), L"Swedish_Sweden.1252"));
+    CHECK(strcoll("\xc3\xb6", "z") > 0);                                /* Swedish: o-umlaut after z */
+    errno = 0;
+    CHECK(setlocale(LC_ALL, "Klingon_Qo'noS") == NULL && !strcmp(setlocale(LC_ALL, NULL), "Swedish_Sweden.1252"));
+    CHECK(setlocale(LC_ALL, "German_Germany.abc") == NULL && setlocale(99, "C") == NULL);
+
+    /* _locale_t objects with the UCRT layout */
+    _locale_t fr = _create_locale(LC_ALL, "French_France.1252");
+    CHECK(fr && fr->locinfo->_locale_lc_codepage == 1252 && fr->locinfo->_locale_mb_cur_max == 1 && fr->locinfo->_locale_pctype['A'] & _UPPER);
+    if (fr) {
+        CHECK(_strtod_l("1,5", NULL, fr) == 1.5 && _atof_l("2,5", fr) == 2.5);
+        CHECK(_strcoll_l("\xc3\xa9", "f", fr) < 0 && _wcsicoll_l(L"\x00e9", L"\x00c9", fr) == 0);
+        CHECK(_strftime_l(b, sizeof b, "%A %B", &t, fr) && !strcmp(b, "dimanche mars"));
+        CHECK(_towupper_l(0x00e9, fr) == 0x00c9);
+        _free_locale(fr);
+    }
+    _locale_t num = _create_locale(LC_NUMERIC, "de-DE");
+    CHECK(num && _atof_l("1,5", num) == 1.5);
+    if (num) { CHECK(_strcoll_l("a", "B", num) > 0); _free_locale(num); }   /* LC_COLLATE stays "C" */
+    CHECK(_create_locale(LC_ALL, "bogus") == NULL && _create_locale(LC_ALL, NULL) == NULL);
+    _locale_t cur = _get_current_locale();
+    CHECK(cur && !strcmp(cur->locinfo->_locale_lc_codepage == 1252 ? "ok" : "no", "ok"));
+    if (cur) _free_locale(cur);
+
+    /* per-thread locales */
+    CHECK(setlocale(LC_ALL, "C") != NULL);
+    CHECK(_configthreadlocale(_ENABLE_PER_THREAD_LOCALE) == _DISABLE_PER_THREAD_LOCALE);
+    CHECK(setlocale(LC_ALL, "German_Germany.1252") && _configthreadlocale(0) == _ENABLE_PER_THREAD_LOCALE);
+    HANDLE th = CreateThread(NULL, 0, locale_thread, NULL, 0, NULL);
+    WaitForSingleObject(th, INFINITE); CloseHandle(th);
+    CHECK(thread_saw_c);                                                /* the other thread kept the global "C" */
+    CHECK(_configthreadlocale(_DISABLE_PER_THREAD_LOCALE) == _ENABLE_PER_THREAD_LOCALE && !strcmp(setlocale(LC_ALL, NULL), "C"));
+    CHECK(_configthreadlocale(7) == -1);
+    snprintf(b, sizeof b, "%.1f", 2.5); CHECK(!strcmp(b, "2.5"));
+}
+
 int main(void)
 {
     /* ---- sscanf / swscanf / fscanf (UCRT __stdio_common_*) ---- */
@@ -267,6 +376,8 @@ int main(void)
             CHECK(vcrt_gmh(L"no-such-module.dll") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND);
         } else { printf("FAIL missing vcruntime140 exports\n"); fails++; }
     }
+
+    test_locale();
 
     if (!fails) printf("CRTEXT OK\n");
     return fails;

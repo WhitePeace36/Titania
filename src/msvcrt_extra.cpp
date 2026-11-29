@@ -27,25 +27,17 @@ constexpr int EINVAL_ = 22, ERANGE_ = 34, EILSEQ_ = 42, EACCES_ = 13, EDEADLOCK_
 std::string u8(const WCHAR *w) { std::string s; if (!w) return s; int n = tt_utf16_to_utf8(w, -1, nullptr, 0); if (n > 0) { s.resize((size_t)n); tt_utf16_to_utf8(w, -1, s.data(), n); s.resize((size_t)n - 1); } return s; }
 }
 
-/* ================================================================== locale (_l) variants: one "C" locale */
+/* ================================================================== locale (_l) variants of the classification functions (Unicode, locale-independent) */
 #define L1(ret, name, base, T, A) static CDECL ret tt_##name(A a, void *loc) { (void)loc; CRT(base, T); return base##_(a); }
 L1(int, _iswalpha_l, iswalpha, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswcntrl_l, iswcntrl, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswdigit_l, iswdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswlower_l, iswlower, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswprint_l, iswprint, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswpunct_l, iswpunct, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswspace_l, iswspace, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswupper_l, iswupper, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _tolower_l, tolower, int (CDECL *)(int), int)
-L1(int, _toupper_l, toupper, int (CDECL *)(int), int) L1(WCHAR, _towlower_l, towlower, WCHAR (CDECL *)(WCHAR), WCHAR)
-L1(WCHAR, _towupper_l, towupper, WCHAR (CDECL *)(WCHAR), WCHAR)
+L1(int, _toupper_l, toupper, int (CDECL *)(int), int)
 static CDECL int tt__isctype_l(int c, int mask, void *loc) { (void)loc; CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
-static CDECL int tt__strcoll_l(const char *a, const char *b, void *loc) { (void)loc; CRT(strcoll, int (CDECL *)(const char *, const char *)); return strcoll_(a, b); }
-static CDECL int tt__wcscoll_l(const WCHAR *a, const WCHAR *b, void *loc) { (void)loc; CRT(wcscoll, int (CDECL *)(const WCHAR *, const WCHAR *)); return wcscoll_(a, b); }
-static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc) { (void)loc; CRT(strxfrm, size_t (CDECL *)(char *, const char *, size_t)); return strxfrm_(d, s, n); }
-static CDECL size_t tt__wcsxfrm_l(WCHAR *d, const WCHAR *s, size_t n, void *loc) { (void)loc; CRT(wcsxfrm, size_t (CDECL *)(WCHAR *, const WCHAR *, size_t)); return wcsxfrm_(d, s, n); }
-static CDECL double tt__strtod_l(const char *s, char **e, void *loc) { (void)loc; CRT(strtod, double (CDECL *)(const char *, char **)); return strtod_(s, e); }
-static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *loc) { (void)loc; CRT(wcstod, double (CDECL *)(const WCHAR *, WCHAR **)); return wcstod_(s, e); }   /* long double is double */
-static unsigned lc_handles[6];
-static CDECL unsigned *tt____lc_handle_func(void) { return lc_handles; }                       /* LC_* locale handles: all "C" */
+static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *loc) { CRT(_wcstod_l, double (CDECL *)(const WCHAR *, WCHAR **, void *)); return _wcstod_l_(s, e, loc); }   /* long double is double */
 
 /* ================================================================== files */
 static CDECL int tt__sopen(const char *p, int oflag, int share, int pmode) { (void)share; CRT(_open, int (CDECL *)(const char *, int, int)); return _open_(p, oflag, pmode); }
@@ -448,9 +440,9 @@ static int adjust_fdiv;                                                 /* no Pe
 
 TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswalpha_l), TT_X(_iswcntrl_l), TT_X(_iswdigit_l), TT_X(_iswlower_l), TT_X(_iswprint_l), TT_X(_iswpunct_l), TT_X(_iswspace_l),
-    TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), TT_X(_towlower_l), TT_X(_towupper_l), TT_X(_isctype_l),
-    TT_X(isctype), TT_X(_strcoll_l), TT_X(_wcscoll_l), TT_X(_strxfrm_l), TT_X(_wcsxfrm_l), TT_X(_strtod_l), TT_X(_wcstold_l),
-    TT_X(___lc_handle_func), TT_X(_sopen), TT_X(_wsopen), TT_X(_sopen_s), TT_X(_wsopen_s), TT_X(_creat), TT_X(_telli64), TT_X(_tell),
+    TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), TT_X(_isctype_l),
+    TT_X(isctype), TT_X(_wcstold_l),
+    TT_X(_sopen), TT_X(_wsopen), TT_X(_sopen_s), TT_X(_wsopen_s), TT_X(_creat), TT_X(_telli64), TT_X(_tell),
     TT_X(_eof), TT_X(_wunlink), TT_X(_stat), TT_X(_wstat), TT_X(_stati64), TT_X(_wstati64), TT_X(_fstat32), TT_X(_locking), TT_X(_utime64),
     TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_tempnam), TT_X(_wtempnam),
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),
