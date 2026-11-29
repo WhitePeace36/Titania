@@ -480,6 +480,14 @@ MSVCP_THROWER(tt_Xoverflow_error, tt_msvcp_build_overflow_error)
 MSVCP_THROWER(tt_Xbad_function_call, tt_msvcp_build_bad_function_call)
 MSVCP_THROWER(tt_Xregex_error, tt_msvcp_build_regex_error)
 MSVCP_THROWER(tt_Throw_future_error, tt_msvcp_build_future_error)
+/* _XGetLastError: system_error(GetLastError(), system_category()) */
+extern "C" WINAPI const cxx_exception_type *tt_msvcp_build_last_error(void *obj, ULONG_PTR, ULONG_PTR)
+{
+    int err = (int)tt_get_last_error();
+    system_error_init((system_error_obj *)obj, rtti_system_error, err, &cat_system, nullptr);
+    return &rtti_system_error.ti;
+}
+MSVCP_THROWER(tt_XGetLastError, tt_msvcp_build_last_error)
 
 /* _Throw_Cpp_error(code): codes outside the table end the process as the STL's table lookup would fault */
 static WINAPI void cpp_error_check(ULONG_PTR code)
@@ -1074,6 +1082,7 @@ TT_EXPORTS("msvcp140", msvcp140_core,
     { "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", (void *)tt_Xregex_error },
     { "?_Throw_Cpp_error@std@@YAXH@Z", (void *)tt_Throw_Cpp_error }, { "?_Throw_C_error@std@@YAXH@Z", (void *)tt_Throw_C_error },
     { "?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z", (void *)tt_Throw_future_error },
+    { "?_XGetLastError@std@@YAXXZ", (void *)tt_XGetLastError },
     { "?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z", (void *)tt_Rethrow_future_exception },
     { "?_Syserror_map@std@@YAPEBDH@Z", (void *)tt_Syserror_map }, { "?_Winerror_map@std@@YAHH@Z", (void *)tt_Winerror_map },
     { "?_Winerror_message@std@@YAKKPEADK@Z", (void *)tt_Winerror_message },

@@ -1491,6 +1491,85 @@ template <class C> static WINAPI void *iostream_vdtor(bios<C> *b, unsigned flags
 template <class C> static WINAPI void ios_swap(iostream_obj<C> *a, iostream_obj<C> *b) { is_swap((istream_obj<C> *)a, (istream_obj<C> *)b); }
 template <class C> static WINAPI iostream_obj<C> *ios_assign_move(iostream_obj<C> *a, iostream_obj<C> *b) { ios_swap(a, b); return a; }
 
+
+/* ================================================================== time_put */
+namespace {
+template <class C> struct time_put_obj : facet { void *tnames; };
+}
+template <class C> static WINAPI void *time_put_vdtor(time_put_obj<C> *f, unsigned flags)
+{
+    crt_free(f->tnames);
+    f->tnames = nullptr;
+    if (flags & 1) crt_free(f);
+    return f;
+}
+/* one conversion through the C runtime's _Strftime/_Wcsftime with the facet's time names */
+template <class C> static WINAPI ostreambuf_iter<C> *time_put_do_put(const time_put_obj<C> *f, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, ios_base_obj *, C, const void *tm, char fmt, char mod)
+{
+    *ret = *dest;
+    char spec[4] = { '%', mod ? mod : fmt, mod ? fmt : '\0', '\0' };
+    if (kind_of<C>() == 0) {
+        char buf[512];
+        size_t n = api<size_t (CDECL *)(char *, size_t, const char *, const void *, void *)>("msvcrt", "_Strftime")(buf, sizeof buf, spec, tm, f->tnames);
+        for (size_t i = 0; i < n; i++) put_char(ret, (C)buf[i]);
+    } else {
+        char16_t buf[512], wspec[4] = { (char16_t)spec[0], (char16_t)spec[1], (char16_t)spec[2], 0 };
+        size_t n = api<size_t (CDECL *)(char16_t *, size_t, const char16_t *, const void *, void *)>("msvcrt", "_Wcsftime")(buf, 512, wspec, tm, f->tnames);
+        for (size_t i = 0; i < n; i++) put_char(ret, (C)buf[i]);
+    }
+    return ret;
+}
+template <class C> struct time_put_class {
+    static inline const void *vtable[5] = { nullptr, (const void *)time_put_vdtor<C>, (const void *)facet_incref_call, (const void *)facet_decref_call,
+        (const void *)time_put_do_put<C> };
+    static inline rtti_class rtti = { kind_of<C>() == 0 ? ".?AV?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@"
+        : kind_of<C>() == 1 ? ".?AV?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@"
+        : ".?AV?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@", &rtti_facet, sizeof(time_put_obj<C>), nullptr, nullptr, vtable };
+    static inline locale_id id;
+};
+MSVCP_RTTI_T(time_put_c, time_put_class<char>::rtti) MSVCP_RTTI_T(time_put_w, time_put_class<char16_t>::rtti) MSVCP_RTTI_T(time_put_s, time_put_class<uint16_t>::rtti)
+template <class C> static WINAPI void time_put_Init(time_put_obj<C> *f, const locinfo *)
+{
+    crt_free(f->tnames);
+    f->tnames = api<void *(CDECL *)(void)>("msvcrt", kind_of<C>() == 0 ? "_Gettnames" : "_W_Gettnames")();
+}
+template <class C> static WINAPI time_put_obj<C> *time_put_ctor_locinfo(time_put_obj<C> *f, const locinfo *li, size_t refs)
+{
+    init();
+    f->vptr = vptr_of(time_put_class<C>::rtti);
+    f->refs = (uint32_t)refs;
+    f->tnames = nullptr;
+    time_put_Init(f, li);
+    return f;
+}
+template <class C> static WINAPI time_put_obj<C> *time_put_ctor(time_put_obj<C> *f, size_t refs) { return time_put_ctor_locinfo(f, nullptr, refs); }
+template <class C> static WINAPI time_put_obj<C> *time_put_ctor_name(time_put_obj<C> *f, const char *, size_t refs) { return time_put_ctor_locinfo(f, nullptr, refs); }
+template <class C> static WINAPI time_put_obj<C> *time_put_ctor_default(time_put_obj<C> *f) { return time_put_ctor(f, 0); }
+template <class C> static WINAPI void time_put_dtor(time_put_obj<C> *f) { crt_free(f->tnames); f->tnames = nullptr; }
+template <class C> static WINAPI size_t time_put_Getcat(const facet **pp, const locale_obj *)
+{
+    if (pp && !*pp) { time_put_obj<C> *f = crt_new<time_put_obj<C>>(); if (f) *pp = time_put_ctor(f, 0); }
+    return CAT_TIME;
+}
+template <class C> static WINAPI ostreambuf_iter<C> *time_put_put(const time_put_obj<C> *f, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, ios_base_obj *ios, C fill, const void *tm, char fmt, char mod)
+{ return vcall<ostreambuf_iter<C> *>(f, 3, ret, dest, ios, fill, tm, fmt, mod); }
+/* a pattern: "%" [E|O] conversion goes to do_put, everything else is copied */
+template <class C> static WINAPI ostreambuf_iter<C> *time_put_put_pattern(const time_put_obj<C> *f, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, ios_base_obj *ios, C fill, const void *tm, const C *first, const C *last)
+{
+    const facet *ct = use_ctype<C>(ios->ploc);
+    ostreambuf_iter<C> it = *dest;
+    for (; first < last; first++) {
+        if (ctype_narrow<C>(ct, *first, 0) != '%' || first + 1 >= last) { put_char(&it, *first); continue; }
+        char c = ctype_narrow<C>(ct, *++first, 0), mod = 0;
+        if ((c == 'E' || c == 'O' || c == '#') && first + 1 < last) { mod = c; c = ctype_narrow<C>(ct, *++first, 0); }
+        ostreambuf_iter<C> next;
+        vcall<ostreambuf_iter<C> *>(f, 3, &next, &it, ios, fill, tm, c, mod);
+        it = next;
+    }
+    *ret = it;
+    return ret;
+}
+
 /* ================================================================== the standard streams */
 namespace {
 /* unbuffered on the C runtime's FILE, so output interleaves with printf as with sync_with_stdio */
@@ -1789,6 +1868,23 @@ TT_EXPORTS("msvcp140", msvcp_ios_streams,
     { "??_8?$basic_iostream@_WU?$char_traits@_W@std@@@std@@7B?$basic_ostream@_WU?$char_traits@_W@std@@@1@@", (void *)iostream_vbtable_o },
     { "??_8?$basic_iostream@GU?$char_traits@G@std@@@std@@7B?$basic_istream@GU?$char_traits@G@std@@@1@@", (void *)iostream_vbtable_i },
     { "??_8?$basic_iostream@GU?$char_traits@G@std@@@std@@7B?$basic_ostream@GU?$char_traits@G@std@@@1@@", (void *)iostream_vbtable_o })
+
+#define TP "?$time_put@#V?$ostreambuf_iterator@#U?$char_traits@#@std@@@std@@@std@@"
+#define TPI "?AV?$ostreambuf_iterator@#U?$char_traits@#@std@@@2@V32@AEAVios_base@2@#PEBUtm@@"
+TT_EXPORTS("msvcp140", msvcp_timeput,
+    X3("??0" TP "QEAA@AEBV_Locinfo@1@_K@Z", time_put_ctor_locinfo), X3("??0" TP "QEAA@_K@Z", time_put_ctor), X3("??_F" TP "QEAAXXZ", time_put_ctor_default),
+    X3("??1" TP "MEAA@XZ", time_put_dtor), X3("?_Init@" TP "IEAAXAEBV_Locinfo@2@@Z", time_put_Init),
+    X3("?_Getcat@" TP "SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", time_put_Getcat),
+    { MSVCP_N("??_7" TP "6B@", 0), (void *)&time_put_class<char>::vtable[1] }, { MSVCP_N("??_7" TP "6B@", 1), (void *)&time_put_class<char16_t>::vtable[1] },
+    { MSVCP_N("??_7" TP "6B@", 2), (void *)&time_put_class<uint16_t>::vtable[1] },
+    { MSVCP_N("?id@" TP "2V0locale@2@A", 0), (void *)&time_put_class<char>::id }, { MSVCP_N("?id@" TP "2V0locale@2@A", 1), (void *)&time_put_class<char16_t>::id },
+    { MSVCP_N("?id@" TP "2V0locale@2@A", 2), (void *)&time_put_class<uint16_t>::id },
+    X3("?do_put@" TP "MEBA" TPI "DD@Z", time_put_do_put), X3("?put@" TP "QEBA" TPI "DD@Z", time_put_put),
+    /* the wide element type is a two-character code: one more back reference before the pattern pointers */
+    { MSVCP_N("?put@" TP "QEBA" TPI "PEBD3@Z", 0), (void *)time_put_put_pattern<char> },
+    { MSVCP_N("?put@" TP "QEBA" TPI "PEB_W4@Z", 1), (void *)time_put_put_pattern<char16_t> },
+    { MSVCP_N("?put@" TP "QEBA" TPI "PEBG3@Z", 2), (void *)time_put_put_pattern<uint16_t> },
+    { MSVCP_N("??0" TP "IEAA@PEBD_K@Z", 1), (void *)time_put_ctor_name<char16_t> }, { MSVCP_N("??0" TP "IEAA@PEBD_K@Z", 2), (void *)time_put_ctor_name<uint16_t> })
 
 TT_EXPORTS("msvcp140", msvcp_numfacets,
     X3("??0" NP "QEAA@AEBV_Locinfo@1@_K@Z", num_put_ctor_locinfo), X3("??0" NP "QEAA@_K@Z", num_put_ctor), X3("??_F" NP "QEAAXXZ", num_put_ctor_default),

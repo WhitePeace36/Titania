@@ -2125,6 +2125,172 @@ static void test_streambuf()
     b._Lock(); b._Unlock();
 }
 
+/* ================================================================== <iomanip>, new_handler, <random> helpers, legacy locks */
+namespace std {
+template <class T> struct _Smanip { void (__cdecl *_Pfun)(ios_base &, T); T _Manarg; };
+__declspec(dllimport) _Smanip<streamsize> __cdecl setw(streamsize);
+__declspec(dllimport) _Smanip<streamsize> __cdecl setprecision(streamsize);
+__declspec(dllimport) _Smanip<int> __cdecl setbase(int);
+__declspec(dllimport) _Smanip<int> __cdecl setiosflags(int);
+__declspec(dllimport) _Smanip<int> __cdecl resetiosflags(int);
+typedef void (__cdecl *new_handler)();
+__declspec(dllimport) new_handler __cdecl set_new_handler(new_handler) noexcept;
+__declspec(dllimport) new_handler __cdecl get_new_handler() noexcept;
+__declspec(dllimport) void __cdecl _MP_Mul(unsigned long long *const, unsigned long long, unsigned long long);
+__declspec(dllimport) void __cdecl _MP_Add(unsigned long long *const, unsigned long long);
+__declspec(dllimport) void __cdecl _MP_Rem(unsigned long long *const, unsigned long long);
+__declspec(dllimport) unsigned long long __cdecl _MP_Get(unsigned long long *const);
+[[noreturn]] __declspec(dllimport) void __cdecl _XGetLastError();
+struct _Crt_new_delete_ { int x; };
+template <class C> class _Yarn;
+} // namespace std
+namespace stdext { namespace threads {
+__declspec(dllimport) void __cdecl _Mtx_new(void *&);
+__declspec(dllimport) void __cdecl _Mtx_delete(void *);
+__declspec(dllimport) void __cdecl _Mtx_lock(void *);
+__declspec(dllimport) void __cdecl _Mtx_unlock(void *);
+} }
+extern "C" {
+__declspec(dllimport) void __cdecl _Lock_shared_ptr_spin_lock();
+__declspec(dllimport) void __cdecl _Unlock_shared_ptr_spin_lock();
+__declspec(dllimport) void __cdecl _Mtxinit(void *);
+__declspec(dllimport) void __cdecl _Mtxdst(void *);
+__declspec(dllimport) void __cdecl _Mtxlock(void *);
+__declspec(dllimport) void __cdecl _Mtxunlock(void *);
+__declspec(dllimport) double __cdecl _WStod(const wchar_t *, wchar_t **, long);
+__declspec(dllimport) double __cdecl _WStodx(const wchar_t *, wchar_t **, long, int *);
+__declspec(dllimport) float __cdecl _WStofx(const wchar_t *, wchar_t **, long, int *);
+__declspec(dllimport) char *__cdecl _To_byte(const wchar_t *, char *);
+__declspec(dllimport) wchar_t *__cdecl _To_wide(const char *, wchar_t *);
+__declspec(dllimport) void __stdcall SetLastError(unsigned long);
+__declspec(dllimport) int __stdcall TryEnterCriticalSection(void *);
+__declspec(dllimport) void __stdcall LeaveCriticalSection(void *);
+}
+static void __cdecl my_new_handler() {}
+static void test_misc()
+{
+    test_buf b;
+    std::ostream os(&b);
+    std::_Smanip<std::streamsize> w = std::setw(5), p = std::setprecision(2);
+    w._Pfun(os, w._Manarg); p._Pfun(os, p._Manarg);
+    CHECK(os.width() == 5 && os.precision() == 2 && w._Manarg == 5);
+    os << 3.14159;
+    CHECK(!strcmp(b.out, "  3.1") && os.width() == 0);
+    b.reset();
+    std::_Smanip<int> base = std::setbase(16);
+    base._Pfun(os, base._Manarg);
+    CHECK((os.flags() & std::ios_base::basefield) == std::ios_base::hex);
+    base = std::setbase(7);                               /* not 8/10/16: no base flag */
+    base._Pfun(os, base._Manarg);
+    CHECK((os.flags() & std::ios_base::basefield) == 0);
+    std::_Smanip<int> set = std::setiosflags(std::ios_base::showpos | std::ios_base::uppercase), reset = std::resetiosflags(std::ios_base::uppercase);
+    set._Pfun(os, set._Manarg);
+    CHECK((os.flags() & (std::ios_base::showpos | std::ios_base::uppercase)) == (std::ios_base::showpos | std::ios_base::uppercase));
+    reset._Pfun(os, reset._Manarg);
+    CHECK((os.flags() & std::ios_base::showpos) && !(os.flags() & std::ios_base::uppercase));
+
+    CHECK(std::get_new_handler() == nullptr);
+    CHECK(std::set_new_handler(my_new_handler) == nullptr && std::get_new_handler() == my_new_handler);
+    CHECK(std::set_new_handler(nullptr) == my_new_handler && std::get_new_handler() == nullptr);
+
+    unsigned long long mp[5];
+    std::_MP_Mul(mp, 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull);   /* (2^64-1)^2 */
+    std::_MP_Add(mp, 0xFFFFFFFFFFFFFFFFull);
+    std::_MP_Add(mp, 0xFFFFFFFFFFFFFFFFull);             /* = 2^128 - 1 + 2^64 - 1: carries out of 128 bits */
+    std::_MP_Rem(mp, 1000000007ull);
+    unsigned __int128 big = (unsigned __int128)0xFFFFFFFFFFFFFFFFull * 0xFFFFFFFFFFFFFFFFull;
+    unsigned long long expect = (unsigned long long)(((big % 1000000007ull) + 2 * (0xFFFFFFFFFFFFFFFFull % 1000000007ull)) % 1000000007ull);
+    CHECK(std::_MP_Get(mp) == expect);
+    std::_MP_Mul(mp, 48271, 12345);                       /* minstd_rand's step */
+    std::_MP_Rem(mp, 2147483647);
+    CHECK(std::_MP_Get(mp) == 48271ull * 12345 % 2147483647);
+    std::_MP_Rem(mp, 0);                                  /* a zero modulus leaves the value */
+    CHECK(std::_MP_Get(mp) == 48271ull * 12345 % 2147483647);
+
+    _Lock_shared_ptr_spin_lock(); _Unlock_shared_ptr_spin_lock();
+    _Lock_shared_ptr_spin_lock(); _Unlock_shared_ptr_spin_lock();
+    alignas(8) char cs[40];
+    _Mtxinit(cs);
+    _Mtxlock(cs);
+    CHECK(TryEnterCriticalSection(cs));                  /* recursive: the owner enters again */
+    LeaveCriticalSection(cs);
+    _Mtxunlock(cs);
+    _Mtxdst(cs);
+    void *m = nullptr;
+    stdext::threads::_Mtx_new(m);
+    CHECK(m != nullptr);
+    stdext::threads::_Mtx_lock(m); stdext::threads::_Mtx_unlock(m);
+    stdext::threads::_Mtx_delete(m);
+    stdext::threads::_Mtx_delete(nullptr);
+
+    wchar_t *end;
+    CHECK(_WStod(L"2.5e1x", &end, 1) == 250.0 && *end == L'x');
+    int err = -1;
+    CHECK(_WStodx(L"1e999", &end, 0, &err) > 1e308 && err == 34);
+    CHECK(_WStofx(L"é", &end, 0, &err) == 0 && *end == L'é');   /* no number: nothing consumed */
+    char bytes[260]; wchar_t wide[260];
+    CHECK(_To_byte(L"path\\file.txt", bytes) == bytes && !strcmp(bytes, "path\\file.txt"));
+    CHECK(_To_wide("abc", wide) == wide && !memcmp(wide, L"abc", 4 * sizeof(wchar_t)));
+
+    SetLastError(2);
+    int hit = 0;
+    try { std::_XGetLastError(); }
+    catch (const std::system_error &e) { hit = e.code().value() == 2 && !strcmp(e.code().category().name(), "system") && e.what()[0]; }
+    CHECK(hit);
+}
+
+/* time_put and codecvt<char16_t/char32_t, char> */
+struct tm_ { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
+namespace std {
+template <class E> struct ostreambuf_iterator_ { bool _Failed; basic_streambuf<E, char_traits<E>> *_Strbuf; };
+}
+extern "C" {
+/* time_put<char> and the UTF codecvts through their decorated exports (the iterator template needs
+ * std::ostreambuf_iterator's exact name, so these are declared by symbol) */
+__declspec(dllimport) size_t __cdecl time_put_Getcat(const std::locale::facet **, const std::locale *) __asm__("?_Getcat@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+__declspec(dllimport) size_t __cdecl cvt16_Getcat(const std::locale::facet **, const std::locale *) __asm__("?_Getcat@?$codecvt@_SDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+__declspec(dllimport) size_t __cdecl cvt32_Getcat(const std::locale::facet **, const std::locale *) __asm__("?_Getcat@?$codecvt@_UDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+}
+static void test_time_put_codecvt()
+{
+    const std::locale &c = std::locale::classic();
+    const std::locale::facet *tp = nullptr;
+    CHECK(time_put_Getcat(&tp, &c) == 5 && tp != nullptr);
+    test_buf b;
+    std::ostream os(&b);
+    tm_ t = { 5, 4, 3, 2, 0, 124, 2, 1, 0 };              /* 2024-01-02 03:04:05, a Tuesday */
+    typedef std::ostreambuf_iterator_<char> it_t;
+    typedef it_t *(__stdcall *do_put_t)(const void *, it_t *, it_t *, std::ios_base *, char, const tm_ *, char, char);
+    do_put_t do_put = (do_put_t)(*(void ***)tp)[3];
+    it_t it = { false, &b }, ret;
+    do_put(tp, &ret, &it, &os, ' ', &t, 'Y', 0);
+    do_put(tp, &ret, &ret, &os, ' ', &t, 'm', 0);
+    do_put(tp, &ret, &ret, &os, ' ', &t, 'a', 0);
+    CHECK(!strcmp(b.out, "202401Tue") && !ret._Failed);
+
+    const std::locale::facet *f16 = nullptr, *f32 = nullptr;
+    CHECK(cvt16_Getcat(&f16, &c) == 2 && cvt32_Getcat(&f32, &c) == 2 && f16 && f32);
+    typedef int (__stdcall *in16_t)(const void *, std::_Mbstatet *, const char *, const char *, const char **, char16_t *, char16_t *, char16_t **);
+    typedef int (__stdcall *out16_t)(const void *, std::_Mbstatet *, const char16_t *, const char16_t *, const char16_t **, char *, char *, char **);
+    typedef int (__stdcall *in32_t)(const void *, std::_Mbstatet *, const char *, const char *, const char **, char32_t *, char32_t *, char32_t **);
+    in16_t in16 = (in16_t)(*(void ***)f16)[6]; out16_t out16 = (out16_t)(*(void ***)f16)[7];
+    in32_t in32 = (in32_t)(*(void ***)f32)[6];
+    std::_Mbstatet st = {};
+    const char utf8[] = "a\xC3\xA9\xF0\x9F\x98\x80";       /* a, U+00E9, U+1F600 */
+    const char *m1; char16_t u16[8]; char16_t *m2;
+    CHECK(in16(f16, &st, utf8, utf8 + 7, &m1, u16, u16 + 8, &m2) == std::codecvt_base::ok && m2 == u16 + 4);
+    CHECK(u16[0] == u'a' && u16[1] == 0xE9 && u16[2] == 0xD83D && u16[3] == 0xDE00);
+    CHECK(in16(f16, &st, utf8, utf8 + 7, &m1, u16, u16 + 3, &m2) == std::codecvt_base::partial && m1 == utf8 + 3);   /* no room for the pair */
+    CHECK(in16(f16, &st, utf8, utf8 + 6, &m1, u16, u16 + 8, &m2) == std::codecvt_base::partial && m1 == utf8 + 3);   /* incomplete sequence */
+    CHECK(in16(f16, &st, "\xC0\x80", "\xC0\x80" + 2, &m1, u16, u16 + 8, &m2) == std::codecvt_base::error);         /* overlong */
+    const char16_t back[] = { u'a', 0xE9, 0xD83D, 0xDE00 }; const char16_t *bm; char out[16]; char *om;
+    CHECK(out16(f16, &st, back, back + 4, &bm, out, out + 16, &om) == std::codecvt_base::ok && om - out == 7 && !memcmp(out, utf8, 7));
+    const char16_t lone[] = { 0xDE00 };
+    CHECK(out16(f16, &st, lone, lone + 1, &bm, out, out + 16, &om) == std::codecvt_base::error);
+    char32_t u32[4]; char32_t *m3;
+    CHECK(in32(f32, &st, utf8, utf8 + 7, &m1, u32, u32 + 4, &m3) == std::codecvt_base::ok && m3 == u32 + 3 && u32[2] == 0x1F600);
+}
+
 int main(void)
 {
     char path[260];
@@ -2152,6 +2318,8 @@ int main(void)
     test_ostream();
     test_istream();
     test_std_streams();
+    test_misc();
+    test_time_put_codecvt();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("MSVCP OK\n");
     return 0;

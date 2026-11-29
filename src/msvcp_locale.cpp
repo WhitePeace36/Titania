@@ -734,6 +734,159 @@ template <class C> static WINAPI int codecvt_wide_out(const codecvt_wide<C> *f, 
 template <class C> static WINAPI int codecvt_wide_unshift(const codecvt_wide<C> *f, mbstate *s, char *f2, char *l2, char **m2) { return vcall<int>(f, CC_UNSHIFT, s, f2, l2, m2); }
 template <class C> static WINAPI int codecvt_wide_length(const codecvt_wide<C> *f, mbstate *s, const char *f1, const char *l1, size_t n) { return vcall<int>(f, CC_LENGTH, s, f1, l1, n); }
 
+
+/* ------------------------------------------------------------------ codecvt<char16_t/char32_t, char>: UTF-8 */
+namespace {
+template <class T> struct codecvt_utf : facet { uint32_t maxcode; int mode; };
+enum { CONSUME_HEADER = 4, GENERATE_HEADER = 2 };
+/* one UTF-8 sequence: its length, 0 when incomplete, -1 when invalid */
+int utf8_decode(const unsigned char *p, size_t n, uint32_t *cp)
+{
+    unsigned char c = p[0];
+    int len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : -1;
+    if (len < 0) return -1;
+    if ((size_t)len > n) return 0;
+    uint32_t v = len == 1 ? c : len == 2 ? c & 0x1F : len == 3 ? c & 0x0F : c & 0x07;
+    for (int i = 1; i < len; i++) { if ((p[i] & 0xC0) != 0x80) return -1; v = v << 6 | (p[i] & 0x3F); }
+    static const uint32_t minimum[5] = { 0, 0, 0x80, 0x800, 0x10000 };
+    if (v < minimum[len]) return -1;                           /* overlong */
+    *cp = v;
+    return len;
+}
+int utf8_encode(uint32_t cp, unsigned char *out)
+{
+    if (cp < 0x80) { out[0] = (unsigned char)cp; return 1; }
+    if (cp < 0x800) { out[0] = (unsigned char)(0xC0 | cp >> 6); out[1] = (unsigned char)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) { out[0] = (unsigned char)(0xE0 | cp >> 12); out[1] = (unsigned char)(0x80 | (cp >> 6 & 0x3F)); out[2] = (unsigned char)(0x80 | (cp & 0x3F)); return 3; }
+    out[0] = (unsigned char)(0xF0 | cp >> 18); out[1] = (unsigned char)(0x80 | (cp >> 12 & 0x3F)); out[2] = (unsigned char)(0x80 | (cp >> 6 & 0x3F)); out[3] = (unsigned char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+}
+template <class T> static WINAPI void *codecvt_utf_vdtor(codecvt_utf<T> *c, unsigned flags) { if (flags & 1) crt_free(c); return c; }
+template <class T> static WINAPI bool codecvt_utf_do_always_noconv(const codecvt_utf<T> *) { return false; }
+template <class T> static WINAPI int codecvt_utf_do_max_length(const codecvt_utf<T> *c) { return (sizeof(T) == 2 ? 3 : 4) + (c->mode & CONSUME_HEADER ? 3 : 0); }
+template <class T> static WINAPI int codecvt_utf_do_encoding(const codecvt_utf<T> *) { return 0; }
+/* the state's _State counts whether the byte-order mark was handled */
+template <class T> static WINAPI int codecvt_utf_do_in(const codecvt_utf<T> *c, mbstate *st, const char *f1, const char *l1, const char **m1, T *f2, T *l2, T **m2)
+{
+    *m1 = f1; *m2 = f2;
+    if ((c->mode & CONSUME_HEADER) && !st->state) {
+        size_t n = (size_t)(l1 - f1);
+        if (n < 3 && !memcmp(f1, "\xEF\xBB\xBF", n)) return CV_PARTIAL;
+        if (!memcmp(f1, "\xEF\xBB\xBF", 3)) *m1 += 3;
+        st->state = 1;
+    }
+    while (*m1 < l1 && *m2 < l2) {
+        uint32_t cp;
+        int n = utf8_decode((const unsigned char *)*m1, (size_t)(l1 - *m1), &cp);
+        if (n == 0) return CV_PARTIAL;
+        if (n < 0 || cp > c->maxcode || cp > 0x10FFFF) return CV_ERROR;
+        if (sizeof(T) == 2 && cp >= 0x10000) {
+            if (l2 - *m2 < 2) return CV_PARTIAL;
+            cp -= 0x10000;
+            *(*m2)++ = (T)(0xD800 | cp >> 10);
+            *(*m2)++ = (T)(0xDC00 | (cp & 0x3FF));
+        } else *(*m2)++ = (T)cp;
+        *m1 += n;
+    }
+    return *m1 == l1 ? CV_OK : CV_PARTIAL;
+}
+template <class T> static WINAPI int codecvt_utf_do_out(const codecvt_utf<T> *c, mbstate *st, const T *f1, const T *l1, const T **m1, char *f2, char *l2, char **m2)
+{
+    *m1 = f1; *m2 = f2;
+    if ((c->mode & GENERATE_HEADER) && !st->state) {
+        if (l2 - f2 < 3) return CV_PARTIAL;
+        memcpy(*m2, "\xEF\xBB\xBF", 3); *m2 += 3;
+        st->state = 1;
+    }
+    while (*m1 < l1) {
+        uint32_t cp = (uint32_t)**m1;
+        int units = 1;
+        if (sizeof(T) == 2 && cp >= 0xD800 && cp < 0xDC00) {         /* a surrogate pair */
+            if (l1 - *m1 < 2) return CV_PARTIAL;
+            uint32_t lo = (uint32_t)(*m1)[1];
+            if (lo < 0xDC00 || lo >= 0xE000) return CV_ERROR;
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            units = 2;
+        } else if (sizeof(T) == 2 && cp >= 0xDC00 && cp < 0xE000) return CV_ERROR;
+        if (cp > c->maxcode || cp > 0x10FFFF) return CV_ERROR;
+        unsigned char buf[4];
+        int n = utf8_encode(cp, buf);
+        if (l2 - *m2 < n) return CV_PARTIAL;
+        memcpy(*m2, buf, (size_t)n);
+        *m2 += n; *m1 += units;
+    }
+    return CV_OK;
+}
+template <class T> static WINAPI int codecvt_utf_do_unshift(const codecvt_utf<T> *, mbstate *, char *f2, char *, char **m2) { *m2 = f2; return CV_NOCONV; }
+/* bytes making at most n units */
+template <class T> static WINAPI int codecvt_utf_do_length(const codecvt_utf<T> *c, mbstate *st, const char *f1, const char *l1, size_t n)
+{
+    const char *p = f1;
+    if ((c->mode & CONSUME_HEADER) && !st->state && l1 - p >= 3 && !memcmp(p, "\xEF\xBB\xBF", 3)) p += 3;
+    while (p < l1 && n) {
+        uint32_t cp;
+        int k = utf8_decode((const unsigned char *)p, (size_t)(l1 - p), &cp);
+        if (k <= 0 || cp > c->maxcode) break;
+        size_t units = sizeof(T) == 2 && cp >= 0x10000 ? 2 : 1;
+        if (units > n) break;
+        n -= units; p += k;
+    }
+    return (int)(p - f1);
+}
+template <class T> struct codecvt_utf_class {
+    static inline const void *vtable[11] = { nullptr, (const void *)codecvt_utf_vdtor<T>, (const void *)facet_incref_, (const void *)facet_decref_,
+        (const void *)codecvt_utf_do_always_noconv<T>, (const void *)codecvt_utf_do_max_length<T>, (const void *)codecvt_utf_do_encoding<T>,
+        (const void *)codecvt_utf_do_in<T>, (const void *)codecvt_utf_do_out<T>, (const void *)codecvt_utf_do_unshift<T>, (const void *)codecvt_utf_do_length<T> };
+    static inline rtti_class rtti = { sizeof(T) == 2 ? ".?AV?$codecvt@_SDU_Mbstatet@@@std@@" : ".?AV?$codecvt@_UDU_Mbstatet@@@std@@", &rtti_codecvt_base,
+        sizeof(codecvt_utf<T>), nullptr, nullptr, vtable };
+};
+MSVCP_RTTI_T(codecvt_utf16, codecvt_utf_class<char16_t>::rtti) MSVCP_RTTI_T(codecvt_utf32, codecvt_utf_class<char32_t>::rtti)
+template <class T> static WINAPI codecvt_utf<T> *codecvt_utf_ctor_mode(codecvt_utf<T> *c, const locinfo *, uint32_t maxcode, int mode, size_t refs)
+{
+    tt_codecvt_base_ctor(c, refs);
+    c->vptr = vptr_of(codecvt_utf_class<T>::rtti);
+    c->maxcode = maxcode; c->mode = mode;
+    return c;
+}
+template <class T> static WINAPI codecvt_utf<T> *codecvt_utf_ctor_locinfo(codecvt_utf<T> *c, const locinfo *li, size_t refs) { return codecvt_utf_ctor_mode(c, li, 0x10FFFF, 0, refs); }
+template <class T> static WINAPI codecvt_utf<T> *codecvt_utf_ctor(codecvt_utf<T> *c, size_t refs) { return codecvt_utf_ctor_mode(c, nullptr, 0x10FFFF, 0, refs); }
+template <class T> static WINAPI codecvt_utf<T> *codecvt_utf_ctor_default(codecvt_utf<T> *c) { return codecvt_utf_ctor(c, 0); }
+template <class T> static WINAPI void codecvt_utf_dtor(codecvt_utf<T> *) {}
+template <class T> static WINAPI void codecvt_utf_Init(codecvt_utf<T> *, const locinfo *) {}
+template <class T> static WINAPI size_t codecvt_utf_Getcat(const facet **pp, const locale_obj *)
+{
+    if (pp && !*pp) { codecvt_utf<T> *c = crt_new<codecvt_utf<T>>(); if (c) *pp = codecvt_utf_ctor(c, 0); }
+    return CAT_CTYPE;
+}
+template <class T> static WINAPI int codecvt_utf_in(const codecvt_utf<T> *f, mbstate *s, const char *f1, const char *l1, const char **m1, T *f2, T *l2, T **m2)
+{ return vcall<int>(f, CC_IN, s, f1, l1, m1, f2, l2, m2); }
+template <class T> static WINAPI int codecvt_utf_out(const codecvt_utf<T> *f, mbstate *s, const T *f1, const T *l1, const T **m1, char *f2, char *l2, char **m2)
+{ return vcall<int>(f, CC_OUT, s, f1, l1, m1, f2, l2, m2); }
+template <class T> static WINAPI int codecvt_utf_unshift(const codecvt_utf<T> *f, mbstate *s, char *f2, char *l2, char **m2) { return vcall<int>(f, CC_UNSHIFT, s, f2, l2, m2); }
+template <class T> static WINAPI int codecvt_utf_length(const codecvt_utf<T> *f, mbstate *s, const char *f1, const char *l1, size_t n) { return vcall<int>(f, CC_LENGTH, s, f1, l1, n); }
+#define CU(s, u, fn) { s, (void *)fn<char16_t> }, { u, (void *)fn<char32_t> }
+#define CVS "?$codecvt@_SDU_Mbstatet@@@std@@"
+#define CVU "?$codecvt@_UDU_Mbstatet@@@std@@"
+TT_EXPORTS("msvcp140", msvcp_codecvt_utf,
+    CU("??0" CVS "QEAA@AEBV_Locinfo@1@KW4_Codecvt_mode@1@_K@Z", "??0" CVU "QEAA@AEBV_Locinfo@1@KW4_Codecvt_mode@1@_K@Z", codecvt_utf_ctor_mode),
+    CU("??0" CVS "QEAA@AEBV_Locinfo@1@_K@Z", "??0" CVU "QEAA@AEBV_Locinfo@1@_K@Z", codecvt_utf_ctor_locinfo),
+    CU("??0" CVS "QEAA@_K@Z", "??0" CVU "QEAA@_K@Z", codecvt_utf_ctor), CU("??_F" CVS "QEAAXXZ", "??_F" CVU "QEAAXXZ", codecvt_utf_ctor_default),
+    CU("??1" CVS "MEAA@XZ", "??1" CVU "MEAA@XZ", codecvt_utf_dtor), CU("?_Init@" CVS "IEAAXAEBV_Locinfo@2@@Z", "?_Init@" CVU "IEAAXAEBV_Locinfo@2@@Z", codecvt_utf_Init),
+    CU("?_Getcat@" CVS "SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", "?_Getcat@" CVU "SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", codecvt_utf_Getcat),
+    { "??_7" CVS "6B@", (void *)&codecvt_utf_class<char16_t>::vtable[1] }, { "??_7" CVU "6B@", (void *)&codecvt_utf_class<char32_t>::vtable[1] },
+    CU("?do_always_noconv@" CVS "MEBA_NXZ", "?do_always_noconv@" CVU "MEBA_NXZ", codecvt_utf_do_always_noconv),
+    CU("?do_encoding@" CVS "MEBAHXZ", "?do_encoding@" CVU "MEBAHXZ", codecvt_utf_do_encoding),
+    CU("?do_max_length@" CVS "MEBAHXZ", "?do_max_length@" CVU "MEBAHXZ", codecvt_utf_do_max_length),
+    CU("?do_in@" CVS "MEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_S3AEAPEA_S@Z", "?do_in@" CVU "MEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_U3AEAPEA_U@Z", codecvt_utf_do_in),
+    CU("?do_out@" CVS "MEBAHAEAU_Mbstatet@@PEB_S1AEAPEB_SPEAD3AEAPEAD@Z", "?do_out@" CVU "MEBAHAEAU_Mbstatet@@PEB_U1AEAPEB_UPEAD3AEAPEAD@Z", codecvt_utf_do_out),
+    CU("?do_unshift@" CVS "MEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", "?do_unshift@" CVU "MEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", codecvt_utf_do_unshift),
+    CU("?do_length@" CVS "MEBAHAEAU_Mbstatet@@PEBD1_K@Z", "?do_length@" CVU "MEBAHAEAU_Mbstatet@@PEBD1_K@Z", codecvt_utf_do_length),
+    CU("?in@" CVS "QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_S3AEAPEA_S@Z", "?in@" CVU "QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_U3AEAPEA_U@Z", codecvt_utf_in),
+    CU("?out@" CVS "QEBAHAEAU_Mbstatet@@PEB_S1AEAPEB_SPEAD3AEAPEAD@Z", "?out@" CVU "QEBAHAEAU_Mbstatet@@PEB_U1AEAPEB_UPEAD3AEAPEAD@Z", codecvt_utf_out),
+    CU("?unshift@" CVS "QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", "?unshift@" CVU "QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", codecvt_utf_unshift),
+    CU("?length@" CVS "QEBAHAEAU_Mbstatet@@PEBD1_K@Z", "?length@" CVU "QEBAHAEAU_Mbstatet@@PEBD1_K@Z", codecvt_utf_length))
+
 /* ------------------------------------------------------------------ numpunct (the headers' facet; Titania's copy for its own use) */
 namespace {
 template <class C> struct numpunct_obj : facet { const char *grouping; C dp, sep; const C *falsename, *truename; };
@@ -860,6 +1013,12 @@ TT_EXPORTS("msvcp140", msvcp_locale,
     { "?_C_str@?$_Yarn@_W@std@@QEBAPEB_WXZ", (void *)yarn_c_str<char16_t> }, { "?c_str@?$_Yarn@_W@std@@QEBAPEB_WXZ", (void *)yarn_c_str<char16_t> },
     { "?_Empty@?$_Yarn@_W@std@@QEBA_NXZ", (void *)yarn_empty<char16_t> }, { "?empty@?$_Yarn@_W@std@@QEBA_NXZ", (void *)yarn_empty<char16_t> },
     { "?_Tidy@?$_Yarn@_W@std@@AEAAXXZ", (void *)yarn_tidy<char16_t> },
+    { "??0?$_Yarn@G@std@@QEAA@XZ", (void *)yarn_ctor<uint16_t> }, { "??0?$_Yarn@G@std@@QEAA@PEBG@Z", (void *)yarn_ctor_str<uint16_t> },
+    { "??0?$_Yarn@G@std@@QEAA@AEBV01@@Z", (void *)yarn_copy<uint16_t> }, { "??1?$_Yarn@G@std@@QEAA@XZ", (void *)yarn_dtor<uint16_t> },
+    { "??4?$_Yarn@G@std@@QEAAAEAV01@AEBV01@@Z", (void *)yarn_assign<uint16_t> }, { "??4?$_Yarn@G@std@@QEAAAEAV01@PEBG@Z", (void *)yarn_assign_str<uint16_t> },
+    { "?_C_str@?$_Yarn@G@std@@QEBAPEBGXZ", (void *)yarn_c_str<uint16_t> }, { "?c_str@?$_Yarn@G@std@@QEBAPEBGXZ", (void *)yarn_c_str<uint16_t> },
+    { "?_Empty@?$_Yarn@G@std@@QEBA_NXZ", (void *)yarn_empty<uint16_t> }, { "?empty@?$_Yarn@G@std@@QEBA_NXZ", (void *)yarn_empty<uint16_t> },
+    { "?_Tidy@?$_Yarn@G@std@@AEAAXXZ", (void *)yarn_tidy<uint16_t> },
     /* C helpers */
     { "_Getctype", (void *)tt_Getctype }, { "_Getcvt", (void *)tt_Getcvt }, { "_Getcoll", (void *)tt_Getcoll }, { "_Getdateorder", (void *)tt_Getdateorder },
     { "_Getwctype", (void *)tt_Getwctype }, { "_Getwctypes", (void *)tt_Getwctypes }, { "_Mbrtowc", (void *)tt_Mbrtowc }, { "_Wcrtomb", (void *)tt_Wcrtomb },
