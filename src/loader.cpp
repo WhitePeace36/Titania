@@ -1568,17 +1568,83 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
 static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out) { return module_handle_ex(flags, name, true, out); }
 static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out) { return module_handle_ex(flags, name, false, out); }
 
-static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
+/* GetProcAddress on a builtin module: per-module export arrays, filled on first use. Ordinals are
+ * an array index, names one probe of a small open-addressing table; the answers are the ones the
+ * full lookup gives (group fallbacks, the ordinal-name table, kernelbase-only names, relay
+ * trampolines), never recomputed. Builtin modules are never unloaded, so a thread may keep the
+ * last one it looked at. The hot path makes no SysV call (no xmm6-15 spills: ARCHITECTURE.md §2). */
+#define GPA_NOTFOUND ((void *)(uintptr_t)1)
+enum { GPA_ORDS = 4096, GPA_NAMES = 2048 };
+struct gpa_name { uint32_t h; void *fn; char name[1]; };
+struct builtin_exports { void *ords[GPA_ORDS]; gpa_name *names[GPA_NAMES]; int nnames; };
+static __thread tt_module *gpa_last;
+static pthread_mutex_t gpa_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline uint32_t gpa_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; s++) { h ^= (unsigned char)*s; h *= 16777619u; }
+    return h;
+}
+static inline bool gpa_streq(const char *a, const char *b)   /* inline: strcmp would be a SysV call */
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
 {
     tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    void *p = ((uintptr_t)name >> 16) ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
+    bool by_name = (uintptr_t)name >> 16;
+    void *p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
+    if (m->builtin && (HMODULE)m->base == h) {
+        gpa_last = m;
+        pthread_mutex_lock(&gpa_lock);
+        builtin_exports *x = (builtin_exports *)m->exports;
+        if (!x) { x = (builtin_exports *)calloc(1, sizeof *x); __atomic_store_n(&m->exports, (void *)x, __ATOMIC_RELEASE); }
+        if (!by_name) { if ((uintptr_t)name < GPA_ORDS) __atomic_store_n(&x->ords[(uintptr_t)name], p ? p : GPA_NOTFOUND, __ATOMIC_RELEASE); }
+        else if (x->nnames < GPA_NAMES * 3 / 4) {
+            uint32_t hh = gpa_hash(name);
+            unsigned i = hh;
+            while (x->names[i & (GPA_NAMES - 1)]) { if (x->names[i & (GPA_NAMES - 1)]->h == hh && !strcmp(x->names[i & (GPA_NAMES - 1)]->name, name)) break; i++; }
+            if (!x->names[i & (GPA_NAMES - 1)]) {
+                size_t l = strlen(name);
+                gpa_name *e = (gpa_name *)malloc(sizeof *e + l);
+                e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, name, l + 1);
+                __atomic_store_n(&x->names[i & (GPA_NAMES - 1)], e, __ATOMIC_RELEASE);
+                x->nnames++;
+            }
+        }
+        pthread_mutex_unlock(&gpa_lock);
+    }
     if (!p) {
-        if ((uintptr_t)name >> 16) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", m->name, name);
+        if (by_name) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", m->name, name);
         else TT_TRACE("GetProcAddress(%s, #%u) -> NULL\n", m->name, (unsigned)(uintptr_t)name);
         tt_set_last_error(ERROR_PROC_NOT_FOUND);
     }
     return p;
+}
+static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
+{
+    tt_module *m = gpa_last;
+    if (m && (HMODULE)m->base == h) {
+        builtin_exports *x = (builtin_exports *)__atomic_load_n(&m->exports, __ATOMIC_ACQUIRE);
+        if (x) {
+            uintptr_t v = (uintptr_t)name;
+            void *p = NULL;
+            if (!(v >> 16)) { if (v < GPA_ORDS) p = __atomic_load_n(&x->ords[v], __ATOMIC_ACQUIRE); }
+            else {
+                uint32_t hh = gpa_hash(name);
+                for (unsigned i = hh;; i++) {
+                    gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
+                    if (!e) break;
+                    if (e->h == hh && gpa_streq(e->name, name)) { p = e->fn; break; }
+                }
+            }
+            if (p == GPA_NOTFOUND) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return NULL; }
+            if (p) return (FARPROC)p;
+        }
+    }
+    return gpa_slow(h, name);
 }
 
 /* delay-load helpers (kernel32/kernelbase): what the linker's __delayLoadHelper2 does, for DLLs built

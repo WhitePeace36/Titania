@@ -104,6 +104,26 @@ int main(void)
         }
         SetLastError(0xdeadbeef);
         CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);   /* oleaut32 has no #1 */
+        /* the per-module export arrays give the same answers the second time, misses included */
+        for (int rep = 0; rep < 3; rep++) {
+            for (size_t i = 0; i < sizeof ords / sizeof ords[0]; i++)
+                CHECK(GetProcAddress(oa, (LPCSTR)(ULONG_PTR)ords[i].ord) == GetProcAddress(oa, ords[i].name));
+            SetLastError(0xdeadbeef);
+            CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);
+            SetLastError(0xdeadbeef);
+            CHECK(!GetProcAddress(oa, "NoSuchFunctionAnywhere") && GetLastError() == ERROR_PROC_NOT_FOUND);
+            SetLastError(0xdeadbeef);
+            CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)60000) && GetLastError() == ERROR_PROC_NOT_FOUND);   /* beyond the array */
+        }
+        /* kernel32 keeps refusing kernelbase-only names, also from the cache */
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        for (int rep = 0; rep < 2; rep++) {
+            SetLastError(0xdeadbeef);
+            CHECK(!GetProcAddress(k32, "WaitOnAddress") && GetLastError() == ERROR_PROC_NOT_FOUND);
+            CHECK(GetProcAddress(k32, "Sleep") != NULL);
+        }
+        /* switching between modules (the cached module is per thread) */
+        CHECK(GetProcAddress(k32, "Sleep") != GetProcAddress(oa, "SysAllocString") && GetProcAddress(oa, "SysAllocString") == GetProcAddress(oa, (LPCSTR)2));
     }
     /* BSTR: length prefix, embedded NULs, byte strings */
     BSTR b = SysAllocString(L"hello");

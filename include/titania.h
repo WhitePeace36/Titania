@@ -397,6 +397,7 @@ typedef struct tt_module {
     uint8_t *base;
     size_t size;
     bool builtin;
+    void *exports;            /* builtins: GetProcAddress's per-module answer cache (loader.cpp) */
     const char *builtin_group;
     void *entry;
     RUNTIME_FUNCTION *pdata;
