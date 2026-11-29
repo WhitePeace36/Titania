@@ -676,7 +676,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     update_client(w, true);
     if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) { w->destroyed = true; return NULL; }
     w->in_create = false;
-    if (!(style & WS_CHILD) && w->owner && !wcscmp_ci(cls->name, (const WCHAR *)u"#32768")) {   /* a menu: drawn into its owner's surface when that is shown */
+    if (!(style & WS_CHILD) && w->owner && (!wcscmp_ci(cls->name, (const WCHAR *)u"#32768") || !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32"))) {
+        /* a menu or a tooltip: drawn into its owner's surface when that is shown */
         tt_window *o = tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */));
         w->overlay = o && o->visible;
     }
@@ -699,10 +700,37 @@ static void mark_needs_paint(tt_window *w)
     w->needs_paint = true;
     if (w->thread) __atomic_store_n(&queue_of(w->thread)->paint_hint, 1, __ATOMIC_RELEASE);
 }
+/* An overlay (a menu or tooltip drawn into its owner's surface) that hides, moves or goes away
+ * leaves its pixels behind: the owner's toplevel, its children and the other overlays on it paint
+ * again. */
+static void overlay_uncover(tt_window *ov)
+{
+    if (!ov || !ov->overlay || !ov->visible) return;
+    tt_window *o = tt_window_get(ov->owner);
+    while (o && (o->style & WS_CHILD) && o->parent) o = tt_window_get(o->parent);
+    if (!o) return;
+    std::vector<HWND> todo;
+    pthread_mutex_lock(&win_lock);
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        tt_window *c = windows[i];
+        if (!c || c->destroyed || c == ov || !c->visible) continue;
+        tt_window *r = c;   /* the toplevel whose surface c draws into */
+        for (int d = 0; r && d < 64; d++) {
+            if (r == o) break;
+            if (r->overlay && !(r->style & WS_CHILD)) r = tt_window_get(r->owner);
+            else if ((r->style & WS_CHILD) && r->parent) r = tt_window_get(r->parent);
+            else { r = NULL; break; }
+        }
+        if (r == o) todo.push_back(c->hwnd);
+    }
+    pthread_mutex_unlock(&win_lock);
+    for (HWND h : todo) tt_window_redraw_frame(h);
+}
 static WINAPI BOOL tt_DestroyWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    overlay_uncover(w);
     /* children first */
     for (int i = 0; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && (windows[i]->parent == h || windows[i]->owner == h)) tt_DestroyWindow(windows[i]->hwnd);
     if (call_hooks(5 /* WH_CBT */, 4 /* HCBT_DESTROYWND */, (WPARAM)h, 0)) return FALSE;
@@ -732,6 +760,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
     bool was = w->visible;
     bool show = cmd != SW_HIDE;
     if (show != was) call_wndproc(w, WM_SHOWWINDOW, show, 0);
+    if (!show && was) overlay_uncover(w);
     w->visible = show;
     if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
     if (cmd == SW_SHOWMAXIMIZED || cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED) {
@@ -1065,6 +1094,10 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
     call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
     x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
     if (!(flags & SWP_NOZORDER)) set_zorder(w, wp.hwndInsertAfter);
+    if (w->overlay && w->visible && (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))
+        && ((!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top))
+            || (!(flags & SWP_NOSIZE) && (cx != w->rect.right - w->rect.left || cy != w->rect.bottom - w->rect.top))))
+        overlay_uncover(w);   /* the old place shows the owner again */
     if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
     RECT old_client = w->client;

@@ -1,0 +1,413 @@
+/*
+ * comctl32: the status bar (msctls_statusbar32), classic look, and CreateStatusWindow /
+ * DrawStatusText.
+ *
+ *  - Parts (SB_SETPARTS / SB_GETPARTS: right edges, -1 to the end), per-part text in both
+ *    character sets with the SBT_* drawing types (SB_SETTEXT / SB_GETTEXT / SB_GETTEXTLENGTH return
+ *    MAKELONG(length, type); SBT_OWNERDRAW parts keep the caller's value and get WM_DRAWITEM), tabs
+ *    centre or right-align the text, icons, simple mode (SB_SIMPLE with SBN_SIMPLEMODECHANGE, part
+ *    SB_SIMPLEID), SB_GETRECT, borders, minimum height, background colour.
+ *  - The bar keeps itself at the bottom of its parent across the parent's width when it gets WM_SIZE
+ *    (unless CCS_NORESIZE), with its height from the font, and offers a size grip (SBARS_SIZEGRIP:
+ *    WM_NCHITTEST gives HTBOTTOMRIGHT there).
+ *  - Mouse: NM_CLICK / NM_DBLCLK / NM_RCLICK / NM_RDBLCLK with NMMOUSE (the part under the pointer).
+ *  - WM_SETTEXT / WM_GETTEXT work on part 0.
+ *  - SBT_TOOLTIPS creates a tooltip window (NM_TOOLTIPSCREATED) and keeps one tool per part.
+ */
+#include "ui.h"
+#include <vector>
+
+using namespace tt_ui;
+
+namespace {
+
+enum { SBT_NOBORDERS = 0x100, SBT_POPOUT = 0x200, SBT_RTLREADING = 0x400, SBT_NOTABPARSING = 0x800, SBT_OWNERDRAW = 0x1000 };
+enum { SBARS_SIZEGRIP = 0x100, SBT_TOOLTIPS = 0x800, CCS_TOP = 1, CCS_NOMOVEY = 2, CCS_BOTTOM = 3, CCS_NORESIZE = 4, CCS_NOPARENTALIGN = 8 };
+constexpr int SB_SIMPLEID = 0xFF;
+enum { NM_CLICK = -2, NM_DBLCLK = -3, NM_RCLICK = -5, NM_RDBLCLK = -6, NM_TOOLTIPSCREATED = -19, SBN_SIMPLEMODECHANGE = -880 };
+
+struct part {
+    int x = -1;
+    RECT bound = {};
+    std::u16string text;
+    LPARAM owner_data = 0;   /* SBT_OWNERDRAW: the caller's value */
+    WORD type = 0;
+    HANDLE icon = nullptr;
+};
+struct statusbar {
+    HWND hwnd = nullptr, notify = nullptr, tips = nullptr;
+    std::vector<part> parts;
+    part simple_part;
+    bool simple = false, unicode = true;
+    int hborder = 0, vborder = 2, gap = 2, min_height = 0, height = 0;
+    HANDLE font = nullptr;
+    COLORREF bk = CLR_DEFAULT_;
+};
+struct NMMOUSE_ { NMHDR_ hdr; DWORD_PTR dwItemSpec, dwItemData; POINT pt; LPARAM dwHitInfo; };
+struct NMTOOLTIPSCREATED_ { NMHDR_ hdr; HWND hwndToolTips; };
+struct DRAWITEMSTRUCT_ { UINT CtlType, CtlID, itemID, itemAction, itemState; HWND hwndItem; HDC hDC; RECT rcItem; ULONG_PTR itemData; };
+struct TTTOOLINFOW_ { UINT cbSize, uFlags; HWND hwnd; UINT_PTR uId; RECT rect; HINSTANCE hinst; void *lpszText; LPARAM lParam; void *lpReserved; };
+
+int compute_height(statusbar *s)
+{
+    UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *));
+    window_dc d(s->hwnd, false);
+    TEXTMETRICW_ tm = {};
+    if (d.dc) { gdi g(d.dc); HANDLE o = g.select(s->font ? s->font : default_font()); GetTextMetricsW_(d.dc, &tm); g.select(o); }
+    if (tm.tmHeight <= 0) tm.tmHeight = 16;
+    int margin = tm.tmInternalLeading ? tm.tmInternalLeading : 2;
+    int h = tm.tmHeight + margin + 2 * metric(6 /* SM_CYBORDER */);
+    return (h > s->min_height ? h : s->min_height) + s->vborder;
+}
+
+void tip_rect(statusbar *s, int i)
+{
+    if (!s->tips) return;
+    TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = s->hwnd; ti.uId = (UINT_PTR)i; ti.rect = s->parts[(size_t)i].bound;
+    send(s->tips, 0x0400 + 52 /* TTM_NEWTOOLRECTW */, 0, (LPARAM)&ti);
+}
+
+void layout(statusbar *s)
+{
+    RECT r; client_rect(s->hwnd, &r);
+    r.left += s->hborder; r.top += s->vborder;
+    s->simple_part.bound = r;
+    for (size_t i = 0; i < s->parts.size(); i++) {
+        RECT &b = s->parts[i].bound;
+        b.top = r.top; b.bottom = r.bottom;
+        b.left = i == 0 ? 0 : s->parts[i - 1].bound.right + s->gap;
+        b.right = s->parts[i].x == -1 ? r.right : s->parts[i].x;
+        tip_rect(s, (int)i);
+    }
+}
+
+void draw_part(statusbar *s, HDC dc, part &p, int index)
+{
+    gdi g(dc);
+    RECT r = p.bound;
+    if (!(p.type & SBT_NOBORDERS)) g.edge(r, (p.type & SBT_POPOUT) ? 4 /* BDR_RAISEDINNER */ : 2 /* BDR_SUNKENOUTER */, 0xF /* BF_RECT */);
+    if (p.type & SBT_OWNERDRAW) {
+        DRAWITEMSTRUCT_ di = {};
+        di.CtlID = id_of(s->hwnd); di.itemID = (UINT)index; di.hwndItem = s->hwnd; di.hDC = dc; di.rcItem = r; di.itemData = (ULONG_PTR)p.owner_data;
+        send(s->notify, 0x002B /* WM_DRAWITEM */, di.CtlID, (LPARAM)&di);
+        return;
+    }
+    r.left += 2; r.right -= 2; r.top += 1; r.bottom -= 1;
+    if (p.icon) {
+        int cy = r.bottom - r.top, sz = cy < 16 ? cy : 16;
+        UI("user32", DrawIconEx, BOOL (WINAPI *)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT));
+        DrawIconEx_(dc, r.left, r.top + (cy - sz) / 2, p.icon, sz, sz, 0, nullptr, 3);
+        r.left += sz + 2;
+    }
+    if (p.text.empty()) return;
+    g.mode(1 /* TRANSPARENT */);
+    g.fg(syscolor(COLOR_BTNTEXT));
+    /* tabs split the text into left, centred and right-aligned pieces */
+    std::u16string piece[3]; int k = 0;
+    if (p.type & SBT_NOTABPARSING) piece[0] = p.text;
+    else for (char16_t c : p.text) { if (c == u'\t' && k < 2) k++; else piece[k] += c; }
+    UINT base = 0x20 | 0x4 | 0x800 | 0x8000;   /* DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS */
+    if (!piece[0].empty()) g.text(piece[0], r, base);
+    if (!piece[1].empty()) g.text(piece[1], r, base | 1 /* DT_CENTER */);
+    if (!piece[2].empty()) g.text(piece[2], r, base | 2 /* DT_RIGHT */);
+}
+
+void paint(statusbar *s, HDC dc)
+{
+    gdi g(dc);
+    RECT c; client_rect(s->hwnd, &c);
+    if (s->bk == CLR_DEFAULT_) g.fill(c, sysbrush(COLOR_BTNFACE)); else g.fill_color(c, s->bk);
+    HANDLE of = g.select(s->font ? s->font : default_font());
+    if (s->simple) draw_part(s, dc, s->simple_part, SB_SIMPLEID);
+    else for (size_t i = 0; i < s->parts.size(); i++) draw_part(s, dc, s->parts[i], (int)i);
+    if (style_of(s->hwnd) & SBARS_SIZEGRIP) {
+        RECT gr = c; gr.left = gr.right - metric(2 /* SM_CXVSCROLL */); gr.top = gr.bottom - metric(3 /* SM_CYHSCROLL */);
+        if (gr.top < c.top) gr.top = c.top;
+        g.fctl(gr, 3 /* DFC_SCROLL */, 8 /* DFCS_SCROLLSIZEGRIP */);
+    }
+    g.select(of);
+}
+
+part *part_at(statusbar *s, int i, bool allow_simple)
+{
+    if (allow_simple && i == SB_SIMPLEID) return &s->simple_part;
+    if (i < 0 || i >= (int)s->parts.size()) return nullptr;
+    return s->simple ? &s->simple_part : &s->parts[(size_t)i];
+}
+
+BOOL set_text(statusbar *s, int i, WORD type, const void *text, bool ansi)
+{
+    part *p = i == SB_SIMPLEID ? &s->simple_part : (i >= 0 && i < (int)s->parts.size() ? &s->parts[(size_t)i] : nullptr);
+    if (!p) return FALSE;
+    p->type = type;
+    if (type & SBT_OWNERDRAW) { p->owner_data = (LPARAM)text; p->text.clear(); }
+    else {
+        p->text = text_in(text, ansi);
+        for (char16_t &c : p->text) if (c < u' ' && c != u'\t') c = u' ';   /* control characters show as spaces */
+    }
+    invalidate_rect(s->hwnd, p->bound, false);
+    update_window(s->hwnd);
+    return TRUE;
+}
+
+LRESULT get_text(statusbar *s, int i, void *buf, bool ansi)
+{
+    part *p = part_at(s, i, false);
+    if (!p) return 0;
+    if (p->type & SBT_OWNERDRAW) return p->owner_data;
+    int len = (int)p->text.size();
+    if (ansi) { tt::U8 u((const WCHAR *)p->text.c_str()); len = (int)strlen(u.c_str()); if (buf) memcpy(buf, u.c_str(), (size_t)len + 1); }
+    else if (buf) memcpy(buf, p->text.c_str(), (p->text.size() + 1) * 2);
+    return (LRESULT)(DWORD)UI_MAKELONG(len, p->type);
+}
+
+int hit_part(statusbar *s, POINT pt)
+{
+    if (s->simple) return SB_SIMPLEID;
+    for (size_t i = 0; i < s->parts.size(); i++) if (pt_in(s->parts[i].bound, pt)) return (int)i;
+    return -1;
+}
+
+LRESULT mouse_notify(statusbar *s, int code, UINT m, WPARAM wp, LPARAM lp)
+{
+    NMMOUSE_ nm = {};
+    nm.pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
+    nm.dwItemSpec = (DWORD_PTR)(LONG_PTR)hit_part(s, nm.pt);
+    nm.dwHitInfo = 0x30000;
+    nm.hdr.hwndFrom = s->hwnd; nm.hdr.idFrom = id_of(s->hwnd); nm.hdr.code = (UINT)code;
+    if (!send(s->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm)) return defproc(s->hwnd, m, wp, lp);
+    return 0;
+}
+
+void relay_to_tip(statusbar *s, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (!s->tips) return;
+    MSG msg = {}; msg.hwnd = s->hwnd; msg.message = m; msg.wParam = wp; msg.lParam = lp;
+    send(s->tips, 0x0400 + 7 /* TTM_RELAYEVENT */, 0, (LPARAM)&msg);
+}
+
+void sync_tools(statusbar *s, size_t old)
+{
+    if (!s->tips) return;
+    TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = s->hwnd; ti.lpszText = (void *)u"";
+    for (size_t i = old; i < s->parts.size(); i++) { ti.uId = i; send(s->tips, 0x0400 + 50 /* TTM_ADDTOOLW */, 0, (LPARAM)&ti); }
+    for (size_t i = old; i-- > s->parts.size();) { ti.uId = i; send(s->tips, 0x0400 + 51 /* TTM_DELTOOLW */, 0, (LPARAM)&ti); }
+}
+
+bool parent_size(statusbar *s, WPARAM how)
+{
+    if (how != 0 /* SIZE_RESTORED */ && how != 2 /* SIZE_MAXIMIZED */) return false;
+    if (style_of(s->hwnd) & CCS_NORESIZE) return false;
+    RECT pr; if (!s->notify) return false;
+    client_rect(s->notify, &pr);
+    set_window_pos(s->hwnd, nullptr, pr.left, pr.bottom - s->height, pr.right - pr.left, s->height, 0x0014 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+    layout(s);
+    invalidate(s->hwnd);
+    return true;
+}
+
+LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    statusbar *s = ctl_get<statusbar>(h);
+    if (!s && m != 0x0081) return defproc(h, m, wp, lp);
+    int idx = (int)(wp & 0xFF);
+    switch (m) {
+    case 0x0081: {   /* WM_NCCREATE */
+        s = ctl_attach<statusbar>(h);
+        if (!s) return FALSE;
+        const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
+        s->hwnd = h; s->notify = cs->parent;
+        s->parts.resize(1);
+        s->min_height = metric(31 /* SM_CYSIZE */) & ~1;
+        set_long(h, -16, (LONG)(style_of(h) & ~0x00800000u /* WS_BORDER */));
+        return defproc(h, m, wp, lp);
+    }
+    case 0x0001: {   /* WM_CREATE */
+        const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
+        s->unicode = parent_unicode(h);
+        tt_window *w = tt_window_get(h);
+        if (cs->name && w && w->title) s->parts[0].text = (const char16_t *)w->title;
+        s->height = compute_height(s);
+        layout(s);
+        if (style_of(h) & SBT_TOOLTIPS) {
+            UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
+            s->tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000 /* WS_POPUP */ | 1 /* TTS_ALWAYSTIP */,
+                                       (int)0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000, h, nullptr, nullptr, nullptr);
+            if (s->tips) {
+                NMTOOLTIPSCREATED_ nm = {}; nm.hwndToolTips = s->tips;
+                nm.hdr.hwndFrom = h; nm.hdr.idFrom = id_of(h); nm.hdr.code = (UINT)NM_TOOLTIPSCREATED;
+                send(s->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+                sync_tools(s, 0);
+            }
+        }
+        return 0;
+    }
+    case 0x0082: {   /* WM_NCDESTROY */
+        UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+        if (s->tips) DestroyWindow_(s->tips);
+        ctl_detach<statusbar>(h);
+        return defproc(h, m, wp, lp);
+    }
+    case 0x0014: return 1;
+    case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(s, dc); }); return 0;
+    case 0x0005: if (parent_size(s, wp)) return 0; layout(s); return defproc(h, m, wp, lp);   /* WM_SIZE */
+    case 0x0030: s->font = (HANDLE)wp; s->height = compute_height(s); send(h, 0x0005, 0, 0); if (UI_LOWORD(lp)) invalidate(h); return 0;
+    case 0x0031: return (LRESULT)(s->font ? s->font : default_font());
+    case 0x000C: {   /* WM_SETTEXT: part 0 */
+        tt_window *w = tt_window_get(h);
+        defproc(h, m, wp, lp);
+        s->parts[0].text = w && w->title ? std::u16string((const char16_t *)w->title) : u"";
+        s->parts[0].type &= ~SBT_OWNERDRAW;
+        invalidate_rect(h, s->parts[0].bound, false);
+        return TRUE;
+    }
+    case 0x000D: {   /* WM_GETTEXT */
+        const std::u16string &t = s->parts[0].text;
+        if (!wp) return (LRESULT)t.size();
+        return text_out(t, (void *)lp, (int)wp, false);
+    }
+    case 0x000E: return (LRESULT)s->parts[0].text.size();
+    case 0x0084: {   /* WM_NCHITTEST: the size grip resizes the parent */
+        if ((style_of(h) & SBARS_SIZEGRIP) && !(style_of(s->notify) & 0x01000000 /* WS_MAXIMIZE */)) {
+            POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
+            screen_to_client(h, &pt);
+            RECT c; client_rect(h, &c);
+            if (pt.x >= c.right - metric(2)) return (exstyle_of(h) & 0x400000 /* WS_EX_LAYOUTRTL */) ? 16 : 17;   /* HTBOTTOMLEFT / HTBOTTOMRIGHT */
+        }
+        return defproc(h, m, wp, lp);
+    }
+    case 0x00A1: case 0x00A2: post(s->notify, m, wp, lp); return 0;   /* WM_NCLBUTTONDOWN/UP: the parent sizes itself */
+    case 0x0200: relay_to_tip(s, m, wp, lp); return 0;
+    case 0x0202: return mouse_notify(s, NM_CLICK, m, wp, lp);
+    case 0x0203: return mouse_notify(s, NM_DBLCLK, m, wp, lp);
+    case 0x0205: return mouse_notify(s, NM_RCLICK, m, wp, lp);
+    case 0x0206: return mouse_notify(s, NM_RDBLCLK, m, wp, lp);
+    case 0x0055: {   /* WM_NOTIFYFORMAT */
+        if (lp == 4 /* NF_REQUERY */) s->unicode = parent_unicode(h);
+        return s->unicode ? 2 : 1;
+    }
+    case 0x0400 + 1: return set_text(s, idx, (WORD)(wp & 0xFF00), (const void *)lp, true);    /* SB_SETTEXTA */
+    case 0x0400 + 11: return set_text(s, idx, (WORD)(wp & 0xFF00), (const void *)lp, false);  /* SB_SETTEXTW */
+    case 0x0400 + 2: return get_text(s, idx, (void *)lp, true);    /* SB_GETTEXTA */
+    case 0x0400 + 13: return get_text(s, idx, (void *)lp, false);  /* SB_GETTEXTW */
+    case 0x0400 + 3: case 0x0400 + 12: {   /* SB_GETTEXTLENGTHA/W */
+        part *p = part_at(s, idx, false);
+        if (!p) return 0;
+        int len = (p->type & SBT_OWNERDRAW) ? 0 : (int)p->text.size();
+        if (m == 0x0403 && !(p->type & SBT_OWNERDRAW)) { tt::U8 u((const WCHAR *)p->text.c_str()); len = (int)strlen(u.c_str()); }
+        return (LRESULT)(DWORD)UI_MAKELONG(len, p->type);
+    }
+    case 0x0400 + 4: {   /* SB_SETPARTS */
+        int n = (int)wp;
+        if (n <= 0 || n > 256 || !lp) return FALSE;
+        size_t old = s->parts.size();
+        s->parts.resize((size_t)n);
+        for (int i = 0; i < n; i++) s->parts[(size_t)i].x = ((const int *)lp)[i];
+        sync_tools(s, old);
+        layout(s);
+        invalidate(h);
+        return TRUE;
+    }
+    case 0x0400 + 6: {   /* SB_GETPARTS */
+        if (lp) { int n = (int)wp < (int)s->parts.size() ? (int)wp : (int)s->parts.size(); for (int i = 0; i < n; i++) ((int *)lp)[i] = s->parts[(size_t)i].x; }
+        return (LRESULT)s->parts.size();
+    }
+    case 0x0400 + 7: if (!lp) return FALSE; ((int *)lp)[0] = s->hborder; ((int *)lp)[1] = s->vborder; ((int *)lp)[2] = s->gap; return TRUE;   /* SB_GETBORDERS */
+    case 0x0400 + 5: if (!lp) return FALSE; s->hborder = ((int *)lp)[0]; s->vborder = ((int *)lp)[1]; s->gap = ((int *)lp)[2]; layout(s); invalidate(h); return TRUE;   /* SB_SETBORDERS */
+    case 0x0400 + 8: {   /* SB_SETMINHEIGHT: takes effect at the next WM_SIZE */
+        int ys = metric(31) & ~1;
+        s->min_height = (int)wp > ys ? (int)wp : ys;
+        s->height = compute_height(s);
+        return TRUE;
+    }
+    case 0x0400 + 9: {   /* SB_SIMPLE */
+        if (s->simple == (wp != 0)) return TRUE;
+        s->simple = wp != 0;
+        NMHDR_ nm = {}; nm.hwndFrom = h; nm.idFrom = id_of(h); nm.code = (UINT)SBN_SIMPLEMODECHANGE;
+        send(s->notify, 0x004E, 0, (LPARAM)&nm);
+        invalidate(h);
+        return TRUE;
+    }
+    case 0x0400 + 10: {   /* SB_GETRECT */
+        if (idx < 0 || idx >= (int)s->parts.size() || !lp) return FALSE;
+        *(RECT *)lp = s->simple ? s->simple_part.bound : s->parts[(size_t)idx].bound;
+        return TRUE;
+    }
+    case 0x0400 + 14: return s->simple;   /* SB_ISSIMPLE */
+    case 0x0400 + 15: {   /* SB_SETICON: -1 is the simple part */
+        int i = (int)wp;
+        if (i < -1 || i >= (int)s->parts.size()) return FALSE;
+        part &p = i == -1 ? s->simple_part : s->parts[(size_t)i];
+        p.icon = (HANDLE)lp;
+        invalidate_rect(h, p.bound, false);
+        return TRUE;
+    }
+    case 0x0400 + 20: { int i = (int)wp; if (i < -1 || i >= (int)s->parts.size()) return 0; return (LRESULT)(i == -1 ? s->simple_part.icon : s->parts[(size_t)i].icon); }   /* SB_GETICON */
+    case 0x0400 + 16: case 0x0400 + 17: {   /* SB_SETTIPTEXTA/W */
+        if (!s->tips) return 0;
+        TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = h; ti.uId = wp; ti.lpszText = (void *)lp;
+        send(s->tips, m == 0x0410 ? 0x0400 + 12 /* TTM_UPDATETIPTEXTA */ : 0x0400 + 57 /* TTM_UPDATETIPTEXTW */, 0, (LPARAM)&ti);
+        return 0;
+    }
+    case 0x0400 + 18: case 0x0400 + 19: {   /* SB_GETTIPTEXTA/W: LOWORD part, HIWORD buffer size */
+        if (!lp) return 0;
+        int n = UI_HIWORD(wp);
+        WCHAR buf[1024]; buf[0] = 0;
+        if (s->tips) {
+            TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = h; ti.uId = UI_LOWORD(wp); ti.lpszText = buf;
+            send(s->tips, 0x0400 + 56 /* TTM_GETTEXTW */, 1024, (LPARAM)&ti);
+        }
+        text_out(std::u16string((const char16_t *)buf), (void *)lp, n, m == 0x0412);
+        return 0;
+    }
+    case 0x2001: { COLORREF o = s->bk; s->bk = (COLORREF)lp; invalidate(h); return o; }   /* SB_SETBKCOLOR */
+    case 0x2005: { bool o = s->unicode; s->unicode = wp != 0; return o; }               /* SB_SETUNICODEFORMAT */
+    case 0x2006: return s->unicode;
+    }
+    return defproc(h, m, wp, lp);
+}
+
+}   // namespace
+
+WNDPROC tt_status_proc(void) { return (WNDPROC)status_proc; }
+
+/* CreateStatusWindow: a visible status bar child at the bottom of the parent */
+static WINAPI HWND tt_CreateStatusWindowW(LONG style, const WCHAR *text, HWND parent, UINT id)
+{
+    UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
+    return CreateWindowExW_(0, (const WCHAR *)u"msctls_statusbar32", text, (DWORD)style, (int)0x80000000, (int)0x80000000, (int)0x80000000,
+                            (int)0x80000000, parent, (HMENU)(UINT_PTR)id, nullptr, nullptr);
+}
+static WINAPI HWND tt_CreateStatusWindowA(LONG style, const char *text, HWND parent, UINT id)
+{
+    tt::U16 w(text ? text : "");
+    return tt_CreateStatusWindowW(style, text ? w.c_str() : nullptr, parent, id);
+}
+/* DrawStatusText: one part's frame and text as the status bar draws it */
+static WINAPI void tt_DrawStatusTextW(HDC dc, const RECT *rc, const WCHAR *text, UINT flags)
+{
+    if (!dc || !rc) return;
+    gdi g(dc);
+    RECT r = *rc;
+    if (!(flags & SBT_NOBORDERS)) g.edge(r, (flags & SBT_POPOUT) ? 4 : 2, 0xF | 0x800 /* BF_RECT | BF_ADJUST */);
+    if (!(flags & SBT_NOBORDERS)) { r.left++; r.top++; r.right--; r.bottom--; }
+    if (!text) return;
+    r.left += 3;
+    std::u16string piece[3]; int k = 0;
+    for (const WCHAR *p = text; *p; p++) { if (*p == '\t' && k < 2) k++; else piece[k] += (char16_t)*p; }
+    int om = g.mode(1);
+    UINT base = 0x20 | 0x4 | 0x800;
+    if (!piece[0].empty()) g.text(piece[0], r, base);
+    if (!piece[1].empty()) g.text(piece[1], r, base | 1);
+    if (!piece[2].empty()) g.text(piece[2], r, base | 2);
+    g.mode(om);
+}
+static WINAPI void tt_DrawStatusTextA(HDC dc, const RECT *rc, const char *text, UINT flags)
+{
+    tt::U16 w(text ? text : "");
+    tt_DrawStatusTextW(dc, rc, text ? w.c_str() : nullptr, flags);
+}
+
+TT_EXPORTS("comctl32", comctl32_status,
+    TT_X(CreateStatusWindowW), TT_X(CreateStatusWindowA), { "CreateStatusWindow", (void *)tt_CreateStatusWindowA },
+    TT_X(DrawStatusTextW), TT_X(DrawStatusTextA), { "DrawStatusText", (void *)tt_DrawStatusTextA }, { "#5", (void *)tt_DrawStatusTextA }, { "#6", (void *)tt_CreateStatusWindowA })

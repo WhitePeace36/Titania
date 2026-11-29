@@ -201,6 +201,24 @@ inline int string_width(HWND h, HANDLE font, const std::u16string &s)
     return w;
 }
 
+/* per-window control state behind the window's extra bytes (cbWndExtra = sizeof(void *)) */
+template <class T> inline T *ctl_get(HWND h) { tt_window *w = tt_window_get(h); return w && w->extra ? *(T **)w->extra : nullptr; }
+template <class T> inline T *ctl_attach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra) return nullptr; T *t = new T(); *(T **)w->extra = t; return t; }
+template <class T> inline void ctl_detach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra) return; delete *(T **)w->extra; *(T **)w->extra = nullptr; }
+inline UINT_PTR set_timer(HWND h, UINT_PTR id, UINT ms) { UI("user32", SetTimer, UINT_PTR (WINAPI *)(HWND, UINT_PTR, UINT, void *)); return SetTimer_(h, id, ms, nullptr); }
+inline void kill_timer(HWND h, UINT_PTR id) { UI("user32", KillTimer, BOOL (WINAPI *)(HWND, UINT_PTR)); KillTimer_(h, id); }
+inline DWORD exstyle_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->exstyle : 0; }
+inline LONG set_long(HWND h, int idx, LONG v) { UI("user32", SetWindowLongW, LONG (WINAPI *)(HWND, int, LONG)); return SetWindowLongW_(h, idx, v); }
+inline bool set_window_pos(HWND h, HWND after, int x, int y, int cx, int cy, UINT f) { UI("user32", SetWindowPos, BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT)); return SetWindowPos_(h, after, x, y, cx, cy, f); }
+inline void update_window(HWND h) { UI("user32", UpdateWindow, BOOL (WINAPI *)(HWND)); UpdateWindow_(h); }
+inline void invalidate_rect(HWND h, const RECT &r, bool erase = true) { UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); InvalidateRect_(h, &r, erase); }
+inline bool win_alive(HWND h) { tt_window *w = tt_window_get(h); return w && !w->destroyed; }
+inline bool is_visible(HWND h) { tt_window *w = tt_window_get(h); return w && w->visible; }
+/* WM_COMMAND to the parent */
+inline void command(HWND h, UINT code) { HWND p = parent_of(h); if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(h), code), (LPARAM)h); }
+/* the paint DC of WM_PAINT/WM_PRINTCLIENT: wParam's DC, or BeginPaint */
+template <class F> inline void paint_with(HWND h, WPARAM wp, F f) { if (wp) { f((HDC)wp); return; } painter p(h); if (p.dc) f(p.dc); }
+
 enum { COLOR_SCROLLBAR = 0, COLOR_ACTIVECAPTION = 2, COLOR_MENU = 4, COLOR_WINDOW = 5, COLOR_WINDOWFRAME = 6, COLOR_MENUTEXT = 7, COLOR_WINDOWTEXT = 8,
        COLOR_CAPTIONTEXT = 9, COLOR_HIGHLIGHT = 13, COLOR_HIGHLIGHTTEXT = 14, COLOR_BTNFACE = 15, COLOR_BTNSHADOW = 16, COLOR_GRAYTEXT = 17,
        COLOR_BTNTEXT = 18, COLOR_BTNHIGHLIGHT = 20, COLOR_3DDKSHADOW = 21, COLOR_MENUHILIGHT = 29, COLOR_MENUBAR = 30 };

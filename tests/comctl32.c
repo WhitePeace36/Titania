@@ -14,6 +14,7 @@ static char order[8]; static int norder;
 static LRESULT CALLBACK base_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_USER + 1) { order[norder++] = 'B'; return 100 + (LRESULT)w; }
+    if (m == WM_USER + 2) return SendMessageW(h, WM_USER + 1, 1000, 0);   /* the original proc sends itself a message */
     return DefWindowProcW(h, m, w, l);
 }
 static LRESULT CALLBACK sub1(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
@@ -652,6 +653,572 @@ static void test_treeview(void)
     DestroyWindow(tv);
 }
 
+/* ------------------------------------------------------------------ common parent for the other controls */
+
+typedef struct { UINT msg; WPARAM wp; LPARAM lp; int code; int a, b; } ccnote;
+static ccnote ccn[512]; static int nccn;
+static int deltapos_refuse, deltapos_override = -12345, cc_ansi, tip_setitem, tip_place;
+static HWND ccparent;
+static LRESULT CALLBACK ccparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_NOTIFYFORMAT && l == NF_QUERY) return cc_ansi ? NFR_ANSI : NFR_UNICODE;
+    if (m == WM_HSCROLL || m == WM_VSCROLL || m == WM_COMMAND || m == WM_DRAWITEM || m == WM_NOTIFY) {
+        if (nccn < 512) {
+            ccnote *n = &ccn[nccn++]; memset(n, 0, sizeof *n); n->msg = m; n->wp = w; n->lp = l;
+            if (m == WM_NOTIFY) {
+                NMHDR *nm = (NMHDR *)l; n->code = (int)nm->code;
+                if (n->code == UDN_DELTAPOS) { n->a = ((NMUPDOWN *)l)->iPos; n->b = ((NMUPDOWN *)l)->iDelta; }
+                else if (n->code == NM_CLICK && nm->hwndFrom && GetDlgCtrlID(nm->hwndFrom) == 40) n->a = (int)((NMMOUSE *)l)->dwItemSpec;
+                else if (n->code == NM_TOOLTIPSCREATED) n->lp = (LPARAM)((NMTOOLTIPSCREATED *)l)->hwndToolTips;
+            } else if (m == WM_DRAWITEM) { n->a = (int)((DRAWITEMSTRUCT *)l)->itemID; n->b = (int)((DRAWITEMSTRUCT *)l)->itemData; }
+        }
+        if (m == WM_NOTIFY && ((NMHDR *)l)->code == (UINT)UDN_DELTAPOS) {
+            if (deltapos_override != -12345) ((NMUPDOWN *)l)->iDelta = deltapos_override;
+            return deltapos_refuse;
+        }
+        if (m == WM_DRAWITEM) return TRUE;
+        if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_GETDISPINFOW) { NMTTDISPINFOW *di = (NMTTDISPINFOW *)l; wcscpy(di->szText, L"from callback"); di->lpszText = di->szText; if (tip_setitem) di->uFlags |= TTF_DI_SETITEM; }
+        if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_GETDISPINFOA) { NMTTDISPINFOA *di = (NMTTDISPINFOA *)l; strcpy(di->szText, "ansi callback"); di->lpszText = di->szText; }
+        if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_SHOW && tip_place) { SetWindowPos(((NMHDR *)l)->hwndFrom, NULL, 5, 6, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); return TRUE; }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static int find_cc(UINT msg, int code, int from) { for (int i = from; i < nccn; i++) if (ccn[i].msg == msg && (msg != WM_NOTIFY || ccn[i].code == code)) return i; return -1; }
+static int count_cc(UINT msg, int code) { int n = 0; for (int i = 0; i < nccn; i++) if (ccn[i].msg == msg && (msg != WM_NOTIFY || ccn[i].code == code)) n++; return n; }
+static void pump_msgs(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } }
+
+/* ------------------------------------------------------------------ progress bar */
+
+static void test_progress(void)
+{
+    HWND pb = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 200, 20, ccparent, (HMENU)30, NULL, NULL);
+    CHECK(pb != NULL);
+    CHECK(GetWindowLongW(pb, GWL_EXSTYLE) & WS_EX_STATICEDGE);   /* the unthemed control has a static edge */
+    RECT r; GetClientRect(pb, &r);
+    CHECK(r.right == 200 - 2 && r.bottom == 20 - 2);
+    /* defaults: 0..100, step 10 */
+    CHECK(SendMessageW(pb, PBM_GETRANGE, TRUE, 0) == 0 && SendMessageW(pb, PBM_GETRANGE, FALSE, 0) == 100);
+    CHECK(SendMessageW(pb, PBM_GETPOS, 0, 0) == 0 && SendMessageW(pb, PBM_GETSTEP, 0, 0) == 10);
+    /* PBM_SETRANGE returns the old range; PBM_SETRANGE32 takes 32-bit limits */
+    CHECK(SendMessageW(pb, PBM_SETRANGE, 0, MAKELPARAM(10, 60)) == MAKELONG(0, 100));
+    CHECK(SendMessageW(pb, PBM_SETRANGE32, 0, 200000) == MAKELONG(10, 60));
+    PBRANGE pr = { 0 };
+    CHECK(SendMessageW(pb, PBM_GETRANGE, FALSE, (LPARAM)&pr) == 200000 && pr.iLow == 0 && pr.iHigh == 200000);
+    SendMessageW(pb, PBM_SETRANGE32, 0, 100);
+    /* positions are clamped; each setter returns the previous position */
+    CHECK(SendMessageW(pb, PBM_SETPOS, 40, 0) == 10);   /* PBM_SETRANGE(10, 60) clamped the position to 10 */
+    CHECK(SendMessageW(pb, PBM_SETPOS, 500, 0) == 40 && SendMessageW(pb, PBM_GETPOS, 0, 0) == 100);   /* failure case: out of range */
+    CHECK(SendMessageW(pb, PBM_SETPOS, -5, 0) == 100 && SendMessageW(pb, PBM_GETPOS, 0, 0) == 0);
+    CHECK(SendMessageW(pb, PBM_DELTAPOS, 25, 0) == 0 && SendMessageW(pb, PBM_GETPOS, 0, 0) == 25);
+    CHECK(SendMessageW(pb, PBM_DELTAPOS, 0, 0) == 25);
+    /* PBM_STEPIT wraps around past the end */
+    CHECK(SendMessageW(pb, PBM_SETSTEP, 30, 0) == 10);
+    SendMessageW(pb, PBM_SETPOS, 90, 0);
+    CHECK(SendMessageW(pb, PBM_STEPIT, 0, 0) == 90 && SendMessageW(pb, PBM_GETPOS, 0, 0) == 20);
+    /* a narrowed range clamps the position */
+    SendMessageW(pb, PBM_SETPOS, 80, 0);
+    SendMessageW(pb, PBM_SETRANGE32, 0, 50);
+    CHECK(SendMessageW(pb, PBM_GETPOS, 0, 0) == 50);
+    /* colours and state */
+    CHECK(SendMessageW(pb, PBM_SETBARCOLOR, 0, RGB(0, 255, 0)) == (LRESULT)CLR_DEFAULT && SendMessageW(pb, PBM_GETBARCOLOR, 0, 0) == RGB(0, 255, 0));
+    CHECK(SendMessageW(pb, PBM_SETBKCOLOR, 0, RGB(0, 0, 255)) == (LRESULT)CLR_DEFAULT && SendMessageW(pb, PBM_GETBKCOLOR, 0, 0) == RGB(0, 0, 255));
+    CHECK(SendMessageW(pb, PBM_GETSTATE, 0, 0) == PBST_NORMAL);
+    CHECK(SendMessageW(pb, PBM_SETSTATE, PBST_PAUSED, 0) == PBST_NORMAL && SendMessageW(pb, PBM_GETSTATE, 0, 0) == PBST_PAUSED);
+    CHECK(SendMessageW(pb, PBM_SETSTATE, 7, 0) == 0 && SendMessageW(pb, PBM_GETSTATE, 0, 0) == PBST_PAUSED);   /* failure case: unknown state */
+    SendMessageW(pb, PBM_SETSTATE, PBST_NORMAL, 0);
+    /* painting: half full (smooth); the bar colour on the left, the background on the right */
+    SetWindowLongW(pb, GWL_STYLE, GetWindowLongW(pb, GWL_STYLE) | PBS_SMOOTH);
+    SendMessageW(pb, PBM_SETRANGE32, 0, 100);
+    SendMessageW(pb, PBM_SETPOS, 50, 0);
+    UpdateWindow(pb);
+    CHECK(pixel_of(pb, 20, 9) == RGB(0, 255, 0));
+    CHECK(pixel_of(pb, 180, 9) == RGB(0, 0, 255));
+    /* marquee: PBM_SETPOS moves the marquee and returns 1; PBM_SETMARQUEE returns the new state */
+    HWND mq = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE | PBS_MARQUEE, 10, 40, 200, 20, ccparent, NULL, NULL, NULL);
+    CHECK(SendMessageW(mq, PBM_SETMARQUEE, TRUE, 10) == TRUE);
+    CHECK(SendMessageW(mq, PBM_SETPOS, 30, 0) == 1 && SendMessageW(mq, PBM_GETPOS, 0, 0) == 0);
+    CHECK(SendMessageW(mq, PBM_SETMARQUEE, FALSE, 0) == FALSE);
+    /* WM_SETFONT returns the previous font */
+    HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    CHECK(SendMessageW(pb, WM_SETFONT, (WPARAM)f, 0) == 0 && SendMessageW(pb, WM_GETFONT, 0, 0) == (LRESULT)f);
+    DestroyWindow(mq);
+    DestroyWindow(pb);
+}
+
+/* ------------------------------------------------------------------ status bar */
+
+static void test_statusbar(void)
+{
+    nccn = 0;
+    HWND sb = CreateStatusWindowW(WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, L"Ready", ccparent, 40);
+    CHECK(sb != NULL);
+    /* it sits at the bottom of the parent, across its width */
+    RECT pr, sr; GetClientRect(ccparent, &pr); GetWindowRect(sb, &sr);
+    POINT tl = { sr.left, sr.top }; ScreenToClient(ccparent, &tl);
+    CHECK(tl.x == 0 && sr.right - sr.left == pr.right && tl.y + (sr.bottom - sr.top) == pr.bottom && sr.bottom - sr.top > 10);
+    WCHAR buf[64];
+    /* the window text is part 0 */
+    CHECK(SendMessageW(sb, SB_GETTEXTLENGTHW, 0, 0) == 5);
+    CHECK(SendMessageW(sb, SB_GETTEXTW, 0, (LPARAM)buf) == 5 && !wcscmp(buf, L"Ready"));
+    CHECK(GetWindowTextW(sb, buf, 64) == 5 && !wcscmp(buf, L"Ready"));
+    /* parts */
+    int parts[3] = { 100, 200, -1 }, got[4] = { 0 };
+    CHECK(SendMessageW(sb, SB_SETPARTS, 3, (LPARAM)parts));
+    CHECK(!SendMessageW(sb, SB_SETPARTS, 0, (LPARAM)parts));     /* failure: no parts */
+    CHECK(!SendMessageW(sb, SB_SETPARTS, 257, (LPARAM)parts));   /* failure: too many */
+    CHECK(SendMessageW(sb, SB_GETPARTS, 4, (LPARAM)got) == 3 && got[0] == 100 && got[1] == 200 && got[2] == -1);
+    CHECK(SendMessageW(sb, SB_GETPARTS, 0, 0) == 3);
+    RECT r;
+    CHECK(SendMessageW(sb, SB_GETRECT, 1, (LPARAM)&r) && r.left == 102 && r.right == 200 && r.top == 2);
+    CHECK(SendMessageW(sb, SB_GETRECT, 2, (LPARAM)&r) && r.left == 202 && r.right == pr.right);
+    CHECK(!SendMessageW(sb, SB_GETRECT, 3, (LPARAM)&r));   /* failure: no such part */
+    int borders[3];
+    CHECK(SendMessageW(sb, SB_GETBORDERS, 0, (LPARAM)borders) && borders[0] == 0 && borders[1] == 2 && borders[2] == 2);
+    /* text with drawing types; the length and type come back together */
+    CHECK(SendMessageW(sb, SB_SETTEXTW, 1 | SBT_POPOUT, (LPARAM)L"Two\tcentre"));
+    CHECK(SendMessageW(sb, SB_GETTEXTLENGTHW, 1, 0) == MAKELONG(10, SBT_POPOUT));
+    CHECK(SendMessageW(sb, SB_GETTEXTW, 1, (LPARAM)buf) == MAKELONG(10, SBT_POPOUT) && !wcscmp(buf, L"Two\tcentre"));
+    CHECK(SendMessageA(sb, SB_SETTEXTA, 2, (LPARAM)"ansi\x01"));   /* control characters become spaces */
+    char abuf[64];
+    CHECK(SendMessageA(sb, SB_GETTEXTA, 2, (LPARAM)abuf) == 5 && !strcmp(abuf, "ansi "));
+    CHECK(!SendMessageW(sb, SB_SETTEXTW, 5, (LPARAM)L"x"));   /* failure: no such part */
+    CHECK(SendMessageW(sb, SB_GETTEXTLENGTHW, 9, 0) == 0);
+    /* owner-drawn parts keep the value and get WM_DRAWITEM */
+    CHECK(SendMessageW(sb, SB_SETTEXTW, 0 | SBT_OWNERDRAW, 0x1234));
+    CHECK(SendMessageW(sb, SB_GETTEXTW, 0, (LPARAM)buf) == 0x1234);
+    nccn = 0;
+    InvalidateRect(sb, NULL, TRUE); UpdateWindow(sb);
+    int i = find_cc(WM_DRAWITEM, 0, 0);
+    CHECK(i >= 0 && ccn[i].wp == 40 && ccn[i].a == 0 && ccn[i].b == 0x1234);
+    /* icons: -1 is the simple part */
+    HICON icon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    CHECK(SendMessageW(sb, SB_SETICON, 1, (LPARAM)icon) && SendMessageW(sb, SB_GETICON, 1, 0) == (LRESULT)icon);
+    CHECK(!SendMessageW(sb, SB_SETICON, 7, (LPARAM)icon));   /* failure */
+    /* simple mode */
+    nccn = 0;
+    CHECK(!SendMessageW(sb, SB_ISSIMPLE, 0, 0));
+    SendMessageW(sb, SB_SIMPLE, TRUE, 0);
+    CHECK(SendMessageW(sb, SB_ISSIMPLE, 0, 0) && count_cc(WM_NOTIFY, SBN_SIMPLEMODECHANGE) == 1);
+    SendMessageW(sb, SB_SIMPLE, TRUE, 0);
+    CHECK(count_cc(WM_NOTIFY, SBN_SIMPLEMODECHANGE) == 1);   /* no change, no notification */
+    CHECK(SendMessageW(sb, SB_SETTEXTW, SB_SIMPLEID, (LPARAM)L"simple"));
+    CHECK(SendMessageW(sb, SB_GETTEXTW, 0, (LPARAM)buf) == 6 && !wcscmp(buf, L"simple"));
+    SendMessageW(sb, SB_SIMPLE, FALSE, 0);
+    CHECK(SendMessageW(sb, SB_GETTEXTW, 1, (LPARAM)buf) == MAKELONG(10, SBT_POPOUT));
+    /* the size grip resizes the parent */
+    GetWindowRect(sb, &sr);
+    CHECK(SendMessageW(sb, WM_NCHITTEST, 0, MAKELPARAM(sr.right - 3, sr.bottom - 3)) == HTBOTTOMRIGHT);
+    CHECK(SendMessageW(sb, WM_NCHITTEST, 0, MAKELPARAM(sr.left + 3, sr.bottom - 3)) == HTCLIENT);
+    /* a click: NM_CLICK with the part */
+    nccn = 0;
+    SendMessageW(sb, WM_LBUTTONUP, 0, MAKELPARAM(150, 5));
+    i = find_cc(WM_NOTIFY, NM_CLICK, 0);
+    CHECK(i >= 0 && ccn[i].a == 1);
+    /* the parent's WM_SIZE moves it */
+    MoveWindow(ccparent, 0, 0, 380, 260, TRUE);
+    SendMessageW(sb, WM_SIZE, 0, 0);
+    GetClientRect(ccparent, &pr); GetWindowRect(sb, &sr);
+    CHECK(sr.right - sr.left == pr.right);
+    /* SB_SETMINHEIGHT takes effect at the next WM_SIZE */
+    SendMessageW(sb, SB_SETMINHEIGHT, 60, 0);
+    SendMessageW(sb, WM_SIZE, 0, 0);
+    GetWindowRect(sb, &sr);
+    CHECK(sr.bottom - sr.top == 62);
+    /* SBT_TOOLTIPS: a tooltip window, announced with NM_TOOLTIPSCREATED */
+    nccn = 0;
+    HWND sb2 = CreateWindowExW(0, STATUSCLASSNAMEW, NULL, WS_CHILD | SBT_TOOLTIPS, 0, 0, 0, 0, ccparent, (HMENU)41, NULL, NULL);
+    i = find_cc(WM_NOTIFY, NM_TOOLTIPSCREATED, 0);
+    CHECK(i >= 0 && IsWindow((HWND)ccn[i].lp));
+    SendMessageW(sb2, SB_SETTIPTEXTW, 0, (LPARAM)L"tip zero");
+    buf[0] = 0;
+    SendMessageW(sb2, SB_GETTIPTEXTW, MAKEWPARAM(0, 64), (LPARAM)buf);
+    CHECK(!wcscmp(buf, L"tip zero"));
+    DestroyWindow(sb2);
+    CHECK(i < 0 || !IsWindow((HWND)ccn[i].lp));   /* the tooltip goes with the status bar */
+    DestroyWindow(sb);
+    /* CreateStatusWindowA */
+    HWND sa = CreateStatusWindowA(WS_CHILD, "ansi", ccparent, 42);
+    CHECK(sa != NULL && SendMessageA(sa, SB_GETTEXTA, 0, (LPARAM)abuf) == 4 && !strcmp(abuf, "ansi"));
+    DestroyWindow(sa);
+}
+
+/* ------------------------------------------------------------------ trackbar */
+
+static void test_trackbar(void)
+{
+    HWND tb = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS | TBS_ENABLESELRANGE, 10, 10, 220, 30, ccparent, (HMENU)50, NULL, NULL);
+    CHECK(tb != NULL);
+    CHECK(SendMessageW(tb, TBM_GETRANGEMIN, 0, 0) == 0 && SendMessageW(tb, TBM_GETRANGEMAX, 0, 0) == 100);
+    CHECK(SendMessageW(tb, TBM_GETPAGESIZE, 0, 0) == 20 && SendMessageW(tb, TBM_GETLINESIZE, 0, 0) == 1);
+    /* TBM_SETRANGE: signed 16-bit limits; the page follows the range */
+    SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(-10, 40));
+    CHECK(SendMessageW(tb, TBM_GETRANGEMIN, 0, 0) == -10 && SendMessageW(tb, TBM_GETRANGEMAX, 0, 0) == 40 && SendMessageW(tb, TBM_GETPAGESIZE, 0, 0) == 10);
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 0);
+    SendMessageW(tb, TBM_SETPOS, TRUE, 100);   /* failure case: clamped */
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 40);
+    SendMessageW(tb, TBM_SETPOS, TRUE, -50);
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == -10);
+    SendMessageW(tb, TBM_SETRANGEMIN, TRUE, 0);
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 0);
+    SendMessageW(tb, TBM_SETRANGEMAX, TRUE, 10);
+    /* automatic tics every TBM_SETTICFREQ; both ends count in TBM_GETNUMTICS */
+    SendMessageW(tb, TBM_SETTICFREQ, 2, 0);
+    CHECK(SendMessageW(tb, TBM_GETNUMTICS, 0, 0) == 4 + 2);
+    CHECK(SendMessageW(tb, TBM_GETTIC, 0, 0) == 2 && SendMessageW(tb, TBM_GETTIC, 3, 0) == 8);
+    CHECK(SendMessageW(tb, TBM_GETTIC, 4, 0) == -1);   /* failure: no such tic */
+    CHECK(SendMessageW(tb, TBM_SETTIC, 0, 5) && !SendMessageW(tb, TBM_SETTIC, 0, 11));   /* outside the range: refused */
+    CHECK(SendMessageW(tb, TBM_GETTIC, 2, 0) == 5);   /* sorted */
+    DWORD *tics = (DWORD *)SendMessageW(tb, TBM_GETPTICS, 0, 0);
+    CHECK(tics != NULL);
+    int p2 = (int)SendMessageW(tb, TBM_GETTICPOS, 0, 0), p8 = (int)SendMessageW(tb, TBM_GETTICPOS, 4, 0);
+    CHECK(p2 > 0 && p8 > p2 && SendMessageW(tb, TBM_GETTICPOS, 9, 0) == -1);
+    SendMessageW(tb, TBM_CLEARTICS, TRUE, 0);
+    CHECK(SendMessageW(tb, TBM_GETNUMTICS, 0, 0) == 2);
+    /* selection */
+    SendMessageW(tb, TBM_SETSEL, TRUE, MAKELPARAM(2, 50));
+    CHECK(SendMessageW(tb, TBM_GETSELSTART, 0, 0) == 2 && SendMessageW(tb, TBM_GETSELEND, 0, 0) == 10);
+    SendMessageW(tb, TBM_CLEARSEL, TRUE, 0);
+    CHECK(SendMessageW(tb, TBM_GETSELSTART, 0, 0) == 0 && SendMessageW(tb, TBM_GETSELEND, 0, 0) == 0);
+    /* page and line sizes return the previous value; -1 restores the default page */
+    CHECK(SendMessageW(tb, TBM_SETPAGESIZE, 0, 3) == 2 && SendMessageW(tb, TBM_GETPAGESIZE, 0, 0) == 3);
+    CHECK(SendMessageW(tb, TBM_SETPAGESIZE, 0, -1) == 3 && SendMessageW(tb, TBM_GETPAGESIZE, 0, 0) == 2);
+    CHECK(SendMessageW(tb, TBM_SETLINESIZE, 0, 2) == 1);
+    /* thumb and channel rectangles */
+    RECT th, ch;
+    SendMessageW(tb, TBM_GETTHUMBRECT, 0, (LPARAM)&th); SendMessageW(tb, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
+    CHECK(th.right > th.left && ch.right - ch.left > 150 && th.left >= ch.left);
+    CHECK(SendMessageW(tb, TBM_GETTHUMBLENGTH, 0, 0) == 23);
+    SendMessageW(tb, TBM_SETTHUMBLENGTH, 10, 0);   /* without TBS_FIXEDLENGTH: ignored */
+    CHECK(SendMessageW(tb, TBM_GETTHUMBLENGTH, 0, 0) == 23);
+    /* keyboard: WM_HSCROLL with the codes, TB_ENDTRACK on release; the trackbar is lParam */
+    nccn = 0;
+    SendMessageW(tb, WM_KEYDOWN, VK_RIGHT, 0);
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 2);
+    SendMessageW(tb, WM_KEYUP, VK_RIGHT, 0);
+    SendMessageW(tb, WM_KEYDOWN, VK_END, 0);
+    SendMessageW(tb, WM_KEYDOWN, VK_END, 0);   /* already at the end: nothing */
+    SendMessageW(tb, WM_KEYDOWN, VK_PRIOR, 0);
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 8);
+    CHECK(nccn == 4 && ccn[0].msg == WM_HSCROLL && ccn[0].wp == TB_LINEDOWN && ccn[0].lp == (LPARAM)tb && ccn[1].wp == TB_ENDTRACK
+          && ccn[2].wp == TB_BOTTOM && ccn[3].wp == TB_PAGEUP);
+    SendMessageW(tb, WM_KEYDOWN, VK_HOME, 0);
+    /* dragging the thumb: TB_THUMBTRACK while moving, TB_THUMBPOSITION and TB_ENDTRACK at the end */
+    SendMessageW(tb, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
+    nccn = 0;
+    int cy = (th.top + th.bottom) / 2;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(th.left + 2, cy));
+    CHECK(GetCapture() == tb);
+    SendMessageW(tb, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(ch.right - 1, cy));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(ch.right - 1, cy));
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 10 && GetCapture() == NULL);
+    CHECK(nccn >= 3 && LOWORD(ccn[0].wp) == TB_THUMBTRACK && HIWORD(ccn[0].wp) == 10);
+    int k = find_cc(WM_HSCROLL, 0, 1);
+    CHECK(k >= 0 && LOWORD(ccn[k].wp) == TB_THUMBPOSITION && HIWORD(ccn[k].wp) == 10 && LOWORD(ccn[k + 1].wp) == TB_ENDTRACK);
+    CHECK(find_cc(WM_NOTIFY, NM_RELEASEDCAPTURE, 0) >= 0);
+    /* a click beside the thumb pages towards it */
+    nccn = 0;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ch.left + 2, cy));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(ch.left + 2, cy));
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 8 && nccn >= 2 && ccn[0].wp == TB_PAGEUP && ccn[1].wp == TB_ENDTRACK);
+    /* vertical: WM_VSCROLL */
+    HWND vt = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_VERT, 240, 10, 30, 150, ccparent, NULL, NULL, NULL);
+    nccn = 0;
+    SendMessageW(vt, WM_KEYDOWN, VK_DOWN, 0);
+    CHECK(nccn == 1 && ccn[0].msg == WM_VSCROLL && ccn[0].wp == TB_LINEDOWN && SendMessageW(vt, TBM_GETPOS, 0, 0) == 1);
+    /* buddies: placed on either side */
+    HWND bud = CreateWindowExW(0, L"STATIC", L"lo", WS_CHILD | WS_VISIBLE, 0, 0, 20, 12, ccparent, NULL, NULL, NULL);
+    CHECK(SendMessageW(tb, TBM_SETBUDDY, TRUE, (LPARAM)bud) == 0 && SendMessageW(tb, TBM_GETBUDDY, TRUE, 0) == (LRESULT)bud);
+    RECT br, tr; GetWindowRect(bud, &br); GetWindowRect(tb, &tr);
+    CHECK(br.right == tr.left);
+    CHECK(SendMessageW(tb, TBM_GETBUDDY, FALSE, 0) == 0);
+    DestroyWindow(bud); DestroyWindow(vt); DestroyWindow(tb);
+}
+
+/* ------------------------------------------------------------------ up-down */
+
+static void test_updown(void)
+{
+    HWND ed = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE, 10, 10, 80, 22, ccparent, (HMENU)60, NULL, NULL);
+    HWND ud = CreateWindowExW(0, UPDOWN_CLASSW, NULL, WS_CHILD | WS_VISIBLE | UDS_ALIGNRIGHT | UDS_SETBUDDYINT | UDS_ARROWKEYS | UDS_AUTOBUDDY,
+                              0, 0, 0, 0, ccparent, (HMENU)61, NULL, NULL);
+    CHECK(ud != NULL);
+    CHECK(SendMessageW(ud, UDM_GETBUDDY, 0, 0) == (LRESULT)ed);   /* UDS_AUTOBUDDY: the previous window */
+    /* placed at the buddy's right edge; the buddy shrank */
+    RECT er, ur; GetWindowRect(ed, &er); GetWindowRect(ud, &ur);
+    CHECK(er.right - er.left == 80 - 16 && ur.left == er.right - 2 && ur.right - ur.left == 16 && ur.top == er.top && ur.bottom == er.bottom);
+    /* the default range is 100..0 */
+    CHECK(SendMessageW(ud, UDM_GETRANGE, 0, 0) == MAKELONG(0, 100));
+    int lo = 0, hi = 0;
+    SendMessageW(ud, UDM_GETRANGE32, (WPARAM)&lo, (LPARAM)&hi);
+    CHECK(lo == 100 && hi == 0);
+    SendMessageW(ud, UDM_SETRANGE, 0, MAKELPARAM(20, 0));   /* LOWORD upper, HIWORD lower */
+    CHECK(SendMessageW(ud, UDM_GETRANGE, 0, 0) == MAKELONG(20, 0));
+    /* UDM_SETPOS clamps, returns the previous position and writes the buddy */
+    CHECK(SendMessageW(ud, UDM_SETPOS, 0, MAKELPARAM(5, 0)) == 0);
+    WCHAR buf[32];
+    GetWindowTextW(ed, buf, 32);
+    CHECK(!wcscmp(buf, L"5"));
+    CHECK(SendMessageW(ud, UDM_SETPOS, 0, MAKELPARAM(50, 0)) == 5 && SendMessageW(ud, UDM_GETPOS, 0, 0) == MAKELONG(20, 0));   /* failure: clamped */
+    /* UDM_GETPOS reads the buddy; bad text reports an error in the high word */
+    SetWindowTextW(ed, L"7");
+    CHECK(SendMessageW(ud, UDM_GETPOS, 0, 0) == MAKELONG(7, 0));
+    SetWindowTextW(ed, L"abc");
+    CHECK(HIWORD(SendMessageW(ud, UDM_GETPOS, 0, 0)) != 0);
+    BOOL err = FALSE;
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, (LPARAM)&err) == 7 && err);
+    SetWindowTextW(ed, L"3");
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, (LPARAM)&err) == 3 && !err);
+    /* arrow keys in the buddy step the value: UDN_DELTAPOS, then WM_VSCROLL SB_THUMBPOSITION */
+    nccn = 0;
+    SendMessageW(ed, WM_KEYDOWN, VK_UP, 0);
+    GetWindowTextW(ed, buf, 32);
+    CHECK(!wcscmp(buf, L"4"));
+    int i = find_cc(WM_NOTIFY, UDN_DELTAPOS, 0);
+    CHECK(i >= 0 && ccn[i].a == 3 && ccn[i].b == 1 && ccn[i].wp == 61);
+    int j = find_cc(WM_VSCROLL, 0, 0);
+    CHECK(j > i && LOWORD(ccn[j].wp) == SB_THUMBPOSITION && HIWORD(ccn[j].wp) == 4 && ccn[j].lp == (LPARAM)ud);
+    /* the parent can refuse (WM_VSCROLL is still sent) or change the delta */
+    deltapos_refuse = 1; nccn = 0;
+    SendMessageW(ud, WM_KEYDOWN, VK_UP, 0);
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, 0) == 4 && count_cc(WM_VSCROLL, 0) == 1);
+    deltapos_refuse = 0; deltapos_override = 10;
+    SendMessageW(ud, WM_KEYDOWN, VK_UP, 0);
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, 0) == 14);
+    deltapos_override = -12345;
+    /* without UDS_WRAP the value stops at the ends; with it, it wraps */
+    SendMessageW(ud, UDM_SETPOS32, 0, 20);
+    SendMessageW(ud, WM_KEYDOWN, VK_UP, 0);
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, 0) == 20);
+    SetWindowLongW(ud, GWL_STYLE, GetWindowLongW(ud, GWL_STYLE) | UDS_WRAP);
+    SendMessageW(ud, WM_KEYDOWN, VK_UP, 0);
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, 0) == 0);
+    /* mouse: the upper half steps up, the release sends SB_ENDSCROLL */
+    GetClientRect(ud, &ur);
+    nccn = 0;
+    SendMessageW(ud, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 3));
+    CHECK(GetCapture() == ud && SendMessageW(ud, UDM_GETPOS32, 0, 0) == 1);
+    SendMessageW(ud, WM_LBUTTONUP, 0, MAKELPARAM(8, 3));
+    j = find_cc(WM_VSCROLL, 0, 0);
+    CHECK(GetCapture() == NULL && count_cc(WM_VSCROLL, 0) == 2 && LOWORD(ccn[nccn - 1].wp) == SB_ENDSCROLL);
+    SendMessageW(ud, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, ur.bottom - 3));
+    SendMessageW(ud, WM_LBUTTONUP, 0, MAKELPARAM(8, ur.bottom - 3));
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, 0) == 0);
+    /* base 16 */
+    CHECK(SendMessageW(ud, UDM_SETBASE, 16, 0) == 10 && SendMessageW(ud, UDM_GETBASE, 0, 0) == 16);
+    CHECK(SendMessageW(ud, UDM_SETBASE, 8, 0) == 0 && SendMessageW(ud, UDM_GETBASE, 0, 0) == 16);   /* failure: unsupported base */
+    SendMessageW(ud, UDM_SETPOS32, 0, 11);
+    GetWindowTextW(ed, buf, 32);
+    CHECK(!wcscmp(buf, L"0x000B"));
+    SendMessageW(ud, UDM_SETBASE, 10, 0);
+    /* thousands separators */
+    SendMessageW(ud, UDM_SETRANGE32, 0, 100000);
+    SendMessageW(ud, UDM_SETPOS32, 0, 12345);
+    GetWindowTextW(ed, buf, 32);
+    CHECK(wcslen(buf) == 6 && buf[2] != '3' && !wcsncmp(buf, L"12", 2) && !wcscmp(buf + 3, L"345"));
+    /* acceleration table */
+    UDACCEL acc[2] = { { 0, 2 }, { 1, 10 } }, got[4];
+    CHECK(SendMessageW(ud, UDM_GETACCEL, 4, (LPARAM)got) == 3 && got[1].nSec == 2 && got[1].nInc == 5);
+    CHECK(SendMessageW(ud, UDM_SETACCEL, 2, (LPARAM)acc) && SendMessageW(ud, UDM_GETACCEL, 4, (LPARAM)got) == 2 && got[0].nInc == 2);
+    SendMessageW(ud, UDM_SETPOS32, 0, 0);
+    SendMessageW(ed, WM_KEYDOWN, VK_UP, 0);
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, 0) == 2);
+    /* buddy change returns the old one */
+    CHECK(SendMessageW(ud, UDM_SETBUDDY, 0, 0) == (LRESULT)ed && SendMessageW(ud, UDM_GETBUDDY, 0, 0) == 0);
+    DestroyWindow(ud);
+    /* CreateUpDownControl sets buddy, range and position */
+    HWND ed2 = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE, 10, 50, 60, 20, ccparent, NULL, NULL, NULL);
+    HWND ud2 = CreateUpDownControl(WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNLEFT, 0, 0, 0, 0, ccparent, 62, NULL, ed2, 50, 10, 30);
+    CHECK(ud2 != NULL && SendMessageW(ud2, UDM_GETRANGE, 0, 0) == MAKELONG(50, 10) && SendMessageW(ud2, UDM_GETPOS, 0, 0) == MAKELONG(30, 0));
+    GetWindowTextW(ed2, buf, 32);
+    CHECK(!wcscmp(buf, L"30"));
+    DestroyWindow(ud2); DestroyWindow(ed2); DestroyWindow(ed);
+}
+
+/* ------------------------------------------------------------------ hot key */
+
+static void test_hotkey(void)
+{
+    HWND hk = CreateWindowExW(0, HOTKEY_CLASSW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 150, 22, ccparent, (HMENU)70, NULL, NULL);
+    CHECK(hk != NULL);
+    CHECK(SendMessageW(hk, HKM_GETHOTKEY, 0, 0) == 0);
+    SendMessageW(hk, HKM_SETHOTKEY, MAKEWORD('K', HOTKEYF_CONTROL | HOTKEYF_ALT), 0);
+    CHECK(SendMessageW(hk, HKM_GETHOTKEY, 0, 0) == MAKEWORD('K', HOTKEYF_CONTROL | HOTKEYF_ALT));
+    /* typing a key sets it, with EN_CHANGE to the parent */
+    nccn = 0;
+    set_key(VK_SHIFT, 1);
+    SendMessageW(hk, WM_KEYDOWN, 'Q', 0);
+    set_key(VK_SHIFT, 0);
+    CHECK(SendMessageW(hk, HKM_GETHOTKEY, 0, 0) == MAKEWORD('Q', HOTKEYF_SHIFT));
+    int i = find_cc(WM_COMMAND, 0, 0);
+    CHECK(i >= 0 && HIWORD(ccn[i].wp) == EN_CHANGE && LOWORD(ccn[i].wp) == 70 && ccn[i].lp == (LPARAM)hk);
+    /* rules: an unmodified key gets the fallback modifiers */
+    SendMessageW(hk, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL, 0));
+    SendMessageW(hk, WM_KEYDOWN, 'W', 0);
+    CHECK(SendMessageW(hk, HKM_GETHOTKEY, 0, 0) == MAKEWORD('W', HOTKEYF_CONTROL));
+    /* Backspace without modifiers clears it */
+    SendMessageW(hk, WM_KEYDOWN, VK_BACK, 0);
+    CHECK(SendMessageW(hk, HKM_GETHOTKEY, 0, 0) == 0);
+    CHECK(SendMessageW(hk, WM_GETDLGCODE, 0, 0) == (DLGC_WANTCHARS | DLGC_WANTALLKEYS));
+    DestroyWindow(hk);
+}
+
+/* ------------------------------------------------------------------ tooltips */
+
+static void wait_pump(int ms) { DWORD end = GetTickCount() + (DWORD)ms; while ((int)(end - GetTickCount()) > 0) { pump_msgs(); Sleep(5); } pump_msgs(); }
+
+static void test_tooltips(void)
+{
+    HWND tt = CreateWindowExW(0, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                              ccparent, NULL, NULL, NULL);
+    CHECK(tt != NULL);
+    /* the control makes itself a bordered popup tool window */
+    CHECK((GetWindowLongW(tt, GWL_STYLE) & (WS_POPUP | WS_BORDER)) == (WS_POPUP | WS_BORDER) && (GetWindowLongW(tt, GWL_EXSTYLE) & WS_EX_TOOLWINDOW));
+    CHECK(SendMessageW(tt, TTM_GETTOOLCOUNT, 0, 0) == 0);
+    /* TTM_ADDTOOL: a rectangle, a callback tool, an ANSI tool; a short cbSize fails */
+    TTTOOLINFOW ti = { sizeof ti };
+    ti.uFlags = 0; ti.hwnd = ccparent; ti.uId = 1; SetRect(&ti.rect, 10, 10, 60, 40); ti.lpszText = L"first tool"; ti.lParam = 77;
+    CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&ti));
+    TTTOOLINFOW bad = ti; bad.cbSize = 8;
+    CHECK(!SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&bad));   /* failure: cbSize */
+    ti.uId = 2; SetRect(&ti.rect, 100, 10, 160, 40); ti.lpszText = LPSTR_TEXTCALLBACKW;
+    CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&ti));
+    TTTOOLINFOA ta = { sizeof ta };
+    ta.hwnd = ccparent; ta.uId = 3; SetRect(&ta.rect, 200, 10, 260, 40); ta.lpszText = "ansi tool";
+    CHECK(SendMessageA(tt, TTM_ADDTOOLA, 0, (LPARAM)&ta));
+    CHECK(SendMessageW(tt, TTM_GETTOOLCOUNT, 0, 0) == 3);
+    /* TTM_GETTOOLINFO / TTM_GETTEXT in both character sets */
+    WCHAR buf[80]; char abuf[80];
+    TTTOOLINFOW q = { sizeof q }; q.hwnd = ccparent; q.uId = 1; q.lpszText = buf;
+    CHECK(SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&q) && !wcscmp(buf, L"first tool") && q.rect.right == 60 && q.lParam == 77);
+    q.uId = 9;
+    CHECK(!SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&q));   /* failure: no such tool */
+    q.uId = 3; buf[0] = 0;
+    SendMessageW(tt, TTM_GETTEXTW, 80, (LPARAM)&q);
+    CHECK(!wcscmp(buf, L"ansi tool"));
+    TTTOOLINFOA qa = { sizeof qa }; qa.hwnd = ccparent; qa.uId = 1; qa.lpszText = abuf;
+    SendMessageA(tt, TTM_GETTEXTA, 80, (LPARAM)&qa);
+    CHECK(!strcmp(abuf, "first tool"));
+    /* the callback asks the tool window (TTN_GETDISPINFOW: the parent is Unicode) */
+    nccn = 0;
+    q.uId = 2; buf[0] = 0;
+    SendMessageW(tt, TTM_GETTEXTW, 80, (LPARAM)&q);
+    CHECK(!wcscmp(buf, L"from callback") && count_cc(WM_NOTIFY, TTN_GETDISPINFOW) == 1);
+    q.lpszText = buf;
+    CHECK(SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&q) && q.lpszText == LPSTR_TEXTCALLBACKW);
+    /* TTF_DI_SETITEM keeps the answer: no more callbacks */
+    tip_setitem = 1; q.lpszText = buf;
+    SendMessageW(tt, TTM_GETTEXTW, 80, (LPARAM)&q);
+    tip_setitem = 0; nccn = 0;
+    q.lpszText = buf; buf[0] = 0;
+    SendMessageW(tt, TTM_GETTEXTW, 80, (LPARAM)&q);
+    CHECK(!wcscmp(buf, L"from callback") && count_cc(WM_NOTIFY, TTN_GETDISPINFOW) == 0);
+    /* TTM_UPDATETIPTEXT, TTM_NEWTOOLRECT, TTM_ENUMTOOLS */
+    TTTOOLINFOW u = { sizeof u }; u.hwnd = ccparent; u.uId = 1; u.lpszText = L"renamed";
+    SendMessageW(tt, TTM_UPDATETIPTEXTW, 0, (LPARAM)&u);
+    SetRect(&u.rect, 10, 10, 80, 40);
+    SendMessageW(tt, TTM_NEWTOOLRECTW, 0, (LPARAM)&u);
+    q.uId = 1; q.lpszText = buf;
+    CHECK(SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&q) && !wcscmp(buf, L"renamed") && q.rect.right == 80);
+    TTTOOLINFOW e = { sizeof e }; e.lpszText = buf;
+    CHECK(SendMessageW(tt, TTM_ENUMTOOLSW, 2, (LPARAM)&e) && e.uId == 3);
+    CHECK(!SendMessageW(tt, TTM_ENUMTOOLSW, 3, (LPARAM)&e));   /* failure: past the end */
+    /* TTM_HITTEST in client coordinates of the window */
+    TTHITTESTINFOW hi = { ccparent, { 120, 20 } }; hi.ti.cbSize = sizeof hi.ti;
+    CHECK(SendMessageW(tt, TTM_HITTESTW, 0, (LPARAM)&hi) && hi.ti.uId == 2);
+    hi.pt.x = 90;
+    CHECK(!SendMessageW(tt, TTM_HITTESTW, 0, (LPARAM)&hi));
+    /* delays: TTDT_AUTOMATIC derives the others */
+    SendMessageW(tt, TTM_SETDELAYTIME, TTDT_AUTOMATIC, 300);
+    CHECK(SendMessageW(tt, TTM_GETDELAYTIME, TTDT_INITIAL, 0) == 300 && SendMessageW(tt, TTM_GETDELAYTIME, TTDT_RESHOW, 0) == 60
+          && SendMessageW(tt, TTM_GETDELAYTIME, TTDT_AUTOPOP, 0) == 3000);
+    SendMessageW(tt, TTM_SETDELAYTIME, TTDT_INITIAL, 10);
+    CHECK(SendMessageW(tt, TTM_GETDELAYTIME, TTDT_INITIAL, 0) == 10);
+    /* colours, width, margins */
+    SendMessageW(tt, TTM_SETTIPBKCOLOR, RGB(10, 20, 30), 0);
+    CHECK(SendMessageW(tt, TTM_GETTIPBKCOLOR, 0, 0) == RGB(10, 20, 30));
+    SendMessageW(tt, TTM_SETTIPTEXTCOLOR, RGB(250, 250, 250), 0);
+    CHECK(SendMessageW(tt, TTM_GETTIPTEXTCOLOR, 0, 0) == RGB(250, 250, 250));
+    CHECK(SendMessageW(tt, TTM_GETMAXTIPWIDTH, 0, 0) == -1);
+    CHECK(SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, 300) == -1 && SendMessageW(tt, TTM_GETMAXTIPWIDTH, 0, 0) == 300);
+    RECT mg = { 1, 2, 3, 4 }, got = { 0 };
+    SendMessageW(tt, TTM_SETMARGIN, 0, (LPARAM)&mg); SendMessageW(tt, TTM_GETMARGIN, 0, (LPARAM)&got);
+    CHECK(EqualRect(&mg, &got));
+    SetRectEmpty(&mg); SendMessageW(tt, TTM_SETMARGIN, 0, (LPARAM)&mg);
+    /* TTM_ADJUSTRECT converts both ways */
+    RECT ar = { 10, 10, 50, 30 }, orig = ar;
+    CHECK(SendMessageW(tt, TTM_ADJUSTRECT, TRUE, (LPARAM)&ar) && ar.left < 10 && ar.bottom > 30);
+    SendMessageW(tt, TTM_ADJUSTRECT, FALSE, (LPARAM)&ar);
+    CHECK(EqualRect(&ar, &orig));
+    /* TTM_GETBUBBLESIZE: a wider text gives a wider bubble */
+    q.uId = 1;
+    LRESULT b1 = SendMessageW(tt, TTM_GETBUBBLESIZE, 0, (LPARAM)&q);
+    u.lpszText = L"a much, much longer tool text"; SendMessageW(tt, TTM_UPDATETIPTEXTW, 0, (LPARAM)&u);
+    LRESULT b2 = SendMessageW(tt, TTM_GETBUBBLESIZE, 0, (LPARAM)&q);
+    CHECK(LOWORD(b1) > 10 && HIWORD(b1) > 8 && LOWORD(b2) > LOWORD(b1) && HIWORD(b2) == HIWORD(b1));
+    /* relayed mouse movement shows the tip after the initial delay (TTN_SHOW), a click pops it (TTN_POP) */
+    nccn = 0;
+    MSG mm = { ccparent, WM_MOUSEMOVE, 0, MAKELPARAM(30, 20) };
+    SendMessageW(tt, TTM_RELAYEVENT, 0, (LPARAM)&mm);
+    CHECK(!IsWindowVisible(tt));
+    wait_pump(100);
+    CHECK(IsWindowVisible(tt) && count_cc(WM_NOTIFY, TTN_SHOW) == 1);
+    TTTOOLINFOW cur = { sizeof cur }; cur.lpszText = buf;
+    CHECK(SendMessageW(tt, TTM_GETCURRENTTOOLW, 0, (LPARAM)&cur) && cur.uId == 1);
+    RECT wr; GetWindowRect(tt, &wr);
+    CHECK(wr.right - wr.left == LOWORD(b2) && wr.bottom - wr.top == HIWORD(b2));
+    mm.message = WM_LBUTTONDOWN;
+    SendMessageW(tt, TTM_RELAYEVENT, 0, (LPARAM)&mm);
+    CHECK(!IsWindowVisible(tt) && count_cc(WM_NOTIFY, TTN_POP) == 1);
+    CHECK(!SendMessageW(tt, TTM_GETCURRENTTOOLW, 0, 0));   /* failure: nothing shown */
+    /* TTM_ACTIVATE(FALSE): no tips */
+    SendMessageW(tt, TTM_ACTIVATE, FALSE, 0);
+    mm.message = WM_MOUSEMOVE; mm.lParam = MAKELPARAM(120, 20);
+    SendMessageW(tt, TTM_RELAYEVENT, 0, (LPARAM)&mm);
+    wait_pump(60);
+    CHECK(!IsWindowVisible(tt));
+    SendMessageW(tt, TTM_ACTIVATE, TRUE, 0);
+    /* tracking: shown at once at the tracking position, TTN_SHOW may place it itself */
+    TTTOOLINFOW tr = { sizeof tr }; tr.uFlags = TTF_TRACK | TTF_ABSOLUTE; tr.hwnd = ccparent; tr.uId = 4; tr.lpszText = L"tracking";
+    CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&tr));
+    SendMessageW(tt, TTM_TRACKPOSITION, 0, MAKELPARAM(40, 50));
+    SendMessageW(tt, TTM_TRACKACTIVATE, TRUE, (LPARAM)&tr);
+    GetWindowRect(tt, &wr);
+    CHECK(IsWindowVisible(tt) && wr.left == 40 && wr.top == 50);
+    SendMessageW(tt, TTM_TRACKPOSITION, 0, MAKELPARAM(70, 80));
+    GetWindowRect(tt, &wr);
+    CHECK(wr.left == 70 && wr.top == 80);
+    tip_place = 1;
+    SendMessageW(tt, TTM_UPDATE, 0, 0);
+    tip_place = 0;
+    GetWindowRect(tt, &wr);
+    CHECK(wr.left == 5 && wr.top == 6);
+    SendMessageW(tt, TTM_TRACKACTIVATE, FALSE, (LPARAM)&tr);
+    CHECK(!IsWindowVisible(tt));
+    /* title */
+    CHECK(SendMessageW(tt, TTM_SETTITLEW, TTI_INFO, (LPARAM)L"Title"));
+    WCHAR tbuf[16]; TTGETTITLE gt = { sizeof gt, 0, 16, tbuf };
+    SendMessageW(tt, TTM_GETTITLE, 0, (LPARAM)&gt);
+    CHECK(gt.uTitleBitmap == TTI_INFO && !wcscmp(tbuf, L"Title"));
+    /* TTM_DELTOOL */
+    TTTOOLINFOW d = { sizeof d }; d.hwnd = ccparent; d.uId = 2;
+    SendMessageW(tt, TTM_DELTOOLW, 0, (LPARAM)&d);
+    CHECK(SendMessageW(tt, TTM_GETTOOLCOUNT, 0, 0) == 3);
+    d.uId = 2; d.lpszText = buf;
+    CHECK(!SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&d));
+    /* TTF_SUBCLASS | TTF_IDISHWND: the tooltip watches the window's own mouse messages */
+    HWND btn = CreateWindowExW(0, L"BUTTON", L"b", WS_CHILD | WS_VISIBLE, 300, 100, 50, 20, ccparent, NULL, NULL, NULL);
+    TTTOOLINFOW sw = { sizeof sw }; sw.uFlags = TTF_IDISHWND | TTF_SUBCLASS; sw.hwnd = ccparent; sw.uId = (UINT_PTR)btn; sw.lpszText = L"button tip";
+    CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&sw));
+    SendMessageW(btn, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5));
+    wait_pump(100);
+    CHECK(IsWindowVisible(tt));
+    SendMessageW(tt, TTM_POP, 0, 0);
+    CHECK(!IsWindowVisible(tt));
+    DestroyWindow(btn);
+    DestroyWindow(tt);
+}
+
 int main(void)
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
@@ -672,6 +1239,10 @@ int main(void)
     CHECK(GetWindowSubclass(w, sub2, 2, &ref) && ref == 22);
     CHECK(!GetWindowSubclass(w, sub2, 7, &ref));
     CHECK(SetWindowSubclass(w, sub1, 1, 11));   /* same proc and id: an update, not a second entry */
+    /* regression: DefSubclassProc called the original procedure with the subclass lock held, so an
+     * original procedure that sent its own window a message (a BUTTON painting itself) deadlocked */
+    norder = 0;
+    CHECK(SendMessageW(w, WM_USER + 2, 0, 0) == 1111 && norder == 3);
     CHECK(RemoveWindowSubclass(w, sub2, 2) && !RemoveWindowSubclass(w, sub2, 2));
     norder = 0;
     CHECK(SendMessageW(w, WM_USER + 1, 5, 0) == 106 && norder == 2 && order[0] == '1');
@@ -704,6 +1275,15 @@ int main(void)
     RegisterClassW(&pc);
     tvparent = CreateWindowExW(0, L"TvParent", L"tree view test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
     test_treeview();
+    pc.lpfnWndProc = ccparent_proc; pc.lpszClassName = L"CcParent";
+    RegisterClassW(&pc);
+    ccparent = CreateWindowExW(0, L"CcParent", L"controls test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
+    test_progress();
+    test_statusbar();
+    test_trackbar();
+    test_updown();
+    test_hotkey();
+    test_tooltips();
 
     /* ordinal-only imports resolve */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");
