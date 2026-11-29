@@ -2343,6 +2343,490 @@ static void test_time_put_codecvt()
     CHECK(in32(f32, &st, utf8, utf8 + 7, &m1, u32, u32 + 4, &m3) == std::codecvt_base::ok && m3 == u32 + 3 && u32[2] == 0x1F600);
 }
 
+/* ================================================================== experimental filesystem, __crt*, time_base, special math, tzdb */
+extern "C" {
+__declspec(dllimport) void *__stdcall LoadLibraryA(const char *);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
+__declspec(dllimport) unsigned long __stdcall GetTempPathW(unsigned long, wchar_t *);
+__declspec(dllimport) int __stdcall SetCurrentDirectoryW(const wchar_t *);
+__declspec(dllimport) unsigned long __stdcall GetCurrentDirectoryW(unsigned long, wchar_t *);
+__declspec(dllimport) void *__stdcall CreateFileW(const wchar_t *, unsigned long, unsigned long, void *, unsigned long, unsigned long, void *);
+__declspec(dllimport) int __stdcall WriteFile(void *, const void *, unsigned long, unsigned long *, void *);
+__declspec(dllimport) int __stdcall SetFileAttributesW(const wchar_t *, unsigned long);
+__declspec(dllimport) unsigned long __stdcall GetLastError(void);
+__declspec(dllimport) void __stdcall SetLastError(unsigned long);
+int __cdecl wcscmp(const wchar_t *, const wchar_t *);
+/* <experimental/filesystem> */
+__declspec(dllimport) int __cdecl _Stat(const wchar_t *, int *);
+__declspec(dllimport) int __cdecl _Lstat(const wchar_t *, int *);
+__declspec(dllimport) unsigned long long __cdecl _File_size(const wchar_t *);
+__declspec(dllimport) long long __cdecl _Last_write_time(const wchar_t *);
+__declspec(dllimport) int __cdecl _Set_last_write_time(const wchar_t *, long long);
+__declspec(dllimport) int __cdecl _Chmod(const wchar_t *, int);
+__declspec(dllimport) void *__cdecl _Open_dir(wchar_t *, const wchar_t *, int &, int &);
+__declspec(dllimport) wchar_t *__cdecl _Read_dir(wchar_t *, void *, int &);
+__declspec(dllimport) void __cdecl _Close_dir(void *);
+__declspec(dllimport) bool __cdecl _Current_get(wchar_t *);
+__declspec(dllimport) bool __cdecl _Current_set(const wchar_t *);
+__declspec(dllimport) wchar_t *__cdecl _Temp_get(wchar_t *);
+__declspec(dllimport) wchar_t *__cdecl _Symlink_get(wchar_t *, const wchar_t *);
+__declspec(dllimport) int __cdecl _Make_dir(const wchar_t *, const wchar_t *);
+__declspec(dllimport) bool __cdecl _Remove_dir(const wchar_t *);
+__declspec(dllimport) int __cdecl _Copy_file(const wchar_t *, const wchar_t *);
+__declspec(dllimport) int __cdecl _Rename(const wchar_t *, const wchar_t *);
+__declspec(dllimport) int __cdecl _Unlink(const wchar_t *);
+__declspec(dllimport) int __cdecl _Link(const wchar_t *, const wchar_t *);
+__declspec(dllimport) int __cdecl _Symlink(const wchar_t *, const wchar_t *);
+__declspec(dllimport) int __cdecl _Resize(const wchar_t *, unsigned long long);
+__declspec(dllimport) int __cdecl _Equivalent(const wchar_t *, const wchar_t *);
+__declspec(dllimport) unsigned long long __cdecl _Hard_links(const wchar_t *);
+struct fs_space_info { unsigned long long capacity, free, available; };
+__declspec(dllimport) fs_space_info __cdecl _Statvfs(const wchar_t *);
+/* __crt* */
+__declspec(dllimport) int __cdecl __crtCompareStringW(const wchar_t *, unsigned long, const wchar_t *, int, const wchar_t *, int);
+__declspec(dllimport) int __cdecl __crtCompareStringA(const wchar_t *, unsigned long, const char *, int, const char *, int, int);
+__declspec(dllimport) int __cdecl __crtCompareStringEx(const wchar_t *, unsigned long, const wchar_t *, int, const wchar_t *, int);
+__declspec(dllimport) int __cdecl __crtLCMapStringW(const wchar_t *, unsigned long, const wchar_t *, int, wchar_t *, int);
+__declspec(dllimport) int __cdecl __crtLCMapStringA(const wchar_t *, unsigned long, const char *, int, char *, int, int, int);
+__declspec(dllimport) int __cdecl __crtLCMapStringEx(const wchar_t *, unsigned long, const wchar_t *, int, wchar_t *, int);
+__declspec(dllimport) int __cdecl __crtGetLocaleInfoEx(const wchar_t *, unsigned long, wchar_t *, int);
+__declspec(dllimport) int __cdecl __crtIsPackagedApp(void);
+__declspec(dllimport) unsigned long long __cdecl __crtGetTickCount64(void);
+__declspec(dllimport) unsigned long __cdecl __crtGetCurrentProcessorNumber(void);
+__declspec(dllimport) void __cdecl __crtFlushProcessWriteBuffers(void);
+__declspec(dllimport) void __cdecl __crtGetSystemTimePreciseAsFileTime(unsigned long long *);
+__declspec(dllimport) void *__cdecl __crtCreateEventExW(void *, const wchar_t *, unsigned long, unsigned long);
+__declspec(dllimport) void *__cdecl __crtCreateSemaphoreExW(void *, long, long, const wchar_t *, unsigned long, unsigned long);
+__declspec(dllimport) int __cdecl __crtInitializeCriticalSectionEx(void *, unsigned long, unsigned long);
+__declspec(dllimport) int __cdecl __crtInitOnceExecuteOnce(void **, int (__stdcall *)(void **, void *, void **), void *, void **);
+__declspec(dllimport) void *__cdecl __crtCreateThreadpoolTimer(void (__stdcall *)(void *, void *, void *), void *, void *);
+__declspec(dllimport) void __cdecl __crtSetThreadpoolTimer(void *, unsigned long long *, unsigned long, unsigned long);
+__declspec(dllimport) void __cdecl __crtWaitForThreadpoolTimerCallbacks(void *, int);
+__declspec(dllimport) void __cdecl __crtCloseThreadpoolTimer(void *);
+__declspec(dllimport) void *__cdecl __crtCreateThreadpoolWait(void (__stdcall *)(void *, void *, void *, unsigned long), void *, void *);
+__declspec(dllimport) void __cdecl __crtSetThreadpoolWait(void *, void *, unsigned long long *);
+__declspec(dllimport) void __cdecl __crtCloseThreadpoolWait(void *);
+__declspec(dllimport) int __cdecl __crtGetFileInformationByHandleEx(void *, int, void *, unsigned long);
+__declspec(dllimport) int __cdecl __crtSetFileInformationByHandle(void *, int, void *, unsigned long);
+__declspec(dllimport) unsigned char __cdecl __crtCreateSymbolicLinkW(const wchar_t *, const wchar_t *, unsigned long);
+__declspec(dllimport) void __cdecl __set_stl_sync_api_mode(int);
+/* tzdb (msvcp140_atomic_wait) */
+struct tzdb_time_zones_info { int err; const char *version; size_t count; const char **names; const char **links; };
+struct tzdb_current_zone_info { int err; const char *name; };
+struct tzdb_sys_info { int err; double begin, end; int offset, save; const char *abbrev; };
+struct tzdb_leap_info { unsigned short year, month, day, hour, negative, reserved; };
+__declspec(dllimport) tzdb_time_zones_info *__stdcall __std_tzdb_get_time_zones();
+__declspec(dllimport) void __stdcall __std_tzdb_delete_time_zones(tzdb_time_zones_info *);
+__declspec(dllimport) tzdb_current_zone_info *__stdcall __std_tzdb_get_current_zone();
+__declspec(dllimport) void __stdcall __std_tzdb_delete_current_zone(tzdb_current_zone_info *);
+__declspec(dllimport) tzdb_sys_info *__stdcall __std_tzdb_get_sys_info(const char *, size_t, double);
+__declspec(dllimport) void __stdcall __std_tzdb_delete_sys_info(tzdb_sys_info *);
+__declspec(dllimport) tzdb_leap_info *__stdcall __std_tzdb_get_leap_seconds(size_t, size_t *);
+__declspec(dllimport) void __stdcall __std_tzdb_delete_leap_seconds(tzdb_leap_info *);
+}
+namespace std {
+struct time_base : locale::facet {
+    enum dateorder { no_order, dmy, mdy, ymd, ydm };
+    __declspec(dllimport) time_base(size_t = 0);
+    __declspec(dllimport) ~time_base() noexcept;
+};
+}
+namespace stdext { class exception; }
+namespace std { __declspec(dllimport) extern void (__cdecl *_Raise_handler)(const stdext::exception &); }
+namespace std { __declspec(dllimport) double __cdecl _XLgamma(double); __declspec(dllimport) float __cdecl _XLgamma(float); }
+
+static void *make_file(const wchar_t *name, unsigned long bytes)
+{
+    void *h = CreateFileW(name, 0xC0000000, 7, nullptr, 2 /* CREATE_ALWAYS */, 0, nullptr);
+    unsigned long done = 0;
+    if (h != (void *)-1 && bytes) WriteFile(h, "0123456789abcdef", bytes, &done, nullptr);
+    return h;
+}
+
+static void test_filesystem()
+{
+    wchar_t old_dir[260], tmp[260], name[260];
+    GetCurrentDirectoryW(260, old_dir);
+    GetTempPathW(260, tmp);
+    CHECK(SetCurrentDirectoryW(tmp));
+    int perms, err, type;
+
+    /* _Make_dir: 1 created, 0 existing, -1 error */
+    CHECK(_Make_dir(L"tt_fs", nullptr) == 1);
+    CHECK(_Make_dir(L"tt_fs", nullptr) == 0);
+    CHECK(_Make_dir(L"tt_fs\\no\\such", nullptr) == -1);
+    CHECK(_Make_dir(L"tt_fs\\sub", nullptr) == 1 && _Make_dir(L"tt_fs\\empty", nullptr) == 1);
+    CloseHandle(make_file(L"tt_fs\\f1", 5));
+    CloseHandle(make_file(L"tt_fs\\f2", 0));
+    SetFileAttributesW(L"tt_fs\\f2", 1 /* READONLY */);
+
+    /* _Stat/_Lstat: type and permissions */
+    perms = 0x1234;
+    CHECK(_Stat(L"tt_fs", &perms) == 2 && perms == 0777);
+    CHECK(_Stat(L"tt_fs\\f1", &perms) == 1 && perms == 0777);
+    CHECK(_Stat(L"tt_fs/f2", &perms) == 1 && perms == 0555);
+    CHECK(_Lstat(L"tt_fs\\f2", &perms) == 1 && perms == 0555 && _Lstat(L"tt_fs", nullptr) == 2);
+    perms = 0x1234;
+    CHECK(_Stat(L"tt_fs\\ne", &perms) == -1 && perms == 0x1234);
+    CHECK(_Stat(nullptr, &perms) == -1 && perms == 0x1234 && _Stat(L"tt_fs\\ne\\deeper", nullptr) == -1);
+    CHECK(_Lstat(L"tt_fs\\ne", &perms) == -1 && perms == 0x1234);
+
+    /* _File_size, _Last_write_time, _Set_last_write_time */
+    CHECK(_File_size(L"tt_fs\\f1") == 5 && _File_size(L"tt_fs\\f2") == 0);
+    CHECK(_File_size(L"tt_fs\\ne") == ~0ull);
+    unsigned long long now;
+    GetSystemTimeAsFileTime(&now);
+    long long unix_now = (long long)now - 116444736000000000LL, t = _Last_write_time(L"tt_fs\\f1");
+    CHECK(t > unix_now - 600000000LL && t <= unix_now + 600000000LL);
+    CHECK(_Last_write_time(L"tt_fs\\ne") == -1);
+    CHECK(_Set_last_write_time(L"tt_fs\\f1", 15000000000000000LL) != 0 && _Last_write_time(L"tt_fs\\f1") == 15000000000000000LL);
+    CHECK(_Set_last_write_time(L"tt_fs\\ne", 15000000000000000LL) == 0);
+
+    /* _Chmod: the write bits map onto the read-only attribute */
+    CHECK(_Chmod(L"tt_fs\\f1", 0444) == 0 && _Stat(L"tt_fs\\f1", &perms) == 1 && perms == 0555);
+    CHECK(_Chmod(L"tt_fs\\f1", 0644) == 0 && _Stat(L"tt_fs\\f1", &perms) == 1 && perms == 0777);
+    CHECK(_Chmod(L"tt_fs\\ne", 0644) == -1);
+
+    /* _Open_dir/_Read_dir/_Close_dir: every entry once, no "." or ".." */
+    wchar_t first[260], next[260] = { 'x' };
+    int n_f1 = 0, n_f2 = 0, n_sub = 0, n_empty = 0, n_other = 0;
+    err = type = 0x1234;
+    void *d = _Open_dir(first, L"tt_fs", err, type);
+    CHECK(d != nullptr && err == 0);
+    for (wchar_t *e = first; d && *e; e = _Read_dir(next, d, type)) {
+        if (!wcscmp(e, L"f1")) { n_f1++; CHECK(type == 1); }
+        else if (!wcscmp(e, L"f2")) { n_f2++; CHECK(type == 1); }
+        else if (!wcscmp(e, L"sub")) { n_sub++; CHECK(type == 2); }
+        else if (!wcscmp(e, L"empty")) { n_empty++; CHECK(type == 2); }
+        else n_other++;
+    }
+    CHECK(type == 8 && !next[0]);                         /* the end: "" and file_type::unknown */
+    CHECK(n_f1 == 1 && n_f2 == 1 && n_sub == 1 && n_empty == 1 && n_other == 0);
+    _Close_dir(d);
+    err = type = 0x1234; first[0] = 'x';
+    CHECK(_Open_dir(first, L"tt_fs\\ne", err, type) == nullptr && err == 161 /* ERROR_BAD_PATHNAME */ && type == 0x1234 && !first[0]);
+    err = type = 0x1234; first[0] = 'x';
+    CHECK(_Open_dir(first, L"tt_fs\\empty", err, type) == nullptr && err == 0 && type == 8 && !first[0]);
+    _Close_dir(nullptr);
+
+    /* _Current_get/_Current_set, _Temp_get, _Symlink_get */
+    CHECK(_Current_get(name) && GetCurrentDirectoryW(260, next) && !wcscmp(name, next));
+    CHECK(_Current_set(L"tt_fs\\sub") && GetCurrentDirectoryW(260, next) && wcscmp(name, next) && _Current_set(name));
+    CHECK(!_Current_set(L"tt_fs\\ne"));
+    CHECK(_Temp_get(name) == name && !wcscmp(name, tmp));
+    name[0] = 'x';
+    CHECK(_Symlink_get(name, L"tt_fs\\f1") == name && !name[0]);
+
+    /* _Copy_file, _Rename, _Resize: 0 or the Win32 error */
+    CHECK(_Copy_file(L"tt_fs\\f1", L"tt_fs\\f3") == 0 && _File_size(L"tt_fs\\f3") == 5);
+    CHECK(_Copy_file(L"tt_fs\\ne", L"tt_fs\\f4") == 2 && _Stat(L"tt_fs\\f4", nullptr) == -1);
+    CHECK(_Rename(L"tt_fs\\f3", L"tt_fs\\f4") == 0 && _Stat(L"tt_fs\\f3", nullptr) == -1 && _File_size(L"tt_fs\\f4") == 5);
+    CHECK(_Rename(L"tt_fs\\ne", L"tt_fs\\f5") == 2);
+    CHECK(_Resize(L"tt_fs\\f4", 100) == 0 && _File_size(L"tt_fs\\f4") == 100);
+    CHECK(_Resize(L"tt_fs\\f4", 1) == 0 && _File_size(L"tt_fs\\f4") == 1);
+    CHECK(_Resize(L"tt_fs\\ne", 1) == 2);
+
+    /* _Link, _Hard_links, _Equivalent */
+    CHECK(_Link(L"tt_fs\\f1", L"tt_fs\\f1h") == 0 && _Hard_links(L"tt_fs\\f1") == 2 && _Hard_links(L"tt_fs\\f2") == 1);
+    CHECK(_Equivalent(L"tt_fs\\f1", L"tt_fs\\f1h") == 1 && _Equivalent(L"tt_fs\\f1", L"tt_fs\\f2") == 0);
+    CHECK(_Equivalent(L"tt_fs", L"tt_fs\\sub\\..") == 1);
+    CHECK(_Equivalent(L"tt_fs\\f1", L"tt_fs\\ne") == 0 && _Equivalent(L"tt_fs\\ne", L"tt_fs\\ne2") == -1);
+    CHECK(_Link(L"tt_fs\\ne", L"tt_fs\\ne2") == 2 && _Link(nullptr, L"tt_fs\\x") == 87 && _Hard_links(L"tt_fs\\ne") == ~0ull);
+    CHECK(_Link(L"tt_fs\\f1", L"tt_fs\\f2") == 183);     /* ERROR_ALREADY_EXISTS */
+
+    /* _Symlink */
+    CHECK(_Symlink(L"f1", L"tt_fs\\f1s") == 0 && _Stat(L"tt_fs\\f1s", &perms) == 1 && _File_size(L"tt_fs\\f1s") == 5);
+    CHECK(_Symlink(nullptr, L"tt_fs\\x") == 87 && _Symlink(L"f1", L"tt_fs\\f2") == 183);
+
+    /* _Statvfs */
+    fs_space_info si = _Statvfs(L"tt_fs");
+    CHECK(si.capacity != ~0ull && si.capacity > 0 && si.available <= si.capacity && si.free <= si.capacity);
+    si = _Statvfs(L"tt_fs\\ne\\deeper");
+    CHECK(si.capacity == ~0ull && si.free == ~0ull && si.available == ~0ull);
+
+    /* _Unlink, _Remove_dir */
+    CHECK(_Unlink(L"tt_fs\\f1s") == 0 && _Unlink(L"tt_fs\\f1h") == 0 && _Unlink(L"tt_fs\\f4") == 0 && _Unlink(L"tt_fs\\f1") == 0);
+    CHECK(_Unlink(L"tt_fs\\f1") == 2);
+    CHECK(_Unlink(L"tt_fs\\f2") == 5);                    /* read-only: ERROR_ACCESS_DENIED */
+    SetFileAttributesW(L"tt_fs\\f2", 0x80);
+    CHECK(_Unlink(L"tt_fs\\f2") == 0);
+    CHECK(!_Remove_dir(L"tt_fs"));                         /* not empty */
+    CHECK(_Remove_dir(L"tt_fs\\sub") && _Remove_dir(L"tt_fs\\empty") && _Remove_dir(L"tt_fs"));
+    CHECK(!_Remove_dir(L"tt_fs"));
+    SetCurrentDirectoryW(old_dir);
+}
+
+static int __stdcall once_ok(void **, void *p, void **ctx) { ++*(int *)p; if (ctx) *ctx = (void *)0x40; return 1; }
+static int __stdcall once_fail(void **, void *p, void **) { ++*(int *)p; return 0; }
+static void __stdcall timer_cb(void *, void *ctx, void *) { SetEvent(ctx); }
+static void __stdcall wait_cb(void *, void *ctx, void *, unsigned long result) { if (result == 0) SetEvent(ctx); }
+static void test_crt_wrappers()
+{
+    /* CompareString: counts stop at a NUL, A converts in the locale's code page */
+    CHECK(__crtCompareStringW(L"en-US", 0, L"abc", 3, L"abd", 3) == 1 && __crtCompareStringW(L"en-US", 0, L"abc", -1, L"abc", -1) == 2);
+    CHECK(__crtCompareStringW(L"en-US", 0, L"ab\0x", 4, L"ab\0y", 4) == 2);
+    CHECK(__crtCompareStringW(L"en-US", 1 /* NORM_IGNORECASE */, L"ABC", -1, L"abc", -1) == 2);
+    CHECK(__crtCompareStringEx(L"en-US", 0, L"b", 1, L"a", 1) == 3 && __crtCompareStringEx(L"en-US", 0, L"ab\0x", 4, L"ab\0y", 4) == 1);
+    SetLastError(0xdeadbeef);
+    CHECK(__crtCompareStringW(L"en-US", 0, nullptr, 3, L"abc", 3) == 0 && GetLastError() == 87);
+    SetLastError(0xdeadbeef);
+    CHECK(__crtCompareStringEx(L"en-US", 0, nullptr, 3, L"abc", 3) == 0 && GetLastError() == 87);
+    CHECK(__crtCompareStringA(L"en-US", 1, "ABC", -1, "abc", -1, 0) == 2 && __crtCompareStringA(L"en-US", 0, "abc", 3, "abd", 3, 0) == 1);
+    CHECK(__crtCompareStringA(L"en-US", 1, "\xe9t\xe9", -1, "\xc9T\xc9", -1, 1252) == 2);
+    CHECK(__crtCompareStringA(L"en-US", 0, "ab\0x", 4, "ab\0y", 4, 0) == 2);
+    CHECK(__crtCompareStringA(L"en-US", 0, "", 0, "a", 1, 0) == 1 && __crtCompareStringA(L"en-US", 0, "a", 1, "", 0, 0) == 3);
+
+    /* LCMapString */
+    wchar_t w[16];
+    char a[16];
+    CHECK(__crtLCMapStringW(L"en-US", 0x200 /* LCMAP_UPPERCASE */, L"abc", -1, w, 16) == 4 && !wcscmp(w, L"ABC"));
+    CHECK(__crtLCMapStringW(L"en-US", 0x100 /* LCMAP_LOWERCASE */, L"ABc\0D", 5, w, 16) == 3 && w[0] == 'a' && w[2] == 'c');
+    CHECK(__crtLCMapStringEx(L"en-US", 0x200, L"xy", 2, w, 16) == 2 && w[0] == 'X' && w[1] == 'Y');
+    SetLastError(0xdeadbeef);
+    CHECK(__crtLCMapStringW(L"en-US", 0x200, L"abcdef", -1, w, 3) == 0 && GetLastError() == 122);
+    SetLastError(0xdeadbeef);
+    CHECK(__crtLCMapStringEx(L"en-US", 0x200, L"abcdef", -1, w, 3) == 0 && GetLastError() == 122);
+    memset(a, 0, sizeof a);
+    CHECK(__crtLCMapStringA(L"en-US", 0x200, "abc", 3, a, 16, 0, 0) == 3 && !strcmp(a, "ABC"));
+    CHECK(__crtLCMapStringA(L"en-US", 0x200, "abc", -1, nullptr, 0, 0, 0) == 4);
+    CHECK(__crtLCMapStringA(L"en-US", 0x200, "\xe9", 1, a, 16, 1252, 0) == 1 && a[0] == '\xc9');
+    CHECK(__crtLCMapStringA(L"en-US", 0x200, "abcdef", 6, a, 3, 0, 0) == 0);
+
+    /* GetLocaleInfoEx */
+    CHECK(__crtGetLocaleInfoEx(L"en-US", 0x1001 /* LOCALE_SENGLISHLANGUAGENAME */, w, 16) == 8 && !wcscmp(w, L"English"));
+    SetLastError(0xdeadbeef);
+    CHECK(__crtGetLocaleInfoEx(L"en-US", 0x1001, w, 3) == 0 && GetLastError() == 122);
+
+    /* small forwarders */
+    CHECK(__crtIsPackagedApp() == 0);
+    CHECK(__crtGetTickCount64() > 0 && __crtGetCurrentProcessorNumber() < 4096);
+    __crtFlushProcessWriteBuffers();
+    __set_stl_sync_api_mode(0);
+    __set_stl_sync_api_mode(1);
+    unsigned long long precise = 0, coarse;
+    __crtGetSystemTimePreciseAsFileTime(&precise);
+    GetSystemTimeAsFileTime(&coarse);
+    CHECK(precise > coarse - 10000000ull && precise < coarse + 10000000ull);
+
+    /* events and semaphores */
+    void *ev = __crtCreateEventExW(nullptr, nullptr, 2 /* CREATE_EVENT_INITIAL_SET */, 0x1F0003);
+    CHECK(ev && WaitForSingleObject(ev, 0) == 0 && WaitForSingleObject(ev, 0) == 258);   /* auto-reset */
+    CloseHandle(ev);
+    void *sem = __crtCreateSemaphoreExW(nullptr, 1, 2, L"tt_crt_sem", 0, 0x1F0003);
+    CHECK(sem && WaitForSingleObject(sem, 0) == 0 && WaitForSingleObject(sem, 0) == 258);
+    SetLastError(0xdeadbeef);
+    CHECK(__crtCreateEventExW(nullptr, L"tt_crt_sem", 0, 0x1F0003) == nullptr && GetLastError() == 6);   /* a semaphore has the name */
+    CloseHandle(sem);
+    SetLastError(0xdeadbeef);
+    CHECK(__crtCreateSemaphoreExW(nullptr, 3, 2, nullptr, 0, 0x1F0003) == nullptr && GetLastError() == 87);
+
+    /* critical sections, init once */
+    void *cs[8] = {};
+    CHECK(__crtInitializeCriticalSectionEx(cs, 4000, 0) != 0);
+    void *once = nullptr, *ctx = nullptr;
+    int calls = 0;
+    CHECK(__crtInitOnceExecuteOnce(&once, once_ok, &calls, &ctx) && calls == 1 && ctx == (void *)0x40);
+    CHECK(__crtInitOnceExecuteOnce(&once, once_ok, &calls, &ctx) && calls == 1);
+    void *once2 = nullptr;
+    CHECK(!__crtInitOnceExecuteOnce(&once2, once_fail, &calls, nullptr) && calls == 2);
+    CHECK(__crtInitOnceExecuteOnce(&once2, once_ok, &calls, nullptr) && calls == 3);   /* a failed one runs again */
+
+    /* thread pool timer and wait */
+    void *fired = CreateEventA(nullptr, 0, 0, nullptr);
+    void *timer = __crtCreateThreadpoolTimer(timer_cb, fired, nullptr);
+    CHECK(timer != nullptr);
+    unsigned long long due = (unsigned long long)-100000;   /* 10 ms, relative */
+    __crtSetThreadpoolTimer(timer, &due, 0, 0);
+    CHECK(WaitForSingleObject(fired, 5000) == 0);
+    __crtWaitForThreadpoolTimerCallbacks(timer, 1);
+    __crtCloseThreadpoolTimer(timer);
+    void *signal = CreateEventA(nullptr, 1, 0, nullptr);
+    void *w8 = __crtCreateThreadpoolWait(wait_cb, fired, nullptr);
+    CHECK(w8 != nullptr);
+    __crtSetThreadpoolWait(w8, signal, nullptr);
+    SetEvent(signal);
+    CHECK(WaitForSingleObject(fired, 5000) == 0);
+    __crtCloseThreadpoolWait(w8);
+    CloseHandle(signal); CloseHandle(fired);
+
+    /* file information */
+    wchar_t tmp[260], path[300];
+    GetTempPathW(260, tmp);
+    int n = 0; while (tmp[n]) { path[n] = tmp[n]; n++; }
+    const wchar_t *leaf = L"tt_crt_file";
+    for (int i = 0; leaf[i]; i++) path[n++] = leaf[i];
+    path[n] = 0;
+    void *f = make_file(path, 7);
+    struct { long long alloc, eof; unsigned long links; unsigned char del, dir; } std_info = {};
+    CHECK(__crtGetFileInformationByHandleEx(f, 1 /* FileStandardInfo */, &std_info, sizeof std_info) && std_info.eof == 7 && std_info.links == 1 && !std_info.dir);
+    SetLastError(0xdeadbeef);
+    CHECK(!__crtGetFileInformationByHandleEx(f, 1, &std_info, 4) && GetLastError() == 24);   /* ERROR_BAD_LENGTH */
+    long long eof = 3;
+    CHECK(__crtSetFileInformationByHandle(f, 6 /* FileEndOfFileInfo */, &eof, sizeof eof));
+    CHECK(__crtGetFileInformationByHandleEx(f, 1, &std_info, sizeof std_info) && std_info.eof == 3);
+    SetLastError(0xdeadbeef);
+    CHECK(!__crtSetFileInformationByHandle((void *)-1, 6, &eof, sizeof eof) && GetLastError() == 6);
+    CloseHandle(f);
+    path[n] = 's'; path[n + 1] = 0;
+    CHECK(__crtCreateSymbolicLinkW(path, L"tt_crt_file", 0) && _File_size(path) == 3);
+    SetLastError(0xdeadbeef);
+    CHECK(!__crtCreateSymbolicLinkW(path, L"tt_crt_file", 0) && GetLastError() == 183);
+    _Unlink(path);
+    path[n] = 0;
+    _Unlink(path);
+}
+
+static void test_time_base()
+{
+    void *msvcp = GetModuleHandleA("msvcp140.dll");
+    {
+        std::time_base tb(3);
+        CHECK(*(void **)&tb == GetProcAddress(msvcp, "??_7time_base@std@@6B@") && tb.refs() == 3);
+    }
+    {
+        std::time_base tb;
+        CHECK(tb.refs() == 0 && std::time_base::ymd == 3);
+    }
+    /* _Raise_handler (NULL by default), _XLgamma */
+    CHECK(std::_Raise_handler == nullptr);
+    double lg = std::_XLgamma(5.0);
+    CHECK(lg > 3.178053 && lg < 3.178054);                /* ln(24) */
+    float lgf = std::_XLgamma(0.5f);
+    CHECK(lgf > 0.57236f && lgf < 0.57237f);              /* ln(sqrt(pi)) */
+    CHECK(std::_XLgamma(0.0) > 1e308);                    /* a pole: +inf */
+
+    /* the header-only facets: only their locale::id objects (unassigned: 0) and moneypunct::intl */
+    static const char *const ids[] = { "?id@?$collate@D@std@@2V0locale@2@A", "?id@?$collate@_W@std@@2V0locale@2@A",
+        "?id@?$messages@G@std@@2V0locale@2@A", "?id@?$money_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",
+        "?id@?$money_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A",
+        "?id@?$moneypunct@D$00@std@@2V0locale@2@A", "?id@?$moneypunct@D$0A@@std@@2V0locale@2@A" };
+    void *seen[7];
+    for (int i = 0; i < 7; i++) {
+        seen[i] = GetProcAddress(msvcp, ids[i]);
+        CHECK(seen[i] && *(size_t *)seen[i] == 0);
+        for (int j = 0; j < i; j++) CHECK(seen[i] != seen[j]);
+    }
+    const bool *intl_t = (const bool *)GetProcAddress(msvcp, "?intl@?$moneypunct@_W$00@std@@2_NB");
+    const bool *intl_f = (const bool *)GetProcAddress(msvcp, "?intl@?$moneypunct@_W$0A@@std@@2_NB");
+    CHECK(intl_t && *intl_t && intl_f && !*intl_f);
+    CHECK(!GetProcAddress(msvcp, "?do_compare@?$collate@D@std@@MEBAHPEBD000@Z"));   /* inline in the headers: not exported */
+}
+
+static bool near(double a, double b) { double d = a - b; if (d < 0) d = -d; double m = b < 0 ? -b : b; return d <= 1e-9 * (m > 1 ? m : 1); }
+static bool nearf(float a, double b) { double d = a - b; if (d < 0) d = -d; double m = b < 0 ? -b : b; return d <= 1e-5 * (m > 1 ? m : 1); }
+static void test_special_math()
+{
+    void *m = LoadLibraryA("msvcp140_2.dll");
+    CHECK(m != nullptr);
+#define SMF(name, type) ((type)GetProcAddress(m, "__std_smf_" #name))
+    typedef double (__cdecl *f_uud)(unsigned, unsigned, double);
+    typedef double (__cdecl *f_ud)(unsigned, double);
+    typedef double (__cdecl *f_d)(double);
+    typedef double (__cdecl *f_dd)(double, double);
+    typedef double (__cdecl *f_ddd)(double, double, double);
+    typedef float (__cdecl *f_udf)(unsigned, float);
+    typedef float (__cdecl *f_df)(float);
+    typedef float (__cdecl *f_ddf)(float, float);
+    typedef float (__cdecl *f_dddf)(float, float, float);
+    const double pi = 3.14159265358979323846;
+    volatile double big = 1e308;
+    double inf = big * 10, nan = inf - inf;
+    /* known values */
+    CHECK(near(SMF(assoc_laguerre, f_uud)(2, 1, 0.5), 1.625));
+    CHECK(near(SMF(assoc_legendre, f_uud)(1, 1, 0.5), 0.8660254037844386));   /* no Condon-Shortley phase */
+    CHECK(near(SMF(beta, f_dd)(2, 3), 1.0 / 12));
+    CHECK(near(SMF(comp_ellint_1, f_d)(0), pi / 2) && near(SMF(comp_ellint_2, f_d)(0), pi / 2) && near(SMF(comp_ellint_3, f_dd)(0, 0), pi / 2));
+    CHECK(near(SMF(cyl_bessel_i, f_dd)(0, 0), 1) && near(SMF(cyl_bessel_j, f_dd)(0, 1), 0.7651976865579666));
+    CHECK(near(SMF(cyl_bessel_k, f_dd)(0.5, 1), 0.4610685044478946) && near(SMF(cyl_neumann, f_dd)(0.5, 1), -0.4310988680183761));
+    CHECK(near(SMF(ellint_1, f_dd)(0, 1), 1) && near(SMF(ellint_2, f_dd)(0, 1), 1) && near(SMF(ellint_3, f_ddd)(0, 0, 1), 1));
+    CHECK(near(SMF(ellint_1, f_dd)(1, 0.5), 0.5222381032811459));           /* k = 1: asinh(tan(phi)) */
+    CHECK(near(SMF(expint, f_d)(1), 1.8951178163559368) && near(SMF(hermite, f_ud)(3, 2), 40));
+    CHECK(near(SMF(hypot3, f_ddd)(2, 3, 6), 7) && near(SMF(laguerre, f_ud)(2, 0.5), 0.125) && near(SMF(legendre, f_ud)(2, 0.5), -0.125));
+    CHECK(near(SMF(riemann_zeta, f_d)(2), pi * pi / 6) && near(SMF(sph_bessel, f_ud)(0, 1), 0.8414709848078965));
+    CHECK(near(SMF(sph_legendre, f_uud)(1, 1, 1), -0.2907233022010112) && near(SMF(sph_neumann, f_ud)(0, 1), -0.5403023058681398));
+    CHECK(nearf(SMF(hermitef, f_udf)(3, 2.0f), 40) && nearf(SMF(cyl_bessel_jf, f_ddf)(0, 1), 0.7651976865579666));
+    CHECK(nearf(SMF(hypot3f, f_dddf)(2, 3, 6), 7) && nearf(SMF(comp_ellint_1f, f_df)(0), pi / 2));
+    /* domain errors are NaN, poles infinities (Microsoft's Boost policy) */
+    double r;
+    r = SMF(laguerre, f_ud)(2, -1); CHECK(r != r);
+    r = SMF(assoc_laguerre, f_uud)(2, 1, -1); CHECK(r != r);
+    r = SMF(legendre, f_ud)(2, 1.5); CHECK(r != r);
+    r = SMF(assoc_legendre, f_uud)(1, 1, 2); CHECK(r != r);
+    r = SMF(beta, f_dd)(-1, 2); CHECK(r != r);
+    r = SMF(comp_ellint_2, f_d)(1.5); CHECK(r != r);
+    r = SMF(comp_ellint_3, f_dd)(1.5, 0.5); CHECK(r != r);
+    r = SMF(cyl_bessel_i, f_dd)(-1, 1); CHECK(r != r);
+    r = SMF(cyl_bessel_j, f_dd)(1, -1); CHECK(r != r);
+    r = SMF(cyl_bessel_k, f_dd)(-1, 1); CHECK(r != r);
+    r = SMF(cyl_neumann, f_dd)(1, -1); CHECK(r != r);
+    r = SMF(ellint_1, f_dd)(1.5, 0.5); CHECK(r != r);
+    r = SMF(ellint_2, f_dd)(1.5, 0.5); CHECK(r != r);
+    r = SMF(ellint_3, f_ddd)(0.5, 2, 1); CHECK(r != r);
+    r = SMF(sph_bessel, f_ud)(1, -1); CHECK(r != r);
+    r = SMF(sph_neumann, f_ud)(1, -1); CHECK(r != r);
+    r = SMF(hermite, f_ud)(2, nan); CHECK(r != r);
+    float rf = SMF(cyl_bessel_jf, f_ddf)(-1, 1); CHECK(rf != rf);
+    rf = SMF(laguerref, f_udf)(1, -1); CHECK(rf != rf);
+    CHECK(SMF(comp_ellint_1, f_d)(1) == inf && SMF(comp_ellint_1, f_d)(-1) == inf && SMF(comp_ellint_3, f_dd)(0.5, 1) == inf);
+    CHECK(SMF(riemann_zeta, f_d)(1) == inf && SMF(expint, f_d)(0) == -inf && SMF(cyl_bessel_k, f_dd)(1, 0) == inf);
+    CHECK(SMF(sph_neumann, f_ud)(1, 0) == -inf);
+#undef SMF
+}
+
+static void test_tzdb()
+{
+    tzdb_time_zones_info *z = __std_tzdb_get_time_zones();
+    CHECK(z && z->err == 0 && z->version && strlen(z->version) >= 5 && z->count > 400);
+    bool berlin = false, eastern = false, sorted = true;
+    for (size_t i = 0; z && i < z->count; i++) {
+        if (!strcmp(z->names[i], "Europe/Berlin")) berlin = z->links[i] == nullptr;
+        if (!strcmp(z->names[i], "US/Eastern")) eastern = z->links[i] && !strcmp(z->links[i], "America/New_York");
+        if (i && strcmp(z->names[i - 1], z->names[i]) >= 0) sorted = false;
+    }
+    CHECK(berlin && eastern && sorted);
+    __std_tzdb_delete_time_zones(z);
+
+    tzdb_current_zone_info *c = __std_tzdb_get_current_zone();
+    CHECK(c && c->err == 0 && c->name && c->name[0]);
+    __std_tzdb_delete_current_zone(c);
+
+    /* 2024-07-01T00:00Z in Berlin: CEST from 2024-03-31T01:00Z to 2024-10-27T01:00Z */
+    tzdb_sys_info *s = __std_tzdb_get_sys_info("Europe/Berlin", 13, 1719792000000.0);
+    CHECK(s && s->err == 0 && s->offset == 7200000 && s->save == 3600000);
+    CHECK(s && s->begin == 1711846800000.0 && s->end == 1729990800000.0 && s->abbrev && s->abbrev[0]);
+    __std_tzdb_delete_sys_info(s);
+    s = __std_tzdb_get_sys_info("America/New_York_and_more", 16, 1704067200000.0);   /* only the length counts; winter */
+    CHECK(s && s->err == 0 && s->offset == -18000000 && s->save == 0 && s->abbrev && !strcmp(s->abbrev, "EST"));
+    __std_tzdb_delete_sys_info(s);
+    s = __std_tzdb_get_sys_info("Etc/UTC", 7, 0);
+    CHECK(s && s->err == 0 && s->offset == 0 && s->save == 0 && s->begin < -1e300 && s->end > 1e300);   /* no transitions */
+    __std_tzdb_delete_sys_info(s);
+    s = __std_tzdb_get_sys_info("\xff\xfe", 2, 0);       /* not UTF-8 */
+    CHECK(s && s->err == 2);
+    __std_tzdb_delete_sys_info(s);
+
+    /* leap seconds: from the registry like Windows; none unless the value exists */
+    void *adv = LoadLibraryA("advapi32.dll");
+    typedef long (__stdcall *create_t)(void *, const wchar_t *, unsigned long, wchar_t *, unsigned long, unsigned long, void *, void **, unsigned long *);
+    typedef long (__stdcall *set_t)(void *, const wchar_t *, unsigned long, unsigned long, const void *, unsigned long);
+    typedef long (__stdcall *delkey_t)(void *, const wchar_t *);
+    typedef long (__stdcall *close_t)(void *);
+    void *hklm = (void *)(long long)(long)0x80000002, *key = nullptr;
+    const wchar_t *kname = L"SYSTEM\\CurrentControlSet\\Control\\LeapSecondInformation";
+    ((delkey_t)GetProcAddress(adv, "RegDeleteKeyW"))(hklm, kname);
+    size_t n = 99;
+    CHECK(__std_tzdb_get_leap_seconds(0, &n) == nullptr && n == 0);
+    CHECK(((create_t)GetProcAddress(adv, "RegCreateKeyExW"))(hklm, kname, 0, nullptr, 0, 0xF003F, nullptr, &key, nullptr) == 0);
+    tzdb_leap_info rec[2] = { { 2030, 6, 30, 23, 0, 0 }, { 2031, 12, 31, 23, 1, 0 } };
+    CHECK(((set_t)GetProcAddress(adv, "RegSetValueExW"))(key, L"LeapSeconds", 0, 3 /* REG_BINARY */, rec, sizeof rec) == 0);
+    tzdb_leap_info *l = __std_tzdb_get_leap_seconds(0, &n);
+    CHECK(l && n == 2 && l[0].year == 2030 && l[0].month == 6 && l[1].negative == 1 && l[1].day == 31);
+    __std_tzdb_delete_leap_seconds(l);
+    CHECK(__std_tzdb_get_leap_seconds(2, &n) == nullptr && n == 2);    /* nothing new */
+    ((close_t)GetProcAddress(adv, "RegCloseKey"))(key);
+    ((delkey_t)GetProcAddress(adv, "RegDeleteKeyW"))(hklm, kname);
+}
+
 int main(void)
 {
     char path[260];
@@ -2372,6 +2856,11 @@ int main(void)
     test_std_streams();
     test_misc();
     test_time_put_codecvt();
+    test_filesystem();
+    test_crt_wrappers();
+    test_time_base();
+    test_special_math();
+    test_tzdb();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("MSVCP OK\n");
     return 0;

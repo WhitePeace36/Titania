@@ -437,6 +437,13 @@ MSVCP_RTTI(rtti_ctype_base)
 static WINAPI facet *tt_ctype_base_ctor(facet *f, size_t refs) { init(); f->vptr = vptr_of(rtti_ctype_base); f->refs = (uint32_t)refs; return f; }
 static WINAPI facet *tt_ctype_base_ctor_default(facet *f) { return tt_ctype_base_ctor(f, 0); }
 static WINAPI void tt_ctype_base_dtor(facet *) {}
+/* time_base: a facet with only the dateorder enumeration */
+static const void *time_base_vtable[4] = { nullptr, (const void *)facet_vdtor, (const void *)facet_incref_, (const void *)facet_decref_ };
+namespace msvcp { rtti_class rtti_time_base = { ".?AUtime_base@std@@", &rtti_facet, sizeof(facet), nullptr, nullptr, time_base_vtable }; }
+MSVCP_RTTI(rtti_time_base)
+static WINAPI facet *tt_time_base_ctor(facet *f, size_t refs) { init(); f->vptr = vptr_of(rtti_time_base); f->refs = (uint32_t)refs; return f; }
+static WINAPI facet *tt_time_base_ctor_default(facet *f) { return tt_time_base_ctor(f, 0); }
+static WINAPI void tt_time_base_dtor(facet *) {}
 
 static locale_id tt_ctype_char_id, tt_ctype_wchar_id, tt_ctype_short_id;
 static WINAPI void ctype_char_Tidy(ctype_char *c)
@@ -1073,6 +1080,8 @@ TT_EXPORTS("msvcp140", msvcp_locale,
     /* ctype_base, ctype<char> */
     { "??0ctype_base@std@@QEAA@_K@Z", (void *)tt_ctype_base_ctor }, { "??_Fctype_base@std@@QEAAXXZ", (void *)tt_ctype_base_ctor_default },
     { "??1ctype_base@std@@UEAA@XZ", (void *)tt_ctype_base_dtor }, { "??_7ctype_base@std@@6B@", (void *)&ctype_base_vtable[1] },
+    { "??0time_base@std@@QEAA@_K@Z", (void *)tt_time_base_ctor }, { "??_Ftime_base@std@@QEAAXXZ", (void *)tt_time_base_ctor_default },
+    { "??1time_base@std@@UEAA@XZ", (void *)tt_time_base_dtor }, { "??_7time_base@std@@6B@", (void *)&time_base_vtable[1] },
     { "??0?$ctype@D@std@@QEAA@AEBV_Locinfo@1@_K@Z", (void *)tt_ctype_char_ctor_locinfo }, { "??0?$ctype@D@std@@QEAA@PEBF_N_K@Z", (void *)tt_ctype_char_ctor_table },
     { "??_F?$ctype@D@std@@QEAAXXZ", (void *)tt_ctype_char_ctor_default }, { "??1?$ctype@D@std@@MEAA@XZ", (void *)tt_ctype_char_dtor },
     { "??_7?$ctype@D@std@@6B@", (void *)&ctype_char_vtable[1] }, { "?id@?$ctype@D@std@@2V0locale@2@A", (void *)&tt_ctype_char_id },
@@ -1157,4 +1166,33 @@ TT_EXPORTS("msvcp140", msvcp_locale_wide,
 TT_EXPORTS("msvcp140_codecvt_ids", msvcp140_codecvt_ids,
     { "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A", (void *)&tt_codecvt_sd_id }, { "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A", (void *)&tt_codecvt_s8_id },
     { "?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A", (void *)&tt_codecvt_ud_id }, { "?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A", (void *)&tt_codecvt_u8_id })
+/* collate, messages, money_get, money_put and moneypunct are header-only templates in Microsoft's
+ * STL: msvcp140 exports only their locale::id objects (and moneypunct<_, Intl>::intl) */
+static locale_id header_facet_ids[18];
+static const bool moneypunct_intl_true = true, moneypunct_intl_false = false;
+TT_EXPORTS("msvcp140", msvcp_header_facet_ids,
+    { "?id@?$collate@D@std@@2V0locale@2@A", (void *)&header_facet_ids[0] },
+    { "?id@?$messages@D@std@@2V0locale@2@A", (void *)&header_facet_ids[1] },
+    { "?id@?$money_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", (void *)&header_facet_ids[2] },
+    { "?id@?$money_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", (void *)&header_facet_ids[3] },
+    { "?id@?$moneypunct@D$00@std@@2V0locale@2@A", (void *)&header_facet_ids[4] },
+    { "?id@?$moneypunct@D$0A@@std@@2V0locale@2@A", (void *)&header_facet_ids[5] },
+    { "?id@?$collate@G@std@@2V0locale@2@A", (void *)&header_facet_ids[6] },
+    { "?id@?$messages@G@std@@2V0locale@2@A", (void *)&header_facet_ids[7] },
+    { "?id@?$money_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A", (void *)&header_facet_ids[8] },
+    { "?id@?$money_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A", (void *)&header_facet_ids[9] },
+    { "?id@?$moneypunct@G$00@std@@2V0locale@2@A", (void *)&header_facet_ids[10] },
+    { "?id@?$moneypunct@G$0A@@std@@2V0locale@2@A", (void *)&header_facet_ids[11] },
+    { "?id@?$collate@_W@std@@2V0locale@2@A", (void *)&header_facet_ids[12] },
+    { "?id@?$messages@_W@std@@2V0locale@2@A", (void *)&header_facet_ids[13] },
+    { "?id@?$money_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A", (void *)&header_facet_ids[14] },
+    { "?id@?$money_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A", (void *)&header_facet_ids[15] },
+    { "?id@?$moneypunct@_W$00@std@@2V0locale@2@A", (void *)&header_facet_ids[16] },
+    { "?id@?$moneypunct@_W$0A@@std@@2V0locale@2@A", (void *)&header_facet_ids[17] },
+    { "?intl@?$moneypunct@D$00@std@@2_NB", (void *)&moneypunct_intl_true },
+    { "?intl@?$moneypunct@D$0A@@std@@2_NB", (void *)&moneypunct_intl_false },
+    { "?intl@?$moneypunct@G$00@std@@2_NB", (void *)&moneypunct_intl_true },
+    { "?intl@?$moneypunct@G$0A@@std@@2_NB", (void *)&moneypunct_intl_false },
+    { "?intl@?$moneypunct@_W$00@std@@2_NB", (void *)&moneypunct_intl_true },
+    { "?intl@?$moneypunct@_W$0A@@std@@2_NB", (void *)&moneypunct_intl_false })
 #endif
