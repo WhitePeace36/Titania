@@ -103,7 +103,7 @@ static void test_dropdownlist(void)
     /* CB_SHOWDROPDOWN / CB_GETDROPPEDSTATE */
     reset_notes();
     CHECK(SendMessageW(c, CB_SHOWDROPDOWN, TRUE, 0) && SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0) == TRUE);
-    CHECK(noted(CBN_DROPDOWN) && IsWindowVisible(ci.hwndList) && height(c) > closed);
+    CHECK(noted(CBN_DROPDOWN) && (GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_VISIBLE) /* the test parent is hidden: IsWindowVisible is FALSE for its descendants */ && height(c) > closed);
     reset_notes();
     CHECK(SendMessageW(c, CB_SHOWDROPDOWN, FALSE, 0) && SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0) == FALSE);
     CHECK(nnotes == 2 && notes[0] == CBN_SELENDCANCEL && notes[1] == CBN_CLOSEUP && height(c) == closed && !IsWindowVisible(ci.hwndList));
@@ -240,7 +240,7 @@ static void test_simple(void)
 {
     HWND c = CreateWindowExW(0, L"ComboBox", NULL, WS_CHILD | WS_VISIBLE | CBS_SIMPLE, 150, 10, 100, 120, parent, (HMENU)102, NULL, NULL);
     COMBOBOXINFO ci = { sizeof ci };
-    CHECK(GetComboBoxInfo(c, &ci) && ci.stateButton == STATE_SYSTEM_INVISIBLE && IsWindowVisible(ci.hwndList));
+    CHECK(GetComboBoxInfo(c, &ci) && ci.stateButton == STATE_SYSTEM_INVISIBLE && (GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_VISIBLE));
     CHECK(height(c) == 120);   /* the list is always there */
     CHECK(SendMessageW(c, CB_SHOWDROPDOWN, TRUE, 0) && !SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0));
     SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"a");

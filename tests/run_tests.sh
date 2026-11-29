@@ -200,6 +200,7 @@ wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
     run "combobox on Wayland (the drop-down list as an xdg_popup)" "COMBOBOX OK" env TITANIA_STRICT=1 ../titania combobox.exe
+    run "repaint on Wayland (invalidation, keys to the focus window)" "REPAINT OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe
     run "oledrag on Wayland (drop targets under wl_data_device; injected offers)" "OLEDRAG OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
     run "ime on Wayland (text-input-v3 enabled for the focus window; injected input method events)" "IME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
@@ -226,6 +227,20 @@ wayland_tests() {  # compositor-label
             run "popup menu on screen beyond its owner (xdg_popup)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff8000:40000 && echo ok"
         else skip "popup menu on screen" "weston-screenshooter failed"; fi
         rm -rf "$sd"
+    fi
+    # a combo box's list opened over a panel and closed again: the panel is whole (as an xdg_popup and as
+    # the child list of the fallback; the 4Classic installer's language dialog kept the list's pixels)
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+        for xp in 1 0; do
+            sd=$(mktemp -d)
+            (cd $T && exec env TITANIA_XDG_POPUP=$xp ../titania repaint.exe combo 2500 >/dev/null 2>&1) & gp=$!
+            sleep 2; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp
+            png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+            if [ -n "$png" ]; then
+                run "combo box list closed: what it covered is painted again (TITANIA_XDG_POPUP=$xp)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' 10b050:42000 && echo ok"
+            else skip "combo box list closed (TITANIA_XDG_POPUP=$xp)" "weston-screenshooter failed"; fi
+            rm -rf "$sd"
+        done
     fi
     # the clipboard between two processes through wl_data_device (needs a seat with a keyboard: KWin, not headless Weston)
     if command -v wayland-info >/dev/null && wayland-info 2>/dev/null | grep -A1 "'wl_seat'" | grep -q keyboard && wayland-info 2>/dev/null | grep -q wl_data_device_manager; then
@@ -329,6 +344,7 @@ rm -rf "$GIDIR"
 run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile)" "CLIPBOARD OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania clipboard.exe
 run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
 run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
+run "repaint (invalidation of children, hidden pages, WM_SETREDRAW, keys to the focus window)" "REPAINT OK" env -u WAYLAND_DISPLAY TITANIA_TEST_HOOKS=1 ../titania repaint.exe
 run "imgcache (PE images mapped from the image cache: contents, relocation, copy-on-write, protections, invalidation)" "IMGCACHE OK" env TITANIA_STRICT=1 XDG_CACHE_HOME=$PWD/$B/test-cache ../titania imgcache.exe
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe
 run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe

@@ -707,6 +707,36 @@ static void mark_needs_paint(tt_window *w)
     w->needs_paint = true;
     if (w->thread) __atomic_store_n(&queue_of(w->thread)->paint_hint, 1, __ATOMIC_RELEASE);
 }
+/* on screen: the window and every ancestor it is a child of are visible (IsWindowVisible) */
+static bool shown_on_screen(const tt_window *w)
+{
+    for (int d = 0; w && d < 64; d++) {
+        if (!w->visible || w->no_redraw) return false;
+        if (!(w->style & WS_CHILD)) return true;
+        w = tt_window_get(w->parent);
+    }
+    return w == nullptr || w->visible;
+}
+static bool is_descendant(const tt_window *c, HWND root)
+{
+    for (int d = 0; c && d < 64 && (c->style & WS_CHILD); d++) { if (c->parent == root) return true; c = tt_window_get(c->parent); }
+    return false;
+}
+/* the window and all its children paint again (a page shown, a child hidden or moved off its place:
+ * Windows invalidates what becomes visible) */
+static void redraw_tree(tt_window *root)
+{
+    if (!root) return;
+    root->needs_ncpaint = true;
+    mark_needs_paint(root);
+    pthread_mutex_lock(&win_lock);
+    for (int i = 1; i < MAX_WINDOWS; i++) {
+        tt_window *c = windows[i];
+        if (c && !c->destroyed && c->visible && is_descendant(c, root->hwnd)) { c->needs_ncpaint = true; mark_needs_paint(c); }
+    }
+    pthread_mutex_unlock(&win_lock);
+    if (root->thread) tt_thread_wake(root->thread);
+}
 /* An overlay (a menu or tooltip drawn into its owner's surface) that hides, moves or goes away
  * leaves its pixels behind: the owner's toplevel, its children and the other overlays on it paint
  * again. */
@@ -779,6 +809,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         tt_wl_show(w->wl, show);
     }
     if (show && !was) { w->needs_ncpaint = true; mark_needs_paint(w); }
+    if (show != was && (w->style & WS_CHILD)) redraw_tree(show ? w : tt_window_get(w->parent));   /* what it covers or uncovers */
     bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ && !w->overlay && !w->wl_popup;
     if (show && !was && !(w->style & WS_CHILD) && activate) {
         HWND prev = active_hwnd;
@@ -792,7 +823,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
 }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd) { return tt_ShowWindow(h, cmd); }
 static WINAPI BOOL tt_IsWindow(HWND h) { return tt_window_get(h) != NULL; }
-static WINAPI BOOL tt_IsWindowVisible(HWND h) { tt_window *w = tt_window_get(h); return w && w->visible; }
+static WINAPI BOOL tt_IsWindowVisible(HWND h) { tt_window *w = tt_window_get(h); return w && shown_on_screen(w); }
 static WINAPI BOOL tt_IsWindowEnabled(HWND h) { tt_window *w = tt_window_get(h); return w && w->enabled; }
 static WINAPI BOOL tt_EnableWindow(HWND h, BOOL e) { tt_window *w = tt_window_get(h); if (!w) return FALSE; BOOL o = !w->enabled; w->enabled = e; return o; }
 static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); return w && w->minimized; }
@@ -1114,6 +1145,7 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
     if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL);
     else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
     if (changed) { if (w->visible) sync_backend(w); send_size_move(w); }
+    if (changed && (w->style & WS_CHILD) && w->visible && !(flags & SWP_NOREDRAW)) redraw_tree(tt_window_get(w->parent));   /* its old place */
     if (resized || (flags & SWP_FRAMECHANGED) || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
         w->needs_ncpaint = true;
         if (!(flags & SWP_NOREDRAW)) mark_needs_paint(w);
@@ -1161,9 +1193,28 @@ static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
 static WINAPI BOOL tt_FlashWindow(HWND h, BOOL b) { (void)h; (void)b; return TRUE; }
 static WINAPI BOOL tt_FlashWindowEx(void *f) { (void)f; return TRUE; }
 static WINAPI BOOL tt_UpdateWindow(HWND h) { tt_window *w = tt_window_get(h); if (w && w->needs_paint) { w->needs_paint = false; call_wndproc(w, WM_PAINT, 0, 0); } return TRUE; }
-static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e) { (void)r; (void)e; tt_window *w = tt_window_get(h); if (w) { mark_needs_paint(w); tt_thread_wake(w->thread); } return TRUE; }
+/* without WS_CLIPCHILDREN the parent's painting covers its children: they are invalid too, as on Windows */
+static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
+{
+    (void)r; (void)e;
+    tt_window *w = tt_window_get(h);
+    if (!w) return h ? FALSE : TRUE;
+    if (!(w->style & 0x02000000 /* WS_CLIPCHILDREN */)) redraw_tree(w), w->needs_ncpaint = false;
+    else { mark_needs_paint(w); tt_thread_wake(w->thread); }
+    return TRUE;
+}
 static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r) { (void)r; tt_window *w = tt_window_get(h); if (w) w->needs_paint = false; return TRUE; }
-static WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f) { (void)rgn; (void)f; return tt_InvalidateRect(h, r, TRUE); }
+static WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
+{
+    (void)rgn;
+    tt_window *w = tt_window_get(h);
+    if (!w) return FALSE;
+    if (!(f & 0x0001 /* RDW_INVALIDATE */)) return TRUE;
+    if ((f & 0x0080 /* RDW_ALLCHILDREN */) || (!(f & 0x0040 /* RDW_NOCHILDREN */) && !(w->style & 0x02000000))) redraw_tree(w);
+    else { mark_needs_paint(w); tt_thread_wake(w->thread); }
+    if (!(f & 0x0400 /* RDW_FRAME */)) w->needs_ncpaint = false;
+    return TRUE;
+}
 struct WINDOWPLACEMENT_ { UINT length, flags, showCmd; POINT ptMinPosition, ptMaxPosition; RECT rcNormalPosition; };
 static_assert(sizeof(WINDOWPLACEMENT_) == 44);
 static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
@@ -1311,7 +1362,7 @@ paint:
     if ((!fmin || (fmin <= WM_PAINT && fmax >= WM_PAINT)) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL))
         for (int i = 1; i < MAX_WINDOWS; i++) {
             tt_window *w = windows[i];
-            if (w && !w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && (!filter || filter == (HWND)(LONG_PTR)-1 || filter == w->hwnd)) {
+            if (w && !w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w) && (!filter || filter == (HWND)(LONG_PTR)-1 || filter == w->hwnd)) {
                 *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
@@ -1341,6 +1392,15 @@ static bool hit_test_input(MSG *m, bool remove);
 static __thread DWORD last_msg_time;   /* GetMessageTime/GetMessagePos: the last message retrieved */
 static __thread POINT last_msg_pt;
 static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
+/* the test hook (TITANIA_TEST_HOOKS=1): a key from the compositor (evdev code), as wl_keyboard
+ * delivers it to the active window; evdev 0 only says whether the hook is there */
+static WINAPI BOOL tt_TitaniaInjectKey(UINT evdev, BOOL down, UINT utf32)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    if (evdev) tt_user_on_key(tt_window_get(active_hwnd), evdev, down, 0, utf32, false);
+    return TRUE;
+}
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
 static ULONG_PTR injected_extra;                      /* dwExtraInfo of the last SendInput event (GetMessageExtraInfo) */
 static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return (LPARAM)injected_extra; }
@@ -1527,6 +1587,14 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0286: tt_PostMessageW(h, WM_CHAR, wp, lp); return 0;   /* WM_IME_CHAR: the character */
     case 0x010D: case 0x010E: case 0x0281: case 0x0282: case 0x0283: case 0x0285: return 0;   /* the other WM_IME_*: no IME window of our own */
+    case 0x000B: {   /* WM_SETREDRAW: FALSE clears WS_VISIBLE without hiding (nothing paints), TRUE sets it again */
+        tt_window *w = tt_window_get(h);
+        if (!w) return 0;
+        w->no_redraw = !wp;
+        if (wp) { if (w->visible) w->style |= WS_VISIBLE; if (w->needs_paint) mark_needs_paint(w); }
+        else w->style &= ~WS_VISIBLE;
+        return 0;
+    }
     case WM_NCACTIVATE: return TRUE;
     case WM_MOUSEACTIVATE_: {
         /* a child lets its parent decide; caption clicks do not activate here (the frame does) */
@@ -1661,7 +1729,15 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;
-    if (focused) { active_hwnd = focus_hwnd = w->hwnd; queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, TRUE, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 1, 0); queue_post(w->thread, w->hwnd, WM_SETFOCUS, 0, 0); }
+    if (focused) {
+        /* a child of the window that already has the focus keeps it (the program set it before the
+         * compositor activated the window, or it had it when the window was deactivated) */
+        tt_window *f = tt_window_get(focus_hwnd);
+        HWND keep = f && is_descendant(f, w->hwnd) ? f->hwnd : w->hwnd;
+        active_hwnd = w->hwnd; focus_hwnd = keep;
+        queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, TRUE, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 1, 0);
+        queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
+    }
     else {
         memset(key_state, 0, sizeof key_state);   /* avoid stuck keys (Alt+Tab) */
         queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
@@ -1755,6 +1831,9 @@ void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint3
         ri.d.kb.MakeCode = scan; ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0); ri.d.kb.VKey = generic; ri.d.kb.Message = down ? WM_KEYDOWN : WM_KEYUP;
         post_raw(&ri);
     }
+    /* keyboard messages go to the focus window (a dialog's control, a combo box's field), the
+     * active window when nothing has the focus */
+    if (tt_window *f = tt_window_get(focus_hwnd)) w = f;
     if (!w) return;
     bool alt = key_state[0x12] & 0x80;
     bool sys = (alt && !(key_state[0x11] & 0x80)) || generic == 0x79 /* F10 */ || (generic == 0x12);
@@ -3378,6 +3457,7 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
