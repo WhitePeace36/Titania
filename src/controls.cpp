@@ -582,13 +582,16 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 static WINAPI int tt_GetDlgCtrlID(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)w->id; }
 static WINAPI BOOL tt_ReplyMessage(LRESULT r) { (void)r; return FALSE; }   /* not inside a cross-thread SendMessage */
 static WINAPI BOOL tt_ShowOwnedPopups(HWND h, BOOL show) { (void)h; (void)show; return TRUE; }
+bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase);   /* user32.cpp */
+/* the update region's bounding box (client coordinates); erase: WM_ERASEBKGND first if one is due */
 static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
 {
-    (void)erase;
-    tt_window *w = tt_window_get(h);
-    if (!w) return FALSE;
-    if (r) { if (w->needs_paint) client_rect(h, r); else *r = {}; }
-    return w->needs_paint;
+    pixman_region32_t u; pixman_region32_init(&u);
+    if (!tt_window_update_region(h, &u, erase)) { pixman_region32_fini(&u); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    bool any = pixman_region32_not_empty(&u);
+    if (r) { pixman_box32_t *e = pixman_region32_extents(&u); *r = any ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{}; }
+    pixman_region32_fini(&u);
+    return any;
 }
 static WINAPI LRESULT tt_DefFrameProcW(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp) { (void)client; U32(defproc_t, DefWindowProcW); return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0; }
 static WINAPI LRESULT tt_DefFrameProcA(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp) { (void)client; U32(defproc_t, DefWindowProcA); return DefWindowProcA_ ? DefWindowProcA_(h, m, wp, lp) : 0; }
@@ -605,18 +608,17 @@ static WINAPI LONG tt_GetDialogBaseUnits(void) { return MAKELONG(8, 16); }
  * handlers see "not sent from another thread" (ISMEX_NOSEND), the common case */
 static WINAPI BOOL tt_InSendMessage(void) { return FALSE; }
 static WINAPI DWORD tt_InSendMessageEx(void *reserved) { (void)reserved; return 0; }
-/* the update region is the whole client area while a paint is pending */
+/* the update region itself (client coordinates); NULLREGION, SIMPLEREGION or COMPLEXREGION */
 static WINAPI int tt_GetUpdateRgn(HWND h, HANDLE rgn, BOOL erase)
 {
-    (void)erase;
-    tt_window *w = tt_window_get(h);
-    if (!w || !rgn) return 0;   /* ERROR */
-    typedef BOOL (WINAPI *srr_t)(HANDLE, int, int, int, int);
-    srr_t set = api<srr_t>("gdi32", "SetRectRgn");
-    RECT r = {};
-    if (w->needs_paint) client_rect(h, &r);
-    if (set) set(rgn, r.left, r.top, r.right, r.bottom);
-    return w->needs_paint && r.right > r.left && r.bottom > r.top ? 2 /* SIMPLEREGION */ : 1 /* NULLREGION */;
+    pixman_region32_t u; pixman_region32_init(&u);
+    int type = 0;   /* ERROR */
+    if (tt_window_update_region(h, &u, erase)) {
+        int n = pixman_region32_n_rects(&u);
+        if (tt_gdi_region_set(rgn, &u)) type = n == 0 ? 1 : n == 1 ? 2 : 3;
+    } else tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    pixman_region32_fini(&u);
+    return type;
 }
 TT_EXPORTS("user32", controls,
     TT_X(InSendMessage), TT_X(InSendMessageEx), TT_X(GetUpdateRgn),

@@ -6,7 +6,8 @@
  *    around as on Windows), bar and background colours, PBM_SETSTATE / PBM_GETSTATE.
  *  - PBS_MARQUEE with PBM_SETMARQUEE: a group of blocks that moves on a timer (default 30 ms);
  *    PBM_SETPOS on a marquee bar advances it and returns 1.
- *  - Painting: blocks, or one bar with PBS_SMOOTH; PBS_VERTICAL fills from the bottom. The control
+ *  - Painting: blocks, or one bar with PBS_SMOOTH; PBS_VERTICAL fills from the bottom; a new
+ *    position repaints only the stretch between the old and the new end. The control
  *    gets WS_EX_STATICEDGE at creation like the unthemed Windows control.
  */
 #include "ui.h"
@@ -92,10 +93,27 @@ void advance_marquee(HWND h, progress *p)
     invalidate(h);
 }
 
+/* a new position repaints only the part of the bar between the old and the new end (Windows does the
+ * same): the rest of the bar is not touched, painted or presented again */
 void changed(HWND h, progress *p, int old)
 {
     if (old == p->pos) return;
-    invalidate(h);
+    RECT c; client_rect(h, &c);
+    RECT r = c;
+    r.left++; r.top++; r.right--; r.bottom--;
+    bool vertical = style_of(h) & PBS_VERTICAL;
+    int len = vertical ? r.bottom - r.top : r.right - r.left;
+    if (len <= 0 || p->hi == p->lo) { invalidate(h); update_window(h); return; }
+    int a = muldiv(old - p->lo, len, p->hi - p->lo), b = muldiv(p->pos - p->lo, len, p->hi - p->lo);
+    if (a > b) std::swap(a, b);
+    int unit = (style_of(h) & PBS_SMOOTH) ? 1 : block_size(r, vertical) + GAP;   /* whole blocks */
+    a -= unit; b += unit;
+    if (a < 0) a = 0;
+    if (b > len) b = len;
+    RECT band = r;
+    if (vertical) { band.bottom = r.bottom - a; band.top = r.bottom - b; }
+    else { band.left = r.left + a; band.right = r.left + b; }
+    invalidate_rect(h, band, false);
     update_window(h);
 }
 

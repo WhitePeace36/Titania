@@ -708,12 +708,6 @@ static WINAPI HWND tt_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD 
 { return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, false); }
 
 static void props_free(tt_window *w);
-/* invalidate a window: peek() only scans the window table for WM_PAINT when the hint is set */
-static void mark_needs_paint(tt_window *w)
-{
-    w->needs_paint = true;
-    if (w->thread) __atomic_store_n(&queue_of(w->thread)->paint_hint, 1, __ATOMIC_RELEASE);
-}
 /* on screen: the window and every ancestor it is a child of are visible (IsWindowVisible) */
 static bool shown_on_screen(const tt_window *w)
 {
@@ -729,20 +723,186 @@ static bool is_descendant(const tt_window *c, HWND root)
     for (int d = 0; c && d < 64 && (c->style & WS_CHILD); d++) { if (c->parent == root) return true; c = tt_window_get(c->parent); }
     return false;
 }
-/* the window and all its children paint again (a page shown, a child hidden or moved off its place:
- * Windows invalidates what becomes visible) */
+
+/* ------------------------------------------------------------------ update regions
+ * Every window has an update region (client coordinates) as on Windows: InvalidateRect/Rgn and
+ * RedrawWindow add to it, ValidateRect/Rgn and BeginPaint take from it, WM_PAINT is owed while it
+ * is not empty (or RDW_INTERNALPAINT asked for one). Without WS_CLIPCHILDREN (or with
+ * RDW_ALLCHILDREN) the part over a child goes to the child too: the parent paints over it. BeginPaint
+ * clips to the region, so the erase and the paint only touch what was invalidated. */
+static pthread_mutex_t upd_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+enum { RDW_INVALIDATE_ = 0x1, RDW_INTERNALPAINT_ = 0x2, RDW_ERASE_ = 0x4, RDW_VALIDATE_ = 0x8, RDW_NOINTERNALPAINT_ = 0x10,
+       RDW_NOERASE_ = 0x20, RDW_NOCHILDREN_ = 0x40, RDW_ALLCHILDREN_ = 0x80, RDW_UPDATENOW_ = 0x100, RDW_ERASENOW_ = 0x200,
+       RDW_FRAME_ = 0x400, RDW_NOFRAME_ = 0x800 };
+static int client_w(const tt_window *w) { return w->client.right - w->client.left; }
+static int client_h(const tt_window *w) { return w->client.bottom - w->client.top; }
+/* needs_paint follows the region; the queue's hint makes peek() look for WM_PAINT */
+static void upd_changed(tt_window *w)
+{
+    bool need = (w->update && pixman_region32_not_empty(w->update)) || w->internal_paint;
+    w->needs_paint = need;
+    if (!need) w->erase_pending = false;
+    if (need && w->thread) __atomic_store_n(&queue_of(w->thread)->paint_hint, 1, __ATOMIC_RELEASE);
+}
+/* add a region (client coordinates, NULL: the whole client area) to the update region */
+static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
+{
+    if (!w->update) { w->update = new pixman_region32_t; pixman_region32_init(w->update); }
+    pixman_region32_t c; pixman_region32_init_rect(&c, 0, 0, (unsigned)std::max(0, client_w(w)), (unsigned)std::max(0, client_h(w)));
+    if (r) pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
+    if (pixman_region32_not_empty(&c)) { pixman_region32_union(w->update, w->update, &c); if (erase) w->erase_pending = true; }
+    pixman_region32_fini(&c);
+    upd_changed(w);
+}
+static void upd_sub(tt_window *w, const pixman_region32_t *r)
+{
+    if (w->update) { if (r) pixman_region32_subtract(w->update, w->update, (pixman_region32_t *)r); else pixman_region32_clear(w->update); }
+    upd_changed(w);
+}
+/* the visible child windows of w */
+static std::vector<tt_window *> visible_children(tt_window *w)
+{
+    std::vector<tt_window *> kids;
+    pthread_mutex_lock(&win_lock);
+    for (int i = 1; i < MAX_WINDOWS; i++) {
+        tt_window *c = windows[i];
+        if (c && !c->destroyed && c->visible && (c->style & WS_CHILD) && c->parent == w->hwnd) kids.push_back(c);
+    }
+    pthread_mutex_unlock(&win_lock);
+    std::sort(kids.begin(), kids.end(), [](tt_window *a, tt_window *b) { return a->zorder < b->zorder; });
+    return kids;
+}
+/* RedrawWindow's invalidation and validation for one window and, as the flags and WS_CLIPCHILDREN say,
+ * its children. rgn: client coordinates (it may reach into the frame), NULL: the whole window. */
+static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int depth = 0)
+{
+    if (!w || depth > 64) return;
+    int ww = w->rect.right - w->rect.left, wh = w->rect.bottom - w->rect.top;
+    /* the window rectangle in client coordinates: does rgn touch the frame? */
+    pixman_region32_t win, cl;
+    pixman_region32_init_rect(&win, -w->client.left, -w->client.top, (unsigned)std::max(0, ww), (unsigned)std::max(0, wh));
+    pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, client_w(w)), (unsigned)std::max(0, client_h(w)));
+    if (rgn) pixman_region32_intersect(&win, &win, (pixman_region32_t *)rgn);
+    pixman_region32_t nc; pixman_region32_init(&nc); pixman_region32_subtract(&nc, &win, &cl);
+    bool frame = pixman_region32_not_empty(&nc);
+    pixman_region32_fini(&nc);
+    if (f & RDW_INVALIDATE_) {
+        if (frame && (f & RDW_FRAME_)) w->needs_ncpaint = true;
+        if (f & RDW_INTERNALPAINT_) w->internal_paint = true;
+        upd_add(w, rgn ? &win : nullptr, f & RDW_ERASE_);
+    } else if (f & RDW_VALIDATE_) {
+        if (f & RDW_NOFRAME_) w->needs_ncpaint = false;
+        if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
+        if (f & RDW_NOERASE_) w->erase_pending = false;
+        upd_sub(w, rgn ? &win : nullptr);
+    } else {
+        if (f & RDW_INTERNALPAINT_) w->internal_paint = true;
+        if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
+        upd_changed(w);
+    }
+    bool children = (f & RDW_ALLCHILDREN_) || (!(f & RDW_NOCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */));
+    if (children && (f & (RDW_INVALIDATE_ | RDW_VALIDATE_))) {
+        for (tt_window *c : visible_children(w)) {
+            /* the part of rgn over the child, in the child's client coordinates; the parent paints over
+             * the child's frame too, so a child whose frame it touches draws its frame again */
+            pixman_region32_t k;
+            pixman_region32_init_rect(&k, c->rect.left, c->rect.top, (unsigned)std::max(0L, (long)(c->rect.right - c->rect.left)), (unsigned)std::max(0L, (long)(c->rect.bottom - c->rect.top)));
+            pixman_region32_intersect(&k, &k, rgn ? &win : &cl);
+            if (pixman_region32_not_empty(&k)) {
+                pixman_region32_translate(&k, -(c->rect.left + c->client.left), -(c->rect.top + c->client.top));
+                redraw_rgn(c, &k, (f & RDW_INVALIDATE_) ? f | RDW_FRAME_ : f, depth + 1);
+            }
+            pixman_region32_fini(&k);
+        }
+    }
+    pixman_region32_fini(&win); pixman_region32_fini(&cl);
+}
+static void redraw_locked(tt_window *w, const pixman_region32_t *rgn, UINT f)
+{
+    pthread_mutex_lock(&upd_lock);
+    redraw_rgn(w, rgn, f);
+    pthread_mutex_unlock(&upd_lock);
+    if (w->thread) tt_thread_wake(w->thread);
+}
+/* invalidate the whole window as InvalidateRect(w, NULL, TRUE) does (children without WS_CLIPCHILDREN) */
+static void mark_needs_paint(tt_window *w) { redraw_locked(w, nullptr, RDW_INVALIDATE_ | RDW_ERASE_); }
+/* the window and all its children paint again, frames included (a page shown) */
 static void redraw_tree(tt_window *root)
 {
     if (!root) return;
     root->needs_ncpaint = true;
-    mark_needs_paint(root);
-    pthread_mutex_lock(&win_lock);
-    for (int i = 1; i < MAX_WINDOWS; i++) {
-        tt_window *c = windows[i];
-        if (c && !c->destroyed && c->visible && is_descendant(c, root->hwnd)) { c->needs_ncpaint = true; mark_needs_paint(c); }
+    redraw_locked(root, nullptr, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_FRAME_ | RDW_ALLCHILDREN_);
+}
+/* a child's old place (a rectangle in its parent's client coordinates) shows the parent again, and
+ * the siblings that were under it */
+static void redraw_parent_area(tt_window *child, RECT r)
+{
+    tt_window *p = (child->style & WS_CHILD) ? tt_window_get(child->parent) : nullptr;
+    if (!p || r.right <= r.left || r.bottom <= r.top) return;
+    pixman_region32_t g; pixman_region32_init_rect(&g, r.left, r.top, (unsigned)(r.right - r.left), (unsigned)(r.bottom - r.top));
+    redraw_locked(p, &g, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_);
+    pixman_region32_fini(&g);
+}
+bool tt_window_take_update(tt_window *w, pixman_region32_t *out, bool *erase)
+{
+    pthread_mutex_lock(&upd_lock);
+    if (w->update) pixman_region32_copy(out, w->update); else pixman_region32_clear(out);
+    *erase = w->erase_pending;
+    w->erase_pending = false; w->internal_paint = false;
+    if (w->update) pixman_region32_clear(w->update);
+    upd_changed(w);
+    pthread_mutex_unlock(&upd_lock);
+    return pixman_region32_not_empty(out);
+}
+static void client_origin(tt_window *w, LONG *x, LONG *y);
+/* screen rectangles of a window and of its client area */
+static RECT screen_window_rect(tt_window *w)
+{
+    RECT r = w->rect;
+    if (tt_window *p = (w->style & WS_CHILD) ? tt_window_get(w->parent) : nullptr) { LONG x, y; client_origin(p, &x, &y); r.left += x; r.right += x; r.top += y; r.bottom += y; }
+    return r;
+}
+static RECT screen_client_rect(tt_window *w)
+{
+    LONG x, y; client_origin(w, &x, &y);
+    return { x, y, x + client_w(w), y + client_h(w) };
+}
+static void sub_rect(pixman_region32_t *r, const RECT &x)
+{
+    if (x.right <= x.left || x.bottom <= x.top) return;
+    pixman_region32_t t; pixman_region32_init_rect(&t, x.left, x.top, (unsigned)(x.right - x.left), (unsigned)(x.bottom - x.top));
+    pixman_region32_subtract(r, r, &t);
+    pixman_region32_fini(&t);
+}
+/* without the visible children of `parent` (all of them, or those above `below`) */
+static void sub_windows(pixman_region32_t *r, tt_window *parent, const tt_window *below)
+{
+    for (tt_window *s : visible_children(parent)) {
+        if (s == below || (below && s->zorder >= below->zorder)) continue;
+        sub_rect(r, screen_window_rect(s));
     }
-    pthread_mutex_unlock(&win_lock);
-    if (root->thread) tt_thread_wake(root->thread);
+}
+/* What a window DC may draw on, in its toplevel's surface pixels: the window (or its client area),
+ * inside every ancestor's client area, without the siblings above it (DCX_CLIPSIBLINGS, then each
+ * ancestor's WS_CLIPSIBLINGS) and without its children (DCX_CLIPCHILDREN), as Windows clips. */
+void tt_window_visible_region(tt_window *w, bool whole, bool clip_children, bool clip_siblings, pixman_region32_t *out)
+{
+    RECT r = whole ? screen_window_rect(w) : screen_client_rect(w);
+    pixman_region32_init_rect(out, r.left, r.top, (unsigned)std::max(0L, (long)(r.right - r.left)), (unsigned)std::max(0L, (long)(r.bottom - r.top)));
+    if (clip_children) sub_windows(out, w, nullptr);
+    tt_window *c = w, *top = w;
+    for (int d = 0; d < 64 && (c->style & WS_CHILD); d++) {
+        tt_window *p = tt_window_get(c->parent);
+        if (!p) break;
+        if (d == 0 ? clip_siblings : (c->style & 0x04000000 /* WS_CLIPSIBLINGS */) != 0) sub_windows(out, p, c);
+        RECT pc = screen_client_rect(p);
+        pixman_region32_t t; pixman_region32_init_rect(&t, pc.left, pc.top, (unsigned)std::max(0L, (long)(pc.right - pc.left)), (unsigned)std::max(0L, (long)(pc.bottom - pc.top)));
+        pixman_region32_intersect(out, out, &t);
+        pixman_region32_fini(&t);
+        c = top = p;
+    }
+    RECT sr; tt_window_surface_rect(top, &sr);
+    pixman_region32_translate(out, -sr.left, -sr.top);
 }
 /* An overlay (a menu or tooltip drawn into its owner's surface) that hides, moves or goes away
  * leaves its pixels behind: the owner's toplevel, its children and the other overlays on it paint
@@ -781,7 +941,13 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
     call_wndproc(w, WM_DESTROY, 0, 0);
     call_wndproc(w, WM_NCDESTROY, 0, 0);
+    bool uncover = w->visible && (w->style & WS_CHILD);
     w->destroyed = true;
+    if (uncover) redraw_parent_area(w, w->rect);   /* its place shows the parent again */
+    pthread_mutex_lock(&upd_lock);
+    if (w->update) { pixman_region32_fini(w->update); delete w->update; w->update = NULL; }
+    w->needs_paint = false;
+    pthread_mutex_unlock(&upd_lock);
     { extern void tt_scroll_forget(HWND); tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
     { extern void tt_gl_window_destroyed(HWND); tt_gl_window_destroyed(w->hwnd); }   /* its EGL surface, before the Wayland one goes */
@@ -816,8 +982,8 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         if (show) sync_backend(w);
         tt_wl_show(w->wl, show);
     }
-    if (show && !was) { w->needs_ncpaint = true; mark_needs_paint(w); }
-    if (show != was && (w->style & WS_CHILD)) redraw_tree(show ? w : tt_window_get(w->parent));   /* what it covers or uncovers */
+    if (show && !was) redraw_tree(w);                                      /* it and its children */
+    if (!show && was && (w->style & WS_CHILD)) redraw_parent_area(w, w->rect);   /* what it uncovers */
     bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ && !w->overlay && !w->wl_popup;
     if (show && !was && !(w->style & WS_CHILD) && activate) {
         HWND prev = active_hwnd;
@@ -1207,7 +1373,11 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
     if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL);
     else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
     if (changed) { if (w->visible) sync_backend(w); send_size_move(w); }
-    if (changed && (w->style & WS_CHILD) && w->visible && !(flags & SWP_NOREDRAW)) redraw_tree(tt_window_get(w->parent));   /* its old place */
+    bool moved = old.left != w->rect.left || old.top != w->rect.top;
+    if (changed && (w->style & WS_CHILD) && w->visible && !(flags & SWP_NOREDRAW)) {
+        redraw_parent_area(w, old);                                    /* its old place */
+        if (moved || resized) redraw_tree(w);                          /* no bits are copied: it paints at the new place */
+    }
     if (resized || (flags & SWP_FRAMECHANGED) || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
         w->needs_ncpaint = true;
         if (!(flags & SWP_NOREDRAW)) mark_needs_paint(w);
@@ -1254,28 +1424,88 @@ static WINAPI BOOL tt_ReleaseCapture(void) { capture_hwnd = NULL; return TRUE; }
 static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
 static WINAPI BOOL tt_FlashWindow(HWND h, BOOL b) { (void)h; (void)b; return TRUE; }
 static WINAPI BOOL tt_FlashWindowEx(void *f) { (void)f; return TRUE; }
-static WINAPI BOOL tt_UpdateWindow(HWND h) { tt_window *w = tt_window_get(h); if (w && w->needs_paint) { w->needs_paint = false; call_wndproc(w, WM_PAINT, 0, 0); } return TRUE; }
-/* without WS_CLIPCHILDREN the parent's painting covers its children: they are invalid too, as on Windows */
-static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
+/* RDW_UPDATENOW / RDW_ERASENOW, UpdateWindow: the window (and, as the flags say, its children) gets
+ * WM_NCPAINT, WM_ERASEBKGND and WM_PAINT now, the parent before its children. Window DCs released
+ * meanwhile present once at the end: the screen never shows the parent drawn over its children
+ * before they paint again. */
+static __thread uint32_t paint_seq;   /* BeginPaint calls of this thread (DispatchMessage's WM_PAINT check) */
+void tt_window_painted(void) { paint_seq++; }
+static void update_now(tt_window *w, UINT f, int depth = 0)
 {
-    (void)r; (void)e;
+    if (!w || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
+    if (f & RDW_UPDATENOW_) {
+        if (w->needs_paint) send_message(w->hwnd, WM_PAINT, 0, 0);
+        else if (w->needs_ncpaint) { w->needs_ncpaint = false; send_message(w->hwnd, 0x0085 /* WM_NCPAINT */, 1, 0); }
+    } else if (f & RDW_ERASENOW_) {
+        if (w->needs_ncpaint) { w->needs_ncpaint = false; send_message(w->hwnd, 0x0085, 1, 0); }
+        if (w->erase_pending && w->thread == tt_ensure_thread()) {
+            /* the background of the update region, which stays invalid for the WM_PAINT */
+            typedef HDC (WINAPI *gdcex_t)(HWND, HANDLE, DWORD); typedef int (WINAPI *rdc_t)(HWND, HDC);
+            static gdcex_t gdcex = (gdcex_t)tt_builtin_lookup("user32", "GetDCEx"); static rdc_t rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
+            w->erase_pending = false;
+            if (HDC dc = gdcex(w->hwnd, nullptr, 0x10000 /* DCX_USESTYLE */ | 0x200 /* DCX_INTERSECTUPDATE */)) {
+                if (send_message(w->hwnd, WM_ERASEBKGND, (WPARAM)dc, 0) == 0) w->erase_pending = true;   /* not erased: BeginPaint says fErase */
+                rdc(w->hwnd, dc);
+            }
+        }
+    }
+    if (f & RDW_NOCHILDREN_) return;
+    if (!(f & RDW_ALLCHILDREN_) && (w->style & 0x02000000 /* WS_CLIPCHILDREN */)) return;
+    for (tt_window *c : visible_children(w)) update_now(c, f, depth + 1);
+}
+/* GetUpdateRect/GetUpdateRgn (controls.cpp): a copy of the update region; erase: WM_ERASEBKGND now */
+bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
+{
     tt_window *w = tt_window_get(h);
-    if (!w) return h ? FALSE : TRUE;
-    if (!(w->style & 0x02000000 /* WS_CLIPCHILDREN */)) redraw_tree(w), w->needs_ncpaint = false;
-    else { mark_needs_paint(w); tt_thread_wake(w->thread); }
+    if (!w) return false;
+    if (erase && w->erase_pending) update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
+    pthread_mutex_lock(&upd_lock);
+    if (w->update) pixman_region32_copy(out, w->update); else pixman_region32_clear(out);
+    pthread_mutex_unlock(&upd_lock);
+    return true;
+}
+static void update_now_batched(tt_window *w, UINT f)
+{
+    tt_gdi_defer(true);
+    update_now(w, f);
+    tt_gdi_defer(false);
+}
+static WINAPI BOOL tt_UpdateWindow(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    update_now_batched(w, RDW_UPDATENOW_ | RDW_ALLCHILDREN_);
     return TRUE;
 }
-static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r) { (void)r; tt_window *w = tt_window_get(h); if (w) w->needs_paint = false; return TRUE; }
+/* RedrawWindow: rect (client coordinates) or rgn (an HRGN, client coordinates) or the whole window */
 static WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
 {
-    (void)rgn;
-    tt_window *w = tt_window_get(h);
-    if (!w) return FALSE;
-    if (!(f & 0x0001 /* RDW_INVALIDATE */)) return TRUE;
-    if ((f & 0x0080 /* RDW_ALLCHILDREN */) || (!(f & 0x0040 /* RDW_NOCHILDREN */) && !(w->style & 0x02000000))) redraw_tree(w);
-    else { mark_needs_paint(w); tt_thread_wake(w->thread); }
-    if (!(f & 0x0400 /* RDW_FRAME */)) w->needs_ncpaint = false;
+    tt_window *w = h ? tt_window_get(h) : tt_window_get(tt_GetDesktopWindow());
+    if (!w) {
+        if (!h) return TRUE;   /* the desktop: nothing of ours to paint */
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    pixman_region32_t g; bool have = false;
+    pixman_region32_init(&g);
+    if (rgn) have = tt_gdi_region_get((HANDLE)rgn, &g);
+    else if (r) { if (r->right > r->left && r->bottom > r->top) pixman_region32_init_rect(&g, r->left, r->top, (unsigned)(r->right - r->left), (unsigned)(r->bottom - r->top)); have = true; }
+    if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_)) {
+        if (!have || pixman_region32_not_empty(&g)) redraw_locked(w, have ? &g : nullptr, f);
+    }
+    pixman_region32_fini(&g);
+    if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) update_now_batched(w, f);
     return TRUE;
+}
+static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
+{
+    if (!h) return TRUE;   /* NULL: Windows repaints every window; nothing here draws on the desktop */
+    return tt_RedrawWindow(h, r, NULL, RDW_INVALIDATE_ | (e ? RDW_ERASE_ : 0));
+}
+static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r)
+{
+    if (!h) return TRUE;
+    return tt_RedrawWindow(h, r, NULL, RDW_VALIDATE_ | RDW_NOCHILDREN_);
 }
 struct WINDOWPLACEMENT_ { UINT length, flags, showCmd; POINT ptMinPosition, ptMaxPosition; RECT rcNormalPosition; };
 static_assert(sizeof(WINDOWPLACEMENT_) == 44);
@@ -1385,7 +1615,7 @@ static WINAPI void tt_PostQuitMessage(int code) { struct tt_msgq *q = my_queue()
 static uint64_t now_ms(void) { return tt_monotonic_100ns() / 10000; }
 
 /* fetch the next message; returns false if nothing available */
-static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr)
+static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw)
 {
     if (hw) *hw = false;
     struct tt_msgq *q = my_queue();
@@ -1438,12 +1668,39 @@ paint:
         for (int i = 1; i < MAX_WINDOWS; i++) {
             tt_window *w = windows[i];
             if (w && !w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w) && (!filter || filter == (HWND)(LONG_PTR)-1 || filter == w->hwnd)) {
+                if (!filter || filter == (HWND)(LONG_PTR)-1)
+                    for (tt_window *p = w; (p->style & WS_CHILD) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
+                        if (p->needs_paint) w = p;
                 *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
             }
         }
     return false;
+}
+
+/* A paint batch: from the first WM_PAINT a thread retrieves until no window of the thread needs
+ * painting any more (or the queue is empty), window DCs released meanwhile present together (gdi.cpp,
+ * tt_gdi_defer). One WM_PAINT with nothing after it presents at the next retrieval, without delay. */
+static __thread bool paint_batch;
+static bool paint_pending(struct tt_msgq *q)
+{
+    if (!__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) return false;
+    for (int i = 1; i < MAX_WINDOWS; i++) {
+        tt_window *w = windows[i];
+        if (w && !w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
+    }
+    return false;
+}
+static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr)
+{
+    bool hwl = false;
+    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl);
+    if (hw) *hw = hwl;
+    if (r && out->message == WM_PAINT) {
+        if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
+    } else if (paint_batch && (!r || !paint_pending(my_queue()))) { paint_batch = false; tt_gdi_defer(false); }
+    return r;
 }
 
 static int64_t next_timer_ms(void)
@@ -1488,6 +1745,12 @@ static WINAPI DWORD tt_TitaniaWlFramePixel(HWND h, int x, int y)
 {
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
     return w && w->wl ? tt_wl_test_frame_pixel(w->wl, x, y) : 0xFFFFFFFF;
+}
+/* test hook: the frames committed to a toplevel since the last call (probe pixel, damage) */
+static WINAPI int tt_TitaniaWlTestFrames(HWND h, int x, int y, DWORD *px, RECT *damage, int max)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    return w && w->wl ? tt_wl_test_frames(w->wl, x, y, (uint32_t *)px, damage, max) : -1;
 }
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
 static ULONG_PTR injected_extra;                      /* dwExtraInfo of the last SendInput event (GetMessageExtraInfo) */
@@ -1543,8 +1806,10 @@ static WINAPI LRESULT tt_DispatchMessageW(const MSG *m)
     if (m->message == WM_TIMER && m->lParam) { ((void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam)(m->hwnd, WM_TIMER, m->wParam, msg_time()); return 0; }
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return 0;
+    if (m->message != WM_PAINT) return call_wndproc(w, m->message, m->wParam, m->lParam);
+    uint32_t seq = paint_seq;
     LRESULT r = call_wndproc(w, m->message, m->wParam, m->lParam);
-    if (m->message == WM_PAINT) w->needs_paint = false;   /* if the app did not BeginPaint */
+    if (seq == paint_seq && (w = tt_window_get(m->hwnd))) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */
     return r;
 }
 
@@ -1577,6 +1842,7 @@ void tt_nc_paint(HWND h);
 LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool tt_nc_syscommand(HWND h, WPARAM wp, LPARAM lp);
 bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp);
+static WPARAM mouse_keys(void);
 static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     tt_window *w = tt_window_get(h);
@@ -1679,7 +1945,7 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
         tt_window *w = tt_window_get(h);
         if (!w) return 0;
         w->no_redraw = !wp;
-        if (wp) { if (w->visible) w->style |= WS_VISIBLE; if (w->needs_paint) mark_needs_paint(w); }
+        if (wp) { if (w->visible) w->style |= WS_VISIBLE; pthread_mutex_lock(&upd_lock); upd_changed(w); pthread_mutex_unlock(&upd_lock); }
         else w->style &= ~WS_VISIBLE;
         return 0;
     }
@@ -3573,7 +3839,8 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
-TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel))
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
+    TT_X(TitaniaWlTestFrames))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
@@ -3721,20 +3988,8 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
     if (from == to || !thread_exists(from) || !thread_exists(to)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_InvalidateRgn(HWND h, HANDLE rgn, BOOL erase)
-{
-    if (h && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    RECT box, *r = NULL;
-    typedef int (WINAPI *grb_t)(HANDLE, RECT *);
-    if (rgn && ((grb_t)tt_builtin_lookup("gdi32", "GetRgnBox"))(rgn, &box)) r = &box;
-    return tt_InvalidateRect(h, r, erase);
-}
-static WINAPI BOOL tt_ValidateRgn(HWND h, HANDLE rgn)
-{
-    if (h && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    (void)rgn;
-    return tt_ValidateRect(h, NULL);
-}
+static WINAPI BOOL tt_InvalidateRgn(HWND h, HANDLE rgn, BOOL erase) { return tt_RedrawWindow(h, NULL, rgn, RDW_INVALIDATE_ | (erase ? RDW_ERASE_ : 0)); }
+static WINAPI BOOL tt_ValidateRgn(HWND h, HANDLE rgn) { return tt_RedrawWindow(h, NULL, rgn, RDW_VALIDATE_ | RDW_NOCHILDREN_); }
 /* SubtractRect: a minus b when the rest is still a rectangle, else a itself */
 static WINAPI BOOL tt_SubtractRect(RECT *d, const RECT *a, const RECT *b)
 {

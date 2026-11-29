@@ -8,10 +8,13 @@
  *    hidden window's new xdg_surface must not get a buffer before its first configure: KWin ended
  *    the connection with "attached a buffer before configure event").
  *  - "combo N": a dialog-like window with a drop-down list combo above a coloured panel; the list
- *    opens and closes and the window stays N ms for a screenshot: the panel is whole again. */
+ *    opens and closes and the window stays N ms for a screenshot: the panel is whole again.
+ * and from 4Classic's launcher: update regions (the erase and the paint touch only what was
+ * invalidated, WS_CLIPCHILDREN/WS_CLIPSIBLINGS), only finished frames presented (frame hook). */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+#include <commctrl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -181,6 +184,206 @@ static void test_held_buffers(void)
     DestroyWindow(top);
 }
 
+/* ---- update regions: what InvalidateRect/RedrawWindow mark, what BeginPaint erases and clips to */
+static int erases, erase_paints;
+static RECT last_paint;
+static int paint_twice;   /* WM_PAINT calls BeginPaint/EndPaint a second time, as MFC's CDialog::OnPaint + Default() do */
+static LRESULT CALLBACK region_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_ERASEBKGND) {
+        erases++;
+        RECT r; GetClientRect(h, &r);
+        HBRUSH b = CreateSolidBrush(RGB(0xFF, 0, 0));   /* the "erased" colour */
+        FillRect((HDC)w, &r, b); DeleteObject(b);
+        return 1;
+    }
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        last_paint = ps.rcPaint;
+        if (ps.fErase) erase_paints++;
+        RECT r; GetClientRect(h, &r);
+        HBRUSH b = CreateSolidBrush((COLORREF)GetWindowLongPtrW(h, GWLP_USERDATA));
+        FillRect(dc, &r, b); DeleteObject(b);
+        EndPaint(h, &ps);
+        if (paint_twice) { BeginPaint(h, &ps); last_paint = ps.rcPaint; EndPaint(h, &ps); }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static HWND region_win(DWORD style, HWND parent, COLORREF c, int x, int y, int w, int h)
+{
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = region_proc; wc.lpszClassName = L"RepaintRegion";
+    RegisterClassW(&wc);
+    HWND r = CreateWindowExW(0, L"RepaintRegion", NULL, style, x, y, w, h, parent, NULL, NULL, NULL);
+    SetWindowLongPtrW(r, GWLP_USERDATA, (LONG_PTR)c);
+    return r;
+}
+static COLORREF px(HWND h, int x, int y) { HDC dc = GetDC(h); COLORREF c = GetPixel(dc, x, y); ReleaseDC(h, dc); return c; }
+static void fill(HWND h, COLORREF c) { HDC dc = GetDC(h); RECT r; GetClientRect(h, &r); HBRUSH b = CreateSolidBrush(c); FillRect(dc, &r, b); DeleteObject(b); ReleaseDC(h, dc); }
+
+static void test_update_region(void)
+{
+    const COLORREF blue = RGB(0, 0, 0xFF), green = RGB(0, 0xFF, 0), grey = RGB(0x80, 0x80, 0x80);
+    HWND top = region_win(WS_POPUP | WS_VISIBLE, NULL, blue, 0, 0, 200, 150);
+    pump(); pump();
+    RECT r, u;
+    /* InvalidateRect with a rectangle: the update region is that rectangle, BeginPaint's rcPaint too,
+     * and the erase and the paint touch nothing else (bug: Titania repainted and erased the whole
+     * window for every invalidation; 4Classic's launcher flickered all over at each progress step) */
+    fill(top, grey); pump();
+    SetRect(&r, 10, 20, 50, 60);
+    CHECK(InvalidateRect(top, &r, TRUE));
+    CHECK(GetUpdateRect(top, &u, FALSE) && EqualRect(&u, &r));
+    HRGN rgn = CreateRectRgn(0, 0, 0, 0);
+    CHECK(GetUpdateRgn(top, rgn, FALSE) == SIMPLEREGION);
+    erases = 0; pump();
+    CHECK(erases == 1 && EqualRect(&last_paint, &r));
+    CHECK(px(top, 30, 40) == blue && px(top, 100, 100) == grey && px(top, 9, 40) == grey);
+    CHECK(!GetUpdateRect(top, &u, FALSE) && IsRectEmpty(&u));
+    CHECK(GetUpdateRgn(top, rgn, FALSE) == NULLREGION);
+    /* two rectangles: a complex region; ValidateRect takes one of them away */
+    RECT r2 = { 100, 100, 120, 120 };
+    InvalidateRect(top, &r, FALSE); InvalidateRect(top, &r2, FALSE);
+    CHECK(GetUpdateRgn(top, rgn, FALSE) == COMPLEXREGION);
+    CHECK(ValidateRect(top, &r));
+    CHECK(GetUpdateRect(top, &u, FALSE) && EqualRect(&u, &r2));
+    /* bErase FALSE: no WM_ERASEBKGND, fErase FALSE */
+    erases = erase_paints = 0; pump();
+    CHECK(erases == 0 && erase_paints == 0 && EqualRect(&last_paint, &r2));
+    /* InvalidateRgn: the region itself */
+    HRGN two = CreateRectRgn(0, 0, 10, 10), b = CreateRectRgn(60, 60, 70, 70);
+    CombineRgn(two, two, b, RGN_OR);
+    fill(top, grey);
+    CHECK(InvalidateRgn(top, two, TRUE));
+    pump();
+    CHECK(px(top, 5, 5) == blue && px(top, 65, 65) == blue && px(top, 30, 30) == grey);
+    DeleteObject(two); DeleteObject(b);
+    /* a second BeginPaint in the same WM_PAINT finds nothing to paint and erases nothing (bug: it
+     * erased the whole window again after the first one had painted it, and that frame was shown) */
+    paint_twice = 1; erases = 0;
+    InvalidateRect(top, NULL, TRUE); pump();
+    CHECK(erases == 1 && IsRectEmpty(&last_paint) && px(top, 100, 100) == blue);
+    paint_twice = 0;
+    /* RDW_INTERNALPAINT: a WM_PAINT with an empty update region; RDW_VALIDATE|RDW_NOINTERNALPAINT cancels it */
+    SetRect(&last_paint, 1, 1, 2, 2);
+    CHECK(RedrawWindow(top, NULL, NULL, RDW_INTERNALPAINT)); pump();
+    CHECK(IsRectEmpty(&last_paint));
+    SetRect(&last_paint, 1, 1, 2, 2);
+    RedrawWindow(top, NULL, NULL, RDW_INTERNALPAINT); RedrawWindow(top, NULL, NULL, RDW_VALIDATE | RDW_NOINTERNALPAINT); pump();
+    CHECK(last_paint.left == 1);
+    /* RDW_ERASENOW erases at once and leaves the paint for later; RDW_UPDATENOW paints at once */
+    erases = 0; SetRect(&last_paint, 1, 1, 2, 2);
+    RedrawWindow(top, &r, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
+    CHECK(erases == 1 && last_paint.left == 1 && px(top, 30, 40) == RGB(0xFF, 0, 0));
+    erases = 0;
+    RedrawWindow(top, NULL, NULL, RDW_UPDATENOW);
+    CHECK(erases == 0 && EqualRect(&last_paint, &r) && px(top, 30, 40) == blue);
+    /* failures: no such window, no region handle */
+    SetLastError(0);
+    CHECK(!InvalidateRect((HWND)0xdead0, &r, TRUE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0);
+    CHECK(!GetUpdateRect((HWND)0xdead0, &u, FALSE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(GetUpdateRgn(top, (HRGN)0xdead0, FALSE) == ERROR);
+    CHECK(!ValidateRect((HWND)0xdead0, NULL));
+
+    /* WS_CLIPCHILDREN: the parent's erase and paint leave the child alone; without it they cover the
+     * child, and the child paints again */
+    HWND child = region_win(WS_CHILD | WS_VISIBLE, top, green, 40, 40, 60, 40);
+    pump();
+    SetWindowLongW(top, GWL_STYLE, GetWindowLongW(top, GWL_STYLE) | WS_CLIPCHILDREN);
+    erases = 0; InvalidateRect(top, NULL, TRUE);
+    CHECK(!GetUpdateRect(child, NULL, FALSE));
+    pump();
+    CHECK(px(top, 50, 50) == green && px(top, 10, 10) == blue);
+    SetWindowLongW(top, GWL_STYLE, GetWindowLongW(top, GWL_STYLE) & ~WS_CLIPCHILDREN);
+    SetRect(&r, 0, 0, 60, 60);   /* half over the child */
+    InvalidateRect(top, &r, TRUE);
+    CHECK(GetUpdateRect(child, &u, FALSE) && u.left == 0 && u.top == 0 && u.right == 20 && u.bottom == 20);   /* in the child's coordinates */
+    pump();
+    CHECK(px(top, 50, 50) == green && px(top, 90, 70) == green);
+    /* GetDC clips the children away with WS_CLIPCHILDREN only */
+    SetWindowLongW(top, GWL_STYLE, GetWindowLongW(top, GWL_STYLE) | WS_CLIPCHILDREN);
+    fill(top, grey);
+    CHECK(px(top, 50, 50) == green && px(top, 10, 10) == grey);
+    SetWindowLongW(top, GWL_STYLE, GetWindowLongW(top, GWL_STYLE) & ~WS_CLIPCHILDREN);
+    /* WS_CLIPSIBLINGS: a child does not draw over the sibling above it */
+    HWND over = region_win(WS_CHILD | WS_VISIBLE, top, RGB(0xFF, 0xFF, 0), 70, 50, 50, 50);   /* created last: below `child` */
+    SetWindowPos(over, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);                         /* now above it */
+    pump();
+    SetWindowLongW(child, GWL_STYLE, GetWindowLongW(child, GWL_STYLE) | WS_CLIPSIBLINGS);
+    fill(child, grey);
+    CHECK(px(top, 80, 60) == RGB(0xFF, 0xFF, 0) && px(top, 50, 50) == grey);
+    SetWindowLongW(child, GWL_STYLE, GetWindowLongW(child, GWL_STYLE) & ~WS_CLIPSIBLINGS);
+    fill(child, grey);
+    CHECK(px(top, 80, 60) == grey);   /* without the style it may */
+    DestroyWindow(over);
+    /* RDW_UPDATENOW paints the parent before its children, synchronously */
+    InvalidateRect(child, NULL, TRUE); InvalidateRect(top, NULL, TRUE);
+    RedrawWindow(top, NULL, NULL, RDW_UPDATENOW | RDW_ALLCHILDREN);
+    CHECK(!GetUpdateRect(top, NULL, FALSE) && !GetUpdateRect(child, NULL, FALSE) && px(top, 50, 50) == green && px(top, 10, 10) == blue);
+    DeleteObject(rgn);
+    DestroyWindow(top);
+}
+
+/* ---- presentation: only finished frames reach the screen. The launcher's pattern: a dialog without
+ * WS_CLIPCHILDREN whose WM_ERASEBKGND paints red, a child painted green over it, and on every
+ * progress step RedrawWindow(dialog, rect over the child, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN
+ * | RDW_UPDATENOW) or an InvalidateRect the message loop paints. Every frame committed to the surface
+ * shows the child green: the erased, not yet painted state is never presented. */
+typedef int (WINAPI *frames_t)(HWND, int, int, DWORD *, RECT *, int);
+static void test_finished_frames(void)
+{
+    frames_t frames = (frames_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestFrames");
+    HWND top = region_win(WS_POPUP | WS_VISIBLE, NULL, RGB(0, 0, 0xFF), 0, 0, 240, 160);
+    HWND bar = region_win(WS_CHILD | WS_VISIBLE, top, RGB(0, 0xFF, 0), 20, 100, 200, 20);
+    wait_ms(300);
+    if (!frames || frames(top, 30, 110, NULL, NULL, 0) < 0) { printf("repaint: no frame hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(top); return; }
+    DWORD pix[64]; RECT dmg[64];
+    RECT area = { 10, 95, 230, 125 };
+    int n, red = 0;
+    /* RDW_UPDATENOW: one frame per step, damage only the invalidated area */
+    for (int i = 0; i < 20; i++) {
+        RedrawWindow(top, &area, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        Sleep(5);
+    }
+    n = frames(top, -1, 0, pix, dmg, 64);
+    for (int i = 0; i < n && i < 64; i++) if (pix[i] != 0x00FF00) red++;
+    CHECK(n >= 1 && n <= 20);
+    CHECK(red == 0);   /* bug: the dialog's erase was presented before the child painted again */
+    for (int i = 0; i < n && i < 64; i++) CHECK(dmg[i].left >= 10 && dmg[i].top >= 95 && dmg[i].right <= 230 && dmg[i].bottom <= 125);
+    /* the message loop paints: parent and child in one batch, one frame */
+    red = 0;
+    for (int i = 0; i < 10; i++) { InvalidateRect(top, NULL, TRUE); pump(); }
+    n = frames(top, -1, 0, pix, dmg, 64);
+    for (int i = 0; i < n && i < 64; i++) if (pix[i] != 0x00FF00) red++;
+    CHECK(n >= 1 && n <= 10 && red == 0);
+    /* MFC's double BeginPaint does not present an erased dialog */
+    paint_twice = 1; red = 0;
+    for (int i = 0; i < 10; i++) RedrawWindow(top, &area, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    n = frames(top, -1, 0, pix, dmg, 64);
+    for (int i = 0; i < n && i < 64; i++) if (pix[i] != 0x00FF00) red++;
+    CHECK(n >= 1 && red == 0);
+    paint_twice = 0;
+    /* a single paint is presented when the queue is empty again (no added frame of latency) */
+    wait_ms(100); frames(top, -1, 0, NULL, NULL, 0);
+    InvalidateRect(bar, NULL, FALSE);
+    MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    wait_ms(100);   /* the compositor may still hold the buffers: the frame is committed on their release */
+    CHECK(frames(top, -1, 0, NULL, NULL, 0) == 1);
+    /* a progress bar step repaints only the stretch that changed */
+    void (WINAPI *init_cc)(void) = (void (WINAPI *)(void))GetProcAddress(LoadLibraryW(L"comctl32.dll"), "InitCommonControls");
+    if (init_cc) init_cc();
+    HWND pb = CreateWindowExW(0, L"msctls_progress32", NULL, WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 20, 20, 200, 20, top, NULL, NULL, NULL);
+    SendMessageW(pb, PBM_SETPOS, 50, 0);
+    wait_ms(100);
+    frames(top, -1, 0, NULL, NULL, 0);
+    SendMessageW(pb, PBM_SETPOS, 60, 0);
+    wait_ms(100);   /* a frame the compositor's held buffers delayed */
+    n = frames(top, -1, 0, pix, dmg, 64);
+    CHECK(n == 1 && dmg[0].right - dmg[0].left < 40 && dmg[0].left >= 110);   /* not the whole 200-pixel bar */
+    DestroyWindow(top);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "reshow")) return reshow();
@@ -188,6 +391,8 @@ int main(int argc, char **argv)
     test_invalidation();
     test_key_focus();
     test_held_buffers();
+    test_update_region();
+    test_finished_frames();
     if (!fails) printf("REPAINT OK\n");
     return fails;
 }

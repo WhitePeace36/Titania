@@ -227,6 +227,21 @@ to step host frames with their DWARF CFI (roadmap).
   non-client area), WM_PARENTNOTIFY, WM_MOUSEACTIVATE (MA_* activate the toplevel and may eat the
   click), WM_SETCURSOR before every message (DefWindowProc asks the parent, then sets the class or
   sizing cursor; only cursor changes reach `wp_cursor_shape`/the cursor surface).
+- **Painting** follows Windows' update regions: InvalidateRect/Rgn and RedrawWindow add to a window's
+  region (children without WS_CLIPCHILDREN, or with RDW_ALLCHILDREN, get the part over them),
+  ValidateRect/Rgn and BeginPaint take from it, and BeginPaint clips its DC to it: WM_ERASEBKGND (sent
+  only when an erase was asked for) and the paint touch nothing else, a second BeginPaint in the same
+  WM_PAINT gets an empty region. Window DCs are clipped like Windows' (ancestors' client areas,
+  DCX_CLIPCHILDREN/DCX_CLIPSIBLINGS from the style). WM_PAINT goes to the parent before its children;
+  RDW_UPDATENOW/ERASENOW and UpdateWindow paint synchronously.
+- **Finished frames only.** DWM composes what windows have finished drawing; Titania gets the same by
+  batching presentation: while a thread retrieves WM_PAINTs one after the other (until none of its
+  windows needs painting or the queue is empty) and during RDW_UPDATENOW/UpdateWindow, window DCs
+  released are not presented one by one; their damage collects per toplevel and is committed once at
+  the end. A parent erased and drawn over its children is never on screen before they paint again
+  (4Classic's launcher flickered all over at each progress step). A single paint is presented at the
+  next message retrieval, a batch running longer than a frame presents anyway. Damage stays as small as
+  the paint (BeginPaint's clip) and adds up over frames held back while the compositor holds every buffer.
 - **Clipboard** (`src/clipboard.cpp`, `wl_data_device` in `src/wayland.cpp`): the Windows clipboard is the
   Wayland selection. Our formats are offered as MIME types (UTF-8 text with LF, `image/png` and
   `image/bmp` for DIBs and bitmaps, `text/uri-list` for CF_HDROP, `application/x-titania-cf;...` for
@@ -388,7 +403,8 @@ the factory. The effects framework and the shader compiler entry points return `
   pixel-centre rule.
 - pixman provides regions and HALFTONE filtering. Text uses FreeType and fontconfig.
 - A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
-  the toplevel; the runner checks the pixels with a Weston screenshot.
+  the toplevel (in batches, see §6 "Finished frames only"); the runner checks the pixels with a
+  Weston screenshot, `tests/repaint.c` every committed frame through the TitaniaWlTestFrames hook.
 
 ### 32-bit programs (`make all32`, `src/seh32.cpp`)
 

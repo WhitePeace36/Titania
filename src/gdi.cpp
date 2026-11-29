@@ -735,6 +735,7 @@ static void dc_free(gdi_dc *dc)
 {
     for (gdi_dcstate &s : dc->saved) state_release(s);
     dc->saved.clear();
+    if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
     if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface); }
     state_release(dc->s);
     destroy(dc);
@@ -1086,6 +1087,15 @@ void gdi_end(gdi_dc *dc, const RECT *changed)
 void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1)
 {
     if (!dc->surface || !dc->surface->window_surface) return;
+    /* only what the DC can reach changed (a BeginPaint DC: the update region); the damage sent to the
+     * compositor stays as small as the paint */
+    x0 = std::max<int>(x0, dc->origin.x + dc->vis.left); y0 = std::max<int>(y0, dc->origin.y + dc->vis.top);
+    x1 = std::min<int>(x1, dc->origin.x + dc->vis.right); y1 = std::min<int>(y1, dc->origin.y + dc->vis.bottom);
+    if (dc->visrgn) {
+        pixman_box32_t *e = pixman_region32_extents(dc->visrgn);
+        x0 = std::max(x0, e->x1); y0 = std::max(y0, e->y1); x1 = std::min(x1, e->x2); y1 = std::min(y1, e->y2);
+    }
+    if (x0 >= x1 || y0 >= y1) return;
     if (!dc->has_dirty) { dc->dirty = { x0, y0, x1, y1 }; dc->has_dirty = true; return; }
     dc->dirty.left = std::min<LONG>(dc->dirty.left, x0); dc->dirty.top = std::min<LONG>(dc->dirty.top, y0);
     dc->dirty.right = std::max<LONG>(dc->dirty.right, x1); dc->dirty.bottom = std::max<LONG>(dc->dirty.bottom, y1);
@@ -1096,6 +1106,7 @@ void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out)
     int x0 = std::max<int>(0, dc->origin.x + dc->vis.left), y0 = std::max<int>(0, dc->origin.y + dc->vis.top);
     int x1 = std::min<int>(sw, dc->origin.x + dc->vis.right), y1 = std::min<int>(sh, dc->origin.y + dc->vis.bottom);
     pixman_region32_init_rect(out, x0, y0, (unsigned)std::max(0, x1 - x0), (unsigned)std::max(0, y1 - y0));
+    if (dc->visrgn) pixman_region32_intersect(out, out, dc->visrgn);   /* window DCs: children, siblings, the update region */
     if (dc->s.clip) {
         pixman_region32_t c;
         pixman_region32_init(&c);
@@ -1628,7 +1639,7 @@ static WINAPI BOOL tt_RectVisible(HDC h, const RECT *lr)
 /* ------------------------------------------------------------------ window surfaces and window DCs */
 
 namespace {
-struct surface_entry { HWND top; gdi_bitmap *bmp; };
+struct surface_entry { HWND top; gdi_bitmap *bmp; RECT pending; bool has_pending; uint64_t since; };   /* damage not presented yet, since when */
 std::vector<surface_entry> surfaces;
 std::vector<std::pair<HWND, HDC>> own_dcs;   /* CS_OWNDC / CS_CLASSDC windows keep their DC */
 }
@@ -1672,7 +1683,7 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
     b->window_surface = true; b->stock = true;
     uint32_t *px = (uint32_t *)b->top;
     for (long i = 0; i < (long)cw * ch; i++) px[i] = 0xFFFFFF;   /* a new window is white until painted */
-    surfaces.push_back({ top->hwnd, b });
+    surfaces.push_back({ top->hwnd, b, {}, false, 0 });
     return b;
 }
 void gdi_window_destroyed(tt_window *w);
@@ -1683,8 +1694,12 @@ void gdi_window_destroyed(tt_window *w)
     for (size_t i = 0; i < own_dcs.size(); i++) if (own_dcs[i].first == w->hwnd) { if (gdi_dc *dc = gdi_get_dc(own_dcs[i].second)) dc_free(dc); own_dcs.erase(own_dcs.begin() + (long)i); break; }
     for (size_t i = 0; i < surfaces.size(); i++) if (surfaces[i].top == w->hwnd) { free(surfaces[i].bmp->mem); delete surfaces[i].bmp; surfaces.erase(surfaces.begin() + (long)i); break; }
 }
-/* point a window DC at the window's place in its toplevel's surface */
-static bool place_window_dc(gdi_dc *dc)
+/* point a window DC at the window's place in its toplevel's surface, clipped as Windows clips it:
+ * inside the ancestors' client areas, without the children (DCX_CLIPCHILDREN) and the siblings above
+ * (DCX_CLIPSIBLINGS) */
+enum { DCX_WINDOW_ = 0x1, DCX_CLIPCHILDREN_ = 0x8, DCX_CLIPSIBLINGS_ = 0x10, DCX_EXCLUDERGN_ = 0x40, DCX_INTERSECTRGN_ = 0x80,
+       DCX_INTERSECTUPDATE_ = 0x200, DCX_USESTYLE_ = 0x10000 };
+static bool place_window_dc(gdi_dc *dc, DWORD flags)
 {
     tt_window *w = tt_window_get(dc->hwnd);
     if (!w) return false;
@@ -1700,20 +1715,87 @@ static bool place_window_dc(gdi_dc *dc)
         dc->origin = { cx - sr.left, cy - sr.top };
         dc->vis = { 0, 0, cw, ch };
     }
+    if (flags & DCX_USESTYLE_) {
+        flags &= ~(DWORD)(DCX_CLIPCHILDREN_ | DCX_CLIPSIBLINGS_);
+        if (w->style & 0x04000000 /* WS_CLIPSIBLINGS */) flags |= DCX_CLIPSIBLINGS_;
+        if (!dc->whole_window && (w->style & 0x02000000 /* WS_CLIPCHILDREN */)) flags |= DCX_CLIPCHILDREN_;
+    }
+    if (!dc->visrgn) { dc->visrgn = new pixman_region32_t; pixman_region32_init(dc->visrgn); }
+    pixman_region32_fini(dc->visrgn);
+    if (w->overlay && !(w->style & 0x40000000)) {   /* a menu drawn into its owner's surface: its own rectangle */
+        pixman_region32_init_rect(dc->visrgn, dc->origin.x + dc->vis.left, dc->origin.y + dc->vis.top, (unsigned)std::max(0L, (long)(dc->vis.right - dc->vis.left)), (unsigned)std::max(0L, (long)(dc->vis.bottom - dc->vis.top)));
+    } else tt_window_visible_region(w, dc->whole_window, flags & DCX_CLIPCHILDREN_, flags & DCX_CLIPSIBLINGS_, dc->visrgn);
+    if ((flags & DCX_INTERSECTUPDATE_) && !dc->whole_window) {   /* the update region (client coordinates) */
+        pixman_region32_t u; pixman_region32_init(&u);
+        if (w->update) pixman_region32_copy(&u, w->update);
+        pixman_region32_translate(&u, dc->origin.x, dc->origin.y);
+        pixman_region32_intersect(dc->visrgn, dc->visrgn, &u);
+        pixman_region32_fini(&u);
+    }
     return true;
+}
+/* Presentation. A window DC's drawing reaches the screen when it is released, but not while user32
+ * paints a batch (the WM_PAINTs a thread retrieves one after the other, RDW_UPDATENOW, UpdateWindow):
+ * then the damage collects per toplevel and goes out once, when the batch ends. Like DWM, which
+ * composes finished frames, the screen never shows a parent erased and drawn over its children before
+ * they paint again. A batch that runs longer than a frame presents anyway. */
+static __thread int defer_depth;
+static uint64_t mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
+static void flush_surface(surface_entry &e)
+{
+    if (!e.has_pending) return;
+    e.has_pending = false;
+    tt_window *top = tt_window_get(e.top);
+    if (!top || !top->wl) return;
+    gdi_bitmap *b = e.bmp;
+    if (tt_debug > 1) TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", top->hwnd, b->w, b->h, (long)e.pending.left, (long)e.pending.top, (long)e.pending.right, (long)e.pending.bottom);
+    tt_wl_present_surface(top->wl, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, &e.pending);
 }
 static void present(gdi_dc *dc)
 {
     if (!dc->has_dirty || !dc->surface || !dc->surface->window_surface) return;
     dc->has_dirty = false;
-    tt_window *w = tt_window_get(dc->hwnd);
-    tt_window *top = w ? toplevel_of(w) : nullptr;
-    if (!top || !top->wl) return;
-    gdi_bitmap *b = dc->surface;
-    if (tt_debug > 1) TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", top->hwnd, b->w, b->h, (long)dc->dirty.left, (long)dc->dirty.top, (long)dc->dirty.right, (long)dc->dirty.bottom);
-    tt_wl_present_surface(top->wl, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, &dc->dirty);
+    for (surface_entry &e : surfaces) {
+        if (e.bmp != dc->surface) continue;
+        if (!e.has_pending) { e.pending = dc->dirty; e.has_pending = true; e.since = mono_ms(); }
+        else {
+            e.pending.left = std::min(e.pending.left, dc->dirty.left); e.pending.top = std::min(e.pending.top, dc->dirty.top);
+            e.pending.right = std::max(e.pending.right, dc->dirty.right); e.pending.bottom = std::max(e.pending.bottom, dc->dirty.bottom);
+        }
+        if (defer_depth > 0 && mono_ms() - e.since < 16) return;
+        flush_surface(e);
+        return;
+    }
 }
-static HDC window_dc(HWND hwnd, bool whole)
+void tt_gdi_flush(void)
+{
+    gdi_guard g;
+    for (surface_entry &e : surfaces) flush_surface(e);
+}
+void tt_gdi_defer(bool on)
+{
+    if (on) { defer_depth++; return; }
+    if (defer_depth > 0 && --defer_depth == 0) tt_gdi_flush();
+}
+/* region handles for user32 (InvalidateRgn, RedrawWindow, GetUpdateRgn) */
+static gdi_region *get_region(HGDIOBJ h);
+bool tt_gdi_region_get(HANDLE rgn, pixman_region32_t *out)
+{
+    gdi_guard g;
+    gdi_region *r = get_region(rgn);
+    if (!r) return false;
+    pixman_region32_copy(out, &r->r);
+    return true;
+}
+bool tt_gdi_region_set(HANDLE rgn, const pixman_region32_t *in)
+{
+    gdi_guard g;
+    gdi_region *r = get_region(rgn);
+    if (!r) return false;
+    pixman_region32_copy(&r->r, (pixman_region32_t *)in);
+    return true;
+}
+static HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
 {
     gdi_guard g;
     if (!hwnd) {
@@ -1724,10 +1806,10 @@ static HDC window_dc(HWND hwnd, bool whole)
     tt_window *w = tt_window_get(hwnd);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     bool own = !whole && w->cls && (w->cls->style & (0x20 | 0x40));   /* CS_OWNDC, CS_CLASSDC */
-    if (own) for (auto &e : own_dcs) if (e.first == hwnd) { if (gdi_dc *dc = gdi_get_dc(e.second)) { place_window_dc(dc); return e.second; } }
+    if (own) for (auto &e : own_dcs) if (e.first == hwnd) { if (gdi_dc *dc = gdi_get_dc(e.second)) { place_window_dc(dc, flags); return e.second; } }
     gdi_dc *dc = new_dc(1);
     dc->hwnd = hwnd; dc->whole_window = whole;
-    place_window_dc(dc);
+    place_window_dc(dc, flags);
     HDC h = (HDC)gdi_add(dc);
     if (own) own_dcs.push_back({ hwnd, h });
     return h;
@@ -1736,8 +1818,8 @@ static WINAPI HDC tt_GetDC(HWND h) { return window_dc(h, false); }
 static WINAPI HDC tt_GetWindowDC(HWND h) { return window_dc(h, true); }
 static WINAPI HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
 {
-    HDC dc = window_dc(h, flags & 1 /* DCX_WINDOW */);
-    if (dc && clip && (flags & (0x80 | 0x10) /* DCX_INTERSECTRGN | DCX_EXCLUDERGN */)) tt_ExtSelectClipRgn(dc, clip, flags & 0x80 ? 1 : 4);
+    HDC dc = window_dc(h, flags & DCX_WINDOW_, flags);
+    if (dc && clip && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_))) tt_ExtSelectClipRgn(dc, clip, (flags & DCX_INTERSECTRGN_) ? 1 /* RGN_AND */ : 4 /* RGN_DIFF */);
     return dc;
 }
 static WINAPI int tt_ReleaseDC(HWND hwnd, HDC h)
@@ -1748,7 +1830,7 @@ static WINAPI int tt_ReleaseDC(HWND hwnd, HDC h)
     if (!dc) return 0;
     present(dc);
     if (dc->kind != 1 && dc->kind != 2) return 0;   /* memory DCs are deleted with DeleteDC */
-    for (auto &e : own_dcs) if (e.second == h) return 1;
+    for (auto &e : own_dcs) if (e.second == h) { place_window_dc(dc, DCX_USESTYLE_); return 1; }   /* EndPaint's clip ends with it */
     dc_free(dc);
     return 1;
 }
@@ -1768,20 +1850,36 @@ static WINAPI HWND tt_WindowFromDC(HDC h)
     return desktop ? ((HWND (WINAPI *)(void))tt_builtin_lookup("user32", "GetDesktopWindow"))() : w;
 }
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT_;
+void tt_window_painted(void);   /* user32.cpp */
+/* BeginPaint: the update region becomes the DC's clip and is validated; WM_NCPAINT if the frame is
+ * due, WM_ERASEBKGND only if an erase was asked for (it erases the update region, nothing else). */
 static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !ps) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     memset(ps, 0, sizeof *ps);
-    HDC dc = window_dc(h, false);
-    ps->hdc = dc;
-    int cw, ch; client_size(w, &cw, &ch);
-    ps->rcPaint = { 0, 0, cw, ch };
-    w->needs_paint = false;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     static sm_t sm = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
     if (w->needs_ncpaint) { w->needs_ncpaint = false; sm(h, 0x0085 /* WM_NCPAINT */, 1, 0); }   /* the frame first, as Windows does */
-    ps->fErase = !sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
+    tt_window_painted();
+    HDC dc = window_dc(h, false);
+    ps->hdc = dc;
+    pixman_region32_t upd; pixman_region32_init(&upd);
+    bool erase = false;
+    tt_window_take_update(w, &upd, &erase);
+    int cw, ch; client_size(w, &cw, &ch);
+    pixman_box32_t *e = pixman_region32_extents(&upd);
+    if (pixman_region32_not_empty(&upd))
+        ps->rcPaint = { std::max(0, e->x1), std::max(0, e->y1), std::min(cw, e->x2), std::min(ch, e->y2) };
+    {
+        gdi_guard g;
+        if (gdi_dc *d = gdi_get_dc(dc); d && d->visrgn) {
+            pixman_region32_translate(&upd, d->origin.x, d->origin.y);
+            pixman_region32_intersect(d->visrgn, d->visrgn, &upd);
+        }
+    }
+    pixman_region32_fini(&upd);
+    if (erase) ps->fErase = !sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
     return dc;
 }
 static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)

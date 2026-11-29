@@ -42,6 +42,7 @@
 #include "tearing-control-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "kde-output-order-v1-client-protocol.h"   /* optional, KWin only */
+#include <algorithm>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
 
@@ -71,6 +72,8 @@ struct tt_wl_window {
     uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
     int pend_w, pend_h;
     bool pend_alpha;
+    RECT pend_damage;       /* what changed since the frame committed last (pend_full: all of it) */
+    bool pend_full;
     bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
     int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
     /* xdg_popup (menus, tooltips): its parent and place relative to it; grabbing popups take the input */
@@ -78,6 +81,10 @@ struct tt_wl_window {
     struct tt_wl_window *parent;
     bool is_popup, grab, mapped_parent_fallback;
     uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
+    /* test hooks: every committed GDI frame's damage and the pixel at a probe point */
+    int probe_x = -1, probe_y = 0, nframes = 0;
+    uint32_t frame_px[64];
+    RECT frame_damage[64];
 };
 
 static struct {
@@ -271,6 +278,13 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     if (damage && (ww->surf_w == g->w && ww->surf_h == g->h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
     else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
     wl_surface_commit(ww->surface);
+    if (ww->probe_x >= 0) {
+        int i = ww->nframes++;
+        if (i < 64) {
+            ww->frame_px[i] = ww->probe_x < g->w && ww->probe_y < g->h ? g->px[(size_t)ww->probe_y * g->w + ww->probe_x] & 0xFFFFFF : 0xFFFFFFFF;
+            ww->frame_damage[i] = damage ? *damage : RECT{ 0, 0, g->w, g->h };
+        }
+    }
     tt_milestone(TT_MS_FRAME_GDI, "frame (GDI)");
 }
 /* the compositor gave a buffer back: a frame that found no free buffer goes out now. Compositors may
@@ -291,7 +305,7 @@ static void gdi_buf_release(void *d, struct wl_buffer *b)
             memcpy(g->px, ww->pend, (size_t)g->w * g->h * 4);
             free(ww->pend); ww->pend = NULL;
             ww->gdi_last = (int)(g - ww->gdi);
-            if (ww->configured && ww->shown && ww->surface) { gdi_commit(ww, g, NULL); sent = true; }
+            if (ww->configured && ww->shown && ww->surface) { gdi_commit(ww, g, ww->pend_full ? NULL : &ww->pend_damage); sent = true; }
         }
     }
     tt_wl_unlock();
@@ -332,6 +346,18 @@ uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y)
     tt_wl_unlock();
     return r;
 }
+/* the frames committed since the last call (their probe pixels and damage); x >= 0 moves the probe */
+int tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max)
+{
+    if (!ww) return -1;
+    tt_wl_lock();
+    int n = ww->nframes;
+    for (int i = 0; i < n && i < max && i < 64; i++) { if (px) px[i] = ww->frame_px[i]; if (damage) damage[i] = ww->frame_damage[i]; }
+    ww->nframes = 0;
+    if (x >= 0) { ww->probe_x = x; ww->probe_y = y; }
+    tt_wl_unlock();
+    return n;
+}
 void tt_wl_set_alpha(struct tt_wl_window *ww, bool on) { if (ww) ww->alpha = on; }
 void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
 {
@@ -341,6 +367,13 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h && ww->gdi[i].alpha == ww->alpha) pick = i;
     for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy) { gdi_buf_free(&ww->gdi[i]); if (gdi_buf_create(&ww->gdi[i], w, h, ww->alpha)) pick = i; }
     if (pick < 0) {   /* all three still with the compositor: the next release commits this frame */
+        /* the damage of every frame held back adds up: the compositor still shows the last one committed */
+        if (!ww->pend) { ww->pend_full = !damage; if (damage) ww->pend_damage = *damage; }
+        else if (!damage || ww->pend_w != w || ww->pend_h != h) ww->pend_full = true;
+        else if (!ww->pend_full) {
+            RECT &u = ww->pend_damage;
+            u.left = std::min(u.left, damage->left); u.top = std::min(u.top, damage->top); u.right = std::max(u.right, damage->right); u.bottom = std::max(u.bottom, damage->bottom);
+        }
         if (!ww->pend || ww->pend_w != w || ww->pend_h != h) { free(ww->pend); ww->pend = (uint32_t *)malloc((size_t)w * h * 4); }
         if (ww->pend) {
             for (int y = 0; y < h; y++) memcpy(ww->pend + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
@@ -349,9 +382,14 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         tt_wl_unlock();
         return;
     }
-    if (ww->pend) {   /* this frame replaces a held one: its damage was never sent, so all of it is new */
+    RECT both;
+    if (ww->pend) {   /* this frame replaces a held one, whose damage was never sent */
         free(ww->pend); ww->pend = NULL;
-        damage = NULL;
+        if (ww->pend_full || !damage || ww->pend_w != w || ww->pend_h != h) damage = NULL;
+        else {
+            both = { std::min(damage->left, ww->pend_damage.left), std::min(damage->top, ww->pend_damage.top), std::max(damage->right, ww->pend_damage.right), std::max(damage->bottom, ww->pend_damage.bottom) };
+            damage = &both;
+        }
     }
     tt_wl_window::gdi_buf *g = &ww->gdi[pick];
     for (int y = 0; y < h; y++) memcpy(g->px + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);

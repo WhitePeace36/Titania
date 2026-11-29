@@ -3,6 +3,7 @@
 #include "titania.h"
 #include <string>
 #include <vector>
+#include <pixman.h>
 
 typedef uint16_t ATOM;
 typedef struct { LONG left, top, right, bottom; } RECT;
@@ -53,7 +54,21 @@ typedef struct tt_window {
     bool needs_ncpaint;        /* the non-client area needs WM_NCPAINT (sent by BeginPaint) */
     bool overlay;              /* a popup drawn into its owner's surface (menus): no Wayland surface of its own */
     bool wl_popup;             /* a menu or tooltip shown as an xdg_popup of its owner's surface */
+    /* the update region (client coordinates; NULL: empty) and what else a WM_PAINT is owed for:
+     * needs_paint = update region not empty or internal_paint (user32.cpp keeps it in step) */
+    pixman_region32_t *update;
+    bool erase_pending;        /* WM_ERASEBKGND is due before the next WM_PAINT (BeginPaint sends it) */
+    bool internal_paint;       /* RDW_INTERNALPAINT: a WM_PAINT without an update region */
 } tt_window;
+
+/* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
+bool tt_window_take_update(tt_window *w, pixman_region32_t *client_rgn, bool *erase);   /* BeginPaint: the update region, now validated */
+void tt_window_visible_region(tt_window *w, bool whole, bool clip_children, bool clip_siblings, pixman_region32_t *out);   /* surface pixels */
+/* gdi32 helpers for user32: a region handle's contents (device units); presentation batches */
+bool tt_gdi_region_get(HANDLE rgn, pixman_region32_t *out);
+bool tt_gdi_region_set(HANDLE rgn, const pixman_region32_t *in);
+void tt_gdi_defer(bool on);    /* nested: window DCs released meanwhile present when the outermost ends */
+void tt_gdi_flush(void);       /* present every surface with damage not yet presented */
 
 /* monitors as seen by the application (after mode emulation / DPI policy) */
 typedef struct {
@@ -98,6 +113,7 @@ void  tt_wl_set_alpha(struct tt_wl_window *ww, bool on);   /* layered windows wi
 bool  tt_wl_test_hold(struct tt_wl_window *ww, bool hold);           /* test hooks: the compositor holds every GDI buffer */
 uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y);   /* a pixel of the frame committed last */
 struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab);   /* menus (grab) and tooltips */
+int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
 void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved or changed size */
 
 /* backend -> user32 events (called on the Wayland thread) */

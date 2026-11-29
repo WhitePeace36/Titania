@@ -108,6 +108,7 @@ struct gdi_dc : gdi_obj {
     gdi_path path;
     RECT bounds = {}; bool track_bounds = false;
     RECT dirty = {}; bool has_dirty = false;   /* window DCs: what changed, for presentation */
+    pixman_region32_t *visrgn = nullptr;       /* window DCs: where they may draw (surface pixels), NULL: all of vis */
 };
 
 /* ---- handles */
