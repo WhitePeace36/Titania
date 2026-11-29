@@ -1,5 +1,9 @@
 /* WASAPI: enumerate endpoints, read properties, play a 440 Hz tone event-driven and timer-driven,
- * check clock and padding behaviour and the main error codes. */
+ * check clock and padding behaviour and the main error codes; capture (a test source fed with a
+ * 1 kHz tone) and loopback capture; endpoint volume on the server with change notifications;
+ * sessions (shared session volume, session events); device hotplug notifications.
+ * With TITANIA_TEST_DEVICES=1 the runner provides "TitaniaTestSink", "TitaniaTestMic" and a hotplug
+ * sink (tests/audio_devices.sh); otherwise those parts run on whatever endpoints exist. */
 #define COBJMACROS
 #include <initguid.h>
 #include <windows.h>
@@ -7,8 +11,12 @@
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <avrt.h>
+#include <endpointvolume.h>
+#include <audiopolicy.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static const GUID SUBTYPE_FLOAT = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static int ok = 1;
@@ -25,6 +33,492 @@ static void fill(BYTE *p, UINT32 frames, const WAVEFORMATEX *wf, int is_float) {
     }
 }
 
+/* ------------------------------------------------------------------ helpers */
+static const GUID test_ctx = { 0x1234abcd, 0x1111, 0x2222, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+static int devices_mode;   /* the runner set up the test sink, mic and hotplug sink */
+
+static IMMDevice *find_endpoint(IMMDeviceEnumerator *en, EDataFlow flow, DWORD mask, const WCHAR *name)
+{
+    IMMDeviceCollection *col; UINT n = 0; IMMDevice *found = NULL;
+    if (IMMDeviceEnumerator_EnumAudioEndpoints(en, flow, mask, &col) != S_OK) return NULL;
+    IMMDeviceCollection_GetCount(col, &n);
+    for (UINT i = 0; i < n && !found; i++) {
+        IMMDevice *d; IPropertyStore *ps; PROPVARIANT pv; PropVariantInit(&pv);
+        if (IMMDeviceCollection_Item(col, i, &d) != S_OK) continue;
+        IMMDevice_OpenPropertyStore(d, STGM_READ, &ps);
+        IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv);
+        if (pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, name)) found = d; else IMMDevice_Release(d);
+        PropVariantClear(&pv); IPropertyStore_Release(ps);
+    }
+    IMMDeviceCollection_Release(col);
+    return found;
+}
+/* share of the energy at frequency f (Goertzel), 1.0 for a pure tone */
+static double tone_ratio(const float *x, int n, int stride, double f, double rate)
+{
+    double k = 2 * cos(2 * M_PI * f / rate), s1 = 0, s2 = 0, e = 0;
+    for (int i = 0; i < n; i++) { double v = x[i * stride], s0 = v + k * s1 - s2; s2 = s1; s1 = s0; e += v * v; }
+    if (e <= 0) return 0;
+    return (s1 * s1 + s2 * s2 - k * s1 * s2) / (e * n / 2);
+}
+static double rms(const float *x, int n, int stride) { double e = 0; for (int i = 0; i < n; i++) e += x[i * stride] * x[i * stride]; return n ? sqrt(e / n) : 0; }
+static void touch(const char *f) { HANDLE h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+
+/* ---- IAudioEndpointVolumeCallback */
+typedef struct { IAudioEndpointVolumeCallback iface; LONG refs; volatile LONG count, external; float last, ext_level; GUID ctx; BOOL muted; UINT ch; HANDLE ev; } VolCb;
+static HRESULT STDMETHODCALLTYPE vcb_qi(IAudioEndpointVolumeCallback *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IAudioEndpointVolumeCallback)) { *out = This; IAudioEndpointVolumeCallback_AddRef(This); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE vcb_addref(IAudioEndpointVolumeCallback *This) { return InterlockedIncrement(&((VolCb *)This)->refs); }
+static ULONG STDMETHODCALLTYPE vcb_release(IAudioEndpointVolumeCallback *This) { return InterlockedDecrement(&((VolCb *)This)->refs); }
+static HRESULT STDMETHODCALLTYPE vcb_notify(IAudioEndpointVolumeCallback *This, PAUDIO_VOLUME_NOTIFICATION_DATA d)
+{
+    VolCb *c = (VolCb *)This;
+    c->last = d->fMasterVolume; c->ctx = d->guidEventContext; c->muted = d->bMuted; c->ch = d->nChannels;
+    if (IsEqualGUID(&d->guidEventContext, &GUID_NULL)) { c->ext_level = d->fMasterVolume; InterlockedIncrement(&c->external); }
+    InterlockedIncrement(&c->count);
+    SetEvent(c->ev);
+    return S_OK;
+}
+static IAudioEndpointVolumeCallbackVtbl vcb_vtbl = { vcb_qi, vcb_addref, vcb_release, vcb_notify };
+
+/* ---- IMMNotificationClient */
+typedef struct { IMMNotificationClient iface; LONG refs; volatile LONG added, notpresent; WCHAR added_id[128], gone_id[128]; } NotifCb;
+static HRESULT STDMETHODCALLTYPE ncb_qi(IMMNotificationClient *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMMNotificationClient)) { *out = This; IMMNotificationClient_AddRef(This); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE ncb_addref(IMMNotificationClient *This) { return InterlockedIncrement(&((NotifCb *)This)->refs); }
+static ULONG STDMETHODCALLTYPE ncb_release(IMMNotificationClient *This) { return InterlockedDecrement(&((NotifCb *)This)->refs); }
+static HRESULT STDMETHODCALLTYPE ncb_state(IMMNotificationClient *This, LPCWSTR id, DWORD st)
+{
+    NotifCb *c = (NotifCb *)This;
+    if (st == DEVICE_STATE_NOTPRESENT) { lstrcpynW(c->gone_id, id, 128); InterlockedIncrement(&c->notpresent); }
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE ncb_added(IMMNotificationClient *This, LPCWSTR id) { NotifCb *c = (NotifCb *)This; lstrcpynW(c->added_id, id, 128); InterlockedIncrement(&c->added); return S_OK; }
+static HRESULT STDMETHODCALLTYPE ncb_removed(IMMNotificationClient *This, LPCWSTR id) { (void)This; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE ncb_default(IMMNotificationClient *This, EDataFlow f, ERole r, LPCWSTR id) { (void)This; (void)f; (void)r; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE ncb_prop(IMMNotificationClient *This, LPCWSTR id, const PROPERTYKEY k) { (void)This; (void)id; (void)k; return S_OK; }
+static IMMNotificationClientVtbl ncb_vtbl = { ncb_qi, ncb_addref, ncb_release, ncb_state, ncb_added, ncb_removed, ncb_default, ncb_prop };
+
+/* ---- IAudioSessionEvents */
+typedef struct { IAudioSessionEvents iface; LONG refs; volatile LONG vol_events, state_events, name_events, chan_events; float vol; BOOL mute; GUID ctx;
+                 AudioSessionState state; WCHAR name[64]; DWORD changed_channel; } SessCb;
+static HRESULT STDMETHODCALLTYPE scb_qi(IAudioSessionEvents *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IAudioSessionEvents)) { *out = This; IAudioSessionEvents_AddRef(This); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE scb_addref(IAudioSessionEvents *This) { return InterlockedIncrement(&((SessCb *)This)->refs); }
+static ULONG STDMETHODCALLTYPE scb_release(IAudioSessionEvents *This) { return InterlockedDecrement(&((SessCb *)This)->refs); }
+static HRESULT STDMETHODCALLTYPE scb_name(IAudioSessionEvents *This, LPCWSTR n, LPCGUID ctx)
+{ SessCb *c = (SessCb *)This; lstrcpynW(c->name, n, 64); c->ctx = *ctx; InterlockedIncrement(&c->name_events); return S_OK; }
+static HRESULT STDMETHODCALLTYPE scb_icon(IAudioSessionEvents *This, LPCWSTR p, LPCGUID ctx) { (void)This; (void)p; (void)ctx; return S_OK; }
+static HRESULT STDMETHODCALLTYPE scb_vol(IAudioSessionEvents *This, float v, BOOL m, LPCGUID ctx)
+{ SessCb *c = (SessCb *)This; c->vol = v; c->mute = m; c->ctx = *ctx; InterlockedIncrement(&c->vol_events); return S_OK; }
+static HRESULT STDMETHODCALLTYPE scb_chan(IAudioSessionEvents *This, DWORD n, float *v, DWORD changed, LPCGUID ctx)
+{ SessCb *c = (SessCb *)This; (void)n; (void)v; c->changed_channel = changed; c->ctx = *ctx; InterlockedIncrement(&c->chan_events); return S_OK; }
+static HRESULT STDMETHODCALLTYPE scb_group(IAudioSessionEvents *This, LPCGUID g, LPCGUID ctx) { (void)This; (void)g; (void)ctx; return S_OK; }
+static HRESULT STDMETHODCALLTYPE scb_state(IAudioSessionEvents *This, AudioSessionState st)
+{ SessCb *c = (SessCb *)This; c->state = st; InterlockedIncrement(&c->state_events); return S_OK; }
+static HRESULT STDMETHODCALLTYPE scb_disc(IAudioSessionEvents *This, AudioSessionDisconnectReason r) { (void)This; (void)r; return S_OK; }
+static IAudioSessionEventsVtbl scb_vtbl = { scb_qi, scb_addref, scb_release, scb_name, scb_icon, scb_vol, scb_chan, scb_group, scb_state, scb_disc };
+
+static int wait_count(volatile LONG *c, LONG n, DWORD ms) { DWORD t0 = GetTickCount(); while (*c < n && GetTickCount() - t0 < ms) Sleep(5); return *c >= n; }
+
+/* ------------------------------------------------------------------ IAudioEndpointVolume */
+static VolCb vcb;
+static void test_endpoint_volume(IMMDevice *dev, int real)
+{
+    IAudioEndpointVolume *ev = NULL;
+    HRESULT hr = IMMDevice_Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&ev);
+    CHECK(hr == S_OK && ev, "Activate IAudioEndpointVolume hr=%lx", hr);
+    if (!ev) return;
+    IAudioEndpointVolumeEx *evx = NULL;
+    CHECK(IAudioEndpointVolume_QueryInterface(ev, &IID_IAudioEndpointVolumeEx, (void **)&evx) == S_OK, "QI IAudioEndpointVolumeEx");
+    UINT ch = 0;
+    CHECK(IAudioEndpointVolume_GetChannelCount(ev, NULL) == E_POINTER, "GetChannelCount(NULL)");
+    CHECK(IAudioEndpointVolume_GetChannelCount(ev, &ch) == S_OK && ch >= 1 && ch <= 8, "GetChannelCount %u", ch);
+    float mn, mx, inc, orig, v, db;
+    CHECK(IAudioEndpointVolume_GetVolumeRange(ev, &mn, NULL, NULL) == E_POINTER, "GetVolumeRange(NULL)");
+    CHECK(IAudioEndpointVolume_GetVolumeRange(ev, &mn, &mx, &inc) == S_OK && mn < mx && mx == 0.0f && inc > 0, "GetVolumeRange %f %f %f", mn, mx, inc);
+    if (evx) {
+        float a, b, c;
+        CHECK(IAudioEndpointVolumeEx_GetVolumeRangeChannel(evx, 0, &a, &b, &c) == S_OK && a == mn && b == mx, "GetVolumeRangeChannel(0)");
+        CHECK(IAudioEndpointVolumeEx_GetVolumeRangeChannel(evx, ch, &a, &b, &c) == E_INVALIDARG, "GetVolumeRangeChannel(out of range)");
+        IAudioEndpointVolumeEx_Release(evx);
+    }
+    DWORD hw = 99;
+    CHECK(IAudioEndpointVolume_QueryHardwareSupport(ev, NULL) == E_POINTER, "QueryHardwareSupport(NULL)");
+    CHECK(IAudioEndpointVolume_QueryHardwareSupport(ev, &hw) == S_OK && hw == (real ? 3u : 0u), "QueryHardwareSupport %#lx", hw);
+    IAudioEndpointVolume_GetMasterVolumeLevelScalar(ev, &orig);
+
+    vcb.iface.lpVtbl = &vcb_vtbl; vcb.refs = 1; vcb.ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(IAudioEndpointVolume_RegisterControlChangeNotify(ev, NULL) == E_POINTER, "RegisterControlChangeNotify(NULL)");
+    CHECK(IAudioEndpointVolume_RegisterControlChangeNotify(ev, &vcb.iface) == S_OK, "RegisterControlChangeNotify");
+
+    /* scalar */
+    CHECK(IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 1.5f, NULL) == E_INVALIDARG, "SetMasterVolumeLevelScalar(1.5)");
+    CHECK(IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, -0.1f, NULL) == E_INVALIDARG, "SetMasterVolumeLevelScalar(-0.1)");
+    CHECK(IAudioEndpointVolume_GetMasterVolumeLevelScalar(ev, NULL) == E_POINTER, "GetMasterVolumeLevelScalar(NULL)");
+    IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 1.0f, NULL);
+    /* Regression: right after a change, the server's report of the previous change must not undo it */
+    CHECK(IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 0.5f, &test_ctx) == S_OK, "SetMasterVolumeLevelScalar(0.5)");
+    CHECK(IAudioEndpointVolume_GetMasterVolumeLevelScalar(ev, &v) == S_OK && fabsf(v - 0.5f) < 0.001f, "scalar read back %f", v);
+    DWORD t0 = GetTickCount();
+    while (!(IsEqualGUID(&vcb.ctx, &test_ctx) && fabsf(vcb.last - 0.5f) < 0.001f) && GetTickCount() - t0 < 2000) Sleep(5);
+    CHECK(IsEqualGUID(&vcb.ctx, &test_ctx) && fabsf(vcb.last - 0.5f) < 0.001f && vcb.ch == ch, "OnNotify data: level %f ch %u", vcb.last, vcb.ch);
+    Sleep(300);
+    CHECK(IAudioEndpointVolume_GetMasterVolumeLevelScalar(ev, &v) == S_OK && fabsf(v - 0.5f) < 0.001f, "scalar still 0.5 after the server reported: %f", v);
+    CHECK(fabsf(vcb.last - 0.5f) < 0.001f, "no late notification of the old level: %f", vcb.last);
+    LONG before;
+    /* dB: the server's software volume curve, scalar 0.5 = 60*log10(0.5) dB */
+    CHECK(IAudioEndpointVolume_GetMasterVolumeLevel(ev, &db) == S_OK && fabsf(db - 60 * log10f(0.5f)) < 0.1f, "dB at scalar 0.5: %f", db);
+    CHECK(IAudioEndpointVolume_GetMasterVolumeLevel(ev, NULL) == E_POINTER, "GetMasterVolumeLevel(NULL)");
+    CHECK(IAudioEndpointVolume_SetMasterVolumeLevel(ev, mn - inc, NULL) == E_INVALIDARG, "SetMasterVolumeLevel below range");
+    CHECK(IAudioEndpointVolume_SetMasterVolumeLevel(ev, 1.0f, NULL) == E_INVALIDARG, "SetMasterVolumeLevel above 0 dB");
+    CHECK(IAudioEndpointVolume_SetMasterVolumeLevel(ev, -12.0f, &test_ctx) == S_OK, "SetMasterVolumeLevel(-12)");
+    CHECK(IAudioEndpointVolume_GetMasterVolumeLevel(ev, &db) == S_OK && fabsf(db + 12.0f) < 0.05f, "dB read back %f", db);
+    /* no change: no notification */
+    Sleep(100);
+    before = vcb.count;
+    IAudioEndpointVolume_GetMasterVolumeLevelScalar(ev, &v);
+    CHECK(IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, v, &test_ctx) == S_OK, "SetMasterVolumeLevelScalar(same)");
+    Sleep(100);
+    CHECK(vcb.count == before, "no OnNotify when nothing changes");
+    /* channels */
+    CHECK(IAudioEndpointVolume_SetChannelVolumeLevelScalar(ev, ch, 0.5f, NULL) == E_INVALIDARG, "SetChannelVolumeLevelScalar(out of range)");
+    CHECK(IAudioEndpointVolume_GetChannelVolumeLevelScalar(ev, ch, &v) == E_INVALIDARG, "GetChannelVolumeLevelScalar(out of range)");
+    CHECK(IAudioEndpointVolume_GetChannelVolumeLevelScalar(ev, 0, NULL) == E_POINTER, "GetChannelVolumeLevelScalar(NULL)");
+    CHECK(IAudioEndpointVolume_SetChannelVolumeLevelScalar(ev, 0, 1.01f, NULL) == E_INVALIDARG, "SetChannelVolumeLevelScalar(1.01)");
+    CHECK(IAudioEndpointVolume_SetChannelVolumeLevelScalar(ev, 0, 0.25f, &test_ctx) == S_OK, "SetChannelVolumeLevelScalar(0, 0.25)");
+    CHECK(IAudioEndpointVolume_GetChannelVolumeLevelScalar(ev, 0, &v) == S_OK && fabsf(v - 0.25f) < 0.001f, "channel 0 read back %f", v);
+    CHECK(IAudioEndpointVolume_SetChannelVolumeLevel(ev, 0, -6.0f, NULL) == S_OK && IAudioEndpointVolume_GetChannelVolumeLevel(ev, 0, &db) == S_OK &&
+          fabsf(db + 6.0f) < 0.05f, "channel dB read back %f", db);
+    CHECK(IAudioEndpointVolume_SetChannelVolumeLevel(ev, 0, 3.0f, NULL) == E_INVALIDARG, "SetChannelVolumeLevel above range");
+    CHECK(IAudioEndpointVolume_GetChannelVolumeLevel(ev, ch, &db) == E_INVALIDARG, "GetChannelVolumeLevel(out of range)");
+    if (ch >= 2) {   /* the master level is the loudest channel; scaling it keeps the balance */
+        IAudioEndpointVolume_SetChannelVolumeLevelScalar(ev, 0, 0.4f, NULL);
+        IAudioEndpointVolume_SetChannelVolumeLevelScalar(ev, 1, 0.8f, NULL);
+        IAudioEndpointVolume_GetMasterVolumeLevelScalar(ev, &v);
+        CHECK(fabsf(v - 0.8f) < 0.001f, "master = loudest channel: %f", v);
+        IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 0.4f, NULL);
+        float c0, c1;
+        IAudioEndpointVolume_GetChannelVolumeLevelScalar(ev, 0, &c0); IAudioEndpointVolume_GetChannelVolumeLevelScalar(ev, 1, &c1);
+        CHECK(fabsf(c0 - 0.2f) < 0.002f && fabsf(c1 - 0.4f) < 0.002f, "balance kept: %f %f", c0, c1);
+    }
+    /* mute */
+    BOOL m = 5;
+    CHECK(IAudioEndpointVolume_GetMute(ev, NULL) == E_POINTER, "GetMute(NULL)");
+    IAudioEndpointVolume_SetMute(ev, FALSE, NULL);
+    CHECK(IAudioEndpointVolume_SetMute(ev, FALSE, NULL) == S_FALSE, "SetMute(FALSE) unchanged -> S_FALSE");
+    before = vcb.count;
+    CHECK(IAudioEndpointVolume_SetMute(ev, TRUE, &test_ctx) == S_OK && IAudioEndpointVolume_GetMute(ev, &m) == S_OK && m == TRUE, "SetMute(TRUE)");
+    CHECK(wait_count(&vcb.count, before + 1, 2000) && vcb.muted, "OnNotify after SetMute");
+    CHECK(IAudioEndpointVolume_SetMute(ev, TRUE, NULL) == S_FALSE, "SetMute(TRUE) again -> S_FALSE");
+    /* Regression: mute on and off back to back left a PipeWire source muted (pipewire-pulse compares a
+     * request with the state the node last reported). test_capture() below hears the tone only if the
+     * test source really is unmuted again. */
+    CHECK(IAudioEndpointVolume_SetMute(ev, FALSE, NULL) == S_OK, "SetMute(FALSE)");
+    /* steps */
+    UINT step = 0, steps = 0;
+    CHECK(IAudioEndpointVolume_GetVolumeStepInfo(ev, NULL, NULL) == E_POINTER, "GetVolumeStepInfo(NULL, NULL)");
+    IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 0.5f, NULL);
+    IAudioEndpointVolume_SetChannelVolumeLevelScalar(ev, 0, 0.5f, NULL);
+    CHECK(IAudioEndpointVolume_GetVolumeStepInfo(ev, &step, &steps) == S_OK && steps == 101 && step == 50, "GetVolumeStepInfo %u/%u", step, steps);
+    CHECK(IAudioEndpointVolume_VolumeStepUp(ev, NULL) == S_OK && IAudioEndpointVolume_GetVolumeStepInfo(ev, &step, NULL) == S_OK && step == 51, "VolumeStepUp -> %u", step);
+    CHECK(IAudioEndpointVolume_VolumeStepDown(ev, NULL) == S_OK && IAudioEndpointVolume_VolumeStepDown(ev, NULL) == S_OK &&
+          IAudioEndpointVolume_GetVolumeStepInfo(ev, &step, NULL) == S_OK && step == 49, "VolumeStepDown -> %u", step);
+    IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 1.0f, NULL);
+    CHECK(IAudioEndpointVolume_VolumeStepUp(ev, NULL) == S_OK && IAudioEndpointVolume_GetMasterVolumeLevelScalar(ev, &v) == S_OK && v == 1.0f,
+          "VolumeStepUp at the top stays at 1.0");
+    for (UINT c = 0; c < ch; c++) IAudioEndpointVolume_SetChannelVolumeLevelScalar(ev, c, 1.0f, NULL);
+    CHECK(IAudioEndpointVolume_UnregisterControlChangeNotify(ev, NULL) == E_POINTER, "UnregisterControlChangeNotify(NULL)");
+    if (!real) {   /* on the runner's test sink the callback stays: the end of the test checks an external change */
+        IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, orig, NULL);
+        CHECK(IAudioEndpointVolume_UnregisterControlChangeNotify(ev, &vcb.iface) == S_OK, "UnregisterControlChangeNotify");
+        CHECK(IAudioEndpointVolume_UnregisterControlChangeNotify(ev, &vcb.iface) == E_INVALIDARG, "UnregisterControlChangeNotify twice");
+    }
+    IAudioEndpointVolume_Release(ev);
+}
+
+/* ------------------------------------------------------------------ sessions */
+static void test_sessions(IMMDevice *dev)
+{
+    IAudioSessionManager2 *sm = NULL;
+    HRESULT hr = IMMDevice_Activate(dev, &IID_IAudioSessionManager2, CLSCTX_ALL, NULL, (void **)&sm);
+    CHECK(hr == S_OK && sm, "Activate IAudioSessionManager2 hr=%lx", hr);
+    if (!sm) return;
+    IAudioClient *ac = NULL;
+    IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+    WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 4, 4, 16, 0 };
+    CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, &wf, NULL) == S_OK, "session stream Initialize");
+    ISimpleAudioVolume *sv_stream = NULL, *sv_mgr = NULL, *sv_other = NULL;
+    CHECK(IAudioClient_GetService(ac, &IID_ISimpleAudioVolume, (void **)&sv_stream) == S_OK, "GetService(ISimpleAudioVolume)");
+    CHECK(IAudioSessionManager2_GetSimpleAudioVolume(sm, NULL, FALSE, NULL) == E_POINTER, "GetSimpleAudioVolume(NULL out)");
+    CHECK(IAudioSessionManager2_GetSimpleAudioVolume(sm, NULL, FALSE, &sv_mgr) == S_OK, "GetSimpleAudioVolume(default session)");
+    GUID other = test_ctx;
+    CHECK(IAudioSessionManager2_GetSimpleAudioVolume(sm, &other, FALSE, &sv_other) == S_OK, "GetSimpleAudioVolume(other session)");
+    float v = 0;
+    /* one session, one volume: the stream's ISimpleAudioVolume and the manager's are the same control */
+    CHECK(ISimpleAudioVolume_SetMasterVolume(sv_mgr, 0.25f, NULL) == S_OK, "session SetMasterVolume");
+    CHECK(ISimpleAudioVolume_GetMasterVolume(sv_stream, &v) == S_OK && v == 0.25f, "stream sees the session volume: %f", v);
+    CHECK(ISimpleAudioVolume_GetMasterVolume(sv_other, &v) == S_OK && v == 1.0f, "another session is independent: %f", v);
+    CHECK(ISimpleAudioVolume_SetMasterVolume(sv_stream, 1.1f, NULL) == E_INVALIDARG, "SetMasterVolume(1.1)");
+    CHECK(ISimpleAudioVolume_GetMasterVolume(sv_stream, NULL) == E_POINTER, "GetMasterVolume(NULL)");
+
+    IAudioSessionControl *sc = NULL; IAudioSessionControl2 *sc2 = NULL;
+    CHECK(IAudioSessionManager2_GetAudioSessionControl(sm, NULL, 0, NULL) == E_POINTER, "GetAudioSessionControl(NULL out)");
+    CHECK(IAudioSessionManager2_GetAudioSessionControl(sm, NULL, 0, &sc) == S_OK, "GetAudioSessionControl");
+    CHECK(IAudioSessionControl_QueryInterface(sc, &IID_IAudioSessionControl2, (void **)&sc2) == S_OK, "QI IAudioSessionControl2");
+    DWORD pid = 0;
+    CHECK(IAudioSessionControl2_GetProcessId(sc2, &pid) == S_OK && pid == GetCurrentProcessId(), "GetProcessId %lu", pid);
+    CHECK(IAudioSessionControl2_GetProcessId(sc2, NULL) == E_POINTER, "GetProcessId(NULL)");
+    CHECK(IAudioSessionControl2_IsSystemSoundsSession(sc2) == S_FALSE, "IsSystemSoundsSession");
+    LPWSTR sid = NULL, iid = NULL;
+    CHECK(IAudioSessionControl2_GetSessionIdentifier(sc2, &sid) == S_OK && sid && wcschr(sid, L'|'), "GetSessionIdentifier %ls", sid ? sid : L"-");
+    CHECK(IAudioSessionControl2_GetSessionInstanceIdentifier(sc2, &iid) == S_OK && iid && sid && wcscmp(sid, iid), "GetSessionInstanceIdentifier");
+    CHECK(IAudioSessionControl2_GetSessionIdentifier(sc2, NULL) == E_POINTER, "GetSessionIdentifier(NULL)");
+    CoTaskMemFree(sid); CoTaskMemFree(iid);
+    AudioSessionState st = 9;
+    CHECK(IAudioSessionControl_GetState(sc, &st) == S_OK && st == AudioSessionStateInactive, "session inactive before Start: %d", st);
+    CHECK(IAudioSessionControl_GetState(sc, NULL) == E_POINTER, "GetState(NULL)");
+
+    static SessCb scb;
+    scb.iface.lpVtbl = &scb_vtbl; scb.refs = 1;
+    CHECK(IAudioSessionControl_RegisterAudioSessionNotification(sc, NULL) == E_POINTER, "RegisterAudioSessionNotification(NULL)");
+    CHECK(IAudioSessionControl_RegisterAudioSessionNotification(sc, &scb.iface) == S_OK, "RegisterAudioSessionNotification");
+    CHECK(ISimpleAudioVolume_SetMasterVolume(sv_stream, 0.5f, &test_ctx) == S_OK, "SetMasterVolume(0.5)");
+    CHECK(wait_count(&scb.vol_events, 1, 2000) && scb.vol == 0.5f && !scb.mute && IsEqualGUID(&scb.ctx, &test_ctx), "OnSimpleVolumeChanged %f", scb.vol);
+    CHECK(ISimpleAudioVolume_SetMute(sv_mgr, TRUE, NULL) == S_OK && wait_count(&scb.vol_events, 2, 2000) && scb.mute, "OnSimpleVolumeChanged(mute)");
+    BOOL mute = FALSE;
+    CHECK(ISimpleAudioVolume_GetMute(sv_stream, &mute) == S_OK && mute, "stream sees the session mute");
+    ISimpleAudioVolume_SetMute(sv_mgr, FALSE, NULL);
+    CHECK(IAudioSessionControl_SetDisplayName(sc, L"Titania test", &test_ctx) == S_OK && wait_count(&scb.name_events, 1, 2000) &&
+          !wcscmp(scb.name, L"Titania test"), "OnDisplayNameChanged");
+    LPWSTR name = NULL;
+    CHECK(IAudioSessionControl_GetDisplayName(sc, &name) == S_OK && name && !wcscmp(name, L"Titania test"), "GetDisplayName");
+    CoTaskMemFree(name);
+    CHECK(IAudioSessionControl_SetDisplayName(sc, NULL, NULL) == E_POINTER, "SetDisplayName(NULL)");
+    GUID gp_in = test_ctx, gp_out = { 0 };
+    CHECK(IAudioSessionControl_SetGroupingParam(sc, &gp_in, NULL) == S_OK && IAudioSessionControl_GetGroupingParam(sc, &gp_out) == S_OK && IsEqualGUID(&gp_in, &gp_out),
+          "Set/GetGroupingParam");
+    CHECK(IAudioSessionControl_GetGroupingParam(sc, NULL) == E_POINTER, "GetGroupingParam(NULL)");
+
+    IChannelAudioVolume *cv = NULL; UINT32 n = 0;
+    CHECK(IAudioClient_GetService(ac, &IID_IChannelAudioVolume, (void **)&cv) == S_OK, "GetService(IChannelAudioVolume)");
+    CHECK(IChannelAudioVolume_GetChannelCount(cv, &n) == S_OK && n == 2, "IChannelAudioVolume channels %u", n);
+    CHECK(IChannelAudioVolume_SetChannelVolume(cv, 2, 0.5f, NULL) == E_INVALIDARG, "IChannelAudioVolume out of range");
+    CHECK(IChannelAudioVolume_SetChannelVolume(cv, 1, 2.0f, NULL) == E_INVALIDARG, "IChannelAudioVolume level 2.0");
+    CHECK(IChannelAudioVolume_SetChannelVolume(cv, 1, 0.75f, &test_ctx) == S_OK && wait_count(&scb.chan_events, 1, 2000) && scb.changed_channel == 1,
+          "OnChannelVolumeChanged");
+    float all[2] = { 0, 0 };
+    CHECK(IChannelAudioVolume_GetAllVolumes(cv, 2, all) == S_OK && all[0] == 1.0f && all[1] == 0.75f, "GetAllVolumes %f %f", all[0], all[1]);
+    CHECK(IChannelAudioVolume_GetAllVolumes(cv, 3, all) == E_INVALIDARG, "GetAllVolumes(wrong count)");
+    all[1] = 1.0f;
+    CHECK(IChannelAudioVolume_SetAllVolumes(cv, 2, all, NULL) == S_OK, "SetAllVolumes");
+    IChannelAudioVolume_Release(cv);
+
+    /* the state follows the session's streams */
+    LONG se = scb.state_events;
+    IAudioClient_Start(ac);
+    CHECK(wait_count(&scb.state_events, se + 1, 2000) && scb.state == AudioSessionStateActive, "OnStateChanged(active)");
+    CHECK(IAudioSessionControl_GetState(sc, &st) == S_OK && st == AudioSessionStateActive, "GetState active");
+    IAudioClient_Stop(ac);
+    CHECK(wait_count(&scb.state_events, se + 2, 2000) && scb.state == AudioSessionStateInactive, "OnStateChanged(inactive)");
+
+    IAudioSessionEnumerator *se_enum = NULL; int count = 0;
+    CHECK(IAudioSessionManager2_GetSessionEnumerator(sm, &se_enum) == S_OK && IAudioSessionEnumerator_GetCount(se_enum, &count) == S_OK && count >= 2,
+          "GetSessionEnumerator count %d", count);
+    IAudioSessionControl *sc_e = NULL;
+    CHECK(IAudioSessionEnumerator_GetSession(se_enum, count, &sc_e) == E_INVALIDARG, "GetSession out of range");
+    CHECK(IAudioSessionEnumerator_GetSession(se_enum, 0, &sc_e) == S_OK && sc_e, "GetSession(0)");
+    if (sc_e) IAudioSessionControl_Release(sc_e);
+    IAudioSessionEnumerator_Release(se_enum);
+
+    CHECK(IAudioSessionControl_UnregisterAudioSessionNotification(sc, &scb.iface) == S_OK, "UnregisterAudioSessionNotification");
+    CHECK(IAudioSessionControl_UnregisterAudioSessionNotification(sc, &scb.iface) == E_NOTFOUND, "UnregisterAudioSessionNotification twice");
+    CHECK(scb.refs == 1, "session events released after Unregister (refs %ld)", scb.refs);
+    ISimpleAudioVolume_SetMasterVolume(sv_mgr, 1.0f, NULL);
+    IAudioSessionControl2_Release(sc2); IAudioSessionControl_Release(sc);
+    ISimpleAudioVolume_Release(sv_stream); ISimpleAudioVolume_Release(sv_mgr); ISimpleAudioVolume_Release(sv_other);
+    IAudioClient_Release(ac);
+    IAudioSessionManager2_Release(sm);
+}
+
+/* ------------------------------------------------------------------ capture */
+/* reads the available packets the way the SDK samples do; appends float frames to out */
+static int read_packets(IAudioCaptureClient *cc, float *out, int max_frames, int ch, int check_api, UINT64 *expect)
+{
+    int got = 0;
+    UINT32 next = 0;
+    while (IAudioCaptureClient_GetNextPacketSize(cc, &next) == S_OK && next) {
+        BYTE *data = NULL; UINT32 frames = 0; DWORD flags = 0; UINT64 pos = 0, qpc = 0;
+        HRESULT hr = IAudioCaptureClient_GetBuffer(cc, &data, &frames, &flags, &pos, &qpc);
+        if (hr != S_OK) { CHECK(0, "capture GetBuffer hr=%lx", hr); return got; }
+        CHECK(frames == next, "GetBuffer frames %u != GetNextPacketSize %u", frames, next);
+        if (*expect != (UINT64)-1 && !(flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))
+            CHECK(pos == *expect, "device position %llu, expected %llu", (unsigned long long)pos, (unsigned long long)*expect);
+        if (check_api) {
+            check_api = 0;
+            BYTE *d2 = (void *)1; UINT32 f2 = 7; DWORD fl2 = 0xdead; UINT64 p2 = 5, q2 = 6;
+            CHECK(IAudioCaptureClient_GetBuffer(cc, &d2, &f2, &fl2, &p2, &q2) == AUDCLNT_E_OUT_OF_ORDER && !d2 && fl2 == 0xdead && p2 == 5,
+                  "second GetBuffer -> AUDCLNT_E_OUT_OF_ORDER");
+            CHECK(IAudioCaptureClient_ReleaseBuffer(cc, 0) == S_OK, "ReleaseBuffer(0) keeps the packet");
+            CHECK(IAudioCaptureClient_ReleaseBuffer(cc, 0) == S_OK, "ReleaseBuffer(0) again");
+            CHECK(IAudioCaptureClient_ReleaseBuffer(cc, frames) == AUDCLNT_E_OUT_OF_ORDER, "ReleaseBuffer without GetBuffer");
+            CHECK(IAudioCaptureClient_GetBuffer(cc, &d2, &f2, &fl2, &p2, &q2) == S_OK && f2 == frames && p2 == pos && q2 == qpc && fl2 == flags,
+                  "the kept packet comes back unchanged");
+            CHECK(IAudioCaptureClient_ReleaseBuffer(cc, frames - 1) == AUDCLNT_E_INVALID_SIZE, "ReleaseBuffer(part of a packet)");
+            data = d2;
+        }
+        if (out && got + (int)frames <= max_frames) {
+            memcpy(out + (size_t)got * ch, data, (size_t)frames * ch * sizeof(float));
+            got += frames;
+        }
+        CHECK(IAudioCaptureClient_ReleaseBuffer(cc, frames) == S_OK, "capture ReleaseBuffer");
+        *expect = pos + frames;
+    }
+    return got;
+}
+
+/* a 1 kHz tone from the runner's test source, event-driven, in the mix format */
+static void test_capture(IMMDeviceEnumerator *en)
+{
+    IMMDevice *mic = find_endpoint(en, eCapture, DEVICE_STATE_ACTIVE, L"TitaniaTestMic");
+    if (devices_mode) CHECK(mic != NULL, "the runner's TitaniaTestMic capture endpoint is listed");
+    if (!mic) { printf("capture: no test source, skipped\n"); return; }
+    IMMEndpoint *ep; EDataFlow flow = 9;
+    CHECK(IMMDevice_QueryInterface(mic, &IID_IMMEndpoint, (void **)&ep) == S_OK && IMMEndpoint_GetDataFlow(ep, &flow) == S_OK && flow == eCapture, "capture IMMEndpoint");
+    IMMEndpoint_Release(ep);
+    LPWSTR id = NULL; IMMDevice_GetId(mic, &id);
+    CHECK(id && !wcsncmp(id, L"{0.0.1.00000000}.", 17), "capture endpoint id %ls", id ? id : L"-");
+    CoTaskMemFree(id);
+    IPropertyStore *ps; PROPVARIANT pv; PropVariantInit(&pv);
+    IMMDevice_OpenPropertyStore(mic, STGM_READ, &ps);
+    IPropertyStore_GetValue(ps, &PKEY_AudioEndpoint_FormFactor, &pv);
+    CHECK(pv.vt == VT_UI4 && pv.ulVal == Microphone, "capture form factor %lu", pv.ulVal);
+    IPropertyStore_Release(ps);
+
+    IAudioClient *ac = NULL;
+    IMMDevice_Activate(mic, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+    WAVEFORMATEX *mix = NULL; IAudioClient_GetMixFormat(ac, &mix);
+    CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 0, 0, mix, NULL) == AUDCLNT_E_WRONG_ENDPOINT_TYPE,
+          "loopback on a capture endpoint -> AUDCLNT_E_WRONG_ENDPOINT_TYPE");
+    CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, NULL) == S_OK, "capture Initialize");
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    IAudioClient_SetEventHandle(ac, ev);
+    IAudioRenderClient *rc = (void *)1; IAudioCaptureClient *cc = NULL;
+    CHECK(IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc) == AUDCLNT_E_WRONG_ENDPOINT_TYPE && !rc, "render client on a capture stream");
+    CHECK(IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cc) == S_OK, "GetService(IAudioCaptureClient)");
+    UINT32 next = 9, pad = 9;
+    CHECK(IAudioCaptureClient_GetNextPacketSize(cc, NULL) == E_POINTER, "GetNextPacketSize(NULL)");
+    CHECK(IAudioCaptureClient_GetNextPacketSize(cc, &next) == S_OK && next == 0 && IAudioClient_GetCurrentPadding(ac, &pad) == S_OK && pad == 0,
+          "nothing captured before Start");
+    BYTE *data = (void *)1; UINT32 frames = 5; DWORD flags = 0xabc;
+    CHECK(IAudioCaptureClient_GetBuffer(cc, &data, NULL, &flags, NULL, NULL) == E_POINTER && !data, "GetBuffer(frames NULL)");
+    CHECK(IAudioCaptureClient_GetBuffer(cc, &data, &frames, &flags, NULL, NULL) == AUDCLNT_S_BUFFER_EMPTY && !data && !frames && flags == 0xabc,
+          "GetBuffer before Start -> AUDCLNT_S_BUFFER_EMPTY");
+    int max = mix->nSamplesPerSec * 2, ch = mix->nChannels, got = 0, timeouts = 0;
+    float *buf = calloc((size_t)max * ch, sizeof(float));
+    UINT64 expect = (UINT64)-1;
+    CHECK(IAudioClient_Start(ac) == S_OK, "capture Start");
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < 1000) {
+        if (WaitForSingleObject(ev, 500) != WAIT_OBJECT_0) timeouts++;
+        got += read_packets(cc, buf + (size_t)got * ch, max - got, ch, !got, &expect);
+    }
+    IAudioClient_Stop(ac);
+    /* skip the first 200 ms (the pipe may hold older data); the rest is the runner's 1 kHz tone */
+    int skip = mix->nSamplesPerSec / 5, n = got - skip;
+    double ratio = n > 0 ? tone_ratio(buf + (size_t)skip * ch, n, ch, 1000.0, mix->nSamplesPerSec) : 0, level = n > 0 ? rms(buf + (size_t)skip * ch, n, ch) : 0;
+    printf("capture: %d frames in 1 s, 1 kHz energy ratio %.2f, rms %.3f\n", got, ratio, level);
+    CHECK(timeouts == 0, "capture event timeouts %d", timeouts);
+    CHECK(got > (int)mix->nSamplesPerSec * 8 / 10 && got < (int)mix->nSamplesPerSec * 13 / 10, "captured %d frames in 1 s", got);
+    CHECK(ratio > 0.8 && level > 0.05, "capture has the 1 kHz tone (ratio %.2f, rms %.3f)", ratio, level);
+    CHECK(IAudioClient_Reset(ac) == S_OK && IAudioClient_GetCurrentPadding(ac, &pad) == S_OK && pad == 0, "capture Reset empties the buffer");
+    free(buf); CoTaskMemFree(mix);
+    IAudioCaptureClient_Release(cc); IAudioClient_Release(ac); IMMDevice_Release(mic);
+}
+
+/* loopback: record what a render stream plays, on the same endpoint. The session volume must be
+ * applied to what reaches the device: the second half plays at session volume 0.5. */
+static double tone_mag(const float *x, int n, int stride, double f, double rate)
+{
+    double k = 2 * cos(2 * M_PI * f / rate), s1 = 0, s2 = 0;
+    for (int i = 0; i < n; i++) { double s0 = x[i * stride] + k * s1 - s2; s2 = s1; s1 = s0; }
+    return sqrt(fabs(s1 * s1 + s2 * s2 - k * s1 * s2)) * 2 / n;
+}
+static double lphase;
+static void fill700(BYTE *p, UINT32 frames, const WAVEFORMATEX *wf)
+{
+    for (UINT32 i = 0; i < frames; i++) {
+        float s = (float)(0.4 * sin(lphase)); lphase += 2 * M_PI * 700.0 / wf->nSamplesPerSec;
+        for (int c = 0; c < wf->nChannels; c++) ((float *)p)[i * wf->nChannels + c] = s;
+    }
+}
+static void test_loopback(IMMDevice *dev, int real)
+{
+    IAudioClient *rac = NULL, *lac = NULL;
+    IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&rac);
+    IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&lac);
+    WAVEFORMATEX *mix = NULL; IAudioClient_GetMixFormat(lac, &mix);
+    CHECK(IAudioClient_Initialize(lac, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 200000, mix, NULL) == AUDCLNT_E_WRONG_ENDPOINT_TYPE,
+          "exclusive loopback -> AUDCLNT_E_WRONG_ENDPOINT_TYPE");
+    CHECK(IAudioClient_Initialize(lac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, mix, NULL) == S_OK, "loopback Initialize");
+    IAudioCaptureClient *cc = NULL; IAudioRenderClient *rc = NULL;
+    CHECK(IAudioClient_GetService(lac, &IID_IAudioCaptureClient, (void **)&cc) == S_OK, "loopback GetService(IAudioCaptureClient)");
+    CHECK(IAudioClient_Initialize(rac, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, mix, NULL) == S_OK, "loopback source Initialize");
+    IAudioCaptureClient *cc2 = (void *)1;
+    CHECK(IAudioClient_GetService(rac, &IID_IAudioCaptureClient, (void **)&cc2) == AUDCLNT_E_WRONG_ENDPOINT_TYPE && !cc2, "capture client on a render stream");
+    IAudioClient_GetService(rac, &IID_IAudioRenderClient, (void **)&rc);
+    ISimpleAudioVolume *sv = NULL; IAudioClient_GetService(rac, &IID_ISimpleAudioVolume, (void **)&sv);
+    int rate = mix->nSamplesPerSec, ch = mix->nChannels, max = rate * 3, got = 0, half_at = 0;
+    float *buf = calloc((size_t)max * ch, sizeof(float));
+    UINT64 expect = (UINT64)-1;
+    BYTE *p;
+    phase = 0;
+    IAudioRenderClient_GetBuffer(rc, rate / 10, &p); fill700(p, rate / 10, mix); IAudioRenderClient_ReleaseBuffer(rc, rate / 10, 0);
+    IAudioClient_Start(rac);
+    IAudioClient_Start(lac);
+    for (int half = 0; half < 2; half++) {
+        if (half) { ISimpleAudioVolume_SetMasterVolume(sv, 0.5f, NULL); half_at = got; }
+        DWORD t0 = GetTickCount();
+        while (GetTickCount() - t0 < 700) {
+            Sleep(10);
+            UINT32 pad; IAudioClient_GetCurrentPadding(rac, &pad);
+            if (pad < (UINT32)rate / 10 && IAudioRenderClient_GetBuffer(rc, rate / 10 - pad, &p) == S_OK) {
+                fill700(p, rate / 10 - pad, mix);
+                IAudioRenderClient_ReleaseBuffer(rc, rate / 10 - pad, 0);
+            }
+            got += read_packets(cc, buf + (size_t)got * ch, max - got, ch, !got && !half, &expect);
+        }
+    }
+    IAudioClient_Stop(rac); IAudioClient_Stop(lac);
+    printf("loopback: %d frames captured\n", got);
+    CHECK(got > rate * 12 / 10, "loopback captured %d frames in 1.4 s", got);
+    if (real && got > rate) {
+        /* windows well inside each half (the server's latency delays the switch in the recording) */
+        int w = rate / 5, a = half_at - w - rate / 20, b = got - w - rate / 20;
+        if (a < 0) a = 0;
+        double l1 = tone_mag(buf + (size_t)a * ch, w, ch, 700.0, rate), l2 = tone_mag(buf + (size_t)b * ch, w, ch, 700.0, rate);
+        printf("loopback: 700 Hz amplitude %.3f -> %.3f at session volume 0.5\n", l1, l2);
+        CHECK(l1 > 0.2, "loopback has the 700 Hz tone (amplitude %.3f)", l1);
+        CHECK(fabs(l2 / l1 - 0.5) < 0.05, "session volume applied: amplitude %.3f -> %.3f", l1, l2);
+    } else {
+        double l = rms(buf, got, ch);
+        CHECK(l == 0.0, "the null endpoint's loopback records silence (rms %f)", l);
+    }
+    ISimpleAudioVolume_SetMasterVolume(sv, 1.0f, NULL);
+    free(buf); CoTaskMemFree(mix);
+    ISimpleAudioVolume_Release(sv); IAudioRenderClient_Release(rc); IAudioCaptureClient_Release(cc);
+    IAudioClient_Release(rac); IAudioClient_Release(lac);
+}
+
 int main(int argc, char **argv) {
     double secs = argc > 1 ? atof(argv[1]) : 1.0;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -32,6 +526,23 @@ int main(int argc, char **argv) {
     HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en);
     CHECK(hr == S_OK && en, "CoCreateInstance(MMDeviceEnumerator) hr=%lx", hr);
     if (!en) { printf("AUDIO FAIL\n"); return 1; }
+    char envbuf[8];
+    devices_mode = GetEnvironmentVariableA("TITANIA_TEST_DEVICES", envbuf, sizeof envbuf) > 0;
+    int null_mode = GetEnvironmentVariableA("TITANIA_AUDIO", envbuf, sizeof envbuf) > 0 && !strcmp(envbuf, "null");
+
+    /* ---- IMMNotificationClient: the runner adds and removes a sink once this is registered */
+    static NotifCb ncb;
+    ncb.iface.lpVtbl = &ncb_vtbl; ncb.refs = 1;
+    CHECK(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, NULL) == E_POINTER, "RegisterEndpointNotificationCallback(NULL)");
+    CHECK(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &ncb.iface) == S_OK, "RegisterEndpointNotificationCallback");
+    CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, (IMMNotificationClient *)&test_ctx) == E_NOTFOUND, "Unregister unknown callback");
+    if (devices_mode) touch("audio-ready-hotplug");
+
+    /* ---- EnumAudioEndpoints argument checks */
+    IMMDeviceCollection *badcol = (void *)1;
+    CHECK(IMMDeviceEnumerator_EnumAudioEndpoints(en, 7, DEVICE_STATE_ACTIVE, &badcol) == E_INVALIDARG && !badcol, "EnumAudioEndpoints(bad flow)");
+    CHECK(IMMDeviceEnumerator_EnumAudioEndpoints(en, eAll, DEVICE_STATEMASK_ALL + 1, &badcol) == E_INVALIDARG, "EnumAudioEndpoints(bad mask)");
+    CHECK(IMMDeviceEnumerator_EnumAudioEndpoints(en, eAll, DEVICE_STATEMASK_ALL, NULL) == E_POINTER, "EnumAudioEndpoints(NULL)");
 
     IMMDeviceCollection *col; UINT n = 0;
     IMMDeviceEnumerator_EnumAudioEndpoints(en, eRender, DEVICE_STATE_ACTIVE, &col);
@@ -59,7 +570,16 @@ int main(int argc, char **argv) {
     CHECK(pv.vt == VT_BLOB && pv.blob.cbSize >= sizeof(WAVEFORMATEX), "DeviceFormat blob");
     PropVariantClear(&pv); IPropertyStore_Release(ps);
     IMMDevice *cap = (void *)1;
-    CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &cap) == E_NOTFOUND && !cap, "no capture endpoint -> E_NOTFOUND");
+    hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &cap);
+    if (null_mode) CHECK(hr == E_NOTFOUND && !cap && nc == 0, "no sound server: no capture endpoint -> E_NOTFOUND");
+    else CHECK(nc ? hr == S_OK && cap : hr == E_NOTFOUND && !cap, "default capture endpoint hr=%lx with %u capture endpoints", hr, nc);
+    if (hr == S_OK && cap) {
+        CHECK(IMMDevice_QueryInterface(cap, &IID_IMMEndpoint, (void **)&ep) == S_OK && IMMEndpoint_GetDataFlow(ep, &flow) == S_OK && flow == eCapture,
+              "default capture endpoint flow");
+        IMMEndpoint_Release(ep);
+        IMMDevice_Release(cap);
+    }
+    CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eAll, eConsole, &cap) == E_INVALIDARG, "GetDefaultAudioEndpoint(eAll)");
 
     /* ---- event-driven float stream in the mix format */
     IAudioClient *ac = NULL;
@@ -168,6 +688,54 @@ int main(int argc, char **argv) {
     CHECK(rate > 0.9 && rate < 1.1, "timer-mode clock rate %.3f", rate);
     IAudioClient_Stop(ac);
     IAudioClock_Release(clk); IAudioRenderClient_Release(rc); IAudioClient_Release(ac);
+
+    /* ---- capture, loopback, endpoint volume, sessions; on the runner's test devices when present */
+    /* the server's default sink is shared with the desktop (and other test runs): its volume is never
+     * touched; endpoint volume runs on the runner's test source, or on the null endpoint (software) */
+    IMMDevice *tmic = find_endpoint(en, eCapture, DEVICE_STATE_ACTIVE, L"TitaniaTestMic");
+    if (devices_mode) CHECK(tmic != NULL, "the runner's TitaniaTestMic capture endpoint is listed");
+    if (tmic) test_endpoint_volume(tmic, 1);
+    else if (null_mode) test_endpoint_volume(dev, 0);
+    test_sessions(dev);
+    test_loopback(dev, !null_mode);
+    test_capture(en);
+
+    /* ---- notifications from outside: a sink added and removed, the test sink's volume set to 30 % */
+    if (devices_mode) {
+        vcb.external = 0;   /* the test's own changes with a NULL context counted too */
+        touch("audio-ready-volume");
+        CHECK(wait_count(&ncb.added, 1, 8000), "OnDeviceAdded for the hotplugged sink");
+        CHECK(wait_count(&ncb.notpresent, 1, 8000), "OnDeviceStateChanged(NOTPRESENT) for the removed sink");
+        CHECK(!wcscmp(ncb.added_id, ncb.gone_id), "the same device came and went (%ls / %ls)", ncb.added_id, ncb.gone_id);
+        IMMDevice *gone = NULL; DWORD st = 0;
+        CHECK(IMMDeviceEnumerator_GetDevice(en, ncb.added_id, &gone) == S_OK && IMMDevice_GetState(gone, &st) == S_OK && st == DEVICE_STATE_NOTPRESENT,
+              "the removed device stays known as NOTPRESENT (state %lu)", st);
+        if (gone) {
+            IAudioClient *gac = NULL; WAVEFORMATEX wf2 = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 4, 4, 16, 0 };
+            IMMDevice_Activate(gone, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&gac);
+            CHECK(gac && IAudioClient_Initialize(gac, AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, &wf2, NULL) == AUDCLNT_E_DEVICE_INVALIDATED,
+                  "Initialize on a removed device -> AUDCLNT_E_DEVICE_INVALIDATED");
+            if (gac) IAudioClient_Release(gac);
+            IMMDevice_Release(gone);
+        }
+        IMMDevice *act = find_endpoint(en, eCapture, DEVICE_STATE_ACTIVE, L"TitaniaHotplug"), *all = find_endpoint(en, eCapture, DEVICE_STATE_NOTPRESENT, L"TitaniaHotplug");
+        CHECK(!act && all, "EnumAudioEndpoints filters by state");
+        if (act) IMMDevice_Release(act);
+        if (all) IMMDevice_Release(all);
+        CHECK(wait_count(&vcb.external, 1, 8000) && fabsf(vcb.ext_level - 0.30f) < 0.01f, "OnNotify for the external volume change (%f)", vcb.ext_level);
+        IAudioEndpointVolume *ev = NULL; float v = 0;
+        IMMDevice_Activate(tmic, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&ev);
+        CHECK(ev && IAudioEndpointVolume_GetMasterVolumeLevelScalar(ev, &v) == S_OK && fabsf(v - 0.30f) < 0.01f, "the external volume is read back: %f", v);
+        /* the runner checks on the server that this arrived */
+        if (ev) {
+            IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 0.5f, NULL);
+            IAudioEndpointVolume_UnregisterControlChangeNotify(ev, &vcb.iface);
+            IAudioEndpointVolume_Release(ev);
+        }
+    }
+    CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &ncb.iface) == S_OK, "UnregisterEndpointNotificationCallback");
+    CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &ncb.iface) == E_NOTFOUND, "UnregisterEndpointNotificationCallback twice");
+    if (tmic) IMMDevice_Release(tmic);
 
     IMMDevice_Release(dev); IMMDeviceEnumerator_Release(en);
     CoUninitialize();

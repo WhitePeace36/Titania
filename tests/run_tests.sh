@@ -130,7 +130,7 @@ if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
     pacat --raw --latency-msec=10 </dev/zero >/dev/null 2>&1 & KEEP=$!   # keep the null sink in low-latency mode, like hardware
     sleep 2.5                                                                # (an idle null sink renders up to 2 s ahead)
     parec -d "$sink.monitor" --raw --format=s16le --rate=48000 --channels=2 >"$B/audio-capture.raw" 2>/dev/null & REC=$!
-    run "audio (WASAPI over PulseAudio/PipeWire)" "AUDIO OK" ../titania audio.exe
+    run "audio (WASAPI over PulseAudio/PipeWire: render, capture, loopback, endpoint volume, sessions, hotplug)" "AUDIO DEVICES OK" sh ../../tests/audio_devices.sh ../titania audio.exe
     kill $REC $KEEP 2>/dev/null; wait $REC $KEEP 2>/dev/null
     run "audio reached the sink (monitor capture has the tone)" "TONE OK" python3 -I ../../tests/tone_check.py ../audio-capture.raw
 else

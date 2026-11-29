@@ -395,9 +395,12 @@ find them.
 **MMDevAPI/WASAPI** is implemented directly on PulseAudio's native protocol, which PipeWire
 serves via pipewire-pulse, so it works on any desktop. Native XAudio2 redistributables,
 FMOD, Wwise, Unity and Unreal all sit on WASAPI.
-- Endpoints are the server's sinks, with stable `{0.0.0.00000000}.{guid}` ids. The default
-  endpoint connects with no sink name, so it follows the user's default device in Plasma or
-  pavucontrol.
+- Endpoints are the server's sinks (render) and sources (capture; monitor sources are reached
+  through loopback instead), with stable `{0.0.0.00000000}.{guid}` / `{0.0.1.00000000}.{guid}`
+  ids. The default endpoint connects with no device name, so it follows the user's default
+  device in Plasma or pavucontrol. The lists follow the server: new devices are added, removed
+  ones become `DEVICE_STATE_NOTPRESENT`, and `IMMNotificationClient` hears about both and about
+  default-device changes.
 - `IAudioClient3` covers shared mode (any well-formed PCM/float format; the server resamples
   and remaps) and emulated exclusive mode, in both event-driven and timer-driven styles,
   with Windows' period and buffer rules and error codes.
@@ -405,14 +408,27 @@ FMOD, Wwise, Unity and Unreal all sit on WASAPI.
   default, 3 ms minimum through `IAudioClient3`) hands the server exactly as much as it
   requests, so pacing follows the sink's clock and there is no drift. It then signals the
   app's event.
-- `IAudioClock` reports the *audible* position from the server's interpolated timing, like
-  Windows.
-- `ISimpleAudioVolume` and `IAudioStreamVolume` are applied in software on the way out, so
-  per-application volume on the desktop stays independent.
+- Capture (`IAudioCaptureClient`) runs the same way in reverse: the period thread moves what the
+  server recorded into the endpoint buffer, which is handed out in packets of one period with
+  device positions; overruns drop the oldest data and flag `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`.
+  `AUDCLNT_STREAMFLAGS_LOOPBACK` on a render endpoint records the sink's monitor.
+- `IAudioClock`/`IAudioClock2` report the *audible* position from the server's interpolated
+  timing, like Windows.
+- Sessions: streams with the same session GUID on an endpoint share `ISimpleAudioVolume` and
+  `IChannelAudioVolume` (also reachable through `IAudioSessionManager2`); session and stream
+  volume (`IAudioStreamVolume`) are applied in software on the way out, so per-application
+  volume on the desktop stays independent. `IAudioSessionControl2` reports state changes and
+  the other session events.
+- `IAudioEndpointVolume(Ex)` is the device's volume on the server (the scalar is the server's
+  volume, dB its software curve), with `OnNotify` for changes from either side. Requests go
+  out one at a time and stale reports are ignored until the server confirms them:
+  pipewire-pulse answers with the state the node last reported, so back-to-back changes would
+  otherwise undo each other.
+- Notifications (`IMMNotificationClient`, `IAudioEndpointVolumeCallback`, `IAudioSessionEvents`)
+  run on one Windows notification thread, never on the caller's or the server's thread.
 - Without a server (or with `TITANIA_AUDIO=null`) a null endpoint consumes audio in real
   time, so games that insist on an audio device still run.
-- Not yet: capture endpoints, loopback, `IAudioEndpointVolume`, device-change
-  notifications, and builtin XAudio2 (FAudio-style) for games that ship no redistributable.
+- Not yet: `IAudioMeterInformation`, ducking, spatial audio (`ISpatialAudioClient`).
 
 ## 13. Gamepads (`src/xinput.cpp`)
 
