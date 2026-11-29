@@ -1,5 +1,5 @@
 /*
- * Builtin programs: Windows system programs Titania implements itself (today msiexec.exe). Each
+ * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe). Each
  * prefix gets a small stub PE file under its system name (system32: PE32+, SysWOW64: PE32) so that
  * CreateProcess, ShellExecute and file-existence checks find it; the stub has no code, only a marker
  * in its DOS stub, and the loader runs the builtin entry point in its place.
@@ -10,11 +10,12 @@
 #include <unistd.h>
 
 extern int tt_msiexec_main(void);   /* msi_product.cpp */
+extern int tt_netsh_main(void);     /* netsh.cpp */
 
 namespace {
 const char MARKER[] = "Titania builtin program: ";
 struct Program { const char *name; int (*entry)(void); };
-const Program programs[] = { { "msiexec", tt_msiexec_main } };
+const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main } };
 
 void stub_image(bool pe64, const char *name, uint8_t *b, size_t n)
 {
