@@ -1071,7 +1071,14 @@ static void test_hotkey(void)
 
 /* ------------------------------------------------------------------ tooltips */
 
-static void wait_pump(int ms) { DWORD end = GetTickCount() + (DWORD)ms; while ((int)(end - GetTickCount()) > 0) { pump_msgs(); Sleep(5); } pump_msgs(); }
+/* QPC, not GetTickCount: the tick count advances in timer-period steps (15.6 ms, as on Windows), so
+ * a 100 ms wait measured with it can last 115 ms, past the tooltip's 100 ms leave check */
+static void wait_pump(int ms)
+{
+    LARGE_INTEGER f, t0, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    do { pump_msgs(); Sleep(5); QueryPerformanceCounter(&t); } while ((t.QuadPart - t0.QuadPart) * 1000 / f.QuadPart < ms);
+    pump_msgs();
+}
 
 static void test_tooltips(void)
 {
