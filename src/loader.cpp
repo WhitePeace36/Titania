@@ -113,7 +113,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* windowing, shell, COM */
     { "user32", "user32" }, { "gdi32", "user32" }, { "imm32", "user32" }, { "dwmapi", "user32" }, { "uxtheme", "user32" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
-    { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" },
+    { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "dcomp", "user32" },
     { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" },
     { "opengl32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },
@@ -455,7 +455,7 @@ std::vector<std::string> tt_proton_wine_dirs(void);
 static bool wine_dll_allowed(const char *fname)
 {
     static const char *const ok[] = {
-        "gdiplus.dll", "mlang.dll", "mfplat.dll", "mfreadwrite.dll", "rtworkq.dll", "lsteamclient.dll",
+        "gdiplus.dll", "mlang.dll", "rtworkq.dll", "lsteamclient.dll",   /* mfplat and mfreadwrite are builtin */
         "libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll", "xactengine3_7.dll", NULL };
     /* never wined3d or what imports it (Wine's d3dcompiler_47, d3d8/9, dxgi, ddraw): Titania's d3dcompiler
      * (vkd3d-shader), DXVK, VKD3D-Proton and d7vk serve those */

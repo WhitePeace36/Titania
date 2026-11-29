@@ -54,7 +54,8 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, `LISTBOX`, scroll bars, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ (dialog manager, `BUTTON`/`EDIT`/`STATIC`: roadmap) |
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
 | **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through Wine's wined3d on Titania's OpenGL; Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
-| MSVC runtime builtins, Media Foundation, IME, Wayland clipboard | ❌ roadmap |
+| **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode | ✅ (64-bit; media session, sink writer, MFTs: roadmap) |
+| MSVC runtime builtins, IME, Wayland clipboard | ❌ roadmap |
 
 ## Build
 

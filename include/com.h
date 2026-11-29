@@ -48,8 +48,9 @@ enum : unsigned short {
 struct PROPVARIANT {
     USHORT vt, r1, r2, r3;
     union {
-        ULONG ulVal; LONG lVal; ULONGLONG uhVal; WCHAR *pwszVal; GUID *puuid;
-        struct { ULONG cbSize; BYTE *pBlobData; } blob;
+        ULONG ulVal; LONG lVal; ULONGLONG uhVal; LONGLONG hVal; WCHAR *pwszVal; GUID *puuid;
+        double dblVal; float fltVal; short boolVal; void *punkVal;   /* punkVal: an IUnknown */
+        struct { ULONG cbSize; BYTE *pBlobData; } blob;               /* also VT_VECTOR | VT_UI1 (caub) */
     };
 };
 static_assert(sizeof(PROPVARIANT) == (TT_64 ? 24 : 16));

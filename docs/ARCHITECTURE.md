@@ -544,7 +544,8 @@ screenshot pixel checks for GDI and OpenGL):
    on the WASAPI layer; audio capture; `IAudioEndpointVolume` (VLC asks for it).
 6. Windows.Gaming.Input; `winmm` joysticks.
 7. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
-8. Media Foundation, IME (`text-input-v3`), Wayland clipboard (`wl_data_device`), custom
+8. Media Foundation beyond the source reader (media session, source resolver, sink writer, MFTs;
+   `src/mfplat.cpp`, `src/mfreader.cpp` on FFmpeg), IME (`text-input-v3`), Wayland clipboard (`wl_data_device`), custom
    cursor images, GL in child windows at their offset, `WGL_ARB_pbuffer`.
 9. Per-object locks for waits and signals (`tt_sync_lock` is global; BENCHMARKS.md).
 10. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for

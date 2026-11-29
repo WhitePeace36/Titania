@@ -577,9 +577,12 @@ static WINAPI LONG tt_CLSIDFromString(LPCWSTR s, GUID *g)
 static WINAPI LONG tt_PropVariantClear(PROPVARIANT *p)
 {
     if (!p) return S_OK;
-    if (p->vt == VT_LPWSTR) free(p->pwszVal);
-    else if (p->vt == VT_BLOB) free(p->blob.pBlobData);
-    else if (p->vt == VT_CLSID) free(p->puuid);
+    /* the values are CoTaskMemAlloc'd: the process heap, not malloc (free() on a heap block aborts) */
+    if (p->vt == VT_LPWSTR) tt_heap_free(p->pwszVal);
+    else if (p->vt == VT_BLOB || p->vt == (VT_VECTOR | VT_UI1)) tt_heap_free(p->blob.pBlobData);
+    else if (p->vt == VT_CLSID) tt_heap_free(p->puuid);
+    else if ((p->vt == VT_UNKNOWN || p->vt == VT_DISPATCH) && p->punkVal) ((tt::IUnknown *)p->punkVal)->Release();
+    else if (p->vt == VT_BSTR && p->pwszVal) ((void (WINAPI *)(WCHAR *))tt_builtin_lookup("oleaut32", "SysFreeString"))(p->pwszVal);
     memset(p, 0, sizeof *p);
     return S_OK;
 }

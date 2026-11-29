@@ -106,6 +106,16 @@ screen, titles (OSC 0). Before, only the size was reported and the rest was miss
 DLL unloading: the last FreeLibrary/LdrUnloadDll runs DLL_PROCESS_DETACH (TLS callbacks, DllMain and
 so the DLL's atexit handlers), releases the DLLs it imports, frees its TLS slot for reuse and unmaps
 it; GetModuleHandleEx takes a reference (PIN pins). FreeLibrary only dropped a reference before.
+Media Foundation, builtin (mfplat and mfreadwrite came from Wine's PE DLLs, which need winegstreamer):
+attribute stores, media types and WAVEFORMATEX conversion, memory buffers, samples, async results,
+work items and queues on the thread pool, event queues and media events, MFTRegister/MFTUnregister in
+the registry, the legacy IMediaBuffer; the source reader on FFmpeg (loaded at run time with the build's
+sonames): native types of every audio/video stream, RGB32/ARGB32/RGB24/NV12/YUY2/I420/YV12 and PCM/float
+output through libswscale/libswresample, seeking, duration, stream selection, flushing, the
+asynchronous callback mode, URLs and application byte streams. propsys PropVariantTo{Int,UInt}{32,64}/
+Double/Boolean. Fixed on the way: PropVariantClear freed CoTaskMemAlloc'd values with free(). Not yet:
+the media session and media sources as objects (MFCreateMediaSession, MFCreateSourceResolver), sink
+writers, MFTs (decoders as transforms); 32-bit has no reader (no 32-bit FFmpeg).
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
