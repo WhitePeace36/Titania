@@ -168,6 +168,11 @@ $(BUILD)/tests/cursoricon.exe: tests/cursoricon.c tests/cursoricon.rc tests/make
 	python3 -I tests/make_icons.py $(BUILD)/tests
 	$(WINDRES) -I $(BUILD)/tests -o $(BUILD)/tests/cursoricon_rc.o tests/cursoricon.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/cursoricon_rc.o $(TEST_LIBS)
+# PlaySound: a WAVE file, also linked in as a resource
+$(BUILD)/tests/winmm.exe: tests/winmm.c tests/winmm.rc tests/make_wav.py | $(BUILD)/tests
+	python3 -I tests/make_wav.py $(BUILD)/tests/winmm_tone.wav
+	$(WINDRES) -I $(BUILD)/tests -o $(BUILD)/tests/winmm_rc.o tests/winmm.rc
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/winmm_rc.o $(TEST_LIBS)
 # HID: setupapi, cfgmgr32 and hid.dll import libraries
 $(BUILD)/tests/hid.exe: tests/hid.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lcfgmgr32 -lhid

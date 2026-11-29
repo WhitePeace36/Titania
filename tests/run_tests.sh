@@ -35,7 +35,7 @@ run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRIC
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
 run "rtl (Ldr, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
-run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; waveIn/MIDI without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
+run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; waveIn/MIDI without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
 # d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture
 if [ "$B" = build32 ]; then VKU=/usr/lib32/libvkd3d-utils.so.1; else VKU=/usr/lib/libvkd3d-utils.so.1; fi
 if [ -e "$VKU" ]; then
@@ -132,6 +132,7 @@ if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
     parec -d "$sink.monitor" --raw --format=s16le --rate=48000 --channels=2 >"$B/audio-capture.raw" 2>/dev/null & REC=$!
     run "audio (WASAPI over PulseAudio/PipeWire: render, capture, loopback, endpoint volume, sessions, hotplug)" "AUDIO DEVICES OK" sh ../../tests/audio_devices.sh ../titania audio.exe
     kill $REC $KEEP 2>/dev/null; wait $REC $KEEP 2>/dev/null
+    run "winmm on the server (waveOut on the default sink, waveIn records a test source)" "AUDIO DEVICES OK" env TITANIA_STRICT=1 sh ../../tests/audio_devices.sh --mic-only ../titania winmm.exe
     run "audio reached the sink (monitor capture has the tone)" "TONE OK" python3 -I ../../tests/tone_check.py ../audio-capture.raw
 else
     run "audio (null endpoint, no sound server)" "AUDIO OK" env TITANIA_AUDIO=null ../titania audio.exe

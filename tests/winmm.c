@@ -1,10 +1,13 @@
-/* winmm waveform output on WASAPI, and the no-device answers of waveIn and MIDI (src/winmm_wave.cpp):
- * an error case and a success case per function. Runs on the null endpoint (TITANIA_AUDIO=null),
- * which consumes audio in real time. */
+/* winmm waveform audio on WASAPI and the no-device answers of MIDI (src/winmm_wave.cpp): an error
+ * case and a success case per function. waveOut runs on the null endpoint (TITANIA_AUDIO=null), which
+ * consumes audio in real time, or on the server's default sink. waveIn: without a server there are
+ * no capture devices; with TITANIA_TEST_DEVICES=1 (tests/audio_devices.sh --mic-only) it records the
+ * runner's TitaniaTestMic source, which plays a 1 kHz tone. */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
 #include <mmsystem.h>
+#include <math.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -20,6 +23,117 @@ static void CALLBACK wave_cb(HWAVEOUT h, UINT msg, DWORD_PTR inst, DWORD_PTR p1,
 }
 static int wait_done(LONG n, DWORD ms) { DWORD t0 = GetTickCount(); while (done_count < n && GetTickCount() - t0 < ms) Sleep(5); return done_count >= n; }
 
+static volatile LONG in_opened, in_closed, in_data;
+static WAVEHDR *volatile in_last;
+static void CALLBACK wavein_cb(HWAVEIN h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    (void)h; (void)p2;
+    if (inst != 0x5678) return;
+    if (msg == WIM_OPEN) InterlockedIncrement(&in_opened);
+    if (msg == WIM_CLOSE) InterlockedIncrement(&in_closed);
+    if (msg == WIM_DATA) { in_last = (WAVEHDR *)p1; InterlockedIncrement(&in_data); }
+}
+static int wait_in(LONG n, DWORD ms) { DWORD t0 = GetTickCount(); while (in_data < n && GetTickCount() - t0 < ms) Sleep(5); return in_data >= n; }
+/* share of the energy at frequency f (Goertzel) in 16-bit mono */
+static double tone_ratio16(const short *x, int n, double f, double rate)
+{
+    double k = 2 * cos(2 * 3.14159265358979 * f / rate), s1 = 0, s2 = 0, e = 0;
+    for (int i = 0; i < n; i++) { double v = x[i], s0 = v + k * s1 - s2; s2 = s1; s1 = s0; e += v * v; }
+    return e > 0 ? (s1 * s1 + s2 * s2 - k * s1 * s2) / (e * n / 2) : 0;
+}
+
+/* waveIn on the runner's test source: 16 kHz mono 16-bit, the server converts */
+static void test_wavein(void)
+{
+    UINT n = waveInGetNumDevs(), dev = (UINT)-1;
+    WAVEINCAPSW ic; WAVEINCAPSA ica;
+    CHECK(n >= 1);
+    for (UINT i = 0; i < n; i++)
+        if (waveInGetDevCapsW(i, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcscmp(ic.szPname, L"TitaniaTestMic")) dev = i;
+    CHECK(dev != (UINT)-1);
+    if (dev == (UINT)-1) return;
+    CHECK(waveInGetDevCapsW(n, &ic, sizeof ic) == MMSYSERR_BADDEVICEID);
+    CHECK(waveInGetDevCapsW(dev, NULL, sizeof ic) == MMSYSERR_INVALPARAM);
+    CHECK(waveInGetDevCapsA(dev, &ica, sizeof ica) == MMSYSERR_NOERROR && !strcmp(ica.szPname, "TitaniaTestMic") && ica.wChannels == 2);
+    CHECK(waveInGetDevCapsA(WAVE_MAPPER, &ica, sizeof ica) == MMSYSERR_NOERROR && !strcmp(ica.szPname, "Microsoft Sound Mapper"));
+
+    WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 1, 16000, 32000, 2, 16, 0 };
+    HWAVEIN h = NULL;
+    CHECK(waveInOpen(&h, n, &wf, 0, 0, CALLBACK_NULL) == MMSYSERR_BADDEVICEID);
+    CHECK(waveInOpen(&h, dev, NULL, 0, 0, CALLBACK_NULL) == MMSYSERR_INVALPARAM);
+    { WAVEFORMATEX bad = wf; bad.nBlockAlign = 3; CHECK(waveInOpen(&h, dev, &bad, 0, 0, CALLBACK_NULL) == WAVERR_BADFORMAT); }
+    CHECK(waveInOpen(&h, dev, &wf, 0, 0, 0x70000) == MMSYSERR_INVALFLAG);
+    CHECK(waveInOpen(NULL, dev, &wf, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_NOERROR);
+    CHECK(waveInOpen(&h, dev, &wf, (DWORD_PTR)wavein_cb, 0x5678, CALLBACK_FUNCTION) == MMSYSERR_NOERROR && h && in_opened == 1);
+    if (!h) return;
+    UINT id = 99;
+    CHECK(waveInGetID(h, &id) == MMSYSERR_NOERROR && id == dev);
+    CHECK(waveInGetID((HWAVEIN)(ULONG_PTR)0xdead0, &id) == MMSYSERR_INVALHANDLE && waveInGetID(h, NULL) == MMSYSERR_INVALPARAM);
+    CHECK(waveInGetDevCapsW((UINT_PTR)h, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcscmp(ic.szPname, L"TitaniaTestMic"));   /* a handle stands for its device */
+
+    static short rec[4][1600];                                                                  /* 100 ms each */
+    WAVEHDR hd[4];
+    memset(hd, 0, sizeof hd);
+    for (int i = 0; i < 4; i++) { hd[i].lpData = (LPSTR)rec[i]; hd[i].dwBufferLength = sizeof rec[i]; }
+    CHECK(waveInAddBuffer(h, &hd[0], sizeof hd[0]) == WAVERR_UNPREPARED);
+    CHECK(waveInPrepareHeader((HWAVEIN)(ULONG_PTR)0xdead0, &hd[0], sizeof hd[0]) == MMSYSERR_INVALHANDLE);
+    CHECK(waveInPrepareHeader(h, NULL, sizeof hd[0]) == MMSYSERR_INVALPARAM && waveInPrepareHeader(h, &hd[0], 4) == MMSYSERR_INVALPARAM);
+    for (int i = 0; i < 4; i++) CHECK(waveInPrepareHeader(h, &hd[i], sizeof hd[i]) == MMSYSERR_NOERROR && (hd[i].dwFlags & WHDR_PREPARED));
+    for (int i = 0; i < 3; i++) CHECK(waveInAddBuffer(h, &hd[i], sizeof hd[i]) == MMSYSERR_NOERROR && (hd[i].dwFlags & WHDR_INQUEUE));
+    CHECK(waveInAddBuffer(h, &hd[0], sizeof hd[0]) == WAVERR_STILLPLAYING);
+    CHECK(waveInUnprepareHeader(h, &hd[0], sizeof hd[0]) == WAVERR_STILLPLAYING);
+    CHECK(waveInAddBuffer((HWAVEIN)(ULONG_PTR)0xdead0, &hd[3], sizeof hd[3]) == MMSYSERR_INVALHANDLE);
+    Sleep(150);
+    CHECK(in_data == 0 && hd[0].dwBytesRecorded == 0);                                      /* nothing before waveInStart */
+    MMTIME t = { TIME_BYTES };
+    CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.u.cb == 0);
+    CHECK(waveInGetPosition(h, NULL, sizeof t) == MMSYSERR_INVALPARAM);
+    CHECK(waveInStart((HWAVEIN)(ULONG_PTR)0xdead0) == MMSYSERR_INVALHANDLE);
+    DWORD t0 = GetTickCount();
+    CHECK(waveInStart(h) == MMSYSERR_NOERROR);
+    CHECK(wait_in(2, 2000));
+    DWORD el = GetTickCount() - t0;
+    CHECK(el >= 150 && el < 1000);                                                          /* two 100 ms buffers take real time */
+    CHECK((hd[0].dwFlags & WHDR_DONE) && !(hd[0].dwFlags & WHDR_INQUEUE) && hd[0].dwBytesRecorded == sizeof rec[0]);
+    CHECK((hd[1].dwFlags & WHDR_DONE) && hd[1].dwBytesRecorded == sizeof rec[1]);
+    /* the second buffer is well inside the recording: the runner's 1 kHz tone */
+    double r = tone_ratio16(rec[1], 1600, 1000.0, 16000.0);
+    printf("waveIn: 1 kHz energy ratio %.2f\n", r);
+    CHECK(r > 0.8);
+    t.wType = TIME_MS;
+    CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.u.ms >= 200);
+    t.wType = TIME_SAMPLES;
+    CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.u.sample >= 3200);
+    /* stop: the buffer being filled comes back with what it has, the empty one stays queued */
+    CHECK(waveInAddBuffer(h, &hd[3], sizeof hd[3]) == MMSYSERR_NOERROR);
+    Sleep(30);
+    CHECK(waveInStop(h) == MMSYSERR_NOERROR);
+    CHECK(in_data == 3 && in_last == &hd[2] && (hd[2].dwFlags & WHDR_DONE) && hd[2].dwBytesRecorded > 0 && hd[2].dwBytesRecorded <= sizeof rec[2]);
+    CHECK((hd[3].dwFlags & WHDR_INQUEUE) && hd[3].dwBytesRecorded == 0);
+    CHECK(waveInClose(h) == WAVERR_STILLPLAYING);
+    /* reset: everything comes back, the position starts over */
+    CHECK(waveInReset((HWAVEIN)(ULONG_PTR)0xdead0) == MMSYSERR_INVALHANDLE);
+    CHECK(waveInReset(h) == MMSYSERR_NOERROR && in_data == 4 && (hd[3].dwFlags & WHDR_DONE) && !(hd[3].dwFlags & WHDR_INQUEUE));
+    t.wType = TIME_BYTES;
+    CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.u.cb == 0);
+    CHECK(waveInMessage(h, 0x4000, 0, 0) == MMSYSERR_NOTSUPPORTED);
+    for (int i = 0; i < 4; i++) CHECK(waveInUnprepareHeader(h, &hd[i], sizeof hd[i]) == MMSYSERR_NOERROR && !(hd[i].dwFlags & WHDR_PREPARED));
+    CHECK(waveInClose(h) == MMSYSERR_NOERROR && in_closed == 1);
+    CHECK(waveInClose(h) == MMSYSERR_INVALHANDLE);
+    /* the mapper records from the default source */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(waveInOpen(&h, WAVE_MAPPER, &wf, (DWORD_PTR)ev, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR);
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);                                   /* WIM_OPEN */
+    WAVEHDR one = { (LPSTR)rec[0], sizeof rec[0] };
+    CHECK(waveInPrepareHeader(h, &one, sizeof one) == MMSYSERR_NOERROR && waveInAddBuffer(h, &one, sizeof one) == MMSYSERR_NOERROR);
+    CHECK(waveInStart(h) == MMSYSERR_NOERROR);
+    CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 && (one.dwFlags & WHDR_DONE) && one.dwBytesRecorded == sizeof rec[0]);   /* WIM_DATA */
+    waveInReset(h);
+    waveInUnprepareHeader(h, &one, sizeof one);
+    CHECK(waveInClose(h) == MMSYSERR_NOERROR && WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);   /* WIM_CLOSE */
+    CloseHandle(ev);
+}
+
 int main(void)
 {
     static BYTE pcm[8000 * 2];                              /* 2 s of 8 kHz 8-bit mono */
@@ -29,15 +143,18 @@ int main(void)
     MMRESULT r;
 
     /* ---- waveOutGetNumDevs / waveOutGetDevCaps ---- */
-    CHECK(waveOutGetNumDevs() == 1);
+    char envbuf[8];
+    int devices_mode = GetEnvironmentVariableA("TITANIA_TEST_DEVICES", envbuf, sizeof envbuf) > 0;
+    UINT nout = waveOutGetNumDevs();
+    CHECK(devices_mode ? nout >= 1 : nout == 1);                                             /* the null endpoint */
     WAVEOUTCAPSW caps; WAVEOUTCAPSA capsa;
-    CHECK(waveOutGetDevCapsW(5, &caps, sizeof caps) == MMSYSERR_BADDEVICEID);
+    CHECK(waveOutGetDevCapsW(nout, &caps, sizeof caps) == MMSYSERR_BADDEVICEID);
     CHECK(waveOutGetDevCapsW(0, NULL, sizeof caps) == MMSYSERR_INVALPARAM);
     CHECK(waveOutGetDevCapsW(0, &caps, sizeof caps) == MMSYSERR_NOERROR && caps.wChannels == 2 && caps.szPname[0] && (caps.dwSupport & WAVECAPS_VOLUME));
     CHECK(waveOutGetDevCapsA(WAVE_MAPPER, &capsa, sizeof capsa) == MMSYSERR_NOERROR && !strcmp(capsa.szPname, "Microsoft Sound Mapper"));
 
     /* ---- waveOutOpen ---- */
-    CHECK(waveOutOpen(&h, 3, &wf, 0, 0, CALLBACK_NULL) == MMSYSERR_BADDEVICEID);
+    CHECK(waveOutOpen(&h, nout, &wf, 0, 0, CALLBACK_NULL) == MMSYSERR_BADDEVICEID);
     CHECK(waveOutOpen(&h, 0, NULL, 0, 0, CALLBACK_NULL) == MMSYSERR_INVALPARAM);
     { WAVEFORMATEX bad = wf; bad.nBlockAlign = 3; CHECK(waveOutOpen(&h, 0, &bad, 0, 0, CALLBACK_NULL) == WAVERR_BADFORMAT); }
     { WAVEFORMATEX bad = wf; bad.wFormatTag = 0x55 /* MP3 */; CHECK(waveOutOpen(&h, 0, &bad, 0, 0, CALLBACK_NULL) == WAVERR_BADFORMAT); }
@@ -108,7 +225,7 @@ int main(void)
     CHECK(waveOutSetVolume(h, 0x40008000) == MMSYSERR_NOERROR && waveOutGetVolume(h, &vol) == MMSYSERR_NOERROR && vol == 0x40008000);
     CHECK(waveOutSetVolume(0, 0x11112222) == MMSYSERR_NOERROR && waveOutGetVolume(0, &vol) == MMSYSERR_NOERROR && vol == 0x11112222);
     CHECK(waveOutGetID((HWAVEOUT)(ULONG_PTR)0xdead0, (UINT *)&id) == MMSYSERR_INVALHANDLE);
-    CHECK(waveOutGetID(h, (UINT *)&id) == MMSYSERR_NOERROR && id == 0);
+    CHECK(waveOutGetID(h, (UINT *)&id) == MMSYSERR_NOERROR && id < nout);                  /* the mapper's handle: the default device */
     CHECK(waveOutGetPitch((HWAVEOUT)(ULONG_PTR)0xdead0, &pitch) == MMSYSERR_INVALHANDLE && waveOutGetPitch(h, &pitch) == MMSYSERR_NOTSUPPORTED);
     CHECK(waveOutSetPlaybackRate(h, 0x10000) == MMSYSERR_NOTSUPPORTED);
     char text[256]; WCHAR wtext[256];
@@ -139,8 +256,9 @@ int main(void)
         CloseHandle(ev);
     }
 
-    /* ---- waveIn: no capture devices ---- */
-    {
+    /* ---- waveIn: the test source, or no capture devices without a server ---- */
+    if (devices_mode) test_wavein();
+    else {
         HWAVEIN wi = (HWAVEIN)1; WAVEINCAPSW ic; WAVEHDR hd = { 0 };
         CHECK(waveInGetNumDevs() == 0);
         CHECK(waveInGetDevCapsW(0, NULL, sizeof ic) == MMSYSERR_INVALPARAM && waveInGetDevCapsW(0, &ic, sizeof ic) == MMSYSERR_BADDEVICEID);
@@ -149,6 +267,53 @@ int main(void)
         CHECK(waveInOpen(&wi, WAVE_MAPPER, &wf, 0, 0, 0) == MMSYSERR_NODRIVER);
         CHECK(waveInClose((HWAVEIN)(ULONG_PTR)0xdead0) == MMSYSERR_INVALHANDLE && waveInAddBuffer((HWAVEIN)(ULONG_PTR)0xdead0, &hd, sizeof hd) == MMSYSERR_INVALHANDLE);
     }
+    /* ---- PlaySound: 0.25 s of 440 Hz (tests/make_wav.py) from a file, a resource, memory, an alias ---- */
+    {
+        DWORD t0 = GetTickCount(), el;
+        CHECK(PlaySoundW(L"winmm_tone.wav", NULL, SND_FILENAME | SND_SYNC | SND_NODEFAULT));
+        el = GetTickCount() - t0;
+        CHECK(el >= 200 && el < 2000);                                                      /* SND_SYNC: played to the end */
+        CHECK(!PlaySoundW(L"no_such_file.wav", NULL, SND_FILENAME | SND_NODEFAULT));
+        CHECK(!PlaySoundW(L"NoSuchAlias", NULL, SND_ALIAS | SND_NODEFAULT));
+        CHECK(!PlaySoundW((LPCWSTR)SND_ALIAS_SYSTEMASTERISK, NULL, SND_ALIAS_ID | SND_NODEFAULT));   /* no sound scheme in the prefix */
+        CHECK(!PlaySoundW(L"NOSUCH", GetModuleHandleW(NULL), SND_RESOURCE | SND_NODEFAULT));
+        t0 = GetTickCount();
+        CHECK(PlaySoundW(L"TONE", GetModuleHandleW(NULL), SND_RESOURCE | SND_SYNC | SND_NODEFAULT) && GetTickCount() - t0 >= 200);
+        /* Regression: PlaySoundA handed SND_RESOURCE names (which contain the SND_MEMORY bit) over unconverted */
+        t0 = GetTickCount();
+        CHECK(PlaySoundA("TONE", GetModuleHandleW(NULL), SND_RESOURCE | SND_SYNC | SND_NODEFAULT) && GetTickCount() - t0 >= 200);
+        t0 = GetTickCount();
+        CHECK(sndPlaySoundW(L"winmm_tone.wav", SND_SYNC | SND_NODEFAULT) && GetTickCount() - t0 >= 200);
+
+        static BYTE wav[8192]; DWORD got = 0;
+        HANDLE f = CreateFileW(L"winmm_tone.wav", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, wav, sizeof wav, &got, NULL) && got > 4000);
+        CloseHandle(f);
+        static BYTE junk[64] = "RIFX not a wave file";
+        CHECK(!PlaySoundW((LPCWSTR)junk, NULL, SND_MEMORY | SND_NODEFAULT));
+        t0 = GetTickCount();
+        CHECK(PlaySoundW((LPCWSTR)wav, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT));
+        CHECK(GetTickCount() - t0 < 150);                                                   /* SND_ASYNC returns at once */
+        CHECK(PlaySoundW(NULL, NULL, 0));                                                   /* stops it */
+        /* a looping sound keeps playing: SND_NOSTOP fails until SND_PURGE stops it */
+        CHECK(PlaySoundW((LPCWSTR)wav, NULL, SND_MEMORY | SND_ASYNC | SND_LOOP | SND_NODEFAULT));
+        Sleep(400);                                                                         /* longer than one pass */
+        CHECK(!PlaySoundW(L"winmm_tone.wav", NULL, SND_FILENAME | SND_NOSTOP | SND_NODEFAULT));
+        CHECK(PlaySoundW(NULL, NULL, SND_PURGE));
+        CHECK(PlaySoundW(L"winmm_tone.wav", NULL, SND_FILENAME | SND_NOSTOP | SND_ASYNC | SND_NODEFAULT));
+        /* an alias of the sound scheme */
+        WCHAR full[MAX_PATH]; HKEY k;
+        GetFullPathNameW(L"winmm_tone.wav", MAX_PATH, full, NULL);
+        CHECK(RegCreateKeyW(HKEY_CURRENT_USER, L"AppEvents\\Schemes\\Apps\\.Default\\TitaniaTest\\.Current", &k) == ERROR_SUCCESS);
+        RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)full, (DWORD)(wcslen(full) + 1) * sizeof(WCHAR));
+        RegCloseKey(k);
+        t0 = GetTickCount();
+        CHECK(PlaySoundW(L"TitaniaTest", NULL, SND_ALIAS | SND_SYNC | SND_NODEFAULT) && GetTickCount() - t0 >= 200);   /* stops the async one first */
+        t0 = GetTickCount();
+        CHECK(PlaySoundA("TitaniaTest", NULL, SND_SYNC | SND_NODEFAULT) && GetTickCount() - t0 >= 200);   /* no type flag: alias first */
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"AppEvents\\Schemes\\Apps\\.Default\\TitaniaTest");
+    }
+
     /* ---- MIDI: no devices ---- */
     {
         HMIDIOUT mo = (HMIDIOUT)1; MIDIOUTCAPSW mc;

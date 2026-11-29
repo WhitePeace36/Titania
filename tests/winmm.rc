@@ -1,0 +1,2 @@
+/* tests/winmm.c: a WAVE resource for PlaySound(SND_RESOURCE); the file comes from tests/make_wav.py */
+TONE WAVE "winmm_tone.wav"
