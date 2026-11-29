@@ -12,6 +12,8 @@
 # usage: audio_devices.sh [--mic-only] COMMAND...    (cwd: the test directory)
 here=$(cd "$(dirname "$0")" && pwd)
 full=1; [ "$1" = --mic-only ] && { full=0; shift; }
+# sources a killed earlier run left behind would shadow ours (same names)
+pactl list short modules 2>/dev/null | grep -E "source_name=titania_(test_mic|hotplug) " | while read -r m rest; do pactl unload-module "$m"; done
 dir=$(mktemp -d)
 mkfifo "$dir/mic.fifo" "$dir/hotplug.fifo"
 rm -f audio-ready-hotplug audio-ready-volume
@@ -20,6 +22,7 @@ mic=$(pactl load-module module-pipe-source source_name=titania_test_mic file="$d
 # the session manager may restore an earlier volume/mute for the name (WirePlumber does): start neutral
 pactl set-source-mute titania_test_mic 0; pactl set-source-volume titania_test_mic 100%
 python3 -I "$here/tone_feed.py" "$dir/mic.fifo" 1000 120 & feed=$!
+trap 'kill $feed 2>/dev/null; pactl unload-module "$mic" 2>/dev/null; rm -rf "$dir"' INT TERM
 ctl=
 if [ $full = 1 ]; then
     (

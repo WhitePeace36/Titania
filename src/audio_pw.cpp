@@ -1,0 +1,515 @@
+/*
+ * The native PipeWire backend of WASAPI (src/audio_be.h), the default when libpipewire-0.3 loads
+ * (dlopen: Titania runs without it) and a server answers.
+ *
+ * Devices are the registry's Audio/Sink and Audio/Source nodes, keyed by node.name (stable across
+ * restarts, and the name pipewire-pulse gives the same device, so endpoint ids are the same under
+ * both backends). The "default" metadata (default.audio.sink/source) names the defaults. Volume
+ * and mute are the nodes' Props (channelVolumes is linear; the desktop's percentage, and our
+ * scale, is its cube root).
+ *
+ * Streams: pw_stream with node.latency set to the WASAPI period, so the graph runs at that
+ * quantum when it can (IAudioClient3's 3 ms included). WASAPI's period thread and the stream's
+ * process callback meet in a lock-free single-producer/single-consumer ring; the process
+ * callback runs on PipeWire's real-time data thread (PW_STREAM_FLAG_RT_PROCESS): it only copies
+ * between the ring and PipeWire's buffers, never locks, allocates or touches a TEB. Render keeps
+ * about one period plus one quantum queued, against the PulseAudio path's three periods.
+ */
+#include "audio_be.h"
+
+#ifdef TT_HAVE_PIPEWIRE
+#include <dlfcn.h>
+#include <math.h>
+#include <pipewire/pipewire.h>
+#include <pipewire/extensions/metadata.h>
+#include <spa/param/audio/format-utils.h>
+#include <spa/param/props.h>
+#include <spa/pod/builder.h>
+#include <spa/utils/json.h>
+#include <vector>
+
+using namespace tt_audio_be;
+
+namespace {
+
+/* libpipewire, resolved at run time */
+#define PW_FUNCS(X) X(pw_init) X(pw_thread_loop_new) X(pw_thread_loop_start) X(pw_thread_loop_lock) X(pw_thread_loop_unlock) \
+    X(pw_thread_loop_signal) X(pw_thread_loop_wait) X(pw_thread_loop_timed_wait) X(pw_thread_loop_get_loop) X(pw_thread_loop_stop) \
+    X(pw_thread_loop_destroy) X(pw_context_new) X(pw_context_connect) X(pw_context_destroy) X(pw_core_disconnect) X(pw_proxy_destroy) \
+    X(pw_stream_new) X(pw_stream_add_listener) X(pw_stream_connect) X(pw_stream_destroy) X(pw_stream_dequeue_buffer) \
+    X(pw_stream_queue_buffer) X(pw_stream_set_active) X(pw_stream_flush) X(pw_stream_get_time_n) X(pw_stream_get_state) \
+    X(pw_properties_new) X(pw_properties_set) X(pw_properties_setf)
+#define PW_DECL(n) decltype(&::n) p_##n;
+struct { PW_FUNCS(PW_DECL) } pw;
+bool load_pw()
+{
+    void *h = dlopen("libpipewire-0.3.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return false;
+#define PW_LOAD(n) if (!(pw.p_##n = (decltype(pw.p_##n))dlsym(h, #n))) { tt_log("audio: libpipewire lacks " #n "\n"); return false; }
+    PW_FUNCS(PW_LOAD)
+    return true;
+}
+
+pw_thread_loop *loop;
+pw_context *context;
+pw_core *core;
+pw_registry *registry;
+spa_hook registry_listener, core_listener;
+int sync_seq;
+bool sync_done;
+
+struct LoopLock { LoopLock() { pw.p_pw_thread_loop_lock(loop); } ~LoopLock() { pw.p_pw_thread_loop_unlock(loop); } };
+
+/* Windows speaker bits <-> SPA positions */
+const uint32_t spa_pos[18] = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC, SPA_AUDIO_CHANNEL_LFE, SPA_AUDIO_CHANNEL_RL,
+    SPA_AUDIO_CHANNEL_RR, SPA_AUDIO_CHANNEL_FLC, SPA_AUDIO_CHANNEL_FRC, SPA_AUDIO_CHANNEL_RC, SPA_AUDIO_CHANNEL_SL, SPA_AUDIO_CHANNEL_SR,
+    SPA_AUDIO_CHANNEL_TC, SPA_AUDIO_CHANNEL_TFL, SPA_AUDIO_CHANNEL_TFC, SPA_AUDIO_CHANNEL_TFR, SPA_AUDIO_CHANNEL_TRL, SPA_AUDIO_CHANNEL_TRC,
+    SPA_AUDIO_CHANNEL_TRR };
+DWORD mask_of(const uint32_t *pos, unsigned n)
+{
+    DWORD m = 0;
+    for (unsigned c = 0; c < n; c++) for (unsigned b = 0; b < 18; b++) if (spa_pos[b] == pos[c]) m |= 1u << b;
+    return (unsigned)__builtin_popcount(m) == n ? m : be_default_mask(n);
+}
+/* "FL,FR" or "[ FL FR ]" (audio.position) -> positions */
+unsigned parse_positions(const char *s, uint32_t *pos)
+{
+    static const struct { const char *n; uint32_t p; } names[] = { { "FL", SPA_AUDIO_CHANNEL_FL }, { "FR", SPA_AUDIO_CHANNEL_FR },
+        { "FC", SPA_AUDIO_CHANNEL_FC }, { "LFE", SPA_AUDIO_CHANNEL_LFE }, { "RL", SPA_AUDIO_CHANNEL_RL }, { "RR", SPA_AUDIO_CHANNEL_RR },
+        { "FLC", SPA_AUDIO_CHANNEL_FLC }, { "FRC", SPA_AUDIO_CHANNEL_FRC }, { "RC", SPA_AUDIO_CHANNEL_RC }, { "SL", SPA_AUDIO_CHANNEL_SL },
+        { "SR", SPA_AUDIO_CHANNEL_SR }, { "MONO", SPA_AUDIO_CHANNEL_MONO } };
+    unsigned n = 0;
+    while (s && *s && n < 32) {
+        while (*s && (*s == ',' || *s == ' ' || *s == '[' || *s == ']')) s++;
+        const char *e = s;
+        while (*e && *e != ',' && *e != ' ' && *e != ']') e++;
+        if (e == s) break;
+        for (auto &x : names) if ((size_t)(e - s) == strlen(x.n) && !strncmp(s, x.n, e - s)) { pos[n++] = x.p == (uint32_t)SPA_AUDIO_CHANNEL_MONO ? (uint32_t)SPA_AUDIO_CHANNEL_FC : x.p; break; }
+        s = e;
+    }
+    return n;
+}
+
+/* ------------------------------------------------------------------ devices */
+
+struct Node {
+    uint32_t id;
+    int flow;
+    std::string name, desc;
+    unsigned rate = 48000, channels = 2;
+    DWORD mask = 0x3;
+    pw_proxy *proxy = nullptr;
+    spa_hook listener;
+    bool have_vol = false;
+    Volume vol = {};
+    bool mute = false;
+};
+std::vector<Node *> nodes;   /* loop thread only */
+pw_proxy *metadata;
+spa_hook metadata_listener;
+
+void report(Node *n) { be_device_update(n->flow, n->name.c_str(), n->desc.c_str(), n->id, n->rate, n->channels, n->mask, n->have_vol ? &n->vol : nullptr, n->mute); }
+
+void node_param(void *data, int, uint32_t id, uint32_t, uint32_t, const spa_pod *param)
+{
+    Node *n = (Node *)data;
+    if (id != SPA_PARAM_Props || !param || !spa_pod_is_object(param)) return;
+    const spa_pod_prop *prop;
+    const spa_pod_object *obj = (const spa_pod_object *)param;
+    bool got = false;
+    SPA_POD_OBJECT_FOREACH(obj, prop) {
+        if (prop->key == SPA_PROP_channelVolumes) {
+            float v[32];
+            uint32_t cnt = spa_pod_copy_array(&prop->value, SPA_TYPE_Float, v, 32);
+            if (!cnt) continue;
+            n->vol.channels = cnt;
+            for (uint32_t c = 0; c < cnt; c++) n->vol.v[c] = (uint32_t)lrint(cbrt(v[c] > 0 ? v[c] : 0) * VOL_NORM);   /* linear -> cubic scale */
+            got = true;
+        } else if (prop->key == SPA_PROP_mute) {
+            bool m;
+            if (spa_pod_get_bool(&prop->value, &m) == 0) { n->mute = m; got = true; }
+        } else if (prop->key == SPA_PROP_channelMap) {
+            uint32_t pos[32];
+            uint32_t cnt = spa_pod_copy_array(&prop->value, SPA_TYPE_Id, pos, 32);
+            if (cnt) { n->channels = cnt > 8 ? 8 : cnt; n->mask = mask_of(pos, n->channels); }
+        }
+    }
+    if (got && n->vol.channels) { n->have_vol = true; report(n); }
+}
+const pw_node_events node_events = { PW_VERSION_NODE_EVENTS, nullptr, node_param };
+
+/* default.audio.sink = { "name": "..." } */
+int metadata_property(void *, uint32_t subject, const char *key, const char *, const char *value)
+{
+    if (subject != PW_ID_CORE || !key) return 0;
+    bool sink = !strcmp(key, "default.audio.sink"), source = !strcmp(key, "default.audio.source");
+    if (!sink && !source) return 0;
+    char name[512] = "";
+    if (value) {
+        spa_json it[2];
+        char k[64];
+        spa_json_init(&it[0], value, strlen(value));
+        if (spa_json_enter_object(&it[0], &it[1]) > 0)
+            while (spa_json_get_string(&it[1], k, sizeof k) > 0) {
+                if (!strcmp(k, "name")) { spa_json_get_string(&it[1], name, sizeof name); break; }
+                const char *v;
+                if (spa_json_next(&it[1], &v) <= 0) break;
+            }
+    }
+    be_defaults(sink ? name : nullptr, source ? name : nullptr);
+    return 0;
+}
+const pw_metadata_events metadata_events = { PW_VERSION_METADATA_EVENTS, metadata_property };
+
+void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, const spa_dict *props)
+{
+    if (!props) return;
+    if (!strcmp(type, PW_TYPE_INTERFACE_Metadata)) {
+        const char *mn = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+        if (mn && !strcmp(mn, "default") && !metadata) {
+            metadata = (pw_proxy *)pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0);
+            if (metadata) pw_metadata_add_listener((pw_metadata *)metadata, &metadata_listener, &metadata_events, nullptr);
+        }
+        return;
+    }
+    if (strcmp(type, PW_TYPE_INTERFACE_Node)) return;
+    const char *cls = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS), *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+    if (!cls || !name) return;
+    int flow;
+    if (!strcmp(cls, "Audio/Sink")) flow = 0;
+    else if (!strcmp(cls, "Audio/Source") || !strcmp(cls, "Audio/Source/Virtual")) flow = 1;
+    else return;
+    Node *n = new Node();
+    n->id = id; n->flow = flow; n->name = name;
+    const char *d = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
+    n->desc = d ? d : name;
+    if (const char *ch = spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS)) { unsigned c = atoi(ch); if (c) n->channels = c > 8 ? 8 : c; }
+    if (const char *r = spa_dict_lookup(props, PW_KEY_AUDIO_RATE)) { unsigned rr = atoi(r); if (rr) n->rate = rr; }
+    uint32_t pos[32];
+    unsigned np = parse_positions(spa_dict_lookup(props, SPA_KEY_AUDIO_POSITION), pos);
+    if (np) { n->channels = np > 8 ? 8 : np; n->mask = mask_of(pos, n->channels); }
+    else n->mask = be_default_mask(n->channels);
+    nodes.push_back(n);
+    report(n);
+    n->proxy = (pw_proxy *)pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
+    if (n->proxy) {
+        pw_node_add_listener((pw_node *)n->proxy, &n->listener, &node_events, n);
+        uint32_t ids[1] = { SPA_PARAM_Props };
+        pw_node_subscribe_params((pw_node *)n->proxy, ids, 1);
+    }
+}
+void registry_global_remove(void *, uint32_t id)
+{
+    for (size_t i = 0; i < nodes.size(); i++)
+        if (nodes[i]->id == id) {
+            Node *n = nodes[i];
+            nodes.erase(nodes.begin() + i);
+            be_device_removed(n->flow, id);
+            if (n->proxy) { spa_hook_remove(&n->listener); pw.p_pw_proxy_destroy(n->proxy); }
+            delete n;
+            return;
+        }
+}
+const pw_registry_events registry_events = { PW_VERSION_REGISTRY_EVENTS, registry_global, registry_global_remove };
+
+void core_done(void *, uint32_t id, int seq)
+{
+    if (id == PW_ID_CORE && seq == sync_seq) { sync_done = true; pw.p_pw_thread_loop_signal(loop, false); }
+}
+void core_error(void *, uint32_t id, int, int res, const char *msg)
+{
+    if (id == PW_ID_CORE) { tt_log("audio: PipeWire error %d: %s\n", res, msg ? msg : ""); sync_done = true; pw.p_pw_thread_loop_signal(loop, false); }
+}
+const pw_core_events core_events = { PW_VERSION_CORE_EVENTS, nullptr, core_done, nullptr, core_error, nullptr, nullptr, nullptr };
+
+/* a round trip to the server (loop locked) */
+void roundtrip()
+{
+    sync_done = false;
+    sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
+    while (!sync_done) if (pw.p_pw_thread_loop_timed_wait(loop, 2) != 0) break;
+}
+
+Node *find_node(const std::string &name, int flow)
+{
+    for (Node *n : nodes) if (n->name == name && n->flow == flow) return n;
+    return nullptr;
+}
+
+/* ------------------------------------------------------------------ streams */
+
+spa_audio_format spa_fmt(SampleFmt f)
+{
+    switch (f) {
+    case FMT_U8: return SPA_AUDIO_FORMAT_U8;
+    case FMT_S16: return SPA_AUDIO_FORMAT_S16_LE;
+    case FMT_S24: return SPA_AUDIO_FORMAT_S24_LE;
+    case FMT_S24_32: return SPA_AUDIO_FORMAT_S24_32_LE;
+    case FMT_S32: return SPA_AUDIO_FORMAT_S32_LE;
+    default: return SPA_AUDIO_FORMAT_F32_LE;
+    }
+}
+
+class PwStream final : public Stream {
+public:
+    pw_stream *s_ = nullptr;
+    spa_hook listener_;
+    bool capture_;
+    unsigned block_, rate_;
+    uint32_t period_;
+    /* the ring: frames; w_ is advanced by the producer, r_ by the consumer only */
+    std::vector<BYTE> ring_;
+    uint32_t cap_;
+    uint64_t w_ = 0, r_ = 0;
+    uint64_t drop_to_ = 0;        /* render flush: the consumer skips to this write position */
+    uint32_t flush_seq_ = 0, flush_done_ = 0;
+    uint64_t consumed_ = 0;       /* render: frames handed to PipeWire */
+    uint32_t quantum_ = 0;
+    pw_stream_state state_ = PW_STREAM_STATE_CONNECTING;
+    BYTE silence_;
+
+    PwStream(bool capture, const StreamFormat &f, uint32_t period)
+        : capture_(capture), block_(f.block), rate_(f.rate), period_(period), silence_(f.fmt == FMT_U8 ? 0x80 : 0)
+    {
+        cap_ = 16384;
+        while (cap_ < 8 * period) cap_ *= 2;
+        ring_.assign((size_t)cap_ * block_, silence_);
+    }
+    ~PwStream()
+    {
+        LoopLock l;
+        if (s_) { spa_hook_remove(&listener_); pw.p_pw_stream_destroy(s_); }
+    }
+    static uint64_t ld(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+    static void st(uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+
+    /* real-time data thread: lock-free, no allocation, no TEB */
+    void process()
+    {
+        pw_buffer *b = pw.p_pw_stream_dequeue_buffer(s_);
+        if (!b) return;
+        spa_data *d = &b->buffer->datas[0];
+        if (!d->data) { pw.p_pw_stream_queue_buffer(s_, b); return; }
+        if (!capture_) {
+            uint32_t n = d->maxsize / block_;
+            if (b->requested && b->requested < n) n = (uint32_t)b->requested;
+            __atomic_store_n(&quantum_, n, __ATOMIC_RELAXED);
+            uint32_t fs = __atomic_load_n(&flush_seq_, __ATOMIC_ACQUIRE);
+            if (fs != flush_done_) { st(&r_, ld(&drop_to_)); flush_done_ = fs; }
+            uint64_t r = r_, avail = ld(&w_) - r;
+            uint32_t k = avail < n ? (uint32_t)avail : n;
+            BYTE *dst = (BYTE *)d->data;
+            for (uint32_t done = 0; done < k;) {
+                uint32_t at = (uint32_t)((r + done) % cap_), run = cap_ - at < k - done ? cap_ - at : k - done;
+                memcpy(dst + (size_t)done * block_, &ring_[(size_t)at * block_], (size_t)run * block_);
+                done += run;
+            }
+            if (k < n) memset(dst + (size_t)k * block_, silence_, (size_t)(n - k) * block_);   /* underrun: silence */
+            st(&r_, r + k);
+            __atomic_add_fetch(&consumed_, n, __ATOMIC_RELEASE);
+            d->chunk->offset = 0;
+            d->chunk->stride = block_;
+            d->chunk->size = n * block_;
+        } else {
+            uint32_t off = d->chunk->offset < d->maxsize ? d->chunk->offset : 0;
+            uint32_t size = d->chunk->size < d->maxsize - off ? d->chunk->size : d->maxsize - off;
+            uint32_t n = size / block_;
+            __atomic_store_n(&quantum_, n, __ATOMIC_RELAXED);
+            uint64_t w = w_, freef = cap_ - (w - ld(&r_));
+            if (n > freef) n = (uint32_t)freef;   /* the reader fell behind: drop the newest */
+            const BYTE *src = (const BYTE *)d->data + off;
+            for (uint32_t done = 0; done < n;) {
+                uint32_t at = (uint32_t)((w + done) % cap_), run = cap_ - at < n - done ? cap_ - at : n - done;
+                memcpy(&ring_[(size_t)at * block_], src + (size_t)done * block_, (size_t)run * block_);
+                done += run;
+            }
+            st(&w_, w + n);
+        }
+        pw.p_pw_stream_queue_buffer(s_, b);
+    }
+
+    void set_active(bool on) override { LoopLock l; pw.p_pw_stream_set_active(s_, on); }
+    void flush() override
+    {
+        if (capture_) { st(&r_, ld(&w_)); LoopLock l; pw.p_pw_stream_flush(s_, false); return; }
+        st(&drop_to_, ld(&w_));
+        __atomic_add_fetch(&flush_seq_, 1, __ATOMIC_ACQ_REL);
+        LoopLock l;
+        pw.p_pw_stream_flush(s_, false);
+    }
+    uint32_t buffered_frames(uint32_t period) override
+    {
+        uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
+        return period + (q > period ? q : period);   /* one period ahead of the next quantum */
+    }
+    uint32_t writable() override
+    {
+        uint64_t target = buffered_frames(period_);
+        uint64_t fill = ld(&w_) - ld(&r_);
+        return fill >= target ? 0 : (uint32_t)(target - fill);
+    }
+    void write(const void *data, uint32_t frames) override
+    {
+        uint64_t w = w_, freef = cap_ - (w - ld(&r_));
+        if (frames > freef) frames = (uint32_t)freef;
+        for (uint32_t done = 0; done < frames;) {
+            uint32_t at = (uint32_t)((w + done) % cap_), run = cap_ - at < frames - done ? cap_ - at : frames - done;
+            memcpy(&ring_[(size_t)at * block_], (const BYTE *)data + (size_t)done * block_, (size_t)run * block_);
+            done += run;
+        }
+        st(&w_, w + frames);
+    }
+    uint32_t read(void *data, uint32_t max) override
+    {
+        uint64_t r = r_, avail = ld(&w_) - r;
+        uint32_t k = avail < max ? (uint32_t)avail : max;
+        for (uint32_t done = 0; done < k;) {
+            uint32_t at = (uint32_t)((r + done) % cap_), run = cap_ - at < k - done ? cap_ - at : k - done;
+            memcpy((BYTE *)data + (size_t)done * block_, &ring_[(size_t)at * block_], (size_t)run * block_);
+            done += run;
+        }
+        st(&r_, r + k);
+        return k;
+    }
+    /* delay to the device in stream frames */
+    uint64_t delay_frames(const pw_time &t)
+    {
+        if (t.delay <= 0 || !t.rate.denom) return 0;
+        return (uint64_t)t.delay * t.rate.num * rate_ / t.rate.denom;
+    }
+    uint64_t played_frames() override
+    {
+        pw_time t = {};
+        uint64_t c = ld(&consumed_);
+        if (pw.p_pw_stream_get_time_n(s_, &t, sizeof t) < 0) return c;
+        uint64_t dl = delay_frames(t) + t.queued / block_ + t.buffered;
+        return c > dl ? c - dl : 0;
+    }
+    uint64_t latency_frames() override
+    {
+        pw_time t = {};
+        if (pw.p_pw_stream_get_time_n(s_, &t, sizeof t) < 0) return 0;
+        return delay_frames(t);
+    }
+    uint32_t quantum_frames() override
+    {
+        pw_time t = {};
+        if (pw.p_pw_stream_get_time_n(s_, &t, sizeof t) >= 0 && t.size) return (uint32_t)t.size;
+        return __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
+    }
+};
+
+void on_process(void *data) { ((PwStream *)data)->process(); }
+void on_state(void *data, pw_stream_state, pw_stream_state state, const char *err)
+{
+    PwStream *s = (PwStream *)data;
+    s->state_ = state;
+    if (state == PW_STREAM_STATE_ERROR) tt_log("audio: PipeWire stream error: %s\n", err ? err : "");
+    pw.p_pw_thread_loop_signal(loop, false);
+}
+pw_stream_events stream_events()
+{
+    pw_stream_events e = {};
+    e.version = PW_VERSION_STREAM_EVENTS;
+    e.state_changed = on_state;
+    e.process = on_process;
+    return e;
+}
+const pw_stream_events the_stream_events = stream_events();
+
+class PwBackend final : public Backend {
+public:
+    PwBackend() { name = "pipewire"; }
+    bool init() override
+    {
+        if (!load_pw()) return false;
+        pw.p_pw_init(nullptr, nullptr);
+        loop = pw.p_pw_thread_loop_new("titania-pw", nullptr);
+        if (!loop) return false;
+        context = pw.p_pw_context_new(pw.p_pw_thread_loop_get_loop(loop), nullptr, 0);
+        if (!context) return false;
+        if (pw.p_pw_thread_loop_start(loop) < 0) return false;
+        LoopLock l;
+        core = pw.p_pw_context_connect(context, nullptr, 0);
+        if (!core) {
+            tt_log("audio: no PipeWire server reachable\n");
+            return false;   /* the loop and context stay: harmless, and libpipewire may not like unloading */
+        }
+        pw_core_add_listener(core, &core_listener, &core_events, nullptr);
+        registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+        pw_registry_add_listener(registry, &registry_listener, &registry_events, nullptr);
+        roundtrip();   /* the globals */
+        roundtrip();   /* the bound nodes' Props and the metadata */
+        return true;
+    }
+    Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f, uint32_t period,
+                 const char *app) override
+    {
+        bool capture = loopback || flow == 1;
+        PwStream *s = new PwStream(capture, f, period);
+        pw_properties *props = pw.p_pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, capture ? "Capture" : "Playback",
+                                                      PW_KEY_MEDIA_ROLE, "Game", PW_KEY_APP_NAME, app, PW_KEY_NODE_NAME, app, nullptr);
+        pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", period, f.rate);   /* the WASAPI period as the quantum */
+        pw.p_pw_properties_set(props, PW_KEY_NODE_DESCRIPTION, loopback ? "WASAPI loopback" : capture ? "WASAPI capture" : "WASAPI stream");
+        if (loopback) pw.p_pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true");
+        if (!follow_default && !device.empty()) pw.p_pw_properties_set(props, PW_KEY_TARGET_OBJECT, device.c_str());
+        BYTE buf[1024];
+        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
+        spa_audio_info_raw info = {};
+        info.format = spa_fmt(f.fmt);
+        info.rate = f.rate;
+        info.channels = f.channels;
+        unsigned c = 0;
+        if (f.mask && (unsigned)__builtin_popcount(f.mask) == f.channels)
+            for (unsigned bit = 0; bit < 18 && c < f.channels; bit++) if (f.mask & (1u << bit)) info.position[c++] = spa_pos[bit];
+        for (; c < f.channels && c < SPA_AUDIO_MAX_CHANNELS; c++) info.position[c] = SPA_AUDIO_CHANNEL_AUX0 + c;
+        const spa_pod *params[1] = { spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info) };
+        LoopLock l;
+        s->s_ = pw.p_pw_stream_new(core, "WASAPI", props);
+        if (!s->s_) { delete s; return nullptr; }
+        pw.p_pw_stream_add_listener(s->s_, &s->listener_, &the_stream_events, s);
+        int r = pw.p_pw_stream_connect(s->s_, capture ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY,
+                                       (pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS |
+                                                         PW_STREAM_FLAG_INACTIVE), params, 1);
+        while (r >= 0 && s->state_ != PW_STREAM_STATE_PAUSED && s->state_ != PW_STREAM_STATE_STREAMING && s->state_ != PW_STREAM_STATE_ERROR)
+            if (pw.p_pw_thread_loop_timed_wait(loop, 2) != 0) break;
+        if (r < 0 || s->state_ == PW_STREAM_STATE_ERROR || s->state_ == PW_STREAM_STATE_CONNECTING) {
+            pw.p_pw_thread_loop_unlock(loop);
+            delete s;
+            pw.p_pw_thread_loop_lock(loop);
+            return nullptr;
+        }
+        return s;
+    }
+    void set_props(const std::string &device, int flow, const Volume *v, int mute)
+    {
+        LoopLock l;
+        Node *n = find_node(device, flow);
+        if (!n || !n->proxy) return;
+        BYTE buf[1024];
+        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
+        spa_pod_frame fr;
+        spa_pod_builder_push_object(&b, &fr, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+        if (v) {
+            float lin[32];
+            for (unsigned c = 0; c < v->channels; c++) { double x = (double)v->v[c] / VOL_NORM; lin[c] = (float)(x * x * x); }
+            spa_pod_builder_prop(&b, SPA_PROP_channelVolumes, 0);
+            spa_pod_builder_array(&b, sizeof(float), SPA_TYPE_Float, v->channels, lin);
+        }
+        if (mute >= 0) {
+            spa_pod_builder_prop(&b, SPA_PROP_mute, 0);
+            spa_pod_builder_bool(&b, mute);
+        }
+        const spa_pod *pod = (const spa_pod *)spa_pod_builder_pop(&b, &fr);
+        pw_node_set_param((pw_node *)n->proxy, SPA_PARAM_Props, 0, pod);
+    }
+    void set_volume(const std::string &device, int flow, const Volume &v) override { set_props(device, flow, &v, -1); }
+    void set_mute(const std::string &device, int flow, bool mute) override { set_props(device, flow, nullptr, mute); }
+};
+
+} // namespace
+
+Backend *tt_audio_be::make_pipewire_backend() { return new PwBackend(); }
+#else
+tt_audio_be::Backend *tt_audio_be::make_pipewire_backend() { return nullptr; }   /* built without the PipeWire headers */
+#endif

@@ -26,6 +26,10 @@ CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics $(COM
 LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng)
 # Media Foundation's source reader decodes with FFmpeg when this architecture has it (opened at run
 # time with the sonames of these headers, so the runtime also works without it)
+# native PipeWire audio (src/audio_pw.cpp): headers only, libpipewire is loaded with dlopen
+ifeq ($(shell $(PKGLIBS) --exists libpipewire-0.3 && echo y),y)
+CXXFLAGS += -DTT_HAVE_PIPEWIRE $(shell $(PKGLIBS) --cflags libpipewire-0.3)
+endif
 FFMPEG := libavformat libavcodec libswscale libswresample libavutil
 ifeq ($(shell $(PKGLIBS) --exists $(FFMPEG) && echo y),y)
 CXXFLAGS += -DTT_HAVE_FFMPEG $(shell $(PKGLIBS) --cflags $(FFMPEG))
@@ -66,6 +70,7 @@ $(BUILD)/titania: $(OBJS) src/unixlib.dynlist
 $(BUILD)/ntdll.so: | $(BUILD)
 	$(CC) $(ARCHFLAGS) -shared -nostdlib -Wl,-soname,ntdll.so -o $@ -x c /dev/null
 
+$(BUILD)/audio.o $(BUILD)/audio_pulse.o $(BUILD)/audio_pw.o: src/audio_be.h
 $(BUILD)/%.o: src/%.cpp $(wildcard include/*.h) $(PROTO_H) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 

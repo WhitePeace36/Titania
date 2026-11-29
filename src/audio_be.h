@@ -40,6 +40,7 @@ struct Stream {
     virtual uint64_t played_frames() = 0;                       /* render: frames heard so far (audible clock) */
     virtual uint64_t latency_frames() = 0;                      /* the device side's latency */
     virtual uint32_t quantum_frames() { return 0; }             /* the server's processing period, when it has one */
+    virtual uint32_t buffered_frames(uint32_t period) { return 3 * period; }   /* render: what is kept queued ahead of the device */
 };
 
 struct Backend {

@@ -724,7 +724,8 @@ public:
         if (!lat) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-        *lat = period_ * (capture_ ? 1 : 3) + (REFERENCE_TIME)device_latency_frames() * 10000000 / fmt_.rate;
+        UINT64 frames = capture_ ? period_frames_ : stream_ ? stream_->buffered_frames(period_frames_) : 3 * period_frames_;
+        *lat = (REFERENCE_TIME)((frames + device_latency_frames()) * 10000000 / fmt_.rate);
         return S_OK;
     }
     HRESULT WINAPI GetCurrentPadding(UINT32 *frames) override
@@ -777,6 +778,8 @@ public:
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             if (!started_) return S_FALSE;
             started_ = false;
+            if (stream_ && stream_->quantum_frames())
+                TT_TRACE("audio: server quantum %u frames for a period of %u frames\n", stream_->quantum_frames(), period_frames_);
             cork(true);
         }
         set_session_running(false);
@@ -1077,11 +1080,17 @@ private:
     {
         if (capture_) {
             if (stream_) {
-                for (;;) {   /* whatever the server recorded since the last period */
-                    staging2_.resize((size_t)period_frames_ * fmt_.block);
-                    UINT32 got = stream_->read(staging2_.data(), period_frames_);
+                /* what the server recorded, up to the free space: a server delivering in quanta larger
+                 * than the period (PipeWire's graph may run at 1024 frames) must not overrun the endpoint
+                 * buffer; the rest waits in the server stream, which drops data if the reader stalls */
+                UINT32 budget = bufsize_ - held_;
+                staging2_.resize((size_t)period_frames_ * fmt_.block);
+                while (budget) {
+                    UINT32 want = budget < period_frames_ ? budget : period_frames_;
+                    UINT32 got = stream_->read(staging2_.data(), want);
                     if (got) put_frames(staging2_.data(), got);
-                    if (got < period_frames_) break;
+                    budget -= got;
+                    if (got < want) break;
                 }
             } else put_frames(nullptr, period_frames_);   /* the null endpoint records silence in real time */
             if (event_mode_ && event_ && held_ >= period_frames_) signal_event();

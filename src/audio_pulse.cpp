@@ -281,6 +281,3 @@ public:
 
 Backend *tt_audio_be::make_pulse_backend() { return new PulseBackend(); }
 
-#ifndef TT_HAVE_PIPEWIRE
-Backend *tt_audio_be::make_pipewire_backend() { return nullptr; }   /* built without the PipeWire headers */
-#endif
