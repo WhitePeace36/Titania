@@ -105,6 +105,10 @@ static CDECL int tt__wstat(const WCHAR *p, ms_stat32 *o) { return stat_to<ms_sta
 static CDECL int tt__stati64(const char *p, ms_stat32i64 *o) { return stat_to<ms_stat32i64, true, false>(p, nullptr, -1, o); }
 static CDECL int tt__wstati64(const WCHAR *p, ms_stat32i64 *o) { return stat_to<ms_stat32i64, true, false>(nullptr, p, -1, o); }
 #endif
+/* struct _stat64i32: 32-bit size, 64-bit times, on both architectures (bug: these were served by
+ * _stat64, whose 64-bit st_size sits elsewhere, so mingw's _stat reported every file as empty) */
+static CDECL int tt__stat64i32(const char *p, ms_stat64i32 *o) { return stat_to<ms_stat64i32, false, true>(p, nullptr, -1, o); }
+static CDECL int tt__wstat64i32(const WCHAR *p, ms_stat64i32 *o) { return stat_to<ms_stat64i32, false, true>(nullptr, p, -1, o); }
 static CDECL int tt__fstat32(int fd, ms_stat32 *o) { if (fd < 0) return fail(EBADF_), -1; return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, o); }
 
 /* _locking: byte-range locks from the current position, through LockFile */
@@ -443,7 +447,7 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), TT_X(_isctype_l),
     TT_X(isctype), TT_X(_wcstold_l),
     TT_X(_sopen), TT_X(_wsopen), TT_X(_sopen_s), TT_X(_wsopen_s), TT_X(_creat), TT_X(_telli64), TT_X(_tell),
-    TT_X(_eof), TT_X(_wunlink), TT_X(_stat), TT_X(_wstat), TT_X(_stati64), TT_X(_wstati64), TT_X(_fstat32), TT_X(_locking), TT_X(_utime64),
+    TT_X(_eof), TT_X(_wunlink), TT_X(_stat), TT_X(_wstat), TT_X(_stat64i32), TT_X(_wstat64i32), TT_X(_stati64), TT_X(_wstati64), TT_X(_fstat32), TT_X(_locking), TT_X(_utime64),
     TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_tempnam), TT_X(_wtempnam),
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),
     { "_ftime", TT_64 ? (void *)tt__ftime64 : (void *)tt__ftime32 }, TT_X(_difftime64), TT_X(_difftime32),

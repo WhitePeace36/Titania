@@ -219,6 +219,15 @@ int main(void)
             errno = 0;
             CHECK(wutime64(L"no_such_file.bin", &ut) == -1 && errno == ENOENT);
             CHECK(wutime64(L"crtext.bin", &ut) == 0 && stati64("crtext.bin", &st) == 0 && st.st_mtime == 1000000000);
+            /* _stat64i32/_wstat64i32 (what mingw's _stat calls): 32-bit size, 64-bit times (bug: they were
+             * served by _stat64, so st_size read 0 for every file) */
+            int (*stat64i32)(const char *, struct _stat64i32 *) = crt("_stat64i32");
+            int (*wstat64i32)(const wchar_t *, struct _stat64i32 *) = crt("_wstat64i32");
+            struct _stat64i32 s32;
+            CHECK(stat64i32 && stat64i32("crtext.bin", &s32) == 0 && s32.st_size == 10 && s32.st_mtime == 1000000000 && (s32.st_mode & _S_IFREG));
+            CHECK(wstat64i32 && wstat64i32(L"crtext.bin", &s32) == 0 && s32.st_size == 10);
+            errno = 0;
+            CHECK(stat64i32 && stat64i32("no_such_file.bin", &s32) == -1 && errno == ENOENT);
             remove("crtext.bin");
         }
     }
