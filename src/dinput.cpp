@@ -1,0 +1,1795 @@
+/*
+ * DirectInput 8 and 7 (dinput8.dll, dinput.dll) on Titania's own input:
+ *
+ *  - the system keyboard and mouse are fed by the Wayland input path in user32.cpp
+ *    (tt_dinput_keyboard / tt_dinput_mouse_*): DIK codes are the PC scan codes the keymap
+ *    already produces, mouse motion is the unaccelerated relative-pointer delta;
+ *  - joysticks, gamepads, wheels and flight sticks come from evdev through the joystick layer
+ *    shared with XInput (src/joystick.h); axes, hats and buttons are numbered like Windows'
+ *    HID mapping (X, Y, Z, Rx, Ry, Rz, sliders; hats as POVs; trigger/thumb buttons first);
+ *  - data formats are matched object by object (GUID, type, instance, aspect, FF flags), so
+ *    c_dfDIKeyboard/Mouse/Mouse2/Joystick/Joystick2 and custom formats all work; immediate and
+ *    buffered data, DIPROP_* properties, cooperative levels with foreground loss and event
+ *    notification behave as on Windows;
+ *  - force feedback: constant, ramp, periodic (square/sine/triangle/sawtooth) and condition
+ *    effects (spring/damper/inertia/friction) become evdev ff_effects; gain and autocenter.
+ *
+ * Exclusive foreground mouse acquisition locks the pointer (zwp_pointer_constraints).
+ * Action mapping (BuildActionMap/SetActionMap/EnumDevicesBySemantics/ConfigureDevices) is not
+ * implemented and fails with DIERR_UNSUPPORTED.
+ */
+#include "titania.h"
+#include "com.h"
+#include "joystick.h"
+#include <pthread.h>
+#include <math.h>
+#include <string>
+#include <vector>
+#ifndef FAILED
+#define FAILED(h) ((HRESULT)(h) < 0)
+#endif
+
+/* hooks into user32.cpp */
+HWND tt_user_active_window(void);
+void tt_user_dinput_exclusive_mouse(bool on);
+
+namespace {
+/* ---- SDK constants (dinput.h) ---- */
+constexpr HRESULT DI_OK = 0, DI_NOEFFECT = 1, DI_NOTATTACHED = 1, DI_BUFFEROVERFLOW = 1, DI_PROPNOEFFECT = 1, DI_DOWNLOADSKIPPED = 3,
+    DI_EFFECTRESTARTED = 4, DI_TRUNCATED = 8;
+constexpr HRESULT DIERR_INVALIDPARAM = (HRESULT)0x80070057, DIERR_NOINTERFACE = (HRESULT)0x80004002, DIERR_UNSUPPORTED = (HRESULT)0x80004001,
+    DIERR_GENERIC = (HRESULT)0x80004005, DIERR_OUTOFMEMORY = (HRESULT)0x8007000E, DIERR_NOAGGREGATION = (HRESULT)0x80040110,
+    DIERR_OLDDIRECTINPUTVERSION = (HRESULT)0x8007047E, DIERR_BETADIRECTINPUTVERSION = (HRESULT)0x80070481,
+    DIERR_DEVICENOTREG = (HRESULT)0x80040154, DIERR_NOTFOUND = (HRESULT)0x80070002, DIERR_OBJECTNOTFOUND = (HRESULT)0x80070002,
+    DIERR_NOTINITIALIZED = (HRESULT)0x80070015, DIERR_ALREADYINITIALIZED = (HRESULT)0x800704DF, DIERR_OTHERAPPHASPRIO = (HRESULT)0x80070005,
+    DIERR_INPUTLOST = (HRESULT)0x8007001E, DIERR_ACQUIRED = (HRESULT)0x800700AA, DIERR_NOTACQUIRED = (HRESULT)0x8007000C,
+    DIERR_READONLY = (HRESULT)0x80070005, DIERR_NOTDOWNLOADED = (HRESULT)0x80040203, DIERR_NOTEXCLUSIVEACQUIRED = (HRESULT)0x80040205,
+    DIERR_INCOMPLETEEFFECT = (HRESULT)0x80040206, DIERR_NOTBUFFERED = (HRESULT)0x80040207, DIERR_UNPLUGGED = (HRESULT)0x80040209,
+    DIERR_DEVICEFULL = (HRESULT)0x80040201, DIERR_MOREDATA = (HRESULT)0x80040202, E_POINTER_ = (HRESULT)0x80004003, E_HANDLE_ = (HRESULT)0x80070006;
+enum : DWORD {
+    DIDFT_RELAXIS = 1, DIDFT_ABSAXIS = 2, DIDFT_AXIS = 3, DIDFT_PSHBUTTON = 4, DIDFT_TGLBUTTON = 8, DIDFT_BUTTON = 0xC, DIDFT_POV = 0x10,
+    DIDFT_COLLECTION = 0x40, DIDFT_NODATA = 0x80, DIDFT_ANYINSTANCE = 0x00FFFF00, DIDFT_FFACTUATOR = 0x01000000,
+    DIDFT_FFEFFECTTRIGGER = 0x02000000, DIDFT_OPTIONAL = 0x80000000,
+    DIDF_ABSAXIS = 1, DIDF_RELAXIS = 2, DIDOI_FFACTUATOR = 1, DIDOI_FFEFFECTTRIGGER = 2, DIDOI_ASPECTPOSITION = 0x100, DIDOI_ASPECTMASK = 0xF00,
+    DISCL_EXCLUSIVE = 1, DISCL_NONEXCLUSIVE = 2, DISCL_FOREGROUND = 4, DISCL_BACKGROUND = 8, DISCL_NOWINKEY = 0x10,
+    DIPH_DEVICE = 0, DIPH_BYOFFSET = 1, DIPH_BYID = 2, DIPH_BYUSAGE = 3, DIGDD_PEEK = 1,
+    DIEDFL_ATTACHEDONLY = 1, DIEDFL_FORCEFEEDBACK = 0x100, DIEDFL_INCLUDEALIASES = 0x10000, DIEDFL_INCLUDEPHANTOMS = 0x20000, DIEDFL_INCLUDEHIDDEN = 0x40000,
+    DI8DEVCLASS_ALL = 0, DI8DEVCLASS_DEVICE = 1, DI8DEVCLASS_POINTER = 2, DI8DEVCLASS_KEYBOARD = 3, DI8DEVCLASS_GAMECTRL = 4,
+    DI8DEVTYPE_DEVICE = 0x11, DI8DEVTYPE_MOUSE = 0x12, DI8DEVTYPE_KEYBOARD = 0x13, DI8DEVTYPE_JOYSTICK = 0x14, DI8DEVTYPE_GAMEPAD = 0x15,
+    DI8DEVTYPE_DRIVING = 0x16, DI8DEVTYPE_FLIGHT = 0x17, DI8DEVTYPE_1STPERSON = 0x18, DI8DEVTYPE_SUPPLEMENTAL = 0x1C,
+    DIDEVTYPE_DEVICE = 1, DIDEVTYPE_MOUSE = 2, DIDEVTYPE_KEYBOARD = 3, DIDEVTYPE_JOYSTICK = 4, DIDEVTYPE_HID = 0x10000,
+    DIDC_ATTACHED = 1, DIDC_FORCEFEEDBACK = 0x100, DIDC_FFATTACK = 0x200, DIDC_FFFADE = 0x400, DIDC_SATURATION = 0x800,
+    DIDC_POSNEGCOEFFICIENTS = 0x1000, DIDC_POSNEGSATURATION = 0x2000, DIDC_DEADBAND = 0x4000, DIDC_STARTDELAY = 0x8000,
+    DIPROPAXISMODE_ABS = 0, DIPROPAXISMODE_REL = 1, DIPROPAUTOCENTER_OFF = 0, DIPROPAUTOCENTER_ON = 1,
+    DIEFT_CONSTANTFORCE = 1, DIEFT_RAMPFORCE = 2, DIEFT_PERIODIC = 3, DIEFT_CONDITION = 4, DIEFT_FFATTACK = 0x200, DIEFT_FFFADE = 0x400,
+    DIEFT_SATURATION = 0x800, DIEFT_POSNEGCOEFFICIENTS = 0x1000, DIEFT_POSNEGSATURATION = 0x2000, DIEFT_DEADBAND = 0x4000, DIEFT_STARTDELAY = 0x8000,
+    DIEFF_OBJECTIDS = 1, DIEFF_OBJECTOFFSETS = 2, DIEFF_CARTESIAN = 0x10, DIEFF_POLAR = 0x20, DIEFF_SPHERICAL = 0x40,
+    DIEP_DURATION = 1, DIEP_SAMPLEPERIOD = 2, DIEP_GAIN = 4, DIEP_TRIGGERBUTTON = 8, DIEP_TRIGGERREPEATINTERVAL = 0x10, DIEP_AXES = 0x20,
+    DIEP_DIRECTION = 0x40, DIEP_ENVELOPE = 0x80, DIEP_TYPESPECIFICPARAMS = 0x100, DIEP_STARTDELAY = 0x200, DIEP_ALLPARAMS_DX5 = 0x1FF,
+    DIEP_ALLPARAMS = 0x3FF, DIEP_START = 0x20000000, DIEP_NORESTART = 0x40000000, DIEP_NODOWNLOAD = 0x80000000,
+    DIES_SOLO = 1, DIES_NODOWNLOAD = 0x80000000, DIEGES_PLAYING = 1,
+    DISFFC_RESET = 1, DISFFC_STOPALL = 2, DISFFC_PAUSE = 4, DISFFC_CONTINUE = 8, DISFFC_SETACTUATORSON = 0x10, DISFFC_SETACTUATORSOFF = 0x20,
+    DIGFFS_EMPTY = 1, DIGFFS_STOPPED = 2, DIGFFS_PAUSED = 4, DIGFFS_ACTUATORSON = 0x10, DIGFFS_ACTUATORSOFF = 0x20, DIGFFS_POWERON = 0x40,
+    DIGFFS_DEVICELOST = 0x80000000,
+    DIENUM_STOP = 0, DIENUM_CONTINUE = 1, INFINITE_ = 0xFFFFFFFF,
+};
+enum : UINT_PTR { DIPROP_BUFFERSIZE = 1, DIPROP_AXISMODE, DIPROP_GRANULARITY, DIPROP_RANGE, DIPROP_DEADZONE, DIPROP_SATURATION, DIPROP_FFGAIN,
+    DIPROP_FFLOAD, DIPROP_AUTOCENTER, DIPROP_CALIBRATIONMODE, DIPROP_CALIBRATION, DIPROP_GUIDANDPATH, DIPROP_INSTANCENAME, DIPROP_PRODUCTNAME,
+    DIPROP_JOYSTICKID, DIPROP_GETPORTDISPLAYNAME, DIPROP_PHYSICALRANGE = 18, DIPROP_LOGICALRANGE, DIPROP_KEYNAME, DIPROP_CPOINTS, DIPROP_APPDATA,
+    DIPROP_SCANCODE, DIPROP_VIDPID, DIPROP_USERNAME, DIPROP_TYPENAME };
+
+TT_GUID(IID_IDirectInputA, 0x89521360, 0xAA8A, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInputW, 0x89521361, 0xAA8A, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInput2A, 0x5944E662, 0xAA8A, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInput2W, 0x5944E663, 0xAA8A, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInput7A, 0x9A4CB684, 0x236D, 0x11D3, 0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE);
+TT_GUID(IID_IDirectInput7W, 0x9A4CB685, 0x236D, 0x11D3, 0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE);
+TT_GUID(IID_IDirectInput8A, 0xBF798030, 0x483A, 0x4DA2, 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00);
+TT_GUID(IID_IDirectInput8W, 0xBF798031, 0x483A, 0x4DA2, 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00);
+TT_GUID(IID_IDirectInputDeviceA, 0x5944E680, 0xC92E, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInputDeviceW, 0x5944E681, 0xC92E, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInputDevice2A, 0x5944E682, 0xC92E, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInputDevice2W, 0x5944E683, 0xC92E, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(IID_IDirectInputDevice7A, 0x57D7C6BC, 0x2356, 0x11D3, 0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE);
+TT_GUID(IID_IDirectInputDevice7W, 0x57D7C6BD, 0x2356, 0x11D3, 0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE);
+TT_GUID(IID_IDirectInputDevice8A, 0x54D41080, 0xDC15, 0x4833, 0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79);
+TT_GUID(IID_IDirectInputDevice8W, 0x54D41081, 0xDC15, 0x4833, 0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79);
+TT_GUID(IID_IDirectInputEffect, 0xE7E1F7C0, 0x88D2, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_XAxis, 0xA36D02E0, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_YAxis, 0xA36D02E1, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_ZAxis, 0xA36D02E2, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_RxAxis, 0xA36D02F4, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_RyAxis, 0xA36D02F5, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_RzAxis, 0xA36D02E3, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_Slider, 0xA36D02E4, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_Button, 0xA36D02F0, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_Key, 0x55728220, 0xD33C, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_POV, 0xA36D02F2, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_SysMouse, 0x6F1D2B60, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_SysKeyboard, 0x6F1D2B61, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_ConstantForce, 0x13541C20, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_RampForce, 0x13541C21, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_Square, 0x13541C22, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_Sine, 0x13541C23, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_Triangle, 0x13541C24, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_SawtoothUp, 0x13541C25, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_SawtoothDown, 0x13541C26, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_Spring, 0x13541C27, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_Damper, 0x13541C28, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_Inertia, 0x13541C29, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_Friction, 0x13541C2A, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
+TT_GUID(GUID_DEVCLASS_HIDCLASS, 0x745a17a0, 0x74d3, 0x11d0, 0xb6, 0xfe, 0x00, 0xa0, 0xc9, 0x0f, 0x57, 0xda);
+TT_GUID(CLSID_DirectInput, 0x25E609E0, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(CLSID_DirectInput8, 0x25E609E4, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+
+/* ---- SDK structures ---- */
+struct DIOBJECTDATAFORMAT_ { const GUID *pguid; DWORD dwOfs, dwType, dwFlags; };
+struct DIDATAFORMAT_ { DWORD dwSize, dwObjSize, dwFlags, dwDataSize, dwNumObjs; DIOBJECTDATAFORMAT_ *rgodf; };
+struct DIDEVICEOBJECTDATA_ { DWORD dwOfs, dwData, dwTimeStamp, dwSequence; UINT_PTR uAppData; };
+constexpr DWORD OBJDATA_DX3 = 16;
+struct DIPROPHEADER_ { DWORD dwSize, dwHeaderSize, dwObj, dwHow; };
+struct DIPROPDWORD_ { DIPROPHEADER_ diph; DWORD dwData; };
+struct DIPROPRANGE_ { DIPROPHEADER_ diph; LONG lMin, lMax; };
+struct DIPROPCAL_ { DIPROPHEADER_ diph; LONG lMin, lCenter, lMax; };
+struct DIPROPGUIDANDPATH_ { DIPROPHEADER_ diph; GUID guidClass; WCHAR wszPath[260]; };
+struct DIPROPSTRING_ { DIPROPHEADER_ diph; WCHAR wsz[260]; };
+struct DIPROPPOINTER_ { DIPROPHEADER_ diph; UINT_PTR uData; };
+struct DIDEVCAPS_ { DWORD dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, dwFFSamplePeriod, dwFFMinTimeResolution,
+                    dwFirmwareRevision, dwHardwareRevision, dwFFDriverVersion; };
+constexpr DWORD DEVCAPS_DX3 = 24;
+template <class C> struct DIDEVICEINSTANCE_T { DWORD dwSize; GUID guidInstance, guidProduct; DWORD dwDevType; C tszInstanceName[260], tszProductName[260];
+                                              GUID guidFFDriver; WORD wUsagePage, wUsage; };
+template <class C> constexpr DWORD devinst_dx3() { return (DWORD)offsetof(DIDEVICEINSTANCE_T<C>, guidFFDriver); }
+template <class C> struct DIDEVICEOBJECTINSTANCE_T { DWORD dwSize; GUID guidType; DWORD dwOfs, dwType, dwFlags; C tszName[260];
+                                                    DWORD dwFFMaxForce, dwFFForceResolution; WORD wCollectionNumber, wDesignatorIndex, wUsagePage, wUsage;
+                                                    DWORD dwDimension; WORD wExponent, wReportId; };
+template <class C> constexpr DWORD objinst_dx3() { return (DWORD)offsetof(DIDEVICEOBJECTINSTANCE_T<C>, dwFFMaxForce); }
+template <class C> struct DIEFFECTINFO_T { DWORD dwSize; GUID guid; DWORD dwEffType, dwStaticParams, dwDynamicParams; C tszName[260]; };
+struct DIENVELOPE_ { DWORD dwSize, dwAttackLevel, dwAttackTime, dwFadeLevel, dwFadeTime; };
+struct DIEFFECT_ { DWORD dwSize, dwFlags, dwDuration, dwSamplePeriod, dwGain, dwTriggerButton, dwTriggerRepeatInterval, cAxes;
+                   DWORD *rgdwAxes; LONG *rglDirection; DIENVELOPE_ *lpEnvelope; DWORD cbTypeSpecificParams; void *lpvTypeSpecificParams; DWORD dwStartDelay; };
+constexpr DWORD EFFECT_DX5 = (DWORD)offsetof(DIEFFECT_, dwStartDelay);
+struct DICONSTANTFORCE_ { LONG lMagnitude; };
+struct DIRAMPFORCE_ { LONG lStart, lEnd; };
+struct DIPERIODIC_ { DWORD dwMagnitude; LONG lOffset; DWORD dwPhase, dwPeriod; };
+struct DICONDITION_ { LONG lOffset, lPositiveCoefficient, lNegativeCoefficient; DWORD dwPositiveSaturation, dwNegativeSaturation; LONG lDeadBand; };
+struct DIEFFESCAPE_;
+template <class C> using enum_devices_cb = BOOL (WINAPI *)(const DIDEVICEINSTANCE_T<C> *, void *);
+template <class C> using enum_objects_cb = BOOL (WINAPI *)(const DIDEVICEOBJECTINSTANCE_T<C> *, void *);
+template <class C> using enum_effects_cb = BOOL (WINAPI *)(const DIEFFECTINFO_T<C> *, void *);
+
+const struct { BYTE dik; const char *name; } dik_names[] = {
+#include "dinput_keys.inc"
+};
+
+DWORD now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (DWORD)((UINT64)t.tv_sec * 1000 + (UINT64)t.tv_nsec / 1000000); }
+void copy_name(WCHAR *d, const char *s, size_t n) { tt_utf8_to_utf16(s, -1, d, (int)n); }
+void copy_name(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); }
+} // namespace
+
+/* ------------------------------------------------------------------ interfaces (named namespace: see CLAUDE.md) */
+namespace ttdi {
+struct IDirectInputEffect : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(HINSTANCE, DWORD, const GUID *) = 0;
+    virtual HRESULT WINAPI GetEffectGuid(GUID *) = 0;
+    virtual HRESULT WINAPI GetParameters(DIEFFECT_ *, DWORD) = 0;
+    virtual HRESULT WINAPI SetParameters(const DIEFFECT_ *, DWORD) = 0;
+    virtual HRESULT WINAPI Start(DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI GetEffectStatus(DWORD *) = 0;
+    virtual HRESULT WINAPI Download() = 0;
+    virtual HRESULT WINAPI Unload() = 0;
+    virtual HRESULT WINAPI Escape(DIEFFESCAPE_ *) = 0;
+};
+template <class C> struct IDirectInputDevice8T : tt::IUnknown {
+    virtual HRESULT WINAPI GetCapabilities(DIDEVCAPS_ *) = 0;
+    virtual HRESULT WINAPI EnumObjects(enum_objects_cb<C>, void *, DWORD) = 0;
+    virtual HRESULT WINAPI GetProperty(const GUID *, DIPROPHEADER_ *) = 0;
+    virtual HRESULT WINAPI SetProperty(const GUID *, const DIPROPHEADER_ *) = 0;
+    virtual HRESULT WINAPI Acquire() = 0;
+    virtual HRESULT WINAPI Unacquire() = 0;
+    virtual HRESULT WINAPI GetDeviceState(DWORD, void *) = 0;
+    virtual HRESULT WINAPI GetDeviceData(DWORD, DIDEVICEOBJECTDATA_ *, DWORD *, DWORD) = 0;
+    virtual HRESULT WINAPI SetDataFormat(const DIDATAFORMAT_ *) = 0;
+    virtual HRESULT WINAPI SetEventNotification(HANDLE) = 0;
+    virtual HRESULT WINAPI SetCooperativeLevel(HWND, DWORD) = 0;
+    virtual HRESULT WINAPI GetObjectInfo(DIDEVICEOBJECTINSTANCE_T<C> *, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI GetDeviceInfo(DIDEVICEINSTANCE_T<C> *) = 0;
+    virtual HRESULT WINAPI RunControlPanel(HWND, DWORD) = 0;
+    virtual HRESULT WINAPI Initialize(HINSTANCE, DWORD, const GUID *) = 0;
+    virtual HRESULT WINAPI CreateEffect(const GUID *, const DIEFFECT_ *, IDirectInputEffect **, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI EnumEffects(enum_effects_cb<C>, void *, DWORD) = 0;
+    virtual HRESULT WINAPI GetEffectInfo(DIEFFECTINFO_T<C> *, const GUID *) = 0;
+    virtual HRESULT WINAPI GetForceFeedbackState(DWORD *) = 0;
+    virtual HRESULT WINAPI SendForceFeedbackCommand(DWORD) = 0;
+    virtual HRESULT WINAPI EnumCreatedEffectObjects(BOOL (WINAPI *)(IDirectInputEffect *, void *), void *, DWORD) = 0;
+    virtual HRESULT WINAPI Escape(DIEFFESCAPE_ *) = 0;
+    virtual HRESULT WINAPI Poll() = 0;
+    virtual HRESULT WINAPI SendDeviceData(DWORD, const DIDEVICEOBJECTDATA_ *, DWORD *, DWORD) = 0;
+    virtual HRESULT WINAPI EnumEffectsInFile(const C *, void *, void *, DWORD) = 0;
+    virtual HRESULT WINAPI WriteEffectToFile(const C *, DWORD, void *, DWORD) = 0;
+    virtual HRESULT WINAPI BuildActionMap(void *, const C *, DWORD) = 0;
+    virtual HRESULT WINAPI SetActionMap(void *, const C *, DWORD) = 0;
+    virtual HRESULT WINAPI GetImageInfo(void *) = 0;
+};
+template <class C> struct IDirectInput8T : tt::IUnknown {
+    virtual HRESULT WINAPI CreateDevice(const GUID *, IDirectInputDevice8T<C> **, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI EnumDevices(DWORD, enum_devices_cb<C>, void *, DWORD) = 0;
+    virtual HRESULT WINAPI GetDeviceStatus(const GUID *) = 0;
+    virtual HRESULT WINAPI RunControlPanel(HWND, DWORD) = 0;
+    virtual HRESULT WINAPI Initialize(HINSTANCE, DWORD) = 0;
+    virtual HRESULT WINAPI FindDevice(const GUID *, const C *, GUID *) = 0;
+    virtual HRESULT WINAPI EnumDevicesBySemantics(const C *, void *, void *, void *, DWORD) = 0;
+    virtual HRESULT WINAPI ConfigureDevices(void *, void *, DWORD, void *) = 0;
+};
+template <class C> struct IDirectInput7T : tt::IUnknown {
+    virtual HRESULT WINAPI CreateDevice(const GUID *, IDirectInputDevice8T<C> **, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI EnumDevices(DWORD, enum_devices_cb<C>, void *, DWORD) = 0;
+    virtual HRESULT WINAPI GetDeviceStatus(const GUID *) = 0;
+    virtual HRESULT WINAPI RunControlPanel(HWND, DWORD) = 0;
+    virtual HRESULT WINAPI Initialize(HINSTANCE, DWORD) = 0;
+    virtual HRESULT WINAPI FindDevice(const GUID *, const C *, GUID *) = 0;
+    virtual HRESULT WINAPI CreateDeviceEx(const GUID *, const GUID *, void **, tt::IUnknown *) = 0;
+};
+}
+using namespace ttdi;
+
+/* ------------------------------------------------------------------ devices */
+namespace {
+enum dev_kind { KBD, MOUSE, JOY };
+struct dobj {
+    GUID guid; DWORD type, flags; WORD page, usage;
+    std::string name;
+    int src;                                  /* KBD: DIK code; MOUSE: 0-2 axes, 3-10 buttons; JOY: ABS/KEY code or POV index */
+    int native_ofs;
+    LONG lmin = 0, lmax = 65535; DWORD dead = 0, sat = 10000; UINT_PTR appdata = 0;
+    int raw_min = 0, raw_max = 0;
+    int ofs = -1;                             /* offset in the current data format */
+};
+DWORD instance_of(DWORD type) { return (type >> 8) & 0xFFFF; }
+
+struct Effect;
+struct Device;
+pthread_mutex_t di_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<Device *> acquired;               /* devices receiving input; di_lock */
+BYTE g_keys[256];                             /* current DIK states */
+BYTE g_buttons[8];                            /* current mouse buttons */
+double g_frac_x, g_frac_y;
+DWORD g_seq = 1;
+bool joy_listening;
+
+/* the device descriptor for enumeration */
+struct dev_desc {
+    dev_kind kind; uint32_t joy_id = 0; GUID instance, product; std::string inst_name, prod_name;
+    DWORD type8, type7; WORD page, usage; bool ff = false;
+    tt_joy_info info{};
+};
+GUID joy_instance_guid(const tt_joy_info &j)
+{
+    uint32_t h = 2166136261u;
+    for (const char *p = j.path; *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
+    return GUID{ 0x9e573ed8 ^ h, 0x7734, 0x11d2, { 0x8d, 0x4a, 0x23, 0x90, 0x3f, 0xb6, 0xbd, 0xf7 } };
+}
+dev_desc desc_keyboard()
+{
+    dev_desc d; d.kind = KBD; d.instance = d.product = GUID_SysKeyboard; d.inst_name = "Keyboard"; d.prod_name = "Keyboard";
+    d.type8 = DI8DEVTYPE_KEYBOARD | (4 /* PCENH */ << 8); d.type7 = DIDEVTYPE_KEYBOARD | (4 << 8); d.page = 1; d.usage = 6;
+    return d;
+}
+dev_desc desc_mouse()
+{
+    dev_desc d; d.kind = MOUSE; d.instance = d.product = GUID_SysMouse; d.inst_name = "Mouse"; d.prod_name = "Mouse";
+    d.type8 = DI8DEVTYPE_MOUSE | (2 /* TRADITIONAL */ << 8); d.type7 = DIDEVTYPE_MOUSE | (2 << 8); d.page = 1; d.usage = 2;
+    return d;
+}
+dev_desc desc_joy(const tt_joy_info &j)
+{
+    dev_desc d; d.kind = JOY; d.joy_id = j.id; d.info = j;
+    d.instance = joy_instance_guid(j);
+    d.product = GUID{ (DWORD)j.vendor | ((DWORD)j.product << 16), 0, 0, { 0, 0, 'P', 'I', 'D', 'V', 'I', 'D' } };
+    d.inst_name = d.prod_name = j.name[0] ? j.name : "Game Controller";
+    d.ff = j.ff_effects > 0 && (tt_joy_bit(j.ff_bits, FF_CONSTANT) || tt_joy_bit(j.ff_bits, FF_PERIODIC) || tt_joy_bit(j.ff_bits, FF_SPRING));
+    bool gamepad = tt_joy_bit(j.keys, BTN_GAMEPAD), wheel = j.abs[ABS_WHEEL].present || j.abs[ABS_GAS].present || j.abs[ABS_BRAKE].present;
+    bool flight = j.abs[ABS_THROTTLE].present || j.abs[ABS_RUDDER].present;
+    if (wheel) { d.type8 = DI8DEVTYPE_DRIVING | (3 /* DUALPEDALS */ << 8); d.type7 = DIDEVTYPE_JOYSTICK | (6 /* WHEEL */ << 8); d.usage = 4; }
+    else if (flight) { d.type8 = DI8DEVTYPE_FLIGHT | (2 /* STICK */ << 8); d.type7 = DIDEVTYPE_JOYSTICK | (3 /* FLIGHTSTICK */ << 8); d.usage = 4; }
+    else if (gamepad) { d.type8 = DI8DEVTYPE_GAMEPAD | (2 /* STANDARD */ << 8); d.type7 = DIDEVTYPE_JOYSTICK | (4 /* GAMEPAD */ << 8); d.usage = 5; }
+    else { d.type8 = DI8DEVTYPE_JOYSTICK | (2 << 8); d.type7 = DIDEVTYPE_JOYSTICK | (2 /* TRADITIONAL */ << 8); d.usage = 4; }
+    d.type8 |= DIDEVTYPE_HID; d.type7 |= DIDEVTYPE_HID; d.page = 1;
+    return d;
+}
+std::vector<dev_desc> all_devices()
+{
+    std::vector<dev_desc> v = { desc_mouse(), desc_keyboard() };
+    tt_joy_info js[16];
+    int n = tt_joy_list(js, 16);
+    for (int i = 0; i < n && i < 16; i++) v.push_back(desc_joy(js[i]));
+    return v;
+}
+
+/* joystick axes in Windows' HID order: X Y Z Rx Ry Rz, then sliders */
+const struct { int code; const GUID *guid; WORD usage; const char *name; } joy_axes[] = {
+    { ABS_X, &GUID_XAxis, 0x30, "X Axis" }, { ABS_Y, &GUID_YAxis, 0x31, "Y Axis" }, { ABS_Z, &GUID_ZAxis, 0x32, "Z Axis" },
+    { ABS_RX, &GUID_RxAxis, 0x33, "X Rotation" }, { ABS_RY, &GUID_RyAxis, 0x34, "Y Rotation" }, { ABS_RZ, &GUID_RzAxis, 0x35, "Z Rotation" },
+    { ABS_THROTTLE, &GUID_Slider, 0x36, "Slider" }, { ABS_RUDDER, &GUID_Slider, 0x36, "Slider" }, { ABS_WHEEL, &GUID_Slider, 0x36, "Slider" },
+    { ABS_GAS, &GUID_Slider, 0x36, "Slider" }, { ABS_BRAKE, &GUID_Slider, 0x36, "Slider" },
+};
+constexpr int DPAD_POV = 100;                 /* src of a POV built from BTN_DPAD_* */
+
+struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
+    Device *dev;                              /* referenced while the effect lives */
+    GUID guid;
+    DWORD eff_type;                           /* DIEFT_* */
+    DIEFFECT_ p = {};                         /* parameters, with copies of the arrays below */
+    DWORD axes[4] = {}; LONG dirs[4] = {};
+    DIENVELOPE_ env = {}; bool has_env = false;
+    BYTE specific[sizeof(DICONDITION_) * 4] = {}; DWORD specific_size = 0;
+    DWORD set_flags = 0;                      /* DIEP_* given so far */
+    int ff_id = -1; bool playing = false; DWORD started = 0, iterations = 0;
+    explicit Effect(Device *d, const GUID &g, DWORD t);
+    ~Effect();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDirectInputEffect }); }
+    HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override { (void)inst; (void)ver; return g && *g == guid ? DI_OK : DIERR_DEVICENOTREG; }
+    HRESULT WINAPI GetEffectGuid(GUID *g) override { if (!g) return E_POINTER_; *g = guid; return DI_OK; }
+    HRESULT WINAPI GetParameters(DIEFFECT_ *e, DWORD flags) override;
+    HRESULT WINAPI SetParameters(const DIEFFECT_ *e, DWORD flags) override;
+    HRESULT WINAPI Start(DWORD n, DWORD flags) override;
+    HRESULT WINAPI Stop() override;
+    HRESULT WINAPI GetEffectStatus(DWORD *s) override;
+    HRESULT WINAPI Download() override;
+    HRESULT WINAPI Unload() override;
+    HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
+    HRESULT build(struct ff_effect *fe);
+};
+
+template <class C> class DeviceT;
+struct Device {
+    LONG refs = 1;
+    dev_desc d;
+    DWORD version;                            /* DirectInput version of the creating object (0x800, 0x700, ...) */
+    std::vector<dobj> objs;
+    int kbd_index[256];
+    int n_axes = 0, n_buttons = 0, n_povs = 0;
+    /* format and state (di_lock) */
+    bool have_format = false;
+    DWORD data_size = 0;
+    std::vector<BYTE> state;
+    bool relative = false;                    /* DIPROP_AXISMODE */
+    bool raw_cal = false;                     /* DIPROP_CALIBRATIONMODE */
+    DWORD buffer_size = 0;
+    std::vector<DIDEVICEOBJECTDATA_> queue;
+    bool overflow = false;
+    bool is_acquired = false, lost = false;
+    DWORD coop = DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
+    HWND hwnd = nullptr;
+    tt_object *notify = nullptr;
+    int hat[4][2] = {};                       /* joystick hats: x, y in -1..1 */
+    /* force feedback */
+    DWORD ff_gain = 10000; bool autocenter = true; bool actuators = true; bool paused = false;
+    std::vector<Effect *> effects;            /* not referenced: effects remove themselves */
+    DeviceT<WCHAR> *w = nullptr; DeviceT<char> *a = nullptr;
+
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release();
+    void build_objects();
+    int find_obj(DWORD how, DWORD id) const;
+    void axis_props_reset();
+    LONG scale_axis(const dobj &o, int raw) const;
+    DWORD pov_value(int i) const;
+    void put(int obj, DWORD value, bool rel_delta);     /* di_lock held */
+    void signal_locked();
+    bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
+    void sync_state_locked();
+    void unacquire_locked();
+    HRESULT check_input_lost();
+};
+
+void Device::build_objects()
+{
+    for (int &k : kbd_index) k = -1;
+    auto add = [&](const GUID &g, DWORD type, DWORD flags, WORD page, WORD usage, std::string name, int src, int native) {
+        dobj o; o.guid = g; o.type = type; o.flags = flags; o.page = page; o.usage = usage; o.name = std::move(name); o.src = src; o.native_ofs = native;
+        objs.push_back(o);
+    };
+    if (d.kind == KBD) {
+        for (auto &k : dik_names) {
+            kbd_index[k.dik] = (int)objs.size();
+            add(GUID_Key, DIDFT_PSHBUTTON | (k.dik << 8), 0, 7, 0, k.name, k.dik, k.dik);
+            n_buttons++;
+        }
+    } else if (d.kind == MOUSE) {
+        add(GUID_XAxis, DIDFT_RELAXIS | (0 << 8), DIDOI_ASPECTPOSITION, 1, 0x30, "X-axis", 0, 0);
+        add(GUID_YAxis, DIDFT_RELAXIS | (1 << 8), DIDOI_ASPECTPOSITION, 1, 0x31, "Y-axis", 1, 4);
+        add(GUID_ZAxis, DIDFT_RELAXIS | (2 << 8), DIDOI_ASPECTPOSITION, 1, 0x38, "Wheel", 2, 8);
+        for (int i = 0; i < 8; i++) add(GUID_Button, DIDFT_PSHBUTTON | ((3 + i) << 8), 0, 9, (WORD)(i + 1), "Button " + std::to_string(i), 3 + i, 12 + i);
+        n_axes = 3; n_buttons = 8;
+        relative = true;
+    } else {
+        const tt_joy_info &j = d.info;
+        bool ff = d.ff;
+        int slider = 0;
+        for (auto &a : joy_axes) {
+            if (!j.abs[a.code].present) continue;
+            int native = a.guid == &GUID_Slider ? 24 + 4 * (slider < 2 ? slider : 1) : 4 * (int)(&a - joy_axes);
+            if (a.guid == &GUID_Slider) slider++;
+            bool act = ff && (a.code == ABS_X || a.code == ABS_Y);
+            add(*a.guid, DIDFT_ABSAXIS | (n_axes << 8) | (act ? (DWORD)DIDFT_FFACTUATOR : 0u), DIDOI_ASPECTPOSITION | (act ? (DWORD)DIDOI_FFACTUATOR : 0u),
+                1, a.usage, a.name, a.code, native);
+            objs.back().raw_min = j.abs[a.code].min; objs.back().raw_max = j.abs[a.code].max;
+            n_axes++;
+        }
+        for (int h = 0; h < 4; h++) {
+            if (!j.abs[ABS_HAT0X + 2 * h].present && !j.abs[ABS_HAT0Y + 2 * h].present) continue;
+            add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", h, 32 + 4 * n_povs);
+            n_povs++;
+        }
+        bool dpad = tt_joy_bit(j.keys, BTN_DPAD_UP) && tt_joy_bit(j.keys, BTN_DPAD_DOWN);
+        if (dpad && !j.abs[ABS_HAT0X].present && n_povs < 4) { add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", DPAD_POV, 32 + 4 * n_povs); n_povs++; }
+        /* buttons: joystick/gamepad range first, then misc and trigger-happy buttons */
+        std::vector<int> codes;
+        for (int k = BTN_JOYSTICK; k < BTN_DIGI; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+        for (int k = BTN_MISC; k < BTN_MOUSE; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+        for (int k = BTN_TRIGGER_HAPPY; k < KEY_CNT; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+        if (!dpad || j.abs[ABS_HAT0X].present)
+            for (int k = BTN_DPAD_UP; k <= BTN_DPAD_RIGHT; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+        for (int k : codes) {
+            if (n_buttons >= 128) break;
+            add(GUID_Button, DIDFT_PSHBUTTON | (n_buttons << 8) | (ff ? (DWORD)DIDFT_FFEFFECTTRIGGER : 0u), ff ? (DWORD)DIDOI_FFEFFECTTRIGGER : 0u,
+                9, (WORD)(n_buttons + 1), "Button " + std::to_string(n_buttons), k, 48 + n_buttons);
+            n_buttons++;
+        }
+    }
+}
+int Device::find_obj(DWORD how, DWORD id) const
+{
+    for (size_t i = 0; i < objs.size(); i++) {
+        const dobj &o = objs[i];
+        if (how == DIPH_BYOFFSET && have_format && o.ofs >= 0 && (DWORD)o.ofs == id) return (int)i;
+        if (how == DIPH_BYID && (o.type & 0x00FFFFFF) == (id & 0x00FFFFFF)) return (int)i;
+        if (how == DIPH_BYUSAGE && (((DWORD)o.page << 16) | o.usage) == id) return (int)i;
+    }
+    return -1;
+}
+LONG Device::scale_axis(const dobj &o, int raw) const
+{
+    if (raw_cal || o.raw_max <= o.raw_min) return raw;
+    double half = (o.raw_max - o.raw_min) / 2.0, center = o.raw_min + half;
+    double x = (raw - center) / half;
+    double dz = o.dead / 10000.0, st = o.sat / 10000.0, ax = fabs(x);
+    if (ax <= dz) x = 0;
+    else if (ax >= st) x = x < 0 ? -1 : 1;
+    else x = (x < 0 ? -1 : 1) * (ax - dz) / (st - dz);
+    double v = o.lmin + (x + 1) / 2 * ((double)o.lmax - o.lmin);
+    return (LONG)llround(v);
+}
+DWORD Device::pov_value(int i) const
+{
+    int x = hat[i][0], y = hat[i][1];
+    if (!x && !y) return 0xFFFFFFFF;
+    static const DWORD tab[3][3] = { { 31500, 0, 4500 }, { 27000, 0xFFFFFFFF, 9000 }, { 22500, 18000, 13500 } };   /* [y+1][x+1] */
+    return tab[y + 1][x + 1];
+}
+void Device::signal_locked()
+{
+    if (!notify) return;
+    pthread_mutex_lock(&tt_sync_lock);
+    tt_event_set_locked(notify);
+    pthread_mutex_unlock(&tt_sync_lock);
+}
+/* an object changed: update the formatted state and the buffer; di_lock held */
+void Device::put(int obj, DWORD value, bool rel_delta)
+{
+    dobj &o = objs[(size_t)obj];
+    if (o.ofs < 0) return;
+    DWORD stored = value;
+    if (o.type & DIDFT_AXIS) {
+        LONG *slot = (LONG *)&state[(size_t)o.ofs];
+        if (rel_delta) { *slot += (LONG)value; if (!relative) stored = (DWORD)*slot; }
+        else *slot = (LONG)value;
+    } else if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = value;
+    else state[(size_t)o.ofs] = (BYTE)value;
+    if (buffer_size) {
+        if (queue.size() >= buffer_size) { queue.erase(queue.begin()); overflow = true; }
+        queue.push_back({ (DWORD)o.ofs, stored, now_ms(), g_seq++, o.appdata });
+    }
+    signal_locked();
+}
+/* state when acquiring: what is held/positioned right now */
+void Device::sync_state_locked()
+{
+    std::fill(state.begin(), state.end(), 0);
+    for (size_t i = 0; i < objs.size(); i++) {
+        dobj &o = objs[i];
+        if (o.ofs < 0) continue;
+        if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = 0xFFFFFFFF;
+        if (d.kind == KBD) state[(size_t)o.ofs] = g_keys[o.src];
+        else if (d.kind == MOUSE && o.src >= 3) state[(size_t)o.ofs] = g_buttons[o.src - 3];
+    }
+}
+void Device::unacquire_locked()
+{
+    if (!is_acquired) return;
+    is_acquired = false;
+    for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) { acquired.erase(acquired.begin() + (long)i); break; }
+}
+HRESULT Device::check_input_lost()
+{
+    if (lost) {                                           /* unplugged: reported once, then not acquired */
+        lost = false;
+        unacquire_locked();
+        return DIERR_INPUTLOST;
+    }
+    if (!is_acquired) return DIERR_NOTACQUIRED;
+    if (!foreground_ok()) {
+        unacquire_locked();
+        if (d.kind == MOUSE && (coop & DISCL_EXCLUSIVE)) { pthread_mutex_unlock(&di_lock); tt_user_dinput_exclusive_mouse(false); pthread_mutex_lock(&di_lock); }
+        return DIERR_INPUTLOST;
+    }
+    return DI_OK;
+}
+
+/* joystick events from the input thread (joystick lock held; takes di_lock) */
+void on_joy_event(void *, uint32_t id, int type, int code, int value)
+{
+    pthread_mutex_lock(&di_lock);
+    for (Device *dv : acquired) {
+        if (dv->d.kind != JOY || dv->d.joy_id != id) continue;
+        if (type < 0) { dv->lost = true; continue; }
+        if (!dv->foreground_ok()) continue;
+        for (size_t i = 0; i < dv->objs.size(); i++) {
+            dobj &o = dv->objs[i];
+            if (type == EV_ABS && (o.type & DIDFT_AXIS) && o.src == code) dv->put((int)i, (DWORD)dv->scale_axis(o, value), false);
+            else if (type == EV_ABS && (o.type & DIDFT_POV) && o.src < 4 && (code == ABS_HAT0X + 2 * o.src || code == ABS_HAT0Y + 2 * o.src)) {
+                int v = value < 0 ? -1 : value > 0;
+                if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
+                dv->put((int)i, dv->pov_value(o.src), false);
+            } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
+                int pi = (int)instance_of(o.type);
+                if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
+                if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
+                if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
+                if (code == BTN_DPAD_RIGHT) dv->hat[pi][0] = value ? 1 : (dv->hat[pi][0] == 1 ? 0 : dv->hat[pi][0]);
+                dv->put((int)i, dv->pov_value(pi), false);
+            } else if (type == EV_KEY && (o.type & DIDFT_BUTTON) && o.src == code) dv->put((int)i, value ? 0x80 : 0, false);
+        }
+    }
+    pthread_mutex_unlock(&di_lock);
+}
+void ensure_joy_listener()
+{
+    if (__atomic_exchange_n(&joy_listening, true, __ATOMIC_ACQ_REL)) return;
+    tt_joy_listen(on_joy_event, nullptr);
+}
+} // namespace
+
+/* ---- hooks called by user32.cpp's input path (Wayland thread) ---- */
+void tt_dinput_keyboard(unsigned dik, bool down)
+{
+    if (dik >= 256) return;
+    pthread_mutex_lock(&di_lock);
+    g_keys[dik] = down ? 0x80 : 0;
+    for (Device *dv : acquired)
+        if (dv->d.kind == KBD && dv->kbd_index[dik] >= 0 && dv->foreground_ok()) dv->put(dv->kbd_index[dik], down ? 0x80 : 0, false);
+    pthread_mutex_unlock(&di_lock);
+}
+void tt_dinput_mouse_move(double dx, double dy)
+{
+    pthread_mutex_lock(&di_lock);
+    g_frac_x += dx; g_frac_y += dy;
+    LONG ix = (LONG)g_frac_x, iy = (LONG)g_frac_y;
+    g_frac_x -= ix; g_frac_y -= iy;
+    if (ix || iy)
+        for (Device *dv : acquired) {
+            if (dv->d.kind != MOUSE || !dv->foreground_ok()) continue;
+            if (ix) dv->put(0, (DWORD)ix, true);
+            if (iy) dv->put(1, (DWORD)iy, true);
+        }
+    pthread_mutex_unlock(&di_lock);
+}
+void tt_dinput_mouse_button(int b, bool down)
+{
+    if (b < 0 || b >= 8) return;
+    pthread_mutex_lock(&di_lock);
+    g_buttons[b] = down ? 0x80 : 0;
+    for (Device *dv : acquired) if (dv->d.kind == MOUSE && dv->foreground_ok()) dv->put(3 + b, down ? 0x80 : 0, false);
+    pthread_mutex_unlock(&di_lock);
+}
+void tt_dinput_mouse_wheel(int delta)
+{
+    pthread_mutex_lock(&di_lock);
+    for (Device *dv : acquired) if (dv->d.kind == MOUSE && dv->foreground_ok()) dv->put(2, (DWORD)delta, true);
+    pthread_mutex_unlock(&di_lock);
+}
+
+/* ------------------------------------------------------------------ device interface (A and W) */
+namespace {
+template <class C> class DeviceT final : public IDirectInputDevice8T<C> {
+    Device *v_;
+public:
+    explicit DeviceT(Device *v) : v_(v) {}
+    Device *impl() const { return v_; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER_;
+        bool wide = sizeof(C) == 2;
+        if (iid == IID_IUnknown) { *out = v_->w ? (void *)v_->w : (void *)v_->a; ((tt::IUnknown *)*out)->AddRef(); return S_OK; }
+        bool is_w = iid == IID_IDirectInputDeviceW || iid == IID_IDirectInputDevice2W || iid == IID_IDirectInputDevice7W || iid == IID_IDirectInputDevice8W;
+        bool is_a = iid == IID_IDirectInputDeviceA || iid == IID_IDirectInputDevice2A || iid == IID_IDirectInputDevice7A || iid == IID_IDirectInputDevice8A;
+        bool is8 = iid == IID_IDirectInputDevice8W || iid == IID_IDirectInputDevice8A;
+        if ((is8 && v_->version < 0x800) || (!is8 && (is_w || is_a) && v_->version >= 0x800)) { *out = nullptr; return E_NOINTERFACE; }
+        if (is_w || is_a) {
+            if (is_w == wide) { AddRef(); *out = this; return S_OK; }
+            if (is_w && !v_->w) v_->w = new DeviceT<WCHAR>(v_);
+            if (is_a && !v_->a) v_->a = new DeviceT<char>(v_);
+            v_->addref();
+            *out = is_w ? (void *)v_->w : (void *)v_->a;
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { v_->addref(); return (ULONG)v_->refs; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&v_->refs, 1, __ATOMIC_ACQ_REL) ; if (!r) { v_->refs = 1; v_->release(); } return (ULONG)r; }
+
+    HRESULT WINAPI GetCapabilities(DIDEVCAPS_ *c) override
+    {
+        if (!c) return E_POINTER_;
+        if (c->dwSize != sizeof(DIDEVCAPS_) && c->dwSize != DEVCAPS_DX3) return DIERR_INVALIDPARAM;
+        DWORD sz = c->dwSize;
+        memset(c, 0, sz);
+        c->dwSize = sz;
+        bool attached = v_->d.kind != JOY || tt_joy_info_of(v_->d.joy_id, &v_->d.info);
+        c->dwFlags = attached ? (DWORD)DIDC_ATTACHED : 0u;
+        if (v_->d.ff) c->dwFlags |= DIDC_FORCEFEEDBACK | DIDC_FFATTACK | DIDC_FFFADE | DIDC_SATURATION | DIDC_POSNEGCOEFFICIENTS |
+                                    DIDC_POSNEGSATURATION | DIDC_DEADBAND | DIDC_STARTDELAY;
+        c->dwDevType = v_->version >= 0x800 ? v_->d.type8 : v_->d.type7;
+        c->dwAxes = (DWORD)v_->n_axes; c->dwButtons = (DWORD)v_->n_buttons; c->dwPOVs = (DWORD)v_->n_povs;
+        if (sz >= sizeof(DIDEVCAPS_) && v_->d.ff) { c->dwFFSamplePeriod = 1000; c->dwFFMinTimeResolution = 1000; }
+        return DI_OK;
+    }
+    void fill_obj(DIDEVICEOBJECTINSTANCE_T<C> *o, const dobj &ob, DWORD size)
+    {
+        memset(o, 0, size);
+        o->dwSize = size;
+        o->guidType = ob.guid;
+        o->dwOfs = v_->have_format ? (ob.ofs >= 0 ? (DWORD)ob.ofs : 0xFFFFFFFF) : (DWORD)ob.native_ofs;
+        o->dwType = ob.type; o->dwFlags = ob.flags;
+        copy_name(o->tszName, ob.name.c_str(), 260);
+        if (size >= sizeof(DIDEVICEOBJECTINSTANCE_T<C>)) {
+            if (ob.type & DIDFT_FFACTUATOR) { o->dwFFMaxForce = 10000; o->dwFFForceResolution = 1; }
+            o->wUsagePage = ob.page; o->wUsage = ob.usage;
+        }
+    }
+    HRESULT WINAPI EnumObjects(enum_objects_cb<C> cb, void *ctx, DWORD flags) override
+    {
+        if (!cb) return DIERR_INVALIDPARAM;
+        DIDEVICEOBJECTINSTANCE_T<C> o;
+        std::vector<dobj> snapshot;
+        pthread_mutex_lock(&di_lock); snapshot = v_->objs; pthread_mutex_unlock(&di_lock);
+        for (const dobj &ob : snapshot) {
+            DWORD t = flags & 0xFF;
+            if (t && !(t & ob.type & 0xFF)) continue;
+            if ((flags & DIDFT_FFACTUATOR) && !(ob.type & DIDFT_FFACTUATOR)) continue;
+            if ((flags & DIDFT_FFEFFECTTRIGGER) && !(ob.type & DIDFT_FFEFFECTTRIGGER)) continue;
+            DWORD inst = instance_of(flags);
+            if ((flags & DIDFT_ANYINSTANCE) && inst != 0xFFFF && inst != instance_of(ob.type)) continue;
+            fill_obj(&o, ob, sizeof o);
+            if (cb(&o, ctx) == DIENUM_STOP) break;
+        }
+        return DI_OK;
+    }
+    /* property header validation and object lookup; returns the object index, -1 for the device, or an error via hr */
+    int prop_target(const DIPROPHEADER_ *h, DWORD size, HRESULT *hr)
+    {
+        *hr = DI_OK;
+        if (!h) { *hr = E_POINTER_; return -2; }
+        if (h->dwHeaderSize != sizeof(DIPROPHEADER_) || h->dwSize != size) { *hr = DIERR_INVALIDPARAM; return -2; }
+        if (h->dwHow == DIPH_DEVICE) { if (h->dwObj) { *hr = DIERR_INVALIDPARAM; return -2; } return -1; }
+        if (h->dwHow > DIPH_BYUSAGE) { *hr = DIERR_INVALIDPARAM; return -2; }
+        int i = v_->find_obj(h->dwHow, h->dwObj);
+        if (i < 0) { *hr = DIERR_NOTFOUND; return -2; }
+        return i;
+    }
+    HRESULT WINAPI GetProperty(const GUID *g, DIPROPHEADER_ *h) override
+    {
+        if (!g || !h) return E_POINTER_;
+        UINT_PTR id = (UINT_PTR)g;
+        if (id >> 16) return DIERR_UNSUPPORTED;               /* real GUIDs: vendor properties */
+        HRESULT hr;
+        Device *dv = v_;
+        pthread_mutex_lock(&di_lock);
+        int i = -2;
+        switch (id) {
+        case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
+        case DIPROP_JOYSTICKID: case DIPROP_VIDPID: case DIPROP_FFLOAD: case DIPROP_GRANULARITY: case DIPROP_DEADZONE: case DIPROP_SATURATION:
+        case DIPROP_SCANCODE: {
+            i = prop_target(h, sizeof(DIPROPDWORD_), &hr);
+            if (hr) break;
+            DWORD &out = ((DIPROPDWORD_ *)h)->dwData;
+            const dobj *o = i >= 0 ? &dv->objs[(size_t)i] : nullptr;
+            if (id == DIPROP_BUFFERSIZE) out = dv->buffer_size;
+            else if (id == DIPROP_AXISMODE) out = dv->relative ? DIPROPAXISMODE_REL : DIPROPAXISMODE_ABS;
+            else if (id == DIPROP_FFGAIN) out = dv->ff_gain;
+            else if (id == DIPROP_AUTOCENTER) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else out = dv->autocenter ? DIPROPAUTOCENTER_ON : DIPROPAUTOCENTER_OFF; }
+            else if (id == DIPROP_CALIBRATIONMODE) out = dv->raw_cal ? 1 : 0;
+            else if (id == DIPROP_JOYSTICKID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out = dv->d.joy_id - 1; }
+            else if (id == DIPROP_VIDPID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out = (DWORD)dv->d.info.vendor | ((DWORD)dv->d.info.product << 16); }
+            else if (id == DIPROP_FFLOAD) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else if (!(dv->is_acquired && (dv->coop & DISCL_EXCLUSIVE))) hr = DIERR_NOTEXCLUSIVEACQUIRED; else out = 0; }
+            else if (id == DIPROP_GRANULARITY) { if (!o) hr = DIERR_INVALIDPARAM; else out = (dv->d.kind == MOUSE && o->src == 2) ? 120 : 1; }
+            else if (id == DIPROP_DEADZONE || id == DIPROP_SATURATION) {
+                if (!o || !(o->type & DIDFT_AXIS) || dv->d.kind != JOY) hr = o ? DIERR_UNSUPPORTED : DIERR_INVALIDPARAM;
+                else out = id == DIPROP_DEADZONE ? o->dead : o->sat;
+            } else if (id == DIPROP_SCANCODE) { if (!o || dv->d.kind != KBD) hr = DIERR_UNSUPPORTED; else out = (DWORD)o->src; }
+            break;
+        }
+        case DIPROP_RANGE: case DIPROP_LOGICALRANGE: case DIPROP_PHYSICALRANGE: {
+            i = prop_target(h, sizeof(DIPROPRANGE_), &hr);
+            if (hr) break;
+            if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
+            const dobj &o = dv->objs[(size_t)i];
+            if (!(o.type & DIDFT_AXIS) || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
+            DIPROPRANGE_ *r = (DIPROPRANGE_ *)h;
+            if (id == DIPROP_RANGE) { r->lMin = o.lmin; r->lMax = o.lmax; } else { r->lMin = o.raw_min; r->lMax = o.raw_max; }
+            break;
+        }
+        case DIPROP_CALIBRATION: {
+            i = prop_target(h, sizeof(DIPROPCAL_), &hr);
+            if (hr) break;
+            if (i < 0 || !(dv->objs[(size_t)i].type & DIDFT_AXIS) || dv->d.kind != JOY) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; }
+            DIPROPCAL_ *c = (DIPROPCAL_ *)h;
+            const dobj &o = dv->objs[(size_t)i];
+            c->lMin = o.raw_min; c->lMax = o.raw_max; c->lCenter = o.raw_min + (o.raw_max - o.raw_min) / 2;
+            break;
+        }
+        case DIPROP_INSTANCENAME: case DIPROP_PRODUCTNAME: case DIPROP_KEYNAME: case DIPROP_TYPENAME: case DIPROP_USERNAME: {
+            i = prop_target(h, sizeof(DIPROPSTRING_), &hr);
+            if (hr) break;
+            DIPROPSTRING_ *s = (DIPROPSTRING_ *)h;
+            if (id == DIPROP_KEYNAME) { if (i < 0 || dv->d.kind != KBD) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; } copy_name(s->wsz, dv->objs[(size_t)i].name.c_str(), 260); }
+            else if (i >= 0) hr = DIERR_UNSUPPORTED;
+            else if (id == DIPROP_INSTANCENAME) copy_name(s->wsz, dv->d.inst_name.c_str(), 260);
+            else if (id == DIPROP_PRODUCTNAME) copy_name(s->wsz, dv->d.prod_name.c_str(), 260);
+            else if (id == DIPROP_TYPENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { char t[32]; snprintf(t, sizeof t, "VID_%04X&PID_%04X", dv->d.info.vendor, dv->d.info.product); copy_name(s->wsz, t, 260); } }
+            else s->wsz[0] = 0;
+            break;
+        }
+        case DIPROP_GUIDANDPATH: {
+            i = prop_target(h, sizeof(DIPROPGUIDANDPATH_), &hr);
+            if (hr) break;
+            if (i >= 0 || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
+            DIPROPGUIDANDPATH_ *p = (DIPROPGUIDANDPATH_ *)h;
+            p->guidClass = GUID_DEVCLASS_HIDCLASS;
+            char path[160];
+            snprintf(path, sizeof path, "\\\\?\\hid#vid_%04x&pid_%04x#%u&titania&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", dv->d.info.vendor, dv->d.info.product, dv->d.joy_id);
+            copy_name(p->wszPath, path, 260);
+            break;
+        }
+        case DIPROP_APPDATA: {
+            i = prop_target(h, sizeof(DIPROPPOINTER_), &hr);
+            if (hr) break;
+            if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
+            if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
+            ((DIPROPPOINTER_ *)h)->uData = dv->objs[(size_t)i].appdata;
+            break;
+        }
+        default: hr = DIERR_UNSUPPORTED;
+        }
+        pthread_mutex_unlock(&di_lock);
+        return hr;
+    }
+    HRESULT WINAPI SetProperty(const GUID *g, const DIPROPHEADER_ *h) override
+    {
+        if (!g || !h) return E_POINTER_;
+        UINT_PTR id = (UINT_PTR)g;
+        if (id >> 16) return DIERR_UNSUPPORTED;
+        HRESULT hr;
+        Device *dv = v_;
+        int ff_code = -1, ff_value = 0;
+        pthread_mutex_lock(&di_lock);
+        switch (id) {
+        case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
+        case DIPROP_DEADZONE: case DIPROP_SATURATION: {
+            int i = prop_target(h, sizeof(DIPROPDWORD_), &hr);
+            if (hr) break;
+            DWORD val = ((const DIPROPDWORD_ *)h)->dwData;
+            bool acq = dv->is_acquired;
+            if (id == DIPROP_BUFFERSIZE) {
+                if (i >= 0) { hr = DIERR_INVALIDPARAM; break; }
+                if (acq) { hr = DIERR_ACQUIRED; break; }
+                dv->buffer_size = val > 1024 * 1024 ? 1024 * 1024 : val;
+                dv->queue.clear(); dv->overflow = false;
+            } else if (id == DIPROP_AXISMODE) {
+                if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
+                if (acq) { hr = DIERR_ACQUIRED; break; }
+                dv->relative = val == DIPROPAXISMODE_REL;
+            } else if (id == DIPROP_FFGAIN) {
+                if (i >= 0 || val > 10000) { hr = DIERR_INVALIDPARAM; break; }
+                dv->ff_gain = val;
+                if (dv->d.ff) { ff_code = FF_GAIN; ff_value = (int)(val * 0xFFFFull / 10000); }
+            } else if (id == DIPROP_AUTOCENTER) {
+                if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
+                if (!dv->d.ff) { hr = DIERR_UNSUPPORTED; break; }
+                if (acq) { hr = DIERR_ACQUIRED; break; }
+                dv->autocenter = val == DIPROPAUTOCENTER_ON;
+                ff_code = FF_AUTOCENTER; ff_value = val ? 0xFFFF : 0;
+            } else if (id == DIPROP_CALIBRATIONMODE) {
+                if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
+                if (acq) { hr = DIERR_ACQUIRED; break; }
+                dv->raw_cal = val == 1;
+            } else {
+                if (val > 10000) { hr = DIERR_INVALIDPARAM; break; }
+                if (dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
+                if (acq) { hr = DIERR_ACQUIRED; break; }
+                for (size_t k = 0; k < dv->objs.size(); k++) {
+                    dobj &o = dv->objs[k];
+                    if (!(o.type & DIDFT_AXIS) || (i >= 0 && (int)k != i)) continue;
+                    if (id == DIPROP_DEADZONE) o.dead = val; else o.sat = val;
+                }
+                if (i >= 0 && !(dv->objs[(size_t)i].type & DIDFT_AXIS)) hr = DIERR_UNSUPPORTED;
+            }
+            break;
+        }
+        case DIPROP_RANGE: {
+            int i = prop_target(h, sizeof(DIPROPRANGE_), &hr);
+            if (hr) break;
+            const DIPROPRANGE_ *r = (const DIPROPRANGE_ *)h;
+            if (r->lMin >= r->lMax) { hr = DIERR_INVALIDPARAM; break; }
+            if (dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
+            if (dv->is_acquired) { hr = DIERR_ACQUIRED; break; }
+            if (i >= 0 && !(dv->objs[(size_t)i].type & DIDFT_AXIS)) { hr = DIERR_UNSUPPORTED; break; }
+            for (size_t k = 0; k < dv->objs.size(); k++) {
+                dobj &o = dv->objs[k];
+                if ((o.type & DIDFT_AXIS) && (i < 0 || (int)k == i)) { o.lmin = r->lMin; o.lmax = r->lMax; }
+            }
+            break;
+        }
+        case DIPROP_APPDATA: {
+            int i = prop_target(h, sizeof(DIPROPPOINTER_), &hr);
+            if (hr) break;
+            if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
+            if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
+            if (!dv->have_format || dv->objs[(size_t)i].ofs < 0) { hr = DIERR_OBJECTNOTFOUND; break; }
+            dv->objs[(size_t)i].appdata = ((const DIPROPPOINTER_ *)h)->uData;
+            break;
+        }
+        case DIPROP_INSTANCENAME: {
+            int i = prop_target(h, sizeof(DIPROPSTRING_), &hr);
+            if (hr) break;
+            if (i >= 0) { hr = DIERR_UNSUPPORTED; break; }
+            char *u = tt_w2u(((const DIPROPSTRING_ *)h)->wsz, -1);
+            dv->d.inst_name = u ? u : ""; free(u);
+            break;
+        }
+        case DIPROP_PRODUCTNAME: case DIPROP_KEYNAME: case DIPROP_GUIDANDPATH: case DIPROP_JOYSTICKID: case DIPROP_VIDPID: case DIPROP_GRANULARITY:
+        case DIPROP_LOGICALRANGE: case DIPROP_PHYSICALRANGE: case DIPROP_SCANCODE: case DIPROP_FFLOAD: case DIPROP_TYPENAME:
+            hr = DIERR_READONLY; break;
+        default: hr = DIERR_UNSUPPORTED;
+        }
+        pthread_mutex_unlock(&di_lock);
+        if (!hr && ff_code >= 0) tt_joy_ff_set(dv->d.joy_id, ff_code, ff_value);
+        return hr;
+    }
+    HRESULT WINAPI Acquire() override
+    {
+        Device *dv = v_;
+        pthread_mutex_lock(&di_lock);
+        HRESULT hr = DI_OK;
+        if (dv->is_acquired) hr = DI_NOEFFECT;
+        else if (!dv->have_format) hr = DIERR_INVALIDPARAM;
+        else if ((dv->coop & DISCL_FOREGROUND) && tt_user_active_window() != dv->hwnd) hr = DIERR_OTHERAPPHASPRIO;
+        else if (dv->d.kind == JOY && !tt_joy_info_of(dv->d.joy_id, &dv->d.info)) hr = dv->version >= 0x800 ? DIERR_UNPLUGGED : DIERR_INPUTLOST;
+        else {
+            if (dv->coop & DISCL_EXCLUSIVE)
+                for (Device *o : acquired)
+                    if (o != dv && (o->coop & DISCL_EXCLUSIVE) && o->d.kind == dv->d.kind && o->d.joy_id == dv->d.joy_id) { hr = DIERR_OTHERAPPHASPRIO; break; }
+            if (!hr) {
+                dv->sync_state_locked();
+                dv->queue.clear(); dv->overflow = false; dv->lost = false;
+                dv->is_acquired = true;
+                acquired.push_back(dv);
+            }
+        }
+        bool joy = !hr && dv->d.kind == JOY;
+        bool excl_mouse = !hr && dv->d.kind == MOUSE && (dv->coop & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND);
+        pthread_mutex_unlock(&di_lock);
+        if (joy) {                                            /* current positions and buttons */
+            int abs[ABS_CNT]; uint8_t keys[KEY_CNT / 8 + 1];
+            if (tt_joy_state(dv->d.joy_id, abs, keys)) {
+                pthread_mutex_lock(&di_lock);
+                DWORD bs = dv->buffer_size; dv->buffer_size = 0;     /* the initial state is not a buffered event */
+                tt_object *n = dv->notify; dv->notify = nullptr;
+                for (size_t i = 0; i < dv->objs.size(); i++) {
+                    dobj &o = dv->objs[i];
+                    if (o.type & DIDFT_AXIS) dv->put((int)i, (DWORD)dv->scale_axis(o, abs[o.src]), false);
+                    else if ((o.type & DIDFT_POV) && o.src < 4) {
+                        int x = abs[ABS_HAT0X + 2 * o.src], y = abs[ABS_HAT0Y + 2 * o.src];
+                        dv->hat[o.src][0] = x < 0 ? -1 : x > 0; dv->hat[o.src][1] = y < 0 ? -1 : y > 0;
+                        dv->put((int)i, dv->pov_value(o.src), false);
+                    } else if (o.type & DIDFT_BUTTON) dv->put((int)i, tt_joy_bit(keys, o.src) ? 0x80 : 0, false);
+                }
+                dv->buffer_size = bs; dv->notify = n;
+                pthread_mutex_unlock(&di_lock);
+            }
+        }
+        if (excl_mouse) tt_user_dinput_exclusive_mouse(true);
+        return hr;
+    }
+    HRESULT WINAPI Unacquire() override
+    {
+        Device *dv = v_;
+        pthread_mutex_lock(&di_lock);
+        bool was = dv->is_acquired;
+        dv->unacquire_locked();
+        bool excl_mouse = was && dv->d.kind == MOUSE && (dv->coop & DISCL_EXCLUSIVE);
+        pthread_mutex_unlock(&di_lock);
+        if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
+        return was ? DI_OK : DI_NOEFFECT;
+    }
+    HRESULT WINAPI GetDeviceState(DWORD size, void *data) override
+    {
+        Device *dv = v_;
+        pthread_mutex_lock(&di_lock);
+        HRESULT hr = dv->check_input_lost();
+        if (!hr && !data) hr = E_POINTER_;
+        if (!hr && size != dv->data_size) hr = DIERR_INVALIDPARAM;
+        if (!hr) {
+            memcpy(data, dv->state.data(), size);
+            if (dv->relative)                                 /* relative axes report the motion since the last call */
+                for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
+        }
+        pthread_mutex_unlock(&di_lock);
+        return hr;
+    }
+    HRESULT WINAPI GetDeviceData(DWORD objsize, DIDEVICEOBJECTDATA_ *out, DWORD *inout, DWORD flags) override
+    {
+        Device *dv = v_;
+        if (!inout) return DIERR_INVALIDPARAM;
+        if (objsize != sizeof(DIDEVICEOBJECTDATA_) && objsize != OBJDATA_DX3) return DIERR_INVALIDPARAM;
+        if (flags & ~DIGDD_PEEK) return DIERR_INVALIDPARAM;
+        pthread_mutex_lock(&di_lock);
+        HRESULT hr = dv->check_input_lost();
+        if (!hr && !dv->buffer_size) hr = DIERR_NOTBUFFERED;
+        if (!hr) {
+            size_t n = dv->queue.size();
+            if (out) {
+                n = n < *inout ? n : *inout;
+                for (size_t i = 0; i < n; i++) memcpy((BYTE *)out + i * objsize, &dv->queue[i], objsize);
+            } else if (*inout != INFINITE_) n = n < *inout ? n : *inout;
+            *inout = (DWORD)n;
+            if (!(flags & DIGDD_PEEK)) dv->queue.erase(dv->queue.begin(), dv->queue.begin() + (long)n);
+            if (dv->overflow) { hr = DI_BUFFEROVERFLOW; if (!(flags & DIGDD_PEEK)) dv->overflow = false; }
+        }
+        pthread_mutex_unlock(&di_lock);
+        return hr;
+    }
+    HRESULT WINAPI SetDataFormat(const DIDATAFORMAT_ *f) override
+    {
+        Device *dv = v_;
+        if (!f) return E_POINTER_;
+        if (f->dwSize != sizeof(DIDATAFORMAT_) || f->dwObjSize != sizeof(DIOBJECTDATAFORMAT_) || (f->dwDataSize & 3) ||
+            (f->dwFlags & ~(DIDF_ABSAXIS | DIDF_RELAXIS)) || (f->dwNumObjs && !f->rgodf))
+            return DIERR_INVALIDPARAM;
+        pthread_mutex_lock(&di_lock);
+        if (dv->is_acquired) { pthread_mutex_unlock(&di_lock); return DIERR_ACQUIRED; }
+        std::vector<int> map(dv->objs.size(), -1);
+        HRESULT hr = DI_OK;
+        for (DWORD k = 0; k < f->dwNumObjs && !hr; k++) {
+            const DIOBJECTDATAFORMAT_ &e = f->rgodf[k];
+            DWORD need = (e.dwType & (DIDFT_AXIS | DIDFT_POV)) ? 4 : 1;
+            if (e.dwOfs + need > f->dwDataSize || ((e.dwType & (DIDFT_AXIS | DIDFT_POV)) && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
+            int found = -1;
+            for (size_t i = 0; i < dv->objs.size() && found < 0; i++) {
+                const dobj &o = dv->objs[i];
+                if (map[i] >= 0) continue;
+                if (e.pguid && !(*e.pguid == o.guid)) continue;
+                DWORD ft = e.dwType & 0x1F;
+                if (ft && !(ft & o.type & 0x1F)) continue;
+                DWORD inst = instance_of(e.dwType);
+                if (inst != 0xFFFF && inst != instance_of(o.type)) continue;
+                if ((e.dwType & DIDFT_FFACTUATOR) && !(o.type & DIDFT_FFACTUATOR)) continue;
+                if ((e.dwType & DIDFT_FFEFFECTTRIGGER) && !(o.type & DIDFT_FFEFFECTTRIGGER)) continue;
+                if ((e.dwFlags & DIDOI_ASPECTMASK) && (e.dwFlags & DIDOI_ASPECTMASK) != (o.flags & DIDOI_ASPECTMASK)) continue;
+                found = (int)i;
+            }
+            if (found >= 0) map[(size_t)found] = (int)e.dwOfs;
+            else if (!(e.dwType & DIDFT_OPTIONAL)) hr = DIERR_INVALIDPARAM;
+        }
+        if (!hr) {
+            for (size_t i = 0; i < dv->objs.size(); i++) dv->objs[i].ofs = map[i];
+            dv->data_size = f->dwDataSize;
+            dv->state.assign(f->dwDataSize, 0);
+            dv->have_format = true;
+            if (f->dwFlags & DIDF_RELAXIS) dv->relative = true;
+            else if (f->dwFlags & DIDF_ABSAXIS) dv->relative = false;
+            dv->queue.clear();
+        }
+        pthread_mutex_unlock(&di_lock);
+        return hr;
+    }
+    HRESULT WINAPI SetEventNotification(HANDLE ev) override
+    {
+        Device *dv = v_;
+        tt_object *o = nullptr;
+        if (ev) {
+            tt::Ref r = tt::handle(ev, TT_OBJ_EVENT);
+            if (!r) return DIERR_INVALIDPARAM;
+            o = r.release();
+        }
+        pthread_mutex_lock(&di_lock);
+        if (dv->is_acquired) { pthread_mutex_unlock(&di_lock); if (o) tt_object_release(o); return DIERR_ACQUIRED; }
+        tt_object *old = dv->notify;
+        dv->notify = o;
+        pthread_mutex_unlock(&di_lock);
+        if (old) tt_object_release(old);
+        return DI_OK;
+    }
+    HRESULT WINAPI SetCooperativeLevel(HWND h, DWORD flags) override
+    {
+        Device *dv = v_;
+        if (flags & ~(DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE | DISCL_FOREGROUND | DISCL_BACKGROUND | DISCL_NOWINKEY)) return DIERR_INVALIDPARAM;
+        if (!(flags & DISCL_EXCLUSIVE) == !(flags & DISCL_NONEXCLUSIVE)) return DIERR_INVALIDPARAM;
+        if (!(flags & DISCL_FOREGROUND) == !(flags & DISCL_BACKGROUND)) return DIERR_INVALIDPARAM;
+        if ((flags & DISCL_NOWINKEY) && !(flags & DISCL_FOREGROUND)) return DIERR_INVALIDPARAM;
+        if (h) {
+            typedef BOOL (WINAPI *iswin_t)(HWND);
+            typedef HWND (WINAPI *anc_t)(HWND, UINT);
+            if (!((iswin_t)tt_builtin_lookup("user32", "IsWindow"))(h)) return E_HANDLE_;
+            if (((anc_t)tt_builtin_lookup("user32", "GetAncestor"))(h, 2 /* GA_ROOT */) != h) return E_HANDLE_;
+        } else if (flags & (DISCL_FOREGROUND | DISCL_EXCLUSIVE)) return E_HANDLE_;
+        if (dv->d.kind != JOY && (flags & (DISCL_EXCLUSIVE | DISCL_BACKGROUND)) == (DISCL_EXCLUSIVE | DISCL_BACKGROUND)) return DIERR_UNSUPPORTED;
+        pthread_mutex_lock(&di_lock);
+        HRESULT hr = DI_OK;
+        if (dv->is_acquired) hr = DIERR_ACQUIRED;
+        else { dv->coop = flags; dv->hwnd = h; }
+        pthread_mutex_unlock(&di_lock);
+        return hr;
+    }
+    HRESULT WINAPI GetObjectInfo(DIDEVICEOBJECTINSTANCE_T<C> *o, DWORD obj, DWORD how) override
+    {
+        if (!o) return E_POINTER_;
+        if (o->dwSize != sizeof(*o) && o->dwSize != objinst_dx3<C>()) return DIERR_INVALIDPARAM;
+        if (how == DIPH_DEVICE || how > DIPH_BYUSAGE) return DIERR_INVALIDPARAM;
+        pthread_mutex_lock(&di_lock);
+        int i = v_->find_obj(how, obj);
+        dobj copy; if (i >= 0) copy = v_->objs[(size_t)i];
+        pthread_mutex_unlock(&di_lock);
+        if (i < 0) return DIERR_NOTFOUND;
+        fill_obj(o, copy, o->dwSize);
+        return DI_OK;
+    }
+    HRESULT WINAPI GetDeviceInfo(DIDEVICEINSTANCE_T<C> *d) override
+    {
+        if (!d) return E_POINTER_;
+        if (d->dwSize != sizeof(*d) && d->dwSize != devinst_dx3<C>()) return DIERR_INVALIDPARAM;
+        fill_instance(d, v_->d, v_->version);
+        return DI_OK;
+    }
+    HRESULT WINAPI RunControlPanel(HWND, DWORD flags) override { return flags ? DIERR_INVALIDPARAM : DI_OK; }
+    HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
+    {
+        if (!inst) return DIERR_INVALIDPARAM;
+        if (!ver) return DIERR_NOTINITIALIZED;
+        if (!g || !(*g == v_->d.instance || *g == v_->d.product)) return DIERR_DEVICENOTREG;
+        return DI_OK;
+    }
+    HRESULT WINAPI CreateEffect(const GUID *g, const DIEFFECT_ *e, IDirectInputEffect **out, tt::IUnknown *outer) override;
+    HRESULT WINAPI EnumEffects(enum_effects_cb<C> cb, void *ctx, DWORD type) override;
+    HRESULT WINAPI GetEffectInfo(DIEFFECTINFO_T<C> *info, const GUID *g) override;
+    HRESULT WINAPI GetForceFeedbackState(DWORD *out) override;
+    HRESULT WINAPI SendForceFeedbackCommand(DWORD cmd) override;
+    HRESULT WINAPI EnumCreatedEffectObjects(BOOL (WINAPI *cb)(IDirectInputEffect *, void *), void *ctx, DWORD flags) override
+    {
+        if (!cb || flags) return DIERR_INVALIDPARAM;
+        pthread_mutex_lock(&di_lock);
+        std::vector<Effect *> list = v_->effects;
+        for (Effect *e : list) e->AddRef();
+        pthread_mutex_unlock(&di_lock);
+        bool stop = false;
+        for (Effect *e : list) { if (!stop && cb(e, ctx) == DIENUM_STOP) stop = true; e->Release(); }
+        return DI_OK;
+    }
+    HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI Poll() override
+    {
+        pthread_mutex_lock(&di_lock);
+        HRESULT hr = v_->check_input_lost();
+        pthread_mutex_unlock(&di_lock);
+        return hr ? hr : DI_NOEFFECT;                         /* event-driven devices need no polling */
+    }
+    HRESULT WINAPI SendDeviceData(DWORD size, const DIDEVICEOBJECTDATA_ *, DWORD *inout, DWORD flags) override
+    {
+        if (!inout || flags || (size != sizeof(DIDEVICEOBJECTDATA_) && size != OBJDATA_DX3)) return DIERR_INVALIDPARAM;
+        pthread_mutex_lock(&di_lock);
+        HRESULT hr = v_->is_acquired ? DI_OK : DIERR_NOTACQUIRED;
+        pthread_mutex_unlock(&di_lock);
+        if (!hr) { *inout = 0; hr = DIERR_UNSUPPORTED; }      /* no output reports (LEDs) */
+        return hr;
+    }
+    HRESULT WINAPI EnumEffectsInFile(const C *, void *, void *, DWORD) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI WriteEffectToFile(const C *, DWORD, void *, DWORD) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI BuildActionMap(void *, const C *, DWORD) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI SetActionMap(void *, const C *, DWORD) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI GetImageInfo(void *) override { return DIERR_UNSUPPORTED; }
+
+    static void fill_instance(DIDEVICEINSTANCE_T<C> *d, const dev_desc &dd, DWORD version)
+    {
+        DWORD sz = d->dwSize;
+        memset(d, 0, sz);
+        d->dwSize = sz;
+        d->guidInstance = dd.instance; d->guidProduct = dd.product;
+        d->dwDevType = version >= 0x800 ? dd.type8 : dd.type7;
+        copy_name(d->tszInstanceName, dd.inst_name.c_str(), 260);
+        copy_name(d->tszProductName, dd.prod_name.c_str(), 260);
+        if (sz >= sizeof(*d)) { d->wUsagePage = dd.page; d->wUsage = dd.usage; }
+    }
+};
+
+void Device::release()
+{
+    if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) return;
+    bool excl_mouse;
+    pthread_mutex_lock(&di_lock);
+    excl_mouse = is_acquired && d.kind == MOUSE && (coop & DISCL_EXCLUSIVE);
+    unacquire_locked();
+    pthread_mutex_unlock(&di_lock);
+    if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
+    if (notify) tt_object_release(notify);
+    delete w; delete a;
+    delete this;
+}
+
+Device *make_device(const dev_desc &d, DWORD version)
+{
+    Device *v = new Device();
+    v->d = d;
+    v->version = version;
+    v->build_objects();
+    return v;
+}
+
+/* ------------------------------------------------------------------ force feedback */
+const struct { const GUID *guid; DWORD type; int ff; int wave; const char *name; } effect_kinds[] = {
+    { &GUID_ConstantForce, DIEFT_CONSTANTFORCE, FF_CONSTANT, 0, "Constant Force" },
+    { &GUID_RampForce, DIEFT_RAMPFORCE, FF_RAMP, 0, "Ramp Force" },
+    { &GUID_Square, DIEFT_PERIODIC, FF_PERIODIC, FF_SQUARE, "Square" },
+    { &GUID_Sine, DIEFT_PERIODIC, FF_PERIODIC, FF_SINE, "Sine" },
+    { &GUID_Triangle, DIEFT_PERIODIC, FF_PERIODIC, FF_TRIANGLE, "Triangle" },
+    { &GUID_SawtoothUp, DIEFT_PERIODIC, FF_PERIODIC, FF_SAW_UP, "Sawtooth Up" },
+    { &GUID_SawtoothDown, DIEFT_PERIODIC, FF_PERIODIC, FF_SAW_DOWN, "Sawtooth Down" },
+    { &GUID_Spring, DIEFT_CONDITION, FF_SPRING, 0, "Spring" },
+    { &GUID_Damper, DIEFT_CONDITION, FF_DAMPER, 0, "Damper" },
+    { &GUID_Inertia, DIEFT_CONDITION, FF_INERTIA, 0, "Inertia" },
+    { &GUID_Friction, DIEFT_CONDITION, FF_FRICTION, 0, "Friction" },
+};
+int effect_kind(const GUID &g) { for (size_t i = 0; i < sizeof effect_kinds / sizeof *effect_kinds; i++) if (*effect_kinds[i].guid == g) return (int)i; return -1; }
+bool kind_supported(const tt_joy_info &j, int k)
+{
+    if (!tt_joy_bit(j.ff_bits, effect_kinds[k].ff)) return false;
+    return !effect_kinds[k].wave || tt_joy_bit(j.ff_bits, effect_kinds[k].wave);
+}
+DWORD effect_type_flags(int k)
+{
+    DWORD t = effect_kinds[k].type | DIEFT_STARTDELAY;
+    if (t == (DIEFT_CONDITION | DIEFT_STARTDELAY)) t |= DIEFT_SATURATION | DIEFT_POSNEGCOEFFICIENTS | DIEFT_POSNEGSATURATION | DIEFT_DEADBAND;
+    else t |= DIEFT_FFATTACK | DIEFT_FFFADE;
+    return t;
+}
+DWORD specific_size_for(DWORD type, DWORD axes)
+{
+    switch (type) {
+    case DIEFT_CONSTANTFORCE: return sizeof(DICONSTANTFORCE_);
+    case DIEFT_RAMPFORCE: return sizeof(DIRAMPFORCE_);
+    case DIEFT_PERIODIC: return sizeof(DIPERIODIC_);
+    case DIEFT_CONDITION: return sizeof(DICONDITION_) * (axes ? axes : 1);
+    }
+    return 0;
+}
+
+Effect::Effect(Device *d, const GUID &g, DWORD t) : dev(d), guid(g), eff_type(t)
+{
+    dev->addref();
+    p.dwSize = sizeof p; p.dwGain = 10000; p.dwDuration = INFINITE_; p.dwTriggerButton = INFINITE_;
+    pthread_mutex_lock(&di_lock); dev->effects.push_back(this); pthread_mutex_unlock(&di_lock);
+}
+Effect::~Effect()
+{
+    if (ff_id >= 0) { tt_joy_ff_play(dev->d.joy_id, ff_id, 0); tt_joy_ff_erase(dev->d.joy_id, ff_id); }
+    pthread_mutex_lock(&di_lock);
+    for (size_t i = 0; i < dev->effects.size(); i++) if (dev->effects[i] == this) { dev->effects.erase(dev->effects.begin() + (long)i); break; }
+    pthread_mutex_unlock(&di_lock);
+    dev->release();
+}
+/* DirectInput direction -> evdev (0 = from below / pushing up, 0x4000 = left, 0x8000 = up, 0xC000 = right) */
+uint16_t ff_direction(const Effect &e)
+{
+    double deg = 0;
+    if (!(e.set_flags & DIEP_DIRECTION) || !e.p.cAxes) return 0x4000;
+    if (e.p.dwFlags & DIEFF_POLAR) deg = e.dirs[0] / 100.0;
+    else if (e.p.dwFlags & DIEFF_CARTESIAN) {
+        double x = e.dirs[0], y = e.p.cAxes > 1 ? e.dirs[1] : 0;
+        if (e.p.cAxes == 1) deg = x >= 0 ? 90 : 270;
+        else deg = atan2(x, -y) * 180 / M_PI;
+    } else deg = e.p.cAxes == 1 ? 90 : e.dirs[0] / 100.0 + 90;   /* spherical: from +x, counter-clockwise -> polar */
+    double lin = fmod(deg + 180 + 360 * 4, 360);                   /* evdev measures the force's origin from "down" */
+    return (uint16_t)(lin * 65536 / 360);
+}
+int16_t level(LONG v, DWORD gain)
+{
+    double x = (double)v / 10000 * gain / 10000;
+    if (x > 1) x = 1;
+    if (x < -1) x = -1;
+    return (int16_t)lround(x * 0x7FFF);
+}
+uint16_t ms_of(DWORD us, uint16_t inf) { if (us == INFINITE_) return inf; DWORD m = us / 1000; return (uint16_t)(m > 0x7FFF ? 0x7FFF : m); }
+HRESULT Effect::build(struct ff_effect *fe)
+{
+    memset(fe, 0, sizeof *fe);
+    int k = effect_kind(guid);
+    if (k < 0) return DIERR_UNSUPPORTED;
+    if (!(set_flags & DIEP_TYPESPECIFICPARAMS) || !(set_flags & DIEP_AXES)) return DIERR_INCOMPLETEEFFECT;
+    if (p.cAxes > 1 && eff_type != DIEFT_CONDITION && !(set_flags & DIEP_DIRECTION)) return DIERR_INCOMPLETEEFFECT;
+    fe->type = (uint16_t)effect_kinds[k].ff;
+    fe->id = (int16_t)ff_id;
+    fe->direction = ff_direction(*this);
+    fe->replay.length = ms_of(p.dwDuration, 0);
+    fe->replay.delay = ms_of(p.dwStartDelay, 0);
+    DWORD gain = p.dwGain > 10000 ? 10000 : p.dwGain;
+    struct ff_envelope envl = {};
+    if (has_env) {
+        envl.attack_length = ms_of(env.dwAttackTime, 0x7FFF); envl.attack_level = (uint16_t)(env.dwAttackLevel > 10000 ? 0x7FFF : env.dwAttackLevel * 0x7FFF / 10000);
+        envl.fade_length = ms_of(env.dwFadeTime, 0x7FFF); envl.fade_level = (uint16_t)(env.dwFadeLevel > 10000 ? 0x7FFF : env.dwFadeLevel * 0x7FFF / 10000);
+    }
+    switch (eff_type) {
+    case DIEFT_CONSTANTFORCE: fe->u.constant.level = level(((DICONSTANTFORCE_ *)specific)->lMagnitude, gain); fe->u.constant.envelope = envl; break;
+    case DIEFT_RAMPFORCE: fe->u.ramp.start_level = level(((DIRAMPFORCE_ *)specific)->lStart, gain); fe->u.ramp.end_level = level(((DIRAMPFORCE_ *)specific)->lEnd, gain);
+                          fe->u.ramp.envelope = envl; break;
+    case DIEFT_PERIODIC: {
+        const DIPERIODIC_ *pp = (DIPERIODIC_ *)specific;
+        fe->u.periodic.waveform = (uint16_t)effect_kinds[k].wave;
+        fe->u.periodic.period = ms_of(pp->dwPeriod, 0);
+        fe->u.periodic.magnitude = level((LONG)(pp->dwMagnitude > 10000 ? 10000 : pp->dwMagnitude), gain);
+        fe->u.periodic.offset = level(pp->lOffset, gain);
+        fe->u.periodic.phase = (uint16_t)((uint64_t)(pp->dwPhase % 36000) * fe->u.periodic.period / 36000);
+        fe->u.periodic.envelope = envl;
+        break;
+    }
+    case DIEFT_CONDITION: {
+        DWORD n = specific_size / sizeof(DICONDITION_);
+        for (DWORD i = 0; i < 2; i++) {
+            const DICONDITION_ &c = ((DICONDITION_ *)specific)[i < n ? i : 0];
+            auto sat = [](DWORD s) { return (uint16_t)(s > 10000 ? 0xFFFF : (uint64_t)s * 0xFFFF / 10000); };
+            fe->u.condition[i].right_saturation = sat(c.dwPositiveSaturation);
+            fe->u.condition[i].left_saturation = sat(c.dwNegativeSaturation);
+            fe->u.condition[i].right_coeff = level(c.lPositiveCoefficient, gain);
+            fe->u.condition[i].left_coeff = level(c.lNegativeCoefficient, gain);
+            fe->u.condition[i].deadband = (uint16_t)(c.lDeadBand < 0 ? 0 : c.lDeadBand > 10000 ? 0xFFFF : (uint64_t)c.lDeadBand * 0xFFFF / 10000);
+            fe->u.condition[i].center = level(c.lOffset, 10000);
+        }
+        break;
+    }
+    }
+    return DI_OK;
+}
+bool exclusive_acquired(Device *d) { return d->is_acquired && (d->coop & DISCL_EXCLUSIVE); }
+HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
+{
+    if (!e) return E_POINTER_;
+    if (e->dwSize != sizeof(DIEFFECT_) && e->dwSize != EFFECT_DX5) return DIERR_INVALIDPARAM;
+    if (e->dwSize == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
+    if (flags & ~DIEP_ALLPARAMS) return DIERR_INVALIDPARAM;
+    HRESULT hr = DI_OK;
+    if (flags & DIEP_DURATION) e->dwDuration = p.dwDuration;
+    if (flags & DIEP_SAMPLEPERIOD) e->dwSamplePeriod = p.dwSamplePeriod;
+    if (flags & DIEP_GAIN) e->dwGain = p.dwGain;
+    if (flags & DIEP_TRIGGERBUTTON) e->dwTriggerButton = p.dwTriggerButton;
+    if (flags & DIEP_TRIGGERREPEATINTERVAL) e->dwTriggerRepeatInterval = p.dwTriggerRepeatInterval;
+    if (flags & DIEP_STARTDELAY) e->dwStartDelay = p.dwStartDelay;
+    if (flags & (DIEP_AXES | DIEP_DIRECTION)) {
+        DWORD cap = e->cAxes;
+        e->cAxes = p.cAxes;
+        if (cap < p.cAxes) return DIERR_MOREDATA;
+        if ((flags & DIEP_AXES) && p.cAxes) { if (!e->rgdwAxes) return DIERR_INVALIDPARAM; memcpy(e->rgdwAxes, axes, p.cAxes * 4); }
+        if (flags & DIEP_DIRECTION) {
+            DWORD coords = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
+            if (!coords) return DIERR_INVALIDPARAM;
+            if (p.cAxes && !e->rglDirection) return DIERR_INVALIDPARAM;
+            e->dwFlags = (e->dwFlags & ~(DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)) | (p.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL));
+            if (p.cAxes) memcpy(e->rglDirection, dirs, p.cAxes * 4);
+        }
+    }
+    if (flags & DIEP_ENVELOPE) {
+        if (!has_env) e->lpEnvelope = nullptr;
+        else if (e->lpEnvelope) { DWORD s = e->lpEnvelope->dwSize; *e->lpEnvelope = env; e->lpEnvelope->dwSize = s; }
+    }
+    if (flags & DIEP_TYPESPECIFICPARAMS) {
+        DWORD cap = e->cbTypeSpecificParams;
+        e->cbTypeSpecificParams = specific_size;
+        if (cap < specific_size) return DIERR_MOREDATA;
+        if (specific_size) { if (!e->lpvTypeSpecificParams) return DIERR_INVALIDPARAM; memcpy(e->lpvTypeSpecificParams, specific, specific_size); }
+    }
+    return hr;
+}
+HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
+{
+    if (!e) return E_POINTER_;
+    if (e->dwSize != sizeof(DIEFFECT_) && e->dwSize != EFFECT_DX5) return DIERR_INVALIDPARAM;
+    if (e->dwSize == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
+    if (flags & ~(DIEP_ALLPARAMS | DIEP_START | DIEP_NORESTART | DIEP_NODOWNLOAD)) return DIERR_INVALIDPARAM;
+    /* validate everything before changing anything */
+    DWORD naxes = (flags & DIEP_AXES) ? e->cAxes : p.cAxes;
+    if (flags & DIEP_AXES) {
+        if (!e->cAxes || e->cAxes > 2 || !e->rgdwAxes) return DIERR_INVALIDPARAM;
+        if (!(e->dwFlags & (DIEFF_OBJECTIDS | DIEFF_OBJECTOFFSETS))) return DIERR_INVALIDPARAM;
+        for (DWORD i = 0; i < e->cAxes; i++) {
+            int o = dev->find_obj((e->dwFlags & DIEFF_OBJECTIDS) ? DIPH_BYID : DIPH_BYOFFSET, e->rgdwAxes[i]);
+            if (o < 0 || !(dev->objs[(size_t)o].type & DIDFT_FFACTUATOR)) return DIERR_INVALIDPARAM;
+        }
+    }
+    if (flags & DIEP_DIRECTION) {
+        DWORD c = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
+        if (!c || (c & (c - 1)) || !naxes || !e->rglDirection) return DIERR_INVALIDPARAM;
+        if (c == DIEFF_POLAR && naxes != 2) return DIERR_INVALIDPARAM;
+    }
+    if (flags & DIEP_TYPESPECIFICPARAMS) {
+        DWORD want = specific_size_for(eff_type, naxes);
+        bool cond_one = eff_type == DIEFT_CONDITION && e->cbTypeSpecificParams == sizeof(DICONDITION_);
+        if (!e->lpvTypeSpecificParams || (e->cbTypeSpecificParams != want && !cond_one)) return DIERR_INVALIDPARAM;
+    }
+    if ((flags & DIEP_ENVELOPE) && e->lpEnvelope && e->lpEnvelope->dwSize != sizeof(DIENVELOPE_)) return DIERR_INVALIDPARAM;
+    if ((flags & DIEP_GAIN) && e->dwGain > 10000) return DIERR_INVALIDPARAM;
+    /* apply */
+    if (flags & DIEP_DURATION) p.dwDuration = e->dwDuration;
+    if (flags & DIEP_SAMPLEPERIOD) p.dwSamplePeriod = e->dwSamplePeriod;
+    if (flags & DIEP_GAIN) p.dwGain = e->dwGain;
+    if (flags & DIEP_TRIGGERBUTTON) p.dwTriggerButton = e->dwTriggerButton;
+    if (flags & DIEP_TRIGGERREPEATINTERVAL) p.dwTriggerRepeatInterval = e->dwTriggerRepeatInterval;
+    if (flags & DIEP_STARTDELAY) p.dwStartDelay = e->dwStartDelay;
+    if (flags & DIEP_AXES) { p.cAxes = e->cAxes; memcpy(axes, e->rgdwAxes, e->cAxes * 4); p.dwFlags = (p.dwFlags & ~3u) | (e->dwFlags & 3); }
+    if (flags & DIEP_DIRECTION) { memcpy(dirs, e->rglDirection, naxes * 4); p.dwFlags = (p.dwFlags & 3) | (e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)); }
+    if (flags & DIEP_ENVELOPE) { has_env = e->lpEnvelope != nullptr; if (has_env) env = *e->lpEnvelope; }
+    if (flags & DIEP_TYPESPECIFICPARAMS) { specific_size = e->cbTypeSpecificParams; memcpy(specific, e->lpvTypeSpecificParams, specific_size); }
+    set_flags |= flags & DIEP_ALLPARAMS;
+    if (flags & DIEP_NODOWNLOAD) return DI_DOWNLOADSKIPPED;
+    pthread_mutex_lock(&di_lock);
+    bool excl = exclusive_acquired(dev);
+    pthread_mutex_unlock(&di_lock);
+    if (!excl) return DI_DOWNLOADSKIPPED;
+    bool was_playing = playing;
+    HRESULT hr = Download();
+    if (FAILED(hr)) return hr;
+    if (flags & DIEP_START) return Start(1, 0);
+    if (was_playing && !(flags & DIEP_NORESTART)) { tt_joy_ff_play(dev->d.joy_id, ff_id, (int)(iterations == INFINITE_ ? 0x7FFFFFFF : iterations)); return DI_EFFECTRESTARTED; }
+    return hr;
+}
+HRESULT Effect::Download()
+{
+    pthread_mutex_lock(&di_lock);
+    bool excl = exclusive_acquired(dev);
+    pthread_mutex_unlock(&di_lock);
+    if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
+    struct ff_effect fe;
+    HRESULT hr = build(&fe);
+    if (hr) return hr;
+    int r = tt_joy_ff_upload(dev->d.joy_id, &fe);
+    if (r == -ENOSPC) return DIERR_DEVICEFULL;
+    if (r < 0) return r == -ENODEV ? DIERR_INPUTLOST : DIERR_GENERIC;
+    ff_id = r;
+    return DI_OK;
+}
+HRESULT Effect::Unload()
+{
+    if (ff_id < 0) return DI_OK;
+    tt_joy_ff_play(dev->d.joy_id, ff_id, 0);
+    tt_joy_ff_erase(dev->d.joy_id, ff_id);
+    ff_id = -1; playing = false;
+    return DI_OK;
+}
+HRESULT Effect::Start(DWORD n, DWORD flags)
+{
+    if (flags & ~(DIES_SOLO | DIES_NODOWNLOAD)) return DIERR_INVALIDPARAM;
+    if (!n) return DIERR_INVALIDPARAM;
+    pthread_mutex_lock(&di_lock);
+    bool excl = exclusive_acquired(dev);
+    std::vector<Effect *> others;
+    if (flags & DIES_SOLO) for (Effect *o : dev->effects) if (o != this && o->playing) { o->AddRef(); others.push_back(o); }
+    pthread_mutex_unlock(&di_lock);
+    if (!excl) { for (Effect *o : others) o->Release(); return DIERR_NOTEXCLUSIVEACQUIRED; }
+    for (Effect *o : others) { o->Stop(); o->Release(); }
+    if (ff_id < 0) {
+        if (flags & DIES_NODOWNLOAD) return DIERR_NOTDOWNLOADED;
+        HRESULT hr = Download();
+        if (hr) return hr;
+    }
+    int r = tt_joy_ff_play(dev->d.joy_id, ff_id, (int)(n == INFINITE_ ? 0x7FFFFFFF : n));
+    if (r < 0) return DIERR_INPUTLOST;
+    playing = true; started = now_ms(); iterations = n;
+    return DI_OK;
+}
+HRESULT Effect::Stop()
+{
+    pthread_mutex_lock(&di_lock);
+    bool excl = exclusive_acquired(dev);
+    pthread_mutex_unlock(&di_lock);
+    if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
+    if (ff_id >= 0) tt_joy_ff_play(dev->d.joy_id, ff_id, 0);
+    playing = false;
+    return DI_OK;
+}
+HRESULT Effect::GetEffectStatus(DWORD *s)
+{
+    if (!s) return E_POINTER_;
+    pthread_mutex_lock(&di_lock);
+    bool excl = exclusive_acquired(dev);
+    pthread_mutex_unlock(&di_lock);
+    if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
+    if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
+        uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
+        if (now_ms() - started >= total) playing = false;
+    }
+    *s = playing ? (DWORD)DIEGES_PLAYING : 0u;
+    return DI_OK;
+}
+
+template <class C> HRESULT WINAPI DeviceT<C>::CreateEffect(const GUID *g, const DIEFFECT_ *e, IDirectInputEffect **out, tt::IUnknown *outer)
+{
+    if (!out) return E_POINTER_;
+    *out = nullptr;
+    if (outer) return DIERR_NOAGGREGATION;
+    if (!g) return DIERR_INVALIDPARAM;
+    if (!v_->d.ff) return DIERR_UNSUPPORTED;
+    int k = effect_kind(*g);
+    if (k < 0 || !kind_supported(v_->d.info, k)) return DIERR_DEVICENOTREG;
+    Effect *ef = new Effect(v_, *g, effect_kinds[k].type);
+    HRESULT hr = DI_OK;
+    if (e) {
+        hr = ef->SetParameters(e, DIEP_ALLPARAMS & (e->dwSize == EFFECT_DX5 ? DIEP_ALLPARAMS_DX5 : DIEP_ALLPARAMS));
+        if (FAILED(hr)) { ef->Release(); return hr; }
+    }
+    *out = ef;
+    return hr;                                            /* DI_DOWNLOADSKIPPED when the device is not acquired exclusively */
+}
+template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb, void *ctx, DWORD type)
+{
+    if (!cb) return DIERR_INVALIDPARAM;
+    if (!v_->d.ff) return DI_OK;
+    DIEFFECTINFO_T<C> info;
+    DWORD want = type & 0xFF;
+    for (size_t k = 0; k < sizeof effect_kinds / sizeof *effect_kinds; k++) {
+        if (!kind_supported(v_->d.info, (int)k)) continue;
+        if (want && want != 0xFF && want != effect_kinds[k].type) continue;
+        if (GetEffectInfo((info.dwSize = sizeof info, &info), effect_kinds[k].guid)) continue;
+        if (cb(&info, ctx) == DIENUM_STOP) break;
+    }
+    return DI_OK;
+}
+template <class C> HRESULT WINAPI DeviceT<C>::GetEffectInfo(DIEFFECTINFO_T<C> *info, const GUID *g)
+{
+    if (!info || !g) return E_POINTER_;
+    if (info->dwSize != sizeof(*info)) return DIERR_INVALIDPARAM;
+    int k = effect_kind(*g);
+    if (!v_->d.ff || k < 0 || !kind_supported(v_->d.info, k)) return DIERR_DEVICENOTREG;
+    memset(info, 0, sizeof *info);
+    info->dwSize = sizeof *info;
+    info->guid = *g;
+    info->dwEffType = effect_type_flags(k);
+    DWORD params = DIEP_DURATION | DIEP_GAIN | DIEP_TRIGGERBUTTON | DIEP_AXES | DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_STARTDELAY;
+    if (effect_kinds[k].type != DIEFT_CONDITION) params |= DIEP_ENVELOPE;
+    info->dwStaticParams = info->dwDynamicParams = params;
+    copy_name(info->tszName, effect_kinds[k].name, 260);
+    return DI_OK;
+}
+template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)
+{
+    if (!out) return E_POINTER_;
+    if (!v_->d.ff) return DIERR_UNSUPPORTED;
+    pthread_mutex_lock(&di_lock);
+    HRESULT hr = DI_OK;
+    if (!exclusive_acquired(v_)) hr = DIERR_NOTEXCLUSIVEACQUIRED;
+    else {
+        bool any_dl = false, any_play = false;
+        for (Effect *e : v_->effects) { any_dl |= e->ff_id >= 0; any_play |= e->playing; }
+        *out = (any_dl ? 0u : (DWORD)DIGFFS_EMPTY) | (any_play ? 0u : (DWORD)DIGFFS_STOPPED) | (v_->paused ? (DWORD)DIGFFS_PAUSED : 0u) |
+               (v_->actuators ? DIGFFS_ACTUATORSON : DIGFFS_ACTUATORSOFF) | DIGFFS_POWERON;
+    }
+    pthread_mutex_unlock(&di_lock);
+    return hr;
+}
+template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd)
+{
+    if (!v_->d.ff) return DIERR_UNSUPPORTED;
+    if (!cmd || (cmd & (cmd - 1)) || cmd > DISFFC_SETACTUATORSOFF) return DIERR_INVALIDPARAM;
+    pthread_mutex_lock(&di_lock);
+    bool excl = exclusive_acquired(v_);
+    std::vector<Effect *> list = v_->effects;
+    for (Effect *e : list) e->AddRef();
+    if (excl) {
+        if (cmd == DISFFC_PAUSE) v_->paused = true;
+        if (cmd == DISFFC_CONTINUE) v_->paused = false;
+        if (cmd == DISFFC_SETACTUATORSON) v_->actuators = true;
+        if (cmd == DISFFC_SETACTUATORSOFF) v_->actuators = false;
+        if (cmd == DISFFC_RESET) { v_->paused = false; v_->actuators = true; }
+    }
+    pthread_mutex_unlock(&di_lock);
+    if (excl) {
+        uint32_t id = v_->d.joy_id;
+        if (cmd == DISFFC_RESET) for (Effect *e : list) e->Unload();
+        else if (cmd == DISFFC_STOPALL) for (Effect *e : list) { if (e->ff_id >= 0) tt_joy_ff_play(id, e->ff_id, 0); e->playing = false; }
+        else if (cmd == DISFFC_PAUSE || cmd == DISFFC_SETACTUATORSOFF) tt_joy_ff_set(id, FF_GAIN, 0);
+        else if (cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON) tt_joy_ff_set(id, FF_GAIN, (int)(v_->ff_gain * 0xFFFFull / 10000));
+    }
+    for (Effect *e : list) e->Release();
+    return excl ? DI_OK : DIERR_NOTEXCLUSIVEACQUIRED;
+}
+} // namespace
+
+/* ------------------------------------------------------------------ IDirectInput8 / IDirectInput7 */
+namespace {
+struct DInput {
+    LONG refs = 1;
+    DWORD version = 0;
+    void *w8 = nullptr, *a8 = nullptr, *w7 = nullptr, *a7 = nullptr;
+};
+bool type_matches8(const dev_desc &d, DWORD type)
+{
+    BYTE t = (BYTE)d.type8;
+    if (!type) return true;
+    if (type == DI8DEVCLASS_POINTER) return t == DI8DEVTYPE_MOUSE;
+    if (type == DI8DEVCLASS_KEYBOARD) return t == DI8DEVTYPE_KEYBOARD;
+    if (type == DI8DEVCLASS_GAMECTRL) return t >= DI8DEVTYPE_JOYSTICK && t <= DI8DEVTYPE_1STPERSON;
+    if (type == DI8DEVCLASS_DEVICE) return t == DI8DEVTYPE_DEVICE;
+    return t == type;
+}
+bool type_matches7(const dev_desc &d, DWORD type) { return !type || (d.type7 & 0xFF) == type; }
+const dev_desc *find_desc(const std::vector<dev_desc> &all, const GUID &g)
+{
+    for (const dev_desc &d : all) if (d.instance == g || (d.kind != JOY && d.product == g)) return &d;
+    for (const dev_desc &d : all) if (d.kind == JOY && d.product == g) return &d;
+    return nullptr;
+}
+
+template <class C, class I> class DInputBase : public I {
+protected:
+    DInput *s_;
+public:
+    explicit DInputBase(DInput *s) : s_(s) {}
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT create_device(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer, bool di8)
+    {
+        if (!out) return E_POINTER_;
+        *out = nullptr;
+        if (!g) return E_POINTER_;
+        if (outer) return DIERR_NOAGGREGATION;
+        if (!s_->version) return DIERR_NOTINITIALIZED;
+        ensure_joy_listener();
+        std::vector<dev_desc> all = all_devices();
+        const dev_desc *d = find_desc(all, *g);
+        if (!d) return DIERR_DEVICENOTREG;
+        Device *v = make_device(*d, di8 ? 0x800 : (s_->version >= 0x800 ? 0x700 : s_->version));
+        DeviceT<C> *t = new DeviceT<C>(v);
+        if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
+        *out = t;
+        return DI_OK;
+    }
+    HRESULT enum_devices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags, bool di8)
+    {
+        if (!cb) return DIERR_INVALIDPARAM;
+        if (di8 && ((type > DI8DEVCLASS_GAMECTRL && type < DI8DEVTYPE_DEVICE) || type > DI8DEVTYPE_SUPPLEMENTAL)) return DIERR_INVALIDPARAM;
+        if (!di8 && type > DIDEVTYPE_JOYSTICK) return DIERR_INVALIDPARAM;
+        if (flags & ~(DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK | DIEDFL_INCLUDEALIASES | DIEDFL_INCLUDEPHANTOMS | DIEDFL_INCLUDEHIDDEN)) return DIERR_INVALIDPARAM;
+        if (!s_->version) return DIERR_NOTINITIALIZED;
+        ensure_joy_listener();
+        DIDEVICEINSTANCE_T<C> inst;
+        for (const dev_desc &d : all_devices()) {
+            if (di8 ? !type_matches8(d, type) : !type_matches7(d, type)) continue;
+            if ((flags & DIEDFL_FORCEFEEDBACK) && !d.ff) continue;
+            inst.dwSize = (!di8 && s_->version < 0x500) ? devinst_dx3<C>() : sizeof inst;
+            DeviceT<C>::fill_instance(&inst, d, di8 ? 0x800 : s_->version);
+            if (cb(&inst, ctx) == DIENUM_STOP) break;
+        }
+        return DI_OK;
+    }
+    HRESULT device_status(const GUID *g)
+    {
+        if (!g) return E_POINTER_;
+        if (!s_->version) return DIERR_NOTINITIALIZED;
+        std::vector<dev_desc> all = all_devices();
+        if (find_desc(all, *g)) return DI_OK;
+        return DIERR_DEVICENOTREG;
+    }
+    HRESULT find_device(const GUID *cls, const C *name, GUID *out)
+    {
+        if (!cls || !name || !out) return E_POINTER_;
+        if (!(*cls == GUID_DEVCLASS_HIDCLASS)) return DIERR_DEVICENOTREG;
+        char want[260];
+        if (sizeof(C) == 2) { char *u = tt_w2u((const WCHAR *)name, -1); snprintf(want, sizeof want, "%s", u ? u : ""); free(u); }
+        else snprintf(want, sizeof want, "%s", (const char *)name);
+        for (const dev_desc &d : all_devices()) if (d.kind == JOY && (d.prod_name == want || strstr(want, d.info.path))) { *out = d.instance; return DI_OK; }
+        return DIERR_DEVICENOTREG;
+    }
+};
+
+template <class C> class DInput8T final : public DInputBase<C, IDirectInput8T<C>> {
+    using B = DInputBase<C, IDirectInput8T<C>>;
+public:
+    using B::B;
+    HRESULT WINAPI CreateDevice(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer) override { return this->create_device(g, out, outer, true); }
+    HRESULT WINAPI EnumDevices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags) override { return this->enum_devices(type, cb, ctx, flags, true); }
+    HRESULT WINAPI GetDeviceStatus(const GUID *g) override { return this->device_status(g); }
+    HRESULT WINAPI RunControlPanel(HWND, DWORD flags) override { if (flags) return DIERR_INVALIDPARAM; return this->s_->version ? DI_OK : DIERR_NOTINITIALIZED; }
+    HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver) override
+    {
+        if (!inst) return DIERR_INVALIDPARAM;
+        if (!ver) return DIERR_NOTINITIALIZED;
+        if (ver < 0x800) return DIERR_BETADIRECTINPUTVERSION;
+        if (ver > 0x800) return DIERR_OLDDIRECTINPUTVERSION;
+        if (!this->s_->version) this->s_->version = ver;
+        return DI_OK;
+    }
+    HRESULT WINAPI FindDevice(const GUID *cls, const C *name, GUID *out) override { return this->find_device(cls, name, out); }
+    HRESULT WINAPI EnumDevicesBySemantics(const C *, void *, void *, void *, DWORD) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI ConfigureDevices(void *, void *, DWORD, void *) override { return DIERR_UNSUPPORTED; }
+};
+template <class C> class DInput7T final : public DInputBase<C, IDirectInput7T<C>> {
+    using B = DInputBase<C, IDirectInput7T<C>>;
+public:
+    using B::B;
+    HRESULT WINAPI CreateDevice(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer) override { return this->create_device(g, out, outer, false); }
+    HRESULT WINAPI EnumDevices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags) override { return this->enum_devices(type, cb, ctx, flags, false); }
+    HRESULT WINAPI GetDeviceStatus(const GUID *g) override { return this->device_status(g); }
+    HRESULT WINAPI RunControlPanel(HWND, DWORD flags) override { if (flags) return DIERR_INVALIDPARAM; return this->s_->version ? DI_OK : DIERR_NOTINITIALIZED; }
+    HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver) override
+    {
+        if (!inst) return DIERR_INVALIDPARAM;
+        if (!ver) return DIERR_NOTINITIALIZED;
+        if (ver > 0x700) return DIERR_OLDDIRECTINPUTVERSION;
+        if (ver != 0x300 && ver != 0x500 && ver != 0x50A && ver != 0x5B2 && ver != 0x602 && ver != 0x61A && ver != 0x700) return DIERR_BETADIRECTINPUTVERSION;
+        if (!this->s_->version) this->s_->version = ver;
+        return DI_OK;
+    }
+    HRESULT WINAPI FindDevice(const GUID *cls, const C *name, GUID *out) override { return this->find_device(cls, name, out); }
+    HRESULT WINAPI CreateDeviceEx(const GUID *g, const GUID *iid, void **out, tt::IUnknown *outer) override
+    {
+        if (!out) return E_POINTER_;
+        *out = nullptr;
+        if (!iid) return E_POINTER_;
+        IDirectInputDevice8T<C> *dev = nullptr;
+        HRESULT hr = this->create_device(g, &dev, outer, false);
+        if (hr) return hr;
+        hr = dev->QueryInterface(*iid, out);
+        dev->Release();
+        return hr;
+    }
+};
+
+template <class C, class I> ULONG WINAPI DInputBase<C, I>::Release()
+{
+    DInput *s = s_;                                       /* `this` is one of the objects deleted below */
+    LONG r = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+    if (!r) {
+        delete (DInput8T<WCHAR> *)s->w8; delete (DInput8T<char> *)s->a8;
+        delete (DInput7T<WCHAR> *)s->w7; delete (DInput7T<char> *)s->a7;
+        delete s;
+    }
+    return (ULONG)r;
+}
+template <class C, class I> HRESULT WINAPI DInputBase<C, I>::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER_;
+    *out = nullptr;
+    void **slot = nullptr; int which = -1;
+    if (iid == IID_IDirectInput8W) { slot = &s_->w8; which = 0; }
+    else if (iid == IID_IDirectInput8A) { slot = &s_->a8; which = 1; }
+    else if (iid == IID_IDirectInputW || iid == IID_IDirectInput2W || iid == IID_IDirectInput7W) { slot = &s_->w7; which = 2; }
+    else if (iid == IID_IDirectInputA || iid == IID_IDirectInput2A || iid == IID_IDirectInput7A) { slot = &s_->a7; which = 3; }
+    else if (iid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
+    if (!slot) return E_NOINTERFACE;
+    bool v8 = s_->w8 || s_->a8, v7 = s_->w7 || s_->a7;   /* one object is either DirectInput8 or DirectInput 1-7 */
+    if ((which < 2 && v7) || (which >= 2 && v8)) return E_NOINTERFACE;
+    if (!*slot) {
+        if (which == 0) *slot = new DInput8T<WCHAR>(s_);
+        else if (which == 1) *slot = new DInput8T<char>(s_);
+        else if (which == 2) *slot = new DInput7T<WCHAR>(s_);
+        else *slot = new DInput7T<char>(s_);
+    }
+    AddRef();
+    *out = *slot;
+    return S_OK;
+}
+
+/* an uninitialised object answering the given IID (DirectInput8Create, CoCreateInstance) */
+HRESULT new_dinput(const GUID &iid, void **out, bool di8)
+{
+    DInput *s = new DInput();
+    void *first;
+    if (di8) { s->w8 = new DInput8T<WCHAR>(s); first = s->w8; }
+    else { s->w7 = new DInput7T<WCHAR>(s); first = s->w7; }
+    HRESULT hr = ((tt::IUnknown *)first)->QueryInterface(iid, out);
+    ((tt::IUnknown *)first)->Release();
+    return hr;
+}
+HRESULT com_dinput8(const GUID &iid, void **out) { return new_dinput(iid, out, true); }
+HRESULT com_dinput7(const GUID &iid, void **out) { return new_dinput(iid, out, false); }
+} // namespace
+TT_COM_CLASS(DirectInput8, CLSID_DirectInput8, com_dinput8)
+TT_COM_CLASS(DirectInput, CLSID_DirectInput, com_dinput7)
+
+static WINAPI HRESULT tt_DirectInput8Create(HINSTANCE inst, DWORD ver, const GUID *iid, void **out, tt::IUnknown *outer)
+{
+    if (!out) return E_POINTER_;
+    if (!iid || !(*iid == IID_IDirectInput8A || *iid == IID_IDirectInput8W || *iid == IID_IUnknown)) { *out = nullptr; return DIERR_NOINTERFACE; }
+    *out = nullptr;
+    if (outer) return DIERR_NOAGGREGATION;
+    tt::IUnknown *u = nullptr;
+    HRESULT hr = new_dinput(*iid, (void **)&u, true);
+    if (hr) return hr;
+    IDirectInput8T<WCHAR> *w = nullptr;
+    u->QueryInterface(IID_IDirectInput8W, (void **)&w);
+    hr = w->Initialize(inst, ver);
+    w->Release();
+    if (hr) { u->Release(); return hr; }
+    *out = u;
+    return DI_OK;
+}
+static HRESULT dinput_create7(HINSTANCE inst, DWORD ver, const GUID &iid, void **out, tt::IUnknown *outer)
+{
+    if (!out) return E_POINTER_;
+    *out = nullptr;
+    if (outer) return DIERR_NOAGGREGATION;
+    tt::IUnknown *u = nullptr;
+    HRESULT hr = new_dinput(iid, (void **)&u, false);
+    if (hr) return DIERR_NOINTERFACE;
+    IDirectInput7T<WCHAR> *w = nullptr;
+    u->QueryInterface(IID_IDirectInput7W, (void **)&w);
+    hr = w->Initialize(inst, ver);
+    w->Release();
+    if (hr) { u->Release(); return hr; }
+    *out = u;
+    return DI_OK;
+}
+static WINAPI HRESULT tt_DirectInputCreateEx(HINSTANCE inst, DWORD ver, const GUID *iid, void **out, tt::IUnknown *outer)
+{
+    if (!out) return E_POINTER_;
+    if (!iid) { *out = nullptr; return DIERR_NOINTERFACE; }
+    return dinput_create7(inst, ver, *iid, out, outer);
+}
+static WINAPI HRESULT tt_DirectInputCreateW(HINSTANCE inst, DWORD ver, void **out, tt::IUnknown *outer)
+{ return dinput_create7(inst, ver, ver >= 0x700 ? IID_IDirectInput7W : IID_IDirectInputW, out, outer); }
+static WINAPI HRESULT tt_DirectInputCreateA(HINSTANCE inst, DWORD ver, void **out, tt::IUnknown *outer)
+{ return dinput_create7(inst, ver, ver >= 0x700 ? IID_IDirectInput7A : IID_IDirectInputA, out, outer); }
+
+/* c_dfDIJoystick, which dinput8 exports through GetdfDIJoystick */
+static const DIOBJECTDATAFORMAT_ df_joystick_objs[] = {
+    { &GUID_XAxis, 0, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
+    { &GUID_YAxis, 4, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
+    { &GUID_ZAxis, 8, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
+    { &GUID_RxAxis, 12, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
+    { &GUID_RyAxis, 16, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
+    { &GUID_RzAxis, 20, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
+    { &GUID_Slider, 24, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
+    { &GUID_Slider, 28, DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE, DIDOI_ASPECTPOSITION },
+    { &GUID_POV, 32, DIDFT_OPTIONAL | DIDFT_POV | DIDFT_ANYINSTANCE, 0 }, { &GUID_POV, 36, DIDFT_OPTIONAL | DIDFT_POV | DIDFT_ANYINSTANCE, 0 },
+    { &GUID_POV, 40, DIDFT_OPTIONAL | DIDFT_POV | DIDFT_ANYINSTANCE, 0 }, { &GUID_POV, 44, DIDFT_OPTIONAL | DIDFT_POV | DIDFT_ANYINSTANCE, 0 },
+#define B(n) { nullptr, 48 + n, DIDFT_OPTIONAL | DIDFT_BUTTON | DIDFT_ANYINSTANCE, 0 }
+    B(0), B(1), B(2), B(3), B(4), B(5), B(6), B(7), B(8), B(9), B(10), B(11), B(12), B(13), B(14), B(15),
+    B(16), B(17), B(18), B(19), B(20), B(21), B(22), B(23), B(24), B(25), B(26), B(27), B(28), B(29), B(30), B(31),
+#undef B
+};
+static const DIDATAFORMAT_ df_joystick = { sizeof(DIDATAFORMAT_), sizeof(DIOBJECTDATAFORMAT_), DIDF_ABSAXIS, 80,
+                                           (DWORD)(sizeof df_joystick_objs / sizeof *df_joystick_objs), (DIOBJECTDATAFORMAT_ *)df_joystick_objs };
+static WINAPI const DIDATAFORMAT_ *tt_GetdfDIJoystick(void) { return &df_joystick; }
+static WINAPI HRESULT tt_di_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_di_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    typedef HRESULT (WINAPI *gco_t)(const GUID *, DWORD, void *, const GUID *, void **);
+    return ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
+}
+static WINAPI HRESULT tt_di_DllRegisterServer(void) { return S_OK; }
+
+TT_EXPORTS("dinput8", dinput8, TT_X(DirectInput8Create), TT_X(GetdfDIJoystick), { "DllCanUnloadNow", (void *)tt_di_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_di_DllGetClassObject }, { "DllRegisterServer", (void *)tt_di_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_di_DllRegisterServer })
+TT_EXPORTS("dinput", dinput, TT_X(DirectInputCreateA), TT_X(DirectInputCreateW), TT_X(DirectInputCreateEx),
+    { "DllCanUnloadNow", (void *)tt_di_DllCanUnloadNow }, { "DllGetClassObject", (void *)tt_di_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_di_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_di_DllRegisterServer })

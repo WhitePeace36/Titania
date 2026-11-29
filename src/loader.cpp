@@ -98,7 +98,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
-    { "secur32", "kernel32" }, { "credui", "kernel32" }, { "cryptui", "kernel32" }, { "dhcpcsvc", "kernel32" }, { "dxva2", "kernel32" }, { "esent", "kernel32" }, { "wevtapi", "kernel32" }, { "dinput8", "dinput8" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
+    { "secur32", "kernel32" }, { "credui", "kernel32" }, { "cryptui", "kernel32" }, { "dhcpcsvc", "kernel32" }, { "dxva2", "kernel32" }, { "esent", "kernel32" }, { "wevtapi", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "kernel32" },
     /* C runtime */
     { "msvcrt", "msvcrt" },
     /* windowing, shell, COM */
@@ -144,6 +144,7 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     if (!strncmp(lname, "xinput", 6)) return "user32";
     /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins */
     if (!strncmp(lname, "d3dcompiler_", 12)) return "d3dcompiler";
+    if (!strcmp(lname, "dinput8") || !strcmp(lname, "dinput")) return "dinput8";      /* mod loaders ship proxy dinput8.dll files */
     if (!strcmp(lname, "vcruntime140") || !strcmp(lname, "vcruntime140_1")) return "msvcrt";   /* C++ runtime support: src/cxx_eh64.cpp, src/vcruntime.cpp */
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;

@@ -22,6 +22,7 @@
  * device (text capability header, then struct input_event records; see tests/fake_pad.py).
  */
 #include "titania.h"
+#include "joystick.h"
 #include <linux/input.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -31,6 +32,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <bitset>
 #include <string>
 #include <vector>
@@ -57,6 +59,12 @@ enum : WORD {
 #define TRIGGER_THRESHOLD 30
 
 struct Pad {
+    uint32_t id = 0;                 /* connection id for the joystick API (src/joystick.h) */
+    int absval[ABS_CNT] = {};
+    std::bitset<KEY_CNT> down;
+    uint8_t ffbits[FF_CNT / 8 + 1] = {};
+    int ff_max = 0;
+    int synth_ff_next = 0;
     int fd = -1;
     bool synthetic = false;
     std::string path, name;
@@ -89,7 +97,11 @@ struct {
     Pad *slot[4] = {};
     bool enabled = true;
     std::vector<XINPUT_KEYSTROKE> keyq[4];
+    bool xinput_off = false;         /* TITANIA_XINPUT=0: XInput sees no pads; DirectInput still does */
+    uint32_t next_id = 0;
+    std::vector<std::pair<tt_joy_listener, void *>> listeners;
 } xi;
+void notify(Pad &p, int type, int code, int v) { for (auto &l : xi.listeners) l.first(l.second, p.id, type, code, v); }
 
 UINT64 now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (UINT64)t.tv_sec * 1000 + (UINT64)t.tv_nsec / 1000000; }
 
@@ -137,6 +149,10 @@ WORD key_bit(const Pad &p, int code)
 
 void apply(Pad &p, int type, int code, int v)
 {
+    if (type == EV_KEY && code >= 0 && code < KEY_CNT) p.down.set((size_t)code, v != 0);
+    else if (type == EV_ABS && code >= 0 && code < ABS_CNT) p.absval[code] = v;
+    else return;
+    if (p.id) notify(p, type, code, v);
     if (type == EV_KEY) {
         if (code == BTN_TL2 && !p.analog_lt) { p.pend.bLeftTrigger = v ? 255 : 0; return; }
         if (code == BTN_TR2 && !p.analog_rt) { p.pend.bRightTrigger = v ? 255 : 0; return; }
@@ -231,7 +247,12 @@ bool probe_evdev(Pad &p)
         struct input_absinfo ai;
         if (TEST_BIT(absb, a) && ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) { p.abs[a].min = ai.minimum; p.abs[a].max = ai.maximum; p.abs[a].present = true; }
     }
-    if (ioctl(p.fd, EVIOCGBIT(EV_FF, sizeof ffb), ffb) >= 0) p.ff = TEST_BIT(ffb, FF_RUMBLE);
+    if (ioctl(p.fd, EVIOCGBIT(EV_FF, sizeof ffb), ffb) >= 0) {
+        p.ff = TEST_BIT(ffb, FF_RUMBLE);
+        memcpy(p.ffbits, ffb, sizeof ffb);
+        int n = 0;
+        if (ioctl(p.fd, EVIOCGEFFECTS, &n) >= 0) p.ff_max = n;
+    }
     struct input_id id;
     if (ioctl(p.fd, EVIOCGID, &id) >= 0) { p.vendor = id.vendor; p.product = id.product; p.version = id.version; }
     char name[128] = "";
@@ -280,7 +301,13 @@ bool probe_synthetic(Pad &p)
         else if (!line.compare(0, 4, "key ")) {
             const char *s = line.c_str() + 4; char *end;
             for (long k; (k = strtol(s, &end, 0)), end != s; s = end) if (k >= 0 && k < KEY_CNT) p.keys.set(k);
-        } else if (line == "ff") p.ff = true;
+        } else if (line == "ff") {
+            p.ff = true;                   /* a synthetic pad with force feedback has every effect type */
+            for (int t : { FF_RUMBLE, FF_PERIODIC, FF_CONSTANT, FF_SPRING, FF_FRICTION, FF_DAMPER, FF_INERTIA, FF_RAMP,
+                           FF_SQUARE, FF_TRIANGLE, FF_SINE, FF_SAW_UP, FF_SAW_DOWN, FF_GAIN, FF_AUTOCENTER })
+                p.ffbits[t / 8] |= (uint8_t)(1 << (t % 8));
+            p.ff_max = 16;
+        }
     }
     if (p.ff) p.fflog = fopen((p.path + ".ff").c_str(), "a");
     return true;
@@ -311,6 +338,7 @@ void open_device(const std::string &path)
     if (!p->synthetic) sync_evdev(*p);
     pthread_mutex_lock(&xi.lock);
     for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
+    p->id = ++xi.next_id;
     commit(*p);
     xi.pads.push_back(p);
     pthread_mutex_unlock(&xi.lock);
@@ -320,6 +348,7 @@ void open_device(const std::string &path)
 void close_device(Pad *p)   /* xi.lock held */
 {
     tt_log("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
+    notify(*p, -1, 0, 0);
     if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); }
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
     if (p->fflog) fclose(p->fflog);
@@ -388,7 +417,9 @@ void *input_thread(void *)
 void start()
 {
     const char *off = getenv("TITANIA_XINPUT");
-    if (off && !strcmp(off, "0")) return;
+    xi.xinput_off = off && !strcmp(off, "0");
+    const char *joy = getenv("TITANIA_JOYSTICK");
+    if (joy && !strcmp(joy, "0")) return;
     const char *d = getenv("TITANIA_INPUT_DIR");
     xi.dir = d && *d ? d : "/dev/input";
     xi.ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -406,7 +437,33 @@ Pad *pad_locked(DWORD i)
 {
     pthread_once(&xi.once, start);
     pthread_mutex_lock(&xi.lock);
-    return i < 4 ? xi.slot[i] : nullptr;
+    return i < 4 && !xi.xinput_off ? xi.slot[i] : nullptr;
+}
+Pad *by_id_locked(uint32_t id)
+{
+    for (Pad *p : xi.pads) if (p->id == id) return p;
+    return nullptr;
+}
+void fill_info(const Pad &p, tt_joy_info *o)
+{
+    memset(o, 0, sizeof *o);
+    o->id = p.id;
+    snprintf(o->name, sizeof o->name, "%s", p.name.c_str());
+    snprintf(o->path, sizeof o->path, "%s", p.path.c_str());
+    o->vendor = p.vendor; o->product = p.product; o->version = p.version;
+    o->bustype = p.synthetic ? BUS_VIRTUAL : BUS_USB;
+    for (int a = 0; a < ABS_CNT; a++) { o->abs[a].min = p.abs[a].min; o->abs[a].max = p.abs[a].max; o->abs[a].present = p.abs[a].present; }
+    for (int k = 0; k < KEY_CNT; k++) if (p.keys.test((size_t)k)) o->keys[k / 8] |= (uint8_t)(1 << (k % 8));
+    memcpy(o->ff_bits, p.ffbits, sizeof o->ff_bits);
+    o->ff_effects = p.ff ? (p.ff_max ? p.ff_max : 1) : 0;
+}
+/* force feedback writes: real devices take ioctls/EV_FF events, synthetic ones log a line */
+void synth_log(Pad &p, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void synth_log(Pad &p, const char *fmt, ...)
+{
+    if (!p.fflog) return;
+    va_list ap; va_start(ap, fmt); vfprintf(p.fflog, fmt, ap); va_end(ap);
+    fflush(p.fflog);
 }
 
 DWORD get_state(DWORD i, XINPUT_STATE *s, bool ex)
@@ -542,6 +599,99 @@ static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
 static WINAPI DWORD tt_XInputCancelGuideButtonWait(DWORD i) { (void)i; return 0; }
 static WINAPI DWORD tt_XInputPowerOffController(DWORD i) { (void)i; return 0; }
 static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info) { (void)i; (void)info; return 50; /* ERROR_NOT_SUPPORTED */ }
+
+/* ------------------------------------------------------------------ joystick API (src/joystick.h) */
+
+int tt_joy_list(tt_joy_info *out, int max)
+{
+    pthread_once(&xi.once, start);
+    pthread_mutex_lock(&xi.lock);
+    int n = 0;
+    for (Pad *p : xi.pads) { if (n < max && out) fill_info(*p, &out[n]); n++; }
+    pthread_mutex_unlock(&xi.lock);
+    return n;
+}
+bool tt_joy_info_of(uint32_t id, tt_joy_info *out)
+{
+    pthread_once(&xi.once, start);
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    if (p) fill_info(*p, out);
+    pthread_mutex_unlock(&xi.lock);
+    return p != nullptr;
+}
+bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    if (p) {
+        if (abs) memcpy(abs, p->absval, sizeof p->absval);
+        if (keys) { memset(keys, 0, KEY_CNT / 8 + 1); for (int k = 0; k < KEY_CNT; k++) if (p->down.test((size_t)k)) keys[k / 8] |= (uint8_t)(1 << (k % 8)); }
+    }
+    pthread_mutex_unlock(&xi.lock);
+    return p != nullptr;
+}
+void tt_joy_listen(tt_joy_listener fn, void *ctx)
+{
+    pthread_once(&xi.once, start);
+    pthread_mutex_lock(&xi.lock);
+    xi.listeners.push_back({ fn, ctx });
+    pthread_mutex_unlock(&xi.lock);
+}
+int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    int r = -ENODEV;
+    if (p && p->synthetic) {
+        if (e->id < 0) e->id = (int16_t)p->synth_ff_next++;
+        synth_log(*p, "upload %d type %d dir %u len %u delay %u", e->id, e->type, e->direction, e->replay.length, e->replay.delay);
+        if (e->type == FF_CONSTANT) synth_log(*p, " level %d", e->u.constant.level);
+        else if (e->type == FF_PERIODIC) synth_log(*p, " wave %d period %u mag %d off %d", e->u.periodic.waveform, e->u.periodic.period, e->u.periodic.magnitude, e->u.periodic.offset);
+        else if (e->type == FF_RAMP) synth_log(*p, " start %d end %d", e->u.ramp.start_level, e->u.ramp.end_level);
+        else if (e->type >= FF_SPRING && e->type <= FF_INERTIA) synth_log(*p, " coeff %d %d center %d", e->u.condition[0].right_coeff, e->u.condition[0].left_coeff, e->u.condition[0].center);
+        synth_log(*p, "\n");
+        r = e->id;
+    } else if (p) r = ioctl(p->fd, EVIOCSFF, e) < 0 ? -errno : e->id;
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+int tt_joy_ff_play(uint32_t id, int effect, int count)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    int r = -ENODEV;
+    if (p && p->synthetic) { synth_log(*p, "play %d %d\n", effect, count); r = 0; }
+    else if (p) {
+        struct input_event ev = {}; ev.type = EV_FF; ev.code = (uint16_t)effect; ev.value = count;
+        r = write(p->fd, &ev, sizeof ev) == (ssize_t)sizeof ev ? 0 : -errno;
+    }
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+int tt_joy_ff_erase(uint32_t id, int effect)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    int r = -ENODEV;
+    if (p && p->synthetic) { synth_log(*p, "erase %d\n", effect); r = 0; }
+    else if (p) r = ioctl(p->fd, EVIOCRMFF, effect) < 0 ? -errno : 0;
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
+int tt_joy_ff_set(uint32_t id, int code, int value)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    int r = -ENODEV;
+    if (p && p->synthetic) { synth_log(*p, "%s %d\n", code == FF_GAIN ? "gain" : "autocenter", value); r = 0; }
+    else if (p) {
+        struct input_event ev = {}; ev.type = EV_FF; ev.code = (uint16_t)code; ev.value = value;
+        r = write(p->fd, &ev, sizeof ev) == (ssize_t)sizeof ev ? 0 : -errno;
+    }
+    pthread_mutex_unlock(&xi.lock);
+    return r;
+}
 
 TT_EXPORTS("xinput", xinput,
     TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputGetBatteryInformation), TT_X(XInputGetKeystroke),

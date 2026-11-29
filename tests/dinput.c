@@ -1,0 +1,607 @@
+/* DirectInput 8 and 7 (src/dinput.cpp) against the SDK headers: creation and version checks,
+ * enumeration, keyboard and mouse fed by SendInput (src/user32.cpp), data formats, immediate and
+ * buffered data, properties, cooperative levels, event notification, and a synthetic flight stick
+ * with force feedback (tests/fake_joy.py through TITANIA_INPUT_DIR). At least one successful and
+ * one failing case per method. */
+#define DIRECTINPUT_VERSION 0x0800
+#define COBJMACROS
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <dinput.h>
+
+/* dinput.dll's creators: the SDK header declares them only for DIRECTINPUT_VERSION < 0x800 */
+HRESULT WINAPI DirectInputCreateA(HINSTANCE, DWORD, IDirectInputA **, IUnknown *);
+HRESULT WINAPI DirectInputCreateW(HINSTANCE, DWORD, IDirectInputW **, IUnknown *);
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define CHECK_HR(e, want) do { HRESULT h_ = (e); if (h_ != (HRESULT)(want)) { printf("FAIL line %d: %s = %#lx, want %#lx\n", __LINE__, #e, (unsigned long)h_, (unsigned long)(want)); fails++; } } while (0)
+
+static HINSTANCE inst;
+static const GUID GUID_bogus = { 0x12345678, 0x1234, 0x1234, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+
+static void key(WORD vk, WORD scan, DWORD flags)
+{
+    INPUT in = { 0 };
+    in.type = INPUT_KEYBOARD; in.ki.wVk = vk; in.ki.wScan = scan; in.ki.dwFlags = flags;
+    CHECK(SendInput(1, &in, sizeof in) == 1);
+}
+static void mouse(LONG dx, LONG dy, DWORD data, DWORD flags)
+{
+    INPUT in = { 0 };
+    in.type = INPUT_MOUSE; in.mi.dx = dx; in.mi.dy = dy; in.mi.mouseData = data; in.mi.dwFlags = flags;
+    CHECK(SendInput(1, &in, sizeof in) == 1);
+}
+
+static int enum_count, enum_kbd, enum_mouse, enum_joy, enum_stop_calls;
+static GUID joy_guid; static DWORD joy_type; static char joy_name[MAX_PATH];
+static BOOL CALLBACK count_devices(const DIDEVICEINSTANCEA *d, void *ctx)
+{
+    enum_count++;
+    if (IsEqualGUID(&d->guidInstance, &GUID_SysKeyboard)) enum_kbd++;
+    else if (IsEqualGUID(&d->guidInstance, &GUID_SysMouse)) enum_mouse++;
+    else { enum_joy++; joy_guid = d->guidInstance; joy_type = d->dwDevType; strcpy(joy_name, d->tszProductName); }
+    return ctx ? DIENUM_STOP : DIENUM_CONTINUE;
+}
+static BOOL CALLBACK count_devices_w(const DIDEVICEINSTANCEW *d, void *ctx) { (void)d; (void)ctx; enum_stop_calls++; return DIENUM_STOP; }
+static int obj_count;
+static BOOL CALLBACK count_objects(const DIDEVICEOBJECTINSTANCEA *o, void *ctx) { (void)o; (void)ctx; obj_count++; return DIENUM_CONTINUE; }
+static int effect_count;
+static BOOL CALLBACK count_effects(const DIEFFECTINFOA *e, void *ctx) { (void)e; (void)ctx; effect_count++; return DIENUM_CONTINUE; }
+
+static void test_create(void)
+{
+    IDirectInput8A *di = (IDirectInput8A *)1;
+    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, NULL, NULL), E_POINTER);
+    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInputA, (void **)&di, NULL), DIERR_NOINTERFACE);
+    CHECK_HR(DirectInput8Create(NULL, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, NULL), DIERR_INVALIDPARAM);
+    CHECK(di == NULL);
+    CHECK_HR(DirectInput8Create(inst, 0, &IID_IDirectInput8A, (void **)&di, NULL), DIERR_NOTINITIALIZED);
+    CHECK_HR(DirectInput8Create(inst, 0x0700, &IID_IDirectInput8A, (void **)&di, NULL), DIERR_BETADIRECTINPUTVERSION);
+    CHECK_HR(DirectInput8Create(inst, 0x0900, &IID_IDirectInput8A, (void **)&di, NULL), DIERR_OLDDIRECTINPUTVERSION);
+    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, (IUnknown *)1), DIERR_NOAGGREGATION);
+    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, NULL), DI_OK);
+    if (di) {
+        IDirectInput8W *w = NULL; IUnknown *old = NULL;
+        CHECK_HR(IDirectInput8_QueryInterface(di, &IID_IDirectInput8W, (void **)&w), S_OK);
+        CHECK_HR(IDirectInput8_QueryInterface(di, &IID_IDirectInput7A, (void **)&old), E_NOINTERFACE);   /* DirectInput8 objects are not DI7 */
+        CHECK_HR(IDirectInput8_Initialize(di, inst, 0x0801), DIERR_OLDDIRECTINPUTVERSION);
+        if (w) IDirectInput8_Release(w);
+        IDirectInput8_Release(di);
+    }
+    /* CoCreateInstance gives an uninitialised object */
+    CoInitialize(NULL);
+    di = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_DirectInput8, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectInput8A, (void **)&di), S_OK);
+    if (di) {
+        CHECK_HR(IDirectInput8_EnumDevices(di, 0, count_devices, NULL, 0), DIERR_NOTINITIALIZED);
+        CHECK_HR(IDirectInput8_Initialize(di, inst, DIRECTINPUT_VERSION), DI_OK);
+        CHECK_HR(IDirectInput8_EnumDevices(di, 0, count_devices, NULL, 0), DI_OK);
+        IDirectInput8_Release(di);
+    }
+    CoUninitialize();
+}
+
+static void test_enum(IDirectInput8A *di)
+{
+    enum_count = enum_kbd = enum_mouse = 0;
+    CHECK_HR(IDirectInput8_EnumDevices(di, DI8DEVCLASS_ALL, count_devices, NULL, DIEDFL_ATTACHEDONLY), DI_OK);
+    CHECK(enum_kbd == 1 && enum_mouse == 1 && enum_count >= 2);
+    enum_count = enum_kbd = enum_mouse = 0;
+    CHECK_HR(IDirectInput8_EnumDevices(di, DI8DEVCLASS_KEYBOARD, count_devices, NULL, 0), DI_OK);
+    CHECK(enum_count == 1 && enum_kbd == 1);
+    enum_count = 0;
+    CHECK_HR(IDirectInput8_EnumDevices(di, DI8DEVTYPE_MOUSE, count_devices, NULL, 0), DI_OK);
+    CHECK(enum_count == 1 && enum_mouse == 1);
+    enum_count = 0;
+    CHECK_HR(IDirectInput8_EnumDevices(di, DI8DEVCLASS_ALL, count_devices, (void *)1, 0), DI_OK);   /* DIENUM_STOP */
+    CHECK(enum_count == 1);
+    enum_count = 0;
+    CHECK_HR(IDirectInput8_EnumDevices(di, DI8DEVCLASS_KEYBOARD, count_devices, NULL, DIEDFL_FORCEFEEDBACK), DI_OK);
+    CHECK(enum_count == 0);
+    CHECK_HR(IDirectInput8_EnumDevices(di, 5, count_devices, NULL, 0), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInput8_EnumDevices(di, 0, count_devices, NULL, 0x8), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInput8_EnumDevices(di, 0, NULL, NULL, 0), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInput8_GetDeviceStatus(di, &GUID_SysKeyboard), DI_OK);
+    CHECK_HR(IDirectInput8_GetDeviceStatus(di, &GUID_bogus), DIERR_DEVICENOTREG);
+    CHECK_HR(IDirectInput8_RunControlPanel(di, NULL, 0), DI_OK);
+    CHECK_HR(IDirectInput8_RunControlPanel(di, NULL, 1), DIERR_INVALIDPARAM);
+    GUID g;
+    CHECK_HR(IDirectInput8_FindDevice(di, &GUID_bogus, "nothing", &g), DIERR_DEVICENOTREG);
+    IDirectInputDevice8A *dev = (IDirectInputDevice8A *)1;
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_bogus, &dev, NULL), DIERR_DEVICENOTREG);
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, NULL, NULL), E_POINTER);
+    CHECK_HR(IDirectInput8_ConfigureDevices(di, NULL, NULL, 0, NULL), DIERR_UNSUPPORTED);
+}
+
+static void test_keyboard(IDirectInput8A *di)
+{
+    IDirectInputDevice8A *kb = NULL;
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, &kb, NULL), DI_OK);
+    if (!kb) return;
+    IDirectInputDevice7A *old = NULL;
+    CHECK_HR(IDirectInputDevice8_QueryInterface(kb, &IID_IDirectInputDevice7A, (void **)&old), E_NOINTERFACE);
+
+    DIDEVCAPS caps = { sizeof caps };
+    CHECK_HR(IDirectInputDevice8_GetCapabilities(kb, &caps), DI_OK);
+    CHECK(caps.dwFlags & DIDC_ATTACHED);
+    CHECK(GET_DIDEVICE_TYPE(caps.dwDevType) == DI8DEVTYPE_KEYBOARD && caps.dwButtons > 100 && caps.dwAxes == 0);
+    caps.dwSize = 12;
+    CHECK_HR(IDirectInputDevice8_GetCapabilities(kb, &caps), DIERR_INVALIDPARAM);
+    DIDEVICEINSTANCEA di_ = { sizeof di_ };
+    CHECK_HR(IDirectInputDevice8_GetDeviceInfo(kb, &di_), DI_OK);
+    CHECK(IsEqualGUID(&di_.guidInstance, &GUID_SysKeyboard) && di_.tszInstanceName[0]);
+    DIDEVICEINSTANCE_DX3A dx3 = { sizeof dx3 };
+    CHECK_HR(IDirectInputDevice8_GetDeviceInfo(kb, (DIDEVICEINSTANCEA *)&dx3), DI_OK);
+    di_.dwSize = 8;
+    CHECK_HR(IDirectInputDevice8_GetDeviceInfo(kb, &di_), DIERR_INVALIDPARAM);
+
+    obj_count = 0;
+    CHECK_HR(IDirectInputDevice8_EnumObjects(kb, count_objects, NULL, DIDFT_ALL), DI_OK);
+    CHECK(obj_count == (int)caps.dwButtons);
+    obj_count = 0;
+    CHECK_HR(IDirectInputDevice8_EnumObjects(kb, count_objects, NULL, DIDFT_AXIS), DI_OK);
+    CHECK(obj_count == 0);
+    CHECK_HR(IDirectInputDevice8_EnumObjects(kb, NULL, NULL, DIDFT_ALL), DIERR_INVALIDPARAM);
+
+    DIDEVICEOBJECTINSTANCEA oi = { sizeof oi };
+    CHECK_HR(IDirectInputDevice8_GetObjectInfo(kb, &oi, DIDFT_MAKEINSTANCE(DIK_A) | DIDFT_PSHBUTTON, DIPH_BYID), DI_OK);
+    CHECK(IsEqualGUID(&oi.guidType, &GUID_Key) && oi.dwOfs == DIK_A && DIDFT_GETINSTANCE(oi.dwType) == DIK_A);
+    CHECK_HR(IDirectInputDevice8_GetObjectInfo(kb, &oi, DIDFT_MAKEINSTANCE(0) | DIDFT_PSHBUTTON, DIPH_BYID), DIERR_NOTFOUND);
+    CHECK_HR(IDirectInputDevice8_GetObjectInfo(kb, &oi, 0, DIPH_DEVICE), DIERR_INVALIDPARAM);
+    oi.dwSize = 16;
+    CHECK_HR(IDirectInputDevice8_GetObjectInfo(kb, &oi, DIK_A, DIPH_BYOFFSET), DIERR_INVALIDPARAM);
+
+    /* data formats */
+    CHECK_HR(IDirectInputDevice8_Acquire(kb), DIERR_INVALIDPARAM);             /* no format yet */
+    DIDATAFORMAT bad = c_dfDIKeyboard; bad.dwSize = 8;
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(kb, &bad), DIERR_INVALIDPARAM);
+    DIOBJECTDATAFORMAT need_axis = { &GUID_XAxis, 0, DIDFT_AXIS | DIDFT_ANYINSTANCE, 0 };
+    DIDATAFORMAT axis_fmt = { sizeof(DIDATAFORMAT), sizeof(DIOBJECTDATAFORMAT), DIDF_ABSAXIS, 4, 1, &need_axis };
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(kb, &axis_fmt), DIERR_INVALIDPARAM);   /* a keyboard has no axis */
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(kb, &c_dfDIKeyboard), DI_OK);
+
+    /* cooperative levels */
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, NULL, DISCL_BACKGROUND), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, NULL, DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, NULL, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND), E_HANDLE);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, (HWND)0xdead, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), E_HANDLE);
+    HWND hwnd = CreateWindowA("static", "dinput", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, inst, NULL);
+    CHECK(hwnd != NULL);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND), DIERR_UNSUPPORTED);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, hwnd, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND), DI_OK);
+    if (GetForegroundWindow() != hwnd) CHECK_HR(IDirectInputDevice8_Acquire(kb), DIERR_OTHERAPPHASPRIO);   /* never activated */
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, NULL, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), DI_OK);
+
+    /* properties */
+    DIPROPDWORD pd = { { sizeof pd, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 32 };
+    CHECK_HR(IDirectInputDevice8_SetProperty(kb, DIPROP_BUFFERSIZE, &pd.diph), DI_OK);
+    pd.dwData = 0;
+    CHECK_HR(IDirectInputDevice8_GetProperty(kb, DIPROP_BUFFERSIZE, &pd.diph), DI_OK);
+    CHECK(pd.dwData == 32);
+    pd.diph.dwHeaderSize = 8;
+    CHECK_HR(IDirectInputDevice8_GetProperty(kb, DIPROP_BUFFERSIZE, &pd.diph), DIERR_INVALIDPARAM);
+    pd.diph.dwHeaderSize = sizeof(DIPROPHEADER);
+    pd.diph.dwObj = 1;
+    CHECK_HR(IDirectInputDevice8_SetProperty(kb, DIPROP_BUFFERSIZE, &pd.diph), DIERR_INVALIDPARAM);   /* DIPH_DEVICE needs dwObj 0 */
+    pd.diph.dwObj = 0;
+    DIPROPRANGE pr = { { sizeof pr, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 0, 100 };
+    CHECK_HR(IDirectInputDevice8_SetProperty(kb, DIPROP_RANGE, &pr.diph), DIERR_UNSUPPORTED);
+    DIPROPSTRING ps = { { sizeof ps, sizeof(DIPROPHEADER), DIK_A, DIPH_BYOFFSET } };
+    CHECK_HR(IDirectInputDevice8_GetProperty(kb, DIPROP_KEYNAME, &ps.diph), DI_OK);
+    CHECK(ps.wsz[0] == 'A' && ps.wsz[1] == 0);
+    DIPROPDWORD sc = { { sizeof sc, sizeof(DIPROPHEADER), DIK_RCONTROL, DIPH_BYOFFSET } };
+    CHECK_HR(IDirectInputDevice8_GetProperty(kb, DIPROP_SCANCODE, &sc.diph), DI_OK);
+    CHECK(sc.dwData == DIK_RCONTROL);
+    sc.diph.dwObj = 0xFFF;
+    CHECK_HR(IDirectInputDevice8_GetProperty(kb, DIPROP_SCANCODE, &sc.diph), DIERR_NOTFOUND);
+    pd.diph.dwObj = 0;
+    CHECK_HR(IDirectInputDevice8_GetProperty(kb, DIPROP_VIDPID, &pd.diph), DIERR_UNSUPPORTED);
+    ps.diph.dwObj = 0; ps.diph.dwHow = DIPH_DEVICE;
+    CHECK_HR(IDirectInputDevice8_SetProperty(kb, DIPROP_PRODUCTNAME, &ps.diph), DIERR_READONLY);
+    CHECK_HR(IDirectInputDevice8_GetProperty(kb, (REFGUID)(UINT_PTR)99, &pd.diph), DIERR_UNSUPPORTED);
+
+    /* immediate and buffered data from injected keys */
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK_HR(IDirectInputDevice8_SetEventNotification(kb, (HANDLE)0xdead0), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInputDevice8_SetEventNotification(kb, ev), DI_OK);
+    BYTE st[256];
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof st, st), DIERR_NOTACQUIRED);
+    CHECK_HR(IDirectInputDevice8_Acquire(kb), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(kb), DI_NOEFFECT);
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(kb, &c_dfDIKeyboard), DIERR_ACQUIRED);
+    CHECK_HR(IDirectInputDevice8_SetProperty(kb, DIPROP_BUFFERSIZE, &pd.diph), DIERR_ACQUIRED);
+    CHECK_HR(IDirectInputDevice8_SetEventNotification(kb, NULL), DIERR_ACQUIRED);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, 255, st), DIERR_INVALIDPARAM);
+    key('A', 0, 0);
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof st, st), DI_OK);
+    CHECK(st[DIK_A] == 0x80 && st[DIK_B] == 0);
+    key(VK_CONTROL, 0, KEYEVENTF_EXTENDEDKEY);                                  /* right control */
+    key(0, 0x30 /* B */, KEYEVENTF_SCANCODE);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof st, st), DI_OK);
+    CHECK(st[DIK_RCONTROL] == 0x80 && st[DIK_LCONTROL] == 0 && st[DIK_B] == 0x80);
+    key('A', 0, KEYEVENTF_KEYUP); key(VK_CONTROL, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP); key(0, 0x30, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof st, st), DI_OK);
+    CHECK(st[DIK_A] == 0 && st[DIK_RCONTROL] == 0 && st[DIK_B] == 0);
+    DIDEVICEOBJECTDATA od[16]; DWORD n = 2;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, DIGDD_PEEK), DI_OK);
+    CHECK(n == 2 && od[0].dwOfs == DIK_A && od[0].dwData == 0x80 && od[1].dwOfs == DIK_RCONTROL);
+    CHECK((int)(od[1].dwSequence - od[0].dwSequence) > 0);
+    n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 6 && od[3].dwOfs == DIK_A && od[3].dwData == 0);
+    n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 0);
+    n = 1;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, 12, od, &n, 0), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, NULL, 0), DIERR_INVALIDPARAM);
+    /* overflow: 40 events into a 32-entry buffer */
+    for (int i = 0; i < 20; i++) { key('C', 0, 0); key('C', 0, KEYEVENTF_KEYUP); }
+    n = INFINITE;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], NULL, &n, 0), DI_BUFFEROVERFLOW);   /* flush */
+    CHECK(n == 32);
+    CHECK_HR(IDirectInputDevice8_Poll(kb), DI_NOEFFECT);
+    CHECK_HR(IDirectInputDevice8_Unacquire(kb), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Unacquire(kb), DI_NOEFFECT);
+    CHECK_HR(IDirectInputDevice8_Poll(kb), DIERR_NOTACQUIRED);
+    n = 1;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DIERR_NOTACQUIRED);
+    pd.dwData = 0;
+    CHECK_HR(IDirectInputDevice8_SetProperty(kb, DIPROP_BUFFERSIZE, &pd.diph), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(kb), DI_OK);
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DIERR_NOTBUFFERED);
+    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, NULL, NULL, 0), DIERR_UNSUPPORTED);
+    IDirectInputEffect *eff = (IDirectInputEffect *)1;
+    CHECK_HR(IDirectInputDevice8_CreateEffect(kb, &GUID_ConstantForce, NULL, &eff, NULL), DIERR_UNSUPPORTED);
+    IDirectInputDevice8_Release(kb);
+    CloseHandle(ev);
+    DestroyWindow(hwnd);
+}
+
+static void test_mouse(IDirectInput8A *di)
+{
+    IDirectInputDevice8A *m = NULL;
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysMouse, &m, NULL), DI_OK);
+    if (!m) return;
+    DIDEVCAPS caps = { sizeof caps };
+    CHECK_HR(IDirectInputDevice8_GetCapabilities(m, &caps), DI_OK);
+    CHECK(GET_DIDEVICE_TYPE(caps.dwDevType) == DI8DEVTYPE_MOUSE && caps.dwAxes == 3 && caps.dwButtons == 8);
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(m, &c_dfDIMouse2), DI_OK);
+    DIPROPDWORD pd = { { sizeof pd, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 0 };
+    CHECK_HR(IDirectInputDevice8_GetProperty(m, DIPROP_AXISMODE, &pd.diph), DI_OK);
+    CHECK(pd.dwData == DIPROPAXISMODE_REL);
+    pd.diph.dwObj = DIMOFS_Z; pd.diph.dwHow = DIPH_BYOFFSET;
+    CHECK_HR(IDirectInputDevice8_GetProperty(m, DIPROP_GRANULARITY, &pd.diph), DI_OK);
+    CHECK(pd.dwData == WHEEL_DELTA);
+    pd.diph.dwObj = 0; pd.diph.dwHow = DIPH_DEVICE; pd.dwData = 16;
+    CHECK_HR(IDirectInputDevice8_SetProperty(m, DIPROP_BUFFERSIZE, &pd.diph), DI_OK);
+    pd.dwData = 5;
+    CHECK_HR(IDirectInputDevice8_SetProperty(m, DIPROP_AXISMODE, &pd.diph), DIERR_INVALIDPARAM);
+    DIPROPRANGE pr = { { sizeof pr, sizeof(DIPROPHEADER), DIMOFS_X, DIPH_BYOFFSET } };
+    CHECK_HR(IDirectInputDevice8_GetProperty(m, DIPROP_RANGE, &pr.diph), DIERR_UNSUPPORTED);
+    CHECK_HR(IDirectInputDevice8_Acquire(m), DI_OK);
+    DIMOUSESTATE2 s;
+    mouse(10, -5, 0, MOUSEEVENTF_MOVE);
+    mouse(3, 0, 0, MOUSEEVENTF_MOVE);
+    mouse(0, 0, WHEEL_DELTA, MOUSEEVENTF_WHEEL);
+    mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
+    mouse(0, 0, XBUTTON2, MOUSEEVENTF_XDOWN);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(m, sizeof s, &s), DI_OK);
+    CHECK(s.lX == 13 && s.lY == -5 && s.lZ == WHEEL_DELTA && s.rgbButtons[0] == 0x80 && s.rgbButtons[1] == 0 && s.rgbButtons[4] == 0x80);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(m, sizeof s, &s), DI_OK);
+    CHECK(s.lX == 0 && s.lY == 0 && s.lZ == 0 && s.rgbButtons[0] == 0x80);       /* relative: motion since the last call */
+    mouse(0, 0, 0, MOUSEEVENTF_LEFTUP);
+    mouse(0, 0, XBUTTON2, MOUSEEVENTF_XUP);
+    DIDEVICEOBJECTDATA od[16]; DWORD n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(m, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 8 && od[0].dwOfs == DIMOFS_X && (LONG)od[0].dwData == 10 && od[1].dwOfs == DIMOFS_Y && (LONG)od[1].dwData == -5);
+    CHECK(od[3].dwOfs == DIMOFS_Z && od[4].dwOfs == DIMOFS_BUTTON0 && od[4].dwData == 0x80 && od[5].dwOfs == DIMOFS_BUTTON4);
+    DIDEVICEOBJECTDATA_DX3 o3[4]; n = 4;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(m, sizeof o3[0], (DIDEVICEOBJECTDATA *)o3, &n, 0), DI_OK);   /* DX3-sized records */
+    CHECK(n == 0);
+    pd.dwData = DIPROPAXISMODE_ABS;
+    CHECK_HR(IDirectInputDevice8_SetProperty(m, DIPROP_AXISMODE, &pd.diph), DIERR_ACQUIRED);
+    IDirectInputDevice8_Unacquire(m);
+    CHECK_HR(IDirectInputDevice8_SetProperty(m, DIPROP_AXISMODE, &pd.diph), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(m), DI_OK);
+    mouse(4, 4, 0, MOUSEEVENTF_MOVE);
+    mouse(4, 4, 0, MOUSEEVENTF_MOVE);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(m, sizeof s, &s), DI_OK);
+    CHECK(s.lX == 8 && s.lY == 8);                                               /* absolute: the position accumulates */
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(m, sizeof s, &s), DI_OK);
+    CHECK(s.lX == 8);
+    /* SendInput itself */
+    INPUT in = { 0 };
+    SetLastError(0xdeadbeef);
+    CHECK(SendInput(0, &in, sizeof in) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(SendInput(1, &in, sizeof in - 1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(SendInput(1, NULL, sizeof in) == 0 && GetLastError() == ERROR_NOACCESS);
+    POINT before, after;
+    GetCursorPos(&before);
+    in.type = INPUT_MOUSE; in.mi.dx = 7; in.mi.dy = 2; in.mi.dwFlags = MOUSEEVENTF_MOVE; in.mi.dwExtraInfo = 0x5151;
+    CHECK(SendInput(1, &in, sizeof in) == 1);
+    GetCursorPos(&after);
+    CHECK(after.x == before.x + 7 && after.y == before.y + 2);
+    CHECK(GetMessageExtraInfo() == 0x5151);
+    keybd_event(VK_F7, 0, 0, 0);
+    CHECK(GetAsyncKeyState(VK_F7) & 0x8000);
+    keybd_event(VK_F7, 0, KEYEVENTF_KEYUP, 0);
+    CHECK(!(GetAsyncKeyState(VK_F7) & 0x8000));
+    mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+    CHECK(GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+    CHECK(!(GetAsyncKeyState(VK_RBUTTON) & 0x8000));
+    IDirectInputDevice8_Release(m);
+}
+
+/* ---- the synthetic flight stick ---- */
+static char ff_log[MAX_PATH];
+static int ff_has(const char *needle)
+{
+    for (int t = 0; t < 30; t++) {
+        HANDLE f = CreateFileA(ff_log, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            char buf[8192] = ""; DWORD got = 0;
+            ReadFile(f, buf, sizeof buf - 1, &got, NULL);
+            CloseHandle(f);
+            buf[got] = 0;
+            if (strstr(buf, needle)) return 1;
+        }
+        Sleep(50);
+    }
+    printf("  ff log lacks \"%s\"\n", needle);
+    return 0;
+}
+static int wait_state(IDirectInputDevice8A *j, DIJOYSTATE2 *s, LONG want_x)
+{
+    for (int t = 0; t < 60; t++) {
+        if (IDirectInputDevice8_GetDeviceState(j, sizeof *s, s) == DI_OK && s->lX == want_x) return 1;
+        Sleep(50);
+    }
+    return 0;
+}
+static void test_joystick(IDirectInput8A *di)
+{
+    const char *indir = getenv("TITANIA_INPUT_DIR");
+    if (!indir) { printf("no TITANIA_INPUT_DIR: joystick part skipped\n"); return; }
+    snprintf(ff_log, sizeof ff_log, "Z:%s/event9.ff", indir);
+    for (char *p = ff_log; *p; p++) if (*p == '/') *p = '\\';
+    enum_joy = 0;
+    for (int t = 0; t < 60 && !enum_joy; t++) {
+        IDirectInput8_EnumDevices(di, DI8DEVCLASS_GAMECTRL, count_devices, NULL, DIEDFL_ATTACHEDONLY);
+        if (!enum_joy) Sleep(100);
+    }
+    CHECK(enum_joy == 1);
+    if (!enum_joy) return;
+    Sleep(300);                                            /* a synthetic stick has no initial-state ioctl: let its first report arrive */
+    CHECK(!strcmp(joy_name, "Titania Test Stick"));
+    CHECK(GET_DIDEVICE_TYPE(joy_type) == DI8DEVTYPE_FLIGHT && (joy_type & DIDEVTYPE_HID));
+    enum_count = 0;
+    CHECK_HR(IDirectInput8_EnumDevices(di, DI8DEVCLASS_GAMECTRL, count_devices, NULL, DIEDFL_FORCEFEEDBACK), DI_OK);
+    CHECK(enum_count == 1);
+    CHECK_HR(IDirectInput8_GetDeviceStatus(di, &joy_guid), DI_OK);
+    IDirectInputDevice8A *j = NULL;
+    CHECK_HR(IDirectInput8_CreateDevice(di, &joy_guid, &j, NULL), DI_OK);
+    if (!j) return;
+    DIDEVICEINSTANCEA info = { sizeof info };
+    CHECK_HR(IDirectInputDevice8_GetDeviceInfo(j, &info), DI_OK);
+    CHECK(info.guidProduct.Data1 == MAKELONG(0x046d, 0xc215) && !memcmp(info.guidProduct.Data4 + 2, "PIDVID", 6));
+    DIDEVCAPS caps = { sizeof caps };
+    CHECK_HR(IDirectInputDevice8_GetCapabilities(j, &caps), DI_OK);
+    CHECK(caps.dwAxes == 4 && caps.dwButtons == 5 && caps.dwPOVs == 1 && (caps.dwFlags & DIDC_FORCEFEEDBACK) && (caps.dwFlags & DIDC_ATTACHED));
+    obj_count = 0;
+    CHECK_HR(IDirectInputDevice8_EnumObjects(j, count_objects, NULL, DIDFT_FFACTUATOR), DI_OK);
+    CHECK(obj_count == 2);                                                        /* X and Y drive the motors */
+    DIPROPDWORD vp = { { sizeof vp, sizeof(DIPROPHEADER), 0, DIPH_DEVICE } };
+    CHECK_HR(IDirectInputDevice8_GetProperty(j, DIPROP_VIDPID, &vp.diph), DI_OK);
+    CHECK(vp.dwData == MAKELONG(0x046d, 0xc215));
+    DIPROPGUIDANDPATH gp = { { sizeof gp, sizeof(DIPROPHEADER), 0, DIPH_DEVICE } };
+    CHECK_HR(IDirectInputDevice8_GetProperty(j, DIPROP_GUIDANDPATH, &gp.diph), DI_OK);
+    CHECK(wcsstr(gp.wszPath, L"vid_046d&pid_c215") != NULL);
+
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &c_dfDIJoystick2), DI_OK);
+    DIDEVICEOBJECTINSTANCEA oi = { sizeof oi };
+    CHECK_HR(IDirectInputDevice8_GetObjectInfo(j, &oi, DIJOFS_RZ, DIPH_BYOFFSET), DI_OK);
+    CHECK(IsEqualGUID(&oi.guidType, &GUID_RzAxis));
+    CHECK_HR(IDirectInputDevice8_GetObjectInfo(j, &oi, DIJOFS_SLIDER(0), DIPH_BYOFFSET), DI_OK);
+    CHECK(IsEqualGUID(&oi.guidType, &GUID_Slider));
+    CHECK_HR(IDirectInputDevice8_GetObjectInfo(j, &oi, DIJOFS_RX, DIPH_BYOFFSET), DIERR_NOTFOUND);
+    DIPROPRANGE pr = { { sizeof pr, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, -1000, 1000 };
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_RANGE, &pr.diph), DI_OK);
+    pr.lMin = 5; pr.lMax = 5;
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_RANGE, &pr.diph), DIERR_INVALIDPARAM);
+    pr.diph.dwObj = DIJOFS_X; pr.diph.dwHow = DIPH_BYOFFSET;
+    CHECK_HR(IDirectInputDevice8_GetProperty(j, DIPROP_RANGE, &pr.diph), DI_OK);
+    CHECK(pr.lMin == -1000 && pr.lMax == 1000);
+    CHECK_HR(IDirectInputDevice8_GetProperty(j, DIPROP_LOGICALRANGE, &pr.diph), DI_OK);
+    CHECK(pr.lMin == -32768 && pr.lMax == 32767);
+    DIPROPDWORD dz = { { sizeof dz, sizeof(DIPROPHEADER), DIJOFS_Y, DIPH_BYOFFSET }, 20000 };
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_DEADZONE, &dz.diph), DIERR_INVALIDPARAM);
+    dz.dwData = 500;
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_DEADZONE, &dz.diph), DI_OK);
+    DIPROPDWORD bs = { { sizeof bs, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 64 };
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_BUFFERSIZE, &bs.diph), DI_OK);
+    DIPROPDWORD ac = { { sizeof ac, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, DIPROPAUTOCENTER_OFF };
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_AUTOCENTER, &ac.diph), DI_OK);
+
+    HWND hwnd = CreateWindowA("static", "stick", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, inst, NULL);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(j, hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND), DI_OK);
+    IDirectInputEffect *eff = NULL;
+    DWORD axes[1] = { DIJOFS_X }; LONG dir[1] = { 1 };
+    DICONSTANTFORCE cf = { 5000 };
+    DIEFFECT e = { sizeof e, DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS, INFINITE, 0, DI_FFNOMINALMAX, DIEB_NOTRIGGER, 0, 1, axes, dir, NULL, sizeof cf, &cf, 0 };
+    CHECK_HR(IDirectInputDevice8_CreateEffect(j, &GUID_ConstantForce, &e, &eff, NULL), DI_DOWNLOADSKIPPED);   /* not acquired yet */
+    CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
+
+    DIJOYSTATE2 s;
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(j, sizeof s, &s), DI_OK);
+    /* centred at acquisition; 128 on a 0..255 axis is +4 of -1000..1000, as on Windows */
+    CHECK(s.lX == 0 && s.lRz == 4 && s.rglSlider[0] == 4 && s.rgdwPOV[0] == 0xFFFFFFFF && s.rgbButtons[0] == 0);
+    if (s.lX || s.lRz != 4) printf("  at acquisition: x %ld y %ld rz %ld slider %ld pov %lx\n", s.lX, s.lY, s.lRz, s.rglSlider[0], s.rgdwPOV[0]);
+    CHECK(wait_state(j, &s, 1000));
+    CHECK(s.lY == -1000 && s.lRz == 1000 && s.rglSlider[0] == -1000 && s.rgdwPOV[0] == 4500);
+    CHECK(s.rgbButtons[0] == 0x80 && s.rgbButtons[4] == 0x80 && s.rgbButtons[1] == 0);
+    DIDEVICEOBJECTDATA od[64]; DWORD n = 64;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(j, sizeof od[0], od, &n, 0), DI_OK);
+    int saw_trigger = 0, saw_pov = 0;
+    for (DWORD i = 0; i < n; i++) { if (od[i].dwOfs == DIJOFS_BUTTON0 && od[i].dwData == 0x80) saw_trigger = 1; if (od[i].dwOfs == DIJOFS_POV(0)) saw_pov = 1; }
+    CHECK(n >= 8 && saw_trigger && saw_pov);
+    CHECK(wait_state(j, &s, 0));
+    CHECK(s.lY == 0 && s.rgdwPOV[0] == 0xFFFFFFFF && s.rgbButtons[0] == 0 && s.rgbButtons[4] == 0);
+
+    /* force feedback */
+    effect_count = 0;
+    CHECK_HR(IDirectInputDevice8_EnumEffects(j, count_effects, NULL, DIEFT_ALL), DI_OK);
+    CHECK(effect_count == 11);
+    effect_count = 0;
+    CHECK_HR(IDirectInputDevice8_EnumEffects(j, count_effects, NULL, DIEFT_CONDITION), DI_OK);
+    CHECK(effect_count == 4);
+    DIEFFECTINFOA ei = { sizeof ei };
+    CHECK_HR(IDirectInputDevice8_GetEffectInfo(j, &ei, &GUID_Sine), DI_OK);
+    CHECK(DIEFT_GETTYPE(ei.dwEffType) == DIEFT_PERIODIC && (ei.dwEffType & DIEFT_FFATTACK));
+    CHECK_HR(IDirectInputDevice8_GetEffectInfo(j, &ei, &GUID_CustomForce), DIERR_DEVICENOTREG);
+    IDirectInputEffect *bad = (IDirectInputEffect *)1;
+    CHECK_HR(IDirectInputDevice8_CreateEffect(j, &GUID_CustomForce, NULL, &bad, NULL), DIERR_DEVICENOTREG);
+    CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, 3), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, DISFFC_RESET), DI_OK);
+    DWORD ffs = 0;
+    CHECK_HR(IDirectInputDevice8_GetForceFeedbackState(j, &ffs), DI_OK);
+    CHECK((ffs & DIGFFS_EMPTY) && (ffs & DIGFFS_STOPPED) && (ffs & DIGFFS_ACTUATORSON));
+    DIPROPDWORD gain = { { sizeof gain, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 5000 };
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_FFGAIN, &gain.diph), DI_OK);
+    CHECK(ff_has("gain 32767"));
+    CHECK(ff_has("autocenter 0"));
+    CHECK_HR(IDirectInputDevice8_SetProperty(j, DIPROP_AUTOCENTER, &ac.diph), DIERR_ACQUIRED);
+    if (eff) {
+        GUID g;
+        CHECK_HR(IDirectInputEffect_GetEffectGuid(eff, &g), DI_OK);
+        CHECK(IsEqualGUID(&g, &GUID_ConstantForce));
+        CHECK_HR(IDirectInputEffect_Download(eff), DI_OK);
+        CHECK(ff_has("type 82") && ff_has("level 16384"));                       /* FF_CONSTANT, 50% of 0x7fff */
+        CHECK_HR(IDirectInputEffect_Start(eff, 0, 0), DIERR_INVALIDPARAM);
+        CHECK_HR(IDirectInputEffect_Start(eff, 1, 0), DI_OK);
+        CHECK(ff_has("play 0 1"));
+        DWORD status = 0;
+        CHECK_HR(IDirectInputEffect_GetEffectStatus(eff, &status), DI_OK);
+        CHECK(status == DIEGES_PLAYING);
+        DICONSTANTFORCE wrong[2] = { { 1 }, { 2 } };
+        DIEFFECT e2 = { sizeof e2, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, sizeof wrong, wrong, 0 };
+        CHECK_HR(IDirectInputEffect_SetParameters(eff, &e2, DIEP_TYPESPECIFICPARAMS), DIERR_INVALIDPARAM);
+        cf.lMagnitude = -10000;
+        CHECK_HR(IDirectInputEffect_SetParameters(eff, &e, DIEP_TYPESPECIFICPARAMS), DI_EFFECTRESTARTED);
+        CHECK(ff_has("level -32767"));
+        DIEFFECT got = { sizeof got }; DICONSTANTFORCE gcf; DWORD gax[2]; LONG gdir[2];
+        got.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS; got.cAxes = 2; got.rgdwAxes = gax; got.rglDirection = gdir;
+        got.cbTypeSpecificParams = sizeof gcf; got.lpvTypeSpecificParams = &gcf;
+        CHECK_HR(IDirectInputEffect_GetParameters(eff, &got, DIEP_AXES | DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_DURATION), DI_OK);
+        CHECK(got.cAxes == 1 && gax[0] == DIJOFS_X && gdir[0] == 1 && gcf.lMagnitude == -10000 && got.dwDuration == INFINITE);
+        got.cbTypeSpecificParams = 1;
+        CHECK_HR(IDirectInputEffect_GetParameters(eff, &got, DIEP_TYPESPECIFICPARAMS), DIERR_MOREDATA);
+        CHECK_HR(IDirectInputEffect_Stop(eff), DI_OK);
+        CHECK(ff_has("play 0 0"));
+        CHECK_HR(IDirectInputDevice8_GetForceFeedbackState(j, &ffs), DI_OK);
+        CHECK(!(ffs & DIGFFS_EMPTY) && (ffs & DIGFFS_STOPPED));
+    }
+    /* a periodic effect with an envelope through SetParameters */
+    IDirectInputEffect *sine = NULL;
+    CHECK_HR(IDirectInputDevice8_CreateEffect(j, &GUID_Sine, NULL, &sine, NULL), DI_OK);
+    if (sine) {
+        DIPERIODIC per = { 8000, 0, 0, 100000 };
+        DIENVELOPE env = { sizeof env, 0, 50000, 0, 50000 };
+        DIEFFECT pe = { sizeof pe, DIEFF_POLAR | DIEFF_OBJECTOFFSETS, 500000, 0, DI_FFNOMINALMAX, DIEB_NOTRIGGER, 0, 1, axes, dir, &env, sizeof per, &per, 0 };
+        CHECK_HR(IDirectInputEffect_Start(sine, 1, 0), DIERR_INCOMPLETEEFFECT);
+        CHECK_HR(IDirectInputEffect_SetParameters(sine, &pe, DIEP_AXES | DIEP_DIRECTION), DIERR_INVALIDPARAM);   /* polar needs two axes */
+        pe.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
+        CHECK_HR(IDirectInputEffect_SetParameters(sine, &pe, DIEP_ALLPARAMS | DIEP_START), DI_OK);
+        CHECK(ff_has("wave 90 period 100 mag 26214"));                              /* FF_SINE, 100 ms, 80% */
+        CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, DISFFC_STOPALL), DI_OK);
+        IDirectInputEffect_Release(sine);
+    }
+    IDirectInputDevice8_Unacquire(j);
+    if (eff) {
+        CHECK_HR(IDirectInputEffect_Download(eff), DIERR_NOTEXCLUSIVEACQUIRED);
+        CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, DISFFC_STOPALL), DIERR_NOTEXCLUSIVEACQUIRED);
+        CHECK_HR(IDirectInputEffect_Unload(eff), DI_OK);
+        IDirectInputEffect_Release(eff);
+        CHECK(ff_has("erase 0"));
+    }
+    /* unplugging: the acquired device loses its input, then cannot be acquired */
+    CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
+    HRESULT hr = DI_OK;
+    for (int t = 0; t < 100 && hr == DI_OK; t++) { hr = IDirectInputDevice8_GetDeviceState(j, sizeof s, &s); if (hr == DI_OK) Sleep(50); }
+    CHECK_HR(hr, DIERR_INPUTLOST);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(j, sizeof s, &s), DIERR_NOTACQUIRED);
+    CHECK_HR(IDirectInputDevice8_Acquire(j), DIERR_UNPLUGGED);
+    caps.dwSize = sizeof caps;
+    CHECK_HR(IDirectInputDevice8_GetCapabilities(j, &caps), DI_OK);
+    CHECK(!(caps.dwFlags & DIDC_ATTACHED));
+    IDirectInputDevice8_Release(j);
+    DestroyWindow(hwnd);
+}
+
+static void test_dinput7(void)
+{
+    IDirectInputA *d7 = NULL;
+    CHECK_HR(DirectInputCreateA(inst, 0x0800, &d7, NULL), DIERR_OLDDIRECTINPUTVERSION);
+    CHECK_HR(DirectInputCreateA(inst, 0x0600, &d7, NULL), DIERR_BETADIRECTINPUTVERSION);
+    CHECK_HR(DirectInputCreateA(NULL, 0x0700, &d7, NULL), DIERR_INVALIDPARAM);
+    CHECK_HR(DirectInputCreateA(inst, 0x0700, &d7, NULL), DI_OK);
+    if (!d7) return;
+    IDirectInput8A *d8 = NULL; IDirectInput7A *v7 = NULL;
+    CHECK_HR(IDirectInput_QueryInterface(d7, &IID_IDirectInput8A, (void **)&d8), E_NOINTERFACE);
+    CHECK_HR(IDirectInput_QueryInterface(d7, &IID_IDirectInput7A, (void **)&v7), S_OK);
+    IDirectInputDeviceA *kb = NULL;
+    CHECK_HR(IDirectInput_CreateDevice(d7, &GUID_SysKeyboard, &kb, NULL), DI_OK);
+    if (kb) {
+        IDirectInputDevice8A *k8 = NULL; IDirectInputDevice7A *k7 = NULL;
+        CHECK_HR(IDirectInputDevice_QueryInterface(kb, &IID_IDirectInputDevice8A, (void **)&k8), E_NOINTERFACE);
+        CHECK_HR(IDirectInputDevice_QueryInterface(kb, &IID_IDirectInputDevice7A, (void **)&k7), S_OK);
+        DIDEVCAPS caps = { sizeof caps };
+        CHECK_HR(IDirectInputDevice_GetCapabilities(kb, &caps), DI_OK);
+        CHECK(GET_DIDEVICE_TYPE(caps.dwDevType) == DIDEVTYPE_KEYBOARD);
+        if (k7) IDirectInputDevice7_Release(k7);
+        IDirectInputDevice_Release(kb);
+    }
+    if (v7) {
+        IDirectInputDevice7W *dw = NULL;
+        CHECK_HR(IDirectInput7_CreateDeviceEx(v7, &GUID_SysMouse, &IID_IDirectInputDevice7W, (void **)&dw, NULL), DI_OK);
+        if (dw) IDirectInputDevice7_Release(dw);
+        CHECK_HR(IDirectInput7_CreateDeviceEx(v7, &GUID_SysMouse, &IID_IDirectInputDevice8W, (void **)&dw, NULL), E_NOINTERFACE);
+        IDirectInput7_Release(v7);
+    }
+    enum_count = enum_kbd = 0;
+    CHECK_HR(IDirectInput_EnumDevices(d7, DIDEVTYPE_KEYBOARD, (LPDIENUMDEVICESCALLBACKA)count_devices, NULL, 0), DI_OK);
+    CHECK(enum_count == 1 && enum_kbd == 1);
+    CHECK_HR(IDirectInput_EnumDevices(d7, 9, (LPDIENUMDEVICESCALLBACKA)count_devices, NULL, 0), DIERR_INVALIDPARAM);
+    IDirectInput_Release(d7);
+    IDirectInputW *dw7 = NULL;
+    CHECK_HR(DirectInputCreateW(inst, 0x0500, &dw7, NULL), DI_OK);
+    if (dw7) {
+        enum_stop_calls = 0;
+        CHECK_HR(IDirectInput_EnumDevices(dw7, 0, count_devices_w, NULL, 0), DI_OK);
+        CHECK(enum_stop_calls == 1);
+        IDirectInput_Release(dw7);
+    }
+}
+
+int main(void)
+{
+    inst = GetModuleHandleA(NULL);
+    test_create();
+    IDirectInput8A *di = NULL;
+    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, NULL), DI_OK);
+    if (di) {
+        test_enum(di);
+        test_keyboard(di);
+        test_mouse(di);
+        test_joystick(di);
+        IDirectInput8_Release(di);
+    }
+    test_dinput7();
+    if (!fails) printf("DINPUT OK\n");
+    return fails;
+}

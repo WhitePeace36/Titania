@@ -121,6 +121,9 @@ fi
 PADDIR=$(mktemp -d)
 run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_pad.py $PADDIR & TITANIA_INPUT_DIR=$PADDIR ../titania xinput.exe; wait"
 rm -rf "$PADDIR"
+JOYDIR=$(mktemp -d)
+run "dinput (DirectInput 8/7: keyboard and mouse via SendInput, a synthetic flight stick, force feedback)" "DINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR & TITANIA_STRICT=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe; wait"
+rm -rf "$JOYDIR"
 # a real kernel pad through /dev/uinput (evdev ioctls, udev hotplug, FF upload); needs
 # write access to /dev/uinput, e.g. `sudo setfacl -m u:$USER:rw /dev/uinput`
 if [ -w /dev/uinput ]; then

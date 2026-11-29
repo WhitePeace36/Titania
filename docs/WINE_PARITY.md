@@ -55,6 +55,12 @@ COM activation: in-process servers registered in HKCU/HKLM `Software\Classes\CLS
 aggregation, CoFreeUnusedLibraries), `CoRegisterClassObject` per apartment (revoked with it),
 `CoLockObjectExternal`, MTA usage cookies, `CreateBindCtx` and a process-wide running object table.
 Before, only Titania's builtin classes could be created.
+DirectInput 8 and 7 (dinput8.dll, dinput.dll; fallback builtins so mod proxies still load): keyboard
+and mouse from Titania's Wayland input, joysticks/gamepads/wheels/flight sticks from evdev through the
+joystick layer shared with XInput, every data format, buffered data, properties, cooperative levels,
+event notification and evdev force feedback (constant, ramp, periodic, conditions). `SendInput`,
+`keybd_event` and `mouse_event` were fakes; injected input now takes the path of real input (messages,
+raw input, DirectInput). Action mapping (`BuildActionMap` and friends) is not implemented.
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol

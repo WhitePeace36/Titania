@@ -1047,7 +1047,8 @@ static __thread DWORD last_msg_time;   /* GetMessageTime/GetMessagePos: the last
 static __thread POINT last_msg_pt;
 static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
-static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return 0; }
+static ULONG_PTR injected_extra;                      /* dwExtraInfo of the last SendInput event (GetMessageExtraInfo) */
+static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return (LPARAM)injected_extra; }
 
 static WINAPI BOOL tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
@@ -1276,10 +1277,15 @@ static void post_raw(RAWINPUT *ri)
     queue_post(t->thread, t->hwnd, WM_INPUT, 0 /* RIM_INPUT */, (LPARAM)h);
 }
 
+void tt_dinput_keyboard(unsigned dik, bool down);                     /* dinput.cpp */
+void tt_dinput_mouse_move(double dx, double dy);
+void tt_dinput_mouse_button(int b, bool down);
+void tt_dinput_mouse_wheel(int delta);
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)
 {
     if (evdev >= 256) return;
     uint8_t vk = keymap_tab[evdev].vk, scan = keymap_tab[evdev].scan, ext = keymap_tab[evdev].ext;
+    if (scan && !repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
     /* layout-aware VK for letters/digits from the keysym of level 0 (AZERTY etc.) */
     if (sym >= 'a' && sym <= 'z') vk = (uint8_t)(sym - 'a' + 'A');
     else if (sym >= '0' && sym <= '9' && evdev >= 2 && evdev <= 11) vk = (uint8_t)sym;
@@ -1353,6 +1359,7 @@ void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
 }
 void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy)
 {
+    tt_dinput_mouse_move(udx, udy);                                    /* DirectInput reports unaccelerated motion */
     if (raw_mouse) {
         /* raw input is unaccelerated, integer counts; keep fractional remainders */
         raw_acc_x += udx; raw_acc_y += udy;
@@ -1384,11 +1391,13 @@ void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
     default: return;
     }
     if (down) key_state[vk] |= 0x80; else key_state[vk] &= ~0x80;
+    tt_dinput_mouse_button((int)(button - 0x110), down);
     if (raw_mouse) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = raw_flag; post_raw(&ri); }
     post_mouse(w, msg, extra);
 }
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
 {
+    if (!horizontal) tt_dinput_mouse_wheel(value120);
     if (raw_mouse) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
     tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;
     if (!t) return;
@@ -1398,13 +1407,19 @@ void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
 
 /* ------------------------------------------------------------------ input state APIs */
 
+static bool dinput_exclusive_mouse;
 static void update_pointer_mode(void)
 {
     /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor */
     bool lock = show_cursor_count < 0 || current_cursor == NULL;
     lock = lock && (clip_active || pointer_locked) && active_hwnd;
+    lock = lock || (dinput_exclusive_mouse && active_hwnd);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
     if (lock != pointer_locked) { pointer_locked = lock; tt_wl_pointer_lock(lock); }
 }
+
+/* for DirectInput: the active top-level window (read from the input thread too) and exclusive mouse mode */
+HWND tt_user_active_window(void) { return __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED); }
+void tt_user_dinput_exclusive_mouse(bool on) { dinput_exclusive_mouse = on; update_pointer_mode(); }
 
 static WINAPI SHORT tt_GetAsyncKeyState(int vk) { return (vk >= 0 && vk < 256 && (key_state[vk] & 0x80)) ? (SHORT)0x8000 : 0; }
 static WINAPI SHORT tt_GetKeyState(int vk) { if (vk < 0 || vk >= 256) return 0; return (SHORT)(((key_state[vk] & 0x80) ? 0xFF80 : 0) | (key_state[vk] & 1)); }
@@ -1660,9 +1675,112 @@ static WINAPI LRESULT tt_DefRawInputProc(void *p, int n, UINT h) { (void)p; (voi
 static WINAPI BOOL tt_TrackMouseEvent(void *t) { (void)t; return TRUE; }
 static WINAPI UINT tt_GetDoubleClickTime(void) { return 500; }
 static WINAPI BOOL tt_SwapMouseButton(BOOL s) { (void)s; return FALSE; }
-static WINAPI void tt_mouse_event(DWORD f, DWORD x, DWORD y, DWORD d, ULONG_PTR e) { (void)f; (void)x; (void)y; (void)d; (void)e; }
-static WINAPI void tt_keybd_event(BYTE vk, BYTE scan, DWORD f, ULONG_PTR e) { (void)vk; (void)scan; (void)f; (void)e; }
-static WINAPI UINT tt_SendInput(UINT n, void *in, int sz) { (void)in; (void)sz; TT_FIXME("SendInput\n"); return n; }
+/* SendInput: injected events take the path of real input (window messages, raw input, DirectInput) */
+struct KEYBDINPUT_ { WORD wVk, wScan; DWORD dwFlags, time; ULONG_PTR dwExtraInfo; };
+struct MOUSEINPUT_ { LONG dx, dy; DWORD mouseData, dwFlags, time; ULONG_PTR dwExtraInfo; };
+struct INPUT_ { DWORD type; union { MOUSEINPUT_ mi; KEYBDINPUT_ ki; struct { DWORD uMsg; WORD l, h; } hi; }; };
+static_assert(sizeof(INPUT_) == (TT_64 ? 40 : 28));
+static void inject_key(const KEYBDINPUT_ &k)
+{
+    bool up = k.dwFlags & 0x2 /* KEYEVENTF_KEYUP */, ext = k.dwFlags & 0x1 /* EXTENDEDKEY */;
+    tt_window *w = tt_window_get(focus_hwnd);
+    if (!w) w = tt_window_get(active_hwnd);
+    if (k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) {       /* VK_PACKET carrying a UTF-16 unit */
+        if (!w) return;
+        LPARAM lp = 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0);
+        queue_post(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, 0xE7, lp);
+        if (!up) queue_post(w->thread, w->hwnd, WM_CHAR, k.wScan, lp);
+        return;
+    }
+    int evdev = -1;
+    if (k.dwFlags & 0x8 /* KEYEVENTF_SCANCODE */) {
+        uint8_t sc = (uint8_t)k.wScan; bool e = ext || (k.wScan & 0xFF00) == 0xE000;
+        for (int i = 0; i < 256 && evdev < 0; i++) if (keymap_tab[i].scan == sc && !!keymap_tab[i].ext == e && keymap_tab[i].vk) evdev = i;
+    } else {
+        WORD vk = k.wVk;
+        if (vk == 0x10) vk = 0xA0;                           /* generic modifiers: the left key, or the right one when extended */
+        else if (vk == 0x11) vk = ext ? 0xA3 : 0xA2;
+        else if (vk == 0x12) vk = ext ? 0xA5 : 0xA4;
+        for (int i = 0; i < 256 && evdev < 0; i++) if (keymap_tab[i].vk == vk && (!ext || keymap_tab[i].ext)) evdev = i;
+        for (int i = 0; i < 256 && evdev < 0; i++) if (keymap_tab[i].vk == vk) evdev = i;
+    }
+    if (evdev < 0) {                                         /* no physical key (VK_BROWSER_* and friends): messages only */
+        if (k.wVk && k.wVk < 256) { if (up) key_state[k.wVk] &= ~0x80; else key_state[k.wVk] |= 0x80; }
+        if (w && k.wVk) queue_post(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
+        return;
+    }
+    uint8_t vk = keymap_tab[evdev].vk;
+    uint32_t sym = 0, ch = 0;
+    bool shift = (key_state[0x10] & 0x80) != 0, caps = key_state[0x14] & 1;
+    if (vk >= 'A' && vk <= 'Z') { sym = (uint32_t)(vk - 'A' + 'a'); ch = (shift != caps) ? vk : sym; }
+    else if (vk >= '0' && vk <= '9') { sym = vk; ch = shift ? 0 : vk; }
+    else if (vk == 0x20) ch = ' ';
+    else if (vk == 0x0D) ch = '\r';
+    else if (vk == 0x09) ch = '\t';
+    else if (vk == 0x08) ch = 8;
+    else if (vk == 0x1B) ch = 0x1B;
+    else if (vk >= 0x60 && vk <= 0x69 && (key_state[0x90] & 1)) ch = (uint32_t)('0' + vk - 0x60);
+    bool was = key_state[vk] & 0x80;
+    tt_user_on_key(w, (uint32_t)evdev, !up, sym, ch, !up && was);
+}
+static void inject_mouse(const MOUSEINPUT_ &m)
+{
+    DWORD f = m.dwFlags;
+    tt_window *w = tt_window_get(capture_hwnd);
+    if (!w) w = pointer_window;
+    if (!w) w = tt_window_get(active_hwnd);
+    if (f & 0x1 /* MOUSEEVENTF_MOVE */) {
+        LONG nx, ny;
+        if (f & 0x8000 /* ABSOLUTE */) {                    /* 0..65535 across the primary monitor or the virtual desktop */
+            RECT r;
+            if (f & 0x4000 /* VIRTUALDESK */) { r.left = r.top = 0x7FFFFFFF; r.right = r.bottom = -0x7FFFFFFF - 1;
+                for (int i = 0; i < tt_wl_monitor_count(); i++) { RECT mr = monitor_rect(i); if (mr.left < r.left) r.left = mr.left; if (mr.top < r.top) r.top = mr.top; if (mr.right > r.right) r.right = mr.right; if (mr.bottom > r.bottom) r.bottom = mr.bottom; } }
+            else r = monitor_rect(0);
+            nx = r.left + (LONG)(((long long)m.dx * (r.right - r.left) + 32768) / 65536);
+            ny = r.top + (LONG)(((long long)m.dy * (r.bottom - r.top) + 32768) / 65536);
+        } else { nx = cursor_pos.x + m.dx; ny = cursor_pos.y + m.dy; }
+        LONG ddx = (f & 0x8000) ? nx - cursor_pos.x : m.dx, ddy = (f & 0x8000) ? ny - cursor_pos.y : m.dy;
+        if (w) { LONG ox, oy; client_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
+        else { vcur_x = nx; vcur_y = ny; clamp_clip(); cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y; }
+        tt_dinput_mouse_move(ddx, ddy);
+        if (raw_mouse && (ddx || ddy)) {
+            RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
+            ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
+            ri.d.mouse.lLastX = (f & 0x8000) ? m.dx : ddx; ri.d.mouse.lLastY = (f & 0x8000) ? m.dy : ddy;
+            post_raw(&ri);
+        }
+    }
+    static const struct { DWORD flag; uint32_t button; bool down; } buttons[] = {
+        { 0x2, 0x110, true }, { 0x4, 0x110, false }, { 0x8, 0x111, true }, { 0x10, 0x111, false }, { 0x20, 0x112, true }, { 0x40, 0x112, false } };
+    for (auto &b : buttons) if (f & b.flag) tt_user_on_pointer_button(w, b.button, b.down);
+    if (f & (0x80 | 0x100)) {                                /* XBUTTONDOWN / XBUTTONUP: mouseData says which */
+        if (m.mouseData & 1) tt_user_on_pointer_button(w, 0x113, f & 0x80);
+        if (m.mouseData & 2) tt_user_on_pointer_button(w, 0x114, f & 0x80);
+    }
+    if (f & 0x800) tt_user_on_pointer_axis(w, false, (int)m.mouseData);
+    if (f & 0x1000) tt_user_on_pointer_axis(w, true, (int)m.mouseData);
+}
+static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
+{
+    if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!in) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    for (UINT i = 0; i < n; i++) {
+        if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; inject_key(in[i].ki); }
+        else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; inject_mouse(in[i].mi); }
+        /* INPUT_HARDWARE: no device-specific messages to deliver */
+    }
+    return n;
+}
+static WINAPI void tt_keybd_event(BYTE vk, BYTE scan, DWORD f, ULONG_PTR e)
+{
+    INPUT_ i = {}; i.type = 1; i.ki.wVk = vk; i.ki.wScan = scan; i.ki.dwFlags = f; i.ki.dwExtraInfo = e;
+    tt_SendInput(1, &i, sizeof i);
+}
+static WINAPI void tt_mouse_event(DWORD f, DWORD x, DWORD y, DWORD d, ULONG_PTR e)
+{
+    INPUT_ i = {}; i.type = 0; i.mi.dx = (LONG)x; i.mi.dy = (LONG)y; i.mi.mouseData = d; i.mi.dwFlags = f; i.mi.dwExtraInfo = e;
+    tt_SendInput(1, &i, sizeof i);
+}
 static WINAPI BOOL tt_BlockInput(BOOL b) { (void)b; return TRUE; }
 
 /* ------------------------------------------------------------------ monitors & display modes */

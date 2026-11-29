@@ -50,15 +50,6 @@ static WINAPI HRESULT tt_DCompositionCreateDevice(void *dxgi_device, const GUID 
     return E_NOTIMPL_;
 }
 
-/* dinput8: no DirectInput yet (keyboard and mouse come through window messages and raw input,
- * gamepads through XInput); DIERR_UNSUPPORTED-style failure so programs fall back */
-static WINAPI HRESULT tt_DirectInput8Create(HINSTANCE inst, DWORD version, const GUID *iid, void **out, void *outer)
-{
-    (void)inst; (void)version; (void)iid; (void)outer;
-    if (out) *out = NULL;
-    return E_NOTIMPL_;
-}
-TT_EXPORTS("dinput8", hresult_dinput8, TT_X(DirectInput8Create))
 TT_EXPORTS("dcomp", hresult_dcomp, TT_X(DCompositionCreateDevice), { "DCompositionCreateDevice2", (void *)tt_DCompositionCreateDevice },
     { "DCompositionCreateDevice3", (void *)tt_DCompositionCreateDevice })
 TT_EXPORTS("kernel32", hresult_winrt, TT_X(RoGetActivationFactory), TT_X(RoOriginateLanguageException))
