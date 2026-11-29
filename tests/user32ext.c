@@ -223,6 +223,23 @@ int main(void)
         DestroyWindow(d1); DestroyWindow(d2);
     }
 
+    /* LockWindowUpdate (Notepad++): one window at a time */
+    {
+        WNDCLASSW lc = { 0 };
+        lc.lpfnWndProc = DefWindowProcW; lc.hInstance = inst; lc.lpszClassName = L"lockupd";
+        RegisterClassW(&lc);
+        HWND a = CreateWindowW(L"lockupd", L"a", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, inst, NULL);
+        HWND b = CreateWindowW(L"lockupd", L"b", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, inst, NULL);
+        CHECK(LockWindowUpdate(a));
+        CHECK(!LockWindowUpdate(b));   /* a is locked */
+        CHECK(LockWindowUpdate(NULL));
+        CHECK(LockWindowUpdate(b) && LockWindowUpdate(NULL));
+        SetLastError(0);
+        CHECK(!LockWindowUpdate((HWND)(ULONG_PTR)0xdead) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        CHECK(LockWindowUpdate(NULL));   /* nothing locked */
+        DestroyWindow(a); DestroyWindow(b);
+    }
+    DisableProcessWindowsGhosting();   /* Godot: no return value, nothing to break */
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

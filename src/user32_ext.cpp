@@ -220,7 +220,34 @@ static WINAPI HANDLE tt_DdeClientTransaction(void *data, DWORD n, HANDLE conv, H
 /* drawing helpers: they draw through gdi32, whose device contexts are still placeholders */
 static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags) { (void)dc; (void)flags; return tt_window_get(h) != nullptr; }
 
+/* LockWindowUpdate: one window at a time; unlocking repaints it (painting is not suppressed while it
+ * is locked: Titania's windows are double-buffered, the final state is what shows) */
+static pthread_mutex_t lock_update_lock = PTHREAD_MUTEX_INITIALIZER;
+static HWND locked_window;
+static WINAPI BOOL tt_LockWindowUpdate(HWND h)
+{
+    auto set_error = k32<void (WINAPI *)(DWORD)>("SetLastError");
+    pthread_mutex_lock(&lock_update_lock);
+    if (!h) {
+        HWND was = locked_window;
+        locked_window = nullptr;
+        pthread_mutex_unlock(&lock_update_lock);
+        if (was && tt_window_get(was))
+            u32<BOOL (WINAPI *)(HWND, const RECT *, void *, UINT)>("RedrawWindow")(was, nullptr, nullptr, 0x0001 | 0x0004 | 0x0080 | 0x0400);   /* INVALIDATE|ERASE|ALLCHILDREN|FRAME */
+        return TRUE;
+    }
+    if (!tt_window_get(h)) { pthread_mutex_unlock(&lock_update_lock); set_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    if (locked_window && tt_window_get(locked_window)) { pthread_mutex_unlock(&lock_update_lock); return FALSE; }   /* another window is locked */
+    locked_window = h;
+    pthread_mutex_unlock(&lock_update_lock);
+    return TRUE;
+}
+/* Windows replaces a hung window with a "not responding" ghost unless the process opts out; Titania
+ * never ghosts windows (the compositor decides how to show a hung client), so there is nothing to turn off */
+static WINAPI void tt_DisableProcessWindowsGhosting(void) {}
+
 TT_EXPORTS("user32", user32_ext,
+    TT_X(LockWindowUpdate), TT_X(DisableProcessWindowsGhosting),
     TT_X(LoadStringW), TT_X(LoadStringA),
     TT_X(LoadAcceleratorsW), TT_X(LoadAcceleratorsA), TT_X(CreateAcceleratorTableW), TT_X(DestroyAcceleratorTable), TT_X(CopyAcceleratorTableW),
     TT_X(TranslateAcceleratorW), { "TranslateAccelerator", (void *)tt_TranslateAcceleratorW }, { "TranslateAcceleratorA", (void *)tt_TranslateAcceleratorW },
