@@ -121,6 +121,18 @@ template <class C> void string_destroy(basic_string<C> *s)
 
 /* builtin functions of other DLLs */
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+/* ... looked up once: the export tables are fixed after startup. The slow path is a separate ms_abi
+ * function, so exports using this do not spill xmm6-15 for a SysV call (ARCHITECTURE.md §2). */
+WINAPI void *lookup_slow(void **slot, const char *dll, const char *name);
+inline void *cached_api(void **slot, const char *dll, const char *name)
+{
+    void *f = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    return f ? f : lookup_slow(slot, dll, name);
+}
+#define MSVCP_API(dll, name, ...) ({ static void *slot_; (__VA_ARGS__)msvcp::cached_api(&slot_, dll, name); })
+/* the _Lockit locks (0 locale, 2 stream, ...) */
+WINAPI void lockit_enter(int kind);
+WINAPI void lockit_leave(int kind);
 
 /* ---- decorated export names for the three character types of the STL ----
  * '#' stands for the element type: D (char), _W (wchar_t) or G (unsigned short), '%' for its int_type
@@ -179,6 +191,8 @@ static_assert(sizeof(locinfo) == 104 && sizeof(locimp) == 56 && sizeof(locale_ob
 enum { CAT_COLLATE = 1, CAT_CTYPE = 2, CAT_MONETARY = 3, CAT_NUMERIC = 4, CAT_TIME = 5, CAT_MESSAGES = 6 };
 enum { M_COLLATE = 1, M_CTYPE = 2, M_MONETARY = 4, M_NUMERIC = 8, M_TIME = 0x10, M_MESSAGES = 0x20, M_ALL = 0x3f };
 
+WINAPI size_t locale_id_index(locale_id *id);                 /* locale::id::operator size_t */
+WINAPI locimp *global_locimp_get();                            /* locale::_Getgloballocale */
 void facet_incref(facet *f);
 void facet_decref_delete(facet *f);                           /* delete f->_Decref() */
 locale_obj *locale_new_copy(const locale_obj *l);              /* new locale(*l) (ios_base's _Ploc) */

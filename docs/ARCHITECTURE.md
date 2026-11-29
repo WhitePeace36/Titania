@@ -339,8 +339,20 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
 covers LLP64-correct printf/scanf (including `__stdio_common_*`), msvcrt's 48-byte `FILE`
 and 20-entry `_iob` (mingw's `_lock_file` depends on both), startup and exit tables,
 16-bit `wchar_t` string functions, and `ms_abi` libm wrappers (libm clobbers xmm6–15).
-MSVC-built games usually also need `vcruntime140`/`msvcp140`; the native Microsoft
-redistributable DLLs load as ordinary PE modules, and builtin versions are on the roadmap.
+MSVC-built games usually also need `vcruntime140`/`msvcp140`. Both are fallback builtins: a copy
+shipped with the program (or in `TITANIA_DLL_PATH`, the prefix) still loads as an ordinary PE module.
+
+The builtin msvcp140 (x86-64; `src/msvcp*.cpp`, with msvcp140_1, msvcp140_atomic_wait and
+msvcp140_codecvt_ids) covers the STL's exception throwers, `exception_ptr`, error categories, the C
+threads layer under `std::mutex`/`condition_variable`/`thread`, locales and facets, and iostreams.
+The headers inline much of this, so every object has Microsoft's layout: `_Locimp`'s facet vector,
+`ctype`'s table, the streams' vbtables and vtordisp fields, and MSVC's hidden "construct the virtual
+base" constructor argument. Exceptions it throws (`std::length_error`, `ios_base::failure`, ...) carry
+MSVC RTTI built at first use relative to Titania's ELF image. Builtin frames have no unwind data, so
+a throwing export is an assembly entry that raises with its caller's context; exports that throw only
+sometimes run behind generated guard stubs that raise after the call returns. Only the "C" locale
+exists. `tests/msvcp.cpp` is compiled by clang for `x86_64-pc-windows-msvc` against declarations
+modelled on Microsoft's headers, so decorated names, vtable order and layouts come from the compiler.
 
 ## 10. Registry (`src/registry.cpp`)
 

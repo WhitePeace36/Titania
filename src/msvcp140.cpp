@@ -880,6 +880,16 @@ LONG init_locks_refs;
 } // namespace
 static WINAPI void tt_Lockit_ctor_static(int kind) { kern().EnterCriticalSection(lockit_lock(kind)); }
 static WINAPI void tt_Lockit_dtor_static(int kind) { kern().LeaveCriticalSection(lockit_lock(kind)); }
+namespace msvcp {
+WINAPI void lockit_enter(int kind) { tt_Lockit_ctor_static(kind); }
+WINAPI void lockit_leave(int kind) { tt_Lockit_dtor_static(kind); }
+__attribute__((noinline)) WINAPI void *lookup_slow(void **slot, const char *dll, const char *name)
+{
+    void *f = tt_builtin_lookup(dll, name);
+    __atomic_store_n(slot, f, __ATOMIC_RELAXED);
+    return f;
+}
+}
 static WINAPI void tt_Lockit_ctor_kind(lockit *l, int kind) { l->type = (unsigned)kind < MAX_LOCK ? kind : 0; tt_Lockit_ctor_static(l->type); }
 static WINAPI void tt_Lockit_ctor_this(lockit *l) { tt_Lockit_ctor_kind(l, 0); }
 static WINAPI void tt_Lockit_dtor_this(lockit *l) { tt_Lockit_dtor_static(l->type); }

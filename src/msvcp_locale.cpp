@@ -24,8 +24,8 @@ namespace {
 void *crt_malloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
 void crt_free(void *p) { tt_heap_free(p); }
 template <class T> T *crt_new() { return (T *)tt_heap_alloc(sizeof(T), true); }
-void lock_locale() { api<void (WINAPI *)(int)>("msvcp140", "?_Lockit_ctor@_Lockit@std@@SAXH@Z")(0); }
-void unlock_locale() { api<void (WINAPI *)(int)>("msvcp140", "?_Lockit_dtor@_Lockit@std@@SAXH@Z")(0); }
+inline void lock_locale() { lockit_enter(0); }
+inline void unlock_locale() { lockit_leave(0); }
 template <class C> size_t slen(const C *s) { size_t n = 0; while (s[n]) n++; return n; }
 WINAPI void purecall_(void) { tt_log("msvcp140: pure virtual function call\n"); abort(); }
 }
@@ -54,7 +54,7 @@ template <class C> static WINAPI bool yarn_empty(const yarn<C> *y) { return !y->
 /* ------------------------------------------------------------------ the C helpers */
 namespace {
 /* Windows' "C" locale classification for bytes (_pctype) */
-const short *c_table() { return (const short *)api<const WORD *(CDECL *)(void)>("msvcrt", "__pctype_func")(); }
+const short *c_table() { return (const short *)MSVCP_API("msvcrt", "__pctype_func", const WORD *(CDECL *)(void))(); }
 constexpr int WEOF_ = 0xFFFF;
 }
 struct collvec { uint32_t page; char16_t *name; };
@@ -83,7 +83,7 @@ static WINAPI char16_t tt_Towupper(char16_t c, const ctypevec *) { return c >= '
 /* wide classification is Unicode (iswctype) */
 static WINAPI short tt_Getwctype(char16_t c, const ctypevec *)
 {
-    auto isw = api<int (CDECL *)(char16_t, WORD)>("msvcrt", "iswctype");
+    auto isw = MSVCP_API("msvcrt", "iswctype", int (CDECL *)(char16_t, WORD));
     return (short)isw(c, 0x1ff);
 }
 static WINAPI const char16_t *tt_Getwctypes(const char16_t *first, const char16_t *last, short *dest, const ctypevec *cv)
@@ -104,7 +104,7 @@ static WINAPI int tt_Mbrtowc(char16_t *dst, const char *src, size_t n, mbstate *
 static WINAPI int tt_Wcrtomb(char *dst, char16_t c, mbstate *st, const cvtvec *)
 {
     (void)st;
-    if (c > 0xFF) { *api<int *(CDECL *)(void)>("msvcrt", "_errno")() = 42; /* EILSEQ */ return -1; }
+    if (c > 0xFF) { *MSVCP_API("msvcrt", "_errno", int *(CDECL *)(void))() = 42; /* EILSEQ */ return -1; }
     *dst = (char)c;
     return 1;
 }
@@ -336,6 +336,10 @@ static WINAPI locimp *tt_New_Locimp_copy(const locimp *o)
     return l;
 }
 static WINAPI locimp *tt_Getgloballocale(void) { return __atomic_load_n(&global_locimp, __ATOMIC_ACQUIRE); }
+namespace msvcp {
+WINAPI size_t locale_id_index(locale_id *id) { return tt_id_value(id); }
+WINAPI locimp *global_locimp_get() { return tt_Getgloballocale(); }
+}
 static WINAPI void tt_Setgloballocale(void *p) { __atomic_store_n(&global_locimp, (locimp *)p, __ATOMIC_RELEASE); }
 static WINAPI locimp *tt_locale_Init(bool incref)
 {

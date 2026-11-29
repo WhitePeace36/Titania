@@ -28,8 +28,8 @@ using namespace msvcp;
 namespace {
 void crt_free(void *p) { tt_heap_free(p); }
 template <class T> T *crt_new() { return (T *)tt_heap_alloc(sizeof(T), true); }
-void lock_stream() { api<void (WINAPI *)(int)>("msvcp140", "?_Lockit_ctor@_Lockit@std@@SAXH@Z")(2 /* _LOCK_STREAM */); }
-void unlock_stream() { api<void (WINAPI *)(int)>("msvcp140", "?_Lockit_dtor@_Lockit@std@@SAXH@Z")(2); }
+inline void lock_stream() { lockit_enter(2 /* _LOCK_STREAM */); }
+inline void unlock_stream() { lockit_leave(2); }
 struct fpos { int64_t off; int64_t fpos_; mbstate state; };
 constexpr int64_t BADOFF = -1;
 template <class C> size_t slen(const C *s) { size_t n = 0; while (s[n]) n++; return n; }
@@ -45,7 +45,7 @@ enum { NP_PTR = 3, NP_LDOUBLE, NP_DOUBLE, NP_UINT64, NP_INT64, NP_ULONG, NP_LONG
 /* numpunct's vftable slots */
 enum { NPU_DP = 3, NPU_SEP, NPU_GROUPING, NPU_FALSE, NPU_TRUE };
 typedef int (CDECL *snprintf_t)(char *, size_t, const char *, ...);
-snprintf_t crt_snprintf() { return api<snprintf_t>("msvcrt", "_snprintf"); }
+inline snprintf_t crt_snprintf() { return MSVCP_API("msvcrt", "_snprintf", snprintf_t); }
 
 template <class C> void put_char(ostreambuf_iter<C> *it, C c)
 {
@@ -484,12 +484,12 @@ template <class C> const facet *use_num_get(const locale_obj *loc);
 }
 static const facet *find_facet(const locale_obj *loc, locale_id *id, facet **cache, facet *(*make)(const char *))
 {
-    size_t i = api<size_t (WINAPI *)(locale_id *)>("msvcp140", "??Bid@locale@std@@QEAA_KXZ")(id);
+    size_t i = locale_id_index(id);
     lock_stream();
     const locimp *l = loc->ptr;
     const facet *f = i < l->count ? l->vec[i] : nullptr;
     if (!f && l->xparent) {
-        const locimp *g = api<const locimp *(WINAPI *)(void)>("msvcp140", "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ")();
+        const locimp *g = global_locimp_get();
         f = g && i < g->count ? g->vec[i] : nullptr;
     }
     if (!f) {
@@ -1574,25 +1574,25 @@ template <class C> static WINAPI ostreambuf_iter<C> *time_put_put_pattern(const 
 namespace {
 /* unbuffered on the C runtime's FILE, so output interleaves with printf as with sync_with_stdio */
 template <class C> struct stdiobuf : sb_t<C> { int fd; int pushback; };
-void *crt_file(int fd) { return api<void *(CDECL *)(unsigned)>("msvcrt", "__acrt_iob_func")((unsigned)fd); }
+inline void *crt_file(int fd) { return MSVCP_API("msvcrt", "__acrt_iob_func", void *(CDECL *)(unsigned))((unsigned)fd); }
 }
 template <class C> static WINAPI eof_t<C> stdio_overflow(stdiobuf<C> *s, eof_t<C> c)
 {
     if (is_eof<C>(c)) return 0;
-    if (kind_of<C>() == 0) return api<int (CDECL *)(int, void *)>("msvcrt", "fputc")((unsigned char)c, crt_file(s->fd)) == -1 ? eofv<C>() : c;
-    return api<uint16_t (CDECL *)(uint16_t, void *)>("msvcrt", "fputwc")((uint16_t)c, crt_file(s->fd)) == 0xFFFF ? eofv<C>() : c;
+    if (kind_of<C>() == 0) return MSVCP_API("msvcrt", "fputc", int (CDECL *)(int, void *))((unsigned char)c, crt_file(s->fd)) == -1 ? eofv<C>() : c;
+    return MSVCP_API("msvcrt", "fputwc", uint16_t (CDECL *)(uint16_t, void *))((uint16_t)c, crt_file(s->fd)) == 0xFFFF ? eofv<C>() : c;
 }
 template <class C> static WINAPI int64_t stdio_xsputn(stdiobuf<C> *s, const C *p, int64_t n)
 {
-    if (kind_of<C>() == 0) return (int64_t)api<size_t (CDECL *)(const void *, size_t, size_t, void *)>("msvcrt", "fwrite")(p, 1, (size_t)n, crt_file(s->fd));
+    if (kind_of<C>() == 0) return (int64_t)MSVCP_API("msvcrt", "fwrite", size_t (CDECL *)(const void *, size_t, size_t, void *))(p, 1, (size_t)n, crt_file(s->fd));
     int64_t i = 0;
     for (; i < n; i++) if (is_eof<C>(stdio_overflow(s, chars<C>::to_int(p[i])))) break;
     return i;
 }
 template <class C> static eof_t<C> stdio_read(stdiobuf<C> *s)
 {
-    if (kind_of<C>() == 0) { int c = api<int (CDECL *)(void *)>("msvcrt", "fgetc")(crt_file(s->fd)); return c == -1 ? eofv<C>() : (eof_t<C>)c; }
-    uint16_t c = api<uint16_t (CDECL *)(void *)>("msvcrt", "fgetwc")(crt_file(s->fd));
+    if (kind_of<C>() == 0) { int c = MSVCP_API("msvcrt", "fgetc", int (CDECL *)(void *))(crt_file(s->fd)); return c == -1 ? eofv<C>() : (eof_t<C>)c; }
+    uint16_t c = MSVCP_API("msvcrt", "fgetwc", uint16_t (CDECL *)(void *))(crt_file(s->fd));
     return c == 0xFFFF ? eofv<C>() : (eof_t<C>)c;
 }
 template <class C> static WINAPI eof_t<C> stdio_uflow(stdiobuf<C> *s)
@@ -1611,7 +1611,7 @@ template <class C> static WINAPI eof_t<C> stdio_pbackfail(stdiobuf<C> *s, eof_t<
     s->pushback = (int)c;
     return c;
 }
-template <class C> static WINAPI int stdio_sync(stdiobuf<C> *s) { return api<int (CDECL *)(void *)>("msvcrt", "fflush")(crt_file(s->fd)) ? -1 : 0; }
+template <class C> static WINAPI int stdio_sync(stdiobuf<C> *s) { return MSVCP_API("msvcrt", "fflush", int (CDECL *)(void *))(crt_file(s->fd)) ? -1 : 0; }
 template <class C> static WINAPI void *stdio_vdtor(stdiobuf<C> *s, unsigned) { return s; }
 template <class C> struct stdio_class {
     static inline const void *vtable[16] = { nullptr, (const void *)stdio_vdtor<C>, (const void *)sb_Lock<C>, (const void *)sb_Unlock<C>,
