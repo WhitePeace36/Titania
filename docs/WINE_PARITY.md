@@ -69,6 +69,10 @@ FindWindowEx with parent, "after" and HWND_MESSAGE, WindowFromPoint and ChildWin
 (they returned the active window), GetLastActivePopup, TrackMouseEvent leave/hover (was a no-op),
 and injected mouse input goes to the window under the cursor.
 RegNotifyChangeKeyValue watches keys and subtrees (it returned success and never signalled).
+dbghelp: symbol handler with export symbols (PE exports, builtin entry points), module information,
+StackWalk64/StackWalkEx over the unwind tables (x64) or the EBP chain (x86), PE image helpers, and
+MiniDumpWriteDump writing real dumps (threads, stacks, modules with CodeView records, exception,
+user streams). Line numbers would need PDB/DWARF parsing.
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -95,7 +99,7 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 7. Locale data: GetLocaleInfo/number formats are en-US only; a real NLS table is its own project.
 8. waveIn needs capture endpoints in `src/audio.cpp`; MIDI needs a synthesiser (e.g. FluidSynth).
 9. Stubs that still fake success (`python3 gen/... stub scan` in this round's notes):
-   dbghelp `Sym*`/`StackWalk64`, `SetWindowRgn`, IME
+   `SetWindowRgn`, IME
    (`Imm*` on zwp_text_input_v3), file dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`; the
    xdg-desktop-portal is the Wayland way), setupapi/HID device enumeration.
 10. Loader: `FreeLibrary` only drops a reference; images are never unmapped and `DLL_PROCESS_DETACH`

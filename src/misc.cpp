@@ -692,13 +692,6 @@ static WINAPI BOOL tt_SetupDiGetDeviceInterfaceAlias(HANDLE set, void *iface, co
 }
 static WINAPI void tt_HidD_GetHidGuid(GUID *g) { memset(g, 0, sizeof *g); g->d1 = 0x4D1E55B2; g->d2 = 0xF16F; g->d3 = 0x11CF; }
 
-static WINAPI BOOL tt_SymInitialize(HANDLE p, LPCSTR s, BOOL i) { (void)p; (void)s; (void)i; return TRUE; }
-static WINAPI BOOL tt_SymCleanup(HANDLE p) { (void)p; return TRUE; }
-static WINAPI DWORD tt_SymSetOptions(DWORD o) { return o; }
-static WINAPI BOOL tt_SymFromAddr(HANDLE p, DWORD64 a, DWORD64 *d, void *s) { (void)p; (void)a; (void)d; (void)s; return FALSE; }
-static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE p, DWORD id, HANDLE f, int t, void *e, void *u, void *c) { (void)p; (void)id; (void)f; (void)t; (void)e; (void)u; (void)c; return FALSE; }
-static WINAPI BOOL tt_StackWalk64(DWORD m, HANDLE p, HANDLE t, void *f, void *c, void *r, void *fa, void *mb, void *tr) { (void)m; (void)p; (void)t; (void)f; (void)c; (void)r; (void)fa; (void)mb; (void)tr; return FALSE; }
-
 TT_EXPORTS("winmm", winmm,
     TT_X(timeBeginPeriod), TT_X(timeEndPeriod), TT_X(timeGetDevCaps), { "timeGetTime", (void *)tt_winmm_timeGetTime },
     TT_X(midiOutGetNumDevs), TT_X(joyGetNumDevs), TT_X(joyGetPosEx), TT_X(joyGetDevCapsW), TT_X(PlaySoundW), TT_X(timeSetEvent), TT_X(timeKillEvent))
@@ -712,8 +705,6 @@ TT_EXPORTS("imm32", imm32,
 TT_EXPORTS("setupapi", setupapi,
     TT_X(SetupDiGetClassDevsW), TT_X(SetupDiGetClassDevsA), TT_X(SetupDiEnumDeviceInterfaces), TT_X(SetupDiGetDeviceInterfaceDetailW), TT_X(SetupDiOpenDevRegKey),
     TT_X(SetupDiDestroyDeviceInfoList), TT_X(SetupDiEnumDeviceInfo), TT_X(SetupDiGetDeviceRegistryPropertyW), TT_X(SetupDiGetDeviceInterfaceAlias), TT_X(HidD_GetHidGuid))
-TT_EXPORTS("dbghelp", dbghelp,
-    TT_X(SymInitialize), TT_X(SymCleanup), TT_X(SymSetOptions), TT_X(SymFromAddr), TT_X(MiniDumpWriteDump), TT_X(StackWalk64))
 
 /* ------------------------------------------------------------------ kernel32/advapi32/msvcrt extras DXVK imports */
 

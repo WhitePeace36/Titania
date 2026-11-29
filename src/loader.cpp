@@ -85,6 +85,15 @@ char *tt_dll_path;   /* TITANIA_DLL_PATH */
 /* ------------------------------------------------------------------ builtin registry */
 
 void tt_register_exports(tt_export_table *t) { t->next = export_tables; export_tables = t; }
+/* the builtin export at exactly this address (dbghelp symbols for builtin functions) */
+const char *tt_builtin_symbol(const void *addr, const char **dll)
+{
+    if (!addr) return nullptr;
+    for (tt_export_table *t = export_tables; t; t = t->next)
+        for (size_t i = 0; i < t->count; i++)
+            if (t->exports[i].fn == addr && t->exports[i].name[0] != '#') { if (dll) *dll = t->dll; return t->exports[i].name; }
+    return nullptr;
+}
 
 /* Builtin DLLs: always provided by Titania, never loaded from disk. Others (d3d11, dxgi, d3d12,
  * msvcp140, ...) prefer a native PE file when one is found. Each builtin is served from a group

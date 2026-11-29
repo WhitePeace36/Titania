@@ -1086,7 +1086,9 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
 }
 /* IsBad*Ptr: probe with process_vm_readv on ourselves, which fails with EFAULT instead of faulting */
 #include <sys/uio.h>
-static bool readable(const void *p, size_t n)
+bool tt_mem_readable(const void *p, size_t n);
+static bool readable(const void *p, size_t n) { return tt_mem_readable(p, n); }
+bool tt_mem_readable(const void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;

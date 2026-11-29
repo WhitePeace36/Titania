@@ -378,6 +378,7 @@ typedef struct tt_export_table {
     struct tt_export_table *next;
 } tt_export_table;
 void tt_register_exports(tt_export_table *t);
+bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
 #define TT_X(n) { #n, (void *)tt_##n }
 #define TT_EXPORTS(dllname, tag, ...)                                                     \
     static const tt_export tt_exp_##tag[] = { __VA_ARGS__ };                                 \
