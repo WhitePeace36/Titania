@@ -337,11 +337,41 @@ static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
     return S_OK;
 }
 static WINAPI LONG tt_CoInitialize(void *r) { return tt_CoInitializeEx(r, 2); }
+void tt_com_revoke_apartment(long apt);                   /* com_runtime.cpp */
+/* the calling thread's apartment for class registrations: its STA (the thread id), the MTA (0, also
+ * implicitly while any thread keeps the MTA alive) or none (-1) */
+long tt_com_apartment(void)
+{
+    if (com_init && com_apt != APT_MTA) return (long)syscall(SYS_gettid);
+    return com_init || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) ? 0 : -1;
+}
 static WINAPI void tt_CoUninitialize(void)
 {
     if (!com_init || --com_init) return;
-    if (com_apt == APT_MTA) __atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL);
+    if (com_apt == APT_MTA) { if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0); }
+    else tt_com_revoke_apartment((long)syscall(SYS_gettid));
     com_apt = -1;
+}
+/* CoIncrementMTAUsage keeps the MTA alive for threads that never call CoInitializeEx */
+struct mta_cookie { DWORD magic; };
+static WINAPI LONG tt_CoIncrementMTAUsage(void **cookie)
+{
+    if (!cookie) return E_INVALIDARG;
+    mta_cookie *c = (mta_cookie *)tt_heap_alloc(sizeof *c, false);
+    if (!c) return E_OUTOFMEMORY;
+    c->magic = 0x4d544143;
+    __atomic_add_fetch(&mta_users, 1, __ATOMIC_ACQ_REL);
+    *cookie = c;
+    return S_OK;
+}
+static WINAPI LONG tt_CoDecrementMTAUsage(void *cookie)
+{
+    mta_cookie *c = (mta_cookie *)cookie;
+    if (!c || c->magic != 0x4d544143) return E_INVALIDARG;
+    c->magic = 0;
+    tt_heap_free(c);
+    if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0);
+    return S_OK;
 }
 /* the calling thread's apartment; an uninitialised thread is in the implicit MTA when one exists */
 static int current_apartment(bool *implicit)
@@ -515,37 +545,13 @@ public:
 };
 }
 
-static WINAPI LONG tt_CoCreateInstance(const GUID *cls, void *outer, DWORD ctx, const GUID *iid, void **out)
+/* the class factory of a builtin class; CoGetClassObject/CoCreateInstance live in com_runtime.cpp */
+HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
-    (void)ctx;
-    if (!out) return E_POINTER;
-    if (outer) { *out = nullptr; return CLASS_E_NOAGGREGATION; }
-    return tt_com_create(*cls, *iid, out);
-}
-struct MULTI_QI { const GUID *iid; void *itf; HRESULT hr; };
-static WINAPI LONG tt_CoCreateInstanceEx(const GUID *cls, void *outer, DWORD ctx, void *si, DWORD n, MULTI_QI *r)
-{
-    (void)ctx; (void)si;
-    if (outer) return CLASS_E_NOAGGREGATION;
-    if (!n || !r) return E_INVALIDARG;
-    void *obj = nullptr;
-    HRESULT hr = tt_com_create(*cls, IID_IUnknown, &obj);
-    if (hr) { for (DWORD i = 0; i < n; i++) { r[i].itf = nullptr; r[i].hr = hr; } return hr; }
-    DWORD got = 0;
-    for (DWORD i = 0; i < n; i++) {
-        r[i].hr = ((tt::IUnknown *)obj)->QueryInterface(*r[i].iid, &r[i].itf);
-        if (!r[i].hr) got++;
-    }
-    ((tt::IUnknown *)obj)->Release();
-    return got == n ? S_OK : got ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
-}
-static WINAPI LONG tt_CoGetClassObject(const GUID *c, DWORD x, void *s, const GUID *i, void **o)
-{
-    (void)x; (void)s;
-    tt_com_class *cls = com_find(*c);
-    if (!cls) { *o = nullptr; return REGDB_E_CLASSNOTREG; }
+    tt_com_class *cls = com_find(clsid);
+    if (!cls) { *out = nullptr; return REGDB_E_CLASSNOTREG; }
     ClassFactory *f = new ClassFactory(cls);
-    HRESULT hr = f->QueryInterface(*i, o);
+    HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
 }
@@ -582,8 +588,8 @@ static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWOR
 static WINAPI LONG tt_CoRegisterMessageFilter(void *a, void **b) { (void)a; if (b) *b = NULL; return S_OK; }
 
 TT_EXPORTS("ole32", ole32,
-    TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(OleInitialize), TT_X(OleUninitialize), TT_X(CoCreateInstance),
-    TT_X(CoCreateInstanceEx), TT_X(CoGetClassObject), TT_X(CoTaskMemAlloc), TT_X(CoTaskMemRealloc), TT_X(CoTaskMemFree), TT_X(CoCreateGuid),
+    TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(OleInitialize), TT_X(OleUninitialize),
+    TT_X(CoIncrementMTAUsage), TT_X(CoDecrementMTAUsage), TT_X(CoTaskMemAlloc), TT_X(CoTaskMemRealloc), TT_X(CoTaskMemFree), TT_X(CoCreateGuid),
     TT_X(StringFromGUID2), TT_X(CLSIDFromString), { "IIDFromString", (void *)tt_CLSIDFromString }, TT_X(PropVariantClear),
     TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter))
 

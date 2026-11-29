@@ -51,6 +51,10 @@ RTTI (`__RTDynamicCast` honours the vfptr offset Wine ignores), `type_info` help
 undecorator, `std::exception` data, `__vcrt_*`. `tests/msvceh64.cpp` is clang-built MSVC-ABI code;
 `__CxxFrameHandler4` (MSVC 2019+ x64 default) follows the documented FH4 format but has not run against
 MSVC output yet (no FH4 binary on the test machines).
+COM activation: in-process servers registered in HKCU/HKLM `Software\Classes\CLSID` (TreatAs,
+aggregation, CoFreeUnusedLibraries), `CoRegisterClassObject` per apartment (revoked with it),
+`CoLockObjectExternal`, MTA usage cookies, `CreateBindCtx` and a process-wide running object table.
+Before, only Titania's builtin classes could be created.
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -80,4 +84,7 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
    `DrawIconEx`, `RegNotifyChangeKeyValue`, dbghelp `Sym*`/`StackWalk64`, `SetWindowRgn`, IME
    (`Imm*` on zwp_text_input_v3), file dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`; the
    xdg-desktop-portal is the Wayland way), setupapi/HID device enumeration.
-10. DirectDraw without D3D (2D ddraw): d7vk covers D3D7 only; a Titania ddraw for 2D is needed.
+10. Loader: `FreeLibrary` only drops a reference; images are never unmapped and `DLL_PROCESS_DETACH`
+    never runs for unloaded libraries (plugin reloads, CoFreeUnusedLibraries keep the image).
+    Out-of-process COM (`LocalServer32`) needs cross-process marshalling (rpcrt4 NDR, item 2).
+11. DirectDraw without D3D (2D ddraw): d7vk covers D3D7 only; a Titania ddraw for 2D is needed.

@@ -1,0 +1,655 @@
+/*
+ * COM activation and the object-binding runtime (ole32/combase):
+ *
+ *  - CoRegisterClassObject / CoRevokeClassObject / CoResumeClassObjects / CoSuspendClassObjects:
+ *    class objects a program publishes. Registrations belong to the apartment that made them and
+ *    die with it (CoUninitialize), as on Windows.
+ *  - CoGetClassObject / CoCreateInstance(Ex): registered class objects first, then Titania's builtin
+ *    classes, then in-process servers from the registry (HKCU, then HKLM Software\Classes\CLSID\
+ *    {clsid}\InprocServer32, honouring TreatAs), loaded with LoadLibraryExW and asked through
+ *    DllGetClassObject. Aggregation is passed through to the server's factory.
+ *    CoFreeUnusedLibraries(Ex) unloads servers whose DllCanUnloadNow agrees.
+ *  - CoLockObjectExternal, CreateBindCtx (IBindCtx with bound objects, bind options and the object
+ *    parameter table) and GetRunningObjectTable (a process-wide running object table).
+ *
+ * Out-of-process servers (LocalServer32) need cross-process marshalling, which Titania does not
+ * have: such classes fail with CO_E_SERVER_EXEC_FAILURE instead of looking unregistered.
+ */
+#include "titania.h"
+#include "com.h"
+#include <pthread.h>
+#include <vector>
+
+long tt_com_apartment(void);                                                       /* misc.cpp */
+HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+
+#define CO_E_NOTINITIALIZED       ((HRESULT)0x800401F0)
+#define CO_E_ERRORINDLL           ((HRESULT)0x800401F9)
+#define CO_E_OBJISREG             ((HRESULT)0x800401FC)
+#define CO_E_SERVER_EXEC_FAILURE  ((HRESULT)0x80080005)
+#define RPC_E_WRONG_THREAD        ((HRESULT)0x8001010E)
+#define MK_E_UNAVAILABLE          ((HRESULT)0x800401E3)
+#define MK_S_MONIKERALREADYREGISTERED ((HRESULT)0x000401E7)
+#define E_UNEXPECTED              ((HRESULT)0x8000FFFF)
+enum : DWORD { CLSCTX_INPROC_SERVER = 1, CLSCTX_INPROC_HANDLER = 2, CLSCTX_LOCAL_SERVER = 4, CLSCTX_REMOTE_SERVER = 0x10 };
+enum : DWORD { REGCLS_SINGLEUSE = 0, REGCLS_MULTIPLEUSE = 1, REGCLS_MULTI_SEPARATE = 2, REGCLS_SUSPENDED = 4 };
+typedef HANDLE HKEY;
+struct FILETIME { DWORD dwLowDateTime, dwHighDateTime; };
+static int wcs_cmp(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return (int)*a - (int)*b; }
+static HRESULT hresult_from_win32(DWORD e) { return e ? (HRESULT)((e & 0xFFFF) | 0x80070000u) : S_OK; }
+
+namespace {
+TT_GUID(IID_IBindCtx, 0x0000000e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IRunningObjectTable, 0x00000010, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnumMoniker, 0x00000102, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnumString, 0x00000101, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+}
+
+/* interfaces Titania calls on objects from programs: named namespace (see CLAUDE.md) */
+namespace ttcom {
+struct IClassFactory : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+struct IMoniker;
+struct IBindCtx;
+struct IEnumMoniker : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, IMoniker **out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumMoniker **out) = 0;
+};
+struct IMoniker : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *) = 0;                                     /* IPersist */
+    virtual HRESULT WINAPI IsDirty() = 0;                                              /* IPersistStream */
+    virtual HRESULT WINAPI Load(void *) = 0;
+    virtual HRESULT WINAPI Save(void *, BOOL) = 0;
+    virtual HRESULT WINAPI GetSizeMax(ULONGLONG *) = 0;
+    virtual HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI BindToStorage(IBindCtx *, IMoniker *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **) = 0;
+    virtual HRESULT WINAPI ComposeWith(IMoniker *, BOOL, IMoniker **) = 0;
+    virtual HRESULT WINAPI Enum(BOOL, IEnumMoniker **) = 0;
+    virtual HRESULT WINAPI IsEqual(IMoniker *other) = 0;
+    virtual HRESULT WINAPI Hash(DWORD *) = 0;
+    /* IsRunning, GetTimeOfLastChange, Inverse, CommonPrefixWith, RelativePathTo, GetDisplayName,
+     * ParseDisplayName, IsSystemMoniker follow; Titania does not call them */
+};
+struct BIND_OPTS3 {
+    DWORD cbStruct, grfFlags, grfMode, dwTickCountDeadline;                             /* BIND_OPTS */
+    DWORD dwTrackFlags, dwClassContext; DWORD locale; void *pServerInfo;               /* BIND_OPTS2 */
+    HWND hwnd;                                                                         /* BIND_OPTS3 */
+};
+struct IRunningObjectTable : tt::IUnknown {
+    virtual HRESULT WINAPI Register(DWORD flags, tt::IUnknown *obj, IMoniker *name, DWORD *cookie) = 0;
+    virtual HRESULT WINAPI Revoke(DWORD cookie) = 0;
+    virtual HRESULT WINAPI IsRunning(IMoniker *name) = 0;
+    virtual HRESULT WINAPI GetObject(IMoniker *name, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI NoteChangeTime(DWORD cookie, FILETIME *t) = 0;
+    virtual HRESULT WINAPI GetTimeOfLastChange(IMoniker *name, FILETIME *t) = 0;
+    virtual HRESULT WINAPI EnumRunning(IEnumMoniker **out) = 0;
+};
+struct IEnumString : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, WCHAR **out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumString **out) = 0;
+};
+struct IBindCtx : tt::IUnknown {
+    virtual HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) = 0;
+    virtual HRESULT WINAPI RevokeObjectBound(tt::IUnknown *obj) = 0;
+    virtual HRESULT WINAPI ReleaseBoundObjects() = 0;
+    virtual HRESULT WINAPI SetBindOptions(BIND_OPTS3 *opts) = 0;
+    virtual HRESULT WINAPI GetBindOptions(BIND_OPTS3 *opts) = 0;
+    virtual HRESULT WINAPI GetRunningObjectTable(IRunningObjectTable **out) = 0;
+    virtual HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) = 0;
+    virtual HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI EnumObjectParam(IEnumString **out) = 0;
+    virtual HRESULT WINAPI RevokeObjectParam(WCHAR *key) = 0;
+};
+}
+using namespace ttcom;
+
+/* ------------------------------------------------------------------ registered class objects */
+
+namespace {
+struct reg_class { GUID clsid; tt::IUnknown *obj; DWORD ctx, flags, cookie; long apt; bool used; };
+pthread_mutex_t classes_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<reg_class> classes;
+DWORD next_cookie;
+bool local_suspended;                                       /* CoSuspendClassObjects */
+
+/* a registered class object visible to apartment `apt` for `ctx`, referenced; classes_lock held */
+tt::IUnknown *find_registered_locked(const GUID &clsid, DWORD ctx, long apt)
+{
+    for (reg_class &c : classes) {
+        if (!(c.clsid == clsid) || !(c.ctx & ctx) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
+        bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) && !local_suspended;
+        if (c.apt != apt && !local) continue;               /* in-process activation stays in the apartment */
+        if (local && c.flags == REGCLS_SINGLEUSE && !(c.ctx & ctx & CLSCTX_INPROC_SERVER)) c.used = true;
+        c.obj->AddRef();
+        return c.obj;
+    }
+    return nullptr;
+}
+}
+
+void tt_com_revoke_apartment(long apt)
+{
+    std::vector<tt::IUnknown *> drop;
+    pthread_mutex_lock(&classes_lock);
+    for (size_t i = 0; i < classes.size();)
+        if (classes[i].apt == apt) { drop.push_back(classes[i].obj); classes.erase(classes.begin() + (long)i); } else i++;
+    pthread_mutex_unlock(&classes_lock);
+    for (tt::IUnknown *o : drop) o->Release();             /* outside the lock: Release may re-enter COM */
+}
+
+static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *obj, DWORD ctx, DWORD flags, DWORD *cookie)
+{
+    if (!cookie || !obj || !clsid) return E_INVALIDARG;
+    long apt = tt_com_apartment();
+    if (apt < 0) return CO_E_NOTINITIALIZED;
+    *cookie = 0;
+    if (flags & REGCLS_MULTIPLEUSE) ctx |= CLSCTX_INPROC_SERVER;   /* MULTIPLEUSE implies in-process use */
+    pthread_mutex_lock(&classes_lock);
+    for (reg_class &c : classes)
+        if (c.clsid == *clsid && c.apt == apt && (c.ctx & ctx)) { pthread_mutex_unlock(&classes_lock); return CO_E_OBJISREG; }
+    DWORD k = ++next_cookie;
+    if (!k) k = ++next_cookie;
+    obj->AddRef();
+    classes.push_back({ *clsid, obj, ctx, flags, k, apt, false });
+    pthread_mutex_unlock(&classes_lock);
+    *cookie = k;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
+{
+    long apt = tt_com_apartment();
+    if (apt < 0) return CO_E_NOTINITIALIZED;
+    pthread_mutex_lock(&classes_lock);
+    for (size_t i = 0; i < classes.size(); i++) {
+        if (classes[i].cookie != cookie) continue;
+        if (classes[i].apt != apt) { pthread_mutex_unlock(&classes_lock); return RPC_E_WRONG_THREAD; }
+        tt::IUnknown *o = classes[i].obj;
+        classes.erase(classes.begin() + (long)i);
+        pthread_mutex_unlock(&classes_lock);
+        o->Release();
+        return S_OK;
+    }
+    pthread_mutex_unlock(&classes_lock);
+    return E_INVALIDARG;
+}
+static WINAPI HRESULT tt_CoResumeClassObjects(void)
+{
+    pthread_mutex_lock(&classes_lock);
+    for (reg_class &c : classes) c.flags &= ~REGCLS_SUSPENDED;
+    local_suspended = false;
+    pthread_mutex_unlock(&classes_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoSuspendClassObjects(void)
+{
+    pthread_mutex_lock(&classes_lock);
+    local_suspended = true;
+    pthread_mutex_unlock(&classes_lock);
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ in-process servers from the registry */
+
+namespace {
+struct server_dll { HMODULE mod; };
+pthread_mutex_t servers_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<server_dll> servers;
+
+void guid_key(const GUID &g, WCHAR *out, const char *prefix, const char *suffix)
+{
+    char b[160];
+    snprintf(b, sizeof b, "%s{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}%s", prefix, g.d1, g.d2, g.d3,
+             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7], suffix);
+    for (int i = 0;; i++) { out[i] = (WCHAR)(unsigned char)b[i]; if (!b[i]) break; }
+}
+typedef LONG (WINAPI *reggetvalue_t)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+/* the default value of Software\Classes\CLSID\{clsid}\<sub>, per-user registrations first */
+bool class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes)
+{
+    static reggetvalue_t rgv;
+    if (!rgv) rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
+    WCHAR key[160];
+    guid_key(clsid, key, "Software\\Classes\\CLSID\\", sub);
+    const HKEY roots[2] = { (HKEY)(ULONG_PTR)0x80000001 /* HKCU */, (HKEY)(ULONG_PTR)0x80000002 /* HKLM */ };
+    for (HKEY r : roots) {
+        DWORD n = bytes;
+        if (!rgv(r, key, nullptr, 0x2 /* RRF_RT_REG_SZ: REG_EXPAND_SZ comes back expanded */, nullptr, out, &n) && out[0]) return true;
+    }
+    return false;
+}
+bool parse_guid(const WCHAR *s, GUID *g)
+{
+    typedef HRESULT (WINAPI *clsidfromstring_t)(const WCHAR *, GUID *);
+    return !api<clsidfromstring_t>("ole32", "CLSIDFromString")(s, g);
+}
+/* follows TreatAs (bounded: a cycle in the registry must not hang activation) */
+GUID treat_as(const GUID &clsid)
+{
+    GUID cur = clsid;
+    for (int i = 0; i < 8; i++) {
+        WCHAR v[64]; GUID next;
+        if (!class_value(cur, "\\TreatAs", v, sizeof v) || !parse_guid(v, &next) || next == cur) break;
+        cur = next;
+    }
+    return cur;
+}
+HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void **out)
+{
+    WCHAR path[1024];
+    bool found = ((ctx & CLSCTX_INPROC_SERVER) && class_value(clsid, "\\InprocServer32", path, sizeof path)) ||
+                 ((ctx & CLSCTX_INPROC_HANDLER) && class_value(clsid, "\\InprocHandler32", path, sizeof path));
+    if (!found) {
+        WCHAR exe[1024];
+        if ((ctx & CLSCTX_LOCAL_SERVER) && class_value(clsid, "\\LocalServer32", exe, sizeof exe)) {
+            tt_log("COM: {%08x-...} is an out-of-process server (LocalServer32): not supported\n", clsid.d1);
+            return CO_E_SERVER_EXEC_FAILURE;
+        }
+        return REGDB_E_CLASSNOTREG;
+    }
+    WCHAR *p = path;                                        /* "quoted path" */
+    if (*p == '"') { p++; for (WCHAR *q = p; *q; q++) if (*q == '"') { *q = 0; break; } }
+    typedef HMODULE (WINAPI *loadlib_t)(const WCHAR *, HANDLE, DWORD);
+    typedef void *(WINAPI *getproc_t)(HMODULE, const char *);
+    typedef DWORD (WINAPI *gle_t)(void);
+    HMODULE m = api<loadlib_t>("kernel32", "LoadLibraryExW")(p, nullptr, 0x8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
+    if (!m) { DWORD e = api<gle_t>("kernel32", "GetLastError")(); return hresult_from_win32(e ? e : 126); }
+    typedef HRESULT (WINAPI *dgco_t)(const GUID &, const GUID &, void **);
+    dgco_t dgco = (dgco_t)api<getproc_t>("kernel32", "GetProcAddress")(m, "DllGetClassObject");
+    if (!dgco) { api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m); return CO_E_ERRORINDLL; }
+    pthread_mutex_lock(&servers_lock);
+    bool known = false;
+    for (server_dll &s : servers) known |= s.mod == m;
+    if (!known) servers.push_back({ m });
+    else api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);   /* one reference per server is enough */
+    pthread_mutex_unlock(&servers_lock);
+    return dgco(clsid, iid, out);
+}
+}
+
+HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid, void **out)
+{
+    *out = nullptr;
+    long apt = tt_com_apartment();
+    pthread_mutex_lock(&classes_lock);
+    tt::IUnknown *reg = classes.empty() ? nullptr : find_registered_locked(clsid_in, ctx, apt);
+    pthread_mutex_unlock(&classes_lock);
+    if (reg) { HRESULT hr = reg->QueryInterface(iid, out); reg->Release(); return hr; }
+    if (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) {
+        HRESULT hr = tt_com_builtin_class_object(clsid_in, iid, out);
+        if (hr != REGDB_E_CLASSNOTREG) return hr;
+    }
+    if (!(ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER))) return REGDB_E_CLASSNOTREG;
+    GUID clsid = treat_as(clsid_in);
+    if (!(clsid == clsid_in)) {                             /* the emulating class may be builtin or registered */
+        HRESULT hr = tt_com_builtin_class_object(clsid, iid, out);
+        if (hr != REGDB_E_CLASSNOTREG) return hr;
+    }
+    return inproc_from_registry(clsid, ctx, iid, out);
+}
+
+static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *server, const GUID *iid, void **out)
+{
+    (void)server;
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!clsid || !iid) return E_INVALIDARG;
+    return tt_co_get_class_object(*clsid, ctx, *iid, out);
+}
+static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx, const GUID &iid, void **out)
+{
+    IClassFactory *cf = nullptr;
+    HRESULT hr = tt_co_get_class_object(clsid, ctx, IID_IClassFactory, (void **)&cf);
+    if (hr) return hr;
+    hr = cf->CreateInstance(outer, iid, out);
+    cf->Release();
+    if (hr && out) *out = nullptr;
+    return hr;
+}
+static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid) return E_INVALIDARG;
+    if (outer && !(*iid == IID_IUnknown)) return CLASS_E_NOAGGREGATION;   /* an aggregate hands out its IUnknown */
+    return create_instance(*clsid, outer, ctx, *iid, out);
+}
+struct MULTI_QI { const GUID *iid; void *itf; HRESULT hr; };
+static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, void *server, DWORD n, MULTI_QI *r)
+{
+    (void)server;
+    if (!n || !r || !clsid) return E_INVALIDARG;
+    for (DWORD i = 0; i < n; i++) { r[i].itf = nullptr; r[i].hr = E_NOINTERFACE; }
+    tt::IUnknown *obj = nullptr;
+    HRESULT hr = create_instance(*clsid, outer, ctx, IID_IUnknown, (void **)&obj);
+    if (hr) { for (DWORD i = 0; i < n; i++) r[i].hr = hr; return hr; }
+    DWORD got = 0;
+    for (DWORD i = 0; i < n; i++) {
+        r[i].hr = obj->QueryInterface(*r[i].iid, &r[i].itf);
+        if (!r[i].hr) got++;
+    }
+    obj->Release();
+    return got == n ? S_OK : got ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
+}
+static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
+{
+    (void)delay; (void)reserved;
+    typedef HRESULT (WINAPI *dcun_t)(void);
+    std::vector<HMODULE> unload;
+    pthread_mutex_lock(&servers_lock);
+    for (size_t i = 0; i < servers.size();) {
+        dcun_t can = (dcun_t)api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress")(servers[i].mod, "DllCanUnloadNow");
+        if (can && can() == S_OK) { unload.push_back(servers[i].mod); servers.erase(servers.begin() + (long)i); } else i++;
+    }
+    pthread_mutex_unlock(&servers_lock);
+    for (HMODULE m : unload) api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);
+}
+static WINAPI void tt_CoFreeUnusedLibraries(void) { tt_CoFreeUnusedLibrariesEx(0xFFFFFFFF, 0); }
+static WINAPI void tt_CoFreeAllLibraries(void) { tt_CoFreeUnusedLibrariesEx(0, 0); }
+/* external references keep a server object alive; within one process they are plain references */
+static WINAPI HRESULT tt_CoLockObjectExternal(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases)
+{
+    (void)last_unlock_releases;
+    if (!obj) return E_INVALIDARG;
+    if (lock) obj->AddRef(); else obj->Release();
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ running object table */
+
+namespace {
+struct rot_entry { DWORD cookie; tt::IUnknown *obj; IMoniker *name; FILETIME changed; };
+pthread_mutex_t rot_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<rot_entry> rot;
+DWORD rot_next;
+
+void now_filetime(FILETIME *t)
+{
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    ULONGLONG v = (ULONGLONG)ts.tv_sec * 10000000ull + (ULONGLONG)ts.tv_nsec / 100 + 116444736000000000ull;
+    t->dwLowDateTime = (DWORD)v; t->dwHighDateTime = (DWORD)(v >> 32);
+}
+
+class MonikerEnum final : public tt::Com<MonikerEnum, IEnumMoniker> {
+    std::vector<IMoniker *> items_; size_t pos_ = 0;
+public:
+    explicit MonikerEnum(std::vector<IMoniker *> v, size_t pos = 0) : items_(static_cast<std::vector<IMoniker *> &&>(v)), pos_(pos) { for (IMoniker *m : items_) m->AddRef(); }
+    ~MonikerEnum() { for (IMoniker *m : items_) m->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumMoniker }); }
+    HRESULT WINAPI Next(ULONG n, IMoniker **out, ULONG *fetched) override
+    {
+        if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        ULONG k = 0;
+        while (k < n && pos_ < items_.size()) { out[k] = items_[pos_++]; out[k]->AddRef(); k++; }
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { size_t left = items_.size() - pos_; if (n > left) { pos_ = items_.size(); return S_FALSE; } pos_ += n; return S_OK; }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumMoniker **out) override { if (!out) return E_INVALIDARG; *out = new MonikerEnum(items_, pos_); return S_OK; }
+};
+
+/* finds a registered name equal to `name`; rot_lock held. IsEqual runs on program code: the entry
+ * stays referenced while it is compared. */
+long rot_find_locked(IMoniker *name)
+{
+    for (size_t i = 0; i < rot.size(); i++)
+        if (rot[i].name == name || rot[i].name->IsEqual(name) == S_OK) return (long)i;
+    return -1;
+}
+
+class RunningObjectTable final : public IRunningObjectTable {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IRunningObjectTable) { *out = this; return S_OK; }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return 2; }            /* process-wide singleton */
+    ULONG WINAPI Release() override { return 1; }
+    HRESULT WINAPI Register(DWORD flags, tt::IUnknown *obj, IMoniker *name, DWORD *cookie) override
+    {
+        (void)flags;                                        /* ROTFLAGS_REGISTRATIONKEEPSALIVE: references are kept either way */
+        if (!obj || !name || !cookie) return E_INVALIDARG;
+        pthread_mutex_lock(&rot_lock);
+        bool dup = rot_find_locked(name) >= 0;
+        DWORD k = ++rot_next; if (!k) k = ++rot_next;
+        obj->AddRef(); name->AddRef();
+        rot_entry e = { k, obj, name, {} };
+        now_filetime(&e.changed);
+        rot.push_back(e);
+        pthread_mutex_unlock(&rot_lock);
+        *cookie = k;
+        return dup ? MK_S_MONIKERALREADYREGISTERED : S_OK;
+    }
+    HRESULT WINAPI Revoke(DWORD cookie) override
+    {
+        pthread_mutex_lock(&rot_lock);
+        for (size_t i = 0; i < rot.size(); i++)
+            if (rot[i].cookie == cookie) {
+                rot_entry e = rot[i];
+                rot.erase(rot.begin() + (long)i);
+                pthread_mutex_unlock(&rot_lock);
+                e.obj->Release(); e.name->Release();
+                return S_OK;
+            }
+        pthread_mutex_unlock(&rot_lock);
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI IsRunning(IMoniker *name) override
+    {
+        if (!name) return E_INVALIDARG;
+        pthread_mutex_lock(&rot_lock);
+        long i = rot_find_locked(name);
+        pthread_mutex_unlock(&rot_lock);
+        return i >= 0 ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI GetObject(IMoniker *name, tt::IUnknown **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!name) return E_INVALIDARG;
+        pthread_mutex_lock(&rot_lock);
+        long i = rot_find_locked(name);
+        if (i >= 0) { *out = rot[(size_t)i].obj; (*out)->AddRef(); }
+        pthread_mutex_unlock(&rot_lock);
+        return i >= 0 ? S_OK : MK_E_UNAVAILABLE;
+    }
+    HRESULT WINAPI NoteChangeTime(DWORD cookie, FILETIME *t) override
+    {
+        if (!t) return E_INVALIDARG;
+        pthread_mutex_lock(&rot_lock);
+        for (rot_entry &e : rot) if (e.cookie == cookie) { e.changed = *t; pthread_mutex_unlock(&rot_lock); return S_OK; }
+        pthread_mutex_unlock(&rot_lock);
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI GetTimeOfLastChange(IMoniker *name, FILETIME *t) override
+    {
+        if (!name || !t) return E_INVALIDARG;
+        pthread_mutex_lock(&rot_lock);
+        long i = rot_find_locked(name);
+        if (i >= 0) *t = rot[(size_t)i].changed;
+        pthread_mutex_unlock(&rot_lock);
+        return i >= 0 ? S_OK : MK_E_UNAVAILABLE;
+    }
+    HRESULT WINAPI EnumRunning(IEnumMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        std::vector<IMoniker *> names;
+        pthread_mutex_lock(&rot_lock);
+        for (rot_entry &e : rot) names.push_back(e.name);
+        *out = new MonikerEnum(names);                      /* references the names before the lock drops */
+        pthread_mutex_unlock(&rot_lock);
+        return S_OK;
+    }
+};
+RunningObjectTable the_rot;
+}
+
+static WINAPI HRESULT tt_GetRunningObjectTable(DWORD reserved, IRunningObjectTable **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (reserved) return E_UNEXPECTED;
+    *out = &the_rot;
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ bind contexts */
+
+namespace {
+class StringEnum final : public tt::Com<StringEnum, IEnumString> {
+    std::vector<WCHAR *> items_; size_t pos_ = 0;
+public:
+    StringEnum(const std::vector<WCHAR *> &v, size_t pos) : pos_(pos) { for (WCHAR *s : v) items_.push_back(tt_co_wcsdup(s)); }
+    ~StringEnum() { for (WCHAR *s : items_) tt_heap_free(s); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumString }); }
+    HRESULT WINAPI Next(ULONG n, WCHAR **out, ULONG *fetched) override
+    {
+        if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        ULONG k = 0;
+        while (k < n && pos_ < items_.size()) out[k++] = tt_co_wcsdup(items_[pos_++]);
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { size_t left = items_.size() - pos_; if (n > left) { pos_ = items_.size(); return S_FALSE; } pos_ += n; return S_OK; }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumString **out) override { if (!out) return E_INVALIDARG; *out = new StringEnum(items_, pos_); return S_OK; }
+};
+
+class BindCtx final : public tt::Com<BindCtx, IBindCtx> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<tt::IUnknown *> bound_;
+    struct param { WCHAR *key; tt::IUnknown *obj; };
+    std::vector<param> params_;
+    BIND_OPTS3 opts_ = {};
+    long find_param(const WCHAR *k) { for (size_t i = 0; i < params_.size(); i++) if (!wcs_cmp(params_[i].key, k)) return (long)i; return -1; }
+public:
+    BindCtx()
+    {
+        opts_.cbStruct = sizeof opts_;
+        opts_.grfMode = 2;                                  /* STGM_READWRITE */
+        opts_.dwClassContext = CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER | CLSCTX_REMOTE_SERVER;   /* CLSCTX_SERVER */
+        opts_.locale = api<DWORD (WINAPI *)(void)>("kernel32", "GetThreadLocale")();
+    }
+    ~BindCtx()
+    {
+        ReleaseBoundObjects();
+        for (param &p : params_) { tt_heap_free(p.key); p.obj->Release(); }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IBindCtx }); }
+    HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) override
+    {
+        if (!obj) return E_INVALIDARG;
+        obj->AddRef();
+        pthread_mutex_lock(&lock_); bound_.push_back(obj); pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI RevokeObjectBound(tt::IUnknown *obj) override
+    {
+        if (!obj) return E_INVALIDARG;
+        pthread_mutex_lock(&lock_);
+        for (size_t i = 0; i < bound_.size(); i++)
+            if (bound_[i] == obj) { bound_.erase(bound_.begin() + (long)i); pthread_mutex_unlock(&lock_); obj->Release(); return S_OK; }
+        pthread_mutex_unlock(&lock_);
+        return MK_E_NOTBOUND;
+    }
+    HRESULT WINAPI ReleaseBoundObjects() override
+    {
+        pthread_mutex_lock(&lock_);
+        std::vector<tt::IUnknown *> v; v.swap(bound_);
+        pthread_mutex_unlock(&lock_);
+        for (tt::IUnknown *o : v) o->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI SetBindOptions(BIND_OPTS3 *o) override
+    {
+        if (!o) return E_POINTER;
+        if (o->cbStruct > sizeof opts_) return E_INVALIDARG;
+        memcpy(&opts_, o, o->cbStruct);
+        opts_.cbStruct = sizeof opts_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetBindOptions(BIND_OPTS3 *o) override
+    {
+        if (!o) return E_POINTER;
+        DWORD n = o->cbStruct < sizeof opts_ ? o->cbStruct : (DWORD)sizeof opts_;
+        if (n < 4) return E_INVALIDARG;
+        memcpy(o, &opts_, n);
+        o->cbStruct = n;
+        return S_OK;
+    }
+    HRESULT WINAPI GetRunningObjectTable(IRunningObjectTable **out) override { return tt_GetRunningObjectTable(0, out); }
+    HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) override
+    {
+        if (!key || !obj) return E_INVALIDARG;
+        obj->AddRef();
+        pthread_mutex_lock(&lock_);
+        long i = find_param(key);
+        tt::IUnknown *old = nullptr;
+        if (i >= 0) { old = params_[(size_t)i].obj; params_[(size_t)i].obj = obj; }
+        else params_.push_back({ tt_co_wcsdup(key), obj });
+        pthread_mutex_unlock(&lock_);
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!key) return E_INVALIDARG;
+        pthread_mutex_lock(&lock_);
+        long i = find_param(key);
+        if (i >= 0) { *out = params_[(size_t)i].obj; (*out)->AddRef(); }
+        pthread_mutex_unlock(&lock_);
+        return i >= 0 ? S_OK : E_FAIL;
+    }
+    HRESULT WINAPI EnumObjectParam(IEnumString **out) override
+    {
+        if (!out) return E_POINTER;
+        std::vector<WCHAR *> keys;
+        pthread_mutex_lock(&lock_);
+        for (param &p : params_) keys.push_back(p.key);
+        *out = new StringEnum(keys, 0);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI RevokeObjectParam(WCHAR *key) override
+    {
+        if (!key) return E_INVALIDARG;
+        pthread_mutex_lock(&lock_);
+        long i = find_param(key);
+        if (i < 0) { pthread_mutex_unlock(&lock_); return E_FAIL; }
+        param p = params_[(size_t)i];
+        params_.erase(params_.begin() + i);
+        pthread_mutex_unlock(&lock_);
+        tt_heap_free(p.key); p.obj->Release();
+        return S_OK;
+    }
+private:
+    static constexpr HRESULT MK_E_NOTBOUND = (HRESULT)0x800401E9;
+};
+}
+
+static WINAPI HRESULT tt_CreateBindCtx(DWORD reserved, IBindCtx **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (reserved) return E_INVALIDARG;
+    *out = new BindCtx();
+    return S_OK;
+}
+
+TT_EXPORTS("ole32", com_runtime,
+    TT_X(CoRegisterClassObject), TT_X(CoRevokeClassObject), TT_X(CoResumeClassObjects), TT_X(CoSuspendClassObjects),
+    TT_X(CoGetClassObject), TT_X(CoCreateInstance), TT_X(CoCreateInstanceEx), TT_X(CoFreeUnusedLibraries),
+    TT_X(CoFreeUnusedLibrariesEx), TT_X(CoFreeAllLibraries), TT_X(CoLockObjectExternal), TT_X(GetRunningObjectTable),
+    TT_X(CreateBindCtx))
