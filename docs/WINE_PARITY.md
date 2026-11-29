@@ -61,6 +61,9 @@ joystick layer shared with XInput, every data format, buffered data, properties,
 event notification and evdev force feedback (constant, ramp, periodic, conditions). `SendInput`,
 `keybd_event` and `mouse_event` were fakes; injected input now takes the path of real input (messages,
 raw input, DirectInput). Action mapping (`BuildActionMap` and friends) is not implemented.
+Icons and cursors are real objects (they were all the stock arrow): resources, .ico/.cur/.ani files,
+DIB and PNG images (libpng), CreateIconIndirect/CreateIcon/CreateCursor, GetIconInfo(Ex), copies with
+scaling, DrawIconEx with alpha and AND/XOR masks, and custom cursors on a Wayland cursor surface.
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -87,7 +90,7 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 7. Locale data: GetLocaleInfo/number formats are en-US only; a real NLS table is its own project.
 8. waveIn needs capture endpoints in `src/audio.cpp`; MIDI needs a synthesiser (e.g. FluidSynth).
 9. Stubs that still fake success (`python3 gen/... stub scan` in this round's notes): `TrackMouseEvent`,
-   `DrawIconEx`, `RegNotifyChangeKeyValue`, dbghelp `Sym*`/`StackWalk64`, `SetWindowRgn`, IME
+   `RegNotifyChangeKeyValue`, dbghelp `Sym*`/`StackWalk64`, `SetWindowRgn`, IME
    (`Imm*` on zwp_text_input_v3), file dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`; the
    xdg-desktop-portal is the Wayland way), setupapi/HID device enumeration.
 10. Loader: `FreeLibrary` only drops a reference; images are never unmapped and `DLL_PROCESS_DETACH`

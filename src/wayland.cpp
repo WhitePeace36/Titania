@@ -600,18 +600,50 @@ static int idc_to_shape(int idc)
     }
 }
 
+/* custom cursor images (src/cursoricon.cpp): a cursor surface with a premultiplied ARGB buffer */
+static struct { struct wl_surface *surface; struct wl_buffer *buffer; int hx, hy; bool on; } ccur;
 static void apply_cursor(void)
 {
     if (!wl.pointer || !wl.pointer_serial) return;
-    if (wl.cursor_idc == 0) wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, NULL, 0, 0);
+    if (ccur.on && ccur.surface) wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, ccur.surface, ccur.hx, ccur.hy);
+    else if (wl.cursor_idc == 0) wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, NULL, 0, 0);
     else if (wl.cursor_dev) wp_cursor_shape_device_v1_set_shape(wl.cursor_dev, wl.pointer_serial, idc_to_shape(wl.cursor_idc));
-    /* without cursor-shape-v1 the compositor keeps its last cursor; custom cursor images: roadmap */
+    /* without cursor-shape-v1 the compositor keeps its last cursor for system cursors */
 }
 
 void tt_wl_set_cursor_shape(int idc)
 {
     tt_wl_lock();
-    if (wl.cursor_idc != idc) { wl.cursor_idc = idc; apply_cursor(); }
+    if (wl.cursor_idc != idc || ccur.on) { wl.cursor_idc = idc; ccur.on = false; apply_cursor(); }
+    tt_wl_unlock();
+    flush();
+}
+void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy)
+{
+    if (!tt_wl_available() || w <= 0 || h <= 0) return;
+    tt_wl_lock();
+    if (wl.shm && wl.compositor) {
+        size_t stride = (size_t)w * 4, size = stride * (size_t)h;
+        int fd = memfd_create("titania-cursor", MFD_CLOEXEC);
+        void *map = fd >= 0 && ftruncate(fd, (off_t)size) == 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (map != MAP_FAILED) {
+            memcpy(map, premul, size);
+            munmap(map, size);
+            struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
+            struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
+            wl_shm_pool_destroy(pool);
+            if (!ccur.surface) ccur.surface = wl_compositor_create_surface(wl.compositor);
+            wl_surface_attach(ccur.surface, b, 0, 0);
+            wl_surface_damage(ccur.surface, 0, 0, w, h);
+            wl_surface_commit(ccur.surface);
+            if (ccur.buffer) wl_buffer_destroy(ccur.buffer);
+            ccur.buffer = b;
+            ccur.hx = hx; ccur.hy = hy; ccur.on = true;
+            wl.cursor_idc = -1;
+            apply_cursor();
+        }
+        if (fd >= 0) close(fd);
+    }
     tt_wl_unlock();
     flush();
 }

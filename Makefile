@@ -20,10 +20,10 @@ CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) -fasynchronous-unwind-tables \
-           $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1)
+           $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics $(COMMON)
-LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1)
+LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng)
 
 # Wayland protocols used by the windowing layer (all standard or staging; see docs/ARCHITECTURE.md)
 PROTOCOLS := \
@@ -106,7 +106,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput
+TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput
 TEST_LIBS := -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -136,6 +136,11 @@ $(BUILD)/tests/x86_64-windows/unixtest.dll: tests/unixtest_pe.c | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/x86_64-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(CC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread
+# icons and cursors: generated .ico/.cur/.ani files as resources and for LR_LOADFROMFILE
+$(BUILD)/tests/cursoricon.exe: tests/cursoricon.c tests/cursoricon.rc tests/make_icons.py | $(BUILD)/tests
+	python3 -I tests/make_icons.py $(BUILD)/tests
+	$(WINDRES) -I $(BUILD)/tests -o $(BUILD)/tests/cursoricon_rc.o tests/cursoricon.rc
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/cursoricon_rc.o $(TEST_LIBS)
 # DirectInput: c_dfDI* and the GUIDs come from the SDK's static libraries
 $(BUILD)/tests/dinput.exe: tests/dinput.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldinput8 -ldinput -ldxguid

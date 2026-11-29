@@ -1484,12 +1484,13 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     return TRUE;
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r) { *r = clip_active ? clip_rect : monitor_rect(0); return TRUE; }
+bool tt_cursoricon_show(HCURSOR c);   /* cursoricon.cpp */
 HCURSOR tt_set_cursor_internal(HCURSOR c)
 {
     HCURSOR o = current_cursor;
     current_cursor = c;
     int idc = (show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
-    tt_wl_set_cursor_shape(idc);
+    if (!idc || (uintptr_t)c < 0x10000 || !tt_cursoricon_show(c)) tt_wl_set_cursor_shape(idc);   /* custom images: cursoricon.cpp */
     update_pointer_mode();
     return o;
 }
@@ -1503,10 +1504,6 @@ static WINAPI int tt_ShowCursor(BOOL show)
 }
 typedef struct { DWORD cbSize, flags; HCURSOR hCursor; POINT ptScreenPos; } CURSORINFO;
 static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci) { ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos; return TRUE; }
-static WINAPI HCURSOR tt_LoadCursorW(HINSTANCE i, LPCWSTR n) { (void)i; return (uintptr_t)n < 0x10000 ? (HCURSOR)n : (HCURSOR)(uintptr_t)32512; }
-static WINAPI HCURSOR tt_LoadCursorA(HINSTANCE i, LPCSTR n) { (void)i; return (uintptr_t)n < 0x10000 ? (HCURSOR)n : (HCURSOR)(uintptr_t)32512; }
-static WINAPI HICON tt_LoadIconW(HINSTANCE i, LPCWSTR n) { (void)i; (void)n; return (HICON)(uintptr_t)32512; }
-static WINAPI HICON tt_LoadIconA(HINSTANCE i, LPCSTR n) { (void)i; (void)n; return (HICON)(uintptr_t)32512; }
 /* bitmaps from RT_BITMAP resources or .bmp files are real DDBs (CreateDIBitmap); icons and cursors are
  * stock handles for now */
 static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
@@ -1552,15 +1549,17 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, UINT flags)
     DWORD size = ((size_t_)tt_builtin_lookup("kernel32", "SizeofResource"))((HMODULE)inst, r);
     return data ? dib_to_bitmap(data, size) : NULL;
 }
+HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int cy, UINT flags);   /* cursoricon.cpp */
 static WINAPI HANDLE tt_LoadImageW(HINSTANCE i, LPCWSTR n, UINT t, int cx, int cy, UINT f)
 {
-    (void)cx; (void)cy;
     if (t == 0 /* IMAGE_BITMAP */) return load_bitmap(i, n, f);
-    return (HANDLE)(uintptr_t)32512;
+    if (t == 1 || t == 2) return tt_cursoricon_load(i, n, t, cx, cy, f);
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return NULL;
 }
 static WINAPI HANDLE tt_LoadImageA(HINSTANCE i, LPCSTR n, UINT t, int cx, int cy, UINT f)
 {
-    if (t != 0 || (uintptr_t)n < 0x10000) return tt_LoadImageW(i, (LPCWSTR)n, t, cx, cy, f);
+    if ((uintptr_t)n < 0x10000) return tt_LoadImageW(i, (LPCWSTR)n, t, cx, cy, f);   /* MAKEINTRESOURCE ids pass through */
     WCHAR *w = tt_u2w(n, -1); HANDLE r = tt_LoadImageW(i, w, t, cx, cy, f); free(w); return r;
 }
 static WINAPI HANDLE tt_LoadBitmapW(HINSTANCE i, LPCWSTR n) { return load_bitmap(i, n, 0); }
@@ -1569,18 +1568,17 @@ static WINAPI HANDLE tt_LoadBitmapA(HINSTANCE i, LPCSTR n)
     if ((uintptr_t)n < 0x10000) return load_bitmap(i, (LPCWSTR)n, 0);
     WCHAR *w = tt_u2w(n, -1); HANDLE r = load_bitmap(i, w, 0); free(w); return r;
 }
-static WINAPI HICON tt_CreateIcon(HINSTANCE i, int w, int h, BYTE planes, BYTE bpp, const BYTE *and_bits, const BYTE *xor_bits)
-{ (void)i; (void)w; (void)h; (void)planes; (void)bpp; (void)and_bits; (void)xor_bits; return (HICON)(uintptr_t)32512; }
+/* CopyImage: bitmaps are copied (same size; resizing is not implemented), icons/cursors are stock handles */
 static WINAPI BOOL tt_DrawIcon(HDC dc, int x, int y, HICON icon)
 {
     typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
-    return ((die_t)tt_builtin_lookup("user32", "DrawIconEx"))(dc, x, y, icon, 0, 0, 0, NULL, 3 /* DI_NORMAL */ | 8 /* DI_DEFAULTSIZE */);
+    return ((die_t)tt_builtin_lookup("user32", "DrawIconEx"))(dc, x, y, icon, 0, 0, 0, NULL, 3 /* DI_NORMAL */ | 4 /* DI_COMPAT */ | 8 /* DI_DEFAULTSIZE */);
 }
-/* CopyImage: bitmaps are copied (same size; resizing is not implemented), icons/cursors are stock handles */
+HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags);   /* cursoricon.cpp */
 static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags)
 {
-    (void)cx; (void)cy;
-    if (type != 0) return h;
+    if (type == 1 || type == 2) return tt_cursoricon_copy(h, type, cx, cy, flags);
+    if (type != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     typedef HANDLE (WINAPI *cimg_t)(HANDLE, UINT, int, int, UINT);
     (void)(cimg_t)0;
     typedef int (WINAPI *gob_t)(HANDLE, int, void *);
@@ -1601,20 +1599,7 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
     if (flags & 0x8 /* LR_COPYDELETEORG */) ((dobj_t)tt_builtin_lookup("gdi32", "DeleteObject"))(h);
     return copy;
 }
-static WINAPI HCURSOR tt_CreateCursor(HINSTANCE i, int x, int y, int w, int h, const void *a, const void *b) { (void)i; (void)x; (void)y; (void)w; (void)h; (void)a; (void)b; return (HCURSOR)(uintptr_t)32512; }
-static WINAPI HICON tt_CreateIconIndirect(void *ii) { (void)ii; TT_FIXME("custom cursor images are not implemented (default arrow used)\n"); return (HICON)(uintptr_t)32512; }
-static WINAPI BOOL tt_DestroyCursor(HCURSOR c) { (void)c; return TRUE; }
-static WINAPI BOOL tt_DestroyIcon(HICON c) { (void)c; return TRUE; }
-static WINAPI HCURSOR tt_CopyIcon(HICON c) { return c; }
 /* ICONINFO { BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; }: 32 bytes on x64, 20 on x86 */
-static WINAPI BOOL tt_GetIconInfo(HICON c, void *ii)
-{
-    struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColor; } *o = (ICONINFO_ *)ii;
-    if (!o || !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memset(o, 0, sizeof *o);
-    o->fIcon = TRUE; o->xHotspot = o->yHotspot = 16;
-    return TRUE;
-}
 
 /* raw input */
 typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } RAWINPUTDEVICE;
@@ -2383,7 +2368,7 @@ TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
     { "GetClassLongW", (void *)tt_GetClassLongPtrW }, { "SetClassLongW", (void *)tt_SetClassLongPtrW }, { "GetClassLongPtrA", (void *)tt_GetClassLongPtrW },
-    TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(GetClassInfoA), TT_X(LoadBitmapW), TT_X(LoadBitmapA), TT_X(CreateIcon),
+    TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(GetClassInfoA), TT_X(LoadBitmapW), TT_X(LoadBitmapA), 
     TT_X(DrawIcon), TT_X(CopyImage), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
     TT_X(IsWindowVisible), TT_X(IsWindowEnabled), TT_X(EnableWindow), TT_X(IsIconic), TT_X(IsZoomed), TT_X(IsWindowUnicode), TT_X(IsChild),
     TT_X(GetParent), TT_X(GetAncestor), TT_X(SetParent), TT_X(GetDesktopWindow), TT_X(GetShellWindow), TT_X(GetWindow), TT_X(GetTopWindow),
@@ -2408,9 +2393,9 @@ TT_EXPORTS("user32", user32,
     TT_X(MapVirtualKeyA), { "MapVirtualKeyExA", (void *)tt_MapVirtualKeyExW }, TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout),
     TT_X(GetKeyboardLayoutList), TT_X(ActivateKeyboardLayout), TT_X(LoadKeyboardLayoutW), TT_X(ToUnicode), TT_X(ToUnicodeEx),
     TT_X(GetCursorPos), TT_X(GetPhysicalCursorPos), TT_X(SetCursorPos), { "SetPhysicalCursorPos", (void *)tt_SetCursorPos }, TT_X(ClipCursor),
-    TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor), TT_X(GetCursorInfo), TT_X(LoadCursorW), TT_X(LoadCursorA),
-    TT_X(LoadIconW), TT_X(LoadIconA), TT_X(LoadImageW), TT_X(LoadImageA), TT_X(CreateCursor), TT_X(CreateIconIndirect), TT_X(DestroyCursor),
-    TT_X(DestroyIcon), TT_X(CopyIcon), TT_X(GetIconInfo),
+    TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor), TT_X(GetCursorInfo), 
+    TT_X(LoadImageW), TT_X(LoadImageA), 
+    
     TT_X(RegisterRawInputDevices), TT_X(GetRawInputData), TT_X(GetRawInputBuffer), TT_X(GetRawInputDeviceList), TT_X(GetRawInputDeviceInfoW),
     { "GetRawInputDeviceInfoA", (void *)tt_GetRawInputDeviceInfoW }, TT_X(GetRegisteredRawInputDevices), TT_X(DefRawInputProc),
     TT_X(TrackMouseEvent), TT_X(GetDoubleClickTime), TT_X(SwapMouseButton), TT_X(mouse_event), TT_X(keybd_event), TT_X(SendInput), TT_X(BlockInput),

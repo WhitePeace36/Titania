@@ -853,7 +853,6 @@ static WINAPI BOOL tt_DdeFreeStringHandle(DWORD inst, HANDLE h) { (void)inst; (v
 static WINAPI HANDLE tt_DdeClientTransaction(void *data, DWORD n, HANDLE conv, HANDLE item, UINT fmt, UINT type, DWORD timeout, DWORD *result)
 { (void)data; (void)n; (void)conv; (void)item; (void)fmt; (void)type; (void)timeout; if (result) *result = 0; return nullptr; }
 /* drawing helpers: they draw through gdi32, whose device contexts are still placeholders */
-static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HANDLE icon, int w, int h, UINT step, HANDLE brush, UINT flags) { (void)dc; (void)x; (void)y; (void)icon; (void)w; (void)h; (void)step; (void)brush; (void)flags; return TRUE; }
 static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags) { (void)dc; (void)flags; return tt_window_get(h) != nullptr; }
 
 TT_EXPORTS("user32", user32_ext,
@@ -877,4 +876,4 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged), TT_X(NotifyWinEvent), TT_X(RegisterHotKey), TT_X(UnregisterHotKey),
     TT_X(OemToCharBuffA), TT_X(OemToCharA), TT_X(CharToOemBuffW), TT_X(CharToOemW),
     TT_X(DdeInitializeW), TT_X(DdeUninitialize), TT_X(DdeConnect), TT_X(DdeDisconnect), TT_X(DdeGetLastError), TT_X(DdeCreateStringHandleW),
-    TT_X(DdeFreeStringHandle), TT_X(DdeClientTransaction), TT_X(DrawIconEx), TT_X(PrintWindow))
+    TT_X(DdeFreeStringHandle), TT_X(DdeClientTransaction), TT_X(PrintWindow))

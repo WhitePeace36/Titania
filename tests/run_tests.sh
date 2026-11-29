@@ -41,6 +41,7 @@ if [ -e "$VKU" ]; then
 else skip "d3dcompiler" "install vkd3d (libvkd3d-utils.so.1) for this architecture"; fi
 run "proton (Proton-only ntdll/kernel32/opengl32 exports: unix env, paths, ftrace, UTF-8, tokens, dmabuf)" "PROTON OK" env TITANIA_STRICT=1 ../titania proton.exe
 run "unixcall (Wine/Proton unix libraries: winecrt0 handshake, host functions, foreign threads, callbacks)" "UNIXCALL OK" env TITANIA_STRICT=1 ../titania unixcall.exe
+run "cursoricon (icons and cursors: resources, files, DIB/PNG images, masks, DrawIconEx)" "CURSORICON OK" env TITANIA_STRICT=1 ../titania cursoricon.exe
 run "comrt (COM activation: registry servers, CoRegisterClassObject, bind contexts, ROT)" "COMRT OK" env TITANIA_STRICT=1 ../titania comrt.exe
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled

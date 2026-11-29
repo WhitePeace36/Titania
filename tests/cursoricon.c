@@ -1,0 +1,293 @@
+/* Icons and cursors (src/cursoricon.cpp): directory lookup, CreateIconFromResource(Ex) with DIB and
+ * PNG images, CreateIconIndirect/CreateIcon/CreateCursor, copies and scaling, GetIconInfo(Ex),
+ * DestroyIcon/DestroyCursor rules, DrawIconEx (alpha and AND/XOR masks), LoadImage/LoadIcon/LoadCursor
+ * from resources (shared) and from .ico/.cur/.ani files. At least one successful and one failing
+ * case per function. */
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+static HINSTANCE inst;
+
+static int bmp_size(HBITMAP b, int *w, int *h, int *bpp)
+{
+    BITMAP bm;
+    if (!GetObjectA(b, sizeof bm, &bm)) return 0;
+    *w = bm.bmWidth; *h = bm.bmHeight; *bpp = bm.bmBitsPixel;
+    return 1;
+}
+static DWORD bmp_pixel(HBITMAP b, int x, int y, int h)
+{
+    BITMAPINFO bi = { { sizeof bi.bmiHeader, 0, 0, 1, 32 } };
+    int w, hh, bpp; bmp_size(b, &w, &hh, &bpp);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    DWORD *px = malloc((size_t)w * h * 4);
+    HDC dc = CreateCompatibleDC(NULL);
+    GetDIBits(dc, b, 0, (UINT)h, px, &bi, DIB_RGB_COLORS);
+    DeleteDC(dc);
+    DWORD v = px[y * w + x];
+    free(px);
+    return v;
+}
+/* a 32x32 32-bit icon image: opaque red 16x16 centre, transparent border (as tests/make_icons.py) */
+static BYTE *make_dib_icon(int n, DWORD *size, int cursor)
+{
+    int stride = ((n + 31) / 32) * 4;
+    *size = (cursor ? 4 : 0) + 40 + n * n * 4 + stride * n;
+    BYTE *b = calloc(1, *size), *p = b;
+    if (cursor) { ((WORD *)p)[0] = 3; ((WORD *)p)[1] = 9; p += 4; }
+    BITMAPINFOHEADER *h = (BITMAPINFOHEADER *)p;
+    h->biSize = 40; h->biWidth = n; h->biHeight = 2 * n; h->biPlanes = 1; h->biBitCount = 32;
+    DWORD *px = (DWORD *)(p + 40);
+    BYTE *andm = p + 40 + n * n * 4;
+    for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
+        int inner = x >= n / 4 && x < n - n / 4 && y >= n / 4 && y < n - n / 4;
+        px[(n - 1 - y) * n + x] = inner ? 0xFFFF0000 : 0;
+        if (!inner) andm[(n - 1 - y) * stride + x / 8] |= (BYTE)(0x80 >> (x % 8));
+    }
+    return b;
+}
+
+static void test_lookup(void)
+{
+#pragma pack(push, 1)
+    struct { WORD r, t, n; struct { BYTE w, h, c, r; WORD planes, bpp; DWORD bytes; WORD id; } e[3]; } dir = { 0, 1, 3, {
+        { 16, 16, 0, 0, 1, 32, 100, 1 }, { 32, 32, 0, 0, 1, 32, 100, 2 }, { 48, 48, 0, 0, 1, 32, 100, 3 } } };
+#pragma pack(pop)
+    CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, TRUE, 32, 32, 0) == 2);
+    CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, TRUE, 16, 16, 0) == 1);
+    CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, TRUE, 64, 64, 0) == 3);
+    CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, TRUE, 0, 0, 0) == 2);       /* SM_CXICON */
+    CHECK(LookupIconIdFromDirectory((BYTE *)&dir, TRUE) == 2);
+    CHECK(LookupIconIdFromDirectoryEx((BYTE *)&dir, FALSE, 32, 32, 0) == 0);    /* an icon directory is not a cursor one */
+    CHECK(LookupIconIdFromDirectoryEx(NULL, TRUE, 32, 32, 0) == 0);
+}
+
+static void test_from_resource(void)
+{
+    DWORD size;
+    BYTE *bits = make_dib_icon(32, &size, 0);
+    HICON ic = CreateIconFromResourceEx(bits, size, TRUE, 0x30000, 0, 0, 0);
+    CHECK(ic != NULL);
+    ICONINFO ii;
+    CHECK(GetIconInfo(ic, &ii));
+    int w, h, bpp;
+    CHECK(ii.fIcon && ii.xHotspot == 16 && ii.yHotspot == 16 && ii.hbmColor && ii.hbmMask);
+    CHECK(bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 32 && h == 32);
+    CHECK(bmp_size(ii.hbmMask, &w, &h, &bpp) && w == 32 && h == 32 && bpp == 1);
+    CHECK(bmp_pixel(ii.hbmColor, 16, 16, 32) == 0xFFFF0000 && (bmp_pixel(ii.hbmColor, 0, 0, 32) >> 24) == 0);
+    CHECK((bmp_pixel(ii.hbmMask, 0, 0, 32) & 0xFFFFFF) == 0xFFFFFF && (bmp_pixel(ii.hbmMask, 16, 16, 32) & 0xFFFFFF) == 0);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    HICON small = CreateIconFromResourceEx(bits, size, TRUE, 0x30000, 16, 16, 0);  /* scaled */
+    CHECK(small && GetIconInfo(small, &ii) && bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 16 && h == 16);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    SetLastError(0xdeadbeef);
+    CHECK(CreateIconFromResourceEx(bits, size, TRUE, 0x10000, 0, 0, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    BYTE junk[64] = { 1, 2, 3 };
+    CHECK(CreateIconFromResourceEx(junk, sizeof junk, TRUE, 0x30000, 0, 0, 0) == NULL);
+    CHECK(CreateIconFromResource(bits, 8, TRUE, 0x30000) == NULL);              /* too small */
+    HICON def = CreateIconFromResource(bits, size, TRUE, 0x30000);
+    CHECK(def && GetIconInfo(def, &ii) && bmp_size(ii.hbmColor, &w, &h, &bpp) && w == GetSystemMetrics(SM_CXICON));
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    free(bits);
+    bits = make_dib_icon(32, &size, 1);
+    HCURSOR cur = CreateIconFromResourceEx(bits, size, FALSE, 0x30000, 0, 0, 0);
+    CHECK(cur && GetIconInfo(cur, &ii) && !ii.fIcon && ii.xHotspot == 3 && ii.yHotspot == 9);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    free(bits);
+    CHECK(DestroyIcon(ic) && DestroyIcon(small) && DestroyIcon(def) && DestroyCursor(cur));
+}
+
+static HICON test_indirect(void)
+{
+    BITMAPINFO bi = { { sizeof bi.bmiHeader, 8, -8, 1, 32 } };
+    DWORD *px;
+    HBITMAP color = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    for (int i = 0; i < 64; i++) px[i] = i < 32 ? 0x80000080 : 0xFF00FF00;      /* half translucent blue, half green */
+    BYTE mbits[16] = { 0 };
+    HBITMAP mask = CreateBitmap(8, 8, 1, 1, mbits);
+    ICONINFO ii = { FALSE, 2, 3, mask, color };
+    HICON c = CreateIconIndirect(&ii);
+    CHECK(c != NULL);
+    ICONINFO back;
+    CHECK(GetIconInfo(c, &back) && !back.fIcon && back.xHotspot == 2 && back.yHotspot == 3);
+    CHECK(bmp_pixel(back.hbmColor, 0, 0, 8) == 0x80000080 && bmp_pixel(back.hbmColor, 0, 7, 8) == 0xFF00FF00);
+    DeleteObject(back.hbmColor); DeleteObject(back.hbmMask);
+    /* monochrome: AND over XOR in one 8x16 bitmap */
+    BYTE mono[32]; memset(mono, 0xFF, 16); memset(mono + 16, 0x00, 16);
+    mono[16] = 0xF0;                                                            /* XOR: first 4 pixels of row 0 */
+    HBITMAP m2 = CreateBitmap(8, 16, 1, 1, mono);
+    ICONINFO mi = { TRUE, 0, 0, m2, NULL };
+    HICON mic = CreateIconIndirect(&mi);
+    int w, h, bpp;
+    CHECK(mic && GetIconInfo(mic, &back) && back.hbmColor == NULL && bmp_size(back.hbmMask, &w, &h, &bpp) && w == 8 && h == 16);
+    DeleteObject(back.hbmMask);
+    ICONINFO bad = { TRUE, 0, 0, NULL, color };
+    SetLastError(0xdeadbeef);
+    CHECK(CreateIconIndirect(&bad) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(DestroyIcon(mic));
+    DeleteObject(color); DeleteObject(mask); DeleteObject(m2);
+    return c;
+}
+
+static void test_create_cursor_icon(void)
+{
+    BYTE andb[32 * 4], xorb[32 * 4];
+    memset(andb, 0xFF, sizeof andb); memset(xorb, 0, sizeof xorb);
+    HCURSOR c = CreateCursor(inst, 4, 5, 32, 32, andb, xorb);
+    ICONINFO ii;
+    int w, h, bpp;
+    CHECK(c && GetIconInfo(c, &ii) && !ii.fIcon && ii.xHotspot == 4 && ii.yHotspot == 5 && ii.hbmColor == NULL);
+    CHECK(bmp_size(ii.hbmMask, &w, &h, &bpp) && w == 32 && h == 64);
+    DeleteObject(ii.hbmMask);
+    CHECK(CreateCursor(inst, 0, 0, 0, 32, andb, xorb) == NULL);
+    DWORD px32[16 * 16]; for (int i = 0; i < 256; i++) px32[i] = 0xFF123456;
+    BYTE and16[16 * 2] = { 0 };
+    HICON ic = CreateIcon(inst, 16, 16, 1, 32, and16, (BYTE *)px32);
+    CHECK(ic && GetIconInfo(ic, &ii) && ii.fIcon && bmp_pixel(ii.hbmColor, 5, 5, 16) == 0xFF123456);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    SetLastError(0xdeadbeef);
+    CHECK(CreateIcon(inst, 16, 16, 1, 8, and16, (BYTE *)px32) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(DestroyCursor(c) && DestroyIcon(ic));
+}
+
+static void test_copy_destroy(HICON c)
+{
+    HICON copy = CopyIcon(c);
+    CHECK(copy && copy != c);
+    ICONINFO ii;
+    CHECK(GetIconInfo(copy, &ii) && ii.xHotspot == 2);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    HICON big = CopyImage(copy, IMAGE_CURSOR, 16, 16, 0);
+    int w, h, bpp;
+    CHECK(big && GetIconInfo(big, &ii) && bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 16 && ii.xHotspot == 4);   /* hotspot scales */
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    HICON moved = CopyImage(big, IMAGE_CURSOR, 0, 0, LR_COPYDELETEORG);
+    SetLastError(0xdeadbeef);
+    CHECK(moved && !GetIconInfo(big, &ii) && GetLastError() == ERROR_INVALID_CURSOR_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(CopyIcon((HICON)0x7777000) == NULL && GetLastError() == ERROR_INVALID_CURSOR_HANDLE);
+    CHECK(CopyImage(copy, 9, 0, 0, 0) == NULL);
+    /* destruction rules */
+    CHECK(DestroyIcon(copy));
+    SetLastError(0xdeadbeef);
+    CHECK(!DestroyIcon(copy) && GetLastError() == ERROR_INVALID_CURSOR_HANDLE);
+    CHECK(DestroyCursor(LoadCursorA(NULL, (LPCSTR)IDC_ARROW)));                  /* system cursors: shared, no-op */
+    HCURSOR prev = SetCursor(moved);
+    CHECK(GetCursor() == moved);
+    CURSORINFO ci = { sizeof ci };
+    CHECK(GetCursorInfo(&ci) && ci.hCursor == moved);
+    CHECK(!DestroyCursor(moved));                                                 /* in use */
+    CHECK(SetCursor(prev) == moved);
+    CHECK(DestroyCursor(moved));
+    SetLastError(0xdeadbeef);
+    CHECK(!GetIconInfo((HICON)0x12340, &ii) && GetLastError() == ERROR_INVALID_CURSOR_HANDLE);
+    CHECK(GetIconInfo(LoadCursorA(NULL, (LPCSTR)IDC_IBEAM), &ii) && ii.xHotspot == 16 && ii.hbmMask);
+    DeleteObject(ii.hbmMask);
+}
+
+static void test_draw(void)
+{
+    BITMAPINFO bi = { { sizeof bi.bmiHeader, 64, -64, 1, 32 } };
+    DWORD *px;
+    HBITMAP target = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    HDC dc = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(dc, target);
+    for (int i = 0; i < 64 * 64; i++) px[i] = 0xFFFFFF;
+    DWORD size;
+    BYTE *bits = make_dib_icon(32, &size, 0);
+    HICON ic = CreateIconFromResourceEx(bits, size, TRUE, 0x30000, 0, 0, 0);
+    free(bits);
+    CHECK(DrawIconEx(dc, 0, 0, ic, 0, 0, 0, NULL, DI_NORMAL));
+    GdiFlush();
+    CHECK((px[16 * 64 + 16] & 0xFFFFFF) == 0xFF0000 && (px[0] & 0xFFFFFF) == 0xFFFFFF);   /* red centre, border untouched */
+    HBRUSH green = CreateSolidBrush(RGB(0, 255, 0));
+    CHECK(DrawIconEx(dc, 32, 32, ic, 32, 32, 0, green, DI_NORMAL));               /* composed on the brush */
+    GdiFlush();
+    CHECK((px[33 * 64 + 33] & 0xFFFFFF) == 0x00FF00 && (px[48 * 64 + 48] & 0xFFFFFF) == 0xFF0000);
+    CHECK(DrawIcon(dc, 0, 32, ic));
+    CHECK(!DrawIconEx(dc, 0, 0, (HICON)0x4321000, 0, 0, 0, NULL, DI_NORMAL));
+    CHECK(!DrawIconEx(NULL, 0, 0, ic, 0, 0, 0, NULL, DI_NORMAL));
+    DestroyIcon(ic);
+    /* an inverting monochrome cursor: AND 1 + XOR 1 inverts, AND 0 + XOR 0 paints black */
+    HCURSOR cur = LoadImageA(NULL, "test.cur", IMAGE_CURSOR, 0, 0, LR_LOADFROMFILE);
+    CHECK(cur != NULL);
+    for (int i = 0; i < 64 * 64; i++) px[i] = 0xFFFFFF;
+    CHECK(DrawIconEx(dc, 0, 0, cur, 0, 0, 0, NULL, DI_NORMAL));
+    GdiFlush();
+    CHECK((px[0] & 0xFFFFFF) == 0 && (px[8 * 64 + 8] & 0xFFFFFF) == 0 && (px[20 * 64 + 20] & 0xFFFFFF) == 0xFFFFFF);
+    for (int i = 0; i < 64 * 64; i++) px[i] = 0x000000;
+    CHECK(DrawIconEx(dc, 0, 0, cur, 0, 0, 0, NULL, DI_NORMAL));
+    GdiFlush();
+    CHECK((px[0] & 0xFFFFFF) == 0xFFFFFF && (px[20 * 64 + 20] & 0xFFFFFF) == 0);  /* inverted black -> white */
+    DestroyCursor(cur);
+    SelectObject(dc, old); DeleteDC(dc); DeleteObject(target); DeleteObject(green);
+}
+
+static void test_load(void)
+{
+    ICONINFO ii;
+    int w, h, bpp;
+    HICON f32 = LoadImageA(NULL, "test.ico", IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
+    CHECK(f32 && GetIconInfo(f32, &ii) && bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 32 && bmp_pixel(ii.hbmColor, 16, 16, 32) == 0xFFFF0000);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    HICON f16 = LoadImageA(NULL, "test.ico", IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+    CHECK(f16 && GetIconInfo(f16, &ii) && bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 16 && bmp_pixel(ii.hbmColor, 8, 8, 16) == 0xFF00FF00);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    HICON f48 = LoadImageA(NULL, "test.ico", IMAGE_ICON, 48, 48, LR_LOADFROMFILE);   /* the PNG entry */
+    CHECK(f48 && GetIconInfo(f48, &ii) && bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 48 && bmp_pixel(ii.hbmColor, 2, 2, 48) == 0xFF0000FF);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    HCURSOR cf = LoadCursorFromFileA("test.cur");
+    CHECK(cf && GetIconInfo(cf, &ii) && !ii.fIcon && ii.xHotspot == 5 && ii.yHotspot == 7 && ii.hbmColor == NULL);
+    DeleteObject(ii.hbmMask);
+    HCURSOR ani = LoadCursorFromFileA("test.ani");
+    CHECK(ani && GetIconInfo(ani, &ii) && ii.xHotspot == 3 && ii.yHotspot == 4);   /* first frame */
+    DeleteObject(ii.hbmMask);
+    SetLastError(0xdeadbeef);
+    CHECK(LoadImageA(NULL, "missing.ico", IMAGE_ICON, 0, 0, LR_LOADFROMFILE) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(LoadCursorFromFileA("missing.cur") == NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(LoadImageA(inst, MAKEINTRESOURCEA(100), 7, 0, 0, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* resources: LoadIcon/LoadCursor are shared */
+    HICON r1 = LoadIconA(inst, MAKEINTRESOURCEA(100)), r2 = LoadIconA(inst, MAKEINTRESOURCEA(100));
+    CHECK(r1 && r1 == r2);
+    CHECK(DestroyIcon(r1) && GetIconInfo(r1, &ii));                              /* shared icons survive DestroyIcon */
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    ICONINFOEXA ix = { sizeof ix };
+    CHECK(GetIconInfoExA(r1, &ix) && ix.wResID == 100 && strstr(ix.szModName, "cursoricon.exe") != NULL);
+    DeleteObject(ix.hbmColor); DeleteObject(ix.hbmMask);
+    ix.cbSize = 4;
+    SetLastError(0xdeadbeef);
+    CHECK(!GetIconInfoExA(r1, &ix) && GetLastError() == ERROR_INVALID_PARAMETER);
+    HICON r16 = LoadImageA(inst, MAKEINTRESOURCEA(100), IMAGE_ICON, 16, 16, 0);
+    CHECK(r16 && r16 != r1 && GetIconInfo(r16, &ii) && bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 16);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    HCURSOR rc = LoadCursorA(inst, MAKEINTRESOURCEA(101));
+    CHECK(rc && GetIconInfo(rc, &ii) && ii.xHotspot == 5 && ii.yHotspot == 7);
+    DeleteObject(ii.hbmMask);
+    HCURSOR ra = LoadCursorA(inst, MAKEINTRESOURCEA(102));                        /* RT_ANICURSOR */
+    CHECK(ra && GetIconInfo(ra, &ii) && ii.xHotspot == 3);
+    DeleteObject(ii.hbmMask);
+    SetLastError(0xdeadbeef);
+    CHECK(LoadIconA(inst, MAKEINTRESOURCEA(999)) == NULL && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND);
+    CHECK(LoadIconA(NULL, (LPCSTR)IDI_APPLICATION) != NULL);
+    CHECK(LoadCursorA(NULL, MAKEINTRESOURCEA(12345)) == NULL);
+    CHECK(DestroyIcon(f32) && DestroyIcon(f16) && DestroyIcon(f48) && DestroyCursor(cf) && DestroyCursor(ani) && DestroyIcon(r16));
+}
+
+int main(void)
+{
+    inst = GetModuleHandleA(NULL);
+    test_lookup();
+    test_from_resource();
+    HICON c = test_indirect();
+    test_create_cursor_icon();
+    test_copy_destroy(c);
+    test_draw();
+    test_load();
+    if (!fails) printf("CURSORICON OK\n");
+    return fails;
+}

@@ -59,7 +59,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 ## Build
 
 Requirements: g++ (C++20), make, python3, `libwayland-dev`, `wayland-protocols`,
-`libxkbcommon-dev`, `libpulse-dev`, `libpixman-1-dev`, FreeType, fontconfig, libxml2, the
+`libxkbcommon-dev`, `libpulse-dev`, `libpixman-1-dev`, FreeType, fontconfig, libxml2, libpng, the
 Mesa/glvnd GL and EGL headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come
 from them), and a Vulkan loader + driver at runtime. OpenGL needs `libEGL.so.1`,
 `libOpenGL.so.0` and `libwayland-egl.so.1` at runtime (loaded on first use). Vulkan headers
