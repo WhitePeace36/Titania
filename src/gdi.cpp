@@ -1716,7 +1716,11 @@ static void present(gdi_dc *dc)
 static HDC window_dc(HWND hwnd, bool whole)
 {
     gdi_guard g;
-    if (!hwnd) return screen_dc(2);
+    if (!hwnd) {
+        HDC h = screen_dc(2);
+        if (gdi_dc *dc = gdi_get_dc(h)) dc->desktop = true;
+        return h;
+    }
     tt_window *w = tt_window_get(hwnd);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     bool own = !whole && w->cls && (w->cls->style & (0x20 | 0x40));   /* CS_OWNDC, CS_CLASSDC */
@@ -1749,8 +1753,20 @@ static WINAPI int tt_ReleaseDC(HWND hwnd, HDC h)
     return 1;
 }
 HWND tt_gdi_dc_window(HDC h);
-static WINAPI HWND tt_WindowFromDC(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc && dc->kind == 1 ? dc->hwnd : nullptr; }
-HWND tt_gdi_dc_window(HDC h) { return tt_WindowFromDC(h); }   /* opengl.cpp */
+HWND tt_gdi_dc_window(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc && dc->kind == 1 ? dc->hwnd : nullptr; }   /* opengl.cpp */
+/* the window a DC draws into; GetDC(NULL)'s screen DC belongs to the desktop window as on Windows
+ * (ANGLE rejects a native display whose DC has no window: Chromium's GPU process then had no EGL) */
+static WINAPI HWND tt_WindowFromDC(HDC h)
+{
+    bool desktop = false;
+    HWND w = nullptr;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(h);
+        if (dc) { desktop = dc->desktop; w = dc->kind == 1 ? dc->hwnd : nullptr; }
+    }
+    return desktop ? ((HWND (WINAPI *)(void))tt_builtin_lookup("user32", "GetDesktopWindow"))() : w;
+}
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT_;
 static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
 {

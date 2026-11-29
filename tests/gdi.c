@@ -280,6 +280,19 @@ int main(void)
     MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
     HDC wdc = GetDC(wnd);
     CHECK(wdc && WindowFromDC(wdc) == wnd);
+    /* regression: GetDC(NULL)'s screen DC belongs to the desktop window (ANGLE checks it; Chromium had no GPU) */
+    {
+        HDC sdc = GetDC(NULL);
+        CHECK(sdc && WindowFromDC(sdc) == GetDesktopWindow() && GetDesktopWindow() != NULL);
+        ReleaseDC(NULL, sdc);
+        HDC ddc = CreateDCW(L"DISPLAY", NULL, NULL, NULL);
+        CHECK(ddc && WindowFromDC(ddc) == NULL);   /* a display DC from CreateDC has no window */
+        DeleteDC(ddc);
+        HDC mdc = CreateCompatibleDC(NULL);
+        CHECK(WindowFromDC(mdc) == NULL);
+        DeleteDC(mdc);
+        CHECK(WindowFromDC((HDC)(ULONG_PTR)0xdead0) == NULL);
+    }
     PAINTSTRUCT ps;
     HDC pdc = BeginPaint(wnd, &ps);
     CHECK(pdc && GetPixel(pdc, 5, 5) == RGB(0, 200, 0));   /* WM_ERASEBKGND filled it with the class brush */
