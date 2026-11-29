@@ -564,12 +564,45 @@ static WINAPI UINT tt_ExtractIconExA(LPCSTR file, int index, HICON *large, HICON
     if (!file) return 0;
     WCHAR *w = tt_u2w(file, -1); UINT r = tt_ExtractIconExW(w, index, large, small, n); free(w); return r;
 }
+/* the process's explicit AppUserModelID (taskbar grouping; on Wayland the closest thing is the
+ * xdg app id, which is set from the executable): kept and reported back as on Windows */
+static pthread_mutex_t appid_lock = PTHREAD_MUTEX_INITIALIZER;
+static WCHAR *explicit_appid;
+static WINAPI HRESULT tt_SetCurrentProcessExplicitAppUserModelID(const WCHAR *id)
+{
+    if (!id) return E_INVALIDARG_;
+    size_t n = tt_wcslen(id);
+    if (n > 128 /* the documented maximum */) return E_INVALIDARG_;
+    WCHAR *copy = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!copy) return (HRESULT)0x8007000E;   /* E_OUTOFMEMORY */
+    memcpy(copy, id, (n + 1) * sizeof(WCHAR));
+    pthread_mutex_lock(&appid_lock);
+    WCHAR *old = explicit_appid; explicit_appid = copy;
+    pthread_mutex_unlock(&appid_lock);
+    free(old);
+    return 0;
+}
+static WINAPI HRESULT tt_GetCurrentProcessExplicitAppUserModelID(WCHAR **out)
+{
+    if (!out) return E_INVALIDARG_;
+    *out = nullptr;
+    pthread_mutex_lock(&appid_lock);
+    HRESULT hr = (HRESULT)0x80004005;   /* E_FAIL: none was set */
+    if (explicit_appid) {
+        size_t bytes = (tt_wcslen(explicit_appid) + 1) * sizeof(WCHAR);
+        if ((*out = (WCHAR *)co_alloc(bytes))) { memcpy(*out, explicit_appid, bytes); hr = 0; }
+        else hr = (HRESULT)0x8007000E;
+    }
+    pthread_mutex_unlock(&appid_lock);
+    return hr;
+}
 TT_EXPORTS("shell32", shell_icons, TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA))
 TT_EXPORTS("shell32", shell_ext,
     TT_X(ShellExecuteExW), TT_X(ShellExecuteExA), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragQueryFileA), { "DragQueryFile", (void *)tt_DragQueryFileA }, TT_X(DragQueryPoint), TT_X(DragAcceptFiles), TT_X(DragFinish),
     TT_X(SHAppBarMessage), TT_X(SHChangeNotify), TT_X(SHQueryUserNotificationState), TT_X(Shell_NotifyIconW), TT_X(SHGetFileInfoW),
     TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetDesktopFolder),
-    TT_X(SHOpenFolderAndSelectItems), TT_X(SHOpenWithDialog), TT_X(SHCreateAssociationRegistration), TT_X(SHGetStockIconInfo), TT_X(SHGetMalloc))
+    TT_X(SHOpenFolderAndSelectItems), TT_X(SHOpenWithDialog), TT_X(SHCreateAssociationRegistration), TT_X(SHGetStockIconInfo), TT_X(SHGetMalloc),
+    TT_X(SetCurrentProcessExplicitAppUserModelID), TT_X(GetCurrentProcessExplicitAppUserModelID))
 TT_EXPORTS("ole32", ole32_ext,
     TT_X(CoGetMalloc), TT_X(ReleaseStgMedium), TT_X(OleDuplicateData),
     TT_X(PropVariantCopy), TT_X(StringFromCLSID), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(CoAllowSetForegroundWindow),

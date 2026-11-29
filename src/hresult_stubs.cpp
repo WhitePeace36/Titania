@@ -18,7 +18,6 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     if (out) *out = NULL;
     return E_NOTIMPL_;
 }
-static WINAPI HRESULT tt_SetCurrentProcessExplicitAppUserModelID(const WCHAR *id) { (void)id; return S_OK; }
 /* dcomp: DirectComposition. Swapchains present directly to the HWND (Wayland subsurface), so
  * there is no composition tree; Godot's D3D12 renderer only needs the DLL to load. */
 static WINAPI HRESULT tt_DCompositionCreateDevice(void *dxgi_device, const GUID *iid, void **out)
@@ -30,8 +29,7 @@ static WINAPI HRESULT tt_DCompositionCreateDevice(void *dxgi_device, const GUID 
 
 TT_EXPORTS("dcomp", hresult_dcomp, TT_X(DCompositionCreateDevice), { "DCompositionCreateDevice2", (void *)tt_DCompositionCreateDevice },
     { "DCompositionCreateDevice3", (void *)tt_DCompositionCreateDevice })
-TT_EXPORTS("shell32", hresult_shell32, TT_X(SHGetPropertyStoreForWindow),
-    TT_X(SetCurrentProcessExplicitAppUserModelID))
+TT_EXPORTS("shell32", hresult_shell32, TT_X(SHGetPropertyStoreForWindow))
 /* structured storage (compound files) is not implemented */
 static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, void **out) { (void)hg; (void)del; if (out) *out = NULL; return E_NOTIMPL; }
 static WINAPI HRESULT tt_GetHGlobalFromILockBytes(void *lb, void **out) { (void)lb; if (out) *out = NULL; return E_NOTIMPL; }

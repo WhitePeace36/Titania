@@ -1,7 +1,8 @@
 /* Compatibility subsystems found while bringing up an MFC/Inno-Setup game (4Classic): atoms, INI
  * files, activation contexts, mmio/RIFF, Unicode normalization and IDN, processor topology, WMI,
  * the LISTBOX control, CBT hooks, registered messages, scroll bars, critical-section debug info,
- * KTM transactions, VirtualProtect on system code, delay-load forwarders (shfolder, combase). */
+ * KTM transactions, VirtualProtect on system code, delay-load forwarders (shfolder, combase), the
+ * explicit AppUserModelID (Electron/Chromium). */
 #define COBJMACROS
 #define _WIN32_DCOM
 #include <stdio.h>
@@ -435,6 +436,28 @@ static void test_misc(void)
     if (wi) { ((gcs_t)GetProcAddress(wi, "InternetGetConnectedState"))(&flags, 0); CHECK(flags & 0x40 /* INTERNET_CONNECTION_CONFIGURED */); }
 }
 
+/* Set/GetCurrentProcessExplicitAppUserModelID: Unity Hub (Electron) delay-loads the getter and
+ * crashed when it was missing; the setter used to forget the ID */
+static void test_appusermodelid(void)
+{
+    WCHAR *id = (WCHAR *)1;
+    CHECK(GetCurrentProcessExplicitAppUserModelID(&id) == E_FAIL && id == NULL);   /* none set yet */
+    CHECK(SetCurrentProcessExplicitAppUserModelID(L"Titania.Test.App") == S_OK);
+    CHECK(GetCurrentProcessExplicitAppUserModelID(&id) == S_OK && id && !wcscmp(id, L"Titania.Test.App"));
+    CoTaskMemFree(id);
+    CHECK(SetCurrentProcessExplicitAppUserModelID(L"Second") == S_OK);
+    CHECK(GetCurrentProcessExplicitAppUserModelID(&id) == S_OK && !wcscmp(id, L"Second"));
+    CoTaskMemFree(id);
+    WCHAR big[200];
+    for (int i = 0; i < 199; i++) big[i] = 'a';
+    big[199] = 0;
+    CHECK(SetCurrentProcessExplicitAppUserModelID(big) == E_INVALIDARG);   /* longer than 128 characters */
+    CHECK(SetCurrentProcessExplicitAppUserModelID(NULL) == E_INVALIDARG);
+    CHECK(GetCurrentProcessExplicitAppUserModelID(NULL) == E_INVALIDARG);
+    CHECK(GetCurrentProcessExplicitAppUserModelID(&id) == S_OK && !wcscmp(id, L"Second"));   /* failures keep the old one */
+    CoTaskMemFree(id);
+}
+
 int main(void)
 {
     test_atoms();
@@ -446,6 +469,7 @@ int main(void)
     test_wmi();
     test_windows();
     test_misc();
+    test_appusermodelid();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("COMPAT OK\n");
     return 0;
