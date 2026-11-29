@@ -88,6 +88,10 @@ Display devices: `EnumDisplayDevices` reported canned IDs ("MONITOR\HCN0001", "P
 EnumDisplayDevices (IDs, keys, interface names), QueryDisplayConfig/DisplayConfigGetDeviceInfo (paths,
 modes with EDID timings, monitor names, device paths, D3DKMT's LUID) and setupapi/cfgmgr32 (Monitor
 and Display devices, EDID in the hardware key, monitor interface notifications).
+COMBOBOX: simple, drop-down and drop-down list combo boxes (dialog templates referenced the class,
+nothing implemented it) from an EDIT and a ComboLBox child, every CB_* message, CBN_* notifications,
+keyboard and mouse, owner-draw through the parent, GetComboBoxInfo. On the way: GetWindowText now
+asks the window (WM_GETTEXT) as on Windows, and LB_INSERTSTRING past the end fails.
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -107,8 +111,7 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 4. **setupapi beyond HID and displays**: audio endpoints (MMDevices as devnodes), installer functions
    (`SetupDiCallClassInstaller`, INF queues); `SetDisplayConfig`; the adapter's Video registry key
    contents (`HardwareInformation.*`).
-5. **user32 (306)**: `DeferWindowPos` family, `InvalidateRgn`, `GetGUIThreadInfo`, clipboard viewer;
-   COMBOBOX (dialog templates use it; LISTBOX exists).
+5. **user32 (306)**: `InvalidateRgn`, clipboard viewer; drawn scroll bars and menus.
 6. **gdi32 metafiles + usp10 (235)**, **dbghelp symbols (213)**, **winspool (184)**,
    **shell32 shell items (215)**, **advapi32 crypto/registry hives (214)**, **imm32 (129)**.
 7. Locale data: GetLocaleInfo/number formats are en-US only; a real NLS table is its own project.

@@ -528,9 +528,9 @@ screenshot pixel checks for GDI and OpenGL):
   GCN1 GPU with RADV, on headless Weston and KWin's virtual backend).
 
 **Not yet implemented** (priority order for running real games):
-1. Dialog boxes (`DialogBoxParam`, `CreateDialogParam`, the dialog manager) and the standard
-   controls (Button, Edit, Static, ListBox, ComboBox): Notepad++ and installers stop here.
-2. Builtin `vcruntime140`/`msvcp140`/`ucrtbase` (native redist DLLs work meanwhile).
+1. The remaining standard and common controls: menus drawn in the client area, scroll bars in the
+   non-client area, comctl32's list/tree views (dialogs, BUTTON/EDIT/STATIC/LISTBOX/COMBOBOX exist).
+2. Builtin `msvcp140`/`ucrtbase` (vcruntime140 is builtin; native redist DLLs work meanwhile).
 3. Validation in a real Plasma session on a physical display (done so far: headless Weston,
    `kwin_wayland --virtual`). KWin's virtual backend on the test VM sometimes composites at
    ~20 fps and withholds `wp_presentation` feedback, for native Vulkan clients too; anything

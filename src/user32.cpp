@@ -864,12 +864,48 @@ static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
     free(u);
     return r;
 }
+/* the stored title (DefWindowProc's WM_GETTEXT / WM_GETTEXTLENGTH) */
+static int title_text_w(HWND h, LPWSTR buf, int n)
+{ tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; int l = w->title ? (int)tt_wcslen(w->title) : 0; if (l >= n) l = n - 1; if (l) memcpy(buf, w->title, l * 2); buf[l] = 0; return l; }
+static int title_text_a(HWND h, LPSTR buf, int n)
+{ tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; char *s = w->title ? tt_w2u(w->title, -1) : strdup(""); int l = (int)strlen(s); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
+static int title_len_w(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? (int)tt_wcslen(w->title) : 0; }
+static int title_len_a(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->title) return 0; char *s = tt_w2u(w->title, -1); int l = (int)strlen(s); free(s); return l; }
+/* GetWindowText asks the window (WM_GETTEXT), as Windows does for windows of the calling process:
+ * controls such as combo boxes keep their text elsewhere */
 static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
-{ tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; int l = w->title ? (int)tt_wcslen(w->title) : 0; if (l >= n) l = n - 1; if (l) memcpy(buf, w->title, l * 2); buf[l] = 0; return l; }
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || n <= 0 || !buf) { if (!w) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    buf[0] = 0;
+    if (w->unicode) return (int)send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf);
+    char *a = (char *)calloc((size_t)n * 4 + 1, 1);
+    send_message(h, WM_GETTEXT, (WPARAM)n * 4, (LPARAM)a);
+    int l = tt_utf8_to_utf16(a, -1, buf, n);
+    free(a);
+    if (l <= 0) { buf[0] = 0; return 0; }
+    if (l > n) l = n;
+    buf[l - 1] = 0;
+    return (int)tt_wcslen(buf);
+}
 static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
-{ tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; char *s = w->title ? tt_w2u(w->title, -1) : strdup(""); int l = (int)strlen(s); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
-static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? (int)tt_wcslen(w->title) : 0; }
-static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->title) return 0; char *s = tt_w2u(w->title, -1); int l = (int)strlen(s); free(s); return l; }
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || n <= 0 || !buf) { if (!w) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    buf[0] = 0;
+    if (!w->unicode) return (int)send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf);
+    WCHAR *t = (WCHAR *)calloc((size_t)n + 1, sizeof(WCHAR));
+    send_message(h, WM_GETTEXT, (WPARAM)n, (LPARAM)t);
+    char *s = tt_w2u(t, -1);
+    free(t);
+    int l = (int)strlen(s);
+    if (l >= n) l = n - 1;
+    memcpy(buf, s, (size_t)l); buf[l] = 0;
+    free(s);
+    return l;
+}
+static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message(h, WM_GETTEXTLENGTH, 0, 0); }
+static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message(h, WM_GETTEXTLENGTH, 0, 0); }
 
 /* ------------------------------------------------------------------ geometry APIs */
 
@@ -1230,8 +1266,8 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_SETCURSOR:
         if (w && (LOWORD_(lp) == 1)) { extern HCURSOR tt_set_cursor_internal(HCURSOR c); tt_set_cursor_internal(w->cls->cursor); return TRUE; }
         return FALSE;
-    case WM_GETTEXT: return tt_GetWindowTextW(h, (LPWSTR)lp, (int)wp);
-    case WM_GETTEXTLENGTH: return tt_GetWindowTextLengthW(h);
+    case WM_GETTEXT: return title_text_w(h, (LPWSTR)lp, (int)wp);
+    case WM_GETTEXTLENGTH: return title_len_w(h);
     case WM_SETTEXT: if (w) set_title(w, (LPCWSTR)lp); return w != NULL;
     case WM_SYSCOMMAND:
         switch (wp & 0xFFF0) {
@@ -1252,14 +1288,14 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 static LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == WM_GETTEXT) return tt_GetWindowTextA(h, (LPSTR)lp, (int)wp);
+    if (m == WM_GETTEXT) return title_text_a(h, (LPSTR)lp, (int)wp);
     if (m == WM_SETTEXT) {
         tt_window *w = tt_window_get(h);
         if (!w) return FALSE;
         WCHAR *u = tt_u2w(lp ? (LPCSTR)lp : "", -1); set_title(w, u); free(u);
         return TRUE;
     }
-    if (m == WM_GETTEXTLENGTH) return tt_GetWindowTextLengthA(h);
+    if (m == WM_GETTEXTLENGTH) return title_len_a(h);
     return tt_DefWindowProcW(h, m, wp, lp);
 }
 static WINAPI LRESULT tt_CallWindowProcW(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return p ? p(h, m, w, l) : 0; }

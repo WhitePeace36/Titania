@@ -53,6 +53,7 @@ if command -v script >/dev/null 2>&1; then
     run "console on a pseudo-terminal (key events from terminal bytes, WriteConsoleInput, ReadConsoleW)" "CONSOLE OK" \
         sh -c '(sleep 1; printf "aB\033[A\033[15~\r"; sleep 20) | script -qefc "env TITANIA_STRICT=1 ../titania console.exe tty" /dev/null'
 else skip "console on a pseudo-terminal" "script(1) not installed"; fi
+run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mouse, edit, owner-draw, templates, ANSI)" "COMBOBOX OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania combobox.exe
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe

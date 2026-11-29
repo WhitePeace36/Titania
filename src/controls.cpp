@@ -363,7 +363,8 @@ static int insert(listbox *b, int at, LPARAM lp, bool sorted)
         at = 0;
         if (has_strings(b)) { while (at < n && ci_compare(b->items[at].text, it.text) <= 0) at++; }
         else at = n;   /* owner-draw without strings would ask WM_COMPAREITEM; append */
-    } else if (at < 0 || at > n) at = n;
+    } else if (at > n) return LB_ERR;   /* past the end (Windows); -1 appends */
+    else if (at < 0) at = n;
     b->items.insert(b->items.begin() + at, it);
     if (b->cur >= at) b->cur++;
     if (b->caret >= at) b->caret++;
@@ -708,7 +709,9 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     if (is("listbox") || is("combolbox")) { *wnd_extra = (int)sizeof(void *); *style = 0x8 /* CS_DBLCLKS */ | 0x80 /* CS_PARENTDC */; return (WNDPROC)listbox_proc; }
     extern WNDPROC tt_stdctrl_class_proc(const WCHAR *, int *, UINT *);   /* stdctrls.cpp */
     extern WNDPROC tt_dialog_class_proc(const WCHAR *, int *, UINT *);    /* dialog.cpp */
+    extern WNDPROC tt_combobox_class_proc(const WCHAR *, int *, UINT *);  /* combobox.cpp */
     if (WNDPROC p = tt_stdctrl_class_proc(name, wnd_extra, style)) return p;
+    if (WNDPROC p = tt_combobox_class_proc(name, wnd_extra, style)) return p;
     return tt_dialog_class_proc(name, wnd_extra, style);
 }
 
