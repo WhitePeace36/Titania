@@ -619,6 +619,130 @@ static WINAPI DWORD tt_GetBestInterfaceEx(const void *dst, DWORD *idx)
     if (!((sockaddr_in *)&s)->sin_port) ((sockaddr_in *)&s)->sin_port = htons(9);
     return best_interface(s, sizeof(sockaddr_in), idx);
 }
+/* GetBestRoute2: the kernel's own route lookup (RTM_GETROUTE, what "ip route get" asks). A plain
+ * lookup gives the interface, gateway and preferred source; RTM_F_FIB_MATCH gives the routing table
+ * entry that matched (its prefix, metric and origin), which is what Windows reports as the route. */
+namespace {
+struct route_info { bool ok; int err; unsigned char dst_len, type, protocol; unsigned oif; uint32_t prio;
+                    uint8_t dst[16], gw[16], src[16]; bool has_dst, has_gw, has_src; };
+route_info route_get(int fam, const uint8_t *dst, const uint8_t *src, unsigned oif, bool fib_match)
+{
+    route_info ri = {};
+    int alen = fam == AF_INET ? 4 : 16;
+    struct { nlmsghdr h; rtmsg r; char attrs[128]; } req = {};
+    req.h.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
+    req.h.nlmsg_type = RTM_GETROUTE;
+    req.h.nlmsg_flags = NLM_F_REQUEST;
+    req.r.rtm_family = (unsigned char)fam;
+    req.r.rtm_dst_len = (unsigned char)(alen * 8);
+    if (fib_match) req.r.rtm_flags = RTM_F_FIB_MATCH;
+    auto add = [&](unsigned short type, const void *data, int n) {
+        rtattr *a = (rtattr *)((char *)&req + NLMSG_ALIGN(req.h.nlmsg_len));
+        a->rta_type = type; a->rta_len = (unsigned short)RTA_LENGTH(n);
+        memcpy(RTA_DATA(a), data, (size_t)n);
+        req.h.nlmsg_len = NLMSG_ALIGN(req.h.nlmsg_len) + RTA_ALIGN(a->rta_len);
+    };
+    add(RTA_DST, dst, alen);
+    if (src) { add(RTA_SRC, src, alen); req.r.rtm_src_len = (unsigned char)(alen * 8); }
+    if (oif) add(RTA_OIF, &oif, 4);
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0) { ri.err = errno; return ri; }
+    sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
+    timeval tv = { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    alignas(nlmsghdr) char buf[4096];
+    ssize_t n = -1;
+    if (sendto(fd, &req, req.h.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa) >= 0) n = recv(fd, buf, sizeof buf, 0);
+    if (n < 0) ri.err = errno;
+    close(fd);
+    for (nlmsghdr *h = (nlmsghdr *)buf; n > 0 && NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
+        if (h->nlmsg_type == NLMSG_ERROR) { ri.err = -((nlmsgerr *)NLMSG_DATA(h))->error; break; }
+        if (h->nlmsg_type != RTM_NEWROUTE) continue;
+        rtmsg *r = (rtmsg *)NLMSG_DATA(h);
+        ri.ok = true; ri.dst_len = r->rtm_dst_len; ri.type = r->rtm_type; ri.protocol = r->rtm_protocol;
+        int len = (int)RTM_PAYLOAD(h);
+        for (rtattr *a = RTM_RTA(r); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+            int dl = (int)RTA_PAYLOAD(a);
+            if (a->rta_type == RTA_OIF && dl == 4) memcpy(&ri.oif, RTA_DATA(a), 4);
+            else if (a->rta_type == RTA_PRIORITY && dl == 4) memcpy(&ri.prio, RTA_DATA(a), 4);
+            else if (a->rta_type == RTA_DST && dl == alen) { memcpy(ri.dst, RTA_DATA(a), (size_t)alen); ri.has_dst = true; }
+            else if (a->rta_type == RTA_GATEWAY && dl == alen) { memcpy(ri.gw, RTA_DATA(a), (size_t)alen); ri.has_gw = true; }
+            else if (a->rta_type == RTA_PREFSRC && dl == alen) { memcpy(ri.src, RTA_DATA(a), (size_t)alen); ri.has_src = true; }
+        }
+        break;
+    }
+    return ri;
+}
+#pragma pack(push, 4)
+struct SOCKADDR_INET_ { uint16_t family; uint16_t port; union { struct { uint8_t a4[4]; uint8_t zero[8]; } v4; struct { uint32_t flow; uint8_t a6[16]; uint32_t scope; } v6; } u; };
+struct IPFORWARD_ROW2 {
+    uint64_t InterfaceLuid; DWORD InterfaceIndex;
+    SOCKADDR_INET_ DestinationPrefix; uint8_t PrefixLength;   /* IP_ADDRESS_PREFIX */
+    SOCKADDR_INET_ NextHop; uint8_t SitePrefixLength;
+    DWORD ValidLifetime, PreferredLifetime, Metric; int Protocol;
+    uint8_t Loopback, AutoconfigureAddress, Publish, Immortal;
+    DWORD Age; int Origin;
+};
+#pragma pack(pop)
+static_assert(sizeof(SOCKADDR_INET_) == 28 && sizeof(IPFORWARD_ROW2) == 104, "MIB_IPFORWARD_ROW2 layout");
+void put_inet(SOCKADDR_INET_ *s, int fam, const uint8_t *a, uint32_t scope)
+{
+    memset(s, 0, sizeof *s);
+    if (fam == AF_INET) { s->family = AF_INET; if (a) memcpy(s->u.v4.a4, a, 4); }
+    else { s->family = WS_AF_INET6; if (a) memcpy(s->u.v6.a6, a, 16); s->u.v6.scope = scope; }
+}
+}
+static WINAPI DWORD tt_GetBestRoute2(const uint64_t *luid, DWORD index, const SOCKADDR_INET_ *source, const SOCKADDR_INET_ *dest,
+                                     ULONG sort, IPFORWARD_ROW2 *route, SOCKADDR_INET_ *best_src)
+{
+    (void)sort;
+    if (!dest || !route || !best_src) return ERR_INVALID_PARAMETER;
+    int fam = dest->family == AF_INET ? AF_INET : dest->family == WS_AF_INET6 ? AF_INET6 : 0;
+    if (!fam || (source && source->family && source->family != dest->family)) return ERR_INVALID_PARAMETER;
+    const uint8_t *d = fam == AF_INET ? dest->u.v4.a4 : dest->u.v6.a6;
+    const uint8_t *s = nullptr;
+    static const uint8_t zero[16] = {};
+    if (source && source->family && memcmp(fam == AF_INET ? source->u.v4.a4 : source->u.v6.a6, zero, fam == AF_INET ? 4 : 16))
+        s = fam == AF_INET ? source->u.v4.a4 : source->u.v6.a6;
+    std::vector<ifc> list = interfaces(); const ifc *want = nullptr;
+    if (((luid && *luid) || index) && !find_if(list, luid ? *luid : 0, index, &want)) return ERR_FILE_NOT_FOUND;
+    unsigned oif = want ? want->index : fam == AF_INET6 ? dest->u.v6.scope : 0;   /* a link-local destination names its link */
+    route_info r = route_get(fam, d, s, oif, false);
+    if (!r.ok) return r.err == ENETUNREACH || r.err == EHOSTUNREACH ? 1231 /* ERROR_NETWORK_UNREACHABLE */ : r.err == EINVAL ? ERR_INVALID_PARAMETER : 1168 /* ERROR_NOT_FOUND */;
+    if (r.type == RTN_UNREACHABLE || r.type == RTN_BLACKHOLE || r.type == RTN_PROHIBIT) return 1231;
+    route_info m = route_get(fam, d, s, oif, true);   /* the table entry (falls back to the host route on old kernels) */
+    if (!m.ok) m = r;
+    const ifc *out = nullptr;
+    for (const ifc &i : list) if (i.index == r.oif) out = &i;
+    if (!out) return 1168;
+    memset(route, 0, sizeof *route);
+    route->InterfaceLuid = luid_of(*out); route->InterfaceIndex = out->index;
+    put_inet(&route->DestinationPrefix, fam, m.has_dst ? m.dst : nullptr, 0);
+    route->PrefixLength = m.dst_len;
+    put_inet(&route->NextHop, fam, r.has_gw ? r.gw : nullptr, 0);   /* on-link: the unspecified address */
+    route->ValidLifetime = route->PreferredLifetime = 0xFFFFFFFF;
+    route->Metric = m.prio;
+    bool kernel = m.protocol == RTPROT_KERNEL || m.type == RTN_LOCAL;
+    route->Protocol = kernel ? 2 /* MIB_IPPROTO_LOCAL */ : 3 /* MIB_IPPROTO_NETMGMT */;
+    route->Loopback = m.type == RTN_LOCAL || (out->flags & IFF_LOOPBACK);
+    route->AutoconfigureAddress = m.protocol == RTPROT_RA;
+    route->Immortal = kernel;
+    route->Origin = m.protocol == RTPROT_DHCP ? 2 /* NlroDHCP */ : m.protocol == RTPROT_RA ? 3 /* NlroRouterAdvertisement */ : kernel ? 1 /* NlroWellKnown */ : 0 /* NlroManual */;
+    uint8_t src[16] = {};
+    if (s) memcpy(src, s, fam == AF_INET ? 4 : 16);
+    else if (r.has_src) memcpy(src, r.src, sizeof src);
+    else {   /* no preferred source in the route: the address a connected socket would use */
+        int u = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        sockaddr_storage to = {}, loc = {}; socklen_t tl, ll = sizeof loc;
+        if (fam == AF_INET) { sockaddr_in *a = (sockaddr_in *)&to; a->sin_family = AF_INET; a->sin_port = htons(9); memcpy(&a->sin_addr, d, 4); tl = sizeof *a; }
+        else { sockaddr_in6 *a = (sockaddr_in6 *)&to; a->sin6_family = AF_INET6; a->sin6_port = htons(9); memcpy(&a->sin6_addr, d, 16); a->sin6_scope_id = out->index; tl = sizeof *a; }
+        if (u >= 0 && !connect(u, (sockaddr *)&to, tl) && !getsockname(u, (sockaddr *)&loc, &ll))
+            memcpy(src, fam == AF_INET ? (void *)&((sockaddr_in *)&loc)->sin_addr : (void *)&((sockaddr_in6 *)&loc)->sin6_addr, fam == AF_INET ? 4 : 16);
+        if (u >= 0) close(u);
+    }
+    put_inet(best_src, fam, src, fam == AF_INET6 && src[0] == 0xFE && (src[1] & 0xC0) == 0x80 ? out->index : 0);
+    return NO_ERROR_;
+}
 static WINAPI DWORD tt_IpReleaseAddress(void *a) { (void)a; return ERR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_IpRenewAddress(void *a) { (void)a; return ERR_NOT_SUPPORTED; }
 
@@ -927,6 +1051,6 @@ TT_EXPORTS("iphlpapi", iphlpapi,
     TT_X(GetIfEntry2Ex), TT_X(GetNumberOfInterfaces), TT_X(GetInterfaceInfo), TT_X(GetIpAddrTable), TT_X(GetNetworkParams),
     TT_X(if_nametoindex), TT_X(if_indextoname), TT_X(ConvertInterfaceIndexToLuid), TT_X(ConvertInterfaceLuidToIndex),
     TT_X(ConvertInterfaceLuidToNameA), TT_X(ConvertInterfaceLuidToNameW), TT_X(ConvertInterfaceNameToLuidA), TT_X(ConvertInterfaceNameToLuidW),
-    TT_X(ConvertInterfaceLuidToGuid), TT_X(ConvertInterfaceGuidToLuid), TT_X(GetBestInterface), TT_X(GetBestInterfaceEx),
+    TT_X(ConvertInterfaceLuidToGuid), TT_X(ConvertInterfaceGuidToLuid), TT_X(GetBestInterface), TT_X(GetBestInterfaceEx), TT_X(GetBestRoute2),
     TT_X(IpReleaseAddress), TT_X(IpRenewAddress), TT_X(NotifyAddrChange), TT_X(NotifyRouteChange), TT_X(CancelIPChangeNotify),
     TT_X(NotifyIpInterfaceChange), TT_X(NotifyUnicastIpAddressChange), TT_X(NotifyRouteChange2), TT_X(CancelMibChangeNotify2))

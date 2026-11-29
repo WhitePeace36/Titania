@@ -86,6 +86,41 @@ int main(void)
         CHECK(GetBestInterface(htonl(INADDR_LOOPBACK), &best) == NO_ERROR && best == lo->IfIndex);
         struct sockaddr_in dst = { 0 }; dst.sin_family = AF_INET; dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         CHECK(GetBestInterfaceEx((struct sockaddr *)&dst, &best) == NO_ERROR && best == lo->IfIndex);
+        /* GetBestRoute2 (Chromium/Electron delay-load it from the network service and crash when it is missing) */
+        {
+            SOCKADDR_INET to, src; MIB_IPFORWARD_ROW2 r;
+            memset(&to, 0, sizeof to); to.Ipv4.sin_family = AF_INET; to.Ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            memset(&r, 0xcc, sizeof r); memset(&src, 0xcc, sizeof src);
+            CHECK(GetBestRoute2(NULL, 0, NULL, &to, 0, &r, &src) == NO_ERROR);
+            CHECK(r.InterfaceIndex == lo->IfIndex && r.InterfaceLuid.Value == lo->Luid.Value);
+            CHECK(r.DestinationPrefix.Prefix.si_family == AF_INET && r.DestinationPrefix.PrefixLength >= 8 && r.DestinationPrefix.PrefixLength <= 32);
+            CHECK((ntohl(r.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr) >> 24) == 127);
+            CHECK(r.NextHop.si_family == AF_INET && r.NextHop.Ipv4.sin_addr.s_addr == 0);   /* on-link */
+            CHECK(r.Loopback && r.ValidLifetime == 0xFFFFFFFF && r.Protocol == MIB_IPPROTO_LOCAL);
+            CHECK(src.si_family == AF_INET && src.Ipv4.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+            /* restricted to an interface, by index and by LUID */
+            CHECK(GetBestRoute2(NULL, lo->IfIndex, NULL, &to, 0, &r, &src) == NO_ERROR && r.InterfaceIndex == lo->IfIndex);
+            CHECK(GetBestRoute2(&lo->Luid, 0, NULL, &to, 0, &r, &src) == NO_ERROR && r.InterfaceIndex == lo->IfIndex);
+            /* IPv6 loopback, when the host has IPv6 */
+            SOCKADDR_INET to6; memset(&to6, 0, sizeof to6); to6.Ipv6.sin6_family = AF_INET6; to6.Ipv6.sin6_addr.s6_addr[15] = 1;
+            DWORD r6x = GetBestRoute2(NULL, 0, NULL, &to6, 0, &r, &src);
+            if (r6x == NO_ERROR) CHECK(r.DestinationPrefix.Prefix.si_family == AF_INET6 && r.InterfaceIndex == lo->IfIndex && src.si_family == AF_INET6 && src.Ipv6.sin6_addr.s6_addr[15] == 1);
+            /* a route through a gateway reports its table entry (prefix shorter than a host route) and the gateway */
+            DWORD via = 0;
+            SOCKADDR_INET remote; memset(&remote, 0, sizeof remote); remote.Ipv4.sin_family = AF_INET; remote.Ipv4.sin_addr.s_addr = htonl(0xC0000201);   /* 192.0.2.1, TEST-NET-1 */
+            if (GetBestInterface(remote.Ipv4.sin_addr.s_addr, &via) == NO_ERROR && via != lo->IfIndex && GetBestRoute2(NULL, 0, NULL, &remote, 0, &r, &src) == NO_ERROR) {
+                CHECK(r.InterfaceIndex == via && src.si_family == AF_INET && src.Ipv4.sin_addr.s_addr != 0);
+                if (r.NextHop.Ipv4.sin_addr.s_addr) CHECK(r.DestinationPrefix.PrefixLength < 32);
+            }
+            /* failures */
+            CHECK(GetBestRoute2(NULL, 0, NULL, NULL, 0, &r, &src) == ERROR_INVALID_PARAMETER);
+            CHECK(GetBestRoute2(NULL, 0, NULL, &to, 0, NULL, &src) == ERROR_INVALID_PARAMETER);
+            CHECK(GetBestRoute2(NULL, 0, NULL, &to, 0, &r, NULL) == ERROR_INVALID_PARAMETER);
+            SOCKADDR_INET bad; memset(&bad, 0, sizeof bad); bad.si_family = AF_UNIX;
+            CHECK(GetBestRoute2(NULL, 0, NULL, &bad, 0, &r, &src) == ERROR_INVALID_PARAMETER);
+            CHECK(GetBestRoute2(NULL, 0, &to6, &to, 0, &r, &src) == ERROR_INVALID_PARAMETER);   /* source of another family */
+            CHECK(GetBestRoute2(NULL, 0x7FFFFFF, NULL, &to, 0, &r, &src) == ERROR_FILE_NOT_FOUND);   /* no such interface */
+        }
         ULONG ts = 0; GetIpAddrTable(NULL, &ts, FALSE);
         MIB_IPADDRTABLE *it = (MIB_IPADDRTABLE *)malloc(ts);
         int lo_row = 0;
