@@ -401,7 +401,33 @@ static void test_joystick(IDirectInput8A *di)
     CHECK(vp.dwData == MAKELONG(0x046d, 0xc215));
     DIPROPGUIDANDPATH gp = { { sizeof gp, sizeof(DIPROPHEADER), 0, DIPH_DEVICE } };
     CHECK_HR(IDirectInputDevice8_GetProperty(j, DIPROP_GUIDANDPATH, &gp.diph), DI_OK);
-    CHECK(wcsstr(gp.wszPath, L"vid_046d&pid_c215") != NULL);
+    CHECK(wcsstr(gp.wszPath, L"vid_046d&pid_c215&ig_00") != NULL);       /* the XInput pad 0: "IG_" marks XInput devices */
+    /* raw input lists the stick as a HID device (SDL matches DirectInput devices against it) */
+    {
+        RAWINPUTDEVICELIST rl[8]; UINT rn = 8;
+        UINT got = GetRawInputDeviceList(rl, &rn, sizeof rl[0]);
+        CHECK(got >= 3 && got != (UINT)-1);
+        HANDLE hid = NULL;
+        for (UINT i = 0; i < got && got != (UINT)-1; i++) if (rl[i].dwType == RIM_TYPEHID) hid = rl[i].hDevice;
+        CHECK(hid != NULL);
+        RID_DEVICE_INFO di = { sizeof di }; UINT dsz = sizeof di;
+        CHECK(GetRawInputDeviceInfoA(hid, RIDI_DEVICEINFO, &di, &dsz) == sizeof di && di.dwType == RIM_TYPEHID);
+        CHECK(MAKELONG(di.hid.dwVendorId, di.hid.dwProductId) == (LONG)MAKELONG(0x046d, 0xc215) && di.hid.usUsagePage == 1);
+        char rname[256]; UINT nsz = sizeof rname;
+        CHECK(GetRawInputDeviceInfoA(hid, RIDI_DEVICENAME, rname, &nsz) > 0 && strstr(rname, "VID_046D&PID_C215&IG_00") != NULL);
+        UINT need = 0;
+        CHECK(GetRawInputDeviceInfoW(hid, RIDI_DEVICENAME, NULL, &need) == 0 && need == strlen(rname) + 1);
+        UINT small = 4;
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputDeviceInfoA(hid, RIDI_DEVICENAME, rname, &small) == (UINT)-1 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && small == need);
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputDeviceInfoA((HANDLE)0x7777, RIDI_DEVICEINFO, &di, &dsz) == (UINT)-1 && GetLastError() == ERROR_INVALID_HANDLE);
+        rn = 1;
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputDeviceList(rl, &rn, sizeof rl[0]) == (UINT)-1 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && rn == got);
+        SetLastError(0xdeadbeef);
+        CHECK(GetRawInputDeviceList(rl, &rn, 4) == (UINT)-1 && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
 
     CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &c_dfDIJoystick2), DI_OK);
     DIDEVICEOBJECTINSTANCEA oi = { sizeof oi };

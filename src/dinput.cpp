@@ -759,8 +759,8 @@ public:
             if (i >= 0 || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
             DIPROPGUIDANDPATH_ *p = (DIPROPGUIDANDPATH_ *)h;
             p->guidClass = GUID_DEVCLASS_HIDCLASS;
-            char path[160];
-            snprintf(path, sizeof path, "\\\\?\\hid#vid_%04x&pid_%04x#%u&titania&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", dv->d.info.vendor, dv->d.info.product, dv->d.joy_id);
+            char path[200];
+            tt_joy_hid_path(&dv->d.info, path, sizeof path);
             copy_name(p->wszPath, path, 260);
             break;
         }

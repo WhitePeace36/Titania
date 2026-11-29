@@ -4,11 +4,13 @@
  * are posted into the owner's queue, so WndProcs always run on the right thread.
  */
 #include "user.h"
+#include "joystick.h"
 #include <unistd.h>
 #include <time.h>
 #include <math.h>
 #include <errno.h>
 #include <wctype.h>
+#include <ctype.h>
 #include <array>
 #include <sys/syscall.h>
 #include <algorithm>
@@ -1723,31 +1725,82 @@ static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size
 }
 static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr) { (void)data; (void)hdr; *size = 0; return 0; }
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
+/* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
+ * (0x100 + its joystick id), named like Windows names them (XInput pads with "IG_") */
+#define RAW_JOY_BASE 0x100
+static std::vector<tt_joy_info> raw_joysticks(void)
+{
+    tt_joy_info js[16];
+    int n = tt_joy_list(js, 16);
+    return std::vector<tt_joy_info>(js, js + (n < 16 ? n : 16));
+}
 static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT sz)
 {
-    (void)sz;
-    if (!l) { *n = 2; return 0; }
-    if (*n < 2) { *n = 2; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
-    l[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 }; l[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 };
-    return 2;
+    if (!n || sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    std::vector<tt_joy_info> js = raw_joysticks();
+    UINT count = 2 + (UINT)js.size();
+    if (!l) { *n = count; return 0; }
+    if (*n < count) { *n = count; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    l[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
+    l[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
+    for (size_t i = 0; i < js.size(); i++) l[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
+    return count;
 }
-static WINAPI UINT tt_GetRawInputDeviceInfoW(HANDLE dev, UINT cmd, void *data, UINT *size)
+static bool raw_device_name(HANDLE dev, char *out, size_t n)
 {
-    if (cmd == 0x2000000b /* RIDI_DEVICEINFO */) {
-        if (!data || *size < 32) { *size = 32; return data ? (UINT)-1 : 0; }
-        memset(data, 0, 32); ((DWORD *)data)[0] = 32; ((DWORD *)data)[1] = (DWORD)((uintptr_t)dev == 1 ? 0 : 1);
-        if ((uintptr_t)dev == 1) { ((DWORD *)data)[3] = 5; ((DWORD *)data)[4] = 1000; } else { ((DWORD *)data)[2] = 4; ((DWORD *)data)[5] = 12; ((DWORD *)data)[7] = 101; }
-        return 32;
-    }
-    if (cmd == 0x20000007 /* RIDI_DEVICENAME */) {
-        const char *n = (uintptr_t)dev == 1 ? "\\\\?\\HID#VID_0000&PID_0001#mouse" : "\\\\?\\HID#VID_0000&PID_0002#keyboard";
-        UINT need = (UINT)strlen(n) + 1;
-        if (!data || *size < need) { *size = need; return data ? (UINT)-1 : 0; }
-        tt_utf8_to_utf16(n, -1, ((WCHAR*)data), (int)need);
-        return need;
-    }
-    *size = 0; return 0;
+    uintptr_t v = (uintptr_t)dev;
+    if (v == 1) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0001#titania&mouse#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
+    if (v == 2) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0002#titania&keyboard#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
+    tt_joy_info j;
+    if (v < RAW_JOY_BASE || !tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j)) return false;
+    tt_joy_hid_path(&j, out, n);
+    /* raw input names are upper case up to the instance part, as on Windows ("\\?\HID#VID_..&PID_..&IG_00#..."):
+     * SDL looks for "IG_" there to recognise XInput pads */
+    int hashes = 0;
+    for (char *c = out; *c && hashes < 2; c++) { if (*c == '#') hashes++; else *c = (char)toupper((unsigned char)*c); }
+    return true;
 }
+static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool wide)
+{
+    if (!size) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    uintptr_t v = (uintptr_t)dev;
+    tt_joy_info j = {};
+    bool joy = v >= RAW_JOY_BASE && tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j);
+    if (v != 1 && v != 2 && !joy) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
+    if (cmd == 0x20000007 /* RIDI_DEVICENAME */) {                  /* size in characters */
+        char name[256];
+        raw_device_name(dev, name, sizeof name);
+        UINT need = (UINT)strlen(name) + 1;
+        if (!data || *size < need) { *size = need; if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+        if (wide) tt_utf8_to_utf16(name, -1, (WCHAR *)data, (int)need); else memcpy(data, name, need);
+        return need - 1;
+    }
+    if (cmd == 0x2000000b /* RIDI_DEVICEINFO */) {
+        struct RID_DEVICE_INFO_ { DWORD cbSize, dwType; union { struct { DWORD dwId, dwNumberOfButtons, dwSampleRate; BOOL fHasHorizontalWheel; } mouse;
+            struct { DWORD dwType, dwSubType, dwKeyboardMode, dwNumberOfFunctionKeys, dwNumberOfIndicators, dwNumberOfKeysTotal; } keyboard;
+            struct { DWORD dwVendorId, dwProductId, dwVersionNumber; USHORT usUsagePage, usUsage; } hid; }; };
+        static_assert(sizeof(RID_DEVICE_INFO_) == 32);
+        if (!data || *size < sizeof(RID_DEVICE_INFO_)) { *size = sizeof(RID_DEVICE_INFO_); if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+        RID_DEVICE_INFO_ *o = (RID_DEVICE_INFO_ *)data;
+        memset(o, 0, sizeof *o);
+        o->cbSize = sizeof *o;
+        if (v == 1) { o->dwType = 0; o->mouse.dwId = 256; o->mouse.dwNumberOfButtons = 5; o->mouse.dwSampleRate = 1000; o->mouse.fHasHorizontalWheel = TRUE; }
+        else if (v == 2) { o->dwType = 1; o->keyboard.dwType = 4; o->keyboard.dwSubType = 0; o->keyboard.dwKeyboardMode = 1; o->keyboard.dwNumberOfFunctionKeys = 12;
+                           o->keyboard.dwNumberOfIndicators = 3; o->keyboard.dwNumberOfKeysTotal = 101; }
+        else { o->dwType = 2; o->hid.dwVendorId = j.vendor; o->hid.dwProductId = j.product; o->hid.dwVersionNumber = j.version;
+               o->hid.usUsagePage = 1; o->hid.usUsage = tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4; }
+        *size = sizeof *o;
+        return sizeof *o;
+    }
+    if (cmd == 0x20000005 /* RIDI_PREPARSEDDATA */) {               /* evdev controllers have no HID report descriptor here */
+        *size = 0;
+        return 0;
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return (UINT)-1;
+}
+static WINAPI UINT tt_GetRawInputDeviceInfoW(HANDLE dev, UINT cmd, void *data, UINT *size) { return raw_device_info(dev, cmd, data, size, true); }
+static WINAPI UINT tt_GetRawInputDeviceInfoA(HANDLE dev, UINT cmd, void *data, UINT *size) { return raw_device_info(dev, cmd, data, size, false); }
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz) { (void)d; (void)sz; *n = 0; return 0; }
 static WINAPI LRESULT tt_DefRawInputProc(void *p, int n, UINT h) { (void)p; (void)n; (void)h; return 0; }
 /* TrackMouseEvent: WM_MOUSELEAVE when the cursor leaves the tracked window (checked on every cursor move),
@@ -2638,7 +2691,7 @@ TT_EXPORTS("user32", user32,
     TT_X(GetCursorPos), TT_X(GetPhysicalCursorPos), TT_X(SetCursorPos), { "SetPhysicalCursorPos", (void *)tt_SetCursorPos }, TT_X(ClipCursor),
     TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor), TT_X(GetCursorInfo), TT_X(LoadImageW), TT_X(LoadImageA),
     TT_X(RegisterRawInputDevices), TT_X(GetRawInputData), TT_X(GetRawInputBuffer), TT_X(GetRawInputDeviceList), TT_X(GetRawInputDeviceInfoW),
-    { "GetRawInputDeviceInfoA", (void *)tt_GetRawInputDeviceInfoW }, TT_X(GetRegisteredRawInputDevices), TT_X(DefRawInputProc),
+    TT_X(GetRawInputDeviceInfoA), TT_X(GetRegisteredRawInputDevices), TT_X(DefRawInputProc),
     TT_X(TrackMouseEvent), TT_X(GetDoubleClickTime), TT_X(SwapMouseButton), TT_X(mouse_event), TT_X(keybd_event), TT_X(SendInput), TT_X(BlockInput),
     TT_X(MonitorFromWindow), TT_X(MonitorFromPoint), TT_X(MonitorFromRect), TT_X(GetMonitorInfoW), TT_X(GetMonitorInfoA), TT_X(EnumDisplayMonitors),
     TT_X(EnumDisplaySettingsW), TT_X(EnumDisplaySettingsExW), TT_X(EnumDisplaySettingsA), TT_X(EnumDisplaySettingsExA),

@@ -18,6 +18,7 @@ struct tt_joy_info {
     uint8_t keys[KEY_CNT / 8 + 1];
     uint8_t ff_bits[FF_CNT / 8 + 1];
     int ff_effects;                  /* simultaneous effects the device can hold; 0: no force feedback */
+    int xinput_slot;                 /* XInput user index serving this device, -1 if none (HID paths get "&IG_0N") */
 };
 static inline bool tt_joy_bit(const uint8_t *bits, int b) { return bits[b / 8] & (1 << (b % 8)); }
 
@@ -30,6 +31,8 @@ bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys);
 /* type EV_KEY / EV_ABS / EV_SYN (SYN_REPORT), or -1 when the device disconnects */
 typedef void (*tt_joy_listener)(void *ctx, uint32_t id, int type, int code, int value);
 void tt_joy_listen(tt_joy_listener fn, void *ctx);
+/* the HID device path Windows would show for a controller ("\\?\hid#vid_..&pid_..[&ig_0N]#...#{hid class}") */
+void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n);
 
 /* force feedback: effect upload (e->id -1 for a new slot; returns the slot or -errno), playback
  * (count 0 stops), erase, and the device-wide FF_GAIN / FF_AUTOCENTER (0..0xffff) */
