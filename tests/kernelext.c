@@ -251,6 +251,60 @@ int main(int argc, char **argv)
         CHECK(timeEndPeriod(1) == TIMERR_NOERROR && timeEndPeriod(1) == TIMERR_NOCANDO);
     }
 
+    /* tick count and interrupt time come from KUSER_SHARED_DATA, as on Windows: the page's value,
+     * monotonic, at most one timer period (15.625 ms, 1 ms under timeBeginPeriod(1)) behind */
+    {
+        const volatile BYTE *k = (const volatile BYTE *)0x7FFE0000;
+        HMODULE kb = GetModuleHandleA("kernelbase.dll"); if (!kb) kb = GetModuleHandleA("kernel32.dll");
+        void (WINAPI *QueryInterruptTime)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryInterruptTime");
+        void (WINAPI *QueryInterruptTimePrecise)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryInterruptTimePrecise");
+        CHECK(QueryInterruptTime && QueryInterruptTimePrecise);
+        LARGE_INTEGER f, c0, c1; QueryPerformanceFrequency(&f);
+        ULONGLONG tc = GetTickCount64(), tq = *(const volatile ULONGLONG *)(k + 0x320);
+        CHECK(tc == tq || tc == tq - 1 || tc == tq + 1);                         /* the page itself */
+        CHECK((DWORD)tc == GetTickCount() || (DWORD)tc + 1 == GetTickCount() || (DWORD)tc + 16 >= GetTickCount());
+        int mono = 1; ULONGLONG prev = GetTickCount64(), it_prev = 0;
+        for (int i = 0; i < 200000; i++) {
+            ULONGLONG t = GetTickCount64(), it; QueryInterruptTime(&it);
+            if (t < prev || it < it_prev) mono = 0;
+            prev = t; it_prev = it;
+        }
+        CHECK(mono);
+        /* behind the precise clock by at most a period (plus scheduling slack) */
+        ULONGLONG itp; QueryInterruptTimePrecise(&itp);
+        ULONGLONG it; QueryInterruptTime(&it);
+        CHECK(it <= itp + 10000 && itp - it < 200000 + 160000);
+        ULONGLONG ub = 0;
+        CHECK(QueryUnbiasedInterruptTime(&ub) && ub >= it && ub - it < 400000);
+        SetLastError(0xdeadbeef);
+        CHECK(!QueryUnbiasedInterruptTime(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* a 100 ms sleep moves the tick count by 100 ms give or take one period */
+        QueryPerformanceCounter(&c0); ULONGLONG a = GetTickCount64();
+        Sleep(100);
+        QueryPerformanceCounter(&c1); ULONGLONG b = GetTickCount64();
+        LONGLONG qms = (c1.QuadPart - c0.QuadPart) * 1000 / f.QuadPart;
+        CHECK((LONGLONG)(b - a) > qms - 20 && (LONGLONG)(b - a) < qms + 20);
+        /* timeBeginPeriod(1): 1 ms steps for GetTickCount and timeGetTime, both close to QPC */
+        CHECK(timeBeginPeriod(1) == TIMERR_NOERROR);
+        Sleep(5);
+        int steps_ok = 1, close_ok = 1;
+        for (int i = 0; i < 20; i++) {
+            ULONGLONG t0 = GetTickCount64(), t1;
+            while ((t1 = GetTickCount64()) == t0) {}
+            if (t1 - t0 > 3) steps_ok = 0;
+            LARGE_INTEGER q; QueryPerformanceCounter(&q);
+            LONGLONG qms2 = q.QuadPart * 1000 / f.QuadPart;   /* QPC and the tick count share a time base */
+            DWORD tg = timeGetTime();
+            if (qms2 - (LONGLONG)t1 > 3 || (LONGLONG)t1 - qms2 > 1 || (LONG)((DWORD)qms2 - tg) > 3 || (LONG)(tg - (DWORD)qms2) > 1) close_ok = 0;
+        }
+        CHECK(steps_ok && close_ok);
+        CHECK(timeEndPeriod(1) == TIMERR_NOERROR);
+        /* without it timeGetTime stays precise (1 ms) */
+        DWORD g0 = timeGetTime(), g1;
+        while ((g1 = timeGetTime()) == g0) {}
+        CHECK(g1 - g0 <= 2);
+    }
+
     /* invalid frees fail instead of killing the process (Unity frees CommandLineToArgvW's argv + 1) */
     {
         int ac = 0; LPWSTR *av = CommandLineToArgvW(L"a.exe b c", &ac);

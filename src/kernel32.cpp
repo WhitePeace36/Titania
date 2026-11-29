@@ -583,13 +583,32 @@ static WINAPI BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; re
  * the coarse clock is the honest source: a vDSO read of the last tick, ~4x cheaper than a
  * clocksource read. timeGetTime keeps the precise clock (1 ms even on HZ=250 kernels). */
 static uint64_t tick_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
-static WINAPI DWORD tt_GetTickCount(void) { return (DWORD)tick_ms(); }
-static WINAPI ULONGLONG tt_GetTickCount64(void) { return tick_ms(); }
-static WINAPI DWORD tt_timeGetTime(void) { return (DWORD)(tt_monotonic_100ns() / 10000); }
+/* Like Windows, GetTickCount reads KUSER_SHARED_DATA, which the updater thread refreshes at the
+ * timer resolution (kuser.cpp): one load, no call. The coarse clock is the fallback when the page
+ * could not be mapped. */
+static __attribute__((noinline, cold)) uint64_t tick_ms_slow(void) { return tick_ms(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_ms_slow(void) { return tick_ms_slow(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_monotonic_100ns(void) { return tt_monotonic_100ns(); }
+static inline uint64_t tick64(void) { return __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_tick_ms() : ms_tick_ms_slow(); }
+static WINAPI DWORD tt_GetTickCount(void) { return (DWORD)tick64(); }
+static WINAPI ULONGLONG tt_GetTickCount64(void) { return tick64(); }
+/* timeGetTime: the precise clock, except while timeBeginPeriod(1) has the page ticking every ms
+ * (then the page holds the same millisecond, minus at most the wake-up latency) */
+static WINAPI DWORD tt_timeGetTime(void)
+{
+    if (__builtin_expect(tt_kuser_mapped && tt_kuser_period_us <= 1000, 1)) return (DWORD)(tt_kuser_interrupt_time() / 10000);
+    return (DWORD)(ms_monotonic_100ns() / 10000);
+}
 static WINAPI void tt_GetSystemTimeAsFileTime(FILETIME *ft) { uint64_t t = now_filetime(); ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32); }
 static WINAPI void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft) { tt_GetSystemTimeAsFileTime(ft); }
-static WINAPI void tt_QueryInterruptTime(ULONGLONG *t) { *t = tt_monotonic_100ns(); }
-static WINAPI BOOL tt_QueryUnbiasedInterruptTime(ULONGLONG *t) { *t = tt_monotonic_100ns(); return TRUE; }
+/* the interrupt time at the clock tick, as on Windows (the *Precise variants read the clock) */
+static WINAPI void tt_QueryInterruptTime(ULONGLONG *t) { *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_monotonic_100ns(); }
+static WINAPI BOOL tt_QueryUnbiasedInterruptTime(ULONGLONG *t)
+{
+    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_monotonic_100ns();   /* InterruptTimeBias is 0: no suspend accounting */
+    return TRUE;
+}
 static WINAPI NTSTATUS tt_NtQuerySystemTime(LONGLONG *t) { *t = (LONGLONG)now_filetime(); return 0; }
 static WINAPI NTSTATUS tt_NtQueryPerformanceCounter(LONGLONG *c, LONGLONG *f) { *c = (LONGLONG)tt_monotonic_100ns(); if (f) *f = 10000000; return 0; }
 

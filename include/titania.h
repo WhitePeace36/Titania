@@ -622,6 +622,27 @@ void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define TT_TRACE(...) do { if (tt_debug) tt_log(__VA_ARGS__); } while (0)
 #define TT_FIXME(...) do { static int once_; if (!once_++) tt_log("fixme: " __VA_ARGS__); } while (0)
 uint64_t tt_monotonic_100ns(void);
+/* KUSER_SHARED_DATA clocks (kuser.cpp): refreshed at the timer resolution, read without a call */
+extern bool tt_kuser_mapped;
+extern volatile uint32_t tt_kuser_period_us;
+static inline uint64_t tt_kuser_tick_ms(void)       /* TickCountQuad (TickCountMultiplier 1 << 24: ms) */
+{
+#ifdef __x86_64__
+    return __atomic_load_n((const volatile uint64_t *)(uintptr_t)0x7FFE0320, __ATOMIC_ACQUIRE);
+#else
+    const volatile uint32_t *k = (const volatile uint32_t *)(uintptr_t)0x7FFE0320;
+    uint32_t hi, lo;
+    do { hi = k[1]; lo = k[0]; } while (hi != k[2]);
+    return (uint64_t)hi << 32 | lo;
+#endif
+}
+static inline uint64_t tt_kuser_interrupt_time(void)   /* KSYSTEM_TIME InterruptTime, 100 ns */
+{
+    const volatile uint32_t *k = (const volatile uint32_t *)(uintptr_t)0x7FFE0008;
+    uint32_t hi, lo;
+    do { hi = k[1]; lo = k[0]; } while (hi != k[2]);
+    return (uint64_t)hi << 32 | lo;
+}
 void tt_init_environment(int argc, char **argv, const char *exe_unix);
 extern char  *tt_cmdline_a;
 extern WCHAR *tt_cmdline_w;

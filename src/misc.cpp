@@ -629,7 +629,12 @@ static WINAPI UINT tt_timeEndPeriod(UINT p)
     return 0;
 }
 static WINAPI UINT tt_timeGetDevCaps(UINT *c, UINT n) { if (n >= 8) { c[0] = 1; c[1] = 1000000; } return 0; }
-static WINAPI DWORD tt_winmm_timeGetTime(void) { return (DWORD)(tt_monotonic_100ns() / 10000); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_monotonic_100ns(void) { return tt_monotonic_100ns(); }
+static WINAPI DWORD tt_winmm_timeGetTime(void)   /* as kernel32's timeGetTime */
+{
+    if (__builtin_expect(tt_kuser_mapped && tt_kuser_period_us <= 1000, 1)) return (DWORD)(tt_kuser_interrupt_time() / 10000);
+    return (DWORD)(ms_monotonic_100ns() / 10000);
+}
 static WINAPI UINT tt_midiOutGetNumDevs(void) { return 0; }
 static WINAPI UINT tt_joyGetNumDevs(void) { return 0; }
 static WINAPI UINT tt_joyGetPosEx(UINT i, void *p) { (void)i; (void)p; return 167; /* JOYERR_UNPLUGGED */ }

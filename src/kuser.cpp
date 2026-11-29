@@ -10,7 +10,10 @@
  *    the updater, so a stray write faults as on Windows.
  *  - A native updater thread refreshes the clocks at the timer resolution, as the Windows
  *    clock interrupt does: 15.625 ms by default, down to 1 ms while timeBeginPeriod(1) is
- *    active. It sleeps otherwise.
+ *    active. It sleeps until absolute deadlines on the period grid (no drift from wake-up
+ *    latency) with 1 us timer slack. GetTickCount(64), QueryInterruptTime and
+ *    QueryUnbiasedInterruptTime read the page, like Windows (a load instead of a vDSO call
+ *    through an ms_abi -> SysV transition); timeGetTime does too while the period is 1 ms.
  *  - KSYSTEM_TIME values are written in Windows' order (High2Time, LowPart, High1Time);
  *    readers retry until High1Time == High2Time.
  *  - TickCountMultiplier is 1 << 24, so TickCountQuad is in milliseconds (as Wine does).
@@ -18,6 +21,7 @@
  */
 #include "titania.h"
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -26,7 +30,9 @@
 
 static const uintptr_t KUSER = 0x7FFE0000;
 static uint8_t *rw;                              /* writable alias of the page */
-static volatile uint32_t period_us = 15625;     /* timer resolution */
+bool tt_kuser_mapped;                            /* the page is at 0x7FFE0000 and kept current */
+volatile uint32_t tt_kuser_period_us = 15625;   /* timer resolution */
+#define period_us tt_kuser_period_us
 static uint32_t period_wake;                    /* futex: the period changed */
 
 template <typename T> static void put(size_t off, T v) { memcpy(rw + off, &v, sizeof v); }
@@ -64,11 +70,16 @@ static void update_clocks(bool tz)
 
 static void *updater(void *)
 {
+    pthread_setname_np(pthread_self(), "tt-kuser");
+    prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
     unsigned n = 0;
     for (;;) {
         uint32_t seen = __atomic_load_n(&period_wake, __ATOMIC_ACQUIRE);
-        struct timespec rel = { 0, (long)period_us * 1000 };
-        syscall(SYS_futex, &period_wake, FUTEX_WAIT_PRIVATE, seen, &rel, NULL, 0);
+        /* the next point on the period grid of CLOCK_MONOTONIC: late wake-ups do not accumulate */
+        uint64_t per = (uint64_t)period_us * 1000, now = tt_monotonic_100ns() * 100;
+        uint64_t next = (now / per + 1) * per;
+        struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
+        syscall(SYS_futex, &period_wake, FUTEX_WAIT_BITSET_PRIVATE, seen, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
         update_clocks(++n % 64 == 0);
     }
     return nullptr;
@@ -80,6 +91,7 @@ void tt_kuser_set_period(UINT ms)
     uint32_t us = ms ? (ms >= 15 ? 15625 : ms * 1000) : 15625;
     if (us == period_us) return;
     period_us = us;
+    if (rw) update_clocks(false);   /* a finer period starts now, not at the next coarse tick */
     __atomic_add_fetch(&period_wake, 1, __ATOMIC_RELEASE);
     syscall(SYS_futex, &period_wake, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
@@ -127,6 +139,7 @@ void tt_kuser_init(void)
     put<uint32_t>(0x3C0, (uint32_t)cpus);           /* ActiveProcessorCount */
     put<uint8_t>(0x3C4, 1);                         /* ActiveGroupCount */
     update_clocks(true);
+    tt_kuser_mapped = true;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     pthread_create(&t, &a, updater, nullptr);
