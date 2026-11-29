@@ -89,6 +89,22 @@ static int apartment_tests(void)
 
 int main(void)
 {
+    /* import by ordinal (7-Zip, Python extensions): bug: every oleaut32 ordinal resolved through
+     * the user32 group to whichever table exported that "#N" (#4 became xapofx's CreateFX) */
+    {
+        HMODULE oa = GetModuleHandleA("oleaut32.dll");
+        CHECK(oa != NULL);
+        static const struct { WORD ord; const char *name; } ords[] = {
+            { 2, "SysAllocString" }, { 4, "SysAllocStringLen" }, { 6, "SysFreeString" }, { 7, "SysStringLen" },
+            { 8, "VariantInit" }, { 9, "VariantClear" }, { 10, "VariantCopy" }, { 150, "SysAllocStringByteLen" } };
+        for (size_t i = 0; i < sizeof ords / sizeof ords[0]; i++) {
+            FARPROC a = GetProcAddress(oa, (LPCSTR)(ULONG_PTR)ords[i].ord), n = GetProcAddress(oa, ords[i].name);
+            if (!a || a != n) printf("ordinal %u: %p, %s: %p\n", ords[i].ord, (void *)a, ords[i].name, (void *)n);
+            CHECK(a && a == n);
+        }
+        SetLastError(0xdeadbeef);
+        CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);   /* oleaut32 has no #1 */
+    }
     /* BSTR: length prefix, embedded NULs, byte strings */
     BSTR b = SysAllocString(L"hello");
     CHECK(b && SysStringLen(b) == 5 && SysStringByteLen(b) == 10 && !wcscmp(b, L"hello") && ((DWORD *)b)[-1] == 10);

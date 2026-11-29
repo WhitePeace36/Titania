@@ -192,11 +192,13 @@ static const char *ordinal_name(const char *lname, const char *func)
     return NULL;
 }
 static void *builtin_lookup_name(const char *dll, const char *func);
-void *tt_builtin_lookup(const char *dll, const char *func)
+/* the final answer per dll!name (the group fallbacks and the ordinal-name table included), memoised:
+ * builtin tables do not change after the constructors ran */
+static std::unordered_map<std::string, void *> lookup_memo;
+static pthread_mutex_t lookup_memo_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
     void *fn = builtin_lookup_name(dll, func);
-    char lname[64];
-    base_name_lower(dll, lname, sizeof lname, true);
     /* kernelbase (Windows 8+) also exports the shlwapi path/string and user32 character functions,
      * which Titania keeps in the user32 group */
     if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#') fn = builtin_lookup_name("shlwapi", func);
@@ -207,6 +209,21 @@ void *tt_builtin_lookup(const char *dll, const char *func)
     if (fn || func[0] != '#') return fn;
     const char *name = ordinal_name(lname, func);
     return name ? builtin_lookup_name(dll, name) : NULL;
+}
+void *tt_builtin_lookup(const char *dll, const char *func)
+{
+    char lname[64];
+    base_name_lower(dll, lname, sizeof lname, true);
+    std::string key = std::string(lname) + '!' + func;
+    pthread_mutex_lock(&lookup_memo_lock);
+    auto it = lookup_memo.find(key);
+    if (it != lookup_memo.end()) { void *fn = it->second; pthread_mutex_unlock(&lookup_memo_lock); return fn; }
+    pthread_mutex_unlock(&lookup_memo_lock);
+    void *fn = builtin_lookup_uncached(dll, lname, func);
+    pthread_mutex_lock(&lookup_memo_lock);
+    lookup_memo.emplace(std::move(key), fn);
+    pthread_mutex_unlock(&lookup_memo_lock);
+    return fn;
 }
 /* builtin export tables are fixed after the constructors ran: lookups (misses too) are memoised.
  * The scan below is linear over every table of a group; GetProcAddress on a builtin cost ~25 us,
@@ -233,13 +250,17 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
     base_name_lower(dll, lname, sizeof lname, true);
     if (!strncmp(lname, "xinput", 6)) lname[6] = 0;   /* xinput1_1 ... xinput1_4, xinput9_1_0 share one table */
     const char *group = builtin_group(lname);
+    /* an ordinal ("#N") belongs to one DLL: a group shares names, never ordinals (bug: oleaut32 #4,
+     * SysAllocStringLen, resolved to xapofx's #1 CreateFX through the user32 group, and 7-Zip and
+     * Python's extension modules crashed) */
+    bool ord = func[0] == '#';
     for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, lname) && !(group && !strcmp(t->dll, group))) continue;
+        if (strcmp(t->dll, lname) && (ord || !(group && !strcmp(t->dll, group)))) continue;
         for (size_t i = 0; i < t->count; i++)
             if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
     }
     /* group fallback: search every table of the group (kernel32 functions living in ntdll etc.) */
-    if (group)
+    if (group && !ord)
         for (tt_export_table *t = export_tables; t; t = t->next) {
             const char *tg = builtin_group(t->dll);
             if (!tg || strcmp(tg, group)) continue;
