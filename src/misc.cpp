@@ -662,19 +662,6 @@ static WINAPI LONG tt_DwmGetCompositionTimingInfo(HWND h, void *t)
 static WINAPI LONG tt_DwmGetColorizationColor(DWORD *c, BOOL *o) { *c = 0xFF336699; *o = TRUE; return S_OK; }
 static WINAPI LONG tt_DwmEnableBlurBehindWindow(HWND h, const void *b) { (void)h; (void)b; return S_OK; }
 
-static WINAPI HANDLE tt_ImmGetContext(HWND h) { (void)h; return NULL; }
-static WINAPI BOOL tt_ImmReleaseContext(HWND h, HANDLE c) { (void)h; (void)c; return TRUE; }
-static WINAPI HANDLE tt_ImmAssociateContext(HWND h, HANDLE c) { (void)h; (void)c; return NULL; }
-static WINAPI BOOL tt_ImmAssociateContextEx(HWND h, HANDLE c, DWORD f) { (void)h; (void)c; (void)f; return TRUE; }
-static WINAPI BOOL tt_ImmDisableIME(DWORD t) { (void)t; return TRUE; }
-static WINAPI LONG tt_ImmGetCompositionStringW(HANDLE c, DWORD i, void *b, DWORD n) { (void)c; (void)i; (void)b; (void)n; return 0; }
-static WINAPI BOOL tt_ImmSetCompositionWindow(HANDLE c, void *f) { (void)c; (void)f; return TRUE; }
-static WINAPI BOOL tt_ImmSetCandidateWindow(HANDLE c, void *f) { (void)c; (void)f; return TRUE; }
-static WINAPI BOOL tt_ImmGetOpenStatus(HANDLE c) { (void)c; return FALSE; }
-static WINAPI BOOL tt_ImmSetOpenStatus(HANDLE c, BOOL o) { (void)c; (void)o; return TRUE; }
-static WINAPI BOOL tt_ImmNotifyIME(HANDLE c, DWORD a, DWORD i, DWORD v) { (void)c; (void)a; (void)i; (void)v; return TRUE; }
-static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h) { (void)h; return NULL; }
-static WINAPI BOOL tt_ImmIsIME(HANDLE l) { (void)l; return FALSE; }
 
 
 TT_EXPORTS("winmm", winmm,
@@ -683,10 +670,6 @@ TT_EXPORTS("winmm", winmm,
 TT_EXPORTS("dwmapi", dwmapi,
     TT_X(DwmIsCompositionEnabled), TT_X(DwmFlush), TT_X(DwmGetWindowAttribute), TT_X(DwmSetWindowAttribute), TT_X(DwmExtendFrameIntoClientArea),
     TT_X(DwmEnableMMCSS), TT_X(DwmGetCompositionTimingInfo), TT_X(DwmGetColorizationColor), TT_X(DwmEnableBlurBehindWindow))
-TT_EXPORTS("imm32", imm32,
-    TT_X(ImmGetContext), TT_X(ImmReleaseContext), TT_X(ImmAssociateContext), TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME),
-    TT_X(ImmGetCompositionStringW), TT_X(ImmSetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
-    TT_X(ImmNotifyIME), TT_X(ImmGetDefaultIMEWnd), TT_X(ImmIsIME))
 /* ------------------------------------------------------------------ kernel32/advapi32/msvcrt extras DXVK imports */
 
 static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)

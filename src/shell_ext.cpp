@@ -445,7 +445,6 @@ static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, 
     return (HRESULT)0x80070490;   /* no theme active */
 }
 static WINAPI BOOL tt_DwmDefWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *r) { (void)h; (void)m; (void)w; (void)l; if (r) *r = 0; return FALSE; }
-static WINAPI UINT tt_ImmGetIMEFileNameW(HANDLE hkl, LPWSTR buf, UINT n) { (void)hkl; if (buf && n) buf[0] = 0; return 0; }
 
 /* ------------------------------------------------------------------ accessibility */
 
@@ -595,7 +594,6 @@ TT_EXPORTS("uxtheme", uxtheme,
     TT_X(IsThemeBackgroundPartiallyTransparent), TT_X(DrawThemeParentBackground), TT_X(EnableThemeDialogTexture), TT_X(GetWindowTheme),
     TT_X(IsCompositionActive), TT_X(GetCurrentThemeName))
 TT_EXPORTS("dwmapi", dwm_ext, TT_X(DwmDefWindowProc))
-TT_EXPORTS("imm32", imm_ext, TT_X(ImmGetIMEFileNameW))
 TT_EXPORTS("oleacc", oleacc,
     TT_X(LresultFromObject), TT_X(AccessibleObjectFromWindow), TT_X(CreateStdAccessibleObject), TT_X(AccessibleChildren), TT_X(WindowFromAccessibleObject))
 TT_EXPORTS("uiautomationcore", uia,

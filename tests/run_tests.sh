@@ -199,6 +199,7 @@ run_dxvk() {  # name marker command...
 wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
+    run "ime on Wayland (text-input-v3 enabled for the focus window; injected input method events)" "IME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
     run "nonclient on Wayland (frames, scroll bars, popup menus as xdg_popups)" "NONCLIENT OK" env TITANIA_STRICT=1 ../titania nonclient.exe
@@ -324,6 +325,7 @@ run "gameinput (Windows.Gaming.Input gamepad/raw controller/racing wheel/flight 
     sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py $GIDIR & env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_INPUT_DIR=$GIDIR ../titania gameinput.exe; R=\$?; wait; exit \$R"
 rm -rf "$GIDIR"
 run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile)" "CLIPBOARD OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania clipboard.exe
+run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]

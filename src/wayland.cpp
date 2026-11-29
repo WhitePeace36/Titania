@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <math.h>
 #include "xdg-shell-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
 #include <string>
 #include <vector>
 #include "viewporter-client-protocol.h"
@@ -99,6 +100,8 @@ static struct {
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
     struct xdg_activation_v1 *activation;
+    struct zwp_text_input_manager_v3 *ti_mgr;
+    struct zwp_text_input_v3 *text_input;     /* the input method (imm.cpp) */
     struct wl_data_device_manager *data_device_mgr;
     struct wl_data_device *data_device;      /* the clipboard (selection) */
     struct kde_output_order_v1 *kde_order;   /* KDE-specific: user's primary output */
@@ -1206,8 +1209,86 @@ bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms)
     return true;
 }
 
+
+/* ------------------------------------------------------------------ the input method: text-input-v3
+ *
+ * imm32 enables text input for the focus window's toplevel and reports the text cursor; the input
+ * method's preedit, commit and delete_surrounding of one "done" go to imm32 together. */
+static struct {
+    struct tt_wl_window *entered, *want;   /* the surface with text-input focus, the one imm32 enabled */
+    bool enabled;
+    int cx, cy, cw, ch;
+    std::u16string preedit, commit; int cbegin = -1, cend = -1; unsigned before, after; bool pending;
+} ti;
+static std::u16string u16_of(const char *s) { std::u16string o; if (!s) return o; tt::U16 w(s); o = (const char16_t *)w.c_str(); return o; }
+/* UTF-8 byte offset -> UTF-16 index */
+static int u16_index(const char *s, int byte)
+{
+    if (!s || byte < 0) return -1;
+    std::string pre(s, (size_t)byte < strlen(s) ? (size_t)byte : strlen(s));
+    return (int)u16_of(pre.c_str()).size();
+}
+static void ti_apply_state(void)
+{
+    if (!wl.text_input) return;
+    bool on = ti.want && ti.entered == ti.want;
+    if (on) {
+        zwp_text_input_v3_enable(wl.text_input);
+        zwp_text_input_v3_set_content_type(wl.text_input, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+        zwp_text_input_v3_set_cursor_rectangle(wl.text_input, ti.cx, ti.cy, ti.cw, ti.ch);
+        zwp_text_input_v3_commit(wl.text_input);
+    } else if (ti.enabled) {
+        zwp_text_input_v3_disable(wl.text_input);
+        zwp_text_input_v3_commit(wl.text_input);
+    }
+    ti.enabled = on;
+}
+static void ti_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = surface_window(s); ti_apply_state(); tt_wl_unlock(); flush(); }
+static void ti_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = NULL; ti_apply_state(); tt_wl_unlock(); flush(); }
+static void ti_preedit(void *d, struct zwp_text_input_v3 *t, const char *text, int32_t b, int32_t e)
+{
+    ti.preedit = u16_of(text); ti.cbegin = b < 0 ? -1 : u16_index(text, b); ti.cend = e < 0 ? -1 : u16_index(text, e); ti.pending = true;
+}
+static void ti_commit(void *d, struct zwp_text_input_v3 *t, const char *text) { ti.commit = u16_of(text); ti.pending = true; }
+static void ti_delete(void *d, struct zwp_text_input_v3 *t, uint32_t before, uint32_t after) { ti.before = before; ti.after = after; ti.pending = true; }
+static void ti_done(void *d, struct zwp_text_input_v3 *t, uint32_t serial)
+{
+    /* the state of this done replaces the preedit: a done without preedit_string clears it */
+    std::u16string pre = ti.preedit, com = ti.commit;
+    int b = ti.cbegin, e = ti.cend; unsigned bf = ti.before, af = ti.after;
+    ti.preedit.clear(); ti.commit.clear(); ti.cbegin = ti.cend = -1; ti.before = ti.after = 0; ti.pending = false;
+    tt_imm_on_text_input(pre.c_str(), b, e, com.c_str(), bf, af);
+}
+static const struct zwp_text_input_v3_listener ti_listener = { ti_enter, ti_leave, ti_preedit, ti_commit, ti_delete, ti_done };
+bool tt_wl_text_input_available(void) { return tt_wl_available() && wl.ti_mgr; }
+static void ensure_text_input(void)
+{
+    if (wl.text_input || !wl.ti_mgr || !wl.seat) return;
+    wl.text_input = zwp_text_input_manager_v3_get_text_input(wl.ti_mgr, wl.seat);
+    zwp_text_input_v3_add_listener(wl.text_input, &ti_listener, NULL);
+}
+void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on)
+{
+    if (!tt_wl_text_input_available()) return;
+    tt_wl_lock();
+    ti.want = on ? ww : NULL;
+    ti_apply_state();
+    tt_wl_unlock();
+    flush();
+}
+void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h)
+{
+    if (!tt_wl_text_input_available()) return;
+    tt_wl_lock();
+    ti.cx = x; ti.cy = y; ti.cw = w; ti.ch = h;
+    if (ti.enabled && ti.want == ww) { zwp_text_input_v3_set_cursor_rectangle(wl.text_input, x, y, w, h); zwp_text_input_v3_commit(wl.text_input); }
+    tt_wl_unlock();
+    flush();
+}
+
 static void ensure_data_device(void)
 {
+    ensure_text_input();
     if (wl.data_device || !wl.seat || !wl.data_device_mgr) return;
     snprintf(clip_marker, sizeof clip_marker, "application/x-titania-source;pid=%d", (int)getpid());
     wl.data_device = wl_data_device_manager_get_data_device(wl.data_device_mgr, wl.seat);
@@ -1257,6 +1338,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     if (!strcmp(iface, wl_compositor_interface.name)) wl.compositor = BIND(wl_compositor_interface, 6);
     else if (!strcmp(iface, wl_subcompositor_interface.name)) wl.subcompositor = BIND(wl_subcompositor_interface, 1);
     else if (!strcmp(iface, wl_shm_interface.name)) wl.shm = BIND(wl_shm_interface, 1);
+    else if (!strcmp(iface, zwp_text_input_manager_v3_interface.name)) { wl.ti_mgr = BIND(zwp_text_input_manager_v3_interface, 1); ensure_text_input(); }
     else if (!strcmp(iface, wl_data_device_manager_interface.name)) { wl.data_device_mgr = BIND(wl_data_device_manager_interface, 3); ensure_data_device(); }
     else if (!strcmp(iface, wl_seat_interface.name) && !wl.seat) { wl.seat = BIND(wl_seat_interface, 9); wl_seat_add_listener(wl.seat, &seat_listener, NULL); }
     else if (!strcmp(iface, xdg_wm_base_interface.name)) { wl.wm_base = BIND(xdg_wm_base_interface, 5); xdg_wm_base_add_listener(wl.wm_base, &wm_base_listener, NULL); }

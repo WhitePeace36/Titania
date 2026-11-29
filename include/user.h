@@ -122,6 +122,12 @@ void tt_user_on_clip_send(const char *mime, int fd);                  /* event t
 HWND tt_user_drop_target(tt_window *top, double sx, double sy);
 void tt_user_on_drop_files(HWND target, const std::string &uri_list, POINT screen);
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+/* the input method through text-input-v3 (wayland.cpp) and imm32 (imm.cpp) */
+bool tt_wl_text_input_available(void);
+void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on);                  /* for the focus window's toplevel */
+void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h);   /* surface coordinates */
+void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const char16_t *commit, unsigned del_before, unsigned del_after);
+void tt_imm_focus_changed(HWND old_focus, HWND new_focus);
 bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
