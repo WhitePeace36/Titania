@@ -1,7 +1,7 @@
 /* COMBOBOX (src/combobox.cpp): simple, drop-down and drop-down list combo boxes. CB_* messages,
  * CBN_* notifications, keyboard and mouse drop-downs, the edit child, owner-draw through the parent,
  * dialog templates, ANSI combos and GetComboBoxInfo. At least one successful and one failing case per
- * message. Runs headless. */
+ * message. Runs headless, and on Wayland (the open list as an xdg_popup). */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -335,6 +335,59 @@ static void test_window_text(void)
     CHECK(GetWindowTextLengthA((HWND)(ULONG_PTR)0xdead0) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
 }
 
+
+/* the open list of a visible combo: an xdg_popup below the combo on Wayland (the combo keeps its
+ * height), a child in the grown combo without a compositor */
+static void test_popup_list(void)
+{
+    HWND top = CreateWindowExW(0, L"cbparent", L"combo popup", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200, NULL, NULL, NULL, NULL);
+    HWND c = CreateWindowExW(0, L"ComboBox", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 10, 10, 120, 150, top, (HMENU)101, NULL, NULL);
+    SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"one");
+    SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"two");
+    SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"three");
+    COMBOBOXINFO ci = { sizeof ci };
+    GetComboBoxInfo(c, &ci);
+    int closed = height(c);
+    char xp[8] = "";
+    GetEnvironmentVariableA("TITANIA_XDG_POPUP", xp, sizeof xp);
+    BOOL wayland = GetEnvironmentVariableW(L"WAYLAND_DISPLAY", NULL, 0) > 0 && xp[0] != '0';   /* TITANIA_XDG_POPUP=0: the child list */
+    MSG m;
+    for (int i = 0; i < 20; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
+    reset_notes();
+    CHECK(SendMessageW(c, CB_SHOWDROPDOWN, TRUE, 0) && SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0) && IsWindowVisible(ci.hwndList));
+    RECT cr, lr;
+    GetWindowRect(c, &cr); GetWindowRect(ci.hwndList, &lr);
+    CHECK(GetParent(ci.hwndList) == c && lr.left == cr.left && lr.right - lr.left == 120);
+    if (wayland) {
+        CHECK(!(GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_CHILD) && (GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_POPUP));
+        CHECK(height(c) == closed && lr.top == cr.bottom && lr.bottom - lr.top == 150 - closed);
+        /* a click outside ends the compositor's grab: WM_CANCELMODE closes the list with CBN_SELENDCANCEL */
+        reset_notes();
+        SendMessageW(ci.hwndList, WM_CANCELMODE, 0, 0);
+        CHECK(!SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0) && nnotes == 2 && notes[0] == CBN_SELENDCANCEL && notes[1] == CBN_CLOSEUP);
+        CHECK((GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_CHILD) && !IsWindowVisible(ci.hwndList) && GetParent(ci.hwndList) == c);
+        /* that click on the combo's button does not open it again */
+        SendMessageW(c, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(115, 5));
+        SendMessageW(c, WM_LBUTTONUP, 0, MAKELPARAM(115, 5));
+        CHECK(!SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0));
+        SendMessageW(c, CB_SHOWDROPDOWN, TRUE, 0);
+    } else CHECK((GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_CHILD) && height(c) > closed && lr.top == cr.top + closed);
+    /* a click in the list (either kind) selects and closes */
+    reset_notes();
+    int item = (int)SendMessageW(ci.hwndList, LB_GETITEMHEIGHT, 0, 0);
+    SendMessageW(ci.hwndList, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, item + item / 2));
+    SendMessageW(ci.hwndList, WM_LBUTTONUP, 0, MAKELPARAM(5, item + item / 2));
+    CHECK(SendMessageW(c, CB_GETCURSEL, 0, 0) == 1 && noted(CBN_SELCHANGE) && noted(CBN_CLOSEUP) && !SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0));
+    CHECK(height(c) == closed && !IsWindowVisible(ci.hwndList) && (GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_CHILD));
+    /* WM_CANCELMODE to a closed list changes nothing */
+    reset_notes();
+    SendMessageW(ci.hwndList, WM_CANCELMODE, 0, 0);
+    CHECK(nnotes == 0 && !SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0));
+    /* destroyed while open: the list goes with the combo */
+    SendMessageW(c, CB_SHOWDROPDOWN, TRUE, 0);
+    DestroyWindow(top);
+    CHECK(!IsWindow(ci.hwndList) && !IsWindow(c));
+}
 int main(void)
 {
     WNDCLASSW wc = { 0 };
@@ -347,6 +400,7 @@ int main(void)
     test_sorted_ownerdraw();
     test_dialog_and_ansi();
     test_window_text();
+    test_popup_list();
     DestroyWindow(parent);
     if (!fails) printf("COMBOBOX OK\n");
     return fails;

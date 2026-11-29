@@ -13,9 +13,12 @@
  *    ODT_COMBOBOX from the combo; the selection field is drawn with ODS_COMBOBOXEDIT.
  *  - WM_CTLCOLOREDIT/LISTBOX from the children go to the parent.
  *
- * The drop-down list is a child of the combo, which grows to its dropped height while open (a
- * popup window would become a separate toplevel on Wayland). As on Windows, the height a drop-down
- * combo is created or sized with is the dropped height; the window keeps the closed height.
+ * While open, the drop-down list is an xdg_popup of the combo's toplevel (with a grab: a click
+ * elsewhere closes it, WM_CANCELMODE), placed below the combo in screen coordinates and free to
+ * leave the window, as Windows' popup list does. Without a Wayland surface (headless, or
+ * TITANIA_XDG_POPUP=0) it stays a child of the combo, which then grows to its dropped height while
+ * open. As on Windows, the height a drop-down combo is created or sized with is the dropped height;
+ * the window keeps the closed height.
  * Strings pass through unconverted: the children are created ANSI for an ANSI combo.
  */
 #include "titania.h"
@@ -63,6 +66,8 @@ struct Combo {
     HWND hwnd, parent, edit, list;
     UINT style;
     bool unicode, dropped, extended_ui, focused, pressed, resizing;
+    bool popup;         /* the open list is an xdg_popup (else a child) */
+    DWORD cancel_tick;  /* when a click outside closed the popup list */
     int field_h;        /* the selection field (CB_GETITEMHEIGHT -1) */
     int dropped_h;      /* total height while dropped */
     int dropped_width;  /* CB_SETDROPPEDWIDTH, 0: the combo's width */
@@ -70,7 +75,7 @@ struct Combo {
     int sel_at_drop;
     int closed_w;       /* the width before a wider drop-down */
     HANDLE font;
-    wndproc_t edit_old;
+    wndproc_t edit_old, list_old;
 };
 
 UINT type_of(const Combo *c) { UINT t = c->style & 3; return t ? t : CBS_SIMPLE; }
@@ -163,7 +168,11 @@ void layout(Combo *c)
     RECT f = field_rect(c);
     if (c->edit) set_pos(c->edit, nullptr, f.left, f.top, f.right - f.left, f.bottom - f.top, 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */);
     int lw = c->dropped && c->dropped_width > w ? c->dropped_width : w;
-    set_pos(c->list, nullptr, 0, closed_h(c), lw, list_h(c), 0x14);
+    if (c->popup) {   /* below the combo, in screen coordinates */
+        FN("user32", GetWindowRect, BOOL (WINAPI *)(HWND, RECT *));
+        RECT wr; GetWindowRect_(c->hwnd, &wr);
+        set_pos(c->list, nullptr, wr.left, wr.top + closed_h(c), lw, list_h(c), 0x14);
+    } else set_pos(c->list, nullptr, 0, closed_h(c), lw, list_h(c), 0x14);
 }
 
 /* the field's text from the list's selection */
@@ -190,9 +199,12 @@ void drop(Combo *c, bool on)
         c->dropped = true;
         int w = width(c), lw = c->dropped_width > w ? c->dropped_width : w;
         c->closed_w = w;
-        c->resizing = true;
-        set_pos(c->hwnd, (HWND)0 /* HWND_TOP */, 0, 0, lw, closed_h(c) + list_h(c), 0x12 /* SWP_NOMOVE | SWP_NOACTIVATE */);
-        c->resizing = false;
+        c->popup = tt_window_set_popup(c->list, c->hwnd, true);
+        if (!c->popup) {   /* the child list: the combo grows over what is below it */
+            c->resizing = true;
+            set_pos(c->hwnd, (HWND)0 /* HWND_TOP */, 0, 0, lw, closed_h(c) + list_h(c), 0x12 /* SWP_NOMOVE | SWP_NOACTIVATE */);
+            c->resizing = false;
+        }
         layout(c);
         int i = cur(c);
         if (i >= 0) send(c->list, LB_SETTOPINDEX, (WPARAM)i, 0);
@@ -200,6 +212,14 @@ void drop(Combo *c, bool on)
     } else {
         show(c->list, false);
         c->dropped = false;
+        if (c->popup) {   /* back to a hidden child */
+            c->popup = false;
+            tt_window_set_popup(c->list, c->hwnd, false);
+            layout(c);
+            notify(c, CBN_CLOSEUP);
+            invalidate(c->hwnd);
+            return;
+        }
         FN("user32", GetWindowRect, BOOL (WINAPI *)(HWND, RECT *));
         RECT big; GetWindowRect_(c->hwnd, &big);
         c->resizing = true;
@@ -281,6 +301,20 @@ void focus_change(Combo *c, bool gained, HWND other)
     invalidate(c->hwnd);
 }
 
+/* the list: a click outside the popup list (the compositor ends its grab) closes it */
+LRESULT WINAPI list_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    FN("user32", GetParent, HWND (WINAPI *)(HWND));
+    FN("user32", CallWindowProcW, LRESULT (WINAPI *)(wndproc_t, HWND, UINT, WPARAM, LPARAM));
+    Combo *c = get(GetParent_(h));
+    if (!c || !c->list_old) return 0;
+    if (m == 0x001F /* WM_CANCELMODE */ && c->dropped && c->popup) {
+        FN("kernel32", GetTickCount, DWORD (WINAPI *)(void));
+        c->cancel_tick = GetTickCount_();
+        close_up(c, false);
+    }
+    return CallWindowProcW_(c->list_old, h, m, wp, lp);
+}
 LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     FN("user32", GetParent, HWND (WINAPI *)(HWND));
@@ -410,6 +444,7 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     c->list = c->unicode ? CreateWindowExW_(0, lbw, nullptr, ls, 0, 0, cs->cx, 10, h, lid, cs->inst, nullptr)
                          : CreateWindowExA_(0, "ComboLBox", nullptr, ls, 0, 0, cs->cx, 10, h, lid, cs->inst, nullptr);
     if (!c->list) return -1;
+    c->list_old = (wndproc_t)SetWindowLongPtrW_(c->list, -4 /* GWLP_WNDPROC */, (LONG_PTR)list_sub);
     if (has_edit(c)) {
         DWORD es = 0x40000000 | 0x10000000 | (c->style & CBS_AUTOHSCROLL ? 0x0080 /* ES_AUTOHSCROLL */ : 0) | (c->style & CBS_UPPERCASE ? 0x0008 : 0)
                  | (c->style & CBS_LOWERCASE ? 0x0010 : 0) | (c->style & CBS_OEMCONVERT ? 0x0400 : 0);
@@ -607,7 +642,9 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         bool on_button = p.x >= b.left && p.x < b.right && p.y >= b.top && p.y < b.bottom;
         bool in_field = p.y < closed_h(c);
         if (drops(c) && in_field && (on_button || !c->edit)) {
+            FN("kernel32", GetTickCount, DWORD (WINAPI *)(void));
             if (c->dropped) close_up(c, true);
+            else if (c->cancel_tick && GetTickCount_() - c->cancel_tick < 250) c->cancel_tick = 0;   /* this click closed the popup list */
             else { c->pressed = true; drop(c, true); c->pressed = false; }
         }
         return 0;

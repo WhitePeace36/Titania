@@ -227,6 +227,19 @@ to step host frames with their DWARF CFI (roadmap).
   demand and convert back (CRLF, DIBs from PNG/BMP, DROPFILES with Windows paths). A marker type tells
   our own selection apart. Setting the selection needs the compositor's keyboard focus (its serial);
   without a seat (headless Weston) the clipboard stays inside the process.
+- **OLE drag and drop** (`src/oledrag.cpp`): Wayland drags over a window with a registered
+  IDropTarget reach it on its thread (DragEnter/Over/Leave/Drop) with an IDataObject that reads the
+  offer through the clipboard's MIME mapping; its effect becomes the offer's accepted type and
+  action. Windows without one but with WS_EX_ACCEPTFILES get WM_DROPFILES. DoDragDrop with a button
+  held over our surface is a `wl_data_device.start_drag` served from the IDataObject; otherwise it
+  tracks the mouse itself as Windows does (in-process targets only).
+- **IME** (`src/imm.cpp`, `text-input-unstable-v3`): imm32 input contexts per window; text input is
+  enabled for the focus window's toplevel with the composition/candidate position (or caret) as the
+  cursor rectangle. Preedit/commit/delete_surrounding become WM_IME_STARTCOMPOSITION/COMPOSITION/
+  ENDCOMPOSITION (GCS_* data in the context) and Backspace/Delete; DefWindowProc turns results into
+  WM_IME_CHAR and WM_CHAR. Windows without a context (or with the IME closed) get WM_CHAR directly.
+- **Combo box lists** are xdg_popups with a grab while open (WM_CANCELMODE closes them), children
+  of the combo without a Wayland surface or with `TITANIA_XDG_POPUP=0`.
 - **File dialogs** (`src/portal.cpp`, `src/comdlg.cpp`) are the desktop's own, through
   xdg-desktop-portal's FileChooser over D-Bus (libdbus opened at run time). The calling thread keeps
   dispatching its messages while the dialog is up and the owner window is disabled, as a modal
@@ -257,6 +270,7 @@ to step host frames with their DWARF CFI (roadmap).
 | `idle-inhibit-unstable-v1` | `SetThreadExecutionState` (no screen blanking in games) | no | screen may blank |
 | `xdg-activation-v1` | bound for focus requests (token plumbing on roadmap) | no | — |
 | `presentation-time`, `fifo-v1`, `commit-timing-v1`, `color-management-v1`, `linux-drm-syncobj-v1` | frame pacing, HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Titania passes the swapchain straight through and doesn't hide HDR extensions |
+| `text-input-unstable-v3` | IME composition (imm32, `WM_IME_*`) | no | committed text only through the keyboard; no composition |
 | `kde_output_order_v1` | primary monitor (KDE only, see §14) | no | first advertised output is primary |
 
 Verified in this repository against headless Weston 13 (the test suite). The compositor

@@ -1628,6 +1628,36 @@ bool tt_window_popups_free(HWND owner)   /* menus may leave the owner's surface 
     const char *env = getenv("TITANIA_XDG_POPUP");
     return o && o->visible && o->wl && !(env && env[0] == '0');
 }
+/* a combo box's drop-down list: an xdg_popup (with a grab) of the owner's toplevel while it is open,
+ * else a child of the owner. The window keeps its contents; the caller hides it first and places it
+ * afterwards (screen coordinates as a popup, the owner's client coordinates as a child). */
+bool tt_window_set_popup(HWND h, HWND owner, bool on)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || w->visible) return false;
+    if (on) {
+        if (w->wl_popup) return true;
+        if (!tt_window_popups_free(owner)) return false;
+        tt_window *o = tt_window_get(tt_GetAncestor(owner, 2 /* GA_ROOT */));
+        pthread_mutex_lock(&win_lock);
+        w->style = (w->style & ~WS_CHILD) | WS_POPUP;
+        w->parent = NULL; w->owner = owner;
+        w->zorder = --zorder_top;
+        pthread_mutex_unlock(&win_lock);
+        w->wl_popup = true;
+        w->wl = tt_wl_create_popup(w, o->wl, true);
+    } else {
+        if (!w->wl_popup) return true;
+        if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
+        w->wl_popup = false;
+        pthread_mutex_lock(&win_lock);
+        w->style = (w->style & ~WS_POPUP) | WS_CHILD;
+        w->parent = owner; w->owner = NULL;
+        w->zorder = ++zorder_bottom;
+        pthread_mutex_unlock(&win_lock);
+    }
+    return true;
+}
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;
