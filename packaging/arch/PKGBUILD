@@ -1,0 +1,109 @@
+# Maintainer: Titania developers
+#
+# Titania from git, with its own pinned Direct3D layers (the same pins as packaging/deps.sh:
+# change both together):
+#   - DXVK 3.2 built from source with docs/dxvk-submission-timeout-race.patch (no DXVK release has
+#     the fix); its submodules are separate sources so every byte is checksummed;
+#   - VKD3D-Proton 3.1, the release build.
+# Installs /usr/bin/titania, /usr/lib/titania/{x86_64,i386,dxvk,vkd3d-proton}. Per-user data
+# (prefixes, the image cache ~/.cache/titania/images) is never touched by pacman; see titania.install.
+
+pkgname=titania-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc='Wayland-native Windows compatibility runtime (with its own DXVK and VKD3D-Proton)'
+arch=('x86_64')
+url='https://github.com/WhitePeace36/Titania'
+license=('unknown')   # the repository has no license file yet
+depends=(
+  glibc gcc-libs wayland libxkbcommon libpulse openssl libxml2 icu freetype2 fontconfig pixman libpng
+  vulkan-icd-loader
+  lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpulse lib32-openssl lib32-libxml2
+  lib32-icu lib32-freetype2 lib32-fontconfig lib32-pixman lib32-libpng lib32-vulkan-icd-loader
+)
+makedepends=(git meson ninja glslang mingw-w64-gcc wayland-protocols pipewire ffmpeg lib32-pipewire)
+optdepends=(
+  'pipewire: native PipeWire audio (else PulseAudio)'
+  'ffmpeg: Media Foundation video and audio decoding (64-bit programs)'
+  'lib32-ffmpeg: Media Foundation decoding for 32-bit programs'
+  'xdg-desktop-portal: file dialogs'
+  'xdg-utils: open documents and URLs with the desktop handler'
+  'curl: WinINet / WinHTTP'
+)
+provides=('titania')
+conflicts=('titania')
+options=(!lto !debug)
+install=titania.install
+
+_dxvk_version=3.2
+_vkd3d_version=3.1
+source=(
+  'titania::git+https://github.com/WhitePeace36/Titania.git'
+  'dxvk::git+https://github.com/doitsujin/dxvk.git#tag=v3.2'
+  'mingw-directx-headers::git+https://github.com/Joshua-Ashton/mingw-directx-headers.git#commit=9df86f2341616ef1888ae59919feaa6d4fad693d'
+  'Vulkan-Headers::git+https://github.com/KhronosGroup/Vulkan-Headers.git#commit=6802bb4733b63ed5efd3adb308a6c885ef180ea1'
+  'SPIRV-Headers::git+https://github.com/KhronosGroup/SPIRV-Headers.git#commit=04f10f650d514df88b76d25e83db360142c7b174'
+  'libdisplay-info::git+https://github.com/doitsujin/libdisplay-info.git#commit=e31831929007a7b46c4150a43597a2ba73d0db76'
+  'dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=43d274a81abd3196725b2e6f9d0e9145f7e6d4d3'
+  "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$_vkd3d_version/vkd3d-proton-$_vkd3d_version.tar.zst"
+)
+sha256sums=('SKIP'
+            '28291d3d8fba982e3156271304e6d8aaaa9374adcdfc9a0b14cd5b1ae2c44a79'
+            '021d4102f4ed1ef86a508962c8f550b8f54bf49433a6994cff3a6f4ea992fe13'
+            'fa3d084a1d3507aefb907f4021c1b3f8f5d2a4415571d20baa1285bd19007f8f'
+            'c3a970c135f3f65130ee980e9531aa62651b7c2c210cd91e83a0b70b5554de83'
+            'db770cba741cd5bba0c63174d8f0b5ec75759622b69f78d3a3ff24a1dc0c03ed'
+            '0b69524f9c5ddf259909801412277eac65e6ee4c044ee26749deb8ccc464c612'
+            'b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b')
+
+pkgver() {
+  cd titania
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd dxvk
+  # the submodules from the checksummed sources above, not from the network
+  git submodule init
+  git config submodule.include/native/directx.url "$srcdir/mingw-directx-headers"
+  git config submodule.include/vulkan.url "$srcdir/Vulkan-Headers"
+  git config submodule.include/spirv.url "$srcdir/SPIRV-Headers"
+  git config submodule.subprojects/libdisplay-info.url "$srcdir/libdisplay-info"
+  git config submodule.subprojects/dxbc-spirv.url "$srcdir/dxbc-spirv"
+  git -c protocol.file.allow=always submodule update
+  # dxbc-spirv's own SPIRV-Headers (c8ad050f) is in the same repository as DXVK's (04f10f65)
+  git -C subprojects/dxbc-spirv submodule init
+  git -C subprojects/dxbc-spirv config submodule.submodules/spirv_headers.url "$srcdir/SPIRV-Headers"
+  git -C subprojects/dxbc-spirv -c protocol.file.allow=always submodule update
+  git apply "$srcdir/titania/docs/dxvk-submission-timeout-race.patch"
+}
+
+build() {
+  # Titania (64- and 32-bit runtimes) with its own flags: they are what it is tested with (ms_abi
+  # code, signal handlers on Windows stacks), makepkg's hardening flags are not
+  cd "$srcdir/titania"
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all32
+
+  # DXVK: the release build script (strips, x64 + x32); makepkg's CFLAGS are for the host, not mingw
+  cd "$srcdir/dxvk"
+  rm -rf "$srcdir/dxvk-out"
+  mkdir -p "$srcdir/dxvk-out"
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS \
+    ./package-release.sh "$_dxvk_version-titania" "$srcdir/dxvk-out" --no-package
+
+  # the layout packaging/install.sh expects (DEPS=...)
+  rm -rf "$srcdir/deps"
+  mkdir -p "$srcdir/deps/dxvk" "$srcdir/deps/vkd3d-proton"
+  for a in x64 x32; do cp -r "$srcdir/dxvk-out/dxvk-$_dxvk_version-titania/$a" "$srcdir/deps/dxvk/$a"; done
+  for a in x64 x86; do cp -r "$srcdir/vkd3d-proton-$_vkd3d_version/$a" "$srcdir/deps/vkd3d-proton/$a"; done
+  printf 'DXVK %s (%s) + docs/dxvk-submission-timeout-race.patch\nVKD3D-Proton %s\n' \
+    "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" >"$srcdir/deps/VERSIONS"
+}
+
+package() {
+  cd "$srcdir/titania"
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make DESTDIR="$pkgdir" PREFIX=/usr DEPS="$srcdir/deps" install
+  # pacman tracks the files itself: the manifest is for make uninstall only
+  rm "$pkgdir/usr/lib/titania/install-manifest"
+}

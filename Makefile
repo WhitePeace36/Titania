@@ -261,11 +261,13 @@ PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin
 LIBDIR  ?= $(PREFIX)/lib
 DATADIR ?= $(PREFIX)/share
+# DEPS: where make deps puts (and make install takes) DXVK and VKD3D-Proton; packaging/arch/PKGBUILD overrides it
+DEPS    ?= deps
 INSTALL_ENV = DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" LIBDIR="$(LIBDIR)" DATADIR="$(DATADIR)" \
-              BUILD=build BUILD32=build32 DEPS=deps
+              BUILD=build BUILD32=build32 DEPS="$(DEPS)"
 # Titania's own DXVK (patched) and VKD3D-Proton, pinned in packaging/deps.sh -> deps/
 deps:
-	sh packaging/deps.sh deps
+	sh packaging/deps.sh $(DEPS)
 # installs build32/titania too when it exists (make all32 first), and deps/ when it exists (make deps)
 install: all
 	$(INSTALL_ENV) sh packaging/install.sh install

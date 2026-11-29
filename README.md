@@ -103,6 +103,11 @@ titania --clean-cache                 # delete your image cache (~/.cache/titani
 nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 GiB in
 `~/.cache/titania/images`) are per-user data and stay; uninstall prints how to remove the cache.
 
+Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source with
+the patch, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that
+directory. The pins are the same as in `packaging/deps.sh`; change both together and regenerate
+the checksums (`makepkg -g`) and `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`).
+
 ## Run
 
 ```sh

@@ -1,0 +1,71 @@
+pkgbase = titania-git
+	pkgdesc = Wayland-native Windows compatibility runtime (with its own DXVK and VKD3D-Proton)
+	pkgver = r0.0000000
+	pkgrel = 1
+	url = https://github.com/WhitePeace36/Titania
+	install = titania.install
+	arch = x86_64
+	license = unknown
+	makedepends = git
+	makedepends = meson
+	makedepends = ninja
+	makedepends = glslang
+	makedepends = mingw-w64-gcc
+	makedepends = wayland-protocols
+	makedepends = pipewire
+	makedepends = ffmpeg
+	makedepends = lib32-pipewire
+	depends = glibc
+	depends = gcc-libs
+	depends = wayland
+	depends = libxkbcommon
+	depends = libpulse
+	depends = openssl
+	depends = libxml2
+	depends = icu
+	depends = freetype2
+	depends = fontconfig
+	depends = pixman
+	depends = libpng
+	depends = vulkan-icd-loader
+	depends = lib32-glibc
+	depends = lib32-gcc-libs
+	depends = lib32-wayland
+	depends = lib32-libxkbcommon
+	depends = lib32-libpulse
+	depends = lib32-openssl
+	depends = lib32-libxml2
+	depends = lib32-icu
+	depends = lib32-freetype2
+	depends = lib32-fontconfig
+	depends = lib32-pixman
+	depends = lib32-libpng
+	depends = lib32-vulkan-icd-loader
+	optdepends = pipewire: native PipeWire audio (else PulseAudio)
+	optdepends = ffmpeg: Media Foundation video and audio decoding (64-bit programs)
+	optdepends = lib32-ffmpeg: Media Foundation decoding for 32-bit programs
+	optdepends = xdg-desktop-portal: file dialogs
+	optdepends = xdg-utils: open documents and URLs with the desktop handler
+	optdepends = curl: WinINet / WinHTTP
+	provides = titania
+	conflicts = titania
+	options = !lto
+	options = !debug
+	source = titania::git+https://github.com/WhitePeace36/Titania.git
+	source = dxvk::git+https://github.com/doitsujin/dxvk.git#tag=v3.2
+	source = mingw-directx-headers::git+https://github.com/Joshua-Ashton/mingw-directx-headers.git#commit=9df86f2341616ef1888ae59919feaa6d4fad693d
+	source = Vulkan-Headers::git+https://github.com/KhronosGroup/Vulkan-Headers.git#commit=6802bb4733b63ed5efd3adb308a6c885ef180ea1
+	source = SPIRV-Headers::git+https://github.com/KhronosGroup/SPIRV-Headers.git#commit=04f10f650d514df88b76d25e83db360142c7b174
+	source = libdisplay-info::git+https://github.com/doitsujin/libdisplay-info.git#commit=e31831929007a7b46c4150a43597a2ba73d0db76
+	source = dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=43d274a81abd3196725b2e6f9d0e9145f7e6d4d3
+	source = https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.1/vkd3d-proton-3.1.tar.zst
+	sha256sums = SKIP
+	sha256sums = 28291d3d8fba982e3156271304e6d8aaaa9374adcdfc9a0b14cd5b1ae2c44a79
+	sha256sums = 021d4102f4ed1ef86a508962c8f550b8f54bf49433a6994cff3a6f4ea992fe13
+	sha256sums = fa3d084a1d3507aefb907f4021c1b3f8f5d2a4415571d20baa1285bd19007f8f
+	sha256sums = c3a970c135f3f65130ee980e9531aa62651b7c2c210cd91e83a0b70b5554de83
+	sha256sums = db770cba741cd5bba0c63174d8f0b5ec75759622b69f78d3a3ff24a1dc0c03ed
+	sha256sums = 0b69524f9c5ddf259909801412277eac65e6ee4c044ee26749deb8ccc464c612
+	sha256sums = b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b
+
+pkgname = titania-git

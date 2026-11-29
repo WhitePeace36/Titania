@@ -1,0 +1,14 @@
+post_install() {
+  echo ':: Titania runs Windows programs: titania program.exe'
+  echo '   Direct3D uses the bundled DXVK and VKD3D-Proton (/usr/lib/titania/VERSIONS-d3d).'
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  echo ':: Titania removed. Per-user data was kept:'
+  echo '   - prefixes and settings: ~/.local/share/titania'
+  echo '   - the image cache: ~/.cache/titania/images (rm -rf it, or run titania --clean-cache before removing)'
+}
