@@ -1,0 +1,152 @@
+/*
+ * The non-client area (user32): what DefWindowProc does for WM_NCHITTEST, WM_NCPAINT, the
+ * non-client mouse messages, WM_SYSCOMMAND's scroll and menu commands and the menu keys.
+ *
+ * Geometry comes from tt_nc_layout (user32.cpp). A toplevel's caption and borders are drawn by the
+ * compositor (server-side decorations); inside its surface Titania draws the menu bar, the client
+ * edge and the scroll bars. Child windows get their whole frame drawn here: borders (WS_BORDER,
+ * WS_DLGFRAME, WS_THICKFRAME, WS_EX_STATICEDGE), a caption (MDI-style children), the client edge.
+ *
+ * Mouse input reaches the non-client messages through the hit test done when a thread retrieves
+ * its input (user32.cpp, hit_test_input). A click on a scroll bar or the menu bar becomes
+ * WM_SYSCOMMAND (SC_VSCROLL / SC_HSCROLL / SC_MOUSEMENU), as on Windows, so applications can
+ * intercept it; DefWindowProc then tracks the bar (scrollbar.cpp) or the menu (menu.cpp).
+ */
+#include "ui.h"
+
+using namespace tt_ui;
+
+void tt_scroll_paint_nc(HWND h, HDC dc);                 /* scrollbar.cpp */
+void tt_scroll_track_nc(HWND h, int bar, POINT screen);
+void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r);   /* menu.cpp */
+void tt_menu_track_bar(HWND h, POINT screen);
+void tt_menu_track_key(HWND h, WCHAR ch);
+
+enum { HTERROR = -2, HTTRANSPARENT = -1, HTNOWHERE = 0, HTCLIENT = 1, HTCAPTION = 2, HTSYSMENU = 3, HTSIZE = 4, HTMENU = 5, HTHSCROLL = 6,
+       HTVSCROLL = 7, HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14, HTBOTTOM = 15, HTBOTTOMLEFT = 16,
+       HTBOTTOMRIGHT = 17, HTBORDER = 18 };
+constexpr DWORD WS_CHILD_ = 0x40000000, WS_THICKFRAME_ = 0x40000, WS_DLGFRAME_ = 0x400000, WS_BORDER_ = 0x800000;
+
+static POINT window_origin(tt_window *w)
+{
+    LONG x, y; tt_window_client_origin(w, &x, &y);
+    return { x - w->client.left, y - w->client.top };
+}
+
+LRESULT tt_nc_hittest(HWND h, POINT pt)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return HTNOWHERE;
+    POINT o = window_origin(w);
+    POINT p = { pt.x - o.x, pt.y - o.y };
+    RECT wr = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    if (!pt_in(wr, p)) return HTNOWHERE;
+    if (pt_in(w->client, p)) return HTCLIENT;
+    tt_nc_parts n; tt_nc_layout(w, &n);
+    if (pt_in(n.caption, p)) return HTCAPTION;
+    if (!pt_in(n.frame, p)) {
+        if (!(w->style & WS_CHILD_) && p.y < n.frame.top && p.y >= n.border && p.x >= n.border && p.x < wr.right - n.border) return HTCAPTION;
+        if (w->style & WS_THICKFRAME_) {   /* sizing borders, corners a caption-height long */
+            int c = 16;
+            bool l = p.x < n.frame.left, r = p.x >= n.frame.right, t = p.y < n.border, b = p.y >= n.frame.bottom;
+            if (t || b) { if (p.x < c) return t ? HTTOPLEFT : HTBOTTOMLEFT; if (p.x >= wr.right - c) return t ? HTTOPRIGHT : HTBOTTOMRIGHT; return t ? HTTOP : HTBOTTOM; }
+            if (l || r) { if (p.y < c) return l ? HTTOPLEFT : HTTOPRIGHT; if (p.y >= wr.bottom - c) return l ? HTBOTTOMLEFT : HTBOTTOMRIGHT; return l ? HTLEFT : HTRIGHT; }
+        }
+        return HTBORDER;
+    }
+    if (pt_in(n.menu, p)) return HTMENU;
+    if (pt_in(n.vscroll, p)) return HTVSCROLL;
+    if (pt_in(n.hscroll, p)) return HTHSCROLL;
+    if (pt_in(n.sizebox, p)) return HTSIZE;
+    return HTNOWHERE;   /* the client edge, or a non-client area the window made itself */
+}
+
+void tt_nc_paint(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !w->visible) return;
+    tt_nc_parts n; tt_nc_layout(w, &n);
+    bool child = w->style & WS_CHILD_;
+    if (!(child && n.border > 0) && rect_empty(n.caption) && rect_empty(n.menu) && rect_empty(n.edge) && rect_empty(n.vscroll) && rect_empty(n.hscroll)) return;
+    window_dc d(h, true);
+    if (!d.dc) return;
+    gdi g(d.dc);
+    RECT wr = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    if (child && n.border > 0) {
+        RECT r = wr;
+        bool stat = w->exstyle & 0x20000 /* WS_EX_STATICEDGE */;
+        if ((w->style & WS_THICKFRAME_) || (w->style & WS_DLGFRAME_) || (w->exstyle & 0x1 /* WS_EX_DLGMODALFRAME */)) {
+            int b = n.border - (stat ? 1 : 0);
+            RECT strips[4] = { { 0, 0, wr.right, b }, { 0, wr.bottom - b, wr.right, wr.bottom }, { 0, 0, b, wr.bottom }, { wr.right - b, 0, wr.right, wr.bottom } };
+            for (RECT &s : strips) g.fill(s, sysbrush(COLOR_BTNFACE));
+            g.edge(wr, 0x5 /* EDGE_RAISED */, 0xF /* BF_RECT */);
+            r = { b, b, wr.right - b, wr.bottom - b };
+        } else if (w->style & WS_BORDER_) {
+            g.frame(wr, sysbrush(COLOR_WINDOWFRAME));
+            r = { 1, 1, wr.right - 1, wr.bottom - 1 };
+        }
+        if (stat) g.edge(r, 0x2 /* BDR_SUNKENOUTER */, 0xF);
+    }
+    if (!rect_empty(n.caption)) {
+        g.fill(n.caption, sysbrush(COLOR_ACTIVECAPTION));
+        RECT tr = { n.caption.left + 4, n.caption.top, n.caption.right - 2, n.caption.bottom };
+        HANDLE of = g.select(default_font());
+        DWORD ofg = g.fg(syscolor(COLOR_CAPTIONTEXT)); int om = g.mode(1 /* TRANSPARENT */);
+        g.text(window_text(h), tr, 0x20 | 0x4 | 0x800 | 0x8000 /* DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS */);
+        g.fg(ofg); g.mode(om); g.select(of);
+    }
+    if (!rect_empty(n.menu)) tt_menu_paint_bar(h, d.dc, n.menu);
+    if (!rect_empty(n.edge)) g.edge(n.edge, 0xA /* EDGE_SUNKEN */, 0xF);
+    tt_scroll_paint_nc(h, d.dc);
+    if (!rect_empty(n.sizebox)) {
+        g.fill(n.sizebox, sysbrush(COLOR_BTNFACE));
+        if (!child && (w->style & WS_THICKFRAME_)) g.fctl(n.sizebox, 3 /* DFC_SCROLL */, 8 /* DFCS_SCROLLSIZEGRIP */);
+    }
+}
+
+/* WM_NCLBUTTONDOWN and friends: scroll bars and the menu bar run through WM_SYSCOMMAND */
+LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m != 0x00A1 /* WM_NCLBUTTONDOWN */ && m != 0x00A3 /* WM_NCLBUTTONDBLCLK */) return 0;
+    switch (wp) {
+    case HTVSCROLL: send(h, 0x0112 /* WM_SYSCOMMAND */, 0xF070 /* SC_VSCROLL */ + HTVSCROLL, lp); break;
+    case HTHSCROLL: send(h, 0x0112, 0xF080 /* SC_HSCROLL */ + HTHSCROLL, lp); break;
+    case HTMENU: if (m == 0x00A1) send(h, 0x0112, 0xF090 /* SC_MOUSEMENU */ + HTMENU, lp); break;
+    }
+    return 0;
+}
+
+bool tt_nc_syscommand(HWND h, WPARAM wp, LPARAM lp)
+{
+    POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
+    switch (wp & 0xFFF0) {
+    case 0xF070: tt_scroll_track_nc(h, 1 /* SB_VERT */, pt); return true;   /* SC_VSCROLL */
+    case 0xF080: tt_scroll_track_nc(h, 0 /* SB_HORZ */, pt); return true;   /* SC_HSCROLL */
+    case 0xF090: tt_menu_track_bar(h, pt); return true;                     /* SC_MOUSEMENU */
+    case 0xF100: tt_menu_track_key(h, (WCHAR)lp); return true;              /* SC_KEYMENU */
+    }
+    return false;
+}
+
+/* Alt pressed and released alone, or F10, opens the menu bar; Alt+letter its matching menu */
+static thread_local bool alt_alone;
+bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case 0x0104:   /* WM_SYSKEYDOWN */
+        if (wp != 0x12 /* VK_MENU */) alt_alone = false;
+        else if (!(lp & (1 << 30))) alt_alone = true;   /* not a repeat */
+        return false;
+    case 0x0105:   /* WM_SYSKEYUP */
+        if ((wp == 0x12 || wp == 0x79 /* VK_F10 */) && (alt_alone || wp == 0x79)) { alt_alone = false; send(h, 0x0112, 0xF100 /* SC_KEYMENU */, 0); return true; }
+        alt_alone = false;
+        return false;
+    case 0x0106:   /* WM_SYSCHAR */
+        alt_alone = false;
+        if (!(lp & (1 << 29)) || !wp || wp == '\t' || wp == 0x1B) return false;
+        if (wp == ' ' && (style_of(h) & WS_CHILD_)) { if (HWND p = parent_of(h)) send(p, 0x0106, wp, lp); return true; }
+        send(h, 0x0112, 0xF100, (LPARAM)wp);
+        return true;
+    }
+    return false;
+}

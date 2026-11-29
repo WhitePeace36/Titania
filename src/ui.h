@@ -1,0 +1,121 @@
+/* Shared helpers for the user32/comctl32 controls drawn by Titania (non-client area, scroll bars,
+ * menus, list and tree views): calls into the builtin user32/gdi32 exports and common structures. */
+#pragma once
+#include "titania.h"
+#include "user.h"
+#include <string>
+
+namespace tt_ui {
+
+template <class F> inline F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+/* a cached pointer to a builtin export: UI(dll, name, type) declares name_ */
+#define UI(dll, n, ...) using n##_t = __VA_ARGS__; static n##_t n##_ = nullptr; if (!n##_) n##_ = tt_ui::api<n##_t>(dll, #n)
+
+#define UI_LOWORD(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
+#define UI_HIWORD(l) ((WORD)(((ULONG_PTR)(l) >> 16) & 0xFFFF))
+#define UI_MAKELONG(a, b) ((LONG)(((WORD)(a)) | ((DWORD)((WORD)(b))) << 16))
+
+typedef LRESULT (WINAPI *wndproc_t)(HWND, UINT, WPARAM, LPARAM);
+struct PAINTSTRUCT_ { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; };
+struct SCROLLINFO_ { UINT cbSize, fMask; int nMin, nMax; UINT nPage; int nPos, nTrackPos; };
+struct TEXTMETRICW_ { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth, tmWeight, tmOverhang,
+                      tmDigitizedAspectX, tmDigitizedAspectY; WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+                      BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet; };
+struct NMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
+struct CREATESTRUCTW_ { void *params; HINSTANCE inst; HMENU menu; HWND parent; int cy, cx, y, x; LONG style; const WCHAR *name, *cls; DWORD exstyle; };
+
+inline LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)); return SendMessageW_(h, m, w, l); }
+inline BOOL post(HWND h, UINT m, WPARAM w, LPARAM l) { UI("user32", PostMessageW, BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)); return PostMessageW_(h, m, w, l); }
+inline LRESULT defproc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    tt_window *win = tt_window_get(h);
+    UI("user32", DefWindowProcW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    UI("user32", DefWindowProcA, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    return win && !win->unicode ? DefWindowProcA_(h, m, w, l) : DefWindowProcW_(h, m, w, l);
+}
+inline void invalidate(HWND h) { UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); InvalidateRect_(h, nullptr, TRUE); }
+inline void client_rect(HWND h, RECT *r) { UI("user32", GetClientRect, BOOL (WINAPI *)(HWND, RECT *)); *r = {}; GetClientRect_(h, r); }
+inline DWORD style_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->style : 0; }
+inline HWND parent_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->parent : nullptr; }
+inline UINT id_of(HWND h) { tt_window *w = tt_window_get(h); return w ? (UINT)w->id : 0; }
+inline bool enabled(HWND h) { tt_window *w = tt_window_get(h); return w && w->enabled; }
+inline bool key_down(int vk) { UI("user32", GetKeyState, SHORT (WINAPI *)(int)); return GetKeyState_(vk) < 0; }
+inline HWND set_capture(HWND h) { UI("user32", SetCapture, HWND (WINAPI *)(HWND)); return SetCapture_(h); }
+inline HWND get_capture() { UI("user32", GetCapture, HWND (WINAPI *)(void)); return GetCapture_(); }
+inline void release_capture() { UI("user32", ReleaseCapture, BOOL (WINAPI *)(void)); ReleaseCapture_(); }
+inline HWND set_focus(HWND h) { UI("user32", SetFocus, HWND (WINAPI *)(HWND)); return SetFocus_(h); }
+inline HWND get_focus() { UI("user32", GetFocus, HWND (WINAPI *)(void)); return GetFocus_(); }
+inline int metric(int i) { UI("user32", GetSystemMetrics, int (WINAPI *)(int)); return GetSystemMetrics_(i); }
+inline DWORD syscolor(int i) { UI("user32", GetSysColor, DWORD (WINAPI *)(int)); return GetSysColor_(i); }
+inline HANDLE sysbrush(int i) { UI("user32", GetSysColorBrush, HANDLE (WINAPI *)(int)); return GetSysColorBrush_(i); }
+inline HANDLE default_font() { UI("gdi32", GetStockObject, HANDLE (WINAPI *)(int)); return GetStockObject_(17 /* DEFAULT_GUI_FONT */); }
+inline bool screen_to_client(HWND h, POINT *p) { UI("user32", ScreenToClient, BOOL (WINAPI *)(HWND, POINT *)); return ScreenToClient_(h, p); }
+inline bool client_to_screen(HWND h, POINT *p) { UI("user32", ClientToScreen, BOOL (WINAPI *)(HWND, POINT *)); return ClientToScreen_(h, p); }
+inline bool window_rect(HWND h, RECT *r) { UI("user32", GetWindowRect, BOOL (WINAPI *)(HWND, RECT *)); return GetWindowRect_(h, r); }
+inline bool peek(MSG *m, HWND h, UINT a, UINT b, UINT f) { UI("user32", PeekMessageW, BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT)); return PeekMessageW_(m, h, a, b, f); }
+inline LRESULT dispatch(const MSG *m) { UI("user32", DispatchMessageW, LRESULT (WINAPI *)(const MSG *)); return DispatchMessageW_(m); }
+inline void translate(const MSG *m) { UI("user32", TranslateMessage, BOOL (WINAPI *)(const MSG *)); TranslateMessage_(m); }
+/* wait for input or until ms pass (-1: forever) */
+inline void wait_input(DWORD ms) { UI("user32", MsgWaitForMultipleObjects, DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, DWORD)); MsgWaitForMultipleObjects_(0, nullptr, FALSE, ms, 0x4FF /* QS_ALLINPUT */); }
+inline uint64_t now_ms() { return tt_monotonic_100ns() / 10000; }
+inline bool pt_in(const RECT &r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
+inline bool rect_empty(const RECT &r) { return r.right <= r.left || r.bottom <= r.top; }
+inline int muldiv(int a, int b, int c) { return c ? (int)(((long long)a * b + (c > 0 ? c / 2 : -c / 2)) / c) : -1; }
+inline std::u16string window_text(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? std::u16string((const char16_t *)w->title) : std::u16string(); }
+/* WM_NOTIFY to the parent; the codes are negative */
+inline LRESULT notify(HWND h, NMHDR_ *nm, UINT code)
+{
+    nm->hwndFrom = h; nm->idFrom = id_of(h); nm->code = code;
+    HWND p = parent_of(h);
+    return p ? send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm) : 0;
+}
+
+/* GDI through the builtin exports */
+struct gdi {
+    HDC dc;
+    explicit gdi(HDC d) : dc(d) {}
+    void fill(const RECT &r, HANDLE br) { UI("user32", FillRect, int (WINAPI *)(HDC, const RECT *, HANDLE)); FillRect_(dc, &r, br); }
+    void fill_color(const RECT &r, DWORD c)
+    {
+        UI("gdi32", CreateSolidBrush, HANDLE (WINAPI *)(DWORD)); UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+        HANDLE b = CreateSolidBrush_(c); fill(r, b); DeleteObject_(b);
+    }
+    void frame(const RECT &r, HANDLE br) { UI("user32", FrameRect, int (WINAPI *)(HDC, const RECT *, HANDLE)); FrameRect_(dc, &r, br); }
+    void edge(RECT r, UINT e, UINT f) { UI("user32", DrawEdge, BOOL (WINAPI *)(HDC, RECT *, UINT, UINT)); DrawEdge_(dc, &r, e, f); }
+    void fctl(RECT r, UINT type, UINT st) { UI("user32", DrawFrameControl, BOOL (WINAPI *)(HDC, RECT *, UINT, UINT)); DrawFrameControl_(dc, &r, type, st); }
+    int text(const std::u16string &s, RECT r, UINT f) { UI("user32", DrawTextW, int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT)); return DrawTextW_(dc, (LPCWSTR)s.c_str(), (int)s.size(), &r, f); }
+    int text_rect(const std::u16string &s, RECT *r, UINT f) { UI("user32", DrawTextW, int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT)); return DrawTextW_(dc, (LPCWSTR)s.c_str(), (int)s.size(), r, f); }
+    SIZE extent(const char16_t *s, int n) { UI("gdi32", GetTextExtentPoint32W, BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)); SIZE sz = {}; if (n > 0) GetTextExtentPoint32W_(dc, (LPCWSTR)s, n, &sz); return sz; }
+    int width(const std::u16string &s) { return extent(s.c_str(), (int)s.size()).cx; }
+    void out(int x, int y, const std::u16string &s) { UI("gdi32", TextOutW, BOOL (WINAPI *)(HDC, int, int, LPCWSTR, int)); if (!s.empty()) TextOutW_(dc, x, y, (LPCWSTR)s.c_str(), (int)s.size()); }
+    void focus(const RECT &r) { UI("user32", DrawFocusRect, BOOL (WINAPI *)(HDC, const RECT *)); DrawFocusRect_(dc, &r); }
+    DWORD fg(DWORD c) { UI("gdi32", SetTextColor, DWORD (WINAPI *)(HDC, DWORD)); return SetTextColor_(dc, c); }
+    DWORD bg(DWORD c) { UI("gdi32", SetBkColor, DWORD (WINAPI *)(HDC, DWORD)); return SetBkColor_(dc, c); }
+    int mode(int m) { UI("gdi32", SetBkMode, int (WINAPI *)(HDC, int)); return SetBkMode_(dc, m); }
+    HANDLE select(HANDLE o) { UI("gdi32", SelectObject, HANDLE (WINAPI *)(HDC, HANDLE)); return o ? SelectObject_(dc, o) : nullptr; }
+    int line_height() { UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *)); TEXTMETRICW_ tm = {}; GetTextMetricsW_(dc, &tm); return tm.tmHeight > 0 ? tm.tmHeight : 16; }
+    void line(int x0, int y0, int x1, int y1, DWORD c) { RECT r = { x0, y0, x1, y1 }; fill_color(r, c); }
+    void blit(int x, int y, int w, int h, HDC src, int sx, int sy) { UI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD)); BitBlt_(dc, x, y, w, h, src, sx, sy, 0x00CC0020); }
+};
+/* a window DC (whole window or client area), released at scope end */
+struct window_dc {
+    HWND h; HDC dc;
+    window_dc(HWND w, bool whole)
+        : h(w)
+    {
+        UI("user32", GetWindowDC, HDC (WINAPI *)(HWND)); UI("user32", GetDC, HDC (WINAPI *)(HWND));
+        dc = whole ? GetWindowDC_(w) : GetDC_(w);
+    }
+    ~window_dc() { UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC)); if (dc) ReleaseDC_(h, dc); }
+};
+struct painter {
+    HWND h; PAINTSTRUCT_ ps; HDC dc;
+    explicit painter(HWND w) : h(w) { UI("user32", BeginPaint, HDC (WINAPI *)(HWND, PAINTSTRUCT_ *)); dc = BeginPaint_(h, &ps); }
+    ~painter() { UI("user32", EndPaint, BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *)); EndPaint_(h, &ps); }
+};
+
+enum { COLOR_SCROLLBAR = 0, COLOR_ACTIVECAPTION = 2, COLOR_MENU = 4, COLOR_WINDOW = 5, COLOR_WINDOWFRAME = 6, COLOR_MENUTEXT = 7, COLOR_WINDOWTEXT = 8,
+       COLOR_CAPTIONTEXT = 9, COLOR_HIGHLIGHT = 13, COLOR_HIGHLIGHTTEXT = 14, COLOR_BTNFACE = 15, COLOR_BTNSHADOW = 16, COLOR_GRAYTEXT = 17,
+       COLOR_BTNTEXT = 18, COLOR_BTNHIGHLIGHT = 20, COLOR_3DDKSHADOW = 21, COLOR_MENUHILIGHT = 29, COLOR_MENUBAR = 30 };
+
+}   // namespace tt_ui

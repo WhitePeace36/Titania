@@ -396,6 +396,11 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     c->hwnd = h; c->parent = cs->parent; c->style = (UINT)cs->style; c->unicode = !tw || tw->unicode;
     c->min_visible = 30; c->sel_at_drop = -1;
     SetWindowLongPtrW_(h, 0, (LONG_PTR)c);
+    /* as on Windows the combo has no frame or scroll bars of its own: those belong to its list */
+    if (tw && ((tw->style & 0x00B00000 /* WS_BORDER | WS_HSCROLL | WS_VSCROLL */) || (tw->exstyle & 0x200 /* WS_EX_CLIENTEDGE */))) {
+        tw->exstyle &= ~0x200u;
+        SetWindowLongPtrW_(h, -16 /* GWL_STYLE */, (LONG_PTR)(tw->style & ~0x00B00000u));
+    }
     DWORD ls = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x00200000 /* WS_VSCROLL */ | 0x0001 /* LBS_NOTIFY */
              | (c->style & CBS_SORT ? 0x0002 : 0) | (c->style & CBS_OWNERDRAWFIXED ? 0x0010 : 0) | (c->style & CBS_OWNERDRAWVARIABLE ? 0x0020 : 0)
              | (c->style & CBS_HASSTRINGS ? 0x0040 : 0) | (c->style & CBS_NOINTEGRALHEIGHT ? 0x0100 : 0) | (c->style & CBS_DISABLENOSCROLL ? 0x1000 : 0)

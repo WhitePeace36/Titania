@@ -259,6 +259,27 @@ int main(void)
         CHECK(SendMessageW(ml, WM_GETDLGCODE, 0, 0) & DLGC_WANTALLKEYS);
         DestroyWindow(num); DestroyWindow(ml);
     }
+    {   /* multi-line scrolling: EM_LINESCROLL, EM_SCROLL, EM_SCROLLCARET, WM_VSCROLL; the scroll bar follows */
+        HWND sc = CreateWindowExW(0, L"EDIT", L"0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9", WS_CHILD | WS_VSCROLL | ES_MULTILINE, 0, 0, 100, 50, d, (HMENU)302, inst, NULL);
+        SCROLLINFO si = { sizeof si, SIF_ALL };
+        CHECK(GetScrollInfo(sc, SB_VERT, &si) && si.nMin == 0 && si.nMax == 9 && si.nPage >= 1 && si.nPage < 10 && si.nPos == 0);
+        int vis = (int)si.nPage;
+        CHECK(SendMessageW(sc, EM_LINESCROLL, 0, 2) == TRUE && SendMessageW(sc, EM_GETFIRSTVISIBLELINE, 0, 0) == 2 && GetScrollPos(sc, SB_VERT) == 2);
+        CHECK(SendMessageW(sc, EM_SCROLL, SB_LINEUP, 0) == MAKELRESULT((WORD)-1, TRUE) && SendMessageW(sc, EM_GETFIRSTVISIBLELINE, 0, 0) == 1);
+        CHECK(SendMessageW(sc, EM_LINESCROLL, 0, 100) == TRUE && SendMessageW(sc, EM_GETFIRSTVISIBLELINE, 0, 0) == 10 - vis);   /* clamped */
+        SendMessageW(sc, WM_VSCROLL, SB_TOP, 0);
+        CHECK(SendMessageW(sc, EM_GETFIRSTVISIBLELINE, 0, 0) == 0 && GetScrollPos(sc, SB_VERT) == 0);
+        SendMessageW(sc, WM_VSCROLL, MAKEWPARAM(SB_THUMBPOSITION, 3), 0);
+        CHECK(SendMessageW(sc, EM_GETFIRSTVISIBLELINE, 0, 0) == 3);
+        SendMessageW(sc, WM_VSCROLL, SB_PAGEUP, 0);
+        CHECK(SendMessageW(sc, EM_GETFIRSTVISIBLELINE, 0, 0) == (3 - vis > 0 ? 3 - vis : 0));
+        SendMessageW(sc, EM_SETSEL, 27, 27);   /* line 9 */
+        CHECK(SendMessageW(sc, EM_SCROLLCARET, 0, 0) == TRUE && SendMessageW(sc, EM_GETFIRSTVISIBLELINE, 0, 0) == 10 - vis);
+        CHECK(SendMessageW(sc, EM_SCROLL, 99, 0) == FALSE);   /* not a scroll code */
+        HWND one = CreateWindowExW(0, L"EDIT", L"x", WS_CHILD, 0, 0, 100, 20, d, (HMENU)303, inst, NULL);
+        CHECK(SendMessageW(one, EM_LINESCROLL, 0, 1) == FALSE && SendMessageW(one, EM_SCROLL, SB_LINEDOWN, 0) == FALSE);
+        DestroyWindow(sc); DestroyWindow(one);
+    }
 
     /* ---- BUTTON ---- */
     {

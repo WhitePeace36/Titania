@@ -56,6 +56,7 @@ struct tt_wl_window {
     int app_w, app_h;       /* client size as the application sees it */
     int surf_w, surf_h;     /* logical size of the surface on screen */
     int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */
+    int content_x, content_y;     /* the client area's offset in the surface (menu bar, left scroll bar) */
     double scale;
     bool configured, shown, fullscreen, maximized, activated, resizable, decorated;
     int pending_w, pending_h;
@@ -289,7 +290,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
 static void compute_placement(struct tt_wl_window *ww)
 {
     ww->vk_x = ww->vk_y = 0; ww->vk_w = ww->surf_w; ww->vk_h = ww->surf_h;
-    if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) return;
+    if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) { ww->vk_x = ww->content_x; ww->vk_y = ww->content_y; return; }
     const char *mode = getenv("TITANIA_SCALING");
     if (mode && !strcmp(mode, "stretch")) return;
     /* aspect-preserving fit (the default GPU-scaling mode on Windows drivers) */
@@ -405,8 +406,9 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     ww->win = w;
     ww->scale = 1.0;
     ww->gdi_last = -1;
-    ww->app_w = ww->surf_w = w->client.right - w->client.left;
-    ww->app_h = ww->surf_h = w->client.bottom - w->client.top;
+    RECT sr; tt_window_surface_rect(w, &sr);   /* client area plus menu bar and scroll bars */
+    ww->app_w = ww->surf_w = sr.right - sr.left;
+    ww->app_h = ww->surf_h = sr.bottom - sr.top;
     if (ww->app_w <= 0) ww->app_w = ww->surf_w = 1;
     if (ww->app_h <= 0) ww->app_h = ww->surf_h = 1;
     ww->decorated = (w->style & 0x00C00000) == 0x00C00000;   /* WS_CAPTION */
@@ -493,6 +495,15 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
 }
 
 void tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h) { *w = ww->app_w; *h = ww->app_h; }
+void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
+{
+    if (!ww || (ww->content_x == x && ww->content_y == y)) return;
+    tt_wl_lock();
+    ww->content_x = x; ww->content_y = y;
+    if (ww->configured && ww->surface && ww->vk_sub) { update_vk_viewport(ww); wl_surface_commit(ww->surface); }
+    tt_wl_unlock();
+    flush();
+}
 
 void tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
 {

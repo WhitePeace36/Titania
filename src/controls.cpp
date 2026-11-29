@@ -4,9 +4,6 @@
  *     sorting, owner-draw (fixed and variable: WM_MEASUREITEM / WM_DRAWITEM / WM_DELETEITEM to the
  *     parent), LBS_NODATA counts, top index and scrolling, keyboard and mouse selection with LBN_*
  *     notifications, plain painting of string items.
- *   - The scroll bar API (Get/SetScrollInfo, -Pos, -Range, ShowScrollBar, EnableScrollBar,
- *     GetScrollBarInfo, ScrollWindow(Ex)) and comctl32's FlatSB_* wrappers. Scroll state is kept per
- *     window; scroll bars are not drawn in the non-client area yet.
  *
  * System classes are registered lazily by user32 (tt_system_class_proc): CreateWindow("LISTBOX")
  * and GetClassInfo(0, "LISTBOX") (used for superclassing) both see the real window procedure.
@@ -31,154 +28,15 @@ typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
 static LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { U32(send_t, SendMessageW); return SendMessageW_ ? SendMessageW_(h, m, w, l) : 0; }
 static void invalidate(HWND h) { U32(BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect); if (InvalidateRect_) InvalidateRect_(h, nullptr, TRUE); }
 
-/* ------------------------------------------------------------------ scroll bars */
+/* ------------------------------------------------------------------ scroll bars (scrollbar.cpp) */
 
-#define SB_HORZ 0
 #define SB_VERT 1
-#define SB_CTL  2
-#define SB_BOTH 3
 #define SIF_RANGE 0x1
 #define SIF_PAGE 0x2
 #define SIF_POS 0x4
-#define SIF_DISABLENOSCROLL 0x8
-#define SIF_TRACKPOS 0x10
-#define WS_VSCROLL_ 0x00200000
-#define WS_HSCROLL_ 0x00100000
-
 typedef struct { UINT cbSize, fMask; int nMin, nMax; UINT nPage; int nPos, nTrackPos; } SCROLLINFO_;
-struct sb_state { int min = 0, max = 100, pos = 0, track = 0; UINT page = 0; bool enabled = true; };
-struct sb_pair { sb_state bar[3]; };
-static std::mutex sb_lock;
-static std::unordered_map<HWND, sb_pair> sb_map;
-
-static int clamp_pos(const sb_state &s, int pos)
-{
-    int hi = s.max - (s.page ? (int)s.page - 1 : 0);
-    if (hi < s.min) hi = s.min;
-    return pos < s.min ? s.min : pos > hi ? hi : pos;
-}
-static sb_state *bar_of(HWND h, int bar)
-{
-    if (bar < 0 || bar > 2 || !tt_window_get(h)) return nullptr;
-    return &sb_map[h].bar[bar];
-}
-void tt_scroll_forget(HWND h) { std::lock_guard<std::mutex> l(sb_lock); sb_map.erase(h); }
-
-static WINAPI int tt_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL redraw)
-{
-    (void)redraw;
-    if (!si) return 0;
-    std::lock_guard<std::mutex> l(sb_lock);
-    sb_state *s = bar_of(h, bar);
-    if (!s) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (si->fMask & SIF_RANGE) { s->min = si->nMin; s->max = si->nMax; }
-    if (si->fMask & SIF_PAGE) { int span = s->max - s->min + 1; s->page = si->nPage > (UINT)(span > 0 ? span : 0) ? (UINT)(span > 0 ? span : 0) : si->nPage; }
-    if (si->fMask & SIF_POS) s->pos = si->nPos;
-    s->pos = clamp_pos(*s, s->pos);
-    return s->pos;
-}
-static WINAPI BOOL tt_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si)
-{
-    if (!si) return FALSE;
-    std::lock_guard<std::mutex> l(sb_lock);
-    sb_state *s = bar_of(h, bar);
-    if (!s) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (si->fMask & SIF_RANGE) { si->nMin = s->min; si->nMax = s->max; }
-    if (si->fMask & SIF_PAGE) si->nPage = s->page;
-    if (si->fMask & SIF_POS) si->nPos = s->pos;
-    if (si->fMask & SIF_TRACKPOS) si->nTrackPos = s->track ? s->track : s->pos;
-    return TRUE;
-}
-static WINAPI int tt_SetScrollPos(HWND h, int bar, int pos, BOOL redraw)
-{
-    (void)redraw;
-    std::lock_guard<std::mutex> l(sb_lock);
-    sb_state *s = bar_of(h, bar);
-    if (!s) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    int old = s->pos;
-    s->pos = clamp_pos(*s, pos);
-    return old;
-}
-static WINAPI int tt_GetScrollPos(HWND h, int bar)
-{
-    std::lock_guard<std::mutex> l(sb_lock);
-    sb_state *s = bar_of(h, bar);
-    if (!s) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    return s->pos;
-}
-static WINAPI BOOL tt_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL redraw)
-{
-    (void)redraw;
-    std::lock_guard<std::mutex> l(sb_lock);
-    sb_state *s = bar_of(h, bar);
-    if (!s) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    s->min = lo; s->max = hi; s->pos = clamp_pos(*s, s->pos);
-    return TRUE;
-}
-static WINAPI BOOL tt_GetScrollRange(HWND h, int bar, int *lo, int *hi)
-{
-    std::lock_guard<std::mutex> l(sb_lock);
-    sb_state *s = bar_of(h, bar);
-    if (!s) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (lo) *lo = s->min;
-    if (hi) *hi = s->max;
-    return TRUE;
-}
-static WINAPI BOOL tt_ShowScrollBar(HWND h, int bar, BOOL show)
-{
-    tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    DWORD bits = bar == SB_HORZ ? WS_HSCROLL_ : bar == SB_VERT ? WS_VSCROLL_ : bar == SB_BOTH ? (WS_HSCROLL_ | WS_VSCROLL_) : 0;
-    if (show) w->style |= bits; else w->style &= ~bits;
-    return TRUE;
-}
-static WINAPI BOOL tt_EnableScrollBar(HWND h, UINT bar, UINT arrows)
-{
-    std::lock_guard<std::mutex> l(sb_lock);
-    for (int b = 0; b < 3; b++) {
-        if (!(bar == (UINT)b || (bar == SB_BOTH && b < 2))) continue;
-        sb_state *s = bar_of(h, b);
-        if (!s) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        s->enabled = arrows != 3 /* ESB_DISABLE_BOTH */;
-    }
-    return TRUE;
-}
-/* SCROLLBARINFO { DWORD cbSize; RECT rcScrollBar; int dxyLineButton, xyThumbTop, xyThumbBottom, reserved; DWORD rgstate[6]; } */
-static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, void *out)
-{
-    struct sbi { DWORD cb; RECT rc; int line, top, bottom, reserved; DWORD state[6]; } *o = (sbi *)out;
-    tt_window *w = tt_window_get(h);
-    if (!w || !o) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    memset(&o->rc, 0, sizeof *o - sizeof(DWORD));
-    bool vert = obj == (LONG)0xFFFFFFFB /* OBJID_VSCROLL */;
-    DWORD bit = vert ? WS_VSCROLL_ : WS_HSCROLL_;
-    if (obj == (LONG)0xFFFFFFFB || obj == (LONG)0xFFFFFFFA /* OBJID_HSCROLL */) {
-        if (!(w->style & bit)) o->state[0] = 0x8000 /* STATE_SYSTEM_INVISIBLE */;
-    }
-    o->line = 17;
-    return TRUE;
-}
-static WINAPI BOOL tt_ScrollWindow(HWND h, int dx, int dy, const RECT *r, const RECT *clip) { (void)dx; (void)dy; (void)r; (void)clip; invalidate(h); return TRUE; }
-static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *r, const RECT *clip, HANDLE rgn, RECT *upd, UINT f)
-{
-    (void)dx; (void)dy; (void)r; (void)clip; (void)rgn; (void)f;
-    invalidate(h);   /* repaint everything: correct, only slower than a blit */
-    if (upd) { U32(BOOL (WINAPI *)(HWND, RECT *), GetClientRect); if (GetClientRect_) GetClientRect_(h, upd); }
-    return 2;   /* SIMPLEREGION */
-}
-/* comctl32 flat scroll bars: plain scroll bars */
-static WINAPI BOOL tt_InitializeFlatSB(HWND h) { (void)h; return TRUE; }
-static WINAPI LONG tt_UninitializeFlatSB(HWND h) { (void)h; return 0; }
-static WINAPI int tt_FlatSB_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL r) { return tt_SetScrollInfo(h, bar, si, r); }
-static WINAPI BOOL tt_FlatSB_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si) { return tt_GetScrollInfo(h, bar, si); }
-static WINAPI int tt_FlatSB_SetScrollPos(HWND h, int bar, int pos, BOOL r) { return tt_SetScrollPos(h, bar, pos, r); }
-static WINAPI int tt_FlatSB_GetScrollPos(HWND h, int bar) { return tt_GetScrollPos(h, bar); }
-static WINAPI int tt_FlatSB_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL r) { return tt_SetScrollRange(h, bar, lo, hi, r); }
-static WINAPI BOOL tt_FlatSB_GetScrollRange(HWND h, int bar, int *lo, int *hi) { return tt_GetScrollRange(h, bar, lo, hi); }
-static WINAPI BOOL tt_FlatSB_ShowScrollBar(HWND h, int bar, BOOL s) { return tt_ShowScrollBar(h, bar, s); }
-static WINAPI BOOL tt_FlatSB_EnableScrollBar(HWND h, int bar, UINT a) { return tt_EnableScrollBar(h, (UINT)bar, a); }
-static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r) { (void)h; (void)p; (void)v; (void)r; return TRUE; }
-static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v) { (void)h; (void)p; if (v) *v = 0; return TRUE; }
+static int tt_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL redraw) { U32(int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL), SetScrollInfo); return SetScrollInfo_(h, bar, si, redraw); }
+void tt_scroll_forget(HWND h);
 
 /* ------------------------------------------------------------------ list box */
 
@@ -710,6 +568,8 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     extern WNDPROC tt_stdctrl_class_proc(const WCHAR *, int *, UINT *);   /* stdctrls.cpp */
     extern WNDPROC tt_dialog_class_proc(const WCHAR *, int *, UINT *);    /* dialog.cpp */
     extern WNDPROC tt_combobox_class_proc(const WCHAR *, int *, UINT *);  /* combobox.cpp */
+    extern WNDPROC tt_scrollbar_class_proc(const WCHAR *, int *, UINT *); /* scrollbar.cpp */
+    if (WNDPROC p = tt_scrollbar_class_proc(name, wnd_extra, style)) return p;
     if (WNDPROC p = tt_stdctrl_class_proc(name, wnd_extra, style)) return p;
     if (WNDPROC p = tt_combobox_class_proc(name, wnd_extra, style)) return p;
     return tt_dialog_class_proc(name, wnd_extra, style);
@@ -759,12 +619,6 @@ static WINAPI int tt_GetUpdateRgn(HWND h, HANDLE rgn, BOOL erase)
 TT_EXPORTS("user32", controls,
     TT_X(InSendMessage), TT_X(InSendMessageEx), TT_X(GetUpdateRgn),
     TT_X(GetDialogBaseUnits),
-    TT_X(SetScrollInfo), TT_X(GetScrollInfo), TT_X(SetScrollPos), TT_X(GetScrollPos), TT_X(SetScrollRange), TT_X(GetScrollRange),
-    TT_X(ShowScrollBar), TT_X(EnableScrollBar), TT_X(GetScrollBarInfo), TT_X(ScrollWindow), TT_X(ScrollWindowEx),
     TT_X(GetDlgCtrlID), TT_X(ReplyMessage), TT_X(ShowOwnedPopups), TT_X(GetUpdateRect),
     TT_X(DefFrameProcW), TT_X(DefFrameProcA), TT_X(DefMDIChildProcW), TT_X(DefMDIChildProcA), TT_X(TranslateMDISysAccel),
     TT_X(CharToOemBuffA), TT_X(ExitWindowsEx))
-TT_EXPORTS("comctl32", flatsb,
-    TT_X(InitializeFlatSB), TT_X(UninitializeFlatSB), TT_X(FlatSB_SetScrollInfo), TT_X(FlatSB_GetScrollInfo), TT_X(FlatSB_SetScrollPos),
-    TT_X(FlatSB_GetScrollPos), TT_X(FlatSB_SetScrollRange), TT_X(FlatSB_GetScrollRange), TT_X(FlatSB_ShowScrollBar),
-    TT_X(FlatSB_EnableScrollBar), TT_X(FlatSB_SetScrollProp), TT_X(FlatSB_GetScrollProp))

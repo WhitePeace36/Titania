@@ -1650,7 +1650,8 @@ static void client_size(tt_window *w, int *cw, int *ch)
 gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
 {
     gdi_guard g;
-    int cw, ch; client_size(top, &cw, &ch);
+    RECT sr; tt_window_surface_rect(top, &sr);   /* client area plus menu bar and scroll bars */
+    int cw = sr.right - sr.left, ch = sr.bottom - sr.top;
     if (cw < 1) cw = 1;
     if (ch < 1) ch = 1;
     for (surface_entry &e : surfaces) {
@@ -1688,13 +1689,14 @@ static bool place_window_dc(gdi_dc *dc)
     if (!w) return false;
     tt_window *top = toplevel_of(w);
     dc->surface = gdi_window_surface(top, true);
-    LONG tcx = top->rect.left + top->client.left, tcy = top->rect.top + top->client.top;
+    RECT sr; tt_window_surface_rect(top, &sr);
+    LONG cx, cy; tt_window_client_origin(w, &cx, &cy);   /* screen coordinates, through every ancestor */
     int cw, ch; client_size(w, &cw, &ch);
     if (dc->whole_window) {
-        dc->origin = { w->rect.left - tcx, w->rect.top - tcy };
+        dc->origin = { cx - w->client.left - sr.left, cy - w->client.top - sr.top };
         dc->vis = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
     } else {
-        dc->origin = { w->rect.left + w->client.left - tcx, w->rect.top + w->client.top - tcy };
+        dc->origin = { cx - sr.left, cy - sr.top };
         dc->vis = { 0, 0, cw, ch };
     }
     return true;
@@ -1761,6 +1763,7 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
     w->needs_paint = false;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     static sm_t sm = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
+    if (w->needs_ncpaint) { w->needs_ncpaint = false; sm(h, 0x0085 /* WM_NCPAINT */, 1, 0); }   /* the frame first, as Windows does */
     ps->fErase = !sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
     return dc;
 }
@@ -2457,12 +2460,88 @@ static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
     if (flags & 0x2000 /* BF_ADJUST */) *r = rc;
     return TRUE;
 }
+/* a filled triangle pointing up (0), down (1), left (2) or right (3), `n` rows deep, its tip at the
+ * centre of r shifted by (dx, dy) */
+static void draw_arrow(HDC h, const RECT &r, int dir, int n, COLORREF c, int dx, int dy)
+{
+    HGDIOBJ br = tt_CreateSolidBrush(c);
+    int cx = (r.left + r.right) / 2 + dx, cy = (r.top + r.bottom) / 2 + dy;
+    for (int i = 0; i < n; i++) {
+        RECT x;
+        switch (dir) {
+        case 0: x = { cx - i, cy - n / 2 + i, cx + i + 1, cy - n / 2 + i + 1 }; break;
+        case 1: x = { cx - i, cy + (n - 1) / 2 - i, cx + i + 1, cy + (n - 1) / 2 - i + 1 }; break;
+        case 2: x = { cx - n / 2 + i, cy - i, cx - n / 2 + i + 1, cy + i + 1 }; break;
+        default: x = { cx + (n - 1) / 2 - i, cy - i, cx + (n - 1) / 2 - i + 1, cy + i + 1 }; break;
+        }
+        tt_FillRect(h, &x, br);
+    }
+    tt_DeleteObject(br);
+}
+/* DrawFrameControl: buttons with their glyphs. DFC_SCROLL arrows, the combo box arrow and the size
+ * grip; DFC_MENU glyphs black on white (menus use them as masks); other types as plain buttons. */
 static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
 {
-    (void)type;
-    if (!r) return FALSE;
+    if (!r || type < 1 || type > 5) return FALSE;
+    typedef DWORD (WINAPI *gsc_t)(int);
+    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
     RECT rc = *r;
-    return tt_DrawEdge(h, &rc, (state & 0x200 /* DFCS_PUSHED */) ? 0xA /* EDGE_SUNKEN */ : 0x5 /* EDGE_RAISED */, 0x80F /* BF_RECT | BF_MIDDLE */);
+    int w = rc.right - rc.left, hh = rc.bottom - rc.top, s = w < hh ? w : hh;
+    UINT kind = state & 0xFF;
+    if (type == 2 /* DFC_MENU */) {
+        HGDIOBJ white = tt_CreateSolidBrush(0xFFFFFF);
+        tt_FillRect(h, &rc, white); tt_DeleteObject(white);
+        int n = s / 3 > 1 ? s / 3 : 1;
+        if (kind == 0 /* DFCS_MENUARROW */) draw_arrow(h, rc, 3, n, 0, 0, 0);
+        else if (kind == 4 /* DFCS_MENUARROWRIGHT */) draw_arrow(h, rc, 2, n, 0, 0, 0);
+        else if (kind == 2 /* DFCS_MENUBULLET */) {
+            int d = s / 3 > 2 ? s / 3 : 2, cx = (rc.left + rc.right) / 2, cy = (rc.top + rc.bottom) / 2;
+            HGDIOBJ br = tt_CreateSolidBrush(0);
+            for (int y = -d / 2; y < (d + 1) / 2; y++) {   /* a small disc */
+                int half = (int)sqrt((double)(d * d) / 4.0 - (y + 0.5) * (y + 0.5));
+                RECT x = { cx - half, cy + y, cx + half + (d & 1), cy + y + 1 };
+                tt_FillRect(h, &x, br);
+            }
+            tt_DeleteObject(br);
+        } else if (kind == 1 /* DFCS_MENUCHECK */) {   /* a check mark: a short stroke down, a long one up, 3 px thick */
+            HGDIOBJ br = tt_CreateSolidBrush(0);
+            int u = s / 8 > 1 ? s / 8 : 1, x0 = rc.left + (w - 6 * u) / 2, y0 = rc.top + (hh - 6 * u) / 2;
+            for (int i = 0; i < 6 * u; i++) {   /* down for 2 units, then up for 4 */
+                int y = i < 2 * u ? 2 * u + i : 4 * u - (i - 2 * u);
+                RECT x = { x0 + i, y0 + y - u, x0 + i + 1, y0 + y + u };
+                tt_FillRect(h, &x, br);
+            }
+            tt_DeleteObject(br);
+        }
+        return TRUE;
+    }
+    bool pushed = state & 0x200 /* DFCS_PUSHED */, flat = state & 0x4000 /* DFCS_FLAT */, inactive = state & 0x100 /* DFCS_INACTIVE */;
+    if (type == 3 /* DFC_SCROLL */ && (kind == 8 || kind == 0x10) /* DFCS_SCROLLSIZEGRIP(RIGHT) */) {
+        HGDIOBJ face = tt_CreateSolidBrush(gsc(15));
+        tt_FillRect(h, &rc, face); tt_DeleteObject(face);
+        for (int k = 0; k < 3; k++) {   /* three diagonal ridges in the corner */
+            for (int i = 0; i < s; i++) {
+                int d = 4 * k + 2, x = rc.right - 1 - i, y = rc.bottom - 1 - (d - i);
+                if (d - i < 0 || d - i >= s) continue;
+                RECT a = { x, y, x + 1, y + 1 }, b2 = { x, y + 1, x + 1, y + 2 };
+                HGDIOBJ hi = tt_CreateSolidBrush(gsc(20)), sh = tt_CreateSolidBrush(gsc(16));
+                tt_FillRect(h, &a, hi); if (b2.bottom <= rc.bottom) tt_FillRect(h, &b2, sh);
+                tt_DeleteObject(hi); tt_DeleteObject(sh);
+            }
+        }
+        return TRUE;
+    }
+    if (pushed && flat) {   /* a pressed scroll bar arrow: flat, a shadow frame */
+        HGDIOBJ face = tt_CreateSolidBrush(gsc(15)), sh = tt_CreateSolidBrush(gsc(16));
+        tt_FillRect(h, &rc, face); tt_FrameRect(h, &rc, sh);
+        tt_DeleteObject(face); tt_DeleteObject(sh);
+    } else tt_DrawEdge(h, &rc, pushed ? 0xA /* EDGE_SUNKEN */ : 0x5 /* EDGE_RAISED */, 0x80F /* BF_RECT | BF_MIDDLE */);
+    if (type == 3 && (kind <= 3 || kind == 5)) {
+        int dir = kind == 5 ? 1 : (int)kind, n = s / 4 > 1 ? s / 4 : 1, off = pushed ? 1 : 0;
+        if (inactive) { draw_arrow(h, rc, dir, n, gsc(20), off + 1, off + 1); draw_arrow(h, rc, dir, n, gsc(16), off, off); }
+        else draw_arrow(h, rc, dir, n, gsc(18) /* COLOR_BTNTEXT */, off, off);
+    }
+    return TRUE;
 }
 /* DefWindowProc's WM_ERASEBKGND: the class background brush */
 extern "C++" bool tt_gdi_erase_background(HWND hwnd, HDC dc)

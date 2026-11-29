@@ -163,6 +163,7 @@ if [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults)" "SEH 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe
+run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
 
 have_dll() {  # is $1 in one of the colon-separated TITANIA_DLL_PATH directories?
     ( IFS=:; for d in $TITANIA_DLL_PATH; do [ -f "$d/$1" ] && exit 0; done; exit 1 )

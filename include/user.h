@@ -47,6 +47,7 @@ typedef struct tt_window {
     struct tt_prop *props;     /* SetProp/GetProp list (see user32.cpp) */
     int64_t zorder;            /* sibling order, smaller = higher (GetWindow, tab order); see user32.cpp */
     bool message_only;         /* created with HWND_MESSAGE: hidden from EnumWindows, FindWindow and hit-testing */
+    bool needs_ncpaint;        /* the non-client area needs WM_NCPAINT (sent by BeginPaint) */
 } tt_window;
 
 /* monitors as seen by the application (after mode emulation / DPI policy) */
@@ -84,6 +85,7 @@ void  tt_wl_pointer_lock(bool lock);            /* relative mode for mouse-look 
 void  tt_wl_pointer_confine(tt_window *w, bool on);
 void  tt_wl_activate(struct tt_wl_window *ww);
 void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
+void  tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y);   /* the client area's place in the surface */
 bool  tt_wl_has_tearing_control(void);
 bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag);   /* frame callback on the content surface (OpenGL pacing) */
 void *tt_wl_display(void);
@@ -102,3 +104,14 @@ void tt_user_on_pointer_enter(tt_window *w, bool entered);
 void tt_user_on_monitors_changed(void);
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
+
+/* Non-client area (user32.cpp, nonclient.cpp). A toplevel's Wayland surface shows its window minus
+ * the frame the compositor draws (caption and borders); the menu bar, client edge and scroll bars
+ * are drawn by Titania inside that surface, around the client area. */
+typedef struct { RECT frame, caption, menu, edge, vscroll, hscroll, sizebox; int border; } tt_nc_parts;   /* window coordinates; empty when absent */
+void tt_nc_layout(tt_window *w, tt_nc_parts *p);                /* where DefWindowProc puts the frame, caption, menu bar, edge, scroll bars */
+void tt_window_surface_rect(tt_window *top, RECT *r);           /* the surface's part of a toplevel, screen coordinates */
+void tt_window_client_origin(tt_window *w, LONG *x, LONG *y);   /* the client area's origin, screen coordinates */
+void tt_window_frame_changed(HWND h);                           /* recompute the non-client area (SWP_FRAMECHANGED) */
+void tt_window_redraw_frame(HWND h);                            /* repaint the non-client area */
+int  tt_menu_bar_height(HWND h, int width);                     /* menu.cpp: height of h's menu bar laid out for width */

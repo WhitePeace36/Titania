@@ -517,10 +517,46 @@ int text_origin(HWND h, edit *e, gdi &g)
     if (st & ES_CENTER) return w < avail ? x + (avail - w) / 2 : x - e->scroll_x;
     return x - e->scroll_x;
 }
-/* keep the caret inside the visible part of a single-line control */
+/* multi-line: the visible lines, the first one clamped, and the vertical scroll bar (WS_VSCROLL) */
+int visible_lines(HWND h, edit *e)
+{
+    measure m(h, e);
+    RECT c; client(h, &c);
+    int n = (c.bottom - c.top) / m.g.line_height();
+    return n > 0 ? n : 1;
+}
+void vscroll_update(HWND h, edit *e)
+{
+    if (!multiline(h)) return;
+    int lines = (int)line_starts(e->text).size(), vis = visible_lines(h, e), hi = lines - vis > 0 ? lines - vis : 0;
+    if (e->top_line > hi) e->top_line = hi;
+    if (e->top_line < 0) e->top_line = 0;
+    if (style_of(h) & 0x00200000 /* WS_VSCROLL */) {
+        struct { UINT cbSize, fMask; int nMin, nMax; UINT nPage; int nPos, nTrackPos; } si = { 28, 0x7 /* SIF_RANGE | SIF_PAGE | SIF_POS */, 0, lines - 1, (UINT)vis, e->top_line, 0 };
+        FN("user32", int (WINAPI *)(HWND, int, const void *, BOOL), SetScrollInfo);
+        SetScrollInfo_(h, 1 /* SB_VERT */, &si, TRUE);
+    }
+}
+void caret_update(HWND h, edit *e);
+/* scroll a multi-line control by `delta` lines; the lines it moved */
+int scroll_lines(HWND h, edit *e, int delta)
+{
+    int old = e->top_line;
+    e->top_line += delta;
+    vscroll_update(h, e);
+    if (e->top_line != old) { caret_update(h, e); invalidate(h); }
+    return e->top_line - old;
+}
+/* keep the caret inside the visible part of the control */
 void scroll_to_caret(HWND h, edit *e)
 {
-    if (multiline(h)) return;
+    if (multiline(h)) {
+        int l = line_of(line_starts(e->text), e->caret), vis = visible_lines(h, e);
+        if (l < e->top_line) e->top_line = l;
+        else if (l >= e->top_line + vis) e->top_line = l - vis + 1;
+        vscroll_update(h, e);
+        return;
+    }
     measure m(h, e);
     RECT c; client(h, &c);
     int avail = c.right - c.left - e->lmargin - e->rmargin, cx = x_of(m.g, e, h, 0, e->caret);
@@ -768,6 +804,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         e->can_undo = false;
         def(h, m, wp, lp);
         e->modified = false;
+        vscroll_update(h, e);
         caret_update(h, e);
         invalidate(h);
         if (!multiline(h)) { notify(h, EN_UPDATE); notify(h, EN_CHANGE); }
@@ -837,7 +874,38 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         set_sel(h, e, a, c);
         return 0;
     }
-    case 0x00B7: return TRUE;                                                                /* EM_SCROLLCARET */
+    case 0x00B7: scroll_to_caret(h, e); caret_update(h, e); invalidate(h); return TRUE;    /* EM_SCROLLCARET */
+    case 0x00B6:                                                                             /* EM_LINESCROLL: lp lines down */
+        if (!multiline(h)) return FALSE;
+        scroll_lines(h, e, (int)lp);
+        return TRUE;
+    case 0x00B5: {                                                                           /* EM_SCROLL */
+        if (!multiline(h)) return FALSE;
+        int vis = visible_lines(h, e), d;
+        switch (wp) { case 0: d = -1; break; case 1: d = 1; break; case 2: d = -vis; break; case 3: d = vis; break; default: return FALSE; }
+        return MAKELONG_((WORD)(short)scroll_lines(h, e, d), TRUE);
+    }
+    case 0x0115: {                                                                           /* WM_VSCROLL */
+        if (!multiline(h)) return 0;
+        int vis = visible_lines(h, e), lines = (int)line_starts(e->text).size();
+        switch (LOWORD_(wp)) {
+        case 0: scroll_lines(h, e, -1); break;                       /* SB_LINEUP */
+        case 1: scroll_lines(h, e, 1); break;                        /* SB_LINEDOWN */
+        case 2: scroll_lines(h, e, -vis); break;                     /* SB_PAGEUP */
+        case 3: scroll_lines(h, e, vis); break;                      /* SB_PAGEDOWN */
+        case 4: case 5: scroll_lines(h, e, (int)HIWORD_(wp) - e->top_line); break;   /* SB_THUMBPOSITION, SB_THUMBTRACK */
+        case 6: scroll_lines(h, e, -e->top_line); break;             /* SB_TOP */
+        case 7: scroll_lines(h, e, lines); break;                    /* SB_BOTTOM */
+        default: return 0;
+        }
+        if (HWND p = parent_of(h)) send(p, 0x0111, (WPARAM)MAKELONG_(id_of(h), 0x602 /* EN_VSCROLL */), (LPARAM)h);
+        return 0;
+    }
+    case 0x020A:                                                                             /* WM_MOUSEWHEEL: three lines a notch */
+        if (!multiline(h)) return def(h, m, wp, lp);
+        scroll_lines(h, e, -(short)HIWORD_(wp) / 120 * 3);
+        return 0;
+    case 0x0005: vscroll_update(h, e); return 0;                                             /* WM_SIZE */
     case 0x00B8: return e->modified;                                                         /* EM_GETMODIFY */
     case 0x00B9: e->modified = wp != 0; return 0;                                            /* EM_SETMODIFY */
     case 0x00BA: return multiline(h) ? (LRESULT)line_starts(e->text).size() : 1;             /* EM_GETLINECOUNT */

@@ -111,6 +111,10 @@
 
 #define WM_MOUSEACTIVATE_ 0x21
 #define LOWORD_(x) ((WORD)((uintptr_t)(x) & 0xFFFF))
+#define HIWORD_(x) ((WORD)(((uintptr_t)(x) >> 16) & 0xFFFF))
+#define WS_VSCROLL 0x00200000
+#define WS_HSCROLL 0x00100000
+#define SWP_NOREDRAW 0x8
 static int wcscmp_ci(const WCHAR *a, const WCHAR *b);
 static void OffsetRect_(RECT *r, int dx, int dy);
 
@@ -122,6 +126,7 @@ typedef struct tt_sent { HWND hwnd; UINT msg; WPARAM w; LPARAM l; LRESULT result
 struct tt_msgq {
     pthread_mutex_t lock;
     MSG ring[QMAX];
+    uint8_t hw[QMAX];          /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
     int head, tail;
     bool quit; int quit_code;
     tt_timer *timers;
@@ -146,7 +151,7 @@ static DWORD msg_time(void) { return (DWORD)(tt_monotonic_100ns() / 10000); }
 static POINT cursor_pos;                   /* virtual cursor in screen coordinates */
 static double vcur_x, vcur_y;
 
-static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l)
+static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false)
 {
     struct tt_msgq *q = queue_of(t);
     pthread_mutex_lock(&q->lock);
@@ -160,7 +165,7 @@ static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l)
     /* coalesce consecutive WM_MOUSEMOVE like Windows does */
     if (m == WM_MOUSEMOVE && q->tail != q->head) {
         int last = (q->tail + QMAX - 1) % QMAX;
-        if (q->ring[last].message == WM_MOUSEMOVE && q->ring[last].hwnd == h) {
+        if (q->ring[last].message == WM_MOUSEMOVE && q->ring[last].hwnd == h && q->hw[last] == hw) {
             q->ring[last].wParam = w; q->ring[last].lParam = l; q->ring[last].time = msg_time(); q->ring[last].pt = cursor_pos;
             pthread_mutex_unlock(&q->lock);
             tt_thread_wake(t);
@@ -168,6 +173,7 @@ static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l)
         }
     }
     q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos };
+    q->hw[q->tail] = hw;
     q->tail = next;
     pthread_mutex_unlock(&q->lock);
     tt_thread_wake(t);
@@ -394,23 +400,113 @@ void tt_user_on_monitors_changed(void) { tt_devenum_kick(); }   /* monitor devic
 
 /* ------------------------------------------------------------------ geometry helpers */
 
+/* The frame outside the area Titania draws. Toplevels: the compositor draws caption and borders
+ * (server-side decorations), so this is not part of their Wayland surface. Children: the frame
+ * user32 draws itself in WM_NCPAINT (nonclient.cpp), sized as Windows sizes it. */
 static void frame_insets(DWORD style, DWORD exstyle, RECT *ins)
 {
     memset(ins, 0, sizeof *ins);
-    if (style & WS_CHILD) return;
     int b = 0, cap = 0;
-    if ((style & WS_CAPTION) == WS_CAPTION) cap = 23;
-    if (style & WS_THICKFRAME) b = 8; else if (style & (WS_BORDER | WS_DLGFRAME)) b = 3;
+    if (style & WS_CHILD) {
+        if (style & WS_THICKFRAME) b = 8;
+        else if ((exstyle & 0x1 /* WS_EX_DLGMODALFRAME */) || (style & WS_DLGFRAME)) b = 3;
+        else if (style & WS_BORDER) b = 1;
+        if (exstyle & 0x20000 /* WS_EX_STATICEDGE */) b += 1;
+        if ((style & WS_CAPTION) == WS_CAPTION) cap = (exstyle & 0x80 /* WS_EX_TOOLWINDOW */) ? 17 : 23;
+    } else {
+        if ((style & WS_CAPTION) == WS_CAPTION) cap = 23;
+        if (style & WS_THICKFRAME) b = 8; else if (style & (WS_BORDER | WS_DLGFRAME)) b = 3;
+    }
     ins->left = b; ins->right = b; ins->top = b + cap; ins->bottom = b;
 }
 
-static void update_client(tt_window *w)
+/* DefWindowProc's WM_NCCALCSIZE: window rectangle in, client rectangle out (both in the parent's
+ * coordinates). Inside the frame come the menu bar, the client edge and the scroll bars. */
+static void nc_calc(tt_window *w, DWORD style, DWORD ex, RECT *r)
 {
+    RECT ins; frame_insets(style, ex, &ins);
+    if (w && w->fullscreen) memset(&ins, 0, sizeof ins);
+    r->left += ins.left; r->top += ins.top; r->right -= ins.right; r->bottom -= ins.bottom;
+    if (w && !(style & WS_CHILD) && w->menu && r->bottom > r->top) {
+        int mh = tt_menu_bar_height(w->hwnd, r->right - r->left);
+        r->top += mh;
+        if (r->top > r->bottom) r->top = r->bottom;
+    }
+    if (ex & 0x200 /* WS_EX_CLIENTEDGE */) {
+        if (r->right - r->left > 4) { r->left += 2; r->right -= 2; }
+        if (r->bottom - r->top > 4) { r->top += 2; r->bottom -= 2; }
+    }
+    if ((style & WS_VSCROLL) && r->right - r->left >= 17) {
+        if (ex & 0x4000 /* WS_EX_LEFTSCROLLBAR */) r->left += 17; else r->right -= 17;
+    }
+    if ((style & WS_HSCROLL) && r->bottom - r->top >= 17) r->bottom -= 17;
+}
+
+void tt_nc_layout(tt_window *w, tt_nc_parts *p)
+{
+    memset(p, 0, sizeof *p);
+    int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
     RECT ins; frame_insets(w->style, w->exstyle, &ins);
     if (w->fullscreen) memset(&ins, 0, sizeof ins);
+    RECT r = { ins.left, ins.top, ww - ins.right, hh - ins.bottom };
+    if (r.right < r.left) r.right = r.left;
+    if (r.bottom < r.top) r.bottom = r.top;
+    p->frame = r; p->border = ins.left;
+    if ((w->style & WS_CHILD) && ins.top > ins.left) p->caption = (RECT){ ins.left, ins.left, ww - ins.right, ins.top };
+    if (!(w->style & WS_CHILD) && w->menu && r.bottom > r.top) {
+        int mh = tt_menu_bar_height(w->hwnd, r.right - r.left);
+        if (r.top + mh > r.bottom) mh = r.bottom - r.top;
+        p->menu = (RECT){ r.left, r.top, r.right, r.top + mh };
+        r.top += mh;
+    }
+    if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) {
+        p->edge = r;
+        if (r.right - r.left > 4) { r.left += 2; r.right -= 2; }
+        if (r.bottom - r.top > 4) { r.top += 2; r.bottom -= 2; }
+    }
+    bool vs = (w->style & WS_VSCROLL) && r.right - r.left >= 17, left = (w->exstyle & 0x4000) != 0;   /* WS_EX_LEFTSCROLLBAR */
+    if (vs) { if (left) { p->vscroll = (RECT){ r.left, r.top, r.left + 17, r.bottom }; r.left += 17; } else { p->vscroll = (RECT){ r.right - 17, r.top, r.right, r.bottom }; r.right -= 17; } }
+    if ((w->style & WS_HSCROLL) && r.bottom - r.top >= 17) {
+        p->hscroll = (RECT){ r.left, r.bottom - 17, r.right, r.bottom };
+        r.bottom -= 17;
+        if (vs) { p->vscroll.bottom = r.bottom; p->sizebox = (RECT){ p->vscroll.left, r.bottom, p->vscroll.right, r.bottom + 17 }; }
+    }
+}
+
+/* the part of the window rectangle (relative to its origin) that Titania draws: for toplevels
+ * what the Wayland surface shows, for children the whole window */
+static RECT surface_of(tt_window *w)
+{
+    RECT ins; frame_insets(w->style, w->exstyle, &ins);
+    if (w->fullscreen || (w->style & WS_CHILD)) memset(&ins, 0, sizeof ins);
     int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
-    w->client.left = ins.left; w->client.top = ins.top;
-    w->client.right = ww - ins.right; w->client.bottom = hh - ins.bottom;
+    RECT s = { ins.left, ins.top, ww - ins.right, hh - ins.bottom };
+    if (s.right < s.left) s.right = s.left;
+    if (s.bottom < s.top) s.bottom = s.top;
+    return s;
+}
+
+static LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp);
+/* the client rectangle from WM_NCCALCSIZE (`ask`: the window can take messages) or the default
+ * computation; it never leaves the drawn part of the window */
+static void update_client(tt_window *w, bool ask = false)
+{
+    RECT r = w->rect;
+    if (ask && !w->destroyed) {
+        if (w->style & WS_CHILD) {   /* the NCCALCSIZE_PARAMS form, as SetWindowPos sends it */
+            struct { RECT rgrc[3]; void *lppos; } p = { { r, r, r }, nullptr };
+            p.rgrc[2] = { w->rect.left + w->client.left, w->rect.top + w->client.top, w->rect.left + w->client.right, w->rect.top + w->client.bottom };
+            send_message(w->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&p);
+            r = p.rgrc[0];
+        } else send_message(w->hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&r);
+    } else nc_calc(w, w->style, w->exstyle, &r);
+    RECT s = surface_of(w);
+    w->client.left = r.left - w->rect.left; w->client.top = r.top - w->rect.top;
+    w->client.right = r.right - w->rect.left; w->client.bottom = r.bottom - w->rect.top;
+    if (w->client.left < s.left) w->client.left = s.left;
+    if (w->client.top < s.top) w->client.top = s.top;
+    if (w->client.right > s.right) w->client.right = s.right;
+    if (w->client.bottom > s.bottom) w->client.bottom = s.bottom;
     if (w->client.right < w->client.left) w->client.right = w->client.left;
     if (w->client.bottom < w->client.top) w->client.bottom = w->client.top;
 }
@@ -434,11 +530,13 @@ static void sync_backend(tt_window *w)
     bool fs = covers_monitor(w, &mon);
     if (fs != w->fullscreen || (fs && mon != w->fs_monitor)) {
         w->fullscreen = fs; w->fs_monitor = mon;
-        update_client(w);
+        update_client(w, true);
         tt_wl_set_decorated(w->wl, !fs && (w->style & WS_CAPTION) == WS_CAPTION);
         tt_wl_set_fullscreen(w->wl, fs, mon);
     }
-    tt_wl_set_app_size(w->wl, w->client.right - w->client.left, w->client.bottom - w->client.top, (w->style & WS_THICKFRAME) || fs);
+    RECT sr = surface_of(w);
+    tt_wl_set_app_size(w->wl, sr.right - sr.left, sr.bottom - sr.top, (w->style & WS_THICKFRAME) || fs);
+    tt_wl_set_content_offset(w->wl, w->client.left - sr.left, w->client.top - sr.top);
 }
 
 /* ------------------------------------------------------------------ CreateWindow */
@@ -557,6 +655,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     pthread_mutex_unlock(&win_lock);
 
     w->in_create = true;
+    { extern void tt_scroll_created(HWND, DWORD); tt_scroll_created(w->hwnd, style); }   /* scrollbar.cpp */
     CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, ex };
     {   /* WH_CBT HCBT_CREATEWND: nonzero cancels the creation */
         struct { CREATESTRUCTW *lpcs; HWND insert_after; } cbt = { &cs, NULL };
@@ -573,8 +672,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         TT_TRACE("WM_NCCREATE returned FALSE\n");
         w->destroyed = true; return NULL;
     }
-    RECT r = w->rect;
-    call_wndproc(w, WM_NCCALCSIZE, 0, (LPARAM)&r);
+    update_client(w, true);
     if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) { w->destroyed = true; return NULL; }
     w->in_create = false;
     if (!(style & WS_CHILD)) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
@@ -607,6 +705,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     call_wndproc(w, WM_DESTROY, 0, 0);
     call_wndproc(w, WM_NCDESTROY, 0, 0);
     w->destroyed = true;
+    { extern void tt_scroll_forget(HWND); tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
     { extern void tt_gl_window_destroyed(HWND); tt_gl_window_destroyed(w->hwnd); }   /* its EGL surface, before the Wayland one goes */
     { extern void tt_gdi_window_destroyed(tt_window *); tt_gdi_window_destroyed(w); }   /* its surface and own DC */
@@ -638,8 +737,8 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         if (show) sync_backend(w);
         tt_wl_show(w->wl, show);
     }
+    if (show && !was) { w->needs_ncpaint = true; mark_needs_paint(w); }
     if (show && !was && !(w->style & WS_CHILD)) {
-        mark_needs_paint(w);
         HWND prev = active_hwnd;
         active_hwnd = h; focus_hwnd = h;
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
@@ -945,6 +1044,7 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
 static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)
 {
     RECT ins; frame_insets(style, ex, &ins);
+    if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
     r->left -= ins.left; r->top -= ins.top + (menu ? 20 : 0); r->right += ins.right; r->bottom += ins.bottom;
     return TRUE;
 }
@@ -961,13 +1061,36 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
     if (!(flags & SWP_NOZORDER)) set_zorder(w, wp.hwndInsertAfter);
     if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
-    update_client(w);
+    RECT old_client = w->client;
+    update_client(w, true);
     bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || (flags & SWP_FRAMECHANGED);
+    bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
     if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, SW_SHOWNORMAL);
     else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
     if (changed) { if (w->visible) sync_backend(w); send_size_move(w); }
+    if (resized || (flags & SWP_FRAMECHANGED) || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
+        w->needs_ncpaint = true;
+        if (!(flags & SWP_NOREDRAW)) mark_needs_paint(w);
+    }
     return TRUE;
 }
+void tt_window_frame_changed(HWND h) { tt_SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED); }
+void tt_window_redraw_frame(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return;
+    w->needs_ncpaint = true;
+    mark_needs_paint(w);
+    tt_thread_wake(w->thread);
+}
+void tt_window_surface_rect(tt_window *top, RECT *r)
+{
+    RECT s = surface_of(top);
+    LONG x, y; client_origin(top, &x, &y);
+    x -= top->client.left; y -= top->client.top;   /* the window's origin */
+    *r = (RECT){ x + s.left, y + s.top, x + s.right, y + s.bottom };
+}
+void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
 static WINAPI BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return tt_SetWindowPos(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE); }
 static WINAPI BOOL tt_BringWindowToTop(HWND h) { (void)h; return TRUE; }
 static WINAPI BOOL tt_SetForegroundWindow(HWND h) { tt_window *w = tt_window_get(h); if (!w) return FALSE; active_hwnd = h; tt_wl_activate(w->wl); return TRUE; }
@@ -1046,7 +1169,7 @@ static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v)
     case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;
     case GWLP_HWNDPARENT: w->owner = (HWND)v; break;
     case GWL_ID: w->id = v; break;
-    case GWL_STYLE: w->style = (DWORD)v; update_client(w); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); break;
+    case GWL_STYLE: w->style = (DWORD)v; update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); break;
     case GWL_EXSTYLE: w->exstyle = (DWORD)v; break;
     case GWLP_USERDATA: w->userdata = v; break;
     default:
@@ -1089,8 +1212,9 @@ static WINAPI void tt_PostQuitMessage(int code) { struct tt_msgq *q = my_queue()
 static uint64_t now_ms(void) { return tt_monotonic_100ns() / 10000; }
 
 /* fetch the next message; returns false if nothing available */
-static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove)
+static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr)
 {
+    if (hw) *hw = false;
     struct tt_msgq *q = my_queue();
     process_sent(q);
     /* Empty-queue fast path (games poll PeekMessage every frame): nothing posted, no quit, no
@@ -1105,9 +1229,10 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove)
         if (filter && filter != (HWND)(LONG_PTR)-1 && m->hwnd != filter) continue;
         if ((fmin || fmax) && (m->message < fmin || m->message > fmax)) continue;
         *out = *m;
+        if (hw) *hw = q->hw[i];
         if (remove) {
             /* remove entry i, keeping order */
-            for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; j = p; }
+            for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; j = p; }
             q->head = (q->head + 1) % QMAX;
         }
         pthread_mutex_unlock(&q->lock);
@@ -1165,6 +1290,7 @@ static bool queue_ready(void)
 }
 
 static void handle_internal(MSG *m);
+static bool hit_test_input(MSG *m);
 static __thread DWORD last_msg_time;   /* GetMessageTime/GetMessagePos: the last message retrieved */
 static __thread POINT last_msg_pt;
 static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
@@ -1175,8 +1301,10 @@ static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return (LPARAM)injected_extr
 static WINAPI BOOL tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
     for (;;) {
-        if (!peek(m, h, a, b, flags & PM_REMOVE)) return FALSE;
+        bool hw;
+        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); handle_internal(m); continue; }
+        if (hw && !hit_test_input(m)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); continue; }   /* nowhere to go: dropped */
         if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; }
         return TRUE;
     }
@@ -1248,10 +1376,19 @@ static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
 /* ------------------------------------------------------------------ DefWindowProc */
 
 static WINAPI BOOL tt_DestroyWindow(HWND h);
+LRESULT tt_nc_hittest(HWND h, POINT pt);                        /* nonclient.cpp */
+void tt_nc_paint(HWND h);
+LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp);
+bool tt_nc_syscommand(HWND h, WPARAM wp, LPARAM lp);
+bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp);
 static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     tt_window *w = tt_window_get(h);
     switch (m) {
+    case WM_NCCALCSIZE: if (w && lp) nc_calc(w, w->style, w->exstyle, (RECT *)lp); return 0;
+    case 0x0085 /* WM_NCPAINT */: if (w) tt_nc_paint(h); return 0;
+    case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A5: case 0x00A6:   /* WM_NCMOUSEMOVE ... */
+        return tt_nc_mouse(h, m, wp, lp);
     case WM_NCCREATE: return TRUE;
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
     case WM_PAINT: {   /* validate (and erase) like BeginPaint/EndPaint */
@@ -1262,7 +1399,7 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_ERASEBKGND: { extern bool tt_gdi_erase_background(HWND, HDC); return tt_gdi_erase_background(h, (HDC)wp) ? 1 : 0; }
-    case WM_NCHITTEST: return 1;  /* HTCLIENT */
+    case WM_NCHITTEST: { POINT pt = { (short)LOWORD_(lp), (short)HIWORD_(lp) }; return tt_nc_hittest(h, pt); }
     case WM_SETCURSOR:
         if (w && (LOWORD_(lp) == 1)) { extern HCURSOR tt_set_cursor_internal(HCURSOR c); tt_set_cursor_internal(w->cls->cursor); return TRUE; }
         return FALSE;
@@ -1276,9 +1413,14 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
         case 0xF030: tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
         case 0xF120: tt_ShowWindow(h, SW_RESTORE); return 0;         /* SC_RESTORE */
         }
+        tt_nc_syscommand(h, wp, lp);   /* SC_VSCROLL, SC_HSCROLL, SC_MOUSEMENU, SC_KEYMENU */
         return 0;
     case WM_SYSKEYDOWN:
-        if (wp == 0x73 /* VK_F4 */ && (lp & (1 << 29))) { tt_PostMessageW(h, WM_SYSCOMMAND, 0xF060, 0); }
+        if (wp == 0x73 /* VK_F4 */ && (lp & (1 << 29))) { tt_PostMessageW(h, WM_SYSCOMMAND, 0xF060, 0); return 0; }
+        tt_nc_key(h, m, wp, lp);
+        return 0;
+    case WM_SYSKEYUP: case WM_SYSCHAR: case WM_KEYUP:
+        tt_nc_key(h, m, wp, lp);   /* Alt, F10 and Alt+letter open the menu bar */
         return 0;
     case WM_NCACTIVATE: return TRUE;
     case WM_MOUSEACTIVATE_: return 1;
@@ -1310,14 +1452,16 @@ static void handle_internal(MSG *m)
     int flags = (int)m->lParam;   /* fullscreen 1, maximized 2 */
     bool fs = flags & 1, mx = flags & 2;
     w->maximized = mx;
-    if (cw > 0 && ch > 0 && (cw != w->client.right - w->client.left || ch != w->client.bottom - w->client.top)) {
+    RECT sr = surface_of(w);   /* the configured size is the surface's: client area, menu bar and scroll bars */
+    if (cw > 0 && ch > 0 && (cw != sr.right - sr.left || ch != sr.bottom - sr.top)) {
         RECT ins; frame_insets(w->style, w->exstyle, &ins);
         if (fs || w->fullscreen) memset(&ins, 0, sizeof ins);
         if (fs) { RECT mr = monitor_rect(w->fs_monitor); w->rect.left = mr.left; w->rect.top = mr.top; }
         w->rect.right = w->rect.left + cw + ins.left + ins.right;
         w->rect.bottom = w->rect.top + ch + ins.top + ins.bottom;
-        update_client(w);
+        update_client(w, true);
         send_size_move(w);
+        w->needs_ncpaint = true;
         mark_needs_paint(w);
     }
 }
@@ -1460,13 +1604,18 @@ static void clamp_clip(void)
     if (vcur_y > clip_rect.bottom - 1) vcur_y = clip_rect.bottom - 1;
 }
 
+static tt_window *deepest_child(tt_window *w, POINT pt);
+/* Mouse input goes to the capture window, else to the deepest window under the pointer inside the
+ * toplevel w; the latter is hit-tested when the thread retrieves it (hit_test_input). */
 static void post_mouse(tt_window *w, UINT msg, WPARAM extra)
 {
-    tt_window *t = tt_window_get(capture_hwnd); if (!t) t = w;
+    tt_window *t = tt_window_get(capture_hwnd);
+    bool hw = !t;
+    if (!t) t = w ? deepest_child(w, cursor_pos) : NULL;
     if (!t) return;
     POINT p = cursor_pos; LONG ox, oy; client_origin(t, &ox, &oy);
     LPARAM lp = (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF));
-    queue_post(t->thread, t->hwnd, msg, mouse_keys() | extra, lp);
+    queue_post(t->thread, t->hwnd, msg, mouse_keys() | extra, lp, hw);
 }
 
 static void track_motion(void);
@@ -1478,10 +1627,11 @@ void tt_user_on_pointer_enter(tt_window *w, bool entered)
     pointer_window = entered ? w : NULL;
     if (!entered) track_pointer_left();                  /* WM_MOUSELEAVE only for TrackMouseEvent(TME_LEAVE) */
 }
+static void surface_origin(tt_window *w, LONG *x, LONG *y) { RECT r; tt_window_surface_rect(w, &r); *x = r.left; *y = r.top; }
 void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
 {
     pointer_window = w;
-    LONG ox, oy; client_origin(w, &ox, &oy);
+    LONG ox, oy; surface_origin(w, &ox, &oy);   /* surface coordinates: the menu bar and scroll bars are on the surface too */
     vcur_x = ox + sx; vcur_y = oy + sy;
     clamp_clip();
     cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y;
@@ -2004,7 +2154,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         } else { nx = cursor_pos.x + m.dx; ny = cursor_pos.y + m.dy; }
         LONG ddx = (f & 0x8000) ? nx - cursor_pos.x : m.dx, ddy = (f & 0x8000) ? ny - cursor_pos.y : m.dy;
         if (!w) { POINT np = { nx, ny }; w = tt_window_get(tt_GetAncestor(window_from_point(np), 2 /* GA_ROOT */)); }   /* the window under the cursor */
-        if (w) { LONG ox, oy; client_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
+        if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
         else { vcur_x = nx; vcur_y = ny; clamp_clip(); cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y; track_motion(); }
         tt_dinput_mouse_move(ddx, ddy);
         if (raw_mouse && (ddx || ddy)) {
@@ -2459,6 +2609,12 @@ static WINAPI int tt_GetSystemMetrics(int i)
     case 4: return 23;                                 /* SM_CYCAPTION */
     case 5: case 6: return 1;                          /* SM_CXBORDER */
     case 7: case 8: return 3;                          /* SM_CXDLGFRAME */
+    case 9: case 10: return 17;                        /* SM_CYVTHUMB, SM_CXHTHUMB */
+    case 20: case 21: return 17;                       /* SM_CYVSCROLL, SM_CXHSCROLL: arrow buttons */
+    case 45: case 46: return 2;                        /* SM_CXEDGE */
+    case 51: return 17;                                /* SM_CYSMCAPTION */
+    case 54: case 55: return 19;                       /* SM_CXMENUSIZE */
+    case 71: case 72: return 15;                       /* SM_CXMENUCHECK */
     case 11: case 12: return 32;                       /* SM_CXICON */
     case 13: case 14: return 32;                       /* SM_CXCURSOR */
     case 15: return 20;                                /* SM_CYMENU */
@@ -2853,6 +3009,53 @@ static HWND window_from_point(POINT pt)
     return NULL;
 }
 static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point(p); }
+/* the deepest visible, enabled descendant of w (or w) whose client area holds pt (screen coordinates) */
+static tt_window *deepest_child(tt_window *w, POINT pt)
+{
+    tt_window *cur = w;
+    for (int depth = 0; depth < 64; depth++) {
+        LONG ox, oy; client_origin(cur, &ox, &oy);
+        POINT cp = { pt.x - ox, pt.y - oy };
+        if (cp.x < 0 || cp.y < 0 || cp.x >= cur->client.right - cur->client.left || cp.y >= cur->client.bottom - cur->client.top) break;
+        std::vector<HWND> kids;
+        pthread_mutex_lock(&win_lock); sorted_children(cur->hwnd, kids); pthread_mutex_unlock(&win_lock);
+        tt_window *next = NULL;
+        for (HWND k : kids) { tt_window *c = tt_window_get(k); if (c && c->visible && pt_in(c->rect, cp)) { next = c->enabled ? c : NULL; break; } }
+        if (!next) break;
+        cur = next;
+    }
+    return cur;
+}
+static void retarget(MSG *m, tt_window *w)
+{
+    LONG ox, oy; client_origin(w, &ox, &oy);
+    m->hwnd = w->hwnd;
+    m->lParam = (LPARAM)((((m->pt.y - oy) & 0xFFFF) << 16) | ((m->pt.x - ox) & 0xFFFF));
+}
+/* Mouse input is hit-tested on the receiving thread, as Windows does: WM_NCHITTEST picks client or
+ * non-client messages (WM_NCLBUTTONDOWN with the hit code and screen coordinates), HTTRANSPARENT
+ * passes the input to the parent. False: the input is dropped. */
+static bool hit_test_input(MSG *m)
+{
+    UINT msg = m->message;
+    if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
+    tt_window *w = tt_window_get(m->hwnd);
+    if (!w) return false;
+    if (tt_window *c = tt_window_get(capture_hwnd)) { retarget(m, c); return true; }   /* captured since it was queued */
+    LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
+    for (int depth = 0; depth < 64; depth++) {
+        LRESULT ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
+        if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (w->style & WS_CHILD) ? tt_window_get(w->parent) : NULL; if (!p) return false; w = p; continue; }
+        if (ht == 1 /* HTCLIENT */) { retarget(m, w); return true; }
+        if (ht == -2 /* HTERROR */) return false;
+        m->hwnd = w->hwnd;
+        m->message = msg - WM_MOUSEMOVE + 0x00A0;   /* WM_NCMOUSEMOVE ... WM_NCXBUTTONDBLCLK */
+        m->wParam = (WPARAM)(UINT)ht | (msg >= WM_XBUTTONDOWN ? (m->wParam & 0xFFFF0000) : 0);
+        m->lParam = spt;
+        return true;
+    }
+    return false;
+}
 static WINAPI HWND tt_ChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 0, false); }
 static WINAPI HWND tt_ChildWindowFromPointEx(HWND h, POINT p, UINT f) { return child_from_point(h, p, f, false); }
 static WINAPI HWND tt_RealChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 1, true); }
