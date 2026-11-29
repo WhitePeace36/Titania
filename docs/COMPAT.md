@@ -10,10 +10,13 @@ what real programs need and in which order they call it.
 make && make ARCH=i386                     # the 64-bit and 32-bit runtimes
 T=30 sh gen/corpus.sh run-name             # every program, 30 s each
 ONLY="vlc chromium" sh gen/corpus.sh x     # a subset
+TITANIA_PREFIX=~/Projects/titania-games/corpus/prefix-copy T=30 sh gen/corpus.sh x   # in a copy of the prefix
 ```
 
 - Programs live in the prefix (`~/.local/share/titania/default`, unpacked by
-  `~/Projects/titania-games/corpus/install.sh`) and in `~/Projects/titania-games`. Logs and
+  `~/Projects/titania-games/corpus/install.sh`) and in `~/Projects/titania-games`. Run the corpus in
+  a copy of that prefix (`cp -a`, then `TITANIA_PREFIX`): the programs write to their prefix
+  (registry, settings, credentials), and the default one is also the maintainer's test prefix. Logs and
   `results.tsv` go to `~/Projects/titania-games/corpus/logs/<run-name>`.
 - The script starts its own headless Weston on the socket `tt-corpus` and never touches the desktop
   session. DXVK and VKD3D-Proton come from `~/Projects/titania-deps` (override with
@@ -22,8 +25,12 @@ ONLY="vlc chromium" sh gen/corpus.sh x     # a subset
   milestones for GDI and OpenGL, DXVK/VKD3D-Proton's presenter for Direct3D), `window shown`,
   `runs, no window` (still running at the time limit), `exit N`, `crash` (unhandled exception).
   The first unimplemented import that was called, or else the first error line, is recorded.
-- `TITANIA_MILESTONES=1` (set by the script) logs `milestone: window`, `milestone: frame (GDI)`
-  and `milestone: frame (OpenGL)` the first time each happens.
+- `TITANIA_MILESTONES=1` (set by the script) logs `milestone: window`, `milestone: frame (GDI)`,
+  `milestone: frame (OpenGL)` and `milestone: frame (another process)` (a frame another process
+  presented into one of this process's windows, e.g. Chromium's GPU process) the first time each
+  happens.
+- The script sets `TITANIA_CREDENTIALS=file`: credentials the programs save (CredWrite) stay in the
+  prefix instead of going to the desktop's Secret Service.
 - Delay-loaded imports are the usual silent killer: Chromium-based programs crash in their
   delay-load hook (breakpoint `0x80000003`) right after `GetProcAddress(..) -> NULL` in a
   `TITANIA_DEBUG=1` log. `gen/import_census.py` lists delay imports too:
@@ -42,10 +49,10 @@ ONLY="vlc chromium" sh gen/corpus.sh x     # a subset
 | SumatraPDF 3.6.1 | renders | renders | |
 | paint.net | exit 36 | exit 36 | no d2d1, see Open |
 | VLC (dummy interface, GUI) | exits cleanly / renders | exits cleanly / renders | |
-| Chromium 160 headless `--dump-dom` | runs, never finishes (ANGLE EGL init failed, then FATAL) | exits cleanly, prints the DOM | GPU process still crashes, see Open |
+| Chromium 160 headless `--dump-dom` | runs, never finishes (ANGLE EGL init failed, then FATAL) | renders, exits cleanly, prints the DOM | GPU process stays up and presents (round 16-chromium) |
 | SuperTuxKart | renders | renders | |
 | Chop Chop (Unity, D3D11) | renders | renders | |
-| Unity Hub (Electron) | exit 3 after start-up | renders (multi-process, GDI/software compositing) | `CredReadW` stub; GPU process crashes |
+| Unity Hub (Electron) | exit 3 after start-up | renders, GPU compositing, 0 stubs | `CredReadW` and the GPU process fixed in round 16-chromium |
 | Godot 4.7.2 (`--version`, Vulkan, D3D12) | OK, `DisableProcessWindowsGhosting` stub | OK, 0 stubs | |
 | .NET runtime probe | exits cleanly | exits cleanly | |
 | Unigine Heaven 4.0 (32-bit, OpenGL) | exit 139 (`SetHandleCount` stub, shaders rejected by Mesa) | renders (OpenGL) | |
@@ -61,6 +68,27 @@ What changed for them:
   exit 3 were only the aftermath). ANGLE validates the native display it gets (`GetDC(NULL)`) with
   `WindowFromDC` and silently returned `EGL_NO_DISPLAY` because Titania gave no window for the
   screen DC; Windows returns the desktop window. Now `egl-display-type` is `angle:D3D11` on DXVK.
+- Round 16-chromium (corpus run `r16-chromium`, no other changes against `after2`):
+  - The GPU process crash was not DirectComposition. With DComp unavailable Chromium does what it
+    does on Windows 7: its GPU process creates a plain DXGI swap chain on the *browser process's*
+    HWND (ANGLE `NativeWindow11Win32` on the surface handle it gets over IPC). ANGLE checks that
+    handle with `IsWindow`; Titania's HWNDs were per process, so it was FALSE, ANGLE built no native
+    window (`UNREACHABLE()` returns NULL) and `SurfaceD3D::initialize` dereferenced it
+    (`chrome.dll+0xbf3bb8` is `mNativeWindow->getNativeWindow()`). On Windows it would crash the
+    same way with an invalid window. Fix: windows of other processes (`src/xwindow.cpp`,
+    ARCHITECTURE.md §6): session-wide HWND values, queries answered by the owner, and Vulkan
+    swapchains on another process's HWND that hand dmabufs to the owner, which shows them on the
+    window's content subsurface. Chromium and Unity Hub now composite on the GPU (ANGLE D3D11 on
+    DXVK) into their windows; screenshots on private Weston show the pages.
+  - `DCompositionCreateDevice3` still returns E_NOTIMPL and stays that way for now: Chromium treats
+    it as "no DirectComposition" and is fully functional. Real DComp would only buy overlays and
+    video planes, and Chromium's DComp path needs `SetParent` of a GPU-process child window into the
+    browser's window across processes, which Titania does not have yet.
+  - Credential Manager (`src/credman.cpp`): CredRead/Write/Delete/Enumerate (W/A), CredFree,
+    CredGetSessionTypes on the Secret Service through libsecret (dlopen), with an encrypted 0600
+    file in the prefix when no Secret Service answers (`TITANIA_CREDENTIALS=file|secret-service`
+    forces one). Unity Hub's `CredReadW` now gets `ERROR_NOT_FOUND` (not logged in) instead of a
+    stub.
 - The corpus runs Chromium without `--single-process`: Chromium only keeps that mode for debugging,
   and here it trips a `StoragePartition` CHECK in the browser (not verified on Windows); the normal
   multi-process mode works.
@@ -73,14 +101,20 @@ What changed for them:
    top of D3D11 (DXVK) with geometry tessellation, brushes, bitmap/render targets and effects.
    Not started; the .NET side ("Error 0." in the exception text) suggests checking the last error
    .NET sees after a failed `LoadLibraryExW` when that work begins.
-2. **Chromium/Electron GPU process crash.** With EGL working, the GPU process reads NULL+8 at
-   `chrome.dll+0xbf3bb8` right after `DCompositionCreateDevice3` returns E_NOTIMPL
-   (`src/hresult_stubs.cpp`); Chromium restarts it a few times and falls back to software
-   compositing, so pages still render. Next: find which object is NULL (relay log of the GPU
-   thread; try `--disable-direct-composition`), then either a minimal DirectComposition
-   (`IDCompositionDevice*` with visuals bound to Wayland subsurfaces) or fixing whatever D3D11/DXGI
-   call returns nothing.
-3. **Unity Hub: `CredReadW`.** No credential store; it continues without one (not logged in).
-   A real implementation would sit on the Secret Service (libsecret over D-Bus).
+2. **Cross-process windows, the rest.** Messages to another process's window (`SendMessage`,
+   `PostMessage`, `WM_COPYDATA` single-instance hand-over), `FindWindow`/`EnumWindows` across
+   processes, `SetParent` across processes (Chromium's DirectComposition child windows, CEF hosts
+   embedding a browser window), GDI and OpenGL on another process's window, and swapchains on a
+   child HWND of another process (presentation goes to top-level windows only, like local Vulkan
+   presentation). Remote swapchains are 64-bit only (the 32-bit Vulkan thunks would need the
+   swapchain structures converted) and need dmabuf export + sync-fd import on the GPU.
+   Verified on RADV (GCN1) with headless Weston (GL renderer); not yet on NVIDIA/ANV or KWin. The
+   images are handed over after a CPU wait for the present's semaphores and without a
+   `VK_QUEUE_FAMILY_FOREIGN_EXT` ownership transfer (fine with RADV's single-plane modifiers;
+   multi-plane/DCC modifiers are skipped). A window that stops getting frame callbacks (occluded)
+   is paced at 10 Hz so the presenter never blocks for good; frames for a window that is not shown
+   are given back at once (unpaced).
+3. **DirectComposition.** Not implemented (E_NOTIMPL); see round 16-chromium above for why that is
+   fine for Chromium today. Worth doing with cross-process `SetParent`, for overlays/video planes.
 4. Chromium logs `WSALookupServiceBegin failed with: 10108` (NLA network list, harmless) and
    V8 rejects `--scavenger_direct_old_allocation` (a Chromium flag mismatch, not Titania).

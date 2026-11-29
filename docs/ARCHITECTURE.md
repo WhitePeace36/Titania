@@ -252,6 +252,22 @@ to step host frames with their DWARF CFI (roadmap).
   xdg-desktop-portal's FileChooser over D-Bus (libdbus opened at run time). The calling thread keeps
   dispatching its messages while the dialog is up and the owner window is disabled, as a modal
   dialog would. Without a portal the dialogs fail (CDERR_DIALOGFAILURE, E_FAIL).
+- **Windows of other processes** (`src/xwindow.cpp`, `include/xwindow.h`): HWND values come from
+  a session-wide table in `/dev/shm/titania-<uid>-hwnd` (index in the low word, generation in the
+  high word, owner pid and thread per slot), so an HWND names one window in every process and a
+  stale handle never reaches the window that reused its slot. `IsWindow` and
+  `GetWindowThreadProcessId` on another process's window read the table; `GetClientRect`,
+  `GetWindowRect`, `ClientToScreen`, styles, visibility, `GetParent` and `MonitorFromWindow` ask
+  the owner through its handle broker socket. A Vulkan surface on another process's HWND is a
+  headless one with Titania's own swapchain (64-bit): images in dmabuf memory with a DRM modifier
+  both the GPU and the owner's compositor take, passed to the owner over a broker channel; the owner
+  wraps them with `zwp_linux_dmabuf_v1` and attaches them to the window's content subsurface,
+  paced by frame callbacks (FIFO queues, MAILBOX keeps the newest), and gives each back on
+  `wl_buffer.release`. Acquire/present fences and semaphores are signalled by importing
+  already-signalled sync files. This is how Chromium's GPU process (ANGLE on D3D11 over DXVK)
+  renders into the browser's window. Not yet across processes: messages (`SendMessage`/
+  `PostMessage`), `FindWindow`/`EnumWindows`, `SetParent` (Chromium's DirectComposition child
+  windows would need it), GDI on another process's window.
 - **Monitor identity** (`src/display.cpp`): compositors name outputs after DRM connectors, so
   `/sys/class/drm/card*-<output>/edid` gives the real EDID (no root needed) and the card's PCI
   device the adapter's IDs (names from `pci.ids`). `EnumDisplayDevices`, `QueryDisplayConfig`,
@@ -734,7 +750,9 @@ the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel checks
 - Direct3D 8/9/10/11 through DXVK (`tests/d3dbench.c`), Unity (Chop Chop) and Unigine
   Superposition start; SuperTuxKart runs on the OpenGL path.
 - Chromium (headless, multi-process): `--dump-dom` of local pages and of HTTPS sites (TLS,
-  certificate verification against the system CA store).
+  certificate verification against the system CA store). Windowed, the GPU process composites
+  on the GPU (ANGLE/D3D11/DXVK) into the browser's window (session-wide HWNDs, §6).
+- Credential Manager (`credman.cpp`) on the Secret Service (libsecret), encrypted file fallback.
 - Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation,
   **Direct3D 11 through DXVK** and **Direct3D 12 through VKD3D-Proton** (validated on a
   GCN1 GPU with RADV, on headless Weston and in a Plasma session on a physical DisplayPort
