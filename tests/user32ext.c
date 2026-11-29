@@ -144,6 +144,85 @@ int main(void)
 
     DestroyWindow(w);
     DestroyMenu(m); DestroyMenu(ex);
+    /* ---- DeferWindowPos, GUI thread info, rectangles, keyboard, clipboard viewer chain ---- */
+    {
+        HWND d1 = CreateWindowExA(0, "static", "d1", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        HWND d2 = CreateWindowExA(0, "static", "d2", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        HDWP dw = BeginDeferWindowPos(2);
+        CHECK(dw != NULL);
+        dw = DeferWindowPos(dw, d1, NULL, 10, 20, 30, 40, SWP_NOZORDER);
+        dw = DeferWindowPos(dw, d2, NULL, 50, 60, 70, 80, SWP_NOZORDER);
+        dw = DeferWindowPos(dw, d1, NULL, 11, 21, 0, 0, SWP_NOZORDER | SWP_NOSIZE);   /* d1 again: the move wins, the size stays */
+        CHECK(dw != NULL && EndDeferWindowPos(dw));
+        RECT r;
+        GetWindowRect(d1, &r); CHECK(r.left == 11 && r.top == 21 && r.right - r.left == 30 && r.bottom - r.top == 40);
+        GetWindowRect(d2, &r); CHECK(r.left == 50 && r.top == 60 && r.right - r.left == 70);
+        SetLastError(0xdeadbeef);
+        CHECK(BeginDeferWindowPos(-1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        dw = BeginDeferWindowPos(1);
+        SetLastError(0xdeadbeef);
+        CHECK(DeferWindowPos(dw, (HWND)0x7654, NULL, 0, 0, 0, 0, 0) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);   /* frees the set */
+        SetLastError(0xdeadbeef);
+        CHECK(!EndDeferWindowPos((HDWP)0x1234) && GetLastError() == ERROR_INVALID_DWP_HANDLE);
+
+        WINDOWPLACEMENT wp = { sizeof wp };
+        CHECK(GetWindowPlacement(d1, &wp) && wp.showCmd == SW_SHOWNORMAL && wp.rcNormalPosition.left == 11);
+        wp.rcNormalPosition = (RECT){ 5, 6, 105, 106 }; wp.showCmd = SW_SHOWNOACTIVATE;
+        CHECK(SetWindowPlacement(d1, &wp));
+        GetWindowRect(d1, &r); CHECK(r.left == 5 && r.top == 6 && r.right == 105 && IsWindowVisible(d1));
+        wp.length = 8;
+        SetLastError(0xdeadbeef);
+        CHECK(!SetWindowPlacement(d1, &wp) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!GetWindowPlacement((HWND)0x7654, &wp));
+
+        GUITHREADINFO gi = { sizeof gi };
+        SetFocus(d1);
+        CreateCaret(d1, NULL, 2, 12); SetCaretPos(3, 4); ShowCaret(d1);
+        CHECK(GetGUIThreadInfo(GetCurrentThreadId(), &gi));
+        CHECK(gi.hwndCaret == d1 && gi.rcCaret.left == 3 && gi.rcCaret.top == 4 && gi.rcCaret.right == 5 && gi.rcCaret.bottom == 16);
+        DestroyCaret();
+        gi.cbSize = 8;
+        SetLastError(0xdeadbeef);
+        CHECK(!GetGUIThreadInfo(GetCurrentThreadId(), &gi) && GetLastError() == ERROR_INVALID_PARAMETER);
+        gi.cbSize = sizeof gi;
+        CHECK(!GetGUIThreadInfo(0x7FFFFFF0, &gi));
+        CHECK(!AttachThreadInput(GetCurrentThreadId(), GetCurrentThreadId(), TRUE));
+        CHECK(!AttachThreadInput(GetCurrentThreadId(), 0x7FFFFFF0, TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        HRGN rgn = CreateRectRgn(0, 0, 5, 5);
+        CHECK(InvalidateRgn(d1, rgn, TRUE) && InvalidateRgn(d1, NULL, FALSE) && ValidateRgn(d1, NULL));
+        SetLastError(0xdeadbeef);
+        CHECK(!InvalidateRgn((HWND)0x7654, rgn, TRUE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        DeleteObject(rgn);
+
+        RECT a = { 0, 0, 10, 10 }, b = { 0, 0, 10, 4 }, out;
+        CHECK(SubtractRect(&out, &a, &b) && out.top == 4 && out.bottom == 10 && out.left == 0 && out.right == 10);   /* a band */
+        RECT mid = { 3, 3, 6, 6 };
+        CHECK(SubtractRect(&out, &a, &mid) && EqualRect(&out, &a));                /* a hole: a stays */
+        RECT all = { -1, -1, 20, 20 };
+        CHECK(!SubtractRect(&out, &a, &all) && IsRectEmpty(&out));                 /* nothing left */
+        CHECK(GetKeyboardType(0) == 4 && GetKeyboardType(2) == 12 && GetKeyboardType(7) == 0);
+        char cls[32];
+        CHECK(RealGetWindowClassA(d1, cls, sizeof cls) == 6 && !lstrcmpiA(cls, "static"));
+        CHECK(RealGetWindowClassA((HWND)0x7654, cls, sizeof cls) == 0);
+        BYTE ks[256] = { 0 }; WORD ch = 0;
+        CHECK(ToAscii('A', 0x1E, ks, &ch, 0) == 1 && ch == 'a');
+        ks[VK_SHIFT] = 0x80;
+        CHECK(ToAsciiEx('A', 0x1E, ks, &ch, 0, NULL) == 1 && ch == 'A');
+        CHECK(ToAscii(VK_F5, 0x3F, ks, &ch, 0) == 0);                              /* no character */
+
+        CHECK(GetClipboardViewer() == NULL);
+        CHECK(SetClipboardViewer(d1) == NULL && GetClipboardViewer() == d1);
+        CHECK(SetClipboardViewer(d2) == d1 && GetClipboardViewer() == d2);
+        ChangeClipboardChain(d2, d1);
+        CHECK(GetClipboardViewer() == d1);
+        ChangeClipboardChain(d1, NULL);
+        CHECK(GetClipboardViewer() == NULL);
+        SetLastError(0xdeadbeef);
+        CHECK(SetClipboardViewer((HWND)0x7654) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        DestroyWindow(d1); DestroyWindow(d2);
+    }
+
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

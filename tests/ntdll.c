@@ -177,6 +177,46 @@ int main(void)
           st2err((NTSTATUS)0x80000005) == ERROR_MORE_DATA && st2err((NTSTATUS)0xC0070020) == ERROR_SHARING_VIOLATION &&
           st2err((NTSTATUS)0xC0DEC0DE) == ERROR_MR_MID_NOT_FOUND);
 
+    /* ---- small Rtl/Ldr/Dbg helpers ---- */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        typedef struct { USHORT Length, MaximumLength; char *Buffer; } ASTR;
+        typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } WSTR;
+        void (WINAPI *init)(ASTR *, const char *) = (void *)GetProcAddress(nt, "RtlInitString");
+        void (WINAPI *setle)(DWORD) = (void *)GetProcAddress(nt, "RtlSetLastWin32Error");
+        DWORD (WINAPI *getle)(void) = (void *)GetProcAddress(nt, "RtlGetLastWin32Error");
+        LONG (WINAPI *lastst)(void) = (void *)GetProcAddress(nt, "RtlGetLastNtStatus");
+        ULONG (WINAPI *st2dos)(LONG) = (void *)GetProcAddress(nt, "RtlNtStatusToDosError");
+        LONG (WINAPI *u2mbsize)(ULONG *, const WCHAR *, ULONG) = (void *)GetProcAddress(nt, "RtlUnicodeToMultiByteSize");
+        LONG (WINAPI *setenv_)(void **, WSTR *, WSTR *) = (void *)GetProcAddress(nt, "RtlSetEnvironmentVariable");
+        LONG (WINAPI *fullname)(HMODULE, WSTR *) = (void *)GetProcAddress(nt, "LdrGetDllFullName");
+        LONG (WINAPI *nocallouts)(HMODULE) = (void *)GetProcAddress(nt, "LdrDisableThreadCalloutsForDll");
+        CHECK(init && setle && getle && lastst && st2dos && u2mbsize && setenv_ && fullname && nocallouts);
+        if (init && setle && getle && lastst && st2dos && u2mbsize && setenv_ && fullname && nocallouts) {
+            ASTR as;
+            init(&as, "hello"); CHECK(as.Length == 5 && as.MaximumLength == 6 && !strcmp(as.Buffer, "hello"));
+            init(&as, NULL); CHECK(as.Length == 0 && as.MaximumLength == 0 && as.Buffer == NULL);
+            setle(1234); CHECK(GetLastError() == 1234 && getle() == 1234);
+            CHECK(st2dos((LONG)0xC0000034) == ERROR_FILE_NOT_FOUND && lastst() == (LONG)0xC0000034);   /* recorded in the TEB */
+            ULONG bytes = 0;
+            CHECK(u2mbsize(&bytes, L"abc", 6) == 0 && bytes == 3);
+            CHECK(u2mbsize(NULL, L"abc", 6) == (LONG)0xC000000D);
+            WCHAR nb[] = L"TT_RTL_ENV", vb[] = L"value1";
+            WSTR n = { 20, 22, nb }, v = { 12, 14, vb };
+            CHECK(setenv_(NULL, &n, &v) == 0);
+            char got[16] = "";
+            CHECK(GetEnvironmentVariableA("TT_RTL_ENV", got, sizeof got) == 6 && !strcmp(got, "value1"));
+            CHECK(setenv_(NULL, &n, NULL) == 0 && GetEnvironmentVariableA("TT_RTL_ENV", got, sizeof got) == 0);
+            WSTR empty = { 0, 0, NULL };
+            CHECK(setenv_(NULL, &empty, &v) == (LONG)0xC000000D);
+            WCHAR pb[MAX_PATH]; WSTR path = { 0, sizeof pb, pb };
+            CHECK(fullname(NULL, &path) == 0 && path.Length > 0 && wcsstr(pb, L"ntdll.exe") != NULL);
+            WCHAR small[4]; WSTR sp = { 0, sizeof small, small };
+            CHECK(fullname(NULL, &sp) == (LONG)0xC0000023);
+            CHECK(nocallouts(GetModuleHandleA(NULL)) == 0 && nocallouts((HMODULE)0x7654) == (LONG)0xC0000135);
+        }
+    }
+
     if (!fails) printf("NTDLL OK\n");
     return fails;
 }

@@ -929,6 +929,13 @@ UINT blink_ms = 530;
 
 } // namespace
 
+/* the calling thread's caret for GetGUIThreadInfo */
+bool tt_caret_info(HWND *h, RECT *r, bool *visible)
+{
+    if (!caret.hwnd) return false;
+    *h = caret.hwnd; *r = (RECT){ caret.x, caret.y, caret.x + caret.w, caret.y + caret.h }; *visible = caret.hidden <= 0;
+    return true;
+}
 static WINAPI BOOL tt_CreateCaret(HWND h, HANDLE bmp, int w, int hgt)
 {
     tt_window *win = tt_window_get(h);

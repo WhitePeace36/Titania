@@ -312,6 +312,84 @@ int main(int argc, char **argv)
         CHECK(RtlCaptureStackBackTrace(0, 0, frames, NULL) == 0);                         /* nothing asked for */
         CHECK(RtlCaptureStackBackTrace(500, 4, frames, NULL) == 0);                       /* skipping more than there is */
     }
+    /* ---- volumes, DOS devices, 16-bit file calls, FoldString, thread processes, system time ---- */
+    {
+        WCHAR vol[64], vol2[64], paths[16]; DWORD ret = 0;
+        HANDLE fv = FindFirstVolumeW(vol, 64);
+        CHECK(fv != INVALID_HANDLE_VALUE && !wcsncmp(vol, L"\\\\?\\Volume{", 11));
+        CHECK(FindNextVolumeW(fv, vol2, 64) && wcscmp(vol, vol2));
+        SetLastError(0xdeadbeef);
+        CHECK(!FindNextVolumeW(fv, vol2, 64) && GetLastError() == ERROR_NO_MORE_FILES);
+        CHECK(FindVolumeClose(fv));
+        SetLastError(0xdeadbeef);
+        CHECK(!FindVolumeClose(fv) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0xdeadbeef);
+        CHECK(FindFirstVolumeW(vol2, 4) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILENAME_EXCED_RANGE);
+        WCHAR cvol[64];
+        CHECK(GetVolumeNameForVolumeMountPointW(L"C:\\", cvol, 64) && !wcscmp(cvol, vol));   /* the same names */
+        CHECK(GetVolumePathNamesForVolumeNameW(vol, paths, 16, &ret) && !wcscmp(paths, L"C:\\") && paths[4] == 0 && ret == 5);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetVolumePathNamesForVolumeNameW(vol, paths, 2, &ret) && GetLastError() == ERROR_MORE_DATA && ret == 5);
+        CHECK(!GetVolumePathNamesForVolumeNameW(L"\\\\?\\Volume{nothing}\\", paths, 16, &ret));
+        WCHAR dev[256];
+        CHECK(QueryDosDeviceW(L"C:", dev, 256) && !wcscmp(dev, L"\\Device\\HarddiskVolume1"));
+        DWORD all = QueryDosDeviceW(NULL, dev, 256);
+        CHECK(all > 6 && !wcscmp(dev, L"C:"));
+        SetLastError(0xdeadbeef);
+        CHECK(!QueryDosDeviceW(L"Q:", dev, 256) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        SetLastError(0xdeadbeef);
+        CHECK(!QueryDosDeviceW(L"C:", dev, 3) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+
+        char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); strcat(tmp, "titania-lfile.txt");
+        HFILE hf = _lcreat(tmp, 0);
+        CHECK(hf != HFILE_ERROR);
+        CHECK(_lwrite(hf, "hello world", 11) == 11 && _llseek(hf, 5, 0) == 5 && _lwrite(hf, "", 0) == 0);   /* 0 bytes truncates */
+        CHECK(_lclose(hf) == 0);
+        hf = _lopen(tmp, OF_READ);
+        char rb[16] = "";
+        CHECK(hf != HFILE_ERROR && _lread(hf, rb, sizeof rb) == 5 && !memcmp(rb, "hello", 5));
+        CHECK(_llseek(hf, 0, 2) == 5);
+        void (WINAPI *lzclose)(INT) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LZClose");   /* lz32's import lib is not linked */
+        CHECK(lzclose != NULL);
+        if (lzclose) lzclose(hf);
+        CHECK(_lopen("C:\\no\\such\\file.txt", OF_READ) == HFILE_ERROR);
+        DeleteFileA(tmp);
+
+        WCHAR fo[16];
+        CHECK(FoldStringW(MAP_FOLDDIGITS, L"\x0663\x0664x\xFF15", -1, fo, 16) == 5 && !wcscmp(fo, L"34x5"));
+        CHECK(FoldStringW(MAP_FOLDCZONE, L"\xFF21\xFF42", 2, fo, 16) == 2 && fo[0] == 'A' && fo[1] == 'b');   /* fullwidth forms */
+        CHECK(FoldStringW(MAP_EXPAND_LIGATURES, L"\xFB01x\x00C6", -1, fo, 16) == 6 && !wcscmp(fo, L"fixAE"));
+        CHECK(FoldStringW(MAP_COMPOSITE, L"\x00E9", 1, fo, 16) == 2 && fo[0] == 'e' && fo[1] == 0x0301);
+        CHECK(FoldStringW(MAP_PRECOMPOSED, L"e\x0301", 2, fo, 16) == 1 && fo[0] == 0x00E9);
+        CHECK(FoldStringW(MAP_FOLDDIGITS, L"\x0663", -1, NULL, 0) == 2);           /* size query */
+        SetLastError(0xdeadbeef);
+        CHECK(!FoldStringW(MAP_PRECOMPOSED | MAP_COMPOSITE, L"x", 1, fo, 16) && GetLastError() == ERROR_INVALID_FLAGS);
+        SetLastError(0xdeadbeef);
+        CHECK(!FoldStringW(0, L"x", 1, fo, 16) && GetLastError() == ERROR_INVALID_FLAGS);
+        SetLastError(0xdeadbeef);
+        CHECK(!FoldStringW(MAP_FOLDDIGITS, L"12345", 5, fo, 2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        CHECK(!FoldStringW(MAP_FOLDDIGITS, NULL, 5, fo, 16) && GetLastError() == ERROR_INVALID_PARAMETER);
+        char fa[8];
+        CHECK(FoldStringA(MAP_FOLDDIGITS, "12", -1, fa, 8) == 3 && !strcmp(fa, "12"));
+
+        CHECK(GetProcessIdOfThread(GetCurrentThread()) == GetCurrentProcessId());
+        SetLastError(0xdeadbeef);
+        CHECK(GetProcessIdOfThread((HANDLE)0x7654) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+        SYSTEMTIME st; GetSystemTime(&st);
+        SetLastError(0xdeadbeef);
+        CHECK(!SetSystemTime(&st) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+        SetLastError(0xdeadbeef);
+        CHECK(!SetSystemTime(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+#ifdef _WIN64
+        UINT (WINAPI *wow2)(LPWSTR, UINT, WORD) = (void *)GetProcAddress(LoadLibraryA("kernelbase.dll"), "GetSystemWow64Directory2W");   /* kernelbase-only on Windows */
+        WCHAR wd[MAX_PATH];
+        CHECK(wow2 && wow2(wd, MAX_PATH, IMAGE_FILE_MACHINE_I386) > 0 && wcsstr(wd, L"SysWOW64"));
+        SetLastError(0xdeadbeef);
+        CHECK(wow2 && wow2(wd, MAX_PATH, IMAGE_FILE_MACHINE_ARMNT) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+#endif
+    }
+
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }

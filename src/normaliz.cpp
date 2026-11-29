@@ -10,6 +10,8 @@
  */
 #include "titania.h"
 #include <dlfcn.h>
+#include <string>
+#include <vector>
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
 #define ERROR_INVALID_PARAMETER_ 87
@@ -147,5 +149,91 @@ static WINAPI int tt_IdnToUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int 
 /* nameprep (IDNA2003) maps to NFKC for the strings applications pass in practice */
 static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn) { (void)f; return tt_NormalizeString(5, s, n, d, dn); }
 
+/* FoldStringW: MAP_FOLDCZONE (compatibility-zone characters to their standard forms), MAP_PRECOMPOSED /
+ * MAP_COMPOSITE (NFC / NFD), MAP_FOLDDIGITS (any decimal digit to ASCII), MAP_EXPAND_LIGATURES */
+#define ERROR_INVALID_FLAGS_ 1004
+static int digit_value(WCHAR c)
+{
+    static const WCHAR zeros[] = { 0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0DE6,
+                                   0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0xA620, 0xA8D0, 0xA900, 0xAA50, 0xFF10 };
+    for (WCHAR z : zeros) if (c >= z && c <= z + 9) return c - z;
+    if (c == 0x00B9) return 1;                                      /* superscripts and subscripts */
+    if (c == 0x00B2 || c == 0x00B3) return c - 0x00B0;
+    if (c >= 0x2070 && c <= 0x2079 && c != 0x2071 && c != 0x2072 && c != 0x2073) return c - 0x2070;
+    if (c >= 0x2080 && c <= 0x2089) return c - 0x2080;
+    if (c >= 0x2460 && c <= 0x2468) return c - 0x2460 + 1;          /* circled 1-9 */
+    return -1;
+}
+static bool normalize_into(int form, const std::u16string &in, std::u16string &out)
+{
+    if (ascii((const WCHAR *)in.data(), (int)in.size())) { out = in; return true; }
+    if (!icu_load()) return false;
+    UErrorCode e = 0;
+    out.assign(in.size() * 4 + 16, 0);
+    int32_t n = icu.normalize(form_instance(form), (const WCHAR *)in.data(), (int32_t)in.size(), (WCHAR *)&out[0], (int32_t)out.size(), &e);
+    if (e > 0) return false;
+    out.resize((size_t)n);
+    return true;
+}
+static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHAR *dst, int dstlen)
+{
+    if (!src || !srclen || srclen < -1 || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    const DWORD valid = 0x10 | 0x20 | 0x40 | 0x80 | 0x2000;
+    if (!flags || (flags & ~valid) || ((flags & 0x20) && (flags & 0x40)) || ((flags & 0x2000) && (flags & (0x20 | 0x40)))) {
+        tt_set_last_error(ERROR_INVALID_FLAGS_); return 0;
+    }
+    int n = str_len(src, srclen), term = srclen < 0 ? 1 : 0;
+    std::u16string s((const char16_t *)src, (size_t)n), t;
+    if (flags & 0x10) {                                             /* compatibility zone: NFKC of those characters only */
+        t.clear();
+        for (char16_t c : s) {
+            if ((c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFFEF)) { std::u16string one(1, c), r; if (normalize_into(5, one, r)) t += r; else t += c; }
+            else t += c;
+        }
+        s.swap(t);
+    }
+    if (flags & 0x2000) {                                           /* ligatures */
+        t.clear();
+        for (char16_t c : s) {
+            switch (c) {
+            case 0x00C6: t += u"AE"; break; case 0x00E6: t += u"ae"; break; case 0x0152: t += u"OE"; break; case 0x0153: t += u"oe"; break;
+            case 0x0132: t += u"IJ"; break; case 0x0133: t += u"ij"; break; case 0x00DF: t += u"ss"; break;
+            default:
+                if (c >= 0xFB00 && c <= 0xFB06) { std::u16string one(1, c), r; if (normalize_into(6, one, r)) t += r; else t += c; }
+                else t += c;
+            }
+        }
+        s.swap(t);
+    }
+    if (flags & 0x80) for (char16_t &c : s) { int d = digit_value(c); if (d >= 0) c = (char16_t)('0' + d); }
+    if (flags & (0x20 | 0x40)) {
+        if (!normalize_into((flags & 0x20) ? 1 : 2, s, t)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
+        s.swap(t);
+    }
+    int need = (int)s.size() + term;
+    if (!dstlen) return need;
+    if (need > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    memcpy(dst, s.data(), s.size() * 2);
+    if (term) dst[s.size()] = 0;
+    return need;
+}
+static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char *dst, int dstlen)
+{
+    if (!src || !srclen || srclen < -1 || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    tt::U16 w(src, srclen < 0 ? -1 : srclen);
+    int wn = srclen < 0 ? -1 : (int)tt_wcslen(w.c_str());
+    int n = tt_FoldStringW(flags, w.c_str(), wn, nullptr, 0);
+    if (!n) return 0;
+    std::vector<WCHAR> out((size_t)n);
+    tt_FoldStringW(flags, w.c_str(), wn, out.data(), n);
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    w2m_t w2m = (w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
+    int need = w2m(0, 0, out.data(), n, nullptr, 0, nullptr, nullptr);
+    if (!dstlen) return need;
+    if (need > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    return w2m(0, 0, out.data(), n, dst, dstlen, nullptr, nullptr);
+}
+
 TT_EXPORTS("kernel32", normaliz,
-    TT_X(NormalizeString), TT_X(IsNormalizedString), TT_X(IdnToAscii), TT_X(IdnToUnicode), TT_X(IdnToNameprepUnicode))
+    TT_X(NormalizeString), TT_X(IsNormalizedString), TT_X(IdnToAscii), TT_X(IdnToUnicode), TT_X(IdnToNameprepUnicode),
+    TT_X(FoldStringW), TT_X(FoldStringA))

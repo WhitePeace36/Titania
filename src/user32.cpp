@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <wctype.h>
 #include <array>
+#include <sys/syscall.h>
 #include <algorithm>
 #include <vector>
 
@@ -101,6 +102,7 @@
 #define PM_REMOVE 1
 #define PM_NOYIELD 2
 #define HWND_MESSAGE ((HWND)(LONG_PTR)-3)
+#define ERROR_NOACCESS_ 998
 #define MONITOR_DEFAULTTONULL 0
 #define MONITOR_DEFAULTTOPRIMARY 1
 
@@ -953,14 +955,31 @@ static WINAPI BOOL tt_UpdateWindow(HWND h) { tt_window *w = tt_window_get(h); if
 static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e) { (void)r; (void)e; tt_window *w = tt_window_get(h); if (w) { mark_needs_paint(w); tt_thread_wake(w->thread); } return TRUE; }
 static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r) { (void)r; tt_window *w = tt_window_get(h); if (w) w->needs_paint = false; return TRUE; }
 static WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f) { (void)rgn; (void)f; return tt_InvalidateRect(h, r, TRUE); }
-static WINAPI BOOL tt_GetWindowPlacement(HWND h, void *p)
+struct WINDOWPLACEMENT_ { UINT length, flags, showCmd; POINT ptMinPosition, ptMaxPosition; RECT rcNormalPosition; };
+static_assert(sizeof(WINDOWPLACEMENT_) == 44);
+static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
 {
-    tt_window *w = tt_window_get(h); if (!w) return FALSE;
-    uint8_t *b = ((uint8_t*)p); *(UINT *)(b + 4) = 0; *(UINT *)(b + 8) = w->minimized ? 2 : w->maximized ? 3 : 1;
-    memcpy(b + 28, &w->rect, sizeof(RECT));
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!p) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    p->length = sizeof *p; p->flags = 0;
+    p->showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+    p->ptMinPosition = (POINT){ -1, -1 }; p->ptMaxPosition = (POINT){ -1, -1 };
+    p->rcNormalPosition = w->rect;
     return TRUE;
 }
-static WINAPI BOOL tt_SetWindowPlacement(HWND h, const void *p) { (void)h; (void)p; return TRUE; }
+static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags);
+static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!p || p->length != sizeof *p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const RECT &r = p->rcNormalPosition;
+    if (!w->maximized && !w->minimized)
+        tt_SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */);
+    tt_ShowWindow(h, (int)p->showCmd);
+    return TRUE;
+}
 
 static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
 {
@@ -2644,3 +2663,165 @@ TT_EXPORTS("user32", user32,
     TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect), TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect),
     TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect), TT_X(CharLowerBuffW), TT_X(CharUpperBuffW), TT_X(CharNextW),
     TT_X(CharNextA), TT_X(CharPrevA), TT_X(IsCharAlphaW), TT_X(IsCharAlphaNumericW), TT_X(IsCharUpperW), TT_X(IsCharLowerW))
+
+/* ------------------------------------------------------------------ DeferWindowPos, thread info and small helpers */
+
+struct defer_entry { HWND h, after; int x, y, cx, cy; UINT flags; };
+struct defer_set { DWORD magic; std::vector<defer_entry> v; };
+#define ERROR_INVALID_DWP_HANDLE 1405
+static std::vector<defer_set *> dwp_live;                    /* valid HDWPs (win_lock): never dereference a bad one */
+static defer_set *dwp_of(HANDLE d)
+{
+    pthread_mutex_lock(&win_lock);
+    defer_set *r = nullptr;
+    for (defer_set *s : dwp_live) if ((HANDLE)s == d) r = s;
+    pthread_mutex_unlock(&win_lock);
+    return r;
+}
+static void dwp_free(defer_set *s)
+{
+    pthread_mutex_lock(&win_lock);
+    for (size_t i = 0; i < dwp_live.size(); i++) if (dwp_live[i] == s) { dwp_live.erase(dwp_live.begin() + (long)i); break; }
+    pthread_mutex_unlock(&win_lock);
+    delete s;
+}
+static WINAPI HANDLE tt_BeginDeferWindowPos(int n)
+{
+    if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    defer_set *s = new defer_set(); s->magic = 0x50574420; s->v.reserve((size_t)n);
+    pthread_mutex_lock(&win_lock); dwp_live.push_back(s); pthread_mutex_unlock(&win_lock);
+    return (HANDLE)s;
+}
+static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
+{
+    defer_set *s = dwp_of(d);
+    if (!s) { tt_set_last_error(ERROR_INVALID_DWP_HANDLE); return NULL; }
+    if (!tt_window_get(h)) {                                    /* Windows frees the whole set on a bad window */
+        dwp_free(s);
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return NULL;
+    }
+    for (auto &e : s->v) if (e.h == h) {                      /* the same window again: the new values win */
+        if (!(flags & 0x0001 /* SWP_NOSIZE */)) { e.cx = cx; e.cy = cy; e.flags &= ~0x0001u; }
+        if (!(flags & 0x0002 /* SWP_NOMOVE */)) { e.x = x; e.y = y; e.flags &= ~0x0002u; }
+        if (!(flags & 0x0004 /* SWP_NOZORDER */)) { e.after = after; e.flags &= ~0x0004u; }
+        e.flags |= flags & ~0x0007u;
+        return d;
+    }
+    s->v.push_back({ h, after, x, y, cx, cy, flags });
+    return d;
+}
+static WINAPI BOOL tt_EndDeferWindowPos(HANDLE d)
+{
+    defer_set *s = dwp_of(d);
+    if (!s) { tt_set_last_error(ERROR_INVALID_DWP_HANDLE); return FALSE; }
+    BOOL ok = TRUE;
+    std::vector<defer_entry> v; v.swap(s->v);
+    dwp_free(s);                                                /* freed first: a window procedure may defer again */
+    for (auto &e : v) if (tt_window_get(e.h) && !tt_SetWindowPos(e.h, e.after, e.x, e.y, e.cx, e.cy, e.flags)) ok = FALSE;
+    return ok;
+}
+
+bool tt_caret_info(HWND *h, RECT *r, bool *visible);   /* stdctrls.cpp */
+struct GUITHREADINFO_ { DWORD cbSize, flags; HWND hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; RECT rcCaret; };
+static bool thread_exists(DWORD tid)
+{
+    pthread_mutex_lock(&tt_threads_lock);
+    bool found = false;
+    for (tt_thread *t = tt_threads; t && !found; t = t->next) found = !t->finished && (DWORD)t->tid == tid;
+    pthread_mutex_unlock(&tt_threads_lock);
+    return found;
+}
+static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
+{
+    if (!gi || gi->cbSize != sizeof *gi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_window *act = tt_window_get(active_hwnd);
+    if (!tid) tid = act ? (DWORD)act->thread->tid : 0;          /* 0: the foreground thread */
+    if (!tid || !thread_exists(tid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto mine = [&](HWND h) -> HWND { tt_window *w = tt_window_get(h); return w && (DWORD)w->thread->tid == tid ? h : NULL; };
+    memset((char *)gi + sizeof(DWORD), 0, sizeof *gi - sizeof(DWORD));
+    gi->hwndActive = mine(active_hwnd); gi->hwndFocus = mine(focus_hwnd); gi->hwndCapture = mine(capture_hwnd);
+    HWND ch; RECT cr; bool vis;
+    if (tid == (DWORD)syscall(SYS_gettid) && tt_caret_info(&ch, &cr, &vis)) {
+        gi->hwndCaret = ch; gi->rcCaret = cr;
+        if (vis) gi->flags |= 0x1 /* GUI_CARETBLINKING */;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
+{
+    (void)attach;
+    /* Titania keeps one input state (keys, focus, active window, capture) per process, so every
+     * thread already shares it; the call only validates its arguments */
+    if (from == to || !thread_exists(from) || !thread_exists(to)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_InvalidateRgn(HWND h, HANDLE rgn, BOOL erase)
+{
+    if (h && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    RECT box, *r = NULL;
+    typedef int (WINAPI *grb_t)(HANDLE, RECT *);
+    if (rgn && ((grb_t)tt_builtin_lookup("gdi32", "GetRgnBox"))(rgn, &box)) r = &box;
+    return tt_InvalidateRect(h, r, erase);
+}
+static WINAPI BOOL tt_ValidateRgn(HWND h, HANDLE rgn)
+{
+    if (h && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    (void)rgn;
+    return tt_ValidateRect(h, NULL);
+}
+/* SubtractRect: a minus b when the rest is still a rectangle, else a itself */
+static WINAPI BOOL tt_SubtractRect(RECT *d, const RECT *a, const RECT *b)
+{
+    if (!d || !a || !b) return FALSE;
+    RECT r = *a;
+    if (a->left >= a->right || a->top >= a->bottom) { *d = (RECT){ 0, 0, 0, 0 }; return FALSE; }
+    RECT i = { a->left > b->left ? a->left : b->left, a->top > b->top ? a->top : b->top,
+               a->right < b->right ? a->right : b->right, a->bottom < b->bottom ? a->bottom : b->bottom };
+    if (i.left < i.right && i.top < i.bottom) {
+        if (i.left == a->left && i.right == a->right) {             /* a horizontal band */
+            if (i.top == a->top) r.top = i.bottom;
+            else if (i.bottom == a->bottom) r.bottom = i.top;
+        } else if (i.top == a->top && i.bottom == a->bottom) {      /* a vertical band */
+            if (i.left == a->left) r.left = i.right;
+            else if (i.right == a->right) r.right = i.left;
+        }
+    }
+    if (r.left >= r.right || r.top >= r.bottom) { *d = (RECT){ 0, 0, 0, 0 }; return FALSE; }
+    *d = r;
+    return TRUE;
+}
+static WINAPI int tt_GetKeyboardType(int what)
+{
+    switch (what) { case 0: return 4; /* IBM enhanced 101/102-key */ case 1: return 0; case 2: return 12; /* function keys */ }
+    return 0;
+}
+static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n) { return (UINT)tt_GetClassNameW(h, buf, (int)n); }
+static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n) { return (UINT)tt_GetClassNameA(h, buf, (int)n); }
+/* ToAscii: the characters ToUnicode makes, in the ANSI code page (one byte each when they fit) */
+static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out, UINT flags, HANDLE layout)
+{
+    (void)layout;
+    if (!out) return 0;
+    WCHAR w[4];
+    int n = tt_ToUnicode(vk, scan, state, w, 4, flags);
+    if (n <= 0) return n;
+    int got = 0; BYTE b[2] = { 0, 0 };
+    for (int i = 0; i < n && got < 2; i++) {
+        if (w[i] < 0x80) b[got++] = (BYTE)w[i];
+        else {
+            char tmp[8]; BOOL lossy = FALSE;
+            typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+            int k = ((w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte"))(0 /* CP_ACP */, 0, &w[i], 1, tmp, sizeof tmp, NULL, &lossy);
+            if (k == 1 && !lossy) b[got++] = (BYTE)tmp[0];
+        }
+    }
+    *out = (WORD)(b[0] | (b[1] << 8));
+    return got;
+}
+static WINAPI int tt_ToAscii(UINT vk, UINT scan, const BYTE *state, WORD *out, UINT flags) { return tt_ToAsciiEx(vk, scan, state, out, flags, NULL); }
+
+TT_EXPORTS("user32", user32_more,
+    TT_X(BeginDeferWindowPos), TT_X(DeferWindowPos), TT_X(EndDeferWindowPos), TT_X(GetGUIThreadInfo), TT_X(AttachThreadInput),
+    TT_X(InvalidateRgn), TT_X(ValidateRgn), TT_X(SubtractRect), TT_X(GetKeyboardType), TT_X(RealGetWindowClassW), TT_X(RealGetWindowClassA),
+    TT_X(ToAscii), TT_X(ToAsciiEx))

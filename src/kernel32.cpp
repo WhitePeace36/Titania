@@ -42,6 +42,7 @@ static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
  * ERROR_MR_MID_NOT_FOUND (317) for unmapped codes. FACILITY_NTWIN32 statuses carry the error itself. */
 static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
 {
+    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;   /* TEB LastStatusValue (RtlGetLastNtStatus) */
     static const struct { DWORD st; WORD err; } map[] = {
         { 0x00000103, 997 },  /* PENDING -> IO_PENDING */
         { 0x80000002, 998 },  /* DATATYPE_MISALIGNMENT -> NOACCESS */

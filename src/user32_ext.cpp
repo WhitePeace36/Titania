@@ -631,12 +631,16 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
     clip_open_tid = me; clip_open_wnd = h;
     return TRUE;
 }
+static HWND clip_viewer;                          /* the clipboard viewer chain (SetClipboardViewer) */
 static void notify_listeners()
 {
     std::vector<HWND> l;
     { tt::ScopedLock lk(clip_lock); l = clip_listeners; }
     typedef BOOL (WINAPI *pm_t)(HWND, UINT, WPARAM, LPARAM);
     for (HWND h : l) u32<pm_t>("PostMessageW")(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+    HWND viewer;
+    { tt::ScopedLock lk(clip_lock); viewer = clip_viewer; }
+    if (viewer && tt_window_get(viewer)) u32<pm_t>("PostMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, 0, 0);
 }
 static bool clip_changed;
 static WINAPI BOOL tt_CloseClipboard(void)
@@ -769,8 +773,29 @@ static WINAPI BOOL tt_RemoveClipboardFormatListener(HWND h)
     for (size_t k = 0; k < clip_listeners.size(); k++) if (clip_listeners[k] == h) { clip_listeners.erase(clip_listeners.begin() + (long)k); return TRUE; }
     return FALSE;
 }
-static WINAPI HWND tt_SetClipboardViewer(HWND h) { (void)h; return nullptr; }   /* the old viewer chain: empty */
-static WINAPI BOOL tt_ChangeClipboardChain(HWND a, HWND b) { (void)a; (void)b; return TRUE; }
+/* the clipboard viewer chain (pre-Vista API): the first viewer gets WM_DRAWCLIPBOARD and passes it on */
+static WINAPI HWND tt_SetClipboardViewer(HWND h)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
+    HWND prev;
+    { tt::ScopedLock l(clip_lock); prev = clip_viewer; clip_viewer = h; }
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    u32<sm_t>("SendMessageW")(h, 0x0308 /* WM_DRAWCLIPBOARD */, 0, 0);
+    return prev;
+}
+static WINAPI HWND tt_GetClipboardViewer(void) { tt::ScopedLock l(clip_lock); return clip_viewer; }
+static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
+{
+    HWND first;
+    {
+        tt::ScopedLock l(clip_lock);
+        first = clip_viewer;
+        if (remove == clip_viewer) clip_viewer = next;
+    }
+    if (!first || !tt_window_get(first) || first == remove) return FALSE;
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    return (BOOL)u32<sm_t>("SendMessageW")(first, 0x030D /* WM_CHANGECBCHAIN */, (WPARAM)remove, (LPARAM)next);
+}
 
 /* ------------------------------------------------------------------ smaller pieces */
 
@@ -868,7 +893,7 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(OpenClipboard), TT_X(CloseClipboard), TT_X(EmptyClipboard), TT_X(SetClipboardData), TT_X(GetClipboardData),
     TT_X(IsClipboardFormatAvailable), TT_X(CountClipboardFormats), TT_X(EnumClipboardFormats), TT_X(RegisterClipboardFormatW),
     TT_X(RegisterClipboardFormatA), TT_X(GetClipboardFormatNameW), TT_X(GetClipboardFormatNameA), TT_X(GetClipboardSequenceNumber),
-    TT_X(GetClipboardOwner), TT_X(GetOpenClipboardWindow), TT_X(AddClipboardFormatListener), TT_X(RemoveClipboardFormatListener),
+    TT_X(GetClipboardOwner), TT_X(GetOpenClipboardWindow), TT_X(AddClipboardFormatListener), TT_X(GetClipboardViewer), TT_X(RemoveClipboardFormatListener),
     TT_X(SetClipboardViewer), TT_X(ChangeClipboardChain),
     TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes),
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(SkipPointerFrameMessages), TT_X(GetPointerPenInfo),
