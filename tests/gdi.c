@@ -25,6 +25,84 @@ static int fonts_seen;
 static int CALLBACK font_cb(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM l) { (void)lf; (void)tm; (void)type; (void)l; fonts_seen++; return 1; }
 static LRESULT CALLBACK wproc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
+/* DrawFrameControl(DFC_BUTTON): check boxes and radio buttons in every state, as Windows 10's themed
+ * glyphs. Inno Setup's task list (TNewCheckListBox, unthemed) draws its boxes this way and showed no
+ * check boxes at all: DFC_BUTTON drew a plain raised button face for every kind. */
+static void test_frame_control(void)
+{
+    HDC dc; HBITMAP bm;
+    DWORD *p = dib(&dc, &bm, 16, 16, TRUE);
+    RECT r = { 0, 0, 13, 13 };
+    /* unchecked: dark 1 px frame, white inside, nothing in the middle */
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONCHECK));
+    CHECK(PX(p, 16, 0, 0) == 0x333333 && PX(p, 16, 12, 12) == 0x333333 && PX(p, 16, 6, 0) == 0x333333 && PX(p, 16, 0, 6) == 0x333333);
+    CHECK(PX(p, 16, 1, 1) == 0xFFFFFF && PX(p, 16, 6, 6) == 0xFFFFFF && PX(p, 16, 11, 11) == 0xFFFFFF);
+    CHECK(PX(p, 16, 13, 13) == 0x00FF00 && PX(p, 16, 13, 0) == 0x00FF00);   /* nothing outside the rectangle */
+    /* checked: the check mark (its corner near (5,8), its long stroke up to the right) */
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONCHECK | DFCS_CHECKED));
+    CHECK(PX(p, 16, 5, 8) == 0 && PX(p, 16, 8, 5) == 0 && PX(p, 16, 3, 6) == 0);
+    CHECK(PX(p, 16, 2, 10) == 0xFFFFFF && PX(p, 16, 10, 10) == 0xFFFFFF && PX(p, 16, 0, 0) == 0x333333);
+    /* mixed (3-state checked): a filled square */
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTON3STATE | DFCS_CHECKED));
+    CHECK(PX(p, 16, 6, 6) == 0 && PX(p, 16, 3, 3) == 0 && PX(p, 16, 9, 9) == 0 && PX(p, 16, 2, 2) == 0xFFFFFF && PX(p, 16, 10, 10) == 0xFFFFFF);
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTON3STATE));   /* 3-state unchecked: empty */
+    CHECK(PX(p, 16, 6, 6) == 0xFFFFFF && PX(p, 16, 0, 0) == 0x333333);
+    /* hot, pressed, disabled */
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONCHECK | DFCS_HOT));
+    CHECK(PX(p, 16, 0, 0) == 0x0078D7 && PX(p, 16, 6, 6) == 0xFFFFFF);
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONCHECK | DFCS_PUSHED | DFCS_CHECKED));
+    CHECK(PX(p, 16, 0, 0) == 0x005499 && PX(p, 16, 2, 10) == 0xCCE4F7 && PX(p, 16, 5, 8) == 0x005499);
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONCHECK | DFCS_INACTIVE | DFCS_CHECKED));
+    CHECK(PX(p, 16, 0, 0) == 0xCCCCCC && PX(p, 16, 5, 8) == 0xCCCCCC && PX(p, 16, 2, 10) == 0xFFFFFF);
+    /* radio: a circle (corners untouched), the dot when checked */
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONRADIO));
+    CHECK(PX(p, 16, 0, 0) == 0x00FF00 && PX(p, 16, 12, 12) == 0x00FF00 && PX(p, 16, 6, 0) == 0x333333 && PX(p, 16, 0, 6) == 0x333333);
+    CHECK(PX(p, 16, 6, 6) == 0xFFFFFF && PX(p, 16, 3, 6) == 0xFFFFFF);
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONRADIO | DFCS_CHECKED));
+    CHECK(PX(p, 16, 6, 6) == 0 && PX(p, 16, 5, 7) == 0 && PX(p, 16, 2, 6) == 0xFFFFFF && PX(p, 16, 6, 0) == 0x333333);
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONRADIO | DFCS_CHECKED | DFCS_INACTIVE));
+    CHECK(PX(p, 16, 6, 6) == 0xCCCCCC && PX(p, 16, 6, 0) == 0xCCCCCC);
+    /* push button: still the raised face */
+    clear(p, 16 * 16, 0x00FF00);
+    CHECK(DrawFrameControl(dc, &r, DFC_BUTTON, DFCS_BUTTONPUSH));
+    CHECK(PX(p, 16, 6, 6) == (GetSysColor(COLOR_BTNFACE) & 0xFFFFFF));
+    /* a bigger rectangle: the glyph is square and centred */
+    DeleteDC(dc); DeleteObject(bm);
+    p = dib(&dc, &bm, 32, 32, TRUE);
+    clear(p, 32 * 32, 0x00FF00);
+    RECT wide = { 0, 0, 30, 20 };
+    CHECK(DrawFrameControl(dc, &wide, DFC_BUTTON, DFCS_BUTTONCHECK));
+    CHECK(PX(p, 32, 5, 0) == 0x333333 && PX(p, 32, 4, 0) == 0x00FF00 && PX(p, 32, 24, 19) == 0x333333 && PX(p, 32, 25, 19) == 0x00FF00);
+    /* LoadBitmap(NULL, OBM_CHECKBOXES): 4x3 cells of 13 px (VCL and Inno Setup size their boxes from
+     * it: Width / 4, Height / 3; it was missing and Inno's task list drew 0 px boxes) */
+    HBITMAP cbm = LoadBitmapW(NULL, MAKEINTRESOURCEW(32759 /* OBM_CHECKBOXES */));
+    BITMAP bmi;
+    CHECK(cbm && GetObjectW(cbm, sizeof bmi, &bmi) == sizeof bmi && bmi.bmWidth / 4 == 13 && bmi.bmHeight / 3 == 13);
+    if (cbm) {
+        HDC cdc = CreateCompatibleDC(NULL); HGDIOBJ o = SelectObject(cdc, cbm);
+        CHECK(GetPixel(cdc, 0, 0) == RGB(0x33, 0x33, 0x33) && GetPixel(cdc, 6, 6) == RGB(255, 255, 255));   /* unchecked box */
+        CHECK(GetPixel(cdc, 13 + 5, 8) == RGB(0, 0, 0));                                                    /* checked: the mark */
+        CHECK(GetPixel(cdc, 13 + 6, 13 + 6) == RGB(0, 0, 0) && GetPixel(cdc, 0, 13) == RGB(255, 255, 255));   /* radio row */
+        SelectObject(cdc, o); DeleteDC(cdc); DeleteObject(cbm);
+    }
+    SetLastError(0xdeadbeef);
+    CHECK(!LoadBitmapW(NULL, MAKEINTRESOURCEW(12345)) && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND);
+    /* failure: no rectangle, an unknown type */
+    CHECK(!DrawFrameControl(dc, NULL, DFC_BUTTON, DFCS_BUTTONCHECK));
+    CHECK(!DrawFrameControl(dc, &r, 0, DFCS_BUTTONCHECK));
+    DeleteDC(dc); DeleteObject(bm);
+}
+
 int main(void)
 {
     /* stock objects */
@@ -305,6 +383,7 @@ int main(void)
     DeleteObject(f); DeleteObject(red); DeleteObject(wp); DeleteObject(thick); DeleteObject(dash);
     DeleteDC(dc); DeleteDC(dc2); DeleteDC(mdc); DeleteDC(mdc2); DeleteDC(ddc);
     DeleteObject(bm); DeleteObject(bm2); DeleteObject(mono); DeleteObject(mono2); DeleteObject(ddb);
+    test_frame_control();
     if (!fails) printf("GDI OK\n");
     return fails;
 }

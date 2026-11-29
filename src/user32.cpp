@@ -835,7 +835,20 @@ static bool foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xw
 static WINAPI BOOL tt_IsWindow(HWND h) { return tt_window_get(h) != NULL || tt_xwin_owner(h, NULL) != 0; }
 static WINAPI BOOL tt_IsWindowVisible(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.visible; return shown_on_screen(w); }
 static WINAPI BOOL tt_IsWindowEnabled(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.enabled; return w->enabled; }
-static WINAPI BOOL tt_EnableWindow(HWND h, BOOL e) { tt_window *w = tt_window_get(h); if (!w) return FALSE; BOOL o = !w->enabled; w->enabled = e; return o; }
+/* EnableWindow: a window being disabled gets WM_CANCELMODE, and WM_ENABLE follows when the state
+ * changes (controls repaint in their disabled look on it: check boxes kept their enabled glyph) */
+static WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l);
+static WINAPI BOOL tt_EnableWindow(HWND h, BOOL e)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    bool was = w->enabled, now = e != FALSE;
+    if (was && !now) tt_SendMessageW(h, 0x001F /* WM_CANCELMODE */, 0, 0);
+    if (!(w = tt_window_get(h))) return !was;
+    w->enabled = now;
+    if (was != now) tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0);
+    return !was;
+}
 static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.iconic; return w->minimized; }
 static WINAPI BOOL tt_IsZoomed(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.zoomed; return w->maximized; }
 static WINAPI BOOL tt_IsWindowUnicode(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.unicode; return w->unicode; }
@@ -2152,6 +2165,32 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
     ((reldc_t)tt_builtin_lookup("user32", "ReleaseDC"))(NULL, dc);
     return b;
 }
+/* LoadBitmap(NULL, OBM_CHECKBOXES): the system's check box images, 4 columns (unchecked, checked,
+ * pressed unchecked, pressed checked) by 3 rows (check box, radio button, 3-state box) of 13x13
+ * cells, drawn by DrawFrameControl. Delphi's VCL and Inno Setup size their check boxes from it
+ * (width / 4, height / 3): without it Inno's task list drew its boxes 0 px wide. */
+static HANDLE oem_checkboxes(void)
+{
+    const int c = 13;
+    struct { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, isize; LONG xp, yp; DWORD used, imp; } bi = { 40, 4 * c, -3 * c, 1, 32, 0, 0, 0, 0, 0, 0 };
+    void *bits = nullptr;
+    HANDLE bm = ((HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD))tt_builtin_lookup("gdi32", "CreateDIBSection"))(nullptr, &bi, 0, &bits, nullptr, 0);
+    if (!bm) return nullptr;
+    memset(bits, 0xFF, (size_t)(4 * c) * (3 * c) * 4);   /* white around the round glyphs */
+    HDC dc = ((HDC (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(nullptr);
+    HANDLE old = ((HANDLE (WINAPI *)(HDC, HANDLE))tt_builtin_lookup("gdi32", "SelectObject"))(dc, bm);
+    auto dfc = (BOOL (WINAPI *)(HDC, RECT *, UINT, UINT))tt_builtin_lookup("user32", "DrawFrameControl");
+    static const UINT kinds[3] = { 0 /* DFCS_BUTTONCHECK */, 4 /* DFCS_BUTTONRADIO */, 8 /* DFCS_BUTTON3STATE */ };
+    static const UINT states[4] = { 0, 0x400 /* DFCS_CHECKED */, 0x200 /* DFCS_PUSHED */, 0x600 };
+    for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 4; col++) {
+            RECT r = { col * c, row * c, col * c + c, row * c + c };
+            dfc(dc, &r, 4 /* DFC_BUTTON */, kinds[row] | states[col]);
+        }
+    ((HANDLE (WINAPI *)(HDC, HANDLE))tt_builtin_lookup("gdi32", "SelectObject"))(dc, old);
+    ((BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC"))(dc);
+    return bm;
+}
 static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, UINT flags)
 {
     if (flags & 0x10 /* LR_LOADFROMFILE */) {
@@ -2167,6 +2206,7 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, UINT flags)
         free(buf); fclose(f);
         return b;
     }
+    if (!inst && (uintptr_t)name == 32759 /* OBM_CHECKBOXES */) return oem_checkboxes();
     typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
     typedef HANDLE (WINAPI *load_t)(HMODULE, HANDLE);
     typedef DWORD (WINAPI *size_t_)(HMODULE, HANDLE);

@@ -120,7 +120,7 @@ constexpr DWORD BS_LEFTTEXT = 0x20, BS_LEFT = 0x100, BS_RIGHT = 0x200, BS_CENTER
     BS_MULTILINE = 0x2000, BS_NOTIFY = 0x4000, BS_FLAT = 0x8000, WS_TABSTOP_ = 0x10000, WS_GROUP_ = 0x20000;
 constexpr UINT BST_CHECKED = 1, BST_INDETERMINATE = 2, BST_PUSHED = 4, BST_FOCUS = 8;
 
-struct button { UINT state = 0; HANDLE font = nullptr, image = nullptr; int image_type = 0; bool mouse = false, key = false; };
+struct button { UINT state = 0; HANDLE font = nullptr, image = nullptr; int image_type = 0; bool mouse = false, key = false, hot = false; };   /* hot: the pointer is over it (themed glyphs) */
 
 int btype(HWND h) { return (int)(style_of(h) & BS_TYPEMASK); }
 bool is_check(int t) { return t == BS_CHECKBOX || t == BS_AUTOCHECKBOX || t == BS_3STATE || t == BS_AUTO3STATE; }
@@ -194,6 +194,7 @@ void button_paint(HWND h, button *b)
         UINT fs = is_radio(t) ? 0x4 /* DFCS_BUTTONRADIO */ : (t == BS_3STATE || t == BS_AUTO3STATE) ? 0x8 /* DFCS_BUTTON3STATE */ : 0;
         if (b->state & (BST_CHECKED | BST_INDETERMINATE)) fs |= 0x400;       /* DFCS_CHECKED */
         if (b->state & BST_PUSHED) fs |= 0x200;                             /* DFCS_PUSHED */
+        else if (b->hot) fs |= 0x1000;                                      /* DFCS_HOT */
         if (dis) fs |= 0x100;                                               /* DFCS_INACTIVE */
         if (st & BS_FLAT) fs |= 0x4000;                                     /* DFCS_FLAT */
         g.fctl(br, 4 /* DFC_BUTTON */, fs);
@@ -253,6 +254,11 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         b->mouse = true; b->state |= BST_PUSHED; invalidate(h);
         return 0;
     case WM_MOUSEMOVE_:
+        if (!b->hot && (is_check(t) || is_radio(t))) {   /* hot until WM_MOUSELEAVE */
+            FN("user32", BOOL (WINAPI *)(void *), TrackMouseEvent);
+            struct { DWORD cb, flags; HWND h; DWORD hover; } tme = { sizeof tme, 2 /* TME_LEAVE */, h, 0 };
+            if (TrackMouseEvent_(&tme)) { b->hot = true; invalidate(h); }
+        }
         if (b->mouse) { UINT before = b->state; if (inside(h, lp)) b->state |= BST_PUSHED; else b->state &= ~BST_PUSHED; if (before != b->state) invalidate(h); }
         return 0;
     case WM_LBUTTONUP_:
@@ -260,6 +266,9 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         b->mouse = false;
         release_capture();
         if (b->state & BST_PUSHED) { b->state &= ~BST_PUSHED; invalidate(h); if (inside(h, lp)) button_click(h); }
+        return 0;
+    case 0x02A3:   /* WM_MOUSELEAVE */
+        if (b->hot) { b->hot = false; invalidate(h); }
         return 0;
     case WM_CAPTURECHANGED_:
         if (b->mouse && (HWND)lp != h) { b->mouse = false; b->state &= ~BST_PUSHED; invalidate(h); }

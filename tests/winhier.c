@@ -171,12 +171,37 @@ static void test_track(void)
     CHECK(msg_waiting(A, WM_MOUSELEAVE, 500, NULL));
 }
 
+/* EnableWindow: WM_CANCELMODE when disabling, WM_ENABLE on a change (none was sent, so controls kept
+ * their enabled look), the previous state as the result */
+static int n_enable, n_cancel; static WPARAM last_enable;
+static LRESULT CALLBACK enable_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_ENABLE) { n_enable++; last_enable = w; }
+    if (m == WM_CANCELMODE) n_cancel++;
+    return DefWindowProcA(h, m, w, l);
+}
+static void test_enable(void)
+{
+    WNDCLASSA wc = { 0, enable_proc, 0, 0, GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, "WinHierEnable" };
+    RegisterClassA(&wc);
+    HWND w = CreateWindowExA(0, "WinHierEnable", "e", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(IsWindowEnabled(w));
+    CHECK(EnableWindow(w, FALSE) == FALSE && !IsWindowEnabled(w) && n_enable == 1 && last_enable == FALSE && n_cancel == 1);
+    CHECK(EnableWindow(w, FALSE) != FALSE && n_enable == 1);   /* no change: no message, "was disabled" */
+    CHECK(EnableWindow(w, TRUE) != FALSE && IsWindowEnabled(w) && n_enable == 2 && last_enable == TRUE && n_cancel == 1);
+    CHECK(EnableWindow(w, TRUE) == FALSE && n_enable == 2);
+    DestroyWindow(w);
+    SetLastError(0xdeadbeef);
+    CHECK(EnableWindow((HWND)(ULONG_PTR)0x1234, TRUE) == FALSE && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+}
+
 int main(void)
 {
     create();
     test_enum();
     test_points();
     test_track();
+    test_enable();
     DestroyWindow(A); DestroyWindow(B); DestroyWindow(M);
     if (!fails) printf("WINHIER OK\n");
     return fails;

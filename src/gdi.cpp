@@ -2496,8 +2496,60 @@ static void draw_arrow(HDC h, const RECT &r, int dir, int n, COLORREF c, int dx,
     }
     tt_DeleteObject(br);
 }
-/* DrawFrameControl: buttons with their glyphs. DFC_SCROLL arrows, the combo box arrow and the size
- * grip; DFC_MENU glyphs black on white (menus use them as masks); other types as plain buttons. */
+/* DFC_BUTTON check boxes and radio buttons, drawn as Windows 10's themed glyphs (Titania's controls
+ * all have the Windows 10 look): a 1 px box or circle, the check mark, the mixed-state square or the
+ * radio dot in the frame's colour; DFCS_HOT, DFCS_PUSHED and DFCS_INACTIVE pick the hot, pressed and
+ * disabled colours. The glyph is square, centred in r and scaled with it (13 px at 96 dpi). */
+static void draw_button_glyph(HDC h, const RECT &r, bool radio, int check, UINT state)
+{
+    int w = r.right - r.left, hh = r.bottom - r.top, s = w < hh ? w : hh;
+    if (s < 4) return;
+    int x0 = r.left + (w - s) / 2, y0 = r.top + (hh - s) / 2;
+    bool hot = state & 0x1000 /* DFCS_HOT */, pushed = state & 0x200 /* DFCS_PUSHED */, inactive = state & 0x100 /* DFCS_INACTIVE */;
+    COLORREF frame = inactive ? 0xCCCCCC : pushed ? 0x995400 /* #005499 */ : hot ? 0xD77800 /* #0078D7 */ : 0x333333;
+    COLORREF fill = pushed && !inactive ? 0xF7E4CC /* #CCE4F7 */ : 0xFFFFFF;
+    COLORREF mark = inactive ? 0xCCCCCC : pushed ? 0x995400 : hot ? 0xD77800 : 0x000000;
+    HGDIOBJ fb = tt_CreateSolidBrush(frame), ib = tt_CreateSolidBrush(fill), mb = tt_CreateSolidBrush(mark);
+    auto px = [&](int x, int y, HGDIOBJ b) { RECT p = { x0 + x, y0 + y, x0 + x + 1, y0 + y + 1 }; tt_FillRect(h, &p, b); };
+    if (!radio) {
+        RECT box = { x0, y0, x0 + s, y0 + s }, in = { x0 + 1, y0 + 1, x0 + s - 1, y0 + s - 1 };
+        tt_FillRect(h, &box, fb); tt_FillRect(h, &in, ib);
+        if (check == 2) {   /* mixed: a square inside, 3 px from the frame at 13 px */
+            int m = (s * 3 + 6) / 13;
+            RECT q = { x0 + m, y0 + m, x0 + s - m, y0 + s - m };
+            tt_FillRect(h, &q, mb);
+        } else if (check == 1) {   /* the check mark: down from (3,6) to (5,8), then up to (10,3), 2 px thick at 13 px */
+            double k = s / 13.0, t = s >= 20 ? 2.0 * k : 1.6;
+            double ax = 2.5 * k, ay = 6.0 * k, bx = 5.0 * k, by = 8.5 * k, cx = 10.5 * k, cy = 3.0 * k;
+            for (int y = 1; y < s - 1; y++)
+                for (int x = 1; x < s - 1; x++) {
+                    double fx = x + 0.5, fy = y + 0.5, d = 1e9;
+                    const double seg[2][4] = { { ax, ay, bx, by }, { bx, by, cx, cy } };
+                    for (auto &g : seg) {
+                        double dx = g[2] - g[0], dy = g[3] - g[1], l = dx * dx + dy * dy;
+                        double u = l > 0 ? ((fx - g[0]) * dx + (fy - g[1]) * dy) / l : 0;
+                        if (u < 0) u = 0; else if (u > 1) u = 1;
+                        double ex = g[0] + u * dx - fx, ey = g[1] + u * dy - fy, e = sqrt(ex * ex + ey * ey);
+                        if (e < d) d = e;
+                    }
+                    if (d <= t / 2) px(x, y, mb);
+                }
+        }
+    } else {
+        double c = (s - 1) / 2.0, ro = s / 2.0, ri = ro - 1.0, rd = s * 3.0 / 13.0;   /* frame, inside, dot (6 px wide at 13 px) */
+        for (int y = 0; y < s; y++)
+            for (int x = 0; x < s; x++) {
+                double d = sqrt((x - c) * (x - c) + (y - c) * (y - c));
+                if (d > ro - 0.25) continue;
+                if (check && d < rd) px(x, y, mb);
+                else px(x, y, d >= ri - 0.25 ? fb : ib);
+            }
+    }
+    tt_DeleteObject(fb); tt_DeleteObject(ib); tt_DeleteObject(mb);
+}
+/* DrawFrameControl: buttons with their glyphs. DFC_BUTTON check boxes and radio buttons (above),
+ * DFC_SCROLL arrows, the combo box arrow and the size grip; DFC_MENU glyphs black on white (menus use
+ * them as masks); other types as plain buttons. */
 static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
 {
     if (!r || type < 1 || type > 5) return FALSE;
@@ -2531,6 +2583,23 @@ static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
             }
             tt_DeleteObject(br);
         }
+        return TRUE;
+    }
+    if (type == 4 /* DFC_BUTTON */ && kind != 0x10 /* DFCS_BUTTONPUSH */) {
+        bool checked = state & 0x400 /* DFCS_CHECKED */;
+        if (kind == 2 /* DFCS_BUTTONRADIOMASK: black where the radio glyph is, on white */) {
+            HGDIOBJ white = tt_CreateSolidBrush(0xFFFFFF), black = tt_CreateSolidBrush(0);
+            tt_FillRect(h, &rc, white);
+            int x0 = rc.left + (w - s) / 2, y0 = rc.top + (hh - s) / 2;
+            double c = (s - 1) / 2.0, ro = s / 2.0;
+            for (int y = 0; y < s; y++)
+                for (int x = 0; x < s; x++)
+                    if (sqrt((x - c) * (x - c) + (y - c) * (y - c)) <= ro - 0.25) { RECT p = { x0 + x, y0 + y, x0 + x + 1, y0 + y + 1 }; tt_FillRect(h, &p, black); }
+            tt_DeleteObject(white); tt_DeleteObject(black);
+            return TRUE;
+        }
+        bool radio = kind == 4 /* DFCS_BUTTONRADIO */ || kind == 1 /* DFCS_BUTTONRADIOIMAGE */;
+        draw_button_glyph(h, rc, radio, !checked ? 0 : kind == 8 /* DFCS_BUTTON3STATE */ ? 2 : 1, state);
         return TRUE;
     }
     bool pushed = state & 0x200 /* DFCS_PUSHED */, flat = state & 0x4000 /* DFCS_FLAT */, inactive = state & 0x100 /* DFCS_INACTIVE */;

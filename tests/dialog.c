@@ -281,6 +281,36 @@ int main(void)
         DestroyWindow(sc); DestroyWindow(one);
     }
 
+    /* ---- BUTTON glyphs on screen: check boxes and radio buttons draw Windows 10's glyphs (they drew a
+     * plain raised button face), hot while the pointer is over them ---- */
+    {
+        HWND top = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE, 0, 0, 200, 60, NULL, NULL, inst, NULL);
+        HWND cb = CreateWindowExW(0, L"BUTTON", L"cb", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 90, 20, top, (HMENU)1, inst, NULL);
+        HWND rb = CreateWindowExW(0, L"BUTTON", L"rb", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 100, 0, 90, 20, top, (HMENU)2, inst, NULL);
+        SendMessageW(cb, BM_SETCHECK, BST_CHECKED, 0); SendMessageW(rb, BM_SETCHECK, BST_CHECKED, 0);
+        UpdateWindow(top); UpdateWindow(cb); UpdateWindow(rb);
+        HDC dc = GetDC(cb);
+        CHECK(GetPixel(dc, 0, 3) == RGB(0x33, 0x33, 0x33) && GetPixel(dc, 12, 15) == RGB(0x33, 0x33, 0x33));   /* the 13 px box, centred */
+        CHECK(GetPixel(dc, 5, 3 + 8) == RGB(0, 0, 0) && GetPixel(dc, 2, 3 + 10) == RGB(255, 255, 255));        /* the check mark */
+        ReleaseDC(cb, dc);
+        dc = GetDC(rb);
+        CHECK(GetPixel(dc, 6, 3 + 6) == RGB(0, 0, 0) && GetPixel(dc, 6, 3) == RGB(0x33, 0x33, 0x33) && GetPixel(dc, 0, 3) != RGB(0x33, 0x33, 0x33));
+        ReleaseDC(rb, dc);
+        SendMessageW(cb, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5)); UpdateWindow(cb);   /* hot */
+        dc = GetDC(cb);
+        CHECK(GetPixel(dc, 0, 3) == RGB(0x00, 0x78, 0xD7));
+        ReleaseDC(cb, dc);
+        SendMessageW(cb, WM_MOUSELEAVE, 0, 0); UpdateWindow(cb);
+        dc = GetDC(cb);
+        CHECK(GetPixel(dc, 0, 3) == RGB(0x33, 0x33, 0x33));
+        ReleaseDC(cb, dc);
+        EnableWindow(cb, FALSE); UpdateWindow(cb);   /* disabled */
+        dc = GetDC(cb);
+        CHECK(GetPixel(dc, 0, 3) == RGB(0xCC, 0xCC, 0xCC) && GetPixel(dc, 5, 3 + 8) == RGB(0xCC, 0xCC, 0xCC));
+        ReleaseDC(cb, dc);
+        DestroyWindow(top);
+    }
+
     /* ---- BUTTON ---- */
     {
         HWND cb = CreateWindowExW(0, L"BUTTON", L"cb", WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 80, 20, d, (HMENU)400, inst, NULL);
