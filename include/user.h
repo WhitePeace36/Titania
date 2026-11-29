@@ -1,6 +1,8 @@
 /* user32/gdi32 shared definitions (Win32 window manager on Wayland) */
 #pragma once
 #include "titania.h"
+#include <string>
+#include <vector>
 
 typedef uint16_t ATOM;
 typedef struct { LONG left, top, right, bottom; } RECT;
@@ -108,6 +110,15 @@ void tt_user_on_pointer_enter(tt_window *w, bool entered);
 void tt_user_on_monitors_changed(void);
 void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int height);   /* where the compositor put a popup (screen) */
 void tt_user_on_popup_done(tt_window *w);   /* the compositor dismissed a popup */
+/* the clipboard as the Wayland selection (wayland.cpp) and its user32 side (clipboard.cpp) */
+bool tt_wl_clip_available(void);
+bool tt_wl_clip_set(const std::vector<std::string> &mimes);   /* become the selection owner (none: give it up) */
+bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms);
+void tt_user_on_clip_offer(const std::vector<std::string> &mimes);   /* event thread: someone else's selection */
+void tt_user_on_clip_send(const char *mime, int fd);                  /* event thread: write our data to fd */
+/* from native threads (no TEB): post to a window's queue, run fn(arg) on a GUI thread */
+bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
 

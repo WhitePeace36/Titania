@@ -28,6 +28,8 @@
 #include <errno.h>
 #include <math.h>
 #include "xdg-shell-client-protocol.h"
+#include <string>
+#include <vector>
 #include "viewporter-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
@@ -97,6 +99,8 @@ static struct {
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
     struct xdg_activation_v1 *activation;
+    struct wl_data_device_manager *data_device_mgr;
+    struct wl_data_device *data_device;      /* the clipboard (selection) */
     struct kde_output_order_v1 *kde_order;   /* KDE-specific: user's primary output */
     char order_first[64], order_pending[64];
     struct xkb_context *xkb;
@@ -998,8 +1002,137 @@ static const struct wl_keyboard_listener keyboard_listener = { kb_keymap, kb_ent
 
 /* ------------------------------------------------------------------ seat / registry */
 
+/* ------------------------------------------------------------------ clipboard: wl_data_device
+ *
+ * The selection is the Windows clipboard shared with every Wayland client. Offers from others
+ * (data_device.selection) are kept with their MIME types and read on demand (receive into a pipe);
+ * our own selection is a wl_data_source offering the MIME types user32 derived from its formats,
+ * and the data is written on the clipboard owner's thread (user32: tt_user_on_clip_send). Our own
+ * sources carry a marker type, so a selection event for our own data is not taken for a change by
+ * someone else. */
+struct clip_offer { struct wl_data_offer *offer; std::vector<std::string> mimes; };
+static std::vector<clip_offer *> clip_offers;        /* offers announced, not yet the selection or dropped */
+static clip_offer *clip_sel;                          /* the current selection (others'), or NULL */
+static struct wl_data_source *clip_source;            /* our selection */
+static char clip_marker[64];
+static clip_offer *find_offer(struct wl_data_offer *o) { for (clip_offer *c : clip_offers) if (c->offer == o) return c; return clip_sel && clip_sel->offer == o ? clip_sel : NULL; }
+static void offer_free(clip_offer *c)
+{
+    if (!c) return;
+    for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+    if (c->offer) wl_data_offer_destroy(c->offer);
+    delete c;
+}
+static void offer_offer(void *d, struct wl_data_offer *o, const char *mime) { clip_offer *c = find_offer(o); if (c) c->mimes.push_back(mime); }
+static void offer_source_actions(void *d, struct wl_data_offer *o, uint32_t a) {}
+static void offer_action(void *d, struct wl_data_offer *o, uint32_t a) {}
+static const struct wl_data_offer_listener offer_listener = { offer_offer, offer_source_actions, offer_action };
+static void dd_data_offer(void *d, struct wl_data_device *dev, struct wl_data_offer *o)
+{
+    clip_offer *c = new clip_offer{ o, {} };
+    clip_offers.push_back(c);
+    wl_data_offer_add_listener(o, &offer_listener, NULL);
+}
+static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o)
+{
+    clip_offer *c = find_offer(o);   /* drag and drop is not taken yet: refuse it */
+    if (c) wl_data_offer_accept(o, serial, NULL);
+}
+static void dd_leave(void *d, struct wl_data_device *dev) {}
+static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_t x, wl_fixed_t y) {}
+static void dd_drop(void *d, struct wl_data_device *dev) {}
+static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *o)
+{
+    tt_wl_lock();
+    clip_offer *c = o ? find_offer(o) : NULL;
+    if (c) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+    if (clip_sel && clip_sel != c) offer_free(clip_sel);
+    clip_sel = c;
+    bool ours = false;
+    if (c) for (const std::string &m : c->mimes) if (m == clip_marker) ours = true;
+    std::vector<std::string> mimes;
+    if (c && !ours) mimes = c->mimes;
+    tt_wl_unlock();
+    if (!ours) tt_user_on_clip_offer(mimes);
+}
+static const struct wl_data_device_listener data_device_listener = { dd_data_offer, dd_enter, dd_leave, dd_motion, dd_drop, dd_selection };
+
+static void source_target(void *d, struct wl_data_source *s, const char *mime) {}
+static void source_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
+{
+    if (s != clip_source || !strcmp(mime, clip_marker)) { close(fd); return; }
+    tt_user_on_clip_send(mime, fd);   /* user32 writes and closes it on the owner's thread */
+}
+static void source_cancelled(void *d, struct wl_data_source *s)
+{
+    tt_wl_lock();
+    bool cur = s == clip_source;
+    if (cur) clip_source = NULL;
+    wl_data_source_destroy(s);
+    tt_wl_unlock();
+    (void)cur;
+}
+static void source_dnd_drop(void *d, struct wl_data_source *s) {}
+static void source_dnd_finished(void *d, struct wl_data_source *s) {}
+static void source_action(void *d, struct wl_data_source *s, uint32_t a) {}
+static const struct wl_data_source_listener source_listener = { source_target, source_send, source_cancelled, source_dnd_drop, source_dnd_finished, source_action };
+
+bool tt_wl_clip_available(void) { return tt_wl_available() && wl.data_device; }
+/* become the selection owner with these MIME types (none: give the selection up) */
+bool tt_wl_clip_set(const std::vector<std::string> &mimes)
+{
+    if (!tt_wl_clip_available()) return false;
+    tt_wl_lock();
+    if (clip_source) { wl_data_source_destroy(clip_source); clip_source = NULL; }
+    if (mimes.empty()) {
+        wl_data_device_set_selection(wl.data_device, NULL, wl.last_serial);
+    } else {
+        clip_source = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        wl_data_source_add_listener(clip_source, &source_listener, NULL);
+        for (const std::string &m : mimes) wl_data_source_offer(clip_source, m.c_str());
+        wl_data_source_offer(clip_source, clip_marker);
+        wl_data_device_set_selection(wl.data_device, clip_source, wl.last_serial);
+    }
+    tt_wl_unlock();
+    flush();
+    return true;
+}
+/* read the current foreign selection in one MIME type */
+bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms)
+{
+    out.clear();
+    if (!tt_wl_clip_available()) return false;
+    int p[2];
+    tt_wl_lock();
+    if (!clip_sel || pipe2(p, O_CLOEXEC) < 0) { tt_wl_unlock(); return false; }
+    wl_data_offer_receive(clip_sel->offer, mime, p[1]);
+    tt_wl_unlock();
+    flush();
+    close(p[1]);
+    char buf[65536];
+    for (;;) {
+        struct pollfd pf = { p[0], POLLIN, 0 };
+        int r = poll(&pf, 1, timeout_ms);
+        if (r <= 0) { close(p[0]); return false; }   /* the owner does not answer */
+        ssize_t n = read(p[0], buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        out.append(buf, (size_t)n);
+    }
+    close(p[0]);
+    return true;
+}
+
+static void ensure_data_device(void)
+{
+    if (wl.data_device || !wl.seat || !wl.data_device_mgr) return;
+    snprintf(clip_marker, sizeof clip_marker, "application/x-titania-source;pid=%d", (int)getpid());
+    wl.data_device = wl_data_device_manager_get_data_device(wl.data_device_mgr, wl.seat);
+    wl_data_device_add_listener(wl.data_device, &data_device_listener, NULL);
+}
 static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
 {
+    ensure_data_device();
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !wl.pointer) {
         wl.pointer = wl_seat_get_pointer(s);
         wl_pointer_add_listener(wl.pointer, &pointer_listener, NULL);
@@ -1041,6 +1174,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     if (!strcmp(iface, wl_compositor_interface.name)) wl.compositor = BIND(wl_compositor_interface, 6);
     else if (!strcmp(iface, wl_subcompositor_interface.name)) wl.subcompositor = BIND(wl_subcompositor_interface, 1);
     else if (!strcmp(iface, wl_shm_interface.name)) wl.shm = BIND(wl_shm_interface, 1);
+    else if (!strcmp(iface, wl_data_device_manager_interface.name)) { wl.data_device_mgr = BIND(wl_data_device_manager_interface, 3); ensure_data_device(); }
     else if (!strcmp(iface, wl_seat_interface.name) && !wl.seat) { wl.seat = BIND(wl_seat_interface, 9); wl_seat_add_listener(wl.seat, &seat_listener, NULL); }
     else if (!strcmp(iface, xdg_wm_base_interface.name)) { wl.wm_base = BIND(xdg_wm_base_interface, 5); xdg_wm_base_add_listener(wl.wm_base, &wm_base_listener, NULL); }
     else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name)) wl.deco_mgr = BIND(zxdg_decoration_manager_v1_interface, 1);

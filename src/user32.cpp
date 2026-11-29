@@ -68,6 +68,7 @@
 #define WM_MOUSELEAVE 0x02A3
 #define WM_USER 0x0400
 #define TT_WM_CONFIGURE 0x7F01   /* internal: apply a Wayland configure on the owner thread */
+#define TT_WM_CALL 0x7F02        /* internal: wParam(lParam) on the receiving thread (tt_post_thread_call) */
 #define TT_WM_SENT      0x7F02   /* internal: cross-thread SendMessage */
 
 #define WS_CHILD 0x40000000
@@ -1349,6 +1350,7 @@ static WINAPI BOOL tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
         bool hw;
         if (!peek(m, h, a, b, flags & PM_REMOVE, &hw)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); handle_internal(m); continue; }
+        if (m->message == TT_WM_CALL) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
         if (hw && !hit_test_input(m, flags & PM_REMOVE)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true); continue; }   /* nowhere to go: dropped */
         if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; }
         return TRUE;
@@ -1564,6 +1566,12 @@ void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, 
     queue_post(w->thread, w->hwnd, TT_WM_CONFIGURE, wp, (LPARAM)((fullscreen ? 1 : 0) | (maximized ? 2 : 0)));
     (void)activated;
 }
+bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    tt_window *w = tt_window_get(h);
+    return w && w->thread && queue_post(w->thread, h, msg, wp, lp);
+}
+bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg) { return t && queue_post(t, NULL, TT_WM_CALL, (WPARAM)fn, (LPARAM)arg); }
 void tt_user_on_close(tt_window *w) { queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF060, 0); }
 /* the compositor placed a popup (it may have slid or flipped it onto the screen): the window rectangle
  * follows, so hit-testing and drawing match what is on screen */

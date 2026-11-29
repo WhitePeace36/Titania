@@ -1,0 +1,697 @@
+/*
+ * user32: the clipboard, shared with every Wayland client through wl_data_device (wayland.cpp).
+ *
+ *  - OpenClipboard / EmptyClipboard / SetClipboardData / CloseClipboard: the data stays with the
+ *    process (HGLOBALs, HBITMAPs); CloseClipboard after a change takes the Wayland selection and
+ *    offers MIME types for the formats: text (CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT) as UTF-8 with
+ *    LF line ends, images (CF_DIB, CF_DIBV5, CF_BITMAP) as image/png and image/bmp, files (CF_HDROP)
+ *    as text/uri-list, registered formats as application/x-titania-cf;name=..., other predefined
+ *    formats as application/x-titania-cf;fmt=N. The data goes out on a writer thread from a snapshot
+ *    taken at CloseClipboard; formats set for delayed rendering (SetClipboardData(fmt, NULL)) are
+ *    rendered with WM_RENDERFORMAT on the owner's thread when someone asks.
+ *  - Someone else's selection (another program, another Titania process) appears as the formats its
+ *    MIME types stand for; GetClipboardData reads them on demand and converts (CRLF line ends,
+ *    BMP and PNG to a DIB, a CF_BITMAP from it, URIs to DROPFILES with Windows paths).
+ *  - CF_TEXT / CF_OEMTEXT / CF_UNICODETEXT and CF_DIB / CF_DIBV5 / CF_BITMAP are synthesized from
+ *    each other as on Windows. Listeners get WM_CLIPBOARDUPDATE, the viewer chain WM_DRAWCLIPBOARD.
+ *  - Without a Wayland seat (headless) the clipboard is the process's own.
+ */
+#include "user.h"
+#include <png.h>
+#include <string>
+#include <vector>
+#include <unistd.h>
+#include <wctype.h>
+
+template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
+template <class F> static F g32(const char *n) { return (F)tt_builtin_lookup("gdi32", n); }
+
+namespace {
+
+enum { CF_TEXT = 1, CF_BITMAP = 2, CF_OEMTEXT = 7, CF_DIB = 8, CF_UNICODETEXT = 13, CF_HDROP = 15, CF_LOCALE = 16, CF_DIBV5 = 17 };
+constexpr const char *MIME_UTF8 = "text/plain;charset=utf-8", *CF_PREFIX = "application/x-titania-cf;";
+
+struct clip_entry {
+    UINT fmt;
+    HANDLE data;          /* NULL: delayed rendering, or not read yet (foreign) */
+    bool synthesized = false;
+    std::string mime;     /* someone else's data in this MIME type */
+};
+pthread_mutex_t clip_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+std::vector<clip_entry> clip;
+std::vector<HWND> clip_listeners;
+std::vector<std::u16string> clip_names;   /* registered formats, 0xC000 + index */
+HWND clip_owner, clip_open_wnd, clip_viewer;
+tt_thread *clip_owner_thread;             /* renders delayed formats */
+DWORD clip_open_tid;
+DWORD clip_seq = 1;
+bool clip_changed, clip_rendering;
+bool foreign_pending; std::vector<std::string> foreign_mimes;   /* from the event thread, applied by the next call */
+
+/* ---- memory ---- */
+HANDLE global_alloc(size_t n) { return k32<HANDLE (WINAPI *)(UINT, SIZE_T)>("GlobalAlloc")(2 /* GMEM_MOVEABLE */, n ? n : 1); }
+void global_free(HANDLE h) { if (h) k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(h); }
+void *global_lock(HANDLE h) { return k32<void *(WINAPI *)(HANDLE)>("GlobalLock")(h); }
+void global_unlock(HANDLE h) { k32<BOOL (WINAPI *)(HANDLE)>("GlobalUnlock")(h); }
+size_t global_size(HANDLE h) { return k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize")(h); }
+HANDLE global_from(const void *p, size_t n)
+{
+    HANDLE g = global_alloc(n);
+    void *d = g ? global_lock(g) : nullptr;
+    if (!d) { global_free(g); return nullptr; }
+    memcpy(d, p, n);
+    global_unlock(g);
+    return g;
+}
+std::string global_bytes(HANDLE h)
+{
+    void *p = h ? global_lock(h) : nullptr;
+    if (!p) return std::string();
+    std::string s((const char *)p, global_size(h));
+    global_unlock(h);
+    return s;
+}
+void free_entry(clip_entry &e)
+{
+    if (!e.data) return;
+    if (e.fmt == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(e.data); else global_free(e.data);
+    e.data = nullptr;
+}
+
+/* ---- format names and MIME types ---- */
+std::string utf8(const std::u16string &s) { tt::U8 u((const WCHAR *)s.c_str()); return std::string(u.c_str()); }
+std::u16string utf16(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
+UINT register_name(const std::u16string &n)
+{
+    for (size_t k = 0; k < clip_names.size(); k++) {
+        const std::u16string &c = clip_names[k];
+        if (c.size() == n.size() && std::equal(c.begin(), c.end(), n.begin(), [](char16_t a, char16_t b) { return towlower(a) == towlower(b); })) return (UINT)(0xC000 + k);
+    }
+    clip_names.push_back(n);
+    return (UINT)(0xC000 + clip_names.size() - 1);
+}
+bool is_text_mime(const std::string &m) { return m == MIME_UTF8 || m == "UTF8_STRING" || m == "text/plain" || m == "STRING" || m == "TEXT" || m == "text/plain;charset=UTF-8"; }
+bool is_text(UINT f) { return f == CF_TEXT || f == CF_OEMTEXT || f == CF_UNICODETEXT; }
+bool is_image(UINT f) { return f == CF_DIB || f == CF_DIBV5 || f == CF_BITMAP; }
+/* the MIME types offered for the formats on the clipboard */
+std::vector<std::string> mimes_for(const std::vector<clip_entry> &c)
+{
+    std::vector<std::string> out;
+    bool text = false, image = false;
+    for (const clip_entry &e : c) {
+        if (e.synthesized) continue;
+        if (is_text(e.fmt)) text = true;
+        else if (is_image(e.fmt)) image = true;
+        else if (e.fmt == CF_HDROP) out.push_back("text/uri-list");
+        else if (e.fmt >= 0xC000 && e.fmt - 0xC000 < clip_names.size()) out.push_back(std::string(CF_PREFIX) + "name=" + utf8(clip_names[e.fmt - 0xC000]));
+        else if (e.fmt != CF_LOCALE) out.push_back(std::string(CF_PREFIX) + "fmt=" + std::to_string(e.fmt));
+    }
+    if (image) { out.insert(out.begin(), "image/bmp"); out.insert(out.begin(), "image/png"); }
+    if (text) for (const char *m : { "TEXT", "STRING", "text/plain", "UTF8_STRING", MIME_UTF8 }) out.insert(out.begin(), m);
+    return out;
+}
+/* the format a MIME type is the export of, and back */
+UINT format_of_mime(const std::string &m)
+{
+    if (is_text_mime(m)) return CF_UNICODETEXT;
+    if (m == "image/png" || m == "image/bmp") return CF_DIB;
+    if (m == "text/uri-list") return CF_HDROP;
+    if (!m.compare(0, strlen(CF_PREFIX), CF_PREFIX)) {
+        std::string rest = m.substr(strlen(CF_PREFIX));
+        if (!rest.compare(0, 5, "name=")) return register_name(utf16(rest.substr(5)));
+        if (!rest.compare(0, 4, "fmt=")) return (UINT)atoi(rest.c_str() + 4);
+    }
+    return 0;
+}
+
+/* ---- conversions ---- */
+std::string text_out(const std::u16string &s)   /* UTF-8 with LF line ends, up to the terminator */
+{
+    std::u16string t;
+    for (size_t i = 0; i < s.size() && s[i]; i++) { if (s[i] == u'\r' && i + 1 < s.size() && s[i + 1] == u'\n') continue; t += s[i]; }
+    return utf8(t);
+}
+std::u16string text_in(const std::string &b)    /* CRLF line ends */
+{
+    std::string s(b.c_str());   /* up to a NUL */
+    std::u16string w = utf16(s), t;
+    for (size_t i = 0; i < w.size(); i++) { if (w[i] == u'\n' && (i == 0 || w[i - 1] != u'\r')) t += u'\r'; t += w[i]; }
+    return t;
+}
+/* a packed DIB (header, colour table, bits) from a BMP file and back */
+std::string dib_from_bmp(const std::string &f) { return f.size() > 14 && f[0] == 'B' && f[1] == 'M' ? f.substr(14) : std::string(); }
+struct BIH { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, image_size; LONG xppm, yppm; DWORD used, important; };
+size_t dib_header_bytes(const std::string &dib)
+{
+    if (dib.size() < sizeof(BIH)) return 0;
+    const BIH *h = (const BIH *)dib.data();
+    size_t colors = h->used ? h->used : (h->bpp <= 8 ? (1u << h->bpp) : 0);
+    size_t masks = (h->comp == 3 /* BI_BITFIELDS */ && h->size == 40) ? 12 : 0;
+    return h->size + masks + colors * 4;
+}
+std::string bmp_from_dib(const std::string &dib)
+{
+    size_t off = 14 + dib_header_bytes(dib);
+    std::string f(14, '\0');
+    f[0] = 'B'; f[1] = 'M';
+    DWORD size = (DWORD)(14 + dib.size()), o = (DWORD)off;
+    memcpy(&f[2], &size, 4); memcpy(&f[10], &o, 4);
+    return f + dib;
+}
+/* 32-bit top-down BGRA pixels of a DIB (BI_RGB 24/32-bit and BI_BITFIELDS 32-bit); false otherwise */
+bool dib_pixels(const std::string &dib, int *w, int *h, std::vector<uint32_t> &px)
+{
+    if (dib.size() < sizeof(BIH)) return false;
+    const BIH *bh = (const BIH *)dib.data();
+    if ((bh->bpp != 24 && bh->bpp != 32) || (bh->comp != 0 && bh->comp != 3)) return false;
+    *w = bh->w; *h = bh->h < 0 ? -bh->h : bh->h;
+    size_t stride = (((size_t)*w * bh->bpp + 31) / 32) * 4, off = dib_header_bytes(dib);
+    if (*w <= 0 || *h <= 0 || dib.size() < off + stride * (size_t)*h) return false;
+    px.resize((size_t)*w * *h);
+    for (int y = 0; y < *h; y++) {
+        const BYTE *row = (const BYTE *)dib.data() + off + stride * (size_t)(bh->h < 0 ? y : *h - 1 - y);
+        for (int x = 0; x < *w; x++) {
+            const BYTE *p = row + x * (bh->bpp / 8);
+            px[(size_t)y * *w + x] = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)(bh->bpp == 32 ? p[3] : 0xFF) << 24;
+        }
+    }
+    /* a 32-bit DIB without any alpha is opaque */
+    bool any = false; for (uint32_t p : px) if (p >> 24) { any = true; break; }
+    if (!any) for (uint32_t &p : px) p |= 0xFF000000;
+    return true;
+}
+std::string dib_from_pixels(int w, int h, const std::vector<uint32_t> &px)   /* bottom-up 32-bit BI_RGB */
+{
+    BIH bh = { 40, w, h, 1, 32, 0, (DWORD)(w * h * 4), 0, 0, 0, 0 };
+    std::string d((const char *)&bh, sizeof bh);
+    d.resize(sizeof bh + (size_t)w * h * 4);
+    for (int y = 0; y < h; y++) memcpy(&d[sizeof bh + (size_t)(h - 1 - y) * w * 4], &px[(size_t)y * w], (size_t)w * 4);
+    return d;
+}
+std::string png_from_dib(const std::string &dib)
+{
+    int w, h; std::vector<uint32_t> px;
+    if (!dib_pixels(dib, &w, &h, px)) return std::string();
+    png_image img = {};
+    img.version = PNG_IMAGE_VERSION; img.width = (png_uint_32)w; img.height = (png_uint_32)h; img.format = PNG_FORMAT_BGRA;
+    png_alloc_size_t n = 0;
+    if (!png_image_write_to_memory(&img, nullptr, &n, 0, px.data(), 0, nullptr)) return std::string();
+    std::string out(n, '\0');
+    if (!png_image_write_to_memory(&img, &out[0], &n, 0, px.data(), 0, nullptr)) return std::string();
+    out.resize(n);
+    return out;
+}
+std::string dib_from_png(const std::string &f)
+{
+    png_image img = {};
+    img.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&img, f.data(), f.size())) return std::string();
+    img.format = PNG_FORMAT_BGRA;
+    std::vector<uint32_t> px((size_t)img.width * img.height);
+    if (!png_image_finish_read(&img, nullptr, px.data(), 0, nullptr)) { png_image_free(&img); return std::string(); }
+    return dib_from_pixels((int)img.width, (int)img.height, px);
+}
+/* CF_HDROP: DROPFILES { pFiles, pt, fNC, fWide } and the double-NUL list */
+std::string urilist_from_hdrop(const std::string &d)
+{
+    if (d.size() < 20) return std::string();
+    DWORD off; memcpy(&off, d.data(), 4);
+    int wide; memcpy(&wide, d.data() + 16, 4);
+    std::string out;
+    for (size_t p = off; p < d.size();) {
+        std::string path;
+        if (wide) { std::u16string w; while (p + 1 < d.size() && (d[p] || d[p + 1])) { w += (char16_t)((BYTE)d[p] | (BYTE)d[p + 1] << 8); p += 2; } p += 2; path = utf8(w); }
+        else { while (p < d.size() && d[p]) path += d[p++]; p++; }
+        if (path.empty()) break;
+        char *u = tt_win_to_unix(path.c_str());
+        if (!u) continue;
+        out += "file://";
+        for (const char *c = u; *c; c++) {
+            unsigned char ch = (unsigned char)*c;
+            if (isalnum(ch) || strchr("/-._~", ch)) out += (char)ch;
+            else { char hex[4]; snprintf(hex, sizeof hex, "%%%02X", ch); out += hex; }
+        }
+        out += "\r\n";
+        free(u);
+    }
+    return out;
+}
+std::string hdrop_from_urilist(const std::string &l)
+{
+    std::u16string files;
+    size_t p = 0;
+    while (p < l.size()) {
+        size_t e = l.find('\n', p);
+        std::string line = l.substr(p, e == std::string::npos ? std::string::npos : e - p);
+        p = e == std::string::npos ? l.size() : e + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#' || line.compare(0, 7, "file://")) continue;
+        size_t s = line.find('/', 7);   /* file://host/path */
+        if (s == std::string::npos) continue;
+        std::string path;
+        for (size_t i = s; i < line.size(); i++) {
+            if (line[i] == '%' && i + 2 < line.size()) { path += (char)strtol(line.substr(i + 1, 2).c_str(), nullptr, 16); i += 2; }
+            else path += line[i];
+        }
+        char *w = tt_unix_to_win(path.c_str());
+        if (!w) continue;
+        files += utf16(w); files += u'\0';
+        free(w);
+    }
+    if (files.empty()) return std::string();
+    files += u'\0';
+    DWORD head[5] = { 20, 0, 0, 0, 1 /* fWide */ };
+    std::string d((const char *)head, 20);
+    d.append((const char *)files.data(), files.size() * 2);
+    return d;
+}
+/* DIB bytes of an HBITMAP (GetDIBits, 32-bit) */
+std::string dib_of_bitmap(HANDLE bmp)
+{
+    struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } b = {};
+    if (!bmp || !g32<int (WINAPI *)(HANDLE, int, void *)>("GetObjectW")(bmp, sizeof b, &b) || b.width <= 0) return std::string();
+    BIH bh = { 40, b.width, b.height, 1, 32, 0, 0, 0, 0, 0, 0 };
+    std::string d((const char *)&bh, sizeof bh);
+    d.resize(sizeof bh + (size_t)b.width * b.height * 4);
+    HDC dc = u32<HDC (WINAPI *)(HWND)>("GetDC")(nullptr);
+    g32<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("GetDIBits")(dc, bmp, 0, (UINT)b.height, &d[sizeof bh], &d[0], 0);
+    u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
+    return d;
+}
+HANDLE bitmap_of_dib(const std::string &dib)
+{
+    if (dib.size() < sizeof(BIH)) return nullptr;
+    HDC dc = u32<HDC (WINAPI *)(HWND)>("GetDC")(nullptr);
+    HANDLE b = g32<HANDLE (WINAPI *)(HDC, const void *, DWORD, const void *, const void *, UINT)>("CreateDIBitmap")(dc, dib.data(), 4 /* CBM_INIT */,
+                   dib.data() + dib_header_bytes(dib), dib.data(), 0);
+    u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
+    return b;
+}
+
+clip_entry *find(UINT fmt) { for (clip_entry &e : clip) if (e.fmt == fmt) return &e; return nullptr; }
+
+/* someone else's selection replaces ours (event thread -> the next clipboard call) */
+void apply_foreign()
+{
+    if (!foreign_pending) return;
+    foreign_pending = false;
+    for (clip_entry &e : clip) free_entry(e);
+    clip.clear();
+    clip_owner = nullptr; clip_owner_thread = nullptr;
+    std::string text, image, files;
+    std::vector<std::pair<UINT, std::string>> other;
+    for (const std::string &m : foreign_mimes) {
+        if (is_text_mime(m)) { if (text.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && text != MIME_UTF8)) text = m; }
+        else if (m == "image/png" || (m == "image/bmp" && image.empty())) image = m;
+        else if (m == "text/uri-list") files = m;
+        else if (UINT f = format_of_mime(m)) other.push_back({ f, m });
+    }
+    if (!text.empty()) clip.push_back({ CF_UNICODETEXT, nullptr, false, text });
+    if (!image.empty()) clip.push_back({ CF_DIB, nullptr, false, image });
+    if (!files.empty()) clip.push_back({ CF_HDROP, nullptr, false, files });
+    for (auto &o : other) if (!find(o.first)) clip.push_back({ o.first, nullptr, false, o.second });
+}
+
+/* data for a foreign entry: read and converted on first use */
+HANDLE render_foreign(clip_entry &e)
+{
+    std::string mime = e.mime, b;
+    if (!tt_wl_clip_read(mime.c_str(), b, 2000)) return nullptr;
+    HANDLE h = nullptr;
+    if (e.fmt == CF_UNICODETEXT) { std::u16string t = text_in(b); h = global_from(t.c_str(), (t.size() + 1) * 2); }
+    else if (e.fmt == CF_DIB) { std::string d = mime == "image/png" ? dib_from_png(b) : dib_from_bmp(b); if (!d.empty()) h = global_from(d.data(), d.size()); }
+    else if (e.fmt == CF_HDROP) { std::string d = hdrop_from_urilist(b); if (!d.empty()) h = global_from(d.data(), d.size()); }
+    else h = global_from(b.data(), b.size());
+    e.data = h;
+    return h;
+}
+
+/* formats derived from others: text from text, images from images */
+HANDLE synthesize(UINT want);
+HANDLE get(UINT fmt)
+{
+    clip_entry *e = find(fmt);
+    if (e) {
+        if (!e->data && !e->mime.empty()) render_foreign(*e);
+        else if (!e->data && clip_owner && !clip_rendering) {   /* delayed rendering */
+            clip_rendering = true;
+            u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(clip_owner, 0x0305 /* WM_RENDERFORMAT */, fmt, 0);
+            clip_rendering = false;
+            e = find(fmt);
+        }
+        return e ? e->data : nullptr;
+    }
+    return synthesize(fmt);
+}
+HANDLE synthesize(UINT want)
+{
+    HANDLE out = nullptr;
+    if (is_text(want)) {
+        UINT order[3] = { CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT };
+        for (UINT from : order) {
+            if (from == want || !find(from)) continue;
+            HANDLE src = get(from);
+            std::string b = global_bytes(src);
+            if (b.empty()) continue;
+            std::u16string w = from == CF_UNICODETEXT ? std::u16string((const char16_t *)b.data(), b.size() / 2) : utf16(std::string(b.c_str()));
+            w = std::u16string(w.c_str());
+            if (want == CF_UNICODETEXT) out = global_from(w.c_str(), (w.size() + 1) * 2);
+            else { std::string a = utf8(w); out = global_from(a.c_str(), a.size() + 1); }
+            break;
+        }
+    } else if (is_image(want)) {
+        std::string dib;
+        if (find(CF_DIB) && want != CF_DIB) dib = global_bytes(get(CF_DIB));
+        else if (find(CF_DIBV5) && want != CF_DIBV5) dib = global_bytes(get(CF_DIBV5));
+        else if (find(CF_BITMAP) && want != CF_BITMAP) dib = dib_of_bitmap(get(CF_BITMAP));
+        if (dib.empty()) return nullptr;
+        if (want == CF_BITMAP) out = bitmap_of_dib(dib);
+        else if (want == CF_DIB) out = global_from(dib.data(), dib.size());
+        else {   /* CF_DIBV5: the same pixels behind a BITMAPV5HEADER */
+            int w, h; std::vector<uint32_t> px;
+            if (!dib_pixels(dib, &w, &h, px)) return nullptr;
+            BYTE v5[124] = {}; DWORD sz = 124; memcpy(v5, &sz, 4); memcpy(v5 + 4, &w, 4); LONG hh = h; memcpy(v5 + 8, &hh, 4);
+            WORD planes = 1, bpp = 32; memcpy(v5 + 12, &planes, 2); memcpy(v5 + 14, &bpp, 2);
+            DWORD masks[4] = { 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000 }, comp = 3, cs = 0x73524742 /* 'sRGB' */;
+            memcpy(v5 + 16, &comp, 4); memcpy(v5 + 40, masks, 16); memcpy(v5 + 56, &cs, 4);
+            std::string d((const char *)v5, 124);
+            d.resize(124 + (size_t)w * h * 4);
+            for (int y = 0; y < h; y++) memcpy(&d[124 + (size_t)(h - 1 - y) * w * 4], &px[(size_t)y * w], (size_t)w * 4);
+            out = global_from(d.data(), d.size());
+        }
+    } else return nullptr;
+    if (out) clip.push_back({ want, out, true, std::string() });
+    return out;
+}
+bool available(UINT fmt)
+{
+    if (find(fmt)) return true;
+    if (is_text(fmt)) return find(CF_UNICODETEXT) || find(CF_TEXT) || find(CF_OEMTEXT);
+    if (is_image(fmt)) return find(CF_DIB) || find(CF_DIBV5) || find(CF_BITMAP);
+    return false;
+}
+/* the formats EnumClipboardFormats lists: the stored ones, then the synthesized ones */
+std::vector<UINT> format_list()
+{
+    std::vector<UINT> f;
+    for (clip_entry &e : clip) if (!e.synthesized) f.push_back(e.fmt);
+    for (UINT s : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT, (UINT)CF_LOCALE, (UINT)CF_DIB, (UINT)CF_BITMAP, (UINT)CF_DIBV5 }) {
+        bool have = false; for (UINT x : f) if (x == s) have = true;
+        if (have) continue;
+        if (s == CF_LOCALE ? (find(CF_UNICODETEXT) || find(CF_TEXT) || find(CF_OEMTEXT)) && false : available(s)) f.push_back(s);
+    }
+    return f;
+}
+
+/* ---- exporting our data ---- */
+/* the bytes for a MIME type, from a snapshot of the format's data */
+struct export_item { std::string mime; UINT fmt; std::string raw; bool delayed; };
+std::vector<export_item> exports;   /* the selection we offer, prepared at CloseClipboard */
+uint64_t export_gen;
+std::string convert_out(const export_item &x)
+{
+    if (is_text_mime(x.mime)) {
+        if (x.fmt == CF_UNICODETEXT) return text_out(std::u16string((const char16_t *)x.raw.data(), x.raw.size() / 2));
+        return text_out(utf16(std::string(x.raw.c_str())));
+    }
+    if (x.mime == "image/bmp") return bmp_from_dib(x.raw);
+    if (x.mime == "image/png") return png_from_dib(x.raw);
+    if (x.mime == "text/uri-list") return urilist_from_hdrop(x.raw);
+    return x.raw;
+}
+/* the raw bytes of a format for export (CF_BITMAP and CF_DIBV5 become a DIB) */
+std::string raw_of(UINT fmt, UINT *as)
+{
+    *as = fmt;
+    if (is_image(fmt)) {
+        std::string d;
+        if (find(CF_DIB) && find(CF_DIB)->data) d = global_bytes(find(CF_DIB)->data);
+        else if (find(CF_DIBV5) && find(CF_DIBV5)->data) d = global_bytes(find(CF_DIBV5)->data);
+        else if (find(CF_BITMAP) && find(CF_BITMAP)->data) d = dib_of_bitmap(find(CF_BITMAP)->data);
+        *as = CF_DIB;
+        return d;
+    }
+    if (is_text(fmt)) {
+        for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (find(t) && find(t)->data) { *as = t; return global_bytes(find(t)->data); }
+        return std::string();
+    }
+    clip_entry *e = find(fmt);
+    return e && e->data ? global_bytes(e->data) : std::string();
+}
+void prepare_exports()
+{
+    exports.clear();
+    export_gen++;
+    for (const std::string &m : mimes_for(clip)) {
+        UINT fmt = format_of_mime(m), as = fmt;
+        clip_entry *e = nullptr;
+        if (is_text(fmt)) { for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (!e) e = find(t); }
+        else if (is_image(fmt)) { for (UINT t : { (UINT)CF_DIB, (UINT)CF_DIBV5, (UINT)CF_BITMAP }) if (!e) e = find(t); }
+        else e = find(fmt);
+        if (!e) continue;
+        export_item x{ m, e->fmt, std::string(), !e->data };
+        if (e->data) x.raw = raw_of(e->fmt, &as), x.fmt = as;
+        exports.push_back(x);
+    }
+}
+struct writer_job { int fd; std::string bytes; export_item item; bool convert; };
+void *writer(void *p)
+{
+    writer_job *j = (writer_job *)p;
+    std::string b = j->convert ? convert_out(j->item) : j->bytes;
+    size_t done = 0;
+    while (done < b.size()) { ssize_t n = write(j->fd, b.data() + done, b.size() - done); if (n < 0 && errno == EINTR) continue; if (n <= 0) break; done += (size_t)n; }
+    close(j->fd);
+    delete j;
+    return nullptr;
+}
+void start_writer(int fd, const export_item &x)
+{
+    writer_job *j = new writer_job{ fd, std::string(), x, true };
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &a, writer, j)) { close(fd); delete j; }
+    pthread_attr_destroy(&a);
+}
+/* a delayed format, on the owner's thread: WM_RENDERFORMAT, then the snapshot */
+struct delayed_job { int fd; std::string mime; uint64_t gen; };
+void render_delayed(void *p)
+{
+    delayed_job *j = (delayed_job *)p;
+    export_item x{ j->mime, 0, std::string(), false };
+    {
+        tt::ScopedLock l(clip_lock);
+        if (j->gen == export_gen) {
+            for (export_item &e : exports) if (e.mime == j->mime) x = e;
+            HANDLE h = get(x.fmt);
+            UINT as;
+            if (h) { x.raw = raw_of(x.fmt, &as); x.fmt = as; }
+        }
+    }
+    start_writer(j->fd, x);
+    delete j;
+}
+
+void notify_listeners()
+{
+    std::vector<HWND> l; HWND viewer;
+    { tt::ScopedLock lk(clip_lock); l = clip_listeners; viewer = clip_viewer; }
+    for (HWND h : l) tt_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+    if (viewer && tt_window_get(viewer)) tt_post_native(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, 0, 0);
+}
+
+}   // namespace
+
+/* event thread: someone else's selection (empty: none). Applied by the next clipboard call. */
+void tt_user_on_clip_offer(const std::vector<std::string> &mimes)
+{
+    {
+        tt::ScopedLock l(clip_lock);
+        foreign_pending = true;
+        foreign_mimes = mimes;
+        clip_seq++;
+    }
+    notify_listeners();
+}
+/* event thread: our selection is asked for in a MIME type; fd is written and closed by a writer
+ * thread, delayed formats are rendered on the owner's thread first */
+void tt_user_on_clip_send(const char *mime, int fd)
+{
+    tt::ScopedLock l(clip_lock);
+    for (export_item &x : exports) {
+        if (x.mime != mime) continue;
+        if (!x.delayed) { start_writer(fd, x); return; }
+        if (clip_owner_thread && tt_post_thread_call(clip_owner_thread, render_delayed, new delayed_job{ fd, mime, export_gen })) return;
+        break;
+    }
+    close(fd);
+}
+
+static WINAPI BOOL tt_OpenClipboard(HWND h)
+{
+    DWORD me = k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")();
+    tt::ScopedLock l(clip_lock);
+    if (clip_open_tid && clip_open_tid != me) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
+    apply_foreign();
+    clip_open_tid = me; clip_open_wnd = h;
+    return TRUE;
+}
+static WINAPI BOOL tt_CloseClipboard(void)
+{
+    bool changed;
+    std::vector<std::string> mimes;
+    {
+        tt::ScopedLock l(clip_lock);
+        if (!clip_open_tid) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return FALSE; }
+        clip_open_tid = 0; clip_open_wnd = nullptr;
+        changed = clip_changed; clip_changed = false;
+        if (changed) {
+            clip_owner_thread = tt_ensure_thread();
+            prepare_exports();
+            for (export_item &x : exports) mimes.push_back(x.mime);
+        }
+    }
+    if (changed) { tt_wl_clip_set(mimes); notify_listeners(); }
+    return TRUE;
+}
+static WINAPI BOOL tt_EmptyClipboard(void)
+{
+    tt::ScopedLock l(clip_lock);
+    if (!clip_open_tid) { tt_set_last_error(1418); return FALSE; }
+    apply_foreign();
+    if (clip_owner && clip_owner != clip_open_wnd && tt_window_get(clip_owner))
+        u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(clip_owner, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
+    for (clip_entry &e : clip) free_entry(e);
+    clip.clear();
+    clip_owner = clip_open_wnd; clip_seq++; clip_changed = true;
+    return TRUE;
+}
+static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
+{
+    tt::ScopedLock l(clip_lock);
+    if (!clip_open_tid && !clip_rendering) { tt_set_last_error(1418); return nullptr; }
+    if (!fmt) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return nullptr; }
+    apply_foreign();
+    /* a format set again replaces the old data; synthesized copies of others go */
+    for (size_t k = 0; k < clip.size();) {
+        clip_entry &e = clip[k];
+        if (e.fmt == fmt || (e.synthesized && ((is_text(fmt) && is_text(e.fmt)) || (is_image(fmt) && is_image(e.fmt))))) {
+            if (e.data != h) free_entry(e);
+            clip.erase(clip.begin() + (long)k);
+        } else k++;
+    }
+    clip.push_back({ fmt, h, false, std::string() });
+    clip_seq++;
+    if (!clip_rendering) clip_changed = true;
+    return h;
+}
+static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
+{
+    tt::ScopedLock l(clip_lock);
+    if (!clip_open_tid) { tt_set_last_error(1418); return nullptr; }
+    apply_foreign();
+    HANDLE h = get(fmt);
+    if (!h) tt_set_last_error(0);
+    return h;
+}
+static WINAPI BOOL tt_IsClipboardFormatAvailable(UINT fmt) { tt::ScopedLock l(clip_lock); apply_foreign(); return available(fmt); }
+static WINAPI int tt_CountClipboardFormats(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return (int)format_list().size(); }
+static WINAPI UINT tt_EnumClipboardFormats(UINT fmt)
+{
+    tt::ScopedLock l(clip_lock);
+    tt_set_last_error(0);
+    if (!clip_open_tid) { tt_set_last_error(1418); return 0; }
+    apply_foreign();
+    std::vector<UINT> f = format_list();
+    if (!fmt) return f.empty() ? 0 : f[0];
+    for (size_t k = 0; k + 1 < f.size(); k++) if (f[k] == fmt) return f[k + 1];
+    return 0;
+}
+static WINAPI int tt_GetPriorityClipboardFormat(UINT *list, int n)
+{
+    tt::ScopedLock l(clip_lock);
+    apply_foreign();
+    if (format_list().empty()) return 0;
+    for (int i = 0; list && i < n; i++) if (available(list[i])) return (int)list[i];
+    return -1;
+}
+static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
+{
+    if (!count) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    tt::ScopedLock l(clip_lock);
+    apply_foreign();
+    std::vector<UINT> f = format_list();
+    *count = (UINT)f.size();
+    if (f.size() > n || (!out && !f.empty())) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
+    for (size_t k = 0; k < f.size(); k++) out[k] = f[k];
+    return TRUE;
+}
+static WINAPI UINT tt_RegisterClipboardFormatW(LPCWSTR name)
+{
+    if (!name || !*name) { tt_set_last_error(87); return 0; }
+    tt::ScopedLock l(clip_lock);
+    return register_name((const char16_t *)name);
+}
+static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name) { if (!name) { tt_set_last_error(87); return 0; } tt::U16 w(name); return tt_RegisterClipboardFormatW(w.c_str()); }
+static WINAPI int tt_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int n)
+{
+    tt::ScopedLock l(clip_lock);
+    if (fmt < 0xC000 || fmt - 0xC000 >= clip_names.size() || !buf || n <= 0) { tt_set_last_error(87); return 0; }
+    const std::u16string &s = clip_names[fmt - 0xC000];
+    int len = (int)s.size() < n - 1 ? (int)s.size() : n - 1;
+    memcpy(buf, s.data(), (size_t)len * 2); buf[len] = 0;
+    return len;
+}
+static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
+{
+    WCHAR w[256];
+    if (!tt_GetClipboardFormatNameW(fmt, w, 256) || !buf || n <= 0) return 0;
+    tt_utf16_to_utf8(w, -1, buf, n);
+    return (int)strlen(buf);
+}
+static WINAPI DWORD tt_GetClipboardSequenceNumber(void) { tt::ScopedLock l(clip_lock); return clip_seq; }
+static WINAPI HWND tt_GetClipboardOwner(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_owner; }
+static WINAPI HWND tt_GetOpenClipboardWindow(void) { tt::ScopedLock l(clip_lock); return clip_open_wnd; }
+static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    tt::ScopedLock l(clip_lock);
+    for (HWND x : clip_listeners) if (x == h) return TRUE;
+    clip_listeners.push_back(h);
+    return TRUE;
+}
+static WINAPI BOOL tt_RemoveClipboardFormatListener(HWND h)
+{
+    tt::ScopedLock l(clip_lock);
+    for (size_t k = 0; k < clip_listeners.size(); k++) if (clip_listeners[k] == h) { clip_listeners.erase(clip_listeners.begin() + (long)k); return TRUE; }
+    tt_set_last_error(87);
+    return FALSE;
+}
+/* the clipboard viewer chain (pre-Vista API): the first viewer gets WM_DRAWCLIPBOARD and passes it on */
+static WINAPI HWND tt_SetClipboardViewer(HWND h)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(1400); return nullptr; }
+    HWND prev;
+    { tt::ScopedLock l(clip_lock); prev = clip_viewer; clip_viewer = h; }
+    u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(h, 0x0308 /* WM_DRAWCLIPBOARD */, 0, 0);
+    return prev;
+}
+static WINAPI HWND tt_GetClipboardViewer(void) { tt::ScopedLock l(clip_lock); return clip_viewer; }
+static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
+{
+    HWND first;
+    {
+        tt::ScopedLock l(clip_lock);
+        first = clip_viewer;
+        if (remove == clip_viewer) clip_viewer = next;
+    }
+    if (!first || !tt_window_get(first) || first == remove) return FALSE;
+    return (BOOL)u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(first, 0x030D /* WM_CHANGECBCHAIN */, (WPARAM)remove, (LPARAM)next);
+}
+
+TT_EXPORTS("user32", user32_clipboard,
+    TT_X(OpenClipboard), TT_X(CloseClipboard), TT_X(EmptyClipboard), TT_X(SetClipboardData), TT_X(GetClipboardData),
+    TT_X(IsClipboardFormatAvailable), TT_X(CountClipboardFormats), TT_X(EnumClipboardFormats), TT_X(RegisterClipboardFormatW),
+    TT_X(RegisterClipboardFormatA), TT_X(GetClipboardFormatNameW), TT_X(GetClipboardFormatNameA), TT_X(GetClipboardSequenceNumber),
+    TT_X(GetClipboardOwner), TT_X(GetOpenClipboardWindow), TT_X(AddClipboardFormatListener), TT_X(GetClipboardViewer), TT_X(RemoveClipboardFormatListener),
+    TT_X(SetClipboardViewer), TT_X(ChangeClipboardChain), TT_X(GetPriorityClipboardFormat), TT_X(GetUpdatedClipboardFormats))

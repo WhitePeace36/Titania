@@ -219,6 +219,14 @@ to step host frames with their DWARF CFI (roadmap).
   non-client area), WM_PARENTNOTIFY, WM_MOUSEACTIVATE (MA_* activate the toplevel and may eat the
   click), WM_SETCURSOR before every message (DefWindowProc asks the parent, then sets the class or
   sizing cursor; only cursor changes reach `wp_cursor_shape`/the cursor surface).
+- **Clipboard** (`src/clipboard.cpp`, `wl_data_device` in `src/wayland.cpp`): the Windows clipboard is the
+  Wayland selection. Our formats are offered as MIME types (UTF-8 text with LF, `image/png` and
+  `image/bmp` for DIBs and bitmaps, `text/uri-list` for CF_HDROP, `application/x-titania-cf;...` for
+  registered and other formats); a writer thread serves them from a snapshot taken at CloseClipboard,
+  delayed formats are rendered with WM_RENDERFORMAT on the owner's thread. Others' selections read on
+  demand and convert back (CRLF, DIBs from PNG/BMP, DROPFILES with Windows paths). A marker type tells
+  our own selection apart. Setting the selection needs the compositor's keyboard focus (its serial);
+  without a seat (headless Weston) the clipboard stays inside the process.
 - **File dialogs** (`src/portal.cpp`, `src/comdlg.cpp`) are the desktop's own, through
   xdg-desktop-portal's FileChooser over D-Bus (libdbus opened at run time). The calling thread keeps
   dispatching its messages while the dialog is up and the owner window is disabled, as a modal
