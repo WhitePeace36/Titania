@@ -497,6 +497,23 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww)
     int ax = x < 0 ? 0 : x >= pw ? pw - 1 : x, ay = y < 0 ? 0 : y >= ph ? ph - 1 : y;
     struct xdg_positioner *pos = xdg_wm_base_create_positioner(wl.wm_base);
     xdg_positioner_set_size(pos, ww->app_w > 0 ? ww->app_w : 1, ww->app_h > 0 ? ww->app_h : 1);
+    /* a drop-down right below its owner (a combo box's list, a menu bar's menu): anchored to the
+     * owner's rectangle, so a flip for lack of room puts it above the owner instead of over it */
+    if (ww->grab && ww->win->owner) {
+        typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
+        static gwr_t gwr = (gwr_t)tt_builtin_lookup("user32", "GetWindowRect");
+        RECT o;
+        if (gwr && gwr(ww->win->owner, &o)) {
+            int ox = o.left - pr.left, oy = o.top - pr.top, ow = o.right - o.left, oh = o.bottom - o.top;
+            if (abs(x - ox) <= 4 && abs(y - (oy + oh)) <= 4 && ow > 0 && oh > 0 && ox >= 0 && oy >= 0 && ox + ow <= pw && oy + oh <= ph) {
+                xdg_positioner_set_anchor_rect(pos, ox, oy, ow, oh);
+                xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
+                xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+                xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
+                return pos;
+            }
+        }
+    }
     xdg_positioner_set_anchor_rect(pos, ax, ay, 1, 1);
     xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
     xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
