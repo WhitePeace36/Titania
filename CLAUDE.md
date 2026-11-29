@@ -28,8 +28,11 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
 
 ## Threads
 - Native threads (pthreads without a TEB) must never call Windows-facing functions that touch
-  the TEB (`SetLastError` etc.). To signal an event from one: lock `tt_sync_lock`, set
-  `signaled`, call `tt_signal_object_locked`, unlock.
+  the TEB (`SetLastError` etc.). Kernel objects have per-object locks (no global lock). To
+  signal an event from one: `tt_event_set(o)` (`tt_event_reset(o)` to clear it). Any other
+  state change that may satisfy waiters: `tt_obj_lock(o)`, change the state,
+  `tt_obj_wake_locked(o)`, `tt_obj_unlock(o)` (shared objects: `tt_shobj_lock` around the state
+  change, see `include/titania.h`). Never write `tt_evs(o)->signaled` etc. without the object lock.
 
 ## ms_abi performance
 - An `ms_abi` function that may call SysV code spills xmm6–15 in its prologue. Route rare slow

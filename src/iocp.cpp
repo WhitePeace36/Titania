@@ -86,7 +86,7 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
     HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
     if (ev) {
         tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
-        if (e) { pthread_mutex_lock(&tt_sync_lock); tt_event_set_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); }
+        if (e) tt_event_set(e.get());
     }
     if (o && o->port && !no_port && !(sync_success && (o->port_flags & 1))) tt_iocp_post(o->port, o->port_key, ov, status, bytes);
 }

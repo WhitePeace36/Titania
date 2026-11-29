@@ -291,6 +291,7 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
         && ffmpeg -loglevel error -y -i xwma.wma -map 0:a -c copy -f data xwma.raw)
     run "xaudio2 xWMA and XMA2 (FFmpeg: packet tables, play and loop regions, format checks)" "XAUDIO2 XWMA OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe xwma
 else skip "xaudio2 xWMA" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env TITANIA_STRICT=1 ../titania sync.exe 3
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]

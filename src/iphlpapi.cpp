@@ -640,7 +640,7 @@ void complete_waiters(std::vector<OV_ *> &w)
 {
     for (OV_ *ov : w) {
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_RELEASE);
-        if (ov->hEvent) { tt::Ref e = tt::handle(ov->hEvent, TT_OBJ_EVENT); if (e) { pthread_mutex_lock(&tt_sync_lock); tt_event_set_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); } }
+        if (ov->hEvent) { tt::Ref e = tt::handle(ov->hEvent, TT_OBJ_EVENT); if (e) tt_event_set(e.get()); }
     }
     w.clear();
 }

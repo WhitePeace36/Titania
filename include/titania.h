@@ -351,7 +351,10 @@ typedef struct tt_thread {
     void **tls_blocks;              /* PE static TLS blocks */
     int tls_count;
     void *exit_jmp;                 /* sigjmp_buf* for ExitThread */
-    struct tt_apc *apcs;            /* queued user APCs */
+    struct tt_apc *apcs;            /* queued user APCs (apc_lock) */
+    uint32_t apc_lock;              /* tt_lock word: the APC queue (native threads queue APCs too) */
+    uint32_t wake_sleeping;         /* 1 while blocked on wake_seq in a wait: wakers skip the futex call otherwise */
+    struct tt_object *owned_mutexes;   /* mutexes this thread owns: abandoned when it exits (sync.cpp) */
     int in_alertable;
     void *stack_base, *stack_limit;
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
@@ -446,7 +449,7 @@ void __attribute__((noreturn)) tt_exit_process(int code);
 enum tt_obj_type { TT_OBJ_FREE, TT_OBJ_FILE, TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE, TT_OBJ_THREAD,
                    TT_OBJ_FIND, TT_OBJ_MAPPING, TT_OBJ_PROCESS, TT_OBJ_TIMER, TT_OBJ_IOCP, TT_OBJ_KEY, TT_OBJ_SOCKET,
                    TT_OBJ_CUSTOM /* data + destroy callback: snapshots, power requests, ... */ };
-struct tt_waiter_list { tt_thread **v; int n, cap; };
+struct tt_wait_entry;   /* a waiting thread's link on one object (sync.cpp) */
 /* waitable state: in the object, or in a shared page (shobj.cpp) with the same layout */
 struct tt_event_state { bool manual, signaled; };
 struct tt_mutex_state { pid_t owner; DWORD recursion; bool abandoned; };
@@ -455,7 +458,10 @@ typedef struct tt_object {
     int type;
     int refs;
     char *name;
-    struct tt_waiter_list waiters;
+    /* per-object lock: guards the waitable state and the waiter list (tt_obj_lock; sync.cpp) */
+    uint32_t lock;
+    struct tt_wait_entry *wait_head, *wait_tail;   /* waiters, oldest first */
+    struct tt_object *own_next, *own_prev;         /* mutexes: the owner thread's owned_mutexes list */
     union {
         struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp) */
         struct tt_event_state event;
@@ -495,14 +501,24 @@ static inline struct tt_sem_state *tt_sms(tt_object *o) { return o->sh ? &o->sh-
 void tt_shobj_lock(tt_object *o);             /* no-op for process-local objects */
 void tt_shobj_unlock(tt_object *o);
 void tt_shobj_notify(tt_object *o);           /* bump the shared futex: other processes re-check */
-bool tt_shobj_promote(tt_object *o);          /* under tt_sync_lock: move the state into a memfd page */
+bool tt_shobj_promote(tt_object *o);          /* under tt_obj_lock(o): move the state into a memfd page */
 tt_object *tt_shobj_attach(int fd);           /* an inherited object: map its page */
 void tt_shobj_destroy(tt_object *o);
 /* named events/mutexes/semaphores: init holds the initial state; *existed tells ERROR_ALREADY_EXISTS */
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err);
 /* named pagefile-backed sections: returns an fd (size from the creator) or -1 with *err */
 int tt_named_section(const char *name, uint64_t size, bool create, bool *existed, uint64_t *out_size, DWORD *err);
-void tt_event_set_locked(tt_object *o);       /* SetEvent under tt_sync_lock (local or shared) */
+/* Waitable-object locking (sync.cpp). Every object has its own lock; there is no global lock.
+ * A state change that may satisfy waiters is: tt_obj_lock(o); tt_shobj_lock(o); change the
+ * state; tt_obj_wake_locked(o); tt_shobj_unlock(o); tt_shobj_notify(o) if shared; tt_obj_unlock(o).
+ * tt_obj_wake_locked hands the object to waiting threads directly (exact Windows wake
+ * semantics). All of this is plain futex code: native threads without a TEB may call it. */
+void tt_obj_lock(tt_object *o);
+void tt_obj_unlock(tt_object *o);
+void tt_obj_wake_locked(tt_object *o);
+void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
+void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
+void tt_event_set_locked(tt_object *o);       /* legacy name of tt_event_set: needs no lock held */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
 /* no-suspend regions: SuspendThread does not stop a thread while it holds Titania locks a
  * suspender may need (the memory table: a sampling profiler calls VirtualQuery while its target
@@ -539,9 +555,9 @@ bool tt_handle_close(HANDLE h);
 HANDLE tt_std_handle(int fd);
 DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable);
 DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));
+DWORD tt_wait_single(HANDLE h, DWORD timeout_ms, bool alertable);   /* NtWaitForSingleObject: pseudo handles too */
 void tt_thread_wake(tt_thread *t);
-void tt_signal_object_locked(tt_object *o);
-extern pthread_mutex_t tt_sync_lock;
+extern pthread_mutex_t tt_sync_lock;          /* legacy (audio.cpp): guards nothing any more, see tt_obj_lock */
 void tt_thread_finished(tt_thread *t);
 
 /* ---- child processes (spawn.cpp) ----

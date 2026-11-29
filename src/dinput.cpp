@@ -472,9 +472,7 @@ DWORD Device::pov_value(int i) const
 void Device::signal_locked()
 {
     if (!notify) return;
-    pthread_mutex_lock(&tt_sync_lock);
-    tt_event_set_locked(notify);
-    pthread_mutex_unlock(&tt_sync_lock);
+    tt_event_set(notify);
 }
 /* an object changed: update the formatted state and the buffer; di_lock held */
 void Device::put(int obj, DWORD value, bool rel_delta)

@@ -90,9 +90,7 @@ void fire(size_t i)
 {
     tt_object *ev = watches[i].event;
     watches.erase(watches.begin() + (long)i);
-    pthread_mutex_lock(&tt_sync_lock);
-    tt_event_set_locked(ev);
-    pthread_mutex_unlock(&tt_sync_lock);
+    tt_event_set(ev);
     tt_object_release(ev);
 }
 void notify(Key *k, DWORD what)

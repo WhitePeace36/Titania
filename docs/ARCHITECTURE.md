@@ -114,15 +114,44 @@ to step host frames with their DWARF CFI (roadmap).
   InitOnce, SLists) are futex code on the caller's memory, as on Windows. There is no global
   lock and no server.
 - **Kernel objects** (events, mutexes with recursion and abandonment, semaphores, waitable
-  timers, threads) use one process-wide lock plus a per-thread futex wake word.
-  `WaitForMultipleObjects` wait-any/wait-all, alertable waits and APCs are exact. The same
-  wake word serves message queues, so `MsgWaitForMultipleObjects` is exact rather than
-  polled.
-- **ntsync backend (planned).** Linux ≥ 6.14 ships `/dev/ntsync`, which implements NT
-  semantics in the kernel (Wine 11 uses it). The object layer is built so each event, mutex
-  and semaphore can be backed by an ntsync object fd, with `NTSYNC_IOC_WAIT_ANY/ALL` and a
-  per-thread alert event for APCs. The futex path remains the fallback. This removes the
-  global lock from kernel-object waits.
+  timers, threads, processes) have **per-object locks**: a 3-state futex word in each object
+  guards its state and its FIFO list of waiters. Calls on different objects never share a lock
+  or a cache line (objects and thread blocks are 64-byte aligned), so they scale with threads.
+  - *Waiting.* A thread puts a wait entry (on its stack) on each object's list and sleeps on
+    its own futex wake word. The fast paths do not queue: `WaitForSingleObject` on a signaled
+    or clearly unsignaled object is one lock or none (~7 ns).
+  - *Signalling hands objects over* like the NT dispatcher: `SetEvent`, `ReleaseSemaphore`,
+    `ReleaseMutex` and thread/process exit walk the waiters oldest first, claim each one's wait
+    block with a CAS, consume the object for it (auto-reset, count, ownership) and wake it. An
+    auto-reset event or a semaphore unit wakes exactly one thread, `PulseEvent` releases exactly
+    the threads waiting at that moment, and a woken thread never finds its object stolen. The
+    same CAS decides between an object, a timeout, an APC and message-queue input, so exactly
+    one outcome wins.
+  - *Wait-all* takes the locks of all its objects in address order, checks and consumes them
+    together (all or none). A signaller holds only its own object's lock and trylocks the
+    others; when a trylock fails it wakes the waiter to retry under its own ordered locking, so
+    no thread ever blocks on a lock out of order.
+  - *Mutexes* sit on their owner thread's list and are abandoned when it exits: waiters get
+    `WAIT_ABANDONED` at once.
+  - *SignalObjectAndWait* locks both objects and queues the waiter before the signal becomes
+    visible, so a `PulseEvent` provoked by the signal always reaches it.
+  - *Spinning before sleeping* (beyond Windows): a waiter about to sleep first watches its wait
+    block for up to 20 µs (`TITANIA_WAIT_SPIN_US`, 0 disables). When the object comes within
+    that window (thread ping-pong, job queues, a short hand-off chain on a mutex) neither side
+    pays a context switch and the signaller skips the futex wake: an event round trip between
+    two threads is 0.3 µs instead of 11 µs. Adaptive per thread: after 4 fruitless spins in a
+    row it only probes every 16th wait, so long waits (idle workers) cost ~1 µs each.
+  - Everything is plain futex code: native threads without a TEB (audio, input, the process
+    monitor, the shared-object relay) signal objects with `tt_event_set` or
+    `tt_obj_lock`/`tt_obj_wake_locked`/`tt_obj_unlock`. The per-thread wake word also serves
+    message queues, so `MsgWaitForMultipleObjects` is exact rather than polled.
+  - Objects shared with other processes (§15) keep their state in a page under a
+    process-shared lock taken after the local object lock; a relay thread runs the same wake
+    logic for changes made elsewhere.
+- **ntsync backend (optional, not built).** Linux ≥ 6.14 ships `/dev/ntsync`, which implements NT
+  semantics in the kernel (Wine 11 uses it). It would replace the futex fast paths with an
+  ioctl per call (a syscall where Titania now needs none), so it only pays for cross-process
+  objects; the per-object locks above already remove the global lock it was meant to remove.
 
 ## 6. Window manager on Wayland (`src/user32.cpp`, `src/wayland.cpp`)
 
@@ -541,8 +570,8 @@ Measured on a 2-vCPU VM (see `tests/bench.c`; VM noise is ±20%):
 | `AcquireSRWLockExclusive`+`Release` | ~19 ns |
 | `QueryPerformanceCounter` | ~25–31 ns |
 | `TlsGetValue` | ~1.5 ns |
-| `WaitForSingleObject` on a signaled event | ~70–80 ns |
-| event ping-pong between two threads | ~27–29 µs (two context switches on the VM) |
+| `WaitForSingleObject` on a signaled event | ~7 ns (6-vCPU VM, per-object locks; BENCHMARKS.md) |
+| event ping-pong between two threads | ~0.3 µs (6-vCPU VM, spin before sleep; 11 µs with two context switches) |
 | `CreateThread` + join | ~53–71 µs |
 
 Design choices that matter more than microbenchmarks:
@@ -552,8 +581,7 @@ Design choices that matter more than microbenchmarks:
 - **Fast-path hygiene** for the MS ABI (§2) and in-place futex primitives.
 - **Coalesced mouse moves** and per-thread wake words (no polling loops).
 
-Roadmap items with expected impact: ntsync backend (contended kernel-object waits),
-io_uring-backed overlapped I/O and IOCP (asset streaming), TSC-based
+Roadmap items with expected impact: io_uring-backed overlapped I/O and IOCP (asset streaming), TSC-based
 `QueryPerformanceCounter` (~8 ns), per-device Vulkan dispatch (§8), and a game-tuned heap
 behind `HeapAlloc`.
 

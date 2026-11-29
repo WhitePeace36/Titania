@@ -13,7 +13,7 @@
  *  - bWatchSubtree watches every subdirectory, also ones created or moved in later.
  *  - Renames inside the tree pair IN_MOVED_FROM/IN_MOVED_TO into RENAMED_OLD/RENAMED_NEW; a move
  *    out of or into the tree is a REMOVED or an ADDED.
- *  - The watcher thread is native (no TEB): it only touches tt_sync_lock, ports and APC queues.
+ *  - The watcher thread is native (no TEB): it only signals objects (tt_event_set), ports and APC queues.
  */
 #include "titania.h"
 #include <dirent.h>
@@ -153,9 +153,7 @@ static void signal_locked(tt_dirwatch *w)
 {
     if (w->signaled) { w->again = true; return; }
     w->signaled = true;
-    pthread_mutex_lock(&tt_sync_lock);
-    tt_event_set_locked(w->event);
-    pthread_mutex_unlock(&tt_sync_lock);
+    tt_event_set(w->event);
 }
 
 static void push_locked(tt_dirwatch *w, DWORD act, DWORD need, const std::string &rel, const char *name)
@@ -376,9 +374,7 @@ static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)
     if (w->again) w->again = false;   /* changed again since the last wait: stays signaled */
     else {
         w->signaled = false;
-        pthread_mutex_lock(&tt_sync_lock);
-        tt_evs(w->event)->signaled = false;
-        pthread_mutex_unlock(&tt_sync_lock);
+        tt_event_reset(w->event);
     }
     pthread_mutex_unlock(&dw_lock);
     return TRUE;

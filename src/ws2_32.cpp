@@ -304,9 +304,7 @@ static void defer_release(tt_object *o)
 }
 static void signal_event(tt_object *ev)
 {
-    pthread_mutex_lock(&tt_sync_lock);
-    tt_event_set_locked(ev);
-    pthread_mutex_unlock(&tt_sync_lock);
+    tt_event_set(ev);
 }
 /* s->m held: register the readiness this socket needs now */
 static void update_interest(tt_sock *s)

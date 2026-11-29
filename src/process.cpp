@@ -513,7 +513,9 @@ static void thread_list_remove(tt_thread *t)
 
 static tt_thread *thread_alloc(void)
 {
-    tt_thread *t = ((tt_thread*)calloc(1, sizeof *t));
+    size_t sz = (sizeof(tt_thread) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
+    tt_thread *t = (tt_thread *)aligned_alloc(64, sz);
+    memset(t, 0, sz);
     t->teb = ((uint8_t*)mmap(NULL, TEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;

@@ -10,7 +10,7 @@
  * inheriting handles beyond the three standard ones is not supported.
  *
  * Process handles wrap a pidfd. One native thread waits on all pidfds with epoll and signals the
- * process object when the child ends (tt_sync_lock + tt_signal_object_locked: it has no TEB).
+ * process object when the child ends (tt_obj_lock + tt_obj_wake_locked: plain futex code, it has no TEB).
  *
  * Job objects keep their member processes; KILL_ON_JOB_CLOSE terminates them when the last job
  * handle closes; TerminateJobObject terminates them all. Resource limits are recorded, not enforced.
@@ -86,9 +86,9 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
     }
     case TT_OBJ_MAPPING: src = o->u.mapping.fd; e->a = o->u.mapping.size; e->b = o->u.mapping.prot; break;
     case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: {
-        pthread_mutex_lock(&tt_sync_lock);
+        tt_obj_lock(o.get());
         bool ok = tt_shobj_promote(o.get());
-        pthread_mutex_unlock(&tt_sync_lock);
+        tt_obj_unlock(o.get());
         if (ok) src = o->sh->fd;
         break;
     }
@@ -214,11 +214,11 @@ static void *monitor_main(void *)
             epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, o->u.process.pidfd, NULL);
             DWORD code = exit_code_of(o, &si, have);
             TT_TRACE("child %d ended: exit code %#x%s\n", (int)o->u.process.pid, code, have && si.si_code != CLD_EXITED ? " (signal)" : "");
-            pthread_mutex_lock(&tt_sync_lock);
+            tt_obj_lock(o);
             o->u.process.status = code;
             o->u.process.exited = true;
-            tt_signal_object_locked(o);
-            pthread_mutex_unlock(&tt_sync_lock);
+            tt_obj_wake_locked(o);
+            tt_obj_unlock(o);
             jobs_process_exited(o, code);
             tt_object_release(o);   /* the monitor's reference */
         }
@@ -490,9 +490,9 @@ static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
     if (h == (HANDLE)(LONG_PTR)-1) { *code = STILL_ACTIVE_; return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    pthread_mutex_lock(&tt_sync_lock);
+    tt_obj_lock(o.get());
     *code = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
-    pthread_mutex_unlock(&tt_sync_lock);
+    tt_obj_unlock(o.get());
     return TRUE;
 }
 /* the exit code is published before the kill, so the monitor reports it */

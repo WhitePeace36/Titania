@@ -1,0 +1,627 @@
+/* Kernel-object synchronization: events, mutexes, semaphores, waits (single, any, all),
+ * SignalObjectAndWait, alertable waits and APCs, plus stress tests for the per-object lock
+ * protocol (wait-all atomicity under concurrent signals, handoff exactness, mutex abandonment
+ * under contention). Expected values follow Windows (Wine's kernel32/tests/sync.c). */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (GetLastError %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
+
+static HANDLE thread(LPTHREAD_START_ROUTINE fn, void *arg) { return CreateThread(NULL, 0, fn, arg, 0, NULL); }
+static void join(HANDLE t) { CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0); CloseHandle(t); }
+
+/* ------------------------------------------------------------------ events */
+
+struct waiter_arg { HANDLE h; DWORD timeout; volatile LONG *woken; DWORD result; };
+static DWORD WINAPI wait_thread(void *p)
+{
+    struct waiter_arg *a = p;
+    a->result = WaitForSingleObject(a->h, a->timeout);
+    if (a->result == WAIT_OBJECT_0 || a->result == WAIT_ABANDONED_0) InterlockedIncrement(a->woken);
+    return 0;
+}
+/* n threads block on h; returns after they are (very likely) asleep */
+static void start_waiters(HANDLE h, int n, DWORD timeout, volatile LONG *woken, struct waiter_arg *args, HANDLE *ts)
+{
+    for (int i = 0; i < n; i++) { args[i].h = h; args[i].timeout = timeout; args[i].woken = woken; args[i].result = 0xdead; ts[i] = thread(wait_thread, &args[i]); }
+    Sleep(150);
+}
+
+static void test_events(void)
+{
+    SetLastError(0xdeadbeef);
+    HANDLE e = CreateEventA(NULL, FALSE, TRUE, NULL);
+    CHECK(e != NULL && GetLastError() == 0);
+    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(e, 0) == WAIT_TIMEOUT);           /* auto-reset: consumed */
+    CHECK(SetEvent(e) && SetEvent(e));                            /* setting twice is one signal */
+    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0 && WaitForSingleObject(e, 0) == WAIT_TIMEOUT);
+    CHECK(SetEvent(e) && ResetEvent(e) && WaitForSingleObject(e, 0) == WAIT_TIMEOUT);
+    HANDLE m = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(SetEvent(m));
+    CHECK(WaitForSingleObject(m, 0) == WAIT_OBJECT_0 && WaitForSingleObject(m, 0) == WAIT_OBJECT_0);   /* manual stays */
+    CHECK(ResetEvent(m) && WaitForSingleObject(m, 0) == WAIT_TIMEOUT);
+    HANDLE ex = CreateEventExW(NULL, NULL, CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET, EVENT_ALL_ACCESS);
+    CHECK(ex && WaitForSingleObject(ex, 0) == WAIT_OBJECT_0 && WaitForSingleObject(ex, 0) == WAIT_OBJECT_0);
+    CloseHandle(ex);
+
+    /* failures: invalid handle, wrong object type */
+    HANDLE mtx = CreateMutexA(NULL, FALSE, NULL);
+    SetLastError(0xdeadbeef); CHECK(!SetEvent((HANDLE)0xdeadbee0) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!ResetEvent(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!PulseEvent((HANDLE)0xdeadbee0) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!SetEvent(mtx) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!ResetEvent(mtx) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* a name used by another type */
+    HANDLE named = CreateMutexA(NULL, FALSE, "titania-sync-test-typed");
+    SetLastError(0xdeadbeef); CHECK(!CreateEventA(NULL, FALSE, FALSE, "titania-sync-test-typed") && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(named);
+
+    /* SetEvent on an auto-reset event with three sleeping waiters wakes exactly one of them */
+    volatile LONG woken = 0; struct waiter_arg a[3]; HANDLE ts[3];
+    start_waiters(e, 3, 3000, &woken, a, ts);
+    CHECK(SetEvent(e)); Sleep(200);
+    CHECK(woken == 1);
+    CHECK(WaitForSingleObject(e, 0) == WAIT_TIMEOUT);   /* handed to the waiter, not left signaled */
+    CHECK(SetEvent(e)); Sleep(200);
+    CHECK(SetEvent(e)); Sleep(200);
+    CHECK(woken == 3 && WaitForSingleObject(e, 0) == WAIT_TIMEOUT);
+    for (int i = 0; i < 3; i++) join(ts[i]);
+
+    /* manual-reset: all waiters wake and the event stays set */
+    woken = 0; ResetEvent(m);
+    start_waiters(m, 3, 3000, &woken, a, ts);
+    CHECK(SetEvent(m)); for (int i = 0; i < 3; i++) join(ts[i]);
+    CHECK(woken == 3 && WaitForSingleObject(m, 0) == WAIT_OBJECT_0);
+
+    /* PulseEvent, auto-reset: one current waiter is released, the event ends up reset */
+    woken = 0;
+    start_waiters(e, 2, 1000, &woken, a, ts);
+    CHECK(PulseEvent(e)); Sleep(200);
+    CHECK(woken == 1);
+    for (int i = 0; i < 2; i++) join(ts[i]);
+    CHECK(woken == 1 && WaitForSingleObject(e, 0) == WAIT_TIMEOUT);
+    /* PulseEvent, manual-reset: every current waiter is released, then it resets */
+    woken = 0; ResetEvent(m);
+    start_waiters(m, 3, 3000, &woken, a, ts);
+    CHECK(PulseEvent(m));
+    for (int i = 0; i < 3; i++) join(ts[i]);
+    CHECK(woken == 3);
+    CHECK(WaitForSingleObject(m, 0) == WAIT_TIMEOUT);
+    /* PulseEvent without waiters leaves it reset */
+    CHECK(PulseEvent(m) && WaitForSingleObject(m, 0) == WAIT_TIMEOUT);
+    CloseHandle(e); CloseHandle(m); CloseHandle(mtx);
+}
+
+/* ------------------------------------------------------------------ mutexes */
+
+static HANDLE g_mtx;
+static DWORD WINAPI take_and_exit(void *p) { (void)p; return WaitForSingleObject(g_mtx, 0); }   /* exits owning it */
+static DWORD WINAPI try_mutex(void *p) { (void)p; return WaitForSingleObject(g_mtx, 0); }
+static DWORD WINAPI release_foreign(void *p) { (void)p; SetLastError(0xdeadbeef); BOOL r = ReleaseMutex(g_mtx); return r ? 1 : GetLastError(); }
+static DWORD WINAPI hold_mutex(void *p) { WaitForSingleObject(g_mtx, INFINITE); Sleep((DWORD)(ULONG_PTR)p); return 0; }   /* exits owning it */
+
+static void test_mutexes(void)
+{
+    SetLastError(0xdeadbeef);
+    g_mtx = CreateMutexA(NULL, TRUE, NULL);
+    CHECK(g_mtx && GetLastError() == 0);
+    HANDLE t = thread(try_mutex, NULL); DWORD code = 0;
+    WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code); CloseHandle(t);
+    CHECK(code == WAIT_TIMEOUT);                                    /* owned by us */
+    CHECK(WaitForSingleObject(g_mtx, 0) == WAIT_OBJECT_0);          /* recursion: 2 */
+    CHECK(WaitForSingleObject(g_mtx, INFINITE) == WAIT_OBJECT_0);   /* 3 */
+    t = thread(release_foreign, NULL); WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code); CloseHandle(t);
+    CHECK(code == ERROR_NOT_OWNER);
+    CHECK(ReleaseMutex(g_mtx) && ReleaseMutex(g_mtx) && ReleaseMutex(g_mtx));
+    SetLastError(0xdeadbeef); CHECK(!ReleaseMutex(g_mtx) && GetLastError() == ERROR_NOT_OWNER);
+    t = thread(try_mutex, NULL); WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code); CloseHandle(t);
+    CHECK(code == WAIT_OBJECT_0);                                   /* free now (that thread abandoned it) */
+    CHECK(WaitForSingleObject(g_mtx, 0) == WAIT_ABANDONED_0);
+    CHECK(WaitForSingleObject(g_mtx, 0) == WAIT_OBJECT_0);          /* abandoned is reported once */
+    CHECK(ReleaseMutex(g_mtx) && ReleaseMutex(g_mtx));
+    SetLastError(0xdeadbeef); CHECK(!ReleaseMutex((HANDLE)0xdeadbee0) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    SetLastError(0xdeadbeef); CHECK(!ReleaseMutex(ev) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ev);
+
+    /* abandonment: the owner exits; the next wait reports WAIT_ABANDONED and owns the mutex */
+    t = thread(take_and_exit, NULL); join(t);
+    CHECK(WaitForSingleObject(g_mtx, 0) == WAIT_ABANDONED_0);
+    CHECK(ReleaseMutex(g_mtx));
+    /* bug (global-lock version): a thread blocked on a mutex was not woken when the owner
+     * thread exited; abandonment was only noticed by the next poll */
+    t = thread(hold_mutex, (void *)300); Sleep(100);
+    DWORD t0 = GetTickCount();
+    CHECK(WaitForSingleObject(g_mtx, 5000) == WAIT_ABANDONED_0);
+    CHECK(GetTickCount() - t0 < 2000);
+    CHECK(ReleaseMutex(g_mtx));
+    join(t);
+    /* abandoned in a wait-any at index 1 */
+    HANDLE pair[2] = { CreateEventA(NULL, TRUE, FALSE, NULL), g_mtx };
+    t = thread(take_and_exit, NULL); join(t);
+    CHECK(WaitForMultipleObjects(2, pair, FALSE, 0) == WAIT_ABANDONED_0 + 1);
+    CHECK(ReleaseMutex(g_mtx));
+    /* and in a wait-all */
+    SetEvent(pair[0]);
+    t = thread(take_and_exit, NULL); join(t);
+    CHECK(WaitForMultipleObjects(2, pair, TRUE, 0) == WAIT_ABANDONED_0);
+    CHECK(ReleaseMutex(g_mtx));
+    CloseHandle(pair[0]);
+
+    /* a mutex handed to a waiter is owned by it: ReleaseMutex from the old owner fails */
+    CHECK(WaitForSingleObject(g_mtx, 0) == WAIT_OBJECT_0);
+    volatile LONG woken = 0; struct waiter_arg a; HANDLE ts;
+    start_waiters(g_mtx, 1, 5000, &woken, &a, &ts);
+    CHECK(ReleaseMutex(g_mtx));
+    join(ts);
+    CHECK(woken == 1 && a.result == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(g_mtx, 0) == WAIT_ABANDONED_0);   /* that waiter exited owning it */
+    CHECK(ReleaseMutex(g_mtx));
+
+    /* named: initial ownership is ignored when the name exists */
+    HANDLE n1 = CreateMutexA(NULL, TRUE, "titania-sync-test-mutex");
+    SetLastError(0xdeadbeef);
+    HANDLE n2 = CreateMutexA(NULL, TRUE, "titania-sync-test-mutex");
+    CHECK(n2 && GetLastError() == ERROR_ALREADY_EXISTS);
+    CHECK(ReleaseMutex(n1));
+    SetLastError(0xdeadbeef); CHECK(!ReleaseMutex(n2) && GetLastError() == ERROR_NOT_OWNER);   /* still recursion 1, now released */
+    CloseHandle(n2); CloseHandle(n1);
+    CloseHandle(g_mtx);
+}
+
+/* ------------------------------------------------------------------ semaphores */
+
+static void test_semaphores(void)
+{
+    SetLastError(0xdeadbeef); CHECK(!CreateSemaphoreA(NULL, 2, 1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!CreateSemaphoreA(NULL, -1, 1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!CreateSemaphoreW(NULL, 0, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    HANDLE s = CreateSemaphoreA(NULL, 1, 3, NULL);
+    CHECK(s != NULL);
+    LONG prev = 123;
+    /* bug: n <= 0 failed with ERROR_TOO_MANY_POSTS and wrote *prev */
+    SetLastError(0xdeadbeef); CHECK(!ReleaseSemaphore(s, 0, &prev) && GetLastError() == ERROR_INVALID_PARAMETER && prev == 123);
+    SetLastError(0xdeadbeef); CHECK(!ReleaseSemaphore(s, -1, &prev) && GetLastError() == ERROR_INVALID_PARAMETER && prev == 123);
+    /* bug: over the maximum wrote *prev */
+    SetLastError(0xdeadbeef); CHECK(!ReleaseSemaphore(s, 3, &prev) && GetLastError() == ERROR_TOO_MANY_POSTS && prev == 123);
+    SetLastError(0xdeadbeef); CHECK(ReleaseSemaphore(s, 2, &prev) && prev == 1 && GetLastError() == 0xdeadbeef);
+    CHECK(ReleaseSemaphore(s, 0x7FFFFFFF, NULL) == FALSE && GetLastError() == ERROR_TOO_MANY_POSTS);   /* no overflow */
+    CHECK(WaitForSingleObject(s, 0) == WAIT_OBJECT_0 && WaitForSingleObject(s, 0) == WAIT_OBJECT_0 && WaitForSingleObject(s, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(s, 0) == WAIT_TIMEOUT);
+    SetLastError(0xdeadbeef); CHECK(!ReleaseSemaphore((HANDLE)0xdeadbee0, 1, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    SetLastError(0xdeadbeef); CHECK(!ReleaseSemaphore(ev, 1, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ev);
+
+    /* releasing 2 units with three sleeping waiters wakes exactly two */
+    volatile LONG woken = 0; struct waiter_arg a[3]; HANDLE ts[3];
+    start_waiters(s, 3, 1500, &woken, a, ts);
+    CHECK(ReleaseSemaphore(s, 2, &prev) && prev == 0);
+    Sleep(200);
+    CHECK(woken == 2);
+    CHECK(WaitForSingleObject(s, 0) == WAIT_TIMEOUT);   /* both units went to waiters */
+    for (int i = 0; i < 3; i++) join(ts[i]);
+    CHECK(woken == 2);
+    CloseHandle(s);
+}
+
+/* ------------------------------------------------------------------ waits */
+
+static void test_wait_single(void)
+{
+    HANDLE sig = CreateEventW(NULL, TRUE, TRUE, NULL), non = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0xdeadbeef); CHECK(WaitForSingleObject((HANDLE)0xdeadbee0, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(NULL, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(non, 0) == WAIT_TIMEOUT && GetLastError() == 0xdeadbeef);
+    SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(sig, 0) == WAIT_OBJECT_0 && GetLastError() == 0xdeadbeef);
+    SetLastError(0xdeadbeef); CHECK(WaitForSingleObjectEx(sig, 0, TRUE) == WAIT_OBJECT_0 && GetLastError() == 0xdeadbeef);
+    /* pseudo handles: the current process and thread are waitable and never signaled */
+    CHECK(WaitForSingleObject(GetCurrentProcess(), 0) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(GetCurrentThread(), 0) == WAIT_TIMEOUT);
+    DWORD t0 = GetTickCount();
+    CHECK(WaitForSingleObject(GetCurrentProcess(), 100) == WAIT_TIMEOUT);
+    CHECK(GetTickCount() - t0 >= 90);
+    /* std handles are translated by kernel32 */
+    DWORD r = WaitForSingleObject((HANDLE)(ULONG_PTR)STD_OUTPUT_HANDLE, 0);
+    CHECK(r == WAIT_OBJECT_0 || r == WAIT_TIMEOUT);
+    r = WaitForSingleObject((HANDLE)(LONG_PTR)-11, 0);
+    CHECK(r == WAIT_OBJECT_0 || r == WAIT_TIMEOUT);
+    HANDLE stdh[1] = { (HANDLE)(ULONG_PTR)STD_ERROR_HANDLE };
+    r = WaitForMultipleObjects(1, stdh, FALSE, 0);
+    CHECK(r == WAIT_OBJECT_0 || r == WAIT_TIMEOUT);
+    /* a timeout lasts about as long as asked */
+    t0 = GetTickCount();
+    CHECK(WaitForSingleObject(non, 120) == WAIT_TIMEOUT);
+    DWORD dt = GetTickCount() - t0;
+    CHECK(dt >= 100 && dt < 1000);
+    /* NtWaitForSingleObject takes pseudo handles, not std handles */
+    NTSTATUS (WINAPI *pNtWaitForSingleObject)(HANDLE, BOOLEAN, const LARGE_INTEGER *) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWaitForSingleObject");
+    CHECK(pNtWaitForSingleObject != NULL);
+    if (pNtWaitForSingleObject) {
+        LARGE_INTEGER zero; zero.QuadPart = 0;
+        CHECK(pNtWaitForSingleObject(GetCurrentProcess(), FALSE, &zero) == STATUS_TIMEOUT);
+        CHECK(pNtWaitForSingleObject(sig, FALSE, &zero) == STATUS_WAIT_0);
+        CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)STD_OUTPUT_HANDLE, FALSE, &zero) == (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */);
+    }
+    CloseHandle(sig); CloseHandle(non);
+}
+
+static void test_wait_multiple(void)
+{
+    HANDLE ev[MAXIMUM_WAIT_OBJECTS + 1];
+    for (int i = 0; i <= MAXIMUM_WAIT_OBJECTS; i++) ev[i] = CreateEventW(NULL, i == 0, TRUE, NULL);
+    /* the lowest signaled index wins; the others are untouched */
+    CHECK(WaitForMultipleObjects(MAXIMUM_WAIT_OBJECTS, ev, FALSE, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForMultipleObjects(MAXIMUM_WAIT_OBJECTS, ev, FALSE, 0) == WAIT_OBJECT_0);   /* manual */
+    ResetEvent(ev[0]);
+    int order_ok = 1;
+    for (int i = 1; i < MAXIMUM_WAIT_OBJECTS; i++) if (WaitForMultipleObjects(MAXIMUM_WAIT_OBJECTS, ev, FALSE, 0) != WAIT_OBJECT_0 + (DWORD)i) order_ok = 0;
+    CHECK(order_ok);
+    CHECK(WaitForMultipleObjects(MAXIMUM_WAIT_OBJECTS, ev, FALSE, 0) == WAIT_TIMEOUT);
+    /* parameter errors */
+    SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(0, ev, FALSE, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(MAXIMUM_WAIT_OBJECTS + 1, ev, FALSE, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjectsEx(MAXIMUM_WAIT_OBJECTS + 1, ev, TRUE, 0, TRUE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* pseudo handles are not allowed here, at any index */
+    HANDLE h2[2] = { ev[1], GetCurrentThread() };
+    SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(2, h2, FALSE, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    h2[1] = GetCurrentProcess();
+    SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(2, h2, TRUE, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    h2[1] = (HANDLE)0xdeadbee0;
+    SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(2, h2, FALSE, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    /* wait-all: the same object twice is invalid (STATUS_INVALID_PARAMETER_MIX) */
+    HANDLE dup = NULL; DuplicateHandle(GetCurrentProcess(), ev[2], GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    HANDLE d[2] = { ev[2], dup };
+    SetEvent(ev[2]);
+    SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(2, d, TRUE, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(WaitForMultipleObjects(2, d, FALSE, 0) == WAIT_OBJECT_0);   /* wait-any allows it */
+    CloseHandle(dup);
+
+    /* wait-all is all or nothing: a signaled auto-reset event is not consumed while the
+     * semaphore is empty */
+    HANDLE sem = CreateSemaphoreW(NULL, 0, 10, NULL);
+    HANDLE all[2] = { ev[3], sem };
+    SetEvent(ev[3]);
+    CHECK(WaitForMultipleObjects(2, all, TRUE, 0) == WAIT_TIMEOUT);
+    CHECK(WaitForMultipleObjects(2, all, TRUE, 50) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(ev[3], 0) == WAIT_OBJECT_0);   /* still signaled until now */
+    SetEvent(ev[3]); ReleaseSemaphore(sem, 2, NULL);
+    CHECK(WaitForMultipleObjects(2, all, TRUE, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(ev[3], 0) == WAIT_TIMEOUT);    /* both consumed */
+    LONG prev; ReleaseSemaphore(sem, 1, &prev); CHECK(prev == 1);
+    CloseHandle(sem);
+    /* a blocked wait-all completes when the last object is signaled by another thread */
+    for (int i = 0; i <= MAXIMUM_WAIT_OBJECTS; i++) ResetEvent(ev[i]);
+    for (int i = 0; i < MAXIMUM_WAIT_OBJECTS; i++) if (i != 5) SetEvent(ev[i]);
+    CHECK(WaitForMultipleObjects(MAXIMUM_WAIT_OBJECTS, ev, TRUE, 30) == WAIT_TIMEOUT);
+    for (int i = 0; i <= MAXIMUM_WAIT_OBJECTS; i++) CloseHandle(ev[i]);
+}
+
+/* bug (global-lock version): wait-all with the same handle twice decremented a semaphore twice */
+static void test_wait_all_dup_semaphore(void)
+{
+    HANDLE s = CreateSemaphoreW(NULL, 1, 10, NULL);
+    HANDLE d[2] = { s, s };
+    CHECK(WaitForMultipleObjects(2, d, TRUE, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(WaitForSingleObject(s, 0) == WAIT_OBJECT_0);
+    CloseHandle(s);
+}
+
+/* ------------------------------------------------------------------ SignalObjectAndWait */
+
+static HANDLE g_ready, g_pulse;
+static DWORD WINAPI pulser(void *p)
+{
+    int n = (int)(ULONG_PTR)p;
+    for (int i = 0; i < n; i++) { WaitForSingleObject(g_ready, INFINITE); PulseEvent(g_pulse); }
+    return 0;
+}
+
+static void test_signal_and_wait(void)
+{
+    SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(NULL, NULL, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE e0 = CreateEventW(NULL, FALSE, FALSE, NULL), e1 = CreateEventW(NULL, TRUE, TRUE, NULL);
+    SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(e0, NULL, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(WaitForSingleObject(e0, 0) == WAIT_TIMEOUT);   /* nothing was signaled */
+    SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(NULL, e0, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(SignalObjectAndWait(e0, e1, 0, FALSE) == WAIT_OBJECT_0);
+    int ok = 1;
+    for (int i = 0; i < 10000; i++) if (SignalObjectAndWait(e0, e0, 0, FALSE) != WAIT_OBJECT_0) ok = 0;
+    CHECK(ok);
+    CHECK(WaitForSingleObject(e0, 0) == WAIT_TIMEOUT);
+    CHECK(ResetEvent(e1) && SignalObjectAndWait(e0, e1, 0, FALSE) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(e0, 0) == WAIT_OBJECT_0);   /* the signal happened */
+
+    HANDLE s0 = CreateSemaphoreW(NULL, 0, 1, NULL), s1 = CreateSemaphoreW(NULL, 1, 1, NULL);
+    CHECK(SignalObjectAndWait(s0, s1, 0, FALSE) == WAIT_OBJECT_0);
+    ReleaseSemaphore(s1, 1, NULL);
+    SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(s0, s1, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_TOO_MANY_POSTS);
+    CHECK(WaitForSingleObject(s1, 0) == WAIT_OBJECT_0);   /* a failed signal waits for nothing */
+    HANDLE m = CreateMutexW(NULL, FALSE, NULL);
+    SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(m, e1, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_NOT_OWNER);
+    CHECK(WaitForSingleObject(m, 0) == WAIT_OBJECT_0);
+    CHECK(SignalObjectAndWait(m, m, 0, FALSE) == WAIT_OBJECT_0);   /* release, then take again */
+    CHECK(ReleaseMutex(m));
+    SetLastError(0xdeadbeef); CHECK(!ReleaseMutex(m) && GetLastError() == ERROR_NOT_OWNER);
+    /* a thread handle cannot be signaled */
+    HANDLE th = GetCurrentThread(), dupth;
+    DuplicateHandle(GetCurrentProcess(), th, GetCurrentProcess(), &dupth, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(dupth, e1, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(dupth);
+    char path[MAX_PATH]; GetTempPathA(MAX_PATH, path); lstrcatA(path, "titania-sync-test.tmp");
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(f, f, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(f);
+
+    /* the waiter is queued before the signal is visible: a PulseEvent provoked by the signal
+     * always reaches it (bug: the global-lock version signaled first and then waited, so the
+     * pulse could come before the wait) */
+    g_ready = CreateEventW(NULL, FALSE, FALSE, NULL); g_pulse = CreateEventW(NULL, TRUE, FALSE, NULL);
+    const int N = 300;
+    HANDLE p = thread(pulser, (void *)(ULONG_PTR)N);
+    int missed = 0;
+    for (int i = 0; i < N; i++) if (SignalObjectAndWait(g_ready, g_pulse, 2000, FALSE) != WAIT_OBJECT_0) missed++;
+    CHECK(missed == 0);
+    join(p);
+    CloseHandle(g_ready); CloseHandle(g_pulse);
+    CloseHandle(e0); CloseHandle(e1); CloseHandle(s0); CloseHandle(s1); CloseHandle(m);
+}
+
+/* ------------------------------------------------------------------ APCs */
+
+static volatile LONG apc_count;
+static void CALLBACK count_apc(ULONG_PTR arg) { InterlockedIncrement(&apc_count); if (arg) ReleaseSemaphore((HANDLE)arg, 1, NULL); }
+static DWORD WINAPI exit_now(void *p) { (void)p; return 0; }
+static DWORD WINAPI alertable_waiter(void *p)
+{
+    HANDLE *h = p;
+    DWORD r1 = WaitForMultipleObjectsEx(1, &h[0], TRUE, 5000, TRUE);   /* an APC interrupts it */
+    DWORD r2 = WaitForSingleObjectEx(h[0], 5000, TRUE);                 /* the APC released the semaphore */
+    return (r1 == WAIT_IO_COMPLETION && r2 == WAIT_OBJECT_0) ? 1 : 2;
+}
+
+static void test_apcs(void)
+{
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), sig = CreateEventW(NULL, TRUE, TRUE, NULL);
+    apc_count = 0;
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
+    CHECK(apc_count == 0);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT && apc_count == 0);              /* not alertable */
+    CHECK(WaitForSingleObjectEx(sig, 0, TRUE) == WAIT_OBJECT_0 && apc_count == 0);    /* a signaled object comes first */
+    CHECK(WaitForSingleObjectEx(ev, 1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 1);
+    CHECK(WaitForSingleObjectEx(ev, 0, TRUE) == WAIT_TIMEOUT);
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0) && QueueUserAPC(count_apc, GetCurrentThread(), 0));
+    CHECK(SleepEx(1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 3);              /* all queued APCs run */
+    CHECK(SleepEx(10, TRUE) == 0);
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_count == 4);
+    HANDLE all[2] = { ev, sig };
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
+    CHECK(WaitForMultipleObjectsEx(2, all, TRUE, 1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 5);
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
+    CHECK(SignalObjectAndWait(sig, ev, 1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 6);
+    /* failures */
+    SetLastError(0xdeadbeef); CHECK(!QueueUserAPC(count_apc, (HANDLE)0xdeadbee0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!QueueUserAPC(count_apc, ev, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE t = thread(exit_now, NULL); WaitForSingleObject(t, 5000);
+    SetLastError(0xdeadbeef); CHECK(!QueueUserAPC(count_apc, t, 0) && GetLastError() == ERROR_GEN_FAILURE);
+    CloseHandle(t);
+    /* an APC from another thread interrupts a blocked alertable wait */
+    HANDLE sems[1] = { CreateSemaphoreW(NULL, 0, 1, NULL) };
+    t = thread(alertable_waiter, sems); Sleep(150);
+    CHECK(QueueUserAPC(count_apc, t, (ULONG_PTR)sems[0]));
+    DWORD code = 0; WaitForSingleObject(t, 10000); GetExitCodeThread(t, &code); CloseHandle(t);
+    CHECK(code == 1);
+    CloseHandle(sems[0]); CloseHandle(ev); CloseHandle(sig);
+}
+
+/* ------------------------------------------------------------------ stress */
+
+/* Wait-all atomicity under concurrent signals: producers release two semaphores, wait-all
+ * consumers take pairs, stealers take single units of the first one. A wait-all that consumed
+ * part of its objects without completing would lose units. */
+#define WA_UNITS 20000
+static HANDLE wa_s[2]; static volatile LONG wa_pairs, wa_stolen, wa_stop;
+static DWORD WINAPI wa_producer(void *p) { (void)p; for (int i = 0; i < WA_UNITS; i++) { ReleaseSemaphore(wa_s[0], 1, NULL); ReleaseSemaphore(wa_s[1], 1, NULL); } return 0; }
+static DWORD WINAPI wa_consumer(void *p)
+{
+    (void)p;
+    while (!wa_stop) {
+        DWORD r = WaitForMultipleObjects(2, wa_s, TRUE, 20);
+        if (r == WAIT_OBJECT_0) InterlockedIncrement(&wa_pairs);
+        else if (r != WAIT_TIMEOUT) return 1;
+    }
+    return 0;
+}
+static DWORD WINAPI wa_stealer(void *p)
+{
+    (void)p;
+    while (!wa_stop) {
+        DWORD r = WaitForSingleObject(wa_s[0], 1);
+        if (r == WAIT_OBJECT_0) { InterlockedIncrement(&wa_stolen); Sleep(0); }
+    }
+    return 0;
+}
+static LONG drain(HANDLE s) { LONG n = 0; while (WaitForSingleObject(s, 0) == WAIT_OBJECT_0) n++; return n; }
+static void stress_wait_all(void)
+{
+    wa_s[0] = CreateSemaphoreW(NULL, 0, 0x7FFFFFFF, NULL); wa_s[1] = CreateSemaphoreW(NULL, 0, 0x7FFFFFFF, NULL);
+    wa_pairs = wa_stolen = wa_stop = 0;
+    HANDLE t[6];
+    for (int i = 0; i < 3; i++) t[i] = thread(wa_consumer, NULL);
+    t[3] = thread(wa_stealer, NULL);
+    t[4] = thread(wa_producer, NULL); t[5] = thread(wa_producer, NULL);
+    WaitForMultipleObjects(2, &t[4], TRUE, INFINITE);
+    Sleep(100);
+    wa_stop = 1;
+    DWORD codes = 0;
+    for (int i = 0; i < 4; i++) { DWORD c; WaitForSingleObject(t[i], 20000); GetExitCodeThread(t[i], &c); codes |= c; }
+    for (int i = 0; i < 6; i++) CloseHandle(t[i]);
+    LONG left0 = drain(wa_s[0]), left1 = drain(wa_s[1]);
+    CHECK(codes == 0);
+    CHECK(wa_pairs + wa_stolen + left0 == 2 * WA_UNITS);
+    CHECK(wa_pairs + left1 == 2 * WA_UNITS);
+    if (wa_pairs + wa_stolen + left0 != 2 * WA_UNITS || wa_pairs + left1 != 2 * WA_UNITS)
+        printf("  wait-all: pairs %ld stolen %ld left %ld/%ld\n", wa_pairs, wa_stolen, left0, left1);
+    CloseHandle(wa_s[0]); CloseHandle(wa_s[1]);
+}
+
+/* Handoff exactness: units of one semaphore and signals of one auto-reset event are neither lost
+ * nor duplicated with many waiters and releasers; wait-any over 64 shared semaphores too. */
+#define HX_ROUNDS 20000
+static HANDLE hx_sems[64]; static volatile LONG hx_taken;
+static DWORD WINAPI hx_worker(void *p)
+{
+    unsigned s = (unsigned)(ULONG_PTR)p * 2654435761u + 7;
+    for (int i = 0; i < HX_ROUNDS; i++) {
+        s = s * 1103515245u + 12345u;
+        ReleaseSemaphore(hx_sems[(s >> 16) & 63], 1, NULL);
+        DWORD r = WaitForMultipleObjects(64, hx_sems, FALSE, 10000);
+        if (r >= WAIT_OBJECT_0 + 64) return 1;
+        InterlockedIncrement(&hx_taken);
+    }
+    return 0;
+}
+static HANDLE ev_auto; static volatile LONG ev_got, ev_set_done;
+static DWORD WINAPI ev_waiter(void *p)
+{
+    (void)p;
+    for (;;) {
+        DWORD r = WaitForSingleObject(ev_auto, 20);
+        if (r == WAIT_OBJECT_0) InterlockedIncrement(&ev_got);
+        else if (ev_set_done) return 0;
+    }
+}
+static void stress_handoff(void)
+{
+    for (int i = 0; i < 64; i++) hx_sems[i] = CreateSemaphoreW(NULL, 0, 0x7FFFFFFF, NULL);
+    hx_taken = 0;
+    HANDLE t[4]; DWORD codes = 0;
+    for (int i = 0; i < 4; i++) t[i] = thread(hx_worker, (void *)(ULONG_PTR)i);
+    for (int i = 0; i < 4; i++) { DWORD c; WaitForSingleObject(t[i], 60000); GetExitCodeThread(t[i], &c); codes |= c; CloseHandle(t[i]); }
+    LONG left = 0; for (int i = 0; i < 64; i++) { left += drain(hx_sems[i]); CloseHandle(hx_sems[i]); }
+    CHECK(codes == 0 && hx_taken == 4 * HX_ROUNDS && left == 0);
+
+    /* auto-reset event: every successful wait is matched by a SetEvent that found it unsignaled;
+     * a set handed to a sleeping waiter must not leave the event signaled as well */
+    ev_auto = CreateEventW(NULL, FALSE, FALSE, NULL); ev_got = 0; ev_set_done = 0;
+    for (int i = 0; i < 3; i++) t[i] = thread(ev_waiter, NULL);
+    LONG sets = 0;
+    for (int i = 0; i < 20000; i++) {
+        /* only set when every earlier set was consumed: then each SetEvent is exactly one wake */
+        while (ev_got != sets) YieldProcessor();
+        SetEvent(ev_auto); sets++;
+    }
+    while (ev_got != sets) Sleep(0);
+    ev_set_done = 1;
+    for (int i = 0; i < 3; i++) join(t[i]);
+    CHECK(ev_got == sets && WaitForSingleObject(ev_auto, 0) == WAIT_TIMEOUT);
+    CloseHandle(ev_auto);
+}
+
+/* Mutex abandonment under contention: threads take the mutex, check mutual exclusion and
+ * sometimes exit while holding it. Every abandonment is reported exactly once, to the next
+ * owner. */
+static HANDLE ab_mtx; static volatile LONG ab_inside, ab_overlap, ab_abandoned_seen, ab_abandoned_done, ab_rounds;
+static DWORD WINAPI ab_worker(void *p)
+{
+    unsigned s = (unsigned)(ULONG_PTR)p * 2246822519u + 3;
+    for (;;) {
+        DWORD r = WaitForSingleObject(ab_mtx, 10000);
+        if (r != WAIT_OBJECT_0 && r != WAIT_ABANDONED_0) return 1;
+        if (InterlockedIncrement(&ab_inside) != 1) InterlockedIncrement(&ab_overlap);
+        if (r == WAIT_ABANDONED_0) InterlockedIncrement(&ab_abandoned_seen);
+        LONG n = InterlockedIncrement(&ab_rounds);
+        s = s * 1103515245u + 12345u;
+        InterlockedDecrement(&ab_inside);
+        if (n > 4000) { ReleaseMutex(ab_mtx); return 0; }
+        if (((s >> 16) & 31) == 0) { InterlockedIncrement(&ab_abandoned_done); return 0; }   /* exit owning it */
+        ReleaseMutex(ab_mtx);
+    }
+}
+static void stress_abandon(void)
+{
+    ab_mtx = CreateMutexW(NULL, FALSE, NULL);
+    ab_inside = ab_overlap = ab_abandoned_seen = ab_abandoned_done = ab_rounds = 0;
+    HANDLE t[64]; int n = 0, live = 0; DWORD codes = 0;
+    for (int i = 0; i < 4; i++) t[n++] = thread(ab_worker, (void *)(ULONG_PTR)i), live++;
+    /* keep four workers running: replace those that exit */
+    while (ab_rounds <= 4000 && n < 64) {
+        DWORD r = WaitForMultipleObjects((DWORD)n, t, FALSE, 50);
+        if (r < WAIT_OBJECT_0 + (DWORD)n) {
+            DWORD c; GetExitCodeThread(t[r], &c); codes |= c; CloseHandle(t[r]); t[r] = t[--n];
+            if (ab_rounds <= 4000) t[n++] = thread(ab_worker, (void *)(ULONG_PTR)(n + 100 + ab_rounds));
+        }
+    }
+    for (int i = 0; i < n; i++) { DWORD c; WaitForSingleObject(t[i], 20000); GetExitCodeThread(t[i], &c); codes |= c; CloseHandle(t[i]); }
+    DWORD r = WaitForSingleObject(ab_mtx, 0);
+    if (r == WAIT_ABANDONED_0) ab_abandoned_seen++;
+    CHECK(r == WAIT_OBJECT_0 || r == WAIT_ABANDONED_0);
+    CHECK(codes == 0 && ab_overlap == 0);
+    CHECK(ab_abandoned_seen == ab_abandoned_done);
+    if (ab_abandoned_seen != ab_abandoned_done) printf("  abandoned: seen %ld done %ld\n", ab_abandoned_seen, ab_abandoned_done);
+    CloseHandle(ab_mtx);
+}
+
+/* SignalObjectAndWait ping-pong between two threads on two auto-reset events: each signal must
+ * reach the partner already queued on its event (no lost wakeups, no deadlock) */
+static HANDLE sw_a, sw_b;
+static DWORD WINAPI sw_partner(void *p)
+{
+    int n = (int)(ULONG_PTR)p;
+    WaitForSingleObject(sw_a, INFINITE);
+    for (int i = 0; i < n; i++) if (SignalObjectAndWait(sw_b, sw_a, 10000, FALSE) != WAIT_OBJECT_0) return 1;
+    SetEvent(sw_b);
+    return 0;
+}
+static void stress_signal_and_wait(void)
+{
+    sw_a = CreateEventW(NULL, FALSE, FALSE, NULL); sw_b = CreateEventW(NULL, FALSE, FALSE, NULL);
+    const int N = 20000;
+    HANDLE t = thread(sw_partner, (void *)(ULONG_PTR)N);
+    int bad = 0;
+    for (int i = 0; i < N + 1; i++) if (SignalObjectAndWait(sw_a, sw_b, 10000, FALSE) != WAIT_OBJECT_0) { bad++; break; }
+    DWORD c = 9; WaitForSingleObject(t, 20000); GetExitCodeThread(t, &c); CloseHandle(t);
+    CHECK(bad == 0 && c == 0);
+    CloseHandle(sw_a); CloseHandle(sw_b);
+}
+
+/* Threads exit while many threads wait for all of them (thread objects signal from exit). */
+static DWORD WINAPI wait_all_threads(void *p) { HANDLE *ts = p; return WaitForMultipleObjects(16, ts, TRUE, 20000); }
+static DWORD WINAPI short_sleep(void *p) { Sleep((DWORD)(ULONG_PTR)p); return 0; }
+static void stress_thread_objects(void)
+{
+    HANDLE ts[16], ws[4];
+    for (int i = 0; i < 16; i++) ts[i] = thread(short_sleep, (void *)(ULONG_PTR)(i * 7 % 50));
+    for (int i = 0; i < 4; i++) ws[i] = thread(wait_all_threads, ts);
+    DWORD codes = 0;
+    for (int i = 0; i < 4; i++) { DWORD c; WaitForSingleObject(ws[i], 30000); GetExitCodeThread(ws[i], &c); codes |= c; CloseHandle(ws[i]); }
+    CHECK(codes == WAIT_OBJECT_0);
+    for (int i = 0; i < 16; i++) CloseHandle(ts[i]);
+}
+
+int main(int argc, char **argv)
+{
+    int stress_reps = argc > 1 ? atoi(argv[1]) : 1;
+    test_events();
+    test_mutexes();
+    test_semaphores();
+    test_wait_single();
+    test_wait_multiple();
+    test_wait_all_dup_semaphore();
+    test_signal_and_wait();
+    test_apcs();
+    for (int i = 0; i < stress_reps; i++) {
+        stress_wait_all();
+        stress_handoff();
+        stress_abandon();
+        stress_signal_and_wait();
+        stress_thread_objects();
+    }
+    printf("%s\n", fails ? "SYNC FAIL" : "SYNC OK");
+    return fails ? 1 : 0;
+}

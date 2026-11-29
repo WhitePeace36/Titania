@@ -1,12 +1,12 @@
 /*
  * Handles, kernel objects and synchronization.
  *
- * Kernel objects (events, mutexes, semaphores, threads) use one process-wide lock and
- * per-thread futex wake words; WaitForMultipleObjects (any/all) is exact. The design keeps a
- * backend seam so the same API can be served by /dev/ntsync (Linux >= 6.14) - see
- * docs/ARCHITECTURE.md. User-mode primitives (CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE,
- * WaitOnAddress, InitOnce) never take the global lock: they are plain futex code on the
- * caller's memory, as on Windows.
+ * Kernel objects (events, mutexes, semaphores, threads, processes) have per-object locks and
+ * per-thread futex wake words; signallers hand objects to waiters directly, and
+ * WaitForMultipleObjects (any/all) is exact (see "object locks and waits" below and
+ * docs/ARCHITECTURE.md §5). User-mode primitives (CRITICAL_SECTION, SRWLOCK,
+ * CONDITION_VARIABLE, WaitOnAddress, InitOnce) are plain futex code on the caller's memory, as
+ * on Windows.
  */
 #include "titania.h"
 #include <stddef.h>
@@ -20,7 +20,7 @@
 #include <sched.h>
 #include <setjmp.h>
 
-pthread_mutex_t tt_sync_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t tt_sync_lock = PTHREAD_MUTEX_INITIALIZER;   /* legacy, guards nothing (titania.h) */
 
 /* ------------------------------------------------------------------ handle table */
 
@@ -50,7 +50,11 @@ tt_object *tt_object_new(int type)
         __atomic_store_n(&o->refs, 1, __ATOMIC_RELEASE);
         return o;
     }
-    o = ((tt_object*)calloc(1, sizeof *o));
+    /* cache-line aligned and padded: the lock and state of objects used by different threads
+     * never share a line */
+    size_t sz = (sizeof *o + 63) & ~(size_t)63;
+    o = (tt_object *)aligned_alloc(64, sz);
+    memset(o, 0, sz);
     o->type = type; o->refs = 1;
     return o;
 }
@@ -73,7 +77,6 @@ static void object_destroy(tt_object *o)
     if (o->type == TT_OBJ_IOCP) tt_iocp_destroy(o);
     if (o->port) tt_object_release(o->port);
     if (o->sh) tt_shobj_destroy(o);
-    free(o->waiters.v);
     free(o->name);
     object_recycle(o);
 }
@@ -359,45 +362,162 @@ static tt_object *named_find(const char *name, int type)
     return r;
 }
 
-/* ------------------------------------------------------------------ waits */
+/* Small helpers are always inlined: an outlined part of a SysV helper (GCC's partial inlining)
+ * would be a SysV call from the ms_abi hot paths and bring back the xmm6-15 spills */
+#define TT_AI inline __attribute__((always_inline))
+/* no stack protector on the wait paths: __stack_chk_fail is a SysV call (spills, as above); the
+ * stack arrays there are bounded by the 64-object limit checked on entry */
+#define TT_NOSP __attribute__((no_stack_protector))
 
-static void waiter_add(tt_object *o, tt_thread *t)
-{
-    struct tt_waiter_list *l = &o->waiters;
-    if (l->n == l->cap) { l->cap = l->cap ? l->cap * 2 : 4; l->v = ((tt_thread**)realloc(l->v, sizeof(*l->v) * l->cap)); }
-    l->v[l->n++] = t;
-}
-static void waiter_remove(tt_object *o, tt_thread *t)
-{
-    struct tt_waiter_list *l = &o->waiters;
-    for (int i = 0; i < l->n; i++) if (l->v[i] == t) { l->v[i] = l->v[--l->n]; return; }
-}
+/* ------------------------------------------------------------------ object locks and waits
+ *
+ * Every waitable object has its own lock (tt_object.lock, a 3-state futex mutex) guarding its
+ * state and its list of waiters; there is no process-wide lock. A waiting thread puts one wait
+ * entry per object on the objects' lists (entries live on its stack) and sleeps on its own wake
+ * word. A thread that changes an object's state walks the waiters oldest first and satisfies
+ * them itself, the way the NT dispatcher does: it claims the waiter's wait block with a CAS on
+ * q->signaled, consumes the object for it (auto-reset, semaphore count, mutex ownership) and
+ * wakes it. So an auto-reset event or a semaphore unit wakes exactly one waiter, PulseEvent
+ * reaches exactly the threads waiting at that moment, and a woken thread never finds its object
+ * stolen. The waiter claims its own wait block the same way when it finds a signaled object,
+ * times out, is alerted by an APC or sees message-queue input, so exactly one outcome wins.
+ *
+ * Wait-all: the waiter takes the locks of all its objects in address order (then the shared
+ * pages in inode order), checks them all and consumes them all at once, so it acquires all or
+ * none. A signaller holds only its own object's lock: it trylocks the other objects of a wait-all
+ * waiter and satisfies it when all are signaled; when a trylock fails it wakes the waiter to
+ * retry under its own ordered locking. Nobody blocks on a second lock out of order, so there is
+ * no deadlock.
+ *
+ * After it has been satisfied a waiter removes its entries under each object's lock, which
+ * orders everything the signaller did for it (mutex ownership lists included) before the wait
+ * returns.
+ *
+ * Shared objects (shobj.cpp) keep their state in a page under a process-shared lock: the local
+ * object lock is taken first, then the page lock. Other processes see changes through the relay
+ * thread, which runs the same wake logic for this process's waiters.
+ *
+ * Hot paths are ms_abi; calls to SysV code force xmm6-15 spills in their prologues, so the slow
+ * paths (futex calls, clocks, shared pages) go through ms_abi noinline trampolines
+ * (ARCHITECTURE.md §2). Everything here is plain futex code: native threads without a TEB may
+ * signal objects. */
 
-/* wake this process's waiters; the relay thread uses this for changes made elsewhere */
-void tt_signal_object_local(tt_object *o)
+static WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { return tt_futex_wait(a, v, t); }
+static WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
+static WINAPI __attribute__((noinline, cold)) int ms_errno(void) { return errno; }
+static WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
+static WINAPI __attribute__((noinline)) void ms_now(struct timespec *ts) { clock_gettime(CLOCK_MONOTONIC, ts); }
+
+/* 0 free, 1 locked, 2 locked with sleepers (Drepper) */
+static WINAPI __attribute__((noinline)) void lock_slow(uint32_t *l)
 {
-    for (int i = 0; i < o->waiters.n; i++) {
-        tt_thread *t = o->waiters.v[i];
-        __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_RELEASE);
-        tt_futex_wake(&t->wake_seq, 1);
+    for (int i = 0; i < 200; i++) {
+        __builtin_ia32_pause();
+        uint32_t z = 0;
+        if (__atomic_load_n(l, __ATOMIC_RELAXED) == 0 && __atomic_compare_exchange_n(l, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
+    uint32_t c = __atomic_exchange_n(l, 2, __ATOMIC_ACQUIRE);
+    while (c != 0) { ms_futex_wait(l, 2, NULL); c = __atomic_exchange_n(l, 2, __ATOMIC_ACQUIRE); }
 }
-/* every state change that may satisfy a waiter ends here: local waiters, then other processes */
-void tt_signal_object_locked(tt_object *o)
+static TT_AI void lk(uint32_t *l)
 {
-    tt_signal_object_local(o);
-    if (o->sh) tt_shobj_notify(o);
+    uint32_t z = 0;
+    if (!__atomic_compare_exchange_n(l, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) lock_slow(l);
 }
-void tt_event_set_locked(tt_object *o)
+static TT_AI bool trylk(uint32_t *l)
 {
-    tt_shobj_lock(o);
-    tt_evs(o)->signaled = true;
-    tt_shobj_unlock(o);
-    tt_signal_object_locked(o);
+    uint32_t z = 0;
+    return __atomic_load_n(l, __ATOMIC_RELAXED) == 0 && __atomic_compare_exchange_n(l, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static TT_AI void unlk(uint32_t *l) { if (__atomic_exchange_n(l, 0, __ATOMIC_RELEASE) == 2) ms_futex_wake(l, 1); }
+
+/* Wakes are deferred to the object unlock so the woken thread does not run into a held lock.
+ * tt_thread structures are never freed, so a late futex wake is harmless. */
+static __thread tt_thread *pend_wake[16];
+static __thread int npend_wake;
+static WINAPI __attribute__((noinline)) void flush_wakes(void)
+{
+    int n = npend_wake; npend_wake = 0;
+    for (int i = 0; i < n; i++) ms_futex_wake(&pend_wake[i]->wake_seq, 1);
+}
+/* the thread sleeps in wait_core (wake_sleeping protocol: skip the syscall when it is awake) */
+static TT_AI void wake_deferred(tt_thread *t)
+{
+    __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST)) return;
+    if (npend_wake < 16) pend_wake[npend_wake++] = t;
+    else ms_futex_wake(&t->wake_seq, 1);
 }
 
-/* a mutex whose owner thread is gone is free and abandoned (owners are Linux tids, unique
- * across processes, so this works for shared mutexes too) */
+/* the object lock is a no-suspend region: SuspendThread never stops a thread holding one */
+static TT_AI void olock(tt_object *o) { tt_nosuspend_enter(); lk(&o->lock); }
+static TT_AI void ounlock(tt_object *o)
+{
+    unlk(&o->lock);
+    if (npend_wake) flush_wakes();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (--tt_nosuspend == 0 && tt_suspend_pending) ms_nosuspend_slow();
+}
+void tt_obj_lock(tt_object *o) { olock(o); }
+void tt_obj_unlock(tt_object *o) { ounlock(o); }
+
+/* shared pages (shobj.cpp is SysV code) */
+static WINAPI __attribute__((noinline)) void ms_page_lock(tt_object *o) { tt_shobj_lock(o); }
+static WINAPI __attribute__((noinline)) void ms_page_unlock(tt_object *o) { tt_shobj_unlock(o); }
+static WINAPI __attribute__((noinline)) void ms_page_notify(tt_object *o) { tt_shobj_notify(o); }
+static WINAPI __attribute__((noinline)) bool ms_page_trylock(tt_object *o)
+{
+    int r = pthread_mutex_trylock(&o->sh->p->lock);
+    if (r == EOWNERDEAD) { pthread_mutex_consistent(&o->sh->p->lock); return true; }
+    return r == 0;
+}
+static TT_AI void plock(tt_object *o) { if (o->sh) ms_page_lock(o); }
+static TT_AI void punlock(tt_object *o) { if (o->sh) ms_page_unlock(o); }
+
+struct tt_wait_q;
+struct tt_wait_entry { tt_wait_entry *next, *prev; tt_wait_q *q; int index; bool linked; };
+struct tt_wait_q {
+    tt_thread *thread;
+    pid_t tid;                /* mutex owner id */
+    int signaled;             /* Q_PENDING until one outcome claims it (CAS) */
+    bool all;
+    DWORD count;
+    tt_object **objs;
+    tt_wait_entry *ents;      /* its entries: ents[0 .. nlinked-1] were queued */
+    DWORD nlinked;
+};
+/* A signaller claims a wait block with Q_CLAIMING, consumes the object(s), unlinks the entries
+ * whose objects it holds locked and only then publishes the result (release): the waiter needs
+ * no lock round trip for those entries, and sees everything done for it. */
+enum { Q_PENDING = -1, Q_ABANDONED = 0x80, Q_TIMEOUT = 0x100, Q_ALERTED, Q_EXTRA, Q_CLAIMING = 0x200 };
+
+static TT_AI void entry_link(tt_object *o, tt_wait_entry *e)
+{
+    e->linked = true;
+    e->next = NULL; e->prev = o->wait_tail;
+    if (o->wait_tail) o->wait_tail->next = e; else o->wait_head = e;
+    o->wait_tail = e;
+}
+static TT_AI void entry_unlink(tt_object *o, tt_wait_entry *e)
+{
+    if (e->prev) e->prev->next = e->next; else o->wait_head = e->next;
+    if (e->next) e->next->prev = e->prev; else o->wait_tail = e->prev;
+    e->linked = false;
+}
+/* o locked by the caller, who claimed q */
+static TT_AI void q_unlink_held(tt_wait_q *q, tt_object *o, DWORD i)
+{
+    if (i < q->nlinked && q->ents[i].linked) entry_unlink(o, &q->ents[i]);
+}
+static TT_AI bool q_claim(tt_wait_q *q, int v)
+{
+    int exp = Q_PENDING;
+    return __atomic_compare_exchange_n(&q->signaled, &exp, v, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* a shared mutex whose owner thread is gone (another process died) is free and abandoned; the
+ * owners are Linux tids, unique across processes. Process-local mutexes are abandoned exactly
+ * when their owner thread exits (abandon_mutexes). */
 static bool owner_gone(pid_t tid)
 {
     char p[32]; snprintf(p, sizeof p, "/proc/self/task/%d", (int)tid);
@@ -405,190 +525,590 @@ static bool owner_gone(pid_t tid)
     snprintf(p, sizeof p, "/proc/%d", (int)tid);   /* a thread of another process: /proc/<tid> resolves too */
     return access(p, F_OK) != 0;
 }
-static bool is_signaled(tt_object *o, pid_t tid)
+static WINAPI __attribute__((noinline)) void ms_check_owner(tt_mutex_state *m)
+{
+    if (owner_gone(m->owner)) { m->owner = 0; m->recursion = 0; m->abandoned = true; }
+}
+
+/* object (and page) locked */
+static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: return tt_evs(o)->signaled;
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
-        if (m->owner && m->owner != tid && owner_gone(m->owner)) { m->owner = 0; m->recursion = 0; m->abandoned = true; }
+        if (o->sh && m->owner && m->owner != tid) ms_check_owner(m);
         return m->owner == 0 || m->owner == tid;
     }
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
     case TT_OBJ_THREAD: return o->u.thread.t->finished;
     case TT_OBJ_PROCESS: return o->u.process.exited;
-    case TT_OBJ_FILE: return true;
     default: return true;
     }
 }
+/* can the object satisfy another waiter after this one? */
+static TT_AI bool obj_has_more(tt_object *o)
+{
+    switch (o->type) {
+    case TT_OBJ_EVENT: return tt_evs(o)->signaled;
+    case TT_OBJ_MUTEX: return tt_mxs(o)->owner == 0;
+    case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
+    default: return true;
+    }
+}
+/* a lock-free look: may the object be signaled for tid? Used to skip locking objects that are
+ * clearly not signaled (a racing change is the same as looking a moment earlier) */
+static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
+{
+    switch (o->type) {
+    case TT_OBJ_EVENT: return __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_RELAXED);
+    case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || o->sh; }
+    case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
+    case TT_OBJ_THREAD: return __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED);
+    case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
+    default: return true;
+    }
+}
+static TT_AI bool obj_abandoned(tt_object *o) { return o->type == TT_OBJ_MUTEX && tt_mxs(o)->abandoned; }
 
-static bool satisfy(tt_object *o, pid_t tid)   /* returns abandoned */
+/* the thread's owned-mutex list holds a reference; it is changed by the owner thread, or by the
+ * thread that satisfies its wait (under the mutex lock, while the owner is in that wait) */
+static TT_AI void own_link(tt_thread *t, tt_object *o)
+{
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    o->own_prev = NULL; o->own_next = t->owned_mutexes;
+    if (o->own_next) o->own_next->own_prev = o;
+    t->owned_mutexes = o;
+}
+static TT_AI bool own_unlink(tt_thread *t, tt_object *o)   /* true: the caller drops the reference */
+{
+    if (!o->own_prev && t->owned_mutexes != o) return false;   /* not on the list */
+    if (o->own_prev) o->own_prev->own_next = o->own_next; else t->owned_mutexes = o->own_next;
+    if (o->own_next) o->own_next->own_prev = o->own_prev;
+    o->own_next = o->own_prev = NULL;
+    return true;
+}
+
+/* consume the object for a satisfied waiter */
+static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: if (!tt_evs(o)->manual) tt_evs(o)->signaled = false; break;
     case TT_OBJ_MUTEX: {
-        bool ab = tt_mxs(o)->abandoned; tt_mxs(o)->abandoned = false;
-        tt_mxs(o)->owner = tid; tt_mxs(o)->recursion++;
-        return ab;
+        tt_mutex_state *m = tt_mxs(o);
+        m->abandoned = false;
+        if (m->owner != tid) { m->owner = tid; m->recursion = 0; }
+        if (m->recursion++ == 0) own_link(t, o);
+        break;
     }
     case TT_OBJ_SEMAPHORE: tt_sms(o)->count--; break;
     default: break;
     }
-    return false;
 }
 
-static void run_apcs(tt_thread *t);
-
-/* shared objects of a wait are checked and consumed under their page locks, taken in inode order
- * (the same in every process, so two processes cannot deadlock) */
-static int shared_sorted(tt_object **objs, DWORD count, tt_object **out)
+/* a wait-all waiter, seen from one of its objects (o, locked with its page) */
+static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_object *o)
 {
-    int n = 0;
-    for (DWORD i = 0; i < count; i++) {
-        if (!objs[i]->sh) continue;
-        bool dup = false;
-        for (int k = 0; k < n; k++) if (out[k]->sh->p == objs[i]->sh->p) dup = true;
-        if (dup) continue;
-        int k = n++;
-        while (k > 0 && out[k - 1]->sh->id > objs[i]->sh->id) { out[k] = out[k - 1]; k--; }
-        out[k] = objs[i];
+    tt_object **objs = q->objs;
+    DWORD n = q->count, i, k;
+    bool ok = true;
+    for (i = 0; i < n; i++) {
+        if (objs[i] == o) continue;
+        if (!trylk(&objs[i]->lock)) { ok = false; break; }
+        if (objs[i]->sh && !ms_page_trylock(objs[i])) { unlk(&objs[i]->lock); ok = false; break; }
     }
-    return n;
+    if (ok) {
+        bool all = true, ab = false;
+        for (k = 0; k < n && all; k++) { all = obj_signaled(objs[k], q->tid); ab |= obj_abandoned(objs[k]); }
+        if (all && q_claim(q, Q_CLAIMING)) {
+            for (k = 0; k < n; k++) { satisfy(objs[k], q->tid, q->thread); q_unlink_held(q, objs[k], k); }
+            __atomic_store_n(&q->signaled, ab ? Q_ABANDONED : 0, __ATOMIC_RELEASE);
+            wake_deferred(q->thread);
+        }
+    } else {
+        wake_deferred(q->thread);   /* contended: it retries under its own ordered locking */
+    }
+    for (k = 0; k < i; k++) {
+        if (objs[k] == o) continue;
+        if (objs[k]->sh && objs[k] != o) ms_page_unlock(objs[k]);
+        unlk(&objs[k]->lock);
+    }
 }
 
-/* extra(): optional readiness check (e.g. "message queue has input") evaluated under the same
- * wake protocol; when it fires the result is WAIT_OBJECT_0 + count. */
-DWORD tt_wait_ex(DWORD count, const HANDLE *hs, bool wait_all, DWORD timeout, bool alertable, bool (*extra)(void))
+/* o (and its page) locked: hand it to its waiters, oldest first */
+static WINAPI void wake_locked(tt_object *o)
 {
-    if ((count == 0 && !extra) || count > 64) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
-    tt_object *objs[64];
-    for (DWORD i = 0; i < count; i++) {
-        objs[i] = tt_handle_get(hs[i], 0);
-        if (!objs[i]) { for (DWORD k = 0; k < i; k++) tt_object_release(objs[k]); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    for (tt_wait_entry *e = o->wait_head, *next; e; e = next) {
+        next = e->next;   /* e may be unlinked below (only entries of e's own wait block are) */
+        tt_wait_q *q = e->q;
+        if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) continue;
+        if (q->all) wake_all_try(q, o);
+        else if (obj_signaled(o, q->tid) && q_claim(q, Q_CLAIMING)) {
+            int v = e->index | (obj_abandoned(o) ? Q_ABANDONED : 0);
+            satisfy(o, q->tid, q->thread);
+            entry_unlink(o, e);
+            __atomic_store_n(&q->signaled, v, __ATOMIC_RELEASE);
+            wake_deferred(q->thread);
+        }
+        if (!obj_has_more(o)) break;
     }
-    tt_thread *me = tt_current();
-    pid_t tid = me->tid;
-    struct timespec deadline;
-    if (timeout != INFINITE) {
-        clock_gettime(CLOCK_MONOTONIC, &deadline);
-        deadline.tv_sec += timeout / 1000; deadline.tv_nsec += (timeout % 1000) * 1000000L;
-        if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+}
+void tt_obj_wake_locked(tt_object *o) { if (o->wait_head) wake_locked(o); }
+/* changes made by another process (the shobj relay thread) */
+void tt_obj_wake(tt_object *o)
+{
+    olock(o);
+    if (o->wait_head) { plock(o); wake_locked(o); punlock(o); }
+    ounlock(o);
+}
+
+/* ---- handle references without SysV calls (the hot paths are ms_abi) ---- */
+static WINAPI __attribute__((noinline)) void ms_object_destroy(tt_object *o) { object_destroy(o); }
+static TT_AI void oref_drop(tt_object *o) { if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) ms_object_destroy(o); }
+static TT_AI tt_object *href(HANDLE h, int type)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (h == (HANDLE)(LONG_PTR)-2) {   /* current thread pseudo handle */
+        tt_object *o = tt_current()->handle_obj;
+        if (!o || (type && type != TT_OBJ_THREAD)) return NULL;
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        return o;
     }
-    DWORD result;
-    pthread_mutex_lock(&tt_sync_lock);
+    if (v & 3 || v / 4 >= MAX_HANDLES) return NULL;
     for (;;) {
-        if (alertable && me->apcs) { pthread_mutex_unlock(&tt_sync_lock); run_apcs(me); result = WAIT_IO_COMPLETION; goto out; }
-        if (extra && extra()) { result = WAIT_OBJECT_0 + count; break; }
-        if (count == 0) goto sleep;
-        {
-            tt_object *shl[64]; int nsh = shared_sorted(objs, count, shl);
-            for (int k = 0; k < nsh; k++) tt_shobj_lock(shl[k]);
-            bool done = false;
-            if (wait_all) {
-                bool all = true;
-                for (DWORD i = 0; i < count && all; i++) all = is_signaled(objs[i], tid);
-                if (all) {
-                    bool ab = false;
-                    for (DWORD i = 0; i < count; i++) ab |= satisfy(objs[i], tid);
-                    result = ab ? WAIT_ABANDONED_0 : WAIT_OBJECT_0;
-                    done = true;
-                }
-            } else {
-                DWORD i;
-                for (i = 0; i < count; i++) if (is_signaled(objs[i], tid)) break;
-                if (i < count) { result = (satisfy(objs[i], tid) ? WAIT_ABANDONED_0 : WAIT_OBJECT_0) + i; done = true; }
-            }
-            for (int k = nsh - 1; k >= 0; k--) tt_shobj_unlock(shl[k]);
-            if (done) break;
-        }
-    sleep:
-        if (timeout == 0) { result = WAIT_TIMEOUT; break; }
-        struct timespec rel, *prel = NULL;
-        if (timeout != INFINITE) {
-            struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-            rel.tv_sec = deadline.tv_sec - now.tv_sec; rel.tv_nsec = deadline.tv_nsec - now.tv_nsec;
-            if (rel.tv_nsec < 0) { rel.tv_sec--; rel.tv_nsec += 1000000000L; }
-            if (rel.tv_sec < 0) { result = WAIT_TIMEOUT; break; }
-            prel = &rel;
-        }
-        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
-        for (DWORD i = 0; i < count; i++) waiter_add(objs[i], me);
-        if (alertable) me->in_alertable = 1;
-        pthread_mutex_unlock(&tt_sync_lock);
-        tt_futex_wait(&me->wake_seq, seq, prel);
-        pthread_mutex_lock(&tt_sync_lock);
-        me->in_alertable = 0;
-        for (DWORD i = 0; i < count; i++) waiter_remove(objs[i], me);
+        tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
+        if (!o) return NULL;
+        int n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+        do { if (n <= 0) break; } while (!__atomic_compare_exchange_n(&o->refs, &n, n + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+        if (n <= 0) return NULL;
+        if (__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) != o) { oref_drop(o); continue; }
+        if (type && o->type != type) { oref_drop(o); return NULL; }
+        return o;
     }
-    pthread_mutex_unlock(&tt_sync_lock);
-out:
-    for (DWORD i = 0; i < count; i++) tt_object_release(objs[i]);
-    return result;
 }
 
-DWORD tt_wait(DWORD count, const HANDLE *hs, bool wait_all, DWORD timeout, bool alertable)
+/* ---- state changes ---- */
+static TT_AI void event_set_local(tt_object *o)
 {
-    return tt_wait_ex(count, hs, wait_all, timeout, alertable, NULL);
+    olock(o);
+    o->u.event.signaled = true;
+    if (o->wait_head) wake_locked(o);
+    ounlock(o);
+}
+static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int op)
+{
+    olock(o); plock(o);
+    tt_evs(o)->signaled = op != 1;
+    if (op != 1 && o->wait_head) wake_locked(o);
+    if (op == 2) tt_evs(o)->signaled = false;
+    punlock(o);
+    if (op != 1) ms_page_notify(o);
+    ounlock(o);
+}
+void tt_event_set(tt_object *o) { if (o->sh) event_op_shared(o, 0); else event_set_local(o); }
+void tt_event_set_locked(tt_object *o) { tt_event_set(o); }
+void tt_event_reset(tt_object *o)
+{
+    if (o->sh) { event_op_shared(o, 1); return; }
+    olock(o); o->u.event.signaled = false; ounlock(o);
 }
 
-/* wake a thread blocked in tt_wait_ex / GetMessage (used when posting messages) */
-void tt_thread_wake(tt_thread *t)
+/* SignalObjectAndWait's signal on a locked object (and page); false + *err when it fails.
+ * *freed: a mutex was released (the caller drops the owned list's reference after unlocking) */
+static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, bool *freed)
 {
-    __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_RELEASE);
-    tt_futex_wake(&t->wake_seq, 1);
-}
-
-static WINAPI DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return tt_wait(1, &h, false, ms, false); }
-static WINAPI DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return tt_wait(1, &h, false, ms, alertable); }
-static WINAPI DWORD tt_WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms) { return tt_wait(n, h, all, ms, false); }
-static WINAPI DWORD tt_WaitForMultipleObjectsEx(DWORD n, const HANDLE *h, BOOL all, DWORD ms, BOOL alertable) { return tt_wait(n, h, all, ms, alertable); }
-static WINAPI DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable)
-{
-    tt::Ref o = tt::handle(sig, 0);
-    if (o) {
-        pthread_mutex_lock(&tt_sync_lock);
-        tt_shobj_lock(o.get());
-        if (o->type == TT_OBJ_EVENT) tt_evs(o)->signaled = true;
-        else if (o->type == TT_OBJ_SEMAPHORE) tt_sms(o)->count++;
-        else if (o->type == TT_OBJ_MUTEX && tt_mxs(o)->owner == tt_current()->tid && !--tt_mxs(o)->recursion) tt_mxs(o)->owner = 0;
-        tt_shobj_unlock(o.get());
-        tt_signal_object_locked(o.get());
-        pthread_mutex_unlock(&tt_sync_lock);
+    switch (o->type) {
+    case TT_OBJ_EVENT: tt_evs(o)->signaled = true; return true;
+    case TT_OBJ_SEMAPHORE: {
+        tt_sem_state *s = tt_sms(o);
+        if (s->count >= s->max) { *err = ERROR_TOO_MANY_POSTS; return false; }
+        s->count++;
+        return true;
     }
-    return tt_wait(1, &w, false, ms, alertable);
+    case TT_OBJ_MUTEX: {
+        tt_mutex_state *m = tt_mxs(o);
+        if (m->owner != me->tid) { *err = ERROR_NOT_OWNER; return false; }
+        if (--m->recursion == 0) { m->owner = 0; *freed = own_unlink(me, o); }
+        return true;
+    }
+    default: *err = ERROR_INVALID_HANDLE; return false;
+    }
 }
 
-/* ------------------------------------------------------------------ APCs */
-
+/* ---- APCs ---- */
 struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; struct tt_apc *next; };
 
-static void run_apcs(tt_thread *t)
+static WINAPI __attribute__((noinline)) void run_apcs(tt_thread *t)
 {
     for (;;) {
-        pthread_mutex_lock(&tt_sync_lock);
+        lk(&t->apc_lock);
         struct tt_apc *a = t->apcs;
         if (a) t->apcs = a->next;
-        pthread_mutex_unlock(&tt_sync_lock);
+        unlk(&t->apc_lock);
         if (!a) return;
         a->fn(a->arg);
         free(a);
     }
 }
+static TT_AI bool apc_pending(tt_thread *t) { return __atomic_load_n(&t->apcs, __ATOMIC_ACQUIRE) != NULL; }
 
-/* also from native threads (socket completion routines): touches no TEB */
+/* also from native threads (socket completion routines, timers): touches no TEB */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
     struct tt_apc *a = ((tt_apc*)calloc(1, sizeof *a)); a->fn = fn; a->arg = arg;
-    pthread_mutex_lock(&tt_sync_lock);
-    struct tt_apc **pp = &t->apcs; while (*pp) pp = &(*pp)->next; *pp = a;
-    __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_RELEASE);
-    tt_futex_wake(&t->wake_seq, 1);
-    pthread_mutex_unlock(&tt_sync_lock);
+    lk(&t->apc_lock);
+    struct tt_apc **pp = &t->apcs; while (*pp) pp = &(*pp)->next;
+    __atomic_store_n(pp, a, __ATOMIC_RELEASE);
+    unlk(&t->apc_lock);
+    tt_thread_wake(t);
 }
+
+/* wake a thread blocked in a wait or in GetMessage (used when posting messages and APCs) */
+void tt_thread_wake(tt_thread *t)
+{
+    __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
+    tt_futex_wake(&t->wake_seq, 1);
+}
+
+/* ---- waiting ---- */
+static WINAPI __attribute__((noinline)) bool ms_call_extra(bool (*f)(void)) { return f(); }
+/* Spinning before sleeping. A thread about to sleep in a wait first watches its wait block for
+ * a few microseconds: when the object comes within that time (thread ping-pong, job queues, a
+ * short critical section), neither side pays a context switch, and the signaller skips the futex
+ * wake (the waiter is not marked sleeping). Windows does not do this. The waiter is queued while
+ * it spins, so the semantics are unchanged. Adaptive per thread: after 4 spins in a row that
+ * came to nothing (long waits: idle workers, UI threads), it only probes every 16th wait, so a
+ * thread whose waits are long pays about 1 us per wait on average. 20 us keeps a hand-off chain
+ * of a few threads (a contended mutex: FIFO hand-over as on Windows) out of the scheduler; 4 us
+ * is enough for two-thread ping-pong. TITANIA_WAIT_SPIN_US sets the budget (0 turns it off). */
+static int wait_spin = -1;   /* pause iterations */
+static __thread unsigned spin_misses, spin_skips;
+static WINAPI __attribute__((noinline, cold)) int ms_wait_spin_init(void)
+{
+    const char *e = getenv("TITANIA_WAIT_SPIN_US");
+    int us = e ? atoi(e) : 20, v = 0;
+    if (us > 0 && tt_ncpus() > 1) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int i = 0; i < 1000; i++) __builtin_ia32_pause();
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        long ns = (b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec);   /* per 1000 pauses */
+        if (ns < 1000) ns = 1000;
+        long it = (long)us * 1000000L / ns;
+        v = it < 1 ? 1 : it > 1000000 ? 1000000 : (int)it;
+    }
+    __atomic_store_n(&wait_spin, v, __ATOMIC_RELAXED);
+    return v;
+}
+
+/* lock all objects of a wait-all in address order, then their shared pages in inode order */
+struct all_locks { tt_object *sorted[64]; tt_object *pages[64]; int n, npages; };
+static WINAPI __attribute__((noinline)) void all_lock(all_locks *l)
+{
+    for (int i = 0; i < l->n; i++) olock(l->sorted[i]);
+    for (int i = 0; i < l->npages; i++) ms_page_lock(l->pages[i]);
+}
+static WINAPI __attribute__((noinline)) void all_unlock(all_locks *l)
+{
+    for (int i = l->npages - 1; i >= 0; i--) ms_page_unlock(l->pages[i]);
+    for (int i = l->n - 1; i >= 0; i--) ounlock(l->sorted[i]);
+}
+/* all locks held */
+static TT_AI void all_try_locked(tt_wait_q *q)
+{
+    if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) return;
+    bool ab = false;
+    for (DWORD i = 0; i < q->count; i++) { if (!obj_signaled(q->objs[i], q->tid)) return; ab |= obj_abandoned(q->objs[i]); }
+    if (q_claim(q, ab ? Q_ABANDONED : 0))
+        for (DWORD i = 0; i < q->count; i++) { satisfy(q->objs[i], q->tid, q->thread); q_unlink_held(q, q->objs[i], i); }
+}
+/* wait-any: try object i (not linked or linked, either way) */
+static TT_AI void any_try(tt_wait_q *q, DWORD i)
+{
+    tt_object *o = q->objs[i];
+    olock(o); plock(o);
+    if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled(o, q->tid)
+        && q_claim(q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
+        satisfy(o, q->tid, q->thread);
+        q_unlink_held(q, o, i);
+    }
+    punlock(o); ounlock(o);
+}
+
+/* The wait itself. objs hold references (released by the caller); count may be 0 (a pure sleep
+ * on the current-process pseudo handle). sig: SignalObjectAndWait's object, signaled after this
+ * thread is on the wait list, so a PulseEvent provoked by the signal still reaches it.
+ * Returns the WAIT_* code; WAIT_FAILED with *err. */
+static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs, DWORD count, bool all, DWORD timeout, bool alertable,
+                                                        bool (*extra)(void), tt_object *sig, DWORD *err, bool skip_try = false)
+{
+    tt_thread *me = tt_current();
+    tt_wait_q q;
+    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all; q.count = count; q.objs = objs; q.ents = NULL; q.nlinked = 0;
+    all_locks al;
+    bool poll = false;   /* a shared mutex: its owner may die in another process without telling us */
+    for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll = true;
+    if (all) {
+        al.n = (int)count; al.npages = 0;
+        for (DWORD i = 0; i < count; i++) {   /* insertion sorts: count <= 64 */
+            int k = (int)i;
+            while (k > 0 && al.sorted[k - 1] > objs[i]) { al.sorted[k] = al.sorted[k - 1]; k--; }
+            al.sorted[k] = objs[i];
+            if (!objs[i]->sh) continue;
+            bool dup = false;
+            for (int j = 0; j < al.npages; j++) if (al.pages[j]->sh->p == objs[i]->sh->p) dup = true;
+            if (dup) continue;
+            k = al.npages++;
+            while (k > 0 && al.pages[k - 1]->sh->id > objs[i]->sh->id) { al.pages[k] = al.pages[k - 1]; k--; }
+            al.pages[k] = objs[i];
+        }
+    }
+
+    /* one try without queueing (skip_try: the caller just tried; queueing checks again) */
+    if (!sig && !skip_try) {
+        if (all) { if (count) { all_lock(&al); all_try_locked(&q); all_unlock(&al); } }
+        else for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) if (obj_maybe_signaled(objs[i], q.tid)) any_try(&q, i);
+        if (q.signaled != Q_PENDING) goto done;
+        if (alertable && apc_pending(me)) { q.signaled = Q_ALERTED; goto done; }
+        if (extra && ms_call_extra(extra)) { q.signaled = Q_EXTRA; goto done; }
+        if (timeout == 0) { q.signaled = Q_TIMEOUT; goto done; }
+    }
+    {
+        struct timespec deadline;
+        if (timeout != INFINITE && timeout) {
+            ms_now(&deadline);
+            deadline.tv_sec += timeout / 1000; deadline.tv_nsec += (timeout % 1000) * 1000000L;
+            if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+        }
+        tt_wait_entry ents[64];
+        q.ents = ents;
+        bool failed = false;
+        if (sig) {
+            /* one wait object: both objects locked (address order, pages in inode order) while
+             * this thread joins the wait list and the signal happens */
+            tt_object *w = objs[0], *a = sig < w ? sig : w, *b = sig < w ? w : sig;
+            tt_object *pa = a->sh ? a : NULL, *pb = b->sh ? b : NULL;
+            if (pa && pb && pa->sh->p == pb->sh->p) pb = NULL;
+            if (pa && pb && pa->sh->id > pb->sh->id) { tt_object *t = pa; pa = pb; pb = t; }
+            if (!pa) { pa = pb; pb = NULL; }
+            olock(a); if (b != a) olock(b);
+            if (pa) ms_page_lock(pa);
+            if (pb) ms_page_lock(pb);
+            bool freed = false;
+            if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
+            else {
+                ents[0].q = &q; ents[0].index = 0;
+                entry_link(w, &ents[0]);
+                q.nlinked = 1;
+                if (sig->wait_head) wake_locked(sig);   /* may satisfy this very wait when sig == w */
+                if (q.signaled == Q_PENDING && obj_signaled(w, q.tid) && q_claim(&q, obj_abandoned(w) ? Q_ABANDONED : 0)) {
+                    satisfy(w, q.tid, me);
+                    q_unlink_held(&q, w, 0);
+                }
+            }
+            if (pb) ms_page_unlock(pb);
+            if (pa) ms_page_unlock(pa);
+            if (!failed && sig->sh) ms_page_notify(sig);
+            if (b != a) ounlock(b);
+            ounlock(a);
+            if (freed) oref_drop(sig);
+            if (failed) return WAIT_FAILED;
+        } else {
+            for (DWORD i = 0; i < count; i++) {
+                /* wait-any: once satisfied (by an object found here or by a signaller through an
+                 * entry already queued) the rest need not be queued */
+                if (!all && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
+                tt_object *o = objs[i];
+                ents[i].q = &q; ents[i].index = (int)i;
+                olock(o); plock(o);
+                entry_link(o, &ents[i]);
+                q.nlinked = i + 1;
+                if (!all && q.signaled == Q_PENDING && obj_signaled(o, q.tid) && q_claim(&q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
+                    satisfy(o, q.tid, me);
+                    entry_unlink(o, &ents[i]);
+                }
+                punlock(o); ounlock(o);
+            }
+        }
+        bool spun = false;
+        for (;;) {
+            uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
+            if (all && count) {
+                all_lock(&al); all_try_locked(&q); all_unlock(&al);
+                if (q.signaled != Q_PENDING) break;
+            }
+            if (alertable && apc_pending(me)) { q_claim(&q, Q_ALERTED); continue; }
+            if (extra && ms_call_extra(extra)) { q_claim(&q, Q_EXTRA); continue; }
+            struct timespec rel, *prel = NULL;
+            bool slice = false;
+            if (timeout == 0) { q_claim(&q, Q_TIMEOUT); continue; }
+            if (timeout != INFINITE) {
+                struct timespec now; ms_now(&now);
+                rel.tv_sec = deadline.tv_sec - now.tv_sec; rel.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+                if (rel.tv_nsec < 0) { rel.tv_sec--; rel.tv_nsec += 1000000000L; }
+                if (rel.tv_sec < 0) { q_claim(&q, Q_TIMEOUT); continue; }
+                prel = &rel;
+            }
+            if (poll && (!prel || rel.tv_sec > 0 || rel.tv_nsec > 100000000L)) { rel.tv_sec = 0; rel.tv_nsec = 100000000L; prel = &rel; slice = true; }
+            if (!spun && count) {
+                spun = true;
+                int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+                if (n < 0) n = ms_wait_spin_init();
+                if (spin_misses >= 4 && ++spin_skips < 16) n = 0;
+                if (n) {
+                    spin_skips = 0;
+                    int i = 0;
+                    for (; i < n; i++) {
+                        if (__atomic_load_n(&q.signaled, __ATOMIC_RELAXED) != Q_PENDING || __atomic_load_n(&me->wake_seq, __ATOMIC_RELAXED) != seq) break;
+                        __builtin_ia32_pause();
+                    }
+                    if (i < n) { spin_misses = 0; continue; }
+                    if (spin_misses < 8) spin_misses++;
+                }
+            }
+            __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING) ms_futex_wait(&me->wake_seq, seq, prel);
+            __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+            if (slice && !all) for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) any_try(&q, i);
+        }
+        /* a signaller that claimed us is still publishing: a few instructions */
+        while (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_CLAIMING) __builtin_ia32_pause();
+        /* the entries nobody unlinked for us (only the claimer unlinks, before publishing) */
+        for (DWORD i = 0; i < q.nlinked; i++) {
+            if (!ents[i].linked) continue;
+            olock(objs[i]);
+            if (ents[i].linked) entry_unlink(objs[i], &ents[i]);
+            ounlock(objs[i]);
+        }
+    }
+done:
+    int s = q.signaled;
+    if (s == Q_TIMEOUT) return WAIT_TIMEOUT;
+    if (s == Q_ALERTED) { run_apcs(me); return WAIT_IO_COMPLETION; }
+    if (s == Q_EXTRA) return WAIT_OBJECT_0 + count;
+    return ((s & Q_ABANDONED) ? WAIT_ABANDONED_0 : WAIT_OBJECT_0) + (DWORD)(s & 0x7F);
+}
+
+/* handles -> referenced objects. single: WaitForSingleObject rules (pseudo handles allowed).
+ * Returns false with *err; on success *count_out objects hold references. */
+static WINAPI __attribute__((noinline)) HANDLE ms_std_handle(int fd) { return tt_std_handle(fd); }
+/* STD_INPUT_HANDLE etc. (as DWORD constants they arrive zero- or sign-extended): kernel32 maps
+ * them to the standard handles */
+static TT_AI HANDLE std_translate(HANDLE h)
+{
+    uintptr_t v = (uintptr_t)h;
+#ifdef __x86_64__
+    if ((v >> 32) != 0 && (v >> 32) != 0xFFFFFFFFu) return h;
+#endif
+    uint32_t lo = (uint32_t)v;
+    if (lo < 0xFFFFFFF4u || lo > 0xFFFFFFF6u) return h;
+    return ms_std_handle((int)(0xFFFFFFF6u - lo));
+}
+static TT_AI void drop_all(tt_object **objs, DWORD n) { for (DWORD i = 0; i < n; i++) oref_drop(objs[i]); }
+
+/* the MS ABI core of WaitForMultipleObjects(Ex), NtWaitForMultipleObjects, MsgWaitForMultipleObjects */
+static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, const HANDLE *hs, bool all, DWORD timeout, bool alertable, bool (*extra)(void), bool kernel32)
+{
+    if ((count == 0 && !extra) || count > 64) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+    tt_object *objs[64];
+    for (DWORD i = 0; i < count; i++) {
+        HANDLE h = kernel32 ? std_translate(hs[i]) : hs[i];
+        objs[i] = h == (HANDLE)(LONG_PTR)-2 ? NULL : href(h, 0);   /* no pseudo handles here */
+        if (!objs[i]) { drop_all(objs, i); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    }
+    if (all)   /* the same object twice: STATUS_INVALID_PARAMETER_MIX */
+        for (DWORD i = 1; i < count; i++)
+            for (DWORD k = 0; k < i; k++)
+                if (objs[i] == objs[k]) { drop_all(objs, count); tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+    DWORD err = 0;
+    DWORD r = wait_core(objs, count, all, timeout, alertable, extra, NULL, &err);
+    drop_all(objs, count);
+    if (r == WAIT_FAILED) tt_set_last_error(err);
+    return r;
+}
+
+/* WaitForSingleObject(Ex): the uncontended paths stay inline and lock one object */
+static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool kernel32)
+{
+    tt_object *o = href(h, 0);
+    if (!o) {
+        if (kernel32) { HANDLE t = std_translate(h); if (t != h) o = href(t, 0); }
+        if (!o) {
+            if (h == (HANDLE)(LONG_PTR)-1) {   /* the current process: never signaled while we run */
+                DWORD err;
+                return wait_core(NULL, 0, false, timeout, alertable, NULL, NULL, &err);
+            }
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        }
+    }
+    bool tried = false;
+    if (!o->sh) {
+        tt_thread *me = tt_current();
+        if (obj_maybe_signaled(o, me->tid)) {
+            olock(o);
+            if (obj_signaled(o, me->tid)) {
+                bool ab = obj_abandoned(o);
+                satisfy(o, me->tid, me);
+                ounlock(o);
+                oref_drop(o);
+                return ab ? WAIT_ABANDONED_0 : WAIT_OBJECT_0;
+            }
+            ounlock(o);
+        }
+        if (timeout == 0 && !(alertable && apc_pending(me))) { oref_drop(o); return WAIT_TIMEOUT; }
+        tried = timeout != 0;   /* wait_core queues and checks under one lock */
+    }
+    DWORD err = 0;
+    DWORD r = wait_core(&o, 1, false, timeout, alertable, NULL, NULL, &err, tried);
+    oref_drop(o);
+    if (r == WAIT_FAILED) tt_set_last_error(err);
+    return r;
+}
+
+/* SysV entry points for other subsystems (user32 MsgWaitForMultipleObjectsEx, ntdll) */
+DWORD tt_wait_ex(DWORD count, const HANDLE *hs, bool wait_all, DWORD timeout, bool alertable, bool (*extra)(void))
+{
+    return wait_multi(count, hs, wait_all, timeout, alertable, extra, false);
+}
+DWORD tt_wait(DWORD count, const HANDLE *hs, bool wait_all, DWORD timeout, bool alertable)
+{
+    return wait_multi(count, hs, wait_all, timeout, alertable, NULL, false);
+}
+/* NtWaitForSingleObject: pseudo handles yes, std handles no */
+DWORD tt_wait_single(HANDLE h, DWORD timeout, bool alertable) { return wait_single(h, timeout, alertable, false); }
+
+static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return wait_single(h, ms, false, true); }
+static WINAPI TT_NOSP DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return wait_single(h, ms, alertable, true); }
+static WINAPI DWORD tt_WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms) { return wait_multi(n, h, all, ms, false, NULL, true); }
+static WINAPI DWORD tt_WaitForMultipleObjectsEx(DWORD n, const HANDLE *h, BOOL all, DWORD ms, BOOL alertable) { return wait_multi(n, h, all, ms, alertable, NULL, true); }
+/* Both handles are checked before anything happens. The signal comes after this thread is on
+ * the wait list (Windows only promises "more efficient than two calls"; this is the stronger
+ * guarantee programs written against Wine's server-side implementation rely on). */
+static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable)
+{
+    tt_object *s = href(sig, 0);
+    if (!s || (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX)) {
+        if (s) oref_drop(s);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    }
+    tt_object *o = href(w, 0);
+    if (!o) { HANDLE t = std_translate(w); if (t != w) o = href(t, 0); }
+    if (!o) { oref_drop(s); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    DWORD err = 0;
+    DWORD r = wait_core(&o, 1, false, ms, alertable, NULL, s, &err);
+    oref_drop(o); oref_drop(s);
+    if (r == WAIT_FAILED) tt_set_last_error(err);
+    return r;
+}
+
 static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULONG_PTR arg)
 {
     tt::Ref o = tt::handle(th, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
     tt_queue_apc(o->u.thread.t, fn, arg);
     return 1;
 }
@@ -598,16 +1118,13 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 static WINAPI DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 {
     tt_thread *me = tt_current();
-    if (alertable && me->apcs) { run_apcs(me); return WAIT_IO_COMPLETION; }
-    if (ms == 0) { sched_yield(); return 0; }
     if (alertable) {
-        /* wait on our wake word so a queued APC interrupts the sleep */
-        struct timespec rel = { ms / 1000, (ms % 1000) * 1000000L };
-        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
-        if (!me->apcs) tt_futex_wait(&me->wake_seq, seq, ms == INFINITE ? NULL : &rel);
-        if (me->apcs) { run_apcs(me); return WAIT_IO_COMPLETION; }
-        return 0;
+        DWORD err;
+        if (ms == 0 && !apc_pending(me)) { sched_yield(); return 0; }
+        DWORD r = wait_core(NULL, 0, false, ms, true, NULL, NULL, &err);
+        return r == WAIT_IO_COMPLETION ? r : 0;
     }
+    if (ms == 0) { sched_yield(); return 0; }
     if (ms == INFINITE) for (;;) pause();
     struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
@@ -642,14 +1159,32 @@ tt_object *tt_thread_object_new(tt_thread *t)
     return o;
 }
 
+/* the mutexes of an exiting thread are released and abandoned: their waiters get WAIT_ABANDONED */
+static void abandon_mutexes(tt_thread *t)
+{
+    while (tt_object *m = t->owned_mutexes) {
+        olock(m); plock(m);
+        bool linked = own_unlink(t, m);
+        tt_mutex_state *s = tt_mxs(m);
+        bool mine = s->owner == t->tid;
+        if (mine) { s->owner = 0; s->recursion = 0; s->abandoned = true; if (m->wait_head) wake_locked(m); }
+        punlock(m);
+        if (mine && m->sh) tt_shobj_notify(m);
+        ounlock(m);
+        if (linked) tt_object_release(m);
+    }
+}
+
 void tt_thread_finished(tt_thread *t)
 {
-    pthread_mutex_lock(&tt_sync_lock);
+    abandon_mutexes(t);
+    tt_object *o = t->handle_obj;
+    if (!o) { t->finished = 1; return; }
+    olock(o);
     t->finished = 1;
-    /* release abandoned mutexes is handled lazily: owner tid no longer exists */
-    if (t->handle_obj) tt_signal_object_locked(t->handle_obj);
-    pthread_mutex_unlock(&tt_sync_lock);
-    if (t->handle_obj) tt_object_release(t->handle_obj);
+    if (o->wait_head) wake_locked(o);
+    ounlock(o);
+    tt_object_release(o);
 }
 
 /* ------------------------------------------------------------------ events / mutexes / semaphores */
@@ -701,21 +1236,20 @@ static WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name)
 static WINAPI HANDLE tt_OpenEventW(DWORD access, BOOL inherit, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = tt_OpenEventA(access, inherit, n); free(n); return h; }
 
-static BOOL event_op(HANDLE h, int op)
+/* op: 0 SetEvent, 1 ResetEvent, 2 PulseEvent (satisfies the threads waiting right now, then resets) */
+static TT_AI BOOL event_op(HANDLE h, int op)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_EVENT);
+    tt_object *o = href(h, TT_OBJ_EVENT);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    pthread_mutex_lock(&tt_sync_lock);
-    if (op == 0) tt_event_set_locked(o.get());
-    else if (op == 1) { tt_shobj_lock(o.get()); tt_evs(o)->signaled = false; tt_shobj_unlock(o.get()); }
-    else {   /* PulseEvent: wake current waiters, then reset */
-        tt_event_set_locked(o.get());
-        pthread_mutex_unlock(&tt_sync_lock);
-        sched_yield();
-        pthread_mutex_lock(&tt_sync_lock);
-        tt_shobj_lock(o.get()); tt_evs(o)->signaled = false; tt_shobj_unlock(o.get());
+    if (o->sh) event_op_shared(o, op);
+    else {
+        olock(o);
+        o->u.event.signaled = op != 1;
+        if (op != 1 && o->wait_head) wake_locked(o);
+        if (op == 2) o->u.event.signaled = false;
+        ounlock(o);
     }
-    pthread_mutex_unlock(&tt_sync_lock);
+    oref_drop(o);
     return TRUE;
 }
 static WINAPI BOOL tt_SetEvent(HANDLE h) { return event_op(h, 0); }
@@ -725,8 +1259,17 @@ static WINAPI BOOL tt_PulseEvent(HANDLE h) { return event_op(h, 2); }
 static WINAPI HANDLE tt_CreateMutexA(void *sa, BOOL owned, LPCSTR name)
 {
     tt_object *o = tt_object_new(TT_OBJ_MUTEX);
-    if (owned) { tt_mxs(o)->owner = tt_current()->tid; tt_mxs(o)->recursion = 1; }   /* ignored when the name exists */
-    return create_named(o, name, TT_OBJ_MUTEX, sa);
+    tt_thread *me = tt_current();
+    if (owned) { tt_mxs(o)->owner = me->tid; tt_mxs(o)->recursion = 1; }   /* ignored when the name exists */
+    HANDLE h = create_named(o, name, TT_OBJ_MUTEX, sa);
+    if (h && owned && tt_get_last_error() != ERROR_ALREADY_EXISTS) {   /* a new mutex we own: on our list */
+        tt_object *m = href(h, TT_OBJ_MUTEX);
+        olock(m); plock(m);
+        if (tt_mxs(m)->owner == me->tid) own_link(me, m);
+        punlock(m); ounlock(m);
+        oref_drop(m);
+    }
+    return h;
 }
 static WINAPI HANDLE tt_CreateMutexW(void *sa, BOOL owned, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = tt_CreateMutexA(sa, owned, n); free(n); return h; }
 static WINAPI HANDLE tt_CreateMutexExW(void *sa, LPCWSTR name, DWORD flags, DWORD access) { (void)access; return tt_CreateMutexW(sa, flags & 1, name); }
@@ -737,17 +1280,24 @@ static WINAPI HANDLE tt_OpenSemaphoreA(DWORD a, BOOL i, LPCSTR name) { (void)a; 
 static WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = tt_OpenSemaphoreA(a, i, n); free(n); return h; }
 static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_MUTEX);
+    tt_object *o = href(h, TT_OBJ_MUTEX);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    BOOL ok = TRUE;
-    pthread_mutex_lock(&tt_sync_lock);
-    tt_shobj_lock(o.get());
-    bool freed = false;
-    if (tt_mxs(o)->owner != tt_current()->tid) { ok = FALSE; tt_set_last_error(ERROR_NOT_OWNER); }
-    else if (--tt_mxs(o)->recursion == 0) { tt_mxs(o)->owner = 0; freed = true; }
-    tt_shobj_unlock(o.get());
-    if (freed) tt_signal_object_locked(o.get());
-    pthread_mutex_unlock(&tt_sync_lock);
+    tt_thread *me = tt_current();
+    bool ok = true, freed = false;
+    olock(o); plock(o);
+    tt_mutex_state *m = tt_mxs(o);
+    if (m->owner != me->tid) ok = false;
+    else if (--m->recursion == 0) {
+        m->owner = 0;
+        freed = own_unlink(me, o);
+        if (o->wait_head) wake_locked(o);
+        if (o->sh) ms_page_notify(o);
+    }
+    punlock(o);
+    ounlock(o);
+    if (freed) oref_drop(o);   /* the owned list's reference */
+    oref_drop(o);
+    if (!ok) tt_set_last_error(ERROR_NOT_OWNER);
     return ok;
 }
 
@@ -760,20 +1310,30 @@ static WINAPI HANDLE tt_CreateSemaphoreA(void *sa, LONG init, LONG max, LPCSTR n
 }
 static WINAPI HANDLE tt_CreateSemaphoreW(void *sa, LONG init, LONG max, LPCWSTR name) { char *n = tt_w2u(name, -1); HANDLE h = tt_CreateSemaphoreA(sa, init, max, n); free(n); return h; }
 static WINAPI HANDLE tt_CreateSemaphoreExW(void *sa, LONG init, LONG max, LPCWSTR name, DWORD f, DWORD a) { (void)f; (void)a; return tt_CreateSemaphoreW(sa, init, max, name); }
+/* n <= 0: ERROR_INVALID_PARAMETER, above the maximum: ERROR_TOO_MANY_POSTS; *prev is only
+ * written on success */
 static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_SEMAPHORE);
+    tt_object *o = href(h, TT_OBJ_SEMAPHORE);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    BOOL ok = TRUE;
-    pthread_mutex_lock(&tt_sync_lock);
-    tt_shobj_lock(o.get());
-    if (prev) *prev = tt_sms(o)->count;
-    if (n <= 0 || tt_sms(o)->count + n > tt_sms(o)->max) { ok = FALSE; tt_set_last_error(ERROR_TOO_MANY_POSTS); }
-    else tt_sms(o)->count += n;
-    tt_shobj_unlock(o.get());
-    if (ok) tt_signal_object_locked(o.get());
-    pthread_mutex_unlock(&tt_sync_lock);
-    return ok;
+    if (n <= 0) { oref_drop(o); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool ok = true;
+    LONG old;
+    olock(o); plock(o);
+    tt_sem_state *s = tt_sms(o);
+    old = s->count;
+    if ((LONGLONG)s->count + n > s->max) ok = false;
+    else {
+        s->count += n;
+        if (o->wait_head) wake_locked(o);
+    }
+    punlock(o);
+    if (ok && o->sh) ms_page_notify(o);
+    ounlock(o);
+    oref_drop(o);
+    if (!ok) { tt_set_last_error(ERROR_TOO_MANY_POSTS); return FALSE; }
+    if (prev) *prev = old;
+    return TRUE;
 }
 
 /* Waitable timers (simple: a helper thread per armed timer would be overkill; we implement
@@ -787,9 +1347,7 @@ static void *timer_thread(void *p)
     if (v < 0) { v = -v; ts.tv_sec = v / 10000000; ts.tv_nsec = (v % 10000000) * 100; clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL); }
     else { LONGLONG u = v - 116444736000000000LL; ts.tv_sec = u / 10000000; ts.tv_nsec = (u % 10000000) * 100; clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, NULL); }
     for (;;) {
-        pthread_mutex_lock(&tt_sync_lock);
-        tt_event_set_locked(ta->o);
-        pthread_mutex_unlock(&tt_sync_lock);
+        tt_event_set(ta->o);
         if (ta->period <= 0) break;
         ts.tv_sec = ta->period / 1000; ts.tv_nsec = (ta->period % 1000) * 1000000L;
         nanosleep(&ts, NULL);
@@ -810,7 +1368,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     (void)cb; (void)arg; (void)resume;
     tt_object *o = tt_handle_get(h, TT_OBJ_EVENT);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    pthread_mutex_lock(&tt_sync_lock); tt_evs(o)->signaled = false; pthread_mutex_unlock(&tt_sync_lock);
+    tt_event_reset(o);
     timer_arm *ta = ((timer_arm*)calloc(1, sizeof *ta)); ta->o = o; ta->due = *due; ta->period = period;
     pthread_t th; pthread_create(&th, NULL, timer_thread, ta); pthread_detach(th);
     return TRUE;
@@ -818,14 +1376,6 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
 static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, void *wc, ULONG delay)
 { (void)wc; (void)delay; return tt_SetWaitableTimer(h, due, period, cb, arg, FALSE); }
 static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h) { (void)h; return TRUE; }
-
-
-/* Hot paths below are ms_abi functions. Calling a SysV function from them forces GCC to save
- * xmm6-15 (callee-saved on Windows) in every prologue, even on the uncontended path. Routing
- * the rare futex calls through ms_abi trampolines keeps the fast paths free of those spills. */
-static WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { return tt_futex_wait(a, v, t); }
-static WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
-static WINAPI __attribute__((noinline, cold)) int ms_errno(void) { return errno; }
 
 /* ------------------------------------------------------------------ CRITICAL_SECTION */
 

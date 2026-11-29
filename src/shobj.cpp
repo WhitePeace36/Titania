@@ -28,7 +28,7 @@
 #include <string>
 #include <vector>
 
-extern void tt_signal_object_local(tt_object *o);
+extern void tt_obj_wake(tt_object *o);   /* sync.cpp: run the wake logic for this process's waiters */
 
 namespace {
 constexpr uint32_t PAGE_MAGIC = 0x4A425354;   /* "TSBJ" */
@@ -79,9 +79,7 @@ void *relay_main(void *)
             }
         }
         for (tt_object *o : fire) {
-            pthread_mutex_lock(&tt_sync_lock);
-            tt_signal_object_local(o);
-            pthread_mutex_unlock(&tt_sync_lock);
+            tt_obj_wake(o);
             tt_object_release(o);
         }
     }

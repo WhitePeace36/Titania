@@ -768,7 +768,11 @@ static WINAPI NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, i
     if (r == 0xFFFFFFFF) return ST_INVALID_HANDLE;
     return (NTSTATUS_)r;   /* WAIT_OBJECT_0+i, WAIT_ABANDONED_0+i, STATUS_TIMEOUT (0x102), STATUS_USER_APC (0xC0) */
 }
-static WINAPI NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, const LONGLONG *t) { return tt_NtWaitForMultipleObjects(1, &h, 1, alertable, t); }
+static WINAPI NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, const LONGLONG *t)
+{
+    DWORD r = tt_wait_single(h, timeout_ms(t), alertable);
+    return r == 0xFFFFFFFF ? ST_INVALID_HANDLE : (NTSTATUS_)r;
+}
 static WINAPI NTSTATUS_ tt_NtCreateEvent(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, int type, BOOLEAN initial)
 {
     (void)access;

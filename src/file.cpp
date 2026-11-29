@@ -260,7 +260,7 @@ static void nt_signal(HANDLE ev)
 {
     if (!ev) return;
     tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
-    if (e) { pthread_mutex_lock(&tt_sync_lock); tt_event_set_locked(e.get()); pthread_mutex_unlock(&tt_sync_lock); }
+    if (e) tt_event_set(e.get());
 }
 static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
                                       ULONG len, LONGLONG *off, ULONG *key)
