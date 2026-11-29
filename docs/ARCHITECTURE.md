@@ -469,8 +469,11 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
 - `IAudioMeterInformation` (from the endpoint or a session's `IAudioSessionControl`): the peaks of
   the last period of this process's streams, after session/stream volume; 0 while nothing runs.
   Other processes' audio is mixed by the server and not metered.
-- Not yet: ducking, spatial audio (`ISpatialAudioClient`), the xapofx
-  effects, PipeWire device Routes (hardware sinks get their node volume).
+- xapofx (`CreateFX` in xapofx1_0-1_5 and xaudio2_8/2_9, by either generation's CLSIDs): FXEQ (four
+  peaking bands), FXEcho (with `FXECHO_INITDATA`), FXMasteringLimiter (loudness gain, instant-attack
+  peak limiting below -0.1 dBFS) and FXReverb, as in-place XAPOs.
+- Not yet: ducking, spatial audio (`ISpatialAudioClient`), PipeWire device Routes (hardware sinks get
+  their node volume).
 
 ## 13. Gamepads (`src/xinput.cpp`)
 

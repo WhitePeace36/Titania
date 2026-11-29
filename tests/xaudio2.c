@@ -8,6 +8,7 @@
 #include <xaudio2.h>
 #include <xapo.h>
 #include <x3daudio.h>
+#include <xapofx.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -670,6 +671,147 @@ static void test_xwma(HMODULE xa_dll)
     IXAudio2_Release(xa);
 }
 
+typedef HRESULT (__cdecl *cfx_t)(REFCLSID, IUnknown **, const void *, UINT32);   /* CreateFX is __cdecl (SDK xapofx.h) */
+/* ------------------------------------------------------------------ xapofx (CreateFX), driven directly through IXAPO */
+#pragma pack(push, 1)
+typedef struct { float f0, g0, b0, f1, g1, b1, f2, g2, b2, f3, g3, b3; } FXEQ_P;
+typedef struct { UINT32 Release, Loudness; } FXLIM_P;
+typedef struct { float Diffusion, RoomSize; } FXREV_P;
+typedef struct { float WetDryMix, Feedback, Delay; } FXECHO_P;
+#pragma pack(pop)
+static float fxbuf[48000];
+/* LockForProcess at 48 kHz mono, then Process `n` frames of fxbuf in place, 480 at a time */
+static int fx_lock(IXAPO *x)
+{
+    WAVEFORMATEX f = { WAVE_FORMAT_IEEE_FLOAT, 1, 48000, 48000 * 4, 4, 32, 0 };
+    XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS lp = { &f, 480 };
+    return IXAPO_LockForProcess(x, 1, &lp, 1, &lp) == S_OK;
+}
+static void fx_run(IXAPO *x, int n)
+{
+    for (int i = 0; i < n; i += 480) {
+        XAPO_PROCESS_BUFFER_PARAMETERS p = { fxbuf + i, XAPO_BUFFER_VALID, 480 };
+        IXAPO_Process(x, 1, &p, 1, &p, TRUE);
+    }
+}
+static IXAPO *fx_new(cfx_t cfx, REFCLSID clsid, IXAPOParameters **par)
+{
+    IUnknown *u = NULL;
+    IXAPO *x = NULL;
+    *par = NULL;
+    CHECK(cfx(clsid, &u, NULL, 0) == S_OK && u);
+    if (!u) return NULL;
+    CHECK(IUnknown_QueryInterface(u, &IID_IXAPO, (void **)&x) == S_OK && x);
+    CHECK(IUnknown_QueryInterface(u, &IID_IXAPOParameters, (void **)par) == S_OK && *par);
+    XAPO_REGISTRATION_PROPERTIES *rp = NULL;
+    CHECK(x && IXAPO_GetRegistrationProperties(x, &rp) == S_OK && rp && IsEqualGUID(&rp->clsid, clsid));
+    CoTaskMemFree(rp);
+    IUnknown_Release(u);
+    return x;
+}
+static void test_xapofx(cfx_t cfx, cfx_t cfx15)
+{
+    IUnknown *u = (IUnknown *)1;
+    IXAPOParameters *par;
+    CHECK(cfx(&IID_IUnknown, &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
+    CHECK(cfx(&CLSID_FXEQ, NULL, NULL, 0) == E_POINTER);
+    /* the 2.7 CLSIDs through xapofx1_5 */
+    static const GUID *const old[4] = { &CLSID_FXEQ27, &CLSID_FXMasteringLimiter27, &CLSID_FXReverb27, &CLSID_FXEcho27 };
+    for (int i = 0; i < 4; i++) {
+        u = NULL;
+        CHECK(cfx15(old[i], &u, NULL, 0) == S_OK && u);
+        IUnknown *x27 = NULL;
+        CHECK(u && IUnknown_QueryInterface(u, &IID_IXAPO27, (void **)&x27) == S_OK);
+        if (x27) IUnknown_Release(x27);
+        if (u) IUnknown_Release(u);
+    }
+    /* FXEcho: init data, defaults, an echo of an impulse after the delay */
+    FXECHO_P ep;
+    float md = 0.5f;
+    u = (IUnknown *)1;
+    CHECK(cfx(&CLSID_FXEcho, &u, &md, sizeof md) == E_INVALIDARG && !u);   /* MaxDelay below 1 ms */
+    CHECK(cfx(&CLSID_FXEcho, &u, &md, 2) == E_INVALIDARG);                  /* not an FXECHO_INITDATA */
+    md = 200;
+    CHECK(cfx(&CLSID_FXEcho, &u, &md, sizeof md) == S_OK && u);
+    if (u) IUnknown_Release(u);
+    IXAPO *x = fx_new(cfx, &CLSID_FXEcho, &par);
+    if (x && par) {
+        IXAPOParameters_GetParameters(par, &ep, sizeof ep);
+        CHECK(ep.WetDryMix == 0.5f && ep.Feedback == 0.5f && ep.Delay == 500);
+        ep.Feedback = 0; ep.Delay = 100;
+        IXAPOParameters_SetParameters(par, &ep, sizeof ep);
+        CHECK(fx_lock(x));
+        memset(fxbuf, 0, sizeof fxbuf);
+        fxbuf[100] = 1.0f;
+        fx_run(x, 9600);
+        CHECK(fabsf(fxbuf[100] - 0.5f) < 1e-5f && fabsf(fxbuf[100 + 4800] - 0.5f) < 1e-5f && fabsf(fxbuf[100 + 9599 - 100]) < 1e-6f);
+        ep.Delay = 5000;   /* clamped to the maximum (2000 ms) */
+        IXAPOParameters_SetParameters(par, &ep, sizeof ep);
+        IXAPOParameters_GetParameters(par, &ep, sizeof ep);
+        CHECK(ep.Delay == 2000);
+    }
+    if (par) IXAPOParameters_Release(par);
+    if (x) IXAPO_Release(x);
+    /* FXEQ: +12 dB at 1 kHz on a 1 kHz tone, nothing at 100 Hz */
+    FXEQ_P qp;
+    x = fx_new(cfx, &CLSID_FXEQ, &par);
+    if (x && par) {
+        IXAPOParameters_GetParameters(par, &qp, sizeof qp);
+        CHECK(qp.f0 == 100 && qp.f1 == 800 && qp.f2 == 2000 && qp.f3 == 10000 && qp.g0 == 1 && qp.b3 == 1);
+        qp.f1 = 1000; qp.g1 = 3.98f; qp.b1 = 0.5f;
+        IXAPOParameters_SetParameters(par, &qp, sizeof qp);
+        CHECK(fx_lock(x));
+        for (int i = 0; i < 48000; i++) fxbuf[i] = (float)(0.1 * sin(2 * M_PI * 1000 * i / 48000.0));
+        fx_run(x, 48000);
+        double a = goertzel(fxbuf + 24000, 24000, 1, 1000, 48000);
+        CHECK(fabs(a - 0.398) < 0.02);
+        for (int i = 0; i < 48000; i++) fxbuf[i] = (float)(0.1 * sin(2 * M_PI * 100 * i / 48000.0));
+        fx_run(x, 48000);
+        a = goertzel(fxbuf + 24000, 24000, 1, 100, 48000);
+        CHECK(fabs(a - 0.1) < 0.01);
+        qp.g1 = 100;   /* clamped to +18 dB */
+        IXAPOParameters_SetParameters(par, &qp, sizeof qp);
+        IXAPOParameters_GetParameters(par, &qp, sizeof qp);
+        CHECK(fabsf(qp.g1 - 7.94f) < 1e-4f);
+    }
+    if (par) IXAPOParameters_Release(par);
+    if (x) IXAPO_Release(x);
+    /* FXMasteringLimiter: a tone at twice full scale stays below 0 dBFS */
+    FXLIM_P lp;
+    x = fx_new(cfx, &CLSID_FXMasteringLimiter, &par);
+    if (x && par) {
+        IXAPOParameters_GetParameters(par, &lp, sizeof lp);
+        CHECK(lp.Release == 6 && lp.Loudness == 1000);
+        CHECK(fx_lock(x));
+        for (int i = 0; i < 48000; i++) fxbuf[i] = (float)(2.0 * sin(2 * M_PI * 440 * i / 48000.0));
+        fx_run(x, 48000);
+        float pk = 0;
+        for (int i = 0; i < 48000; i++) if (fabsf(fxbuf[i]) > pk) pk = fabsf(fxbuf[i]);
+        CHECK(pk <= 0.99f && pk > 0.9f);
+        for (int i = 0; i < 48000; i++) fxbuf[i] = (float)(0.25 * sin(2 * M_PI * 440 * i / 48000.0));
+        fx_run(x, 48000);   /* quiet input passes once the gain has recovered */
+        CHECK(fabs(goertzel(fxbuf + 24000, 24000, 1, 440, 48000) - 0.25) < 0.01);
+    }
+    if (par) IXAPOParameters_Release(par);
+    if (x) IXAPO_Release(x);
+    /* FXReverb: a tail after an impulse */
+    FXREV_P rp;
+    x = fx_new(cfx, &CLSID_FXReverb, &par);
+    if (x && par) {
+        IXAPOParameters_GetParameters(par, &rp, sizeof rp);
+        CHECK(fabsf(rp.Diffusion - 0.9f) < 1e-6f && fabsf(rp.RoomSize - 0.6f) < 1e-6f);
+        CHECK(fx_lock(x));
+        memset(fxbuf, 0, sizeof fxbuf);
+        fxbuf[0] = 1.0f;
+        fx_run(x, 48000);
+        double tail = 0;
+        for (int i = 4800; i < 24000; i++) tail += fxbuf[i] * fxbuf[i];
+        CHECK(tail > 1e-4);
+    }
+    if (par) IXAPOParameters_Release(par);
+    if (x) IXAPO_Release(x);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -684,10 +826,9 @@ int main(int argc, char **argv)
     HMODULE xa = LoadLibraryA("xaudio2_9.dll"), x3d = LoadLibraryA("x3daudio1_7.dll"), redist = LoadLibraryA("xaudio2_9redist.dll");
     CHECK(xa && x3d && redist);
     CHECK(!GetProcAddress(xa, "NoSuchExport"));
-    typedef HRESULT (WINAPI *cfx_t)(REFCLSID, IUnknown **, const void *, UINT32);
-    cfx_t cfx = (cfx_t)GetProcAddress(LoadLibraryA("xapofx1_5.dll"), "CreateFX");
-    IUnknown *fx = (IUnknown *)1;
-    CHECK(cfx && cfx(&IID_IUnknown, &fx, NULL, 0) == E_NOTIMPL && !fx);   /* honestly not implemented */
+    cfx_t cfx15 = (cfx_t)GetProcAddress(LoadLibraryA("xapofx1_5.dll"), "CreateFX"), cfx = xa ? (cfx_t)GetProcAddress(xa, "CreateFX") : NULL;
+    CHECK(cfx15 && cfx);
+    if (cfx && cfx15) test_xapofx(cfx, cfx15);
     if (xa) test_xaudio29(xa);
     test_xaudio27();
     if (x3d) test_x3daudio(x3d);

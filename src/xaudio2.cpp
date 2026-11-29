@@ -24,8 +24,8 @@
  * and the builtin volume meter and reverb (CreateAudioVolumeMeter/CreateAudioReverb).
  *
  * The engine lock is recursive and held during a pass, so callbacks may call back into XAudio2
- * (SubmitSourceBuffer from OnBufferEnd, as games do). Not implemented: the xapofx effects
- * (CreateFX: E_NOTIMPL), XAudio2 2.0-2.3.
+ * (SubmitSourceBuffer from OnBufferEnd, as games do). CreateFX makes the xapofx effects (FXEQ,
+ * FXEcho, FXMasteringLimiter, FXReverb). Not implemented: XAudio2 2.0-2.3.
  */
 #include "com.h"
 #include <deque>
@@ -1867,6 +1867,224 @@ public:
     }
 };
 
+/* ------------------------------------------------------------------ xapofx: FXEQ, FXMasteringLimiter, FXReverb, FXEcho */
+/* CreateFX's effects (xapofx1_x and xaudio2_8/2_9): in-place XAPOs on float, the parameters of
+ * xapofx.h. Out-of-range parameters are clamped to the documented ranges (the SDK only asserts). */
+struct FXEQ_PARAMETERS { float FrequencyCenter0, Gain0, Bandwidth0, FrequencyCenter1, Gain1, Bandwidth1, FrequencyCenter2, Gain2, Bandwidth2,
+                         FrequencyCenter3, Gain3, Bandwidth3; };
+struct FXMASTERINGLIMITER_PARAMETERS { UINT32 Release, Loudness; };
+struct FXREVERB_PARAMETERS { float Diffusion, RoomSize; };
+struct FXECHO_PARAMETERS { float WetDryMix, Feedback, Delay; };
+struct FXECHO_INITDATA { float MaxDelay; };
+TT_GUID(CLSID_FXEQ27, 0xA90BC001, 0xE897, 0xE897, 0x74, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x00);
+TT_GUID(CLSID_FXMasteringLimiter27, 0xA90BC001, 0xE897, 0xE897, 0x74, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x01);
+TT_GUID(CLSID_FXReverb27, 0xA90BC001, 0xE897, 0xE897, 0x74, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x02);
+TT_GUID(CLSID_FXEcho27, 0xA90BC001, 0xE897, 0xE897, 0x74, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x03);
+TT_GUID(CLSID_FXEQ, 0xF5E01117, 0xD6C4, 0x485A, 0xA3, 0xF5, 0x69, 0x51, 0x96, 0xF3, 0xDB, 0xFA);
+TT_GUID(CLSID_FXMasteringLimiter, 0xC4137916, 0x2BE1, 0x46FD, 0x85, 0x99, 0x44, 0x15, 0x36, 0xF4, 0x98, 0x56);
+TT_GUID(CLSID_FXReverb, 0x7D9ACA56, 0xCB68, 0x4807, 0xB6, 0x32, 0xB1, 0x37, 0x35, 0x2E, 0x85, 0x96);
+TT_GUID(CLSID_FXEcho, 0x5039D740, 0xF736, 0x449A, 0x84, 0xD3, 0xA5, 0x62, 0x02, 0x55, 0x7B, 0x87);
+
+inline float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : v > hi ? hi : v; }
+
+/* parameters behind a lock, the IXAPOParameters tear-off and in-place processing for the four effects */
+template <class D, class P> class FxXapo : public XapoBase<D> {
+protected:
+    P p_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+public:
+    FxXapo(const GUID &clsid, const char *name, const P &def)
+        : XapoBase<D>(clsid, name, XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_SUPPORTED), p_(def) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && (iid == IID_IXAPOParameters || iid == IID_IXAPO27Parameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<D>(static_cast<D *>(this))); return S_OK; }
+        return this->qi(iid, out, { &IID_IXAPO, &IID_IXAPO27 });
+    }
+    void set_params(const void *p, UINT32 n)
+    {
+        if (!p || n != sizeof(P)) return;
+        tt::ScopedLock l(lock_);
+        memcpy(&p_, p, sizeof p_);
+        static_cast<D *>(this)->clamp();
+        if (this->locked_) static_cast<D *>(this)->tune();
+    }
+    void get_params(void *p, UINT32 n)
+    {
+        if (!p || n != sizeof(P)) return;
+        tt::ScopedLock l(lock_);
+        memcpy(p, &p_, sizeof p_);
+    }
+    void locked() { tt::ScopedLock l(lock_); static_cast<D *>(this)->reset_state(); static_cast<D *>(this)->tune(); }
+    void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
+    {
+        if (!in || !out) return;
+        UINT32 n = in->ValidFrameCount, ch = this->in_ch_;
+        if (out->pBuffer != in->pBuffer) memcpy(out->pBuffer, in->pBuffer, (size_t)n * ch * sizeof(float));
+        out->ValidFrameCount = n;
+        out->BufferFlags = in->BufferFlags;
+        if (!enabled) return;
+        tt::ScopedLock l(lock_);
+        static_cast<D *>(this)->run((float *)out->pBuffer, n, ch, in->BufferFlags == 1 /* XAPO_BUFFER_VALID */);
+    }
+};
+
+class FXEq final : public FxXapo<FXEq, FXEQ_PARAMETERS> {
+    struct Band { float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; std::vector<float> z1, z2; } band_[4];
+public:
+    explicit FXEq(const GUID &c) : FxXapo(c, "FXEQ", { 100, 1, 1, 800, 1, 1, 2000, 1, 1, 10000, 1, 1 }) {}
+    void clamp()
+    {
+        float *f = &p_.FrequencyCenter0;
+        for (int b = 0; b < 4; b++) { f[3 * b] = clampf(f[3 * b], 20, 20000); f[3 * b + 1] = clampf(f[3 * b + 1], 0.126f, 7.94f); f[3 * b + 2] = clampf(f[3 * b + 2], 0.1f, 2.0f); }
+    }
+    void reset_state() { for (Band &b : band_) { b.z1.assign(in_ch_, 0.0f); b.z2.assign(in_ch_, 0.0f); } }
+    void tune()   /* peaking filters: gain (linear), bandwidth in octaves */
+    {
+        const float *f = &p_.FrequencyCenter0;
+        float rate = rate_ ? (float)rate_ : 48000.0f;
+        for (int k = 0; k < 4; k++) {
+            float fc = clampf(f[3 * k], 20, rate * 0.45f), A = sqrtf(f[3 * k + 1]), w = 2 * 3.14159265f * fc / rate, s = sinf(w);
+            float alpha = s * sinhf(logf(2.0f) / 2 * f[3 * k + 2] * w / s), a0 = 1 + alpha / A;
+            Band &b = band_[k];
+            b.b0 = (1 + alpha * A) / a0; b.b1 = -2 * cosf(w) / a0; b.b2 = (1 - alpha * A) / a0; b.a1 = b.b1; b.a2 = (1 - alpha / A) / a0;
+        }
+    }
+    void run(float *x, UINT32 n, UINT32 ch, bool)
+    {
+        for (Band &b : band_) {
+            if (b.b0 == 1 && b.b1 == b.a1 && b.b2 == b.a2) continue;   /* unity gain */
+            for (UINT32 c = 0; c < ch && c < b.z1.size(); c++)
+                for (UINT32 i = 0; i < n; i++) {
+                    float v = x[i * ch + c], y = b.b0 * v + b.z1[c];
+                    b.z1[c] = b.b1 * v - b.a1 * y + b.z2[c];
+                    b.z2[c] = b.b2 * v - b.a2 * y;
+                    x[i * ch + c] = y;
+                }
+        }
+    }
+};
+
+class FXEcho final : public FxXapo<FXEcho, FXECHO_PARAMETERS> {
+    std::vector<float> line_;
+    size_t pos_ = 0, len_ = 1;
+    float max_delay_ = 2000;   /* ms, FXECHO_INITDATA */
+public:
+    explicit FXEcho(const GUID &c) : FxXapo(c, "FXEcho", { 0.5f, 0.5f, 500 }) {}
+    HRESULT WINAPI Initialize(const void *data, UINT32 size) override
+    {
+        if (!data) return S_OK;
+        if (size != sizeof(FXECHO_INITDATA)) return E_INVALIDARG;
+        float m = ((const FXECHO_INITDATA *)data)->MaxDelay;
+        if (!(m >= 1 && m <= 2000)) return E_INVALIDARG;
+        max_delay_ = m;
+        clamp();
+        return S_OK;
+    }
+    void clamp() { p_.WetDryMix = clampf(p_.WetDryMix, 0, 1); p_.Feedback = clampf(p_.Feedback, 0, 1); p_.Delay = clampf(p_.Delay, 1, max_delay_); }
+    void reset_state() { len_ = (size_t)((rate_ ? rate_ : 48000) * max_delay_ / 1000) + 2; line_.assign(len_ * in_ch_, 0.0f); pos_ = 0; }
+    void tune() {}
+    void run(float *x, UINT32 n, UINT32 ch, bool)
+    {
+        if (line_.size() < len_ * ch) return;
+        size_t d = (size_t)(p_.Delay * (rate_ ? rate_ : 48000) / 1000 + 0.5f);
+        if (d < 1) d = 1;
+        if (d >= len_) d = len_ - 1;
+        float wet = p_.WetDryMix, fb = p_.Feedback;
+        for (UINT32 i = 0; i < n; i++) {
+            size_t rd = (pos_ + len_ - d) % len_;
+            for (UINT32 c = 0; c < ch; c++) {
+                float v = x[i * ch + c], e = line_[rd * ch + c];
+                line_[pos_ * ch + c] = v + fb * e;
+                x[i * ch + c] = v * (1 - wet) + e * wet;
+            }
+            if (++pos_ == len_) pos_ = 0;
+        }
+    }
+};
+
+/* a peak limiter: the loudness gain, then an instant attack keeps every sample below -0.1 dBFS; the
+ * gain recovers with the release time (Release in units of 10 ms) */
+class FXLimiter final : public FxXapo<FXLimiter, FXMASTERINGLIMITER_PARAMETERS> {
+    float gr_ = 1, rel_ = 0.999f, gain_ = 1;
+public:
+    explicit FXLimiter(const GUID &c) : FxXapo(c, "FXMasteringLimiter", { 6, 1000 }) {}
+    void clamp()
+    {
+        p_.Release = p_.Release < 1 ? 1 : p_.Release > 20 ? 20 : p_.Release;
+        p_.Loudness = p_.Loudness < 1 ? 1 : p_.Loudness > 1800 ? 1800 : p_.Loudness;
+    }
+    void reset_state() { gr_ = 1; }
+    void tune()
+    {
+        gain_ = p_.Loudness / 1000.0f;
+        rel_ = expf(-1.0f / (p_.Release * 0.01f * (rate_ ? rate_ : 48000)));
+    }
+    void run(float *x, UINT32 n, UINT32 ch, bool)
+    {
+        const float ceiling = 0.98855f;   /* -0.1 dBFS */
+        for (UINT32 i = 0; i < n; i++) {
+            float peak = 0;
+            for (UINT32 c = 0; c < ch; c++) { float a = fabsf(x[i * ch + c] * gain_); if (a > peak) peak = a; }
+            float want = peak > ceiling ? ceiling / peak : 1.0f;
+            gr_ = want < gr_ ? want : want - (want - gr_) * rel_;
+            for (UINT32 c = 0; c < ch; c++) x[i * ch + c] *= gain_ * gr_;
+        }
+    }
+};
+
+/* a small reverberator: 4 damped combs into 2 all-passes per channel; the room size sets the decay,
+ * the diffusion the all-pass gain; the reverb adds to the dry signal */
+class FXReverbFx final : public FxXapo<FXReverbFx, FXREVERB_PARAMETERS> {
+    struct Line { std::vector<float> d; size_t i = 0; float lp = 0; };
+    std::vector<Line> comb_, ap_;   /* 4 / 2 per channel */
+    float fb_[4] = {}, apg_ = 0.5f;
+public:
+    explicit FXReverbFx(const GUID &c) : FxXapo(c, "FXReverb", { 0.9f, 0.6f }) {}
+    void clamp() { p_.Diffusion = clampf(p_.Diffusion, 0, 1); p_.RoomSize = clampf(p_.RoomSize, 0.0001f, 1); }
+    void reset_state()
+    {
+        static const unsigned cl[4] = { 1557, 1617, 1491, 1422 }, al[2] = { 225, 556 };
+        float sc = (rate_ ? rate_ : 48000) / 44100.0f;
+        comb_.assign(4 * in_ch_, Line());
+        ap_.assign(2 * in_ch_, Line());
+        for (UINT32 c = 0; c < in_ch_; c++) {
+            for (int k = 0; k < 4; k++) comb_[c * 4 + k].d.assign((size_t)((cl[k] + 23 * (c & 1)) * sc) + 1, 0.0f);
+            for (int k = 0; k < 2; k++) ap_[c * 2 + k].d.assign((size_t)((al[k] + 23 * (c & 1)) * sc) + 1, 0.0f);
+        }
+    }
+    void tune()
+    {
+        float rt = 0.1f + 3.9f * p_.RoomSize, rate = (float)(rate_ ? rate_ : 48000);
+        for (int k = 0; k < 4 && k < (int)comb_.size(); k++) fb_[k] = powf(10.0f, -3.0f * comb_[k].d.size() / (rt * rate));
+        apg_ = 0.2f + 0.5f * p_.Diffusion;
+    }
+    void run(float *x, UINT32 n, UINT32 ch, bool)
+    {
+        if (comb_.size() < 4 * ch) return;
+        for (UINT32 i = 0; i < n; i++)
+            for (UINT32 c = 0; c < ch; c++) {
+                float v = x[i * ch + c], acc = 0;
+                for (int k = 0; k < 4; k++) {
+                    Line &l = comb_[c * 4 + k];
+                    float y = l.d[l.i];
+                    l.lp = y * 0.8f + l.lp * 0.2f;
+                    l.d[l.i] = v + l.lp * fb_[k];
+                    if (++l.i == l.d.size()) l.i = 0;
+                    acc += y;
+                }
+                acc *= 0.25f;
+                for (int k = 0; k < 2; k++) {
+                    Line &a = ap_[c * 2 + k];
+                    float b = a.d[a.i];
+                    a.d[a.i] = acc + apg_ * b;
+                    acc = b - apg_ * (acc + apg_ * b);
+                    if (++a.i == a.d.size()) a.i = 0;
+                }
+                x[i * ch + c] = v + acc;
+            }
+    }
+};
+
 TT_GUID(CLSID_AudioVolumeMeter_29, 0x4FC3B166, 0x972A, 0x40CF, 0xBC, 0x37, 0x7D, 0xB0, 0x3D, 0xB2, 0xFB, 0xA3);
 TT_GUID(CLSID_AudioReverb_29, 0xC2633B16, 0x471B, 0x4498, 0xB8, 0xC5, 0x4F, 0x09, 0x59, 0xE2, 0xEC, 0x09);
 
@@ -2143,12 +2361,23 @@ static WINAPI HRESULT tt_CreateAudioReverb(tt::IUnknown **out)
     return S_OK;
 }
 /* xapofx (FXEQ, FXMasteringLimiter, FXReverb, FXEcho): not implemented, honestly */
-static WINAPI HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
+/* the xapofx effects: xapofx1_0-1_5 know them by their 2.7 CLSIDs, xaudio2_8/2_9 by the newer ones;
+ * both names work everywhere */
+static CDECL HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
 {
-    (void)clsid; (void)init; (void)size;
-    if (out) *out = nullptr;
-    TT_FIXME("xapofx: CreateFX is not implemented\n");
-    return E_NOTIMPL;
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!clsid) return E_POINTER;
+    IXAPO *x = nullptr;
+    if (*clsid == CLSID_FXEQ || *clsid == CLSID_FXEQ27) x = new FXEq(*clsid);
+    else if (*clsid == CLSID_FXEcho || *clsid == CLSID_FXEcho27) x = new FXEcho(*clsid);
+    else if (*clsid == CLSID_FXMasteringLimiter || *clsid == CLSID_FXMasteringLimiter27) x = new FXLimiter(*clsid);
+    else if (*clsid == CLSID_FXReverb || *clsid == CLSID_FXReverb27) x = new FXReverbFx(*clsid);
+    else return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    HRESULT hr = init ? x->Initialize(init, size) : S_OK;
+    if (hr != S_OK) { x->Release(); return hr; }
+    *out = x;
+    return S_OK;
 }
 static WINAPI HRESULT tt_xa2_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_xa2_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
