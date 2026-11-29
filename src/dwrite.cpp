@@ -338,15 +338,29 @@ void build_system(void)
         "Cambria", "Consolas", "Georgia", "Trebuchet MS", "Microsoft Sans Serif", "Segoe UI Emoji", "Segoe UI Symbol", "Lucida Console",
         "Microsoft YaHei", "SimSun", "Malgun Gothic", "Meiryo", "MS Gothic", "Yu Gothic", "Arial Black", "Comic Sans MS", "Impact",
         "Segoe UI Variable", "Segoe UI Semibold", "Segoe Print", "Palatino Linotype", "Book Antiqua", "Garamond" };
+    std::unordered_map<std::string, int> installed;   /* ASCII family names, lowercased -> index */
+    for (size_t i = 0; i < c->families.size(); i++) {
+        std::string n; bool ascii = true;
+        for (char16_t ch : c->families[i].name) { if (ch >= 0x80) ascii = false; n += (char)tolower((int)(ch & 0x7F)); }
+        if (ascii) installed.emplace(n, (int)i);
+    }
     for (const char *wf : windows_families) {
         if (c->find_family(W(wf)) >= 0) continue;
+        /* the first installed family of fontconfig's substitution list: what FcFontMatch picks for
+         * the family, without scoring every font (30 matches cost ~13 ms of every start) */
         FcPattern *q = FcNameParse((const FcChar8 *)wf);
         FcConfigSubstitute(NULL, q, FcMatchPattern); FcDefaultSubstitute(q);
-        FcResult r; FcPattern *m = FcFontMatch(NULL, q, &r);
+        int target = -1;
+        FcChar8 *fam = NULL;
+        for (int k = 0; target < 0 && FcPatternGetString(q, FC_FAMILY, k, &fam) == FcResultMatch; k++) {
+            std::string lf = (const char *)fam;
+            bool ascii = true;
+            for (char &ch : lf) { if ((unsigned char)ch >= 0x80) ascii = false; ch = (char)tolower((unsigned char)ch); }
+            if (!ascii) { target = c->find_family(W((const char *)fam)); continue; }
+            auto it = installed.find(lf);
+            if (it != installed.end()) target = it->second;
+        }
         FcPatternDestroy(q);
-        if (!m) continue;
-        int target = c->find_family(W(fc_string(m, FC_FAMILY).c_str()));
-        FcPatternDestroy(m);
         if (target < 0) continue;
         FamilyEntry alias{ W(wf), {} };
         int fam_idx = (int)c->families.size();
