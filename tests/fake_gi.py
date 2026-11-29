@@ -41,6 +41,24 @@ def send(f, *events):
     f.write(b"".join(struct.pack(EV_FMT, 0, 0, t, c, v) for t, c, v in events) + struct.pack(EV_FMT, 0, 0, EV_SYN, 0, 0))
 
 wait_file("gi-ready")   # the test checked the empty lists and registered its handlers
+# the pad's battery, as hid drivers expose it: a power supply whose device is the pad's HID device
+# (src/wgi.cpp reads TITANIA_SYSFS=<dir> instead of /)
+sysfs = os.path.join(d, "sys")
+os.makedirs(os.path.join(sysfs, "devices/hid0/input/input10"), exist_ok=True)
+os.makedirs(os.path.join(sysfs, "class/input/event10"), exist_ok=True)
+os.symlink("../../../devices/hid0/input/input10", os.path.join(sysfs, "class/input/event10/device"))
+bat = os.path.join(sysfs, "class/power_supply/pad-battery")
+os.makedirs(bat, exist_ok=True)
+os.symlink("../../../devices/hid0", os.path.join(bat, "device"))
+for k, v in (("type", "Battery"), ("scope", "Device"), ("capacity", "73"), ("status", "Discharging")):
+    open(os.path.join(bat, k), "w").write(v + "\n")
+# and the system's battery, which is no controller's
+lap = os.path.join(sysfs, "class/power_supply/BAT0")
+os.makedirs(lap, exist_ok=True)
+os.makedirs(os.path.join(sysfs, "devices/acpi0"), exist_ok=True)
+os.symlink("../../../devices/acpi0", os.path.join(lap, "device"))
+for k, v in (("type", "Battery"), ("scope", "System"), ("capacity", "10"), ("status", "Charging")):
+    open(os.path.join(lap, k), "w").write(v + "\n")
 pad = plug("event10", "Microsoft X-Box 360 pad", 0x045E, 0x028E,
            [BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR],
            [(ABS_X, -32768, 32767), (ABS_Y, -32768, 32767), (ABS_RX, -32768, 32767), (ABS_RY, -32768, 32767),

@@ -228,11 +228,36 @@ static void test_gamepad(void)
         IGameController_Release(gc);
     }
     CHECK_HR(IGamepadStatics2_FromGameController(pads2, NULL, &from), E_INVALIDARG);
-    /* battery: none reported */
+    /* battery: the pad's power supply (tests/fake_gi.py), not the system's battery */
     IGameControllerBatteryInfo *bi = NULL;
-    __x_ABI_CWindows_CDevices_CPower_CIBatteryReport *br = (void *)1;
+    __x_ABI_CWindows_CDevices_CPower_CIBatteryReport *br = NULL;
     CHECK_HR(IGamepad_QueryInterface(gamepad, &IID_IGameControllerBatteryInfo, (void **)&bi), S_OK);
-    if (bi) { CHECK_HR(IGameControllerBatteryInfo_TryGetBatteryReport(bi, &br), S_OK); CHECK(br == NULL); IGameControllerBatteryInfo_Release(bi); }
+    if (bi) {
+        CHECK_HR(IGameControllerBatteryInfo_TryGetBatteryReport(bi, NULL), E_POINTER);
+        CHECK_HR(IGameControllerBatteryInfo_TryGetBatteryReport(bi, &br), S_OK);
+        CHECK(br != NULL);
+        if (br) {
+            __x_ABI_CWindows_CSystem_CPower_CBatteryStatus st = 0;
+            __FIReference_1_INT32 *ref = NULL;
+            INT32 v = 0;
+            CHECK(class_is((IInspectable *)br, L"Windows.Devices.Power.BatteryReport"));
+            CHECK_HR(__x_ABI_CWindows_CDevices_CPower_CIBatteryReport_get_Status(br, &st), S_OK);
+            CHECK(st == BatteryStatus_Discharging);
+            CHECK_HR(__x_ABI_CWindows_CDevices_CPower_CIBatteryReport_get_RemainingCapacityInMilliwattHours(br, &ref), S_OK);
+            CHECK(ref && __FIReference_1_INT32_get_Value(ref, &v) == S_OK && v == 73);
+            if (ref) __FIReference_1_INT32_Release(ref);
+            ref = NULL;
+            CHECK_HR(__x_ABI_CWindows_CDevices_CPower_CIBatteryReport_get_FullChargeCapacityInMilliwattHours(br, &ref), S_OK);
+            CHECK(ref && __FIReference_1_INT32_get_Value(ref, &v) == S_OK && v == 100);   /* a percentage: relative values */
+            if (ref) __FIReference_1_INT32_Release(ref);
+            ref = (void *)1;
+            CHECK_HR(__x_ABI_CWindows_CDevices_CPower_CIBatteryReport_get_ChargeRateInMilliwatts(br, &ref), S_OK);
+            CHECK(ref == NULL);   /* not reported by the driver */
+            CHECK_HR(__x_ABI_CWindows_CDevices_CPower_CIBatteryReport_get_Status(br, NULL), E_POINTER);
+            __x_ABI_CWindows_CDevices_CPower_CIBatteryReport_Release(br);
+        }
+        IGameControllerBatteryInfo_Release(bi);
+    }
     /* the reading: A and Menu, left stick right/up, left trigger, d-pad left */
     GamepadReading r;
     DWORD t0 = GetTickCount();

@@ -11,13 +11,15 @@
  *  - RacingWheel and FlightStick: wheels (ABS_WHEEL, gear buttons or "wheel" in the name) and
  *    joysticks (a trigger button and X/Y) that are no gamepads;
  *  - ArcadeStick: registered, with no devices (no evdev driver tells arcade sticks apart).
- * Every controller object also answers IGameController and IGameControllerBatteryInfo (no battery
- * report: TryGetBatteryReport gives null, as for wired controllers). The lists are snapshots, as on
+ * Every controller object also answers IGameController and IGameControllerBatteryInfo: the battery
+ * report comes from the controller's power supply in /sys/class/power_supply (null for wired ones). The lists are snapshots, as on
  * Windows; the objects of a controller stay the same while it is connected. Added/Removed handlers
  * run on a dispatcher thread (a Windows thread): the input layer's listener only signals it.
  */
 #include "winrt.h"
 #include "joystick.h"
+#include <dirent.h>
+#include <limits.h>
 #include <string>
 #include <vector>
 
@@ -380,9 +382,111 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
     HRESULT WINAPI get_IsWireless(BYTE *v) override { if (!v) return E_POINTER; *v = this->o_->dev->info.bustype == BUS_BLUETOOTH; return S_OK; }
     HRESULT WINAPI get_User(IInspectable **v) override { if (!v) return E_POINTER; *v = nullptr; return S_OK; }   /* not paired to a user */
 };
+/* ------------------------------------------------------------------ battery reports */
+
+struct IReferenceInt32 : IInspectable { virtual HRESULT WINAPI get_Value(INT32 *v) = 0; };
+struct IBatteryReport : IInspectable {
+    virtual HRESULT WINAPI get_ChargeRateInMilliwatts(IReferenceInt32 **v) = 0;
+    virtual HRESULT WINAPI get_DesignCapacityInMilliwattHours(IReferenceInt32 **v) = 0;
+    virtual HRESULT WINAPI get_FullChargeCapacityInMilliwattHours(IReferenceInt32 **v) = 0;
+    virtual HRESULT WINAPI get_RemainingCapacityInMilliwattHours(IReferenceInt32 **v) = 0;
+    virtual HRESULT WINAPI get_Status(INT32 *v) = 0;
+};
+TT_GUID(IID_IReferenceInt32, 0x548cefbd, 0xbc8a, 0x5fa0, 0x8d, 0xf2, 0x95, 0x74, 0x40, 0xfc, 0x8b, 0xf4);
+TT_GUID(IID_IBatteryReport, 0xc9858c3a, 0x4e13, 0x420a, 0xa8, 0xd0, 0x24, 0xf1, 0x8f, 0x39, 0x54, 0x01);
+
+class Int32Ref final : public tt::Com<Int32Ref, IReferenceInt32> {
+    INT32 v_;
+public:
+    explicit Int32Ref(INT32 v) : v_(v) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IReferenceInt32 }); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IReferenceInt32 }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Foundation.IReference`1<Int32>", n); }
+    HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
+    HRESULT WINAPI get_Value(INT32 *v) override { if (!v) return E_POINTER; *v = v_; return S_OK; }
+};
+/* a snapshot of the battery (values < 0: not reported) */
+class BatteryReport final : public tt::Com<BatteryReport, IBatteryReport> {
+public:
+    INT32 rate = INT32_MIN, design = INT32_MIN, full = INT32_MIN, remaining = INT32_MIN, status = 0;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IBatteryReport }); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IBatteryReport }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Devices.Power.BatteryReport", n); }
+    HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
+    HRESULT WINAPI get_ChargeRateInMilliwatts(IReferenceInt32 **v) override { if (!v) return E_POINTER; *v = rate != INT32_MIN ? new Int32Ref(rate) : nullptr; return S_OK; }
+    HRESULT WINAPI get_DesignCapacityInMilliwattHours(IReferenceInt32 **v) override { if (!v) return E_POINTER; *v = design != INT32_MIN ? new Int32Ref(design) : nullptr; return S_OK; }
+    HRESULT WINAPI get_FullChargeCapacityInMilliwattHours(IReferenceInt32 **v) override { if (!v) return E_POINTER; *v = full != INT32_MIN ? new Int32Ref(full) : nullptr; return S_OK; }
+    HRESULT WINAPI get_RemainingCapacityInMilliwattHours(IReferenceInt32 **v) override { if (!v) return E_POINTER; *v = remaining != INT32_MIN ? new Int32Ref(remaining) : nullptr; return S_OK; }
+    HRESULT WINAPI get_Status(INT32 *v) override { if (!v) return E_POINTER; *v = status; return S_OK; }
+};
+
+/* sysfs (TITANIA_SYSFS prefixes the paths, for tests) */
+std::string sysfs(const std::string &p) { const char *r = getenv("TITANIA_SYSFS"); return (r ? r : "") + p; }
+bool read_line(const std::string &path, std::string *out)
+{
+    FILE *f = fopen(path.c_str(), "r");
+    if (!f) return false;
+    char b[128] = { 0 };
+    bool ok = fgets(b, sizeof b, f) != nullptr;
+    fclose(f);
+    *out = b;
+    while (!out->empty() && (out->back() == '\n' || out->back() == ' ')) out->pop_back();
+    return ok;
+}
+bool read_num(const std::string &path, long long *v) { std::string s; if (!read_line(path, &s) || s.empty()) return false; *v = atoll(s.c_str()); return true; }
+
+/* the power supply whose device is the controller's input device or one of its ancestors
+ * (hid-sony, hid-playstation, hid-nintendo, xpadneo, hid-steam, ...) */
+BatteryReport *controller_battery(const char *dev_path)
+{
+    const char *base = strrchr(dev_path, '/');
+    base = base ? base + 1 : dev_path;
+    char in[PATH_MAX], ps[PATH_MAX];
+    if (!realpath(sysfs(std::string("/sys/class/input/") + base + "/device").c_str(), in)) { TT_TRACE("wgi: no sysfs device for %s (%s)\n", dev_path, sysfs(std::string("/sys/class/input/") + base + "/device").c_str()); return nullptr; }
+    std::string root = sysfs("/sys/class/power_supply");
+    DIR *d = opendir(root.c_str());
+    if (!d) return nullptr;
+    BatteryReport *r = nullptr;
+    while (struct dirent *e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        std::string dir = root + "/" + e->d_name + "/", type, scope;
+        if (read_line(dir + "type", &type) && type != "Battery") continue;
+        if (read_line(dir + "scope", &scope) && scope == "System") continue;   /* the laptop's own battery */
+        if (!realpath((dir + "device").c_str(), ps)) continue;
+        size_t n = strlen(ps);
+        if (strncmp(in, ps, n) || (in[n] && in[n] != '/')) continue;
+        r = new BatteryReport;
+        std::string st;
+        read_line(dir + "status", &st);
+        r->status = st == "Charging" ? 3 : st == "Discharging" ? 1 : st == "Full" || st == "Not charging" ? 2 : 2;   /* BatteryStatus */
+        long long now, full, design, power, cap;
+        if (read_num(dir + "energy_now", &now) && read_num(dir + "energy_full", &full)) {   /* uWh */
+            r->remaining = (INT32)(now / 1000); r->full = (INT32)(full / 1000);
+            r->design = read_num(dir + "energy_full_design", &design) ? (INT32)(design / 1000) : r->full;
+            if (read_num(dir + "power_now", &power)) r->rate = (INT32)((r->status == 1 ? -power : power) / 1000);
+        } else {   /* most controllers only give a percentage (or a level): Windows' reports for them are relative too */
+            std::string level;
+            if (read_num(dir + "capacity", &cap)) r->remaining = (INT32)cap;
+            else if (read_line(dir + "capacity_level", &level))
+                r->remaining = level == "Full" ? 100 : level == "High" ? 75 : level == "Normal" ? 50 : level == "Low" ? 25 : level == "Critical" ? 5 : 0;
+            else { r->Release(); r = nullptr; continue; }
+            r->full = r->design = 100;
+        }
+        break;
+    }
+    closedir(d);
+    return r;
+}
+
 template <class O> struct BatteryPart final : Part<IGameControllerBatteryInfo, O> {
     using Part<IGameControllerBatteryInfo, O>::Part;
-    HRESULT WINAPI TryGetBatteryReport(IInspectable **v) override { if (!v) return E_POINTER; *v = nullptr; return S_OK; }
+    /* null for controllers without a battery (wired ones) */
+    HRESULT WINAPI TryGetBatteryReport(IInspectable **v) override
+    {
+        if (!v) return E_POINTER;
+        *v = controller_battery(this->o_->dev->info.path);
+        return S_OK;
+    }
 };
 
 /* common QueryInterface for controller objects: IUnknown/IInspectable/IAgileObject and the main IID
