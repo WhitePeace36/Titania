@@ -10,6 +10,10 @@
  *   currentExtent is reported as the client size like Windows drivers do.
  */
 #include "user.h"
+#include "xwindow.h"
+#include <algorithm>
+#include <unistd.h>
+#include <vector>
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
@@ -92,8 +96,10 @@ static bool hidden_func(const char *n)
 typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *hinstance; HWND hwnd; } VkWin32SurfaceCreateInfoKHR_;
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR_ ((VkStructureType)1000009000)
 
-static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland; } surfaces[256];
-static void surface_map(VkSurfaceKHR s, HWND h, bool wayland) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wayland; break; } pthread_mutex_unlock(&vk_lock); }
+static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; } surfaces[256];
+static void surface_map(VkSurfaceKHR s, HWND h, bool wayland, bool remote = false) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wayland; surfaces[i].remote = remote; break; } pthread_mutex_unlock(&vk_lock); }
+/* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
+static __attribute__((unused)) bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wayland; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
 static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) surfaces[i].surface = 0; pthread_mutex_unlock(&vk_lock); }
@@ -102,6 +108,16 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
 {
     (void)a;
     tt_window *w = tt_window_get(info->hwnd);
+#ifdef __x86_64__
+    if (!w && tt_xwin_owner(info->hwnd, NULL)) {   /* another process's window: a headless surface, Titania's swapchains */
+        VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, NULL, 0 };
+        PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa(inst, "vkCreateHeadlessSurfaceEXT");
+        VkResult r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
+        if (r == VK_SUCCESS) surface_map(*out, info->hwnd, false, true);
+        TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> another process's window, result %d\n", info->hwnd, r);
+        return r;
+    }
+#endif
     if (!w) return VK_ERROR_INITIALIZATION_FAILED;
     void *display = NULL;
     void *wls = (w->wl && tt_wl_available()) ? tt_wl_vulkan_surface(w->wl, &display) : NULL;
@@ -145,9 +161,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceSupportKHR(Vk
 static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
 {
     if (c->currentExtent.width != 0xFFFFFFFFu) return;
-    tt_window *w = tt_window_get(surface_hwnd(s));
+    HWND hwnd = surface_hwnd(s);
+    tt_window *w = tt_window_get(hwnd);
     uint32_t cw = 1, ch = 1;
+    tt_xwin_info xi;
     if (w) { cw = (uint32_t)(w->client.right - w->client.left); ch = (uint32_t)(w->client.bottom - w->client.top); }
+    else if (tt_xwin_query(hwnd, &xi)) { cw = (uint32_t)(xi.client.right - xi.client.left); ch = (uint32_t)(xi.client.bottom - xi.client.top); }
     if (cw < c->minImageExtent.width) cw = c->minImageExtent.width;
     if (ch < c->minImageExtent.height) ch = c->minImageExtent.height;
     if (cw > c->maxImageExtent.width) cw = c->maxImageExtent.width;
@@ -296,7 +315,14 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
         if (!strcmp(e, "VK_KHR_win32_surface")) { exts[n++] = wayland ? "VK_KHR_wayland_surface" : "VK_EXT_headless_surface"; need_surface = true; }
         else exts[n++] = e;
     }
-    (void)need_surface;
+    /* windows of other processes get headless surfaces (Titania's own swapchains) */
+    if (need_surface && wayland) {
+        uint32_t total = 0;
+        tt_real_vkEnumerateInstanceExtensionProperties(NULL, &total, NULL);
+        std::vector<VkExtensionProperties> all(total);
+        tt_real_vkEnumerateInstanceExtensionProperties(NULL, &total, all.data());
+        for (auto &e : all) if (!strcmp(e.extensionName, "VK_EXT_headless_surface")) { exts[n++] = "VK_EXT_headless_surface"; break; }
+    }
     c.enabledExtensionCount = n; c.ppEnabledExtensionNames = exts;
     /* debug messengers chained at creation carry ms_abi callbacks: wrap them */
     VkDebugUtilsMessengerCreateInfoEXT dbg_copy[4]; int nd = 0;
@@ -323,10 +349,25 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     return r;
 }
 static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a) { (void)a; tt_real_vkDestroyInstance(i, NULL); }
+#ifdef __x86_64__
+static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts);
+static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::vector<const char *> &exts);
+#endif
 static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
 {
     (void)a;
+#ifdef __x86_64__
+    /* every device can present into another process's window (Chromium's GPU process does) */
+    std::vector<const char *> exts;
+    remote_device_extensions(pd, ci, &exts);
+    VkDeviceCreateInfo c = *ci;
+    c.enabledExtensionCount = (uint32_t)exts.size(); c.ppEnabledExtensionNames = exts.data();
+    VkResult r = tt_real_vkCreateDevice(pd, &c, NULL, out);
+    if (r != VK_SUCCESS && c.enabledExtensionCount != ci->enabledExtensionCount) r = tt_real_vkCreateDevice(pd, ci, NULL, out), exts.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    if (r == VK_SUCCESS) remote_device_created(*out, pd, exts);
+#else
     VkResult r = tt_real_vkCreateDevice(pd, ci, NULL, out);
+#endif
     TT_TRACE("vkCreateDevice -> %d (%u extensions)\n", r, ci->enabledExtensionCount);
     return r;
 }
@@ -339,6 +380,388 @@ static VKT_WINAPI VkResult tt_vk_special_vkWaitSemaphores(VkDevice d, const VkSe
                (unsigned long long)(wi->semaphoreCount ? wi->pValues[0] : 0), (unsigned long long)timeout, r);
     return r;
 }
+
+
+/* ------------------------------------------------------------------ swapchains on another process's window */
+/*
+ * Windows lets a process present into another process's window (Chromium's GPU process renders
+ * into the browser's HWND). The surface of such an HWND is a headless one here, and its
+ * swapchains are Titania's own: images in exportable dmabuf memory, created with a DRM format
+ * modifier both this device and the owner's compositor take, handed to the owner over a channel
+ * (xwindow.cpp), which attaches them to the window's content subsurface; it gives each one back
+ * when the compositor releases it. A small host swapchain on the headless surface ("shadow")
+ * stands behind the handle, so swapchain commands Titania does not intercept still get a valid
+ * object.
+ *   acquire  waits until an image is released, then signals the semaphore/fence by importing an
+ *            already-signalled sync file (VK_KHR_external_semaphore_fd / _fence_fd);
+ *   present  waits for the present's semaphores on the GPU (an empty submission with a fence),
+ *            then hands the image to the owner.
+ * 64-bit only: the 32-bit thunks would need the swapchain structures converted.
+ */
+#ifdef __x86_64__
+namespace {
+struct dev_rec {
+    VkDevice dev; VkPhysicalDevice pd; bool ok;
+    PFN_vkGetMemoryFdKHR get_memory_fd;
+    PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
+    PFN_vkImportFenceFdKHR import_fence_fd;
+    PFN_vkGetImageDrmFormatModifierPropertiesEXT get_modifier;
+};
+struct rimage { VkImage image; VkDeviceMemory mem; bool free_; };
+struct rswap {
+    VkSwapchainKHR shadow; dev_rec *d; int sock; HWND hwnd;
+    uint32_t w, h; VkFormat format;
+    std::vector<rimage> images;
+    VkFence fence;
+    uint32_t next;
+    bool lost;
+    VkPresentModeKHR mode;
+};
+std::vector<dev_rec *> devs;
+std::vector<rswap *> rswaps;
+int nremote;   /* rswaps.size(), read without the lock on the present path */
+const char *const remote_exts[] = { "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
+                                    "VK_KHR_image_format_list", "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd" };
+
+dev_rec *dev_of(VkDevice d) { tt::ScopedLock l(vk_lock); for (dev_rec *r : devs) if (r->dev == d) return r; return NULL; }
+rswap *rswap_of(VkSwapchainKHR s)
+{
+    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) || !s) return NULL;
+    tt::ScopedLock l(vk_lock);
+    for (rswap *r : rswaps) if (r->shadow == s) return r;
+    return NULL;
+}
+uint32_t drm_format(VkFormat f, bool alpha)
+{
+#define FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+    switch (f) {
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: return alpha ? FOURCC('A', 'R', '2', '4') : FOURCC('X', 'R', '2', '4');
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: return alpha ? FOURCC('A', 'B', '2', '4') : FOURCC('X', 'B', '2', '4');
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return alpha ? FOURCC('A', 'R', '3', '0') : FOURCC('X', 'R', '3', '0');
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return alpha ? FOURCC('A', 'B', '3', '0') : FOURCC('X', 'B', '3', '0');
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return alpha ? FOURCC('A', 'B', '4', 'H') : FOURCC('X', 'B', '4', 'H');
+    default: return 0;
+    }
+#undef FOURCC
+}
+/* single-plane modifiers this device can render to in this format */
+std::vector<uint64_t> device_modifiers(VkPhysicalDevice pd, VkFormat f)
+{
+    VkDrmFormatModifierPropertiesListEXT ml = { VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
+    VkFormatProperties2 fp = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &ml };
+    tt_real_vkGetPhysicalDeviceFormatProperties2(pd, f, &fp);
+    std::vector<VkDrmFormatModifierPropertiesEXT> p(ml.drmFormatModifierCount);
+    ml.pDrmFormatModifierProperties = p.data();
+    tt_real_vkGetPhysicalDeviceFormatProperties2(pd, f, &fp);
+    std::vector<uint64_t> r;
+    for (uint32_t i = 0; i < ml.drmFormatModifierCount; i++)
+        if (p[i].drmFormatModifierPlaneCount == 1 && (p[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) r.push_back(p[i].drmFormatModifier);
+    return r;
+}
+void rswap_free(rswap *r, VkDevice dev)
+{
+    if (r->sock >= 0) close(r->sock);   /* the owner drops the buffers */
+    for (rimage &i : r->images) { if (i.image) tt_real_vkDestroyImage(dev, i.image, NULL); if (i.mem) tt_real_vkFreeMemory(dev, i.mem, NULL); }
+    if (r->fence) tt_real_vkDestroyFence(dev, r->fence, NULL);
+    delete r;
+}
+bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const std::vector<uint64_t> &mods, uint32_t drm, uint32_t count)
+{
+    VkPhysicalDeviceMemoryProperties mp; tt_real_vkGetPhysicalDeviceMemoryProperties(r->d->pd, &mp);
+    const VkImageFormatListCreateInfo *fl = NULL;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) fl = (const VkImageFormatListCreateInfo *)s;
+    for (uint32_t n = 0; n < count; n++) {
+        VkImageFormatListCreateInfo flc = fl ? *fl : VkImageFormatListCreateInfo{};
+        flc.pNext = NULL;
+        VkImageDrmFormatModifierListCreateInfoEXT ml = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, fl ? &flc : NULL, (uint32_t)mods.size(), mods.data() };
+        VkExternalMemoryImageCreateInfo ext = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &ml, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+        VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext };
+        if (ci->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) ic.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        ic.imageType = VK_IMAGE_TYPE_2D; ic.format = ci->imageFormat; ic.extent = { r->w, r->h, 1 };
+        ic.mipLevels = 1; ic.arrayLayers = ci->imageArrayLayers ? ci->imageArrayLayers : 1; ic.samples = VK_SAMPLE_COUNT_1_BIT;
+        ic.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT; ic.usage = ci->imageUsage;
+        ic.sharingMode = ci->imageSharingMode; ic.queueFamilyIndexCount = ci->queueFamilyIndexCount; ic.pQueueFamilyIndices = ci->pQueueFamilyIndices;
+        ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        rimage im = { VK_NULL_HANDLE, VK_NULL_HANDLE, true };
+        VkResult res = tt_real_vkCreateImage(dev, &ic, NULL, &im.image);
+        if (res != VK_SUCCESS) { TT_TRACE("remote swapchain: vkCreateImage(format %d, %zu modifiers) -> %d\n", ci->imageFormat, mods.size(), res); return false; }
+        r->images.push_back(im);
+        rimage &i = r->images.back();
+        VkMemoryRequirements req; tt_real_vkGetImageMemoryRequirements(dev, i.image, &req);
+        uint32_t type = UINT32_MAX;
+        for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; t++) if ((req.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) type = t;
+        for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; t++) if (req.memoryTypeBits & (1u << t)) type = t;
+        VkMemoryDedicatedAllocateInfo ded = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, i.image, VK_NULL_HANDLE };
+        VkExportMemoryAllocateInfo exp = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exp, req.size, type };
+        if (type == UINT32_MAX || tt_real_vkAllocateMemory(dev, &ai, NULL, &i.mem) != VK_SUCCESS || tt_real_vkBindImageMemory(dev, i.image, i.mem, 0) != VK_SUCCESS) return false;
+        VkMemoryGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, i.mem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+        int fd = -1;
+        if (r->d->get_memory_fd(dev, &gi, &fd) != VK_SUCCESS) return false;
+        VkImageDrmFormatModifierPropertiesEXT mprop = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT };
+        r->d->get_modifier(dev, i.image, &mprop);
+        VkImageSubresource sub = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0 };
+        VkSubresourceLayout lay; tt_real_vkGetImageSubresourceLayout(dev, i.image, &sub, &lay);
+        tt_xp_msg m = {}; m.op = XP_BUFFER; m.id = n; m.w = r->w; m.h = r->h; m.format = drm;
+        m.offset = (uint32_t)lay.offset; m.stride = (uint32_t)lay.rowPitch; m.modifier = mprop.drmFormatModifier;
+        bool sent = tt_xp_send(r->sock, &m, sizeof m, fd);
+        close(fd);
+        if (!sent) return false;
+        if (n == 0) TT_TRACE("remote swapchain %ux%u: dmabuf format %.4s modifier %#llx stride %u\n", r->w, r->h, (const char *)&drm, (unsigned long long)m.modifier, m.stride);
+    }
+    return true;
+}
+/* RELEASE messages from the owner; timeout_ms < 0: block; false when the channel is gone */
+bool drain(rswap *r, int timeout_ms)
+{
+    for (;;) {
+        tt_xp_msg m; int fd;
+        ssize_t n = tt_xp_recv(r->sock, &m, sizeof m, &fd, timeout_ms);
+        if (fd >= 0) close(fd);
+        if (n == 0) return true;
+        if (n < 0) { r->lost = true; return false; }
+        if (n == (ssize_t)sizeof m && m.op == XP_RELEASE && m.id < r->images.size()) r->images[m.id].free_ = true;
+        timeout_ms = 0;
+    }
+}
+}
+
+static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
+{
+    (void)a;
+    if (!surface_is_remote(ci->surface)) {
+        if (rswap *old = rswap_of(ci->oldSwapchain)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return tt_real_vkCreateSwapchainKHR(dev, &c, NULL, out); }
+        return tt_real_vkCreateSwapchainKHR(dev, ci, NULL, out);
+    }
+    dev_rec *d = dev_of(dev);
+    if (!d || !d->ok) { tt_log("vulkan: presenting into another process's window needs dmabuf export and sync-fd import (missing on this device)\n"); return VK_ERROR_INITIALIZATION_FAILED; }
+    HWND hwnd = surface_hwnd(ci->surface);
+    uint32_t drm = drm_format(ci->imageFormat, ci->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+    if (!drm) { TT_TRACE("remote swapchain: format %d has no dmabuf equivalent\n", ci->imageFormat); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
+    tt_xwin_info info;
+    int sock = tt_xwin_channel(hwnd, &info);
+    if (sock < 0) return VK_ERROR_SURFACE_LOST_KHR;
+    rswap *r = new rswap{ VK_NULL_HANDLE, d, sock, hwnd, ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, {}, VK_NULL_HANDLE, 0, false, ci->presentMode };
+    /* the owner's compositor formats come first */
+    static tt_xp_formats f;
+    static pthread_mutex_t fl = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint64_t> theirs;
+    bool have_dmabuf;
+    {
+        tt::ScopedLock l(fl);
+        int fd;
+        ssize_t n = tt_xp_recv(sock, &f, sizeof f, &fd, 5000);
+        if (fd >= 0) close(fd);
+        if (n < (ssize_t)offsetof(tt_xp_formats, f) || f.op != XP_FORMATS) { rswap_free(r, dev); return VK_ERROR_SURFACE_LOST_KHR; }
+        for (uint32_t i = 0; i < f.count && i < TT_XP_MAX_FORMATS; i++) if (f.f[i].format == drm) theirs.push_back(f.f[i].modifier);
+        have_dmabuf = f.count > 0;
+    }
+    std::vector<uint64_t> mods, ours = device_modifiers(d->pd, ci->imageFormat);
+    for (uint64_t m : ours) if (!have_dmabuf || std::find(theirs.begin(), theirs.end(), m) != theirs.end()) mods.push_back(m);
+    if (mods.empty()) { tt_log("vulkan: no dmabuf modifier for format %d that both the GPU and the compositor take\n", ci->imageFormat); rswap_free(r, dev); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
+    uint32_t count = ci->minImageCount < 3 ? 3 : ci->minImageCount;
+    bool ok = make_images(r, dev, ci, mods, drm, count);
+    if (!ok && (mods.size() > 1 || mods[0] != 0) && std::find(mods.begin(), mods.end(), (uint64_t)0) != mods.end()) {   /* retry linear */
+        for (rimage &i : r->images) { if (i.image) tt_real_vkDestroyImage(dev, i.image, NULL); if (i.mem) tt_real_vkFreeMemory(dev, i.mem, NULL); }
+        r->images.clear();
+        tt_xp_msg m = {}; m.op = XP_FREE;
+        for (uint32_t i = 0; i < count; i++) { m.id = i; tt_xp_send(sock, &m, sizeof m, -1); }
+        ok = make_images(r, dev, ci, std::vector<uint64_t>{ 0 }, drm, count);
+    }
+    VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (ok) ok = tt_real_vkCreateFence(dev, &fc, NULL, &r->fence) == VK_SUCCESS;
+    /* the shadow: a minimal host swapchain on the headless surface */
+    VkSwapchainCreateInfoKHR sc = *ci;
+    sc.imageExtent = { 1, 1 };
+    if (rswap *old = rswap_of(ci->oldSwapchain)) sc.oldSwapchain = old->shadow;
+    if (ok) ok = tt_real_vkCreateSwapchainKHR(dev, &sc, NULL, &r->shadow) == VK_SUCCESS;
+    if (!ok) { rswap_free(r, dev); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    { tt::ScopedLock l(vk_lock); rswaps.push_back(r); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+    TT_TRACE("vkCreateSwapchainKHR: %ux%u, %u images into window %p of another process\n", r->w, r->h, count, hwnd);
+    *out = r->shadow;
+    return VK_SUCCESS;
+}
+static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR s, const VkAllocationCallbacks *a)
+{
+    (void)a;
+    rswap *r = rswap_of(s);
+    if (r) {
+        tt::ScopedLock l(vk_lock);
+        rswaps.erase(std::find(rswaps.begin(), rswaps.end(), r));
+        __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+    }
+    tt_real_vkDestroySwapchainKHR(dev, s, NULL);
+    if (r) rswap_free(r, dev);
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR s, uint32_t *n, VkImage *out)
+{
+    rswap *r = rswap_of(s);
+    if (!r) return tt_real_vkGetSwapchainImagesKHR(dev, s, n, out);
+    uint32_t k = (uint32_t)r->images.size();
+    if (!out) { *n = k; return VK_SUCCESS; }
+    uint32_t c = *n < k ? *n : k;
+    for (uint32_t i = 0; i < c; i++) out[i] = r->images[i].image;
+    *n = c;
+    return c < k ? VK_INCOMPLETE : VK_SUCCESS;
+}
+static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
+{
+    if (r->lost || !drain(r, 0)) return VK_ERROR_SURFACE_LOST_KHR;
+    uint64_t start = (tt_monotonic_100ns() * 100);
+    for (;;) {
+        uint32_t k = (uint32_t)r->images.size();
+        for (uint32_t j = 0; j < k; j++) {
+            uint32_t i = (r->next + j) % k;
+            if (!r->images[i].free_) continue;
+            r->images[i].free_ = false; r->next = (i + 1) % k;
+            if (sem) { VkImportSemaphoreFdInfoKHR si = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, NULL, sem, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, -1 }; VkResult ir = r->d->import_semaphore_fd(dev, &si); if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, semaphore import %d\n", i, ir); }
+            if (fence) { VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, fence, VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 }; VkResult ir = r->d->import_fence_fd(dev, &fi); if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, fence import %d\n", i, ir); }
+            *idx = i;
+            return VK_SUCCESS;
+        }
+        if (!timeout) return VK_NOT_READY;
+        uint64_t spent = (tt_monotonic_100ns() * 100) - start;
+        if (timeout != UINT64_MAX && spent >= timeout) return VK_TIMEOUT;
+        int ms = timeout == UINT64_MAX ? 1000 : (int)((timeout - spent + 999999) / 1000000);
+        if (ms > 1000) ms = 1000;
+        if (tt_debug > 1) TT_TRACE("remote swapchain: acquire waits for a released image (%zu images)\n", r->images.size());
+        if (!drain(r, ms)) return VK_ERROR_SURFACE_LOST_KHR;
+        if (!tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) { r->lost = true; return VK_ERROR_SURFACE_LOST_KHR; }
+    }
+}
+static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
+{
+    rswap *r = rswap_of(s);
+    if (!r) return tt_real_vkAcquireNextImageKHR(dev, s, timeout, sem, fence, idx);
+    return remote_acquire(r, dev, timeout, sem, fence, idx);
+}
+static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
+{
+    rswap *r = rswap_of(ai->swapchain);
+    if (!r) return tt_real_vkAcquireNextImage2KHR(dev, ai, idx);
+    return remote_acquire(r, dev, ai->timeout, ai->semaphore, ai->fence, idx);
+}
+static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
+{
+    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return tt_real_vkQueuePresentKHR(q, pi);
+    rswap *first = NULL;
+    for (uint32_t i = 0; i < pi->swapchainCount && !first; i++) first = rswap_of(pi->pSwapchains[i]);
+    if (!first) return tt_real_vkQueuePresentKHR(q, pi);
+    /* the rendering this present waits for: done on the GPU before the owner gets the images */
+    VkDevice dev = first->d->dev;
+    std::vector<VkPipelineStageFlags> stages(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, stages.data() };
+    VkResult res = tt_real_vkQueueSubmit(q, 1, &si, first->fence);
+    if (res != VK_SUCCESS) return res;
+    tt_real_vkWaitForFences(dev, 1, &first->fence, VK_TRUE, 10000000000ull);
+    tt_real_vkResetFences(dev, 1, &first->fence);
+    VkResult worst = VK_SUCCESS;
+    /* VK_KHR_swapchain_maintenance1 present fences: the presents' resources are free again once the
+     * GPU work is done and the owner has the images (DXVK waits for them before reusing a frame) */
+    const VkSwapchainPresentFenceInfoKHR *pf = NULL;
+    const VkSwapchainPresentModeInfoKHR *pm = NULL;   /* maintenance1: a present mode per present */
+    for (const VkBaseInStructure *x = (const VkBaseInStructure *)pi->pNext; x; x = x->pNext)
+        if (x->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) pf = (const VkSwapchainPresentFenceInfoKHR *)x;
+        else if (x->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR) pm = (const VkSwapchainPresentModeInfoKHR *)x;
+    std::vector<VkSwapchainKHR> local_sc; std::vector<uint32_t> local_idx; std::vector<uint32_t> local_pos; std::vector<VkFence> local_fences;
+    for (uint32_t i = 0; i < pi->swapchainCount; i++) {
+        rswap *r = rswap_of(pi->pSwapchains[i]);
+        VkResult one = VK_SUCCESS;
+        if (r) {
+            tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = pi->pImageIndices[i]; m.flags = (pm && i < pm->swapchainCount) ? (uint32_t)pm->pPresentModes[i] : (uint32_t)r->mode;
+            if (tt_debug > 1) TT_TRACE("remote swapchain: present image %u\n", m.id);
+            if (r->lost || !tt_xp_send(r->sock, &m, sizeof m, -1)) { r->lost = true; one = VK_ERROR_SURFACE_LOST_KHR; }
+            if (pf && i < pf->swapchainCount && pf->pFences[i]) {
+                VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, pf->pFences[i], VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 };
+                r->d->import_fence_fd(dev, &fi);
+            }
+        } else {
+            local_sc.push_back(pi->pSwapchains[i]); local_idx.push_back(pi->pImageIndices[i]); local_pos.push_back(i);
+            local_fences.push_back(pf && i < pf->swapchainCount ? pf->pFences[i] : VK_NULL_HANDLE);
+            continue;
+        }
+        if (pi->pResults) pi->pResults[i] = one;
+        if (one < 0 && worst >= 0) worst = one;
+    }
+    if (!local_sc.empty()) {   /* the semaphores were waited for above */
+        std::vector<VkResult> lr(local_sc.size());
+        VkSwapchainPresentFenceInfoKHR lpf = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, NULL, (uint32_t)local_fences.size(), local_fences.data() };
+        VkPresentInfoKHR p = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, pf ? &lpf : NULL, 0, NULL, (uint32_t)local_sc.size(), local_sc.data(), local_idx.data(), lr.data() };
+        VkResult r2 = tt_real_vkQueuePresentKHR(q, &p);
+        for (size_t k = 0; k < lr.size(); k++) if (pi->pResults) pi->pResults[local_pos[k]] = lr[k];
+        if (r2 < 0 || (worst == VK_SUCCESS && r2 != VK_SUCCESS)) worst = r2;
+    }
+    return worst;
+}
+/* VK_KHR_swapchain_maintenance1: acquired images given back unpresented */
+static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri, PFN_vkReleaseSwapchainImagesKHR real)
+{
+    rswap *r = rswap_of(ri->swapchain);
+    if (!r) return real(dev, ri);
+    for (uint32_t i = 0; i < ri->imageIndexCount; i++) if (ri->pImageIndices[i] < r->images.size()) r->images[ri->pImageIndices[i]].free_ = true;
+    return VK_SUCCESS;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkReleaseSwapchainImagesKHR(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri) { return remote_release(dev, ri, tt_real_vkReleaseSwapchainImagesKHR); }
+static VKT_WINAPI VkResult tt_vk_special_vkReleaseSwapchainImagesEXT(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri) { return remote_release(dev, ri, tt_real_vkReleaseSwapchainImagesEXT); }
+/* frames reach the owner when presented */
+static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
+{
+    rswap *r = rswap_of(s);
+    if (!r) return tt_real_vkWaitForPresentKHR(dev, s, id, timeout);
+    return r->lost ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
+{
+    rswap *r = rswap_of(s);
+    if (!r) return tt_real_vkWaitForPresent2KHR(dev, s, wi);
+    return r->lost ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
+}
+/* a device that may present into another process's window: dmabuf export and sync-fd import */
+static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts)
+{
+    exts->assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    uint32_t n = 0;
+    if (tt_real_vkEnumerateDeviceExtensionProperties(pd, NULL, &n, NULL) != VK_SUCCESS) return;
+    std::vector<VkExtensionProperties> have(n);
+    tt_real_vkEnumerateDeviceExtensionProperties(pd, NULL, &n, have.data());
+    for (const char *want : remote_exts) {
+        bool supported = false, enabled = false;
+        for (auto &e : have) if (!strcmp(e.extensionName, want)) supported = true;
+        for (const char *e : *exts) if (!strcmp(e, want)) enabled = true;
+        if (supported && !enabled) exts->push_back(want);
+    }
+}
+static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::vector<const char *> &exts)
+{
+    dev_rec *d = new dev_rec{ dev, pd, false, NULL, NULL, NULL, NULL };
+    bool all = true;   /* VK_KHR_image_format_list is core in 1.2: not needed by name */
+    for (const char *want : remote_exts) {
+        if (!strcmp(want, "VK_KHR_image_format_list")) continue;
+        bool on = false;
+        for (const char *e : exts) if (!strcmp(e, want)) on = true;
+        all = all && on;
+    }
+    d->get_memory_fd = (PFN_vkGetMemoryFdKHR)tt_real_vkGetDeviceProcAddr(dev, "vkGetMemoryFdKHR");
+    d->import_semaphore_fd = (PFN_vkImportSemaphoreFdKHR)tt_real_vkGetDeviceProcAddr(dev, "vkImportSemaphoreFdKHR");
+    d->import_fence_fd = (PFN_vkImportFenceFdKHR)tt_real_vkGetDeviceProcAddr(dev, "vkImportFenceFdKHR");
+    d->get_modifier = (PFN_vkGetImageDrmFormatModifierPropertiesEXT)tt_real_vkGetDeviceProcAddr(dev, "vkGetImageDrmFormatModifierPropertiesEXT");
+    d->ok = all && d->get_memory_fd && d->import_semaphore_fd && d->import_fence_fd && d->get_modifier;
+    tt::ScopedLock l(vk_lock);
+    devs.push_back(d);
+}
+static void remote_device_destroyed(VkDevice dev)
+{
+    tt::ScopedLock l(vk_lock);
+    for (size_t i = 0; i < devs.size(); i++) if (devs[i]->dev == dev) { delete devs[i]; devs.erase(devs.begin() + (long)i); break; }
+}
+static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAllocationCallbacks *a)
+{
+    (void)a;
+    remote_device_destroyed(dev);
+    tt_real_vkDestroyDevice(dev, NULL);
+}
+#endif
 
 /* ------------------------------------------------------------------ proc addr */
 

@@ -17,9 +17,11 @@
 
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
 extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path);
+extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
+extern bool tt_xwin_serve_present(int sock, uint32_t hwnd);
 
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5 };
 struct hb_msg {
     uint32_t op, handle, flags, access;   /* flags: 1 inheritable, 2 close the source (GET) */
     int32_t status;                       /* reply: 0 or a Win32 error */
@@ -65,12 +67,13 @@ bool recv_msg(int s, hb_msg *m, int *fd)
     return true;
 }
 
-void serve(int c)
+/* true: the connection was handed over (HB_WINPRESENT) and must stay open */
+bool serve(int c)
 {
     ucred cr; socklen_t cl = sizeof cr;
-    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) return;
+    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) return false;
     hb_msg m; int fd;
-    if (!recv_msg(c, &m, &fd)) return;
+    if (!recv_msg(c, &m, &fd)) return false;
     hb_msg r = {}; r.op = m.op;
     int out_fd = -1;
     switch (m.op) {
@@ -94,11 +97,20 @@ void serve(int c)
     case HB_CLOSE:
         r.status = tt_handle_close((HANDLE)(uintptr_t)m.handle) ? 0 : ERROR_INVALID_HANDLE;
         break;
+    case HB_WININFO:   /* one of our windows, for another process (xwindow.cpp) */
+        r.status = tt_xwin_serve_info(m.handle, r.path, sizeof r.path) ? 0 : 1400 /* ERROR_INVALID_WINDOW_HANDLE */;
+        break;
+    case HB_WINPRESENT:   /* another process presents into one of our windows: the connection becomes its channel */
+        if (fd >= 0) close(fd);
+        if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1); return false; }
+        if (!send_msg(c, r, -1)) return false;
+        return tt_xwin_serve_present(c, m.handle);
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
     send_msg(c, r, out_fd);
     if (out_fd >= 0) close(out_fd);
+    return false;
 }
 void *listener(void *arg)
 {
@@ -107,11 +119,10 @@ void *listener(void *arg)
     for (;;) {
         int c = accept4(s, NULL, NULL, SOCK_CLOEXEC);
         if (c < 0) { if (errno == EINTR || errno == ECONNABORTED) continue; return NULL; }
-        serve(c);
-        close(c);
+        if (!serve(c)) close(c);
     }
 }
-int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd)
+int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL)
 {
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
@@ -123,7 +134,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd)
         usleep(10000);
     }
     bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
-    close(s);
+    if (keep && ok && !reply->status) *keep = s; else close(s);
     return ok ? reply->status : 109 /* ERROR_BROKEN_PIPE */;
 }
 }
@@ -173,4 +184,27 @@ bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
     *err = (DWORD)call(pid, m, -1, &r, &fd);
     if (fd >= 0) close(fd);
     return !*err;
+}
+
+/* windows of other processes (xwindow.cpp): a fixed-size answer about one window, or a channel to
+ * present into it (the connected socket, -1 on failure); the answer is copied to out in both cases */
+bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n)
+{
+    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd;
+    hb_msg r; int fd;
+    int err = call(pid, m, -1, &r, &fd);
+    if (fd >= 0) close(fd);
+    if (err) return false;
+    memcpy(out, r.path, n < sizeof r.path ? n : sizeof r.path);
+    return true;
+}
+int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n)
+{
+    hb_msg m = {}; m.op = HB_WINPRESENT; m.handle = hwnd;
+    hb_msg r; int fd, s = -1;
+    int err = call(pid, m, -1, &r, &fd, &s);
+    if (fd >= 0) close(fd);
+    if (err) return -1;
+    memcpy(out, r.path, n < sizeof r.path ? n : sizeof r.path);
+    return s;
 }

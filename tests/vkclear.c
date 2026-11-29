@@ -13,15 +13,39 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 #define CHECK(x) do { VkResult r_ = (x); if (r_ < 0) { printf("%s failed: %d\n", #x, r_); return 1; } } while (0)
 
+/* "vkclear.exe N remote": this process owns the window, a second one ("N child <hwnd>") presents
+ * into it, as Chromium's GPU process does into the browser's window */
+static int remote_parent(int frames, HWND hwnd)
+{
+    char cmd[MAX_PATH + 64]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    sprintf(cmd + strlen(cmd), " %d child %p", frames, (void *)hwnd);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { printf("CreateProcess failed\n"); return 1; }
+    for (;;) {   /* keep the window responsive while the other process presents */
+        DWORD w = MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 60000, QS_ALLINPUT);
+        if (w != WAIT_OBJECT_0 + 1) break;
+        MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    }
+    GetExitCodeProcess(pi.hProcess, &code);
+    printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+    DestroyWindow(hwnd);
+    return code ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     int frames_wanted = argc > 1 ? atoi(argv[1]) : 120;
+    HWND foreign = argc > 3 && !strcmp(argv[2], "child") ? (HWND)(ULONG_PTR)strtoull(argv[3], NULL, 16) : NULL;
     if (!vk_init()) return 1;
     WNDCLASSEXW wc = { sizeof wc, 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"VkClear", NULL };
     RegisterClassExW(&wc);
     HWND hwnd;
     int fullscreen = argc > 2 && !strcmp(argv[2], "fs");
-    if (fullscreen) {
+    if (foreign) {
+        hwnd = foreign;
+        DWORD opid = 0; GetWindowThreadProcessId(hwnd, &opid);
+        printf("presenting into window %p of process %lu\n", (void *)hwnd, opid);
+    } else if (fullscreen) {
         /* classic exclusive-fullscreen game: change mode to 800x600, cover the monitor with a popup */
         DEVMODEW dm = { .dmSize = sizeof dm, .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT, .dmPelsWidth = 800, .dmPelsHeight = 600 };
         LONG cds = ChangeDisplaySettingsW(&dm, CDS_FULLSCREEN);
@@ -32,6 +56,7 @@ int main(int argc, char **argv)
         hwnd = CreateWindowExW(0, L"VkClear", L"Titania Vulkan clear", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
     }
     { MSG m; for (int i = 0; i < 20; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); } }
+    if (argc > 2 && !strcmp(argv[2], "remote")) return remote_parent(frames_wanted, hwnd);
 
     LOAD(NULL, vkCreateInstance);
     const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
@@ -127,6 +152,6 @@ int main(int argc, char **argv)
     printf("presented %d frames in %.2fs (%.1f fps)\n", frames, secs, frames / secs);
     vkDestroySwapchainKHR(dev, chain, NULL);
     printf("%s\n", frames == frames_wanted ? "VKCLEAR OK" : "VKCLEAR FAIL");
-    DestroyWindow(hwnd);
+    if (!foreign) DestroyWindow(hwnd);
     return frames == frames_wanted ? 0 : 1;
 }

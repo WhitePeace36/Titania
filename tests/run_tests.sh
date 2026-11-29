@@ -192,6 +192,7 @@ if [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults)" "SEH 
 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
+run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected)" "XWINDOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania xwindow.exe
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe
 run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_SETCURSOR/WM_MOUSEACTIVATE/WM_PARENTNOTIFY, double clicks, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
 
@@ -277,6 +278,9 @@ wayland_tests() {  # compositor-label
     fi
     run "vkclear (win32 surface -> wayland, FIFO)"   "VKCLEAR OK" ../titania vkclear.exe 120
     run "vkclear fullscreen 800x600 mode emulation"  "VKCLEAR OK" ../titania vkclear.exe 60 fs
+    # Chromium's GPU process presents into the browser's window: swapchains on another process's HWND (64-bit)
+    [ "$B" = build ] && run "vkclear into another process's window (dmabufs to the owner, frame-callback FIFO)" "REMOTE FRAMES OK" \
+        sh -c "out=\$(TITANIA_MILESTONES=1 ../titania vkclear.exe 120 remote 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKCLEAR REMOTE OK' && printf '%s\n' \"\$out\" | grep -q 'milestone: frame (another process)' && echo REMOTE FRAMES OK"
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
     else skip d3d11clear "set TITANIA_DLL_PATH to a DXVK build"; fi

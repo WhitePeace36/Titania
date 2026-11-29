@@ -42,6 +42,8 @@
 #include "tearing-control-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "kde-output-order-v1-client-protocol.h"   /* optional, KWin only */
+#include "linux-dmabuf-unstable-v1-client-protocol.h"
+#include "xwindow.h"
 
 struct tt_wl_window {
     tt_window *win;
@@ -102,6 +104,7 @@ static struct {
     struct zwp_idle_inhibitor_v1 *idle_inhibitor;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
+    struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
     struct xdg_activation_v1 *activation;
     struct zwp_text_input_manager_v3 *ti_mgr;
     struct zwp_text_input_v3 *text_input;     /* the input method (imm.cpp) */
@@ -785,10 +788,9 @@ void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
 }
 void tt_wl_activate(struct tt_wl_window *ww) { (void)ww; /* needs an activation token from a user action; see docs */ }
 
-void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display)
+/* the content subsurface (Vulkan swapchains, frames from other processes); under the lock */
+static void ensure_vk_surface(struct tt_wl_window *ww)
 {
-    if (!ww || !wl.ok) return NULL;
-    tt_wl_lock();
     create_surfaces(ww);
     if (!ww->vk_surface) {
         ww->vk_surface = wl_compositor_create_surface(wl.compositor);
@@ -806,6 +808,12 @@ void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display)
         update_vk_viewport(ww);
         if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
     }
+}
+void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display)
+{
+    if (!ww || !wl.ok) return NULL;
+    tt_wl_lock();
+    ensure_vk_surface(ww);
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
     tt_wl_unlock();
@@ -840,6 +848,75 @@ bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag)
 }
 
 bool tt_wl_has_tearing_control(void) { return wl.tearing_mgr != NULL; }
+
+/* ------------------------------------------------------------------ dmabufs from other processes */
+
+static std::vector<std::pair<uint32_t, uint64_t>> dmabuf_mods;   /* (DRM format, modifier) the compositor takes */
+static void dmabuf_format(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f) { (void)d; (void)z; (void)f; }   /* v3 sends modifier events */
+static void dmabuf_modifier(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f, uint32_t hi, uint32_t lo)
+{
+    (void)d; (void)z;
+    tt_wl_lock(); dmabuf_mods.push_back({ f, ((uint64_t)hi << 32) | lo }); tt_wl_unlock();
+}
+static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = { dmabuf_format, dmabuf_modifier };
+bool tt_wl_dmabuf_formats(std::vector<std::pair<uint32_t, uint64_t>> *out)
+{
+    out->clear();
+    if (!tt_wl_available() || !wl.dmabuf) return false;
+    tt_wl_lock(); *out = dmabuf_mods; tt_wl_unlock();
+    return true;
+}
+struct dmabuf_rel { void (*cb)(void *); void *data; };
+static void dmabuf_release(void *d, struct wl_buffer *b) { (void)b; dmabuf_rel *r = (dmabuf_rel *)d; r->cb(r->data); }
+static const struct wl_buffer_listener dmabuf_buffer_listener = { dmabuf_release };
+struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uint64_t modifier, uint32_t offset, uint32_t stride,
+                                      void (*release)(void *), void *data)
+{
+    if (!tt_wl_available() || !wl.dmabuf) return NULL;
+    tt_wl_lock();
+    struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(wl.dmabuf);
+    zwp_linux_buffer_params_v1_add(p, fd, 0, offset, stride, (uint32_t)(modifier >> 32), (uint32_t)modifier);
+    struct wl_buffer *b = zwp_linux_buffer_params_v1_create_immed(p, w, h, format, 0);
+    zwp_linux_buffer_params_v1_destroy(p);
+    /* the listener data lives as long as the buffer could still be released: leaked with it */
+    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data });
+    tt_wl_unlock();
+    flush();
+    return b;
+}
+void tt_wl_buffer_destroy(struct wl_buffer *b)
+{
+    if (!b) return;
+    tt_wl_lock(); wl_buffer_destroy(b); tt_wl_unlock();
+    flush();
+}
+struct remote_frame { void (*cb)(void *); void *data; };
+static void remote_frame_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    remote_frame *f = (remote_frame *)d;
+    wl_callback_destroy(cb);
+    tt_wl_lock(); f->cb(f->data); tt_wl_unlock();
+    delete f;
+}
+static const struct wl_callback_listener remote_frame_listener = { remote_frame_done };
+bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data)
+{
+    if (!wl.ok) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;   /* DestroyWindow marks the window before taking this lock */
+    bool on = ww && ww->configured && ww->shown;
+    if (on) {
+        ensure_vk_surface(ww);
+        wl_surface_attach(ww->vk_surface, b, 0, 0);
+        wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
+        if (frame_done) wl_callback_add_listener(wl_surface_frame(ww->vk_surface), &remote_frame_listener, new remote_frame{ frame_done, data });
+        wl_surface_commit(ww->vk_surface);
+    }
+    tt_wl_unlock();
+    if (on) flush();
+    return on;
+}
 
 /* ------------------------------------------------------------------ pointer */
 
@@ -1576,6 +1653,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) wl.idle_mgr = BIND(zwp_idle_inhibit_manager_v1_interface, 1);
     else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);
+    else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && version >= 3) { wl.dmabuf = BIND(zwp_linux_dmabuf_v1_interface, 3); zwp_linux_dmabuf_v1_add_listener(wl.dmabuf, &dmabuf_listener, NULL); }
     else if (!strcmp(iface, xdg_activation_v1_interface.name)) wl.activation = BIND(xdg_activation_v1_interface, 1);
     else if (!strcmp(iface, wl_output_interface.name)) add_output(BIND(wl_output_interface, 4));
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }

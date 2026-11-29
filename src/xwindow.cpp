@@ -1,0 +1,325 @@
+/*
+ * Windows of other processes.
+ *
+ * Windows has one window manager per session, so an HWND means the same window in every process:
+ * IsWindow, GetClientRect or GetWindowThreadProcessId work on other processes' windows, and a
+ * process may present into another one's window. Multi-process programs depend on it: Chromium's
+ * GPU process renders into the browser process's window with a DXGI swap chain (ANGLE on
+ * D3D11), and it treats a window it cannot use as a fatal error.
+ *
+ * Titania keeps window state in the owning process (no server). What is shared:
+ *   - the HWND table (/dev/shm/titania-<uid>-hwnd, xwindow.h): index -> owner pid, thread,
+ *     generation. HWND values are allocated from it, so they are unique in the session and
+ *     IsWindow/GetWindowThreadProcessId on another process's window need no round trip;
+ *   - queries (GetClientRect, styles, visibility, ...): asked from the owner through its handle
+ *     broker socket (hbroker.cpp), answered by a native thread from the owner's window table;
+ *   - presentation: a channel to the owner over the same socket. The presenter (vulkan.cpp:
+ *     swapchains on another process's HWND) renders into dmabufs and passes them over; the owner
+ *     wraps them as wl_buffers (zwp_linux_dmabuf_v1) and attaches them to the window's content
+ *     subsurface, the one its own swapchains would use: zero copies, as for local swapchains.
+ */
+#include "xwindow.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+#include <deque>
+#include <vector>
+
+extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
+extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
+static_assert(sizeof(tt_xwin_info) <= 1024, "fits the broker's reply");
+static_assert(sizeof(tt_xwin_info) == 104 && offsetof(tt_xwin_info, id) == 80, "one layout for 32- and 64-bit processes");
+
+/* ------------------------------------------------------------------ the session's HWND table */
+
+namespace {
+/* word: pid (bits 0-31) | generation (32-47); generation 0 = never used */
+struct xw_slot { uint64_t word; uint32_t tid, pad; };
+xw_slot *table;
+int table_state;   /* 0 not tried, 1 mapped, -1 unavailable */
+pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+bool table_ready()
+{
+    int s = __atomic_load_n(&table_state, __ATOMIC_ACQUIRE);
+    if (s) return s > 0;
+    tt::ScopedLock l(table_lock);
+    if (table_state) return table_state > 0;
+    char name[64]; snprintf(name, sizeof name, "/titania-%u-hwnd", (unsigned)getuid());
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
+    void *p = MAP_FAILED;
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && (size_t)st.st_size < size && ftruncate(fd, (off_t)size)) { close(fd); fd = -1; }
+        if (fd >= 0) { p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); close(fd); }
+    }
+    if (p == MAP_FAILED) { tt_log("windows: no shared HWND table (%s); HWNDs are per process\n", strerror(errno)); __atomic_store_n(&table_state, -1, __ATOMIC_RELEASE); return false; }
+    table = (xw_slot *)p;
+    __atomic_store_n(&table_state, 1, __ATOMIC_RELEASE);
+    return true;
+}
+bool pid_alive(uint32_t pid) { return pid == (uint32_t)getpid() || kill((pid_t)pid, 0) == 0 || errno != ESRCH; }
+const int RESERVED_DESKTOP = 4;   /* GetDesktopWindow() is 0x10010 in every process */
+}
+
+int tt_xwin_index(HWND h)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h, gen = v >> 16;
+    if (!gen || gen > 0x7FFF || (v & 3)) return -1;
+    int i = (int)((v & 0xFFFF) >> 2);
+    return i < TT_XWIN_MAX ? i : -1;
+}
+
+HWND tt_xwin_alloc(uint32_t tid, int *index)
+{
+    if (!table_ready()) return NULL;
+    uint32_t me = (uint32_t)getpid();
+    for (int i = 1; i < TT_XWIN_MAX; i++) {
+        if (i == RESERVED_DESKTOP) continue;
+        uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+        uint32_t pid = (uint32_t)w;
+        if (pid && (pid == me || pid_alive(pid))) continue;
+        uint32_t gen = (uint32_t)(w >> 32) & 0xFFFF;
+        gen = gen % 0x7FFF + 1;   /* 1..0x7FFF: positive 32-bit values */
+        uint64_t n = me | ((uint64_t)gen << 32);
+        if (!__atomic_compare_exchange_n(&table[i].word, &w, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { i--; continue; }   /* raced: look again */
+        __atomic_store_n(&table[i].tid, tid, __ATOMIC_RELEASE);
+        *index = i;
+        return (HWND)(uintptr_t)((gen << 16) | ((uint32_t)i << 2));
+    }
+    return NULL;
+}
+
+void tt_xwin_free(HWND h)
+{
+    int i = tt_xwin_index(h);
+    if (i < 0 || !table_ready()) return;
+    uint64_t w = ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32) | (uint32_t)getpid();
+    __atomic_compare_exchange_n(&table[i].word, &w, w & ~0xFFFFFFFFull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+pid_t tt_xwin_owner(HWND h, uint32_t *tid)
+{
+    int i = tt_xwin_index(h);
+    if (i < 0 || i == RESERVED_DESKTOP || !table_ready()) return 0;
+    uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+    uint32_t pid = (uint32_t)w, gen = (uint32_t)(w >> 32) & 0xFFFF;
+    if (!pid || pid == (uint32_t)getpid() || gen != ((uint32_t)(uintptr_t)h >> 16) || !pid_alive(pid)) return 0;
+    if (tid) *tid = __atomic_load_n(&table[i].tid, __ATOMIC_ACQUIRE);
+    return (pid_t)pid;
+}
+
+bool tt_xwin_query(HWND h, tt_xwin_info *info)
+{
+    pid_t pid = tt_xwin_owner(h, NULL);
+    if (!pid) return false;
+    bool ok = tt_hbroker_window_info(pid, (uint32_t)(uintptr_t)h, info, sizeof *info);
+    return ok;
+}
+
+/* hbroker.cpp, on its listener thread (native: no TEB) */
+bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n)
+{
+    tt_xwin_info i = {};
+    if (!tt_xwin_local_info((HWND)(uintptr_t)hwnd, &i)) return false;
+    memcpy(out, &i, n < sizeof i ? n : sizeof i);
+    return true;
+}
+
+/* ------------------------------------------------------------------ channel messages */
+
+bool tt_xp_send(int sock, const void *msg, size_t n, int fd)
+{
+    iovec v = { (void *)msg, n };
+    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
+    char ctl[CMSG_SPACE(sizeof(int))] = {};
+    if (fd >= 0) {
+        h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+        cmsghdr *c = CMSG_FIRSTHDR(&h);
+        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    }
+    ssize_t r;
+    do r = sendmsg(sock, &h, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
+    return r == (ssize_t)n;
+}
+ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms)
+{
+    if (fd) *fd = -1;
+    pollfd p = { sock, POLLIN, 0 };
+    int k;
+    do k = poll(&p, 1, timeout_ms); while (k < 0 && errno == EINTR);
+    if (k == 0) return 0;
+    if (k < 0) return -1;
+    iovec v = { msg, n };
+    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
+    char ctl[CMSG_SPACE(sizeof(int))];
+    h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+    ssize_t r;
+    do r = recvmsg(sock, &h, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
+    for (cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+            int f; memcpy(&f, CMSG_DATA(c), sizeof f);
+            if (fd) *fd = f; else close(f);
+        }
+    return r > 0 ? r : -1;
+}
+
+int tt_xwin_channel(HWND h, tt_xwin_info *info)
+{
+    pid_t pid = tt_xwin_owner(h, NULL);
+    if (!pid) return -1;
+    tt_xwin_info tmp;
+    return tt_hbroker_window_channel(pid, (uint32_t)(uintptr_t)h, info ? info : &tmp, sizeof tmp);
+}
+
+/* ------------------------------------------------------------------ the owner's side of a channel */
+
+namespace {
+struct remote_buf {
+    uint32_t id;
+    struct wl_buffer *buf;
+    int w, h;
+    int sock;
+    bool alive;   /* false once the channel is gone: a late release event sends nothing */
+};
+/* Frames are paced like a swapchain on this window would be: one buffer goes to the compositor
+ * per frame callback; FIFO presents queue behind it, MAILBOX keeps only the newest, IMMEDIATE
+ * replaces at once. A window that gets no frame callbacks (hidden, occluded) still moves on after
+ * a while, so the presenter never blocks for good. State under tt_wl_lock. */
+struct channel {
+    int sock; HWND hwnd; std::vector<remote_buf *> bufs;
+    std::deque<uint32_t> queue;
+    bool in_flight, closed;
+    uint64_t flight_since, generation;
+};
+uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+
+/* the compositor gave a buffer back (Wayland event thread) */
+void buffer_released(void *data)
+{
+    remote_buf *b = (remote_buf *)data;
+    tt_wl_lock();
+    if (b->alive) { tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = b->id; send(b->sock, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL); }
+    tt_wl_unlock();
+}
+void release_now(int sock, uint32_t id) { tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = id; send(sock, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL); }
+remote_buf *find(channel *c, uint32_t id) { for (remote_buf *b : c->bufs) if (b->id == id && b->alive) return b; return NULL; }
+void frame_done(void *data);
+/* under tt_wl_lock */
+void show(channel *c, uint32_t id)
+{
+    if (c->closed) return;
+    tt_window *w = tt_window_get(c->hwnd);
+    remote_buf *b = find(c, id);
+    c->in_flight = false;
+    if (!w || !b || !b->buf) { release_now(c->sock, id); return; }
+    c->generation++;
+    if (!tt_wl_present_buffer(w, b->buf, b->w, b->h, frame_done, (void *)c)) { release_now(c->sock, id); return; }   /* not on screen */
+    c->in_flight = true; c->flight_since = now_ms();
+    tt_milestone(TT_MS_FRAME_REMOTE, "frame (another process)");
+}
+void advance(channel *c)
+{
+    c->in_flight = false;
+    if (c->closed || c->queue.empty()) return;
+    uint32_t id = c->queue.front(); c->queue.pop_front();
+    show(c, id);
+}
+/* the compositor wants the next frame (Wayland event thread, under tt_wl_lock); the channel
+ * struct is never freed, so a late callback is harmless */
+void frame_done(void *data) { advance((channel *)data); }
+void present(channel *c, uint32_t id, uint32_t mode)
+{
+    tt_wl_lock();
+    if (!c->in_flight || mode == 0 /* IMMEDIATE: replaces what is on screen */) show(c, id);
+    else if (mode == 2 || mode == 3) c->queue.push_back(id);   /* FIFO, FIFO_RELAXED */
+    else { for (uint32_t q : c->queue) release_now(c->sock, q); c->queue.clear(); c->queue.push_back(id); }   /* MAILBOX: the newest */
+    tt_wl_unlock();
+}
+void drop(remote_buf *b)
+{
+    tt_wl_lock();
+    b->alive = false;
+    if (b->buf) tt_wl_buffer_destroy(b->buf);
+    b->buf = NULL;
+    tt_wl_unlock();
+    /* the struct stays: a release event may already be on its way to buffer_released */
+}
+
+void *channel_thread(void *arg)
+{
+    channel *c = (channel *)arg;
+    pthread_setname_np(pthread_self(), "tt-xpresent");
+    static tt_xp_formats f;   /* only filled here, under the lock */
+    static pthread_mutex_t fl = PTHREAD_MUTEX_INITIALIZER;
+    {
+        tt::ScopedLock l(fl);
+        std::vector<std::pair<uint32_t, uint64_t>> v;
+        tt_wl_dmabuf_formats(&v);
+        memset(&f, 0, sizeof f);
+        f.op = XP_FORMATS;
+        for (auto &p : v) if (f.count < TT_XP_MAX_FORMATS) { f.f[f.count].format = p.first; f.f[f.count].modifier = p.second; f.count++; }
+        tt_xp_send(c->sock, &f, offsetof(tt_xp_formats, f) + f.count * sizeof f.f[0], -1);
+    }
+    TT_TRACE("window %p: another process presents into it\n", c->hwnd);
+    for (;;) {
+        tt_xp_msg m; int fd;
+        ssize_t n = tt_xp_recv(c->sock, &m, sizeof m, &fd, 50);
+        if (n == 0) {   /* a frame callback that does not come (window hidden): move on after 100 ms */
+            tt_wl_lock();
+            if (c->in_flight && now_ms() - c->flight_since > 100) advance(c);
+            tt_wl_unlock();
+            if (!tt_window_get(c->hwnd)) break;
+            continue;
+        }
+        if (n != (ssize_t)sizeof m) { if (fd >= 0) close(fd); break; }
+        if (!tt_window_get(c->hwnd)) { if (fd >= 0) close(fd); break; }   /* the window is gone: the presenter sees the channel close */
+        switch (m.op) {
+        case XP_BUFFER: {
+            remote_buf *b = new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c->sock, true };
+            if (fd >= 0) b->buf = tt_wl_dmabuf_create(fd, (int)m.w, (int)m.h, m.format, m.modifier, m.offset, m.stride, buffer_released, b);
+            if (fd >= 0) close(fd);
+            tt_wl_lock(); c->bufs.push_back(b); tt_wl_unlock();
+            break;
+        }
+        case XP_PRESENT:
+            present(c, m.id, m.flags);
+            break;
+        case XP_FREE: {
+            tt_wl_lock();
+            remote_buf *b = find(c, m.id);
+            for (size_t i = 0; i < c->queue.size(); i++) if (c->queue[i] == m.id) { c->queue.erase(c->queue.begin() + (long)i); break; }
+            tt_wl_unlock();
+            if (b) drop(b);
+            break;
+        }
+        }
+    }
+    tt_wl_lock();
+    c->closed = true; c->queue.clear();
+    for (remote_buf *b : c->bufs) if (b->alive) drop(b);
+    tt_wl_unlock();
+    close(c->sock);
+    /* c stays allocated: a frame callback may still be on its way (frame_done) */
+    return NULL;
+}
+}
+
+bool tt_xwin_serve_present(int sock, uint32_t hwnd)
+{
+    channel *c = new channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0 };
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+    bool ok = pthread_create(&t, &at, channel_thread, c) == 0;
+    pthread_attr_destroy(&at);
+    if (!ok) delete c;
+    return ok;
+}

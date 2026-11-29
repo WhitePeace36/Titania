@@ -4,6 +4,7 @@
  * are posted into the owner's queue, so WndProcs always run on the right thread.
  */
 #include "user.h"
+#include "xwindow.h"
 #include "joystick.h"
 #include "display.h"
 #include <unistd.h>
@@ -183,7 +184,7 @@ static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw
 
 /* ------------------------------------------------------------------ window table */
 
-#define MAX_WINDOWS 4096
+#define MAX_WINDOWS TT_XWIN_MAX   /* indexes of the session's HWND table (xwindow.cpp): this process's windows are filled in */
 static tt_window *windows[MAX_WINDOWS];
 static pthread_mutex_t win_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static tt_class *classes;
@@ -197,16 +198,17 @@ static bool raw_mouse, raw_keyboard; static HWND raw_target;
 static uint8_t key_state[256];             /* bit 7 = down, bit 0 = toggled */
 static int dpi_aware;
 
-#define HWND_FROM_INDEX(i) ((HWND)(uintptr_t)(0x10000 + (i) * 4))
-#define DESKTOP_INDEX 4   /* GetDesktopWindow() is HWND_FROM_INDEX(4) (0x10010): that slot never holds a window */
-static int hwnd_index(HWND h) { uintptr_t v = (uintptr_t)h; if (v < 0x10000 || (v & 3)) return -1; v = (v - 0x10000) / 4; return v < MAX_WINDOWS ? (int)v : -1; }
+#define HWND_FROM_INDEX(i) ((HWND)(uintptr_t)(0x10000 + (i) * 4))   /* generation 1 */
+#define DESKTOP_INDEX 4   /* GetDesktopWindow() is HWND_FROM_INDEX(4) (0x10010) everywhere: that slot never holds a window */
+static int hwnd_index(HWND h) { return tt_xwin_index(h); }
 
 tt_window *tt_window_get(HWND h)
 {
     int i = hwnd_index(h);
     if (i < 0) return NULL;
     tt_window *w = windows[i];
-    return (w && !w->destroyed) ? w : NULL;
+    /* the generation must match too: a stale handle never reaches the window that reused its slot */
+    return (w && !w->destroyed && (uint32_t)(uintptr_t)w->hwnd == (uint32_t)(uintptr_t)h) ? w : NULL;
 }
 
 static LRESULT call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
@@ -634,10 +636,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     pthread_mutex_lock(&win_lock);
     int idx = -1;
-    for (int i = 1; i < MAX_WINDOWS; i++) if (!windows[i] && i != DESKTOP_INDEX) { idx = i; break; }
+    HWND hwnd = tt_xwin_alloc((uint32_t)me->tid, &idx);   /* unique in the session */
+    if (!hwnd) {   /* no shared table: unique in this process */
+        for (int i = 1; i < MAX_WINDOWS; i++) if (!windows[i] && i != DESKTOP_INDEX) { idx = i; break; }
+        if (idx >= 0) hwnd = HWND_FROM_INDEX(idx);
+    }
     if (idx < 0) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_window *w = ((tt_window*)calloc(1, sizeof *w));
-    w->hwnd = HWND_FROM_INDEX(idx);
+    w->hwnd = hwnd;
     w->cls = cls; w->proc = cls->proc; w->style = style; w->exstyle = ex; w->thread = me; w->inst = inst; w->menu = menu;
     w->unicode = unicode; w->enabled = true;
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
@@ -666,6 +672,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
             w->destroyed = true;
             pthread_mutex_lock(&win_lock); windows[idx] = NULL; pthread_mutex_unlock(&win_lock);
+            tt_xwin_free(w->hwnd);
             return NULL;
         }
     }
@@ -784,8 +791,9 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     if (active_hwnd == h) active_hwnd = NULL;
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
-    int i = hwnd_index(h); if (i >= 0) windows[i] = NULL;
+    int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;
     pthread_mutex_unlock(&win_lock);
+    tt_xwin_free(h);
     return TRUE;
 }
 
@@ -822,15 +830,22 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
     return was;
 }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd) { return tt_ShowWindow(h, cmd); }
-static WINAPI BOOL tt_IsWindow(HWND h) { return tt_window_get(h) != NULL; }
-static WINAPI BOOL tt_IsWindowVisible(HWND h) { tt_window *w = tt_window_get(h); return w && shown_on_screen(w); }
-static WINAPI BOOL tt_IsWindowEnabled(HWND h) { tt_window *w = tt_window_get(h); return w && w->enabled; }
+/* another process's window (xwindow.cpp): what its owner says about it */
+static bool foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xwin_query(h, i); }
+static WINAPI BOOL tt_IsWindow(HWND h) { return tt_window_get(h) != NULL || tt_xwin_owner(h, NULL) != 0; }
+static WINAPI BOOL tt_IsWindowVisible(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.visible; return shown_on_screen(w); }
+static WINAPI BOOL tt_IsWindowEnabled(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.enabled; return w->enabled; }
 static WINAPI BOOL tt_EnableWindow(HWND h, BOOL e) { tt_window *w = tt_window_get(h); if (!w) return FALSE; BOOL o = !w->enabled; w->enabled = e; return o; }
-static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); return w && w->minimized; }
-static WINAPI BOOL tt_IsZoomed(HWND h) { tt_window *w = tt_window_get(h); return w && w->maximized; }
-static WINAPI BOOL tt_IsWindowUnicode(HWND h) { tt_window *w = tt_window_get(h); return w && w->unicode; }
+static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.iconic; return w->minimized; }
+static WINAPI BOOL tt_IsZoomed(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.zoomed; return w->maximized; }
+static WINAPI BOOL tt_IsWindowUnicode(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.unicode; return w->unicode; }
 static WINAPI BOOL tt_IsChild(HWND p, HWND c) { tt_window *w = tt_window_get(c); while (w) { if (w->parent == p) return TRUE; w = tt_window_get(w->parent); } return FALSE; }
-static WINAPI HWND tt_GetParent(HWND h) { tt_window *w = tt_window_get(h); return w ? (w->parent ? w->parent : w->owner) : NULL; }
+static WINAPI HWND tt_GetParent(HWND h)
+{
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) return foreign(h, &xi) ? (HWND)(uintptr_t)(xi.parent ? xi.parent : xi.owner) : NULL;
+    return w->parent ? w->parent : w->owner;
+}
 static WINAPI HWND tt_GetAncestor(HWND h, UINT f) { tt_window *w = tt_window_get(h); if (!w) return NULL; if (f == 3 /* GA_ROOTOWNER */) { while (w->owner && tt_window_get(w->owner)) w = tt_window_get(w->owner); } while (w->parent && tt_window_get(w->parent)) w = tt_window_get(w->parent); return w->hwnd; }
 static WINAPI HWND tt_SetParent(HWND h, HWND p) { tt_window *w = tt_window_get(h); if (!w) return NULL; HWND o = w->parent; w->parent = p; return o; }
 static WINAPI HWND tt_GetDesktopWindow(void) { return HWND_FROM_INDEX(DESKTOP_INDEX); }
@@ -936,8 +951,14 @@ static WINAPI HWND tt_GetLastActivePopup(HWND h)
 static WINAPI DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
 {
     tt_window *w = tt_window_get(h);
-    if (pid) *pid = w ? (DWORD)getpid() : 0;
-    return w ? (DWORD)w->thread->tid : 0;
+    if (!w) {   /* another process's window: the shared HWND table knows its owner */
+        uint32_t tid = 0; pid_t p = tt_xwin_owner(h, &tid);
+        if (!p) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+        if (pid) *pid = (DWORD)p;
+        return tid;
+    }
+    if (pid) *pid = (DWORD)getpid();
+    return (DWORD)w->thread->tid;
 }
 
 static bool title_match(tt_window *w, const void *cls, const void *title, bool unicode)
@@ -1086,7 +1107,8 @@ static void client_origin(tt_window *w, LONG *x, LONG *y);
 static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 {
     if (h == tt_GetDesktopWindow() || !h) { *r = monitor_rect(0); return TRUE; }
-    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (foreign(h, &xi)) { *r = xi.window; return TRUE; } tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     *r = w->rect;
     if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(r, x, y); }   /* every ancestor, like ClientToScreen */
     return TRUE;
@@ -1094,7 +1116,11 @@ static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
 {
     if (h == tt_GetDesktopWindow() || !h) { RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE; }
-    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) {
+        if (foreign(h, &xi)) { *r = (RECT){ 0, 0, xi.client.right - xi.client.left, xi.client.bottom - xi.client.top }; return TRUE; }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE;
+    }
     *r = (RECT){ 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
     return TRUE;
 }
@@ -1103,7 +1129,30 @@ static void client_origin(tt_window *w, LONG *x, LONG *y)
     *x = w->rect.left + w->client.left; *y = w->rect.top + w->client.top;
     for (tt_window *p = tt_window_get(w->parent); p; p = tt_window_get(p->parent)) { *x += p->rect.left + p->client.left; *y += p->rect.top + p->client.top; }
 }
-static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p) { tt_window *w = tt_window_get(h); if (!w) return FALSE; LONG x, y; client_origin(w, &x, &y); p->x += x; p->y += y; return TRUE; }
+static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
+{
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (!foreign(h, &xi)) return FALSE; p->x += xi.client.left; p->y += xi.client.top; return TRUE; }
+    LONG x, y; client_origin(w, &x, &y); p->x += x; p->y += y; return TRUE;
+}
+/* xwindow.cpp, for another process (a native thread: reads the window table only) */
+bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
+{
+    tt::ScopedLock l(win_lock);
+    tt_window *w = tt_window_get(h);
+    if (!w) return false;
+    memset(i, 0, sizeof *i);
+    i->tid = (uint32_t)w->thread->tid; i->style = w->style; i->exstyle = w->exstyle; i->visible = shown_on_screen(w);
+    i->enabled = w->enabled; i->iconic = w->minimized; i->zoomed = w->maximized; i->unicode = w->unicode;
+    i->window = w->rect;
+    if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&i->window, x, y); }
+    LONG x, y; client_origin(w, &x, &y);
+    i->client = (RECT){ x, y, x + (w->client.right - w->client.left), y + (w->client.bottom - w->client.top) };
+    i->parent = (uint32_t)(uintptr_t)w->parent; i->owner = (uint32_t)(uintptr_t)w->owner;
+    i->monitor = w->fullscreen ? w->fs_monitor : monitor_from_rect(&w->rect);
+    i->id = (uint64_t)w->id; i->userdata = (uint64_t)w->userdata; i->instance = (uint64_t)(uintptr_t)w->inst;
+    return true;
+}
 static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p) { tt_window *w = tt_window_get(h); if (!w) return FALSE; LONG x, y; client_origin(w, &x, &y); p->x -= x; p->y -= y; return TRUE; }
 static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
 {
@@ -1243,7 +1292,20 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
 
 static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
 {
-    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    tt_window *w = tt_window_get(h);
+    if (!w) {   /* another process's window: what can be told without its memory */
+        tt_xwin_info xi;
+        if (foreign(h, &xi)) switch (idx) {
+            case GWL_STYLE: return (LONG)xi.style;
+            case GWL_EXSTYLE: return (LONG)xi.exstyle;
+            case GWLP_HWNDPARENT: return (LONG_PTR)(xi.parent ? xi.parent : xi.owner);
+            case GWL_ID: return (LONG_PTR)xi.id;
+            case GWLP_USERDATA: return (LONG_PTR)xi.userdata;
+            case GWLP_HINSTANCE: return (LONG_PTR)xi.instance;
+            default: tt_set_last_error(ERROR_ACCESS_DENIED); return 0;
+        }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0;
+    }
     switch (idx) {
     case GWL_WNDPROC: return (LONG_PTR)w->proc;
     case GWLP_HINSTANCE: return (LONG_PTR)w->inst;
@@ -2490,7 +2552,8 @@ typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; char szDev
 static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
 {
     (void)f; tt_window *w = tt_window_get(h);
-    if (!w) return HMONITOR_OF(0);
+    tt_xwin_info xi;
+    if (!w) return HMONITOR_OF(foreign(h, &xi) ? xi.monitor : 0);
     if (w->fullscreen) return HMONITOR_OF(w->fs_monitor);
     return HMONITOR_OF(monitor_from_rect(&w->rect));
 }

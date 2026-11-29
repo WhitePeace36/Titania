@@ -355,7 +355,7 @@ static void test_api(void)
     SetScrollRange(first, SB_VERT, 3, 7, FALSE);
     DestroyWindow(first);
     HWND again = child(0, 0, 0, 0, 50, 50, NULL);
-    CHECK(again == first);   /* the handle is reused */
+    CHECK(LOWORD((ULONG_PTR)again) == LOWORD((ULONG_PTR)first) && again != first);   /* the slot is reused, with a new generation (as on Windows) */
     SetLastError(0xdeadbeef);
     CHECK(!GetScrollInfo(again, SB_VERT, &si) && GetLastError() == ERROR_NO_SCROLLBARS);
     DestroyWindow(again); DestroyWindow(n);
