@@ -14,6 +14,7 @@
  * (WM_MENUCOMMAND with MNS_NOTIFYBYPOS) or returned (TPM_RETURNCMD).
  */
 #include "ui.h"
+bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 #include <wctype.h>
 #include <string>
 #include <vector>
@@ -816,9 +817,11 @@ void close_from(tracker *t, size_t lv)
     }
     if (any) repaint_under(t->owner);
 }
-/* where popups may go: the owner's surface (they are drawn into it), else the desktop */
+/* where popups may go: the owner's surface when they are drawn into it, else the desktop (as
+ * xdg_popups the compositor keeps them on screen) */
 RECT bounds_of(HWND owner)
 {
+    if (tt_window_popups_free(owner)) { RECT r; window_rect(nullptr, &r); return r; }
     tt_window *w = tt_window_get(owner);
     while (w && (w->style & 0x40000000) && w->parent) w = tt_window_get(w->parent);
     RECT r;
@@ -1118,6 +1121,7 @@ static LRESULT WINAPI menu_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0081: return TRUE;                  /* WM_NCCREATE */
     case 0x0014: return 1;                     /* WM_ERASEBKGND */
     case 0x0021: return 3;                     /* WM_MOUSEACTIVATE: MA_NOACTIVATE */
+    case 0x001F: if (cur) { cur->done = true; post(cur->owner, 0, 0, 0); } return 0;   /* WM_CANCELMODE: the compositor dismissed the popup */
     case 0x000F: {                             /* WM_PAINT */
         painter p(h);
         if (cur && p.dc) for (level &l : cur->pops) if (l.wnd == h) paint_popup(l.m, cur->owner, p.dc, l.sel);

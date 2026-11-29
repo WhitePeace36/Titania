@@ -49,6 +49,7 @@ typedef struct tt_window {
     bool message_only;         /* created with HWND_MESSAGE: hidden from EnumWindows, FindWindow and hit-testing */
     bool needs_ncpaint;        /* the non-client area needs WM_NCPAINT (sent by BeginPaint) */
     bool overlay;              /* a popup drawn into its owner's surface (menus): no Wayland surface of its own */
+    bool wl_popup;             /* a menu or tooltip shown as an xdg_popup of its owner's surface */
 } tt_window;
 
 /* monitors as seen by the application (after mode emulation / DPI policy) */
@@ -91,6 +92,8 @@ bool  tt_wl_has_tearing_control(void);
 bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag);   /* frame callback on the content surface (OpenGL pacing) */
 void *tt_wl_display(void);
 void  tt_wl_set_alpha(struct tt_wl_window *ww, bool on);   /* layered windows with per-pixel alpha */
+struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab);   /* menus (grab) and tooltips */
+void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved or changed size */
 
 /* backend -> user32 events (called on the Wayland thread) */
 void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated);
@@ -103,6 +106,8 @@ void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down);
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120);
 void tt_user_on_pointer_enter(tt_window *w, bool entered);
 void tt_user_on_monitors_changed(void);
+void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int height);   /* where the compositor put a popup (screen) */
+void tt_user_on_popup_done(tt_window *w);   /* the compositor dismissed a popup */
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
 

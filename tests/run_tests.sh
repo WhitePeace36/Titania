@@ -199,8 +199,9 @@ run_dxvk() {  # name marker command...
 wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
+    run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
-    run "nonclient on Wayland (frames, scroll bars, menus drawn into the surface)" "NONCLIENT OK" env TITANIA_STRICT=1 ../titania nonclient.exe
+    run "nonclient on Wayland (frames, scroll bars, popup menus as xdg_popups)" "NONCLIENT OK" env TITANIA_STRICT=1 ../titania nonclient.exe
     # the pixels themselves: a compositor screenshot (Weston started with --debug) while it runs
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
         sd=$(mktemp -d)
@@ -210,6 +211,17 @@ wayland_tests() {  # compositor-label
         if [ -n "$png" ]; then
             run "GDI pixels on screen (WM_PAINT fill, GetDC drawing)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0080:20000 00c800:5000 0000ff:5000 && echo ok"
         else skip "GDI pixels on screen" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
+    # a popup menu is an xdg_popup: it reaches beyond its 160x100 owner (more orange than the owner's area)
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania nonclient.exe popupshot 3000 >/dev/null 2>&1) & gp=$!
+        sleep 2; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp
+        png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+        if [ -n "$png" ]; then
+            run "popup menu on screen beyond its owner (xdg_popup)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff8000:40000 && echo ok"
+        else skip "popup menu on screen" "weston-screenshooter failed"; fi
         rm -rf "$sd"
     fi
     run "opengl on Wayland (window surface, swap pacing, resize)" "OPENGL OK" env TT_GL_PACING=$WL_SHOT ../titania opengl.exe

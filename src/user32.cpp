@@ -526,6 +526,7 @@ static bool covers_monitor(tt_window *w, int *mon)
 static void sync_backend(tt_window *w)
 {
     if (!w->wl) return;
+    if (w->wl_popup) { tt_wl_popup_update(w->wl); return; }   /* placed relative to its parent surface */
     int mon = 0;
     bool fs = covers_monitor(w, &mon);
     if (fs != w->fullscreen || (fs && mon != w->fs_monitor)) {
@@ -677,11 +678,16 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (call_wndproc(w, WM_CREATE, 0, (LPARAM)&cs) == -1) { w->destroyed = true; return NULL; }
     w->in_create = false;
     if (!(style & WS_CHILD) && w->owner && (!wcscmp_ci(cls->name, (const WCHAR *)u"#32768") || !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32"))) {
-        /* a menu or a tooltip: drawn into its owner's surface when that is shown */
+        /* a menu or a tooltip: an xdg_popup of its owner's surface when that is on screen (menus grab the
+         * input), else drawn into the owner's surface (TITANIA_XDG_POPUP=0 forces that) */
         tt_window *o = tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */));
-        w->overlay = o && o->visible;
+        const char *env = getenv("TITANIA_XDG_POPUP");
+        if (o && o->visible && o->wl && !(env && env[0] == '0')) {
+            w->wl_popup = true;
+            w->wl = tt_wl_create_popup(w, o->wl, !wcscmp_ci(cls->name, (const WCHAR *)u"#32768"));
+        } else w->overlay = o && o->visible;
     }
-    if (!(style & WS_CHILD) && !w->overlay) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
+    if (!(style & WS_CHILD) && !w->overlay && !w->wl_popup) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
     send_size_move(w);
     TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, tt_w2u(cls->name, -1), style, cx, cy);
     if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
@@ -772,7 +778,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         tt_wl_show(w->wl, show);
     }
     if (show && !was) { w->needs_ncpaint = true; mark_needs_paint(w); }
-    bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ && !w->overlay;
+    bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ && !w->overlay && !w->wl_popup;
     if (show && !was && !(w->style & WS_CHILD) && activate) {
         HWND prev = active_hwnd;
         active_hwnd = h; focus_hwnd = h;
@@ -1559,6 +1565,25 @@ void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, 
     (void)activated;
 }
 void tt_user_on_close(tt_window *w) { queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF060, 0); }
+/* the compositor placed a popup (it may have slid or flipped it onto the screen): the window rectangle
+ * follows, so hit-testing and drawing match what is on screen */
+void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int height)
+{
+    (void)width; (void)height;
+    RECT s = surface_of(w);
+    int nx = x - s.left, ny = y - s.top;
+    if (nx == w->rect.left && ny == w->rect.top) return;
+    int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
+    w->rect = (RECT){ nx, ny, nx + ww, ny + hh };
+}
+/* dismissed (a click outside a menu): the window's thread cancels its mode */
+void tt_user_on_popup_done(tt_window *w) { queue_post(w->thread, w->hwnd, 0x001F /* WM_CANCELMODE */, 0, 0); }
+bool tt_window_popups_free(HWND owner)   /* menus may leave the owner's surface (xdg_popup) */
+{
+    tt_window *o = tt_window_get(tt_GetAncestor(owner, 2 /* GA_ROOT */));
+    const char *env = getenv("TITANIA_XDG_POPUP");
+    return o && o->visible && o->wl && !(env && env[0] == '0');
+}
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;

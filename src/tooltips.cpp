@@ -414,6 +414,7 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return defproc(h, m, wp, lp);
     case 0x0021: return 3;   /* WM_MOUSEACTIVATE: MA_NOACTIVATE */
     case 0x0200: case 0x0201: case 0x0204: hide(t); return 0;   /* the pointer reached the tip */
+    case 0x001F: kill_timer(h, TIMER_SHOW); t->hover = -1; t->tracking = false; hide(t); return 0;   /* WM_CANCELMODE */
     case 0x0113:   /* WM_TIMER */
         if (wp == TIMER_SHOW) { kill_timer(h, TIMER_SHOW); if (t->hover >= 0 && t->active) show(t, t->hover, false); }
         else if (wp == TIMER_HIDE) { if (!t->tracking) hide(t); }

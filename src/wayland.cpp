@@ -65,6 +65,11 @@ struct tt_wl_window {
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
     bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
     int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
+    /* xdg_popup (menus, tooltips): its parent and place relative to it; grabbing popups take the input */
+    struct xdg_popup *popup;
+    struct tt_wl_window *parent;
+    bool is_popup, grab, mapped_parent_fallback;
+    uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
 };
 
 static struct {
@@ -337,13 +342,16 @@ static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) {}
 static void top_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) {}
 static const struct xdg_toplevel_listener toplevel_listener = { top_configure, top_close, top_bounds, top_caps };
 
+/* An xdg_surface.configure is dispatched on the event thread; meanwhile the window's thread may have
+ * hidden the window (new role objects) or destroyed it. Under the Wayland lock the event's
+ * xdg_surface must still be the window's current one, with its surface, else the proxy is dead and
+ * acking it or committing the surface is a protocol error or a crash. tt_wl_destroy clears them. */
+static bool configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface; }
 static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     tt_wl_lock();
-    /* the window was hidden (new role objects) or destroyed while this event was in flight: the
-     * proxy is dead, and acking it or committing the surface is a protocol error or a crash */
-    if (ww->xdg != x) { tt_wl_unlock(); return; }
+    if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     xdg_surface_ack_configure(x, serial);
     ww->fullscreen = ww->pending_fs; ww->maximized = ww->pending_max; ww->activated = ww->pending_act;
     if (ww->pending_w > 0 && ww->pending_h > 0) { ww->surf_w = ww->pending_w; ww->surf_h = ww->pending_h; }
@@ -419,9 +427,150 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     return ww;
 }
 
+/* ------------------------------------------------------------------ popups: menus and tooltips
+ *
+ * A popup window (class #32768 or tooltips_class32) owned by a shown window becomes an xdg_popup of
+ * its owner's surface, so it can extend beyond the owner. Its place is relative to the parent surface:
+ * the anchor is the window's top-left corner (as user32 computed it), the compositor may slide or flip
+ * it to keep it on screen and reports the result (popup_configure), which user32 takes over. Menus
+ * grab the pointer and keyboard (a click elsewhere dismisses them: popup_done); a nested menu must be
+ * the child of the topmost grabbing popup, so it is parented there. */
+static struct tt_wl_window *grab_stack[16];
+static int ngrab;
+static bool keyboard_grabbed_away;   /* the toplevel lost the keyboard to our own grabbing popup */
+static void grab_remove(struct tt_wl_window *ww)
+{
+    for (int i = 0; i < ngrab; i++) if (grab_stack[i] == ww) { memmove(&grab_stack[i], &grab_stack[i + 1], (size_t)(ngrab - i - 1) * sizeof *grab_stack); ngrab--; break; }
+}
+static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_wl_lock();
+    /* a configure for an older placement than the last one asked for is stale */
+    if (ww->popup == p && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token) {
+        if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; }
+        RECT pr; tt_window_surface_rect(ww->parent->win, &pr);
+        tt_user_on_popup_configure(ww->win, pr.left + x, pr.top + y, w, h);
+    }
+    tt_wl_unlock();
+}
+static void popup_done(void *d, struct xdg_popup *p)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_wl_lock();
+    if (ww->popup == p && ww->win) tt_user_on_popup_done(ww->win);
+    tt_wl_unlock();
+}
+static void popup_repositioned(void *d, struct xdg_popup *p, uint32_t token) { struct tt_wl_window *ww = (tt_wl_window *)d; tt_wl_lock(); if (ww->popup == p) ww->repositioned_token = token; tt_wl_unlock(); }
+static const struct xdg_popup_listener popup_listener = { popup_configure, popup_done, popup_repositioned };
+static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_wl_lock();
+    if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
+    xdg_surface_ack_configure(x, serial);
+    ww->configured = true;
+    attach_background(ww);
+    wl_surface_commit(ww->surface);
+    tt_wl_unlock();
+}
+static const struct xdg_surface_listener popup_surface_listener = { popup_xdg_configure };
+
+static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww)
+{
+    RECT me, pr;
+    tt_window_surface_rect(ww->win, &me);
+    tt_window_surface_rect(ww->parent->win, &pr);
+    int pw = ww->parent->surf_w > 0 ? ww->parent->surf_w : 1, ph = ww->parent->surf_h > 0 ? ww->parent->surf_h : 1;
+    int x = me.left - pr.left, y = me.top - pr.top;
+    /* the anchor point must lie on the parent; past its edges the offset carries the rest */
+    int ax = x < 0 ? 0 : x >= pw ? pw - 1 : x, ay = y < 0 ? 0 : y >= ph ? ph - 1 : y;
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(wl.wm_base);
+    xdg_positioner_set_size(pos, ww->app_w > 0 ? ww->app_w : 1, ww->app_h > 0 ? ww->app_h : 1);
+    xdg_positioner_set_anchor_rect(pos, ax, ay, 1, 1);
+    xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+    xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+    if (x != ax || y != ay) xdg_positioner_set_offset(pos, x - ax, y - ay);
+    xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
+        (ww->grab ? XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y : 0));
+    return pos;
+}
+struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab)
+{
+    struct tt_wl_window *ww = tt_wl_create_toplevel(w);
+    ww->is_popup = true;
+    ww->grab = grab;
+    ww->parent = parent;
+    ww->decorated = false;
+    return ww;
+}
+static void popup_map(struct tt_wl_window *ww)
+{
+    if (!ww->parent || !ww->parent->xdg) return;
+    if (ww->grab && ngrab && grab_stack[ngrab - 1] != ww) ww->parent = grab_stack[ngrab - 1];   /* nested menus */
+    if (!ww->surface) {
+        ww->surface = wl_compositor_create_surface(wl.compositor);
+        wl_surface_set_user_data(ww->surface, ww);
+        if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
+    }
+    if (!ww->grab) {   /* tooltips take no input */
+        struct wl_region *none = wl_compositor_create_region(wl.compositor);
+        wl_surface_set_input_region(ww->surface, none);
+        wl_region_destroy(none);
+    }
+    ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
+    xdg_surface_add_listener(ww->xdg, &popup_surface_listener, ww);
+    struct xdg_positioner *pos = popup_positioner(ww);
+    ww->repositioned_token = ww->reposition_token;   /* a new popup: its first configure is current */
+    ww->popup = xdg_surface_get_popup(ww->xdg, ww->parent->xdg, pos);
+    xdg_positioner_destroy(pos);
+    xdg_popup_add_listener(ww->popup, &popup_listener, ww);
+    if (ww->grab && wl.seat) {
+        xdg_popup_grab(ww->popup, wl.seat, wl.last_serial);
+        if (ngrab < 16) grab_stack[ngrab++] = ww;
+    }
+    ww->shown = true;
+    ww->configured = false;
+    wl_surface_commit(ww->surface);
+}
+static void popup_unmap(struct tt_wl_window *ww)
+{
+    ww->shown = false;
+    grab_remove(ww);
+    if (ww->popup) { xdg_popup_destroy(ww->popup); ww->popup = NULL; }
+    if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+    if (ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
+}
+void tt_wl_popup_update(struct tt_wl_window *ww)
+{
+    if (!ww || !ww->is_popup || !ww->win) return;
+    tt_wl_lock();
+    RECT sr; tt_window_surface_rect(ww->win, &sr);
+    int w = sr.right - sr.left, h = sr.bottom - sr.top;
+    ww->app_w = w > 0 ? w : 1; ww->app_h = h > 0 ? h : 1;
+    ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
+    if (ww->shown && ww->popup && ww->parent && ww->parent->win) {
+        if (xdg_popup_get_version(ww->popup) >= XDG_POPUP_REPOSITION_SINCE_VERSION) {
+            struct xdg_positioner *pos = popup_positioner(ww);
+            xdg_popup_reposition(ww->popup, pos, ++ww->reposition_token);
+            xdg_positioner_destroy(pos);
+        } else if (!ww->grab) { popup_unmap(ww); popup_map(ww); }   /* old compositors: map it again */
+    }
+    tt_wl_unlock();
+    flush();
+}
+
 void tt_wl_show(struct tt_wl_window *ww, bool show)
 {
     if (!ww || !wl.ok) return;
+    if (ww->is_popup) {
+        tt_wl_lock();
+        if (show && !ww->shown) popup_map(ww);
+        else if (!show && ww->shown) popup_unmap(ww);
+        tt_wl_unlock();
+        flush();
+        return;
+    }
     tt_wl_lock();
     if (show && !ww->shown) {
         create_surfaces(ww);
@@ -460,13 +609,17 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     /* vk_surface belongs to the Vulkan swapchain's lifetime; destroyed with the window */
     if (ww->vk_surface) wl_surface_destroy(ww->vk_surface);
     if (ww->deco) zxdg_toplevel_decoration_v1_destroy(ww->deco);
+    grab_remove(ww);
+    if (ww->popup) xdg_popup_destroy(ww->popup);
     if (ww->top) xdg_toplevel_destroy(ww->top);
     if (ww->xdg) xdg_surface_destroy(ww->xdg);
     if (ww->fscale) wp_fractional_scale_v1_destroy(ww->fscale);
     if (ww->viewport) wp_viewport_destroy(ww->viewport);
     if (ww->surface) wl_surface_destroy(ww->surface);
     if (ww->bg) wl_buffer_destroy(ww->bg);
-    ww->xdg = NULL;   /* in-flight configure events see a dead window (xdg_configure) */
+    /* in-flight events (configure_current) see a dead window: nothing left to use */
+    ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
+    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->bg = NULL; ww->shown = false;
     tt_wl_unlock();
     flush();
     /* listeners may still reference ww for in-flight events; leak the small struct */
@@ -789,8 +942,14 @@ static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, 
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
     struct tt_wl_window *ww = surface_window(s);
-    wl.keyboard_focus = ww;
     wl.last_serial = serial;
+    if (ww && ww->is_popup) {   /* our grabbing menu has the keyboard: keys still go to its owner */
+        while (ww->is_popup && ww->parent) ww = ww->parent;
+        wl.keyboard_focus = ww;
+        return;
+    }
+    wl.keyboard_focus = ww;
+    if (keyboard_grabbed_away && ww) { keyboard_grabbed_away = false; update_lock(); return; }   /* back from our popup: still active */
     if (ww && ww->win) tt_user_on_focus(ww->win, true);
     update_lock();
 }
@@ -799,6 +958,8 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
 {
     struct tt_wl_window *ww = surface_window(s);
     stop_repeat();
+    if (ww && ww->is_popup) return;
+    if (ngrab) { keyboard_grabbed_away = true; return; }   /* to our own menu: the window stays active */
     if (ww && ww->win) tt_user_on_focus(ww->win, false);
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     update_lock();

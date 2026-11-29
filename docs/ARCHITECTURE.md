@@ -203,9 +203,20 @@ to step host frames with their DWARF CFI (roadmap).
   without them is unchanged). Child windows get their whole frame from user32. WM_NCCALCSIZE is
   honoured; mouse input goes to the deepest child under the pointer and is hit-tested
   (WM_NCHITTEST) by the receiving thread, which turns non-client hits into WM_NC* messages.
-  Scroll bars and menus track in modal loops as on Windows. Popup menus (class `#32768`) are
-  drawn into their owner's surface, so they stay inside the owner's window; an `xdg_popup` would
-  let them leave it.
+  Scroll bars and menus track in modal loops as on Windows. Popup menus (class `#32768`) and
+  tooltips (`tooltips_class32`) owned by a shown window are `xdg_popup`s of the owner's surface:
+  placed at the position user32 computed (anchor = the window's corner, relative to the parent
+  surface), slid or flipped by the compositor to stay on screen (the window rectangle follows its
+  `configure`, stale configures after a reposition are ignored), menus grab the pointer and keyboard
+  (nested menus are children of the topmost grabbing popup; `popup_done` becomes WM_CANCELMODE),
+  tooltips get an empty input region. The keyboard focus that moves to our own grabbing popup does
+  not deactivate the owner. Without a Wayland surface (headless) or with `TITANIA_XDG_POPUP=0` they
+  are drawn into the owner's surface instead, clipped to it, and user32 repaints what such an overlay
+  uncovers.
+- **Mouse messages** follow Windows' order after WM_NCHITTEST: double clicks (CS_DBLCLKS, every
+  non-client area), WM_PARENTNOTIFY, WM_MOUSEACTIVATE (MA_* activate the toplevel and may eat the
+  click), WM_SETCURSOR before every message (DefWindowProc asks the parent, then sets the class or
+  sizing cursor; only cursor changes reach `wp_cursor_shape`/the cursor surface).
 - **File dialogs** (`src/portal.cpp`, `src/comdlg.cpp`) are the desktop's own, through
   xdg-desktop-portal's FileChooser over D-Bus (libdbus opened at run time). The calling thread keeps
   dispatching its messages while the dialog is up and the owner window is disabled, as a modal

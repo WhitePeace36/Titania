@@ -4,6 +4,7 @@
  * control, ScrollWindowEx and DrawFrameControl. Headless: pixels are read back from window DCs. */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <windows.h>
 
 static int fails;
@@ -62,8 +63,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
             int idx = -1;   /* the selected item, found by its id */
             for (int k = 0; k < GetMenuItemCount((HMENU)l); k++) if (GetMenuItemID((HMENU)l, k) == LOWORD(w)) idx = k;
             if (idx >= 0 && GetMenuItemRect(NULL, (HMENU)l, idx, &sel_rect)) {
-                POINT p = { sel_rect.left + 2, sel_rect.top + 2 }; ScreenToClient(top, &p);
-                HDC dc = GetDC(top); sel_pixel = GetPixel(dc, p.x, p.y); ReleaseDC(top, dc);
+                /* read back through the menu window: drawn into the owner's surface, or its own xdg_popup */
+                HWND mw = FindWindowW(L"#32768", NULL);
+                POINT p = { sel_rect.left + 2, sel_rect.top + 2 }; ScreenToClient(mw, &p);
+                HDC dc = GetDC(mw); sel_pixel = GetPixel(dc, p.x, p.y); ReleaseDC(mw, dc);
             }
         }
         if (end_on_select) EndMenu();
@@ -92,6 +95,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     return DefWindowProcW(h, m, w, l);
 }
+/* on Wayland, menus and tooltips are xdg_popups that may leave their owner; headless they are drawn into it */
+static int xdg_popups(void) { const char *w = getenv("WAYLAND_DISPLAY"), *x = getenv("TITANIA_XDG_POPUP"); return w && *w && !(x && x[0] == '0'); }
 static void pump(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } }
 static HWND child(DWORD style, DWORD ex, int x, int y, int cx, int cy, HWND parent)
 {
@@ -760,7 +765,9 @@ static void test_popup(void)
     SIZE cs = client_size(top);
     post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_ESCAPE, 0);
     TrackPopupMenu(pm, TPM_RETURNCMD, co.x + cs.cx - 5, co.y + cs.cy - 5, 0, top, NULL);
-    CHECK(sel_rect.right <= co.x + cs.cx - 5 && sel_rect.bottom < co.y + cs.cy - 5);
+    if (!xdg_popups()) CHECK(sel_rect.right <= co.x + cs.cx - 5 && sel_rect.bottom < co.y + cs.cy - 5);
+    /* as an xdg_popup it is not kept inside the owner; the compositor keeps it on screen (it may slide or flip it
+     * where the window happens to be), so the screenshot check in run_tests.sh verifies that it leaves the owner */
     /* TPM_RIGHTALIGN | TPM_BOTTOMALIGN put the point at the bottom-right corner */
     post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_ESCAPE, 0);
     TrackPopupMenu(pm, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_BOTTOMALIGN, co.x + 300, co.y + 200, 0, top, NULL);
@@ -1016,8 +1023,45 @@ static void test_mouse_messages(void)
     DestroyWindow(mt);
 }
 
-int main(void)
+/* "popupshot N": a small window opens a popup menu with one large orange owner-drawn item at its
+ * bottom-right corner and keeps it open for N ms; the screenshot in run_tests.sh counts more orange
+ * pixels than the window has, so the menu reached beyond its owner (an xdg_popup) */
+static LRESULT CALLBACK shot_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    switch (m) {
+    case WM_MEASUREITEM: { MEASUREITEMSTRUCT *mi = (MEASUREITEMSTRUCT *)l; mi->itemWidth = 300; mi->itemHeight = 200; return TRUE; }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT *)l;
+        HBRUSH b = CreateSolidBrush(RGB(0xFF, 0x80, 0x00)); FillRect(di->hDC, &di->rcItem, b); DeleteObject(b);
+        return TRUE;
+    }
+    case WM_TIMER: EndMenu(); return 0;
+    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(WHITE_BRUSH)); EndPaint(h, &ps); return 0; }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static int popup_shot(int ms)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = shot_proc; wc.lpszClassName = L"PopupShot";
+    RegisterClassW(&wc);
+    HWND w = CreateWindowExW(0, L"PopupShot", L"popup shot", WS_POPUP | WS_VISIBLE, 0, 0, 160, 100, NULL, NULL, NULL, NULL);
+    DWORD end = GetTickCount() + 300;
+    while ((int)(end - GetTickCount()) > 0) { pump(); Sleep(10); }
+    HMENU pm = CreatePopupMenu();
+    AppendMenuW(pm, MF_OWNERDRAW, 1, (LPCWSTR)1);
+    POINT p = { 140, 80 }; ClientToScreen(w, &p);
+    SetTimer(w, 1, (UINT)ms, NULL);
+    TrackPopupMenu(pm, TPM_RETURNCMD, p.x, p.y, 0, w, NULL);
+    DestroyMenu(pm);
+    DestroyWindow(w);
+    printf("POPUPSHOT OK\n");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 2 && !strcmp(argv[1], "popupshot")) return popup_shot(atoi(argv[2]));
     WNDCLASSW wc = { 0 };
     wc.lpfnWndProc = proc; wc.lpszClassName = L"NcTest"; wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassW(&wc);
