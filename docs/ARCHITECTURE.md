@@ -445,6 +445,21 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
   for games without the redistributable (a native redistributable DLL still wins). One engine
   thread renders 10 ms passes (source voices with rate conversion, submix stages, the mastering
   voice) into a WASAPI stream; XAPO effect chains, including builtin volume meter and reverb.
+- **DirectSound** (`src/dsound.cpp`): every `IDirectSound` object mixes into one shared-mode WASAPI
+  stream (float, the endpoint's format, 20 ms, event driven) on a Windows mixer thread, as dsound does
+  since Vista: all buffers are software buffers. The mix reads straight from buffer memory (PCM
+  8/16/24/32-bit, float, `WAVEFORMATEXTENSIBLE` layouts), resamples with Catmull-Rom (an exact copy at
+  equal rates) and adds with a per-buffer channel matrix from volume, pan and the 3D model; it takes
+  only the device lock and never allocates. The write cursor is the mix position, the play cursor
+  trails it by what the device still holds; notifications fire when the mix position passes them,
+  `DSBPN_OFFSETSTOP` on Stop and at the end of one-shot buffers. 3D: inverse-distance rolloff, cones,
+  Doppler, head-relative/disabled modes, deferred settings, constant-power panning over the
+  endpoint's speakers (HRTF algorithms answer `DS_NO_VIRTUALIZATION`, as on Windows since Vista). The
+  nine standard DirectX effects are builtin DSP behind their parameter interfaces (`SetFX`,
+  `GetObjectInPath`); they run after rate conversion. `DSSCL_WRITEPRIMARY` gives the application the
+  primary buffer (secondary buffers are lost until `Restore`). Capture buffers sit on a WASAPI capture
+  stream in their own format; capture effects (AEC, noise suppression) answer `DSERR_FXUNAVAILABLE`.
+  `IKsPropertySet` exists and supports no property sets (no EAX), like Windows since Vista.
 - Not yet: `IAudioMeterInformation`, ducking, spatial audio (`ISpatialAudioClient`), XAudio2's xWMA/XMA
   formats and the xapofx effects, PipeWire device Routes (hardware sinks get their node volume).
 

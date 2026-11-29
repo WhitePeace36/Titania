@@ -1,0 +1,1656 @@
+/* DirectSound (src/dsound.cpp) on WASAPI.
+ * On the null endpoint (TITANIA_AUDIO=null, real time): the API surface with Windows' error codes,
+ * buffers, cursors, looping, notifications, duplicates, the primary buffer and cooperative levels,
+ * 3D parameters, effects and the capture/full-duplex failure paths.
+ * With TITANIA_TEST_DEVICES=1 (tests/audio_devices.sh --mic-only, a sound server with the
+ * "TitaniaTestMic" source playing a 1 kHz tone): the mix is recorded through WASAPI loopback on the
+ * default render endpoint to check volume, pan, frequency, 3D panning/attenuation and effects in
+ * the signal, and DirectSoundCapture records the test source. */
+#define COBJMACROS
+#define INITGUID
+#include <windows.h>
+#include <initguid.h>
+#include <mmreg.h>
+#include <dsound.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define CHECK_HR(expr, want) do { HRESULT hr_ = (expr); if (hr_ != (HRESULT)(want)) { printf("FAIL line %d: %s = 0x%08lx, want 0x%08lx\n", __LINE__, #expr, (unsigned long)hr_, (unsigned long)(want)); fails++; } } while (0)
+
+DEFINE_GUID(GUID_All_Objects_, 0xaa114de5, 0xc262, 0x4169, 0xa1, 0xc8, 0x23, 0xd6, 0x98, 0xcc, 0x73, 0xb5);
+DEFINE_GUID(IID_IKsPropertySet_, 0x31efac30, 0x515c, 0x11d0, 0xa9, 0xaa, 0x00, 0xaa, 0x00, 0x61, 0xbe, 0x93);
+DEFINE_GUID(DSPROPSETID_EAX20_ListenerProperties_, 0x306a6a8, 0xb224, 0x11d2, 0x99, 0xe5, 0x0, 0x0, 0xe8, 0xd8, 0xc7, 0x22);
+DEFINE_GUID(KSDATAFORMAT_SUBTYPE_PCM_, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+#define E_PROP_ID_UNSUPPORTED_ ((HRESULT)0x80070490)
+
+static int devices_mode;
+static HWND hwnd;
+
+static void make_wfx(WAVEFORMATEX *w, WORD tag, DWORD rate, WORD bits, WORD ch)
+{
+    memset(w, 0, sizeof *w);
+    w->wFormatTag = tag; w->nChannels = ch; w->nSamplesPerSec = rate; w->wBitsPerSample = bits;
+    w->nBlockAlign = ch * bits / 8; w->nAvgBytesPerSec = rate * w->nBlockAlign;
+}
+
+static HRESULT create_buf(IDirectSound8 *ds, DWORD flags, WAVEFORMATEX *w, DWORD bytes, IDirectSoundBuffer **out)
+{
+    DSBUFFERDESC d;
+    memset(&d, 0, sizeof d);
+    d.dwSize = sizeof d; d.dwFlags = flags; d.dwBufferBytes = bytes; d.lpwfxFormat = w;
+    *out = NULL;
+    return IDirectSound8_CreateSoundBuffer(ds, &d, out, NULL);
+}
+
+/* a sine of `hz` over the whole buffer (16-bit or float, any channel count), amplitude amp */
+static void fill_tone(IDirectSoundBuffer *b, const WAVEFORMATEX *w, double hz, double amp)
+{
+    void *p1, *p2; DWORD n1, n2;
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 0, &p1, &n1, &p2, &n2, DSBLOCK_ENTIREBUFFER), DS_OK);
+    DWORD frames = n1 / w->nBlockAlign;
+    for (DWORD i = 0; i < frames; i++) {
+        double v = amp * sin(2 * M_PI * hz * i / w->nSamplesPerSec);
+        for (int c = 0; c < w->nChannels; c++) {
+            if (w->wBitsPerSample == 16) ((short *)p1)[i * w->nChannels + c] = (short)(v * 32767);
+            else if (w->wBitsPerSample == 8) ((BYTE *)p1)[i * w->nChannels + c] = (BYTE)(128 + v * 127);
+            else if (w->wBitsPerSample == 24) {
+                int s = (int)(v * 8388607);
+                BYTE *q = (BYTE *)p1 + (i * w->nChannels + c) * 3;
+                q[0] = (BYTE)s; q[1] = (BYTE)(s >> 8); q[2] = (BYTE)(s >> 16);
+            } else if (w->wFormatTag == WAVE_FORMAT_PCM) ((int *)p1)[i * w->nChannels + c] = (int)(v * 2147483647.0);
+            else ((float *)p1)[i * w->nChannels + c] = (float)v;
+        }
+    }
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, p2, n2), DS_OK);
+}
+
+static int wait_status(IDirectSoundBuffer *b, DWORD want, DWORD ms)
+{
+    DWORD t0 = GetTickCount(), s = 0xFFFF;
+    while (GetTickCount() - t0 < ms) { IDirectSoundBuffer_GetStatus(b, &s); if (s == want) return 1; Sleep(5); }
+    return s == want;
+}
+
+/* ------------------------------------------------------------------ enumeration and creation */
+
+static GUID first_guid;
+static int enum_calls, enum_stop_after;
+static char first_desc[256], dev_module[256];
+static BOOL CALLBACK enum_cb_a(LPGUID guid, LPCSTR desc, LPCSTR module, LPVOID ctx)
+{
+    CHECK(ctx == (void *)0x1234);
+    if (enum_calls == 0) { CHECK(guid == NULL); CHECK(!strcmp(desc, "Primary Sound Driver")); CHECK(module && !module[0]); }
+    else if (enum_calls == 1) { CHECK(guid != NULL); if (guid) first_guid = *guid; lstrcpynA(first_desc, desc, sizeof first_desc); lstrcpynA(dev_module, module, sizeof dev_module); }
+    enum_calls++;
+    return enum_calls != enum_stop_after;
+}
+static int enum_w_calls;
+static BOOL CALLBACK enum_cb_w(LPGUID guid, LPCWSTR desc, LPCWSTR module, LPVOID ctx)
+{
+    (void)ctx;
+    if (enum_w_calls == 0) { CHECK(guid == NULL); CHECK(!lstrcmpW(desc, L"Primary Sound Driver")); CHECK(module && !module[0]); }
+    if (enum_w_calls == 1) { CHECK(guid && IsEqualGUID(guid, &first_guid)); CHECK(module && module[0] == '{'); }
+    enum_w_calls++;
+    return TRUE;
+}
+static GUID mic_guid;
+static int capture_calls, have_mic;
+static BOOL CALLBACK cap_enum_cb(LPGUID guid, LPCWSTR desc, LPCWSTR module, LPVOID ctx)
+{
+    (void)module; (void)ctx;
+    if (capture_calls == 0) { CHECK(guid == NULL); CHECK(!lstrcmpW(desc, L"Primary Sound Capture Driver")); }
+    else if (guid && !lstrcmpW(desc, L"TitaniaTestMic")) { mic_guid = *guid; have_mic = 1; }
+    capture_calls++;
+    return TRUE;
+}
+
+static void test_enumerate(void)
+{
+    CHECK_HR(DirectSoundEnumerateA(NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(DirectSoundEnumerateW(NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(DirectSoundCaptureEnumerateA(NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(DirectSoundCaptureEnumerateW(NULL, NULL), DSERR_INVALIDPARAM);
+    enum_calls = 0; enum_stop_after = -1;
+    CHECK_HR(DirectSoundEnumerateA(enum_cb_a, (void *)0x1234), DS_OK);
+    CHECK(enum_calls >= 2);   /* the primary driver and at least the default device */
+    CHECK(dev_module[0] == '{');   /* the endpoint id, "{0.0.0.00000000}.{guid}" */
+    enum_calls = 0; enum_stop_after = 1;   /* the callback stops the enumeration: still DS_OK */
+    CHECK_HR(DirectSoundEnumerateA(enum_cb_a, (void *)0x1234), DS_OK);
+    CHECK(enum_calls == 1);
+    enum_w_calls = 0;
+    CHECK_HR(DirectSoundEnumerateW(enum_cb_w, NULL), DS_OK);
+    CHECK(enum_w_calls >= 2);
+    capture_calls = 0;
+    CHECK_HR(DirectSoundCaptureEnumerateW(cap_enum_cb, NULL), DS_OK);
+    if (devices_mode) CHECK(have_mic && capture_calls >= 2);
+    else CHECK(capture_calls == 0);   /* the null endpoint has no capture devices */
+
+    /* GetDeviceID */
+    GUID g;
+    CHECK_HR(GetDeviceID(NULL, &g), DSERR_INVALIDPARAM);
+    CHECK_HR(GetDeviceID(&DSDEVID_DefaultPlayback, NULL), DSERR_INVALIDPARAM);
+    memset(&g, 0, sizeof g);
+    CHECK_HR(GetDeviceID(&DSDEVID_DefaultPlayback, &g), DS_OK);
+    CHECK(IsEqualGUID(&g, &first_guid));   /* the default device is enumerated first */
+    CHECK_HR(GetDeviceID(&DSDEVID_DefaultVoicePlayback, &g), DS_OK);
+    GUID other = { 0x12345678, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    CHECK_HR(GetDeviceID(&other, &g), DS_OK);
+    CHECK(IsEqualGUID(&g, &other));   /* not an alias: returned unchanged */
+    if (!devices_mode) CHECK_HR(GetDeviceID(&DSDEVID_DefaultCapture, &g), DSERR_NODRIVER);
+    else CHECK_HR(GetDeviceID(&DSDEVID_DefaultCapture, &g), DS_OK);
+}
+
+static void test_create(void)
+{
+    IDirectSound *ds7 = (IDirectSound *)1;
+    IDirectSound8 *ds8 = (IDirectSound8 *)1;
+    IUnknown *unk;
+    CHECK_HR(DirectSoundCreate(NULL, NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(DirectSoundCreate8(NULL, NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(DirectSoundCreate8(NULL, &ds8, (IUnknown *)&ds8), DSERR_NOAGGREGATION);
+    CHECK(ds8 == NULL);
+    CHECK_HR(DirectSoundCreate8(&DSDEVID_DefaultVoiceCapture, &ds8, NULL), DSERR_NODRIVER);
+    CHECK_HR(DirectSoundCreate8(&DSDEVID_DefaultCapture, &ds8, NULL), DSERR_NODRIVER);
+    GUID bogus = { 0xDEADBEEF, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    CHECK_HR(DirectSoundCreate8(&bogus, &ds8, NULL), DSERR_INVALIDPARAM);   /* no such device */
+    CHECK(ds8 == NULL);
+    CHECK_HR(DirectSoundCreate8(&first_guid, &ds8, NULL), DS_OK);
+    if (ds8) IDirectSound8_Release(ds8);
+    CHECK_HR(DirectSoundCreate8(&DSDEVID_DefaultPlayback, &ds8, NULL), DS_OK);
+    if (ds8) IDirectSound8_Release(ds8);
+    CHECK_HR(DirectSoundCreate(NULL, &ds7, NULL), DS_OK);
+    if (ds7) {
+        CHECK_HR(IDirectSound_QueryInterface(ds7, &IID_IDirectSound8, (void **)&unk), E_NOINTERFACE);   /* DirectSound 7 object */
+        CHECK_HR(IDirectSound_QueryInterface(ds7, &IID_IUnknown, (void **)&unk), DS_OK);
+        IUnknown_Release(unk);
+        CHECK_HR(IDirectSound_Initialize(ds7, NULL), DSERR_ALREADYINITIALIZED);
+        CHECK(IDirectSound_Release(ds7) == 0);
+    }
+
+    /* COM activation: uninitialized until Initialize */
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSound, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSound8, (void **)&ds8), E_NOINTERFACE);
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSound8, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSound8, (void **)&ds8), S_OK);
+    if (ds8) {
+        DSCAPS caps = { sizeof caps };
+        DWORD cfg;
+        IDirectSoundBuffer *b;
+        DSBUFFERDESC d = { sizeof d, DSBCAPS_PRIMARYBUFFER };
+        CHECK_HR(IDirectSound8_GetCaps(ds8, &caps), DSERR_UNINITIALIZED);
+        CHECK_HR(IDirectSound8_CreateSoundBuffer(ds8, &d, &b, NULL), DSERR_UNINITIALIZED);
+        CHECK_HR(IDirectSound8_Compact(ds8), DSERR_UNINITIALIZED);
+        CHECK_HR(IDirectSound8_GetSpeakerConfig(ds8, &cfg), DSERR_UNINITIALIZED);
+        CHECK_HR(IDirectSound8_SetCooperativeLevel(ds8, hwnd, DSSCL_PRIORITY), DSERR_UNINITIALIZED);
+        CHECK_HR(IDirectSound8_VerifyCertification(ds8, &cfg), DSERR_UNINITIALIZED);
+        CHECK_HR(IDirectSound8_Initialize(ds8, &bogus), DSERR_INVALIDPARAM);
+        CHECK_HR(IDirectSound8_Initialize(ds8, NULL), DS_OK);
+        CHECK_HR(IDirectSound8_Initialize(ds8, NULL), DSERR_ALREADYINITIALIZED);
+        CHECK_HR(IDirectSound8_GetCaps(ds8, &caps), DS_OK);
+        CHECK(IDirectSound8_Release(ds8) == 0);
+    }
+    /* the class object through dsound's DllGetClassObject */
+    typedef HRESULT (WINAPI *gco_t)(REFCLSID, REFIID, void **);
+    gco_t gco = (gco_t)GetProcAddress(GetModuleHandleA("dsound.dll"), "DllGetClassObject");
+    IClassFactory *cf = NULL;
+    CHECK(gco && gco(&CLSID_DirectSound8, &IID_IClassFactory, (void **)&cf) == S_OK && cf);
+    if (cf) {
+        CHECK_HR(IClassFactory_CreateInstance(cf, NULL, &IID_IDirectSound8, (void **)&ds8), S_OK);
+        if (ds8) IDirectSound8_Release(ds8);
+        IClassFactory_Release(cf);
+    }
+}
+
+static void test_device(IDirectSound8 *ds)
+{
+    DSCAPS caps;
+    DWORD cfg, cert = 7;
+    CHECK_HR(IDirectSound8_GetCaps(ds, NULL), DSERR_INVALIDPARAM);
+    memset(&caps, 0, sizeof caps);
+    CHECK_HR(IDirectSound8_GetCaps(ds, &caps), DSERR_INVALIDPARAM);   /* dwSize 0 */
+    caps.dwSize = sizeof caps;
+    CHECK_HR(IDirectSound8_GetCaps(ds, &caps), DS_OK);
+    CHECK((caps.dwFlags & (DSCAPS_PRIMARY16BIT | DSCAPS_SECONDARY16BIT | DSCAPS_CONTINUOUSRATE | DSCAPS_CERTIFIED)) ==
+          (DSCAPS_PRIMARY16BIT | DSCAPS_SECONDARY16BIT | DSCAPS_CONTINUOUSRATE | DSCAPS_CERTIFIED));
+    CHECK(!(caps.dwFlags & DSCAPS_EMULDRIVER));
+    CHECK(caps.dwMinSecondarySampleRate == DSBFREQUENCY_MIN && caps.dwMaxSecondarySampleRate == DSBFREQUENCY_MAX);
+    CHECK(caps.dwPrimaryBuffers == 1 && caps.dwFreeHw3DAllBuffers == 0 && caps.dwMaxHw3DAllBuffers == 0);
+    CHECK_HR(IDirectSound8_Compact(ds), DSERR_PRIOLEVELNEEDED);
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, hwnd, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, hwnd, 5), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, hwnd, DSSCL_PRIORITY), DS_OK);
+    CHECK_HR(IDirectSound8_Compact(ds), DS_OK);
+    CHECK_HR(IDirectSound8_GetSpeakerConfig(ds, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound8_GetSpeakerConfig(ds, &cfg), DS_OK);
+    if (!devices_mode) CHECK(cfg == DSSPEAKER_COMBINED(DSSPEAKER_STEREO, DSSPEAKER_GEOMETRY_WIDE));   /* the null endpoint is stereo */
+    CHECK_HR(IDirectSound8_SetSpeakerConfig(ds, DSSPEAKER_COMBINED(DSSPEAKER_STEREO, DSSPEAKER_GEOMETRY_NARROW)), DS_OK);
+    CHECK_HR(IDirectSound8_VerifyCertification(ds, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound8_VerifyCertification(ds, &cert), DS_OK);
+    CHECK(cert == DS_CERTIFIED);
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, hwnd, DSSCL_NORMAL), DS_OK);
+    CHECK_HR(IDirectSound8_Compact(ds), DSERR_PRIOLEVELNEEDED);
+}
+
+/* ------------------------------------------------------------------ CreateSoundBuffer */
+
+static void test_create_buffer(IDirectSound8 *ds, IDirectSound *ds7)
+{
+    IDirectSoundBuffer *b = (IDirectSoundBuffer *)1;
+    WAVEFORMATEX w;
+    WAVEFORMATEXTENSIBLE x;
+    DSBUFFERDESC d;
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, NULL, &b, NULL), DSERR_INVALIDPARAM);
+    memset(&d, 0, sizeof d);
+    d.dwBufferBytes = 4096; d.lpwfxFormat = &w;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);   /* dwSize 0 */
+    d.dwSize = sizeof d;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, (IUnknown *)ds), DSERR_NOAGGREGATION);
+    CHECK(b == NULL);
+    d.dwSize = sizeof(DSBUFFERDESC1);   /* the DirectX 6 description works too */
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DS_OK);
+    if (b) IDirectSoundBuffer_Release(b);
+    d.dwSize = sizeof d;
+    d.lpwfxFormat = NULL;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);   /* secondary needs a format */
+    d.lpwfxFormat = &w;
+    d.dwBufferBytes = 3;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);   /* below DSBSIZE_MIN */
+    d.dwBufferBytes = DSBSIZE_MAX + 1;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);
+    d.dwBufferBytes = 4097;   /* rounded up to whole frames */
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DS_OK);
+    if (b) {
+        DSBCAPS c = { sizeof c };
+        CHECK_HR(IDirectSoundBuffer_GetCaps(b, &c), DS_OK);
+        CHECK(c.dwBufferBytes == 4100);
+        IDirectSoundBuffer_Release(b);
+    }
+    d.dwBufferBytes = 4096;
+    /* formats */
+    static const struct { WORD tag, bits, ch, align_delta; DWORD rate; HRESULT want; } fmts[] = {
+        { WAVE_FORMAT_PCM, 16, 0, 0, 44100, DSERR_INVALIDPARAM },
+        { WAVE_FORMAT_PCM, 0, 2, 0, 44100, DSERR_INVALIDPARAM },
+        { WAVE_FORMAT_PCM, 12, 2, 0, 44100, DSERR_INVALIDPARAM },
+        { WAVE_FORMAT_PCM, 16, 2, 0, 0, DSERR_INVALIDPARAM },
+        { WAVE_FORMAT_PCM, 16, 2, 1, 44100, DSERR_INVALIDPARAM },
+        { WAVE_FORMAT_PCM, 16, 4, 0, 44100, DSERR_INVALIDPARAM },   /* more than two channels need WAVEFORMATEXTENSIBLE */
+        { WAVE_FORMAT_IEEE_FLOAT, 16, 2, 0, 44100, DSERR_INVALIDPARAM },
+        { WAVE_FORMAT_ALAW, 8, 1, 0, 8000, DSERR_BADFORMAT },
+        { WAVE_FORMAT_PCM, 8, 1, 0, 8000, DS_OK }, { WAVE_FORMAT_PCM, 24, 2, 0, 96000, DS_OK },
+        { WAVE_FORMAT_PCM, 32, 1, 0, 22050, DS_OK }, { WAVE_FORMAT_IEEE_FLOAT, 32, 2, 0, 48000, DS_OK },
+    };
+    for (unsigned i = 0; i < sizeof fmts / sizeof *fmts; i++) {
+        make_wfx(&w, fmts[i].tag, fmts[i].rate, fmts[i].bits, fmts[i].ch);
+        w.nBlockAlign += fmts[i].align_delta;
+        HRESULT hr = IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL);
+        if (hr != fmts[i].want) { printf("FAIL format %u: 0x%08lx\n", i, (unsigned long)hr); fails++; }
+        if (hr == DS_OK) IDirectSoundBuffer_Release(b);
+    }
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
+    w.nAvgBytesPerSec += 1;   /* not checked */
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DS_OK);
+    if (b) {
+        WAVEFORMATEX got;
+        CHECK_HR(IDirectSoundBuffer_GetFormat(b, &got, sizeof got, NULL), DS_OK);
+        CHECK(got.nAvgBytesPerSec == 44100 * 4 + 1 && got.nBlockAlign == 4 && got.cbSize == 0);
+        IDirectSoundBuffer_Release(b);
+    }
+    /* WAVEFORMATEXTENSIBLE */
+    memset(&x, 0, sizeof x);
+    make_wfx(&x.Format, WAVE_FORMAT_EXTENSIBLE, 44100, 16, 6);
+    x.Format.cbSize = 22; x.Samples.wValidBitsPerSample = 0; x.dwChannelMask = KSAUDIO_SPEAKER_5POINT1; x.SubFormat = KSDATAFORMAT_SUBTYPE_PCM_;
+    d.lpwfxFormat = &x.Format;
+    d.dwBufferBytes = 12 * 100;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DS_OK);
+    if (b) {
+        WAVEFORMATEXTENSIBLE got;
+        DWORD n = 0;
+        CHECK_HR(IDirectSoundBuffer_GetFormat(b, NULL, 0, &n), DS_OK);
+        CHECK(n == sizeof(WAVEFORMATEXTENSIBLE));
+        CHECK_HR(IDirectSoundBuffer_GetFormat(b, &got.Format, sizeof got, &n), DS_OK);
+        CHECK(got.Samples.wValidBitsPerSample == 16);   /* 0 reads back filled in (Vista+) */
+        CHECK(got.dwChannelMask == KSAUDIO_SPEAKER_5POINT1 && IsEqualGUID(&got.SubFormat, &KSDATAFORMAT_SUBTYPE_PCM_));
+        IDirectSoundBuffer_Release(b);
+    }
+    x.Format.cbSize = 21;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);
+    x.Format.cbSize = 22;
+    x.Samples.wValidBitsPerSample = 17;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);
+    x.Samples.wValidBitsPerSample = 16;
+    x.SubFormat = GUID_NULL;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);
+    x.SubFormat = KSDATAFORMAT_SUBTYPE_PCM_;
+    x.Format.cbSize = 23;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_CONTROLUNAVAIL);
+    x.Format.cbSize = 22;
+
+    /* control combinations */
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 2);
+    d.lpwfxFormat = &w;
+    d.dwBufferBytes = 22050 * 4;
+    d.dwFlags = DSBCAPS_CTRL3D;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);   /* 3D needs mono (DirectSound 8) */
+    if (ds7) {
+        CHECK_HR(IDirectSound_CreateSoundBuffer(ds7, &d, &b, NULL), DS_OK);   /* DirectSound 7 accepts it */
+        if (b) IDirectSoundBuffer_Release(b);
+    }
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 1);
+    d.dwFlags = DSBCAPS_CTRL3D | DSBCAPS_CTRLPAN;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);
+    d.dwFlags = DSBCAPS_CTRL3D;
+    d.guid3DAlgorithm = DS3DALG_HRTF_FULL;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DS_NO_VIRTUALIZATION);   /* created, with plain panning */
+    CHECK(b != NULL);
+    if (b) IDirectSoundBuffer_Release(b);
+    d.guid3DAlgorithm = DS3DALG_NO_VIRTUALIZATION;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DS_OK);
+    if (b) IDirectSoundBuffer_Release(b);
+    d.guid3DAlgorithm = GUID_NULL;
+    d.dwFlags = DSBCAPS_LOCHARDWARE;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_UNSUPPORTED);   /* no hardware buffers since Vista */
+    d.dwFlags = DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);
+    d.dwFlags = DSBCAPS_LOCDEFER | DSBCAPS_LOCSOFTWARE;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_INVALIDPARAM);
+    d.dwFlags = DSBCAPS_CTRLFX;
+    d.dwBufferBytes = w.nAvgBytesPerSec / 10;   /* 100 ms: effects need DSBSIZE_FX_MIN (150 ms) */
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DSERR_BUFFERTOOSMALL);
+    d.dwBufferBytes = w.nAvgBytesPerSec / 5;
+    if (ds7) CHECK_HR(IDirectSound_CreateSoundBuffer(ds7, &d, &b, NULL), DSERR_DS8_REQUIRED);
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &b, NULL), DS_OK);
+    if (b) IDirectSoundBuffer_Release(b);
+}
+
+/* ------------------------------------------------------------------ the primary buffer */
+
+static void test_primary(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *p = NULL, *p2 = NULL, *dup = (IDirectSoundBuffer *)1;
+    DSBUFFERDESC d = { sizeof d, DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLPAN };
+    WAVEFORMATEX w, got;
+    void *ptr;
+    DWORD n, s;
+    LONG v;
+    make_wfx(&w, WAVE_FORMAT_PCM, 11025, 8, 2);
+    d.lpwfxFormat = &w;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &p, NULL), DSERR_INVALIDPARAM);   /* no format for the primary */
+    d.lpwfxFormat = NULL;
+    d.dwFlags |= DSBCAPS_CTRLFX;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &p, NULL), DSERR_INVALIDPARAM);
+    d.dwFlags &= ~DSBCAPS_CTRLFX;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &p, NULL), DS_OK);
+    if (!p) return;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &p2, NULL), DS_OK);
+    CHECK(p2 == p);   /* there is one primary buffer */
+    CHECK(IDirectSoundBuffer_Release(p2) == 1);
+    CHECK_HR(IDirectSound8_DuplicateSoundBuffer(ds, p, &dup), DSERR_INVALIDCALL);
+    CHECK(dup == NULL);
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(p, &IID_IDirectSoundBuffer8, &ptr), E_NOINTERFACE);
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(p, &IID_IDirectSoundNotify, &ptr), E_NOINTERFACE);
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(p, &IID_IDirectSound3DListener, &ptr), E_NOINTERFACE);   /* no DSBCAPS_CTRL3D */
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(p, &IID_IDirectSound3DBuffer, &ptr), E_NOINTERFACE);
+    /* format: Windows starts at 22.05 kHz 8-bit stereo; only DSSCL_PRIORITY and above may set it */
+    CHECK_HR(IDirectSoundBuffer_GetFormat(p, NULL, 0, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_GetFormat(p, &got, 4, &n), DSERR_INVALIDPARAM);   /* too small */
+    CHECK_HR(IDirectSoundBuffer_GetFormat(p, &got, sizeof got, &n), DS_OK);
+    CHECK(n == sizeof got && got.wFormatTag == WAVE_FORMAT_PCM && got.nSamplesPerSec == 22050 && got.wBitsPerSample == 8 && got.nChannels == 2);
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DSERR_PRIOLEVELNEEDED);
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, hwnd, DSSCL_PRIORITY), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, NULL), DSERR_INVALIDPARAM);
+    w.nBlockAlign = 3;
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DSERR_INVALIDPARAM);
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 4);
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DSERR_ALLOCATED);   /* Windows' answer for 4-channel WAVEFORMATEX */
+    make_wfx(&w, WAVE_FORMAT_ALAW, 44100, 16, 2);
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DS_OK);   /* recorded only */
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetFormat(p, &got, sizeof got, NULL), DS_OK);
+    CHECK(got.nSamplesPerSec == 44100 && got.wBitsPerSample == 16);
+    /* controls */
+    CHECK_HR(IDirectSoundBuffer_GetVolume(p, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_GetVolume(p, &v), DS_OK);
+    CHECK(v == 0);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(p, 1), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(p, -600), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetVolume(p, &v), DS_OK);
+    CHECK(v == -600);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(p, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_SetPan(p, 10001), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetPan(p, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(p, 22050), DSERR_CONTROLUNAVAIL);
+    CHECK_HR(IDirectSoundBuffer_GetFrequency(p, &n), DSERR_CONTROLUNAVAIL);   /* no DSBCAPS_CTRLFREQUENCY */
+    CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(p, 0), DSERR_INVALIDCALL);
+    CHECK_HR(IDirectSoundBuffer_Initialize(p, (IDirectSound *)ds, &d), DSERR_ALREADYINITIALIZED);
+    /* the application may write it only with DSSCL_WRITEPRIMARY */
+    CHECK_HR(IDirectSoundBuffer_Lock(p, 0, 4, &ptr, &n, NULL, NULL, 0), DSERR_PRIOLEVELNEEDED);
+    CHECK_HR(IDirectSoundBuffer_Play(p, 0, 0, 0), DSERR_INVALIDPARAM);   /* the primary buffer only loops */
+    CHECK_HR(IDirectSoundBuffer_Play(p, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(p, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(p, &s), DS_OK);
+    CHECK(s == (DSBSTATUS_PLAYING | DSBSTATUS_LOOPING));
+    CHECK_HR(IDirectSoundBuffer_Stop(p), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(p, &s), DS_OK);
+    CHECK(s == 0);
+    DSBCAPS c = { 4 };
+    CHECK_HR(IDirectSoundBuffer_GetCaps(p, &c), DSERR_INVALIDPARAM);
+    c.dwSize = sizeof c;
+    CHECK_HR(IDirectSoundBuffer_GetCaps(p, &c), DS_OK);
+    CHECK((c.dwFlags & DSBCAPS_PRIMARYBUFFER) && (c.dwFlags & DSBCAPS_LOCSOFTWARE) && c.dwBufferBytes > 0);
+    CHECK(IDirectSoundBuffer_Release(p) == 0);
+    CHECK(IDirectSoundBuffer_Release(p) == 0);   /* the count stops at 0: the device owns it */
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, hwnd, DSSCL_NORMAL), DS_OK);
+}
+
+/* ------------------------------------------------------------------ secondary buffer methods */
+
+static void test_buffer_methods(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b, *nv;
+    IDirectSoundBuffer8 *b8 = NULL;
+    WAVEFORMATEX w, got;
+    DWORD n, f, s;
+    LONG v;
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 1);
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY, &w, 22050, &b), DS_OK);
+    CHECK_HR(create_buf(ds, 0, &w, 22050, &nv), DS_OK);
+    if (!b || !nv) return;
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundBuffer8, (void **)&b8), DS_OK);
+    if (b8) IDirectSoundBuffer8_Release(b8);
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundBuffer, NULL), E_INVALIDARG);
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundNotify, (void **)&b8), E_NOINTERFACE);   /* no DSBCAPS_CTRLPOSITIONNOTIFY */
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSound3DBuffer, (void **)&b8), E_NOINTERFACE);
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSound3DListener, (void **)&b8), E_NOINTERFACE);
+    /* GetCaps */
+    DSBCAPS c = { sizeof c - 1 };
+    CHECK_HR(IDirectSoundBuffer_GetCaps(b, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_GetCaps(b, &c), DSERR_INVALIDPARAM);
+    c.dwSize = sizeof c;
+    CHECK_HR(IDirectSoundBuffer_GetCaps(b, &c), DS_OK);
+    CHECK(c.dwFlags == (DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY | DSBCAPS_LOCSOFTWARE) && c.dwBufferBytes == 22050);
+    CHECK(c.dwUnlockTransferRate == 0 && c.dwPlayCpuOverhead == 0);
+    /* GetFormat */
+    CHECK_HR(IDirectSoundBuffer_GetFormat(b, NULL, 0, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_GetFormat(b, NULL, 0, &n), DS_OK);
+    CHECK(n == sizeof(WAVEFORMATEX));
+    CHECK_HR(IDirectSoundBuffer_GetFormat(b, &got, sizeof got - 1, &n), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_GetFormat(b, &got, sizeof got, &n), DS_OK);
+    CHECK(!memcmp(&got, &w, sizeof w));
+    CHECK_HR(IDirectSoundBuffer_SetFormat(b, &w), DSERR_INVALIDCALL);   /* secondary buffers keep their format */
+    /* volume */
+    CHECK_HR(IDirectSoundBuffer_GetVolume(nv, &v), DSERR_CONTROLUNAVAIL);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(nv, -100), DSERR_CONTROLUNAVAIL);
+    CHECK_HR(IDirectSoundBuffer_GetVolume(b, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(b, DSBVOLUME_MIN - 1), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(b, DSBVOLUME_MAX + 1), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(b, -1234), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetVolume(b, &v), DS_OK);
+    CHECK(v == -1234);
+    /* pan */
+    CHECK_HR(IDirectSoundBuffer_GetPan(nv, &v), DSERR_CONTROLUNAVAIL);
+    CHECK_HR(IDirectSoundBuffer_SetPan(nv, 0), DSERR_CONTROLUNAVAIL);
+    CHECK_HR(IDirectSoundBuffer_SetPan(nv, 10001), DSERR_INVALIDPARAM);   /* the range is checked first */
+    CHECK_HR(IDirectSoundBuffer_GetPan(b, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetPan(b, -10001), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetPan(b, 2500), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetPan(b, &v), DS_OK);
+    CHECK(v == 2500);
+    /* frequency */
+    CHECK_HR(IDirectSoundBuffer_GetFrequency(b, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_GetFrequency(nv, &f), DS_OK);   /* readable without the control */
+    CHECK(f == 22050);
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(nv, 44100), DSERR_CONTROLUNAVAIL);
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(b, DSBFREQUENCY_MIN - 1), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(b, DSBFREQUENCY_MAX + 1), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(b, 44100), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetFrequency(b, &f), DS_OK);
+    CHECK(f == 44100);
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(b, DSBFREQUENCY_ORIGINAL), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetFrequency(b, &f), DS_OK);
+    CHECK(f == 22050);
+    /* status and the rest */
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == 0);
+    CHECK_HR(IDirectSoundBuffer_Initialize(b, (IDirectSound *)ds, NULL), DSERR_ALREADYINITIALIZED);
+    CHECK_HR(IDirectSoundBuffer_Restore(b), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 1, 0), DSERR_INVALIDPARAM);   /* a priority needs DSBCAPS_LOCDEFER */
+    CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, 22050), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, 1001), DS_OK);
+    DWORD play = 1, write = 1;
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play, &write), DS_OK);
+    CHECK(play == 1000 && write == 1000);   /* aligned down to a frame; stopped: play == write */
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, NULL, NULL), DS_OK);
+    /* IKsPropertySet: present, but no property sets (no EAX) */
+    IKsPropertySet *ks = NULL;
+    ULONG support = 7;
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IKsPropertySet_, (void **)&ks), DS_OK);
+    if (ks) {
+        CHECK_HR(IKsPropertySet_QuerySupport(ks, &DSPROPSETID_EAX20_ListenerProperties_, 0, &support), E_PROP_ID_UNSUPPORTED_);
+        CHECK(support == 0);
+        CHECK_HR(IKsPropertySet_Set(ks, &DSPROPSETID_EAX20_ListenerProperties_, 0, NULL, 0, &support, 4), E_PROP_ID_UNSUPPORTED_);
+        CHECK(IKsPropertySet_Release(ks) == 0);   /* separate count per interface */
+    }
+    CHECK(IDirectSoundBuffer_Release(nv) == 0);
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+}
+
+/* ------------------------------------------------------------------ Lock / Unlock */
+
+static void test_lock(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b;
+    WAVEFORMATEX w;
+    void *p1, *p2;
+    DWORD n1, n2;
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 2);
+    CHECK_HR(create_buf(ds, 0, &w, 4000, &b), DS_OK);
+    if (!b) return;
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 100, &p1, NULL, &p2, &n2, 0), DSERR_INVALIDPARAM);   /* Navyfield passes NULL */
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 100, NULL, &n1, &p2, &n2, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 4000, 0, &p1, &n1, NULL, NULL, DSBLOCK_ENTIREBUFFER), DSERR_INVALIDPARAM);   /* offset past the end */
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 4001, &p1, &n1, NULL, NULL, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 0, &p1, &n1, &p2, &n2, DSBLOCK_ENTIREBUFFER), DS_OK);
+    CHECK(p1 && n1 == 4000 && p2 == NULL && n2 == 0);
+    BYTE *base = p1;
+    memset(p1, 0x11, n1);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, NULL, 0), DS_OK);
+    /* wrap-around: the second region starts at the beginning */
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 3992, 16, &p1, &n1, &p2, &n2, 0), DS_OK);
+    CHECK(p1 == base + 3992 && n1 == 8 && p2 == base && n2 == 8);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, &p1, n1, p2, n2), DSERR_INVALIDPARAM);   /* apps that pass &ptr */
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1 + 1, p2, n2), DSERR_INVALIDPARAM);   /* past the end */
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, p2, n2), DS_OK);
+    /* without a second pointer only the first region is returned */
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 3992, 16, &p1, &n1, NULL, NULL, 0), DS_OK);
+    CHECK(n1 == 8);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, NULL, 0), DS_OK);
+    /* DSBLOCK_FROMWRITECURSOR on a stopped buffer: the current position */
+    CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, 2000), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 123, 100, &p1, &n1, &p2, &n2, DSBLOCK_FROMWRITECURSOR), DS_OK);
+    CHECK(p1 == base + 2000 && n1 == 100 && !p2);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, p2, n2), DS_OK);
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+}
+
+/* ------------------------------------------------------------------ playback, cursors, looping */
+
+static void test_play(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b;
+    WAVEFORMATEX w;
+    DWORD s, play, write, t0;
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 1);
+    DWORD len = 44100 * 2 * 3 / 10;   /* 300 ms */
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLFREQUENCY | DSBCAPS_GETCURRENTPOSITION2, &w, len, &b), DS_OK);
+    if (!b) return;
+    fill_tone(b, &w, 440, 0.2);
+    /* one shot: plays to the end, stops and rewinds */
+    t0 = GetTickCount();
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == DSBSTATUS_PLAYING);
+    Sleep(100);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play, &write), DS_OK);
+    CHECK(play % 2 == 0 && write % 2 == 0 && play < len && write < len);
+    CHECK(write >= play && write - play <= 44100 * 2 / 10);   /* the write cursor leads by what the device holds (< 100 ms) */
+    CHECK(play > 44100 * 2 / 50 && play < 44100 * 2 * 2 / 10);   /* ~100 ms in */
+    CHECK(wait_status(b, 0, 1000));
+    DWORD el = GetTickCount() - t0;
+    CHECK(el >= 250 && el < 600);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play, &write), DS_OK);
+    CHECK(play == 0 && write == 0);   /* rewound after the end */
+
+    /* frequency: twice the rate, half the time */
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(b, 88200), DS_OK);
+    t0 = GetTickCount();
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DS_OK);
+    CHECK(wait_status(b, 0, 1000));
+    el = GetTickCount() - t0;
+    CHECK(el >= 110 && el < 300);
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(b, DSBFREQUENCY_ORIGINAL), DS_OK);
+
+    /* looping: the cursors wrap, Stop leaves play == write at the play cursor, Play resumes there */
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == (DSBSTATUS_PLAYING | DSBSTATUS_LOOPING));
+    DWORD wraps = 0, last = 0;
+    t0 = GetTickCount();
+    while (GetTickCount() - t0 < 800) {
+        IDirectSoundBuffer_GetCurrentPosition(b, &play, NULL);
+        if (play < last) wraps++;
+        last = play;
+        Sleep(10);
+    }
+    CHECK(wraps >= 2 && wraps <= 3);   /* 800 ms over a 300 ms loop */
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == (DSBSTATUS_PLAYING | DSBSTATUS_LOOPING));
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play, &write), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Stop(b), DS_OK);
+    DWORD sp, sw;
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &sp, &sw), DS_OK);
+    CHECK(sp == sw);
+    CHECK(((sp + len - play) % len) < 44100 * 2 / 20);   /* stopped near where it was playing */
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == 0);
+    CHECK_HR(IDirectSoundBuffer_Stop(b), DS_OK);   /* stopping a stopped buffer is fine */
+    /* Play on a playing buffer only changes the looping flag */
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == DSBSTATUS_PLAYING);
+    CHECK(wait_status(b, 0, 1000));   /* runs out at the end of this pass */
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+
+    /* releasing a playing buffer is allowed */
+    CHECK_HR(create_buf(ds, 0, &w, len, &b), DS_OK);
+    if (b) { IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING); Sleep(30); CHECK(IDirectSoundBuffer_Release(b) == 0); }
+
+    /* many short buffers at once (a game's sound effects), every format */
+    IDirectSoundBuffer *many[24];
+    static const WORD bits[] = { 8, 16, 24, 32 };
+    for (int i = 0; i < 24; i++) {
+        make_wfx(&w, i % 5 == 4 ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM, 8000 + i * 4000, i % 5 == 4 ? 32 : bits[i % 4], 1 + i % 2);
+        CHECK_HR(create_buf(ds, 0, &w, w.nAvgBytesPerSec / 10, &many[i]), DS_OK);
+        if (many[i]) { fill_tone(many[i], &w, 300 + 50 * i, 0.02); IDirectSoundBuffer_Play(many[i], 0, 0, 0); }
+    }
+    Sleep(250);
+    for (int i = 0; i < 24; i++) if (many[i]) {
+        DWORD st = 1;
+        IDirectSoundBuffer_GetStatus(many[i], &st);
+        CHECK(st == 0);   /* 100 ms each: all done */
+        IDirectSoundBuffer_Release(many[i]);
+    }
+}
+
+/* ------------------------------------------------------------------ notifications */
+
+static void test_notify(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b;
+    IDirectSoundNotify *n = NULL;
+    WAVEFORMATEX w;
+    DSBPOSITIONNOTIFY pn[3];
+    HANDLE ev[3];
+    DWORD s;
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 1);
+    DWORD len = 44100;   /* 500 ms */
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLPOSITIONNOTIFY, &w, len, &b), DS_OK);
+    if (!b) return;
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundNotify, (void **)&n), DS_OK);
+    if (!n) return;
+    for (int i = 0; i < 3; i++) ev[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 1, NULL), DSERR_INVALIDPARAM);
+    pn[0].dwOffset = len; pn[0].hEventNotify = ev[0];
+    CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 1, pn), DSERR_INVALIDPARAM);   /* past the end */
+    pn[0].dwOffset = 0; pn[1].dwOffset = len / 2; pn[1].hEventNotify = ev[1];
+    pn[2].dwOffset = DSBPN_OFFSETSTOP; pn[2].hEventNotify = ev[2];
+    CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 3, pn), DS_OK);
+    CHECK(IDirectSoundNotify_Release(n) == 0);   /* the buffer keeps its own count */
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    DWORD expect = 0;
+    for (int cycle = 0; cycle < 6; cycle++) {   /* 1.5 s: start, half, start, ... in order */
+        DWORD r = WaitForMultipleObjects(2, ev, FALSE, 1000);
+        CHECK(r == WAIT_OBJECT_0 + expect);
+        expect = !expect;
+    }
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundNotify, (void **)&n), DS_OK);
+    CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 3, pn), DSERR_INVALIDCALL);   /* not while playing */
+    CHECK(WaitForSingleObject(ev[2], 0) == WAIT_TIMEOUT);
+    CHECK_HR(IDirectSoundBuffer_Stop(b), DS_OK);
+    CHECK(WaitForSingleObject(ev[2], 0) == WAIT_OBJECT_0);   /* DSBPN_OFFSETSTOP on Stop, at once */
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == 0);
+    /* a one-shot buffer: the last position, then DSBPN_OFFSETSTOP when it ends by itself */
+    pn[0].dwOffset = len - 2; pn[0].hEventNotify = ev[0];
+    CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 1, pn), DS_OK);
+    pn[1].dwOffset = DSBPN_OFFSETSTOP; pn[1].hEventNotify = ev[2];
+    CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 2, pn), DS_OK);   /* replaces the set */
+    ResetEvent(ev[1]);
+    CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, len / 2), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DS_OK);
+    CHECK(WaitForSingleObject(ev[0], 1000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(ev[2], 1000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(ev[1], 0) == WAIT_TIMEOUT);   /* no longer registered */
+    CHECK(wait_status(b, 0, 200));
+    CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 0, NULL), DS_OK);   /* clears */
+    CHECK(IDirectSoundNotify_Release(n) == 0);
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+    for (int i = 0; i < 3; i++) CloseHandle(ev[i]);
+}
+
+/* ------------------------------------------------------------------ duplicates */
+
+static void test_duplicate(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b, *d = (IDirectSoundBuffer *)1, *fx;
+    WAVEFORMATEX w, got;
+    void *p1;
+    DWORD n1, s;
+    LONG v;
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 1);
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLVOLUME, &w, 4410, &b), DS_OK);
+    if (!b) return;
+    CHECK_HR(IDirectSound8_DuplicateSoundBuffer(ds, NULL, &d), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound8_DuplicateSoundBuffer(ds, b, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(b, -500), DS_OK);
+    CHECK_HR(IDirectSound8_DuplicateSoundBuffer(ds, b, &d), DS_OK);
+    if (!d) return;
+    CHECK(d != b);
+    CHECK_HR(IDirectSoundBuffer_GetVolume(d, &v), DS_OK);
+    CHECK(v == -500);   /* the settings are copied ... */
+    CHECK_HR(IDirectSoundBuffer_SetVolume(d, -100), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetVolume(b, &v), DS_OK);
+    CHECK(v == -500);   /* ... and independent afterwards */
+    CHECK_HR(IDirectSoundBuffer_GetFormat(d, &got, sizeof got, NULL), DS_OK);
+    CHECK(!memcmp(&got, &w, sizeof w));
+    /* the sound data is shared */
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 100, 2, &p1, &n1, NULL, NULL, 0), DS_OK);
+    *(short *)p1 = 0x1234;
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, NULL, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Lock(d, 100, 2, &p1, &n1, NULL, NULL, 0), DS_OK);
+    CHECK(*(short *)p1 == 0x1234);
+    CHECK_HR(IDirectSoundBuffer_Unlock(d, p1, n1, NULL, 0), DS_OK);
+    /* positions and play state are its own; the original may go away first */
+    CHECK_HR(IDirectSoundBuffer_Play(d, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == 0);
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+    Sleep(50);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(d, &s), DS_OK);
+    CHECK(s == (DSBSTATUS_PLAYING | DSBSTATUS_LOOPING));
+    CHECK(IDirectSoundBuffer_Release(d) == 0);
+    /* buffers with effects cannot be duplicated */
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLFX, &w, 22050 * 2, &fx), DS_OK);
+    if (fx) {
+        CHECK_HR(IDirectSound8_DuplicateSoundBuffer(ds, fx, &d), DSERR_INVALIDCALL);
+        IDirectSoundBuffer_Release(fx);
+    }
+}
+
+/* ------------------------------------------------------------------ cooperative levels: DSSCL_WRITEPRIMARY */
+
+static void test_writeprimary(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b, *p = NULL;
+    DSBUFFERDESC d = { sizeof d, DSBCAPS_PRIMARYBUFFER };
+    WAVEFORMATEX w;
+    void *p1, *p2;
+    DWORD n1, n2, s, play, write;
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 1);
+    CHECK_HR(create_buf(ds, 0, &w, 22050, &b), DS_OK);
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &p, NULL), DS_OK);
+    if (!b || !p) return;
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, hwnd, DSSCL_WRITEPRIMARY), DS_OK);
+    /* secondary buffers stop and are lost while the application owns the primary buffer */
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == DSBSTATUS_BUFFERLOST);
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DSERR_BUFFERLOST);
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 4, &p1, &n1, NULL, NULL, 0), DSERR_BUFFERLOST);
+    CHECK_HR(IDirectSoundBuffer_Restore(b), DSERR_BUFFERLOST);
+    /* the primary buffer: written by the application, in its format */
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DS_OK);
+    make_wfx(&w, WAVE_FORMAT_ALAW, 44100, 8, 2);
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DSERR_BADFORMAT);   /* it has to be mixable now */
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
+    DSBCAPS c = { sizeof c };
+    CHECK_HR(IDirectSoundBuffer_GetCaps(p, &c), DS_OK);
+    CHECK(c.dwBufferBytes >= 4096 && c.dwBufferBytes % 4 == 0);
+    CHECK_HR(IDirectSoundBuffer_Lock(p, c.dwBufferBytes - 8, 16, &p1, &n1, &p2, &n2, 0), DS_OK);
+    CHECK(n1 == 8 && n2 == 8 && p2 != NULL);
+    CHECK_HR(IDirectSoundBuffer_Unlock(p, p1, n1, p2, n2), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Lock(p, 0, 0, &p1, &n1, NULL, NULL, DSBLOCK_ENTIREBUFFER), DS_OK);
+    for (DWORD i = 0; i < n1 / 2; i++) ((short *)p1)[i] = (short)(3000 * sin(2 * M_PI * 441 * (i / 2) / 44100.0));
+    CHECK_HR(IDirectSoundBuffer_Unlock(p, p1, n1, NULL, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(p, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    DWORD last = 0, moved = 0;
+    for (int i = 0; i < 20; i++) {
+        CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(p, &play, &write), DS_OK);
+        CHECK(play < c.dwBufferBytes && write < c.dwBufferBytes);
+        if (play != last) moved++;
+        last = play;
+        Sleep(10);
+    }
+    CHECK(moved >= 5);   /* the play cursor moves through the primary buffer */
+    CHECK_HR(IDirectSoundBuffer_Stop(p), DS_OK);
+    /* back to normal: Restore succeeds and the buffer plays again */
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, hwnd, DSSCL_NORMAL), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DSERR_BUFFERLOST);
+    CHECK_HR(IDirectSoundBuffer_Restore(b), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+    CHECK(s == 0);
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Stop(b), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Lock(p, 0, 4, &p1, &n1, NULL, NULL, 0), DSERR_PRIOLEVELNEEDED);
+    IDirectSoundBuffer_Release(p);
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+}
+
+/* ------------------------------------------------------------------ 3D */
+
+static void test_3d(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b, *p = NULL, *p3;
+    IDirectSound3DBuffer *b3 = NULL;
+    IDirectSound3DListener *l = NULL;
+    WAVEFORMATEX w;
+    DS3DBUFFER bp;
+    DS3DLISTENER lp;
+    D3DVECTOR v, v2;
+    DWORD in, out, mode;
+    LONG vol;
+    float f;
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 1);
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRL3D | DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLFREQUENCY, &w, 22050, &b), DS_OK);
+    if (!b) return;
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSound3DBuffer, (void **)&b3), DS_OK);
+    if (!b3) return;
+    CHECK_HR(IDirectSoundBuffer_GetPan(b, &vol), DSERR_CONTROLUNAVAIL);
+    /* defaults */
+    memset(&bp, 0, sizeof bp);
+    CHECK_HR(IDirectSound3DBuffer_GetAllParameters(b3, &bp), DSERR_INVALIDPARAM);   /* dwSize */
+    CHECK_HR(IDirectSound3DBuffer_GetAllParameters(b3, NULL), DSERR_INVALIDPARAM);
+    bp.dwSize = sizeof bp;
+    CHECK_HR(IDirectSound3DBuffer_GetAllParameters(b3, &bp), DS_OK);
+    CHECK(bp.flMinDistance == DS3D_DEFAULTMINDISTANCE && bp.flMaxDistance == DS3D_DEFAULTMAXDISTANCE);
+    CHECK(bp.dwInsideConeAngle == 360 && bp.dwOutsideConeAngle == 360 && bp.lConeOutsideVolume == 0 && bp.dwMode == DS3DMODE_NORMAL);
+    CHECK(bp.vConeOrientation.z == 1.0f && bp.vPosition.x == 0 && bp.vVelocity.y == 0);
+    /* setters: range checks, then the values read back */
+    CHECK_HR(IDirectSound3DBuffer_SetMinDistance(b3, 0.0f, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound3DBuffer_SetMinDistance(b3, -1.0f, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound3DBuffer_SetMinDistance(b3, 2.0f, 7), DSERR_INVALIDPARAM);   /* dwApply */
+    CHECK_HR(IDirectSound3DBuffer_SetMinDistance(b3, 2.0f, DS3D_IMMEDIATE), DS_OK);
+    CHECK_HR(IDirectSound3DBuffer_GetMinDistance(b3, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound3DBuffer_GetMinDistance(b3, &f), DS_OK);
+    CHECK(f == 2.0f);
+    CHECK_HR(IDirectSound3DBuffer_SetMaxDistance(b3, 0.0f, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound3DBuffer_SetMaxDistance(b3, 50.0f, DS3D_IMMEDIATE), DS_OK);
+    CHECK_HR(IDirectSound3DBuffer_GetMaxDistance(b3, &f), DS_OK);
+    CHECK(f == 50.0f);
+    CHECK_HR(IDirectSound3DBuffer_SetConeAngles(b3, 361, 361, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound3DBuffer_SetConeAngles(b3, 200, 100, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);   /* inside > outside */
+    CHECK_HR(IDirectSound3DBuffer_SetConeAngles(b3, 90, 180, DS3D_IMMEDIATE), DS_OK);
+    CHECK_HR(IDirectSound3DBuffer_GetConeAngles(b3, NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound3DBuffer_GetConeAngles(b3, &in, &out), DS_OK);
+    CHECK(in == 90 && out == 180);
+    CHECK_HR(IDirectSound3DBuffer_SetConeOutsideVolume(b3, -10001, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound3DBuffer_SetConeOutsideVolume(b3, -3000, DS3D_IMMEDIATE), DS_OK);
+    CHECK_HR(IDirectSound3DBuffer_GetConeOutsideVolume(b3, &vol), DS_OK);
+    CHECK(vol == -3000);
+    CHECK_HR(IDirectSound3DBuffer_SetConeOrientation(b3, 1, 0, 0, DS3D_IMMEDIATE), DS_OK);
+    CHECK_HR(IDirectSound3DBuffer_GetConeOrientation(b3, &v), DS_OK);
+    CHECK(v.x == 1 && v.y == 0 && v.z == 0);
+    CHECK_HR(IDirectSound3DBuffer_SetMode(b3, 3, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSound3DBuffer_SetMode(b3, DS3DMODE_HEADRELATIVE, DS3D_IMMEDIATE), DS_OK);
+    CHECK_HR(IDirectSound3DBuffer_GetMode(b3, &mode), DS_OK);
+    CHECK(mode == DS3DMODE_HEADRELATIVE);
+    CHECK_HR(IDirectSound3DBuffer_SetPosition(b3, 1, 2, 3, DS3D_IMMEDIATE), DS_OK);
+    CHECK_HR(IDirectSound3DBuffer_GetPosition(b3, &v), DS_OK);
+    CHECK(v.x == 1 && v.y == 2 && v.z == 3);
+    CHECK_HR(IDirectSound3DBuffer_SetVelocity(b3, 4, 5, 6, DS3D_DEFERRED), DS_OK);   /* deferred values read back too */
+    CHECK_HR(IDirectSound3DBuffer_GetVelocity(b3, &v), DS_OK);
+    CHECK(v.x == 4 && v.y == 5 && v.z == 6);
+    CHECK_HR(IDirectSound3DBuffer_GetVelocity(b3, NULL), DSERR_INVALIDPARAM);
+    bp.dwSize = sizeof bp;
+    CHECK_HR(IDirectSound3DBuffer_GetAllParameters(b3, &bp), DS_OK);
+    bp.flMinDistance = -1;
+    CHECK_HR(IDirectSound3DBuffer_SetAllParameters(b3, &bp, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+    bp.flMinDistance = 1;
+    bp.dwSize = 0;
+    CHECK_HR(IDirectSound3DBuffer_SetAllParameters(b3, &bp, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+    bp.dwSize = sizeof bp;
+    bp.dwMode = DS3DMODE_NORMAL;
+    CHECK_HR(IDirectSound3DBuffer_SetAllParameters(b3, &bp, DS3D_IMMEDIATE), DS_OK);
+    CHECK_HR(IDirectSound3DBuffer_GetMode(b3, &mode), DS_OK);
+    CHECK(mode == DS3DMODE_NORMAL);
+    CHECK_HR(IDirectSoundBuffer_GetFrequency(b, (DWORD *)&in), DS_OK);
+    CHECK(in == 22050);   /* the Doppler shift does not show in GetFrequency */
+    /* the listener: on a primary buffer with DSBCAPS_CTRL3D */
+    DSBUFFERDESC d = { sizeof d, DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRL3D };
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &d, &p, NULL), DS_OK);
+    if (p) CHECK_HR(IDirectSoundBuffer_QueryInterface(p, &IID_IDirectSound3DListener, (void **)&l), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSound3DListener, (void **)&p3), E_NOINTERFACE);
+    if (l) {
+        memset(&lp, 0, sizeof lp);
+        CHECK_HR(IDirectSound3DListener_GetAllParameters(l, &lp), DSERR_INVALIDPARAM);
+        lp.dwSize = sizeof lp;
+        CHECK_HR(IDirectSound3DListener_GetAllParameters(l, &lp), DS_OK);
+        CHECK(lp.flDistanceFactor == 1 && lp.flRolloffFactor == 1 && lp.flDopplerFactor == 1);
+        CHECK(lp.vOrientFront.z == 1 && lp.vOrientTop.y == 1 && lp.vPosition.x == 0);
+        CHECK_HR(IDirectSound3DListener_SetDistanceFactor(l, 0, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+        CHECK_HR(IDirectSound3DListener_SetDistanceFactor(l, 0.5f, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DListener_GetDistanceFactor(l, &f), DS_OK);
+        CHECK(f == 0.5f);
+        CHECK_HR(IDirectSound3DListener_SetRolloffFactor(l, 10.5f, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+        CHECK_HR(IDirectSound3DListener_SetRolloffFactor(l, 2, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DListener_GetRolloffFactor(l, &f), DS_OK);
+        CHECK(f == 2);
+        CHECK_HR(IDirectSound3DListener_SetDopplerFactor(l, -1, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+        CHECK_HR(IDirectSound3DListener_SetDopplerFactor(l, 3, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DListener_GetDopplerFactor(l, &f), DS_OK);
+        CHECK(f == 3);
+        CHECK_HR(IDirectSound3DListener_SetOrientation(l, 0, 0, 1, 0, 0, 2, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);   /* parallel */
+        CHECK_HR(IDirectSound3DListener_SetOrientation(l, 0, 0, 0, 0, 1, 0, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);   /* zero */
+        CHECK_HR(IDirectSound3DListener_SetOrientation(l, 1, 0, 0, 0, 1, 0, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DListener_GetOrientation(l, NULL, &v2), DSERR_INVALIDPARAM);
+        CHECK_HR(IDirectSound3DListener_GetOrientation(l, &v, &v2), DS_OK);
+        CHECK(v.x == 1 && v2.y == 1);
+        CHECK_HR(IDirectSound3DListener_SetPosition(l, 7, 8, 9, DS3D_DEFERRED), DS_OK);
+        CHECK_HR(IDirectSound3DListener_GetPosition(l, &v), DS_OK);
+        CHECK(v.x == 7 && v.y == 8 && v.z == 9);
+        CHECK_HR(IDirectSound3DListener_SetVelocity(l, 1, 1, 1, 5), DSERR_INVALIDPARAM);
+        CHECK_HR(IDirectSound3DListener_SetVelocity(l, 1, 1, 1, DS3D_DEFERRED), DS_OK);
+        CHECK_HR(IDirectSound3DListener_GetVelocity(l, &v), DS_OK);
+        CHECK(v.z == 1);
+        CHECK_HR(IDirectSound3DListener_CommitDeferredSettings(l), DS_OK);
+        lp.dwSize = sizeof lp;
+        CHECK_HR(IDirectSound3DListener_GetAllParameters(l, &lp), DS_OK);
+        lp.flRolloffFactor = 11;
+        CHECK_HR(IDirectSound3DListener_SetAllParameters(l, &lp, DS3D_IMMEDIATE), DSERR_INVALIDPARAM);
+        lp = (DS3DLISTENER){ sizeof lp, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 1, 1, 1 };
+        CHECK_HR(IDirectSound3DListener_SetAllParameters(l, &lp, DS3D_IMMEDIATE), DS_OK);
+        /* a playing 3D buffer while everything moves (the mixer recomputes each change) */
+        fill_tone(b, &w, 440, 0.1);
+        CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING), DS_OK);
+        for (int i = 0; i < 20; i++) {
+            IDirectSound3DBuffer_SetPosition(b3, (float)(i - 10), 0, 2, DS3D_DEFERRED);
+            IDirectSound3DBuffer_SetVelocity(b3, 50, 0, 0, DS3D_DEFERRED);
+            IDirectSound3DListener_SetPosition(l, 0, 0, (float)i * 0.1f, DS3D_DEFERRED);
+            IDirectSound3DListener_CommitDeferredSettings(l);
+            Sleep(5);
+        }
+        IDirectSoundBuffer_Stop(b);
+        CHECK(IDirectSound3DListener_Release(l) == 0);
+    }
+    if (p) IDirectSoundBuffer_Release(p);
+    CHECK(IDirectSound3DBuffer_Release(b3) == 0);   /* separate count per interface */
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+}
+
+/* ------------------------------------------------------------------ effects */
+
+static void test_fx(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b, *nofx;
+    IDirectSoundBuffer8 *b8 = NULL, *n8 = NULL;
+    WAVEFORMATEX w;
+    DSEFFECTDESC e[2];
+    DWORD r[2];
+    void *p1, *p2, *obj;
+    DWORD n1, n2;
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 1);
+    CHECK_HR(create_buf(ds, 0, &w, 22050, &nofx), DS_OK);
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLFX | DSBCAPS_LOCDEFER, &w, 22050, &b), DS_OK);
+    if (!b || !nofx) return;
+    IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundBuffer8, (void **)&b8);
+    IDirectSoundBuffer_QueryInterface(nofx, &IID_IDirectSoundBuffer8, (void **)&n8);
+    memset(e, 0, sizeof e);
+    e[0].dwSize = e[1].dwSize = sizeof e[0];
+    e[0].guidDSFXClass = GUID_DSFX_STANDARD_PARAMEQ;
+    CHECK_HR(IDirectSoundBuffer8_SetFX(n8, 1, e, r), DSERR_CONTROLUNAVAIL);
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 1, NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 0, e, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 0, NULL, r), DSERR_INVALIDPARAM);
+    e[0].guidDSFXClass = GUID_NULL;
+    r[0] = 0xdeadbeef;
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 1, e, r), REGDB_E_CLASSNOTREG);
+    CHECK(r[0] == DSFXR_UNKNOWN);
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_All_Objects_, 0, &IID_IUnknown, NULL), DSERR_INVALIDPARAM);
+    obj = (void *)0xdeadbeef;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_NULL, 0, &IID_IUnknown, &obj), DSERR_OBJECTNOTFOUND);
+    CHECK(obj == (void *)0xdeadbeef);
+    CHECK_HR(IDirectSoundBuffer8_AcquireResources(n8, 0, 0, NULL), DSERR_INVALIDCALL);   /* not DSBCAPS_LOCDEFER */
+    CHECK_HR(IDirectSoundBuffer8_AcquireResources(b8, 0, 0, NULL), DS_OK);
+    /* not while locked or playing */
+    CHECK_HR(IDirectSoundBuffer8_Lock(b8, 0, 0, &p1, &n1, &p2, &n2, DSBLOCK_ENTIREBUFFER), DS_OK);
+    e[0].guidDSFXClass = GUID_NULL;
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 1, e, r), DSERR_INVALIDCALL);
+    CHECK_HR(IDirectSoundBuffer8_Unlock(b8, p1, n1, p2, n2), DS_OK);
+    CHECK_HR(IDirectSoundBuffer8_Play(b8, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 1, e, r), DSERR_INVALIDCALL);
+    CHECK_HR(IDirectSoundBuffer8_Stop(b8), DS_OK);
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 0, NULL, NULL), DS_OK);   /* removes all (none) */
+
+    /* all nine standard effects on one buffer */
+    static const GUID *const cls[9] = { &GUID_DSFX_STANDARD_GARGLE, &GUID_DSFX_STANDARD_CHORUS, &GUID_DSFX_STANDARD_FLANGER,
+        &GUID_DSFX_STANDARD_ECHO, &GUID_DSFX_STANDARD_DISTORTION, &GUID_DSFX_STANDARD_COMPRESSOR, &GUID_DSFX_STANDARD_PARAMEQ,
+        &GUID_DSFX_WAVES_REVERB, &GUID_DSFX_STANDARD_I3DL2REVERB };
+    DSEFFECTDESC all[9];
+    DWORD res[9];
+    memset(all, 0, sizeof all);
+    for (int i = 0; i < 9; i++) { all[i].dwSize = sizeof all[i]; all[i].guidDSFXClass = *cls[i]; res[i] = 0xdeadbeef; }
+    all[2].guidDSFXClass = GUID_NULL;   /* one unknown effect: none are created */
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 9, all, res), REGDB_E_CLASSNOTREG);
+    CHECK(res[0] == DSFXR_PRESENT && res[2] == DSFXR_UNKNOWN && res[8] == DSFXR_PRESENT);
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_All_Objects_, 0, &IID_IUnknown, &obj), DSERR_OBJECTNOTFOUND);
+    all[2].guidDSFXClass = GUID_DSFX_STANDARD_FLANGER;
+    all[1].dwFlags = DSFX_LOCHARDWARE;   /* no hardware effects */
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 9, all, res), DSERR_FXUNAVAILABLE);
+    CHECK(res[1] == DSFXR_FAILED && res[0] == DSFXR_PRESENT);
+    all[1].dwFlags = 0;
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 9, all, res), DS_OK);
+    for (int i = 0; i < 9; i++) CHECK(res[i] == DSFXR_LOCSOFTWARE);
+    CHECK_HR(IDirectSoundBuffer8_AcquireResources(b8, 0, 9, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer8_AcquireResources(b8, 0, 9, res), DS_OK);
+    CHECK(res[4] == DSFXR_LOCSOFTWARE);
+    obj = (void *)1;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_ECHO, 0, &IID_IDirectSoundFXGargle, &obj), E_NOINTERFACE);
+    CHECK(obj == NULL);
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_ECHO, 1, &IID_IDirectSoundFXEcho, &obj), DSERR_OBJECTNOTFOUND);
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_All_Objects_, 9, &IID_IUnknown, &obj), DSERR_OBJECTNOTFOUND);
+    /* each parameter interface: defaults, range checks, values read back */
+    IDirectSoundFXGargle8 *ga; DSFXGargle gp;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_All_Objects_, 0, &IID_IDirectSoundFXGargle8, (void **)&ga), DS_OK);
+    CHECK_HR(IDirectSoundFXGargle_GetAllParameters(ga, NULL), E_POINTER);
+    CHECK_HR(IDirectSoundFXGargle_GetAllParameters(ga, &gp), S_OK);
+    CHECK(gp.dwRateHz == 20 && gp.dwWaveShape == DSFXGARGLE_WAVE_TRIANGLE);
+    gp.dwRateHz = 0;
+    CHECK_HR(IDirectSoundFXGargle_SetAllParameters(ga, &gp), E_INVALIDARG);
+    gp.dwRateHz = 1001;
+    CHECK_HR(IDirectSoundFXGargle_SetAllParameters(ga, &gp), E_INVALIDARG);
+    gp.dwRateHz = 100; gp.dwWaveShape = 2;
+    CHECK_HR(IDirectSoundFXGargle_SetAllParameters(ga, &gp), E_INVALIDARG);
+    gp.dwWaveShape = DSFXGARGLE_WAVE_SQUARE;
+    CHECK_HR(IDirectSoundFXGargle_SetAllParameters(ga, NULL), E_POINTER);
+    CHECK_HR(IDirectSoundFXGargle_SetAllParameters(ga, &gp), S_OK);
+    memset(&gp, 0, sizeof gp);
+    CHECK_HR(IDirectSoundFXGargle_GetAllParameters(ga, &gp), S_OK);
+    CHECK(gp.dwRateHz == 100 && gp.dwWaveShape == DSFXGARGLE_WAVE_SQUARE);
+    IDirectSoundFXGargle_Release(ga);
+    IDirectSoundFXChorus8 *ch; DSFXChorus cp;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_CHORUS, 0, &IID_IDirectSoundFXChorus8, (void **)&ch), DS_OK);
+    CHECK_HR(IDirectSoundFXChorus_GetAllParameters(ch, &cp), S_OK);
+    CHECK(cp.fWetDryMix == 50 && cp.fDepth == 10 && cp.fFeedback == 25 && cp.fDelay == 16 && cp.lPhase == DSFXCHORUS_PHASE_90 && cp.lWaveform == DSFXCHORUS_WAVE_SIN);
+    cp.fDelay = 20.5f;
+    CHECK_HR(IDirectSoundFXChorus_SetAllParameters(ch, &cp), E_INVALIDARG);
+    cp.fDelay = 20; cp.fFeedback = -99.5f;
+    CHECK_HR(IDirectSoundFXChorus_SetAllParameters(ch, &cp), E_INVALIDARG);
+    cp.fFeedback = -99; cp.lPhase = 5;
+    CHECK_HR(IDirectSoundFXChorus_SetAllParameters(ch, &cp), E_INVALIDARG);
+    cp.lPhase = DSFXCHORUS_PHASE_180;
+    CHECK_HR(IDirectSoundFXChorus_SetAllParameters(ch, &cp), S_OK);
+    CHECK_HR(IDirectSoundFXChorus_GetAllParameters(ch, &cp), S_OK);
+    CHECK(cp.fDelay == 20 && cp.fFeedback == -99 && cp.lPhase == DSFXCHORUS_PHASE_180);
+    IDirectSoundFXChorus_Release(ch);
+    IDirectSoundFXFlanger8 *fl; DSFXFlanger fp;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_FLANGER, 0, &IID_IDirectSoundFXFlanger8, (void **)&fl), DS_OK);
+    CHECK_HR(IDirectSoundFXFlanger_GetAllParameters(fl, &fp), S_OK);
+    CHECK(fp.fDepth == 100 && fp.fFeedback == -50 && fp.fDelay == 2 && fp.lPhase == DSFXFLANGER_PHASE_ZERO);
+    fp.fDelay = 5;   /* the flanger's delay ends at 4 ms */
+    CHECK_HR(IDirectSoundFXFlanger_SetAllParameters(fl, &fp), E_INVALIDARG);
+    fp.fDelay = 4;
+    CHECK_HR(IDirectSoundFXFlanger_SetAllParameters(fl, &fp), S_OK);
+    IDirectSoundFXFlanger_Release(fl);
+    IDirectSoundFXEcho8 *ec; DSFXEcho ep;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_ECHO, 0, &IID_IDirectSoundFXEcho8, (void **)&ec), DS_OK);
+    CHECK_HR(IDirectSoundFXEcho_GetAllParameters(ec, &ep), S_OK);
+    CHECK(ep.fWetDryMix == 50 && ep.fFeedback == 50 && ep.fLeftDelay == 500 && ep.fRightDelay == 500 && ep.lPanDelay == 0);
+    ep.fLeftDelay = 0.5f;
+    CHECK_HR(IDirectSoundFXEcho_SetAllParameters(ec, &ep), E_INVALIDARG);
+    ep.fLeftDelay = 2000; ep.fRightDelay = 1; ep.lPanDelay = 1;
+    CHECK_HR(IDirectSoundFXEcho_SetAllParameters(ec, &ep), S_OK);
+    IDirectSoundFXEcho_Release(ec);
+    IDirectSoundFXDistortion8 *di; DSFXDistortion dp;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_All_Objects_, 4, &IID_IDirectSoundFXDistortion8, (void **)&di), DS_OK);
+    CHECK_HR(IDirectSoundFXDistortion_GetAllParameters(di, &dp), S_OK);
+    CHECK(dp.fGain == -18 && dp.fEdge == 15 && dp.fPostEQCenterFrequency == 2400 && dp.fPreLowpassCutoff == 8000);
+    dp.fGain = 1;
+    CHECK_HR(IDirectSoundFXDistortion_SetAllParameters(di, &dp), E_INVALIDARG);
+    dp.fGain = -60; dp.fPreLowpassCutoff = 99;
+    CHECK_HR(IDirectSoundFXDistortion_SetAllParameters(di, &dp), E_INVALIDARG);
+    dp.fPreLowpassCutoff = 100;
+    CHECK_HR(IDirectSoundFXDistortion_SetAllParameters(di, &dp), S_OK);
+    IDirectSoundFXDistortion_Release(di);
+    IDirectSoundFXCompressor8 *co; DSFXCompressor kp;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_COMPRESSOR, 0, &IID_IDirectSoundFXCompressor8, (void **)&co), DS_OK);
+    CHECK_HR(IDirectSoundFXCompressor_GetAllParameters(co, &kp), S_OK);
+    CHECK(kp.fGain == 0 && kp.fAttack == 10 && kp.fRelease == 200 && kp.fThreshold == -20 && kp.fRatio == 3 && kp.fPredelay == 4);
+    kp.fRatio = 0.5f;
+    CHECK_HR(IDirectSoundFXCompressor_SetAllParameters(co, &kp), E_INVALIDARG);
+    kp.fRatio = 100; kp.fRelease = 49;
+    CHECK_HR(IDirectSoundFXCompressor_SetAllParameters(co, &kp), E_INVALIDARG);
+    kp.fRelease = 3000;
+    CHECK_HR(IDirectSoundFXCompressor_SetAllParameters(co, &kp), S_OK);
+    IDirectSoundFXCompressor_Release(co);
+    IDirectSoundFXParamEq8 *eq; DSFXParamEq qp;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_PARAMEQ, 0, &IID_IDirectSoundFXParamEq8, (void **)&eq), DS_OK);
+    CHECK_HR(IDirectSoundFXParamEq_GetAllParameters(eq, &qp), S_OK);
+    CHECK(qp.fCenter == 8000 && qp.fBandwidth == 12 && qp.fGain == 0);
+    qp.fGain = 15.5f;
+    CHECK_HR(IDirectSoundFXParamEq_SetAllParameters(eq, &qp), E_INVALIDARG);
+    qp.fGain = -15; qp.fCenter = 79;
+    CHECK_HR(IDirectSoundFXParamEq_SetAllParameters(eq, &qp), E_INVALIDARG);
+    qp.fCenter = 16000;
+    CHECK_HR(IDirectSoundFXParamEq_SetAllParameters(eq, &qp), S_OK);
+    IDirectSoundFXParamEq_Release(eq);
+    IDirectSoundFXWavesReverb8 *wr; DSFXWavesReverb wp;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_WAVES_REVERB, 0, &IID_IDirectSoundFXWavesReverb8, (void **)&wr), DS_OK);
+    CHECK_HR(IDirectSoundFXWavesReverb_GetAllParameters(wr, &wp), S_OK);
+    CHECK(wp.fInGain == 0 && wp.fReverbMix == 0 && wp.fReverbTime == 1000 && fabsf(wp.fHighFreqRTRatio - 0.001f) < 1e-6f);
+    wp.fHighFreqRTRatio = 1;
+    CHECK_HR(IDirectSoundFXWavesReverb_SetAllParameters(wr, &wp), E_INVALIDARG);
+    wp.fHighFreqRTRatio = 0.5f; wp.fReverbTime = 3000;
+    CHECK_HR(IDirectSoundFXWavesReverb_SetAllParameters(wr, &wp), S_OK);
+    IDirectSoundFXWavesReverb_Release(wr);
+    IDirectSoundFXI3DL2Reverb8 *ir; DSFXI3DL2Reverb ip; DWORD preset; LONG q;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_I3DL2REVERB, 0, &IID_IDirectSoundFXI3DL2Reverb8, (void **)&ir), DS_OK);
+    CHECK_HR(IDirectSoundFXI3DL2Reverb_GetAllParameters(ir, &ip), S_OK);
+    CHECK(ip.lRoom == DSFX_I3DL2REVERB_ROOM_DEFAULT && ip.lReflections == DSFX_I3DL2REVERB_REFLECTIONS_DEFAULT &&
+          fabsf(ip.flDecayTime - DSFX_I3DL2REVERB_DECAYTIME_DEFAULT) < 1e-6f);
+    CHECK_HR(IDirectSoundFXI3DL2Reverb_SetPreset(ir, DSFX_I3DL2_ENVIRONMENT_PRESET_PLATE + 1), E_INVALIDARG);
+    CHECK_HR(IDirectSoundFXI3DL2Reverb_SetPreset(ir, DSFX_I3DL2_ENVIRONMENT_PRESET_HANGAR), S_OK);
+    CHECK_HR(IDirectSoundFXI3DL2Reverb_GetPreset(ir, &preset), S_OK);
+    CHECK(preset == DSFX_I3DL2_ENVIRONMENT_PRESET_HANGAR);
+    CHECK_HR(IDirectSoundFXI3DL2Reverb_GetAllParameters(ir, &ip), S_OK);
+    CHECK(fabsf(ip.flDecayTime - 10.05f) < 1e-4f && ip.lReverb == 198);
+    CHECK_HR(ir->lpVtbl->SetQuality(ir, 4), E_INVALIDARG);
+    CHECK_HR(ir->lpVtbl->SetQuality(ir, 3), S_OK);
+    CHECK_HR(ir->lpVtbl->GetQuality(ir, &q), S_OK);
+    CHECK(q == 3);
+    ip.flDecayTime = 0.05f;
+    CHECK_HR(IDirectSoundFXI3DL2Reverb_SetAllParameters(ir, &ip), E_INVALIDARG);
+    ip.flDecayTime = 20;
+    CHECK_HR(IDirectSoundFXI3DL2Reverb_SetAllParameters(ir, &ip), S_OK);
+    /* the effects run in the mixer; the parameter objects outlive the buffer's chain */
+    fill_tone((IDirectSoundBuffer *)b8, &w, 440, 0.3);
+    CHECK_HR(IDirectSoundBuffer8_Play(b8, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    Sleep(100);
+    CHECK_HR(IDirectSoundBuffer8_Stop(b8), DS_OK);
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 0, NULL, NULL), DS_OK);
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_All_Objects_, 0, &IID_IUnknown, &obj), DSERR_OBJECTNOTFOUND);
+    CHECK_HR(IDirectSoundFXI3DL2Reverb_SetPreset(ir, DSFX_I3DL2_ENVIRONMENT_PRESET_CAVE), S_OK);   /* detached: still works */
+    CHECK(IDirectSoundFXI3DL2Reverb_Release(ir) == 0);
+    IDirectSoundBuffer8_Release(n8);
+    IDirectSoundBuffer8_Release(b8);
+    IDirectSoundBuffer_Release(nofx);
+    IDirectSoundBuffer_Release(b);
+}
+
+/* ------------------------------------------------------------------ capture and full duplex without devices */
+
+static void test_capture_nodev(void)
+{
+    IDirectSoundCapture *c = (IDirectSoundCapture *)1;
+    IDirectSoundFullDuplex *fd = (IDirectSoundFullDuplex *)1;
+    IDirectSoundCaptureBuffer8 *cb = NULL;
+    IDirectSoundBuffer8 *rb = NULL;
+    DSCCAPS caps = { sizeof caps };
+    WAVEFORMATEX w;
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 1);
+    DSCBUFFERDESC cd = { sizeof cd, 0, 44100, 0, &w };
+    DSBUFFERDESC rd = { sizeof rd, 0, 44100, 0, &w };
+    CHECK_HR(DirectSoundCaptureCreate(NULL, NULL, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(DirectSoundCaptureCreate8(NULL, &c, (IUnknown *)&c), DSERR_NOAGGREGATION);
+    CHECK(c == NULL);
+    CHECK_HR(DirectSoundCaptureCreate(NULL, &c, NULL), DSERR_NODRIVER);
+    CHECK_HR(DirectSoundCaptureCreate8(&DSDEVID_DefaultPlayback, &c, NULL), DSERR_NODRIVER);
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSoundCapture8, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSoundCapture, (void **)&c), S_OK);
+    if (c) {
+        IDirectSoundCaptureBuffer *b;
+        CHECK_HR(IDirectSoundCapture_GetCaps(c, &caps), DSERR_UNINITIALIZED);
+        CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &cd, &b, NULL), DSERR_UNINITIALIZED);
+        CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &cd, &b, (IUnknown *)c), DSERR_NOAGGREGATION);
+        CHECK_HR(IDirectSoundCapture_Initialize(c, NULL), DSERR_NODRIVER);
+        IDirectSoundCapture_Release(c);
+    }
+    CHECK_HR(DirectSoundFullDuplexCreate(NULL, NULL, &cd, &rd, hwnd, DSSCL_PRIORITY, NULL, &cb, &rb, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(DirectSoundFullDuplexCreate(NULL, NULL, &cd, &rd, hwnd, DSSCL_PRIORITY, &fd, &cb, &rb, NULL), DSERR_NODRIVER);
+    CHECK(fd == NULL);
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSoundFullDuplex, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSoundFullDuplex, (void **)&fd), S_OK);
+    if (fd) {
+        IDirectSound8 *ds = NULL;
+        CHECK_HR(IDirectSoundFullDuplex_QueryInterface(fd, &IID_IDirectSound8, (void **)&ds), E_NOINTERFACE);   /* not initialized */
+        CHECK_HR(IDirectSoundFullDuplex_Initialize(fd, NULL, NULL, NULL, &rd, hwnd, DSSCL_PRIORITY, &cb, &rb), E_INVALIDARG);
+        CHECK_HR(IDirectSoundFullDuplex_Initialize(fd, NULL, NULL, &cd, &rd, hwnd, DSSCL_PRIORITY, &cb, &rb), DSERR_NODRIVER);
+        IDirectSoundFullDuplex_Release(fd);
+    }
+}
+
+/* ------------------------------------------------------------------ the mix, recorded through WASAPI loopback */
+
+static double goertzel(const float *x, int n, int stride, double f, double rate)
+{
+    double k = 2 * cos(2 * M_PI * f / rate), s1 = 0, s2 = 0;
+    for (int i = 0; i < n; i++) { double s0 = x[i * stride] + k * s1 - s2; s2 = s1; s1 = s0; }
+    return sqrt(fabs(s1 * s1 + s2 * s2 - k * s1 * s2)) / n * 2;   /* the amplitude of that frequency */
+}
+typedef struct { IAudioClient *c; IAudioCaptureClient *cc; UINT32 rate, ch; float buf[48000 * 8]; UINT32 n; } Rec;
+static Rec rec;
+static int rec_start(void)
+{
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    WAVEFORMATEX *mf = NULL;
+    if (CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) != S_OK) return 0;
+    HRESULT hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev);
+    if (hr == S_OK) hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&rec.c);
+    if (hr == S_OK) hr = IAudioClient_GetMixFormat(rec.c, &mf);
+    if (hr == S_OK) { rec.rate = mf->nSamplesPerSec; rec.ch = mf->nChannels; }
+    if (hr == S_OK) hr = IAudioClient_Initialize(rec.c, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 10000000, 0, mf, NULL);
+    if (hr == S_OK) hr = IAudioClient_GetService(rec.c, &IID_IAudioCaptureClient, (void **)&rec.cc);
+    if (hr == S_OK) hr = IAudioClient_Start(rec.c);
+    CoTaskMemFree(mf);
+    if (dev) IMMDevice_Release(dev);
+    IMMDeviceEnumerator_Release(en);
+    return hr == S_OK && rec.ch >= 2 && rec.ch <= 8;
+}
+static void rec_pump(DWORD ms, int keep)   /* records `ms` of the endpoint's output (keep = 0: discard it) */
+{
+    DWORD t0 = GetTickCount();
+    if (keep) rec.n = 0;
+    do {
+        BYTE *d; UINT32 n; DWORD fl;
+        while (IAudioCaptureClient_GetBuffer(rec.cc, &d, &n, &fl, NULL, NULL) == S_OK && n) {
+            for (UINT32 i = 0; keep && i < n && (rec.n + 1) * rec.ch <= sizeof rec.buf / sizeof *rec.buf; i++, rec.n++)
+                for (UINT32 c = 0; c < rec.ch; c++) rec.buf[rec.n * rec.ch + c] = (fl & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : ((float *)d)[i * rec.ch + c];
+            IAudioCaptureClient_ReleaseBuffer(rec.cc, n);
+        }
+        Sleep(5);
+    } while (GetTickCount() - t0 < ms);
+}
+/* settle for 250 ms, record 300 ms; amplitude of frequency f on the left and right channels */
+static void measure(double f, double *l, double *r)
+{
+    rec_pump(250, 0);
+    rec_pump(300, 1);
+    *l = goertzel(rec.buf, rec.n, rec.ch, f, rec.rate);
+    *r = goertzel(rec.buf + 1, rec.n, rec.ch, f, rec.rate);
+    if (getenv("DSDBG")) printf("measure %.0f Hz: L %.4f R %.4f (%u frames)\n", f, *l, *r, rec.n);
+}
+static double db(double a, double b) { return 20 * log10((a + 1e-9) / (b + 1e-9)); }
+
+static void test_mix_loopback(IDirectSound8 *ds)
+{
+    IDirectSoundBuffer *b, *b2, *b3d;
+    IDirectSound3DBuffer *p3 = NULL;
+    WAVEFORMATEX w;
+    double l, r, l0, r0;
+    if (!rec_start()) { printf("FAIL: no WASAPI loopback recording\n"); fails++; return; }
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 1);
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY | DSBCAPS_GLOBALFOCUS, &w, 44100 * 2, &b), DS_OK);
+    if (!b) return;
+    fill_tone(b, &w, 1000, 0.25);
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    /* centred: both sides alike */
+    measure(1000, &l0, &r0);
+    printf("dsound loopback: centre L %.4f R %.4f\n", l0, r0);
+    CHECK(l0 > 0.02 && fabs(db(l0, r0)) < 1.5);
+    /* pan: full left silences the right side; half right attenuates the left by 25 dB */
+    CHECK_HR(IDirectSoundBuffer_SetPan(b, DSBPAN_LEFT), DS_OK);
+    measure(1000, &l, &r);
+    CHECK(fabs(db(l, l0)) < 1.5 && db(r, l) < -40);
+    CHECK_HR(IDirectSoundBuffer_SetPan(b, 2500), DS_OK);
+    measure(1000, &l, &r);
+    CHECK(fabs(db(r, r0)) < 1.5 && fabs(db(l, r) + 25) < 2);
+    CHECK_HR(IDirectSoundBuffer_SetPan(b, 0), DS_OK);
+    /* volume in hundredths of a dB */
+    CHECK_HR(IDirectSoundBuffer_SetVolume(b, -2000), DS_OK);
+    measure(1000, &l, &r);
+    CHECK(fabs(db(l, l0) + 20) < 2 && fabs(db(r, r0) + 20) < 2);
+    CHECK_HR(IDirectSoundBuffer_SetVolume(b, 0), DS_OK);
+    /* frequency: 1 kHz data played at twice the rate is 2 kHz */
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(b, 88200), DS_OK);
+    measure(2000, &l, &r);
+    CHECK(fabs(db(l, l0)) < 1.5);
+    measure(1000, &l, &r);
+    CHECK(db(l, l0) < -30);
+    CHECK_HR(IDirectSoundBuffer_SetFrequency(b, DSBFREQUENCY_ORIGINAL), DS_OK);
+    /* the primary buffer's volume scales the whole mix */
+    DSBUFFERDESC pd = { sizeof pd, DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRLVOLUME | DSBCAPS_CTRL3D };
+    IDirectSoundBuffer *prim = NULL;
+    IDirectSound3DListener *lis = NULL;
+    CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &pd, &prim, NULL), DS_OK);
+    if (prim) {
+        CHECK_HR(IDirectSoundBuffer_SetVolume(prim, -1000), DS_OK);
+        measure(1000, &l, &r);
+        CHECK(fabs(db(l, l0) + 10) < 2);
+        CHECK_HR(IDirectSoundBuffer_SetVolume(prim, 0), DS_OK);
+        IDirectSoundBuffer_QueryInterface(prim, &IID_IDirectSound3DListener, (void **)&lis);
+    }
+    /* two buffers mix: a second tone panned right */
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLPAN, &w, 44100 * 2, &b2), DS_OK);
+    if (b2) {
+        fill_tone(b2, &w, 1500, 0.25);
+        CHECK_HR(IDirectSoundBuffer_SetPan(b, DSBPAN_LEFT), DS_OK);
+        CHECK_HR(IDirectSoundBuffer_SetPan(b2, DSBPAN_RIGHT), DS_OK);
+        CHECK_HR(IDirectSoundBuffer_Play(b2, 0, 0, DSBPLAY_LOOPING), DS_OK);
+        rec_pump(250, 0);
+        rec_pump(300, 1);
+        double l1 = goertzel(rec.buf, rec.n, rec.ch, 1000, rec.rate), r1 = goertzel(rec.buf + 1, rec.n, rec.ch, 1000, rec.rate);
+        double l2 = goertzel(rec.buf, rec.n, rec.ch, 1500, rec.rate), r2 = goertzel(rec.buf + 1, rec.n, rec.ch, 1500, rec.rate);
+        CHECK(fabs(db(l1, l0)) < 1.5 && fabs(db(r2, l0)) < 1.5 && db(r1, l1) < -40 && db(l2, r2) < -40);
+        IDirectSoundBuffer_Release(b2);
+    }
+    IDirectSoundBuffer_Stop(b);
+    /* 3D: a source to the right is louder on the right; ten times the minimum distance is 20 dB down */
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRL3D, &w, 44100 * 2, &b3d), DS_OK);
+    if (b3d && lis) {
+        DS3DLISTENER lp = { sizeof lp, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 1, 1, 1 };
+        CHECK_HR(IDirectSound3DListener_SetAllParameters(lis, &lp, DS3D_IMMEDIATE), DS_OK);   /* test_3d moved it */
+        fill_tone(b3d, &w, 1000, 0.25);
+        IDirectSoundBuffer_QueryInterface(b3d, &IID_IDirectSound3DBuffer, (void **)&p3);
+        CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 0, 0, 1, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSoundBuffer_Play(b3d, 0, 0, DSBPLAY_LOOPING), DS_OK);
+        double fl, fr;
+        measure(1000, &fl, &fr);   /* ahead, at the minimum distance */
+        CHECK(fabs(db(fl, fr)) < 1.5 && fl > 0.01);
+        CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 3, 0, 0, DS3D_IMMEDIATE), DS_OK);
+        measure(1000, &l, &r);
+        CHECK(db(r, l) > 20);
+        CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, -3, 0, 0, DS3D_DEFERRED), DS_OK);   /* deferred: nothing changes yet */
+        measure(1000, &l, &r);
+        CHECK(db(r, l) > 20);
+        CHECK_HR(IDirectSound3DListener_CommitDeferredSettings(lis), DS_OK);
+        measure(1000, &l, &r);
+        CHECK(db(l, r) > 20);
+        CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 0, 0, 10, DS3D_IMMEDIATE), DS_OK);
+        measure(1000, &l, &r);
+        CHECK(fabs(db(l, fl) + 20) < 2.5);
+        CHECK_HR(IDirectSound3DListener_SetRolloffFactor(lis, 0, DS3D_IMMEDIATE), DS_OK);   /* no rolloff */
+        measure(1000, &l, &r);
+        CHECK(fabs(db(l, fl)) < 1.5);
+        CHECK_HR(IDirectSound3DListener_SetRolloffFactor(lis, 1, DS3D_IMMEDIATE), DS_OK);
+        /* a source behind the listener's back when the listener turns around */
+        CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 2, 0, 0, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DListener_SetOrientation(lis, 0, 0, -1, 0, 1, 0, DS3D_IMMEDIATE), DS_OK);
+        measure(1000, &l, &r);
+        CHECK(db(l, r) > 20);   /* facing -z, +x is on the left */
+        CHECK_HR(IDirectSound3DListener_SetOrientation(lis, 0, 0, 1, 0, 1, 0, DS3D_IMMEDIATE), DS_OK);
+        /* the cone: the listener outside a cone pointing away hears the outside volume */
+        CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 0, 0, 1, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DBuffer_SetConeOrientation(p3, 0, 0, 1, DS3D_IMMEDIATE), DS_OK);   /* pointing away */
+        CHECK_HR(IDirectSound3DBuffer_SetConeAngles(p3, 30, 60, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DBuffer_SetConeOutsideVolume(p3, -1500, DS3D_IMMEDIATE), DS_OK);
+        measure(1000, &l, &r);
+        CHECK(fabs(db(l, fl) + 15) < 2);
+        CHECK_HR(IDirectSound3DBuffer_SetConeOrientation(p3, 0, 0, -1, DS3D_IMMEDIATE), DS_OK);   /* towards the listener */
+        measure(1000, &l, &r);
+        CHECK(fabs(db(l, fl)) < 1.5);
+        /* Doppler: approaching at a tenth of the speed of sound raises the pitch by 1/0.9 */
+        CHECK_HR(IDirectSound3DBuffer_SetConeAngles(p3, 360, 360, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 0, 0, 1, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DBuffer_SetVelocity(p3, 0, 0, -34.33f, DS3D_IMMEDIATE), DS_OK);
+        measure(1000.0 / 0.9, &l, &r);
+        CHECK(fabs(db(l, fl)) < 2);
+        measure(1000, &l, &r);
+        CHECK(db(l, fl) < -20);
+        /* head-relative and disabled modes */
+        CHECK_HR(IDirectSound3DBuffer_SetVelocity(p3, 0, 0, 0, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DListener_SetPosition(lis, 100, 0, 0, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DBuffer_SetMode(p3, DS3DMODE_HEADRELATIVE, DS3D_IMMEDIATE), DS_OK);
+        CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 3, 0, 0, DS3D_IMMEDIATE), DS_OK);   /* right of the listener, wherever it is */
+        measure(1000, &l, &r);
+        CHECK(db(r, l) > 20 && r > fl * 0.2);
+        CHECK_HR(IDirectSound3DBuffer_SetMode(p3, DS3DMODE_DISABLE, DS3D_IMMEDIATE), DS_OK);
+        measure(1000, &l, &r);
+        CHECK(fabs(db(l, r)) < 1.5 && fabs(db(l, l0)) < 1.5);   /* plain 2D playback */
+        IDirectSoundBuffer_Stop(b3d);
+        IDirectSound3DBuffer_Release(p3);
+    }
+    if (b3d) IDirectSoundBuffer_Release(b3d);
+    if (lis) IDirectSound3DListener_Release(lis);
+    /* effects in the signal: parametric EQ boost, gargle (square: half the time silent), compressor */
+    IDirectSoundBuffer *fb = NULL;
+    IDirectSoundBuffer8 *f8 = NULL;
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLFX, &w, 44100 * 2, &fb), DS_OK);
+    if (fb && IDirectSoundBuffer_QueryInterface(fb, &IID_IDirectSoundBuffer8, (void **)&f8) == S_OK) {
+        DSEFFECTDESC e = { sizeof e, 0, GUID_DSFX_STANDARD_PARAMEQ };
+        DWORD res;
+        double base;
+        fill_tone(fb, &w, 1000, 0.25);
+        CHECK_HR(IDirectSoundBuffer8_Play(f8, 0, 0, DSBPLAY_LOOPING), DS_OK);
+        measure(1000, &base, &r);
+        IDirectSoundBuffer8_Stop(f8);
+        CHECK_HR(IDirectSoundBuffer8_SetFX(f8, 1, &e, &res), DS_OK);
+        IDirectSoundFXParamEq8 *eq = NULL;
+        CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(f8, &GUID_DSFX_STANDARD_PARAMEQ, 0, &IID_IDirectSoundFXParamEq8, (void **)&eq), DS_OK);
+        if (eq) {
+            DSFXParamEq p = { 1000, 12, 12 };
+            CHECK_HR(IDirectSoundFXParamEq_SetAllParameters(eq, &p), S_OK);
+            CHECK_HR(IDirectSoundBuffer8_Play(f8, 0, 0, DSBPLAY_LOOPING), DS_OK);
+            measure(1000, &l, &r);
+            CHECK(fabs(db(l, base) - 12) < 1.5);
+            p.fGain = -12;   /* while playing */
+            CHECK_HR(IDirectSoundFXParamEq_SetAllParameters(eq, &p), S_OK);
+            measure(1000, &l, &r);
+            CHECK(fabs(db(l, base) + 12) < 1.5);
+            IDirectSoundFXParamEq_Release(eq);
+            IDirectSoundBuffer8_Stop(f8);
+        }
+        e.guidDSFXClass = GUID_DSFX_STANDARD_GARGLE;
+        CHECK_HR(IDirectSoundBuffer8_SetFX(f8, 1, &e, &res), DS_OK);
+        IDirectSoundFXGargle8 *ga = NULL;
+        CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(f8, &GUID_All_Objects_, 0, &IID_IDirectSoundFXGargle8, (void **)&ga), DS_OK);
+        if (ga) {
+            DSFXGargle p = { 50, DSFXGARGLE_WAVE_SQUARE };
+            CHECK_HR(IDirectSoundFXGargle_SetAllParameters(ga, &p), S_OK);
+            CHECK_HR(IDirectSoundBuffer8_Play(f8, 0, 0, DSBPLAY_LOOPING), DS_OK);
+            measure(1000, &l, &r);
+            CHECK(fabs(db(l, base) + 6) < 1.5);
+            IDirectSoundFXGargle_Release(ga);
+            IDirectSoundBuffer8_Stop(f8);
+        }
+        e.guidDSFXClass = GUID_DSFX_STANDARD_COMPRESSOR;
+        CHECK_HR(IDirectSoundBuffer8_SetFX(f8, 1, &e, &res), DS_OK);
+        IDirectSoundFXCompressor8 *co = NULL;
+        CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(f8, &GUID_All_Objects_, 0, &IID_IDirectSoundFXCompressor8, (void **)&co), DS_OK);
+        if (co) {
+            DSFXCompressor p = { 0, 0.01f, 50, -20, 4, 0 };   /* -12 dBFS in: 8 dB over the threshold, 2 dB out */
+            CHECK_HR(IDirectSoundFXCompressor_SetAllParameters(co, &p), S_OK);
+            CHECK_HR(IDirectSoundBuffer8_Play(f8, 0, 0, DSBPLAY_LOOPING), DS_OK);
+            measure(1000, &l, &r);
+            CHECK(fabs(db(l, base) + 6) < 1.5);
+            IDirectSoundFXCompressor_Release(co);
+            IDirectSoundBuffer8_Stop(f8);
+        }
+        IDirectSoundBuffer8_Release(f8);
+    }
+    if (fb) IDirectSoundBuffer_Release(fb);
+    if (prim) IDirectSoundBuffer_Release(prim);
+    IDirectSoundBuffer_Release(b);
+}
+
+/* ------------------------------------------------------------------ capture of the test source */
+
+static void test_capture(void)
+{
+    IDirectSoundCapture *c = NULL;
+    IDirectSoundCaptureBuffer *cb = NULL;
+    IDirectSoundNotify *n = NULL;
+    WAVEFORMATEX w, got;
+    DSCCAPS caps;
+    DSCBCAPS bc;
+    DWORD s, cp, rp, sz;
+    void *p1, *p2;
+    DWORD n1, n2;
+    if (!have_mic) { printf("FAIL: no TitaniaTestMic capture device\n"); fails++; return; }
+    /* the server may briefly re-create the test source's node (the endpoint is gone meanwhile): look again */
+    HRESULT chr;
+    for (int i = 0; (chr = DirectSoundCaptureCreate8(&mic_guid, &c, NULL)) == DSERR_INVALIDPARAM && i < 20; i++) {
+        if (!i) printf("note: the test source is not an active endpoint right now; waiting\n");
+        Sleep(100);
+        have_mic = 0; capture_calls = 0;
+        DirectSoundCaptureEnumerateW(cap_enum_cb, NULL);
+    }
+    CHECK_HR(chr, DS_OK);
+    if (!c) return;
+    CHECK_HR(IDirectSoundCapture_Initialize(c, NULL), DSERR_ALREADYINITIALIZED);
+    caps.dwSize = 0;
+    CHECK_HR(IDirectSoundCapture_GetCaps(c, &caps), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCapture_GetCaps(c, NULL), DSERR_INVALIDPARAM);
+    caps.dwSize = sizeof caps;
+    CHECK_HR(IDirectSoundCapture_GetCaps(c, &caps), DS_OK);
+    CHECK(caps.dwChannels == 2 && (caps.dwFormats & WAVE_FORMAT_4S16));
+    make_wfx(&w, WAVE_FORMAT_PCM, 48000, 16, 2);
+    DSCBUFFERDESC d = { sizeof d, 0, 48000 * 4, 0, &w };
+    CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, NULL, &cb, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, NULL, NULL), DSERR_INVALIDPARAM);
+    d.dwBufferBytes = 0;
+    CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, &cb, NULL), DSERR_INVALIDPARAM);
+    d.dwBufferBytes = 48000 * 4;
+    d.dwSize = 7;
+    CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, &cb, NULL), DSERR_INVALIDPARAM);
+    d.dwSize = sizeof d;
+    w.nBlockAlign = 3;
+    CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, &cb, NULL), DSERR_BADFORMAT);
+    w.nBlockAlign = 4;
+    DSCEFFECTDESC aec = { sizeof aec, DSCFX_LOCSOFTWARE, GUID_DSCFX_CLASS_AEC, GUID_DSCFX_MS_AEC };
+    d.dwFlags = DSCBCAPS_CTRLFX; d.dwFXCount = 1; d.lpDSCFXDesc = &aec;
+    CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, &cb, NULL), DSERR_FXUNAVAILABLE);   /* no echo cancellation */
+    d.dwFlags = 0; d.dwFXCount = 0; d.lpDSCFXDesc = NULL;
+    CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, &cb, NULL), DS_OK);
+    if (!cb) { IDirectSoundCapture_Release(c); return; }
+    /* buffer queries */
+    bc.dwSize = 4;
+    CHECK_HR(IDirectSoundCaptureBuffer_GetCaps(cb, &bc), DSERR_INVALIDPARAM);
+    bc.dwSize = sizeof bc;
+    CHECK_HR(IDirectSoundCaptureBuffer_GetCaps(cb, &bc), DS_OK);
+    CHECK(bc.dwBufferBytes == 48000 * 4);
+    CHECK_HR(IDirectSoundCaptureBuffer_GetFormat(cb, NULL, 0, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCaptureBuffer_GetFormat(cb, NULL, 0, &sz), DS_OK);
+    CHECK(sz == sizeof(WAVEFORMATEX));
+    CHECK_HR(IDirectSoundCaptureBuffer_GetFormat(cb, &got, sizeof got, &sz), DS_OK);
+    CHECK(sz == sizeof got && got.nSamplesPerSec == 48000 && got.nChannels == 2);
+    CHECK_HR(IDirectSoundCaptureBuffer_GetStatus(cb, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCaptureBuffer_GetStatus(cb, &s), DS_OK);
+    CHECK(s == 0);
+    CHECK_HR(IDirectSoundCaptureBuffer_Lock(cb, 0, 100, NULL, &n1, NULL, NULL, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCaptureBuffer_Lock(cb, 48000 * 4, 100, &p1, &n1, NULL, NULL, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCaptureBuffer_Lock(cb, 0, 0, &p1, &n1, NULL, NULL, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCaptureBuffer_Lock(cb, 0, 48000 * 4 + 1, &p1, &n1, NULL, NULL, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCaptureBuffer_Unlock(cb, NULL, 0, NULL, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundCaptureBuffer_QueryInterface(cb, &IID_IDirectSoundNotify, (void **)&n), DS_OK);
+    HANDLE ev[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, FALSE, FALSE, NULL) };
+    DSBPOSITIONNOTIFY pn[2] = { { 48000 * 2, ev[0] }, { DSBPN_OFFSETSTOP, ev[1] } };
+    if (n) {
+        pn[0].dwOffset = 48000 * 4;
+        CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 1, pn), DSERR_INVALIDPARAM);
+        pn[0].dwOffset = 48000 * 2;
+        CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 2, pn), DS_OK);
+    }
+    /* capture: half a second of the 1 kHz test tone */
+    CHECK_HR(IDirectSoundCaptureBuffer_Start(cb, DSCBSTART_LOOPING), DS_OK);
+    CHECK_HR(IDirectSoundCaptureBuffer_GetStatus(cb, &s), DS_OK);
+    CHECK(s == (DSCBSTATUS_CAPTURING | DSCBSTATUS_LOOPING));
+    if (n) CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 2, pn), DSERR_INVALIDCALL);
+    CHECK(WaitForSingleObject(ev[0], 2000) == WAIT_OBJECT_0);   /* the half-way notification */
+    CHECK_HR(IDirectSoundCaptureBuffer_GetCurrentPosition(cb, &cp, &rp), DS_OK);
+    CHECK(cp >= 48000 * 2 && cp < 48000 * 4 && rp <= cp && cp % 4 == 0);
+    CHECK_HR(IDirectSoundCaptureBuffer_Lock(cb, 48000 * 4 - 48000, 48000 * 2, &p1, &n1, &p2, &n2, 0), DS_OK);   /* wraps */
+    CHECK(n1 == 48000 && n2 == 48000 && p2 != NULL);
+    CHECK_HR(IDirectSoundCaptureBuffer_Unlock(cb, p1, n1, p2, n2), DS_OK);
+    /* the quarter second just before the capture cursor holds the tone */
+    Sleep(100);
+    CHECK_HR(IDirectSoundCaptureBuffer_GetCurrentPosition(cb, &cp, NULL), DS_OK);
+    CHECK_HR(IDirectSoundCaptureBuffer_Lock(cb, (cp + 48000 * 4 - 48000) % (48000 * 4), 48000, &p1, &n1, &p2, &n2, 0), DS_OK);
+    {
+        static float f[12000];
+        for (int i = 0; i < 12000; i++) {
+            DWORD off = i * 4;
+            const short *sm = off < n1 ? (const short *)((BYTE *)p1 + off) : (const short *)((BYTE *)p2 + off - n1);
+            f[i] = sm[0] / 32768.0f;   /* the left channel */
+        }
+        double a = goertzel(f, 12000, 1, 1000, 48000);
+        printf("dsound capture: 1 kHz amplitude %.3f\n", a);
+        CHECK(a > 0.05);
+    }
+    CHECK_HR(IDirectSoundCaptureBuffer_Unlock(cb, p1, n1, p2, n2), DS_OK);
+    CHECK_HR(IDirectSoundCaptureBuffer_Stop(cb), DS_OK);
+    CHECK(WaitForSingleObject(ev[1], 0) == WAIT_OBJECT_0);   /* DSBPN_OFFSETSTOP */
+    CHECK_HR(IDirectSoundCaptureBuffer_GetStatus(cb, &s), DS_OK);
+    CHECK(s == 0);
+    /* a one-shot capture fills the buffer once and stops */
+    CHECK_HR(IDirectSoundCaptureBuffer_Start(cb, 0), DS_OK);
+    CHECK(WaitForSingleObject(ev[1], 3000) == WAIT_OBJECT_0);
+    CHECK_HR(IDirectSoundCaptureBuffer_GetStatus(cb, &s), DS_OK);
+    CHECK(s == 0);
+    CHECK_HR(IDirectSoundCaptureBuffer8_GetObjectInPath((IDirectSoundCaptureBuffer8 *)cb, &GUID_All_Objects_, 0, &IID_IUnknown, NULL), DSERR_INVALIDPARAM);
+    if (n) CHECK(IDirectSoundNotify_Release(n) == 0);
+    CHECK(IDirectSoundCaptureBuffer_Release(cb) == 0);
+    /* 8-bit mono at 22.05 kHz: the engine converts */
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 8, 1);
+    d.dwBufferBytes = 22050;
+    CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, &cb, NULL), DS_OK);
+    if (cb) {
+        CHECK_HR(IDirectSoundCaptureBuffer_Start(cb, DSCBSTART_LOOPING), DS_OK);
+        Sleep(500);
+        CHECK_HR(IDirectSoundCaptureBuffer_Stop(cb), DS_OK);
+        CHECK_HR(IDirectSoundCaptureBuffer_Lock(cb, 0, 0, &p1, &n1, NULL, NULL, DSCBLOCK_ENTIREBUFFER), DS_OK);
+        int lo = 255, hi = 0;
+        for (DWORD i = 2205; i < 8820; i++) { int v = ((BYTE *)p1)[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+        CHECK(hi - lo > 20 && lo < 128 && hi > 128);   /* the tone around the 8-bit midpoint */
+        IDirectSoundCaptureBuffer_Unlock(cb, p1, n1, NULL, 0);
+        IDirectSoundCaptureBuffer_Release(cb);
+    }
+    IDirectSoundCapture_Release(c);
+    CloseHandle(ev[0]); CloseHandle(ev[1]);
+
+    /* full duplex: both directions at once, the objects reachable through QueryInterface */
+    IDirectSoundFullDuplex *fd = NULL;
+    IDirectSoundCaptureBuffer8 *fcb = NULL;
+    IDirectSoundBuffer8 *frb = NULL;
+    make_wfx(&w, WAVE_FORMAT_PCM, 48000, 16, 2);
+    DSCBUFFERDESC fcd = { sizeof fcd, 0, 48000, 0, &w };
+    DSBUFFERDESC frd = { sizeof frd, DSBCAPS_GLOBALFOCUS, 48000, 0, &w };
+    CHECK_HR(DirectSoundFullDuplexCreate(&mic_guid, NULL, &fcd, &frd, hwnd, DSSCL_PRIORITY, &fd, &fcb, &frb, NULL), DS_OK);
+    if (fd) {
+        IDirectSound8 *ds8 = NULL;
+        IDirectSoundCapture *dsc = NULL;
+        CHECK(fcb && frb);
+        CHECK_HR(IDirectSoundFullDuplex_QueryInterface(fd, &IID_IDirectSound8, (void **)&ds8), DS_OK);
+        CHECK_HR(IDirectSoundFullDuplex_QueryInterface(fd, &IID_IDirectSoundCapture, (void **)&dsc), DS_OK);
+        CHECK_HR(IDirectSoundFullDuplex_Initialize(fd, &mic_guid, NULL, &fcd, &frd, hwnd, DSSCL_PRIORITY, &fcb, &frb), DSERR_ALREADYINITIALIZED);
+        if (ds8) IDirectSound8_Release(ds8);
+        if (dsc) IDirectSoundCapture_Release(dsc);
+        if (frb) IDirectSoundBuffer8_Release(frb);
+        if (fcb) IDirectSoundCaptureBuffer8_Release(fcb);
+        IDirectSoundFullDuplex_Release(fd);
+    }
+}
+
+/* ------------------------------------------------------------------ main */
+
+int main(void)
+{
+    char envbuf[8];
+    devices_mode = GetEnvironmentVariableA("TITANIA_TEST_DEVICES", envbuf, sizeof envbuf) > 0;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    hwnd = GetDesktopWindow();
+    test_enumerate();
+    test_create();
+    IDirectSound8 *ds = NULL;
+    IDirectSound *ds7 = NULL;
+    CHECK_HR(DirectSoundCreate8(NULL, &ds, NULL), DS_OK);
+    CHECK_HR(DirectSoundCreate(NULL, &ds7, NULL), DS_OK);
+    if (ds) {
+        test_device(ds);
+        test_create_buffer(ds, ds7);
+        test_primary(ds);
+        test_buffer_methods(ds);
+        test_lock(ds);
+        test_play(ds);
+        test_notify(ds);
+        test_duplicate(ds);
+        test_writeprimary(ds);
+        test_3d(ds);
+        test_fx(ds);
+        if (devices_mode) test_mix_loopback(ds);
+        CHECK(IDirectSound8_Release(ds) == 0);
+    }
+    if (ds7) IDirectSound_Release(ds7);
+    if (!devices_mode) test_capture_nodev();
+    else test_capture();
+    CoUninitialize();
+    if (!fails) printf("DSOUND OK\n");
+    return fails;
+}
