@@ -120,6 +120,44 @@ int main(void)
     IXMLDOMElement *none = NULL;
     CHECK(IXMLDOMDocument2_get_documentElement(doc, &none) == S_FALSE && none == NULL);   /* a failed load leaves an empty document */
 
+    /* msxml 3.0 documents select with XSLPattern: element names match by qualified name whatever
+     * their namespace (WiX Burn reads its manifest, which has a default namespace, that way); 6.0
+     * documents use XPath, where they do not */
+    {
+        static const WCHAR xml[] = L"<BurnManifest xmlns=\"http://schemas.microsoft.com/wix/2008/Burn\"><UX><Payload Id=\"a\"/><Payload Id=\"b\"/></UX><x:Other xmlns:x=\"urn:o\" x:n=\"1\"/></BurnManifest>";
+        static const GUID clsid_doc30 = { 0xf5078f32, 0xc551, 0x11d3, { 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21 } };   /* Msxml2.DOMDocument.3.0 */
+        IXMLDOMDocument2 *d3 = NULL, *d6 = NULL;
+        IXMLDOMNode *nd = NULL;
+        IXMLDOMNodeList *nl = NULL;
+        VARIANT lang; VariantInit(&lang);
+        BSTR x = SysAllocString(xml), sl = SysAllocString(L"SelectionLanguage");
+        CHECK(CoCreateInstance(&clsid_doc30, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument2, (void **)&d3) == S_OK);
+        CHECK(CoCreateInstance(&CLSID_DOMDocument60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument2, (void **)&d6) == S_OK);
+        CHECK(IXMLDOMDocument2_getProperty(d3, sl, &lang) == S_OK && lang.vt == VT_BSTR && !wcscmp(lang.bstrVal, L"XSLPattern")); VariantClear(&lang);
+        CHECK(IXMLDOMDocument2_getProperty(d6, sl, &lang) == S_OK && lang.vt == VT_BSTR && !wcscmp(lang.bstrVal, L"XPath")); VariantClear(&lang);
+        CHECK(IXMLDOMDocument2_loadXML(d3, x, &ok) == S_OK && IXMLDOMDocument2_loadXML(d6, x, &ok) == S_OK);
+        BSTR q = SysAllocString(L"/BurnManifest/UX");
+        CHECK(IXMLDOMDocument2_selectSingleNode(d3, q, &nd) == S_OK && nd); if (nd) IXMLDOMNode_Release(nd); nd = NULL;
+        CHECK(IXMLDOMDocument2_selectSingleNode(d6, q, &nd) == S_FALSE && !nd);
+        SysFreeString(q);
+        q = SysAllocString(L"BurnManifest/UX/Payload[@Id='b']");
+        CHECK(IXMLDOMDocument2_selectSingleNode(d3, q, &nd) == S_OK && nd); if (nd) IXMLDOMNode_Release(nd); nd = NULL;
+        SysFreeString(q);
+        q = SysAllocString(L"//Payload");
+        CHECK(IXMLDOMDocument2_selectNodes(d3, q, &nl) == S_OK && IXMLDOMNodeList_get_length(nl, &n) == S_OK && n == 2); if (nl) IXMLDOMNodeList_Release(nl);
+        SysFreeString(q);
+        q = SysAllocString(L"//x:Other[@x:n='1']");   /* prefixed names match by their qualified name too */
+        CHECK(IXMLDOMDocument2_selectSingleNode(d3, q, &nd) == S_OK && nd); if (nd) IXMLDOMNode_Release(nd); nd = NULL;
+        SysFreeString(q);
+        VARIANT xp; VariantInit(&xp); xp.vt = VT_BSTR; xp.bstrVal = SysAllocString(L"XPath");
+        CHECK(IXMLDOMDocument2_setProperty(d3, sl, xp) == S_OK); VariantClear(&xp);
+        q = SysAllocString(L"/BurnManifest/UX");
+        CHECK(IXMLDOMDocument2_selectSingleNode(d3, q, &nd) == S_FALSE && !nd);   /* switched to XPath */
+        SysFreeString(q);
+        SysFreeString(x); SysFreeString(sl);
+        IXMLDOMDocument2_Release(d3); IXMLDOMDocument2_Release(d6);
+    }
+
     IXMLDOMElement_Release(root);
     IXMLDOMDocument2_Release(doc);
     CoUninitialize();

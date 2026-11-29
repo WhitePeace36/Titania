@@ -1097,10 +1097,49 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_xml(BSTR *out)
     return str_out(out, bstr8n(dump(node)));
 }
 
+/* XSLPattern (the default selection language of msxml 2.x/3.0 documents) matches element names by
+ * their qualified name, whatever their namespace: "UX" finds <UX xmlns="urn:x"> (WiX Burn's manifest
+ * reader relies on it). As XPath, every element name test becomes *[name()='qname']. */
+static std::string xsl_pattern_to_xpath(const std::string &e)
+{
+    std::string o;
+    char prev = 0;   /* last significant character emitted */
+    for (size_t i = 0; i < e.size();) {
+        char c = e[i];
+        if (c == '\'' || c == '"') {
+            size_t j = e.find(c, i + 1);
+            if (j == std::string::npos) j = e.size() - 1;
+            o.append(e, i, j - i + 1); i = j + 1; prev = 'a';
+            continue;
+        }
+        if (isalpha((unsigned char)c) || c == '_') {
+            size_t j = i;
+            while (j < e.size() && (isalnum((unsigned char)e[j]) || e[j] == '_' || e[j] == '-' || e[j] == '.' || (e[j] == ':' && j + 1 < e.size() && e[j + 1] != ':'))) j++;
+            std::string name = e.substr(i, j - i);
+            size_t k = j;
+            while (k < e.size() && e[k] == ' ') k++;
+            bool func = k < e.size() && e[k] == '(';
+            bool axis = k + 1 < e.size() && e[k] == ':' && e[k + 1] == ':';
+            bool attr = prev == '@';
+            bool op = (name == "and" || name == "or" || name == "div" || name == "mod") && prev && !strchr("/[(@,|", prev);
+            if (attr && name.find(':') != std::string::npos) o += "*[name()='" + name + "']";   /* @p:n */
+            else if (func || axis || attr || op) o += name;
+            else o += "*[name()='" + name + "']";
+            i = j; prev = 'a';
+            continue;
+        }
+        o += c;
+        if (c != ' ') prev = c;
+        i++;
+    }
+    return o;
+}
+
 /* XPath with the namespace prefixes from SelectionNamespaces ("xmlns:a='uri' xmlns:b=\"uri\"") */
-static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::string &expr, HRESULT *hr)
+static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::string &expr_in, HRESULT *hr)
 {
     std::vector<xmlNodePtr> out;
+    std::string expr = doc->sel_lang == "XSLPattern" ? xsl_pattern_to_xpath(expr_in) : expr_in;
     xmlXPathContextPtr x = xmlXPathNewContext(doc->xdoc);
     x->node = ctx;
     const std::string &ns = doc->sel_ns;
@@ -1202,6 +1241,10 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
         FILE *f = u ? fopen(u, "rb") : NULL;
         free(u);
         if (!f) { err_code = (LONG)0x800C0006; err_reason = "The system cannot locate the object specified."; return S_FALSE; }
+        /* MSXML reads the file through CreateFile, which leaves the last error at 0 on success: WiX's dutil
+         * checks GetLastError() after selectNodes (ExitOnLastError), so a stale error from an earlier
+         * file probe made Burn's bootstrapper fail to load its localization (bug) */
+        tt_set_last_error(0);
         char buf[65536]; size_t n;
         while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
         fclose(f);
@@ -1287,20 +1330,30 @@ HRESULT create_document(const GUID &iid, void **out)
     d->Release();
     return hr;
 }
+/* msxml 2.x/3.0 documents select with XSLPattern unless told otherwise */
+HRESULT create_document3(const GUID &iid, void **out)
+{
+    Document *d = new Document();
+    d->sel_lang = "XSLPattern";
+    HRESULT hr = d->QueryInterface(iid, out);
+    d->Release();
+    return hr;
+}
 
 } // namespace msx
 
 /* ------------------------------------------------------------------ class registration */
 
 #define DOC_CLSID(tag, a, b, c, ...) static const GUID CLSID_##tag = { a, b, c, { __VA_ARGS__ } }; TT_COM_CLASS(msxml_##tag, CLSID_##tag, msx::create_document)
-DOC_CLSID(DOMDocument_old, 0x2933bf90, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);          /* Microsoft.XMLDOM */
-DOC_CLSID(FreeThreaded_old, 0x2933bf91, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);
-DOC_CLSID(DOMDocument, 0xf6d90f11, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);              /* Msxml2.DOMDocument */
-DOC_CLSID(FreeThreaded, 0xf6d90f12, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);
-DOC_CLSID(DOMDocument26, 0xf5078f1b, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
-DOC_CLSID(FreeThreaded26, 0xf5078f1c, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
-DOC_CLSID(DOMDocument30, 0xf5078f32, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
-DOC_CLSID(FreeThreaded30, 0xf5078f33, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+#define DOC3_CLSID(tag, a, b, c, ...) static const GUID CLSID_##tag = { a, b, c, { __VA_ARGS__ } }; TT_COM_CLASS(msxml_##tag, CLSID_##tag, msx::create_document3)
+DOC3_CLSID(DOMDocument_old, 0x2933bf90, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);          /* Microsoft.XMLDOM */
+DOC3_CLSID(FreeThreaded_old, 0x2933bf91, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);
+DOC3_CLSID(DOMDocument, 0xf6d90f11, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);              /* Msxml2.DOMDocument */
+DOC3_CLSID(FreeThreaded, 0xf6d90f12, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);
+DOC3_CLSID(DOMDocument26, 0xf5078f1b, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+DOC3_CLSID(FreeThreaded26, 0xf5078f1c, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+DOC3_CLSID(DOMDocument30, 0xf5078f32, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
+DOC3_CLSID(FreeThreaded30, 0xf5078f33, 0xc551, 0x11d3, 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21);
 DOC_CLSID(DOMDocument40, 0x88d969c0, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
 DOC_CLSID(FreeThreaded40, 0x88d969c1, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
 DOC_CLSID(DOMDocument60, 0x88d96a05, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
