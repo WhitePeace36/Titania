@@ -214,6 +214,38 @@ __declspec(dllimport) unsigned int __cdecl GetNextAsyncId();
 __declspec(dllimport) size_t __cdecl CaptureCallstack(void **, size_t, size_t);
 }
 struct _Task_impl_base { __declspec(dllimport) static bool __cdecl _IsNonBlockingThread(); };
+} }
+/* std::function<void()> as MSVC lays it out: 56 bytes of storage, then the _Func_base pointer */
+namespace std {
+struct _Func_base_ {
+    virtual _Func_base_ *_Copy(void *) const = 0;
+    virtual _Func_base_ *_Move(void *) = 0;
+    virtual void _Do_call() = 0;
+    virtual const void *_Target_type() const = 0;
+    virtual void _Delete_this(bool) = 0;
+};
+template <class F> class function;
+template <> class function<void __cdecl(void)> {
+public:
+    function(const function &o) { memcpy(this, &o, sizeof *this); if (o._Impl == (const _Func_base_ *)&o._Storage) _Impl = (_Func_base_ *)&_Storage; }
+    function(_Func_base_ *impl, bool local) { memset(_Storage, 0, sizeof _Storage); _Impl = local ? (_Func_base_ *)_Storage : impl; if (local) memcpy(_Storage, impl, sizeof(void *) * 2); }
+    ~function() {}
+    alignas(16) char _Storage[56];
+    _Func_base_ *_Impl;
+};
+}
+namespace Concurrency { namespace details {
+class _ContextCallback {
+public:
+    void *_M_context;
+    __declspec(dllimport) void _CallInContext(std::function<void __cdecl(void)>, bool) const;
+private:
+    friend void ::test_chores();
+    __declspec(dllimport) void _Assign(void *);
+    __declspec(dllimport) void _Capture();
+    __declspec(dllimport) void _Reset();
+    __declspec(dllimport) static bool __cdecl _IsCurrentOriginSTA();
+};
 class _TaskEventLogger {
 public:
     __declspec(dllimport) void _LogCancelTask();
@@ -861,6 +893,23 @@ static void test_chores()
     CHECK(!log._M_task && !log._M_scheduled);
     _ExceptionHolder holder; memset(&holder, 0, sizeof holder);
     holder.ReportUnhandledError();                        /* only WinRT errors are reported */
+    /* _ContextCallback outside an STA: nothing to capture, the callback runs at once and is destroyed */
+    _ContextCallback cc = { (void *)0xdeadbeef };
+    cc._Assign(nullptr); cc._Capture(); cc._Reset();
+    CHECK(cc._M_context == (void *)0xdeadbeef && !_ContextCallback::_IsCurrentOriginSTA());
+    struct call_counter : std::_Func_base_ {
+        int *calls, *deletes; bool *on_heap;
+        _Func_base_ *_Copy(void *) const override { return nullptr; }
+        _Func_base_ *_Move(void *) override { return nullptr; }
+        void _Do_call() override { (*calls)++; }
+        const void *_Target_type() const override { return nullptr; }
+        void _Delete_this(bool heap) override { (*deletes)++; *on_heap = heap; }
+    };
+    int calls = 0, deletes = 0; bool heap = false;
+    call_counter counter; counter.calls = &calls; counter.deletes = &deletes; counter.on_heap = &heap;
+    std::function<void __cdecl(void)> fn(&counter, false);
+    cc._CallInContext(fn, false);
+    CHECK(calls == 1 && deletes == 1 && heap);           /* the impl is not in the argument's storage */
     CloseHandle(ev);
     (void)chore_event;
 }

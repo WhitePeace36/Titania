@@ -967,6 +967,23 @@ static WINAPI void tt_ReportUnobservedException(void)
     abort();
 }
 static WINAPI void *tt_task_continuation_context_ctor(void *self) { memset(self, 0, 16); return self; }   /* default context: any thread */
+/* _ContextCallback: PPL continuations run in the apartment they were captured in. Outside a
+ * single-threaded apartment there is no context to capture, and the callback runs directly. */
+static WINAPI void tt_ContextCallback_Assign(void *self, void *ctx) { (void)self; (void)ctx; }
+static WINAPI void tt_ContextCallback_Capture(void *self) { (void)self; }
+static WINAPI void tt_ContextCallback_Reset(void *self) { (void)self; }
+static WINAPI bool tt_ContextCallback_IsCurrentOriginSTA(void) { return false; }
+/* the std::function<void()> argument arrives by reference to the caller's copy, which this function
+ * owns: its _Impl pointer is the last of eight pointers, _Do_call is vftable slot 2 and
+ * _Delete_this(bool on_heap) slot 4 */
+static WINAPI void tt_ContextCallback_CallInContext(const void *self, void *func, bool ignore_cancel)
+{
+    (void)self; (void)ignore_cancel;
+    void *impl = ((void **)func)[7];
+    if (!impl) return;
+    vcall<void>(impl, 2);
+    vcall<void>(impl, 4, impl != func);
+}
 
 /* ------------------------------------------------------------------ <ymath.h> and <complex> helpers */
 namespace {
@@ -1139,6 +1156,11 @@ TT_EXPORTS("msvcp140", msvcp140_core,
     { "?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ", (void *)tt_ExceptionHolder_ReportUnhandledError },
     { "?_ReportUnobservedException@details@Concurrency@@YAXXZ", (void *)tt_ReportUnobservedException },
     { "??0task_continuation_context@Concurrency@@AEAA@XZ", (void *)tt_task_continuation_context_ctor },
+    { "?_Assign@_ContextCallback@details@Concurrency@@AEAAXPEAX@Z", (void *)tt_ContextCallback_Assign },
+    { "?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ", (void *)tt_ContextCallback_Capture },
+    { "?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ", (void *)tt_ContextCallback_Reset },
+    { "?_IsCurrentOriginSTA@_ContextCallback@details@Concurrency@@CA_NXZ", (void *)tt_ContextCallback_IsCurrentOriginSTA },
+    { "?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z", (void *)tt_ContextCallback_CallInContext },
     /* <ymath.h> */
     { "_Denorm", (void *)&tt_Denorm }, { "_Hugeval", (void *)&tt_Hugeval }, { "_Inf", (void *)&tt_Inf }, { "_Nan", (void *)&tt_Nan }, { "_Snan", (void *)&tt_Snan }, { "_FDenorm", (void *)&tt_FDenorm }, { "_FInf", (void *)&tt_FInf }, { "_FNan", (void *)&tt_FNan }, { "_FSnan", (void *)&tt_FSnan },
     { "_LDenorm", (void *)&tt_LDenorm }, { "_LInf", (void *)&tt_LInf }, { "_LNan", (void *)&tt_LNan }, { "_LSnan", (void *)&tt_LSnan }, { "?_BADOFF@std@@3_JB", (void *)&tt_BADOFF },

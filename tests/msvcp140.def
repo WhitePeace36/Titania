@@ -405,3 +405,8 @@ _WStod
 _WStodx
 _WStofx
 ?_XGetLastError@std@@YAXXZ
+?_Assign@_ContextCallback@details@Concurrency@@AEAAXPEAX@Z
+?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z
+?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ
+?_IsCurrentOriginSTA@_ContextCallback@details@Concurrency@@CA_NXZ
+?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ
