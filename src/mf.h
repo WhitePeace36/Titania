@@ -159,3 +159,292 @@ HRESULT tt_mf_create_media_event(MediaEventType type, const GUID &ext, HRESULT s
 bool tt_mf_started(void);
 /* runs fn(ctx) on a work queue thread (a Windows thread) */
 void tt_mf_queue_work(void (*fn)(void *), void *ctx);
+
+/* ================================================================== media sources, topologies, the
+ * media session, sinks and transforms (mfidl.h, mftransform.h, evr.h layouts), shared by
+ * src/mfsource.cpp, src/mftransform.cpp, src/mfsession.cpp and src/mfsinks.cpp. Titania calls all of
+ * them on objects applications may implement (custom sources, sinks, MFTs, grabber callbacks). */
+#include "user.h"
+
+constexpr HRESULT MF_E_NOT_INITIALIZED = (HRESULT)0xC00D36B6, MF_E_INVALIDINDEX = (HRESULT)0xC00D36BF,
+    MF_E_UNSUPPORTED_SCHEME = (HRESULT)0xC00D36C3, MF_E_UNSUPPORTED_TIME_FORMAT = (HRESULT)0xC00D36C5,
+    MF_E_UNSUPPORTED_RATE = (HRESULT)0xC00D36D0, MF_E_NOT_FOUND = (HRESULT)0xC00D36D5, MF_E_NO_CLOCK = (HRESULT)0xC00D36D7,
+    MF_E_UNSUPPORTED_SERVICE = (HRESULT)0xC00D36BA, MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS = (HRESULT)0xC00D36F1,
+    MF_E_SESSION_PAUSEWHILESTOPPED = (HRESULT)0xC00D36FC, MF_E_OUT_OF_RANGE = (HRESULT)0xC00D3702,
+    MF_E_INVALID_STATE_TRANSITION = (HRESULT)0xC00D3E82, MF_E_MEDIA_SOURCE_WRONGSTATE = (HRESULT)0xC00D3E9B,
+    MF_E_STREAMSINK_REMOVED = (HRESULT)0xC00D4A38, MF_E_STREAMSINKS_FIXED = (HRESULT)0xC00D4A3B,
+    MF_E_NO_VIDEO_SAMPLE_AVAILABLE = (HRESULT)0xC00D4E26, MF_E_TOPO_CANNOT_CONNECT = (HRESULT)0xC00D5213,
+    MF_E_TOPO_UNSUPPORTED = (HRESULT)0xC00D5214, MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR = (HRESULT)0xC00D5217,
+    MF_E_TOPO_MISSING_STREAM_DESCRIPTOR = (HRESULT)0xC00D5218, MF_E_TOPO_MISSING_SOURCE = (HRESULT)0xC00D521A,
+    MF_E_TOPO_SINK_ACTIVATES_UNSUPPORTED = (HRESULT)0xC00D521B,
+    MF_E_TRANSFORM_TYPE_NOT_SET = (HRESULT)0xC00D6D60, MF_E_TRANSFORM_STREAM_CHANGE = (HRESULT)0xC00D6D61,
+    MF_E_TRANSFORM_NEED_MORE_INPUT = (HRESULT)0xC00D6D72, MF_E_CLOCK_NO_TIME_SOURCE = (HRESULT)0xC00D9C41,
+    MF_E_CLOCK_STATE_ALREADY_SET = (HRESULT)0xC00D9C42;
+
+enum : DWORD { MESessionTopologySet = 101, MESessionTopologiesCleared, MESessionStarted, MESessionPaused, MESessionStopped,
+               MESessionClosed, MESessionEnded, MESessionRateChanged, MESessionScrubSampleComplete, MESessionCapabilitiesChanged,
+               MESessionTopologyStatus, MESessionNotifyPresentationTime, MENewPresentation,
+               MESourceStarted = 201, MEStreamStarted, MESourceSeeked, MEStreamSeeked, MENewStream, MEUpdatedStream, MESourceStopped,
+               MEStreamStopped, MESourcePaused, MEStreamPaused, MEEndOfPresentation, MEEndOfStream, MEMediaSample, MEStreamTick,
+               MEStreamSinkStarted = 301, MEStreamSinkStopped, MEStreamSinkPaused, MEStreamSinkRateChanged, MEStreamSinkRequestSample,
+               MEStreamSinkMarker, MEStreamSinkPrerolled, MEError_ = 1 };
+enum : DWORD { MF_TOPOSTATUS_READY = 100, MF_TOPOSTATUS_STARTED_SOURCE = 200, MF_TOPOSTATUS_ENDED = 400 };
+enum : DWORD { MF_TOPOLOGY_OUTPUT_NODE, MF_TOPOLOGY_SOURCESTREAM_NODE, MF_TOPOLOGY_TRANSFORM_NODE, MF_TOPOLOGY_TEE_NODE };
+enum : DWORD { MFCLOCK_STATE_INVALID, MFCLOCK_STATE_RUNNING, MFCLOCK_STATE_STOPPED, MFCLOCK_STATE_PAUSED };
+enum : DWORD { MFSTREAMSINK_MARKER_DEFAULT, MFSTREAMSINK_MARKER_ENDOFSEGMENT, MFSTREAMSINK_MARKER_TICK, MFSTREAMSINK_MARKER_EVENT };
+constexpr LONGLONG PRESENTATION_CURRENT_POSITION = 0x7FFFFFFFFFFFFFFFLL;
+
+struct MFCLOCK_PROPERTIES_ { ULONGLONG qwCorrelationRate; GUID guidClockId; DWORD dwClockFlags; ULONGLONG qwClockFrequency; DWORD dwClockTolerance, dwClockJitter; };
+struct MFT_INPUT_STREAM_INFO_ { LONGLONG hnsMaxLatency; DWORD dwFlags, cbSize, cbMaxLookahead, cbAlignment; };
+struct MFT_OUTPUT_STREAM_INFO_ { DWORD dwFlags, cbSize, cbAlignment; };
+struct IMFCollection_;
+struct MFT_OUTPUT_DATA_BUFFER_ { DWORD dwStreamID; IMFSample_ *pSample; DWORD dwStatus; IMFCollection_ *pEvents; };
+struct MFVideoNormalizedRect_ { float left, top, right, bottom; };
+struct BITMAPINFOHEADER_ { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPelsPerMeter, biYPelsPerMeter; DWORD biClrUsed, biClrImportant; };
+
+struct IMFMediaEventGenerator_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) = 0;
+    virtual HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
+    virtual HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) = 0;
+    virtual HRESULT WINAPI QueueEvent(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value) = 0;
+};
+struct IMFCollection_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetElementCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetElement(DWORD i, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI AddElement(tt::IUnknown *e) = 0;
+    virtual HRESULT WINAPI RemoveElement(DWORD i, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI InsertElementAt(DWORD i, tt::IUnknown *e) = 0;
+    virtual HRESULT WINAPI RemoveAllElements() = 0;
+};
+struct IMFMediaTypeHandler_ : tt::IUnknown {
+    virtual HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) = 0;
+    virtual HRESULT WINAPI GetMediaTypeCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) = 0;
+    virtual HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *type) = 0;
+    virtual HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **type) = 0;
+    virtual HRESULT WINAPI GetMajorType(GUID *major) = 0;
+};
+struct IMFStreamDescriptor_ : IMFAttributes_ {
+    virtual HRESULT WINAPI GetStreamIdentifier(DWORD *id) = 0;
+    virtual HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) = 0;
+};
+struct IMFPresentationDescriptor_ : IMFAttributes_ {
+    virtual HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetStreamDescriptorByIndex(DWORD i, BOOL *selected, IMFStreamDescriptor_ **out) = 0;
+    virtual HRESULT WINAPI SelectStream(DWORD i) = 0;
+    virtual HRESULT WINAPI DeselectStream(DWORD i) = 0;
+    virtual HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) = 0;
+};
+struct IMFMediaSource_ : IMFMediaEventGenerator_ {
+    virtual HRESULT WINAPI GetCharacteristics(DWORD *caps) = 0;
+    virtual HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) = 0;
+    virtual HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Pause() = 0;
+    virtual HRESULT WINAPI Shutdown() = 0;
+};
+struct IMFMediaStream_ : IMFMediaEventGenerator_ {
+    virtual HRESULT WINAPI GetMediaSource(IMFMediaSource_ **out) = 0;
+    virtual HRESULT WINAPI GetStreamDescriptor(IMFStreamDescriptor_ **out) = 0;
+    virtual HRESULT WINAPI RequestSample(tt::IUnknown *token) = 0;
+};
+struct IMFSourceResolver_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateObjectFromURL(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI CreateObjectFromByteStream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI BeginCreateObjectFromURL(const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
+    virtual HRESULT WINAPI EndCreateObjectFromURL(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI BeginCreateObjectFromByteStream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
+    virtual HRESULT WINAPI EndCreateObjectFromByteStream(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI CancelObjectCreation(tt::IUnknown *cancel) = 0;
+};
+struct IMFTopologyNode_ : IMFAttributes_ {
+    virtual HRESULT WINAPI SetObject(tt::IUnknown *obj) = 0;
+    virtual HRESULT WINAPI GetObject(tt::IUnknown **obj) = 0;
+    virtual HRESULT WINAPI GetNodeType(DWORD *type) = 0;
+    virtual HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) = 0;
+    virtual HRESULT WINAPI SetTopoNodeID(ULONGLONG id) = 0;
+    virtual HRESULT WINAPI GetInputCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetOutputCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI ConnectOutput(DWORD out, IMFTopologyNode_ *down, DWORD in) = 0;
+    virtual HRESULT WINAPI DisconnectOutput(DWORD out) = 0;
+    virtual HRESULT WINAPI GetInput(DWORD in, IMFTopologyNode_ **up, DWORD *out) = 0;
+    virtual HRESULT WINAPI GetOutput(DWORD out, IMFTopologyNode_ **down, DWORD *in) = 0;
+    virtual HRESULT WINAPI SetOutputPrefType(DWORD out, IMFMediaType_ *type) = 0;
+    virtual HRESULT WINAPI GetOutputPrefType(DWORD out, IMFMediaType_ **type) = 0;
+    virtual HRESULT WINAPI SetInputPrefType(DWORD in, IMFMediaType_ *type) = 0;
+    virtual HRESULT WINAPI GetInputPrefType(DWORD in, IMFMediaType_ **type) = 0;
+    virtual HRESULT WINAPI CloneFrom(IMFTopologyNode_ *node) = 0;
+};
+struct IMFTopology_ : IMFAttributes_ {
+    virtual HRESULT WINAPI GetTopologyID(ULONGLONG *id) = 0;
+    virtual HRESULT WINAPI AddNode(IMFTopologyNode_ *node) = 0;
+    virtual HRESULT WINAPI RemoveNode(IMFTopologyNode_ *node) = 0;
+    virtual HRESULT WINAPI GetNodeCount(WORD *n) = 0;
+    virtual HRESULT WINAPI GetNode(WORD i, IMFTopologyNode_ **node) = 0;
+    virtual HRESULT WINAPI Clear() = 0;
+    virtual HRESULT WINAPI CloneFrom(IMFTopology_ *topo) = 0;
+    virtual HRESULT WINAPI GetNodeByID(ULONGLONG id, IMFTopologyNode_ **node) = 0;
+    virtual HRESULT WINAPI GetSourceNodeCollection(IMFCollection_ **out) = 0;
+    virtual HRESULT WINAPI GetOutputNodeCollection(IMFCollection_ **out) = 0;
+};
+struct IMFTopoLoader_ : tt::IUnknown {
+    virtual HRESULT WINAPI Load(IMFTopology_ *in, IMFTopology_ **out, IMFTopology_ *current) = 0;
+};
+struct IMFClock_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClockCharacteristics(DWORD *caps) = 0;
+    virtual HRESULT WINAPI GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) = 0;
+    virtual HRESULT WINAPI GetContinuityKey(DWORD *key) = 0;
+    virtual HRESULT WINAPI GetState(DWORD reserved, DWORD *state) = 0;
+    virtual HRESULT WINAPI GetProperties(MFCLOCK_PROPERTIES_ *props) = 0;
+};
+struct IMFPresentationTimeSource_ : IMFClock_ {
+    virtual HRESULT WINAPI GetUnderlyingClock(IMFClock_ **out) = 0;
+};
+struct IMFClockStateSink_ : tt::IUnknown {
+    virtual HRESULT WINAPI OnClockStart(LONGLONG system, LONGLONG offset) = 0;
+    virtual HRESULT WINAPI OnClockStop(LONGLONG system) = 0;
+    virtual HRESULT WINAPI OnClockPause(LONGLONG system) = 0;
+    virtual HRESULT WINAPI OnClockRestart(LONGLONG system) = 0;
+    virtual HRESULT WINAPI OnClockSetRate(LONGLONG system, float rate) = 0;
+};
+struct IMFPresentationClock_ : IMFClock_ {
+    virtual HRESULT WINAPI SetTimeSource(IMFPresentationTimeSource_ *src) = 0;
+    virtual HRESULT WINAPI GetTimeSource(IMFPresentationTimeSource_ **src) = 0;
+    virtual HRESULT WINAPI GetTime(LONGLONG *t) = 0;
+    virtual HRESULT WINAPI AddClockStateSink(IMFClockStateSink_ *sink) = 0;
+    virtual HRESULT WINAPI RemoveClockStateSink(IMFClockStateSink_ *sink) = 0;
+    virtual HRESULT WINAPI Start(LONGLONG offset) = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Pause() = 0;
+};
+struct IMFMediaSession_ : IMFMediaEventGenerator_ {
+    virtual HRESULT WINAPI SetTopology(DWORD flags, IMFTopology_ *topo) = 0;
+    virtual HRESULT WINAPI ClearTopologies() = 0;
+    virtual HRESULT WINAPI Start(const GUID *format, const PROPVARIANT *pos) = 0;
+    virtual HRESULT WINAPI Pause() = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Close() = 0;
+    virtual HRESULT WINAPI Shutdown() = 0;
+    virtual HRESULT WINAPI GetClock(IMFClock_ **clock) = 0;
+    virtual HRESULT WINAPI GetSessionCapabilities(DWORD *caps) = 0;
+    virtual HRESULT WINAPI GetFullTopology(DWORD flags, ULONGLONG id, IMFTopology_ **topo) = 0;
+};
+struct IMFActivate_ : IMFAttributes_ {
+    virtual HRESULT WINAPI ActivateObject(const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI ShutdownObject() = 0;
+    virtual HRESULT WINAPI DetachObject() = 0;
+};
+struct IMFGetService_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) = 0;
+};
+struct IMFRateControl_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetRate(BOOL thin, float rate) = 0;
+    virtual HRESULT WINAPI GetRate(BOOL *thin, float *rate) = 0;
+};
+struct IMFRateSupport_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetSlowestRate(int dir, BOOL thin, float *rate) = 0;
+    virtual HRESULT WINAPI GetFastestRate(int dir, BOOL thin, float *rate) = 0;
+    virtual HRESULT WINAPI IsRateSupported(BOOL thin, float rate, float *nearest) = 0;
+};
+struct IMFSimpleAudioVolume_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetMasterVolume(float v) = 0;
+    virtual HRESULT WINAPI GetMasterVolume(float *v) = 0;
+    virtual HRESULT WINAPI SetMute(BOOL mute) = 0;
+    virtual HRESULT WINAPI GetMute(BOOL *mute) = 0;
+};
+struct IMFAudioStreamVolume_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetChannelCount(UINT *n) = 0;
+    virtual HRESULT WINAPI SetChannelVolume(UINT i, float v) = 0;
+    virtual HRESULT WINAPI GetChannelVolume(UINT i, float *v) = 0;
+    virtual HRESULT WINAPI SetAllVolumes(UINT n, const float *v) = 0;
+    virtual HRESULT WINAPI GetAllVolumes(UINT n, float *v) = 0;
+};
+struct IMFStreamSink_;
+struct IMFMediaSink_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCharacteristics(DWORD *caps) = 0;
+    virtual HRESULT WINAPI AddStreamSink(DWORD id, IMFMediaType_ *type, IMFStreamSink_ **out) = 0;
+    virtual HRESULT WINAPI RemoveStreamSink(DWORD id) = 0;
+    virtual HRESULT WINAPI GetStreamSinkCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) = 0;
+    virtual HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) = 0;
+    virtual HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) = 0;
+    virtual HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **clock) = 0;
+    virtual HRESULT WINAPI Shutdown() = 0;
+};
+struct IMFStreamSink_ : IMFMediaEventGenerator_ {
+    virtual HRESULT WINAPI GetMediaSink(IMFMediaSink_ **out) = 0;
+    virtual HRESULT WINAPI GetIdentifier(DWORD *id) = 0;
+    virtual HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) = 0;
+    virtual HRESULT WINAPI ProcessSample(IMFSample_ *sample) = 0;
+    virtual HRESULT WINAPI PlaceMarker(DWORD type, const PROPVARIANT *value, const PROPVARIANT *context) = 0;
+    virtual HRESULT WINAPI Flush() = 0;
+};
+struct IMFSampleGrabberSinkCallback_ : IMFClockStateSink_ {
+    virtual HRESULT WINAPI OnSetPresentationClock(IMFPresentationClock_ *clock) = 0;
+    virtual HRESULT WINAPI OnProcessSample(const GUID &major, DWORD flags, LONGLONG time, LONGLONG duration, const BYTE *buf, DWORD size) = 0;
+    virtual HRESULT WINAPI OnShutdown() = 0;
+};
+struct IMFSampleGrabberSinkCallback2_ : IMFSampleGrabberSinkCallback_ {
+    virtual HRESULT WINAPI OnProcessSampleEx(const GUID &major, DWORD flags, LONGLONG time, LONGLONG duration, const BYTE *buf, DWORD size, IMFAttributes_ *attrs) = 0;
+};
+struct IMFVideoDisplayControl_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetNativeVideoSize(SIZE *video, SIZE *ar) = 0;
+    virtual HRESULT WINAPI GetIdealVideoSize(SIZE *min, SIZE *max) = 0;
+    virtual HRESULT WINAPI SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst) = 0;
+    virtual HRESULT WINAPI GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst) = 0;
+    virtual HRESULT WINAPI SetAspectRatioMode(DWORD mode) = 0;
+    virtual HRESULT WINAPI GetAspectRatioMode(DWORD *mode) = 0;
+    virtual HRESULT WINAPI SetVideoWindow(HWND hwnd) = 0;
+    virtual HRESULT WINAPI GetVideoWindow(HWND *hwnd) = 0;
+    virtual HRESULT WINAPI RepaintVideo() = 0;
+    virtual HRESULT WINAPI GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time) = 0;
+    virtual HRESULT WINAPI SetBorderColor(DWORD color) = 0;
+    virtual HRESULT WINAPI GetBorderColor(DWORD *color) = 0;
+    virtual HRESULT WINAPI SetRenderingPrefs(DWORD flags) = 0;
+    virtual HRESULT WINAPI GetRenderingPrefs(DWORD *flags) = 0;
+    virtual HRESULT WINAPI SetFullscreen(BOOL full) = 0;
+    virtual HRESULT WINAPI GetFullscreen(BOOL *full) = 0;
+};
+struct IMFTransform_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) = 0;
+    virtual HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) = 0;
+    virtual HRESULT WINAPI GetStreamIDs(DWORD in_size, DWORD *in, DWORD out_size, DWORD *out) = 0;
+    virtual HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) = 0;
+    virtual HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) = 0;
+    virtual HRESULT WINAPI GetAttributes(IMFAttributes_ **out) = 0;
+    virtual HRESULT WINAPI GetInputStreamAttributes(DWORD id, IMFAttributes_ **out) = 0;
+    virtual HRESULT WINAPI GetOutputStreamAttributes(DWORD id, IMFAttributes_ **out) = 0;
+    virtual HRESULT WINAPI DeleteInputStream(DWORD id) = 0;
+    virtual HRESULT WINAPI AddInputStreams(DWORD n, DWORD *ids) = 0;
+    virtual HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) = 0;
+    virtual HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) = 0;
+    virtual HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *type, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *type, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) = 0;
+    virtual HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) = 0;
+    virtual HRESULT WINAPI GetInputStatus(DWORD id, DWORD *flags) = 0;
+    virtual HRESULT WINAPI GetOutputStatus(DWORD *flags) = 0;
+    virtual HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) = 0;
+    virtual HRESULT WINAPI ProcessEvent(DWORD id, IMFMediaEvent_ *ev) = 0;
+    virtual HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) = 0;
+    virtual HRESULT WINAPI ProcessInput(DWORD id, IMFSample_ *sample, DWORD flags) = 0;
+    virtual HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) = 0;
+};
+
+/* mfplat.cpp */
+HRESULT tt_mf_create_attributes(IMFAttributes_ **out);
+HRESULT tt_mf_create_event_queue(IMFMediaEventQueue_ **out);
+HRESULT tt_mf_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out);
+HRESULT tt_mf_invoke(IMFAsyncResult_ *r);   /* runs the result's callback on a work queue thread */
+HRESULT tt_mf_create_collection(IMFCollection_ **out);
+/* mfsource.cpp */
+HRESULT tt_mf_create_stream_descriptor(DWORD id, DWORD ntypes, IMFMediaType_ **types, IMFStreamDescriptor_ **out);
+HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out);
+/* if `source` is a Titania media source: its URL (malloc'ed) or byte stream, to open a reader on */
+bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs);
+/* mfreader.cpp: "file:///C:/a.mp4", "C:\\a.mp4" or a network URL -> what FFmpeg opens (malloc'ed) */
+char *tt_mf_unix_url(const WCHAR *url);
+/* mftransform.cpp: a Titania FFmpeg decoder (compressed `in`) or converter (uncompressed `in`) */
+HRESULT tt_mf_create_transform(IMFMediaType_ *in, IMFTransform_ **out);
+/* runs fn(ctx) on a new Windows thread (it may call Windows-facing functions); false on failure */
+bool tt_mf_thread(void (*fn)(void *), void *ctx);

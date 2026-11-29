@@ -1,0 +1,824 @@
+/*
+ * Media Foundation media sources: the source resolver (MFCreateSourceResolver), file byte streams
+ * (MFCreateFile), presentation and stream descriptors with their media type handlers
+ * (MFCreatePresentationDescriptor, MFCreateStreamDescriptor) and Titania's media source, which
+ * demuxes any container FFmpeg reads (MP4, MKV/WebM, AVI, ASF/WMV, WAV, MP3, Ogg, ...) and delivers
+ * the compressed samples through IMFMediaStream (H.264/HEVC as Annex B, like Windows' sources).
+ * Decoding happens in the transforms the topology loader inserts (src/mftransform.cpp).
+ *
+ * Source protocol (as on Windows): Start queues MENewStream/MEUpdatedStream for each selected stream,
+ * then MESourceStarted (MESourceSeeked when a running source gets a position) and
+ * MEStreamStarted/MEStreamSeeked; each RequestSample is answered with MEMediaSample, and a stream's
+ * end with MEEndOfStream, followed by MEEndOfPresentation once every active stream has ended.
+ */
+#include "mf_ffmpeg.h"
+#include "mf_attr.h"
+#include <deque>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace tt_mfattr;
+
+constexpr HRESULT MF_E_END_OF_STREAM = (HRESULT)0xC00D3E84, MF_E_OPERATION_CANCELLED = (HRESULT)0xC00D36ED;
+enum : DWORD { RES_MEDIASOURCE = 1, RES_BYTESTREAM = 2 };
+enum : DWORD { OBJ_MEDIASOURCE = 0, OBJ_BYTESTREAM = 1, OBJ_INVALID = 2 };
+/* private: identifies Titania's own objects behind an interface pointer */
+TT_GUID(IID_TtMediaSource, 0x7d1d4b62, 0x3c6e, 0x4f0a, 0x9b, 0x51, 0x0e, 0x2f, 0x6a, 0x77, 0x41, 0x01);
+TT_GUID(IID_TtResolverResult, 0x7d1d4b62, 0x3c6e, 0x4f0a, 0x9b, 0x51, 0x0e, 0x2f, 0x6a, 0x77, 0x41, 0x02);
+TT_GUID(IID_TtByteCount, 0x7d1d4b62, 0x3c6e, 0x4f0a, 0x9b, 0x51, 0x0e, 0x2f, 0x6a, 0x77, 0x41, 0x03);
+
+/* ================================================================== descriptors */
+
+namespace {
+
+class TypeHandler final : public tt::Com<TypeHandler, IMFMediaTypeHandler_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<IMFMediaType_ *> types_;
+    IMFMediaType_ *current_ = nullptr;
+public:
+    TypeHandler(DWORD n, IMFMediaType_ **types) { for (DWORD i = 0; i < n; i++) { types_.push_back(types[i]); types[i]->AddRef(); } }
+    ~TypeHandler() { for (auto *t : types_) t->Release(); if (current_) current_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
+    HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) override
+    {
+        if (closest) *closest = nullptr;
+        if (!type) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        for (auto *t : types_) {
+            DWORD f = 0;
+            if (t->IsEqual(type, &f) >= 0 && (f & 7) == 7) return S_OK;   /* major type, subtype and format data */
+        }
+        return MF_E_INVALIDMEDIATYPE;
+    }
+    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)types_.size(); return S_OK; }
+    HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (i >= types_.size()) return MF_E_NO_MORE_TYPES;
+        *type = types_[i]; (*type)->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *type) override
+    {
+        if (!type) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        type->AddRef();
+        if (current_) current_->Release();
+        current_ = type;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (!current_) return MF_E_NOT_INITIALIZED;
+        *type = current_; current_->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI GetMajorType(GUID *major) override
+    {
+        if (!major) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        IMFMediaType_ *t = current_ ? current_ : types_.empty() ? nullptr : types_[0];
+        if (!t) return MF_E_ATTRIBUTENOTFOUND;
+        return t->GetGUID(MF_MT_MAJOR_TYPE, major);
+    }
+};
+
+class StreamDescriptor final : public Attributes<StreamDescriptor, IMFStreamDescriptor_> {
+    DWORD id_;
+    TypeHandler *handler_;
+public:
+    StreamDescriptor(DWORD id, DWORD n, IMFMediaType_ **types) : id_(id), handler_(new TypeHandler(n, types)) {}
+    ~StreamDescriptor() { handler_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFStreamDescriptor }); }
+    HRESULT WINAPI GetStreamIdentifier(DWORD *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
+    HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override { if (!out) return E_POINTER; *out = handler_; handler_->AddRef(); return S_OK; }
+};
+
+class PresentationDescriptor final : public Attributes<PresentationDescriptor, IMFPresentationDescriptor_> {
+    struct Entry { IMFStreamDescriptor_ *sd; bool selected; };
+    std::vector<Entry> streams_;
+public:
+    PresentationDescriptor(DWORD n, IMFStreamDescriptor_ **sds) { for (DWORD i = 0; i < n; i++) { streams_.push_back({ sds[i], false }); sds[i]->AddRef(); } }
+    ~PresentationDescriptor() { for (auto &e : streams_) e.sd->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFPresentationDescriptor }); }
+    HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override { if (!n) return E_POINTER; *n = (DWORD)streams_.size(); return S_OK; }
+    HRESULT WINAPI GetStreamDescriptorByIndex(DWORD i, BOOL *selected, IMFStreamDescriptor_ **out) override
+    {
+        if (!selected || !out) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (i >= streams_.size()) return E_INVALIDARG;
+        *selected = streams_[i].selected;
+        *out = streams_[i].sd; (*out)->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI SelectStream(DWORD i) override { tt::ScopedLock l(lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = true; return S_OK; }
+    HRESULT WINAPI DeselectStream(DWORD i) override { tt::ScopedLock l(lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = false; return S_OK; }
+    HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) override
+    {
+        if (!out) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        std::vector<IMFStreamDescriptor_ *> sds;
+        for (auto &e : streams_) sds.push_back(e.sd);
+        PresentationDescriptor *pd = new PresentationDescriptor((DWORD)sds.size(), sds.data());
+        for (size_t i = 0; i < streams_.size(); i++) pd->streams_[i].selected = streams_[i].selected;
+        CopyAllItems(pd);
+        *out = pd;
+        return S_OK;
+    }
+};
+}   /* namespace */
+
+HRESULT tt_mf_create_stream_descriptor(DWORD id, DWORD n, IMFMediaType_ **types, IMFStreamDescriptor_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!n || !types) return E_INVALIDARG;
+    for (DWORD i = 0; i < n; i++) if (!types[i]) return E_INVALIDARG;
+    *out = new StreamDescriptor(id, n, types);
+    return S_OK;
+}
+HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!n || !sds) return E_INVALIDARG;
+    for (DWORD i = 0; i < n; i++) if (!sds[i]) return E_INVALIDARG;
+    *out = new PresentationDescriptor(n, sds);
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFCreateStreamDescriptor(DWORD id, DWORD n, IMFMediaType_ **types, IMFStreamDescriptor_ **out)
+{ return tt_mf_create_stream_descriptor(id, n, types, out); }
+static WINAPI HRESULT tt_MFCreatePresentationDescriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out)
+{ return tt_mf_create_presentation_descriptor(n, sds, out); }
+
+/* ================================================================== file byte streams */
+
+namespace {
+/* the result object of BeginRead/BeginWrite: the byte count */
+struct IByteCount : tt::IUnknown { ULONG n; };
+class ByteCount final : public tt::Com<ByteCount, IByteCount> {
+public:
+    explicit ByteCount(ULONG c) { n = c; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtByteCount }); }
+};
+HRESULT end_count(IMFAsyncResult_ *r, ULONG *n)
+{
+    if (!r || !n) return E_INVALIDARG;
+    *n = 0;
+    tt::IUnknown *o = nullptr;
+    if (r->GetObject(&o) < 0 || !o) return E_INVALIDARG;
+    IByteCount *c = nullptr;
+    HRESULT hr = o->QueryInterface(IID_TtByteCount, (void **)&c);
+    o->Release();
+    if (hr < 0) return E_INVALIDARG;
+    *n = c->n;
+    c->Release();
+    return r->GetStatus();
+}
+
+class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    int fd_;
+    DWORD access_;
+    QWORD pos_ = 0;
+    HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
+    {
+        ByteCount *c = new ByteCount(n);
+        IMFAsyncResult_ *r;
+        tt_mf_create_async_result(c, cb, state, &r);
+        c->Release();
+        r->SetStatus(hr);
+        tt_mf_invoke(r);
+        r->Release();
+        return S_OK;
+    }
+public:
+    FileStream(int fd, DWORD access) : fd_(fd), access_(access) {}
+    ~FileStream() { if (fd_ >= 0) close(fd_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override
+    {
+        if (!caps) return E_POINTER;
+        *caps = 4 /* SEEKABLE */ | ((access_ & 1) ? 1 /* READABLE */ : 0) | ((access_ & 2) ? 2 /* WRITABLE */ : 0);
+        return S_OK;
+    }
+    HRESULT WINAPI GetLength(QWORD *len) override
+    {
+        if (!len) return E_INVALIDARG;
+        struct stat st;
+        if (fd_ < 0 || fstat(fd_, &st) < 0) return MF_E_SHUTDOWN;
+        *len = (QWORD)st.st_size;
+        return S_OK;
+    }
+    HRESULT WINAPI SetLength(QWORD len) override
+    {
+        if (!(access_ & 2)) return (HRESULT)0x80070005;   /* E_ACCESSDENIED */
+        return ftruncate(fd_, (off_t)len) < 0 ? E_FAIL : S_OK;
+    }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
+    HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
+    HRESULT WINAPI IsEndOfStream(BOOL *eos) override
+    {
+        if (!eos) return E_INVALIDARG;
+        QWORD len = 0;
+        GetLength(&len);
+        tt::ScopedLock l(lock_);
+        *eos = pos_ >= len;
+        return S_OK;
+    }
+    HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
+    {
+        if (!buf) return E_INVALIDARG;
+        if (got) *got = 0;
+        if (!(access_ & 1)) return (HRESULT)0x80070005;
+        tt::ScopedLock l(lock_);
+        ULONG total = 0;
+        while (total < n) {
+            ssize_t r = pread(fd_, buf + total, n - total, (off_t)(pos_ + total));
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) return E_FAIL;
+            if (!r) break;
+            total += (ULONG)r;
+        }
+        pos_ += total;
+        if (got) *got = total;
+        return S_OK;
+    }
+    HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        if (!buf || !cb) return E_INVALIDARG;
+        ULONG got = 0;
+        HRESULT hr = Read(buf, n, &got);
+        return complete(hr, got, cb, state);
+    }
+    HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override { return end_count(r, got); }
+    HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *written) override
+    {
+        if (!buf) return E_INVALIDARG;
+        if (written) *written = 0;
+        if (!(access_ & 2)) return (HRESULT)0x80070005;
+        tt::ScopedLock l(lock_);
+        ULONG total = 0;
+        while (total < n) {
+            ssize_t r = pwrite(fd_, buf + total, n - total, (off_t)(pos_ + total));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return E_FAIL;
+            total += (ULONG)r;
+        }
+        pos_ += total;
+        if (written) *written = total;
+        return S_OK;
+    }
+    HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        if (!buf || !cb) return E_INVALIDARG;
+        ULONG done = 0;
+        HRESULT hr = Write(buf, n, &done);
+        return complete(hr, done, cb, state);
+    }
+    HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *written) override { return end_count(r, written); }
+    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override
+    {
+        (void)flags;
+        tt::ScopedLock l(lock_);
+        LONGLONG base = origin == 0 ? 0 : origin == 1 ? (LONGLONG)pos_ : -1;
+        if (base < 0 || base + off < 0) return E_INVALIDARG;
+        pos_ = (QWORD)(base + off);
+        if (pos) *pos = pos_;
+        return S_OK;
+    }
+    HRESULT WINAPI Flush() override { if (fd_ >= 0 && (access_ & 2)) fdatasync(fd_); return S_OK; }
+    HRESULT WINAPI Close() override { tt::ScopedLock l(lock_); if (fd_ >= 0) close(fd_); fd_ = -1; return S_OK; }
+};
+}   /* namespace */
+
+static HRESULT open_file(const char *path, DWORD access, DWORD mode, IMFByteStream_ **out)
+{
+    int flags = (access & 3) == 3 ? O_RDWR : (access & 2) ? O_WRONLY : O_RDONLY;
+    switch (mode) {
+    case 0: break;                                      /* MF_OPENMODE_FAIL_IF_NOT_EXIST */
+    case 1: flags |= O_CREAT | O_EXCL; break;           /* FAIL_IF_EXIST */
+    case 2: flags |= O_CREAT | O_TRUNC; break;          /* RESET_IF_EXIST */
+    case 3: flags |= O_CREAT; break;                    /* APPEND_IF_EXIST */
+    case 4: unlink(path); flags |= O_CREAT; break;      /* DELETE_IF_EXIST */
+    default: return E_INVALIDARG;
+    }
+    int fd = open(path, flags | O_CLOEXEC, 0644);
+    if (fd < 0) return errno == ENOENT ? (HRESULT)0x80070002 : errno == EEXIST ? (HRESULT)0x80070050 : errno == EACCES ? (HRESULT)0x80070005 : E_FAIL;
+    FileStream *f = new FileStream(fd, access & 3);
+    if (mode == 3) { struct stat st; if (!fstat(fd, &st)) f->SetCurrentPosition((QWORD)st.st_size); }
+    *out = f;
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFCreateFile(DWORD access, DWORD mode, DWORD flags, const WCHAR *url, IMFByteStream_ **out)
+{
+    (void)flags;
+    if (!url || !out) return E_POINTER;
+    *out = nullptr;
+    if (!(access & 3) || access > 3) return E_INVALIDARG;
+    char *path = tt_mf_unix_url(url);
+    HRESULT hr = open_file(path, access, mode, out);
+    free(path);
+    return hr;
+}
+
+/* ================================================================== the media source */
+
+#ifdef TT_HAVE_FFMPEG
+namespace {
+class MediaSource;
+struct IOrigin : IMFMediaSource_ { MediaSource *self; };
+
+class SourceStream final : public EventGen<SourceStream, IMFMediaStream_> {
+public:
+    MediaSource *source = nullptr;   /* a reference until the source shuts down */
+    IMFStreamDescriptor_ *sd = nullptr;
+    int av_index = 0;
+    AVStream *st = nullptr;
+    TtAvAnnexB annexb;
+    bool active = false, was_active = false, eos = false;
+    std::deque<AVPacket *> packets;
+    std::deque<tt::IUnknown *> requests;   /* tokens (nullptr allowed) */
+    ~SourceStream();
+    void clear()
+    {
+        for (AVPacket *p : packets) av.av_packet_free(&p);
+        packets.clear();
+        for (auto *t : requests) if (t) t->Release();
+        requests.clear();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaStream }); }
+    HRESULT WINAPI GetMediaSource(IMFMediaSource_ **out) override;
+    HRESULT WINAPI GetStreamDescriptor(IMFStreamDescriptor_ **out) override
+    {
+        if (!out) return E_POINTER;
+        if (!source) return MF_E_SHUTDOWN;
+        *out = sd; sd->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI RequestSample(tt::IUnknown *token) override;
+    void shutdown() { queue_->Shutdown(); }
+};
+
+class MediaSource final : public EventGen<MediaSource, IOrigin> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    enum State { STOPPED, STARTED, PAUSED, SHUTDOWN } state_ = STOPPED;
+    std::string url_;
+    IMFByteStream_ *bytes_ = nullptr;
+    AVFormatContext *fmt_ = nullptr;
+    AVIOContext *io_ = nullptr;
+    std::vector<SourceStream *> streams_;
+    IMFPresentationDescriptor_ *pd_ = nullptr;
+    bool demux_eof_ = false, rewind_ = false, worker_ = false, ended_ = false;
+
+    MediaSource() { self = this; }
+    ~MediaSource()
+    {
+        for (auto *s : streams_) { s->clear(); s->Release(); }
+        if (pd_) pd_->Release();
+        tt_av_close(&fmt_, &io_);
+        if (bytes_) bytes_->Release();
+    }
+    HRESULT open(const char *url, IMFByteStream_ *bs)
+    {
+        if (!tt_av_load()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        if (url) url_ = url;
+        if (bs) { bytes_ = bs; bs->AddRef(); }
+        HRESULT hr = tt_av_open(url, bs, &fmt_, &io_);
+        if (hr < 0) return hr;
+        std::vector<IMFStreamDescriptor_ *> sds;
+        std::vector<unsigned> ids;
+        bool ids_ok = true;
+        for (unsigned i = 0; i < fmt_->nb_streams; i++) {
+            AVStream *st = fmt_->streams[i];
+            if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO && st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
+            for (unsigned id : ids) if (id == (unsigned)st->id) ids_ok = false;
+            if (st->id <= 0) ids_ok = false;
+            ids.push_back((unsigned)st->id);
+        }
+        for (unsigned i = 0, n = 0; i < fmt_->nb_streams; i++) {
+            AVStream *st = fmt_->streams[i];
+            AVCodecParameters *cp = st->codecpar;
+            if (cp->codec_type != AVMEDIA_TYPE_VIDEO && cp->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
+            SourceStream *s = new SourceStream;
+            s->av_index = (int)i; s->st = st;
+            s->annexb.init(cp->codec_id, cp->extradata, cp->extradata_size);
+            IMFMediaType_ *t = tt_av_native_type(st, &s->annexb);
+            DWORD id = ids_ok ? (DWORD)st->id : n;   /* MP4 track IDs, like Windows' MPEG-4 source */
+            tt_mf_create_stream_descriptor(id, 1, &t, &s->sd);
+            IMFMediaTypeHandler_ *h;
+            s->sd->GetMediaTypeHandler(&h);
+            h->SetCurrentMediaType(t);
+            h->Release();
+            t->Release();
+            streams_.push_back(s);
+            sds.push_back(s->sd);
+            n++;
+        }
+        if (streams_.empty()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd_);
+        bool have_video = false, have_audio = false;   /* the first stream of each type plays */
+        for (size_t i = 0; i < streams_.size(); i++) {
+            bool video = streams_[i]->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+            bool &have = video ? have_video : have_audio;
+            if (!have) { pd_->SelectStream((DWORD)i); have = true; }
+        }
+        if (fmt_->duration != AV_NOPTS_VALUE) pd_->SetUINT64(MF_PD_DURATION, (ULONGLONG)fmt_->duration * 10);
+        QWORD size = 0;
+        struct stat st;
+        if (bs && bs->GetLength(&size) >= 0) pd_->SetUINT64(MF_PD_TOTAL_FILE_SIZE, size);
+        else if (url && !stat(url, &st)) pd_->SetUINT64(MF_PD_TOTAL_FILE_SIZE, (ULONGLONG)st.st_size);
+        if (fmt_->iformat && fmt_->iformat->mime_type) {
+            std::string m = fmt_->iformat->mime_type;
+            m = m.substr(0, m.find(','));
+            WCHAR *w = tt_u2w(m.c_str(), -1);
+            pd_->SetString(MF_PD_MIME_TYPE, w);
+            free(w);
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource, &IID_TtMediaSource });
+    }
+    HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return queue_->GetEvent(flags, ev); }
+    HRESULT WINAPI GetCharacteristics(DWORD *caps) override
+    {
+        if (!caps) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        *caps = 4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) || !fmt_->pb ? 2 /* CAN_SEEK */ : 0);
+        return S_OK;
+    }
+    HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        return pd_->Clone(out);
+    }
+    SourceStream *by_id(DWORD id)
+    {
+        for (auto *s : streams_) { DWORD x; s->sd->GetStreamIdentifier(&x); if (x == id) return s; }
+        return nullptr;
+    }
+    void seek(LONGLONG t)
+    {
+        av.av_seek_frame(fmt_, -1, t / 10, AVSEEK_FLAG_BACKWARD);
+        for (auto *s : streams_) { for (AVPacket *p : s->packets) av.av_packet_free(&p); s->packets.clear(); s->eos = false; }
+        demux_eof_ = false; ended_ = false;
+    }
+    HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
+    {
+        static const GUID null = {};
+        if (!pd) return E_INVALIDARG;
+        if (format && !guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
+        if (pos && pos->vt != VT_EMPTY && pos->vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        bool has_pos = pos && pos->vt == VT_I8;
+        LONGLONG start = has_pos ? pos->hVal : 0;
+        if (has_pos && start < 0) return E_INVALIDARG;
+        State was = state_;
+        bool seeked = has_pos && was != STOPPED;
+        if (has_pos || (was == STOPPED && rewind_)) seek(start);
+        rewind_ = false;
+        DWORD n = 0;
+        pd->GetStreamDescriptorCount(&n);
+        for (auto *s : streams_) s->was_active = s->active, s->active = false;
+        for (DWORD i = 0; i < n; i++) {
+            BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
+            if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
+            DWORD id = 0; sd->GetStreamIdentifier(&id); sd->Release();
+            SourceStream *s = by_id(id);
+            if (s && sel) s->active = true;
+        }
+        for (auto *s : streams_) {
+            if (!s->active) { s->clear(); continue; }
+            if (was == STOPPED) s->eos = false;
+            event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s));   /* on the source's queue */
+        }
+        state_ = STARTED;
+        PROPVARIANT v; memset(&v, 0, sizeof v);
+        if (has_pos || was == STOPPED) { v.vt = VT_I8; v.hVal = start; }
+        event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
+        for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
+        kick();
+        return S_OK;
+    }
+    HRESULT WINAPI Stop() override
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        state_ = STOPPED;
+        rewind_ = true;
+        for (auto *s : streams_) if (s->active) { s->clear(); s->event(MEStreamStopped); }
+        event(MESourceStopped);
+        return S_OK;
+    }
+    HRESULT WINAPI Pause() override
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        if (state_ != STARTED) return MF_E_INVALID_STATE_TRANSITION;
+        state_ = PAUSED;
+        for (auto *s : streams_) if (s->active) s->event(MEStreamPaused);
+        event(MESourcePaused);
+        return S_OK;
+    }
+    HRESULT WINAPI Shutdown() override
+    {
+        std::vector<SourceStream *> streams;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            state_ = SHUTDOWN;
+            queue_->Shutdown();
+            streams = streams_;
+            for (auto *s : streams) { s->clear(); s->shutdown(); }
+        }
+        for (auto *s : streams) if (s->source) { s->source = nullptr; Release(); }
+        return S_OK;
+    }
+
+    /* ---- sample delivery (a work queue item while there are requests) ---- */
+    void kick()
+    {
+        if (worker_ || state_ != STARTED) return;
+        for (auto *s : streams_) if (s->active && !s->requests.empty()) { worker_ = true; AddRef(); tt_mf_queue_work(worker, this); return; }
+    }
+    void demux()
+    {
+        AVPacket *p = av.av_packet_alloc();
+        if (av.av_read_frame(fmt_, p) < 0) { av.av_packet_free(&p); demux_eof_ = true; return; }
+        for (auto *s : streams_)
+            if (s->av_index == p->stream_index && s->active && !s->eos) { s->packets.push_back(p); return; }
+        av.av_packet_free(&p);
+    }
+    /* answers the first request of `s`; false when nothing could be done */
+    void deliver(SourceStream *s)
+    {
+        while (s->packets.empty() && !demux_eof_) demux();
+        tt::IUnknown *token = s->requests.front();
+        s->requests.pop_front();
+        if (s->packets.empty()) {
+            if (token) token->Release();
+            for (auto *t : s->requests) if (t) t->Release();
+            s->requests.clear();
+            s->eos = true;
+            s->event(MEEndOfStream);
+            bool all = true;
+            for (auto *x : streams_) if (x->active && !x->eos) all = false;
+            if (all && !ended_) { ended_ = true; event(MEEndOfPresentation); }
+            return;
+        }
+        AVPacket *p = s->packets.front(); s->packets.pop_front();
+        AVRational tb = s->st->time_base;
+        LONGLONG ts = tt_av_to_100ns(p->pts != AV_NOPTS_VALUE ? p->pts : p->dts, tb);
+        bool key = p->flags & AV_PKT_FLAG_KEY;
+        IMFSample_ *smp;
+        if (s->annexb.nal_len) {
+            std::vector<uint8_t> nal;
+            s->annexb.convert(p->data, p->size, &nal, key);
+            tt_av_sample(nal.data(), nal.size(), ts, tt_av_to_100ns(p->duration, tb), &smp);
+        } else tt_av_sample(p->data, (size_t)p->size, ts, tt_av_to_100ns(p->duration, tb), &smp);
+        av.av_packet_free(&p);
+        if (key) smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
+        if (token) { smp->SetUnknown(MFSampleExtension_Token, token); token->Release(); }
+        s->event_unk(MEMediaSample, smp);
+        smp->Release();
+    }
+    static void worker(void *p)
+    {
+        MediaSource *src = (MediaSource *)p;
+        for (;;) {
+            tt::ScopedLock l(src->lock_);
+            SourceStream *s = nullptr;
+            if (src->state_ == STARTED)
+                for (auto *x : src->streams_) if (x->active && !x->requests.empty()) { s = x; break; }
+            if (!s) { src->worker_ = false; break; }
+            src->deliver(s);
+        }
+        src->Release();
+    }
+};
+
+SourceStream::~SourceStream() { clear(); if (sd) sd->Release(); }
+HRESULT WINAPI SourceStream::GetMediaSource(IMFMediaSource_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    MediaSource *src = source;
+    if (!src) return MF_E_SHUTDOWN;
+    *out = src; src->AddRef();
+    return S_OK;
+}
+HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
+{
+    MediaSource *src = source;
+    if (!src) return MF_E_SHUTDOWN;
+    tt::ScopedLock l(src->lock_);
+    if (src->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
+    if (!active || src->state_ == MediaSource::STOPPED) return MF_E_MEDIA_SOURCE_WRONGSTATE;
+    if (eos) return MF_E_END_OF_STREAM;
+    if (token) token->AddRef();
+    requests.push_back(token);
+    src->kick();
+    return S_OK;
+}
+}   /* namespace */
+
+static HRESULT create_source(const char *url, IMFByteStream_ *bs, IMFMediaSource_ **out)
+{
+    MediaSource *src = new MediaSource;
+    HRESULT hr = src->open(url, bs);
+    if (hr < 0) { src->Shutdown(); src->Release(); return hr; }
+    for (auto *s : src->streams_) { s->source = src; src->AddRef(); }
+    *out = src;
+    return S_OK;
+}
+bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
+{
+    *url = nullptr; *bs = nullptr;
+    IOrigin *o = nullptr;
+    if (source->QueryInterface(IID_TtMediaSource, (void **)&o) < 0) return false;
+    MediaSource *src = o->self;
+    if (src->bytes_) { *bs = src->bytes_; src->bytes_->AddRef(); }
+    else *url = strdup(src->url_.c_str());
+    o->Release();
+    return true;
+}
+#else
+static HRESULT create_source(const char *, IMFByteStream_ *, IMFMediaSource_ **) { return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
+bool tt_mf_source_origin(tt::IUnknown *, char **url, IMFByteStream_ **bs) { *url = nullptr; *bs = nullptr; return false; }
+#endif
+
+/* ================================================================== the source resolver */
+
+namespace {
+struct IResolverResult : tt::IUnknown { DWORD type; tt::IUnknown *object; bool cancelled; };
+class ResolverResult final : public tt::Com<ResolverResult, IResolverResult> {
+public:
+    ResolverResult() { type = OBJ_INVALID; object = nullptr; cancelled = false; }
+    ~ResolverResult() { if (object) object->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtResolverResult }); }
+};
+
+HRESULT resolve_url(const WCHAR *url, DWORD flags, DWORD *type, tt::IUnknown **out)
+{
+    if ((flags & RES_MEDIASOURCE) && (flags & RES_BYTESTREAM)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
+    if (!(flags & (RES_MEDIASOURCE | RES_BYTESTREAM))) return E_INVALIDARG;
+    char *u = tt_mf_unix_url(url);
+    const char *scheme_end = strstr(u, "://");
+    bool network = scheme_end && strncmp(u, "file://", 7);
+    if (network) {
+        static const char *const schemes[] = { "http", "https", "rtsp", "rtmp", "mms", nullptr };
+        bool ok = false;
+        for (int i = 0; schemes[i]; i++) if ((size_t)(scheme_end - u) == strlen(schemes[i]) && !strncasecmp(u, schemes[i], strlen(schemes[i]))) ok = true;
+        if (!ok || (flags & RES_BYTESTREAM)) { free(u); return MF_E_UNSUPPORTED_SCHEME; }
+    }
+    HRESULT hr;
+    if (flags & RES_BYTESTREAM) {
+        IMFByteStream_ *bs = nullptr;
+        hr = open_file(u, (flags & 0x20000 /* MF_RESOLUTION_WRITE */) ? 3 : 1, 0, &bs);
+        if (hr >= 0) { *type = OBJ_BYTESTREAM; *out = bs; }
+    } else {
+        IMFMediaSource_ *src = nullptr;
+        if (!network && access(u, F_OK) < 0) hr = (HRESULT)0x80070002;
+        else hr = create_source(u, nullptr, &src);
+        if (hr >= 0) { *type = OBJ_MEDIASOURCE; *out = src; }
+    }
+    free(u);
+    return hr;
+}
+HRESULT resolve_bytestream(IMFByteStream_ *bs, DWORD flags, DWORD *type, tt::IUnknown **out)
+{
+    if ((flags & RES_MEDIASOURCE) && (flags & RES_BYTESTREAM)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
+    if (!(flags & RES_MEDIASOURCE)) return E_INVALIDARG;
+    QWORD pos = 0;
+    bs->GetCurrentPosition(&pos);
+    IMFMediaSource_ *src = nullptr;
+    HRESULT hr = create_source(nullptr, bs, &src);
+    if (hr < 0) { bs->SetCurrentPosition(pos); return hr; }
+    *type = OBJ_MEDIASOURCE; *out = src;
+    return S_OK;
+}
+
+class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> {
+    struct Job { SourceResolver *self; WCHAR *url; IMFByteStream_ *bs; DWORD flags; ResolverResult *res; IMFAsyncCallback_ *cb; tt::IUnknown *state; };
+    static void run(void *p)
+    {
+        Job *j = (Job *)p;
+        HRESULT hr;
+        DWORD type = OBJ_INVALID; tt::IUnknown *obj = nullptr;
+        hr = j->bs ? resolve_bytestream(j->bs, j->flags, &type, &obj) : resolve_url(j->url, j->flags, &type, &obj);
+        if (j->res->cancelled) { if (obj) { IMFMediaSource_ *s; if (obj->QueryInterface(IID_IMFMediaSource, (void **)&s) >= 0) { s->Shutdown(); s->Release(); } obj->Release(); } obj = nullptr; hr = MF_E_OPERATION_CANCELLED; }
+        j->res->type = type; j->res->object = obj;
+        IMFAsyncResult_ *r;
+        tt_mf_create_async_result(j->res, j->cb, j->state, &r);
+        r->SetStatus(hr);
+        tt_mf_invoke(r);
+        r->Release();
+        j->res->Release(); j->cb->Release();
+        if (j->state) j->state->Release();
+        if (j->bs) j->bs->Release();
+        free(j->url);
+        j->self->Release();
+        delete j;
+    }
+    HRESULT begin(const WCHAR *url, IMFByteStream_ *bs, DWORD flags, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state)
+    {
+        if (cancel) *cancel = nullptr;
+        if (!cb) return E_POINTER;
+        ResolverResult *res = new ResolverResult;
+        WCHAR *copy = nullptr;
+        if (url) { size_t n = (tt_wcslen(url) + 1) * sizeof(WCHAR); copy = (WCHAR *)malloc(n); memcpy(copy, url, n); }
+        Job *j = new Job{ this, copy, bs, flags, res, cb, state };
+        AddRef(); cb->AddRef(); if (state) state->AddRef(); if (bs) bs->AddRef();
+        if (cancel) { *cancel = res; res->AddRef(); }
+        tt_mf_queue_work(run, j);
+        return S_OK;
+    }
+    static HRESULT end(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out)
+    {
+        if (!result || !type || !out) return E_POINTER;
+        *out = nullptr; *type = OBJ_INVALID;
+        tt::IUnknown *o = nullptr;
+        if (result->GetObject(&o) < 0 || !o) return E_INVALIDARG;
+        IResolverResult *r = nullptr;
+        HRESULT hr = o->QueryInterface(IID_TtResolverResult, (void **)&r);
+        o->Release();
+        if (hr < 0) return E_INVALIDARG;
+        hr = result->GetStatus();
+        if (hr >= 0 && r->object) { *type = r->type; *out = r->object; r->object = nullptr; }
+        r->Release();
+        return hr;
+    }
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSourceResolver }); }
+    HRESULT WINAPI CreateObjectFromURL(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) override
+    {
+        (void)props;
+        if (!url || !type || !out) return E_POINTER;
+        *out = nullptr; *type = OBJ_INVALID;
+        return resolve_url(url, flags, type, out);
+    }
+    HRESULT WINAPI CreateObjectFromByteStream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) override
+    {
+        (void)url; (void)props;
+        if (!bs || !type || !out) return E_POINTER;
+        *out = nullptr; *type = OBJ_INVALID;
+        return resolve_bytestream(bs, flags, type, out);
+    }
+    HRESULT WINAPI BeginCreateObjectFromURL(const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        (void)props;
+        if (!url) return E_POINTER;
+        return begin(url, nullptr, flags, cancel, cb, state);
+    }
+    HRESULT WINAPI EndCreateObjectFromURL(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out) override { return end(result, type, out); }
+    HRESULT WINAPI BeginCreateObjectFromByteStream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        (void)url; (void)props;
+        if (!bs) return E_POINTER;
+        return begin(nullptr, bs, flags, cancel, cb, state);
+    }
+    HRESULT WINAPI EndCreateObjectFromByteStream(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out) override { return end(result, type, out); }
+    HRESULT WINAPI CancelObjectCreation(tt::IUnknown *cancel) override
+    {
+        if (!cancel) return E_POINTER;
+        IResolverResult *r = nullptr;
+        if (cancel->QueryInterface(IID_TtResolverResult, (void **)&r) < 0) return E_INVALIDARG;
+        r->cancelled = true;
+        r->Release();
+        return S_OK;
+    }
+};
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateSourceResolver(IMFSourceResolver_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = new SourceResolver;
+    return S_OK;
+}
+static HRESULT create_resolver(const GUID &iid, void **out)
+{
+    SourceResolver *r = new SourceResolver;
+    HRESULT hr = r->QueryInterface(iid, out);
+    r->Release();
+    return hr;
+}
+TT_COM_CLASS(MFSourceResolver, CLSID_MFSourceResolver, create_resolver)
+
+TT_EXPORTS("mfplat", mfplat_source,
+    TT_X(MFCreateSourceResolver), TT_X(MFCreateFile), TT_X(MFCreatePresentationDescriptor), TT_X(MFCreateStreamDescriptor))

@@ -1,0 +1,377 @@
+/*
+ * FFmpeg for Media Foundation: run-time loading and the helpers in src/mf_ffmpeg.h.
+ */
+#include "mf_ffmpeg.h"
+#ifdef TT_HAVE_FFMPEG
+#include <dlfcn.h>
+#include <pthread.h>
+
+static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
+
+#define STR_(x) #x
+#define STR(x) STR_(x)
+TtAv av;
+static pthread_once_t av_once = PTHREAD_ONCE_INIT;
+static void av_load()
+{
+    void *avu = dlopen("libavutil.so." STR(LIBAVUTIL_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+    void *avc = dlopen("libavcodec.so." STR(LIBAVCODEC_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+    void *avf = dlopen("libavformat.so." STR(LIBAVFORMAT_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+    void *sws = dlopen("libswscale.so." STR(LIBSWSCALE_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+    void *swr = dlopen("libswresample.so." STR(LIBSWRESAMPLE_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+    if (!avu || !avc || !avf || !sws || !swr) { TT_TRACE("mf: FFmpeg libraries not found\n"); return; }
+    bool all = true;
+#define LOAD(lib, fn) av.fn = (decltype(av.fn))dlsym(lib, #fn); if (!av.fn) { TT_TRACE("mf: no %s\n", #fn); all = false; }
+    TT_AV_FUNCS(LOAD)
+#undef LOAD
+    if (all && !tt_debug) av.av_log_set_level(AV_LOG_ERROR);   /* FFmpeg warnings are not the app's output */
+    av.ok = all;
+}
+bool tt_av_load(void) { pthread_once(&av_once, av_load); return av.ok; }
+
+/* ---- containers ---- */
+static int io_read(void *opaque, uint8_t *buf, int n)
+{
+    ULONG got = 0;
+    HRESULT hr = ((IMFByteStream_ *)opaque)->Read(buf, (ULONG)n, &got);
+    if (hr < 0) return AVERROR(EIO);
+    return got ? (int)got : AVERROR_EOF;
+}
+static int64_t io_seek(void *opaque, int64_t off, int whence)
+{
+    IMFByteStream_ *b = (IMFByteStream_ *)opaque;
+    QWORD len = 0, pos = 0;
+    if (whence & AVSEEK_SIZE) return b->GetLength(&len) >= 0 ? (int64_t)len : -1;
+    whence &= ~AVSEEK_FORCE;
+    if (whence == SEEK_CUR) { b->GetCurrentPosition(&pos); off += (int64_t)pos; }
+    else if (whence == SEEK_END) { if (b->GetLength(&len) < 0) return -1; off += (int64_t)len; }
+    if (off < 0 || b->SetCurrentPosition((QWORD)off) < 0) return -1;
+    return off;
+}
+HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, AVIOContext **io)
+{
+    *fmt = av.avformat_alloc_context();
+    *io = nullptr;
+    if (bs) {
+        bs->SetCurrentPosition(0);   /* the container starts at the beginning, wherever the stream was left */
+        unsigned char *buf = (unsigned char *)av.av_malloc(65536);
+        *io = av.avio_alloc_context(buf, 65536, 0, bs, io_read, nullptr, io_seek);
+        (*fmt)->pb = *io;
+    }
+    int r = av.avformat_open_input(fmt, bs ? nullptr : url, nullptr, nullptr);   /* frees *fmt on failure */
+    if (r < 0) { *fmt = nullptr; return r == AVERROR(ENOENT) ? (HRESULT)0x80070002 : MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
+    if (av.avformat_find_stream_info(*fmt, nullptr) < 0) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    return S_OK;
+}
+void tt_av_close(AVFormatContext **fmt, AVIOContext **io)
+{
+    if (*fmt) av.avformat_close_input(fmt);
+    if (*io) { av.av_free((*io)->buffer); av.avio_context_free(io); }
+}
+
+/* ---- codecs <-> media types ---- */
+static GUID fourcc_type(uint32_t fcc) { GUID g = MFVideoFormat_H264; g.d1 = fcc; return g; }
+static const struct { AVCodecID id; const GUID *sub; } video_codecs[] = {
+    { AV_CODEC_ID_H264, &MFVideoFormat_H264 }, { AV_CODEC_ID_HEVC, &MFVideoFormat_HEVC }, { AV_CODEC_ID_MPEG4, &MFVideoFormat_MP4V },
+    { AV_CODEC_ID_VP8, &MFVideoFormat_VP80 }, { AV_CODEC_ID_VP9, &MFVideoFormat_VP90 }, { AV_CODEC_ID_AV1, &MFVideoFormat_AV1 },
+    { AV_CODEC_ID_WMV3, &MFVideoFormat_WMV3 }, { AV_CODEC_ID_MPEG2VIDEO, &MFVideoFormat_MPEG2 }, { AV_CODEC_ID_MJPEG, &MFVideoFormat_MJPG },
+};
+static const struct { AVCodecID id; const GUID *sub; } audio_codecs[] = {
+    { AV_CODEC_ID_AAC, &MFAudioFormat_AAC }, { AV_CODEC_ID_MP3, &MFAudioFormat_MP3 }, { AV_CODEC_ID_FLAC, &MFAudioFormat_FLAC },
+    { AV_CODEC_ID_OPUS, &MFAudioFormat_Opus }, { AV_CODEC_ID_VORBIS, &MFAudioFormat_Vorbis }, { AV_CODEC_ID_WMAV2, &MFAudioFormat_WMAudioV8 },
+};
+GUID tt_av_video_subtype(AVCodecID id, uint32_t tag)
+{
+    if (id == AV_CODEC_ID_MPEG1VIDEO) id = AV_CODEC_ID_MPEG2VIDEO;
+    for (auto &c : video_codecs) if (c.id == id) return *c.sub;
+    return fourcc_type(tag ? tag : 0x3f3f3f3f /* '????' */);
+}
+GUID tt_av_audio_subtype(AVCodecID id, int *bits)
+{
+    *bits = 0;
+    switch (id) {
+    case AV_CODEC_ID_MP2: return MFAudioFormat_MP3;
+    case AV_CODEC_ID_WMAV1: return MFAudioFormat_WMAudioV8;
+    case AV_CODEC_ID_PCM_S16LE: *bits = 16; return MFAudioFormat_PCM;
+    case AV_CODEC_ID_PCM_U8: *bits = 8; return MFAudioFormat_PCM;
+    case AV_CODEC_ID_PCM_S24LE: *bits = 24; return MFAudioFormat_PCM;
+    case AV_CODEC_ID_PCM_S32LE: *bits = 32; return MFAudioFormat_PCM;
+    case AV_CODEC_ID_PCM_F32LE: *bits = 32; return MFAudioFormat_Float;
+    default: break;
+    }
+    for (auto &c : audio_codecs) if (c.id == id) return *c.sub;
+    GUID g = MFAudioFormat_PCM; g.d1 = 0xFFFF; return g;
+}
+AVCodecID tt_av_codec_of(const GUID &major, const GUID &sub)
+{
+    if (guid_eq(major, MFMediaType_Video)) { for (auto &c : video_codecs) if (guid_eq(*c.sub, sub)) return c.id; }
+    else if (guid_eq(major, MFMediaType_Audio)) {
+        for (auto &c : audio_codecs) if (guid_eq(*c.sub, sub)) return c.id;
+        GUID mp3_mpeg = MFAudioFormat_PCM; mp3_mpeg.d1 = 0x50;   /* MFAudioFormat_MPEG (MPEG-1 layer 1/2) */
+        if (guid_eq(sub, mp3_mpeg)) return AV_CODEC_ID_MP2;
+        GUID wma9 = MFAudioFormat_PCM; wma9.d1 = 0x162;           /* MFAudioFormat_WMAudioV9 */
+        if (guid_eq(sub, wma9)) return AV_CODEC_ID_WMAPRO;
+    }
+    return AV_CODEC_ID_NONE;
+}
+AVPixelFormat tt_av_pixel_format(const GUID &sub, bool *swap_uv)
+{
+    *swap_uv = false;
+    if (guid_eq(sub, MFVideoFormat_RGB32)) return AV_PIX_FMT_BGR0;
+    if (guid_eq(sub, MFVideoFormat_ARGB32)) return AV_PIX_FMT_BGRA;
+    if (guid_eq(sub, MFVideoFormat_RGB24)) return AV_PIX_FMT_BGR24;
+    if (guid_eq(sub, MFVideoFormat_NV12)) return AV_PIX_FMT_NV12;
+    if (guid_eq(sub, MFVideoFormat_YUY2)) return AV_PIX_FMT_YUYV422;
+    if (guid_eq(sub, MFVideoFormat_I420) || guid_eq(sub, MFVideoFormat_IYUV)) return AV_PIX_FMT_YUV420P;
+    if (guid_eq(sub, MFVideoFormat_YV12)) { *swap_uv = true; return AV_PIX_FMT_YUV420P; }
+    return AV_PIX_FMT_NONE;
+}
+
+/* ---- Annex B ---- */
+static const uint8_t start_code[4] = { 0, 0, 0, 1 };
+static void put_nal(std::vector<uint8_t> *out, const uint8_t *p, size_t n) { out->insert(out->end(), start_code, start_code + 4); out->insert(out->end(), p, p + n); }
+void TtAvAnnexB::init(AVCodecID id, const uint8_t *e, int size)
+{
+    nal_len = 0; header.clear();
+    if (!e || size <= 0) return;
+    if (e[0] != 1) { header.assign(e, e + size); return; }   /* already Annex B */
+    int i;
+    if (id == AV_CODEC_ID_H264 && size >= 7) {
+        nal_len = (e[4] & 3) + 1;
+        i = 5;
+        for (int set = 0; set < 2 && i < size; set++) {
+            int n = set ? e[i] : e[i] & 0x1f;
+            i++;
+            while (n-- > 0 && i + 2 <= size) {
+                int len = e[i] << 8 | e[i + 1];
+                i += 2;
+                if (i + len > size) break;
+                put_nal(&header, e + i, (size_t)len);
+                i += len;
+            }
+        }
+    } else if (id == AV_CODEC_ID_HEVC && size >= 23) {
+        nal_len = (e[21] & 3) + 1;
+        int arrays = e[22];
+        i = 23;
+        while (arrays-- > 0 && i + 3 <= size) {
+            int n = e[i + 1] << 8 | e[i + 2];
+            i += 3;
+            while (n-- > 0 && i + 2 <= size) {
+                int len = e[i] << 8 | e[i + 1];
+                i += 2;
+                if (i + len > size) break;
+                put_nal(&header, e + i, (size_t)len);
+                i += len;
+            }
+        }
+    }
+}
+void TtAvAnnexB::convert(const uint8_t *p, int n, std::vector<uint8_t> *out, bool key) const
+{
+    out->clear();
+    if (!nal_len) { out->assign(p, p + n); return; }
+    if (key) out->insert(out->end(), header.begin(), header.end());   /* parameter sets before each IDR frame */
+    int i = 0;
+    while (i + nal_len <= n) {
+        uint32_t len = 0;
+        for (int k = 0; k < nal_len; k++) len = len << 8 | p[i + k];
+        i += nal_len;
+        if (len > (uint32_t)(n - i)) break;
+        put_nal(out, p + i, len);
+        i += (int)len;
+    }
+}
+
+IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb)
+{
+    AVCodecParameters *cp = st->codecpar;
+    IMFMediaType_ *t;
+    tt_mf_create_media_type(&t);
+    if (cp->codec_type == AVMEDIA_TYPE_VIDEO) {
+        GUID sub = tt_av_video_subtype(cp->codec_id, cp->codec_tag);
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        t->SetGUID(MF_MT_SUBTYPE, sub);
+        t->SetUINT64(MF_MT_FRAME_SIZE, (ULONGLONG)cp->width << 32 | (UINT)cp->height);
+        AVRational fr = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
+        if (fr.num && fr.den) t->SetUINT64(MF_MT_FRAME_RATE, (ULONGLONG)fr.num << 32 | (UINT)fr.den);
+        AVRational par = cp->sample_aspect_ratio.num ? cp->sample_aspect_ratio : AVRational{ 1, 1 };
+        t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)par.num << 32 | (UINT)par.den);
+        t->SetUINT32(MF_MT_INTERLACE_MODE, 2 /* MFVideoInterlace_Progressive */);
+        if (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC) {
+            if (annexb && !annexb->header.empty()) t->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, annexb->header.data(), (UINT)annexb->header.size());
+            if (cp->profile > 0) t->SetUINT32(MF_MT_MPEG2_PROFILE, (UINT)cp->profile);
+            if (cp->level > 0) t->SetUINT32(MF_MT_MPEG2_LEVEL, (UINT)cp->level);
+        } else if (cp->extradata_size) t->SetBlob(MF_MT_USER_DATA, cp->extradata, (UINT)cp->extradata_size);
+    } else {
+        int bits;
+        GUID sub = tt_av_audio_subtype(cp->codec_id, &bits);
+        UINT ch = (UINT)cp->ch_layout.nb_channels;
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        t->SetGUID(MF_MT_SUBTYPE, sub);
+        t->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
+        t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT)cp->sample_rate);
+        if (bits) {
+            t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, (UINT)bits);
+            t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)(bits / 8 * ch));
+            t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT)(bits / 8 * ch * cp->sample_rate));
+            t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        } else if (cp->codec_id == AV_CODEC_ID_AAC) {
+            /* Windows' layout: the HEAACWAVEINFO fields after WAVEFORMATEX, then AudioSpecificConfig */
+            std::vector<uint8_t> ud(12, 0);
+            ud[2] = 0xFE;   /* wAudioProfileLevelIndication: unknown */
+            ud.insert(ud.end(), cp->extradata, cp->extradata + cp->extradata_size);
+            t->SetBlob(MF_MT_USER_DATA, ud.data(), (UINT)ud.size());
+            t->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+            t->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0xFE);
+            t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+            if (cp->bit_rate) t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT)(cp->bit_rate / 8));
+        } else {
+            if (cp->extradata_size) t->SetBlob(MF_MT_USER_DATA, cp->extradata, (UINT)cp->extradata_size);
+            if (cp->block_align) t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)cp->block_align);
+            if (cp->bit_rate) t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT)(cp->bit_rate / 8));
+        }
+    }
+    if (cp->bit_rate) t->SetUINT32(MF_MT_AVG_BITRATE, (UINT)cp->bit_rate);
+    return t;
+}
+
+/* ---- uncompressed output ---- */
+void TtAvOut::reset()
+{
+    if (sws) { av.sws_freeContext(sws); sws = nullptr; }
+    if (swr) av.swr_free(&swr);
+    sws_fmt = -1;
+    next_ts = -1;
+}
+
+HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o, IMFMediaType_ **full)
+{
+    *full = nullptr;
+    GUID major, sub, nmajor;
+    if (want->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || want->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+    if (native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor) < 0 || !guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+    IMFMediaType_ *t;
+    tt_mf_create_media_type(&t);
+    want->CopyAllItems(t);
+    o->reset();
+    if (guid_eq(major, MFMediaType_Video)) {
+        bool swap;
+        AVPixelFormat pix = tt_av_pixel_format(sub, &swap);
+        if (pix == AV_PIX_FMT_NONE) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        ULONGLONG fs = 0, v;
+        if ((t->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !fs) && native->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) t->SetUINT64(MF_MT_FRAME_SIZE, fs);
+        UINT w = (UINT)(fs >> 32), h = (UINT)fs;
+        if (!w || !h) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        if (t->GetUINT64(MF_MT_FRAME_RATE, &v) < 0 && native->GetUINT64(MF_MT_FRAME_RATE, &v) >= 0) t->SetUINT64(MF_MT_FRAME_RATE, v);
+        if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &v) < 0) t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)1 << 32 | 1);
+        UINT size = (UINT)av.av_image_get_buffer_size(pix, (int)w, (int)h, 1);
+        int lines[4]; av.av_image_fill_linesizes(lines, pix, (int)w);
+        t->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT)lines[0]);
+        t->SetUINT32(MF_MT_SAMPLE_SIZE, size);
+        t->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+        t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        t->SetUINT32(MF_MT_INTERLACE_MODE, 2);
+        o->video = true; o->pix = pix; o->swap_uv = swap; o->w = (int)w; o->h = (int)h;
+    } else if (guid_eq(major, MFMediaType_Audio)) {
+        UINT bits = 0, ch = 0, rate = 0;
+        bool fl = guid_eq(sub, MFAudioFormat_Float);
+        if (!fl && !guid_eq(sub, MFAudioFormat_PCM)) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        if (t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits) < 0 || !bits) bits = fl ? 32 : 16;
+        AVSampleFormat sfmt = fl ? (bits == 64 ? AV_SAMPLE_FMT_DBL : bits == 32 ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_NONE)
+                                 : bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 32 ? AV_SAMPLE_FMT_S32 : bits == 16 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_NONE;
+        if (sfmt == AV_SAMPLE_FMT_NONE) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch) native->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+        if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0 || !rate) native->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+        if (!ch || !rate || ch > 64) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
+        t->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
+        t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+        t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, bits / 8 * ch);
+        t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bits / 8 * ch * rate);
+        t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        o->video = false; o->sfmt = sfmt; o->rate = (int)rate; o->channels = (int)ch;
+    } else { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+    *full = t;
+    return S_OK;
+}
+
+LONGLONG tt_av_to_100ns(int64_t t, AVRational tb)
+{
+    if (t == AV_NOPTS_VALUE || !tb.den) return 0;
+    return (LONGLONG)(t * (double)tb.num * 1e7 / tb.den);
+}
+HRESULT tt_av_sample(const uint8_t *data, size_t n, LONGLONG ts, LONGLONG dur, IMFSample_ **out)
+{
+    IMFMediaBuffer_ *b;
+    tt_mf_create_memory_buffer((DWORD)n, &b);
+    BYTE *p;
+    b->Lock(&p, nullptr, nullptr);
+    if (n) memcpy(p, data, n);
+    b->Unlock();
+    b->SetCurrentLength((DWORD)n);
+    IMFSample_ *smp;
+    tt_mf_create_sample(&smp);
+    smp->AddBuffer(b);
+    b->Release();
+    smp->SetSampleTime(ts);
+    if (dur > 0) smp->SetSampleDuration(dur);
+    *out = smp;
+    return S_OK;
+}
+
+HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out)
+{
+    *out = nullptr;
+    int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+    if (o.video) {
+        if (o.sws && (o.sws_w != f->width || o.sws_h != f->height || o.sws_fmt != f->format)) { av.sws_freeContext(o.sws); o.sws = nullptr; }
+        if (!o.sws) {
+            o.sws = av.sws_getContext(f->width, f->height, (AVPixelFormat)f->format, o.w, o.h, o.pix, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            o.sws_w = f->width; o.sws_h = f->height; o.sws_fmt = f->format;
+        }
+        if (!o.sws) return E_FAIL;
+        int size = av.av_image_get_buffer_size(o.pix, o.w, o.h, 1);
+        IMFMediaBuffer_ *b;
+        tt_mf_create_memory_buffer((DWORD)size, &b);
+        BYTE *p;
+        b->Lock(&p, nullptr, nullptr);
+        uint8_t *planes[4]; int lines[4];
+        av.av_image_fill_arrays(planes, lines, p, o.pix, o.w, o.h, 1);
+        if (o.swap_uv) { uint8_t *x = planes[1]; planes[1] = planes[2]; planes[2] = x; }
+        av.sws_scale(o.sws, f->data, f->linesize, 0, f->height, planes, lines);
+        b->Unlock();
+        b->SetCurrentLength((DWORD)size);
+        IMFSample_ *smp;
+        tt_mf_create_sample(&smp);
+        smp->AddBuffer(b);
+        b->Release();
+        smp->SetSampleTime(tt_av_to_100ns(pts, tb));
+        if (f->duration > 0) smp->SetSampleDuration(tt_av_to_100ns(f->duration, tb));
+        else if (fps.num && fps.den) smp->SetSampleDuration((LONGLONG)(1e7 * fps.den / fps.num));
+        smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
+        *out = smp;
+        return S_OK;
+    }
+    if (!o.swr) {
+        AVChannelLayout out_layout;
+        av.av_channel_layout_default(&out_layout, o.channels);
+        int r = av.swr_alloc_set_opts2(&o.swr, &out_layout, o.sfmt, o.rate, &f->ch_layout, (AVSampleFormat)f->format, f->sample_rate, 0, nullptr);
+        av.av_channel_layout_uninit(&out_layout);
+        if (r < 0 || av.swr_init(o.swr) < 0) { if (o.swr) av.swr_free(&o.swr); return E_FAIL; }
+    }
+    int bps = av.av_get_bytes_per_sample(o.sfmt) * o.channels;
+    int max = av.swr_get_out_samples(o.swr, f->nb_samples) + 32;
+    std::vector<uint8_t> tmp((size_t)max * bps);
+    uint8_t *outp = tmp.data();
+    int got = av.swr_convert(o.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
+    if (got < 0) return E_FAIL;
+    LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, tb) : o.next_ts >= 0 ? o.next_ts : 0;
+    LONGLONG dur = (LONGLONG)((double)got * 1e7 / o.rate);
+    o.next_ts = ts + dur;
+    HRESULT hr = tt_av_sample(tmp.data(), (size_t)got * bps, ts, dur, out);
+    if (hr >= 0) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
+    return hr;
+}
+#endif

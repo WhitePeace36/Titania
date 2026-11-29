@@ -550,6 +550,28 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
   peak limiting below -0.1 dBFS) and FXReverb, as in-place XAPOs.
 - Not yet: ducking, spatial audio (`ISpatialAudioClient`), PipeWire device Routes (hardware sinks get
   their node volume).
+- **Media Foundation** (`src/mfplat.cpp`, `src/mfreader.cpp`, `src/mfsource.cpp`, `src/mftransform.cpp`,
+  `src/mfsession.cpp`, `src/mfsinks.cpp`; FFmpeg loaded with dlopen in `src/mfav.cpp`). Attribute
+  stores, media types, samples and event queues in mfplat; the source reader decodes inside itself.
+  Playback follows Windows' architecture: the source resolver (URLs, `MFCreateFile` byte streams,
+  sync and async) opens Titania's media source, which demuxes anything libavformat reads and delivers
+  compressed samples (H.264/HEVC as Annex B with `MF_MT_MPEG_SEQUENCE_HEADER`, AAC user data in the
+  `HEAACWAVEINFO` layout) through `IMFMediaStream` events. The decoders and converters are
+  synchronous MFTs under Windows' CLSIDs (H.264, HEVC, MPEG-4, VP8/9, WMV, MPEG-2, AAC, MP3, Opus, WMA,
+  FLAC; video processor, colour converter, resampler), each able to output any uncompressed type
+  (one libswscale/libswresample pass), with `MF_E_TRANSFORM_STREAM_CHANGE` like Windows' decoders;
+  `MFTEnum`/`MFTEnumEx`/`MFTGetInfo` list them with `MFTRegister`/`MFTRegisterLocal` MFTs. The
+  session activates the output nodes' sinks, the topology loader inserts one transform per branch
+  that goes straight to a type the sink takes, and the session then answers stream-sink sample
+  requests by pulling through the branch, ends segments with markers and the presentation when every
+  sink has rendered its marker. Commands run in order on a work queue and complete with their events.
+  Sinks run a presenter thread each against the presentation clock (system time source): sample
+  grabber (callback at presentation time, or at once with `MF_SAMPLEGRABBERSINK_IGNORE_CLOCK`), the
+  audio renderer on WASAPI (writes so each sample is heard at its time, volume and per-channel volume,
+  end marker after the device drained) and the EVR painting RGB32 frames into the window with GDI
+  (letterboxed, `IMFVideoDisplayControl`). Not yet: the sink writer, D3D-aware MFTs and DXVA, the
+  presentation clock's `IMFTimer`, time-stretched audio at rates other than 1 (muted), tee nodes,
+  custom EVR presenters/mixers, the audio renderer as time source (drift against the system clock).
 
 ## 13. Gamepads (`src/xinput.cpp`, `src/wgi.cpp`, `src/winmm_joy.cpp`)
 
@@ -584,10 +606,13 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   input thread's listener only signals. Lists are snapshots; a controller's objects stay the same
   while it is connected. Evdev has no trigger rumble motors (their values are kept, nothing moves),
   and WGI's `ForceFeedbackMotor` objects are not provided (DirectInput has the effects).
+  `TryGetBatteryReport` reads the power supply whose device is the controller's (or an ancestor of
+  its input device) in `/sys/class/power_supply`: energy values when the driver has them, else the
+  percentage as remaining/full of 100; null for wired controllers.
 - **winmm joysticks** (`src/winmm_joy.cpp`): 16 ids, a controller keeps the lowest free one while
   connected; `joyGetPosEx` with every flag (raw data, dead zone, four-way and continuous POV),
   `joyGetDevCaps` A/W, thresholds, and `joySetCapture` posting `MM_JOY1/2*` messages from a window timer.
-- **Roadmap:** battery levels from `/sys/class/power_supply` (XInput and WGI report none), DirectInput
+- **Roadmap:** battery levels for XInput (`XInputGetBatteryInformation`), DirectInput
   custom forces (`FF_CUSTOM`) and action mapping.
 
 **Raw HID** (`src/hid.cpp`, `src/devenum.cpp`): hidapi (SDL's HIDAPI drivers, launchers, controller

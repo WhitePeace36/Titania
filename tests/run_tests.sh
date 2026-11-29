@@ -332,6 +332,18 @@ run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropT
 run "imgcache (PE images mapped from the image cache: contents, relocation, copy-on-write, protections, invalidation)" "IMGCACHE OK" env TITANIA_STRICT=1 XDG_CACHE_HOME=$PWD/$B/test-cache ../titania imgcache.exe
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe
 run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
+run "mfsession (Media Foundation topologies, presentation clock, MFT enumeration, media session and sinks without media)" "MFSESSION OK" env TITANIA_STRICT=1 ../titania mfsession.exe
+# playback decodes with FFmpeg: clips made by ffmpeg(1) (H.264/AAC MP4 with keyframes every 0.5 s, VP9/Opus WebM, WMV2/WMA2 ASF, HEVC/MP3 MKV), 64-bit runtime only
+if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+    (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfsess.mp4 \
+        && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav \
+        && echo "not a media file" > notmedia.txt
+     ffmpeg -loglevel error -y -f lavfi -i color=c=blue:s=64x48:r=10 -f lavfi -i sine=frequency=660:sample_rate=48000 -t 1 -ac 2 -c:v libvpx-vp9 -pix_fmt yuv420p -c:a libopus mfsess.webm 2>/dev/null || rm -f mfsess.webm
+     ffmpeg -loglevel error -y -f lavfi -i color=c=0x008000:s=64x48:r=10 -f lavfi -i sine=frequency=880:sample_rate=44100 -t 1 -ac 2 -c:v wmv2 -c:a wmav2 mfsess.wmv 2>/dev/null || rm -f mfsess.wmv
+     ffmpeg -loglevel error -y -f lavfi -i color=c=yellow:s=64x48:r=10 -f lavfi -i sine=frequency=550:sample_rate=44100 -t 1 -ac 2 -c:v libx265 -x265-params log-level=error -pix_fmt yuv420p -c:a libmp3lame mfsess.mkv 2>/dev/null || rm -f mfsess.mkv)
+    run "mfsession playback (FFmpeg: source resolver, media source, decoder/converter MFTs, session into sample grabbers, pause/seek/stop/rate, audio renderer, video renderer)" "MFSESSION MEDIA OK" \
+        env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfsession.exe media
+else skip "mfsession playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]

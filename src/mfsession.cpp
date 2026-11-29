@@ -1,0 +1,1699 @@
+/*
+ * Media Foundation playback (mf.dll): topologies and topology nodes (MFCreateTopology,
+ * MFCreateTopologyNode), the topology loader (MFCreateTopoLoader), the presentation clock and the
+ * system time source (MFCreatePresentationClock, MFCreateSystemTimeSource, MFGetSystemTime), the
+ * media session (MFCreateMediaSession), MFGetService and MFShutdownObject. The sinks are in
+ * src/mfsinks.cpp, the sources in src/mfsource.cpp, the decoders/converters in src/mftransform.cpp.
+ *
+ * Topology resolution: every source-stream -> output branch gets the stream sink bound (activating
+ * IMFActivate objects); if the sink does not take the stream's type, one Titania transform is
+ * inserted that decodes and/or converts straight to a type the sink accepts (the sink's preferred
+ * types, completed with the stream's size, rate and channels). Application transforms in a branch
+ * get their input type set (with a decoder in front if needed).
+ *
+ * The session is event driven like Windows': it listens to its sources, streams and stream sinks,
+ * answers each MEStreamSinkRequestSample by pulling through the branch's transforms (requesting
+ * source samples as needed), places an end-of-segment marker after a stream's last sample and ends
+ * the presentation when every sink has rendered its marker. The sinks present samples against the
+ * presentation clock. Commands (SetTopology, Start, Pause, Stop, Close) run in order; each
+ * completes with its session event (MESessionTopologySet, MESessionStarted, ...).
+ */
+#include "mf_attr.h"
+#include <deque>
+#include <time.h>
+#include <unistd.h>
+
+using namespace tt_mfattr;
+
+/* private IIDs: Titania's own objects behind interface pointers */
+TT_GUID(IID_TtTopologyNode, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x01);
+TT_GUID(IID_TtTopology, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x02);
+TT_GUID(IID_TtPresentationClock, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x03);
+/* node attribute: the IMFActivate an output node's stream sink came from (shut down on Close) */
+TT_GUID(TT_TOPONODE_ACTIVATE, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x10);
+
+constexpr HRESULT MF_E_TOPO_STREAM_DESCRIPTOR_NOT_SELECTED = (HRESULT)0xC00D5219, MF_E_THINNING_UNSUPPORTED = (HRESULT)0xC00D36D1, MF_E_REVERSE_UNSUPPORTED = (HRESULT)0xC00D36D2,
+    MF_E_END_OF_STREAM_ = (HRESULT)0xC00D3E84, E_ABORT_ = (HRESULT)0x80004004;
+
+static LONGLONG system_time(void) { return (LONGLONG)tt_monotonic_100ns(); }   /* the QueryPerformanceCounter clock */
+static WINAPI LONGLONG tt_MFGetSystemTime(void) { return system_time(); }
+
+/* ================================================================== topologies */
+
+namespace {
+ULONGLONG next_id(void)
+{
+    static ULONGLONG counter;
+    /* Windows' IDs carry the process in the high half */
+    return ((ULONGLONG)(getpid() & 0xFFFF) << 48) | __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+}
+
+class Node;
+struct INode : IMFTopologyNode_ { Node *self; };
+
+class Node final : public Attributes<Node, INode> {
+public:
+    struct Link { Node *node = nullptr; DWORD index = 0; };
+    DWORD type_;
+    ULONGLONG id_;
+    tt::IUnknown *object_ = nullptr;
+    std::vector<Link> inputs_, outputs_;           /* outputs hold references, inputs do not */
+    std::vector<IMFMediaType_ *> in_pref_, out_pref_;
+
+    explicit Node(DWORD type) : type_(type), id_(next_id()) { self = this; }
+    ~Node()
+    {
+        for (size_t i = 0; i < outputs_.size(); i++) disconnect_output((DWORD)i);
+        for (auto &l : inputs_) if (l.node && l.node->outputs_.size() > l.index) { l.node->outputs_[l.index].node = nullptr; }
+        if (object_) object_->Release();
+        for (auto *t : in_pref_) if (t) t->Release();
+        for (auto *t : out_pref_) if (t) t->Release();
+    }
+    static Node *from(IMFTopologyNode_ *n)
+    {
+        INode *i = nullptr;
+        if (!n || n->QueryInterface(IID_TtTopologyNode, (void **)&i) < 0) return nullptr;
+        Node *r = i->self;
+        i->Release();
+        return r;
+    }
+    void disconnect_output(DWORD out)
+    {
+        Link &l = outputs_[out];
+        if (!l.node) return;
+        Node *d = l.node;
+        if (d->inputs_.size() > l.index) d->inputs_[l.index].node = nullptr;
+        while (!d->inputs_.empty() && !d->inputs_.back().node) d->inputs_.pop_back();
+        l.node = nullptr;
+        d->Release();
+        while (!outputs_.empty() && !outputs_.back().node) outputs_.pop_back();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFTopologyNode, &IID_TtTopologyNode });
+    }
+    HRESULT WINAPI SetObject(tt::IUnknown *obj) override
+    {
+        tt::ScopedLock l(lock_);
+        if (obj) obj->AddRef();
+        if (object_) object_->Release();
+        object_ = obj;
+        return S_OK;
+    }
+    HRESULT WINAPI GetObject(tt::IUnknown **obj) override
+    {
+        if (!obj) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *obj = object_;
+        if (!object_) return E_FAIL;
+        object_->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI GetNodeType(DWORD *type) override { if (!type) return E_POINTER; *type = type_; return S_OK; }
+    HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
+    HRESULT WINAPI SetTopoNodeID(ULONGLONG id) override { id_ = id; return S_OK; }
+    /* preferred types count as streams, like on Windows (except a tee's single input) */
+    HRESULT WINAPI GetInputCount(DWORD *n) override
+    {
+        if (!n) return E_POINTER;
+        *n = (DWORD)std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputCount(DWORD *n) override { if (!n) return E_POINTER; *n = (DWORD)std::max(outputs_.size(), out_pref_.size()); return S_OK; }
+    HRESULT WINAPI ConnectOutput(DWORD out, IMFTopologyNode_ *down, DWORD in) override
+    {
+        if (!down) return E_POINTER;
+        Node *d = from(down);
+        if (!d) return E_INVALIDARG;
+        if (type_ == MF_TOPOLOGY_OUTPUT_NODE || d->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_FAIL;
+        if (d == this) return E_INVALIDARG;
+        if (out < outputs_.size() && outputs_[out].node) disconnect_output(out);
+        if (in < d->inputs_.size() && d->inputs_[in].node) {   /* the downstream input was connected elsewhere */
+            Link &old = d->inputs_[in];
+            old.node->disconnect_output(old.index);
+        }
+        if (outputs_.size() <= out) outputs_.resize(out + 1);
+        if (d->inputs_.size() <= in) d->inputs_.resize(in + 1);
+        outputs_[out] = { d, in };
+        d->AddRef();
+        d->inputs_[in] = { this, out };
+        return S_OK;
+    }
+    HRESULT WINAPI DisconnectOutput(DWORD out) override
+    {
+        if (out >= outputs_.size() || !outputs_[out].node) return MF_E_NOT_FOUND;
+        disconnect_output(out);
+        return S_OK;
+    }
+    HRESULT WINAPI GetInput(DWORD in, IMFTopologyNode_ **up, DWORD *out) override
+    {
+        if (!up || !out) return E_POINTER;
+        *up = nullptr;
+        DWORD n; GetInputCount(&n);
+        if (in >= n) return E_INVALIDARG;
+        if (in >= inputs_.size() || !inputs_[in].node) return MF_E_NOT_FOUND;
+        *up = inputs_[in].node; (*up)->AddRef();
+        *out = inputs_[in].index;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutput(DWORD out, IMFTopologyNode_ **down, DWORD *in) override
+    {
+        if (!down || !in) return E_POINTER;
+        *down = nullptr;
+        DWORD n; GetOutputCount(&n);
+        if (out >= n) return E_INVALIDARG;
+        if (out >= outputs_.size() || !outputs_[out].node) return MF_E_NOT_FOUND;
+        *down = outputs_[out].node; (*down)->AddRef();
+        *in = outputs_[out].index;
+        return S_OK;
+    }
+    static HRESULT set_pref(std::vector<IMFMediaType_ *> &v, DWORD i, IMFMediaType_ *t)
+    {
+        if (v.size() <= i) v.resize(i + 1, nullptr);
+        if (t) t->AddRef();
+        if (v[i]) v[i]->Release();
+        v[i] = t;
+        return S_OK;
+    }
+    static HRESULT get_pref(std::vector<IMFMediaType_ *> &v, DWORD i, IMFMediaType_ **t)
+    {
+        if (!t) return E_POINTER;
+        *t = nullptr;
+        if (i >= v.size()) return E_INVALIDARG;
+        if (!v[i]) return E_FAIL;
+        *t = v[i]; (*t)->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputPrefType(DWORD out, IMFMediaType_ *type) override
+    {
+        if (type_ == MF_TOPOLOGY_OUTPUT_NODE) return E_NOTIMPL;
+        tt::ScopedLock l(lock_);
+        return set_pref(out_pref_, out, type);
+    }
+    HRESULT WINAPI GetOutputPrefType(DWORD out, IMFMediaType_ **type) override
+    {
+        if (type_ == MF_TOPOLOGY_OUTPUT_NODE) return E_NOTIMPL;
+        tt::ScopedLock l(lock_);
+        return get_pref(out_pref_, out, type);
+    }
+    HRESULT WINAPI SetInputPrefType(DWORD in, IMFMediaType_ *type) override
+    {
+        if (type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_NOTIMPL;
+        if (type_ == MF_TOPOLOGY_TEE_NODE && in) return MF_E_INVALIDTYPE;
+        tt::ScopedLock l(lock_);
+        return set_pref(in_pref_, in, type);
+    }
+    HRESULT WINAPI GetInputPrefType(DWORD in, IMFMediaType_ **type) override
+    {
+        if (type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_NOTIMPL;
+        tt::ScopedLock l(lock_);
+        return get_pref(in_pref_, in, type);
+    }
+    HRESULT WINAPI CloneFrom(IMFTopologyNode_ *node) override
+    {
+        Node *n = from(node);
+        if (!n) return E_POINTER;
+        if (n->type_ != type_) return MF_E_INVALIDREQUEST;
+        tt::ScopedLock l(lock_);
+        DeleteAllItems();
+        n->CopyAllItems(this);
+        SetObject(n->object_);
+        id_ = n->id_;
+        for (size_t i = 0; i < n->in_pref_.size(); i++) set_pref(in_pref_, (DWORD)i, n->in_pref_[i]);
+        for (size_t i = 0; i < n->out_pref_.size(); i++) set_pref(out_pref_, (DWORD)i, n->out_pref_[i]);
+        return S_OK;
+    }
+};
+
+class Topology;
+struct ITopology : IMFTopology_ { Topology *self; };
+class Topology final : public Attributes<Topology, ITopology> {
+public:
+    ULONGLONG id_ = next_id();
+    std::vector<Node *> nodes_;
+    Topology() { self = this; }
+    ~Topology() { for (auto *n : nodes_) n->Release(); }
+    static Topology *from(IMFTopology_ *t)
+    {
+        ITopology *i = nullptr;
+        if (!t || t->QueryInterface(IID_TtTopology, (void **)&i) < 0) return nullptr;
+        Topology *r = i->self;
+        i->Release();
+        return r;
+    }
+    Node *by_id(ULONGLONG id) { for (auto *n : nodes_) if (n->id_ == id) return n; return nullptr; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFTopology, &IID_TtTopology }); }
+    HRESULT WINAPI GetTopologyID(ULONGLONG *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
+    HRESULT WINAPI AddNode(IMFTopologyNode_ *node) override
+    {
+        if (!node) return E_POINTER;
+        Node *n = Node::from(node);
+        if (!n) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        for (auto *x : nodes_) if (x == n || x->id_ == n->id_) return E_INVALIDARG;
+        n->AddRef();
+        nodes_.push_back(n);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveNode(IMFTopologyNode_ *node) override
+    {
+        if (!node) return E_POINTER;
+        Node *n = Node::from(node);
+        tt::ScopedLock l(lock_);
+        for (size_t i = 0; i < nodes_.size(); i++)
+            if (nodes_[i] == n) {
+                for (size_t k = 0; k < n->outputs_.size(); k++) n->disconnect_output((DWORD)k);
+                for (auto &in : n->inputs_) if (in.node) in.node->disconnect_output(in.index);
+                nodes_.erase(nodes_.begin() + (long)i);
+                n->Release();
+                return S_OK;
+            }
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI GetNodeCount(WORD *n) override { if (!n) return E_POINTER; *n = (WORD)nodes_.size(); return S_OK; }
+    HRESULT WINAPI GetNode(WORD i, IMFTopologyNode_ **node) override
+    {
+        if (!node) return E_POINTER;
+        *node = nullptr;
+        tt::ScopedLock l(lock_);
+        if (i >= nodes_.size()) return MF_E_INVALIDINDEX;
+        *node = nodes_[i]; (*node)->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI Clear() override
+    {
+        tt::ScopedLock l(lock_);
+        for (auto *n : nodes_) n->Release();
+        nodes_.clear();
+        return S_OK;
+    }
+    HRESULT WINAPI CloneFrom(IMFTopology_ *topo) override
+    {
+        Topology *t = from(topo);
+        if (!t) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        std::vector<Node *> clones;
+        for (auto *n : t->nodes_) {
+            Node *c = new Node(n->type_);
+            c->CloneFrom(n);
+            clones.push_back(c);
+        }
+        for (size_t i = 0; i < t->nodes_.size(); i++)
+            for (size_t o = 0; o < t->nodes_[i]->outputs_.size(); o++) {
+                auto &lnk = t->nodes_[i]->outputs_[o];
+                if (!lnk.node) continue;
+                for (size_t k = 0; k < t->nodes_.size(); k++)
+                    if (t->nodes_[k] == lnk.node) clones[i]->ConnectOutput((DWORD)o, clones[k], lnk.index);
+            }
+        for (auto *n : nodes_) n->Release();
+        nodes_ = clones;
+        DeleteAllItems();
+        t->CopyAllItems(this);
+        id_ = t->id_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetNodeByID(ULONGLONG id, IMFTopologyNode_ **node) override
+    {
+        if (!node) return E_POINTER;
+        *node = nullptr;
+        tt::ScopedLock l(lock_);
+        Node *n = by_id(id);
+        if (!n) return MF_E_NOT_FOUND;
+        *node = n; n->AddRef();
+        return S_OK;
+    }
+    HRESULT collect(DWORD type, IMFCollection_ **out)
+    {
+        if (!out) return E_POINTER;
+        tt_mf_create_collection(out);
+        tt::ScopedLock l(lock_);
+        for (auto *n : nodes_) if (n->type_ == type) (*out)->AddElement(static_cast<IMFTopologyNode_ *>(n));
+        return S_OK;
+    }
+    HRESULT WINAPI GetSourceNodeCollection(IMFCollection_ **out) override { return collect(MF_TOPOLOGY_SOURCESTREAM_NODE, out); }
+    HRESULT WINAPI GetOutputNodeCollection(IMFCollection_ **out) override { return collect(MF_TOPOLOGY_OUTPUT_NODE, out); }
+};
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateTopology(IMFTopology_ **out) { if (!out) return E_POINTER; *out = new Topology; return S_OK; }
+static WINAPI HRESULT tt_MFCreateTopologyNode(DWORD type, IMFTopologyNode_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (type > MF_TOPOLOGY_TEE_NODE) return E_INVALIDARG;
+    *out = new Node(type);
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFGetTopoNodeCurrentType(IMFTopologyNode_ *node, DWORD stream, BOOL output, IMFMediaType_ **type)
+{
+    if (!node || !type) return E_POINTER;
+    *type = nullptr;
+    DWORD nt;
+    node->GetNodeType(&nt);
+    tt::IUnknown *obj = nullptr;
+    HRESULT hr = E_FAIL;
+    if (nt == MF_TOPOLOGY_SOURCESTREAM_NODE) {
+        IMFStreamDescriptor_ *sd = nullptr;
+        if (!output || stream) return MF_E_INVALIDSTREAMNUMBER;
+        if (node->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0) return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR;
+        IMFMediaTypeHandler_ *h;
+        hr = sd->GetMediaTypeHandler(&h);
+        if (hr >= 0) { hr = h->GetCurrentMediaType(type); h->Release(); }
+        sd->Release();
+        return hr;
+    }
+    if (node->GetObject(&obj) < 0) return E_FAIL;
+    if (nt == MF_TOPOLOGY_TRANSFORM_NODE) {
+        IMFTransform_ *t;
+        if ((hr = obj->QueryInterface(IID_IMFTransform, (void **)&t)) >= 0) {
+            hr = output ? t->GetOutputCurrentType(stream, type) : t->GetInputCurrentType(stream, type);
+            t->Release();
+        }
+    } else if (nt == MF_TOPOLOGY_OUTPUT_NODE) {
+        IMFStreamSink_ *s;
+        if ((hr = obj->QueryInterface(IID_IMFStreamSink, (void **)&s)) >= 0) {
+            IMFMediaTypeHandler_ *h;
+            if ((hr = s->GetMediaTypeHandler(&h)) >= 0) { hr = h->GetCurrentMediaType(type); h->Release(); }
+            s->Release();
+        }
+    }
+    obj->Release();
+    return hr;
+}
+
+/* ================================================================== the topology loader */
+
+namespace {
+/* does the (complete) type `have` carry every attribute `want` sets, with the same value */
+bool type_covers(IMFMediaType_ *want, IMFMediaType_ *have)
+{
+    UINT n = 0;
+    want->GetCount(&n);
+    for (UINT i = 0; i < n; i++) {
+        GUID k; PROPVARIANT pv; BOOL eq = FALSE;
+        want->GetItemByIndex(i, &k, &pv);
+        have->CompareItem(k, pv, &eq);
+        prop_clear(&pv);
+        if (!eq) return false;
+    }
+    return true;
+}
+
+/* the session activates sinks before resolving (the loader itself refuses IMFActivate outputs) */
+HRESULT bind_sink(Node *n, IMFStreamSink_ **out)
+{
+    *out = nullptr;
+    tt::IUnknown *obj = nullptr;
+    if (n->GetObject(&obj) < 0) return MF_E_TOPO_UNSUPPORTED;
+    HRESULT hr = obj->QueryInterface(IID_IMFStreamSink, (void **)out);
+    if (hr >= 0) { obj->Release(); return S_OK; }
+    IMFActivate_ *act = nullptr;
+    hr = obj->QueryInterface(IID_IMFActivate, (void **)&act);
+    obj->Release();
+    if (hr < 0) return MF_E_TOPO_UNSUPPORTED;
+    IMFMediaSink_ *sink = nullptr;
+    hr = act->ActivateObject(IID_IMFMediaSink, (void **)&sink);
+    if (hr >= 0) {
+        UINT id = 0;
+        n->GetUINT32(MF_TOPONODE_STREAMID, &id);
+        hr = sink->GetStreamSinkById(id, out);
+        if (hr < 0) hr = sink->AddStreamSink(id, nullptr, out);
+        sink->Release();
+    }
+    if (hr >= 0) { n->SetObject(*out); n->SetUnknown(TT_TOPONODE_ACTIVATE, act); }
+    act->Release();
+    return hr;
+}
+
+/* the media types to try on a sink, best first */
+std::vector<IMFMediaType_ *> sink_types(IMFMediaTypeHandler_ *h)
+{
+    std::vector<IMFMediaType_ *> v;
+    IMFMediaType_ *t = nullptr;
+    if (h->GetCurrentMediaType(&t) >= 0) v.push_back(t);
+    DWORD n = 0;
+    h->GetMediaTypeCount(&n);
+    for (DWORD i = 0; i < n; i++) if (h->GetMediaTypeByIndex(i, &t) >= 0) v.push_back(t);
+    return v;
+}
+
+class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
+    Topology *topo_ = nullptr;
+
+    /* connects up(type) -> down input `in`, resolving down and everything after it */
+    HRESULT connect(Node *up, DWORD up_out, IMFMediaType_ *type, Node *down, DWORD in)
+    {
+        if (down->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
+            IMFStreamSink_ *ss = nullptr;
+            tt::IUnknown *obj = nullptr;
+            if (down->GetObject(&obj) < 0) return MF_E_TOPO_UNSUPPORTED;
+            HRESULT hr = obj->QueryInterface(IID_IMFStreamSink, (void **)&ss);
+            if (hr < 0) {
+                IMFActivate_ *act = nullptr;
+                hr = obj->QueryInterface(IID_IMFActivate, (void **)&act) >= 0 ? MF_E_TOPO_SINK_ACTIVATES_UNSUPPORTED : MF_E_TOPO_UNSUPPORTED;
+                if (act) act->Release();
+                obj->Release();
+                return hr;
+            }
+            obj->Release();
+            IMFMediaTypeHandler_ *h = nullptr;
+            hr = ss->GetMediaTypeHandler(&h);
+            ss->Release();
+            if (hr < 0) return hr;
+            if (h->IsMediaTypeSupported(type, nullptr) >= 0) { hr = h->SetCurrentMediaType(type); h->Release(); return hr; }
+            /* a Titania decoder/converter straight to one of the sink's types */
+            IMFTransform_ *t = nullptr;
+            hr = tt_mf_create_transform(type, &t);
+            if (hr < 0) { h->Release(); return hr; }
+            hr = MF_E_TOPO_CODEC_NOT_FOUND;
+            for (IMFMediaType_ *want : sink_types(h)) {
+                if (hr < 0 && t->SetOutputType(0, want, 0) >= 0) {
+                    IMFMediaType_ *full = nullptr;
+                    t->GetOutputCurrentType(0, &full);
+                    if (full && type_covers(want, full) && h->IsMediaTypeSupported(full, nullptr) >= 0 && h->SetCurrentMediaType(full) >= 0) hr = S_OK;
+                    else if (full && h->IsMediaTypeSupported(want, nullptr) >= 0 && h->SetCurrentMediaType(full) >= 0) hr = S_OK;
+                    if (full) full->Release();
+                }
+                want->Release();
+            }
+            h->Release();
+            if (hr < 0) { t->Release(); return hr; }
+            return insert(up, up_out, down, in, t, type);
+        }
+        if (down->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
+            tt::IUnknown *obj = nullptr;
+            if (down->GetObject(&obj) < 0) return MF_E_TOPO_UNSUPPORTED;
+            IMFTransform_ *t = nullptr;
+            HRESULT hr = obj->QueryInterface(IID_IMFTransform, (void **)&t);
+            if (hr < 0) {
+                IMFActivate_ *act = nullptr;
+                if (obj->QueryInterface(IID_IMFActivate, (void **)&act) >= 0) {
+                    hr = act->ActivateObject(IID_IMFTransform, (void **)&t);
+                    if (hr >= 0) down->SetObject(t);
+                    act->Release();
+                }
+            }
+            obj->Release();
+            if (hr < 0) return MF_E_TOPO_UNSUPPORTED;
+            hr = t->SetInputType(in, type, 0);
+            if (hr < 0) {   /* a decoder in front: to the first input type the transform takes */
+                IMFTransform_ *dec = nullptr;
+                hr = tt_mf_create_transform(type, &dec);
+                IMFMediaType_ *avail = nullptr;
+                for (DWORD i = 0; hr >= 0 && t->GetInputAvailableType(in, i, &avail) >= 0; i++) {
+                    HRESULT ok = dec->SetOutputType(0, avail, 0);
+                    avail->Release();
+                    if (ok < 0) continue;
+                    IMFMediaType_ *full;
+                    dec->GetOutputCurrentType(0, &full);
+                    ok = t->SetInputType(in, full, 0);
+                    full->Release();
+                    if (ok >= 0) {
+                        hr = insert(up, up_out, down, in, dec, type, false);
+                        dec = nullptr;
+                        break;
+                    }
+                }
+                if (dec) { dec->Release(); if (hr >= 0) hr = MF_E_TOPO_CODEC_NOT_FOUND; }
+                if (hr < 0) { t->Release(); return hr; }
+            }
+            /* then each output */
+            for (DWORD o = 0; o < down->outputs_.size(); o++) {
+                Node *next = down->outputs_[o].node;
+                if (!next) continue;
+                IMFMediaType_ *ot = nullptr;
+                if (t->GetOutputCurrentType(o, &ot) < 0) {
+                    if (t->GetOutputAvailableType(o, 0, &ot) < 0 || t->SetOutputType(o, ot, 0) < 0) { if (ot) ot->Release(); t->Release(); return MF_E_TOPO_CANNOT_CONNECT; }
+                }
+                hr = connect(down, o, ot, next, down->outputs_[o].index);
+                ot->Release();
+                if (hr < 0) { t->Release(); return hr; }
+            }
+            t->Release();
+            return S_OK;
+        }
+        return MF_E_TOPO_UNSUPPORTED;   /* tee nodes */
+    }
+    /* puts transform `t` (input type already set) between up and down */
+    HRESULT insert(Node *up, DWORD up_out, Node *down, DWORD in, IMFTransform_ *t, IMFMediaType_ *in_type, bool connect_down = true)
+    {
+        (void)connect_down;
+        Node *tn = new Node(MF_TOPOLOGY_TRANSFORM_NODE);
+        tn->SetObject(t);
+        BOOL compressed = FALSE;
+        in_type->IsCompressedFormat(&compressed);
+        if (compressed) tn->SetUINT32(MF_TOPONODE_DECODER, 1);
+        t->Release();
+        topo_->AddNode(tn);
+        up->ConnectOutput(up_out, tn, 0);
+        tn->ConnectOutput(0, down, in);
+        tn->Release();
+        return S_OK;
+    }
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFTopoLoader }); }
+    HRESULT WINAPI Load(IMFTopology_ *in, IMFTopology_ **out, IMFTopology_ *current) override
+    {
+        (void)current;
+        if (!in || !out) return E_POINTER;
+        *out = nullptr;
+        Topology *src = Topology::from(in);
+        if (!src) return E_INVALIDARG;
+        Topology *t = new Topology;
+        t->CloneFrom(in);
+        topo_ = t;
+        std::vector<Node *> sources;
+        for (auto *n : t->nodes_) if (n->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) sources.push_back(n);
+        HRESULT hr = sources.empty() ? MF_E_TOPO_UNSUPPORTED : S_OK;
+        for (Node *n : sources) {
+            if (hr < 0) break;
+            tt::IUnknown *u = nullptr;
+            IMFPresentationDescriptor_ *pd = nullptr;
+            IMFStreamDescriptor_ *sd = nullptr;
+            if (n->GetUnknown(MF_TOPONODE_SOURCE, IID_IMFMediaSource, (void **)&u) < 0) { hr = MF_E_TOPO_MISSING_SOURCE; break; }
+            u->Release();
+            if (n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd) < 0) { hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR; break; }
+            pd->Release();
+            if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0) { hr = MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; break; }
+            IMFMediaTypeHandler_ *h = nullptr;
+            IMFMediaType_ *type = nullptr;
+            sd->GetMediaTypeHandler(&h);
+            sd->Release();
+            if (h->GetCurrentMediaType(&type) < 0 && h->GetMediaTypeByIndex(0, &type) >= 0) h->SetCurrentMediaType(type);
+            h->Release();
+            if (!type) { hr = MF_E_INVALIDMEDIATYPE; break; }
+            std::vector<Node::Link> outs = n->outputs_;
+            bool any = false;
+            for (DWORD o = 0; o < outs.size() && hr >= 0; o++) if (outs[o].node) { any = true; hr = connect(n, o, type, outs[o].node, outs[o].index); }
+            if (!any && hr >= 0) hr = MF_E_TOPO_UNSUPPORTED;   /* a source stream going nowhere */
+            type->Release();
+        }
+        topo_ = nullptr;
+        if (hr < 0) { t->Release(); return hr; }
+        t->SetUINT32(MF_TOPOLOGY_RESOLUTION_STATUS, 0 /* MF_TOPOLOGY_RESOLUTION_SUCCEEDED */);
+        *out = t;
+        return S_OK;
+    }
+};
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateTopoLoader(IMFTopoLoader_ **out) { if (!out) return E_POINTER; *out = new TopoLoader; return S_OK; }
+
+/* ================================================================== clocks */
+
+namespace {
+/* the system time source: clock time runs from the offset of the last start at the set rate */
+class SystemTimeSource;
+class TimeSourceSink final : public tt::Com<TimeSourceSink, IMFClockStateSink_> {
+public:
+    SystemTimeSource *owner;
+    explicit TimeSourceSink(SystemTimeSource *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI OnClockStart(LONGLONG system, LONGLONG offset) override;
+    HRESULT WINAPI OnClockStop(LONGLONG system) override;
+    HRESULT WINAPI OnClockPause(LONGLONG system) override;
+    HRESULT WINAPI OnClockRestart(LONGLONG system) override;
+    HRESULT WINAPI OnClockSetRate(LONGLONG system, float rate) override;
+};
+class SystemTimeSource final : public tt::Com<SystemTimeSource, IMFPresentationTimeSource_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    DWORD state_ = MFCLOCK_STATE_INVALID;
+    LONGLONG start_sys_ = 0, start_time_ = 0, paused_time_ = 0;
+    float rate_ = 1.0f;
+    TimeSourceSink sink_{ this };
+    LONGLONG time_at(LONGLONG sys)
+    {
+        if (state_ == MFCLOCK_STATE_RUNNING) return start_time_ + (LONGLONG)((double)(sys - start_sys_) * rate_);
+        if (state_ == MFCLOCK_STATE_PAUSED) return paused_time_;
+        return 0;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_IMFClockStateSink) { *out = &sink_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFClock, &IID_IMFPresentationTimeSource });
+    }
+    HRESULT WINAPI GetClockCharacteristics(DWORD *caps) override
+    {
+        if (!caps) return E_POINTER;
+        *caps = 2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */ | 8 /* IS_SYSTEM_CLOCK */;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
+    {
+        (void)reserved;
+        if (!clock || !system) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *system = system_time();
+        *clock = time_at(*system);
+        return S_OK;
+    }
+    HRESULT WINAPI GetContinuityKey(DWORD *key) override { if (!key) return E_POINTER; *key = 0; return S_OK; }
+    HRESULT WINAPI GetState(DWORD reserved, DWORD *state) override { (void)reserved; if (!state) return E_POINTER; *state = state_; return S_OK; }
+    HRESULT WINAPI GetProperties(MFCLOCK_PROPERTIES_ *p) override
+    {
+        if (!p) return E_POINTER;
+        memset(p, 0, sizeof *p);
+        p->qwCorrelationRate = 0;
+        p->qwClockFrequency = 10000000;   /* MFCLOCK_FREQUENCY_HNS */
+        p->dwClockTolerance = 50;          /* MFCLOCK_TOLERANCE_UNKNOWN */
+        p->dwClockJitter = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetUnderlyingClock(IMFClock_ **out) override { if (!out) return E_POINTER; *out = this; AddRef(); return S_OK; }
+};
+HRESULT WINAPI TimeSourceSink::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+ULONG WINAPI TimeSourceSink::AddRef() { return owner->AddRef(); }
+ULONG WINAPI TimeSourceSink::Release() { return owner->Release(); }
+HRESULT WINAPI TimeSourceSink::OnClockStart(LONGLONG system, LONGLONG offset)
+{
+    tt::ScopedLock l(owner->lock_);
+    if (offset == PRESENTATION_CURRENT_POSITION) offset = owner->state_ == MFCLOCK_STATE_PAUSED ? owner->paused_time_ : owner->time_at(system);
+    owner->state_ = MFCLOCK_STATE_RUNNING; owner->start_sys_ = system; owner->start_time_ = offset;
+    return S_OK;
+}
+HRESULT WINAPI TimeSourceSink::OnClockStop(LONGLONG) { tt::ScopedLock l(owner->lock_); owner->state_ = MFCLOCK_STATE_STOPPED; return S_OK; }
+HRESULT WINAPI TimeSourceSink::OnClockPause(LONGLONG system)
+{
+    tt::ScopedLock l(owner->lock_);
+    owner->paused_time_ = owner->time_at(system);
+    owner->state_ = MFCLOCK_STATE_PAUSED;
+    return S_OK;
+}
+HRESULT WINAPI TimeSourceSink::OnClockRestart(LONGLONG system)
+{
+    tt::ScopedLock l(owner->lock_);
+    owner->start_time_ = owner->paused_time_; owner->start_sys_ = system;
+    owner->state_ = MFCLOCK_STATE_RUNNING;
+    return S_OK;
+}
+HRESULT WINAPI TimeSourceSink::OnClockSetRate(LONGLONG system, float rate)
+{
+    tt::ScopedLock l(owner->lock_);
+    if (owner->state_ == MFCLOCK_STATE_RUNNING) { owner->start_time_ = owner->time_at(system); owner->start_sys_ = system; }
+    owner->rate_ = rate;
+    return S_OK;
+}
+
+class PresentationClock;
+struct IClock : IMFPresentationClock_ { PresentationClock *self; };
+class PresentationClock final : public tt::Com<PresentationClock, IClock> {
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    IMFPresentationTimeSource_ *source_ = nullptr;
+    std::vector<IMFClockStateSink_ *> sinks_;
+    DWORD state_ = MFCLOCK_STATE_INVALID;
+    bool stopped_ = false;   /* the time source's view: a first Stop leaves the clock itself INVALID */
+    float rate_ = 1.0f;
+    class Rate;
+    friend class Rate;
+
+    enum Op { START, STOP, PAUSE, RESTART, RATE };
+    /* the time source first, then the sinks; no lock held while calling out */
+    void notify(Op op, LONGLONG sys, LONGLONG offset, float rate)
+    {
+        std::vector<IMFClockStateSink_ *> list;
+        {
+            tt::ScopedLock l(lock_);
+            IMFClockStateSink_ *ts = nullptr;
+            if (source_ && source_->QueryInterface(IID_IMFClockStateSink, (void **)&ts) >= 0) list.push_back(ts);
+            for (auto *s : sinks_) { s->AddRef(); list.push_back(s); }
+        }
+        for (auto *s : list) {
+            switch (op) {
+            case START: s->OnClockStart(sys, offset); break;
+            case STOP: s->OnClockStop(sys); break;
+            case PAUSE: s->OnClockPause(sys); break;
+            case RESTART: s->OnClockRestart(sys); break;
+            case RATE: s->OnClockSetRate(sys, rate); break;
+            }
+            s->Release();
+        }
+    }
+public:
+    PresentationClock() { self = this; }
+    ~PresentationClock() { if (source_) source_->Release(); for (auto *s : sinks_) s->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI GetClockCharacteristics(DWORD *caps) override
+    {
+        tt::ScopedLock l(lock_);
+        if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+        if (!caps) return E_POINTER;
+        return source_->GetClockCharacteristics(caps);
+    }
+    HRESULT WINAPI GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
+    {
+        tt::ScopedLock l(lock_);
+        if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+        return source_->GetCorrelatedTime(reserved, clock, system);
+    }
+    HRESULT WINAPI GetContinuityKey(DWORD *key) override { if (!key) return E_POINTER; *key = 0; return S_OK; }
+    HRESULT WINAPI GetState(DWORD reserved, DWORD *state) override { (void)reserved; if (!state) return E_POINTER; *state = state_; return S_OK; }
+    HRESULT WINAPI GetProperties(MFCLOCK_PROPERTIES_ *p) override
+    {
+        if (!p) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+        return source_->GetProperties(p);
+    }
+    HRESULT WINAPI SetTimeSource(IMFPresentationTimeSource_ *src) override
+    {
+        if (!src) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        src->AddRef();
+        if (source_) source_->Release();
+        source_ = src;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTimeSource(IMFPresentationTimeSource_ **src) override
+    {
+        if (!src) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        *src = source_;
+        if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+        source_->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI GetTime(LONGLONG *t) override
+    {
+        if (!t) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+        LONGLONG sys;
+        return source_->GetCorrelatedTime(0, t, &sys);
+    }
+    HRESULT WINAPI AddClockStateSink(IMFClockStateSink_ *sink) override
+    {
+        if (!sink) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        for (auto *s : sinks_) if (s == sink) return E_INVALIDARG;
+        sink->AddRef();
+        sinks_.push_back(sink);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveClockStateSink(IMFClockStateSink_ *sink) override
+    {
+        if (!sink) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        for (size_t i = 0; i < sinks_.size(); i++) if (sinks_[i] == sink) { sinks_[i]->Release(); sinks_.erase(sinks_.begin() + (long)i); break; }
+        return S_OK;
+    }
+    HRESULT WINAPI Start(LONGLONG offset) override
+    {
+        DWORD was;
+        {
+            tt::ScopedLock l(lock_);
+            if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+            if (state_ == MFCLOCK_STATE_RUNNING && offset == PRESENTATION_CURRENT_POSITION) return MF_E_CLOCK_STATE_ALREADY_SET;
+            was = state_;
+            state_ = MFCLOCK_STATE_RUNNING;
+            stopped_ = false;
+        }
+        LONGLONG sys = system_time();
+        if (was == MFCLOCK_STATE_PAUSED && offset == PRESENTATION_CURRENT_POSITION) notify(RESTART, sys, 0, 0);
+        else notify(START, sys, offset == PRESENTATION_CURRENT_POSITION && was != MFCLOCK_STATE_PAUSED ? 0 : offset, 0);
+        return S_OK;
+    }
+    HRESULT WINAPI Stop() override
+    {
+        {
+            tt::ScopedLock l(lock_);
+            if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+            if (stopped_) return MF_E_CLOCK_STATE_ALREADY_SET;
+            stopped_ = true;
+            if (state_ != MFCLOCK_STATE_INVALID) state_ = MFCLOCK_STATE_STOPPED;
+        }
+        notify(STOP, system_time(), 0, 0);
+        return S_OK;
+    }
+    HRESULT WINAPI Pause() override
+    {
+        {
+            tt::ScopedLock l(lock_);
+            if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+            if (state_ == MFCLOCK_STATE_PAUSED) return MF_E_CLOCK_STATE_ALREADY_SET;
+            if (state_ != MFCLOCK_STATE_RUNNING) return MF_E_INVALIDREQUEST;
+            state_ = MFCLOCK_STATE_PAUSED;
+        }
+        notify(PAUSE, system_time(), 0, 0);
+        return S_OK;
+    }
+    HRESULT set_rate(float rate)
+    {
+        { tt::ScopedLock l(lock_); if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE; rate_ = rate; }
+        notify(RATE, system_time(), 0, rate);
+        return S_OK;
+    }
+    float rate() { return rate_; }
+};
+/* IMFRateControl on the clock */
+class PresentationClock::Rate final : public tt::Com<Rate, IMFRateControl_> {
+public:
+    PresentationClock *c;
+    explicit Rate(PresentationClock *x) : c(x) { c->AddRef(); }
+    ~Rate() { c->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid != IID_IMFRateControl && iid != IID_IUnknown) return c->QueryInterface(iid, out);
+        return qi(iid, out, { &IID_IMFRateControl });
+    }
+    HRESULT WINAPI SetRate(BOOL thin, float rate) override
+    {
+        if (thin) return MF_E_THINNING_UNSUPPORTED;
+        if (rate < 0) return MF_E_REVERSE_UNSUPPORTED;
+        return c->set_rate(rate);
+    }
+    HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
+    {
+        if (!rate) return E_INVALIDARG;
+        if (thin) *thin = FALSE;
+        *rate = c->rate_;
+        return S_OK;
+    }
+};
+HRESULT WINAPI PresentationClock::QueryInterface(const GUID &iid, void **out)
+{
+    if (out && iid == IID_IMFRateControl) { *out = static_cast<IMFRateControl_ *>(new Rate(this)); return S_OK; }
+    return qi(iid, out, { &IID_IMFClock, &IID_IMFPresentationClock, &IID_TtPresentationClock });
+}
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateSystemTimeSource(IMFPresentationTimeSource_ **out) { if (!out) return E_POINTER; *out = new SystemTimeSource; return S_OK; }
+static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) { if (!out) return E_POINTER; *out = new PresentationClock; return S_OK; }
+
+/* ================================================================== the media session */
+
+namespace {
+class Session;
+
+/* routes one event generator's events to the session */
+class EventListener final : public tt::Com<EventListener, IMFAsyncCallback_> {
+public:
+    Session *session;   /* a reference */
+    IMFMediaEventGenerator_ *gen;
+    int kind;           /* 0 source, 1 stream, 2 stream sink */
+    bool stopped = false;
+    EventListener(Session *s, IMFMediaEventGenerator_ *g, int k);
+    ~EventListener();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
+    HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override;
+};
+
+struct Branch {
+    Node *source_node = nullptr;
+    IMFMediaSource_ *source = nullptr;
+    DWORD stream_id = 0;
+    IMFMediaStream_ *stream = nullptr;
+    std::vector<IMFTransform_ *> transforms;
+    std::vector<bool> drained;
+    IMFStreamSink_ *sink = nullptr;
+    IMFMediaSink_ *media_sink = nullptr;
+    std::deque<IMFSample_ *> queued;   /* source samples not yet consumed */
+    int sink_requests = 0, source_pending = 0;
+    bool source_eos = false, marker_sent = false, done = false;
+    void reset()
+    {
+        for (auto *s : queued) s->Release();
+        queued.clear();
+        source_pending = 0;
+        source_eos = marker_sent = done = false;
+        for (size_t i = 0; i < drained.size(); i++) drained[i] = false;
+    }
+};
+
+class Session final : public EventGen<Session, IMFMediaSession_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    enum State { NONE, STOPPED, STARTED, PAUSED, CLOSED, SHUTDOWN } state_ = NONE;
+    PresentationClock *clock_;
+    Topology *topo_ = nullptr;
+    std::vector<Branch> branches_;
+    std::vector<IMFMediaSource_ *> sources_;
+    std::vector<IMFMediaSink_ *> sinks_;
+    std::vector<EventListener *> listeners_;
+    IMFAttributes_ *attrs_ = nullptr;
+    IMFTopoLoader_ *custom_loader_ = nullptr;
+    /* the command waiting for its sources */
+    enum Pending { P_NONE, P_START, P_PAUSE, P_STOP } pending_ = P_NONE;
+    int pending_count_ = 0;
+    LONGLONG start_pos_ = 0;
+    bool seek_ = false, first_start_ = true, ended_ = false;
+    float rate_ = 1.0f;
+    struct Command { int op; IMFTopology_ *topo; DWORD flags; PROPVARIANT pos; float rate; };
+    std::deque<Command> commands_;
+    bool busy_ = false;
+
+    Session(IMFAttributes_ *attrs)
+    {
+        clock_ = new PresentationClock;
+        IMFPresentationTimeSource_ *ts = new SystemTimeSource;
+        clock_->SetTimeSource(ts);
+        ts->Release();
+        tt_mf_create_attributes(&attrs_);
+        if (attrs) {
+            attrs->CopyAllItems(attrs_);
+            attrs->GetUnknown(MF_SESSION_TOPOLOADER, IID_IMFTopoLoader, (void **)&custom_loader_);
+        }
+    }
+    ~Session()
+    {
+        teardown();
+        clock_->Release();
+        attrs_->Release();
+        if (custom_loader_) custom_loader_->Release();
+        for (auto &c : commands_) if (c.topo) c.topo->Release();
+    }
+
+    /* ---- helpers ---- */
+    void session_event(MediaEventType type, HRESULT hr, const PROPVARIANT *v = nullptr) { event(type, hr, v); }
+    void topology_status(DWORD status)
+    {
+        IMFMediaEvent_ *e;
+        PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+        pv.vt = VT_UNKNOWN; pv.punkVal = topo_ ? (tt::IUnknown *)static_cast<IMFTopology_ *>(topo_) : nullptr;
+        static const GUID null = {};
+        tt_mf_create_media_event(MESessionTopologyStatus, null, S_OK, &pv, &e);
+        e->SetUINT32(MF_EVENT_TOPOLOGY_STATUS, status);
+        queue_->QueueEvent(e);
+        e->Release();
+    }
+    void listen(IMFMediaEventGenerator_ *g, int kind)
+    {
+        EventListener *l = new EventListener(this, g, kind);
+        listeners_.push_back(l);
+        if (g->BeginGetEvent(l, nullptr) < 0) l->stopped = true;
+    }
+    void teardown()
+    {
+        for (auto *l : listeners_) { l->stopped = true; l->Release(); }
+        listeners_.clear();
+        for (auto &b : branches_) {
+            b.reset();
+            for (auto *t : b.transforms) t->Release();
+            if (b.stream) b.stream->Release();
+            if (b.sink) b.sink->Release();
+            if (b.media_sink) b.media_sink->Release();
+            if (b.source) b.source->Release();
+        }
+        branches_.clear();
+        for (auto *s : sources_) s->Release();
+        sources_.clear();
+        for (auto *s : sinks_) {
+            s->SetPresentationClock(nullptr);
+            s->Release();
+        }
+        sinks_.clear();
+        if (topo_) { topo_->Release(); topo_ = nullptr; }
+    }
+    /* Close/Shutdown: the media sinks go down with the session (activated ones through their activate) */
+    void shutdown_sinks()
+    {
+        std::vector<IMFActivate_ *> acts;
+        std::vector<IMFMediaSink_ *> sinks;
+        if (topo_) for (auto *n : topo_->nodes_) {
+            IMFActivate_ *a = nullptr;
+            if (n->GetUnknown(TT_TOPONODE_ACTIVATE, IID_IMFActivate, (void **)&a) >= 0) acts.push_back(a);
+        }
+        for (auto *k : sinks_) { k->AddRef(); sinks.push_back(k); }
+        teardown();
+        for (auto *a : acts) { a->ShutdownObject(); a->Release(); }
+        for (auto *k : sinks) { k->Shutdown(); k->Release(); }
+    }
+    Branch *branch_of_stream(IMFMediaStream_ *s) { for (auto &b : branches_) if (b.stream == s) return &b; return nullptr; }
+    Branch *branch_of_sink(IMFStreamSink_ *s) { for (auto &b : branches_) if (b.sink == s) return &b; return nullptr; }
+
+    /* builds the branches of a resolved topology */
+    HRESULT build(Topology *t)
+    {
+        for (auto *n : t->nodes_) {
+            if (n->type_ != MF_TOPOLOGY_SOURCESTREAM_NODE) continue;
+            Node *cur = n;
+            Branch b;
+            b.source_node = n;
+            IMFStreamDescriptor_ *sd = nullptr;
+            if (n->GetUnknown(MF_TOPONODE_SOURCE, IID_IMFMediaSource, (void **)&b.source) < 0) return MF_E_TOPO_MISSING_SOURCE;
+            if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0) { b.source->Release(); return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; }
+            sd->GetStreamIdentifier(&b.stream_id);
+            sd->Release();
+            while (!cur->outputs_.empty() && cur->outputs_[0].node) {
+                cur = cur->outputs_[0].node;
+                tt::IUnknown *obj = nullptr;
+                cur->GetObject(&obj);
+                if (!obj) break;
+                if (cur->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
+                    IMFTransform_ *tr;
+                    if (obj->QueryInterface(IID_IMFTransform, (void **)&tr) >= 0) { b.transforms.push_back(tr); b.drained.push_back(false); }
+                } else if (cur->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
+                    obj->QueryInterface(IID_IMFStreamSink, (void **)&b.sink);
+                    if (b.sink) b.sink->GetMediaSink(&b.media_sink);
+                }
+                obj->Release();
+            }
+            if (!b.sink) {   /* a branch without a sink is not played */
+                for (auto *tr : b.transforms) tr->Release();
+                b.source->Release();
+                continue;
+            }
+            bool have = false;
+            for (auto *s : sources_) if (s == b.source) have = true;
+            if (!have) { sources_.push_back(b.source); b.source->AddRef(); listen(b.source, 0); }
+            have = false;
+            for (auto *s : sinks_) if (s == b.media_sink) have = true;
+            if (!have && b.media_sink) {
+                sinks_.push_back(b.media_sink); b.media_sink->AddRef();
+                b.media_sink->SetPresentationClock(clock_);   /* the sink registers as a clock state sink */
+            }
+            listen(b.sink, 2);
+            for (auto *tr : b.transforms) tr->ProcessMessage(0x10000000 /* NOTIFY_BEGIN_STREAMING */, 0);
+            branches_.push_back(b);
+        }
+        return branches_.empty() ? MF_E_TOPO_UNSUPPORTED : S_OK;
+    }
+
+    /* ---- the data path ---- */
+    enum Pull { GOT, PENDING, END, FAIL };
+    Pull pull(Branch &b, size_t level, IMFSample_ **out)
+    {
+        *out = nullptr;
+        if (level == 0) {
+            if (!b.queued.empty()) { *out = b.queued.front(); b.queued.pop_front(); return GOT; }
+            if (b.source_eos) return END;
+            if (!b.source_pending && b.stream) {
+                HRESULT hr = b.stream->RequestSample(nullptr);
+                if (hr == MF_E_END_OF_STREAM_) { b.source_eos = true; return END; }
+                if (hr < 0) return FAIL;
+                b.source_pending++;
+            }
+            return PENDING;
+        }
+        IMFTransform_ *t = b.transforms[level - 1];
+        for (int guard = 0; guard < 100000; guard++) {
+            MFT_OUTPUT_STREAM_INFO_ info = {};
+            t->GetOutputStreamInfo(0, &info);
+            MFT_OUTPUT_DATA_BUFFER_ buf = {};
+            if (!(info.dwFlags & 0x300 /* PROVIDES / CAN_PROVIDE_SAMPLES */)) {
+                IMFMediaBuffer_ *mb;
+                tt_mf_create_sample(&buf.pSample);
+                tt_mf_create_memory_buffer(info.cbSize ? info.cbSize : 65536, &mb);
+                buf.pSample->AddBuffer(mb);
+                mb->Release();
+            }
+            DWORD status = 0;
+            HRESULT hr = t->ProcessOutput(0, 1, &buf, &status);
+            if (buf.pEvents) buf.pEvents->Release();
+            if (hr >= 0 && buf.pSample) { *out = buf.pSample; return GOT; }
+            if (buf.pSample) buf.pSample->Release();
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {   /* keep the subtype, take the new geometry */
+                IMFMediaType_ *cur = nullptr, *avail = nullptr;
+                GUID want = {}, sub;
+                IMFMediaTypeHandler_ *h = nullptr;
+                if (level == b.transforms.size() && b.sink->GetMediaTypeHandler(&h) >= 0) { if (h->GetCurrentMediaType(&cur) >= 0) { cur->GetGUID(MF_MT_SUBTYPE, &want); cur->Release(); } }
+                bool set = false;
+                for (DWORD i = 0; !set && t->GetOutputAvailableType(0, i, &avail) >= 0; i++) {
+                    if (avail->GetGUID(MF_MT_SUBTYPE, &sub) >= 0 && (guid_eq(sub, want) || guid_eq(want, GUID{}))) {
+                        set = t->SetOutputType(0, avail, 0) >= 0;
+                        if (set && h) { IMFMediaType_ *full; if (t->GetOutputCurrentType(0, &full) >= 0) { h->SetCurrentMediaType(full); full->Release(); } }
+                    }
+                    avail->Release();
+                }
+                if (h) h->Release();
+                if (!set) return FAIL;
+                continue;
+            }
+            if (hr != MF_E_TRANSFORM_NEED_MORE_INPUT) return FAIL;
+            if (b.drained[level - 1]) return END;
+            IMFSample_ *in = nullptr;
+            Pull p = pull(b, level - 1, &in);
+            if (p == GOT) {
+                hr = t->ProcessInput(0, in, 0);
+                in->Release();
+                if (hr < 0 && hr != MF_E_NOTACCEPTING) return FAIL;
+                continue;
+            }
+            if (p == END) {
+                t->ProcessMessage(0x10000002 /* NOTIFY_END_OF_STREAM */, 0);
+                t->ProcessMessage(1 /* COMMAND_DRAIN */, 0);
+                b.drained[level - 1] = true;
+                continue;
+            }
+            return p;
+        }
+        return FAIL;
+    }
+    void pump(Branch &b)
+    {
+        if (state_ != STARTED && state_ != PAUSED) return;
+        while (b.sink_requests > 0 && !b.marker_sent) {
+            IMFSample_ *s = nullptr;
+            Pull p = pull(b, b.transforms.size(), &s);
+            if (p == GOT) {
+                b.sink_requests--;
+                b.sink->ProcessSample(s);
+                s->Release();
+                continue;
+            }
+            if (p == END || p == FAIL) {
+                if (p == FAIL) TT_TRACE("mf: media session: a branch failed, ending it\n");
+                b.marker_sent = true;
+                b.sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr);
+            }
+            break;
+        }
+    }
+    void check_end()
+    {
+        if (ended_ || state_ != STARTED || branches_.empty()) return;
+        for (auto &b : branches_) if (!b.done) return;
+        ended_ = true;
+        session_event(MEEndOfPresentation, S_OK);
+        topology_status(MF_TOPOSTATUS_ENDED);
+        clock_->Stop();
+        for (auto *s : sources_) s->Stop();
+        for (auto &b : branches_) {
+            for (auto *t : b.transforms) t->ProcessMessage(0 /* COMMAND_FLUSH */, 0);
+            b.reset();
+            b.sink_requests = 0;
+        }
+        state_ = STOPPED;
+        first_start_ = true;
+        session_event(MESessionEnded, S_OK);
+    }
+
+    /* ---- events from sources, streams, sinks ---- */
+    void on_event(EventListener *l, IMFMediaEvent_ *e)
+    {
+        tt::ScopedLock lk(lock_);
+        if (state_ == SHUTDOWN || l->stopped) return;
+        MediaEventType type = 0; HRESULT status = S_OK;
+        e->GetType(&type); e->GetStatus(&status);
+        PROPVARIANT v; memset(&v, 0, sizeof v);
+        e->GetValue(&v);
+        switch (type) {
+        case MENewStream: case MEUpdatedStream: {
+            IMFMediaStream_ *s = nullptr;
+            if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFMediaStream, (void **)&s);
+            if (!s) break;
+            IMFStreamDescriptor_ *sd = nullptr;
+            DWORD id = 0;
+            if (s->GetStreamDescriptor(&sd) >= 0) { sd->GetStreamIdentifier(&id); sd->Release(); }
+            for (auto &b : branches_) {
+                IMFMediaSource_ *src = nullptr;
+                if (b.stream_id != id || s->GetMediaSource(&src) < 0) continue;
+                bool mine = src == b.source;
+                src->Release();
+                if (!mine || b.stream == s) continue;
+                if (b.stream) b.stream->Release();
+                b.stream = s; s->AddRef();
+                if (type == MENewStream) listen(s, 1);
+            }
+            s->Release();
+            break;
+        }
+        case MESourceStarted: case MESourceSeeked: case MESourcePaused: case MESourceStopped:
+            if (pending_ != P_NONE && --pending_count_ <= 0) complete_pending(status);
+            break;
+        case MEMediaSample: {
+            Branch *b = nullptr;
+            for (auto &x : branches_) if (static_cast<IMFMediaEventGenerator_ *>(x.stream) == l->gen) b = &x;
+            IMFSample_ *s = nullptr;
+            if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFSample, (void **)&s);
+            if (b && s) {
+                if (b->source_pending) b->source_pending--;
+                b->queued.push_back(s);
+                pump(*b);
+            } else if (s) s->Release();
+            break;
+        }
+        case MEEndOfStream: {
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen) { b.source_eos = true; b.source_pending = 0; pump(b); }
+            break;
+        }
+        case MEStreamSinkRequestSample: {
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen) { b.sink_requests++; pump(b); }
+            break;
+        }
+        case MEStreamSinkMarker: {
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen && b.marker_sent && status >= 0) b.done = true;
+            check_end();
+            break;
+        }
+        case MEError_:
+            session_event(MEError_, status);
+            break;
+        default: break;
+        }
+        prop_clear(&v);
+    }
+
+    /* ---- commands ---- */
+    enum { C_SETTOPO, C_START, C_PAUSE, C_STOP, C_CLOSE, C_CLEAR, C_RATE };
+    void submit(const Command &c)
+    {
+        commands_.push_back(c);
+        if (!busy_) { busy_ = true; AddRef(); tt_mf_queue_work(run_commands, this); }
+    }
+    static void run_commands(void *p)
+    {
+        Session *s = (Session *)p;
+        {
+            tt::ScopedLock l(s->lock_);
+            s->next_command();
+        }
+        s->Release();
+    }
+    /* runs commands until one waits for its sources (lock held) */
+    void next_command()
+    {
+        while (pending_ == P_NONE) {
+            if (commands_.empty() || state_ == SHUTDOWN) { busy_ = false; return; }
+            Command c = commands_.front();
+            commands_.pop_front();
+            execute(c);
+            if (c.topo) c.topo->Release();
+            prop_clear(&c.pos);
+        }
+    }
+    void complete_pending(HRESULT status)
+    {
+        Pending p = pending_;
+        pending_ = P_NONE;
+        if (p == P_START) {
+            if (seek_) {
+                for (auto &b : branches_) {
+                    for (auto *t : b.transforms) t->ProcessMessage(0 /* COMMAND_FLUSH */, 0);
+                    b.sink->Flush();
+                    b.reset();
+                }
+            }
+            if (first_start_) {
+                for (auto &b : branches_) for (auto *t : b.transforms) t->ProcessMessage(0x10000003 /* NOTIFY_START_OF_STREAM */, 0);
+                topology_status(MF_TOPOSTATUS_STARTED_SOURCE);
+            }
+            state_ = STARTED;
+            ended_ = false;
+            clock_->Start(seek_ || first_start_ ? start_pos_ : PRESENTATION_CURRENT_POSITION);
+            first_start_ = false;
+            IMFMediaEvent_ *e;
+            static const GUID null = {};
+            tt_mf_create_media_event(MESessionStarted, null, status, nullptr, &e);
+            e->SetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, 0);
+            queue_->QueueEvent(e);
+            e->Release();
+            for (auto &b : branches_) pump(b);
+        } else if (p == P_PAUSE) {
+            session_event(MESessionPaused, status);
+        } else if (p == P_STOP) {
+            for (auto &b : branches_) {
+                for (auto *t : b.transforms) t->ProcessMessage(0 /* COMMAND_FLUSH */, 0);
+                b.sink->Flush();
+                b.reset();
+                b.sink_requests = 0;
+            }
+            first_start_ = true;
+            session_event(MESessionStopped, status);
+        }
+        next_command();
+    }
+    void execute(const Command &c)
+    {
+        switch (c.op) {
+        case C_SETTOPO: {
+            IMFTopology_ *resolved = nullptr;
+            HRESULT hr = S_OK;
+            if (c.flags & 2 /* MFSESSION_SETTOPOLOGY_NORESOLUTION */) { resolved = c.topo; resolved->AddRef(); }
+            else {
+                Topology *in = new Topology;
+                hr = in->CloneFrom(c.topo);
+                for (auto *n : in->nodes_) {
+                    if (hr < 0) break;
+                    if (n->type_ != MF_TOPOLOGY_OUTPUT_NODE) continue;
+                    IMFStreamSink_ *ss = nullptr;
+                    hr = bind_sink(n, &ss);
+                    if (ss) ss->Release();
+                }
+                if (hr >= 0) {
+                    IMFTopoLoader_ *loader = custom_loader_ ? custom_loader_ : new TopoLoader;
+                    if (custom_loader_) loader->AddRef();
+                    hr = loader->Load(in, &resolved, nullptr);
+                    loader->Release();
+                }
+                in->Release();
+            }
+            Topology *t = resolved ? Topology::from(resolved) : nullptr;
+            if (hr >= 0 && !t) hr = MF_E_TOPO_UNSUPPORTED;
+            if (hr >= 0) {
+                if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
+                teardown();
+                topo_ = t; t->AddRef();
+                hr = build(t);
+                if (hr < 0) teardown();
+            }
+            PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+            pv.vt = VT_UNKNOWN; pv.punkVal = (tt::IUnknown *)(hr >= 0 ? resolved : c.topo);
+            session_event(MESessionTopologySet, hr, &pv);
+            if (resolved) resolved->Release();
+            if (hr >= 0) {
+                state_ = STOPPED;
+                first_start_ = true;
+                topology_status(MF_TOPOSTATUS_READY);
+                IMFMediaEvent_ *e;
+                static const GUID null = {};
+                tt_mf_create_media_event(MESessionCapabilitiesChanged, null, S_OK, nullptr, &e);
+                DWORD caps = 0; GetSessionCapabilities(&caps);
+                e->SetUINT32(MF_EVENT_SESSIONCAPS, caps);
+                e->SetUINT32(MF_EVENT_SESSIONCAPS_DELTA, caps);
+                queue_->QueueEvent(e);
+                e->Release();
+            }
+            break;
+        }
+        case C_START: {
+            if (!topo_ || state_ == CLOSED) { session_event(MESessionStarted, MF_E_INVALIDREQUEST); break; }
+            bool has_pos = c.pos.vt == VT_I8;
+            seek_ = has_pos && (state_ == STARTED || state_ == PAUSED);
+            start_pos_ = has_pos ? c.pos.hVal : 0;
+            if (state_ == STARTED && !has_pos) { session_event(MESessionStarted, S_OK); break; }
+            pending_ = P_START;
+            pending_count_ = (int)sources_.size();
+            for (auto *s : sources_) {
+                IMFPresentationDescriptor_ *pd = nullptr;
+                for (auto &b : branches_) if (b.source == s && !pd) b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
+                HRESULT hr = pd ? s->Start(pd, nullptr, &c.pos) : MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
+                if (pd) pd->Release();
+                if (hr < 0) { pending_ = P_NONE; session_event(MESessionStarted, hr); return; }
+            }
+            break;
+        }
+        case C_PAUSE: {
+            if (state_ != STARTED) { session_event(MESessionPaused, state_ == PAUSED ? S_OK : topo_ ? MF_E_SESSION_PAUSEWHILESTOPPED : MF_E_INVALIDREQUEST); break; }
+            clock_->Pause();
+            state_ = PAUSED;
+            pending_ = P_PAUSE;
+            pending_count_ = (int)sources_.size();
+            for (auto *s : sources_) if (s->Pause() < 0) pending_count_--;
+            if (pending_count_ <= 0) complete_pending(S_OK);
+            break;
+        }
+        case C_STOP: {
+            if (state_ != STARTED && state_ != PAUSED) { session_event(MESessionStopped, topo_ ? S_OK : MF_E_INVALIDREQUEST); break; }
+            clock_->Stop();
+            state_ = STOPPED;
+            pending_ = P_STOP;
+            pending_count_ = (int)sources_.size();
+            for (auto *s : sources_) if (s->Stop() < 0) pending_count_--;
+            if (pending_count_ <= 0) complete_pending(S_OK);
+            break;
+        }
+        case C_CLOSE: {
+            if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
+            shutdown_sinks();
+            state_ = CLOSED;
+            session_event(MESessionClosed, S_OK);
+            break;
+        }
+        case C_CLEAR:
+            session_event(MESessionTopologiesCleared, state_ == CLOSED ? MF_E_INVALIDREQUEST : S_OK);
+            break;
+        case C_RATE: {
+            rate_ = c.rate;
+            clock_->set_rate(c.rate);
+            PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+            pv.vt = VT_R4; pv.fltVal = c.rate;
+            session_event(MESessionRateChanged, S_OK, &pv);
+            break;
+        }
+        }
+    }
+
+    /* ---- IMFMediaSession ---- */
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI SetTopology(DWORD flags, IMFTopology_ *topo) override
+    {
+        if (!topo) return E_INVALIDARG;
+        Topology *t = Topology::from(topo);
+        if (!t) return E_INVALIDARG;
+        for (auto *n : t->nodes_) {   /* source nodes are checked at once */
+            if (n->type_ != MF_TOPOLOGY_SOURCESTREAM_NODE) continue;
+            tt::IUnknown *u = nullptr;
+            IMFPresentationDescriptor_ *pd = nullptr;
+            IMFStreamDescriptor_ *sd = nullptr;
+            if (n->GetUnknown(MF_TOPONODE_SOURCE, IID_IMFMediaSource, (void **)&u) < 0) return MF_E_TOPO_MISSING_SOURCE;
+            u->Release();
+            if (n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd) < 0) return MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
+            if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0) { pd->Release(); return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; }
+            DWORD id = 0, count = 0;
+            bool selected = false;
+            sd->GetStreamIdentifier(&id);
+            sd->Release();
+            pd->GetStreamDescriptorCount(&count);
+            for (DWORD i = 0; i < count; i++) {
+                BOOL sel = FALSE; IMFStreamDescriptor_ *x = nullptr; DWORD xid = 0;
+                if (pd->GetStreamDescriptorByIndex(i, &sel, &x) < 0) continue;
+                x->GetStreamIdentifier(&xid);
+                x->Release();
+                if (xid == id && sel) selected = true;
+            }
+            pd->Release();
+            if (!selected) return MF_E_TOPO_STREAM_DESCRIPTOR_NOT_SELECTED;
+        }
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        Command c = {}; c.op = C_SETTOPO; c.topo = topo; c.flags = flags; topo->AddRef();
+        submit(c);
+        return S_OK;
+    }
+    HRESULT WINAPI ClearTopologies() override
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        Command c = {}; c.op = C_CLEAR;
+        submit(c);
+        return S_OK;
+    }
+    HRESULT WINAPI Start(const GUID *format, const PROPVARIANT *pos) override
+    {
+        static const GUID null = {};
+        if (!pos) return E_POINTER;
+        if (format && !guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
+        if (pos->vt != VT_EMPTY && pos->vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        Command c = {}; c.op = C_START;
+        c.pos.vt = pos->vt; c.pos.hVal = pos->hVal;
+        submit(c);
+        return S_OK;
+    }
+    HRESULT simple(int op)
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        Command c = {}; c.op = op;
+        submit(c);
+        return S_OK;
+    }
+    HRESULT WINAPI Pause() override { return simple(C_PAUSE); }
+    HRESULT WINAPI Stop() override { return simple(C_STOP); }
+    HRESULT WINAPI Close() override { return simple(C_CLOSE); }
+    HRESULT WINAPI Shutdown() override
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
+        shutdown_sinks();
+        state_ = SHUTDOWN;
+        queue_->Shutdown();
+        return S_OK;
+    }
+    HRESULT WINAPI GetClock(IMFClock_ **clock) override
+    {
+        if (!clock) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        *clock = clock_; clock_->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI GetSessionCapabilities(DWORD *caps) override
+    {
+        if (!caps) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        *caps = 1 /* START */ | 0x40 /* DOES_NOT_USE_NETWORK */;
+        if (topo_) {
+            DWORD all = 6, c = 0;
+            for (auto *s : sources_) if (s->GetCharacteristics(&c) >= 0) { if (!(c & 2)) all &= ~2u; if (!(c & 4)) all &= ~4u; }
+            *caps |= (all & 2 ? 2 /* SEEK */ : 0) | (all & 4 ? 4 /* PAUSE */ : 0) | 0x10 /* RATE_FORWARD */;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetFullTopology(DWORD flags, ULONGLONG id, IMFTopology_ **topo) override
+    {
+        if (!topo) return E_POINTER;
+        *topo = nullptr;
+        tt::ScopedLock l(lock_);
+        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        if (!topo_ || (!(flags & 1 /* MFSESSION_GETFULLTOPOLOGY_CURRENT */) && topo_->id_ != id)) return MF_E_NOT_FOUND;
+        *topo = topo_; topo_->AddRef();
+        return S_OK;
+    }
+};
+
+EventListener::EventListener(Session *s, IMFMediaEventGenerator_ *g, int k) : session(s), gen(g), kind(k) { s->AddRef(); g->AddRef(); AddRef(); /* the session's reference */ }
+EventListener::~EventListener() { gen->Release(); session->Release(); }
+HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
+{
+    IMFMediaEvent_ *e = nullptr;
+    HRESULT hr = gen->EndGetEvent(r, &e);
+    if (hr < 0 || !e) { Release(); return S_OK; }
+    session->on_event(this, e);
+    e->Release();
+    if (stopped || gen->BeginGetEvent(this, nullptr) < 0) { Release(); return S_OK; }
+    return S_OK;
+}
+
+/* services: rate control and rate support, plus whatever the sinks offer (volume, video display) */
+class SessionServices final : public tt::Com<SessionServices, IMFGetService_> {
+public:
+    Session *s;
+    explicit SessionServices(Session *x) : s(x) { s->AddRef(); }
+    ~SessionServices() { s->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFGetService }); }
+    HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override;
+};
+class SessionRate final : public tt::Com<SessionRate, IMFRateControl_> {
+public:
+    Session *s;
+    explicit SessionRate(Session *x) : s(x) { s->AddRef(); }
+    ~SessionRate() { s->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFRateControl }); }
+    HRESULT WINAPI SetRate(BOOL thin, float rate) override
+    {
+        if (thin) return MF_E_THINNING_UNSUPPORTED;
+        if (rate < 0) return MF_E_REVERSE_UNSUPPORTED;
+        if (rate > 8.0f) return MF_E_UNSUPPORTED_RATE;
+        tt::ScopedLock l(s->lock_);
+        if (s->state_ == Session::SHUTDOWN) return MF_E_SHUTDOWN;
+        Session::Command c = {}; c.op = Session::C_RATE; c.rate = rate;
+        s->submit(c);
+        return S_OK;
+    }
+    HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
+    {
+        if (!rate) return E_POINTER;
+        if (thin) *thin = FALSE;
+        *rate = s->rate_;
+        return S_OK;
+    }
+};
+class SessionRateSupport final : public tt::Com<SessionRateSupport, IMFRateSupport_> {
+public:
+    Session *s;
+    explicit SessionRateSupport(Session *x) : s(x) { s->AddRef(); }
+    ~SessionRateSupport() { s->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFRateSupport }); }
+    HRESULT WINAPI GetSlowestRate(int dir, BOOL thin, float *rate) override
+    {
+        if (!rate) return E_POINTER;
+        *rate = 0;
+        if (thin) return MF_E_THINNING_UNSUPPORTED;
+        return dir ? MF_E_REVERSE_UNSUPPORTED : S_OK;
+    }
+    HRESULT WINAPI GetFastestRate(int dir, BOOL thin, float *rate) override
+    {
+        if (!rate) return E_POINTER;
+        *rate = 0;
+        if (thin) return MF_E_THINNING_UNSUPPORTED;
+        if (dir) return MF_E_REVERSE_UNSUPPORTED;
+        *rate = 8.0f;
+        return S_OK;
+    }
+    HRESULT WINAPI IsRateSupported(BOOL thin, float rate, float *nearest) override
+    {
+        if (nearest) *nearest = rate < 0 ? 0 : rate > 8 ? 8 : rate;
+        if (thin) return MF_E_THINNING_UNSUPPORTED;
+        if (rate < 0) return MF_E_REVERSE_UNSUPPORTED;
+        return rate > 8 ? MF_E_UNSUPPORTED_RATE : S_OK;
+    }
+};
+
+HRESULT WINAPI Session::QueryInterface(const GUID &iid, void **out)
+{
+    if (out && iid == IID_IMFGetService) { *out = static_cast<IMFGetService_ *>(new SessionServices(this)); return S_OK; }
+    return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSession });
+}
+HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (service == MF_RATE_CONTROL_SERVICE) {
+        if (iid == IID_IMFRateControl) { *out = static_cast<IMFRateControl_ *>(new SessionRate(s)); return S_OK; }
+        if (iid == IID_IMFRateSupport) { *out = static_cast<IMFRateSupport_ *>(new SessionRateSupport(s)); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    std::vector<IMFMediaSink_ *> sinks;
+    {
+        tt::ScopedLock l(s->lock_);
+        if (s->state_ == Session::SHUTDOWN) return MF_E_SHUTDOWN;
+        for (auto *k : s->sinks_) { k->AddRef(); sinks.push_back(k); }
+    }
+    HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
+    for (auto *k : sinks) {
+        IMFGetService_ *gs = nullptr;
+        if (hr < 0 && k->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0) { hr = gs->GetService(service, iid, out); gs->Release(); if (hr < 0) hr = MF_E_UNSUPPORTED_SERVICE; }
+        k->Release();
+    }
+    return hr;
+}
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateMediaSession(IMFAttributes_ *config, IMFMediaSession_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = new Session(config);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFGetService(tt::IUnknown *obj, const GUID &service, const GUID &iid, void **out)
+{
+    if (!obj) return E_POINTER;
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    IMFGetService_ *gs = nullptr;
+    if (obj->QueryInterface(IID_IMFGetService, (void **)&gs) < 0) return MF_E_UNSUPPORTED_SERVICE;
+    HRESULT hr = gs->GetService(service, iid, out);
+    gs->Release();
+    return hr;
+}
+struct IMFShutdown_ : tt::IUnknown {
+    virtual HRESULT WINAPI Shutdown() = 0;
+    virtual HRESULT WINAPI GetShutdownStatus(DWORD *status) = 0;
+};
+static WINAPI HRESULT tt_MFShutdownObject(tt::IUnknown *obj)
+{
+    if (!obj) return S_OK;
+    IMFShutdown_ *s = nullptr;
+    if (obj->QueryInterface(IID_IMFShutdown, (void **)&s) >= 0) { s->Shutdown(); s->Release(); }
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFRequireProtectedEnvironment(IMFPresentationDescriptor_ *pd)
+{
+    if (!pd) return E_POINTER;
+    DWORD n = 0;
+    pd->GetStreamDescriptorCount(&n);
+    for (DWORD i = 0; i < n; i++) {
+        BOOL sel; IMFStreamDescriptor_ *sd;
+        if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
+        UINT prot = 0;
+        sd->GetUINT32(MF_SD_PROTECTED, &prot);
+        sd->Release();
+        if (sel && prot) return S_OK;
+    }
+    return S_FALSE;
+}
+
+TT_EXPORTS("mf", mf_session,
+    TT_X(MFCreateTopology), TT_X(MFCreateTopologyNode), TT_X(MFCreateTopoLoader), TT_X(MFGetTopoNodeCurrentType),
+    TT_X(MFCreatePresentationClock), TT_X(MFCreateMediaSession), TT_X(MFGetService), TT_X(MFShutdownObject),
+    TT_X(MFRequireProtectedEnvironment))
+TT_EXPORTS("mfplat", mfplat_clock, TT_X(MFCreateSystemTimeSource), TT_X(MFGetSystemTime))

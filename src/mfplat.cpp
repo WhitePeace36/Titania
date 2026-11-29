@@ -12,8 +12,6 @@
 #include <string>
 #include <vector>
 
-static void *co_alloc(size_t n) { return tt_heap_alloc(n, false); }
-static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 
 /* ================================================================== startup */
 
@@ -37,263 +35,10 @@ static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_MFShutdown(); }
 
 /* ================================================================== attributes */
 
+#include "mf_attr.h"
+using namespace tt_mfattr;
+
 namespace {
-
-enum : DWORD { T_UINT32 = VT_UI4, T_UINT64 = VT_UI8, T_DOUBLE = VT_R8, T_GUID = VT_CLSID, T_STRING = VT_LPWSTR,
-               T_BLOB = VT_VECTOR | VT_UI1, T_UNKNOWN = VT_UNKNOWN };
-
-struct Value {
-    DWORD vt = 0;
-    union { UINT u32; ULONGLONG u64; double d; GUID g; tt::IUnknown *unk; };
-    std::vector<uint8_t> bytes;   /* strings (UTF-16 with NUL) and blobs */
-    Value() : u64(0) {}
-    Value(const Value &o) : vt(o.vt), bytes(o.bytes) { memcpy(&g, &o.g, sizeof g); if (vt == T_UNKNOWN && unk) unk->AddRef(); }
-    Value &operator=(const Value &o) { if (this != &o) { clear(); vt = o.vt; bytes = o.bytes; memcpy(&g, &o.g, sizeof g); if (vt == T_UNKNOWN && unk) unk->AddRef(); } return *this; }
-    ~Value() { clear(); }
-    void clear() { if (vt == T_UNKNOWN && unk) unk->Release(); vt = 0; bytes.clear(); }
-    bool operator==(const Value &o) const
-    {
-        if (vt != o.vt) return false;
-        switch (vt) {
-        case T_UINT32: return u32 == o.u32;
-        case T_UINT64: return u64 == o.u64;
-        case T_DOUBLE: return d == o.d;
-        case T_GUID: return guid_eq(g, o.g);
-        case T_UNKNOWN: return unk == o.unk;
-        default: return bytes == o.bytes;
-        }
-    }
-};
-/* PROPVARIANT -> Value; false for types attribute stores do not hold */
-bool from_prop(const PROPVARIANT &p, Value *v)
-{
-    v->clear();
-    switch (p.vt) {
-    case VT_UI4: v->vt = T_UINT32; v->u32 = p.ulVal; return true;
-    case VT_UI8: v->vt = T_UINT64; v->u64 = p.uhVal; return true;
-    case VT_R8: v->vt = T_DOUBLE; v->d = p.dblVal; return true;
-    case VT_CLSID: if (!p.puuid) return false; v->vt = T_GUID; v->g = *p.puuid; return true;
-    case VT_LPWSTR: {
-        if (!p.pwszVal) return false;
-        size_t n = (tt_wcslen(p.pwszVal) + 1) * 2;
-        v->vt = T_STRING; v->bytes.assign((const uint8_t *)p.pwszVal, (const uint8_t *)p.pwszVal + n);
-        return true;
-    }
-    case VT_VECTOR | VT_UI1: v->vt = T_BLOB; v->bytes.assign(p.blob.pBlobData, p.blob.pBlobData + p.blob.cbSize); return true;
-    case VT_UNKNOWN: v->vt = T_UNKNOWN; v->unk = (tt::IUnknown *)p.punkVal; if (v->unk) v->unk->AddRef(); return true;
-    }
-    return false;
-}
-void to_prop(const Value &v, PROPVARIANT *p)
-{
-    memset(p, 0, sizeof *p);
-    p->vt = (USHORT)v.vt;
-    switch (v.vt) {
-    case T_UINT32: p->ulVal = v.u32; break;
-    case T_UINT64: p->uhVal = v.u64; break;
-    case T_DOUBLE: p->dblVal = v.d; break;
-    case T_GUID: p->puuid = (GUID *)co_alloc(sizeof(GUID)); *p->puuid = v.g; break;
-    case T_STRING: p->pwszVal = (WCHAR *)co_alloc(v.bytes.size()); memcpy(p->pwszVal, v.bytes.data(), v.bytes.size()); break;
-    case T_BLOB: p->blob.cbSize = (ULONG)v.bytes.size(); p->blob.pBlobData = (BYTE *)co_alloc(v.bytes.size() ? v.bytes.size() : 1); memcpy(p->blob.pBlobData, v.bytes.data(), v.bytes.size()); break;
-    case T_UNKNOWN: p->punkVal = v.unk; if (v.unk) v.unk->AddRef(); break;
-    }
-}
-
-/* the attribute store behind every IMFAttributes-derived object */
-template <class Derived, class I> class Attributes : public tt::Com<Derived, I> {
-protected:
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    std::vector<std::pair<GUID, Value>> items_;
-    Value *find(const GUID &k) { for (auto &i : items_) if (guid_eq(i.first, k)) return &i.second; return nullptr; }
-    HRESULT get(const GUID &k, DWORD vt, Value *out)
-    {
-        tt::ScopedLock l(lock_);
-        Value *v = find(k);
-        if (!v) return MF_E_ATTRIBUTENOTFOUND;
-        if (v->vt != vt) return MF_E_INVALIDTYPE;
-        *out = *v;
-        return S_OK;
-    }
-    HRESULT set(const GUID &k, const Value &v)
-    {
-        tt::ScopedLock l(lock_);
-        if (Value *e = find(k)) *e = v; else items_.push_back({ k, v });
-        return S_OK;
-    }
-public:
-    HRESULT WINAPI GetItem(const GUID &k, PROPVARIANT *value) override
-    {
-        tt::ScopedLock l(lock_);
-        Value *v = find(k);
-        if (!v) return MF_E_ATTRIBUTENOTFOUND;
-        if (value) to_prop(*v, value);
-        return S_OK;
-    }
-    HRESULT WINAPI GetItemType(const GUID &k, DWORD *type) override
-    {
-        if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        Value *v = find(k);
-        if (!v) return MF_E_ATTRIBUTENOTFOUND;
-        *type = v->vt;
-        return S_OK;
-    }
-    HRESULT WINAPI CompareItem(const GUID &k, const PROPVARIANT &value, BOOL *result) override
-    {
-        if (!result) return E_POINTER;
-        Value want;
-        tt::ScopedLock l(lock_);
-        Value *v = find(k);
-        *result = v && from_prop(value, &want) && *v == want;
-        return S_OK;
-    }
-    HRESULT WINAPI Compare(IMFAttributes_ *theirs, int match, BOOL *result) override
-    {
-        if (!theirs || !result) return E_POINTER;
-        if (match < 0 || match > 4) return E_INVALIDARG;
-        UINT mine_n = 0, their_n = 0;
-        this->GetCount(&mine_n);
-        theirs->GetCount(&their_n);
-        auto contains = [](IMFAttributes_ *a, IMFAttributes_ *b) {   /* every item of a is in b, equal */
-            UINT n = 0; a->GetCount(&n);
-            for (UINT i = 0; i < n; i++) {
-                GUID k; PROPVARIANT pv; BOOL eq = FALSE;
-                if (a->GetItemByIndex(i, &k, &pv) < 0) return false;
-                b->CompareItem(k, pv, &eq);
-                ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv);
-                if (!eq) return false;
-            }
-            return true;
-        };
-        IMFAttributes_ *me = static_cast<IMFAttributes_ *>(this);
-        switch (match) {
-        case 0: *result = contains(me, theirs); break;                            /* MF_ATTRIBUTES_MATCH_OUR_ITEMS */
-        case 1: *result = contains(theirs, me); break;                            /* THEIR_ITEMS */
-        case 2: *result = mine_n == their_n && contains(me, theirs); break;       /* ALL_ITEMS */
-        case 3: {                                                                  /* INTERSECTION */
-            bool ok = true;
-            UINT n = mine_n;
-            for (UINT i = 0; i < n && ok; i++) {
-                GUID k; PROPVARIANT pv; DWORD t;
-                if (GetItemByIndex(i, &k, &pv) < 0) break;
-                if (theirs->GetItemType(k, &t) >= 0) { BOOL eq = FALSE; theirs->CompareItem(k, pv, &eq); ok = eq; }
-                ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv);
-            }
-            *result = ok;
-            break;
-        }
-        case 4: *result = mine_n <= their_n ? contains(me, theirs) : contains(theirs, me); break;   /* SMALLER */
-        }
-        return S_OK;
-    }
-    HRESULT WINAPI GetUINT32(const GUID &k, UINT *value) override { Value v; HRESULT hr = get(k, T_UINT32, &v); if (hr >= 0 && value) *value = v.u32; return hr; }
-    HRESULT WINAPI GetUINT64(const GUID &k, ULONGLONG *value) override { Value v; HRESULT hr = get(k, T_UINT64, &v); if (hr >= 0 && value) *value = v.u64; return hr; }
-    HRESULT WINAPI GetDouble(const GUID &k, double *value) override { Value v; HRESULT hr = get(k, T_DOUBLE, &v); if (hr >= 0 && value) *value = v.d; return hr; }
-    HRESULT WINAPI GetGUID(const GUID &k, GUID *value) override { Value v; HRESULT hr = get(k, T_GUID, &v); if (hr >= 0 && value) *value = v.g; return hr; }
-    HRESULT WINAPI GetStringLength(const GUID &k, UINT *len) override { Value v; HRESULT hr = get(k, T_STRING, &v); if (hr >= 0 && len) *len = (UINT)v.bytes.size() / 2 - 1; return hr; }
-    HRESULT WINAPI GetString(const GUID &k, WCHAR *buf, UINT size, UINT *len) override
-    {
-        Value v;
-        HRESULT hr = get(k, T_STRING, &v);
-        if (hr < 0) return hr;
-        UINT n = (UINT)v.bytes.size() / 2;
-        if (len) *len = n - 1;
-        if (!buf || size < n) return E_NOT_SUFFICIENT_BUFFER;
-        memcpy(buf, v.bytes.data(), v.bytes.size());
-        return S_OK;
-    }
-    HRESULT WINAPI GetAllocatedString(const GUID &k, WCHAR **out, UINT *len) override
-    {
-        if (!out || !len) return E_POINTER;
-        *out = nullptr;
-        Value v;
-        HRESULT hr = get(k, T_STRING, &v);
-        if (hr < 0) return hr;
-        *out = (WCHAR *)co_alloc(v.bytes.size());
-        memcpy(*out, v.bytes.data(), v.bytes.size());
-        *len = (UINT)v.bytes.size() / 2 - 1;
-        return S_OK;
-    }
-    HRESULT WINAPI GetBlobSize(const GUID &k, UINT *size) override { Value v; HRESULT hr = get(k, T_BLOB, &v); if (hr >= 0 && size) *size = (UINT)v.bytes.size(); return hr; }
-    HRESULT WINAPI GetBlob(const GUID &k, BYTE *buf, UINT size, UINT *got) override
-    {
-        Value v;
-        HRESULT hr = get(k, T_BLOB, &v);
-        if (hr < 0) return hr;
-        if (got) *got = (UINT)v.bytes.size();
-        if (!buf || size < v.bytes.size()) return E_NOT_SUFFICIENT_BUFFER;
-        memcpy(buf, v.bytes.data(), v.bytes.size());
-        return S_OK;
-    }
-    HRESULT WINAPI GetAllocatedBlob(const GUID &k, BYTE **out, UINT *size) override
-    {
-        if (!out || !size) return E_POINTER;
-        *out = nullptr; *size = 0;
-        Value v;
-        HRESULT hr = get(k, T_BLOB, &v);
-        if (hr < 0) return hr;
-        *out = (BYTE *)co_alloc(v.bytes.size() ? v.bytes.size() : 1);
-        memcpy(*out, v.bytes.data(), v.bytes.size());
-        *size = (UINT)v.bytes.size();
-        return S_OK;
-    }
-    HRESULT WINAPI GetUnknown(const GUID &k, const GUID &iid, void **out) override
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        Value v;
-        HRESULT hr = get(k, T_UNKNOWN, &v);
-        if (hr < 0) return hr;
-        return v.unk ? v.unk->QueryInterface(iid, out) : E_NOINTERFACE;
-    }
-    HRESULT WINAPI SetItem(const GUID &k, const PROPVARIANT &value) override { Value v; if (!from_prop(value, &v)) return MF_E_INVALIDTYPE; return set(k, v); }
-    HRESULT WINAPI DeleteItem(const GUID &k) override
-    {
-        tt::ScopedLock l(lock_);
-        for (size_t i = 0; i < items_.size(); i++) if (guid_eq(items_[i].first, k)) { items_.erase(items_.begin() + (long)i); break; }
-        return S_OK;
-    }
-    HRESULT WINAPI DeleteAllItems() override { tt::ScopedLock l(lock_); items_.clear(); return S_OK; }
-    HRESULT WINAPI SetUINT32(const GUID &k, UINT value) override { Value v; v.vt = T_UINT32; v.u32 = value; return set(k, v); }
-    HRESULT WINAPI SetUINT64(const GUID &k, ULONGLONG value) override { Value v; v.vt = T_UINT64; v.u64 = value; return set(k, v); }
-    HRESULT WINAPI SetDouble(const GUID &k, double value) override { Value v; v.vt = T_DOUBLE; v.d = value; return set(k, v); }
-    HRESULT WINAPI SetGUID(const GUID &k, const GUID &value) override { Value v; v.vt = T_GUID; v.g = value; return set(k, v); }
-    HRESULT WINAPI SetString(const GUID &k, const WCHAR *value) override
-    {
-        if (!value) return E_INVALIDARG;
-        Value v; v.vt = T_STRING;
-        size_t n = (tt_wcslen(value) + 1) * 2;
-        v.bytes.assign((const uint8_t *)value, (const uint8_t *)value + n);
-        return set(k, v);
-    }
-    HRESULT WINAPI SetBlob(const GUID &k, const BYTE *buf, UINT size) override
-    {
-        if (!buf && size) return E_INVALIDARG;
-        Value v; v.vt = T_BLOB;
-        if (size) v.bytes.assign(buf, buf + size);
-        return set(k, v);
-    }
-    HRESULT WINAPI SetUnknown(const GUID &k, tt::IUnknown *unk) override { Value v; v.vt = T_UNKNOWN; v.unk = unk; if (unk) unk->AddRef(); return set(k, v); }
-    HRESULT WINAPI LockStore() override { pthread_mutex_lock(&lock_); return S_OK; }
-    HRESULT WINAPI UnlockStore() override { pthread_mutex_unlock(&lock_); return S_OK; }
-    HRESULT WINAPI GetCount(UINT *count) override { if (!count) return E_POINTER; tt::ScopedLock l(lock_); *count = (UINT)items_.size(); return S_OK; }
-    HRESULT WINAPI GetItemByIndex(UINT index, GUID *key, PROPVARIANT *value) override
-    {
-        tt::ScopedLock l(lock_);
-        if (index >= items_.size()) return E_INVALIDARG;
-        if (key) *key = items_[index].first;
-        if (value) to_prop(items_[index].second, value);
-        return S_OK;
-    }
-    HRESULT WINAPI CopyAllItems(IMFAttributes_ *dest) override
-    {
-        if (!dest) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        dest->DeleteAllItems();
-        for (auto &i : items_) { PROPVARIANT pv; to_prop(i.second, &pv); dest->SetItem(i.first, pv); ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv); }
-        return S_OK;
-    }
-};
 
 class AttributeStore final : public Attributes<AttributeStore, IMFAttributes_> {
 public:
@@ -584,12 +329,14 @@ static WINAPI HRESULT tt_MFLockWorkQueue(DWORD queue) { return queue_valid(queue
 namespace {
 class MediaEvent final : public Attributes<MediaEvent, IMFMediaEvent_> {
 public:
-    MediaEventType type; GUID ext; HRESULT status; Value value;
+    MediaEventType type; GUID ext; HRESULT status;
+    PROPVARIANT value = {};   /* any variant type (VT_I8 start positions, VT_R4 rates, VT_UNKNOWN objects...) */
+    ~MediaEvent() { prop_clear(&value); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFMediaEvent }); }
     HRESULT WINAPI GetType(MediaEventType *t) override { if (!t) return E_POINTER; *t = type; return S_OK; }
     HRESULT WINAPI GetExtendedType(GUID *e) override { if (!e) return E_POINTER; *e = ext; return S_OK; }
     HRESULT WINAPI GetStatus(HRESULT *s) override { if (!s) return E_POINTER; *s = status; return S_OK; }
-    HRESULT WINAPI GetValue(PROPVARIANT *v) override { if (!v) return E_POINTER; if (value.vt) to_prop(value, v); else memset(v, 0, sizeof *v); return S_OK; }
+    HRESULT WINAPI GetValue(PROPVARIANT *v) override { if (!v) return E_POINTER; return prop_copy(v, &value); }
 };
 
 class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
@@ -704,7 +451,7 @@ HRESULT tt_mf_create_media_event(MediaEventType type, const GUID &ext, HRESULT s
     if (!out) return E_INVALIDARG;
     MediaEvent *e = new MediaEvent;
     e->type = type; e->ext = ext; e->status = status;
-    if (value && value->vt) from_prop(*value, &e->value);
+    if (value && value->vt && prop_copy(&e->value, value) < 0) memset(&e->value, 0, sizeof e->value);
     *out = e;
     return S_OK;
 }
@@ -714,6 +461,78 @@ static WINAPI HRESULT tt_MFCreateMediaEvent(MediaEventType type, const GUID *ext
     return tt_mf_create_media_event(type, ext ? *ext : null, status, value, out);
 }
 static WINAPI HRESULT tt_MFCreateEventQueue(IMFMediaEventQueue_ **out) { if (!out) return E_INVALIDARG; *out = new EventQueue; return S_OK; }
+HRESULT tt_mf_create_event_queue(IMFMediaEventQueue_ **out) { return tt_MFCreateEventQueue(out); }
+HRESULT tt_mf_create_attributes(IMFAttributes_ **out) { return tt_MFCreateAttributes(out, 0); }
+HRESULT tt_mf_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out) { return tt_MFCreateAsyncResult(obj, cb, state, out); }
+HRESULT tt_mf_invoke(IMFAsyncResult_ *r) { return tt_MFInvokeCallback(r); }
+
+namespace {
+WINAPI DWORD thread_thunk(void *p)
+{
+    Work *w = (Work *)p;
+    w->fn(w->ctx);
+    delete w;
+    return 0;
+}
+}
+bool tt_mf_thread(void (*fn)(void *), void *ctx)
+{
+    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static ct_t ct; static ch_t ch;
+    if (!ct) { ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle"); ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread"); }
+    Work *w = new Work{ fn, ctx };
+    HANDLE h = ct ? ct(nullptr, 0, thread_thunk, w, 0, nullptr) : nullptr;
+    if (!h) { delete w; return false; }
+    ch(h);
+    return true;
+}
+
+/* ================================================================== collections */
+
+namespace {
+class Collection final : public tt::Com<Collection, IMFCollection_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<tt::IUnknown *> items_;
+public:
+    ~Collection() { for (auto *u : items_) if (u) u->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFCollection }); }
+    HRESULT WINAPI GetElementCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)items_.size(); return S_OK; }
+    HRESULT WINAPI GetElement(DWORD i, tt::IUnknown **out) override
+    {
+        if (!out) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *out = nullptr;
+        if (i >= items_.size()) return E_INVALIDARG;
+        *out = items_[i];
+        if (!*out) return E_UNEXPECTED_;
+        (*out)->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI AddElement(tt::IUnknown *e) override { tt::ScopedLock l(lock_); if (e) e->AddRef(); items_.push_back(e); return S_OK; }
+    HRESULT WINAPI RemoveElement(DWORD i, tt::IUnknown **out) override
+    {
+        if (!out) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *out = nullptr;
+        if (i >= items_.size()) return E_INVALIDARG;
+        *out = items_[i];   /* the reference moves to the caller */
+        items_.erase(items_.begin() + i);
+        return S_OK;
+    }
+    HRESULT WINAPI InsertElementAt(DWORD i, tt::IUnknown *e) override
+    {
+        tt::ScopedLock l(lock_);
+        if (i > items_.size()) items_.resize(i, nullptr);   /* Windows pads the gap with empty slots */
+        if (e) e->AddRef();
+        items_.insert(items_.begin() + i, e);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveAllElements() override { tt::ScopedLock l(lock_); for (auto *u : items_) if (u) u->Release(); items_.clear(); return S_OK; }
+};
+}
+HRESULT tt_mf_create_collection(IMFCollection_ **out) { if (!out) return E_POINTER; *out = new Collection; return S_OK; }
+static WINAPI HRESULT tt_MFCreateCollection(IMFCollection_ **out) { return tt_mf_create_collection(out); }
 
 /* ================================================================== audio formats */
 
@@ -1004,7 +823,7 @@ TT_EXPORTS("mfplat", mfplat,
     TT_X(MFPutWorkItem), TT_X(MFPutWorkItem2), TT_X(MFPutWorkItemEx), TT_X(MFAllocateWorkQueue), TT_X(MFAllocateWorkQueueEx),
     TT_X(MFUnlockWorkQueue), TT_X(MFLockWorkQueue), TT_X(MFCreateMediaEvent), TT_X(MFCreateEventQueue),
     TT_X(MFInitMediaTypeFromWaveFormatEx), TT_X(MFCreateWaveFormatExFromMFMediaType), TT_X(MFTRegister), TT_X(MFTUnregister),
-    TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCalculateImageSize))
+    TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCalculateImageSize), TT_X(MFCreateCollection))
 TT_EXPORTS("propsys", propsys_convert,
     TT_X(PropVariantToInt64), TT_X(PropVariantToUInt64), TT_X(PropVariantToInt32), TT_X(PropVariantToUInt32), TT_X(PropVariantToDouble),
     TT_X(PropVariantToBoolean))
