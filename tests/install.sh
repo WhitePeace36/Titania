@@ -8,8 +8,21 @@ trap 'rm -rf "$T"' EXIT
 D=$T/dest
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
-inst() { DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=${B}32 sh packaging/install.sh "$@"; }
+inst() { DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=${B}32 DEPS=$T/deps sh packaging/install.sh "$@"; }
 export XDG_CACHE_HOME=$T/cache XDG_DATA_HOME=$T/data HOME=$T/home
+
+# stand-ins for Titania's own DXVK / VKD3D-Proton (make deps) and for an installed Proton:
+# empty DLLs under their names
+F=$B/tests/fakedll.dll
+for f in dxvk/x64/d3d11.dll dxvk/x64/dxgi.dll dxvk/x32/d3d11.dll vkd3d-proton/x64/d3d12.dll vkd3d-proton/x86/d3d12.dll; do
+    G=$F; case $f in */x32/*|*/x86/*) [ -f "${B}32/tests/fakedll.dll" ] && G=${B}32/tests/fakedll.dll ;; esac
+    mkdir -p "$(dirname "$T/deps/$f")" && cp "$G" "$T/deps/$f"
+done
+echo "DXVK test" >"$T/deps/VERSIONS"
+mkdir -p "$T/proton/files/lib/wine/dxvk/x86_64-windows" "$T/override"
+cp "$F" "$T/proton/files/lib/wine/dxvk/x86_64-windows/d3d11.dll"
+cp "$F" "$T/proton/files/lib/wine/dxvk/x86_64-windows/d3d9.dll"
+cp "$F" "$T/override/d3d11.dll"
 
 # a file of somebody else in the same tree must survive uninstall
 mkdir -p "$D/usr/bin" && echo other >"$D/usr/bin/other-tool"
@@ -32,6 +45,30 @@ ck "installed runtime runs hello.exe" 'printf "%s" "$out" | grep -q kernel32=yes
 if [ -x "${B}32/titania" ] && [ -f "${B}32/tests/hello.exe" ]; then
     out=$(cd "${B}32/tests" && TITANIA32= "$D/usr/lib/titania/x86_64/titania" hello.exe 2>&1)
     ck "installed 64-bit runtime hands a PE32 program to lib/titania/i386" 'printf "%s" "$out" | grep -q kernel32=yes'
+fi
+
+# Titania's own DXVK/VKD3D-Proton: after TITANIA_DLL_PATH, before Proton's (the last fallback)
+ck "DXVK and VKD3D-Proton installed" '[ -f "$D/usr/lib/titania/dxvk/x64/d3d11.dll" ] && [ -f "$D/usr/lib/titania/vkd3d-proton/x86/d3d12.dll" ]'
+dp() { (cd "$B/tests" && env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED TITANIA_PROTON=0 "$@" "$D/usr/lib/titania/x86_64/titania" dllpath.exe "$DLL" 2>&1); }
+DLL=d3d11.dll; out=$(dp)
+ck "d3d11.dll comes from lib/titania/dxvk/x64" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk.x64.d3d11.dll" || { echo "$out"; false; }'
+DLL=d3d12.dll; out=$(dp)
+ck "d3d12.dll comes from lib/titania/vkd3d-proton/x64" 'printf "%s" "$out" | grep -qi "LOADED .*titania.vkd3d-proton.x64.d3d12.dll" || { echo "$out"; false; }'
+DLL=d3d11.dll; out=$(dp TITANIA_DLL_PATH="$T/override")
+ck "TITANIA_DLL_PATH overrides Titania's DXVK" 'printf "%s" "$out" | grep -qi "LOADED .*override.d3d11.dll" || { echo "$out"; false; }'
+DLL=d3d11.dll; out=$(dp TITANIA_PROTON="$T/proton")
+ck "Titania's DXVK wins over Proton's" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk.x64.d3d11.dll" || { echo "$out"; false; }'
+DLL=d3d9.dll; out=$(dp TITANIA_PROTON="$T/proton")
+ck "Proton's DXVK is the fallback for DLLs Titania lacks" 'printf "%s" "$out" | grep -qi "LOADED .*x86_64-windows.d3d9.dll" || { echo "$out"; false; }'
+DLL=d3d11.dll; out=$(dp TITANIA_BUNDLED=0)
+ck "TITANIA_BUNDLED=0 skips Titania's DXVK" 'printf "%s" "$out" | grep -q "FAILED 126" || { echo "$out"; false; }'
+DLL=d3d11.dll; out=$(dp TITANIA_BUNDLED=0 TITANIA_PROTON="$T/proton")
+ck "TITANIA_BUNDLED=0 falls back to Proton's" 'printf "%s" "$out" | grep -qi "LOADED .*x86_64-windows.d3d11.dll" || { echo "$out"; false; }'
+DLL=d3d11.dll; out=$(dp PROTON_NO_D3D11=1)
+ck "PROTON_NO_D3D11 also hides Titania's d3d11" 'printf "%s" "$out" | grep -q "FAILED 126" || { echo "$out"; false; }'
+if [ -x "${B}32/titania" ] && [ -f "${B}32/tests/dllpath.exe" ]; then
+    out=$(cd "${B}32/tests" && env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED TITANIA_PROTON=0 "$D/usr/lib/titania/x86_64/titania" dllpath.exe d3d11.dll 2>&1)
+    ck "32-bit: d3d11.dll comes from lib/titania/dxvk/x32" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk.x32.d3d11.dll" || { echo "$out"; false; }'
 fi
 
 # installing again replaces the earlier install (same manifest, no duplicates)

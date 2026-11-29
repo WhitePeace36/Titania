@@ -69,6 +69,7 @@ are vendored. Audio goes through PipeWire (pipewire-pulse) or PulseAudio.
 
 ```sh
 make                      # -> build/titania
+make deps                 # -> deps/: Titania's own DXVK (patched, built from source) and VKD3D-Proton
 make all32                # -> build32/titania, the 32-bit runtime (needs lib32-libpulse, lib32-pixman,
                           #    lib32 Mesa/Vulkan, lib32-wayland ...; titania starts it for 32-bit programs)
 make check32              # the test suite as 32-bit programs (i686-w64-mingw32)
@@ -89,14 +90,15 @@ TITANIA_TEST_KWIN=1 ...                      # the Wayland tests on a private kw
 ## Install
 
 ```sh
-make && make all32                    # the 32-bit runtime is installed when it is built
+make && make all32 && make deps       # the 32-bit runtime and deps/ are installed when built
 sudo make install                     # PREFIX=/usr/local; also DESTDIR, BINDIR, LIBDIR, DATADIR
 sudo make uninstall                   # same PREFIX/LIBDIR: removes exactly what install listed
 titania --clean-cache                 # delete your image cache (~/.cache/titania/images)
 ```
 
 `make install` puts the runtimes under `$LIBDIR/titania/{x86_64,i386}/` (each with its
-`ntdll.so`), links `$BINDIR/titania` to the 64-bit one and writes every installed path to
+`ntdll.so`), DXVK and VKD3D-Proton under `$LIBDIR/titania/{dxvk,vkd3d-proton}/`, links
+`$BINDIR/titania` to the 64-bit one and writes every installed path to
 `$LIBDIR/titania/install-manifest`. `make uninstall` removes the files in that manifest and
 nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 GiB in
 `~/.cache/titania/images`) are per-user data and stay; uninstall prints how to remove the cache.
@@ -107,16 +109,20 @@ nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 G
 build/titania game.exe [args...]
 ```
 
-For Direct3D, put DXVK's `d3d11.dll`/`dxgi.dll` (or VKD3D-Proton's `d3d12.dll`/`d3d12core.dll`)
-next to the game, or point `TITANIA_DLL_PATH` at the folder that contains them. DXVK 3.2
-needs `docs/dxvk-submission-timeout-race.patch`; without it the first submission can be
-misreported as a GPU hang.
+Direct3D runs on Titania's own pinned DXVK and VKD3D-Proton: `make deps` builds DXVK 3.2 from
+source with `docs/dxvk-submission-timeout-race.patch` (no DXVK release has that fix yet; without
+it the first submission can be misreported as a GPU hang) and fetches the VKD3D-Proton 3.1
+release (sha256-checked) into `deps/`; `make install` installs them under
+`$LIBDIR/titania/{dxvk,vkd3d-proton}`. Search order for these DLLs: next to the game,
+`TITANIA_DLL_PATH`, Titania's own copies, then an installed Proton's (the last fallback, also for
+dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Titania's copies.
 
 | Variable | Meaning |
 |---|---|
 | `TITANIA_PREFIX` | prefix directory (default `~/.local/share/titania/default`); `C:` is `$PREFIX/drive_c`, `Z:` is `/` |
 | `TITANIA_RELAY` | `1`: ring of recent builtin calls, printed on crashes (with `TITANIA_DEBUG`); `count`: call counts per function, printed at exit |
-| `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables) |
+| `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables); before Titania's own DXVK/VKD3D-Proton |
+| `TITANIA_BUNDLED` | `0` = do not use Titania's own DXVK/VKD3D-Proton |
 | `TITANIA_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
 | `TITANIA_STRICT` | abort on the first call to an unimplemented import |
 | `TITANIA_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |

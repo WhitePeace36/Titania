@@ -8,8 +8,15 @@
  *     fallback list of loader.cpp (gdiplus, mlang, xaudio2, d3dx, ...); never wined3d;
  *   - its metric-compatible Windows fonts (arial.ttf, times.ttf, ...) are linked into C:\windows\Fonts.
  * Search order for Proton: TITANIA_PROTON (a Proton directory), then Steam's compatibilitytools.d and
- * steamapps/common/Proton* (the most recently updated one wins). Explicit TITANIA_DLL_PATH and
- * DLLs next to the program still come first. TITANIA_PROTON=0 disables the integration.
+ * steamapps/common/Proton* (the most recently updated one wins). TITANIA_PROTON=0 disables the
+ * integration.
+ *
+ * Titania ships its own pinned DXVK (patched, packaging/deps.sh) and VKD3D-Proton under
+ * <libdir>/titania/{dxvk,vkd3d-proton} (from the build tree: deps/ at the repository root). They
+ * come first; an installed Proton's copies are the last fallback, for DLLs Titania does not ship
+ * (dxvk-nvapi, d7vk) or when it was installed without them. The order for these DLLs: next to
+ * the program, SetDllDirectory/AddDllDirectory, TITANIA_DLL_PATH, Titania's own, Proton's.
+ * TITANIA_BUNDLED=0 skips Titania's own copies (the test runner sets it).
  *
  * Proton's switches that apply to Titania (same names, same meaning):
  *   PROTON_USE_WINED3D / PROTON_USE_WINED3D11   ignored: Titania never uses wined3d (logged once)
@@ -24,12 +31,14 @@
 #include "titania.h"
 #include <dirent.h>
 #include <sched.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <string>
 #include <vector>
 
 static std::string proton_root;
 static bool proton_inited;
+static std::string bundled_dxvk, bundled_vkd3d;   /* Titania's own DXVK / VKD3D-Proton for this architecture */
 bool tt_proton_heap_zero, tt_proton_force_laa;
 
 static bool env_on(const char *n) { const char *v = getenv(n); return v && *v && strcmp(v, "0"); }
@@ -57,10 +66,32 @@ static void scan(const std::string &dir, const char *prefix, std::string &best, 
     }
     closedir(d);
 }
+/* <libdir>/titania/<arch>/titania -> <libdir>/titania/dxvk/x64 (installed); build/titania ->
+ * deps/dxvk/x64 (build tree, `make deps`) */
+static void bundled_init(void)
+{
+    const char *b = getenv("TITANIA_BUNDLED");
+    if (!b || strcmp(b, "0")) {
+        char self[4096];
+        ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+        if (n <= 0) return;
+        self[n] = 0;
+        std::string dir(self, strrchr(self, '/') - self);
+        for (const char *base : { "/..", "/../deps" }) {
+            std::string d = dir + base + "/dxvk/" + (TT_64 ? "x64" : "x32");
+            std::string v = dir + base + "/vkd3d-proton/" + (TT_64 ? "x64" : "x86");
+            if (bundled_dxvk.empty() && is_dir(d)) bundled_dxvk = d;
+            if (bundled_vkd3d.empty() && is_dir(v)) bundled_vkd3d = v;
+        }
+        if (!bundled_dxvk.empty()) TT_TRACE("bundled DXVK: %s\n", bundled_dxvk.c_str());
+        if (!bundled_vkd3d.empty()) TT_TRACE("bundled VKD3D-Proton: %s\n", bundled_vkd3d.c_str());
+    }
+}
 static void proton_init(void)
 {
     if (proton_inited) return;
     proton_inited = true;
+    bundled_init();
     const char *env = getenv("TITANIA_PROTON");
     if (env && !strcmp(env, "0")) return;
     if (env && *env) { proton_root = files_dir(env); if (proton_root.empty()) tt_log("TITANIA_PROTON=%s: no Proton files there\n", env); }
@@ -118,13 +149,13 @@ static bool exists_ci(const std::string &dir, const char *name, char *out, size_
 }
 static bool in_list(const char *l, const char *const *names) { for (int i = 0; names[i]; i++) if (!strcasecmp(l, names[i])) return true; return false; }
 
-/* loader.cpp: a system DLL from Proton's components, honouring Proton's switches. Like Proton's
- * DLL overrides they win over copies in the prefix: 1 found, -1 disabled (do not search further),
- * 0 not one of Proton's. */
+/* loader.cpp: a system DLL from Titania's own DXVK/VKD3D-Proton, else from Proton's components,
+ * honouring Proton's switches. Like Proton's DLL overrides they win over copies in the prefix:
+ * 1 found, -1 disabled (do not search further), 0 not one of these. */
 int tt_proton_search(const char *fname, char *out, size_t n)
 {
     proton_init();
-    if (proton_root.empty()) return 0;
+    if (proton_root.empty() && bundled_dxvk.empty() && bundled_vkd3d.empty()) return 0;
     static const char *const d3d11[] = { "d3d11.dll", "dxgi.dll", NULL };
     static const char *const d3d10[] = { "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", NULL };
     static const char *const d3d9[] = { "d3d9.dll", NULL };
@@ -138,13 +169,19 @@ int tt_proton_search(const char *fname, char *out, size_t n)
         tt_log("PROTON_USE_WINED3D/PROTON_NO_D8VK/PROTON_NO_D7VK ignored: Titania uses DXVK, VKD3D-Proton and d7vk, never wined3d\n");
     }
     auto pick = [&](bool ok) { return ok ? 1 : 0; };
+    /* Titania's own copy first, Proton's as the last fallback */
+    auto two = [&](const std::string &own, const char *comp) {
+        if (!own.empty() && exists_ci(own, fname, out, n)) return 1;
+        return proton_root.empty() ? 0 : pick(exists_ci(comp_dir(comp), fname, out, n));
+    };
     if (in_list(fname, d3d11) || in_list(fname, d3d10) || in_list(fname, d3d9)) {
         if (!strcasecmp(fname, "d3d11.dll") && env_on("PROTON_NO_D3D11")) return -1;
         if (in_list(fname, d3d10) && env_on("PROTON_NO_D3D10")) return -1;
-        return pick(exists_ci(comp_dir("dxvk"), fname, out, n));
+        return two(bundled_dxvk, "dxvk");
     }
-    if (in_list(fname, d3d8)) return pick(exists_ci(comp_dir("dxvk"), fname, out, n));
-    if (in_list(fname, d3d12)) return pick(exists_ci(comp_dir("vkd3d-proton"), fname, out, n));
+    if (in_list(fname, d3d8)) return two(bundled_dxvk, "dxvk");
+    if (in_list(fname, d3d12)) return two(bundled_vkd3d, "vkd3d-proton");
+    if (proton_root.empty()) return 0;
     if (in_list(fname, nvapi)) {
         if (!nvapi_enabled()) return -1;   /* Proton hides nvapi unless the GPU is NVIDIA (or forced) */
         return pick(exists_ci(comp_dir("nvapi"), fname, out, n));

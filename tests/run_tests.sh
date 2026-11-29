@@ -13,6 +13,8 @@ pass=0; fail=0; skip=0
 # Proton discovery (src/proton.cpp) stays off except in the tests that ask for it
 TT_PROTON_DIR=${TITANIA_PROTON:-}; [ "$TT_PROTON_DIR" = 0 ] && TT_PROTON_DIR=
 export TITANIA_PROTON=0
+# so are Titania's own DXVK/VKD3D-Proton (deps/, `make deps`): the Direct3D tests use TITANIA_DLL_PATH
+export TITANIA_BUNDLED=0
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
 
 run() {  # name expected-marker command...
@@ -283,6 +285,16 @@ wayland_tests() {  # compositor-label
         run "PROTON_NO_D3D11 disables d3d11" "cannot load dependency d3d11.dll" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" PROTON_NO_D3D11=1 ../titania d3d11clear.exe 10
         [ "$B" = build ] && run "d3d12clear (Proton's VKD3D-Proton)" "D3D12 OK" env -u TITANIA_DLL_PATH TITANIA_PROTON="$TT_PROTON_DIR" ../titania d3d12clear.exe 120
     else skip "Proton integration" "set TITANIA_PROTON to a Proton directory"; fi
+    # Titania's own DXVK / VKD3D-Proton (make deps -> deps/), used by default: no TITANIA_DLL_PATH
+    # and no Proton, so they are the only copies the loader can find; TITANIA_BUNDLED=0 hides them
+    dxa=x64; vka=x64; [ "$B" = build32 ] && { dxa=x32; vka=x86; }
+    if [ -f deps/dxvk/$dxa/d3d11.dll ]; then
+        run_dxvk "d3d11clear (Titania's own DXVK, the default)" "D3D11 OK" env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
+        run "TITANIA_BUNDLED=0 hides Titania's own DXVK" "cannot load dependency d3d11.dll" env -u TITANIA_DLL_PATH TITANIA_BUNDLED=0 ../titania d3d11clear.exe 10
+    else skip "d3d11clear (Titania's own DXVK)" "make deps"; fi
+    if [ -f deps/vkd3d-proton/$vka/d3d12.dll ] && [ -f deps/dxvk/$dxa/dxgi.dll ] && [ "$B" = build ]; then
+        run "d3d12clear (Titania's own VKD3D-Proton, the default)" "D3D12 OK" env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED ../titania d3d12clear.exe 120
+    fi
 }
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/titania-xdg-$$}"; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"

@@ -8,6 +8,8 @@
 #   $BINDIR/titania                         symlink to the 64-bit runtime
 #   $LIBDIR/titania/x86_64/titania          64-bit runtime, with its ntdll.so (Wine unix libraries)
 #   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so
+#   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
+#   $LIBDIR/titania/vkd3d-proton/{x64,x86}
 #   $LIBDIR/titania/install-manifest        every installed path (one per line, without DESTDIR);
 #                                           directories the install owns end in "/"
 #
@@ -15,7 +17,8 @@
 # ~/.local/share/titania, the image cache under ~/.cache/titania/images). Uninstall prints how to
 # remove the image cache (`titania --clean-cache`) instead of deleting it.
 #
-# Variables: DESTDIR, PREFIX (/usr/local), BINDIR, LIBDIR, DATADIR, BUILD (build), BUILD32 (build32).
+# Variables: DESTDIR, PREFIX (/usr/local), BINDIR, LIBDIR, DATADIR, BUILD (build), BUILD32 (build32),
+# DEPS (deps).
 set -eu
 
 cmd=${1:-}
@@ -26,6 +29,7 @@ DATADIR=${DATADIR:-$PREFIX/share}
 DESTDIR=${DESTDIR:-}
 BUILD=${BUILD:-build}
 BUILD32=${BUILD32:-build32}
+DEPS=${DEPS:-deps}
 TTLIB=$LIBDIR/titania
 MANIFEST=$TTLIB/install-manifest
 
@@ -65,7 +69,7 @@ tree() {   # src dst
         [ "$d" = . ] && continue
         own_dir "$2/${d#./}"
     done
-    (cd "$1" && find . -type f | LC_ALL=C sort) | while IFS= read -r f; do
+    (cd "$1" && find . -type f ! -name '.*' | LC_ALL=C sort) | while IFS= read -r f; do
         file 644 "$1/${f#./}" "$2/${f#./}"
     done
 }
@@ -90,6 +94,14 @@ do_install() {
         echo "install.sh: $BUILD32/titania not built (make all32): 32-bit programs will not run" >&2
     fi
     link "$TTLIB/x86_64/titania" "$BINDIR/titania"
+    # Titania's own DXVK and VKD3D-Proton (packaging/deps.sh), found by the runtime at ../dxvk etc.
+    if [ -d "$DEPS/dxvk/x64" ] && [ -d "$DEPS/vkd3d-proton/x64" ]; then
+        tree "$DEPS/dxvk" "$TTLIB/dxvk"
+        tree "$DEPS/vkd3d-proton" "$TTLIB/vkd3d-proton"
+        if [ -f "$DEPS/VERSIONS" ]; then file 644 "$DEPS/VERSIONS" "$TTLIB/VERSIONS-d3d"; fi
+    else
+        echo "install.sh: $DEPS/dxvk or $DEPS/vkd3d-proton missing (make deps): Direct3D needs TITANIA_DLL_PATH or an installed Proton" >&2
+    fi
     add "$MANIFEST"
     mkdir -p "$DESTDIR$TTLIB"
     cp "$tmpman" "$DESTDIR$MANIFEST"
