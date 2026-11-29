@@ -1085,6 +1085,1046 @@ static void test_atomic_wait()
     CHECK(__std_calloc_crt((size_t)1 << 62, 16) == nullptr);   /* overflow */
 }
 
+/* ================================================================== locales and iostreams
+ * The classes below follow Microsoft's <xlocale>, <xiosbase>, <streambuf>, <ostream> and <istream>:
+ * declaration order (vftables), access (decorated names), empty bases and virtual inheritance (the
+ * layouts) come out as in MSVC-compiled programs. Members the headers define inline are written
+ * here the same way, so the test exercises the layouts the headers read. */
+extern "C" {
+void *__cdecl __acrt_iob_func(unsigned);
+int __cdecl fflush(void *);
+void *__cdecl freopen(const char *, const char *, void *);
+void *__cdecl fopen(const char *, const char *);
+size_t __cdecl fread(void *, size_t, size_t, void *);
+int __cdecl fclose(void *);
+int __cdecl _dup(int);
+int __cdecl _dup2(int, int);
+int __cdecl remove(const char *);
+size_t __cdecl wcslen(const wchar_t *);
+}
+static void *crt_stdout() { return __acrt_iob_func(1); }
+/* the stack probe MSVC code calls for frames over a page (rax = size; probes each page below rsp) */
+__asm__(".globl __chkstk\n__chkstk:\n\tpushq %rcx\n\tpushq %rax\n\tleaq 24(%rsp), %rcx\n"
+        "1:\n\tcmpq $0x1000, %rax\n\tjb 2f\n\tsubq $0x1000, %rcx\n\ttestq %rcx, (%rcx)\n\tsubq $0x1000, %rax\n\tjmp 1b\n"
+        "2:\n\tsubq %rax, %rcx\n\ttestq %rcx, (%rcx)\n\tpopq %rax\n\tpopq %rcx\n\tret\n");
+
+struct _Mbstatet { unsigned long _Wchar; unsigned short _Byte, _State; };
+struct _Ctypevec { unsigned long _Page; const short *_Table; int _Delfl; wchar_t *_LocaleName; };
+struct _Cvtvec { unsigned int _Page, _Mbcurmax; int _Isclocale; unsigned char _Isleadbyte[32]; };
+struct _iobuf;
+static void test_locale();
+static void test_ios_base();
+namespace std {
+typedef long long streamsize, streamoff;
+enum _Uninitialized { _Noinit };
+using ::_Mbstatet;
+template <class S> class fpos {
+public:
+    fpos(streamoff o = 0) : _Myoff(o), _Fpos(0), _Mystate() {}
+    operator streamoff() const { return _Myoff + _Fpos; }
+    streamoff _Myoff; long long _Fpos; S _Mystate;
+};
+typedef fpos<_Mbstatet> streampos;
+template <class E> struct char_traits;
+template <> struct char_traits<char> { typedef int int_type; static int eof() { return -1; } };
+template <> struct char_traits<wchar_t> { typedef unsigned short int_type; static unsigned short eof() { return 0xFFFF; } };
+
+struct _Crt_new_delete {};
+template <class D> struct _Locbase {};
+class _Facet_base {
+public:
+    virtual ~_Facet_base() noexcept {}
+    virtual void _Incref() = 0;
+    virtual _Facet_base *_Decref() = 0;
+};
+template <class C> class _Yarn {
+public:
+    __declspec(dllimport) _Yarn();
+    __declspec(dllimport) _Yarn(const C *);
+    __declspec(dllimport) ~_Yarn();
+    __declspec(dllimport) _Yarn &operator=(const C *);
+    __declspec(dllimport) const C *_C_str() const;
+    __declspec(dllimport) bool _Empty() const;
+private:
+    C *_Myptr; C _Nul;
+};
+struct _Lockit_ { int _Locktype; };
+class _Locinfo;
+using ::_Ctypevec; using ::_Cvtvec;
+class _Locinfo {
+public:
+    __declspec(dllimport) _Locinfo(const char * = "C");
+    __declspec(dllimport) _Locinfo(int, const char *);
+    __declspec(dllimport) ~_Locinfo();
+    __declspec(dllimport) _Locinfo &_Addcats(int, const char *);
+    __declspec(dllimport) const char *_Getname() const;
+    __declspec(dllimport) _Cvtvec _Getcvt() const;
+    __declspec(dllimport) _Ctypevec _Getctype() const;
+    __declspec(dllimport) const char *_Getfalse() const;
+    __declspec(dllimport) const char *_Gettrue() const;
+    __declspec(dllimport) const char *_Getdays() const;
+    __declspec(dllimport) const char *_Getmonths() const;
+    __declspec(dllimport) int _Getdateorder() const;
+private:
+    _Lockit_ _Lock;
+    _Yarn<char> _Days, _Months; _Yarn<wchar_t> _W_Days, _W_Months; _Yarn<char> _Oldlocname, _Newlocname;
+};
+class locale : public _Locbase<int>, public _Crt_new_delete {
+public:
+    class id {
+    public:
+        __declspec(dllimport) id(size_t = 0);
+        __declspec(dllimport) operator size_t();
+        size_t _Id;
+    private:
+        __declspec(dllimport) static int _Id_cnt;
+        friend void ::test_locale();
+    };
+    class facet : public _Facet_base, public _Crt_new_delete {
+    public:
+        __declspec(dllimport) static size_t _Getcat(const facet ** = nullptr, const locale * = nullptr);
+        __declspec(dllimport) virtual void _Incref() override;
+        __declspec(dllimport) virtual _Facet_base *_Decref() override;
+        unsigned long refs() const { return _Myrefs; }
+    protected:
+        __declspec(dllimport) explicit facet(size_t = 0);
+        __declspec(dllimport) virtual ~facet() noexcept override;
+    private:
+        unsigned long _Myrefs;
+    };
+    class _Locimp : public facet {
+    public:
+        facet **_Facetvec; size_t _Facetcount; int _Catmask; bool _Xparent; _Yarn<char> _Name;
+    private:
+        __declspec(dllimport) static _Locimp *_Clocptr;
+        friend class locale;
+        friend void ::test_locale();
+        __declspec(dllimport) static _Locimp *__cdecl _New_Locimp(bool = false);
+        __declspec(dllimport) static _Locimp *__cdecl _New_Locimp(const _Locimp &);
+        __declspec(dllimport) static _Locimp *__cdecl _Makeloc(const _Locinfo &, int, _Locimp *, const locale *);
+        __declspec(dllimport) void _Addfac(facet *, size_t);
+    };
+    __declspec(dllimport) static const locale &__cdecl classic();
+    __declspec(dllimport) static locale __cdecl global(const locale &);
+    __declspec(dllimport) static locale __cdecl empty();
+    locale() noexcept : _Ptr(_Init(true)) {}
+    locale(const locale &o) noexcept : _Ptr(o._Ptr) { _Ptr->_Incref(); }
+    explicit locale(_Locimp *p) : _Ptr(p) {}
+    ~locale() noexcept { if (_Ptr) delete _Ptr->_Decref(); }
+    locale &operator=(const locale &o) { if (_Ptr != o._Ptr) { o._Ptr->_Incref(); delete _Ptr->_Decref(); _Ptr = o._Ptr; } return *this; }
+    const char *c_str() const { return _Ptr ? _Ptr->_Name._C_str() : ""; }
+    bool operator==(const locale &o) const { return _Ptr == o._Ptr || (strcmp(c_str(), "*") && !strcmp(c_str(), o.c_str())); }
+    const facet *_Getfacet(size_t i) const
+    {
+        const facet *f = i < _Ptr->_Facetcount ? _Ptr->_Facetvec[i] : nullptr;
+        if (f || !_Ptr->_Xparent) return f;
+        _Locimp *g = _Getgloballocale();
+        return i < g->_Facetcount ? g->_Facetvec[i] : nullptr;
+    }
+    _Locimp *_Ptr;
+private:
+    friend void ::test_locale();
+    __declspec(dllimport) static _Locimp *__cdecl _Init(bool = false);
+    __declspec(dllimport) static _Locimp *__cdecl _Getgloballocale();
+};
+static_assert(sizeof(locale) == 16, "locale is { 8 bytes of empty bases, _Locimp * }");
+/* use_facet as the headers write it */
+template <class F> const F &use_facet(const locale &loc)
+{
+    static const locale::facet *psave;
+    const size_t i = F::id;
+    const locale::facet *f = loc._Getfacet(i);
+    if (!f) {
+        F::_Getcat(&psave, &loc);
+        const_cast<locale::facet *>(psave)->_Incref();
+        f = psave;
+    }
+    return *static_cast<const F *>(f);
+}
+struct ctype_base : locale::facet {
+    enum { alnum = 0x107, alpha = 0x103, cntrl = 0x20, digit = 4, graph = 0x117, lower = 2, print = 0x1d7, punct = 0x10, space = 0x48, upper = 1, xdigit = 0x80, blank = 0x48 };
+    __declspec(dllimport) ctype_base(size_t = 0);
+    __declspec(dllimport) ~ctype_base() noexcept;
+};
+template <class E> class ctype;
+template <> class ctype<char> : public ctype_base {
+public:
+    __declspec(dllimport) static locale::id id;
+    __declspec(dllimport) static size_t __cdecl _Getcat(const locale::facet ** = nullptr, const locale * = nullptr);
+    __declspec(dllimport) explicit ctype(const short * = nullptr, bool = false, size_t = 0);
+    __declspec(dllimport) bool is(short, char) const;
+    __declspec(dllimport) const char *is(const char *, const char *, short *) const;
+    __declspec(dllimport) const char *scan_is(short, const char *, const char *) const;
+    __declspec(dllimport) const char *scan_not(short, const char *, const char *) const;
+    __declspec(dllimport) char tolower(char) const;
+    __declspec(dllimport) const char *tolower(char *, const char *) const;
+    __declspec(dllimport) char toupper(char) const;
+    __declspec(dllimport) const char *toupper(char *, const char *) const;
+    __declspec(dllimport) char widen(char) const;
+    __declspec(dllimport) const char *widen(const char *, const char *, char *) const;
+    __declspec(dllimport) char narrow(char, char = '\0') const;
+    __declspec(dllimport) const char *narrow(const char *, const char *, char, char *) const;
+    __declspec(dllimport) const short *table() const noexcept;
+    __declspec(dllimport) static const short *__cdecl classic_table() noexcept;
+    __declspec(dllimport) static const size_t table_size;
+protected:
+    __declspec(dllimport) virtual ~ctype() noexcept;
+    __declspec(dllimport) virtual char do_tolower(char) const;
+    __declspec(dllimport) virtual const char *do_tolower(char *, const char *) const;
+    __declspec(dllimport) virtual char do_toupper(char) const;
+    __declspec(dllimport) virtual const char *do_toupper(char *, const char *) const;
+    __declspec(dllimport) virtual char do_widen(char) const;
+    __declspec(dllimport) virtual const char *do_widen(const char *, const char *, char *) const;
+    __declspec(dllimport) virtual char do_narrow(char, char) const;
+    __declspec(dllimport) virtual const char *do_narrow(const char *, const char *, char, char *) const;
+public:
+    _Ctypevec _Ctype;
+};
+template <> class ctype<wchar_t> : public ctype_base {
+public:
+    __declspec(dllimport) static locale::id id;
+    __declspec(dllimport) static size_t __cdecl _Getcat(const locale::facet ** = nullptr, const locale * = nullptr);
+    __declspec(dllimport) explicit ctype(size_t = 0);
+    __declspec(dllimport) bool is(short, wchar_t) const;
+    __declspec(dllimport) const wchar_t *scan_not(short, const wchar_t *, const wchar_t *) const;
+    __declspec(dllimport) wchar_t tolower(wchar_t) const;
+    __declspec(dllimport) wchar_t toupper(wchar_t) const;
+    __declspec(dllimport) wchar_t widen(char) const;
+    __declspec(dllimport) char narrow(wchar_t, char = '\0') const;
+protected:
+    __declspec(dllimport) virtual ~ctype() noexcept;
+    __declspec(dllimport) virtual bool do_is(short, wchar_t) const;
+    __declspec(dllimport) virtual const wchar_t *do_is(const wchar_t *, const wchar_t *, short *) const;
+    __declspec(dllimport) virtual const wchar_t *do_scan_is(short, const wchar_t *, const wchar_t *) const;
+    __declspec(dllimport) virtual const wchar_t *do_scan_not(short, const wchar_t *, const wchar_t *) const;
+    __declspec(dllimport) virtual wchar_t do_tolower(wchar_t) const;
+    __declspec(dllimport) virtual const wchar_t *do_tolower(wchar_t *, const wchar_t *) const;
+    __declspec(dllimport) virtual wchar_t do_toupper(wchar_t) const;
+    __declspec(dllimport) virtual const wchar_t *do_toupper(wchar_t *, const wchar_t *) const;
+    __declspec(dllimport) virtual wchar_t do_widen(char) const;
+    __declspec(dllimport) virtual const char *do_widen(const char *, const char *, wchar_t *) const;
+    __declspec(dllimport) virtual char do_narrow(wchar_t, char) const;
+    __declspec(dllimport) virtual const wchar_t *do_narrow(const wchar_t *, const wchar_t *, char, char *) const;
+};
+class codecvt_base : public locale::facet {
+public:
+    enum { ok, partial, error, noconv };
+    __declspec(dllimport) codecvt_base(size_t = 0);
+    __declspec(dllimport) bool always_noconv() const noexcept;
+    __declspec(dllimport) int max_length() const noexcept;
+    __declspec(dllimport) int encoding() const noexcept;
+    __declspec(dllimport) ~codecvt_base() noexcept;
+protected:
+    __declspec(dllimport) virtual bool do_always_noconv() const noexcept;
+    __declspec(dllimport) virtual int do_max_length() const noexcept;
+    __declspec(dllimport) virtual int do_encoding() const noexcept;
+};
+template <class I, class X, class S> class codecvt;
+template <> class codecvt<char, char, _Mbstatet> : public codecvt_base {
+public:
+    __declspec(dllimport) static locale::id id;
+    __declspec(dllimport) static size_t __cdecl _Getcat(const locale::facet ** = nullptr, const locale * = nullptr);
+    __declspec(dllimport) int in(_Mbstatet &, const char *, const char *, const char *&, char *, char *, char *&) const;
+    __declspec(dllimport) int length(_Mbstatet &, const char *, const char *, size_t) const;
+};
+template <> class codecvt<wchar_t, char, _Mbstatet> : public codecvt_base {
+public:
+    __declspec(dllimport) static locale::id id;
+    __declspec(dllimport) static size_t __cdecl _Getcat(const locale::facet ** = nullptr, const locale * = nullptr);
+    __declspec(dllimport) int in(_Mbstatet &, const char *, const char *, const char *&, wchar_t *, wchar_t *, wchar_t *&) const;
+    __declspec(dllimport) int out(_Mbstatet &, const wchar_t *, const wchar_t *, const wchar_t *&, char *, char *, char *&) const;
+    __declspec(dllimport) int length(_Mbstatet &, const char *, const char *, size_t) const;
+};
+template <class E> class numpunct { public: __declspec(dllimport) static locale::id id; };
+
+/* <xiosbase>: MSVC lays out the stream classes with a vtordisp before their virtual base (the
+ * vbtables of msvcp140 say so: basic_ios at 16 in basic_ostream on x64) */
+#pragma vtordisp(push, 2)
+template <class D> class _Iosb {};
+class ios_base : public _Iosb<int> {
+public:
+    enum { skipws = 1, unitbuf = 2, uppercase = 4, showbase = 8, showpoint = 0x10, showpos = 0x20, left = 0x40, right = 0x80, internal = 0x100,
+           dec = 0x200, oct = 0x400, hex = 0x800, scientific = 0x1000, fixed = 0x2000, hexfloat = 0x3000, boolalpha = 0x4000,
+           adjustfield = 0x1c0, basefield = 0xe00, floatfield = 0x3000 };
+    enum { goodbit = 0, eofbit = 1, failbit = 2, badbit = 4 };
+    enum { in = 1, out = 2, ate = 4, app = 8, trunc = 0x10, binary = 0x20 };
+    enum { beg = 0, cur = 1, end = 2 };
+    enum event { erase_event, imbue_event, copyfmt_event };
+    typedef void (__cdecl *event_callback)(event, ios_base &, int);
+    class failure : public system_error {};
+    class Init { public: __declspec(dllimport) Init(); __declspec(dllimport) ~Init(); private: __declspec(dllimport) static int _Init_cnt; friend void ::test_ios_base(); };
+    __declspec(dllimport) bool good() const;
+    __declspec(dllimport) bool eof() const;
+    __declspec(dllimport) bool fail() const;
+    __declspec(dllimport) bool bad() const;
+    __declspec(dllimport) int rdstate() const;
+    __declspec(dllimport) void clear(int, bool);
+    __declspec(dllimport) void clear(int);
+    __declspec(dllimport) void setstate(int);
+    __declspec(dllimport) int exceptions() const;
+    __declspec(dllimport) void exceptions(int);
+    __declspec(dllimport) int flags() const;
+    __declspec(dllimport) int flags(int);
+    __declspec(dllimport) int setf(int);
+    __declspec(dllimport) int setf(int, int);
+    __declspec(dllimport) void unsetf(int);
+    __declspec(dllimport) streamsize precision() const;
+    __declspec(dllimport) streamsize precision(streamsize);
+    __declspec(dllimport) streamsize width() const;
+    __declspec(dllimport) streamsize width(streamsize);
+    __declspec(dllimport) locale getloc() const;
+    __declspec(dllimport) locale imbue(const locale &);
+    __declspec(dllimport) static int __cdecl xalloc();
+    __declspec(dllimport) long &iword(int);
+    __declspec(dllimport) void *&pword(int);
+    __declspec(dllimport) void register_callback(event_callback, int);
+    __declspec(dllimport) ios_base &copyfmt(const ios_base &);
+    __declspec(dllimport) static bool __cdecl sync_with_stdio(bool = true);
+    __declspec(dllimport) void swap(ios_base &);
+    __declspec(dllimport) explicit operator bool() const;
+    __declspec(dllimport) bool operator!() const;
+    __declspec(dllimport) virtual ~ios_base() noexcept;
+protected:
+    __declspec(dllimport) ios_base();
+public:
+    size_t _Stdstr;
+    int _Mystate, _Except, _Fmtfl;
+    streamsize _Prec, _Wide;
+    void *_Arr, *_Calls;
+    locale *_Ploc;
+};
+static_assert(sizeof(ios_base) == 72, "ios_base layout");
+
+template <class E, class T> class basic_ostream;
+template <class E, class T> class basic_streambuf {
+public:
+    typedef typename T::int_type int_type;
+    __declspec(dllimport) virtual ~basic_streambuf() noexcept;
+    __declspec(dllimport) streamsize sputn(const E *, streamsize);
+    __declspec(dllimport) int_type sputc(E);
+    __declspec(dllimport) int_type sgetc();
+    __declspec(dllimport) int_type sbumpc();
+    __declspec(dllimport) int_type snextc();
+    __declspec(dllimport) streamsize sgetn(E *, streamsize);
+    __declspec(dllimport) int_type sputbackc(E);
+    __declspec(dllimport) int_type sungetc();
+    __declspec(dllimport) void stossc();
+    __declspec(dllimport) streamsize in_avail();
+    __declspec(dllimport) int pubsync();
+    __declspec(dllimport) streampos pubseekoff(streamoff, int, int = 3);
+    __declspec(dllimport) streampos pubseekpos(streampos, int = 3);
+    __declspec(dllimport) basic_streambuf *pubsetbuf(E *, streamsize);
+    __declspec(dllimport) locale getloc() const;
+    __declspec(dllimport) locale pubimbue(const locale &);
+    __declspec(dllimport) virtual void _Lock();
+    __declspec(dllimport) virtual void _Unlock();
+protected:
+    __declspec(dllimport) basic_streambuf();
+    __declspec(dllimport) E *eback() const;
+    __declspec(dllimport) E *gptr() const;
+    __declspec(dllimport) E *egptr() const;
+    __declspec(dllimport) E *pbase() const;
+    __declspec(dllimport) E *pptr() const;
+    __declspec(dllimport) E *epptr() const;
+    __declspec(dllimport) void gbump(int);
+    __declspec(dllimport) void pbump(int);
+    __declspec(dllimport) void setg(E *, E *, E *);
+    __declspec(dllimport) void setp(E *, E *);
+    __declspec(dllimport) void setp(E *, E *, E *);
+    __declspec(dllimport) streamsize _Gnavail() const;
+    __declspec(dllimport) streamsize _Pnavail() const;
+    __declspec(dllimport) virtual int_type overflow(int_type = T::eof());
+    __declspec(dllimport) virtual int_type pbackfail(int_type = T::eof());
+    __declspec(dllimport) virtual streamsize showmanyc();
+    __declspec(dllimport) virtual int_type underflow();
+    __declspec(dllimport) virtual int_type uflow();
+    __declspec(dllimport) virtual streamsize xsgetn(E *, streamsize);
+    __declspec(dllimport) virtual streamsize xsputn(const E *, streamsize);
+    __declspec(dllimport) virtual streampos seekoff(streamoff, int, int = 3);
+    __declspec(dllimport) virtual streampos seekpos(streampos, int = 3);
+    __declspec(dllimport) virtual basic_streambuf *setbuf(E *, streamsize);
+    __declspec(dllimport) virtual int sync();
+    __declspec(dllimport) virtual void imbue(const locale &);
+private:
+    E *_Gfirst, *_Pfirst, **_IGfirst, **_IPfirst, *_Gnext, *_Pnext, **_IGnext, **_IPnext;
+    int _Gcount, _Pcount, *_IGcount, *_IPcount;
+    locale *_Plocale;
+};
+template <class E, class T> class basic_ios : public ios_base {
+public:
+    __declspec(dllimport) explicit basic_ios(basic_streambuf<E, T> *);
+    __declspec(dllimport) virtual ~basic_ios() noexcept;
+    __declspec(dllimport) void clear(int = 0, bool = false);
+    __declspec(dllimport) void setstate(int, bool = false);
+    __declspec(dllimport) basic_ios &copyfmt(const basic_ios &);
+    __declspec(dllimport) basic_ostream<E, T> *tie() const;
+    __declspec(dllimport) basic_ostream<E, T> *tie(basic_ostream<E, T> *);
+    __declspec(dllimport) basic_streambuf<E, T> *rdbuf() const;
+    __declspec(dllimport) basic_streambuf<E, T> *rdbuf(basic_streambuf<E, T> *);
+    __declspec(dllimport) locale imbue(const locale &);
+    __declspec(dllimport) E fill() const;
+    __declspec(dllimport) E fill(E);
+    __declspec(dllimport) char narrow(E, char = '\0') const;
+    __declspec(dllimport) E widen(char) const;
+protected:
+    __declspec(dllimport) basic_ios();
+public:
+    basic_streambuf<E, T> *_Mystrbuf; basic_ostream<E, T> *_Tiestr; E _Fillch;
+};
+template <class E, class T> class basic_ostream : virtual public basic_ios<E, T> {
+public:
+    __declspec(dllimport) explicit basic_ostream(basic_streambuf<E, T> *, bool = false);
+    __declspec(dllimport) virtual ~basic_ostream() noexcept;
+    __declspec(dllimport) basic_ostream &operator<<(short);
+    __declspec(dllimport) basic_ostream &operator<<(unsigned short);
+    __declspec(dllimport) basic_ostream &operator<<(int);
+    __declspec(dllimport) basic_ostream &operator<<(unsigned int);
+    __declspec(dllimport) basic_ostream &operator<<(long);
+    __declspec(dllimport) basic_ostream &operator<<(unsigned long);
+    __declspec(dllimport) basic_ostream &operator<<(long long);
+    __declspec(dllimport) basic_ostream &operator<<(unsigned long long);
+    __declspec(dllimport) basic_ostream &operator<<(float);
+    __declspec(dllimport) basic_ostream &operator<<(double);
+    __declspec(dllimport) basic_ostream &operator<<(long double);
+    __declspec(dllimport) basic_ostream &operator<<(bool);
+    __declspec(dllimport) basic_ostream &operator<<(const void *);
+    __declspec(dllimport) basic_ostream &operator<<(basic_ostream &(__cdecl *)(basic_ostream &));
+    __declspec(dllimport) basic_ostream &operator<<(ios_base &(__cdecl *)(ios_base &));
+    __declspec(dllimport) basic_ostream &operator<<(basic_streambuf<E, T> *);
+    __declspec(dllimport) basic_ostream &put(E);
+    __declspec(dllimport) basic_ostream &write(const E *, streamsize);
+    __declspec(dllimport) basic_ostream &flush();
+    __declspec(dllimport) basic_ostream &seekp(streampos);
+    __declspec(dllimport) basic_ostream &seekp(streamoff, int);
+    __declspec(dllimport) streampos tellp();
+};
+template <class E, class T> class basic_istream : virtual public basic_ios<E, T> {
+public:
+    typedef typename T::int_type int_type;
+    __declspec(dllimport) explicit basic_istream(basic_streambuf<E, T> *, bool = false);
+    __declspec(dllimport) virtual ~basic_istream() noexcept;
+    __declspec(dllimport) basic_istream &operator>>(short &);
+    __declspec(dllimport) basic_istream &operator>>(int &);
+    __declspec(dllimport) basic_istream &operator>>(unsigned int &);
+    __declspec(dllimport) basic_istream &operator>>(long &);
+    __declspec(dllimport) basic_istream &operator>>(long long &);
+    __declspec(dllimport) basic_istream &operator>>(unsigned long long &);
+    __declspec(dllimport) basic_istream &operator>>(float &);
+    __declspec(dllimport) basic_istream &operator>>(double &);
+    __declspec(dllimport) basic_istream &operator>>(bool &);
+    __declspec(dllimport) basic_istream &operator>>(void *&);
+    __declspec(dllimport) basic_istream &operator>>(ios_base &(__cdecl *)(ios_base &));
+    __declspec(dllimport) int_type get();
+    __declspec(dllimport) basic_istream &get(E &);
+    __declspec(dllimport) basic_istream &get(E *, streamsize, E);
+    __declspec(dllimport) basic_istream &getline(E *, streamsize);
+    __declspec(dllimport) basic_istream &getline(E *, streamsize, E);
+    __declspec(dllimport) basic_istream &ignore(streamsize = 1, int_type = T::eof());
+    __declspec(dllimport) int_type peek();
+    __declspec(dllimport) basic_istream &read(E *, streamsize);
+    __declspec(dllimport) streamsize readsome(E *, streamsize);
+    __declspec(dllimport) basic_istream &putback(E);
+    __declspec(dllimport) basic_istream &unget();
+    __declspec(dllimport) streamsize gcount() const;
+    __declspec(dllimport) int sync();
+    __declspec(dllimport) basic_istream &seekg(streamoff, int);
+    __declspec(dllimport) streampos tellg();
+    streamsize _Chcount;
+};
+template <class E, class T> class basic_iostream : public basic_istream<E, T>, public basic_ostream<E, T> {
+public:
+    __declspec(dllimport) explicit basic_iostream(basic_streambuf<E, T> *);
+    __declspec(dllimport) virtual ~basic_iostream() noexcept;
+};
+#pragma vtordisp(pop)
+typedef basic_streambuf<char, char_traits<char>> streambuf;
+typedef basic_ostream<char, char_traits<char>> ostream;
+typedef basic_istream<char, char_traits<char>> istream;
+typedef basic_iostream<char, char_traits<char>> iostream;
+typedef basic_ostream<wchar_t, char_traits<wchar_t>> wostream;
+__declspec(dllimport) extern ostream cout, cerr, clog;
+__declspec(dllimport) extern istream cin;
+__declspec(dllimport) extern wostream wcout;
+__declspec(dllimport) _iobuf *__cdecl _Fiopen(const char *, int, int);
+} // namespace std
+static_assert(sizeof(std::ostream) == 16 + 96 && sizeof(std::istream) == 24 + 96 && sizeof(std::iostream) == 32 + 96, "MSVC layouts with vtordisp");
+
+/* the manipulators (header code) */
+static std::ios_base &__cdecl hex_(std::ios_base &s) { s.setf(std::ios_base::hex, std::ios_base::basefield); return s; }
+static std::ios_base &__cdecl boolalpha_(std::ios_base &s) { s.setf(std::ios_base::boolalpha); return s; }
+static std::ostream &__cdecl endl_(std::ostream &os) { os.put('\n'); os.flush(); return os; }
+
+/* a stream buffer of the program's: a fixed array for output, a string for input */
+struct test_buf : std::streambuf {
+    char out[256]; char in[256];
+    int syncs = 0, overflows = 0, seeks = 0;
+    bool full = false;
+    test_buf(const char *input = "")
+    {
+        memset(out, 0, sizeof out);
+        size_t n = strlen(input); memcpy(in, input, n);
+        setp(out, out + sizeof out - 1);
+        setg(in, in, in + n);
+    }
+    void reset() { memset(out, 0, sizeof out); setp(out, out + sizeof out - 1); }
+    void full_buffer() { setp(out, out); }
+    int_type overflow(int_type c) override { overflows++; return -1; }
+    int sync() override { syncs++; return 0; }
+    std::streampos seekoff(std::streamoff off, int way, int which) override { seeks++; return std::streampos(off + 1000 * way + 100 * which); }
+};
+struct wtest_buf : std::basic_streambuf<wchar_t, std::char_traits<wchar_t>> {
+    wchar_t out[128];
+    wtest_buf() { memset(out, 0, sizeof out); setp(out, out + 127); }
+};
+/* a stream class of the program's: constructs the virtual base itself (basic_ostream gets flag 0) */
+struct my_ostream : std::ostream {
+    test_buf buf;
+    my_ostream() : std::ostream(&buf) {}
+};
+#define OUT(b) (b).out
+
+static void test_locale()
+{
+    using std::locale;
+    const locale &c = locale::classic();
+    CHECK(!strcmp(c.c_str(), "C") && c._Ptr == locale::_Locimp::_Clocptr && c._Ptr->_Catmask == 0x3f);
+    locale g;                                             /* the global locale: classic until changed */
+    CHECK(g == c);
+    unsigned long refs = g._Ptr->refs();
+    { locale copy(g); CHECK(g._Ptr->refs() == refs + 1); }
+    CHECK(g._Ptr->refs() == refs);
+    locale e = locale::empty();
+    CHECK(e._Ptr->_Xparent && e._Ptr->_Facetcount == 0 && !strcmp(e.c_str(), "*"));
+    /* ids: numbered on first use from the shared counter */
+    locale::id fresh;
+    int before = locale::id::_Id_cnt;
+    size_t v = fresh;
+    CHECK(v == (size_t)before + 1 && locale::id::_Id_cnt == before + 1 && (size_t)fresh == v);
+    locale::id preset(77);
+    CHECK((size_t)preset == 77);
+    /* _Locinfo: only "C" (and "") are known */
+    {
+        std::_Locinfo li("C");
+        CHECK(!strcmp(li._Getname(), "C") && !strcmp(li._Gettrue(), "true") && !strcmp(li._Getfalse(), "false"));
+        CHECK(strstr(li._Getdays(), ":Sun:Sunday:") == li._Getdays() && strstr(li._Getmonths(), ":Dec:December") != nullptr);
+        CHECK(li._Getdateorder() == 2);
+        std::_Cvtvec cv = li._Getcvt();
+        CHECK(cv._Mbcurmax == 1 && cv._Isclocale == 1);
+        std::_Ctypevec ct = li._Getctype();
+        CHECK(ct._Table && (ct._Table['A'] & 1) && (ct._Table['7'] & 4) && ct._Delfl == 1);
+        free((void *)ct._Table);
+        li._Addcats(4, "C");
+        CHECK(!strcmp(li._Getname(), "C"));
+        li._Addcats(4, "German");                         /* an unknown name poisons it */
+        CHECK(!strcmp(li._Getname(), "*"));
+    }
+    { std::_Locinfo bad("Klingon_Qo'noS.1252"); CHECK(!strcmp(bad._Getname(), "*")); }   /* the headers throw "bad locale name" */
+    { std::_Locinfo user(""); CHECK(!strcmp(user._Getname(), "C")); }
+    { std::_Locinfo cat(2, "C"); CHECK(!strcmp(cat._Getname(), "C")); }
+    /* locale(const char *) as the headers build it: a fresh _Locimp filled by _Makeloc */
+    {
+        locale::_Locimp *imp = locale::_Locimp::_New_Locimp(false);
+        std::_Locinfo li("C");
+        locale::_Locimp::_Makeloc(li, 0x3f, imp, nullptr);
+        locale named(imp);
+        CHECK(!strcmp(named.c_str(), "C") && named._Ptr->_Catmask == 0x3f && named == c);
+        const std::ctype<char> &ct = std::use_facet<std::ctype<char>>(named);
+        CHECK(named._Getfacet(std::ctype<char>::id) == &ct && ct.toupper('q') == 'Q');
+        const std::codecvt<wchar_t, char, std::_Mbstatet> &cvt = std::use_facet<std::codecvt<wchar_t, char, std::_Mbstatet>>(named);
+        CHECK(named._Getfacet(std::codecvt<wchar_t, char, std::_Mbstatet>::id) == &cvt && !cvt.always_noconv());
+        CHECK(named._Getfacet(std::numpunct<char>::id) != nullptr);
+        locale old = locale::global(named);               /* the global locale follows */
+        CHECK(old._Ptr == c._Ptr);
+        locale now;
+        CHECK(now._Ptr == named._Ptr);
+        locale back = locale::global(old);
+        CHECK(back._Ptr == named._Ptr);
+        locale::_Locimp *copy = locale::_Locimp::_New_Locimp(*named._Ptr);   /* copies share the facets */
+        CHECK(copy->_Facetcount == named._Ptr->_Facetcount && copy->_Facetvec[std::ctype<char>::id] == &ct);
+        locale lc(copy);
+    }
+    /* _Addfac replaces a facet and keeps references right */
+    {
+        locale::_Locimp *imp = locale::_Locimp::_New_Locimp(false);
+        locale l(imp);
+        const std::locale::facet *f1 = nullptr, *f2 = nullptr;
+        std::ctype<char>::_Getcat(&f1, &c);
+        std::ctype<char>::_Getcat(&f2, &c);
+        CHECK(f1 && f2 && f1 != f2);
+        imp->_Addfac(const_cast<std::locale::facet *>(f1), 5);
+        CHECK(imp->_Facetcount >= 6 && imp->_Facetvec[5] == f1 && f1->refs() == 1);
+        imp->_Addfac(const_cast<std::locale::facet *>(f2), 5);   /* f1 is released (deleted) */
+        CHECK(imp->_Facetvec[5] == f2 && f2->refs() == 1);
+    }
+    std::_Yarn<char> y("text");
+    CHECK(!strcmp(y._C_str(), "text") && !y._Empty());
+    y = (const char *)nullptr;
+    CHECK(y._Empty() && !strcmp(y._C_str(), ""));
+}
+
+/* a ctype of the program's that overrides do_toupper: the public toupper must reach it (vftable order) */
+struct shout_ctype : std::ctype<char> {
+    char do_toupper(char c) const override { return c == 'x' ? '!' : std::ctype<char>::do_toupper(c); }
+};
+static void test_ctype()
+{
+    using std::locale;
+    const locale &c = locale::classic();
+    const std::ctype<char> &ct = std::use_facet<std::ctype<char>>(c);
+    CHECK(ct.is(std::ctype_base::upper, 'A') && !ct.is(std::ctype_base::upper, 'a') && ct.is(std::ctype_base::space, ' '));
+    CHECK(ct.is(std::ctype_base::digit, '5') && !ct.is(std::ctype_base::alpha, '5') && ct.is(std::ctype_base::xdigit, 'f'));
+    CHECK(!ct.is(std::ctype_base::alpha, (char)0xE9));    /* "C" locale: no letters above ASCII */
+    const char s[] = "ab 12";
+    short masks[5];
+    CHECK(ct.is(s, s + 5, masks) == s + 5 && (masks[0] & std::ctype_base::lower) && (masks[2] & std::ctype_base::space) && (masks[3] & std::ctype_base::digit));
+    CHECK(ct.scan_is(std::ctype_base::digit, s, s + 5) == s + 3 && ct.scan_not(std::ctype_base::alpha, s, s + 5) == s + 2);
+    CHECK(ct.scan_is(std::ctype_base::punct, s, s + 5) == s + 5);   /* not found: the end */
+    CHECK(ct.tolower('Q') == 'q' && ct.toupper('q') == 'Q' && ct.toupper('1') == '1' && ct.tolower((char)0xC9) == (char)0xC9);
+    char buf[] = "MiXeD";
+    CHECK(ct.tolower(buf, buf + 5) == buf + 5 && !strcmp(buf, "mixed"));
+    CHECK(ct.toupper(buf, buf + 5) == buf + 5 && !strcmp(buf, "MIXED"));
+    CHECK(ct.widen('z') == 'z' && ct.narrow('z', '?') == 'z');
+    char w[3];
+    CHECK(ct.widen("xy", "xy" + 2, w) == "xy" + 2 && w[0] == 'x' && w[1] == 'y');
+    CHECK(ct.table() == ct._Ctype._Table && std::ctype<char>::table_size == 256);
+    CHECK(std::ctype<char>::classic_table() != nullptr && (std::ctype<char>::classic_table()['Z'] & 1));
+    {
+        shout_ctype sc;
+        CHECK(sc.toupper('x') == '!' && sc.toupper('y') == 'Y');
+        char t[] = "xy";
+        CHECK(sc.toupper(t, t + 2) == t + 2 && !strcmp(t, "XY"));   /* the range form is not overridden */
+    }
+    {
+        static short table[256];
+        table['q'] = std::ctype_base::upper;
+        struct own_ctype : std::ctype<char> { own_ctype(const short *t) : std::ctype<char>(t, false, 1) {} };
+        own_ctype own(table);                             /* a program's table */
+        CHECK(own.table() == table && own.is(std::ctype_base::upper, 'q') && !own.is(std::ctype_base::upper, 'A'));
+    }
+    const std::ctype<wchar_t> &wc = std::use_facet<std::ctype<wchar_t>>(c);
+    CHECK(wc.is(std::ctype_base::alpha, L'é') && wc.is(std::ctype_base::upper, L'É') && wc.is(std::ctype_base::digit, L'3'));
+    CHECK(!wc.is(std::ctype_base::alpha, L'3') && wc.is(std::ctype_base::space, L' '));
+    CHECK(wc.toupper(L'a') == L'A' && wc.tolower(L'É') == L'É');   /* case mapping is ASCII-only in "C" */
+    CHECK(wc.widen('a') == L'a' && wc.widen((char)0xE9) == L'é');
+    CHECK(wc.narrow(L'a', '?') == 'a' && wc.narrow(L'é', '?') == (char)0xE9 && wc.narrow(L'☺', '?') == '?');
+    const wchar_t ws[] = L"ab1";
+    CHECK(wc.scan_not(std::ctype_base::alpha, ws, ws + 3) == ws + 2);
+}
+
+static void test_codecvt()
+{
+    const std::locale &c = std::locale::classic();
+    std::_Mbstatet st = {};
+    const std::codecvt<char, char, std::_Mbstatet> &cc = std::use_facet<std::codecvt<char, char, std::_Mbstatet>>(c);
+    CHECK(cc.always_noconv() && cc.max_length() == 1 && cc.encoding() == 1);
+    const char src[] = "abc"; const char *mid1; char dst[4]; char *mid2;
+    CHECK(cc.in(st, src, src + 3, mid1, dst, dst + 4, mid2) == std::codecvt_base::noconv && mid1 == src && mid2 == dst);
+    CHECK(cc.length(st, src, src + 3, 2) == 2 && cc.length(st, src, src + 3, 9) == 3);
+    const std::codecvt<wchar_t, char, std::_Mbstatet> &wc = std::use_facet<std::codecvt<wchar_t, char, std::_Mbstatet>>(c);
+    CHECK(!wc.always_noconv() && wc.max_length() == 1 && wc.encoding() == 1);
+    const wchar_t ws[] = L"aéz"; const wchar_t *wmid; char out[8]; char *omid;
+    CHECK(wc.out(st, ws, ws + 3, wmid, out, out + 8, omid) == std::codecvt_base::ok && wmid == ws + 3 && omid == out + 3 && (unsigned char)out[1] == 0xE9);
+    const wchar_t smile[] = L"a☺";
+    CHECK(wc.out(st, smile, smile + 2, wmid, out, out + 8, omid) == std::codecvt_base::error && wmid == smile + 1 && omid == out + 1);
+    CHECK(wc.out(st, ws, ws + 3, wmid, out, out + 2, omid) == std::codecvt_base::partial && wmid == ws + 2);   /* no room */
+    const char bytes[] = "x\xe9y"; const char *bmid; wchar_t win[4]; wchar_t *wout;
+    CHECK(wc.in(st, bytes, bytes + 3, bmid, win, win + 4, wout) == std::codecvt_base::ok && bmid == bytes + 3 && wout == win + 3 && win[1] == L'é');
+    CHECK(wc.length(st, bytes, bytes + 3, 2) == 2);
+}
+
+static int callback_events[3];
+static void __cdecl ios_callback(std::ios_base::event ev, std::ios_base &, int idx) { if (idx == 7) callback_events[ev]++; }
+static void test_ios_base()
+{
+    test_buf b;
+    std::ostream os(&b);
+    CHECK(os.good() && os.flags() == (std::ios_base::skipws | std::ios_base::dec) && os.precision() == 6 && os.width() == 0);
+    CHECK(os.rdbuf() == &b && os.tie() == nullptr && os.fill() == ' ' && os.exceptions() == 0);
+    CHECK(os.setf(std::ios_base::hex, std::ios_base::basefield) == (std::ios_base::skipws | std::ios_base::dec));
+    CHECK((os.flags() & std::ios_base::basefield) == std::ios_base::hex);
+    os.unsetf(std::ios_base::skipws);
+    CHECK(!(os.flags() & std::ios_base::skipws));
+    CHECK(os.flags(0x7fffff) == std::ios_base::hex && os.flags() == 0xffff);   /* only the format bits */
+    os.flags(std::ios_base::dec);
+    CHECK(os.precision(3) == 6 && os.precision() == 3 && os.width(9) == 0 && os.width() == 9);
+    os.width(0); os.precision(6);
+    int idx = std::ios_base::xalloc(), idx2 = std::ios_base::xalloc();
+    CHECK(idx2 == idx + 1);
+    os.iword(idx) = 42;
+    os.pword(idx2) = &b;
+    CHECK(os.iword(idx) == 42 && os.pword(idx2) == &b && os.iword(idx2) == 0 && os.pword(idx) == nullptr);
+    os.register_callback(ios_callback, 7);
+    {
+        std::locale l = std::locale::classic();
+        std::locale old = os.imbue(l);
+        CHECK(callback_events[std::ios_base::imbue_event] == 1 && old == l);
+    }
+    test_buf b2;
+    std::ostream other(&b2);
+    other.precision(11); other.fill('*');
+    os.copyfmt(other);                                    /* fill, format, callbacks of 'other' (none) */
+    CHECK(os.precision() == 11 && os.fill() == '*' && callback_events[std::ios_base::erase_event] == 1);
+    CHECK(os.iword(idx) == 0);                            /* other's arrays */
+    other.iword(idx) = 5;
+    other.register_callback(ios_callback, 7);
+    os.copyfmt(other);
+    CHECK(os.iword(idx) == 5 && callback_events[std::ios_base::copyfmt_event] == 1);
+    os.setstate(std::ios_base::eofbit);
+    CHECK(os.eof() && !os.fail() && (bool)os && !!os && os.rdstate() == std::ios_base::eofbit);
+    os.setstate(std::ios_base::failbit);
+    CHECK(os.fail() && !(bool)os && !os && !os.bad());
+    os.clear(std::ios_base::goodbit);
+    CHECK(os.good());
+    os.rdbuf(nullptr);                                    /* no buffer: badbit */
+    CHECK(os.bad() && os.rdbuf() == nullptr);
+    os.rdbuf(&b);
+    CHECK(os.good());
+    CHECK(std::ios_base::sync_with_stdio(false) == true && std::ios_base::sync_with_stdio(true) == false);
+    os.swap(other);
+    CHECK(os.precision() == 11 && os.iword(idx) == 5);
+    {
+        int before = std::ios_base::Init::_Init_cnt;
+        std::ios_base::Init init;
+        CHECK(std::ios_base::Init::_Init_cnt == before + 1);
+    }
+    /* exceptions(): a state in the mask throws ios_base::failure from the caller's frame */
+    int hit = 0;
+    try { os.exceptions(std::ios_base::failbit); os.setstate(std::ios_base::failbit); }
+    catch (const std::ios_base::failure &e) {
+        hit = !strcmp(e.what(), "ios_base::failbit set: iostream stream error") && e.code().value() == 1 && !strcmp(e.code().category().name(), "iostream");
+    }
+    CHECK(hit && os.fail());
+    hit = 0;
+    os.clear();
+    try { os.exceptions(std::ios_base::badbit); os.clear(std::ios_base::badbit | std::ios_base::eofbit); }
+    catch (const std::system_error &e) { hit = !strcmp(e.what(), "ios_base::badbit set: iostream stream error"); }
+    CHECK(hit);
+    hit = 0;
+    os.clear();
+    os.exceptions(0);
+    os.setstate(std::ios_base::eofbit);
+    try { os.exceptions(std::ios_base::eofbit); }         /* setting the mask checks the current state */
+    catch (const std::ios_base::failure &e) { hit = strstr(e.what(), "eofbit") != nullptr; }
+    CHECK(hit);
+    os.clear(); os.exceptions(0);
+    hit = 0;                                              /* clear(state, true) rethrows the exception being handled */
+    try {
+        try { throw 5; }
+        catch (int) { os.exceptions(std::ios_base::badbit); os.clear(std::ios_base::badbit, true); }
+    } catch (int v) { hit = v == 5; } catch (...) { hit = -1; }
+    CHECK(hit == 1);
+    os.exceptions(0); os.clear();
+}
+
+static void test_ostream()
+{
+    test_buf b;
+    std::ostream os(&b);
+#define EXPECT_OUT(text) do { CHECK(!strcmp(OUT(b), text)); if (strcmp(OUT(b), text)) printf("  got '%s'\n", OUT(b)); b.reset(); } while (0)
+    os << 42; EXPECT_OUT("42");
+    os << -7 << (unsigned)4000000000u << (long)-5 << (unsigned long)6; EXPECT_OUT("-74000000000-56");
+    os << (long long)-9223372036854775807ll << (unsigned long long)18446744073709551615ull; EXPECT_OUT("-922337203685477580718446744073709551615");
+    os << (short)-1 << (unsigned short)65535; EXPECT_OUT("-165535");
+    os << hex_ << 255 << (short)-1; EXPECT_OUT("ffffff");    /* negative short in hex: as unsigned short */
+    os.setf(std::ios_base::showbase | std::ios_base::uppercase);
+    os << 255 << 0; EXPECT_OUT("0XFF0");
+    os.setf(std::ios_base::oct, std::ios_base::basefield);
+    os << 8; EXPECT_OUT("010");
+    os.flags(std::ios_base::dec | std::ios_base::showpos);
+    os << 5 << 0 << (unsigned)5; EXPECT_OUT("+5+05");         /* showpos only for signed */
+    os.flags(std::ios_base::dec);
+    os.width(6); os << 42 << 1; EXPECT_OUT("    421");          /* width applies once */
+    os.width(6); os.fill('*'); os.setf(std::ios_base::left, std::ios_base::adjustfield); os << -42; EXPECT_OUT("-42***");
+    os.width(6); os.setf(std::ios_base::internal, std::ios_base::adjustfield); os << -42; EXPECT_OUT("-***42");
+    os.width(8); os.setf(std::ios_base::hex | std::ios_base::showbase); os.unsetf(std::ios_base::dec); os << 26; EXPECT_OUT("0x****1a");
+    os.flags(std::ios_base::dec); os.fill(' ');
+    os << 3.5; EXPECT_OUT("3.5");
+    os << 1.0 / 3; EXPECT_OUT("0.333333");
+    os << 1e20; EXPECT_OUT("1e+20");
+    os.precision(3); os << 3.14159; EXPECT_OUT("3.14");
+    os.setf(std::ios_base::fixed, std::ios_base::floatfield); os << 3.14159; EXPECT_OUT("3.142");
+    os.setf(std::ios_base::scientific, std::ios_base::floatfield); os << 31415.9; EXPECT_OUT("3.142e+04");
+    os.setf(std::ios_base::uppercase); os << 31415.9; EXPECT_OUT("3.142E+04");
+    os.flags(std::ios_base::dec | std::ios_base::hexfloat); os << 1.0; EXPECT_OUT("0x1.0000000000000p+0");
+    os.flags(std::ios_base::dec | std::ios_base::showpoint); os.precision(4); os << 2.0; EXPECT_OUT("2.000");
+    os.flags(std::ios_base::dec); os.precision(6);
+    os << 2.5f << (long double)0.25; EXPECT_OUT("2.50.25");
+    os << true << false; EXPECT_OUT("10");
+    os << boolalpha_ << true << false; EXPECT_OUT("truefalse");
+    os.width(7); os << true; EXPECT_OUT("   true");
+    os.flags(std::ios_base::dec);
+    os << (const void *)0x1234; EXPECT_OUT("0000000000001234");
+    os.put('x').put('y'); EXPECT_OUT("xy");
+    os.write("hello", 3); EXPECT_OUT("hel");
+    int syncs = b.syncs;
+    os << endl_; EXPECT_OUT("\n");
+    CHECK(b.syncs == syncs + 1);
+    os.flush();
+    CHECK(b.syncs == syncs + 2 && os.good());
+    test_buf src("copied!");
+    os << &src; EXPECT_OUT("copied!");
+    CHECK(os.good());
+    test_buf empty_src("");
+    os << &empty_src;                                     /* nothing copied: failbit */
+    CHECK(os.fail() && !os.bad());
+    os.clear();
+    os << (std::streambuf *)nullptr;
+    CHECK(os.bad());
+    os.clear();
+    /* positioning through the buffer's seekoff */
+    std::streampos p = os.tellp();
+    CHECK((std::streamoff)p == 1000 * 1 + 100 * 2 && b.seeks == 1);
+    os.seekp(5, std::ios_base::beg);
+    CHECK(b.seeks == 2 && os.good());
+    /* a full buffer: badbit */
+    b.full_buffer();
+    os << 12345;
+    CHECK(os.bad() && b.overflows > 0);
+    os.clear();
+    b.reset();
+    os.setstate(std::ios_base::failbit);                  /* a failed stream writes nothing */
+    os << 99;
+    CHECK(!strcmp(OUT(b), "") && os.fail() && !os.bad());   /* the sentry fails: nothing else changes */
+    os.clear();
+    /* the tied stream is flushed first */
+    test_buf tb;
+    std::ostream tied(&tb);
+    os.tie(&tied);
+    int ts = tb.syncs;
+    os << 1;
+    CHECK(tb.syncs == ts + 1);
+    os.tie(nullptr);
+    b.reset();
+    /* unitbuf syncs after each output */
+    os.setf(std::ios_base::unitbuf);
+    syncs = b.syncs;
+    os << 1 << 2;
+    CHECK(b.syncs == syncs + 2);
+    os.unsetf(std::ios_base::unitbuf);
+    b.reset();
+    /* exceptions while writing: a full buffer with badbit in the mask */
+    int hit = 0;
+    b.full_buffer();
+    os.exceptions(std::ios_base::badbit);
+    try { os << 1234; } catch (const std::ios_base::failure &) { hit = 1; }
+    CHECK(hit && os.bad());
+    os.exceptions(0); os.clear(); b.reset();
+    /* a derived stream (the program constructs the virtual base) */
+    {
+        my_ostream m;
+        m << 77;
+        CHECK(!strcmp(m.buf.out, "77") && m.rdbuf() == &m.buf && m.good());
+        CHECK((char *)static_cast<std::ios_base *>(&m) - (char *)&m > 16);   /* the virtual base sits after the members */
+    }
+    /* wide streams */
+    wtest_buf wb;
+    std::wostream wos(&wb);
+    wos << 12 << 3.5 << true;
+    CHECK(!memcmp(wb.out, L"123.51", 7 * sizeof(wchar_t)));
+    wos.fill(L'·'); wos.width(4); wos << 7;
+    CHECK(wb.out[6] == L'·' && wb.out[9] == L'7');
+}
+
+static void test_istream()
+{
+    test_buf b("  42 -17 3.25 1 0x1A 9999999999 abc");
+    std::istream is(&b);
+    int i = 0; double d = 0; bool bl = false; long l = 0;
+    is >> i;
+    CHECK(i == 42 && is.good());
+    is >> l >> d >> bl;
+    CHECK(l == -17 && d == 3.25 && bl && is.good());
+    is.setf(0, std::ios_base::basefield);                 /* base from the prefix */
+    is >> i;
+    CHECK(i == 26 && is.good());
+    is.setf(std::ios_base::dec, std::ios_base::basefield);
+    is >> i;                                              /* out of range for int: failbit, the limit */
+    CHECK(is.fail() && i == 2147483647);
+    is.clear();
+    is >> i;                                              /* not a number: failbit, 0 */
+    CHECK(is.fail() && i == 0);
+    is.clear();
+    char word[8];
+    is.getline(word, 8);
+    CHECK(!strcmp(word, "abc") && is.eof() && is.gcount() == 3);   /* the failed >> skipped the blank */
+    is.clear();
+    is >> i;                                              /* at the end */
+    CHECK(is.fail() && is.eof());
+
+    test_buf b2("x,yz\nnext line\nabcdefghij");
+    std::istream s2(&b2);
+    CHECK(s2.peek() == 'x' && s2.gcount() == 0);
+    CHECK(s2.get() == 'x' && s2.gcount() == 1);
+    char ch = 0;
+    s2.get(ch);
+    CHECK(ch == ',');
+    char buf[16];
+    s2.get(buf, 16, '\n');                                /* stops before the delimiter */
+    CHECK(!strcmp(buf, "yz") && s2.peek() == '\n');
+    s2.ignore();
+    s2.getline(buf, 16);
+    CHECK(!strcmp(buf, "next line") && s2.gcount() == 10);
+    s2.getline(buf, 4);                                   /* too long: failbit, what fits */
+    CHECK(s2.fail() && !strcmp(buf, "abc"));
+    s2.clear();
+    CHECK(s2.get() == 'd');
+    s2.unget();
+    CHECK(s2.get() == 'd');
+    s2.putback('d');
+    CHECK(s2.get() == 'd' && s2.good());
+    s2.putback('q');                                      /* not the previous character: badbit */
+    CHECK(s2.bad());
+    s2.clear();
+    s2.read(buf, 3);
+    CHECK(!memcmp(buf, "efg", 3) && s2.gcount() == 3);
+    CHECK(s2.readsome(buf, 2) == 2 && !memcmp(buf, "hi", 2));
+    s2.read(buf, 5);                                      /* short read: eof and fail */
+    CHECK(s2.gcount() == 1 && s2.eof() && s2.fail());
+    s2.clear();
+    CHECK(s2.get() == -1 && s2.eof() && s2.fail());
+    s2.clear();
+    CHECK(s2.peek() == -1 && s2.eof());
+    s2.clear();
+    CHECK((std::streamoff)s2.tellg() == 1000 + 100 && s2.sync() == 0);
+    s2.seekg(3, std::ios_base::cur);
+    CHECK(s2.good());
+
+    test_buf b3("true false 12 0xFF 1e400 7");
+    std::istream s3(&b3);
+    s3 >> boolalpha_;
+    bool t = false, f = true;
+    s3 >> t >> f;
+    CHECK(t && !f && s3.good());
+    s3.unsetf(std::ios_base::boolalpha);
+    unsigned long long ull = 0;
+    s3 >> ull;
+    CHECK(ull == 12);
+    void *ptr = nullptr;
+    s3 >> ptr;
+    CHECK(ptr == (void *)0xFF);
+    s3 >> d;                                              /* overflow: failbit */
+    CHECK(s3.fail());
+    s3.clear();
+    short sh = 0;
+    s3 >> sh;
+    CHECK(sh == 7);
+    test_buf b4("70000 -40000");
+    std::istream s4(&b4);
+    s4 >> sh;                                             /* short range */
+    CHECK(s4.fail() && sh == 32767);
+    s4.clear();
+    s4 >> sh;
+    CHECK(s4.fail() && sh == -32768);
+    test_buf b5("2");
+    std::istream s5(&b5);
+    s5 >> bl;                                             /* 2 is not a bool */
+    CHECK(s5.fail());
+    /* skipws off: leading space fails */
+    test_buf b6(" 5");
+    std::istream s6(&b6);
+    s6.unsetf(std::ios_base::skipws);
+    s6 >> i;
+    CHECK(s6.fail());
+    /* exceptions: failbit in the mask */
+    test_buf b7("x");
+    std::istream s7(&b7);
+    s7.exceptions(std::ios_base::failbit);
+    int hit = 0;
+    try { s7 >> i; } catch (const std::ios_base::failure &e) { hit = strstr(e.what(), "failbit") != nullptr; }
+    CHECK(hit);
+    /* iostream: both directions on one buffer */
+    test_buf b8("123");
+    std::iostream io(&b8);
+    io >> i;
+    io.clear();                                           /* reading to the end set eofbit, which stops output */
+    io << i + 1;
+    CHECK(i == 123 && !strcmp(b8.out, "124") && io.rdbuf() == &b8);
+}
+
+static void test_std_streams()
+{
+    CHECK(std::cout.rdbuf() != nullptr && std::cout.good() && std::cin.tie() == &std::cout && std::cerr.tie() == &std::cout);
+    CHECK((std::cerr.flags() & std::ios_base::unitbuf) && !(std::cout.flags() & std::ios_base::unitbuf) && std::clog.tie() == nullptr);
+    CHECK(std::wcout.rdbuf() != nullptr && std::cout.getloc() == std::locale::classic());
+    /* redirected into a program buffer */
+    test_buf b;
+    std::streambuf *old = std::cout.rdbuf(&b);
+    std::cout << 5 << 6;
+    CHECK(!strcmp(b.out, "56"));
+    std::cout.rdbuf(old);
+    /* the real one writes to the C runtime's stdout, in order with printf */
+    int saved = _dup(1);
+    void *f = freopen("msvcp_cout.txt", "w", crt_stdout());
+    CHECK(f != nullptr);
+    printf("A");
+    std::cout << 1;
+    printf("B");
+    std::cout.write("cd", 2);
+    std::cout.flush();
+    fflush(crt_stdout());
+    _dup2(saved, 1);
+    void *in = fopen("msvcp_cout.txt", "r");
+    char text[16] = { 0 };
+    if (in) { fread(text, 1, sizeof text - 1, in); fclose(in); }
+    CHECK(!strcmp(text, "A1Bcd"));
+    if (strcmp(text, "A1Bcd")) printf("  cout wrote '%s'\n", text);
+    remove("msvcp_cout.txt");
+    /* _Fiopen: the headers' basic_filebuf::open */
+    _iobuf *fp = std::_Fiopen("msvcp_fiopen.txt", std::ios_base::out | std::ios_base::trunc, 0x40);
+    CHECK(fp != nullptr);
+    if (fp) fclose(fp);
+    CHECK(std::_Fiopen("msvcp_fiopen.txt", std::ios_base::in | std::ios_base::trunc, 0x40) == nullptr);   /* invalid combination */
+    fp = std::_Fiopen("msvcp_fiopen.txt", std::ios_base::in | std::ios_base::binary, 0x40);
+    CHECK(fp != nullptr);
+    if (fp) fclose(fp);
+    CHECK(std::_Fiopen("msvcp_missing.txt", std::ios_base::in, 0x40) == nullptr);
+    CHECK(std::_Fiopen("msvcp_fiopen.txt", std::ios_base::out | 0x80 /* _Noreplace */, 0x40) == nullptr);
+    remove("msvcp_fiopen.txt");
+}
+
+/* basic_streambuf's public interface over a program's buffer (the default virtual functions of msvcp140) */
+struct plain_buf : std::streambuf {
+    char data[16];
+    plain_buf(const char *s) { size_t n = strlen(s); memcpy(data, s, n); setg(data, data, data + n); setp(data, data + sizeof data); }
+    char *g() const { return gptr(); }
+    char *p() const { return pptr(); }
+    long long gn() const { return _Gnavail(); }
+    long long pn() const { return _Pnavail(); }
+    void bump() { gbump(1); pbump(2); }
+    void put_area(char *f, char *n, char *l) { setp(f, n, l); }
+    int under() { return underflow(); }
+    int over() { return overflow('x'); }
+    int back() { return pbackfail('x'); }
+    long long many() { return showmanyc(); }
+};
+static void test_streambuf()
+{
+    plain_buf b("abc");
+    CHECK(b.sgetc() == 'a' && b.sbumpc() == 'a' && b.snextc() == 'c' && b.gn() == 1);
+    CHECK(b.sungetc() == 'b' && b.sputbackc('a') == 'a' && b.sputbackc('z') == -1);   /* at the start: pbackfail (eof) */
+    b.stossc();
+    CHECK(b.sgetc() == 'b' && b.in_avail() == 2);
+    char t[8];
+    CHECK(b.sgetn(t, 8) == 2 && !memcmp(t, "bc", 2) && b.sgetc() == -1 && b.sbumpc() == -1 && b.in_avail() == 0);
+    CHECK(b.snextc() == -1);
+    CHECK(b.sputc('X') == 'X' && b.sputn("YZ", 2) == 2 && b.p() == b.data + 3 && !memcmp(b.data, "XYZ", 3));
+    CHECK(b.pn() == 13);
+    b.bump();
+    CHECK(b.p() == b.data + 5);
+    b.put_area(b.data, b.data + 15, b.data + 16);
+    CHECK(b.sputn("12345", 5) == 1 && b.data[15] == '1');   /* one slot left, then overflow fails */
+    CHECK(b.under() == -1 && b.over() == -1 && b.back() == -1 && b.many() == 0);
+    CHECK(b.pubsetbuf(nullptr, 0) == &b && b.pubsync() == 0);
+    std::streampos p = b.pubseekoff(3, std::ios_base::beg);
+    CHECK((std::streamoff)p == -1);                        /* the default seekoff cannot seek */
+    CHECK((std::streamoff)b.pubseekpos(std::streampos(4)) == -1);
+    std::locale l = b.getloc();
+    CHECK(l == std::locale::classic());
+    std::locale old = b.pubimbue(std::locale::classic());
+    CHECK(old == l && b.getloc() == l);
+    b._Lock(); b._Unlock();
+}
+
 int main(void)
 {
     char path[260];
@@ -1104,6 +2144,14 @@ int main(void)
     test_ymath();
     test_memory_resource();
     test_atomic_wait();
+    test_locale();
+    test_ctype();
+    test_codecvt();
+    test_ios_base();
+    test_streambuf();
+    test_ostream();
+    test_istream();
+    test_std_streams();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("MSVCP OK\n");
     return 0;

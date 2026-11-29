@@ -135,7 +135,7 @@ $(BUILD)/tests/msvcp.exe: tests/msvcp.cpp tests/msvcp140.def tests/msvcp140_1.de
 	  $(DLLTOOL) -d tests/msvcp140_1.def -l $(BUILD)/tests/libmsvcp140_1.a && \
 	  $(DLLTOOL) -d tests/msvcp140_atomic_wait.def -l $(BUILD)/tests/libmsvcp140_atomic_wait.a && \
 	  $(CLANG) --target=x86_64-pc-windows-msvc -std=c++20 -fms-extensions -fexceptions -fcxx-exceptions -fno-stack-protector -O1 \
-	    -Wno-implicit-exception-spec-mismatch -c -o $(BUILD)/tests/msvcp.o $< && \
+	    -Wno-implicit-exception-spec-mismatch -Wno-undefined-var-template -c -o $(BUILD)/tests/msvcp.o $< && \
 	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib $(BUILD)/tests/msvcp.o \
 	    $(BUILD)/tests/libmsvcp140.a $(BUILD)/tests/libmsvcp140_1.a $(BUILD)/tests/libmsvcp140_atomic_wait.a $(BUILD)/tests/libvcruntime140_p.a /usr/x86_64-w64-mingw32/lib/libmsvcrt.a /usr/x86_64-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvcp.exe"; fi

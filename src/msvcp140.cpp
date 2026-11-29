@@ -139,11 +139,13 @@ extern "C" WINAPI const cxx_exception_type *pending_builder(void *obj, ULONG_PTR
     return p.b(obj, p.a0, p.a1);
 }
 } // namespace
+extern "C" WINAPI void tt_cxx_throw_impl(void *object, const void *type, CONTEXT *ctx);
 extern "C" WINAPI void __attribute__((noreturn)) tt_msvcp_throw_impl(ULONG_PTR a0, ULONG_PTR a1, CONTEXT *ctx, builder_t b)
 {
     init();
     alignas(16) char obj[256];
     const cxx_exception_type *ti = b(obj, a0, a1);
+    if (!ti) { tt_cxx_throw_impl(nullptr, nullptr, ctx); abort(); }   /* throw; */
     raise_cxx(obj, ti, image_base(), ctx);
 }
 extern "C" WINAPI builder_t tt_msvcp_take_pending(void) { return pending.b ? pending_builder : nullptr; }
@@ -231,6 +233,7 @@ EXC_CLASS(overflow_error, ".?AVoverflow_error@std@@", &msvcp::rtti_runtime_error
 EXC_CLASS(regex_error, ".?AVregex_error@std@@", &msvcp::rtti_runtime_error, regex_error_obj, exc_what)
 EXC_CLASS(_System_error, ".?AV_System_error@std@@", &msvcp::rtti_runtime_error, system_error_obj, exc_what)
 EXC_CLASS(system_error, ".?AVsystem_error@std@@", &msvcp::rtti__System_error, system_error_obj, exc_what)
+EXC_CLASS(failure, ".?AVfailure@ios_base@std@@", &msvcp::rtti_system_error, system_error_obj, exc_what)
 
 namespace msvcp {
 void exception_init(exception_obj *e, const rtti_class &c, const char *msg, bool copy)
@@ -452,6 +455,14 @@ extern "C" WINAPI const cxx_exception_type *tt_msvcp_build_cpp_error(void *obj, 
     system_error_init((system_error_obj *)obj, rtti_system_error, cpp_error_codes[code], &cat_generic, cpp_error_msgs[code]);
     return &rtti_system_error.ti;
 }
+/* ios_base::failure(msg): io_errc::stream in the iostream category */
+extern "C" WINAPI const cxx_exception_type *tt_msvcp_build_failure(void *obj, ULONG_PTR msg, ULONG_PTR)
+{
+    system_error_init((system_error_obj *)obj, rtti_failure, 1, &cat_iostream, (const char *)msg);
+    return &rtti_failure.ti;
+}
+/* rethrows the exception being handled */
+extern "C" WINAPI const cxx_exception_type *tt_msvcp_build_rethrow(void *, ULONG_PTR, ULONG_PTR) { return nullptr; }
 extern "C" WINAPI const cxx_exception_type *tt_msvcp_build_future_error(void *obj, ULONG_PTR code_ptr, ULONG_PTR)
 {
     system_error_obj *e = (system_error_obj *)obj;
