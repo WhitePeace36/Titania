@@ -19,7 +19,6 @@
  * lines, check boxes.
  */
 #include "ui.h"
-#include <wctype.h>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -27,88 +26,6 @@
 using namespace tt_ui;
 
 namespace {
-
-constexpr COLORREF CLR_NONE_ = 0xFFFFFFFF, CLR_DEFAULT_ = 0xFF000000;
-#define LPSTR_TEXTCALLBACK_ ((void *)(LONG_PTR)-1)
-constexpr int I_IMAGECALLBACK_ = -1;
-
-/* text from a message parameter in either character set; nullptr when it is LPSTR_TEXTCALLBACK */
-std::u16string text_in(const void *p, bool ansi)
-{
-    if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
-    if (!ansi) return std::u16string((const char16_t *)p);
-    tt::U16 w((const char *)p);
-    return std::u16string((const char16_t *)w.c_str());
-}
-/* copy into a caller's buffer of n characters; the characters copied (without the terminator) */
-int text_out(const std::u16string &s, void *buf, int n, bool ansi)
-{
-    if (!buf || n <= 0) return 0;
-    if (!ansi) {
-        int k = (int)s.size() < n - 1 ? (int)s.size() : n - 1;
-        memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
-        return k;
-    }
-    tt::U8 u((const WCHAR *)s.c_str());
-    int len = (int)strlen(u.c_str()), k = len < n - 1 ? len : n - 1;
-    memcpy(buf, u.c_str(), (size_t)k); ((char *)buf)[k] = 0;
-    return k;
-}
-int ci_compare(const std::u16string &a, const std::u16string &b)
-{
-    size_t n = std::min(a.size(), b.size());
-    for (size_t i = 0; i < n; i++) { wint_t x = towlower(a[i]), y = towlower(b[i]); if (x != y) return x < y ? -1 : 1; }
-    return a.size() == b.size() ? 0 : a.size() < b.size() ? -1 : 1;
-}
-bool ci_prefix(const std::u16string &s, const std::u16string &p)
-{
-    if (p.size() > s.size()) return false;
-    for (size_t i = 0; i < p.size(); i++) if (towlower(s[i]) != towlower(p[i])) return false;
-    return true;
-}
-/* the parent's character set for notifications (WM_NOTIFYFORMAT), asked once at creation */
-bool parent_unicode(HWND h)
-{
-    HWND p = parent_of(h);
-    if (!p) return true;
-    LRESULT r = send(p, 0x0055 /* WM_NOTIFYFORMAT */, (WPARAM)h, 3 /* NF_QUERY */);
-    if (r == 1 /* NFR_ANSI */) return false;
-    if (r == 2 /* NFR_UNICODE */) return true;
-    tt_window *w = tt_window_get(p);
-    return !w || w->unicode;
-}
-SIZE il_size(HANDLE il)
-{
-    UI("comctl32", ImageList_GetIconSize, BOOL (WINAPI *)(HANDLE, int *, int *));
-    int cx = 0, cy = 0;
-    if (il && ImageList_GetIconSize_) ImageList_GetIconSize_(il, &cx, &cy);
-    return { cx, cy };
-}
-void il_draw(HANDLE il, int i, HDC dc, int x, int y, UINT style)
-{
-    UI("comctl32", ImageList_Draw, BOOL (WINAPI *)(HANDLE, int, HDC, int, int, UINT));
-    if (il && i >= 0 && ImageList_Draw_) ImageList_Draw_(il, i, dc, x, y, style);
-}
-int font_height(HWND h, HANDLE font)
-{
-    window_dc d(h, false);
-    if (!d.dc) return 16;
-    gdi g(d.dc);
-    HANDLE o = g.select(font ? font : default_font());
-    int lh = g.line_height();
-    g.select(o);
-    return lh;
-}
-int string_width(HWND h, HANDLE font, const std::u16string &s)
-{
-    window_dc d(h, false);
-    if (!d.dc || s.empty()) return 0;
-    gdi g(d.dc);
-    HANDLE o = g.select(font ? font : default_font());
-    int w = g.width(s);
-    g.select(o);
-    return w;
-}
 
 /* ================================================================== header */
 

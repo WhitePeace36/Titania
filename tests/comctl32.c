@@ -1,4 +1,4 @@
-/* comctl32: control class registration, subclass chains, image lists, ordinal exports, the list view and header. */
+/* comctl32: control class registration, subclass chains, image lists, ordinal exports, the list view and header, the tree view. */
 #define UNICODE
 #define _UNICODE
 #include <stdio.h>
@@ -420,6 +420,238 @@ static void test_listview_more(void)
     DestroyWindow(lv);
 }
 
+/* ------------------------------------------------------------------ tree view */
+
+typedef struct { int code; UINT action; HTREEITEM old_item, new_item; LPARAM new_lp, old_lp; WORD vk; } tvnote;
+static tvnote tvn[512]; static int ntvn;
+static int refuse_expand, refuse_sel, dblclk_handled;
+static LRESULT CALLBACK tvparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_NOTIFYFORMAT && l == NF_QUERY) return NFR_UNICODE;
+    if (m != WM_NOTIFY) return DefWindowProcW(h, m, w, l);
+    NMHDR *nm = (NMHDR *)l;
+    int code = (int)nm->code;
+    if (ntvn < 512) {
+        tvnote *n = &tvn[ntvn++]; memset(n, 0, sizeof *n); n->code = code;
+        if (code == TVN_SELCHANGINGW || code == TVN_SELCHANGEDW || code == TVN_ITEMEXPANDINGW || code == TVN_ITEMEXPANDEDW || code == TVN_DELETEITEMW || code == TVN_BEGINDRAGW) {
+            NMTREEVIEWW *tv = (NMTREEVIEWW *)l;
+            n->action = tv->action; n->old_item = tv->itemOld.hItem; n->new_item = tv->itemNew.hItem; n->new_lp = tv->itemNew.lParam; n->old_lp = tv->itemOld.lParam;
+        } else if (code == TVN_KEYDOWN) n->vk = ((NMTVKEYDOWN *)l)->wVKey;
+    }
+    switch (code) {
+    case TVN_ITEMEXPANDINGW: return refuse_expand;
+    case TVN_SELCHANGINGW: return refuse_sel;
+    case NM_DBLCLK: return dblclk_handled;
+    case TVN_GETDISPINFOW: {
+        NMTVDISPINFOW *di = (NMTVDISPINFOW *)l;
+        if (di->item.mask & TVIF_TEXT) swprintf(di->item.pszText, di->item.cchTextMax, L"node%d", (int)di->item.lParam);
+        return 0;
+    }
+    }
+    return 0;
+}
+static int find_tvn(int code, int from) { for (int i = from; i < ntvn; i++) if (tvn[i].code == code) return i; return -1; }
+static int count_tvn(int code) { int n = 0; for (int i = 0; i < ntvn; i++) if (tvn[i].code == code) n++; return n; }
+static HWND tvparent;
+static HTREEITEM tv_add(HWND tv, HTREEITEM parent, HTREEITEM after, const WCHAR *text, LPARAM lp)
+{
+    TVINSERTSTRUCTW is = { parent, after };
+    is.item.mask = TVIF_TEXT | TVIF_PARAM; is.item.pszText = (WCHAR *)text; is.item.lParam = lp;
+    return TreeView_InsertItem(tv, &is);
+}
+static const WCHAR *tv_text(HWND tv, HTREEITEM i) { static WCHAR b[64]; TVITEMW it = { TVIF_TEXT }; it.hItem = i; it.pszText = b; it.cchTextMax = 64; b[0] = 0; TreeView_GetItem(tv, &it); return b; }
+static int CALLBACK by_lparam_desc(LPARAM a, LPARAM b, LPARAM data) { (void)data; return (int)(b - a); }
+
+static void test_treeview(void)
+{
+    HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS,
+                              0, 0, 250, 200, tvparent, (HMENU)6, NULL, NULL);
+    CHECK(tv != NULL);
+    HTREEITEM A = tv_add(tv, TVI_ROOT, TVI_LAST, L"A", 1), C = tv_add(tv, TVI_ROOT, TVI_LAST, L"C", 3), B = tv_add(tv, TVI_ROOT, TVI_SORT, L"B", 2);
+    HTREEITEM a2 = tv_add(tv, A, TVI_LAST, L"a2", 12), a1 = tv_add(tv, A, TVI_FIRST, L"a1", 11);
+    CHECK(A && B && C && a1 && a2);
+    CHECK(tv_add(tv, (HTREEITEM)0x1234, TVI_LAST, L"x", 0) == NULL);   /* no such parent */
+    CHECK(TreeView_GetCount(tv) == 5);
+    /* navigation */
+    CHECK(TreeView_GetRoot(tv) == A && TreeView_GetNextSibling(tv, A) == B && TreeView_GetNextSibling(tv, B) == C && TreeView_GetNextSibling(tv, C) == NULL);
+    CHECK(TreeView_GetPrevSibling(tv, B) == A && TreeView_GetChild(tv, A) == a1 && TreeView_GetNextSibling(tv, a1) == a2);
+    CHECK(TreeView_GetParent(tv, a1) == A && TreeView_GetParent(tv, A) == NULL && TreeView_GetChild(tv, B) == NULL);
+    CHECK(TreeView_GetNextVisible(tv, A) == B && TreeView_GetFirstVisible(tv) == A && TreeView_GetLastVisible(tv) == C);
+    CHECK(TreeView_GetNextSibling(tv, (HTREEITEM)0x1234) == NULL);
+    /* items */
+    TVITEMW it = { TVIF_PARAM | TVIF_CHILDREN | TVIF_STATE }; it.hItem = A; it.stateMask = 0xFF;
+    CHECK(TreeView_GetItem(tv, &it) && it.lParam == 1 && it.cChildren == 1 && !(it.state & TVIS_EXPANDED));
+    it.hItem = B; CHECK(TreeView_GetItem(tv, &it) && it.cChildren == 0);
+    it.hItem = (HTREEITEM)0x1234; CHECK(!TreeView_GetItem(tv, &it));
+    CHECK(!wcscmp(tv_text(tv, a2), L"a2"));
+    TVITEMW set = { TVIF_TEXT | TVIF_STATE }; set.hItem = B; set.pszText = L"Bee"; set.state = TVIS_BOLD; set.stateMask = TVIS_BOLD;
+    CHECK(TreeView_SetItem(tv, &set) && !wcscmp(tv_text(tv, B), L"Bee") && TreeView_GetItemState(tv, B, TVIS_BOLD) == TVIS_BOLD);
+    set.hItem = (HTREEITEM)0x1234; CHECK(!TreeView_SetItem(tv, &set));
+    TVINSERTSTRUCTW cbi = { C, TVI_LAST }; cbi.item.mask = TVIF_TEXT | TVIF_PARAM; cbi.item.pszText = LPSTR_TEXTCALLBACKW; cbi.item.lParam = 77;
+    HTREEITEM cbitem = TreeView_InsertItem(tv, &cbi);
+    CHECK(cbitem && !wcscmp(tv_text(tv, cbitem), L"node77"));
+
+    /* expanding: notifications until the item was expanded once */
+    ntvn = 0;
+    CHECK(TreeView_Expand(tv, A, TVE_EXPAND));
+    int i = find_tvn(TVN_ITEMEXPANDINGW, 0);
+    CHECK(i >= 0 && tvn[i].action == TVE_EXPAND && tvn[i].new_item == A && tvn[i].new_lp == 1 && find_tvn(TVN_ITEMEXPANDEDW, i) > i);
+    CHECK(TreeView_GetItemState(tv, A, TVIS_EXPANDED | TVIS_EXPANDEDONCE) == (TVIS_EXPANDED | TVIS_EXPANDEDONCE));
+    CHECK(TreeView_GetNextVisible(tv, A) == a1);
+    ntvn = 0;
+    CHECK(TreeView_Expand(tv, A, TVE_COLLAPSE) && !TreeView_GetItemState(tv, A, TVIS_EXPANDED));
+    CHECK(TreeView_Expand(tv, A, TVE_EXPAND) && count_tvn(TVN_ITEMEXPANDINGW) == 0);   /* expanded once: TVM_EXPAND is quiet */
+    CHECK(!TreeView_Expand(tv, B, TVE_EXPAND));   /* no children */
+    refuse_expand = 1; ntvn = 0;
+    CHECK(!TreeView_Expand(tv, C, TVE_EXPAND) && !TreeView_GetItemState(tv, C, TVIS_EXPANDED) && count_tvn(TVN_ITEMEXPANDINGW) == 1);
+    refuse_expand = 0;
+    CHECK(!TreeView_Expand(tv, (HTREEITEM)0x1234, TVE_EXPAND));
+
+    /* selecting */
+    ntvn = 0;
+    CHECK(TreeView_SelectItem(tv, a2) && TreeView_GetSelection(tv) == a2);
+    i = find_tvn(TVN_SELCHANGINGW, 0);
+    CHECK(i >= 0 && tvn[i].new_item == a2 && tvn[i].old_item == NULL && tvn[i].action == TVC_UNKNOWN && find_tvn(TVN_SELCHANGEDW, i) > i);
+    CHECK(TreeView_GetItemState(tv, a2, TVIS_SELECTED) == TVIS_SELECTED);
+    refuse_sel = 1;
+    CHECK(!TreeView_SelectItem(tv, B) && TreeView_GetSelection(tv) == a2);
+    refuse_sel = 0;
+    CHECK(!TreeView_SelectItem(tv, (HTREEITEM)0x1234));
+    /* collapsing over the selection selects the collapsed item */
+    ntvn = 0;
+    CHECK(TreeView_Expand(tv, A, TVE_COLLAPSE) && TreeView_GetSelection(tv) == A);
+    i = find_tvn(TVN_SELCHANGEDW, 0); CHECK(i >= 0 && tvn[i].old_item == a2 && tvn[i].new_item == A);
+    /* selecting a hidden item expands its parent */
+    CHECK(TreeView_SelectItem(tv, a1) && TreeView_GetItemState(tv, A, TVIS_EXPANDED));
+
+    /* geometry */
+    RECT r, tr;
+    *(HTREEITEM *)&r = A; CHECK(TreeView_GetItemRect(tv, A, &r, FALSE) && r.top == 0 && r.left == 0 && r.right == 250);
+    int ih = TreeView_GetItemHeight(tv);
+    CHECK(ih > 0 && r.bottom == ih);
+    CHECK(TreeView_GetItemRect(tv, a1, &r, FALSE) && r.top == ih);
+    CHECK(TreeView_GetItemRect(tv, a1, &tr, TRUE) && tr.left >= 2 * TreeView_GetIndent(tv) && tr.right > tr.left);
+    CHECK(TreeView_GetItemRect(tv, A, &r, TRUE) && r.left < tr.left);   /* children sit further right */
+    CHECK(!TreeView_GetItemRect(tv, cbitem, &r, FALSE));   /* inside a collapsed parent */
+    TVHITTESTINFO hti = { { tr.left + 3, (tr.top + tr.bottom) / 2 } };
+    CHECK(TreeView_HitTest(tv, &hti) == a1 && (hti.flags & TVHT_ONITEMLABEL));
+    TreeView_GetItemRect(tv, A, &r, TRUE);
+    hti.pt.x = r.left - TreeView_GetIndent(tv) / 2; hti.pt.y = ih / 2;
+    CHECK(TreeView_HitTest(tv, &hti) == A && (hti.flags & TVHT_ONITEMBUTTON));
+    hti.pt.x = 5; hti.pt.y = 190;
+    CHECK(TreeView_HitTest(tv, &hti) == NULL && (hti.flags & TVHT_NOWHERE));
+    CHECK(TreeView_GetVisibleCount(tv) == 200 / ih);
+
+    /* the mouse: the button toggles, a click selects, a double click toggles */
+    ntvn = 0;
+    SendMessageW(tv, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r.left - TreeView_GetIndent(tv) / 2, ih / 2));
+    SendMessageW(tv, WM_LBUTTONUP, 0, MAKELPARAM(r.left - TreeView_GetIndent(tv) / 2, ih / 2));
+    CHECK(!TreeView_GetItemState(tv, A, TVIS_EXPANDED) && find_tvn(TVN_ITEMEXPANDINGW, 0) >= 0);   /* by the user: notified */
+    TreeView_GetItemRect(tv, B, &r, TRUE);
+    ntvn = 0;
+    SendMessageW(tv, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r.left + 3, r.top + 2));
+    SendMessageW(tv, WM_LBUTTONUP, 0, MAKELPARAM(r.left + 3, r.top + 2));
+    CHECK(TreeView_GetSelection(tv) == B && find_tvn(NM_CLICK, 0) >= 0);
+    i = find_tvn(TVN_SELCHANGINGW, 0); CHECK(i >= 0 && tvn[i].action == TVC_BYMOUSE);
+    TreeView_GetItemRect(tv, A, &r, TRUE);
+    SendMessageW(tv, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(r.left + 3, r.top + 2));
+    CHECK(TreeView_GetItemState(tv, A, TVIS_EXPANDED));
+    dblclk_handled = 1;
+    SendMessageW(tv, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(r.left + 3, r.top + 2));
+    CHECK(TreeView_GetItemState(tv, A, TVIS_EXPANDED));   /* handled: no toggle */
+    dblclk_handled = 0;
+
+    /* the keyboard */
+    TreeView_SelectItem(tv, A);
+    ntvn = 0;
+    SendMessageW(tv, WM_KEYDOWN, VK_DOWN, 0);
+    CHECK(TreeView_GetSelection(tv) == a1);
+    i = find_tvn(TVN_KEYDOWN, 0); CHECK(i >= 0 && tvn[i].vk == VK_DOWN);
+    i = find_tvn(TVN_SELCHANGINGW, 0); CHECK(i >= 0 && tvn[i].action == TVC_BYKEYBOARD);
+    SendMessageW(tv, WM_KEYDOWN, VK_LEFT, 0);    /* to the parent */
+    CHECK(TreeView_GetSelection(tv) == A);
+    SendMessageW(tv, WM_KEYDOWN, VK_LEFT, 0);    /* collapses */
+    CHECK(!TreeView_GetItemState(tv, A, TVIS_EXPANDED) && TreeView_GetSelection(tv) == A);
+    SendMessageW(tv, WM_KEYDOWN, VK_RIGHT, 0);   /* expands */
+    CHECK(TreeView_GetItemState(tv, A, TVIS_EXPANDED));
+    SendMessageW(tv, WM_KEYDOWN, VK_RIGHT, 0);   /* to the first child */
+    CHECK(TreeView_GetSelection(tv) == a1);
+    SendMessageW(tv, WM_KEYDOWN, VK_END, 0);
+    CHECK(TreeView_GetSelection(tv) == C);
+    SendMessageW(tv, WM_CHAR, 'b', 0);   /* type-ahead */
+    CHECK(TreeView_GetSelection(tv) == B);
+
+    /* painting: the selection */
+    SetFocus(tv);
+    UpdateWindow(tv);
+    TreeView_GetItemRect(tv, B, &r, TRUE);
+    CHECK(pixel_of(tv, r.left + 1, (r.top + r.bottom) / 2) == GetSysColor(COLOR_HIGHLIGHT));
+    CHECK(pixel_of(tv, r.right + 5, (r.top + r.bottom) / 2) == GetSysColor(COLOR_WINDOW));
+
+    /* sorting */
+    TVSORTCB scb = { NULL, by_lparam_desc, 0 };
+    CHECK(TreeView_SortChildrenCB(tv, &scb, FALSE) && TreeView_GetRoot(tv) == C && TreeView_GetNextSibling(tv, C) == B);
+    CHECK(TreeView_SortChildren(tv, TVI_ROOT, FALSE) && TreeView_GetRoot(tv) == A);   /* by text: A, Bee, C */
+    CHECK(!TreeView_SortChildren(tv, (HTREEITEM)0x1234, FALSE));
+
+    /* sizes and colours */
+    int old = TreeView_SetItemHeight(tv, 21);
+    CHECK(old == ih && TreeView_GetItemHeight(tv) == 20);   /* even heights */
+    TreeView_SetItemHeight(tv, -1);
+    CHECK(TreeView_GetItemHeight(tv) == ih);
+    TreeView_SetIndent(tv, 30);
+    CHECK(TreeView_GetIndent(tv) == 30);
+    TreeView_SetIndent(tv, 0);
+    CHECK(TreeView_GetIndent(tv) > 0);
+    CHECK(TreeView_SetBkColor(tv, RGB(5, 5, 5)) == -1 && TreeView_GetBkColor(tv) == RGB(5, 5, 5));
+    CHECK(TreeView_SetTextColor(tv, RGB(6, 6, 6)) == -1 && TreeView_GetTextColor(tv) == RGB(6, 6, 6));
+    HIMAGELIST il = ImageList_Create(16, 16, ILC_COLOR32, 1, 1);
+    CHECK(TreeView_SetImageList(tv, il, TVSIL_NORMAL) == NULL && TreeView_GetImageList(tv, TVSIL_NORMAL) == il);
+    TreeView_SetImageList(tv, NULL, TVSIL_NORMAL);
+    ImageList_Destroy(il);
+
+    /* deleting: TVN_DELETEITEM for each, the selection moves on */
+    TreeView_SelectItem(tv, a1);
+    ntvn = 0;
+    CHECK(TreeView_DeleteItem(tv, a1));
+    i = find_tvn(TVN_DELETEITEMW, 0); CHECK(i >= 0 && tvn[i].old_item == a1 && tvn[i].old_lp == 11);
+    CHECK(TreeView_GetSelection(tv) == a2 && TreeView_GetCount(tv) == 5);
+    CHECK(!TreeView_DeleteItem(tv, a1));   /* gone */
+    ntvn = 0;
+    CHECK(TreeView_DeleteItem(tv, A) && count_tvn(TVN_DELETEITEMW) == 2 && TreeView_GetCount(tv) == 3);
+    /* TVE_COLLAPSERESET removes the children */
+    TreeView_Expand(tv, C, TVE_EXPAND);
+    CHECK(TreeView_Expand(tv, C, TVE_COLLAPSE | TVE_COLLAPSERESET) && TreeView_GetChild(tv, C) == NULL && TreeView_GetCount(tv) == 2);
+    CHECK(!TreeView_GetItemState(tv, C, TVIS_EXPANDEDONCE));
+    ntvn = 0;
+    CHECK(TreeView_DeleteAllItems(tv) && TreeView_GetCount(tv) == 0 && count_tvn(TVN_DELETEITEMW) == 2 && TreeView_GetRoot(tv) == NULL);
+
+    /* scrolling */
+    HTREEITEM first = NULL, far_item = NULL;
+    for (int k = 0; k < 50; k++) { WCHAR t[16]; swprintf(t, 16, L"n%02d", k); HTREEITEM x = tv_add(tv, TVI_ROOT, TVI_LAST, t, k); if (!k) first = x; if (k == 40) far_item = x; }
+    CHECK((GetWindowLongW(tv, GWL_STYLE) & WS_VSCROLL) && TreeView_GetFirstVisible(tv) == first);
+    CHECK(TreeView_EnsureVisible(tv, far_item) && TreeView_GetFirstVisible(tv) != first);
+    SendMessageW(tv, WM_VSCROLL, SB_TOP, 0);
+    CHECK(TreeView_GetFirstVisible(tv) == first);
+    CHECK(TreeView_Select(tv, far_item, TVGN_FIRSTVISIBLE) && TreeView_GetFirstVisible(tv) == far_item);
+    DestroyWindow(tv);
+
+    /* check boxes */
+    tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_CHECKBOXES, 0, 0, 200, 100, tvparent, NULL, NULL, NULL);
+    HTREEITEM x = tv_add(tv, TVI_ROOT, TVI_LAST, L"x", 0);
+    CHECK(TreeView_GetCheckState(tv, x) == 0);
+    TreeView_SetCheckState(tv, x, TRUE);
+    CHECK(TreeView_GetCheckState(tv, x) == 1);
+    TreeView_SelectItem(tv, x);
+    SendMessageW(tv, WM_KEYDOWN, VK_SPACE, 0);
+    CHECK(TreeView_GetCheckState(tv, x) == 0);
+    TreeView_GetItemRect(tv, x, &r, TRUE);
+    SendMessageW(tv, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r.left - 8, (r.top + r.bottom) / 2));   /* on the box */
+    SendMessageW(tv, WM_LBUTTONUP, 0, MAKELPARAM(r.left - 8, (r.top + r.bottom) / 2));
+    CHECK(TreeView_GetCheckState(tv, x) == 1);
+    DestroyWindow(tv);
+}
+
 int main(void)
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
@@ -468,6 +700,10 @@ int main(void)
     lvparent = CreateWindowExW(0, L"LvParent", L"list view test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
     test_listview_report();
     test_listview_more();
+    pc.lpfnWndProc = tvparent_proc; pc.lpszClassName = L"TvParent";
+    RegisterClassW(&pc);
+    tvparent = CreateWindowExW(0, L"TvParent", L"tree view test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
+    test_treeview();
 
     /* ordinal-only imports resolve */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");
