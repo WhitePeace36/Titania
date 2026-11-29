@@ -265,9 +265,10 @@ static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
     if (d) memcpy(d, src, n);
     return d;
 }
-/* PROPVARIANT: 8 bytes of header, 16 of value */
-typedef struct { WORD vt, r1, r2, r3; union { struct { void *p; ULONG_PTR n; }; uint8_t raw[16]; }; } PROPVARIANT_;
-static_assert(sizeof(PROPVARIANT_) == 24, "PROPVARIANT layout");
+/* PROPVARIANT: 8 bytes of header, two pointers of value (24 bytes on x64, 16 on x86: copying 24
+ * there overwrote the next 8 bytes of the caller's memory) */
+typedef struct { WORD vt, r1, r2, r3; union { struct { void *p; ULONG_PTR n; }; uint8_t raw[2 * sizeof(void *)]; }; } PROPVARIANT_;
+static_assert(sizeof(PROPVARIANT_) == (TT_64 ? 24 : 16), "PROPVARIANT layout");
 static void *co_alloc(size_t n) { return ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n); }
 static WINAPI HRESULT tt_PropVariantCopy(PROPVARIANT_ *dst, const PROPVARIANT_ *src)
 {

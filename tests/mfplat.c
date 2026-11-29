@@ -236,6 +236,19 @@ static void test_async_events(void)
     CHECK(MFAllocateWorkQueue(&q) == S_OK && q);
     CHECK(MFPutWorkItem(q, &callback, NULL) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
     CHECK(MFUnlockWorkQueue(q) == S_OK && MFPutWorkItem(q, &callback, NULL) == MF_E_INVALID_WORKQUEUE);
+    /* PropVariantCopy (ole32) */
+    {
+        PROPVARIANT src, dst[2];
+        memset(dst, 0xAB, sizeof dst);
+        PropVariantInit(&src); src.vt = VT_LPWSTR; src.pwszVal = L"copy";
+        CHECK(PropVariantCopy(&dst[0], &src) == S_OK && dst[0].vt == VT_LPWSTR && dst[0].pwszVal != src.pwszVal && !wcscmp(dst[0].pwszVal, L"copy"));
+        /* regression: the 32-bit copy wrote 24 bytes into the 16-byte PROPVARIANT, over the next one */
+        CHECK(((BYTE *)&dst[1])[0] == 0xAB && ((BYTE *)&dst[1])[7] == 0xAB);
+        PropVariantClear(&dst[0]);
+        src.vt = VT_I8; src.hVal.QuadPart = -5;
+        CHECK(PropVariantCopy(&dst[0], &src) == S_OK && dst[0].vt == VT_I8 && dst[0].hVal.QuadPart == -5);
+        CHECK(PropVariantCopy(NULL, &src) == E_INVALIDARG);
+    }
     /* events */
     IMFMediaEvent *ev = NULL;
     PROPVARIANT pv; PropVariantInit(&pv); pv.vt = VT_UI4; pv.ulVal = 77;
