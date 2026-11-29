@@ -670,6 +670,124 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     return m;
 }
 
+
+/* ------------------------------------------------------------------ image cache
+ * Most PE files use a FileAlignment of 0x200, so a section's file offset and its address differ
+ * modulo the page size and the file cannot be mapped as it is: the loader copied every section
+ * into anonymous memory, touching every page of the image (Godot's 172 MB executable: ~45k page
+ * faults and ~40 ms before its entry point, and 172 MB of private memory per process). Windows
+ * pages images in lazily from the file.
+ *
+ * Images of TITANIA_IMAGE_CACHE_MIN bytes or more (default 1 MiB) are laid out once, as they are in
+ * memory, in a file under $XDG_CACHE_HOME/titania/images and mapped from there (MAP_PRIVATE):
+ * pages arrive from the page cache when touched, relocations and writes copy only the pages they
+ * change, and processes running the same image share its clean pages. The file name hashes the
+ * source's path, device, inode, size and modification time, so a changed file gets a new entry; the
+ * directory is trimmed to TITANIA_IMAGE_CACHE_MB (default 4096) by access time when an entry is
+ * added. TITANIA_IMAGE_CACHE=0 turns it off. */
+struct img_sec { size_t va, off, len; };
+
+static const char *image_cache_dir(void)
+{
+    static char dir[4096];
+    if (__atomic_load_n(&dir[0], __ATOMIC_ACQUIRE)) return dir;   /* under the loader lock */
+    char d[4096];
+    const char *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
+    if (x && *x) { mkdir(x, 0700); snprintf(d, sizeof d, "%s/titania", x); }
+    else if (h && *h) snprintf(d, sizeof d, "%s/.cache/titania", h);
+    else return NULL;
+    mkdir(d, 0700);
+    strncat(d, "/images", sizeof d - strlen(d) - 1);
+    mkdir(d, 0700);
+    memcpy(dir, d, sizeof dir);
+    return dir;
+}
+
+static void image_cache_trim(const char *dir, uint64_t cap)
+{
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct ent { std::string name; time_t at; uint64_t sz; };
+    std::vector<ent> v; uint64_t total = 0;
+    while (struct dirent *de = readdir(dp)) {
+        if (de->d_name[0] == '.') continue;
+        struct stat st;
+        if (fstatat(dirfd(dp), de->d_name, &st, 0) || !S_ISREG(st.st_mode)) continue;
+        uint64_t sz = (uint64_t)st.st_blocks * 512;
+        v.push_back({ de->d_name, st.st_atime > st.st_mtime ? st.st_atime : st.st_mtime, sz });
+        total += sz;
+    }
+    if (total > cap) {
+        std::sort(v.begin(), v.end(), [](const ent &a, const ent &b) { return a.at < b.at; });
+        for (const ent &e : v) {
+            if (total <= cap * 3 / 4) break;
+            if (!unlinkat(dirfd(dp), e.name.c_str(), 0)) total -= e.sz;   /* a mapped entry stays valid until unmapped */
+        }
+    }
+    closedir(dp);
+}
+
+/* map the image at base from its cache entry (creating it); false: copy as before */
+static bool image_cache_map(const char *path, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
+                            size_t hdr, const img_sec *secs, int nsec)
+{
+    const char *e = getenv("TITANIA_IMAGE_CACHE");
+    if (e && !strcmp(e, "0")) return false;
+    const char *mn = getenv("TITANIA_IMAGE_CACHE_MIN");
+    size_t min = mn ? (size_t)strtoull(mn, NULL, 0) : (size_t)1 << 20;
+    if (size < min) return false;
+    const char *dir = image_cache_dir();
+    if (!dir) return false;
+    char real[4096];
+    if (!realpath(path, real)) snprintf(real, sizeof real, "%s", path);
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](const void *p, size_t n) { for (size_t i = 0; i < n; i++) { h ^= ((const uint8_t *)p)[i]; h *= 1099511628211ull; } };
+    static const char layout[] = "titania-image-v1";
+    mix(layout, sizeof layout); mix(real, strlen(real));
+    mix(&st->st_dev, sizeof st->st_dev); mix(&st->st_ino, sizeof st->st_ino); mix(&st->st_size, sizeof st->st_size);
+    mix(&st->st_mtim, sizeof st->st_mtim); mix(&size, sizeof size);
+    char name[4200];
+    snprintf(name, sizeof name, "%s/%016llx.img", dir, (unsigned long long)h);
+    int fd = open(name, O_RDONLY | O_CLOEXEC);
+    struct stat cs;
+    if (fd >= 0 && (fstat(fd, &cs) || (size_t)cs.st_size != size)) { close(fd); fd = -1; unlink(name); }
+    if (fd < 0) {
+        /* lay the image out: headers at 0, every section at its address, holes read as zeros */
+        int t = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        char tmpname[4300] = "";
+        if (t < 0) { snprintf(tmpname, sizeof tmpname, "%s/.tmp-XXXXXX", dir); t = mkostemp(tmpname, O_CLOEXEC); }
+        if (t < 0) return false;
+        bool ok = ftruncate(t, (off_t)size) == 0;
+        size_t fsize = (size_t)st->st_size;
+        if (ok && hdr) ok = pwrite(t, file, hdr < fsize ? hdr : fsize, 0) > 0;
+        for (int i = 0; ok && i < nsec; i++) {
+            size_t len = secs[i].len;
+            if (!len || secs[i].off >= fsize || secs[i].va >= size) continue;
+            if (len > fsize - secs[i].off) len = fsize - secs[i].off;
+            if (len > size - secs[i].va) len = size - secs[i].va;
+            for (size_t done = 0; ok && done < len; ) {
+                ssize_t w = pwrite(t, file + secs[i].off + done, len - done, (off_t)(secs[i].va + done));
+                if (w <= 0) ok = false; else done += (size_t)w;
+            }
+        }
+        if (ok) {
+            if (tmpname[0]) ok = rename(tmpname, name) == 0;
+            else {
+                char proc[64]; snprintf(proc, sizeof proc, "/proc/self/fd/%d", t);
+                ok = linkat(AT_FDCWD, proc, AT_FDCWD, name, AT_SYMLINK_FOLLOW) == 0 || errno == EEXIST;
+            }
+        } else if (tmpname[0]) unlink(tmpname);
+        if (!ok) { close(t); return false; }
+        fd = t;   /* the same contents, whichever name won */
+        const char *cm = getenv("TITANIA_IMAGE_CACHE_MB");
+        image_cache_trim(dir, (cm ? strtoull(cm, NULL, 0) : 4096ull) << 20);
+        TT_TRACE("image cache: %s laid out as %s\n", path, name);
+    }
+    void *m = mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    close(fd);
+    return m == base;
+}
+
 static tt_module *map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -714,13 +832,16 @@ static tt_module *map_pe(const char *path, DWORD *err)
         if (base > raw) munmap(raw, base - raw);
         munmap(base + size, (raw + size + 0x10000) - (base + size));
     }
-    memcpy(base, file, oh->SizeOfHeaders);
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));
+    std::vector<img_sec> secs;
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t raw_sz = sec[i].SizeOfRawData;
         if (sec[i].VirtualSize && raw_sz > sec[i].VirtualSize) raw_sz = sec[i].VirtualSize;
-        if (raw_sz && sec[i].PointerToRawData + raw_sz <= (size_t)st.st_size)
-            memcpy(base + sec[i].VirtualAddress, file + sec[i].PointerToRawData, raw_sz);
+        if (raw_sz && sec[i].PointerToRawData + raw_sz <= (size_t)st.st_size) secs.push_back({ sec[i].VirtualAddress, sec[i].PointerToRawData, raw_sz });
+    }
+    if (!image_cache_map(path, &st, file, base, size, oh->SizeOfHeaders, secs.data(), (int)secs.size())) {
+        memcpy(base, file, oh->SizeOfHeaders);
+        for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }
     /* relocations */
     int64_t delta = (int64_t)(uintptr_t)base - (int64_t)oh->ImageBase;
