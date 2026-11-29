@@ -3198,6 +3198,16 @@ HWND tt_user_drop_target(tt_window *top, double sx, double sy)
         if (w->exstyle & 0x10 /* WS_EX_ACCEPTFILES */) return w->hwnd;
     return NULL;
 }
+/* the deepest window at a surface point of top (OLE drop targets) */
+HWND tt_user_window_at(tt_window *top, double sx, double sy, POINT *screen)
+{
+    if (!top) return NULL;
+    RECT sr; tt_window_surface_rect(top, &sr);
+    POINT pt = { sr.left + (LONG)sx, sr.top + (LONG)sy };
+    if (screen) *screen = pt;
+    tt_window *w = deepest_child(top, pt);
+    return w ? w->hwnd : top->hwnd;
+}
 static void retarget(MSG *m, tt_window *w)
 {
     LONG ox, oy; client_origin(w, &ox, &oy);

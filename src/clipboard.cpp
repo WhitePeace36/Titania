@@ -502,6 +502,53 @@ void notify_listeners()
 
 }   // namespace
 
+/* ---- the clipboard's MIME mapping for drag and drop (oledrag.cpp) ---- */
+/* the formats an offer's MIME types provide (as the clipboard takes someone else's selection), with
+ * the MIME type each is read from; text also as CF_TEXT / CF_OEMTEXT */
+std::vector<std::pair<UINT, std::string>> tt_clip_formats_of_mimes(const std::vector<std::string> &mimes)
+{
+    tt::ScopedLock l(clip_lock);
+    std::string text, image, files;
+    std::vector<std::pair<UINT, std::string>> out, other;
+    for (const std::string &m : mimes) {
+        if (is_text_mime(m)) { if (text.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && text != MIME_UTF8)) text = m; }
+        else if (m == "image/png" || (m == "image/bmp" && image.empty())) image = m;
+        else if (m == "text/uri-list") files = m;
+        else if (UINT f = format_of_mime(m)) other.push_back({ f, m });
+    }
+    if (!files.empty()) out.push_back({ CF_HDROP, files });
+    if (!text.empty()) { out.push_back({ CF_UNICODETEXT, text }); out.push_back({ CF_TEXT, text }); out.push_back({ CF_OEMTEXT, text }); }
+    if (!image.empty()) out.push_back({ CF_DIB, image });
+    for (auto &o : other) { bool dup = false; for (auto &x : out) dup = dup || x.first == o.first; if (!dup) out.push_back(o); }
+    return out;
+}
+/* bytes read in a MIME type -> the contents of an HGLOBAL in fmt (empty: not convertible) */
+std::string tt_clip_import(UINT fmt, const std::string &mime, const std::string &b)
+{
+    if (fmt == CF_UNICODETEXT) { std::u16string t = text_in(b); return std::string((const char *)t.c_str(), (t.size() + 1) * 2); }
+    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) { std::string a = utf8(text_in(b)); return std::string(a.c_str(), a.size() + 1); }
+    if (fmt == CF_DIB) return mime == "image/png" ? dib_from_png(b) : dib_from_bmp(b);
+    if (fmt == CF_HDROP) return hdrop_from_urilist(b);
+    return b;
+}
+std::vector<std::string> tt_clip_mimes_of_formats(const std::vector<UINT> &fmts)
+{
+    tt::ScopedLock l(clip_lock);
+    std::vector<clip_entry> c;
+    for (UINT f : fmts) c.push_back({ f, nullptr, false, std::string() });
+    return mimes_for(c);
+}
+UINT tt_clip_format_of_mime(const std::string &mime) { tt::ScopedLock l(clip_lock); return format_of_mime(mime); }
+/* a format's raw HGLOBAL contents -> the bytes for a MIME type */
+std::string tt_clip_export(const std::string &mime, UINT fmt, const std::string &raw) { return convert_out(export_item{ mime, fmt, raw, false }); }
+void tt_clip_write_async(int fd, const std::string &bytes)
+{
+    writer_job *j = new writer_job{ fd, bytes, export_item(), false };
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &a, writer, j)) { close(fd); delete j; }
+    pthread_attr_destroy(&a);
+}
+
 /* event thread: someone else's selection (empty: none). Applied by the next clipboard call. */
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes)
 {

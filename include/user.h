@@ -128,6 +128,24 @@ void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on);                 
 void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h);   /* surface coordinates */
 void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const char16_t *commit, unsigned del_before, unsigned del_after);
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus);
+/* OLE drag and drop (oledrag.cpp) over wl_data_device (wayland.cpp), with the clipboard's MIME mapping */
+std::vector<std::pair<UINT, std::string>> tt_clip_formats_of_mimes(const std::vector<std::string> &mimes);   /* format, MIME to read */
+std::string tt_clip_import(UINT fmt, const std::string &mime, const std::string &bytes);   /* HGLOBAL contents */
+std::vector<std::string> tt_clip_mimes_of_formats(const std::vector<UINT> &fmts);
+UINT tt_clip_format_of_mime(const std::string &mime);
+std::string tt_clip_export(const std::string &mime, UINT fmt, const std::string &raw);
+void tt_clip_write_async(int fd, const std::string &bytes);   /* writes and closes fd on a helper thread */
+HWND tt_user_window_at(tt_window *top, double sx, double sy, POINT *screen);   /* deepest window at a surface point */
+HWND tt_ole_drop_target_at(tt_window *top, double sx, double sy, POINT *screen);
+void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::vector<std::string> &mimes, uint32_t src_actions);
+void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime);   /* accept a MIME type (NULL: none), the actions */
+bool tt_wl_dnd_read(uint64_t id, const char *mime, std::string &out, int timeout_ms);
+void tt_wl_dnd_finish(uint64_t id, uint32_t action);
+enum { TT_DRAG_SEND, TT_DRAG_ACTION, TT_DRAG_DROPPED, TT_DRAG_FINISHED, TT_DRAG_CANCELLED };
+bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int ev, const char *mime, int fd, uint32_t action));
+void tt_wl_drag_cancel(void);
+void tt_wl_drag_end(void);
+const std::string &tt_wl_drag_marker(void);   /* the MIME type marking our own drags */
 bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */

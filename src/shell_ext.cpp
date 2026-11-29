@@ -243,34 +243,6 @@ static WINAPI HRESULT tt_CoGetMalloc(DWORD ctx, void **out) { (void)ctx; return 
 
 /* ------------------------------------------------------------------ ole32 */
 
-namespace { pthread_mutex_t drop_lock = PTHREAD_MUTEX_INITIALIZER; std::vector<std::pair<HWND, tt::IUnknown *>> drop_targets; }
-static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
-{
-    if (!target) return E_INVALIDARG_;
-    if (!tt_window_get(h)) return (HRESULT)0x80040100;   /* DRAGDROP_E_INVALIDHWND */
-    tt::ScopedLock l(drop_lock);
-    for (auto &d : drop_targets) if (d.first == h) return (HRESULT)0x80040101;   /* DRAGDROP_E_ALREADYREGISTERED */
-    target->AddRef();
-    drop_targets.push_back({ h, target });
-    return 0;
-}
-static WINAPI HRESULT tt_RevokeDragDrop(HWND h)
-{
-    tt::IUnknown *t = nullptr;
-    {
-        tt::ScopedLock l(drop_lock);
-        for (size_t k = 0; k < drop_targets.size(); k++) if (drop_targets[k].first == h) { t = drop_targets[k].second; drop_targets.erase(drop_targets.begin() + (long)k); break; }
-    }
-    if (!t) return (HRESULT)0x80040100;   /* DRAGDROP_E_NOTREGISTERED */
-    t->Release();
-    return 0;
-}
-static WINAPI HRESULT tt_DoDragDrop(void *data, void *source, DWORD ok, DWORD *effect)
-{
-    (void)data; (void)source; (void)ok;
-    if (effect) *effect = 0;   /* DROPEFFECT_NONE: dragging out of the window is not wired to Wayland yet */
-    return 0x00040101;         /* DRAGDROP_S_CANCEL */
-}
 typedef struct { DWORD tymed; void *ptr; tt::IUnknown *pUnkForRelease; } STGMEDIUM_;
 static WINAPI void tt_ReleaseStgMedium(STGMEDIUM_ *m)
 {
@@ -581,7 +553,7 @@ TT_EXPORTS("shell32", shell_ext,
     TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetDesktopFolder),
     TT_X(SHOpenFolderAndSelectItems), TT_X(SHOpenWithDialog), TT_X(SHCreateAssociationRegistration), TT_X(SHGetStockIconInfo), TT_X(SHGetMalloc))
 TT_EXPORTS("ole32", ole32_ext,
-    TT_X(CoGetMalloc), TT_X(RegisterDragDrop), TT_X(RevokeDragDrop), TT_X(DoDragDrop), TT_X(ReleaseStgMedium), TT_X(OleDuplicateData),
+    TT_X(CoGetMalloc), TT_X(ReleaseStgMedium), TT_X(OleDuplicateData),
     TT_X(PropVariantCopy), TT_X(StringFromCLSID), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(CoAllowSetForegroundWindow),
     TT_X(RoGetAgileReference))
 TT_EXPORTS("uxtheme", uxtheme,
