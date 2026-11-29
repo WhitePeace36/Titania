@@ -47,6 +47,10 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
   - Successful case: check the return value and every output.
   - This applies to new functions and to existing ones you change. Put the tests in the
     subsystem's test program (`tests/<subsystem>.c`), grouped per function.
+  - **Every bug found gets a regression test** that reproduces exactly the behaviour that was
+    wrong (the input, state or sequence that triggered it), written so it fails without the fix.
+    This holds for bugs found while working on something else, too. Name the bug in a comment
+    next to the check so it is clear what it guards.
 - Real implementations, not fakes: when Titania (or Wine) only has a stub that returns success
   or canned data and a real implementation is possible on Linux, write the real one.
 - Direct3D goes through DXVK, VKD3D(-Proton) or Titania's own code; never wined3d.
