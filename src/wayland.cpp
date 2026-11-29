@@ -124,6 +124,14 @@ static struct {
     struct xkb_state *xkb_state;
     uint32_t pointer_serial, last_serial, button_serial;
     int buttons_down;                        /* pointer buttons held (a drag can start) */
+    /* an interactive move or resize the compositor runs for us (xdg_toplevel.move/resize) */
+    struct tt_wl_window *grab_ww;
+    bool grab_left;                          /* the compositor took the pointer (wl_pointer.leave) */
+    int grab_edges;                          /* 0 move, else the resize edges */
+    bool grab_resizing;                      /* a configure with the resizing state came for the resize */
+    uint32_t test_serial;                    /* test hooks: serial and edges of the last request */
+    int test_edges;
+    int test_grabs;
     struct tt_wl_window *pointer_focus, *keyboard_focus;
     int cursor_idc = 32512;
     bool want_lock;
@@ -439,16 +447,28 @@ static void update_vk_viewport(struct tt_wl_window *ww)
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { xdg_wm_base_pong(b, serial); }
 static const struct xdg_wm_base_listener wm_base_listener = { wm_ping };
 
+static void grab_end(void);
+/* A resize the compositor runs ends with the first configure without the resizing state: the pointer
+ * may be outside the window then (no wl_pointer.enter comes back), and the modal loop must still end. */
+static void grab_resize_state(struct tt_wl_window *ww, bool resizing)
+{
+    if (wl.grab_ww != ww || !wl.grab_edges) return;
+    if (resizing) wl.grab_resizing = true;
+    else if (wl.grab_resizing) grab_end();
+}
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     ww->pending_w = w; ww->pending_h = h;
     ww->pending_fs = ww->pending_max = ww->pending_act = false;
+    bool resizing = false;
     for (uint32_t *s = (uint32_t *)states->data; (const char *)s < (const char *)states->data + states->size; s++) {
         if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) ww->pending_fs = true;
         else if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED) ww->pending_max = true;
         else if (*s == XDG_TOPLEVEL_STATE_ACTIVATED) ww->pending_act = true;
+        else if (*s == XDG_TOPLEVEL_STATE_RESIZING) resizing = true;
     }
+    grab_resize_state(ww, resizing);
 }
 static void top_close(void *d, struct xdg_toplevel *t) { struct tt_wl_window *ww = ((tt_wl_window*)d); tt_user_on_close(ww->win); }
 static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) {}
@@ -817,6 +837,54 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
     if (m) xdg_toplevel_set_maximized(ww->top); else xdg_toplevel_unset_maximized(ww->top);
     flush();
 }
+/* SC_MOVE / SC_SIZE (WM_NCLBUTTONDOWN on a caption or border, or an application dragging its
+ * borderless window): the compositor moves or resizes the toplevel, started with the serial of the
+ * button press that is still held. edges: 0 move, else an xdg_toplevel resize edge. false: no button
+ * is held (keyboard SC_MOVE, a click already over), nothing happens. */
+static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state);
+bool tt_wl_begin_grab(struct tt_wl_window *ww, int edges)
+{
+    if (!ww || !ww->top || !wl.ok) return false;
+    tt_wl_lock();
+    bool test = wl.test_serial == wl.button_serial && wl.test_serial;   /* an injected press (test hooks) */
+    bool ok = wl.buttons_down > 0 && wl.button_serial && (wl.seat || test);
+    if (ok) {
+        wl.grab_ww = ww; wl.grab_left = false; wl.grab_edges = edges; wl.grab_resizing = false;
+        wl.test_edges = edges; wl.test_grabs++;
+        if (wl.seat && !test) {
+            if (edges) xdg_toplevel_resize(ww->top, wl.seat, wl.button_serial, (uint32_t)edges);
+            else xdg_toplevel_move(ww->top, wl.seat, wl.button_serial);
+        }
+    }
+    tt_wl_unlock();
+    if (ok) flush();
+    return ok;
+}
+bool tt_wl_grab_active(struct tt_wl_window *ww) { return ww && wl.grab_ww == ww; }
+/* test hooks: a pointer button as the compositor would send it (serial given), and the last grab */
+void tt_wl_test_button(struct tt_wl_window *ww, uint32_t button, bool down, uint32_t serial)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    wl.test_serial = serial;
+    if (down && !wl.pointer_focus) wl.pointer_focus = ww;
+    tt_wl_unlock();
+    ptr_button(NULL, NULL, serial, 0, button, down ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+}
+/* test hooks: the compositor's move ends as it does on KWin: the pointer left when it started, comes
+ * back now, and the release went to the compositor */
+/* test hooks: a configure with (true) or without (false) the resizing state */
+void tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing) { if (ww) grab_resize_state(ww, resizing); }
+void tt_wl_test_reenter(struct tt_wl_window *ww)
+{
+    (void)ww;
+    tt_wl_lock();
+    wl.buttons_down = 0;
+    if (wl.grab_ww) wl.grab_left = true;
+    tt_wl_unlock();
+    if (wl.grab_ww) grab_end();
+}
+int tt_wl_test_grab(uint32_t *serial, int *edges) { *serial = wl.button_serial; *edges = wl.test_edges; return wl.test_grabs; }
 void tt_wl_set_minimized(struct tt_wl_window *ww) { if (ww && ww->top) { xdg_toplevel_set_minimized(ww->top); flush(); } }
 void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
 {
@@ -1072,9 +1140,18 @@ static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, d
     *ax = x * ww->app_w / (w ? w : 1); *ay = y * ww->app_h / (h ? h : 1);
 }
 
+/* the compositor's move/resize ended: the pointer is ours again (or never left: it refused) */
+static void grab_end(void)
+{
+    struct tt_wl_window *g = wl.grab_ww;
+    if (!g) return;
+    wl.grab_ww = NULL;
+    if (g->win) tt_user_on_grab_end(g->win);
+}
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
 {
     struct tt_wl_window *ww = surface_window(s);
+    if (wl.grab_ww && wl.grab_left) grab_end();
     if (!ww) return;
     wl.pointer_serial = serial;
     wl.pointer_focus = ww;
@@ -1089,6 +1166,8 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
     if (ww && ww->win) tt_user_on_pointer_enter(ww->win, false);
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
     wl.buttons_down = 0;
+    if (wl.grab_ww) wl.grab_left = true;
+    else if (ww && ww->win) tt_user_on_pointer_buttons_lost();   /* the releases go elsewhere */
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
@@ -1102,6 +1181,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t 
     wl.last_serial = serial;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) { wl.button_serial = serial; wl.buttons_down++; }
     else if (wl.buttons_down > 0) wl.buttons_down--;
+    if (wl.grab_ww) grab_end();   /* the compositor did not take the drag (or gave it back) */
     struct tt_wl_window *ww = wl.pointer_focus;
     if (ww && ww->win) tt_user_on_pointer_button(ww->win, button, state == WL_POINTER_BUTTON_STATE_PRESSED);
 }
@@ -1192,6 +1272,7 @@ static void key_event(uint32_t key, bool down, bool repeat)
 }
 static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state)
 {
+    if (wl.grab_ww && wl.grab_left) grab_end();
     bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
     wl.last_serial = serial;
     key_event(key, down, false);

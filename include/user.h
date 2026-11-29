@@ -113,6 +113,12 @@ void  tt_wl_set_alpha(struct tt_wl_window *ww, bool on);   /* layered windows wi
 bool  tt_wl_test_hold(struct tt_wl_window *ww, bool hold);           /* test hooks: the compositor holds every GDI buffer */
 uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y);   /* a pixel of the frame committed last */
 struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab);   /* menus (grab) and tooltips */
+bool  tt_wl_begin_grab(struct tt_wl_window *ww, int edges);   /* xdg_toplevel.move (0) / .resize (edges) with the held button's serial */
+bool  tt_wl_grab_active(struct tt_wl_window *ww);              /* that move or resize still runs */
+void  tt_wl_test_button(struct tt_wl_window *ww, uint32_t button, bool down, uint32_t serial);   /* test hooks */
+int   tt_wl_test_grab(uint32_t *serial, int *edges);
+void  tt_wl_test_reenter(struct tt_wl_window *ww);
+void  tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing);
 int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
 void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved or changed size */
 
@@ -126,6 +132,8 @@ void tt_user_on_pointer_relative(double dx, double dy, double dx_unaccel, double
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down);
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120);
 void tt_user_on_pointer_enter(tt_window *w, bool entered);
+void tt_user_on_grab_end(tt_window *w);           /* the compositor's move/resize of w ended */
+void tt_user_on_pointer_buttons_lost(void);       /* the pointer left with buttons held: their releases go elsewhere */
 void tt_user_on_monitors_changed(void);
 void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int height);   /* where the compositor put a popup (screen) */
 void tt_user_on_popup_done(tt_window *w);   /* the compositor dismissed a popup */

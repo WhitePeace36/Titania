@@ -10,7 +10,8 @@
  *  - "combo N": a dialog-like window with a drop-down list combo above a coloured panel; the list
  *    opens and closes and the window stays N ms for a screenshot: the panel is whole again.
  * and from 4Classic's launcher: update regions (the erase and the paint touch only what was
- * invalidated, WS_CLIPCHILDREN/WS_CLIPSIBLINGS), only finished frames presented (frame hook). */
+ * invalidated, WS_CLIPCHILDREN/WS_CLIPSIBLINGS), only finished frames presented (frame hook), dragging
+ * a borderless window (xdg_toplevel.move/resize through the pointer hooks). */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -384,6 +385,118 @@ static void test_finished_frames(void)
     DestroyWindow(top);
 }
 
+/* ---- moving a borderless window: 4Classic's launcher sends WM_NCLBUTTONDOWN(HTCAPTION) from its
+ * WM_LBUTTONDOWN. On Wayland the compositor moves the toplevel (xdg_toplevel.move with the press's
+ * serial); the window got the Windows message sequence around it and no stuck button. */
+typedef BOOL (WINAPI *ptr_t)(HWND, int, int, UINT, BOOL, UINT);
+typedef int (WINAPI *grab_t)(UINT *, int *);
+static ptr_t inject_ptr;
+static int move_mode;   /* 0 HTCAPTION via WM_NCLBUTTONDOWN, 1 SetCapture + SetWindowPos tracking */
+static UINT move_log[32]; static int move_n;
+static POINT drag_from;
+static LRESULT CALLBACK drag_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m) {
+    case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE: case WM_CAPTURECHANGED: case WM_LBUTTONUP:
+        if (move_n < 32) move_log[move_n++] = m;
+        break;
+    case WM_LBUTTONDOWN:
+        if (move_n < 32) move_log[move_n++] = m;
+        if (move_mode == 0) SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, l);   /* as the launcher does */
+        else { SetCapture(h); GetCursorPos(&drag_from); }
+        return 0;
+    case WM_MOUSEMOVE:
+        if (move_mode == 1 && GetCapture() == h) {   /* moving the window by hand */
+            POINT p; GetCursorPos(&p);
+            RECT r; GetWindowRect(h, &r);
+            if (p.x != drag_from.x || p.y != drag_from.y) SetWindowPos(h, NULL, r.left + p.x - drag_from.x, r.top + p.y - drag_from.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            drag_from = p;
+        }
+        return 0;
+    case WM_NCHITTEST: {
+        LRESULT ht = DefWindowProcW(h, m, w, l);
+        POINT p = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &p);
+        RECT c; GetClientRect(h, &c);
+        return ht == HTCLIENT && p.x >= c.right - 10 && p.y >= c.bottom - 10 ? HTBOTTOMRIGHT : ht;   /* a sizing grip of its own */
+    }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static HWND drag_win;
+/* the compositor's move ends: the pointer is back, the release went to the compositor */
+static DWORD WINAPI release_later(void *arg) { (void)arg; Sleep(200); inject_ptr(drag_win, 0, 0, 1, FALSE, 0); return 0; }
+/* the compositor's resize: a configure with the resizing state, later one without it */
+static DWORD WINAPI resize_ends_by_configure(void *arg) { (void)arg; Sleep(100); inject_ptr(drag_win, 0, 0, 2, FALSE, 0); Sleep(100); inject_ptr(drag_win, 0, 0, 3, FALSE, 0); return 0; }
+static void test_move(void)
+{
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    inject_ptr = (ptr_t)GetProcAddress(u, "TitaniaWlTestPointer");
+    grab_t grab = (grab_t)GetProcAddress(u, "TitaniaWlTestGrab");
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = drag_proc; wc.lpszClassName = L"RepaintDrag";
+    RegisterClassW(&wc);
+    drag_win = CreateWindowExW(0, L"RepaintDrag", L"drag", WS_POPUP | WS_THICKFRAME | WS_VISIBLE, 100, 100, 200, 100, NULL, NULL, NULL, NULL);
+    wait_ms(300);
+    if (!inject_ptr || !grab || !inject_ptr(drag_win, 60, 60, 0, FALSE, 0)) { printf("repaint: no pointer hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(drag_win); return; }
+    RECT before; GetWindowRect(drag_win, &before);
+    UINT serial = 0; int edges = -1;
+    int g0 = grab(NULL, NULL);
+    /* HTCAPTION: the press's serial goes to xdg_toplevel.move; WM_ENTERSIZEMOVE, the capture,
+     * WM_CAPTURECHANGED and WM_EXITSIZEMOVE come around it, no WM_LBUTTONUP after it */
+    move_mode = 0; move_n = 0;
+    inject_ptr(drag_win, 60, 60, 0x110, TRUE, 4242);
+    HANDLE t = CreateThread(NULL, 0, release_later, (void *)(UINT_PTR)4243, 0, NULL);
+    wait_ms(400);
+    WaitForSingleObject(t, 2000); CloseHandle(t);
+    CHECK(grab(&serial, &edges) == g0 + 1 && serial == 4242 && edges == 0);   /* bug: nothing moved the window */
+    CHECK(move_n == 4 && move_log[0] == WM_LBUTTONDOWN && move_log[1] == WM_ENTERSIZEMOVE && move_log[2] == WM_CAPTURECHANGED && move_log[3] == WM_EXITSIZEMOVE);
+    CHECK(!(GetKeyState(VK_LBUTTON) & 0x8000) && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && GetCapture() == NULL);
+    RECT after; GetWindowRect(drag_win, &after);
+    CHECK(EqualRect(&before, &after));   /* Wayland reports no position: what the app sees stays consistent */
+    /* the sizing grip: SC_SIZE + WMSZ_BOTTOMRIGHT, xdg_toplevel.resize with the bottom-right edge */
+    move_n = 0;
+    RECT cr; GetClientRect(drag_win, &cr);
+    inject_ptr(drag_win, cr.right - 5, cr.bottom - 5, 0x110, TRUE, 4300);
+    t = CreateThread(NULL, 0, release_later, (void *)(UINT_PTR)4301, 0, NULL);
+    wait_ms(400);
+    WaitForSingleObject(t, 2000); CloseHandle(t);
+    CHECK(grab(&serial, &edges) == g0 + 2 && serial == 4300 && edges == 10 /* XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT */);
+    CHECK(move_n == 3 && move_log[0] == WM_ENTERSIZEMOVE && move_log[2] == WM_EXITSIZEMOVE);   /* the grip is non-client: no WM_LBUTTONDOWN */
+    /* a resize that ends with the pointer outside the window: no wl_pointer.enter comes back, the
+     * configure without the resizing state ends it (bug: the modal loop kept running, WM_EXITSIZEMOVE
+     * only came when the pointer next entered the window) */
+    wait_ms(GetDoubleClickTime() + 100);   /* not a double click on the grip */
+    move_n = 0;
+    inject_ptr(drag_win, cr.right - 5, cr.bottom - 5, 0x110, TRUE, 4310);
+    t = CreateThread(NULL, 0, resize_ends_by_configure, NULL, 0, NULL);
+    wait_ms(400);
+    WaitForSingleObject(t, 2000); CloseHandle(t);
+    CHECK(grab(&serial, &edges) == g0 + 3 && serial == 4310 && edges == 10);
+    CHECK(move_n == 3 && move_log[0] == WM_ENTERSIZEMOVE && move_log[2] == WM_EXITSIZEMOVE);
+    inject_ptr(drag_win, 60, 60, 0x110, FALSE, 4311);   /* the release (it went to the compositor) */
+    pump(); move_n = 0;
+    /* no button held (a click already over, SC_MOVE from the keyboard): nothing starts */
+    move_n = 0;
+    SendMessageW(drag_win, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0);
+    CHECK(grab(NULL, NULL) == g0 + 3 && move_n == 0);
+    /* an application dragging by hand (SetCapture, SetWindowPos on every mouse move): the first move
+     * starts the compositor's move, and when it ends the capture window gets its WM_LBUTTONUP */
+    move_mode = 1; move_n = 0;
+    inject_ptr(drag_win, 60, 60, 0x110, TRUE, 4400);
+    wait_ms(50);
+    inject_ptr(drag_win, 70, 65, 0, FALSE, 0);
+    wait_ms(50);
+    CHECK(grab(&serial, NULL) == g0 + 4 && serial == 4400);
+    GetWindowRect(drag_win, &after);
+    CHECK(EqualRect(&before, &after));
+    t = CreateThread(NULL, 0, release_later, (void *)(UINT_PTR)4401, 0, NULL);
+    wait_ms(400);
+    WaitForSingleObject(t, 2000); CloseHandle(t);
+    int ups = 0; for (int i = 0; i < move_n; i++) if (move_log[i] == WM_LBUTTONUP) ups++;
+    CHECK(ups == 1 && !(GetKeyState(VK_LBUTTON) & 0x8000));
+    ReleaseCapture();
+    DestroyWindow(drag_win);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "reshow")) return reshow();
@@ -393,6 +506,7 @@ int main(int argc, char **argv)
     test_held_buffers();
     test_update_region();
     test_finished_frames();
+    test_move();
     if (!fails) printf("REPAINT OK\n");
     return fails;
 }

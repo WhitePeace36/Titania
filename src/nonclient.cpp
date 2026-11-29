@@ -10,7 +10,9 @@
  * Mouse input reaches the non-client messages through the hit test done when a thread retrieves
  * its input (user32.cpp, hit_test_input). A click on a scroll bar or the menu bar becomes
  * WM_SYSCOMMAND (SC_VSCROLL / SC_HSCROLL / SC_MOUSEMENU), as on Windows, so applications can
- * intercept it; DefWindowProc then tracks the bar (scrollbar.cpp) or the menu (menu.cpp).
+ * intercept it; DefWindowProc then tracks the bar (scrollbar.cpp) or the menu (menu.cpp). A press on
+ * the caption or a sizing border becomes SC_MOVE / SC_SIZE, which the compositor runs (user32.cpp,
+ * move_size_loop).
  */
 #include "ui.h"
 
@@ -112,6 +114,10 @@ LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case HTVSCROLL: send(h, 0x0112 /* WM_SYSCOMMAND */, 0xF070 /* SC_VSCROLL */ + HTVSCROLL, lp); break;
     case HTHSCROLL: send(h, 0x0112, 0xF080 /* SC_HSCROLL */ + HTHSCROLL, lp); break;
     case HTMENU: if (m == 0x00A1) send(h, 0x0112, 0xF090 /* SC_MOUSEMENU */ + HTMENU, lp); break;
+    case HTCAPTION: if (m == 0x00A1) send(h, 0x0112, 0xF010 /* SC_MOVE */ + HTCAPTION, lp); break;   /* the compositor moves it */
+    case HTLEFT: case HTRIGHT: case HTTOP: case HTTOPLEFT: case HTTOPRIGHT: case HTBOTTOM: case HTBOTTOMLEFT: case HTBOTTOMRIGHT:
+        if (m == 0x00A1) send(h, 0x0112, 0xF000 /* SC_SIZE */ + (wp - HTLEFT + 1) /* WMSZ_LEFT ... WMSZ_BOTTOMRIGHT */, lp);
+        break;
     }
     return 0;
 }

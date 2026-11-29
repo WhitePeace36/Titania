@@ -242,6 +242,19 @@ to step host frames with their DWARF CFI (roadmap).
   (4Classic's launcher flickered all over at each progress step). A single paint is presented at the
   next message retrieval, a batch running longer than a frame presents anyway. Damage stays as small as
   the paint (BeginPaint's clip) and adds up over frames held back while the compositor holds every buffer.
+- **Moving and sizing** toplevels is the compositor's job (`xdg_toplevel.move/resize`, with the serial
+  of the button press still held). WM_NCLBUTTONDOWN on HTCAPTION or a sizing border (a real hit test,
+  or an application sending it from WM_LBUTTONDOWN to drag a borderless window) becomes WM_SYSCOMMAND
+  SC_MOVE / SC_SIZE + WMSZ_*; DefWindowProc runs a modal loop around the compositor's drag:
+  WM_ENTERSIZEMOVE, the capture (WM_CAPTURECHANGED), painting and other messages go on, mouse input is
+  dropped, until the pointer comes back (`wl_pointer.enter` after the leave, a button event if the
+  compositor refused, or for a resize the first configure without the resizing state: the pointer may
+  end outside the window); then WM_CAPTURECHANGED, WM_EXITSIZEMOVE, VK_LBUTTON up and no WM_LBUTTONUP, as on
+  Windows. Applications that drag by hand (SetCapture, SetWindowPos with a new position on every mouse
+  move while the left button is down) cannot move anything on Wayland: their first such SetWindowPos
+  starts the compositor's move instead, and when it ends the capture window gets the WM_LBUTTONUP it
+  would have seen. The window position the application sees does not change (Wayland reports none), so
+  GetWindowRect, ScreenToClient and mouse coordinates stay consistent with each other.
 - **Clipboard** (`src/clipboard.cpp`, `wl_data_device` in `src/wayland.cpp`): the Windows clipboard is the
   Wayland selection. Our formats are offered as MIME types (UTF-8 text with LF, `image/png` and
   `image/bmp` for DIBs and bitmaps, `text/uri-list` for CF_HDROP, `application/x-titania-cf;...` for

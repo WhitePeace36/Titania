@@ -1352,6 +1352,7 @@ static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD 
 static WINAPI BOOL tt_AdjustWindowRect(RECT *r, DWORD style, BOOL menu) { return tt_AdjustWindowRectEx(r, style, menu, 0); }
 static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, DWORD ex, UINT dpi) { (void)dpi; return tt_AdjustWindowRectEx(r, style, menu, ex); }
 
+static bool drag_by_setwindowpos(tt_window *w);
 static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
     tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
@@ -1364,6 +1365,7 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
         && ((!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top))
             || (!(flags & SWP_NOSIZE) && (cx != w->rect.right - w->rect.left || cy != w->rect.bottom - w->rect.top))))
         overlay_uncover(w);   /* the old place shows the owner again */
+    if (!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top) && drag_by_setwindowpos(w)) flags |= SWP_NOMOVE;   /* the compositor moves it */
     if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
     RECT old_client = w->client;
@@ -1419,8 +1421,10 @@ static WINAPI HWND tt_SetFocus(HWND h)
     if (nw) send_message(h, WM_SETFOCUS, (WPARAM)o, 0);
     return o;
 }
-static WINAPI HWND tt_SetCapture(HWND h) { HWND o = capture_hwnd; capture_hwnd = h; return o; }
-static WINAPI BOOL tt_ReleaseCapture(void) { capture_hwnd = NULL; return TRUE; }
+static HWND set_capture(HWND h);
+/* the window losing the capture gets WM_CAPTURECHANGED (lParam: the new holder) */
+static WINAPI HWND tt_SetCapture(HWND h) { return set_capture(tt_window_get(h) ? h : NULL); }
+static WINAPI BOOL tt_ReleaseCapture(void) { set_capture(NULL); return TRUE; }
 static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
 static WINAPI BOOL tt_FlashWindow(HWND h, BOOL b) { (void)h; (void)b; return TRUE; }
 static WINAPI BOOL tt_FlashWindowEx(void *f) { (void)f; return TRUE; }
@@ -1746,11 +1750,33 @@ static WINAPI DWORD tt_TitaniaWlFramePixel(HWND h, int x, int y)
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
     return w && w->wl ? tt_wl_test_frame_pixel(w->wl, x, y) : 0xFFFFFFFF;
 }
-/* test hook: the frames committed to a toplevel since the last call (probe pixel, damage) */
+/* test hooks: the frames committed to a toplevel since the last call (probe pixel, damage); pointer
+ * input as the compositor sends it (motion at surface x, y; a button with its serial; button 1: the
+ * pointer comes back after the compositor's move; 2 / 3: a configure with / without the resizing
+ * state); the last
+ * xdg_toplevel.move/resize request */
 static WINAPI int tt_TitaniaWlTestFrames(HWND h, int x, int y, DWORD *px, RECT *damage, int max)
 {
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
     return w && w->wl ? tt_wl_test_frames(w->wl, x, y, (uint32_t *)px, damage, max) : -1;
+}
+static WINAPI BOOL tt_TitaniaWlTestPointer(HWND h, int x, int y, UINT button, BOOL down, UINT serial)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    if (!w || !w->wl) return FALSE;
+    if (button == 1) { tt_wl_test_reenter(w->wl); return TRUE; }   /* the compositor's move or resize ends */
+    if (button == 2 || button == 3) { tt_wl_test_resizing(w->wl, button == 2); return TRUE; }   /* a configure with / without the resizing state */
+    tt_user_on_pointer_motion(w, x, y);
+    if (button) tt_wl_test_button(w->wl, button, down, serial);
+    return TRUE;
+}
+static WINAPI int tt_TitaniaWlTestGrab(UINT *serial, int *edges)
+{
+    if (!test_hooks_on()) return -1;
+    uint32_t s; int e; int n = tt_wl_test_grab(&s, &e);
+    if (serial) *serial = s;
+    if (edges) *edges = e;
+    return n;
 }
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
 static ULONG_PTR injected_extra;                      /* dwExtraInfo of the last SendInput event (GetMessageExtraInfo) */
@@ -1843,6 +1869,93 @@ LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool tt_nc_syscommand(HWND h, WPARAM wp, LPARAM lp);
 bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp);
 static WPARAM mouse_keys(void);
+/* ------------------------------------------------------------------ moving and sizing toplevels
+ * Wayland clients cannot place their windows: the compositor moves and resizes them
+ * (xdg_toplevel.move/resize) with the serial of the button press that started the drag. Windows'
+ * ways of starting one all end here:
+ *  - DefWindowProc's WM_NCLBUTTONDOWN on HTCAPTION or a sizing border (a real hit test, or an
+ *    application sending it from its WM_LBUTTONDOWN to drag a borderless window) becomes
+ *    WM_SYSCOMMAND SC_MOVE / SC_SIZE + WMSZ_*, whose DefWindowProc runs the modal loop below;
+ *  - an application that tracks the mouse itself (SetCapture, then SetWindowPos with a new position
+ *    on every WM_MOUSEMOVE while the button is down) cannot move anything on Wayland: its first such
+ *    SetWindowPos starts the compositor's move instead, and when the move ends the capture window gets
+ *    the WM_LBUTTONUP it would have seen, so it ends its drag (drag_by_setwindowpos).
+ * The loop sends WM_ENTERSIZEMOVE, takes the capture (WM_CAPTURECHANGED to the previous holder),
+ * keeps dispatching everything but mouse input (painting goes on) until the compositor gives the
+ * pointer back, then releases the capture and sends WM_EXITSIZEMOVE. The button release went to the
+ * compositor: GetKeyState(VK_LBUTTON) is up afterwards and no WM_LBUTTONUP arrives, as on Windows.
+ * The window's position as the application sees it does not change (Wayland reports none), so
+ * GetWindowRect, ScreenToClient and the mouse coordinates stay consistent with each other. */
+static HWND set_capture(HWND h)
+{
+    HWND o = capture_hwnd;
+    capture_hwnd = h;
+    if (o && o != h && tt_window_get(o)) send_message(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
+    return o;
+}
+static void clear_mouse_buttons(void) { key_state[1] &= ~0x80; key_state[2] &= ~0x80; key_state[4] &= ~0x80; key_state[5] &= ~0x80; key_state[6] &= ~0x80; }
+void tt_user_on_pointer_buttons_lost(void) { clear_mouse_buttons(); }
+static tt_window *top_window(tt_window *w)
+{
+    for (int d = 0; w && d < 64 && (w->style & WS_CHILD); d++) { tt_window *p = tt_window_get(w->parent); if (!p) break; w = p; }
+    return w;
+}
+static HWND drag_capture;            /* drag_by_setwindowpos: the window that tracked the mouse */
+void tt_user_on_grab_end(tt_window *w)
+{
+    if (drag_capture) {   /* the application's own drag: the release it never got */
+        HWND c = drag_capture; drag_capture = NULL;
+        clear_mouse_buttons();
+        if (tt_window *t = tt_window_get(c)) {
+            POINT p = cursor_pos; LONG ox, oy; client_origin(t, &ox, &oy);
+            queue_post(t->thread, c, WM_LBUTTONUP, mouse_keys(), (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF)));
+        }
+    }
+    if (w->thread) tt_thread_wake(w->thread);
+}
+static void move_size_loop(HWND h, int wmsz)
+{
+    static const int edge_of_wmsz[9] = { 0, 4, 8, 1, 5, 9, 2, 6, 10 };   /* WMSZ_* -> xdg_toplevel resize edge */
+    tt_window *w = tt_window_get(h);
+    tt_window *top = top_window(w);
+    if (!top || top != w || !top->wl || (wmsz && !(w->style & 0x00040000 /* WS_THICKFRAME */))) return;
+    if (w->maximized || w->fullscreen) return;
+    if (!tt_wl_begin_grab(top->wl, wmsz >= 1 && wmsz <= 8 ? edge_of_wmsz[wmsz] : 0)) return;
+    send_message(h, 0x0231 /* WM_ENTERSIZEMOVE */, 0, 0);
+    set_capture(h);
+    tt_thread *me = tt_ensure_thread();
+    bool quit = false; int quit_code = 0;
+    while (tt_wl_grab_active(top->wl) && tt_window_get(h)) {
+        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+        MSG m;
+        if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) { quit = true; quit_code = (int)m.wParam; break; }
+            if ((m.message >= WM_MOUSEMOVE && m.message <= 0x020E) || (m.message >= 0x00A0 && m.message <= 0x00AD)) continue;   /* the compositor's drag */
+            tt_DispatchMessageW(&m);
+            continue;
+        }
+        if (!tt_wl_grab_active(top->wl)) break;
+        struct timespec ts = { 0, 100000000 };
+        tt_futex_wait(&me->wake_seq, seq, &ts);
+    }
+    clear_mouse_buttons();
+    if (capture_hwnd == h) { capture_hwnd = NULL; if (tt_window_get(h)) send_message(h, 0x0215 /* WM_CAPTURECHANGED */, 0, 0); }
+    if (tt_window_get(h)) send_message(h, 0x0232 /* WM_EXITSIZEMOVE */, 0, 0);
+    if (quit) tt_PostQuitMessage(quit_code);
+}
+/* drag_by_setwindowpos: SetWindowPos moves a toplevel while the mouse is captured in it and the left
+ * button is down (an application dragging its borderless window by hand) */
+static bool drag_by_setwindowpos(tt_window *w)
+{
+    if (!w->wl || (w->style & WS_CHILD)) return false;
+    if (drag_capture) return tt_wl_grab_active(w->wl);   /* moves queued before the compositor took over */
+    if (!(key_state[1] & 0x80)) return false;
+    tt_window *c = tt_window_get(capture_hwnd);
+    if (!c || top_window(c) != w || tt_wl_grab_active(w->wl)) return false;
+    if (!tt_wl_begin_grab(w->wl, 0)) return false;
+    drag_capture = c->hwnd;
+    return true;
+}
 static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     tt_window *w = tt_window_get(h);
@@ -1902,6 +2015,8 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
         case 0xF020: tt_ShowWindow(h, SW_MINIMIZE); return 0;        /* SC_MINIMIZE */
         case 0xF030: tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
         case 0xF120: tt_ShowWindow(h, SW_RESTORE); return 0;         /* SC_RESTORE */
+        case 0xF010: move_size_loop(h, 0); return 0;                  /* SC_MOVE (+ HTCAPTION from a caption drag) */
+        case 0xF000: move_size_loop(h, (int)(wp & 0xF)); return 0;    /* SC_SIZE + WMSZ_* */
         }
         tt_nc_syscommand(h, wp, lp);   /* SC_VSCROLL, SC_HSCROLL, SC_MOUSEMENU, SC_KEYMENU */
         return 0;
@@ -3840,7 +3955,7 @@ static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
 TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
-    TT_X(TitaniaWlTestFrames))
+    TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
