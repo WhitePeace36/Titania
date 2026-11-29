@@ -34,12 +34,13 @@
  * at real time, so games that require an audio device still run; there are no capture endpoints.
  */
 #include "com.h"
-#include <pulse/pulseaudio.h>
+#include "audio_be.h"
 #include <initializer_list>
 #include <math.h>
 #include <string>
 #include <vector>
 #include <time.h>
+#include <unistd.h>
 
 /* Callback interfaces Titania calls on application objects. They must have external linkage: in an
  * anonymous namespace GCC devirtualises calls to __cxa_pure_virtual (CLAUDE.md, "Known gotchas"). */
@@ -140,7 +141,7 @@ const PROPERTYKEY *const prop_keys[] = { &PKEY_Device_FriendlyName, &PKEY_Device
 enum { eRender, eCapture, eAll };
 enum : DWORD { DEVICE_STATE_ACTIVE = 1, DEVICE_STATE_DISABLED = 2, DEVICE_STATE_NOTPRESENT = 4, DEVICE_STATE_UNPLUGGED = 8, DEVICE_STATEMASK_ALL = 15 };
 enum { AudioSessionStateInactive, AudioSessionStateActive, AudioSessionStateExpired };
-/* endpoint volume range in dB; the scalar is the server's volume (PA_VOLUME_NORM = 1.0), the dB value
+/* endpoint volume range in dB; the scalar is the server's volume (tt_audio_be::VOL_NORM = 1.0), the dB value
  * the server's software-volume curve (60 * log10(scalar)) */
 constexpr float VOL_MIN_DB = -96.0f, VOL_MAX_DB = 0.0f, VOL_INC_DB = 0.5f;
 constexpr UINT VOL_STEPS = 101;   /* steps of 1 % */
@@ -152,15 +153,6 @@ struct WAVEFORMATEXTENSIBLE { WAVEFORMATEX Format; WORD wValidBitsPerSample; DWO
 static_assert(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40);
 
 /* ------------------------------------------------------------------ format translation */
-
-/* Windows speaker bits in order -> PulseAudio positions */
-const pa_channel_position_t speaker_pos[] = {
-    PA_CHANNEL_POSITION_FRONT_LEFT, PA_CHANNEL_POSITION_FRONT_RIGHT, PA_CHANNEL_POSITION_FRONT_CENTER, PA_CHANNEL_POSITION_LFE,
-    PA_CHANNEL_POSITION_REAR_LEFT, PA_CHANNEL_POSITION_REAR_RIGHT, PA_CHANNEL_POSITION_FRONT_LEFT_OF_CENTER,
-    PA_CHANNEL_POSITION_FRONT_RIGHT_OF_CENTER, PA_CHANNEL_POSITION_REAR_CENTER, PA_CHANNEL_POSITION_SIDE_LEFT,
-    PA_CHANNEL_POSITION_SIDE_RIGHT, PA_CHANNEL_POSITION_TOP_CENTER, PA_CHANNEL_POSITION_TOP_FRONT_LEFT,
-    PA_CHANNEL_POSITION_TOP_FRONT_CENTER, PA_CHANNEL_POSITION_TOP_FRONT_RIGHT, PA_CHANNEL_POSITION_TOP_REAR_LEFT,
-    PA_CHANNEL_POSITION_TOP_REAR_CENTER, PA_CHANNEL_POSITION_TOP_REAR_RIGHT };
 
 DWORD default_mask(unsigned ch)
 {
@@ -177,12 +169,7 @@ DWORD default_mask(unsigned ch)
     return 0;
 }
 
-struct Format {
-    pa_sample_spec ss;
-    pa_channel_map map;
-    DWORD mask;
-    UINT block;
-};
+typedef tt_audio_be::StreamFormat Format;
 
 bool parse_format(const WAVEFORMATEX *wf, Format *f)
 {
@@ -200,25 +187,18 @@ bool parse_format(const WAVEFORMATEX *wf, Format *f)
     unsigned ch = wf->nChannels;
     if (ch < 1 || ch > 18 || wf->nSamplesPerSec < 8000 || wf->nSamplesPerSec > 384000) return false;
     if (bits % 8 || wf->nBlockAlign != ch * bits / 8 || valid > bits) return false;
-    pa_sample_format_t sf;
-    if (tag == 1 && bits == 8) sf = PA_SAMPLE_U8;
-    else if (tag == 1 && bits == 16) sf = PA_SAMPLE_S16LE;
-    else if (tag == 1 && bits == 24) sf = PA_SAMPLE_S24LE;
-    else if (tag == 1 && bits == 32) sf = valid == 24 ? PA_SAMPLE_S24_32LE : PA_SAMPLE_S32LE;
-    else if (tag == 3 && bits == 32) sf = PA_SAMPLE_FLOAT32LE;
+    using namespace tt_audio_be;
+    SampleFmt sf;
+    if (tag == 1 && bits == 8) sf = FMT_U8;
+    else if (tag == 1 && bits == 16) sf = FMT_S16;
+    else if (tag == 1 && bits == 24) sf = FMT_S24;
+    else if (tag == 1 && bits == 32) sf = valid == 24 ? FMT_S24_32 : FMT_S32;
+    else if (tag == 3 && bits == 32) sf = FMT_F32;
     else return false;
-    f->ss.format = sf; f->ss.channels = (uint8_t)ch; f->ss.rate = wf->nSamplesPerSec;
+    f->fmt = sf; f->channels = ch; f->rate = wf->nSamplesPerSec;
     f->block = wf->nBlockAlign;
     if ((unsigned)__builtin_popcount(mask) != ch) mask = default_mask(ch);
-    f->mask = mask;
-    pa_channel_map_init(&f->map);
-    if (mask) {
-        f->map.channels = (uint8_t)ch;
-        unsigned c = 0;
-        for (unsigned b = 0; b < 18 && c < ch; b++) if (mask & (1u << b)) f->map.map[c++] = speaker_pos[b];
-        if (c != ch) mask = 0;
-    }
-    if (!mask) pa_channel_map_init_extend(&f->map, ch, PA_CHANNEL_MAP_WAVEEX);
+    f->mask = mask;   /* 0 (more than 8 channels, no mask): the WAVEFORMATEXTENSIBLE order */
     return true;
 }
 
@@ -237,8 +217,8 @@ UINT64 now_100ns() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); retu
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 /* ------------------------------------------------------------------ notification thread */
-/* Jobs posted from any thread (also the server's native mainloop thread: such jobs carry no
- * application pointers); the thread is a Windows thread, so callbacks run with a TEB. */
+/* Jobs posted from any thread (also a backend's native thread: such jobs carry no application
+ * pointers); the thread is a Windows thread, so callbacks run with a TEB. */
 struct Job { Job *next = nullptr; virtual void run() = 0; virtual ~Job() {} };
 template <class F> struct FnJob final : Job { F f; explicit FnJob(F x) : f(x) {} void run() override { f(); } };
 struct {
@@ -286,27 +266,28 @@ template <class F> void notify_post(F f)
     pthread_mutex_unlock(&nq.lock);
 }
 
-/* ------------------------------------------------------------------ backend */
+/* ------------------------------------------------------------------ devices (fed by the backend) */
 
+using tt_audio_be::Volume;
 struct Device {
     int flow = eRender;
-    std::string name;      /* PulseAudio sink/source name; empty for the null endpoint */
+    std::string name;      /* the server's device name (PipeWire node.name = PulseAudio sink/source name); empty: null endpoint */
     std::string desc;      /* friendly name */
     std::string id;        /* "{0.0.0.00000000}.{guid}" (render) / "{0.0.1.00000000}.{guid}" (capture), like Windows */
     std::string guid;
     unsigned rate = 48000, channels = 2;
     DWORD mask = 0x3;
-    uint32_t pa_index = PA_INVALID_INDEX;
+    uint32_t index = 0xFFFFFFFF;   /* the backend's object index */
     DWORD state = DEVICE_STATE_ACTIVE;
     /* endpoint volume, guarded by be.vlock */
-    pa_cvolume vol;
+    Volume vol = {};
     bool mute = false;
     /* the last volume/mute we sent: until the server reports it (or 1 s passes), older reports are
-     * stale and must not undo it (PipeWire acknowledges before the node has the new volume) */
-    pa_cvolume want_vol;
-    bool want_mute = false;
+     * stale and must not undo it (PipeWire answers before the node has the new volume); the last
+     * ignored report is applied when the window closes */
+    Volume want_vol = {}, srv_vol = {};
+    bool want_mute = false, srv_mute = false, srv_pending = false;
     UINT64 want_until = 0;
-    pa_time_event *recheck = nullptr;   /* mainloop thread only */
 };
 
 struct Backend {
@@ -315,26 +296,13 @@ struct Backend {
     pthread_mutex_t vlock = PTHREAD_MUTEX_INITIALIZER;   /* endpoint volumes */
     pthread_cond_t vcond = PTHREAD_COND_INITIALIZER;     /* a requested volume/mute was confirmed */
     bool inited, ok, ready;
-    pa_threaded_mainloop *ml;
-    pa_context *ctx;
+    tt_audio_be::Backend *impl;                          /* the sound server (nullptr: the null endpoint) */
     std::string default_name[2];
     std::vector<Device *> devs[2];                       /* never freed: interfaces keep pointers */
     Device *def[2];
     std::vector<std::pair<Device *, IAudioEndpointVolumeCallback *>> vol_cbs;
     std::vector<IMMNotificationClient *> dev_cbs;
 } be;
-
-void ml_signal(void) { pa_threaded_mainloop_signal(be.ml, 0); }
-void wait_op(pa_operation *o)
-{
-    if (!o) return;
-    while (pa_operation_get_state(o) == PA_OPERATION_RUNNING) pa_threaded_mainloop_wait(be.ml);
-    pa_operation_unref(o);
-}
-struct MlLock {
-    MlLock() { if (be.ml) pa_threaded_mainloop_lock(be.ml); }
-    ~MlLock() { if (be.ml) pa_threaded_mainloop_unlock(be.ml); }
-};
 
 std::string endpoint_guid(const std::string &name)
 {
@@ -344,15 +312,6 @@ std::string endpoint_guid(const std::string &name)
     snprintf(b, sizeof b, "{%08X-%04X-%04X-%04X-%012llX}", (unsigned)(h1 >> 32), (unsigned)(h1 >> 16) & 0xFFFF, (unsigned)h1 & 0xFFFF,
              (unsigned)(h2 >> 48), (unsigned long long)(h2 & 0xFFFFFFFFFFFFull));
     return b;
-}
-
-DWORD map_mask(const pa_channel_map &m, unsigned ch)
-{
-    DWORD mask = 0;
-    for (unsigned c = 0; c < ch && c < m.channels; c++)
-        for (unsigned b = 0; b < 18; b++) if (speaker_pos[b] == m.map[c]) mask |= 1u << b;
-    if ((unsigned)__builtin_popcount(mask) != ch) mask = default_mask(ch);
-    return mask;
 }
 
 /* device-list notifications for IMMNotificationClient (no application pointers cross threads here) */
@@ -377,25 +336,42 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
 }
 void post_volume_event(Device *d, const GUID &ctx);
 
-void device_update(int flow, const char *name, const char *desc, uint32_t index, const pa_sample_spec &ss, const pa_channel_map &map,
-                   const pa_cvolume &vol, bool mute);
-/* asks the server for a device's current state (mainloop locked) */
-void device_query(Device *d)
+/* applies a report ignored during an own request's window once the window has closed (vlock held) */
+bool reconcile_locked(Device *d)
 {
-    pa_operation *r = d->flow == eRender
-        ? pa_context_get_sink_info_by_name(be.ctx, d->name.c_str(), [](pa_context *, const pa_sink_info *i, int eol, void *) {
-              if (!eol && i) device_update(eRender, i->name, i->description, i->index, i->sample_spec, i->channel_map, i->volume, i->mute); }, nullptr)
-        : pa_context_get_source_info_by_name(be.ctx, d->name.c_str(), [](pa_context *, const pa_source_info *i, int eol, void *) {
-              if (!eol && i && i->monitor_of_sink == PA_INVALID_INDEX)
-                  device_update(eCapture, i->name, i->description, i->index, i->sample_spec, i->channel_map, i->volume, i->mute); }, nullptr);
-    if (r) pa_operation_unref(r);
+    if (!d->want_until || now_100ns() < d->want_until) return false;
+    d->want_until = 0;
+    if (!d->srv_pending) return false;
+    d->srv_pending = false;
+    bool changed = !tt_audio_be::vol_equal(d->vol, d->srv_vol) || d->mute != d->srv_mute;
+    d->vol = d->srv_vol; d->mute = d->srv_mute;
+    return changed;
 }
 
-/* a sink or source the server reported (initial list, or a change); mainloop thread, mainloop locked */
-void device_update(int flow, const char *name, const char *desc, uint32_t index, const pa_sample_spec &ss, const pa_channel_map &map,
-                   const pa_cvolume &vol, bool mute)
+void pick_defaults_locked()
 {
-    unsigned ch = ss.channels > 8 ? 8 : ss.channels;
+    for (int f = 0; f < 2; f++) {
+        Device *def = nullptr;
+        for (Device *d : be.devs[f]) if (d->state == DEVICE_STATE_ACTIVE && d->name == be.default_name[f]) def = d;
+        if (!def) for (Device *d : be.devs[f]) if (d->state == DEVICE_STATE_ACTIVE) { def = d; break; }
+        be.def[f] = def;
+    }
+}
+
+const char *app_name()
+{
+    return tt_main_module && tt_main_module->name[0] ? tt_main_module->name : "Titania";
+}
+
+} // namespace
+
+/* ---- hooks called by the backends (their native threads) */
+DWORD be_default_mask(unsigned ch) { return default_mask(ch); }
+
+void be_device_update(int flow, const char *name, const char *desc, uint32_t index, unsigned rate, unsigned channels, DWORD mask,
+                      const Volume *volp, bool mute)
+{
+    unsigned ch = channels > 8 ? 8 : channels ? channels : 2;
     Device *d = nullptr;
     bool added = false, revived = false;
     pthread_mutex_lock(&be.lock);
@@ -406,7 +382,6 @@ void device_update(int flow, const char *name, const char *desc, uint32_t index,
         d->name = name;
         d->guid = endpoint_guid(std::string(flow == eRender ? "render:" : "capture:") + name);
         d->id = std::string(flow == eRender ? "{0.0.0.00000000}." : "{0.0.1.00000000}.") + d->guid;
-        pa_cvolume_init(&d->vol);
         be.devs[flow].push_back(d);
         added = be.ready;
     } else if (d->state != DEVICE_STATE_ACTIVE) {
@@ -414,167 +389,90 @@ void device_update(int flow, const char *name, const char *desc, uint32_t index,
         revived = true;
     }
     d->desc = desc && *desc ? desc : name;
-    d->pa_index = index;
-    d->rate = ss.rate; d->channels = ch; d->mask = map_mask(map, ch);
+    d->index = index;
+    if (rate) d->rate = rate;
+    d->channels = ch; d->mask = mask && (unsigned)__builtin_popcount(mask) == ch ? mask : default_mask(ch);
     std::string id = d->id;
     pthread_mutex_unlock(&be.lock);
-    pthread_mutex_lock(&be.vlock);
-    bool stale = false;
-    if (d->want_until) {
-        bool same = d->want_vol.channels == vol.channels && d->want_mute == mute;
-        for (unsigned c = 0; same && c < vol.channels; c++) same = abs((int)d->want_vol.values[c] - (int)vol.values[c]) <= 1;
-        if (same) { d->want_until = 0; pthread_cond_broadcast(&be.vcond); }   /* our request arrived */
-        else if (now_100ns() < d->want_until) stale = true;
-        else d->want_until = 0;
-    }
-    bool changed = !stale && (!pa_cvolume_equal(&d->vol, &vol) || d->mute != mute);
-    if (!stale) { d->vol = vol; d->mute = mute; }
-    pthread_mutex_unlock(&be.vlock);
-    if (stale && !d->recheck && be.ml) {   /* ask again when the window closes, so an external change is not lost */
-        struct timeval tv;
-        pa_gettimeofday(&tv);
-        pa_timeval_add(&tv, 1100 * 1000);
-        pa_mainloop_api *api = pa_threaded_mainloop_get_api(be.ml);
-        d->recheck = api->time_new(api, &tv, [](pa_mainloop_api *a, pa_time_event *e, const struct timeval *, void *ud) {
-            Device *d = (Device *)ud;
-            a->time_free(e);
-            d->recheck = nullptr;
-            device_query(d);
-        }, d);
+    bool changed = false;
+    if (volp) {
+        Volume vol = *volp;
+        pthread_mutex_lock(&be.vlock);
+        bool stale = false;
+        if (d->want_until) {
+            if (tt_audio_be::vol_equal(d->want_vol, vol, 1) && d->want_mute == mute) { d->want_until = 0; d->srv_pending = false; pthread_cond_broadcast(&be.vcond); }   /* our request arrived */
+            else if (now_100ns() < d->want_until) { stale = true; d->srv_vol = vol; d->srv_mute = mute; d->srv_pending = true; }
+            else d->want_until = 0;
+        }
+        changed = !stale && (!tt_audio_be::vol_equal(d->vol, vol) || d->mute != mute);
+        if (!stale) { d->vol = vol; d->mute = mute; }
+        pthread_mutex_unlock(&be.vlock);
     }
     if (added) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
     if (revived) post_device_event(1, id, DEVICE_STATE_ACTIVE, flow);
     if (changed && be.ready && !added) post_volume_event(d, GUID_NULL_);
 }
 
-void sink_cb(pa_context *, const pa_sink_info *i, int eol, void *)
-{
-    if (eol) { ml_signal(); return; }
-    device_update(eRender, i->name, i->description, i->index, i->sample_spec, i->channel_map, i->volume, i->mute);
-}
-void source_cb(pa_context *, const pa_source_info *i, int eol, void *)
-{
-    if (eol) { ml_signal(); return; }
-    if (i->monitor_of_sink != PA_INVALID_INDEX) return;   /* monitors are reached through loopback */
-    device_update(eCapture, i->name, i->description, i->index, i->sample_spec, i->channel_map, i->volume, i->mute);
-}
-void pick_defaults_locked()
-{
-    for (int f = 0; f < 2; f++) {
-        Device *def = nullptr;
-        for (Device *d : be.devs[f]) if (d->state == DEVICE_STATE_ACTIVE && d->name == be.default_name[f]) def = d;
-        if (!def) for (Device *d : be.devs[f]) if (d->state == DEVICE_STATE_ACTIVE) { def = d; break; }
-        be.def[f] = def;
-    }
-}
-void server_cb(pa_context *, const pa_server_info *i, void *)
-{
-    if (i) {
-        pthread_mutex_lock(&be.lock);
-        Device *old[2] = { be.def[0], be.def[1] };
-        if (i->default_sink_name) be.default_name[eRender] = i->default_sink_name;
-        if (i->default_source_name) be.default_name[eCapture] = i->default_source_name;
-        pick_defaults_locked();
-        std::string ids[2];
-        bool changed[2];
-        for (int f = 0; f < 2; f++) { changed[f] = be.ready && be.def[f] != old[f]; if (be.def[f]) ids[f] = be.def[f]->id; }
-        pthread_mutex_unlock(&be.lock);
-        for (int f = 0; f < 2; f++) if (changed[f]) post_device_event(2, ids[f], 0, f);
-    }
-    ml_signal();
-}
-void device_removed(int flow, uint32_t index)
+void be_device_removed(int flow, uint32_t index)
 {
     std::string id;
     pthread_mutex_lock(&be.lock);
     for (Device *d : be.devs[flow])
-        if (d->pa_index == index && d->state == DEVICE_STATE_ACTIVE) { d->state = DEVICE_STATE_NOTPRESENT; d->pa_index = PA_INVALID_INDEX; id = d->id; }
+        if (d->index == index && d->state == DEVICE_STATE_ACTIVE) { d->state = DEVICE_STATE_NOTPRESENT; d->index = 0xFFFFFFFF; id = d->id; }
     pthread_mutex_unlock(&be.lock);
     if (!id.empty()) post_device_event(1, id, DEVICE_STATE_NOTPRESENT, flow);
 }
-void subscribe_cb(pa_context *c, pa_subscription_event_type_t t, uint32_t idx, void *)
-{
-    unsigned fac = t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK, type = t & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
-    pa_operation *o = nullptr;
-    if (fac == PA_SUBSCRIPTION_EVENT_SINK) {
-        if (type == PA_SUBSCRIPTION_EVENT_REMOVE) device_removed(eRender, idx);
-        else o = pa_context_get_sink_info_by_index(c, idx, [](pa_context *, const pa_sink_info *i, int eol, void *) {
-            if (!eol && i) device_update(eRender, i->name, i->description, i->index, i->sample_spec, i->channel_map, i->volume, i->mute); }, nullptr);
-    } else if (fac == PA_SUBSCRIPTION_EVENT_SOURCE) {
-        if (type == PA_SUBSCRIPTION_EVENT_REMOVE) device_removed(eCapture, idx);
-        else o = pa_context_get_source_info_by_index(c, idx, [](pa_context *, const pa_source_info *i, int eol, void *) {
-            if (!eol && i && i->monitor_of_sink == PA_INVALID_INDEX)
-                device_update(eCapture, i->name, i->description, i->index, i->sample_spec, i->channel_map, i->volume, i->mute); }, nullptr);
-    } else if (fac == PA_SUBSCRIPTION_EVENT_SERVER) {
-        o = pa_context_get_server_info(c, server_cb, nullptr);
-    }
-    if (o) pa_operation_unref(o);
-}
-void ctx_state_cb(pa_context *, void *) { ml_signal(); }
 
-const char *app_name()
+void be_defaults(const char *sink, const char *source)
 {
-    return tt_main_module && tt_main_module->name[0] ? tt_main_module->name : "Titania";
+    pthread_mutex_lock(&be.lock);
+    Device *old[2] = { be.def[0], be.def[1] };
+    if (sink) be.default_name[eRender] = sink;
+    if (source) be.default_name[eCapture] = source;
+    pick_defaults_locked();
+    std::string ids[2];
+    bool changed[2];
+    for (int f = 0; f < 2; f++) { changed[f] = be.ready && be.def[f] != old[f]; if (be.def[f]) ids[f] = be.def[f]->id; }
+    pthread_mutex_unlock(&be.lock);
+    for (int f = 0; f < 2; f++) if (changed[f]) post_device_event(2, ids[f], 0, f);
 }
 
+namespace {
+
+/* Backend choice: native PipeWire, else the PulseAudio protocol, else the null endpoint.
+ * TITANIA_AUDIO=pipewire|pulse|null forces one; a forced server that is unreachable leaves the
+ * null endpoint, so the program still runs. */
 void backend_init()
 {
     pthread_mutex_lock(&be.init_lock);
     if (be.inited) { pthread_mutex_unlock(&be.init_lock); return; }
     be.inited = true;
     const char *mode = getenv("TITANIA_AUDIO");
-    if (!mode || strcmp(mode, "null")) {
-        be.ml = pa_threaded_mainloop_new();
-        pa_proplist *pl = pa_proplist_new();
-        pa_proplist_sets(pl, PA_PROP_APPLICATION_NAME, app_name());
-        pa_proplist_sets(pl, PA_PROP_APPLICATION_ICON_NAME, "applications-games");
-        be.ctx = pa_context_new_with_proplist(pa_threaded_mainloop_get_api(be.ml), app_name(), pl);
-        pa_proplist_free(pl);
-        pa_context_set_state_callback(be.ctx, ctx_state_cb, nullptr);
-        if (pa_context_connect(be.ctx, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) >= 0) {
-            pa_threaded_mainloop_lock(be.ml);
-            pa_threaded_mainloop_start(be.ml);
-            for (;;) {
-                pa_context_state_t st = pa_context_get_state(be.ctx);
-                if (st == PA_CONTEXT_READY) { be.ok = true; break; }
-                if (!PA_CONTEXT_IS_GOOD(st)) break;
-                pa_threaded_mainloop_wait(be.ml);
-            }
-            if (be.ok) {
-                wait_op(pa_context_get_server_info(be.ctx, server_cb, nullptr));
-                wait_op(pa_context_get_sink_info_list(be.ctx, sink_cb, nullptr));
-                wait_op(pa_context_get_source_info_list(be.ctx, source_cb, nullptr));
-                pa_context_set_subscribe_callback(be.ctx, subscribe_cb, nullptr);
-                pa_operation *o = pa_context_subscribe(be.ctx, (pa_subscription_mask_t)(PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE |
-                                                       PA_SUBSCRIPTION_MASK_SERVER), nullptr, nullptr);
-                if (o) pa_operation_unref(o);
-            }
-            pa_threaded_mainloop_unlock(be.ml);
-        }
-        if (!be.ok) {
-            tt_log("audio: no PulseAudio/PipeWire server reachable (%s); using the null endpoint\n", pa_strerror(pa_context_errno(be.ctx)));
-            pa_threaded_mainloop_stop(be.ml);
-            pa_context_unref(be.ctx); be.ctx = nullptr;
-            pa_threaded_mainloop_free(be.ml); be.ml = nullptr;
-        }
-    }
-    MlLock ml;
+    bool want_pw = !mode || !*mode || !strcmp(mode, "pipewire"), want_pulse = !mode || !*mode || !strcmp(mode, "pulse");
+    if (mode && *mode && !want_pw && !want_pulse && strcmp(mode, "null")) tt_log("audio: unknown TITANIA_AUDIO=%s; using the null endpoint\n", mode);
+    tt_audio_be::Backend *b = nullptr;
+    if (want_pw && (b = tt_audio_be::make_pipewire_backend()) && !b->init()) { delete b; b = nullptr; }
+    if (!b && want_pulse && (b = tt_audio_be::make_pulse_backend()) && !b->init()) { delete b; b = nullptr; }
+    if (!b && (want_pw || want_pulse)) tt_log("audio: no sound server reachable%s; using the null endpoint\n", mode && *mode ? " for TITANIA_AUDIO" : "");
+    be.impl = b;
+    be.ok = b != nullptr;
     pthread_mutex_lock(&be.lock);
     if (be.devs[eRender].empty()) {
         Device *d = new Device();
         d->desc = "Titania Null Output";
         d->guid = endpoint_guid("render:");
         d->id = "{0.0.0.00000000}." + d->guid;
-        pa_cvolume_set(&d->vol, 2, PA_VOLUME_NORM);
+        d->vol.channels = 2; d->vol.v[0] = d->vol.v[1] = tt_audio_be::VOL_NORM;
         be.devs[eRender].push_back(d);
     }
     pick_defaults_locked();
     be.ready = true;
-    TT_TRACE("audio: %zu render, %zu capture endpoint(s); default '%s'\n", be.devs[eRender].size(), be.devs[eCapture].size(),
-             be.def[eRender] ? be.def[eRender]->desc.c_str() : "-");
+    TT_TRACE("audio: %s backend, %zu render, %zu capture endpoint(s); default '%s'\n", b ? b->name : "null", be.devs[eRender].size(),
+           be.devs[eCapture].size(), be.def[eRender] ? be.def[eRender]->desc.c_str() : "-");
     pthread_mutex_unlock(&be.lock);
     pthread_mutex_unlock(&be.init_lock);
 }
+
 
 /* ------------------------------------------------------------------ interfaces (vtable order matters) */
 
@@ -801,12 +699,7 @@ public:
             pthread_join(thread_, nullptr);
         }
         if (session_) set_session_running(false, true);
-        if (stream_) {
-            pa_threaded_mainloop_lock(be.ml);
-            pa_stream_disconnect(stream_);
-            pa_stream_unref(stream_);
-            pa_threaded_mainloop_unlock(be.ml);
-        }
+        delete stream_;
         if (event_) tt_object_release(event_);
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
@@ -831,7 +724,7 @@ public:
         if (!lat) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-        *lat = period_ * (capture_ ? 1 : 3) + (REFERENCE_TIME)device_latency_frames() * 10000000 / fmt_.ss.rate;
+        *lat = period_ * (capture_ ? 1 : 3) + (REFERENCE_TIME)device_latency_frames() * 10000000 / fmt_.rate;
         return S_OK;
     }
     HRESULT WINAPI GetCurrentPadding(UINT32 *frames) override
@@ -897,13 +790,11 @@ public:
         if (getbuf_pending_) return AUDCLNT_E_BUFFER_OPERATION_PENDING;
         held_ = 0; consumed_ = 0; last_pos_ = 0; read_pos_ = 0; captured_ = 0; carry_n_ = 0; discont_ = false; pkt_valid_ = false;
         if (stream_) {   /* drop what is queued; the next data starts at position 0 */
-            pa_threaded_mainloop_lock(be.ml);
-            wait_op(pa_stream_flush(stream_, [](pa_stream *, int, void *) { ml_signal(); }, nullptr));
+            stream_->flush();
             if (!capture_) {
                 written_ = played_frames() + device_latency_frames();
                 pos_base_ = written_;
             }
-            pa_threaded_mainloop_unlock(be.ml);
         }
         return S_OK;
     }
@@ -1007,7 +898,7 @@ public:
             pkt_valid_ = true;
             pkt_flags_ = discont_ ? AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY : 0;
             discont_ = false;
-            pkt_qpc_ = now_100ns() - (UINT64)held_ * 10000000 / fmt_.ss.rate;   /* when its first frame was recorded */
+            pkt_qpc_ = now_100ns() - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded */
         }
         getbuf_pending_ = true; getbuf_frames_ = n;
         *data = getbuf_ptr_; *frames = n; *flags = pkt_flags_;
@@ -1036,7 +927,7 @@ public:
         return S_OK;
     }
 
-    UINT64 frequency() const { return shared_ ? (UINT64)fmt_.ss.rate * fmt_.block : fmt_.ss.rate; }
+    UINT64 frequency() const { return shared_ ? (UINT64)fmt_.rate * fmt_.block : fmt_.rate; }
     void position(UINT64 *pos, UINT64 *qpc, bool frames)
     {
         tt::ScopedLock l(lock_);
@@ -1045,9 +936,7 @@ public:
         else {
             p = consumed_;
             if (stream_) {   /* audible position: what has left the speakers, sink latency included */
-                pa_threaded_mainloop_lock(be.ml);
                 UINT64 pl = played_frames();
-                pa_threaded_mainloop_unlock(be.ml);
                 p = pl > pos_base_ ? pl - pos_base_ : 0;
                 if (p > consumed_) p = consumed_;
             }
@@ -1057,7 +946,7 @@ public:
         if (pos) *pos = shared_ && !frames ? p * fmt_.block : p;
         if (qpc) *qpc = now;   /* QueryPerformanceCounter runs at 10 MHz */
     }
-    unsigned channels() const { return fmt_.ss.channels; }
+    unsigned channels() const { return fmt_.channels; }
     bool started() { tt::ScopedLock l(lock_); return started_; }
     bool capture() const { return capture_; }
     bool initialized() { tt::ScopedLock l(lock_); return initialized_; }
@@ -1087,7 +976,7 @@ private:
             if (dur > 20000000) return AUDCLNT_E_BUFFER_SIZE_ERROR;
             if (event_mode_ || dur < period) dur = period;
         }
-        UINT64 rate = fmt_.ss.rate;
+        UINT64 rate = fmt_.rate;
         period_ = period;
         period_frames_ = (UINT32)((period * rate + 9999999) / 10000000);
         bufsize_ = (UINT32)((dur * rate + 9999999) / 10000000);
@@ -1098,11 +987,11 @@ private:
             tt::ScopedLock sl(sess_lock);
             session_->clients.push_back(this);
         }
-        if (be.ok && !dev_->name.empty()) open_stream();
+        if (be.impl && !dev_->name.empty()) open_stream();
         initialized_ = true;
         thread_started_ = !pthread_create(&thread_, nullptr, [](void *p) -> void * { ((AudioClient *)p)->run(); return nullptr; }, this);
         TT_TRACE("audio: Initialize %s %s %u Hz %u ch fmt %d, buffer %u frames, period %u frames%s\n", shared_ ? "shared" : "exclusive",
-                 loopback_ ? "loopback" : capture_ ? "capture" : "render", fmt_.ss.rate, fmt_.ss.channels, fmt_.ss.format, bufsize_,
+                 loopback_ ? "loopback" : capture_ ? "capture" : "render", fmt_.rate, fmt_.channels, fmt_.fmt, bufsize_,
                  period_frames_, event_mode_ ? ", event-driven" : "");
         return S_OK;
     }
@@ -1125,60 +1014,18 @@ private:
         if (old != now) session_notify(s, [now](IAudioSessionEvents *c) { c->OnStateChanged(now); });
     }
 
-    static void stream_state_cb(pa_stream *, void *) { ml_signal(); }
     void open_stream()
     {
-        pa_threaded_mainloop_lock(be.ml);
-        pa_stream *s = pa_stream_new(be.ctx, capture_ ? (loopback_ ? "WASAPI loopback" : "WASAPI capture") : "WASAPI stream", &fmt_.ss, &fmt_.map);
-        if (s) {
-            pa_stream_set_state_callback(s, stream_state_cb, nullptr);
-            pa_buffer_attr a;
-            a.maxlength = (uint32_t)-1;
-            a.tlength = 3 * period_frames_ * fmt_.block;
-            a.prebuf = 2 * period_frames_ * fmt_.block;   /* (re)start once two periods are queued: no data is lost on underrun */
-            a.minreq = period_frames_ * fmt_.block;
-            a.fragsize = period_frames_ * fmt_.block;
-            int fl = PA_STREAM_START_CORKED | PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE;
-            int r;
-            if (capture_) {
-                std::string src;
-                const char *dev = nullptr;   /* NULL follows the desktop's default */
-                if (loopback_) { src = follow_default_ ? std::string("@DEFAULT_MONITOR@") : dev_->name + ".monitor"; dev = src.c_str(); }
-                else if (!follow_default_) dev = dev_->name.c_str();
-                r = pa_stream_connect_record(s, dev, &a, (pa_stream_flags_t)(fl | PA_STREAM_ADJUST_LATENCY));
-            } else {
-                const char *sink = follow_default_ ? nullptr : dev_->name.c_str();
-                r = pa_stream_connect_playback(s, sink, &a, (pa_stream_flags_t)fl, nullptr, nullptr);
-            }
-            if (r >= 0) {
-                for (;;) {
-                    pa_stream_state_t st = pa_stream_get_state(s);
-                    if (st == PA_STREAM_READY) { stream_ = s; break; }
-                    if (!PA_STREAM_IS_GOOD(st)) break;
-                    pa_threaded_mainloop_wait(be.ml);
-                }
-            }
-            if (!stream_) {
-                tt_log("audio: could not open a server stream (%s); this stream runs on the null endpoint\n", pa_strerror(pa_context_errno(be.ctx)));
-                pa_stream_unref(s);
-            }
-        }
-        pa_threaded_mainloop_unlock(be.ml);
+        stream_ = be.impl->open(dev_->name, dev_->flow, follow_default_, loopback_, fmt_, period_frames_, app_name());
+        if (!stream_) tt_log("audio: could not open a server stream; this stream runs on the null endpoint\n");
     }
-    void cork(bool c)
-    {
-        if (!stream_) return;
-        pa_threaded_mainloop_lock(be.ml);
-        pa_operation *o = pa_stream_cork(stream_, c, nullptr, nullptr);
-        if (o) pa_operation_unref(o);
-        pa_threaded_mainloop_unlock(be.ml);
-    }
-    int silence() const { return fmt_.ss.format == PA_SAMPLE_U8 ? 0x80 : 0; }
+    void cork(bool c) { if (stream_) stream_->set_active(!c); }
+    int silence() const { return fmt_.fmt == tt_audio_be::FMT_U8 ? 0x80 : 0; }
 
     /* session volume x stream channel volume, in software (lock_ held) */
     void apply_volume(BYTE *p, UINT32 frames)
     {
-        unsigned ch = fmt_.ss.channels;
+        unsigned ch = fmt_.channels;
         float g[32];
         bool mute;
         {
@@ -1191,29 +1038,18 @@ private:
         for (unsigned c = 0; c < ch && unity; c++) unity = g[c] == 1.0f;
         if (unity) return;
         size_t n = (size_t)frames * ch;
-        switch (fmt_.ss.format) {
-        case PA_SAMPLE_FLOAT32LE: { float *f = (float *)p; for (size_t i = 0; i < n; i++) f[i] *= g[i % ch]; break; }
-        case PA_SAMPLE_S16LE: { int16_t *s = (int16_t *)p; for (size_t i = 0; i < n; i++) s[i] = (int16_t)(s[i] * g[i % ch]); break; }
-        case PA_SAMPLE_S32LE: case PA_SAMPLE_S24_32LE: { int32_t *s = (int32_t *)p; for (size_t i = 0; i < n; i++) s[i] = (int32_t)((double)s[i] * g[i % ch]); break; }
-        case PA_SAMPLE_U8: { uint8_t *s = p; for (size_t i = 0; i < n; i++) s[i] = (uint8_t)(128 + (int)((s[i] - 128) * g[i % ch])); break; }
+        switch (fmt_.fmt) {
+        case tt_audio_be::FMT_F32: { float *f = (float *)p; for (size_t i = 0; i < n; i++) f[i] *= g[i % ch]; break; }
+        case tt_audio_be::FMT_S16: { int16_t *s = (int16_t *)p; for (size_t i = 0; i < n; i++) s[i] = (int16_t)(s[i] * g[i % ch]); break; }
+        case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: { int32_t *s = (int32_t *)p; for (size_t i = 0; i < n; i++) s[i] = (int32_t)((double)s[i] * g[i % ch]); break; }
+        case tt_audio_be::FMT_U8: { uint8_t *s = p; for (size_t i = 0; i < n; i++) s[i] = (uint8_t)(128 + (int)((s[i] - 128) * g[i % ch])); break; }
         default: break;   /* packed 24-bit: volume left to the server */
         }
     }
 
-    /* frames heard so far, from the server's interpolated clock (mainloop locked) */
-    UINT64 played_frames()
-    {
-        pa_usec_t t;
-        if (pa_stream_get_time(stream_, &t) >= 0) last_played_ = t * fmt_.ss.rate / 1000000;
-        return last_played_;
-    }
-    UINT64 device_latency_frames()
-    {
-        if (!stream_) return 0;
-        const pa_timing_info *ti = pa_stream_get_timing_info(stream_);
-        if (!ti) return 0;
-        return (capture_ ? ti->source_usec : ti->sink_usec) * fmt_.ss.rate / 1000000;
-    }
+    /* frames heard so far, from the server's clock */
+    UINT64 played_frames() { return stream_ ? stream_->played_frames() : 0; }
+    UINT64 device_latency_frames() { return stream_ ? stream_->latency_frames() : 0; }
 
     /* recorded frames into the endpoint buffer; src NULL = silence (lock_ held) */
     void put_frames(const BYTE *src, UINT32 n)
@@ -1236,66 +1072,38 @@ private:
             n -= k;
         }
     }
-    void put_bytes(const BYTE *src, size_t nb)
-    {
-        UINT32 block = fmt_.block;
-        while (nb) {
-            if (carry_n_ || nb < block) {   /* a frame split between two fragments */
-                size_t k = block - carry_n_ < nb ? block - carry_n_ : nb;
-                if (src) memcpy(carry_ + carry_n_, src, k); else memset(carry_ + carry_n_, silence(), k);
-                carry_n_ += (UINT32)k; nb -= k; if (src) src += k;
-                if (carry_n_ == block) { put_frames(carry_, 1); carry_n_ = 0; }
-                continue;
-            }
-            size_t frames = nb / block;
-            put_frames(src, (UINT32)frames);
-            nb -= frames * block;
-            if (src) src += frames * block;
-        }
-    }
-
     /* one engine period */
     void tick()
     {
         if (capture_) {
             if (stream_) {
-                pa_threaded_mainloop_lock(be.ml);
-                for (;;) {
-                    size_t r = pa_stream_readable_size(stream_);
-                    if (!r || r == (size_t)-1) break;
-                    const void *d = nullptr; size_t nb = 0;
-                    if (pa_stream_peek(stream_, &d, &nb) < 0 || !nb) break;
-                    put_bytes((const BYTE *)d, nb);   /* d NULL: a hole in the recording, silence */
-                    pa_stream_drop(stream_);
+                for (;;) {   /* whatever the server recorded since the last period */
+                    staging2_.resize((size_t)period_frames_ * fmt_.block);
+                    UINT32 got = stream_->read(staging2_.data(), period_frames_);
+                    if (got) put_frames(staging2_.data(), got);
+                    if (got < period_frames_) break;
                 }
-                pa_threaded_mainloop_unlock(be.ml);
             } else put_frames(nullptr, period_frames_);   /* the null endpoint records silence in real time */
             if (event_mode_ && event_ && held_ >= period_frames_) signal_event();
             return;
         }
         UINT32 n = period_frames_;
         if (stream_) {
-            pa_threaded_mainloop_lock(be.ml);
-            size_t w = pa_stream_writable_size(stream_);   /* the server's demand paces us to the sink clock */
-            n = w == (size_t)-1 ? 0 : (UINT32)(w / fmt_.block);
+            n = stream_->writable();   /* the server's demand paces us to the device clock */
             if (n > held_) n = held_;
             if (n) {
-                void *dst = nullptr; size_t bytes = (size_t)n * fmt_.block;
-                if (pa_stream_begin_write(stream_, &dst, &bytes) >= 0 && dst && bytes >= (size_t)n * fmt_.block) {
-                    UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
-                    UINT32 first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
-                    memcpy(dst, ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
-                    memcpy((BYTE *)dst + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
-                    apply_volume((BYTE *)dst, n);
-                    pa_stream_write(stream_, dst, (size_t)n * fmt_.block, nullptr, 0, PA_SEEK_RELATIVE);
-                    written_ += n;
-                } else {
-                    if (dst) pa_stream_cancel_write(stream_);
-                    n = 0;
-                }
+                staging2_.resize((size_t)n * fmt_.block);
+                BYTE *dst = staging2_.data();
+                UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
+                UINT32 first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
+                memcpy(dst, ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
+                memcpy(dst + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
+                apply_volume(dst, n);
+                stream_->write(dst, n);
+                written_ += n;
             }
-            if (tt_debug > 2) { pa_usec_t t = 0; pa_stream_get_time(stream_, &t); tt_log("audio tick n=%u held=%u written=%llu time=%llu sink=%llu\n", n, held_, (unsigned long long)written_, (unsigned long long)t, (unsigned long long)device_latency_frames()); }
-            pa_threaded_mainloop_unlock(be.ml);
+            if (tt_debug > 2) tt_log("audio tick n=%u held=%u written=%llu played=%llu latency=%llu\n", n, held_, (unsigned long long)written_,
+                                     (unsigned long long)played_frames(), (unsigned long long)device_latency_frames());
         } else if (n > held_) n = held_;
         held_ -= n;
         consumed_ += n;
@@ -1350,7 +1158,8 @@ private:
     bool getbuf_pending_ = false;
     UINT64 consumed_ = 0, last_pos_ = 0, written_ = 0, pos_base_ = 0, last_played_ = 0, read_pos_ = 0, captured_ = 0;
     tt_object *event_ = nullptr;
-    pa_stream *stream_ = nullptr;
+    tt_audio_be::Stream *stream_ = nullptr;
+    std::vector<BYTE> staging2_;   /* period-thread scratch: never the buffer handed to the application */
     Session *session_ = nullptr;
 };
 
@@ -1611,15 +1420,24 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
 
 /* ------------------------------------------------------------------ endpoint volume */
 
-float scalar_of(pa_volume_t v) { float s = (float)v / PA_VOLUME_NORM; return s > 1.0f ? 1.0f : s; }
-float db_of(pa_volume_t v)
+typedef uint32_t vol_t;   /* VOL_NORM = 100 % on the desktop's cubic scale */
+float scalar_of(vol_t v) { float s = (float)v / tt_audio_be::VOL_NORM; return s > 1.0f ? 1.0f : s; }
+float db_of(vol_t v)
 {
-    if (v == PA_VOLUME_MUTED) return VOL_MIN_DB;
-    double db = pa_sw_volume_to_dB(v);
+    if (!v) return VOL_MIN_DB;
+    double db = 60.0 * log10((double)v / tt_audio_be::VOL_NORM);   /* the servers' software volume curve */
     return db < VOL_MIN_DB ? VOL_MIN_DB : db > VOL_MAX_DB ? VOL_MAX_DB : (float)db;
 }
-pa_volume_t from_scalar(float s) { return (pa_volume_t)lrintf(s * PA_VOLUME_NORM); }
-pa_volume_t from_db(float db) { return db <= VOL_MIN_DB ? PA_VOLUME_MUTED : pa_sw_volume_from_dB(db); }
+vol_t from_scalar(float s) { return (vol_t)lrintf(s * tt_audio_be::VOL_NORM); }
+vol_t from_db(float db) { return db <= VOL_MIN_DB ? 0 : (vol_t)lrint(tt_audio_be::VOL_NORM * pow(10.0, db / 60.0)); }
+vol_t vol_max(const Volume &v) { vol_t m = 0; for (unsigned c = 0; c < v.channels; c++) if (v.v[c] > m) m = v.v[c]; return m; }
+void vol_set_all(Volume &v, vol_t x) { for (unsigned c = 0; c < v.channels; c++) v.v[c] = x; }
+void vol_scale(Volume &v, vol_t to)   /* keeps the balance */
+{
+    vol_t m = vol_max(v);
+    if (!m) { vol_set_all(v, to); return; }
+    for (unsigned c = 0; c < v.channels; c++) v.v[c] = (vol_t)(((uint64_t)v.v[c] * to + m / 2) / m);
+}
 
 void post_volume_event(Device *d, const GUID &ctx)
 {
@@ -1640,8 +1458,8 @@ void post_volume_event(Device *d, const GUID &ctx)
         n->guidEventContext = ctx;
         n->bMuted = d->mute;
         n->nChannels = d->vol.channels;
-        n->fMasterVolume = scalar_of(pa_cvolume_max(&d->vol));
-        for (unsigned c = 0; c < d->vol.channels; c++) n->afChannelVolumes[c] = scalar_of(d->vol.values[c]);
+        n->fMasterVolume = scalar_of(vol_max(d->vol));
+        for (unsigned c = 0; c < d->vol.channels; c++) n->afChannelVolumes[c] = scalar_of(d->vol.v[c]);
         pthread_mutex_unlock(&be.vlock);
         for (auto *c : cbs) { c->OnNotify(n); c->Release(); }
     });
@@ -1652,12 +1470,19 @@ constexpr HRESULT CHANGED = 2;
 
 class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolumeEx> {
     Device *d_;
+    /* a server report held back during our own request is applied once its window has closed */
+    void sync()
+    {
+        bool changed;
+        { tt::ScopedLock l(be.vlock); changed = reconcile_locked(d_); }
+        if (changed) post_volume_event(d_, GUID_NULL_);
+    }
     /* modify() runs under be.vlock and returns CHANGED, or the result for "nothing to do". Only what
      * changed is sent: PipeWire may answer a volume request with the node's previous mute state. */
     template <class F> HRESULT change(bool is_mute, const GUID *ctx, F modify)
     {
         tt::ScopedLock sl(vol_send_lock);
-        pa_cvolume cv;
+        Volume cv;
         bool mute;
         {
             tt::ScopedLock l(be.vlock);
@@ -1676,36 +1501,28 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
             cv = d_->vol; mute = d_->mute;
             d_->want_vol = cv; d_->want_mute = mute; d_->want_until = now_100ns() + 10000000;
         }
-        if (be.ok && !d_->name.empty() && d_->state == DEVICE_STATE_ACTIVE) {
-            MlLock ml;
-            const char *name = d_->name.c_str();
-            bool render = d_->flow == eRender;
-            pa_operation *o;
-            if (is_mute) o = render ? pa_context_set_sink_mute_by_name(be.ctx, name, mute, nullptr, nullptr)
-                                    : pa_context_set_source_mute_by_name(be.ctx, name, mute, nullptr, nullptr);
-            else o = render ? pa_context_set_sink_volume_by_name(be.ctx, name, &cv, nullptr, nullptr)
-                            : pa_context_set_source_volume_by_name(be.ctx, name, &cv, nullptr, nullptr);
-            if (o) pa_operation_unref(o);
+        if (be.impl && !d_->name.empty() && d_->state == DEVICE_STATE_ACTIVE) {
+            if (is_mute) be.impl->set_mute(d_->name, d_->flow, mute);
+            else be.impl->set_volume(d_->name, d_->flow, cv);
         }
         post_volume_event(d_, ctx ? *ctx : GUID_NULL_);
         return S_OK;
     }
-    HRESULT set_master(pa_volume_t v, const GUID *ctx)
+    HRESULT set_master(vol_t v, const GUID *ctx)
     {
         return change(false, ctx, [&]() -> HRESULT {
-            pa_volume_t old = pa_cvolume_max(&d_->vol);
+            vol_t old = vol_max(d_->vol);
             if (old == v) return S_OK;   /* no change: no notification either, like Windows */
-            if (old == PA_VOLUME_MUTED) pa_cvolume_set(&d_->vol, d_->vol.channels, v);
-            else pa_cvolume_scale(&d_->vol, v);   /* keeps the balance */
+            vol_scale(d_->vol, v);
             return CHANGED;
         });
     }
-    HRESULT set_channel(UINT ch, pa_volume_t v, const GUID *ctx)
+    HRESULT set_channel(UINT ch, vol_t v, const GUID *ctx)
     {
         return change(false, ctx, [&]() -> HRESULT {
             if (ch >= d_->vol.channels) return E_INVALIDARG;
-            if (d_->vol.values[ch] == v) return S_OK;
-            d_->vol.values[ch] = v;
+            if (d_->vol.v[ch] == v) return S_OK;
+            d_->vol.v[ch] = v;
             return CHANGED;
         });
     }
@@ -1745,8 +1562,8 @@ public:
         if (!vol_ok(v)) return E_INVALIDARG;
         return set_master(from_scalar(v), ctx);
     }
-    HRESULT WINAPI GetMasterVolumeLevel(float *db) override { if (!db) return E_POINTER; tt::ScopedLock l(be.vlock); *db = db_of(pa_cvolume_max(&d_->vol)); return S_OK; }
-    HRESULT WINAPI GetMasterVolumeLevelScalar(float *v) override { if (!v) return E_POINTER; tt::ScopedLock l(be.vlock); *v = scalar_of(pa_cvolume_max(&d_->vol)); return S_OK; }
+    HRESULT WINAPI GetMasterVolumeLevel(float *db) override { sync(); if (!db) return E_POINTER; tt::ScopedLock l(be.vlock); *db = db_of(vol_max(d_->vol)); return S_OK; }
+    HRESULT WINAPI GetMasterVolumeLevelScalar(float *v) override { sync(); if (!v) return E_POINTER; tt::ScopedLock l(be.vlock); *v = scalar_of(vol_max(d_->vol)); return S_OK; }
     HRESULT WINAPI SetChannelVolumeLevel(UINT ch, float db, const GUID *ctx) override
     {
         if (!(db >= VOL_MIN_DB && db <= VOL_MAX_DB)) return E_INVALIDARG;
@@ -1758,19 +1575,19 @@ public:
         return set_channel(ch, from_scalar(v), ctx);
     }
     HRESULT WINAPI GetChannelVolumeLevel(UINT ch, float *db) override
-    {
+    { sync();
         if (!db) return E_POINTER;
         tt::ScopedLock l(be.vlock);
         if (ch >= d_->vol.channels) return E_INVALIDARG;
-        *db = db_of(d_->vol.values[ch]);
+        *db = db_of(d_->vol.v[ch]);
         return S_OK;
     }
     HRESULT WINAPI GetChannelVolumeLevelScalar(UINT ch, float *v) override
-    {
+    { sync();
         if (!v) return E_POINTER;
         tt::ScopedLock l(be.vlock);
         if (ch >= d_->vol.channels) return E_INVALIDARG;
-        *v = scalar_of(d_->vol.values[ch]);
+        *v = scalar_of(d_->vol.v[ch]);
         return S_OK;
     }
     HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override
@@ -1781,12 +1598,12 @@ public:
             return CHANGED;
         });
     }
-    HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return E_POINTER; tt::ScopedLock l(be.vlock); *m = d_->mute; return S_OK; }
+    HRESULT WINAPI GetMute(BOOL *m) override { sync(); if (!m) return E_POINTER; tt::ScopedLock l(be.vlock); *m = d_->mute; return S_OK; }
     HRESULT WINAPI GetVolumeStepInfo(UINT *step, UINT *count) override
     {
         if (!step && !count) return E_POINTER;
         tt::ScopedLock l(be.vlock);
-        if (step) *step = (UINT)lrintf(scalar_of(pa_cvolume_max(&d_->vol)) * (VOL_STEPS - 1));
+        if (step) *step = (UINT)lrintf(scalar_of(vol_max(d_->vol)) * (VOL_STEPS - 1));
         if (count) *count = VOL_STEPS;
         return S_OK;
     }
@@ -1814,14 +1631,13 @@ private:
     HRESULT step(int dir, const GUID *ctx)
     {
         return change(false, ctx, [&]() -> HRESULT {
-            pa_volume_t old = pa_cvolume_max(&d_->vol);
+            vol_t old = vol_max(d_->vol);
             long s = lrintf(scalar_of(old) * (VOL_STEPS - 1)) + dir;
             if (s < 0) s = 0;
             if (s > (long)VOL_STEPS - 1) s = VOL_STEPS - 1;
-            pa_volume_t v = from_scalar((float)s / (VOL_STEPS - 1));
+            vol_t v = from_scalar((float)s / (VOL_STEPS - 1));
             if (v == old) return S_OK;
-            if (old == PA_VOLUME_MUTED) pa_cvolume_set(&d_->vol, d_->vol.channels, v);
-            else pa_cvolume_scale(&d_->vol, v);
+            vol_scale(d_->vol, v);
             return CHANGED;
         });
     }
