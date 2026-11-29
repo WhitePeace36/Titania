@@ -2,9 +2,8 @@
  * comctl32: common control registration, window subclassing (SetWindowSubclass family), image
  * lists, TrackMouseEvent, icon loading helpers and task dialogs.
  *
- * Common controls are registered as window classes so CreateWindow on them succeeds; their own
- * drawing and behaviour (list views, tree views, ...) is not implemented yet: they act like plain
- * windows. Image lists keep their images (icons and bitmap strips) and answer every query;
+ * Common controls are registered as window classes so CreateWindow on them succeeds. The list
+ * view and header (listview.cpp) are real controls; the others act like plain windows for now. Image lists keep their images (icons and bitmap strips) and answer every query;
  * drawing them goes through DrawIconEx/BitBlt. Task dialogs are shown as message boxes.
  */
 #include "titania.h"
@@ -35,10 +34,14 @@ static void register_classes(void)
     static const char *const names[] = { "SysListView32", "SysTreeView32", "SysTabControl32", "msctls_statusbar32", "ToolbarWindow32",
         "tooltips_class32", "msctls_trackbar32", "msctls_updown32", "msctls_progress32", "ReBarWindow32", "SysHeader32", "SysLink",
         "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
+    extern WNDPROC_ tt_listview_proc(void), tt_header_proc(void);   /* listview.cpp */
     for (const char *n : names) {
         WCHAR *w = tt_u2w(n, -1);
         WNDCLASSW_ wc = {};
         wc.style = 0x4008 /* CS_GLOBALCLASS | CS_DBLCLKS */; wc.proc = (WNDPROC_)dwp; wc.cbWndExtra = sizeof(void *); wc.name = w;
+        if (!strcmp(n, "SysListView32")) wc.proc = tt_listview_proc();
+        else if (!strcmp(n, "SysHeader32")) wc.proc = tt_header_proc();
+        if (wc.proc != (WNDPROC_)dwp) wc.cursor = u32<HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)>("LoadCursorW")(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
         rc(&wc);
         free(w);
     }

@@ -5,6 +5,8 @@
 #include "user.h"
 #include <string>
 
+typedef DWORD COLORREF;
+
 namespace tt_ui {
 
 template <class F> inline F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
