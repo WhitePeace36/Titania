@@ -92,6 +92,12 @@ COMBOBOX: simple, drop-down and drop-down list combo boxes (dialog templates ref
 nothing implemented it) from an EDIT and a ComboLBox child, every CB_* message, CBN_* notifications,
 keyboard and mouse, owner-draw through the parent, GetComboBoxInfo. On the way: GetWindowText now
 asks the window (WM_GETTEXT) as on Windows, and LB_INSERTSTRING past the end fails.
+File dialogs on xdg-desktop-portal's FileChooser (libdbus loaded at run time): GetOpenFileName/
+GetSaveFileName (filters and chosen filter, initial folder and name, multiple selection in Explorer
+format, default extensions, buffer-size errors, the working directory), SHBrowseForFolder,
+IFileOpenDialog/IFileSaveDialog (types, options, folders, names, labels, events with OnFileOk refusals,
+results), with real shell items and file system item ID lists (all were stubs or missing; comdlg32 did
+not exist).
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -117,9 +123,8 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 7. Locale data: GetLocaleInfo/number formats are en-US only; a real NLS table is its own project.
 8. waveIn needs capture endpoints in `src/audio.cpp`; MIDI needs a synthesiser (e.g. FluidSynth).
 9. Stubs that still fake success (`python3 gen/... stub scan` in this round's notes):
-   `SetWindowRgn`, IME
-   (`Imm*` on zwp_text_input_v3), file dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`; the
-   xdg-desktop-portal is the Wayland way).
+   `SetWindowRgn`, IME (`Imm*` on zwp_text_input_v3); `ChooseColor`/`ChooseFont`/`PrintDlg` (no portal
+   equivalent except printing); `IFileDialogCustomize` (extra controls the portal cannot show).
 10. Loader: `FreeLibrary` only drops a reference; images are never unmapped and `DLL_PROCESS_DETACH`
     never runs for unloaded libraries (plugin reloads, CoFreeUnusedLibraries keep the image).
     Out-of-process COM (`LocalServer32`) needs cross-process marshalling (rpcrt4 NDR, item 2).

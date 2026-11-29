@@ -20,12 +20,6 @@ static WINAPI HRESULT tt_RoGetActivationFactory(void *cls, const GUID *iid, void
 }
 static WINAPI BOOL tt_RoOriginateLanguageException(HRESULT hr, void *msg, void *err) { (void)hr; (void)msg; (void)err; return FALSE; }
 /* shell32 */
-static WINAPI HRESULT tt_SHCreateItemFromParsingName(const WCHAR *path, void *bc, const GUID *iid, void **out)
-{
-    (void)path; (void)bc; (void)iid;
-    if (out) *out = NULL;
-    return E_NOTIMPL_;
-}
 static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, void **out)
 {
     (void)h; (void)iid;
@@ -53,7 +47,7 @@ static WINAPI HRESULT tt_DCompositionCreateDevice(void *dxgi_device, const GUID 
 TT_EXPORTS("dcomp", hresult_dcomp, TT_X(DCompositionCreateDevice), { "DCompositionCreateDevice2", (void *)tt_DCompositionCreateDevice },
     { "DCompositionCreateDevice3", (void *)tt_DCompositionCreateDevice })
 TT_EXPORTS("kernel32", hresult_winrt, TT_X(RoGetActivationFactory), TT_X(RoOriginateLanguageException))
-TT_EXPORTS("shell32", hresult_shell32, TT_X(SHCreateItemFromParsingName), TT_X(SHGetPropertyStoreForWindow),
+TT_EXPORTS("shell32", hresult_shell32, TT_X(SHGetPropertyStoreForWindow),
     TT_X(SetCurrentProcessExplicitAppUserModelID))
 /* structured storage (compound files) is not implemented */
 static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, void **out) { (void)hg; (void)del; if (out) *out = NULL; return E_NOTIMPL; }

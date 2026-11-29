@@ -138,16 +138,12 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
 static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) return E_INVALIDARG_; *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */ return 0; }
 static WINAPI BOOL tt_Shell_NotifyIconW(DWORD msg, void *data) { (void)msg; (void)data; return FALSE; }   /* no notification area yet */
 static WINAPI DWORD_PTR tt_SHGetFileInfoW(LPCWSTR path, DWORD attrs, void *info, UINT n, UINT flags) { (void)path; (void)attrs; (void)flags; if (info && n) memset(info, 0, n); return 0; }
-/* item ID lists are not built (the shell namespace is not implemented): creation fails */
-static WINAPI void *tt_ILCreateFromPathW(LPCWSTR path) { (void)path; return nullptr; }
+/* item ID lists for file system paths: comdlg.cpp */
 static WINAPI void tt_ILFree(void *pidl) { if (pidl) ((void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree"))(pidl); }
 static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg, int n, const void *entries) { (void)h; (void)src; (void)ev; (void)msg; (void)n; (void)entries; return 0; }
 static WINAPI BOOL tt_SHChangeNotifyDeregister(ULONG id) { (void)id; return FALSE; }
-static WINAPI BOOL tt_SHGetPathFromIDListW(const void *pidl, LPWSTR path) { (void)pidl; if (path) path[0] = 0; return FALSE; }
 #define SHELL_NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { return E_NOTIMPL_; }
 SHELL_NOTIMPL(SHGetDesktopFolder, void **out)
-SHELL_NOTIMPL(SHGetSpecialFolderLocation, HWND h, int csidl, void **out)
-SHELL_NOTIMPL(SHParseDisplayName, LPCWSTR name, void *bc, void **pidl, ULONG in, ULONG *out)
 SHELL_NOTIMPL(SHOpenFolderAndSelectItems, const void *folder, UINT n, const void **items, DWORD flags)
 SHELL_NOTIMPL(SHOpenWithDialog, HWND h, const void *info)
 SHELL_NOTIMPL(SHCreateAssociationRegistration, const GUID *iid, void **out)
@@ -520,7 +516,7 @@ TT_EXPORTS("shell32", shell_icons, TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(
 TT_EXPORTS("shell32", shell_ext,
     TT_X(ShellExecuteExW), TT_X(ShellExecuteExA), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragAcceptFiles), TT_X(DragFinish),
     TT_X(SHAppBarMessage), TT_X(SHChangeNotify), TT_X(SHQueryUserNotificationState), TT_X(Shell_NotifyIconW), TT_X(SHGetFileInfoW),
-    TT_X(SHGetPathFromIDListW), TT_X(ILCreateFromPathW), TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetDesktopFolder), TT_X(SHGetSpecialFolderLocation), TT_X(SHParseDisplayName),
+    TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetDesktopFolder),
     TT_X(SHOpenFolderAndSelectItems), TT_X(SHOpenWithDialog), TT_X(SHCreateAssociationRegistration), TT_X(SHGetStockIconInfo), TT_X(SHGetMalloc))
 TT_EXPORTS("ole32", ole32_ext,
     TT_X(CoGetMalloc), TT_X(RegisterDragDrop), TT_X(RevokeDragDrop), TT_X(DoDragDrop), TT_X(ReleaseStgMedium), TT_X(OleDuplicateData),

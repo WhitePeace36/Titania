@@ -296,13 +296,11 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
     free(f); free(t);
     return r;
 }
-/* no folder picker yet (dialog manager on the roadmap): the user cancels */
-static WINAPI void *tt_SHBrowseForFolderW(void *bi) { (void)bi; return NULL; }
-static WINAPI void *tt_SHBrowseForFolderA(void *bi) { (void)bi; return NULL; }
+/* SHBrowseForFolder: comdlg.cpp (the portal's folder picker) */
 
 TT_EXPORTS("user32", installer_user,
     TT_X(CharPrevW), TT_X(CharPrevExA), TT_X(CharNextExA), TT_X(MessageBoxIndirectW), TT_X(MessageBoxIndirectA),
     TT_X(GetDlgItem), TT_X(SendDlgItemMessageW), TT_X(SendDlgItemMessageA), TT_X(SetDlgItemTextW), TT_X(SetDlgItemTextA),
     TT_X(GetDlgItemTextW), TT_X(GetDlgItemTextA), TT_X(GetDlgItemInt), TT_X(SetDlgItemInt), TT_X(CheckDlgButton), TT_X(IsDlgButtonChecked))
 TT_EXPORTS("kernel32", installer_k32, TT_X(GetDiskFreeSpaceW), TT_X(GetDiskFreeSpaceA))
-TT_EXPORTS("shell32", installer_shell, TT_X(SHFileOperationW), TT_X(SHFileOperationA), TT_X(SHBrowseForFolderW), TT_X(SHBrowseForFolderA))
+TT_EXPORTS("shell32", installer_shell, TT_X(SHFileOperationW), TT_X(SHFileOperationA))

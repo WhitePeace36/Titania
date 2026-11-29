@@ -163,6 +163,10 @@ to step host frames with their DWARF CFI (roadmap).
   matches Windows.
 - **Monitors.** `wl_output` + `xdg_output` (logical position/size). The primary monitor is
   normalized to virtual-desktop origin (0,0), as Windows guarantees.
+- **File dialogs** (`src/portal.cpp`, `src/comdlg.cpp`) are the desktop's own, through
+  xdg-desktop-portal's FileChooser over D-Bus (libdbus opened at run time). The calling thread keeps
+  dispatching its messages while the dialog is up and the owner window is disabled, as a modal
+  dialog would. Without a portal the dialogs fail (CDERR_DIALOGFAILURE, E_FAIL).
 - **Monitor identity** (`src/display.cpp`): compositors name outputs after DRM connectors, so
   `/sys/class/drm/card*-<output>/edid` gives the real EDID (no root needed) and the card's PCI
   device the adapter's IDs (names from `pci.ids`). `EnumDisplayDevices`, `QueryDisplayConfig`,
