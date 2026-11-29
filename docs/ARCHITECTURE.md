@@ -392,9 +392,21 @@ this-adjusting thunks cross the ABI. Classes register with `TT_COM_CLASS(clsid, 
 `CoCreateInstance`, `CoCreateInstanceEx` and `CoGetClassObject` (a generic `IClassFactory`)
 find them.
 
-**MMDevAPI/WASAPI** is implemented directly on PulseAudio's native protocol, which PipeWire
-serves via pipewire-pulse, so it works on any desktop. Native XAudio2 redistributables,
-FMOD, Wwise, Unity and Unreal all sit on WASAPI.
+**MMDevAPI/WASAPI** sits on a small sound-server interface (`src/audio_be.h`) with two
+implementations, so everything above it (winmm, XAudio2) is backend-neutral:
+- **Native PipeWire** (`src/audio_pw.cpp`, the default): libpipewire-0.3 is loaded with `dlopen`, so
+  Titania starts without it. Devices are the registry's Audio/Sink and Audio/Source nodes, the
+  defaults come from the `default` metadata, volume and mute are the nodes' Props. Streams ask the
+  graph for the WASAPI period as their quantum (`node.latency`, IAudioClient3's 3 ms included) and
+  meet WASAPI's period thread in a lock-free ring; the process callback runs on PipeWire's
+  real-time thread (`PW_STREAM_FLAG_RT_PROCESS`) and never locks, allocates or touches a TEB.
+  Render keeps one period ahead of the granted quantum queued.
+- **The PulseAudio protocol** (`src/audio_pulse.cpp`, libpulse): PulseAudio, or PipeWire through
+  pipewire-pulse. Render streams target three periods.
+- Selection: PipeWire if the library loads and a server answers, else the PulseAudio protocol, else
+  the null endpoint. `TITANIA_AUDIO=pipewire|pulse|null` forces one; a forced server that is not
+  reachable leaves the null endpoint. Endpoint ids derive from the device name (PipeWire's
+  `node.name` is the name pipewire-pulse gives the device), so they are the same under both.
 - Endpoints are the server's sinks (render) and sources (capture; monitor sources are reached
   through loopback instead), with stable `{0.0.0.00000000}.{guid}` / `{0.0.1.00000000}.{guid}`
   ids. The default endpoint connects with no device name, so it follows the user's default
@@ -428,7 +440,13 @@ FMOD, Wwise, Unity and Unreal all sit on WASAPI.
   run on one Windows notification thread, never on the caller's or the server's thread.
 - Without a server (or with `TITANIA_AUDIO=null`) a null endpoint consumes audio in real
   time, so games that insist on an audio device still run.
-- Not yet: `IAudioMeterInformation`, ducking, spatial audio (`ISpatialAudioClient`).
+- winmm's waveOut/waveIn devices are the active endpoints; PlaySound plays through waveOut.
+- **XAudio2** (`src/xaudio2.cpp`): builtin 2.9/2.8 and the COM-registered 2.4-2.7, with X3DAudio,
+  for games without the redistributable (a native redistributable DLL still wins). One engine
+  thread renders 10 ms passes (source voices with rate conversion, submix stages, the mastering
+  voice) into a WASAPI stream; XAPO effect chains, including builtin volume meter and reverb.
+- Not yet: `IAudioMeterInformation`, ducking, spatial audio (`ISpatialAudioClient`), XAudio2's xWMA/XMA
+  formats and the xapofx effects, PipeWire device Routes (hardware sinks get their node volume).
 
 ## 13. Gamepads (`src/xinput.cpp`)
 

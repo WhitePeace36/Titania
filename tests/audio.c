@@ -433,7 +433,9 @@ static void test_capture(IMMDeviceEnumerator *en)
         got += read_packets(cc, buf + (size_t)got * ch, max - got, ch, !got, &expect);
     }
     IAudioClient_Stop(ac);
-    /* skip the first 200 ms (the pipe may hold older data); the rest is the runner's 1 kHz tone */
+    /* skip the first 200 ms (the pipe may hold older data); the rest is the runner's 1 kHz tone.
+     * Regression: PipeWire delivered 1024-frame quanta into the 3-period endpoint buffer, which
+     * overran it every few periods; the dropped data broke the tone's phase (ratio ~0). */
     int skip = mix->nSamplesPerSec / 5, n = got - skip;
     double ratio = n > 0 ? tone_ratio(buf + (size_t)skip * ch, n, ch, 1000.0, mix->nSamplesPerSec) : 0, level = n > 0 ? rms(buf + (size_t)skip * ch, n, ch) : 0;
     printf("capture: %d frames in 1 s, 1 kHz energy ratio %.2f, rms %.3f\n", got, ratio, level);
@@ -528,7 +530,7 @@ int main(int argc, char **argv) {
     if (!en) { printf("AUDIO FAIL\n"); return 1; }
     char envbuf[8];
     devices_mode = GetEnvironmentVariableA("TITANIA_TEST_DEVICES", envbuf, sizeof envbuf) > 0;
-    int null_mode = GetEnvironmentVariableA("TITANIA_AUDIO", envbuf, sizeof envbuf) > 0 && !strcmp(envbuf, "null");
+    int null_mode = 0;   /* no sound server: the null endpoint (also when a forced backend is unreachable) */
 
     /* ---- IMMNotificationClient: the runner adds and removes a sink once this is registered */
     static NotifCb ncb;
@@ -565,6 +567,8 @@ int main(int argc, char **argv) {
     IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv);
     CHECK(pv.vt == VT_LPWSTR, "FriendlyName vt=%d", pv.vt);
     printf("endpoint: %ls  id=%ls  (%u render, %u capture)\n", pv.vt == VT_LPWSTR ? pv.pwszVal : L"?", id, n, nc);
+    null_mode = pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, L"Titania Null Output");
+    if (null_mode) printf("null endpoint\n");
     PropVariantClear(&pv); CoTaskMemFree(id);
     IPropertyStore_GetValue(ps, &PKEY_AudioEngine_DeviceFormat, &pv);
     CHECK(pv.vt == VT_BLOB && pv.blob.cbSize >= sizeof(WAVEFORMATEX), "DeviceFormat blob");
@@ -689,6 +693,50 @@ int main(int argc, char **argv) {
     IAudioClient_Stop(ac);
     IAudioClock_Release(clk); IAudioRenderClient_Release(rc); IAudioClient_Release(ac);
 
+    /* ---- low latency: IAudioClient3 at the smallest engine period. On PipeWire the stream asks the
+     * graph for that quantum; the runner passes the server's clock.min-quantum, the most it may grant
+     * instead (TITANIA_TEST_PW_MIN_QUANTUM). */
+    {
+        IAudioClient3 *a3 = NULL; WAVEFORMATEX *mf = NULL; UINT32 pdef, pfund, pmin, pmax;
+        IMMDevice_Activate(dev, &IID_IAudioClient3, CLSCTX_ALL, NULL, (void **)&a3);
+        IAudioClient3_GetMixFormat(a3, &mf);
+        CHECK(IAudioClient3_GetSharedModeEnginePeriod(a3, mf, &pdef, &pfund, &pmin, &pmax) == S_OK && pmin <= pdef, "GetSharedModeEnginePeriod");
+        CHECK(IAudioClient3_InitializeSharedAudioStream(a3, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, pmin / 2, mf, NULL) == AUDCLNT_E_INVALID_DEVICE_PERIOD,
+              "a period below the minimum -> AUDCLNT_E_INVALID_DEVICE_PERIOD");
+        CHECK(IAudioClient3_InitializeSharedAudioStream(a3, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, pmin, mf, NULL) == S_OK, "InitializeSharedAudioStream(min)");
+        HANDLE lev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        IAudioClient3_SetEventHandle(a3, lev);
+        IAudioRenderClient *lrc = NULL; UINT32 lbuf = 0, lpad = 0;
+        IAudioClient3_GetService(a3, &IID_IAudioRenderClient, (void **)&lrc);
+        IAudioClient3_GetBufferSize(a3, &lbuf);
+        IAudioClient3_Start(a3);
+        DWORD lt0 = GetTickCount(); int lev_n = 0; UINT64 lwritten = 0;
+        while (GetTickCount() - lt0 < 500) {
+            if (WaitForSingleObject(lev, 200) != WAIT_OBJECT_0) continue;
+            lev_n++;
+            IAudioClient3_GetCurrentPadding(a3, &lpad);
+            if (lbuf > lpad && IAudioRenderClient_GetBuffer(lrc, lbuf - lpad, &buf) == S_OK) { fill(buf, lbuf - lpad, mf, 1); IAudioRenderClient_ReleaseBuffer(lrc, lbuf - lpad, 0); lwritten += lbuf - lpad; }
+        }
+        REFERENCE_TIME llat = 0;
+        IAudioClient3_GetStreamLatency(a3, &llat);
+        IAudioClient3_Stop(a3);
+        UINT64 lat_frames = (UINT64)llat * mf->nSamplesPerSec / 10000000;
+        double crate2 = (double)lwritten / mf->nSamplesPerSec / 0.5;
+        printf("low latency: period %u frames (%.2f ms), stream latency %.2f ms (%llu frames), %d events in 0.5 s, consume rate %.2f\n",
+               pmin, pmin * 1000.0 / mf->nSamplesPerSec, llat / 10000.0, (unsigned long long)lat_frames, lev_n, crate2);
+        CHECK(lev_n > 25, "low-latency events %d", lev_n);
+        CHECK(crate2 > 0.85 && crate2 < 1.3, "low-latency consume rate %.2f", crate2);
+        char mq[16];
+        if (GetEnvironmentVariableA("TITANIA_TEST_PW_MIN_QUANTUM", mq, sizeof mq)) {
+            UINT32 q = (UINT32)atoi(mq), granted = pmin > q ? pmin : q;
+            /* queued: one period ahead of the granted quantum, plus at most one quantum on the device side */
+            CHECK(lat_frames <= pmin + 2 * granted, "PipeWire granted more than max(period %u, min-quantum %u): latency %llu frames", pmin, q,
+                  (unsigned long long)lat_frames);
+        }
+        CoTaskMemFree(mf); CloseHandle(lev);
+        IAudioRenderClient_Release(lrc); IAudioClient3_Release(a3);
+    }
+
     /* ---- capture, loopback, endpoint volume, sessions; on the runner's test devices when present */
     /* the server's default sink is shared with the desktop (and other test runs): its volume is never
      * touched; endpoint volume runs on the runner's test source, or on the null endpoint (software) */
@@ -729,6 +777,7 @@ int main(int argc, char **argv) {
         /* the runner checks on the server that this arrived */
         if (ev) {
             IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 0.5f, NULL);
+            Sleep(300);   /* requests are asynchronous: let it reach the server before the process exits */
             IAudioEndpointVolume_UnregisterControlChangeNotify(ev, &vcb.iface);
             IAudioEndpointVolume_Release(ev);
         }

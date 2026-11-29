@@ -130,13 +130,26 @@ if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
     pacat --raw --latency-msec=10 </dev/zero >/dev/null 2>&1 & KEEP=$!   # keep the null sink in low-latency mode, like hardware
     sleep 2.5                                                                # (an idle null sink renders up to 2 s ahead)
     parec -d "$sink.monitor" --raw --format=s16le --rate=48000 --channels=2 >"$B/audio-capture.raw" 2>/dev/null & REC=$!
-    run "audio (WASAPI over PulseAudio/PipeWire: render, capture, loopback, endpoint volume, sessions, hotplug)" "AUDIO DEVICES OK" sh ../../tests/audio_devices.sh ../titania audio.exe
+    # WASAPI on both backends: native PipeWire (when the server is PipeWire) and the PulseAudio protocol.
+    # The PipeWire run checks the granted quantum against the server's clock.min-quantum.
+    if pw-cli info 0 >/dev/null 2>&1; then
+        pwq=$(pw-metadata -n settings 0 clock.min-quantum 2>/dev/null | sed -n "s/.*value:'\([0-9]*\)'.*/\1/p" | head -1)
+        run "audio on native PipeWire (render, capture, loopback, endpoint volume, sessions, hotplug, low latency)" "AUDIO DEVICES OK" \
+            env TITANIA_AUDIO=pipewire TITANIA_TEST_PW_MIN_QUANTUM=${pwq:-32} sh ../../tests/audio_devices.sh ../titania audio.exe
+    else skip "audio on native PipeWire" "the sound server is not PipeWire"; fi
     kill $REC $KEEP 2>/dev/null; wait $REC $KEEP 2>/dev/null
+    run "audio on the PulseAudio protocol (render, capture, loopback, endpoint volume, sessions, hotplug)" "AUDIO DEVICES OK" \
+        env TITANIA_AUDIO=pulse sh ../../tests/audio_devices.sh ../titania audio.exe
     run "winmm on the server (waveOut on the default sink, waveIn records a test source)" "AUDIO DEVICES OK" env TITANIA_STRICT=1 sh ../../tests/audio_devices.sh --mic-only ../titania winmm.exe
     run "audio reached the sink (monitor capture has the tone)" "TONE OK" python3 -I ../../tests/tone_check.py ../audio-capture.raw
 else
     run "audio (null endpoint, no sound server)" "AUDIO OK" env TITANIA_AUDIO=null ../titania audio.exe
 fi
+# a forced backend whose server is unreachable leaves the null endpoint: the program still runs
+run "audio: TITANIA_AUDIO=pipewire without a PipeWire server -> null endpoint" "null endpoint" \
+    env TITANIA_AUDIO=pipewire PIPEWIRE_REMOTE=titania-no-such-server ../titania audio.exe
+run "audio: TITANIA_AUDIO=pulse without a PulseAudio server -> null endpoint" "null endpoint" \
+    env TITANIA_AUDIO=pulse PULSE_SERVER=unix:/nonexistent/titania ../titania audio.exe
 [ -n "$APID" ] && kill $APID 2>/dev/null
 PADDIR=$(mktemp -d)
 run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_pad.py $PADDIR & TITANIA_INPUT_DIR=$PADDIR ../titania xinput.exe; wait"
