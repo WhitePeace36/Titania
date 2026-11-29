@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <wctype.h>
 #include <array>
+#include <algorithm>
+#include <vector>
 
 /* messages */
 #define WM_NULL 0x0000
@@ -533,7 +535,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->cls = cls; w->proc = cls->proc; w->style = style; w->exstyle = ex; w->thread = me; w->inst = inst; w->menu = menu;
     w->unicode = unicode; w->enabled = true;
     w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
-    if (parent == HWND_MESSAGE) parent = NULL;
+    if (parent == HWND_MESSAGE) { parent = NULL; w->message_only = true; }
     if (style & WS_CHILD) { w->parent = parent; w->id = (LONG_PTR)menu; } else w->owner = parent;
     /* new children go below their siblings (dialog controls enumerate in template order),
      * new top-level windows above theirs */
@@ -677,6 +679,30 @@ static tt_window *sibling_step(tt_window *w, bool next)
     }
     return best;
 }
+/* Windows' stacking order: topmost top-level windows above the others, then the z-order key */
+static bool z_above(const tt_window *a, const tt_window *b)
+{
+    if (!a->parent && !b->parent) { bool ta = a->exstyle & WS_EX_TOPMOST, tb = b->exstyle & WS_EX_TOPMOST; if (ta != tb) return ta; }
+    return a->zorder < b->zorder;
+}
+/* children of parent (NULL: top-level windows, without message-only ones unless msg_only) from top to bottom; win_lock held */
+static void sorted_children(HWND parent, std::vector<HWND> &out, bool msg_only = false)
+{
+    std::vector<tt_window *> v;
+    for (int i = 1; i < MAX_WINDOWS; i++) {
+        tt_window *c = windows[i];
+        if (!c || c->destroyed || i == DESKTOP_INDEX) continue;
+        if (parent ? c->parent == parent : (!c->parent && !(c->style & WS_CHILD) && c->message_only == msg_only)) v.push_back(c);
+    }
+    std::sort(v.begin(), v.end(), z_above);
+    for (tt_window *c : v) out.push_back(c->hwnd);
+}
+static void descendants(HWND parent, std::vector<HWND> &out)   /* depth-first, parents before their children; win_lock held */
+{
+    std::vector<HWND> kids;
+    sorted_children(parent, kids);
+    for (HWND k : kids) { out.push_back(k); descendants(k, out); }
+}
 static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
 {
     tt_window *w = tt_window_get(h), *r = NULL;
@@ -719,7 +745,17 @@ static void set_zorder(tt_window *w, HWND after)
     }
     pthread_mutex_unlock(&win_lock);
 }
-static WINAPI HWND tt_GetLastActivePopup(HWND h) { return h; }
+/* the topmost visible, enabled window h owns (Windows: the last active one; activation raises it) */
+static WINAPI HWND tt_GetLastActivePopup(HWND h)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    std::vector<HWND> tops;
+    pthread_mutex_lock(&win_lock);
+    sorted_children(NULL, tops);
+    pthread_mutex_unlock(&win_lock);
+    for (HWND t : tops) { tt_window *w = tt_window_get(t); if (w && w->owner == h && w->visible && w->enabled) return t; }
+    return h;
+}
 static WINAPI DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
 {
     tt_window *w = tt_window_get(h);
@@ -739,28 +775,56 @@ static bool title_match(tt_window *w, const void *cls, const void *title, bool u
     return true;
 }
 static int wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && towlower(*a) == towlower(*b); a++, b++) {} return towlower(*a) - towlower(*b); }
-static HWND find_window(const void *cls, const void *title, bool unicode)
+static WINAPI HWND tt_GetDesktopWindow(void);
+/* FindWindowEx: children of parent (NULL or the desktop: top-level windows; HWND_MESSAGE: message-only
+ * windows) after 'after' in z-order */
+static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void *title, bool unicode)
 {
-    for (int i = 1; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && !(windows[i]->style & WS_CHILD) && title_match(windows[i], cls, title, unicode)) return windows[i]->hwnd;
+    if (parent && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    std::vector<HWND> list;
+    pthread_mutex_lock(&win_lock);
+    if (parent == HWND_MESSAGE) sorted_children(NULL, list, true);
+    else sorted_children(parent == tt_GetDesktopWindow() ? NULL : parent, list);
+    pthread_mutex_unlock(&win_lock);
+    bool started = !after;
+    for (HWND h : list) {
+        if (!started) { started = h == after; continue; }
+        tt_window *w = tt_window_get(h);
+        if (w && title_match(w, cls, title, unicode)) return h;
+    }
     return NULL;
 }
-static WINAPI HWND tt_FindWindowW(LPCWSTR c, LPCWSTR t) { return find_window(c, t, true); }
-static WINAPI HWND tt_FindWindowA(LPCSTR c, LPCSTR t) { return find_window(c, t, false); }
-static WINAPI HWND tt_FindWindowExW(HWND p, HWND a, LPCWSTR c, LPCWSTR t) { (void)p; (void)a; return find_window(c, t, true); }
+static WINAPI HWND tt_FindWindowW(LPCWSTR c, LPCWSTR t) { return find_window_ex(NULL, NULL, c, t, true); }
+static WINAPI HWND tt_FindWindowA(LPCSTR c, LPCSTR t) { return find_window_ex(NULL, NULL, c, t, false); }
+static WINAPI HWND tt_FindWindowExW(HWND p, HWND a, LPCWSTR c, LPCWSTR t) { return find_window_ex(p, a, c, t, true); }
+static WINAPI HWND tt_FindWindowExA(HWND p, HWND a, LPCSTR c, LPCSTR t) { return find_window_ex(p, a, c, t, false); }
 typedef BOOL (WINAPI *wndenum_fn)(HWND, LPARAM);
+/* the callbacks run without win_lock on a snapshot; windows destroyed meanwhile are skipped */
 static WINAPI BOOL tt_EnumWindows(wndenum_fn fn, LPARAM lp)
 {
-    for (int i = 1; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && !(windows[i]->style & WS_CHILD)) if (!fn(windows[i]->hwnd, lp)) break;
+    std::vector<HWND> list;
+    pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
+    for (HWND h : list) if (tt_window_get(h) && !fn(h, lp)) return FALSE;
     return TRUE;
 }
 static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
 {
-    for (int i = 1; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && (DWORD)windows[i]->thread->tid == tid) if (!fn(windows[i]->hwnd, lp)) break;
+    std::vector<HWND> all, list;
+    pthread_mutex_lock(&win_lock);
+    sorted_children(NULL, all); sorted_children(NULL, all, true);
+    for (HWND h : all) { tt_window *w = tt_window_get(h); if (w && (DWORD)w->thread->tid == tid) list.push_back(h); }
+    pthread_mutex_unlock(&win_lock);
+    if (list.empty()) return FALSE;
+    for (HWND h : list) if (tt_window_get(h) && !fn(h, lp)) return FALSE;
     return TRUE;
 }
 static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
 {
-    for (int i = 1; i < MAX_WINDOWS; i++) if (windows[i] && !windows[i]->destroyed && windows[i]->parent == p) if (!fn(windows[i]->hwnd, lp)) break;
+    if (!p) return tt_EnumWindows(fn, lp);
+    if (!tt_window_get(p)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    std::vector<HWND> list;
+    pthread_mutex_lock(&win_lock); descendants(p, list); pthread_mutex_unlock(&win_lock);
+    for (HWND h : list) if (tt_window_get(h) && !fn(h, lp)) return FALSE;
     return TRUE;
 }
 
@@ -1347,7 +1411,15 @@ static void post_mouse(tt_window *w, UINT msg, WPARAM extra)
     queue_post(t->thread, t->hwnd, msg, mouse_keys() | extra, lp);
 }
 
-void tt_user_on_pointer_enter(tt_window *w, bool entered) { pointer_window = entered ? w : NULL; if (!entered && w) queue_post(w->thread, w->hwnd, WM_MOUSELEAVE, 0, 0); }
+static void track_motion(void);
+static HWND window_from_point(POINT pt);
+static bool pt_in(const RECT &r, POINT p);
+static void track_pointer_left(void);
+void tt_user_on_pointer_enter(tt_window *w, bool entered)
+{
+    pointer_window = entered ? w : NULL;
+    if (!entered) track_pointer_left();                  /* WM_MOUSELEAVE only for TrackMouseEvent(TME_LEAVE) */
+}
 void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
 {
     pointer_window = w;
@@ -1356,6 +1428,7 @@ void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
     clamp_clip();
     cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y;
     post_mouse(w, WM_MOUSEMOVE, 0);
+    track_motion();
 }
 void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy)
 {
@@ -1472,6 +1545,7 @@ static WINAPI BOOL tt_SetCursorPos(int x, int y)
     /* Wayland clients cannot warp the pointer: emulate with a virtual cursor + pointer lock */
     vcur_x = x; vcur_y = y; clamp_clip();
     cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y;
+    track_motion();
     if (!pointer_locked && (show_cursor_count < 0 || current_cursor == NULL) && active_hwnd) { pointer_locked = true; tt_wl_pointer_lock(true); }
     return TRUE;
 }
@@ -1657,7 +1731,104 @@ static WINAPI UINT tt_GetRawInputDeviceInfoW(HANDLE dev, UINT cmd, void *data, U
 }
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz) { (void)d; (void)sz; *n = 0; return 0; }
 static WINAPI LRESULT tt_DefRawInputProc(void *p, int n, UINT h) { (void)p; (void)n; (void)h; return 0; }
-static WINAPI BOOL tt_TrackMouseEvent(void *t) { (void)t; return TRUE; }
+/* TrackMouseEvent: WM_MOUSELEAVE when the cursor leaves the tracked window (checked on every cursor move),
+ * WM_MOUSEHOVER after it rests within the hover rectangle (a timer thread; posting is thread-safe) */
+struct TRACKMOUSEEVENT_ { DWORD cbSize, dwFlags; HWND hwndTrack; DWORD dwHoverTime; };
+enum : DWORD { TME_HOVER = 1, TME_LEAVE = 2, TME_NONCLIENT = 0x10, TME_QUERY = 0x40000000, TME_CANCEL = 0x80000000 };
+static pthread_mutex_t track_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t track_cond = PTHREAD_COND_INITIALIZER;
+static struct { HWND hwnd; DWORD flags, hover_ms; POINT pt; uint64_t since; bool thread; } track;
+static uint64_t mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+static bool cursor_inside(tt_window *w, bool nonclient)
+{
+    HWND at = window_from_point(cursor_pos);
+    if (at != w->hwnd) return false;
+    LONG ox, oy; client_origin(w, &ox, &oy);
+    POINT cp = { cursor_pos.x - ox, cursor_pos.y - oy };
+    RECT cr = { 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
+    return pt_in(cr, cp) != nonclient;
+}
+static void post_leave_locked(tt_window *w)
+{
+    queue_post(w->thread, w->hwnd, (track.flags & TME_NONCLIENT) ? 0x02A2 /* WM_NCMOUSELEAVE */ : 0x02A3 /* WM_MOUSELEAVE */, 0, 0);
+    track.flags = 0; track.hwnd = NULL;                    /* leaving ends hover tracking too */
+}
+/* every cursor move (Wayland, SendInput, SetCursorPos) */
+static void track_motion(void)
+{
+    pthread_mutex_lock(&track_lock);
+    if (track.flags) {
+        tt_window *w = tt_window_get(track.hwnd);
+        if (!w) track.flags = 0;
+        else if ((track.flags & TME_LEAVE) && !cursor_inside(w, track.flags & TME_NONCLIENT)) post_leave_locked(w);
+        else if ((track.flags & TME_HOVER) && (labs(cursor_pos.x - track.pt.x) > 2 || labs(cursor_pos.y - track.pt.y) > 2)) {
+            track.pt = cursor_pos; track.since = mono_ms();
+            pthread_cond_signal(&track_cond);
+        }
+    }
+    pthread_mutex_unlock(&track_lock);
+}
+static void *hover_thread(void *)
+{
+    pthread_mutex_lock(&track_lock);
+    for (;;) {
+        if (!(track.flags & TME_HOVER)) { pthread_cond_wait(&track_cond, &track_lock); continue; }
+        uint64_t due = track.since + track.hover_ms, now = mono_ms();
+        if (now < due) {
+            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t ns = (uint64_t)ts.tv_nsec + (due - now) * 1000000;
+            ts.tv_sec += (time_t)(ns / 1000000000); ts.tv_nsec = (long)(ns % 1000000000);
+            pthread_cond_timedwait(&track_cond, &track_lock, &ts);
+            continue;
+        }
+        tt_window *w = tt_window_get(track.hwnd);
+        if (w) {
+            if (track.flags & TME_NONCLIENT) queue_post(w->thread, w->hwnd, 0x02A0 /* WM_NCMOUSEHOVER */, 1 /* HTCLIENT */, (LPARAM)(((cursor_pos.y & 0xFFFF) << 16) | (cursor_pos.x & 0xFFFF)));
+            else {
+                LONG ox, oy; client_origin(w, &ox, &oy);
+                queue_post(w->thread, w->hwnd, 0x02A1 /* WM_MOUSEHOVER */, mouse_keys(), (LPARAM)((((cursor_pos.y - oy) & 0xFFFF) << 16) | ((cursor_pos.x - ox) & 0xFFFF)));
+            }
+        }
+        track.flags &= ~TME_HOVER;
+    }
+    return nullptr;
+}
+static void track_pointer_left(void)                    /* the pointer left Titania's surfaces */
+{
+    pthread_mutex_lock(&track_lock);
+    tt_window *w = tt_window_get(track.hwnd);
+    if (w && (track.flags & TME_LEAVE)) post_leave_locked(w);
+    pthread_mutex_unlock(&track_lock);
+}
+static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *t)
+{
+    if (!t || t->cbSize != sizeof *t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&track_lock);
+    if (t->dwFlags & TME_QUERY) {
+        t->dwFlags = track.flags; t->hwndTrack = track.flags ? track.hwnd : NULL; t->dwHoverTime = track.flags & TME_HOVER ? track.hover_ms : 0;
+        pthread_mutex_unlock(&track_lock);
+        return TRUE;
+    }
+    tt_window *w = tt_window_get(t->hwndTrack);
+    if (!w) { pthread_mutex_unlock(&track_lock); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (t->dwFlags & TME_CANCEL) {
+        if (track.hwnd == t->hwndTrack) { track.flags &= ~(t->dwFlags & (TME_HOVER | TME_LEAVE)); if (!(track.flags & (TME_HOVER | TME_LEAVE))) track.flags = 0; }
+        pthread_mutex_unlock(&track_lock);
+        return TRUE;
+    }
+    if (track.hwnd != t->hwndTrack) track.flags = 0;
+    track.hwnd = t->hwndTrack;
+    track.flags |= t->dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT);
+    if (t->dwFlags & TME_HOVER) {
+        track.hover_ms = t->dwHoverTime == 0xFFFFFFFF /* HOVER_DEFAULT */ ? 400 : t->dwHoverTime;
+        track.pt = cursor_pos; track.since = mono_ms();
+        if (!track.thread) { pthread_t th; if (!pthread_create(&th, nullptr, hover_thread, nullptr)) { pthread_detach(th); track.thread = true; } }
+        pthread_cond_signal(&track_cond);
+    }
+    if ((t->dwFlags & TME_LEAVE) && !cursor_inside(w, t->dwFlags & TME_NONCLIENT)) post_leave_locked(w);   /* already outside */
+    pthread_mutex_unlock(&track_lock);
+    return TRUE;
+}
 static WINAPI UINT tt_GetDoubleClickTime(void) { return 500; }
 static WINAPI BOOL tt_SwapMouseButton(BOOL s) { (void)s; return FALSE; }
 /* SendInput: injected events take the path of real input (window messages, raw input, DirectInput) */
@@ -1712,8 +1883,6 @@ static void inject_mouse(const MOUSEINPUT_ &m)
 {
     DWORD f = m.dwFlags;
     tt_window *w = tt_window_get(capture_hwnd);
-    if (!w) w = pointer_window;
-    if (!w) w = tt_window_get(active_hwnd);
     if (f & 0x1 /* MOUSEEVENTF_MOVE */) {
         LONG nx, ny;
         if (f & 0x8000 /* ABSOLUTE */) {                    /* 0..65535 across the primary monitor or the virtual desktop */
@@ -1725,8 +1894,9 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             ny = r.top + (LONG)(((long long)m.dy * (r.bottom - r.top) + 32768) / 65536);
         } else { nx = cursor_pos.x + m.dx; ny = cursor_pos.y + m.dy; }
         LONG ddx = (f & 0x8000) ? nx - cursor_pos.x : m.dx, ddy = (f & 0x8000) ? ny - cursor_pos.y : m.dy;
+        if (!w) { POINT np = { nx, ny }; w = tt_window_get(tt_GetAncestor(window_from_point(np), 2 /* GA_ROOT */)); }   /* the window under the cursor */
         if (w) { LONG ox, oy; client_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
-        else { vcur_x = nx; vcur_y = ny; clamp_clip(); cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y; }
+        else { vcur_x = nx; vcur_y = ny; clamp_clip(); cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y; track_motion(); }
         tt_dinput_mouse_move(ddx, ddy);
         if (raw_mouse && (ddx || ddy)) {
             RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
@@ -1735,6 +1905,9 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             post_raw(&ri);
         }
     }
+    if (!w) w = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos), 2 /* GA_ROOT */));
+    if (!w) w = pointer_window;
+    if (!w) w = tt_window_get(active_hwnd);
     static const struct { DWORD flag; uint32_t button; bool down; } buttons[] = {
         { 0x2, 0x110, true }, { 0x4, 0x110, false }, { 0x8, 0x111, true }, { 0x10, 0x111, false }, { 0x20, 0x112, true }, { 0x40, 0x112, false } };
     for (auto &b : buttons) if (f & b.flag) tt_user_on_pointer_button(w, b.button, b.down);
@@ -2330,9 +2503,60 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
     return TRUE;
 }
 static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti) { (void)h; memset((uint8_t *)ti + 4, 0, 40); return TRUE; }
-static WINAPI HWND tt_WindowFromPoint(POINT p) { (void)p; return active_hwnd; }
-static WINAPI HWND tt_ChildWindowFromPoint(HWND h, POINT p) { (void)p; return h; }
-static WINAPI HWND tt_RealChildWindowFromPoint(HWND h, POINT p) { (void)p; return h; }
+/* hit-testing: window rects are screen coordinates for top-level windows and parent-client ones for children */
+static bool pt_in(const RECT &r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
+static bool is_groupbox(tt_window *w)
+{
+    static const WCHAR button[] = { 'B', 'u', 't', 't', 'o', 'n', 0 };
+    return w->cls && !wcscmp_ci(w->cls->name, button) && (w->style & 0xF) == 7 /* BS_GROUPBOX */;
+}
+static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
+{
+    tt_window *p = tt_window_get(parent);
+    if (!p) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    RECT cr = { 0, 0, p->client.right - p->client.left, p->client.bottom - p->client.top };
+    if (!pt_in(cr, pt)) return NULL;
+    std::vector<HWND> kids;
+    pthread_mutex_lock(&win_lock); sorted_children(parent, kids); pthread_mutex_unlock(&win_lock);
+    for (HWND k : kids) {
+        tt_window *c = tt_window_get(k);
+        if (!c) continue;
+        if ((flags & 1 /* CWP_SKIPINVISIBLE */) && !c->visible) continue;
+        if ((flags & 2 /* CWP_SKIPDISABLED */) && !c->enabled) continue;
+        if ((flags & 4 /* CWP_SKIPTRANSPARENT */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) continue;
+        if (real && is_groupbox(c)) continue;
+        if (pt_in(c->rect, pt)) return k;
+    }
+    return parent;
+}
+static HWND window_from_point(POINT pt)
+{
+    std::vector<HWND> tops;
+    pthread_mutex_lock(&win_lock); sorted_children(NULL, tops); pthread_mutex_unlock(&win_lock);
+    for (HWND h : tops) {
+        tt_window *w = tt_window_get(h);
+        if (!w || !w->visible || w->minimized || !pt_in(w->rect, pt)) continue;
+        if ((w->exstyle & 0x20 /* WS_EX_TRANSPARENT */) && (w->exstyle & 0x80000 /* WS_EX_LAYERED */)) continue;   /* click-through */
+        HWND cur = h;
+        for (;;) {                                         /* the deepest visible, enabled child under the point */
+            tt_window *cw = tt_window_get(cur);
+            LONG ox, oy; client_origin(cw, &ox, &oy);
+            POINT cp = { pt.x - ox, pt.y - oy };
+            HWND next = NULL;
+            std::vector<HWND> kids;
+            pthread_mutex_lock(&win_lock); sorted_children(cur, kids); pthread_mutex_unlock(&win_lock);
+            for (HWND k : kids) { tt_window *c = tt_window_get(k); if (c && c->visible && pt_in(c->rect, cp)) { next = c->enabled ? k : NULL; break; } }
+            if (!next) break;
+            cur = next;
+        }
+        return cur;
+    }
+    return NULL;
+}
+static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point(p); }
+static WINAPI HWND tt_ChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 0, false); }
+static WINAPI HWND tt_ChildWindowFromPointEx(HWND h, POINT p, UINT f) { return child_from_point(h, p, f, false); }
+static WINAPI HWND tt_RealChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 1, true); }
 static WINAPI BOOL tt_OffsetRect(RECT *r, int dx, int dy) { OffsetRect_(r, dx, dy); return TRUE; }
 static WINAPI BOOL tt_SetRect(RECT *r, int a, int b, int c, int d) { *r = (RECT){ a, b, c, d }; return TRUE; }
 static WINAPI BOOL tt_SetRectEmpty(RECT *r) { memset(r, 0, sizeof *r); return TRUE; }
@@ -2372,7 +2596,7 @@ TT_EXPORTS("user32", user32,
     TT_X(DrawIcon), TT_X(CopyImage), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
     TT_X(IsWindowVisible), TT_X(IsWindowEnabled), TT_X(EnableWindow), TT_X(IsIconic), TT_X(IsZoomed), TT_X(IsWindowUnicode), TT_X(IsChild),
     TT_X(GetParent), TT_X(GetAncestor), TT_X(SetParent), TT_X(GetDesktopWindow), TT_X(GetShellWindow), TT_X(GetWindow), TT_X(GetTopWindow),
-    TT_X(GetLastActivePopup), TT_X(GetWindowThreadProcessId), TT_X(FindWindowW), TT_X(FindWindowA), TT_X(FindWindowExW), TT_X(EnumWindows),
+    TT_X(GetLastActivePopup), TT_X(GetWindowThreadProcessId), TT_X(FindWindowW), TT_X(FindWindowA), TT_X(FindWindowExW), TT_X(FindWindowExA), TT_X(EnumWindows),
     TT_X(EnumThreadWindows), TT_X(EnumChildWindows),
     TT_X(SetWindowTextW), TT_X(SetWindowTextA), TT_X(GetWindowTextW), TT_X(GetWindowTextA), TT_X(GetWindowTextLengthW), TT_X(GetWindowTextLengthA),
     TT_X(GetWindowRect), TT_X(GetClientRect), TT_X(ClientToScreen), TT_X(ScreenToClient), TT_X(MapWindowPoints),
@@ -2416,7 +2640,7 @@ TT_EXPORTS("user32", user32,
     TT_X(AllowSetForegroundWindow), TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
     TT_X(WaitForInputIdle), TT_X(GetLastInputInfo),
     TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW), TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA),
-    TT_X(SetLayeredWindowAttributes), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo), TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint),
+    TT_X(SetLayeredWindowAttributes), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo), TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint), TT_X(ChildWindowFromPointEx),
     TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect), TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect),
     TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect), TT_X(CharLowerBuffW), TT_X(CharUpperBuffW), TT_X(CharNextW),
     TT_X(CharNextA), TT_X(CharPrevA), TT_X(IsCharAlphaW), TT_X(IsCharAlphaNumericW), TT_X(IsCharUpperW), TT_X(IsCharLowerW))

@@ -1,0 +1,183 @@
+/* Window hierarchy and hit-testing (src/user32.cpp): EnumWindows/EnumChildWindows/EnumThreadWindows in
+ * z-order, FindWindow(Ex) with parents, HWND_MESSAGE and "after", WindowFromPoint and
+ * ChildWindowFromPoint(Ex)/RealChildWindowFromPoint, GetLastActivePopup, TrackMouseEvent (leave and
+ * hover) and SendInput routing to the window under the cursor. Headless: rectangles are virtual. */
+#include <stdio.h>
+#include <windows.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static HWND A, B, M, C1, C2, G, D, GB, P;
+static HWND seen[64]; static int nseen;
+static BOOL CALLBACK collect(HWND h, LPARAM lp) { if (nseen < 64) seen[nseen++] = h; return lp ? (nseen < (int)lp) : TRUE; }
+static int pos(HWND h) { for (int i = 0; i < nseen; i++) if (seen[i] == h) return i; return -1; }
+
+static int msg_waiting(HWND h, UINT msg, int ms, MSG *out)
+{
+    DWORD end = GetTickCount() + (DWORD)ms;
+    MSG m;
+    do {
+        while (PeekMessageA(&m, h, 0, 0, PM_REMOVE)) { if (m.message == msg) { if (out) *out = m; return 1; } DispatchMessageA(&m); }
+        Sleep(10);
+    } while ((int)(end - GetTickCount()) > 0);
+    return 0;
+}
+static void flush(void) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); }   /* dispatching validates WM_PAINT */
+static DWORD WINAPI no_windows(void *arg) { (void)arg; return 0; }
+
+static void create(void)
+{
+    WNDCLASSA wc = { 0, DefWindowProcA, 0, 0, GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, "WinHierTest" };
+    RegisterClassA(&wc);
+    WNDCLASSA mc = wc; mc.lpszClassName = "WinHierMsgOnly";
+    RegisterClassA(&mc);
+    A = CreateWindowExA(0, "WinHierTest", "A", WS_POPUP | WS_VISIBLE, 100, 100, 300, 200, NULL, NULL, NULL, NULL);
+    B = CreateWindowExA(0, "WinHierTest", "B", WS_POPUP | WS_VISIBLE, 350, 250, 200, 200, NULL, NULL, NULL, NULL);   /* overlaps A's corner, on top */
+    M = CreateWindowExA(0, "WinHierMsgOnly", "M", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    C1 = CreateWindowExA(0, "static", "c1", WS_CHILD | WS_VISIBLE, 10, 10, 100, 80, A, (HMENU)1, NULL, NULL);
+    G = CreateWindowExA(0, "static", "g", WS_CHILD | WS_VISIBLE, 5, 5, 20, 20, C1, (HMENU)2, NULL, NULL);
+    C2 = CreateWindowExA(0, "static", "c2", WS_CHILD | WS_VISIBLE, 150, 10, 100, 80, A, (HMENU)3, NULL, NULL);
+    D = CreateWindowExA(0, "static", "d", WS_CHILD | WS_VISIBLE | WS_DISABLED, 10, 100, 50, 50, A, (HMENU)4, NULL, NULL);
+    GB = CreateWindowExA(0, "button", "group", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 100, 100, 80, 60, A, (HMENU)5, NULL, NULL);
+    CHECK(A && B && M && C1 && G && C2 && D && GB);
+    EnableWindow(D, FALSE);
+}
+
+static void test_enum(void)
+{
+    nseen = 0;
+    CHECK(EnumWindows(collect, 0));
+    CHECK(pos(A) >= 0 && pos(B) >= 0 && pos(B) < pos(A));          /* the newer window is on top */
+    CHECK(pos(M) < 0 && pos(C1) < 0);                               /* no message-only or child windows */
+    nseen = 0;
+    CHECK(!EnumWindows(collect, 1) && nseen == 1);                  /* the callback stops it */
+    nseen = 0;
+    CHECK(EnumChildWindows(A, collect, 0));
+    CHECK(nseen == 5 && seen[0] == C1 && seen[1] == G && seen[2] == C2 && seen[3] == D && seen[4] == GB);   /* depth-first */
+    nseen = 0;
+    CHECK(EnumChildWindows(C1, collect, 0) && nseen == 1 && seen[0] == G);
+    SetLastError(0xdeadbeef);
+    CHECK(!EnumChildWindows((HWND)0x7654, collect, 0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    nseen = 0;
+    CHECK(EnumThreadWindows(GetCurrentThreadId(), collect, 0));
+    CHECK(pos(A) >= 0 && pos(B) >= 0 && pos(M) >= 0 && pos(C1) < 0);
+    DWORD tid; HANDLE t = CreateThread(NULL, 0, no_windows, NULL, 0, &tid);
+    nseen = 0;
+    CHECK(!EnumThreadWindows(tid, collect, 0) && nseen == 0);       /* no windows: FALSE */
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+
+    CHECK(FindWindowExA(A, NULL, "static", NULL) == C1);
+    CHECK(FindWindowExA(A, C1, "static", NULL) == C2);
+    CHECK(FindWindowExA(A, C2, "static", NULL) == D);
+    CHECK(FindWindowExA(A, NULL, NULL, "group") == GB);
+    CHECK(FindWindowExW(A, NULL, L"static", L"c2") == C2);
+    CHECK(FindWindowExA(A, D, "static", NULL) == NULL);
+    CHECK(FindWindowExA(HWND_MESSAGE, NULL, "WinHierMsgOnly", NULL) == M);
+    CHECK(FindWindowA("WinHierMsgOnly", NULL) == NULL);             /* message-only windows are not top-level */
+    CHECK(FindWindowA("WinHierTest", "A") == A);
+    CHECK(FindWindowExA(NULL, B, "WinHierTest", NULL) == A);        /* after B in z-order */
+    CHECK(FindWindowExA(GetDesktopWindow(), NULL, "WinHierTest", "B") == B);
+    CHECK(FindWindowA("NoSuchClassAnywhere", NULL) == NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(FindWindowExA((HWND)0x7654, NULL, NULL, NULL) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+}
+
+static void test_points(void)
+{
+    POINT p;
+    p.x = 390; p.y = 280; CHECK(WindowFromPoint(p) == B);           /* overlapping: the top one */
+    p.x = 105; p.y = 105; CHECK(WindowFromPoint(p) == A);
+    p.x = 100 + 10 + 50; p.y = 100 + 10 + 50; CHECK(WindowFromPoint(p) == C1);
+    p.x = 100 + 10 + 5 + 3; p.y = 100 + 10 + 5 + 3; CHECK(WindowFromPoint(p) == G);   /* the deepest child */
+    p.x = 100 + 10 + 20; p.y = 100 + 100 + 20; CHECK(WindowFromPoint(p) == A);        /* a disabled child is skipped */
+    p.x = 50; p.y = 50; CHECK(WindowFromPoint(p) == NULL);
+    ShowWindow(B, SW_HIDE);
+    p.x = 390; p.y = 280; CHECK(WindowFromPoint(p) == A);           /* hidden windows are skipped (A spans x 100..399) */
+    ShowWindow(B, SW_SHOWNA);
+
+    p.x = 20; p.y = 110; CHECK(ChildWindowFromPoint(A, p) == D);    /* client coordinates, no skipping */
+    CHECK(ChildWindowFromPointEx(A, p, CWP_SKIPDISABLED) == A);
+    CHECK(ChildWindowFromPointEx(A, p, CWP_ALL) == D);
+    p.x = 120; p.y = 120;
+    CHECK(ChildWindowFromPoint(A, p) == GB);
+    CHECK(RealChildWindowFromPoint(A, p) == A);                     /* group boxes are transparent */
+    p.x = 280; p.y = 150; CHECK(ChildWindowFromPoint(A, p) == A);   /* client area, no child */
+    p.x = 400; p.y = 10; CHECK(ChildWindowFromPoint(A, p) == NULL); /* outside the client area */
+    ShowWindow(C2, SW_HIDE);
+    p.x = 160; p.y = 20;
+    CHECK(ChildWindowFromPoint(A, p) == C2 && ChildWindowFromPointEx(A, p, CWP_SKIPINVISIBLE) == A);
+    ShowWindow(C2, SW_SHOWNA);
+    SetLastError(0xdeadbeef);
+    CHECK(ChildWindowFromPoint((HWND)0x7654, p) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+    CHECK(GetLastActivePopup(A) == A);
+    P = CreateWindowExA(0, "WinHierTest", "owned", WS_POPUP | WS_VISIBLE, 600, 600, 50, 50, A, NULL, NULL, NULL);
+    CHECK(GetLastActivePopup(A) == P);
+    SetLastError(0xdeadbeef);
+    CHECK(GetLastActivePopup((HWND)0x7654) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    DestroyWindow(P);
+}
+
+static void test_track(void)
+{
+    TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, A, 0 };
+    MSG m;
+    SetCursorPos(380, 120);                                         /* inside A, nothing above */
+    flush();
+    TRACKMOUSEEVENT bad = t; bad.cbSize = 8;
+    SetLastError(0xdeadbeef);
+    CHECK(!TrackMouseEvent(&bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+    bad = t; bad.hwndTrack = (HWND)0x7654;
+    SetLastError(0xdeadbeef);
+    CHECK(!TrackMouseEvent(&bad) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(TrackMouseEvent(&t));
+    CHECK(!msg_waiting(A, WM_MOUSELEAVE, 100, NULL));               /* still inside */
+    TRACKMOUSEEVENT q = { sizeof q, TME_QUERY };
+    CHECK(TrackMouseEvent(&q) && q.dwFlags == TME_LEAVE && q.hwndTrack == A);
+    SetCursorPos(20, 20);                                           /* outside every window */
+    CHECK(msg_waiting(A, WM_MOUSELEAVE, 500, NULL));
+    q.dwFlags = TME_QUERY;
+    CHECK(TrackMouseEvent(&q) && q.dwFlags == 0);
+    CHECK(TrackMouseEvent(&t));                                     /* asked while outside: posted at once */
+    CHECK(msg_waiting(A, WM_MOUSELEAVE, 200, NULL));
+    /* moving onto a child counts as leaving the parent */
+    SetCursorPos(380, 120);
+    CHECK(TrackMouseEvent(&t));
+    SetCursorPos(160, 160);                                         /* over C1 */
+    CHECK(msg_waiting(A, WM_MOUSELEAVE, 500, NULL));
+
+    /* hover */
+    SetCursorPos(380, 120);
+    flush();
+    TRACKMOUSEEVENT h = { sizeof h, TME_HOVER, A, 50 };
+    CHECK(TrackMouseEvent(&h));
+    CHECK(msg_waiting(A, WM_MOUSEHOVER, 1000, &m));
+    CHECK(LOWORD(m.lParam) == 380 - 100 && HIWORD(m.lParam) == 20);  /* client coordinates */
+    h.dwHoverTime = 300;
+    CHECK(TrackMouseEvent(&h));
+    TRACKMOUSEEVENT c = { sizeof c, TME_HOVER | TME_CANCEL, A, 0 };
+    CHECK(TrackMouseEvent(&c));
+    CHECK(!msg_waiting(A, WM_MOUSEHOVER, 500, NULL));               /* cancelled */
+
+    /* injected motion goes to the window under the cursor and leaves A */
+    flush();
+    CHECK(TrackMouseEvent(&t));
+    INPUT in = { 0 };
+    in.type = INPUT_MOUSE; in.mi.dx = 40; in.mi.dy = 150; in.mi.dwFlags = MOUSEEVENTF_MOVE;   /* (420, 270): over B */
+    CHECK(SendInput(1, &in, sizeof in) == 1);
+    CHECK(msg_waiting(B, WM_MOUSEMOVE, 500, &m));
+    CHECK(LOWORD(m.lParam) == 420 - 350 && HIWORD(m.lParam) == 270 - 250);
+    CHECK(msg_waiting(A, WM_MOUSELEAVE, 500, NULL));
+}
+
+int main(void)
+{
+    create();
+    test_enum();
+    test_points();
+    test_track();
+    DestroyWindow(A); DestroyWindow(B); DestroyWindow(M);
+    if (!fails) printf("WINHIER OK\n");
+    return fails;
+}
