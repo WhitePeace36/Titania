@@ -328,6 +328,24 @@ static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const cha
     return (DWORD)r - 1;
 }
 
+/* NeedCurrentDirectoryForExePath: whether CreateProcess/SearchPath may look in the current directory
+ * for this executable name: always for names with a backslash, otherwise unless the
+ * NoDefaultCurrentDirectoryInExePath variable exists (Node's child_process asks) */
+static WINAPI BOOL tt_NeedCurrentDirectoryForExePathW(const WCHAR *name)
+{
+    typedef DWORD (WINAPI *gev_fn)(const WCHAR *, WCHAR *, DWORD);
+    K32(gev, gev_fn, "GetEnvironmentVariableW");
+    if (name) for (const WCHAR *p = name; *p; p++) if (*p == '\\') return TRUE;
+    static const WCHAR var[] = { 'N','o','D','e','f','a','u','l','t','C','u','r','r','e','n','t','D','i','r','e','c','t','o','r','y','I','n','E','x','e','P','a','t','h',0 };
+    WCHAR one[1];
+    return !(gev && gev(var, one, 0));
+}
+static WINAPI BOOL tt_NeedCurrentDirectoryForExePathA(const char *name)
+{
+    if (name && strchr(name, '\\')) return TRUE;
+    return tt_NeedCurrentDirectoryForExePathW(nullptr);
+}
+
 extern void *tt_dll_dir_add(const char *unix_dir);
 extern bool tt_dll_dir_remove(void *cookie);
 static WINAPI void *tt_AddDllDirectory(const WCHAR *dir)
@@ -1556,7 +1574,7 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(DeleteProcThreadAttributeList), TT_X(HeapQueryInformation), TT_X(PowerCreateRequest), TT_X(PowerSetRequest),
     TT_X(PowerClearRequest), TT_X(GetUserGeoID), TT_X(GetGeoInfoW), TT_X(GetUserDefaultGeoName), TT_X(GetConsoleProcessList),
     TT_X(CreateHardLinkW), TT_X(CreateHardLinkA), TT_X(CreateSymbolicLinkW), TT_X(CreateSymbolicLinkA),
-    TT_X(GetLogicalDriveStringsW), TT_X(GetLogicalDriveStringsA), TT_X(SearchPathW), TT_X(SearchPathA), TT_X(AddDllDirectory),
+    TT_X(GetLogicalDriveStringsW), TT_X(GetLogicalDriveStringsA), TT_X(SearchPathW), TT_X(SearchPathA), TT_X(NeedCurrentDirectoryForExePathW), TT_X(NeedCurrentDirectoryForExePathA), TT_X(AddDllDirectory),
     TT_X(RemoveDllDirectory), TT_X(SetDefaultDllDirectories), TT_X(SetDllDirectoryW), TT_X(SetDllDirectoryA), TT_X(GetDllDirectoryW),
     TT_X(CreateToolhelp32Snapshot), TT_X(Process32FirstW), TT_X(Process32NextW), TT_X(Process32First), TT_X(Process32Next),
     TT_X(Module32FirstW), TT_X(Module32NextW), TT_X(Module32First), TT_X(Module32Next), TT_X(Thread32First), TT_X(Thread32Next),

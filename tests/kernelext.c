@@ -530,6 +530,13 @@ int main(int argc, char **argv)
         size = 64;
         CHECK(GetApplicationRestartSettings(GetCurrentProcess(), cmd, &size, &flags) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
     }
+    /* NeedCurrentDirectoryForExePath (Unity Hub / Node child_process) */
+    SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", NULL);
+    CHECK(NeedCurrentDirectoryForExePathW(L"cmd.exe") && NeedCurrentDirectoryForExePathA("cmd.exe"));
+    CHECK(SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L""));
+    CHECK(!NeedCurrentDirectoryForExePathW(L"cmd.exe") && !NeedCurrentDirectoryForExePathA("cmd.exe"));   /* the variable exists (even empty) */
+    CHECK(NeedCurrentDirectoryForExePathW(L".\\cmd.exe") && NeedCurrentDirectoryForExePathA("sub\\cmd.exe"));   /* a path: always */
+    SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", NULL);
     /* SetHandleCount: Win32 has no limit (Unigine Heaven calls it) */
     CHECK(SetHandleCount(20) == 20 && SetHandleCount(255) == 255);
     if (!fails) printf("KERNELEXT OK\n");
