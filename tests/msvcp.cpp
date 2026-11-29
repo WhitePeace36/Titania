@@ -1163,6 +1163,20 @@ __asm__(".globl __chkstk\n__chkstk:\n\tpushq %rcx\n\tpushq %rax\n\tleaq 24(%rsp)
 struct _Mbstatet { unsigned long _Wchar; unsigned short _Byte, _State; };
 struct _Ctypevec { unsigned long _Page; const short *_Table; int _Delfl; wchar_t *_LocaleName; };
 struct _Cvtvec { unsigned int _Page, _Mbcurmax; int _Isclocale; unsigned char _Isleadbyte[32]; };
+struct _Collvec { unsigned int _Page; wchar_t *_LocaleName; };
+extern "C" {
+char *__cdecl setlocale(int, const char *);
+__declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long (__stdcall *)(void *), void *, unsigned long, unsigned long *);
+__declspec(dllimport) _Collvec __cdecl _Getcoll();
+__declspec(dllimport) int __cdecl _Getdateorder();
+__declspec(dllimport) int __cdecl _Strcoll(const char *, const char *, const char *, const char *, const _Collvec *);
+__declspec(dllimport) int __cdecl _Wcscoll(const wchar_t *, const wchar_t *, const wchar_t *, const wchar_t *, const _Collvec *);
+__declspec(dllimport) size_t __cdecl _Strxfrm(char *, char *, const char *, const char *, const _Collvec *);
+__declspec(dllimport) size_t __cdecl _Wcsxfrm(wchar_t *, wchar_t *, const wchar_t *, const wchar_t *, const _Collvec *);
+__declspec(dllimport) int __cdecl _Mbrtowc(wchar_t *, const char *, size_t, _Mbstatet *, const _Cvtvec *);
+__declspec(dllimport) int __cdecl _Wcrtomb(char *, wchar_t, _Mbstatet *, const _Cvtvec *);
+__declspec(dllimport) wchar_t __cdecl _Towupper(wchar_t, const _Ctypevec *);
+}
 struct _iobuf;
 static void test_locale();
 static void test_ios_base();
@@ -1635,6 +1649,8 @@ struct my_ostream : std::ostream {
 };
 #define OUT(b) (b).out
 
+static volatile int other_saw_c;
+static unsigned long __stdcall locale_thread(void *) { other_saw_c = !strcmp(setlocale(0, nullptr), "C"); return 0; }
 static void test_locale()
 {
     using std::locale;
@@ -1667,11 +1683,57 @@ static void test_locale()
         free((void *)ct._Table);
         li._Addcats(4, "C");
         CHECK(!strcmp(li._Getname(), "C"));
-        li._Addcats(4, "German");                         /* an unknown name poisons it */
+        li._Addcats(4, "German");                         /* monetary from another locale: a composite name */
+        CHECK(!strcmp(li._Getname(), "LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=German_Germany.utf8;LC_NUMERIC=C;LC_TIME=C"));
+        li._Addcats(4, "Klingon");                        /* an unknown name poisons it */
         CHECK(!strcmp(li._Getname(), "*"));
     }
     { std::_Locinfo bad("Klingon_Qo'noS.1252"); CHECK(!strcmp(bad._Getname(), "*")); }   /* the headers throw "bad locale name" */
-    { std::_Locinfo user(""); CHECK(!strcmp(user._Getname(), "C")); }
+    { std::_Locinfo user(""); CHECK(!strcmp(user._Getname(), "English_United States.utf8")); }   /* TITANIA_LOCALE=en-US */
+    /* a named locale: _Locinfo switches this thread's C runtime locale until it goes */
+    {
+        std::_Locinfo de("de-DE");
+        CHECK(!strcmp(de._Getname(), "de-DE") && !strcmp(setlocale(0, nullptr), "de-DE"));
+        CHECK(strstr(de._Getdays(), ":Sonntag:") && strstr(de._Getmonths(), ":M\xc3\xa4rz") && de._Getdateorder() == 1 && _Getdateorder() == 1);
+        void *t = CreateThread(nullptr, 0, locale_thread, nullptr, 0, nullptr);
+        WaitForSingleObject(t, 0xFFFFFFFF); CloseHandle(t);
+        CHECK(other_saw_c);                                /* other threads keep their locale */
+        std::_Cvtvec cv = de._Getcvt();
+        CHECK(cv._Page == 65001 && cv._Mbcurmax == 4 && cv._Isclocale == 0 && (cv._Isleadbyte[0xC3 >> 3] & (1 << (0xC3 & 7))));
+        _Mbstatet st = {}; wchar_t w = 0; char mb[4];
+        CHECK(_Mbrtowc(&w, "\xc3\xa4", 2, &st, &cv) == 2 && w == 0xe4);
+        CHECK(_Mbrtowc(&w, "\xe2\x82", 2, &st, &cv) == -2 && _Mbrtowc(&w, "\xac", 1, &st, &cv) == 1 && w == 0x20ac);   /* across calls */
+        CHECK(_Mbrtowc(&w, "\xa4", 1, &st, &cv) == -1);
+        CHECK(_Wcrtomb(mb, 0x20ac, &st, &cv) == 3 && !memcmp(mb, "\xe2\x82\xac", 3));
+        std::_Ctypevec ct = de._Getctype();
+        CHECK(ct._Page == 65001 && _Towupper(0xe9, &ct) == 0xc9 && _Towupper('q', &ct) == 'Q');
+        free((void *)ct._Table); free(ct._LocaleName);
+        _Collvec co = _Getcoll();
+        CHECK(co._LocaleName && co._LocaleName[0] == 'd' && co._LocaleName[2] == '-');
+        const char *a = "a", *B = "B", *ae = "\xc3\xa4", *b = "b";
+        CHECK(_Strcoll(a, a + 1, B, B + 1, &co) < 0 && _Strcoll(ae, ae + 2, b, b + 1, &co) < 0);
+        static const wchar_t wae[] = L"\x00e4", wb[] = L"b", wapple[] = L"apple";
+        CHECK(_Wcscoll(wae, wae + 1, wb, wb + 1, &co) < 0);
+        _Collvec cc = { 0, nullptr };
+        CHECK(_Strcoll(a, a + 1, B, B + 1, &cc) > 0);     /* "C": by code unit */
+        char k1[64], k2[64]; const char *s1 = "apple", *s2 = "Banana";
+        size_t n1 = _Strxfrm(k1, k1 + 64, s1, s1 + 5, &co), n2 = _Strxfrm(k2, k2 + 64, s2, s2 + 6, &co);
+        CHECK(n1 > 5 && n1 < 64 && n2 < 64 && !k1[n1 - 1] && strcmp(k1, k2) < 0 && _Strxfrm(k1, k1 + 2, s1, s1 + 5, &co) == n1);
+        wchar_t wk[64]; CHECK(_Wcsxfrm(wk, wk + 64, wapple, wapple + 5, &co) == n1 && wk[0] == (unsigned char)k1[0]);
+        CHECK(_Strxfrm(k1, k1 + 64, s1, s1 + 5, &cc) == 5 && !memcmp(k1, "apple", 5));
+        free(co._LocaleName);
+    }
+    CHECK(!strcmp(setlocale(0, nullptr), "C"));            /* restored */
+    {
+        /* std::locale("de-DE") as the headers build it */
+        locale::_Locimp *imp = locale::_Locimp::_New_Locimp(false);
+        { std::_Locinfo li("de-DE"); locale::_Locimp::_Makeloc(li, 0x3f, imp, nullptr); }
+        locale de(imp);
+        CHECK(!strcmp(de.c_str(), "de-DE") && de._Getfacet(std::numpunct<char>::id) != nullptr);
+        const std::ctype<wchar_t> &wct = std::use_facet<std::ctype<wchar_t>>(de);
+        CHECK(wct.toupper(0xe9) == 0xc9 && wct.toupper(L'a') == L'A');
+        CHECK(std::use_facet<std::ctype<wchar_t>>(locale::classic()).toupper(0xe9) == 0xe9);   /* "C": ASCII only */
+    }
     { std::_Locinfo cat(2, "C"); CHECK(!strcmp(cat._Getname(), "C")); }
     /* locale(const char *) as the headers build it: a fresh _Locimp filled by _Makeloc */
     {

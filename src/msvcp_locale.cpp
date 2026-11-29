@@ -7,12 +7,15 @@
  *
  * The STL headers inline much of this (use_facet, locale's copy and destruction, ctype::is), so every
  * object has the layout the headers read: _Locimp's facet vector, ctype's _Ctypevec table, and so on.
- * Only the "C" locale exists (also for ""): other names are "bad locale names", which the headers turn
- * into std::runtime_error. Its character classes and conversions are Windows' "C" locale's: bytes map
- * to U+0000..U+00FF, wide classification is Unicode, case mapping is ASCII-only.
+ * Named locales work as in Microsoft's STL: _Locinfo switches the C runtime to the name (for its own
+ * thread only, here) and the facets read the CRT's current locale. In "C", bytes map to U+0000..U+00FF
+ * and case mapping is ASCII-only; a named locale converts UTF-8 (Titania's ANSI page), maps Unicode
+ * case and collates linguistically. Wide classification is Unicode in both. Unknown names are "bad
+ * locale names", which the headers turn into std::runtime_error.
  */
 #ifdef __x86_64__
 #include "msvcp.h"
+#include "nls.h"
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -52,16 +55,31 @@ template <class C> static WINAPI const C *yarn_c_str(const yarn<C> *y) { return 
 template <class C> static WINAPI bool yarn_empty(const yarn<C> *y) { return !y->ptr; }
 
 /* ------------------------------------------------------------------ the C helpers */
+/* They describe the C runtime's current locale, which _Locinfo switches to the locale being built
+ * (as Microsoft's STL does): the "C" locale's tables and conversions, or a named locale's code page,
+ * Unicode case mapping and linguistic collation (CompareString on the locale's name). */
 namespace {
 /* Windows' "C" locale classification for bytes (_pctype) */
 const short *c_table() { return (const short *)MSVCP_API("msvcrt", "__pctype_func", const WORD *(CDECL *)(void))(); }
 constexpr int WEOF_ = 0xFFFF;
+constexpr int CRT_LC_COLLATE = 1, CRT_LC_CTYPE = 2, CRT_LC_TIME = 5;
+const char16_t *crt_locale_name(int cat) { return MSVCP_API("msvcrt", "___lc_locale_name_func", char16_t **(CDECL *)(void))()[cat]; }
+unsigned crt_codepage() { return MSVCP_API("msvcrt", "___lc_codepage_func", unsigned (CDECL *)(void))(); }
+char16_t *wdup(const char16_t *s)
+{
+    if (!s) return nullptr;
+    size_t n = slen(s) + 1;
+    char16_t *d = (char16_t *)crt_malloc(n * sizeof(char16_t));
+    if (d) memcpy(d, s, n * sizeof(char16_t));
+    return d;
+}
+const tt_nls_locale *nls_of(const char16_t *name) { return name ? tt_nls_from_name((const WCHAR *)name) : nullptr; }
 }
 struct collvec { uint32_t page; char16_t *name; };
 static WINAPI ctypevec *tt_Getctype(ctypevec *ret)
 {
-    ret->page = 0;
-    ret->name = nullptr;
+    ret->page = crt_codepage();
+    ret->name = wdup(crt_locale_name(CRT_LC_CTYPE));
     short *t = (short *)crt_malloc(256 * sizeof(short));
     if (t) { memcpy(t, c_table(), 256 * sizeof(short)); ret->table = t; ret->delfl = 1; }
     else { ret->table = c_table(); ret->delfl = 0; }
@@ -70,16 +88,42 @@ static WINAPI ctypevec *tt_Getctype(ctypevec *ret)
 static WINAPI cvtvec *tt_Getcvt(cvtvec *ret)
 {
     memset(ret, 0, sizeof *ret);
-    ret->mbcurmax = 1;
-    ret->isclocale = 1;
+    const char16_t *name = crt_locale_name(CRT_LC_CTYPE);
+    ret->isclocale = !name;
+    ret->page = name ? crt_codepage() : 0;
+    ret->mbcurmax = name ? (uint32_t)MSVCP_API("msvcrt", "___mb_cur_max_func", int (CDECL *)(void))() : 1;
+    if (name && ret->page == 65001) for (int b = 0xC2; b <= 0xF4; b++) ret->isleadbyte[b >> 3] |= (unsigned char)(1 << (b & 7));
     return ret;
 }
-static WINAPI collvec *tt_Getcoll(collvec *ret) { ret->page = 0; ret->name = nullptr; return ret; }
-static WINAPI int tt_Getdateorder(void) { return 2; /* time_base::mdy */ }
+static WINAPI collvec *tt_Getcoll(collvec *ret)
+{
+    ret->page = MSVCP_API("msvcrt", "___lc_collate_cp_func", unsigned (CDECL *)(void))();
+    ret->name = wdup(crt_locale_name(CRT_LC_COLLATE));
+    return ret;
+}
+/* time_base::dateorder from the LC_TIME locale's long date (LOCALE_ILDATE): mdy in "C" */
+static WINAPI int tt_Getdateorder(void)
+{
+    const tt_nls_locale *l = nls_of(crt_locale_name(CRT_LC_TIME));
+    if (!l) return 2;
+    WCHAR v = tt_nls_str(l, 0x22)[0];
+    return v == '1' ? 1 /* dmy */ : v == '2' ? 3 /* ymd */ : 2 /* mdy */;
+}
 static WINAPI int tt_Tolower(int c, const ctypevec *) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; }
 static WINAPI int tt_Toupper(int c, const ctypevec *) { return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c; }
-static WINAPI char16_t tt_Towlower(char16_t c, const ctypevec *) { return c >= 'A' && c <= 'Z' ? (char16_t)(c - 'A' + 'a') : c; }
-static WINAPI char16_t tt_Towupper(char16_t c, const ctypevec *) { return c >= 'a' && c <= 'z' ? (char16_t)(c - 'a' + 'A') : c; }
+/* ASCII only in "C", Unicode in a named locale */
+static char16_t wide_case(char16_t c, bool upper, const ctypevec *ct)
+{
+    if (c < 0x80 || !ct || !ct->name) {
+        if (upper) return c >= 'a' && c <= 'z' ? (char16_t)(c - 'a' + 'A') : c;
+        return c >= 'A' && c <= 'Z' ? (char16_t)(c - 'A' + 'a') : c;
+    }
+    WCHAR in = c, out = c;
+    tt_nls_case(nullptr, upper, &in, 1, &out, 1);
+    return (char16_t)out;
+}
+static WINAPI char16_t tt_Towlower(char16_t c, const ctypevec *ct) { return wide_case(c, false, ct); }
+static WINAPI char16_t tt_Towupper(char16_t c, const ctypevec *ct) { return wide_case(c, true, ct); }
 /* wide classification is Unicode (iswctype) */
 static WINAPI short tt_Getwctype(char16_t c, const ctypevec *)
 {
@@ -91,25 +135,53 @@ static WINAPI const char16_t *tt_Getwctypes(const char16_t *first, const char16_
     for (; first < last; first++) *dest++ = tt_Getwctype(*first, cv);
     return first;
 }
-/* bytes are code points U+0000..U+00FF in the "C" locale */
-static WINAPI int tt_Mbrtowc(char16_t *dst, const char *src, size_t n, mbstate *st, const cvtvec *)
+static int *crt_errno_ptr() { return MSVCP_API("msvcrt", "_errno", int *(CDECL *)(void))(); }
+/* bytes are code points U+0000..U+00FF in the "C" locale; UTF-8 (state across calls) in a named one */
+static WINAPI int tt_Mbrtowc(char16_t *dst, const char *src, size_t n, mbstate *st, const cvtvec *cv)
 {
-    (void)st;
-    if (!src) return 0;
+    if (!src) { if (st) st->state = 0; return 0; }
     if (!n) return -2;
-    char16_t c = (unsigned char)*src;
-    if (dst) *dst = c;
-    return c ? 1 : 0;
+    if (!cv || cv->isclocale || cv->page != 65001) {
+        char16_t c = (unsigned char)*src;
+        if (dst) *dst = c;
+        return c ? 1 : 0;
+    }
+    uint32_t cp = st ? st->wchar : 0;
+    int need = st ? st->state : 0, used = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    if (!need) {
+        unsigned char b = p[used++];
+        if (b < 0x80) { if (dst) *dst = b; return b ? 1 : 0; }
+        if (b < 0xC2 || b > 0xF4) { *crt_errno_ptr() = 42; return -1; }
+        need = b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : 1;
+        cp = b & (0x3F >> need);
+    }
+    for (; need && (size_t)used < n; used++, need--) {
+        if ((p[used] & 0xC0) != 0x80) { if (st) st->state = 0; *crt_errno_ptr() = 42; return -1; }
+        cp = cp << 6 | (p[used] & 0x3F);
+    }
+    if (need) { if (st) { st->wchar = cp; st->state = (uint16_t)need; } return -2; }
+    if (st) st->state = 0;
+    if (cp > 0xFFFF || (cp >= 0xD800 && cp <= 0xDFFF)) { *crt_errno_ptr() = 42; return -1; }
+    if (dst) *dst = (char16_t)cp;
+    return used;
 }
-static WINAPI int tt_Wcrtomb(char *dst, char16_t c, mbstate *st, const cvtvec *)
+static WINAPI int tt_Wcrtomb(char *dst, char16_t c, mbstate *st, const cvtvec *cv)
 {
     (void)st;
-    if (c > 0xFF) { *MSVCP_API("msvcrt", "_errno", int *(CDECL *)(void))() = 42; /* EILSEQ */ return -1; }
-    *dst = (char)c;
-    return 1;
+    if (!cv || cv->isclocale || cv->page != 65001) {
+        if (c > 0xFF) { *crt_errno_ptr() = 42; /* EILSEQ */ return -1; }
+        *dst = (char)c;
+        return 1;
+    }
+    if (c >= 0xD800 && c <= 0xDFFF) { *crt_errno_ptr() = 42; return -1; }
+    if (c < 0x80) { dst[0] = (char)c; return 1; }
+    if (c < 0x800) { dst[0] = (char)(0xC0 | c >> 6); dst[1] = (char)(0x80 | (c & 0x3F)); return 2; }
+    dst[0] = (char)(0xE0 | c >> 12); dst[1] = (char)(0x80 | ((c >> 6) & 0x3F)); dst[2] = (char)(0x80 | (c & 0x3F));
+    return 3;
 }
 static WINAPI int tt___Wcrtomb_lk(char *dst, char16_t c, mbstate *st, const cvtvec *cv) { return tt_Wcrtomb(dst, c, st, cv); }
-/* "C" collation: by code unit */
+/* "C" collation: by code unit; a named locale collates like CompareString(SORT_STRINGSORT) */
 template <class C> static int coll(const C *f1, const C *l1, const C *f2, const C *l2)
 {
     for (; f1 < l1 && f2 < l2; f1++, f2++) {
@@ -118,47 +190,126 @@ template <class C> static int coll(const C *f1, const C *l1, const C *f2, const 
     }
     return f1 < l1 ? 1 : f2 < l2 ? -1 : 0;
 }
-static WINAPI int tt_Strcoll(const char *f1, const char *l1, const char *f2, const char *l2, const collvec *) { return coll(f1, l1, f2, l2); }
-static WINAPI int tt_Wcscoll(const char16_t *f1, const char16_t *l1, const char16_t *f2, const char16_t *l2, const collvec *) { return coll(f1, l1, f2, l2); }
-/* the transformed string is the string itself; returns its length (copied only when it fits) */
-static WINAPI size_t tt_Strxfrm(char *d1, char *e1, const char *s2, const char *e2, const collvec *)
-{
-    size_t n = (size_t)(e2 - s2);
-    if (n <= (size_t)(e1 - d1)) memcpy(d1, s2, n);
-    return n;
+static const tt_nls_locale *coll_locale(const collvec *cv) { return nls_of(cv ? cv->name : crt_locale_name(CRT_LC_COLLATE)); }
+namespace {
+/* narrow text is UTF-8 (Titania's ANSI page) */
+struct wtext { std::u16string s; wtext(const char *f, const char *l) { int n = tt_utf8_to_utf16(f, (int)(l - f), nullptr, 0); if (n > 0) { s.resize((size_t)n); tt_utf8_to_utf16(f, (int)(l - f), (WCHAR *)s.data(), n); } } };
 }
-static WINAPI size_t tt_Wcsxfrm(char16_t *d1, char16_t *e1, const char16_t *s2, const char16_t *e2, const collvec *)
+static WINAPI int tt_Strcoll(const char *f1, const char *l1, const char *f2, const char *l2, const collvec *cv)
 {
+    const tt_nls_locale *l = coll_locale(cv);
+    if (!l) return coll(f1, l1, f2, l2);
+    wtext a(f1, l1), b(f2, l2);
+    return tt_nls_compare(l, 0x1000 /* SORT_STRINGSORT */, (const WCHAR *)a.s.data(), (int)a.s.size(), (const WCHAR *)b.s.data(), (int)b.s.size()) - 2;
+}
+static WINAPI int tt_Wcscoll(const char16_t *f1, const char16_t *l1, const char16_t *f2, const char16_t *l2, const collvec *cv)
+{
+    const tt_nls_locale *l = coll_locale(cv);
+    if (!l) return coll(f1, l1, f2, l2);
+    return tt_nls_compare(l, 0x1000, (const WCHAR *)f1, (int)(l1 - f1), (const WCHAR *)f2, (int)(l2 - f2)) - 2;
+}
+/* the transformed string: the string itself in "C", the LCMAP_SORTKEY bytes in a named locale (one per
+ * element for wchar_t); returns its size, written only when it fits */
+template <class C> static size_t xfrm(C *d1, C *e1, const WCHAR *s, int n, const tt_nls_locale *l)
+{
+    int need = tt_nls_sortkey(l, 0, s, n, nullptr, 0);
+    if (!need) return (size_t)-1;
+    if ((size_t)need <= (size_t)(e1 - d1)) {
+        std::string k((size_t)need, '\0');
+        tt_nls_sortkey(l, 0, s, n, (BYTE *)k.data(), need);
+        for (int i = 0; i < need; i++) d1[i] = (C)(unsigned char)k[i];
+    }
+    return (size_t)need;
+}
+static WINAPI size_t tt_Strxfrm(char *d1, char *e1, const char *s2, const char *e2, const collvec *cv)
+{
+    const tt_nls_locale *l = coll_locale(cv);
     size_t n = (size_t)(e2 - s2);
-    if (n <= (size_t)(e1 - d1)) memcpy(d1, s2, n * sizeof(char16_t));
-    return n;
+    if (!l) { if (n <= (size_t)(e1 - d1)) memcpy(d1, s2, n); return n; }
+    wtext w(s2, e2);
+    return xfrm(d1, e1, (const WCHAR *)w.s.data(), (int)w.s.size(), l);
+}
+static WINAPI size_t tt_Wcsxfrm(char16_t *d1, char16_t *e1, const char16_t *s2, const char16_t *e2, const collvec *cv)
+{
+    const tt_nls_locale *l = coll_locale(cv);
+    size_t n = (size_t)(e2 - s2);
+    if (!l) { if (n <= (size_t)(e1 - d1)) memcpy(d1, s2, n * sizeof(char16_t)); return n; }
+    return xfrm(d1, e1, (const WCHAR *)s2, (int)n, l);
 }
 
 /* ------------------------------------------------------------------ _Locinfo, _Timevec */
-namespace {
-const char C_DAYS[] = ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday";
-const char C_MONTHS[] = ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December";
-/* the names this runtime knows: "C", and "" (the user's default locale, which is "C" here) */
-const char *valid_name(const char *name) { return name && (!strcmp(name, "C") || !*name) ? "C" : nullptr; }
-template <size_t N> void widen_into(yarn<char16_t> *y, const char (&s)[N])
-{
-    char16_t w[N];
-    for (size_t i = 0; i < N; i++) w[i] = (unsigned char)s[i];
-    yarn_assign_str(y, w);
-}
-}
 struct timevec { void *ptr; };
+/* _Locinfo switches the C runtime to the locale it describes and restores the previous one when it
+ * goes, as Microsoft's STL does (xlocale.cpp, locale0.cpp); the getters read the CRT's current locale */
+namespace {
+template <class F> F crt_fn(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
+const char *crt_setlocale(int cat, const char *name) { return MSVCP_API("msvcrt", "setlocale", const char *(CDECL *)(int, const char *))(cat, name); }
+const char16_t *crt_wsetlocale(int cat, const char16_t *name) { return MSVCP_API("msvcrt", "_wsetlocale", const char16_t *(CDECL *)(int, const char16_t *))(cat, name); }
+void save_old_name(locinfo *li)
+{
+    /* _Oldlocname holds the wide name in a char _Yarn (Microsoft's ABI) */
+    const char16_t *w = crt_wsetlocale(0, nullptr);
+    yarn_tidy(&li->oldname);
+    if (w) { size_t n = (slen(w) + 1) * sizeof(char16_t); li->oldname.ptr = (char *)crt_malloc(n); if (li->oldname.ptr) memcpy(li->oldname.ptr, w, n); }
+}
+/* the switch stays in this thread: the outermost _Locinfo makes the CRT locale per-thread for its
+ * lifetime, so other threads never see it (Microsoft's STL switches the global locale) */
+__thread int locinfo_depth, locinfo_saved_mode;
+void enter_thread_locale()
+{
+    if (locinfo_depth++) return;
+    auto cfg = MSVCP_API("msvcrt", "_configthreadlocale", int (CDECL *)(int));
+    locinfo_saved_mode = cfg(1);
+}
+void leave_thread_locale()
+{
+    if (!locinfo_depth || --locinfo_depth) return;
+    if (locinfo_saved_mode == 2) MSVCP_API("msvcrt", "_configthreadlocale", int (CDECL *)(int))(2);
+}
+void bad_locale_name() { MSVCP_API("msvcp140", "?_Xruntime_error@std@@YAXPEBD@Z", void (WINAPI *)(const char *))("bad locale name"); }
+}
+static WINAPI locinfo *tt_Locinfo_Addcats_static(locinfo *li, int cat, const char *name)
+{
+    if (!name) bad_locale_name();
+    const char *old = nullptr;
+    if (name[0] != '*' || name[1]) {
+        if (cat == 0) old = crt_setlocale(0, nullptr);
+        else if (cat == M_ALL) old = crt_setlocale(0, name);
+        else {
+            /* Microsoft's STL then sets every category to the name (setlocale(LC_ALL, locname)), which
+             * defeats locale(loc, name, cat); here only the selected categories change */
+            bool ok = true;
+            for (int i = 1; i <= 5; i++) if (((1 << i) >> 1) & cat) ok = crt_setlocale(i, name) && ok;
+            old = ok ? crt_setlocale(0, nullptr) : nullptr;
+        }
+    }
+    if (!old) yarn_assign_str(&li->newname, "*");
+    else if (strcmp(yarn_c_str(&li->newname), "*")) yarn_assign_str(&li->newname, old);
+    return li;
+}
+static WINAPI locinfo *tt_Locinfo_Addcats(locinfo *li, int cat, const char *name) { return tt_Locinfo_Addcats_static(li, cat, name); }
 static WINAPI void tt_Locinfo_ctor_cat_static(locinfo *li, int cat, const char *name)
 {
-    (void)cat;
     yarn_ctor(&li->days); yarn_ctor(&li->months); yarn_ctor(&li->wdays); yarn_ctor(&li->wmonths);
     yarn_ctor(&li->oldname); yarn_ctor(&li->newname);
-    const char *v = valid_name(name);
-    yarn_assign_str(&li->newname, v ? v : "*");
+    enter_thread_locale();
+    save_old_name(li);
+    tt_Locinfo_Addcats_static(li, cat, name);
 }
-static WINAPI void tt_Locinfo_ctor_static(locinfo *li, const char *name) { tt_Locinfo_ctor_cat_static(li, M_ALL, name); }
+static WINAPI void tt_Locinfo_ctor_static(locinfo *li, const char *name)
+{
+    yarn_ctor(&li->days); yarn_ctor(&li->months); yarn_ctor(&li->wdays); yarn_ctor(&li->wmonths);
+    yarn_ctor(&li->oldname); yarn_ctor(&li->newname);
+    enter_thread_locale();
+    save_old_name(li);
+    if (name) name = crt_setlocale(0, name);
+    yarn_assign_str(&li->newname, name ? name : "*");
+}
 static WINAPI void tt_Locinfo_dtor_static(locinfo *li)
 {
+    static const char16_t empty[1] = { 0 };
+    crt_wsetlocale(0, li->oldname.ptr ? (const char16_t *)li->oldname.ptr : empty);
+    leave_thread_locale();
     yarn_dtor(&li->days); yarn_dtor(&li->months); yarn_dtor(&li->wdays); yarn_dtor(&li->wmonths);
     yarn_dtor(&li->oldname); yarn_dtor(&li->newname);
 }
@@ -167,7 +318,6 @@ static WINAPI locinfo *tt_Locinfo_ctor(locinfo *li, const char *name)
 {
     li->lock = 0;
     lock_locale();
-    if (!name) name = "*";
     tt_Locinfo_ctor_static(li, name);
     return li;
 }
@@ -176,26 +326,26 @@ static WINAPI locinfo *tt_Locinfo_ctor_cat(locinfo *li, int cat, const char *nam
 {
     li->lock = 0;
     lock_locale();
-    tt_Locinfo_ctor_cat_static(li, cat, name ? name : "*");
+    tt_Locinfo_ctor_cat_static(li, cat, name);
     return li;
 }
 static WINAPI void tt_Locinfo_dtor(locinfo *li) { tt_Locinfo_dtor_static(li); unlock_locale(); }
-/* adding categories of another locale: still "C" when that one is "C" */
-static WINAPI locinfo *tt_Locinfo_Addcats_static(locinfo *li, int cat, const char *name)
-{
-    if (cat && (!valid_name(name) || strcmp(yarn_c_str(&li->newname), "C"))) yarn_assign_str(&li->newname, "*");
-    return li;
-}
-static WINAPI locinfo *tt_Locinfo_Addcats(locinfo *li, int cat, const char *name) { return tt_Locinfo_Addcats_static(li, cat, name); }
 static WINAPI const char *tt_Locinfo_Getname(const locinfo *li) { return yarn_c_str(&li->newname); }
 static WINAPI ctypevec *tt_Locinfo_Getctype(const locinfo *, ctypevec *ret) { return tt_Getctype(ret); }
 static WINAPI cvtvec *tt_Locinfo_Getcvt(const locinfo *, cvtvec *ret) { return tt_Getcvt(ret); }
 static WINAPI collvec *tt_Locinfo_Getcoll(const locinfo *, collvec *ret) { return tt_Getcoll(ret); }
 static WINAPI int tt_Locinfo_Getdateorder(const locinfo *) { return tt_Getdateorder(); }
-static WINAPI const char *tt_Locinfo_Getdays(locinfo *li) { yarn_assign_str(&li->days, C_DAYS); return yarn_c_str(&li->days); }
-static WINAPI const char *tt_Locinfo_Getmonths(locinfo *li) { yarn_assign_str(&li->months, C_MONTHS); return yarn_c_str(&li->months); }
-static WINAPI const char16_t *tt_Locinfo_W_Getdays(locinfo *li) { widen_into(&li->wdays, C_DAYS); return yarn_c_str(&li->wdays); }
-static WINAPI const char16_t *tt_Locinfo_W_Getmonths(locinfo *li) { widen_into(&li->wmonths, C_MONTHS); return yarn_c_str(&li->wmonths); }
+/* the CRT's names (":Sun:Sunday:...") of the current LC_TIME, copied into the _Locinfo */
+template <class C> static const C *locinfo_names(yarn<C> *y, const char *fn)
+{
+    C *p = crt_fn<C *(CDECL *)(void)>(fn)();
+    if (p) { yarn_assign_str(y, p); crt_free(p); }
+    return yarn_c_str(y);
+}
+static WINAPI const char *tt_Locinfo_Getdays(locinfo *li) { return locinfo_names(&li->days, "_Getdays"); }
+static WINAPI const char *tt_Locinfo_Getmonths(locinfo *li) { return locinfo_names(&li->months, "_Getmonths"); }
+static WINAPI const char16_t *tt_Locinfo_W_Getdays(locinfo *li) { return locinfo_names(&li->wdays, "_W_Getdays"); }
+static WINAPI const char16_t *tt_Locinfo_W_Getmonths(locinfo *li) { return locinfo_names(&li->wmonths, "_W_Getmonths"); }
 static WINAPI const char *tt_Locinfo_Getfalse(const locinfo *) { return "false"; }
 static WINAPI const char *tt_Locinfo_Gettrue(const locinfo *) { return "true"; }
 static WINAPI void *tt_Locinfo_Getlconv(const locinfo *) { return api<void *(CDECL *)(void)>("msvcrt", "localeconv")(); }
@@ -399,6 +549,20 @@ locale_obj *locale_new_global()
 void locale_free(locale_obj *l) { if (l) { locale_destroy(l); crt_free(l); } }
 }
 
+/* a facet built from the named locale's data, as _Getcat does with _Locinfo(_Ploc->c_str()); "C" for
+ * unnamed ("*") locales and Titania's own fallbacks */
+namespace msvcp {
+facet *make_with_locinfo(const locale_obj *loc, facet *(*make)(const char *))
+{
+    const char *name = loc && loc->ptr ? yarn_c_str(&loc->ptr->name) : "C";
+    if (!*name || !strcmp(name, "*")) name = "C";
+    locinfo li;
+    tt_Locinfo_ctor_static(&li, name);
+    facet *f = make(name);
+    tt_Locinfo_dtor_static(&li);
+    return f;
+}
+}
 /* locale::_Getfacet, inline in the headers */
 static const facet *getfacet(const locale_obj *loc, size_t id)
 {
@@ -416,7 +580,7 @@ static const facet *use_facet_(const locale_obj *loc, locale_id *id, facet **cac
     const facet *f = getfacet(loc, i);
     if (!f) {
         if (!*cache) {
-            *cache = make(yarn_c_str(&loc->ptr->name));
+            *cache = make_with_locinfo(nullptr, make);   /* the "C" facet */
             if (*cache) facet_incref(*cache);
         }
         f = *cache;
@@ -495,8 +659,7 @@ static facet *make_ctype_char(const char *)
 }
 static WINAPI size_t tt_ctype_char_Getcat(const facet **pp, const locale_obj *loc)
 {
-    (void)loc;
-    if (pp && !*pp) *pp = make_ctype_char("C");
+    if (pp && !*pp) *pp = make_with_locinfo(loc, make_ctype_char);
     return CAT_CTYPE;
 }
 static facet *ctype_char_cache;
@@ -600,9 +763,9 @@ template <class C> static facet *make_ctype_wide(const char *)
     ctype_wide<C> *c = crt_new<ctype_wide<C>>();
     return c ? ctype_wide_ctor(c, 0) : nullptr;
 }
-template <class C> static WINAPI size_t ctype_wide_Getcat(const facet **pp, const locale_obj *)
+template <class C> static WINAPI size_t ctype_wide_Getcat(const facet **pp, const locale_obj *loc)
 {
-    if (pp && !*pp) *pp = make_ctype_wide<C>("C");
+    if (pp && !*pp) *pp = make_with_locinfo(loc, make_ctype_wide<C>);
     return CAT_CTYPE;
 }
 template <class C> static WINAPI bool ctype_wide_is_ch(const ctype_wide<C> *c, short m, C ch) { return vcall<bool>(c, CW_IS, m, ch); }
@@ -661,7 +824,7 @@ static WINAPI facet *tt_codecvt_char_ctor(facet *f, size_t refs) { return tt_cod
 static WINAPI facet *tt_codecvt_char_ctor_default(facet *f) { return tt_codecvt_char_ctor(f, 0); }
 static WINAPI void tt_codecvt_char_dtor(facet *) {}
 static facet *make_codecvt_char(const char *) { facet *f = crt_new<facet>(); return f ? tt_codecvt_char_ctor(f, 0) : nullptr; }
-static WINAPI size_t tt_codecvt_char_Getcat(const facet **pp, const locale_obj *) { if (pp && !*pp) *pp = make_codecvt_char("C"); return CAT_CTYPE; }
+static WINAPI size_t tt_codecvt_char_Getcat(const facet **pp, const locale_obj *loc) { if (pp && !*pp) *pp = make_with_locinfo(loc, make_codecvt_char); return CAT_CTYPE; }
 static WINAPI int tt_codecvt_char_in(const facet *f, mbstate *s, const char *f1, const char *l1, const char **m1, char *f2, char *l2, char **m2)
 { return vcall<int>(f, CC_IN, s, f1, l1, m1, f2, l2, m2); }
 static WINAPI int tt_codecvt_char_out(const facet *f, mbstate *s, const char *f1, const char *l1, const char **m1, char *f2, char *l2, char **m2)
@@ -737,7 +900,7 @@ template <class C> static WINAPI codecvt_wide<C> *codecvt_wide_ctor(codecvt_wide
 template <class C> static WINAPI codecvt_wide<C> *codecvt_wide_ctor_default(codecvt_wide<C> *c) { return codecvt_wide_ctor(c, 0); }
 template <class C> static WINAPI void codecvt_wide_dtor(codecvt_wide<C> *) {}
 template <class C> static facet *make_codecvt_wide(const char *) { codecvt_wide<C> *c = crt_new<codecvt_wide<C>>(); return c ? codecvt_wide_ctor(c, 0) : nullptr; }
-template <class C> static WINAPI size_t codecvt_wide_Getcat(const facet **pp, const locale_obj *) { if (pp && !*pp) *pp = make_codecvt_wide<C>("C"); return CAT_CTYPE; }
+template <class C> static WINAPI size_t codecvt_wide_Getcat(const facet **pp, const locale_obj *loc) { if (pp && !*pp) *pp = make_with_locinfo(loc, make_codecvt_wide<C>); return CAT_CTYPE; }
 template <class C> static WINAPI int codecvt_wide_in(const codecvt_wide<C> *f, mbstate *s, const char *f1, const char *l1, const char **m1, C *f2, C *l2, C **m2)
 { return vcall<int>(f, CC_IN, s, f1, l1, m1, f2, l2, m2); }
 template <class C> static WINAPI int codecvt_wide_out(const codecvt_wide<C> *f, mbstate *s, const C *f1, const C *l1, const C **m1, char *f2, char *l2, char **m2)
@@ -930,16 +1093,23 @@ template <class C> struct numpunct_class {
     static inline facet *cache;
 };
 MSVCP_RTTI_T(numpunct_c, numpunct_class<char>::rtti) MSVCP_RTTI_T(numpunct_w, numpunct_class<char16_t>::rtti) MSVCP_RTTI_T(numpunct_s, numpunct_class<uint16_t>::rtti)
-/* the "C" locale's punctuation, as numpunct<_Elem>::_Getcat makes it (defaults for '.' and ',') */
+/* the punctuation of the C runtime's current LC_NUMERIC (the locale a _Locinfo switched to), as
+ * numpunct<_Elem>::_Init reads it: '.' and ',' with no grouping in "C" */
 template <class C> static facet *make_numpunct(const char *)
 {
     numpunct_obj<C> *n = crt_new<numpunct_obj<C>>();
     if (!n) return nullptr;
     tt_facet_ctor(n, 0);
     n->vptr = vptr_of(numpunct_class<C>::rtti);
-    char *g = (char *)crt_malloc(1); g[0] = 0;
+    struct lconv_ { char *decimal_point, *thousands_sep, *grouping, *x[7]; char f[8]; char16_t *W_decimal_point, *W_thousands_sep; };
+    const lconv_ *lc = MSVCP_API("msvcrt", "localeconv", const lconv_ *(CDECL *)(void))();
+    bool named = MSVCP_API("msvcrt", "___lc_locale_name_func", char16_t **(CDECL *)(void))()[4] != nullptr;
+    const char *grp = named ? lc->grouping : "";
+    char *g = (char *)crt_malloc(strlen(grp) + 1); strcpy(g, grp);
     n->grouping = g;
-    n->dp = '.'; n->sep = ',';
+    if (!named) { n->dp = '.'; n->sep = ','; }
+    else if (kind_of<C>() == 0) { n->dp = lc->decimal_point[0]; n->sep = lc->thousands_sep[0]; }
+    else { n->dp = (C)lc->W_decimal_point[0]; n->sep = (C)lc->W_thousands_sep[0]; }
     n->falsename = dup_widened<C>("false");
     n->truename = dup_widened<C>("true");
     return n;

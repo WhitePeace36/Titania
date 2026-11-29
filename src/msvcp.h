@@ -131,6 +131,8 @@ inline void *cached_api(void **slot, const char *dll, const char *name)
 }
 #define MSVCP_API(dll, name, ...) ({ static void *slot_; (__VA_ARGS__)msvcp::cached_api(&slot_, dll, name); })
 /* the _Lockit locks (0 locale, 2 stream, ...) */
+struct locale_obj; struct facet;
+facet *make_with_locinfo(const locale_obj *loc, facet *(*make)(const char *));
 WINAPI void lockit_enter(int kind);
 WINAPI void lockit_leave(int kind);
 

@@ -1,5 +1,14 @@
 LIBRARY msvcp140.dll
 EXPORTS
+_Towupper
+_Wcrtomb
+_Mbrtowc
+_Wcsxfrm
+_Strxfrm
+_Wcscoll
+_Strcoll
+_Getdateorder
+_Getcoll
 ??0_Init_locks@std@@QEAA@XZ
 ??0_Lockit@std@@QEAA@H@Z
 ??0_Lockit@std@@QEAA@XZ
