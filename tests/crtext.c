@@ -204,6 +204,70 @@ int main(void)
         }
     }
 
+    /* ---- vcruntime140 (src/vcruntime.cpp): type_info, __unDName, std::exception data, RTTI null cases ---- */
+    {
+        HMODULE vc = LoadLibraryA("vcruntime140.dll");
+        CHECK(vc != NULL);
+        struct ti { const void *vt; char *und; char name[64]; };
+        struct exc { const char *what; char do_free; };
+        const char *(__cdecl *ti_name)(void *, void *) = (void *)GetProcAddress(vc, "__std_type_info_name");
+        void (__cdecl *ti_destroy)(void *) = (void *)GetProcAddress(vc, "__std_type_info_destroy_list");
+        int (__cdecl *ti_cmp)(const void *, const void *) = (void *)GetProcAddress(vc, "__std_type_info_compare");
+        size_t (__cdecl *ti_hash)(const void *) = (void *)GetProcAddress(vc, "__std_type_info_hash");
+        char *(__cdecl *undname)(char *, const char *, int, void *(__cdecl *)(size_t), void (__cdecl *)(void *), unsigned short) = (void *)GetProcAddress(vc, "__unDName");
+        void (__cdecl *exc_copy)(const struct exc *, struct exc *) = (void *)GetProcAddress(vc, "__std_exception_copy");
+        void (__cdecl *exc_destroy)(struct exc *) = (void *)GetProcAddress(vc, "__std_exception_destroy");
+        void *(__cdecl *cast_void)(void *) = (void *)GetProcAddress(vc, "__RTCastToVoid");
+        void *(__cdecl *dyn_cast)(void *, long, void *, void *, int) = (void *)GetProcAddress(vc, "__RTDynamicCast");
+        void (__cdecl *(__cdecl *set_unexp)(void (__cdecl *)(void)))(void) = (void *)GetProcAddress(vc, "set_unexpected");
+        HMODULE (__cdecl *vcrt_gmh)(const WCHAR *) = (void *)GetProcAddress(vc, "__vcrt_GetModuleHandleW");
+        CHECK(GetProcAddress(vc, "??_7type_info@@6B@") != NULL && GetProcAddress(vc, "__CxxFrameHandler3") != NULL);
+        CHECK(GetProcAddress(vc, "__no_such_vcruntime_export") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
+        if (ti_name && ti_destroy && ti_cmp && ti_hash && undname && exc_copy && exc_destroy && cast_void && dyn_cast && set_unexp && vcrt_gmh) {
+            struct ti a = { 0, 0, ".?AVFoo@ns@@" }, b = { 0, 0, ".?AUBar@@" }, t = { 0, 0, ".?AV?$vector@HV?$allocator@H@std@@@std@@" };
+            struct ti bad = { 0, 0, ".?AVbroken" }, a2 = { 0, 0, ".?AVFoo@ns@@" }, p = { 0, 0, ".?APEBD" }, i = { 0, 0, ".H" };
+            int list;
+            const char *n = ti_name(&a.und, &list);
+            CHECK(n && !strcmp(n, "class ns::Foo") && a.und == n && ti_name(&a.und, &list) == n);      /* cached */
+            CHECK(!strcmp(ti_name(&b.und, &list), "struct Bar"));
+            CHECK(!strcmp(ti_name(&t.und, &list), "class std::vector<int,class std::allocator<int> >"));
+            CHECK(!strcmp(ti_name(&p.und, &list), "char const *"));
+            CHECK(!strcmp(ti_name(&bad.und, &list), ".?AVbroken"));                          /* malformed: the decorated name */
+            CHECK(!strcmp(ti_name(&i.und, &list), ".H"));                                    /* not a type descriptor name */
+            CHECK(ti_name(NULL, &list) == NULL);
+            ti_destroy(&list);
+            CHECK(a.und == NULL && b.und == NULL && t.und == NULL);                           /* the names are gone */
+            CHECK(ti_cmp(&a.und, &a2.und) == 0 && ti_cmp(&a.und, &a.und) == 0 && ti_cmp(&a.und, &b.und) != 0);
+#ifdef _WIN64
+            unsigned long long h = 0xcbf29ce484222325ull; for (const char *c = a.name + 1; *c; c++) { h ^= (unsigned char)*c; h *= 0x100000001b3ull; }
+#else
+            unsigned h = 0x811c9dc5u; for (const char *c = a.name + 1; *c; c++) { h ^= (unsigned char)*c; h *= 0x01000193u; }
+#endif
+            CHECK(ti_hash(&a.und) == (size_t)h && ti_hash(&a.und) == ti_hash(&a2.und) && ti_hash(&a.und) != ti_hash(&b.und));
+            char ub[64], tiny[6];
+            CHECK(undname(ub, ".?AVFoo@ns@@", sizeof ub, NULL, NULL, 0) == ub && !strcmp(ub, "class ns::Foo"));
+            CHECK(undname(tiny, ".?AVFoo@ns@@", sizeof tiny, NULL, NULL, 0) == tiny && !strcmp(tiny, "class"));  /* truncated */
+            char *m = undname(NULL, ".?AUBar@@", 0, (void *(__cdecl *)(size_t))crt("malloc"), (void (__cdecl *)(void *))crt("free"), 0);
+            CHECK(m && !strcmp(m, "struct Bar")); ((void (__cdecl *)(void *))crt("free"))(m);
+            CHECK(undname(ub, NULL, sizeof ub, NULL, NULL, 0) == NULL);
+            CHECK(undname(NULL, ".?AUBar@@", 0, NULL, NULL, 0) == NULL);                      /* no buffer, no allocator */
+            struct exc src = { "message", 1 }, dst = { 0, 0 }, lit = { "literal", 0 }, dst2 = { 0, 0 };
+            exc_copy(&src, &dst);
+            CHECK(dst.what && dst.what != src.what && !strcmp(dst.what, "message") && dst.do_free);   /* owned copy */
+            exc_copy(&lit, &dst2);
+            CHECK(dst2.what == lit.what && !dst2.do_free);                                    /* literal: shared */
+            exc_destroy(&dst); exc_destroy(&dst2);
+            CHECK(dst.what == NULL && !dst.do_free && dst2.what == NULL);
+            exc_destroy(NULL); exc_copy(NULL, &dst);                                          /* null: no crash, nothing done */
+            CHECK(dst.what == NULL);
+            CHECK(cast_void(NULL) == NULL && dyn_cast(NULL, 0, &a, &b, 1) == NULL);             /* null pointers cast to null */
+            CHECK(set_unexp(NULL) == NULL && set_unexp((void (__cdecl *)(void))0x1234) == NULL && set_unexp(NULL) == (void (__cdecl *)(void))0x1234);
+            CHECK(vcrt_gmh(L"kernel32.dll") == GetModuleHandleA("kernel32.dll"));
+            SetLastError(0);
+            CHECK(vcrt_gmh(L"no-such-module.dll") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND);
+        } else { printf("FAIL missing vcruntime140 exports\n"); fails++; }
+    }
+
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }

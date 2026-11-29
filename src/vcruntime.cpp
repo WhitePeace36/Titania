@@ -1,0 +1,325 @@
+/*
+ * vcruntime140 beyond exceptions (both architectures): RTTI (__RTtypeid, __RTDynamicCast,
+ * __RTCastToVoid), the type_info helpers (__std_type_info_name/compare/hash/destroy_list) with an
+ * undecorator for type names (also __unDName/__unDNameEx for type names), std::exception's data
+ * (__std_exception_copy/destroy), __std_terminate, unexpected/set_unexpected, the __vcrt_* loader
+ * wrappers and the telemetry hooks. vcruntime140(_1) are fallback builtins in the msvcrt group: a
+ * copy shipped with the program wins.
+ *
+ * __RTDynamicCast honours the vfptr offset (vfdelta) that Wine ignores: the complete object is found
+ * from the vtable at obj + vfdelta, so classes whose vfptr is not at offset 0 cast correctly.
+ */
+#include "titania.h"
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct type_info_data { char *undecorated; char decorated[1]; };     /* type_info after its vtable */
+struct type_info_ { const void *vtable; type_info_data data; };
+struct this_ptr_offsets { int this_offset, vbase_descr, vbase_offset; };
+
+#ifdef __x86_64__
+struct col_t { UINT signature; int offset; UINT cd_offset; UINT type_descriptor; UINT hierarchy; UINT self; };
+struct hierarchy_t { UINT signature, attributes, count; UINT bases; };
+struct base_desc_t { UINT type_descriptor, num_contained; this_ptr_offsets where; UINT attributes; UINT hierarchy; };
+template <class T> const T *R(ULONG_PTR base, UINT v) { return (const T *)(base + v); }
+ULONG_PTR col_base(const col_t *c) { return (ULONG_PTR)c - c->self; }
+#else
+struct col_t { UINT signature; int offset; UINT cd_offset; const type_info_ *type_descriptor; const struct hierarchy_t *hierarchy; };
+struct hierarchy_t { UINT signature, attributes, count; const struct base_desc_t *const *bases; };
+struct base_desc_t { const type_info_ *type_descriptor; UINT num_contained; this_ptr_offsets where; UINT attributes; };
+#endif
+
+void *this_pointer(const this_ptr_offsets *off, void *obj)
+{
+    char *p = (char *)obj;
+    if (off->vbase_descr >= 0) { int *vbt = *(int **)(p + off->vbase_descr); p += off->vbase_descr + vbt[off->vbase_offset / (int)sizeof(int)]; }
+    return p + off->this_offset;
+}
+const col_t *locator(const void *vfptr_at) { return ((const col_t *const *)*(void *const *)vfptr_at)[-1]; }
+const type_info_ *col_type(const col_t *c)
+{
+#ifdef __x86_64__
+    return R<type_info_>(col_base(c), c->type_descriptor);
+#else
+    return c->type_descriptor;
+#endif
+}
+bool same_type(const type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->data.decorated, b->data.decorated); }
+
+void __attribute__((noreturn)) terminate_now()
+{
+    auto t = (void (CDECL *)(void))tt_builtin_lookup("msvcrt", "terminate");
+    if (t) t();
+    abort();
+}
+
+/* ---- undecorating type names (".?AVname@ns@@" and template arguments) ---- */
+struct undecorator {
+    const char *p;
+    std::vector<std::string> names;                /* back references 0-9 */
+    bool ok = true;
+    std::string fail() { ok = false; return ""; }
+    std::string number()
+    {
+        bool neg = false;
+        if (*p == '?') { neg = true; p++; }
+        long long v;
+        if (*p >= '0' && *p <= '9') v = *p++ - '0' + 1;
+        else { v = 0; while (*p >= 'A' && *p <= 'P') v = v * 16 + (*p++ - 'A'); if (*p != '@') return fail(); p++; }
+        return std::to_string(neg ? -v : v);
+    }
+    std::string fragment()
+    {
+        if (*p >= '0' && *p <= '9') { size_t i = (size_t)(*p++ - '0'); return i < names.size() ? names[i] : fail(); }
+        if (p[0] == '?' && p[1] == '$') {          /* template: ?$name@args@ */
+            p += 2;
+            undecorator sub{ p };
+            std::string name = sub.identifier();
+            if (!sub.ok) return fail();
+            std::string args;
+            while (*sub.p && *sub.p != '@') { if (!args.empty()) args += ','; args += sub.type(); if (!sub.ok) return fail(); }
+            if (*sub.p != '@') return fail();
+            p = sub.p + 1;
+            std::string r = name + "<" + args + (args.size() && args.back() == '>' ? " >" : ">");
+            if (names.size() < 10) names.push_back(r);
+            return r;
+        }
+        std::string id = identifier();
+        if (ok && names.size() < 10) names.push_back(id);
+        return id;
+    }
+    std::string identifier()
+    {
+        const char *s = p;
+        while (*p && *p != '@') p++;
+        if (*p != '@' || p == s) return fail();
+        std::string r(s, (size_t)(p - s));
+        p++;
+        return r;
+    }
+    std::string qualified()                        /* fragments innermost first, ended by '@' */
+    {
+        std::vector<std::string> parts;
+        while (*p && *p != '@') { parts.push_back(fragment()); if (!ok) return ""; }
+        if (*p != '@') return fail();
+        p++;
+        std::string r;
+        for (size_t i = parts.size(); i-- > 0;) { r += parts[i]; if (i) r += "::"; }
+        return r;
+    }
+    std::string type()
+    {
+        char c = *p++;
+        switch (c) {
+        case 'C': return "signed char"; case 'D': return "char"; case 'E': return "unsigned char"; case 'F': return "short";
+        case 'G': return "unsigned short"; case 'H': return "int"; case 'I': return "unsigned int"; case 'J': return "long";
+        case 'K': return "unsigned long"; case 'M': return "float"; case 'N': return "double"; case 'O': return "long double";
+        case 'X': return "void";
+        case '_': {
+            char d = *p++;
+            switch (d) { case 'J': return "__int64"; case 'K': return "unsigned __int64"; case 'N': return "bool"; case 'W': return "wchar_t";
+                         case 'S': return "char16_t"; case 'U': return "char32_t"; case 'Q': return "char8_t"; }
+            return fail();
+        }
+        case 'V': return "class " + qualified();
+        case 'U': return "struct " + qualified();
+        case 'T': return "union " + qualified();
+        case 'W': if (*p >= '0' && *p <= '7') p++; return "enum " + qualified();
+        case 'P': case 'Q': case 'A': {                        /* pointer / const pointer / reference */
+            if (*p == 'E') p++;                                 /* __ptr64 */
+            char q = *p++;
+            std::string base = type();
+            std::string cv = q == 'B' ? " const" : q == 'C' ? " volatile" : q == 'D' ? " const volatile" : "";
+            return base + cv + (c == 'A' ? " &" : " *");
+        }
+        case '$': {
+            if (*p == '0') { p++; return number(); }            /* integer template argument */
+            if (*p == '$' && p[1] == 'Q') { p += 2; std::string b = type(); return b + " &&"; }
+            if (*p == '$' && (p[1] == 'B' || p[1] == 'C')) { p += 2; return type(); }
+            return fail();
+        }
+        }
+        return fail();
+    }
+};
+std::string undecorate_type(const char *mangled)
+{
+    const char *m = mangled;
+    if (m[0] == '.') m++;
+    if (m[0] != '?' || m[1] != 'A') return mangled;
+    undecorator u{ m + 2 };
+    std::string r = u.type();
+    return u.ok && !*u.p ? r : std::string(mangled);
+}
+
+std::mutex names_lock;
+struct cached_name { void *list; type_info_data *owner; char *name; };
+std::vector<cached_name> name_cache;                          /* for __std_type_info_destroy_list */
+
+} // namespace
+
+/* ---- RTTI ---- */
+static CDECL const type_info_ *tt___RTtypeid(void *obj)
+{
+    if (!obj) { tt_log("__RTtypeid on a null pointer (std::bad_typeid)\n"); terminate_now(); }
+    return col_type(locator(obj));
+}
+static CDECL void *tt___RTCastToVoid(void *obj)
+{
+    if (!obj) return nullptr;
+    return (char *)obj - locator(obj)->offset;
+}
+static CDECL void *tt___RTDynamicCast(void *obj, long vfdelta, const type_info_ *src, const type_info_ *dst, BOOL is_ref)
+{
+    (void)src;
+    if (!obj) return nullptr;
+    char *vfp = (char *)obj + vfdelta;
+    const col_t *c = locator(vfp);
+    char *complete = vfp - c->offset;
+#ifdef __x86_64__
+    ULONG_PTR base = col_base(c);
+    const hierarchy_t *h = R<hierarchy_t>(base, c->hierarchy);
+    const UINT *bases = R<UINT>(base, h->bases);
+    for (UINT i = 0; i < h->count; i++) {
+        const base_desc_t *b = R<base_desc_t>(base, bases[i]);
+        if (same_type(R<type_info_>(base, b->type_descriptor), dst)) return this_pointer(&b->where, complete);
+    }
+#else
+    const hierarchy_t *h = c->hierarchy;
+    for (UINT i = 0; i < h->count; i++) {
+        const base_desc_t *b = h->bases[i];
+        if (same_type(b->type_descriptor, dst)) return this_pointer(&b->where, complete);
+    }
+#endif
+    if (is_ref) { tt_log("dynamic_cast to a reference failed (std::bad_cast)\n"); terminate_now(); }
+    return nullptr;
+}
+
+/* ---- type_info ---- */
+static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
+{
+    if (!d) return nullptr;
+    char *cur = __atomic_load_n(&d->undecorated, __ATOMIC_ACQUIRE);
+    if (cur) return cur;
+    std::string n = undecorate_type(d->decorated);
+    char *s = (char *)tt_heap_alloc(n.size() + 1, false);
+    if (!s) return nullptr;
+    memcpy(s, n.c_str(), n.size() + 1);
+    char *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&d->undecorated, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_heap_free(s); return expected; }
+    std::lock_guard<std::mutex> l(names_lock);
+    name_cache.push_back({ list, d, s });
+    return s;
+}
+static CDECL void tt___std_type_info_destroy_list(void *list)
+{
+    std::lock_guard<std::mutex> l(names_lock);
+    for (size_t i = 0; i < name_cache.size();)
+        if (name_cache[i].list == list) {
+            char *expected = name_cache[i].name;                           /* the type_info forgets the name it no longer owns */
+            __atomic_compare_exchange_n(&name_cache[i].owner->undecorated, &expected, (char *)nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            tt_heap_free(name_cache[i].name);
+            name_cache.erase(name_cache.begin() + (long)i);
+        } else i++;
+}
+static CDECL int tt___std_type_info_compare(const type_info_data *a, const type_info_data *b)
+{
+    if (a == b) return 0;
+    return strcmp(a->decorated + 1, b->decorated + 1);
+}
+static CDECL size_t tt___std_type_info_hash(const type_info_data *d)
+{
+    /* FNV-1a over the decorated name without its leading '.', as the Microsoft runtime */
+#ifdef __x86_64__
+    uint64_t h = 0xcbf29ce484222325ull; const uint64_t prime = 0x100000001b3ull;
+#else
+    uint32_t h = 0x811c9dc5u; const uint32_t prime = 0x01000193u;
+#endif
+    for (const char *p = d->decorated + 1; *p; p++) { h ^= (unsigned char)*p; h *= prime; }
+    return (size_t)h;
+}
+/* __unDName for type names; other symbols come back undecorated as given */
+static CDECL char *tt___unDNameEx(char *buf, const char *mangled, int len, void *(CDECL *alloc)(size_t), void (CDECL *freef)(void *), void *getparam, unsigned flags)
+{
+    (void)freef; (void)getparam; (void)flags;
+    if (!mangled) return nullptr;
+    std::string n = undecorate_type(mangled);
+    if (!buf) {
+        if (!alloc) return nullptr;
+        buf = (char *)alloc(n.size() + 1);
+        if (!buf) return nullptr;
+        len = (int)n.size() + 1;
+    }
+    if (len <= 0) return nullptr;
+    snprintf(buf, (size_t)len, "%s", n.c_str());
+    return buf;
+}
+static CDECL char *tt___unDName(char *buf, const char *mangled, int len, void *(CDECL *alloc)(size_t), void (CDECL *freef)(void *), unsigned flags)
+{ return tt___unDNameEx(buf, mangled, len, alloc, freef, nullptr, flags); }
+
+/* ---- std::exception's data ---- */
+struct exception_data { const char *what; bool do_free; };
+static CDECL void tt___std_exception_copy(const exception_data *src, exception_data *dst)
+{
+    if (!src || !dst) return;
+    if (src->do_free && src->what) {
+        size_t n = strlen(src->what) + 1;
+        char *s = (char *)((void *(CDECL *)(size_t))tt_builtin_lookup("msvcrt", "malloc"))(n);
+        if (s) { memcpy(s, src->what, n); dst->what = s; dst->do_free = true; return; }
+    }
+    dst->what = src->what;
+    dst->do_free = false;
+}
+static CDECL void tt___std_exception_destroy(exception_data *d)
+{
+    if (!d) return;
+    if (d->do_free) ((void (CDECL *)(void *))tt_builtin_lookup("msvcrt", "free"))((void *)d->what);
+    d->what = nullptr; d->do_free = false;
+}
+static CDECL void __attribute__((noreturn)) tt___std_terminate(void) { terminate_now(); }
+typedef void (CDECL *unexpected_t)(void);
+static unexpected_t unexpected_handler;
+static CDECL unexpected_t tt_set_unexpected(unexpected_t h) { unexpected_t o = unexpected_handler; unexpected_handler = h; return o; }
+static CDECL unexpected_t tt__get_unexpected(void) { return unexpected_handler; }
+static CDECL void tt_unexpected(void) { if (unexpected_handler) unexpected_handler(); terminate_now(); }
+static void *winrt_oom_callback;
+static CDECL void *tt__SetWinRTOutOfMemoryExceptionCallback(void *cb) { void *o = winrt_oom_callback; winrt_oom_callback = cb; return o; }
+static CDECL void tt___telemetry_main_invoke_trigger(void *mod) { (void)mod; }
+static CDECL void tt___telemetry_main_return_trigger(void *mod) { (void)mod; }
+
+/* ---- loader wrappers vcruntime uses for itself ---- */
+static CDECL DWORD tt___vcrt_GetModuleFileNameW(HMODULE m, WCHAR *b, DWORD n) { return ((DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(m, b, n); }
+static CDECL HMODULE tt___vcrt_GetModuleHandleW(const WCHAR *n) { return ((HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetModuleHandleW"))(n); }
+static CDECL HMODULE tt___vcrt_LoadLibraryExW(const WCHAR *n, HANDLE f, DWORD fl) { return ((HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD))tt_builtin_lookup("kernel32", "LoadLibraryExW"))(n, f, fl); }
+static CDECL BOOL tt___vcrt_InitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { return ((BOOL (WINAPI *)(void *, DWORD, DWORD))tt_builtin_lookup("kernel32", "InitializeCriticalSectionEx"))(cs, spin, fl); }
+
+/* type_info's vftable (data export "??_7type_info@@6B@"): the RTTI descriptors of every MSVC program point at
+ * it. One virtual function, the scalar deleting destructor, which frees the cached undecorated name. */
+#ifdef __x86_64__
+#define TI_THISCALL
+#else
+#define TI_THISCALL __attribute__((thiscall))
+#endif
+static TI_THISCALL void *type_info_deleting_dtor(type_info_ *self, unsigned flags)
+{
+    (void)flags;                                                   /* type_info objects are never heap objects */
+    char *n = __atomic_exchange_n(&self->data.undecorated, (char *)nullptr, __ATOMIC_ACQ_REL);
+    if (n) {
+        std::lock_guard<std::mutex> l(names_lock);
+        for (size_t i = 0; i < name_cache.size(); i++) if (name_cache[i].name == n) { name_cache.erase(name_cache.begin() + (long)i); break; }
+        tt_heap_free(n);
+    }
+    return self;
+}
+static struct { const void *col; const void *fn[1]; } type_info_vtable = { nullptr, { (const void *)type_info_deleting_dtor } };
+
+TT_EXPORTS("msvcrt", vcruntime,
+    TT_X(__RTtypeid), TT_X(__RTCastToVoid), TT_X(__RTDynamicCast), TT_X(__std_type_info_name), TT_X(__std_type_info_destroy_list),
+    TT_X(__std_type_info_compare), TT_X(__std_type_info_hash), TT_X(__unDNameEx), TT_X(__unDName), TT_X(__std_exception_copy),
+    TT_X(__std_exception_destroy), TT_X(__std_terminate), TT_X(set_unexpected), TT_X(_get_unexpected), TT_X(unexpected),
+    TT_X(_SetWinRTOutOfMemoryExceptionCallback), TT_X(__telemetry_main_invoke_trigger), TT_X(__telemetry_main_return_trigger),
+    TT_X(__vcrt_GetModuleFileNameW), TT_X(__vcrt_GetModuleHandleW), TT_X(__vcrt_LoadLibraryExW), TT_X(__vcrt_InitializeCriticalSectionEx),
+    { "??_7type_info@@6B@", (void *)type_info_vtable.fn })

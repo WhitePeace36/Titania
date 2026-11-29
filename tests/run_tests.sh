@@ -28,6 +28,7 @@ run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hel
 run "crt (setjmp/longjmp, Unicode wide ctype, strict imports)" "CRT OK" env TITANIA_STRICT=1 ../titania crt.exe
 run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail
 run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRICT=1 ../titania oleaut32.exe
+[ -f "$T/msvceh64.exe" ] && run "msvceh64 (MSVC x64 C++ EH and RTTI via the builtin vcruntime140)" "MSVCEH64 OK" env TITANIA_STRICT=1 ../titania msvceh64.exe
 [ -f "$T/msvceh32.exe" ] && run "msvceh32 (MSVC x86 SEH and C++ EH via msvcrt helpers)" "MSVCEH32 OK" env TITANIA_STRICT=1 ../titania msvceh32.exe
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
 run "rtl (Ldr, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe

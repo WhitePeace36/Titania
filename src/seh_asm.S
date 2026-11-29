@@ -117,6 +117,23 @@ tt_RaiseException:
     addq $0x508, %rsp
     ret
 
+/* void _CxxThrowException(void *object, const ThrowInfo *type): raised with the caller's context, so the
+ * dispatch starts in the throwing PE frame (src/cxx_eh64.cpp) */
+    .globl tt__CxxThrowException
+    .type tt__CxxThrowException, @function
+tt__CxxThrowException:
+    subq $0x508, %rsp
+    leaq 0x30(%rsp), %rax
+    SAVE_REGS
+    leaq 0x510(%rsp), %r10
+    movq %r10, 0x98(%rax)
+    movq 0x508(%rsp), %r10
+    movq %r10, 0xf8(%rax)
+    movq %rax, %r8
+    call tt_cxx_throw_impl
+    addq $0x508, %rsp
+    ret
+
 /* void RtlRaiseException(EXCEPTION_RECORD *rec) */
     .globl tt_RtlRaiseException
     .type tt_RtlRaiseException, @function

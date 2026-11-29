@@ -144,6 +144,7 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     if (!strncmp(lname, "xinput", 6)) return "user32";
     /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins */
     if (!strncmp(lname, "d3dcompiler_", 12)) return "d3dcompiler";
+    if (!strcmp(lname, "vcruntime140") || !strcmp(lname, "vcruntime140_1")) return "msvcrt";   /* C++ runtime support: src/cxx_eh64.cpp, src/vcruntime.cpp */
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }

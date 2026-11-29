@@ -44,15 +44,22 @@ traces; a scanf engine with MSVC's rules and ~80 CRT functions; console input ev
 the way: a WASAPI stream started right after Initialize could stall; host threads shared their
 creator's TEB; i386 msvcrt stat structures had GCC's layout.
 
+Round 3: builtin vcruntime140/vcruntime140_1 (fallback: a shipped copy wins), so MSVC programs run
+without the redistributable: x64 C++ exceptions (`__CxxFrameHandler3/4`, `_CxxThrowException` raised
+from the caller's context, consolidated unwinds into catch funclets, nested and rethrown exceptions),
+RTTI (`__RTDynamicCast` honours the vfptr offset Wine ignores), `type_info` helpers with a type-name
+undecorator, `std::exception` data, `__vcrt_*`. `tests/msvceh64.cpp` is clang-built MSVC-ABI code;
+`__CxxFrameHandler4` (MSVC 2019+ x64 default) follows the documented FH4 format but has not run against
+MSVC output yet (no FH4 binary on the test machines).
+
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
 between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan windows itself.
 
 ## Next, by census weight (import references / missing functions)
 
-1. **msvcr100-120 C++ runtime (builtin fallback)** and x64 C++ EH (`__CxxFrameHandler3`,
-   `_CxxThrowException`) in the builtin-only msvcrt.dll (32-bit has them in `msvcrt_eh32.cpp`);
-   `_popen`/`_wpopen`, `__unDName`, `__pioinfo`.
+1. **msvcp140 / msvcr100-120 C++ runtime (builtin fallback)**; `_popen`/`_wpopen`, full `__unDName`
+   (function symbols; type names are done), `__pioinfo`.
 2. **rpcrt4 NDR proxies/stubs (715 / 55)** and **oleaut32/ole32 marshalling (1052)**:
    `NdrDllGetClassObject`, `CStdStubBuffer_*`, `IUnknown_*_Proxy`, `BSTR/VARIANT/HWND_User*`,
    `CoRegisterClassObject`, `CreateBindCtx`. Needed by MIDL-generated proxy DLLs (installers,
