@@ -207,6 +207,28 @@ int main(int argc, char **argv)
     }
     glClearColor(0, 0, 1, 1); glClear(GL_COLOR_BUFFER_BIT);
     CHECK(pixel_is(20, 20, 0, 0, 255));
+    /* regression: "#extension" after code compiles, like on Windows drivers (Unigine Heaven's shaders
+     * failed with "#extension directive is not allowed in the middle of a shader" on Mesa) */
+    {
+        GLuint (APIENTRY *pCreateShader)(GLenum) = (void *)wglGetProcAddress("glCreateShader");
+        void (APIENTRY *pShaderSource)(GLuint, GLsizei, const char *const *, const GLint *) = (void *)wglGetProcAddress("glShaderSource");
+        void (APIENTRY *pCompileShader)(GLuint) = (void *)wglGetProcAddress("glCompileShader");
+        void (APIENTRY *pGetShaderiv)(GLuint, GLenum, GLint *) = (void *)wglGetProcAddress("glGetShaderiv");
+        void (APIENTRY *pDeleteShader)(GLuint) = (void *)wglGetProcAddress("glDeleteShader");
+        CHECK(pCreateShader && pShaderSource && pCompileShader && pGetShaderiv && pDeleteShader);
+        if (pCreateShader && pShaderSource && pCompileShader && pGetShaderiv && pDeleteShader) {
+            static const char *mid = "#version 330 core\nout vec4 c;\nfloat half_of(float x) { return x * 0.5; }\n"
+                                     "#extension GL_ARB_gpu_shader5 : enable\nvoid main() { c = vec4(half_of(1.0)); }\n";
+            static const char *broken = "#version 330 core\nout vec4 c;\nvoid main() { c = undefined_thing; }\n";
+            GLint ok = 0;
+            GLuint s = pCreateShader(GL_FRAGMENT_SHADER);
+            pShaderSource(s, 1, &mid, NULL); pCompileShader(s); pGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+            CHECK(ok == GL_TRUE);
+            pShaderSource(s, 1, &broken, NULL); pCompileShader(s); pGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+            CHECK(ok == GL_FALSE);   /* real errors still fail */
+            pDeleteShader(s);
+        }
+    }
     int bad[] = { WGL_CONTEXT_PROFILE_MASK_ARB, 3, 0 };
     CHECK(!pCreateAttribs(dc, NULL, bad) && GetLastError() == ERROR_INVALID_PROFILE_ARB);
     int dbg[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, 4, WGL_CONTEXT_MINOR_VERSION_ARB, 3, WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_DEBUG_BIT_ARB,
