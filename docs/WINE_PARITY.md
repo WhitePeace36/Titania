@@ -116,6 +116,18 @@ asynchronous callback mode, URLs and application byte streams. propsys PropVaria
 Double/Boolean. Fixed on the way: PropVariantClear freed CoTaskMemAlloc'd values with free(). Not yet:
 the media session and media sources as objects (MFCreateMediaSession, MFCreateSourceResolver), sink
 writers, MFTs (decoders as transforms); 32-bit has no reader (no 32-bit FFmpeg).
+COM marshalling: CoMarshalInterface/CoUnmarshalInterface/CoReleaseMarshalData write OBJREFs
+(OBJREF_CUSTOM) for the object's own IMarshal or the standard marshaller (a process table: normal data
+unmarshals once, table data until released, CoDisconnectObject), a real aggregatable free-threaded
+marshaller (it was an E_NOTIMPL stub), CoGetStandardMarshal, CoGetMarshalSizeMax, CoGetPSClsid/
+CoRegisterPSClsid. The wire marshallers in the Windows layouts: BSTR/VARIANT/LPSAFEARRAY_User*,
+HWND/HMENU/HACCEL/HBRUSH/HDC/HICON, HGLOBAL, HBITMAP, HPALETTE, CLIPFORMAT and WdtpInterfacePointer.
+The runtime of MIDL proxy/stub DLLs: NdrDllGetClassObject (the PS factory buffer, CreateStub/
+CreateProxy, delegating stubs), NdrDllRegisterProxy/UnregisterProxy, NdrDllCanUnloadNow, CStdStubBuffer_*,
+IUnknown_*_Proxy, NdrOleAllocate/Free, RpcRaiseException. Not yet: the NDR format-string engine
+(NdrClientCall2/NdrStubCall2: stubless proxy methods raise RPC_S_CANNOT_SUPPORT), RPC servers and bindings.
+Fixed on the way: the marshal functions called Titania's own IStream implementation on application
+streams (the interface had internal linkage, so GCC devirtualised the calls; now `src/istream.h`).
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -125,10 +137,10 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 
 1. **msvcp140 / msvcr100-120 C++ runtime (builtin fallback)**; `_popen`/`_wpopen`, full `__unDName`
    (function symbols; type names are done), `__pioinfo`.
-2. **rpcrt4 NDR proxies/stubs (715 / 55)** and **oleaut32/ole32 marshalling (1052)**:
-   `NdrDllGetClassObject`, `CStdStubBuffer_*`, `IUnknown_*_Proxy`, `BSTR/VARIANT/HWND_User*`,
-   `CoRegisterClassObject`, `CreateBindCtx`. Needed by MIDL-generated proxy DLLs (installers,
-   launchers, out-of-process COM).
+2. **The NDR engine** (`NdrClientCall2`, `NdrStubCall2`, `NdrServerCall2`: stubless proxies and
+   interpreted stubs) and **RPC servers/bindings** (`RpcServerUseProtseqEp`, `RpcServerRegisterIf`,
+   `RpcBindingFromStringBinding`; ncalrpc on Unix sockets). Proxy DLL loading, stub buffers and the
+   wire marshallers are done.
 3. **kernel32/kernelbase**: `VerFindFile*`, `EnumDynamicTimeZoneInformation`, `_lclose`/LZ*; pseudo
    consoles (`CreatePseudoConsole`), console fonts.
 4. **setupapi beyond HID and displays**: audio endpoints (MMDevices as devnodes), installer functions

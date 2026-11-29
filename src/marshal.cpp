@@ -1,0 +1,481 @@
+/*
+ * COM interface marshalling (ole32): CoMarshalInterface and friends write an OBJREF (the 'MEOW'
+ * signature, OBJREF_CUSTOM: the IID, the unmarshaller's CLSID, the data size, then the marshaller's
+ * data) for the object's own IMarshal or, without one, Titania's standard marshaller. The free-threaded
+ * marshaller (CoCreateFreeThreadedMarshaler, aggregatable) passes the pointer for in-process contexts.
+ *
+ * Titania has no apartments to cross and no other processes to reach, so the standard marshaller
+ * keeps the interface in a table of this process and writes its cookie: MSHLFLAGS_NORMAL data
+ * unmarshals once, TABLESTRONG/TABLEWEAK data until CoReleaseMarshalData; data from another process
+ * fails with CO_E_OBJNOTCONNECTED. Also CoGetPSClsid/CoRegisterPSClsid (proxy/stub CLSIDs).
+ */
+#include "istream.h"
+#include <pthread.h>
+#include <unistd.h>
+#include <vector>
+
+TT_GUID(IID_IMarshal_, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_StdMarshal_, 0x00000017, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_InProcFreeMarshaler_, 0x0000001C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+/* called on application objects: external linkage (CLAUDE.md, known gotchas) */
+struct IMarshal_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) = 0;
+    virtual HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) = 0;
+    virtual HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) = 0;
+    virtual HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI ReleaseMarshalData(IStream_ *st) = 0;
+    virtual HRESULT WINAPI DisconnectObject(DWORD reserved) = 0;
+};
+
+namespace {
+constexpr DWORD MSHCTX_INPROC = 3, MSHCTX_CROSSCTX = 4;
+constexpr DWORD MSHLFLAGS_NORMAL = 0, MSHLFLAGS_TABLESTRONG = 1, MSHLFLAGS_TABLEWEAK = 2;
+constexpr HRESULT CO_E_OBJNOTCONNECTED = (HRESULT)0x800401FD, RPC_E_INVALID_OBJREF = (HRESULT)0x8001011D,
+                  REGDB_E_IIDNOTREG = (HRESULT)0x80040155, STG_E_READFAULT = (HRESULT)0x8003001E;
+constexpr DWORD OBJREF_SIGNATURE = 0x574f454d /* 'MEOW' */, OBJREF_CUSTOM = 4;
+
+#pragma pack(push, 4)
+struct ObjrefCustom { DWORD signature, flags; GUID iid, clsid; DWORD cbExtension, size; };
+#pragma pack(pop)
+static_assert(sizeof(ObjrefCustom) == 48, "OBJREF header with u_custom");
+
+HRESULT read_all(IStream_ *st, void *p, ULONG n)
+{
+    ULONG got = 0;
+    HRESULT hr = st->Read(p, n, &got);
+    if (hr < 0) return hr;
+    return got == n ? S_OK : STG_E_READFAULT;
+}
+HRESULT write_all(IStream_ *st, const void *p, ULONG n)
+{
+    ULONG put = 0;
+    HRESULT hr = st->Write(p, n, &put);
+    if (hr < 0) return hr;
+    return put == n ? S_OK : (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
+}
+uint64_t tell(IStream_ *st) { uint64_t pos = 0; st->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); return pos; }
+
+/* ---- the standard marshaller: interfaces in a process table ---- */
+struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; DWORD flags; };
+pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<Entry> table;
+uint64_t next_cookie = 1;
+struct StdData { DWORD magic, pid; uint64_t cookie; };
+constexpr DWORD STD_MAGIC = 0x4d535454 /* 'TTSM' */;
+
+tt::IUnknown *identity_of(tt::IUnknown *u)
+{
+    tt::IUnknown *id = nullptr;
+    if (u->QueryInterface(IID_IUnknown, (void **)&id) < 0) return nullptr;
+    id->Release();   /* only compared */
+    return id;
+}
+
+class StdMarshal final : public tt::Com<StdMarshal, IMarshal_> {
+    tt::IUnknown *object_;   /* the marshalled object (null for an unmarshaller) */
+public:
+    explicit StdMarshal(tt::IUnknown *o) : object_(o) { if (o) o->AddRef(); }
+    ~StdMarshal() { if (object_) object_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMarshal_ }); }
+    HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override
+    {
+        if (!clsid) return E_POINTER;
+        *clsid = CLSID_StdMarshal_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *size) override
+    {
+        if (!size) return E_POINTER;
+        *size = sizeof(StdData);
+        return S_OK;
+    }
+    HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD, void *, DWORD flags) override
+    {
+        if (!st) return E_INVALIDARG;
+        tt::IUnknown *src = pv ? (tt::IUnknown *)pv : object_;
+        if (!src) return E_INVALIDARG;
+        tt::IUnknown *itf = nullptr;
+        HRESULT hr = src->QueryInterface(iid, (void **)&itf);
+        if (hr < 0) return hr;
+        StdData d = { STD_MAGIC, (DWORD)getpid(), 0 };
+        {
+            tt::ScopedLock l(table_lock);
+            d.cookie = next_cookie++;
+            /* a weak table entry does not keep the object alive */
+            table.push_back({ d.cookie, itf, identity_of(itf), flags });
+            if (flags & MSHLFLAGS_TABLEWEAK) itf->Release();
+        }
+        hr = write_all(st, &d, sizeof d);
+        if (hr < 0) {
+            tt::ScopedLock l(table_lock);
+            for (size_t i = 0; i < table.size(); i++)
+                if (table[i].cookie == d.cookie) { if (!(flags & MSHLFLAGS_TABLEWEAK)) itf->Release(); table.erase(table.begin() + (long)i); break; }
+        }
+        return hr;
+    }
+    HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
+    {
+        if (!st || !out) return E_INVALIDARG;
+        *out = nullptr;
+        StdData d;
+        HRESULT hr = read_all(st, &d, sizeof d);
+        if (hr < 0) return hr;
+        if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
+        tt::IUnknown *itf = nullptr;
+        bool consumed = false;
+        {
+            tt::ScopedLock l(table_lock);
+            for (size_t i = 0; i < table.size(); i++) {
+                if (table[i].cookie != d.cookie) continue;
+                itf = table[i].itf;
+                itf->AddRef();
+                if (table[i].flags == MSHLFLAGS_NORMAL) { table.erase(table.begin() + (long)i); consumed = true; }
+                break;
+            }
+        }
+        if (!itf) return CO_E_OBJNOTCONNECTED;
+        hr = itf->QueryInterface(iid, out);
+        itf->Release();
+        if (consumed) itf->Release();   /* the reference the normal marshal held */
+        return hr;
+    }
+    HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override
+    {
+        if (!st) return E_INVALIDARG;
+        StdData d;
+        HRESULT hr = read_all(st, &d, sizeof d);
+        if (hr < 0) return hr;
+        if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
+        tt::IUnknown *release = nullptr;
+        {
+            tt::ScopedLock l(table_lock);
+            for (size_t i = 0; i < table.size(); i++) {
+                if (table[i].cookie != d.cookie) continue;
+                if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) release = table[i].itf;
+                table.erase(table.begin() + (long)i);
+                hr = S_OK;
+                goto found;
+            }
+            return CO_E_OBJNOTCONNECTED;
+        }
+    found:
+        if (release) release->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI DisconnectObject(DWORD) override;
+};
+
+/* drops every table entry of the object (CoDisconnectObject, IMarshal::DisconnectObject) */
+void disconnect(tt::IUnknown *identity)
+{
+    std::vector<tt::IUnknown *> drop;
+    {
+        tt::ScopedLock l(table_lock);
+        for (size_t i = 0; i < table.size();) {
+            if (table[i].identity == identity) {
+                if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back(table[i].itf);
+                table.erase(table.begin() + (long)i);
+            } else i++;
+        }
+    }
+    for (auto *u : drop) u->Release();
+}
+HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)
+{
+    if (object_) disconnect(identity_of(object_));
+    return S_OK;
+}
+
+/* ---- the free-threaded marshaller: an aggregatable object; IMarshal delegates to the outer unknown ---- */
+#pragma pack(push, 4)
+struct FtmData { DWORD flags; void *object; DWORD reserved; GUID reserved2; };
+#pragma pack(pop)
+
+struct Ftm;
+struct FtmInner final : tt::IUnknown {   /* the non-delegating IUnknown the aggregator keeps */
+    Ftm *ftm;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+};
+struct FtmMarshal final : IMarshal_ {
+    Ftm *ftm;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
+    {
+        if (!clsid) return E_POINTER;
+        if (ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX) { *clsid = CLSID_InProcFreeMarshaler_; return S_OK; }
+        StdMarshal std(nullptr);
+        return std.GetUnmarshalClass(iid, pv, ctx, pvctx, flags, clsid);
+    }
+    HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
+    {
+        if (!size) return E_POINTER;
+        if (ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX) { *size = sizeof(FtmData); return S_OK; }
+        StdMarshal std(nullptr);
+        return std.GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size);
+    }
+    HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
+    {
+        if (!st || !pv) return E_INVALIDARG;
+        if (ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX) {
+            StdMarshal *std = new StdMarshal(nullptr);
+            HRESULT hr = std->MarshalInterface(st, iid, pv, ctx, pvctx, flags);
+            std->Release();
+            return hr;
+        }
+        tt::IUnknown *itf = nullptr;
+        HRESULT hr = ((tt::IUnknown *)pv)->QueryInterface(iid, (void **)&itf);
+        if (hr < 0) return hr;
+        FtmData d = { flags, itf, 0, {} };
+        hr = write_all(st, &d, sizeof d);
+        if (hr < 0 || (flags & MSHLFLAGS_TABLEWEAK)) itf->Release();   /* the data holds a reference, except weak */
+        return hr;
+    }
+    HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
+    {
+        if (!st || !out) return E_INVALIDARG;
+        *out = nullptr;
+        FtmData d;
+        HRESULT hr = read_all(st, &d, sizeof d);
+        if (hr < 0) return hr;
+        if (!d.object) return CO_E_OBJNOTCONNECTED;
+        tt::IUnknown *itf = (tt::IUnknown *)d.object;
+        hr = itf->QueryInterface(iid, out);
+        if (d.flags == MSHLFLAGS_NORMAL) itf->Release();   /* normal data is consumed */
+        return hr;
+    }
+    HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override
+    {
+        if (!st) return E_INVALIDARG;
+        FtmData d;
+        HRESULT hr = read_all(st, &d, sizeof d);
+        if (hr < 0) return hr;
+        if (d.object && !(d.flags & MSHLFLAGS_TABLEWEAK)) ((tt::IUnknown *)d.object)->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
+};
+struct Ftm {
+    LONG refs = 1;
+    tt::IUnknown *outer;
+    FtmInner inner;
+    FtmMarshal marshal;
+};
+HRESULT WINAPI FtmInner::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (iid == IID_IUnknown) { *out = this; AddRef(); return S_OK; }
+    if (iid == IID_IMarshal_) { *out = &ftm->marshal; ftm->marshal.AddRef(); return S_OK; }
+    *out = nullptr;
+    return E_NOINTERFACE;
+}
+ULONG WINAPI FtmInner::AddRef() { return (ULONG)__atomic_add_fetch(&ftm->refs, 1, __ATOMIC_ACQ_REL); }
+ULONG WINAPI FtmInner::Release()
+{
+    LONG r = __atomic_sub_fetch(&ftm->refs, 1, __ATOMIC_ACQ_REL);
+    if (!r) delete ftm;
+    return (ULONG)r;
+}
+HRESULT WINAPI FtmMarshal::QueryInterface(const GUID &iid, void **out) { return ftm->outer->QueryInterface(iid, out); }
+ULONG WINAPI FtmMarshal::AddRef() { return ftm->outer->AddRef(); }
+ULONG WINAPI FtmMarshal::Release() { return ftm->outer->Release(); }
+
+Ftm *new_ftm(tt::IUnknown *outer)
+{
+    Ftm *f = new Ftm;
+    f->inner.ftm = f; f->marshal.ftm = f;
+    f->outer = outer ? outer : &f->inner;
+    return f;
+}
+HRESULT create_ftm(const GUID &iid, void **out) { Ftm *f = new_ftm(nullptr); HRESULT hr = f->inner.QueryInterface(iid, out); f->inner.Release(); return hr; }
+HRESULT create_std(const GUID &iid, void **out) { StdMarshal *m = new StdMarshal(nullptr); HRESULT hr = m->QueryInterface(iid, out); m->Release(); return hr; }
+
+/* the IMarshal that marshals `unk`: its own, else the standard one */
+IMarshal_ *marshaller_for(tt::IUnknown *unk)
+{
+    IMarshal_ *m = nullptr;
+    if (unk->QueryInterface(IID_IMarshal_, (void **)&m) >= 0 && m) return m;
+    return new StdMarshal(unk);
+}
+/* the IMarshal that unmarshals data of class `clsid` */
+HRESULT unmarshaller(const GUID &clsid, IMarshal_ **out)
+{
+    *out = nullptr;
+    if (clsid == CLSID_StdMarshal_) { *out = new StdMarshal(nullptr); return S_OK; }
+    if (clsid == CLSID_InProcFreeMarshaler_) return create_ftm(IID_IMarshal_, (void **)out);
+    typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
+    cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+    return cci ? cci(clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, IID_IMarshal_, (void **)out) : REGDB_E_CLASSNOTREG;
+}
+HRESULT read_header(IStream_ *st, ObjrefCustom *h)
+{
+    HRESULT hr = read_all(st, h, sizeof *h);
+    if (hr < 0) return hr;
+    if (h->signature != OBJREF_SIGNATURE || h->flags != OBJREF_CUSTOM) return RPC_E_INVALID_OBJREF;
+    return S_OK;
+}
+}   /* namespace */
+
+TT_COM_CLASS(InProcFreeMarshaler, CLSID_InProcFreeMarshaler_, create_ftm)
+TT_COM_CLASS(StdMarshal, CLSID_StdMarshal_, create_std)
+
+static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
+{
+    if (!size) return E_POINTER;
+    *size = 0;
+    if (!unk) return E_INVALIDARG;
+    IMarshal_ *m = marshaller_for(unk);
+    DWORD n = 0;
+    HRESULT hr = m->GetMarshalSizeMax(iid, unk, ctx, pvctx, flags, &n);
+    m->Release();
+    if (hr >= 0) *size = n + sizeof(ObjrefCustom);
+    return hr;
+}
+static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
+{
+    if (!st || !unk) return E_INVALIDARG;
+    tt::IUnknown *probe = nullptr;
+    HRESULT hr = unk->QueryInterface(iid, (void **)&probe);   /* E_NOINTERFACE before anything is written */
+    if (hr < 0) return hr;
+    probe->Release();
+    IMarshal_ *m = marshaller_for(unk);
+    ObjrefCustom h = { OBJREF_SIGNATURE, OBJREF_CUSTOM, iid, {}, 0, 0 };
+    hr = m->GetUnmarshalClass(iid, unk, ctx, pvctx, flags, &h.clsid);
+    uint64_t start = tell(st);
+    if (hr >= 0) hr = write_all(st, &h, sizeof h);
+    if (hr >= 0) hr = m->MarshalInterface(st, iid, unk, ctx, pvctx, flags);
+    m->Release();
+    if (hr < 0) return hr;
+    uint64_t end = tell(st);
+    h.size = (DWORD)(end - start - sizeof h);   /* the size goes in once the data is written */
+    st->Seek((int64_t)start, 0 /* STREAM_SEEK_SET */, nullptr);
+    hr = write_all(st, &h, sizeof h);
+    st->Seek((int64_t)end, 0, nullptr);
+    return hr;
+}
+static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID &iid, void **out)
+{
+    if (!st || !out) return E_INVALIDARG;
+    *out = nullptr;
+    ObjrefCustom h;
+    HRESULT hr = read_header(st, &h);
+    if (hr < 0) return hr;
+    uint64_t data = tell(st);
+    IMarshal_ *m;
+    hr = unmarshaller(h.clsid, &m);
+    if (hr < 0) return hr;
+    static const GUID null = {};
+    hr = m->UnmarshalInterface(st, iid == null ? h.iid : iid, out);   /* IID_NULL: the marshalled interface */
+    m->Release();
+    st->Seek((int64_t)(data + h.size), 0, nullptr);
+    return hr;
+}
+static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
+{
+    if (!st) return E_INVALIDARG;
+    ObjrefCustom h;
+    HRESULT hr = read_header(st, &h);
+    if (hr < 0) return hr;
+    uint64_t data = tell(st);
+    IMarshal_ *m;
+    hr = unmarshaller(h.clsid, &m);
+    if (hr < 0) return hr;
+    hr = m->ReleaseMarshalData(st);
+    m->Release();
+    st->Seek((int64_t)(data + h.size), 0, nullptr);
+    return hr;
+}
+static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_ **out)
+{
+    (void)iid; (void)ctx; (void)pvctx; (void)flags;
+    if (!out) return E_INVALIDARG;
+    *out = new StdMarshal(unk);
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoCreateFreeThreadedMarshaler(tt::IUnknown *outer, tt::IUnknown **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = &new_ftm(outer)->inner;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoDisconnectObject(tt::IUnknown *unk, DWORD reserved)
+{
+    (void)reserved;
+    if (!unk) return E_INVALIDARG;
+    IMarshal_ *m = nullptr;
+    if (unk->QueryInterface(IID_IMarshal_, (void **)&m) >= 0 && m) { HRESULT hr = m->DisconnectObject(0); m->Release(); return hr; }
+    disconnect(identity_of(unk));
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID &iid, tt::IUnknown *unk, IStream_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    IStream_ *s = tt_create_memory_stream();
+    HRESULT hr = tt_CoMarshalInterface(s, iid, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_NORMAL);
+    if (hr < 0) { s->Release(); return hr; }
+    s->Seek(0, 0, nullptr);
+    *out = s;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID &iid, void **out)
+{
+    if (!st) return E_INVALIDARG;
+    HRESULT hr = tt_CoUnmarshalInterface(st, iid, out);
+    st->Release();
+    return hr;
+}
+
+/* ---- proxy/stub CLSIDs ---- */
+namespace {
+pthread_mutex_t ps_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<std::pair<GUID, GUID>> ps_registered;   /* CoRegisterPSClsid: this process only */
+bool parse_guid(const WCHAR *s, GUID *g)
+{
+    char a[64];
+    int n = 0;
+    for (; s[n] && n < 63; n++) a[n] = (char)s[n];
+    a[n] = 0;
+    unsigned d[11];
+    if (sscanf(a, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], &d[9], &d[10]) != 11) return false;
+    g->d1 = d[0]; g->d2 = (USHORT)d[1]; g->d3 = (USHORT)d[2];
+    for (int i = 0; i < 8; i++) g->d4[i] = (BYTE)d[3 + i];
+    return true;
+}
+}
+static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID &iid, const GUID &clsid)
+{
+    tt::ScopedLock l(ps_lock);
+    for (auto &p : ps_registered) if (p.first == iid) { p.second = clsid; return S_OK; }
+    ps_registered.push_back({ iid, clsid });
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoGetPSClsid(const GUID &iid, GUID *clsid)
+{
+    if (!clsid) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(ps_lock);
+        for (auto &p : ps_registered) if (p.first == iid) { *clsid = p.second; return S_OK; }
+    }
+    char path[96];
+    snprintf(path, sizeof path, "Interface\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\ProxyStubClsid32", iid.d1, iid.d2, iid.d3,
+             iid.d4[0], iid.d4[1], iid.d4[2], iid.d4[3], iid.d4[4], iid.d4[5], iid.d4[6], iid.d4[7]);
+    WCHAR wpath[96], value[64];
+    tt_utf8_to_utf16(path, -1, wpath, 96);
+    typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    getv_t getv = (getv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    DWORD size = sizeof value;
+    if (!getv || getv((HANDLE)(LONG_PTR)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, wpath, nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, value, &size)
+        || !parse_guid(value, clsid))
+        return REGDB_E_IIDNOTREG;
+    return S_OK;
+}
+
+TT_EXPORTS("ole32", ole32_marshal, TT_X(CoMarshalInterface), TT_X(CoUnmarshalInterface), TT_X(CoReleaseMarshalData),
+    TT_X(CoMarshalInterThreadInterfaceInStream), TT_X(CoGetInterfaceAndReleaseStream), TT_X(CoGetMarshalSizeMax),
+    TT_X(CoGetStandardMarshal), TT_X(CoCreateFreeThreadedMarshaler), TT_X(CoDisconnectObject), TT_X(CoRegisterPSClsid),
+    TT_X(CoGetPSClsid))

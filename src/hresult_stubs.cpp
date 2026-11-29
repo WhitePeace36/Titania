@@ -27,14 +27,6 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     return E_NOTIMPL_;
 }
 static WINAPI HRESULT tt_SetCurrentProcessExplicitAppUserModelID(const WCHAR *id) { (void)id; return S_OK; }
-/* ole32 */
-static WINAPI HRESULT tt_CoCreateFreeThreadedMarshaler(void *outer, void **out)
-{
-    (void)outer;
-    if (out) *out = NULL;
-    return E_NOTIMPL_;
-}
-
 /* dcomp: DirectComposition. Swapchains present directly to the HWND (Wayland subsurface), so
  * there is no composition tree; Godot's D3D12 renderer only needs the DLL to load. */
 static WINAPI HRESULT tt_DCompositionCreateDevice(void *dxgi_device, const GUID *iid, void **out)
@@ -53,5 +45,5 @@ TT_EXPORTS("shell32", hresult_shell32, TT_X(SHGetPropertyStoreForWindow),
 static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, void **out) { (void)hg; (void)del; if (out) *out = NULL; return E_NOTIMPL; }
 static WINAPI HRESULT tt_GetHGlobalFromILockBytes(void *lb, void **out) { (void)lb; if (out) *out = NULL; return E_NOTIMPL; }
 static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(void *lb, DWORD mode, DWORD r, void **out) { (void)lb; (void)mode; (void)r; if (out) *out = NULL; return E_NOTIMPL; }
-TT_EXPORTS("ole32", hresult_ole32, TT_X(CoCreateFreeThreadedMarshaler), TT_X(CreateILockBytesOnHGlobal), TT_X(GetHGlobalFromILockBytes),
+TT_EXPORTS("ole32", hresult_ole32, TT_X(CreateILockBytesOnHGlobal), TT_X(GetHGlobalFromILockBytes),
     TT_X(StgCreateDocfileOnILockBytes))
