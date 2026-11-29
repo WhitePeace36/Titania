@@ -218,6 +218,13 @@ tests/            Windows test programs (mingw), fake_pad.py, tone_check.py, run
 docs/             architecture, language choice, analysis prompt for Wine/Proton-GE, DXVK patch
 ```
 
+## License
+
+Titania is licensed under the GNU General Public License, version 2 only (GPL-2.0-only); see
+`LICENSE`. The Direct3D layers it builds and ships keep their own licenses: DXVK (Zlib) and
+VKD3D-Proton (LGPL-2.1-or-later; source at
+[github.com/HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)).
+
 ## Notes
 
 - `docs/ANALYSIS_PROMPT.md` is a prompt for an AI agent to audit Wine upstream and Proton-GE

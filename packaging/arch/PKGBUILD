@@ -14,7 +14,8 @@ pkgrel=1
 pkgdesc='Wayland-native Windows compatibility runtime (with its own DXVK and VKD3D-Proton)'
 arch=('x86_64')
 url='https://github.com/WhitePeace36/Titania'
-license=('unknown')   # the repository has no license file yet
+# Titania is GPL-2.0-only; the bundled DXVK is Zlib, the bundled VKD3D-Proton LGPL-2.1-or-later
+license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later')
 depends=(
   glibc gcc-libs wayland libxkbcommon libpulse openssl libxml2 icu freetype2 fontconfig pixman libpng
   vulkan-icd-loader
@@ -106,4 +107,6 @@ package() {
   env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make DESTDIR="$pkgdir" PREFIX=/usr DEPS="$srcdir/deps" install
   # pacman tracks the files itself: the manifest is for make uninstall only
   rm "$pkgdir/usr/lib/titania/install-manifest"
+  # Zlib is not a common license on Arch: ship DXVK's own text (GPL/LGPL texts are in licenses/spdx)
+  install -Dm644 "$srcdir/dxvk/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/dxvk-LICENSE"
 }
