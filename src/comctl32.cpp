@@ -9,9 +9,12 @@
  * drawing them goes through DrawIconEx/BitBlt. Task dialogs are shown as message boxes.
  */
 #include "titania.h"
+#include "user.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <memory>
+#include <algorithm>
 
 typedef DWORD COLORREF;
 typedef LRESULT (WINAPI *WNDPROC_)(HWND, UINT, WPARAM, LPARAM);
@@ -38,11 +41,12 @@ static void register_classes(void)
         "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
     /* the controls Titania implements (one source file each) */
     extern WNDPROC_ tt_listview_proc(void), tt_header_proc(void), tt_treeview_proc(void), tt_progress_proc(void), tt_status_proc(void),
-        tt_trackbar_proc(void), tt_updown_proc(void), tt_hotkey_proc(void), tt_tooltip_proc(void);
+        tt_trackbar_proc(void), tt_updown_proc(void), tt_hotkey_proc(void), tt_tooltip_proc(void), tt_toolbar_proc(void);
     static const struct { const char *name; WNDPROC_ (*proc)(void); } procs[] = {
         { "SysListView32", tt_listview_proc }, { "SysHeader32", tt_header_proc }, { "SysTreeView32", tt_treeview_proc },
         { "msctls_progress32", tt_progress_proc }, { "msctls_statusbar32", tt_status_proc }, { "msctls_trackbar32", tt_trackbar_proc },
         { "msctls_updown32", tt_updown_proc }, { "msctls_hotkey32", tt_hotkey_proc }, { "tooltips_class32", tt_tooltip_proc },
+        { "ToolbarWindow32", tt_toolbar_proc },
     };
     for (const char *n : names) {
         WCHAR *w = tt_u2w(n, -1);
@@ -168,15 +172,73 @@ static WINAPI LRESULT tt_DefSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 /* ================================================================== image lists */
 
 namespace {
-struct image { HANDLE icon; HANDLE bitmap; int index; };   /* an icon, or image `index` of a bitmap strip */
-struct imagelist { uint32_t magic; int cx, cy; UINT flags; int grow; std::vector<image> images; COLORREF bk; };
+/* a bitmap strip the list copied from the application's bitmap (and its mask), shared by its images */
+struct strip {
+    HANDLE bmp = nullptr, mask = nullptr;
+    ~strip()
+    {
+        typedef BOOL (WINAPI *do_t)(HANDLE);
+        static do_t del = g32<do_t>("DeleteObject");
+        if (bmp) del(bmp);
+        if (mask) del(mask);
+    }
+};
+/* an icon, or image `index` of a bitmap strip, drawn through its mask or with a key colour */
+struct image { HANDLE icon = nullptr; std::shared_ptr<strip> s; int index = 0; COLORREF key = 0xFFFFFFFF; };
+struct imagelist { uint32_t magic; int cx, cy; UINT flags; int grow; std::vector<image> images; COLORREF bk; int overlay[16]; };
 constexpr uint32_t IL_MAGIC = 0x534C4D49;   /* "IMLS" */
+constexpr COLORREF CLR_NONE_ = 0xFFFFFFFF, CLR_DEFAULT_ = 0xFF000000;
+constexpr UINT ILC_MASK = 1;
 imagelist *il(void *h) { imagelist *p = (imagelist *)h; return p && p->magic == IL_MAGIC ? p : NULL; }
+struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; };
+bool bitmap_info(HANDLE bmp, BITMAP_ *b)
+{
+    typedef int (WINAPI *go_t)(HANDLE, int, void *);
+    static go_t go = g32<go_t>("GetObjectW");
+    *b = {};
+    return bmp && go && go(bmp, sizeof *b, b) && b->width > 0;
+}
+/* a private copy: applications delete their bitmap right after adding it */
+HANDLE copy_bitmap(HANDLE src)
+{
+    BITMAP_ b;
+    if (!bitmap_info(src, &b)) return nullptr;
+    typedef HDC (WINAPI *ccdc_t)(HDC); typedef HANDLE (WINAPI *so_t)(HDC, HANDLE); typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    typedef BOOL (WINAPI *dd_t)(HDC); typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
+    static ccdc_t ccdc = g32<ccdc_t>("CreateCompatibleDC"); static so_t so = g32<so_t>("SelectObject"); static bb_t bb = g32<bb_t>("BitBlt");
+    static dd_t dd = g32<dd_t>("DeleteDC"); static cb_t cb = g32<cb_t>("CreateBitmap");
+    HDC s = ccdc(NULL), d = ccdc(NULL);
+    HANDLE c = cb(b.width, b.height, 1, b.bpp == 1 ? 1 : 32, NULL);
+    if (c) {
+        HANDLE os = so(s, src), od = so(d, c);
+        bb(d, 0, 0, b.width, b.height, s, 0, 0, 0x00CC0020);
+        so(s, os); so(d, od);
+    }
+    dd(s); dd(d);
+    return c;
+}
+/* the colour of a bitmap's top-left pixel (CLR_DEFAULT as a mask colour) */
+COLORREF corner_pixel(HANDLE bmp)
+{
+    typedef HDC (WINAPI *ccdc_t)(HDC); typedef HANDLE (WINAPI *so_t)(HDC, HANDLE); typedef DWORD (WINAPI *gp_t)(HDC, int, int); typedef BOOL (WINAPI *dd_t)(HDC);
+    static ccdc_t ccdc = g32<ccdc_t>("CreateCompatibleDC"); static so_t so = g32<so_t>("SelectObject"); static gp_t gp = g32<gp_t>("GetPixel"); static dd_t dd = g32<dd_t>("DeleteDC");
+    HDC dc = ccdc(NULL);
+    HANDLE o = so(dc, bmp);
+    COLORREF c = gp(dc, 0, 0);
+    so(dc, o); dd(dc);
+    return c;
+}
+void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
+{
+    typedef int (WINAPI *fr_t)(HDC, const RECT *, HANDLE); typedef HANDLE (WINAPI *csb_t)(DWORD); typedef BOOL (WINAPI *do_t)(HANDLE);
+    HANDLE br = g32<csb_t>("CreateSolidBrush")(bk); RECT r = { x, y, x + cx, y + cy }; u32<fr_t>("FillRect")(dc, &r, br); g32<do_t>("DeleteObject")(br);
+}
 }
 static WINAPI void *tt_ImageList_Create(int cx, int cy, UINT flags, int initial, int grow)
 {
     if (cx <= 0 || cy <= 0) return NULL;
-    imagelist *p = new imagelist{ IL_MAGIC, cx, cy, flags, grow, {}, 0xFFFFFFFF };
+    imagelist *p = new imagelist{ IL_MAGIC, cx, cy, flags, grow, {}, CLR_NONE_, {} };
+    for (int &o : p->overlay) o = -1;
     p->images.reserve((size_t)(initial > 0 ? initial : 4));
     return p;
 }
@@ -191,20 +253,24 @@ static WINAPI BOOL tt_ImageList_Destroy(void *h)
     return TRUE;
 }
 static WINAPI int tt_ImageList_GetImageCount(void *h) { imagelist *p = il(h); return p ? (int)p->images.size() : 0; }
-static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n) { imagelist *p = il(h); if (!p) return FALSE; p->images.resize(n, image{ NULL, NULL, 0 }); return TRUE; }
-/* a bitmap strip adds width / cx images */
-static int add_bitmap(imagelist *p, HANDLE bmp)
+static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n) { imagelist *p = il(h); if (!p) return FALSE; p->images.resize(n); return TRUE; }
+/* a bitmap strip adds width / cx images; the mask is a 1-bpp bitmap or a key colour */
+static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
 {
-    struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } b = {};
-    typedef int (WINAPI *go_t)(HANDLE, int, void *);
-    static go_t go = g32<go_t>("GetObjectW");
-    if (!bmp || !go || !go(bmp, sizeof b, &b) || b.width <= 0) return -1;
+    BITMAP_ b;
+    if (!bitmap_info(bmp, &b)) return -1;
+    auto st = std::make_shared<strip>();
+    st->bmp = copy_bitmap(bmp);
+    if (!st->bmp) return -1;
+    if ((p->flags & ILC_MASK) && mask) st->mask = copy_bitmap(mask);
+    if (!(p->flags & ILC_MASK)) key = CLR_NONE_;
+    else if (key == CLR_DEFAULT_) key = corner_pixel(bmp);
     int first = (int)p->images.size(), n = b.width / p->cx;
-    for (int i = 0; i < (n > 0 ? n : 1); i++) p->images.push_back({ NULL, bmp, i });
+    for (int i = 0; i < (n > 0 ? n : 1); i++) { image im; im.s = st; im.index = i; im.key = key; p->images.push_back(im); }
     return first;
 }
-static WINAPI int tt_ImageList_Add(void *h, HANDLE bmp, HANDLE mask) { (void)mask; imagelist *p = il(h); return p ? add_bitmap(p, bmp) : -1; }
-static WINAPI int tt_ImageList_AddMasked(void *h, HANDLE bmp, COLORREF key) { (void)key; imagelist *p = il(h); return p ? add_bitmap(p, bmp) : -1; }
+static WINAPI int tt_ImageList_Add(void *h, HANDLE bmp, HANDLE mask) { imagelist *p = il(h); return p ? add_bitmap(p, bmp, mask, CLR_NONE_) : -1; }
+static WINAPI int tt_ImageList_AddMasked(void *h, HANDLE bmp, COLORREF key) { imagelist *p = il(h); return p ? add_bitmap(p, bmp, nullptr, key) : -1; }
 static WINAPI int tt_ImageList_ReplaceIcon(void *h, int i, HANDLE icon)
 {
     imagelist *p = il(h);
@@ -212,17 +278,24 @@ static WINAPI int tt_ImageList_ReplaceIcon(void *h, int i, HANDLE icon)
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
     static ci_t ci = u32<ci_t>("CopyIcon");
     HANDLE copy = ci ? ci(icon) : icon;   /* the list owns a copy; the caller may destroy its icon */
-    if (i < 0) { p->images.push_back({ copy, NULL, 0 }); return (int)p->images.size() - 1; }
+    image im; im.icon = copy;
+    if (i < 0) { p->images.push_back(im); return (int)p->images.size() - 1; }
     if ((size_t)i >= p->images.size()) return -1;
-    p->images[(size_t)i] = { copy, NULL, 0 };
+    if (p->images[(size_t)i].icon) { typedef BOOL (WINAPI *di_t)(HANDLE); u32<di_t>("DestroyIcon")(p->images[(size_t)i].icon); }
+    p->images[(size_t)i] = im;
     return i;
 }
+static WINAPI int tt_ImageList_AddIcon(void *h, HANDLE icon) { return tt_ImageList_ReplaceIcon(h, -1, icon); }
 static WINAPI BOOL tt_ImageList_Replace(void *h, int i, HANDLE bmp, HANDLE mask)
 {
-    (void)mask;
     imagelist *p = il(h);
     if (!p || i < 0 || (size_t)i >= p->images.size()) return FALSE;
-    p->images[(size_t)i] = { NULL, bmp, 0 };
+    auto st = std::make_shared<strip>();
+    st->bmp = copy_bitmap(bmp);
+    if (!st->bmp) return FALSE;
+    if ((p->flags & ILC_MASK) && mask) st->mask = copy_bitmap(mask);
+    image im; im.s = st;
+    p->images[(size_t)i] = im;
     return TRUE;
 }
 static WINAPI BOOL tt_ImageList_Remove(void *h, int i)
@@ -252,35 +325,119 @@ static WINAPI BOOL tt_ImageList_GetImageInfo(void *h, int i, IMAGEINFO_ *info)
     if (!p || !info || i < 0 || (size_t)i >= p->images.size()) return FALSE;
     memset(info, 0, sizeof *info);
     const image &im = p->images[(size_t)i];
-    info->hbmImage = im.bitmap;
+    if (im.s) { info->hbmImage = im.s->bmp; info->hbmMask = im.s->mask; }
     info->left = im.index * p->cx; info->right = info->left + p->cx; info->bottom = p->cy;
     return TRUE;
 }
-static WINAPI COLORREF tt_ImageList_SetBkColor(void *h, COLORREF c) { imagelist *p = il(h); if (!p) return 0xFFFFFFFF; COLORREF o = p->bk; p->bk = c; return o; }
-static WINAPI COLORREF tt_ImageList_GetBkColor(void *h) { imagelist *p = il(h); return p ? p->bk : 0xFFFFFFFF; }
-static WINAPI BOOL tt_ImageList_Draw(void *h, int i, HDC dc, int x, int y, UINT style)
+static WINAPI BOOL tt_ImageList_GetImageRect(void *h, int i, RECT *r)
 {
-    (void)style;
     imagelist *p = il(h);
-    if (!p || i < 0 || (size_t)i >= p->images.size()) return FALSE;
+    if (!p || !r || i < 0 || (size_t)i >= p->images.size()) return FALSE;
     const image &im = p->images[(size_t)i];
+    *r = { im.index * p->cx, 0, im.index * p->cx + p->cx, p->cy };
+    return TRUE;
+}
+static WINAPI COLORREF tt_ImageList_SetBkColor(void *h, COLORREF c) { imagelist *p = il(h); if (!p) return CLR_NONE_; COLORREF o = p->bk; p->bk = c; return o; }
+static WINAPI COLORREF tt_ImageList_GetBkColor(void *h) { imagelist *p = il(h); return p ? p->bk : CLR_NONE_; }
+static WINAPI UINT tt_ImageList_GetFlags(void *h) { imagelist *p = il(h); return p ? p->flags : 0; }
+static WINAPI BOOL tt_ImageList_SetFlags(void *h, UINT f) { imagelist *p = il(h); if (!p) return FALSE; p->flags = f; return TRUE; }
+/* overlay images 1..15 for INDEXTOOVERLAYMASK(n) in the drawing style */
+static WINAPI BOOL tt_ImageList_SetOverlayImage(void *h, int i, int overlay)
+{
+    imagelist *p = il(h);
+    if (!p || overlay < 1 || overlay > 15 || i < -1 || i >= (int)p->images.size()) return FALSE;
+    p->overlay[overlay] = i;
+    return TRUE;
+}
+static void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx, int cy, COLORREF bk, UINT style)
+{
+    bool transparent = (style & 1 /* ILD_TRANSPARENT */) || bk == CLR_NONE_;
     if (im.icon) {
         typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
         static die_t die = u32<die_t>("DrawIconEx");
-        return die ? die(dc, x, y, im.icon, p->cx, p->cy, 0, NULL, 3 /* DI_NORMAL */) : TRUE;
+        if (!transparent) fill_bk(dc, x, y, cx, cy, bk);
+        if (die) die(dc, x, y, im.icon, cx, cy, 0, NULL, (style & 0x10 /* ILD_MASK */) ? 1 /* DI_MASK */ : 3 /* DI_NORMAL */);
+        return;
     }
+    if (!im.s || !im.s->bmp) return;
     typedef HDC (WINAPI *ccdc_t)(HDC); typedef HANDLE (WINAPI *so_t)(HDC, HANDLE); typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD); typedef BOOL (WINAPI *dd_t)(HDC);
+    typedef BOOL (WINAPI *tb_t)(HDC, int, int, int, int, HDC, int, int, int, int, UINT); typedef BOOL (WINAPI *mb_t)(HDC, int, int, int, int, HDC, int, int, HANDLE, int, int, DWORD);
     static ccdc_t ccdc = g32<ccdc_t>("CreateCompatibleDC"); static so_t so = g32<so_t>("SelectObject"); static bb_t bb = g32<bb_t>("BitBlt"); static dd_t dd = g32<dd_t>("DeleteDC");
-    if (!ccdc || !so || !bb || !im.bitmap) return TRUE;
+    static tb_t tblt = g32<tb_t>("GdiTransparentBlt"); static mb_t mblt = g32<mb_t>("MaskBlt");
     HDC src = ccdc(dc);
-    HANDLE old = so(src, im.bitmap);
-    bb(dc, x, y, p->cx, p->cy, src, im.index * p->cx, 0, 0x00CC0020 /* SRCCOPY */);
+    HANDLE old = so(src, im.s->bmp);
+    int sx = im.index * p->cx;
+    bool masked = (p->flags & ILC_MASK) && !(style & 0x20 /* ILD_IMAGE */) && (im.s->mask || im.key != CLR_NONE_);
+    if (masked && !transparent) fill_bk(dc, x, y, cx, cy, bk);   /* ILD_NORMAL with a background colour: the mask shows it */
+    if (!masked) bb(dc, x, y, cx, cy, src, sx, 0, 0x00CC0020 /* SRCCOPY */);
+    else if (im.s->mask) mblt(dc, x, y, cx, cy, src, sx, 0, im.s->mask, sx, 0, 0xAACC0020 /* MAKEROP4(SRCCOPY, dest) */);
+    else tblt(dc, x, y, cx, cy, src, sx, 0, cx, cy, im.key);
     so(src, old);
-    if (dd) dd(src);
-    return TRUE;
+    dd(src);
 }
 static WINAPI BOOL tt_ImageList_DrawEx(void *h, int i, HDC dc, int x, int y, int dx, int dy, COLORREF bk, COLORREF fg, UINT style)
-{ (void)dx; (void)dy; (void)bk; (void)fg; return tt_ImageList_Draw(h, i, dc, x, y, style); }
+{
+    (void)fg;
+    imagelist *p = il(h);
+    if (!p || i < 0 || (size_t)i >= p->images.size()) return FALSE;
+    int cx = dx > 0 ? std::min(dx, p->cx) : p->cx, cy = dy > 0 ? std::min(dy, p->cy) : p->cy;
+    if (bk == CLR_DEFAULT_) bk = p->bk;
+    draw_one(p, p->images[(size_t)i], dc, x, y, cx, cy, bk, style);
+    int ov = (int)((style >> 8) & 0xF);   /* INDEXTOOVERLAYMASK */
+    if (ov && p->overlay[ov] >= 0 && p->overlay[ov] < (int)p->images.size()) draw_one(p, p->images[(size_t)p->overlay[ov]], dc, x, y, cx, cy, CLR_NONE_, style | 1);
+    return TRUE;
+}
+static WINAPI BOOL tt_ImageList_Draw(void *h, int i, HDC dc, int x, int y, UINT style) { return tt_ImageList_DrawEx(h, i, dc, x, y, 0, 0, CLR_DEFAULT_, CLR_DEFAULT_, style); }
+struct IMAGELISTDRAWPARAMS_ { DWORD cbSize; void *himl; int i; HDC hdcDst; int x, y, cx, cy, xBitmap, yBitmap; COLORREF rgbBk, rgbFg; UINT fStyle; DWORD dwRop, fState, Frame; COLORREF crEffect; };
+static WINAPI BOOL tt_ImageList_DrawIndirect(IMAGELISTDRAWPARAMS_ *d)
+{
+    if (!d || d->cbSize < offsetof(IMAGELISTDRAWPARAMS_, fState)) return FALSE;
+    return tt_ImageList_DrawEx(d->himl, d->i, d->hdcDst, d->x, d->y, d->cx, d->cy, d->rgbBk, d->rgbFg, d->fStyle);
+}
+/* ImageList_Copy: ILCF_MOVE (0) copies src's image over dst's, ILCF_SWAP (1) exchanges them */
+static WINAPI BOOL tt_ImageList_Copy(void *dst, int id, void *src, int is, UINT flags)
+{
+    imagelist *d = il(dst), *s = il(src);
+    if (!d || !s || id < 0 || is < 0 || (size_t)id >= d->images.size() || (size_t)is >= s->images.size()) return FALSE;
+    typedef HANDLE (WINAPI *ci_t)(HANDLE);
+    static ci_t ci = u32<ci_t>("CopyIcon");
+    if (flags & 1) { std::swap(d->images[(size_t)id], s->images[(size_t)is]); return TRUE; }
+    image im = s->images[(size_t)is];
+    if (im.icon) im.icon = ci(im.icon);
+    d->images[(size_t)id] = im;
+    return TRUE;
+}
+/* ImageList_LoadImage: a bitmap (or icon) resource or file, cut into cx-wide images */
+static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, int cx, int grow, COLORREF mask, UINT type, UINT flags)
+{
+    typedef HANDLE (WINAPI *li_t)(HINSTANCE, const WCHAR *, UINT, int, int, UINT);
+    static li_t li = u32<li_t>("LoadImageW");
+    HANDLE img = li(inst, name, type, 0, 0, flags | (type == 0 ? 0x2000 /* LR_CREATEDIBSECTION */ : 0));
+    if (!img) return NULL;
+    void *list = NULL;
+    if (type == 0 /* IMAGE_BITMAP */) {
+        BITMAP_ b;
+        if (bitmap_info(img, &b)) {
+            if (cx <= 0) cx = b.height;
+            int n = cx > 0 ? b.width / cx : 0;
+            list = tt_ImageList_Create(cx, b.height, (mask != CLR_NONE_ ? ILC_MASK : 0) | 0x20 /* ILC_COLOR32 */, n, grow);
+            if (list) { if (mask != CLR_NONE_) tt_ImageList_AddMasked(list, img, mask); else tt_ImageList_Add(list, img, NULL); }
+        }
+        typedef BOOL (WINAPI *do_t)(HANDLE); g32<do_t>("DeleteObject")(img);
+    } else {
+        int sz = cx > 0 ? cx : 32;
+        list = tt_ImageList_Create(sz, sz, ILC_MASK | 0x20, 1, grow);
+        if (list) tt_ImageList_ReplaceIcon(list, -1, img);
+        typedef BOOL (WINAPI *di_t)(HANDLE); u32<di_t>("DestroyIcon")(img);
+    }
+    return list;
+}
+static WINAPI void *tt_ImageList_LoadImageA(HINSTANCE inst, const char *name, int cx, int grow, COLORREF mask, UINT type, UINT flags)
+{
+    if ((ULONG_PTR)name < 0x10000) return tt_ImageList_LoadImageW(inst, (const WCHAR *)name, cx, grow, mask, type, flags);
+    tt::U16 w(name);
+    return tt_ImageList_LoadImageW(inst, w.c_str(), cx, grow, mask, type, flags);
+}
 static WINAPI void *tt_ImageList_Duplicate(void *h)
 {
     imagelist *p = il(h);
@@ -372,5 +529,7 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(ImageList_GetIconSize), TT_X(ImageList_SetIconSize), TT_X(ImageList_GetImageInfo), TT_X(ImageList_SetBkColor), TT_X(ImageList_GetBkColor),
     TT_X(ImageList_Draw), TT_X(ImageList_DrawEx), TT_X(ImageList_Duplicate), TT_X(ImageList_BeginDrag), TT_X(ImageList_DragEnter),
     TT_X(ImageList_DragMove), TT_X(ImageList_DragLeave), TT_X(ImageList_DragShowNolock), TT_X(ImageList_EndDrag),
+    TT_X(ImageList_AddIcon), TT_X(ImageList_GetImageRect), TT_X(ImageList_GetFlags), TT_X(ImageList_SetFlags), TT_X(ImageList_SetOverlayImage),
+    TT_X(ImageList_DrawIndirect), TT_X(ImageList_Copy), TT_X(ImageList_LoadImageW), TT_X(ImageList_LoadImageA), { "ImageList_LoadImage", (void *)tt_ImageList_LoadImageA },
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric), { "#380", (void *)tt_LoadIconMetric }, { "#381", (void *)tt_LoadIconWithScaleDown },
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect })

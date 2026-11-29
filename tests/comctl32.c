@@ -657,7 +657,7 @@ static void test_treeview(void)
 
 typedef struct { UINT msg; WPARAM wp; LPARAM lp; int code; int a, b; } ccnote;
 static ccnote ccn[512]; static int nccn;
-static int deltapos_refuse, deltapos_override = -12345, cc_ansi, tip_setitem, tip_place;
+static int deltapos_refuse, deltapos_override = -12345, cc_ansi, tip_setitem, tip_place, dropdown_ret;
 static HWND ccparent;
 static LRESULT CALLBACK ccparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -670,6 +670,9 @@ static LRESULT CALLBACK ccparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
                 if (n->code == UDN_DELTAPOS) { n->a = ((NMUPDOWN *)l)->iPos; n->b = ((NMUPDOWN *)l)->iDelta; }
                 else if (n->code == NM_CLICK && nm->hwndFrom && GetDlgCtrlID(nm->hwndFrom) == 40) n->a = (int)((NMMOUSE *)l)->dwItemSpec;
                 else if (n->code == NM_TOOLTIPSCREATED) n->lp = (LPARAM)((NMTOOLTIPSCREATED *)l)->hwndToolTips;
+                else if ((n->code == NM_CLICK || n->code == NM_LDOWN || n->code == NM_RCLICK) && nm->hwndFrom && GetDlgCtrlID(nm->hwndFrom) == 80) n->a = (int)((NMMOUSE *)l)->dwItemSpec;
+                else if (n->code == TBN_DROPDOWN || n->code == TBN_BEGINDRAG || n->code == TBN_ENDDRAG || n->code == TBN_DELETINGBUTTON) n->a = ((NMTOOLBARW *)l)->iItem;
+                else if (n->code == TBN_HOTITEMCHANGE) { n->a = ((NMTBHOTITEM *)l)->idOld; n->b = ((NMTBHOTITEM *)l)->idNew; }
             } else if (m == WM_DRAWITEM) { n->a = (int)((DRAWITEMSTRUCT *)l)->itemID; n->b = (int)((DRAWITEMSTRUCT *)l)->itemData; }
         }
         if (m == WM_NOTIFY && ((NMHDR *)l)->code == (UINT)UDN_DELTAPOS) {
@@ -679,6 +682,8 @@ static LRESULT CALLBACK ccparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (m == WM_DRAWITEM) return TRUE;
         if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_GETDISPINFOW) { NMTTDISPINFOW *di = (NMTTDISPINFOW *)l; wcscpy(di->szText, L"from callback"); di->lpszText = di->szText; if (tip_setitem) di->uFlags |= TTF_DI_SETITEM; }
         if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_GETDISPINFOA) { NMTTDISPINFOA *di = (NMTTDISPINFOA *)l; strcpy(di->szText, "ansi callback"); di->lpszText = di->szText; }
+        if (m == WM_NOTIFY && ((NMHDR *)l)->code == TBN_GETINFOTIPW && ((NMTBGETINFOTIPW *)l)->iItem == 101) { wcscpy(((NMTBGETINFOTIPW *)l)->pszText, L"info tip"); return 0; }
+        if (m == WM_NOTIFY && ((NMHDR *)l)->code == TBN_DROPDOWN) return dropdown_ret;
         if (m == WM_NOTIFY && ((NMHDR *)l)->code == TTN_SHOW && tip_place) { SetWindowPos(((NMHDR *)l)->hwndFrom, NULL, 5, 6, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); return TRUE; }
         return 0;
     }
@@ -1219,6 +1224,293 @@ static void test_tooltips(void)
     DestroyWindow(tt);
 }
 
+/* ------------------------------------------------------------------ image lists: masks, copies, loading */
+
+/* a 32-bpp top-down DIB section of w x h filled by f(x, y) */
+static HBITMAP make_dib(int w, int h, DWORD (*f)(int, int), DWORD **bits_out)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB } };
+    DWORD *bits = NULL;
+    HBITMAP b = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) bits[y * w + x] = f(x, y);
+    if (bits_out) *bits_out = bits;
+    return b;
+}
+/* two 16x16 images: red and green squares on magenta */
+static DWORD two_images(int x, int y) { int lx = x % 16; if (lx < 4 || lx >= 12 || y < 4 || y >= 12) return 0xFF00FF; return x < 16 ? 0xFF0000 : 0x00FF00; }
+static DWORD dc_pixel(HDC dc, int x, int y) { COLORREF c = GetPixel(dc, x, y); return (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c); }
+
+typedef BOOL (WINAPI *il_rect_t)(HIMAGELIST, int, RECT *);
+typedef DWORD (WINAPI *il_flags_t)(HIMAGELIST);
+static void test_imagelist_more(void)
+{
+    DWORD *tbits;
+    HBITMAP target = make_dib(32, 32, two_images, &tbits);
+    HDC dc = CreateCompatibleDC(NULL);
+    SelectObject(dc, target);
+    /* regression: the list kept the caller's HBITMAP, which applications delete right after adding */
+    HIMAGELIST il = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 2);
+    HBITMAP strip = make_dib(32, 16, two_images, NULL);
+    CHECK(ImageList_AddMasked(il, strip, RGB(255, 0, 255)) == 0 && ImageList_GetImageCount(il) == 2);
+    DeleteObject(strip);
+    for (int i = 0; i < 32 * 32; i++) tbits[i] = 0x0000FF;
+    CHECK(ImageList_Draw(il, 1, dc, 0, 0, ILD_TRANSPARENT));
+    CHECK(dc_pixel(dc, 8, 8) == 0x00FF00);   /* the second image */
+    CHECK(dc_pixel(dc, 1, 1) == 0x0000FF);   /* the masked corner shows the target */
+    /* ILD_NORMAL with a background colour: the mask shows that colour */
+    CHECK(ImageList_SetBkColor(il, RGB(255, 255, 0)) == CLR_NONE && ImageList_GetBkColor(il) == RGB(255, 255, 0));
+    CHECK(ImageList_Draw(il, 0, dc, 16, 0, ILD_NORMAL));
+    CHECK(dc_pixel(dc, 24, 8) == 0xFF0000 && dc_pixel(dc, 17, 1) == 0xFFFF00);
+    /* ILD_IMAGE ignores the mask */
+    CHECK(ImageList_Draw(il, 0, dc, 0, 16, ILD_IMAGE));
+    CHECK(dc_pixel(dc, 1, 17) == 0xFF00FF);
+    CHECK(!ImageList_Draw(il, 2, dc, 0, 0, ILD_NORMAL));   /* failure: no such image */
+    /* a list without ILC_MASK draws the key colour too */
+    HIMAGELIST nm = ImageList_Create(16, 16, ILC_COLOR32, 2, 2);
+    strip = make_dib(32, 16, two_images, NULL);
+    ImageList_AddMasked(nm, strip, RGB(255, 0, 255));
+    for (int i = 0; i < 32 * 32; i++) tbits[i] = 0x0000FF;
+    ImageList_Draw(nm, 0, dc, 0, 0, ILD_TRANSPARENT);
+    CHECK(dc_pixel(dc, 1, 1) == 0xFF00FF);
+    /* a 1-bpp mask strip: each image uses its own part of the mask (MaskBlt offsets) */
+    HIMAGELIST ml = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 2);
+    BYTE mbits[16 * 4] = { 0 };   /* 32x16, word-aligned rows: image 0 fully opaque (1 = keep the image), image 1 transparent */
+    for (int y = 0; y < 16; y++) { mbits[y * 4] = 0xFF; mbits[y * 4 + 1] = 0xFF; }
+    HBITMAP mask = CreateBitmap(32, 16, 1, 1, mbits);
+    CHECK(ImageList_Add(ml, strip, mask) == 0);
+    DeleteObject(mask); DeleteObject(strip);
+    for (int i = 0; i < 32 * 32; i++) tbits[i] = 0x0000FF;
+    ImageList_Draw(ml, 0, dc, 0, 0, ILD_TRANSPARENT);
+    ImageList_Draw(ml, 1, dc, 16, 0, ILD_TRANSPARENT);
+    CHECK(dc_pixel(dc, 1, 1) == 0xFF00FF && dc_pixel(dc, 24, 8) == 0x0000FF);
+    /* rectangles, flags, overlays, copies, icons */
+    RECT r;
+    il_rect_t pImageList_GetImageRect = (il_rect_t)GetProcAddress(GetModuleHandleW(L"comctl32.dll"), "ImageList_GetImageRect");   /* undocumented */
+    il_flags_t pImageList_GetFlags = (il_flags_t)GetProcAddress(GetModuleHandleW(L"comctl32.dll"), "ImageList_GetFlags");
+    CHECK(pImageList_GetImageRect && pImageList_GetFlags);
+    CHECK(pImageList_GetImageRect(il, 1, &r) && r.left == 16 && r.right == 32 && r.bottom == 16);
+    CHECK(!pImageList_GetImageRect(il, 5, &r));
+    CHECK(pImageList_GetFlags(il) == (ILC_COLOR32 | ILC_MASK));
+    CHECK(ImageList_SetOverlayImage(il, 1, 1) && !ImageList_SetOverlayImage(il, 1, 16) && !ImageList_SetOverlayImage(il, 7, 2));
+    CHECK(ImageList_Copy(il, 0, il, 1, ILCF_SWAP));
+    for (int i = 0; i < 32 * 32; i++) tbits[i] = 0x0000FF;
+    ImageList_Draw(il, 0, dc, 0, 0, ILD_TRANSPARENT);
+    CHECK(dc_pixel(dc, 8, 8) == 0x00FF00);   /* swapped */
+    CHECK(!ImageList_Copy(il, 0, il, 9, ILCF_MOVE));
+    HICON icon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    CHECK(ImageList_AddIcon(il, icon) == 2 && ImageList_GetImageCount(il) == 3);
+    /* ImageList_LoadImage from a .bmp file, cut into 16-wide images */
+    WCHAR path[MAX_PATH]; GetTempPathW(MAX_PATH, path); wcscat(path, L"tt_il_test.bmp");
+    {
+        BYTE file[54 + 48 * 16 * 3];
+        memset(file, 0, sizeof file);
+        BITMAPFILEHEADER *fh = (BITMAPFILEHEADER *)file; BITMAPINFOHEADER *ih = (BITMAPINFOHEADER *)(file + 14);
+        fh->bfType = 0x4D42; fh->bfSize = sizeof file; fh->bfOffBits = 54;
+        ih->biSize = 40; ih->biWidth = 48; ih->biHeight = 16; ih->biPlanes = 1; ih->biBitCount = 24;
+        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD w; WriteFile(f, file, sizeof file, &w, NULL); CloseHandle(f);
+    }
+    HIMAGELIST li = ImageList_LoadImageW(NULL, path, 16, 1, CLR_DEFAULT, IMAGE_BITMAP, LR_LOADFROMFILE);
+    int cx = 0, cy = 0;
+    CHECK(li && ImageList_GetImageCount(li) == 3 && ImageList_GetIconSize(li, &cx, &cy) && cx == 16 && cy == 16);
+    CHECK(ImageList_LoadImageW(NULL, L"no such file.bmp", 16, 1, CLR_NONE, IMAGE_BITMAP, LR_LOADFROMFILE) == NULL);   /* failure */
+    DeleteFileW(path);
+    ImageList_Destroy(li); ImageList_Destroy(il); ImageList_Destroy(nm); ImageList_Destroy(ml);
+    DeleteDC(dc); DeleteObject(target);
+}
+
+/* ------------------------------------------------------------------ toolbar */
+
+static void test_toolbar(void)
+{
+    /* defaults: 23x22 buttons for 16x16 bitmaps */
+    HWND tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, ccparent, (HMENU)80, NULL, NULL);
+    CHECK(tb != NULL);
+    CHECK(GetWindowLongW(tb, GWL_STYLE) & CCS_TOP);   /* default alignment */
+    CHECK(SendMessageW(tb, TB_GETBUTTONSIZE, 0, 0) == MAKELONG(23, 22));
+    CHECK(SendMessageW(tb, TB_BUTTONCOUNT, 0, 0) == 0);
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    /* bitmaps: the first index of the added images; the same bitmap again gives its old index */
+    HBITMAP strip = make_dib(48, 16, two_images, NULL);
+    TBADDBITMAP ab = { NULL, (UINT_PTR)strip };
+    CHECK(SendMessageW(tb, TB_ADDBITMAP, 3, (LPARAM)&ab) == 0);
+    CHECK(SendMessageW(tb, TB_ADDBITMAP, 3, (LPARAM)&ab) == 0);
+    TBADDBITMAP std = { HINST_COMMCTRL, IDB_STD_SMALL_COLOR };
+    CHECK(SendMessageW(tb, TB_ADDBITMAP, 0, (LPARAM)&std) == 3);
+    TBADDBITMAP bad = { HINST_COMMCTRL, 77 };
+    CHECK(SendMessageW(tb, TB_ADDBITMAP, 0, (LPARAM)&bad) == -1);   /* failure: unknown standard bitmap */
+    CHECK(ImageList_GetImageCount((HIMAGELIST)SendMessageW(tb, TB_GETIMAGELIST, 0, 0)) == 3 + 15);
+    /* strings */
+    CHECK(SendMessageW(tb, TB_ADDSTRINGW, 0, (LPARAM)L"&Open\0Save\0") == 0);
+    CHECK(SendMessageW(tb, TB_ADDSTRINGW, 0, (LPARAM)L"Third\0") == 2);
+    WCHAR buf[64];
+    CHECK(SendMessageW(tb, TB_GETSTRINGW, MAKEWPARAM(64, 1), (LPARAM)buf) == 4 && !wcscmp(buf, L"Save"));
+    CHECK(SendMessageW(tb, TB_GETSTRINGW, MAKEWPARAM(64, 9), (LPARAM)buf) == -1);
+    /* buttons */
+    TBBUTTON b[5] = {
+        { 0, 101, TBSTATE_ENABLED, BTNS_BUTTON, { 0 }, 11, 0 },
+        { 0, 0, 0, BTNS_SEP, { 0 }, 0, -1 },
+        { 1, 102, TBSTATE_ENABLED, BTNS_CHECK, { 0 }, 12, 1 },
+        { 2, 103, TBSTATE_ENABLED, BTNS_DROPDOWN, { 0 }, 13, (INT_PTR)L"Menu" },
+        { 1, 104, 0, BTNS_BUTTON, { 0 }, 14, -1 },
+    };
+    CHECK(SendMessageW(tb, TB_ADDBUTTONSW, 5, (LPARAM)b));
+    CHECK(SendMessageW(tb, TB_BUTTONCOUNT, 0, 0) == 5);
+    CHECK(SendMessageW(tb, TB_COMMANDTOINDEX, 103, 0) == 3 && SendMessageW(tb, TB_COMMANDTOINDEX, 999, 0) == -1);
+    TBBUTTON got;
+    CHECK(SendMessageW(tb, TB_GETBUTTON, 2, (LPARAM)&got) && got.idCommand == 102 && got.fsStyle == BTNS_CHECK && got.dwData == 12 && got.iString == 1);
+    CHECK(!SendMessageW(tb, TB_GETBUTTON, 9, (LPARAM)&got));   /* failure */
+    /* the text makes the buttons taller than the bitmap */
+    LRESULT bs = SendMessageW(tb, TB_GETBUTTONSIZE, 0, 0);
+    CHECK(HIWORD(bs) > 22 && LOWORD(bs) >= 23);
+    RECT r0, r1, r2;
+    CHECK(SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&r0) && SendMessageW(tb, TB_GETITEMRECT, 1, (LPARAM)&r1) && SendMessageW(tb, TB_GETITEMRECT, 2, (LPARAM)&r2));
+    CHECK(r0.left == 0 && r0.right == LOWORD(bs) && r1.left == r0.right && r1.right - r1.left == 8 && r2.left == r1.right);
+    CHECK(SendMessageW(tb, TB_GETRECT, 103, (LPARAM)&r1) && r1.right - r1.left == LOWORD(bs));   /* no arrow without TBSTYLE_EX_DRAWDDARROWS */
+    CHECK(!SendMessageW(tb, TB_GETITEMRECT, 7, (LPARAM)&r1));
+    /* button text: the string list or the button's own string */
+    CHECK(SendMessageW(tb, TB_GETBUTTONTEXTW, 101, (LPARAM)buf) == 5 && !wcscmp(buf, L"&Open"));
+    CHECK(SendMessageW(tb, TB_GETBUTTONTEXTW, 103, (LPARAM)buf) == 4 && !wcscmp(buf, L"Menu"));
+    CHECK(SendMessageW(tb, TB_GETBUTTONTEXTW, 999, (LPARAM)buf) == -1);
+    UINT cmd = 0;
+    CHECK(SendMessageW(tb, TB_MAPACCELERATORW, 'o', (LPARAM)&cmd) && cmd == 101);
+    CHECK(!SendMessageW(tb, TB_MAPACCELERATORW, 'z', (LPARAM)&cmd));
+    /* states */
+    CHECK(SendMessageW(tb, TB_GETSTATE, 104, 0) == 0 && SendMessageW(tb, TB_GETSTATE, 999, 0) == -1);
+    CHECK(SendMessageW(tb, TB_ISBUTTONENABLED, 104, 0) == 0 && SendMessageW(tb, TB_ISBUTTONCHECKED, 999, 0) == -1);
+    CHECK(SendMessageW(tb, TB_CHECKBUTTON, 102, TRUE) && SendMessageW(tb, TB_ISBUTTONCHECKED, 102, 0));
+    CHECK(SendMessageW(tb, TB_SETSTATE, 102, TBSTATE_ENABLED) && SendMessageW(tb, TB_GETSTATE, 102, 0) == TBSTATE_ENABLED);
+    CHECK(!SendMessageW(tb, TB_ENABLEBUTTON, 999, TRUE));   /* failure */
+    /* hiding a button moves the ones after it */
+    SendMessageW(tb, TB_HIDEBUTTON, 101, TRUE);
+    CHECK(SendMessageW(tb, TB_ISBUTTONHIDDEN, 101, 0) && !SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&r0));
+    SendMessageW(tb, TB_GETITEMRECT, 1, (LPARAM)&r1);
+    CHECK(r1.left == 0);
+    SendMessageW(tb, TB_HIDEBUTTON, 101, FALSE);
+    /* hit-testing: a button's index, minus a separator's, -1 elsewhere */
+    SendMessageW(tb, TB_GETITEMRECT, 2, (LPARAM)&r2);
+    POINT pt = { r2.left + 3, r2.top + 3 };
+    CHECK(SendMessageW(tb, TB_HITTEST, 0, (LPARAM)&pt) == 2);
+    SendMessageW(tb, TB_GETITEMRECT, 1, (LPARAM)&r1);
+    pt.x = r1.left + 2;
+    CHECK(SendMessageW(tb, TB_HITTEST, 0, (LPARAM)&pt) == -1);   /* the separator at index 1 */
+    pt.x = 5000;
+    CHECK(SendMessageW(tb, TB_HITTEST, 0, (LPARAM)&pt) == -1);
+    /* a click: TBN_BEGINDRAG, NM_LDOWN, NM_RELEASEDCAPTURE, TBN_ENDDRAG, WM_COMMAND, NM_CLICK */
+    SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&r0);
+    nccn = 0;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r0.left + 3, r0.top + 3));
+    CHECK(GetCapture() == tb && SendMessageW(tb, TB_ISBUTTONPRESSED, 101, 0));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r0.left + 3, r0.top + 3));
+    CHECK(GetCapture() == NULL && !SendMessageW(tb, TB_ISBUTTONPRESSED, 101, 0));
+    int i = find_cc(WM_COMMAND, 0, 0);
+    CHECK(i >= 0 && ccn[i].wp == MAKEWPARAM(101, BN_CLICKED) && ccn[i].lp == (LPARAM)tb);
+    int bd = find_cc(WM_NOTIFY, TBN_BEGINDRAG, 0), ed = find_cc(WM_NOTIFY, TBN_ENDDRAG, 0), cl = find_cc(WM_NOTIFY, NM_CLICK, 0);
+    CHECK(bd >= 0 && ccn[bd].a == 101 && ed > bd && ed < i && cl > i && ccn[cl].a == 101 && find_cc(WM_NOTIFY, NM_LDOWN, 0) > bd);
+    /* released outside: no command */
+    nccn = 0;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r0.left + 3, r0.top + 3));
+    SendMessageW(tb, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(r0.left + 3, r0.bottom + 30));
+    CHECK(!SendMessageW(tb, TB_ISBUTTONPRESSED, 101, 0));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r0.left + 3, r0.bottom + 30));
+    CHECK(count_cc(WM_COMMAND, 0) == 0);
+    /* a check button toggles; a disabled button sends nothing */
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r2.left + 3, r2.top + 3));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r2.left + 3, r2.top + 3));
+    CHECK(SendMessageW(tb, TB_ISBUTTONCHECKED, 102, 0));
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r2.left + 3, r2.top + 3));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r2.left + 3, r2.top + 3));
+    CHECK(!SendMessageW(tb, TB_ISBUTTONCHECKED, 102, 0));
+    RECT r4; SendMessageW(tb, TB_GETITEMRECT, 4, (LPARAM)&r4);
+    nccn = 0;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r4.left + 3, r4.top + 3));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r4.left + 3, r4.top + 3));
+    CHECK(count_cc(WM_COMMAND, 0) == 0);
+    /* drop-down: without TBSTYLE_EX_DRAWDDARROWS the whole button drops down (no command) */
+    RECT r3; SendMessageW(tb, TB_GETITEMRECT, 3, (LPARAM)&r3);
+    nccn = 0;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r3.left + 3, r3.top + 3));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r3.left + 3, r3.top + 3));
+    i = find_cc(WM_NOTIFY, TBN_DROPDOWN, 0);
+    CHECK(i >= 0 && ccn[i].a == 103 && count_cc(WM_COMMAND, 0) == 0);
+    /* with the arrows the button grows by the arrow, and only the arrow drops down */
+    CHECK(SendMessageW(tb, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DRAWDDARROWS) == 0 && SendMessageW(tb, TB_GETEXTENDEDSTYLE, 0, 0) == TBSTYLE_EX_DRAWDDARROWS);
+    SendMessageW(tb, TB_GETITEMRECT, 3, (LPARAM)&r3);
+    CHECK(r3.right - r3.left == LOWORD(SendMessageW(tb, TB_GETBUTTONSIZE, 0, 0)) + 11);
+    nccn = 0;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r3.left + 3, r3.top + 3));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r3.left + 3, r3.top + 3));
+    CHECK(count_cc(WM_NOTIFY, TBN_DROPDOWN) == 0 && count_cc(WM_COMMAND, 0) == 1);
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r3.right - 3, r3.top + 3));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r3.right - 3, r3.top + 3));
+    CHECK(count_cc(WM_NOTIFY, TBN_DROPDOWN) == 1 && count_cc(WM_COMMAND, 0) == 1);
+    /* TBDDRET_TREATPRESSED continues as a press */
+    dropdown_ret = TBDDRET_TREATPRESSED; nccn = 0;
+    SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r3.right - 3, r3.top + 3));
+    SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r3.right - 3, r3.top + 3));
+    dropdown_ret = 0;
+    CHECK(count_cc(WM_NOTIFY, TBN_DROPDOWN) == 1 && count_cc(WM_COMMAND, 0) == 1);
+    /* button info */
+    TBBUTTONINFOW bi = { sizeof bi, TBIF_COMMAND | TBIF_IMAGE | TBIF_LPARAM | TBIF_STATE | TBIF_STYLE | TBIF_TEXT | TBIF_SIZE };
+    bi.pszText = buf; bi.cchText = 64;
+    CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 103, (LPARAM)&bi) == 3 && bi.idCommand == 103 && bi.iImage == 2 && bi.lParam == 13 && !wcscmp(buf, L"Menu")
+          && bi.cx == r3.right - r3.left);
+    bi.dwMask = TBIF_TEXT | TBIF_BYINDEX; buf[0] = 'x';
+    CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 0, (LPARAM)&bi) == 0 && buf[0] == 0);   /* string-list text is not reported */
+    bi.cbSize = sizeof bi - 4;
+    CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 103, (LPARAM)&bi) == -1);   /* failure: cbSize */
+    bi.cbSize = sizeof bi; bi.dwMask = TBIF_TEXT | TBIF_LPARAM; bi.pszText = L"Renamed"; bi.lParam = 99;
+    CHECK(SendMessageW(tb, TB_SETBUTTONINFOW, 101, (LPARAM)&bi));
+    CHECK(SendMessageW(tb, TB_GETBUTTONTEXTW, 101, (LPARAM)buf) == 7 && !wcscmp(buf, L"Renamed"));
+    CHECK(!SendMessageW(tb, TB_SETBUTTONINFOW, 999, (LPARAM)&bi));
+    /* ids and images */
+    CHECK(SendMessageW(tb, TB_CHANGEBITMAP, 101, 2) && SendMessageW(tb, TB_GETBITMAP, 101, 0) == 2 && SendMessageW(tb, TB_GETBITMAP, 999, 0) == -1);
+    CHECK(SendMessageW(tb, TB_SETCMDID, 4, 105) && SendMessageW(tb, TB_COMMANDTOINDEX, 105, 0) == 4);
+    CHECK(SendMessageW(tb, TB_MOVEBUTTON, 4, 0) && SendMessageW(tb, TB_COMMANDTOINDEX, 105, 0) == 0);
+    /* deleting: TBN_DELETINGBUTTON */
+    nccn = 0;
+    CHECK(SendMessageW(tb, TB_DELETEBUTTON, 0, 0) && SendMessageW(tb, TB_BUTTONCOUNT, 0, 0) == 4);
+    i = find_cc(WM_NOTIFY, TBN_DELETINGBUTTON, 0);
+    CHECK(i >= 0 && ccn[i].a == 105);
+    CHECK(!SendMessageW(tb, TB_DELETEBUTTON, 9, 0));
+    /* padding, bitmap size, indent */
+    CHECK(SendMessageW(tb, TB_GETPADDING, 0, 0) == MAKELONG(7, 6));
+    CHECK(SendMessageW(tb, TB_SETPADDING, 0, MAKELPARAM(10, 8)) == MAKELONG(7, 6) && SendMessageW(tb, TB_GETPADDING, 0, 0) == MAKELONG(10, 8));
+    CHECK(!SendMessageW(tb, TB_SETBITMAPSIZE, 0, MAKELPARAM(-1, 16)));   /* failure */
+    SendMessageW(tb, TB_SETINDENT, 12, 0);
+    SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&r0);
+    CHECK(r0.left == 12);
+    /* TB_AUTOSIZE: across the top of the parent */
+    SendMessageW(tb, TB_AUTOSIZE, 0, 0);
+    RECT pr, wr; GetClientRect(ccparent, &pr); GetWindowRect(tb, &wr);
+    POINT tl = { wr.left, wr.top }; ScreenToClient(ccparent, &tl);
+    CHECK(wr.right - wr.left == pr.right && tl.x == 0 && tl.y == GetSystemMetrics(SM_CYEDGE));
+    /* tooltips are made on demand and ask TBN_GETINFOTIP, then the parent */
+    DestroyWindow(tb);
+    nccn = 0;
+    tb = CreateToolbarEx(ccparent, WS_CHILD | WS_VISIBLE | TBSTYLE_TOOLTIPS | TBSTYLE_FLAT, 80, 0, NULL, 0, b, 3, 0, 0, 16, 16, sizeof(TBBUTTON));
+    CHECK(tb != NULL && SendMessageW(tb, TB_BUTTONCOUNT, 0, 0) == 3 && (GetWindowLongW(tb, GWL_STYLE) & TBSTYLE_TRANSPARENT));
+    CHECK(count_cc(WM_NOTIFY, NM_TOOLTIPSCREATED) == 0);
+    HWND tips = (HWND)SendMessageW(tb, TB_GETTOOLTIPS, 0, 0);
+    CHECK(tips != NULL && count_cc(WM_NOTIFY, NM_TOOLTIPSCREATED) == 1 && SendMessageW(tips, TTM_GETTOOLCOUNT, 0, 0) == 2);
+    TTTOOLINFOW ti = { sizeof ti }; ti.hwnd = tb; ti.uId = 101; ti.lpszText = buf; buf[0] = 0;
+    SendMessageW(tips, TTM_GETTEXTW, 64, (LPARAM)&ti);
+    CHECK(!wcscmp(buf, L"info tip"));
+    ti.uId = 102; buf[0] = 0;
+    SendMessageW(tips, TTM_GETTEXTW, 64, (LPARAM)&ti);
+    CHECK(!wcscmp(buf, L"from callback"));
+    /* flat toolbars hot-track: TBN_HOTITEMCHANGE */
+    SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&r0);
+    nccn = 0;
+    SendMessageW(tb, WM_MOUSEMOVE, 0, MAKELPARAM(r0.left + 2, r0.top + 2));
+    i = find_cc(WM_NOTIFY, TBN_HOTITEMCHANGE, 0);
+    CHECK(i >= 0 && ccn[i].b == 101 && SendMessageW(tb, TB_GETHOTITEM, 0, 0) == 0);
+    CHECK(SendMessageW(tb, TB_SETHOTITEM, -1, 0) == 0 && SendMessageW(tb, TB_GETHOTITEM, 0, 0) == -1);
+    DestroyWindow(tb);
+    CHECK(!IsWindow(tips));
+    DeleteObject(strip);
+}
+
 int main(void)
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
@@ -1284,6 +1576,8 @@ int main(void)
     test_updown();
     test_hotkey();
     test_tooltips();
+    test_imagelist_more();
+    test_toolbar();
 
     /* ordinal-only imports resolve */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");
