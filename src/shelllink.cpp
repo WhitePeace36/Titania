@@ -1,0 +1,553 @@
+/*
+ * CLSID_ShellLink: IShellLinkW, IShellLinkA, IPersistFile, IPersistStream on real .lnk files
+ * (src/lnk.cpp has the format). The object holds the link's fields; the target path is kept as an
+ * absolute Windows path (plus the unexpanded %VARIABLE% form when it was given that way) and the
+ * ID list is derived from it, except for lists that name no file system path (kept as given).
+ *
+ * Interfaces other than IShellLinkW are tear-offs embedded in the object (one identity, one
+ * reference count).
+ */
+#include "com.h"
+#include "istream.h"
+#include "lnk.h"
+
+extern void *tt_pidl_from_path(const WCHAR *path);      /* comdlg.cpp: an item ID list for any path */
+
+namespace {
+
+TT_GUID(CLSID_ShellLink_, 0x00021401, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IShellLinkA_, 0x000214EE, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IShellLinkW_, 0x000214F9, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersist_, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistFile_, 0x0000010B, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+#define HR_WIN32(e) ((HRESULT)(0x80070000u | ((e) & 0xFFFF)))
+#define SLGP_RAWPATH 0x4
+#define INFOTIPSIZE 1024
+
+struct FILETIME_ { DWORD lo, hi; };
+struct FIND_DATAW { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo, r0, r1; WCHAR name[260], alt[14]; };
+struct FIND_DATAA { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo, r0, r1; char name[260], alt[14]; };
+static_assert(sizeof(FIND_DATAW) == 592 && sizeof(FIND_DATAA) == 320, "WIN32_FIND_DATA");
+struct FILE_ATTR_DATA { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo; };
+
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+void set_error(DWORD e) { k32<void (WINAPI *)(DWORD)>("SetLastError")(e); }
+DWORD last_error() { return k32<DWORD (WINAPI *)(void)>("GetLastError")(); }
+void *co_alloc(size_t n) { return ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n); }
+
+tt_wstr wz(const WCHAR *s) { return s ? tt_wstr(s) : tt_wstr(); }
+bool get_attrs(const tt_wstr &p, FILE_ATTR_DATA &d)
+{
+    return k32<BOOL (WINAPI *)(const WCHAR *, int, void *)>("GetFileAttributesExW")(p.c_str(), 0, &d);
+}
+bool exists(const tt_wstr &p) { FILE_ATTR_DATA d; return !p.empty() && get_attrs(p, d); }
+tt_wstr full_path(const tt_wstr &p)
+{
+    WCHAR b[1024];
+    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW")(p.c_str(), 1024, b, nullptr);
+    return n && n < 1024 ? tt_wstr(b) : tt_wstr();
+}
+tt_wstr long_path(const tt_wstr &p)
+{
+    WCHAR b[1024];
+    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetLongPathNameW")(p.c_str(), b, 1024);
+    return n && n < 1024 ? tt_wstr(b) : p;
+}
+tt_wstr search_path(const tt_wstr &p, const WCHAR *ext)
+{
+    WCHAR b[1024];
+    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("SearchPathW")(nullptr, p.c_str(), ext, 1024, b, nullptr);
+    return n && n < 1024 ? tt_wstr(b) : tt_wstr();
+}
+tt_wstr expand(const tt_wstr &s)
+{
+    WCHAR b[2048];
+    DWORD n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW")(s.c_str(), b, 2048);
+    return n && n <= 2048 ? tt_wstr(b) : s;
+}
+bool has_ext(const tt_wstr &p)
+{
+    size_t dot = p.rfind(u'.'), sl = p.rfind(u'\\');
+    return dot != tt_wstr::npos && (sl == tt_wstr::npos || dot > sl);
+}
+bool is_absolute(const tt_wstr &p) { return (p.size() >= 2 && p[1] == ':') || (p.size() >= 2 && p[0] == '\\' && p[1] == '\\'); }
+void copy_out(WCHAR *dst, int cch, const tt_wstr &s)
+{
+    if (!dst || cch <= 0) return;
+    size_t n = s.size() < (size_t)cch - 1 ? s.size() : (size_t)cch - 1;
+    memcpy(dst, s.data(), n * 2);
+    dst[n] = 0;
+}
+/* the A interface's strings are in the ANSI code page */
+tt_wstr from_a(const char *s)
+{
+    if (!s) return tt_wstr();
+    auto mb = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
+    int n = mb(0 /* CP_ACP */, 0, s, -1, nullptr, 0);
+    if (n <= 0) return tt_wstr();
+    tt_wstr r((size_t)n, 0);
+    mb(0, 0, s, -1, &r[0], n);
+    r.resize((size_t)n - 1);
+    return r;
+}
+void to_a(char *dst, int cch, const tt_wstr &s)
+{
+    if (!dst || cch <= 0) return;
+    auto wc = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    int n = wc(0, 0, s.c_str(), -1, dst, cch, nullptr, nullptr);
+    if (n <= 0) { /* truncated: WideCharToMultiByte wrote nothing usable */
+        tt_wstr t = s;
+        while (!t.empty() && (n = wc(0, 0, t.c_str(), -1, dst, cch, nullptr, nullptr)) <= 0) t.pop_back();
+        if (n <= 0) dst[0] = 0;
+    }
+    dst[cch - 1] = 0;
+}
+
+struct IShellLinkW_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetPath(WCHAR *file, int cch, FIND_DATAW *fd, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetIDList(void **pidl) = 0;
+    virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;
+    virtual HRESULT WINAPI GetDescription(WCHAR *s, int cch) = 0;
+    virtual HRESULT WINAPI SetDescription(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI GetWorkingDirectory(WCHAR *s, int cch) = 0;
+    virtual HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI GetArguments(WCHAR *s, int cch) = 0;
+    virtual HRESULT WINAPI SetArguments(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI GetHotkey(WORD *k) = 0;
+    virtual HRESULT WINAPI SetHotkey(WORD k) = 0;
+    virtual HRESULT WINAPI GetShowCmd(int *c) = 0;
+    virtual HRESULT WINAPI SetShowCmd(int c) = 0;
+    virtual HRESULT WINAPI GetIconLocation(WCHAR *s, int cch, int *idx) = 0;
+    virtual HRESULT WINAPI SetIconLocation(const WCHAR *s, int idx) = 0;
+    virtual HRESULT WINAPI SetRelativePath(const WCHAR *s, DWORD reserved) = 0;
+    virtual HRESULT WINAPI Resolve(HWND h, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetPath(const WCHAR *s) = 0;
+};
+struct IShellLinkA_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetIDList(void **pidl) = 0;
+    virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;
+    virtual HRESULT WINAPI GetDescription(char *s, int cch) = 0;
+    virtual HRESULT WINAPI SetDescription(const char *s) = 0;
+    virtual HRESULT WINAPI GetWorkingDirectory(char *s, int cch) = 0;
+    virtual HRESULT WINAPI SetWorkingDirectory(const char *s) = 0;
+    virtual HRESULT WINAPI GetArguments(char *s, int cch) = 0;
+    virtual HRESULT WINAPI SetArguments(const char *s) = 0;
+    virtual HRESULT WINAPI GetHotkey(WORD *k) = 0;
+    virtual HRESULT WINAPI SetHotkey(WORD k) = 0;
+    virtual HRESULT WINAPI GetShowCmd(int *c) = 0;
+    virtual HRESULT WINAPI SetShowCmd(int c) = 0;
+    virtual HRESULT WINAPI GetIconLocation(char *s, int cch, int *idx) = 0;
+    virtual HRESULT WINAPI SetIconLocation(const char *s, int idx) = 0;
+    virtual HRESULT WINAPI SetRelativePath(const char *s, DWORD reserved) = 0;
+    virtual HRESULT WINAPI Resolve(HWND h, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetPath(const char *s) = 0;
+};
+struct IPersistFile_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(const WCHAR *name, DWORD mode) = 0;
+    virtual HRESULT WINAPI Save(const WCHAR *name, BOOL remember) = 0;
+    virtual HRESULT WINAPI SaveCompleted(const WCHAR *name) = 0;
+    virtual HRESULT WINAPI GetCurFile(WCHAR **name) = 0;
+};
+struct IPersistStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(IStream_ *s) = 0;
+    virtual HRESULT WINAPI Save(IStream_ *s, BOOL clear_dirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(uint64_t *size) = 0;
+};
+
+class ShellLink;
+/* tear-off base: identity and reference count are the link's */
+template <class I> struct TearOff : I {
+    ShellLink *o;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+};
+
+struct LinkA final : TearOff<IShellLinkA_> {
+    HRESULT WINAPI GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags) override;
+    HRESULT WINAPI GetIDList(void **pidl) override;
+    HRESULT WINAPI SetIDList(const void *pidl) override;
+    HRESULT WINAPI GetDescription(char *s, int cch) override;
+    HRESULT WINAPI SetDescription(const char *s) override;
+    HRESULT WINAPI GetWorkingDirectory(char *s, int cch) override;
+    HRESULT WINAPI SetWorkingDirectory(const char *s) override;
+    HRESULT WINAPI GetArguments(char *s, int cch) override;
+    HRESULT WINAPI SetArguments(const char *s) override;
+    HRESULT WINAPI GetHotkey(WORD *k) override;
+    HRESULT WINAPI SetHotkey(WORD k) override;
+    HRESULT WINAPI GetShowCmd(int *c) override;
+    HRESULT WINAPI SetShowCmd(int c) override;
+    HRESULT WINAPI GetIconLocation(char *s, int cch, int *idx) override;
+    HRESULT WINAPI SetIconLocation(const char *s, int idx) override;
+    HRESULT WINAPI SetRelativePath(const char *s, DWORD reserved) override;
+    HRESULT WINAPI Resolve(HWND h, DWORD flags) override;
+    HRESULT WINAPI SetPath(const char *s) override;
+};
+struct PersistFile final : TearOff<IPersistFile_> {
+    HRESULT WINAPI GetClassID(GUID *clsid) override;
+    HRESULT WINAPI IsDirty() override;
+    HRESULT WINAPI Load(const WCHAR *name, DWORD mode) override;
+    HRESULT WINAPI Save(const WCHAR *name, BOOL remember) override;
+    HRESULT WINAPI SaveCompleted(const WCHAR *name) override { return S_OK; }
+    HRESULT WINAPI GetCurFile(WCHAR **name) override;
+};
+struct PersistStream final : TearOff<IPersistStream_> {
+    HRESULT WINAPI GetClassID(GUID *clsid) override;
+    HRESULT WINAPI IsDirty() override;
+    HRESULT WINAPI Load(IStream_ *s) override;
+    HRESULT WINAPI Save(IStream_ *s, BOOL clear_dirty) override;
+    HRESULT WINAPI GetSizeMax(uint64_t *size) override;
+};
+
+class ShellLink final : public tt::Com<ShellLink, IShellLinkW_> {
+public:
+    tt_lnk l;
+    tt_wstr cur_file;
+    bool dirty = false;
+    LinkA a;
+    PersistFile pf;
+    PersistStream ps;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+    ShellLink() { a.o = this; pf.o = this; ps.o = this; }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        void *r = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IShellLinkW_) r = static_cast<IShellLinkW_ *>(this);
+        else if (iid == IID_IShellLinkA_) r = static_cast<IShellLinkA_ *>(&a);
+        else if (iid == IID_IPersistFile_ || iid == IID_IPersist_) r = static_cast<IPersistFile_ *>(&pf);
+        else if (iid == IID_IPersistStream_) r = static_cast<IPersistStream_ *>(&ps);
+        *out = r;
+        if (!r) return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+
+    /* ---- IShellLinkW ---- */
+    HRESULT WINAPI GetPath(WCHAR *file, int cch, FIND_DATAW *fd, DWORD flags) override
+    {
+        if (!file && cch) return E_INVALIDARG;
+        tt::ScopedLock g(lock);
+        if (fd) memset(fd, 0, sizeof *fd);
+        tt_wstr p = (flags & SLGP_RAWPATH) && !l.env_target.empty() ? l.env_target : l.path;
+        copy_out(file, cch, p);
+        if (l.path.empty()) return S_FALSE;
+        if (fd) {
+            size_t sl = l.path.rfind(u'\\');
+            copy_out(fd->name, 260, sl == tt_wstr::npos ? l.path : l.path.substr(sl + 1));
+            FILE_ATTR_DATA d;
+            if (get_attrs(l.path, d)) {
+                fd->attrs = d.attrs; fd->ct = d.ct; fd->at = d.at; fd->wt = d.wt;
+                fd->size_hi = d.size_hi; fd->size_lo = d.size_lo;
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetIDList(void **pidl) override
+    {
+        if (!pidl) return E_INVALIDARG;
+        tt::ScopedLock g(lock);
+        *pidl = nullptr;
+        if (!l.path.empty()) *pidl = tt_pidl_from_path(l.path.c_str());
+        else if (!l.idlist.empty()) {
+            *pidl = co_alloc(l.idlist.size());
+            if (*pidl) memcpy(*pidl, l.idlist.data(), l.idlist.size());
+        }
+        return *pidl ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI SetIDList(const void *pidl) override
+    {
+        if (!pidl) return E_INVALIDARG;
+        WCHAR b[1024] = { 0 };
+        bool fs = ((BOOL (WINAPI *)(const void *, WCHAR *, DWORD, int))tt_builtin_lookup("shell32", "SHGetPathFromIDListEx"))(pidl, b, 1024, 0);
+        UINT sz = ((UINT (WINAPI *)(const void *))tt_builtin_lookup("shell32", "ILGetSize"))(pidl);
+        tt::ScopedLock g(lock);
+        l.env_target.clear();
+        l.idlist.clear();
+        l.path = fs ? tt_wstr(b) : tt_wstr();
+        if (!fs) l.idlist.assign((const uint8_t *)pidl, (const uint8_t *)pidl + sz);
+        dirty = true;
+        return S_OK;
+    }
+    HRESULT str_set(tt_wstr &f, const WCHAR *s, size_t max)
+    {
+        tt::ScopedLock g(lock);
+        tt_wstr v = wz(s);
+        if (v.size() > max) v.resize(max);
+        if (v != f) { f = v; dirty = true; }
+        return S_OK;
+    }
+    HRESULT str_get(const tt_wstr &f, WCHAR *s, int cch)
+    {
+        if (!s) return E_INVALIDARG;
+        tt::ScopedLock g(lock);
+        copy_out(s, cch, f);
+        return S_OK;
+    }
+    HRESULT WINAPI GetDescription(WCHAR *s, int cch) override { return str_get(l.desc, s, cch); }
+    HRESULT WINAPI SetDescription(const WCHAR *s) override { return str_set(l.desc, s, INFOTIPSIZE - 1); }
+    HRESULT WINAPI GetWorkingDirectory(WCHAR *s, int cch) override { return str_get(l.workdir, s, cch); }
+    HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) override { return str_set(l.workdir, s, 1023); }
+    HRESULT WINAPI GetArguments(WCHAR *s, int cch) override { return str_get(l.args, s, cch); }
+    HRESULT WINAPI SetArguments(const WCHAR *s) override { return str_set(l.args, s, 0xFFFF); }
+    HRESULT WINAPI GetHotkey(WORD *k) override { if (!k) return E_INVALIDARG; *k = l.hotkey; return S_OK; }
+    HRESULT WINAPI SetHotkey(WORD k) override { l.hotkey = k; dirty = true; return S_OK; }
+    HRESULT WINAPI GetShowCmd(int *c) override { if (!c) return E_INVALIDARG; *c = l.show; return S_OK; }
+    HRESULT WINAPI SetShowCmd(int c) override { l.show = c; dirty = true; return S_OK; }
+    HRESULT WINAPI GetIconLocation(WCHAR *s, int cch, int *idx) override
+    {
+        if (!s || !idx) return E_INVALIDARG;
+        tt::ScopedLock g(lock);
+        copy_out(s, cch, l.icon_env.empty() ? l.icon : l.icon_env);
+        *idx = l.icon_index;
+        return S_OK;
+    }
+    HRESULT WINAPI SetIconLocation(const WCHAR *s, int idx) override
+    {
+        tt::ScopedLock g(lock);
+        tt_wstr v = wz(s);
+        if (v.find(u'%') != tt_wstr::npos) { l.icon_env = v; l.icon = expand(v); }
+        else { l.icon_env.clear(); l.icon = v; }
+        l.icon_index = idx;
+        dirty = true;
+        return S_OK;
+    }
+    HRESULT WINAPI SetRelativePath(const WCHAR *s, DWORD) override { return str_set(l.relpath, s, 1023); }
+    HRESULT WINAPI Resolve(HWND, DWORD) override
+    {
+        tt::ScopedLock g(lock);
+        if (l.path.empty() || exists(l.path) || l.relpath.empty() || cur_file.empty()) return S_OK;
+        /* the target moved together with the link: try the relative path from the link's folder */
+        size_t sl = cur_file.rfind(u'\\');
+        if (sl == tt_wstr::npos) return S_OK;
+        tt_wstr c = full_path(cur_file.substr(0, sl + 1) + l.relpath);
+        if (!c.empty() && exists(c)) { l.path = long_path(c); l.env_target.clear(); dirty = true; }
+        return S_OK;
+    }
+    HRESULT WINAPI SetPath(const WCHAR *s) override
+    {
+        if (!s) return E_INVALIDARG;
+        tt_wstr p = s;
+        if (p.size() >= 2 && p.front() == '"' && p.back() == '"') p = p.substr(1, p.size() - 2);
+        if (p.find(u'"') != tt_wstr::npos) return E_INVALIDARG;
+        tt_wstr env;
+        if (p.find(u'%') != tt_wstr::npos) { env = p; p = expand(p); }
+        tt_wstr r;
+        if (!p.empty()) {
+            if (is_absolute(p)) r = full_path(p);
+            else {
+                tt_wstr f = full_path(p);
+                r = exists(f) ? f : search_path(p, nullptr);
+                if (r.empty()) r = search_path(p, (const WCHAR *)u".exe");
+                if (r.empty()) r = f;
+            }
+            if (r.empty()) return E_FAIL;
+            while (r.size() > 3 && r.back() == '\\') r.pop_back();
+            if (!exists(r) && !has_ext(r)) {
+                /* "C:\dir\program" names program.exe (or a batch file) when that exists */
+                for (const char16_t *e : { u".exe", u".com", u".bat", u".cmd" }) {
+                    tt_wstr c = r + (const WCHAR *)e;
+                    if (exists(c)) { r = c; break; }
+                }
+            }
+            if (exists(r)) r = long_path(r);
+        }
+        tt::ScopedLock g(lock);
+        l.path = r;
+        l.env_target = env;
+        l.idlist.clear();
+        l.darwin.clear();
+        dirty = true;
+        return S_OK;
+    }
+
+    /* ---- serialisation ---- */
+    std::vector<uint8_t> image()
+    {
+        tt::ScopedLock g(lock);
+        FILE_ATTR_DATA d;
+        if (!l.path.empty() && get_attrs(l.path, d)) {
+            l.attrs = d.attrs; l.size = d.size_lo;
+            l.ctime = (uint64_t)d.ct.hi << 32 | d.ct.lo; l.atime = (uint64_t)d.at.hi << 32 | d.at.lo; l.wtime = (uint64_t)d.wt.hi << 32 | d.wt.lo;
+        }
+        return tt_lnk_build(l);
+    }
+    bool parse(const uint8_t *data, size_t n)
+    {
+        tt_lnk nl;
+        if (!tt_lnk_parse(data, n, nl)) return false;
+        if (!nl.env_target.empty()) nl.path = expand(nl.env_target);
+        if (!nl.icon_env.empty()) nl.icon = expand(nl.icon_env);
+        tt::ScopedLock g(lock);
+        l = nl;
+        dirty = false;
+        return true;
+    }
+};
+
+template <class I> HRESULT WINAPI TearOff<I>::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
+template <class I> ULONG WINAPI TearOff<I>::AddRef() { return o->AddRef(); }
+template <class I> ULONG WINAPI TearOff<I>::Release() { return o->Release(); }
+
+/* ---- IShellLinkA: the W methods with ANSI code page strings ---- */
+HRESULT WINAPI LinkA::GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags)
+{
+    if (!file && cch) return E_INVALIDARG;
+    WCHAR w[1024];
+    FIND_DATAW fw;
+    HRESULT hr = o->GetPath(w, 1024, fd ? &fw : nullptr, flags);
+    to_a(file, cch, w);
+    if (fd) {
+        memset(fd, 0, sizeof *fd);
+        fd->attrs = fw.attrs; fd->ct = fw.ct; fd->at = fw.at; fd->wt = fw.wt; fd->size_hi = fw.size_hi; fd->size_lo = fw.size_lo;
+        to_a(fd->name, 260, fw.name);
+    }
+    return hr;
+}
+HRESULT WINAPI LinkA::GetIDList(void **pidl) { return o->GetIDList(pidl); }
+HRESULT WINAPI LinkA::SetIDList(const void *pidl) { return o->SetIDList(pidl); }
+#define A_GET(m) HRESULT WINAPI LinkA::m(char *s, int cch) { if (!s) return E_INVALIDARG; WCHAR w[INFOTIPSIZE * 2]; HRESULT hr = o->m(w, INFOTIPSIZE * 2); to_a(s, cch, w); return hr; }
+#define A_SET(m) HRESULT WINAPI LinkA::m(const char *s) { if (!s) return o->m(nullptr); tt_wstr w = from_a(s); return o->m(w.c_str()); }
+A_GET(GetDescription) A_SET(SetDescription)
+A_GET(GetWorkingDirectory) A_SET(SetWorkingDirectory)
+A_SET(SetArguments)
+HRESULT WINAPI LinkA::GetArguments(char *s, int cch)
+{
+    if (!s) return E_INVALIDARG;
+    tt::ScopedLock g(o->lock);
+    to_a(s, cch, o->l.args);
+    return S_OK;
+}
+HRESULT WINAPI LinkA::GetHotkey(WORD *k) { return o->GetHotkey(k); }
+HRESULT WINAPI LinkA::SetHotkey(WORD k) { return o->SetHotkey(k); }
+HRESULT WINAPI LinkA::GetShowCmd(int *c) { return o->GetShowCmd(c); }
+HRESULT WINAPI LinkA::SetShowCmd(int c) { return o->SetShowCmd(c); }
+HRESULT WINAPI LinkA::GetIconLocation(char *s, int cch, int *idx)
+{
+    if (!s || !idx) return E_INVALIDARG;
+    WCHAR w[1024];
+    HRESULT hr = o->GetIconLocation(w, 1024, idx);
+    to_a(s, cch, w);
+    return hr;
+}
+HRESULT WINAPI LinkA::SetIconLocation(const char *s, int idx) { tt_wstr w = from_a(s); return o->SetIconLocation(s ? w.c_str() : nullptr, idx); }
+HRESULT WINAPI LinkA::SetRelativePath(const char *s, DWORD r) { tt_wstr w = from_a(s); return o->SetRelativePath(s ? w.c_str() : nullptr, r); }
+HRESULT WINAPI LinkA::Resolve(HWND h, DWORD f) { return o->Resolve(h, f); }
+HRESULT WINAPI LinkA::SetPath(const char *s) { if (!s) return E_INVALIDARG; tt_wstr w = from_a(s); return o->SetPath(w.c_str()); }
+
+/* ---- IPersistFile ---- */
+HRESULT WINAPI PersistFile::GetClassID(GUID *c) { if (!c) return E_POINTER; *c = CLSID_ShellLink_; return S_OK; }
+HRESULT WINAPI PersistFile::IsDirty() { return o->dirty ? S_OK : S_FALSE; }
+HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
+{
+    if (!name) return E_INVALIDARG;
+    auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
+    auto read = k32<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("ReadFile");
+    auto close = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
+    HANDLE h = create(name, 0x80000000 /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
+    std::vector<uint8_t> buf;
+    uint8_t chunk[16384];
+    DWORD got;
+    while (read(h, chunk, sizeof chunk, &got, nullptr) && got) {
+        buf.insert(buf.end(), chunk, chunk + got);
+        if (buf.size() > (64u << 20)) break;
+    }
+    close(h);
+    if (!o->parse(buf.data(), buf.size())) return E_FAIL;
+    tt::ScopedLock g(o->lock);
+    o->cur_file = full_path(name);
+    if (o->cur_file.empty()) o->cur_file = name;
+    (void)mode;
+    return S_OK;
+}
+HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
+{
+    tt_wstr target;
+    {
+        tt::ScopedLock g(o->lock);
+        target = name ? full_path(name) : o->cur_file;
+        if (name && target.empty()) target = name;
+    }
+    if (target.empty()) return E_INVALIDARG;
+    std::vector<uint8_t> img = o->image();
+    auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
+    auto write = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
+    auto close = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
+    HANDLE h = create(target.c_str(), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* NORMAL */, nullptr);
+    if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
+    DWORD put = 0;
+    BOOL ok = write(h, img.data(), (DWORD)img.size(), &put, nullptr) && put == img.size();
+    DWORD err = ok ? 0 : last_error();
+    close(h);
+    if (!ok) return HR_WIN32(err ? err : 112 /* ERROR_DISK_FULL */);
+    {
+        tt::ScopedLock g(o->lock);
+        if (remember || !name) { o->cur_file = target; o->dirty = false; }
+    }
+    set_error(0);
+    return S_OK;
+}
+HRESULT WINAPI PersistFile::GetCurFile(WCHAR **name)
+{
+    if (!name) return E_POINTER;
+    tt::ScopedLock g(o->lock);
+    if (o->cur_file.empty()) { *name = nullptr; return S_FALSE; }
+    *name = tt_co_wcsdup(o->cur_file.c_str());
+    return S_OK;
+}
+
+/* ---- IPersistStream ---- */
+HRESULT WINAPI PersistStream::GetClassID(GUID *c) { if (!c) return E_POINTER; *c = CLSID_ShellLink_; return S_OK; }
+HRESULT WINAPI PersistStream::IsDirty() { return o->dirty ? S_OK : S_FALSE; }
+HRESULT WINAPI PersistStream::Load(IStream_ *s)
+{
+    if (!s) return E_POINTER;
+    std::vector<uint8_t> buf;
+    uint8_t chunk[4096];
+    for (;;) {
+        ULONG got = 0;
+        HRESULT hr = s->Read(chunk, sizeof chunk, &got);
+        if (hr < 0) return hr;
+        buf.insert(buf.end(), chunk, chunk + got);
+        if (got < sizeof chunk || buf.size() > (64u << 20)) break;
+    }
+    return o->parse(buf.data(), buf.size()) ? S_OK : E_FAIL;
+}
+HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
+{
+    if (!s) return E_POINTER;
+    std::vector<uint8_t> img = o->image();
+    ULONG put = 0;
+    HRESULT hr = s->Write(img.data(), (ULONG)img.size(), &put);
+    if (hr < 0) return hr;
+    if (clear_dirty) o->dirty = false;
+    return S_OK;
+}
+HRESULT WINAPI PersistStream::GetSizeMax(uint64_t *size)
+{
+    if (!size) return E_POINTER;
+    *size = o->image().size();
+    return S_OK;
+}
+
+HRESULT create_shelllink(const GUID &iid, void **out)
+{
+    ShellLink *l = new ShellLink();
+    HRESULT hr = l->QueryInterface(iid, out);
+    l->Release();
+    return hr;
+}
+
+} // namespace
+
+TT_COM_CLASS(ShellLink, CLSID_ShellLink_, create_shelllink)

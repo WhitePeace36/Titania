@@ -59,6 +59,8 @@ static void *pidl_for(const wstr &path)
     *(USHORT *)(p + cb) = 0;
     return p;
 }
+/* shelllink.cpp: the list of a path that need not exist (IShellLink::GetIDList of a missing target) */
+void *tt_pidl_from_path(const WCHAR *path) { return pidl_for(wstr(path)); }
 static void *pidl_desktop() { BYTE *p = (BYTE *)co_alloc(2); *(USHORT *)p = 0; return p; }
 static bool pidl_is_desktop(const void *pidl) { return pidl && !*(const USHORT *)pidl; }
 /* the path of a list built here; "" otherwise */
