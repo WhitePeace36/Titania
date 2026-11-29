@@ -102,6 +102,20 @@ template <class C> ostreambuf_iter<C> *put_number(ostreambuf_iter<C> *ret, ostre
     ios->wide = 0;
     return ret;
 }
+/* the C runtime formats with its LC_NUMERIC decimal point (as Microsoft's _Fput_v3 expects, it looks
+ * the point up in localeconv()): back to '.', which put_number replaces with numpunct's */
+size_t c_decimal_point(char *buf, size_t n)
+{
+    struct lconv_ { const char *decimal_point; };
+    const char *dp = MSVCP_API("msvcrt", "localeconv", const lconv_ *(CDECL *)(void))()->decimal_point;
+    size_t dl = strlen(dp);
+    if (!dl || (dl == 1 && dp[0] == '.')) return n;
+    char *at = strstr(buf, dp);
+    if (!at) return n;
+    *at = '.';
+    memmove(at + 1, at + dl, n - (size_t)(at + dl - buf) + 1);
+    return n - (dl - 1);
+}
 /* printf conversion for an integer: base from basefield, '+' for showpos (decimal), '#' for showbase */
 void int_format(char *fmt, const char *len, int flags, bool is_signed)
 {
@@ -158,6 +172,7 @@ template <class C> static WINAPI ostreambuf_iter<C> *num_put_do_put_double(const
     int prec = ios->prec < 0 ? 6 : ios->prec > 300 ? 300 : (int)ios->prec;
     int n = ff == F_FLOATFIELD ? crt_snprintf()(buf, sizeof buf, fmt, v) : crt_snprintf()(buf, sizeof buf, fmt, prec, v);
     if (n < 0 || n >= (int)sizeof buf) n = (int)strlen(buf);
+    n = (int)c_decimal_point(buf, (size_t)n);
     return put_number(ret, dest, ios, fill, buf, (size_t)n, ff == F_FIXED, true);
 }
 template <class C> static WINAPI ostreambuf_iter<C> *num_put_do_put_ldouble(const num_put_obj<C> *f, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, ios_base_obj *ios, C fill, double v)
@@ -1492,6 +1507,79 @@ template <class C> static WINAPI void ios_swap(iostream_obj<C> *a, iostream_obj<
 template <class C> static WINAPI iostream_obj<C> *ios_assign_move(iostream_obj<C> *a, iostream_obj<C> *b) { ios_swap(a, b); return a; }
 
 
+/* ================================================================== num_put/num_get helpers
+ * The private members Microsoft's facets export for binary compatibility (xlocnum: "TRANSITION, ABI"):
+ * the format builders, the output steps and the field collectors, on the same code as the facets. */
+template <class C> static WINAPI char *num_put_Ffmt(const num_put_obj<C> *, char *fmt, char spec, int flags)
+{
+    char *p = fmt;
+    *p++ = '%';
+    if (flags & F_SHOWPOS) *p++ = '+';
+    if (flags & F_SHOWPOINT) *p++ = '#';
+    *p++ = '.'; *p++ = '*';
+    if (spec) *p++ = spec;
+    int ff = flags & F_FLOATFIELD;
+    bool up = flags & F_UPPERCASE;
+    *p++ = ff == F_FIXED ? (up ? 'F' : 'f') : ff == F_FLOATFIELD ? (up ? 'A' : 'a') : ff == F_SCIENTIFIC ? (up ? 'E' : 'e') : (up ? 'G' : 'g');
+    *p = 0;
+    return fmt;
+}
+template <class C> static WINAPI char *num_put_Ifmt(const num_put_obj<C> *, char *fmt, const char *spec, int flags)
+{
+    char *p = fmt;
+    *p++ = '%';
+    if (flags & F_SHOWPOS) *p++ = '+';
+    if (flags & F_SHOWBASE) *p++ = '#';
+    if (spec[0] != 'L') *p++ = spec[0];
+    else { *p++ = 'I'; *p++ = '6'; *p++ = '4'; }
+    int base = flags & F_BASEFIELD;
+    *p++ = base == F_OCT ? 'o' : base != F_HEX ? spec[1] : (flags & F_UPPERCASE) ? 'X' : 'x';
+    *p = 0;
+    return fmt;
+}
+template <class C> static WINAPI ostreambuf_iter<C> *num_put_Fput(const num_put_obj<C> *, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, ios_base_obj *ios, C fill, const char *buf, size_t n)
+{
+    char tmp[512];
+    if (n >= sizeof tmp) n = sizeof tmp - 1;
+    memcpy(tmp, buf, n); tmp[n] = 0;
+    n = c_decimal_point(tmp, n);
+    return put_number(ret, dest, ios, fill, tmp, n, true, true);
+}
+template <class C> static WINAPI ostreambuf_iter<C> *num_put_Iput(const num_put_obj<C> *, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, ios_base_obj *ios, C fill, char *buf, size_t n)
+{ return put_number(ret, dest, ios, fill, buf, n, true, false); }
+template <class C> static WINAPI ostreambuf_iter<C> *num_put_Put(const num_put_obj<C> *, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, const C *p, size_t n)
+{
+    *ret = *dest;
+    for (size_t i = 0; i < n; i++) put_char(ret, p[i]);
+    return ret;
+}
+template <class C> static WINAPI ostreambuf_iter<C> *num_put_Rep(const num_put_obj<C> *, ostreambuf_iter<C> *ret, ostreambuf_iter<C> *dest, C c, size_t n)
+{
+    *ret = *dest;
+    for (size_t i = 0; i < n; i++) put_char(ret, c);
+    return ret;
+}
+/* the integer field in "C" form; the base (8, 10, 16); an empty field when there is no number */
+template <class C> static WINAPI int num_get_Getifld(const num_get_obj<C> *, char *ac, istreambuf_iter<C> *first, istreambuf_iter<C> *, int basefield, const locale_obj *loc)
+{
+    ios_base_obj ios = {};
+    ios.fmtfl = basefield;
+    ios.ploc = const_cast<locale_obj *>(loc);
+    int base = 10;
+    if (!collect_int(first, &ios, ac, 64, &base)) ac[0] = 0;
+    return base;
+}
+/* the floating-point field in "C" form (empty when there is none); the power-of-ten multiplier: 0 */
+template <class C> static WINAPI int num_get_Getffld(const num_get_obj<C> *, char *ac, istreambuf_iter<C> *first, istreambuf_iter<C> *, ios_base_obj *ios, int *hexexp)
+{
+    if (!collect_float(first, ios, ac, 64)) ac[0] = 0;
+    if (hexexp && *hexexp != 1000000000) *hexexp = 0;
+    return 0;
+}
+namespace {
+const char src_getifld[] = "0123456789ABCDEFabcdef-+Xx", src_getffld[] = "0123456789-+Ee", src_getffldx[] = "0123456789ABCDEFabcdef-+XxPp";
+}
+
 /* ================================================================== time_put */
 namespace {
 template <class C> struct time_put_obj : facet { void *tnames; };
@@ -2233,6 +2321,23 @@ TT_EXPORTS("msvcp140", msvcp_timeput,
     { MSVCP_N("??0" TP "IEAA@PEBD_K@Z", 1), (void *)time_put_ctor_name<char16_t> }, { MSVCP_N("??0" TP "IEAA@PEBD_K@Z", 2), (void *)time_put_ctor_name<uint16_t> })
 
 TT_EXPORTS("msvcp140", msvcp_numfacets,
+    X3("?_Ffmt@" NP "AEBAPEADPEADDH@Z", num_put_Ffmt), X3("?_Ifmt@" NP "AEBAPEADPEADPEBDH@Z", num_put_Ifmt),
+    X3("?_Fput@" NP "AEBA?AV?$ostreambuf_iterator@#U?$char_traits@#@std@@@2@V32@AEAVios_base@2@#PEBD_K@Z", num_put_Fput),
+    X3("?_Iput@" NP "AEBA?AV?$ostreambuf_iterator@#U?$char_traits@#@std@@@2@V32@AEAVios_base@2@#PEAD_K@Z", num_put_Iput),
+    X3("?_Put@" NP "AEBA?AV?$ostreambuf_iterator@#U?$char_traits@#@std@@@2@V32@PEB#_K@Z", num_put_Put),
+    X3("?_Rep@" NP "AEBA?AV?$ostreambuf_iterator@#U?$char_traits@#@std@@@2@V32@#_K@Z", num_put_Rep),
+    X3("?_Getifld@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@2@1HAEBVlocale@2@@Z", num_get_Getifld),
+    X3("?_Getffld@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@2@1AEAVios_base@2@PEAH@Z", num_get_Getffld),
+    X3("?_Getffldx@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@2@1AEAVios_base@2@PEAH@Z", num_get_Getffld),
+    { MSVCP_N("?_Src@?1??_Getifld@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1HAEBVlocale@3@@Z@4QBDB", 0), (void *)src_getifld },
+    { MSVCP_N("?_Src@?1??_Getifld@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1HAEBVlocale@3@@Z@4QBDB", 1), (void *)src_getifld },
+    { MSVCP_N("?_Src@?1??_Getifld@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1HAEBVlocale@3@@Z@4QBDB", 2), (void *)src_getifld },
+    { MSVCP_N("?_Src@?1??_Getffld@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", 0), (void *)src_getffld },
+    { MSVCP_N("?_Src@?1??_Getffld@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", 1), (void *)src_getffld },
+    { MSVCP_N("?_Src@?1??_Getffld@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", 2), (void *)src_getffld },
+    { MSVCP_N("?_Src@?1??_Getffldx@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", 0), (void *)src_getffldx },
+    { MSVCP_N("?_Src@?1??_Getffldx@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", 1), (void *)src_getffldx },
+    { MSVCP_N("?_Src@?1??_Getffldx@" NG "AEBAHPEADAEAV?$istreambuf_iterator@#U?$char_traits@#@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", 2), (void *)src_getffldx },
     X3("??0" NP "QEAA@AEBV_Locinfo@1@_K@Z", num_put_ctor_locinfo), X3("??0" NP "QEAA@_K@Z", num_put_ctor), X3("??_F" NP "QEAAXXZ", num_put_ctor_default),
     X3("??1" NP "MEAA@XZ", num_put_dtor), X3("?_Init@" NP "IEAAXAEBV_Locinfo@2@@Z", num_put_Init),
     X3("?_Getcat@" NP "SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", num_put_Getcat),

@@ -2407,8 +2407,75 @@ static void test_time_put_codecvt()
     CHECK(in32(f32, &st, utf8, utf8 + 7, &m1, u32, u32 + 4, &m3) == std::codecvt_base::ok && m3 == u32 + 3 && u32[2] == 0x1F600);
 }
 
-/* time_get<char>: the classic locale's names and a named locale's (through the decorated exports) */
+/* num_put/num_get private helpers (exported for binary compatibility), and the classic stream locale
+ * with a named C runtime locale */
 namespace std { template <class E> struct istreambuf_iterator_ { basic_streambuf<E, char_traits<E>> *_Strbuf; bool _Got; E _Val; }; }
+typedef std::ostreambuf_iterator_<char> out_it;
+typedef std::istreambuf_iterator_<char> in_it0;
+extern "C" {
+__declspec(dllimport) size_t __cdecl num_put_Getcat(const std::locale::facet **, const std::locale *) __asm__("?_Getcat@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+__declspec(dllimport) size_t __cdecl num_get_Getcat(const std::locale::facet **, const std::locale *) __asm__("?_Getcat@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+__declspec(dllimport) char *__cdecl np_Ffmt(const void *, char *, char, int) __asm__("?_Ffmt@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAPEADPEADDH@Z");
+__declspec(dllimport) char *__cdecl np_Ifmt(const void *, char *, const char *, int) __asm__("?_Ifmt@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAPEADPEADPEBDH@Z");
+__declspec(dllimport) out_it *__cdecl np_Fput(const void *, out_it *, out_it *, std::ios_base *, char, const char *, size_t) __asm__("?_Fput@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBD_K@Z");
+__declspec(dllimport) out_it *__cdecl np_Iput(const void *, out_it *, out_it *, std::ios_base *, char, char *, size_t) __asm__("?_Iput@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEAD_K@Z");
+__declspec(dllimport) out_it *__cdecl np_Put(const void *, out_it *, out_it *, const char *, size_t) __asm__("?_Put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@PEBD_K@Z");
+__declspec(dllimport) out_it *__cdecl np_Rep(const void *, out_it *, out_it *, char, size_t) __asm__("?_Rep@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@D_K@Z");
+__declspec(dllimport) int __cdecl ng_Getifld(const void *, char *, in_it0 *, in_it0 *, int, const std::locale *) __asm__("?_Getifld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@1HAEBVlocale@2@@Z");
+__declspec(dllimport) int __cdecl ng_Getffld(const void *, char *, in_it0 *, in_it0 *, std::ios_base *, int *) __asm__("?_Getffld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@1AEAVios_base@2@PEAH@Z");
+__declspec(dllimport) int __cdecl ng_Getffldx(const void *, char *, in_it0 *, in_it0 *, std::ios_base *, int *) __asm__("?_Getffldx@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@1AEAVios_base@2@PEAH@Z");
+__declspec(dllimport) extern const char ng_Src_ifld[] __asm__("?_Src@?1??_Getifld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@3@1HAEBVlocale@3@@Z@4QBDB");
+}
+static void test_num_helpers()
+{
+    const std::locale &c = std::locale::classic();
+    const std::locale::facet *np = nullptr, *ng = nullptr;
+    CHECK(num_put_Getcat(&np, &c) == 4 && num_get_Getcat(&ng, &c) == 4 && np && ng);
+    char fmt[32];
+    CHECK(!strcmp(np_Ffmt(np, fmt, 0, std::ios_base::fixed | std::ios_base::showpos), "%+.*f"));
+    CHECK(!strcmp(np_Ffmt(np, fmt, 'L', std::ios_base::scientific | std::ios_base::uppercase | std::ios_base::showpoint), "%#.*LE"));
+    CHECK(!strcmp(np_Ffmt(np, fmt, 0, 0), "%.*g") && !strcmp(np_Ffmt(np, fmt, 0, std::ios_base::hexfloat), "%.*a"));
+    CHECK(!strcmp(np_Ifmt(np, fmt, "ld", std::ios_base::dec), "%ld") && !strcmp(np_Ifmt(np, fmt, "Lu", std::ios_base::hex | std::ios_base::showbase | std::ios_base::uppercase), "%#I64X"));
+    CHECK(!strcmp(np_Ifmt(np, fmt, "ld", std::ios_base::oct), "%lo"));
+    test_buf b;
+    std::ostream os(&b);
+    out_it it = { false, &b }, ret;
+    char digits[] = "1234567";
+    np_Iput(np, &ret, &it, &os, ' ', digits, 7);
+    np_Put(np, &ret, &ret, "|", 1);
+    np_Rep(np, &ret, &ret, '*', 3);
+    np_Fput(np, &ret, &ret, &os, ' ', "2.5", 3);
+    CHECK(!strcmp(b.out, "1234567|***2.5") && !ret._Failed);
+    os.width(6); b.reset(); it = { false, &b };
+    np_Iput(np, &ret, &it, &os, '_', digits, 2);
+    CHECK(!strcmp(b.out, "____12"));                                     /* padded to the width */
+    {
+        test_buf in("0x1fz");
+        std::istream is(&in);
+        in_it0 first = { &in, false, 0 }, last = { nullptr, false, 0 };
+        char ac[64];
+        CHECK(ng_Getifld(ng, ac, &first, &last, 0, &c) == 16 && !strcmp(ac, "0x1f"));
+        test_buf in2("-12.5e3x"), in3("abc");
+        in_it0 f2 = { &in2, false, 0 }, f3 = { &in3, false, 0 };
+        int hexexp = 0;
+        CHECK(ng_Getffld(ng, ac, &f2, &last, &is, &hexexp) == 0 && !strcmp(ac, "-12.5e3"));
+        CHECK(ng_Getffldx(ng, ac, &f3, &last, &is, &hexexp) == 0 && ac[0] == 0);   /* no number: empty field */
+        CHECK(!strcmp(ng_Src_ifld, "0123456789ABCDEFabcdef-+Xx"));
+    }
+    /* regression: with a named C runtime LC_NUMERIC, num_put printed the CRT's ',' through the classic
+     * stream locale (the CRT's printf now follows LC_NUMERIC) */
+    CHECK(setlocale(0, "German_Germany.1252") != nullptr);
+    b.reset();
+    os.width(0);
+    os << 1.5;
+    CHECK(!strcmp(b.out, "1.5"));
+    b.reset(); it = { false, &b };
+    np_Fput(np, &ret, &it, &os, ' ', "3,25", 4);                         /* _Fput gets the CRT's point too */
+    CHECK(!strcmp(b.out, "3.25"));
+    setlocale(0, "C");
+}
+
+/* time_get<char>: the classic locale's names and a named locale's (through the decorated exports) */
 typedef std::istreambuf_iterator_<char> in_it;
 extern "C" {
 __declspec(dllimport) size_t __cdecl time_get_Getcat(const std::locale::facet **, const std::locale *) __asm__("?_Getcat@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
@@ -2988,6 +3055,7 @@ int main(void)
     test_misc();
     test_time_put_codecvt();
     test_time_get();
+    test_num_helpers();
     test_filesystem();
     test_crt_wrappers();
     test_time_base();
