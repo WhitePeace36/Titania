@@ -1482,6 +1482,23 @@ static void test_capture(void)
         have_mic = 0; capture_calls = 0;
         DirectSoundCaptureEnumerateW(cap_enum_cb, NULL);
     }
+    if (chr != DS_OK) {   /* what the endpoint list says, for the log */
+        IMMDeviceEnumerator *en = NULL;
+        IMMDeviceCollection *col = NULL;
+        UINT n = 0;
+        printf("mic GUID {%08lx-...} not found; capture endpoints:\n", (unsigned long)mic_guid.Data1);
+        if (CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK &&
+            IMMDeviceEnumerator_EnumAudioEndpoints(en, eCapture, DEVICE_STATEMASK_ALL, &col) == S_OK && IMMDeviceCollection_GetCount(col, &n) == S_OK)
+            for (UINT i = 0; i < n; i++) {
+                IMMDevice *d = NULL; LPWSTR id = NULL; DWORD st = 0;
+                if (IMMDeviceCollection_Item(col, i, &d) != S_OK) continue;
+                IMMDevice_GetId(d, &id); IMMDevice_GetState(d, &st);
+                printf("  %ls state %lu\n", id ? id : L"?", st);
+                CoTaskMemFree(id); IMMDevice_Release(d);
+            }
+        if (col) IMMDeviceCollection_Release(col);
+        if (en) IMMDeviceEnumerator_Release(en);
+    }
     CHECK_HR(chr, DS_OK);
     if (!c) return;
     CHECK_HR(IDirectSoundCapture_Initialize(c, NULL), DSERR_ALREADYINITIALIZED);

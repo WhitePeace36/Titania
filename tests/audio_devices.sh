@@ -12,38 +12,41 @@
 # usage: audio_devices.sh [--mic-only] COMMAND...    (cwd: the test directory)
 here=$(cd "$(dirname "$0")" && pwd)
 full=1; [ "$1" = --mic-only ] && { full=0; shift; }
-# sources a killed earlier run left behind would shadow ours (same names)
-pactl list short modules 2>/dev/null | grep -E "source_name=titania_(test_mic|hotplug) " | while read -r m rest; do pactl unload-module "$m"; done
+# the sources are named per run (other test runs may share the server): remove only those whose run is gone
+pactl list short modules 2>/dev/null | sed -n 's/^\([0-9]*\).*source_name=titania_\(test_mic\|hotplug\)_\([0-9]*\) .*/\1 \3/p' | while read -r m pid; do
+    kill -0 "$pid" 2>/dev/null || pactl unload-module "$m"
+done
+MIC=titania_test_mic_$$ HP=titania_hotplug_$$
 dir=$(mktemp -d)
 mkfifo "$dir/mic.fifo" "$dir/hotplug.fifo"
 rm -f audio-ready-hotplug audio-ready-volume
-mic=$(pactl load-module module-pipe-source source_name=titania_test_mic file="$dir/mic.fifo" format=s16le rate=48000 channels=2 \
+mic=$(pactl load-module module-pipe-source source_name=$MIC file="$dir/mic.fifo" format=s16le rate=48000 channels=2 \
       source_properties=device.description=TitaniaTestMic) || { echo "cannot create the test source"; exit 1; }
 # the session manager may restore an earlier volume/mute for the name (WirePlumber does): start neutral
-pactl set-source-mute titania_test_mic 0; pactl set-source-volume titania_test_mic 100%
+pactl set-source-mute $MIC 0; pactl set-source-volume $MIC 100%
 python3 -I "$here/tone_feed.py" "$dir/mic.fifo" 1000 120 & feed=$!
 trap 'kill $feed 2>/dev/null; pactl unload-module "$mic" 2>/dev/null; rm -rf "$dir"' INT TERM
 ctl=
 if [ $full = 1 ]; then
     (
         i=0; while [ ! -e audio-ready-hotplug ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
-        hp=$(pactl load-module module-pipe-source source_name=titania_hotplug file="$dir/hotplug.fifo" format=s16le rate=48000 channels=2 \
+        hp=$(pactl load-module module-pipe-source source_name=$HP file="$dir/hotplug.fifo" format=s16le rate=48000 channels=2 \
              source_properties=device.description=TitaniaHotplug)
         sleep 1
         [ -n "$hp" ] && pactl unload-module "$hp"
         i=0; while [ ! -e audio-ready-volume ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
-        pactl set-source-volume titania_test_mic 30%
+        pactl set-source-volume $MIC 30%
     ) & ctl=$!
 fi
 TITANIA_TEST_DEVICES=1 "$@"; rc=$?
 volok=1
 if [ -n "$ctl" ]; then
     wait $ctl
-    vol=$(pactl get-source-volume titania_test_mic | head -1)
+    vol=$(pactl get-source-volume $MIC | head -1)
     case "$vol" in *" 50% "*) ;; *) volok=0; echo "server volume of the test source: $vol (expected 50 %)" ;; esac
 fi
 kill $feed 2>/dev/null
-pactl set-source-mute titania_test_mic 0; pactl set-source-volume titania_test_mic 100%   # leave a neutral state to be restored
+pactl set-source-mute $MIC 0; pactl set-source-volume $MIC 100%   # leave a neutral state to be restored
 pactl unload-module "$mic"
 wait $feed 2>/dev/null
 rm -rf "$dir" audio-ready-hotplug audio-ready-volume
