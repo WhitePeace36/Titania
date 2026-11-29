@@ -543,17 +543,21 @@ creation usually hides it. Fix: declare the field before the threads
 
 ## 17. Status and roadmap
 
-**Working and tested** (`make check`: 36 headless tests; 43 with the Weston run, which adds
-screenshot pixel checks for GDI and OpenGL):
+**Working and tested** (`make check`: 79 headless tests; 92 with a Wayland session, which adds
+the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel checks on Weston):
 - PE loading and CRT.
 - Threads and all sync primitives.
 - Files and case-insensitive paths.
 - C++ exceptions, and SEH including hardware faults.
 - Persistent registry.
 - Winsock TCP/UDP/IPv6/DNS.
-- WASAPI audio into PipeWire/PulseAudio, verified by recording the sink.
+- Audio (§12) on native PipeWire, with the PulseAudio protocol as fallback: WASAPI render,
+  capture, loopback, endpoint volume, sessions and device hotplug; waveOut/waveIn and
+  PlaySound; builtin XAudio2 2.7-2.9 and X3DAudio. Verified by recording the sink.
 - XInput with hotplug and rumble.
-- Win32 windows and message loops, Wayland toplevels.
+- Win32 windows and message loops, Wayland toplevels. user32 draws the non-client area (frames,
+  scroll bars, menu bars) and popup menus; comctl32 has the list view, header and tree view.
+- Builtin `msvcp140` (x86-64; 1310 of 1515 exports) as a fallback when a program ships none.
 - Child processes (`spawn.cpp`): `CreateProcess` starts another titania with posix_spawn.
   A shared memfd page carries the exact command line, the environment block, the
   `CREATE_SUSPENDED` gate and the 32-bit exit code. A native epoll thread on pidfds signals
@@ -585,24 +589,28 @@ screenshot pixel checks for GDI and OpenGL):
   certificate verification against the system CA store).
 - Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation,
   **Direct3D 11 through DXVK** and **Direct3D 12 through VKD3D-Proton** (validated on a
-  GCN1 GPU with RADV, on headless Weston and KWin's virtual backend).
+  GCN1 GPU with RADV, on headless Weston and in a Plasma session on a physical DisplayPort
+  monitor at 2560x1440, 144 Hz: frames paced at the refresh rate, `wp_presentation` feedback,
+  VKD3D-Proton's `VK_KHR_present_wait` does not block).
 
 **Not yet implemented** (priority order for running real games):
-1. The remaining standard and common controls: menus drawn in the client area, scroll bars in the
-   non-client area, comctl32's list/tree views (dialogs, BUTTON/EDIT/STATIC/LISTBOX/COMBOBOX exist).
-2. Builtin `msvcp140`/`ucrtbase` (vcruntime140 is builtin; native redist DLLs work meanwhile).
-3. Validation in a real Plasma session on a physical display (done so far: headless Weston,
-   `kwin_wayland --virtual`). KWin's virtual backend on the test VM sometimes composites at
-   ~20 fps and withholds `wp_presentation` feedback, for native Vulkan clients too; anything
-   using `VK_KHR_present_wait` (VKD3D-Proton always, DXVK at swapchain teardown) then blocks.
+1. The rest of comctl32: toolbar, status bar, tab, trackbar, up-down and progress controls are
+   plain windows; list/tree view label editing, groups, tooltips and drag images. Popup menus are
+   drawn into the owner's surface (clipped to it) instead of `xdg_popup`. Mouse routing sends no
+   `WM_SETCURSOR`/`WM_MOUSEACTIVATE` yet.
+2. The rest of `msvcp140`: `time_get`, the money/messages/collate facets, named locales (only
+   "C"), the experimental filesystem functions, a 32-bit build, msvcp140_2's special math.
+   kernel32's `FormatMessage` has no system message table (it returns "Error N.").
+3. DirectSound on the WASAPI layer; XAudio2 xWMA/XMA voices and xapofx (Proton's Wine xaudio2
+   is no longer a fallback); `IAudioMeterInformation`; PipeWire route volume for hardware sinks.
 4. An io_uring backend for overlapped files.
-5. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
-   on the WASAPI layer; audio capture; `IAudioEndpointVolume` (VLC asks for it).
-6. Windows.Gaming.Input; `winmm` joysticks.
-7. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
-8. Media Foundation beyond the source reader (media session, source resolver, sink writer, MFTs;
-   `src/mfplat.cpp`, `src/mfreader.cpp` on FFmpeg), IME (`text-input-v3`), Wayland clipboard (`wl_data_device`), custom
-   cursor images, GL in child windows at their offset, `WGL_ARB_pbuffer`.
-9. Per-object locks for waits and signals (`tt_sync_lock` is global; BENCHMARKS.md).
-10. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for
+5. Windows.Gaming.Input; `winmm` joysticks.
+6. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
+7. Media Foundation beyond the source reader (media session, source resolver, sink writer, MFTs;
+   `src/mfplat.cpp`, `src/mfreader.cpp` on FFmpeg), IME (`text-input-v3`), Wayland clipboard
+   (`wl_data_device`), custom cursor images, GL in child windows at their offset, `WGL_ARB_pbuffer`.
+8. Per-object locks for waits and signals (`tt_sync_lock` is global; BENCHMARKS.md).
+9. Host-frame DWARF unwinding (§4), ntsync backend (§5), libdecor fallback for
    decorations on GNOME.
+10. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
+    refresh rates above DisplayPort 1.2's 144 Hz at 1440p, HDR.

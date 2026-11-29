@@ -37,7 +37,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
 | IP Helper: adapters, interface tables, LUIDs, change notifications (netlink) | ✅ |
-| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume) on PipeWire/PulseAudio | ✅ (capture, XAudio2 builtin: roadmap) |
+| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on native PipeWire, PulseAudio protocol as fallback; waveOut/waveIn, PlaySound; builtin XAudio2 2.7-2.9 and X3DAudio | ✅ (DirectSound, xWMA: roadmap) |
 | Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx` | ✅ (WGI/DirectInput: roadmap) |
 | COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes; OLE Automation (BSTR, VARIANT, SAFEARRAY) | ✅ |
 | MSXML 3/6 (`IXMLDOMDocument3`, XPath `selectNodes`) on libxml2 | ✅ |
@@ -51,11 +51,12 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **GDI**: DCs, DIBs, blits/ROPs, shapes, regions, paths, mapping modes, alpha, FreeType text; window DCs presented through `wl_shm` | ✅ |
 | **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control | ✅ |
 | user32 resources (strings, menus, accelerators), clipboard (in-process), version resources, pdh counters | ✅ |
-| Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, `LISTBOX`, scroll bars, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ (dialog manager, `BUTTON`/`EDIT`/`STATIC`: roadmap) |
+| Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, dialogs, `BUTTON`/`EDIT`/`STATIC`/`LISTBOX`/`COMBOBOX`, menu bars and popup menus, non-client scroll bars, list view and tree view, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ (toolbar, status bar, tab and other comctl32 controls: roadmap) |
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
 | **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through Wine's wined3d on Titania's OpenGL; Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
 | **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode | ✅ (64-bit; media session, sink writer, MFTs: roadmap) |
-| MSVC runtime builtins, IME, Wayland clipboard | ❌ roadmap |
+| MSVC C++ runtime: builtin `msvcp140` (x86-64, STL exceptions, threads, locales, iostreams) when a program ships none | ✅ (`time_get`, named locales, 32-bit: roadmap) |
+| IME, Wayland clipboard | ❌ roadmap |
 
 ## Build
 
