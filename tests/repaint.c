@@ -155,12 +155,39 @@ static int combo_shot(int ms)
     return 0;
 }
 
+/* frames painted while the compositor holds every buffer reach the surface when it gives one back:
+ * KWin holds buffers until its next frame, and Titania dropped such frames, so Inno Setup's wizard
+ * page after Next stayed white or half-drawn until something else repainted the window */
+static void test_held_buffers(void)
+{
+    typedef BOOL (WINAPI *hold_t)(HWND, BOOL);
+    typedef DWORD (WINAPI *pixel_t)(HWND, int, int);
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    hold_t hold = (hold_t)GetProcAddress(u, "TitaniaWlTestHold");
+    pixel_t pixel = (pixel_t)GetProcAddress(u, "TitaniaWlFramePixel");
+    HWND top = solid(WS_POPUP | WS_VISIBLE, NULL, RGB(0xF0, 0xF0, 0xF0), 0, 0, 200, 120);
+    HWND page1 = solid(WS_CHILD | WS_VISIBLE, top, RGB(0xFF, 0x00, 0x00), 0, 0, 200, 80);
+    HWND page2 = solid(WS_CHILD, top, RGB(0x00, 0x00, 0xFF), 0, 0, 200, 80);
+    wait_ms(300);
+    if (!hold || !pixel || !hold(top, TRUE)) { printf("repaint: no buffer hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(top); return; }
+    hold(top, FALSE); wait_ms(100);
+    CHECK(pixel(top, 50, 40) == 0xFF0000 && pixel(top, 50, 100) == 0xF0F0F0);   /* page 1 on screen */
+    hold(top, TRUE);
+    ShowWindow(page1, SW_HIDE); ShowWindow(page2, SW_SHOW);   /* the page swap of a wizard's Next */
+    UpdateWindow(top); pump();
+    CHECK(pixel(top, 50, 40) == 0xFF0000);   /* nothing could be committed yet */
+    hold(top, FALSE); wait_ms(100);
+    CHECK(pixel(top, 50, 40) == 0x0000FF && pixel(top, 50, 100) == 0xF0F0F0);   /* bug: the held frame was dropped */
+    DestroyWindow(top);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "reshow")) return reshow();
     if (argc > 2 && !strcmp(argv[1], "combo")) return combo_shot(atoi(argv[2]));
     test_invalidation();
     test_key_focus();
+    test_held_buffers();
     if (!fails) printf("REPAINT OK\n");
     return fails;
 }

@@ -64,8 +64,11 @@ struct tt_wl_window {
     bool configured, shown, fullscreen, maximized, activated, resizable, decorated;
     int pending_w, pending_h;
     bool pending_fs, pending_max, pending_act;
-    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha; } gdi[3];   /* GDI content (tt_wl_present_surface) */
+    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
+    uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
+    int pend_w, pend_h;
+    bool pend_alpha;
     bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
     int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
     /* xdg_popup (menus, tooltips): its parent and place relative to it; grabbing popups take the input */
@@ -246,14 +249,52 @@ static void attach_background(struct tt_wl_window *ww)
 
 /* GDI window content: copied into one of three shm buffers (a free one: the compositor releases
  * them) and committed with its damage */
-static void gdi_buf_release(void *d, struct wl_buffer *b) { (void)b; ((tt_wl_window::gdi_buf *)d)->busy = false; }
-static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
 static void gdi_buf_free(tt_wl_window::gdi_buf *g)
 {
     if (g->b) wl_buffer_destroy(g->b);
     if (g->px) munmap(g->px, g->size);
+    struct tt_wl_window *owner = g->owner;
     memset(g, 0, sizeof *g);
+    g->owner = owner;
 }
+static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha);
+/* commit a buffer holding a frame with its damage (NULL: all of it) */
+static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage)
+{
+    g->busy = true;
+    declare_opaque(ww, g->alpha);
+    wl_surface_attach(ww->surface, g->b, 0, 0);
+    if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+    if (damage && (ww->surf_w == g->w && ww->surf_h == g->h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
+    else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_commit(ww->surface);
+    tt_milestone(TT_MS_FRAME_GDI, "frame (GDI)");
+}
+/* the compositor gave a buffer back: a frame that found no free buffer goes out now. Compositors may
+ * hold several buffers at once (KWin keeps them until it has drawn its next frame); such a frame used
+ * to be dropped, and the window showed stale content until something else repainted it (Inno
+ * Setup's wizard pages after Next stayed white or half-drawn on KWin). */
+static void gdi_buf_release(void *d, struct wl_buffer *b)
+{
+    (void)b;
+    tt_wl_window::gdi_buf *g = (tt_wl_window::gdi_buf *)d;
+    tt_wl_lock();
+    g->busy = false;
+    struct tt_wl_window *ww = g->owner;
+    bool sent = false;
+    if (ww && ww->pend) {
+        if (g->w != ww->pend_w || g->h != ww->pend_h || g->alpha != ww->pend_alpha) { gdi_buf_free(g); gdi_buf_create(g, ww->pend_w, ww->pend_h, ww->pend_alpha); }
+        if (g->b) {
+            memcpy(g->px, ww->pend, (size_t)g->w * g->h * 4);
+            free(ww->pend); ww->pend = NULL;
+            ww->gdi_last = (int)(g - ww->gdi);
+            if (ww->configured && ww->shown && ww->surface) { gdi_commit(ww, g, NULL); sent = true; }
+        }
+    }
+    tt_wl_unlock();
+    if (sent) flush();
+}
+static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
 static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
 {
     size_t size = (size_t)w * h * 4;
@@ -269,6 +310,25 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
     wl_buffer_add_listener(g->b, &gdi_buf_listener, g);
     return true;
 }
+/* test hooks (TITANIA_TEST_HOOKS=1, user32's TitaniaWlTestHold/TitaniaWlFramePixel): hold = the
+ * compositor keeps every GDI buffer; letting go releases them as wl_buffer.release would */
+bool tt_wl_test_hold(struct tt_wl_window *ww, bool hold)
+{
+    if (!ww || !wl.ok || !ww->surface) return false;
+    if (hold) { tt_wl_lock(); for (int i = 0; i < 3; i++) ww->gdi[i].busy = true; tt_wl_unlock(); }
+    else for (int i = 0; i < 3; i++) gdi_buf_release(&ww->gdi[i], ww->gdi[i].b);
+    return true;
+}
+/* a pixel of the frame committed last (0xFFFFFFFF: none) */
+uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y)
+{
+    uint32_t r = 0xFFFFFFFF;
+    if (!ww) return r;
+    tt_wl_lock();
+    if (ww->gdi_last >= 0) { tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last]; if (g->px && x >= 0 && y >= 0 && x < g->w && y < g->h) r = g->px[(size_t)y * g->w + x] & 0xFFFFFF; }
+    tt_wl_unlock();
+    return r;
+}
 void tt_wl_set_alpha(struct tt_wl_window *ww, bool on) { if (ww) ww->alpha = on; }
 void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
 {
@@ -277,7 +337,19 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     int pick = -1;
     for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h && ww->gdi[i].alpha == ww->alpha) pick = i;
     for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy) { gdi_buf_free(&ww->gdi[i]); if (gdi_buf_create(&ww->gdi[i], w, h, ww->alpha)) pick = i; }
-    if (pick < 0) { tt_wl_unlock(); return; }   /* all three still on screen: the next frame brings this one */
+    if (pick < 0) {   /* all three still with the compositor: the next release commits this frame */
+        if (!ww->pend || ww->pend_w != w || ww->pend_h != h) { free(ww->pend); ww->pend = (uint32_t *)malloc((size_t)w * h * 4); }
+        if (ww->pend) {
+            for (int y = 0; y < h; y++) memcpy(ww->pend + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
+            ww->pend_w = w; ww->pend_h = h; ww->pend_alpha = ww->alpha;
+        }
+        tt_wl_unlock();
+        return;
+    }
+    if (ww->pend) {   /* this frame replaces a held one: its damage was never sent, so all of it is new */
+        free(ww->pend); ww->pend = NULL;
+        damage = NULL;
+    }
     tt_wl_window::gdi_buf *g = &ww->gdi[pick];
     for (int y = 0; y < h; y++) memcpy(g->px + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
     ww->gdi_last = pick;
@@ -285,16 +357,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         static int shown;
         if (shown++ < 1) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + 2], px[(long)(h / 2) * pitch + w / 2]);
     }
-    if (ww->configured && ww->shown && ww->surface) {
-        g->busy = true;
-        declare_opaque(ww, g->alpha);
-        wl_surface_attach(ww->surface, g->b, 0, 0);
-        if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
-        if (damage && (ww->surf_w == w && ww->surf_h == h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
-        else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
-        wl_surface_commit(ww->surface);
-        tt_milestone(TT_MS_FRAME_GDI, "frame (GDI)");
-    }
+    if (ww->configured && ww->shown && ww->surface) gdi_commit(ww, g, damage);
     tt_wl_unlock();
     flush();
 }
@@ -427,6 +490,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     ww->win = w;
     ww->scale = 1.0;
     ww->gdi_last = -1;
+    for (int i = 0; i < 3; i++) ww->gdi[i].owner = ww;
     RECT sr; tt_window_surface_rect(w, &sr);   /* client area plus menu bar and scroll bars */
     ww->app_w = ww->surf_w = sr.right - sr.left;
     ww->app_h = ww->surf_h = sr.bottom - sr.top;
@@ -633,7 +697,8 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     ww->win = NULL;
-    for (int i = 0; i < 3; i++) gdi_buf_free(&ww->gdi[i]);
+    for (int i = 0; i < 3; i++) { gdi_buf_free(&ww->gdi[i]); ww->gdi[i].owner = NULL; }
+    free(ww->pend); ww->pend = NULL;
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
     if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
     if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);

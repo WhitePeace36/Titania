@@ -1401,6 +1401,19 @@ static WINAPI BOOL tt_TitaniaInjectKey(UINT evdev, BOOL down, UINT utf32)
     if (evdev) tt_user_on_key(tt_window_get(active_hwnd), evdev, down, 0, utf32, false);
     return TRUE;
 }
+/* test hooks: the compositor holds all of a toplevel's buffers (hold) or releases them; the frame
+ * last committed to its surface */
+static bool test_hooks_on(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }
+static WINAPI BOOL tt_TitaniaWlTestHold(HWND h, BOOL hold)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    return w && w->wl && tt_wl_test_hold(w->wl, hold);
+}
+static WINAPI DWORD tt_TitaniaWlFramePixel(HWND h, int x, int y)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    return w && w->wl ? tt_wl_test_frame_pixel(w->wl, x, y) : 0xFFFFFFFF;
+}
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
 static ULONG_PTR injected_extra;                      /* dwExtraInfo of the last SendInput event (GetMessageExtraInfo) */
 static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return (LPARAM)injected_extra; }
@@ -3457,7 +3470,7 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
-TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey))
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),

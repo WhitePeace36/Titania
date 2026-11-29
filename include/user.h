@@ -95,6 +95,8 @@ bool  tt_wl_has_tearing_control(void);
 bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag);   /* frame callback on the content surface (OpenGL pacing) */
 void *tt_wl_display(void);
 void  tt_wl_set_alpha(struct tt_wl_window *ww, bool on);   /* layered windows with per-pixel alpha */
+bool  tt_wl_test_hold(struct tt_wl_window *ww, bool hold);           /* test hooks: the compositor holds every GDI buffer */
+uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y);   /* a pixel of the frame committed last */
 struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab);   /* menus (grab) and tooltips */
 void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved or changed size */
 
