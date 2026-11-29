@@ -854,8 +854,18 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
     touch(key); notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { u16 s = from_a(n); return tt_RegDeleteValueW(k, (LPCWSTR)s.c_str()); }
+static WINAPI LONG tt_RegSetKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n, DWORD t, const void *d, DWORD l)
+{
+    HANDLE h = k; bool opened = false;
+    u16 s = from_a(sub), nn = from_a(n);
+    if (sub && *sub) { LONG r = open_key(k, s.c_str(), true, &h, nullptr); if (r) return r; opened = true; }
+    LONG r = set_value(h, n ? nn.c_str() : nullptr, t, (const BYTE *)d, l, true);
+    if (opened) tt_handle_close(h);
+    return r;
+}
 static WINAPI LONG tt_RegDeleteKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n)
 { HANDLE h; LONG r = open_key(k, (const char16_t *)sub, false, &h, nullptr); if (r) return r; r = tt_RegDeleteValueW(h, n); tt_handle_close(h); return r; }
+static WINAPI LONG tt_RegDeleteKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n) { u16 s = from_a(sub), nn = from_a(n); return tt_RegDeleteKeyValueW(k, sub ? (LPCWSTR)s.c_str() : nullptr, n ? (LPCWSTR)nn.c_str() : nullptr); }
 static WINAPI LONG tt_RegDeleteKeyW(HANDLE k, LPCWSTR sub) { return delete_key(k, (const char16_t *)sub, false); }
 static WINAPI LONG tt_RegDeleteKeyA(HANDLE k, LPCSTR sub) { u16 s = from_a(sub); return delete_key(k, s.c_str(), false); }
 static WINAPI LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { (void)sam; (void)r; return delete_key(k, (const char16_t *)sub, false); }
@@ -946,7 +956,7 @@ TT_EXPORTS("advapi32", registry, TT_X(RegNotifyChangeKeyValue),
     TT_X(RegOpenKeyExW), TT_X(RegOpenKeyExA), TT_X(RegOpenKeyW), TT_X(RegOpenKeyA), TT_X(RegCreateKeyExW), TT_X(RegCreateKeyExA),
     TT_X(RegCreateKeyW), TT_X(RegCreateKeyA), TT_X(RegCloseKey), TT_X(RegFlushKey), TT_X(RegOpenCurrentUser), TT_X(RegOverridePredefKey),
     TT_X(RegDisablePredefinedCache), TT_X(RegQueryValueExW), TT_X(RegQueryValueExA), TT_X(RegQueryValueW), TT_X(RegQueryValueA),
-    TT_X(RegGetValueW), TT_X(RegGetValueA), TT_X(RegSetValueExW), TT_X(RegSetValueExA), TT_X(RegSetValueW), TT_X(RegSetKeyValueW),
-    TT_X(RegDeleteValueW), TT_X(RegDeleteValueA), TT_X(RegDeleteKeyValueW), TT_X(RegDeleteKeyW), TT_X(RegDeleteKeyA),
+    TT_X(RegGetValueW), TT_X(RegGetValueA), TT_X(RegSetValueExW), TT_X(RegSetValueExA), TT_X(RegSetValueW), TT_X(RegSetKeyValueW), TT_X(RegSetKeyValueA),
+    TT_X(RegDeleteValueW), TT_X(RegDeleteValueA), TT_X(RegDeleteKeyValueW), TT_X(RegDeleteKeyValueA), TT_X(RegDeleteKeyW), TT_X(RegDeleteKeyA),
     TT_X(RegDeleteKeyExW), TT_X(RegDeleteKeyExA), TT_X(RegDeleteTreeW), TT_X(RegDeleteTreeA), TT_X(RegEnumKeyExW), TT_X(RegEnumKeyExA),
     TT_X(RegEnumKeyW), TT_X(RegEnumKeyA), TT_X(RegEnumValueW), TT_X(RegEnumValueA), TT_X(RegQueryInfoKeyW), TT_X(RegQueryInfoKeyA))

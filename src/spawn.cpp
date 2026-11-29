@@ -357,6 +357,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (tt_debug) { char *a = app ? tt_w2u(app, -1) : NULL, *c = tt_w2u((const WCHAR *)cmd.c_str(), -1); tt_log("CreateProcess(app=%s, cmd=%s, flags=%#x)\n", a ? a : "(null)", c, flags); free(a); free(c); }
     std::string exe;
     if (app ? !find_exe(W(app), exe) : !program_from_cmdline(cmd, exe)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    { extern void tt_registry_save(void); tt_registry_save(); }   /* the child reads the registry as it is now */
     if (!is_pe(exe)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE; }
     std::string cwd;
     if (dir) {

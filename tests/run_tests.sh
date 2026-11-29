@@ -108,6 +108,7 @@ run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files
 run "cxx (C++ exceptions, std::thread)"             "CXX OK"     ../titania cxx.exe
 run "registry (A/W, enum, RegGetValue, defaults)"  "REGISTRY OK" ../titania registry.exe
 run "registry persistence (second process)"        "REGISTRY PERSIST OK" ../titania registry.exe verify
+run "registry shared between processes (child sees parent, parent sees child, no lost writes)" "REGISTRY SHARE VERIFY OK" sh -c "../titania registry.exe share && ../titania registry.exe share-verify"
 run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania sockets.exe
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe

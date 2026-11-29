@@ -149,8 +149,54 @@ static void test_shared(void)
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
 }
 
+/* Two processes changing the registry: a child sees what its parent wrote before CreateProcess, the
+ * parent sees the child's changes after it exited, and neither one's exit overwrites the other's
+ * changes (bug: each process wrote back the whole hive it had loaded at start, so an msiexec child's
+ * uninstall was undone by its parent, and keys of other programs vanished). */
+static DWORD dword_of(const char *name)
+{
+    DWORD d = 0, len = sizeof d;
+    return RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare", name, RRF_RT_REG_DWORD, NULL, &d, &len) ? 0xFFFFFFFF : d;
+}
+static DWORD set_dword(const char *name, DWORD v) { return RegSetKeyValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare", name, REG_DWORD, &v, 4); }
+static int share_tests(int argc, char **argv)
+{
+    if (!strcmp(argv[1], "share-child")) {
+        CHECK(dword_of("Parent") == 1, "child does not see the parent's value");
+        CHECK(set_dword("Child", 2) == 0, "child write");
+        CHECK(RegDeleteKeyValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare", "Gone") == 0, "child delete");
+        return ok ? 0 : 1;
+    }
+    if (!strcmp(argv[1], "share")) {
+        RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare");
+        RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare");
+        set_dword("Parent", 1);
+        set_dword("Gone", 9);
+        char cmd[MAX_PATH + 32], self[MAX_PATH];
+        GetModuleFileNameA(NULL, self, MAX_PATH);
+        snprintf(cmd, sizeof cmd, "\"%s\" share-child", self);
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD ec = 99;
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess %lu", GetLastError());
+        WaitForSingleObject(pi.hProcess, 30000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        CHECK(ec == 0, "child failed (%lu)", ec);
+        CHECK(dword_of("Child") == 2, "parent does not see the child's value");
+        CHECK(dword_of("Gone") == 0xFFFFFFFF, "parent still sees the value the child deleted");
+        set_dword("Parent2", 3);
+        printf("%s\n", ok ? "REGISTRY SHARE OK" : "REGISTRY SHARE FAIL");
+        return !ok;
+    }
+    /* share-verify: a third process, after both exited */
+    CHECK(dword_of("Parent") == 1 && dword_of("Child") == 2 && dword_of("Parent2") == 3, "lost a value: %lu %lu %lu", dword_of("Parent"), dword_of("Child"), dword_of("Parent2"));
+    CHECK(dword_of("Gone") == 0xFFFFFFFF, "the deleted value came back");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare");
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare");
+    printf("%s\n", ok ? "REGISTRY SHARE VERIFY OK" : "REGISTRY SHARE VERIFY FAIL");
+    return !ok;
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
+    if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
     if (argc > 2 && !strncmp(argv[1], "child-", 6)) return child_mode(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "verify")) {   /* second process: values written by the first must persist */
         r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest", 0, KEY_READ, &k);
@@ -172,6 +218,18 @@ int main(int argc, char **argv) {
     RegCloseKey(k);
     r = RegCreateKeyExA(HKEY_CURRENT_USER, "software\\TITANIATEST", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp);
     CHECK(r == 0 && disp == REG_OPENED_EXISTING_KEY, "case-insensitive open %ld disp %lu", r, disp);
+    /* RegSetKeyValueA / RegDeleteKeyValueA */
+    {
+        const char *v = "kv";
+        char got[8]; DWORD gl = sizeof got;
+        CHECK(RegSetKeyValueA(HKEY_CURRENT_USER, "Software\\TitaniaTest\\KV", "Name", REG_SZ, v, 3) == 0, "RegSetKeyValueA");
+        CHECK(RegGetValueA(HKEY_CURRENT_USER, "Software\\TitaniaTest\\KV", "Name", RRF_RT_REG_SZ, NULL, got, &gl) == 0 && !strcmp(got, "kv"), "RegSetKeyValueA value");
+        CHECK(RegSetKeyValueA((HKEY)(ULONG_PTR)0xDEAD0, NULL, "Name", REG_SZ, v, 3) == ERROR_INVALID_HANDLE, "RegSetKeyValueA bad handle");
+        CHECK(RegDeleteKeyValueA(HKEY_CURRENT_USER, "Software\\TitaniaTest\\KV", "Name") == 0, "RegDeleteKeyValueA");
+        CHECK(RegDeleteKeyValueA(HKEY_CURRENT_USER, "Software\\TitaniaTest\\KV", "Name") == ERROR_FILE_NOT_FOUND, "RegDeleteKeyValueA again");
+        CHECK(RegDeleteKeyValueA(HKEY_CURRENT_USER, "Software\\TitaniaTest\\NoKey", "Name") == ERROR_FILE_NOT_FOUND, "RegDeleteKeyValueA no key");
+        RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest\\KV");
+    }
     DWORD d = 1234; RegSetValueExW(k, L"Counter", 0, REG_DWORD, (BYTE *)&d, 4);
     const char *g = "Grüße aus Titania"; RegSetValueExA(k, "Greeting", 0, REG_SZ, (const BYTE *)g, (DWORD)strlen(g) + 1);
     ULONGLONG q = 0x1122334455667788ull; RegSetValueExW(k, L"Big", 0, REG_QWORD, (BYTE *)&q, 8);
