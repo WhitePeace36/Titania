@@ -94,6 +94,12 @@ int main(int argc, char **argv) {
         CHECK(_snprintf_s(nb, 8, _TRUNCATE, "%s-%d", "x", 7) == 3 && !strcmp(nb, "x-7"));
         CHECK(_scwprintf(L"%d:%ls", 42, L"abc") == 6);
     }
+    /* regression: %a without a precision gave glibc's shortest form ("0x1p+0"); Windows prints every hex digit */
+    {
+        char hb[96];
+        CHECK(_snprintf(hb, sizeof hb, "%a|%A|%.2a", 1.0, -0.5, 1.0) > 0 && !strcmp(hb, "0x1.0000000000000p+0|-0X1.0000000000000P-1|0x1.00p+0"));
+        CHECK(_snprintf(hb, sizeof hb, "%a", 0.0) > 0 && !strcmp(hb, "0x0.0000000000000p+0"));
+    }
 
     /* wide number parsing: end pointers count characters */
     {

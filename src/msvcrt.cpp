@@ -145,6 +145,9 @@ static void vformat(sbuf *out, const char *fmt, uint64_t *args, bool wide)
         }
         case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
             union { uint64_t u; double d; } v = { ARG(8) };
+            /* %a without a precision prints all 13 hex digits of a double ("0x1.0000000000000p+0"),
+             * where glibc prints the shortest exact form */
+            if ((conv == 'a' || conv == 'A') && prec < 0 && isfinite(v.d)) sl += snprintf(spec + sl, sizeof spec - sl, ".13");
             snprintf(spec + sl, sizeof spec - sl, "%c", conv);
             int n = snprintf(NULL, 0, spec, v.d);
             char *b = n < (int)sizeof tmp ? tmp : (char *)malloc(n + 1);
