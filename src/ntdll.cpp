@@ -1095,14 +1095,6 @@ static WINAPI BOOLEAN tt_RtlDosPathNameToNtPathName_U(const WCHAR *dos, UNICODE_
 
 /* ================================================================== kernel32 bits found together with these */
 
-static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name)
-{
-    typedef DWORD (WINAPI *ln_t)(const WCHAR *, DWORD);
-    static ln_t ln = k32<ln_t>("kernel32", "LocaleNameToLCID");
-    if (!name) return FALSE;
-    if (!*name) return TRUE;   /* LOCALE_NAME_INVARIANT */
-    return ln && ln(name, 0) != 0;
-}
 typedef void *(WINAPI *fls_get_t)(DWORD);
 typedef BOOL (WINAPI *fls_set_t)(DWORD, void *);
 static WINAPI void *tt_FlsGetValue2(DWORD i) { static fls_get_t g = k32<fls_get_t>("kernel32", "FlsGetValue"); return g(i); }
@@ -1195,4 +1187,4 @@ TT_EXPORTS("ntdll", ntdll_nt,
     { "ZwWaitForSingleObject", (void *)tt_NtWaitForSingleObject }, { "ZwAllocateVirtualMemory", (void *)tt_NtAllocateVirtualMemory },
     { "ZwFreeVirtualMemory", (void *)tt_NtFreeVirtualMemory }, { "ZwProtectVirtualMemory", (void *)tt_NtProtectVirtualMemory },
     { "ZwQueryVirtualMemory", (void *)tt_NtQueryVirtualMemory })
-TT_EXPORTS("kernel32", ntdll_k32, TT_X(IsValidLocaleName), TT_X(FlsGetValue2), TT_X(FlsSetValue2))
+TT_EXPORTS("kernel32", ntdll_k32, TT_X(FlsGetValue2), TT_X(FlsSetValue2))

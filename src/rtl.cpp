@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "nls.h"
 #include <string>
 #include <vector>
 #include <time.h>
@@ -222,26 +223,26 @@ struct NUMBERFMTW_ { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep,
 struct CURRENCYFMTW_ { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep, *lpThousandSep; UINT NegativeOrder, PositiveOrder; WCHAR *lpCurrencySymbol; };
 constexpr DWORD LOCALE_NOUSEROVERRIDE_ = 0x80000000, ERROR_INVALID_FLAGS_ = 1004;
 
-bool valid_lcid(DWORD lcid)
+/* the locale's NUMBERFMT/CURRENCYFMT defaults */
+UINT locale_uint(const tt_nls_locale *l, DWORD type) { char a[16]; tt_utf16_to_utf8(tt_nls_str(l, type), -1, a, sizeof a); return (UINT)strtoul(a, nullptr, 10); }
+UINT locale_grouping(const tt_nls_locale *l, DWORD type)
 {
-    /* the locale data is en-US; neutral, default and en-* identifiers resolve to it */
-    WORD lang = (WORD)(lcid & 0x3FF);
-    return lcid == 0 || lcid == 0x400 || lcid == 0x800 || lcid == 0x7F || lang == 0x09 || lcid == 0x1000;
-}
-bool valid_locale_name(const WCHAR *n)
-{
-    if (!n || !n[0]) return true;                                       /* LOCALE_NAME_USER_DEFAULT */
-    std::u16string s((const char16_t *)n);
-    for (auto &c : s) if (c >= u'A' && c <= u'Z') c += 32;
-    return s == u"!x-sys-default-locale" || s == u"en" || s.rfind(u"en-", 0) == 0;
+    /* "3;0" -> 3, "3;2;0" -> 32, "3" -> 30 (no repeat) */
+    const WCHAR *g = tt_nls_str(l, type); UINT v = 0; bool zero_end = false;
+    for (; *g; g++) {
+        if (*g >= '0' && *g <= '9') { if (*g == '0' && (!g[1])) { zero_end = true; break; } v = v * 10 + (UINT)(*g - '0'); }
+    }
+    return zero_end ? v : v * 10;
 }
 
-int number_format(DWORD flags, const WCHAR *value, const NUMBERFMTW_ *fmt, WCHAR *out, int n)
+int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, const NUMBERFMTW_ *fmt, WCHAR *out, int n)
 {
+    if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!value || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (fmt && flags) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     if (flags & ~LOCALE_NOUSEROVERRIDE_) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
-    numfmt f = { 2, 1, 3, u".", u",", 1, 0, u"" };
+    numfmt f = { locale_uint(loc, 0x11), locale_uint(loc, 0x12), locale_grouping(loc, 0x10), (const char16_t *)tt_nls_str(loc, 0x0E),
+                 (const char16_t *)tt_nls_str(loc, 0x0F), locale_uint(loc, 0x1010), 0, u"" };
     if (fmt) {
         if (!fmt->lpDecimalSep || !fmt->lpThousandSep || fmt->NegativeOrder > 4 || fmt->NumDigits > 9 || fmt->LeadingZero > 1) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
@@ -261,12 +262,14 @@ int number_format(DWORD flags, const WCHAR *value, const NUMBERFMTW_ *fmt, WCHAR
     }
     return give(s, out, n);
 }
-int currency_format(DWORD flags, const WCHAR *value, const CURRENCYFMTW_ *fmt, WCHAR *out, int n)
+int currency_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, const CURRENCYFMTW_ *fmt, WCHAR *out, int n)
 {
+    if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!value || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (fmt && flags) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     if (flags & ~LOCALE_NOUSEROVERRIDE_) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
-    numfmt f = { 2, 1, 3, u".", u",", 0, 0, u"$" };
+    numfmt f = { locale_uint(loc, 0x19), locale_uint(loc, 0x12), locale_grouping(loc, 0x18), (const char16_t *)tt_nls_str(loc, 0x16),
+                 (const char16_t *)tt_nls_str(loc, 0x17), locale_uint(loc, 0x1C), locale_uint(loc, 0x1B), (const char16_t *)tt_nls_str(loc, 0x14) };
     if (fmt) {
         if (!fmt->lpDecimalSep || !fmt->lpThousandSep || !fmt->lpCurrencySymbol || fmt->NegativeOrder > 15 || fmt->PositiveOrder > 3 ||
             fmt->NumDigits > 9 || fmt->LeadingZero > 1) {
@@ -847,24 +850,39 @@ static WINAPI BOOL tt_GetProcessWorkingSetSize(HANDLE h, SIZE_T *mn, SIZE_T *mx)
 /* ================================================================== number and currency formatting (en-US data) */
 
 static WINAPI int tt_GetNumberFormatW(DWORD lcid, DWORD flags, const WCHAR *v, const NUMBERFMTW_ *f, WCHAR *out, int n)
-{
-    if (!valid_lcid(lcid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return number_format(flags, v, f, out, n);
-}
+{ return number_format(tt_nls_from_lcid(lcid), flags, v, f, out, n); }
 static WINAPI int tt_GetNumberFormatEx(const WCHAR *loc, DWORD flags, const WCHAR *v, const NUMBERFMTW_ *f, WCHAR *out, int n)
-{
-    if (!valid_locale_name(loc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return number_format(flags, v, f, out, n);
-}
+{ return number_format(tt_nls_from_name(loc), flags, v, f, out, n); }
 static WINAPI int tt_GetCurrencyFormatW(DWORD lcid, DWORD flags, const WCHAR *v, const CURRENCYFMTW_ *f, WCHAR *out, int n)
-{
-    if (!valid_lcid(lcid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return currency_format(flags, v, f, out, n);
-}
+{ return currency_format(tt_nls_from_lcid(lcid), flags, v, f, out, n); }
 static WINAPI int tt_GetCurrencyFormatEx(const WCHAR *loc, DWORD flags, const WCHAR *v, const CURRENCYFMTW_ *f, WCHAR *out, int n)
+{ return currency_format(tt_nls_from_name(loc), flags, v, f, out, n); }
+/* the A forms: UTF-8 in and out (the ANSI page), separators in the format converted too */
+struct NUMBERFMTA_ { UINT NumDigits, LeadingZero, Grouping; char *lpDecimalSep, *lpThousandSep; UINT NegativeOrder; };
+struct CURRENCYFMTA_ { UINT NumDigits, LeadingZero, Grouping; char *lpDecimalSep, *lpThousandSep; UINT NegativeOrder, PositiveOrder; char *lpCurrencySymbol; };
+int narrow_result(const WCHAR *w, int wn, char *out, int n)
 {
-    if (!valid_locale_name(loc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return currency_format(flags, v, f, out, n);
+    if (!wn) return 0;
+    int an = tt_utf16_to_utf8(w, wn, nullptr, 0);
+    if (!n) return an;
+    if (!out || n < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    return tt_utf16_to_utf8(w, wn, out, n);
+}
+static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, const NUMBERFMTA_ *f, char *out, int n)
+{
+    if (!v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    tt::U16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr);
+    NUMBERFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder };
+    WCHAR w[256];
+    return narrow_result(w, tt_GetNumberFormatW(lcid, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
+}
+static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, const CURRENCYFMTA_ *f, char *out, int n)
+{
+    if (!v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    tt::U16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr), sym(f ? f->lpCurrencySymbol : nullptr);
+    CURRENCYFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder, f->PositiveOrder, (WCHAR *)sym.c_str() };
+    WCHAR w[256];
+    return narrow_result(w, tt_GetCurrencyFormatW(lcid, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
 }
 
 TT_EXPORTS("ntdll", rtl,
@@ -884,4 +902,5 @@ TT_EXPORTS("advapi32", rtl_advapi, TT_X(IsTextUnicode))
 TT_EXPORTS("kernel32", rtl_k32,
     TT_X(FileTimeToDosDateTime), TT_X(DosDateTimeToFileTime), TT_X(LocalFileTimeToFileTime), TT_X(HeapWalk), TT_X(GetComputerNameExA),
     TT_X(GetCPInfoExW), TT_X(GetCPInfoExA), TT_X(GetProcessWorkingSetSize), TT_X(GetProcessWorkingSetSizeEx),
-    TT_X(GetNumberFormatW), TT_X(GetNumberFormatEx), TT_X(GetCurrencyFormatW), TT_X(GetCurrencyFormatEx))
+    TT_X(GetNumberFormatW), TT_X(GetNumberFormatEx), TT_X(GetCurrencyFormatW), TT_X(GetCurrencyFormatEx), TT_X(GetNumberFormatA),
+    TT_X(GetCurrencyFormatA))

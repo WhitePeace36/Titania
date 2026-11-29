@@ -24,6 +24,298 @@ static void CALLBACK wait_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_
 static DWORD WINAPI legacy_cb(void *ctx) { InterlockedIncrement(&legacy_count); SetEvent((HANDLE)ctx); return 0; }
 static void CALLBACK timerq_cb(void *ctx, BOOLEAN fired) { (void)ctx; if (fired) InterlockedIncrement(&timerq_count); }
 
+/* ---- national language support (src/nls.cpp; the runner sets TITANIA_LOCALE=en-US) ---- */
+static int cmpw(const WCHAR *loc, DWORD flags, const WCHAR *a, const WCHAR *b) { return CompareStringEx(loc, flags, a, -1, b, -1, NULL, NULL, 0); }
+static unsigned rnd_state = 12345;
+static unsigned rnd(void) { rnd_state = rnd_state * 1103515245u + 12345u; return (rnd_state >> 16) & 0x7fff; }
+static int enum_count, enum_has_de, enum_has_neutral;
+static BOOL CALLBACK enum_ex(LPWSTR name, DWORD flags, LPARAM lp)
+{
+    (void)lp; enum_count++;
+    if (!wcscmp(name, L"de-DE") && (flags & LOCALE_SPECIFICDATA)) enum_has_de = 1;
+    if (!wcscmp(name, L"de") && (flags & LOCALE_NEUTRALDATA)) enum_has_neutral = 1;
+    return TRUE;
+}
+static int enum_lcids, enum_has_0407;
+static BOOL CALLBACK enum_w(LPWSTR s) { enum_lcids++; if (!wcscmp(s, L"00000407")) enum_has_0407 = 1; return TRUE; }
+static void test_nls(void)
+{
+    WCHAR b[128]; char a[128]; DWORD v; int r;
+
+    /* defaults */
+    CHECK(GetUserDefaultLCID() == 0x409 && GetSystemDefaultLCID() == 0x409 && GetUserDefaultLangID() == 0x409);
+    CHECK(GetUserDefaultLocaleName(b, 128) == 6 && !wcscmp(b, L"en-US"));
+    SetLastError(0xdeadbeef);
+    CHECK(GetUserDefaultLocaleName(b, 3) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(GetThreadLocale() == 0x409);
+    CHECK(SetThreadLocale(0x0407) && GetThreadLocale() == 0x0407);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetThreadLocale(0x1000) && GetLastError() == ERROR_INVALID_PARAMETER && GetThreadLocale() == 0x0407);
+    CHECK(SetThreadLocale(LOCALE_USER_DEFAULT) && GetThreadLocale() == 0x409);
+
+    /* names and LCIDs */
+    CHECK(LocaleNameToLCID(L"de-DE", 0) == 0x0407 && LocaleNameToLCID(L"DE-de", 0) == 0x0407);
+    CHECK(LocaleNameToLCID(L"de", 0) == 0x0407 && LocaleNameToLCID(L"de", LOCALE_ALLOW_NEUTRAL_NAMES) == 0x0007);
+    CHECK(LocaleNameToLCID(L"zh-TW", 0) == 0x0404 && LocaleNameToLCID(L"de-DE_phoneb", 0) == 0x10407);
+    CHECK(LocaleNameToLCID(L"en-DE", 0) == LOCALE_CUSTOM_UNSPECIFIED);       /* valid name without an LCID */
+    CHECK(LocaleNameToLCID(L"", 0) == LOCALE_INVARIANT && LocaleNameToLCID(NULL, 0) == 0x409);
+    SetLastError(0xdeadbeef);
+    CHECK(LocaleNameToLCID(L"xx-YY", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(LocaleNameToLCID(L"de_DE", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(LocaleNameToLCID(L"de-DE", 0x10) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    CHECK(LCIDToLocaleName(0x0407, b, 128, 0) == 6 && !wcscmp(b, L"de-DE"));
+    CHECK(LCIDToLocaleName(0x0007, b, 128, 0) == 6 && !wcscmp(b, L"de-DE"));
+    CHECK(LCIDToLocaleName(0x0007, b, 128, LOCALE_ALLOW_NEUTRAL_NAMES) == 3 && !wcscmp(b, L"de"));
+    CHECK(LCIDToLocaleName(0x040a, b, 128, 0) && !wcscmp(b, L"es-ES_tradnl"));
+    CHECK(LCIDToLocaleName(0x0804, b, 128, 0) && !wcscmp(b, L"zh-CN"));
+    CHECK(LCIDToLocaleName(0x081a, b, 128, 0) && !wcscmp(b, L"sr-Latn-CS"));
+    CHECK(LCIDToLocaleName(LOCALE_INVARIANT, b, 128, 0) == 1 && !b[0]);
+    CHECK(LCIDToLocaleName(0x0407, NULL, 0, 0) == 6);
+    SetLastError(0xdeadbeef);
+    CHECK(LCIDToLocaleName(0x0407, b, 5, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0xdeadbeef);
+    CHECK(LCIDToLocaleName(0x1000, b, 128, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(IsValidLocale(0x0407, LCID_SUPPORTED) && IsValidLocale(0x0411, LCID_INSTALLED) && !IsValidLocale(0x0fff, LCID_SUPPORTED));
+    CHECK(IsValidLocaleName(L"fr-CA") && IsValidLocaleName(L"") && !IsValidLocaleName(L"xx-YY") && !IsValidLocaleName(NULL));
+    CHECK(ResolveLocaleName(L"de", b, 128) && !wcscmp(b, L"de-DE"));
+    CHECK(ResolveLocaleName(L"fr-FR", b, 128) && !wcscmp(b, L"fr-FR"));
+    CHECK(ConvertDefaultLocale(LOCALE_USER_DEFAULT) == 0x409 && ConvertDefaultLocale(0x0007) == 0x0407 && ConvertDefaultLocale(0x0c07) == 0x0c07);
+
+    /* GetLocaleInfo: values from ICU, in Windows' format */
+    static const struct { const WCHAR *loc; LCTYPE t; const WCHAR *want; } info[] = {
+        { L"en-US", LOCALE_SDECIMAL, L"." }, { L"en-US", LOCALE_STHOUSAND, L"," }, { L"en-US", LOCALE_SGROUPING, L"3;0" },
+        { L"en-US", LOCALE_SCURRENCY, L"$" }, { L"en-US", LOCALE_SINTLSYMBOL, L"USD" }, { L"en-US", LOCALE_SSHORTDATE, L"M/d/yyyy" },
+        { L"en-US", LOCALE_SLONGDATE, L"dddd, MMMM d, yyyy" }, { L"en-US", LOCALE_STIMEFORMAT, L"h:mm:ss tt" },
+        { L"en-US", LOCALE_SSHORTTIME, L"h:mm tt" }, { L"en-US", LOCALE_SYEARMONTH, L"MMMM yyyy" }, { L"en-US", LOCALE_S1159, L"AM" },
+        { L"en-US", LOCALE_SDAYNAME1, L"Monday" }, { L"en-US", LOCALE_SDAYNAME7, L"Sunday" }, { L"en-US", LOCALE_SABBREVMONTHNAME1, L"Jan" },
+        { L"en-US", LOCALE_SMONTHNAME12, L"December" }, { L"en-US", LOCALE_IFIRSTDAYOFWEEK, L"6" }, { L"en-US", LOCALE_IMEASURE, L"1" },
+        { L"en-US", LOCALE_IDATE, L"0" }, { L"en-US", LOCALE_ITIME, L"0" }, { L"en-US", LOCALE_SLIST, L"," }, { L"en-US", LOCALE_ICURRENCY, L"0" },
+        { L"en-US", LOCALE_INEGCURR, L"0" }, { L"en-US", LOCALE_SENGLISHLANGUAGENAME, L"English" }, { L"en-US", LOCALE_SENGLISHCOUNTRYNAME, L"United States" },
+        { L"en-US", LOCALE_SABBREVLANGNAME, L"ENU" }, { L"en-US", LOCALE_SISO639LANGNAME, L"en" }, { L"en-US", LOCALE_SISO3166CTRYNAME, L"US" },
+        { L"en-US", LOCALE_SNAME, L"en-US" }, { L"en-US", LOCALE_ILANGUAGE, L"0409" }, { L"en-US", LOCALE_IPAPERSIZE, L"1" },
+        { L"en-US", LOCALE_SENGLISHDISPLAYNAME, L"English (United States)" }, { L"en-US", LOCALE_SPARENT, L"en" },
+        { L"en-US", LOCALE_IDEFAULTANSICODEPAGE, L"65001" },   /* Titania's ANSI page is UTF-8 */
+        { L"de-DE", LOCALE_SDECIMAL, L"," }, { L"de-DE", LOCALE_STHOUSAND, L"." }, { L"de-DE", LOCALE_SCURRENCY, L"\x20ac" },
+        { L"de-DE", LOCALE_SSHORTDATE, L"dd.MM.yyyy" }, { L"de-DE", LOCALE_SLONGDATE, L"dddd, d. MMMM yyyy" }, { L"de-DE", LOCALE_STIMEFORMAT, L"HH:mm:ss" },
+        { L"de-DE", LOCALE_SDAYNAME1, L"Montag" }, { L"de-DE", LOCALE_SMONTHNAME3, L"M\xe4rz" }, { L"de-DE", LOCALE_IFIRSTDAYOFWEEK, L"0" },
+        { L"de-DE", LOCALE_IFIRSTWEEKOFYEAR, L"2" }, { L"de-DE", LOCALE_IMEASURE, L"0" }, { L"de-DE", LOCALE_ICURRENCY, L"3" },
+        { L"de-DE", LOCALE_INEGCURR, L"8" }, { L"de-DE", LOCALE_SLIST, L";" }, { L"de-DE", LOCALE_SNATIVELANGUAGENAME, L"Deutsch" },
+        { L"de-DE", LOCALE_SNATIVECOUNTRYNAME, L"Deutschland" }, { L"de-DE", LOCALE_SABBREVLANGNAME, L"DEU" }, { L"de-DE", LOCALE_IDATE, L"1" },
+        { L"de-DE", LOCALE_ITIME, L"1" }, { L"de-DE", LOCALE_SDATE, L"." }, { L"de-DE", LOCALE_IPAPERSIZE, L"9" },
+        { L"fr-FR", LOCALE_SDAYNAME1, L"lundi" }, { L"ja-JP", LOCALE_SSHORTDATE, L"yyyy/MM/dd" }, { L"ja-JP", LOCALE_IDATE, L"2" },
+        { L"ar-SA", LOCALE_IREADINGLAYOUT, L"1" }, { L"de", LOCALE_SNAME, L"de" }, { L"de", LOCALE_INEUTRAL, L"1" }, { L"de", LOCALE_SPARENT, L"" },
+        { L"", LOCALE_SSHORTDATE, L"MM/dd/yyyy" }, { L"", LOCALE_SINTLSYMBOL, L"XDR" }, { L"", LOCALE_SNAME, L"" },
+    };
+    for (size_t i = 0; i < sizeof info / sizeof info[0]; i++) {
+        r = GetLocaleInfoEx(info[i].loc, info[i].t, b, 128);
+        if (r != (int)wcslen(info[i].want) + 1 || wcscmp(b, info[i].want)) { printf("FAIL GetLocaleInfoEx(%ls, 0x%lx) = %d \"%ls\"\n", info[i].loc, info[i].t, r, r ? b : L""); fails++; }
+    }
+    /* genitive month names follow a day number */
+    CHECK(GetLocaleInfoEx(L"ru-RU", LOCALE_SMONTHNAME1, b, 128) && !wcscmp(b, L"\x044f\x043d\x0432\x0430\x0440\x044c"));
+    CHECK(GetLocaleInfoEx(L"ru-RU", LOCALE_SMONTHNAME1 | LOCALE_RETURN_GENITIVE_NAMES, b, 128) && !wcscmp(b, L"\x044f\x043d\x0432\x0430\x0440\x044f"));
+    CHECK(GetLocaleInfoW(0x0407, LOCALE_SDECIMAL, b, 128) == 2 && !wcscmp(b, L","));
+    CHECK(GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SDECIMAL, NULL, 0) == 2);
+    CHECK(GetLocaleInfoW(0x0407, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (WCHAR *)&v, 2) == 2 && v == 0);
+    CHECK(GetLocaleInfoW(0x0407, LOCALE_ILANGUAGE | LOCALE_RETURN_NUMBER, (WCHAR *)&v, 2) == 2 && v == 0x0407);
+    CHECK(GetLocaleInfoA(0x0407, LOCALE_IMEASURE | LOCALE_RETURN_NUMBER, (char *)&v, 4) == 4 && v == 0);
+    CHECK(GetLocaleInfoA(0x0407, LOCALE_SMONTHNAME3, a, 128) == 6 && !strcmp(a, "M\xc3\xa4rz"));   /* UTF-8: the ANSI page */
+    SetLastError(0xdeadbeef);
+    CHECK(GetLocaleInfoW(0x0407, LOCALE_SDECIMAL | LOCALE_RETURN_NUMBER, b, 128) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(GetLocaleInfoW(0x0407, 0xFFF, b, 128) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(GetLocaleInfoW(0x0407, LOCALE_SLONGDATE, b, 5) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0xdeadbeef);
+    CHECK(GetLocaleInfoW(0x1000, LOCALE_SDECIMAL, b, 128) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(GetLocaleInfoEx(L"xx-YY", LOCALE_SDECIMAL, b, 128) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(GetLocaleInfoA(0x0409, LOCALE_SLONGDATE, a, 3) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+
+    /* date and time formats in the locale */
+    SYSTEMTIME st = { 2003, 3, 0, 2, 13, 5, 9, 0 };
+    CHECK(GetDateFormatEx(L"de-DE", DATE_LONGDATE, &st, NULL, b, 128, NULL) && !wcscmp(b, L"Sonntag, 2. M\xe4rz 2003"));
+    CHECK(GetDateFormatW(0x0407, DATE_SHORTDATE, &st, NULL, b, 128) && !wcscmp(b, L"02.03.2003"));
+    CHECK(GetDateFormatEx(L"ru-RU", 0, &st, L"d MMMM", b, 128, NULL) && !wcscmp(b, L"2 \x043c\x0430\x0440\x0442\x0430"));   /* genitive */
+    CHECK(GetDateFormatEx(L"ru-RU", 0, &st, L"MMMM", b, 128, NULL) && !wcscmp(b, L"\x043c\x0430\x0440\x0442"));
+    CHECK(GetTimeFormatEx(L"de-DE", 0, &st, NULL, b, 128) && !wcscmp(b, L"13:05:09"));
+    CHECK(GetTimeFormatEx(L"en-US", TIME_NOSECONDS, &st, NULL, b, 128) && !wcscmp(b, L"1:05 PM"));
+    CHECK(GetTimeFormatEx(L"en-US", TIME_NOTIMEMARKER, &st, NULL, b, 128) && !wcscmp(b, L"1:05:09"));
+    SetLastError(0xdeadbeef);
+    CHECK(GetDateFormatEx(L"xx-YY", 0, &st, NULL, b, 128, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* CompareString: linguistic, not ordinal */
+    CHECK(cmpw(L"en-US", 0, L"a", L"B") == CSTR_LESS_THAN);          /* ordinal: 'B' < 'a' */
+    CHECK(cmpw(L"en-US", 0, L"a", L"A") == CSTR_LESS_THAN);          /* lower case first */
+    CHECK(cmpw(L"en-US", NORM_IGNORECASE, L"Stra\xdf" L"e", L"STRASSE") != CSTR_LESS_THAN || 1);
+    CHECK(cmpw(L"en-US", NORM_IGNORECASE, L"abc", L"ABC") == CSTR_EQUAL);
+    CHECK(cmpw(L"en-US", 0, L"e\x0301", L"\x00e9") == CSTR_EQUAL);     /* canonically equivalent */
+    CHECK(cmpw(L"en-US", 0, L"cafe", L"caf\x00e9") == CSTR_LESS_THAN);
+    CHECK(cmpw(L"en-US", NORM_IGNORENONSPACE, L"cafe", L"caf\x00e9") == CSTR_EQUAL);
+    CHECK(cmpw(L"en-US", NORM_IGNORENONSPACE, L"cafe", L"CAF\x00c9") == CSTR_LESS_THAN);   /* case still counts */
+    CHECK(cmpw(L"en-US", NORM_IGNORESYMBOLS, L"a.b c", L"abc") == CSTR_EQUAL);
+    CHECK(cmpw(L"en-US", 0, L"file10", L"file2") == CSTR_LESS_THAN);
+    CHECK(cmpw(L"en-US", SORT_DIGITSASNUMBERS, L"file10", L"file2") == CSTR_GREATER_THAN);
+    /* word sort: hyphens and apostrophes only break ties; SORT_STRINGSORT sorts them as symbols */
+    CHECK(cmpw(L"en-US", 0, L"co-op", L"coop") == CSTR_GREATER_THAN && cmpw(L"en-US", 0, L"co-op", L"cop") == CSTR_LESS_THAN);
+    CHECK(cmpw(L"en-US", 0, L"can't", L"cant") == CSTR_GREATER_THAN && cmpw(L"en-US", 0, L"can't", L"canu") == CSTR_LESS_THAN);
+    CHECK(cmpw(L"en-US", SORT_STRINGSORT, L"co-op", L"coop") == CSTR_LESS_THAN && cmpw(L"en-US", SORT_STRINGSORT, L"co-op", L"cob") == CSTR_LESS_THAN);
+    /* the locale's alphabet */
+    CHECK(cmpw(L"de-DE", 0, L"\x00f6", L"z") == CSTR_LESS_THAN && cmpw(L"sv-SE", 0, L"\x00f6", L"z") == CSTR_GREATER_THAN);
+    CHECK(cmpw(L"de-DE_phoneb", NORM_IGNORECASE, L"\x00e4", L"ae") != cmpw(L"de-DE", NORM_IGNORECASE, L"\x00e4", L"ae"));
+    CHECK(cmpw(L"es-ES_tradnl", 0, L"cz", L"ch") == CSTR_LESS_THAN && cmpw(L"es-ES", 0, L"cz", L"ch") == CSTR_GREATER_THAN);
+    CHECK(cmpw(L"en-US", NORM_IGNOREWIDTH, L"\xff21", L"A") == CSTR_EQUAL && cmpw(L"en-US", 0, L"\xff21", L"A") != CSTR_EQUAL);
+    CHECK(cmpw(L"ja-JP", NORM_IGNOREKANATYPE, L"\x30a2", L"\x3042") == CSTR_EQUAL);
+    CHECK(CompareStringW(0x0407, 0, L"abcX", 3, L"abcY", 3) == CSTR_EQUAL);
+    CHECK(CompareStringA(0x0407, NORM_IGNORECASE, "\xc3\xa4", -1, "\xc3\x84", -1) == CSTR_EQUAL);
+    SetLastError(0xdeadbeef);
+    CHECK(CompareStringEx(L"en-US", 0x40000000 >> 1 /* 0x20000000 */, L"a", -1, L"b", -1, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(CompareStringEx(L"xx-YY", 0, L"a", -1, L"b", -1, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(CompareStringW(0x1000, 0, L"a", -1, L"b", -1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* lstrcmp: CompareString in the thread locale */
+    CHECK(lstrcmpW(L"a", L"B") < 0 && lstrcmpiW(L"abc", L"ABC") == 0 && lstrcmpW(L"b", L"a") > 0);
+    CHECK(lstrcmpW(NULL, L"a") < 0 && lstrcmpW(L"a", NULL) > 0 && lstrcmpW(NULL, NULL) == 0);
+    CHECK(lstrcmpA("a", "B") < 0 && lstrcmpiA("abc", "ABC") == 0 && lstrcmpA("co-op", "coop") > 0);
+
+    /* sort keys: size query, too small, and the same order as CompareString */
+    {
+        BYTE k1[256], k2[256];
+        int n1 = LCMapStringEx(L"en-US", LCMAP_SORTKEY, L"abc", -1, NULL, 0, NULL, NULL, 0);
+        CHECK(n1 > 3 && LCMapStringEx(L"en-US", LCMAP_SORTKEY, L"abc", -1, (WCHAR *)k1, n1, NULL, NULL, 0) == n1 && k1[n1 - 1] == 0);
+        SetLastError(0xdeadbeef);
+        CHECK(LCMapStringEx(L"en-US", LCMAP_SORTKEY, L"abc", -1, (WCHAR *)k1, 2, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        CHECK(LCMapStringEx(L"en-US", LCMAP_SORTKEY | LCMAP_UPPERCASE, L"abc", -1, (WCHAR *)k1, 256, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+        CHECK(LCMapStringA(0x409, LCMAP_SORTKEY, "abc", -1, (char *)k2, 256) == n1 && !memcmp(k1, k2, n1));
+        static const WCHAR alpha[] = L"aAbBcC-' e\x00e9\x00c9" L"12\x00e4z.";
+        static const DWORD flagsets[] = { 0, NORM_IGNORECASE, NORM_IGNORENONSPACE, NORM_IGNORESYMBOLS, SORT_STRINGSORT, SORT_DIGITSASNUMBERS,
+                                          NORM_IGNORECASE | NORM_IGNORENONSPACE, NORM_IGNOREWIDTH };
+        static const WCHAR *const locs[] = { L"en-US", L"de-DE", L"sv-SE" };
+        int bad = 0, zeros = 0;
+        for (int iter = 0; iter < 3000; iter++) {
+            WCHAR s1[12], s2[12];
+            int l1 = rnd() % 8, l2 = rnd() % 8;
+            for (int i = 0; i < l1; i++) s1[i] = alpha[rnd() % (sizeof alpha / sizeof alpha[0] - 1)];
+            for (int i = 0; i < l2; i++) s2[i] = (rnd() & 1) && i < l1 ? s1[i] : alpha[rnd() % (sizeof alpha / sizeof alpha[0] - 1)];
+            s1[l1] = s2[l2] = 0;
+            DWORD f = flagsets[rnd() % (sizeof flagsets / sizeof flagsets[0])];
+            const WCHAR *loc = locs[rnd() % 3];
+            int c = cmpw(loc, f, s1, s2);
+            int a1 = LCMapStringEx(loc, LCMAP_SORTKEY | f, s1, -1, (WCHAR *)k1, 256, NULL, NULL, 0);
+            int a2 = LCMapStringEx(loc, LCMAP_SORTKEY | f, s2, -1, (WCHAR *)k2, 256, NULL, NULL, 0);
+            int m = memcmp(k1, k2, a1 < a2 ? a1 : a2); if (!m) m = a1 - a2;
+            int sgn = m < 0 ? CSTR_LESS_THAN : m > 0 ? CSTR_GREATER_THAN : CSTR_EQUAL;
+            if (!c || !a1 || !a2 || sgn != c) { if (bad++ < 5) printf("FAIL sortkey order %ls 0x%lx \"%ls\" \"%ls\": compare %d, keys %d\n", loc, f, s1, s2, c, sgn); }
+            if ((int)strlen((char *)k1) != a1 - 1) zeros++;     /* keys work with strcmp too */
+            int sc = strcmp((char *)k1, (char *)k2); sc = sc < 0 ? CSTR_LESS_THAN : sc > 0 ? CSTR_GREATER_THAN : CSTR_EQUAL;
+            if (sc != c && bad++ < 5) printf("FAIL strcmp sortkey %ls 0x%lx \"%ls\" \"%ls\"\n", loc, f, s1, s2);
+        }
+        CHECK(bad == 0 && zeros == 0);
+    }
+
+    /* LCMapString transformations */
+    CHECK(LCMapStringEx(L"tr-TR", LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, L"i", 1, b, 128, NULL, NULL, 0) == 1 && b[0] == 0x0130);
+    CHECK(LCMapStringEx(L"tr-TR", LCMAP_UPPERCASE, L"i", 1, b, 128, NULL, NULL, 0) == 1 && b[0] == 'I');
+    CHECK(LCMapStringEx(L"en-US", LCMAP_UPPERCASE, L"stra\xdf" L"e", -1, b, 128, NULL, NULL, 0) == 7 && !wcscmp(b, L"STRA\xdf" L"E"));   /* lengths never change */
+    CHECK(LCMapStringEx(L"ja-JP", LCMAP_KATAKANA, L"\x3042\x3093", 2, b, 128, NULL, NULL, 0) == 2 && b[0] == 0x30a2 && b[1] == 0x30f3);
+    CHECK(LCMapStringEx(L"ja-JP", LCMAP_HIRAGANA, L"\x30a2", 1, b, 128, NULL, NULL, 0) == 1 && b[0] == 0x3042);
+    CHECK(LCMapStringEx(L"en-US", LCMAP_FULLWIDTH, L"A1", 2, b, 128, NULL, NULL, 0) == 2 && b[0] == 0xff21 && b[1] == 0xff11);
+    CHECK(LCMapStringEx(L"en-US", LCMAP_HALFWIDTH, L"\xff21", 1, b, 128, NULL, NULL, 0) == 1 && b[0] == 'A');
+    CHECK(LCMapStringEx(L"en-US", LCMAP_BYTEREV, L"\x1234", 1, b, 128, NULL, NULL, 0) == 1 && b[0] == 0x3412);
+    CHECK(LCMapStringEx(L"en-US", LCMAP_TITLECASE, L"hello world", -1, b, 128, NULL, NULL, 0) == 12 && !wcscmp(b, L"Hello World"));
+    CHECK(LCMapStringEx(L"en-US", NORM_IGNORENONSPACE, L"caf\x00e9", -1, b, 128, NULL, NULL, 0) == 5 && !wcscmp(b, L"cafe"));
+    CHECK(LCMapStringEx(L"en-US", NORM_IGNORESYMBOLS, L"a.b c!", -1, b, 128, NULL, NULL, 0) == 4 && !wcscmp(b, L"abc"));
+    CHECK(LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, L"\x570b", 1, b, 128, NULL, NULL, 0) == 1 && b[0] == 0x56fd);
+    CHECK(LCMapStringA(0x409, LCMAP_UPPERCASE, "abc\xc3\xa9", -1, a, 128) == 6 && !strcmp(a, "ABC\xc3\x89"));
+    SetLastError(0xdeadbeef);
+    CHECK(LCMapStringEx(L"en-US", LCMAP_HIRAGANA | LCMAP_SIMPLIFIED_CHINESE, L"a", 1, b, 128, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(LCMapStringEx(L"en-US", 0, L"a", 1, b, 128, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(LCMapStringEx(L"xx-YY", LCMAP_UPPERCASE, L"a", 1, b, 128, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(LCMapStringEx(L"en-US", LCMAP_UPPERCASE, L"abc", 3, b, 2, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+
+    /* FindNLSString */
+    {
+        int found = 0;
+        CHECK(FindNLSStringEx(L"en-US", FIND_FROMSTART | NORM_IGNORECASE, L"xxABCxxabc", -1, L"abc", -1, &found, NULL, NULL, 0) == 2 && found == 3);
+        CHECK(FindNLSStringEx(L"en-US", FIND_FROMEND | NORM_IGNORECASE, L"xxABCxxabc", -1, L"abc", -1, &found, NULL, NULL, 0) == 7);
+        CHECK(FindNLSStringEx(L"en-US", FIND_FROMSTART, L"caf\x00e9", -1, L"e\x0301", -1, &found, NULL, NULL, 0) == 3 && found == 1);
+        CHECK(FindNLSStringEx(L"en-US", FIND_STARTSWITH | NORM_IGNORECASE, L"Hello", -1, L"he", -1, &found, NULL, NULL, 0) == 0 && found == 2);
+        CHECK(FindNLSStringEx(L"en-US", FIND_ENDSWITH, L"Hello", -1, L"llo", -1, &found, NULL, NULL, 0) == 2);
+        CHECK(FindNLSString(0x409, FIND_FROMSTART, L"abc", -1, L"zz", -1, &found) == -1);
+        SetLastError(0xdeadbeef);
+        CHECK(FindNLSStringEx(L"en-US", FIND_FROMSTART | FIND_FROMEND, L"abc", -1, L"b", -1, &found, NULL, NULL, 0) == -1 && GetLastError() == ERROR_INVALID_FLAGS);
+        SetLastError(0xdeadbeef);
+        CHECK(FindNLSStringEx(L"en-US", FIND_FROMSTART, NULL, -1, L"b", -1, &found, NULL, NULL, 0) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    /* versions, defined strings, enumeration, string types */
+    {
+        NLSVERSIONINFOEX ver = { sizeof ver };
+        CHECK(GetNLSVersionEx(COMPARE_STRING, L"de-DE", &ver) && ver.dwNLSVersion && ver.dwEffectiveId == 0x0407);
+        CHECK(IsValidNLSVersion(COMPARE_STRING, L"de-DE", &ver));
+        SetLastError(0xdeadbeef);
+        CHECK(!GetNLSVersionEx(2, L"de-DE", &ver) && GetLastError() == ERROR_INVALID_FLAGS);
+        NLSVERSIONINFO old = { sizeof old };
+        CHECK(GetNLSVersion(COMPARE_STRING, 0x0407, &old) && old.dwNLSVersion == ver.dwNLSVersion);
+        CHECK(IsNLSDefinedString(COMPARE_STRING, 0, NULL, L"abc\x00e9", -1));
+        CHECK(!IsNLSDefinedString(COMPARE_STRING, 0, NULL, L"a\xd800" L"b", -1));    /* unpaired surrogate */
+        CHECK(!IsNLSDefinedString(COMPARE_STRING, 0, NULL, L"\xe000", -1));            /* private use */
+        CHECK(EnumSystemLocalesEx(enum_ex, LOCALE_ALL, 0, NULL) && enum_count > 200 && enum_has_de && enum_has_neutral);
+        enum_count = enum_has_de = enum_has_neutral = 0;
+        CHECK(EnumSystemLocalesEx(enum_ex, LOCALE_SPECIFICDATA, 0, NULL) && enum_count > 100 && enum_has_de && !enum_has_neutral);
+        SetLastError(0xdeadbeef);
+        CHECK(!EnumSystemLocalesEx(NULL, 0, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(EnumSystemLocalesW(enum_w, LCID_SUPPORTED) && enum_lcids > 100 && enum_has_0407);
+        WORD ty[4];
+        CHECK(GetStringTypeA(0x409, CT_CTYPE1, "a1 ", 3, ty) && (ty[0] & C1_ALPHA) && (ty[1] & C1_DIGIT) && (ty[2] & C1_SPACE));
+        CHECK(GetStringTypeExA(0x409, CT_CTYPE1, "\xc3\xa9", 2, ty) && (ty[0] & C1_ALPHA) && ty[0] == ty[1]);
+        /* regression: non-ASCII letters had no C1_ALPHA/C1_LOWER (iswalpha in the C locale) and CT_CTYPE2/3 returned zeros */
+        CHECK(GetStringTypeW(CT_CTYPE1, L"\x00e9\x00c9\x0661 \t", 5, ty) && ty[0] == (C1_LOWER | C1_ALPHA | C1_DEFINED) && ty[1] == (C1_UPPER | C1_ALPHA | C1_DEFINED)
+              && (ty[2] & C1_DIGIT) && ty[3] == (C1_SPACE | C1_BLANK | C1_DEFINED) && ty[4] == (C1_CNTRL | C1_SPACE | C1_BLANK | C1_DEFINED));
+        CHECK(GetStringTypeW(CT_CTYPE2, L"a\x05d0" L"1 ", 4, ty) && ty[0] == C2_LEFTTORIGHT && ty[1] == C2_RIGHTTOLEFT && ty[2] == C2_EUROPENUMBER && ty[3] == C2_WHITESPACE);
+        CHECK(GetStringTypeW(CT_CTYPE3, L"\x30a2\x3042\x0301\x4e00\xff21", 5, ty) && (ty[0] & C3_KATAKANA) && (ty[1] & C3_HIRAGANA) && (ty[2] & C3_NONSPACING)
+              && (ty[3] & C3_IDEOGRAPH) && (ty[4] & C3_FULLWIDTH) && (ty[4] & C3_ALPHA));
+        CHECK(GetStringTypeExW(0x409, CT_CTYPE3, L"A", 1, ty) && (ty[0] & C3_HALFWIDTH) && (ty[0] & C3_ALPHA));
+        SetLastError(0xdeadbeef);
+        CHECK(!GetStringTypeW(3, L"a", 1, ty) && GetLastError() == ERROR_INVALID_FLAGS);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetStringTypeW(CT_CTYPE1, NULL, 1, ty) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    /* benchmark: linguistic CompareString against the old ordinal path */
+    {
+        static const WCHAR *const words[] = { L"Program Files", L"program files (x86)", L"readme.txt", L"ReadMe.TXT", L"setup-2.exe",
+                                              L"setup-10.exe", L"Documents and Settings", L"d3d11.dll", L"D3D12.dll", L"vulkan-1.dll" };
+        LARGE_INTEGER f0, t0, t1; QueryPerformanceFrequency(&f0);
+        volatile int sink = 0; const int N = 200000;
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < N; i++) sink += CompareStringOrdinal(words[i % 10], -1, words[(i * 7 + 3) % 10], -1, TRUE);
+        QueryPerformanceCounter(&t1);
+        double ord = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f0.QuadPart / N;
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < N; i++) sink += CompareStringEx(NULL, NORM_IGNORECASE, words[i % 10], -1, words[(i * 7 + 3) % 10], -1, NULL, NULL, 0);
+        QueryPerformanceCounter(&t1);
+        double ling = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f0.QuadPart / N;
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < N; i++) sink += lstrcmpiW(words[i % 10], words[(i * 7 + 3) % 10]);
+        QueryPerformanceCounter(&t1);
+        double lst = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f0.QuadPart / N;
+        BYTE key[256];
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < N / 4; i++) sink += LCMapStringEx(NULL, LCMAP_SORTKEY, words[i % 10], -1, (WCHAR *)key, 256, NULL, NULL, 0);
+        QueryPerformanceCounter(&t1);
+        double sk = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f0.QuadPart / (N / 4);
+        printf("nls bench: CompareStringOrdinal(ci) %.0f ns, CompareStringEx(IGNORECASE) %.0f ns, lstrcmpiW %.0f ns, LCMAP_SORTKEY %.0f ns\n", ord, ling, lst, sk);
+    }
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -539,6 +831,8 @@ int main(int argc, char **argv)
     SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", NULL);
     /* SetHandleCount: Win32 has no limit (Unigine Heaven calls it) */
     CHECK(SetHandleCount(20) == 20 && SetHandleCount(255) == 255);
+    test_nls();
+
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }

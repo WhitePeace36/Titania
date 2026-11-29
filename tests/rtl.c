@@ -366,7 +366,11 @@ int main(void)
         EXPECT_ERR(pGetNumberFormatW(us_, 0, L"0-", NULL, b, 64), ERROR_INVALID_PARAMETER);
         EXPECT_ERR(pGetNumberFormatW(us_, 0, L" 0.1", NULL, b, 64), ERROR_INVALID_PARAMETER);
         EXPECT_ERR(pGetNumberFormatW(us_, 0, L"1234", NULL, b, 2), ERROR_INSUFFICIENT_BUFFER);
-        EXPECT_ERR(pGetNumberFormatW(0x0407 /* de-DE: no data */, 0, L"1", NULL, b, 64), ERROR_INVALID_PARAMETER);
+        EXPECT_ERR(pGetNumberFormatW(0x1000 /* LOCALE_CUSTOM_UNSPECIFIED: no locale */, 0, L"1", NULL, b, 64), ERROR_INVALID_PARAMETER);
+        /* the locale's own separators and grouping (de-DE had no data before) */
+        EXPECT_STR(pGetNumberFormatW(0x0407, 0, L"1234567.891", NULL, b, 64), L"1.234.567,89");
+        EXPECT_STR(pGetNumberFormatEx(L"de-CH", 0, L"-1234.5", NULL, b, 64), L"-1'234.50");
+        EXPECT_STR(pGetNumberFormatEx(L"hi-IN", 0, L"12345678", NULL, b, 64), L"1,23,45,678.00");   /* 3, then groups of 2 */
         CHECK(pGetNumberFormatW(us_, 0, L"1234567.891", NULL, NULL, 0) == 13);
         EXPECT_STR(pGetNumberFormatW(us_, LOCALE_NOUSEROVERRIDE, L"1234567.891", NULL, b, 64), L"1,234,567.89");
         EXPECT_STR(pGetNumberFormatW(us_, 0, L"-2353.119", NULL, b, 64), L"-2,353.12");
@@ -398,7 +402,10 @@ int main(void)
         EXPECT_ERR(pGetCurrencyFormatW(us_, 0, L"-1", &cf, b, 64), ERROR_INVALID_PARAMETER);
         cf.NegativeOrder = 0; cf.PositiveOrder = 3;
         EXPECT_STR(pGetCurrencyFormatEx(L"en-US", 0, L"1", &cf, b, 64), L"1.0 $");
-        EXPECT_ERR(pGetCurrencyFormatEx(L"fr-FR", 0, L"1", &cf, b, 64), ERROR_INVALID_PARAMETER);
+        EXPECT_ERR(pGetCurrencyFormatEx(L"xx-YY", 0, L"1", &cf, b, 64), ERROR_INVALID_PARAMETER);
+        EXPECT_STR(pGetCurrencyFormatEx(L"de-DE", 0, L"1234.5", NULL, b, 64), L"1.234,50 \x20ac");     /* ICURRENCY 3 */
+        EXPECT_STR(pGetCurrencyFormatEx(L"de-DE", 0, L"-1234.5", NULL, b, 64), L"-1.234,50 \x20ac");   /* INEGCURR 8 */
+        EXPECT_STR(pGetCurrencyFormatEx(L"ja-JP", 0, L"-1234.5", NULL, b, 64), L"-\xffe5" L"1,235");        /* no fraction digits */
     }
 
     if (!fails) printf("RTL OK\n");

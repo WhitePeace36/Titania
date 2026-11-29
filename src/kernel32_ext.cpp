@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "nls.h"
 #include <string>
 #include <vector>
 #include <locale.h>
@@ -709,11 +710,9 @@ static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, 
 
 /* ------------------------------------------------------------------ date and time formatting */
 
-static const char *const day_names[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
-static const char *const month_names[12] = { "January", "February", "March", "April", "May", "June", "July", "August",
-                                             "September", "October", "November", "December" };
 struct wbuf { WCHAR s[512]; size_t n = 0; void add(const char *a) { while (*a && n < 511) s[n++] = (WCHAR)(unsigned char)*a++; }
-              void addw(WCHAR c) { if (n < 511) s[n++] = c; } void num(int v, int width) { char b[16]; snprintf(b, sizeof b, "%0*d", width, v); add(b); } };
+              void addw(WCHAR c) { if (n < 511) s[n++] = c; } void adds(const WCHAR *a, size_t max = 512) { for (size_t i = 0; a[i] && i < max; i++) addw(a[i]); }
+              void num(int v, int width) { char b[16]; snprintf(b, sizeof b, "%0*d", width, v); add(b); } };
 static bool valid_date(const SYSTEMTIME_ &st) { return st.wMonth >= 1 && st.wMonth <= 12 && st.wDay >= 1 && st.wDay <= 31 && st.wYear >= 1601 && st.wYear <= 30827; }
 static int dow(int y, int m, int d) { static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 }; if (m < 3) y--; return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7; }
 static void now_local(SYSTEMTIME_ *st)
@@ -723,9 +722,21 @@ static void now_local(SYSTEMTIME_ *st)
     st->wYear = (WORD)(tm.tm_year + 1900); st->wMonth = (WORD)(tm.tm_mon + 1); st->wDay = (WORD)tm.tm_mday; st->wDayOfWeek = (WORD)tm.tm_wday;
     st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec; st->wMilliseconds = (WORD)(ts.tv_nsec / 1000000);
 }
-/* picture strings: runs of the same letter, quoted literals with '' for a quote */
-static void format_picture(const WCHAR *fmt, const SYSTEMTIME_ &st, bool date, wbuf &out)
+/* a day number (d or dd) in the picture: then MMMM is the genitive month name, as on Windows */
+static bool has_day_number(const WCHAR *fmt)
 {
+    for (const WCHAR *p = fmt; *p;) {
+        if (*p == '\'') { for (p++; *p && *p != '\''; p++) {} if (*p) p++; continue; }
+        int run = 0; while (p[run] == *p) run++;
+        if (*p == 'd' && run <= 2) return true;
+        p += run;
+    }
+    return false;
+}
+/* picture strings: runs of the same letter, quoted literals with '' for a quote; names from the locale */
+static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYSTEMTIME_ &st, bool date, wbuf &out)
+{
+    bool genitive = date && has_day_number(fmt);
     for (const WCHAR *p = fmt; *p;) {
         WCHAR c = *p;
         if (c == '\'') {
@@ -735,70 +746,74 @@ static void format_picture(const WCHAR *fmt, const SYSTEMTIME_ &st, bool date, w
         int run = 0; while (p[run] == c) run++;
         if (date && c == 'd') {
             if (run == 1) out.num(st.wDay, 1); else if (run == 2) out.num(st.wDay, 2);
-            else { const char *n = day_names[dow(st.wYear, st.wMonth, st.wDay)]; if (run == 3) { char a[4] = { n[0], n[1], n[2], 0 }; out.add(a); } else out.add(n); }
+            else out.adds(tt_nls_day(loc, dow(st.wYear, st.wMonth, st.wDay), run == 3));
         } else if (date && c == 'M') {
             if (run == 1) out.num(st.wMonth, 1); else if (run == 2) out.num(st.wMonth, 2);
-            else { const char *n = month_names[st.wMonth - 1]; if (run == 3) { char a[4] = { n[0], n[1], n[2], 0 }; out.add(a); } else out.add(n); }
+            else if (run == 3) out.adds(tt_nls_month(loc, st.wMonth - 1, true));
+            else if (genitive) { WCHAR g[80]; if (tt_nls_info(loc, 0x10000000 | (0x38 + st.wMonth - 1), g, 80)) out.adds(g); }
+            else out.adds(tt_nls_month(loc, st.wMonth - 1, false));
         } else if (date && c == 'y') {
             if (run == 1) out.num(st.wYear % 100, 1); else if (run == 2) out.num(st.wYear % 100, 2); else out.num(st.wYear, 4);
         } else if (date && c == 'g') out.add("A.D.");
         else if (!date && (c == 'h' || c == 'H')) { int h = c == 'h' ? (st.wHour % 12 ? st.wHour % 12 : 12) : st.wHour; out.num(h, run >= 2 ? 2 : 1); }
         else if (!date && c == 'm') out.num(st.wMinute, run >= 2 ? 2 : 1);
         else if (!date && c == 's') out.num(st.wSecond, run >= 2 ? 2 : 1);
-        else if (!date && c == 't') { const char *m = st.wHour < 12 ? "AM" : "PM"; if (run == 1) { char a[2] = { m[0], 0 }; out.add(a); } else out.add(m); }
+        else if (!date && c == 't') { const WCHAR *m = tt_nls_str(loc, st.wHour < 12 ? 0x28 : 0x29); out.adds(m, run == 1 ? 1 : 512); }
         else for (int i = 0; i < run; i++) out.addw(c);
         p += run;
     }
 }
-static void widen(const char *a, WCHAR *w, size_t cap) { size_t i = 0; for (; a[i] && i + 1 < cap; i++) w[i] = (WCHAR)a[i]; w[i] = 0; }
 
-static WINAPI int tt_GetDateFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
+static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
 {
-    (void)lcid;
+    if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     SYSTEMTIME_ st;
     if (date) { st = *date; if (!valid_date(st)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
     else now_local(&st);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (fmt && (flags & (0x1 | 0x2 | 0x8))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
-    WCHAR def[64];
-    if (!fmt) {
-        widen((flags & 0x2) ? "dddd, MMMM d, yyyy" : (flags & 0x8) ? "MMMM yyyy" : "M/d/yyyy", def, 64);   /* LONGDATE / YEARMONTH / SHORTDATE */
-        fmt = def;
-    }
-    wbuf out; format_picture(fmt, st, true, out);
+    if (fmt && (flags & (0x1 | 0x2 | 0x8 | 0x80))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    if (!fmt) fmt = tt_nls_str(loc, (flags & 0x2) ? 0x20 : (flags & 0x8) ? 0x1006 : (flags & 0x80) ? 0x78 : 0x1F);   /* LONGDATE / YEARMONTH / MONTHDAY / SHORTDATE */
+    wbuf out; format_picture(loc, fmt, st, true, out);
     return put_wide(out.s, out.n, buf, len);
 }
-static WINAPI int tt_GetTimeFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
+static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
 {
-    (void)lcid;
+    if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     SYSTEMTIME_ st;
     if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
     else now_local(&st);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    WCHAR def[32];
-    if (!fmt) {
-        const char *f = (flags & 0x1) ? "h tt" : (flags & 0x2) ? "h:mm tt" : "h:mm:ss tt";   /* NOMINUTESORSECONDS / NOSECONDS */
-        char tmp[32]; snprintf(tmp, sizeof tmp, "%s", f);
-        if (flags & 0x8) for (char *p = tmp; *p; p++) if (*p == 'h') *p = 'H';                 /* FORCE24HOURFORMAT */
-        if (flags & (0x4 | 0x8)) { char *t = strstr(tmp, " tt"); if (t) *t = 0; }              /* NOTIMEMARKER */
-        widen(tmp, def, 32); fmt = def;
-    } else if (flags & (0x1 | 0x2 | 0x4 | 0x8)) {
-        /* flags trim the given picture: drop the element and the separator before it */
-        static WCHAR trimmed[256]; size_t o = 0;
+    if (!fmt) fmt = tt_nls_str(loc, 0x1003);    /* LOCALE_STIMEFORMAT */
+    WCHAR trimmed[256];
+    if (flags & (0x1 | 0x2 | 0x4 | 0x8)) {
+        /* flags trim the picture: drop the element and the separator before it */
+        size_t o = 0;
         for (const WCHAR *p = fmt; *p && o < 255; p++) {
-            bool drop = ((flags & 0x1) && (*p == 'm' || *p == 's')) || ((flags & 0x2) && *p == 's') || ((flags & 0x4) && *p == 't');
-            if (drop) { while (o && (trimmed[o - 1] == ':' || trimmed[o - 1] == ' ')) o--; continue; }
+            if (*p == '\'') { do trimmed[o++] = *p++; while (*p && *p != '\'' && o < 254); if (*p) trimmed[o++] = *p; else break; continue; }
+            bool drop = ((flags & 0x1) && (*p == 'm' || *p == 's')) || ((flags & 0x2) && *p == 's') || ((flags & (0x4 | 0x8)) && *p == 't');
+            if (drop) {
+                while (o && trimmed[o - 1] != 'h' && trimmed[o - 1] != 'H' && trimmed[o - 1] != 'm' && trimmed[o - 1] != 's' && trimmed[o - 1] != 't' && trimmed[o - 1] != '\'') o--;
+                continue;
+            }
+            /* a marker or separator right after a dropped element at the start */
             trimmed[o++] = (flags & 0x8) && *p == 'h' ? 'H' : *p;
         }
+        while (o && (trimmed[o - 1] == ' ' || trimmed[o - 1] == ':')) o--;
+        size_t start = 0; while (start < o && trimmed[start] == ' ') start++;
+        memmove(trimmed, trimmed + start, (o - start) * sizeof(WCHAR)); o -= start;
         trimmed[o] = 0; fmt = trimmed;
     }
-    wbuf out; format_picture(fmt, st, false, out);
+    wbuf out; format_picture(loc, fmt, st, false, out);
     return put_wide(out.s, out.n, buf, len);
 }
+static WINAPI int tt_GetDateFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
+{ return date_format(tt_nls_from_lcid(lcid), flags, date, fmt, buf, len); }
+static WINAPI int tt_GetTimeFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
+{ return time_format(tt_nls_from_lcid(lcid), flags, time, fmt, buf, len); }
 static WINAPI int tt_GetDateFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *d, const WCHAR *fmt, WCHAR *buf, int len, const WCHAR *cal)
-{ (void)loc; (void)cal; return tt_GetDateFormatW(0x400, flags, d, fmt, buf, len); }
+{ (void)cal; return date_format(tt_nls_from_name(loc), flags, d, fmt, buf, len); }
 static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *t, const WCHAR *fmt, WCHAR *buf, int len)
-{ (void)loc; return tt_GetTimeFormatW(0x400, flags, t, fmt, buf, len); }
+{ return time_format(tt_nls_from_name(loc), flags, t, fmt, buf, len); }
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {
     WCHAR *f = fmt ? tt_u2w(fmt, -1) : NULL, w[512];
@@ -810,37 +825,6 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     WCHAR *f = fmt ? tt_u2w(fmt, -1) : NULL, w[512];
     int n = tt_GetTimeFormatW(lcid, flags, t, f, w, 512); free(f);
     return n ? wide_to_ansi(w, n - 1, buf, len) : 0;
-}
-
-/* locales Titania can name; en-US is the one it formats with */
-static const struct { DWORD lcid; const char *name; } locales[] = {
-    { 0x0409, "en-US" }, { 0x0809, "en-GB" }, { 0x0407, "de-DE" }, { 0x040c, "fr-FR" }, { 0x0c0a, "es-ES" }, { 0x0410, "it-IT" },
-    { 0x0413, "nl-NL" }, { 0x0416, "pt-BR" }, { 0x0816, "pt-PT" }, { 0x0415, "pl-PL" }, { 0x0419, "ru-RU" }, { 0x041d, "sv-SE" },
-    { 0x041f, "tr-TR" }, { 0x0411, "ja-JP" }, { 0x0412, "ko-KR" }, { 0x0804, "zh-CN" }, { 0x0404, "zh-TW" }, { 0x0405, "cs-CZ" },
-};
-typedef BOOL (WINAPI *LOCALE_ENUMPROCW_)(WCHAR *);
-typedef BOOL (WINAPI *LOCALE_ENUMPROCEX_)(WCHAR *, DWORD, LPARAM);
-static WINAPI BOOL tt_EnumSystemLocalesW(LOCALE_ENUMPROCW_ proc, DWORD flags)
-{
-    (void)flags;
-    if (!proc) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    for (const auto &l : locales) { char a[16]; WCHAR w[16]; snprintf(a, sizeof a, "%08x", (unsigned)l.lcid); widen(a, w, 16); if (!proc(w)) break; }
-    return TRUE;
-}
-typedef BOOL (WINAPI *LOCALE_ENUMPROCA_)(char *);
-static WINAPI BOOL tt_EnumSystemLocalesA(LOCALE_ENUMPROCA_ proc, DWORD flags)
-{
-    (void)flags;
-    if (!proc) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    for (const auto &l : locales) { char a[16]; snprintf(a, sizeof a, "%08x", (unsigned)l.lcid); if (!proc(a)) break; }
-    return TRUE;
-}
-static WINAPI BOOL tt_EnumSystemLocalesEx(LOCALE_ENUMPROCEX_ proc, DWORD flags, LPARAM lp, void *reserved)
-{
-    (void)flags; (void)reserved;
-    if (!proc) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    for (const auto &l : locales) { WCHAR w[16]; widen(l.name, w, 16); if (!proc(w, 0x2 /* LOCALE_SPECIFICDATA */, lp)) break; }
-    return TRUE;
 }
 
 /* ------------------------------------------------------------------ time-zone conversion */
@@ -1583,8 +1567,8 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(K32EnumProcessModulesEx), TT_X(K32GetModuleInformation), TT_X(K32EnumProcesses), TT_X(K32GetProcessMemoryInfo),
     TT_X(K32GetPerformanceInfo), TT_X(K32EmptyWorkingSet), TT_X(K32InitializeProcessForWsWatch), TT_X(ReadProcessMemory),
     TT_X(WriteProcessMemory), TT_X(GetDateFormatW), TT_X(GetTimeFormatW), TT_X(GetDateFormatEx),
-    TT_X(GetTimeFormatEx), TT_X(GetDateFormatA), TT_X(GetTimeFormatA), TT_X(EnumSystemLocalesW), TT_X(EnumSystemLocalesA),
-    TT_X(EnumSystemLocalesEx), TT_X(SystemTimeToTzSpecificLocalTime), TT_X(TzSpecificLocalTimeToSystemTime))
+    TT_X(GetTimeFormatEx), TT_X(GetDateFormatA), TT_X(GetTimeFormatA), 
+    TT_X(SystemTimeToTzSpecificLocalTime), TT_X(TzSpecificLocalTimeToSystemTime))
 /* psapi.dll exports the same functions without the K32 prefix */
 TT_EXPORTS("psapi", psapi,
     { "GetModuleBaseNameW", (void *)tt_K32GetModuleBaseNameW }, { "GetModuleBaseNameA", (void *)tt_K32GetModuleBaseNameA },

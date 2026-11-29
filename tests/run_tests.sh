@@ -17,6 +17,8 @@ export TITANIA_PROTON=0
 export TITANIA_BUNDLED=0
 # no menu entries from the shortcuts tests save (tests/shortcuts.sh turns it on in its own XDG dirs)
 export TITANIA_SHORTCUTS=0
+# the locale tests expect an en-US user (the default locale otherwise follows LC_ALL/LC_TIME/LANG)
+export TITANIA_LOCALE="${TITANIA_TEST_LOCALE:-en-US}"
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
 
 run() {  # name expected-marker command...

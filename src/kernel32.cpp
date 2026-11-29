@@ -1071,19 +1071,8 @@ static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wl
     return n;
 }
 
-static WINAPI DWORD tt_GetUserDefaultLCID(void) { return 0x409; }
-static WINAPI DWORD tt_GetSystemDefaultLCID(void) { return 0x409; }
-/* per-thread locale: kept so GetThreadLocale returns what was set (formatting stays en-US) */
-static __thread DWORD thread_lcid;
-static WINAPI DWORD tt_GetThreadLocale(void) { return thread_lcid ? thread_lcid : 0x409; }
-static WINAPI BOOL tt_SetThreadLocale(DWORD lcid) { thread_lcid = lcid; return TRUE; }
-static WINAPI WORD tt_GetUserDefaultLangID(void) { return 0x409; }
-static WINAPI WORD tt_GetSystemDefaultLangID(void) { return 0x409; }
 static WINAPI WORD tt_GetUserDefaultUILanguage(void) { return 0x409; }
 static WINAPI WORD tt_GetSystemDefaultUILanguage(void) { return 0x409; }
-static WINAPI int tt_GetUserDefaultLocaleName(LPWSTR b, int n) { const char *s = "en-US"; if (n < 6) return 0; for (int i = 0; i < 6; i++) b[i] = (WCHAR)s[i]; return 6; }
-static WINAPI int tt_GetSystemDefaultLocaleName(LPWSTR b, int n) { return tt_GetUserDefaultLocaleName(b, n); }
-static WINAPI BOOL tt_IsValidLocale(DWORD l, DWORD f) { (void)l; (void)f; return TRUE; }
 static WINAPI BOOL tt_GetUserPreferredUILanguages(DWORD f, ULONG *num, LPWSTR buf, ULONG *len)
 {
     (void)f; const char *s = "en-US"; *num = 1;
@@ -1091,43 +1080,7 @@ static WINAPI BOOL tt_GetUserPreferredUILanguages(DWORD f, ULONG *num, LPWSTR bu
     for (int i = 0; i < 6; i++) buf[i] = (WCHAR)s[i]; buf[6] = 0; *len = 7;
     return TRUE;
 }
-static int locale_value(DWORD type, char *out, size_t n)
-{
-    switch (type & 0x0FFFFFFF) {
-    case 0x01: /* LOCALE_ILANGUAGE */ return snprintf(out, n, "0409");
-    case 0x02: case 0x1001: /* LANGUAGE / ENGLANGUAGE */ return snprintf(out, n, "English");
-    case 0x03: return snprintf(out, n, "ENU");
-    case 0x06: case 0x1002: return snprintf(out, n, "United States");
-    case 0x07: return snprintf(out, n, "USA");
-    case 0x0E: return snprintf(out, n, ".");
-    case 0x0F: return snprintf(out, n, ",");
-    case 0x14: return snprintf(out, n, "$");
-    case 0x59: return snprintf(out, n, "en");     /* LOCALE_SISO639LANGNAME */
-    case 0x5A: return snprintf(out, n, "US");     /* LOCALE_SISO3166CTRYNAME */
-    case 0x5C: return snprintf(out, n, "en-US");  /* LOCALE_SNAME */
-    case 0x1004: return snprintf(out, n, "65001"); /* LOCALE_IDEFAULTANSICODEPAGE */
-    case 0x0B: return snprintf(out, n, "65001");
-    default: return snprintf(out, n, "0");
-    }
-}
-static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, LPSTR b, int n)
-{
-    (void)lcid; char v[64]; int l = locale_value(type, v, sizeof v) + 1;
-    if (!n) return l;
-    if (n < l) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(b, v, l); return l;
-}
-static WINAPI int tt_GetLocaleInfoW(DWORD lcid, DWORD type, LPWSTR b, int n)
-{
-    (void)lcid; char v[64]; int l = locale_value(type, v, sizeof v) + 1;
-    if (!n) return l;
-    if (n < l) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    for (int i = 0; i < l; i++) b[i] = (WCHAR)v[i];
-    return l;
-}
-static WINAPI int tt_GetLocaleInfoEx(LPCWSTR name, DWORD type, LPWSTR b, int n) { (void)name; return tt_GetLocaleInfoW(0x409, type, b, n); }
-static WINAPI DWORD tt_LocaleNameToLCID(LPCWSTR n, DWORD f) { (void)n; (void)f; return 0x409; }
-static WINAPI int tt_LCIDToLocaleName(DWORD l, LPWSTR b, int n, DWORD f) { (void)l; (void)f; return tt_GetUserDefaultLocaleName(b, n); }
+/* the locale functions live in nls.cpp */
 
 /* Unicode case mapping, independent of the process locale (which may be "C", where towupper only
  * maps ASCII): the "C.UTF-8" locale object. Before, LCMapString, CompareString(NORM_IGNORECASE) and
@@ -1167,48 +1120,6 @@ static WINAPI int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, 
     if (lb < 0) lb = (int)tt_wcslen(b);
     return wcsncmp_ci(a, la, b, lb, ci) + 2;
 }
-static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, LPCWSTR a, int la, LPCWSTR b, int lb)
-{ (void)lcid; return tt_CompareStringOrdinal(a, la, b, lb, (flags & 1) != 0); }
-static WINAPI int tt_CompareStringEx(LPCWSTR loc, DWORD flags, LPCWSTR a, int la, LPCWSTR b, int lb, void *v, void *r, LPARAM p)
-{ (void)loc; (void)v; (void)r; (void)p; return tt_CompareStringOrdinal(a, la, b, lb, (flags & 1) != 0); }
-static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, LPCSTR a, int la, LPCSTR b, int lb)
-{
-    (void)lcid;
-    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (la < 0) la = (int)strlen(a);
-    if (lb < 0) lb = (int)strlen(b);
-    int n = la < lb ? la : lb;
-    int c = (flags & 1) ? strncasecmp(a, b, n) : strncmp(a, b, n);
-    if (!c) c = la - lb;
-    return c < 0 ? 1 : c > 0 ? 3 : 2;
-}
-static WINAPI int tt_LCMapStringW(DWORD lcid, DWORD flags, LPCWSTR s, int sl, LPWSTR d, int dl)
-{
-    (void)lcid;
-    if (!s || (dl && !d) || dl < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (sl < 0) sl = (int)tt_wcslen(s) + 1;
-    if (!dl) return sl;
-    if (dl < sl) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    for (int i = 0; i < sl; i++) d[i] = (flags & 0x100) ? uni_case(s[i], false) : (flags & 0x200) ? uni_case(s[i], true) : s[i];
-    return sl;
-}
-static WINAPI int tt_LCMapStringEx(LPCWSTR loc, DWORD flags, LPCWSTR s, int sl, LPWSTR d, int dl, void *v, void *r, LPARAM p)
-{ (void)loc; (void)v; (void)r; (void)p; return tt_LCMapStringW(0, flags, s, sl, d, dl); }
-static WINAPI BOOL tt_GetStringTypeW(DWORD type, LPCWSTR s, int n, WORD *out)
-{
-    if (n < 0) n = (int)tt_wcslen(s) + 1;
-    for (int i = 0; i < n; i++) {
-        WCHAR c = s[i]; WORD t = 0;
-        if (type == 1) {  /* CT_CTYPE1 */
-            if (iswupper(c)) t |= 0x001; if (iswlower(c)) t |= 0x002; if (iswdigit(c)) t |= 0x004; if (iswspace(c)) t |= 0x008;
-            if (iswpunct(c)) t |= 0x010; if (iswcntrl(c)) t |= 0x020; if (c == ' ' || c == '\t') t |= 0x040; if (iswxdigit(c)) t |= 0x080;
-            if (iswalpha(c)) t |= 0x100;
-        }
-        out[i] = t;
-    }
-    return TRUE;
-}
-static WINAPI BOOL tt_GetStringTypeExW(DWORD l, DWORD type, LPCWSTR s, int n, WORD *out) { (void)l; return tt_GetStringTypeW(type, s, n, out); }
 static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, true); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, true); }
 static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, false); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, false); }
 static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { for (char *p = s; *p; p++) *p = (char)toupper((unsigned char)*p); return s; } return (LPSTR)(uintptr_t)toupper((int)(uintptr_t)s); }
@@ -1222,10 +1133,6 @@ static WINAPI LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { if (n <= 0) return 
 static WINAPI LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { int i = 0; for (; i < n - 1 && s[i]; i++) d[i] = s[i]; if (n > 0) d[i] = 0; return d; }
 static WINAPI LPSTR tt_lstrcatA(LPSTR d, LPCSTR s) { return strcat(d, s); }
 static WINAPI LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { tt_lstrcpyW(d + tt_wcslen(d), s); return d; }
-static WINAPI int tt_lstrcmpA(LPCSTR a, LPCSTR b) { int c = strcmp(a, b); return c < 0 ? -1 : c > 0; }
-static WINAPI int tt_lstrcmpiA(LPCSTR a, LPCSTR b) { int c = strcasecmp(a, b); return c < 0 ? -1 : c > 0; }
-static WINAPI int tt_lstrcmpW(LPCWSTR a, LPCWSTR b) { return tt_CompareStringOrdinal(a, -1, b, -1, FALSE) - 2; }
-static WINAPI int tt_lstrcmpiW(LPCWSTR a, LPCWSTR b) { return tt_CompareStringOrdinal(a, -1, b, -1, TRUE) - 2; }
 
 /* ------------------------------------------------------------------ debugging / console */
 
@@ -1405,14 +1312,11 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetACP), TT_X(GetOEMCP), TT_X(GetConsoleCP), TT_X(GetConsoleOutputCP), TT_X(SetConsoleCP), TT_X(SetConsoleOutputCP),
     TT_X(IsValidCodePage), TT_X(GetCPInfo), TT_X(IsDBCSLeadByte), TT_X(IsDBCSLeadByteEx),
     TT_X(MultiByteToWideChar), TT_X(WideCharToMultiByte),
-    TT_X(GetUserDefaultLCID), TT_X(GetSystemDefaultLCID), TT_X(GetThreadLocale), TT_X(SetThreadLocale), TT_X(GetUserDefaultLangID), TT_X(GetSystemDefaultLangID),
-    TT_X(GetUserDefaultUILanguage), TT_X(GetSystemDefaultUILanguage), TT_X(GetUserDefaultLocaleName), TT_X(GetSystemDefaultLocaleName),
-    TT_X(IsValidLocale), TT_X(GetUserPreferredUILanguages), TT_X(GetLocaleInfoA), TT_X(GetLocaleInfoW), TT_X(GetLocaleInfoEx),
-    TT_X(LocaleNameToLCID), TT_X(LCIDToLocaleName),
-    TT_X(CompareStringOrdinal), TT_X(CompareStringW), TT_X(CompareStringEx), TT_X(CompareStringA), TT_X(LCMapStringW), TT_X(LCMapStringEx),
-    TT_X(GetStringTypeW), TT_X(GetStringTypeExW), TT_X(CharUpperW), TT_X(CharLowerW), TT_X(CharUpperA), TT_X(CharLowerA),
+    TT_X(GetUserDefaultUILanguage), TT_X(GetSystemDefaultUILanguage),
+    TT_X(GetUserPreferredUILanguages),
+    TT_X(CompareStringOrdinal),
+    TT_X(CharUpperW), TT_X(CharLowerW), TT_X(CharUpperA), TT_X(CharLowerA),
     TT_X(lstrlenA), TT_X(lstrlenW), TT_X(lstrcpyA), TT_X(lstrcpyW), TT_X(lstrcpynA), TT_X(lstrcpynW), TT_X(lstrcatA), TT_X(lstrcatW),
-    TT_X(lstrcmpA), TT_X(lstrcmpiA), TT_X(lstrcmpW), TT_X(lstrcmpiW),
     TT_X(OutputDebugStringA), TT_X(OutputDebugStringW), TT_X(IsDebuggerPresent), TT_X(CheckRemoteDebuggerPresent), TT_X(DebugBreak),
     TT_X(SetConsoleCtrlHandler), TT_X(GetConsoleMode), TT_X(SetConsoleMode),
     TT_X(GetConsoleWindow), TT_X(AllocConsole), TT_X(FreeConsole), TT_X(AttachConsole),
