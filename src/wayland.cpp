@@ -546,6 +546,7 @@ static void popup_map(struct tt_wl_window *ww)
 static void popup_unmap(struct tt_wl_window *ww)
 {
     ww->shown = false;
+    ww->configured = false;
     grab_remove(ww);
     if (ww->popup) { xdg_popup_destroy(ww->popup); ww->popup = NULL; }
     if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
@@ -589,6 +590,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         wl_surface_commit(ww->surface);    /* initial commit without buffer -> configure */
     } else if (!show && ww->shown) {
         ww->shown = false;
+        ww->configured = false;   /* the new role objects get their own first configure */
         if (ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
         /* xdg requires re-creating the role objects to map again */
         if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
@@ -652,7 +654,7 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     ww->resizable = resizable;
     if (!ww->fullscreen && !ww->maximized) { ww->surf_w = w; ww->surf_h = h; }
     if (ww->top && !resizable) { xdg_toplevel_set_min_size(ww->top, w, h); xdg_toplevel_set_max_size(ww->top, w, h); }
-    if (ww->configured && ww->surface) {
+    if (ww->configured && ww->shown && ww->surface) {
         update_vk_viewport(ww);
         attach_background(ww);
         wl_surface_commit(ww->surface);
@@ -667,7 +669,7 @@ void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
     if (!ww || (ww->content_x == x && ww->content_y == y)) return;
     tt_wl_lock();
     ww->content_x = x; ww->content_y = y;
-    if (ww->configured && ww->surface && ww->vk_sub) { update_vk_viewport(ww); wl_surface_commit(ww->surface); }
+    if (ww->configured && ww->shown && ww->surface && ww->vk_sub) { update_vk_viewport(ww); wl_surface_commit(ww->surface); }
     tt_wl_unlock();
     flush();
 }
@@ -718,7 +720,7 @@ void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display)
             wp_tearing_control_v1_set_presentation_hint(ww->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
         }
         update_vk_viewport(ww);
-        if (ww->configured) wl_surface_commit(ww->surface);
+        if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
     }
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
