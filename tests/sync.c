@@ -419,6 +419,99 @@ static void test_apcs(void)
     CloseHandle(sems[0]); CloseHandle(ev); CloseHandle(sig);
 }
 
+/* ------------------------------------------------------------------ waitable timers */
+
+static volatile LONG timer_apc_calls; static void *timer_apc_arg; static DWORD timer_apc_high;
+static void CALLBACK timer_apc(void *arg, DWORD low, DWORD high) { (void)low; timer_apc_arg = arg; timer_apc_high = high; InterlockedIncrement(&timer_apc_calls); }
+
+static void test_timers(void)
+{
+    LARGE_INTEGER due;
+    SetLastError(0xdeadbeef);
+    HANDLE t = CreateWaitableTimerW(NULL, TRUE, NULL);   /* manual-reset (notification) */
+    CHECK(t != NULL);
+    SetLastError(0xdeadbeef); CHECK(!CreateWaitableTimerExW(NULL, NULL, 0x100, TIMER_ALL_ACCESS) && GetLastError() == ERROR_INVALID_PARAMETER);
+    HANDLE hr = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    CHECK(hr != NULL); CloseHandle(hr);
+    CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);   /* created unsignaled */
+    due.QuadPart = -500000;   /* 50 ms */
+    SetLastError(0xdeadbeef);
+    DWORD t0 = GetTickCount();
+    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) && GetLastError() == 0xdeadbeef);
+    CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
+    DWORD dt = GetTickCount() - t0;
+    CHECK(dt >= 40 && dt < 1000);
+    CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0);   /* manual: stays signaled */
+    /* CancelWaitableTimer leaves the state alone; SetWaitableTimer resets it */
+    CHECK(CancelWaitableTimer(t) && WaitForSingleObject(t, 0) == WAIT_OBJECT_0);
+    due.QuadPart = -10000000;
+    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) && WaitForSingleObject(t, 0) == WAIT_TIMEOUT);
+    /* bug: CancelWaitableTimer did nothing, the armed timer fired anyway */
+    due.QuadPart = -1000000;   /* 100 ms */
+    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) && CancelWaitableTimer(t));
+    CHECK(WaitForSingleObject(t, 300) == WAIT_TIMEOUT);
+    /* bug: re-arming started a second timer thread, so the old due time fired too */
+    due.QuadPart = -500000;
+    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE));
+    due.QuadPart = -4000000;   /* 400 ms replaces 50 ms */
+    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE));
+    CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
+    /* absolute due time (UTC FILETIME) */
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    due.QuadPart = (LONGLONG)(((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + 500000;
+    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) && WaitForSingleObject(t, 0) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
+    /* resume is not supported: TRUE with ERROR_NOT_SUPPORTED */
+    due.QuadPart = -10000000;
+    SetLastError(0xdeadbeef); CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, TRUE) && GetLastError() == ERROR_NOT_SUPPORTED);
+    CHECK(CancelWaitableTimer(t));
+
+    /* failures */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0xdeadbeef); CHECK(!SetWaitableTimer((HANDLE)0xdeadbee0, &due, 0, NULL, NULL, FALSE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!SetWaitableTimer(ev, &due, 0, NULL, NULL, FALSE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!SetWaitableTimer(t, &due, -1, NULL, NULL, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!CancelWaitableTimer((HANDLE)0xdeadbee0) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!CancelWaitableTimer(ev) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* bug: timers were events, so SetEvent/ResetEvent accepted them */
+    SetLastError(0xdeadbeef); CHECK(!SetEvent(t) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(t, ev, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(t);
+
+    /* a synchronization timer auto-resets; periodic, drift-free; in a wait-any with an event */
+    t = CreateWaitableTimerA(NULL, FALSE, NULL);
+    due.QuadPart = -200000;   /* 20 ms, then every 20 ms */
+    t0 = GetTickCount();
+    CHECK(SetWaitableTimer(t, &due, 20, NULL, NULL, FALSE));
+    HANDLE any[2] = { ev, t };
+    int got = 0;
+    for (int i = 0; i < 10; i++) if (WaitForMultipleObjects(2, any, FALSE, 1000) == WAIT_OBJECT_0 + 1) got++;
+    dt = GetTickCount() - t0;
+    CHECK(got == 10);
+    CHECK(dt >= 180 && dt < 1500);
+    CHECK(CancelWaitableTimer(t));
+    WaitForSingleObject(t, 0);
+    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT);   /* cancelled: no more periods */
+    /* the completion routine runs as an APC in the arming thread, in an alertable wait */
+    timer_apc_calls = 0;
+    due.QuadPart = -300000;
+    CHECK(SetWaitableTimer(t, &due, 0, timer_apc, (void *)0x1234, FALSE));
+    CHECK(WaitForSingleObject(t, 1000) == WAIT_OBJECT_0 && timer_apc_calls == 0);   /* not alertable */
+    CHECK(SleepEx(1000, TRUE) == WAIT_IO_COMPLETION);
+    CHECK(timer_apc_calls == 1 && timer_apc_arg == (void *)0x1234 && timer_apc_high != 0);
+    /* a periodic timer closed while armed stops (no crash, no more APCs) */
+    due.QuadPart = -100000;
+    CHECK(SetWaitableTimer(t, &due, 5, timer_apc, NULL, FALSE));
+    CloseHandle(t);
+    Sleep(50); SleepEx(0, TRUE);
+    LONG calls = timer_apc_calls;
+    Sleep(50);
+    CHECK(SleepEx(0, TRUE) == 0 && timer_apc_calls == calls);
+    CloseHandle(ev);
+}
+
 /* ------------------------------------------------------------------ stress */
 
 /* Wait-all atomicity under concurrent signals: producers release two semaphores, wait-all
@@ -615,6 +708,7 @@ int main(int argc, char **argv)
     test_wait_all_dup_semaphore();
     test_signal_and_wait();
     test_apcs();
+    test_timers();
     for (int i = 0; i < stress_reps; i++) {
         stress_wait_all();
         stress_handoff();

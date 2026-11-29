@@ -133,6 +133,10 @@ to step host frames with their DWARF CFI (roadmap).
     no thread ever blocks on a lock out of order.
   - *Mutexes* sit on their owner thread's list and are abandoned when it exits: waiters get
     `WAIT_ABANDONED` at once.
+  - *Waitable timers* are their own object type, served by one native timer thread (a list
+    sorted by due time, an absolute-deadline futex sleep): cancel, re-arm, periodic (drift-free)
+    and completion routines (an APC to the arming thread) are exact; closing the last handle of
+    an armed timer stops it.
   - *SignalObjectAndWait* locks both objects and queues the waiter before the signal becomes
     visible, so a `PulseEvent` provoked by the signal always reaches it.
   - *Spinning before sleeping* (beyond Windows): a waiter about to sleep first watches its wait

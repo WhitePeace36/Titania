@@ -75,6 +75,7 @@ static void object_destroy(tt_object *o)
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.destroy) o->u.custom.destroy(o->u.custom.data);
     if (o->type == TT_OBJ_PROCESS) tt_process_object_destroy(o);
     if (o->type == TT_OBJ_IOCP) tt_iocp_destroy(o);
+    if (o->type == TT_OBJ_TIMER) { extern void tt_timer_destroy(tt_object *o); tt_timer_destroy(o); }
     if (o->port) tt_object_release(o->port);
     if (o->sh) tt_shobj_destroy(o);
     free(o->name);
@@ -535,6 +536,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: return tt_evs(o)->signaled;
+    case TT_OBJ_TIMER: return o->u.timer.signaled;
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
         if (o->sh && m->owner && m->owner != tid) ms_check_owner(m);
@@ -551,6 +553,7 @@ static TT_AI bool obj_has_more(tt_object *o)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: return tt_evs(o)->signaled;
+    case TT_OBJ_TIMER: return o->u.timer.signaled;
     case TT_OBJ_MUTEX: return tt_mxs(o)->owner == 0;
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
     default: return true;
@@ -562,6 +565,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: return __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_RELAXED);
+    case TT_OBJ_TIMER: return __atomic_load_n(&o->u.timer.signaled, __ATOMIC_RELAXED);
     case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || o->sh; }
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
     case TT_OBJ_THREAD: return __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED);
@@ -594,6 +598,7 @@ static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: if (!tt_evs(o)->manual) tt_evs(o)->signaled = false; break;
+    case TT_OBJ_TIMER: if (!o->u.timer.manual) o->u.timer.signaled = false; break;   /* synchronization timer */
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
         m->abandoned = false;
@@ -1336,46 +1341,171 @@ static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
     return TRUE;
 }
 
-/* Waitable timers (simple: a helper thread per armed timer would be overkill; we implement
- * them as manual-reset events armed by a POSIX timer thread). */
-typedef struct { tt_object *o; LONGLONG due; LONG period; bool manual; } timer_arm;
-static void *timer_thread(void *p)
+/* ------------------------------------------------------------------ waitable timers
+ * One native timer thread serves all armed timers: a list sorted by due time (CLOCK_MONOTONIC
+ * ns) under timer_lock, and a futex it sleeps on with an absolute deadline. Lock order: object
+ * lock, then timer_lock. The list holds no reference: a timer whose last reference goes away is
+ * unlinked by object_destroy (closing a periodic timer stops it, as on Windows); the thread only
+ * takes a reference while a timer is still alive. A re-arm or cancel bumps the timer's
+ * generation, so an expiry that raced with it is dropped. Expiry signals the timer (handing it to
+ * waiters) and queues the completion routine as an APC to the thread that armed it. */
+static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
+static tt_object *timer_list;
+static uint32_t timer_seq;
+static bool timer_started;
+
+static int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+static uint64_t filetime_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
+
+/* timer_lock held */
+static void timer_unlink_locked(tt_object *o)
 {
-    timer_arm *ta = ((timer_arm*)p);
-    LONGLONG v = ta->due;
-    struct timespec ts;
-    if (v < 0) { v = -v; ts.tv_sec = v / 10000000; ts.tv_nsec = (v % 10000000) * 100; clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL); }
-    else { LONGLONG u = v - 116444736000000000LL; ts.tv_sec = u / 10000000; ts.tv_nsec = (u % 10000000) * 100; clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, NULL); }
+    for (tt_object **pp = &timer_list; *pp; pp = &(*pp)->u.timer.next)
+        if (*pp == o) { *pp = o->u.timer.next; o->u.timer.next = NULL; return; }
+}
+static void timer_insert_locked(tt_object *o)
+{
+    tt_object **pp = &timer_list;
+    while (*pp && (*pp)->u.timer.due <= o->u.timer.due) pp = &(*pp)->u.timer.next;
+    o->u.timer.next = *pp; *pp = o;
+    __atomic_add_fetch(&timer_seq, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &timer_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+void tt_timer_destroy(tt_object *o)   /* object_destroy: refs are 0 */
+{
+    pthread_mutex_lock(&timer_lock);
+    timer_unlink_locked(o);
+    pthread_mutex_unlock(&timer_lock);
+}
+
+struct timer_apc { void (WINAPI *fn)(void *, DWORD, DWORD); void *arg; uint64_t ft; };
+static WINAPI void timer_apc_thunk(ULONG_PTR p)
+{
+    timer_apc *a = (timer_apc *)p;
+    a->fn(a->arg, (DWORD)a->ft, (DWORD)(a->ft >> 32));   /* PTIMERAPCROUTINE(arg, low, high): when it fired */
+    free(a);
+}
+
+static void *timer_main(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-timers");
     for (;;) {
-        tt_event_set(ta->o);
-        if (ta->period <= 0) break;
-        ts.tv_sec = ta->period / 1000; ts.tv_nsec = (ta->period % 1000) * 1000000L;
-        nanosleep(&ts, NULL);
+        tt_object *fire[32]; uint32_t gens[32]; int n = 0;
+        pthread_mutex_lock(&timer_lock);
+        int64_t now = mono_ns();
+        while (timer_list && timer_list->u.timer.due <= now && n < 32) {
+            tt_object *o = timer_list;
+            timer_list = o->u.timer.next; o->u.timer.next = NULL;
+            int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+            while (r > 0 && !__atomic_compare_exchange_n(&o->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            if (r > 0) { gens[n] = o->u.timer.gen; fire[n++] = o; }
+        }
+        int64_t next = timer_list ? timer_list->u.timer.due : -1;
+        uint32_t seq = __atomic_load_n(&timer_seq, __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&timer_lock);
+        for (int i = 0; i < n; i++) {
+            tt_object *o = fire[i];
+            timer_apc *apc = NULL; tt_thread *apc_thread = NULL;
+            tt_obj_lock(o);
+            if (o->u.timer.armed && o->u.timer.gen == gens[i]) {
+                o->u.timer.signaled = true;
+                tt_obj_wake_locked(o);
+                if (o->u.timer.apc && o->u.timer.apc_thread && !o->u.timer.apc_thread->finished) {
+                    apc = (timer_apc *)malloc(sizeof *apc);
+                    apc->fn = (void (WINAPI *)(void *, DWORD, DWORD))o->u.timer.apc; apc->arg = o->u.timer.apc_arg; apc->ft = filetime_now();
+                    apc_thread = o->u.timer.apc_thread;
+                }
+                if (o->u.timer.period > 0) {   /* drift-free: from the previous due time */
+                    o->u.timer.due += (int64_t)o->u.timer.period * 1000000;
+                    if (o->u.timer.due < now) o->u.timer.due = now;   /* far behind (stopped process): no burst */
+                    pthread_mutex_lock(&timer_lock);
+                    timer_insert_locked(o);
+                    pthread_mutex_unlock(&timer_lock);
+                } else o->u.timer.armed = false;
+            }
+            tt_obj_unlock(o);
+            if (apc) tt_queue_apc(apc_thread, timer_apc_thunk, (ULONG_PTR)apc);
+            tt_object_release(o);
+        }
+        if (n == 32) continue;   /* more may be due */
+        if (next < 0) { syscall(SYS_futex, &timer_seq, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0); continue; }
+        struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
+        syscall(SYS_futex, &timer_seq, FUTEX_WAIT_BITSET_PRIVATE, seq, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     }
-    tt_object_release(ta->o); free(ta);
     return NULL;
 }
+
 static WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name)
-{ (void)sa; (void)name; tt_object *o = tt_object_new(TT_OBJ_EVENT); tt_evs(o)->manual = manual; return tt_handle_alloc(o); }
+{
+    (void)name;   /* named timers are not shared yet */
+    tt_object *o = tt_object_new(TT_OBJ_TIMER);
+    o->u.timer.manual = manual;
+    HANDLE h = tt_handle_alloc_sa(o, sa);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    tt_set_last_error(0);
+    return h;
+}
+/* CREATE_WAITABLE_TIMER_MANUAL_RESET 1, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 2 (every timer
+ * here is high resolution) */
 static WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
-{ (void)access; return tt_CreateWaitableTimerW(sa, flags & 1, name); }
+{
+    (void)access;
+    if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    return tt_CreateWaitableTimerW(sa, flags & 1, name);
+}
 static WINAPI HANDLE tt_CreateWaitableTimerA(void *sa, BOOL manual, LPCSTR name)
 { WCHAR *w = name ? tt_u2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerW(sa, manual, w); free(w); return h; }
 static WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
-{ (void)access; return tt_CreateWaitableTimerA(sa, flags & 1, name); }
+{ WCHAR *w = name ? tt_u2w(name, -1) : NULL; HANDLE h = tt_CreateWaitableTimerExW(sa, w, flags, access); free(w); return h; }
+
+/* due: 100 ns units, negative = relative, positive = absolute UTC FILETIME; period in ms */
 static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)
 {
-    (void)cb; (void)arg; (void)resume;
-    tt_object *o = tt_handle_get(h, TT_OBJ_EVENT);
+    tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_event_reset(o);
-    timer_arm *ta = ((timer_arm*)calloc(1, sizeof *ta)); ta->o = o; ta->due = *due; ta->period = period;
-    pthread_t th; pthread_create(&th, NULL, timer_thread, ta); pthread_detach(th);
+    if (!due || period < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int64_t now = mono_ns(), when;
+    if (*due < 0) when = now + (-*due) * 100;
+    else { int64_t d = *due - (int64_t)filetime_now(); when = now + (d > 0 ? d * 100 : 0); }
+    tt_obj_lock(o.get());
+    pthread_mutex_lock(&timer_lock);
+    if (!timer_started) {
+        timer_started = true;
+        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&a, 128 << 10);
+        pthread_create(&th, &a, timer_main, NULL);
+        pthread_attr_destroy(&a);
+    }
+    timer_unlink_locked(o.get());
+    o->u.timer.signaled = false;   /* setting a timer resets it */
+    o->u.timer.armed = true;
+    o->u.timer.gen++;
+    o->u.timer.due = when;
+    o->u.timer.period = period;
+    o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
+    o->u.timer.apc_thread = cb ? tt_current() : NULL;
+    timer_insert_locked(o.get());
+    pthread_mutex_unlock(&timer_lock);
+    tt_obj_unlock(o.get());
+    if (resume) tt_set_last_error(ERROR_NOT_SUPPORTED);   /* no wake from suspend: still TRUE */
     return TRUE;
 }
 static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, void *wc, ULONG delay)
 { (void)wc; (void)delay; return tt_SetWaitableTimer(h, due, period, cb, arg, FALSE); }
-static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h) { (void)h; return TRUE; }
+/* disarms it; the signaled state stays as it is */
+static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_obj_lock(o.get());
+    pthread_mutex_lock(&timer_lock);
+    timer_unlink_locked(o.get());
+    o->u.timer.armed = false;
+    o->u.timer.gen++;
+    pthread_mutex_unlock(&timer_lock);
+    tt_obj_unlock(o.get());
+    return TRUE;
+}
 
 /* ------------------------------------------------------------------ CRITICAL_SECTION */
 

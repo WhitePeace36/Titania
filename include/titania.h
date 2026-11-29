@@ -467,6 +467,8 @@ typedef struct tt_object {
         struct tt_event_state event;
         struct tt_mutex_state mutex;
         struct tt_sem_state sem;
+        struct { bool manual, signaled, armed; uint32_t gen; int64_t due; LONG period;   /* waitable timers (sync.cpp) */
+                 void *apc, *apc_arg; tt_thread *apc_thread; struct tt_object *next; } timer;
         struct { tt_thread *t; } thread;
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
