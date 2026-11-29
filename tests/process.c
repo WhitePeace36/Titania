@@ -110,6 +110,22 @@ int wmain(int argc, wchar_t **argv)
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
 
+    /* SECURITY_ATTRIBUTES.bInheritHandle counts whatever nLength says (bug: { 0, NULL, TRUE }, as WiX
+     * Burn passes for the file handle its clean-room child reads, made a non-inheritable handle) */
+    {
+        SECURITY_ATTRIBUTES sa0 = { 0, NULL, TRUE }, saf = { sizeof saf, NULL, FALSE };
+        DWORD fl = 0;
+        HANDLE f = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, &sa0, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE && GetHandleInformation(f, &fl) && (fl & HANDLE_FLAG_INHERIT));
+        CloseHandle(f);
+        f = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, &saf, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE && GetHandleInformation(f, &fl) && !(fl & HANDLE_FLAG_INHERIT));
+        CloseHandle(f);
+        HANDLE e = CreateEventW(&sa0, TRUE, FALSE, NULL);
+        CHECK(e && GetHandleInformation(e, &fl) && (fl & HANDLE_FLAG_INHERIT));
+        CloseHandle(e);
+    }
+
     /* errors */
     WCHAR bad[] = L"C:\\no\\such\\program.exe";
     STARTUPINFOW si = { sizeof si };

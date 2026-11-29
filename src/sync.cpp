@@ -158,7 +158,8 @@ bool tt_sa_inherit(const void *sa)
 {
     struct SA { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };   /* 24 / 12 bytes */
     const SA *a = (const SA *)sa;
-    return a && a->nLength >= offsetof(SA, bInheritHandle) + sizeof(BOOL) && a->bInheritHandle;
+    /* Windows does not look at nLength: WiX Burn passes { 0, NULL, TRUE } for its inherited file handle */
+    return a && a->bInheritHandle;
 }
 HANDLE tt_handle_alloc_sa(tt_object *o, const void *sa)
 {
