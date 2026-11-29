@@ -1,0 +1,237 @@
+/*
+ * io_uring backend for overlapped file I/O.
+ *
+ * ReadFile/WriteFile with an OVERLAPPED on a seekable file of a FILE_FLAG_OVERLAPPED handle
+ * first try preadv2/pwritev2 with RWF_NOWAIT: data in the page cache (the common case) transfers
+ * at once and completes synchronously, as before. When the transfer would block (a cold read, a
+ * throttled write) the request goes to io_uring and the call returns ERROR_IO_PENDING, so the
+ * calling thread never stalls on the disk and many requests run in parallel, as on Windows. The
+ * old path did the blocking pread on the caller: queue depth 1 whatever the program asked for.
+ *
+ *  - TITANIA_IO_URING=0 turns it off, =always skips the RWF_NOWAIT attempt (tests)
+ *  - one ring per process, set up on first use with raw syscalls (no liburing dependency, the
+ *    32-bit runtime has none); io_uring_setup failing (ENOSYS, EPERM, io_uring_disabled) leaves
+ *    the synchronous path
+ *  - submissions under a mutex; one native reaper thread waits for completions and finishes the
+ *    OVERLAPPED (Internal/InternalHigh, event, completion port) or queues the ReadFileEx /
+ *    WriteFileEx completion routine as an APC to the issuing thread
+ *  - CancelIo/CancelIoEx submit IORING_OP_ASYNC_CANCEL; a cancelled request completes with
+ *    STATUS_CANCELLED, one already running completes normally
+ *  - each request holds a reference on the file object until it completes
+ */
+#include "titania.h"
+#include <errno.h>
+#include <linux/futex.h>
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#include <vector>
+
+typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
+typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
+constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_END_OF_FILE = 0xC0000011;
+
+void *tt_uring_reaper(void *);
+
+namespace {
+struct op {
+    tt_object *o; OVERLAPPED_ *ov; HANDLE h; DWORD n; bool write;
+    completion_t apc; tt_thread *thread;
+};
+struct ring {
+    int fd = -1;
+    unsigned *sq_head, *sq_tail, sq_mask, sq_entries, *sq_array;
+    io_uring_sqe *sqes;
+    unsigned *cq_head, *cq_tail, cq_mask;
+    io_uring_cqe *cqes;
+};
+ring R;
+int state;                 /* 0 untried, 1 ready, -1 unavailable */
+bool always;               /* TITANIA_IO_URING=always: skip the RWF_NOWAIT attempt (tests: every request pends) */
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* submissions, setup, the pending list */
+std::vector<op *> pending;
+
+int setup_locked(void)
+{
+    if (state) return state;
+    state = -1;
+    const char *e = getenv("TITANIA_IO_URING");
+    if (e && !strcmp(e, "0")) return state;   /* TITANIA_IO_URING=0: the synchronous path */
+    always = e && !strcmp(e, "always");
+    io_uring_params p = {};
+    int fd = (int)syscall(SYS_io_uring_setup, 256, &p);
+    if (fd < 0) { TT_TRACE("io_uring unavailable (%s): synchronous file I/O\n", strerror(errno)); return state; }
+    size_t sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
+    bool single = p.features & IORING_FEAT_SINGLE_MMAP;
+    if (single && cq_sz > sq_sz) sq_sz = cq_sz;
+    uint8_t *sq = (uint8_t *)mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+    uint8_t *cq = single ? sq : (uint8_t *)mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+    io_uring_sqe *sqes = (io_uring_sqe *)mmap(NULL, p.sq_entries * sizeof(io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+    if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED || !(p.features & IORING_FEAT_NODROP)) { close(fd); return state; }
+    R.fd = fd;
+    R.sq_head = (unsigned *)(sq + p.sq_off.head); R.sq_tail = (unsigned *)(sq + p.sq_off.tail);
+    R.sq_mask = *(unsigned *)(sq + p.sq_off.ring_mask); R.sq_entries = p.sq_entries; R.sq_array = (unsigned *)(sq + p.sq_off.array);
+    R.sqes = sqes;
+    R.cq_head = (unsigned *)(cq + p.cq_off.head); R.cq_tail = (unsigned *)(cq + p.cq_off.tail);
+    R.cq_mask = *(unsigned *)(cq + p.cq_off.ring_mask); R.cqes = (io_uring_cqe *)(cq + p.cq_off.cqes);
+    pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 128 << 10);
+    if (pthread_create(&th, &a, tt_uring_reaper, NULL)) { pthread_attr_destroy(&a); close(fd); R.fd = -1; return state; }
+    pthread_attr_destroy(&a);
+    state = 1;
+    return state;
+}
+
+/* lock held: queue one SQE and submit it */
+bool submit_locked(uint8_t opcode, int fd, void *addr, unsigned len, uint64_t off, uint64_t user)
+{
+    unsigned tail = *R.sq_tail;
+    if (tail - __atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) >= R.sq_entries) return false;   /* cannot happen: submitted at once */
+    unsigned idx = tail & R.sq_mask;
+    io_uring_sqe *s = &R.sqes[idx];
+    memset(s, 0, sizeof *s);
+    s->opcode = opcode; s->fd = fd; s->addr = (uint64_t)(uintptr_t)addr; s->len = len; s->off = off; s->user_data = user;
+    R.sq_array[idx] = idx;
+    __atomic_store_n(R.sq_tail, tail + 1, __ATOMIC_RELEASE);
+    for (;;) {
+        int r = (int)syscall(SYS_io_uring_enter, R.fd, 1, 0, 0, NULL, 0);
+        if (r >= 0) return true;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EBUSY) { usleep(50); continue; }   /* out of kernel resources: completions free them */
+        return false;
+    }
+}
+
+DWORD status_to_error(DWORD st)
+{
+    typedef DWORD (WINAPI *conv_t)(LONG);
+    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
+    return conv ? conv((LONG)st) : 31;
+}
+
+struct apc_data { completion_t fn; DWORD err, bytes; void *ov; };
+WINAPI void apc_thunk(ULONG_PTR p)
+{
+    apc_data *a = (apc_data *)p;
+    completion_t fn = a->fn; DWORD err = a->err, bytes = a->bytes; void *ov = a->ov;
+    free(a);
+    fn(err, bytes, ov);
+}
+
+void finish(op *x, DWORD status, DWORD bytes)
+{
+    if (x->apc) {   /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC; hEvent belongs to the program */
+        x->ov->InternalHigh = bytes;
+        __atomic_store_n(&x->ov->Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
+        syscall(SYS_futex, (uint32_t *)&x->ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+        apc_data *a = (apc_data *)malloc(sizeof *a);
+        a->fn = x->apc; a->err = status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;
+        tt_queue_apc(x->thread, apc_thunk, (ULONG_PTR)a);
+    } else tt_overlapped_complete(x->o, x->ov, status, bytes, false);
+}
+}
+
+void *tt_uring_reaper(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-io_uring");
+    for (;;) {
+        unsigned head = *R.cq_head, tail = __atomic_load_n(R.cq_tail, __ATOMIC_ACQUIRE);
+        if (head == tail) {
+            int r = (int)syscall(SYS_io_uring_enter, R.fd, 0, 1, IORING_ENTER_GETEVENTS, NULL, 0);
+            if (r < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) { TT_TRACE("io_uring_enter: %s\n", strerror(errno)); usleep(1000); }
+            continue;
+        }
+        for (; head != tail; head++) {
+            io_uring_cqe c = R.cqes[head & R.cq_mask];
+            __atomic_store_n(R.cq_head, head + 1, __ATOMIC_RELEASE);
+            op *x = (op *)(uintptr_t)c.user_data;
+            if (!x) continue;   /* an ASYNC_CANCEL's own completion */
+            {
+                tt::ScopedLock l(lock);
+                for (size_t i = 0; i < pending.size(); i++) if (pending[i] == x) { pending[i] = pending.back(); pending.pop_back(); break; }
+            }
+            DWORD status, bytes = 0;
+            if (c.res >= 0) { bytes = (DWORD)c.res; status = (c.res == 0 && x->n && !x->write) ? ST_END_OF_FILE : 0; }
+            else if (c.res == -ECANCELED || c.res == -EINTR) status = ST_CANCELLED;
+            else status = 0xC0000000 | 0x185;   /* STATUS_IO_DEVICE_ERROR, refined below */
+            if (c.res == -ENOSPC) status = 0xC000007F;        /* STATUS_DISK_FULL */
+            else if (c.res == -EBADF) status = 0xC0000008;   /* STATUS_INVALID_HANDLE */
+            else if (c.res == -EFAULT) status = 0xC0000005;  /* STATUS_ACCESS_VIOLATION */
+            finish(x, status, bytes);
+            tt_object_release(x->o);
+            delete x;
+        }
+    }
+    return NULL;
+}
+
+/* ReadFile/WriteFile(Ex) with an OVERLAPPED on a seekable file of an overlapped handle.
+ * Returns 1 (completed at once: *done set, the OVERLAPPED completed or the APC queued), 0 (failed
+ * now, error set), -1 (pending: ERROR_IO_PENDING set), -2 (no io_uring: use the old path). */
+int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
+{
+    OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) {
+        tt::ScopedLock l(lock);
+        if (setup_locked() < 0) return -2;
+    }
+    int fd = o->u.file.fd;
+    uint64_t off = (uint64_t)ov->OffsetHigh << 32 | ov->Offset;
+    struct iovec iov = { buf, n };
+    ssize_t r = -1;
+    errno = EAGAIN;
+    if (!always) do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
+    while (r < 0 && errno == EINTR);
+    /* Writes stay synchronous: into the page cache they take microseconds, while a trip through
+     * io_uring's workers (buffered writes that cannot be done without blocking, btrfs often says
+     * so) takes tens; the RWF_NOWAIT attempt only saves the second syscall. Reads that would block
+     * on the disk go to the ring. */
+    if (r < 0 && write && !always && (errno == EAGAIN || errno == EOPNOTSUPP)) { do r = pwrite(fd, buf, n, (off_t)off); while (r < 0 && errno == EINTR); }
+    if (r < 0 && errno == EOPNOTSUPP) errno = EAGAIN;   /* no RWF_NOWAIT for reads on this file system: async */
+    if (r >= 0) {
+        DWORD status = (r == 0 && n && !write) ? ST_END_OF_FILE : 0;
+        if (done) *done = (DWORD)r;
+        op x = { o, ov, h, n, write, apc, tt_current() };
+        if (status) {   /* at the end of the file: pending, completing with STATUS_END_OF_FILE (Windows 8+) */
+            finish(&x, status, 0);
+            tt_set_last_error(997 /* ERROR_IO_PENDING */);
+            return -1;
+        }
+        if (apc) finish(&x, 0, (DWORD)r); else tt_overlapped_complete(o, ov, 0, (DWORD)r, true);
+        return 1;
+    }
+    if (errno != EAGAIN) { tt_set_last_error(tt_errno_to_win(errno)); if (done) *done = 0; return 0; }
+    op *x = new op{ o, ov, h, n, write, apc, tt_current() };
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    {
+        tt::ScopedLock l(lock);
+        pending.push_back(x);
+        if (!submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, buf, n, off, (uint64_t)(uintptr_t)x)) {
+            pending.pop_back();
+            tt_object_release(o); delete x;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+    }
+    if (done) *done = 0;
+    tt_set_last_error(997 /* ERROR_IO_PENDING */);
+    return -1;
+}
+
+/* CancelIo/CancelIoEx: true if a pending request of the handle (or object) matched */
+bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov)
+{
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) return false;
+    bool any = false;
+    tt::ScopedLock l(lock);
+    for (op *x : pending)
+        if ((x->o == o || x->h == h) && (!ov || x->ov == ov)) {
+            submit_locked(IORING_OP_ASYNC_CANCEL, -1, (void *)x, 0, 0, 0);
+            any = true;
+        }
+    return any;
+}

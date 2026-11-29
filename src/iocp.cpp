@@ -290,6 +290,8 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
     bool sock = o->type == TT_OBJ_FILE && o->u.file.sock && tt_sock_cancel(o.get(), ov);
     if (o->type == TT_OBJ_FILE && o->u.file.watch && tt_dirwatch_cancel(o.get(), ov)) sock = true;
     if (o->type == TT_OBJ_FILE && o->u.file.hid && tt_hid_cancel(o.get(), ov)) sock = true;
+    extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov);
+    if (tt_uring_cancel(h, o.get(), ov)) sock = true;
     if (!cancel_matching(h, o.get(), ov) && !sock) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
@@ -298,6 +300,8 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     cancel_matching(h, o.get(), NULL);
+    extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov);
+    tt_uring_cancel(h, o.get(), NULL);
     if (o->type == TT_OBJ_FILE && o->u.file.sock) tt_sock_cancel(o.get(), NULL);
     if (o->type == TT_OBJ_FILE && o->u.file.watch) tt_dirwatch_cancel(o.get(), NULL);
     if (o->type == TT_OBJ_FILE && o->u.file.hid) tt_hid_cancel(o.get(), NULL);

@@ -9,9 +9,131 @@ static int fails;
 static HANDLE port;
 static DWORD WINAPI poster(void *arg) { Sleep(100); PostQueuedCompletionStatus(port, 42, (ULONG_PTR)arg, NULL); return 0; }
 
+/* ---- overlapped file I/O that may pend (io_uring: cold data, or TITANIA_IO_URING=always) ---- */
+
+/* start an overlapped transfer and wait for it; returns the GetOverlappedResult outcome */
+static BOOL ov_io(HANDLE f, void *buf, DWORD n, DWORD off, BOOL write, DWORD *done, DWORD *err, int *pended)
+{
+    OVERLAPPED o = { 0 }; o.Offset = off; o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD d = 0;
+    BOOL ok = write ? WriteFile(f, buf, n, &d, &o) : ReadFile(f, buf, n, &d, &o);
+    *err = ok ? 0 : GetLastError();
+    if (pended) *pended = !ok && *err == ERROR_IO_PENDING;
+    if (!ok && *err == ERROR_IO_PENDING) {
+        CHECK(WaitForSingleObject(o.hEvent, 10000) == WAIT_OBJECT_0);
+        ok = GetOverlappedResult(f, &o, &d, TRUE);
+        *err = ok ? 0 : GetLastError();
+    }
+    *done = d;
+    CloseHandle(o.hEvent);
+    return ok;
+}
+
+static volatile LONG ex_calls; static DWORD ex_err, ex_bytes; static OVERLAPPED *ex_ov;
+static void WINAPI ex_done(DWORD err, DWORD bytes, OVERLAPPED *o) { ex_err = err; ex_bytes = bytes; ex_ov = o; InterlockedIncrement(&ex_calls); }
+
+static void test_async_files(void)
+{
+    static unsigned char wbuf[1 << 20], rbuf[1 << 20];
+    for (int i = 0; i < (int)sizeof wbuf; i++) wbuf[i] = (unsigned char)(i * 7 + (i >> 9));
+    HANDLE f = CreateFileA("iocp_async.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    DWORD done, err; int pended;
+    /* writes and reads in 64 KiB pieces, completed by event and GetOverlappedResult */
+    int ok = 1;
+    for (DWORD off = 0; off < sizeof wbuf; off += 65536)
+        if (!ov_io(f, wbuf + off, 65536, off, TRUE, &done, &err, NULL) || done != 65536) ok = 0;
+    CHECK(ok);
+    ok = 1;
+    for (DWORD off = 0; off < sizeof rbuf; off += 65536)
+        if (!ov_io(f, rbuf + off, 65536, off, FALSE, &done, &err, NULL) || done != 65536) ok = 0;
+    CHECK(ok && !memcmp(wbuf, rbuf, sizeof wbuf));
+    /* a read across the end is short; at the end it fails with ERROR_HANDLE_EOF (at once or on completion) */
+    CHECK(ov_io(f, rbuf, 4096, sizeof wbuf - 100, FALSE, &done, &err, NULL) && done == 100 && !memcmp(rbuf, wbuf + sizeof wbuf - 100, 100));
+    CHECK(!ov_io(f, rbuf, 4096, sizeof wbuf + 4096, FALSE, &done, &err, &pended) && err == ERROR_HANDLE_EOF && done == 0 && pended);
+
+    /* 16 reads in flight on a completion port: every packet arrives with its key and size */
+    HANDLE p = CreateIoCompletionPort(f, NULL, 0xA5, 0);
+    CHECK(p != NULL);
+    OVERLAPPED ovs[16]; static unsigned char bufs[16][32768];
+    int started = 1;
+    for (int i = 0; i < 16; i++) {
+        memset(&ovs[i], 0, sizeof ovs[i]); ovs[i].Offset = (DWORD)(i * 65536 + 1000);
+        if (!ReadFile(f, bufs[i], 32768, NULL, &ovs[i]) && GetLastError() != ERROR_IO_PENDING) started = 0;
+    }
+    CHECK(started);
+    int got = 0, data_ok = 1;
+    for (int i = 0; i < 16; i++) {
+        DWORD b; ULONG_PTR k; OVERLAPPED *o;
+        if (!GetQueuedCompletionStatus(p, &b, &k, &o, 10000) || k != 0xA5 || b != 32768) continue;
+        int idx = (int)(o - ovs);
+        if (idx < 0 || idx >= 16 || memcmp(bufs[idx], wbuf + idx * 65536 + 1000, 32768)) data_ok = 0;
+        got++;
+    }
+    CHECK(got == 16 && data_ok);
+    DWORD b; ULONG_PTR k; OVERLAPPED *o;
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 0) && GetLastError() == WAIT_TIMEOUT);   /* exactly one packet each */
+    /* the end of file arrives as a failed packet */
+    OVERLAPPED eo = { 0 }; eo.Offset = sizeof wbuf * 2;
+    BOOL r = ReadFile(f, rbuf, 100, NULL, &eo);
+    CHECK(!r && GetLastError() == ERROR_IO_PENDING);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 10000) && o == &eo && GetLastError() == ERROR_HANDLE_EOF);
+
+    /* CancelIoEx: a pending read ends cancelled or completed; nothing pending: ERROR_NOT_FOUND */
+    OVERLAPPED co = { 0 }; co.Offset = 4096;
+    r = ReadFile(f, rbuf, 65536, NULL, &co);
+    DWORD e = r ? 0 : GetLastError();
+    if (e == ERROR_IO_PENDING) {
+        CancelIoEx(f, &co);
+        BOOL res = GetOverlappedResult(f, &co, &done, TRUE);
+        CHECK(res ? done == 65536 : GetLastError() == ERROR_OPERATION_ABORTED);
+    } else CHECK(r);
+    while (GetQueuedCompletionStatus(p, &b, &k, &o, 100) || o) {}   /* drop its packet */
+    SetLastError(0xdeadbeef); CHECK(!CancelIoEx(f, &co) && GetLastError() == ERROR_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!CancelIoEx((HANDLE)0xdeadbee0, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(CancelIo(f));
+    CloseHandle(p);
+    CloseHandle(f);
+
+    /* ReadFileEx/WriteFileEx: the routine runs as an APC in an alertable wait, never before;
+     * hEvent is the program's (bug: the routine was called before ReadFileEx returned, and
+     * hEvent was signaled as an event) */
+    f = CreateFileA("iocp_ex.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    OVERLAPPED xo = { 0 }; xo.hEvent = (HANDLE)0x1234;   /* program data */
+    ex_calls = 0;
+    CHECK(WriteFileEx(f, wbuf, 8192, &xo, ex_done));
+    CHECK(ex_calls == 0);
+    while (ex_calls == 0 && SleepEx(5000, TRUE) == WAIT_IO_COMPLETION) {}
+    CHECK(ex_calls == 1 && ex_err == 0 && ex_bytes == 8192 && ex_ov == &xo && xo.hEvent == (HANDLE)0x1234);
+    memset(rbuf, 0, 8192); memset(&xo, 0, sizeof xo); xo.Offset = 4096; ex_calls = 0;
+    CHECK(ReadFileEx(f, rbuf, 8192, &xo, ex_done));
+    CHECK(ex_calls == 0);
+    while (ex_calls == 0 && SleepEx(5000, TRUE) == WAIT_IO_COMPLETION) {}
+    CHECK(ex_calls == 1 && ex_err == 0 && ex_bytes == 4096 && !memcmp(rbuf, wbuf + 4096, 4096));   /* short: the file is 8 KiB */
+    /* failures: no APC queued */
+    memset(&xo, 0, sizeof xo); xo.Offset = 1 << 20; ex_calls = 0;
+    BOOL er = ReadFileEx(f, rbuf, 100, &xo, ex_done);   /* past the end: the routine gets ERROR_HANDLE_EOF */
+    CHECK(er);
+    while (ex_calls == 0 && SleepEx(5000, TRUE) == WAIT_IO_COMPLETION) {}
+    CHECK(ex_calls == 1 && ex_err == ERROR_HANDLE_EOF && ex_bytes == 0);
+    SetLastError(0xdeadbeef); CHECK(!ReadFileEx((HANDLE)0xdeadbee0, rbuf, 100, &xo, ex_done) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!ReadFileEx(f, rbuf, 100, NULL, ex_done) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(SleepEx(0, TRUE) == 0);
+    CloseHandle(f);
+
+    /* a handle without FILE_FLAG_OVERLAPPED stays synchronous: the call itself returns the data */
+    f = CreateFileA("iocp_sync.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    OVERLAPPED so = { 0 };
+    CHECK(WriteFile(f, wbuf, 4096, &done, &so) && done == 4096);
+    memset(&so, 0, sizeof so); memset(rbuf, 0, 4096);
+    CHECK(ReadFile(f, rbuf, 4096, &done, &so) && done == 4096 && !memcmp(rbuf, wbuf, 4096));
+    CloseHandle(f);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
+    if (argc > 1 && !strcmp(argv[1], "async")) { test_async_files(); if (!fails) printf("IOCP ASYNC OK\n"); return fails != 0; }
     DWORD bytes; ULONG_PTR key; OVERLAPPED *ov;
 
     /* posting and waiting */
@@ -41,9 +163,9 @@ int main(int argc, char **argv)
     char buf[32] = { 0 }; OVERLAPPED ro = { 0 }; ro.Offset = 10;
     CHECK(ReadFile(f, buf, 10, &done, &ro) && !memcmp(buf, "completion", 10));
     CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &ov, 1000) && ov == &ro && bytes == 10);
-    /* reading past the end: ERROR_HANDLE_EOF, the packet carries the failure */
+    /* reading past the end: pending (Windows 8+), the packet carries ERROR_HANDLE_EOF */
     OVERLAPPED eo = { 0 }; eo.Offset = 100;
-    CHECK(!ReadFile(f, buf, 4, &done, &eo) && GetLastError() == ERROR_HANDLE_EOF);
+    CHECK(!ReadFile(f, buf, 4, &done, &eo) && GetLastError() == ERROR_IO_PENDING);
     CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &ov, 1000) && ov == &eo && GetLastError() == ERROR_HANDLE_EOF);
     CHECK(!GetOverlappedResult(f, &eo, &done, TRUE) && GetLastError() == ERROR_HANDLE_EOF);
     /* the low bit of hEvent keeps an operation off the port; the event itself is still set */
@@ -84,6 +206,7 @@ int main(int argc, char **argv)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job);
     CloseHandle(port);
 
+    test_async_files();
     if (!fails) printf("IOCP OK\n");
     return fails;
 }

@@ -179,6 +179,9 @@ static tt::Ref file_handle(HANDLE h)
  * devices of handles opened with FILE_FLAG_OVERLAPPED go through tt_async_io and may pend. Without
  * FILE_FLAG_OVERLAPPED an OVERLAPPED only carries the offset and event: the call is synchronous. */
 extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done);
+/* uring.cpp: seekable files of overlapped handles; -2 when io_uring is unavailable */
+typedef void (WINAPI *io_completion_t)(DWORD, DWORD, void *);
+extern int tt_uring_file_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc);
 static bool seekable(int fd) { return lseek(fd, 0, SEEK_CUR) >= 0; }
 static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov)
 {
@@ -188,6 +191,7 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
     bool seek = ov && seekable(fd);
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
+    if (ov && seek && o->u.file.overlapped) { int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL); if (u != -2) return u == 1; }
     ssize_t r;
     if (seek) r = pread(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
     else do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
@@ -200,7 +204,7 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
         return TRUE;
     }
     if (ov) tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, !eof);
-    if (ov && eof) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
+    if (ov && eof) { tt_set_last_error(o->u.file.overlapped ? 997 /* ERROR_IO_PENDING: completes with EOF (Windows 8+) */ : 38 /* ERROR_HANDLE_EOF */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov)
@@ -220,6 +224,7 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
     }
     bool seek = ov && fd > 2 && seekable(fd);
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
+    if (ov && seek && o->u.file.overlapped && !o->u.file.append) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
     ssize_t r;
     if (seek && !o->u.file.append) r = pwrite(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
     else { if (o->u.file.append) lseek(fd, 0, SEEK_END); do r = write(fd, buf, n); while (r < 0 && errno == EINTR); }
@@ -229,10 +234,50 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
     if (ov) tt_overlapped_complete(o.get(), ov, 0, (DWORD)r, true);
     return TRUE;
 }
+/* ReadFileEx/WriteFileEx: the completion routine runs as an APC in the calling thread's next
+ * alertable wait (it used to be called before ReadFileEx returned); hEvent is the program's.
+ * Files: io_uring when available (uring.cpp), else a positioned transfer now and the APC. A
+ * failure at once (a bad handle, a bad parameter) returns FALSE and queues nothing; past the end of
+ * the file the routine gets ERROR_HANDLE_EOF. */
+struct ex_apc { io_completion_t fn; DWORD err, bytes; void *ov; };
+static WINAPI void ex_apc_thunk(ULONG_PTR p) { ex_apc *a = (ex_apc *)p; ex_apc c = *a; free(a); c.fn(c.err, c.bytes, c.ov); }
+static void queue_ex_apc(io_completion_t fn, DWORD err, DWORD bytes, void *ov)
+{
+    ex_apc *a = (ex_apc *)malloc(sizeof *a); a->fn = fn; a->err = err; a->bytes = bytes; a->ov = ov;
+    tt_queue_apc(tt_current(), ex_apc_thunk, (ULONG_PTR)a);
+}
+static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion_t cb, bool write)
+{
+    if (!ov || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::Ref o = file_handle(h);
+    if (!o) return FALSE;
+    int fd = o->u.file.fd;
+    bool file = fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.pipe && !o->u.file.append && seekable(fd);
+    if (!file) {   /* pipes, sockets, devices: as before (a transfer that pends reports at once; TODO) */
+        DWORD r = 0;
+        BOOL ok = write ? tt_WriteFile(h, b, n, &r, ov) : tt_ReadFile(h, b, n, &r, ov);
+        cb(ok ? 0 : tt_get_last_error(), r, ov);
+        return ok;
+    }
+    DWORD last = tt_get_last_error();
+    if (o->u.file.overlapped) {
+        int u = tt_uring_file_io(h, o.get(), ov, b, n, write, NULL, (io_completion_t)cb);
+        if (u == 1 || u == -1) { tt_set_last_error(last); return TRUE; }
+        if (u == 0) return FALSE;
+    }
+    off_t off = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
+    ssize_t r;
+    do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
+    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (!r && n && !write) { ov->Internal = 0xC0000011; ov->InternalHigh = 0; queue_ex_apc(cb, 38 /* ERROR_HANDLE_EOF */, 0, ov); return TRUE; }   /* past the end: the routine reports it */
+    ov->Internal = 0; ov->InternalHigh = (ULONG_PTR)r;
+    queue_ex_apc(cb, 0, (DWORD)r, ov);
+    return TRUE;
+}
 static WINAPI BOOL tt_ReadFileEx(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, void (WINAPI *cb)(DWORD, DWORD, OVERLAPPED *))
-{ DWORD r = 0; BOOL ok = tt_ReadFile(h, b, n, &r, ov); if (cb) cb(ok ? 0 : tt_get_last_error(), r, ov); return ok; }
+{ return file_io_ex(h, b, n, ov, (io_completion_t)cb, false); }
 static WINAPI BOOL tt_WriteFileEx(HANDLE h, const void *b, DWORD n, OVERLAPPED *ov, void (WINAPI *cb)(DWORD, DWORD, OVERLAPPED *))
-{ DWORD w = 0; BOOL ok = tt_WriteFile(h, b, n, &w, ov); if (cb) cb(ok ? 0 : tt_get_last_error(), w, ov); return ok; }
+{ return file_io_ex(h, (void *)b, n, ov, (io_completion_t)cb, true); }
 /* NtReadFile/NtWriteFile: Rust's std does all handle I/O through them (stdout, stderr, files,
  * pipes). Synchronous, like ReadFile/WriteFile here; a ByteOffset other than "current position"
  * (-2) or "end of file" (-1) is a positioned transfer. */
