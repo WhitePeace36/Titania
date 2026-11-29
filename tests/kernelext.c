@@ -444,6 +444,68 @@ int main(int argc, char **argv)
 #endif
     }
 
+    /* regression: CompareString(A/W/Ex/Ordinal) and LCMapStringW crashed on a NULL string; Windows fails with ERROR_INVALID_PARAMETER */
+    {
+        WCHAR out[8];
+        SetLastError(0xdeadbeef);
+        CHECK(CompareStringW(LOCALE_USER_DEFAULT, 0, NULL, 3, L"abc", 3) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(CompareStringEx(L"en-US", 0, L"abc", 3, NULL, 3, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(CompareStringA(LOCALE_USER_DEFAULT, 0, "abc", 3, NULL, 3) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(CompareStringOrdinal(NULL, -1, L"a", -1, FALSE) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_UPPERCASE, NULL, 3, out, 8) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_UPPERCASE, L"abc", 3, NULL, 8) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(CompareStringW(LOCALE_USER_DEFAULT, 0, L"abc", 3, L"abd", 3) == CSTR_LESS_THAN);
+        CHECK(CompareStringA(LOCALE_USER_DEFAULT, NORM_IGNORECASE, "ABC", -1, "abc", -1) == CSTR_EQUAL);
+        CHECK(LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_UPPERCASE, L"abc", 3, out, 8) == 3 && out[0] == 'A' && out[2] == 'C');
+        /* regression: case mapping was ASCII-only (the host's "C" locale) */
+        CHECK(LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_UPPERCASE, L"\x00e9\x0444", 2, out, 8) == 2 && out[0] == 0x00c9 && out[1] == 0x0424);
+        CHECK(LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_LOWERCASE, L"\x00c9", 1, out, 8) == 1 && out[0] == 0x00e9);
+        CHECK(CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE, L"\x00e9t\x00e9", -1, L"\x00c9T\x00c9", -1) == CSTR_EQUAL);
+        CHECK(CompareStringW(LOCALE_USER_DEFAULT, 0, L"\x00e9", -1, L"\x00c9", -1) != CSTR_EQUAL);
+        WCHAR up[] = L"stra\x00df" L"e \x00fc";
+        CHECK(CharUpperW(up) == up && up[0] == 'S' && up[7] == 0x00dc && up[4] == 0x00df);   /* sharp s has no one-letter uppercase */
+        CHECK((WCHAR)(ULONG_PTR)CharLowerW((WCHAR *)(ULONG_PTR)0x00c4) == 0x00e4);
+    }
+
+    /* regression: DeleteFile removed read-only files (Windows: ERROR_ACCESS_DENIED); the file
+     * information calls reported a short buffer as ERROR_NOT_SUPPORTED or ignored it */
+    {
+        char tmp[MAX_PATH], path[MAX_PATH];
+        GetTempPathA(MAX_PATH, tmp);
+        snprintf(path, sizeof path, "%stt_ro_file", tmp);
+        HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        FILE_STANDARD_INFO si;
+        SetLastError(0xdeadbeef);
+        CHECK(!GetFileInformationByHandleEx(f, FileStandardInfo, &si, 4) && GetLastError() == ERROR_BAD_LENGTH);
+        FILE_BASIC_INFO bi;
+        SetLastError(0xdeadbeef);
+        CHECK(!GetFileInformationByHandleEx(f, FileBasicInfo, &bi, sizeof bi - 1) && GetLastError() == ERROR_BAD_LENGTH);
+        CHECK(GetFileInformationByHandleEx(f, FileStandardInfo, &si, sizeof si) && si.EndOfFile.QuadPart == 0 && !si.Directory);
+        FILE_END_OF_FILE_INFO eof;
+        eof.EndOfFile.QuadPart = 9;
+        SetLastError(0xdeadbeef);
+        CHECK(!SetFileInformationByHandle(f, FileEndOfFileInfo, &eof, 4) && GetLastError() == ERROR_BAD_LENGTH);
+        CHECK(SetFileInformationByHandle(f, FileEndOfFileInfo, &eof, sizeof eof));
+        CHECK(GetFileInformationByHandleEx(f, FileStandardInfo, &si, sizeof si) && si.EndOfFile.QuadPart == 9);
+        SetLastError(0xdeadbeef);
+        CHECK(!SetFileInformationByHandle(INVALID_HANDLE_VALUE, FileEndOfFileInfo, &eof, sizeof eof) && GetLastError() == ERROR_INVALID_HANDLE);
+        CloseHandle(f);
+        CHECK(SetFileAttributesA(path, FILE_ATTRIBUTE_READONLY));
+        SetLastError(0xdeadbeef);
+        CHECK(!DeleteFileA(path) && GetLastError() == ERROR_ACCESS_DENIED && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES);
+        CHECK(SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL) && DeleteFileA(path));
+        SetLastError(0xdeadbeef);
+        CHECK(!DeleteFileA(path) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        SetLastError(0xdeadbeef);
+        CHECK(!DeleteFileA(tmp) && GetLastError() == ERROR_ACCESS_DENIED);   /* a directory */
+    }
+
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }

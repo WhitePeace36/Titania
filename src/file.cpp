@@ -618,6 +618,9 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     BOOL ok = TRUE;
     if (o && o->u.file.pipe && buf && tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    /* a known class with a buffer below its fixed part: ERROR_BAD_LENGTH (was ERROR_NOT_SUPPORTED) */
+    static const DWORD min_size[19] = { 40, 24, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24 };
+    if (cls >= 0 && cls < 19 && min_size[cls] && (!buf || size < min_size[cls])) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     struct stat st; fstat(fd, &st);
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
@@ -644,10 +647,11 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
 static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, DWORD size)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     BOOL ok = TRUE;
-    if (cls == 4 && size >= 1) o->u.file.delete_on_close = *(BOOLEAN *)buf;            /* FileDispositionInfo */
-    else if (cls == 6 && size >= 8) ok = ftruncate(fd, *(LONGLONG *)buf) == 0;         /* FileEndOfFileInfo */
+    if ((cls == 4 && size < 1) || ((cls == 5 || cls == 6) && size < 8) || !buf) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    if (cls == 4) o->u.file.delete_on_close = *(BOOLEAN *)buf;                          /* FileDispositionInfo */
+    else if (cls == 6 && !(ok = ftruncate(fd, *(LONGLONG *)buf) == 0)) tt_set_last_error(tt_errno_to_win(errno));   /* FileEndOfFileInfo */
     else if (cls == 5) ok = TRUE;                                                       /* FileAllocationInfo */
     return ok;
 }
@@ -670,7 +674,18 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleW(HANDLE h, LPWSTR buf, DWORD n, 
 #define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = tt_##name##A(a); free(a); return r; }
 
 static BOOL set_err(int ok) { if (!ok) tt_set_last_error(tt_errno_to_win(errno)); return ok; }
-PATH_API_A(DeleteFile, set_err(unlink(u) == 0))
+/* a read-only file (or a directory) cannot be deleted: Windows fails with ERROR_ACCESS_DENIED where
+ * unlink would succeed (it only needs a writable directory) */
+static BOOL delete_file(const char *u)
+{
+    struct stat st;
+    if (u && lstat(u, &st) == 0 && (S_ISDIR(st.st_mode) || (attrs_from_stat(&st, u) & FILE_ATTRIBUTE_READONLY))) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return set_err(unlink(u) == 0);
+}
+PATH_API_A(DeleteFile, delete_file(u))
 PATH_API_W(DeleteFile)
 PATH_API_A(RemoveDirectory, set_err(rmdir(u) == 0))
 PATH_API_W(RemoveDirectory)

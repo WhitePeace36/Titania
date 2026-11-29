@@ -1129,18 +1129,40 @@ static WINAPI int tt_GetLocaleInfoEx(LPCWSTR name, DWORD type, LPWSTR b, int n) 
 static WINAPI DWORD tt_LocaleNameToLCID(LPCWSTR n, DWORD f) { (void)n; (void)f; return 0x409; }
 static WINAPI int tt_LCIDToLocaleName(DWORD l, LPWSTR b, int n, DWORD f) { (void)l; (void)f; return tt_GetUserDefaultLocaleName(b, n); }
 
+/* Unicode case mapping, independent of the process locale (which may be "C", where towupper only
+ * maps ASCII): the "C.UTF-8" locale object. Before, LCMapString, CompareString(NORM_IGNORECASE) and
+ * CharUpper/LowerW left letters such as U+00E9 alone. */
+static locale_t utf8_locale_slow()
+{
+    static locale_t loc;
+    locale_t l = __atomic_load_n(&loc, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    locale_t n = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+    if (!n) return (locale_t)0;
+    locale_t expected = (locale_t)0;
+    if (!__atomic_compare_exchange_n(&loc, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { freelocale(n); n = expected; }
+    return n;
+}
+static WCHAR uni_case(WCHAR c, bool upper)
+{
+    if (c < 0x80) return upper ? (WCHAR)(c >= 'a' && c <= 'z' ? c - 32 : c) : (WCHAR)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    locale_t l = utf8_locale_slow();
+    wint_t r = !l ? c : upper ? towupper_l(c, l) : towlower_l(c, l);
+    return r <= 0xFFFF ? (WCHAR)r : c;
+}
 static int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, bool ci)
 {
     int n = la < lb ? la : lb;
     for (int i = 0; i < n; i++) {
         WCHAR x = a[i], y = b[i];
-        if (ci) { x = (WCHAR)towlower(x); y = (WCHAR)towlower(y); }
+        if (ci) { x = uni_case(x, false); y = uni_case(y, false); }
         if (x != y) return x < y ? -1 : 1;
     }
     return la < lb ? -1 : la > lb;
 }
 static WINAPI int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, BOOL ci)
 {
+    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* crashed on NULL before */
     if (la < 0) la = (int)tt_wcslen(a);
     if (lb < 0) lb = (int)tt_wcslen(b);
     return wcsncmp_ci(a, la, b, lb, ci) + 2;
@@ -1152,6 +1174,7 @@ static WINAPI int tt_CompareStringEx(LPCWSTR loc, DWORD flags, LPCWSTR a, int la
 static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, LPCSTR a, int la, LPCSTR b, int lb)
 {
     (void)lcid;
+    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (la < 0) la = (int)strlen(a);
     if (lb < 0) lb = (int)strlen(b);
     int n = la < lb ? la : lb;
@@ -1162,10 +1185,11 @@ static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, LPCSTR a, int la, L
 static WINAPI int tt_LCMapStringW(DWORD lcid, DWORD flags, LPCWSTR s, int sl, LPWSTR d, int dl)
 {
     (void)lcid;
+    if (!s || (dl && !d) || dl < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (sl < 0) sl = (int)tt_wcslen(s) + 1;
     if (!dl) return sl;
     if (dl < sl) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    for (int i = 0; i < sl; i++) d[i] = (flags & 0x100) ? (WCHAR)towlower(s[i]) : (flags & 0x200) ? (WCHAR)towupper(s[i]) : s[i];
+    for (int i = 0; i < sl; i++) d[i] = (flags & 0x100) ? uni_case(s[i], false) : (flags & 0x200) ? uni_case(s[i], true) : s[i];
     return sl;
 }
 static WINAPI int tt_LCMapStringEx(LPCWSTR loc, DWORD flags, LPCWSTR s, int sl, LPWSTR d, int dl, void *v, void *r, LPARAM p)
@@ -1185,8 +1209,8 @@ static WINAPI BOOL tt_GetStringTypeW(DWORD type, LPCWSTR s, int n, WORD *out)
     return TRUE;
 }
 static WINAPI BOOL tt_GetStringTypeExW(DWORD l, DWORD type, LPCWSTR s, int n, WORD *out) { (void)l; return tt_GetStringTypeW(type, s, n, out); }
-static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = (WCHAR)towupper(*p); return s; } return (LPWSTR)(uintptr_t)towupper((WCHAR)(uintptr_t)s); }
-static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = (WCHAR)towlower(*p); return s; } return (LPWSTR)(uintptr_t)towlower((WCHAR)(uintptr_t)s); }
+static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, true); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, true); }
+static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, false); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, false); }
 static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { for (char *p = s; *p; p++) *p = (char)toupper((unsigned char)*p); return s; } return (LPSTR)(uintptr_t)toupper((int)(uintptr_t)s); }
 static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { for (char *p = s; *p; p++) *p = (char)tolower((unsigned char)*p); return s; } return (LPSTR)(uintptr_t)tolower((int)(uintptr_t)s); }
 
