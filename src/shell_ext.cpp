@@ -66,8 +66,10 @@ static int shell_execute(SEIW *e)
     /* a path: programs run as Windows processes, everything else opens in the desktop's handler */
     std::u16string ext; size_t dot = file.rfind(u'.'), sl = file.find_last_of(u"\\/");
     if (dot != std::u16string::npos && (sl == std::u16string::npos || dot > sl)) ext = file.substr(dot);
-    if (ieq(ext, ".exe") || ieq(ext, ".com") || ieq(ext, ".bat") || ieq(ext, ".cmd")) {
-        std::u16string cmd = u"\"" + file + u"\"";
+    bool msi = ieq(ext, ".msi");
+    if (ieq(ext, ".exe") || ieq(ext, ".com") || ieq(ext, ".bat") || ieq(ext, ".cmd") || msi) {
+        /* a Windows Installer package opens in msiexec.exe /i (HKCR\Msi.Package\shell\Open) */
+        std::u16string cmd = msi ? u"\"C:\\windows\\system32\\msiexec.exe\" /i \"" + file + u"\"" : u"\"" + file + u"\"";
         if (e->lpParameters && *e->lpParameters) cmd += u" " + std::u16string((const char16_t *)e->lpParameters);
         struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
         si.cb = sizeof si; si.flags = 1 /* STARTF_USESHOWWINDOW */; si.show = (WORD)e->nShow;

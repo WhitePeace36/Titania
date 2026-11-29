@@ -115,7 +115,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" }, { "mf", "user32" }, { "evr", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "dcomp", "user32" },
-    { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" },
+    { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" }, { "msi", "user32" }, { "cabinet", "kernel32" },
     { "opengl32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },
     /* media and input */
     { "winmm", "user32" }, { "avrt", "user32" }, { "dsound", "user32" }, { "hid", "user32" }, { "xinput1_1", "user32" },

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A package built by another writer (msitools' wixl), installed and removed by tests/msi.c (msi.exe wixl). -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="{5D3E1A20-7B4C-4F11-9C2A-6E7F8091A2B3}" Name="Titania Wixl Test" Language="1033" Version="1.2.3"
+           Manufacturer="Titania" UpgradeCode="{5D3E1A20-7B4C-4F11-9C2A-6E7F8091AAAA}">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" Comments="Titania test package" />
+    <Media Id="1" Cabinet="wixl.cab" EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="INSTALLDIR" Name="TitaniaWixl">
+          <Component Id="CMain" Guid="{5D3E1A20-7B4C-4F11-9C2A-6E7F8091C001}">
+            <File Id="hello" Name="hello.txt" Source="msi_wixl_hello.txt" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="Software\TitaniaWixl" Name="Greeting" Type="string" Value="hello from wixl" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="CMain" />
+    </Feature>
+  </Product>
+</Wix>

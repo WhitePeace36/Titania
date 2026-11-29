@@ -20,10 +20,10 @@ CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) -fasynchronous-unwind-tables \
-           $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng)
+           $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics $(COMMON)
-LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng)
+LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # Media Foundation's source reader decodes with FFmpeg when this architecture has it (opened at run
 # time with the sonames of these headers, so the runtime also works without it)
 # native PipeWire audio (src/audio_pw.cpp): headers only, libpipewire is loaded with dlopen
@@ -73,6 +73,9 @@ $(BUILD)/ntdll.so: | $(BUILD)
 	$(CC) $(ARCHFLAGS) -shared -nostdlib -Wl,-soname,ntdll.so -o $@ -x c /dev/null
 
 $(BUILD)/audio.o $(BUILD)/audio_pulse.o $(BUILD)/audio_pw.o: src/audio_be.h
+$(BUILD)/loader.o: src/ordinals.inc
+$(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o: src/msi.h src/cab.h
+$(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h
 $(BUILD)/%.o: src/%.cpp $(wildcard include/*.h) $(PROTO_H) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
@@ -119,7 +122,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink credman xwindow
+TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink credman xwindow msi
 TEST_LIBS := -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -189,6 +192,10 @@ $(BUILD)/tests/display.exe: tests/display.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lcfgmgr32
 $(BUILD)/tests/filedlg.exe: tests/filedlg.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lcomdlg32 -lshell32
+# Windows Installer: cabinet fixtures (tests/make_cab.py)
+$(BUILD)/tests/msi.exe: tests/msi.c tests/make_cab.py | $(BUILD)/tests
+	python3 -I tests/make_cab.py $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lmsi -lcabinet
 # FormatMessage: a message table in two languages (windmc)
 $(BUILD)/tests/formatmsg.exe: tests/formatmsg.c tests/formatmsg.mc | $(BUILD)/tests
 	mkdir -p $(BUILD)/tests/formatmsg_mc

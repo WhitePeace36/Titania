@@ -1,0 +1,978 @@
+/* Windows Installer (msi.dll, msiexec.exe) and cabinet.dll FDI. The packages are written with the
+ * database API itself (CREATE TABLE / INSERT / _Streams / summary information / commit), with
+ * cabinets from tests/make_cab.py, then queried, opened as packages and installed, repaired,
+ * upgraded and removed: files (MSZIP across blocks and folders, stored external cabinets),
+ * registry, shortcuts, conditions, custom actions (immediate and deferred), launch conditions,
+ * AppSearch, product registration and the product query API, msiexec's command line.
+ *   msi.exe                    the tests
+ *   msi.exe write PATH         write the query test database to PATH (cross-checked with msiinfo)
+ *   msi.exe wixl PATH          query, install and remove a package built by wixl (msitools)
+ *   msi.exe camarker PATH      (deferred custom action) write PATH */
+#define _WIN32_WINNT 0x0A00
+#define _WIN32_MSI 500
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+#include <windows.h>
+#include <msi.h>
+#include <msiquery.h>
+#include <fdi.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define CHECKR(e, v) do { UINT r_ = (UINT)(e); if (r_ != (UINT)(v)) { printf("FAIL line %d: %s = %u, expected %u\n", __LINE__, #e, r_, (UINT)(v)); fails++; } } while (0)
+
+static char dir[MAX_PATH], selfexe[MAX_PATH], testdir[MAX_PATH];
+
+#define PRODUCT  "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F405161}"
+#define PRODUCT2 "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F405162}"
+#define UPGRADE  "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F40AAAA}"
+#define COMP_MAIN "{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9001}"
+
+static void path(char *out, const char *name) { snprintf(out, MAX_PATH, "%s\\%s", testdir, name); }
+
+static UINT sql(MSIHANDLE db, const char *q)
+{
+    MSIHANDLE v;
+    UINT r = MsiDatabaseOpenViewA(db, q, &v);
+    if (r) { printf("  query failed (%u): %s\n", r, q); return r; }
+    r = MsiViewExecute(v, 0);
+    if (r) printf("  execute failed (%u): %s\n", r, q);
+    MsiViewClose(v);
+    MsiCloseHandle(v);
+    return r;
+}
+static UINT sqlf(MSIHANDLE db, const char *fmt, ...)
+{
+    char q[2048];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(q, sizeof q, fmt, a);
+    va_end(a);
+    return sql(db, q);
+}
+static BOOL file_text(const char *p, char *buf, int n)
+{
+    FILE *f = fopen(p, "rb");
+    if (!f) return FALSE;
+    int got = (int)fread(buf, 1, n - 1, f);
+    buf[got < 0 ? 0 : got] = 0;
+    fclose(f);
+    return TRUE;
+}
+static long file_size(const char *p) { struct _stat st; return _stat(p, &st) ? -1 : (long)st.st_size; }
+static BOOL exists(const char *p) { return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES; }
+static BOOL reg_str(HKEY root, const char *key, const char *name, char *out, DWORD n)
+{
+    return RegGetValueA(root, key, name, RRF_RT_ANY, NULL, out, &n) == ERROR_SUCCESS;
+}
+static void copy_fixture(const char *name)
+{
+    char from[MAX_PATH], to[MAX_PATH];
+    snprintf(from, MAX_PATH, "%s\\%s", dir, name);
+    path(to, name);
+    CopyFileA(from, to, FALSE);
+}
+static UINT stream_insert(MSIHANDLE db, const char *name, const char *file)
+{
+    MSIHANDLE rec = MsiCreateRecord(2), v;
+    MsiRecordSetStringA(rec, 1, name);
+    UINT r = MsiRecordSetStreamA(rec, 2, file);
+    if (!r) r = MsiDatabaseOpenViewA(db, "INSERT INTO `_Streams` (`Name`, `Data`) VALUES (?, ?)", &v);
+    if (!r) { r = MsiViewExecute(v, rec); MsiViewClose(v); MsiCloseHandle(v); }
+    MsiCloseHandle(rec);
+    return r;
+}
+static void set_suminfo(MSIHANDLE db, const char *tmpl, const char *pkgcode, int words)
+{
+    MSIHANDLE si;
+    CHECKR(MsiGetSummaryInformationA(db, NULL, 10, &si), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, 1 /* PID_CODEPAGE */, VT_I2, 1252, NULL, NULL), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_TITLE, VT_LPSTR, 0, NULL, "Installation Database"), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_TEMPLATE, VT_LPSTR, 0, NULL, tmpl), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_REVNUMBER, VT_LPSTR, 0, NULL, pkgcode), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_PAGECOUNT, VT_I4, 200, NULL, NULL), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_WORDCOUNT, VT_I4, words, NULL, NULL), 0);
+    CHECKR(MsiSummaryInfoPersist(si), 0);
+    MsiCloseHandle(si);
+}
+
+/* ------------------------------------------------------------------ records */
+
+static void test_records(void)
+{
+    char buf[64];
+    WCHAR wbuf[64];
+    DWORD n;
+    MSIHANDLE r = MsiCreateRecord(3);
+    CHECK(r != 0);
+    CHECKR(MsiRecordGetFieldCount(r), 3);
+    CHECKR(MsiRecordGetFieldCount(0xDEAD), (UINT)-1);
+    CHECK(MsiRecordIsNull(r, 1));
+    CHECK(MsiRecordIsNull(r, 7));                 /* out of range: null */
+    CHECKR(MsiRecordSetInteger(r, 1, 42), 0);
+    CHECKR(MsiRecordSetInteger(r, 4, 1), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiRecordSetInteger(0xDEAD, 1, 1), ERROR_INVALID_HANDLE);
+    CHECK(MsiRecordGetInteger(r, 1) == 42);
+    CHECK(MsiRecordGetInteger(r, 2) == MSI_NULL_INTEGER);
+    CHECK(MsiRecordGetInteger(r, 9) == MSI_NULL_INTEGER);
+    CHECKR(MsiRecordDataSize(r, 1), sizeof(int));
+    n = sizeof buf;
+    CHECKR(MsiRecordGetStringA(r, 1, buf, &n), 0);   /* integers read as decimal */
+    CHECK(!strcmp(buf, "42") && n == 2);
+    CHECKR(MsiRecordSetStringA(r, 2, "hello"), 0);
+    CHECKR(MsiRecordSetStringA(r, 5, "x"), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiRecordDataSize(r, 2), 5);
+    n = 3;
+    CHECKR(MsiRecordGetStringA(r, 2, buf, &n), ERROR_MORE_DATA);
+    CHECK(n == 5 && !strcmp(buf, "he"));
+    n = 0;
+    CHECKR(MsiRecordGetStringW(r, 2, NULL, &n), 0);
+    CHECK(n == 5);
+    n = 64;
+    CHECKR(MsiRecordGetStringW(r, 2, wbuf, &n), 0);
+    CHECK(!wcscmp(wbuf, L"hello"));
+    CHECKR(MsiRecordSetStringA(r, 3, "123"), 0);
+    CHECK(MsiRecordGetInteger(r, 3) == 123);     /* numeric strings convert */
+    CHECK(MsiRecordGetInteger(r, 2) == MSI_NULL_INTEGER);
+    CHECKR(MsiRecordSetStringA(r, 3, ""), 0);
+    CHECK(MsiRecordIsNull(r, 3));                 /* "" is null */
+    /* MsiFormatRecord without a package */
+    MsiRecordSetStringA(r, 0, "a [1] b [2] c [3]{ x[3]x}{ y[1]y}[\\[]");
+    n = sizeof buf;
+    CHECKR(MsiFormatRecordA(0, r, buf, &n), 0);
+    CHECK(!strcmp(buf, "a 42 b hello c  y42y["));
+    MsiRecordSetStringA(r, 0, NULL);
+    n = sizeof buf;
+    CHECKR(MsiFormatRecordA(0, r, buf, &n), 0);   /* no template: "1: v 2: v " */
+    CHECK(!strcmp(buf, "1: 42 2: hello 3:  "));   /* every field, as Windows (and Wine) do */
+    CHECKR(MsiFormatRecordA(0, 0xDEAD, buf, &n), ERROR_INVALID_HANDLE);
+    CHECKR(MsiRecordClearData(r), 0);
+    CHECK(MsiRecordIsNull(r, 1) && MsiRecordIsNull(r, 2));
+    CHECKR(MsiRecordClearData(0xDEAD), ERROR_INVALID_HANDLE);
+    /* streams */
+    char big[MAX_PATH];
+    snprintf(big, MAX_PATH, "%s\\msi_big.bin", dir);
+    CHECKR(MsiRecordSetStreamA(r, 1, big), 0);
+    CHECKR(MsiRecordDataSize(r, 1), 100000);
+    n = 0;
+    CHECKR(MsiRecordGetStringA(r, 1, buf, &n), 1804);   /* ERROR_INVALID_DATATYPE */
+    n = 10;
+    CHECKR(MsiRecordReadStream(r, 1, buf, &n), 0);
+    CHECK(n == 10 && !memcmp(buf, "line 00000", 10));
+    n = 6;
+    CHECKR(MsiRecordReadStream(r, 1, buf, &n), 0);       /* continues where it stopped */
+    CHECK(n == 6 && !memcmp(buf, "0 of t", 6));
+    CHECKR(MsiRecordSetStreamA(r, 1, NULL), 0);          /* rewind */
+    n = 4;
+    CHECKR(MsiRecordReadStream(r, 1, buf, &n), 0);
+    CHECK(!memcmp(buf, "line", 4));
+    CHECKR(MsiRecordReadStream(r, 1, buf, NULL), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiRecordSetStreamA(r, 2, "C:\\does\\not\\exist.bin"), ERROR_FILE_NOT_FOUND);
+    CHECKR(MsiCloseHandle(r), 0);
+    CHECKR(MsiCloseHandle(r), ERROR_INVALID_HANDLE);
+    CHECKR(MsiCloseHandle(0), 0);
+}
+
+/* ------------------------------------------------------------------ databases and SQL */
+
+static MSIHANDLE write_query_db(const char *p)
+{
+    MSIHANDLE db;
+    DeleteFileA(p);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    CHECKR(sql(db, "CREATE TABLE `Fruit` (`Name` CHAR(32) NOT NULL, `Color` CHAR(32), `Count` SHORT, `Weight` LONG PRIMARY KEY `Name`)"), 0);
+    CHECKR(sql(db, "CREATE TABLE `Color` (`Color` CHAR(32) NOT NULL, `Hex` CHAR(8) PRIMARY KEY `Color`)"), 0);
+    CHECKR(sql(db, "CREATE TABLE `Blob` (`Key` CHAR(16) NOT NULL, `Data` OBJECT PRIMARY KEY `Key`)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Fruit` (`Name`, `Color`, `Count`, `Weight`) VALUES ('apple', 'red', 3, 150000)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Fruit` (`Name`, `Color`, `Count`, `Weight`) VALUES ('banana', 'yellow', 12, -5)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Fruit` (`Name`, `Color`, `Count`) VALUES ('cherry', 'red', 40)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Fruit` (`Name`, `Count`) VALUES ('date', 7)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Color` (`Color`, `Hex`) VALUES ('red', 'FF0000')"), 0);
+    CHECKR(sql(db, "INSERT INTO `Color` (`Color`, `Hex`) VALUES ('yellow', 'FFFF00')"), 0);
+    /* duplicate primary key */
+    CHECKR(sql(db, "INSERT INTO `Fruit` (`Name`, `Count`) VALUES ('apple', 1)"), ERROR_FUNCTION_FAILED);
+    /* a binary column through a parameter record */
+    MSIHANDLE rec = MsiCreateRecord(2), v;
+    char big[MAX_PATH];
+    snprintf(big, MAX_PATH, "%s\\msi_big.bin", dir);
+    MsiRecordSetStringA(rec, 1, "big");
+    MsiRecordSetStreamA(rec, 2, big);
+    CHECKR(MsiDatabaseOpenViewA(db, "INSERT INTO `Blob` (`Key`, `Data`) VALUES (?, ?)", &v), 0);
+    CHECKR(MsiViewExecute(v, rec), 0);
+    MsiViewClose(v); MsiCloseHandle(v); MsiCloseHandle(rec);
+    CHECKR(stream_insert(db, "rawstream", big), 0);
+    set_suminfo(db, "Intel;1033", "{11111111-2222-3333-4444-555555555555}", 2);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    return db;
+}
+
+static int fetch_all(MSIHANDLE db, const char *q, char *out, size_t n)
+{
+    MSIHANDLE v, r;
+    int rows = 0;
+    out[0] = 0;
+    if (MsiDatabaseOpenViewA(db, q, &v)) return -1;
+    if (MsiViewExecute(v, 0)) { MsiCloseHandle(v); return -2; }
+    while (!MsiViewFetch(v, &r)) {
+        UINT c = MsiRecordGetFieldCount(r);
+        for (UINT i = 1; i <= c; i++) {
+            char b[256]; DWORD l = sizeof b;
+            if (MsiRecordIsNull(r, i)) strcpy(b, "~");
+            else if (MsiRecordGetStringA(r, i, b, &l)) strcpy(b, "<stream>");
+            strncat(out, b, n - strlen(out) - 1);
+            strncat(out, i < c ? "," : ";", n - strlen(out) - 1);
+        }
+        MsiCloseHandle(r);
+        rows++;
+    }
+    MsiViewClose(v);
+    MsiCloseHandle(v);
+    return rows;
+}
+
+static void test_database(void)
+{
+    char p[MAX_PATH], out[1024], buf[256];
+    DWORD n;
+    MSIHANDLE db, v, r, si;
+    path(p, "query.msi");
+    MsiCloseHandle(write_query_db(p));
+    /* errors */
+    CHECKR(MsiOpenDatabaseA("C:\\no\\such\\file.msi", MSIDBOPEN_READONLY, &db), ERROR_OPEN_FAILED);
+    CHECKR(MsiOpenDatabaseA(p, (LPCSTR)7, &db), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiOpenDatabaseA(NULL, MSIDBOPEN_READONLY, &db), ERROR_INVALID_PARAMETER);
+    char notmsi[MAX_PATH];
+    snprintf(notmsi, MAX_PATH, "%s\\msi_big.bin", dir);
+    CHECKR(MsiOpenDatabaseA(notmsi, MSIDBOPEN_READONLY, &db), ERROR_INSTALL_PACKAGE_INVALID);
+    CHECKR(MsiVerifyPackageA(p), 0);
+    CHECKR(MsiVerifyPackageA(notmsi), ERROR_INSTALL_PACKAGE_INVALID);
+
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_READONLY, &db), 0);
+    CHECK(MsiGetDatabaseState(db) == MSIDBSTATE_READ);
+    CHECK(MsiGetDatabaseState(0xDEAD) == MSIDBSTATE_ERROR);
+    CHECKR(fetch_all(db, "SELECT `Name`, `Color`, `Count`, `Weight` FROM `Fruit`", out, sizeof out), 4);
+    CHECK(!strcmp(out, "apple,red,3,150000;banana,yellow,12,-5;cherry,red,40,~;date,~,7,~;"));
+    CHECKR(fetch_all(db, "SELECT * FROM Fruit WHERE Color = 'red' AND Count > 10", out, sizeof out), 1);
+    CHECK(!strcmp(out, "cherry,red,40,~;"));
+    CHECKR(fetch_all(db, "SELECT `Name` FROM `Fruit` WHERE `Color` IS NULL OR `Count` < 4 ORDER BY `Count`", out, sizeof out), 2);
+    CHECK(!strcmp(out, "apple;date;"));
+    CHECKR(fetch_all(db, "SELECT `Name` FROM `Fruit` WHERE `Color` IS NOT NULL ORDER BY `Count`", out, sizeof out), 3);
+    CHECK(!strcmp(out, "apple;banana;cherry;"));
+    CHECKR(fetch_all(db, "SELECT DISTINCT `Color` FROM `Fruit` WHERE `Color` <> 'yellow'", out, sizeof out), 2);
+    CHECK(!strcmp(out, "red;~;"));   /* NULL <> 'yellow' holds */
+    /* a join, with an index on the inner table */
+    CHECKR(fetch_all(db, "SELECT `Fruit`.`Name`, `Color`.`Hex` FROM `Fruit`, `Color` WHERE `Fruit`.`Color` = `Color`.`Color` ORDER BY `Fruit`.`Name`", out, sizeof out), 3);
+    CHECK(!strcmp(out, "apple,FF0000;banana,FFFF00;cherry,FF0000;"));
+    /* parameters */
+    r = MsiCreateRecord(1);
+    MsiRecordSetStringA(r, 1, "banana");
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Count` FROM `Fruit` WHERE `Name` = ?", &v), 0);
+    CHECKR(MsiViewFetch(v, &si), ERROR_FUNCTION_FAILED);   /* not executed */
+    CHECKR(MsiViewExecute(v, r), 0);
+    MSIHANDLE row;
+    CHECKR(MsiViewFetch(v, &row), 0);
+    CHECK(MsiRecordGetInteger(row, 1) == 12);
+    MsiCloseHandle(row);
+    CHECKR(MsiViewFetch(v, &row), ERROR_NO_MORE_ITEMS);
+    CHECKR(MsiViewExecute(v, 0xDEAD), ERROR_INVALID_HANDLE);
+    /* column info */
+    MSIHANDLE ci;
+    CHECKR(MsiViewGetColumnInfo(v, MSICOLINFO_NAMES, &ci), 0);
+    n = sizeof buf; MsiRecordGetStringA(ci, 1, buf, &n);
+    CHECK(!strcmp(buf, "Count"));
+    MsiCloseHandle(ci);
+    CHECKR(MsiViewGetColumnInfo(v, MSICOLINFO_TYPES, &ci), 0);
+    n = sizeof buf; MsiRecordGetStringA(ci, 1, buf, &n);
+    CHECK(!strcmp(buf, "I2"));
+    MsiCloseHandle(ci);
+    CHECKR(MsiViewGetColumnInfo(v, 7, &ci), ERROR_INVALID_PARAMETER);
+    n = sizeof buf;
+    CHECK(MsiViewGetErrorA(v, buf, &n) == MSIDBERROR_NOERROR);
+    CHECK(MsiViewGetErrorA(v, buf, NULL) == MSIDBERROR_INVALIDARG);
+    MsiViewClose(v); MsiCloseHandle(v); MsiCloseHandle(r);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Count` FROM `Fruit`", &v), 0);
+    CHECKR(MsiViewGetColumnInfo(v, MSICOLINFO_TYPES, &ci), 0);
+    MsiCloseHandle(ci); MsiCloseHandle(v);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Name`, `Color`, `Weight` FROM `Fruit`", &v), 0);
+    CHECKR(MsiViewGetColumnInfo(v, MSICOLINFO_TYPES, &ci), 0);
+    char types[64] = "";
+    for (int i = 1; i <= 3; i++) { n = sizeof buf; MsiRecordGetStringA(ci, i, buf, &n); strcat(types, buf); strcat(types, " "); }
+    CHECK(!strcmp(types, "s32 S32 I4 "));
+    MsiCloseHandle(ci); MsiCloseHandle(v);
+    /* syntax and missing objects */
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT FROM", &v), ERROR_BAD_QUERY_SYNTAX);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT * FROM `Nope`", &v), ERROR_BAD_QUERY_SYNTAX);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Nope` FROM `Fruit`", &v), ERROR_BAD_QUERY_SYNTAX);
+    CHECKR(MsiDatabaseOpenViewA(0xDEAD, "SELECT * FROM `Fruit`", &v), ERROR_INVALID_HANDLE);
+    /* primary keys, persistence */
+    CHECKR(MsiDatabaseGetPrimaryKeysA(db, "Fruit", &r), 0);
+    CHECKR(MsiRecordGetFieldCount(r), 1);
+    n = sizeof buf; MsiRecordGetStringA(r, 0, buf, &n); CHECK(!strcmp(buf, "Fruit"));
+    n = sizeof buf; MsiRecordGetStringA(r, 1, buf, &n); CHECK(!strcmp(buf, "Name"));
+    MsiCloseHandle(r);
+    CHECKR(MsiDatabaseGetPrimaryKeysA(db, "Nope", &r), ERROR_INVALID_TABLE);
+    CHECK(MsiDatabaseIsTablePersistentA(db, "Fruit") == MSICONDITION_TRUE);
+    CHECK(MsiDatabaseIsTablePersistentA(db, "Nope") == MSICONDITION_NONE);
+    CHECK(MsiDatabaseIsTablePersistentA(0xDEAD, "Fruit") == MSICONDITION_ERROR);
+    /* a temporary table and temporary rows in a read-only database */
+    CHECKR(sql(db, "CREATE TABLE `Temp` (`K` CHAR(8) NOT NULL TEMPORARY, `V` SHORT TEMPORARY PRIMARY KEY `K`) HOLD"), 0);
+    CHECK(MsiDatabaseIsTablePersistentA(db, "Temp") == MSICONDITION_FALSE);
+    CHECKR(sql(db, "INSERT INTO `Fruit` (`Name`, `Count`) VALUES ('elder', 1) TEMPORARY"), 0);
+    CHECKR(fetch_all(db, "SELECT `Name` FROM `Fruit` WHERE `Name` = 'elder'", out, sizeof out), 1);
+    /* binary columns and _Streams */
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Data` FROM `Blob` WHERE `Key` = 'big'", &v), 0);
+    MsiViewExecute(v, 0);
+    CHECKR(MsiViewFetch(v, &r), 0);
+    CHECKR(MsiRecordDataSize(r, 1), 100000);
+    n = 4; MsiRecordReadStream(r, 1, buf, &n);
+    CHECK(n == 4 && !memcmp(buf, "line", 4));
+    MsiCloseHandle(r); MsiViewClose(v); MsiCloseHandle(v);
+    CHECKR(fetch_all(db, "SELECT `Name` FROM `_Streams` WHERE `Name` = 'rawstream'", out, sizeof out), 1);
+    CHECKR(fetch_all(db, "SELECT `Name` FROM `_Tables` WHERE `Name` = 'Color'", out, sizeof out), 1);
+    CHECKR(fetch_all(db, "SELECT `Name`, `Number` FROM `_Columns` WHERE `Table` = 'Fruit' AND `Number` = 4", out, sizeof out), 1);
+    CHECK(!strcmp(out, "Weight,4;"));
+    /* summary information */
+    UINT count = 0, type; INT iv; FILETIME ft;
+    CHECKR(MsiGetSummaryInformationA(db, NULL, 0, &si), 0);
+    CHECKR(MsiSummaryInfoGetPropertyCount(si, &count), 0);
+    CHECK(count == 6);
+    n = sizeof buf;
+    CHECKR(MsiSummaryInfoGetPropertyA(si, PIDSI_TEMPLATE, &type, &iv, &ft, buf, &n), 0);
+    CHECK(type == VT_LPSTR && !strcmp(buf, "Intel;1033") && n == 10);
+    CHECKR(MsiSummaryInfoGetPropertyA(si, PIDSI_WORDCOUNT, &type, &iv, &ft, buf, &n), 0);
+    CHECK(type == VT_I4 && iv == 2);
+    CHECKR(MsiSummaryInfoGetPropertyA(si, PIDSI_AUTHOR, &type, &iv, &ft, buf, &n), 0);
+    CHECK(type == VT_EMPTY);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_AUTHOR, VT_LPSTR, 0, NULL, "x"), ERROR_FUNCTION_FAILED);   /* no updates allowed */
+    CHECKR(MsiSummaryInfoGetPropertyCount(0xDEAD, &count), ERROR_INVALID_HANDLE);
+    MsiCloseHandle(si);
+    CHECKR(MsiGetSummaryInformationA(db, NULL, 5, &si), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_PAGECOUNT, VT_LPSTR, 0, NULL, "x"), ERROR_DATATYPE_MISMATCH);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, 99, VT_I4, 1, NULL, NULL), ERROR_UNKNOWN_PROPERTY);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_AUTHOR, VT_LPSTR, 0, NULL, "Me"), 0);
+    CHECKR(MsiSummaryInfoPersist(si), ERROR_FUNCTION_FAILED);   /* read-only database */
+    MsiCloseHandle(si);
+    CHECKR(MsiCloseHandle(db), 0);
+    /* summary information by path, written back */
+    CHECKR(MsiGetSummaryInformationA(0, p, 5, &si), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_AUTHOR, VT_LPSTR, 0, NULL, "Titania"), 0);
+    CHECKR(MsiSummaryInfoPersist(si), 0);
+    MsiCloseHandle(si);
+    CHECKR(MsiGetSummaryInformationA(0, p, 0, &si), 0);
+    n = sizeof buf;
+    CHECKR(MsiSummaryInfoGetPropertyA(si, PIDSI_AUTHOR, &type, &iv, &ft, buf, &n), 0);
+    CHECK(type == VT_LPSTR && !strcmp(buf, "Titania"));
+    MsiCloseHandle(si);
+    CHECKR(MsiGetSummaryInformationA(0, "C:\\no\\such.msi", 0, &si), ERROR_OPEN_FAILED);
+    /* modify through a transacted handle, commit, reopen */
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Name`, `Count` FROM `Fruit` WHERE `Name` = 'date'", &v), 0);
+    MsiViewExecute(v, 0);
+    CHECKR(MsiViewFetch(v, &r), 0);
+    MsiRecordSetInteger(r, 2, 99);
+    CHECKR(MsiViewModify(v, MSIMODIFY_UPDATE, r), 0);
+    MsiRecordSetStringA(r, 1, "fig");
+    CHECKR(MsiViewModify(v, MSIMODIFY_INSERT, r), 0);
+    CHECKR(MsiViewModify(v, MSIMODIFY_INSERT, r), ERROR_FUNCTION_FAILED);   /* exists now */
+    MsiRecordSetInteger(r, 2, 5);
+    CHECKR(MsiViewModify(v, MSIMODIFY_ASSIGN, r), 0);
+    CHECKR(MsiViewModify(v, 42, r), ERROR_INVALID_DATA);
+    MsiCloseHandle(r);
+    r = MsiCreateRecord(2);
+    CHECKR(MsiViewModify(v, MSIMODIFY_UPDATE, r), ERROR_FUNCTION_FAILED);   /* not a fetched record */
+    MsiRecordSetStringA(r, 1, "banana");
+    CHECKR(MsiViewModify(v, MSIMODIFY_DELETE, r), 0);
+    MsiCloseHandle(r);
+    MsiViewClose(v); MsiCloseHandle(v);
+    CHECKR(sql(db, "UPDATE `Fruit` SET `Weight` = 7 WHERE `Name` = 'cherry'"), 0);
+    CHECKR(sql(db, "DELETE FROM `Fruit` WHERE `Name` = 'apple'"), 0);
+    CHECK(MsiGetDatabaseState(db) == MSIDBSTATE_WRITE);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_READONLY, &db), 0);
+    CHECKR(fetch_all(db, "SELECT `Name`, `Count`, `Weight` FROM `Fruit` ORDER BY `Name`", out, sizeof out), 3);
+    CHECK(!strcmp(out, "cherry,40,7;date,99,~;fig,5,~;"));
+    CHECKR(fetch_all(db, "SELECT `Key` FROM `Blob`", out, sizeof out), 1);
+    MsiCloseHandle(db);
+    CHECKR(MsiDatabaseCommit(0xDEAD), ERROR_INVALID_HANDLE);
+}
+
+/* ------------------------------------------------------------------ packages */
+
+static void create_schema(MSIHANDLE db)
+{
+    sql(db, "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL LOCALIZABLE PRIMARY KEY `Property`)");
+    sql(db, "CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Directory`)");
+    sql(db, "CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)");
+    sql(db, "CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64) LOCALIZABLE, `Description` CHAR(255) LOCALIZABLE, `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)");
+    sql(db, "CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)");
+    sql(db, "CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL LOCALIZABLE, `FileSize` LONG NOT NULL, `Version` CHAR(72), `Language` CHAR(20), `Attributes` SHORT, `Sequence` LONG NOT NULL PRIMARY KEY `File`)");
+    sql(db, "CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` LONG NOT NULL, `DiskPrompt` CHAR(64) LOCALIZABLE, `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`)");
+    sql(db, "CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL LOCALIZABLE, `Name` CHAR(255) LOCALIZABLE, `Value` LONGCHAR LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)");
+    sql(db, "CREATE TABLE `Shortcut` (`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL LOCALIZABLE, `Component_` CHAR(72) NOT NULL, `Target` CHAR(72) NOT NULL, `Arguments` CHAR(255), `Description` CHAR(255) LOCALIZABLE, `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72) PRIMARY KEY `Shortcut`)");
+    sql(db, "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`)");
+    sql(db, "CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)");
+    sql(db, "CREATE TABLE `LaunchCondition` (`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Condition`)");
+    sql(db, "CREATE TABLE `AppSearch` (`Property` CHAR(72) NOT NULL, `Signature_` CHAR(72) NOT NULL PRIMARY KEY `Property`, `Signature_`)");
+    sql(db, "CREATE TABLE `RegLocator` (`Signature_` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Type` SHORT PRIMARY KEY `Signature_`)");
+    sql(db, "CREATE TABLE `Upgrade` (`UpgradeCode` CHAR(38) NOT NULL, `VersionMin` CHAR(20), `VersionMax` CHAR(20), `Language` CHAR(255), `Attributes` LONG NOT NULL, `Remove` CHAR(255), `ActionProperty` CHAR(72) NOT NULL PRIMARY KEY `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`)");
+}
+
+static const char *const sequence[][3] = {
+    { "FindRelatedProducts", "", "25" }, { "AppSearch", "", "50" }, { "LaunchConditions", "", "100" },
+    { "CostInitialize", "", "800" }, { "FileCost", "", "900" }, { "CostFinalize", "", "1000" }, { "SetByCA", "", "1010" },
+    { "FailIfAsked", "FAILME", "1020" }, { "InstallValidate", "", "1400" }, { "InstallInitialize", "", "1500" },
+    { "RemoveExistingProducts", "", "1501" }, { "ProcessComponents", "", "1600" }, { "RemoveRegistryValues", "", "2600" },
+    { "RemoveShortcuts", "", "3200" }, { "RemoveFiles", "", "3500" }, { "InstallFiles", "", "4000" }, { "CreateShortcuts", "", "4500" },
+    { "WriteRegistryValues", "", "5000" }, { "SetMarkerData", "", "5500" }, { "WriteMarker", "NOT REMOVE", "5600" },
+    { "RegisterUser", "", "6000" }, { "RegisterProduct", "", "6100" }, { "PublishFeatures", "", "6300" },
+    { "PublishProduct", "", "6400" }, { "InstallFinalize", "", "6600" }, { NULL } };
+
+/* the test application package; v2 is a major upgrade with other text and no external cabinet */
+static void write_package(const char *p, int v2)
+{
+    MSIHANDLE db;
+    char cab[MAX_PATH];
+    DeleteFileA(p);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    create_schema(db);
+    sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%s')", v2 ? PRODUCT2 : PRODUCT);
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania MSI Test')");
+    sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '%s')", v2 ? "2.0.0" : "1.0.0");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('UpgradeCode', '" UPGRADE "')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ALLUSERS', '1')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('MYPROP', 'default')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ARPSYSTEMCOMPONENT', '1')");
+    sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('SELFEXE', '%s')", selfexe);
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('ProgramFilesFolder', 'TARGETDIR', '.')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('INSTALLDIR', 'ProgramFilesFolder', 'TTMSI|Titania MSI Test')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('SUBDIR', 'INSTALLDIR', 'sub')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('ProgramMenuFolder', 'TARGETDIR', '.')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('MENUDIR', 'ProgramMenuFolder', 'TTMSI|Titania MSI Test')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CMain', '" COMP_MAIN "', 'INSTALLDIR', 0, 'f_big')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CSub', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9002}', 'SUBDIR', 0, 'f_small')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CReg', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9003}', 'INSTALLDIR', 4, 'r_main')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('CShort', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9004}', 'MENUDIR', 0)");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `Condition`, `KeyPath`) VALUES ('CCond', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9005}', 'INSTALLDIR', 0, 'MYPROP=\"never\"', 'f_dup')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CExtra', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9006}', 'INSTALLDIR', 0, 'f_empty')");
+    sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+    sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Extra', 'Extra', 1000, 0)");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CMain')");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CSub')");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CReg')");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CShort')");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CCond')");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Extra', 'CExtra')");
+    if (!v2) {
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_big', 'CMain', 'big.dat', 100000, 1)");
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_empty', 'CExtra', 'empty.txt', 0, 2)");
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_text', 'CMain', 'README.TXT|readme.txt', 23, 3)");
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_dup', 'CCond', 'dup.txt', 12, 4)");
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_small', 'CSub', 'small.txt', 33, 5)");
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_ext', 'CMain', 'ext.txt', 33, 6)");
+        sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 5, '#msi_mszip.cab')");
+        sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (2, 6, 'msi_store.cab')");
+        snprintf(cab, MAX_PATH, "%s\\msi_mszip.cab", dir);
+        CHECKR(stream_insert(db, "msi_mszip.cab", cab), 0);
+    } else {
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_text', 'CMain', 'README.TXT|readme.txt', 34, 1)");
+        sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 1, '#msi_v2.cab')");
+        snprintf(cab, MAX_PATH, "%s\\msi_v2.cab", dir);
+        CHECKR(stream_insert(db, "msi_v2.cab", cab), 0);
+        sql(db, "INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Attributes`, `ActionProperty`) VALUES ('" UPGRADE "', '1.0.0', '2.0.0', 256, 'OLDPRODUCTS')");
+    }
+    sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_main', 2, 'Software\\TitaniaMsiTest', 'Version', '[ProductVersion]', 'CReg')");
+    sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_dword', 2, 'Software\\TitaniaMsiTest', 'Count', '#42', 'CReg')");
+    sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_dir', -1, 'Software\\TitaniaMsiTest', 'InstallDir', '[INSTALLDIR]', 'CReg')");
+    sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_prop', 2, 'Software\\TitaniaMsiTest', 'Prop', '[MYPROP]/[SETBYCA]/[FOUNDVAL]', 'CReg')");
+    sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r_file', 2, 'Software\\TitaniaMsiTest', 'BigFile', '[#f_big]', 'CReg')");
+    sql(db, "INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `WkDir`) VALUES ('s1', 'MENUDIR', 'TTREAD|Read me', 'CShort', '[#f_text]', '/x', 'The readme', 'INSTALLDIR')");
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('SetByCA', 51, 'SETBYCA', 'ca-[MYPROP]')");
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('FailIfAsked', 19, '', 'Failure requested: [MYPROP]')");
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('SetMarkerData', 51, 'WriteMarker', '[INSTALLDIR]marker.txt')");
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('WriteMarker', 1074, 'SELFEXE', 'camarker \"[TempFolder]msimarker.txt\"')");
+    for (int i = 0; sequence[i][0]; i++)
+        sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
+    sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('VersionNT >= 501', 'Windows XP or newer')");
+    sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('NOT BLOCKME', 'Blocked by BLOCKME=[BLOCKME]')");
+    sql(db, "INSERT INTO `AppSearch` (`Property`, `Signature_`) VALUES ('FOUNDVAL', 'sig1')");
+    sql(db, "INSERT INTO `RegLocator` (`Signature_`, `Root`, `Key`, `Name`, `Type`) VALUES ('sig1', 2, 'Software\\TitaniaMsiTestPre', 'Val', 2)");
+    set_suminfo(db, "x64;1033", v2 ? "{9A000000-0000-0000-0000-000000000002}" : "{9A000000-0000-0000-0000-000000000001}", 2);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+}
+
+static void test_package(const char *pkg)
+{
+    MSIHANDLE h;
+    char buf[512];
+    DWORD n;
+    INSTALLSTATE inst, act;
+    CHECKR(MsiOpenPackageA("C:\\no\\such.msi", &h), ERROR_INSTALL_PACKAGE_OPEN_FAILED);
+    CHECKR(MsiOpenPackageA(pkg, NULL), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiOpenPackageA(pkg, &h), 0);
+    n = sizeof buf;
+    CHECKR(MsiGetPropertyA(h, "ProductCode", buf, &n), 0);
+    CHECK(!strcmp(buf, PRODUCT));
+    n = sizeof buf;
+    CHECKR(MsiGetPropertyA(h, "NoSuchProperty", buf, &n), 0);
+    CHECK(!buf[0] && n == 0);
+    n = sizeof buf;
+    CHECKR(MsiGetPropertyA(h, "VersionNT", buf, &n), 0);
+    CHECK(atoi(buf) >= 600);
+    n = sizeof buf;
+    CHECKR(MsiGetPropertyA(h, "ProgramFiles64Folder", buf, &n), 0);
+    CHECK(!_stricmp(buf, "C:\\Program Files\\"));
+    n = sizeof buf;
+    CHECKR(MsiGetPropertyA(h, "SourceDir", buf, &n), 0);
+    CHECK(n > 0 && buf[n - 1] == '\\');
+    CHECKR(MsiGetPropertyA(0xDEAD, "ProductCode", buf, &n), ERROR_INVALID_HANDLE);
+    CHECKR(MsiSetPropertyA(h, "MYPROP", "changed"), 0);
+    CHECKR(MsiSetPropertyA(h, NULL, "x"), ERROR_INVALID_PARAMETER);
+    n = 3;
+    CHECKR(MsiGetPropertyA(h, "MYPROP", buf, &n), ERROR_MORE_DATA);
+    CHECK(n == 7);
+    /* conditions */
+    CHECK(MsiEvaluateConditionA(h, "MYPROP = \"changed\"") == MSICONDITION_TRUE);
+    CHECK(MsiEvaluateConditionA(h, "MYPROP ~= \"CHANGED\"") == MSICONDITION_TRUE);
+    CHECK(MsiEvaluateConditionA(h, "MYPROP = \"CHANGED\"") == MSICONDITION_FALSE);
+    CHECK(MsiEvaluateConditionA(h, "MYPROP >< \"ang\"") == MSICONDITION_TRUE);
+    CHECK(MsiEvaluateConditionA(h, "MYPROP << \"cha\" AND MYPROP >> \"ged\"") == MSICONDITION_TRUE);
+    CHECK(MsiEvaluateConditionA(h, "VersionNT >= 501 AND NOT Unset") == MSICONDITION_TRUE);
+    CHECK(MsiEvaluateConditionA(h, "Unset OR (1 AND 0)") == MSICONDITION_FALSE);
+    CHECK(MsiEvaluateConditionA(h, "VersionNT = \"603\"") == MSICONDITION_TRUE);   /* symbol vs literal: numbers convert */
+    CHECK(MsiEvaluateConditionA(h, "MYPROP < 5") == MSICONDITION_FALSE);           /* non-number vs integer */
+    CHECK(MsiEvaluateConditionA(h, "MYPROP <> 5") == MSICONDITION_TRUE);
+    CHECK(MsiEvaluateConditionA(h, "1 XOR 1") == MSICONDITION_FALSE);
+    CHECK(MsiEvaluateConditionA(h, "0 IMP 0") == MSICONDITION_TRUE);
+    CHECK(MsiEvaluateConditionA(h, "1 EQV 0") == MSICONDITION_FALSE);
+    CHECK(MsiEvaluateConditionA(h, "%PATH") == MSICONDITION_TRUE);
+    CHECK(MsiEvaluateConditionA(h, "") == MSICONDITION_NONE);
+    CHECK(MsiEvaluateConditionA(h, "   ") == MSICONDITION_NONE);
+    CHECK(MsiEvaluateConditionA(h, "MYPROP = ") == MSICONDITION_ERROR);
+    CHECK(MsiEvaluateConditionA(h, "(1") == MSICONDITION_ERROR);
+    CHECK(MsiEvaluateConditionA(0xDEAD, "1") == MSICONDITION_ERROR);
+    /* formatting with properties */
+    MSIHANDLE r = MsiCreateRecord(1);
+    MsiRecordSetStringA(r, 0, "[MYPROP]-[1]-{[Unset] gone}{[MYPROP] kept}-[[NAMEPROP]]-[~]x");
+    MsiRecordSetStringA(r, 1, "one");
+    MsiSetPropertyA(h, "NAMEPROP", "MYPROP");
+    char fb[128];
+    n = sizeof fb;
+    CHECKR(MsiFormatRecordA(h, r, fb, &n), 0);
+    CHECK(!strcmp(fb, "changed-one-changed kept-changed-"));   /* [~] is a NUL */
+    CHECK(n == 35 && fb[33] == 0 && fb[34] == 'x');
+    CHECKR(MsiFormatRecordA(0xDEAD, r, fb, &n), ERROR_INVALID_HANDLE);
+    MsiCloseHandle(r);
+    /* directories after costing, feature and component states */
+    CHECKR(MsiDoActionA(h, "CostInitialize"), 0);
+    CHECKR(MsiDoActionA(h, "CostFinalize"), 0);
+    n = sizeof buf;
+    CHECKR(MsiGetTargetPathA(h, "SUBDIR", buf, &n), 0);
+    CHECK(!_stricmp(buf, "C:\\Program Files (x86)\\Titania MSI Test\\sub\\"));
+    CHECKR(MsiGetTargetPathA(h, "NOSUCHDIR", buf, &n), ERROR_DIRECTORY);
+    CHECKR(MsiSetTargetPathA(h, "INSTALLDIR", "C:\\Other Place"), 0);
+    n = sizeof buf;
+    CHECKR(MsiGetTargetPathA(h, "SUBDIR", buf, &n), 0);
+    CHECK(!_stricmp(buf, "C:\\Other Place\\sub\\"));
+    CHECKR(MsiSetTargetPathA(h, "NOSUCHDIR", "C:\\x"), ERROR_DIRECTORY);
+    CHECKR(MsiGetFeatureStateA(h, "Main", &inst, &act), 0);
+    CHECK(inst == INSTALLSTATE_ABSENT && act == INSTALLSTATE_LOCAL);
+    CHECKR(MsiGetFeatureStateA(h, "Extra", &inst, &act), 0);
+    CHECK(act == INSTALLSTATE_UNKNOWN);   /* level 1000 > INSTALLLEVEL */
+    CHECKR(MsiGetComponentStateA(h, "CCond", &inst, &act), 0);
+    CHECK(act == INSTALLSTATE_UNKNOWN);   /* its condition is false */
+    CHECKR(MsiGetComponentStateA(h, "CMain", &inst, &act), 0);
+    CHECK(act == INSTALLSTATE_LOCAL);
+    CHECKR(MsiGetFeatureStateA(h, "Nope", &inst, &act), ERROR_UNKNOWN_FEATURE);
+    CHECKR(MsiGetComponentStateA(h, "Nope", &inst, &act), ERROR_UNKNOWN_COMPONENT);
+    CHECKR(MsiSetFeatureStateA(h, "Extra", INSTALLSTATE_LOCAL), 0);
+    CHECKR(MsiGetComponentStateA(h, "CExtra", &inst, &act), 0);
+    CHECK(act == INSTALLSTATE_LOCAL);
+    CHECKR(MsiSetFeatureStateA(h, "Nope", INSTALLSTATE_LOCAL), ERROR_UNKNOWN_FEATURE);
+    CHECK(MsiEvaluateConditionA(h, "&Extra = 3 AND ?CMain = 2 AND $CMain = 3") == MSICONDITION_TRUE);
+    CHECK(MsiGetMode(h, MSIRUNMODE_MAINTENANCE) == FALSE);
+    CHECK(MsiGetLanguage(h) == 1033);
+    /* the package's database */
+    MSIHANDLE db = MsiGetActiveDatabase(h);
+    CHECK(db != 0);
+    char out[256];
+    CHECKR(fetch_all(db, "SELECT `Value` FROM `Property` WHERE `Property` = 'Manufacturer'", out, sizeof out), 1);
+    CHECK(!strcmp(out, "Titania;"));
+    MsiCloseHandle(db);
+    CHECK(MsiGetActiveDatabase(0xDEAD) == 0);
+    MsiCloseHandle(h);
+}
+
+static int ui_messages, ui_actions;
+static INT CALLBACK ui_handler(LPVOID ctx, UINT type, LPCSTR msg)
+{
+    ui_messages++;
+    if ((type & 0xFF000000) == INSTALLMESSAGE_ACTIONSTART) ui_actions++;
+    return 0;
+}
+static int rec_messages;
+static INT CALLBACK rec_handler(LPVOID ctx, UINT type, MSIHANDLE rec)
+{
+    rec_messages++;
+    return 0;
+}
+
+static void cleanup_product(const char *code)
+{
+    if (MsiQueryProductStateA(code) == INSTALLSTATE_DEFAULT) MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT);
+}
+
+static void test_install(const char *pkg, const char *pkg2)
+{
+    char inst[MAX_PATH] = "C:\\Program Files (x86)\\Titania MSI Test", f[MAX_PATH], buf[512], cmd[1024];
+    char menu[MAX_PATH];
+    DWORD n;
+    cleanup_product(PRODUCT); cleanup_product(PRODUCT2);
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest");
+    RegSetKeyValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTestPre", "Val", REG_SZ, "found", 6);
+    SHGetFolderPathA(NULL, 0x17 /* CSIDL_COMMON_PROGRAMS */, NULL, 0, menu);
+    strcat(menu, "\\Titania MSI Test\\Read me.lnk");
+
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    CHECK(MsiQueryProductStateA("not a guid") == INSTALLSTATE_INVALIDARG);
+    CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_VERSIONSTRING, buf, &n), ERROR_UNKNOWN_PRODUCT);
+    CHECKR(MsiGetProductInfoA("bad", INSTALLPROPERTY_VERSIONSTRING, buf, &n), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), ERROR_UNKNOWN_PRODUCT);
+    CHECKR(MsiInstallProductA(NULL, NULL), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiInstallProductA("C:\\no\\such.msi", NULL), ERROR_INSTALL_PACKAGE_OPEN_FAILED);
+
+    INSTALLUILEVEL old = MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    CHECK(MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL) == INSTALLUILEVEL_NONE);
+    CHECK(MsiSetInternalUI(77, NULL) == INSTALLUILEVEL_NOCHANGE);
+    (void)old;
+    char log[MAX_PATH];
+    path(log, "install.log");
+    CHECKR(MsiEnableLogA(INSTALLLOGMODE_VERBOSE, log, 0), 0);
+
+    /* a launch condition stops it; a type 19 custom action fails it */
+    CHECKR(MsiInstallProductA(pkg, "BLOCKME=1"), ERROR_INSTALL_FAILURE);
+    CHECKR(MsiInstallProductA(pkg, "FAILME=1"), ERROR_INSTALL_FAILURE);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    CHECK(!exists(inst));
+
+    MsiSetExternalUIA(ui_handler, INSTALLLOGMODE_ACTIONSTART | INSTALLLOGMODE_ERROR, NULL);
+    INSTALLUI_HANDLER_RECORD prev = (INSTALLUI_HANDLER_RECORD)1;
+    CHECKR(MsiSetExternalUIRecord(rec_handler, INSTALLLOGMODE_ACTIONSTART, NULL, &prev), 0);
+    CHECK(prev == NULL);
+    CHECKR(MsiInstallProductA(pkg, "MYPROP=\"from cmdline\""), 0);
+    MsiSetExternalUIA(NULL, 0, NULL);
+    MsiSetExternalUIRecord(NULL, 0, NULL, NULL);
+    CHECK(ui_actions > 10 && rec_messages > 10);
+    /* files: MSZIP across blocks and folders, the empty file only with its feature, the external stored cabinet */
+    snprintf(f, MAX_PATH, "%s\\big.dat", inst);
+    long sz = file_size(f);
+    if (sz != 100000) printf("  big.dat: %ld bytes\n", sz);
+    CHECK(sz == 100000);
+    char big[MAX_PATH], a[256], b[256];
+    snprintf(big, MAX_PATH, "%s\\msi_big.bin", dir);
+    {
+        FILE *x = fopen(f, "rb"), *y = fopen(big, "rb");
+        int same = x && y;
+        while (same) { size_t na = fread(a, 1, sizeof a, x), nb = fread(b, 1, sizeof b, y); if (na != nb || memcmp(a, b, na)) same = 0; if (!na) break; }
+        if (x) fclose(x);
+        if (y) fclose(y);
+        CHECK(same);
+    }
+    snprintf(f, MAX_PATH, "%s\\readme.txt", inst);
+    CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "Titania MSI test file\r\n"));
+    snprintf(f, MAX_PATH, "%s\\sub\\small.txt", inst);
+    CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "small file in the second folder\r\n"));
+    snprintf(f, MAX_PATH, "%s\\ext.txt", inst);
+    CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "from an external stored cabinet\r\n"));
+    snprintf(f, MAX_PATH, "%s\\dup.txt", inst);
+    CHECK(!exists(f));     /* component condition false */
+    snprintf(f, MAX_PATH, "%s\\empty.txt", inst);
+    CHECK(!exists(f));     /* feature level above INSTALLLEVEL */
+    /* the deferred EXE custom action ran (its command line formatted when it was scheduled) */
+    GetTempPathA(MAX_PATH, f);
+    strcat(f, "msimarker.txt");
+    CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "marker"));
+    DeleteFileA(f);
+    /* registry */
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf) && !strcmp(buf, "1.0.0"));
+    DWORD dw = 0; n = 4;
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Count", RRF_RT_REG_DWORD, NULL, &dw, &n) && dw == 42);
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "InstallDir", buf, sizeof buf) && !_stricmp(buf, "C:\\Program Files (x86)\\Titania MSI Test\\"));
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strcmp(buf, "from cmdline/ca-from cmdline/found"));
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "BigFile", buf, sizeof buf) && !_stricmp(buf, "C:\\Program Files (x86)\\Titania MSI Test\\big.dat"));
+    /* the shortcut, through CLSID_ShellLink */
+    CHECK(exists(menu));
+    /* product registration */
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    n = sizeof buf;
+    CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_VERSIONSTRING, buf, &n), 0);
+    CHECK(!strcmp(buf, "1.0.0"));
+    n = sizeof buf;
+    CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_PRODUCTNAME, buf, &n), 0);
+    CHECK(!strcmp(buf, "Titania MSI Test"));
+    n = sizeof buf;
+    CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_PACKAGECODE, buf, &n), 0);
+    CHECK(!strcmp(buf, "{9A000000-0000-0000-0000-000000000001}"));
+    n = sizeof buf;
+    CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_LOCALPACKAGE, buf, &n), 0);
+    CHECK(exists(buf));
+    n = sizeof buf;
+    CHECKR(MsiGetProductInfoA(PRODUCT, "NoSuchAttribute", buf, &n), ERROR_UNKNOWN_PROPERTY);
+    n = 2;
+    CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_VERSIONSTRING, buf, &n), ERROR_MORE_DATA);
+    CHECK(n == 5);
+    n = sizeof buf;
+    CHECKR(MsiGetProductInfoExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, INSTALLPROPERTY_VERSIONSTRING, buf, &n), 0);
+    CHECKR(MsiGetProductInfoExA(PRODUCT, NULL, MSIINSTALLCONTEXT_USERUNMANAGED, INSTALLPROPERTY_VERSIONSTRING, buf, &n), ERROR_UNKNOWN_PRODUCT);
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf) && !strcmp(buf, "Titania MSI Test"));
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "UninstallString", buf, sizeof buf) && !strcmp(buf, "MsiExec.exe /X" PRODUCT));
+    char code[39];
+    int found = 0;
+    for (DWORD i = 0; !MsiEnumProductsA(i, code); i++) if (!strcmp(code, PRODUCT)) found++;
+    CHECK(found == 1);
+    CHECKR(MsiEnumProductsA(0, NULL), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiEnumRelatedProductsA(UPGRADE, 0, 0, code), 0);
+    CHECK(!strcmp(code, PRODUCT));
+    CHECKR(MsiEnumRelatedProductsA(UPGRADE, 0, 1, code), ERROR_NO_MORE_ITEMS);
+    CHECKR(MsiEnumRelatedProductsA("bad", 0, 0, code), ERROR_INVALID_PARAMETER);
+    n = sizeof buf;
+    CHECK(MsiGetComponentPathA(PRODUCT, COMP_MAIN, buf, &n) == INSTALLSTATE_LOCAL);
+    CHECK(!_stricmp(buf, "C:\\Program Files (x86)\\Titania MSI Test\\big.dat"));
+    n = sizeof buf;
+    CHECK(MsiLocateComponentA(COMP_MAIN, buf, &n) == INSTALLSTATE_LOCAL);
+    n = sizeof buf;
+    CHECK(MsiGetComponentPathA(PRODUCT, "{00000000-0000-0000-0000-000000000000}", buf, &n) == INSTALLSTATE_UNKNOWN);
+    CHECK(MsiGetComponentPathA(PRODUCT, "bad", buf, &n) == INSTALLSTATE_INVALIDARG);
+    CHECKR(MsiGetProductCodeA(COMP_MAIN, code), 0);
+    CHECK(!strcmp(code, PRODUCT));
+    CHECK(MsiQueryFeatureStateA(PRODUCT, "Main") == INSTALLSTATE_LOCAL);
+    CHECK(MsiQueryFeatureStateA(PRODUCT, "Extra") == INSTALLSTATE_UNKNOWN);
+    /* running it again: maintenance, nothing changes */
+    snprintf(f, MAX_PATH, "%s\\readme.txt", inst);
+    DeleteFileA(f);
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    CHECK(!exists(f));
+    /* repair puts the missing file back */
+    CHECKR(MsiReinstallProductA(PRODUCT, REINSTALLMODE_FILEMISSING | REINSTALLMODE_FILEOLDERVERSION | REINSTALLMODE_MACHINEDATA), 0);
+    CHECK(exists(f));
+    /* adding a feature in maintenance */
+    CHECKR(MsiConfigureProductExA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_DEFAULT, "ADDLOCAL=Extra"), 0);
+    snprintf(f, MAX_PATH, "%s\\empty.txt", inst);
+    CHECK(exists(f) && file_size(f) == 0);
+    CHECK(MsiQueryFeatureStateA(PRODUCT, "Extra") == INSTALLSTATE_LOCAL);
+    /* another package with the same ProductCode needs REINSTALL */
+    char other[MAX_PATH];
+    path(other, "other.msi");
+    CopyFileA(pkg, other, FALSE);
+    MSIHANDLE si;
+    CHECKR(MsiGetSummaryInformationA(0, other, 1, &si), 0);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_REVNUMBER, VT_LPSTR, 0, NULL, "{9A000000-0000-0000-0000-0000000000FF}"), 0);
+    CHECKR(MsiSummaryInfoPersist(si), 0);
+    MsiCloseHandle(si);
+    CHECKR(MsiInstallProductA(other, NULL), ERROR_PRODUCT_VERSION);
+
+    /* a major upgrade removes version 1 */
+    CHECKR(MsiInstallProductA(pkg2, NULL), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    CHECK(MsiQueryProductStateA(PRODUCT2) == INSTALLSTATE_DEFAULT);
+    snprintf(f, MAX_PATH, "%s\\readme.txt", inst);
+    CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "Titania MSI test file, version 2\r\n"));
+    snprintf(f, MAX_PATH, "%s\\big.dat", inst);
+    CHECK(!exists(f));
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf) && !strcmp(buf, "2.0.0"));
+    CHECKR(MsiEnumRelatedProductsA(UPGRADE, 0, 0, code), 0);
+    CHECK(!strcmp(code, PRODUCT2));
+
+    /* msiexec: remove version 2 by product code, install version 1 with properties, remove it by package */
+    STARTUPINFOA sinfo = { sizeof sinfo };
+    PROCESS_INFORMATION pi;
+    DWORD ec = 99;
+    snprintf(cmd, sizeof cmd, "msiexec.exe /x " PRODUCT2 " /qn");
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CHECK(ec == 0);
+    CHECK(MsiQueryProductStateA(PRODUCT2) == INSTALLSTATE_UNKNOWN);
+    CHECK(!exists(inst));                                    /* empty folders go */
+    CHECK(!reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf));
+    snprintf(cmd, sizeof cmd, "msiexec /i \"%s\" /qn /norestart MYPROP=\"via msiexec\" /l*v \"%s\"", pkg, log);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CHECK(ec == 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strcmp(buf, "via msiexec/ca-via msiexec/found"));
+    CHECK(file_size(log) > 0);
+    snprintf(cmd, sizeof cmd, "msiexec /x \"%s\" /qn", pkg);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CHECK(ec == 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    CHECK(!exists(menu));
+    CHECK(!exists(inst));
+    /* errors from msiexec */
+    snprintf(cmd, sizeof cmd, "msiexec /x " PRODUCT " /qn");   /* not installed */
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CHECK(ec == ERROR_UNKNOWN_PRODUCT);
+    snprintf(cmd, sizeof cmd, "msiexec /bogus");
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &sinfo, &pi));
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CHECK(ec == ERROR_INVALID_COMMAND_LINE);
+    /* ShellExecute on a package runs msiexec /i with the parameters */
+    SHELLEXECUTEINFOA se = { sizeof se };
+    se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpFile = pkg; se.lpParameters = "/qn MYPROP=shell"; se.nShow = SW_SHOWNORMAL;
+    CHECK(ShellExecuteExA(&se) && se.hProcess);
+    if (se.hProcess) { WaitForSingleObject(se.hProcess, 60000); GetExitCodeProcess(se.hProcess, &ec); CloseHandle(se.hProcess); }
+    CHECK(ec == 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    CHECK(reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Prop", buf, sizeof buf) && !strncmp(buf, "shell/", 6));
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    /* uninstall through the API */
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    CHECK(!exists(inst));
+    CHECK(!reg_str(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf));
+    MsiEnableLogA(0, NULL, 0);
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTestPre");
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTestPre");
+}
+
+static void test_files(void)
+{
+    char buf[64], lang[16], big[MAX_PATH];
+    DWORD n = sizeof buf, ln = sizeof lang;
+    CHECKR(MsiGetFileVersionA("C:\\windows\\system32\\kernel32.dll", buf, &n, lang, &ln), 0);
+    CHECK(n > 0 && strchr(buf, '.'));
+    snprintf(big, MAX_PATH, "%s\\msi_big.bin", dir);
+    n = sizeof buf;
+    CHECKR(MsiGetFileVersionA(big, buf, &n, NULL, NULL), ERROR_FILE_INVALID);
+    CHECKR(MsiGetFileVersionA("C:\\no\\such.dll", buf, &n, NULL, NULL), ERROR_FILE_NOT_FOUND);
+    MSIFILEHASHINFO h = { sizeof h };
+    char t[MAX_PATH];
+    path(t, "hash.txt");
+    FILE *f = fopen(t, "wb"); fputs("abc", f); fclose(f);
+    CHECKR(MsiGetFileHashA(t, 0, &h), 0);
+    CHECK(h.dwData[0] == 0x98500190 && h.dwData[1] == 0xb04fd23c && h.dwData[2] == 0x7d3f96d6 && h.dwData[3] == 0x727fe128);   /* MD5("abc") */
+    h.dwFileHashInfoSize = 3;
+    CHECKR(MsiGetFileHashA(t, 0, &h), ERROR_INVALID_PARAMETER);
+}
+
+/* ------------------------------------------------------------------ cabinet.dll FDI */
+
+static char fdi_out[64][32];
+static int fdi_files, fdi_closed;
+static long fdi_sizes[64];
+static void *DIAMONDAPI fdi_alloc(ULONG n) { return HeapAlloc(GetProcessHeap(), 0, n); }
+static void DIAMONDAPI fdi_free(void *p) { HeapFree(GetProcessHeap(), 0, p); }
+static INT_PTR DIAMONDAPI fdi_open(char *name, int flags, int mode) { return _open(name, _O_BINARY | _O_RDONLY); }
+static UINT DIAMONDAPI fdi_read(INT_PTR h, void *b, UINT n) { return (UINT)_read((int)h, b, n); }
+static UINT DIAMONDAPI fdi_write(INT_PTR h, void *b, UINT n) { if (h >= 1000) { fdi_sizes[h - 1000] += n; return n; } return (UINT)_write((int)h, b, n); }
+static int DIAMONDAPI fdi_close(INT_PTR h) { return h >= 1000 ? 0 : _close((int)h); }
+static LONG DIAMONDAPI fdi_seek(INT_PTR h, LONG d, int t) { return _lseek((int)h, d, t); }
+static INT_PTR DIAMONDAPI fdi_notify(FDINOTIFICATIONTYPE t, PFDINOTIFICATION n)
+{
+    if (t == fdintCOPY_FILE) {
+        int i = fdi_files++;
+        snprintf(fdi_out[i], 32, "%s", n->psz1);
+        fdi_sizes[i] = 0;
+        if (!strcmp(n->psz1, "f_dup")) return 0;   /* skipped */
+        return 1000 + i;
+    }
+    if (t == fdintCLOSE_FILE_INFO) { fdi_closed++; return TRUE; }
+    return 0;
+}
+static void test_fdi(void)
+{
+    ERF erf = { 0 };
+    HFDI h = FDICreate(fdi_alloc, fdi_free, fdi_open, fdi_read, fdi_write, fdi_close, fdi_seek, cpuUNKNOWN, &erf);
+    CHECK(h != NULL);
+    char cab[MAX_PATH], big[MAX_PATH], pathbuf[MAX_PATH];
+    snprintf(cab, MAX_PATH, "%s\\msi_mszip.cab", dir);
+    FDICABINETINFO ci;
+    int fd = _open(cab, _O_BINARY | _O_RDONLY);
+    CHECK(FDIIsCabinet(h, fd, &ci));
+    CHECK(ci.cFiles == 5 && ci.cFolders == 2 && ci.setID == 0x1234 && !ci.hasnext);
+    _close(fd);
+    snprintf(big, MAX_PATH, "%s\\msi_big.bin", dir);
+    fd = _open(big, _O_BINARY | _O_RDONLY);
+    CHECK(!FDIIsCabinet(h, fd, &ci));
+    _close(fd);
+    snprintf(pathbuf, MAX_PATH, "%s\\", dir);
+    CHECK(FDICopy(h, "msi_mszip.cab", pathbuf, 0, fdi_notify, NULL, NULL));
+    CHECK(fdi_files == 5 && fdi_closed == 4);
+    CHECK(!strcmp(fdi_out[0], "f_big") && fdi_sizes[0] == 100000);
+    CHECK(!strcmp(fdi_out[4], "f_small") && fdi_sizes[4] == 33);
+    CHECK(!FDICopy(h, "no_such.cab", pathbuf, 0, fdi_notify, NULL, NULL));
+    CHECK(erf.fError && erf.erfOper == FDIERROR_CABINET_NOT_FOUND);
+    CHECK(FDIDestroy(h));
+}
+
+/* ------------------------------------------------------------------ main */
+
+int main(int argc, char **argv)
+{
+    GetModuleFileNameA(NULL, selfexe, MAX_PATH);
+    strcpy(dir, selfexe);
+    *strrchr(dir, '\\') = 0;
+    if (argc > 2 && !strcmp(argv[1], "camarker")) {
+        FILE *f = fopen(argv[2], "wb");
+        if (!f) return 1;
+        fputs("marker", f);
+        fclose(f);
+        return 0;
+    }
+    GetTempPathA(MAX_PATH, testdir);
+    strcat(testdir, "msitest");
+    CreateDirectoryA(testdir, NULL);
+    if (argc > 2 && !strcmp(argv[1], "write")) {
+        MsiCloseHandle(write_query_db(argv[2]));
+        return fails;
+    }
+    if (argc > 2 && !strcmp(argv[1], "wixl")) {
+        /* a package from another writer: query it, install it, remove it */
+        MSIHANDLE db;
+        char out[2048], code[64];
+        DWORD n = sizeof code;
+        CHECKR(MsiOpenDatabaseA(argv[2], MSIDBOPEN_READONLY, &db), 0);
+        CHECK(fetch_all(db, "SELECT `File`, `FileName` FROM `File`", out, sizeof out) > 0);
+        CHECK(fetch_all(db, "SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", out, sizeof out) == 1);
+        snprintf(code, sizeof code, "%.38s", out);
+        MsiCloseHandle(db);
+        MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+        CHECKR(MsiInstallProductA(argv[2], NULL), 0);
+        CHECK(MsiQueryProductStateA(code) == INSTALLSTATE_DEFAULT);
+        CHECK(exists("C:\\Program Files\\TitaniaWixl\\hello.txt") || exists("C:\\Program Files (x86)\\TitaniaWixl\\hello.txt"));
+        char buf[64];
+        CHECK(reg_str(HKEY_CURRENT_USER, "Software\\TitaniaWixl", "Greeting", buf, sizeof buf) || reg_str(HKEY_LOCAL_MACHINE, "Software\\TitaniaWixl", "Greeting", buf, sizeof buf));
+        CHECKR(MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+        CHECK(MsiQueryProductStateA(code) == INSTALLSTATE_UNKNOWN);
+        CHECK(!exists("C:\\Program Files\\TitaniaWixl\\hello.txt") && !exists("C:\\Program Files (x86)\\TitaniaWixl\\hello.txt"));
+        printf(fails ? "MSI WIXL FAILED (%d)\n" : "MSI WIXL OK\n", fails);
+        return fails != 0;
+    }
+    char pkg[MAX_PATH], pkg2[MAX_PATH];
+    test_records();
+    test_database();
+    copy_fixture("msi_store.cab");
+    path(pkg, "app.msi");
+    path(pkg2, "app2.msi");
+    write_package(pkg, 0);
+    write_package(pkg2, 1);
+    test_package(pkg);
+    test_install(pkg, pkg2);
+    test_files();
+    test_fdi();
+    CHECKR(MsiCloseAllHandles(), 0);
+    printf(fails ? "MSI FAILED (%d)\n" : "MSI OK\n", fails);
+    return fails != 0;
+}

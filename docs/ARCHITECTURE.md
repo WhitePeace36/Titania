@@ -463,6 +463,32 @@ every start), `DirectX\Version`, `Cryptography\MachineGuid`, and Control Panel d
 The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering and
 `RegNotifyChangeKeyValue` (accepted; notifications are not delivered yet).
 
+### Windows Installer (`src/msi_*.cpp`, `src/cab.cpp`, `src/cabinet.cpp`)
+
+`msi.dll` reads and writes installer databases itself: OLE compound files (v3/v4 read, v3
+written), the string pool, column-major table streams, `_Tables`/`_Columns`/`_Streams`, summary
+information, and an SQL engine (joins with hash indexes, `DISTINCT`, `ORDER BY`, parameters,
+`INSERT`/`UPDATE`/`DELETE`/`CREATE`/`ALTER`/`DROP`, temporary rows and tables). Packages get
+the Property table, system properties (Windows 10 values: `VersionNT` 603, 64-bit folders) and
+the command line; the condition language and formatted strings follow Windows (Wine's tests as
+reference). `InstallExecuteSequence` runs with the standard actions real packages use (AppSearch,
+LaunchConditions, FindRelatedProducts, costing, files from embedded/external cabinets or the
+source tree with Windows' versioning rules, registry, environment, INI, fonts, shortcuts through
+`CLSID_ShellLink`, folders, RemoveExistingProducts, registration). System-changing actions
+queue operations on a script that runs at `InstallFinalize`, interleaved with deferred custom
+actions (no rollback). Custom actions: DLL (Binary table or installed file, `msi.dll` ordinals
+resolve), EXE (four source kinds), set property/directory, error; scripts fail clearly. A package
+whose Binary-table DLL custom actions are all of the other architecture (WiX's x86 CAs under the
+64-bit msiexec) is handed to that architecture's msiexec. Products register in the Windows layout
+(`Classes\Installer\Products`, `UserData\<SID>\Products\...\InstallProperties`, `Uninstall`,
+`UpgradeCodes`, component clients) with the package cached in `C:\windows\Installer`.
+`msiexec.exe` is a builtin program (`src/builtin_programs.cpp`): each prefix has code-less stub PEs
+in `system32` (PE32+) and `SysWOW64` (PE32) whose DOS stub names the builtin entry point, so
+CreateProcess, ShellExecute and existence checks find it; `titania foo.msi` and `--open` run it.
+UI: silent and basic only (no dialog tables); transforms, patches, advertisement, LZX cabinets
+and a custom-action server for mixed-architecture packages are open. `cabinet.dll` has FDI on
+the same cabinet reader (MSZIP through zlib).
+
 ## 11. Networking (`src/ws2_32.cpp`)
 
 A `SOCKET` is the host file descriptor. Everything Winsock defines differently is translated

@@ -654,10 +654,7 @@ int open_file(const char *file)
         f = t;
         if (!l.args.empty()) setenv("TITANIA_RAW_ARGS", u8(l.args).c_str(), 1);
     }
-    if (ends_ci(f, ".msi")) {
-        fprintf(stderr, "titania: %s: Windows Installer packages (.msi) are not supported yet\n", f.c_str());
-        return 2;
-    }
+    /* .msi: main() hands it to msiexec.exe /i */
     const char *argv[] = { self.c_str(), "--", f.c_str(), nullptr };
     execv(self.c_str(), (char *const *)argv);
     fprintf(stderr, "titania: %s: %s\n", self.c_str(), strerror(errno));

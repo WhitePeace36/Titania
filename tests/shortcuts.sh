@@ -2,7 +2,7 @@
 # Desktop integration (src/shortcuts.cpp): shortcuts saved by a Windows program become menu entries
 # with icons when it exits, and go away with the .lnk (deleted or renamed), with the prefix (sweep
 # script), with --remove-shortcuts, and when the runtime is gone; titania --open runs a .lnk's
-# target with its arguments and working directory. Everything under a temporary XDG_DATA_HOME /
+# target with its arguments and working directory, and a .msi in msiexec. Everything under a temporary XDG_DATA_HOME /
 # XDG_CONFIG_HOME. Usage: tests/shortcuts.sh BUILD-DIR (absolute). Prints SHORTCUTS OK.
 B=$1
 TT=$B/titania
@@ -41,10 +41,16 @@ ck "--open runs the target with its arguments" 'printf "%s" "$out" | grep -q "AR
 ck "--open uses the working directory" 'printf "%s" "$out" | grep -q "CWD \[Z:.*work dir\]"'
 out=$("$TT" --open "$S" 2>&1 | head -n 1)
 ck "--open runs a program directly" 'printf "%s" "$out" | grep -q "SHELLLINK OK\|ARGS"'
+# --open (and plain titania) on a Windows Installer package: msiexec /i in the prefix
+if [ -f "$B/tests/msi.exe" ] && "$TT" "$B/tests/msi.exe" write "$T/pkg.msi" >/dev/null 2>&1; then
+    out=$("$TT" --open "$T/pkg.msi" 2>&1); rc=$?
+    ck "--open of a .msi runs msiexec /i" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "msiexec: installing .*pkg.msi"'
+    ck "the prefix has msiexec.exe (64- and 32-bit stubs)" '[ -f "$TITANIA_PREFIX/drive_c/windows/system32/msiexec.exe" ] && [ -f "$TITANIA_PREFIX/drive_c/windows/SysWOW64/msiexec.exe" ]'
+fi
 out=$("$TT" --open "$T/nothing.lnk" 2>&1); rc=$?
 ck "--open of a missing/broken .lnk fails" '[ $rc -ne 0 ] && printf "%s" "$out" | grep -q "not a Windows shortcut"'
 out=$("$TT" --open "$T/x.msi" 2>&1); rc=$?
-ck "--open of a .msi is refused clearly" '[ $rc -ne 0 ] && printf "%s" "$out" | grep -q "not supported yet"'
+ck "--open of a missing .msi fails" '[ $rc -ne 0 ]'
 
 # Startup folder shortcuts are not menu entries; desktop shortcuts are; a document gets xdg-open's icon
 ck "save a Startup shortcut" 'mk "$MENU\\Startup\\Autorun.lnk" "$(win "$S")"'

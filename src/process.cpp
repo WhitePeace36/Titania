@@ -280,6 +280,8 @@ static void prefix_init(void)
     for (int i = 0; ud[i]; i++) { snprintf(buf, sizeof buf, "%s/drive_c/users/%s/%s", tt_prefix, user_name(), ud[i]); mkdirs(buf); }
     extern void tt_fonts_dir_sync(void);
     tt_fonts_dir_sync();
+    extern void tt_builtin_programs_install(const char *prefix);
+    tt_builtin_programs_install(tt_prefix);
 }
 
 /* ------------------------------------------------------------------ environment */
@@ -1152,6 +1154,8 @@ static void *win_main_thread(void *p)
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
     { extern void tt_proclist_register(void); tt_proclist_register(); }
     tt_process_attach_all();
+    extern int (*tt_builtin_program_entry(const void *base))(void);
+    if (int (*builtin)(void) = tt_builtin_program_entry(m->base)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
     if (!m->entry) {
         /* a .NET Framework executable starts in mscoree!_CorExeMain, i.e. the CLR: Titania has none yet */
         const uint8_t *b = (const uint8_t *)m->base;
@@ -1196,8 +1200,15 @@ static void run_in_other_runtime(char **argv, const char *exe)
     snprintf(cand[1], PATH_MAX, "%s/%s", self, TT_64 ? "titania32" : "titania");
     snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "i386" : "x86_64");
     snprintf(cand[3], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "build32" : "build");
+    struct stat me;
+    bool have_me = !stat("/proc/self/exe", &me);
     for (auto &c : cand) {
         if (!c[0] || access(c, X_OK)) continue;
+        /* never this runtime itself: "<dir>/titania" next to the 32-bit runtime is the 32-bit runtime
+         * (build32/titania, <libdir>/titania/i386/titania), and exec'ing it looped forever (bug: a
+         * 32-bit program starting a 64-bit one, such as msiexec.exe, never ran) */
+        struct stat st;
+        if (have_me && !stat(c, &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) continue;
         argv[0] = c;
         execv(c, argv);
     }
@@ -1247,6 +1258,27 @@ int main(int argc, char **argv)
         return 2;
     }
     exe_path = argv[ai];
+    /* a Windows Installer package runs in msiexec.exe (the builtin stub in the prefix's system32) */
+    if (strlen(exe_path) > 4 && !strcasecmp(exe_path + strlen(exe_path) - 4, ".msi") && !access(exe_path, R_OK)) {
+        extern void tt_builtin_programs_install(const char *prefix);
+        const char *p = getenv("TITANIA_PREFIX");
+        char buf[PATH_MAX], stub[PATH_MAX + 64], pkg[PATH_MAX];
+        if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+        mkdirs(p);
+        snprintf(stub, sizeof stub, "%s/drive_c/windows/system32", p);
+        mkdirs(stub);
+        tt_builtin_programs_install(p);
+        snprintf(stub, sizeof stub, "%s/drive_c/windows/system32/msiexec.exe", p);
+        if (!realpath(exe_path, pkg)) snprintf(pkg, sizeof pkg, "%s", exe_path);
+        std::vector<char *> nargv;
+        nargv.push_back(argv[0]); nargv.push_back((char *)"--"); nargv.push_back(stub); nargv.push_back((char *)"/i"); nargv.push_back(pkg);
+        for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
+        nargv.push_back(nullptr);
+        char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+        if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+        fprintf(stderr, "titania: cannot start msiexec for %s\n", exe_path);
+        return 2;
+    }
     if (access(exe_path, R_OK) != 0) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; }
     run_in_other_runtime(argv, exe_path);
     signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */

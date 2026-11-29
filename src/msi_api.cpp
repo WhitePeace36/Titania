@@ -1,0 +1,595 @@
+/*
+ * msi.dll: MSIHANDLEs and the database API (MsiOpenDatabase, views, records, summary information).
+ * Handles are small integers in a process-wide table; each refers to a reference-counted object.
+ */
+#include "msi.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <algorithm>
+
+using namespace msi;
+
+namespace msi {
+
+static pthread_mutex_t handles_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<Obj *> handles(1);
+
+DWORD handle_new(Obj *o)
+{
+    tt::ScopedLock l(handles_lock);
+    o->add_ref();
+    for (size_t i = 1; i < handles.size(); i++) if (!handles[i]) { handles[i] = o; return (DWORD)i; }
+    handles.push_back(o);
+    return (DWORD)handles.size() - 1;
+}
+Obj *handle_get(DWORD h, ObjType t)
+{
+    tt::ScopedLock l(handles_lock);
+    if (!h || h >= handles.size() || !handles[h] || handles[h]->type != t) return nullptr;
+    handles[h]->add_ref();
+    return handles[h];
+}
+bool handle_close(DWORD h)
+{
+    Obj *o;
+    {
+        tt::ScopedLock l(handles_lock);
+        if (!h || h >= handles.size() || !handles[h]) return false;
+        o = handles[h];
+        handles[h] = nullptr;
+    }
+    o->release();
+    return true;
+}
+UINT handle_close_all()
+{
+    std::vector<Obj *> all;
+    {
+        tt::ScopedLock l(handles_lock);
+        for (size_t i = 1; i < handles.size(); i++) if (handles[i]) { all.push_back(handles[i]); handles[i] = nullptr; }
+    }
+    for (Obj *o : all) o->release();
+    return (UINT)all.size();
+}
+
+/* MsiGetLastErrorRecord: per thread */
+static __thread Record *last_error_rec;
+void set_last_error_record(int code, const std::vector<ustr> &args)
+{
+    if (last_error_rec) last_error_rec->release();
+    Record *r = new Record(args.size() + 1);
+    r->f[1] = Field::of(code);
+    for (size_t i = 0; i < args.size(); i++) r->f[i + 2] = Field::of(args[i]);
+    last_error_rec = r;
+}
+
+} // namespace msi
+
+template <class T> static Ptr<T> get(DWORD h, ObjType t) { return Ptr<T>(static_cast<T *>(handle_get(h, t))); }
+
+/* ------------------------------------------------------------------ handles */
+
+static WINAPI UINT tt_MsiCloseHandle(DWORD h)
+{
+    if (!h) return ERROR_SUCCESS;
+    return handle_close(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+static WINAPI UINT tt_MsiCloseAllHandles(void) { return handle_close_all(); }
+static WINAPI DWORD tt_MsiGetLastErrorRecord(void)
+{
+    if (!last_error_rec) return 0;
+    DWORD h = handle_new(last_error_rec);
+    last_error_rec->release();
+    last_error_rec = nullptr;
+    return h;
+}
+
+/* ------------------------------------------------------------------ databases */
+
+static UINT open_database(const ustr &path, const WCHAR *persist, DWORD *ph)
+{
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    *ph = 0;
+    uintptr_t m = (uintptr_t)persist;
+    ustr out;
+    int mode;
+    if (m < 0x10000) {
+        mode = (int)(m & ~(uintptr_t)(16 | 32));   /* MSIDBOPEN_PATCHFILE */
+        if (mode > 4) return ERROR_INVALID_PARAMETER;
+    } else { out = wz(persist); mode = 1; }
+    if (path.empty()) return ERROR_INVALID_PARAMETER;
+    Ptr<Database> db(new Database());
+    UINT r = db->open(path, mode, out);
+    if (r) return r;
+    *ph = handle_new(db.get());
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiOpenDatabaseW(const WCHAR *path, const WCHAR *persist, DWORD *ph)
+{
+    if (!path) return ERROR_INVALID_PARAMETER;
+    return open_database(wz(path), persist, ph);
+}
+static WINAPI UINT tt_MsiOpenDatabaseA(const char *path, const char *persist, DWORD *ph)
+{
+    if (!path) return ERROR_INVALID_PARAMETER;
+    if ((uintptr_t)persist < 0x10000) return open_database(ansi_to_u16(path), (const WCHAR *)persist, ph);
+    ustr p = ansi_to_u16(persist);
+    return open_database(ansi_to_u16(path), wc(p), ph);
+}
+static WINAPI UINT tt_MsiDatabaseCommit(DWORD h)
+{
+    Ptr<Database> db = get<Database>(h, O_DB);
+    if (!db) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock l(db->lock);
+    return db->commit();
+}
+static WINAPI int tt_MsiGetDatabaseState(DWORD h)
+{
+    Ptr<Database> db = get<Database>(h, O_DB);
+    if (!db) return -1;   /* MSIDBSTATE_ERROR */
+    return db->read_only ? 0 : 1;
+}
+
+/* the database of a handle that is a database or a package */
+static Ptr<Database> db_of(DWORD h)
+{
+    Ptr<Database> db = get<Database>(h, O_DB);
+    if (db) return db;
+    Package *p = package_of(h);
+    if (!p) return Ptr<Database>();
+    Ptr<Database> r = ref(package_db(p));
+    package_release(p);
+    return r;
+}
+
+static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
+{
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    *ph = 0;
+    Ptr<Database> db = db_of(hdb);
+    if (!db) return ERROR_INVALID_HANDLE;
+    Ptr<View> v(new View());
+    v->db = db;
+    UINT r;
+    {
+        tt::ScopedLock l(db->lock);
+        r = sql_prepare(db.get(), q, v->q);
+    }
+    if (r) return r;
+    *ph = handle_new(v.get());
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiDatabaseOpenViewW(DWORD hdb, const WCHAR *q, DWORD *ph)
+{
+    if (!q) return E_BAD_QUERY_SYNTAX;
+    return open_view(hdb, wz(q), ph);
+}
+static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
+{
+    if (!q) return E_BAD_QUERY_SYNTAX;
+    return open_view(hdb, ansi_to_u16(q), ph);
+}
+
+/* ------------------------------------------------------------------ views */
+
+static WINAPI UINT tt_MsiViewExecute(DWORD hv, DWORD hrec)
+{
+    Ptr<View> v = get<View>(hv, O_VIEW);
+    if (!v) return ERROR_INVALID_HANDLE;
+    Ptr<Record> params;
+    if (hrec) { params = get<Record>(hrec, O_RECORD); if (!params) return ERROR_INVALID_HANDLE; }
+    v->results.clear();
+    v->pos = 0;
+    UINT r = sql_execute(v->db.get(), *v->q, params.get(), &v->results);
+    v->executed = r == ERROR_SUCCESS;
+    return r ? (UINT)E_FUNCTION_FAILED : (UINT)ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
+{
+    if (!phrec) return ERROR_INVALID_PARAMETER;
+    *phrec = 0;
+    Ptr<View> v = get<View>(hv, O_VIEW);
+    if (!v) return ERROR_INVALID_HANDLE;
+    if (!v->executed) return E_FUNCTION_FAILED;
+    if (v->pos >= v->results.size()) return ERROR_NO_MORE_ITEMS;
+    *phrec = handle_new(v->results[v->pos++].get());
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiViewClose(DWORD hv)
+{
+    Ptr<View> v = get<View>(hv, O_VIEW);
+    if (!v) return ERROR_INVALID_HANDLE;
+    v->results.clear();
+    v->pos = 0;
+    v->executed = false;
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
+{
+    if (!phrec) return ERROR_INVALID_PARAMETER;
+    *phrec = 0;
+    if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
+    Ptr<View> v = get<View>(hv, O_VIEW);
+    if (!v) return ERROR_INVALID_HANDLE;
+    std::vector<ustr> names, types;
+    {
+        tt::ScopedLock l(v->db->lock);
+        if (!sql_columns(v->db.get(), *v->q, names, types)) return E_FUNCTION_FAILED;
+    }
+    Ptr<Record> r(new Record(names.size()));
+    for (size_t i = 0; i < names.size(); i++) r->f[i + 1] = Field::of(kind == 0 ? names[i] : types[i]);
+    *phrec = handle_new(r.get());
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
+{
+    Ptr<View> v = get<View>(hv, O_VIEW);
+    if (!v) return ERROR_INVALID_HANDLE;
+    Ptr<Record> rec = get<Record>(hrec, O_RECORD);
+    if (!rec) return ERROR_INVALID_HANDLE;
+    if (mode < -1 || mode > 11) return ERROR_INVALID_DATA;
+    if ((mode == 0 || mode == 2) && !rec->row) return E_FUNCTION_FAILED;   /* not a fetched record */
+    return view_modify(v.get(), mode, rec.get());
+}
+static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
+{
+    if (!len) return -3;   /* MSIDBERROR_INVALIDARG */
+    Ptr<View> v = get<View>(hv, O_VIEW);
+    if (!v) return -2;     /* MSIDBERROR_FUNCTIONERROR */
+    if (copy_out_w(ustr(), buf, len) == ERROR_MORE_DATA) return -1;   /* MSIDBERROR_MOREDATA */
+    return 0;              /* MSIDBERROR_NOERROR */
+}
+static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
+{
+    if (!len) return -3;
+    Ptr<View> v = get<View>(hv, O_VIEW);
+    if (!v) return -2;
+    if (copy_out_a(ustr(), buf, len) == ERROR_MORE_DATA) return -1;
+    return 0;
+}
+
+static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
+{
+    if (!phrec) return ERROR_INVALID_PARAMETER;
+    *phrec = 0;
+    Ptr<Database> db = db_of(hdb);
+    if (!db) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock l(db->lock);
+    Table *t = db->table(table);
+    if (!t) return E_INVALID_TABLE;
+    Ptr<Record> r(new Record(t->nkeys()));
+    r->f[0] = Field::of(table);
+    UINT k = 1;
+    for (auto &c : t->cols) if (c.type & T_KEY) r->f[k++] = Field::of(c.name);
+    *phrec = handle_new(r.get());
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysW(DWORD hdb, const WCHAR *table, DWORD *phrec)
+{
+    if (!table) return ERROR_INVALID_PARAMETER;
+    return primary_keys(hdb, wz(table), phrec);
+}
+static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysA(DWORD hdb, const char *table, DWORD *phrec)
+{
+    if (!table) return ERROR_INVALID_PARAMETER;
+    return primary_keys(hdb, ansi_to_u16(table), phrec);
+}
+/* MSICONDITION: FALSE 0, TRUE 1, NONE 2, ERROR 3 */
+static int table_persistent(DWORD hdb, const ustr &table)
+{
+    Ptr<Database> db = db_of(hdb);
+    if (!db) return 3;
+    tt::ScopedLock l(db->lock);
+    Table *t = db->table(table);
+    if (!t) return 2;
+    return t->temporary ? 0 : 1;
+}
+static WINAPI int tt_MsiDatabaseIsTablePersistentW(DWORD hdb, const WCHAR *table) { return table ? table_persistent(hdb, wz(table)) : 3; }
+static WINAPI int tt_MsiDatabaseIsTablePersistentA(DWORD hdb, const char *table) { return table ? table_persistent(hdb, ansi_to_u16(table)) : 3; }
+
+/* MsiDatabaseApplyTransform: transforms are not supported yet; an honest failure */
+static WINAPI UINT tt_MsiDatabaseApplyTransformW(DWORD hdb, const WCHAR *path, int cond)
+{
+    Ptr<Database> db = db_of(hdb);
+    if (!db) return ERROR_INVALID_HANDLE;
+    TT_FIXME("msi: transforms (.mst) are not supported yet\n");
+    return E_INSTALL_TRANSFORM_FAILURE;
+}
+static WINAPI UINT tt_MsiDatabaseApplyTransformA(DWORD hdb, const char *path, int cond) { return tt_MsiDatabaseApplyTransformW(hdb, nullptr, cond); }
+
+/* ------------------------------------------------------------------ records */
+
+static WINAPI DWORD tt_MsiCreateRecord(UINT n)
+{
+    if (n > 65535) return 0;
+    Ptr<Record> r(new Record(n));
+    return handle_new(r.get());
+}
+static WINAPI UINT tt_MsiRecordGetFieldCount(DWORD h)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    return r ? r->count() : (UINT)-1;
+}
+static WINAPI int tt_MsiRecordGetInteger(DWORD h, UINT i)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r || !r->in(i)) return NULLINT;
+    return r->f[i].integer();
+}
+static WINAPI UINT tt_MsiRecordSetInteger(DWORD h, UINT i, int v)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r) return ERROR_INVALID_HANDLE;
+    if (!r->in(i)) return ERROR_INVALID_PARAMETER;
+    r->f[i] = Field::of(v);
+    return ERROR_SUCCESS;
+}
+static UINT record_string(DWORD h, UINT i, ustr &s)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r) return ERROR_INVALID_HANDLE;
+    if (r->in(i) && r->f[i].k == Field::STREAM) return 1804;   /* ERROR_INVALID_DATATYPE */
+    s = r->str(i);
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiRecordGetStringW(DWORD h, UINT i, WCHAR *buf, DWORD *len)
+{
+    ustr s;
+    UINT e = record_string(h, i, s);
+    if (e) return e;
+    return copy_out_w(s, buf, len);
+}
+static WINAPI UINT tt_MsiRecordGetStringA(DWORD h, UINT i, char *buf, DWORD *len)
+{
+    ustr s;
+    UINT e = record_string(h, i, s);
+    if (e) return e;
+    return copy_out_a(s, buf, len);
+}
+static UINT record_set_string(DWORD h, UINT i, const ustr &s)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r) return ERROR_INVALID_HANDLE;
+    if (!r->in(i)) return ERROR_INVALID_PARAMETER;
+    r->f[i] = Field::of(s);
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiRecordSetStringW(DWORD h, UINT i, const WCHAR *s) { return record_set_string(h, i, wz(s)); }
+static WINAPI UINT tt_MsiRecordSetStringA(DWORD h, UINT i, const char *s) { return record_set_string(h, i, ansi_to_u16(s)); }
+static WINAPI BOOL tt_MsiRecordIsNull(DWORD h, UINT i)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r) return FALSE;
+    return r->null(i);
+}
+static WINAPI UINT tt_MsiRecordClearData(DWORD h)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r) return ERROR_INVALID_HANDLE;
+    for (auto &f : r->f) f = Field();
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiRecordDataSize(DWORD h, UINT i)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r || !r->in(i)) return 0;
+    const Field &f = r->f[i];
+    switch (f.k) {
+    case Field::INT: return sizeof(int);
+    case Field::STR: return (UINT)f.s.size();
+    case Field::STREAM: return f.blob ? (UINT)f.blob->data.size() : 0;
+    default: return 0;
+    }
+}
+static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len)
+{
+    if (!len) return ERROR_INVALID_PARAMETER;
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r) return ERROR_INVALID_HANDLE;
+    if (!r->in(i)) return ERROR_INVALID_PARAMETER;
+    Field &f = r->f[i];
+    if (f.null()) { *len = 0; return ERROR_SUCCESS; }   /* Windows: an empty field reads as nothing */
+    if (f.k != Field::STREAM || !f.blob) return 1804;      /* ERROR_INVALID_DATATYPE */
+    size_t total = f.blob->data.size();
+    if (!buf) { *len = (DWORD)(total - std::min(total, f.rpos)); return ERROR_SUCCESS; }
+    size_t n = std::min<size_t>(*len, total - std::min(total, f.rpos));
+    memcpy(buf, f.blob->data.data() + f.rpos, n);
+    f.rpos += n;
+    *len = (DWORD)n;
+    return ERROR_SUCCESS;
+}
+static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
+{
+    Ptr<Record> r = get<Record>(h, O_RECORD);
+    if (!r) return ERROR_INVALID_HANDLE;
+    if (!r->in(i)) return ERROR_INVALID_PARAMETER;
+    if (reset) {
+        if (r->f[i].k != Field::STREAM) return ERROR_INVALID_PARAMETER;
+        r->f[i].rpos = 0;
+        return ERROR_SUCCESS;
+    }
+    int fd = upath ? open(upath, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd < 0) return ERROR_FILE_NOT_FOUND;
+    auto b = std::make_shared<Blob>();
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0) b->data.insert(b->data.end(), buf, buf + n);
+    close(fd);
+    Field f; f.k = Field::STREAM; f.blob = b;
+    r->f[i] = f;
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiRecordSetStreamW(DWORD h, UINT i, const WCHAR *path)
+{
+    if (!path) return record_set_stream(h, i, nullptr, true);
+    char *u = tt_win_to_unix(u8(wz(path)).c_str());
+    UINT r = record_set_stream(h, i, u, false);
+    free(u);
+    return r;
+}
+static WINAPI UINT tt_MsiRecordSetStreamA(DWORD h, UINT i, const char *path)
+{
+    if (!path) return record_set_stream(h, i, nullptr, true);
+    ustr w = ansi_to_u16(path);
+    return tt_MsiRecordSetStreamW(h, i, wc(w));
+}
+static WINAPI UINT tt_MsiFormatRecordW(DWORD hinst, DWORD hrec, WCHAR *buf, DWORD *len)
+{
+    Ptr<Record> r = get<Record>(hrec, O_RECORD);
+    if (!r) return ERROR_INVALID_HANDLE;
+    Package *p = hinst ? package_of(hinst) : nullptr;
+    if (hinst && !p) return ERROR_INVALID_HANDLE;
+    ustr s = format_record(p, *r.get());
+    if (p) package_release(p);
+    if (buf && !len) return ERROR_INVALID_PARAMETER;
+    return copy_out_w(s, buf, len);
+}
+static WINAPI UINT tt_MsiFormatRecordA(DWORD hinst, DWORD hrec, char *buf, DWORD *len)
+{
+    Ptr<Record> r = get<Record>(hrec, O_RECORD);
+    if (!r) return ERROR_INVALID_HANDLE;
+    Package *p = hinst ? package_of(hinst) : nullptr;
+    if (hinst && !p) return ERROR_INVALID_HANDLE;
+    ustr s = format_record(p, *r.get());
+    if (p) package_release(p);
+    if (buf && !len) return ERROR_INVALID_PARAMETER;
+    return copy_out_a(s, buf, len);
+}
+
+/* ------------------------------------------------------------------ summary information */
+
+/* the type each standard property must have */
+static UINT suminfo_type(UINT pid)
+{
+    switch (pid) {
+    case 1: return 2;                              /* PID_CODEPAGE: VT_I2 */
+    case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 18: return 30;   /* VT_LPSTR */
+    case 10: case 11: case 12: case 13: return 64;   /* PID_EDITTIME..PID_LASTSAVE_DTM: VT_FILETIME */
+    case 14: case 15: case 16: case 19: return 3;    /* VT_I4 */
+    default: return 0;
+    }
+}
+
+static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
+{
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    *ph = 0;
+    Ptr<SumInfoObj> s(new SumInfoObj());
+    s->updates = updates;
+    if (hdb) {
+        Ptr<Database> db = db_of(hdb);
+        if (!db) return ERROR_INVALID_HANDLE;
+        tt::ScopedLock l(db->lock);
+        if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
+        s->db = db;
+        s->si = updates ? std::make_shared<SummaryInfo>(*db->suminfo) : db->suminfo;
+    } else {
+        if (path.empty()) return ERROR_INVALID_PARAMETER;
+        Ptr<Database> db(new Database());
+        UINT r = db->open(path, updates ? 1 : 0, ustr());
+        if (r) return r;
+        s->db = db;
+        s->si = std::make_shared<SummaryInfo>(*db->suminfo);
+        s->path = db->unix_path;
+    }
+    *ph = handle_new(s.get());
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UINT updates, DWORD *ph) { return get_suminfo(hdb, wz(path), updates, ph); }
+static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UINT updates, DWORD *ph) { return get_suminfo(hdb, ansi_to_u16(path), updates, ph); }
+static WINAPI UINT tt_MsiSummaryInfoGetPropertyCount(DWORD h, UINT *count)
+{
+    Ptr<SumInfoObj> s = get<SumInfoObj>(h, O_SUMINFO);
+    if (!s) return ERROR_INVALID_HANDLE;
+    if (count) *count = (UINT)s->si->props.size();
+    return ERROR_SUCCESS;
+}
+struct FILETIME_ { DWORD lo, hi; };
+static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, ustr *s, bool &is_str)
+{
+    is_str = false;
+    Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
+    if (!si) return ERROR_INVALID_HANDLE;
+    auto it = si->si->props.find(pid);
+    UINT t = it == si->si->props.end() ? 0 : it->second.type;
+    if (type) *type = t;
+    if (t == 2 || t == 3) { if (iv) *iv = it->second.i; }
+    else if (t == 64) { if (ft) { ft->lo = (DWORD)it->second.ft; ft->hi = (DWORD)(it->second.ft >> 32); } }
+    else if (t == 30) { is_str = true; *s = si->si->str(pid); }
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiSummaryInfoGetPropertyW(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, WCHAR *buf, DWORD *len)
+{
+    ustr s; bool str;
+    UINT r = suminfo_get(h, pid, type, iv, ft, &s, str);
+    if (r || !str) return r;
+    return copy_out_w(s, buf, len);
+}
+static WINAPI UINT tt_MsiSummaryInfoGetPropertyA(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, char *buf, DWORD *len)
+{
+    ustr s; bool str;
+    UINT r = suminfo_get(h, pid, type, iv, ft, &s, str);
+    if (r || !str) return r;
+    return copy_out_a(s, buf, len);
+}
+static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *ft, const ustr *s)
+{
+    Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
+    if (!si) return ERROR_INVALID_HANDLE;
+    UINT want = suminfo_type(pid);
+    if (!want) return E_UNKNOWN_PROPERTY;
+    if (type == 0x1E /* VT_LPSTR */ && want == 30) {}
+    else if (type != want) return E_DATATYPE_MISMATCH;
+    if (want == 64 && !ft) return ERROR_INVALID_PARAMETER;
+    if (want == 30 && !s) return ERROR_INVALID_PARAMETER;
+    if (!si->updates) return E_FUNCTION_FAILED;
+    SummaryInfo::Prop p;
+    p.type = want;
+    if (want == 2 || want == 3) p.i = want == 2 ? (int16_t)iv : iv;
+    else if (want == 64) p.ft = ft->lo | (uint64_t)ft->hi << 32;
+    else {
+        auto cp = si->si->props.find(1);
+        p.s = cp_encode(*s, cp != si->si->props.end() ? (UINT)(uint16_t)cp->second.i : 0);
+    }
+    si->si->props[pid] = p;
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiSummaryInfoSetPropertyW(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const WCHAR *s)
+{
+    ustr v = wz(s);
+    return suminfo_set(h, pid, type, iv, ft, s ? &v : nullptr);
+}
+static WINAPI UINT tt_MsiSummaryInfoSetPropertyA(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const char *s)
+{
+    ustr v = ansi_to_u16(s);
+    return suminfo_set(h, pid, type, iv, ft, s ? &v : nullptr);
+}
+static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
+{
+    Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
+    if (!si) return ERROR_INVALID_HANDLE;
+    if (!si->updates) return E_FUNCTION_FAILED;
+    Database *db = si->db.get();
+    tt::ScopedLock l(db->lock);
+    if (db->read_only) return E_FUNCTION_FAILED;
+    *db->suminfo = *si->si;
+    db->dirty = true;
+    if (!si->path.empty()) return db->commit();   /* opened by path: written now */
+    return ERROR_SUCCESS;
+}
+
+TT_EXPORTS("msi", msi_db,
+    TT_X(MsiCloseHandle), TT_X(MsiCloseAllHandles), TT_X(MsiGetLastErrorRecord),
+    TT_X(MsiOpenDatabaseW), TT_X(MsiOpenDatabaseA), TT_X(MsiDatabaseCommit), TT_X(MsiGetDatabaseState),
+    TT_X(MsiDatabaseOpenViewW), TT_X(MsiDatabaseOpenViewA), TT_X(MsiViewExecute), TT_X(MsiViewFetch), TT_X(MsiViewClose),
+    TT_X(MsiViewGetColumnInfo), TT_X(MsiViewModify), TT_X(MsiViewGetErrorW), TT_X(MsiViewGetErrorA),
+    TT_X(MsiDatabaseGetPrimaryKeysW), TT_X(MsiDatabaseGetPrimaryKeysA), TT_X(MsiDatabaseIsTablePersistentW), TT_X(MsiDatabaseIsTablePersistentA),
+    TT_X(MsiDatabaseApplyTransformW), TT_X(MsiDatabaseApplyTransformA),
+    TT_X(MsiCreateRecord), TT_X(MsiRecordGetFieldCount), TT_X(MsiRecordGetInteger), TT_X(MsiRecordSetInteger),
+    TT_X(MsiRecordGetStringW), TT_X(MsiRecordGetStringA), TT_X(MsiRecordSetStringW), TT_X(MsiRecordSetStringA),
+    TT_X(MsiRecordIsNull), TT_X(MsiRecordClearData), TT_X(MsiRecordDataSize), TT_X(MsiRecordReadStream),
+    TT_X(MsiRecordSetStreamW), TT_X(MsiRecordSetStreamA), TT_X(MsiFormatRecordW), TT_X(MsiFormatRecordA),
+    TT_X(MsiGetSummaryInformationW), TT_X(MsiGetSummaryInformationA), TT_X(MsiSummaryInfoGetPropertyCount),
+    TT_X(MsiSummaryInfoGetPropertyW), TT_X(MsiSummaryInfoGetPropertyA), TT_X(MsiSummaryInfoSetPropertyW), TT_X(MsiSummaryInfoSetPropertyA),
+    TT_X(MsiSummaryInfoPersist))
