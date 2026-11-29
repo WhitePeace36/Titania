@@ -293,6 +293,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         if (damage && (ww->surf_w == w && ww->surf_h == h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
         else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
         wl_surface_commit(ww->surface);
+        tt_milestone(TT_MS_FRAME_GDI, "frame (GDI)");
     }
     tt_wl_unlock();
     flush();
@@ -412,6 +413,7 @@ static void create_surfaces(struct tt_wl_window *ww)
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
     if (ww->win && ww->win->title) { char *t = tt_w2u(ww->win->title, -1); xdg_toplevel_set_title(ww->top, t); free(t); }
+    tt_milestone(TT_MS_WINDOW, "window");
     if (!ww->resizable) { xdg_toplevel_set_min_size(ww->top, ww->app_w, ww->app_h); xdg_toplevel_set_max_size(ww->top, ww->app_w, ww->app_h); }
     if (ww->fullscreen) {
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);

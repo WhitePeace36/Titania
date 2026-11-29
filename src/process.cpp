@@ -58,6 +58,15 @@ void tt_log(const char *fmt, ...)
     if (write(log_fd >= 0 ? log_fd : 2, out, m) < 0) {}
 }
 
+void tt_milestone(int kind, const char *what)
+{
+    static int enabled = -1;
+    static int seen[TT_MS_COUNT];
+    if (enabled < 0) { const char *e = getenv("TITANIA_MILESTONES"); enabled = e && *e && strcmp(e, "0"); }
+    if (!enabled || kind < 0 || kind >= TT_MS_COUNT || __atomic_exchange_n(&seen[kind], 1, __ATOMIC_RELAXED)) return;
+    tt_log("milestone: %s\n", what);
+}
+
 int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
 {
     return (int)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);

@@ -621,6 +621,10 @@ DWORD tt_errno_to_win(int e);
 
 /* ---- misc ---- */
 void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* TITANIA_MILESTONES=1: logs "milestone: <what>" the first time each kind of progress happens (a
+ * window mapped, a frame presented by GDI/GL), for gen/corpus.sh; free otherwise */
+enum { TT_MS_WINDOW, TT_MS_FRAME_GDI, TT_MS_FRAME_GL, TT_MS_COUNT };
+void tt_milestone(int kind, const char *what);
 #define TT_TRACE(...) do { if (tt_debug) tt_log(__VA_ARGS__); } while (0)
 #define TT_FIXME(...) do { static int once_; if (!once_++) tt_log("fixme: " __VA_ARGS__); } while (0)
 uint64_t tt_monotonic_100ns(void);

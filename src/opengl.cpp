@@ -346,6 +346,7 @@ static BOOL swap_buffers(HDC dc)
     if (s->frame_pending) wait_frame(s);
     if (s->interval > 0) s->frame_pending = tt_wl_content_frame(s->ww, &s->frame_flag);
     BOOL ok = h_eglSwapBuffers(dpy, s->surf);
+    if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     pthread_mutex_lock(&gl_lock);
     track_size(s);   /* the next frame gets the new size */
     pthread_mutex_unlock(&gl_lock);
