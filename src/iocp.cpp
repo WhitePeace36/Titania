@@ -160,7 +160,9 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 /* ================================================================== async transfers */
 
 namespace {
-struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; };
+typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
+struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1;
+                 completion_t apc = nullptr; tt_thread *thread = nullptr; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
 
@@ -188,6 +190,40 @@ DWORD accept_client(pending *p)
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) return 0xC0000185;
     }
 }
+struct ex_apc { completion_t fn; DWORD err, bytes; void *ov; };
+WINAPI void ex_apc_thunk(ULONG_PTR a) { ex_apc *x = (ex_apc *)a; ex_apc c = *x; free(x); c.fn(c.err, c.bytes, c.ov); }
+/* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC to the issuing thread; otherwise the usual completion */
+void complete_pending(pending *p, DWORD status, DWORD bytes)
+{
+    if (p->apc && p->thread) {
+        p->ov->InternalHigh = bytes;
+        __atomic_store_n(&p->ov->Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
+        syscall(SYS_futex, (uint32_t *)&p->ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+        ex_apc *a = (ex_apc *)malloc(sizeof *a);
+        a->fn = p->apc; a->err = status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = p->ov;
+        tt_queue_apc(p->thread, ex_apc_thunk, (ULONG_PTR)a);
+    } else tt_overlapped_complete(p->o, p->ov, status, bytes, false);
+}
+/* io_uring readiness (uring.cpp): the fd is ready, transfer without blocking */
+bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
+{
+    pending *p = (pending *)ctx;
+    if (p->listen_fd >= 0) {
+        int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (c >= 0) { p->o->u.file.fd = c; *status = 0; *bytes = 0; return true; }
+        if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) return false;
+        *status = 0xC0000185; return true;
+    }
+    int fd = p->o->u.file.fd;
+    if (revents & POLLNVAL) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
+    int fl = fcntl(fd, F_GETFL); bool nb = fl & O_NONBLOCK;
+    if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    bool done = transfer(fd, p, status, bytes);
+    if (!nb) fcntl(fd, F_SETFL, fl);
+    if (!done && (revents & (POLLERR | POLLHUP)) && !p->write) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
+    return done;
+}
+void uring_done(void *ctx) { pending *p = (pending *)ctx; delete p; }
 void *worker(void *arg)
 {
     pending *p = (pending *)arg;
@@ -206,7 +242,7 @@ void *worker(void *arg)
         if (done) break;
     }
     { tt::ScopedLock l(pend_lock); for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; } }
-    tt_overlapped_complete(p->o, p->ov, status, bytes, false);
+    complete_pending(p, status, bytes);
     close(p->cancel);
     tt_object_release(p->o);
     delete p;
@@ -216,10 +252,15 @@ void *worker(void *arg)
 
 /* ReadFile/WriteFile with an OVERLAPPED on a non-seekable fd of an overlapped handle.
  * Returns 1 (completed now), 0 (failed now: error set), -1 (pending: ERROR_IO_PENDING set). */
-extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done)
+extern bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
+                          bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx);
+extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov);
+/* apc: ReadFileEx/WriteFileEx's completion routine (queued to this thread instead of the event/port) */
+extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     pending probe = { o, ov, buf, n, write, -1, h };
+    probe.apc = apc; probe.thread = apc ? tt_current() : nullptr;
     struct pollfd pf = { o->u.file.fd, (short)(write ? POLLOUT : POLLIN), 0 };
     if (poll(&pf, 1, 0) == 1) {
         int fl = fcntl(pf.fd, F_GETFL); bool nb = fl & O_NONBLOCK;
@@ -229,10 +270,21 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (!nb) fcntl(pf.fd, F_SETFL, fl);
         if (fin) {
             if (done) *done = bytes;
+            if (apc) { if (status) { tt_set_last_error(status_to_error(status)); return 0; } complete_pending(&probe, 0, bytes); return 1; }
             tt_overlapped_complete(o, ov, status, bytes, status == 0);
             if (status) { tt_set_last_error(status_to_error(status)); return 0; }
             return 1;
         }
+    }
+    /* not ready: poll on io_uring (no thread), else a worker thread */
+    {
+        pending *u = new pending(probe);
+        if (tt_uring_poll(h, o, ov, o->u.file.fd, (short)(write ? POLLOUT : POLLIN), apc, uring_ready, uring_done, u)) {
+            if (done) *done = 0;
+            tt_set_last_error(997 /* ERROR_IO_PENDING */);
+            return -1;
+        }
+        delete u;
     }
     pending *p = new pending(probe);
     p->cancel = eventfd(0, EFD_CLOEXEC);
@@ -259,6 +311,11 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
 extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_fd)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    {
+        pending *u = new pending{ o, ov, NULL, 0, false, -1, h, listen_fd };
+        if (tt_uring_poll(h, o, ov, listen_fd, POLLIN, nullptr, uring_ready, uring_done, u)) return true;
+        delete u;
+    }
     pending *p = new pending{ o, ov, NULL, 0, false, eventfd(0, EFD_CLOEXEC), h, listen_fd };
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
@@ -282,7 +339,7 @@ static bool cancel_matching(HANDLE h, tt_object *o, OVERLAPPED_ *ov)
         if ((p->o == o || p->h == h) && (!ov || p->ov == ov)) { uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true; }
     return any;
 }
-void tt_async_cancel_all(HANDLE h, tt_object *o) { cancel_matching(h, o, NULL); }
+void tt_async_cancel_all(HANDLE h, tt_object *o) { cancel_matching(h, o, NULL); tt_uring_cancel(h, o, NULL); }
 static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
 {
     tt::Ref o = tt::handle(h, 0);

@@ -39,6 +39,11 @@ namespace {
 struct op {
     tt_object *o; OVERLAPPED_ *ov; HANDLE h; DWORD n; bool write;
     completion_t apc; tt_thread *thread;
+    /* readiness requests (pipes, devices: tt_uring_poll): poll, then ready() transfers */
+    int fd = -1; short events = 0;
+    bool (*ready)(void *ctx, int revents, DWORD *status, DWORD *bytes) = nullptr;
+    void (*done)(void *ctx) = nullptr;
+    void *ctx = nullptr;
 };
 struct ring {
     int fd = -1;
@@ -85,7 +90,7 @@ int setup_locked(void)
 }
 
 /* lock held: queue one SQE and submit it */
-bool submit_locked(uint8_t opcode, int fd, void *addr, unsigned len, uint64_t off, uint64_t user)
+bool submit_locked(uint8_t opcode, int fd, void *addr, unsigned len, uint64_t off, uint64_t user, unsigned poll_events = 0)
 {
     unsigned tail = *R.sq_tail;
     if (tail - __atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) >= R.sq_entries) return false;   /* cannot happen: submitted at once */
@@ -93,6 +98,7 @@ bool submit_locked(uint8_t opcode, int fd, void *addr, unsigned len, uint64_t of
     io_uring_sqe *s = &R.sqes[idx];
     memset(s, 0, sizeof *s);
     s->opcode = opcode; s->fd = fd; s->addr = (uint64_t)(uintptr_t)addr; s->len = len; s->off = off; s->user_data = user;
+    if (opcode == IORING_OP_POLL_ADD) s->poll32_events = poll_events;
     R.sq_array[idx] = idx;
     __atomic_store_n(R.sq_tail, tail + 1, __ATOMIC_RELEASE);
     for (;;) {
@@ -111,6 +117,7 @@ DWORD status_to_error(DWORD st)
     return conv ? conv((LONG)st) : 31;
 }
 
+tt_thread *tt_current_or_null(void) { return tt_thread_has_teb() ? tt_current() : NULL; }
 struct apc_data { completion_t fn; DWORD err, bytes; void *ov; };
 WINAPI void apc_thunk(ULONG_PTR p)
 {
@@ -122,12 +129,12 @@ WINAPI void apc_thunk(ULONG_PTR p)
 
 void finish(op *x, DWORD status, DWORD bytes)
 {
-    if (x->apc) {   /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC; hEvent belongs to the program */
+    if (x->apc && x->thread) {   /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC; hEvent belongs to the program */
         x->ov->InternalHigh = bytes;
         __atomic_store_n(&x->ov->Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
         syscall(SYS_futex, (uint32_t *)&x->ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
         apc_data *a = (apc_data *)malloc(sizeof *a);
-        a->fn = x->apc; a->err = status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;
+        a->fn = x->apc; a->err = status == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;
         tt_queue_apc(x->thread, apc_thunk, (ULONG_PTR)a);
     } else tt_overlapped_complete(x->o, x->ov, status, bytes, false);
 }
@@ -148,6 +155,28 @@ void *tt_uring_reaper(void *)
             __atomic_store_n(R.cq_head, head + 1, __ATOMIC_RELEASE);
             op *x = (op *)(uintptr_t)c.user_data;
             if (!x) continue;   /* an ASYNC_CANCEL's own completion */
+            if (x->ready) {   /* a readiness request: transfer now, or poll again */
+                DWORD status = ST_CANCELLED, bytes = 0;
+                bool fin = true;
+                if (c.res >= 0) fin = x->ready(x->ctx, c.res, &status, &bytes);
+                else if (c.res != -ECANCELED && c.res != -EINTR) status = 0xC0000185;   /* STATUS_IO_DEVICE_ERROR */
+                if (!fin) {
+                    tt::ScopedLock l(lock);
+                    bool still = false;
+                    for (op *y : pending) if (y == x) still = true;
+                    if (still && submit_locked(IORING_OP_POLL_ADD, x->fd, NULL, 0, 0, (uint64_t)(uintptr_t)x, (unsigned)x->events)) continue;
+                    status = ST_CANCELLED;   /* cancelled while it was being serviced */
+                }
+                {
+                    tt::ScopedLock l(lock);
+                    for (size_t i = 0; i < pending.size(); i++) if (pending[i] == x) { pending[i] = pending.back(); pending.pop_back(); break; }
+                }
+                finish(x, status, bytes);
+                if (x->done) x->done(x->ctx);
+                tt_object_release(x->o);
+                delete x;
+                continue;
+            }
             {
                 tt::ScopedLock l(lock);
                 for (size_t i = 0; i < pending.size(); i++) if (pending[i] == x) { pending[i] = pending.back(); pending.pop_back(); break; }
@@ -220,6 +249,33 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     if (done) *done = 0;
     tt_set_last_error(997 /* ERROR_IO_PENDING */);
     return -1;
+}
+
+/* A request on a non-seekable fd (pipe, device, a listening socket) that is not ready yet: a
+ * one-shot IORING_OP_POLL_ADD instead of a thread per operation. When the fd is ready the reaper
+ * calls ready(), which transfers (non-blocking) and returns false if another reader got there
+ * first; then it polls again. done(ctx) runs after the completion. false: no io_uring. */
+bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
+                   bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx)
+{
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) {
+        tt::ScopedLock l(lock);
+        if (setup_locked() < 0) return false;
+    }
+    OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    op *x = new op{ o, ov, h, 0, false, apc, tt_current_or_null() };
+    x->fd = fd; x->events = events; x->ready = ready; x->done = done; x->ctx = ctx;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    tt::ScopedLock l(lock);
+    pending.push_back(x);
+    if (!submit_locked(IORING_OP_POLL_ADD, fd, NULL, 0, 0, (uint64_t)(uintptr_t)x, (unsigned)events)) {
+        pending.pop_back();
+        tt_object_release(o); delete x;
+        return false;
+    }
+    return true;
 }
 
 /* CancelIo/CancelIoEx: true if a pending request of the handle (or object) matched */

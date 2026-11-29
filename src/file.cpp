@@ -178,9 +178,9 @@ static tt::Ref file_handle(HANDLE h)
  * offset and still complete through the OVERLAPPED (event, completion port); pipes, sockets and
  * devices of handles opened with FILE_FLAG_OVERLAPPED go through tt_async_io and may pend. Without
  * FILE_FLAG_OVERLAPPED an OVERLAPPED only carries the offset and event: the call is synchronous. */
-extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done);
 /* uring.cpp: seekable files of overlapped handles; -2 when io_uring is unavailable */
 typedef void (WINAPI *io_completion_t)(DWORD, DWORD, void *);
+extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc = nullptr);
 extern int tt_uring_file_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc);
 static bool seekable(int fd) { return lseek(fd, 0, SEEK_CUR) >= 0; }
 static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov)
@@ -253,13 +253,27 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     if (!o) return FALSE;
     int fd = o->u.file.fd;
     bool file = fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.pipe && !o->u.file.append && seekable(fd);
-    if (!file) {   /* pipes, sockets, devices: as before (a transfer that pends reports at once; TODO) */
+    DWORD last = tt_get_last_error();
+    if (!file && !o->u.file.sock && !o->u.file.hid && fd >= 0) {
+        if (o->u.file.overlapped && fd > 2) {   /* pipes, devices: pend without a thread, the routine as an APC */
+            int u = tt_async_io(h, o.get(), ov, b, n, write, NULL, cb);
+            if (u == 0) return FALSE;
+            tt_set_last_error(last);
+            return TRUE;
+        }
+        DWORD r = 0;   /* a synchronous handle: the transfer now, the routine as an APC */
+        BOOL ok = write ? tt_WriteFile(h, b, n, &r, NULL) : tt_ReadFile(h, b, n, &r, NULL);
+        if (!ok) return FALSE;
+        ov->Internal = 0; ov->InternalHigh = r;
+        queue_ex_apc(cb, 0, r, ov);
+        return TRUE;
+    }
+    if (!file) {   /* sockets and HID devices: as before */
         DWORD r = 0;
         BOOL ok = write ? tt_WriteFile(h, b, n, &r, ov) : tt_ReadFile(h, b, n, &r, ov);
         cb(ok ? 0 : tt_get_last_error(), r, ov);
         return ok;
     }
-    DWORD last = tt_get_last_error();
     if (o->u.file.overlapped) {
         int u = tt_uring_file_io(h, o.get(), ov, b, n, write, NULL, (io_completion_t)cb);
         if (u == 1 || u == -1) { tt_set_last_error(last); return TRUE; }

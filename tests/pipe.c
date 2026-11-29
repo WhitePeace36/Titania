@@ -40,6 +40,64 @@ static DWORD WINAPI byte_client(void *arg)
     return 0;
 }
 
+/* many pending reads at once (they wait on io_uring polls, not on a thread each), each completed with
+ * its own data; cancel and broken pipe on pending reads; ReadFileEx on pipes */
+static volatile LONG ex_calls; static DWORD ex_err, ex_bytes;
+static void WINAPI ex_done(DWORD e, DWORD b, OVERLAPPED *o) { (void)o; ex_err = e; ex_bytes = b; InterlockedIncrement(&ex_calls); }
+static void test_many_pending(void)
+{
+    enum { NP = 64 };
+    HANDLE srv[NP], cli[NP], ev[NP]; OVERLAPPED ov[NP]; char buf[NP][16];
+    int ok = 1;
+    for (int i = 0; i < NP; i++) {
+        WCHAR name[64]; wsprintfW(name, L"\\\\.\\pipe\\titania_many_%d_%lu", i, GetCurrentProcessId());
+        srv[i] = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+        cli[i] = CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (srv[i] == INVALID_HANDLE_VALUE || cli[i] == INVALID_HANDLE_VALUE) ok = 0;
+        OVERLAPPED co = { 0 }; co.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!ConnectNamedPipe(srv[i], &co) && GetLastError() != ERROR_PIPE_CONNECTED) ok = 0;   /* the client is already there */
+        CloseHandle(co.hEvent);
+        ev[i] = CreateEventW(NULL, TRUE, FALSE, NULL);
+        memset(&ov[i], 0, sizeof ov[i]); ov[i].hEvent = ev[i];
+        if (ReadFile(srv[i], buf[i], 16, NULL, &ov[i]) || GetLastError() != ERROR_IO_PENDING) ok = 0;
+    }
+    CHECK(ok);
+    /* each completes when its client writes, with its own data */
+    int data_ok = 1;
+    for (int i = 0; i < NP; i++) { char m[16]; int l = wsprintfA(m, "msg%d", i); DWORD w; WriteFile(cli[i], m, (DWORD)l, &w, NULL); }
+    for (int i = 0; i < NP; i++) {
+        DWORD got = 0; char m[16]; int l = wsprintfA(m, "msg%d", i);
+        if (WaitForSingleObject(ev[i], 5000) != WAIT_OBJECT_0 || !GetOverlappedResult(srv[i], &ov[i], &got, FALSE) || got != (DWORD)l || memcmp(buf[i], m, l)) data_ok = 0;
+    }
+    CHECK(data_ok);
+    /* a pending read cancelled: ERROR_OPERATION_ABORTED */
+    ResetEvent(ev[0]);
+    CHECK(!ReadFile(srv[0], buf[0], 16, NULL, &ov[0]) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(CancelIoEx(srv[0], &ov[0]));
+    DWORD got = 0;
+    CHECK(!GetOverlappedResult(srv[0], &ov[0], &got, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+    /* the writer goes away: a pending read ends with ERROR_BROKEN_PIPE */
+    ResetEvent(ev[1]);
+    CHECK(!ReadFile(srv[1], buf[1], 16, NULL, &ov[1]) && GetLastError() == ERROR_IO_PENDING);
+    CloseHandle(cli[1]); cli[1] = NULL;
+    CHECK(!GetOverlappedResult(srv[1], &ov[1], &got, TRUE) && GetLastError() == ERROR_BROKEN_PIPE);
+    /* ReadFileEx on a pipe: the routine runs as an APC once data arrives, never before (bug: it was
+     * called at once with ERROR_IO_PENDING) */
+    OVERLAPPED xo = { 0 }; ex_calls = 0;
+    CHECK(ReadFileEx(srv[2], buf[2], 16, &xo, ex_done));
+    CHECK(SleepEx(50, TRUE) == 0 && ex_calls == 0);   /* nothing to read yet */
+    DWORD w; CHECK(WriteFile(cli[2], "late", 4, &w, NULL));
+    while (ex_calls == 0 && SleepEx(5000, TRUE) == WAIT_IO_COMPLETION) {}
+    CHECK(ex_calls == 1 && ex_err == 0 && ex_bytes == 4 && !memcmp(buf[2], "late", 4));
+    /* data already there: still an APC, not a call before ReadFileEx returns */
+    CHECK(WriteFile(cli[3], "now", 3, &w, NULL));
+    memset(&xo, 0, sizeof xo); ex_calls = 0;
+    CHECK(ReadFileEx(srv[3], buf[3], 16, &xo, ex_done));
+    CHECK(ex_calls == 0);
+    CHECK(SleepEx(1000, TRUE) == WAIT_IO_COMPLETION && ex_calls == 1 && ex_bytes == 3);
+    for (int i = 0; i < NP; i++) { CloseHandle(srv[i]); if (cli[i]) CloseHandle(cli[i]); CloseHandle(ev[i]); }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -144,6 +202,7 @@ int main(int argc, char **argv)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     CloseHandle(b);
 
+    test_many_pending();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }
