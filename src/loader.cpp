@@ -363,7 +363,7 @@ static void module_unlink(tt_module *m)
 {
     for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { *pp = m->next; break; }
     if (m->ldr) {
-        LIST_ENTRY *ls[2] = { &m->ldr->InLoadOrderLinks, &m->ldr->InMemoryOrderLinks };
+        LIST_ENTRY *ls[3] = { &m->ldr->InLoadOrderLinks, &m->ldr->InMemoryOrderLinks, &m->ldr->InInitializationOrderLinks };
         for (LIST_ENTRY *e : ls) if (e->Flink && e->Blink) { e->Blink->Flink = e->Flink; e->Flink->Blink = e->Blink; e->Flink = e->Blink = nullptr; }
     }
     m->next = nullptr;
@@ -1047,15 +1047,20 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
 
 /* ------------------------------------------------------------------ imports */
 
+/* the DLL an import descriptor names, as resolve_imports loads it */
+static const char *import_dll_name(tt_module *m, const char *dll)
+{
+    bool steam64 = lsteamclient_enabled() && (!strcmp(m->name, "steamclient64.dll") || !strcmp(m->name, "gameoverlayrenderer64.dll"));
+    if (steam64 && (!strcasecmp(dll, "tier0_s64.dll") || !strcasecmp(dll, "vstdlib_s64.dll"))) return "ntdll.dll";
+    return dll;
+}
 static bool resolve_imports(tt_module *m)
 {
     IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
     if (!id->Size) return true;
-    /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
-    bool steam64 = lsteamclient_enabled() && (!strcmp(m->name, "steamclient64.dll") || !strcmp(m->name, "gameoverlayrenderer64.dll"));
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
-        const char *dll = ((const char*)rva(m, d->Name));
-        if (steam64 && (!strcasecmp(dll, "tier0_s64.dll") || !strcasecmp(dll, "vstdlib_s64.dll"))) dll = "ntdll.dll";
+        /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
+        const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
         DWORD err = 0;
         tt_module *dep = tt_load_library(dll, &err);
         PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
@@ -1106,8 +1111,10 @@ static void tls_register(tt_module *m)
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
     if (exe && !tls_modules[0]) m->tls_index = 0;
     else {
-        if (tls_module_count >= 64) { tt_log("too many TLS modules\n"); return; }
-        m->tls_index = tls_module_count++;
+        int free_slot = -1;   /* a slot an unloaded DLL left */
+        for (int i = 1; i < tls_module_count && free_slot < 0; i++) if (!tls_modules[i]) free_slot = i;
+        if (free_slot < 0 && tls_module_count >= 64) { tt_log("too many TLS modules\n"); return; }
+        m->tls_index = free_slot >= 0 ? free_slot : tls_module_count++;
     }
     tls_modules[m->tls_index] = m;
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
@@ -1295,7 +1302,56 @@ static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { (v
     if (name && (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */)) return load_datafile(name, flags);
     return tt_LoadLibraryA(name); }
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = tt_LoadLibraryExA(s, f, flags); free(s); return h; }
-BOOL tt_free_library(HMODULE h) { tt_module *m = tt_find_module_by_addr(h); if (m && m->refcount > 1) m->refcount--; return TRUE; }
+/* the last reference is gone: DLL_PROCESS_DETACH (TLS callbacks, DllMain), then the module leaves the
+ * lists, releases the DLLs it imports, gives back its TLS slot and is unmapped (loader lock held) */
+static void release_module(tt_module *m);
+static void unload_module(tt_module *m)
+{
+    TT_TRACE("unloading %s\n", m->name);
+    if (m->initialized) {
+        loader_mirror_enter();
+        call_tls_callbacks(m, DLL_PROCESS_DETACH);
+        if (m->entry) ((dllmain_t)m->entry)(m->base, DLL_PROCESS_DETACH, NULL);
+        loader_mirror_leave();
+    }
+    module_unlink(m);
+    IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
+    if (id->Size)
+        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
+            tt_module *dep = tt_find_module_by_name(import_dll_name(m, (const char *)rva(m, d->Name)));
+            if (dep && dep != m) release_module(dep);
+        }
+    if (m->tls_index > 0 && tls_modules[m->tls_index] == m) {
+        tls_modules[m->tls_index] = NULL;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (t->tls_blocks && m->tls_index < 64) { free(t->tls_blocks[m->tls_index]); t->tls_blocks[m->tls_index] = NULL; }
+        pthread_mutex_unlock(&tt_threads_lock);
+    }
+    tt_memory_unregister(m->base);
+    munmap(m->base, m->size);
+    free(m->ldr);
+    free(m->unix_path);
+    free(m->win_path);
+    free(m);
+}
+static void release_module(tt_module *m)
+{
+    if (m->builtin || m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; return; }
+    if (--m->refcount > 0) return;
+    unload_module(m);
+}
+/* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
+BOOL tt_free_library(HMODULE h)
+{
+    pthread_mutex_lock(&tt_loader_lock);
+    tt_module *m = tt_find_module_by_addr(h);
+    if (!m || m->base != (uint8_t *)h) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
+    release_module(m);
+    pthread_mutex_unlock(&tt_loader_lock);
+    return TRUE;
+}
+static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h) { DWORD e = tt_get_last_error(); BOOL ok = tt_free_library(h); tt_set_last_error(e); return ok ? 0 : (NTSTATUS)0xC0000135 /* STATUS_DLL_NOT_FOUND */; }
 static WINAPI BOOL tt_FreeLibrary(HMODULE h) { if (free_datafile(h)) return TRUE; return tt_free_library(h); }
 
 static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name)
@@ -1312,16 +1368,25 @@ static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name)
     return m->base;
 }
 static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = tt_GetModuleHandleA(s); free(s); return h; }
-static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out)
+/* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
+ * the module for good */
+static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *out)
 {
-    if (flags & 4 /* FROM_ADDRESS */) { tt_module *m = tt_find_module_by_addr(name); *out = m ? m->base : NULL; return m != NULL; }
-    *out = tt_GetModuleHandleW(name); return *out != NULL;
+    if (!out || (flags & ~7u) || (flags & 3) == 3) { if (out) *out = NULL; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *out = NULL;
+    HMODULE h;
+    if (flags & 4 /* FROM_ADDRESS */) { tt_module *m = tt_find_module_by_addr(name); h = m ? (HMODULE)m->base : NULL; if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND); }
+    else h = wide ? tt_GetModuleHandleW((const WCHAR *)name) : tt_GetModuleHandleA((const char *)name);
+    if (!h) return FALSE;
+    pthread_mutex_lock(&tt_loader_lock);
+    tt_module *m = tt_find_module_by_addr(h);
+    if (m) { if (flags & 1 /* PIN */) m->pinned = true; else if (!(flags & 2 /* UNCHANGED_REFCOUNT */)) m->refcount++; }
+    pthread_mutex_unlock(&tt_loader_lock);
+    *out = h;
+    return TRUE;
 }
-static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
-{
-    if (flags & 4) { tt_module *m = tt_find_module_by_addr(name); *out = m ? m->base : NULL; return m != NULL; }
-    *out = tt_GetModuleHandleA(name); return *out != NULL;
-}
+static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out) { return module_handle_ex(flags, name, true, out); }
+static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out) { return module_handle_ex(flags, name, false, out); }
 
 static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
@@ -1584,3 +1649,5 @@ TT_EXPORTS("kernel32", loader,
     TT_X(FindResourceA), TT_X(FindResourceW), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource),
     TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA), TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW),
     TT_X(SizeofResource), TT_X(FreeResource))
+
+TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll))

@@ -402,6 +402,7 @@ typedef struct tt_module {
     void *tls_dir;
     bool no_thread_calls;
     bool initialized;
+    bool pinned;              /* GetModuleHandleEx(PIN): never unloaded */
     int refcount;
     LDR_DATA_TABLE_ENTRY *ldr;
     struct tt_module *next;

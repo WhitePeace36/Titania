@@ -1,0 +1,88 @@
+/* DLL unloading (src/loader.cpp): FreeLibrary drops references; the last one runs DLL_PROCESS_DETACH
+ * (DllMain, TLS callbacks, the DLL's atexit handlers), releases the DLLs it imports and unmaps the
+ * image; GetModuleHandleEx takes a reference unless asked not to, PIN keeps a module; LdrUnloadDll.
+ * At least one successful and one failing case per function. */
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static int env_is(const char *name, const char *want)
+{
+    char v[64] = "";
+    GetEnvironmentVariableA(name, v, sizeof v);
+    return !strcmp(v, want);
+}
+static void reset_env(void)
+{
+    const char *names[] = { "TT_UNLOAD_MAIN", "TT_UNLOAD_DEP", "TT_UNLOAD_ATEXIT", "TT_UNLOAD_TLS" };
+    for (int i = 0; i < 4; i++) SetEnvironmentVariableA(names[i], NULL);
+}
+
+int main(void)
+{
+    typedef int (*fn_t)(void);
+    reset_env();
+    /* LoadLibrary attaches the DLL and its dependency */
+    HMODULE h = LoadLibraryA("unload_dll.dll");
+    CHECK(h != NULL && env_is("TT_UNLOAD_MAIN", "attached") && env_is("TT_UNLOAD_DEP", "attached"));
+    fn_t f = (fn_t)GetProcAddress(h, "main_value");
+    CHECK(f && f() == 42 && f() == 43);
+    CHECK(GetModuleHandleA("unload_dep.dll") != NULL);
+
+    /* references: a second LoadLibrary and GetModuleHandleEx keep it loaded */
+    CHECK(LoadLibraryA("unload_dll.dll") == h);
+    CHECK(FreeLibrary(h) && GetModuleHandleA("unload_dll.dll") == h && env_is("TT_UNLOAD_MAIN", "attached"));
+    HMODULE h2 = NULL;
+    CHECK(GetModuleHandleExA(0, "unload_dll.dll", &h2) && h2 == h);
+    CHECK(FreeLibrary(h2) && GetModuleHandleA("unload_dll.dll") == h);
+    CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)f, &h2) && h2 == h);
+
+    /* the last reference: detach, the dependency goes too, the image is unmapped */
+    CHECK(FreeLibrary(h));
+    CHECK(env_is("TT_UNLOAD_MAIN", "detached") && env_is("TT_UNLOAD_ATEXIT", "ran") && env_is("TT_UNLOAD_TLS", "detached") && env_is("TT_UNLOAD_DEP", "detached"));
+    SetLastError(0);
+    CHECK(GetModuleHandleA("unload_dll.dll") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND);
+    CHECK(GetModuleHandleA("unload_dep.dll") == NULL);
+    MEMORY_BASIC_INFORMATION mbi;
+    CHECK(VirtualQuery(h, &mbi, sizeof mbi) && mbi.State == MEM_FREE);
+    SetLastError(0);
+    CHECK(!FreeLibrary(h) && GetLastError() == ERROR_MOD_NOT_FOUND);   /* no longer a module */
+
+    /* it loads again, fresh */
+    reset_env();
+    h = LoadLibraryA("unload_dll.dll");
+    f = (fn_t)GetProcAddress(h, "main_value");
+    CHECK(h && f && f() == 42 && env_is("TT_UNLOAD_MAIN", "attached") && env_is("TT_UNLOAD_DEP", "attached"));
+
+    /* LdrUnloadDll is the same */
+    typedef LONG (WINAPI *unload_t)(HMODULE);
+    unload_t ldr_unload = (unload_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrUnloadDll");
+    CHECK(ldr_unload && ldr_unload(h) == 0 && env_is("TT_UNLOAD_MAIN", "detached"));
+    CHECK(ldr_unload((HMODULE)(ULONG_PTR)0x12340000) == (LONG)0xC0000135);   /* STATUS_DLL_NOT_FOUND */
+
+    /* PIN: FreeLibrary no longer unloads */
+    reset_env();
+    h = LoadLibraryA("unload_dll.dll");
+    CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN, "unload_dll.dll", &h2) && h2 == h);
+    CHECK(FreeLibrary(h) && FreeLibrary(h) && GetModuleHandleA("unload_dll.dll") == h && env_is("TT_UNLOAD_MAIN", "attached"));
+
+    /* failures */
+    SetLastError(0);
+    CHECK(!FreeLibrary((HMODULE)(ULONG_PTR)0x12340000) && GetLastError() == ERROR_MOD_NOT_FOUND);
+    SetLastError(0);
+    CHECK(!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, "unload_dll.dll", &h2) && GetLastError() == ERROR_INVALID_PARAMETER && !h2);
+    SetLastError(0);
+    CHECK(!GetModuleHandleExA(0, "unload_dll.dll", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!GetModuleHandleExW(0, L"no_such_module.dll", &h2) && GetLastError() == ERROR_MOD_NOT_FOUND && !h2);
+    /* the executable and builtin DLLs stay */
+    CHECK(FreeLibrary(GetModuleHandleA(NULL)) && GetModuleHandleA(NULL) != NULL);
+    HMODULE k = LoadLibraryA("kernel32.dll");
+    CHECK(FreeLibrary(k) && FreeLibrary(k) && GetModuleHandleA("kernel32.dll") == k);
+
+    if (!fails) printf("UNLOAD OK\n");
+    return fails;
+}

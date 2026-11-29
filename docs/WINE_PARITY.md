@@ -103,6 +103,9 @@ text written through WriteConsole/WriteFile followed with processed output and w
 escape sequences: Fill/Read/WriteConsoleOutput*, ScrollConsoleScreenBuffer, cursor position and info,
 text attributes, buffer and window sizes, ScreenBufferInfoEx, off-screen buffers on the alternate
 screen, titles (OSC 0). Before, only the size was reported and the rest was missing or ignored.
+DLL unloading: the last FreeLibrary/LdrUnloadDll runs DLL_PROCESS_DETACH (TLS callbacks, DllMain and
+so the DLL's atexit handlers), releases the DLLs it imports, frees its TLS slot for reuse and unmaps
+it; GetModuleHandleEx takes a reference (PIN pins). FreeLibrary only dropped a reference before.
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -129,7 +132,6 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 9. Stubs that still fake success (`python3 gen/... stub scan` in this round's notes):
    `SetWindowRgn`, IME (`Imm*` on zwp_text_input_v3); `ChooseColor`/`ChooseFont`/`PrintDlg` (no portal
    equivalent except printing); `IFileDialogCustomize` (extra controls the portal cannot show).
-10. Loader: `FreeLibrary` only drops a reference; images are never unmapped and `DLL_PROCESS_DETACH`
-    never runs for unloaded libraries (plugin reloads, CoFreeUnusedLibraries keep the image).
-    Out-of-process COM (`LocalServer32`) needs cross-process marshalling (rpcrt4 NDR, item 2).
+10. Out-of-process COM (`LocalServer32`) needs cross-process marshalling (rpcrt4 NDR, item 2). Loader:
+    forwarded exports keep their target DLL loaded for good (a reference per resolution).
 11. DirectDraw without D3D (2D ddraw): d7vk covers D3D7 only; a Titania ddraw for 2D is needed.

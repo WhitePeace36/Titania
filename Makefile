@@ -106,7 +106,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg
+TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg unload
 TEST_LIBS := -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -150,6 +150,13 @@ $(BUILD)/tests/display.exe: tests/display.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lcfgmgr32
 $(BUILD)/tests/filedlg.exe: tests/filedlg.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lcomdlg32 -lshell32
+# DLL unloading: a DLL importing another one
+$(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/unload_dep.dll: tests/unload_dep.c | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -o $@ $< -Wl,--out-implib,$(BUILD)/tests/libunload_dep.a
+$(BUILD)/tests/unload_dll.dll: tests/unload_dll.c $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lunload_dep
 # DirectInput: c_dfDI* and the GUIDs come from the SDK's static libraries
 $(BUILD)/tests/dinput.exe: tests/dinput.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldinput8 -ldinput -ldxguid
