@@ -69,7 +69,11 @@ struct XAUDIO2_PERFORMANCE_DATA {
 };
 struct XAUDIO2_DEVICE_DETAILS { WCHAR DeviceID[256]; WCHAR DisplayName[256]; int Role; WAVEFORMATEXTENSIBLE OutputFormat; };
 #pragma pack(pop)
-static_assert(sizeof(XAUDIO2_BUFFER) == 44 && sizeof(XAUDIO2_SEND_DESCRIPTOR) == 12 && sizeof(XAUDIO2_VOICE_STATE) == 20);
+/* the SDK's sizes (x86-64 / i686 mingw-w64 headers); a single 64-bit set broke the 32-bit build */
+static_assert(sizeof(XAUDIO2_BUFFER) == (TT_64 ? 44 : 36) && sizeof(XAUDIO2_SEND_DESCRIPTOR) == (TT_64 ? 12 : 8) &&
+              sizeof(XAUDIO2_VOICE_STATE) == (TT_64 ? 20 : 16) && sizeof(XAUDIO2_EFFECT_DESCRIPTOR) == (TT_64 ? 16 : 12) &&
+              sizeof(XAUDIO2_BUFFER_WMA) == (TT_64 ? 12 : 8) && sizeof(XAUDIO2_VOICE_SENDS) == (TT_64 ? 12 : 8) &&
+              sizeof(XAUDIO2_EFFECT_CHAIN) == (TT_64 ? 12 : 8) && sizeof(XAUDIO2_PERFORMANCE_DATA) == 64);
 
 struct IXAudio2EngineCallback {
     virtual void WINAPI OnProcessingPassStart() = 0;
@@ -1737,7 +1741,7 @@ public:
     void set_params(const void *, UINT32) {}
     void get_params(void *p, UINT32 n)
     {
-        if (!p || n < 20) return;
+        if (!p || n < (TT_64 ? 20u : 12u)) return;   /* the SDK packs XAUDIO2FX_VOLUMEMETER_LEVELS: 20 bytes on x86-64, 12 on x86 */
         auto *lv = (XAUDIO2FX_VOLUMEMETER_LEVELS *)p;
         tt::ScopedLock l(lock_);
         UINT32 ch = lv->ChannelCount < in_ch_ ? lv->ChannelCount : in_ch_;
@@ -2019,9 +2023,9 @@ static HRESULT x3d_init(UINT32 mask, float speed, BYTE *handle)
     memcpy(handle, &h, sizeof h);
     return S_OK;
 }
-static WINAPI HRESULT tt_X3DAudioInitialize(UINT32 mask, float speed, BYTE *handle) { return x3d_init(mask, speed, handle); }
+static CDECL HRESULT tt_X3DAudioInitialize(UINT32 mask, float speed, BYTE *handle) { return x3d_init(mask, speed, handle); }
 
-static WINAPI void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
+static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
 {
     if (!handle || !l || !e || !dsp) return;
     X3DHandle h;
