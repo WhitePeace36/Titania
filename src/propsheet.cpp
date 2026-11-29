@@ -1,0 +1,810 @@
+/*
+ * comctl32: property sheets and wizards (PropertySheetA/W, CreatePropertySheetPageA/W,
+ * DestroyPropertySheetPage).
+ *
+ *  - Pages from PROPSHEETPAGE arrays (PSH_PROPSHEETPAGE) or HPROPSHEETPAGEs; the page structure is
+ *    copied with everything the application put after it (WM_INITDIALOG gets the copy), page
+ *    callbacks (PSPCB_ADDREF / CREATE / RELEASE), pcRefParent, titles from PSP_USETITLE or the template.
+ *  - The sheet is a dialog built in memory: a tab control (one tab per page) with OK / Cancel /
+ *    Apply (/ Help) under it, or for wizards Back / Next / Finish / Cancel (/ Help) under an etched
+ *    line, Wizard97 headers with title and subtitle; its size fits the largest page. Page dialogs are
+ *    created when first shown (PSP_PREMATURE: at once) as DS_CONTROL children.
+ *  - Notifications to the pages: PSN_SETACTIVE (refuse with -1, or jump to a page id in wizards),
+ *    PSN_KILLACTIVE, PSN_APPLY (PSNRET_INVALID / INVALID_NOCHANGEPAGE), PSN_RESET, PSN_QUERYCANCEL,
+ *    PSN_WIZBACK / WIZNEXT / WIZFINISH, PSN_HELP. Sheet callbacks: PSCB_PRECREATE, PSCB_INITIALIZED,
+ *    PSCB_BUTTONPRESSED.
+ *  - PSM_*: SETCURSEL / SETCURSELID, ADDPAGE / INSERTPAGE / REMOVEPAGE, CHANGED / UNCHANGED (Apply),
+ *    APPLY, PRESSBUTTON, SETWIZBUTTONS / SHOWWIZBUTTONS / ENABLEWIZBUTTONS, SETTITLE, SETFINISHTEXT,
+ *    SETNEXTTEXT, SETBUTTONTEXT, SETHEADERTITLE / SUBTITLE, CANCELTOCLOSE, QUERYSIBLINGS,
+ *    RESTARTWINDOWS / REBOOTSYSTEM, GETTABCONTROL, GETCURRENTPAGEHWND (NULL once a modeless sheet is
+ *    done), ISDIALOGMESSAGE, the index/page/hwnd/id conversions, GETRESULT, RECALCPAGESIZES.
+ *  - Modal sheets run their own loop with the owner disabled and return 1 (IDOK), the
+ *    ID_PSRESTARTWINDOWS / ID_PSREBOOTSYSTEM result, 0 when cancelled or -1 on failure; PSH_MODELESS
+ *    returns the window.
+ */
+#include "ui.h"
+#include <algorithm>
+#include <vector>
+
+using namespace tt_ui;
+
+namespace {
+
+enum { PSP_DLGINDIRECT = 1, PSP_USEHICON = 2, PSP_USEICONID = 4, PSP_USETITLE = 8, PSP_RTLREADING = 0x10, PSP_HASHELP = 0x20, PSP_USEREFPARENT = 0x40,
+       PSP_USECALLBACK = 0x80, PSP_PREMATURE = 0x400, PSP_HIDEHEADER = 0x800, PSP_USEHEADERTITLE = 0x1000, PSP_USEHEADERSUBTITLE = 0x2000 };
+enum : DWORD { PSH_PROPTITLE = 1, PSH_USEHICON = 2, PSH_USEICONID = 4, PSH_PROPSHEETPAGE = 8, PSH_WIZARDHASFINISH = 0x10, PSH_WIZARD = 0x20,
+       PSH_USEPSTARTPAGE = 0x40, PSH_NOAPPLYNOW = 0x80, PSH_USECALLBACK = 0x100, PSH_HASHELP = 0x200, PSH_MODELESS = 0x400, PSH_RTLREADING = 0x800,
+       PSH_WIZARDCONTEXTHELP = 0x1000, PSH_WIZARD97_OLD = 0x2000, PSH_AEROWIZARD = 0x4000, PSH_WATERMARK = 0x8000, PSH_USEHBMWATERMARK = 0x10000,
+       PSH_USEHPLWATERMARK = 0x20000, PSH_STRETCHWATERMARK = 0x40000, PSH_HEADER = 0x80000, PSH_USEHBMHEADER = 0x100000, PSH_USEPAGELANG = 0x200000,
+       PSH_WIZARD_LITE = 0x400000, PSH_WIZARD97 = 0x1000000, PSH_NOCONTEXTHELP = 0x2000000 };
+enum { PSPCB_ADDREF = 0, PSPCB_RELEASE = 1, PSPCB_CREATE = 2 };
+enum { PSCB_INITIALIZED = 1, PSCB_PRECREATE = 2, PSCB_BUTTONPRESSED = 3 };
+enum { PSN_SETACTIVE = -200, PSN_KILLACTIVE = -201, PSN_APPLY = -202, PSN_RESET = -203, PSN_HELP = -205, PSN_WIZBACK = -206, PSN_WIZNEXT = -207,
+       PSN_WIZFINISH = -208, PSN_QUERYCANCEL = -209, PSN_QUERYINITIALFOCUS = -213 };
+enum { PSNRET_NOERROR = 0, PSNRET_INVALID = 1, PSNRET_INVALID_NOCHANGEPAGE = 2 };
+enum { PSWIZB_BACK = 1, PSWIZB_NEXT = 2, PSWIZB_FINISH = 4, PSWIZB_DISABLEDFINISH = 8, PSWIZB_CANCEL = 0x10 };
+enum { PSBTN_BACK, PSBTN_NEXT, PSBTN_FINISH, PSBTN_OK, PSBTN_APPLYNOW, PSBTN_CANCEL, PSBTN_HELP };
+enum { IDC_TABCONTROL = 0x3020, IDC_APPLY_BUTTON = 0x3021, IDC_BACK_BUTTON = 0x3023, IDC_NEXT_BUTTON = 0x3024, IDC_FINISH_BUTTON = 0x3025,
+       IDC_SUNKEN_LINE = 0x3026, IDHELP_ = 9, IDOK_ = 1, IDCANCEL_ = 2 };
+enum { ID_PSRESTARTWINDOWS = 2, ID_PSREBOOTSYSTEM = 3 };
+constexpr uint32_t PAGE_MAGIC = 0x50534850;   /* "PHSP" */
+constexpr int TCN_SELCHANGE_ = -551, TCN_SELCHANGING_ = -552;
+constexpr int DWLP_MSGRESULT = 0;
+
+/* PROPSHEETPAGEA/W share the layout; strings are char or WCHAR */
+struct PROPSHEETPAGE_ {
+    DWORD dwSize, dwFlags; HINSTANCE hInstance; const void *pszTemplate; HANDLE hIcon; const void *pszTitle;
+    void *pfnDlgProc; LPARAM lParam; void *pfnCallback; UINT *pcRefParent; const void *pszHeaderTitle, *pszHeaderSubTitle; HANDLE hActCtx;
+};
+struct PROPSHEETHEADER_ {
+    DWORD dwSize, dwFlags; HWND hwndParent; HINSTANCE hInstance; HANDLE hIcon; const void *pszCaption; UINT nPages; const void *nStartPage;
+    const void *ppsp; void *pfnCallback; HANDLE hbmWatermark; HANDLE hplWatermark; HANDLE hbmHeader;
+};
+typedef UINT (WINAPI *page_cb_t)(HWND, UINT, void *);
+typedef int (WINAPI *sheet_cb_t)(HWND, UINT, LPARAM);
+typedef INT_PTR (WINAPI *DLGPROC_)(HWND, UINT, WPARAM, LPARAM);
+struct PSHNOTIFY_ { NMHDR_ hdr; LPARAM lParam; };
+struct TCITEM_ { UINT mask; DWORD dwState, dwStateMask; void *pszText; int cchTextMax, iImage; LPARAM lParam; };
+
+struct page {
+    uint32_t magic = PAGE_MAGIC;
+    std::vector<BYTE> psp;     /* the application's PROPSHEETPAGE, everything dwSize covers */
+    bool ansi = false;
+    std::u16string title, header_title, header_sub;
+    PROPSHEETPAGE_ *p() { return (PROPSHEETPAGE_ *)psp.data(); }
+};
+page *page_of(void *h) { page *p = (page *)h; return p && p->magic == PAGE_MAGIC ? p : nullptr; }
+
+std::u16string res_string(HINSTANCE inst, const void *s, bool ansi)
+{
+    if (!s) return u"";
+    if ((ULONG_PTR)s < 0x10000) {
+        UI("user32", LoadStringW, int (WINAPI *)(HINSTANCE, UINT, WCHAR *, int));
+        WCHAR buf[512]; int n = LoadStringW_(inst, (UINT)(ULONG_PTR)s, buf, 512);
+        return n > 0 ? std::u16string((const char16_t *)buf, (size_t)n) : u"";
+    }
+    return text_in(s, ansi);
+}
+
+/* the size of an in-memory dialog template (DLGTEMPLATE or DLGTEMPLATEEX) */
+const WORD *skip_sz(const WORD *p) { if (*p == 0xFFFF) return p + 2; while (*p) p++; return p + 1; }
+size_t template_size(const BYTE *t)
+{
+    const WORD *w = (const WORD *)t;
+    bool ex = w[0] == 1 && w[1] == 0xFFFF;
+    DWORD style = ex ? *(const DWORD *)(t + 12) : *(const DWORD *)t;
+    int n = ex ? w[8] : w[4];
+    const WORD *p = (const WORD *)(t + (ex ? 26 : 18));
+    p = skip_sz(p); p = skip_sz(p); p = skip_sz(p);   /* menu, class, title */
+    if (style & 0x48 /* DS_SETFONT | DS_SHELLFONT */) { p += ex ? 3 : 1; p = skip_sz(p); }
+    for (int i = 0; i < n; i++) {
+        p = (const WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);
+        p = (const WORD *)((const BYTE *)p + (ex ? 24 : 18));
+        p = skip_sz(p); p = skip_sz(p);   /* class, title */
+        WORD extra = *p++;
+        p = (const WORD *)((const BYTE *)p + extra);
+    }
+    return (size_t)((const BYTE *)p - t);
+}
+void template_dims(const BYTE *t, int *cx, int *cy)
+{
+    const WORD *w = (const WORD *)t;
+    bool ex = w[0] == 1 && w[1] == 0xFFFF;
+    const short *dim = (const short *)(t + (ex ? 22 : 14));
+    *cx = dim[0]; *cy = dim[1];
+}
+std::u16string template_caption(const BYTE *t)
+{
+    const WORD *w = (const WORD *)t;
+    bool ex = w[0] == 1 && w[1] == 0xFFFF;
+    const WORD *p = (const WORD *)(t + (ex ? 26 : 18));
+    p = skip_sz(p); p = skip_sz(p);
+    return std::u16string((const char16_t *)p);
+}
+/* the page's template */
+const BYTE *page_template(page *pg)
+{
+    PROPSHEETPAGE_ *p = pg->p();
+    if (p->dwFlags & PSP_DLGINDIRECT) return (const BYTE *)p->pszTemplate;
+    UI("kernel32", FindResourceW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *, const WCHAR *));
+    UI("kernel32", FindResourceA, HANDLE (WINAPI *)(HINSTANCE, const char *, const char *));
+    UI("kernel32", LoadResource, HANDLE (WINAPI *)(HINSTANCE, HANDLE));
+    UI("kernel32", LockResource, void *(WINAPI *)(HANDLE));
+    HANDLE r = pg->ansi && (ULONG_PTR)p->pszTemplate >= 0x10000 ? FindResourceA_(p->hInstance, (const char *)p->pszTemplate, (const char *)(ULONG_PTR)5)
+                                                               : FindResourceW_(p->hInstance, (const WCHAR *)p->pszTemplate, (const WCHAR *)(ULONG_PTR)5 /* RT_DIALOG */);
+    if (!r) return nullptr;
+    HANDLE g = LoadResource_(p->hInstance, r);
+    return g ? (const BYTE *)LockResource_(g) : nullptr;
+}
+
+page *create_page(const PROPSHEETPAGE_ *src, bool ansi)
+{
+    if (!src || src->dwSize < offsetof(PROPSHEETPAGE_, pfnCallback)) return nullptr;
+    page *pg = new page();
+    pg->ansi = ansi;
+    pg->psp.assign((const BYTE *)src, (const BYTE *)src + src->dwSize);
+    if (pg->psp.size() < sizeof(PROPSHEETPAGE_)) pg->psp.resize(sizeof(PROPSHEETPAGE_), 0);
+    PROPSHEETPAGE_ *p = pg->p();
+    if (p->dwFlags & PSP_USETITLE) pg->title = res_string(p->hInstance, p->pszTitle, ansi);
+    if (src->dwSize >= offsetof(PROPSHEETPAGE_, pszHeaderSubTitle)) {
+        if (p->dwFlags & PSP_USEHEADERTITLE) pg->header_title = res_string(p->hInstance, p->pszHeaderTitle, ansi);
+        if (p->dwFlags & PSP_USEHEADERSUBTITLE && src->dwSize >= offsetof(PROPSHEETPAGE_, hActCtx)) pg->header_sub = res_string(p->hInstance, p->pszHeaderSubTitle, ansi);
+    }
+    if ((p->dwFlags & PSP_USEREFPARENT) && src->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent) (*p->pcRefParent)++;
+    if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_ADDREF, p);
+    return pg;
+}
+void destroy_page(page *pg)
+{
+    if (!pg) return;
+    PROPSHEETPAGE_ *p = pg->p();
+    if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_RELEASE, p);
+    if ((p->dwFlags & PSP_USEREFPARENT) && p->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent) (*p->pcRefParent)--;
+    pg->magic = 0;
+    delete pg;
+}
+
+struct sheet_page { page *pg; HWND hwnd = nullptr; bool own = true; };
+struct sheet {
+    HWND hwnd = nullptr, parent = nullptr, tab = nullptr;
+    PROPSHEETHEADER_ h = {};
+    DWORD flags = 0;
+    bool ansi = false, wizard = false, wizard97 = false, modeless = false, ended = false, active_valid = true, changed = false, initializing = true;
+    std::vector<sheet_page> pages;
+    int active = -1, start = 0;
+    INT_PTR result = 0;
+    std::u16string caption, finish_text;
+    RECT page_rect = {};   /* where pages go, sheet client coordinates */
+    int header_h = 0;
+    HANDLE header_font = nullptr, watermark = nullptr, header_bmp = nullptr;
+    std::vector<HWND> changed_pages;
+};
+sheet *sheet_of(HWND h)
+{
+    UI("user32", GetPropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
+    return (sheet *)GetPropW_(h, (const WCHAR *)u"TitaniaPropSheet");
+}
+HWND item(HWND dlg, int id) { UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int)); return GetDlgItem_(dlg, id); }
+void enable(HWND h, bool on) { UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL)); if (h) EnableWindow_(h, on); }
+void show(HWND h, bool on) { UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int)); if (h) ShowWindow_(h, on ? 5 : 0); }
+void set_text(HWND h, const std::u16string &s) { UI("user32", SetWindowTextW, BOOL (WINAPI *)(HWND, const WCHAR *)); if (h) SetWindowTextW_(h, (const WCHAR *)s.c_str()); }
+LRESULT page_notify(sheet *s, HWND page_hwnd, int code, LPARAM lp)
+{
+    if (!page_hwnd) return 0;
+    PSHNOTIFY_ psn = {}; psn.hdr.hwndFrom = s->hwnd; psn.hdr.idFrom = 0; psn.hdr.code = (UINT)code; psn.lParam = lp;
+    return send(page_hwnd, 0x004E, 0, (LPARAM)&psn);
+}
+void map_dlg(HWND dlg, RECT *r) { UI("user32", MapDialogRect, BOOL (WINAPI *)(HWND, RECT *)); MapDialogRect_(dlg, r); }
+
+/* the largest page in pixels (through the sheet's dialog units) */
+SIZE max_page_size(sheet *s)
+{
+    int cx = 0, cy = 0;
+    for (sheet_page &sp : s->pages) {
+        const BYTE *t = page_template(sp.pg);
+        if (!t) continue;
+        int w, h; template_dims(t, &w, &h);
+        cx = std::max(cx, w); cy = std::max(cy, h);
+    }
+    if (!cx) { cx = s->wizard ? 317 : 212; cy = s->wizard ? 143 : 188; }   /* the system's default sizes */
+    RECT r = { 0, 0, cx, cy };
+    map_dlg(s->hwnd, &r);
+    return { r.right, r.bottom };
+}
+
+HWND create_page_window(sheet *s, int i)
+{
+    sheet_page &sp = s->pages[(size_t)i];
+    if (sp.hwnd) return sp.hwnd;
+    page *pg = sp.pg;
+    const BYTE *t = page_template(pg);
+    if (!t) return nullptr;
+    PROPSHEETPAGE_ *p = pg->p();
+    size_t n = template_size(t);
+    std::vector<BYTE> copy(t, t + n);
+    const WORD *w = (const WORD *)copy.data();
+    bool ex = w[0] == 1 && w[1] == 0xFFFF;
+    DWORD *style = (DWORD *)(copy.data() + (ex ? 12 : 0));
+    /* a child of the sheet: no caption, frame or popup bits */
+    *style &= ~(0x80000000u /* WS_POPUP */ | 0x00C00000u /* WS_CAPTION */ | 0x00080000u /* WS_SYSMENU */ | 0x10000000u /* WS_VISIBLE */ |
+                0x08000000u /* WS_DISABLED */ | 0x00040000u /* WS_THICKFRAME */ | 0x80u /* DS_MODALFRAME */ | 0x800u /* DS_CENTER */);
+    *style |= 0x40000000u /* WS_CHILD */ | 0x400u /* DS_CONTROL */ | 0x4u /* DS_3DLOOK */ | 0x04000000u /* WS_CLIPSIBLINGS */;
+    if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback && !((page_cb_t)p->pfnCallback)(s->hwnd, PSPCB_CREATE, p)) return nullptr;
+    HWND h;
+    if (pg->ansi) { UI("user32", CreateDialogIndirectParamA, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
+                    h = CreateDialogIndirectParamA_(p->hInstance, copy.data(), s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
+    else { UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
+           h = CreateDialogIndirectParamW_(p->hInstance, copy.data(), s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
+    if (!h) return nullptr;
+    sp.hwnd = h;
+    RECT r = s->page_rect;
+    if (s->wizard97 && (p->dwFlags & PSP_HIDEHEADER)) r.top = 0;
+    set_window_pos(h, (HWND)1 /* HWND_BOTTOM */, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0010 /* SWP_NOACTIVATE */);
+    return h;
+}
+
+void update_header(sheet *s)
+{
+    if (!s->wizard97 || !s->header_h) return;
+    RECT r = { 0, 0, 0, s->header_h };
+    RECT c; client_rect(s->hwnd, &c); r.right = c.right;
+    invalidate_rect(s->hwnd, r);
+}
+
+void wizard_buttons(sheet *s, DWORD f);
+bool show_page(sheet *s, int i)
+{
+    if (i < 0 || i >= (int)s->pages.size()) return false;
+    if (i == s->active && s->pages[(size_t)i].hwnd) return true;
+    HWND h = create_page_window(s, i);
+    if (!h) return false;
+    if (s->active >= 0 && s->active < (int)s->pages.size() && s->active != i) show(s->pages[(size_t)s->active].hwnd, false);
+    s->active = i;
+    if (s->tab) send(s->tab, 0x130C /* TCM_SETCURSEL */, (WPARAM)i, 0);
+    show(h, true);
+    if (s->wizard) {
+        PROPSHEETPAGE_ *p = s->pages[(size_t)i].pg->p();
+        UI("user32", GetNextDlgTabItem, HWND (WINAPI *)(HWND, HWND, BOOL));
+        HWND first = GetNextDlgTabItem_(h, nullptr, FALSE);
+        (void)p; (void)first;
+        update_header(s);
+    }
+    return true;
+}
+
+/* PSN_KILLACTIVE to the current page, PSN_SETACTIVE to page i; wizards follow a page id answer */
+bool set_cur_sel(sheet *s, int i, bool notify_kill)
+{
+    if (i < 0 || i >= (int)s->pages.size()) return false;
+    if (notify_kill && s->active >= 0 && s->active != i && page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0)) return false;
+    for (int guard = 0; guard < 64; guard++) {
+        if (!create_page_window(s, i)) return false;
+        LRESULT r = page_notify(s, s->pages[(size_t)i].hwnd, PSN_SETACTIVE, 0);
+        if (r == 0) break;
+        if (r == -1) {   /* refused: a wizard skips to the neighbour in the direction it was going */
+            int dir = i >= s->active ? 1 : -1;
+            i += dir;
+            if (!s->wizard || i < 0 || i >= (int)s->pages.size()) return false;
+            continue;
+        }
+        int found = -1;   /* a page's resource id */
+        for (size_t k = 0; k < s->pages.size(); k++) if ((LRESULT)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == r) found = (int)k;
+        if (found < 0 || found == i) break;
+        i = found;
+    }
+    show_page(s, i);
+    return true;
+}
+
+LRESULT apply(sheet *s, LPARAM lp)
+{
+    if (s->active < 0) return FALSE;
+    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0)) return FALSE;
+    for (size_t i = 0; i < s->pages.size(); i++) {
+        if (!s->pages[i].hwnd) continue;
+        LRESULT r = page_notify(s, s->pages[i].hwnd, PSN_APPLY, lp);
+        if (r == PSNRET_INVALID) { set_cur_sel(s, (int)i, false); return FALSE; }
+        if (r == PSNRET_INVALID_NOCHANGEPAGE) return FALSE;
+    }
+    if (lp) s->active_valid = false;
+    else if (s->active >= 0) page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_SETACTIVE, 0);
+    s->changed = false;
+    s->changed_pages.clear();
+    enable(item(s->hwnd, IDC_APPLY_BUTTON), false);
+    return TRUE;
+}
+void finish(sheet *s)
+{
+    if (s->result == 0) s->result = 1 /* IDOK */;
+    if (s->modeless) s->active_valid = false; else s->ended = true;
+}
+void cancel(sheet *s, LPARAM lp)
+{
+    if (s->active < 0) { if (s->modeless) s->active_valid = false; else s->ended = true; return; }
+    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_QUERYCANCEL, 0)) return;
+    for (sheet_page &sp : s->pages) if (sp.hwnd) page_notify(s, sp.hwnd, PSN_RESET, lp);
+    if (s->modeless) s->active_valid = false; else s->ended = true;
+}
+void back(sheet *s)
+{
+    if (s->active < 0) return;
+    LRESULT r = page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_WIZBACK, 0);
+    if (r == -1) return;
+    int idx = s->active - 1;
+    if (r) for (size_t k = 0; k < s->pages.size(); k++) if ((LRESULT)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == r) idx = (int)k;
+    if (idx >= 0) {
+        int from = s->active;
+        if (!set_cur_sel(s, idx, false)) return;
+        (void)from;
+    }
+}
+void next(sheet *s)
+{
+    if (s->active < 0) return;
+    LRESULT r = page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_WIZNEXT, 0);
+    if (r == -1) return;
+    int idx = s->active + 1;
+    if (r) for (size_t k = 0; k < s->pages.size(); k++) if ((LRESULT)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == r) idx = (int)k;
+    if (idx < (int)s->pages.size()) set_cur_sel(s, idx, false);
+}
+void wiz_finish(sheet *s)
+{
+    if (s->active < 0) return;
+    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_WIZFINISH, 0)) return;
+    finish(s);
+}
+
+void wizard_buttons(sheet *s, DWORD f)
+{
+    enable(item(s->hwnd, IDC_BACK_BUTTON), f & PSWIZB_BACK);
+    enable(item(s->hwnd, IDC_NEXT_BUTTON), f & PSWIZB_NEXT);
+    HWND fin = item(s->hwnd, IDC_FINISH_BUTTON), nx = item(s->hwnd, IDC_NEXT_BUTTON);
+    UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    if (f & (PSWIZB_FINISH | PSWIZB_DISABLEDFINISH)) {
+        if (!(s->flags & PSH_WIZARDHASFINISH)) { show(nx, false); show(fin, true); }
+        enable(fin, (f & PSWIZB_FINISH) != 0);
+        send(s->hwnd, 0x0401 /* DM_SETDEFID */, IDC_FINISH_BUTTON, 0);
+    } else {
+        if (!(s->flags & PSH_WIZARDHASFINISH)) { show(fin, false); show(nx, true); }
+        else enable(fin, false);
+        send(s->hwnd, 0x0401, (f & PSWIZB_NEXT) ? IDC_NEXT_BUTTON : IDCANCEL_, 0);
+    }
+}
+
+void press(sheet *s, int btn)
+{
+    if (s->h.dwFlags & PSH_USECALLBACK && s->h.pfnCallback) ((sheet_cb_t)s->h.pfnCallback)(s->hwnd, PSCB_BUTTONPRESSED, btn);
+    switch (btn) {
+    case PSBTN_BACK: back(s); break;
+    case PSBTN_NEXT: next(s); break;
+    case PSBTN_FINISH: wiz_finish(s); break;
+    case PSBTN_OK: if (apply(s, 1)) finish(s); break;
+    case PSBTN_APPLYNOW: apply(s, 0); break;
+    case PSBTN_CANCEL: cancel(s, 0); break;
+    case PSBTN_HELP: if (s->active >= 0) page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_HELP, 0); break;
+    }
+}
+
+int page_index(sheet *s, page *pg) { for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].pg == pg) return (int)i; return -1; }
+int hwnd_index(sheet *s, HWND h) { for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].hwnd == h && h) return (int)i; return -1; }
+
+void add_tab(sheet *s, int at)
+{
+    if (!s->tab) return;
+    page *pg = s->pages[(size_t)at].pg;
+    std::u16string t = pg->title;
+    if (t.empty()) { const BYTE *tp = page_template(pg); if (tp) t = template_caption(tp); }
+    TCITEM_ ti = {}; ti.mask = 1 /* TCIF_TEXT */; ti.pszText = (void *)t.c_str();
+    send(s->tab, 0x133E /* TCM_INSERTITEMW */, (WPARAM)at, (LPARAM)&ti);
+}
+void remove_page(sheet *s, int i)
+{
+    if (i < 0 || i >= (int)s->pages.size()) return;
+    UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+    sheet_page sp = s->pages[(size_t)i];
+    bool was_active = i == s->active;
+    if (was_active && s->pages.size() > 1) set_cur_sel(s, i + 1 < (int)s->pages.size() ? i + 1 : i - 1, false);
+    if (sp.hwnd) DestroyWindow_(sp.hwnd);
+    s->pages.erase(s->pages.begin() + i);
+    if (s->tab) send(s->tab, 0x1308 /* TCM_DELETEITEM */, (WPARAM)i, 0);
+    if (s->active > i) s->active--;
+    else if (was_active) s->active = s->pages.empty() ? -1 : std::min(s->active, (int)s->pages.size() - 1);
+    if (s->active >= 0 && s->tab) send(s->tab, 0x130C, (WPARAM)s->active, 0);
+    if (sp.own) destroy_page(sp.pg);
+}
+
+void layout(sheet *s)
+{
+    UI("user32", AdjustWindowRectEx, BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD));
+    SIZE ps = max_page_size(s);
+    RECT m = { 0, 0, 4, 4 }; map_dlg(s->hwnd, &m);   /* margins: 4 dialog units */
+    RECT bs = { 0, 0, 50, 14 }; map_dlg(s->hwnd, &bs);
+    int mx = m.right, my = m.bottom, bw = bs.right, bh = bs.bottom, cw, ch;
+    if (!s->wizard) {
+        RECT tr = { 0, 0, ps.cx, ps.cy };
+        send(s->tab, 0x1328 /* TCM_ADJUSTRECT */, TRUE, (LPARAM)&tr);
+        int tw = tr.right - tr.left, th = tr.bottom - tr.top;
+        set_window_pos(s->tab, nullptr, mx, my, tw, th, 0x0014);
+        RECT disp = { 0, 0, tw, th };
+        send(s->tab, 0x1328, FALSE, (LPARAM)&disp);
+        s->page_rect = { mx + disp.left, my + disp.top, mx + disp.left + ps.cx, my + disp.top + ps.cy };
+        cw = mx + tw + mx;
+        int by = my + th + my;
+        ch = by + bh + my;
+        int ids[4] = { IDOK_, IDCANCEL_, IDC_APPLY_BUTTON, IDHELP_ }, x = cw - mx;
+        bool vis[4] = { true, true, !(s->flags & PSH_NOAPPLYNOW), (s->flags & PSH_HASHELP) != 0 };
+        for (int k = 3; k >= 0; k--) {
+            HWND b = item(s->hwnd, ids[k]);
+            if (!vis[k]) { show(b, false); continue; }
+            x -= bw;
+            set_window_pos(b, nullptr, x, by, bw, bh, 0x0014);
+            x -= mx;
+        }
+    } else {
+        s->header_h = 0;
+        if (s->wizard97 && (s->flags & PSH_HEADER)) { RECT hr = { 0, 0, 0, 36 }; map_dlg(s->hwnd, &hr); s->header_h = hr.bottom; }
+        s->page_rect = { 0, s->header_h, ps.cx, s->header_h + ps.cy };
+        if (!s->wizard97) { s->page_rect.left = mx * 2; s->page_rect.top = my * 2; s->page_rect.right += mx * 2; s->page_rect.bottom += my * 2; }
+        cw = s->page_rect.right + (s->wizard97 ? 0 : mx * 2);
+        int ly = s->page_rect.bottom + my;
+        set_window_pos(item(s->hwnd, IDC_SUNKEN_LINE), nullptr, 0, ly, cw, 2, 0x0014);
+        int by = ly + 2 + my;
+        ch = by + bh + my;
+        int x = cw - mx;
+        HWND help = item(s->hwnd, IDHELP_);
+        if (s->flags & (PSH_HASHELP | PSH_WIZARDCONTEXTHELP)) { x -= bw; set_window_pos(help, nullptr, x, by, bw, bh, 0x0014); x -= mx; } else show(help, false);
+        x -= bw; set_window_pos(item(s->hwnd, IDCANCEL_), nullptr, x, by, bw, bh, 0x0014); x -= mx;
+        if (s->flags & PSH_WIZARDHASFINISH) { x -= bw; set_window_pos(item(s->hwnd, IDC_FINISH_BUTTON), nullptr, x, by, bw, bh, 0x0014); x -= mx; }
+        x -= bw; set_window_pos(item(s->hwnd, IDC_NEXT_BUTTON), nullptr, x, by, bw, bh, 0x0014);
+        if (!(s->flags & PSH_WIZARDHASFINISH)) set_window_pos(item(s->hwnd, IDC_FINISH_BUTTON), nullptr, x, by, bw, bh, 0x0014);
+        x -= bw; set_window_pos(item(s->hwnd, IDC_BACK_BUTTON), nullptr, x, by, bw, bh, 0x0014);
+    }
+    RECT wr = { 0, 0, cw, ch };
+    tt_window *w = tt_window_get(s->hwnd);
+    AdjustWindowRectEx_(&wr, w ? w->style : 0, FALSE, w ? w->exstyle : 0);
+    RECT cur; window_rect(s->hwnd, &cur);
+    int x = cur.left, y = cur.top;
+    if (s->parent) {   /* centred on the owner */
+        RECT pr; window_rect(s->parent, &pr);
+        x = pr.left + ((pr.right - pr.left) - (wr.right - wr.left)) / 2; y = pr.top + ((pr.bottom - pr.top) - (wr.bottom - wr.top)) / 2;
+    }
+    set_window_pos(s->hwnd, nullptr, x, y, wr.right - wr.left, wr.bottom - wr.top, 0x0014);
+}
+
+void paint_header(sheet *s, HDC dc)
+{
+    if (!s->wizard97 || !s->header_h || s->active < 0) return;
+    page *pg = s->pages[(size_t)s->active].pg;
+    if (pg->p()->dwFlags & PSP_HIDEHEADER) return;
+    gdi g(dc);
+    RECT c; client_rect(s->hwnd, &c);
+    RECT hr = { 0, 0, c.right, s->header_h };
+    g.fill(hr, sysbrush(COLOR_WINDOW));
+    g.line(0, s->header_h - 2, c.right, s->header_h - 1, syscolor(COLOR_BTNSHADOW));
+    g.line(0, s->header_h - 1, c.right, s->header_h, syscolor(COLOR_BTNHIGHLIGHT));
+    int right = c.right - 8;
+    if (s->header_bmp) {
+        struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } b = {};
+        UI("gdi32", GetObjectW, int (WINAPI *)(HANDLE, int, void *)); UI("gdi32", CreateCompatibleDC, HDC (WINAPI *)(HDC)); UI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
+        if (GetObjectW_(s->header_bmp, sizeof b, &b)) {
+            HDC mem = CreateCompatibleDC_(dc);
+            gdi gm(mem); HANDLE o = gm.select(s->header_bmp);
+            int bx = c.right - b.width - 4, byy = (s->header_h - 2 - b.height) / 2;
+            g.blit(bx, byy, b.width, b.height, mem, 0, 0);
+            gm.select(o); DeleteDC_(mem);
+            right = bx - 4;
+        }
+    }
+    g.mode(1);
+    g.fg(syscolor(COLOR_WINDOWTEXT));
+    HANDLE of = g.select(s->header_font ? s->header_font : default_font());
+    RECT t = { 22, 6, right, s->header_h / 2 };
+    g.text(pg->header_title, t, 0x20 | 0x800);
+    g.select(default_font());
+    RECT st = { 44, s->header_h / 2 - 2, right, s->header_h - 4 };
+    g.text(pg->header_sub, st, 0x10 | 0x800);
+    g.select(of);
+}
+
+INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    sheet *s = sheet_of(h);
+    auto result = [h](LRESULT r) { set_long(h, DWLP_MSGRESULT, (LONG)r); UI("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR)); SetWindowLongPtrW_(h, DWLP_MSGRESULT, r); return (INT_PTR)TRUE; };
+    switch (m) {
+    case 0x0110: {   /* WM_INITDIALOG */
+        s = (sheet *)lp;
+        UI("user32", SetPropW, BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE));
+        SetPropW_(h, (const WCHAR *)u"TitaniaPropSheet", (HANDLE)s);
+        s->hwnd = h;
+        s->tab = item(h, IDC_TABCONTROL);
+        if (s->wizard97) {
+            UI("gdi32", CreateFontW, HANDLE (WINAPI *)(int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, const WCHAR *));
+            s->header_font = CreateFontW_(-11, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, (const WCHAR *)u"MS Shell Dlg");
+        }
+        for (size_t i = 0; i < s->pages.size(); i++) add_tab(s, (int)i);
+        layout(s);
+        set_text(h, s->caption);
+        for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].pg->p()->dwFlags & PSP_PREMATURE) create_page_window(s, (int)i);
+        enable(item(h, IDC_APPLY_BUTTON), false);
+        if (s->wizard) wizard_buttons(s, PSWIZB_BACK | PSWIZB_NEXT);
+        s->initializing = false;
+        if (!set_cur_sel(s, s->start, false) && !s->pages.empty()) set_cur_sel(s, 0, false);
+        if ((s->h.dwFlags & PSH_USECALLBACK) && s->h.pfnCallback) ((sheet_cb_t)s->h.pfnCallback)(h, PSCB_INITIALIZED, 0);
+        return TRUE;
+    }
+    case 0x000F: { if (!s || !s->wizard97) return FALSE; painter p(h); if (p.dc) paint_header(s, p.dc); return TRUE; }
+    case 0x0111: {   /* WM_COMMAND */
+        if (!s) return FALSE;
+        switch (UI_LOWORD(wp)) {
+        case IDOK_: press(s, PSBTN_OK); break;
+        case IDCANCEL_: press(s, PSBTN_CANCEL); break;
+        case IDC_APPLY_BUTTON: press(s, PSBTN_APPLYNOW); break;
+        case IDHELP_: press(s, PSBTN_HELP); break;
+        case IDC_BACK_BUTTON: press(s, PSBTN_BACK); break;
+        case IDC_NEXT_BUTTON: press(s, PSBTN_NEXT); break;
+        case IDC_FINISH_BUTTON: press(s, PSBTN_FINISH); break;
+        default: return FALSE;
+        }
+        if (s->modeless && !s->active_valid) { /* the application destroys a modeless sheet */ }
+        return TRUE;
+    }
+    case 0x004E: {   /* WM_NOTIFY from the tab control */
+        if (!s) return FALSE;
+        NMHDR_ *nm = (NMHDR_ *)lp;
+        if (nm->hwndFrom != s->tab || s->initializing) return FALSE;   /* the first tab inserted selects itself */
+        if ((int)nm->code == TCN_SELCHANGING_) {
+            bool refuse = s->active >= 0 && page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0);
+            return result(refuse);
+        }
+        if ((int)nm->code == TCN_SELCHANGE_) {
+            int i = (int)send(s->tab, 0x130B /* TCM_GETCURSEL */, 0, 0);
+            if (!set_cur_sel(s, i, false)) send(s->tab, 0x130C, (WPARAM)s->active, 0);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case 0x0010: if (s) press(s, PSBTN_CANCEL); return TRUE;   /* WM_CLOSE */
+    case 0x0082: {   /* WM_NCDESTROY */
+        if (!s) return FALSE;
+        UI("user32", RemovePropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
+        UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+        RemovePropW_(h, (const WCHAR *)u"TitaniaPropSheet");
+        if (s->header_font) DeleteObject_(s->header_font);
+        for (sheet_page &sp : s->pages) if (sp.own) destroy_page(sp.pg);
+        s->pages.clear();
+        if (s->modeless) delete s;
+        return FALSE;
+    }
+    }
+    if (!s || m < 0x0400 + 101 || m > 0x0400 + 140) return FALSE;
+    switch (m) {
+    case 0x0400 + 101: {   /* PSM_SETCURSEL: index, or the page handle */
+        int i = lp ? page_index(s, page_of((void *)lp)) : (int)wp;
+        return result(set_cur_sel(s, i, true));
+    }
+    case 0x0400 + 114: {   /* PSM_SETCURSELID */
+        for (size_t k = 0; k < s->pages.size(); k++) if ((LPARAM)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == lp) return result(set_cur_sel(s, (int)k, true));
+        return result(FALSE);
+    }
+    case 0x0400 + 102: {   /* PSM_REMOVEPAGE: index, or the page handle */
+        int i = lp ? page_index(s, page_of((void *)lp)) : (int)wp;
+        remove_page(s, i);
+        return result(0);
+    }
+    case 0x0400 + 103: case 0x0400 + 119: {   /* PSM_ADDPAGE, PSM_INSERTPAGE (wParam index or page to insert after) */
+        page *pg = page_of((void *)lp);
+        if (!pg) return result(FALSE);
+        int at = (int)s->pages.size();
+        if (m == 0x0400 + 119) {
+            if (wp < 0x10000) at = std::min((int)wp, (int)s->pages.size());
+            else { int k = page_index(s, page_of((void *)wp)); if (k < 0) return result(FALSE); at = k + 1; }
+        }
+        s->pages.insert(s->pages.begin() + at, sheet_page{ pg, nullptr, true });
+        if (s->active >= at) s->active++;
+        add_tab(s, at);
+        if (s->active < 0) set_cur_sel(s, 0, false);
+        return result(m == 0x0400 + 119 ? at : TRUE);
+    }
+    case 0x0400 + 104:   /* PSM_CHANGED */
+        if (std::find(s->changed_pages.begin(), s->changed_pages.end(), (HWND)wp) == s->changed_pages.end()) s->changed_pages.push_back((HWND)wp);
+        s->changed = true; enable(item(h, IDC_APPLY_BUTTON), true);
+        return result(0);
+    case 0x0400 + 109:   /* PSM_UNCHANGED */
+        s->changed_pages.erase(std::remove(s->changed_pages.begin(), s->changed_pages.end(), (HWND)wp), s->changed_pages.end());
+        if (s->changed_pages.empty()) { s->changed = false; enable(item(h, IDC_APPLY_BUTTON), false); }
+        return result(0);
+    case 0x0400 + 105: if (s->result != ID_PSREBOOTSYSTEM) s->result = ID_PSRESTARTWINDOWS; return result(0);   /* PSM_RESTARTWINDOWS */
+    case 0x0400 + 106: s->result = ID_PSREBOOTSYSTEM; return result(0);   /* PSM_REBOOTSYSTEM */
+    case 0x0400 + 107: {   /* PSM_CANCELTOCLOSE */
+        enable(item(h, IDCANCEL_), false);
+        set_text(item(h, IDOK_), u"Close");
+        return result(0);
+    }
+    case 0x0400 + 108: {   /* PSM_QUERYSIBLINGS: every page until one answers */
+        for (sheet_page &sp : s->pages) if (sp.hwnd) { LRESULT r = send(sp.hwnd, 0x040C /* PSM_QUERYSIBLINGS */, wp, lp); if (r) return result(r); }
+        return result(0);
+    }
+    case 0x0400 + 110: return result(apply(s, 0));   /* PSM_APPLY */
+    case 0x0400 + 111: case 0x0400 + 120: {   /* PSM_SETTITLEA/W: PSH_PROPTITLE in wParam */
+        std::u16string t = res_string(s->h.hInstance, (const void *)lp, m == 0x0400 + 111);
+        if (wp & PSH_PROPTITLE) t = u"Properties for " + t;
+        s->caption = t; set_text(h, t);
+        return result(0);
+    }
+    case 0x0400 + 112: wizard_buttons(s, (DWORD)lp); return result(0);   /* PSM_SETWIZBUTTONS */
+    case 0x0400 + 113: press(s, (int)wp); return result(0);              /* PSM_PRESSBUTTON */
+    case 0x0400 + 115: case 0x0400 + 121: {   /* PSM_SETFINISHTEXTA/W: Finish replaces Next, Back goes */
+        s->finish_text = text_in((const void *)lp, m == 0x0400 + 115);
+        HWND fin = item(h, IDC_FINISH_BUTTON);
+        set_text(fin, s->finish_text);
+        show(item(h, IDC_NEXT_BUTTON), false); show(item(h, IDC_BACK_BUTTON), false);
+        show(fin, true); enable(fin, true);
+        send(h, 0x0401, IDC_FINISH_BUTTON, 0);
+        return result(0);
+    }
+    case 0x0400 + 116: return result((LRESULT)s->tab);   /* PSM_GETTABCONTROL */
+    case 0x0400 + 117: {   /* PSM_ISDIALOGMESSAGE */
+        MSG *msg = (MSG *)lp;
+        UI("user32", IsDialogMessageW, BOOL (WINAPI *)(HWND, MSG *));
+        if (msg && msg->message == 0x0100 && msg->wParam == 0x09 && key_down(0x11) && s->tab && !s->wizard) {   /* Ctrl+Tab cycles the pages */
+            int n = (int)s->pages.size();
+            if (n) { int i = (s->active + (key_down(0x10) ? n - 1 : 1)) % n; set_cur_sel(s, i, true); }
+            return result(TRUE);
+        }
+        BOOL r = msg && s->active >= 0 && s->pages[(size_t)s->active].hwnd && IsDialogMessageW_(s->pages[(size_t)s->active].hwnd, msg);
+        if (!r && msg) r = IsDialogMessageW_(h, msg);
+        return result(r);
+    }
+    case 0x0400 + 118: return result(s->active_valid && s->active >= 0 ? (LRESULT)s->pages[(size_t)s->active].hwnd : 0);   /* PSM_GETCURRENTPAGEHWND */
+    case 0x0400 + 125: case 0x0400 + 126: {   /* PSM_SETHEADERTITLEA/W */
+        if ((int)wp < 0 || wp >= s->pages.size()) return result(0);
+        s->pages[wp].pg->header_title = text_in((const void *)lp, m == 0x0400 + 125);
+        update_header(s);
+        return result(0);
+    }
+    case 0x0400 + 127: case 0x0400 + 128: {   /* PSM_SETHEADERSUBTITLEA/W */
+        if ((int)wp < 0 || wp >= s->pages.size()) return result(0);
+        s->pages[wp].pg->header_sub = text_in((const void *)lp, m == 0x0400 + 127);
+        update_header(s);
+        return result(0);
+    }
+    case 0x0400 + 129: return result(hwnd_index(s, (HWND)wp));   /* PSM_HWNDTOINDEX */
+    case 0x0400 + 130: return result((int)wp >= 0 && wp < s->pages.size() ? (LRESULT)s->pages[wp].hwnd : 0);   /* PSM_INDEXTOHWND */
+    case 0x0400 + 131: return result(page_index(s, page_of((void *)lp)));   /* PSM_PAGETOINDEX */
+    case 0x0400 + 132: return result((int)wp >= 0 && wp < s->pages.size() ? (LRESULT)s->pages[wp].pg : 0);   /* PSM_INDEXTOPAGE */
+    case 0x0400 + 133: {   /* PSM_IDTOINDEX */
+        for (size_t k = 0; k < s->pages.size(); k++) if ((LPARAM)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == lp) return result((LRESULT)k);
+        return result(-1);
+    }
+    case 0x0400 + 134: return result((int)wp >= 0 && wp < s->pages.size() ? (LRESULT)(ULONG_PTR)s->pages[wp].pg->p()->pszTemplate : 0);   /* PSM_INDEXTOID */
+    case 0x0400 + 135: return result(s->modeless && !s->active_valid ? s->result : -1);   /* PSM_GETRESULT */
+    case 0x0400 + 136: layout(s); return result(TRUE);   /* PSM_RECALCPAGESIZES */
+    case 0x0400 + 137: set_text(item(h, IDC_NEXT_BUTTON), text_in((const void *)lp, false)); return result(0);   /* PSM_SETNEXTTEXTW */
+    case 0x0400 + 138: {   /* PSM_SHOWWIZBUTTONS: wParam the buttons to show (of lParam's) */
+        static const struct { DWORD f; int id; } map[] = { { PSWIZB_BACK, IDC_BACK_BUTTON }, { PSWIZB_NEXT, IDC_NEXT_BUTTON }, { PSWIZB_FINISH, IDC_FINISH_BUTTON }, { PSWIZB_CANCEL, IDCANCEL_ } };
+        for (auto &e : map) if (lp & e.f) show(item(h, e.id), (wp & e.f) != 0);
+        return result(0);
+    }
+    case 0x0400 + 139: {   /* PSM_ENABLEWIZBUTTONS */
+        static const struct { DWORD f; int id; } map[] = { { PSWIZB_BACK, IDC_BACK_BUTTON }, { PSWIZB_NEXT, IDC_NEXT_BUTTON }, { PSWIZB_FINISH, IDC_FINISH_BUTTON }, { PSWIZB_CANCEL, IDCANCEL_ } };
+        for (auto &e : map) if (lp & e.f) enable(item(h, e.id), (wp & e.f) != 0);
+        return result(0);
+    }
+    case 0x0400 + 140: {   /* PSM_SETBUTTONTEXTW */
+        static const int ids[] = { IDC_BACK_BUTTON, IDC_NEXT_BUTTON, IDC_FINISH_BUTTON, IDOK_, IDC_APPLY_BUTTON, IDCANCEL_, IDHELP_ };
+        if (wp < 7) set_text(item(h, ids[wp]), text_in((const void *)lp, false));
+        return result(0);
+    }
+    }
+    return FALSE;
+}
+
+/* the sheet's dialog template: buttons (and a tab control) placed by layout() */
+struct tmpl {
+    std::vector<WORD> w;
+    void dword(DWORD d) { w.push_back((WORD)(d & 0xFFFF)); w.push_back((WORD)(d >> 16)); }
+    void str(const char16_t *s) { while (*s) w.push_back(*s++); w.push_back(0); }
+    void align() { if (w.size() & 1) w.push_back(0); }
+    void control(DWORD style, int id, const char16_t *cls, WORD cls_atom, const char16_t *text)
+    {
+        align();
+        dword(style | 0x40000000 | 0x10000000); dword(0);
+        w.push_back(0); w.push_back(0); w.push_back(10); w.push_back(10); w.push_back((WORD)id);
+        if (cls) str(cls); else { w.push_back(0xFFFF); w.push_back(cls_atom); }
+        str(text);
+        w.push_back(0);
+    }
+};
+INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
+{
+    if (!hdr || hdr->dwSize < offsetof(PROPSHEETHEADER_, hbmWatermark)) return -1;
+    UI("comctl32", InitCommonControls, void (WINAPI *)(void));
+    InitCommonControls_();
+    sheet *s = new sheet();
+    memcpy(&s->h, hdr, std::min<size_t>(hdr->dwSize, sizeof s->h));
+    s->ansi = ansi; s->flags = hdr->dwFlags; s->parent = hdr->hwndParent;
+    s->wizard = s->flags & (PSH_WIZARD | PSH_WIZARD97 | PSH_WIZARD97_OLD | PSH_AEROWIZARD | PSH_WIZARD_LITE);
+    s->wizard97 = s->flags & (PSH_WIZARD97 | PSH_WIZARD97_OLD | PSH_AEROWIZARD);
+    s->modeless = s->flags & PSH_MODELESS;
+    if (s->wizard97 && (s->flags & PSH_HEADER) && hdr->dwSize > offsetof(PROPSHEETHEADER_, hbmHeader)) {
+        if (s->flags & PSH_USEHBMHEADER) s->header_bmp = hdr->hbmHeader;
+        else if (hdr->hbmHeader) { UI("user32", LoadBitmapW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)); s->header_bmp = LoadBitmapW_(hdr->hInstance, (const WCHAR *)hdr->hbmHeader); }
+    }
+    /* pages */
+    if (s->flags & PSH_PROPSHEETPAGE) {
+        const BYTE *p = (const BYTE *)hdr->ppsp;
+        for (UINT i = 0; p && i < hdr->nPages; i++) {
+            const PROPSHEETPAGE_ *psp = (const PROPSHEETPAGE_ *)p;
+            page *pg = create_page(psp, ansi);
+            if (pg) s->pages.push_back(sheet_page{ pg, nullptr, true });
+            p += psp->dwSize;
+        }
+    } else {
+        void *const *ph = (void *const *)hdr->ppsp;
+        for (UINT i = 0; ph && i < hdr->nPages; i++) { page *pg = page_of(ph[i]); if (pg) s->pages.push_back(sheet_page{ pg, nullptr, true }); }
+    }
+    if (s->flags & PSH_USEPSTARTPAGE) {
+        std::u16string want = res_string(hdr->hInstance, hdr->nStartPage, ansi);
+        for (size_t i = 0; i < s->pages.size(); i++) { if (s->pages[i].pg->title == want) s->start = (int)i; }
+    } else s->start = (int)(UINT_PTR)hdr->nStartPage;
+    if (s->start < 0 || s->start >= (int)s->pages.size()) s->start = 0;
+    s->caption = res_string(hdr->hInstance, hdr->pszCaption, ansi);
+    if ((s->flags & PSH_PROPTITLE) && !s->wizard) s->caption = u"Properties for " + s->caption;
+    /* the template */
+    tmpl t;
+    DWORD style = 0x80000000 /* WS_POPUP */ | 0x00C00000 /* WS_CAPTION */ | 0x00080000 /* WS_SYSMENU */ | 0x80 /* DS_MODALFRAME */ | 0x40 /* DS_SETFONT */
+                | 0x4 /* DS_3DLOOK */ | 0x800 /* DS_CENTER */ | ((s->flags & PSH_NOCONTEXTHELP) || s->wizard ? 0 : 0x2000 /* DS_CONTEXTHELP */);
+    t.dword(style); t.dword(0x10000 /* WS_EX_CONTROLPARENT */);
+    WORD ncontrols = s->wizard ? 6 : 5;
+    t.w.push_back(ncontrols); t.w.push_back(0); t.w.push_back(0); t.w.push_back(200); t.w.push_back(150);
+    t.w.push_back(0); t.w.push_back(0); t.w.push_back(0);   /* no menu, default class, empty title */
+    t.w.push_back(8); t.str(u"MS Shell Dlg");
+    if (s->wizard) {
+        t.control(0x00010000 | 0x00020000 /* WS_TABSTOP | WS_GROUP */, IDC_BACK_BUTTON, nullptr, 0x0080, u"< &Back");
+        t.control(0x00010000 | 1 /* BS_DEFPUSHBUTTON */, IDC_NEXT_BUTTON, nullptr, 0x0080, u"&Next >");
+        t.control(0x00010000, IDC_FINISH_BUTTON, nullptr, 0x0080, u"Finish");
+        t.control(0x00010000, IDCANCEL_, nullptr, 0x0080, u"Cancel");
+        t.control(0x00010000, IDHELP_, nullptr, 0x0080, u"&Help");
+        t.control(0x10 /* SS_ETCHEDHORZ */, IDC_SUNKEN_LINE, nullptr, 0x0082, u"");
+    } else {
+        t.control(0x00010000 | 0x00020000 | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x200 /* TCS_MULTILINE */, IDC_TABCONTROL, u"SysTabControl32", 0, u"");
+        t.control(0x00010000 | 0x00020000 | 1, IDOK_, nullptr, 0x0080, u"OK");
+        t.control(0x00010000, IDCANCEL_, nullptr, 0x0080, u"Cancel");
+        t.control(0x00010000, IDC_APPLY_BUTTON, nullptr, 0x0080, u"&Apply");
+        t.control(0x00010000, IDHELP_, nullptr, 0x0080, u"Help");
+    }
+    if ((s->flags & PSH_USECALLBACK) && hdr->pfnCallback) ((sheet_cb_t)hdr->pfnCallback)(nullptr, PSCB_PRECREATE, (LPARAM)t.w.data());
+    UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
+    HWND h = CreateDialogIndirectParamW_(hdr->hInstance, t.w.data(), s->parent, sheet_proc, (LPARAM)s);
+    if (!h) { for (sheet_page &sp : s->pages) if (sp.own) destroy_page(sp.pg); delete s; return -1; }
+    show(h, true);
+    if (s->modeless) return (INT_PTR)h;
+    /* modal: the owner is disabled while the sheet runs */
+    UI("user32", GetMessageW, BOOL (WINAPI *)(MSG *, HWND, UINT, UINT));
+    UI("user32", PostQuitMessage, void (WINAPI *)(int));
+    UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+    if (s->parent) enable(s->parent, false);
+    MSG msg = {};
+    BOOL r = TRUE;
+    while (win_alive(h) && !s->ended && (r = GetMessageW_(&msg, nullptr, 0, 0)) > 0) {
+        if (!send(h, 0x0400 + 117 /* PSM_ISDIALOGMESSAGE */, 0, (LPARAM)&msg)) { translate(&msg); dispatch(&msg); }
+    }
+    if (r == 0) PostQuitMessage_((int)msg.wParam);
+    INT_PTR ret = r < 0 ? -1 : s->result;
+    if (s->parent) enable(s->parent, true);
+    DestroyWindow_(h);
+    delete s;
+    return ret;
+}
+
+}   // namespace
+
+static WINAPI void *tt_CreatePropertySheetPageW(const void *psp) { return create_page((const PROPSHEETPAGE_ *)psp, false); }
+static WINAPI void *tt_CreatePropertySheetPageA(const void *psp) { return create_page((const PROPSHEETPAGE_ *)psp, true); }
+static WINAPI BOOL tt_DestroyPropertySheetPage(void *h) { page *pg = page_of(h); if (!pg) return FALSE; destroy_page(pg); return TRUE; }
+static WINAPI INT_PTR tt_PropertySheetW(const void *h) { return property_sheet((const PROPSHEETHEADER_ *)h, false); }
+static WINAPI INT_PTR tt_PropertySheetA(const void *h) { return property_sheet((const PROPSHEETHEADER_ *)h, true); }
+
+TT_EXPORTS("comctl32", comctl32_propsheet,
+    TT_X(CreatePropertySheetPageW), TT_X(CreatePropertySheetPageA), { "CreatePropertySheetPage", (void *)tt_CreatePropertySheetPageA },
+    TT_X(DestroyPropertySheetPage), TT_X(PropertySheetW), TT_X(PropertySheetA), { "PropertySheet", (void *)tt_PropertySheetA })

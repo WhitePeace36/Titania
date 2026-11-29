@@ -1511,6 +1511,328 @@ static void test_toolbar(void)
     DeleteObject(strip);
 }
 
+/* ------------------------------------------------------------------ tab control */
+
+static int tab_insert(HWND tab, int at, const WCHAR *text, LPARAM lp)
+{
+    TCITEMW it = { TCIF_TEXT | TCIF_PARAM }; it.pszText = (WCHAR *)text; it.lParam = lp;
+    return (int)SendMessageW(tab, TCM_INSERTITEMW, at, (LPARAM)&it);
+}
+
+static void test_tab(void)
+{
+    nccn = 0;
+    HWND tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 300, 150, ccparent, (HMENU)90, NULL, NULL);
+    CHECK(tab != NULL);
+    CHECK(SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 0 && SendMessageW(tab, TCM_GETCURSEL, 0, 0) == -1);
+    /* the first item becomes the selection (TCN_SELCHANGING/TCN_SELCHANGE) */
+    CHECK(tab_insert(tab, 0, L"General", 11) == 0);
+    CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 0 && SendMessageW(tab, TCM_GETCURFOCUS, 0, 0) == 0);
+    CHECK(count_cc(WM_NOTIFY, TCN_SELCHANGING) == 1 && count_cc(WM_NOTIFY, TCN_SELCHANGE) == 1);
+    CHECK(tab_insert(tab, 5, L"Advanced", 22) == 1);   /* past the end: appended */
+    CHECK(tab_insert(tab, 0, L"First", 33) == 0);      /* before the selection: it moves on */
+    CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 1);
+    TCITEMW bad = { TCIF_TEXT }; bad.pszText = L"x";
+    CHECK(SendMessageW(tab, TCM_INSERTITEMW, -1, (LPARAM)&bad) == -1);   /* failure: negative index */
+    CHECK(SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 3);
+    /* items in both character sets */
+    WCHAR buf[32]; char abuf[32];
+    TCITEMW it = { TCIF_TEXT | TCIF_PARAM | TCIF_IMAGE }; it.pszText = buf; it.cchTextMax = 32;
+    CHECK(SendMessageW(tab, TCM_GETITEMW, 2, (LPARAM)&it) && !wcscmp(buf, L"Advanced") && it.lParam == 22 && it.iImage == -1);
+    CHECK(!SendMessageW(tab, TCM_GETITEMW, 3, (LPARAM)&it));   /* failure: no such item */
+    TCITEMA ia = { TCIF_TEXT }; ia.pszText = abuf; ia.cchTextMax = 32;
+    CHECK(SendMessageA(tab, TCM_GETITEMA, 0, (LPARAM)&ia) && !strcmp(abuf, "First"));
+    ia.pszText = "Erste";
+    CHECK(SendMessageA(tab, TCM_SETITEMA, 0, (LPARAM)&ia));
+    it.mask = TCIF_TEXT;
+    CHECK(SendMessageW(tab, TCM_GETITEMW, 0, (LPARAM)&it) && !wcscmp(buf, L"Erste"));
+    /* state */
+    it.mask = TCIF_STATE; it.dwState = TCIS_HIGHLIGHTED; it.dwStateMask = TCIS_HIGHLIGHTED;
+    CHECK(SendMessageW(tab, TCM_SETITEMW, 1, (LPARAM)&it));
+    it.dwState = 0; it.dwStateMask = 0xFF;
+    CHECK(SendMessageW(tab, TCM_GETITEMW, 1, (LPARAM)&it) && it.dwState == TCIS_HIGHLIGHTED);
+    CHECK(SendMessageW(tab, TCM_HIGHLIGHTITEM, 1, MAKELPARAM(FALSE, 0)) && !SendMessageW(tab, TCM_HIGHLIGHTITEM, 7, MAKELPARAM(TRUE, 0)));
+    /* item rectangles: left to right, from the selected-tab offset, sized by the text */
+    RECT r0, r1, r2;
+    CHECK(SendMessageW(tab, TCM_GETITEMRECT, 0, (LPARAM)&r0) && SendMessageW(tab, TCM_GETITEMRECT, 1, (LPARAM)&r1) && SendMessageW(tab, TCM_GETITEMRECT, 2, (LPARAM)&r2));
+    CHECK(r0.left == 2 && r1.left == r0.right && r2.left == r1.right && r2.right - r2.left > r0.right - r0.left && r0.top == 0 && r0.bottom > 10);
+    CHECK(!SendMessageW(tab, TCM_GETITEMRECT, 3, (LPARAM)&r0));
+    CHECK(SendMessageW(tab, TCM_GETROWCOUNT, 0, 0) == 1);
+    /* hit-testing */
+    TCHITTESTINFO hi = { { r2.left + 3, r2.top + 3 } };
+    CHECK(SendMessageW(tab, TCM_HITTEST, 0, (LPARAM)&hi) == 2 && hi.flags == TCHT_ONITEM);
+    hi.pt.y = 120;
+    CHECK(SendMessageW(tab, TCM_HITTEST, 0, (LPARAM)&hi) == -1 && hi.flags == TCHT_NOWHERE);
+    /* TCM_ADJUSTRECT: display rectangle and window rectangle are inverses */
+    RECT ar = { 0, 0, 300, 150 }, orig = ar;
+    SendMessageW(tab, TCM_ADJUSTRECT, FALSE, (LPARAM)&ar);
+    CHECK(ar.left == 4 && ar.top == r0.bottom - r0.top + 4 && ar.right == 296 && ar.bottom == 146);
+    SendMessageW(tab, TCM_ADJUSTRECT, TRUE, (LPARAM)&ar);
+    CHECK(EqualRect(&ar, &orig));
+    /* TCM_SETCURSEL: no notifications, the previous selection; bad indices give -1 */
+    nccn = 0;
+    CHECK(SendMessageW(tab, TCM_SETCURSEL, 2, 0) == 1 && SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 2 && nccn == 0);
+    CHECK(SendMessageW(tab, TCM_SETCURSEL, 9, 0) == -1 && SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 2);
+    /* a click: TCN_SELCHANGING, TCN_SELCHANGE; a refusing parent keeps the selection */
+    nccn = 0;
+    SendMessageW(tab, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r0.left + 3, r0.top + 5));
+    SendMessageW(tab, WM_LBUTTONUP, 0, MAKELPARAM(r0.left + 3, r0.top + 5));
+    CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 0);
+    int a = find_cc(WM_NOTIFY, TCN_SELCHANGING, 0), b = find_cc(WM_NOTIFY, TCN_SELCHANGE, 0), c = find_cc(WM_NOTIFY, NM_CLICK, 0);
+    CHECK(a >= 0 && b > a && c > b && ccn[a].wp == 90);
+    /* keyboard: TCN_KEYDOWN first */
+    nccn = 0;
+    SendMessageW(tab, WM_KEYDOWN, VK_RIGHT, 0);
+    CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 1 && find_cc(WM_NOTIFY, TCN_KEYDOWN, 0) == 0);
+    SendMessageW(tab, WM_KEYDOWN, VK_END, 0);
+    CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 2);
+    /* TCM_SETCURFOCUS selects with notifications */
+    nccn = 0;
+    SendMessageW(tab, TCM_SETCURFOCUS, 0, 0);
+    CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 0 && count_cc(WM_NOTIFY, TCN_SELCHANGE) == 1);
+    /* deleting */
+    CHECK(SendMessageW(tab, TCM_DELETEITEM, 0, 0) && SendMessageW(tab, TCM_GETCURSEL, 0, 0) == -1 && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 2);
+    CHECK(!SendMessageW(tab, TCM_DELETEITEM, 5, 0));
+    SendMessageW(tab, TCM_SETCURSEL, 1, 0);
+    CHECK(SendMessageW(tab, TCM_DELETEITEM, 0, 0) && SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 0);
+    CHECK(SendMessageW(tab, TCM_DELETEALLITEMS, 0, 0) && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 0 && SendMessageW(tab, TCM_GETCURSEL, 0, 0) == -1);
+    /* item extra bytes: only while empty */
+    CHECK(SendMessageW(tab, TCM_SETITEMEXTRA, 2 * sizeof(LPARAM), 0));
+    struct { TCITEMHEADERW h; LPARAM data[2]; } big = { { TCIF_TEXT | TCIF_PARAM, 0, 0, L"Big" }, { 5, 6 } };
+    CHECK(SendMessageW(tab, TCM_INSERTITEMW, 0, (LPARAM)&big) == 0);
+    struct { TCITEMHEADERW h; LPARAM data[2]; } back = { { TCIF_PARAM } };
+    CHECK(SendMessageW(tab, TCM_GETITEMW, 0, (LPARAM)&back) && back.data[0] == 5 && back.data[1] == 6);
+    CHECK(!SendMessageW(tab, TCM_SETITEMEXTRA, 4, 0));   /* failure: items exist */
+    /* minimum width, fixed width with TCM_SETITEMSIZE */
+    SendMessageW(tab, TCM_GETITEMRECT, 0, (LPARAM)&r0);
+    SendMessageW(tab, TCM_SETMINTABWIDTH, 0, 150);
+    SendMessageW(tab, TCM_GETITEMRECT, 0, (LPARAM)&r1);
+    CHECK(r1.right - r1.left == 150);
+    DestroyWindow(tab);
+    tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | TCS_FIXEDWIDTH, 10, 10, 300, 150, ccparent, (HMENU)90, NULL, NULL);
+    tab_insert(tab, 0, L"a", 0); tab_insert(tab, 1, L"bbbbbbbbbb", 0);
+    SendMessageW(tab, TCM_SETITEMSIZE, 0, MAKELPARAM(70, 25));
+    SendMessageW(tab, TCM_GETITEMRECT, 0, (LPARAM)&r0); SendMessageW(tab, TCM_GETITEMRECT, 1, (LPARAM)&r1);
+    CHECK(r0.right - r0.left == 70 && r1.right - r1.left == 70 && r0.bottom - r0.top == 25);
+    DestroyWindow(tab);
+    /* multi-line rows */
+    tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | TCS_MULTILINE, 10, 10, 200, 150, ccparent, (HMENU)90, NULL, NULL);
+    for (int i = 0; i < 6; i++) tab_insert(tab, i, L"A long tab", i);
+    CHECK(SendMessageW(tab, TCM_GETROWCOUNT, 0, 0) > 1);
+    DestroyWindow(tab);
+    /* a single line that does not fit scrolls with an up-down child */
+    tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 120, 100, ccparent, (HMENU)90, NULL, NULL);
+    for (int i = 0; i < 6; i++) tab_insert(tab, i, L"A long tab", i);
+    HWND ud = GetDlgItem(tab, 1);
+    CHECK(ud != NULL && IsWindowVisible(ud));
+    SendMessageW(tab, WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, 2), (LPARAM)ud);
+    SendMessageW(tab, TCM_GETITEMRECT, 2, (LPARAM)&r2);
+    CHECK(r2.left == 2);   /* tab 2 leads now */
+    DestroyWindow(tab);
+}
+
+/* ------------------------------------------------------------------ property sheets */
+
+typedef struct { HWND page; int code; LPARAM lp; } psnote;
+static psnote psn_log[256]; static int npsn;
+static int ps_refuse_kill, ps_apply_ret, ps_querycancel, ps_setactive_ret[4], ps_cb_addref, ps_cb_release, ps_cb_create, ps_sheet_cb[4];
+static LPARAM ps_init_lparam[4]; static DWORD ps_init_extra[4];
+static int ps_press_on_init = -1;
+static int page_no(HWND page) { return (int)GetWindowLongPtrW(page, DWLP_USER); }
+static INT_PTR CALLBACK ps_page_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_INITDIALOG) {
+        PROPSHEETPAGEW *psp = (PROPSHEETPAGEW *)l;
+        int n = (int)psp->lParam;
+        SetWindowLongPtrW(h, DWLP_USER, n);
+        if (n >= 0 && n < 4) { ps_init_lparam[n] = psp->lParam; ps_init_extra[n] = *(DWORD *)((BYTE *)psp + sizeof(PROPSHEETPAGEW)); }
+        if (ps_press_on_init >= 0) PostMessageW(GetParent(h), PSM_PRESSBUTTON, ps_press_on_init, 0);
+        return TRUE;
+    }
+    if (m != WM_NOTIFY) return FALSE;
+    NMHDR *nm = (NMHDR *)l;
+    if (npsn < 256) { psn_log[npsn].page = h; psn_log[npsn].code = (int)nm->code; psn_log[npsn].lp = ((PSHNOTIFY *)l)->lParam; npsn++; }
+    LRESULT r = 0;
+    switch ((int)nm->code) {
+    case PSN_KILLACTIVE: r = ps_refuse_kill; break;
+    case PSN_APPLY: r = ps_apply_ret; break;
+    case PSN_QUERYCANCEL: r = ps_querycancel; break;
+    case PSN_SETACTIVE: r = ps_setactive_ret[page_no(h) & 3]; break;
+    default: return FALSE;
+    }
+    SetWindowLongPtrW(h, DWLP_MSGRESULT, r);
+    return TRUE;
+}
+static UINT CALLBACK ps_page_cb(HWND h, UINT msg, PROPSHEETPAGEW *psp)
+{
+    (void)h; (void)psp;
+    if (msg == PSPCB_ADDREF) ps_cb_addref++;
+    else if (msg == PSPCB_RELEASE) ps_cb_release++;
+    else if (msg == PSPCB_CREATE) ps_cb_create++;
+    return 1;
+}
+static int CALLBACK ps_sheet_callback(HWND h, UINT msg, LPARAM l)
+{
+    (void)l;
+    if (msg < 4) ps_sheet_cb[msg] = h ? 2 : 1;
+    return 0;
+}
+static int find_psn(int code, int from) { for (int i = from; i < npsn; i++) if (psn_log[i].code == code) return i; return -1; }
+static int count_psn(int code) { int n = 0; for (int i = 0; i < npsn; i++) if (psn_log[i].code == code) n++; return n; }
+/* a page template: WS_POPUP | WS_CAPTION (the sheet strips those), 150x100 dialog units, one static */
+static WORD page_tmpl[64];
+static const DLGTEMPLATE *make_page_template(void)
+{
+    WORD *p = page_tmpl;
+    DLGTEMPLATE *t = (DLGTEMPLATE *)p;
+    t->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME; t->dwExtendedStyle = 0; t->cdit = 1; t->x = 0; t->y = 0; t->cx = 150; t->cy = 100;
+    p = (WORD *)(t + 1);
+    *p++ = 0; *p++ = 0;   /* no menu, default class */
+    for (const WCHAR *s = L"Page"; ; s++) { *p++ = *s; if (!*s) break; }
+    if ((ULONG_PTR)p & 2) p++;
+    DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
+    it->style = WS_CHILD | WS_VISIBLE; it->dwExtendedStyle = 0; it->x = 5; it->y = 5; it->cx = 60; it->cy = 10; it->id = 100;
+    p = (WORD *)(it + 1);
+    *p++ = 0xFFFF; *p++ = 0x0082;   /* STATIC */
+    for (const WCHAR *s = L"hi"; ; s++) { *p++ = *s; if (!*s) break; }
+    *p++ = 0;
+    return (const DLGTEMPLATE *)page_tmpl;
+}
+typedef struct { PROPSHEETPAGEW psp; DWORD extra; } bigpage;
+static void fill_page(bigpage *bp, int n, const WCHAR *title)
+{
+    memset(bp, 0, sizeof *bp);
+    bp->psp.dwSize = sizeof *bp;   /* the application's data after the structure travels with the page */
+    bp->psp.dwFlags = PSP_DLGINDIRECT | PSP_USETITLE | PSP_USECALLBACK;
+    bp->psp.pResource = make_page_template();
+    bp->psp.pszTitle = title;
+    bp->psp.pfnDlgProc = ps_page_proc;
+    bp->psp.lParam = n;
+    bp->psp.pfnCallback = ps_page_cb;
+    bp->extra = 0xC0FFEE00 + (DWORD)n;
+}
+
+static void test_propsheet(void)
+{
+    /* CreatePropertySheetPage / DestroyPropertySheetPage */
+    bigpage bp; fill_page(&bp, 0, L"One");
+    ps_cb_addref = ps_cb_release = 0;
+    HPROPSHEETPAGE hp = CreatePropertySheetPageW(&bp.psp);
+    CHECK(hp != NULL && ps_cb_addref == 1);
+    CHECK(DestroyPropertySheetPage(hp) && ps_cb_release == 1);
+    CHECK(!DestroyPropertySheetPage(NULL));   /* failure */
+    PROPSHEETPAGEW tiny = { 8 };
+    CHECK(CreatePropertySheetPageW(&tiny) == NULL);   /* failure: too small */
+    /* a modeless property sheet with two pages */
+    bigpage pages[2]; fill_page(&pages[0], 0, L"One"); fill_page(&pages[1], 1, L"Two");
+    PROPSHEETHEADERW h = { sizeof h };
+    h.dwFlags = PSH_PROPSHEETPAGE | PSH_MODELESS | PSH_USECALLBACK; h.hwndParent = ccparent; h.pszCaption = L"Sheet"; h.nPages = 2; h.ppsp = &pages[0].psp;
+    h.pfnCallback = ps_sheet_callback;
+    npsn = 0; memset(ps_sheet_cb, 0, sizeof ps_sheet_cb); ps_cb_create = 0;
+    HWND sheet = (HWND)PropertySheetW(&h);
+    CHECK(sheet != NULL && IsWindow(sheet));
+    CHECK(ps_sheet_cb[PSCB_PRECREATE] == 1 && ps_sheet_cb[PSCB_INITIALIZED] == 2);
+    WCHAR buf[64]; GetWindowTextW(sheet, buf, 64);
+    CHECK(!wcscmp(buf, L"Sheet"));
+    HWND tab = (HWND)SendMessageW(sheet, PSM_GETTABCONTROL, 0, 0);
+    CHECK(tab != NULL && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 2);
+    TCITEMW ti = { TCIF_TEXT }; ti.pszText = buf; ti.cchTextMax = 64;
+    CHECK(SendMessageW(tab, TCM_GETITEMW, 1, (LPARAM)&ti) && !wcscmp(buf, L"Two"));
+    /* only the first page exists; it got the copy of its PROPSHEETPAGE with the trailing data */
+    HWND p0 = (HWND)SendMessageW(sheet, PSM_GETCURRENTPAGEHWND, 0, 0);
+    CHECK(p0 != NULL && GetParent(p0) == sheet && (GetWindowLongW(p0, GWL_STYLE) & (WS_CHILD | WS_CAPTION)) == WS_CHILD);
+    CHECK(ps_init_lparam[0] == 0 && ps_init_extra[0] == 0xC0FFEE00 && ps_cb_create == 1);
+    CHECK(SendMessageW(sheet, PSM_INDEXTOHWND, 1, 0) == 0 && SendMessageW(sheet, PSM_HWNDTOINDEX, (WPARAM)p0, 0) == 0);
+    CHECK(find_psn(PSN_SETACTIVE, 0) >= 0 && psn_log[find_psn(PSN_SETACTIVE, 0)].page == p0);
+    /* the page fills the tab's display area */
+    RECT pr, tr; GetWindowRect(p0, &pr); GetWindowRect(tab, &tr);
+    RECT dlu = { 0, 0, 150, 100 }; MapDialogRect(sheet, &dlu);
+    CHECK(pr.right - pr.left == dlu.right && pr.bottom - pr.top == dlu.bottom && pr.left > tr.left && pr.top > tr.top && pr.right < tr.right);
+    /* switching pages: PSN_KILLACTIVE, then PSN_SETACTIVE on the new page (created now) */
+    npsn = 0;
+    CHECK(SendMessageW(sheet, PSM_SETCURSEL, 1, 0));
+    HWND p1 = (HWND)SendMessageW(sheet, PSM_GETCURRENTPAGEHWND, 0, 0);
+    CHECK(p1 && p1 != p0 && !IsWindowVisible(p0) && IsWindowVisible(p1) && ps_init_extra[1] == 0xC0FFEE01);
+    int k = find_psn(PSN_KILLACTIVE, 0), a = find_psn(PSN_SETACTIVE, 0);
+    CHECK(k >= 0 && psn_log[k].page == p0 && a > k && psn_log[a].page == p1);
+    CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 1);
+    /* a page that refuses PSN_KILLACTIVE keeps the selection */
+    ps_refuse_kill = 1;
+    CHECK(!SendMessageW(sheet, PSM_SETCURSEL, 0, 0));   /* failure */
+    CHECK((HWND)SendMessageW(sheet, PSM_GETCURRENTPAGEHWND, 0, 0) == p1);
+    ps_refuse_kill = 0;
+    /* PSM_CHANGED enables Apply; PSM_APPLY sends PSN_APPLY to every page; PSNRET_INVALID_NOCHANGEPAGE fails */
+    HWND applyb = GetDlgItem(sheet, 0x3021);
+    CHECK(applyb && !IsWindowEnabled(applyb));
+    SendMessageW(sheet, PSM_CHANGED, (WPARAM)p1, 0);
+    CHECK(IsWindowEnabled(applyb));
+    npsn = 0;
+    CHECK(SendMessageW(sheet, PSM_APPLY, 0, 0) && count_psn(PSN_APPLY) == 2 && !IsWindowEnabled(applyb));
+    ps_apply_ret = PSNRET_INVALID_NOCHANGEPAGE;
+    CHECK(!SendMessageW(sheet, PSM_APPLY, 0, 0));
+    ps_apply_ret = 0;
+    /* the page/index/id conversions */
+    CHECK(SendMessageW(sheet, PSM_INDEXTOHWND, 1, 0) == (LRESULT)p1 && SendMessageW(sheet, PSM_PAGETOINDEX, 0, SendMessageW(sheet, PSM_INDEXTOPAGE, 1, 0)) == 1);
+    /* adding and removing pages */
+    bigpage third; fill_page(&third, 2, L"Three");
+    HPROPSHEETPAGE h3 = CreatePropertySheetPageW(&third.psp);
+    CHECK(SendMessageW(sheet, PSM_ADDPAGE, 0, (LPARAM)h3) && SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 3);
+    SendMessageW(sheet, PSM_REMOVEPAGE, 2, 0);
+    CHECK(SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 2);
+    /* Cancel: PSN_QUERYCANCEL may refuse, else PSN_RESET; then the current page handle is NULL */
+    ps_querycancel = 1; npsn = 0;
+    SendMessageW(sheet, PSM_PRESSBUTTON, PSBTN_CANCEL, 0);
+    CHECK(count_psn(PSN_QUERYCANCEL) == 1 && count_psn(PSN_RESET) == 0 && SendMessageW(sheet, PSM_GETCURRENTPAGEHWND, 0, 0) != 0);
+    ps_querycancel = 0;
+    /* OK: PSN_KILLACTIVE, PSN_APPLY with lParam TRUE, then done with result 1 */
+    npsn = 0;
+    SendMessageW(sheet, PSM_PRESSBUTTON, PSBTN_OK, 0);
+    int ap = find_psn(PSN_APPLY, 0);
+    CHECK(find_psn(PSN_KILLACTIVE, 0) >= 0 && ap >= 0 && psn_log[ap].lp == 1);
+    CHECK(SendMessageW(sheet, PSM_GETCURRENTPAGEHWND, 0, 0) == 0 && SendMessageW(sheet, PSM_GETRESULT, 0, 0) == 1);
+    ps_cb_release = 0;
+    DestroyWindow(sheet);
+    CHECK(ps_cb_release == 2);   /* the pages went with the sheet */
+
+    /* a wizard: Back/Next/Finish, PSN_WIZNEXT, a page refusing PSN_SETACTIVE is skipped */
+    bigpage wp[3]; fill_page(&wp[0], 0, L"A"); fill_page(&wp[1], 1, L"B"); fill_page(&wp[2], 2, L"C");
+    PROPSHEETHEADERW wh = { sizeof wh };
+    wh.dwFlags = PSH_PROPSHEETPAGE | PSH_MODELESS | PSH_WIZARD; wh.hwndParent = ccparent; wh.nPages = 3; wh.ppsp = &wp[0].psp;
+    npsn = 0;
+    HWND wiz = (HWND)PropertySheetW(&wh);
+    CHECK(wiz != NULL && SendMessageW(wiz, PSM_GETTABCONTROL, 0, 0) == 0);
+    HWND back = GetDlgItem(wiz, 0x3023), nextb = GetDlgItem(wiz, 0x3024), fin = GetDlgItem(wiz, 0x3025);
+    CHECK(back && nextb && fin && IsWindowVisible(nextb) && !IsWindowVisible(fin));
+    SendMessageW(wiz, PSM_SETWIZBUTTONS, 0, PSWIZB_NEXT);
+    CHECK(!IsWindowEnabled(back) && IsWindowEnabled(nextb));
+    ps_setactive_ret[1] = -1;   /* page B does not want to be shown */
+    npsn = 0;
+    SendMessageW(wiz, PSM_PRESSBUTTON, PSBTN_NEXT, 0);
+    ps_setactive_ret[1] = 0;
+    CHECK(find_psn(PSN_WIZNEXT, 0) == 0);
+    HWND cur = (HWND)SendMessageW(wiz, PSM_GETCURRENTPAGEHWND, 0, 0);
+    CHECK(cur && SendMessageW(wiz, PSM_HWNDTOINDEX, (WPARAM)cur, 0) == 2);
+    SendMessageW(wiz, PSM_SETWIZBUTTONS, 0, PSWIZB_BACK | PSWIZB_FINISH);
+    CHECK(IsWindowVisible(fin) && !IsWindowVisible(nextb) && IsWindowEnabled(fin));
+    SendMessageW(wiz, PSM_PRESSBUTTON, PSBTN_BACK, 0);
+    CHECK(SendMessageW(wiz, PSM_HWNDTOINDEX, SendMessageW(wiz, PSM_GETCURRENTPAGEHWND, 0, 0), 0) == 1 && find_psn(PSN_WIZBACK, 0) >= 0);
+    npsn = 0;
+    SendMessageW(wiz, PSM_PRESSBUTTON, PSBTN_FINISH, 0);
+    CHECK(count_psn(PSN_WIZFINISH) == 1 && SendMessageW(wiz, PSM_GETCURRENTPAGEHWND, 0, 0) == 0 && SendMessageW(wiz, PSM_GETRESULT, 0, 0) == 1);
+    DestroyWindow(wiz);
+
+    /* modal sheets: the result of OK is 1, of Cancel 0, PSM_REBOOTSYSTEM makes it ID_PSREBOOTSYSTEM */
+    h.dwFlags = PSH_PROPSHEETPAGE; h.pfnCallback = NULL;
+    ps_press_on_init = PSBTN_OK;
+    CHECK(PropertySheetW(&h) == 1);
+    CHECK(IsWindowEnabled(ccparent));   /* the owner is enabled again */
+    ps_press_on_init = PSBTN_CANCEL;
+    CHECK(PropertySheetW(&h) == 0);
+    ps_press_on_init = -1;
+    PROPSHEETHEADERW badh = h; badh.dwSize = 8;
+    CHECK(PropertySheetW(&badh) == -1);   /* failure: header too small */
+}
+
 int main(void)
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
@@ -1578,6 +1900,8 @@ int main(void)
     test_tooltips();
     test_imagelist_more();
     test_toolbar();
+    test_tab();
+    test_propsheet();
 
     /* ordinal-only imports resolve */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");
