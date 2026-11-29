@@ -1,0 +1,141 @@
+#!/bin/sh
+# Titania installer behind `make install` / `make uninstall`.
+#
+#   packaging/install.sh install     copy the runtime into $DESTDIR$PREFIX and write a manifest
+#   packaging/install.sh uninstall   remove exactly the files the manifest lists
+#
+# Layout (LIBDIR defaults to $PREFIX/lib):
+#   $BINDIR/titania                         symlink to the 64-bit runtime
+#   $LIBDIR/titania/x86_64/titania          64-bit runtime, with its ntdll.so (Wine unix libraries)
+#   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so
+#   $LIBDIR/titania/install-manifest        every installed path (one per line, without DESTDIR);
+#                                           directories the install owns end in "/"
+#
+# The manifest is what uninstall removes, nothing else: per-user data stays (prefixes under
+# ~/.local/share/titania, the image cache under ~/.cache/titania/images). Uninstall prints how to
+# remove the image cache (`titania --clean-cache`) instead of deleting it.
+#
+# Variables: DESTDIR, PREFIX (/usr/local), BINDIR, LIBDIR, DATADIR, BUILD (build), BUILD32 (build32).
+set -eu
+
+cmd=${1:-}
+PREFIX=${PREFIX:-/usr/local}
+BINDIR=${BINDIR:-$PREFIX/bin}
+LIBDIR=${LIBDIR:-$PREFIX/lib}
+DATADIR=${DATADIR:-$PREFIX/share}
+DESTDIR=${DESTDIR:-}
+BUILD=${BUILD:-build}
+BUILD32=${BUILD32:-build32}
+TTLIB=$LIBDIR/titania
+MANIFEST=$TTLIB/install-manifest
+
+die() { echo "install.sh: $*" >&2; exit 1; }
+case $PREFIX$BINDIR$LIBDIR$DATADIR in *"
+"*) die "paths with newlines are not supported" ;; esac
+for p in "$PREFIX" "$BINDIR" "$LIBDIR" "$DATADIR"; do
+    case $p in /*) ;; *) die "$p: PREFIX, BINDIR, LIBDIR and DATADIR must be absolute" ;; esac
+done
+
+# ---- install ----
+tmpman=
+add() { printf '%s\n' "$1" >>"$tmpman"; }
+# a directory Titania owns (removed by uninstall when empty)
+own_dir() {
+    mkdir -p "$DESTDIR$1"
+    add "$1/"
+}
+# file mode src dst: install src as dst (absolute, without DESTDIR)
+file() {
+    mkdir -p "$DESTDIR$(dirname "$3")"
+    rm -f "$DESTDIR$3"
+    cp "$2" "$DESTDIR$3"
+    chmod "$1" "$DESTDIR$3"
+    add "$3"
+}
+link() {   # target dst
+    mkdir -p "$DESTDIR$(dirname "$2")"
+    rm -f "$DESTDIR$2"
+    ln -s "$1" "$DESTDIR$2"
+    add "$2"
+}
+# a directory tree (DXVK, VKD3D-Proton builds): every file below src, under dst
+tree() {   # src dst
+    own_dir "$2"
+    (cd "$1" && find . -type d | LC_ALL=C sort) | while IFS= read -r d; do
+        [ "$d" = . ] && continue
+        own_dir "$2/${d#./}"
+    done
+    (cd "$1" && find . -type f | LC_ALL=C sort) | while IFS= read -r f; do
+        file 644 "$1/${f#./}" "$2/${f#./}"
+    done
+}
+
+do_install() {
+    [ -x "$BUILD/titania" ] || die "$BUILD/titania missing: run make first"
+    if [ -f "$DESTDIR$MANIFEST" ]; then
+        # an earlier install: remove what it installed so renamed files do not linger
+        do_uninstall quiet
+    fi
+    tmpman=$(mktemp)
+    trap 'rm -f "$tmpman"' EXIT
+    own_dir "$TTLIB"
+    own_dir "$TTLIB/x86_64"
+    file 755 "$BUILD/titania" "$TTLIB/x86_64/titania"
+    file 755 "$BUILD/ntdll.so" "$TTLIB/x86_64/ntdll.so"
+    if [ -x "$BUILD32/titania" ]; then
+        own_dir "$TTLIB/i386"
+        file 755 "$BUILD32/titania" "$TTLIB/i386/titania"
+        file 755 "$BUILD32/ntdll.so" "$TTLIB/i386/ntdll.so"
+    else
+        echo "install.sh: $BUILD32/titania not built (make all32): 32-bit programs will not run" >&2
+    fi
+    link "$TTLIB/x86_64/titania" "$BINDIR/titania"
+    add "$MANIFEST"
+    mkdir -p "$DESTDIR$TTLIB"
+    cp "$tmpman" "$DESTDIR$MANIFEST"
+    chmod 644 "$DESTDIR$MANIFEST"
+    echo "installed Titania into ${DESTDIR}$PREFIX ($(wc -l <"$DESTDIR$MANIFEST") entries, manifest $MANIFEST)"
+}
+
+# ---- uninstall ----
+do_uninstall() {
+    quiet=${1:-}
+    [ -f "$DESTDIR$MANIFEST" ] || die "no manifest at $DESTDIR$MANIFEST: nothing installed with PREFIX=$PREFIX LIBDIR=$LIBDIR"
+    # every line must be an absolute path without "." or ".." components: checked for all lines
+    # before anything is removed
+    while IFS= read -r p; do
+        case $p in
+            "") ;;
+            */../*|*/..|*/./*|*/.|*//*) die "manifest line '$p' refused" ;;
+            /*) ;;
+            *) die "manifest line '$p' refused" ;;
+        esac
+    done <"$DESTDIR$MANIFEST"
+    dirs=$(mktemp)
+    # files first
+    while IFS= read -r p; do
+        case $p in
+            "") ;;
+            */) printf '%s\n' "$p" >>"$dirs" ;;
+            *) rm -f "$DESTDIR$p" ;;
+        esac
+    done <"$DESTDIR$MANIFEST"
+    # then the directories it owns, deepest first, only when empty
+    LC_ALL=C sort -r "$dirs" | while IFS= read -r d; do rmdir "$DESTDIR${d%/}" 2>/dev/null || true; done
+    rm -f "$dirs"
+    [ -n "$quiet" ] && return 0
+    echo "removed Titania from ${DESTDIR}$PREFIX"
+    cache=${XDG_CACHE_HOME:-${HOME:-}/.cache}/titania/images
+    if [ -d "$cache" ]; then
+        size=$(du -sh "$cache" 2>/dev/null | cut -f1)
+        echo "kept the image cache $cache (${size:-?}): remove it with 'rm -rf $cache'"
+        echo "  (or run 'titania --clean-cache' before uninstalling; other users have their own cache)"
+    fi
+    echo "kept prefixes and settings under ${XDG_DATA_HOME:-~/.local/share}/titania"
+}
+
+case $cmd in
+    install) do_install ;;
+    uninstall) do_uninstall ;;
+    *) die "usage: install.sh install|uninstall" ;;
+esac

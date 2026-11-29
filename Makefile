@@ -251,6 +251,19 @@ check: all test-bins
 check32:
 	$(MAKE) ARCH=i386 check
 
+# ---- install (packaging/install.sh: manifest-based, `make uninstall` removes exactly what it lists) ----
+PREFIX  ?= /usr/local
+BINDIR  ?= $(PREFIX)/bin
+LIBDIR  ?= $(PREFIX)/lib
+DATADIR ?= $(PREFIX)/share
+INSTALL_ENV = DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" LIBDIR="$(LIBDIR)" DATADIR="$(DATADIR)" \
+              BUILD=build BUILD32=build32
+# installs build32/titania too when it exists (make all32 first)
+install: all
+	$(INSTALL_ENV) sh packaging/install.sh install
+uninstall:
+	$(INSTALL_ENV) sh packaging/install.sh uninstall
+
 clean:
 	rm -rf $(BUILD)
-.PHONY: all clean check test-bins
+.PHONY: all clean check test-bins install uninstall

@@ -86,6 +86,21 @@ TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64:/path/to/vkd3d-proton/x
 TITANIA_TEST_KWIN=1 ...                      # the Wayland tests on a private kwin_wayland --virtual
 ```
 
+## Install
+
+```sh
+make && make all32                    # the 32-bit runtime is installed when it is built
+sudo make install                     # PREFIX=/usr/local; also DESTDIR, BINDIR, LIBDIR, DATADIR
+sudo make uninstall                   # same PREFIX/LIBDIR: removes exactly what install listed
+titania --clean-cache                 # delete your image cache (~/.cache/titania/images)
+```
+
+`make install` puts the runtimes under `$LIBDIR/titania/{x86_64,i386}/` (each with its
+`ntdll.so`), links `$BINDIR/titania` to the 64-bit one and writes every installed path to
+`$LIBDIR/titania/install-manifest`. `make uninstall` removes the files in that manifest and
+nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 GiB in
+`~/.cache/titania/images`) are per-user data and stay; uninstall prints how to remove the cache.
+
 ## Run
 
 ```sh

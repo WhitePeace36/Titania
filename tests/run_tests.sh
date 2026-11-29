@@ -25,6 +25,7 @@ skip() { skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
 
 echo "== core runtime"
 run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hello.exe a "b c"
+[ "$B" = build ] && run "install (make install/uninstall into a DESTDIR: manifest, layout, 32-bit hand-over, --clean-cache, image cache kept)" "INSTALL OK" sh ../../tests/install.sh "$PWD/$B"
 run "crt (setjmp/longjmp, Unicode wide ctype, strict imports)" "CRT OK" env TITANIA_STRICT=1 ../titania crt.exe
 run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail
 run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRICT=1 ../titania oleaut32.exe

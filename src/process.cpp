@@ -1146,8 +1146,9 @@ static void *win_main_thread(void *p)
 
 /* A program of the other architecture runs in the other runtime: the 64-bit titania hands 32-bit
  * programs to the 32-bit one (and back). .NET IL-only images stay in the 64-bit runtime, which
- * maps them as PE32+. Found through TITANIA32/TITANIA64, then next to this binary
- * ("titania32" / "titania"), then in the build tree (build32/titania, build/titania). */
+ * maps them as PE32+. Found through TITANIA32/TITANIA64, then in the installed layout
+ * (<libdir>/titania/i386/titania next to <libdir>/titania/x86_64/titania, packaging/install.sh),
+ * next to this binary ("titania32" / "titania"), then in the build tree (build32/titania, build/titania). */
 static void run_in_other_runtime(char **argv, const char *exe)
 {
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
@@ -1162,14 +1163,15 @@ static void run_in_other_runtime(char **argv, const char *exe)
     bool other = TT_64 ? (machine == 0x14C && !managed) : machine == 0x8664;
     if (!other) return;
     const char *env = getenv(TT_64 ? "TITANIA32" : "TITANIA64");
-    char self[PATH_MAX], cand[3][PATH_MAX];
+    char self[PATH_MAX], cand[4][PATH_MAX];
     ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
     if (sl <= 0) return;
     self[sl] = 0;
     char *slash = strrchr(self, '/'); *slash = 0;
     snprintf(cand[0], PATH_MAX, "%s", env ? env : "");
     snprintf(cand[1], PATH_MAX, "%s/%s", self, TT_64 ? "titania32" : "titania");
-    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "build32" : "build");
+    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "i386" : "x86_64");
+    snprintf(cand[3], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "build32" : "build");
     for (auto &c : cand) {
         if (!c[0] || access(c, X_OK)) continue;
         argv[0] = c;
@@ -1187,6 +1189,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;
         else if (!strcmp(argv[ai], "--imports")) tt_list_imports = true;
         else if (!strcmp(argv[ai], "--version")) { printf("titania 0.1.0 (%s, Wayland-only)\n", TT_64 ? "x86-64" : "i386"); return 0; }
+        else if (!strcmp(argv[ai], "--clean-cache")) { extern int tt_image_cache_clean(void); return tt_image_cache_clean(); }
         else if (!strcmp(argv[ai], "--resolve")) {
             /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */
             char line[512];
@@ -1208,6 +1211,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"
                         "       titania --resolve < names       (print the dll!name lines no builtin resolves)\n"
+                        "       titania --clean-cache           (delete the image cache, ~/.cache/titania/images)\n"
                         "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_DEBUG, TITANIA_STRICT\n");
         return 2;
     }

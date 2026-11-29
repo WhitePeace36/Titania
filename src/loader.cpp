@@ -758,6 +758,38 @@ static void image_cache_trim(const char *dir, uint64_t cap)
     closedir(dp);
 }
 
+/* `titania --clean-cache`: delete the image cache (its entries and .tmp-* leftovers, then the
+ * directory, and $XDG_CACHE_HOME/titania when that is empty). Running processes keep the entries
+ * they mapped. Prints what it freed; 0 on success (also when there is no cache), 1 on errors. */
+int tt_image_cache_clean(void)
+{
+    char d[4096], top[4096];
+    const char *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
+    if (x && *x) snprintf(top, sizeof top, "%s/titania", x);
+    else if (h && *h) snprintf(top, sizeof top, "%s/.cache/titania", h);
+    else { fprintf(stderr, "titania: neither XDG_CACHE_HOME nor HOME is set\n"); return 1; }
+    snprintf(d, sizeof d, "%s/images", top);
+    DIR *dp = opendir(d);
+    if (!dp) { printf("no image cache at %s\n", d); return 0; }
+    uint64_t bytes = 0; unsigned n = 0, failed = 0;
+    while (struct dirent *de = readdir(dp)) {
+        size_t l = strlen(de->d_name);
+        bool entry = l > 4 && !strcmp(de->d_name + l - 4, ".img"), tmp = !strncmp(de->d_name, ".tmp-", 5);
+        if (!entry && !tmp) continue;   /* only what the cache writes */
+        struct stat st;
+        if (fstatat(dirfd(dp), de->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;
+        if (unlinkat(dirfd(dp), de->d_name, 0)) { failed++; continue; }
+        bytes += (uint64_t)st.st_blocks * 512; n++;
+    }
+    closedir(dp);
+    bool gone = !rmdir(d);
+    if (gone) rmdir(top);   /* only when empty */
+    printf("removed %u image cache entr%s (%.1f MiB) from %s%s\n", n, n == 1 ? "y" : "ies", bytes / 1048576.0, d,
+           gone ? "" : " (the directory holds other files and was kept)");
+    if (failed) { fprintf(stderr, "titania: %u entries could not be removed\n", failed); return 1; }
+    return 0;
+}
+
 /* map the image at base from its cache entry (creating it); false: copy as before */
 static bool image_cache_map(const char *path, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
                             size_t hdr, const img_sec *secs, int nsec)
