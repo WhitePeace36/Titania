@@ -520,7 +520,6 @@ void tt_obj_unlock(tt_object *o);
 void tt_obj_wake_locked(tt_object *o);
 void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
-void tt_event_set_locked(tt_object *o);       /* legacy name of tt_event_set: needs no lock held */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
 /* no-suspend regions: SuspendThread does not stop a thread while it holds Titania locks a
  * suspender may need (the memory table: a sampling profiler calls VirtualQuery while its target
@@ -559,7 +558,6 @@ DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_m
 DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));
 DWORD tt_wait_single(HANDLE h, DWORD timeout_ms, bool alertable);   /* NtWaitForSingleObject: pseudo handles too */
 void tt_thread_wake(tt_thread *t);
-extern pthread_mutex_t tt_sync_lock;          /* legacy (audio.cpp): guards nothing any more, see tt_obj_lock */
 void tt_thread_finished(tt_thread *t);
 
 /* ---- child processes (spawn.cpp) ----

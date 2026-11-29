@@ -20,8 +20,6 @@
 #include <sched.h>
 #include <setjmp.h>
 
-pthread_mutex_t tt_sync_lock = PTHREAD_MUTEX_INITIALIZER;   /* legacy, guards nothing (titania.h) */
-
 
 /* ------------------------------------------------------------------ handle table */
 
@@ -712,7 +710,6 @@ static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int o
     ounlock(o);
 }
 void tt_event_set(tt_object *o) { if (o->sh) event_op_shared(o, 0); else event_set_local(o); }
-void tt_event_set_locked(tt_object *o) { tt_event_set(o); }
 void tt_event_reset(tt_object *o)
 {
     if (o->sh) { event_op_shared(o, 1); return; }

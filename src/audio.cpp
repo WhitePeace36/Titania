@@ -1183,12 +1183,7 @@ public:
 private:
     uint32_t peak_bits_[32] = {};
     UINT64 peak_at_ = 0;
-    void signal_event()
-    {
-        pthread_mutex_lock(&tt_sync_lock);
-        tt_event_set_locked(event_);
-        pthread_mutex_unlock(&tt_sync_lock);
-    }
+    void signal_event() { tt_event_set(event_); }   /* the stream thread is native: plain futex code */
 
     void run()
     {
