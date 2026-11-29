@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "hid.h"
 #include <dirent.h>
 #include <signal.h>
 #include <sys/syscall.h>
@@ -469,9 +470,33 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     io->Information = used;
     return io->Status = ST_SUCCESS;
 }
+/* HID device handles (src/hid.cpp) take IOCTL_HID_*; they complete synchronously */
 static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
-    (void)h; (void)ev; (void)apc; (void)ctx; (void)code; (void)in; (void)inl; (void)out; (void)outl;
+    (void)apc; (void)ctx;
+    tt::Ref o = tt::handle(h, 0);
+    if (!o) return (NTSTATUS_)0xC0000008;   /* STATUS_INVALID_HANDLE */
+    if (o->type == TT_OBJ_FILE && o->u.file.hid) {
+        DWORD n = 0, saved = tt_get_last_error();
+        NTSTATUS_ st = 0;
+        if (!tt_hid_ioctl(o.get(), code, in, inl, out, outl, &n, NULL)) {
+            switch (tt_get_last_error()) {
+            case 1784: st = (NTSTATUS_)0xC0000206; break;   /* STATUS_INVALID_BUFFER_SIZE */
+            case ERROR_INVALID_PARAMETER: st = (NTSTATUS_)0xC000000D; break;
+            case ERROR_ACCESS_DENIED: st = (NTSTATUS_)0xC0000022; break;
+            case 234: st = (NTSTATUS_)0x80000005; break;    /* STATUS_BUFFER_OVERFLOW */
+            case ERROR_INSUFFICIENT_BUFFER: st = (NTSTATUS_)0xC0000023; break;
+            case 1167: st = (NTSTATUS_)0xC000009D; break;   /* STATUS_DEVICE_NOT_CONNECTED */
+            case 1: st = ST_INVALID_DEVICE_REQUEST; break;
+            case ERROR_NOT_SUPPORTED: st = (NTSTATUS_)0xC00000BB; break;
+            default: st = (NTSTATUS_)0xC0000001; break;
+            }
+        }
+        tt_set_last_error(saved);
+        if (io) { io->Status = st; io->Information = n; }
+        if (ev) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+        return st;
+    }
     if (io) { io->Status = ST_INVALID_DEVICE_REQUEST; io->Information = 0; }
     return ST_INVALID_DEVICE_REQUEST;
 }

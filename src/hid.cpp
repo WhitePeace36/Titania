@@ -1,0 +1,1429 @@
+/*
+ * hid.dll on Linux hidraw.
+ *
+ *  - Report descriptors (sysfs report_descriptor, readable without access to the device node) are
+ *    parsed into preparsed data in the layout Windows' hidparse produces ("HidP KDR" header, 0x68-byte
+ *    value caps, link collection nodes): hidapi rebuilds report descriptors from it, so the layout is
+ *    part of the ABI. The Windows rules are kept: caps of one main item are stored in reverse order,
+ *    every report reserves a byte for its report ID, button caps carry the array's logical range in
+ *    the button fields.
+ *  - HidP_* work on that data; HidD_* and DeviceIoControl(IOCTL_HID_*) go to hidraw (HIDIOC*).
+ *  - Device files: CreateFile("\\?\hid#...") opens the hidraw node (access 0 needs no permission:
+ *    attributes, strings and preparsed data come from sysfs). Each handle with read access queues
+ *    input reports in its own ring of HidD_SetNumInputBuffers entries (default 32), filled by a
+ *    native reader thread, as hidclass does; ReadFile takes the oldest, overlapped reads pend.
+ *
+ * TITANIA_HID_ROOT=<dir> uses <dir>/sys/class/hidraw and <dir>/dev instead of the system's (tests);
+ * a device node there may be a SOCK_SEQPACKET socket, which carries reports both ways.
+ */
+#include "hid.h"
+#include "com.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <linux/hidraw.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+typedef USHORT USAGE;
+#define GENERIC_READ  0x80000000u
+#define GENERIC_WRITE 0x40000000u
+#define GENERIC_ALL   0x10000000u
+
+/* ================================================================== preparsed data layout */
+
+namespace {
+
+enum { HIDP_INPUT, HIDP_OUTPUT, HIDP_FEATURE };
+
+constexpr NTSTATUS HIDP_SUCCESS = 0x00110000, HIDP_NULL = (NTSTATUS)0x80110001,
+    HIDP_INVALID_PREPARSED_DATA = (NTSTATUS)0xC0110001, HIDP_INVALID_REPORT_TYPE = (NTSTATUS)0xC0110002,
+    HIDP_INVALID_REPORT_LENGTH = (NTSTATUS)0xC0110003, HIDP_USAGE_NOT_FOUND = (NTSTATUS)0xC0110004,
+    HIDP_VALUE_OUT_OF_RANGE = (NTSTATUS)0xC0110005, HIDP_BAD_LOG_PHY_VALUES = (NTSTATUS)0xC0110006,
+    HIDP_BUFFER_TOO_SMALL = (NTSTATUS)0xC0110007, HIDP_INCOMPATIBLE_REPORT_ID = (NTSTATUS)0xC011000A,
+    HIDP_NOT_VALUE_ARRAY = (NTSTATUS)0xC011000B, HIDP_IS_VALUE_ARRAY = (NTSTATUS)0xC011000C,
+    HIDP_DATA_INDEX_NOT_FOUND = (NTSTATUS)0xC011000D, HIDP_BUTTON_NOT_PRESSED = (NTSTATUS)0xC011000F,
+    HIDP_REPORT_DOES_NOT_EXIST = (NTSTATUS)0xC0110010;
+
+/* one caps entry, as Windows stores it */
+struct ValueCaps {
+    USHORT usage_page; UCHAR report_id; UCHAR start_bit;
+    USHORT bit_size, report_count, start_byte, total_bits;
+    ULONG bit_field;
+    USHORT end_byte, link_collection;
+    USAGE link_usage_page, link_usage;
+    ULONG flags;
+    ULONG unknown_tokens[8];
+    USAGE usage_min, usage_max;
+    USHORT string_min, string_max, designator_min, designator_max, data_index_min, data_index_max;
+    USHORT null_value, unknown;      /* buttons: the array's logical minimum */
+    LONG logical_min, logical_max;   /* buttons: the array's logical maximum in logical_min */
+    LONG physical_min, physical_max;
+    LONG units, units_exp;
+};
+static_assert(sizeof(ValueCaps) == 0x68, "Windows value caps layout");
+enum { CAPS_HAS_MORE = 0x01, CAPS_CONSTANT = 0x02, CAPS_BUTTON = 0x04, CAPS_ABSOLUTE = 0x08, CAPS_RANGE = 0x10,
+       CAPS_STRING_RANGE = 0x40, CAPS_DESIGNATOR_RANGE = 0x80 };
+inline bool caps_array(const ValueCaps *c) { return !(c->bit_field & 2); }
+inline bool caps_used(const ValueCaps *c) { return c->usage_min || c->usage_max; }
+
+struct CollNode {
+    USAGE usage, usage_page;
+    USHORT parent, number_of_children, next_sibling, first_child;
+    ULONG collection_type;
+};
+static_assert(sizeof(CollNode) == 16, "Windows link collection layout");
+
+struct Preparsed {
+    char magic[8];
+    USAGE usage, usage_page;
+    USHORT unknown[2];
+    struct { USHORT start, count, end, byte_length; } r[3];
+    USHORT caps_size;                /* bytes of caps; the collection nodes follow them */
+    USHORT number_link_collection_nodes;
+    ValueCaps caps[1];
+};
+static_assert(offsetof(Preparsed, caps) == 0x2C, "Windows preparsed header layout");
+inline CollNode *pp_nodes(Preparsed *p) { return (CollNode *)((char *)p->caps + p->caps_size); }
+
+/* ================================================================== report descriptor parser */
+
+struct Parser {
+    int want;                        /* top-level collection to describe (-1: a descriptor without collections) */
+    int top = -1, depth = 0, ntop = 0;
+    bool numbered = false;
+    ValueCaps cur{};                 /* globals + collection link + locals of the next main item */
+    std::vector<ValueCaps> gstack, cstack;
+    USAGE upage[256], umin[256], umax[256];
+    unsigned nus = 0;
+    std::vector<ValueCaps> colls;    /* link collections of the wanted top-level collection */
+    std::vector<ValueCaps> vals[3];
+    uint32_t bits[3][256] = {};
+    uint16_t len[3] = {}, data_count[3] = {};
+    uint8_t ids[3][32] = {};
+    bool bad = false;
+
+    bool wanted() const { return want < 0 ? depth == 0 : depth > 0 && top == want; }
+    void reset_locals()
+    {
+        ValueCaps keep = cur;
+        cur = ValueCaps{};
+        cur.usage_page = keep.usage_page; cur.logical_min = keep.logical_min; cur.logical_max = keep.logical_max;
+        cur.physical_min = keep.physical_min; cur.physical_max = keep.physical_max; cur.units = keep.units;
+        cur.units_exp = keep.units_exp; cur.bit_size = keep.bit_size; cur.report_id = keep.report_id;
+        cur.report_count = keep.report_count;
+        cur.link_collection = keep.link_collection; cur.link_usage_page = keep.link_usage_page; cur.link_usage = keep.link_usage;
+        nus = 0;
+        memset(upage, 0, sizeof upage); memset(umin, 0, sizeof umin); memset(umax, 0, sizeof umax);
+    }
+    void copy_globals(ValueCaps &d, const ValueCaps &s)
+    {
+        d.usage_page = s.usage_page; d.logical_min = s.logical_min; d.logical_max = s.logical_max;
+        d.physical_min = s.physical_min; d.physical_max = s.physical_max; d.units = s.units; d.units_exp = s.units_exp;
+        d.bit_size = s.bit_size; d.report_id = s.report_id; d.report_count = s.report_count;
+    }
+    void usage(USAGE page, USAGE u)
+    {
+        if (!page) page = cur.usage_page;
+        if (cur.flags & CAPS_RANGE) nus = 0;
+        if (nus >= 256) { bad = true; return; }
+        upage[nus] = page; umin[nus] = umax[nus] = u; nus++;
+        cur.usage_min = cur.usage_max = u;
+        cur.flags &= ~CAPS_RANGE;
+    }
+    void usage_bound(USAGE page, USAGE u, bool is_max)
+    {
+        if (!page) page = cur.usage_page;
+        if (!(cur.flags & CAPS_RANGE)) { if (is_max) umin[0] = 0; else umax[0] = 0; }
+        upage[0] = page;
+        if (is_max) { umax[0] = u; cur.usage_max = u; } else { umin[0] = u; cur.usage_min = u; }
+        cur.flags |= CAPS_RANGE;
+        nus = 1;
+    }
+    void begin_collection(ULONG type)
+    {
+        if (depth == 0) { top++; ntop++; }
+        cstack.push_back(cur);
+        depth++;
+        if (wanted()) {
+            ValueCaps c = cur;
+            c.usage_page = nus ? upage[0] : cur.usage_page;
+            c.usage_min = umin[0];
+            c.bit_field = type;
+            colls.push_back(c);
+            cur.link_collection = (USHORT)(colls.size() - 1);
+            cur.link_usage_page = c.usage_page;
+            cur.link_usage = c.usage_min;
+        }
+        reset_locals();
+    }
+    void end_collection()
+    {
+        if (!depth) { bad = true; return; }
+        depth--;
+        ValueCaps s = cstack.back(); cstack.pop_back();
+        cur.link_collection = s.link_collection; cur.link_usage_page = s.link_usage_page; cur.link_usage = s.link_usage;
+        reset_locals();
+    }
+    void main_item(int type, ULONG bit_field)
+    {
+        uint32_t &bs = bits[type][cur.report_id];
+        if (!bs) bs = 8;
+        bs += (uint32_t)cur.bit_size * cur.report_count;
+        bool w = wanted();
+        if (w) {
+            len[type] = std::max<uint16_t>(len[type], (uint16_t)std::min<uint32_t>((bs + 7) / 8, 0xffff));
+            ids[type][cur.report_id / 8] |= 1 << (cur.report_id % 8);
+        }
+        uint32_t start_bit = bs;
+        if (!cur.report_count || !w) { reset_locals(); return; }
+
+        unsigned n = std::max(1u, nus);
+        bool is_array = !(bit_field & 2);
+        ValueCaps it = cur;
+        it.bit_field = bit_field;
+        if (!is_array) it.report_count = (USHORT)(it.report_count - (n - 1));
+        else start_bit -= (uint32_t)it.report_count * it.bit_size;
+        if (!(bit_field & 4)) it.flags |= CAPS_ABSOLUTE;
+        if (bit_field & 1) it.flags |= CAPS_CONSTANT;
+        if (it.bit_size == 1 || is_array) it.flags |= CAPS_BUTTON;
+        it.null_value = is_array ? (USHORT)it.logical_min : (bit_field & 0x40) ? 1 : 0;
+        it.data_index_max = (USHORT)(data_count[type] - 1);
+
+        std::vector<ValueCaps> &out = vals[type];
+        size_t base = out.size();
+        out.resize(base + n);
+        for (unsigned i = 0; i < n; i++) {
+            if (!is_array) start_bit -= (uint32_t)it.report_count * it.bit_size;
+            else if (i) it.flags |= CAPS_HAS_MORE;
+            else it.flags &= ~CAPS_HAS_MORE;
+            unsigned idx = is_array ? n - i - 1 : i, u = n - 1 - idx;
+            it.start_byte = (USHORT)(start_bit / 8);
+            it.start_bit = (UCHAR)(start_bit % 8);
+            it.total_bits = (USHORT)(it.report_count * it.bit_size);
+            it.end_byte = (USHORT)((start_bit + it.total_bits + 7) / 8);
+            it.usage_page = upage[u] ? upage[u] : cur.usage_page;
+            it.usage_min = umin[u];
+            it.usage_max = umax[u];
+            int count = (!it.usage_min && !it.usage_max) ? -1 : it.usage_max - it.usage_min;
+            it.data_index_min = (USHORT)(it.data_index_max + 1);
+            it.data_index_max = (USHORT)(it.data_index_min + count);
+            ValueCaps &d = out[base + idx];
+            d = it;
+            if (d.flags & CAPS_BUTTON) {
+                d.logical_min = caps_array(&d) ? d.logical_max : 0;
+                d.logical_max = 0; d.physical_min = 0; d.physical_max = 0;
+            }
+            if (!is_array) it.report_count = 1;
+        }
+        data_count[type] = (uint16_t)(it.data_index_max + 1);
+        reset_locals();
+    }
+
+    void parse(const uint8_t *p, size_t len_)
+    {
+        const uint8_t *end = p + len_;
+        while (p < end && !bad) {
+            uint8_t b = *p;
+            if (b == 0xFE) {   /* long item: skip */
+                if (p + 3 > end) break;
+                p += 3 + p[1];
+                continue;
+            }
+            unsigned size = b & 3; if (size == 3) size = 4;
+            if (p + 1 + size > end) break;
+            uint32_t v = 0;
+            for (unsigned i = 0; i < size; i++) v |= (uint32_t)p[1 + i] << (8 * i);
+            int32_t sv = size == 1 ? (int8_t)v : size == 2 ? (int16_t)v : (int32_t)v;
+            unsigned tag = b >> 4, type = (b >> 2) & 3;
+            p += 1 + size;
+            if (type == 0) {
+                switch (tag) {
+                case 0x8: main_item(HIDP_INPUT, v); break;
+                case 0x9: main_item(HIDP_OUTPUT, v); break;
+                case 0xB: main_item(HIDP_FEATURE, v); break;
+                case 0xA: begin_collection(v); break;
+                case 0xC: end_collection(); break;
+                }
+            } else if (type == 1) {
+                switch (tag) {
+                case 0x0: cur.usage_page = (USHORT)v; break;
+                case 0x1: cur.logical_min = sv; break;
+                case 0x2: cur.logical_max = sv; break;
+                case 0x3: cur.physical_min = sv; break;
+                case 0x4: cur.physical_max = sv; break;
+                case 0x5: cur.units_exp = sv; break;
+                case 0x6: cur.units = sv; break;
+                case 0x7: cur.bit_size = (USHORT)v; break;
+                case 0x8: cur.report_id = (UCHAR)v; if (v) numbered = true; break;
+                case 0x9: cur.report_count = (USHORT)v; break;
+                case 0xA: gstack.push_back(cur); break;
+                case 0xB: if (gstack.empty()) bad = true; else { copy_globals(cur, gstack.back()); gstack.pop_back(); } break;
+                }
+            } else if (type == 2) {
+                USAGE page = size == 4 ? (USAGE)(v >> 16) : 0;
+                switch (tag) {
+                case 0x0: usage(page, (USAGE)v); break;
+                case 0x1: usage_bound(page, (USAGE)v, false); break;
+                case 0x2: usage_bound(page, (USAGE)v, true); break;
+                case 0x3: cur.designator_min = cur.designator_max = (USHORT)v; cur.flags &= ~CAPS_DESIGNATOR_RANGE; break;
+                case 0x4: cur.designator_min = (USHORT)v; cur.flags |= CAPS_DESIGNATOR_RANGE; break;
+                case 0x5: cur.designator_max = (USHORT)v; cur.flags |= CAPS_DESIGNATOR_RANGE; break;
+                case 0x7: cur.string_min = cur.string_max = (USHORT)v; cur.flags &= ~CAPS_STRING_RANGE; break;
+                case 0x8: cur.string_min = (USHORT)v; cur.flags |= CAPS_STRING_RANGE; break;
+                case 0x9: cur.string_max = (USHORT)v; cur.flags |= CAPS_STRING_RANGE; break;
+                }
+            }
+        }
+    }
+
+    uint8_t *build(uint32_t *size_out)
+    {
+        size_t ncaps = vals[0].size() + vals[1].size() + vals[2].size();
+        size_t caps_size = ncaps * sizeof(ValueCaps);
+        size_t size = offsetof(Preparsed, caps) + caps_size + colls.size() * sizeof(CollNode);
+        if (caps_size > 0xffff) return nullptr;
+        Preparsed *d = (Preparsed *)calloc(1, size);
+        memcpy(d->magic, "HidP KDR", 8);
+        if (!colls.empty()) { d->usage = colls[0].usage_min; d->usage_page = colls[0].usage_page; }
+        USHORT at = 0;
+        for (int t = 0; t < 3; t++) {
+            d->r[t].start = at;
+            d->r[t].count = (USHORT)vals[t].size();
+            d->r[t].end = (USHORT)(at + vals[t].size());
+            d->r[t].byte_length = len[t];
+            if (!vals[t].empty()) memcpy(d->caps + at, vals[t].data(), vals[t].size() * sizeof(ValueCaps));
+            at = d->r[t].end;
+        }
+        d->caps_size = (USHORT)caps_size;
+        d->number_link_collection_nodes = (USHORT)colls.size();
+        CollNode *nodes = pp_nodes(d);
+        for (size_t i = 0; i < colls.size(); i++) {
+            nodes[i].usage_page = colls[i].usage_page;
+            nodes[i].usage = colls[i].usage_min;
+            nodes[i].parent = i ? colls[i].link_collection : 0;
+            nodes[i].collection_type = colls[i].bit_field;
+            if (i) {
+                CollNode &par = nodes[nodes[i].parent];
+                nodes[i].next_sibling = par.first_child;
+                par.first_child = (USHORT)i;
+                par.number_of_children++;
+            }
+        }
+        *size_out = (uint32_t)size;
+        return (uint8_t *)d;
+    }
+};
+
+}   /* namespace */
+
+/* number of top-level collections (0 for a descriptor without any) */
+static int hid_top_collections(const uint8_t *desc, size_t len, bool *numbered)
+{
+    Parser p; p.want = -2;
+    p.parse(desc, len);
+    if (numbered) *numbered = p.numbered;
+    return p.ntop;
+}
+/* preparsed data for top-level collection `want` (-1: no collections) */
+static bool hid_parse_collection(const uint8_t *desc, size_t len, int want, tt_hid_coll *out)
+{
+    Parser p; p.want = want;
+    p.parse(desc, len);
+    if (p.bad) return false;
+    out->pp = p.build(&out->pp_len);
+    if (!out->pp) return false;
+    Preparsed *pp = (Preparsed *)out->pp;
+    out->usage = pp->usage; out->usage_page = pp->usage_page;
+    for (int t = 0; t < 3; t++) out->len[t] = p.len[t];
+    memcpy(out->ids, p.ids, sizeof p.ids);
+    return true;
+}
+
+/* ================================================================== HidP_* */
+
+namespace {
+
+#pragma pack(push, 4)
+struct HIDP_CAPS {
+    USAGE Usage, UsagePage;
+    USHORT InputReportByteLength, OutputReportByteLength, FeatureReportByteLength, Reserved[17];
+    USHORT NumberLinkCollectionNodes;
+    USHORT NumberInputButtonCaps, NumberInputValueCaps, NumberInputDataIndices;
+    USHORT NumberOutputButtonCaps, NumberOutputValueCaps, NumberOutputDataIndices;
+    USHORT NumberFeatureButtonCaps, NumberFeatureValueCaps, NumberFeatureDataIndices;
+};
+struct CapsRange {
+    USAGE UsageMin, UsageMax;
+    USHORT StringMin, StringMax, DesignatorMin, DesignatorMax, DataIndexMin, DataIndexMax;
+};
+struct HIDP_BUTTON_CAPS {
+    USAGE UsagePage; UCHAR ReportID; BOOLEAN IsAlias;
+    USHORT BitField, LinkCollection;
+    USAGE LinkUsage, LinkUsagePage;
+    BOOLEAN IsRange, IsStringRange, IsDesignatorRange, IsAbsolute;
+    ULONG Reserved[10];
+    CapsRange Range;   /* NotRange shares it: Usage, -, StringIndex, -, DesignatorIndex, -, DataIndex, - */
+};
+struct HIDP_VALUE_CAPS {
+    USAGE UsagePage; UCHAR ReportID; BOOLEAN IsAlias;
+    USHORT BitField, LinkCollection;
+    USAGE LinkUsage, LinkUsagePage;
+    BOOLEAN IsRange, IsStringRange, IsDesignatorRange, IsAbsolute, HasNull;
+    UCHAR Reserved;
+    USHORT BitSize, ReportCount, Reserved2[5];
+    ULONG UnitsExp, Units;
+    LONG LogicalMin, LogicalMax, PhysicalMin, PhysicalMax;
+    CapsRange Range;
+};
+struct HIDP_LINK_COLLECTION_NODE {
+    USAGE LinkUsage, LinkUsagePage;
+    USHORT Parent, NumberOfChildren, NextSibling, FirstChild;
+    ULONG CollectionType : 8, IsAlias : 1, Reserved : 23;
+    void *UserContext;
+};
+struct HIDP_DATA { USHORT DataIndex, Reserved; ULONG RawValue; };
+struct USAGE_AND_PAGE { USAGE Usage, UsagePage; };
+#pragma pack(pop)
+static_assert(sizeof(HIDP_CAPS) == 64 && sizeof(HIDP_BUTTON_CAPS) == 72 && sizeof(HIDP_VALUE_CAPS) == 72, "hidpi.h layouts");
+
+constexpr uint32_t USAGE_ANY = 0x10000;
+
+struct Filter {
+    bool buttons = false, values = false, array = false;
+    uint32_t usage_page = USAGE_ANY, usage = USAGE_ANY;
+    USHORT collection = 0;
+    UCHAR report_id = 0;
+};
+
+bool pp_valid(const void *p) { return p && !memcmp(((const Preparsed *)p)->magic, "HidP KDR", 8); }
+
+NTSTATUS caps_range(void *pd, int type, ULONG report_len, ValueCaps **b, ValueCaps **e)
+{
+    if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
+    if (type < 0 || type > 2) return HIDP_INVALID_REPORT_TYPE;
+    Preparsed *p = (Preparsed *)pd;
+    if (report_len && report_len != p->r[type].byte_length) return HIDP_INVALID_REPORT_LENGTH;
+    *b = p->caps + p->r[type].start;
+    *e = *b + p->r[type].count;
+    return HIDP_SUCCESS;
+}
+bool caps_match(const ValueCaps *c, const Filter &f)
+{
+    if (!caps_used(c)) return false;
+    if (f.buttons && !(c->flags & CAPS_BUTTON)) return false;
+    if (f.values && (c->flags & CAPS_BUTTON)) return false;
+    if (f.usage_page != USAGE_ANY && (f.usage_page & 0xffff) != c->usage_page) return false;
+    if (f.collection && f.collection != c->link_collection) return false;
+    if (f.usage == USAGE_ANY) return true;
+    return c->usage_min <= (f.usage & 0xffff) && c->usage_max >= (f.usage & 0xffff);
+}
+/* calls fn(caps) for each match, at most *count times; fn returns HIDP_NULL to stop with success */
+template <typename F>
+NTSTATUS enum_caps(void *pd, int type, ULONG report_len, const Filter &f, USHORT *count, F fn)
+{
+    ValueCaps *c, *e;
+    NTSTATUS st = caps_range(pd, type, report_len, &c, &e);
+    if (st != HIDP_SUCCESS) return st;
+    long remaining = *count;
+    bool incompatible = false;
+    for (; st == HIDP_SUCCESS && c != e; c++) {
+        if (!caps_match(c, f)) continue;
+        if (f.report_id && c->report_id != f.report_id) incompatible = true;
+        else if (f.array && ((c->flags & CAPS_RANGE) || c->report_count <= 1)) return HIDP_NOT_VALUE_ARRAY;
+        else if (remaining-- > 0) st = fn(c);
+    }
+    if (st == HIDP_NULL) st = HIDP_SUCCESS;
+    if (st != HIDP_SUCCESS) return st;
+    *count = (USHORT)(*count - remaining);
+    if (*count == 0) return incompatible ? HIDP_INCOMPATIBLE_REPORT_ID : HIDP_USAGE_NOT_FOUND;
+    if (remaining < 0) return HIDP_BUFFER_TOO_SMALL;
+    return HIDP_SUCCESS;
+}
+
+uint32_t get_bits(const uint8_t *b, uint32_t bit, uint32_t n)
+{
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < n && i < 32; i++, bit++) v |= (uint32_t)((b[bit / 8] >> (bit % 8)) & 1) << i;
+    return v;
+}
+void put_bits(uint8_t *b, uint32_t bit, uint32_t n, uint32_t v)
+{
+    for (uint32_t i = 0; i < n && i < 32; i++, bit++) {
+        uint8_t m = (uint8_t)(1 << (bit % 8));
+        if ((v >> i) & 1) b[bit / 8] |= m; else b[bit / 8] &= (uint8_t)~m;
+    }
+}
+void copy_bits(uint8_t *dst, uint32_t dbit, const uint8_t *src, uint32_t sbit, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++, dbit++, sbit++) {
+        uint8_t m = (uint8_t)(1 << (dbit % 8));
+        if ((src[sbit / 8] >> (sbit % 8)) & 1) dst[dbit / 8] |= m; else dst[dbit / 8] &= (uint8_t)~m;
+    }
+}
+
+/* array caps: the window of field values that select this entry's usages. Entries of one array are
+ * stored last-declared first; the ones declared earlier follow, up to the entry without HAS_MORE. */
+void array_window(const ValueCaps *c, LONG *first, LONG *last)
+{
+    LONG off = 0;
+    for (const ValueCaps *e = c; e->flags & CAPS_HAS_MORE; ) { e++; off += e->usage_max - e->usage_min + 1; }
+    LONG lmin = (int16_t)c->null_value;
+    *first = lmin + off;
+    *last = *first + (c->usage_max - c->usage_min);
+}
+LONG sign_extend(uint32_t v, const ValueCaps *c)
+{
+    if (c->bit_size >= 32 || c->bit_size <= 1 || c->logical_min >= 0) return (LONG)v;
+    uint32_t sign = 1u << (c->bit_size - 1);
+    return (LONG)(v & sign ? v | ~((sign << 1) - 1) : v);
+}
+
+/* each usage set in the report for a button caps entry */
+template <typename F> void each_pressed(const ValueCaps *c, const uint8_t *report, F fn)
+{
+    uint32_t bit0 = c->start_byte * 8u + c->start_bit;
+    if (caps_array(c)) {
+        LONG first, last;
+        array_window(c, &first, &last);
+        for (uint32_t i = 0; i < c->report_count; i++) {
+            LONG v = (LONG)get_bits(report, bit0 + i * c->bit_size, c->bit_size);
+            if (v < first || v > last) continue;
+            USAGE u = (USAGE)(c->usage_min + (v - first));
+            if (!u && !c->usage_min) continue;   /* usage 0 is "no event" */
+            fn((USAGE)u, (USHORT)(c->data_index_min + (v - first)));
+        }
+        return;
+    }
+    for (uint32_t u = c->usage_min; u <= c->usage_max; u++) {
+        uint32_t i = u - c->usage_min;
+        if (i >= c->report_count) break;
+        if (get_bits(report, bit0 + i * c->bit_size, 1)) fn((USAGE)u, (USHORT)(c->data_index_min + i));
+    }
+}
+
+}   /* namespace */
+
+static WINAPI NTSTATUS tt_HidP_GetCaps(void *pd, HIDP_CAPS *caps)
+{
+    if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
+    Preparsed *p = (Preparsed *)pd;
+    memset(caps, 0, sizeof *caps);
+    caps->Usage = p->usage; caps->UsagePage = p->usage_page;
+    caps->InputReportByteLength = p->r[0].byte_length;
+    caps->OutputReportByteLength = p->r[1].byte_length;
+    caps->FeatureReportByteLength = p->r[2].byte_length;
+    caps->NumberLinkCollectionNodes = p->number_link_collection_nodes;
+    USHORT *n[3][3] = { { &caps->NumberInputButtonCaps, &caps->NumberInputValueCaps, &caps->NumberInputDataIndices },
+                        { &caps->NumberOutputButtonCaps, &caps->NumberOutputValueCaps, &caps->NumberOutputDataIndices },
+                        { &caps->NumberFeatureButtonCaps, &caps->NumberFeatureValueCaps, &caps->NumberFeatureDataIndices } };
+    for (int t = 0; t < 3; t++)
+        for (ValueCaps *c = p->caps + p->r[t].start, *e = c + p->r[t].count; c != e; c++) {
+            if (!caps_used(c)) continue;
+            (*n[t][(c->flags & CAPS_BUTTON) ? 0 : 1])++;
+            *n[t][2] = (USHORT)(*n[t][2] + ((c->flags & CAPS_RANGE) ? c->data_index_max - c->data_index_min + 1 : 1));
+        }
+    return HIDP_SUCCESS;
+}
+
+static void fill_range(CapsRange *r, const ValueCaps *c)
+{
+    memset(r, 0, sizeof *r);
+    if (c->flags & CAPS_RANGE) { r->UsageMin = c->usage_min; r->UsageMax = c->usage_max; r->DataIndexMin = c->data_index_min; r->DataIndexMax = c->data_index_max; }
+    else { r->UsageMin = c->usage_min; r->DataIndexMin = c->data_index_min; }
+    if (c->flags & CAPS_STRING_RANGE) { r->StringMin = c->string_min; r->StringMax = c->string_max; }
+    else r->StringMin = c->string_min;
+    if (c->flags & CAPS_DESIGNATOR_RANGE) { r->DesignatorMin = c->designator_min; r->DesignatorMax = c->designator_max; }
+    else r->DesignatorMin = c->designator_min;
+}
+static WINAPI NTSTATUS tt_HidP_GetSpecificButtonCaps(int type, USAGE page, USHORT coll, USAGE usage, HIDP_BUTTON_CAPS *caps, USHORT *count, void *pd)
+{
+    Filter f; f.buttons = true; f.usage_page = page | USAGE_ANY; f.collection = coll; f.usage = usage | USAGE_ANY;
+    if (!page) f.usage_page = USAGE_ANY;
+    if (!usage) f.usage = USAGE_ANY;
+    return enum_caps(pd, type, 0, f, count, [&](const ValueCaps *c) {
+        HIDP_BUTTON_CAPS *d = caps++;
+        memset(d, 0, sizeof *d);
+        d->UsagePage = c->usage_page; d->ReportID = c->report_id; d->BitField = (USHORT)c->bit_field;
+        d->LinkCollection = c->link_collection; d->LinkUsage = c->link_usage; d->LinkUsagePage = c->link_usage_page;
+        d->IsRange = (c->flags & CAPS_RANGE) != 0; d->IsStringRange = (c->flags & CAPS_STRING_RANGE) != 0;
+        d->IsDesignatorRange = (c->flags & CAPS_DESIGNATOR_RANGE) != 0; d->IsAbsolute = (c->flags & CAPS_ABSOLUTE) != 0;
+        fill_range(&d->Range, c);
+        return HIDP_SUCCESS;
+    });
+}
+static WINAPI NTSTATUS tt_HidP_GetButtonCaps(int type, HIDP_BUTTON_CAPS *caps, USHORT *count, void *pd)
+{ return tt_HidP_GetSpecificButtonCaps(type, 0, 0, 0, caps, count, pd); }
+static WINAPI NTSTATUS tt_HidP_GetSpecificValueCaps(int type, USAGE page, USHORT coll, USAGE usage, HIDP_VALUE_CAPS *caps, USHORT *count, void *pd)
+{
+    Filter f; f.values = true; f.usage_page = page ? page : USAGE_ANY; f.collection = coll; f.usage = usage ? usage : USAGE_ANY;
+    return enum_caps(pd, type, 0, f, count, [&](const ValueCaps *c) {
+        HIDP_VALUE_CAPS *d = caps++;
+        memset(d, 0, sizeof *d);
+        d->UsagePage = c->usage_page; d->ReportID = c->report_id; d->BitField = (USHORT)c->bit_field;
+        d->LinkCollection = c->link_collection; d->LinkUsage = c->link_usage; d->LinkUsagePage = c->link_usage_page;
+        d->IsRange = (c->flags & CAPS_RANGE) != 0; d->IsStringRange = (c->flags & CAPS_STRING_RANGE) != 0;
+        d->IsDesignatorRange = (c->flags & CAPS_DESIGNATOR_RANGE) != 0; d->IsAbsolute = (c->flags & CAPS_ABSOLUTE) != 0;
+        d->HasNull = (c->bit_field & 0x40) != 0;
+        d->BitSize = c->bit_size;
+        d->ReportCount = (c->flags & CAPS_RANGE) ? 1 : c->report_count;
+        d->UnitsExp = (ULONG)c->units_exp; d->Units = (ULONG)c->units;
+        d->LogicalMin = c->logical_min; d->LogicalMax = c->logical_max;
+        d->PhysicalMin = c->physical_min; d->PhysicalMax = c->physical_max;
+        fill_range(&d->Range, c);
+        return HIDP_SUCCESS;
+    });
+}
+static WINAPI NTSTATUS tt_HidP_GetValueCaps(int type, HIDP_VALUE_CAPS *caps, USHORT *count, void *pd)
+{ return tt_HidP_GetSpecificValueCaps(type, 0, 0, 0, caps, count, pd); }
+
+static WINAPI NTSTATUS tt_HidP_GetLinkCollectionNodes(HIDP_LINK_COLLECTION_NODE *nodes, ULONG *len, void *pd)
+{
+    if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
+    Preparsed *p = (Preparsed *)pd;
+    ULONG cap = *len, n = *len = p->number_link_collection_nodes;
+    if (cap < n) return HIDP_BUFFER_TOO_SMALL;
+    CollNode *src = pp_nodes(p);
+    for (ULONG i = 0; i < n; i++) {
+        memset(&nodes[i], 0, sizeof nodes[i]);
+        nodes[i].LinkUsage = src[i].usage; nodes[i].LinkUsagePage = src[i].usage_page;
+        nodes[i].Parent = src[i].parent; nodes[i].NumberOfChildren = src[i].number_of_children;
+        nodes[i].NextSibling = src[i].next_sibling; nodes[i].FirstChild = src[i].first_child;
+        nodes[i].CollectionType = src[i].collection_type & 0xff;
+    }
+    return HIDP_SUCCESS;
+}
+
+/* value of `usage` in a value caps entry (raw bits) */
+static NTSTATUS read_value(const ValueCaps *c, USAGE usage, const uint8_t *report, uint32_t *out)
+{
+    uint32_t i = (c->flags & CAPS_RANGE) ? (uint32_t)(usage - c->usage_min) : 0;
+    if (c->bit_size > 32) return HIDP_BUFFER_TOO_SMALL;
+    *out = get_bits(report, c->start_byte * 8u + c->start_bit + i * c->bit_size, c->bit_size);
+    return HIDP_NULL;
+}
+static WINAPI NTSTATUS tt_HidP_GetUsageValue(int type, USAGE page, USHORT coll, USAGE usage, ULONG *value, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
+    USHORT count = 1;
+    return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) { uint32_t v = 0; NTSTATUS s = read_value(c, usage, (uint8_t *)report, &v); *value = v; return s; });
+}
+static WINAPI NTSTATUS tt_HidP_GetScaledUsageValue(int type, USAGE page, USHORT coll, USAGE usage, LONG *value, void *pd, char *report, ULONG len)
+{
+    *value = 0;
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
+    USHORT count = 1;
+    return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
+        uint32_t raw; NTSTATUS s = read_value(c, usage, (uint8_t *)report, &raw);
+        if (s != HIDP_NULL) return s;
+        LONG v = sign_extend(raw, c);
+        if (c->logical_min > c->logical_max || c->physical_min > c->physical_max) return HIDP_BAD_LOG_PHY_VALUES;
+        if (v < c->logical_min || v > c->logical_max) return HIDP_VALUE_OUT_OF_RANGE;
+        if (!c->physical_min && !c->physical_max) *value = v;
+        else if (c->logical_max == c->logical_min) *value = c->physical_min;
+        else *value = (LONG)(c->physical_min + (int64_t)(v - c->logical_min) * (c->physical_max - c->physical_min) / (c->logical_max - c->logical_min));
+        return HIDP_NULL;
+    });
+}
+static WINAPI NTSTATUS tt_HidP_GetUsageValueArray(int type, USAGE page, USHORT coll, USAGE usage, char *buf, USHORT buf_len, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.values = true; f.array = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
+    USHORT count = 1;
+    return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
+        uint32_t n = (uint32_t)c->bit_size * c->report_count;
+        if ((n + 7) / 8 > buf_len) return HIDP_BUFFER_TOO_SMALL;
+        memset(buf, 0, buf_len);
+        copy_bits((uint8_t *)buf, 0, (uint8_t *)report, c->start_byte * 8u + c->start_bit, n);
+        return HIDP_NULL;
+    });
+}
+static NTSTATUS write_value(const ValueCaps *c, USAGE usage, uint8_t *report, uint32_t v)
+{
+    uint32_t i = (c->flags & CAPS_RANGE) ? (uint32_t)(usage - c->usage_min) : 0;
+    put_bits(report, c->start_byte * 8u + c->start_bit + i * c->bit_size, c->bit_size, v);
+    return HIDP_NULL;
+}
+static WINAPI NTSTATUS tt_HidP_SetUsageValue(int type, USAGE page, USHORT coll, USAGE usage, ULONG value, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
+    USHORT count = 1;
+    return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) { return write_value(c, usage, (uint8_t *)report, value); });
+}
+static WINAPI NTSTATUS tt_HidP_SetScaledUsageValue(int type, USAGE page, USHORT coll, USAGE usage, LONG value, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
+    USHORT count = 1;
+    return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
+        if (c->logical_min > c->logical_max || c->physical_min > c->physical_max) return HIDP_BAD_LOG_PHY_VALUES;
+        LONG v = value;
+        if (c->physical_min || c->physical_max) {
+            if (value < c->physical_min || value > c->physical_max) return HIDP_VALUE_OUT_OF_RANGE;
+            int64_t pr = (int64_t)c->physical_max - c->physical_min;
+            v = pr ? (LONG)(c->logical_min + ((int64_t)value - c->physical_min) * ((int64_t)c->logical_max - c->logical_min) / pr) : c->logical_min;
+        }
+        return write_value(c, usage, (uint8_t *)report, (uint32_t)v);
+    });
+}
+static WINAPI NTSTATUS tt_HidP_SetUsageValueArray(int type, USAGE page, USHORT coll, USAGE usage, char *buf, USHORT buf_len, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.values = true; f.array = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
+    USHORT count = 1;
+    return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
+        uint32_t n = (uint32_t)c->bit_size * c->report_count;
+        if ((n + 7) / 8 > buf_len) return HIDP_BUFFER_TOO_SMALL;
+        copy_bits((uint8_t *)report, c->start_byte * 8u + c->start_bit, (uint8_t *)buf, 0, n);
+        return HIDP_NULL;
+    });
+}
+
+static WINAPI NTSTATUS tt_HidP_GetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.report_id = (UCHAR)report[0];
+    USHORT limit = 0xffff;
+    ULONG cap = *n, got = 0;
+    NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
+        each_pressed(c, (uint8_t *)report, [&](USAGE u, USHORT) { if (got < cap) usages[got] = u; got++; });
+        return HIDP_SUCCESS;
+    });
+    *n = got;
+    if (st != HIDP_SUCCESS) return st;
+    return got > cap ? HIDP_BUFFER_TOO_SMALL : HIDP_SUCCESS;
+}
+static WINAPI NTSTATUS tt_HidP_GetUsagesEx(int type, USHORT coll, USAGE_AND_PAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.buttons = true; f.collection = coll; f.report_id = (UCHAR)report[0];
+    USHORT limit = 0xffff;
+    ULONG cap = *n, got = 0;
+    NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
+        each_pressed(c, (uint8_t *)report, [&](USAGE u, USHORT) { if (got < cap) { usages[got].Usage = u; usages[got].UsagePage = c->usage_page; } got++; });
+        return HIDP_SUCCESS;
+    });
+    *n = got;
+    if (st != HIDP_SUCCESS) return st;
+    return got > cap ? HIDP_BUFFER_TOO_SMALL : HIDP_SUCCESS;
+}
+/* set (on) or clear one button usage */
+static NTSTATUS set_button(const ValueCaps *c, USAGE usage, uint8_t *report, bool on, bool *found)
+{
+    uint32_t bit0 = c->start_byte * 8u + c->start_bit;
+    if (caps_array(c)) {
+        LONG first, last, lmin = (int16_t)c->null_value, lmax = c->logical_min;
+        array_window(c, &first, &last);
+        LONG want = first + (usage - c->usage_min);
+        int free_slot = -1;
+        for (uint32_t i = 0; i < c->report_count; i++) {
+            LONG v = (LONG)get_bits(report, bit0 + i * c->bit_size, c->bit_size);
+            if (v == want) {
+                if (!on) { put_bits(report, bit0 + i * c->bit_size, c->bit_size, 0); *found = true; }
+                return HIDP_NULL;
+            }
+            if (free_slot < 0 && (v == 0 || v < lmin || v > lmax)) free_slot = (int)i;   /* empty slot */
+        }
+        if (!on) return HIDP_NULL;
+        if (free_slot < 0) return HIDP_BUFFER_TOO_SMALL;
+        put_bits(report, bit0 + free_slot * c->bit_size, c->bit_size, (uint32_t)want);
+        return HIDP_NULL;
+    }
+    uint32_t bit = bit0 + (uint32_t)(usage - c->usage_min) * c->bit_size;
+    if (!on && get_bits(report, bit, 1)) *found = true;
+    put_bits(report, bit, 1, on);
+    return HIDP_NULL;
+}
+static WINAPI NTSTATUS tt_HidP_SetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    bool found = false;
+    for (ULONG i = 0; i < *n; i++) {
+        Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usages[i]; f.report_id = (UCHAR)report[0];
+        USHORT limit = 1;
+        NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) { return set_button(c, usages[i], (uint8_t *)report, true, &found); });
+        if (st != HIDP_SUCCESS) { *n = i; return st; }
+    }
+    return HIDP_SUCCESS;
+}
+static WINAPI NTSTATUS tt_HidP_UnsetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    bool found = false;
+    for (ULONG i = 0; i < *n; i++) {
+        Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usages[i]; f.report_id = (UCHAR)report[0];
+        USHORT limit = 1;
+        NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) { return set_button(c, usages[i], (uint8_t *)report, false, &found); });
+        if (st != HIDP_SUCCESS) { *n = i; return st; }
+    }
+    return found ? HIDP_SUCCESS : HIDP_BUTTON_NOT_PRESSED;
+}
+static WINAPI ULONG tt_HidP_MaxUsageListLength(int type, USAGE page, void *pd)
+{
+    Filter f; f.buttons = true; f.usage_page = page ? page : USAGE_ANY;
+    USHORT limit = 0xffff;
+    ULONG n = 0;
+    enum_caps(pd, type, 0, f, &limit, [&](const ValueCaps *c) { n += c->report_count; return HIDP_SUCCESS; });
+    return n;
+}
+static WINAPI ULONG tt_HidP_MaxDataListLength(int type, void *pd)
+{
+    Filter f;
+    USHORT limit = 0xffff;
+    ULONG n = 0;
+    enum_caps(pd, type, 0, f, &limit, [&](const ValueCaps *c) {
+        n += ((c->flags & CAPS_RANGE) || (c->flags & CAPS_BUTTON)) ? c->report_count : 1;
+        return HIDP_SUCCESS;
+    });
+    return n;
+}
+static WINAPI NTSTATUS tt_HidP_InitializeReportForID(int type, UCHAR id, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    ValueCaps *c, *e;
+    NTSTATUS st = caps_range(pd, type, len, &c, &e);
+    if (st != HIDP_SUCCESS) return st;
+    while (c != e && (c->report_id != id || !caps_used(c))) c++;
+    if (c == e) return HIDP_REPORT_DOES_NOT_EXIST;
+    memset(report, 0, len);
+    report[0] = (char)id;
+    return HIDP_SUCCESS;
+}
+static WINAPI NTSTATUS tt_HidP_GetData(int type, HIDP_DATA *data, ULONG *n, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    Filter f; f.report_id = (UCHAR)report[0];
+    USHORT limit = 0xffff;
+    ULONG cap = *n, got = 0;
+    NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
+        if (!c->bit_size) return HIDP_SUCCESS;
+        if (c->flags & CAPS_BUTTON) {
+            each_pressed(c, (uint8_t *)report, [&](USAGE, USHORT idx) {
+                if (got < cap) { data[got].DataIndex = idx; data[got].Reserved = 0; data[got].RawValue = 1; }
+                got++;
+            });
+        } else if (c->flags & CAPS_RANGE) {
+            for (uint32_t i = 0; i < c->report_count && c->data_index_min + i <= c->data_index_max; i++) {
+                if (got < cap) { data[got].DataIndex = (USHORT)(c->data_index_min + i); data[got].Reserved = 0;
+                    data[got].RawValue = get_bits((uint8_t *)report, c->start_byte * 8u + c->start_bit + i * c->bit_size, c->bit_size); }
+                got++;
+            }
+        } else if (c->report_count == 1) {
+            if (c->bit_size > 32) return HIDP_BUFFER_TOO_SMALL;
+            if (got < cap) { data[got].DataIndex = c->data_index_min; data[got].Reserved = 0;
+                data[got].RawValue = get_bits((uint8_t *)report, c->start_byte * 8u + c->start_bit, c->bit_size); }
+            got++;
+        }
+        return HIDP_SUCCESS;
+    });
+    *n = got;
+    if (st != HIDP_SUCCESS) return st;
+    return got > cap ? HIDP_BUFFER_TOO_SMALL : HIDP_SUCCESS;
+}
+static WINAPI NTSTATUS tt_HidP_SetData(int type, HIDP_DATA *data, ULONG *n, void *pd, char *report, ULONG len)
+{
+    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    ULONG i;
+    NTSTATUS st = HIDP_SUCCESS;
+    for (i = 0; i < *n; i++) {
+        bool found = false;
+        Filter f; f.report_id = (UCHAR)report[0];
+        USHORT limit = 0xffff;
+        HIDP_DATA *d = &data[i];
+        st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
+            if (!c->bit_size || d->DataIndex < c->data_index_min || d->DataIndex > c->data_index_max) return HIDP_SUCCESS;
+            found = true;
+            uint32_t k = d->DataIndex - c->data_index_min;
+            if (c->flags & CAPS_BUTTON) {
+                bool cleared = false;
+                NTSTATUS s = set_button(c, (USAGE)(c->usage_min + k), (uint8_t *)report, d->RawValue & 0xff, &cleared);
+                if (s == HIDP_NULL && !(d->RawValue & 0xff) && !cleared) return HIDP_BUTTON_NOT_PRESSED;
+                return s == HIDP_NULL ? HIDP_SUCCESS : s;
+            }
+            if (!(c->flags & CAPS_RANGE) && c->report_count > 1) return HIDP_IS_VALUE_ARRAY;
+            put_bits((uint8_t *)report, c->start_byte * 8u + c->start_bit + k * c->bit_size, c->bit_size, d->RawValue);
+            return HIDP_SUCCESS;
+        });
+        if (st == HIDP_USAGE_NOT_FOUND) st = HIDP_SUCCESS;
+        if (st != HIDP_SUCCESS) break;
+        if (!found) { st = HIDP_REPORT_DOES_NOT_EXIST; break; }
+    }
+    *n = i;
+    if (!*n && st == HIDP_SUCCESS) return HIDP_REPORT_DOES_NOT_EXIST;   /* an empty list too (Windows) */
+    return st;
+}
+static WINAPI NTSTATUS tt_HidP_UsageListDifference(USAGE *prev, USAGE *cur, USAGE *brk, USAGE *make, ULONG len)
+{
+    auto has = [len](const USAGE *l, USAGE u) { for (ULONG i = 0; i < len && l[i]; i++) if (l[i] == u) return true; return false; };
+    ULONG nb = 0, nm = 0;
+    for (ULONG i = 0; i < len && prev[i]; i++) if (!has(cur, prev[i])) brk[nb++] = prev[i];
+    for (ULONG i = 0; i < len && cur[i]; i++) if (!has(prev, cur[i])) make[nm++] = cur[i];
+    while (nb < len) brk[nb++] = 0;
+    while (nm < len) make[nm++] = 0;
+    return HIDP_SUCCESS;
+}
+
+/* ================================================================== devices (sysfs) */
+
+static pthread_mutex_t devs_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<tt_hid_dev *> devs;
+static char root_sys[512], root_dev[512];
+static pthread_once_t root_once = PTHREAD_ONCE_INIT;
+static void root_init(void)
+{
+    const char *r = getenv("TITANIA_HID_ROOT");
+    snprintf(root_sys, sizeof root_sys, "%s/sys/class/hidraw", r && *r ? r : "");
+    snprintf(root_dev, sizeof root_dev, "%s/dev", r && *r ? r : "");
+}
+const char *tt_hid_dev_dir(void) { pthread_once(&root_once, root_init); return root_dev; }
+
+static bool read_text(const std::string &path, char *out, size_t n)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t r = read(fd, out, n - 1);
+    close(fd);
+    if (r < 0) return false;
+    out[r] = 0;
+    while (r > 0 && (out[r - 1] == '\n' || out[r - 1] == ' ')) out[--r] = 0;
+    return true;
+}
+static long read_hex(const std::string &path, long def)
+{
+    char b[64];
+    if (!read_text(path, b, sizeof b) || !*b) return def;
+    return strtol(b, NULL, 16);
+}
+static bool exists(const std::string &p) { return access(p.c_str(), F_OK) == 0; }
+static uint32_t fnv(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u; return h; }
+
+static tt_hid_dev *scan_one(const char *sysname)
+{
+    std::string cls = std::string(root_sys) + "/" + sysname;
+    char real[PATH_MAX];
+    if (!realpath((cls + "/device").c_str(), real)) return nullptr;
+    std::string dev = real;
+    char uevent[4096];
+    if (!read_text(dev + "/uevent", uevent, sizeof uevent)) return nullptr;
+    tt_hid_dev *d = tt::zalloc<tt_hid_dev>();
+    snprintf(d->sysname, sizeof d->sysname, "%s", sysname);
+    snprintf(d->node, sizeof d->node, "%s/%s", root_dev, sysname);
+    snprintf(d->syspath, sizeof d->syspath, "%s", real);
+    d->iface = -1;
+    d->if_class[0] = 3;
+    char uniq[128] = "", phys[128] = "";
+    for (char *line = strtok(uevent, "\n"); line; line = strtok(NULL, "\n")) {
+        unsigned b, v, p;
+        if (sscanf(line, "HID_ID=%x:%x:%x", &b, &v, &p) == 3) { d->bus = (uint16_t)b; d->vid = (uint16_t)v; d->pid = (uint16_t)p; }
+        else if (!strncmp(line, "HID_NAME=", 9)) snprintf(d->name, sizeof d->name, "%s", line + 9);
+        else if (!strncmp(line, "HID_UNIQ=", 9)) snprintf(uniq, sizeof uniq, "%s", line + 9);
+        else if (!strncmp(line, "HID_PHYS=", 9)) snprintf(phys, sizeof phys, "%s", line + 9);
+    }
+    /* the USB interface and device above the HID device */
+    std::string up = dev, usb_if, usb_dev;
+    for (int i = 0; i < 4 && up.size() > 1; i++) {
+        up = up.substr(0, up.rfind('/'));
+        if (usb_if.empty() && exists(up + "/bInterfaceNumber")) usb_if = up;
+        if (exists(up + "/idVendor")) { usb_dev = up; break; }
+    }
+    if (!usb_if.empty()) {
+        d->iface = (int)read_hex(usb_if + "/bInterfaceNumber", -1);
+        d->if_class[0] = (uint8_t)read_hex(usb_if + "/bInterfaceClass", 3);
+        d->if_class[1] = (uint8_t)read_hex(usb_if + "/bInterfaceSubClass", 0);
+        d->if_class[2] = (uint8_t)read_hex(usb_if + "/bInterfaceProtocol", 0);
+    }
+    if (!usb_dev.empty()) {
+        d->num_ifaces = (int)read_hex(usb_dev + "/bNumInterfaces", 1);
+        d->ver = (uint16_t)read_hex(usb_dev + "/bcdDevice", 0);
+        read_text(usb_dev + "/manufacturer", d->manufacturer, sizeof d->manufacturer);
+        read_text(usb_dev + "/product", d->product, sizeof d->product);
+        read_text(usb_dev + "/serial", d->serial, sizeof d->serial);
+    } else {
+        /* the input device the HID driver made knows the version */
+        DIR *in = opendir((dev + "/input").c_str());
+        if (in) {
+            struct dirent *e;
+            while ((e = readdir(in))) if (!strncmp(e->d_name, "input", 5)) { d->ver = (uint16_t)read_hex(dev + "/input/" + e->d_name + "/id/version", 0); break; }
+            closedir(in);
+        }
+        snprintf(d->product, sizeof d->product, "%s", d->name);
+        if (d->bus == 5) {   /* Bluetooth: the address, as Windows shows it (hex digits only) */
+            size_t k = 0;
+            for (const char *s = uniq; *s && k + 1 < sizeof d->serial; s++) if (*s != ':') d->serial[k++] = *s;
+        } else snprintf(d->serial, sizeof d->serial, "%s", uniq);
+    }
+    if (!*d->product) snprintf(d->product, sizeof d->product, "%s", d->name);
+    std::string pos = usb_dev.empty() ? dev.substr(0, dev.rfind('/')) + "/" + phys : usb_dev;
+    d->usb_hash = fnv(pos.c_str());
+    d->hash = fnv((pos + "/" + std::to_string(d->iface)).c_str());
+
+    /* the report descriptor */
+    std::vector<uint8_t> desc;
+    int fd = open((dev + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        uint8_t buf[4096]; ssize_t r;
+        while ((r = read(fd, buf, sizeof buf)) > 0) desc.insert(desc.end(), buf, buf + r);
+        close(fd);
+    }
+    int ntop = hid_top_collections(desc.data(), desc.size(), &d->numbered);
+    int n = ntop ? ntop : 1;
+    d->coll = tt::zalloc<tt_hid_coll>(n);
+    for (int i = 0; i < n; i++)
+        if (hid_parse_collection(desc.data(), desc.size(), ntop ? i : -1, &d->coll[d->ncoll])) d->ncoll++;
+    if (!d->ncoll) { free(d->coll); free(d); return nullptr; }
+    d->present = true;
+    return d;
+}
+
+static bool same_dev(const tt_hid_dev *a, const tt_hid_dev *b)
+{
+    if (strcmp(a->syspath, b->syspath) || a->ncoll != b->ncoll || a->vid != b->vid || a->pid != b->pid) return false;
+    for (int i = 0; i < a->ncoll; i++)
+        if (a->coll[i].pp_len != b->coll[i].pp_len || memcmp(a->coll[i].pp, b->coll[i].pp, a->coll[i].pp_len)) return false;
+    return true;
+}
+static void free_dev(tt_hid_dev *d) { for (int i = 0; i < d->ncoll; i++) free(d->coll[i].pp); free(d->coll); free(d); }
+
+int tt_hid_refresh(void)
+{
+    pthread_once(&root_once, root_init);
+    std::vector<std::string> names;
+    if (DIR *dir = opendir(root_sys)) {
+        struct dirent *e;
+        while ((e = readdir(dir))) if (!strncmp(e->d_name, "hidraw", 6)) names.push_back(e->d_name);
+        closedir(dir);
+    }
+    std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return atoi(a.c_str() + 6) < atoi(b.c_str() + 6); });
+    std::vector<tt_hid_dev *> found;
+    for (auto &n : names) if (tt_hid_dev *d = scan_one(n.c_str())) found.push_back(d);
+    tt::ScopedLock l(devs_lock);
+    for (tt_hid_dev *d : devs) d->present = false;
+    for (tt_hid_dev *f : found) {
+        tt_hid_dev *match = nullptr;
+        for (tt_hid_dev *d : devs) if (same_dev(d, f)) { match = d; break; }
+        if (match) {
+            match->present = true;
+            snprintf(match->node, sizeof match->node, "%s", f->node);   /* hidrawN may change on reconnect */
+            snprintf(match->sysname, sizeof match->sysname, "%s", f->sysname);
+            free_dev(f);
+        } else devs.push_back(f);
+    }
+    return (int)devs.size();
+}
+tt_hid_dev *tt_hid_get(int i) { tt::ScopedLock l(devs_lock); return i >= 0 && i < (int)devs.size() ? devs[i] : nullptr; }
+int tt_hid_count(void) { tt::ScopedLock l(devs_lock); return (int)devs.size(); }
+
+/* ================================================================== device handles */
+
+constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_NOT_CONNECTED = 0xC000009D;
+
+struct tt_hidh {
+    int dev, coll;
+    tt_object *obj;                  /* not owned: the handle owns us */
+    int fd;                          /* -1: opened without access (queries only) */
+    bool numbered;
+    uint16_t len[3];
+    uint8_t ids[3][32];
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    uint8_t *ring;                   /* nbuf reports of len[0] bytes */
+    uint32_t nbuf, head, count;
+    struct pend { void *ov; uint8_t *buf; };
+    std::vector<pend> pending;
+    bool dead, stop;
+    int stop_fd;
+    pthread_t th;
+    bool th_started;
+};
+typedef struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } OVL;
+
+static bool has_id(const uint8_t *set, unsigned id) { return set[id / 8] & (1 << (id % 8)); }
+
+/* the reader thread (native: no TEB, no Windows calls besides overlapped completion) */
+static void *reader(void *arg)
+{
+    tt_hidh *h = (tt_hidh *)arg;
+    uint8_t buf[4096 + 1];
+    for (;;) {
+        struct pollfd pf[2] = { { h->fd, POLLIN, 0 }, { h->stop_fd, POLLIN, 0 } };
+        if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (pf[1].revents) break;
+        ssize_t r;
+        uint8_t *dst = h->numbered ? buf : buf + 1;
+        do r = read(h->fd, dst, 4096); while (r < 0 && errno == EINTR);
+        if (r < 0 && errno == EAGAIN) continue;
+        if (r <= 0) break;   /* unplugged */
+        if (!h->numbered) { buf[0] = 0; r++; }
+        if (!has_id(h->ids[0], buf[0])) continue;   /* another collection's report */
+        uint32_t L = h->len[0];
+        if ((uint32_t)r < L) memset(buf + r, 0, L - r);
+        pthread_mutex_lock(&h->m);
+        if (!h->pending.empty()) {
+            tt_hidh::pend p = h->pending.front();
+            h->pending.erase(h->pending.begin());
+            memcpy(p.buf, buf, L);
+            pthread_mutex_unlock(&h->m);
+            tt_overlapped_complete(h->obj, p.ov, 0, L, false);
+            continue;
+        }
+        if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }   /* full: drop the oldest */
+        memcpy(h->ring + ((h->head + h->count) % h->nbuf) * L, buf, L);
+        h->count++;
+        pthread_cond_broadcast(&h->c);
+        pthread_mutex_unlock(&h->m);
+    }
+    pthread_mutex_lock(&h->m);
+    h->dead = true;
+    std::vector<tt_hidh::pend> left;
+    left.swap(h->pending);
+    bool stopping = h->stop;
+    pthread_cond_broadcast(&h->c);
+    pthread_mutex_unlock(&h->m);
+    for (auto &p : left) tt_overlapped_complete(h->obj, p.ov, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0, false);
+    return NULL;
+}
+
+static int open_node(const char *node, int mode)
+{
+    int fd = open(node, mode | O_CLOEXEC);
+    if (fd >= 0 || errno != ENXIO) return fd;
+    struct stat st;   /* test roots: a SOCK_SEQPACKET socket stands in for the hidraw node */
+    if (stat(node, &st) || !S_ISSOCK(st.st_mode)) { errno = ENXIO; return -1; }
+    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    struct sockaddr_un a = {}; a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", node);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof a)) { int e = errno; close(fd); errno = e; return -1; }
+    return fd;
+}
+
+HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
+{
+    if (strncasecmp(path, "\\\\?\\hid#", 8) && strncasecmp(path, "\\\\.\\hid#", 8)) return NULL;
+    int di, ci;
+    if (!tt_hid_path_lookup(path, &di, &ci)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    tt_hid_dev *d = tt_hid_get(di);
+    if (!d || !d->present || ::access(d->node, F_OK)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    bool rd = access & (GENERIC_READ | GENERIC_ALL | 1), wr = access & (GENERIC_WRITE | GENERIC_ALL | 2);
+    int fd = -1;
+    if (rd || wr) {
+        fd = open_node(d->node, rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
+        if (fd < 0) {
+            DWORD e = errno == EACCES || errno == EPERM ? ERROR_ACCESS_DENIED : errno == ENOENT || errno == ENODEV ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(errno);
+            TT_TRACE("hid: open %s: %s\n", d->node, strerror(errno));
+            tt_set_last_error(e);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    tt_hidh *h = new tt_hidh();
+    tt_hid_coll *c = &d->coll[ci];
+    h->dev = di; h->coll = ci; h->fd = fd; h->numbered = d->numbered;
+    memcpy(h->len, c->len, sizeof h->len);
+    memcpy(h->ids, c->ids, sizeof h->ids);
+    pthread_mutex_init(&h->m, NULL);
+    pthread_cond_init(&h->c, NULL);
+    h->nbuf = 32;
+    h->ring = (uint8_t *)calloc(h->nbuf, h->len[0] ? h->len[0] : 1);
+    h->stop_fd = -1;
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    o->u.file.fd = fd;
+    o->u.file.path = strdup(path);
+    o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
+    o->u.file.hid = h;
+    h->obj = o;
+    if (fd >= 0 && rd && h->len[0]) {
+        h->stop_fd = eventfd(0, EFD_CLOEXEC);
+        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
+        h->th_started = pthread_create(&h->th, &a, reader, h) == 0;
+        pthread_attr_destroy(&a);
+    }
+    tt_set_last_error(0);
+    return tt_handle_alloc(o);
+}
+
+void tt_hid_release(tt_object *o)
+{
+    tt_hidh *h = o->u.file.hid;
+    if (!h) return;
+    if (h->th_started) {
+        pthread_mutex_lock(&h->m); h->stop = true; pthread_mutex_unlock(&h->m);
+        uint64_t one = 1;
+        if (write(h->stop_fd, &one, 8) != 8) {}
+        pthread_join(h->th, NULL);
+    }
+    for (auto &p : h->pending) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
+    if (h->stop_fd >= 0) close(h->stop_fd);
+    free(h->ring);
+    pthread_mutex_destroy(&h->m);
+    pthread_cond_destroy(&h->c);
+    delete h;
+    o->u.file.hid = NULL;
+}
+int tt_hid_handle_dev(tt_object *o) { return o && o->type == TT_OBJ_FILE && o->u.file.hid ? o->u.file.hid->dev : -1; }
+
+BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
+{
+    tt_hidh *h = o->u.file.hid;
+    OVL *ov = (OVL *)ovp;
+    if (nread) *nread = 0;
+    if (h->fd < 0 || !h->th_started) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    uint32_t L = h->len[0];
+    if (n < L) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    pthread_mutex_lock(&h->m);
+    if (!h->count && !h->dead && ov && o->u.file.overlapped) {
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+        h->pending.push_back({ ov, (uint8_t *)buf });
+        pthread_mutex_unlock(&h->m);
+        tt_set_last_error(997 /* ERROR_IO_PENDING */);
+        return FALSE;
+    }
+    while (!h->count && !h->dead) pthread_cond_wait(&h->c, &h->m);
+    if (!h->count) {
+        pthread_mutex_unlock(&h->m);
+        if (ov) tt_overlapped_complete(o, ov, ST_NOT_CONNECTED, 0, false);
+        tt_set_last_error(1167 /* ERROR_DEVICE_NOT_CONNECTED */);
+        return FALSE;
+    }
+    memcpy(buf, h->ring + h->head * L, L);
+    h->head = (h->head + 1) % h->nbuf;
+    h->count--;
+    pthread_mutex_unlock(&h->m);
+    if (nread) *nread = L;
+    if (ov) tt_overlapped_complete(o, ov, 0, L, true);
+    return TRUE;
+}
+
+bool tt_hid_cancel(tt_object *o, void *ov)
+{
+    tt_hidh *h = o->u.file.hid;
+    std::vector<tt_hidh::pend> hit;
+    pthread_mutex_lock(&h->m);
+    for (size_t i = 0; i < h->pending.size(); )
+        if (!ov || h->pending[i].ov == ov) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
+        else i++;
+    pthread_mutex_unlock(&h->m);
+    for (auto &p : hit) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
+    return !hit.empty();
+}
+
+/* a report transfer through hidraw: write() for output reports, HIDIOC* for the rest */
+static DWORD xfer_errno(int e) { return e == ENODEV || e == EPIPE || e == ESHUTDOWN || e == ENOTCONN ? 1167 /* ERROR_DEVICE_NOT_CONNECTED */ : e == ETIMEDOUT ? 121 /* ERROR_SEM_TIMEOUT */ : 31 /* ERROR_GEN_FAILURE */; }
+
+BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov)
+{
+    tt_hidh *h = o->u.file.hid;
+    if (written) *written = 0;
+    if (h->fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!n) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    const uint8_t *b = (const uint8_t *)buf;
+    uint32_t L = h->len[1];
+    if (!has_id(h->ids[1], b[0]) || n < L || !L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ssize_t r;
+    do r = write(h->fd, b, L); while (r < 0 && errno == EINTR);
+    if (r < 0) { DWORD e = xfer_errno(errno); TT_TRACE("hid: write: %s\n", strerror(errno)); tt_set_last_error(e); return FALSE; }
+    if (written) *written = L;
+    if (ov) tt_overlapped_complete(o, ov, 0, L, true);
+    return TRUE;
+}
+
+/* ---- IOCTL_HID_* ---- */
+#define HID_CODE(id, method) ((0x0b << 16) | ((id) << 2) | (method))
+enum : DWORD {
+    IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS = HID_CODE(104, 0), IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS = HID_CODE(105, 0),
+    IOCTL_HID_GET_COLLECTION_INFORMATION = HID_CODE(106, 0), IOCTL_HID_GET_POLL_FREQUENCY_MSEC = HID_CODE(102, 0),
+    IOCTL_HID_SET_POLL_FREQUENCY_MSEC = HID_CODE(103, 0),
+    IOCTL_HID_GET_COLLECTION_DESCRIPTOR = HID_CODE(100, 3), IOCTL_HID_FLUSH_QUEUE = HID_CODE(101, 3),
+    IOCTL_HID_SET_FEATURE = HID_CODE(100, 1), IOCTL_HID_SET_OUTPUT_REPORT = HID_CODE(101, 1),
+    IOCTL_HID_GET_FEATURE = HID_CODE(100, 2), IOCTL_GET_PHYSICAL_DESCRIPTOR = HID_CODE(102, 2),
+    IOCTL_HID_GET_HARDWARE_ID = HID_CODE(103, 2), IOCTL_HID_GET_INPUT_REPORT = HID_CODE(104, 2),
+    IOCTL_HID_GET_MANUFACTURER_STRING = HID_CODE(110, 2), IOCTL_HID_GET_PRODUCT_STRING = HID_CODE(111, 2),
+    IOCTL_HID_GET_SERIALNUMBER_STRING = HID_CODE(112, 2), IOCTL_HID_GET_INDEXED_STRING = HID_CODE(120, 2),
+};
+
+static BOOL put_string(const char *s, void *out, DWORD out_len, DWORD *ret)
+{
+    if (!s || !*s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !out_len) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    WCHAR w[256];
+    int n = tt_utf8_to_utf16(s, -1, w, 255);   /* includes the NUL */
+    if (n <= 0) n = 1;
+    w[n - 1] = 0;
+    DWORD bytes = std::min<DWORD>(out_len & ~1u, (DWORD)n * 2);
+    memcpy(out, w, bytes);
+    *ret = bytes;
+    return TRUE;
+}
+
+static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret)
+{
+    *ret = 0;
+    tt_hid_dev *d = tt_hid_get(h->dev);
+    tt_hid_coll *c = &d->coll[h->coll];
+    switch (code) {
+    case IOCTL_HID_GET_COLLECTION_INFORMATION: {
+        struct { ULONG DescriptorSize; BOOLEAN Polled; UCHAR Reserved1; USHORT VendorID, ProductID, VersionNumber; } info = {};
+        if (!out || out_len < sizeof info) { tt_set_last_error(234 /* ERROR_MORE_DATA: STATUS_BUFFER_OVERFLOW */); return FALSE; }
+        info.DescriptorSize = c->pp_len; info.VendorID = d->vid; info.ProductID = d->pid; info.VersionNumber = d->ver;
+        memcpy(out, &info, sizeof info);
+        *ret = sizeof info;
+        return TRUE;
+    }
+    case IOCTL_HID_GET_COLLECTION_DESCRIPTOR:
+        if (!out || out_len < c->pp_len) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+        memcpy(out, c->pp, c->pp_len);
+        *ret = c->pp_len;
+        return TRUE;
+    case IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS:
+        if (!out || out_len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        pthread_mutex_lock(&h->m); *(ULONG *)out = h->nbuf; pthread_mutex_unlock(&h->m);
+        *ret = 4;
+        return TRUE;
+    case IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS: {
+        if (!in || in_len != 4) { tt_set_last_error(234 /* ERROR_MORE_DATA: STATUS_BUFFER_OVERFLOW */); return FALSE; }
+        ULONG n = *(ULONG *)in;
+        if (n < 2 || n > 512) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        uint32_t L = h->len[0] ? h->len[0] : 1;
+        uint8_t *ring = (uint8_t *)calloc(n, L);
+        pthread_mutex_lock(&h->m);
+        uint32_t keep = std::min<uint32_t>(h->count, n), skip = h->count - keep;
+        for (uint32_t i = 0; i < keep; i++) memcpy(ring + i * L, h->ring + ((h->head + skip + i) % h->nbuf) * L, L);
+        free(h->ring);
+        h->ring = ring; h->nbuf = n; h->head = 0; h->count = keep;
+        pthread_mutex_unlock(&h->m);
+        return TRUE;
+    }
+    case IOCTL_HID_FLUSH_QUEUE:
+        pthread_mutex_lock(&h->m); h->count = 0; h->head = 0; pthread_mutex_unlock(&h->m);
+        return TRUE;
+    case IOCTL_HID_GET_POLL_FREQUENCY_MSEC:
+        if (!out || out_len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        *(ULONG *)out = 0;   /* interrupt-driven, not polled */
+        *ret = 4;
+        return TRUE;
+    case IOCTL_HID_GET_MANUFACTURER_STRING: return put_string(d->manufacturer, out, out_len, ret);
+    case IOCTL_HID_GET_PRODUCT_STRING: return put_string(d->product, out, out_len, ret);
+    case IOCTL_HID_GET_SERIALNUMBER_STRING: return put_string(d->serial, out, out_len, ret);
+    case IOCTL_HID_GET_FEATURE: case IOCTL_HID_SET_FEATURE: case IOCTL_HID_GET_INPUT_REPORT: case IOCTL_HID_SET_OUTPUT_REPORT: {
+        bool get = code == IOCTL_HID_GET_FEATURE || code == IOCTL_HID_GET_INPUT_REPORT;
+        int type = code == IOCTL_HID_GET_INPUT_REPORT ? 0 : code == IOCTL_HID_SET_OUTPUT_REPORT ? 1 : 2;
+        uint8_t *b = (uint8_t *)(get ? out : in);
+        DWORD n = get ? out_len : in_len;
+        if (!b || !n) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+        uint32_t L = h->len[type];
+        if (!L || !has_id(h->ids[type], b[0]) || n < L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (h->fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        unsigned long req = code == IOCTL_HID_GET_FEATURE ? HIDIOCGFEATURE(L) : code == IOCTL_HID_SET_FEATURE ? HIDIOCSFEATURE(L)
+                          : code == IOCTL_HID_GET_INPUT_REPORT ? HIDIOCGINPUT(L) : HIDIOCSOUTPUT(L);
+        if (get) memset(b + 1, 0, L - 1);
+        int r = ioctl(h->fd, req, b);
+        if (r < 0 && errno == ENOTTY && code == IOCTL_HID_SET_OUTPUT_REPORT) r = (int)write(h->fd, b, L);   /* kernels before 5.11 */
+        if (r < 0) { DWORD e = errno == ENOTTY || errno == EINVAL ? 1 /* ERROR_INVALID_FUNCTION */ : xfer_errno(errno); TT_TRACE("hid: ioctl %#x: %s\n", code, strerror(errno)); tt_set_last_error(e); return FALSE; }
+        if (get && !h->numbered) b[0] = 0;
+        *ret = get ? L : 0;
+        return TRUE;
+    }
+    case IOCTL_HID_GET_INDEXED_STRING: case IOCTL_GET_PHYSICAL_DESCRIPTOR: case IOCTL_HID_GET_HARDWARE_ID:
+    case IOCTL_HID_SET_POLL_FREQUENCY_MSEC:
+        /* hidraw has no access to USB string descriptors or physical descriptors */
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
+    return FALSE;
+}
+
+BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov)
+{
+    DWORD n = 0;
+    BOOL ok = hid_ioctl(o->u.file.hid, code, in, in_len, out, out_len, &n);
+    if (ret) *ret = n;
+    if (ok && ov) tt_overlapped_complete(o, ov, 0, n, true);
+    return ok;
+}
+
+/* ================================================================== HidD_* */
+
+/* the HID state of a handle; sets the error a non-HID handle gets */
+static tt::Ref hid_handle(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, 0);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return o; }
+    if (o->type != TT_OBJ_FILE || !o->u.file.hid) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return tt::Ref(); }
+    return o;
+}
+static BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len)
+{
+    tt::Ref o = hid_handle(file);
+    if (!o) return FALSE;
+    DWORD r;
+    return hid_ioctl(o->u.file.hid, code, in, in_len, out, out_len, &r);
+}
+
+static WINAPI void tt_HidD_GetHidGuid(GUID *g)
+{
+    static const GUID hid = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
+    *g = hid;
+}
+struct HIDD_ATTRIBUTES { ULONG Size; USHORT VendorID, ProductID, VersionNumber; };
+static WINAPI BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES *a)
+{
+    tt::Ref o = hid_handle(file);
+    if (!o) return FALSE;
+    tt_hid_dev *d = tt_hid_get(o->u.file.hid->dev);
+    a->Size = sizeof *a; a->VendorID = d->vid; a->ProductID = d->pid; a->VersionNumber = d->ver;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
+{
+    tt::Ref o = hid_handle(file);
+    if (!o) return FALSE;
+    tt_hid_coll *c = &tt_hid_get(o->u.file.hid->dev)->coll[o->u.file.hid->coll];
+    void *p = malloc(c->pp_len);
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(p, c->pp, c->pp_len);
+    *pd = p;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_HidD_FreePreparsedData(void *pd)
+{
+    if (!pp_valid(pd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(pd, 0, 8);
+    free(pd);
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_HidD_GetFeature(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_FEATURE, NULL, 0, b, n); }
+static WINAPI BOOLEAN tt_HidD_SetFeature(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_SET_FEATURE, b, n, NULL, 0); }
+static WINAPI BOOLEAN tt_HidD_GetInputReport(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_INPUT_REPORT, NULL, 0, b, n); }
+static WINAPI BOOLEAN tt_HidD_SetOutputReport(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_SET_OUTPUT_REPORT, b, n, NULL, 0); }
+static WINAPI BOOLEAN tt_HidD_GetManufacturerString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_MANUFACTURER_STRING, NULL, 0, b, n); }
+static WINAPI BOOLEAN tt_HidD_GetProductString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_PRODUCT_STRING, NULL, 0, b, n); }
+static WINAPI BOOLEAN tt_HidD_GetSerialNumberString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_SERIALNUMBER_STRING, NULL, 0, b, n); }
+static WINAPI BOOLEAN tt_HidD_GetIndexedString(HANDLE f, ULONG i, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_INDEXED_STRING, &i, 4, b, n); }
+static WINAPI BOOLEAN tt_HidD_GetPhysicalDescriptor(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_GET_PHYSICAL_DESCRIPTOR, NULL, 0, b, n); }
+static WINAPI BOOLEAN tt_HidD_GetNumInputBuffers(HANDLE f, ULONG *n) { return hidd_ioctl(f, IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS, NULL, 0, n, 4); }
+static WINAPI BOOLEAN tt_HidD_SetNumInputBuffers(HANDLE f, ULONG n) { return hidd_ioctl(f, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &n, 4, NULL, 0); }
+static WINAPI BOOLEAN tt_HidD_FlushQueue(HANDLE f) { return hidd_ioctl(f, IOCTL_HID_FLUSH_QUEUE, NULL, 0, NULL, 0); }
+
+TT_EXPORTS("hid", hid,
+    TT_X(HidD_GetHidGuid), TT_X(HidD_GetAttributes), TT_X(HidD_GetPreparsedData), TT_X(HidD_FreePreparsedData),
+    TT_X(HidD_GetFeature), TT_X(HidD_SetFeature), TT_X(HidD_GetInputReport), TT_X(HidD_SetOutputReport),
+    TT_X(HidD_GetManufacturerString), TT_X(HidD_GetProductString), TT_X(HidD_GetSerialNumberString),
+    TT_X(HidD_GetIndexedString), TT_X(HidD_GetPhysicalDescriptor), TT_X(HidD_GetNumInputBuffers),
+    TT_X(HidD_SetNumInputBuffers), TT_X(HidD_FlushQueue),
+    TT_X(HidP_GetCaps), TT_X(HidP_GetButtonCaps), TT_X(HidP_GetSpecificButtonCaps), TT_X(HidP_GetValueCaps),
+    TT_X(HidP_GetSpecificValueCaps), TT_X(HidP_GetLinkCollectionNodes), TT_X(HidP_GetUsageValue),
+    TT_X(HidP_GetScaledUsageValue), TT_X(HidP_GetUsageValueArray), TT_X(HidP_SetUsageValue),
+    TT_X(HidP_SetScaledUsageValue), TT_X(HidP_SetUsageValueArray), TT_X(HidP_GetUsages), TT_X(HidP_GetUsagesEx),
+    TT_X(HidP_SetUsages), TT_X(HidP_UnsetUsages), TT_X(HidP_MaxUsageListLength), TT_X(HidP_MaxDataListLength),
+    TT_X(HidP_InitializeReportForID), TT_X(HidP_GetData), TT_X(HidP_SetData), TT_X(HidP_UsageListDifference))

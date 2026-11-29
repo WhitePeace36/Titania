@@ -3,6 +3,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "titania.h"
+#include "hid.h"
 #include <sys/xattr.h>
 #include <vector>
 #include <ctype.h>
@@ -44,7 +45,8 @@ void tt_file_object_destroy(tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) {
         extern void tt_pipe_release(tt_object *o);
-        if (o->u.file.watch) tt_dirwatch_destroy(o);   /* completes a pending ReadDirectoryChangesW */
+        if (o->u.file.watch) tt_dirwatch_destroy(o);
+        if (o->u.file.hid) tt_hid_release(o);   /* stops the reader before the fd closes */   /* completes a pending ReadDirectoryChangesW */
         if (o->u.file.pipe) tt_pipe_release(o);
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
@@ -108,7 +110,8 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         extern HANDLE tt_pipe_open_client(const char *name, DWORD flags);
         return tt_pipe_open_client(wpath + 9, flags);
     }
-    if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, HID...) */
+    if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
+    if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) */
         TT_TRACE("CreateFile on device %s not supported\n", wpath);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
@@ -180,6 +183,7 @@ static bool seekable(int fd) { return lseek(fd, 0, SEEK_CUR) >= 0; }
 static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
     if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
     bool seek = ov && seekable(fd);
@@ -202,6 +206,7 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
 static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    if (o && o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
     if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
     if (fd > 2 && !o->u.file.pipe) {   /* a duplicate made without write rights */

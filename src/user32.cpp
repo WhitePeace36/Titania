@@ -2371,8 +2371,6 @@ static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n)
     return add ? add(n) : 0;
 }
 static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n) { if (!n) return 0; WCHAR *w = tt_u2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r; }
-static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE r, void *f, DWORD fl) { (void)r; (void)f; (void)fl; return (HANDLE)(uintptr_t)0x4D00; }
-static WINAPI BOOL tt_UnregisterDeviceNotification(HANDLE h) { (void)h; return TRUE; }
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE r, const void *g, DWORD f) { (void)r; (void)g; (void)f; return (HANDLE)(uintptr_t)0x4D01; }
 static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { (void)h; return TRUE; }
 static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG f) { (void)h; (void)f; return TRUE; }
@@ -2705,7 +2703,7 @@ TT_EXPORTS("user32", user32,
     TT_X(MessageBoxW), TT_X(MessageBoxA), TT_X(MessageBoxExW), TT_X(MessageBoxTimeoutW), TT_X(MessageBeep),
     TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx), TT_X(SetWinEventHook), TT_X(UnhookWinEvent),
     TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
-    TT_X(RegisterDeviceNotificationW), { "RegisterDeviceNotificationA", (void *)tt_RegisterDeviceNotificationW }, TT_X(UnregisterDeviceNotification),
+   
     TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification), TT_X(RegisterTouchWindow),
     TT_X(AllowSetForegroundWindow), TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
     TT_X(WaitForInputIdle), TT_X(GetLastInputInfo),

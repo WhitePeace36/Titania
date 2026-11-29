@@ -73,6 +73,15 @@ dbghelp: symbol handler with export symbols (PE exports, builtin entry points), 
 StackWalk64/StackWalkEx over the unwind tables (x64) or the EBP chain (x86), PE image helpers, and
 MiniDumpWriteDump writing real dumps (threads, stacks, modules with CodeView records, exception,
 user streams). Line numbers would need PDB/DWARF parsing.
+HID devices (hid.dll, setupapi, cfgmgr32; all three were stubs that reported no devices): hidraw
+nodes split per top-level collection as Windows does, preparsed data in Windows' layout (hidapi rebuilds
+report descriptors from it), every `HidP_*` function, `HidD_*` and `IOCTL_HID_*` on hidraw (feature,
+input and output reports, strings, per-handle input rings), overlapped `ReadFile`/`WriteFile`, a
+device tree shaped like Windows' (USB composite parents with `&MI_`, `BTHENUM` for Bluetooth) so
+hidapi/SDL find bus types, interface numbers and serials, `SetupDi*` sets, interfaces and properties,
+`CM_*` device nodes, interface lists and properties, and hotplug through `CM_Register_Notification`
+and `WM_DEVICECHANGE` (`RegisterDeviceNotification` returned a handle and never notified, so SDL2
+never re-scanned). Not available through hidraw: indexed string descriptors and physical descriptors.
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
@@ -89,9 +98,9 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 3. **kernel32/kernelbase**: volume enumeration (`FindFirstVolumeW`, `GetVolumePathNamesForVolumeNameW`),
    `VerFindFile*`, `EnumDynamicTimeZoneInformation`, `_lclose`/LZ*; console screen-buffer output
    (`FillConsoleOutput*`, `ScrollConsoleScreenBuffer*`, `ReadConsoleOutput*`, pseudo consoles).
-4. **hid (300 / 25)**: `HidD_*` on hidraw and `HidP_*` report-descriptor parsing; with setupapi
-   device enumeration (today `SetupDiGetClassDevs` returns no devices). Game controllers and
-   launchers probe these.
+4. **setupapi beyond HID**: monitors (`GUID_DEVCLASS_MONITOR` + `SetupDiOpenDevRegKey` "EDID", which
+   games read for monitor names and sizes), display adapters, audio endpoints; installer functions
+   (`SetupDiCallClassInstaller`, INF queues).
 5. **user32 (306)**: `DeferWindowPos` family, `InvalidateRgn`, `GetGUIThreadInfo`, clipboard viewer;
    COMBOBOX (dialog templates use it; LISTBOX exists).
 6. **gdi32 metafiles + usp10 (235)**, **dbghelp symbols (213)**, **winspool (184)**,
@@ -101,7 +110,7 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 9. Stubs that still fake success (`python3 gen/... stub scan` in this round's notes):
    `SetWindowRgn`, IME
    (`Imm*` on zwp_text_input_v3), file dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW`; the
-   xdg-desktop-portal is the Wayland way), setupapi/HID device enumeration.
+   xdg-desktop-portal is the Wayland way).
 10. Loader: `FreeLibrary` only drops a reference; images are never unmapped and `DLL_PROCESS_DETACH`
     never runs for unloaded libraries (plugin reloads, CoFreeUnusedLibraries keep the image).
     Out-of-process COM (`LocalServer32`) needs cross-process marshalling (rpcrt4 NDR, item 2).

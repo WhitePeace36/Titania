@@ -1,0 +1,53 @@
+/*
+ * HID devices (src/hid.cpp) as seen by device enumeration (src/devenum.cpp: setupapi, cfgmgr32).
+ *
+ * A device is a Linux hidraw node. Windows splits a device with several top-level collections into
+ * one HID device per collection ("&Col01", "&Col02"), each with its own preparsed data; so does
+ * Titania. Device records are never freed (pointers stay valid); `present` drops when the hidraw
+ * node goes away and a reconnect on the same port brings the same record back.
+ */
+#pragma once
+#include "titania.h"
+
+struct tt_hid_coll {
+    uint8_t *pp;                 /* preparsed data in the Windows layout ("HidP KDR") */
+    uint32_t pp_len;
+    uint16_t usage_page, usage;
+    uint16_t len[3];             /* input/output/feature report byte length (with the report ID byte) */
+    uint8_t ids[3][32];          /* report IDs of this collection, per report type (bitset) */
+};
+
+struct tt_hid_dev {
+    char sysname[32];            /* "hidraw3" */
+    char node[512];              /* device node to open */
+    char syspath[512];           /* resolved sysfs directory of the HID device */
+    uint16_t bus, vid, pid, ver;
+    int iface;                   /* USB interface number, -1 when unknown */
+    int num_ifaces;              /* interfaces of the USB device (composite when > 1), 0 when unknown */
+    uint8_t if_class[3];         /* bInterfaceClass/SubClass/Protocol */
+    char name[128], manufacturer[128], product[128], serial[128];
+    uint32_t hash;               /* of the physical position (USB port path), for instance IDs */
+    uint32_t usb_hash;           /* of the USB device (shared by its interfaces), container ID */
+    bool numbered;               /* the device uses report IDs */
+    bool present;
+    int ncoll;
+    tt_hid_coll *coll;
+};
+
+/* rescan sysfs; returns the device count. tt_hid_get() returns NULL past the end. Records are stable. */
+int tt_hid_refresh(void);
+tt_hid_dev *tt_hid_get(int i);
+int tt_hid_count(void);
+/* the dev/coll a CreateFile path names ("\\?\hid#..."); implemented by devenum.cpp */
+bool tt_hid_path_lookup(const char *path, int *dev, int *coll);
+/* directory watched for hotplug (the /dev of the HID root) */
+const char *tt_hid_dev_dir(void);
+
+/* file handles (file.cpp / iocp.cpp / misc.cpp hooks) */
+HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags);           /* NULL: not a HID path */
+BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov);
+BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov);
+BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov);
+bool tt_hid_cancel(tt_object *o, void *ov);                                /* false when nothing matched */
+void tt_hid_release(tt_object *o);
+int tt_hid_handle_dev(tt_object *o);                                       /* device index of a HID handle */

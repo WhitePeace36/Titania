@@ -456,7 +456,7 @@ typedef struct tt_object {
     char *name;
     struct tt_waiter_list waiters;
     union {
-        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp) */
+        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp) */
         struct tt_event_state event;
         struct tt_mutex_state mutex;
         struct tt_sem_state sem;

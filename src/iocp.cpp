@@ -14,6 +14,7 @@
  *   - CancelIo/CancelIoEx end pending operations with STATUS_CANCELLED
  */
 #include "titania.h"
+#include "hid.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -288,6 +289,7 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     bool sock = o->type == TT_OBJ_FILE && o->u.file.sock && tt_sock_cancel(o.get(), ov);
     if (o->type == TT_OBJ_FILE && o->u.file.watch && tt_dirwatch_cancel(o.get(), ov)) sock = true;
+    if (o->type == TT_OBJ_FILE && o->u.file.hid && tt_hid_cancel(o.get(), ov)) sock = true;
     if (!cancel_matching(h, o.get(), ov) && !sock) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
@@ -298,6 +300,7 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
     cancel_matching(h, o.get(), NULL);
     if (o->type == TT_OBJ_FILE && o->u.file.sock) tt_sock_cancel(o.get(), NULL);
     if (o->type == TT_OBJ_FILE && o->u.file.watch) tt_dirwatch_cancel(o.get(), NULL);
+    if (o->type == TT_OBJ_FILE && o->u.file.hid) tt_hid_cancel(o.get(), NULL);
     return TRUE;
 }
 static WINAPI BOOL tt_CancelSynchronousIo(HANDLE t) { (void)t; tt_set_last_error(1168); return FALSE; }

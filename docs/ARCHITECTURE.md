@@ -404,8 +404,24 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   (#108, vendor/product ids). Builtin modules resolve ordinal imports through `"#N"`
   export names.
 - Nodes are never grabbed, so Steam and the desktop keep working.
-- **Roadmap:** Windows.Gaming.Input, DirectInput 8 and raw HID (`hid.dll`) for non-XInput
-  games, `winmm` joystick APIs, and battery levels from `/sys/class/power_supply`.
+- **Roadmap:** Windows.Gaming.Input, `winmm` joystick APIs, and battery levels from
+  `/sys/class/power_supply`.
+
+**Raw HID** (`src/hid.cpp`, `src/devenum.cpp`): hidapi (SDL's HIDAPI drivers, launchers, controller
+tools) talks to `/dev/hidraw*`.
+- **Enumeration** reads sysfs: `report_descriptor`, `uevent` and the USB interface/device
+  directories above it (strings, serial, `bcdDevice`, interface number). Opening with access 0 needs
+  no permission on the node, as hidapi's enumeration expects. A device with several top-level
+  collections becomes one HID device per collection (`&Col0n`), each handle filtering its reports.
+- **Preparsed data** is built in Windows' layout because hidapi reads it directly; `HidP_*` work on it.
+- **Device tree** for setupapi/cfgmgr32: HID nodes under the USB interface/composite device or a
+  `BTHENUM` node, with the hardware/compatible IDs hidapi uses to tell USB from Bluetooth. DEVINSTs
+  are stable; unplugged devices stay as phantoms.
+- **Reads**: each handle with read access has a ring of `HidD_SetNumInputBuffers` reports filled
+  by a native reader thread; overlapped reads complete from it or wait.
+- **Hotplug**: inotify on `/dev` (the hidraw nodes) drives `CM_Register_Notification` callbacks and
+  `WM_DEVICECHANGE` for `RegisterDeviceNotification` windows.
+- `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).
 
 ## 14. KDE-specific code
 
@@ -514,7 +530,7 @@ screenshot pixel checks for GDI and OpenGL):
 4. An io_uring backend for overlapped files.
 5. XAudio2 (builtin, for games without the redistributable), DirectSound and `waveOut`
    on the WASAPI layer; audio capture; `IAudioEndpointVolume` (VLC asks for it).
-6. Windows.Gaming.Input, DirectInput 8, raw HID; `winmm` joysticks.
+6. Windows.Gaming.Input; `winmm` joysticks.
 7. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
 8. Media Foundation, IME (`text-input-v3`), Wayland clipboard (`wl_data_device`), custom
    cursor images, GL in child windows at their offset, `WGL_ARB_pbuffer`.

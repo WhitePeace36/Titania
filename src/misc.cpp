@@ -1,9 +1,10 @@
 /*
  * Smaller builtin DLLs: gdi32 (incl. the D3DKMT entry points DXVK probes), shell32 known
- * folders, ole32, winmm, dwmapi, imm32, version, setupapi, dbghelp, and a
+ * folders, ole32, winmm, dwmapi, imm32, version, dbghelp, and a
  * few kernel32/advapi32/msvcrt functions DXVK imports.
  */
 #include "user.h"
+#include "hid.h"
 #include "com.h"
 #include <initializer_list>
 #include <unistd.h>
@@ -593,7 +594,7 @@ TT_EXPORTS("ole32", ole32,
     TT_X(StringFromGUID2), TT_X(CLSIDFromString), { "IIDFromString", (void *)tt_CLSIDFromString }, TT_X(PropVariantClear),
     TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter))
 
-/* ------------------------------------------------------------------ winmm, dwmapi, imm32, version, setupapi, dbghelp, hid */
+/* ------------------------------------------------------------------ winmm, dwmapi, imm32, version */
 
 /* the finest period any caller asked for drives the KUSER_SHARED_DATA clocks (kuser.cpp), as
  * timeBeginPeriod drives the clock interrupt on Windows */
@@ -672,26 +673,6 @@ static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h) { (void)h; return NULL; }
 static WINAPI BOOL tt_ImmIsIME(HANDLE l) { (void)l; return FALSE; }
 
 
-static WINAPI HANDLE tt_SetupDiGetClassDevsW(const GUID *g, LPCWSTR e, HWND p, DWORD f) { (void)g; (void)e; (void)p; (void)f; return INVALID_HANDLE_VALUE; }
-static WINAPI HANDLE tt_SetupDiGetClassDevsA(const GUID *g, LPCSTR e, HWND p, DWORD f) { (void)e; return tt_SetupDiGetClassDevsW(g, NULL, p, f); }
-static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE s, void *d, const GUID *g, DWORD i, void *o) { (void)s; (void)d; (void)g; (void)i; (void)o; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
-static WINAPI BOOL tt_SetupDiGetDeviceInterfaceDetailW(HANDLE s, void *d, void *o, DWORD n, DWORD *r, void *i) { (void)s; (void)d; (void)o; (void)n; (void)r; (void)i; return FALSE; }
-static WINAPI HANDLE tt_SetupDiOpenDevRegKey(HANDLE s, void *d, DWORD sc, DWORD p, DWORD t, DWORD a) { (void)s; (void)d; (void)sc; (void)p; (void)t; (void)a; return INVALID_HANDLE_VALUE; }
-static WINAPI BOOL tt_SetupDiDestroyDeviceInfoList(HANDLE s) { (void)s; return TRUE; }
-static WINAPI BOOL tt_SetupDiEnumDeviceInfo(HANDLE s, DWORD i, void *d) { (void)s; (void)i; (void)d; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
-static WINAPI BOOL tt_SetupDiGetDeviceRegistryPropertyW(HANDLE s, void *d, DWORD p, DWORD *t, BYTE *b, DWORD n, DWORD *r) { (void)s; (void)d; (void)p; (void)t; (void)b; (void)n; (void)r; return FALSE; }
-/* the alias of a device interface in another interface class. No device set holds interfaces yet
- * (SetupDiGetClassDevs fails), so a set handle is never valid. */
-static WINAPI BOOL tt_SetupDiGetDeviceInterfaceAlias(HANDLE set, void *iface, const GUID *alias_class, void *alias)
-{
-    (void)alias_class; (void)alias;
-    if (!set || set == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!iface) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_set_last_error(ERROR_INVALID_HANDLE);
-    return FALSE;
-}
-static WINAPI void tt_HidD_GetHidGuid(GUID *g) { memset(g, 0, sizeof *g); g->d1 = 0x4D1E55B2; g->d2 = 0xF16F; g->d3 = 0x11CF; }
-
 TT_EXPORTS("winmm", winmm,
     TT_X(timeBeginPeriod), TT_X(timeEndPeriod), TT_X(timeGetDevCaps), { "timeGetTime", (void *)tt_winmm_timeGetTime },
     TT_X(midiOutGetNumDevs), TT_X(joyGetNumDevs), TT_X(joyGetPosEx), TT_X(joyGetDevCapsW), TT_X(PlaySoundW), TT_X(timeSetEvent), TT_X(timeKillEvent))
@@ -702,13 +683,17 @@ TT_EXPORTS("imm32", imm32,
     TT_X(ImmGetContext), TT_X(ImmReleaseContext), TT_X(ImmAssociateContext), TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME),
     TT_X(ImmGetCompositionStringW), TT_X(ImmSetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
     TT_X(ImmNotifyIME), TT_X(ImmGetDefaultIMEWnd), TT_X(ImmIsIME))
-TT_EXPORTS("setupapi", setupapi,
-    TT_X(SetupDiGetClassDevsW), TT_X(SetupDiGetClassDevsA), TT_X(SetupDiEnumDeviceInterfaces), TT_X(SetupDiGetDeviceInterfaceDetailW), TT_X(SetupDiOpenDevRegKey),
-    TT_X(SetupDiDestroyDeviceInfoList), TT_X(SetupDiEnumDeviceInfo), TT_X(SetupDiGetDeviceRegistryPropertyW), TT_X(SetupDiGetDeviceInterfaceAlias), TT_X(HidD_GetHidGuid))
-
 /* ------------------------------------------------------------------ kernel32/advapi32/msvcrt extras DXVK imports */
 
-static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov) { (void)h; (void)c; (void)i; (void)in; (void)o; (void)on; (void)ov; if (r) *r = 0; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)
+{
+    tt::Ref f = tt::handle(h, 0);
+    if (!f) { if (r) *r = 0; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
+    if (r) *r = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
 static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
 {
     if (h == (HANDLE)(LONG_PTR)-2) { void (WINAPI *cap)(CONTEXT *) = ((void (WINAPI *)(CONTEXT*))tt_builtin_lookup("kernel32", "RtlCaptureContext")); DWORD f = c->ContextFlags; cap(c); c->ContextFlags = f; return TRUE; }
