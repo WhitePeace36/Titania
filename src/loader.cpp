@@ -193,9 +193,26 @@ static const char *ordinal_name(const char *lname, const char *func)
 }
 static void *builtin_lookup_name(const char *dll, const char *func);
 /* the final answer per dll!name (the group fallbacks and the ordinal-name table included), memoised:
- * builtin tables do not change after the constructors ran */
-static std::unordered_map<std::string, void *> lookup_memo;
+ * builtin tables do not change after the constructors ran. An open-addressing table of immutable
+ * entries: lookups take no lock and allocate nothing (GetProcAddress on a builtin runs this),
+ * inserts are serialised; when it fills up, answers are computed without memoising. */
+struct lookup_ent { uint64_t h; void *fn; char key[1]; };   /* key: "lname!func" */
+enum { LOOKUP_SLOTS = 1 << 14, LOOKUP_MAX = LOOKUP_SLOTS * 3 / 4 };
+static lookup_ent *lookup_tab[LOOKUP_SLOTS];
+static int lookup_count;
 static pthread_mutex_t lookup_memo_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t lookup_hash(const char *lname, const char *func)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (const char *c = lname; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
+    h ^= '!'; h *= 1099511628211ull;
+    for (const char *c = func; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
+    return h;
+}
+static bool lookup_key_eq(const lookup_ent *e, const char *lname, size_t ln, const char *func)
+{
+    return !strncmp(e->key, lname, ln) && e->key[ln] == '!' && !strcmp(e->key + ln + 1, func);
+}
 static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
     void *fn = builtin_lookup_name(dll, func);
@@ -214,14 +231,28 @@ void *tt_builtin_lookup(const char *dll, const char *func)
 {
     char lname[64];
     base_name_lower(dll, lname, sizeof lname, true);
-    std::string key = std::string(lname) + '!' + func;
-    pthread_mutex_lock(&lookup_memo_lock);
-    auto it = lookup_memo.find(key);
-    if (it != lookup_memo.end()) { void *fn = it->second; pthread_mutex_unlock(&lookup_memo_lock); return fn; }
-    pthread_mutex_unlock(&lookup_memo_lock);
+    size_t ln = strlen(lname);
+    uint64_t h = lookup_hash(lname, func);
+    for (unsigned i = (unsigned)h, n = 0; n < LOOKUP_SLOTS; i++, n++) {
+        lookup_ent *e = __atomic_load_n(&lookup_tab[i & (LOOKUP_SLOTS - 1)], __ATOMIC_ACQUIRE);
+        if (!e) break;
+        if (e->h == h && lookup_key_eq(e, lname, ln, func)) return e->fn;
+    }
     void *fn = builtin_lookup_uncached(dll, lname, func);
     pthread_mutex_lock(&lookup_memo_lock);
-    lookup_memo.emplace(std::move(key), fn);
+    if (lookup_count < LOOKUP_MAX) {
+        unsigned i = (unsigned)h;
+        bool dup = false;
+        for (lookup_ent *e; (e = lookup_tab[i & (LOOKUP_SLOTS - 1)]); i++) if (e->h == h && lookup_key_eq(e, lname, ln, func)) { dup = true; break; }
+        if (!dup) {
+            size_t fl = strlen(func);
+            lookup_ent *e = (lookup_ent *)malloc(sizeof *e + ln + 1 + fl);
+            e->h = h; e->fn = fn;
+            memcpy(e->key, lname, ln); e->key[ln] = '!'; memcpy(e->key + ln + 1, func, fl + 1);
+            __atomic_store_n(&lookup_tab[i & (LOOKUP_SLOTS - 1)], e, __ATOMIC_RELEASE);
+            lookup_count++;
+        }
+    }
     pthread_mutex_unlock(&lookup_memo_lock);
     return fn;
 }
@@ -1144,7 +1175,10 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 {
     if (m->builtin) {   /* builtin ordinal exports are registered as "#N" */
         if (name) return relay_wrap(tt_builtin_lookup(m->name, name), m->name, name, 0);
-        char ord[16]; snprintf(ord, sizeof ord, "#%u", ordinal);
+        char ord[8], *c = ord + sizeof ord; *--c = 0;   /* "#N" without snprintf */
+        unsigned v = ordinal; do { *--c = (char)('0' + v % 10); v /= 10; } while (v);
+        *--c = '#';
+        memmove(ord, c, (size_t)(ord + sizeof ord - c));
         return relay_wrap(tt_builtin_lookup(m->name, ord), m->name, NULL, ordinal);
     }
     IMAGE_DATA_DIRECTORY *dd = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_EXPORT];
