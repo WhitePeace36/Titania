@@ -915,6 +915,176 @@ static void test_ymath()
     CHECK(_Stod("abc", &end, 0) == 0 && !strcmp(end, "abc"));   /* nothing converted */
 }
 
+/* ================================================================== msvcp140_1: std::pmr */
+namespace std { namespace pmr {
+class memory_resource {
+public:
+    virtual ~memory_resource() noexcept {}
+    void *allocate(size_t b, size_t a = 16) { return do_allocate(b, a); }
+    void deallocate(void *p, size_t b, size_t a = 16) { do_deallocate(p, b, a); }
+    bool is_equal(const memory_resource &o) const noexcept { return do_is_equal(o); }
+private:
+    virtual void *do_allocate(size_t, size_t) = 0;
+    virtual void do_deallocate(void *, size_t, size_t) = 0;
+    virtual bool do_is_equal(const memory_resource &) const noexcept = 0;
+};
+} }
+extern "C" {
+__declspec(dllimport) std::pmr::memory_resource *__cdecl _Aligned_new_delete_resource();
+__declspec(dllimport) std::pmr::memory_resource *__cdecl _Unaligned_new_delete_resource();
+__declspec(dllimport) std::pmr::memory_resource *__cdecl _Aligned_get_default_resource();
+__declspec(dllimport) std::pmr::memory_resource *__cdecl _Unaligned_get_default_resource();
+__declspec(dllimport) std::pmr::memory_resource *__cdecl _Aligned_set_default_resource(std::pmr::memory_resource *);
+__declspec(dllimport) std::pmr::memory_resource *__cdecl _Unaligned_set_default_resource(std::pmr::memory_resource *);
+__declspec(dllimport) std::pmr::memory_resource *__cdecl null_memory_resource();
+}
+static void test_memory_resource()
+{
+    std::pmr::memory_resource *nd = _Aligned_new_delete_resource(), *und = _Unaligned_new_delete_resource(), *nul = null_memory_resource();
+    CHECK(nd && und && nul && nd != und && nd == _Aligned_new_delete_resource());
+    void *p = nd->allocate(100, 64);
+    CHECK(p && ((uintptr_t)p & 63) == 0);
+    memset(p, 0xab, 100);
+    nd->deallocate(p, 100, 64);
+    p = nd->allocate(10, 8);
+    CHECK(p != nullptr);
+    nd->deallocate(p, 10, 8);
+    p = und->allocate(48, 16);
+    CHECK(p && ((uintptr_t)p & 15) == 0);
+    und->deallocate(p, 48, 16);
+    CHECK(nd->is_equal(*nd) && !nd->is_equal(*und) && !nul->is_equal(*nd) && nul->is_equal(*nul));
+    int hit = 0;
+    try { nul->allocate(1, 1); } catch (const std::bad_alloc &e) { hit = !strcmp(e.what(), "bad allocation"); }
+    CHECK(hit);
+    nul->deallocate(nullptr, 0, 1);                       /* a no-op */
+    hit = 0;                                              /* impossible sizes: std::bad_alloc from the allocating resource */
+    try { nd->allocate((size_t)-256, 64); } catch (const std::bad_alloc &) { hit = 1; }
+    CHECK(hit);
+    hit = 0;
+    try { und->allocate((size_t)-256, 16); } catch (const std::bad_alloc &) { hit = 1; }
+    CHECK(hit);
+    CHECK(_Aligned_get_default_resource() == nd && _Unaligned_get_default_resource() == und);
+    CHECK(_Aligned_set_default_resource(nul) == nd);
+    CHECK(_Aligned_get_default_resource() == nul && _Unaligned_get_default_resource() == nul);
+    CHECK(_Unaligned_set_default_resource(nullptr) == nul);   /* null: back to new/delete */
+    CHECK(_Aligned_get_default_resource() == nd);
+    CHECK(_Unaligned_set_default_resource(nullptr) == und);
+}
+
+/* ================================================================== msvcp140_atomic_wait */
+extern "C" {
+typedef bool (__stdcall *equal_cb)(const void *, void *, size_t, void *);
+__declspec(dllimport) int __stdcall __std_atomic_wait_direct(const void *, void *, size_t, unsigned long);
+__declspec(dllimport) void __stdcall __std_atomic_notify_one_direct(const void *);
+__declspec(dllimport) void __stdcall __std_atomic_notify_all_direct(const void *);
+__declspec(dllimport) int __stdcall __std_atomic_wait_indirect(const void *, void *, size_t, void *, equal_cb, unsigned long);
+__declspec(dllimport) void __stdcall __std_atomic_notify_one_indirect(const void *);
+__declspec(dllimport) void __stdcall __std_atomic_notify_all_indirect(const void *);
+__declspec(dllimport) unsigned long __stdcall __std_atomic_set_api_level(unsigned long);
+__declspec(dllimport) unsigned long long __stdcall __std_atomic_wait_get_deadline(unsigned long long);
+__declspec(dllimport) unsigned long __stdcall __std_atomic_wait_get_remaining_timeout(unsigned long long);
+__declspec(dllimport) bool __stdcall __std_atomic_has_cmpxchg16b();
+__declspec(dllimport) unsigned char __stdcall __std_atomic_compare_exchange_128(long long *, long long, long long, long long *);
+__declspec(dllimport) void *__stdcall __std_atomic_get_mutex(const void *);
+__declspec(dllimport) void __stdcall __std_acquire_shared_mutex_for_instance(void *);
+__declspec(dllimport) void __stdcall __std_release_shared_mutex_for_instance(void *);
+__declspec(dllimport) void __stdcall __std_execution_wait_on_uchar(const volatile unsigned char *, unsigned char);
+__declspec(dllimport) void __stdcall __std_execution_wake_by_address_all(const volatile void *);
+__declspec(dllimport) void *__stdcall __std_create_threadpool_work(void (__stdcall *)(void *, void *, void *), void *, void *);
+__declspec(dllimport) void __stdcall __std_submit_threadpool_work(void *);
+__declspec(dllimport) void __stdcall __std_bulk_submit_threadpool_work(void *, size_t);
+__declspec(dllimport) void __stdcall __std_close_threadpool_work(void *);
+__declspec(dllimport) void __stdcall __std_wait_for_threadpool_work_callbacks(void *, int);
+__declspec(dllimport) unsigned __stdcall __std_parallel_algorithms_hw_threads();
+__declspec(dllimport) void *__stdcall __std_calloc_crt(size_t, size_t);
+__declspec(dllimport) void __stdcall __std_free_crt(void *);
+__declspec(dllimport) unsigned long __stdcall GetLastError(void);
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(void *);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(void *);
+__declspec(dllimport) unsigned char __stdcall TryAcquireSRWLockExclusive(void *);
+}
+struct big { long long v[3]; };
+static bool __stdcall big_equal(const void *s, void *c, size_t n, void *) { return !memcmp(s, c, n); }
+static volatile int wait_word;
+static big big_obj;
+static volatile unsigned char exec_flag;
+static int __cdecl waker_thread(void *p)
+{
+    Sleep(50);
+    int kind = (int)(long long)p;
+    if (kind == 0) { wait_word = 1; __std_atomic_notify_one_direct((const void *)&wait_word); }
+    else if (kind == 1) { big_obj.v[2] = 9; __std_atomic_notify_all_indirect(&big_obj); }
+    else { exec_flag = 1; __std_execution_wake_by_address_all(&exec_flag); }
+    return 0;
+}
+static long work_count;
+static void __stdcall work_cb(void *, void *ctx, void *) { __atomic_add_fetch((long *)ctx, 1, __ATOMIC_SEQ_CST); }
+static void test_atomic_wait()
+{
+    int cmp = 0;
+    wait_word = 0;
+    CHECK(!__std_atomic_wait_direct((const void *)&wait_word, &cmp, 4, 30) && GetLastError() == 1460);   /* ERROR_TIMEOUT */
+    cmp = 5;
+    CHECK(__std_atomic_wait_direct((const void *)&wait_word, &cmp, 4, 0xFFFFFFFF));   /* differs: returns at once */
+    _Thrd_t t;
+    cmp = 0;
+    CHECK(_Thrd_create(&t, waker_thread, (void *)0) == 0);
+    while (wait_word == 0) __std_atomic_wait_direct((const void *)&wait_word, &cmp, 4, 0xFFFFFFFF);
+    _Thrd_join(t, nullptr);
+    __std_atomic_notify_all_direct((const void *)&wait_word);
+    big c = big_obj;
+    CHECK(!__std_atomic_wait_indirect(&big_obj, &c, sizeof c, nullptr, big_equal, 30) && GetLastError() == 1460);
+    CHECK(_Thrd_create(&t, waker_thread, (void *)1) == 0);
+    while (!memcmp(&big_obj, &c, sizeof c)) __std_atomic_wait_indirect(&big_obj, &c, sizeof c, nullptr, big_equal, 0xFFFFFFFF);
+    _Thrd_join(t, nullptr);
+    CHECK(big_obj.v[2] == 9);
+    c = big_obj;
+    c.v[0] = 77;
+    CHECK(__std_atomic_wait_indirect(&big_obj, &c, sizeof c, nullptr, big_equal, 0xFFFFFFFF));   /* differs */
+    __std_atomic_notify_one_indirect(&big_obj);
+    exec_flag = 0;
+    CHECK(_Thrd_create(&t, waker_thread, (void *)2) == 0);
+    while (!exec_flag) __std_execution_wait_on_uchar(&exec_flag, 0);
+    _Thrd_join(t, nullptr);
+    CHECK(__std_atomic_set_api_level(2) == 3);
+    CHECK(__std_atomic_wait_get_deadline(0xFFFFFFFF) == ~0ull);
+    CHECK(__std_atomic_wait_get_remaining_timeout(~0ull) == 0xFFFFFFFF);
+    unsigned long long dl = __std_atomic_wait_get_deadline(1000);
+    unsigned long rem = __std_atomic_wait_get_remaining_timeout(dl);
+    CHECK(rem > 900 && rem <= 1000);
+    CHECK(__std_atomic_wait_get_remaining_timeout(__std_atomic_wait_get_deadline(0)) == 0);   /* passed */
+    CHECK(__std_atomic_has_cmpxchg16b());
+    alignas(16) long long d[2] = { 1, 2 };
+    long long cmpv[2] = { 1, 2 };
+    CHECK(__std_atomic_compare_exchange_128(d, 20, 10, cmpv) == 1 && d[0] == 10 && d[1] == 20);
+    cmpv[0] = 3; cmpv[1] = 4;                             /* mismatch: the current value comes back */
+    CHECK(__std_atomic_compare_exchange_128(d, 0, 0, cmpv) == 0 && cmpv[0] == 10 && cmpv[1] == 20 && d[0] == 10);
+    void *m1 = __std_atomic_get_mutex(&d), *m2 = __std_atomic_get_mutex(&d);
+    CHECK(m1 && m1 == m2);
+    AcquireSRWLockExclusive(m1);                          /* an SRWLOCK */
+    CHECK(!TryAcquireSRWLockExclusive(m1));
+    ReleaseSRWLockExclusive(m1);
+    __std_acquire_shared_mutex_for_instance(&d);
+    CHECK(!TryAcquireSRWLockExclusive(m1));
+    __std_release_shared_mutex_for_instance(&d);
+    CHECK(TryAcquireSRWLockExclusive(m1));
+    ReleaseSRWLockExclusive(m1);
+    work_count = 0;
+    void *w = __std_create_threadpool_work(work_cb, &work_count, nullptr);
+    CHECK(w != nullptr);
+    __std_submit_threadpool_work(w);
+    __std_bulk_submit_threadpool_work(w, 5);
+    __std_wait_for_threadpool_work_callbacks(w, 0);
+    CHECK(work_count == 6);
+    __std_close_threadpool_work(w);
+    unsigned hw = __std_parallel_algorithms_hw_threads();
+    CHECK(hw >= 1 && hw == _Thrd_hardware_concurrency());
+    int *z = (int *)__std_calloc_crt(4, sizeof(int));
+    CHECK(z && z[0] == 0 && z[3] == 0);
+    __std_free_crt(z);
+    CHECK(__std_calloc_crt((size_t)1 << 62, 16) == nullptr);   /* overflow */
+}
+
 int main(void)
 {
     char path[260];
@@ -932,6 +1102,8 @@ int main(void)
     test_locks();
     test_chores();
     test_ymath();
+    test_memory_resource();
+    test_atomic_wait();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("MSVCP OK\n");
     return 0;

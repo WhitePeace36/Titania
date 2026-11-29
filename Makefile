@@ -127,15 +127,17 @@ $(BUILD)/tests/msvceh64.exe: tests/msvceh64.cpp | $(BUILD)/tests
 	    $(BUILD)/tests/libvcruntime140.a /usr/x86_64-w64-mingw32/lib/libmsvcrt.a /usr/x86_64-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvceh64.exe"; fi
 # the builtin msvcp140.dll as MSVC-compiled C++ uses it: clang for x86_64-pc-windows-msvc + lld-link
-$(BUILD)/tests/msvcp.exe: tests/msvcp.cpp tests/msvcp140.def | $(BUILD)/tests
+$(BUILD)/tests/msvcp.exe: tests/msvcp.cpp tests/msvcp140.def tests/msvcp140_1.def tests/msvcp140_atomic_wait.def | $(BUILD)/tests
 	@if command -v $(CLANG) >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then \
 	  printf 'LIBRARY vcruntime140.dll\nEXPORTS\n__CxxFrameHandler3\n_CxxThrowException\n__RTDynamicCast\n__RTtypeid\n__C_specific_handler\n__std_terminate\n__std_type_info_compare\n__std_type_info_name\n__std_exception_copy\n__std_exception_destroy\n_purecall\n??_7type_info@@6B@ DATA\n' > $(BUILD)/tests/vcruntime140_p.def && \
 	  $(DLLTOOL) -d $(BUILD)/tests/vcruntime140_p.def -l $(BUILD)/tests/libvcruntime140_p.a && \
 	  $(DLLTOOL) -d tests/msvcp140.def -l $(BUILD)/tests/libmsvcp140.a && \
+	  $(DLLTOOL) -d tests/msvcp140_1.def -l $(BUILD)/tests/libmsvcp140_1.a && \
+	  $(DLLTOOL) -d tests/msvcp140_atomic_wait.def -l $(BUILD)/tests/libmsvcp140_atomic_wait.a && \
 	  $(CLANG) --target=x86_64-pc-windows-msvc -std=c++20 -fms-extensions -fexceptions -fcxx-exceptions -fno-stack-protector -O1 \
 	    -Wno-implicit-exception-spec-mismatch -c -o $(BUILD)/tests/msvcp.o $< && \
 	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib $(BUILD)/tests/msvcp.o \
-	    $(BUILD)/tests/libmsvcp140.a $(BUILD)/tests/libvcruntime140_p.a /usr/x86_64-w64-mingw32/lib/libmsvcrt.a /usr/x86_64-w64-mingw32/lib/libkernel32.a; \
+	    $(BUILD)/tests/libmsvcp140.a $(BUILD)/tests/libmsvcp140_1.a $(BUILD)/tests/libmsvcp140_atomic_wait.a $(BUILD)/tests/libvcruntime140_p.a /usr/x86_64-w64-mingw32/lib/libmsvcrt.a /usr/x86_64-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvcp.exe"; fi
 # a program shipping its own msvcp140.dll (the builtin is a fallback)
 $(BUILD)/tests/msvcp_native/msvcp_native.exe: tests/msvcp_native.c tests/msvcp_native_dll.c | $(BUILD)/tests
