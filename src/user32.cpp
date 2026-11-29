@@ -3151,6 +3151,17 @@ static tt_window *deepest_child(tt_window *w, POINT pt)
     }
     return cur;
 }
+/* the window under a surface point of top that takes dropped files: the deepest window there, or
+ * the nearest ancestor with WS_EX_ACCEPTFILES (DragAcceptFiles) */
+HWND tt_user_drop_target(tt_window *top, double sx, double sy)
+{
+    if (!top) return NULL;
+    RECT sr; tt_window_surface_rect(top, &sr);
+    POINT pt = { sr.left + (LONG)sx, sr.top + (LONG)sy };
+    for (tt_window *w = deepest_child(top, pt); w; w = (w->style & WS_CHILD) ? tt_window_get(w->parent) : NULL)
+        if (w->exstyle & 0x10 /* WS_EX_ACCEPTFILES */) return w->hwnd;
+    return NULL;
+}
 static void retarget(MSG *m, tt_window *w)
 {
     LONG ox, oy; client_origin(w, &ox, &oy);

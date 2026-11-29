@@ -1010,6 +1010,7 @@ static const struct wl_keyboard_listener keyboard_listener = { kb_keymap, kb_ent
  * and the data is written on the clipboard owner's thread (user32: tt_user_on_clip_send). Our own
  * sources carry a marker type, so a selection event for our own data is not taken for a change by
  * someone else. */
+static struct tt_wl_window *surface_window(struct wl_surface *s);
 struct clip_offer { struct wl_data_offer *offer; std::vector<std::string> mimes; };
 static std::vector<clip_offer *> clip_offers;        /* offers announced, not yet the selection or dropped */
 static clip_offer *clip_sel;                          /* the current selection (others'), or NULL */
@@ -1033,14 +1034,96 @@ static void dd_data_offer(void *d, struct wl_data_device *dev, struct wl_data_of
     clip_offers.push_back(c);
     wl_data_offer_add_listener(o, &offer_listener, NULL);
 }
+/* drag and drop from other clients: files (text/uri-list) dropped on a window that accepts them
+ * (WS_EX_ACCEPTFILES) arrive as WM_DROPFILES; the data is read on a helper thread, since the drag
+ * source may be in this process and its send event needs this thread */
+static struct { struct wl_data_offer *offer; uint32_t serial; struct tt_wl_window *ww; double x, y; HWND target; } dnd;
+static bool offer_has(struct wl_data_offer *o, const char *mime)
+{
+    clip_offer *c = find_offer(o);
+    if (c) for (const std::string &m : c->mimes) if (m == mime) return true;
+    return false;
+}
+static void dnd_update(void)
+{
+    if (!dnd.offer) return;
+    dnd.target = nullptr;
+    if (dnd.ww && dnd.ww->win && offer_has(dnd.offer, "text/uri-list")) dnd.target = tt_user_drop_target(dnd.ww->win, dnd.x, dnd.y);
+    wl_data_offer_accept(dnd.offer, dnd.serial, dnd.target ? "text/uri-list" : NULL);
+    if (wl_data_offer_get_version(dnd.offer) >= 3)
+        wl_data_offer_set_actions(dnd.offer, dnd.target ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE : 0,
+                                  dnd.target ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : 0);
+}
+static void dnd_forget(void)
+{
+    if (!dnd.offer) return;
+    clip_offer *c = find_offer(dnd.offer);
+    if (c) offer_free(c); else wl_data_offer_destroy(dnd.offer);
+    dnd.offer = NULL; dnd.target = nullptr;
+}
 static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o)
 {
-    clip_offer *c = find_offer(o);   /* drag and drop is not taken yet: refuse it */
-    if (c) wl_data_offer_accept(o, serial, NULL);
+    tt_wl_lock();
+    if (dnd.offer && dnd.offer != o) dnd_forget();
+    dnd.offer = o; dnd.serial = serial; dnd.ww = surface_window(s);
+    dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
+    dnd_update();
+    tt_wl_unlock();
+    flush();
 }
-static void dd_leave(void *d, struct wl_data_device *dev) {}
-static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_t x, wl_fixed_t y) {}
-static void dd_drop(void *d, struct wl_data_device *dev) {}
+static void dd_leave(void *d, struct wl_data_device *dev) { tt_wl_lock(); dnd_forget(); tt_wl_unlock(); }
+static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_t x, wl_fixed_t y)
+{
+    tt_wl_lock();
+    dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
+    HWND before = dnd.target;
+    if (dnd.offer && dnd.ww && dnd.ww->win && offer_has(dnd.offer, "text/uri-list")) {
+        HWND now = tt_user_drop_target(dnd.ww->win, dnd.x, dnd.y);
+        if (now != before) dnd_update();
+    }
+    tt_wl_unlock();
+    flush();
+}
+struct drop_job { struct wl_data_offer *offer; int fd; HWND target; POINT pt; clip_offer *rec; };
+static void *drop_reader(void *p)
+{
+    drop_job *j = (drop_job *)p;
+    std::string data; char buf[16384];
+    for (;;) {
+        struct pollfd pf = { j->fd, POLLIN, 0 };
+        if (poll(&pf, 1, 5000) <= 0) break;
+        ssize_t n = read(j->fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        data.append(buf, (size_t)n);
+    }
+    close(j->fd);
+    tt_wl_lock();
+    if (wl_data_offer_get_version(j->offer) >= 3) wl_data_offer_finish(j->offer);
+    if (j->rec) offer_free(j->rec); else wl_data_offer_destroy(j->offer);
+    tt_wl_unlock();
+    flush();
+    if (!data.empty()) tt_user_on_drop_files(j->target, data, j->pt);
+    delete j;
+    return NULL;
+}
+static void dd_drop(void *d, struct wl_data_device *dev)
+{
+    tt_wl_lock();
+    int p[2];
+    if (!dnd.offer || !dnd.target || !dnd.ww || !dnd.ww->win || pipe2(p, O_CLOEXEC) < 0) { dnd_forget(); tt_wl_unlock(); return; }
+    RECT sr; tt_window_surface_rect(dnd.ww->win, &sr);
+    drop_job *j = new drop_job{ dnd.offer, p[0], dnd.target, { sr.left + (LONG)dnd.x, sr.top + (LONG)dnd.y }, find_offer(dnd.offer) };
+    if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { clip_offers.erase(clip_offers.begin() + (long)i); clip_offers.push_back(j->rec); break; }
+    wl_data_offer_receive(dnd.offer, "text/uri-list", p[1]);
+    close(p[1]);
+    dnd.offer = NULL; dnd.target = nullptr;   /* the reader owns the offer now */
+    tt_wl_unlock();
+    flush();
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &a, drop_reader, j)) { close(j->fd); delete j; }
+    pthread_attr_destroy(&a);
+}
 static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *o)
 {
     tt_wl_lock();

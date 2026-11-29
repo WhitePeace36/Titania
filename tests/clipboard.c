@@ -160,6 +160,53 @@ static void test_local(void)
     DestroyWindow(w2); DestroyWindow(w);
 }
 
+/* ---- dropped files: DragAcceptFiles, DragQueryFile, DragQueryPoint, DragFinish ---- */
+static HDROP make_hdrop(BOOL wide, POINT pt, BOOL nc)
+{
+    BYTE buf[256] = { 0 };
+    DROPFILES *df = (DROPFILES *)buf;
+    df->pFiles = sizeof(DROPFILES); df->pt = pt; df->fNC = nc; df->fWide = wide;
+    if (wide) memcpy(buf + sizeof(DROPFILES), L"C:\\one.txt\0D:\\dir\\two.bin\0", 27 * 2);
+    else memcpy(buf + sizeof(DROPFILES), "C:\\one.txt\0D:\\dir\\two.bin\0", 27);
+    return (HDROP)global_of(buf, sizeof buf);
+}
+typedef UINT (WINAPI *dqfw_t)(HDROP, UINT, WCHAR *, UINT);
+typedef UINT (WINAPI *dqfa_t)(HDROP, UINT, char *, UINT);
+typedef BOOL (WINAPI *dqp_t)(HDROP, POINT *);
+typedef void (WINAPI *daf_t)(HWND, BOOL);
+typedef void (WINAPI *df_t)(HDROP);
+static void test_drop(void)
+{
+    HMODULE sh = LoadLibraryW(L"shell32.dll");
+    dqfw_t qw = (dqfw_t)GetProcAddress(sh, "DragQueryFileW"); dqfa_t qa = (dqfa_t)GetProcAddress(sh, "DragQueryFileA");
+    dqp_t qp = (dqp_t)GetProcAddress(sh, "DragQueryPoint"); daf_t accept = (daf_t)GetProcAddress(sh, "DragAcceptFiles"); df_t finish = (df_t)GetProcAddress(sh, "DragFinish");
+    CHECK(qw && qa && qp && accept && finish);
+    if (!qw || !qa || !qp || !accept || !finish) return;
+    HWND w = make_window(L"drop", FALSE);
+    accept(w, TRUE);
+    CHECK(GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_ACCEPTFILES);
+    accept(w, FALSE);
+    CHECK(!(GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_ACCEPTFILES));
+    POINT pt = { 12, 34 };
+    HDROP d = make_hdrop(TRUE, pt, FALSE);
+    WCHAR wb[64]; char ab[64];
+    CHECK(qw(d, 0xFFFFFFFF, NULL, 0) == 2);
+    CHECK(qw(d, 1, NULL, 0) == 14);                                    /* the length without a buffer */
+    CHECK(qw(d, 1, wb, 64) == 14 && !wcscmp(wb, L"D:\\dir\\two.bin"));
+    CHECK(qw(d, 0, wb, 4) == 3 && !wcscmp(wb, L"C:\\"));              /* truncated to the buffer */
+    CHECK(qw(d, 2, wb, 64) == 0);                                      /* failure: no third file */
+    CHECK(qa(d, 0, ab, 64) == 10 && !strcmp(ab, "C:\\one.txt"));
+    POINT got = { 0, 0 };
+    CHECK(qp(d, &got) && got.x == 12 && got.y == 34);
+    finish(d);
+    HDROP a = make_hdrop(FALSE, pt, TRUE);   /* an ANSI list, dropped on the non-client area */
+    CHECK(qw(a, 0xFFFFFFFF, NULL, 0) == 2 && qw(a, 1, wb, 64) == 14 && !wcscmp(wb, L"D:\\dir\\two.bin"));
+    CHECK(!qp(a, &got) && got.x == 12);
+    finish(a);
+    CHECK(!qp(NULL, &got) && qw(NULL, 0xFFFFFFFF, NULL, 0) == 0);   /* failure: no handle */
+    DestroyWindow(w);
+}
+
 /* ---- two processes on a Wayland seat ---- */
 static void wait_focus(HWND w)
 {
@@ -243,6 +290,7 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[1], "serve")) return serve(atoi(argv[2]));
     if (argc > 1 && !strcmp(argv[1], "read")) return read_other();
     test_local();
+    test_drop();
     if (!fails) printf("CLIPBOARD OK\n");
     return fails;
 }

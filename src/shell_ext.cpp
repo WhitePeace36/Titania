@@ -130,9 +130,72 @@ static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR 
 
 /* ------------------------------------------------------------------ shell32: the rest */
 
-static WINAPI UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n) { (void)drop; (void)i; if (buf && n) buf[0] = 0; return 0; }
-static WINAPI void tt_DragAcceptFiles(HWND h, BOOL accept) { (void)h; (void)accept; }
-static WINAPI void tt_DragFinish(HANDLE drop) { (void)drop; }
+/* HDROP: an HGLOBAL with DROPFILES { pFiles, pt, fNC, fWide } and the double-NUL path list */
+static std::vector<std::u16string> drop_files(HANDLE drop, POINT *pt, BOOL *nc)
+{
+    std::vector<std::u16string> out;
+    typedef void *(WINAPI *gl_t)(HANDLE); typedef BOOL (WINAPI *gu_t)(HANDLE); typedef SIZE_T (WINAPI *gs_t)(HANDLE);
+    const BYTE *p = drop ? (const BYTE *)k32<gl_t>("GlobalLock")(drop) : nullptr;
+    if (!p) return out;
+    SIZE_T size = k32<gs_t>("GlobalSize")(drop);
+    DWORD off = *(const DWORD *)p; BOOL wide = *(const BOOL *)(p + 16);
+    if (pt) { pt->x = *(const LONG *)(p + 4); pt->y = *(const LONG *)(p + 8); }
+    if (nc) *nc = *(const BOOL *)(p + 12);
+    for (SIZE_T o = off; o < size;) {
+        std::u16string f;
+        if (wide) { while (o + 1 < size && (p[o] || p[o + 1])) { f += (char16_t)(p[o] | p[o + 1] << 8); o += 2; } o += 2; }
+        else { std::string a; while (o < size && p[o]) a += (char)p[o++]; o++; tt::U16 w(a.c_str()); f = (const char16_t *)w.c_str(); }
+        if (f.empty()) break;
+        out.push_back(f);
+    }
+    k32<gu_t>("GlobalUnlock")(drop);
+    return out;
+}
+/* DragQueryFile: 0xFFFFFFFF counts the files; no buffer gives the length of file i, else it is copied */
+static WINAPI UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n)
+{
+    std::vector<std::u16string> f = drop_files(drop, nullptr, nullptr);
+    if (i == 0xFFFFFFFF) return (UINT)f.size();
+    if (i >= f.size()) return 0;
+    if (!buf) return (UINT)f[i].size();
+    if (!n) return 0;
+    UINT k = (UINT)f[i].size() < n - 1 ? (UINT)f[i].size() : n - 1;
+    memcpy(buf, f[i].data(), k * 2); buf[k] = 0;
+    return k;
+}
+static WINAPI UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
+{
+    std::vector<std::u16string> f = drop_files(drop, nullptr, nullptr);
+    if (i == 0xFFFFFFFF) return (UINT)f.size();
+    if (i >= f.size()) return 0;
+    tt::U8 a((const WCHAR *)f[i].c_str());
+    UINT len = (UINT)strlen(a.c_str());
+    if (!buf) return len;
+    if (!n) return 0;
+    UINT k = len < n - 1 ? len : n - 1;
+    memcpy(buf, a.c_str(), k); buf[k] = 0;
+    return k;
+}
+/* the drop point in the window's client coordinates; FALSE when it was in the non-client area */
+static WINAPI BOOL tt_DragQueryPoint(HANDLE drop, POINT *pt)
+{
+    BOOL nc = TRUE;
+    POINT p = { 0, 0 };
+    if (!drop) return FALSE;
+    drop_files(drop, &p, &nc);
+    if (pt) *pt = p;
+    return !nc;
+}
+/* DragAcceptFiles: WS_EX_ACCEPTFILES, which makes the window a target for files dropped from other programs */
+static WINAPI void tt_DragAcceptFiles(HWND h, BOOL accept)
+{
+    typedef LONG_PTR (WINAPI *gwl_t)(HWND, int); typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
+    gwl_t gwl = (gwl_t)tt_builtin_lookup("user32", "GetWindowLongPtrW"); swl_t swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
+    if (!tt_window_get(h)) return;
+    LONG_PTR ex = gwl(h, -20 /* GWL_EXSTYLE */);
+    swl(h, -20, accept ? (ex | 0x10) : (ex & ~(LONG_PTR)0x10));
+}
+static WINAPI void tt_DragFinish(HANDLE drop) { if (drop) k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(drop); }
 static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data) { (void)msg; (void)data; return 0; }   /* no taskbar */
 static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const void *b) { (void)ev; (void)flags; (void)a; (void)b; }
 static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) return E_INVALIDARG_; *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */ return 0; }
@@ -514,7 +577,7 @@ static WINAPI UINT tt_ExtractIconExA(LPCSTR file, int index, HICON *large, HICON
 }
 TT_EXPORTS("shell32", shell_icons, TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA))
 TT_EXPORTS("shell32", shell_ext,
-    TT_X(ShellExecuteExW), TT_X(ShellExecuteExA), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragAcceptFiles), TT_X(DragFinish),
+    TT_X(ShellExecuteExW), TT_X(ShellExecuteExA), TT_X(ShellExecuteW), TT_X(ShellExecuteA), TT_X(DragQueryFileW), TT_X(DragQueryFileA), { "DragQueryFile", (void *)tt_DragQueryFileA }, TT_X(DragQueryPoint), TT_X(DragAcceptFiles), TT_X(DragFinish),
     TT_X(SHAppBarMessage), TT_X(SHChangeNotify), TT_X(SHQueryUserNotificationState), TT_X(Shell_NotifyIconW), TT_X(SHGetFileInfoW),
     TT_X(ILFree), TT_X(SHChangeNotifyRegister), TT_X(SHChangeNotifyDeregister), TT_X(SHGetDesktopFolder),
     TT_X(SHOpenFolderAndSelectItems), TT_X(SHOpenWithDialog), TT_X(SHCreateAssociationRegistration), TT_X(SHGetStockIconInfo), TT_X(SHGetMalloc))

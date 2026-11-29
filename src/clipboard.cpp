@@ -689,6 +689,42 @@ static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
     return (BOOL)u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(first, 0x030D /* WM_CHANGECBCHAIN */, (WPARAM)remove, (LPARAM)next);
 }
 
+
+/* ---- files dropped from other clients (drag and drop, wayland.cpp) ---- */
+namespace {
+struct drop_post { HWND target; std::string uris; POINT pt; };
+void deliver_drop(void *p)
+{
+    drop_post *d = (drop_post *)p;
+    std::string files = hdrop_from_urilist(d->uris);
+    tt_window *w = tt_window_get(d->target);
+    if (w && !files.empty()) {
+        /* DROPFILES.pt in the target's client coordinates; fNC when outside its client area */
+        LONG ox = 0, oy = 0; tt_window_client_origin(w, &ox, &oy);
+        LONG x = d->pt.x - ox, y = d->pt.y - oy;
+        BOOL nc = x < 0 || y < 0 || x >= w->client.right - w->client.left || y >= w->client.bottom - w->client.top;
+        memcpy(&files[4], &x, 4); memcpy(&files[8], &y, 4); memcpy(&files[12], &nc, 4);
+        HANDLE g = global_from(files.data(), files.size());
+        if (g && !u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("PostMessageW")(d->target, 0x0233 /* WM_DROPFILES */, (WPARAM)g, 0)) global_free(g);
+    }
+    delete d;
+}
+}
+/* helper thread: the dropped text/uri-list goes to the target window's thread as WM_DROPFILES */
+void tt_user_on_drop_files(HWND target, const std::string &uri_list, POINT screen)
+{
+    tt_window *w = tt_window_get(target);
+    if (!w || !w->thread) return;
+    drop_post *d = new drop_post{ target, uri_list, screen };
+    if (!tt_post_thread_call(w->thread, deliver_drop, d)) delete d;
+}
+/* the same conversion for tests and shell32: an HDROP from a text/uri-list */
+HANDLE tt_hdrop_from_uri_list(const char *uris)
+{
+    std::string files = hdrop_from_urilist(uris ? uris : "");
+    return files.empty() ? nullptr : global_from(files.data(), files.size());
+}
+
 TT_EXPORTS("user32", user32_clipboard,
     TT_X(OpenClipboard), TT_X(CloseClipboard), TT_X(EmptyClipboard), TT_X(SetClipboardData), TT_X(GetClipboardData),
     TT_X(IsClipboardFormatAvailable), TT_X(CountClipboardFormats), TT_X(EnumClipboardFormats), TT_X(RegisterClipboardFormatW),

@@ -117,6 +117,10 @@ bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms);
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes);   /* event thread: someone else's selection */
 void tt_user_on_clip_send(const char *mime, int fd);                  /* event thread: write our data to fd */
 /* from native threads (no TEB): post to a window's queue, run fn(arg) on a GUI thread */
+/* drag and drop from other clients (wayland.cpp -> user32): the window at a surface point that takes
+ * dropped files (WS_EX_ACCEPTFILES), and the dropped text/uri-list (helper thread) */
+HWND tt_user_drop_target(tt_window *top, double sx, double sy);
+void tt_user_on_drop_files(HWND target, const std::string &uri_list, POINT screen);
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
 
