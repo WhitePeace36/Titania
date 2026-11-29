@@ -1,0 +1,168 @@
+/*
+ * Compressed XAudio2 source formats decoded with FFmpeg (libavcodec, loaded with dlopen like the
+ * Media Foundation source reader, so Titania starts without it):
+ *   - xWMA: WAVE_FORMAT_WMAUDIO2 (WMA v2) and WAVE_FORMAT_WMAUDIO3 (WMA Pro), one nBlockAlign-sized
+ *     packet at a time;
+ *   - XMA2 (WAVE_FORMAT_XMA2, XMA2WAVEFORMATEX), 2048-byte packets, when FFmpeg has the decoder.
+ * The decoder setup the formats leave implicit follows what Microsoft's encoders write: a plain
+ * xWMA WAVEFORMATEX (cbSize 0) is WMA v2 with exponent VLCs, the bit reservoir and variable block
+ * lengths; a WMAUDIO2WAVEFORMAT/WMAUDIO3WAVEFORMAT tail (as in ASF files) is used as given.
+ */
+#include "titania.h"
+#include <vector>
+
+struct tt_xa_codec;
+void tt_xa_codec_close(tt_xa_codec *c);
+
+#ifdef TT_HAVE_FFMPEG
+#include <dlfcn.h>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+}
+
+namespace {
+#define STR_(x) #x
+#define STR(x) STR_(x)
+#define XA_AV_FUNCS(X) \
+    X(avc, avcodec_find_decoder) X(avc, avcodec_alloc_context3) X(avc, avcodec_open2) X(avc, avcodec_send_packet) \
+    X(avc, avcodec_receive_frame) X(avc, avcodec_free_context) X(avc, avcodec_flush_buffers) X(avc, av_packet_alloc) \
+    X(avc, av_packet_free) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_malloc) X(avu, av_channel_layout_default) \
+    X(avu, av_log_set_level)
+struct XaAv {
+#define DECL(lib, fn) decltype(&::fn) fn;
+    XA_AV_FUNCS(DECL)
+#undef DECL
+    bool ok;
+};
+XaAv xav;
+pthread_once_t xav_once = PTHREAD_ONCE_INIT;
+void xav_load()
+{
+    void *avu = dlopen("libavutil.so." STR(LIBAVUTIL_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+    void *avc = dlopen("libavcodec.so." STR(LIBAVCODEC_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+    if (!avu || !avc) { tt_log("xaudio2: FFmpeg (libavcodec) not found: xWMA/XMA voices are unavailable\n"); return; }
+    bool all = true;
+#define LOAD(lib, fn) xav.fn = (decltype(xav.fn))dlsym(lib, #fn); if (!xav.fn) all = false;
+    XA_AV_FUNCS(LOAD)
+#undef LOAD
+    if (all && !tt_debug) xav.av_log_set_level(AV_LOG_ERROR);
+    xav.ok = all;
+}
+} // namespace
+
+struct tt_xa_codec {
+    AVCodecContext *ctx = nullptr;
+    AVPacket *pkt = nullptr;
+    AVFrame *frm = nullptr;
+    unsigned ch = 0;
+    std::vector<uint8_t> padded;
+};
+
+static void put_le16(uint8_t *p, unsigned v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_le32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+
+tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned block, unsigned avg_bytes, unsigned bits, DWORD mask,
+                              const BYTE *extra, unsigned extra_len)
+{
+    pthread_once(&xav_once, xav_load);
+    if (!xav.ok) return nullptr;
+    AVCodecID id = tag == 0x161 ? AV_CODEC_ID_WMAV2 : tag == 0x162 ? AV_CODEC_ID_WMAPRO : AV_CODEC_ID_XMA2;
+    const AVCodec *codec = xav.avcodec_find_decoder(id);
+    if (!codec) { tt_log("xaudio2: this FFmpeg has no decoder for format 0x%x\n", tag); return nullptr; }
+    tt_xa_codec *c = new tt_xa_codec();
+    c->ch = ch;
+    c->ctx = xav.avcodec_alloc_context3(codec);
+    AVCodecContext *x = c->ctx;
+    x->sample_rate = (int)rate;
+    xav.av_channel_layout_default(&x->ch_layout, (int)ch);
+    x->bit_rate = (int64_t)avg_bytes * 8;
+    x->block_align = (int)block;
+    x->bits_per_coded_sample = (int)bits;
+    uint8_t ed[64] = {};
+    unsigned n = 0;
+    if (tag == 0x161) {
+        if (extra_len >= 6) { n = extra_len < 10 ? extra_len : 10; memcpy(ed, extra, n); }   /* WMAUDIO2WAVEFORMAT */
+        else { n = 6; put_le16(ed + 4, 0x1F); }   /* xWMA: what Microsoft's xWMA encoder uses */
+    } else if (tag == 0x162) {
+        if (extra_len >= 18) { n = 18; memcpy(ed, extra, n); }   /* WMAUDIO3WAVEFORMAT */
+        else { n = 18; put_le16(ed, bits ? bits : 16); put_le32(ed + 2, mask); put_le16(ed + 14, 0xE0); }
+    } else {
+        if (extra_len > sizeof ed) extra_len = sizeof ed;
+        n = extra_len; memcpy(ed, extra, n);   /* the XMA2WAVEFORMATEX tail */
+    }
+    if (n) {
+        x->extradata = (uint8_t *)xav.av_malloc(n + AV_INPUT_BUFFER_PADDING_SIZE);
+        memset(x->extradata, 0, n + AV_INPUT_BUFFER_PADDING_SIZE);
+        memcpy(x->extradata, ed, n);
+        x->extradata_size = (int)n;
+    }
+    c->pkt = xav.av_packet_alloc();
+    c->frm = xav.av_frame_alloc();
+    if (xav.avcodec_open2(x, codec, nullptr) < 0 || !c->pkt || !c->frm) {
+        tt_log("xaudio2: FFmpeg cannot decode this format 0x%x (%u ch, %u Hz, block %u)\n", tag, ch, rate, block);
+        tt_xa_codec_close(c);
+        return nullptr;
+    }
+    return c;
+}
+
+/* decodes one packet and appends its samples (interleaved float, the voice's channels); frames added or -1 */
+int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vector<float> *out)
+{
+    if (data) {
+        c->padded.assign(data, data + len);
+        c->padded.resize(len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+        c->pkt->data = c->padded.data();
+        c->pkt->size = (int)len;
+    } else { c->pkt->data = nullptr; c->pkt->size = 0; }   /* drain */
+    int r = xav.avcodec_send_packet(c->ctx, c->pkt);
+    if (r < 0 && r != AVERROR(EAGAIN) && r != AVERROR_EOF) return -1;
+    int frames = 0;
+    while (xav.avcodec_receive_frame(c->ctx, c->frm) >= 0) {
+        AVFrame *f = c->frm;
+        unsigned fch = (unsigned)f->ch_layout.nb_channels, ns = (unsigned)f->nb_samples, ch = c->ch;
+        size_t base = out->size();
+        out->resize(base + (size_t)ns * ch, 0.0f);
+        float *o = out->data() + base;
+        for (unsigned k = 0; k < ch && k < fch; k++) {
+            bool planar = f->format == AV_SAMPLE_FMT_FLTP || f->format == AV_SAMPLE_FMT_S16P || f->format == AV_SAMPLE_FMT_S32P;
+            const uint8_t *src = planar ? f->extended_data[k] : f->extended_data[0];
+            for (unsigned i = 0; i < ns; i++) {
+                size_t idx = planar ? i : (size_t)i * fch + k;
+                float v;
+                switch (f->format) {
+                case AV_SAMPLE_FMT_FLTP: case AV_SAMPLE_FMT_FLT: v = ((const float *)src)[idx]; break;
+                case AV_SAMPLE_FMT_S16P: case AV_SAMPLE_FMT_S16: v = ((const int16_t *)src)[idx] / 32768.0f; break;
+                case AV_SAMPLE_FMT_S32P: case AV_SAMPLE_FMT_S32: v = (float)((const int32_t *)src)[idx] / 2147483648.0f; break;
+                default: v = 0; break;
+                }
+                o[(size_t)i * ch + k] = v;
+            }
+        }
+        frames += (int)ns;
+    }
+    return frames;
+}
+
+void tt_xa_codec_flush(tt_xa_codec *c) { if (c && c->ctx) xav.avcodec_flush_buffers(c->ctx); }
+
+void tt_xa_codec_close(tt_xa_codec *c)
+{
+    if (!c) return;
+    if (c->ctx) xav.avcodec_free_context(&c->ctx);
+    if (c->pkt) xav.av_packet_free(&c->pkt);
+    if (c->frm) xav.av_frame_free(&c->frm);
+    delete c;
+}
+
+#else   /* no FFmpeg headers at build time (the 32-bit runtime) */
+tt_xa_codec *tt_xa_codec_open(WORD, unsigned, unsigned, unsigned, unsigned, unsigned, DWORD, const BYTE *, unsigned)
+{
+    TT_FIXME("xaudio2: built without FFmpeg: xWMA/XMA voices are unavailable\n");
+    return nullptr;
+}
+int tt_xa_codec_decode(tt_xa_codec *, const BYTE *, unsigned, std::vector<float> *) { return -1; }
+void tt_xa_codec_flush(tt_xa_codec *) {}
+void tt_xa_codec_close(tt_xa_codec *) {}
+#endif

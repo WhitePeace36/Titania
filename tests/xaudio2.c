@@ -10,6 +10,7 @@
 #include <x3daudio.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails;
@@ -524,9 +525,162 @@ static void test_x3daudio(HMODULE dll)
     CHECK(fabsf(dsp.DopplerFactor - 1.1f) < 1e-3f);
 }
 
-int main(void)
+/* ------------------------------------------------------------------ xWMA and XMA2 (FFmpeg) */
+/* xwma.raw: one second of a 1 kHz tone (amplitude 1/8 at -3 dB on each of two channels, 44.1 kHz) encoded by FFmpeg's WMA v2
+ * encoder at 128 kbit/s; its packets are 128000 * 2048 / 44100 / 8 = 743 bytes, 2048 frames each. */
+static BYTE xwma_data[1 << 20];
+static UINT32 dpds[512];
+#pragma pack(push, 1)
+struct wma2fmt { WAVEFORMATEX w; DWORD samples_per_block; WORD encode_options; DWORD super_block_align; };
+struct xma2fmt { WAVEFORMATEX w; WORD streams; DWORD mask, encoded, bytes_per_block, play_begin, play_length, loop_begin, loop_length;
+                 BYTE loop_count, encoder_version; WORD block_count; };
+#pragma pack(pop)
+static int tone_span(int *first, int *last)   /* recorded frames from the first to the last audible sample (left channel) */
+{
+    *first = -1; *last = -1;
+    for (int i = 0; i < tap_frames; i++) if (fabsf(tap_buf[i * tap_ch]) > 0.01f) { if (*first < 0) *first = i; *last = i; }
+    return *first >= 0 ? *last - *first + 1 : 0;
+}
+static void test_xwma(HMODULE xa_dll)
+{
+    FILE *f = fopen("xwma.raw", "rb");
+    if (!f) { printf("FAIL: xwma.raw is missing\n"); fails++; return; }
+    UINT32 n = (UINT32)fread(xwma_data, 1, sizeof xwma_data, f);
+    fclose(f);
+    const UINT32 block = 128000 * 2048 / 44100 / 8, npkt = n / block, total = npkt * 2048;
+    CHECK(n && n % block == 0 && npkt <= 512);
+    for (UINT32 i = 0; i < npkt; i++) dpds[i] = (i + 1) * 2048 * 4;
+    create_t create = (create_t)GetProcAddress(xa_dll, "XAudio2Create");
+    IXAudio2 *xa = NULL;
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa) return;
+    IXAudio2MasteringVoice *master = NULL;
+    XAUDIO2_EFFECT_DESCRIPTOR tapd = { (IUnknown *)&tap, TRUE, 2 };
+    XAUDIO2_EFFECT_CHAIN tapc = { 1, &tapd };
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &master, 2, 44100, 0, NULL, &tapc, AudioCategory_GameEffects) == S_OK && master);
+    if (!master) return;
+
+    /* formats: an ASF-style WMAUDIO2WAVEFORMAT (the encoder's options), a plain xWMA WAVEFORMATEX, WMA Pro, XMA2 */
+    struct wma2fmt wf = { { WAVE_FORMAT_WMAUDIO2, 2, 44100, 16000, (WORD)block, 16, 10 }, 0, 1 /* exponent VLCs only */, 0 };
+    struct wma2fmt bad = wf;
+    IXAudio2SourceVoice *src = NULL, *pcm = NULL;
+    bad.w.nBlockAlign = 0;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &src, &bad.w, 0, 2.0f, NULL, NULL, NULL) == XAUDIO2_E_INVALID_CALL && !src);
+    bad = wf; bad.w.nAvgBytesPerSec = 0;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &src, &bad.w, 0, 2.0f, NULL, NULL, NULL) == XAUDIO2_E_INVALID_CALL);
+    bad = wf; bad.w.cbSize = 0;   /* xWMA as Microsoft's encoder writes it */
+    CHECK(IXAudio2_CreateSourceVoice(xa, &src, &bad.w, 0, 2.0f, NULL, NULL, NULL) == S_OK && src);
+    if (src) { IXAudio2SourceVoice_DestroyVoice(src); src = NULL; }
+    WAVEFORMATEX wpro = { WAVE_FORMAT_WMAUDIO3, 2, 48000, 24000, 2230, 16, 0 };   /* WMA Pro, the decoder setup synthesised */
+    CHECK(IXAudio2_CreateSourceVoice(xa, &src, &wpro, 0, 2.0f, NULL, NULL, NULL) == S_OK && src);
+    if (src) { IXAudio2SourceVoice_DestroyVoice(src); src = NULL; }
+    struct xma2fmt xf = { { 0x166 /* WAVE_FORMAT_XMA2 */, 2, 44100, 44100 * 4, 4, 16, 34 }, 1, 3, 44100, 2048, 0, 0, 0, 0, 0, 4, 1 };
+    CHECK(IXAudio2_CreateSourceVoice(xa, &src, &xf.w, 0, 2.0f, NULL, NULL, NULL) == S_OK && src);
+    if (src) {
+        XAUDIO2_BUFFER xb = { 0, 2048, xwma_data, 0, 0, 0, 0, 0, NULL };
+        XAUDIO2_BUFFER_WMA xw = { dpds, 1 };
+        CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &xb, &xw) == XAUDIO2_E_INVALID_CALL);   /* no packet table for XMA */
+        xb.AudioBytes = 2000;
+        CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &xb, NULL) == XAUDIO2_E_INVALID_CALL);   /* whole 2048-byte packets */
+        xb.AudioBytes = 2048; xb.PlayBegin = 100;
+        CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &xb, NULL) == XAUDIO2_E_INVALID_CALL);   /* regions in 128-sample blocks */
+        IXAudio2SourceVoice_DestroyVoice(src); src = NULL;
+    }
+    xf.w.cbSize = 33;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &src, &xf.w, 0, 2.0f, NULL, NULL, NULL) == XAUDIO2_E_INVALID_CALL);
+
+    /* SubmitSourceBuffer checks */
+    WAVEFORMATEX f16 = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
+    CHECK(IXAudio2_CreateSourceVoice(xa, &pcm, &f16, 0, 2.0f, NULL, NULL, NULL) == S_OK && pcm);
+    CHECK(IXAudio2_CreateSourceVoice(xa, &src, &wf.w, 0, 2.0f, &vcb, NULL, NULL) == S_OK && src);
+    if (!src || !pcm) return;
+    XAUDIO2_BUFFER b = { XAUDIO2_END_OF_STREAM, npkt * block, xwma_data, 0, 0, 0, 0, 0, (void *)0x77 };
+    XAUDIO2_BUFFER_WMA w = { dpds, npkt };
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(pcm, &b, &w) == XAUDIO2_E_INVALID_CALL);   /* a table for a PCM voice */
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL) == XAUDIO2_E_INVALID_CALL);   /* xWMA needs the table */
+    XAUDIO2_BUFFER_WMA bw = { dpds, npkt - 1 };
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &bw) == XAUDIO2_E_INVALID_CALL);    /* one entry per packet */
+    bw.PacketCount = npkt; bw.pDecodedPacketCumulativeBytes = NULL;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &bw) == XAUDIO2_E_INVALID_CALL);
+    XAUDIO2_BUFFER bb = b; bb.AudioBytes = npkt * block - 1;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &bb, &w) == XAUDIO2_E_INVALID_CALL);    /* whole packets */
+    dpds[1] = dpds[0] - 4;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &w) == XAUDIO2_E_INVALID_CALL);     /* the table only grows */
+    dpds[1] = 2 * 2048 * 4 + 2;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &w) == XAUDIO2_E_INVALID_CALL);     /* whole frames */
+    dpds[1] = 2 * 2048 * 4;
+    bb = b; bb.PlayBegin = total;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &bb, &w) == XAUDIO2_E_INVALID_CALL);    /* region beyond the decoded length */
+
+    /* the whole buffer: the tone, for the table's length */
+    cb_reset();
+    tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &w) == S_OK);
+    CHECK(IXAudio2SourceVoice_Start(src, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+    CHECK(wait_for(&n_stream, 1, 3000));
+    Sleep(60);
+    tap_stop();
+    int first, last, span = tone_span(&first, &last);
+    double amp = first >= 0 && last - first > 30000 ? goertzel(tap_buf + (first + 4410) * 2, 22050, 2, 1000, 44100) : 0;
+    double ampr = first >= 0 && last - first > 30000 ? goertzel(tap_buf + (first + 4410) * 2 + 1, 22050, 2, 1000, 44100) : 0;
+    printf("xwma: %d frames of tone (buffer %u), 1 kHz amplitude %.3f/%.3f\n", span, total, amp, ampr);
+    CHECK(span > 44100 - 2048 && span <= (int)total);
+    CHECK(fabs(amp - 0.0884) < 0.01 && fabs(ampr - 0.0884) < 0.01);   /* FFmpeg spreads the mono 1/8 sine to stereo at -3 dB */
+    CHECK(n_start == 1 && n_end == 1 && last_end_ctx == (void *)0x77);
+
+    /* a play region: PlayBegin/PlayLength in decoded samples */
+    b.PlayBegin = 2048 * 5; b.PlayLength = 2048 * 4;
+    cb_reset();
+    tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &w) == S_OK);
+    CHECK(wait_for(&n_stream, 1, 3000));
+    Sleep(60);
+    tap_stop();
+    span = tone_span(&first, &last);
+    CHECK(abs(span - 2048 * 4) <= 64);
+
+    /* a loop region, twice, inside the whole buffer */
+    b.PlayBegin = 0; b.PlayLength = 0; b.LoopBegin = 2048 * 2; b.LoopLength = 2048 * 2; b.LoopCount = 2;
+    cb_reset();
+    tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &w) == S_OK);
+    CHECK(wait_for(&n_stream, 1, 4000));
+    Sleep(60);
+    tap_stop();
+    span = tone_span(&first, &last);
+    printf("xwma loop: %d frames of tone\n", span);
+    CHECK(n_loop == 2);
+    CHECK(span > 44100 - 2048 + 2 * 4096 && span <= (int)total + 2 * 4096);
+    /* two buffers in a row from the same memory decode afresh */
+    b.LoopBegin = b.LoopLength = b.LoopCount = 0;
+    b.Flags = 0;
+    cb_reset();
+    tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &w) == S_OK);
+    b.Flags = XAUDIO2_END_OF_STREAM;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &w) == S_OK);
+    CHECK(wait_for(&n_stream, 1, 5000));
+    Sleep(60);
+    tap_stop();
+    span = tone_span(&first, &last);
+    CHECK(n_end == 2 && span > 2 * (44100 - 2048));
+    IXAudio2SourceVoice_DestroyVoice(src);
+    IXAudio2SourceVoice_DestroyVoice(pcm);
+    IXAudio2MasteringVoice_DestroyVoice(master);
+    IXAudio2_Release(xa);
+}
+
+int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (argc > 1 && !strcmp(argv[1], "xwma")) {   /* the FFmpeg-decoded formats (the runner provides xwma.raw) */
+        HMODULE x = LoadLibraryA("xaudio2_9.dll");
+        CHECK(x != NULL);
+        if (x) test_xwma(x);
+        CoUninitialize();
+        if (!fails) printf("XAUDIO2 XWMA OK\n");
+        return fails;
+    }
     HMODULE xa = LoadLibraryA("xaudio2_9.dll"), x3d = LoadLibraryA("x3daudio1_7.dll"), redist = LoadLibraryA("xaudio2_9redist.dll");
     CHECK(xa && x3d && redist);
     CHECK(!GetProcAddress(xa, "NoSuchExport"));

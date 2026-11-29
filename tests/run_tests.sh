@@ -285,6 +285,12 @@ if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
         env TITANIA_STRICT=1 sh ../../tests/audio_devices.sh --mic-only ../titania dsound.exe
     [ -n "$KEEP" ] && { kill $KEEP 2>/dev/null; wait $KEEP 2>/dev/null; }
 else skip "dsound on the sound server" "no PulseAudio/PipeWire server"; fi
+# xWMA source voices decode with FFmpeg: test packets from FFmpeg's WMA v2 encoder, in the 64-bit runtime (which has FFmpeg)
+if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+    (cd $T && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=44100 -t 1 -ac 2 -c:a wmav2 -b:a 128k -f asf xwma.wma \
+        && ffmpeg -loglevel error -y -i xwma.wma -map 0:a -c copy -f data xwma.raw)
+    run "xaudio2 xWMA and XMA2 (FFmpeg: packet tables, play and loop regions, format checks)" "XAUDIO2 XWMA OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe xwma
+else skip "xaudio2 xWMA" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]

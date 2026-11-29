@@ -445,6 +445,12 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
   for games without the redistributable (a native redistributable DLL still wins). One engine
   thread renders 10 ms passes (source voices with rate conversion, submix stages, the mastering
   voice) into a WASAPI stream; XAPO effect chains, including builtin volume meter and reverb.
+  xWMA (WMA v2/Pro) and XMA2 source voices decode with FFmpeg (`src/xaudio2_codec.cpp`, libavcodec
+  loaded with dlopen) packet by packet into a small cache; the `XAUDIO2_BUFFER_WMA` packet tables
+  locate play and loop regions. A plain xWMA `WAVEFORMATEX` gets the decoder setup Microsoft's
+  encoder uses; an ASF-style `WMAUDIO2WAVEFORMAT` tail is used as given. With xWMA builtin, Proton's
+  Wine xaudio2 (FAudio) is not used as a fallback: the builtin engine covers what it did, without a
+  second engine and its own WASAPI streams.
 - **DirectSound** (`src/dsound.cpp`): every `IDirectSound` object mixes into one shared-mode WASAPI
   stream (float, the endpoint's format, 20 ms, event driven) on a Windows mixer thread, as dsound does
   since Vista: all buffers are software buffers. The mix reads straight from buffer memory (PCM
@@ -460,8 +466,8 @@ implementations, so everything above it (winmm, XAudio2) is backend-neutral:
   primary buffer (secondary buffers are lost until `Restore`). Capture buffers sit on a WASAPI capture
   stream in their own format; capture effects (AEC, noise suppression) answer `DSERR_FXUNAVAILABLE`.
   `IKsPropertySet` exists and supports no property sets (no EAX), like Windows since Vista.
-- Not yet: `IAudioMeterInformation`, ducking, spatial audio (`ISpatialAudioClient`), XAudio2's xWMA/XMA
-  formats and the xapofx effects, PipeWire device Routes (hardware sinks get their node volume).
+- Not yet: `IAudioMeterInformation`, ducking, spatial audio (`ISpatialAudioClient`), the xapofx
+  effects, PipeWire device Routes (hardware sinks get their node volume).
 
 ## 13. Gamepads (`src/xinput.cpp`)
 

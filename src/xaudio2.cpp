@@ -14,15 +14,18 @@
  * Rates that are not a multiple of 100 Hz get passes of alternating length, so voices at the same
  * rate always agree on a pass's frame count.
  *
- * Source voices decode PCM (8/16/24/32-bit, float, extensible) and MS ADPCM; buffers support play
+ * Source voices decode PCM (8/16/24/32-bit, float, extensible), MS ADPCM, and through FFmpeg
+ * (src/xaudio2_codec.cpp) xWMA (WMA v2 and WMA Pro, with the XAUDIO2_BUFFER_WMA packet tables) and
+ * XMA2 when FFmpeg has that decoder; compressed buffers decode packet by packet into a small cache
+ * and seek through the packet tables for play and loop regions. Buffers support play
  * regions, loop regions and counts, ExitLoop, END_OF_STREAM, Flush and Discontinuity with the
  * callbacks Windows makes. Rate conversion is 4-point Catmull-Rom interpolation (exact when the
  * rates match). Operation sets (CommitChanges) defer calls. Effects are XAPOs: the application's,
  * and the builtin volume meter and reverb (CreateAudioVolumeMeter/CreateAudioReverb).
  *
  * The engine lock is recursive and held during a pass, so callbacks may call back into XAudio2
- * (SubmitSourceBuffer from OnBufferEnd, as games do). Not implemented: xWMA and XMA source formats
- * (CreateSourceVoice fails), the xapofx effects (CreateFX: E_NOTIMPL), XAudio2 2.0-2.3.
+ * (SubmitSourceBuffer from OnBufferEnd, as games do). Not implemented: the xapofx effects
+ * (CreateFX: E_NOTIMPL), XAudio2 2.0-2.3.
  */
 #include "com.h"
 #include <deque>
@@ -30,6 +33,14 @@
 #include <math.h>
 #include <string>
 #include <vector>
+
+/* src/xaudio2_codec.cpp: xWMA/XMA2 packets -> interleaved float (nullptr/-1 without FFmpeg) */
+struct tt_xa_codec;
+tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned block, unsigned avg_bytes, unsigned bits, DWORD mask,
+                              const BYTE *extra, unsigned extra_len);
+int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vector<float> *out);
+void tt_xa_codec_flush(tt_xa_codec *c);
+void tt_xa_codec_close(tt_xa_codec *c);
 
 /* Interfaces Titania calls on application objects (callbacks, XAPOs) need external linkage:
  * CLAUDE.md, "Known gotchas". Layouts follow the SDK's xaudio2.h/xapo.h (2.8/2.9). */
@@ -259,11 +270,16 @@ template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_
 /* ------------------------------------------------------------------ formats */
 
 struct SrcFormat {
-    WORD tag = 1, ch = 1, bits = 16, block = 2;   /* tag: 1 PCM, 3 float, 2 MS ADPCM */
+    WORD tag = 1, ch = 1, bits = 16, block = 2;   /* tag: 1 PCM, 3 float, 2 MS ADPCM, 0x161/0x162 xWMA, 0x166 XMA2 */
     UINT32 rate = 44100, spb = 0;                  /* ADPCM samples per block */
-    DWORD mask = 0;
+    DWORD mask = 0, avg = 0;
     short coef[7][2];
+    std::vector<BYTE> extra;                       /* compressed formats: the bytes after WAVEFORMATEX */
 };
+constexpr WORD WAVE_FORMAT_WMAUDIO2 = 0x161, WAVE_FORMAT_WMAUDIO3 = 0x162, WAVE_FORMAT_XMA2 = 0x166;
+constexpr UINT32 XMA_PACKET = 2048;
+inline bool compressed(const SrcFormat &f) { return f.tag == WAVE_FORMAT_WMAUDIO2 || f.tag == WAVE_FORMAT_WMAUDIO3 || f.tag == WAVE_FORMAT_XMA2; }
+inline UINT32 packet_bytes(const SrcFormat &f) { return f.tag == WAVE_FORMAT_XMA2 ? XMA_PACKET : f.block; }
 const short adpcm_std_coef[7][2] = { { 256, 0 }, { 512, -256 }, { 0, 0 }, { 192, 64 }, { 240, 0 }, { 460, -208 }, { 392, -232 } };
 
 DWORD default_mask(unsigned ch)
@@ -287,6 +303,20 @@ bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f)
     }
     if (!f->ch || f->ch > XAUDIO2_MAX_AUDIO_CHANNELS || f->rate < XAUDIO2_MIN_SAMPLE_RATE || f->rate > XAUDIO2_MAX_SAMPLE_RATE) return false;
     f->tag = tag;
+    f->avg = wf->nAvgBytesPerSec;
+    if (tag == WAVE_FORMAT_WMAUDIO2 || tag == WAVE_FORMAT_WMAUDIO3) {   /* xWMA: whole packets of nBlockAlign bytes */
+        if (!f->block || !f->avg || f->ch > 8) return false;
+        f->extra.assign((const BYTE *)(wf + 1), (const BYTE *)(wf + 1) + wf->cbSize);
+        return true;
+    }
+    if (tag == WAVE_FORMAT_XMA2) {   /* XMA2WAVEFORMATEX: the 34-byte tail is the decoder's setup */
+        if (wf->cbSize < 34) return false;
+        const BYTE *x = (const BYTE *)(wf + 1);
+        DWORD m = x[2] | x[3] << 8 | x[4] << 16 | (DWORD)x[5] << 24;
+        if ((unsigned)__builtin_popcount(m) == f->ch) f->mask = m;
+        f->extra.assign(x, x + 34);
+        return true;
+    }
     if (tag == 1) return (f->bits == 8 || f->bits == 16 || f->bits == 24 || f->bits == 32) && f->block == f->ch * f->bits / 8;
     if (tag == 3) return f->bits == 32 && f->block == f->ch * 4;
     if (tag == 2) {   /* ADPCMWAVEFORMAT: wSamplesPerBlock, wNumCoef, the standard coefficients */
@@ -482,6 +512,7 @@ struct QBuf {
     XAUDIO2_BUFFER b;
     UINT32 total, play_end, loop_begin, loop_end, pos, loops;
     bool started, exit_loop;
+    const UINT32 *dpds;   /* xWMA: decoded bytes after each packet (XAUDIO2_BUFFER_WMA; the application's memory) */
 };
 enum Kind { SOURCE, SUBMIX, MASTER };
 
@@ -510,6 +541,13 @@ struct Voice {
     int cached_block = -1;
     const BYTE *cached_data = nullptr;
     std::vector<float> blockbuf;
+    /* compressed sources: the decoder, the decoded frames from cbase on, the next packet to decode */
+    tt_xa_codec *codec = nullptr;
+    std::vector<float> cache;
+    UINT64 cbase = 0;
+    UINT32 next_pkt = 0;
+    const BYTE *cdata = nullptr;
+    bool ceof = false;
     /* mastering voice */
     IAudioClient_ *client = nullptr;
     IAudioRenderClient_ *render = nullptr;
@@ -660,6 +698,7 @@ void Engine::destroy(Voice *v, bool force)
         master = nullptr;
     }
     if (v->free_iface) v->free_iface(v->iface);
+    tt_xa_codec_close(v->codec);
     delete v;
 }
 
@@ -706,8 +745,54 @@ void Engine::mix_to_sends(Voice *v, float *buf, UINT32 frames, UINT32 ch)
     }
 }
 
-/* total frames of a buffer, from its byte size */
-UINT32 buffer_frames(const SrcFormat &f, UINT32 bytes) { return f.tag == 2 ? bytes / f.block * f.spb : bytes / f.block; }
+/* total frames of a buffer, from its byte size (xWMA: from the packet table; XMA: known once decoded) */
+UINT32 buffer_frames(const SrcFormat &f, UINT32 bytes, const XAUDIO2_BUFFER_WMA *wma = nullptr)
+{
+    if (f.tag == WAVE_FORMAT_XMA2) return 0x7FFFFFFF;
+    if (compressed(f)) return wma && wma->PacketCount ? wma->pDecodedPacketCumulativeBytes[wma->PacketCount - 1] / (2u * f.ch) : 0;
+    return f.tag == 2 ? bytes / f.block * f.spb : bytes / f.block;
+}
+
+/* frames [s, s + n) of a compressed buffer into dst, decoding packets as needed; returns the frames
+ * there are (fewer when the data ends first). A jump backwards (a loop, PlayBegin) or another buffer
+ * restarts the decoder at the packet the table says holds frame s. */
+UINT32 fetch_compressed(Voice *v, QBuf &qb, UINT32 s, UINT32 n, float *dst)
+{
+    const SrcFormat &f = v->fmt;
+    const UINT32 ch = f.ch, pkt = packet_bytes(f), npkt = qb.b.AudioBytes / pkt;
+    auto cached = [&]() { return (UINT64)(v->cache.size() / ch); };
+    if (v->cdata != qb.b.pAudioData || s < v->cbase) {
+        tt_xa_codec_flush(v->codec);
+        UINT32 k = 0;
+        if (qb.dpds) while (k + 1 < npkt && qb.dpds[k] / (2 * ch) <= s) k++;
+        v->next_pkt = k;
+        v->cbase = k && qb.dpds ? qb.dpds[k - 1] / (2 * ch) : 0;
+        v->cache.clear();
+        v->ceof = false;
+        v->cdata = qb.b.pAudioData;
+    }
+    while (!v->ceof && s + (UINT64)n > v->cbase + cached()) {
+        if (s > v->cbase) {   /* drop what has been consumed */
+            UINT64 drop = s - v->cbase < cached() ? s - v->cbase : cached();
+            v->cache.erase(v->cache.begin(), v->cache.begin() + (size_t)drop * ch);
+            v->cbase += drop;
+        }
+        int r;
+        if (v->next_pkt >= npkt) { tt_xa_codec_decode(v->codec, nullptr, 0, &v->cache); v->ceof = true; break; }   /* drain the decoder */
+        r = tt_xa_codec_decode(v->codec, qb.b.pAudioData + (size_t)v->next_pkt * pkt, pkt, &v->cache);
+        v->next_pkt++;
+        if (r < 0) {
+            TT_FIXME("xaudio2: undecodable packet in a compressed buffer\n");
+            if (v->cb) v->cb->OnVoiceError(qb.b.pContext, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */);
+            v->ceof = true;
+        }
+    }
+    if (s < v->cbase) return 0;
+    UINT64 off = s - v->cbase, have = cached() > off ? cached() - off : 0;
+    UINT32 got = (UINT32)(have < n ? have : n);
+    memcpy(dst, v->cache.data() + (size_t)off * ch, (size_t)got * ch * sizeof(float));
+    return got;
+}
 
 /* decodes queued data into the resampler FIFO until it holds `need` frames; makes the buffer callbacks */
 bool Engine::decode(Voice *v, UINT32 need)
@@ -729,6 +814,18 @@ bool Engine::decode(Voice *v, UINT32 need)
             const SrcFormat &f = v->fmt;
             const BYTE *data = qb.b.pAudioData;
             UINT32 ch = f.ch;
+            if (compressed(f)) {
+                UINT32 got = fetch_compressed(v, qb, qb.pos, n, dst);
+                if (got < n) {   /* the data ends before the region: that is the end of the buffer */
+                    v->rs.frames -= n - got;
+                    v->rs.fifo.resize((size_t)v->rs.frames * ch);
+                    qb.total = qb.play_end = qb.pos + got;
+                    if (qb.loop_end > qb.total) qb.loop_end = qb.total;
+                    if (qb.loop_begin >= qb.loop_end) qb.loop_begin = 0;
+                }
+                qb.pos += got;
+                continue;
+            }
             switch (f.tag == 2 ? 0 : f.tag == 3 ? 32 + 1 : f.bits) {
             case 8: for (UINT32 i = 0; i < n * ch; i++) dst[i] = (data[(size_t)qb.pos * ch + i] - 128) / 128.0f; break;
             case 16: { const int16_t *s = (const int16_t *)data + (size_t)qb.pos * ch; for (UINT32 i = 0; i < n * ch; i++) dst[i] = s[i] / 32768.0f; break; }
@@ -764,6 +861,7 @@ bool Engine::decode(Voice *v, UINT32 need)
         }
         bool eos = qb.b.Flags & XAUDIO2_END_OF_STREAM;
         v->q.pop_front();
+        v->cdata = nullptr;   /* the next buffer may reuse the memory: decode it afresh */
         if (v->cb) v->cb->OnBufferEnd(ctx);
         if (eos) {
             if (v->cb) v->cb->OnStreamEnd();
@@ -787,6 +885,7 @@ UINT32 Engine::bytes_required(Voice *v, UINT32 need)
         if (have >= need) return 0;
     }
     UINT64 missing = need - have;
+    if (compressed(v->fmt)) return (UINT32)((missing * v->fmt.avg + v->fmt.rate - 1) / v->fmt.rate);
     if (v->fmt.tag == 2) return (UINT32)((missing + v->fmt.spb - 1) / v->fmt.spb * v->fmt.block);
     return (UINT32)(missing * v->fmt.block);
 }
@@ -1158,13 +1257,23 @@ public:
     HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) override
     {
         if (!b || !b->pAudioData || !b->AudioBytes || b->AudioBytes > 0x80000000u || (b->Flags & ~XAUDIO2_END_OF_STREAM)) return XAUDIO2_E_INVALID_CALL;
-        if (wma) return XAUDIO2_E_INVALID_CALL;   /* xWMA voices cannot be created */
         tt::ScopedLock l(e()->lock);
         const SrcFormat &f = v_->fmt;
-        if (v_->q.size() >= XAUDIO2_MAX_QUEUED_BUFFERS || b->AudioBytes % f.block) return XAUDIO2_E_INVALID_CALL;
+        bool xwma = f.tag == WAVE_FORMAT_WMAUDIO2 || f.tag == WAVE_FORMAT_WMAUDIO3;
+        if (!!wma != xwma) return XAUDIO2_E_INVALID_CALL;   /* the packet table comes with xWMA buffers, and only with them */
+        if (v_->q.size() >= XAUDIO2_MAX_QUEUED_BUFFERS || b->AudioBytes % (compressed(f) ? packet_bytes(f) : f.block)) return XAUDIO2_E_INVALID_CALL;
+        if (wma) {
+            if (!wma->pDecodedPacketCumulativeBytes || wma->PacketCount != b->AudioBytes / f.block) return XAUDIO2_E_INVALID_CALL;
+            for (UINT32 i = 0; i < wma->PacketCount; i++)
+                if ((i && wma->pDecodedPacketCumulativeBytes[i] < wma->pDecodedPacketCumulativeBytes[i - 1]) ||
+                    wma->pDecodedPacketCumulativeBytes[i] % (2u * f.ch)) return XAUDIO2_E_INVALID_CALL;
+        }
+        if (f.tag == WAVE_FORMAT_XMA2 && (b->PlayBegin % 128 || b->PlayLength % 128 || b->LoopBegin % 128 || b->LoopLength % 128))
+            return XAUDIO2_E_INVALID_CALL;   /* XMA regions are whole 128-sample blocks */
         QBuf q = {};
         q.b = *b;
-        q.total = buffer_frames(f, b->AudioBytes);
+        q.dpds = wma ? wma->pDecodedPacketCumulativeBytes : nullptr;
+        q.total = buffer_frames(f, b->AudioBytes, wma);
         q.play_end = b->PlayLength ? b->PlayBegin + b->PlayLength : q.total;
         if (b->PlayBegin >= q.total || q.play_end > q.total || q.play_end <= b->PlayBegin) return XAUDIO2_E_INVALID_CALL;
         if (b->LoopCount) {
@@ -1185,7 +1294,7 @@ public:
         while (v_->q.size() > keep) { v_->flushed.push_back(v_->q.back().b.pContext); v_->q.pop_back(); }
         std::vector<void *> order(v_->flushed.rbegin(), v_->flushed.rend());   /* in queue order */
         v_->flushed.swap(order);
-        if (!keep) { v_->rs.reset(v_->in_ch); }
+        if (!keep) { v_->rs.reset(v_->in_ch); v_->cdata = nullptr; }
         return S_OK;
     }
     HRESULT WINAPI Discontinuity() override
@@ -1271,11 +1380,11 @@ public:
         if (flags & ~(XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC | XAUDIO2_VOICE_USEFILTER | XAUDIO2_VOICE_MUSIC)) return XAUDIO2_E_INVALID_CALL;
         if (!(max_ratio >= XAUDIO2_MIN_FREQ_RATIO && max_ratio <= XAUDIO2_MAX_FREQ_RATIO)) return XAUDIO2_E_INVALID_CALL;
         Voice *v = new Voice();
-        if (!parse_src_format(wf, &v->fmt)) {
-            if (wf->wFormatTag == 0x161 || wf->wFormatTag == 0x162 || wf->wFormatTag == 0x166)
-                TT_FIXME("xaudio2: xWMA/XMA source voices are not implemented\n");
-            delete v;
-            return XAUDIO2_E_INVALID_CALL;
+        if (!parse_src_format(wf, &v->fmt)) { delete v; return XAUDIO2_E_INVALID_CALL; }
+        if (compressed(v->fmt)) {
+            const SrcFormat &f = v->fmt;
+            v->codec = tt_xa_codec_open(f.tag, f.ch, f.rate, f.block, f.avg, f.bits, f.mask, f.extra.data(), (unsigned)f.extra.size());
+            if (!v->codec) { delete v; return XAUDIO2_E_INVALID_CALL; }
         }
         tt::ScopedLock l(e->lock);
         v->kind = SOURCE; v->e = e; v->v27 = e->v27; v->flags = flags; v->cb = cb; v->max_ratio = max_ratio;
