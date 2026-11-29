@@ -341,6 +341,9 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     tt_wl_lock();
+    /* the window was hidden (new role objects) or destroyed while this event was in flight: the
+     * proxy is dead, and acking it or committing the surface is a protocol error or a crash */
+    if (ww->xdg != x) { tt_wl_unlock(); return; }
     xdg_surface_ack_configure(x, serial);
     ww->fullscreen = ww->pending_fs; ww->maximized = ww->pending_max; ww->activated = ww->pending_act;
     if (ww->pending_w > 0 && ww->pending_h > 0) { ww->surf_w = ww->pending_w; ww->surf_h = ww->pending_h; }
@@ -463,6 +466,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->viewport) wp_viewport_destroy(ww->viewport);
     if (ww->surface) wl_surface_destroy(ww->surface);
     if (ww->bg) wl_buffer_destroy(ww->bg);
+    ww->xdg = NULL;   /* in-flight configure events see a dead window (xdg_configure) */
     tt_wl_unlock();
     flush();
     /* listeners may still reference ww for in-flight events; leak the small struct */
