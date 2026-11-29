@@ -7,6 +7,45 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-11-29 (later): clocks from KUSER_SHARED_DATA, condition-variable spin, io_uring
+
+Same VM and method: SCHED_OTHER at nice 0 (checked), Titania before (the per-object locks build),
+Titania after and Wine 11.23 (ntsync) alternated, median of 5 (`tests/bench.c`) or 3
+(`tests/iobench.c`). The audio and comctl agents were building and testing at the same time: load
+average 2.4-3.1 of 6 CPUs.
+
+| `tests/bench.c` | Titania before | Titania after | Wine 11.23 |
+|---|---|---|---|
+| GetTickCount64 | 9.1 ns | **2.0 ns** | 2.0 ns |
+| SRW+CONDVAR ping-pong | 12.4 µs | **0.20 µs** | 12.6 µs |
+| event ping-pong (unchanged) | 0.30 µs | 0.30 µs | 12.6 µs |
+
+- GetTickCount reads `KUSER_SHARED_DATA` like Windows and Wine; the remaining 2 ns are the call
+  and the benchmark loop. The page is refreshed on the timer-period grid (15.625 ms, 1 ms under
+  `timeBeginPeriod(1)`), which is also the resolution Windows gives.
+- The condition-variable ping-pong now spins before sleeping (same adaptive 20 µs budget as the
+  kernel-object waits) and skips the futex wake when nobody sleeps.
+
+**Overlapped random reads** (`tests/iobench.c`, 1 GiB file on btrfs on the VM's virtio disk,
+completion port, MB/s and average latency per read; *cold*: evicted with
+`posix_fadvise(DONTNEED)` before each run, *warm*: cached):
+
+| reads in flight, size | Titania, blocking pread (before) | Titania, io_uring | Wine 11.23 |
+|---|---|---|---|
+| 1 x 4 KiB, cold | 34.5 MB/s, 113 µs | 28.9 MB/s, 135 µs | 27.2 MB/s, 143 µs |
+| 32 x 4 KiB, cold | 40.7 MB/s, 3048 µs | **148.9 MB/s, 837 µs** | 31.9 MB/s, 3913 µs |
+| 8 x 64 KiB, cold | 469 MB/s, 1057 µs | **1480 MB/s, 337 µs** | 395 MB/s, 1260 µs |
+| 32 x 64 KiB, cold | 499 MB/s, 3987 µs | **1573 MB/s, 1267 µs** | 406 MB/s, 4883 µs |
+| 32 x 4 KiB, warm | 4653 MB/s, 27 µs | 4285 MB/s, 29 µs | 401 MB/s, 311 µs |
+| 32 x 64 KiB, warm | 13240 MB/s | 12883 MB/s | 1942 MB/s |
+
+- With io_uring the reads a program keeps in flight reach the disk together: 3-3.7x the cold
+  throughput of the old blocking path, 4-5x Wine's (whose regular-file reads are synchronous too).
+- One read at a time on a cold file is ~20 µs slower than the blocking pread: the request goes
+  through io_uring's worker thread. Wine pays a similar amount.
+- Cached reads complete at once through `preadv2(RWF_NOWAIT)` as before; the extra attempt
+  costs ~1-2 µs at depth 32 (within noise at depth 1). Wine pays a server round trip per read.
+
 ## 2026-11-29: per-object locks for kernel objects
 
 `tt_sync_lock`, one lock around every event, mutex, semaphore, thread and process object and
@@ -183,8 +222,8 @@ What changed:
 
 1. ~~`KUSER_SHARED_DATA`~~: mapped since 2026-11-28 (`src/kuser.cpp`), refreshed at the timer
    resolution (1 ms under `timeBeginPeriod(1)`).
-2. **ms_abi spill around clock reads.** QPC and GetTickCount pay a xmm6-15 spill to call the
-   SysV vDSO. Calling `__vdso_clock_gettime` (built without SSE) through inline asm that only
+2. **ms_abi spill around clock reads.** QPC pays a xmm6-15 spill to call the SysV vDSO
+   (GetTickCount reads KUSER_SHARED_DATA since 2026-11-29). Calling `__vdso_clock_gettime` (built without SSE) through inline asm that only
    clobbers the SysV caller-saved GPRs would remove it (~5 ns per call; QPC is called often).
    A TSC-based QPC needs `constant_tsc`/`nonstop_tsc`, which this VM's vCPU does not report.
 3. **Single-device Vulkan dispatch.** Device commands go thunk -> loader trampoline -> driver.

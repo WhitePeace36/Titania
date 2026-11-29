@@ -112,7 +112,9 @@ to step host frames with their DWARF CFI (roadmap).
 
 - **User-mode primitives** (CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE, WaitOnAddress,
   InitOnce, SLists) are futex code on the caller's memory, as on Windows. There is no global
-  lock and no server.
+  lock and no server. Condition variables and WaitOnAddress spin like the kernel-object waits
+  below before they sleep, and count their sleepers so a wake while the partner still spins
+  skips the futex syscall (an SRW + condition-variable ping-pong is 0.2 µs instead of 12 µs).
 - **Kernel objects** (events, mutexes with recursion and abandonment, semaphores, waitable
   timers, threads, processes) have **per-object locks**: a 3-state futex word in each object
   guards its state and its FIFO list of waiters. Calls on different objects never share a lock
@@ -596,7 +598,16 @@ Design choices that matter more than microbenchmarks:
 - **Fast-path hygiene** for the MS ABI (§2) and in-place futex primitives.
 - **Coalesced mouse moves** and per-thread wake words (no polling loops).
 
-Roadmap items with expected impact: io_uring-backed overlapped I/O and IOCP (asset streaming), TSC-based
+- **Clocks from `KUSER_SHARED_DATA`**: GetTickCount(64), QueryInterruptTime and timeGetTime
+  (under `timeBeginPeriod(1)`) read the page the updater thread refreshes on the timer-period
+  grid, as Windows does: 2 ns, no ms_abi -> vDSO call.
+- **io_uring for overlapped file reads** (`uring.cpp`): a read that would block on the disk is
+  queued on io_uring and pends instead of stalling the caller, so many reads in flight run in
+  parallel (3-4x the throughput of a blocking read on a cold file at queue depth 32); cached
+  reads still complete at once (RWF_NOWAIT).
+
+Roadmap items with expected impact: io_uring for pipes and sockets (today a thread per pending
+operation), TSC-based
 `QueryPerformanceCounter` (~8 ns), per-device Vulkan dispatch (§8), and a game-tuned heap
 behind `HeapAlloc`.
 
