@@ -326,26 +326,41 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
 }
 static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr) { (void)p; return tt_VirtualAlloc(a, s, t, pr); }
 
-static WINAPI BOOL tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
+/* VirtualFree/NtFreeVirtualMemory: VirtualAlloc memory only. MEM_RELEASE takes the allocation base
+ * and size 0; MEM_DECOMMIT a range. Bug: MEM_RELEASE of any address inside a region (an image, a
+ * file view, the middle of an allocation) unmapped the whole thing; Windows refuses (images and
+ * views: STATUS_INVALID_PARAMETER, not the base: STATUS_FREE_VM_NOT_AT_BASE). */
+NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
 {
+    if (!addr || (type != MEM_RELEASE && type != MEM_DECOMMIT)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     mem_lock_enter();
     int i = region_find(addr);
-    if (i < 0) { mem_lock_leave(); tt_set_last_error(487); return FALSE; }
+    if (i < 0) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }                               /* STATUS_MEMORY_NOT_ALLOCATED */
+    if (regions[i].type == 0x1000000 /* MEM_IMAGE */ || regions[i].type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
     if (type & MEM_RELEASE) {
         uint8_t *ab = regions[i].alloc_base;
+        if (size) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
+        if ((uint8_t *)addr != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
         size_t total = 0;
         for (int k = 0; k < nregions; k++) if (regions[k].alloc_base == ab) { uint8_t *e = regions[k].base + regions[k].size; if ((size_t)(e - ab) > total) total = e - ab; }
         if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, regions[i].base, regions[i].size, regions[i].type);
         munmap(ab, total);
         for (int k = 0; k < nregions; ) if (regions[k].alloc_base == ab) { memmove(&regions[k], &regions[k + 1], sizeof(region) * (nregions - k - 1)); nregions--; } else k++;
-    } else if (type & MEM_DECOMMIT) {
+    } else {
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         size = size ? ((((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a) : (size_t)(regions[i].base + regions[i].size - a);
         mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
     }
     mem_lock_leave();
-    return TRUE;
+    return 0;
+}
+static WINAPI BOOL tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
+{
+    NTSTATUS st = tt_virtual_free(addr, size, type);
+    if (!st) return TRUE;
+    tt_set_last_error(st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */);
+    return FALSE;
 }
 static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t) { (void)p; return tt_VirtualFree(a, s, t); }
 

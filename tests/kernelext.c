@@ -977,7 +977,28 @@ int main(int argc, char **argv)
         CHECK(VirtualQuery(r + 5 * 4096, &mi, sizeof mi) && mi.State == MEM_RESERVE);
         CHECK(VirtualQuery(r + 6 * 4096, &mi, sizeof mi) && mi.State == MEM_COMMIT && mi.Protect == PAGE_READWRITE);
         r[6 * 4096] = 1;
+        /* bug: MEM_RELEASE of any address inside a region released the whole region (an image's
+         * code went away); Windows refuses what is not an allocation base, sizes and other memory */
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree(r + 4096, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree(r, 4096, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree(r, 0, MEM_RELEASE | MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree(r, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree(NULL, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree((char *)GetModuleHandleA(NULL) + 0x1000, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree(GetModuleHandleA(NULL), 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
+        HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+        void *view = sec ? MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+        SetLastError(0xdeadbeef); CHECK(view && !VirtualFree(view, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(view && UnmapViewOfFile(view)); CloseHandle(sec);
+        LONG (WINAPI *nfree)(HANDLE, void **, SIZE_T *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtFreeVirtualMemory");
+        void *b = r + 4096; SIZE_T sz = 0;
+        CHECK(nfree(GetCurrentProcess(), &b, &sz, MEM_RELEASE) == (LONG)0xC000009F);              /* STATUS_FREE_VM_NOT_AT_BASE */
+        b = GetModuleHandleA(NULL);
+        CHECK(nfree(GetCurrentProcess(), &b, &sz, MEM_RELEASE) == (LONG)0xC000000D);
+        b = (void *)0x10000; CHECK(nfree(GetCurrentProcess(), &b, &sz, MEM_RELEASE) == (LONG)0xC00000A0);   /* STATUS_MEMORY_NOT_ALLOCATED */
+        CHECK(r[6 * 4096] == 1);                                                                    /* still there */
         CHECK(VirtualFree(r, 0, MEM_RELEASE));
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree(r, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);   /* released already */
     }
 
     /* section handles keep their access: a read-only duplicate cannot gain write access (Chromium's

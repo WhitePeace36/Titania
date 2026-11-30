@@ -934,8 +934,9 @@ static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *si
 {
     (void)p;
     if (!base || !size) return ST_INVALID_PARAMETER;
-    FN(vf, "kernel32", VirtualFree, BOOL (WINAPI *VirtualFree_t)(void *, SIZE_T, DWORD));
-    return vf(*base, type == 0x8000 /* MEM_RELEASE */ ? 0 : *size, type) ? ST_SUCCESS : (NTSTATUS_)0xC0000045 /* STATUS_INVALID_PAGE_PROTECTION */;
+    extern NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type);   /* kernel32.cpp */
+    /* (bug: every failure was STATUS_INVALID_PAGE_PROTECTION) */
+    return tt_virtual_free(*base, type == 0x8000 /* MEM_RELEASE: the whole allocation */ ? 0 : *size, type);
 }
 static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
 {
