@@ -6,6 +6,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
+#include <nspapi.h>
+#include <svcguid.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -665,6 +668,80 @@ static void blocking_hooks(void)
     CHECK(WSACancelBlockingCall() == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
 }
 
+/* ------------------------------------------------------------------ WsControl, GetAddressByName */
+
+typedef struct { ULONG entity, instance, cls, type, id; } TDI_ID;
+/* WsControl answered every query with ERROR_NOT_SUPPORTED */
+static void ws_control(void)
+{
+    HMODULE w = LoadLibraryA("wsock32.dll");
+    DWORD (WINAPI *pWsControl)(DWORD, DWORD, void *, DWORD *, void *, DWORD *) = (void *)GetProcAddress(w, "WsControl");
+    CHECK(pWsControl != NULL);
+    if (!pWsControl) return;
+    struct { TDI_ID id; ULONG_PTR ctx[16 / sizeof(ULONG_PTR)]; } req = { { 0, 0, 0x100, 0x100, 0 }, { 0 } };
+    DWORD rl = sizeof req;
+    ULONG ents[256]; DWORD el = sizeof ents;
+    CHECK(pWsControl(IPPROTO_TCP, 0, &req, &rl, ents, &el) == 0 && el > 0 && el % 8 == 0);
+    ULONG lo_if = 0; int tcp = 0;
+    for (DWORD i = 0; i < el / 8; i++) {
+        if (ents[2 * i] == 0x400) tcp = 1;
+        if (ents[2 * i] == 0x200 && !lo_if) {
+            /* the first interface: its type, then its MIB row */
+            req.id.entity = 0x200; req.id.instance = ents[2 * i + 1]; req.id.id = 1; req.id.cls = 0x100;
+            ULONG type = 0; DWORD tl = sizeof type;
+            CHECK(pWsControl(IPPROTO_TCP, 0, &req, &rl, &type, &tl) == 0 && type == 0x202 && tl == 4);
+            req.id.cls = 0x200;
+            BYTE row[400]; DWORD rowl = sizeof row;
+            CHECK(pWsControl(IPPROTO_TCP, 0, &req, &rl, row, &rowl) == 0 && rowl >= 92 && *(ULONG *)row == ents[2 * i + 1]);
+            lo_if = ents[2 * i + 1];
+        }
+    }
+    CHECK(tcp && lo_if);
+    /* IP statistics, then the address table */
+    req.id.entity = 0x301; req.id.instance = 0; req.id.id = 1; req.id.cls = 0x200;
+    MIB_IPSTATS st; DWORD sl = sizeof st;
+    CHECK(pWsControl(IPPROTO_TCP, 0, &req, &rl, &st, &sl) == 0 && sl == sizeof st && st.dwDefaultTTL > 0);
+    sl = 8;
+    CHECK(pWsControl(IPPROTO_TCP, 0, &req, &rl, &st, &sl) == ERROR_LOCK_VIOLATION);
+    req.id.id = 0x102;
+    MIB_IPADDRROW ar[32]; DWORD al = sizeof ar;
+    CHECK(pWsControl(IPPROTO_TCP, 0, &req, &rl, ar, &al) == 0 && al >= sizeof ar[0] && al % sizeof ar[0] == 0);
+    int lo = 0;
+    for (DWORD i = 0; i < al / sizeof ar[0]; i++) if (ar[i].dwAddr == htonl(INADDR_LOOPBACK)) lo = 1;
+    CHECK(lo);
+    /* failing cases */
+    DWORD small = 8;
+    CHECK(pWsControl(IPPROTO_TCP, 0, &req, &small, ar, &al) == ERROR_INVALID_ACCESS);
+    req.id.type = 0x200;
+    CHECK(pWsControl(IPPROTO_TCP, 0, &req, &rl, ar, &al) == ERROR_INVALID_PARAMETER);
+    req.id.type = 0x100; req.id.cls = 0x300;
+    CHECK(pWsControl(IPPROTO_TCP, 0, &req, &rl, ar, &al) == ERROR_BAD_ENVIRONMENT);
+}
+
+/* GetAddressByName returned IPv4 addresses only */
+static void address_by_name(void)
+{
+    HMODULE m = LoadLibraryA("mswsock.dll");
+    INT (WINAPI *pGetAddressByNameA)(DWORD, GUID *, char *, int *, DWORD, void *, void *, DWORD *, char *, DWORD *) = (void *)GetProcAddress(m, "GetAddressByNameA");
+    CHECK(pGetAddressByNameA != NULL);
+    if (!pGetAddressByNameA) return;
+    GUID tcp443 = SVCID_TCP(443);
+    char buf[1024]; DWORD len = sizeof buf;
+    CHECK(pGetAddressByNameA(NS_DEFAULT, &tcp443, "::1", NULL, 0, NULL, buf, &len, NULL, NULL) == 1);
+    CSADDR_INFO *ci = (CSADDR_INFO *)buf;
+    CHECK(ci->RemoteAddr.iSockaddrLength == sizeof(struct sockaddr_in6) && ci->LocalAddr.iSockaddrLength == sizeof(struct sockaddr_in6));
+    struct sockaddr_in6 *r = (struct sockaddr_in6 *)ci->RemoteAddr.lpSockaddr;
+    CHECK(r->sin6_family == AF_INET6 && r->sin6_port == htons(443) && IN6_IS_ADDR_LOOPBACK(&r->sin6_addr));
+    CHECK(ci->LocalAddr.lpSockaddr->sa_family == AF_INET6 && ci->iSocketType == SOCK_STREAM);
+    /* RES_SERVICE: the any-addresses of both families to bind */
+    len = sizeof buf;
+    CHECK(pGetAddressByNameA(NS_DEFAULT, &tcp443, NULL, NULL, RES_SERVICE, NULL, buf, &len, NULL, NULL) == 2);
+    CHECK(ci[0].LocalAddr.lpSockaddr->sa_family == AF_INET && ci[1].LocalAddr.lpSockaddr->sa_family == AF_INET6);
+    CHECK(((struct sockaddr_in6 *)ci[1].LocalAddr.lpSockaddr)->sin6_port == htons(443));
+    len = 4;
+    CHECK(pGetAddressByNameA(NS_DEFAULT, &tcp443, "::1", NULL, 0, NULL, buf, &len, NULL, NULL) == SOCKET_ERROR && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == sizeof(CSADDR_INFO) + 2 * sizeof(struct sockaddr_in6));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child_main();
@@ -679,6 +756,8 @@ int main(int argc, char **argv)
     recv_send_msg();
     socket_options();
     blocking_hooks();
+    ws_control();
+    address_by_name();
     WSACleanup();
     if (!fails) printf("SOCKEXT OK\n");
     return fails;

@@ -3080,7 +3080,8 @@ static WINAPI int tt_GetNameByTypeW(const WS_GUID *g, WCHAR *name, DWORD len)   
     return 0;
 }
 /* GetAddressByName: CSADDR_INFO entries (local: the family's any-address, remote: the resolved one)
- * followed by their sockaddrs; RES_SERVICE gives the local addresses to bind instead */
+ * followed by their sockaddrs, IPv4 and IPv6 (bug: IPv4 only); RES_SERVICE gives the local
+ * addresses to bind instead */
 typedef struct { void *lpSockaddr; INT iSockaddrLength; } WS_SOCKET_ADDRESS_;
 typedef struct { WS_SOCKET_ADDRESS_ LocalAddr, RemoteAddr; INT iSocketType, iProtocol; } WS_CSADDR_INFO;
 static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, const int *protos, DWORD res_flags, void *async,
@@ -3096,14 +3097,29 @@ static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, cons
     if (protos) { tcp = udp = false; for (const int *p = protos; *p; p++) { if (*p == IPPROTO_TCP) tcp = true; if (*p == IPPROTO_UDP) udp = true; } }
     if (tcp) kinds.push_back({ SOCK_STREAM, IPPROTO_TCP });
     if (udp) kinds.push_back({ SOCK_DGRAM, IPPROTO_UDP });
-    std::vector<uint32_t> addrs;
-    if (res_flags & 4 /* RES_SERVICE */) addrs.push_back(htonl(INADDR_ANY));
-    else {
-        db_entry e;
-        if (!host_by_name(name, &e)) for (auto &a : e.addrs) { uint32_t v; memcpy(&v, a.data(), 4); addrs.push_back(v); }
+    std::vector<sockaddr_storage> addrs;   /* the remote addresses, port set */
+    auto add = [&](const sockaddr *sa) {
+        sockaddr_storage ss = {}; memcpy(&ss, sa, sa->sa_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in));
+        if (ss.ss_family == AF_INET6) ((sockaddr_in6 *)&ss)->sin6_port = htons(port); else ((sockaddr_in *)&ss)->sin_port = htons(port);
+        for (auto &x : addrs) if (!memcmp(&x, &ss, sizeof ss)) return;
+        addrs.push_back(ss);
+    };
+    if (res_flags & 4 /* RES_SERVICE */) {
+        sockaddr_in a4 = {}; a4.sin_family = AF_INET; add((sockaddr *)&a4);
+        sockaddr_in6 a6 = {}; a6.sin6_family = AF_INET6; add((sockaddr *)&a6);
+    } else {
+        addrinfo h = {}, *res = nullptr;
+        h.ai_family = AF_UNSPEC; h.ai_socktype = SOCK_STREAM;
+        if (!getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res)) {
+            for (int pass = 0; pass < 2; pass++)   /* IPv4 first, then IPv6 */
+                for (addrinfo *a = res; a; a = a->ai_next) if ((a->ai_family == AF_INET) == !pass && (a->ai_family == AF_INET || a->ai_family == AF_INET6)) add(a->ai_addr);
+            freeaddrinfo(res);
+        }
     }
+    auto salen = [](const sockaddr_storage &a) -> size_t { return a.ss_family == AF_INET6 ? 28 : 16; };
     size_t n = addrs.size() * kinds.size();
-    DWORD need = (DWORD)(n * (sizeof(WS_CSADDR_INFO) + 2 * 16));
+    DWORD need = 0;
+    for (auto &a : addrs) need += (DWORD)(kinds.size() * (sizeof(WS_CSADDR_INFO) + 2 * salen(a)));
     if (alen) {   /* no aliases: an empty multi-string */
         DWORD w = walias ? 4 : 2;
         if (*alen >= w && (walias || alias)) memset(walias ? (void *)walias : (void *)alias, 0, w);
@@ -3113,12 +3129,15 @@ static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, cons
     WS_CSADDR_INFO *ci = (WS_CSADDR_INFO *)buf;
     char *sa = (char *)(ci + n);
     size_t i = 0;
-    for (uint32_t a : addrs)
+    for (auto &a : addrs)
         for (auto &k : kinds) {
-            sockaddr_in *loc = (sockaddr_in *)(sa + i * 32), *rem = (sockaddr_in *)(sa + i * 32 + 16);
-            memset(loc, 0, 32); loc->sin_family = AF_INET; rem->sin_family = AF_INET; rem->sin_port = htons(port); rem->sin_addr.s_addr = a;
-            if (res_flags & 4) loc->sin_port = htons(port);
-            ci[i] = { { loc, 16 }, { rem, 16 }, k.first, k.second };
+            int l = (int)salen(a);
+            char *loc = sa, *rem = sa + l; sa += 2 * l;
+            sockaddr_storage any = {}; any.ss_family = a.ss_family;
+            if (res_flags & 4) { if (a.ss_family == AF_INET6) ((sockaddr_in6 *)&any)->sin6_port = htons(port); else ((sockaddr_in *)&any)->sin_port = htons(port); }
+            int ll = l, rl = l;
+            addr_out(&any, (socklen_t)l, loc, &ll); addr_out(&a, (socklen_t)l, rem, &rl);
+            ci[i] = { { loc, l }, { rem, l }, k.first, k.second };
             i++;
         }
     *len = need;
@@ -3141,15 +3160,135 @@ static WINAPI int tt_SetServiceA(DWORD ns, DWORD op, DWORD flags, void *info, vo
 static WINAPI int tt_SetServiceW(DWORD ns, DWORD op, DWORD flags, void *info, void *async, DWORD *status)
 { (void)ns; (void)op; (void)flags; (void)info; (void)async; if (status) *status = 0; set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
 static WINAPI int tt_NPLoadNameSpaces(DWORD *ver, LONG *buf, DWORD *len) { (void)ver; (void)buf; (void)len; return 0; }   /* no name spaces */
-/* WsControl: the Windows 9x TCP/IP query interface; the request checks of Windows, then unsupported */
+/* WsControl: the Windows 9x TCP/IP query interface (WSCNTL_TCPIP_QUERY_INFO with a TDIObjectID):
+ * the entity list, entity types, interface MIB rows, IP/TCP/UDP statistics and the address, route,
+ * ARP and TCP connection tables, all from IP Helper (as winipcfg, route and arp of Windows 9x ask) */
+#define ERROR_INVALID_ACCESS_ 12
+#define ERROR_BAD_ENVIRONMENT_ 10
+#define ERROR_LOCK_VIOLATION_ 33
+#define ERROR_NOT_ENOUGH_MEMORY_ 8
+namespace {
+struct tdi_id { ULONG entity, instance, cls, type, id; };   /* TDIObjectID */
+template <class F> F iphlp(const char *n) { return (F)tt_builtin_lookup("iphlpapi", n); }
+/* an iphlpapi table getter's whole result (DWORD count first), or empty */
+std::vector<char> ip_table(const char *fn, bool order = false)
+{
+    auto get = iphlp<DWORD (WINAPI *)(void *, ULONG *, BOOL)>(fn);
+    std::vector<char> t;
+    ULONG size = 0;
+    for (int tries = 0; tries < 4; tries++) {
+        DWORD r = get(t.empty() ? nullptr : t.data(), &size, order);
+        if (r == 0 && !t.empty()) return t;
+        if (r != ERROR_INSUFFICIENT_BUFFER_) break;
+        t.assign(size, 0);
+    }
+    return {};
+}
+}
 static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *reqlen, void *resp, DWORD *resplen)
 {
-    (void)action; (void)resplen;
     if (proto != IPPROTO_TCP || !req) return ERROR_INVALID_PARAMETER_;
-    if (!reqlen || *reqlen < 24 /* TDIObjectID */) return 12 /* ERROR_INVALID_ACCESS */;
+    if (!reqlen || *reqlen < sizeof(tdi_id)) return ERROR_INVALID_ACCESS_;
     if (!resp) return ERROR_INVALID_PARAMETER_;
-    TT_FIXME("WsControl(action %u) not supported\n", (unsigned)action);
-    return ERROR_NOT_SUPPORTED_;
+    const tdi_id *q = (const tdi_id *)req;
+    if (q->type != 0x100 /* INFO_TYPE_PROVIDER */) return ERROR_INVALID_PARAMETER_;
+    if (action != 0 /* WSCNTL_TCPIP_QUERY_INFO */) return ERROR_NOT_SUPPORTED_;
+    if (q->cls != 0x100 && q->cls != 0x200) return ERROR_BAD_ENVIRONMENT_;   /* INFO_CLASS_GENERIC, INFO_CLASS_PROTOCOL */
+    if (!resplen) return ERROR_BAD_ENVIRONMENT_;
+    bool generic = q->cls == 0x100;
+    auto put = [&](const void *p, size_t n) -> DWORD {
+        if (*resplen < n) return ERROR_LOCK_VIOLATION_;
+        memcpy(resp, p, n); *resplen = (DWORD)n;
+        return 0;
+    };
+    enum { CO_TL = 0x400, CL_TL = 0x401, AT = 0x280, CL_NL = 0x301, IF = 0x200, ER = 0x380 };
+    switch (q->id) {
+    case 0: {   /* ENTITY_LIST_ID: IF and CL_NL per interface; TCP, UDP, ARP and ICMP echo once */
+        if (!generic) return ERROR_BAD_ENVIRONMENT_;
+        std::vector<char> t = ip_table("GetIfTable");
+        if (t.empty()) return ERROR_NOT_ENOUGH_MEMORY_;
+        DWORD n = *(DWORD *)t.data();
+        std::vector<ULONG> e;
+        for (DWORD i = 0; i < n; i++) {
+            DWORD idx; memcpy(&idx, t.data() + 4 + i * 860 + 512, 4);   /* MIB_IFROW.dwIndex */
+            if (!i) { for (ULONG k : { (ULONG)CO_TL, (ULONG)CL_TL, (ULONG)AT, (ULONG)ER }) { e.push_back(k); e.push_back(0); } }
+            e.push_back(CL_NL); e.push_back(idx);
+            e.push_back(IF); e.push_back(idx);
+        }
+        return put(e.data(), e.size() * sizeof(ULONG));
+    }
+    case 1:   /* ENTITY_TYPE_ID, or the entity's statistics */
+        switch (q->entity) {
+        case IF: {
+            if (generic) { ULONG v = 0x202 /* IF_MIB */; return put(&v, 4); }
+            char row[860] = {}; memcpy(row + 512, &q->instance, 4);
+            if (iphlp<DWORD (WINAPI *)(void *)>("GetIfEntry")(row)) return ERROR_INVALID_PARAMETER_;
+            DWORD dl; memcpy(&dl, row + 600, 4);   /* the IFEntry: MIB_IFROW from dwIndex, with dwDescrLen bytes of description */
+            return put(row + 512, 92 + dl);
+        }
+        case AT: {
+            if (generic) { ULONG v = 0x280 /* AT_ARP */; return put(&v, 4); }
+            std::vector<char> t = ip_table("GetIpNetTable");
+            ULONG v[2] = { t.empty() ? 0 : *(ULONG *)t.data(), 0 };
+            if (!t.empty() && v[0]) memcpy(&v[1], t.data() + 4, 4);   /* the first entry's interface */
+            return put(v, sizeof v);
+        }
+        case CL_NL: {
+            if (generic) { ULONG v = 0x303 /* CL_NL_IP */; return put(&v, 4); }
+            DWORD st[23];
+            iphlp<DWORD (WINAPI *)(void *)>("GetIpStatistics")(st);
+            return put(st, sizeof st);
+        }
+        case CL_TL: {
+            if (generic) { ULONG v = 0x403 /* CL_TL_UDP */; return put(&v, 4); }
+            DWORD st[5];
+            iphlp<DWORD (WINAPI *)(void *)>("GetUdpStatistics")(st);
+            return put(st, sizeof st);
+        }
+        case CO_TL: {
+            if (generic) { ULONG v = 0x404 /* CO_TL_TCP */; return put(&v, 4); }
+            DWORD st[15];
+            iphlp<DWORD (WINAPI *)(void *)>("GetTcpStatistics")(st);
+            return put(st, sizeof st);
+        }
+        case ER: { if (generic) { ULONG v = 0x380 /* ER_ICMP */; return put(&v, 4); } return ERROR_BAD_ENVIRONMENT_; }
+        }
+        return ERROR_BAD_ENVIRONMENT_;
+    case 0x101: {   /* IP_MIB_TABLE_ENTRY_ID: route table (IPRouteEntry), ARP table, TCP connections (host-order ports) */
+        if (q->entity == CL_NL) {
+            std::vector<char> t = ip_table("GetIpForwardTable");
+            DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
+            std::vector<ULONG> out(n * 12, 0);
+            for (DWORD i = 0; i < n; i++) {
+                const DWORD *f = (const DWORD *)(t.data() + 4) + i * 14;   /* MIB_IPFORWARDROW */
+                ULONG *o = &out[i * 12];
+                o[0] = f[0]; o[1] = f[4]; o[2] = f[9]; o[6] = f[3]; o[10] = f[1];   /* addr, index, metric, gateway, mask */
+            }
+            return put(out.data(), out.size() * sizeof(ULONG));
+        }
+        if (q->entity == AT) {
+            std::vector<char> t = ip_table("GetIpNetTable");
+            DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
+            return put(t.empty() ? "" : t.data() + 4, n * 24);
+        }
+        if (q->entity == CO_TL) {
+            std::vector<char> t = ip_table("GetTcpTable");
+            DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
+            DWORD *r = t.empty() ? nullptr : (DWORD *)(t.data() + 4);
+            for (DWORD i = 0; i < n; i++) { r[i * 5 + 2] = ntohs((uint16_t)r[i * 5 + 2]); r[i * 5 + 4] = ntohs((uint16_t)r[i * 5 + 4]); }
+            return put(r ? (void *)r : (void *)"", n * 20);
+        }
+        return ERROR_BAD_ENVIRONMENT_;
+    }
+    case 0x102: {   /* IP_MIB_ADDRTABLE_ENTRY_ID: the addresses (MIB_IPADDRROW) */
+        std::vector<char> t = ip_table("GetIpAddrTable");
+        DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
+        if (*resplen < 24) return ERROR_LOCK_VIOLATION_;
+        if (*resplen < n * 24) n = *resplen / 24;   /* what fits */
+        return put(t.empty() ? "" : t.data() + 4, n * 24);
+    }
+    }
+    return ERROR_BAD_ENVIRONMENT_;
 }
 /* PROTOCOL_INFO (EnumProtocols): the catalogue entries with the XP_* flags */
 typedef struct { DWORD dwServiceFlags; INT iAddressFamily, iMaxSockAddr, iMinSockAddr, iSocketType, iProtocol; DWORD dwMessageSize; void *lpProtocol; } WS_PROTOCOL_INFO;
