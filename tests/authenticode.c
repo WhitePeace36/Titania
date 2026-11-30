@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include <mscat.h>
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf(" (error %#lx)\n", GetLastError()); fails++; } } while (0)
@@ -23,6 +24,55 @@ static LONG verify(const WCHAR *path)
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(NULL, &action, &wd);
     return r;
+}
+
+/* the publisher through the provider data of an open WinVerifyTrust state (Chromium's module
+ * verification): WTHelperProvDataFromStateData -> signer -> certificate chain */
+static void provider_data(const WCHAR *path, const WCHAR *want)
+{
+    WINTRUST_FILE_INFO fi = { sizeof fi };
+    fi.pcwszFilePath = path;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA wd = { sizeof wd };
+    wd.dwUIChoice = WTD_UI_NONE; wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi; wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    LONG r = WinVerifyTrust(NULL, &action, &wd);
+    CHECK(r == 0 && wd.hWVTStateData, "verify with state: %#lx", r);
+    CRYPT_PROVIDER_DATA *pd = WTHelperProvDataFromStateData(wd.hWVTStateData);
+    CHECK(pd && pd->csSigners == 1 && pd->pWintrustData == &wd, "provider data");
+    CRYPT_PROVIDER_SGNR *sg = pd ? WTHelperGetProvSignerFromChain(pd, 0, FALSE, 0) : NULL;
+    CHECK(sg && sg->csCertChain >= 1 && sg->psSigner && !strcmp(sg->psSigner->HashAlgorithm.pszObjId, szOID_NIST_sha256), "signer");
+    CRYPT_PROVIDER_CERT *pc = sg ? WTHelperGetProvCertFromChain(sg, 0) : NULL;
+    WCHAR name[256] = L"";
+    CHECK(pc && pc->pCert && CertGetNameStringW(pc->pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, 256) > 1 && !wcscmp(name, want), "signer certificate '%ls'", name);
+    CHECK(!WTHelperGetProvSignerFromChain(pd, 1, FALSE, 0) && !WTHelperGetProvCertFromChain(sg, 99) && !WTHelperGetProvSignerFromChain(pd, 0, TRUE, 0), "out of range");
+    CHECK(!WTHelperProvDataFromStateData((HANDLE)(ULONG_PTR)0x1234), "not a state");
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(NULL, &action, &wd);
+    CHECK(!wd.hWVTStateData, "state closed");
+    /* by handle instead of by path */
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    fi.pcwszFilePath = NULL; fi.hFile = h;
+    wd.dwStateAction = WTD_STATEACTION_IGNORE;
+    r = WinVerifyTrust(NULL, &action, &wd);
+    CHECK(r == 0, "verify by handle: %#lx", r);
+    /* catalogs: the file's hash; no catalog holds it */
+    HCATADMIN cat = NULL;
+    CHECK(CryptCATAdminAcquireContext(&cat, NULL, 0) && cat, "CryptCATAdminAcquireContext");
+    BYTE hash[64]; DWORD hl = 0;
+    SetLastError(0);
+    CHECK(!CryptCATAdminCalcHashFromFileHandle(h, &hl, NULL, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && hl == 20, "hash size %lu", hl);
+    CHECK(CryptCATAdminCalcHashFromFileHandle(h, &hl, hash, 0) && hl == 20, "hash");
+    SetLastError(0);
+    CHECK(!CryptCATAdminCalcHashFromFileHandle(NULL, &hl, hash, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "no file");
+    CHECK(!CryptCATAdminCalcHashFromFileHandle(h, &hl, hash, 1) && GetLastError() == ERROR_INVALID_PARAMETER, "flags");
+    SetLastError(0);
+    CHECK(!CryptCATAdminEnumCatalogFromHash(cat, hash, hl, 0, NULL) && GetLastError() == ERROR_NOT_FOUND, "no catalog");
+    CHECK(!CryptCATAdminReleaseCatalogContext(cat, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "release NULL catalog");
+    CHECK(!CryptCATCatalogInfoFromContext(NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "catalog info");
+    CHECK(CryptCATAdminReleaseContext(cat, 0), "release");
+    CHECK(!CryptCATAdminReleaseContext(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "release NULL");
+    CHECK(!CryptCATAdminAcquireContext(NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "acquire NULL");
+    CloseHandle(h);
 }
 
 /* the usual "who signed this file" code */
@@ -71,6 +121,7 @@ int main(int argc, char **argv)
     CHECK(r == TRUST_E_NOSIGNATURE, "unsigned file: %#lx", r);
     WCHAR name[256] = L"";
     CHECK(signer_name(signed_, name, 256) && !wcscmp(name, want), "signer '%ls'", name);
+    provider_data(signed_, want);
     DWORD enc, content, format; HCERTSTORE st = NULL; HCRYPTMSG msg = NULL;
     CHECK(!CryptQueryObject(CERT_QUERY_OBJECT_FILE, unsigned_, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY, 0,
                             &enc, &content, &format, &st, &msg, NULL), "unsigned file has no embedded signature");

@@ -630,7 +630,9 @@ static WINAPI void tt_GetLocalTime(SYSTEMTIME *st) { struct timespec ts; clock_g
 static WINAPI BOOL tt_FileTimeToSystemTime(const FILETIME *ft, SYSTEMTIME *st)
 {
     uint64_t t = ((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
-    time_t s = (time_t)((t - TICKS_1601_TO_1970) / 10000000ull);
+    /* signed: times before 1970 (bug: an unsigned division made them garbage) */
+    int64_t rel = (int64_t)t - (int64_t)TICKS_1601_TO_1970;
+    time_t s = (time_t)(rel >= 0 ? rel / 10000000 : -((-rel + 9999999) / 10000000));
     struct tm tm; gmtime_r(&s, &tm); tm_to_st(&tm, (int)((t / 10000) % 1000), st);
     return TRUE;
 }

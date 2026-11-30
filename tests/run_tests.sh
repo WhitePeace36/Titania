@@ -119,6 +119,8 @@ run "kernelext with a German user (TITANIA_LOCALE=de-DE: default LCIDs, ConvertD
 run "kernelext with a German user from LC_ALL=de_DE.UTF-8" "NLS DE OK" env -u TITANIA_LOCALE LC_ALL=de_DE.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe nls-de
 run "kernelext from a shell with LANG/LC_TIME=de_AT (no TITANIA_LOCALE)" "KERNELEXT OK" env -u TITANIA_LOCALE -u LC_ALL LANG=de_AT.UTF-8 LC_TIME=de_AT.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
+C32P=$PWD/$B/crypt32-prefix; rm -rf "$C32P"
+run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, properties, find, names, chains, policies, revocation)" "CRYPT32 OK" env TITANIA_PREFIX="$C32P" TITANIA_STRICT=1 ../titania crypt32.exe
 run "security with TITANIA_UAC=1 (filtered administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
 run "msxml (DOMDocument60 on libxml2: parse, XPath, edit, save, errors)" "MSXML OK" env TITANIA_STRICT=1 ../titania msxml.exe

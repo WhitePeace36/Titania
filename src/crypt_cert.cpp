@@ -1,0 +1,949 @@
+/*
+ * crypt32 certificate helpers: names (CertGetNameString), searches (CertFind*InStore, issuer and
+ * subject lookups), comparisons, extensions and key usage, CRL lookups for a certificate,
+ * certificate hashes and signatures (CryptHashCertificate(2), CryptHashPublicKeyInfo,
+ * CryptVerifyCertificateSignature(Ex)) and public key import (CryptImportPublicKeyInfo(Ex/Ex2)).
+ */
+#include "crypt_int.h"
+#include <openssl/rsa.h>
+#include <openssl/ec.h>
+#include <openssl/core_names.h>
+#include <algorithm>
+#include <wctype.h>
+
+using namespace cr;
+
+template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+
+namespace {
+typedef const CERT_CONTEXT *(WINAPI *enum_cert_t)(void *, const CERT_CONTEXT *);
+typedef const CRL_CONTEXT *(WINAPI *enum_crl_t)(void *, const CRL_CONTEXT *);
+typedef const CTL_CONTEXT *(WINAPI *enum_ctl_t)(void *, const CTL_CONTEXT *);
+typedef BOOL (WINAPI *getprop_t)(const void *, DWORD, void *, DWORD *);
+enum_cert_t enum_certs() { static enum_cert_t f; if (!f) f = api<enum_cert_t>("crypt32", "CertEnumCertificatesInStore"); return f; }
+bool get_prop(const CERT_CONTEXT *c, DWORD id, std::vector<BYTE> &v) { return cert_get_prop(c, id, v); }
+bool blob_eq(const BLOB &a, const BLOB &b) { return a.cbData == b.cbData && (!a.cbData || !memcmp(a.pbData, b.pbData, a.cbData)); }
+const EXT *find_ext(const CERT_INFO *ci, const char *oid)
+{
+    for (DWORD i = 0; i < ci->cExtension; i++) if (ci->rgExtension[i].pszObjId && !strcmp(ci->rgExtension[i].pszObjId, oid)) return &ci->rgExtension[i];
+    return nullptr;
+}
+template <class T> T *decode_ext(const EXT *e, int type, DWORD *err) { return e ? (T *)decode_alloc(x509_type(type), e->Value.pbData, e->Value.cbData, err) : nullptr; }
+/* serial numbers compare as integers: little-endian, ignoring high (sign) zero bytes */
+bool int_eq(const BLOB &a, const BLOB &b)
+{
+    DWORD na = a.cbData, nb = b.cbData;
+    while (na && !a.pbData[na - 1]) na--;
+    while (nb && !b.pbData[nb - 1]) nb--;
+    return na == nb && (!na || !memcmp(a.pbData, b.pbData, na));
+}
+} // namespace
+
+/* ================================================================== comparisons, time, extensions */
+static WINAPI BOOL tt_CertCompareIntegerBlob(const BLOB *a, const BLOB *b) { return a && b && int_eq(*a, *b); }
+static WINAPI BOOL tt_CertCompareCertificate(DWORD enc, const CERT_INFO *a, const CERT_INFO *b)
+{
+    (void)enc;
+    return a && b && blob_eq(a->Issuer, b->Issuer) && int_eq(a->SerialNumber, b->SerialNumber);
+}
+static WINAPI BOOL tt_CertCompareCertificateName(DWORD enc, const BLOB *a, const BLOB *b) { (void)enc; return a && b && blob_eq(*a, *b); }
+static WINAPI BOOL tt_CertComparePublicKeyInfo(DWORD enc, const SPKI *a, const SPKI *b)
+{
+    (void)enc;
+    if (!a || !b) return FALSE;
+    if (!a->Algorithm.pszObjId || !b->Algorithm.pszObjId) return FALSE;
+    /* RSA keys compare by their value (Windows ignores encoding differences of the same key) */
+    if (!strcmp(a->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && !strcmp(b->Algorithm.pszObjId, "1.2.840.113549.1.1.1")) {
+        DWORD e1, e2, s1 = 0, s2 = 0;
+        BYTE *k1 = (BYTE *)decode_alloc(x509_type(19), a->PublicKey.pbData, a->PublicKey.cbData, &e1, &s1);
+        BYTE *k2 = (BYTE *)decode_alloc(x509_type(19), b->PublicKey.pbData, b->PublicKey.cbData, &e2, &s2);
+        bool eq = k1 && k2 && s1 == s2 && !memcmp(k1, k2, s1);
+        if (k1) tt_heap_free(k1);
+        if (k2) tt_heap_free(k2);
+        if (k1 || k2) return eq;
+    }
+    return a->PublicKey.cbData == b->PublicKey.cbData && a->PublicKey.cUnusedBits == b->PublicKey.cUnusedBits &&
+           !memcmp(a->PublicKey.pbData, b->PublicKey.pbData, a->PublicKey.cbData);
+}
+static WINAPI DWORD tt_CertGetPublicKeyLength(DWORD enc, const SPKI *k)
+{
+    if ((enc & 0xFFFF) != 1) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
+    if (!k) { tt_set_last_error(E_INVALIDARG_); return 0; }
+    EVP_PKEY *p = pkey_from_spki(k);
+    if (!p) { tt_set_last_error(NTE_BAD_ALGID_); return 0; }
+    DWORD bits = (DWORD)EVP_PKEY_get_bits(p);
+    EVP_PKEY_free(p);
+    return bits;
+}
+static WINAPI LONG tt_CertVerifyTimeValidity(const FT *t, const CERT_INFO *i)
+{
+    uint64_t now = t ? ft64(*t) : now_ft();
+    if (now < ft64(i->NotBefore)) return -1;
+    if (now > ft64(i->NotAfter)) return 1;
+    return 0;
+}
+static WINAPI LONG tt_CertVerifyCRLTimeValidity(const FT *t, const CRL_INFO *i)
+{
+    uint64_t now = t ? ft64(*t) : now_ft();
+    if (now < ft64(i->ThisUpdate)) return -1;
+    if (ft64(i->NextUpdate) && now > ft64(i->NextUpdate)) return 1;
+    return 0;
+}
+static WINAPI BOOL tt_CertVerifyValidityNesting(const CERT_INFO *s, const CERT_INFO *i)
+{
+    return tt_CertVerifyTimeValidity(&s->NotBefore, i) == 0 && tt_CertVerifyTimeValidity(&s->NotAfter, i) == 0;
+}
+static WINAPI EXT *tt_CertFindExtension(const char *oid, DWORD n, EXT *exts)
+{
+    if (!oid || (n && !exts)) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
+    for (DWORD i = 0; i < n; i++) if (exts[i].pszObjId && !strcmp(exts[i].pszObjId, oid)) return &exts[i];
+    tt_set_last_error(E_NOT_FOUND);
+    return nullptr;
+}
+static WINAPI ATTR *tt_CertFindAttribute(const char *oid, DWORD n, ATTR *a)
+{
+    if (!oid || (n && !a)) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
+    for (DWORD i = 0; i < n; i++) if (a[i].pszObjId && !strcmp(a[i].pszObjId, oid)) return &a[i];
+    tt_set_last_error(E_NOT_FOUND);
+    return nullptr;
+}
+static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
+{
+    if (!oid || !ni) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
+    for (DWORD i = 0; i < ni->cRDN; i++)
+        for (DWORD k = 0; k < ni->rgRDN[i].cRDNAttr; k++)
+            if (ni->rgRDN[i].rgRDNAttr[k].pszObjId && !strcmp(ni->rgRDN[i].rgRDNAttr[k].pszObjId, oid)) return &ni->rgRDN[i].rgRDNAttr[k];
+    tt_set_last_error(E_NOT_FOUND);
+    return nullptr;
+}
+/* CertIsRDNAttrsInCertificateName: every attribute of the RDN is in the name (CERT_UNICODE_IS_RDN_ATTRS_FLAG: values are UTF-16) */
+static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, const BLOB *name, const RDN *rdn)
+{
+    if ((enc & 0xFFFF) != 1 || !name || !rdn) return fail(E_INVALIDARG_);
+    bool unicode = flags & 1, nocase = flags & 2;
+    DWORD err;
+    NAME_INFO *ni = (NAME_INFO *)decode_alloc(x509_type(unicode ? 20 : 7), name->pbData, name->cbData, &err);
+    if (!ni) return fail(err);
+    bool all = true;
+    for (DWORD k = 0; k < rdn->cRDNAttr && all; k++) {
+        const RDN_ATTR &want = rdn->rgRDNAttr[k];
+        bool found = false;
+        for (DWORD i = 0; i < ni->cRDN && !found; i++)
+            for (DWORD j = 0; j < ni->rgRDN[i].cRDNAttr && !found; j++) {
+                const RDN_ATTR &have = ni->rgRDN[i].rgRDNAttr[j];
+                if (want.pszObjId && strcmp(want.pszObjId, have.pszObjId)) continue;
+                if (want.dwValueType && want.dwValueType != have.dwValueType) continue;
+                size_t wn = want.Value.cbData;
+                if (unicode && !wn && want.Value.pbData) { const WCHAR *w = (const WCHAR *)want.Value.pbData; while (w[wn / 2]) wn += 2; }
+                if (wn != have.Value.cbData) continue;
+                bool eq = true;
+                for (size_t b = 0; b < wn && eq; b++) {
+                    BYTE x = want.Value.pbData[b], y = have.Value.pbData[b];
+                    eq = nocase ? tolower(x) == tolower(y) : x == y;
+                }
+                found = eq;
+            }
+        all = found;
+    }
+    tt_heap_free(ni);
+    if (!all) return fail(E_NO_MATCH);
+    return TRUE;
+}
+
+/* ---- key usage ---- */
+static WINAPI BOOL tt_CertGetIntendedKeyUsage(DWORD enc, const CERT_INFO *ci, BYTE *usage, DWORD n)
+{
+    if ((enc & 0xFFFF) != 1 || !ci) return fail(E_INVALIDARG_);
+    if (usage && n) memset(usage, 0, n);
+    const EXT *e = find_ext(ci, "2.5.29.15");
+    if (!e) { tt_set_last_error(0); return FALSE; }
+    DWORD err;
+    BITBLOB *b = decode_ext<BITBLOB>(e, 14, &err);
+    if (!b) return fail(err);
+    if (usage) memcpy(usage, b->pbData, std::min<DWORD>(n, b->cbData));
+    tt_heap_free(b);
+    return TRUE;
+}
+namespace {
+/* the EKU extension (or the legacy CTL usage of the property) */
+bool eku_ext(const CERT_CONTEXT *c, std::vector<std::string> &out, bool *present)
+{
+    *present = false;
+    const EXT *e = find_ext(c->pCertInfo, "2.5.29.37");
+    if (!e) return true;
+    DWORD err;
+    USAGE *u = decode_ext<USAGE>(e, 36, &err);
+    if (!u) { tt_set_last_error(err); return false; }
+    *present = true;
+    for (DWORD i = 0; i < u->cUsageIdentifier; i++) out.push_back(u->rgpszUsageIdentifier[i]);
+    tt_heap_free(u);
+    return true;
+}
+bool eku_prop(const CERT_CONTEXT *c, std::vector<std::string> &out, bool *present)
+{
+    std::vector<BYTE> v;
+    *present = false;
+    if (!get_prop(c, 9 /* CERT_ENHKEY_USAGE_PROP_ID */, v)) return true;
+    DWORD err;
+    USAGE *u = (USAGE *)decode_alloc(x509_type(36), v.data(), v.size(), &err);
+    if (!u) return true;
+    *present = true;
+    for (DWORD i = 0; i < u->cUsageIdentifier; i++) out.push_back(u->rgpszUsageIdentifier[i]);
+    tt_heap_free(u);
+    return true;
+}
+BOOL usage_out(const std::vector<std::string> &ids, void *out, DWORD *len)
+{
+    return fill_out(out, len, [&](packer &pk) {
+        USAGE *u = pk.alloc<USAGE>();
+        char **arr = ids.empty() ? nullptr : pk.alloc<char *>(ids.size());
+        if (u) { u->cUsageIdentifier = (DWORD)ids.size(); u->rgpszUsageIdentifier = arr; }
+        for (size_t i = 0; i < ids.size(); i++) { char *s = pk.str(ids[i]); if (arr) arr[i] = s; }
+        return pk.pos;
+    });
+}
+}
+/* CertGetEnhancedKeyUsage: the extension, the property, or their intersection; no usage at all ->
+ * cUsageIdentifier 0 and CRYPT_E_NOT_FOUND as last error (valid for every usage) */
+static WINAPI BOOL tt_CertGetEnhancedKeyUsage(const CERT_CONTEXT *c, DWORD flags, void *out, DWORD *len)
+{
+    if (!c || !len) return fail(E_INVALIDARG_);
+    std::vector<std::string> ext, prop;
+    bool has_ext = false, has_prop = false;
+    if (!(flags & 4 /* CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG */) && !eku_ext(c, ext, &has_ext)) return FALSE;
+    if (!(flags & 2 /* CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG */)) eku_prop(c, prop, &has_prop);
+    std::vector<std::string> ids;
+    if (has_ext && has_prop) { for (auto &x : ext) if (std::find(prop.begin(), prop.end(), x) != prop.end()) ids.push_back(x); }
+    else if (has_ext) ids = ext;
+    else if (has_prop) ids = prop;
+    if (!usage_out(ids, out, len)) return FALSE;
+    tt_set_last_error(has_ext || has_prop ? (ids.empty() ? (DWORD)E_NOT_FOUND : 0) : (DWORD)E_NOT_FOUND);
+    return TRUE;
+}
+static WINAPI BOOL tt_CertSetEnhancedKeyUsage(const CERT_CONTEXT *c, const USAGE *u)
+{
+    typedef BOOL (WINAPI *set_t)(const CERT_CONTEXT *, DWORD, DWORD, const void *);
+    if (!c) return fail(E_INVALIDARG_);
+    if (!u) return api<set_t>("crypt32", "CertSetCertificateContextProperty")(c, 9, 0, nullptr);
+    std::vector<BYTE> d; DWORD err;
+    if (!encode(x509_type(36), u, d, &err)) return fail(err);
+    BLOB b = { (DWORD)d.size(), d.data() };
+    return api<set_t>("crypt32", "CertSetCertificateContextProperty")(c, 9, 0, &b);
+}
+static BOOL change_eku(const CERT_CONTEXT *c, const char *oid, bool add)
+{
+    if (!c || !oid) return fail(E_INVALIDARG_);
+    std::vector<std::string> ids; bool present;
+    eku_prop(c, ids, &present);
+    auto it = std::find(ids.begin(), ids.end(), oid);
+    if (add) { if (it != ids.end()) return TRUE; ids.push_back(oid); }
+    else { if (it == ids.end()) return TRUE; ids.erase(it); }
+    std::vector<char *> p; for (auto &s : ids) p.push_back((char *)s.c_str());
+    USAGE u = { (DWORD)p.size(), p.data() };
+    return tt_CertSetEnhancedKeyUsage(c, &u);
+}
+static WINAPI BOOL tt_CertAddEnhancedKeyUsageIdentifier(const CERT_CONTEXT *c, const char *oid) { return change_eku(c, oid, true); }
+static WINAPI BOOL tt_CertRemoveEnhancedKeyUsageIdentifier(const CERT_CONTEXT *c, const char *oid) { return change_eku(c, oid, false); }
+/* CertGetValidUsages: the usages all the certificates allow; -1 when every usage is allowed */
+static WINAPI BOOL tt_CertGetValidUsages(DWORD n, const CERT_CONTEXT **certs, int *count, char **oids, DWORD *len)
+{
+    if (!count || !len) return fail(E_INVALIDARG_);
+    bool all = true;
+    std::vector<std::string> set;
+    for (DWORD i = 0; i < n; i++) {
+        DWORD sz = 0;
+        if (!tt_CertGetEnhancedKeyUsage(certs[i], 0, nullptr, &sz)) continue;
+        std::vector<BYTE> buf(sz);
+        if (!tt_CertGetEnhancedKeyUsage(certs[i], 0, buf.data(), &sz)) continue;
+        USAGE *u = (USAGE *)buf.data();
+        if (!u->cUsageIdentifier && tt_get_last_error() == E_NOT_FOUND) continue;   /* all usages */
+        std::vector<std::string> mine(u->rgpszUsageIdentifier, u->rgpszUsageIdentifier + u->cUsageIdentifier);
+        if (all) { set = mine; all = false; }
+        else { std::vector<std::string> keep; for (auto &x : set) if (std::find(mine.begin(), mine.end(), x) != mine.end()) keep.push_back(x); set = keep; }
+    }
+    if (all) { *count = -1; *len = 0; return TRUE; }
+    size_t need = set.size() * sizeof(char *);
+    for (auto &s : set) need += s.size() + 1;
+    *count = (int)set.size();
+    if (!oids) { *len = (DWORD)need; return TRUE; }
+    if (*len < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
+    char *p = (char *)(oids + set.size());
+    for (size_t i = 0; i < set.size(); i++) { oids[i] = p; memcpy(p, set[i].c_str(), set[i].size() + 1); p += set[i].size() + 1; }
+    *len = (DWORD)need;
+    return TRUE;
+}
+
+/* ================================================================== names */
+namespace {
+const ALT_INFO *alt_names(const CERT_CONTEXT *c, bool issuer, void **free_me)
+{
+    *free_me = nullptr;
+    const EXT *e = find_ext(c->pCertInfo, issuer ? "2.5.29.18" : "2.5.29.17");
+    if (!e) e = find_ext(c->pCertInfo, issuer ? "2.5.29.8" : "2.5.29.7");
+    DWORD err;
+    ALT_INFO *a = decode_ext<ALT_INFO>(e, 12, &err);
+    *free_me = a;
+    return a;
+}
+std::vector<WCHAR> attr_value(const BLOB &name, const char *oid)
+{
+    DWORD err;
+    NAME_INFO *ni = (NAME_INFO *)decode_alloc(x509_type(20), name.pbData, name.cbData, &err);
+    std::vector<WCHAR> v;
+    if (!ni) return v;
+    /* the last (most specific) RDN with that attribute, as Windows picks the CN */
+    for (DWORD i = ni->cRDN; i > 0 && v.empty(); i--)
+        for (DWORD k = 0; k < ni->rgRDN[i - 1].cRDNAttr; k++)
+            if (!strcmp(ni->rgRDN[i - 1].rgRDNAttr[k].pszObjId, oid)) {
+                const WCHAR *w = (const WCHAR *)ni->rgRDN[i - 1].rgRDNAttr[k].Value.pbData;
+                v.assign(w, w + ni->rgRDN[i - 1].rgRDNAttr[k].Value.cbData / 2);
+                break;
+            }
+    tt_heap_free(ni);
+    return v;
+}
+std::vector<WCHAR> first_attr(const BLOB &name)
+{
+    DWORD err;
+    NAME_INFO *ni = (NAME_INFO *)decode_alloc(x509_type(20), name.pbData, name.cbData, &err);
+    std::vector<WCHAR> v;
+    if (ni && ni->cRDN && ni->rgRDN[0].cRDNAttr) { const RDN_ATTR &a = ni->rgRDN[0].rgRDNAttr[0]; v.assign((const WCHAR *)a.Value.pbData, (const WCHAR *)a.Value.pbData + a.Value.cbData / 2); }
+    if (ni) tt_heap_free(ni);
+    return v;
+}
+void wcat(std::vector<WCHAR> &o, const WCHAR *w) { while (w && *w) o.push_back(*w++); }
+/* the name per CertGetNameString's type; multi: NUL-separated list (CERT_NAME_SEARCH_ALL_NAMES_FLAG) */
+std::vector<WCHAR> get_name(const CERT_CONTEXT *c, DWORD type, DWORD flags, void *para, bool *multi)
+{
+    bool issuer = flags & 1;
+    const BLOB &name = issuer ? c->pCertInfo->Issuer : c->pCertInfo->Subject;
+    std::vector<WCHAR> out;
+    void *fa;
+    *multi = false;
+    switch (type) {
+    case 1: {   /* CERT_NAME_EMAIL_TYPE */
+        const ALT_INFO *a = alt_names(c, issuer, &fa);
+        for (DWORD i = 0; a && i < a->cAltEntry && out.empty(); i++) if (a->rgAltEntry[i].dwAltNameChoice == 2) wcat(out, a->rgAltEntry[i].pwsz);
+        if (fa) tt_heap_free(fa);
+        if (out.empty()) out = attr_value(name, "1.2.840.113549.1.9.1");
+        break;
+    }
+    case 2: { DWORD st = para ? *(DWORD *)para : 1; out = name_to_str(name, st); break; }   /* RDN */
+    case 3: if (para) out = attr_value(name, (const char *)para); break;                  /* ATTR */
+    case 5: if (!issuer) {                                                                /* FRIENDLY_DISPLAY */
+        std::vector<BYTE> v;
+        if (get_prop(c, 11, v) && v.size() >= 2) { const WCHAR *w = (const WCHAR *)v.data(); size_t n = 0; while (n < v.size() / 2 && w[n]) n++; out.assign(w, w + n); break; }
+    }
+    /* fall through */
+    case 4: {   /* SIMPLE_DISPLAY: CN, OU, O, the first attribute, the e-mail address */
+        static const char *const order[] = { "2.5.4.3", "2.5.4.11", "2.5.4.10" };
+        for (const char *o : order) if (out.empty()) out = attr_value(name, o);
+        if (out.empty()) out = first_attr(name);
+        if (out.empty()) {
+            const ALT_INFO *a = alt_names(c, issuer, &fa);
+            for (DWORD i = 0; a && i < a->cAltEntry && out.empty(); i++) if (a->rgAltEntry[i].dwAltNameChoice == 2) wcat(out, a->rgAltEntry[i].pwsz);
+            if (fa) tt_heap_free(fa);
+        }
+        break;
+    }
+    case 6: {   /* DNS: the alternative names' DNS entries, else the CN */
+        const ALT_INFO *a = alt_names(c, issuer, &fa);
+        bool all = flags & 2;
+        for (DWORD i = 0; a && i < a->cAltEntry; i++) if (a->rgAltEntry[i].dwAltNameChoice == 3) {
+            if (!out.empty() && !all) break;
+            if (!out.empty()) out.push_back(0);
+            wcat(out, a->rgAltEntry[i].pwsz);
+        }
+        if (fa) tt_heap_free(fa);
+        if (out.empty()) out = attr_value(name, "2.5.4.3");
+        *multi = all;
+        break;
+    }
+    case 7: {   /* URL */
+        const ALT_INFO *a = alt_names(c, issuer, &fa);
+        for (DWORD i = 0; a && i < a->cAltEntry && out.empty(); i++) if (a->rgAltEntry[i].dwAltNameChoice == 7) wcat(out, a->rgAltEntry[i].pwsz);
+        if (fa) tt_heap_free(fa);
+        break;
+    }
+    case 8: {   /* UPN: otherName szOID_NT_PRINCIPAL_NAME */
+        const ALT_INFO *a = alt_names(c, issuer, &fa);
+        for (DWORD i = 0; a && i < a->cAltEntry && out.empty(); i++)
+            if (a->rgAltEntry[i].dwAltNameChoice == 1 && a->rgAltEntry[i].pOtherName && !strcmp(a->rgAltEntry[i].pOtherName->pszObjId, "1.3.6.1.4.1.311.20.2.3")) {
+                tlv t; DWORD e;
+                if (der_read(a->rgAltEntry[i].pOtherName->Value.pbData, a->rgAltEntry[i].pOtherName->Value.cbData, t, &e)) { std::vector<WCHAR> w = u2w(std::string((const char *)t.v, t.len)); w.pop_back(); out = w; }
+            }
+        if (fa) tt_heap_free(fa);
+        break;
+    }
+    default: break;
+    }
+    return out;
+}
+}
+static WINAPI DWORD tt_CertGetNameStringW(const CERT_CONTEXT *c, DWORD type, DWORD flags, void *para, WCHAR *out, DWORD cch)
+{
+    bool multi = false;
+    std::vector<WCHAR> s = c ? get_name(c, type, flags, para, &multi) : std::vector<WCHAR>();
+    s.push_back(0);
+    if (multi) s.push_back(0);   /* a multi-string ends with two NULs */
+    DWORD n = (DWORD)s.size();
+    if (!out || !cch) return n;
+    if (n > cch) { n = cch; s[n - 1] = 0; if (multi && n >= 2) s[n - 2] = 0; }
+    memcpy(out, s.data(), n * 2);
+    return n;
+}
+static WINAPI DWORD tt_CertGetNameStringA(const CERT_CONTEXT *c, DWORD type, DWORD flags, void *para, char *out, DWORD cch)
+{
+    bool multi = false;
+    std::vector<WCHAR> w = c ? get_name(c, type, flags, para, &multi) : std::vector<WCHAR>();
+    std::string a;
+    size_t st = 0;
+    for (size_t i = 0; i <= w.size(); i++) if (i == w.size() || !w[i]) {
+        std::vector<WCHAR> part(w.begin() + (long)st, w.begin() + (long)i); part.push_back(0);
+        a += w2u(part.data()); if (i < w.size()) a += '\0';
+        st = i + 1;
+    }
+    a += '\0';
+    if (multi) a += '\0';
+    DWORD n = (DWORD)a.size();
+    if (!out || !cch) return n;
+    if (n > cch) { n = cch; a[n - 1] = 0; }
+    memcpy(out, a.data(), n);
+    return n;
+}
+
+/* ================================================================== signatures and hashes */
+namespace cr {
+EVP_PKEY *pkey_from_spki(const SPKI *spki)
+{
+    std::vector<BYTE> der; DWORD err;
+    if (!spki || !encode(x509_type(8), spki, der, &err)) return nullptr;
+    const unsigned char *p = der.data();
+    return d2i_PUBKEY(NULL, &p, (long)der.size());
+}
+bool spki_of_pkey(EVP_PKEY *k, std::vector<BYTE> &der)
+{
+    unsigned char *b = NULL; int l = i2d_PUBKEY(k, &b);
+    if (l <= 0) return false;
+    der.assign(b, b + l); OPENSSL_free(b);
+    return true;
+}
+}
+namespace {
+/* verify the signature of a signed structure (certificate, CRL, request): SEQUENCE { tbs, alg, BIT STRING } */
+bool verify_signed(const BYTE *d, size_t n, EVP_PKEY *key, DWORD *err)
+{
+    tlv t, tbs, alg, sig;
+    if (!der_read(d, n, t, err) || t.tag != 0x30) { if (!*err) *err = E_ASN1_BADTAG; return false; }
+    der_reader r(t.v, t.len);
+    if (!r.next(tbs) || !r.expect(0x30, alg) || !r.expect(0x03, sig) || !sig.len) { *err = r.err ? r.err : E_ASN1_BADTAG; return false; }
+    der_reader ra(alg.v, alg.len); tlv oid, params;
+    if (!ra.expect(0x06, oid)) { *err = ra.err; return false; }
+    std::string o = oid_decode(oid.v, oid.len);
+    bool have_params = ra.more() && ra.next(params);
+    const EVP_MD *md = md_of_oid(o.c_str());
+    bool pss = o == "1.2.840.113549.1.1.10";
+    int saltlen = 20;
+    if (pss) {   /* RSASSA-PSS-params: [0] hashAlgorithm, [1] maskGen, [2] saltLength */
+        md = EVP_sha1();
+        if (have_params && params.tag == 0x30) {
+            der_reader rp(params.v, params.len); tlv x;
+            while (rp.more() && rp.next(x)) {
+                der_reader ri(x.v, x.len); tlv in;
+                if (x.tag == 0xA0 && ri.expect(0x30, in)) { der_reader rh(in.v, in.len); tlv ho; if (rh.expect(0x06, ho)) { std::string hs = oid_decode(ho.v, ho.len); if (const EVP_MD *m = md_of_oid(hs.c_str())) md = m; } }
+                else if (x.tag == 0xA2 && ri.expect(0x02, in) && in.len <= 4) { saltlen = 0; for (size_t i = 0; i < in.len; i++) saltlen = saltlen << 8 | in.v[i]; }
+            }
+        }
+    } else if (o == "1.3.101.112") md = nullptr;   /* Ed25519: no separate digest */
+    else if (!md) { *err = NTE_BAD_ALGID_; return false; }
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    EVP_PKEY_CTX *pctx = nullptr;
+    bool ok = EVP_DigestVerifyInit(ctx, &pctx, md, NULL, key) == 1;
+    if (ok && pss) ok = EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1 && EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, saltlen) == 1;
+    ok = ok && EVP_DigestVerify(ctx, sig.v + 1, sig.len - 1, tbs.start, tbs.total) == 1;
+    EVP_MD_CTX_free(ctx);
+    if (!ok) *err = NTE_BAD_SIGNATURE_;
+    return ok;
+}
+}
+namespace cr {
+bool verify_signed_blob(const BYTE *d, size_t n, const SPKI *issuer_key, DWORD *err)
+{
+    EVP_PKEY *k = pkey_from_spki(issuer_key);
+    if (!k) { *err = NTE_BAD_ALGID_; return false; }
+    bool ok = verify_signed(d, n, k, err);
+    EVP_PKEY_free(k);
+    return ok;
+}
+}
+/* CryptVerifyCertificateSignatureEx: subject a blob, certificate or CRL; issuer a public key or certificate */
+static WINAPI BOOL tt_CryptVerifyCertificateSignatureEx(ULONG_PTR prov, DWORD enc, DWORD stype, void *subject, DWORD itype, void *issuer, DWORD flags, void *extra)
+{
+    (void)prov; (void)flags; (void)extra;
+    const BYTE *d = nullptr; DWORD n = 0;
+    switch (stype) {
+    case 1: { const BLOB *b = (const BLOB *)subject; if (!b) return fail(E_INVALIDARG_); d = b->pbData; n = b->cbData; break; }   /* SUBJECT_BLOB */
+    case 2: { const CERT_CONTEXT *c = (const CERT_CONTEXT *)subject; if (!c) return fail(E_INVALIDARG_); d = c->pbCertEncoded; n = c->cbCertEncoded; break; }
+    case 3: { const CRL_CONTEXT *c = (const CRL_CONTEXT *)subject; if (!c) return fail(E_INVALIDARG_); d = c->pbCrlEncoded; n = c->cbCrlEncoded; break; }
+    default: return fail(E_INVALIDARG_);
+    }
+    if ((enc & 0xFFFF) != 1 && enc) return fail(E_INVALIDARG_);
+    const SPKI *key = nullptr;
+    switch (itype) {
+    case 1: key = (const SPKI *)issuer; break;                                            /* ISSUER_PUBKEY */
+    case 2: if (issuer) key = &((const CERT_CONTEXT *)issuer)->pCertInfo->SubjectPublicKeyInfo; break;   /* ISSUER_CERT */
+    case 3: return fail(E_NOTIMPL_);                                                       /* ISSUER_CHAIN */
+    case 4: return fail(E_INVALIDARG_);                                                    /* ISSUER_NULL */
+    default: return fail(E_INVALIDARG_);
+    }
+    if (!key) return fail(E_INVALIDARG_);
+    DWORD err = 0;
+    if (!verify_signed_blob(d, n, key, &err)) return fail(err);
+    return TRUE;
+}
+static WINAPI BOOL tt_CryptVerifyCertificateSignature(ULONG_PTR prov, DWORD enc, const BYTE *d, DWORD n, const SPKI *key)
+{
+    BLOB b = { n, (BYTE *)d };
+    return tt_CryptVerifyCertificateSignatureEx(prov, enc, 1, &b, 1, (void *)key, 0, nullptr);
+}
+static BOOL hash_out(const EVP_MD *md, const BYTE *d, size_t n, BYTE *out, DWORD *len)
+{
+    if (!len) return fail(E_INVALIDARG_);
+    BYTE h[EVP_MAX_MD_SIZE]; unsigned l = 0;
+    if (!md || EVP_Digest(d, n, h, &l, md, NULL) != 1) return fail(NTE_BAD_ALGID_);
+    return put_bytes(h, l, out, len);
+}
+static WINAPI BOOL tt_CryptHashCertificate(ULONG_PTR prov, DWORD algid, DWORD flags, const BYTE *d, DWORD n, BYTE *out, DWORD *len)
+{
+    (void)prov; (void)flags;
+    return hash_out(md_of_algid(algid ? algid : 0x8004), d, n, out, len);
+}
+static WINAPI BOOL tt_CryptHashCertificate2(const WCHAR *alg, DWORD flags, void *res, const BYTE *d, DWORD n, BYTE *out, DWORD *len)
+{
+    (void)flags; (void)res;
+    if (!alg) return fail(E_INVALIDARG_);
+    std::string a = w2u(alg);
+    const EVP_MD *md = !strcasecmp(a.c_str(), "SHA1") ? EVP_sha1() : !strcasecmp(a.c_str(), "SHA256") ? EVP_sha256() : !strcasecmp(a.c_str(), "SHA384") ? EVP_sha384() :
+                       !strcasecmp(a.c_str(), "SHA512") ? EVP_sha512() : !strcasecmp(a.c_str(), "MD5") ? EVP_md5() : nullptr;
+    if (!md) return fail(0xC0000225 /* STATUS_NOT_FOUND, as Windows passes it on */);
+    return hash_out(md, d, n, out, len);
+}
+static WINAPI BOOL tt_CryptHashPublicKeyInfo(ULONG_PTR prov, DWORD algid, DWORD flags, DWORD enc, const SPKI *spki, BYTE *out, DWORD *len)
+{
+    (void)prov; (void)flags;
+    if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
+    if (!spki || !len) return fail(E_INVALIDARG_);
+    std::vector<BYTE> der; DWORD err;
+    if (!encode(x509_type(8), spki, der, &err)) return fail(err);
+    return hash_out(md_of_algid(algid ? algid : 0x8004), der.data(), der.size(), out, len);
+}
+/* CryptHashToBeSigned: the to-be-signed part of a signed structure, SHA-1 (Windows' default hash) */
+static WINAPI BOOL tt_CryptHashToBeSigned(ULONG_PTR prov, DWORD enc, const BYTE *d, DWORD n, BYTE *out, DWORD *len)
+{
+    (void)prov;
+    if ((enc & 0xFFFF) != 1 || !d || !len) return fail(E_INVALIDARG_);
+    tlv t, tbs; DWORD err;
+    if (!der_read(d, n, t, &err)) return fail(err);
+    der_reader r(t.v, t.len);
+    if (!r.next(tbs)) return fail(r.err);
+    return hash_out(EVP_sha1(), tbs.start, tbs.total, out, len);
+}
+
+/* ---- public key import ---- */
+static WINAPI BOOL tt_CryptImportPublicKeyInfoEx(ULONG_PTR prov, DWORD enc, const SPKI *spki, DWORD algid, DWORD flags, void *aux, ULONG_PTR *key)
+{
+    (void)flags; (void)aux;
+    if (!prov || !spki || !key) return fail(E_INVALIDARG_);
+    if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
+    if (!spki->Algorithm.pszObjId || (strcmp(spki->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && strcmp(spki->Algorithm.pszObjId, "1.2.840.113549.1.1.10")))
+        return fail(ERROR_FILE_NOT_FOUND);
+    DWORD err, size = 0;
+    BYTE *blob = (BYTE *)decode_alloc(x509_type(19), spki->PublicKey.pbData, spki->PublicKey.cbData, &err, &size);
+    if (!blob) return fail(err);
+    if (algid) memcpy(blob + 4, &algid, 4);
+    typedef BOOL (WINAPI *import_t)(ULONG_PTR, const BYTE *, DWORD, ULONG_PTR, DWORD, ULONG_PTR *);
+    BOOL r = api<import_t>("advapi32", "CryptImportKey")(prov, blob, size, 0, 0, key);
+    tt_heap_free(blob);
+    return r;
+}
+static WINAPI BOOL tt_CryptImportPublicKeyInfo(ULONG_PTR prov, DWORD enc, const SPKI *spki, ULONG_PTR *key) { return tt_CryptImportPublicKeyInfoEx(prov, enc, spki, 0, 0, nullptr, key); }
+/* CryptImportPublicKeyInfoEx2: a CNG key handle (RSA or ECC P-256/384/521) */
+static WINAPI BOOL tt_CryptImportPublicKeyInfoEx2(DWORD enc, const SPKI *spki, DWORD flags, void *aux, void **key)
+{
+    (void)flags; (void)aux;
+    if (!spki || !key) return fail(E_INVALIDARG_);
+    if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
+    typedef LONG (WINAPI *open_t)(void **, const WCHAR *, const WCHAR *, DWORD);
+    typedef LONG (WINAPI *imp_t)(void *, void *, const WCHAR *, void **, const BYTE *, ULONG, ULONG);
+    typedef LONG (WINAPI *close_t)(void *, ULONG);
+    std::vector<BYTE> blob;
+    const char *alg = nullptr, *btype = nullptr;
+    EVP_PKEY *k = pkey_from_spki(spki);
+    if (!k) return fail(ERROR_FILE_NOT_FOUND);
+    if (EVP_PKEY_is_a(k, "RSA") || EVP_PKEY_is_a(k, "RSA-PSS")) {
+        BIGNUM *nn = nullptr, *e = nullptr;
+        EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_N, &nn); EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_E, &e);
+        DWORD ml = (DWORD)BN_num_bytes(nn), el = (DWORD)BN_num_bytes(e);
+        DWORD h[6] = { 0x31415352, (DWORD)EVP_PKEY_get_bits(k), el, ml, 0, 0 };
+        blob.resize(24 + el + ml);
+        memcpy(blob.data(), h, 24); BN_bn2bin(e, blob.data() + 24); BN_bn2bin(nn, blob.data() + 24 + el);
+        BN_free(nn); BN_free(e);
+        alg = "RSA"; btype = "RSAPUBLICBLOB";
+    } else if (EVP_PKEY_is_a(k, "EC")) {
+        int bits = EVP_PKEY_get_bits(k);
+        DWORD magic = bits == 256 ? 0x31534345 : bits == 384 ? 0x33534345 : bits == 521 ? 0x35534345 : 0;   /* ECDSA public magics */
+        alg = bits == 256 ? "ECDSA_P256" : bits == 384 ? "ECDSA_P384" : "ECDSA_P521";
+        size_t pl = 0; EVP_PKEY_get_octet_string_param(k, OSSL_PKEY_PARAM_PUB_KEY, NULL, 0, &pl);
+        std::vector<BYTE> pt(pl); EVP_PKEY_get_octet_string_param(k, OSSL_PKEY_PARAM_PUB_KEY, pt.data(), pl, &pl);
+        DWORD cb = (DWORD)((bits + 7) / 8);
+        if (!magic || pl != 1 + 2 * cb || pt[0] != 4) { EVP_PKEY_free(k); return fail(ERROR_FILE_NOT_FOUND); }
+        blob.resize(8 + 2 * cb);
+        memcpy(blob.data(), &magic, 4); memcpy(blob.data() + 4, &cb, 4); memcpy(blob.data() + 8, pt.data() + 1, 2 * cb);
+        btype = "ECCPUBLICBLOB";
+    }
+    EVP_PKEY_free(k);
+    if (!alg) return fail(ERROR_FILE_NOT_FOUND);
+    void *h = nullptr;
+    std::vector<WCHAR> wa = u2w(alg), wb = u2w(btype);
+    LONG st = api<open_t>("bcrypt", "BCryptOpenAlgorithmProvider")(&h, wa.data(), nullptr, 0);
+    if (st) return fail((DWORD)st);
+    st = api<imp_t>("bcrypt", "BCryptImportKeyPair")(h, nullptr, wb.data(), key, blob.data(), (ULONG)blob.size(), 0);
+    api<close_t>("bcrypt", "BCryptCloseAlgorithmProvider")(h, 0);   /* the key keeps what it needs */
+    if (st) return fail((DWORD)st);
+    return TRUE;
+}
+
+/* ================================================================== finding certificates */
+namespace {
+std::vector<WCHAR> lower(std::vector<WCHAR> v) { for (auto &c : v) if (c < 128) c = (WCHAR)tolower(c); else c = (WCHAR)towlower(c); return v; }
+bool wcontains(const std::vector<WCHAR> &hay, const std::vector<WCHAR> &needle)
+{
+    if (needle.empty()) return true;
+    return std::search(hay.begin(), hay.end(), needle.begin(), needle.end()) != hay.end();
+}
+bool has_private_key(const CERT_CONTEXT *c)
+{
+    std::vector<BYTE> v;
+    return get_prop(c, 2, v) || get_prop(c, 5, v) || get_prop(c, 78, v);
+}
+bool match_eku(const CERT_CONTEXT *c, DWORD flags, const USAGE *want)
+{
+    DWORD sz = 0;
+    if (!tt_CertGetEnhancedKeyUsage(c, flags & 6, nullptr, &sz)) return false;
+    std::vector<BYTE> buf(sz);
+    if (!tt_CertGetEnhancedKeyUsage(c, flags & 6, buf.data(), &sz)) return false;
+    bool all_usages = tt_get_last_error() == E_NOT_FOUND;
+    USAGE *u = (USAGE *)buf.data();
+    if (!want || !want->cUsageIdentifier) {
+        if (flags & 8 /* CERT_FIND_NO_ENHKEY_USAGE_FLAG */) return all_usages && !u->cUsageIdentifier;
+        return true;
+    }
+    if (all_usages && !u->cUsageIdentifier) return !(flags & 1) || true;   /* valid for every usage */
+    auto has = [&](const char *oid) { for (DWORD i = 0; i < u->cUsageIdentifier; i++) if (!strcmp(u->rgpszUsageIdentifier[i], oid)) return true; return false; };
+    if (flags & 0x10 /* CERT_FIND_OR_ENHKEY_USAGE_FLAG */) { for (DWORD i = 0; i < want->cUsageIdentifier; i++) if (has(want->rgpszUsageIdentifier[i])) return true; return false; }
+    for (DWORD i = 0; i < want->cUsageIdentifier; i++) if (!has(want->rgpszUsageIdentifier[i])) return false;
+    return true;
+}
+bool hex_blob(const WCHAR *s, std::vector<BYTE> &out)
+{
+    int hi = -1;
+    for (; s && *s; s++) {
+        int v = *s >= '0' && *s <= '9' ? *s - '0' : *s >= 'a' && *s <= 'f' ? *s - 'a' + 10 : *s >= 'A' && *s <= 'F' ? *s - 'A' + 10 : -1;
+        if (v < 0) { if (*s == ' ' || *s == '\t' || *s == ':') continue; return false; }
+        if (hi < 0) hi = v; else { out.push_back((BYTE)(hi << 4 | v)); hi = -1; }
+    }
+    return hi < 0;
+}
+bool issuer_matches(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
+{
+    if (!blob_eq(subject->pCertInfo->Issuer, cand->pCertInfo->Subject)) return false;
+    const EXT *e = find_ext(subject->pCertInfo, "2.5.29.35");
+    DWORD err;
+    if (AKI2 *a = decode_ext<AKI2>(e, 31, &err)) {
+        bool ok = true;
+        if (a->KeyId.cbData) {
+            std::vector<BYTE> kid;
+            BYTE buf[64]; DWORD l = sizeof buf;
+            typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
+            ok = api<gp_t>("crypt32", "CertGetCertificateContextProperty")(cand, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
+        } else if (a->AuthorityCertSerialNumber.cbData) ok = int_eq(a->AuthorityCertSerialNumber, cand->pCertInfo->SerialNumber);
+        tt_heap_free(a);
+        return ok;
+    }
+    return true;
+}
+bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, const void *para)
+{
+    (void)enc;
+    DWORD cmp = type >> 16, info = type & 0xFFFF;
+    const CERT_INFO *ci = c->pCertInfo;
+    const BLOB &name = info == 4 /* CERT_INFO_ISSUER_FLAG */ ? ci->Issuer : ci->Subject;
+    std::vector<BYTE> v;
+    switch (cmp) {
+    case 0: return true;
+    case 1: case 4: case 14: case 15: case 18: {   /* SHA1, MD5, SIGNATURE_HASH, KEY_IDENTIFIER, PUBKEY_MD5 */
+        const BLOB *b = (const BLOB *)para;
+        DWORD id = cmp == 1 ? 3 : cmp == 4 ? 4 : cmp == 14 ? 15 : cmp == 15 ? 20 : 25;
+        return b && get_prop(c, id, v) && v.size() == b->cbData && !memcmp(v.data(), b->pbData, v.size());
+    }
+    case 20: {   /* HASH_STR */
+        std::vector<BYTE> want;
+        return para && hex_blob((const WCHAR *)para, want) && get_prop(c, 3, v) && v == want;
+    }
+    case 2: { const BLOB *b = (const BLOB *)para; return b && blob_eq(*b, name); }
+    case 3: return para && tt_CertIsRDNAttrsInCertificateName(1, fflags, &name, (const RDN *)para);
+    case 5: return para && get_prop(c, *(const DWORD *)para, v);
+    case 6: return para && tt_CertComparePublicKeyInfo(1, &ci->SubjectPublicKeyInfo, (const SPKI *)para);
+    case 7: case 8: {   /* NAME_STR_A / NAME_STR_W: a case-insensitive part of the name */
+        std::vector<WCHAR> needle = cmp == 7 ? u2w(para ? (const char *)para : "") : std::vector<WCHAR>();
+        if (cmp == 8) { const WCHAR *w = (const WCHAR *)para; while (w && *w) needle.push_back(*w++); }
+        else needle.pop_back();
+        std::vector<WCHAR> hay = name_to_str(name, 1 /* CERT_SIMPLE_NAME_STR */);
+        if (wcontains(lower(hay), lower(needle))) return true;
+        hay = name_to_str(name, 3 | 0x10000000);
+        return wcontains(lower(hay), lower(needle));
+    }
+    case 9: { DWORD spec; DWORD l = 4; typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
+              return para && api<gp_t>("crypt32", "CertGetCertificateContextProperty")(c, 6, &spec, &l) && spec == *(const DWORD *)para; }
+    case 10: return match_eku(c, fflags, (const USAGE *)para);
+    case 11: { const CERT_INFO *w = (const CERT_INFO *)para; return w && blob_eq(w->Issuer, ci->Issuer) && int_eq(w->SerialNumber, ci->SerialNumber); }
+    case 12: { const CERT_CONTEXT *s = (const CERT_CONTEXT *)para; return s && issuer_matches(s, c); }
+    case 13: { const CERT_CONTEXT *o = (const CERT_CONTEXT *)para; return o && o->cbCertEncoded == c->cbCertEncoded && !memcmp(o->pbCertEncoded, c->pbCertEncoded, c->cbCertEncoded); }
+    case 16: {   /* CERT_ID */
+        const CERT_ID *id = (const CERT_ID *)para;
+        if (!id) return false;
+        if (id->dwIdChoice == 1) return blob_eq(id->IssuerSerialNumber.Issuer, ci->Issuer) && int_eq(id->IssuerSerialNumber.SerialNumber, ci->SerialNumber);
+        if (id->dwIdChoice == 2) return get_prop(c, 20, v) && v.size() == id->KeyId.cbData && !memcmp(v.data(), id->KeyId.pbData, v.size());
+        if (id->dwIdChoice == 3) return get_prop(c, 3, v) && v.size() == id->HashId.cbData && !memcmp(v.data(), id->HashId.pbData, v.size());
+        return false;
+    }
+    case 21: return has_private_key(c);
+    default: return false;
+    }
+}
+bool valid_find_type(DWORD type)
+{
+    DWORD cmp = type >> 16, info = type & 0xFFFF;
+    if (cmp > 21 || cmp == 17 || cmp == 19) return false;
+    if ((cmp == 2 || cmp == 3 || cmp == 7 || cmp == 8) && info != 4 && info != 7) return false;
+    return true;
+}
+}
+static WINAPI const CERT_CONTEXT *tt_CertFindCertificateInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CERT_CONTEXT *prev)
+{
+    if (!valid_find_type(type)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    const CERT_CONTEXT *c = prev;
+    while ((c = enum_certs()(s, c))) if (match_cert(c, enc, fflags, type, para)) return c;
+    if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
+    return nullptr;
+}
+static WINAPI const CERT_CONTEXT *tt_CertGetSubjectCertificateFromStore(void *s, DWORD enc, const CERT_INFO *id)
+{
+    if ((enc & 0xFFFF) != 1 || !id) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
+    return tt_CertFindCertificateInStore(s, enc, 0, 11u << 16, id, nullptr);
+}
+/* the CERT_STORE_*_FLAG checks of CertGetIssuerCertificateFromStore / CertVerifySubjectCertificateContext:
+ * passed checks clear their bit; CERT_STORE_NO_CRL_FLAG is set when no CRL was found */
+static BOOL verify_subject(const CERT_CONTEXT *subject, const CERT_CONTEXT *issuer, DWORD *flags)
+{
+    if (*flags & ~0x30007u) return fail(E_INVALIDARG_);
+    if (*flags & 1) {   /* SIGNATURE */
+        DWORD err;
+        if (issuer && verify_signed_blob(subject->pbCertEncoded, subject->cbCertEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &err)) *flags &= ~1u;
+    }
+    if (*flags & 2) { if (tt_CertVerifyTimeValidity(nullptr, subject->pCertInfo) == 0) *flags &= ~2u; }
+    if (*flags & 4) {   /* REVOCATION: the issuer's CRLs in the issuer's store */
+        bool any = false, revoked = false;
+        if (issuer && issuer->hCertStore)
+            for (const CRL_CONTEXT *crl : store_crls(issuer->hCertStore)) {
+                if (blob_eq(crl->pCrlInfo->Issuer, issuer->pCertInfo->Subject)) {
+                    any = true;
+                    for (DWORD i = 0; i < crl->pCrlInfo->cCRLEntry; i++) if (int_eq(crl->pCrlInfo->rgCRLEntry[i].SerialNumber, subject->pCertInfo->SerialNumber)) revoked = true;
+                }
+                crl_free(crl);
+            }
+        if (!any) *flags = (*flags & ~4u) | 0x10000;   /* CERT_STORE_NO_CRL_FLAG */
+        else if (!revoked) *flags &= ~4u;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_CertVerifySubjectCertificateContext(const CERT_CONTEXT *subject, const CERT_CONTEXT *issuer, DWORD *flags)
+{
+    if (!subject || !flags) return fail(E_INVALIDARG_);
+    if ((*flags & 1) && !issuer) return fail(E_INVALIDARG_);
+    return verify_subject(subject, issuer, flags);
+}
+static WINAPI const CERT_CONTEXT *tt_CertGetIssuerCertificateFromStore(void *s, const CERT_CONTEXT *subject, const CERT_CONTEXT *prev, DWORD *flags)
+{
+    if (!subject || !flags || (*flags & ~0x30007u)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    if (blob_eq(subject->pCertInfo->Subject, subject->pCertInfo->Issuer) && !prev) {
+        /* self-signed: no issuer to find */
+        DWORD err;
+        if (verify_signed_blob(subject->pbCertEncoded, subject->cbCertEncoded, &subject->pCertInfo->SubjectPublicKeyInfo, &err))
+            return (const CERT_CONTEXT *)(intptr_t)fail(E_SELF_SIGNED);
+    }
+    const CERT_CONTEXT *c = tt_CertFindCertificateInStore(s, 1, 0, 12u << 16 /* CERT_FIND_ISSUER_OF */, subject, prev);
+    if (!c) return nullptr;
+    DWORD f = *flags;
+    verify_subject(subject, c, &f);
+    *flags = f;
+    return c;
+}
+
+/* ---- CRLs and CTLs ---- */
+struct CRL_FIND_ISSUED_FOR_PARA_ { const CERT_CONTEXT *pSubjectCert, *pIssuerCert; };
+static bool crl_is_delta(const CRL_INFO *i) { for (DWORD k = 0; k < i->cExtension; k++) if (!strcmp(i->rgExtension[k].pszObjId, "2.5.29.27")) return true; return false; }
+static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CRL_CONTEXT *prev)
+{
+    (void)enc;
+    if (type > 3) { if (prev) crl_free(prev); return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    static enum_crl_t en;
+    if (!en) en = api<enum_crl_t>("crypt32", "CertEnumCRLsInStore");
+    const CRL_CONTEXT *c = prev;
+    while ((c = en(s, c))) {
+        bool m = false;
+        const CRL_INFO *ci = c->pCrlInfo;
+        switch (type) {
+        case 0: m = true; break;
+        case 1: {   /* CRL_FIND_ISSUED_BY */
+            const CERT_CONTEXT *iss = (const CERT_CONTEXT *)para;
+            m = !iss || blob_eq(ci->Issuer, iss->pCertInfo->Subject);
+            if (m && iss && (fflags & 2 /* SIGNATURE */)) { DWORD e; m = verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &iss->pCertInfo->SubjectPublicKeyInfo, &e); }
+            if (m && (fflags & 4 /* DELTA */)) m = crl_is_delta(ci);
+            if (m && (fflags & 8 /* BASE */)) m = !crl_is_delta(ci);
+            break;
+        }
+        case 2: { const CRL_CONTEXT *o = (const CRL_CONTEXT *)para; m = o && o->cbCrlEncoded == c->cbCrlEncoded && !memcmp(o->pbCrlEncoded, c->pbCrlEncoded, c->cbCrlEncoded); break; }
+        case 3: { const CRL_FIND_ISSUED_FOR_PARA_ *p = (const CRL_FIND_ISSUED_FOR_PARA_ *)para;
+                  m = p && p->pIssuerCert && blob_eq(ci->Issuer, p->pIssuerCert->pCertInfo->Subject); break; }
+        }
+        if (m) return c;
+    }
+    tt_set_last_error(E_NOT_FOUND);
+    return nullptr;
+}
+static WINAPI const CRL_CONTEXT *tt_CertGetCRLFromStore(void *s, const CERT_CONTEXT *issuer, const CRL_CONTEXT *prev, DWORD *flags)
+{
+    if (!flags || (*flags & ~3u)) { if (prev) crl_free(prev); return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    const CRL_CONTEXT *c = tt_CertFindCRLInStore(s, 1, 0, 1, issuer, prev);
+    if (!c) return nullptr;
+    if ((*flags & 1) && issuer) { DWORD e; if (verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &e)) *flags &= ~1u; }
+    if (*flags & 2) { if (tt_CertVerifyCRLTimeValidity(nullptr, c->pCrlInfo) == 0) *flags &= ~2u; }
+    return c;
+}
+static WINAPI BOOL tt_CertFindCertificateInCRL(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, DWORD flags, void *res, CRL_ENTRY **out)
+{
+    (void)flags; (void)res;
+    if (!cert || !crl || !out) return fail(E_INVALIDARG_);
+    *out = nullptr;
+    for (DWORD i = 0; i < crl->pCrlInfo->cCRLEntry; i++)
+        if (int_eq(crl->pCrlInfo->rgCRLEntry[i].SerialNumber, cert->pCertInfo->SerialNumber)) { *out = &crl->pCrlInfo->rgCRLEntry[i]; break; }
+    return TRUE;
+}
+/* CertIsValidCRLForCertificate: the CRL's issuing distribution point must cover the certificate */
+static WINAPI BOOL tt_CertIsValidCRLForCertificate(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, DWORD flags, void *res)
+{
+    (void)flags; (void)res;
+    if (!cert || !crl) return fail(E_INVALIDARG_);
+    const CRL_INFO *ci = crl->pCrlInfo;
+    const EXT *idp = nullptr;
+    for (DWORD i = 0; i < ci->cExtension; i++) if (!strcmp(ci->rgExtension[i].pszObjId, "2.5.29.28")) idp = &ci->rgExtension[i];
+    if (!idp) return TRUE;
+    DWORD err;
+    ISSUING_DP *ip = (ISSUING_DP *)decode_alloc(x509_type(54), idp->Value.pbData, idp->Value.cbData, &err);
+    if (!ip) return fail(err);
+    bool ok = true;
+    const EXT *bc = find_ext(cert->pCertInfo, "2.5.29.19");
+    bool is_ca = false;
+    if (BASIC2 *b = decode_ext<BASIC2>(bc, 15, &err)) { is_ca = b->fCA; tt_heap_free(b); }
+    if (ip->fOnlyContainsUserCerts && is_ca) ok = false;
+    if (ip->fOnlyContainsCACerts && !is_ca) ok = false;
+    if (ok && ip->DistPointName.dwDistPointNameChoice == 1) {
+        /* the certificate's CRL distribution points must name the same place */
+        const EXT *cdp = find_ext(cert->pCertInfo, "2.5.29.31");
+        DIST_POINTS *d = decode_ext<DIST_POINTS>(cdp, 35, &err);
+        if (d) {
+            bool any = false;
+            for (DWORD i = 0; i < d->cDistPoint && !any; i++)
+                for (DWORD k = 0; d->rgDistPoint[i].DistPointName.dwDistPointNameChoice == 1 && k < d->rgDistPoint[i].DistPointName.FullName.cAltEntry && !any; k++)
+                    for (DWORD m = 0; m < ip->DistPointName.FullName.cAltEntry && !any; m++) {
+                        const ALT_ENTRY &a = d->rgDistPoint[i].DistPointName.FullName.rgAltEntry[k], &b = ip->DistPointName.FullName.rgAltEntry[m];
+                        if (a.dwAltNameChoice != b.dwAltNameChoice) continue;
+                        if (a.dwAltNameChoice == 7 || a.dwAltNameChoice == 3 || a.dwAltNameChoice == 2) { const WCHAR *x = a.pwsz, *y = b.pwsz; while (*x && *x == *y) { x++; y++; } any = !*x && !*y; }
+                        else any = blob_eq(a.blob, b.blob);
+                    }
+            ok = any;
+            tt_heap_free(d);
+        }
+    }
+    tt_heap_free(ip);
+    if (!ok) return fail(E_NO_MATCH);
+    return TRUE;
+}
+static WINAPI BOOL tt_CertVerifyCRLRevocation(DWORD enc, const CERT_INFO *subject, DWORD n, CRL_INFO **crls)
+{
+    (void)enc;
+    if (!subject) return fail(E_INVALIDARG_);
+    for (DWORD i = 0; i < n; i++)
+        for (DWORD k = 0; crls[i] && k < crls[i]->cCRLEntry; k++)
+            if (int_eq(crls[i]->rgCRLEntry[k].SerialNumber, subject->SerialNumber)) return FALSE;
+    return TRUE;
+}
+static WINAPI const CTL_CONTEXT *tt_CertFindCTLInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CTL_CONTEXT *prev)
+{
+    (void)enc; (void)fflags;
+    static enum_ctl_t en;
+    if (!en) en = api<enum_ctl_t>("crypt32", "CertEnumCTLsInStore");
+    if (type > 5) { if (prev) api<BOOL (WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertFreeCTLContext")(prev); return (const CTL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    const CTL_CONTEXT *c = prev;
+    typedef BOOL (WINAPI *gp_t)(const CTL_CONTEXT *, DWORD, void *, DWORD *);
+    while ((c = en(s, c))) {
+        bool m = false;
+        switch (type) {
+        case 0: m = true; break;
+        case 1: case 2: {   /* SHA1 / MD5 hash */
+            const BLOB *b = (const BLOB *)para; BYTE h[20]; DWORD l = sizeof h;
+            m = b && api<gp_t>("crypt32", "CertGetCTLContextProperty")(c, type == 1 ? 3 : 4, h, &l) && l == b->cbData && !memcmp(h, b->pbData, l);
+            break;
+        }
+        case 3: {   /* USAGE: CTL_FIND_USAGE_PARA { cbSize, SubjectUsage, ListIdentifier, pSigner } */
+            struct up { DWORD cbSize; USAGE SubjectUsage; BLOB ListIdentifier; void *pSigner; };
+            const up *p = (const up *)para;
+            m = true;
+            if (p) for (DWORD i = 0; i < p->SubjectUsage.cUsageIdentifier && m; i++) {
+                bool f = false;
+                for (DWORD k = 0; k < c->pCtlInfo->SubjectUsage.cUsageIdentifier; k++) if (!strcmp(p->SubjectUsage.rgpszUsageIdentifier[i], c->pCtlInfo->SubjectUsage.rgpszUsageIdentifier[k])) f = true;
+                m = f;
+            }
+            if (m && p && p->ListIdentifier.cbData) m = blob_eq(p->ListIdentifier, c->pCtlInfo->ListIdentifier);
+            break;
+        }
+        case 4: {   /* SUBJECT: CTL_FIND_SUBJECT_PARA { cbSize, pUsagePara, dwSubjectType, pvSubject } (a CERT_CONTEXT: its SHA-1) */
+            struct sp { DWORD cbSize; void *pUsagePara; DWORD dwSubjectType; const void *pvSubject; };
+            const sp *p = (const sp *)para;
+            if (p && p->dwSubjectType == 1 /* CTL_CERT_SUBJECT_TYPE */) {
+                std::vector<BYTE> h;
+                if (cert_get_prop((const CERT_CONTEXT *)p->pvSubject, 3, h))
+                    for (DWORD i = 0; i < c->pCtlInfo->cCTLEntry && !m; i++) m = c->pCtlInfo->rgCTLEntry[i].SubjectIdentifier.cbData == h.size() && !memcmp(c->pCtlInfo->rgCTLEntry[i].SubjectIdentifier.pbData, h.data(), h.size());
+            }
+            break;
+        }
+        case 5: { const CTL_CONTEXT *o = (const CTL_CONTEXT *)para; m = o && o->cbCtlEncoded == c->cbCtlEncoded && !memcmp(o->pbCtlEncoded, c->pbCtlEncoded, c->cbCtlEncoded); break; }
+        }
+        if (m) return c;
+    }
+    tt_set_last_error(E_NOT_FOUND);
+    return nullptr;
+}
+
+TT_EXPORTS("crypt32", crypt32_cert,
+    TT_X(CertCompareIntegerBlob), TT_X(CertCompareCertificate), TT_X(CertCompareCertificateName), TT_X(CertComparePublicKeyInfo),
+    TT_X(CertGetPublicKeyLength), TT_X(CertVerifyTimeValidity), TT_X(CertVerifyCRLTimeValidity), TT_X(CertVerifyValidityNesting),
+    TT_X(CertFindExtension), TT_X(CertFindAttribute), TT_X(CertFindRDNAttr), TT_X(CertIsRDNAttrsInCertificateName),
+    TT_X(CertGetIntendedKeyUsage), TT_X(CertGetEnhancedKeyUsage), TT_X(CertSetEnhancedKeyUsage), TT_X(CertAddEnhancedKeyUsageIdentifier),
+    TT_X(CertRemoveEnhancedKeyUsageIdentifier), TT_X(CertGetValidUsages), TT_X(CertGetNameStringW), TT_X(CertGetNameStringA),
+    TT_X(CryptVerifyCertificateSignatureEx), TT_X(CryptVerifyCertificateSignature), TT_X(CryptHashCertificate), TT_X(CryptHashCertificate2),
+    TT_X(CryptHashPublicKeyInfo), TT_X(CryptHashToBeSigned), TT_X(CryptImportPublicKeyInfoEx), TT_X(CryptImportPublicKeyInfo),
+    TT_X(CryptImportPublicKeyInfoEx2), TT_X(CertFindCertificateInStore), TT_X(CertGetSubjectCertificateFromStore),
+    TT_X(CertVerifySubjectCertificateContext), TT_X(CertGetIssuerCertificateFromStore), TT_X(CertFindCRLInStore), TT_X(CertGetCRLFromStore),
+    TT_X(CertFindCertificateInCRL), TT_X(CertIsValidCRLForCertificate), TT_X(CertVerifyCRLRevocation), TT_X(CertFindCTLInStore))

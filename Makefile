@@ -95,6 +95,8 @@ $(BUILD)/audio.o $(BUILD)/audio_pulse.o $(BUILD)/audio_pw.o: src/audio_be.h
 $(BUILD)/loader.o: src/ordinals.inc
 $(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o: src/msi.h src/cab.h
 $(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h
+$(BUILD)/crypto.o: src/crypto_capi_rsa.inc src/crypto_ncrypt.inc
+$(BUILD)/crypto.o $(BUILD)/crypt32.o $(BUILD)/crypt_asn1.o $(BUILD)/crypt_cert.o $(BUILD)/crypt_chain.o $(BUILD)/crypt_keys.o $(BUILD)/crypt_msg.o: src/crypt_int.h
 $(BUILD)/wic.o $(BUILD)/wic_codecs.o $(BUILD)/wic_convert.o $(BUILD)/wic_formats.o $(BUILD)/wic_meta.o: src/wic.h src/wic_guids.h
 $(BUILD)/%.o: src/%.cpp $(wildcard include/*.h) $(PROTO_H) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
@@ -142,7 +144,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink credman xwindow msi builtinprog wic richedit keyboard vcredist_fake vcredist_check
+TESTS   := hello ansicompat appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext iphlpapi wininet winhttp schannel authenticode services audio avrt msacm xinput hid display combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink credman crypt32 xwindow msi builtinprog wic richedit keyboard vcredist_fake vcredist_check
 TEST_LIBS := -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -184,6 +186,7 @@ $(BUILD)/tests/msvceh32.exe: tests/msvceh32.cpp | $(BUILD)/tests
 	else echo "clang/lld-link not found: skipping msvceh32.exe"; fi
 $(BUILD)/tests/dsound.exe: TEST_LIBS += -ldsound -lwinmm
 $(BUILD)/tests/msacm.exe: TEST_LIBS += -lmsacm32
+$(BUILD)/tests/crypt32.exe: TEST_LIBS += -lncrypt
 $(BUILD)/tests/wic.exe: TEST_LIBS += -lwindowscodecs
 $(BUILD)/tests/gameinput.exe: TEST_LIBS += -lruntimeobject
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests

@@ -494,15 +494,21 @@ int main(void)
     while ((c = CertEnumCertificatesInStore(root, c))) { if (!first) first = CertDuplicateCertificateContext(c); count++; }
     printf("ROOT store: %d certificates\n", count);
     CHECK(count > 0 && first);
-    /* the same store twice in a collection: every certificate once (else CertEnum cycles forever) */
+    /* the same store twice in a collection: every certificate once (bug: CertEnum cycled forever) */
     {
         HCERTSTORE coll = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, 0, NULL);
         HCERTSTORE root2 = CertOpenSystemStoreW(0, L"ROOT");
-        CHECK(coll && CertAddStoreToCollection(coll, root, 0, 0) && CertAddStoreToCollection(coll, root2, 0, 0));
+        CHECK(coll && CertAddStoreToCollection(coll, root, 0, 0) && CertAddStoreToCollection(coll, root, 0, 0));
         int n2 = 0; PCCERT_CONTEXT e = NULL;
         while ((e = CertEnumCertificatesInStore(coll, e)) && n2 <= count) n2++;
         if (e) CertFreeCertificateContext(e);
         CHECK(n2 == count);
+        /* two opens of ROOT are two stores: each certificate twice, and the enumeration still ends */
+        CHECK(CertAddStoreToCollection(coll, root2, 0, 0));
+        n2 = 0; e = NULL;
+        while ((e = CertEnumCertificatesInStore(coll, e)) && n2 <= 2 * count) n2++;
+        if (e) CertFreeCertificateContext(e);
+        CHECK(n2 == 2 * count);
         HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
         CHECK(CertControlStore(root, 0, CERT_STORE_CTRL_NOTIFY_CHANGE, &ev) && CertControlStore(root, 0, CERT_STORE_CTRL_RESYNC, &ev));
         CHECK(!CertControlStore(root, 0, 99, NULL));

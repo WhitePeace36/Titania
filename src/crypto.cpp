@@ -1,17 +1,17 @@
 /*
  * Cryptography on the host's OpenSSL libcrypto:
- *   advapi32 CryptoAPI  CryptAcquireContext, hashes (MD5, SHA-1, SHA-2), HMAC, random, session keys
- *                       (CryptDeriveKey/GenKey/ImportKey: RC4, DES, 3DES, AES; CryptEncrypt/Decrypt)
+ *   advapi32 CryptoAPI  CryptAcquireContext with key containers, hashes (MD5, SHA-1, SHA-2), HMAC, random,
+ *                       session keys (CryptDeriveKey/GenKey/ImportKey: RC4, DES, 3DES, AES; CryptEncrypt/Decrypt),
+ *                       RSA key pairs (crypto_capi_rsa.inc: PUBLICKEYBLOB/PRIVATEKEYBLOB/SIMPLEBLOB, signatures)
  *   bcrypt (CNG)        hash and HMAC providers, AES (CBC, ECB, GCM), PBKDF2; ECDH/ECDSA (P-256/384/521)
  *                       and RSA key pairs, blobs, secret agreement + KDFs, signatures, RSA encryption
- *   crypt32             certificate stores (ROOT/AuthRoot = the host's CA bundle), contexts with a
- *                       filled CERT_INFO, properties, names, find, chain building and SSL policy
- *                       through OpenSSL's verifier, base64/hex strings, DPAPI
- *   ncrypt, wintrust    honest failures (no key storage providers, no Authenticode)
- * DPAPI blobs are AES-256-GCM with a per-prefix key in $PREFIX/dpapi.key.
+ *   ncrypt              the software key storage provider on the bcrypt keys (crypto_ncrypt.inc)
+ * crypt32 lives in crypt32.cpp, crypt_asn1.cpp, crypt_cert.cpp, crypt_chain.cpp, crypt_keys.cpp and
+ * crypt_msg.cpp (see crypt_int.h).
  */
 #include "titania.h"
 #include "com.h"
+#include "crypt_int.h"
 #include <openssl/evp.h>
 #include <openssl/core_names.h>
 #include <openssl/rand.h>
@@ -38,19 +38,6 @@
 #include <memory>
 
 namespace {
-
-int asn1_len(const ASN1_STRING *a)
-{
-#if OPENSSL_VERSION_NUMBER >= 0x40100000L
-    return (int)ASN1_STRING_get_length(a);
-#else
-    return ASN1_STRING_length(a);
-#endif
-}
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-int check_host(X509 *x, const std::string &host) { return X509_check_host(x, host.c_str(), host.size(), 0, NULL); }
-#pragma GCC diagnostic pop
 
 typedef LONG NTSTATUS_;
 constexpr NTSTATUS_ ST_OK = 0, ST_INVALID_HANDLE = (NTSTATUS_)0xC0000008, ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D,
@@ -994,7 +981,13 @@ static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pa
 /* ================================================================== CryptoAPI (advapi32) */
 
 namespace {
-struct capi_prov { DWORD magic = 0x50524f56; LONG refs = 1; bool base = false; };   /* base: MS_DEF_PROV (40-bit RC2/RC4 by default) */
+/* a CSP handle; base: MS_DEF_PROV (40-bit RC2/RC4 by default); a key container unless CRYPT_VERIFYCONTEXT */
+struct capi_prov {
+    DWORD magic = 0x50524f56; LONG refs = 1; bool base = false;
+    bool verify = true, machine = false; DWORD type = 24; std::string container, name;
+    EVP_PKEY *keys[3] = {}; bool exportable[3] = {};   /* AT_KEYEXCHANGE (1), AT_SIGNATURE (2) */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+};
 /* a session key: HMAC keys (PLAINTEXTKEYBLOB) and the symmetric ciphers RC4, DES, 3DES, AES */
 struct capi_key {
     DWORD magic = 0x4b455943;
@@ -1002,8 +995,10 @@ struct capi_key {
     DWORD algid = 0, mode = 1 /* CRYPT_MODE_CBC */, flags = 0;
     unsigned char iv[16] = {}, iv_cur[16] = {};   /* the configured IV and the chaining state between non-final calls */
     unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
+    EVP_PKEY *pk = nullptr;                     /* RSA keys (CALG_RSA_KEYX / CALG_RSA_SIGN) */
+    capi_prov *prov = nullptr;
 };
-struct capi_hash { DWORD magic = 0x48534843; DWORD algid; capi_key *key; hasher h; bool started = false; DWORD hmac_algid = 0; };
+struct capi_hash { DWORD magic = 0x48534843; DWORD algid; capi_key *key; hasher h; bool started = false; DWORD hmac_algid = 0; capi_prov *prov = nullptr; };
 capi_prov *as_prov(ULONG_PTR h) { capi_prov *p = (capi_prov *)h; return p && p->magic == 0x50524f56 ? p : nullptr; }
 capi_hash *as_chash(ULONG_PTR h) { capi_hash *p = (capi_hash *)h; return p && p->magic == 0x48534843 ? p : nullptr; }
 capi_key *as_ckey(ULONG_PTR h) { capi_key *p = (capi_key *)h; return p && p->magic == 0x4b455943 ? p : nullptr; }
@@ -1020,31 +1015,6 @@ bool capi_start(capi_hash *h)
 }
 }
 
-static WINAPI BOOL tt_CryptAcquireContextW(ULONG_PTR *out, const WCHAR *cont, const WCHAR *prov, DWORD type, DWORD flags)
-{
-    (void)cont; (void)type;
-    if (!out) return fail(ERROR_INVALID_PARAMETER);
-    if (flags & 0x10 /* CRYPT_DELETEKEYSET */) { *out = 0; return TRUE; }
-    capi_prov *p = new capi_prov();
-    p->base = prov && wieq(prov, "Microsoft Base Cryptographic Provider v1.0");
-    *out = (ULONG_PTR)p;
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptAcquireContextA(ULONG_PTR *out, const char *cont, const char *prov, DWORD type, DWORD flags)
-{
-    (void)cont;
-    if (!tt_CryptAcquireContextW(out, NULL, NULL, type, flags)) return FALSE;
-    if (*out && prov && !strcasecmp(prov, "Microsoft Base Cryptographic Provider v1.0")) as_prov(*out)->base = true;
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptReleaseContext(ULONG_PTR h, DWORD flags)
-{
-    (void)flags;
-    capi_prov *p = as_prov(h);
-    if (!p) return fail(ERROR_INVALID_HANDLE);
-    if (!__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL)) { p->magic = 0; delete p; }
-    return TRUE;
-}
 static WINAPI BOOL tt_CryptContextAddRef(ULONG_PTR h, DWORD *res, DWORD flags) { (void)res; (void)flags; capi_prov *p = as_prov(h); if (!p) return fail(ERROR_INVALID_HANDLE); __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL); return TRUE; }
 static WINAPI BOOL tt_CryptGenRandom(ULONG_PTR h, DWORD n, BYTE *buf)
 {
@@ -1071,7 +1041,7 @@ template <class C> static BOOL enum_providers(DWORD i, DWORD *type, C *name, DWO
 }
 static WINAPI BOOL tt_CryptEnumProvidersW(DWORD i, DWORD *r, DWORD f, DWORD *type, WCHAR *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
 static WINAPI BOOL tt_CryptEnumProvidersA(DWORD i, DWORD *r, DWORD f, DWORD *type, char *name, DWORD *len) { (void)r; (void)f; return enum_providers(i, type, name, len); }
-static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
+static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
 {
     (void)flags;
     if (!as_prov(h) || !len) return fail(ERROR_INVALID_PARAMETER);
@@ -1097,7 +1067,7 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
     if (!as_prov(prov) || !out) return fail(ERROR_INVALID_PARAMETER);
     if (algid != 0x8009 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
     if (algid == 0x8009 && !as_ckey(key)) return fail(NTE_BAD_KEY);
-    capi_hash *h = new capi_hash(); h->algid = algid; h->key = as_ckey(key);
+    capi_hash *h = new capi_hash(); h->algid = algid; h->key = as_ckey(key); h->prov = as_prov(prov); if (h->prov) __atomic_add_fetch(&h->prov->refs, 1, __ATOMIC_ACQ_REL);
     if (algid != 0x8009 && !capi_start(h)) { delete h; return fail(NTE_BAD_ALGID); }
     *out = (ULONG_PTR)h;
     return TRUE;
@@ -1143,13 +1113,14 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
     memcpy(out, &v, 4); *len = 4;
     return TRUE;
 }
-static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { capi_hash *h = as_chash(hh); if (!h) return fail(NTE_BAD_HASH); h->magic = 0; delete h; return TRUE; }
+static void prov_release(capi_prov *p);
+static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { capi_hash *h = as_chash(hh); if (!h) return fail(NTE_BAD_HASH); capi_prov *p = h->prov; h->magic = 0; delete h; prov_release(p); return TRUE; }
 static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, ULONG_PTR *out)
 {
     (void)res; (void)flags;
     capi_hash *h = as_chash(hh);
     if (!h || !out) return fail(NTE_BAD_HASH);
-    capi_hash *n = new capi_hash(); n->algid = h->algid; n->key = h->key; n->hmac_algid = h->hmac_algid; n->started = h->started;
+    capi_hash *n = new capi_hash(); n->algid = h->algid; n->key = h->key; n->prov = h->prov; if (n->prov) __atomic_add_fetch(&n->prov->refs, 1, __ATOMIC_ACQ_REL); n->hmac_algid = h->hmac_algid; n->started = h->started;
     hasher *c = h->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
@@ -1159,7 +1130,7 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
 /* ---- CryptoAPI session keys: RC4, DES, 3DES (2- and 3-key), AES; CBC (default) or ECB, PKCS#5 padding */
 constexpr DWORD CALG_RC4_ = 0x6801, CALG_DES_ = 0x6601, CALG_3DES_ = 0x6603, CALG_3DES_112_ = 0x6609, CALG_AES_128_ = 0x660e,
     CALG_AES_192_ = 0x660f, CALG_AES_256_ = 0x6610, CALG_AES_ = 0x6611;
-constexpr DWORD NTE_BAD_DATA_ = 0x80090005, NTE_BAD_LEN_ = 0x80090004, NTE_BAD_KEY_STATE_ = 0x8009000B;
+constexpr DWORD NTE_BAD_DATA_ = 0x80090005, NTE_BAD_LEN_ = 0x80090004, NTE_BAD_KEY_STATE_ = 0x8009000B, NTE_FAIL_ = 0x80090020;
 constexpr DWORD CRYPT_EXPORTABLE_ = 1, CRYPT_CREATE_SALT_ = 4, CRYPT_NO_SALT_ = 0x10;
 static pthread_once_t legacy_once = PTHREAD_ONCE_INIT;
 static void legacy_load()   /* single DES lives in OpenSSL's legacy provider */
@@ -1255,7 +1226,7 @@ static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
 }
 static void sym_reset(capi_key *k) { memcpy(k->iv_cur, k->iv, sizeof k->iv); k->rc4_ready = false; }
 
-static WINAPI BOOL tt_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD len, ULONG_PTR pub, DWORD flags, ULONG_PTR *out)
+static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD len, ULONG_PTR pub, DWORD flags, ULONG_PTR *out)
 {
     (void)pub;
     if (!as_prov(prov) || !data || len < 12 || !out) return fail(ERROR_INVALID_PARAMETER);
@@ -1273,8 +1244,8 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD len
     *out = (ULONG_PTR)k;
     return TRUE;
 }
-static WINAPI BOOL tt_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); OPENSSL_cleanse(x->S, sizeof x->S); x->magic = 0; delete x; return TRUE; }
-static WINAPI BOOL tt_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
+static WINAPI BOOL sym_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); OPENSSL_cleanse(x->S, sizeof x->S); if (x->pk) EVP_PKEY_free(x->pk); x->magic = 0; delete x; return TRUE; }
+static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
 {
     capi_prov *pv = as_prov(p);
     if (!pv) return fail(ERROR_INVALID_HANDLE);
@@ -1323,7 +1294,7 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
     if (tt_debug) TT_TRACE("CryptDeriveKey(alg %#x, flags %#x) -> %d\n", a, f, r);
     return r;
 }
-static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)
+static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)
 {
     (void)f;
     capi_key *k = as_ckey(kk);
@@ -1346,7 +1317,7 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     if (fin) sym_reset(k);
     return TRUE;
 }
-static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l)
+static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l)
 {
     (void)f;
     capi_key *k = as_ckey(kk);
@@ -1374,7 +1345,7 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     return TRUE;
 }
 /* PLAINTEXTKEYBLOB of an exportable session key */
-static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD f, BYTE *d, DWORD *l)
+static WINAPI BOOL sym_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD f, BYTE *d, DWORD *l)
 {
     (void)f;
     capi_key *k = as_ckey(kk);
@@ -1399,7 +1370,7 @@ static BOOL put_param(const void *v, DWORD n, BYTE *d, DWORD *l)
     memcpy(d, v, n); *l = n;
     return TRUE;
 }
-static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD *l, DWORD f)
+static WINAPI BOOL sym_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD *l, DWORD f)
 {
     (void)f;
     capi_key *k = as_ckey(kk);
@@ -1439,1248 +1410,9 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
     default: return fail(NTE_BAD_TYPE);
     }
 }
-static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR p, DWORD s, ULONG_PTR *k) { (void)p; (void)s; if (k) *k = 0; return fail(0x8009000D /* NTE_NO_KEY */); }
-static WINAPI BOOL tt_CryptSignHashW(ULONG_PTR h, DWORD s, const WCHAR *d, DWORD f, BYTE *sig, DWORD *l) { (void)h; (void)s; (void)d; (void)f; (void)sig; (void)l; return fail(NTE_NOT_SUPPORTED); }
-static WINAPI BOOL tt_CryptVerifySignatureW(ULONG_PTR h, const BYTE *sig, DWORD l, ULONG_PTR k, const WCHAR *d, DWORD f) { (void)h; (void)sig; (void)l; (void)k; (void)d; (void)f; return fail(NTE_NOT_SUPPORTED); }
+#include "crypto_capi_rsa.inc"
 
-/* ================================================================== crypt32: certificates */
-
-namespace {
-struct BLOB_ { DWORD cbData; BYTE *pbData; };
-struct ALGID_ { char *pszObjId; BLOB_ Parameters; };
-struct BITBLOB_ { DWORD cbData; BYTE *pbData; DWORD cUnusedBits; };
-struct SPKI_ { ALGID_ Algorithm; BITBLOB_ PublicKey; };
-struct EXT_ { char *pszObjId; BOOL fCritical; BLOB_ Value; };
-struct FT_ { DWORD lo, hi; };
-struct CERT_INFO_ { DWORD dwVersion; BLOB_ SerialNumber; ALGID_ SignatureAlgorithm; BLOB_ Issuer; FT_ NotBefore, NotAfter; BLOB_ Subject;
-                    SPKI_ SubjectPublicKeyInfo; BITBLOB_ IssuerUniqueId, SubjectUniqueId; DWORD cExtension; EXT_ *rgExtension; };
-struct CERT_CONTEXT_ { DWORD dwCertEncodingType; BYTE *pbCertEncoded; DWORD cbCertEncoded; CERT_INFO_ *pCertInfo; void *hCertStore; };
-TT_ASSERT64(sizeof(CERT_INFO_) == 208 && sizeof(CERT_CONTEXT_) == 40, "crypt32 x64 layouts");
-
-struct cert_store;
-struct cert {
-    CERT_CONTEXT_ ctx;                 /* first: PCCERT_CONTEXT points here */
-    LONG refs = 1;
-    std::vector<unsigned char> sha1_cache, md5_cache;   /* computed once (CertFindCertificateInStore runs often) */
-    pthread_mutex_t hash_lock = PTHREAD_MUTEX_INITIALIZER;
-    X509 *x = nullptr;
-    std::vector<unsigned char> der;
-    CERT_INFO_ info{};
-    std::deque<std::vector<unsigned char>> blobs;    /* storage behind CERT_INFO pointers (deque: elements never move) */
-    std::deque<std::string> oids;
-    std::vector<EXT_> exts;
-    std::vector<std::pair<DWORD, std::vector<unsigned char>>> props;
-};
-struct cert_store { DWORD magic = 0x53545245; LONG refs = 1; std::string name; std::vector<cert *> certs; pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; bool system = false; };
-cert *as_cert(const void *c) { return (cert *)c; }
-cert_store *as_store(void *s) { cert_store *x = (cert_store *)s; return x && x->magic == 0x53545245 ? x : nullptr; }
-
-BYTE *keep(cert *c, const unsigned char *p, size_t n) { c->blobs.emplace_back(p, p + n); return c->blobs.back().empty() ? nullptr : c->blobs.back().data(); }
-char *keep_oid(cert *c, const ASN1_OBJECT *o)
-{
-    char buf[128]; OBJ_obj2txt(buf, sizeof buf, o, 1);
-    c->oids.emplace_back(buf);
-    return (char *)c->oids.back().c_str();
-}
-FT_ asn1_to_ft(const ASN1_TIME *t)
-{
-    struct tm tm = {}; FT_ f = { 0, 0 };
-    if (!t || !ASN1_TIME_to_tm(t, &tm)) return f;
-    int64_t secs = timegm(&tm);
-    uint64_t v = (uint64_t)(secs + 11644473600LL) * 10000000ull;
-    f.lo = (DWORD)v; f.hi = (DWORD)(v >> 32);
-    return f;
-}
-void name_blob(cert *c, const X509_NAME *n, BLOB_ *out)
-{
-    unsigned char *der = NULL; int l = i2d_X509_NAME((X509_NAME *)n, &der);
-    if (l > 0) { out->pbData = keep(c, der, (size_t)l); out->cbData = (DWORD)l; }
-    OPENSSL_free(der);
-}
-/* build a context from DER; fills CERT_INFO from the parsed certificate */
-cert *cert_from_der(const BYTE *der, DWORD len)
-{
-    const unsigned char *p = der;
-    X509 *x = d2i_X509(NULL, &p, (long)len);
-    if (!x) return nullptr;
-    cert *c = new cert();
-
-    c->x = x; c->der.assign(der, der + len);
-    c->ctx.dwCertEncodingType = 1 /* X509_ASN_ENCODING */; c->ctx.pbCertEncoded = c->der.data(); c->ctx.cbCertEncoded = len;
-    c->ctx.pCertInfo = &c->info;
-    CERT_INFO_ &i = c->info;
-    i.dwVersion = (DWORD)X509_get_version(x);
-    /* CryptoAPI keeps serial numbers little-endian */
-    const ASN1_INTEGER *sn = X509_get0_serialNumber(x);
-    BIGNUM *bn = ASN1_INTEGER_to_BN(sn, NULL);
-    std::vector<unsigned char> s(BN_num_bytes(bn) ? BN_num_bytes(bn) : 1);
-    BN_bn2bin(bn, s.data()); BN_free(bn);
-    if (s[0] & 0x80) s.insert(s.begin(), 0);   /* keep it positive in two's complement */
-    std::vector<unsigned char> le(s.rbegin(), s.rend());
-    i.SerialNumber.pbData = keep(c, le.data(), le.size()); i.SerialNumber.cbData = (DWORD)le.size();
-    const X509_ALGOR *sig = X509_get0_tbs_sigalg(x);
-    const ASN1_OBJECT *sigobj; X509_ALGOR_get0(&sigobj, NULL, NULL, sig);
-    i.SignatureAlgorithm.pszObjId = keep_oid(c, sigobj);
-    name_blob(c, X509_get_issuer_name(x), &i.Issuer);
-    name_blob(c, X509_get_subject_name(x), &i.Subject);
-    i.NotBefore = asn1_to_ft(X509_get0_notBefore(x)); i.NotAfter = asn1_to_ft(X509_get0_notAfter(x));
-    const X509_PUBKEY *pk = X509_get_X509_PUBKEY(x);
-    const unsigned char *kp; int kl; X509_ALGOR *ka; ASN1_OBJECT *kobj;
-    if (pk && X509_PUBKEY_get0_param(&kobj, &kp, &kl, &ka, pk)) {
-        i.SubjectPublicKeyInfo.Algorithm.pszObjId = keep_oid(c, kobj);
-        int ptype; const void *pval; X509_ALGOR_get0(NULL, &ptype, &pval, ka);
-        if (ptype != V_ASN1_UNDEF) {
-            ASN1_TYPE *t = ASN1_TYPE_new(); ASN1_TYPE_set1(t, ptype, pval);
-            unsigned char *d = NULL; int dl = i2d_ASN1_TYPE(t, &d);
-            if (dl > 0) { i.SubjectPublicKeyInfo.Algorithm.Parameters.pbData = keep(c, d, (size_t)dl); i.SubjectPublicKeyInfo.Algorithm.Parameters.cbData = (DWORD)dl; }
-            OPENSSL_free(d); ASN1_TYPE_free(t);
-        }
-        i.SubjectPublicKeyInfo.PublicKey.pbData = keep(c, kp, (size_t)kl); i.SubjectPublicKeyInfo.PublicKey.cbData = (DWORD)kl;
-    }
-    int n = X509_get_ext_count(x);
-    c->exts.resize(n > 0 ? n : 0);
-    for (int k = 0; k < n; k++) {
-        const X509_EXTENSION *e = X509_get_ext(x, k);
-        EXT_ &out = c->exts[k];
-        out.pszObjId = keep_oid(c, X509_EXTENSION_get_object(e));
-        out.fCritical = X509_EXTENSION_get_critical(e);
-        const ASN1_OCTET_STRING *v = X509_EXTENSION_get_data(e);
-        out.Value.pbData = keep(c, ASN1_STRING_get0_data(v), (size_t)asn1_len(v)); out.Value.cbData = (DWORD)asn1_len(v);
-    }
-    i.cExtension = (DWORD)c->exts.size(); i.rgExtension = c->exts.empty() ? nullptr : c->exts.data();
-    return c;
-}
-void cert_release(cert *c)
-{
-    if (c && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { X509_free(c->x); delete c; }
-}
-cert *cert_addref(cert *c) { if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL); return c; }
-
-std::vector<cert *> load_ca_bundle(void)
-{
-    std::vector<cert *> v;
-    const char *paths[] = { getenv("SSL_CERT_FILE"), "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem" };
-    for (const char *path : paths) {
-        if (!path) continue;
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        X509 *x;
-        while ((x = PEM_read_X509(f, NULL, NULL, NULL))) {
-            unsigned char *der = NULL; int l = i2d_X509(x, &der);
-            if (l > 0) { cert *c = cert_from_der(der, (DWORD)l); if (c) v.push_back(c); }
-            OPENSSL_free(der); X509_free(x);
-        }
-        fclose(f);
-        break;
-    }
-    return v;
-}
-pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<cert_store *> *system_stores;
-/* system stores are shared for the process: ROOT/AuthRoot hold the host's CAs */
-cert_store *system_store(const std::string &name)
-{
-    std::string n = name; for (auto &ch : n) ch = (char)toupper((unsigned char)ch);
-    if (n == "AUTHROOT") n = "ROOT";
-    tt::ScopedLock l(sys_lock);
-    if (!system_stores) system_stores = new std::vector<cert_store *>();
-    for (cert_store *s : *system_stores) if (s->name == n) { __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL); return s; }
-    cert_store *s = new cert_store(); s->name = n; s->system = true; s->refs = 2;   /* one reference stays with the list */
-    if (n == "ROOT") for (cert *c : load_ca_bundle()) { c->ctx.hCertStore = s; s->certs.push_back(c); }
-    system_stores->push_back(s);
-    return s;
-}
-void sha_of_uncached(const cert *c, const EVP_MD *md, std::vector<unsigned char> &out);
-void sha_of(const cert *c, const EVP_MD *md, std::vector<unsigned char> &out)
-{
-    cert *m = const_cast<cert *>(c);
-    std::vector<unsigned char> *cache = md == EVP_sha1() ? &m->sha1_cache : md == EVP_md5() ? &m->md5_cache : nullptr;
-    if (!cache) { sha_of_uncached(c, md, out); return; }
-    tt::ScopedLock l(m->hash_lock);
-    if (cache->empty()) sha_of_uncached(c, md, *cache);
-    out = *cache;
-}
-void sha_of_uncached(const cert *c, const EVP_MD *md, std::vector<unsigned char> &out)
-{
-    unsigned char h[EVP_MAX_MD_SIZE]; unsigned l = 0;
-    EVP_Digest(c->der.data(), c->der.size(), h, &l, md, NULL);
-    out.assign(h, h + l);
-}
-std::string rdn_string(const X509_NAME *n)
-{
-    BIO *b = BIO_new(BIO_s_mem());
-    X509_NAME_print_ex(b, n, 0, XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_DN_REV | ASN1_STRFLGS_UTF8_CONVERT);
-    char *d; long l = BIO_get_mem_data(b, &d);
-    std::string s(d, (size_t)l); BIO_free(b);
-    return s;
-}
-std::string name_attr(const X509_NAME *n, int nid)
-{
-    int i = X509_NAME_get_index_by_NID((X509_NAME *)n, nid, -1);
-    if (i < 0) return "";
-    const ASN1_STRING *d = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(n, i));
-    unsigned char *u = NULL; int l = ASN1_STRING_to_UTF8(&u, d);
-    std::string s = l > 0 ? std::string((char *)u, (size_t)l) : ""; OPENSSL_free(u);
-    return s;
-}
-} // namespace
-
-static WINAPI void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR prov, DWORD flags, const void *para)
-{
-    (void)enc; (void)prov; (void)flags;
-    uintptr_t id = (uintptr_t)provider;
-    std::string pname = id >= 0x10000 ? std::string(provider) : "";
-    if (id == 10 /* SYSTEM_W */ || id == 13 /* SYSTEM_REGISTRY_W */ || id == 14 /* PHYSICAL_W */) return system_store(wstr8((const WCHAR *)para));
-    if (id == 9 || pname == "System") return system_store(para ? (const char *)para : "");
-    if (id == 2 /* MEMORY */ || id == 11 /* COLLECTION */ || pname == "Memory" || pname == "Collection") return new cert_store();
-    tt_set_last_error((DWORD)0x80092003 /* CRYPT_E_UNKNOWN_STORE_PROV... ERROR_FILE_NOT_FOUND */);
-    return NULL;
-}
-static WINAPI void *tt_CertOpenSystemStoreW(ULONG_PTR prov, const WCHAR *name) { (void)prov; return name ? system_store(wstr8(name)) : NULL; }
-static WINAPI void *tt_CertOpenSystemStoreA(ULONG_PTR prov, const char *name) { (void)prov; return name ? system_store(name) : NULL; }
-/* CertControlStore: the stores here are snapshots that never change behind the caller's back, so
- * RESYNC/COMMIT succeed at once and a change-notification event is accepted and never signalled. */
-static WINAPI BOOL tt_CertControlStore(void *s, DWORD flags, DWORD ctrl, const void *para)
-{
-    (void)flags; (void)para;
-    if (!as_store(s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    switch (ctrl) {
-    case 1: /* CERT_STORE_CTRL_RESYNC */ case 2: /* NOTIFY_CHANGE */ case 3: /* COMMIT */
-    case 4: /* AUTO_RESYNC */ case 5: /* CANCEL_NOTIFY */
-        return TRUE;
-    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;   /* Windows: E_INVALIDARG */
-    }
-}
-static WINAPI void *tt_CertDuplicateStore(void *s) { cert_store *x = as_store(s); if (x) __atomic_add_fetch(&x->refs, 1, __ATOMIC_ACQ_REL); return s; }
-static WINAPI BOOL tt_CertCloseStore(void *s, DWORD flags)
-{
-    (void)flags;
-    cert_store *x = as_store(s);
-    if (!x) return s == NULL;
-    if (!__atomic_sub_fetch(&x->refs, 1, __ATOMIC_ACQ_REL)) {
-        for (cert *c : x->certs) { c->ctx.hCertStore = NULL; cert_release(c); }
-        x->magic = 0; delete x;
-    }
-    return TRUE;
-}
-static WINAPI const CERT_CONTEXT_ *tt_CertEnumCertificatesInStore(void *s, const CERT_CONTEXT_ *prev)
-{
-    cert_store *x = as_store(s);
-    if (!x) { tt_set_last_error((DWORD)E_INVALIDARG); return NULL; }
-    tt::ScopedLock l(x->lock);
-    size_t i = 0;
-    if (prev) { for (; i < x->certs.size(); i++) if (&x->certs[i]->ctx == prev) { i++; break; } }
-    if (prev) cert_release(as_cert(prev));
-    if (i >= x->certs.size()) { tt_set_last_error((DWORD)CRYPT_E_NOT_FOUND); return NULL; }
-    return &cert_addref(x->certs[i])->ctx;
-}
-static WINAPI const CERT_CONTEXT_ *tt_CertDuplicateCertificateContext(const CERT_CONTEXT_ *c) { return c ? &cert_addref(as_cert(c))->ctx : NULL; }
-static WINAPI BOOL tt_CertFreeCertificateContext(const CERT_CONTEXT_ *c) { if (c) cert_release(as_cert(c)); return TRUE; }
-static WINAPI const CERT_CONTEXT_ *tt_CertCreateCertificateContext(DWORD enc, const BYTE *der, DWORD len)
-{
-    (void)enc;
-    cert *c = der ? cert_from_der(der, len) : nullptr;
-    if (!c) { tt_set_last_error((DWORD)CRYPT_E_ASN1_BADTAG); return NULL; }
-    return &c->ctx;
-}
-static BOOL store_add(cert_store *x, cert *c, DWORD disp, const CERT_CONTEXT_ **out)
-{
-    tt::ScopedLock l(x->lock);
-    for (size_t i = 0; i < x->certs.size(); i++) if (x->certs[i]->der == c->der) {
-        if (disp == 1 /* NEW */) { cert_release(c); tt_set_last_error((DWORD)CRYPT_E_EXISTS); return FALSE; }
-        if (disp == 2 /* USE_EXISTING */ || disp == 5 /* REPLACE_EXISTING_INHERIT */ || disp == 6) { cert_release(c); if (out) *out = &cert_addref(x->certs[i])->ctx; return TRUE; }
-        if (disp == 3 /* REPLACE_EXISTING */) { x->certs[i]->ctx.hCertStore = NULL; cert_release(x->certs[i]); x->certs.erase(x->certs.begin() + (long)i); break; }
-    }
-    c->ctx.hCertStore = x;
-    x->certs.push_back(c);
-    if (out) *out = &cert_addref(c)->ctx;
-    return TRUE;
-}
-static WINAPI BOOL tt_CertAddEncodedCertificateToStore(void *s, DWORD enc, const BYTE *der, DWORD len, DWORD disp, const CERT_CONTEXT_ **out)
-{
-    (void)enc;
-    cert_store *x = as_store(s); if (out) *out = NULL;
-    if (!x) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
-    cert *c = der ? cert_from_der(der, len) : nullptr;
-    if (!c) { tt_set_last_error((DWORD)CRYPT_E_ASN1_BADTAG); return FALSE; }
-    return store_add(x, c, disp, out);
-}
-static WINAPI BOOL tt_CertAddCertificateContextToStore(void *s, const CERT_CONTEXT_ *ctx, DWORD disp, const CERT_CONTEXT_ **out)
-{
-    cert_store *x = as_store(s); if (out) *out = NULL;
-    if (!x || !ctx) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
-    cert *c = cert_from_der(ctx->pbCertEncoded, ctx->cbCertEncoded);
-    if (!c) return FALSE;
-    return store_add(x, c, disp, out);
-}
-static WINAPI BOOL tt_CertDeleteCertificateFromStore(const CERT_CONTEXT_ *ctx)
-{
-    if (!ctx) return FALSE;
-    cert *c = as_cert(ctx); cert_store *x = as_store(c->ctx.hCertStore);
-    if (x) {
-        tt::ScopedLock l(x->lock);
-        for (size_t i = 0; i < x->certs.size(); i++) if (x->certs[i] == c) { x->certs.erase(x->certs.begin() + (long)i); c->ctx.hCertStore = NULL; cert_release(c); break; }
-    }
-    cert_release(c);   /* the caller's reference */
-    return TRUE;
-}
-static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flags, DWORD prio)
-{
-    (void)flags; (void)prio;
-    cert_store *c = as_store(coll), *s = as_store(sib);
-    if (!c || !s) return FALSE;
-    if (c == s) return TRUE;
-    std::vector<cert *> add;   /* one lock at a time: no lock-order inversion between stores */
-    { tt::ScopedLock l(s->lock); for (cert *x : s->certs) add.push_back(cert_addref(x)); }
-    tt::ScopedLock l2(c->lock);
-    /* one entry per certificate: ROOT and AuthRoot are the same store here, and a context that
-     * appeared twice would make CertEnum/CertFind(prev) cycle between its two positions forever */
-    for (cert *x : add) {
-        if (std::find(c->certs.begin(), c->certs.end(), x) != c->certs.end()) { cert_release(x); continue; }
-        c->certs.push_back(x);
-    }
-    return TRUE;
-}
-static WINAPI BOOL tt_CertGetCertificateContextProperty(const CERT_CONTEXT_ *ctx, DWORD id, void *data, DWORD *len)
-{
-    if (!ctx || !len) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
-    cert *c = as_cert(ctx);
-    std::vector<unsigned char> v;
-    bool found = false;
-    for (auto &p : c->props) if (p.first == id) { v = p.second; found = true; }
-    if (!found) switch (id) {
-        case 3: sha_of(c, EVP_sha1(), v); found = true; break;       /* CERT_SHA1_HASH_PROP_ID (= CERT_HASH_PROP_ID) */
-        case 4: sha_of(c, EVP_md5(), v); found = true; break;        /* CERT_MD5_HASH_PROP_ID */
-        case 107: sha_of(c, EVP_sha256(), v); found = true; break;   /* CERT_SHA256_HASH_PROP_ID */
-        case 20: {                                                   /* CERT_KEY_IDENTIFIER_PROP_ID: SKI or SHA-1 of the key */
-            const ASN1_OCTET_STRING *ski = X509_get0_subject_key_id(c->x);
-            if (ski) v.assign(ASN1_STRING_get0_data(ski), ASN1_STRING_get0_data(ski) + asn1_len(ski));
-            else { unsigned char h[20]; unsigned l = 0; BITBLOB_ &k = c->info.SubjectPublicKeyInfo.PublicKey; EVP_Digest(k.pbData, k.cbData, h, &l, EVP_sha1(), NULL); v.assign(h, h + l); }
-            found = true; break;
-        }
-        default: break;
-    }
-    if (!found) { tt_set_last_error((DWORD)CRYPT_E_NOT_FOUND); return FALSE; }
-    if (!data) { *len = (DWORD)v.size(); return TRUE; }
-    if (*len < v.size()) { *len = (DWORD)v.size(); tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    memcpy(data, v.data(), v.size()); *len = (DWORD)v.size();
-    return TRUE;
-}
-static WINAPI BOOL tt_CertSetCertificateContextProperty(const CERT_CONTEXT_ *ctx, DWORD id, DWORD flags, const void *data)
-{
-    (void)flags;
-    if (!ctx) return FALSE;
-    cert *c = as_cert(ctx);
-    for (auto it = c->props.begin(); it != c->props.end(); ++it) if (it->first == id) { c->props.erase(it); break; }
-    if (!data) return TRUE;
-    const BLOB_ *b = (const BLOB_ *)data;   /* most properties are CRYPT_DATA_BLOBs */
-    c->props.emplace_back(id, std::vector<unsigned char>(b->pbData, b->pbData + b->cbData));
-    return TRUE;
-}
-static WINAPI DWORD tt_CertGetNameStringW(const CERT_CONTEXT_ *ctx, DWORD type, DWORD flags, void *para, WCHAR *out, DWORD cch)
-{
-    std::string s;
-    if (ctx) {
-        cert *c = as_cert(ctx);
-        const X509_NAME *n = (flags & 1) ? X509_get_issuer_name(c->x) : X509_get_subject_name(c->x);
-        switch (type) {
-        case 1: s = name_attr(n, NID_pkcs9_emailAddress); break;                                   /* EMAIL */
-        case 2: s = rdn_string(n); break;                                                         /* RDN */
-        case 3: if (para) { ASN1_OBJECT *o = OBJ_txt2obj((const char *)para, 1); if (o) { s = name_attr(n, OBJ_obj2nid(o)); ASN1_OBJECT_free(o); } } break;   /* ATTR */
-        case 4: case 5: case 6: case 8: {                                                         /* SIMPLE/FRIENDLY_DISPLAY, DNS, URL */
-            if (type == 6 && !(flags & 1)) {
-                GENERAL_NAMES *san = (GENERAL_NAMES *)X509_get_ext_d2i(c->x, NID_subject_alt_name, NULL, NULL);
-                for (int i = 0; san && i < sk_GENERAL_NAME_num(san) && s.empty(); i++) {
-                    GENERAL_NAME *g = sk_GENERAL_NAME_value(san, i);
-                    if (g->type == GEN_DNS) s.assign((const char *)ASN1_STRING_get0_data(g->d.dNSName), (size_t)asn1_len(g->d.dNSName));
-                }
-                GENERAL_NAMES_free(san);
-            }
-            if (s.empty()) s = name_attr(n, NID_commonName);
-            if (s.empty() && type != 6) s = name_attr(n, NID_organizationalUnitName);
-            if (s.empty() && type != 6) s = name_attr(n, NID_organizationName);
-            break;
-        }
-        default: break;
-        }
-    }
-    WCHAR *w = tt_u2w(s.c_str(), -1); DWORD n = (DWORD)tt_wcslen(w);
-    if (!out || !cch) { free(w); return n + 1; }
-    if (n >= cch) n = cch - 1;
-    memcpy(out, w, n * 2); out[n] = 0; free(w);
-    return n + 1;
-}
-static WINAPI DWORD tt_CertGetNameStringA(const CERT_CONTEXT_ *ctx, DWORD type, DWORD flags, void *para, char *out, DWORD cch)
-{
-    WCHAR w[1024]; DWORD n = tt_CertGetNameStringW(ctx, type, flags, para, w, 1024);
-    char *u = tt_w2u(w, -1); DWORD l = (DWORD)strlen(u);
-    if (!out || !cch) { free(u); return l + 1; }
-    if (l >= cch) l = cch - 1;
-    memcpy(out, u, l); out[l] = 0; free(u);
-    (void)n;
-    return l + 1;
-}
-static WINAPI DWORD tt_CertNameToStrW(DWORD enc, const BLOB_ *name, DWORD type, WCHAR *out, DWORD cch)
-{
-    (void)enc; (void)type;
-    std::string s;
-    if (name && name->pbData) { const unsigned char *p = name->pbData; X509_NAME *n = d2i_X509_NAME(NULL, &p, (long)name->cbData); if (n) { s = rdn_string(n); X509_NAME_free(n); } }
-    WCHAR *w = tt_u2w(s.c_str(), -1); DWORD l = (DWORD)tt_wcslen(w);
-    if (!out || !cch) { free(w); return l + 1; }
-    if (l >= cch) l = cch - 1;
-    memcpy(out, w, l * 2); out[l] = 0; free(w);
-    return l + 1;
-}
-static WINAPI const CERT_CONTEXT_ *tt_CertFindCertificateInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CERT_CONTEXT_ *prev)
-{
-    (void)enc; (void)fflags;
-    cert_store *st = as_store(s);
-    if (!st) { tt_set_last_error((DWORD)E_INVALIDARG); return NULL; }
-    std::vector<cert *> snap;   /* one pass over a snapshot: no lock per step, no search for prev per step */
-    {
-        tt::ScopedLock l(st->lock);
-        size_t i = 0;
-        if (prev) { for (; i < st->certs.size(); i++) if (&st->certs[i]->ctx == prev) { i++; break; } }
-        for (; i < st->certs.size(); i++) snap.push_back(cert_addref(st->certs[i]));
-    }
-    if (prev) cert_release(as_cert(prev));
-    const CERT_CONTEXT_ *found = NULL;
-    for (cert *x : snap) {
-        const CERT_CONTEXT_ *c = &x->ctx; bool m = false;
-        if (found) { cert_release(x); continue; }
-        switch (type) {
-        case 0: m = true; break;                                                                  /* CERT_FIND_ANY */
-        case 0x10000: case 0x40000: case 0x80000 + 0: {                                          /* SHA1_HASH / MD5_HASH */
-            const BLOB_ *b = (const BLOB_ *)para; std::vector<unsigned char> h;
-            sha_of(x, type == 0x40000 ? EVP_md5() : EVP_sha1(), h);
-            m = b && b->cbData == h.size() && !memcmp(b->pbData, h.data(), h.size());
-            break;
-        }
-        case 0x80007: case 0x80004: {                                                             /* SUBJECT_STR_W / ISSUER_STR_W */
-            std::string needle = wstr8((const WCHAR *)para), hay = rdn_string(type == 0x80004 ? X509_get_issuer_name(x->x) : X509_get_subject_name(x->x));
-            for (auto &ch : needle) ch = (char)tolower((unsigned char)ch);
-            for (auto &ch : hay) ch = (char)tolower((unsigned char)ch);
-            m = hay.find(needle) != std::string::npos;
-            break;
-        }
-        case 0x20007: case 0x20004: {                                                             /* SUBJECT_NAME / ISSUER_NAME */
-            const BLOB_ *b = (const BLOB_ *)para; const BLOB_ &n = type == 0x20004 ? x->info.Issuer : x->info.Subject;
-            m = b && b->cbData == n.cbData && !memcmp(b->pbData, n.pbData, n.cbData);
-            break;
-        }
-        case 0xB0000: { const CERT_INFO_ *ci = (const CERT_INFO_ *)para;                         /* SUBJECT_CERT: issuer + serial */
-            m = ci && ci->Issuer.cbData == x->info.Issuer.cbData && !memcmp(ci->Issuer.pbData, x->info.Issuer.pbData, ci->Issuer.cbData) &&
-                ci->SerialNumber.cbData == x->info.SerialNumber.cbData && !memcmp(ci->SerialNumber.pbData, x->info.SerialNumber.pbData, ci->SerialNumber.cbData);
-            break; }
-        case 0xD0000: { const CERT_CONTEXT_ *o = (const CERT_CONTEXT_ *)para; m = o && o->cbCertEncoded == c->cbCertEncoded && !memcmp(o->pbCertEncoded, c->pbCertEncoded, c->cbCertEncoded); break; }
-        default: break;
-        }
-        if (m) found = c; else cert_release(x);   /* the found one keeps its reference for the caller */
-    }
-    if (!found) tt_set_last_error((DWORD)CRYPT_E_NOT_FOUND);
-    return found;
-}
-static WINAPI LONG tt_CertVerifyTimeValidity(const FT_ *t, const CERT_INFO_ *i)
-{
-    uint64_t now;
-    if (t) now = ((uint64_t)t->hi << 32) | t->lo;
-    else { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); now = (uint64_t)(ts.tv_sec + 11644473600LL) * 10000000ull; }
-    uint64_t nb = ((uint64_t)i->NotBefore.hi << 32) | i->NotBefore.lo, na = ((uint64_t)i->NotAfter.hi << 32) | i->NotAfter.lo;
-    return now < nb ? -1 : now > na ? 1 : 0;
-}
-static WINAPI BOOL tt_CertCompareCertificate(DWORD enc, const CERT_INFO_ *a, const CERT_INFO_ *b)
-{
-    (void)enc;
-    return a && b && a->Issuer.cbData == b->Issuer.cbData && !memcmp(a->Issuer.pbData, b->Issuer.pbData, a->Issuer.cbData) &&
-           a->SerialNumber.cbData == b->SerialNumber.cbData && !memcmp(a->SerialNumber.pbData, b->SerialNumber.pbData, a->SerialNumber.cbData);
-}
-static WINAPI BOOL tt_CertCompareCertificateName(DWORD enc, const BLOB_ *a, const BLOB_ *b) { (void)enc; return a && b && a->cbData == b->cbData && !memcmp(a->pbData, b->pbData, a->cbData); }
-static WINAPI EXT_ *tt_CertFindExtension(const char *oid, DWORD n, EXT_ *exts)
-{
-    for (DWORD i = 0; i < n && oid; i++) if (exts[i].pszObjId && !strcmp(exts[i].pszObjId, oid)) return &exts[i];
-    return NULL;
-}
-static WINAPI BOOL tt_CertGetIntendedKeyUsage(DWORD enc, const CERT_INFO_ *i, BYTE *u, DWORD n) { (void)enc; (void)i; if (u && n) memset(u, 0, n); return FALSE; }
-static WINAPI BOOL tt_CertGetEnhancedKeyUsage(const CERT_CONTEXT_ *c, DWORD f, void *u, DWORD *n) { (void)c; (void)f; (void)u; if (n) *n = 0; tt_set_last_error((DWORD)CRYPT_E_NOT_FOUND); return FALSE; }
-
-/* ---- certificate chains through OpenSSL's verifier ---- */
-namespace {
-struct TRUST_STATUS_ { DWORD dwErrorStatus, dwInfoStatus; };
-struct CHAIN_ELEMENT_ { DWORD cbSize; const CERT_CONTEXT_ *pCertContext; TRUST_STATUS_ TrustStatus; void *pRevocationInfo, *pIssuanceUsage, *pApplicationUsage; WCHAR *pwszExtendedErrorInfo; };
-struct SIMPLE_CHAIN_ { DWORD cbSize; TRUST_STATUS_ TrustStatus; DWORD cElement; CHAIN_ELEMENT_ **rgpElement; void *pTrustListInfo; BOOL fHasRevocationFreshnessTime; DWORD dwRevocationFreshnessTime; };
-struct CHAIN_CONTEXT_ { DWORD cbSize; TRUST_STATUS_ TrustStatus; DWORD cChain; SIMPLE_CHAIN_ **rgpChain; DWORD cLowerQualityChainContext; void *rgpLowerQualityChainContext;
-                        BOOL fHasRevocationFreshnessTime; DWORD dwRevocationFreshnessTime; DWORD dwCreateFlags; GUID ChainId; };
-struct chain_holder { CHAIN_CONTEXT_ ctx; SIMPLE_CHAIN_ simple; SIMPLE_CHAIN_ *simple_p; std::vector<CHAIN_ELEMENT_> elems; std::vector<CHAIN_ELEMENT_ *> elem_p; LONG refs = 1; };
-enum : DWORD { CERT_TRUST_IS_NOT_TIME_VALID = 0x1, CERT_TRUST_IS_NOT_SIGNATURE_VALID = 0x8, CERT_TRUST_IS_UNTRUSTED_ROOT = 0x20,
-               CERT_TRUST_IS_PARTIAL_CHAIN = 0x10000, CERT_TRUST_HAS_EXACT_MATCH_ISSUER = 0x1, CERT_TRUST_IS_SELF_SIGNED = 0x8 };
-}
-static WINAPI BOOL tt_CertGetCertificateChain(void *engine, const CERT_CONTEXT_ *leaf, const FT_ *time, void *additional, void *para, DWORD flags, void *res, const CHAIN_CONTEXT_ **out)
-{
-    (void)engine; (void)para; (void)res;
-    if (!leaf || !out) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
-    X509_STORE *trust = X509_STORE_new();
-    cert_store *root = system_store("ROOT");
-    { tt::ScopedLock l(root->lock); for (cert *c : root->certs) X509_STORE_add_cert(trust, c->x); }
-    STACK_OF(X509) *untrusted = sk_X509_new_null();
-    cert_store *extra = as_store(additional);
-    if (extra) { tt::ScopedLock l(extra->lock); for (cert *c : extra->certs) sk_X509_push(untrusted, c->x); }
-    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
-    X509_STORE_CTX_init(ctx, trust, as_cert(leaf)->x, untrusted);
-    if (time) { uint64_t v = ((uint64_t)time->hi << 32) | time->lo; X509_STORE_CTX_set_time(ctx, 0, (time_t)(v / 10000000ull - 11644473600ull)); }
-    int ok = X509_verify_cert(ctx);
-    int err = X509_STORE_CTX_get_error(ctx);
-    STACK_OF(X509) *built = X509_STORE_CTX_get1_chain(ctx);
-    chain_holder *h = new chain_holder();
-    DWORD status = 0;
-    if (!ok) switch (err) {
-        case X509_V_ERR_CERT_NOT_YET_VALID: case X509_V_ERR_CERT_HAS_EXPIRED: status |= CERT_TRUST_IS_NOT_TIME_VALID; break;
-        case X509_V_ERR_CERT_SIGNATURE_FAILURE: status |= CERT_TRUST_IS_NOT_SIGNATURE_VALID; break;
-        case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT: status |= CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_UNTRUSTED_ROOT; break;
-        default: status |= CERT_TRUST_IS_UNTRUSTED_ROOT; break;
-    }
-    int n = built ? sk_X509_num(built) : 0;
-    if (!n) n = 1;
-    h->elems.resize(n); h->elem_p.resize(n);
-    for (int i = 0; i < n; i++) {
-        CHAIN_ELEMENT_ &e = h->elems[i];
-        memset(&e, 0, sizeof e); e.cbSize = sizeof e;
-        if (i == 0) e.pCertContext = tt_CertDuplicateCertificateContext(leaf);
-        else {
-            unsigned char *der = NULL; int l = i2d_X509(sk_X509_value(built, i), &der);
-            e.pCertContext = l > 0 ? tt_CertCreateCertificateContext(1, der, (DWORD)l) : NULL;
-            OPENSSL_free(der);
-        }
-        X509 *xi = built && i < sk_X509_num(built) ? sk_X509_value(built, i) : NULL;
-        if (i + 1 < n) e.TrustStatus.dwInfoStatus = (DWORD)CERT_TRUST_HAS_EXACT_MATCH_ISSUER;
-        else e.TrustStatus.dwInfoStatus = xi && X509_check_issued(xi, xi) == X509_V_OK ? (DWORD)CERT_TRUST_IS_SELF_SIGNED : 0;
-        if (i == n - 1) e.TrustStatus.dwErrorStatus = status & (CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN);
-        if (i == 0) e.TrustStatus.dwErrorStatus |= status & (CERT_TRUST_IS_NOT_TIME_VALID | CERT_TRUST_IS_NOT_SIGNATURE_VALID);
-        h->elem_p[i] = &e;
-    }
-    h->simple = { sizeof(SIMPLE_CHAIN_), { status, 0 }, (DWORD)n, h->elem_p.data(), NULL, FALSE, 0 };
-    h->simple_p = &h->simple;
-    memset(&h->ctx, 0, sizeof h->ctx);
-    h->ctx.cbSize = sizeof h->ctx; h->ctx.TrustStatus.dwErrorStatus = status; h->ctx.cChain = 1; h->ctx.rgpChain = &h->simple_p; h->ctx.dwCreateFlags = flags;
-    if (built) OSSL_STACK_OF_X509_free(built);
-    X509_STORE_CTX_free(ctx); sk_X509_free(untrusted); X509_STORE_free(trust); tt_CertCloseStore(root, 0);
-    *out = &h->ctx;
-    return TRUE;
-}
-static WINAPI void tt_CertFreeCertificateChain(const CHAIN_CONTEXT_ *c)
-{
-    if (!c) return;
-    chain_holder *h = (chain_holder *)c;
-    if (__atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL)) return;
-    for (auto &e : h->elems) tt_CertFreeCertificateContext(e.pCertContext);
-    delete h;
-}
-static WINAPI const CHAIN_CONTEXT_ *tt_CertDuplicateCertificateChain(const CHAIN_CONTEXT_ *c) { if (c) __atomic_add_fetch(&((chain_holder *)c)->refs, 1, __ATOMIC_ACQ_REL); return c; }
-/* CERT_CHAIN_POLICY_PARA { cbSize, dwFlags, pvExtraPolicyPara }, CERT_CHAIN_POLICY_STATUS { cbSize, dwError, lChainIndex, lElementIndex, pvExtra } */
-struct POLICY_PARA_ { DWORD cbSize, dwFlags; void *pvExtraPolicyPara; };
-struct POLICY_STATUS_ { DWORD cbSize, dwError; LONG lChainIndex, lElementIndex; void *pvExtraPolicyStatus; };
-struct SSL_EXTRA_ { DWORD cbSize, dwAuthType, fdwChecks; WCHAR *pwszServerName; };
-static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const CHAIN_CONTEXT_ *chain, const POLICY_PARA_ *para, POLICY_STATUS_ *st)
-{
-    if (!chain || !st) return FALSE;
-    uintptr_t id = (uintptr_t)policy;
-    DWORD e = chain->TrustStatus.dwErrorStatus;
-    st->dwError = 0; st->lChainIndex = st->lElementIndex = -1;
-    if (e & CERT_TRUST_IS_UNTRUSTED_ROOT) st->dwError = (DWORD)0x800B0109;          /* CERT_E_UNTRUSTEDROOT */
-    else if (e & CERT_TRUST_IS_PARTIAL_CHAIN) st->dwError = (DWORD)0x800B010A;      /* CERT_E_CHAINING */
-    else if (e & CERT_TRUST_IS_NOT_TIME_VALID) st->dwError = (DWORD)0x800B0101;     /* CERT_E_EXPIRED */
-    else if (e) st->dwError = (DWORD)0x80096004;                                    /* TRUST_E_CERT_SIGNATURE */
-    if (!st->dwError && id == 4 /* CERT_CHAIN_POLICY_SSL */ && para && para->pvExtraPolicyPara) {
-        const SSL_EXTRA_ *x = (const SSL_EXTRA_ *)para->pvExtraPolicyPara;
-        if (x->pwszServerName && chain->cChain && chain->rgpChain[0]->cElement) {
-            std::string host = wstr8(x->pwszServerName);
-            X509 *leaf = as_cert(chain->rgpChain[0]->rgpElement[0]->pCertContext)->x;
-            if (check_host(leaf, host) != 1) st->dwError = (DWORD)0x800B010F;   /* CERT_E_CN_NO_MATCH */
-        }
-    }
-    if (st->dwError) { st->lChainIndex = 0; st->lElementIndex = 0; }
-    return TRUE;
-}
-
-/* ---- base64 / hex strings ---- */
-namespace {
-const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-std::string to_base64(const BYTE *d, DWORD n, bool crlf, bool cr)
-{
-    std::string o; int col = 0;
-    for (DWORD i = 0; i < n; i += 3) {
-        uint32_t v = (uint32_t)d[i] << 16 | (i + 1 < n ? (uint32_t)d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
-        o += b64[v >> 18]; o += b64[(v >> 12) & 63]; o += i + 1 < n ? b64[(v >> 6) & 63] : '='; o += i + 2 < n ? b64[v & 63] : '=';
-        if (crlf && (col += 4) == 64) { if (cr) o += '\r'; o += '\n'; col = 0; }
-    }
-    if (crlf && col) { if (cr) o += '\r'; o += '\n'; }
-    return o;
-}
-bool from_base64(const std::string &s, std::vector<unsigned char> &out)
-{
-    uint32_t acc = 0; int bits = 0;
-    for (char c : s) {
-        if (c == '=' ) break;
-        const char *p = strchr(b64, c);
-        if (!p || !c) { if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue; return false; }
-        acc = (acc << 6) | (uint32_t)(p - b64); bits += 6;
-        if (bits >= 8) { bits -= 8; out.push_back((unsigned char)(acc >> bits)); }
-    }
-    return true;
-}
-std::string strip_pem(const std::string &s)
-{
-    size_t b = s.find("-----BEGIN");
-    if (b == std::string::npos) return s;
-    size_t e1 = s.find('\n', b); size_t e = s.find("-----END", e1);
-    return e1 == std::string::npos ? s : s.substr(e1 + 1, e == std::string::npos ? std::string::npos : e - e1 - 1);
-}
-BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, std::string &o)
-{
-    DWORD type = flags & 0xffff; bool nocrlf = flags & 0x40000000, nocr = flags & 0x80000000;
-    switch (type) {
-    case 0: o = "-----BEGIN CERTIFICATE-----\r\n" + to_base64(d, n, true, true) + "-----END CERTIFICATE-----\r\n"; break;
-    case 1: o = to_base64(d, n, !nocrlf, !nocr); break;
-    case 3: o = "-----BEGIN NEW CERTIFICATE REQUEST-----\r\n" + to_base64(d, n, true, true) + "-----END NEW CERTIFICATE REQUEST-----\r\n"; break;
-    case 9: o = "-----BEGIN X509 CRL-----\r\n" + to_base64(d, n, true, true) + "-----END X509 CRL-----\r\n"; break;
-    case 0xc: { char b[3]; for (DWORD i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; } if (!nocrlf) o += nocr ? "\n" : "\r\n"; break; }
-    case 4: {
-        char b[4];
-        for (DWORD i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; if (i + 1 < n) o += (i % 16 == 15) ? "\r\n" : (i % 8 == 7 ? "  " : " "); }
-        o += "\r\n"; break;
-    }
-    case 2: o.assign((const char *)d, n); break;
-    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-    }
-    if (nocrlf) { std::string t; for (char c : o) if (c != '\r' && c != '\n') t += c; o = t; }
-    return TRUE;
-}
-BOOL decode_string(const std::string &in, DWORD flags, std::vector<unsigned char> &out, DWORD *used)
-{
-    DWORD type = flags & 0xffff;
-    auto hex = [&](void) {
-        int hi = -1;
-        for (char c : in) {
-            int v = isdigit((unsigned char)c) ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
-            if (v < 0) { if (isspace((unsigned char)c)) continue; return false; }
-            if (hi < 0) hi = v; else { out.push_back((unsigned char)(hi << 4 | v)); hi = -1; }
-        }
-        return hi < 0;
-    };
-    switch (type) {
-    case 1: if (used) *used = 1; return from_base64(in, out);
-    case 0: case 3: case 9: if (used) *used = type; return from_base64(strip_pem(in), out);
-    case 6: if (used) *used = in.find("-----BEGIN") != std::string::npos ? 0 : 1; return from_base64(strip_pem(in), out);   /* BASE64_ANY */
-    case 4: case 0xc: case 8: if (used) *used = 0xc; return hex();
-    case 2: if (used) *used = 2; out.assign(in.begin(), in.end()); return TRUE;
-    case 7: {                                                                                  /* ANY */
-        if (from_base64(strip_pem(in), out) && !out.empty()) { if (used) *used = 1; return TRUE; }
-        out.assign(in.begin(), in.end()); if (used) *used = 2; return TRUE;
-    }
-    default: return FALSE;
-    }
-}
-}
-static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, char *out, DWORD *cch)
-{
-    if (!d || !cch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string o; if (!encode_string(d, n, flags, o)) return FALSE;
-    if (!out) { *cch = (DWORD)o.size() + 1; return TRUE; }
-    if (*cch < o.size() + 1) { *cch = (DWORD)o.size() + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    memcpy(out, o.c_str(), o.size() + 1); *cch = (DWORD)o.size();
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, WCHAR *out, DWORD *cch)
-{
-    if (!d || !cch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string o; if (!encode_string(d, n, flags, o)) return FALSE;
-    if (!out) { *cch = (DWORD)o.size() + 1; return TRUE; }
-    if (*cch < o.size() + 1) { *cch = (DWORD)o.size() + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    for (size_t i = 0; i <= o.size(); i++) out[i] = (WCHAR)(unsigned char)o.c_str()[i];
-    *cch = (DWORD)o.size();
-    return TRUE;
-}
-static BOOL string_to_binary(const std::string &s, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
-{
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<unsigned char> v;
-    if (!decode_string(s, flags, v, used)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    if (skip) *skip = 0;
-    if (!out) { *cb = (DWORD)v.size(); return TRUE; }
-    if (*cb < v.size()) { *cb = (DWORD)v.size(); tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    memcpy(out, v.data(), v.size()); *cb = (DWORD)v.size();
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptStringToBinaryA(const char *s, DWORD n, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
-{
-    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return string_to_binary(n ? std::string(s, n) : std::string(s), flags, out, cb, skip, used);
-}
-static WINAPI BOOL tt_CryptStringToBinaryW(const WCHAR *s, DWORD n, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
-{
-    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string a; size_t len = n ? n : tt_wcslen(s);
-    for (size_t i = 0; i < len; i++) a += s[i] < 128 ? (char)s[i] : '?';
-    return string_to_binary(a, flags, out, cb, skip, used);
-}
-/* ASN.1 encoding/decoding and object queries need a full CryptoAPI ASN.1 layer */
-static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD e, const char *t, const BYTE *d, DWORD n, DWORD f, void *p, void *o, DWORD *l)
-{ (void)e; (void)t; (void)d; (void)n; (void)f; (void)p; (void)o; (void)l; tt_set_last_error((DWORD)CRYPT_E_ASN1_BADTAG); return FALSE; }
-static WINAPI BOOL tt_CryptDecodeObject(DWORD e, const char *t, const BYTE *d, DWORD n, DWORD f, void *o, DWORD *l)
-{ (void)e; (void)t; (void)d; (void)n; (void)f; (void)o; (void)l; tt_set_last_error((DWORD)CRYPT_E_ASN1_BADTAG); return FALSE; }
-static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD e, const char *t, const void *s, DWORD f, void *p, void *o, DWORD *l)
-{ (void)e; (void)t; (void)s; (void)f; (void)p; (void)o; (void)l; tt_set_last_error((DWORD)CRYPT_E_BAD_ENCODE); return FALSE; }
-
-/* ---- DPAPI: AES-256-GCM with a per-prefix key ---- */
-namespace {
-struct DATA_BLOB_ { DWORD cbData; BYTE *pbData; };
-bool dpapi_key(unsigned char key[32])
-{
-    static unsigned char k[32]; static bool have;
-    static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock g(l);
-    if (!have) {
-        std::string path = std::string(tt_prefix) + "/dpapi.key";
-        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) { have = read(fd, k, 32) == 32; close(fd); }
-        if (!have) {
-            if (getrandom(k, 32, 0) != 32) return false;
-            fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-            if (fd < 0) return false;
-            have = write(fd, k, 32) == 32; close(fd);
-        }
-    }
-    memcpy(key, k, 32);
-    return have;
-}
-}
-bool tt_dpapi_key(unsigned char key[32]) { return dpapi_key(key); }   /* the credential manager's file store (credman.cpp) */
-/* blob: "TTDP" | u32 desc bytes | desc (UTF-16) | nonce[12] | tag[16] | ciphertext; header and entropy are authenticated */
-static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_BLOB_ *entropy, void *res, void *prompt, DWORD flags, DATA_BLOB_ *out)
-{
-    (void)res; (void)prompt; (void)flags;
-    unsigned char key[32];
-    if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!dpapi_key(key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    DWORD dl = desc ? (DWORD)(tt_wcslen(desc) + 1) * 2 : 0, hdr = 8 + dl, total = hdr + 12 + 16 + in->cbData;
-    BYTE *b = (BYTE *)tt_local_alloc(total, false);
-    memcpy(b, "TTDP", 4); memcpy(b + 4, &dl, 4); if (dl) memcpy(b + 8, desc, dl);
-    BYTE *nonce = b + hdr, *tag = nonce + 12, *ct = tag + 16;
-    if (getrandom(nonce, 12, 0) != 12) { tt_heap_free(b); return FALSE; }
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l;
-    int ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, b, (int)hdr);
-    if (ok && entropy && entropy->cbData) ok = EVP_EncryptUpdate(c, NULL, &l, entropy->pbData, (int)entropy->cbData);
-    ok = ok && EVP_EncryptUpdate(c, ct, &l, in->pbData, (int)in->cbData) && EVP_EncryptFinal_ex(c, ct + l, &l) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag);
-    EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
-    if (!ok) { tt_heap_free(b); tt_set_last_error((DWORD)NTE_BAD_KEY); return FALSE; }
-    out->cbData = total; out->pbData = b;
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB_ *entropy, void *res, void *prompt, DWORD flags, DATA_BLOB_ *out)
-{
-    (void)res; (void)prompt; (void)flags;
-    unsigned char key[32];
-    if (!in || !out || !in->pbData || in->cbData < 36 || memcmp(in->pbData, "TTDP", 4)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    DWORD dl; memcpy(&dl, in->pbData + 4, 4);
-    DWORD hdr = 8 + dl;
-    if (dl > in->cbData || hdr + 28 > in->cbData) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    if (!dpapi_key(key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    BYTE *nonce = in->pbData + hdr, *tag = nonce + 12, *ct = tag + 16; DWORD clen = in->cbData - hdr - 28;
-    BYTE *p = (BYTE *)tt_local_alloc(clen ? clen : 1, false);
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
-    int ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_DecryptUpdate(c, NULL, &l, in->pbData, (int)hdr);
-    if (ok && entropy && entropy->cbData) ok = EVP_DecryptUpdate(c, NULL, &l, entropy->pbData, (int)entropy->cbData);
-    ok = ok && EVP_DecryptUpdate(c, p, &l, ct, (int)clen) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, tag) && EVP_DecryptFinal_ex(c, p + l, &l2);
-    EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
-    if (!ok) { tt_heap_free(p); tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    out->cbData = clen; out->pbData = p;
-    if (desc) { *desc = (WCHAR *)tt_local_alloc(dl ? dl : 2, true); if (dl) memcpy(*desc, in->pbData + 8, dl); }
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptProtectMemory(void *p, DWORD n, DWORD flags) { (void)p; (void)flags; return n % 16 == 0 ? TRUE : FALSE; }
-static WINAPI BOOL tt_CryptUnprotectMemory(void *p, DWORD n, DWORD flags) { (void)p; (void)flags; return n % 16 == 0 ? TRUE : FALSE; }
-
-/* ---- ncrypt and wintrust: no key storage providers, no Authenticode verification ---- */
-static WINAPI LONG tt_NCryptOpenStorageProvider(void **p, const WCHAR *n, DWORD f) { (void)n; (void)f; if (p) *p = NULL; return NTE_NOT_SUPPORTED; }
-static WINAPI LONG tt_NCryptFreeObject(void *o) { (void)o; return 0; }
-static WINAPI LONG tt_NCryptOpenKey(void *p, void **k, const WCHAR *n, DWORD s, DWORD f) { (void)p; (void)n; (void)s; (void)f; if (k) *k = NULL; return (LONG)0x80090016 /* NTE_BAD_KEYSET */; }
-static WINAPI LONG tt_NCryptIsKeyHandle(void *k) { (void)k; return FALSE; }
-
-
-/* ================================================================== Authenticode and PKCS#7 messages */
-/* WinVerifyTrust checks a PE file's embedded signature: the image hash (the file without its
- * checksum, its security directory entry and the signature) against the digest in the signed
- * SpcIndirectDataContent, the signer's messageDigest attribute against that content, and the
- * signature over the authenticated attributes. The chain to a trusted root is checked against
- * the host's CA store but not enforced: the roots Windows uses for code signing are mostly not
- * in Linux CA bundles. CryptQueryObject and CryptMsgGetParam expose the signature the way
- * programs read the publisher (signer info, certificates). */
-namespace {
-struct crypt_msg { DWORD magic = 0x4D534743; PKCS7 *p7 = nullptr; std::vector<unsigned char> der; };
-crypt_msg *as_msg(void *h) { crypt_msg *m = (crypt_msg *)h; return m && m->magic == 0x4D534743 ? m : nullptr; }
-crypt_msg *msg_from_der(const unsigned char *d, size_t n)
-{
-    const unsigned char *p = d;
-    PKCS7 *p7 = d2i_PKCS7(NULL, &p, (long)n);
-    if (!p7) return nullptr;
-    if (!PKCS7_type_is_signed(p7)) { PKCS7_free(p7); return nullptr; }
-    crypt_msg *m = new crypt_msg;
-    m->p7 = p7; m->der.assign(d, d + n);
-    return m;
-}
-uint32_t rd32(const std::vector<unsigned char> &f, size_t o) { return o + 4 <= f.size() ? (uint32_t)f[o] | f[o + 1] << 8 | f[o + 2] << 16 | (uint32_t)f[o + 3] << 24 : 0; }
-uint16_t rd16(const std::vector<unsigned char> &f, size_t o) { return o + 2 <= f.size() ? (uint16_t)(f[o] | f[o + 1] << 8) : 0; }
-/* the PE's security directory: offset of its entry, the certificate table, the PKCS#7 inside */
-bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig)
-{
-    if (f.size() < 0x40 || f[0] != 'M' || f[1] != 'Z') return false;
-    uint32_t pe = rd32(f, 0x3c);
-    if ((size_t)pe + 24 + 96 > f.size() || memcmp(&f[pe], "PE\0\0", 4)) return false;
-    uint16_t magic = rd16(f, pe + 24);
-    size_t dd = pe + 24 + (magic == 0x20b ? 112 : 96);
-    *dir = dd + 4 * 8;   /* IMAGE_DIRECTORY_ENTRY_SECURITY */
-    *off = rd32(f, *dir); *len = rd32(f, *dir + 4);
-    if (!*off || *len < 8 || (size_t)*off + *len > f.size()) return false;
-    uint32_t wl = rd32(f, *off);
-    if (rd16(f, *off + 6) != 2 /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */ || wl < 8 || wl > *len) return false;
-    if (sig) sig->assign(f.begin() + *off + 8, f.begin() + *off + wl);
-    return true;
-}
-bool pe_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out)
-{
-    size_t dir; uint32_t off, len;
-    if (!pe_signature(f, &dir, &off, &len, nullptr)) return false;
-    size_t cks = rd32(f, 0x3c) + 24 + 64;   /* OptionalHeader.CheckSum */
-    EVP_MD_CTX *c = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(c, md, NULL);
-    EVP_DigestUpdate(c, f.data(), cks);
-    EVP_DigestUpdate(c, f.data() + cks + 4, dir - (cks + 4));
-    EVP_DigestUpdate(c, f.data() + dir + 8, off - (dir + 8));
-    if ((size_t)off + len < f.size()) EVP_DigestUpdate(c, f.data() + off + len, f.size() - off - len);
-    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-    EVP_DigestFinal_ex(c, h, &hl);
-    EVP_MD_CTX_free(c);
-    out.assign(h, h + hl);
-    return true;
-}
-/* the signed content: DER of SpcIndirectDataContent (Authenticode) or the data octets */
-bool signed_content(PKCS7 *p7, std::vector<unsigned char> &der, bool *whole = nullptr)
-{
-    PKCS7 *c = p7->d.sign->contents;
-    if (!c) return false;
-    if (whole) *whole = true;   /* digest over all the bytes (CMS: an OCTET STRING), or over the SEQUENCE's value (Authenticode) */
-    if (c->d.other && c->d.other->type == V_ASN1_OCTET_STRING && !PKCS7_type_is_data(c)) {
-        ASN1_STRING *o = c->d.other->value.octet_string;
-        der.assign(ASN1_STRING_get0_data(o), ASN1_STRING_get0_data(o) + asn1_len(o));
-        return true;
-    }
-    if (PKCS7_type_is_data(c) && c->d.data) { der.assign(ASN1_STRING_get0_data(c->d.data), ASN1_STRING_get0_data(c->d.data) + asn1_len(c->d.data)); return true; }
-    if (c->d.other && c->d.other->type == V_ASN1_SEQUENCE) {
-        ASN1_STRING *s = c->d.other->value.sequence;
-        der.assign(ASN1_STRING_get0_data(s), ASN1_STRING_get0_data(s) + asn1_len(s));
-        if (whole) *whole = false;
-        return true;
-    }
-    return false;
-}
-/* SpcIndirectDataContent ::= SEQUENCE { data SpcAttributeTypeAndOptionalValue, messageDigest DigestInfo } */
-bool indirect_digest(const std::vector<unsigned char> &der, const EVP_MD **md, std::vector<unsigned char> &dig)
-{
-    const unsigned char *p = der.data(), *end = p + der.size();
-    long l; int tag, cls;
-    if (ASN1_get_object(&p, &l, &tag, &cls, end - p) & 0x80 || tag != V_ASN1_SEQUENCE) return false;
-    const unsigned char *q = p;   /* first element: skip */
-    if (ASN1_get_object(&q, &l, &tag, &cls, end - q) & 0x80) return false;
-    q += l;
-    if (ASN1_get_object(&q, &l, &tag, &cls, end - q) & 0x80 || tag != V_ASN1_SEQUENCE) return false;   /* DigestInfo */
-    const unsigned char *di_end = q + l;
-    X509_ALGOR *alg = d2i_X509_ALGOR(NULL, &q, di_end - q);
-    if (!alg) return false;
-    const ASN1_OBJECT *obj; X509_ALGOR_get0(&obj, NULL, NULL, alg);
-    *md = EVP_get_digestbyobj(obj);
-    X509_ALGOR_free(alg);
-    ASN1_OCTET_STRING *os = d2i_ASN1_OCTET_STRING(NULL, &q, di_end - q);
-    if (!os || !*md) { ASN1_OCTET_STRING_free(os); return false; }
-    dig.assign(ASN1_STRING_get0_data(os), ASN1_STRING_get0_data(os) + asn1_len(os));
-    ASN1_OCTET_STRING_free(os);
-    return true;
-}
-/* the signer's checks: messageDigest over the content's value bytes, signature over the attributes */
-long verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
-{
-    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
-    if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
-    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
-    X509 *signer = X509_find_by_issuer_and_serial(p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
-    if (!signer) return 0x800B0100;
-    if (signer_out) *signer_out = signer;
-    const EVP_MD *md = EVP_get_digestbyobj(si->digest_alg->algorithm);
-    if (!md) return 0x80096010;
-    /* the content's value: without the outer tag and length */
-    const unsigned char *p = content.data(); long l = (long)content.size(); int tag, cls;
-    if (!whole && ASN1_get_object(&p, &l, &tag, &cls, (long)content.size()) & 0x80) return 0x80096010;
-    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-    EVP_Digest(p, (size_t)l, h, &hl, md, NULL);
-    const ASN1_OCTET_STRING *want = PKCS7_digest_from_attributes(si->auth_attr);
-    if (!want || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl)) return 0x80096010;   /* TRUST_E_BAD_DIGEST */
-    unsigned char *abuf = NULL;
-    int alen = ASN1_item_i2d((ASN1_VALUE *)si->auth_attr, &abuf, ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
-    EVP_MD_CTX *c = EVP_MD_CTX_new();
-    int ok = alen > 0 && EVP_DigestVerifyInit(c, NULL, md, NULL, X509_get0_pubkey(signer)) == 1 &&
-             EVP_DigestVerify(c, ASN1_STRING_get0_data(si->enc_digest), (size_t)asn1_len(si->enc_digest), abuf, (size_t)alen) == 1;
-    EVP_MD_CTX_free(c);
-    OPENSSL_free(abuf);
-    return ok ? 0 : 0x80096010;
-}
-bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out)
-{
-    std::string w = wstr8(path);
-    char *u = tt_win_to_unix(w.c_str());
-    if (!u) return false;
-    int fd = open(u, O_RDONLY | O_CLOEXEC);
-    free(u);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) || st.st_size > (off_t)1 << 31) { close(fd); return false; }
-    out.resize((size_t)st.st_size);
-    size_t got = 0;
-    while (got < out.size()) { ssize_t r = read(fd, out.data() + got, out.size() - got); if (r <= 0) break; got += (size_t)r; }
-    close(fd);
-    out.resize(got);
-    return true;
-}
-/* WinVerifyTrust on one file: 0 or a TRUST_E_* code */
-long verify_pe(const std::vector<unsigned char> &f, const std::string &name)
-{
-    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
-    if (!pe_signature(f, &dir, &off, &len, &sig)) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
-    crypt_msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m) return 0x80096010;
-    std::vector<unsigned char> content, want, have;
-    const EVP_MD *md = nullptr;
-    long r = 0;
-    bool whole = true;
-    if (!signed_content(m->p7, content, &whole) || !indirect_digest(content, &md, want)) r = 0x80096010;
-    else if (!pe_image_hash(f, md, have) || have != want) r = 0x80096010;   /* the file was changed after signing */
-    X509 *signer = nullptr;
-    if (!r) r = verify_signer(m->p7, content, whole, &signer);
-    if (!r && signer && tt_debug) {   /* the chain: reported, not enforced (see above) */
-        X509_STORE *trust = X509_STORE_new();
-        cert_store *root = system_store("ROOT");
-        { tt::ScopedLock l(root->lock); for (cert *c : root->certs) X509_STORE_add_cert(trust, c->x); }
-        X509_STORE_CTX *ctx = X509_STORE_CTX_new();
-        X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert);
-        X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
-        X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_NO_CHECK_TIME);
-        int ok = X509_verify_cert(ctx);
-        char sub[256]; X509_NAME_oneline(X509_get_subject_name(signer), sub, sizeof sub);
-        TT_TRACE("WinVerifyTrust(%s): signed by %s, chain %s\n", name.c_str(), sub, ok == 1 ? "trusted" : X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx)));
-        X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
-    }
-    if (r) TT_TRACE("WinVerifyTrust(%s): %#lx\n", name.c_str(), r);
-    PKCS7_free(m->p7); delete m;
-    return r;
-}
-} // namespace
-
-/* Authenticode check of a file Titania itself runs (the VC++ redistributable, src/vcredist.cpp): the
- * WinVerifyTrust checks above, then the signer's chain built from the signature's certificates must
- * end at one of the given roots (DER) and only there, and the signer must allow code signing. The
- * host CA store plays no part. Validity periods are not checked: the signatures are timestamped and
- * outlive their leaf certificates, as on Windows. Returns 0 or a TRUST_E_ and CERT_E_ code; the
- * signer's subject ("/C=US/.../O=Microsoft Corporation/CN=...") goes to subject. */
-long tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
-                                char *subject, size_t subject_size)
-{
-    if (subject && subject_size) subject[0] = 0;
-    std::vector<unsigned char> f;
-    {
-        int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return 0x80092003;   /* CRYPT_E_FILE_ERROR */
-        struct stat st;
-        if (fstat(fd, &st) || st.st_size > (off_t)1 << 31) { close(fd); return 0x80092003; }
-        f.resize((size_t)st.st_size);
-        size_t got = 0;
-        while (got < f.size()) { ssize_t r = read(fd, f.data() + got, f.size() - got); if (r <= 0) break; got += (size_t)r; }
-        close(fd);
-        if (got != f.size()) return 0x80092003;
-    }
-    long r = verify_pe(f, unix_path);
-    if (r) return r;
-    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
-    pe_signature(f, &dir, &off, &len, &sig);
-    crypt_msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m) return 0x80096010;
-    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
-    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
-    X509 *signer = X509_find_by_issuer_and_serial(m->p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
-    X509_STORE *trust = X509_STORE_new();
-    for (int i = 0; i < nroots; i++) {
-        const unsigned char *p = roots[i];
-        if (X509 *x = d2i_X509(NULL, &p, (long)root_lens[i])) { X509_STORE_add_cert(trust, x); X509_free(x); }
-    }
-    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
-    X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert);
-    X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
-    X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_NO_CHECK_TIME);
-    int ok = X509_verify_cert(ctx);
-    if (ok != 1) {
-        int e = X509_STORE_CTX_get_error(ctx);
-        r = e == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY || e == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
-            e == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT || e == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT ? 0x800B0109 /* CERT_E_UNTRUSTEDROOT */
-                                                                                                  : 0x800B010A; /* CERT_E_CHAINING */
-        TT_TRACE("authenticode %s: chain: %s\n", unix_path, X509_verify_cert_error_string(e));
-    } else {
-        /* code signing: no extended key usage at all, or one that lists it */
-        uint32_t xku = X509_get_extended_key_usage(signer);
-        if (!(xku & XKU_CODE_SIGN)) r = 0x800B0110;   /* CERT_E_WRONG_USAGE */
-    }
-    if (subject && subject_size) X509_NAME_oneline(X509_get_subject_name(signer), subject, (int)subject_size);
-    X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
-    PKCS7_free(m->p7); delete m;
-    return r;
-}
-
-namespace {
-
-/* building CryptoAPI structures in the caller's buffer: a size pass (base NULL), then a fill pass */
-struct packer {
-    BYTE *base; size_t cap, pos = 0;
-    void *take(size_t n, size_t align)
-    {
-        pos = (pos + align - 1) & ~(align - 1);
-        void *p = base && pos + n <= cap ? base + pos : nullptr;
-        pos += n;
-        return p;
-    }
-    BYTE *bytes(const unsigned char *d, size_t n) { BYTE *p = (BYTE *)take(n ? n : 1, 1); if (p && n) memcpy(p, d, n); return n ? p : nullptr; }
-    char *str(const std::string &s) { return (char *)bytes((const unsigned char *)s.c_str(), s.size() + 1); }
-};
-struct ATTR_ { char *pszObjId; DWORD cValue; BLOB_ *rgValue; };
-struct ATTRS_ { DWORD cAttr; ATTR_ *rgAttr; };
-struct SIGNER_INFO_ { DWORD dwVersion; BLOB_ Issuer, SerialNumber; ALGID_ HashAlgorithm, HashEncryptionAlgorithm; BLOB_ EncryptedHash; ATTRS_ AuthAttrs, UnauthAttrs; };
-std::string oid_text(const ASN1_OBJECT *o) { char b[128]; OBJ_obj2txt(b, sizeof b, o, 1); return b; }
-void pack_blob(packer &pk, BLOB_ *b, const unsigned char *d, size_t n) { BYTE *p = pk.bytes(d, n); if (b) { b->cbData = (DWORD)n; b->pbData = p; } }
-std::vector<unsigned char> le_serial(const ASN1_INTEGER *sn)
-{
-    BIGNUM *bn = ASN1_INTEGER_to_BN(sn, NULL);
-    std::vector<unsigned char> s(BN_num_bytes(bn) ? BN_num_bytes(bn) : 1);
-    BN_bn2bin(bn, s.data()); BN_free(bn);
-    if (s[0] & 0x80) s.insert(s.begin(), 0);
-    return std::vector<unsigned char>(s.rbegin(), s.rend());
-}
-void pack_algid(packer &pk, ALGID_ *a, const X509_ALGOR *alg)
-{
-    const ASN1_OBJECT *o; int pt; const void *pv; X509_ALGOR_get0(&o, &pt, &pv, alg);
-    char *s = pk.str(oid_text(o));
-    std::vector<unsigned char> par;
-    if (pt != V_ASN1_UNDEF) {
-        ASN1_TYPE *t = ASN1_TYPE_new(); ASN1_TYPE_set1(t, pt, pv);
-        unsigned char *d = NULL; int n = i2d_ASN1_TYPE(t, &d);
-        if (n > 0) par.assign(d, d + n);
-        OPENSSL_free(d); ASN1_TYPE_free(t);
-    }
-    BYTE *pp = par.empty() ? nullptr : pk.bytes(par.data(), par.size());
-    if (a) { a->pszObjId = s; a->Parameters.cbData = (DWORD)par.size(); a->Parameters.pbData = pp; }
-}
-void pack_attrs(packer &pk, ATTRS_ *out, STACK_OF(X509_ATTRIBUTE) *attrs)
-{
-    int n = attrs ? sk_X509_ATTRIBUTE_num(attrs) : 0;
-    ATTR_ *arr = (ATTR_ *)pk.take(sizeof(ATTR_) * (n ? n : 1), sizeof(void *));
-    if (out) { out->cAttr = (DWORD)n; out->rgAttr = n ? arr : nullptr; }
-    for (int i = 0; i < n; i++) {
-        X509_ATTRIBUTE *a = sk_X509_ATTRIBUTE_value(attrs, i);
-        int nv = X509_ATTRIBUTE_count(a);
-        char *oid = pk.str(oid_text(X509_ATTRIBUTE_get0_object(a)));
-        BLOB_ *vals = (BLOB_ *)pk.take(sizeof(BLOB_) * (nv ? nv : 1), sizeof(void *));
-        if (arr) { arr[i].pszObjId = oid; arr[i].cValue = (DWORD)nv; arr[i].rgValue = vals; }
-        for (int k = 0; k < nv; k++) {
-            unsigned char *d = NULL; int dl = i2d_ASN1_TYPE(X509_ATTRIBUTE_get0_type(a, k), &d);
-            pack_blob(pk, vals ? &vals[k] : nullptr, d, dl > 0 ? (size_t)dl : 0);
-            OPENSSL_free(d);
-        }
-    }
-}
-size_t pack_signer_info(packer &pk, PKCS7_SIGNER_INFO *si)
-{
-    SIGNER_INFO_ *s = (SIGNER_INFO_ *)pk.take(sizeof(SIGNER_INFO_), sizeof(void *));
-    if (s) memset(s, 0, sizeof *s);
-    if (s) s->dwVersion = (DWORD)ASN1_INTEGER_get(si->version);
-    unsigned char *d = NULL; int dl = i2d_X509_NAME(si->issuer_and_serial->issuer, &d);
-    pack_blob(pk, s ? &s->Issuer : nullptr, d, dl > 0 ? (size_t)dl : 0); OPENSSL_free(d);
-    std::vector<unsigned char> sn = le_serial(si->issuer_and_serial->serial);
-    pack_blob(pk, s ? &s->SerialNumber : nullptr, sn.data(), sn.size());
-    pack_algid(pk, s ? &s->HashAlgorithm : nullptr, si->digest_alg);
-    pack_algid(pk, s ? &s->HashEncryptionAlgorithm : nullptr, si->digest_enc_alg);
-    pack_blob(pk, s ? &s->EncryptedHash : nullptr, ASN1_STRING_get0_data(si->enc_digest), (size_t)asn1_len(si->enc_digest));
-    pack_attrs(pk, s ? &s->AuthAttrs : nullptr, si->auth_attr);
-    pack_attrs(pk, s ? &s->UnauthAttrs : nullptr, si->unauth_attr);
-    return pk.pos;
-}
-size_t pack_signer_cert_info(packer &pk, PKCS7_SIGNER_INFO *si)
-{
-    CERT_INFO_ *ci = (CERT_INFO_ *)pk.take(sizeof(CERT_INFO_), sizeof(void *));
-    if (ci) memset(ci, 0, sizeof *ci);
-    unsigned char *d = NULL; int dl = i2d_X509_NAME(si->issuer_and_serial->issuer, &d);
-    pack_blob(pk, ci ? &ci->Issuer : nullptr, d, dl > 0 ? (size_t)dl : 0); OPENSSL_free(d);
-    std::vector<unsigned char> sn = le_serial(si->issuer_and_serial->serial);
-    pack_blob(pk, ci ? &ci->SerialNumber : nullptr, sn.data(), sn.size());
-    return pk.pos;
-}
-/* fill or size: the usual (pvData, pcbData) protocol */
-template <class F> BOOL fill(void *buf, DWORD *len, F build)
-{
-    if (!len) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
-    packer sz{ nullptr, 0 };
-    size_t need = build(sz);
-    if (!buf) { *len = (DWORD)need; return TRUE; }
-    if (*len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    memset(buf, 0, need);
-    packer pk{ (BYTE *)buf, *len };
-    build(pk);
-    *len = (DWORD)need;
-    return TRUE;
-}
-cert_store *store_of_msg(crypt_msg *m)
-{
-    cert_store *s = new cert_store();
-    STACK_OF(X509) *certs = m->p7->d.sign->cert;
-    for (int i = 0; certs && i < sk_X509_num(certs); i++) {
-        unsigned char *d = NULL; int dl = i2d_X509(sk_X509_value(certs, i), &d);
-        if (dl > 0) if (cert *c = cert_from_der(d, (DWORD)dl)) { c->ctx.hCertStore = s; s->certs.push_back(c); }
-        OPENSSL_free(d);
-    }
-    return s;
-}
-} // namespace
-
-static WINAPI BOOL tt_CryptMsgGetParam(void *h, DWORD type, DWORD index, void *buf, DWORD *len)
-{
-    crypt_msg *m = as_msg(h);
-    if (!m) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
-    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
-    int nsig = sis ? sk_PKCS7_SIGNER_INFO_num(sis) : 0;
-    STACK_OF(X509) *certs = m->p7->d.sign->cert;
-    int ncert = certs ? sk_X509_num(certs) : 0;
-    auto dword = [&](DWORD v) { return fill(buf, len, [&](packer &p) { DWORD *d = (DWORD *)p.take(4, 4); if (d) *d = v; return p.pos; }); };
-    auto bytes = [&](const unsigned char *d, size_t n) { return fill(buf, len, [&](packer &p) { p.bytes(d, n); return p.pos; }); };
-    switch (type) {
-    case 1: return dword(2);                       /* CMSG_TYPE_PARAM: CMSG_SIGNED */
-    case 5: return dword((DWORD)nsig);             /* CMSG_SIGNER_COUNT_PARAM */
-    case 11: return dword((DWORD)ncert);           /* CMSG_CERT_COUNT_PARAM */
-    case 2: { std::vector<unsigned char> c; if (!signed_content(m->p7, c)) break;   /* CMSG_CONTENT_PARAM: the eContent value */
-              const unsigned char *p = c.data(); long l; int t, cl;
-              if (!PKCS7_type_is_data(m->p7->d.sign->contents) && !(ASN1_get_object(&p, &l, &t, &cl, (long)c.size()) & 0x80)) return bytes(c.data(), c.size());
-              return bytes(c.data(), c.size()); }
-    case 4: { std::string o = oid_text(m->p7->d.sign->contents->type);   /* CMSG_INNER_CONTENT_TYPE_PARAM */
-              return bytes((const unsigned char *)o.c_str(), o.size() + 1); }
-    case 6: case 7:                                /* CMSG_SIGNER_INFO_PARAM, CMSG_SIGNER_CERT_INFO_PARAM */
-        if ((int)index >= nsig) { tt_set_last_error((DWORD)0x80091008 /* CRYPT_E_INVALID_INDEX */); return FALSE; }
-        return fill(buf, len, [&](packer &p) { PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, (int)index); return type == 6 ? pack_signer_info(p, si) : pack_signer_cert_info(p, si); });
-    case 12: {                                     /* CMSG_CERT_PARAM */
-        if ((int)index >= ncert) { tt_set_last_error((DWORD)0x80091008); return FALSE; }
-        unsigned char *d = NULL; int dl = i2d_X509(sk_X509_value(certs, (int)index), &d);
-        BOOL r = bytes(d, dl > 0 ? (size_t)dl : 0); OPENSSL_free(d); return r;
-    }
-    }
-    tt_set_last_error((DWORD)0x80091004 /* CRYPT_E_INVALID_MSG_TYPE */);
-    return FALSE;
-}
-static WINAPI BOOL tt_CryptMsgClose(void *h)
-{
-    crypt_msg *m = as_msg(h);
-    if (!m) return TRUE;
-    if (m->p7) PKCS7_free(m->p7);
-    m->magic = 0; delete m;
-    return TRUE;
-}
-/* decoding a message given in pieces: CryptMsgOpenToDecode, CryptMsgUpdate (final) */
-static WINAPI void *tt_CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD type, ULONG_PTR prov, void *recip, void *stream)
-{ (void)enc; (void)flags; (void)type; (void)prov; (void)recip; if (stream) { tt_set_last_error((DWORD)E_INVALIDARG); return NULL; } return new crypt_msg; }
-static WINAPI BOOL tt_CryptMsgUpdate(void *h, const BYTE *d, DWORD n, BOOL final)
-{
-    crypt_msg *m = as_msg(h);
-    if (!m || m->p7) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
-    m->der.insert(m->der.end(), d, d + n);
-    if (!final) return TRUE;
-    const unsigned char *p = m->der.data();
-    m->p7 = d2i_PKCS7(NULL, &p, (long)m->der.size());
-    if (!m->p7 || !PKCS7_type_is_signed(m->p7)) { if (m->p7) PKCS7_free(m->p7); m->p7 = nullptr; tt_set_last_error((DWORD)0x8009310B /* CRYPT_E_ASN1_BADTAG */); return FALSE; }
-    return TRUE;
-}
-
-/* CryptQueryObject: a file or blob holding a signed PE, a PKCS#7 message or a certificate */
-static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD eft, DWORD f, DWORD *et, DWORD *ct, DWORD *ft, void **s, void **m, const void **c)
-{
-    (void)eft; (void)f;
-    if (s) *s = NULL;
-    if (m) *m = NULL;
-    if (c) *c = NULL;
-    std::vector<unsigned char> data;
-    if (t == 1 /* CERT_QUERY_OBJECT_FILE */) { if (!read_file_w((const WCHAR *)o, data)) { tt_set_last_error(2); return FALSE; } }
-    else if (t == 2 /* CERT_QUERY_OBJECT_BLOB */ && o) { const BLOB_ *b = (const BLOB_ *)o; data.assign(b->pbData, b->pbData + b->cbData); }
-    else { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; }
-    auto out_msg = [&](crypt_msg *msg, DWORD type) {
-        if (et) *et = 0x10001;   /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
-        if (ct) *ct = type;
-        if (ft) *ft = 1;         /* CERT_QUERY_FORMAT_BINARY */
-        if (s) *s = store_of_msg(msg);
-        if (m) *m = msg; else tt_CryptMsgClose(msg);
-        return TRUE;
-    };
-    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
-    if ((ect & (1u << 10)) && pe_signature(data, &dir, &off, &len, &sig)) {   /* CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED */
-        if (crypt_msg *msg = msg_from_der(sig.data(), sig.size())) return out_msg(msg, 10);
-    }
-    if (ect & (1u << 8)) if (crypt_msg *msg = msg_from_der(data.data(), data.size())) return out_msg(msg, 8);   /* PKCS7_SIGNED */
-    if (ect & (1u << 1)) {   /* CERT_QUERY_CONTENT_FLAG_CERT: DER or PEM */
-        std::vector<unsigned char> der = data;
-        if (data.size() > 10 && !memcmp(data.data(), "-----BEGIN", 10)) {
-            BIO *b = BIO_new_mem_buf(data.data(), (int)data.size());
-            X509 *x = PEM_read_bio_X509(b, NULL, NULL, NULL);
-            BIO_free(b);
-            der.clear();
-            if (x) { unsigned char *d = NULL; int dl = i2d_X509(x, &d); if (dl > 0) der.assign(d, d + dl); OPENSSL_free(d); X509_free(x); }
-        }
-        if (cert *x = der.empty() ? nullptr : cert_from_der(der.data(), (DWORD)der.size())) {
-            if (et) *et = 1;
-            if (ct) *ct = 1;    /* CERT_QUERY_CONTENT_CERT */
-            if (ft) *ft = 1;
-            cert_store *st = new cert_store();
-            x->ctx.hCertStore = st; st->certs.push_back(cert_addref(x));
-            if (s) *s = st;
-            if (c) *c = &x->ctx; else cert_release(x);
-            return TRUE;
-        }
-    }
-    tt_set_last_error((DWORD)CRYPT_E_NO_MATCH);
-    return FALSE;
-}
-
-/* WinVerifyTrust with WINTRUST_ACTION_GENERIC_VERIFY_V2-style data for a file */
-struct WINTRUST_FILE_INFO_ { DWORD cbStruct; const WCHAR *pcwszFilePath; HANDLE hFile; const GUID *pgKnownSubject; };
-struct WINTRUST_DATA_ { DWORD cbStruct; void *pPolicyCallbackData, *pSIPClientData; DWORD dwUIChoice, fdwRevocationChecks, dwUnionChoice; void *pChoice;
-                        DWORD dwStateAction; HANDLE hWVTStateData; WCHAR *pwszURLReference; DWORD dwProvFlags, dwUIContext; void *pSignatureSettings; };
-static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
-{
-    (void)h; (void)action;
-    WINTRUST_DATA_ *d = (WINTRUST_DATA_ *)data;
-    if (!d) return (LONG)0x80070057;
-    if (d->dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) { d->hWVTStateData = NULL; return 0; }
-    if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice) return (LONG)TRUST_E_NOSIGNATURE;   /* catalogs, blobs: not here */
-    WINTRUST_FILE_INFO_ *fi = (WINTRUST_FILE_INFO_ *)d->pChoice;
-    std::vector<unsigned char> f;
-    if (!fi->pcwszFilePath || !read_file_w(fi->pcwszFilePath, f)) return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
-    long r = verify_pe(f, wstr8(fi->pcwszFilePath));
-    if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) d->hWVTStateData = (HANDLE)(intptr_t)0x57565453;
-    return r;
-}
-static WINAPI LONG tt_WinVerifyTrustEx(HWND h, const GUID *action, void *data) { return tt_WinVerifyTrust(h, action, data); }
-
-/* chain engines: chains always build against the ROOT store */
-static WINAPI BOOL tt_CertCreateCertificateChainEngine(void *config, void **engine) { (void)config; if (!engine) { tt_set_last_error((DWORD)E_INVALIDARG); return FALSE; } *engine = (void *)(intptr_t)0x43454E47; return TRUE; }
-static WINAPI void tt_CertFreeCertificateChainEngine(void *engine) { (void)engine; }
-static WINAPI void *tt_PFXImportCertStore(BLOB_ *pfx, const WCHAR *pw, DWORD flags)
-{ (void)pfx; (void)pw; (void)flags; TT_FIXME("PFXImportCertStore: not implemented\n"); tt_set_last_error((DWORD)0x80092002 /* CRYPT_E_BAD_ENCODE */); return NULL; }
+#include "crypto_ncrypt.inc"
 
 TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptOpenAlgorithmProvider), TT_X(BCryptCloseAlgorithmProvider), TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
@@ -2689,26 +1421,17 @@ TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptDeriveKeyPBKDF2), TT_X(BCryptGetFipsAlgorithmMode), TT_X(BCryptGenerateKeyPair), TT_X(BCryptFinalizeKeyPair),
     TT_X(BCryptImportKeyPair), TT_X(BCryptExportKey), TT_X(BCryptImportKey), TT_X(BCryptSecretAgreement), TT_X(BCryptDestroySecret),
     TT_X(BCryptDeriveKey), TT_X(BCryptSignHash), TT_X(BCryptVerifySignature))
+TT_EXPORTS("ncrypt", ncrypt,
+    TT_X(NCryptOpenStorageProvider), TT_X(NCryptFreeObject), TT_X(NCryptIsKeyHandle), TT_X(NCryptFreeBuffer), TT_X(NCryptIsAlgSupported),
+    TT_X(NCryptCreatePersistedKey), TT_X(NCryptFinalizeKey), TT_X(NCryptOpenKey), TT_X(NCryptDeleteKey), TT_X(NCryptGetProperty), TT_X(NCryptSetProperty),
+    TT_X(NCryptImportKey), TT_X(NCryptExportKey), TT_X(NCryptSignHash), TT_X(NCryptVerifySignature), TT_X(NCryptEncrypt), TT_X(NCryptDecrypt),
+    TT_X(NCryptCreateClaim), TT_X(NCryptEnumAlgorithms), TT_X(NCryptEnumKeys), TT_X(NCryptTranslateHandle))
 TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
     TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),
     TT_X(CryptGetHashParam), TT_X(CryptDestroyHash), TT_X(CryptDuplicateHash), TT_X(CryptImportKey), TT_X(CryptDestroyKey),
     TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetKeyParam), TT_X(CryptSetKeyParam), TT_X(CryptGetUserKey),
-    TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW))
-TT_EXPORTS("crypt32", crypt32,
-    TT_X(CertOpenStore), TT_X(CertOpenSystemStoreW), TT_X(CertOpenSystemStoreA), TT_X(CertDuplicateStore), TT_X(CertCloseStore), TT_X(CertControlStore),
-    TT_X(CertEnumCertificatesInStore), TT_X(CertDuplicateCertificateContext), TT_X(CertFreeCertificateContext),
-    TT_X(CertCreateCertificateContext), TT_X(CertAddEncodedCertificateToStore), TT_X(CertAddCertificateContextToStore),
-    TT_X(CertDeleteCertificateFromStore), TT_X(CertAddStoreToCollection), TT_X(CertGetCertificateContextProperty),
-    TT_X(CertSetCertificateContextProperty), TT_X(CertGetNameStringW), TT_X(CertGetNameStringA), TT_X(CertNameToStrW),
-    TT_X(CertFindCertificateInStore), TT_X(CertVerifyTimeValidity), TT_X(CertCompareCertificate), TT_X(CertCompareCertificateName),
-    TT_X(CertFindExtension), TT_X(CertGetIntendedKeyUsage), TT_X(CertGetEnhancedKeyUsage), TT_X(CertGetCertificateChain),
-    TT_X(CertFreeCertificateChain), TT_X(CertDuplicateCertificateChain), TT_X(CertVerifyCertificateChainPolicy),
-    TT_X(CryptBinaryToStringA), TT_X(CryptBinaryToStringW), TT_X(CryptStringToBinaryA), TT_X(CryptStringToBinaryW),
-    TT_X(CryptQueryObject), TT_X(CryptMsgGetParam), TT_X(CryptMsgClose), TT_X(CryptMsgOpenToDecode), TT_X(CryptMsgUpdate), TT_X(CertCreateCertificateChainEngine), TT_X(CertFreeCertificateChainEngine), TT_X(PFXImportCertStore), TT_X(CryptDecodeObjectEx), TT_X(CryptDecodeObject), TT_X(CryptEncodeObjectEx),
-    TT_X(CryptProtectData), TT_X(CryptUnprotectData), TT_X(CryptProtectMemory), TT_X(CryptUnprotectMemory))
-TT_EXPORTS("ncrypt", ncrypt, TT_X(NCryptOpenStorageProvider), TT_X(NCryptFreeObject), TT_X(NCryptOpenKey), TT_X(NCryptIsKeyHandle))
-TT_EXPORTS("wintrust", wintrust, TT_X(WinVerifyTrust), TT_X(WinVerifyTrustEx))
+    TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW), TT_X(CryptSignHashA), TT_X(CryptVerifySignatureA), TT_X(CryptSetProvParam), TT_X(CryptDuplicateKey))
 
 /* SHA-256 for other subsystems (AppContainer SIDs) */
 bool tt_sha256(const void *data, size_t n, uint8_t out[32])
