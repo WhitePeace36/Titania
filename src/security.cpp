@@ -663,7 +663,7 @@ static WINAPI DWORD tt_GetSecurityInfo(HANDLE h, int type, DWORD what, void **ow
         if ((what & 2) && group) *group = off[1] ? b + off[1] : NULL;
         if ((what & 4) && dacl) *dacl = off[3] ? b + off[3] : NULL;
         if ((what & 8) && sacl) *sacl = NULL;
-        if (sd) *sd = b; else tt_heap_free(b);
+        if (sd) *sd = b;   /* without sd the owner/DACL still point into b: native leaks it too */
         return 0;
     }
     SD_ *d = (SD_ *)tt_local_alloc(sizeof(SD_) + 160, true);

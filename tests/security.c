@@ -372,6 +372,17 @@ int main(void)
         CHECK(IsValidSecurityDescriptor(ksd) && GetSecurityDescriptorLength(ksd) > 20);
         LocalFree(ksd);
     }
+    /* Bug: without ppSecurityDescriptor the registry branch freed the descriptor its returned owner and
+     * DACL point into (native keeps it: the caller gets valid SIDs and ACLs and the memory leaks) */
+    {
+        PSID owner = NULL; PACL dacl = NULL; void *reuse[16];
+        CHECK(GetNamedSecurityInfoW(L"MACHINE\\SOFTWARE", SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                    &owner, NULL, &dacl, NULL, NULL) == ERROR_SUCCESS);
+        for (int i = 0; i < 16; i++) { reuse[i] = LocalAlloc(LMEM_FIXED, 120); memset(reuse[i], 0xcc, 120); }   /* would take the freed block */
+        CHECK(owner && IsValidSid(owner) && IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+        CHECK(dacl && IsValidAcl(dacl) && dacl->AceCount == 3);
+        for (int i = 0; i < 16; i++) LocalFree(reuse[i]);
+    }
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }
