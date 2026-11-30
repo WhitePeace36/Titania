@@ -15,6 +15,9 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <dsconf.h>
+#include <dmo.h>
+#include <medparam.h>
+#include <uuids.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1506,6 +1509,396 @@ static void test_fx(IDirectSound8 *ds)
 
 /* ------------------------------------------------------------------ capture and full duplex without devices */
 
+/* ------------------------------------------------------------------ the standard effects as DMOs */
+/* a plain IMediaBuffer over a byte array */
+typedef struct { IMediaBuffer iface; BYTE *data; DWORD len, max; LONG ref; } membuf;
+static HRESULT WINAPI mb_qi(IMediaBuffer *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMediaBuffer)) { *out = This; IMediaBuffer_AddRef(This); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mb_addref(IMediaBuffer *This) { return InterlockedIncrement(&((membuf *)This)->ref); }
+static ULONG WINAPI mb_release(IMediaBuffer *This) { return InterlockedDecrement(&((membuf *)This)->ref); }
+static HRESULT WINAPI mb_setlen(IMediaBuffer *This, DWORD n) { membuf *m = (membuf *)This; if (n > m->max) return E_INVALIDARG; m->len = n; return S_OK; }
+static HRESULT WINAPI mb_getmax(IMediaBuffer *This, DWORD *n) { *n = ((membuf *)This)->max; return S_OK; }
+static HRESULT WINAPI mb_get(IMediaBuffer *This, BYTE **b, DWORD *n) { membuf *m = (membuf *)This; if (b) *b = m->data; if (n) *n = m->len; return S_OK; }
+static IMediaBufferVtbl mb_vtbl = { mb_qi, mb_addref, mb_release, mb_setlen, mb_getmax, mb_get };
+static void mb_init(membuf *m, BYTE *d, DWORD len, DWORD max) { m->iface.lpVtbl = &mb_vtbl; m->data = d; m->len = len; m->max = max; m->ref = 1; }
+
+static DMO_MEDIA_TYPE audio_type(WAVEFORMATEX *w, WORD tag, DWORD rate, WORD bits, WORD ch)
+{
+    make_wfx(w, tag, rate, bits, ch);
+    DMO_MEDIA_TYPE mt;
+    memset(&mt, 0, sizeof mt);
+    mt.majortype = MEDIATYPE_Audio;
+    mt.subtype = tag == WAVE_FORMAT_IEEE_FLOAT ? MEDIASUBTYPE_IEEE_FLOAT : MEDIASUBTYPE_PCM;
+    mt.formattype = FORMAT_WaveFormatEx;
+    mt.cbFormat = sizeof *w;
+    mt.pbFormat = (BYTE *)w;
+    return mt;
+}
+static int zeros16(const short *x, int n) { int z = 0; for (int i = 0; i < n; i++) z += x[i] == 0; return z; }
+
+/* The nine effects are COM classes and DMOs (dsdmo.dll on Windows; Wine's dsdmo and dsound8 tests):
+ * IMediaObject, IMediaObjectInPlace, IMediaParams and IMediaParamInfo next to their parameter
+ * interface, PCM 8/16-bit or float, mono or stereo, processed in place (bug: no DMO interfaces, so
+ * GetObjectInPath(IID_IMediaObject) failed and the effects could not be created on their own). */
+/* IMediaParams in the Windows SDK's method order (mingw-w64's medparam.h lists AddEnvelope and
+ * FlushEnvelope first, which is not the order Windows' and Wine's objects have) */
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IMediaParams *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(IMediaParams *);
+    ULONG (WINAPI *Release)(IMediaParams *);
+    HRESULT (WINAPI *GetParam)(IMediaParams *, DWORD, MP_DATA *);
+    HRESULT (WINAPI *SetParam)(IMediaParams *, DWORD, MP_DATA);
+    HRESULT (WINAPI *AddEnvelope)(IMediaParams *, DWORD, DWORD, MP_ENVELOPE_SEGMENT *);
+    HRESULT (WINAPI *FlushEnvelope)(IMediaParams *, DWORD, REFERENCE_TIME, REFERENCE_TIME);
+    HRESULT (WINAPI *SetTimeFormat)(IMediaParams *, GUID, MP_TIMEDATA);
+} sdk_media_params_vtbl;
+#define MPV(p) (*(const sdk_media_params_vtbl **)(p))
+#undef IMediaParams_GetParam
+#undef IMediaParams_SetParam
+#undef IMediaParams_SetTimeFormat
+#define IMediaParams_GetParam(p, i, v) MPV(p)->GetParam(p, i, v)
+#define IMediaParams_SetParam(p, i, v) MPV(p)->SetParam(p, i, v)
+#define IMediaParams_SetTimeFormat(p, g, t) MPV(p)->SetTimeFormat(p, g, t)
+DEFINE_GUID(GUID_TIME_REFERENCE, 0x93ad712b, 0xdaa0, 0x4ffe, 0xbc, 0x81, 0xb0, 0xce, 0x50, 0x0f, 0xcd, 0xd9);   /* medparam.h (Windows SDK) */
+static void test_dmo(IDirectSound8 *ds)
+{
+    static const GUID *const cls[9] = { &GUID_DSFX_STANDARD_GARGLE, &GUID_DSFX_STANDARD_CHORUS, &GUID_DSFX_STANDARD_FLANGER,
+        &GUID_DSFX_STANDARD_ECHO, &GUID_DSFX_STANDARD_DISTORTION, &GUID_DSFX_STANDARD_COMPRESSOR, &GUID_DSFX_STANDARD_PARAMEQ,
+        &GUID_DSFX_WAVES_REVERB, &GUID_DSFX_STANDARD_I3DL2REVERB };
+    static const GUID *const iids[9] = { &IID_IDirectSoundFXGargle, &IID_IDirectSoundFXChorus, &IID_IDirectSoundFXFlanger,
+        &IID_IDirectSoundFXEcho, &IID_IDirectSoundFXDistortion, &IID_IDirectSoundFXCompressor, &IID_IDirectSoundFXParamEq,
+        &IID_IDirectSoundFXWavesReverb, &IID_IDirectSoundFXI3DL2Reverb };
+    static const GUID *const dmo_iids[4] = { &IID_IMediaObject, &IID_IMediaObjectInPlace, &IID_IMediaParams, &IID_IMediaParamInfo };
+    for (int i = 0; i < 9; i++) {
+        IUnknown *u = NULL, *x = NULL, *back = NULL;
+        CHECK_HR(CoCreateInstance(cls[i], NULL, CLSCTX_INPROC_SERVER, iids[i], (void **)&u), S_OK);
+        if (!u) continue;
+        for (int k = 0; k < 4; k++) {
+            x = back = NULL;
+            CHECK_HR(IUnknown_QueryInterface(u, dmo_iids[k], (void **)&x), S_OK);
+            if (x) CHECK_HR(IUnknown_QueryInterface(x, iids[i], (void **)&back), S_OK);
+            CHECK(back == u);   /* one object */
+            if (back) IUnknown_Release(back);
+            if (x) IUnknown_Release(x);
+        }
+        CHECK(IUnknown_Release(u) == 0);
+    }
+
+    /* media types */
+    IMediaObject *mo = NULL;
+    CHECK_HR(CoCreateInstance(&GUID_DSFX_STANDARD_GARGLE, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaObject, (void **)&mo), S_OK);
+    if (!mo) return;
+    WAVEFORMATEX w, w2;
+    DMO_MEDIA_TYPE mt = audio_type(&w, WAVE_FORMAT_PCM, 48000, 16, 1), mt2, cur;
+    DWORD a, b2, c;
+    CHECK_HR(IMediaObject_GetStreamCount(mo, &a, &b2), S_OK);
+    CHECK(a == 1 && b2 == 1);
+    CHECK_HR(IMediaObject_GetStreamCount(mo, NULL, &b2), E_POINTER);
+    CHECK_HR(IMediaObject_SetInputType(mo, 1, &mt, 0), DMO_E_INVALIDSTREAMINDEX);
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, NULL, 0), E_POINTER);
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0x80), E_INVALIDARG);
+    mt.majortype = MEDIATYPE_Video;
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), DMO_E_TYPE_NOT_ACCEPTED);
+    mt.majortype = MEDIATYPE_Audio; mt.formattype = FORMAT_None;
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), DMO_E_TYPE_NOT_ACCEPTED);
+    mt.formattype = FORMAT_WaveFormatEx; mt.cbFormat = 10;
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), DMO_E_TYPE_NOT_ACCEPTED);   /* format block too small */
+    mt.cbFormat = sizeof w;
+    mt2 = audio_type(&w2, WAVE_FORMAT_PCM, 48000, 24, 1);
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt2, 0), DMO_E_TYPE_NOT_ACCEPTED);   /* 24-bit */
+    mt2 = audio_type(&w2, WAVE_FORMAT_PCM, 48000, 16, 3);
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt2, 0), DMO_E_TYPE_NOT_ACCEPTED);   /* three channels */
+    CHECK_HR(IMediaObject_SetOutputType(mo, 0, &mt, 0), DMO_E_TYPE_NOT_ACCEPTED);   /* no input type yet */
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, DMO_SET_TYPEF_TEST_ONLY), S_OK);
+    CHECK_HR(IMediaObject_GetInputCurrentType(mo, 0, &cur), DMO_E_TYPE_NOT_SET);   /* a test sets nothing */
+    CHECK_HR(IMediaObject_GetOutputType(mo, 0, 0, &cur), DMO_E_TYPE_NOT_SET);
+    CHECK_HR(IMediaObject_GetInputType(mo, 0, 0, &cur), S_OK);
+    CHECK(IsEqualGUID(&cur.majortype, &MEDIATYPE_Audio) && IsEqualGUID(&cur.subtype, &MEDIASUBTYPE_PCM) && !cur.pbFormat);
+    CHECK_HR(IMediaObject_GetInputType(mo, 0, 2, &cur), DMO_E_NO_MORE_ITEMS);
+    BYTE pcm[960];
+    IMediaObjectInPlace *ip = NULL;
+    IMediaObject_QueryInterface(mo, &IID_IMediaObjectInPlace, (void **)&ip);
+    CHECK(ip != NULL);
+    if (!ip) { IMediaObject_Release(mo); return; }
+    CHECK_HR(IMediaObjectInPlace_Process(ip, sizeof pcm, pcm, 0, 0), DMO_E_TYPE_NOT_SET);
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), S_OK);
+    CHECK_HR(IMediaObjectInPlace_Process(ip, sizeof pcm, pcm, 0, 0), DMO_E_TYPE_NOT_SET);   /* no output type */
+    mt2 = audio_type(&w2, WAVE_FORMAT_PCM, 44100, 16, 1);
+    CHECK_HR(IMediaObject_SetOutputType(mo, 0, &mt2, 0), DMO_E_TYPE_NOT_ACCEPTED);   /* the output is the input format */
+    CHECK_HR(IMediaObject_SetOutputType(mo, 0, &mt, 0), S_OK);
+    CHECK_HR(IMediaObject_GetInputCurrentType(mo, 0, &cur), S_OK);
+    CHECK(cur.cbFormat >= sizeof w && cur.pbFormat && !memcmp(cur.pbFormat, &w, sizeof w));
+    CoTaskMemFree(cur.pbFormat);
+    CHECK_HR(IMediaObject_GetInputSizeInfo(mo, 0, &a, &b2, &c), S_OK);
+    CHECK(a == 2 && b2 == 0 && c == 1);
+    REFERENCE_TIME lat = 5;
+    CHECK_HR(IMediaObjectInPlace_GetLatency(ip, &lat), S_OK);
+    CHECK(lat == 0);
+    CHECK_HR(IMediaObjectInPlace_GetLatency(ip, NULL), E_POINTER);
+
+    /* processing in place: a square-wave gargle at 1 kHz on DC silences every other 24 samples */
+    IDirectSoundFXGargle *ga = NULL;
+    IMediaObject_QueryInterface(mo, &IID_IDirectSoundFXGargle, (void **)&ga);
+    DSFXGargle gp = { 1000, DSFXGARGLE_WAVE_SQUARE };
+    CHECK(ga && IDirectSoundFXGargle_SetAllParameters(ga, &gp) == S_OK);
+    IMediaObjectInPlace *twin = NULL;   /* a clone: same parameters and types, its own state */
+    CHECK_HR(IMediaObjectInPlace_Clone(ip, &twin), S_OK);
+    CHECK_HR(IMediaObjectInPlace_Clone(ip, NULL), E_POINTER);
+    short *s16 = (short *)pcm;
+    for (int i = 0; i < 480; i++) s16[i] = 16384;
+    CHECK_HR(IMediaObjectInPlace_Process(ip, sizeof pcm, NULL, 0, 0), E_POINTER);
+    CHECK_HR(IMediaObjectInPlace_Process(ip, sizeof pcm, pcm, 0, 0x10), E_INVALIDARG);
+    CHECK_HR(IMediaObjectInPlace_Process(ip, sizeof pcm, pcm, 0, 0), S_OK);
+    int z = zeros16(s16, 480);
+    CHECK(z >= 230 && z <= 250 && s16[0] == 16384 && s16[30] == 0);
+    if (twin) {
+        IDirectSoundFXGargle *tg = NULL;
+        DSFXGargle tp = { 0, 0 };
+        IMediaObjectInPlace_QueryInterface(twin, &IID_IDirectSoundFXGargle, (void **)&tg);
+        CHECK(tg && IDirectSoundFXGargle_GetAllParameters(tg, &tp) == S_OK && tp.dwRateHz == 1000 && tp.dwWaveShape == DSFXGARGLE_WAVE_SQUARE);
+        if (tg) IDirectSoundFXGargle_Release(tg);
+        /* the same input through ProcessInput/ProcessOutput of the clone gives the same output */
+        IMediaObject *tmo = NULL;
+        IMediaObjectInPlace_QueryInterface(twin, &IID_IMediaObject, (void **)&tmo);
+        BYTE in[960], out[960];
+        short *i16 = (short *)in;
+        for (int i = 0; i < 480; i++) i16[i] = 16384;
+        membuf mi, mo2;
+        mb_init(&mi, in, sizeof in, sizeof in);
+        mb_init(&mo2, out, 0, 600);   /* too small for all of it */
+        DMO_OUTPUT_DATA_BUFFER ob = { &mo2.iface, 0, 0, 0 };
+        DWORD status = 7, flags = 0;
+        if (tmo) {
+            CHECK_HR(IMediaObject_ProcessOutput(tmo, 0, 1, &ob, &status), S_FALSE);   /* nothing given yet */
+            CHECK_HR(IMediaObject_ProcessInput(tmo, 1, &mi.iface, 0, 0, 0), DMO_E_INVALIDSTREAMINDEX);
+            CHECK_HR(IMediaObject_ProcessInput(tmo, 0, NULL, 0, 0, 0), E_POINTER);
+            CHECK_HR(IMediaObject_ProcessInput(tmo, 0, &mi.iface, 0, 0, 0), S_OK);
+            CHECK(mi.ref == 2);   /* held */
+            CHECK_HR(IMediaObject_ProcessInput(tmo, 0, &mi.iface, 0, 0, 0), DMO_E_NOTACCEPTING);
+            CHECK_HR(IMediaObject_GetInputStatus(tmo, 0, &flags), S_OK);
+            CHECK(flags == 0);
+            CHECK_HR(IMediaObject_ProcessOutput(tmo, 0, 2, &ob, &status), E_INVALIDARG);
+            CHECK_HR(IMediaObject_ProcessOutput(tmo, 0, 1, &ob, &status), S_OK);
+            CHECK(mo2.len == 600 && (ob.dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE));
+            CHECK(!memcmp(out, pcm, 600));
+            mb_init(&mo2, out + 600, 0, 600);
+            CHECK_HR(IMediaObject_ProcessOutput(tmo, 0, 1, &ob, &status), S_OK);
+            CHECK(mo2.len == 360 && !(ob.dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE) && mi.ref == 1);   /* used up, released */
+            CHECK(!memcmp(out, pcm, sizeof pcm));
+            CHECK_HR(IMediaObject_GetInputStatus(tmo, 0, &flags), S_OK);
+            CHECK(flags == DMO_INPUT_STATUSF_ACCEPT_DATA);
+            /* Flush drops held input */
+            mb_init(&mi, in, sizeof in, sizeof in);
+            CHECK_HR(IMediaObject_ProcessInput(tmo, 0, &mi.iface, 0, 0, 0), S_OK);
+            CHECK_HR(IMediaObject_Flush(tmo), S_OK);
+            CHECK(mi.ref == 1);
+            IMediaObject_Release(tmo);
+        }
+        IMediaObjectInPlace_Release(twin);
+    }
+    /* float and 8-bit data */
+    mt = audio_type(&w, WAVE_FORMAT_IEEE_FLOAT, 48000, 32, 1);
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), S_OK);
+    CHECK_HR(IMediaObject_SetOutputType(mo, 0, &mt, 0), S_OK);
+    float f32[240];
+    for (int i = 0; i < 240; i++) f32[i] = 0.5f;
+    CHECK_HR(IMediaObjectInPlace_Process(ip, sizeof f32, (BYTE *)f32, 0, 0), S_OK);
+    CHECK(f32[0] == 0.5f && f32[30] == 0.0f);
+    mt = audio_type(&w, WAVE_FORMAT_PCM, 48000, 8, 1);
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), S_OK);
+    CHECK_HR(IMediaObject_GetOutputCurrentType(mo, 0, &cur), DMO_E_TYPE_NOT_SET);   /* a new input type drops the output type */
+    CHECK_HR(IMediaObject_SetOutputType(mo, 0, &mt, 0), S_OK);
+    memset(pcm, 192, 240);
+    CHECK_HR(IMediaObjectInPlace_Process(ip, 240, pcm, 0, 0), S_OK);
+    CHECK(pcm[0] == 192 && pcm[30] == 128);
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, NULL, DMO_SET_TYPEF_CLEAR), S_OK);
+    CHECK_HR(IMediaObject_GetInputCurrentType(mo, 0, &cur), DMO_E_TYPE_NOT_SET);
+    CHECK_HR(IMediaObjectInPlace_Process(ip, 240, pcm, 0, 0), DMO_E_TYPE_NOT_SET);
+    if (ga) IDirectSoundFXGargle_Release(ga);
+    IMediaObjectInPlace_Release(ip);
+    CHECK(IMediaObject_Release(mo) == 0);
+    /* Waves reverb takes no 8-bit PCM (documented) */
+    CHECK_HR(CoCreateInstance(&GUID_DSFX_WAVES_REVERB, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaObject, (void **)&mo), S_OK);
+    if (mo) {
+        mt = audio_type(&w, WAVE_FORMAT_PCM, 48000, 8, 2);
+        CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), DMO_E_TYPE_NOT_ACCEPTED);
+        mt = audio_type(&w, WAVE_FORMAT_PCM, 48000, 16, 2);
+        CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), S_OK);
+        IMediaObject_Release(mo);
+    }
+
+    /* IMediaParams/IMediaParamInfo: the DSFX structure's members by index */
+    IMediaParams *mp = NULL;
+    IMediaParamInfo *mpi = NULL;
+    IDirectSoundFXEcho *echo = NULL;
+    CHECK_HR(CoCreateInstance(&GUID_DSFX_STANDARD_ECHO, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaParams, (void **)&mp), S_OK);
+    if (mp) {
+        MP_DATA v = 0;
+        CHECK_HR(IMediaParams_GetParam(mp, 2, &v), S_OK);
+        CHECK(v == 500.0f);   /* fLeftDelay */
+        CHECK_HR(IMediaParams_GetParam(mp, 5, &v), E_INVALIDARG);
+        CHECK_HR(IMediaParams_GetParam(mp, 0, NULL), E_POINTER);
+        CHECK_HR(IMediaParams_SetParam(mp, 2, 3000.0f), E_INVALIDARG);   /* beyond 2000 ms */
+        CHECK_HR(IMediaParams_SetParam(mp, 2, 250.0f), S_OK);
+        IMediaParams_QueryInterface(mp, &IID_IDirectSoundFXEcho, (void **)&echo);
+        DSFXEcho ep;
+        CHECK(echo && IDirectSoundFXEcho_GetAllParameters(echo, &ep) == S_OK && ep.fLeftDelay == 250.0f);
+        CHECK_HR(IMediaParams_SetParam(mp, 4, 1.0f), S_OK);   /* lPanDelay: a whole number */
+        CHECK(echo && IDirectSoundFXEcho_GetAllParameters(echo, &ep) == S_OK && ep.lPanDelay == 1);
+        CHECK_HR(IMediaParams_SetTimeFormat(mp, GUID_TIME_REFERENCE, 0), S_OK);
+        CHECK_HR(IMediaParams_SetTimeFormat(mp, GUID_NULL, 0), E_INVALIDARG);
+        IMediaParams_QueryInterface(mp, &IID_IMediaParamInfo, (void **)&mpi);
+        DWORD np = 0;
+        MP_PARAMINFO pi;
+        CHECK(mpi && IMediaParamInfo_GetParamCount(mpi, &np) == S_OK && np == 5);
+        CHECK(mpi && IMediaParamInfo_GetParamInfo(mpi, 0, &pi) == S_OK && pi.mpType == MPT_FLOAT && pi.mpdMinValue == 0 &&
+              pi.mpdMaxValue == 100 && pi.mpdNeutralValue == 50 && !lstrcmpW(pi.szLabel, L"WetDryMix"));
+        CHECK(mpi && IMediaParamInfo_GetParamInfo(mpi, 5, &pi) == E_INVALIDARG);
+        GUID tf;
+        CHECK(mpi && IMediaParamInfo_GetSupportedTimeFormat(mpi, 0, &tf) == S_OK && IsEqualGUID(&tf, &GUID_TIME_REFERENCE));
+        if (mpi) IMediaParamInfo_Release(mpi);
+        if (echo) IDirectSoundFXEcho_Release(echo);
+        CHECK(IMediaParams_Release(mp) == 0);
+    }
+    CHECK_HR(CoCreateInstance(&GUID_DSFX_STANDARD_I3DL2REVERB, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaParams, (void **)&mp), S_OK);
+    if (mp) {
+        MP_DATA v = 0;
+        CHECK_HR(IMediaParams_GetParam(mp, 0, &v), S_OK);
+        CHECK(v == -1000.0f);   /* lRoom */
+        CHECK_HR(IMediaParams_SetParam(mp, 0, -900.4f), S_OK);
+        CHECK_HR(IMediaParams_GetParam(mp, 0, &v), S_OK);
+        CHECK(v == -900.0f);
+        CHECK_HR(IMediaParams_SetParam(mp, 0, 1.0f), E_INVALIDARG);
+        IMediaParams_Release(mp);
+    }
+
+}
+
+/* SetParam against SetAllParameters from another thread: no lost update (bug: SetParam's
+ * read-modify-write could put back a value SetAllParameters had just changed) */
+static IMediaParams *race_mp;
+static volatile LONG race_stop;
+static DWORD WINAPI race_setparam(void *p)
+{
+    (void)p;
+    for (int i = 0; !race_stop; i++) IMediaParams_SetParam(race_mp, 2, (float)(100 + i % 500));   /* fLeftDelay only */
+    return 0;
+}
+static void test_dmo_races_and_types(void)
+{
+    IDirectSoundFXEcho *echo = NULL;
+    CHECK_HR(CoCreateInstance(&GUID_DSFX_STANDARD_ECHO, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSoundFXEcho, (void **)&echo), S_OK);
+    if (!echo) return;
+    IDirectSoundFXEcho_QueryInterface(echo, &IID_IMediaParams, (void **)&race_mp);
+    race_stop = 0;
+    HANDLE t = CreateThread(NULL, 0, race_setparam, NULL, 0, NULL);
+    int lost = 0;
+    for (int k = 0; k < 20000; k++) {
+        DSFXEcho ep;
+        IDirectSoundFXEcho_GetAllParameters(echo, &ep);
+        ep.fFeedback = (float)(k % 100);
+        IDirectSoundFXEcho_SetAllParameters(echo, &ep);
+        IDirectSoundFXEcho_GetAllParameters(echo, &ep);
+        if (ep.fFeedback != (float)(k % 100)) lost++;   /* only this thread writes fFeedback */
+    }
+    race_stop = 1;
+    WaitForSingleObject(t, 5000);
+    CloseHandle(t);
+    printf("SetParam vs SetAllParameters: %d lost updates\n", lost);
+    CHECK(lost == 0);
+    IMediaParams_Release(race_mp);
+
+    /* inconsistent formats are refused (bug: nBlockAlign 0 was taken and ProcessOutput divided by it) */
+    IMediaObject *mo = NULL;
+    IDirectSoundFXEcho_QueryInterface(echo, &IID_IMediaObject, (void **)&mo);
+    WAVEFORMATEX w;
+    DMO_MEDIA_TYPE mt = audio_type(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
+    w.nBlockAlign = 0;
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), DMO_E_TYPE_NOT_ACCEPTED);
+    w.nBlockAlign = 4; w.nAvgBytesPerSec = 1;
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), DMO_E_TYPE_NOT_ACCEPTED);
+    w.nAvgBytesPerSec = 44100 * 4;
+    CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), S_OK);
+    w.nBlockAlign = 0;
+    CHECK_HR(IMediaObject_SetOutputType(mo, 0, &mt, 0), DMO_E_TYPE_NOT_ACCEPTED);
+    IMediaObject_Release(mo);
+    IDirectSoundFXEcho_Release(echo);
+
+    /* DMO_INPLACE_ZERO: the input is silence, whatever the buffer holds (bug: the flag was ignored) */
+    IMediaObjectInPlace *ip = NULL;
+    CHECK_HR(CoCreateInstance(&GUID_DSFX_STANDARD_PARAMEQ, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaObjectInPlace, (void **)&ip), S_OK);
+    if (ip) {
+        IMediaObjectInPlace_QueryInterface(ip, &IID_IMediaObject, (void **)&mo);
+        mt = audio_type(&w, WAVE_FORMAT_PCM, 48000, 16, 1);
+        CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), S_OK);
+        CHECK_HR(IMediaObject_SetOutputType(mo, 0, &mt, 0), S_OK);
+        short x[480];
+        for (int i = 0; i < 480; i++) x[i] = 12345;
+        CHECK_HR(IMediaObjectInPlace_Process(ip, sizeof x, (BYTE *)x, 0, DMO_INPLACE_ZERO), S_OK);
+        int nz = 0;
+        for (int i = 0; i < 480; i++) nz += x[i] != 0;
+        CHECK(nz == 0);
+        IMediaObject_Release(mo);
+        IMediaObjectInPlace_Release(ip);
+    }
+}
+
+static void test_dmo_buffer(IDirectSound8 *ds)
+{
+    /* through a buffer: the same IMediaObject by class and by position; a failed SetFX leaves no effects */
+    IDirectSoundBuffer *buf = NULL;
+    IDirectSoundBuffer8 *b8 = NULL;
+    WAVEFORMATEX bw;
+    make_wfx(&bw, WAVE_FORMAT_PCM, 11025, 8, 1);
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLFX, &bw, 11025, &buf), DS_OK);
+    if (!buf) return;
+    IDirectSoundBuffer_QueryInterface(buf, &IID_IDirectSoundBuffer8, (void **)&b8);
+    DSEFFECTDESC e[2];
+    DWORD r[2];
+    memset(e, 0, sizeof e);
+    e[0].dwSize = e[1].dwSize = sizeof e[0];
+    e[0].guidDSFXClass = GUID_DSFX_STANDARD_PARAMEQ;
+    e[1].guidDSFXClass = GUID_DSFX_STANDARD_I3DL2REVERB;
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 2, e, r), DS_OK);
+    IMediaObject *m1 = NULL, *m2 = NULL;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_All_Objects_, 1, &IID_IMediaObject, (void **)&m1), DS_OK);
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_I3DL2REVERB, 0, &IID_IMediaObject, (void **)&m2), DS_OK);
+    CHECK(m1 && m1 == m2);
+    /* attached: the types are the buffer's format, and no other is taken (bug: any type was set,
+     * reconfiguring the effect under the mixer) */
+    if (m1) {
+        DMO_MEDIA_TYPE cur;
+        CHECK_HR(IMediaObject_GetInputCurrentType(m1, 0, &cur), S_OK);
+        CHECK(cur.pbFormat && !memcmp(cur.pbFormat, &bw, sizeof bw - 2));
+        CoTaskMemFree(cur.pbFormat);
+        WAVEFORMATEX ow;
+        DMO_MEDIA_TYPE omt = audio_type(&ow, WAVE_FORMAT_PCM, 48000, 16, 2);
+        CHECK_HR(IMediaObject_SetInputType(m1, 0, &omt, 0), DMO_E_TYPE_NOT_ACCEPTED);
+        CHECK_HR(IMediaObject_SetInputType(m1, 0, NULL, DMO_SET_TYPEF_CLEAR), DMO_E_TYPE_NOT_ACCEPTED);
+        omt = audio_type(&ow, WAVE_FORMAT_PCM, 11025, 8, 1);
+        CHECK_HR(IMediaObject_SetInputType(m1, 0, &omt, 0), S_OK);   /* the buffer's own format */
+    }
+    if (m2) IMediaObject_Release(m2);
+    e[1].guidDSFXClass = GUID_NULL;
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 2, e, r), REGDB_E_CLASSNOTREG);
+    CHECK(r[0] == DSFXR_PRESENT && r[1] == DSFXR_UNKNOWN);
+    if (m1) {   /* off the buffer now: no types, any may be set */
+        DMO_MEDIA_TYPE cur;
+        CHECK_HR(IMediaObject_GetInputCurrentType(m1, 0, &cur), DMO_E_TYPE_NOT_SET);
+        WAVEFORMATEX ow;
+        DMO_MEDIA_TYPE omt = audio_type(&ow, WAVE_FORMAT_PCM, 48000, 16, 2);
+        CHECK_HR(IMediaObject_SetInputType(m1, 0, &omt, 0), S_OK);
+        IMediaObject_Release(m1);
+    }
+    m1 = (IMediaObject *)1;
+    CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_All_Objects_, 0, &IID_IUnknown, (void **)&m1), DSERR_OBJECTNOTFOUND);   /* bug: the old effects stayed */
+    IDirectSoundBuffer8_Release(b8);
+    CHECK(IDirectSoundBuffer_Release(buf) == 0);
+}
+
 static void test_capture_nodev(void)
 {
     IDirectSoundCapture *c = (IDirectSoundCapture *)1;
@@ -2024,6 +2417,9 @@ int main(void)
         test_writeprimary(ds);
         test_3d(ds);
         test_fx(ds);
+        test_dmo_races_and_types();
+        test_dmo_buffer(ds);
+        test_dmo(ds);
         if (devices_mode) test_mix_loopback(ds);
         CHECK(IDirectSound8_Release(ds) == 0);
     }

@@ -29,7 +29,14 @@
  * Effects (SetFX/GetObjectInPath): the nine standard DirectX effects (gargle, chorus, flanger,
  * echo, distortion, compressor, parametric EQ, Waves reverb and I3DL2 reverb) are builtin DSP with
  * their parameter interfaces and Windows' parameter ranges; they run on the buffer's signal after
- * rate conversion. Other effect GUIDs fail with REGDB_E_CLASSNOTREG/DSFXR_UNKNOWN.
+ * rate conversion. They are DMOs as in dsdmo.dll (IMediaObject, IMediaObjectInPlace, IMediaParams,
+ * IMediaParamInfo; COM classes under their GUIDs, not aggregatable here: Windows' are, for
+ * DirectShow's DMO wrapper; parameter envelopes are not supported). Other effect GUIDs fail with REGDB_E_CLASSNOTREG/DSFXR_UNKNOWN: Windows would
+ * create an application's own DMO registered under that CLSID, set the buffer's format as its input
+ * and output type and run it on the buffer's data at the buffer's rate, before mixing (calling
+ * Discontinuity on Play). That needs the effects moved ahead of rate conversion, into a processed
+ * copy of the data in the buffer's format; not done. The standard effects attached to a buffer
+ * report the buffer's format as their DMO types and take no other while attached.
  *
  * Capture (IDirectSoundCapture/IDirectSoundCaptureBuffer8): a WASAPI capture stream in the
  * buffer's own format feeds the circular capture buffer from a capture thread, with looping,
@@ -43,6 +50,7 @@
 #include "com.h"
 #include "mmcss.h"
 #include <math.h>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -259,6 +267,13 @@ struct IMMDeviceEnumerator_ : tt::IUnknown {
 struct IClassFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+/* an application's buffer that the effect DMOs call (outside the anonymous namespace: see the
+ * "pure virtual method called" gotcha in CLAUDE.md) */
+struct IMediaBuffer : tt::IUnknown {
+    virtual HRESULT WINAPI SetLength(DWORD len) = 0;
+    virtual HRESULT WINAPI GetMaxLength(DWORD *max) = 0;
+    virtual HRESULT WINAPI GetBufferAndLength(BYTE **buf, DWORD *len) = 0;
 };
 } // namespace tt_ds
 using namespace tt_ds;
@@ -565,13 +580,18 @@ inline float mb_gain(double mb) { return mb <= DSBVOLUME_MIN ? 0.0f : (float)pow
 /* ------------------------------------------------------------------ effects (DSP side) */
 
 /* the processing half of an effect object: runs in the mixer, in place on interleaved floats */
+struct DmoState;
 struct FxCore {
     pthread_mutex_t *lock = nullptr;   /* the device lock while attached to a buffer (parameter changes take it) */
+    DmoState *dmo = nullptr;           /* the effect's DMO side (effects-as-DMOs below) */
     unsigned rate = 48000, ch = 2;
     virtual void configure(unsigned r, unsigned c) = 0;   /* sizes the state; never called from the mix path */
     virtual void process(float *buf, UINT32 frames) = 0;
     virtual ~FxCore() {}
 };
+/* a buffer's effect: its DMO types become the buffer's format (wfx), and stay while attached */
+void dmo_attach(DmoState *d, const BYTE *wfx, size_t n);
+void dmo_detach(DmoState *d);
 /* the standard effects: a COM object answering IUnknown and its parameter interface */
 HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core);
 
@@ -921,7 +941,7 @@ public:
     Buffer(Device *d, bool prim) : dev(d), primary(prim) { d->addref(); memset(mat, 0, sizeof mat); }
     ~Buffer()
     {
-        for (FxSlot &s : fx) { s.core->lock = nullptr; s.obj->Release(); }
+        for (FxSlot &s : fx) { s.core->lock = nullptr; if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
         if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
         dev->release();
     }
@@ -1496,12 +1516,14 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         slots.push_back(s);
     }
     if (hr != DS_OK_) {
-        /* none are created: the effects that would have worked report DSFXR_PRESENT, the failed ones keep their reason */
+        /* none are created: the effects that would have worked report DSFXR_PRESENT, the failed ones keep their
+         * reason; the buffer is left without effects, its previous ones are gone too (Windows; bug: they stayed) */
         for (DWORD i = 0; results && i < count; i++) if (results[i] == DSFXR_LOCSOFTWARE) results[i] = DSFXR_PRESENT;
         for (FxSlot &s : slots) s.obj->Release();
-        return hr;
+        slots.clear();
     }
     std::vector<FxSlot> old;
+    for (FxSlot &s : slots) if (s.core->dmo) dmo_attach(s.core->dmo, wfx.data(), wfx.size());   /* outside the device lock (lock order) */
     {
         tt::ScopedLock l(dev->lock);
         for (FxSlot &s : slots) s.core->lock = &dev->lock;
@@ -1509,8 +1531,8 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         fx.swap(slots);
         for (FxSlot &s : old) s.core->lock = nullptr;
     }
-    for (FxSlot &s : old) s.obj->Release();
-    return DS_OK_;
+    for (FxSlot &s : old) { if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
+    return hr;
 }
 
 HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *results)
@@ -3044,14 +3066,602 @@ struct I3DL2Core final : FxCore {
     }
 };
 
+/* ------------------------------------------------------------------ effects as DMOs */
+/* The standard effects are DirectX Media Objects on Windows (dsdmo.dll): besides their parameter
+ * interface they answer IMediaObject and IMediaObjectInPlace, which process PCM 8/16-bit or 32-bit
+ * float, mono or stereo, in place, in the format set as the input type (the output type must be the
+ * same), and IMediaParams/IMediaParamInfo. These are sub-objects of the effect (their IUnknown is the
+ * effect's). Lock order: the DMO state lock, then the device lock (never the other way round). */
+TT_GUID(IID_IMediaObject_, 0xD8AD0F58, 0x5494, 0x4102, 0x97, 0xC5, 0xEC, 0x79, 0x8E, 0x59, 0xBC, 0xF4);
+TT_GUID(IID_IMediaObjectInPlace_, 0x651B9AD0, 0x0FC7, 0x4AA9, 0x95, 0x38, 0xD8, 0x99, 0x31, 0x01, 0x07, 0x41);
+TT_GUID(MEDIATYPE_Audio_, 0x73647561, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+TT_GUID(MEDIASUBTYPE_PCM_, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+TT_GUID(MEDIASUBTYPE_IEEE_FLOAT_, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+TT_GUID(FORMAT_WaveFormatEx_, 0x05589F81, 0xC356, 0x11CE, 0xBF, 0x01, 0x00, 0xAA, 0x00, 0x55, 0x59, 0x5A);
+constexpr HRESULT DMO_E_INVALIDSTREAMINDEX = (HRESULT)0x80040201, DMO_E_TYPE_NOT_SET = (HRESULT)0x80040203,
+    DMO_E_NOTACCEPTING = (HRESULT)0x80040204, DMO_E_TYPE_NOT_ACCEPTED = (HRESULT)0x80040205, DMO_E_NO_MORE_ITEMS = (HRESULT)0x80040206;
+constexpr DWORD DMO_SET_TYPEF_TEST_ONLY = 1, DMO_SET_TYPEF_CLEAR = 2, DMO_INPUT_STATUSF_ACCEPT_DATA = 1,
+    DMO_INPUT_DATA_BUFFERF_ALL = 0x7, DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE = 0x01000000, DMO_INPLACE_ZERO = 1;
+struct DMO_MEDIA_TYPE { GUID majortype, subtype; BOOL bFixedSizeSamples, bTemporalCompression; ULONG lSampleSize; GUID formattype;
+                        tt::IUnknown *pUnk; ULONG cbFormat; BYTE *pbFormat; };
+struct DMO_OUTPUT_DATA_BUFFER { IMediaBuffer *pBuffer; DWORD dwStatus; REFERENCE_TIME rtTimestamp, rtTimelength; };
+struct IMediaObject : tt::IUnknown {
+    virtual HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) = 0;
+    virtual HRESULT WINAPI GetInputStreamInfo(DWORD i, DWORD *flags) = 0;
+    virtual HRESULT WINAPI GetOutputStreamInfo(DWORD i, DWORD *flags) = 0;
+    virtual HRESULT WINAPI GetInputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) = 0;
+    virtual HRESULT WINAPI GetOutputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) = 0;
+    virtual HRESULT WINAPI SetInputType(DWORD i, const DMO_MEDIA_TYPE *mt, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetOutputType(DWORD i, const DMO_MEDIA_TYPE *mt, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetInputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) = 0;
+    virtual HRESULT WINAPI GetOutputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) = 0;
+    virtual HRESULT WINAPI GetInputSizeInfo(DWORD i, DWORD *size, DWORD *lookahead, DWORD *align) = 0;
+    virtual HRESULT WINAPI GetOutputSizeInfo(DWORD i, DWORD *size, DWORD *align) = 0;
+    virtual HRESULT WINAPI GetInputMaxLatency(DWORD i, REFERENCE_TIME *lat) = 0;
+    virtual HRESULT WINAPI SetInputMaxLatency(DWORD i, REFERENCE_TIME lat) = 0;
+    virtual HRESULT WINAPI Flush() = 0;
+    virtual HRESULT WINAPI Discontinuity(DWORD i) = 0;
+    virtual HRESULT WINAPI AllocateStreamingResources() = 0;
+    virtual HRESULT WINAPI FreeStreamingResources() = 0;
+    virtual HRESULT WINAPI GetInputStatus(DWORD i, DWORD *flags) = 0;
+    virtual HRESULT WINAPI ProcessInput(DWORD i, IMediaBuffer *buf, DWORD flags, REFERENCE_TIME ts, REFERENCE_TIME len) = 0;
+    virtual HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *bufs, DWORD *status) = 0;
+    virtual HRESULT WINAPI Lock(LONG lock) = 0;
+};
+struct IMediaObjectInPlace : tt::IUnknown {
+    virtual HRESULT WINAPI Process(ULONG size, BYTE *data, REFERENCE_TIME start, DWORD flags) = 0;
+    virtual HRESULT WINAPI Clone(IMediaObjectInPlace **out) = 0;
+    virtual HRESULT WINAPI GetLatency(REFERENCE_TIME *lat) = 0;
+};
+
+/* IMediaParams/IMediaParamInfo: an effect's parameters by index, in the order of its DSFX
+ * structure's members (all four bytes: float, or LONG/DWORD for whole and enumerated values) */
+TT_GUID(IID_IMediaParams_, 0x6D6CBB61, 0xA223, 0x44AA, 0x84, 0x2F, 0xA2, 0xF0, 0x67, 0x50, 0xBE, 0x6E);
+TT_GUID(IID_IMediaParamInfo_, 0x6D6CBB60, 0xA223, 0x44AA, 0x84, 0x2F, 0xA2, 0xF0, 0x67, 0x50, 0xBE, 0x6D);
+TT_GUID(GUID_TIME_REFERENCE_, 0x93AD712B, 0xDAA0, 0x4FFE, 0xBC, 0x81, 0xB0, 0xCE, 0x50, 0x0F, 0xCD, 0xD9);
+enum MpType { MPT_INT_ = 0, MPT_FLOAT_ = 1, MPT_BOOL_ = 2, MPT_ENUM_ = 3 };
+struct MP_PARAMINFO_ { int mpType; DWORD mopCaps; float mpdMinValue, mpdMaxValue, mpdNeutralValue; WCHAR szUnitText[32], szLabel[32]; };
+struct MP_ENVELOPE_SEGMENT_ { REFERENCE_TIME rtStart, rtEnd; float valStart, valEnd; int iCurve; DWORD flags; };
+struct ParamDesc { const char *label, *unit; int type; float min, max, def; };
+const ParamDesc gargle_params[] = { { "Rate", "Hz", MPT_INT_, 1, 1000, 20 }, { "WaveShape", "", MPT_ENUM_, 0, 1, 0 } };
+const ParamDesc chorus_params[] = { { "WetDryMix", "%", MPT_FLOAT_, 0, 100, 50 }, { "Depth", "", MPT_FLOAT_, 0, 100, 10 },
+    { "Feedback", "%", MPT_FLOAT_, -99, 99, 25 }, { "Frequency", "Hz", MPT_FLOAT_, 0, 10, 1.1f }, { "WaveShape", "", MPT_ENUM_, 0, 1, 1 },
+    { "Delay", "ms", MPT_FLOAT_, 0, 20, 16 }, { "Phase", "", MPT_ENUM_, 0, 4, 3 } };
+const ParamDesc flanger_params[] = { { "WetDryMix", "%", MPT_FLOAT_, 0, 100, 50 }, { "Depth", "", MPT_FLOAT_, 0, 100, 100 },
+    { "Feedback", "%", MPT_FLOAT_, -99, 99, -50 }, { "Frequency", "Hz", MPT_FLOAT_, 0, 10, 0.25f }, { "WaveShape", "", MPT_ENUM_, 0, 1, 1 },
+    { "Delay", "ms", MPT_FLOAT_, 0, 4, 2 }, { "Phase", "", MPT_ENUM_, 0, 4, 2 } };
+const ParamDesc echo_params[] = { { "WetDryMix", "%", MPT_FLOAT_, 0, 100, 50 }, { "Feedback", "%", MPT_FLOAT_, 0, 100, 50 },
+    { "LeftDelay", "ms", MPT_FLOAT_, 1, 2000, 500 }, { "RightDelay", "ms", MPT_FLOAT_, 1, 2000, 500 }, { "PanDelay", "", MPT_BOOL_, 0, 1, 0 } };
+const ParamDesc distortion_params[] = { { "Gain", "dB", MPT_FLOAT_, -60, 0, -18 }, { "Edge", "%", MPT_FLOAT_, 0, 100, 15 },
+    { "PostEQCenterFrequency", "Hz", MPT_FLOAT_, 100, 8000, 2400 }, { "PostEQBandwidth", "Hz", MPT_FLOAT_, 100, 8000, 2400 },
+    { "PreLowpassCutoff", "Hz", MPT_FLOAT_, 100, 8000, 8000 } };
+const ParamDesc compressor_params[] = { { "Gain", "dB", MPT_FLOAT_, -60, 60, 0 }, { "Attack", "ms", MPT_FLOAT_, 0.01f, 500, 10 },
+    { "Release", "ms", MPT_FLOAT_, 50, 3000, 200 }, { "Threshold", "dB", MPT_FLOAT_, -60, 0, -20 }, { "Ratio", "", MPT_FLOAT_, 1, 100, 3 },
+    { "Predelay", "ms", MPT_FLOAT_, 0, 4, 4 } };
+const ParamDesc parameq_params[] = { { "Center", "Hz", MPT_FLOAT_, 80, 16000, 8000 }, { "Bandwidth", "Semitones", MPT_FLOAT_, 1, 36, 12 },
+    { "Gain", "dB", MPT_FLOAT_, -15, 15, 0 } };
+const ParamDesc waves_params[] = { { "InGain", "dB", MPT_FLOAT_, -96, 0, 0 }, { "ReverbMix", "dB", MPT_FLOAT_, -96, 0, 0 },
+    { "ReverbTime", "ms", MPT_FLOAT_, 0.001f, 3000, 1000 }, { "HighFreqRTRatio", "", MPT_FLOAT_, 0.001f, 0.999f, 0.001f } };
+const ParamDesc i3dl2_params[] = { { "Room", "mB", MPT_INT_, -10000, 0, -1000 }, { "RoomHF", "mB", MPT_INT_, -10000, 0, -100 },
+    { "RoomRolloffFactor", "", MPT_FLOAT_, 0, 10, 0 }, { "DecayTime", "s", MPT_FLOAT_, 0.1f, 20, 1.49f }, { "DecayHFRatio", "", MPT_FLOAT_, 0.1f, 2, 0.83f },
+    { "Reflections", "mB", MPT_INT_, -10000, 1000, -2602 }, { "ReflectionsDelay", "s", MPT_FLOAT_, 0, 0.3f, 0.007f },
+    { "Reverb", "mB", MPT_INT_, -10000, 2000, 200 }, { "ReverbDelay", "s", MPT_FLOAT_, 0, 0.1f, 0.011f }, { "Diffusion", "%", MPT_FLOAT_, 0, 100, 100 },
+    { "Density", "%", MPT_FLOAT_, 0, 100, 100 }, { "HFReference", "Hz", MPT_FLOAT_, 20, 20000, 5000 } };
+struct IMediaParams_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetParam(DWORD i, float *v) = 0;
+    virtual HRESULT WINAPI SetParam(DWORD i, float v) = 0;
+    virtual HRESULT WINAPI AddEnvelope(DWORD i, DWORD n, MP_ENVELOPE_SEGMENT_ *seg) = 0;
+    virtual HRESULT WINAPI FlushEnvelope(DWORD i, REFERENCE_TIME start, REFERENCE_TIME end) = 0;
+    virtual HRESULT WINAPI SetTimeFormat(GUID fmt, DWORD unit) = 0;
+};
+struct IMediaParamInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetParamCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetParamInfo(DWORD i, MP_PARAMINFO_ *info) = 0;
+    virtual HRESULT WINAPI GetParamText(DWORD i, WCHAR **text) = 0;
+    virtual HRESULT WINAPI GetNumTimeFormats(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetSupportedTimeFormat(DWORD i, GUID *fmt) = 0;
+    virtual HRESULT WINAPI GetCurrentTimeFormat(GUID *fmt, DWORD *unit) = 0;
+};
+
+/* the DMO state of one effect; `owner` is the effect object (identity and reference count) */
+struct DmoState {
+    tt::IUnknown *owner = nullptr;
+    FxCore *core = nullptr;
+    GUID clsid = {};
+    HRESULT (*clone)(tt::IUnknown *owner, tt::IUnknown **out) = nullptr;   /* a new effect with the same parameters */
+    const ParamDesc *params = nullptr;   /* the parameters, in the order of the DSFX structure */
+    DWORD nparams = 0;
+    void (*get)(tt::IUnknown *owner, uint32_t *words) = nullptr;            /* the DSFX structure */
+    HRESULT (*set)(tt::IUnknown *owner, const uint32_t *words) = nullptr;   /* SetAllParameters */
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    WAVEFORMATEX in = {}, out = {};
+    bool in_set = false, out_set = false;
+    bool attached = false;   /* on a buffer: the types are the buffer's format and stay */
+    std::mutex pm;           /* parameter changes: SetParam's read-modify-write is atomic against SetAllParameters */
+    IMediaBuffer *held = nullptr;   /* ProcessInput's buffer until ProcessOutput used it up */
+    DWORD held_pos = 0;
+    std::vector<float> scratch;
+    ~DmoState() { if (held) held->Release(); }
+    /* whether wf is a format the effects take (Waves reverb: no 8-bit) */
+    bool acceptable(const DMO_MEDIA_TYPE *mt) const
+    {
+        if (mt->majortype != MEDIATYPE_Audio_ || (mt->subtype != MEDIASUBTYPE_PCM_ && mt->subtype != MEDIASUBTYPE_IEEE_FLOAT_) ||
+            mt->formattype != FORMAT_WaveFormatEx_ || !mt->pbFormat || mt->cbFormat < sizeof(WAVEFORMATEX))
+            return false;
+        const WAVEFORMATEX *f = (const WAVEFORMATEX *)mt->pbFormat;
+        if (f->wFormatTag == 1 /* PCM */) { if (f->wBitsPerSample != 8 && f->wBitsPerSample != 16) return false; }
+        else if (f->wFormatTag == 3 /* IEEE float */) { if (f->wBitsPerSample != 32) return false; }
+        else return false;
+        if (f->nChannels != 1 && f->nChannels != 2) return false;
+        if (!f->nSamplesPerSec) return false;
+        /* bug: an nBlockAlign of 0 was taken and ProcessOutput divided by it */
+        if (f->nBlockAlign != f->nChannels * f->wBitsPerSample / 8 || f->nAvgBytesPerSec != f->nSamplesPerSec * f->nBlockAlign) return false;
+        if (clsid == GUID_DSFX_WAVES_REVERB && f->wBitsPerSample == 8) return false;   /* documented: no 8-bit PCM */
+        return true;
+    }
+    static HRESULT fill(DMO_MEDIA_TYPE *mt, const WAVEFORMATEX &f)
+    {
+        BYTE *fmt = (BYTE *)tt_heap_alloc(sizeof f, true);   /* CoTaskMemAlloc: MoFreeMediaType frees it */
+        if (!fmt) return E_OUTOFMEMORY;
+        memcpy(fmt, &f, sizeof f);
+        memset(mt, 0, sizeof *mt);
+        mt->majortype = MEDIATYPE_Audio_;
+        mt->subtype = f.wFormatTag == 3 ? MEDIASUBTYPE_IEEE_FLOAT_ : MEDIASUBTYPE_PCM_;
+        mt->bFixedSizeSamples = TRUE;
+        mt->lSampleSize = f.nBlockAlign;
+        mt->formattype = FORMAT_WaveFormatEx_;
+        mt->cbFormat = sizeof f;
+        mt->pbFormat = fmt;
+        return S_OK;
+    }
+    /* runs the effect in place over whole frames of data in the input format (zero: the input is
+     * silence, DMO_INPLACE_ZERO) */
+    void run(BYTE *data, DWORD bytes, bool zero = false)
+    {
+        const WAVEFORMATEX &f = in;
+        bool is_float = f.wFormatTag == 3 || (f.wFormatTag == 0xFFFE && f.wBitsPerSample == 32);
+        if (!(f.wBitsPerSample == 8 || f.wBitsPerSample == 16 || (f.wBitsPerSample == 32 && is_float))) return;   /* a buffer format the DSP does not read */
+        UINT32 bps = f.wBitsPerSample / 8, ch = f.nChannels ? f.nChannels : 1, frames = bytes / (bps * ch);
+        if (!frames) return;
+        if (zero) memset(data, bps == 1 ? 0x80 : 0, (size_t)frames * bps * ch);
+        scratch.resize((size_t)frames * ch);
+        float *x = scratch.data();
+        size_t n = (size_t)frames * ch;
+        if (bps == 1) for (size_t i = 0; i < n; i++) x[i] = (data[i] - 128) / 128.0f;
+        else if (bps == 2) for (size_t i = 0; i < n; i++) { int16_t v; memcpy(&v, data + 2 * i, 2); x[i] = v / 32768.0f; }
+        else memcpy(x, data, n * 4);
+        pthread_mutex_t *l = core->lock;   /* attached to a buffer: the mixer shares the state */
+        for (UINT32 done = 0; done < frames; ) {   /* in slices: the mixer never waits long behind an application's Process */
+            UINT32 k = frames - done < 256 ? frames - done : 256;
+            if (l) pthread_mutex_lock(l);
+            core->process(x + (size_t)done * ch, k);
+            if (l) pthread_mutex_unlock(l);
+            done += k;
+        }
+        if (bps == 1) for (size_t i = 0; i < n; i++) { float v = x[i] * 128.0f + 128.0f; data[i] = (BYTE)(v < 0 ? 0 : v > 255 ? 255 : lrintf(v)); }
+        else if (bps == 2) for (size_t i = 0; i < n; i++) { float v = x[i] * 32768.0f; int16_t o = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : lrintf(v)); memcpy(data + 2 * i, &o, 2); }
+        else memcpy(data, x, n * 4);
+    }
+};
+
+void dmo_attach(DmoState *d, const BYTE *wfx, size_t n)
+{
+    tt::ScopedLock l(d->m);
+    WAVEFORMATEX f = {};
+    memcpy(&f, wfx, n < sizeof f ? n : sizeof f);
+    f.cbSize = 0;
+    if (d->held) { d->held->Release(); d->held = nullptr; }
+    d->in = d->out = f;
+    d->in_set = d->out_set = d->attached = true;
+}
+void dmo_detach(DmoState *d)
+{
+    tt::ScopedLock l(d->m);
+    d->attached = d->in_set = d->out_set = false;
+    d->in = d->out = {};
+}
+
+class DmoObject final : public IMediaObject {
+public:
+    DmoState *st;
+    explicit DmoObject(DmoState *s) : st(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
+    HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override
+    {
+        if (!in || !out) return E_POINTER;
+        *in = *out = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputStreamInfo(DWORD i, DWORD *flags) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (!flags) return E_POINTER;
+        *flags = 0x1 | 0x4;   /* DMO_INPUT_STREAMF_WHOLE_SAMPLES | FIXED_SAMPLE_SIZE */
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputStreamInfo(DWORD i, DWORD *flags) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (!flags) return E_POINTER;
+        *flags = 0x1 | 0x4;   /* DMO_OUTPUT_STREAMF_WHOLE_SAMPLES | FIXED_SAMPLE_SIZE */
+        return S_OK;
+    }
+    /* the preferred types: partial PCM, then partial float (the output: the input type once set) */
+    HRESULT WINAPI GetInputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (type >= 2) return DMO_E_NO_MORE_ITEMS;
+        if (!mt) return S_OK;
+        memset(mt, 0, sizeof *mt);
+        mt->majortype = MEDIATYPE_Audio_;
+        mt->subtype = type ? MEDIASUBTYPE_IEEE_FLOAT_ : MEDIASUBTYPE_PCM_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        tt::ScopedLock l(st->m);
+        if (!st->in_set) return DMO_E_TYPE_NOT_SET;
+        if (type) return DMO_E_NO_MORE_ITEMS;
+        return mt ? DmoState::fill(mt, st->in) : S_OK;
+    }
+    HRESULT WINAPI SetInputType(DWORD i, const DMO_MEDIA_TYPE *mt, DWORD flags) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (flags & ~(DMO_SET_TYPEF_TEST_ONLY | DMO_SET_TYPEF_CLEAR)) return E_INVALIDARG;
+        if (flags & DMO_SET_TYPEF_CLEAR) {
+            tt::ScopedLock l(st->m);
+            if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED;   /* a buffer's effect keeps the buffer's format */
+            st->in_set = st->out_set = false;   /* the output type depends on the input type */
+            st->in = st->out = {};
+            return S_OK;
+        }
+        if (!mt) return E_POINTER;
+        if (!st->acceptable(mt)) return DMO_E_TYPE_NOT_ACCEPTED;
+        tt::ScopedLock l(st->m);
+        WAVEFORMATEX f;
+        memcpy(&f, mt->pbFormat, sizeof f);
+        f.cbSize = 0;
+        if (st->attached) return memcmp(&f, &st->in, sizeof f) ? DMO_E_TYPE_NOT_ACCEPTED : S_OK;   /* only the buffer's format */
+        if (flags & DMO_SET_TYPEF_TEST_ONLY) return S_OK;
+        if (st->held) { st->held->Release(); st->held = nullptr; }
+        if (st->out_set && memcmp(&st->out, &f, sizeof f)) { st->out_set = false; st->out = {}; }   /* no longer the same format */
+        st->in = f; st->in_set = true;
+        pthread_mutex_t *dl = st->core->lock;
+        if (dl) pthread_mutex_lock(dl);
+        st->core->configure(f.nSamplesPerSec, f.nChannels);
+        if (dl) pthread_mutex_unlock(dl);
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputType(DWORD i, const DMO_MEDIA_TYPE *mt, DWORD flags) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (flags & ~(DMO_SET_TYPEF_TEST_ONLY | DMO_SET_TYPEF_CLEAR)) return E_INVALIDARG;
+        tt::ScopedLock l(st->m);
+        if (flags & DMO_SET_TYPEF_CLEAR) { if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED; st->out_set = false; st->out = {}; return S_OK; }
+        if (!mt) return E_POINTER;
+        if (!st->acceptable(mt)) return DMO_E_TYPE_NOT_ACCEPTED;
+        WAVEFORMATEX f;
+        memcpy(&f, mt->pbFormat, sizeof f);
+        /* in place: the output is the input format exactly */
+        if (!st->in_set || f.wFormatTag != st->in.wFormatTag || f.nChannels != st->in.nChannels || f.nSamplesPerSec != st->in.nSamplesPerSec ||
+            f.wBitsPerSample != st->in.wBitsPerSample || f.nBlockAlign != st->in.nBlockAlign || f.nAvgBytesPerSec != st->in.nAvgBytesPerSec)
+            return DMO_E_TYPE_NOT_ACCEPTED;
+        if (flags & DMO_SET_TYPEF_TEST_ONLY) return S_OK;
+        st->out = st->in; st->out_set = true;
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (!mt) return E_POINTER;
+        tt::ScopedLock l(st->m);
+        return st->in_set ? DmoState::fill(mt, st->in) : DMO_E_TYPE_NOT_SET;
+    }
+    HRESULT WINAPI GetOutputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (!mt) return E_POINTER;
+        tt::ScopedLock l(st->m);
+        return st->out_set ? DmoState::fill(mt, st->out) : DMO_E_TYPE_NOT_SET;
+    }
+    HRESULT WINAPI GetInputSizeInfo(DWORD i, DWORD *size, DWORD *lookahead, DWORD *align) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (!size || !lookahead || !align) return E_POINTER;
+        tt::ScopedLock l(st->m);
+        if (!st->in_set) return DMO_E_TYPE_NOT_SET;
+        *size = st->in.nBlockAlign; *lookahead = 0; *align = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputSizeInfo(DWORD i, DWORD *size, DWORD *align) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (!size || !align) return E_POINTER;
+        tt::ScopedLock l(st->m);
+        if (!st->out_set) return DMO_E_TYPE_NOT_SET;
+        *size = st->out.nBlockAlign; *align = 1;
+        return S_OK;
+    }
+    /* no latency to bound: the effects process in place */
+    HRESULT WINAPI GetInputMaxLatency(DWORD, REFERENCE_TIME *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetInputMaxLatency(DWORD, REFERENCE_TIME) override { return E_NOTIMPL; }
+    HRESULT WINAPI Flush() override
+    {
+        tt::ScopedLock l(st->m);
+        if (st->held) { st->held->Release(); st->held = nullptr; }
+        if (st->in_set) {   /* drops the effect's tail */
+            pthread_mutex_t *dl = st->core->lock;
+            if (dl) pthread_mutex_lock(dl);
+            st->core->configure(st->in.nSamplesPerSec, st->in.nChannels);
+            if (dl) pthread_mutex_unlock(dl);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Discontinuity(DWORD i) override { return i ? DMO_E_INVALIDSTREAMINDEX : S_OK; }
+    HRESULT WINAPI AllocateStreamingResources() override { return S_OK; }
+    HRESULT WINAPI FreeStreamingResources() override { return S_OK; }
+    HRESULT WINAPI GetInputStatus(DWORD i, DWORD *flags) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (!flags) return E_POINTER;
+        tt::ScopedLock l(st->m);
+        *flags = st->held ? 0 : DMO_INPUT_STATUSF_ACCEPT_DATA;
+        return S_OK;
+    }
+    HRESULT WINAPI ProcessInput(DWORD i, IMediaBuffer *buf, DWORD flags, REFERENCE_TIME, REFERENCE_TIME) override
+    {
+        if (i) return DMO_E_INVALIDSTREAMINDEX;
+        if (!buf) return E_POINTER;
+        if (flags & ~DMO_INPUT_DATA_BUFFERF_ALL) return E_INVALIDARG;
+        tt::ScopedLock l(st->m);
+        if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
+        if (st->held) return DMO_E_NOTACCEPTING;
+        BYTE *p; DWORD len;
+        if (buf->GetBufferAndLength(&p, &len) != S_OK) return E_FAIL;
+        if (!len) return S_FALSE;   /* nothing to process */
+        buf->AddRef();
+        st->held = buf; st->held_pos = 0;
+        return S_OK;
+    }
+    /* copies what fits of the held input into the output buffer and processes it there */
+    HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *bufs, DWORD *status) override
+    {
+        (void)flags;
+        if (!status) return E_POINTER;
+        *status = 0;
+        if (count != 1) return E_INVALIDARG;
+        if (!bufs) return E_POINTER;
+        bufs[0].dwStatus = 0;
+        tt::ScopedLock l(st->m);
+        if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
+        if (!st->held) return S_FALSE;   /* no input: no output */
+        if (!bufs[0].pBuffer) return E_POINTER;
+        BYTE *src, *dst; DWORD slen, dlen, dmax;
+        if (st->held->GetBufferAndLength(&src, &slen) != S_OK || bufs[0].pBuffer->GetBufferAndLength(&dst, &dlen) != S_OK ||
+            bufs[0].pBuffer->GetMaxLength(&dmax) != S_OK || dmax < dlen)
+            return E_FAIL;
+        DWORD block = st->in.nBlockAlign, left = slen > st->held_pos ? slen - st->held_pos : 0;
+        DWORD n = dmax - dlen < left ? dmax - dlen : left;
+        n -= n % block;
+        if (!n && left >= block) { bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE; return S_FALSE; }   /* no room */
+        memcpy(dst + dlen, src + st->held_pos, n);
+        st->run(dst + dlen, n);
+        bufs[0].pBuffer->SetLength(dlen + n);
+        st->held_pos += n;
+        if (slen - st->held_pos < block) { st->held->Release(); st->held = nullptr; }   /* used up (a partial frame is dropped) */
+        else bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+        return S_OK;
+    }
+    HRESULT WINAPI Lock(LONG) override { return S_OK; }
+};
+
+class DmoInPlace final : public IMediaObjectInPlace {
+public:
+    DmoState *st;
+    explicit DmoInPlace(DmoState *s) : st(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
+    HRESULT WINAPI Process(ULONG size, BYTE *data, REFERENCE_TIME, DWORD flags) override
+    {
+        if (flags & ~DMO_INPLACE_ZERO) return E_INVALIDARG;
+        if (size && !data) return E_POINTER;
+        tt::ScopedLock l(st->m);
+        if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
+        st->run(data, size, flags & DMO_INPLACE_ZERO);   /* bug: the zero flag was ignored */
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IMediaObjectInPlace **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        tt::IUnknown *o = nullptr;
+        HRESULT hr = st->clone(st->owner, &o);
+        if (hr != S_OK) return hr;
+        IMediaObject *mo = nullptr;
+        o->QueryInterface(IID_IMediaObject_, (void **)&mo);
+        tt::ScopedLock l(st->m);
+        if (mo && st->in_set) {   /* the types carry over */
+            DMO_MEDIA_TYPE mt;
+            if (DmoState::fill(&mt, st->in) == S_OK) {
+                mo->SetInputType(0, &mt, 0);
+                if (st->out_set) mo->SetOutputType(0, &mt, 0);
+                tt_heap_free(mt.pbFormat);
+            }
+        }
+        if (mo) mo->Release();
+        hr = o->QueryInterface(IID_IMediaObjectInPlace_, (void **)out);
+        o->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetLatency(REFERENCE_TIME *lat) override
+    {
+        if (!lat) return E_POINTER;
+        *lat = 0;
+        return S_OK;
+    }
+};
+
+class DmoParams final : public IMediaParams_ {
+public:
+    DmoState *st;
+    explicit DmoParams(DmoState *s) : st(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
+    HRESULT WINAPI GetParam(DWORD i, float *v) override
+    {
+        if (!v) return E_POINTER;
+        if (i >= st->nparams) return E_INVALIDARG;
+        uint32_t w[16];
+        std::lock_guard<std::mutex> l(st->pm);
+        st->get(st->owner, w);
+        if (st->params[i].type == MPT_FLOAT_) memcpy(v, &w[i], 4);
+        else *v = (float)(int32_t)w[i];
+        return S_OK;
+    }
+    HRESULT WINAPI SetParam(DWORD i, float v) override
+    {
+        if (i >= st->nparams) return E_INVALIDARG;
+        const ParamDesc &d = st->params[i];
+        if (!(v >= d.min && v <= d.max)) return E_INVALIDARG;
+        uint32_t w[16];
+        std::lock_guard<std::mutex> l(st->pm);   /* bug: a SetAllParameters in between was lost */
+        st->get(st->owner, w);
+        if (d.type == MPT_FLOAT_) memcpy(&w[i], &v, 4);
+        else w[i] = (uint32_t)(int32_t)lrintf(v);
+        return st->set(st->owner, w);
+    }
+    /* curves over time: not supported by these effects here (parameters change at once with SetParam) */
+    HRESULT WINAPI AddEnvelope(DWORD i, DWORD, MP_ENVELOPE_SEGMENT_ *) override { return i >= st->nparams ? E_INVALIDARG : E_NOTIMPL; }
+    HRESULT WINAPI FlushEnvelope(DWORD i, REFERENCE_TIME, REFERENCE_TIME) override { return i >= st->nparams && i != 0xFFFFFFFF ? E_INVALIDARG : S_OK; }
+    HRESULT WINAPI SetTimeFormat(GUID fmt, DWORD) override { return fmt == GUID_TIME_REFERENCE_ ? S_OK : E_INVALIDARG; }
+};
+class DmoParamInfo final : public IMediaParamInfo_ {
+public:
+    DmoState *st;
+    explicit DmoParamInfo(DmoState *s) : st(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
+    HRESULT WINAPI GetParamCount(DWORD *n) override { if (!n) return E_POINTER; *n = st->nparams; return S_OK; }
+    HRESULT WINAPI GetParamInfo(DWORD i, MP_PARAMINFO_ *info) override
+    {
+        if (!info) return E_POINTER;
+        if (i >= st->nparams) return E_INVALIDARG;
+        const ParamDesc &d = st->params[i];
+        memset(info, 0, sizeof *info);
+        info->mpType = d.type;
+        info->mopCaps = 1;   /* MP_CAPS_CURVE_JUMP */
+        info->mpdMinValue = d.min; info->mpdMaxValue = d.max; info->mpdNeutralValue = d.def;
+        for (int k = 0; d.unit[k] && k < 31; k++) info->szUnitText[k] = (WCHAR)d.unit[k];
+        for (int k = 0; d.label[k] && k < 31; k++) info->szLabel[k] = (WCHAR)d.label[k];
+        return S_OK;
+    }
+    /* "label\0unit\0" (plus the names of enumerated values), CoTaskMemAlloc'd */
+    HRESULT WINAPI GetParamText(DWORD i, WCHAR **text) override
+    {
+        if (!text) return E_POINTER;
+        if (i >= st->nparams) return E_INVALIDARG;
+        const ParamDesc &d = st->params[i];
+        size_t ll = strlen(d.label), ul = strlen(d.unit);
+        WCHAR *t = (WCHAR *)tt_heap_alloc((ll + ul + 3) * sizeof(WCHAR), true);
+        if (!t) return E_OUTOFMEMORY;
+        for (size_t k = 0; k < ll; k++) t[k] = (WCHAR)d.label[k];
+        for (size_t k = 0; k < ul; k++) t[ll + 1 + k] = (WCHAR)d.unit[k];
+        *text = t;
+        return S_OK;
+    }
+    HRESULT WINAPI GetNumTimeFormats(DWORD *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetSupportedTimeFormat(DWORD i, GUID *fmt) override
+    {
+        if (!fmt) return E_POINTER;
+        if (i) return E_INVALIDARG;
+        *fmt = GUID_TIME_REFERENCE_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentTimeFormat(GUID *fmt, DWORD *unit) override
+    {
+        if (!fmt || !unit) return E_POINTER;
+        *fmt = GUID_TIME_REFERENCE_; *unit = 0;
+        return S_OK;
+    }
+};
+
+/* the DMO sub-objects of an effect; QueryInterface of the effect hands them out */
+struct DmoParts {
+    DmoState st;
+    DmoObject mo{ &st };
+    DmoInPlace mip{ &st };
+    DmoParams mp{ &st };
+    DmoParamInfo mpi{ &st };
+    bool answer(const GUID &iid, void **out)
+    {
+        tt::IUnknown *r = iid == IID_IMediaObject_ ? static_cast<tt::IUnknown *>(&mo) : iid == IID_IMediaObjectInPlace_ ? static_cast<tt::IUnknown *>(&mip)
+                        : iid == IID_IMediaParams_ ? static_cast<tt::IUnknown *>(&mp) : iid == IID_IMediaParamInfo_ ? static_cast<tt::IUnknown *>(&mpi) : nullptr;
+        if (!r) return false;
+        st.owner->AddRef();
+        *out = r;
+        return true;
+    }
+};
+template <class P> const ParamDesc *param_table(const GUID &clsid, DWORD *n)
+{
+    struct T { const GUID *c; const ParamDesc *p; DWORD n; };
+    static const T t[] = {
+        { &GUID_DSFX_STANDARD_GARGLE, gargle_params, 2 }, { &GUID_DSFX_STANDARD_CHORUS, chorus_params, 7 },
+        { &GUID_DSFX_STANDARD_FLANGER, flanger_params, 7 }, { &GUID_DSFX_STANDARD_ECHO, echo_params, 5 },
+        { &GUID_DSFX_STANDARD_DISTORTION, distortion_params, 5 }, { &GUID_DSFX_STANDARD_COMPRESSOR, compressor_params, 6 },
+        { &GUID_DSFX_STANDARD_PARAMEQ, parameq_params, 3 }, { &GUID_DSFX_WAVES_REVERB, waves_params, 4 },
+        { &GUID_DSFX_STANDARD_I3DL2REVERB, i3dl2_params, 12 },
+    };
+    for (const T &e : t) if (*e.c == clsid) { *n = e.n; return e.p; }
+    *n = 0;
+    return nullptr;
+}
+HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core);
+
 /* the COM side: IUnknown plus the parameter interface */
 template <class Core, class P> class FxObj final : public tt::Com<FxObj<Core, P>, IDirectSoundFX<P>> {
 public:
     Core core;
     const GUID *iid;
-    explicit FxObj(const GUID *i) : iid(i) {}
-    HRESULT WINAPI QueryInterface(const GUID &id, void **out) override { return this->qi(id, out, { iid }); }
-    HRESULT WINAPI SetAllParameters(const P *p) override
+    DmoParts dmo;
+    FxObj(const GUID *i, const GUID &clsid) : iid(i)
+    {
+        dmo.st.owner = this; dmo.st.core = &core; dmo.st.clsid = clsid; core.dmo = &dmo.st;
+        static_assert(sizeof(P) % 4 == 0 && sizeof(P) <= 64);
+        dmo.st.params = param_table<P>(clsid, &dmo.st.nparams);
+        dmo.st.get = [](tt::IUnknown *o, uint32_t *w) {
+            auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
+            P p;
+            self->GetAllParameters(&p);
+            memcpy(w, &p, sizeof p);
+        };
+        dmo.st.set = [](tt::IUnknown *o, const uint32_t *w) -> HRESULT {
+            auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
+            P p;
+            memcpy(&p, w, sizeof p);
+            return self->apply(&p);   /* the caller holds dmo.st.pm */
+        };
+        dmo.st.clone = [](tt::IUnknown *o, tt::IUnknown **out) -> HRESULT {
+            auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
+            FxCore *c;
+            HRESULT hr = create_fx(self->dmo.st.clsid, out, &c);
+            if (hr == S_OK) { pthread_mutex_t *l = self->core.lock; if (l) pthread_mutex_lock(l); P p = self->core.p; if (l) pthread_mutex_unlock(l);
+                              static_cast<Core *>(c)->p = p; static_cast<Core *>(c)->update(); }
+            return hr;
+        };
+    }
+    HRESULT WINAPI QueryInterface(const GUID &id, void **out) override
+    {
+        if (out && dmo.answer(id, out)) return S_OK;
+        return this->qi(id, out, { iid });
+    }
+    HRESULT apply(const P *p)
     {
         if (!p) return E_POINTER;
         if (!Core::valid(*p)) return E_INVALIDARG;
@@ -3062,29 +3672,64 @@ public:
         if (l) pthread_mutex_unlock(l);
         return S_OK;
     }
+    HRESULT WINAPI SetAllParameters(const P *p) override { std::lock_guard<std::mutex> g(dmo.st.pm); return apply(p); }
     HRESULT WINAPI GetAllParameters(P *p) override
     {
         if (!p) return E_POINTER;
+        pthread_mutex_t *l = core.lock;
+        if (l) pthread_mutex_lock(l);
         *p = core.p;
+        if (l) pthread_mutex_unlock(l);
         return S_OK;
     }
 };
 class I3DL2Obj final : public tt::Com<I3DL2Obj, IDirectSoundFXI3DL2Reverb> {
 public:
     I3DL2Core core;
+    DmoParts dmo;
+    I3DL2Obj()
+    {
+        dmo.st.owner = this; dmo.st.core = &core; dmo.st.clsid = GUID_DSFX_STANDARD_I3DL2REVERB; core.dmo = &dmo.st;
+        dmo.st.params = param_table<DSFXI3DL2Reverb>(GUID_DSFX_STANDARD_I3DL2REVERB, &dmo.st.nparams);
+        dmo.st.get = [](tt::IUnknown *o, uint32_t *w) {
+            DSFXI3DL2Reverb p;
+            static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o))->GetAllParameters(&p);
+            memcpy(w, &p, sizeof p);
+        };
+        dmo.st.set = [](tt::IUnknown *o, const uint32_t *w) -> HRESULT {
+            DSFXI3DL2Reverb p;
+            memcpy(&p, w, sizeof p);
+            return static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o))->apply(&p);   /* under dmo.st.pm */
+        };
+        dmo.st.clone = [](tt::IUnknown *o, tt::IUnknown **out) -> HRESULT {
+            auto *self = static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o));
+            auto *n = new I3DL2Obj();
+            self->locked([&] { n->core.p = self->core.p; n->core.preset = self->core.preset; });
+            n->core.quality = self->core.quality;
+            n->core.update();
+            *out = n;
+            return S_OK;
+        };
+    }
     template <class F> void locked(F f) { pthread_mutex_t *l = core.lock; if (l) pthread_mutex_lock(l); f(); if (l) pthread_mutex_unlock(l); }
-    HRESULT WINAPI QueryInterface(const GUID &id, void **out) override { return qi(id, out, { &IID_IDirectSoundFXI3DL2Reverb }); }
-    HRESULT WINAPI SetAllParameters(const DSFXI3DL2Reverb *p) override
+    HRESULT WINAPI QueryInterface(const GUID &id, void **out) override
+    {
+        if (out && dmo.answer(id, out)) return S_OK;
+        return qi(id, out, { &IID_IDirectSoundFXI3DL2Reverb });
+    }
+    HRESULT apply(const DSFXI3DL2Reverb *p)
     {
         if (!p) return E_POINTER;
         if (!I3DL2Core::valid(*p)) return E_INVALIDARG;
         locked([&] { core.p = *p; core.update(); });
         return S_OK;
     }
-    HRESULT WINAPI GetAllParameters(DSFXI3DL2Reverb *p) override { if (!p) return E_POINTER; *p = core.p; return S_OK; }
+    HRESULT WINAPI SetAllParameters(const DSFXI3DL2Reverb *p) override { std::lock_guard<std::mutex> g(dmo.st.pm); return apply(p); }
+    HRESULT WINAPI GetAllParameters(DSFXI3DL2Reverb *p) override { if (!p) return E_POINTER; locked([&] { *p = core.p; }); return S_OK; }
     HRESULT WINAPI SetPreset(DWORD preset) override
     {
         if (preset >= sizeof i3dl2_presets / sizeof *i3dl2_presets) return E_INVALIDARG;
+        std::lock_guard<std::mutex> g(dmo.st.pm);
         locked([&] { core.p = i3dl2_presets[preset]; core.preset = preset; core.update(); });
         return S_OK;
     }
@@ -3093,9 +3738,9 @@ public:
     HRESULT WINAPI GetQuality(LONG *q) override { if (!q) return E_POINTER; *q = core.quality; return S_OK; }
 };
 
-template <class Core, class P> HRESULT make_fx(const GUID *iid, tt::IUnknown **obj, FxCore **core)
+template <class Core, class P> HRESULT make_fx(const GUID *iid, const GUID &clsid, tt::IUnknown **obj, FxCore **core)
 {
-    auto *o = new FxObj<Core, P>(iid);
+    auto *o = new FxObj<Core, P>(iid, clsid);
     *obj = o;
     *core = &o->core;
     return S_OK;
@@ -3104,14 +3749,14 @@ template <class Core, class P> HRESULT make_fx(const GUID *iid, tt::IUnknown **o
 HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core)
 {
     *obj = nullptr; *core = nullptr;
-    if (clsid == GUID_DSFX_STANDARD_GARGLE) return make_fx<GargleCore, DSFXGargle>(&IID_IDirectSoundFXGargle, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_CHORUS) return make_fx<ModCore<false>, DSFXChorus>(&IID_IDirectSoundFXChorus, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_FLANGER) return make_fx<ModCore<true>, DSFXFlanger>(&IID_IDirectSoundFXFlanger, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_ECHO) return make_fx<EchoCore, DSFXEcho>(&IID_IDirectSoundFXEcho, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_DISTORTION) return make_fx<DistortionCore, DSFXDistortion>(&IID_IDirectSoundFXDistortion, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_COMPRESSOR) return make_fx<CompressorCore, DSFXCompressor>(&IID_IDirectSoundFXCompressor, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_PARAMEQ) return make_fx<ParamEqCore, DSFXParamEq>(&IID_IDirectSoundFXParamEq, obj, core);
-    if (clsid == GUID_DSFX_WAVES_REVERB) return make_fx<WavesCore, DSFXWavesReverb>(&IID_IDirectSoundFXWavesReverb, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_GARGLE) return make_fx<GargleCore, DSFXGargle>(&IID_IDirectSoundFXGargle, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_CHORUS) return make_fx<ModCore<false>, DSFXChorus>(&IID_IDirectSoundFXChorus, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_FLANGER) return make_fx<ModCore<true>, DSFXFlanger>(&IID_IDirectSoundFXFlanger, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_ECHO) return make_fx<EchoCore, DSFXEcho>(&IID_IDirectSoundFXEcho, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_DISTORTION) return make_fx<DistortionCore, DSFXDistortion>(&IID_IDirectSoundFXDistortion, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_COMPRESSOR) return make_fx<CompressorCore, DSFXCompressor>(&IID_IDirectSoundFXCompressor, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_PARAMEQ) return make_fx<ParamEqCore, DSFXParamEq>(&IID_IDirectSoundFXParamEq, clsid, obj, core);
+    if (clsid == GUID_DSFX_WAVES_REVERB) return make_fx<WavesCore, DSFXWavesReverb>(&IID_IDirectSoundFXWavesReverb, clsid, obj, core);
     if (clsid == GUID_DSFX_STANDARD_I3DL2REVERB) {
         auto *o = new I3DL2Obj();
         *obj = o;
@@ -3121,6 +3766,28 @@ HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core)
     return REGDB_E_CLASSNOTREG;
 }
 } // namespace
+
+/* the standard effects as COM classes (dsdmo.dll on Windows: their GUIDs are the CLSIDs) */
+template <const GUID &C> HRESULT create_fx_com(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    tt::IUnknown *o; FxCore *c;
+    HRESULT hr = create_fx(C, &o, &c);
+    if (hr != S_OK) return hr;
+    hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+TT_COM_CLASS(DSFX_Gargle, GUID_DSFX_STANDARD_GARGLE, create_fx_com<GUID_DSFX_STANDARD_GARGLE>)
+TT_COM_CLASS(DSFX_Chorus, GUID_DSFX_STANDARD_CHORUS, create_fx_com<GUID_DSFX_STANDARD_CHORUS>)
+TT_COM_CLASS(DSFX_Flanger, GUID_DSFX_STANDARD_FLANGER, create_fx_com<GUID_DSFX_STANDARD_FLANGER>)
+TT_COM_CLASS(DSFX_Echo, GUID_DSFX_STANDARD_ECHO, create_fx_com<GUID_DSFX_STANDARD_ECHO>)
+TT_COM_CLASS(DSFX_Distortion, GUID_DSFX_STANDARD_DISTORTION, create_fx_com<GUID_DSFX_STANDARD_DISTORTION>)
+TT_COM_CLASS(DSFX_Compressor, GUID_DSFX_STANDARD_COMPRESSOR, create_fx_com<GUID_DSFX_STANDARD_COMPRESSOR>)
+TT_COM_CLASS(DSFX_ParamEq, GUID_DSFX_STANDARD_PARAMEQ, create_fx_com<GUID_DSFX_STANDARD_PARAMEQ>)
+TT_COM_CLASS(DSFX_I3DL2Reverb, GUID_DSFX_STANDARD_I3DL2REVERB, create_fx_com<GUID_DSFX_STANDARD_I3DL2REVERB>)
+TT_COM_CLASS(DSFX_WavesReverb, GUID_DSFX_WAVES_REVERB, create_fx_com<GUID_DSFX_WAVES_REVERB>)
 
 TT_COM_CLASS(DirectSound, CLSID_DirectSound, create_ds)
 TT_COM_CLASS(DirectSound8, CLSID_DirectSound8, create_ds8)

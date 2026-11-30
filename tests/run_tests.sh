@@ -475,7 +475,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     rm -rf "$KCFG"
 fi
 run "xaudio2 (builtin XAudio2 2.9/2.7: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
-run "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
+run "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects and their DMO interfaces; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
 # the same on the sound server: the mix is recorded through WASAPI loopback (volume, pan, frequency, 3D, effects), capture records a test source
 if pactl info >/dev/null 2>&1 && command -v parec >/dev/null; then
     KEEP=; if ! pw-cli info 0 >/dev/null 2>&1; then pacat --raw --latency-msec=10 </dev/zero >/dev/null 2>&1 & KEEP=$!; sleep 2.5; fi   # idle PulseAudio null sinks render ahead
