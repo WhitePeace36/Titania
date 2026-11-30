@@ -95,6 +95,7 @@ struct tt_wl_window {
     int ctype_value;
     struct zwp_keyboard_shortcuts_inhibitor_v1 *ksi;   /* compositor shortcuts inhibited while fullscreen and focused */
     bool ksi_active;                                   /* the compositor's last word: active or inactive */
+    bool ksi_revoked;                                  /* deactivated by the user in this fullscreen session */
     /* xdg-toplevel-icon-v1: the images user32 made (kept for every mapping), the icon object and its
      * buffers (alive until the next icon replaces them), whether this toplevel carries one */
     std::vector<tt_wl_icon_image> *icon_images;
@@ -779,19 +780,29 @@ static void update_vk_viewport(struct tt_wl_window *ww)
  * fullscreen game, as on Windows (where only a game's own low-level keyboard hook takes them).
  * TITANIA_INHIBIT_SHORTCUTS=1 opts in: a fullscreen window with the keyboard (exclusive or borderless
  * fullscreen: a game) then gets every key instead of the compositor. The inhibitor goes when the
- * window loses the keyboard, leaves fullscreen or is hidden. The compositor may deactivate it (KWin:
- * Meta+Shift+Esc gives the shortcuts back); that is the user's choice, so an inactive inhibitor is
- * kept as it is, never made again to take them back. */
+ * window loses the keyboard, leaves fullscreen or is hidden, and comes back with the keyboard. The
+ * compositor may deactivate it while the window has the keyboard (an escape shortcut or dialog of
+ * the compositor; KWin 6.8 has none): that is the user's choice for the rest of this fullscreen
+ * session, so no inhibitor is made again on later focus changes until the window leaves fullscreen. */
 static struct { struct zwp_keyboard_shortcuts_inhibit_manager_v1 *mgr; bool on, parsed; } ks;
 static void ksi_active(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
 {
     struct tt_wl_window *ww = (struct tt_wl_window *)d;
     tt_wl_lock(); if (ww->ksi == i) ww->ksi_active = true; tt_wl_unlock();
 }
+static void update_inhibit(struct tt_wl_window *ww);
 static void ksi_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
 {
     struct tt_wl_window *ww = (struct tt_wl_window *)d;
-    tt_wl_lock(); if (ww->ksi == i) ww->ksi_active = false; tt_wl_unlock();
+    if (!ww) return;
+    tt_wl_lock();
+    if (ww->ksi == i) {
+        /* taken back while active and focused: the user's deactivation (not the initial state) */
+        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) ww->ksi_revoked = true;
+        ww->ksi_active = false;
+        update_inhibit(ww);
+    }
+    tt_wl_unlock();
 }
 static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener ksi_listener = { ksi_active, ksi_inactive };
 /* the inhibitor ww should have now (its keyboard focus, fullscreen state or visibility changed) */
@@ -804,8 +815,9 @@ static void update_inhibit(struct tt_wl_window *ww)
         ks.on = e && !strcmp(e, "1");
         ks.parsed = true;
     }
+    if (!ww->fullscreen) ww->ksi_revoked = false;   /* a new fullscreen session asks again */
     bool want = ks.on && wl.seat && wl.keyboard && ww->surface && ww->shown && !ww->is_popup && ww->win
-                && wl.keyboard_focus == ww && ww->fullscreen;
+                && wl.keyboard_focus == ww && ww->fullscreen && !ww->ksi_revoked;
     if (want && !ww->ksi) {
         ww->ksi = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(ks.mgr, ww->surface, wl.seat);
         ww->ksi_active = false;
@@ -817,8 +829,18 @@ static void update_inhibit(struct tt_wl_window *ww)
     tt_wl_unlock();
     flush();
 }
-/* test hooks: 0 no inhibitor, 1 inhibitor the compositor has not (or no longer) activated, 2 active */
-int tt_wl_test_inhibit(struct tt_wl_window *ww) { return !ww || !ww->ksi ? 0 : ww->ksi_active ? 2 : 1; }
+/* test hooks: 0 no inhibitor, 1 inhibitor the compositor has not activated (yet), 2 active, 3 none: the
+ * user deactivated it in this fullscreen session */
+int tt_wl_test_inhibit(struct tt_wl_window *ww) { return !ww ? 0 : ww->ksi ? (ww->ksi_active ? 2 : 1) : ww->ksi_revoked ? 3 : 0; }
+/* test hook: the compositor deactivates ww's inhibitor (what its escape shortcut does), then the state */
+int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww)
+{
+    if (!ww) return 0;
+    tt_wl_lock();
+    if (ww->ksi) ksi_inactive(ww, ww->ksi);
+    tt_wl_unlock();
+    return tt_wl_test_inhibit(ww);
+}
 
 /* ------------------------------------------------------------------ xdg-toplevel-icon-v1
  *
@@ -1041,7 +1063,7 @@ static void create_surfaces(struct tt_wl_window *ww)
     tt_milestone(TT_MS_WINDOW, "window");
 }
 /* The role objects of a toplevel surface, with everything they carry: app_id, title, the
- * decoration mode, fixed size limits, fullscreen. At the first show and again after each hide
+ * decoration mode, fixed size limits, fullscreen, maximized. At the first show and again after each hide
  * (xdg needs new role objects to map again), whichever way the hide went (replace_surface or the
  * same surface), so a window shown again looks as before. Under the lock. */
 static void create_roles(struct tt_wl_window *ww)
@@ -1061,7 +1083,7 @@ static void create_roles(struct tt_wl_window *ww)
     if (ww->fullscreen) {
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
         xdg_toplevel_set_fullscreen(ww->top, ((wl_output*)m->output));
-    }
+    } else if (ww->maximized) xdg_toplevel_set_maximized(ww->top);
     ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */
     apply_icon(ww);
     ww->parent_sent = NULL; ww->dialog = NULL; ww->modal_sent = false;   /* and its parent and dialog state */
@@ -1461,8 +1483,11 @@ void tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
 }
 void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
 {
-    if (!ww || !ww->top) return;
-    if (m) xdg_toplevel_set_maximized(ww->top); else xdg_toplevel_unset_maximized(ww->top);
+    if (!ww) return;
+    tt_wl_lock();
+    ww->maximized = m;   /* until the compositor's configure says otherwise; a later mapping asks again */
+    if (ww->top) { if (m) xdg_toplevel_set_maximized(ww->top); else xdg_toplevel_unset_maximized(ww->top); }
+    tt_wl_unlock();
     flush();
 }
 /* SC_MOVE / SC_SIZE (WM_NCLBUTTONDOWN on a caption or border, or an application dragging its

@@ -149,7 +149,8 @@ bool  tt_wl_warp_pointer(struct tt_wl_window *ww, double sx, double sy);   /* Se
 int   tt_wl_test_warps(int *hints, int *pending);   /* test hooks: warps and lock hints sent, warps in flight */
 bool  tt_wl_test_fake_pointer(int op, double x, double y);
 int   tt_wl_test_content_type(struct tt_wl_window *ww);
-int   tt_wl_test_inhibit(struct tt_wl_window *ww);        /* test hooks: 0 no shortcuts inhibitor, 1 inactive, 2 active */
+int   tt_wl_test_inhibit(struct tt_wl_window *ww);        /* test hooks: 0 no shortcuts inhibitor, 1 inactive, 2 active, 3 user-deactivated */
+int   tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww);   /* test hook: the compositor deactivates it, then the state */
 /* the window icon (xdg-toplevel-icon-v1): square premultiplied ARGB images, none = the default icon */
 struct tt_wl_icon_image { int size; std::vector<uint32_t> px; };
 bool  tt_wl_icon_supported(void);

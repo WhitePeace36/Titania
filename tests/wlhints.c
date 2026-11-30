@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdarg.h>
 #include <GL/gl.h>
 
 static int fails;
@@ -359,6 +360,20 @@ static void test_inhibit(void)
     CHECK(wait_hint(win, 1, 0, 3000));
     SetWindowPos(win, NULL, 0, 0, sw, sh, SWP_NOZORDER);
     CHECK(wait_hint(win, 1, 2, 3000));
+    /* the user takes the shortcuts back (the compositor deactivates the inhibitor; KWin has no
+     * shortcut for it, so the test hook delivers the event): that holds for the rest of this
+     * fullscreen session, focus changes make no new inhibitor; leaving fullscreen ends the session */
+    CHECK(hints(win, 0x10) == 3);
+    b = CreateWindowExW(0, L"WlHints", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(300);
+    DestroyWindow(b);
+    SetForegroundWindow(win);
+    pump_for(500);
+    CHECK(hints(win, 1) == 3);                          /* focused again: still the user's choice */
+    SetWindowPos(win, NULL, 0, 0, sw / 2, sh / 2, SWP_NOZORDER);
+    CHECK(wait_hint(win, 1, 0, 3000));
+    SetWindowPos(win, NULL, 0, 0, sw, sh, SWP_NOZORDER);
+    CHECK(wait_hint(win, 1, 2, 3000));                  /* a new fullscreen session */
 }
 
 /* a size x size icon of one ARGB colour (straight alpha) */
@@ -497,6 +512,51 @@ static void test_dialog(void)
     pump_for(100);
 }
 
+/* "proto": the requests really sent, checked by tests/wlproto.py in the WAYLAND_DEBUG=1 log (each
+ * window is found by its title): what a check line asks of the newest toplevel with that title */
+static void expect(const char *fmt, ...)
+{
+    char b[256]; va_list ap;
+    va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    fflush(stdout);
+    fprintf(stderr, "WLPROTO CHECK %s\n", b);
+    fflush(stderr);
+}
+/* a window hidden and shown again gets new role objects: they carry its title, app id and
+ * maximized or fullscreen state again (a reshown game came back windowed, a maximized window floating) */
+static void test_proto_reshow(void)
+{
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    HWND m = CreateWindowExW(0, L"WlHints", L"maxwin", WS_OVERLAPPEDWINDOW, 60, 60, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    ShowWindow(m, SW_SHOWMAXIMIZED);
+    pump_for(400);
+    CHECK(IsZoomed(m));
+    expect("maxwin mapped=1 max=1 fs=0 app=titania");
+    ShowWindow(m, SW_HIDE);
+    pump_for(200);
+    expect("maxwin mapped=0 max=1");
+    ShowWindow(m, SW_SHOW);
+    pump_for(400);
+    CHECK(IsZoomed(m));                          /* the compositor's configure keeps it maximized */
+    expect("maxwin mapped=1 max=1 fs=0 app=titania");
+    ShowWindow(m, SW_RESTORE);
+    pump_for(300);
+    CHECK(!IsZoomed(m));
+    expect("maxwin mapped=1 max=0");
+    ShowWindow(m, SW_HIDE); pump_for(200); ShowWindow(m, SW_SHOW); pump_for(400);
+    expect("maxwin mapped=1 max=0 app=titania");
+    DestroyWindow(m);
+    HWND f = CreateWindowExW(0, L"WlHints", L"fswin", WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(400);
+    expect("fswin mapped=1 fs=1 app=titania");
+    ShowWindow(f, SW_HIDE); pump_for(200); ShowWindow(f, SW_SHOW); pump_for(400);
+    expect("fswin mapped=1 fs=1 max=0 app=titania");
+    RECT r; GetWindowRect(f, &r);
+    CHECK(r.left == 0 && r.top == 0 && r.right == sw && r.bottom == sh);
+    DestroyWindow(f);
+    pump_for(100);
+}
+
 /* no compositor (or no hooks): nothing is sent */
 static void test_no_backend(void)
 {
@@ -508,6 +568,7 @@ static void test_no_backend(void)
 int main(int argc, char **argv)
 {
     BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content"), inhibit = argc > 1 && !strcmp(argv[1], "inhibit");
+    BOOL proto = argc > 1 && !strcmp(argv[1], "proto");
     HMODULE u = GetModuleHandleW(L"user32.dll");
     fake = (fake_t)GetProcAddress(u, "TitaniaWlTestFakePointer");
     warps = (warps_t)GetProcAddress(u, "TitaniaWlTestWarps");
@@ -527,6 +588,10 @@ int main(int argc, char **argv)
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
         pump_for(300);
         test_inhibit();
+    } else if (proto) {   /* WAYLAND_DEBUG=1 ... | tests/wlproto.py */
+        win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);
+        pump_for(300);
+        test_proto_reshow();
     } else if (wayland) {
         if (!fake || !warps || warps(NULL, NULL) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);

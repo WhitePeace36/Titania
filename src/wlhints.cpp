@@ -178,7 +178,8 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
 }
 
 /* what a toplevel's Wayland surface carries: 0 its content-type-v1 type (0 none), 1 its shortcuts
- * inhibitor (0 none, 1 inactive, 2 active), 2 the images of its icon (0 the default icon), 3 its set_icon
+ * inhibitor (0 none, 1 inactive, 2 active, 3 none: the user deactivated it; 0x10: the compositor
+ * deactivates it now, as its escape shortcut would, then the state), 2 the images of its icon (0 the default icon), 3 its set_icon
  * requests, 4 owned-window state (1 xdg parent, 2 xdg_dialog_v1, 4 modal), 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
  * for a window without a Wayland toplevel */
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
@@ -188,6 +189,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     switch (what) {
     case 0: return tt_wl_test_content_type(w->wl);
     case 1: return tt_wl_test_inhibit(w->wl);
+    case 0x10: return tt_wl_test_inhibit_deactivate(w->wl);
     case 2: return tt_wl_test_icon(w->wl, 0);
     case 3: return tt_wl_test_icon(w->wl, 1);
     case 4: return tt_wl_test_dialog(w->wl);
