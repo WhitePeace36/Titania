@@ -2263,6 +2263,7 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
 }
 static WCHAR input_dead;     /* the dead key typed last, waiting for the next character */
 static bool altgr_ctrl;      /* the left Ctrl that AltGr pressed */
+static bool alt_alone;       /* Alt went down as WM_SYSKEYDOWN and no SYS key came since (post_key) */
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;
@@ -2277,7 +2278,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
     }
     else {
         for (uint8_t &k : key_state) k &= 1;   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
-        input_dead = 0; altgr_ctrl = false;
+        input_dead = 0; altgr_ctrl = false; alt_alone = false;
         queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
         if (active_hwnd == w->hwnd) active_hwnd = NULL;
         if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
@@ -2327,17 +2328,35 @@ static void set_key_state(uint8_t vk, bool down)
         if ((key_state[l] | key_state[l + 1]) & 0x80) key_state[g] |= 0x80; else key_state[g] &= ~0x80;
     }
 }
-/* WM_(SYS)KEYDOWN/UP for a key whose state is already updated: SYS while Alt is down without Ctrl
- * (AltGr is Ctrl+Alt: no menu keys), and for F10; returns whether it was a SYS message */
+/* WM_(SYS)KEYDOWN/UP for a key whose state is already updated, as Windows picks them (Wine's
+ * Windows-verified user32 input tests): Alt goes down as WM_SYSKEYDOWN unless Ctrl is down and
+ * comes up as WM_SYSKEYUP only when no other key was handled meanwhile; Ctrl comes up as
+ * WM_SYSKEYUP while Alt is held; other keys are SYS with Alt and without Ctrl, F10 always.
+ * KF_ALTDOWN is set whenever Alt is down. Returns whether it was a SYS message. */
 static bool post_key(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was)
 {
     uint8_t g = generic_vk(vk);
-    bool alt = key_state[0x12] & 0x80, ctrl = key_state[0x11] & 0x80;
-    bool sys = ((alt || (g == 0x12 && !down)) && !ctrl) || g == 0x79 /* F10 */;
+    bool alt = key_state[0x12] & 0x80, ctrl = key_state[0x11] & 0x80, sys;
+    if (g == 0x12) {
+        if (down) { sys = !ctrl; if (sys) alt_alone = true; }
+        else { sys = alt_alone; alt_alone = false; }
+    } else if (g == 0x11) {
+        sys = !down && alt;
+        if (sys) alt_alone = false;
+    } else {
+        sys = (alt && !ctrl) || g == 0x79 /* F10 */;
+        if (sys) alt_alone = false;
+    }
     if (!w) return sys;
-    LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(sys && alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
+    LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
     queue_post(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), g, lp);
     return sys;
+}
+static void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down)
+{
+    RAWINPUT ri = { 1 /* RIM_TYPEKEYBOARD */, sizeof(RAWINPUT), (HANDLE)2, 0, { 0 } };
+    ri.d.kb.MakeCode = scan; ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0); ri.d.kb.VKey = vk; ri.d.kb.Message = down ? WM_KEYDOWN : WM_KEYUP;
+    post_raw(&ri);
 }
 static void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp) { for (int i = 0; i < n; i++) queue_post(w->thread, w->hwnd, msg, c[i], lp); }
 /* a key from the compositor (or SendInput): virtual key and characters from the active layout.
@@ -2346,29 +2365,28 @@ static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, b
 {
     uint8_t scan; bool ext;
     if (!tt_kbd_scan(evdev, &scan, &ext)) return;
-    if (!repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
     uint8_t vk = force_vk ? force_vk : tt_kbd_vk(NULL, evdev);
     if (uint8_t nav = tt_kbd_numpad_nav(evdev)) if (!force_vk && !(key_state[0x90] & 1)) vk = nav;   /* the keypad without Num Lock */
-    if (!vk) return;
     /* keyboard messages go to the focus window (a dialog's control, a combo box's field), the
      * active window when nothing has the focus */
     if (tt_window *f = tt_window_get(focus_hwnd)) w = f;
-    /* AltGr (right Alt on a layout with KLLF_ALTGR) is Ctrl+Alt on Windows: a left Ctrl goes down
-     * before it and up before it is released, so Ctrl and Alt are both down while it is held */
+    /* AltGr (right Alt on a layout with KLLF_ALTGR) is Ctrl+Alt on Windows: the layout injects a
+     * left Ctrl before it goes down and before it comes up, so Ctrl and Alt are both down while it
+     * is held. That Ctrl is a key event of its own: DirectInput reports DIK_LCONTROL and raw input
+     * a WM_INPUT for it, before the right Alt (bug: only the window messages had it) */
     if (vk == 0xA5 && (down ? tt_kbd_altgr(NULL) : altgr_ctrl)) {
         bool cwas = key_state[0xA2] & 0x80;
+        if (!repeat) tt_dinput_keyboard(0x1D, down);
         set_key_state(0xA2, down);
         altgr_ctrl = down;
+        if (raw_keyboard) post_raw_key(0x1D, false, 0x11, down);
         post_key(w, 0xA2, 0x1D, false, down, cwas);
     }
+    if (!repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
+    if (!vk) return;
     bool was = key_state[vk] & 0x80;
     set_key_state(vk, down);
-    uint8_t generic = generic_vk(vk);
-    if (raw_keyboard) {
-        RAWINPUT ri = { 1 /* RIM_TYPEKEYBOARD */, sizeof(RAWINPUT), (HANDLE)2, 0, { 0 } };
-        ri.d.kb.MakeCode = scan; ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0); ri.d.kb.VKey = generic; ri.d.kb.Message = down ? WM_KEYDOWN : WM_KEYUP;
-        post_raw(&ri);
-    }
+    if (raw_keyboard) post_raw_key(scan, ext, generic_vk(vk), down);
     if (!w) return;
     bool sys = post_key(w, vk, scan, ext, down, was);
     if (!down) return;

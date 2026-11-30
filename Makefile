@@ -243,6 +243,8 @@ $(BUILD)/tests/mfsession.exe: tests/mfsession.c | $(BUILD)/tests
 # DirectInput: c_dfDI* and the GUIDs come from the SDK's static libraries
 $(BUILD)/tests/dinput.exe: tests/dinput.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldinput8 -ldinput -ldxguid
+$(BUILD)/tests/keyboard.exe: tests/keyboard.c | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldinput8 -ldxguid
 # an in-process COM server registered at run time
 $(BUILD)/tests/comrt.exe: tests/comrt.c $(BUILD)/tests/comserver.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)

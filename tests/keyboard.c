@@ -10,8 +10,11 @@
  *  - GetKeyboardState/SetKeyboardState.
  *  - keys as the compositor delivers them (TitaniaInjectKey, TITANIA_TEST_HOOKS=1): AltGr arrives as
  *    Windows sends it (a left Ctrl, then the right Alt; WM_KEYDOWN, not WM_SYSKEYDOWN), "@" as WM_CHAR
- *    into an EDIT control, dead keys as WM_DEADCHAR + the composed WM_CHAR, Caps/Num Lock. */
+ *    into an EDIT control, dead keys as WM_DEADCHAR + the composed WM_CHAR, Caps/Num Lock.
+ *    AltGr's left Ctrl also reaches raw input (WM_INPUT) and DirectInput (DIK_LCONTROL). */
+#define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
+#include <dinput.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -209,9 +212,17 @@ static void test_keyboard_state(void)
 static struct { UINT msg; WPARAM wp; LPARAM lp; } log_[64];
 static int nlog;
 static HKL lang_change;
+static RAWKEYBOARD raw_[16];
+static int nraw;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
+    case WM_INPUT: {
+        RAWINPUT ri; UINT sz = sizeof ri;
+        if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEKEYBOARD && nraw < 16)
+            raw_[nraw++] = ri.data.keyboard;
+        break;
+    }
     case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
     case WM_CHAR: case WM_SYSCHAR: case WM_DEADCHAR: case WM_SYSDEADCHAR: case WM_SYSCOMMAND:
         if (nlog < 64) { log_[nlog].msg = m; log_[nlog].wp = w; log_[nlog].lp = l; nlog++; }
@@ -252,13 +263,17 @@ static void test_messages(void)
     pump();
     CHECK(nlog == 7);
     if (nlog != 7) for (int i = 0; i < nlog; i++) printf("  %04x %04x %08lx\n", log_[i].msg, (unsigned)log_[i].wp, (unsigned long)log_[i].lp);
-    CHECK(is(0, WM_KEYDOWN, VK_CONTROL) && ((log_[0].lp >> 16) & 0x1FF) == 0x1D);   /* scan 0x1D, not extended */
-    CHECK(is(1, WM_KEYDOWN, VK_MENU) && ((log_[1].lp >> 16) & 0x1FF) == 0x138);      /* scan 0x38, extended */
-    CHECK(is(2, WM_KEYDOWN, 'Q'));
+    /* the flags as in Wine's Windows-verified rmenu_altgr test (user32/tests/input.c) */
+    CHECK(is(0, WM_KEYDOWN, VK_CONTROL) && ((log_[0].lp >> 16) & 0xFFFF) == 0x1D);   /* scan 0x1D, not extended, Alt still up */
+    /* bug: no KF_ALTDOWN on the right Alt's WM_KEYDOWN (it was set only on SYS messages) */
+    CHECK(is(1, WM_KEYDOWN, VK_MENU) && ((log_[1].lp >> 16) & 0xFFFF) == (KF_ALTDOWN | KF_EXTENDED | 0x38));
+    CHECK(is(2, WM_KEYDOWN, 'Q') && (HIWORD(log_[2].lp) & KF_ALTDOWN));
     CHECK(is(3, WM_CHAR, '@'));
     CHECK(is(4, WM_KEYUP, 'Q'));
-    CHECK(is(5, WM_SYSKEYUP, VK_CONTROL));   /* released first: Alt is still down, Ctrl no longer */
-    CHECK(is(6, WM_SYSKEYUP, VK_MENU));
+    /* released first: Alt is still down, Ctrl no longer */
+    CHECK(is(5, WM_SYSKEYUP, VK_CONTROL) && ((log_[5].lp >> 16) & 0xFFFF) == (KF_UP | KF_REPEAT | KF_ALTDOWN | 0x1D));
+    /* bug: WM_SYSKEYUP; Windows sends WM_KEYUP for an Alt that did not go down as WM_SYSKEYDOWN */
+    CHECK(is(6, WM_KEYUP, VK_MENU) && ((log_[6].lp >> 16) & 0xFFFF) == (KF_UP | KF_REPEAT | KF_EXTENDED | 0x38));
     CHECK(!has(WM_SYSCHAR, '@') && !has(WM_SYSKEYDOWN, 'Q') && !has(WM_SYSCOMMAND, SC_KEYMENU));
     CHECK(GetKeyState(VK_LCONTROL) >= 0 && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0);
 
@@ -280,6 +295,56 @@ static void test_messages(void)
     key(K_LALT, TRUE); tap(K_F); key(K_LALT, FALSE);
     pump();
     CHECK(is(0, WM_SYSKEYDOWN, VK_MENU) && is(1, WM_SYSKEYDOWN, 'F') && is(2, WM_SYSCHAR, 'f'));
+    /* bug: the Alt after Alt+F came up as WM_SYSKEYUP, which DefWindowProc turns into SC_KEYMENU */
+    CHECK(nlog >= 5 && is(nlog - 1, WM_KEYUP, VK_MENU) && !has(WM_SYSCOMMAND, SC_KEYMENU));
+    /* Alt alone: WM_SYSKEYDOWN, WM_SYSKEYUP (menu mode) */
+    nlog = 0;
+    tap(K_LALT);
+    pump();
+    CHECK(is(0, WM_SYSKEYDOWN, VK_MENU) && (HIWORD(log_[0].lp) & KF_ALTDOWN) && is(1, WM_SYSKEYUP, VK_MENU) && !(HIWORD(log_[1].lp) & KF_ALTDOWN));
+
+    /* AltGr in raw input and DirectInput: the left Ctrl the layout injects is a key of its own.
+     * Bug: WM_INPUT and DirectInput only had the right Alt. */
+    RAWINPUTDEVICE rid = { 1, 6, 0, top };
+    CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
+    IDirectInput8W *di = NULL;
+    IDirectInputDevice8W *kb = NULL;
+    CHECK(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, &IID_IDirectInput8W, (void **)&di, NULL) == DI_OK);
+    if (di) CHECK(IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, &kb, NULL) == DI_OK);
+    if (kb) {
+        DIPROPDWORD pd = { { sizeof pd, sizeof pd.diph, 0, DIPH_DEVICE }, 16 };
+        CHECK(IDirectInputDevice8_SetDataFormat(kb, &c_dfDIKeyboard) == DI_OK);
+        CHECK(IDirectInputDevice8_SetCooperativeLevel(kb, top, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND) == DI_OK);
+        CHECK(IDirectInputDevice8_SetProperty(kb, DIPROP_BUFFERSIZE, &pd.diph) == DI_OK);
+        CHECK(IDirectInputDevice8_Acquire(kb) == DI_OK);
+    }
+    nraw = 0;
+    key(K_RALT, TRUE);
+    pump();
+    if (kb) {
+        BYTE st[256];
+        CHECK(IDirectInputDevice8_GetDeviceState(kb, sizeof st, st) == DI_OK);
+        CHECK(st[DIK_LCONTROL] == 0x80 && st[DIK_RMENU] == 0x80 && st[DIK_RCONTROL] == 0 && st[DIK_LMENU] == 0);
+    }
+    key(K_RALT, FALSE);
+    pump();
+    CHECK(nraw == 4);
+    if (nraw != 4) for (int i = 0; i < nraw; i++) printf("  raw %02x %x vk %02x msg %04x\n", raw_[i].MakeCode, raw_[i].Flags, raw_[i].VKey, (unsigned)raw_[i].Message);
+    CHECK(nraw > 0 && raw_[0].VKey == VK_CONTROL && raw_[0].MakeCode == 0x1D && raw_[0].Flags == RI_KEY_MAKE && raw_[0].Message == WM_KEYDOWN);
+    CHECK(nraw > 1 && raw_[1].VKey == VK_MENU && raw_[1].MakeCode == 0x38 && raw_[1].Flags == (RI_KEY_MAKE | RI_KEY_E0) && raw_[1].Message == WM_KEYDOWN);
+    CHECK(nraw > 2 && raw_[2].VKey == VK_CONTROL && raw_[2].Flags == RI_KEY_BREAK && raw_[2].Message == WM_KEYUP);
+    CHECK(nraw > 3 && raw_[3].VKey == VK_MENU && raw_[3].Flags == (RI_KEY_BREAK | RI_KEY_E0) && raw_[3].Message == WM_KEYUP);
+    if (kb) {
+        DIDEVICEOBJECTDATA od[8]; DWORD n = 8;
+        CHECK(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0) == DI_OK);
+        CHECK(n == 4 && od[0].dwOfs == DIK_LCONTROL && od[0].dwData == 0x80 && od[1].dwOfs == DIK_RMENU && od[1].dwData == 0x80 &&
+              od[2].dwOfs == DIK_LCONTROL && od[2].dwData == 0 && od[3].dwOfs == DIK_RMENU && od[3].dwData == 0);
+        IDirectInputDevice8_Unacquire(kb);
+        IDirectInputDevice8_Release(kb);
+    }
+    if (di) IDirectInput8_Release(di);
+    rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = NULL;
+    CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
 
     /* dead keys: WM_DEADCHAR, then the composed character */
     nlog = 0;
