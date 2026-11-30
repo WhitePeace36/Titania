@@ -41,7 +41,6 @@ struct clip_entry {
 pthread_mutex_t clip_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 std::vector<clip_entry> clip;
 std::vector<HWND> clip_listeners;
-std::vector<std::u16string> clip_names;   /* registered formats, 0xC000 + index */
 HWND clip_owner, clip_open_wnd, clip_viewer;
 tt_thread *clip_owner_thread;             /* renders delayed formats */
 DWORD clip_open_tid;
@@ -82,14 +81,15 @@ void free_entry(clip_entry &e)
 /* ---- format names and MIME types ---- */
 std::string utf8(const std::u16string &s) { tt::U8 u((const WCHAR *)s.c_str()); return std::string(u.c_str()); }
 std::u16string utf16(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
-UINT register_name(const std::u16string &n)
+/* registered formats live in the session's user atom table (atom.cpp), shared with
+ * RegisterWindowMessage and the other Titania processes */
+UINT register_name(const std::u16string &n) { return tt_user_atom_add((const WCHAR *)n.c_str()); }
+/* the registered name of a format, empty if it has none */
+std::u16string format_name(UINT f)
 {
-    for (size_t k = 0; k < clip_names.size(); k++) {
-        const std::u16string &c = clip_names[k];
-        if (c.size() == n.size() && std::equal(c.begin(), c.end(), n.begin(), [](char16_t a, char16_t b) { return towlower(a) == towlower(b); })) return (UINT)(0xC000 + k);
-    }
-    clip_names.push_back(n);
-    return (UINT)(0xC000 + clip_names.size() - 1);
+    WCHAR b[256];
+    int n = tt_user_atom_lookup(f, b, 256);
+    return n > 0 ? std::u16string((const char16_t *)b, (size_t)n) : std::u16string();
 }
 bool is_text_mime(const std::string &m) { return m == MIME_UTF8 || m == "UTF8_STRING" || m == "text/plain" || m == "STRING" || m == "TEXT" || m == "text/plain;charset=UTF-8"; }
 bool is_text(UINT f) { return f == CF_TEXT || f == CF_OEMTEXT || f == CF_UNICODETEXT; }
@@ -104,7 +104,7 @@ std::vector<std::string> mimes_for(const std::vector<clip_entry> &c)
         if (is_text(e.fmt)) text = true;
         else if (is_image(e.fmt)) image = true;
         else if (e.fmt == CF_HDROP) out.push_back("text/uri-list");
-        else if (e.fmt >= 0xC000 && e.fmt - 0xC000 < clip_names.size()) out.push_back(std::string(CF_PREFIX) + "name=" + utf8(clip_names[e.fmt - 0xC000]));
+        else if (!format_name(e.fmt).empty()) out.push_back(std::string(CF_PREFIX) + "name=" + utf8(format_name(e.fmt)));
         else if (e.fmt != CF_LOCALE) out.push_back(std::string(CF_PREFIX) + "fmt=" + std::to_string(e.fmt));
     }
     if (image) { out.insert(out.begin(), "image/bmp"); out.insert(out.begin(), "image/png"); }
@@ -675,19 +675,19 @@ static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
 }
 static WINAPI UINT tt_RegisterClipboardFormatW(LPCWSTR name)
 {
-    if (!name || !*name) { tt_set_last_error(87); return 0; }
-    tt::ScopedLock l(clip_lock);
-    return register_name((const char16_t *)name);
+    if (!name || ((uintptr_t)name >= 0x10000 && !*name)) { tt_set_last_error(87); return 0; }
+    return tt_user_atom_add(name);
 }
-static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name) { if (!name) { tt_set_last_error(87); return 0; } tt::U16 w(name); return tt_RegisterClipboardFormatW(w.c_str()); }
+static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name)
+{
+    if (!name) { tt_set_last_error(87); return 0; }
+    if ((uintptr_t)name < 0x10000) return tt_RegisterClipboardFormatW((LPCWSTR)name);
+    tt::U16 w(name); return tt_RegisterClipboardFormatW(w.c_str());
+}
 static WINAPI int tt_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int n)
 {
-    tt::ScopedLock l(clip_lock);
-    if (fmt < 0xC000 || fmt - 0xC000 >= clip_names.size() || !buf || n <= 0) { tt_set_last_error(87); return 0; }
-    const std::u16string &s = clip_names[fmt - 0xC000];
-    int len = (int)s.size() < n - 1 ? (int)s.size() : n - 1;
-    memcpy(buf, s.data(), (size_t)len * 2); buf[len] = 0;
-    return len;
+    if (fmt < 0xC000 || fmt > 0xFFFF || !buf || n <= 0) { tt_set_last_error(87); return 0; }
+    return tt_user_atom_name(fmt, buf, n);
 }
 static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
 {

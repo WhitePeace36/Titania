@@ -307,6 +307,13 @@ to step host frames with their DWARF CFI (roadmap).
   xdg-desktop-portal's FileChooser over D-Bus (libdbus opened at run time). The calling thread keeps
   dispatching its messages while the dialog is up and the owner window is disabled, as a modal
   dialog would. Without a portal the dialogs fail (CDERR_DIALOGFAILURE, E_FAIL).
+- **Atoms** (`src/atom.cpp`): local atom tables (`AddAtom`, `RtlCreateAtomTable`) belong to the
+  process; the global atom table (`GlobalAddAtom`, `NtAddAtom`) and the user atom table
+  (`RegisterWindowMessage`, `RegisterClipboardFormat`) belong to the session, as on Windows: both
+  live in `/dev/shm/titania-<uid>-atoms`, so every process (32- and 64-bit) gets the same value
+  for a name and DDE can pass atoms between processes. The lock word holds its owner's pid and is
+  taken over from a dead owner; entries are published by their first reference, so a killed
+  process leaves no half-written atom.
 - **Windows of other processes** (`src/xwindow.cpp`, `include/xwindow.h`): HWND values come from
   a session-wide table in `/dev/shm/titania-<uid>-hwnd` (index in the low word, generation in the
   high word, owner pid and thread per slot), so an HWND names one window in every process and a

@@ -1,135 +1,680 @@
 /*
- * Atom tables (kernel32): AddAtom/FindAtom/DeleteAtom/GetAtomName and the Global* variants.
+ * Atom tables: kernel32 AddAtom/FindAtom/DeleteAtom/GetAtomName and the Global* variants, ntdll's
+ * Rtl*AtomTable and Nt*Atom calls, and the session tables user32 registers window messages and
+ * clipboard formats in.
  *
  * Integer atoms (MAKEINTATOM(n) or the string "#n") below 0xC000 are their own value; string
- * atoms are 0xC000 and up, matched case-insensitively, reference counted (DeleteAtom returns 0
- * once released, the atom itself while references remain). The local and global tables are
- * separate, as on Windows; the global one is per process here (Delphi's VCL and many other
- * programs use it only within the process).
+ * atoms are 0xC000 and up, matched case-insensitively (Unicode uppercase), at most 255 characters,
+ * reference counted (DeleteAtom returns 0 once released, the atom itself when it fails).
+ *
+ * Local tables (AddAtom, RtlCreateAtomTable) belong to the process. The global atom table
+ * (GlobalAddAtom, NtAddAtom) and the user atom table (RegisterWindowMessage, RegisterClipboardFormat,
+ * GetClipboardFormatName) belong to the session on Windows: every process gets the same value for a
+ * name, and DDE passes atoms between processes. They live in shared memory here
+ * (/dev/shm/titania-<uid>-atoms, like the HWND table in xwindow.cpp) so all Titania processes of
+ * the user, 32- and 64-bit, see one table:
+ *   - one lock word for both tables, holding the owner's pid: a process that dies while holding it
+ *     (killed, crashed) does not block the others, the next one takes the lock over;
+ *   - an entry is filled while its reference count is 0 and published by setting it, so a process
+ *     dying in the middle of an update leaves no half-written atom;
+ *   - references are counted per table, not per process, as on Windows: an atom a crashed process
+ *     added stays until someone deletes it (a DDE receiver may own a reference its sender created).
+ *     User-table atoms are pinned (never deleted), as on Windows.
  */
 #include "titania.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <locale.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <unistd.h>
 #include <wctype.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 typedef WORD ATOM_;
-#define ERROR_INVALID_HANDLE_ 6
-#define ERROR_FILE_NOT_FOUND_ 2
-#define ERROR_INSUFFICIENT_BUFFER_ 122
+typedef LONG NTST;
+#define ST_SUCCESS               ((NTST)0)
+#define ST_WAS_LOCKED            ((NTST)0x40000019)
+#define ST_INVALID_HANDLE        ((NTST)0xC0000008)
+#define ST_INVALID_PARAMETER     ((NTST)0xC000000D)
+#define ST_NO_MEMORY             ((NTST)0xC0000017)
+#define ST_BUFFER_TOO_SMALL      ((NTST)0xC0000023)
+#define ST_OBJECT_NAME_INVALID   ((NTST)0xC0000033)
+#define ST_OBJECT_NAME_NOT_FOUND ((NTST)0xC0000034)
+#define ST_INVALID_INFO_CLASS    ((NTST)0xC0000003)
+#define ST_MORE_ENTRIES          ((NTST)0x00000105)   /* internal: a string atom */
+
+#define MAXINTATOM_ 0xC000
+#define MAX_ATOM_LEN 255
+#define MAX_ATOMS 0x4000
+
+static DWORD win32_error(NTST s)
+{
+    switch (s) {
+    case ST_INVALID_HANDLE: return 6;           /* ERROR_INVALID_HANDLE */
+    case ST_INVALID_PARAMETER: return 87;       /* ERROR_INVALID_PARAMETER */
+    case ST_NO_MEMORY: return 8;                /* ERROR_NOT_ENOUGH_MEMORY */
+    case ST_BUFFER_TOO_SMALL: return 122;       /* ERROR_INSUFFICIENT_BUFFER */
+    case ST_OBJECT_NAME_INVALID: return 123;    /* ERROR_INVALID_NAME */
+    case ST_OBJECT_NAME_NOT_FOUND: return 2;    /* ERROR_FILE_NOT_FOUND */
+    case ST_WAS_LOCKED: return 0x2B6;           /* ERROR_WAS_LOCKED */
+    default: return 317;                        /* ERROR_MR_MID_NOT_FOUND */
+    }
+}
+/* set_ntstatus: the last error from a failed status, true on success */
+static bool ok_or_error(NTST s) { if (s) tt_set_last_error(win32_error(s)); return !s; }
+
+/* Windows' case-insensitive atom match: the Unicode uppercase mapping (RtlUpcaseUnicodeChar),
+ * independent of the process locale */
+static WCHAR upcase(WCHAR c)
+{
+    if (c < 0x80) return (WCHAR)(c >= 'a' && c <= 'z' ? c - 32 : c);
+    static locale_t loc;
+    locale_t l = __atomic_load_n(&loc, __ATOMIC_ACQUIRE);
+    if (!l) {
+        locale_t n = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+        if (!n) return (WCHAR)towupper(c);
+        locale_t expected = NULL;
+        if (!__atomic_compare_exchange_n(&loc, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { freelocale(n); n = expected; }
+        l = n;
+    }
+    wint_t u = towupper_l(c, l);
+    return u <= 0xFFFF ? (WCHAR)u : c;
+}
+static bool same_name(const char16_t *a, const char16_t *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) if (a[i] != b[i] && upcase(a[i]) != upcase(b[i])) return false;
+    return true;
+}
+static uint32_t name_hash(const char16_t *s, size_t n)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) { h ^= upcase(s[i]); h *= 16777619u; }
+    return h | 1;   /* never 0: 0 marks an unused hash slot */
+}
+
+/* ntdll's is_integral_atom: MAKEINTATOM(n) or "#digits" is an integer atom (1..0xBFFF; the
+ * value is computed in 16 bits like Windows'), anything else up to 255 characters a string atom */
+static NTST classify(const WCHAR *name, size_t len, ATOM_ *atom)
+{
+    ATOM_ a;
+    if ((uintptr_t)name < 0x10000) {
+        if ((a = (ATOM_)(uintptr_t)name) >= MAXINTATOM_) return ST_INVALID_PARAMETER;
+    } else {
+        if (!len) return ST_OBJECT_NAME_INVALID;
+        const WCHAR *p = name;
+        if (*p++ == '#') {
+            a = 0;
+            while (p < name + len && *p >= '0' && *p <= '9') a = (ATOM_)(a * 10 + (*p++ - '0'));
+            if (p > name + 1 && p == name + len) goto done;
+        }
+        if (len > MAX_ATOM_LEN) return ST_INVALID_PARAMETER;
+        return ST_MORE_ENTRIES;
+    }
+done:
+    if (a >= MAXINTATOM_) a = 0;
+    if (!(*atom = a)) return ST_INVALID_PARAMETER;
+    return ST_SUCCESS;
+}
+static size_t name_len(const WCHAR *n) { return (uintptr_t)n < 0x10000 ? 0 : tt_wcslen(n); }
+
+/* "#n" for an integer atom into buf (cap characters, NUL included); the length without the NUL */
+static size_t int_name(ATOM_ a, char16_t *buf, size_t cap)
+{
+    char t[16]; int n = snprintf(t, sizeof t, "#%u", a);
+    size_t k = (size_t)n < cap ? (size_t)n : cap ? cap - 1 : 0;
+    for (size_t i = 0; i < k; i++) buf[i] = (char16_t)t[i];
+    if (cap) buf[k] = 0;
+    return (size_t)n;
+}
+
+/* ------------------------------------------------------------------ process-local tables (Rtl) */
 
 namespace {
-struct atom_table {
+#define TABLE_SIGNATURE 0x6d6f7441u   /* 'Atom' */
+struct local_entry { std::u16string name; uint32_t refs; bool pinned; };
+struct local_table {
+    uint32_t signature = TABLE_SIGNATURE;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    std::unordered_map<std::u16string, ATOM_> by_name;          /* lowercase name -> atom */
-    std::vector<std::pair<std::u16string, int>> slots;          /* atom - 0xC000 -> (name as given, refs) */
+    std::unordered_map<std::u16string, ATOM_> by_name;   /* uppercase name -> atom */
+    std::vector<local_entry> slots;                      /* atom - 0xC000; refs 0 = free */
 };
+std::u16string upper(const char16_t *s, size_t n) { std::u16string r(s, n); for (auto &c : r) c = upcase(c); return r; }
+bool valid_table(local_table *t) { return t && t->signature == TABLE_SIGNATURE; }
+local_entry *local_slot(local_table *t, ATOM_ a)
+{
+    size_t i = (size_t)a - MAXINTATOM_;
+    return a >= MAXINTATOM_ && i < t->slots.size() && t->slots[i].refs ? &t->slots[i] : nullptr;
 }
-static atom_table local_atoms, global_atoms;
+}
 
-static std::u16string lower(const std::u16string &s)
+static NTST local_add(local_table *t, const WCHAR *name, ATOM_ *atom)
 {
-    std::u16string r = s;
-    for (auto &c : r) c = (char16_t)towlower((wint_t)c);
-    return r;
+    if (!valid_table(t)) return ST_INVALID_PARAMETER;
+    size_t len = name_len(name);
+    NTST s = classify(name, len, atom);
+    if (s != ST_MORE_ENTRIES) return s;
+    tt::ScopedLock l(t->lock);
+    std::u16string k = upper((const char16_t *)name, len);
+    auto it = t->by_name.find(k);
+    if (it != t->by_name.end()) {
+        local_entry &e = t->slots[it->second - MAXINTATOM_];
+        if (e.refs < 0xFFFF) e.refs++; else e.pinned = true;
+        *atom = it->second;
+        return ST_SUCCESS;
+    }
+    size_t i = 0;
+    while (i < t->slots.size() && t->slots[i].refs) i++;
+    if (i >= MAX_ATOMS) return ST_NO_MEMORY;
+    if (i == t->slots.size()) t->slots.emplace_back();
+    t->slots[i] = { std::u16string((const char16_t *)name, len), 1, false };
+    *atom = (ATOM_)(MAXINTATOM_ + i);
+    t->by_name[k] = *atom;
+    return ST_SUCCESS;
 }
-/* an integer atom: MAKEINTATOM or "#123" */
-static bool int_atom(const WCHAR *name, ATOM_ *out)
+static NTST local_find(local_table *t, const WCHAR *name, ATOM_ *atom)
 {
-    if ((uintptr_t)name < 0x10000) { *out = (ATOM_)(uintptr_t)name; return true; }
-    if (name[0] != '#') return false;
-    unsigned v = 0; const WCHAR *p = name + 1;
-    if (!*p) return false;
-    for (; *p; p++) { if (*p < '0' || *p > '9') return false; v = v * 10 + (*p - '0'); if (v > 0xFFFF) return false; }
-    *out = (ATOM_)v;
+    if (!valid_table(t)) return ST_INVALID_PARAMETER;
+    size_t len = name_len(name);
+    NTST s = classify(name, len, atom);
+    if (s != ST_MORE_ENTRIES) return s;
+    tt::ScopedLock l(t->lock);
+    auto it = t->by_name.find(upper((const char16_t *)name, len));
+    if (it == t->by_name.end()) return ST_OBJECT_NAME_NOT_FOUND;
+    *atom = it->second;
+    return ST_SUCCESS;
+}
+static NTST local_delete(local_table *t, ATOM_ a)
+{
+    if (!valid_table(t)) return ST_INVALID_PARAMETER;
+    if (!a) return ST_INVALID_HANDLE;
+    if (a < MAXINTATOM_) return ST_SUCCESS;
+    tt::ScopedLock l(t->lock);
+    local_entry *e = local_slot(t, a);
+    if (!e) return ST_INVALID_HANDLE;
+    if (e->pinned) return ST_WAS_LOCKED;
+    if (!--e->refs) { t->by_name.erase(upper(e->name.data(), e->name.size())); e->name.clear(); }
+    return ST_SUCCESS;
+}
+/* RtlQueryAtomInAtomTable: *len is the buffer size in bytes on input, the name's on output */
+static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len)
+{
+    if (!a) return ST_INVALID_PARAMETER;
+    if (!valid_table(t)) return ST_INVALID_PARAMETER;
+    ULONG wlen = 0;
+    if (a < MAXINTATOM_) {
+        if (len) {
+            char16_t tmp[16]; size_t n = int_name(a, tmp, 16);
+            size_t cap = *len / 2;
+            if (!cap) wlen = (ULONG)n * 2;
+            else { size_t k = n < cap ? n : cap - 1; if (name) { memcpy(name, tmp, k * 2); name[k] = 0; } wlen = (ULONG)k * 2; }
+        }
+        if (ref) *ref = 1;
+        if (pin) *pin = 1;
+    } else {
+        tt::ScopedLock l(t->lock);
+        local_entry *e = local_slot(t, a);
+        if (!e) return ST_INVALID_HANDLE;
+        wlen = (ULONG)e->name.size() * 2;
+        if (ref) *ref = e->refs;
+        if (pin) *pin = e->pinned;
+        if (len && *len) {
+            if (wlen > *len - 2) wlen = *len - 2;
+            if (name) { memcpy(name, e->name.data(), wlen); name[wlen / 2] = 0; }
+        }
+    }
+    if (len) {
+        NTST s = *len ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
+        *len = wlen;
+        return s;
+    }
+    return ST_SUCCESS;
+}
+
+static local_table *local_atoms;   /* kernel32's AddAtom table, made on first use */
+static local_table *get_local_table()
+{
+    local_table *t = __atomic_load_n(&local_atoms, __ATOMIC_ACQUIRE);
+    if (t) return t;
+    local_table *n = new local_table, *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&local_atoms, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete n; return expected; }
+    return n;
+}
+
+/* ------------------------------------------------------------------ session tables (shared memory) */
+
+namespace {
+/* one layout for 32- and 64-bit processes */
+struct shared_entry { uint32_t refs; uint16_t len; uint16_t pinned; char16_t name[256]; };
+struct shared_table { uint32_t used, pad; uint32_t hash[MAX_ATOMS]; shared_entry e[MAX_ATOMS]; };
+struct shared_file { uint32_t magic, version, lock, pad; shared_table t[2]; };
+static_assert(sizeof(shared_entry) == 520 && offsetof(shared_file, t) == 16, "fixed layout");
+#define SHARED_MAGIC 0x6d6f7454u   /* 'Ttom' */
+shared_file *shared;
+int shared_state;   /* 0 not tried, 1 mapped */
+pthread_mutex_t shared_init_lock = PTHREAD_MUTEX_INITIALIZER;
+
+shared_file *shared_map()
+{
+    if (__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) return shared;
+    tt::ScopedLock l(shared_init_lock);
+    if (shared_state) return shared;
+    char name[64]; snprintf(name, sizeof name, "/titania-%u-atoms", (unsigned)getuid());
+    size_t size = sizeof(shared_file);
+    void *p = MAP_FAILED;
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        struct stat st;
+        if (!fstat(fd, &st) && ((size_t)st.st_size >= size || !ftruncate(fd, (off_t)size)))
+            p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+    }
+    if (p == MAP_FAILED) {
+        tt_log("atoms: no shared atom table (%s); global atoms are per process\n", strerror(errno));
+        p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+    }
+    shared = (shared_file *)p;
+    uint32_t zero = 0;
+    __atomic_compare_exchange_n(&shared->magic, &zero, SHARED_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&shared_state, 1, __ATOMIC_RELEASE);
+    return shared;
+}
+bool pid_alive(uint32_t pid) { return kill((pid_t)pid, 0) == 0 || errno != ESRCH; }
+
+/* the lock word holds the owner's pid; a dead owner's lock is taken over */
+struct shared_lock {
+    shared_file *f;
+    explicit shared_lock(shared_file *file) : f(file)
+    {
+        uint32_t me = (uint32_t)getpid();
+        for (int spin = 0;; spin++) {
+            uint32_t cur = 0;
+            if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            if (cur != me && !pid_alive(cur)) {
+                if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+                continue;
+            }
+            if (spin < 64) { __builtin_ia32_pause(); continue; }
+            struct timespec ts = { 0, 20000000 };   /* recheck the owner now and then */
+            syscall(SYS_futex, &f->lock, FUTEX_WAIT, cur, &ts, NULL, 0);
+        }
+    }
+    ~shared_lock()
+    {
+        __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
+        syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
+    }
+};
+
+int shared_lookup(shared_table *t, const char16_t *name, size_t len, uint32_t h)
+{
+    uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
+    if (used > MAX_ATOMS) used = MAX_ATOMS;
+    for (uint32_t i = 0; i < used; i++)
+        if (t->hash[i] == h && t->e[i].refs && t->e[i].len == len && same_name(t->e[i].name, name, len)) return (int)i;
+    return -1;
+}
+shared_entry *shared_slot(shared_table *t, ATOM_ a)
+{
+    size_t i = (size_t)a - MAXINTATOM_;
+    return a >= MAXINTATOM_ && i < MAX_ATOMS && i < t->used && t->e[i].refs ? &t->e[i] : nullptr;
+}
+}
+
+static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
+{
+    NTST s = classify(name, len, atom);
+    if (s != ST_MORE_ENTRIES) return s;
+    shared_file *f = shared_map();
+    if (!f) return ST_NO_MEMORY;
+    shared_table *t = &f->t[which];
+    const char16_t *n = (const char16_t *)name;
+    uint32_t h = name_hash(n, len);
+    shared_lock l(f);
+    int i = shared_lookup(t, n, len, h);
+    if (i >= 0) {
+        shared_entry &e = t->e[i];
+        if (e.refs < 0xFFFF) e.refs++; else e.pinned = 1;
+        *atom = (ATOM_)(MAXINTATOM_ + i);
+        return ST_SUCCESS;
+    }
+    uint32_t used = t->used < MAX_ATOMS ? t->used : MAX_ATOMS, k = 0;
+    while (k < used && t->e[k].refs) k++;
+    if (k >= MAX_ATOMS) return ST_NO_MEMORY;
+    shared_entry &e = t->e[k];
+    /* fill the entry while it is unused, then publish it with its first reference */
+    memcpy(e.name, n, len * 2); e.name[len] = 0;
+    e.len = (uint16_t)len;
+    e.pinned = which == 1;   /* user atoms (messages, clipboard formats) are never deleted */
+    t->hash[k] = h;
+    __atomic_store_n(&e.refs, 1, __ATOMIC_RELEASE);
+    if (k == used) __atomic_store_n(&t->used, used + 1, __ATOMIC_RELEASE);
+    *atom = (ATOM_)(MAXINTATOM_ + k);
+    return ST_SUCCESS;
+}
+static NTST shared_find(int which, const WCHAR *name, size_t len, ATOM_ *atom)
+{
+    NTST s = classify(name, len, atom);
+    if (s != ST_MORE_ENTRIES) return s;
+    shared_file *f = shared_map();
+    if (!f) return ST_OBJECT_NAME_NOT_FOUND;
+    const char16_t *n = (const char16_t *)name;
+    shared_lock l(f);
+    int i = shared_lookup(&f->t[which], n, len, name_hash(n, len));
+    if (i < 0) return ST_OBJECT_NAME_NOT_FOUND;
+    *atom = (ATOM_)(MAXINTATOM_ + i);
+    return ST_SUCCESS;
+}
+static NTST shared_delete(int which, ATOM_ a)
+{
+    if (!a) return ST_INVALID_HANDLE;
+    if (a < MAXINTATOM_) return ST_SUCCESS;
+    shared_file *f = shared_map();
+    if (!f) return ST_INVALID_HANDLE;
+    shared_lock l(f);
+    shared_entry *e = shared_slot(&f->t[which], a);
+    if (!e) return ST_INVALID_HANDLE;
+    if (e->pinned) return ST_WAS_LOCKED;
+    __atomic_store_n(&e->refs, e->refs - 1, __ATOMIC_RELEASE);
+    return ST_SUCCESS;
+}
+/* name (up to 255 characters), reference count and pin of a string atom; false: no such atom */
+static bool shared_info(int which, ATOM_ a, char16_t *name, size_t *len, ULONG *refs, ULONG *pinned)
+{
+    shared_file *f = shared_map();
+    if (!f) return false;
+    shared_lock l(f);
+    shared_entry *e = shared_slot(&f->t[which], a);
+    if (!e) return false;
+    *len = e->len < 256 ? e->len : 255;
+    memcpy(name, e->name, *len * 2);
+    if (refs) *refs = e->refs;
+    if (pinned) *pinned = e->pinned;
     return true;
 }
 
-static ATOM_ add(atom_table &t, const WCHAR *name)
+/* user32 (RegisterWindowMessage, RegisterClipboardFormat, GetClipboardFormatName): the session's
+ * user atom table. 0 and the last error on failure. */
+UINT tt_user_atom_add(const WCHAR *name)
 {
-    ATOM_ a;
-    if (int_atom(name, &a)) {
-        if (!a || a >= 0xC000) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
-        return a;
-    }
-    std::u16string n((const char16_t *)name), k = lower(n);
-    if (n.empty() || n.size() > 255) { tt_set_last_error(87); return 0; }
-    tt::ScopedLock l(t.lock);
-    auto it = t.by_name.find(k);
-    if (it != t.by_name.end()) { t.slots[it->second - 0xC000].second++; return it->second; }
-    size_t i = 0;
-    while (i < t.slots.size() && t.slots[i].second > 0) i++;   /* reuse a free slot */
-    if (i >= 0x4000) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
-    if (i == t.slots.size()) t.slots.emplace_back();
-    t.slots[i] = { n, 1 };
-    a = (ATOM_)(0xC000 + i);
-    t.by_name[k] = a;
+    ATOM_ a = 0;
+    if (!ok_or_error(shared_add(1, name, name_len(name), &a))) return 0;
     return a;
 }
-static ATOM_ find(atom_table &t, const WCHAR *name)
+/* the name of a registered format/message, NUL-terminated in buf (n characters); its length or 0 */
+int tt_user_atom_name(UINT atom, WCHAR *buf, int n)
 {
-    ATOM_ a;
-    if (int_atom(name, &a)) return a && a < 0xC000 ? a : 0;
-    tt::ScopedLock l(t.lock);
-    auto it = t.by_name.find(lower((const char16_t *)name));
-    if (it == t.by_name.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return 0; }
-    return it->second;
+    int k = tt_user_atom_lookup(atom, buf, n);
+    if (k < 0) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return 0; }
+    return k;
 }
-static ATOM_ del(atom_table &t, ATOM_ a)
+/* the same without touching the TEB (native threads): -1 for an unknown atom */
+int tt_user_atom_lookup(UINT atom, WCHAR *buf, int n)
 {
-    if (a < 0xC000) return 0;   /* integer atoms: nothing to release */
-    tt::ScopedLock l(t.lock);
-    size_t i = a - 0xC000;
-    if (i >= t.slots.size() || t.slots[i].second <= 0) { tt_set_last_error(ERROR_INVALID_HANDLE_); return a; }
-    if (--t.slots[i].second == 0) t.by_name.erase(lower(t.slots[i].first));
-    return 0;
-}
-static UINT name_of(atom_table &t, ATOM_ a, WCHAR *buf, int n)
-{
-    if (!buf || n <= 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
-    std::u16string s;
-    if (a && a < 0xC000) s = (const char16_t *)tt::U16(("#" + std::to_string(a)).c_str()).c_str();
-    else {
-        tt::ScopedLock l(t.lock);
-        size_t i = a - 0xC000;
-        if (a < 0xC000 || i >= t.slots.size() || t.slots[i].second <= 0) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
-        s = t.slots[i].first;
-    }
-    size_t k = s.size() < (size_t)n - 1 ? s.size() : (size_t)n - 1;
-    memcpy(buf, s.data(), k * 2); buf[k] = 0;
-    if (k < s.size()) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
-    return (UINT)k;
-}
-static WCHAR *wide(const char *s) { return (uintptr_t)s < 0x10000 ? (WCHAR *)s : tt_u2w(s, -1); }
-static void unwide(const char *s, WCHAR *w) { if ((uintptr_t)s >= 0x10000) free(w); }
-static UINT name_of_a(atom_table &t, ATOM_ a, char *buf, int n)
-{
-    WCHAR w[257]; UINT k = name_of(t, a, w, 257);
-    if (!k) { if (buf && n > 0) buf[0] = 0; return 0; }
-    char *u = tt_w2u(w, -1); size_t l = strlen(u);
-    if (!buf || n <= 0) { free(u); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
-    size_t c = l < (size_t)n - 1 ? l : (size_t)n - 1;
-    memcpy(buf, u, c); buf[c] = 0; free(u);
-    return (UINT)c;
+    char16_t tmp[256]; size_t len;
+    if (atom < MAXINTATOM_ || atom > 0xFFFF || !shared_info(1, (ATOM_)atom, tmp, &len, nullptr, nullptr)) return -1;
+    if (!buf || n <= 0) return 0;
+    size_t k = len < (size_t)n - 1 ? len : (size_t)n - 1;
+    memcpy(buf, tmp, k * 2); buf[k] = 0;
+    return (int)k;
 }
 
-static WINAPI ATOM_ tt_AddAtomW(const WCHAR *n) { return add(local_atoms, n); }
-static WINAPI ATOM_ tt_AddAtomA(const char *n) { WCHAR *w = wide(n); ATOM_ a = add(local_atoms, w); unwide(n, w); return a; }
-static WINAPI ATOM_ tt_FindAtomW(const WCHAR *n) { return find(local_atoms, n); }
-static WINAPI ATOM_ tt_FindAtomA(const char *n) { WCHAR *w = wide(n); ATOM_ a = find(local_atoms, w); unwide(n, w); return a; }
-static WINAPI ATOM_ tt_DeleteAtom(ATOM_ a) { return del(local_atoms, a); }
-static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *b, int n) { return name_of(local_atoms, a, b, n); }
-static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *b, int n) { return name_of_a(local_atoms, a, b, n); }
-static WINAPI ATOM_ tt_GlobalAddAtomW(const WCHAR *n) { return add(global_atoms, n); }
-static WINAPI ATOM_ tt_GlobalAddAtomA(const char *n) { WCHAR *w = wide(n); ATOM_ a = add(global_atoms, w); unwide(n, w); return a; }
-static WINAPI ATOM_ tt_GlobalAddAtomExW(const WCHAR *n, DWORD f) { (void)f; return add(global_atoms, n); }
-static WINAPI ATOM_ tt_GlobalAddAtomExA(const char *n, DWORD f) { (void)f; return tt_GlobalAddAtomA(n); }
-static WINAPI ATOM_ tt_GlobalFindAtomW(const WCHAR *n) { return find(global_atoms, n); }
-static WINAPI ATOM_ tt_GlobalFindAtomA(const char *n) { WCHAR *w = wide(n); ATOM_ a = find(global_atoms, w); unwide(n, w); return a; }
-static WINAPI ATOM_ tt_GlobalDeleteAtom(ATOM_ a) { return del(global_atoms, a); }
-static WINAPI UINT tt_GlobalGetAtomNameW(ATOM_ a, WCHAR *b, int n) { return name_of(global_atoms, a, b, n); }
-static WINAPI UINT tt_GlobalGetAtomNameA(ATOM_ a, char *b, int n) { return name_of_a(global_atoms, a, b, n); }
-static WINAPI BOOL tt_InitAtomTable(DWORD n) { (void)n; return TRUE; }
+/* ------------------------------------------------------------------ ntdll */
+
+struct RTL_ATOM_BASIC { USHORT ReferenceCount, Pinned, NameLength; WCHAR Name[1]; };
+
+static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
+{
+    if (!ret) return ST_INVALID_PARAMETER;
+    if (*ret) return size ? ST_INVALID_PARAMETER : ST_SUCCESS;
+    *ret = new local_table;
+    return ST_SUCCESS;
+}
+static WINAPI NTST tt_RtlEmptyAtomTable(local_table *t, BOOLEAN pinned_too)
+{
+    if (!valid_table(t)) return ST_INVALID_PARAMETER;
+    tt::ScopedLock l(t->lock);
+    for (auto &e : t->slots)
+        if (e.refs && (pinned_too || !e.pinned)) { t->by_name.erase(upper(e.name.data(), e.name.size())); e = local_entry{}; }
+    return ST_SUCCESS;
+}
+static WINAPI NTST tt_RtlDestroyAtomTable(local_table *t)
+{
+    if (!valid_table(t)) return ST_INVALID_PARAMETER;
+    if (t == local_atoms) return ST_INVALID_PARAMETER;   /* kernel32's own table stays */
+    t->signature = 0;
+    delete t;
+    return ST_SUCCESS;
+}
+static WINAPI NTST tt_RtlAddAtomToAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom) { return atom ? local_add(t, name, atom) : ST_INVALID_PARAMETER; }
+static WINAPI NTST tt_RtlLookupAtomInAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom) { return atom ? local_find(t, name, atom) : ST_INVALID_PARAMETER; }
+static WINAPI NTST tt_RtlDeleteAtomFromAtomTable(local_table *t, ATOM_ a) { return local_delete(t, a); }
+static WINAPI NTST tt_RtlQueryAtomInAtomTable(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len) { return local_query(t, a, ref, pin, name, len); }
+static WINAPI NTST tt_RtlPinAtomInAtomTable(local_table *t, ATOM_ a)
+{
+    if (!valid_table(t)) return ST_INVALID_PARAMETER;
+    tt::ScopedLock l(t->lock);
+    if (local_entry *e = local_slot(t, a)) e->pinned = true;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTST tt_NtAddAtom(const WCHAR *name, ULONG bytes, ATOM_ *atom)
+{
+    if (!atom) return ST_INVALID_PARAMETER;
+    return shared_add(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, atom);
+}
+static WINAPI NTST tt_NtAddAtomEx(const WCHAR *name, ULONG bytes, ATOM_ *atom, ULONG flags) { (void)flags; return tt_NtAddAtom(name, bytes, atom); }
+static WINAPI NTST tt_NtFindAtom(const WCHAR *name, ULONG bytes, ATOM_ *atom)
+{
+    if (!atom) return ST_INVALID_PARAMETER;
+    return shared_find(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, atom);
+}
+static WINAPI NTST tt_NtDeleteAtom(ATOM_ a) { return shared_delete(0, a); }
+/* AtomBasicInformation (0): reference count, pin, name; AtomTableInformation (1): the table's atoms */
+static WINAPI NTST tt_NtQueryInformationAtom(ATOM_ a, int cls, void *buf, ULONG size, ULONG *ret)
+{
+    if (cls == 0) {
+        const ULONG fixed = offsetof(RTL_ATOM_BASIC, Name);
+        if (size < fixed + 2 || !buf) return ST_INVALID_PARAMETER;   /* sizeof(ATOM_BASIC_INFORMATION) */
+        RTL_ATOM_BASIC *abi = (RTL_ATOM_BASIC *)buf;
+        ULONG cap = (size - fixed) / 2;   /* characters, NUL included */
+        char16_t name[256]; size_t len; ULONG refs = 1, pinned = 1;
+        if (a < MAXINTATOM_) {
+            if (!a) return ST_INVALID_PARAMETER;
+            len = int_name(a, name, 256);
+        } else if (!shared_info(0, a, name, &len, &refs, &pinned)) return ST_INVALID_HANDLE;
+        size_t k = len < cap ? len : cap ? cap - 1 : 0;
+        memcpy(abi->Name, name, k * 2);
+        if (cap) abi->Name[k] = 0;
+        abi->ReferenceCount = (USHORT)refs; abi->Pinned = (USHORT)pinned; abi->NameLength = (USHORT)(len * 2);
+        if (ret) *ret = fixed + (ULONG)(k + 1) * 2;
+        return k < len ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
+    }
+    if (cls == 1) {
+        if (size < 4 || !buf) return ST_INVALID_PARAMETER;
+        shared_file *f = shared_map();
+        ULONG *count = (ULONG *)buf; ATOM_ *out = (ATOM_ *)(count + 1);
+        ULONG n = 0, room = (size - 4) / 2;
+        if (f) {
+            shared_lock l(f);
+            shared_table *t = &f->t[0];
+            for (uint32_t i = 0; i < t->used && i < MAX_ATOMS; i++)
+                if (t->e[i].refs) { if (n < room) out[n] = (ATOM_)(MAXINTATOM_ + i); n++; }
+        }
+        *count = n;
+        if (ret) *ret = 4 + n * 2;
+        return n > room ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
+    }
+    (void)ret;
+    return ST_INVALID_INFO_CLASS;
+}
+
+TT_EXPORTS("ntdll", atom_nt,
+    TT_X(RtlCreateAtomTable), TT_X(RtlDestroyAtomTable), TT_X(RtlEmptyAtomTable), TT_X(RtlAddAtomToAtomTable),
+    TT_X(RtlLookupAtomInAtomTable), TT_X(RtlDeleteAtomFromAtomTable), TT_X(RtlQueryAtomInAtomTable), TT_X(RtlPinAtomInAtomTable),
+    TT_X(NtAddAtom), TT_X(NtAddAtomEx), TT_X(NtFindAtom), TT_X(NtDeleteAtom), TT_X(NtQueryInformationAtom),
+    { "ZwAddAtom", (void *)tt_NtAddAtom }, { "ZwAddAtomEx", (void *)tt_NtAddAtomEx }, { "ZwFindAtom", (void *)tt_NtFindAtom },
+    { "ZwDeleteAtom", (void *)tt_NtDeleteAtom }, { "ZwQueryInformationAtom", (void *)tt_NtQueryInformationAtom })
+
+/* ------------------------------------------------------------------ kernel32 */
+
+/* MAKEINTATOM: true and the atom (0 with ERROR_INVALID_PARAMETER for 0xC000 and up) */
+static bool integral(const void *p, ATOM_ *atom)
+{
+    if ((uintptr_t)p >= 0x10000) return false;
+    if ((*atom = (ATOM_)(uintptr_t)p) >= MAXINTATOM_) { tt_set_last_error(87); *atom = 0; }
+    return true;
+}
+/* an ANSI name as UTF-16 (at most 255 characters); 0 characters: not convertible */
+static size_t from_ansi(const char *s, WCHAR *buf)
+{
+    size_t n = strlen(s);
+    if (!n) return 0;
+    int w = tt_utf8_to_utf16(s, (int)n, nullptr, 0);
+    if (w <= 0 || w > MAX_ATOM_LEN) return 0;
+    tt_utf8_to_utf16(s, (int)n, buf, w);
+    buf[w] = 0;
+    return (size_t)w;
+}
+
+static WINAPI ATOM_ tt_GlobalAddAtomW(const WCHAR *s)
+{
+    ATOM_ a = 0;
+    if (integral(s, &a)) return a;
+    if (!ok_or_error(shared_add(0, s, tt_wcslen(s), &a))) return 0;
+    return a;
+}
+static WINAPI ATOM_ tt_GlobalAddAtomA(const char *s)
+{
+    ATOM_ a = 0;
+    if (integral(s, &a)) return a;
+    WCHAR w[MAX_ATOM_LEN + 1]; size_t n = from_ansi(s, w);
+    if (!n) { tt_set_last_error(87); return 0; }
+    if (!ok_or_error(shared_add(0, w, n, &a))) return 0;
+    return a;
+}
+static WINAPI ATOM_ tt_GlobalAddAtomExW(const WCHAR *s, DWORD f) { (void)f; return tt_GlobalAddAtomW(s); }
+static WINAPI ATOM_ tt_GlobalAddAtomExA(const char *s, DWORD f) { (void)f; return tt_GlobalAddAtomA(s); }
+static WINAPI ATOM_ tt_GlobalFindAtomW(const WCHAR *s)
+{
+    ATOM_ a = 0;
+    if (integral(s, &a)) return a;
+    if (!ok_or_error(shared_find(0, s, tt_wcslen(s), &a))) return 0;
+    return a;
+}
+static WINAPI ATOM_ tt_GlobalFindAtomA(const char *s)
+{
+    ATOM_ a = 0;
+    if (integral(s, &a)) return a;
+    WCHAR w[MAX_ATOM_LEN + 1]; size_t n = from_ansi(s, w);
+    if (!n) { tt_set_last_error(87); return 0; }
+    if (!ok_or_error(shared_find(0, w, n, &a))) return 0;
+    return a;
+}
+static WINAPI ATOM_ tt_GlobalDeleteAtom(ATOM_ a)
+{
+    if (a >= MAXINTATOM_ && !ok_or_error(shared_delete(0, a))) return a;
+    return 0;
+}
+/* the name fills the buffer without a terminator when it is one character too long (Windows) */
+static WINAPI UINT tt_GlobalGetAtomNameW(ATOM_ a, WCHAR *buf, int count)
+{
+    if (count <= 0) { tt_set_last_error(234 /* ERROR_MORE_DATA */); return 0; }
+    char16_t name[256]; size_t len;
+    if (!a) { tt_set_last_error(87); return 0; }
+    if (a < MAXINTATOM_) len = int_name(a, name, 256);
+    else if (!shared_info(0, a, name, &len, nullptr, nullptr)) { tt_set_last_error(6); return 0; }
+    size_t k = len < (size_t)count ? len : (size_t)count;
+    memcpy(buf, name, k * 2);
+    if (k < len) { tt_set_last_error(234); return (UINT)count; }
+    if (k < (size_t)count) buf[k] = 0;
+    return (UINT)k;
+}
+static WINAPI UINT tt_GlobalGetAtomNameA(ATOM_ a, char *buf, int count)
+{
+    if (count <= 0) { tt_set_last_error(234); return 0; }
+    WCHAR w[MAX_ATOM_LEN + 1];
+    UINT wl = tt_GlobalGetAtomNameW(a, w, MAX_ATOM_LEN + 1);
+    if (!wl) return 0;
+    char t[MAX_ATOM_LEN * 3 + 1];
+    int len = tt_utf16_to_utf8(w, (int)wl, t, (int)sizeof t);
+    int c = len < count - 1 ? len : count - 1;
+    memcpy(buf, t, (size_t)c); buf[c] = 0;
+    if (len >= count) { tt_set_last_error(234); return 0; }
+    return (UINT)len;
+}
+
+static WINAPI BOOL tt_InitAtomTable(DWORD n) { (void)n; return get_local_table() != nullptr; }
+static WINAPI ATOM_ tt_AddAtomW(const WCHAR *s)
+{
+    ATOM_ a = 0;
+    if (integral(s, &a)) return a;
+    if (!ok_or_error(local_add(get_local_table(), s, &a))) return 0;
+    return a;
+}
+static WINAPI ATOM_ tt_AddAtomA(const char *s)
+{
+    ATOM_ a = 0;
+    if (integral(s, &a)) return a;
+    if (strlen(s) > MAX_ATOM_LEN * 3) { tt_set_last_error(87); return 0; }
+    WCHAR *w = tt_u2w(s, -1);
+    if (!w) { tt_set_last_error(87); return 0; }
+    bool ok = ok_or_error(local_add(get_local_table(), w, &a));
+    free(w);
+    return ok ? a : 0;
+}
+static WINAPI ATOM_ tt_FindAtomW(const WCHAR *s)
+{
+    ATOM_ a = 0;
+    if (!ok_or_error(local_find(get_local_table(), s, &a))) return 0;
+    return a;
+}
+static WINAPI ATOM_ tt_FindAtomA(const char *s)
+{
+    ATOM_ a = 0;
+    if (integral(s, &a)) return a;
+    if (strlen(s) > MAX_ATOM_LEN * 3) { tt_set_last_error(87); return 0; }
+    WCHAR *w = tt_u2w(s, -1);
+    if (!w) { tt_set_last_error(87); return 0; }
+    bool ok = ok_or_error(local_find(get_local_table(), w, &a));
+    free(w);
+    return ok ? a : 0;
+}
+static WINAPI ATOM_ tt_DeleteAtom(ATOM_ a)
+{
+    if (a >= MAXINTATOM_ && !ok_or_error(local_delete(get_local_table(), a))) return a;
+    return 0;
+}
+static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
+{
+    if (count <= 0) { tt_set_last_error(234); return 0; }
+    WCHAR tmp[MAX_ATOM_LEN + 1]; ULONG len = sizeof tmp;
+    if (!ok_or_error(local_query(get_local_table(), a, nullptr, nullptr, tmp, &len))) return 0;
+    if (len > (ULONG)(count - 1) * 2) len = (ULONG)(count - 1) * 2;
+    if (len) memcpy(buf, tmp, len);
+    else tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
+    buf[len / 2] = 0;
+    return len / 2;
+}
+static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
+{
+    if (count <= 0) { tt_set_last_error(234); return 0; }
+    WCHAR w[MAX_ATOM_LEN + 1];
+    UINT wl = tt_GetAtomNameW(a, w, MAX_ATOM_LEN + 1);
+    if (!wl) return 0;
+    char t[MAX_ATOM_LEN * 3 + 1];
+    int len = tt_utf16_to_utf8(w, (int)wl, t, (int)sizeof t);
+    int c = len < count - 1 ? len : count - 1;
+    memcpy(buf, t, (size_t)c); buf[c] = 0;
+    if (len >= count) { tt_set_last_error(234); return (UINT)c; }
+    return (UINT)len;
+}
 
 TT_EXPORTS("kernel32", atom,
     TT_X(AddAtomW), TT_X(AddAtomA), TT_X(FindAtomW), TT_X(FindAtomA), TT_X(DeleteAtom), TT_X(GetAtomNameW), TT_X(GetAtomNameA),

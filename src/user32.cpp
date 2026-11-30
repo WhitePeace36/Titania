@@ -3674,14 +3674,19 @@ static WINAPI int tt_MessageBoxTimeoutW(HWND h, LPCWSTR t, LPCWSTR c, UINT ty, W
 static WINAPI BOOL tt_MessageBeep(UINT t) { (void)t; return TRUE; }
 static WINAPI HANDLE tt_SetWinEventHook(DWORD a, DWORD b, HMODULE m, void *f, DWORD p, DWORD t, DWORD fl) { (void)a; (void)b; (void)m; (void)f; (void)p; (void)t; (void)fl; return (HANDLE)(uintptr_t)0x4B01; }
 static WINAPI BOOL tt_UnhookWinEvent(HANDLE h) { (void)h; return TRUE; }
+/* the session's user atom table (atom.cpp): the same value in every process, shared with
+ * RegisterClipboardFormat, separate from the global atom table */
 static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n)
 {
-    typedef WORD (WINAPI *add_t)(LPCWSTR);
-    static add_t add; if (!add) add = (add_t)tt_builtin_lookup("kernel32", "GlobalAddAtomW");
-    if (!n || !*n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return add ? add(n) : 0;
+    if (!n || ((uintptr_t)n >= 0x10000 && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return tt_user_atom_add(n);
 }
-static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n) { if (!n) return 0; WCHAR *w = tt_u2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r; }
+static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
+{
+    if (!n || ((uintptr_t)n >= 0x10000 && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if ((uintptr_t)n < 0x10000) return tt_user_atom_add((LPCWSTR)n);
+    WCHAR *w = tt_u2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r;
+}
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE r, const void *g, DWORD f) { (void)r; (void)g; (void)f; return (HANDLE)(uintptr_t)0x4D01; }
 static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { (void)h; return TRUE; }
 static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG f) { (void)h; (void)f; return TRUE; }

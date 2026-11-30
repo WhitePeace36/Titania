@@ -713,6 +713,9 @@ int  tt_futex_wake(uint32_t *addr, int n);
 /* SEH entry points used from host code */
 void tt_raise_status(NTSTATUS code, DWORD flags);
 void tt_registry_save(void);                  /* flush dirty hives (called at exit) */
+UINT tt_user_atom_add(const WCHAR *name);        /* atom.cpp: the session's user atom table (RegisterWindowMessage, clipboard formats) */
+int  tt_user_atom_name(UINT atom, WCHAR *buf, int n);   /* its name (0 + ERROR_INVALID_HANDLE if unknown) */
+int  tt_user_atom_lookup(UINT atom, WCHAR *buf, int n); /* the same without the TEB: -1 if unknown */
 
 /* ---------------------------------------------------------------- C++ core idioms
  * Rules (docs/LANGUAGE.md): no exceptions/RTTI, nothing here may be used from the
