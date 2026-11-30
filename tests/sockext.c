@@ -9,6 +9,7 @@
 #include <nspapi.h>
 #include <svcguid.h>
 #include <ws2spi.h>
+#include <mstcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
 #include <stdio.h>
@@ -858,6 +859,86 @@ static void catalogue_admin(void)
     closesocket(u); closesocket(c); closesocket(s);
 }
 
+/* ------------------------------------------------------------------ WSAIoctl codes, GetAddrInfoEx */
+
+static void ioctl_codes(void)
+{
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    DWORD n = 0;
+    /* SIO_GET_BROADCAST_ADDRESS */
+    struct sockaddr_in b; memset(&b, 0xcc, sizeof b);
+    CHECK(WSAIoctl(u, SIO_GET_BROADCAST_ADDRESS, NULL, 0, &b, sizeof b, &n, NULL, NULL) == 0 && n == sizeof b && b.sin_family == AF_INET && b.sin_addr.s_addr == INADDR_BROADCAST);
+    CHECK(WSAIoctl(u, SIO_GET_BROADCAST_ADDRESS, NULL, 0, &b, 4, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    /* SIO_GET_INTERFACE_LIST: the loopback address with IFF_LOOPBACK */
+    INTERFACE_INFO ii[32];
+    CHECK(WSAIoctl(u, SIO_GET_INTERFACE_LIST, NULL, 0, ii, sizeof ii, &n, NULL, NULL) == 0 && n % sizeof ii[0] == 0 && n > 0);
+    int lo = 0;
+    for (DWORD i = 0; i < n / sizeof ii[0]; i++)
+        if (ii[i].iiAddress.AddressIn.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) { lo = 1; CHECK((ii[i].iiFlags & IFF_LOOPBACK) && (ii[i].iiFlags & IFF_UP) && ii[i].iiNetmask.AddressIn.sin_addr.s_addr == htonl(0xFF000000)); }
+    CHECK(lo);
+    CHECK(WSAIoctl(u, SIO_GET_INTERFACE_LIST, NULL, 0, ii, 10, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    /* SIO_MULTICAST_SCOPE / SIO_MULTIPOINT_LOOPBACK set the multicast TTL and loopback */
+    int v = 7;
+    CHECK(WSAIoctl(u, SIO_MULTICAST_SCOPE, &v, sizeof v, NULL, 0, &n, NULL, NULL) == 0);
+    int ttl = 0, tl = sizeof ttl;
+    CHECK(getsockopt(u, IPPROTO_IP, IP_MULTICAST_TTL, (char *)&ttl, &tl) == 0 && ttl == 7);
+    v = 0;
+    CHECK(WSAIoctl(u, SIO_MULTIPOINT_LOOPBACK, &v, sizeof v, NULL, 0, &n, NULL, NULL) == 0);
+    tl = sizeof ttl;
+    CHECK(getsockopt(u, IPPROTO_IP, IP_MULTICAST_LOOP, (char *)&ttl, &tl) == 0 && ttl == 0);
+    /* SIO_ADDRESS_LIST_SORT keeps a reachable list */
+    struct { INT count; SOCKET_ADDRESS a[2]; } list; struct sockaddr_in d1 = { 0 }, d2 = { 0 };
+    d1.sin_family = d2.sin_family = AF_INET; d1.sin_addr.s_addr = htonl(INADDR_LOOPBACK); d2.sin_addr.s_addr = htonl(0x7F000002);
+    list.count = 2; list.a[0].lpSockaddr = (struct sockaddr *)&d1; list.a[0].iSockaddrLength = sizeof d1; list.a[1].lpSockaddr = (struct sockaddr *)&d2; list.a[1].iSockaddrLength = sizeof d2;
+    CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_SORT, &list, sizeof list, &list, sizeof list, &n, NULL, NULL) == 0 && list.count == 2 && list.a[0].lpSockaddr == (struct sockaddr *)&d1);
+    /* SIO_TCP_INFO */
+    SOCKET c, s; tcp_pair(&c, &s);
+    CHECK(send(c, "abcd", 4, 0) == 4);
+    char buf[8]; CHECK(recv(s, buf, sizeof buf, 0) == 4);
+    DWORD ver = 0; TCP_INFO_v0 ti; memset(&ti, 0xcc, sizeof ti);
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == 0 && n == sizeof ti);
+    CHECK(ti.State == 4 /* TCPSTATE_ESTABLISHED */ && ti.Mss > 0 && ti.BytesOut >= 4 && ti.RcvBuf > 0);
+    ver = 9;
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    ver = 0;
+    CHECK(WSAIoctl(u, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
+    /* SIO_IDEAL_SEND_BACKLOG_CHANGE stays pending */
+    WSAOVERLAPPED ov = { 0 };
+    CHECK(WSAIoctl(c, SIO_IDEAL_SEND_BACKLOG_CHANGE, NULL, 0, NULL, 0, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    closesocket(c); closesocket(s); closesocket(u);
+}
+
+INT WSAAPI GetAddrInfoExOverlappedResult(LPOVERLAPPED);
+INT WSAAPI GetAddrInfoExCancel(LPHANDLE);
+static void addrinfo_ex(void)
+{
+    /* GetAddrInfoExA was missing */
+    ADDRINFOEXA hints = { 0 }, *res = NULL;
+    hints.ai_family = AF_INET; hints.ai_flags = AI_NUMERICHOST | AI_CANONNAME;
+    CHECK(GetAddrInfoExA("127.0.0.1", "80", NS_ALL, NULL, &hints, &res, NULL, NULL, NULL, NULL) == 0 && res && res->ai_family == AF_INET);
+    if (res) { CHECK(((struct sockaddr_in *)res->ai_addr)->sin_port == htons(80)); FreeAddrInfoEx(res); }
+    OVERLAPPED ov = { 0 };
+    CHECK(GetAddrInfoExA("127.0.0.1", NULL, NS_ALL, NULL, &hints, &res, NULL, &ov, NULL, NULL) == WSAEINVAL);   /* synchronous only */
+    /* asynchronous with a timeout that is not reached */
+    ADDRINFOEXW wh = { 0 }, *wr = NULL; wh.ai_family = AF_INET; wh.ai_flags = AI_NUMERICHOST;
+    struct timeval to = { 5, 0 };
+    OVERLAPPED wov = { 0 }; wov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE cancel = NULL;
+    CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, &to, &wov, NULL, &cancel) == WSA_IO_PENDING && cancel);
+    CHECK(WaitForSingleObject(wov.hEvent, 5000) == WAIT_OBJECT_0 && GetAddrInfoExOverlappedResult(&wov) == 0 && wr);
+    if (wr) FreeAddrInfoExW(wr);
+    CHECK(GetAddrInfoExCancel(&cancel) == WSA_INVALID_HANDLE);   /* finished */
+    /* cancelled right away: WSA_E_CANCELLED and no result, or the result if the lookup won */
+    ResetEvent(wov.hEvent); wr = NULL;
+    CHECK(GetAddrInfoExW(L"localhost", NULL, NS_ALL, NULL, NULL, &wr, NULL, &wov, NULL, &cancel) == WSA_IO_PENDING);
+    int cr = GetAddrInfoExCancel(&cancel);
+    CHECK(WaitForSingleObject(wov.hEvent, 5000) == WAIT_OBJECT_0);
+    int rr = GetAddrInfoExOverlappedResult(&wov);
+    CHECK((cr == 0 && rr == WSA_E_CANCELLED && !wr) || (rr == 0 && wr));
+    if (wr) FreeAddrInfoExW(wr);
+    CloseHandle(wov.hEvent);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child_main();
@@ -876,6 +957,8 @@ int main(int argc, char **argv)
     address_by_name();
     lookup_service();
     catalogue_admin();
+    ioctl_codes();
+    addrinfo_ex();
     WSACleanup();
     if (!fails) printf("SOCKEXT OK\n");
     return fails;

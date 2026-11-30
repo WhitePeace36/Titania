@@ -35,6 +35,7 @@
 #include <net/if.h>
 #include <limits.h>
 #include <time.h>
+#include <algorithm>
 #include <deque>
 #include <string>
 #include <vector>
@@ -2063,6 +2064,99 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     }
     case 0x9800000C: case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_CONNRESET, UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
         return done(0);
+    case 0x48000005: {   /* SIO_GET_BROADCAST_ADDRESS: the limited broadcast address */
+        if (r.s->type != SOCK_DGRAM || r.s->family != AF_INET) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        sockaddr_storage b = {}; sockaddr_in *a = (sockaddr_in *)&b; a->sin_family = AF_INET; a->sin_addr.s_addr = INADDR_BROADCAST;
+        if (!out || outl < 16) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        int ol = 16; addr_out(&b, sizeof(sockaddr_in), out, &ol);
+        return done(16);
+    }
+    case 0x4004747F: {   /* SIO_GET_INTERFACE_LIST: INTERFACE_INFO { flags, address, broadcast, netmask } per IPv4 address */
+        ifaddrs *ifs = nullptr;
+        if (getifaddrs(&ifs)) return fail();
+        std::vector<char> rows;
+        for (ifaddrs *i = ifs; i; i = i->ifa_next) {
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+            char row[76] = {};
+            ULONG f = ((i->ifa_flags & IFF_UP) ? 1 : 0) | ((i->ifa_flags & IFF_BROADCAST) ? 2 : 0) | ((i->ifa_flags & IFF_LOOPBACK) ? 4 : 0) |
+                      ((i->ifa_flags & IFF_POINTOPOINT) ? 8 : 0) | ((i->ifa_flags & IFF_MULTICAST) ? 16 : 0);
+            memcpy(row, &f, 4);
+            memcpy(row + 4, i->ifa_addr, sizeof(sockaddr_in));
+            if (i->ifa_netmask) memcpy(row + 52, i->ifa_netmask, sizeof(sockaddr_in));
+            ((sockaddr_in *)(row + 52))->sin_family = AF_INET;
+            sockaddr_in bc = {}; bc.sin_family = AF_INET;   /* Windows reports the limited broadcast address */
+            bc.sin_addr.s_addr = (i->ifa_flags & IFF_BROADCAST) ? INADDR_BROADCAST : 0;
+            memcpy(row + 28, &bc, sizeof bc);
+            rows.insert(rows.end(), row, row + sizeof row);
+        }
+        freeifaddrs(ifs);
+        if (!out || outl < rows.size()) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (!rows.empty()) memcpy(out, rows.data(), rows.size());
+        return done((DWORD)rows.size());
+    }
+    case 0xC8000019: {   /* SIO_ADDRESS_LIST_SORT: reachable destinations first, otherwise in the given order */
+        if (!in || inl < sizeof(INT) || !out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        INT n = *(const INT *)in;
+        size_t need = sizeof(void *) + (size_t)n * sizeof(WS_SOCKET_ADDRESS);
+        if (n < 0 || inl < need || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        const WS_SOCKET_ADDRESS *src = (const WS_SOCKET_ADDRESS *)((const char *)in + sizeof(void *));
+        std::vector<std::pair<int, WS_SOCKET_ADDRESS>> v;
+        for (INT i = 0; i < n; i++) {
+            sockaddr_storage d; socklen_t dl = addr_in(src[i].lpSockaddr, src[i].iSockaddrLength, &d);
+            if (d.ss_family == AF_INET && !((sockaddr_in *)&d)->sin_port) ((sockaddr_in *)&d)->sin_port = htons(9);
+            if (d.ss_family == AF_INET6 && !((sockaddr_in6 *)&d)->sin6_port) ((sockaddr_in6 *)&d)->sin6_port = htons(9);
+            int u = socket(d.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            bool ok = u >= 0 && !connect(u, (sockaddr *)&d, dl);
+            if (u >= 0) close(u);
+            v.push_back({ ok ? 0 : 1, src[i] });
+        }
+        std::stable_sort(v.begin(), v.end(), [](const std::pair<int, WS_SOCKET_ADDRESS> &a, const std::pair<int, WS_SOCKET_ADDRESS> &b) { return a.first < b.first; });
+        *(INT *)out = n;
+        WS_SOCKET_ADDRESS *dst = (WS_SOCKET_ADDRESS *)((char *)out + sizeof(void *));
+        for (INT i = 0; i < n; i++) dst[i] = v[(size_t)i].second;
+        return done((DWORD)need);
+    }
+    case 0xD8000027: {   /* SIO_TCP_INFO: TCP_INFO_v0 from the kernel's tcp_info */
+        if (!in || inl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (*(const DWORD *)in != 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (r.s->type != SOCK_STREAM) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+        struct WS_TCP_INFO_v0 {
+            int State; ULONG Mss; alignas(8) uint64_t ConnectionTimeMs; BYTE TimestampsEnabled; ULONG RttUs, MinRttUs, BytesInFlight, Cwnd, SndWnd, RcvWnd, RcvBuf;
+            alignas(8) uint64_t BytesOut, BytesIn; ULONG BytesReordered, BytesRetrans, FastRetrans, DupAcksIn, TimeoutEpisodes; BYTE SynRetrans;
+        };
+        static_assert(sizeof(WS_TCP_INFO_v0) == 88, "TCP_INFO_v0 layout");
+        if (!out || outl < sizeof(WS_TCP_INFO_v0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        tcp_info ti = {}; socklen_t tl = sizeof ti;
+        if (getsockopt(r.fd, IPPROTO_TCP, TCP_INFO, &ti, &tl)) return fail();
+        static const int states[] = { 0, 4, 2, 3, 5, 6, 10, 0, 7, 9, 1, 8 };   /* Linux TCP_* -> TCPSTATE */
+        WS_TCP_INFO_v0 w = {};
+        w.State = ti.tcpi_state < 12 ? states[ti.tcpi_state] : 0;
+        w.Mss = ti.tcpi_snd_mss;
+        w.ConnectionTimeMs = r.s->connected_at ? (uint64_t)(time(nullptr) - r.s->connected_at) * 1000 : 0;
+        w.TimestampsEnabled = (ti.tcpi_options & TCPI_OPT_TIMESTAMPS) != 0;
+        w.RttUs = ti.tcpi_rtt; w.MinRttUs = ti.tcpi_min_rtt ? ti.tcpi_min_rtt : ti.tcpi_rtt;
+        w.BytesInFlight = ti.tcpi_unacked * ti.tcpi_snd_mss;
+        w.Cwnd = ti.tcpi_snd_cwnd * ti.tcpi_snd_mss;
+        w.SndWnd = ti.tcpi_snd_wnd; w.RcvWnd = ti.tcpi_rcv_space;
+        int rb = 0; socklen_t rbl = sizeof rb; getsockopt(r.fd, SOL_SOCKET, SO_RCVBUF, &rb, &rbl); w.RcvBuf = (ULONG)rb / 2;
+        w.BytesOut = ti.tcpi_bytes_acked; w.BytesIn = ti.tcpi_bytes_received;
+        w.BytesReordered = ti.tcpi_reord_seen; w.BytesRetrans = ti.tcpi_total_retrans * ti.tcpi_snd_mss;
+        w.FastRetrans = ti.tcpi_total_retrans; w.DupAcksIn = 0; w.TimeoutEpisodes = ti.tcpi_backoff;
+        w.SynRetrans = ti.tcpi_state == 2 ? ti.tcpi_retransmits : 0;
+        memcpy(out, &w, sizeof w);
+        return done(sizeof w);
+    }
+    case 0x88000009: case 0x8800000A: {   /* SIO_MULTIPOINT_LOOPBACK, SIO_MULTICAST_SCOPE */
+        if (!in || inl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        int v = *(const int *)in;
+        bool v6 = r.s->family == AF_INET6;
+        int opt = code == 0x88000009 ? (v6 ? IPV6_MULTICAST_LOOP : IP_MULTICAST_LOOP) : (v6 ? IPV6_MULTICAST_HOPS : IP_MULTICAST_TTL);
+        if (setsockopt(r.fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, opt, &v, sizeof v)) return fail();
+        return done(0);
+    }
+    case 0x2000747A:   /* SIO_IDEAL_SEND_BACKLOG_CHANGE: the backlog value never changes here */
+        if (ov) { ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
+        set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR;
     case 0x4004747B:   /* SIO_IDEAL_SEND_BACKLOG_QUERY */
         if (!out || outl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(ULONG *)out = 65536; return done(4);
@@ -2704,39 +2798,66 @@ static int gai_ex(const WCHAR *name, const WCHAR *service, const ws_addrinfoexw 
 }
 namespace {
 typedef void (WINAPI *gai_cb)(DWORD err, DWORD bytes, WSAOV *ov);
+/* An asynchronous GetAddrInfoExW: the lookup runs on a native thread (getaddrinfo cannot be
+ * interrupted); a Windows thread waits for it, the timeout or GetAddrInfoExCancel, whichever
+ * comes first, and completes the request. A lookup that lost the race frees its own result. */
 struct gai_req {
     std::u16string name, service; bool has_name, has_service, has_hints;
-    ws_addrinfoexw hints; ws_addrinfoexw **result; WSAOV *ov; gai_cb cb; uintptr_t id; bool cancelled;
+    ws_addrinfoexw hints; ws_addrinfoexw **result; WSAOV *ov; gai_cb cb; uintptr_t id;
+    int64_t timeout_ms;                       /* -1: none */
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+    bool looked_up = false, cancelled = false, abandoned = false;
+    int err = 0; ws_addrinfoexw *res = nullptr;
+    int refs = 2;                             /* the lookup thread and the waiter */
 };
 pthread_mutex_t gai_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<gai_req *> gai_pending;
 uintptr_t gai_next = 1;
+void gai_unref(gai_req *q) { if (!__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) delete q; }
 }
-/* a Windows thread: the completion routine is PE code */
-static WINAPI DWORD gai_thread(void *p)
+static void *gai_lookup(void *p)   /* native thread: no TEB */
 {
     gai_req *q = (gai_req *)p;
     ws_addrinfoexw *res = nullptr;
     int r = gai_ex(q->has_name ? (const WCHAR *)q->name.c_str() : nullptr, q->has_service ? (const WCHAR *)q->service.c_str() : nullptr,
                    q->has_hints ? &q->hints : nullptr, &res);
-    bool cancelled;
-    {
-        tt::ScopedLock l(gai_lock);
-        for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; }
-        cancelled = q->cancelled;
+    pthread_mutex_lock(&q->m);
+    if (q->abandoned) { pthread_mutex_unlock(&q->m); tt_FreeAddrInfoExW(res); gai_unref(q); return nullptr; }
+    q->looked_up = true; q->err = r; q->res = res;
+    pthread_cond_broadcast(&q->c);
+    pthread_mutex_unlock(&q->m);
+    gai_unref(q);
+    return nullptr;
+}
+/* a Windows thread: the completion routine is PE code */
+static WINAPI DWORD gai_thread(void *p)
+{
+    gai_req *q = (gai_req *)p;
+    timespec end; clock_gettime(CLOCK_MONOTONIC, &end);
+    if (q->timeout_ms >= 0) { end.tv_sec += q->timeout_ms / 1000; end.tv_nsec += (q->timeout_ms % 1000) * 1000000; if (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; } }
+    pthread_mutex_lock(&q->m);
+    int r = 0; ws_addrinfoexw *res = nullptr;
+    for (;;) {
+        if (q->looked_up) { r = q->err; res = q->res; break; }
+        if (q->cancelled) { r = 10111; /* WSA_E_CANCELLED */ q->abandoned = true; break; }
+        if (q->timeout_ms >= 0) {
+            if (pthread_cond_timedwait(&q->c, &q->m, &end) == ETIMEDOUT && !q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; break; }
+        } else pthread_cond_wait(&q->c, &q->m);
     }
-    if (cancelled) { tt_FreeAddrInfoExW(res); res = nullptr; r = 10111; /* WSA_E_CANCELLED */ }
+    pthread_mutex_unlock(&q->m);
+    { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
     *q->result = res;
     __atomic_store_n(&q->ov->Internal, (ULONG_PTR)r, __ATOMIC_RELEASE);
     if (q->ov->hEvent) tt_WSASetEvent(q->ov->hEvent);
     if (q->cb) q->cb((DWORD)r, 0, q->ov);
-    delete q;
+    gai_unref(q);
     return 0;
 }
+typedef struct { LONG tv_sec, tv_usec; } WS_GAI_TIMEVAL;
 static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWORD ns, WS_GUID *nsid, const ws_addrinfoexw *hints,
-                                    ws_addrinfoexw **result, void *timeout, WSAOV *ov, gai_cb cb, HANDLE *cancel)
+                                    ws_addrinfoexw **result, WS_GAI_TIMEVAL *timeout, WSAOV *ov, gai_cb cb, HANDLE *cancel)
 {
-    (void)ns; (void)nsid; (void)timeout;
+    (void)ns; (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
     if (!ov) {
         int r = gai_ex(name, service, hints, result);
@@ -2749,14 +2870,19 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (service) q->service = (const char16_t *)service;
     if (hints) q->hints = *hints;
     q->result = result; q->ov = ov; q->cb = cb;
+    q->timeout_ms = timeout ? (int64_t)timeout->tv_sec * 1000 + timeout->tv_usec / 1000 : -1;
     *result = nullptr;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
     { tt::ScopedLock l(gai_lock); q->id = gai_next++; gai_pending.push_back(q); }
     if (cancel) *cancel = (HANDLE)q->id;
-    HANDLE th = k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(nullptr, 0, gai_thread, q, 0, nullptr);
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    int pr = pthread_create(&t, &a, gai_lookup, q);
+    pthread_attr_destroy(&a);
+    HANDLE th = pr ? nullptr : k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(nullptr, 0, gai_thread, q, 0, nullptr);
     if (!th) {
-        { tt::ScopedLock l(gai_lock); gai_pending.pop_back(); }
-        delete q;
+        { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
+        if (pr) delete q;
+        else { pthread_mutex_lock(&q->m); q->abandoned = true; pthread_mutex_unlock(&q->m); gai_unref(q); }
         set_wsa(WSAENOBUFS);
         return WSAENOBUFS;
     }
@@ -2766,10 +2892,28 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
 }
 static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
 {
-    if (!h) return 6;
+    if (!h) return 6 /* WSA_INVALID_HANDLE */;
     tt::ScopedLock l(gai_lock);
-    for (gai_req *q : gai_pending) if (q->id == (uintptr_t)*h) { q->cancelled = true; return 0; }
-    return 6;   /* WSA_INVALID_HANDLE: already finished */
+    for (gai_req *q : gai_pending)
+        if (q->id == (uintptr_t)*h) { pthread_mutex_lock(&q->m); q->cancelled = true; pthread_cond_broadcast(&q->c); pthread_mutex_unlock(&q->m); return 0; }
+    return 6 /* WSA_INVALID_HANDLE */;   /* already finished */
+}
+/* GetAddrInfoExA: synchronous only, as on Windows; ADDRINFOEXA has the same layout with char names */
+static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD ns, WS_GUID *nsid, const ws_addrinfoexw *hints,
+                                    ws_addrinfoexw **result, WS_GAI_TIMEVAL *timeout, WSAOV *ov, void *cb, HANDLE *cancel)
+{
+    (void)ns; (void)nsid;
+    if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
+    *result = nullptr;
+    if (ov || timeout || cb || cancel) { set_wsa(WSAEINVAL); return WSAEINVAL; }
+    tt::U16 n(name), s(service);
+    ws_addrinfoexw *w = nullptr;
+    int r = gai_ex(name ? n.c_str() : nullptr, service ? s.c_str() : nullptr, hints, &w);
+    if (r) { set_wsa(r); return r; }
+    for (ws_addrinfoexw *a = w; a; a = a->ai_next)   /* each node owns its name: rewrite it in place as UTF-8 */
+        if (a->ai_canonname) { tt::U8 u(a->ai_canonname); snprintf((char *)a->ai_canonname, (tt_wcslen(a->ai_canonname) + 1) * 2, "%s", u.c_str()); }
+    *result = w;
+    return 0;
 }
 static WINAPI int tt_GetAddrInfoExOverlappedResult(WSAOV *ov) { return ov ? (int)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) : WSAEINVAL; }
 
@@ -3702,7 +3846,7 @@ TT_EXPORTS("ws2_32", ws2_32,
     TT_X(WSAGetOverlappedResult), TT_X(WSAEventSelect), TT_X(WSAAsyncSelect), TT_X(WSAEnumNetworkEvents), TT_X(WSACreateEvent), TT_X(WSACloseEvent),
     TT_X(WSASetEvent), TT_X(WSAResetEvent), TT_X(WSAWaitForMultipleEvents),
     TT_X(getaddrinfo), TT_X(freeaddrinfo), TT_X(GetAddrInfoW), TT_X(FreeAddrInfoW), TT_X(GetAddrInfoExW), TT_X(FreeAddrInfoExW),
-    { "FreeAddrInfoEx", (void *)tt_FreeAddrInfoExW }, TT_X(GetAddrInfoExCancel), TT_X(GetAddrInfoExOverlappedResult),
+    { "FreeAddrInfoEx", (void *)tt_FreeAddrInfoExW }, TT_X(GetAddrInfoExCancel), TT_X(GetAddrInfoExOverlappedResult), TT_X(GetAddrInfoExA),
     TT_X(getnameinfo), TT_X(gethostbyname), TT_X(gethostbyaddr), TT_X(gethostname), TT_X(GetHostNameW), TT_X(getservbyname), TT_X(getservbyport), TT_X(getprotobyname), TT_X(getprotobynumber),
     TT_X(WSAAsyncGetHostByName), TT_X(WSAAsyncGetHostByAddr), TT_X(WSAAsyncGetServByName), TT_X(WSAAsyncGetServByPort),
     TT_X(WSAAsyncGetProtoByName), TT_X(WSAAsyncGetProtoByNumber), TT_X(WSACancelAsyncRequest),
