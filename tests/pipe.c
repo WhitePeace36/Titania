@@ -1,5 +1,7 @@
 /* Named pipes: overlapped server with a completion port, message boundaries, pending and cancelled
- * reads, broken pipes, byte pipes, and a client in another process. */
+ * reads, broken pipes, byte pipes, a client in another process; partial message reads, read modes,
+ * peeks, instances (also across processes), WaitNamedPipe, the listening/disconnected states,
+ * TransactNamedPipe/CallNamedPipe, FlushFileBuffers. */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -196,9 +198,16 @@ static void test_connect_gone_client(void)
     SetLastError(0);
     CHECK(!ConnectNamedPipe(srv, &o) && GetLastError() == ERROR_NO_DATA);   /* still the dead connection */
     CHECK(DisconnectNamedPipe(srv));
+    /* a disconnected instance takes no client until ConnectNamedPipe (bug: it took one at once) */
+    SetLastError(0);
+    CHECK(CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY);
     /* the next client is a live connection again */
+    SetLastError(0);
+    CHECK(!ConnectNamedPipe(srv, &o) && GetLastError() == ERROR_IO_PENDING);
     cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(cli != INVALID_HANDLE_VALUE);
+    DWORD n = 1;
+    CHECK(GetOverlappedResult(srv, &o, &n, TRUE) && n == 0);
     SetLastError(0);
     CHECK(!ConnectNamedPipe(srv, &o) && GetLastError() == ERROR_PIPE_CONNECTED);
     CloseHandle(cli); CloseHandle(o.hEvent); CloseHandle(srv);
@@ -374,16 +383,16 @@ static void test_disconnect_reuse(void)
     HANDLE srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
     int stolen = 0;
     for (int i = 0; i < 300 && !stolen; i++) {
+        OVERLAPPED co = { 0 }; ConnectNamedPipe(srv, &co);   /* the loop's last DisconnectNamedPipe: listen again first */
         HANDLE cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        OVERLAPPED co = { 0 }; ConnectNamedPipe(srv, &co);
         OVERLAPPED o = { 0 }; char b[4] = { 0 }; DWORD n;
         o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
         ReadFile(srv, b, 1, &n, &o);
         WriteFile(cli, "a", 1, &n, NULL);
         DisconnectNamedPipe(srv);
         CloseHandle(cli);
+        memset(&co, 0, sizeof co); ConnectNamedPipe(srv, &co);   /* a disconnected instance takes a client only after this */
         HANDLE c2 = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        memset(&co, 0, sizeof co); ConnectNamedPipe(srv, &co);
         WriteFile(c2, "b", 1, &n, NULL);
         WaitForSingleObject(o.hEvent, 2000);
         if (b[0] == 'b') stolen = 1;
@@ -401,8 +410,431 @@ static void test_disconnect_reuse(void)
     CloseHandle(srv);
 }
 
+/* ---- the Windows pipe model (src/pipe.cpp) ---- */
+static void pname(WCHAR *out, const WCHAR *tag) { wsprintfW(out, L"\\\\.\\pipe\\titania_%s_%lu", tag, GetCurrentProcessId()); }
+static HANDLE client_of(const WCHAR *name) { return CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL); }
+
+/* a message read into a smaller buffer: ERROR_MORE_DATA with what fits, the rest on the next read;
+ * a byte-mode read of a message pipe joins messages (bug: the rest of the message was lost) */
+static void test_message_reads(void)
+{
+    WCHAR name[96]; pname(name, L"msgread");
+    HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 1024, 1024, 0, NULL);
+    HANDLE c = client_of(name);
+    CHECK(s != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE);
+    DWORD n, avail, left; char b[32];
+    CHECK(WriteFile(c, "0123456789", 10, &n, NULL) && n == 10);
+    SetLastError(0);
+    CHECK(!ReadFile(s, b, 4, &n, NULL) && GetLastError() == ERROR_MORE_DATA && n == 4 && !memcmp(b, "0123", 4));
+    CHECK(PeekNamedPipe(s, NULL, 0, NULL, &avail, &left) && avail == 6 && left == 6);
+    SetLastError(0);
+    CHECK(!ReadFile(s, b, 4, &n, NULL) && GetLastError() == ERROR_MORE_DATA && n == 4 && !memcmp(b, "4567", 4));
+    CHECK(ReadFile(s, b, sizeof b, &n, NULL) && n == 2 && !memcmp(b, "89", 2));
+    /* with an OVERLAPPED on a synchronous handle: the call reports 0 bytes, the OVERLAPPED the part */
+    OVERLAPPED ov = { 0 };
+    CHECK(WriteFile(c, "abcdef", 6, &n, NULL));
+    n = 99; SetLastError(0);
+    CHECK(!ReadFile(s, b, 2, &n, &ov) && GetLastError() == ERROR_MORE_DATA && n == 0);
+    CHECK(ov.Internal == (ULONG_PTR)0x80000005 /* STATUS_BUFFER_OVERFLOW */ && ov.InternalHigh == 2);
+    SetLastError(0);
+    CHECK(!GetOverlappedResult(s, &ov, &n, FALSE) && GetLastError() == ERROR_MORE_DATA && n == 2);
+    CHECK(ReadFile(s, b, sizeof b, &n, NULL) && n == 4 && !memcmp(b, "cdef", 4));
+    /* the client reads in byte mode until it asks for messages: reads join messages */
+    CHECK(WriteFile(s, "abc", 3, &n, NULL) && WriteFile(s, "defg", 4, &n, NULL));
+    CHECK(PeekNamedPipe(c, b, 2, &n, &avail, &left) && n == 2 && avail == 7 && left == 1);
+    CHECK(PeekNamedPipe(c, b, sizeof b, &n, &avail, &left) && n == 3 && left == 0);   /* a peek stops at the message */
+    CHECK(ReadFile(c, b, 2, &n, NULL) && n == 2);                                       /* byte mode: no ERROR_MORE_DATA */
+    CHECK(ReadFile(c, b, sizeof b, &n, NULL) && n == 5 && !memcmp(b, "cdefg", 5));
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    CHECK(SetNamedPipeHandleState(c, &mode, NULL, NULL));
+    CHECK(WriteFile(s, "xy", 2, &n, NULL) && WriteFile(s, "z", 1, &n, NULL));
+    CHECK(ReadFile(c, b, sizeof b, &n, NULL) && n == 2 && ReadFile(c, b, sizeof b, &n, NULL) && n == 1);
+    /* NtReadFile: STATUS_BUFFER_OVERFLOW with the part (bug: STATUS_UNSUCCESSFUL) */
+    typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB_;
+    typedef LONG (WINAPI *ntread_t)(HANDLE, HANDLE, void *, void *, IOSB_ *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+    ntread_t ntread = (ntread_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtReadFile");
+    IOSB_ io = { 0 };
+    CHECK(WriteFile(s, "12345", 5, &n, NULL));
+    CHECK(ntread(c, NULL, NULL, NULL, &io, b, 3, NULL, NULL) == (LONG)0x80000005 && io.Information == 3);
+    CHECK(ntread(c, NULL, NULL, NULL, &io, b, sizeof b, NULL, NULL) == 0 && io.Information == 2);
+    /* an empty message is a message */
+    CHECK(WriteFile(c, "", 0, &n, NULL) && n == 0 && WriteFile(c, "q", 1, &n, NULL));
+    n = 5;
+    CHECK(ReadFile(s, b, sizeof b, &n, NULL) && n == 0);
+    CHECK(ReadFile(s, b, sizeof b, &n, NULL) && n == 1 && b[0] == 'q');
+    CloseHandle(c); CloseHandle(s);
+
+    /* an overlapped handle: a pending read completes with STATUS_BUFFER_OVERFLOW */
+    s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL);
+    c = client_of(name);
+    memset(&ov, 0, sizeof ov); ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!ReadFile(s, b, 3, &n, &ov) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(WriteFile(c, "hello", 5, &n, NULL));
+    SetLastError(0);
+    CHECK(!GetOverlappedResult(s, &ov, &n, TRUE) && GetLastError() == ERROR_MORE_DATA && n == 3 && !memcmp(b, "hel", 3));
+    memset(b, 0, sizeof b); ResetEvent(ov.hEvent);
+    CHECK((ReadFile(s, b, sizeof b, &n, &ov) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(s, &ov, &n, TRUE) && n == 2 && !memcmp(b, "lo", 2));
+    CHECK(WriteFile(c, "0123456789", 10, &n, NULL));
+    Sleep(50);
+    SetLastError(0);
+    CHECK(!ReadFile(s, b, 4, &n, &ov) && GetLastError() == ERROR_MORE_DATA);   /* data there: at once */
+    CHECK(!GetOverlappedResult(s, &ov, &n, FALSE) && GetLastError() == ERROR_MORE_DATA && n == 4);
+    CHECK(ReadFile(s, b, sizeof b, &n, &ov) && GetOverlappedResult(s, &ov, &n, FALSE) && n == 6);
+    CloseHandle(ov.hEvent); CloseHandle(c); CloseHandle(s);
+
+    /* byte pipes: no message mode, peeks report 0 minus what they read as "left" */
+    s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    SetLastError(0);
+    CHECK(CreateNamedPipeW(L"\\\\.\\pipe\\titania_badmode", PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    c = client_of(name);
+    mode = PIPE_READMODE_MESSAGE; SetLastError(0);
+    CHECK(!SetNamedPipeHandleState(c, &mode, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!SetNamedPipeHandleState(s, &mode, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(WriteFile(c, "abcdef", 6, &n, NULL));
+    CHECK(PeekNamedPipe(s, b, 4, &n, &avail, &left) && n == 4 && avail == 6 && left == (DWORD)-4);
+    CHECK(ReadFile(s, b, 4, &n, NULL) && n == 4);
+    CloseHandle(c); CloseHandle(s);
+}
+
+/* instances: nMaxInstances, ERROR_PIPE_BUSY for servers and clients, the access mode of the first
+ * instance, WaitNamedPipe (bug: one listening socket took any number of clients, so CreateFile
+ * never failed with ERROR_PIPE_BUSY and WaitNamedPipe never waited) */
+static HANDLE wait_server;
+static DWORD WINAPI reconnect_later(void *arg)
+{
+    Sleep(150);
+    DisconnectNamedPipe(wait_server);
+    ConnectNamedPipe(wait_server, NULL);   /* listens again; a client connects */
+    (void)arg;
+    return 0;
+}
+static void test_instances(void)
+{
+    WCHAR name[96]; pname(name, L"inst");
+    HANDLE s1 = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 2, 512, 256, 300, NULL);
+    CHECK(s1 != INVALID_HANDLE_VALUE);
+    SetLastError(0);
+    CHECK(CreateNamedPipeW(name, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE, 2, 0, 0, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    HANDLE s2 = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 2, 0, 0, 0, NULL);
+    CHECK(s2 != INVALID_HANDLE_VALUE);
+    SetLastError(0);
+    CHECK(CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 2, 0, 0, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY);
+    DWORD state, cur, flags, out, in, max;
+    CHECK(GetNamedPipeHandleStateW(s1, &state, &cur, NULL, NULL, NULL, 0) && state == 0 && cur == 2);
+    CHECK(GetNamedPipeInfo(s1, &flags, &out, &in, &max) && flags == PIPE_SERVER_END && out == 512 && in == 256 && max == 2);
+    CHECK(WaitNamedPipeW(name, 0));                                     /* an instance listens */
+    HANDLE c1 = client_of(name), c2 = client_of(name);
+    CHECK(c1 != INVALID_HANDLE_VALUE && c2 != INVALID_HANDLE_VALUE);
+    CHECK(GetNamedPipeInfo(c1, &flags, &out, &in, &max) && flags == 0 && max == 2);
+    SetLastError(0);
+    CHECK(client_of(name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY);
+    /* WaitNamedPipe: the timeout, NMPWAIT_USE_DEFAULT_WAIT (the server's 300 ms) */
+    DWORD t0 = GetTickCount();
+    SetLastError(0);
+    CHECK(!WaitNamedPipeW(name, 100) && GetLastError() == ERROR_SEM_TIMEOUT);
+    DWORD t1 = GetTickCount();
+    CHECK(t1 - t0 >= 90 && t1 - t0 < 1000);
+    SetLastError(0);
+    CHECK(!WaitNamedPipeW(name, NMPWAIT_USE_DEFAULT_WAIT) && GetLastError() == ERROR_SEM_TIMEOUT);
+    CHECK(GetTickCount() - t1 >= 280);
+    /* a client's close does not free the instance; DisconnectNamedPipe + ConnectNamedPipe does */
+    CloseHandle(c1);
+    SetLastError(0);
+    CHECK(client_of(name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY);
+    wait_server = s1;
+    HANDLE th = CreateThread(NULL, 0, reconnect_later, NULL, 0, NULL);
+    CHECK(WaitNamedPipeW(name, NMPWAIT_WAIT_FOREVER));
+    c1 = client_of(name);
+    CHECK(c1 != INVALID_HANDLE_VALUE);
+    WaitForSingleObject(th, 5000); CloseHandle(th);
+    CloseHandle(c1); CloseHandle(c2); CloseHandle(s2); CloseHandle(s1);
+    SetLastError(0);
+    CHECK(!WaitNamedPipeW(name, NMPWAIT_WAIT_FOREVER) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* the access mode decides what a client may open */
+    HANDLE in_only = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    SetLastError(0);
+    CHECK(client_of(name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    HANDLE w = CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(w != INVALID_HANDLE_VALUE);
+    DWORD n; char b[4];
+    SetLastError(0);
+    CHECK(!WriteFile(in_only, "x", 1, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(w); CloseHandle(in_only);
+    /* names: any character, case-insensitive, "a/b" and "a\b" are different pipes */
+    HANDLE p1 = CreateNamedPipeW(L"\\\\.\\pipe\\titania/sep", PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    HANDLE p2 = CreateNamedPipeW(L"\\\\.\\pipe\\titania\\sep", PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    CHECK(p1 != INVALID_HANDLE_VALUE && p2 != INVALID_HANDLE_VALUE);
+    HANDLE p3 = CreateNamedPipeW(L"\\\\.\\pipe\\titania\\sep\\", PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    CHECK(p3 != INVALID_HANDLE_VALUE);   /* a trailing backslash is part of the name */
+    w = CreateFileW(L"\\\\.\\pipe\\TITANIA/SEP", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(w != INVALID_HANDLE_VALUE);
+    CHECK(ConnectNamedPipe(p1, NULL) || GetLastError() == ERROR_PIPE_CONNECTED);
+    CloseHandle(w); CloseHandle(p1); CloseHandle(p2); CloseHandle(p3);
+    SetLastError(0);
+    CHECK(CreateNamedPipeW(NULL, PIPE_ACCESS_DUPLEX, 0, 1, 0, 0, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0);
+    CHECK(CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, 0, 0, 0, 0, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    (void)b;
+}
+
+/* the states: listening (ERROR_PIPE_LISTENING, peeks ERROR_BAD_PIPE), disconnected
+ * (ERROR_PIPE_NOT_CONNECTED on both ends, the client's unread data gone) (bug: the client of a
+ * disconnected pipe read the old data and then ERROR_BROKEN_PIPE) */
+static void test_states(void)
+{
+    WCHAR name[96]; pname(name, L"states");
+    HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    DWORD n, avail; char b[16];
+    CHECK(GetFileType(s) == FILE_TYPE_PIPE);   /* also without a client (bug: FILE_TYPE_UNKNOWN) */
+    SetLastError(0);
+    CHECK(!WriteFile(s, "x", 1, &n, NULL) && GetLastError() == ERROR_PIPE_LISTENING);
+    SetLastError(0);
+    CHECK(!ReadFile(s, b, 1, &n, NULL) && GetLastError() == ERROR_PIPE_LISTENING);
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(s, NULL, 0, NULL, &avail, NULL) && GetLastError() == ERROR_BAD_PIPE);
+    ULONG pid = 0;
+    SetLastError(0);
+    CHECK(!GetNamedPipeClientProcessId(s, &pid) && GetLastError() == ERROR_NOT_FOUND);
+    CHECK(GetNamedPipeServerProcessId(s, &pid) && pid == GetCurrentProcessId());
+    HANDLE c = client_of(name);
+    SetLastError(0);
+    CHECK(!ConnectNamedPipe(c, NULL) && GetLastError() == ERROR_INVALID_FUNCTION);
+    SetLastError(0);
+    CHECK(!ConnectNamedPipe(s, NULL) && GetLastError() == ERROR_PIPE_CONNECTED);
+    pid = 0;
+    CHECK(GetNamedPipeClientProcessId(s, &pid) && pid == GetCurrentProcessId());
+    CHECK(GetNamedPipeServerProcessId(c, &pid) && pid == GetCurrentProcessId());
+    ULONG sess = 7;
+    CHECK(GetNamedPipeServerSessionId(c, &sess) && sess == 1 && GetNamedPipeClientSessionId(s, &sess) && sess == 1);
+    CHAR host[64];
+    SetLastError(0);
+    CHECK(!GetNamedPipeClientComputerNameA(s, host, sizeof host) && GetLastError() == ERROR_PIPE_LOCAL);
+    CHECK(WriteFile(c, "pending", 7, &n, NULL));
+    CHECK(DisconnectNamedPipe(s));
+    SetLastError(0);
+    CHECK(!ReadFile(c, b, sizeof b, &n, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+    SetLastError(0);
+    CHECK(!WriteFile(c, "x", 1, &n, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(c, NULL, 0, NULL, &avail, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+    SetLastError(0);
+    CHECK(!GetNamedPipeServerProcessId(c, &pid) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+    SetLastError(0);
+    CHECK(!ReadFile(s, b, sizeof b, &n, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+    SetLastError(0);
+    CHECK(!WriteFile(s, "x", 1, &n, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(s, NULL, 0, NULL, &avail, NULL) && GetLastError() == ERROR_BAD_PIPE);
+    SetLastError(0);
+    CHECK(!DisconnectNamedPipe(s) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+    SetLastError(0);
+    CHECK(!GetNamedPipeClientProcessId(s, &pid) && GetLastError() == ERROR_NOT_FOUND);
+    CloseHandle(c);
+    /* a closed server: the client reads what is left, then ERROR_BROKEN_PIPE */
+    CloseHandle(s);
+    s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    c = client_of(name);
+    CHECK(WriteFile(s, "end", 3, &n, NULL));
+    CloseHandle(s);
+    CHECK(ReadFile(c, b, sizeof b, &n, NULL) && n == 3);
+    SetLastError(0);
+    CHECK(!ReadFile(c, b, sizeof b, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE);
+    SetLastError(0);
+    CHECK(!WriteFile(c, "x", 1, &n, NULL) && GetLastError() == ERROR_NO_DATA);
+    CloseHandle(c);
+    /* PIPE_NOWAIT: nothing to read is ERROR_NO_DATA, no client ERROR_PIPE_LISTENING */
+    s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_NOWAIT, 1, 0, 0, 0, NULL);
+    SetLastError(0);
+    CHECK(!ConnectNamedPipe(s, NULL) && GetLastError() == ERROR_PIPE_LISTENING);
+    DWORD state = 0;
+    CHECK(GetNamedPipeHandleStateW(s, &state, NULL, NULL, NULL, NULL, 0) && state == PIPE_NOWAIT);
+    c = client_of(name);
+    SetLastError(0);
+    CHECK(!ReadFile(s, b, sizeof b, &n, NULL) && GetLastError() == ERROR_NO_DATA);
+    DWORD coll = 0, to = 0; WCHAR user[64];
+    SetLastError(0);
+    CHECK(!GetNamedPipeHandleStateW(s, &state, NULL, &coll, &to, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetNamedPipeHandleStateW(s, NULL, NULL, NULL, NULL, user, 64) && user[0]);
+    SetLastError(0);
+    CHECK(!GetNamedPipeHandleStateW(c, NULL, NULL, NULL, NULL, user, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(c); CloseHandle(s);
+}
+
+/* a blocking read does not hold up PeekNamedPipe or a write on the same end from another thread
+ * (bug: the read kept the end's read lock while it waited) */
+static DWORD WINAPI blocking_read(void *arg)
+{
+    char b[8]; DWORD n;
+    return ReadFile((HANDLE)arg, b, sizeof b, &n, NULL) && n == 2 ? 0 : 1;
+}
+static void test_peek_during_read(void)
+{
+    WCHAR name[96]; pname(name, L"peekread");
+    HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL);
+    HANDLE c = client_of(name);
+    HANDLE th = CreateThread(NULL, 0, blocking_read, s, 0, NULL);
+    Sleep(100);
+    DWORD avail = 99, t0 = GetTickCount(), n;
+    CHECK(PeekNamedPipe(s, NULL, 0, NULL, &avail, NULL) && avail == 0);
+    CHECK(GetTickCount() - t0 < 500);
+    CHECK(WriteFile(c, "ok", 2, &n, NULL));
+    DWORD code = 1;
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 0);
+    CloseHandle(th); CloseHandle(c); CloseHandle(s);
+}
+
+/* FlushFileBuffers on a pipe waits until the other end has read everything (bug: it returned
+ * FALSE for a server end without a descriptor and did not wait) */
+static DWORD WINAPI slow_reader(void *arg)
+{
+    char b[8]; DWORD n;
+    Sleep(200);
+    return ReadFile((HANDLE)arg, b, sizeof b, &n, NULL) && n == 4 ? 0 : 1;
+}
+static void test_flush(void)
+{
+    WCHAR name[96]; pname(name, L"flush");
+    HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    SetLastError(0);
+    CHECK(!FlushFileBuffers(s) && GetLastError() == ERROR_PIPE_LISTENING);
+    HANDLE c = client_of(name);
+    DWORD n;
+    CHECK(WriteFile(s, "data", 4, &n, NULL));
+    HANDLE th = CreateThread(NULL, 0, slow_reader, c, 0, NULL);
+    DWORD t0 = GetTickCount();
+    CHECK(FlushFileBuffers(s));
+    CHECK(GetTickCount() - t0 >= 150);
+    DWORD code = 1;
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 0);
+    CHECK(FlushFileBuffers(s));   /* nothing unread: at once */
+    CloseHandle(th); CloseHandle(c); CloseHandle(s);
+}
+
+/* TransactNamedPipe and CallNamedPipe (bug: TransactNamedPipe ran in byte read mode and with
+ * unread data in the pipe; no CallNamedPipeA) */
+static WCHAR call_name[96];
+static DWORD WINAPI call_server(void *arg)
+{
+    HANDLE s = (HANDLE)arg;
+    char b[64]; DWORD n;
+    for (int i = 0; i < 2; i++) {
+        if (!ConnectNamedPipe(s, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) return 1;
+        if (!ReadFile(s, b, sizeof b, &n, NULL)) return 2;
+        b[n] = 0; strcat(b, " pong");
+        WriteFile(s, b, (DWORD)strlen(b), &n, NULL);
+        FlushFileBuffers(s);
+        Sleep(50);
+        DisconnectNamedPipe(s);
+    }
+    return 0;
+}
+static void test_transact(void)
+{
+    pname(call_name, L"call");
+    HANDLE s = CreateNamedPipeW(call_name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL);
+    HANDLE th = CreateThread(NULL, 0, call_server, s, 0, NULL);
+    char out[64] = { 0 }; DWORD n = 0;
+    CHECK(CallNamedPipeW(call_name, "ping", 4, out, sizeof out, &n, NMPWAIT_WAIT_FOREVER) && n == 9 && !memcmp(out, "ping pong", 9));
+    char an[96]; WideCharToMultiByte(CP_ACP, 0, call_name, -1, an, sizeof an, NULL, NULL);
+    memset(out, 0, sizeof out);
+    SetLastError(0);
+    CHECK(!CallNamedPipeA(an, "pi", 2, out, 4, &n, NMPWAIT_WAIT_FOREVER) && GetLastError() == ERROR_MORE_DATA && n == 4 && !memcmp(out, "pi p", 4));
+    WaitForSingleObject(th, 5000); CloseHandle(th); CloseHandle(s);
+    SetLastError(0);
+    CHECK(!CallNamedPipeW(call_name, "x", 1, out, sizeof out, &n, 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* byte read mode: ERROR_BAD_PIPE; unread data: ERROR_PIPE_BUSY */
+    s = CreateNamedPipeW(call_name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 1, 0, 0, 0, NULL);
+    HANDLE c = client_of(call_name);
+    SetLastError(0);
+    CHECK(!TransactNamedPipe(c, "x", 1, out, sizeof out, &n, NULL) && GetLastError() == ERROR_BAD_PIPE);
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    CHECK(SetNamedPipeHandleState(c, &mode, NULL, NULL));
+    CHECK(WriteFile(s, "early", 5, &n, NULL));
+    SetLastError(0);
+    CHECK(!TransactNamedPipe(c, "x", 1, out, sizeof out, &n, NULL) && GetLastError() == ERROR_PIPE_BUSY);
+    CHECK(ReadFile(c, out, sizeof out, &n, NULL) && n == 5);
+    CHECK(WriteFile(s, "answer", 6, &n, NULL));   /* the answer is there before the question: fine */
+    CloseHandle(c); CloseHandle(s);
+}
+
+/* instances of one pipe in two processes, and a process that dies takes its instance along (bug:
+ * the second process got ERROR_ACCESS_DENIED) */
+static int pipe_child(int argc, char **argv)
+{
+    WCHAR name[96]; MultiByteToWideChar(CP_ACP, 0, argv[2], -1, name, 96);
+    if (!strcmp(argv[1], "inst-child") && argc >= 4) {
+        HANDLE first = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_MESSAGE, 2, 0, 0, 0, NULL);
+        if (first != INVALID_HANDLE_VALUE || GetLastError() != ERROR_ACCESS_DENIED) return 20;
+        HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 2, 0, 0, 0, NULL);
+        if (s == INVALID_HANDLE_VALUE) return 21;
+        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[3]);
+        SetEvent(ev);
+        if (!ConnectNamedPipe(s, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) return 22;
+        char b[16]; DWORD n;
+        if (!ReadFile(s, b, sizeof b, &n, NULL)) return 23;
+        WriteFile(s, "child", 5, &n, NULL);
+        Sleep(200);
+        return 0;
+    }
+    if (!strcmp(argv[1], "hold-child") && argc >= 4) {
+        HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[3]);
+        if (s == INVALID_HANDLE_VALUE || !ev) return 30;
+        SetEvent(ev);
+        Sleep(60000);
+        return 0;
+    }
+    return 99;
+}
+static void test_cross_process_instances(void)
+{
+    WCHAR name[96]; pname(name, L"xproc");
+    char an[96]; WideCharToMultiByte(CP_ACP, 0, name, -1, an, sizeof an, NULL, NULL);
+    HANDLE mine = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 2, 0, 0, 0, NULL);
+    CHECK(mine != INVALID_HANDLE_VALUE);
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, "titania_pipe_inst");
+    char self[MAX_PATH], cmd[2 * MAX_PATH]; GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" inst-child %s titania_pipe_inst", self, an);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(WaitForSingleObject(ev, 20000) == WAIT_OBJECT_0);
+    DWORD cur = 0;
+    CHECK(GetNamedPipeHandleStateW(mine, NULL, &cur, NULL, NULL, NULL, 0) && cur == 2);
+    HANDLE c1 = client_of(name), c2 = client_of(name);   /* one instance each */
+    CHECK(c1 != INVALID_HANDLE_VALUE && c2 != INVALID_HANDLE_VALUE);
+    ULONG pid1 = 0, pid2 = 0;
+    CHECK(GetNamedPipeServerProcessId(c1, &pid1) && GetNamedPipeServerProcessId(c2, &pid2));
+    CHECK((pid1 == GetCurrentProcessId() && pid2 == pi.dwProcessId) || (pid2 == GetCurrentProcessId() && pid1 == pi.dwProcessId));
+    HANDLE theirs = pid1 == pi.dwProcessId ? c1 : c2;
+    DWORD n, mode = PIPE_READMODE_MESSAGE; char b[16] = { 0 };
+    SetNamedPipeHandleState(theirs, &mode, NULL, NULL);
+    CHECK(WriteFile(theirs, "hi", 2, &n, NULL) && ReadFile(theirs, b, sizeof b, &n, NULL) && n == 5 && !memcmp(b, "child", 5));
+    DWORD code = 99;
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    CloseHandle(c1); CloseHandle(c2); CloseHandle(mine);
+    /* the instance of a killed process is gone */
+    ResetEvent(ev);
+    snprintf(cmd, sizeof cmd, "\"%s\" hold-child %s titania_pipe_inst", self, an);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(WaitForSingleObject(ev, 20000) == WAIT_OBJECT_0);
+    SetLastError(0);
+    CHECK(CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY);
+    CHECK(WaitNamedPipeW(name, 0));
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(ev);
+    SetLastError(0);
+    CHECK(client_of(name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    mine = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    CHECK(mine != INVALID_HANDLE_VALUE);
+    CloseHandle(mine);
+}
+
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* a hang shows how far it got */
+    if (argc > 3 && strstr(argv[1], "-child")) return pipe_child(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
         HANDLE c = CreateFileW(PIPE_B, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (c == INVALID_HANDLE_VALUE) return 10;
@@ -509,16 +941,23 @@ int main(int argc, char **argv)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     CloseHandle(b);
 
-    test_many_pending();
-    test_immediate_failure();
+    printf("many_pending\n"); test_many_pending();
+    printf("immediate_failure\n"); test_immediate_failure();
     test_event_reset();
     test_peek_anonymous();
-    test_connect_gone_client();
-    test_close_cancels();
+    printf("connect_gone\n"); test_connect_gone_client();
+    printf("close_cancels\n"); test_close_cancels();
     test_cancel_reused_handle();
     test_cancelio_thread();
     test_cancel_ready_race();
-    test_disconnect_reuse();
+    printf("disconnect_reuse\n"); test_disconnect_reuse();
+    printf("message_reads\n"); test_message_reads();
+    printf("instances\n"); test_instances();
+    printf("states\n"); test_states();
+    printf("peek_during_read\n"); test_peek_during_read();
+    printf("flush\n"); test_flush();
+    printf("transact\n"); test_transact();
+    printf("cross_process_instances\n"); test_cross_process_instances();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

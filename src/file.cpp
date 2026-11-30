@@ -121,8 +121,8 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         return tt_handle_alloc(file_obj(fd, NULL));
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "pipe\\", 5)) {
-        extern HANDLE tt_pipe_open_client(const char *name, DWORD flags);
-        return tt_pipe_open_client(wpath + 9, flags);
+        extern HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags);
+        return tt_pipe_open_client(wpath + 9, acc, flags);
     }
     if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
     if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) */
@@ -232,7 +232,9 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
-    if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
+    extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
+    if (o && o->u.file.pipe) return tt_pipe_io(h, o.get(), buf, n, nread, ov, false);   /* named pipe ends (pipe.cpp) */
+    if (fd < 0) return FALSE;
     if (ov) tt_overlapped_start(ov);
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
     bool seek = ov && seekable(fd);
@@ -264,7 +266,9 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
         return FALSE;
     }
     if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
-    if (fd < 0) { if (o && o->u.file.pipe) tt_set_last_error(536 /* ERROR_PIPE_LISTENING */); return FALSE; }
+    extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
+    if (o->u.file.pipe) return tt_pipe_io(h, o.get(), (void *)buf, n, written, ov, true);   /* named pipe ends (pipe.cpp) */
+    if (fd < 0) return FALSE;
     if (ov) tt_overlapped_start(ov);
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
     if (fd > 2 && !o->u.file.pipe) {   /* a duplicate made without write rights */
@@ -358,6 +362,11 @@ static NTSTATUS win_error_to_status(DWORD e)
     case 109: return (NTSTATUS)0xC000014B;    /* ERROR_BROKEN_PIPE -> STATUS_PIPE_BROKEN */
     case 112: return (NTSTATUS)0xC000007F;    /* ERROR_DISK_FULL -> STATUS_DISK_FULL */
     case 87: return (NTSTATUS)0xC000000D;     /* ERROR_INVALID_PARAMETER -> STATUS_INVALID_PARAMETER */
+    case 231: return (NTSTATUS)0xC00000AE;    /* ERROR_PIPE_BUSY -> STATUS_PIPE_BUSY */
+    case 232: return (NTSTATUS)0xC00000B1;    /* ERROR_NO_DATA -> STATUS_PIPE_CLOSING */
+    case 233: return (NTSTATUS)0xC00000B0;    /* ERROR_PIPE_NOT_CONNECTED -> STATUS_PIPE_DISCONNECTED */
+    case 234: return (NTSTATUS)0x80000005;    /* ERROR_MORE_DATA -> STATUS_BUFFER_OVERFLOW (the data came) */
+    case 536: return (NTSTATUS)0xC00000B3;    /* ERROR_PIPE_LISTENING -> STATUS_PIPE_LISTENING */
     default: return (NTSTATUS)0xC0000001;     /* STATUS_UNSUCCESSFUL */
     }
 }
@@ -485,13 +494,22 @@ static WINAPI DWORD tt_GetFileSize(HANDLE h, DWORD *hi)
 static WINAPI DWORD tt_GetFileType(HANDLE h)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    if (o && o->u.file.pipe) return 3;   /* FILE_TYPE_PIPE, also a server instance without a client */
     if (fd < 0) return 0;
     struct stat st; fstat(fd, &st);
     if (S_ISCHR(st.st_mode)) return 2;   /* FILE_TYPE_CHAR */
     if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 3;
     return 1;
 }
-static WINAPI BOOL tt_FlushFileBuffers(HANDLE h) { tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1; if (fd < 0) return FALSE; if (fd > 2) fdatasync(fd); return TRUE; }
+static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
+{
+    tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    extern BOOL tt_pipe_flush(tt_object *o);
+    if (o && o->u.file.pipe) return tt_pipe_flush(o.get());   /* waits until the other end has read everything */
+    if (fd < 0) return FALSE;
+    if (fd > 2) fdatasync(fd);
+    return TRUE;
+}
 static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;

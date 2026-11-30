@@ -87,11 +87,15 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
         { 0xC00000AE, 231 },  /* PIPE_BUSY */
         { 0xC00000B0, 233 },  /* PIPE_DISCONNECTED */
         { 0xC00000B1, 232 },  /* PIPE_CLOSING -> NO_DATA */
+        { 0xC00000B2, 535 },  /* PIPE_CONNECTED */
+        { 0xC00000B3, 536 },  /* PIPE_LISTENING */
+        { 0xC00000B4, 1 },    /* INVALID_READ_MODE -> INVALID_FUNCTION */
         { 0xC00000B5, 121 },  /* IO_TIMEOUT -> SEM_TIMEOUT */
         { 0xC00000BA, 5 },    /* FILE_IS_A_DIRECTORY -> ACCESS_DENIED */
         { 0xC00000BB, 50 },   /* NOT_SUPPORTED */
         { 0xC00000CC, 67 },   /* BAD_NETWORK_NAME */
         { 0xC00000D4, 17 },   /* NOT_SAME_DEVICE */
+        { 0xC00000D9, 232 },  /* PIPE_EMPTY -> NO_DATA */
         { 0xC00000FD, 1001 }, /* STACK_OVERFLOW */
         { 0xC0000101, 145 },  /* DIRECTORY_NOT_EMPTY -> DIR_NOT_EMPTY */
         { 0xC0000103, 267 },  /* NOT_A_DIRECTORY -> DIRECTORY */

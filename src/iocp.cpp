@@ -31,7 +31,8 @@
 #include <vector>
 
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
-constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_PIPE_BROKEN = 0xC000014B, ST_END_OF_FILE = 0xC0000011;
+constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_PIPE_BROKEN = 0xC000014B, ST_END_OF_FILE = 0xC0000011,
+                ST_BUFFER_OVERFLOW = 0x80000005, ST_PIPE_CLOSING = 0xC00000B1;
 
 namespace {
 struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; };
@@ -320,6 +321,7 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 
 /* ================================================================== async transfers */
 
+extern bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, DWORD *status, DWORD *bytes);
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 /* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
@@ -349,6 +351,8 @@ bool transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
 pthread_mutex_t nb_lock = PTHREAD_MUTEX_INITIALIZER;
 bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
 {
+    /* named pipe ends: messages, partial message reads (STATUS_BUFFER_OVERFLOW), disconnects (pipe.cpp) */
+    if (p->o->type == TT_OBJ_FILE && p->o->u.file.pipe) return tt_pipe_nb_transfer(p->o, fd, p->buf, p->n, p->write, status, bytes);
     int type; socklen_t tl = sizeof type;
     if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl)) {
         ssize_t r;
@@ -451,7 +455,14 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             if (done) *done = bytes;
             /* a failure at once completes nothing (no event, no packet: the caller handles it);
              * writing to a pipe whose reader is gone is ERROR_NO_DATA */
-            if (status) { tt_set_last_error(write && status == ST_PIPE_BROKEN ? 232 /* ERROR_NO_DATA */ : status_to_error(status)); return 0; }
+            if (status == ST_BUFFER_OVERFLOW) {   /* part of a message: the operation completes, the call says ERROR_MORE_DATA */
+                if (done) *done = 0;
+                if (apc) complete_pending(&probe, status, bytes);
+                else tt_overlapped_complete(o, ov, status, bytes, false);
+                tt_set_last_error(234 /* ERROR_MORE_DATA */);
+                return 0;
+            }
+            if (status) { tt_set_last_error(write && (status == ST_PIPE_BROKEN || status == ST_PIPE_CLOSING) ? 232 /* ERROR_NO_DATA */ : status_to_error(status)); return 0; }
             if (apc) complete_pending(&probe, 0, bytes);
             else tt_overlapped_complete(o, ov, 0, bytes, true);
             return 1;
