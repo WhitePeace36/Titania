@@ -899,6 +899,8 @@ static LRESULT CALLBACK mouse_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 static int log_index(HWND h, UINT m) { return log_find(h, m, 0); }
+/* the WM_SETCURSOR h got for the mouse message `mouse` (SetCursorPos's WM_MOUSEMOVE brings one first) */
+static int setcursor_for(HWND h, UINT mouse) { for (int i = 0; i < nlog; i++) if (logv[i].msg == WM_SETCURSOR && logv[i].hwnd == h && HIWORD(logv[i].lp) == mouse) return i; return -1; }
 static void move_to(int x, int y) { SetCursorPos(x, y); INPUT in = { INPUT_MOUSE }; in.mi.dwFlags = MOUSEEVENTF_MOVE; SendInput(1, &in, sizeof in); }
 
 static void test_mouse_messages(void)
@@ -918,8 +920,8 @@ static void test_mouse_messages(void)
     log_clear();
     click_at(p.x, p.y);
     pump();
-    int pn = log_index(mt, WM_PARENTNOTIFY), ma = log_index(c, WM_MOUSEACTIVATE), map = log_index(mt, WM_MOUSEACTIVATE), sc = log_index(c, WM_SETCURSOR),
-        scp = log_index(mt, WM_SETCURSOR), down = log_index(c, WM_LBUTTONDOWN);
+    int pn = log_index(mt, WM_PARENTNOTIFY), ma = log_index(c, WM_MOUSEACTIVATE), map = log_index(mt, WM_MOUSEACTIVATE), sc = setcursor_for(c, WM_LBUTTONDOWN),
+        scp = setcursor_for(mt, WM_LBUTTONDOWN), down = log_index(c, WM_LBUTTONDOWN);
     CHECK(pn >= 0 && logv[pn].wp == MAKEWPARAM(WM_LBUTTONDOWN, 0) && logv[pn].lp == MAKELPARAM(25, 26));
     CHECK(ma > pn && logv[ma].wp == (WPARAM)mt && logv[ma].lp == MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN) && map > ma);
     CHECK(sc > ma && logv[sc].wp == (WPARAM)c && logv[sc].lp == MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN) && scp > sc && logv[scp].wp == (WPARAM)c);
@@ -983,7 +985,7 @@ static void test_mouse_messages(void)
     pump();
     int n1 = log_find(bordered, WM_NCLBUTTONDOWN, 0), n2 = log_find(bordered, WM_NCLBUTTONDBLCLK, 0);
     CHECK(n1 >= 0 && n2 > n1 && logv[n2].wp == HTLEFT);
-    sc = log_find(bordered, WM_SETCURSOR, 0);
+    sc = setcursor_for(bordered, WM_LBUTTONDOWN);
     CHECK(sc >= 0 && LOWORD(logv[sc].lp) == HTLEFT && HIWORD(logv[sc].lp) == WM_LBUTTONDOWN);
     /* DefWindowProc: the sizing cursors, the class cursor of wParam's window, FALSE without one */
     SendMessageW(c, WM_SETCURSOR, (WPARAM)c, MAKELPARAM(HTLEFT, WM_MOUSEMOVE));

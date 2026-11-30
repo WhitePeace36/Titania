@@ -1,0 +1,22 @@
+/*
+ * user32's side of the optional Wayland window hints (wayland.cpp has the protocol objects):
+ * test hooks (TITANIA_TEST_HOOKS=1) for the pointer warp.
+ */
+#include "user.h"
+
+static bool hooks_on(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }
+
+/* pointer input through the compositor (op 0 absolute, 1 relative, 2/3 left button down/up); FALSE
+ * without test hooks or without the compositor's fake input */
+static WINAPI BOOL tt_TitaniaWlTestFakePointer(int op, int x, int y) { return hooks_on() && tt_wl_test_fake_pointer(op, x, y); }
+/* pointer warps sent, locked-pointer hints sent, warps whose sync has not returned; -1 without hooks */
+static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
+{
+    if (!hooks_on()) return -1;
+    int h = 0, p = 0, n = tt_wl_test_warps(&h, &p);
+    if (hints) *hints = h;
+    if (pending) *pending = p;
+    return n;
+}
+
+TT_EXPORTS("user32", user32_wlhints, TT_X(TitaniaWlTestFakePointer), TT_X(TitaniaWlTestWarps))

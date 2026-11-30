@@ -1,0 +1,277 @@
+/* The cursor APIs and the optional Wayland hints (src/wlhints.cpp, src/wayland.cpp):
+ *  - GetCursorPos/SetCursorPos/SetPhysicalCursorPos/ClipCursor as Windows has them: the new place is
+ *    read back at once, clamped to the virtual screen and the clip rectangle, ClipCursor pulls the
+ *    cursor in, a real move posts one WM_MOUSEMOVE to the window under it and no raw input.
+ *  - "wayland" (TITANIA_TEST_HOOKS=1, KWin): the pointer follows through wp_pointer_warp_v1. Pointer
+ *    input comes through the compositor (KWin's fake input, TitaniaWlTestFakePointer): after a warp
+ *    the compositor's pointer is where SetCursorPos put it, its echo and older motion do not move the
+ *    cursor back, a mouse-look loop (move, recentre) loses and invents no motion, and the locked
+ *    pointer (hidden cursor) reappears where the application left the cursor. */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (err %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
+
+typedef BOOL (WINAPI *fake_t)(int, int, int);
+typedef int (WINAPI *warps_t)(int *, int *);
+static fake_t fake;
+static warps_t warps;
+
+static HWND win;
+static int moves, inputs;
+static POINT last_move;
+static LONG raw_dx, raw_dy;
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_MOUSEMOVE) { moves++; last_move.x = (short)LOWORD(lp); last_move.y = (short)HIWORD(lp); }
+    if (m == WM_INPUT) {
+        RAWINPUT ri; UINT n = sizeof ri;
+        if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &n, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE) {
+            inputs++; raw_dx += ri.data.mouse.lLastX; raw_dy += ri.data.mouse.lLastY;
+        }
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void pump_for(DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    do { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(1); } while ((LONG)(end - GetTickCount()) > 0);
+}
+static BOOL pos_is(LONG x, LONG y) { POINT p; return GetCursorPos(&p) && p.x == x && p.y == y; }
+/* pump until the cursor is at (x, y), at most ms */
+static BOOL wait_pos(LONG x, LONG y, DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    for (;;) {
+        MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        if (pos_is(x, y)) return TRUE;
+        if ((LONG)(end - GetTickCount()) <= 0) return FALSE;
+        Sleep(1);
+    }
+}
+/* pump until no warp waits for its sync */
+static BOOL wait_warps_done(DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    for (;;) {
+        int p = -1; warps(NULL, &p);
+        MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        if (p == 0) return TRUE;
+        if ((LONG)(end - GetTickCount()) <= 0) return FALSE;
+        Sleep(1);
+    }
+}
+static void reset_counts(void) { pump_for(50); moves = inputs = 0; raw_dx = raw_dy = 0; last_move.x = last_move.y = -1; }
+
+static void test_cursor_api(void)
+{
+    POINT p;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    /* GetCursorPos: no buffer is ERROR_NOACCESS (it crashed) */
+    SetLastError(0xdeadbeef);
+    CHECK(!GetCursorPos(NULL) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPhysicalCursorPos(NULL) && GetLastError() == ERROR_NOACCESS);
+    /* the new place is read back at once */
+    CHECK(SetCursorPos(50, 50) && GetCursorPos(&p) && p.x == 50 && p.y == 50);
+    CHECK(SetPhysicalCursorPos(60, 40) && GetPhysicalCursorPos(&p) && p.x == 60 && p.y == 40);
+    CHECK(GetCursorPos(&p) && p.x == 60 && p.y == 40);
+    /* off the screen: clamped to the virtual screen, never a failure (the cursor went anywhere) */
+    CHECK(SetCursorPos(-100000, -100000) && GetCursorPos(&p) && p.x == vx && p.y == vy);
+    CHECK(SetCursorPos(0x7FFFFFFF, 0x7FFFFFFF) && GetCursorPos(&p) && p.x == vx + vw - 1 && p.y == vy + vh - 1);
+    CHECK(SetCursorPos(sw / 2, sh / 2) && pos_is(sw / 2, sh / 2));
+    /* ClipCursor pulls a cursor outside the rectangle in at once and holds it there (Wine's
+     * test_SetCursorPos sequence; the cursor stayed outside) */
+    RECT clip = { 50, 50, 51, 51 }, got;
+    CHECK(SetCursorPos(49, 51));
+    CHECK(ClipCursor(&clip) && pos_is(50, 50));
+    CHECK(GetClipCursor(&got) && EqualRect(&got, &clip));
+    CHECK(SetCursorPos(49, 49) && pos_is(50, 50));
+    CHECK(SetCursorPos(52, 52) && pos_is(50, 50));
+    CHECK(SetCursorPos(51, 49) && pos_is(50, 50));
+    RECT big = { 100, 100, 300, 200 };
+    CHECK(ClipCursor(&big) && pos_is(100, 100));
+    CHECK(SetCursorPos(1000, 1000) && pos_is(299, 199));
+    CHECK(SetCursorPos(150, 150) && pos_is(150, 150));
+    CHECK(ClipCursor(NULL));
+    CHECK(SetCursorPos(1000, 700) && pos_is(1000, 700));   /* free again */
+}
+
+/* WM_MOUSEMOVE: one per real move, to the window under the cursor; none for the same place; no raw
+ * input (SetCursorPos never did post one) */
+static void test_mousemove(void)
+{
+    RECT r; GetWindowRect(win, &r);
+    LONG cx = r.left + 40, cy = r.top + 30;
+    RAWINPUTDEVICE rid = { 1, 2, RIDEV_INPUTSINK, win };
+    CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
+    SetCursorPos(r.left + 10, r.top + 10);
+    reset_counts();
+    CHECK(SetCursorPos(cx, cy));
+    pump_for(100);
+    CHECK(moves == 1 && last_move.x == 40 && last_move.y == 30);
+    CHECK(inputs == 0);
+    reset_counts();
+    CHECK(SetCursorPos(cx, cy));   /* not moved: nothing */
+    pump_for(100);
+    CHECK(moves == 0 && inputs == 0);
+    /* ClipCursor moving the cursor is a move too */
+    RECT clip = { cx + 5, cy + 5, cx + 20, cy + 20 };
+    reset_counts();
+    CHECK(ClipCursor(&clip) && pos_is(cx + 5, cy + 5));
+    pump_for(100);
+    CHECK(moves == 1 && last_move.x == 45 && last_move.y == 35);
+    reset_counts();
+    CHECK(ClipCursor(&clip));       /* already inside: nothing */
+    pump_for(100);
+    CHECK(moves == 0);
+    ClipCursor(NULL);
+    /* outside every window of ours: nothing posted to us */
+    if (r.right + 50 < GetSystemMetrics(SM_CXSCREEN)) {
+        reset_counts();
+        CHECK(SetCursorPos(r.right + 50, r.top + 5));
+        pump_for(100);
+        CHECK(moves == 0);
+    }
+    rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = NULL;
+    RegisterRawInputDevices(&rid, 1, sizeof rid);
+}
+
+static double now_us(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart * 1e6 / (double)f.QuadPart; }
+
+/* the real pointer follows SetCursorPos (KWin, fake input; win covers the whole screen) */
+static void test_warp(void)
+{
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    LONG cx = sw / 2, cy = sh / 2;
+    int h0 = 0, w0, w1, h1;
+    if (!fake(0, 100, 100)) { printf("SKIP pointer warp: the compositor has no fake input (KWin)\n"); return; }
+    CHECK(wait_pos(100, 100, 3000));            /* the compositor's pointer is over our window */
+    RAWINPUTDEVICE rid = { 1, 2, RIDEV_INPUTSINK, win };
+    CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
+    reset_counts();
+    w0 = warps(&h0, NULL);
+    CHECK(SetCursorPos(cx, cy) && pos_is(cx, cy));   /* GetCursorPos has it at once */
+    w1 = warps(NULL, NULL);
+    CHECK(w1 == w0 + 1);                          /* one wp_pointer_warp_v1.warp_pointer */
+    CHECK(wait_warps_done(2000));
+    pump_for(200);
+    /* the compositor's answer to the warp is no move of its own: one WM_MOUSEMOVE (SetCursorPos's),
+     * no raw input, the cursor stays */
+    CHECK(moves == 1 && last_move.x == cx && last_move.y == cy);
+    CHECK(inputs == 0);
+    CHECK(pos_is(cx, cy));
+    /* the compositor's pointer really is there: a relative move continues from the new place */
+    reset_counts();
+    CHECK(fake(1, 10, 5));
+    CHECK(wait_pos(cx + 10, cy + 5, 2000));
+    pump_for(50);
+    CHECK(inputs >= 1 && raw_dx == 10 && raw_dy == 5);
+    /* mouse-look: move, read the delta, recentre; nothing lost, nothing invented */
+    CHECK(SetCursorPos(cx, cy) && wait_warps_done(2000));
+    reset_counts();
+    LONG total = 0; int got = 0;
+    for (int i = 0; i < 40; i++) {
+        CHECK(fake(1, 4, -2));
+        if (wait_pos(cx + 4, cy - 2, 1000)) got++;
+        POINT p; GetCursorPos(&p);
+        total += p.x - cx;
+        SetCursorPos(cx, cy);
+        wait_warps_done(1000);
+    }
+    pump_for(200);
+    CHECK(got == 40 && total == 160);
+    CHECK(raw_dx == 160 && raw_dy == -80);        /* raw input: the user's motion only */
+    CHECK(pos_is(cx, cy));                        /* no late echo moves the cursor away */
+    /* cost per call: a warp (moved) and nothing to do (same place) */
+    double t = now_us();
+    for (int i = 0; i < 2000; i++) SetCursorPos(cx + (i & 1), cy);
+    double warp_us = (now_us() - t) / 2000;
+    t = now_us();
+    for (int i = 0; i < 100000; i++) SetCursorPos(cx, cy);
+    double same_ns = (now_us() - t) * 1000 / 100000;
+    printf("SetCursorPos with a warp: %.2f us/call; at the same place: %.1f ns/call\n", warp_us, same_ns);
+    CHECK(wait_warps_done(3000));
+    pump_for(100);
+    CHECK(pos_is(cx, cy));
+    /* a warp outside our surface is not sent (the compositor would refuse it) */
+    w0 = warps(NULL, NULL);
+    CHECK(SetCursorPos(cx, cy));
+    CHECK(warps(NULL, NULL) == w0);               /* same place: nothing */
+    /* hidden cursor: SetCursorPos locks the pointer (mouse-look); moves while locked are the locked
+     * pointer's position hint, and the pointer reappears there when the cursor shows again */
+    ShowCursor(FALSE);
+    CHECK(SetCursorPos(cx - 100, cy - 50) && pos_is(cx - 100, cy - 50));   /* warp, then lock */
+    pump_for(100);
+    warps(&h0, NULL);
+    w0 = warps(NULL, NULL);
+    CHECK(SetCursorPos(cx + 100, cy + 50) && pos_is(cx + 100, cy + 50));
+    CHECK(warps(&h1, NULL) == w0 && h1 == h0 + 1);  /* a hint, no warp */
+    pump_for(100);
+    ShowCursor(TRUE);                             /* unlocked: warped to the hint */
+    CHECK(warps(NULL, NULL) == w0 + 1);
+    CHECK(wait_warps_done(2000));
+    pump_for(100);
+    CHECK(fake(1, 1, 1));
+    CHECK(wait_pos(cx + 101, cy + 51, 2000));
+    /* ClipCursor pulling the cursor in moves the real pointer too */
+    RECT clip = { 200, 200, 300, 300 };
+    CHECK(SetCursorPos(100, 100) && wait_warps_done(2000));
+    CHECK(ClipCursor(&clip) && pos_is(200, 200));
+    CHECK(wait_warps_done(2000));
+    CHECK(fake(1, 3, 3));
+    CHECK(wait_pos(203, 203, 2000));
+    ClipCursor(NULL);
+    rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = NULL;
+    RegisterRawInputDevices(&rid, 1, sizeof rid);
+}
+
+/* no compositor (or no hooks): nothing is sent */
+static void test_no_backend(void)
+{
+    int w = warps(NULL, NULL);
+    SetCursorPos(10, 10); SetCursorPos(20, 20);
+    CHECK(warps(NULL, NULL) == w);
+}
+
+int main(int argc, char **argv)
+{
+    BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland");
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    fake = (fake_t)GetProcAddress(u, "TitaniaWlTestFakePointer");
+    warps = (warps_t)GetProcAddress(u, "TitaniaWlTestWarps");
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"WlHints"; wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    RegisterClassW(&wc);
+    test_cursor_api();
+    if (wayland) {
+        if (!fake || !warps || warps(NULL, NULL) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
+        win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
+        pump_for(500);
+        SetForegroundWindow(win);
+        /* a hidden cursor moved by the application locks the pointer: on a seat without a pointer
+         * (KWin's virtual backend before the fake input makes one) the lock request carried a NULL
+         * wl_pointer, a marshalling error that closed the Wayland connection (the process exited) */
+        ShowCursor(FALSE);
+        CHECK(SetCursorPos(300, 200) && pos_is(300, 200));
+        CHECK(SetCursorPos(310, 210) && pos_is(310, 210));
+        pump_for(200);
+        ShowCursor(TRUE);
+        pump_for(100);
+        test_mousemove();
+        test_warp();
+    } else {
+        win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
+        pump_for(100);
+        test_mousemove();
+        if (warps && warps(NULL, NULL) >= 0) test_no_backend();
+    }
+    DestroyWindow(win);
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("WLHINTS OK\n");
+    return 0;
+}

@@ -2794,14 +2794,36 @@ static WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf,
 }
 static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 
-static WINAPI BOOL tt_GetCursorPos(POINT *p) { *p = cursor_pos; return TRUE; }
-static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p) { *p = cursor_pos; return TRUE; }
+static WINAPI BOOL tt_GetCursorPos(POINT *p)
+{
+    if (!p) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *p = cursor_pos;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
+/* the cursor was moved by the application (SetCursorPos) or for it (ClipCursor) from `old`: the
+ * window under it gets a WM_MOUSEMOVE when it really moved (no raw input, no low-level hook, as on
+ * Windows), and the Wayland pointer follows (a warp, or the locked pointer's position hint) */
+static void cursor_moved(POINT old)
+{
+    track_motion();
+    if (old.x == cursor_pos.x && old.y == cursor_pos.y) return;
+    tt_window *t = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos), 2 /* GA_ROOT */));
+    if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, cursor_pos.x - ox, cursor_pos.y - oy); }
+    post_mouse(t, WM_MOUSEMOVE, 0);
+}
 static WINAPI BOOL tt_SetCursorPos(int x, int y)
 {
-    /* Wayland clients cannot warp the pointer: emulate with a virtual cursor + pointer lock */
-    vcur_x = x; vcur_y = y; clamp_clip();
+    POINT old = cursor_pos;
+    /* the cursor stays on the virtual screen (Windows clamps, it never fails) */
+    RECT v = monitor_rect(0);
+    for (int i = 1; i < tt_wl_monitor_count(); i++) { RECT m = monitor_rect(i); v.left = std::min(v.left, m.left); v.top = std::min(v.top, m.top); v.right = std::max(v.right, m.right); v.bottom = std::max(v.bottom, m.bottom); }
+    vcur_x = std::clamp((LONG)x, v.left, v.right - 1); vcur_y = std::clamp((LONG)y, v.top, v.bottom - 1);
+    clamp_clip();
     cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y;
-    track_motion();
+    cursor_moved(old);
+    /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
+     * virtual cursor (a warp each frame would race the user's motion) */
     if (!pointer_locked && (show_cursor_count < 0 || current_cursor == NULL) && active_hwnd) { pointer_locked = true; tt_wl_pointer_lock(true); }
     return TRUE;
 }
@@ -2811,6 +2833,12 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     tt_window *w = tt_window_get(active_hwnd);
     if (w && !(show_cursor_count < 0 || current_cursor == NULL)) tt_wl_pointer_confine(w, clip_active);
     update_pointer_mode();
+    if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
+        POINT old = cursor_pos;
+        clamp_clip();
+        cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y;
+        cursor_moved(old);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r) { *r = clip_active ? clip_rect : monitor_rect(0); return TRUE; }

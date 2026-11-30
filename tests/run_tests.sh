@@ -272,6 +272,7 @@ elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dyna
 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
+run "wlhints (GetCursorPos/SetCursorPos/ClipCursor: clamping, WM_MOUSEMOVE, no raw input)" "WLHINTS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
 run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected)" "XWINDOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania xwindow.exe
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe
 run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_SETCURSOR/WM_MOUSEACTIVATE/WM_PARENTNOTIFY, double clicks, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
@@ -484,7 +485,8 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
 fi
 # the same with the compositor's keymap: KWin (headless Weston has no seat) with a German layout in
-# its private config; keys go through Titania's xkb state as wl_keyboard delivers them
+# its private config; keys go through Titania's xkb state as wl_keyboard delivers them. The optional
+# protocols headless Weston lacks (pointer warp, ...) are tested on the same KWin.
 if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
     KCFG=$(mktemp -d); printf '[Layout]\nLayoutList=de\nUse=true\n' > "$KCFG/kxkbrc"
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
@@ -497,6 +499,8 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "keyboard on KWin with a German keymap (the compositor's layout, keys through the xkb state)" "KEYBOARD OK" \
             env -u XKB_DEFAULT_LAYOUT WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
+        run "wlhints on KWin (SetCursorPos warps the pointer: wp_pointer_warp_v1, no echo, mouse-look loop, locked-pointer hint)" "WLHINTS OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe wayland
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "keyboard on KWin with a German keymap" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null

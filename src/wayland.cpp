@@ -46,6 +46,7 @@
 #include "presentation-time-client-protocol.h"
 #include "fifo-v1-client-protocol.h"
 #include "commit-timing-v1-client-protocol.h"
+#include "pointer-warp-v1-client-protocol.h"
 #include <algorithm>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
@@ -635,6 +636,47 @@ int tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT 
     tt_wl_unlock();
     return n;
 }
+/* test hooks: pointer input through the compositor itself, as a mouse would send it: KWin's
+ * org_kde_kwin_fake_input on a connection of its own (another client). Its seat gains a pointer while
+ * the device exists (KWin's virtual backend has none). op 0: absolute motion (compositor
+ * coordinates), 1: relative motion, 2/3: left button down/up. false: no such global. Only the request
+ * opcodes and signatures are needed, so the interface is spelled out here (requests 0-9 of v3). */
+static const struct wl_message fake_input_requests[] = {
+    { "authenticate", "ss", NULL }, { "pointer_motion", "ff", NULL }, { "button", "uu", NULL }, { "axis", "uf", NULL },
+    { "touch_down", "2uff", NULL }, { "touch_motion", "2uff", NULL }, { "touch_up", "2u", NULL }, { "touch_cancel", "2", NULL },
+    { "touch_frame", "2", NULL }, { "pointer_motion_absolute", "3ff", NULL } };
+static const struct wl_interface fake_input_interface = { "org_kde_kwin_fake_input", 3, 10, fake_input_requests, 0, NULL };
+static struct { struct wl_display *d; struct wl_proxy *fi; bool tried; } fake;
+static void fake_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t v)
+{
+    (void)d;
+    if (!strcmp(iface, fake_input_interface.name) && v >= 3) fake.fi = (struct wl_proxy *)wl_registry_bind(r, name, &fake_input_interface, 3);
+}
+static void fake_global_remove(void *d, struct wl_registry *r, uint32_t name) { (void)d; (void)r; (void)name; }
+static const struct wl_registry_listener fake_registry_listener = { fake_global, fake_global_remove };
+bool tt_wl_test_fake_pointer(int op, double x, double y)
+{
+    if (!tt_wl_available()) return false;
+    tt_wl_lock();
+    if (!fake.tried) {
+        fake.tried = true;
+        if ((fake.d = wl_display_connect(NULL))) {
+            struct wl_registry *r = wl_display_get_registry(fake.d);
+            wl_registry_add_listener(r, &fake_registry_listener, NULL);
+            wl_display_roundtrip(fake.d);
+            if (fake.fi) wl_proxy_marshal_flags(fake.fi, 0, NULL, 3, 0, "titania-tests", "pointer input for the Wayland tests");
+        }
+    }
+    bool ok = fake.fi != NULL && op >= 0 && op <= 3;
+    if (ok) {
+        if (op == 0) wl_proxy_marshal_flags(fake.fi, 9, NULL, 3, 0, wl_fixed_from_double(x), wl_fixed_from_double(y));
+        else if (op == 1) wl_proxy_marshal_flags(fake.fi, 1, NULL, 3, 0, wl_fixed_from_double(x), wl_fixed_from_double(y));
+        else wl_proxy_marshal_flags(fake.fi, 2, NULL, 3, 0, 0x110 /* BTN_LEFT */, op == 2 ? 1u : 0u);
+        ok = wl_display_roundtrip(fake.d) >= 0;
+    }
+    tt_wl_unlock();
+    return ok;
+}
 void tt_wl_set_alpha(struct tt_wl_window *ww, bool on) { if (ww) ww->alpha = on; }
 void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
 {
@@ -1108,12 +1150,14 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     if (w && (lost & 2)) tt_user_on_focus(w, false);
 }
 
+static void warp_forget(struct tt_wl_window *ww);
 void tt_wl_destroy(struct tt_wl_window *ww)
 {
     if (!ww) return;
     tt_wl_lock();
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
+    warp_forget(ww);
     /* a compositor move/resize of this window ends with it: later pointer events must not take the dead
      * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */
     tt_window *grab_win = wl.grab_ww == ww ? ww->win : NULL;
@@ -1488,18 +1532,138 @@ static void locked_locked(void *d, struct zwp_locked_pointer_v1 *l) {}
 static void locked_unlocked(void *d, struct zwp_locked_pointer_v1 *l) {}
 static const struct zwp_locked_pointer_v1_listener locked_listener = { locked_locked, locked_unlocked };
 
+/* ------------------------------------------------------------------ SetCursorPos: wp_pointer_warp_v1
+ *
+ * Windows moves the cursor at once and GetCursorPos reads the new place back (user32 keeps that
+ * position itself). The real pointer follows through wp_pointer_warp_v1 when our surface has the
+ * pointer; while the pointer is locked (mouse-look) the locked pointer's cursor position hint says
+ * where it reappears, and the warp repeats it after the unlock. Without the global nothing is sent.
+ *
+ * The compositor answers a warp with a motion event to the new place, and motion it sent before it
+ * handled the warp is still on its way: either would move user32's cursor back (a mouse-look game
+ * recentring every frame would see that as movement). So after a warp, motion is dropped until the
+ * warp's own motion came or a wl_display.sync sent behind the warp returns. The syncs come on a queue
+ * of their own, dispatched under the Wayland lock, so a reply can never beat its listener. */
+static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay);
+static struct {
+    struct wp_pointer_warp_v1 *mgr;
+    struct wl_event_queue *queue;     /* the syncs behind warps */
+    struct wl_display *wrapper;       /* the display on that queue */
+    int pending;                      /* warps whose sync has not returned (atomic) */
+    bool seen;                        /* the last warp's own motion came (atomic) */
+    struct tt_wl_window *target;      /* the last warp: window and application coordinates */
+    double tx, ty;
+    struct tt_wl_window *lock_ww;     /* the locked pointer's window, whether it locks the content surface */
+    bool lock_vk;
+    struct tt_wl_window *hint_ww;     /* the cursor position while locked: where the pointer goes on unlock */
+    double hint_x, hint_y;
+    int warps, hints;                 /* test hooks: requests sent */
+} pw;
+static void warp_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)d; (void)t;
+    wl_callback_destroy(cb);
+    if (__atomic_sub_fetch(&pw.pending, 1, __ATOMIC_ACQ_REL) <= 0) { __atomic_store_n(&pw.pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pw.seen, false, __ATOMIC_RELEASE); }
+}
+static const struct wl_callback_listener warp_done_listener = { warp_done };
+/* application coordinates of a window's surface -> surface-local coordinates of its surface (vk:
+ * of the content subsurface); false when the point is not on it */
+static bool app_to_surface(struct tt_wl_window *ww, double ax, double ay, bool vk, double *sx, double *sy)
+{
+    int w = ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
+    double x = ax * w / (ww->app_w > 0 ? ww->app_w : 1), y = ay * h / (ww->app_h > 0 ? ww->app_h : 1);
+    if (!vk) { x += ww->vk_x; y += ww->vk_y; w = ww->surf_w; h = ww->surf_h; }
+    *sx = x; *sy = y;
+    return x >= 0 && y >= 0 && x < w && y < h;
+}
+/* under the lock: warp the pointer onto ww at application coordinates (ax, ay) */
+static bool warp_send(struct tt_wl_window *ww, double ax, double ay)
+{
+    double sx, sy;
+    if (!pw.mgr || !wl.pointer || !wl.pointer_serial || !wl.pointer_focus || wl.locked) return false;
+    if (!ww->surface || !ww->shown || !ww->configured || !app_to_surface(ww, ax, ay, false, &sx, &sy)) return false;
+    wp_pointer_warp_v1_warp_pointer(pw.mgr, ww->surface, wl.pointer, wl_fixed_from_double(sx), wl_fixed_from_double(sy), wl.pointer_serial);
+    struct wl_callback *cb = wl_display_sync(pw.wrapper);
+    wl_callback_add_listener(cb, &warp_done_listener, NULL);
+    pw.target = ww; pw.tx = ax; pw.ty = ay;
+    __atomic_store_n(&pw.seen, false, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&pw.pending, 1, __ATOMIC_ACQ_REL);
+    pw.warps++;
+    return true;
+}
+/* SetCursorPos and the cursor moves Windows makes itself (ClipCursor): the cursor is now at (ax, ay)
+ * of ww's surface, in the application's coordinates. true: a warp or a lock hint was sent. */
+bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
+{
+    if (!ww || !wl.ok || (!pw.mgr && !wl.locked)) return false;
+    tt_wl_lock();
+    bool sent = false;
+    if (wl.locked) {
+        double sx, sy;
+        if (ww == pw.lock_ww && ww->surface) {
+            pw.hint_ww = ww; pw.hint_x = ax; pw.hint_y = ay;
+            if (app_to_surface(ww, ax, ay, pw.lock_vk, &sx, &sy)) {
+                zwp_locked_pointer_v1_set_cursor_position_hint(wl.locked, wl_fixed_from_double(sx), wl_fixed_from_double(sy));
+                /* double-buffered: the content surface's next frame applies it (Mesa's WSI owns its
+                 * commits); our own surface is committed here */
+                if (!pw.lock_vk && ww->configured && ww->shown) wl_surface_commit(ww->surface);
+                pw.hints++;
+                sent = true;
+            }
+        }
+    } else sent = warp_send(ww, ax, ay);
+    tt_wl_unlock();
+    if (sent) flush();
+    return sent;
+}
+/* pointer motion (and enter) on ww while a warp is in flight: true drops it */
+static bool warp_swallow(struct tt_wl_window *ww, wl_fixed_t x, wl_fixed_t y)
+{
+    if (!__atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&pw.seen, __ATOMIC_ACQUIRE)) return false;
+    double ax, ay; map_pointer(ww, x, y, &ax, &ay);
+    tt_wl_lock();
+    if (ww == pw.target && fabs(ax - pw.tx) < 1.0 && fabs(ay - pw.ty) < 1.0) __atomic_store_n(&pw.seen, true, __ATOMIC_RELEASE);   /* the warp's own motion */
+    tt_wl_unlock();
+    return true;
+}
+static void warp_dispatch(void)
+{
+    if (!pw.queue) return;
+    tt_wl_lock();
+    wl_display_dispatch_queue_pending(wl.display, pw.queue);
+    tt_wl_unlock();
+}
+static void warp_forget(struct tt_wl_window *ww)
+{
+    if (pw.target == ww) pw.target = NULL;
+    if (pw.lock_ww == ww) pw.lock_ww = NULL;
+    if (pw.hint_ww == ww) pw.hint_ww = NULL;
+}
+/* test hooks: warps and lock hints sent so far, warps still in flight */
+int tt_wl_test_warps(int *hints, int *pending) { if (hints) *hints = pw.hints; if (pending) *pending = __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE); return pw.warps; }
+
 static void update_lock(void)
 {
     struct tt_wl_window *f = wl.pointer_focus ? wl.pointer_focus : wl.keyboard_focus;
-    bool want = wl.want_lock && f && f->surface && wl.constraints;
+    /* a seat without a pointer has nothing to lock (the NULL wl_pointer was a marshalling error that
+     * closed the connection: KWin's virtual backend has no pointer) */
+    bool want = wl.want_lock && f && f->surface && wl.constraints && wl.pointer;
     if (want && !wl.locked) {
+        tt_wl_lock();
+        pw.lock_ww = f; pw.lock_vk = f->vk_surface != NULL; pw.hint_ww = NULL;
         wl.locked_surface = f->vk_surface ? f->vk_surface : f->surface;
         wl.locked = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, wl.locked_surface, wl.pointer, NULL,
                                                           ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         zwp_locked_pointer_v1_add_listener(wl.locked, &locked_listener, NULL);
+        tt_wl_unlock();
     } else if (!want && wl.locked) {
+        tt_wl_lock();
         zwp_locked_pointer_v1_destroy(wl.locked);
         wl.locked = NULL;
+        /* the hint may never have been committed (no frame since): the warp puts the pointer there */
+        if (pw.hint_ww && pw.hint_ww == pw.lock_ww) warp_send(pw.hint_ww, pw.hint_x, pw.hint_y);
+        pw.lock_ww = pw.hint_ww = NULL;
+        tt_wl_unlock();
     }
 }
 void tt_wl_pointer_lock(bool lock)
@@ -1549,7 +1713,10 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
     pointer_surface = s;
     apply_cursor();
     update_lock();
-    if (ww->win) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_enter(ww->win, true); tt_user_on_pointer_motion(ww->win, ax, ay); }
+    if (ww->win) {
+        tt_user_on_pointer_enter(ww->win, true);
+        if (!warp_swallow(ww, x, y)) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_motion(ww->win, ax, ay); }
+    }
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
@@ -1563,7 +1730,7 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
     struct tt_wl_window *ww = wl.pointer_focus;
-    if (!ww || !ww->win || wl.locked) return;
+    if (!ww || !ww->win || wl.locked || warp_swallow(ww, x, y)) return;
     double ax, ay; map_pointer(ww, x, y, &ax, &ay);
     tt_user_on_pointer_motion(ww->win, ax, ay);
 }
@@ -2193,6 +2360,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
         wl.pace_avail |= TT_PACE_TIME;
         if ((wl.pace_modes & TT_PACE_TIME) || wl.pace_track) wl.timing_mgr = BIND(wp_commit_timing_manager_v1_interface, 1);
     }
+    else if (!strcmp(iface, wp_pointer_warp_v1_interface.name)) pw.mgr = BIND(wp_pointer_warp_v1_interface, 1);
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {}
@@ -2208,6 +2376,7 @@ static void *event_thread(void *p)
     int fd = wl_display_get_fd(wl.display);
     for (;;) {
         while (wl_display_prepare_read(wl.display) != 0) wl_display_dispatch_pending(wl.display);
+        warp_dispatch();   /* replies another thread's read put on the warp queue (nobody reads without us now) */
         wl_display_flush(wl.display);
         struct pollfd fds[2] = { { fd, POLLIN, 0 }, { wl.repeat_fd, POLLIN, 0 } };
         if (poll(fds, wl.repeat_fd >= 0 ? 2 : 1, -1) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
@@ -2215,6 +2384,7 @@ static void *event_thread(void *p)
         else wl_display_cancel_read(wl.display);
         if (fds[0].revents & (POLLERR | POLLHUP)) break;
         wl_display_dispatch_pending(wl.display);
+        warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
             uint64_t n; if (read(wl.repeat_fd, &n, sizeof n) == sizeof n && wl.repeat_key) key_event(wl.repeat_key, true, true);
         }
@@ -2247,14 +2417,19 @@ static void wl_init(void)
     wl_display_roundtrip(wl.display);   /* xdg_output */
     if (!wl.compositor || !wl.wm_base || !wl.shm || !wl.subcompositor) { tt_log("compositor lacks core globals (xdg_wm_base/wl_shm)\n"); return; }
     wl.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (pw.mgr) {
+        pw.queue = wl_display_create_queue(wl.display);
+        pw.wrapper = (struct wl_display *)wl_proxy_create_wrapper(wl.display);
+        wl_proxy_set_queue((struct wl_proxy *)pw.wrapper, pw.queue);
+    }
     const char *tear = getenv("TITANIA_ALLOW_TEARING");
     wl.allow_tearing = wl.tearing_mgr && tear && *tear && strcmp(tear, "0") != 0;
     wl.ok = true;
     /* Windows code assumes the primary monitor is the first one */
     for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }
-    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d\n",
+    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d\n",
              wl.nmonitors, wl.monitors[0].name, wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
-             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr);
+             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr);
     pthread_create(&wl.thread, NULL, event_thread, NULL);
 }
 bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }

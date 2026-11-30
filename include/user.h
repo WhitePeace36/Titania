@@ -144,6 +144,9 @@ void *tt_wl_content_surface(struct tt_wl_window *ww, void **display);  /* the sa
 void  tt_wl_set_cursor_shape(int idc);          /* IDC_* id, 0 = hidden */
 void  tt_wl_pointer_lock(bool lock);            /* relative mode for mouse-look */
 void  tt_wl_pointer_confine(tt_window *w, bool on);
+bool  tt_wl_warp_pointer(struct tt_wl_window *ww, double sx, double sy);   /* SetCursorPos: the pointer follows (surface coordinates) */
+int   tt_wl_test_warps(int *hints, int *pending);   /* test hooks: warps and lock hints sent, warps in flight */
+bool  tt_wl_test_fake_pointer(int op, double x, double y);   /* test hooks: pointer input through the compositor (KWin fake input) */
 void  tt_wl_activate(struct tt_wl_window *ww);
 void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
 void  tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y);   /* the client area's place in the surface */
