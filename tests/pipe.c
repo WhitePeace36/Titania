@@ -555,6 +555,41 @@ static void test_event_after_result(void)
     CloseHandle(cli); CloseHandle(srv);
 }
 
+/* GetNamedPipeClientProcessId right after an overlapped ConnectNamedPipe completed knows the client
+ * (bug: the connect could complete between the client's connect and its marking of the instance,
+ * and the call failed) */
+static WCHAR pid_name[96];
+static DWORD WINAPI pid_client(void *arg)
+{
+    HANDLE c = CreateFileW(pid_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    *(HANDLE *)arg = c;
+    return c != INVALID_HANDLE_VALUE;
+}
+static void test_client_pid_after_connect(void)
+{
+    wsprintfW(pid_name, L"\\\\.\\pipe\\titania_cpid_%lu", GetCurrentProcessId());
+    HANDLE srv = CreateNamedPipeW(pid_name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE);
+    int bad = 0, i;
+    for (i = 0; i < 200 && !bad; i++) {
+        OVERLAPPED co = { 0 }; co.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (ConnectNamedPipe(srv, &co) || GetLastError() != ERROR_IO_PENDING) { bad = 3; CloseHandle(co.hEvent); break; }
+        HANDLE cli = INVALID_HANDLE_VALUE;
+        HANDLE th = CreateThread(NULL, 0, pid_client, &cli, 0, NULL);
+        ULONG pid = 0;
+        if (WaitForSingleObject(co.hEvent, 5000) != WAIT_OBJECT_0 || co.Internal != 0) bad = 2;
+        else if (!GetNamedPipeClientProcessId(srv, &pid) || pid != GetCurrentProcessId()) bad = 1;
+        WaitForSingleObject(th, 5000); CloseHandle(th);
+        DisconnectNamedPipe(srv);
+        if (cli != INVALID_HANDLE_VALUE) CloseHandle(cli);
+        CloseHandle(co.hEvent);
+    }
+    if (bad) printf("client pid after connect (round %d): %s\n", i, bad == 1 ? "GetNamedPipeClientProcessId did not know the client" :
+                    bad == 2 ? "the connect did not complete" : "setup failed");
+    CHECK(!bad);
+    CloseHandle(srv);
+}
+
 /* ---- the Windows pipe model (src/pipe.cpp) ---- */
 static void pname(WCHAR *out, const WCHAR *tag) { wsprintfW(out, L"\\\\.\\pipe\\titania_%s_%lu", tag, GetCurrentProcessId()); }
 static HANDLE client_of(const WCHAR *name) { return CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL); }
@@ -1175,6 +1210,7 @@ int main(int argc, char **argv)
     printf("connect_then_read\n"); test_connect_then_read();
     printf("close_after_completion\n"); test_close_after_completion();
     printf("event_after_result\n"); test_event_after_result();
+    printf("client_pid_after_connect\n"); test_client_pid_after_connect();
     printf("message_reads\n"); test_message_reads();
     printf("instances\n"); test_instances();
     printf("states\n"); test_states();

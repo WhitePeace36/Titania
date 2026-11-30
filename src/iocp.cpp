@@ -327,6 +327,7 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 
 extern bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, DWORD *status, DWORD *bytes);
 extern void tt_pipe_accept_done(tt_object *o, int fd);
+extern void tt_pipe_accepted(tt_object *o);
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 /* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
@@ -384,7 +385,7 @@ DWORD accept_client(pending *p)
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; return 0xC0000185; }
         if (pf[1].revents) return ST_CANCELLED;
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (c >= 0) { p->accepted = c; return 0; }
+        if (c >= 0) { p->accepted = c; tt_pipe_accepted(p->o); return 0; }
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) return 0xC0000185;
     }
 }
@@ -408,7 +409,7 @@ bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
     pending *p = (pending *)ctx;
     if (p->listen_fd >= 0) {
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (c >= 0) { p->accepted = c; *status = 0; *bytes = 0; return true; }
+        if (c >= 0) { p->accepted = c; tt_pipe_accepted(p->o); *status = 0; *bytes = 0; return true; }
         if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) return false;
         *status = 0xC0000185; return true;
     }

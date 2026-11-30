@@ -349,6 +349,21 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
 }
 }
 
+/* A server end accepted a client socket: the client connects first and marks the slot connected
+ * after, both under the guard, so once the guard is free the slot says who the client is (bug: a
+ * ConnectNamedPipe could complete before that, and GetNamedPipeClientProcessId right after it
+ * failed) */
+static void client_marked(tt_pipe *p)
+{
+    if (!p->n) return;
+    guard(p->n);
+    unguard(p->n);
+}
+/* iocp.cpp: an overlapped ConnectNamedPipe accepted its client and is about to complete */
+void tt_pipe_accepted(tt_object *o)
+{
+    if (o->u.file.pipe) client_marked(o->u.file.pipe);
+}
 /* iocp.cpp: an overlapped ConnectNamedPipe has completed (OVERLAPPED, event and port written), with
  * the client's socket fd or -1 */
 void tt_pipe_accept_done(tt_object *o, int fd)
@@ -506,7 +521,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     }
     if (ov) tt_overlapped_start(ov);
     int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-    if (c >= 0) { ref->u.file.fd = c; return came_first(c); }
+    if (c >= 0) { client_marked(p); ref->u.file.fd = c; return came_first(c); }
     if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return FALSE; }
     if (ref->u.file.overlapped && ov) {
         __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
@@ -519,7 +534,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         if (poll(&pf, 1, -1) < 0 && errno != EINTR) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
         if (slot_state(p) == S_DISCONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* DisconnectNamedPipe from another thread */
         c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (c >= 0) { ref->u.file.fd = c; break; }
+        if (c >= 0) { client_marked(p); ref->u.file.fd = c; break; }
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
     }
     if (ov) tt_overlapped_complete(ref.get(), ov, 0, 0, true);
