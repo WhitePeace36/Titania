@@ -267,6 +267,60 @@ static void test_content_type(void)
     pump_for(100);
 }
 
+/* pump until hints(h, what) == v, at most ms */
+static BOOL wait_hint(HWND h, int what, int v, DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    for (;;) {
+        MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        if (hints(h, what) == v) return TRUE;
+        if ((LONG)(end - GetTickCount()) <= 0) return FALSE;
+        Sleep(1);
+    }
+}
+/* keyboard-shortcuts-inhibit: off by default (Alt+Tab and the compositor's shortcuts keep working in a
+ * fullscreen game, as on Windows), for every value but "1". TITANIA_INHIBIT_SHORTCUTS=1: a fullscreen
+ * window with the keyboard inhibits the compositor's shortcuts (KWin activates the inhibitor); losing
+ * the keyboard, leaving fullscreen or hiding ends it. win covers the screen. */
+static void test_inhibit(void)
+{
+    char env[8] = "";
+    GetEnvironmentVariableA("TITANIA_INHIBIT_SHORTCUTS", env, sizeof env);
+    BOOL on = !strcmp(env, "1");
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    CHECK(hints(NULL, 1) == -1);
+    SetForegroundWindow(win);
+    if (!on) {   /* fullscreen + focused, windowed + focused, fullscreen again: never an inhibitor */
+        pump_for(500);
+        CHECK(hints(win, 1) == 0);
+        HWND b = CreateWindowExW(0, L"WlHints", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        pump_for(300);
+        CHECK(hints(b, 1) == 0 && hints(win, 1) == 0);
+        DestroyWindow(b);
+        SetForegroundWindow(win);
+        pump_for(300);
+        CHECK(hints(win, 1) == 0);
+        return;
+    }
+    CHECK(wait_hint(win, 1, 2, 3000));                  /* fullscreen + focused: active */
+    /* another (windowed) window takes the keyboard: released, the other gets none; back: inhibited again */
+    HWND b = CreateWindowExW(0, L"WlHints", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(wait_hint(win, 1, 0, 3000));
+    pump_for(200); CHECK(hints(b, 1) == 0);
+    DestroyWindow(b);
+    CHECK(wait_hint(win, 1, 2, 3000));
+    /* hidden: released; shown again (and focused): inhibited */
+    ShowWindow(win, SW_HIDE);
+    CHECK(hints(win, 1) == 0);
+    ShowWindow(win, SW_SHOW); SetForegroundWindow(win);
+    CHECK(wait_hint(win, 1, 2, 3000));
+    /* leaving fullscreen (no longer covering the screen): released; fullscreen again: inhibited */
+    SetWindowPos(win, NULL, 0, 0, sw / 2, sh / 2, SWP_NOZORDER);
+    CHECK(wait_hint(win, 1, 0, 3000));
+    SetWindowPos(win, NULL, 0, 0, sw, sh, SWP_NOZORDER);
+    CHECK(wait_hint(win, 1, 2, 3000));
+}
+
 /* no compositor (or no hooks): nothing is sent */
 static void test_no_backend(void)
 {
@@ -277,7 +331,7 @@ static void test_no_backend(void)
 
 int main(int argc, char **argv)
 {
-    BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content");
+    BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content"), inhibit = argc > 1 && !strcmp(argv[1], "inhibit");
     HMODULE u = GetModuleHandleW(L"user32.dll");
     fake = (fake_t)GetProcAddress(u, "TitaniaWlTestFakePointer");
     warps = (warps_t)GetProcAddress(u, "TitaniaWlTestWarps");
@@ -291,6 +345,11 @@ int main(int argc, char **argv)
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);
         pump_for(300);
         test_content_type();
+    } else if (inhibit) {   /* only the shortcuts inhibitor (run with each TITANIA_INHIBIT_SHORTCUTS) */
+        if (!hints || hints(NULL, 0) != -1) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
+        win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
+        pump_for(300);
+        test_inhibit();
     } else if (wayland) {
         if (!fake || !warps || warps(NULL, NULL) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
@@ -308,6 +367,7 @@ int main(int argc, char **argv)
         test_mousemove();
         test_warp();
         test_content_type();
+        test_inhibit();
     } else {
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
         pump_for(100);

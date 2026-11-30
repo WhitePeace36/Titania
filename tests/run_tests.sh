@@ -499,8 +499,12 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "keyboard on KWin with a German keymap (the compositor's layout, keys through the xkb state)" "KEYBOARD OK" \
             env -u XKB_DEFAULT_LAYOUT WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
-        run "wlhints on KWin (SetCursorPos warps the pointer: wp_pointer_warp_v1, no echo, mouse-look loop, locked-pointer hint; content-type-v1 game)" "WLHINTS OK" \
+        run "wlhints on KWin (SetCursorPos warps the pointer: wp_pointer_warp_v1, no echo, mouse-look loop, locked-pointer hint; content-type-v1 game; no shortcuts inhibitor by default)" "WLHINTS OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe wayland
+        for ks in 0 1 yes; do
+            run "wlhints on KWin with TITANIA_INHIBIT_SHORTCUTS=$ks (keyboard-shortcuts-inhibit: only =1 inhibits, while fullscreen and focused)" "WLHINTS OK" \
+                env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_INHIBIT_SHORTCUTS=$ks TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe inhibit
+        done
         for ct in video none; do
             run "wlhints on KWin with TITANIA_CONTENT_TYPE=$ct (content-type-v1 on swapchain windows)" "WLHINTS OK" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_CONTENT_TYPE=$ct TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe content

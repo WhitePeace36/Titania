@@ -19,7 +19,8 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
     return n;
 }
 
-/* what a toplevel's Wayland surface carries: 0 its content-type-v1 type (0 none); -1 without hooks or
+/* what a toplevel's Wayland surface carries: 0 its content-type-v1 type (0 none), 1 its shortcuts
+ * inhibitor (0 none, 1 inactive, 2 active); -1 without hooks or
  * for a window without a Wayland toplevel */
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
@@ -27,6 +28,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (!w || !w->wl) return -1;
     switch (what) {
     case 0: return tt_wl_test_content_type(w->wl);
+    case 1: return tt_wl_test_inhibit(w->wl);
     }
     return -1;
 }

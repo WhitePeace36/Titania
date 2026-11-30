@@ -48,6 +48,7 @@
 #include "commit-timing-v1-client-protocol.h"
 #include "pointer-warp-v1-client-protocol.h"
 #include "content-type-v1-client-protocol.h"
+#include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include <algorithm>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
@@ -90,6 +91,8 @@ struct tt_wl_window {
     uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
     struct wp_content_type_v1 *ctype;   /* content-type-v1: "game" once the window has a swapchain */
     int ctype_value;
+    struct zwp_keyboard_shortcuts_inhibitor_v1 *ksi;   /* compositor shortcuts inhibited while fullscreen and focused */
+    bool ksi_active;                                   /* the compositor's last word: active or inactive */
     /* test hooks: every committed GDI frame's damage and the pixel at a probe point */
     int probe_x = -1, probe_y = 0, nframes = 0;
     uint32_t frame_px[64];
@@ -756,6 +759,53 @@ static void update_vk_viewport(struct tt_wl_window *ww)
     }
 }
 
+/* ------------------------------------------------------------------ keyboard-shortcuts-inhibit-unstable-v1
+ *
+ * Off by default: Alt+Tab, the Windows key and the compositor's other shortcuts keep working in a
+ * fullscreen game, as on Windows (where only a game's own low-level keyboard hook takes them).
+ * TITANIA_INHIBIT_SHORTCUTS=1 opts in: a fullscreen window with the keyboard (exclusive or borderless
+ * fullscreen: a game) then gets every key instead of the compositor. The inhibitor goes when the
+ * window loses the keyboard, leaves fullscreen or is hidden. The compositor may deactivate it (KWin:
+ * Meta+Shift+Esc gives the shortcuts back); that is the user's choice, so an inactive inhibitor is
+ * kept as it is, never made again to take them back. */
+static struct { struct zwp_keyboard_shortcuts_inhibit_manager_v1 *mgr; bool on, parsed; } ks;
+static void ksi_active(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
+{
+    struct tt_wl_window *ww = (struct tt_wl_window *)d;
+    tt_wl_lock(); if (ww->ksi == i) ww->ksi_active = true; tt_wl_unlock();
+}
+static void ksi_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
+{
+    struct tt_wl_window *ww = (struct tt_wl_window *)d;
+    tt_wl_lock(); if (ww->ksi == i) ww->ksi_active = false; tt_wl_unlock();
+}
+static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener ksi_listener = { ksi_active, ksi_inactive };
+/* the inhibitor ww should have now (its keyboard focus, fullscreen state or visibility changed) */
+static void update_inhibit(struct tt_wl_window *ww)
+{
+    if (!ww || !ks.mgr) return;
+    tt_wl_lock();
+    if (!ks.parsed) {
+        const char *e = getenv("TITANIA_INHIBIT_SHORTCUTS");
+        ks.on = e && !strcmp(e, "1");
+        ks.parsed = true;
+    }
+    bool want = ks.on && wl.seat && wl.keyboard && ww->surface && ww->shown && !ww->is_popup && ww->win
+                && wl.keyboard_focus == ww && ww->fullscreen;
+    if (want && !ww->ksi) {
+        ww->ksi = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(ks.mgr, ww->surface, wl.seat);
+        ww->ksi_active = false;
+        zwp_keyboard_shortcuts_inhibitor_v1_add_listener(ww->ksi, &ksi_listener, ww);
+    } else if (!want && ww->ksi) {
+        zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi);
+        ww->ksi = NULL; ww->ksi_active = false;
+    }
+    tt_wl_unlock();
+    flush();
+}
+/* test hooks: 0 no inhibitor, 1 inhibitor the compositor has not (or no longer) activated, 2 active */
+int tt_wl_test_inhibit(struct tt_wl_window *ww) { return !ww || !ww->ksi ? 0 : ww->ksi_active ? 2 : 1; }
+
 /* ------------------------------------------------------------------ xdg shell */
 
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { xdg_wm_base_pong(b, serial); }
@@ -823,6 +873,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     ww->configured = true;
     tt_window *w = ww->win;
     bool fs = ww->fullscreen, mx = ww->maximized, act = ww->activated;
+    update_inhibit(ww);
     tt_wl_unlock();
     if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act);
 }
@@ -1135,6 +1186,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         ww->configured = false;   /* the new role objects get their own first configure */
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
          * and the new xdg_surface would meet its buffer (replace_surface) */
+        update_inhibit(ww);
         bool queued = ww->surface && ww->pace_waiting > 0;
         ww->pace_hide_waiting = ww->pace_waiting;
         if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
@@ -1182,6 +1234,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     free(ww->pend); ww->pend = NULL;
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; }
+    if (ww->ksi) { zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi); ww->ksi = NULL; }
     if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
     if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);
     /* vk_surface belongs to the Vulkan swapchain's lifetime; destroyed with the window */
@@ -1252,6 +1305,7 @@ void tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
         if (fs) xdg_toplevel_set_fullscreen(ww->top, (struct wl_output *)tt_wl_monitor(monitor)->output);
         else xdg_toplevel_unset_fullscreen(ww->top);
     }
+    update_inhibit(ww);
     tt_wl_unlock();
     flush();
 }
@@ -1841,6 +1895,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
         return;
     }
     wl.keyboard_focus = ww;
+    update_inhibit(ww);
     if (keyboard_grabbed_away && ww) { keyboard_grabbed_away = false; update_lock(); return; }   /* back from our popup: still active */
     if (ww && ww->win) tt_user_on_focus(ww->win, true);
     update_lock();
@@ -1854,6 +1909,7 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (ngrab) { keyboard_grabbed_away = true; return; }   /* to our own menu: the window stays active */
     if (ww && ww->win) tt_user_on_focus(ww->win, false);
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
+    update_inhibit(ww);
     update_lock();
 }
 static void key_event(uint32_t key, bool down, bool repeat)
@@ -2401,6 +2457,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     }
     else if (!strcmp(iface, wp_pointer_warp_v1_interface.name)) pw.mgr = BIND(wp_pointer_warp_v1_interface, 1);
     else if (!strcmp(iface, wp_content_type_manager_v1_interface.name)) ct.mgr = BIND(wp_content_type_manager_v1_interface, 1);
+    else if (!strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name)) ks.mgr = BIND(zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {}
@@ -2467,9 +2524,9 @@ static void wl_init(void)
     wl.ok = true;
     /* Windows code assumes the primary monitor is the first one */
     for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }
-    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d\n",
+    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d\n",
              wl.nmonitors, wl.monitors[0].name, wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
-             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr);
+             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr);
     pthread_create(&wl.thread, NULL, event_thread, NULL);
 }
 bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }
