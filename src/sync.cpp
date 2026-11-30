@@ -1927,20 +1927,40 @@ static TT_AI bool addr_differs(volatile void *addr, const void *cmp, SIZE_T size
 }
 
 /* AddressSize 1, 2, 4 or 8; anything else: ERROR_INVALID_PARAMETER */
+/* false: timed out. rel NULL: no timeout; a zero rel only compares */
+static TT_AI bool wait_on_address(volatile void *addr, void *cmp, SIZE_T size, const struct timespec *rel)
+{
+    addr_bucket *b = bucket(addr);
+    uint32_t seq = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
+    if (addr_differs(addr, cmp, size)) return true;
+    if ((!rel || rel->tv_sec || rel->tv_nsec) && spin_for_change(&b->seq, seq)) return true;   /* woken while spinning (a wake for this bucket) */
+    __atomic_add_fetch(&b->sleepers, 1, __ATOMIC_SEQ_CST);
+    int r = ms_futex_wait(&b->seq, seq, rel);
+    __atomic_sub_fetch(&b->sleepers, 1, __ATOMIC_RELAXED);
+    return !(r != 0 && ms_errno() == ETIMEDOUT);
+}
 static WINAPI BOOL tt_WaitOnAddress(volatile void *addr, void *cmp, SIZE_T size, DWORD ms)
 {
     if (size != 1 && size != 2 && size != 4 && size != 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    addr_bucket *b = bucket(addr);
-    uint32_t seq = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
-    if (addr_differs(addr, cmp, size)) return TRUE;
-    if (ms && spin_for_change(&b->seq, seq)) return TRUE;   /* woken while spinning (a wake for this bucket) */
-    __atomic_add_fetch(&b->sleepers, 1, __ATOMIC_SEQ_CST);
-    int r;
-    if (ms == INFINITE) r = ms_futex_wait(&b->seq, seq, NULL);
-    else { struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L }; r = ms_futex_wait(&b->seq, seq, &ts); }
-    __atomic_sub_fetch(&b->sleepers, 1, __ATOMIC_RELAXED);
-    if (r != 0 && ms_errno() == ETIMEDOUT) { tt_set_last_error(ERROR_TIMEOUT); return FALSE; }
-    return TRUE;
+    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+    if (wait_on_address(addr, cmp, size, ms == INFINITE ? NULL : &ts)) return TRUE;
+    tt_set_last_error(ERROR_TIMEOUT);
+    return FALSE;
+}
+/* ntdll's form: an NT timeout (NULL: none, negative: relative 100 ns units, positive: absolute system time)
+ * and an NTSTATUS. Bug: the export was an alias of kernel32's WaitOnAddress, so the timeout pointer was
+ * taken for a millisecond count, a wrong size was not rejected with a status, and the BOOL came back as
+ * the status: a timeout read as STATUS_SUCCESS and a wake as 1. */
+static WINAPI NTSTATUS tt_RtlWaitOnAddress(volatile void *addr, void *cmp, SIZE_T size, const LONGLONG *timeout)
+{
+    if (size != 1 && size != 2 && size != 4 && size != 8) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    struct timespec ts = { 0, 0 };
+    if (timeout) {
+        int64_t rel = *timeout < 0 ? -*timeout : *timeout - (int64_t)filetime_now();   /* 100 ns units */
+        if (rel < 0) rel = 0;
+        ts.tv_sec = (time_t)(rel / 10000000); ts.tv_nsec = (long)(rel % 10000000) * 100;
+    }
+    return wait_on_address(addr, cmp, size, timeout ? &ts : NULL) ? 0 : 0x102 /* STATUS_TIMEOUT */;
 }
 static WINAPI void tt_WakeByAddressAll(void *addr)
 {
@@ -2282,7 +2302,7 @@ TT_EXPORTS("ntdll", sync_nt,
     { "RtlInitializeSRWLock", (void *)tt_InitializeSRWLock },
     { "RtlWakeAllConditionVariable", (void *)tt_WakeAllConditionVariable },
     { "RtlWakeConditionVariable", (void *)tt_WakeConditionVariable },
-    { "RtlWaitOnAddress", (void *)tt_WaitOnAddress },
+    TT_X(RtlWaitOnAddress),
     { "RtlWakeAddressAll", (void *)tt_WakeByAddressAll },
     { "RtlWakeAddressSingle", (void *)tt_WakeByAddressSingle },
     { "RtlInitializeSListHead", (void *)tt_InitializeSListHead },

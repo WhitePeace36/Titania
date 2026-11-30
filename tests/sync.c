@@ -629,7 +629,7 @@ static void test_apcs(void)
     CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
     CHECK(SignalObjectAndWait(sig, ev, 1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 6);
     /* bug: NtDelayExecution ignored Alertable: queued APCs did not run and it slept the full
-     * interval with STATUS_SUCCESS instead of returning STATUS_USER_APC */
+     * interval with STATUS_WAIT_0 instead of returning STATUS_USER_APC */
     {
         LONG (WINAPI *pNtDelayExecution)(BOOLEAN, const LARGE_INTEGER *) =
             (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDelayExecution");
@@ -641,7 +641,7 @@ static void test_apcs(void)
         rel.QuadPart = -10 * 1000 * 20;   /* 20 ms, not alertable: the APC stays queued */
         CHECK(pNtDelayExecution(FALSE, &rel) == 0 && apc_count == 7);
         CHECK(pNtDelayExecution(TRUE, &rel) == 0xC0 && apc_count == 8);
-        CHECK(pNtDelayExecution(TRUE, &rel) == 0);   /* nothing queued: sleeps, STATUS_SUCCESS */
+        CHECK(pNtDelayExecution(TRUE, &rel) == 0);   /* nothing queued: sleeps, STATUS_WAIT_0 */
     }
     /* failures */
     SetLastError(0xdeadbeef); CHECK(!QueueUserAPC(count_apc, (HANDLE)0xdeadbee0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
@@ -837,6 +837,50 @@ static void test_condvars(void)
         while (addr_word == 0 && ok) ok = WaitOnAddress(&addr_word, &cmp, sizeof cmp, 5000);
         CHECK(ok && addr_word == 1);
         join(t);
+    }
+    /* RtlWaitOnAddress: an NT timeout and an NTSTATUS. Bug: it was kernel32's WaitOnAddress under another name
+     * (the timeout pointer read as milliseconds; TRUE/FALSE returned: a timeout looked like STATUS_WAIT_0).
+     * Values as in Wine's ntdll/tests/sync.c test_wait_on_address. */
+    NTSTATUS (WINAPI *pRtlWaitOnAddress)(const volatile void *, const void *, SIZE_T, const LARGE_INTEGER *) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlWaitOnAddress");
+    CHECK(pRtlWaitOnAddress != NULL);
+    if (pRtlWaitOnAddress) {
+        LARGE_INTEGER tmo; LONG64 word64 = 0, cmp64 = 0;
+        addr_word = 0; cmp = 0;
+        SetLastError(0xdeadbeef);
+        CHECK(pRtlWaitOnAddress(&addr_word, &cmp, 5, NULL) == (NTSTATUS)0xC000000D);   /* STATUS_INVALID_PARAMETER, also without a timeout */
+        CHECK(pRtlWaitOnAddress(&addr_word, &cmp, 0, NULL) == (NTSTATUS)0xC000000D);
+        tmo.QuadPart = 0;
+        CHECK(pRtlWaitOnAddress(&addr_word, &cmp, 3, &tmo) == (NTSTATUS)0xC000000D);
+        CHECK(pRtlWaitOnAddress(&addr_word, &cmp, sizeof cmp, &tmo) == STATUS_TIMEOUT);   /* zero: only the comparison */
+        tmo.QuadPart = -200000;                                                            /* 20 ms, relative */
+        DWORD t0 = GetTickCount();
+        CHECK(pRtlWaitOnAddress(&addr_word, &cmp, sizeof cmp, &tmo) == STATUS_TIMEOUT);
+        DWORD dt = GetTickCount() - t0;
+        CHECK(dt >= 15 && dt < 2000);
+        CHECK(pRtlWaitOnAddress(&word64, &cmp64, 8, &tmo) == STATUS_TIMEOUT);
+        FILETIME ft; GetSystemTimeAsFileTime(&ft);                                         /* absolute: 30 ms from now, and one in the past */
+        tmo.QuadPart = (((LONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + 300000;
+        t0 = GetTickCount();
+        CHECK(pRtlWaitOnAddress(&addr_word, &cmp, sizeof cmp, &tmo) == STATUS_TIMEOUT);
+        dt = GetTickCount() - t0;
+        CHECK(dt >= 15 && dt < 2000);
+        tmo.QuadPart = 1;
+        CHECK(pRtlWaitOnAddress(&addr_word, &cmp, sizeof cmp, &tmo) == STATUS_TIMEOUT);
+        other = 5; tmo.QuadPart = -200000;
+        CHECK(pRtlWaitOnAddress(&addr_word, &other, sizeof other, NULL) == STATUS_WAIT_0);   /* differs: at once */
+        CHECK(pRtlWaitOnAddress(&addr_word, &other, sizeof other, &tmo) == STATUS_WAIT_0);
+        cmp64 = 1; CHECK(pRtlWaitOnAddress(&word64, &cmp64, 8, NULL) == STATUS_WAIT_0);
+        cmp64 = 0x100; CHECK(pRtlWaitOnAddress(&word64, &cmp64, 1, &tmo) == STATUS_TIMEOUT); /* size 1 compares the low byte only */
+        CHECK(GetLastError() == 0xdeadbeef);                                               /* no last error from ntdll */
+        for (int delay = 0; delay <= 100; delay += 100) {                                  /* a wake, without a timeout */
+            addr_word = 0;
+            HANDLE t = thread(addr_setter, (void *)(ULONG_PTR)delay);
+            NTSTATUS st = STATUS_WAIT_0;
+            while (addr_word == 0 && st == STATUS_WAIT_0) st = pRtlWaitOnAddress(&addr_word, &cmp, sizeof cmp, NULL);
+            CHECK(st == STATUS_WAIT_0 && addr_word == 1);
+            join(t);
+        }
     }
     DeleteCriticalSection(&cv_cs);
 }
