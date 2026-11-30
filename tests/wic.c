@@ -1255,6 +1255,29 @@ static void test_malformed(void)
     d = decode_bytes(dds, 152, &hr);
     CHECKHR(hr, WINCODEC_ERR_BADIMAGE);
     if (d) IWICBitmapDecoder_Release(d);
+    /* JPEG with a COM segment of length 0. Bug: the comment reader took len - 2 = SIZE_MAX - 1 bytes. */
+    if (jpeg_ok) {
+        BYTE gray[64]; for (int i = 0; i < 64; i++) gray[i] = (BYTE)(i * 4);
+        IWICBitmap *gb = bitmap_of(8, 8, &GUID_WICPixelFormat8bppGray, 8, gray);
+        size_t n; BYTE *jpg = encode(&GUID_ContainerFormatJpeg, (IWICBitmapSource *)gb, &GUID_WICPixelFormat8bppGray, NULL, 0, &n, NULL, NULL, 0);
+        IWICBitmap_Release(gb);
+        BYTE *bad = malloc(n + 4);
+        bad[0] = 0xff; bad[1] = 0xd8; bad[2] = 0xff; bad[3] = 0xfe; bad[4] = 0; bad[5] = 0;
+        memcpy(bad + 6, jpg + 2, n - 2);
+        d = decode_bytes(bad, n + 4, &hr);
+        CHECKHR(hr, S_OK);
+        if (d) {
+            IWICMetadataQueryReader *q = NULL;
+            fr = NULL; IWICBitmapDecoder_GetFrame(d, 0, &fr);
+            if (fr) {
+                CHECKHR(IWICBitmapFrameDecode_GetMetadataQueryReader(fr, &q), S_OK);
+                if (q) IWICMetadataQueryReader_Release(q);
+                IWICBitmapFrameDecode_Release(fr);
+            }
+            IWICBitmapDecoder_Release(d);
+        }
+        free(bad); free(jpg);
+    }
 }
 
 /* ---- component infos ---- */

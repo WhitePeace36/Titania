@@ -761,6 +761,7 @@ public:
             if (m == 0xd8 || (m >= 0xd0 && m <= 0xd7) || m == 0x01) { o += 2; continue; }
             if (m == 0xda || m == 0xd9) break;
             size_t len = be16(p + o + 2);
+            if (len < 2) break;   /* the length counts itself: a smaller one is corrupt */
             if (o + 2 + len > n) break;
             const BYTE *d = p + o + 4;
             if (m == 0xe0 && len >= 16 && !memcmp(d, "JFIF\0", 5) && !have_res) {
@@ -812,6 +813,7 @@ public:
             if (m == 0xd8 || (m >= 0xd0 && m <= 0xd7) || m == 0x01) { o += 2; continue; }
             if (m == 0xda || m == 0xd9) break;
             size_t len = be16(p + o + 2);
+            if (len < 2) break;   /* the length counts itself: a smaller one is corrupt */
             if (o + 2 + len > n) break;
             const BYTE *d = p + o + 4;
             if (m == 0xe1 && len >= 16 && !memcmp(d, "Exif\0\0", 6)) {
