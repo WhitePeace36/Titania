@@ -245,6 +245,20 @@ static bool lookup_key_eq(const lookup_ent *e, const char *lname, size_t ln, con
 {
     return !strncmp(e->key, lname, ln) && e->key[ln] == '!' && !strcmp(e->key + ln + 1, func);
 }
+/* shlwapi's ...WrapW, ...WrapA and ...Wrap exports (Internet Explorer's Unicode layer for Windows 9x,
+ * mostly ordinal-only) are the plain functions on Windows NT: CreateFileWrapW is CreateFileW,
+ * DeleteMenuWrap is DeleteMenu. One implementation each: the name resolves to the target's export. */
+static void *shlwapi_wrap_alias(const char *func)
+{
+    size_t n = strlen(func);
+    char t[96];
+    if (n < 6 || n >= sizeof t) return NULL;
+    if (!strcmp(func + n - 5, "WrapW") || !strcmp(func + n - 5, "WrapA")) { memcpy(t, func, n - 5); t[n - 5] = func[n - 1]; t[n - 4] = 0; }
+    else if (!strcmp(func + n - 4, "Wrap")) { memcpy(t, func, n - 4); t[n - 4] = 0; }
+    else return NULL;
+    void *fn = builtin_lookup_name("user32", t);
+    return fn ? fn : builtin_lookup_name("kernel32", t);
+}
 static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
     void *fn = builtin_lookup_name(dll, func);
@@ -259,9 +273,13 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
      * name: _o_malloc is malloc (Steam's binaries import them) */
     if (!fn && !strncmp(func, "_o_", 3) && func[3] && (!strcmp(lname, "ucrtbase") || !strncmp(lname, "api-ms-win-crt-", 15)))
         fn = builtin_lookup_name(dll, func + 3);
+    bool shlwapi = !strcmp(lname, "shlwapi");
+    if (!fn && shlwapi && func[0] != '#') fn = shlwapi_wrap_alias(func);
     if (fn || func[0] != '#') return fn;
     const char *name = ordinal_name(lname, func);
-    return name ? builtin_lookup_name(dll, name) : NULL;
+    if (!name) return NULL;
+    fn = builtin_lookup_name(dll, name);
+    return fn || !shlwapi ? fn : shlwapi_wrap_alias(name);
 }
 void *tt_builtin_lookup(const char *dll, const char *func)
 {

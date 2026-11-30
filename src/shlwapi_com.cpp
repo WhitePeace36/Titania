@@ -94,6 +94,7 @@ HRESULT pack_params(DISPPARAMS *params, VARIANT *vars, UINT n, tt_va_list ap)
         VARIANT *v = &vars[n - 1 - i];
         memset(v, 0, sizeof *v);
         v->vt = (VARTYPE)__builtin_va_arg(ap, int);
+        if (v->vt == VT_EMPTY) v->vt = VT_I4;   /* as Windows does (Wine's ordinal tests) */
         switch (v->vt) {
         case VT_R8: case VT_DATE: v->dblVal = __builtin_va_arg(ap, double); break;
         case VT_R4: v->fltVal = (float)__builtin_va_arg(ap, double); break;

@@ -1037,12 +1037,140 @@ static void test_streams_and_com(void)
         CHECK(V_VT(&vars[1]) == VT_I4 && V_I4(&vars[1]) == (LONG)0xdeadbeef && V_VT(&vars[0]) == VT_BSTR && V_BSTR(&vars[0]) == (BSTR)0xdeadcafe);   /* reversed */
         CHECK(pSimpleInvoke(cp, 0xa1, &dp) == S_OK && s.calls == 2 && s.last_args == 2);
         CHECK(pPack(&dp, NULL, 0) == S_OK && dp.cArgs == 0 && dp.rgvarg == NULL);
+        CHECK(pPack(&dp, vars, 1, VT_EMPTY, 10) == S_OK && V_VT(&vars[0]) == VT_I4 && V_I4(&vars[0]) == 10);   /* VT_EMPTY packs as VT_I4 */
         IConnectionPoint_Release(cp);
         CHECK(pConnect(NULL, &IID_NULL, FALSE, (IUnknown *)&c.ows, &cookie, NULL) == S_OK && cookie == 0 && !c.sink);
         CHECK(pConnect((IUnknown *)&s.disp, &IID_NULL, TRUE, NULL, &cookie, &cp) == E_FAIL && cp == NULL);
         CHECK(pConnect((IUnknown *)&s.disp, &IID_NULL, TRUE, (IUnknown *)&s.disp, &cookie, &cp) == E_NOINTERFACE);
         CHECK(pSimpleInvoke(NULL, 1, NULL) == E_INVALIDARG);
         CHECK(c.ref == 1 && s.ref == 1);
+    }
+}
+
+/* the ...Wrap aliases, shared memory, counters, threads, FDSA and the small system helpers */
+static LONG thread_order;
+static DWORD WINAPI sync_cb(void *p) { InterlockedCompareExchange(&thread_order, 1, 0); *(int *)p += 1; return 0; }
+static DWORD WINAPI thread_proc(void *p) { Sleep(20); InterlockedCompareExchange(&thread_order, 2, 1); *(int *)p += 10; return 0; }
+static DWORD WINAPI work_item(void *p) { SetEvent((HANDLE)p); return 0; }
+static void test_misc_helpers(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll"), k32 = GetModuleHandleA("kernel32.dll"), u32 = GetModuleHandleA("user32.dll");
+    ORD(pAlloc, 7, HANDLE (WINAPI *)(const void *, DWORD, DWORD));
+    ORD(pLock, 8, void *(WINAPI *)(HANDLE, DWORD));
+    ORD(pUnlock, 9, BOOL (WINAPI *)(void *));
+    ORD(pFree, 10, BOOL (WINAPI *)(HANDLE, DWORD));
+    ORD(pMap, 11, HANDLE (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, DWORD));
+    ORD(pCmpXchg, 342, void *(WINAPI *)(void **, void *, void *));
+    ORD(pCounterNamed, 423, HANDLE (WINAPI *)(const WCHAR *, DWORD));
+    ORD(pCounterGet, 223, LONG (WINAPI *)(HANDLE));
+    ORD(pCounterInc, 224, LONG (WINAPI *)(HANDLE));
+    ORD(pCounterDec, 424, LONG (WINAPI *)(HANDLE));
+    ORD(pCreateThread, 16, BOOL (WINAPI *)(LPTHREAD_START_ROUTINE, void *, DWORD, LPTHREAD_START_ROUTINE));
+    ORD(pQueueWork, 260, BOOL (WINAPI *)(LPTHREAD_START_ROUTINE, void *, LONG, DWORD_PTR, DWORD_PTR *, const char *, DWORD));
+    ORD(pSysWinDir, 444, UINT (WINAPI *)(WCHAR *, UINT));
+    ORD(pExpandA, 459, DWORD (WINAPI *)(const char *, char *, DWORD));
+    ORD(pExpandUserW, 464, DWORD (WINAPI *)(HANDLE, const WCHAR *, WCHAR *, DWORD));
+    ORD(pAcceptA, 14, HRESULT (WINAPI *)(char *, DWORD *));
+    ORD(pFdsaInit, 208, BOOL (WINAPI *)(DWORD, DWORD, void *, void *, DWORD));
+    ORD(pFdsaDestroy, 209, BOOL (WINAPI *)(void *));
+    ORD(pFdsaInsert, 210, DWORD (WINAPI *)(void *, DWORD, const void *));
+    ORD(pFdsaDelete, 211, BOOL (WINAPI *)(void *, DWORD));
+    ORD(pSetBits, 165, LONG (WINAPI *)(HWND, int, DWORD, DWORD));
+    ORD(pCreateFileWrapW, 52, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, SECURITY_ATTRIBUTES *, DWORD, DWORD, HANDLE));
+    ORD(pCharUpperWrapW, 43, WCHAR *(WINAPI *)(WCHAR *));
+    ORD(pDeleteMenuWrap, 425, BOOL (WINAPI *)(HMENU, UINT, UINT));
+    ORD(pLongPathWrapA, 458, DWORD (WINAPI *)(const char *, char *, DWORD));
+    BOOL (WINAPI *pESC)(void) = (void *)GetProcAddress(shl, "IsInternetESCEnabled");
+    CHECK(pESC != NULL); if (!pESC) return;
+    DWORD pid = GetCurrentProcessId(); char a[MAX_PATH]; WCHAR w[MAX_PATH]; DWORD n;
+
+    /* ...Wrap exports are the plain functions */
+    CHECK((void *)pCreateFileWrapW == (void *)GetProcAddress(k32, "CreateFileW") && (void *)pCharUpperWrapW == (void *)GetProcAddress(u32, "CharUpperW"));
+    CHECK(GetProcAddress(shl, "GetModuleHandleWrapW") == GetProcAddress(k32, "GetModuleHandleW") && GetProcAddress(shl, (LPCSTR)125) == GetProcAddress(GetModuleHandleA("advapi32.dll"), "RegOpenKeyExW"));
+    CHECK(GetProcAddress(shl, "NoSuchFunctionWrapW") == NULL && GetProcAddress(shl, "Wrap") == NULL);
+    wcscpy(w, L"wrap"); CHECK(pCharUpperWrapW(w) == w && WEQ(w, L"WRAP"));
+    {
+        HANDLE f = pCreateFileWrapW(L"shl_wrap.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE); CloseHandle(f);
+        CHECK(pLongPathWrapA("shl_wrap.txt", a, MAX_PATH) == 12 && DeleteFileA("shl_wrap.txt"));
+        HMENU m = CreatePopupMenu(); AppendMenuA(m, MF_STRING, 5, "x");
+        CHECK(pDeleteMenuWrap(m, 5, MF_BYCOMMAND) && GetMenuItemCount(m) == 0 && !pDeleteMenuWrap(m, 5, MF_BYCOMMAND)); DestroyMenu(m);
+    }
+
+    /* SHAllocShared / SHLockShared / SHUnlockShared / SHFreeShared / SHMapHandle */
+    {
+        DWORD v = 0x12345678, *p;
+        HANDLE h = pAlloc(&v, 4, pid), h2;
+        CHECK(h != NULL && (p = pLock(h, pid)) && *p == 0x12345678);
+        *p = 0x12345679; CHECK(pUnlock(p));
+        CHECK((p = pLock(h, pid)) && *p == 0x12345679 && pUnlock(p) && !pUnlock(NULL));
+        SetLastError(0xdeadbeef); CHECK(pMap(NULL, pid, pid, 0, 0) == NULL && GetLastError() == 0xdeadbeef);
+        h2 = pMap(h, pid, pid, 0, DUPLICATE_SAME_ACCESS);
+        CHECK(h2 && h2 != h && (p = pLock(h2, pid)) && *p == 0x12345679 && pUnlock(p) && pFree(h2, pid));
+        CHECK(pFree(h, pid) && pFree(NULL, pid) && pLock(NULL, pid) == NULL);
+        h = pAlloc(NULL, 10, pid); CHECK(h && (p = pLock(h, pid)) != NULL && pUnlock(p) && pFree(h, pid));
+    }
+
+    /* SHInterlockedCompareExchange */
+    {
+        void *x = (void *)1;
+        CHECK(pCmpXchg(&x, (void *)2, (void *)1) == (void *)1 && x == (void *)2 && pCmpXchg(&x, (void *)3, (void *)1) == (void *)2 && x == (void *)2);
+    }
+
+    /* global counters */
+    {
+        HANDLE c = pCounterNamed(L"TitaniaShlCounter", 5), c2;
+        CHECK(c && pCounterGet(c) == 5 && pCounterInc(c) == 6 && pCounterGet(c) == 6 && pCounterDec(c) == 5);
+        c2 = pCounterNamed(L"TitaniaShlCounter", 0); CHECK(c2 && pCounterGet(c2) == 5);   /* the same named counter */
+        CloseHandle(c2); CloseHandle(c);
+        c = pCounterNamed(NULL, 0); CHECK(c && pCounterGet(c) == 0 && pCounterDec(c) == 0); CloseHandle(c);
+    }
+
+    /* SHCreateThread: the sync callback runs before it returns */
+    {
+        int v = 0; thread_order = 0;
+        CHECK(pCreateThread(thread_proc, &v, 0, sync_cb) && v >= 1 && thread_order >= 1);
+        for (int i = 0; i < 200 && v != 11; i++) Sleep(5);
+        CHECK(v == 11 && thread_order == 2);
+        HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL); DWORD_PTR id = 7;
+        CHECK(pQueueWork(work_item, e, 0, 0, &id, NULL, 0) && id == 0 && WaitForSingleObject(e, 5000) == WAIT_OBJECT_0);
+        CloseHandle(e);
+    }
+
+    /* Windows directory, environment, accept languages, ESC */
+    {
+        WCHAR ref[MAX_PATH]; GetSystemWindowsDirectoryW(ref, MAX_PATH);
+        CHECK(pSysWinDir(w, MAX_PATH) == wcslen(ref) && WEQ(w, ref));
+        SetEnvironmentVariableA("TT_SHL_X", "val");
+        CHECK(pExpandA("a%TT_SHL_X%b", a, MAX_PATH) == 6 && !strcmp(a, "avalb"));
+        CHECK(pExpandUserW(NULL, L"%TT_SHL_X%", w, MAX_PATH) == 4 && WEQ(w, L"val"));
+        SetLastError(0xdeadbeef); CHECK(pExpandUserW((HANDLE)0x44, L"%TT_SHL_X%", w, MAX_PATH) == 0 && GetLastError() == ERROR_NOT_SUPPORTED);
+        n = MAX_PATH; CHECK(pAcceptA(a, &n) == S_OK && n == strlen(a) && n > 0);
+        n = 1; CHECK(pAcceptA(a, &n) == HRESULT_FROM_WIN32(ERROR_MORE_DATA) && n == 1 && !a[0]);
+        n = 9; CHECK(pAcceptA(NULL, &n) == E_INVALIDARG && n == 0 && pAcceptA(a, NULL) == E_INVALIDARG);
+        CHECK(!pESC());
+    }
+
+    /* FDSA: grows into its own buffer, Destroy then reports it */
+    {
+        struct { DWORD num_items; void *mem; DWORD blocks_alloced; BYTE inc, block_size, flags; } info;
+        char mem[20];
+        CHECK(pFdsaInit(5, 0, &info, mem, 4) && info.inc == 1 && info.blocks_alloced == 4 && info.mem == mem && !info.flags);
+        CHECK(pFdsaInsert(&info, 99, "bbbbb") == 0 && pFdsaInsert(&info, 0, "aaaaa") == 0 && pFdsaInsert(&info, 2, "ccccc") == 2 && pFdsaInsert(&info, 9, "ddddd") == 3);
+        CHECK(info.mem == mem && pFdsaInsert(&info, 1, "xxxxx") == 1 && info.mem != mem && info.flags == 1 && info.blocks_alloced == 5);
+        CHECK(!memcmp(info.mem, "aaaaaxxxxxbbbbbcccccddddd", 25) && pFdsaDelete(&info, 1) && !memcmp(info.mem, "aaaaabbbbbcccccddddd", 20));
+        CHECK(!pFdsaDelete(&info, 4) && info.num_items == 4 && !pFdsaDestroy(&info));
+        CHECK(pFdsaInit(5, 2, &info, mem, 4) && pFdsaDestroy(&info));
+    }
+
+    /* SHSetWindowBits */
+    {
+        HWND h = CreateWindowExA(0, "STATIC", "", WS_POPUP | WS_BORDER, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        LONG old = GetWindowLongA(h, GWL_STYLE);
+        CHECK(pSetBits(h, GWL_STYLE, WS_BORDER | WS_TABSTOP, WS_TABSTOP) == old);
+        CHECK((GetWindowLongA(h, GWL_STYLE) & (WS_BORDER | WS_TABSTOP)) == WS_TABSTOP && (GetWindowLongA(h, GWL_STYLE) & WS_POPUP));
+        CHECK(pSetBits(NULL, GWL_STYLE, 1, 1) == 0);
+        DestroyWindow(h);
     }
 }
 
@@ -1223,6 +1351,7 @@ int main(void)
     test_reg_helpers();
     test_url_family();
     test_streams_and_com();
+    test_misc_helpers();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }
