@@ -341,6 +341,86 @@ static void test_file_resources(void)
     DeleteFileW(path);
 }
 
+/* ------------------------------------------------------------------ enumeration */
+
+struct enum_log { int n, stop_after; ENUMLOGFONTEXW elf[256]; NEWTEXTMETRICEXW ntm[256]; DWORD type[256]; };
+static int CALLBACK log_cb(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM l)
+{
+    struct enum_log *e = (struct enum_log *)l;
+    if (e->n < 256) { e->elf[e->n] = *(const ENUMLOGFONTEXW *)lf; e->ntm[e->n] = *(const NEWTEXTMETRICEXW *)tm; e->type[e->n] = type; }
+    e->n++;
+    return !e->stop_after || e->n < e->stop_after;
+}
+static int enum_ex(HDC dc, const WCHAR *face, BYTE charset, struct enum_log *e, int *ret)
+{
+    LOGFONTW lf = { 0 }; lf.lfCharSet = charset; if (face) lstrcpynW(lf.lfFaceName, face, LF_FACESIZE);
+    e->n = 0;
+    *ret = EnumFontFamiliesExW(dc, &lf, (FONTENUMPROCW)log_cb, (LPARAM)e, 0);
+    return e->n;
+}
+static struct enum_log elog;
+static int CALLBACK a_cb(const LOGFONTA *lf, const TEXTMETRICA *tm, DWORD type, LPARAM l) { (void)tm; (void)type; if (!strcmp(lf->lfFaceName, "Arial")) (*(int *)l)++; return 1; }
+static void test_enum(void)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    int ret;
+    /* a core Windows family: every style, once per charset, real metrics at the 32 ppem cell */
+    int all = enum_ex(dc, L"Arial", DEFAULT_CHARSET, &elog, &ret);
+    CHECK(ret == 1 && all > 0);
+    int bold = -1, regular = -1, cyr = 0;
+    for (int i = 0; i < all && i < 256; i++) {
+        ENUMLOGFONTEXW *e = &elog.elf[i]; NEWTEXTMETRICW *t = &elog.ntm[i].ntmTm;
+        CHECK(!lstrcmpW(e->elfLogFont.lfFaceName, L"Arial") && (elog.type[i] & TRUETYPE_FONTTYPE));
+        CHECK(t->tmHeight > 20 && t->tmHeight < 60 && t->tmAscent + t->tmDescent == t->tmHeight && e->elfLogFont.lfHeight == t->tmHeight);
+        CHECK(t->ntmSizeEM >= 256 && t->ntmCellHeight >= t->ntmSizeEM && t->ntmAvgWidth > 0 && t->tmAveCharWidth > 0);
+        CHECK(e->elfLogFont.lfCharSet == t->tmCharSet && e->elfScript[0]);
+        CHECK((t->tmPitchAndFamily & 0xF0) == FF_SWISS && (t->tmPitchAndFamily & TMPF_TRUETYPE));
+        if (t->tmWeight >= FW_BOLD && !t->tmItalic && (t->ntmFlags & NTM_BOLD)) bold = i;
+        if (regular < 0 && t->tmWeight < FW_BOLD && !t->tmItalic && (t->ntmFlags & NTM_REGULAR)) regular = i;
+        if (t->tmCharSet == RUSSIAN_CHARSET) { cyr++; CHECK(!lstrcmpW(e->elfScript, L"Cyrillic")); }
+    }
+    CHECK(regular >= 0 && bold >= 0);
+    CHECK(regular >= 0 && !lstrcmpW(elog.elf[regular].elfScript, L"Western") && elog.elf[regular].elfLogFont.lfCharSet == ANSI_CHARSET);
+    /* one charset: only those entries */
+    int ansi = enum_ex(dc, L"Arial", ANSI_CHARSET, &elog, &ret);
+    CHECK(ansi > 0 && ansi < all);
+    for (int i = 0; i < ansi && i < 256; i++) CHECK(elog.elf[i].elfLogFont.lfCharSet == ANSI_CHARSET);
+    if (cyr) CHECK(enum_ex(dc, L"Arial", RUSSIAN_CHARSET, &elog, &ret) == cyr);
+    /* an installed family under its own name: all styles of it */
+    WCHAR fam[64], style[64]; realized(L"Arial", FW_NORMAL, fam, style);
+    int inst = enum_ex(dc, fam, DEFAULT_CHARSET, &elog, &ret);
+    CHECK(inst > 0);
+    WCHAR full[64] = { 0 };
+    for (int i = 0; i < inst && i < 256; i++) {
+        CHECK(!lstrcmpW(elog.elf[i].elfLogFont.lfFaceName, fam));
+        if (elog.ntm[i].ntmTm.tmWeight >= FW_BOLD && !elog.ntm[i].ntmTm.tmItalic) lstrcpyW(full, elog.elf[i].elfFullName);
+    }
+    /* a face's full name selects that face only */
+    if (full[0]) {
+        int n = enum_ex(dc, full, DEFAULT_CHARSET, &elog, &ret);
+        CHECK(n > 0);
+        for (int i = 0; i < n && i < 256; i++) CHECK(elog.ntm[i].ntmTm.tmWeight >= FW_BOLD && !lstrcmpW(elog.elf[i].elfFullName, full));
+    }
+    /* no face name: one style per family; EnumFontFamilies: one entry per family */
+    int every = enum_ex(dc, NULL, DEFAULT_CHARSET, &elog, &ret);
+    CHECK(every > 0);
+    elog.n = 0; CHECK(EnumFontFamiliesW(dc, NULL, (FONTENUMPROCW)log_cb, (LPARAM)&elog) == 1);
+    CHECK(elog.n > 0 && elog.n <= every);
+    for (int i = 1; i < elog.n && i < 256; i++) CHECK(lstrcmpiW(elog.elf[i].elfLogFont.lfFaceName, elog.elf[i - 1].elfLogFont.lfFaceName));
+    elog.n = 0; CHECK(EnumFontFamiliesW(dc, L"Arial", (FONTENUMPROCW)log_cb, (LPARAM)&elog) == 1 && elog.n > 0 && elog.n < all);
+    elog.n = 0; CHECK(EnumFontFamiliesW(dc, L"", (FONTENUMPROCW)log_cb, (LPARAM)&elog) == 1 && elog.n == 0);
+    /* the callback stops it and its result is returned */
+    elog.stop_after = 1; CHECK(enum_ex(dc, L"Arial", DEFAULT_CHARSET, &elog, &ret) == 1 && ret == 0); elog.stop_after = 0;
+    /* no such family; no DC (bug: enumerated anyway) */
+    CHECK(enum_ex(dc, L"No Such Font Family Qx", DEFAULT_CHARSET, &elog, &ret) == 0 && ret == 1);
+    CHECK(enum_ex((HDC)(UINT_PTR)0x1234, L"Arial", DEFAULT_CHARSET, &elog, &ret) == 0 && ret == 0);
+    /* ANSI */
+    { LOGFONTA lf = { 0 }; lf.lfCharSet = ANSI_CHARSET; strcpy(lf.lfFaceName, "Arial"); int n = 0;
+      CHECK(EnumFontFamiliesExA(dc, &lf, (FONTENUMPROCA)a_cb, (LPARAM)&n, 0) == 1 && n == ansi);
+      n = 0; CHECK(EnumFontsA(dc, "Arial", (FONTENUMPROCA)a_cb, (LPARAM)&n) == 1 && n > 0); }
+    DeleteDC(dc);
+}
+
 /* ------------------------------------------------------------------ benchmark */
 
 static double now_ns(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e9 / f.QuadPart; }
@@ -412,6 +492,7 @@ int main(int argc, char **argv)
     test_glyph_metrics();
     test_mem_resources();
     test_file_resources();
+    test_enum();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);
     return fails != 0;
 }
