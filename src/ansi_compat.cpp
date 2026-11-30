@@ -2,7 +2,7 @@
  * ANSI entry points and small Win32 pieces that MFC programs import (4Classic's TClient left
  * these as unresolved import stubs): user32 character tests and case mapping, GetKeyNameTextA,
  * SetClassLong(Ptr)A, accelerator tables, tabbed text, SendNotifyMessageA, DDE lParam packing,
- * context help ids, GrayString, DrawState, WinHelp; kernel32 GlobalFlags/LocalFlags,
+ * context help ids, GrayString, DrawState, WinHelp; kernel32
  * GetShortPathNameA; shell32 SHGetFileInfoA, SHAddToRecentDocs; shlwapi
  * StrFormatKBSizeA; uxtheme GetThemeSysColor; winspool printers (none exist).
  *
@@ -283,13 +283,6 @@ static WINAPI BOOL tt_DrawStateA(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, W
 
 /* ------------------------------------------------------------------ kernel32, advapi32 */
 
-/* global memory is always fixed here: no lock count, never discarded */
-static WINAPI UINT tt_GlobalFlags(HANDLE h)
-{
-    if (!h) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return 0x8000; /* GMEM_INVALID_HANDLE */ }
-    return 0;
-}
-static WINAPI UINT tt_LocalFlags(HANDLE h) { if (!h) { tt_set_last_error(6); return 0x8000; /* LMEM_INVALID_HANDLE */ } return 0; }
 static WINAPI DWORD tt_GetShortPathNameA(LPCSTR s, LPSTR d, DWORD n)
 {
     if (!s) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
@@ -354,7 +347,7 @@ TT_EXPORTS("user32", ansi_compat_user,
     TT_X(CreateAcceleratorTableA), TT_X(CopyAcceleratorTableA), TT_X(PackDDElParam), TT_X(UnpackDDElParam), TT_X(FreeDDElParam),
     TT_X(ReuseDDElParam), TT_X(SetWindowContextHelpId), TT_X(GetWindowContextHelpId), TT_X(WinHelpW), TT_X(WinHelpA),
     TT_X(TabbedTextOutA), TT_X(GetTabbedTextExtentA), TT_X(GrayStringW), TT_X(GrayStringA), TT_X(DrawStateW), TT_X(DrawStateA))
-TT_EXPORTS("kernel32", ansi_compat_k32, TT_X(GlobalFlags), TT_X(LocalFlags), TT_X(GetShortPathNameA))
+TT_EXPORTS("kernel32", ansi_compat_k32, TT_X(GetShortPathNameA))
 TT_EXPORTS("shell32", ansi_compat_shell, TT_X(SHGetFileInfoA), TT_X(SHAddToRecentDocs))
 TT_EXPORTS("shlwapi", ansi_compat_shlwapi, TT_X(StrFormatKBSizeA))
 TT_EXPORTS("uxtheme", ansi_compat_uxtheme, TT_X(GetThemeSysColor))

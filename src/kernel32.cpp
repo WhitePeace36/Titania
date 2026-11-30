@@ -486,11 +486,25 @@ static inline size_t heap_magic(const void *user) { return (size_t)0x48434C4E544
 
 static inline void *heap_alloc(size_t n, bool zero)
 {
+    if (__builtin_expect(n > (size_t)-1 - 16, 0)) return NULL;   /* (bug: n + 16 wrapped: a tiny block of "size" n) */
     size_t *p = (size_t *)(zero ? calloc(1, n + 16) : malloc(n + 16));
     if (!p) return NULL;
     p[0] = n; p[1] = heap_magic(p + 2);
     return p + 2;
 }
+/* tt_peek_word: read one word that may not be mapped; false instead of a fault. The handles a
+ * program passes to LocalFree, GlobalSize, HeapValidate & co. may be anything, and Windows fails
+ * those calls instead of crashing. No cost when the read succeeds: the fault handlers (seh.cpp,
+ * seh32.cpp) resume a fault at tt_peek_fault in tt_peek_fixup. */
+__asm__(".pushsection .text\n.globl tt_peek_word\n.type tt_peek_word,@function\n.globl tt_peek_fault\n.globl tt_peek_fixup\n"
+        "tt_peek_word:\n"
+#ifdef __x86_64__
+        "tt_peek_fault:\n    movq (%rdi), %rax\n    movq %rax, (%rsi)\n    movl $1, %eax\n    ret\n"
+#else
+        "    movl 4(%esp), %eax\n"
+        "tt_peek_fault:\n    movl (%eax), %eax\n    movl 8(%esp), %edx\n    movl %eax, (%edx)\n    movl $1, %eax\n    ret\n"
+#endif
+        "tt_peek_fixup:\n    xorl %eax, %eax\n    ret\n.size tt_peek_word,.-tt_peek_word\n.popsection\n");
 static inline size_t *heap_hdr(void *p) { return (size_t *)p - 2; }
 static inline bool heap_owned(const void *p) { return ((const size_t *)p)[-1] == heap_magic(p); }
 void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
@@ -517,6 +531,15 @@ size_t tt_heap_size(const void *p)
     if (!p) return 0;
     return heap_owned(p) ? ((const size_t *)p)[-2] : malloc_usable_size((void *)p);
 }
+/* resize one of our blocks without moving it: shrinking always works, growing while glibc's
+ * chunk has room (HEAP_REALLOC_IN_PLACE_ONLY; LocalReAlloc of a fixed or locked block) */
+bool tt_heap_resize_in_place(void *p, size_t n)
+{
+    if (!p || !heap_owned(p) || n > (size_t)-1 - 16) return false;
+    if (n > heap_hdr(p)[0] && n + 16 > malloc_usable_size(heap_hdr(p))) return false;
+    heap_hdr(p)[0] = n;
+    return true;
+}
 void *tt_heap_realloc(void *p, size_t n, bool zero_new)
 {
     if (!p) return heap_alloc(n, zero_new);
@@ -526,6 +549,7 @@ void *tt_heap_realloc(void *p, size_t n, bool zero_new)
         if (q) { memcpy(q, p, old < n ? old : n); free(p); }
         return q;
     }
+    if (__builtin_expect(n > (size_t)-1 - 16, 0)) return NULL;
     size_t old = heap_hdr(p)[0];
     size_t *q = (size_t *)realloc(heap_hdr(p), n + 16);
     if (!q) return NULL;
@@ -546,14 +570,16 @@ static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
     (void)h;
     if (!p) return tt_HeapAlloc(h, flags, n);
     if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
-        if (heap_owned(p) && n <= heap_hdr(p)[0]) { heap_hdr(p)[0] = n; return p; }
+        size_t old = heap_owned(p) ? heap_hdr(p)[0] : 0;
+        if (tt_heap_resize_in_place(p, n)) { if ((flags & HEAP_ZERO_MEMORY) && n > old) memset((uint8_t *)p + old, 0, n - old); return p; }
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
     void *q = tt_heap_realloc(p, n, flags & HEAP_ZERO_MEMORY);
     if (!q) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return q;
 }
-static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; return !p || heap_owned(p); }
+/* HeapValidate: the whole heap (NULL), or one block: FALSE for anything that is not one, unmapped addresses included */
+static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p) { (void)h; (void)f; size_t w; return !p || (((uintptr_t)p & (sizeof(void *) - 1)) == 0 && tt_peek_word((const size_t *)p - 1, &w) && w == heap_magic(p)); }
 static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l) { (void)h; (void)c; (void)i; (void)l; return TRUE; }
 static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f) { (void)h; (void)f; malloc_trim(0); return 1 << 20; }
 static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs) { if (n) hs[0] = PROCESS_HEAP; return 1; }
@@ -564,19 +590,364 @@ static WINAPI BOOLEAN tt_RtlFreeHeap(HANDLE h, ULONG f, void *p) { return (BOOLE
 static WINAPI void *tt_RtlReAllocateHeap(HANDLE h, ULONG f, void *p, SIZE_T n) { return tt_HeapReAlloc(h, f, p, n); }
 static WINAPI SIZE_T tt_RtlSizeHeap(HANDLE h, ULONG f, const void *p) { return tt_HeapSize(h, f, p); }
 
-static WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n) { return heap_alloc(n, f & 0x40); }
-static WINAPI void *tt_LocalFree(void *p) { if (tt_heap_free_checked(p)) return NULL; tt_set_last_error(ERROR_INVALID_HANDLE); return p; }
+/* ---- LocalAlloc / GlobalAlloc: fixed blocks and moveable handles (one implementation, as on Windows,
+ * where Global* forwards to Local*). A fixed block's handle is its pointer. A moveable block
+ * (LMEM_MOVEABLE) gets an entry in a handle table: the handle is the address of the entry's pointer
+ * field, so it is never aligned like a heap pointer (handle % (2 * sizeof(void *)) == sizeof(void *),
+ * the layout programs see on Windows and Wine's kernelbase/memory.c). The entry holds the lock count,
+ * the flags and the block, which may move in LocalReAlloc while the handle keeps its value; a
+ * zero-sized moveable block is "discarded" (no memory, LocalLock fails with ERROR_DISCARDED).
+ * Handles are validated against the table, so a freed or invented handle fails with
+ * ERROR_INVALID_HANDLE instead of touching memory; freed entries are reused only after every fresh
+ * one has been handed out, and then oldest first, so a stale handle stays invalid as long as possible. */
+#define LMEM_MOVEABLE_ 0x0002
+#define LMEM_ZEROINIT_ 0x0040
+#define LMEM_MODIFY_ 0x0080
+#define LMEM_DISCARDABLE_ 0x0F00
+#define GMEM_DISCARDABLE_ 0x0100
+#define GMEM_DDESHARE_ 0x2000
+#define GMEM_DISCARDED_ 0x4000
+#define GMEM_INVALID_HANDLE_ 0x8000
+#define ERROR_NOT_LOCKED_ 158
+#define ERROR_DISCARDED_ 157
+enum { MEM_USED = 1, MEM_MOVEABLE = 2, MEM_DISCARDABLE = 4, MEM_DISCARDED = 8, MEM_DDESHARE = 0x8000 };
+struct mem_entry {
+    union { struct { uint16_t flags; uint8_t lock; }; mem_entry *next_free; };   /* a free entry's link is aligned: MEM_USED clear */
+    void *ptr;
+};
+static_assert(sizeof(mem_entry) == 2 * sizeof(void *), "handles rely on the entry layout");
+#define MEM_HANDLES ((size_t)0x10000)   /* as many as Windows has: the next LocalAlloc fails */
+static mem_entry *mem_entries, *mem_fresh, *mem_free_head, *mem_free_tail;   /* guarded by mem_handle_lock */
+static pthread_mutex_t mem_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline void mem_handles_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_handle_lock); }
+static inline void mem_handles_leave(void) { pthread_mutex_unlock(&mem_handle_lock); tt_nosuspend_leave(); }
+
+/* could h be a moveable handle (by its alignment)? Fixed pointers never are. */
+static inline bool mem_handle_shaped(const void *h) { return ((uintptr_t)h & (2 * sizeof(void *) - 1)) == sizeof(void *); }
+/* or a fixed block's pointer? (anything else is neither) */
+static inline bool mem_ptr_shaped(const void *h) { return ((uintptr_t)h & (2 * sizeof(void *) - 1)) == 0; }
+/* the entry of a valid moveable handle, else NULL; call with the lock held */
+static inline mem_entry *mem_from_handle(const void *h)
+{
+    if (!mem_handle_shaped(h)) return NULL;
+    mem_entry *m = (mem_entry *)((char *)h - offsetof(mem_entry, ptr));
+    mem_entry *base = mem_entries;
+    if (!base || m < base || m >= mem_fresh) return NULL;
+    return (m->flags & MEM_USED) ? m : NULL;
+}
+/* a fixed block: one of ours (the header vouches for it), or a plausible glibc block as
+ * tt_heap_free_checked accepts; anything else is not a handle */
+static inline bool mem_fixed_valid(const void *p)
+{
+    size_t w;
+    if (!mem_ptr_shaped(p) || (uintptr_t)p < 0x10000 || !tt_peek_word((const size_t *)p - 1, &w)) return false;
+    if (w == heap_magic(p)) return true;
+    size_t sz = w & ~(size_t)7;
+    return !((uintptr_t)p & 15) && sz >= 32 && (uint64_t)sz <= ((uint64_t)1 << 40);
+}
+/* block -> entry, for LocalHandle/GlobalHandle (windowsx.h's GlobalUnlockPtr/GlobalFreePtr call it
+ * every time): open addressing with linear probing, at most half full (65536 entries in 131072
+ * slots), deletion by shifting the cluster back. Entries are told apart by identity: two may name
+ * the same address after a program freed a moveable block's memory behind its handle's back. */
+#define MEM_HASH_SLOTS ((size_t)2 * MEM_HANDLES)
+static mem_entry *mem_hash[MEM_HASH_SLOTS];
+static inline size_t mem_hash_of(const void *p) { return (size_t)((((uint64_t)(uintptr_t)p >> 3) * 0x9E3779B97F4A7C15ull) >> 47) & (MEM_HASH_SLOTS - 1); }
+static void mem_hash_insert(mem_entry *m)
+{
+    size_t i = mem_hash_of(m->ptr);
+    while (mem_hash[i]) i = (i + 1) & (MEM_HASH_SLOTS - 1);
+    mem_hash[i] = m;
+}
+static void mem_hash_remove(mem_entry *m)
+{
+    size_t i = mem_hash_of(m->ptr);
+    while (mem_hash[i] != m) { if (!mem_hash[i]) return; i = (i + 1) & (MEM_HASH_SLOTS - 1); }
+    for (size_t j = i;;) {
+        j = (j + 1) & (MEM_HASH_SLOTS - 1);
+        if (!mem_hash[j]) break;
+        size_t k = mem_hash_of(mem_hash[j]->ptr);   /* stays when its home slot lies in (i, j] */
+        if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) continue;
+        mem_hash[i] = mem_hash[j]; i = j;
+    }
+    mem_hash[i] = NULL;
+}
+static mem_entry *mem_hash_find(const void *p)
+{
+    for (size_t i = mem_hash_of(p); mem_hash[i]; i = (i + 1) & (MEM_HASH_SLOTS - 1))
+        if (mem_hash[i]->ptr == p) return mem_hash[i];
+    return NULL;
+}
+/* the block of an entry changes (NULL: none): every write of ptr goes through here */
+static inline void mem_set_ptr(mem_entry *m, void *p)
+{
+    if (m->ptr == p) return;
+    if (m->ptr) mem_hash_remove(m);
+    m->ptr = p;
+    if (p) mem_hash_insert(m);
+}
+static mem_entry *mem_entry_new(void)
+{
+    if (!mem_entries) {
+        void *t = mmap(NULL, MEM_HANDLES * sizeof(mem_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (t == MAP_FAILED) return NULL;
+        mem_fresh = (mem_entry *)t;
+        __atomic_store_n(&mem_entries, (mem_entry *)t, __ATOMIC_RELEASE);
+    }
+    mem_entry *m;
+    if (mem_fresh < mem_entries + MEM_HANDLES) m = mem_fresh++;
+    else if ((m = mem_free_head)) { mem_free_head = m->next_free; if (!mem_free_head) mem_free_tail = NULL; }
+    else return NULL;
+    m->next_free = NULL;
+    m->flags = MEM_USED | MEM_MOVEABLE; m->lock = 0; m->ptr = NULL;
+    return m;
+}
+static void mem_entry_release(mem_entry *m)
+{
+    mem_set_ptr(m, NULL);
+    m->next_free = NULL;   /* clears MEM_USED */
+    if (mem_free_tail) mem_free_tail->next_free = m; else mem_free_head = m;
+    mem_free_tail = m;
+}
+static inline void *mem_handle_of(mem_entry *m) { return &m->ptr; }
+
+static WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n)
+{
+    if (!(f & LMEM_MOVEABLE_)) {
+        void *p = heap_alloc(n, f & LMEM_ZEROINIT_);
+        if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return p;
+    }
+    void *p = NULL;
+    if (n && !(p = heap_alloc(n, f & LMEM_ZEROINIT_))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    mem_handles_enter();
+    mem_entry *m = mem_entry_new();
+    if (m) {
+        if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE;
+        if (!n) m->flags |= MEM_DISCARDED;
+        mem_set_ptr(m, p);
+    }
+    mem_handles_leave();
+    if (!m) { if (p) tt_heap_free(p); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    return mem_handle_of(m);
+}
+static WINAPI void *tt_LocalFree(void *h)
+{
+    if (!h) return NULL;
+    if (mem_handle_shaped(h)) {
+        mem_handles_enter();
+        mem_entry *m = mem_from_handle(h);
+        void *p = m ? m->ptr : NULL;
+        if (m) mem_entry_release(m);
+        mem_handles_leave();
+        if (m) { if (p) tt_heap_free(p); return NULL; }
+    } else {
+        size_t w;
+        if (mem_fixed_valid(h) && tt_heap_free_checked(h)) return NULL;
+        /* a pointer to nowhere is ERROR_NOACCESS on Windows */
+        if (mem_ptr_shaped(h) && !tt_peek_word((const size_t *)h - 1, &w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return h; }
+    }
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return h;
+}
 void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
-static WINAPI void *tt_LocalReAlloc(void *p, SIZE_T n, UINT f) { return tt_HeapReAlloc(PROCESS_HEAP, (f & 0x40) ? HEAP_ZERO_MEMORY : 0, p, n); }
-static WINAPI SIZE_T tt_LocalSize(void *p) { return tt_heap_size(p); }
-static WINAPI void *tt_LocalLock(void *p) { return p; }
-static WINAPI BOOL tt_LocalUnlock(void *p) { (void)p; return TRUE; }
-static WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n) { return heap_alloc(n, f & 0x40); }
-static WINAPI void *tt_GlobalFree(void *p) { if (tt_heap_free_checked(p)) return NULL; tt_set_last_error(ERROR_INVALID_HANDLE); return p; }
-static WINAPI void *tt_GlobalReAlloc(void *p, SIZE_T n, UINT f) { return tt_LocalReAlloc(p, n, f); }
-static WINAPI SIZE_T tt_GlobalSize(void *p) { return tt_heap_size(p); }
-static WINAPI void *tt_GlobalLock(void *p) { return p; }
-static WINAPI BOOL tt_GlobalUnlock(void *p) { (void)p; return TRUE; }
+/* the block of a handle, locked (LocalLock): a fixed block is its own pointer */
+static WINAPI void *tt_LocalLock(void *h)
+{
+    if (!h) return NULL;
+    if (mem_ptr_shaped(h)) {   /* a pointer is returned when there is memory behind it (Windows probes it) */
+        size_t w;
+        return tt_peek_word((const size_t *)h, &w) ? h : NULL;
+    }
+    void *p = NULL;
+    mem_handles_enter();
+    mem_entry *m = mem_from_handle(h);
+    DWORD err = 0;
+    if (!m) err = ERROR_INVALID_HANDLE;
+    else if (!(p = m->ptr)) err = ERROR_DISCARDED_;
+    else if (m->lock < 0xFF) m->lock++;   /* the count saturates at GMEM_LOCKCOUNT */
+    mem_handles_leave();
+    if (err) tt_set_last_error(err);
+    return p;
+}
+/* LocalUnlock: TRUE while the block is still locked; FALSE with NO_ERROR when this was the last
+ * lock, with ERROR_NOT_LOCKED when there was none (and for a fixed block) */
+static WINAPI BOOL tt_LocalUnlock(void *h)
+{
+    if (mem_ptr_shaped(h)) { tt_set_last_error(ERROR_NOT_LOCKED_); return FALSE; }
+    BOOL ret = FALSE; DWORD err;
+    mem_handles_enter();
+    mem_entry *m = mem_from_handle(h);
+    if (!m) err = ERROR_INVALID_HANDLE;
+    else if (!m->lock) err = ERROR_NOT_LOCKED_;
+    else { ret = --m->lock != 0; err = 0; }
+    mem_handles_leave();
+    if (!ret) tt_set_last_error(err);
+    return ret;
+}
+static WINAPI SIZE_T tt_LocalSize(void *h)
+{
+    if (mem_handle_shaped(h)) {
+        mem_handles_enter();
+        mem_entry *m = mem_from_handle(h);
+        SIZE_T n = m && m->ptr ? tt_heap_size(m->ptr) : 0;
+        mem_handles_leave();
+        if (m) return n;
+    } else if (mem_fixed_valid(h)) return tt_heap_size(h);
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return 0;
+}
+/* LocalReAlloc. LMEM_MODIFY only changes the flags (a moveable block can become discardable).
+ * Otherwise an unlocked moveable block moves freely and keeps its handle; a locked one stays
+ * where its lock holders see it unless LMEM_MOVEABLE allows the move (ERROR_NOT_ENOUGH_MEMORY when
+ * it cannot grow in place). Size 0 with LMEM_MOVEABLE discards an unlocked block.
+ * A fixed block without LMEM_MOVEABLE is resized in place where possible. Windows fails the call
+ * when it is not; its heap can often extend a block where glibc's cannot, so here the block moves
+ * instead and the new pointer is returned (a program that works on Windows uses the return value;
+ * failing would break the ones Windows happens to serve in place). */
+static void *mem_block_realloc(void *p, size_t n, bool zero, bool in_place)
+{
+    if (!in_place) return tt_heap_realloc(p, n, zero);
+    size_t old = heap_owned(p) ? heap_hdr(p)[0] : 0;
+    if (!tt_heap_resize_in_place(p, n)) return NULL;
+    if (zero && n > old) memset((uint8_t *)p + old, 0, n - old);
+    return p;
+}
+static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
+{
+    void *ret = NULL; DWORD err = 0;
+    bool zero = f & LMEM_ZEROINIT_;
+    if (mem_handle_shaped(h)) {
+        mem_handles_enter();
+        mem_entry *m = mem_from_handle(h);
+        if (!m) err = ERROR_INVALID_HANDLE;
+        else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
+        else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
+        else if (n) {
+            void *p = m->ptr ? mem_block_realloc(m->ptr, n, zero, m->lock && !(f & LMEM_MOVEABLE_)) : heap_alloc(n, zero);
+            if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
+            else { mem_set_ptr(m, p); m->flags &= ~MEM_DISCARDED; ret = h; }
+        } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
+            void *old = m->ptr;
+            mem_set_ptr(m, NULL); m->flags |= MEM_DISCARDED; ret = h;
+            if (old) tt_heap_free(old);
+        } else err = ERROR_INVALID_PARAMETER;
+        mem_handles_leave();
+    } else if (!mem_fixed_valid(h)) err = ERROR_INVALID_HANDLE;
+    else if (f & LMEM_MODIFY_) ret = h;
+    else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
+    else if (!(ret = mem_block_realloc(h, n, zero, true)) && !(ret = mem_block_realloc(h, n, zero, false))) err = ERROR_NOT_ENOUGH_MEMORY;
+    if (!ret) tt_set_last_error(err);
+    return ret;
+}
+/* LocalFlags / GlobalFlags: the lock count and the discard state of a moveable handle, 0 for a
+ * fixed block */
+static UINT mem_flags(void *h)
+{
+    if (!mem_handle_shaped(h)) {
+        if (mem_fixed_valid(h)) return 0;
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return GMEM_INVALID_HANDLE_;
+    }
+    UINT r = GMEM_INVALID_HANDLE_;
+    mem_handles_enter();
+    if (mem_entry *m = mem_from_handle(h)) {
+        r = m->lock;
+        if (m->flags & MEM_DISCARDABLE) r |= GMEM_DISCARDABLE_;
+        if (m->flags & MEM_DISCARDED) r |= GMEM_DISCARDED_;
+        if (m->flags & MEM_DDESHARE) r |= GMEM_DDESHARE_;
+    }
+    mem_handles_leave();
+    if (r == GMEM_INVALID_HANDLE_) tt_set_last_error(ERROR_INVALID_HANDLE);
+    return r;
+}
+static WINAPI UINT tt_GlobalFlags(void *h) { return mem_flags(h); }
+static WINAPI UINT tt_LocalFlags(void *h) { UINT r = mem_flags(h); return r != GMEM_INVALID_HANDLE_ && (r & GMEM_DISCARDABLE_) ? r | LMEM_DISCARDABLE_ : r; }
+/* LocalHandle / GlobalHandle: the handle of a block: the moveable handle whose block starts at p
+ * (looked up in the block hash), else p itself when it is a fixed block */
+static WINAPI void *tt_LocalHandle(const void *p)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    void *h = NULL;
+    if (mem_ptr_shaped(p)) {
+        mem_handles_enter();
+        if (mem_entry *m = mem_hash_find(p)) h = mem_handle_of(m);
+        mem_handles_leave();
+        if (!h && mem_fixed_valid(p)) h = (void *)p;
+    }
+    if (!h) tt_set_last_error(ERROR_INVALID_HANDLE);
+    return h;
+}
+static WINAPI void *tt_GlobalHandle(const void *p) { return tt_LocalHandle(p); }
+/* GlobalAlloc: a fixed block is never empty (LocalAlloc's may be); GMEM_DDESHARE is remembered */
+static WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n)
+{
+    if (!(f & LMEM_MOVEABLE_) && !n) n = 1;
+    void *h = tt_LocalAlloc(f, n);
+    if (h && (f & GMEM_DDESHARE_) && mem_handle_shaped(h)) {
+        mem_handles_enter();
+        if (mem_entry *m = mem_from_handle(h)) m->flags |= MEM_DDESHARE;
+        mem_handles_leave();
+    }
+    return h;
+}
+static WINAPI void *tt_GlobalFree(void *h) { return tt_LocalFree(h); }
+/* GlobalReAlloc: LocalReAlloc, except that a locked block cannot be discarded or made
+ * discardable (NULL, no error set), and GMEM_MODIFY | GMEM_MOVEABLE turns a fixed block into a
+ * moveable one (a new handle for the same memory) */
+static WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
+{
+    if (!(f & LMEM_MODIFY_) && mem_handle_shaped(h)) {
+        mem_handles_enter();
+        mem_entry *m = mem_from_handle(h);
+        bool refuse = m && m->lock && (!n || (f & GMEM_DISCARDABLE_));
+        mem_handles_leave();
+        if (refuse) return NULL;
+    }
+    if (!(h = tt_LocalReAlloc(h, n, f))) return NULL;
+    if ((f & (LMEM_MOVEABLE_ | LMEM_MODIFY_)) == (LMEM_MOVEABLE_ | LMEM_MODIFY_) && !mem_handle_shaped(h)) {
+        mem_handles_enter();
+        mem_entry *m = mem_entry_new();
+        if (m) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; mem_set_ptr(m, h); }
+        mem_handles_leave();
+        if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        h = mem_handle_of(m);
+    }
+    return h;
+}
+static WINAPI SIZE_T tt_GlobalSize(void *h) { return tt_LocalSize(h); }
+/* GlobalLock of a pointer to nowhere sets ERROR_INVALID_HANDLE (LocalLock leaves the last error alone) */
+static WINAPI void *tt_GlobalLock(void *h) { void *p = tt_LocalLock(h); if (!p && h && mem_ptr_shaped(h)) tt_set_last_error(ERROR_INVALID_HANDLE); return p; }
+/* GlobalUnlock of a fixed block succeeds (LocalUnlock's fails with ERROR_NOT_LOCKED) */
+static WINAPI BOOL tt_GlobalUnlock(void *h) { return mem_ptr_shaped(h) ? TRUE : tt_LocalUnlock(h); }
+static WINAPI void *tt_GlobalWire(void *h) { return tt_GlobalLock(h); }
+static WINAPI BOOL tt_GlobalUnWire(void *h) { return tt_GlobalUnlock(h); }
+static WINAPI void tt_GlobalFix(void *h) { tt_GlobalLock(h); }
+static WINAPI void tt_GlobalUnfix(void *h) { tt_GlobalUnlock(h); }
+/* nothing to compact or shrink in Win32 */
+static WINAPI SIZE_T tt_GlobalCompact(DWORD minfree) { (void)minfree; return 0; }
+static WINAPI SIZE_T tt_LocalCompact(UINT minfree) { (void)minfree; return 0; }
+static WINAPI SIZE_T tt_LocalShrink(void *h, UINT n) { (void)h; (void)n; return 0; }
+/* the same for Titania's own code (ole32's HGLOBAL streams): global memory by handle */
+void *tt_global_alloc(unsigned flags, size_t n) { return tt_GlobalAlloc(flags, n); }
+void *tt_global_realloc(void *h, size_t n, unsigned flags) { return tt_GlobalReAlloc(h, n, flags); }
+void *tt_global_lock(void *h) { return tt_GlobalLock(h); }
+void tt_global_unlock(void *h) { tt_GlobalUnlock(h); }
+void tt_global_free(void *h) { tt_GlobalFree(h); }
+/* its size; false when h is not a handle (freed, invented) */
+bool tt_global_size(void *h, size_t *n)
+{
+    *n = 0;
+    if (mem_handle_shaped(h)) {
+        mem_handles_enter();
+        mem_entry *m = mem_from_handle(h);
+        if (m && m->ptr) *n = tt_heap_size(m->ptr);
+        mem_handles_leave();
+        return m != NULL;
+    }
+    if (!mem_fixed_valid(h)) return false;
+    *n = tt_heap_size(h);
+    return true;
+}
 
 typedef struct { DWORD dwLength, dwMemoryLoad; ULONGLONG ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; } MEMORYSTATUSEX;
 static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m);
@@ -1710,8 +2081,9 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetProcessHeap), TT_X(HeapCreate), TT_X(HeapDestroy), TT_X(HeapAlloc), TT_X(HeapFree), TT_X(HeapSize), TT_X(HeapReAlloc),
     TT_X(HeapValidate), TT_X(HeapSetInformation), TT_X(HeapCompact), TT_X(GetProcessHeaps), TT_X(HeapLock), TT_X(HeapUnlock),
     TT_X(RtlAllocateHeap), TT_X(RtlFreeHeap), TT_X(RtlReAllocateHeap), TT_X(RtlSizeHeap),
-    TT_X(LocalAlloc), TT_X(LocalFree), TT_X(LocalReAlloc), TT_X(LocalSize), TT_X(LocalLock), TT_X(LocalUnlock),
-    TT_X(GlobalAlloc), TT_X(GlobalFree), TT_X(GlobalReAlloc), TT_X(GlobalSize), TT_X(GlobalLock), TT_X(GlobalUnlock),
+    TT_X(LocalAlloc), TT_X(LocalFree), TT_X(LocalReAlloc), TT_X(LocalSize), TT_X(LocalLock), TT_X(LocalUnlock), TT_X(LocalFlags), TT_X(LocalHandle),
+    TT_X(GlobalAlloc), TT_X(GlobalFree), TT_X(GlobalReAlloc), TT_X(GlobalSize), TT_X(GlobalLock), TT_X(GlobalUnlock), TT_X(GlobalFlags), TT_X(GlobalHandle),
+    TT_X(GlobalWire), TT_X(GlobalUnWire), TT_X(GlobalFix), TT_X(GlobalUnfix), TT_X(GlobalCompact), TT_X(LocalCompact), TT_X(LocalShrink),
     TT_X(GlobalMemoryStatusEx), TT_X(GlobalMemoryStatus),
     TT_X(QueryPerformanceCounter), TT_X(QueryPerformanceFrequency), TT_X(GetTickCount), TT_X(GetTickCount64), TT_X(timeGetTime),
     TT_X(GetSystemTimeAsFileTime), TT_X(GetSystemTimePreciseAsFileTime), TT_X(QueryInterruptTime), TT_X(QueryUnbiasedInterruptTime),

@@ -1203,6 +1203,124 @@ static void test_misc_helpers(void)
     }
 }
 
+/* ole32 streams on HGLOBALs (CreateStreamOnHGlobal): the bytes live in the HGLOBAL, which the
+ * stream locks for every access and grows with GlobalReAlloc (Wine's ole32/tests/hglobalstream.c) */
+static void test_hglobal_streams(void)
+{
+    IStream *fs = NULL, *cl = NULL; HGLOBAL h, h2 = NULL; char *p, r[64]; STATSTG st2; ULARGE_INTEGER nsz; LARGE_INTEGER o; ULONG got; void *noise[8]; int i;
+
+    /* bug: CreateStreamOnHGlobal(h, FALSE) kept its bytes elsewhere: the caller's handle never saw the
+     * writes, and GetHGlobalFromStream handed out a second block the stream freed on Release */
+    h = GlobalAlloc(GMEM_MOVEABLE, 4);
+    p = GlobalLock(h); memcpy(p, "abcd", 4); GlobalUnlock(h);
+    CHECK(CreateStreamOnHGlobal(h, FALSE, &fs) == S_OK);
+    CHECK(IStream_Stat(fs, &st2, STATFLAG_NONAME) == S_OK && st2.cbSize.QuadPart == 4);   /* the size is GlobalSize */
+    o.QuadPart = 0; CHECK(IStream_Seek(fs, o, STREAM_SEEK_END, NULL) == S_OK && IStream_Write(fs, "ef", 2, NULL) == S_OK);
+    CHECK(GetHGlobalFromStream(fs, &h2) == S_OK && h2 == h && GlobalSize(h) == 6 && (p = GlobalLock(h)) != NULL && !memcmp(p, "abcdef", 6));
+    p[0] = 'A'; GlobalUnlock(h);   /* and the stream reads the handle */
+    CHECK((GlobalFlags(h) & GMEM_LOCKCOUNT) == 0);   /* the stream holds no lock between calls */
+    /* bug: a short read was S_FALSE; an HGLOBAL stream returns S_OK (SHCreateMemStream's S_FALSE) */
+    got = 0; o.QuadPart = 0; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
+    CHECK(IStream_Read(fs, r, 8, &got) == S_OK && got == 6 && !memcmp(r, "Abcdef", 6));
+    got = 77; CHECK(IStream_Read(fs, r, 8, &got) == S_OK && got == 0);   /* at the end */
+    /* a zero-length write past the end writes nothing and does not grow the stream */
+    o.QuadPart = 100; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL); got = 77;
+    CHECK(IStream_Write(fs, "", 0, &got) == S_OK && got == 0 && GlobalSize(h) == 6);
+    /* bug: growing far moved the block and with it the handle (the caller's dangled). A GMEM_MOVEABLE
+     * handle keeps its value; the data stays and GlobalSize follows */
+    nsz.QuadPart = 0x80000; CHECK(IStream_SetSize(fs, nsz) == S_OK);
+    CHECK(GetHGlobalFromStream(fs, &h2) == S_OK && h2 == h && GlobalSize(h) == 0x80000 && (p = GlobalLock(h)) != NULL && !memcmp(p, "Abcdef", 6) && !p[0x7ffff]);
+    /* the caller's lock does not stop the stream from growing (GlobalReAlloc with GMEM_MOVEABLE) */
+    nsz.QuadPart = 0x100000; CHECK(IStream_SetSize(fs, nsz) == S_OK && GlobalSize(h) == 0x100000);
+    GlobalUnlock(h);
+    nsz.QuadPart = 2; CHECK(IStream_SetSize(fs, nsz) == S_OK && GetHGlobalFromStream(fs, &h2) == S_OK && h2 == h && GlobalSize(h) == 2);
+    /* a clone shares the HGLOBAL and has its own position */
+    CHECK(IStream_Clone(fs, &cl) == S_OK && GetHGlobalFromStream(cl, &h2) == S_OK && h2 == h);
+    o.QuadPart = 2; IStream_Seek(cl, o, STREAM_SEEK_SET, NULL);
+    CHECK(IStream_Write(cl, "cd", 2, &got) == S_OK && got == 2 && GlobalSize(h) == 4);
+    o.QuadPart = 0; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
+    CHECK(IStream_Read(fs, r, 4, &got) == S_OK && got == 4 && !memcmp(r, "Abcd", 4));
+    CHECK(IStream_Release(fs) == 0 && GlobalSize(h) == 4);   /* the clone keeps it alive */
+    CHECK(IStream_Release(cl) == 0);
+    CHECK(GlobalSize(h) == 4 && (p = GlobalLock(h)) != NULL && !memcmp(p, "Abcd", 4));   /* fDeleteOnRelease FALSE: still the caller's */
+    GlobalUnlock(h); CHECK(GlobalFree(h) == NULL);
+
+    /* bug: 8 x 100 bytes with other allocations in between moved the block; GlobalSize(h) on the
+     * caller's handle then crashed */
+    h = GlobalAlloc(GMEM_MOVEABLE, 0);
+    CHECK(CreateStreamOnHGlobal(h, FALSE, &fs) == S_OK);
+    memset(r, 'A', sizeof r);
+    for (i = 0; i < 8; i++) {
+        CHECK(IStream_Write(fs, r, 50, NULL) == S_OK && IStream_Write(fs, r, 50, NULL) == S_OK);
+        noise[i] = HeapAlloc(GetProcessHeap(), 0, 100 * (i + 1));
+    }
+    CHECK(GetHGlobalFromStream(fs, &h2) == S_OK && h2 == h && IStream_Release(fs) == 0);
+    CHECK(GlobalSize(h) == 800 && (p = GlobalLock(h)) != NULL && p[0] == 'A' && p[799] == 'A');
+    GlobalUnlock(h); CHECK(GlobalFree(h) == NULL);
+    for (i = 0; i < 8; i++) HeapFree(GetProcessHeap(), 0, noise[i]);
+
+    /* bug: a stream on an HGLOBAL its owner freed read, and reallocated, whatever lived there next.
+     * Windows (Wine's test_freed_hglobal): reads return nothing, growing fails */
+    h = GlobalAlloc(GMEM_DDESHARE | GMEM_NODISCARD | GMEM_MOVEABLE, 7);
+    p = GlobalLock(h); memcpy(p, "Robert", 7); GlobalUnlock(h);
+    CHECK(CreateStreamOnHGlobal(h, FALSE, &fs) == S_OK);
+    got = 0; CHECK(IStream_Read(fs, r, 32, &got) == S_OK && got == 7 && !strcmp(r, "Robert"));
+    CHECK(GlobalFree(h) == NULL);
+    p = HeapAlloc(GetProcessHeap(), 0, 7); memset(p, 'Z', 7);   /* what the freed block may be reused for */
+    o.QuadPart = 0; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
+    memset(r, 0, sizeof r); got = 77;
+    CHECK(IStream_Read(fs, r, 32, &got) == S_OK && got == 0 && r[0] == 0);
+    nsz.QuadPart = 32; CHECK(IStream_SetSize(fs, nsz) == E_OUTOFMEMORY);
+    got = 77; CHECK(IStream_Write(fs, "0123456789abcdef0123456789abcdef", 32, &got) == E_OUTOFMEMORY && got == 0);
+    CHECK(!memcmp(p, "ZZZZZZZ", 7) && HeapSize(GetProcessHeap(), 0, p) == 7);
+    CHECK(IStream_Release(fs) == 0);
+    HeapFree(GetProcessHeap(), 0, p);
+
+    /* fDeleteOnRelease TRUE frees the caller's handle with the stream */
+    h = GlobalAlloc(GMEM_MOVEABLE, 16);
+    CHECK(CreateStreamOnHGlobal(h, TRUE, &fs) == S_OK && IStream_Release(fs) == 0);
+    SetLastError(0xdeadbeef); CHECK(GlobalSize(h) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* a GMEM_FIXED block works, too; its handle is the pointer, which changes when the block has to move (as on Windows) */
+    h = GlobalAlloc(GMEM_FIXED, 4); memcpy(h, "wxyz", 4);
+    CHECK(CreateStreamOnHGlobal(h, TRUE, &fs) == S_OK);
+    nsz.QuadPart = 0x100000; CHECK(IStream_SetSize(fs, nsz) == S_OK);
+    CHECK(GetHGlobalFromStream(fs, &h2) == S_OK && h2 && GlobalSize(h2) == 0x100000 && !memcmp(GlobalLock(h2), "wxyz", 4) && !((char *)h2)[0xfffff]);
+    CHECK(IStream_Release(fs) == 0);
+
+    /* NULL: a new zero-sized moveable HGLOBAL the stream owns */
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &fs) == S_OK && GetHGlobalFromStream(fs, &h) == S_OK && h && GlobalSize(h) == 0);
+    CHECK(((UINT_PTR)h & (2 * sizeof(void *) - 1)) == sizeof(void *));
+    /* bug: the handle fetched before the writes went stale when the stream grew */
+    for (i = 0; i < 8; i++) { CHECK(IStream_Write(fs, r, 64, NULL) == S_OK); noise[i] = HeapAlloc(GetProcessHeap(), 0, 3000 * (i + 1)); }
+    CHECK(IStream_Write(fs, "xyz", 3, NULL) == S_OK && GetHGlobalFromStream(fs, &h2) == S_OK && h2 == h && GlobalSize(h) == 515);
+    p = GlobalLock(h); CHECK(p && !memcmp(p + 512, "xyz", 3)); GlobalUnlock(h);
+    for (i = 0; i < 8; i++) HeapFree(GetProcessHeap(), 0, noise[i]);
+    /* sizes nothing can hold fail, the stream stays as it was */
+    nsz.QuadPart = (ULONGLONG)1 << 62; CHECK(IStream_SetSize(fs, nsz) == E_OUTOFMEMORY && GlobalSize(h) == 515);
+    o.QuadPart = (LONGLONG)1 << 61; CHECK(IStream_Seek(fs, o, STREAM_SEEK_SET, NULL) == S_OK);
+    got = 77; CHECK(IStream_Write(fs, "x", 1, &got) == E_OUTOFMEMORY && got == 0 && GlobalSize(h) == 515);
+    CHECK(IStream_Release(fs) == 0 && CreateStreamOnHGlobal(NULL, TRUE, NULL) == E_INVALIDARG);
+    SetLastError(0xdeadbeef); CHECK(GlobalSize(h) == 0 && GetLastError() == ERROR_INVALID_HANDLE);   /* freed with the stream */
+
+    /* bug: SHCreateMemStream's buffer aborted the process when it could not grow */
+    fs = SHCreateMemStream((const BYTE *)"hello", 5);
+    nsz.QuadPart = (ULONGLONG)1 << 62; CHECK(fs && IStream_SetSize(fs, nsz) == E_OUTOFMEMORY);
+    o.QuadPart = (LONGLONG)1 << 61; CHECK(IStream_Seek(fs, o, STREAM_SEEK_SET, NULL) == S_OK);
+    got = 77; CHECK(IStream_Write(fs, "x", 1, &got) == E_OUTOFMEMORY && got == 0);
+    o.QuadPart = 0; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
+    CHECK(IStream_Read(fs, r, 8, &got) == S_FALSE && got == 5 && !memcmp(r, "hello", 5));   /* unchanged; short read: S_FALSE */
+    CHECK(IStream_Stat(fs, &st2, STATFLAG_NONAME) == S_OK && st2.cbSize.QuadPart == 5);
+    /* growing in steps keeps the contents and zeroes the gap */
+    o.QuadPart = 100000; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
+    CHECK(IStream_Write(fs, "end", 3, &got) == S_OK && got == 3);
+    o.QuadPart = 0; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
+    CHECK(IStream_Read(fs, r, 8, &got) == S_OK && got == 8 && !memcmp(r, "hello\0\0\0", 8));
+    o.QuadPart = 100000; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
+    CHECK(IStream_Read(fs, r, 3, &got) == S_OK && got == 3 && !memcmp(r, "end", 3));
+    CHECK(IStream_Release(fs) == 0);
+}
+
 int main(void)
 {
     WCHAR buf[MAX_PATH];
@@ -1381,6 +1499,7 @@ int main(void)
     test_url_family();
     test_streams_and_com();
     test_misc_helpers();
+    test_hglobal_streams();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }

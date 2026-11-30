@@ -158,8 +158,12 @@ static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
     case 2: return tt_CreateHatchBrush((int)lb->lbHatch, lb->lbColor);
     case 3: return tt_CreatePatternBrush((HGDIOBJ)lb->lbHatch);
     case 5: {   /* BS_DIBPATTERN: an HGLOBAL with a packed DIB */
-        void *p = (void *)lb->lbHatch;
-        return tt_CreateDIBPatternBrushPt(p, lb->lbColor & 0xFFFF);
+        /* (bug: the handle was used as the pointer, which only a GMEM_FIXED one is) */
+        void *g = (void *)lb->lbHatch, *p = tt_global_lock(g);
+        if (!p) return nullptr;
+        HGDIOBJ br = tt_CreateDIBPatternBrushPt(p, lb->lbColor & 0xFFFF);
+        tt_global_unlock(g);
+        return br;
     }
     case 6: return tt_CreateDIBPatternBrushPt((const void *)lb->lbHatch, lb->lbColor & 0xFFFF);
     }

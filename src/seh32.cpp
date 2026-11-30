@@ -272,6 +272,7 @@ static struct sigaction prev_actions[32];
 extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
 
 extern "C" char tt_fpconv_begin[], tt_fpconv_end[];   /* src/msvcrt_math32.cpp: the _ftol family */
+extern "C" char tt_peek_fault[], tt_peek_fixup[];
 static bool in_host_code(uintptr_t pc)
 {
     /* the CRT's float-to-integer helpers run on the program's behalf: an unmasked x87/SSE exception there
@@ -287,6 +288,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_EIP];
+    /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
+    if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
     bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
     if (!pe_thread || in_host_code(pc)) {
         if (pe_thread && tt_debug) tt_log("fatal signal %d in host code at %#lx (addr %p)\n", sig, (unsigned long)pc, si->si_addr);

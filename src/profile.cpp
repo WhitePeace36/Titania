@@ -445,8 +445,6 @@ static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, D
     if (fs && fl) { char *u = tt_w2u(wf, -1); snprintf(fs, fl, "%s", u); free(u); }
     return TRUE;
 }
-/* GlobalAlloc memory is fixed here (GlobalLock returns the handle), so the handle is the pointer */
-static WINAPI void *tt_GlobalHandle(const void *p) { if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; } return (void *)p; }
 static WINAPI BOOL tt_VerifyVersionInfoA(void *v, DWORD t, ULONGLONG c)
 {
     typedef BOOL (WINAPI *vvi_t)(void *, DWORD, ULONGLONG);
@@ -461,4 +459,4 @@ TT_EXPORTS("kernel32", profile,
     TT_X(GetPrivateProfileSectionNamesA), TT_X(GetPrivateProfileStructW), TT_X(GetPrivateProfileStructA), TT_X(WritePrivateProfileStructW),
     TT_X(WritePrivateProfileStructA), TT_X(GetProfileStringW), TT_X(GetProfileStringA), TT_X(GetProfileIntW), TT_X(GetProfileIntA),
     TT_X(WriteProfileStringW), TT_X(WriteProfileStringA), TT_X(GetProfileSectionW), TT_X(GetProfileSectionA), TT_X(WriteProfileSectionW),
-    TT_X(WriteProfileSectionA), TT_X(GetVolumeInformationA), TT_X(GlobalHandle), TT_X(VerifyVersionInfoA))
+    TT_X(WriteProfileSectionA), TT_X(GetVolumeInformationA), TT_X(VerifyVersionInfoA))

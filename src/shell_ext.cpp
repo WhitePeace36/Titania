@@ -277,14 +277,55 @@ static WINAPI void tt_ReleaseStgMedium(STGMEDIUM_ *m)
     }
     m->tymed = 0; m->ptr = nullptr; m->pUnkForRelease = nullptr;
 }
+/* OleDuplicateData: a copy of clipboard data in the given format: GDI objects (CF_BITMAP,
+ * CF_PALETTE, CF_ENHMETAFILE) are copied as such, a CF_METAFILEPICT with its metafile, anything
+ * else is global memory, copied into a new block allocated with 'flags' (0: GMEM_MOVEABLE).
+ * bug: the handle was read as a pointer and the format ignored: NULL (or the handle table's
+ * bytes) for a GMEM_MOVEABLE source, a bitmap handle's "memory" for CF_BITMAP. */
 static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
 {
-    (void)fmt; (void)flags;
     if (!src) return nullptr;
-    size_t n = tt_heap_size(src);
-    void *d = k32<void *(WINAPI *)(UINT, SIZE_T)>("GlobalAlloc")(0, n);
-    if (d) memcpy(d, src, n);
-    return d;
+    if (!flags) flags = 0x0002 /* GMEM_MOVEABLE */;
+    auto gdi = [](const char *name) { return tt_builtin_lookup("gdi32", name); };
+    switch (fmt) {
+    case 2 /* CF_BITMAP */:
+        return ((HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT))tt_builtin_lookup("user32", "CopyImage"))(src, 0 /* IMAGE_BITMAP */, 0, 0, 0);
+    case 14 /* CF_ENHMETAFILE */:
+        return ((HANDLE (WINAPI *)(HANDLE, LPCWSTR))gdi("CopyEnhMetaFileW"))(src, nullptr);
+    case 9 /* CF_PALETTE */: {
+        struct logpal { WORD version, count; DWORD entries[256]; } lp = { 0x300, 0, {} };
+        WORD n = 0;
+        if (!((int (WINAPI *)(HANDLE, int, void *))gdi("GetObjectW"))(src, sizeof n, &n) || !n || n > 256) return nullptr;
+        lp.count = (WORD)((UINT (WINAPI *)(HANDLE, UINT, UINT, void *))gdi("GetPaletteEntries"))(src, 0, n, lp.entries);
+        return lp.count ? ((HANDLE (WINAPI *)(const void *))gdi("CreatePalette"))(&lp) : nullptr;
+    }
+    }
+    auto size = k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize");
+    auto alloc = k32<HANDLE (WINAPI *)(UINT, SIZE_T)>("GlobalAlloc");
+    auto lock = k32<void *(WINAPI *)(HANDLE)>("GlobalLock");
+    auto unlock = k32<BOOL (WINAPI *)(HANDLE)>("GlobalUnlock");
+    auto gfree = k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree");
+    SIZE_T n = size(src);
+    if (!n) return nullptr;   /* not global memory, or discarded */
+    HANDLE dst = alloc(flags, n);
+    if (!dst) return nullptr;
+    void *s = lock(src), *d = lock(dst);
+    bool ok = s && d;
+    if (ok) memcpy(d, s, n);
+    if (ok && fmt == 3 /* CF_METAFILEPICT */) {
+        /* METAFILEPICT { LONG mm, xExt, yExt; HMETAFILE hMF; }: the copy gets its own metafile */
+        struct mfpict { LONG mm, x, y; HANDLE mf; };
+        if (n < sizeof(mfpict)) ok = false;
+        else {
+            mfpict *m = (mfpict *)d;
+            m->mf = ((HANDLE (WINAPI *)(HANDLE, LPCWSTR))gdi("CopyMetaFileW"))(((mfpict *)s)->mf, nullptr);
+            ok = m->mf != nullptr;
+        }
+    }
+    if (s) unlock(src);
+    if (d) unlock(dst);
+    if (!ok) { gfree(dst); return nullptr; }
+    return dst;
 }
 /* PROPVARIANT: 8 bytes of header, two pointers of value (24 bytes on x64, 16 on x86: copying 24
  * there overwrote the next 8 bytes of the caller's memory) */

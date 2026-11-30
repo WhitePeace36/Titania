@@ -336,9 +336,56 @@ const GUID IID_IUnknown_ = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 const GUID IID_ISequentialStream_ = { 0x0c733a30, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
 /* a growable memory buffer (file streams: src/shlwapi_stream.cpp) */
 struct Stream final : IStream_ {
-    /* the memory (and the HGLOBAL of CreateStreamOnHGlobal, which GetHGlobalFromStream returns) is shared
-     * by the stream and its clones, as on Windows: what a clone writes, the original reads */
-    struct membuf { LONG refs = 1; std::vector<BYTE> data; void *hg = NULL; bool hg_delete = false; };
+    /* the memory is shared by the stream and its clones, as on Windows: what a clone writes, the
+     * original reads. HGLOBAL streams (CreateStreamOnHGlobal) keep their bytes in the HGLOBAL itself:
+     * every access locks the handle (GlobalLock) and growth is a GlobalReAlloc(GMEM_MOVEABLE), which
+     * keeps a moveable handle's value, so the caller's handle sees every write. A handle the caller
+     * freed no longer locks: reads return nothing and growth fails. SHCreateMemStream streams use a
+     * private buffer. */
+    struct membuf {
+        LONG refs = 1;
+        BYTE *buf = NULL; size_t size = 0, cap = 0;         /* private buffer */
+        void *hg = NULL; size_t hsize = 0; bool hg_delete = false;   /* or the HGLOBAL and the stream size on it */
+        ~membuf() { free(buf); }
+        size_t len() const { return hg ? hsize : size; }
+        /* the stream's bytes for [0, *avail): the locked HGLOBAL (unlock() afterwards), never more than
+         * the block really has (the caller may have shrunk it); NULL when the handle is gone */
+        BYTE *lock(size_t *avail)
+        {
+            if (!hg) { *avail = size; return buf; }
+            size_t real = 0;
+            BYTE *p = tt_global_size(hg, &real) ? (BYTE *)tt_global_lock(hg) : NULL;
+            *avail = p ? (real < hsize ? real : hsize) : 0;
+            return p;
+        }
+        void unlock(BYTE *p) { if (hg && p) tt_global_unlock(hg); }
+        bool resize(uint64_t n)
+        {
+            if (n > (uint64_t)PTRDIFF_MAX - 64) return false;
+            if (!hg) {
+                if (n > cap) {
+                    /* (bug: std::vector::resize aborted the process when the allocation failed) */
+                    size_t want = cap + cap / 2 > n ? cap + cap / 2 : (size_t)n;
+                    BYTE *q = (BYTE *)realloc(buf, want);
+                    if (!q) { want = (size_t)n; q = (BYTE *)realloc(buf, want); }
+                    if (!q) return false;
+                    buf = q; cap = want;
+                }
+                if (n > size) memset(buf + size, 0, (size_t)n - size);
+                size = (size_t)n;
+                return true;
+            }
+            size_t real = 0;
+            if (!tt_global_size(hg, &real)) return false;   /* freed by the caller */
+            if (n == hsize && real >= n) return true;
+            /* GMEM_MOVEABLE: the block may move; a moveable handle stays, a fixed one (the pointer)
+             * is replaced, as on Windows */
+            void *h = tt_global_realloc(hg, (size_t)n, 0x0042 /* GMEM_MOVEABLE | GMEM_ZEROINIT */);
+            if (!h) return false;
+            hg = h; hsize = (size_t)n;
+            return true;
+        }
+    };
     static constexpr uint32_t MAGIC = 0x4D535452;   /* 'MSTR': GetHGlobalFromStream recognises its own streams */
     uint32_t magic = MAGIC; LONG refs = 1; membuf *mb = new membuf(); uint64_t pos = 0; std::u16string name;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -351,25 +398,45 @@ struct Stream final : IStream_ {
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            if (!__atomic_sub_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL)) { if (mb->hg && mb->hg_delete) tt_heap_free(mb->hg); delete mb; }
+            if (!__atomic_sub_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL)) { if (mb->hg && mb->hg_delete) tt_global_free(mb->hg); delete mb; }
             delete this;
         }
         return (ULONG)r;
     }
+    /* a short read is S_FALSE on a SHCreateMemStream stream and S_OK on an HGLOBAL stream (Windows;
+     * Wine's hglobalstream.c tests), which reads nothing once its handle is gone */
     HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
     {
         ULONG r = 0;
-        if (pos < mb->data.size()) { r = (ULONG)(mb->data.size() - pos < n ? mb->data.size() - pos : n); memcpy(b, mb->data.data() + pos, r); }
+        size_t sz = 0;
+        BYTE *p = mb->lock(&sz);
+        if (p && pos < sz) { r = (ULONG)(sz - pos < n ? sz - pos : n); memcpy(b, p + pos, r); }
+        mb->unlock(p);
         pos += r; if (got) *got = r;
-        return r < n ? S_FALSE : S_OK;
+        return r < n && !mb->hg ? S_FALSE : S_OK;
     }
+    /* nothing is written, and the stream does not grow, for a zero-length write; a stream that
+     * cannot grow (no memory, HGLOBAL freed by its owner) is E_OUTOFMEMORY with nothing written */
     HRESULT WINAPI Write(const void *b, ULONG n, ULONG *put_) override
     {
-        if (pos + n > mb->data.size()) mb->data.resize(pos + n);
-        memcpy(mb->data.data() + pos, b, n); pos += n; if (put_) *put_ = n;
+        if (put_) *put_ = 0;
+        if (!n) return S_OK;
+        if (pos + n > mb->len() && !mb->resize(pos + n)) return E_OUTOFMEMORY;
+        size_t sz = 0;
+        BYTE *p = mb->lock(&sz);
+        if (!p || pos + n > sz) {
+            mb->unlock(p);
+            /* the block is smaller than the stream (shrunk behind its back): grow it back */
+            if (!mb->hg || !mb->resize(mb->len())) return E_OUTOFMEMORY;
+            p = mb->lock(&sz);
+            if (!p || pos + n > sz) { mb->unlock(p); return E_OUTOFMEMORY; }
+        }
+        memcpy(p + pos, b, n);
+        mb->unlock(p);
+        pos += n; if (put_) *put_ = n;
         return S_OK;
     }
-    uint64_t size() { return mb->data.size(); }
+    uint64_t size() { return mb->len(); }
     HRESULT WINAPI Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
         int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)pos : origin == 2 ? (int64_t)size() : -1;
@@ -377,7 +444,7 @@ struct Stream final : IStream_ {
         pos = (uint64_t)(base + off); if (newpos) *newpos = pos;
         return S_OK;
     }
-    HRESULT WINAPI SetSize(uint64_t n) override { mb->data.resize(n); return S_OK; }
+    HRESULT WINAPI SetSize(uint64_t n) override { return mb->resize(n) ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
         uint64_t total = 0; BYTE buf[65536];
@@ -408,42 +475,42 @@ struct Stream final : IStream_ {
 };
 }
 /* grfMode: STGM_READ 0, STGM_WRITE 1, STGM_READWRITE 2, STGM_CREATE 0x1000 */
-IStream_ *tt_create_memory_stream(void) { return new Stream(); }
+static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out);
+/* CoMarshalInterThreadInterfaceInStream & co.: an HGLOBAL stream, as on Windows */
+IStream_ *tt_create_memory_stream(void) { IStream_ *s = NULL; tt_CreateStreamOnHGlobal(NULL, TRUE, &s); return s; }
 
 static WINAPI IStream_ *tt_SHCreateMemStream(const BYTE *init, UINT n)
 {
     Stream *s = new Stream();
-    if (init && n) s->mb->data.assign(init, init + n);
+    if (init && n && s->mb->resize(n)) memcpy(s->mb->buf, init, n);
     return s;
 }
 
-/* ole32: streams on HGLOBALs. Titania's GlobalAlloc memory is not moveable (the handle is the
- * pointer), so the stream keeps its data in a buffer and GetHGlobalFromStream writes it back. */
+/* ole32: streams on HGLOBALs. The stream's size is the HGLOBAL's (GlobalSize), and writes grow the
+ * HGLOBAL itself, so with fDeleteOnRelease FALSE the caller's handle keeps the data after the
+ * stream is gone (bug: the bytes went to a private buffer and GetHGlobalFromStream handed out a
+ * second block the stream freed on Release). NULL: a new zero-sized HGLOBAL. */
 static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (!hg && !(hg = tt_global_alloc(0x2022 /* GMEM_MOVEABLE | GMEM_NODISCARD | GMEM_SHARE */, 0))) return E_OUTOFMEMORY;
     Stream *s = new Stream();
-    if (hg) { size_t n = tt_heap_size(hg); s->mb->data.assign((BYTE *)hg, (BYTE *)hg + n); }
     s->mb->hg = hg; s->mb->hg_delete = del;
+    tt_global_size(hg, &s->mb->hsize);
     *out = s;
     return S_OK;
 }
 static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
 {
     if (!st || !out) return E_INVALIDARG;
-    /* only memory streams (bug: a file stream or an application's IStream was taken for one) */
+    /* only HGLOBAL streams (bug: a file stream or an application's IStream was taken for one) */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
     if (!tt_mem_readable((const char *)st + offsetof(Stream, magic), 4) || static_cast<Stream *>(st)->magic != Stream::MAGIC) return E_INVALIDARG;
 #pragma GCC diagnostic pop
     Stream *s = static_cast<Stream *>(st);
-    size_t n = s->mb->data.size();
-    if (!s->mb->hg || tt_heap_size(s->mb->hg) < n) {
-        void *nh = tt_heap_alloc(n ? n : 1, true);
-        if (s->mb->hg && s->mb->hg_delete) tt_heap_free(s->mb->hg);
-        s->mb->hg = nh; s->mb->hg_delete = true;
-    }
-    if (n) memcpy(s->mb->hg, s->mb->data.data(), n);
+    if (!s->mb->hg) return E_INVALIDARG;   /* SHCreateMemStream: not an HGLOBAL stream */
     *out = s->mb->hg;
     return S_OK;
 }

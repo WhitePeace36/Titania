@@ -386,6 +386,10 @@ typedef struct tt_export_table {
     struct tt_export_table *next;
 } tt_export_table;
 void tt_register_exports(tt_export_table *t);
+#ifdef __cplusplus
+extern "C"
+#endif
+bool tt_peek_word(const size_t *addr, size_t *out);   /* one word that may be unmapped: false, no fault */
 bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
 #define TT_X(n) { #n, (void *)tt_##n }
 #define TT_EXPORTS(dllname, tag, ...)                                                     \
@@ -460,8 +464,16 @@ BOOL tt_free_library(HMODULE h);
  * malloc all allocate here, so mixing them works as on Windows */
 void *tt_heap_alloc(size_t n, bool zero);
 void *tt_heap_realloc(void *p, size_t n, bool zero_new);
+bool tt_heap_resize_in_place(void *p, size_t n);        /* without moving it; false when it would have to */
 void tt_heap_free(void *p);
 size_t tt_heap_size(const void *p);                 /* FreeLibrary: drop one reference */
+/* global memory by handle (GlobalAlloc & co.): a GMEM_MOVEABLE handle is not a pointer, lock it */
+void *tt_global_alloc(unsigned flags, size_t n);
+void *tt_global_realloc(void *h, size_t n, unsigned flags);
+void *tt_global_lock(void *h);
+void tt_global_unlock(void *h);
+void tt_global_free(void *h);
+bool tt_global_size(void *h, size_t *n);              /* false: not a (live) handle */
 void *tt_local_alloc(size_t n, bool zero);       /* LocalAlloc memory (freed with LocalFree) */
 void tt_process_attach_all(void);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);

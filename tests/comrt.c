@@ -708,6 +708,74 @@ static void test_ole_document_helpers(void)
     RegDeleteTreeW(HKEY_CLASSES_ROOT, base);
     RegDeleteTreeW(HKEY_CLASSES_ROOT, L"CLSID\\{7F3C1A11-1234-4ABC-9A01-020304050607}");
 }
+/* OleDuplicateData: global memory by handle, GDI objects by kind.
+ * bug: the source handle was read as a pointer and the format ignored: a GMEM_MOVEABLE source gave
+ * NULL, a GMEM_MOVEABLE | GMEM_DDESHARE one a block of handle-table bytes */
+static void test_ole_duplicate_data(void)
+{
+    HGLOBAL src, dup; char *p, *q;
+    src = GlobalAlloc(GMEM_MOVEABLE, 4000); p = GlobalLock(src);
+    for (int i = 0; i < 4000; i++) p[i] = (char)(i * 7);
+    GlobalUnlock(src);
+    dup = OleDuplicateData(src, CF_TEXT, 0);   /* no flags: a moveable copy */
+    CHECK(dup && dup != src && ((UINT_PTR)dup & (2 * sizeof(void *) - 1)) == sizeof(void *) && GlobalSize(dup) == 4000);
+    q = GlobalLock(dup); p = GlobalLock(src);
+    CHECK(q && p && q != p && !memcmp(p, q, 4000));
+    GlobalUnlock(dup); GlobalUnlock(src);
+    CHECK((GlobalFlags(src) & GMEM_LOCKCOUNT) == 0 && (GlobalFlags(dup) & GMEM_LOCKCOUNT) == 0);   /* nothing left locked */
+    CHECK(!GlobalFree(dup));
+    dup = OleDuplicateData(src, 0xC123, GMEM_FIXED | GMEM_ZEROINIT);   /* the caller's flags: here a fixed block */
+    CHECK(dup && GlobalSize(dup) == 4000 && GlobalLock(dup) == (void *)dup && ((char *)dup)[3999] == (char)(3999 * 7));
+    CHECK(!GlobalFree(dup) && !GlobalFree(src));
+    src = GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE, 16); p = GlobalLock(src); memcpy(p, "dde share block!", 16); GlobalUnlock(src);
+    dup = OleDuplicateData(src, CF_TEXT, GMEM_MOVEABLE | GMEM_DDESHARE);
+    CHECK(dup && GlobalSize(dup) == 16 && (GlobalFlags(dup) & GMEM_DDESHARE) && (q = GlobalLock(dup)) != NULL && !memcmp(q, "dde share block!", 16));
+    GlobalUnlock(dup); CHECK(!GlobalFree(dup) && !GlobalFree(src));
+    src = (HGLOBAL)GlobalAlloc(GMEM_FIXED, 8); memcpy(src, "fixedsrc", 8);   /* a fixed source */
+    dup = OleDuplicateData(src, CF_TEXT, 0);
+    CHECK(dup && (q = GlobalLock(dup)) != NULL && GlobalSize(dup) == 8 && !memcmp(q, "fixedsrc", 8));
+    GlobalUnlock(dup); CHECK(!GlobalFree(dup) && !GlobalFree(src));
+    /* nothing to copy: NULL, a discarded (empty) block, a freed handle */
+    CHECK(OleDuplicateData(NULL, CF_TEXT, 0) == NULL);
+    src = GlobalAlloc(GMEM_MOVEABLE, 0); CHECK(OleDuplicateData(src, CF_TEXT, 0) == NULL);
+    GlobalFree(src); CHECK(OleDuplicateData(src, CF_TEXT, 0) == NULL);
+    /* CF_BITMAP: a new bitmap with the same bits */
+    {
+        static const BYTE bits[8] = { 0xA5, 0, 0x5A, 0, 0xFF, 0, 0x81, 0 }; BYTE got[8] = { 0 }; BITMAP bm = { 0 };
+        HBITMAP b = CreateBitmap(8, 4, 1, 1, bits), c = (HBITMAP)OleDuplicateData(b, CF_BITMAP, 0);
+        CHECK(c && c != b && GetObjectW(c, sizeof bm, &bm) == sizeof bm && bm.bmWidth == 8 && bm.bmHeight == 4);
+        CHECK(GetBitmapBits(c, sizeof got, got) == 8 && got[0] == 0xA5 && got[2] == 0x5A && got[6] == 0x81);
+        DeleteObject(c); DeleteObject(b);
+    }
+    /* CF_PALETTE: a new palette with the same entries */
+    {
+        struct { WORD ver, n; PALETTEENTRY e[3]; } lp = { 0x300, 3, { { 1, 2, 3, 0 }, { 40, 50, 60, 0 }, { 200, 100, 0, 0 } } };
+        PALETTEENTRY e[3] = { { 0 } };
+        HPALETTE pal = CreatePalette((LOGPALETTE *)&lp), c = (HPALETTE)OleDuplicateData(pal, CF_PALETTE, 0);
+        CHECK(c && c != pal && GetPaletteEntries(c, 0, 3, e) == 3 && e[1].peRed == 40 && e[1].peBlue == 60 && e[2].peGreen == 100);
+        DeleteObject(c); DeleteObject(pal);
+    }
+    /* CF_ENHMETAFILE: a copy of the metafile; CF_METAFILEPICT: the block and its own metafile */
+    {
+        HDC dc = CreateEnhMetaFileW(NULL, NULL, NULL, NULL); Rectangle(dc, 1, 2, 30, 40);
+        HENHMETAFILE emf = CloseEnhMetaFile(dc), c = (HENHMETAFILE)OleDuplicateData(emf, CF_ENHMETAFILE, 0);
+        CHECK(c && c != emf && GetEnhMetaFileBits(c, 0, NULL) == GetEnhMetaFileBits(emf, 0, NULL) && GetEnhMetaFileBits(emf, 0, NULL) > 0);
+        DeleteEnhMetaFile(c); DeleteEnhMetaFile(emf);
+        dc = CreateMetaFileW(NULL); Rectangle(dc, 1, 2, 30, 40);
+        HMETAFILE mf = CloseMetaFile(dc);
+        src = GlobalAlloc(GMEM_MOVEABLE, sizeof(METAFILEPICT));
+        METAFILEPICT *mp = GlobalLock(src); mp->mm = MM_ANISOTROPIC; mp->xExt = 300; mp->yExt = 400; mp->hMF = mf; GlobalUnlock(src);
+        dup = OleDuplicateData(src, CF_METAFILEPICT, 0);
+        mp = dup ? GlobalLock(dup) : NULL;
+        CHECK(mp && mp->mm == MM_ANISOTROPIC && mp->xExt == 300 && mp->yExt == 400 && mp->hMF && mp->hMF != mf);
+        CHECK(mp && GetMetaFileBitsEx(mp->hMF, 0, NULL) == GetMetaFileBitsEx(mf, 0, NULL) && GetMetaFileBitsEx(mf, 0, NULL) > 0);
+        if (mp) { DeleteMetaFile(mp->hMF); GlobalUnlock(dup); GlobalFree(dup); }
+        GlobalFree(src);
+        src = GlobalAlloc(GMEM_MOVEABLE, 4);   /* too small for a METAFILEPICT */
+        CHECK(OleDuplicateData(src, CF_METAFILEPICT, 0) == NULL);
+        GlobalFree(src); DeleteMetaFile(mf);
+    }
+}
 int main(void)
 {
     DWORD c;
@@ -723,6 +791,7 @@ int main(void)
     test_server_helpers();
     CoUninitialize();
     test_ole_document_helpers();
+    test_ole_duplicate_data();
     if (!fails) printf("COMRT OK\n");
     return fails;
 }

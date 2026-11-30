@@ -1370,6 +1370,219 @@ static int nls_german_user(void)
     return 0;
 }
 
+/* GlobalAlloc/LocalAlloc: fixed blocks (handle == pointer) and moveable handles (an entry in the
+ * handle table: lock count, discard state, the block may move). Values as Windows returns them
+ * (Wine's kernel32/tests/heap.c test_GlobalAlloc/test_LocalAlloc).
+ * bug: every block was fixed, so a GMEM_MOVEABLE handle was a pointer that changed (and dangled)
+ * when the block grew, and a freed handle was memory that could be reused. */
+#define IS_MEM_HANDLE(h) (((UINT_PTR)(h) & (2 * sizeof(void *) - 1)) == sizeof(void *))
+static DWORD WINAPI global_mem_thread(void *arg)
+{
+    int id = (int)(INT_PTR)arg, bad = 0;
+    for (int i = 0; i < 2000 && !bad; i++) {
+        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, 16 + (i & 63));
+        char *p = GlobalLock(h);
+        if (!h || !p) { bad = 1; break; }
+        memset(p, id, 16); GlobalUnlock(h);
+        if (GlobalReAlloc(h, 3000 + i, GMEM_MOVEABLE) != h) bad = 1;
+        p = GlobalLock(h);
+        for (int k = 0; p && k < 16; k++) if (p[k] != id) bad = 1;
+        if (!p || GlobalSize(h) != (SIZE_T)(3000 + i) || (GlobalFlags(h) & GMEM_LOCKCOUNT) != 1) bad = 1;
+        GlobalUnlock(h);
+        if (GlobalFree(h)) bad = 1;
+    }
+    return (DWORD)bad;
+}
+static void test_global_local_memory(void)
+{
+    void *const bad_ptr = (void *)(UINT_PTR)0xdeadbee0, *const bad_handle = (void *)((UINT_PTR)0xdeadbee0 + sizeof(void *));
+    HGLOBAL h, h2, stale; HLOCAL l; char *p, *q; int i; BOOL r;
+
+    /* ---- fixed blocks: the handle is the pointer */
+    h = GlobalAlloc(GMEM_FIXED, 0);
+    CHECK(h && !IS_MEM_HANDLE(h) && GlobalSize(h) == 1);                       /* GlobalAlloc: never empty */
+    CHECK(GlobalLock(h) == h && GlobalUnlock(h) && GlobalFlags(h) == 0 && GlobalHandle(h) == h);
+    SetLastError(0xdeadbeef); CHECK(!LocalUnlock(h) && GetLastError() == ERROR_NOT_LOCKED);   /* LocalUnlock of a fixed block */
+    CHECK(!GlobalFree(h));
+    l = LocalAlloc(LMEM_FIXED, 0);
+    CHECK(l && LocalSize(l) == 0 && LocalFlags(l) == 0 && LocalLock(l) == l && LocalHandle(l) == l && !LocalFree(l));
+    h = GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT, 40); p = (char *)h;
+    CHECK(h && GlobalSize(h) == 40 && !p[0] && !p[39]);
+    memset(p, 'f', 40);
+    h2 = GlobalReAlloc(h, 30, 0); CHECK(h2 == h && GlobalSize(h) == 30);        /* shrinks in place */
+    h2 = GlobalReAlloc(h, 1 << 20, GMEM_MOVEABLE | GMEM_ZEROINIT);              /* may move with GMEM_MOVEABLE */
+    CHECK(h2 && !IS_MEM_HANDLE(h2) && GlobalSize(h2) == 1 << 20 && ((char *)h2)[29] == 'f' && !((char *)h2)[30] && !((char *)h2)[(1 << 20) - 1]);
+    h = h2;
+    CHECK(GlobalReAlloc(h, 5, GMEM_MODIFY) == h && GlobalSize(h) == 1 << 20);   /* GMEM_MODIFY: the size is ignored */
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(h, 5, GMEM_DISCARDABLE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* GMEM_MODIFY | GMEM_MOVEABLE turns a fixed block into a moveable one: a handle for the same memory */
+    h2 = GlobalReAlloc(h, 0, GMEM_MODIFY | GMEM_MOVEABLE);
+    CHECK(h2 && IS_MEM_HANDLE(h2) && GlobalLock(h2) == (void *)h && GlobalSize(h2) == 1 << 20 && GlobalFlags(h2) == 1);
+    CHECK(!GlobalUnlock(h2) && !GlobalFree(h2));
+
+    /* ---- moveable blocks: a handle, not a pointer */
+    h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 100);
+    CHECK(h && IS_MEM_HANDLE(h) && GlobalSize(h) == 100 && GlobalFlags(h) == 0);
+    p = GlobalLock(h);
+    CHECK(p && (void *)p != (void *)h && !((UINT_PTR)p & (sizeof(void *) - 1)) && !p[0] && !p[99]);
+    CHECK(GlobalFlags(h) == 1 && GlobalHandle(p) == h && LocalHandle(p) == h && GlobalSize(p) == 100);
+    SetLastError(0xdeadbeef); CHECK(!GlobalHandle(p + 8) && GetLastError() == ERROR_INVALID_HANDLE);   /* not the start of a block */
+    SetLastError(0xdeadbeef); CHECK(!GlobalHandle(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* the lock count: one per GlobalLock, saturating at GMEM_LOCKCOUNT */
+    for (i = 1; i < 300; i++) CHECK(GlobalLock(h) == p);
+    CHECK((GlobalFlags(h) & GMEM_LOCKCOUNT) == 255 && (LocalFlags(h) & LMEM_LOCKCOUNT) == 255);
+    for (i = 0; i < 254; i++) CHECK(GlobalUnlock(h));
+    SetLastError(0xdeadbeef); CHECK(!GlobalUnlock(h) && GetLastError() == NO_ERROR && GlobalFlags(h) == 0);   /* the last lock */
+    SetLastError(0xdeadbeef); CHECK(!GlobalUnlock(h) && GetLastError() == ERROR_NOT_LOCKED);                  /* none left */
+    SetLastError(0xdeadbeef); CHECK(!LocalUnlock(h) && GetLastError() == ERROR_NOT_LOCKED);
+
+    /* GlobalReAlloc: an unlocked block moves and keeps its handle and contents */
+    memset(p, 'm', 100);
+    for (i = 0; i < 16; i++) LocalFree(LocalAlloc(0, 200));   /* something behind the block */
+    q = HeapAlloc(GetProcessHeap(), 0, 64);
+    CHECK(GlobalReAlloc(h, 1 << 20, GMEM_MOVEABLE | GMEM_ZEROINIT) == h && GlobalSize(h) == 1 << 20);
+    p = GlobalLock(h);
+    CHECK(p && p[0] == 'm' && p[99] == 'm' && !p[100] && !p[(1 << 20) - 1] && GlobalHandle(p) == h);
+    /* locked: without GMEM_MOVEABLE it has to stay (it cannot grow that far in place), with it it may move */
+    SetLastError(0xdeadbeef);
+    CHECK(!GlobalReAlloc(h, 64 << 20, 0) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY && GlobalSize(h) == 1 << 20 && GlobalLock(h) == p);
+    GlobalUnlock(h);
+    CHECK(GlobalReAlloc(h, 100, 0) == h && GlobalSize(h) == 100 && GlobalLock(h) == p && GlobalUnlock(h));   /* shrinking stays put */
+    CHECK(GlobalReAlloc(h, 2 << 20, GMEM_MOVEABLE) == h && GlobalSize(h) == 2 << 20 && (GlobalFlags(h) & GMEM_LOCKCOUNT) == 1);
+    p = GlobalLock(h); CHECK(p && p[99] == 'm'); GlobalUnlock(h);
+    /* a locked block cannot be discarded or made discardable by GlobalReAlloc: NULL, no error */
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(h, 0, GMEM_MOVEABLE) && GetLastError() == 0xdeadbeef);
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(h, 10, GMEM_DISCARDABLE) && GetLastError() == 0xdeadbeef);
+    SetLastError(0xdeadbeef); CHECK(!LocalReAlloc(h, 0, LMEM_MOVEABLE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!GlobalUnlock(h));
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(h, 10, GMEM_DISCARDABLE) && GetLastError() == ERROR_INVALID_PARAMETER);   /* only with GMEM_MODIFY */
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(h, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER);                 /* size 0 needs GMEM_MOVEABLE */
+    CHECK(GlobalReAlloc(h, 0, GMEM_MODIFY | GMEM_DISCARDABLE) == h && GlobalFlags(h) == GMEM_DISCARDABLE && GlobalSize(h) == 2 << 20);
+    CHECK(LocalFlags(h) == LMEM_DISCARDABLE);
+    /* GlobalDiscard: the memory goes, the handle stays */
+    CHECK(GlobalDiscard(h) == h && GlobalSize(h) == 0 && GlobalFlags(h) == (GMEM_DISCARDABLE | GMEM_DISCARDED));
+    SetLastError(0xdeadbeef); CHECK(!GlobalLock(h) && GetLastError() == ERROR_DISCARDED && GlobalFlags(h) == (GMEM_DISCARDABLE | GMEM_DISCARDED));
+    CHECK(GlobalReAlloc(h, 10, GMEM_MOVEABLE | GMEM_ZEROINIT) == h && GlobalSize(h) == 10 && GlobalFlags(h) == GMEM_DISCARDABLE);
+    p = GlobalLock(h); CHECK(p && !p[0] && !p[9] && !GlobalUnlock(h));
+    HeapFree(GetProcessHeap(), 0, q);
+
+    /* ---- a freed handle is invalid: every call fails and nothing is touched */
+    stale = h;
+    CHECK(!GlobalFree(h));
+    h2 = GlobalAlloc(GMEM_MOVEABLE, 10); CHECK(h2 && h2 != stale);   /* its entry is not handed out again right away */
+    SetLastError(0xdeadbeef); CHECK(GlobalFree(stale) == stale && GetLastError() == ERROR_INVALID_HANDLE);   /* double free */
+    SetLastError(0xdeadbeef); CHECK(!GlobalLock(stale) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalUnlock(stale) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(GlobalSize(stale) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(GlobalFlags(stale) == GMEM_INVALID_HANDLE && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(stale, 10, GMEM_MOVEABLE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(stale, 0, GMEM_MODIFY) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(LocalFree(stale) == stale && GetLastError() == ERROR_INVALID_HANDLE && LocalFlags(stale) == LMEM_INVALID_HANDLE);
+    CHECK(GlobalSize(h2) == 10 && !GlobalFree(h2));
+    /* handles and pointers that never were: no crash, the documented errors */
+    SetLastError(0xdeadbeef); CHECK(GlobalFree(bad_handle) == bad_handle && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalLock(bad_handle) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalUnlock(bad_handle) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(GlobalSize(bad_handle) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(GlobalFlags(bad_handle) == GMEM_INVALID_HANDLE && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(bad_handle, 0, GMEM_MOVEABLE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalHandle(bad_handle) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(GlobalFree(bad_ptr) == bad_ptr && GetLastError() == ERROR_NOACCESS);   /* unmapped */
+    SetLastError(0xdeadbeef); CHECK(LocalFree(bad_ptr) == bad_ptr && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef); CHECK(!GlobalLock(bad_ptr) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!LocalLock(bad_ptr) && GetLastError() == 0xdeadbeef);                 /* LocalLock sets no error */
+    CHECK(GlobalUnlock(bad_ptr));                                                                          /* a pointer: nothing to unlock */
+    SetLastError(0xdeadbeef); CHECK(GlobalSize(bad_ptr) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(GlobalFlags(bad_ptr) == GMEM_INVALID_HANDLE && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(bad_ptr, 0, GMEM_MOVEABLE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalHandle(bad_ptr) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!HeapValidate(GetProcessHeap(), 0, bad_ptr) && !HeapValidate(GetProcessHeap(), 0, bad_handle));
+    CHECK(!GlobalFree(NULL) && !LocalFree(NULL) && !GlobalLock(NULL) && !GlobalReAlloc(NULL, 10, GMEM_MOVEABLE));
+    {   /* a misaligned pointer into a live block is neither */
+        char *blk = GlobalAlloc(GMEM_FIXED, 64);
+        SetLastError(0xdeadbeef); CHECK(GlobalFree(blk + 1) == blk + 1 && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0xdeadbeef); CHECK(GlobalSize(blk + 3) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+        CHECK(GlobalSize(blk) == 64 && !GlobalFree(blk));
+    }
+
+    /* ---- zero-sized moveable blocks are discarded handles; GMEM_DDESHARE is remembered */
+    h = GlobalAlloc(GMEM_MOVEABLE, 0);
+    CHECK(h && IS_MEM_HANDLE(h) && GlobalSize(h) == 0 && GlobalFlags(h) == GMEM_DISCARDED);
+    SetLastError(0xdeadbeef); CHECK(!GlobalLock(h) && GetLastError() == ERROR_DISCARDED);
+    CHECK(GlobalReAlloc(h, 7, GMEM_MOVEABLE) == h && GlobalSize(h) == 7 && GlobalFlags(h) == 0 && !GlobalFree(h));
+    h = GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE | GMEM_DISCARDABLE, 8);
+    CHECK(GlobalFlags(h) == (GMEM_DDESHARE | GMEM_DISCARDABLE) && !GlobalFree(h));
+    l = LocalAlloc(LMEM_MOVEABLE | LMEM_DISCARDABLE | LMEM_ZEROINIT, 24);
+    CHECK(l && IS_MEM_HANDLE(l) && LocalSize(l) == 24 && LocalFlags(l) == LMEM_DISCARDABLE);
+    p = LocalLock(l); CHECK(p && !p[23] && LocalFlags(l) == (LMEM_DISCARDABLE | 1) && LocalHandle(p) == l);
+    SetLastError(0xdeadbeef); CHECK(!LocalUnlock(l) && GetLastError() == NO_ERROR);
+    CHECK(LocalDiscard(l) == l && (LocalFlags(l) & LMEM_DISCARDED) && LocalSize(l) == 0 && !LocalFree(l));
+    /* a locked block can be freed (Windows frees it, too) */
+    h = GlobalAlloc(GMEM_MOVEABLE, 8); CHECK(GlobalLock(h) && !GlobalFree(h));
+    /* a size nothing can satisfy */
+    SetLastError(0xdeadbeef); CHECK(!GlobalAlloc(GMEM_MOVEABLE, ~(SIZE_T)0 - 64) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    SetLastError(0xdeadbeef); CHECK(!GlobalAlloc(GMEM_FIXED, ~(SIZE_T)0 - 64) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    h = GlobalAlloc(GMEM_MOVEABLE, 8);
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(h, ~(SIZE_T)0 - 64, GMEM_MOVEABLE) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY && GlobalSize(h) == 8);
+    CHECK(!GlobalFree(h));
+
+    /* ---- GlobalHandle finds the block of every handle, also after it moved, and not after it went
+     * (a hash from block to entry: the lookup searched the whole table) */
+    {
+        enum { N = 3000 }; static HGLOBAL hs[N]; static void *ps[N]; int bad = 0;
+        for (i = 0; i < N; i++) { hs[i] = GlobalAlloc(GMEM_MOVEABLE, 8 + (i & 31)); ps[i] = GlobalLock(hs[i]); GlobalUnlock(hs[i]); }
+        for (i = 0; i < N; i++) if (GlobalHandle(ps[i]) != hs[i] || LocalHandle(ps[i]) != hs[i]) bad++;
+        CHECK(!bad);
+        for (i = 0; i < N; i += 3) {   /* every third block moves: the old address is no handle's block any more */
+            void *old = ps[i];
+            if (GlobalReAlloc(hs[i], 70000, GMEM_MOVEABLE) != hs[i]) bad++;
+            ps[i] = GlobalLock(hs[i]); GlobalUnlock(hs[i]);
+            if (ps[i] != old && GlobalHandle(old) == hs[i]) bad++;
+        }
+        for (i = 1; i < N; i += 3) { if (GlobalDiscard(hs[i]) != hs[i]) bad++; }      /* discarded: no block */
+        for (i = 2; i < N; i += 3) { if (GlobalFree(hs[i])) bad++; hs[i] = NULL; }    /* freed */
+        CHECK(!bad);
+        for (i = 0; i < N; i++) {
+            HGLOBAL g = GlobalHandle(ps[i]);
+            if (i % 3 == 0 ? g != hs[i] : hs[i] && g == hs[i]) bad++;   /* the live ones are found, a discarded one has no block */
+        }
+        CHECK(!bad);
+        for (i = 1; i < N; i += 3) {   /* a discarded handle gets a block again */
+            if (GlobalReAlloc(hs[i], 16, GMEM_MOVEABLE) != hs[i]) bad++;
+            ps[i] = GlobalLock(hs[i]); GlobalUnlock(hs[i]);
+            if (GlobalHandle(ps[i]) != hs[i]) bad++;
+        }
+        for (i = 0; i < N; i++) if (hs[i] && GlobalFree(hs[i])) bad++;
+        CHECK(!bad);
+        /* GMEM_MODIFY | GMEM_MOVEABLE: the fixed block's address now belongs to the new handle */
+        h = GlobalAlloc(GMEM_FIXED, 32); CHECK(GlobalHandle(h) == h);
+        h2 = GlobalReAlloc(h, 0, GMEM_MODIFY | GMEM_MOVEABLE);
+        CHECK(h2 && h2 != h && GlobalHandle(h) == h2 && !GlobalFree(h2));
+    }
+
+    /* ---- several threads */
+    {
+        HANDLE th[4]; DWORD code = 1;
+        for (i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, global_mem_thread, (void *)(INT_PTR)(i + 1), 0, NULL);
+        CHECK(WaitForMultipleObjects(4, th, TRUE, 60000) == WAIT_OBJECT_0);
+        for (i = 0; i < 4; i++) { CHECK(GetExitCodeThread(th[i], &code) && code == 0); CloseHandle(th[i]); }
+    }
+
+    /* ---- the table has 65536 handles, as on Windows: the next allocation fails, and works again
+     * after a free (last: from here on freed entries are reused) */
+    {
+        static HGLOBAL all[0x10000]; int n = 0;
+        while (n < 0x10000 && (all[n] = GlobalAlloc(GMEM_MOVEABLE, n & 1 ? 4 : 0))) n++;
+        CHECK(n > 0x10000 - 64 && n <= 0x10000);
+        SetLastError(0xdeadbeef); CHECK(!GlobalAlloc(GMEM_MOVEABLE, 4) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        SetLastError(0xdeadbeef); CHECK(!LocalAlloc(LMEM_MOVEABLE, 0) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        h = GlobalAlloc(GMEM_FIXED, 4); CHECK(h && !GlobalFree(h));   /* fixed blocks need no handle */
+        r = TRUE; for (i = 0; i < n; i++) if (GlobalFree(all[i])) r = FALSE;
+        CHECK(r);
+        h = GlobalAlloc(GMEM_MOVEABLE, 4); CHECK(h && IS_MEM_HANDLE(h) && GlobalLock(h) && !GlobalUnlock(h) && !GlobalFree(h));
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
@@ -1386,6 +1599,25 @@ int main(int argc, char **argv)
     p = CoTaskMemAlloc(10); free(p);
     p = LocalAlloc(LMEM_ZEROINIT, 32); CHECK(p && ((char *)p)[31] == 0); HeapFree(GetProcessHeap(), 0, p);
     p = realloc(HeapAlloc(GetProcessHeap(), 0, 8), 4096); CHECK(p && _msize(p) == 4096); free(p);
+    /* HeapReAlloc(HEAP_REALLOC_IN_PLACE_ONLY): grows while the block has room (it only shrank before), never moves */
+    {
+        HANDLE ph = GetProcessHeap(); BYTE *b = HeapAlloc(ph, 0, 4), *b2;
+        memcpy(b, "abcd", 4);
+        CHECK(HeapReAlloc(ph, HEAP_REALLOC_IN_PLACE_ONLY | HEAP_ZERO_MEMORY, b, 6) == b && HeapSize(ph, 0, b) == 6 && !memcmp(b, "abcd\0\0", 6));
+        SetLastError(0xdeadbeef);
+        CHECK(HeapReAlloc(ph, HEAP_REALLOC_IN_PLACE_ONLY, b, 1 << 20) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY && HeapSize(ph, 0, b) == 6);
+        CHECK((b2 = HeapReAlloc(ph, HEAP_REALLOC_IN_PLACE_ONLY, b, 2)) == b && HeapSize(ph, 0, b) == 2);
+        HeapFree(ph, 0, b);
+    }
+    {   /* bug: a size within 16 bytes of SIZE_MAX wrapped around: a tiny block claiming that size */
+        HANDLE ph = GetProcessHeap(); void *b;
+        SetLastError(0xdeadbeef); CHECK(!HeapAlloc(ph, 0, ~(SIZE_T)0) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        CHECK(!HeapAlloc(ph, HEAP_ZERO_MEMORY, ~(SIZE_T)0 - 8) && !LocalAlloc(LMEM_FIXED, ~(SIZE_T)0 - 1) && !GlobalAlloc(GMEM_MOVEABLE, ~(SIZE_T)0));
+        b = HeapAlloc(ph, 0, 8);
+        SetLastError(0xdeadbeef); CHECK(!HeapReAlloc(ph, 0, b, ~(SIZE_T)0 - 2) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY && HeapSize(ph, 0, b) == 8);
+        CHECK(!LocalReAlloc(b, ~(SIZE_T)0, LMEM_MOVEABLE) && HeapSize(ph, 0, b) == 8 && HeapFree(ph, 0, b));
+    }
+    test_global_local_memory();
 
     CHECK(MulDiv(5, 3, 2) == 8 && MulDiv(-5, 3, 2) == -8 && MulDiv(1, 1, 0) == -1 && MulDiv(100, 200, 50) == 400);
     CHECK(AreFileApisANSI());
