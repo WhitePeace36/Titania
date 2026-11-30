@@ -5,6 +5,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <nspapi.h>
+#include <mswsock.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -333,6 +335,238 @@ static void async_resolvers(void)
     CHECK(WSACancelAsyncRequest((HANDLE)(ULONG_PTR)0x7fff1234) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
 }
 
+/* wsock32 by ordinal: its own numbering (bug: it borrowed ws2_32's, so #10 inet_addr ran ioctlsocket) */
+static void wsock32_ordinals(void)
+{
+    HMODULE w = LoadLibraryA("wsock32.dll"), w2 = LoadLibraryA("ws2_32.dll");
+    CHECK(w != NULL && w2 != NULL);
+    static const int ords[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+        51, 52, 53, 54, 55, 56, 57, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 151,
+        500, 1000, 1001, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116,
+        1117, 1118, 1119, 1120, 1130, 1140, 1141, 1142 };
+    for (unsigned i = 0; i < sizeof ords / sizeof *ords; i++)
+        if (!GetProcAddress(w, MAKEINTRESOURCEA(ords[i]))) { printf("FAIL: wsock32 #%d missing\n", ords[i]); fails++; }
+    CHECK(GetProcAddress(w, MAKEINTRESOURCEA(1099)) == NULL);
+    ULONG (WINAPI *p_inet_addr)(const char *) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(10));
+    char *(WINAPI *p_inet_ntoa)(struct in_addr) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(11));
+    int (WINAPI *p_ioctlsocket)(SOCKET, LONG, u_long *) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(12));
+    struct hostent *(WINAPI *p_gethostbyname)(const char *) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(52));
+    int (WINAPI *p_WSAAsyncSelect)(SOCKET, HWND, UINT, LONG) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(101));
+    int (WINAPI *p_ws2_WSAAsyncSelect)(SOCKET, HWND, UINT, LONG) = (void *)GetProcAddress(w2, MAKEINTRESOURCEA(101));
+    ULONG (WINAPI *p_ws2_inet_addr)(const char *) = (void *)GetProcAddress(w2, MAKEINTRESOURCEA(11));
+    int (WINAPI *p_setsockopt1)(SOCKET, int, int, const char *, int) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(21));
+    int (WINAPI *p_getsockopt1)(SOCKET, int, int, char *, int *) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(7));
+    if (!p_inet_addr || !p_inet_ntoa || !p_ioctlsocket || !p_gethostbyname || !p_WSAAsyncSelect || !p_ws2_WSAAsyncSelect || !p_ws2_inet_addr || !p_setsockopt1 || !p_getsockopt1) return;
+    CHECK(p_inet_addr("1.2.3.4") == htonl(0x01020304));
+    CHECK(p_ws2_inet_addr("1.2.3.4") == htonl(0x01020304));
+    struct in_addr ia; ia.s_addr = htonl(0x0a000001);
+    CHECK(!strcmp(p_inet_ntoa(ia), "10.0.0.1"));
+    SOCKET c, s; pair(&c, &s);
+    send(s, "abc", 3, 0); Sleep(50);
+    u_long n = 0;
+    CHECK(p_ioctlsocket(c, FIONREAD, &n) == 0 && n == 3);
+    struct hostent *he = p_gethostbyname("127.0.0.1");
+    CHECK(he && he->h_length == 4 && !memcmp(he->h_addr_list[0], "\x7f\0\0\1", 4));
+    CHECK(p_WSAAsyncSelect(c, win, WM_CLIENT, FD_READ) == 0);
+    expect(c, WM_CLIENT, WSAMAKESELECTREPLY(FD_READ, 0), 0);
+    CHECK(p_ws2_WSAAsyncSelect(c, win, 0, 0) == 0);
+    closesocket(c); closesocket(s);
+    /* Winsock 1.1 IPPROTO_IP option numbers: 7 is IP_TTL, 8 IP_TOS (4 and 3 in Winsock 2) */
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int ttl = 33, got = 0, gl = sizeof got;
+    CHECK(p_setsockopt1(u, IPPROTO_IP, 7, (char *)&ttl, sizeof ttl) == 0);
+    CHECK(getsockopt(u, IPPROTO_IP, IP_TTL, (char *)&got, &gl) == 0 && got == 33);
+    ttl = 44;
+    CHECK(setsockopt(u, IPPROTO_IP, IP_TTL, (char *)&ttl, sizeof ttl) == 0);
+    gl = sizeof got;
+    CHECK(p_getsockopt1(u, IPPROTO_IP, 7, (char *)&got, &gl) == 0 && got == 44);
+    closesocket(u);
+}
+
+typedef struct { DWORD dwServiceFlags; INT iAddressFamily, iMaxSockAddr, iMinSockAddr, iSocketType, iProtocol; DWORD dwMessageSize; void *lpProtocol; } PROTOINFO;
+typedef struct { SOCKET_ADDRESS LocalAddr, RemoteAddr; INT iSocketType, iProtocol; } CSADDR;
+
+/* the Winsock 1.1 extras of wsock32/mswsock and the ws2_32 calls Titania lacked */
+static void winsock_extras(void)
+{
+    HMODULE w = LoadLibraryA("wsock32.dll"), m = LoadLibraryA("mswsock.dll");
+#define FN(mod, ret, name, args) ret (WINAPI *p_##name) args = (void *)GetProcAddress(mod, #name); CHECK(p_##name != NULL)
+    FN(w, ULONG, inet_network, (const char *));
+    FN(w, void *, getnetbyname, (const char *));
+    FN(w, void, s_perror, (const char *, void *));
+    FN(w, SOCKET, rresvport, (int *));
+    FN(w, SOCKET, rcmd, (char **, USHORT, const char *, const char *, const char *, int *));
+    FN(w, int, sethostname, (const char *, int));
+    FN(w, int, dn_expand, (const unsigned char *, const unsigned char *, const unsigned char *, char *, int));
+    FN(w, int, EnumProtocolsA, (int *, void *, DWORD *));
+    FN(m, int, EnumProtocolsW, (int *, void *, DWORD *));
+    FN(w, int, GetTypeByNameA, (const char *, GUID *));
+    FN(w, int, GetNameByTypeA, (GUID *, char *, DWORD));
+    FN(w, int, GetAddressByNameA, (DWORD, GUID *, char *, int *, DWORD, void *, void *, DWORD *, char *, DWORD *));
+    FN(w, int, GetServiceA, (DWORD, GUID *, char *, DWORD, void *, DWORD *, void *));
+    FN(w, int, SetServiceA, (DWORD, DWORD, DWORD, void *, void *, DWORD *));
+    FN(w, DWORD, WsControl, (DWORD, DWORD, void *, DWORD *, void *, DWORD *));
+    FN(w, int, WSARecvEx, (SOCKET, char *, int, int *));
+    if (fails) return;
+
+    CHECK(p_inet_network("1.2.3.4") == 0x01020304);   /* host byte order */
+    CHECK(p_inet_network("not an address") == INADDR_NONE);
+    CHECK(p_getnetbyname("loopback") == NULL && WSAGetLastError() == WSANO_DATA);
+    WSASetLastError(WSAEWOULDBLOCK); p_s_perror("sockmsg s_perror test", NULL);
+    int port = 0;
+    SOCKET rs = p_rresvport(&port);
+    CHECK((rs != INVALID_SOCKET && port >= 512 && port < 1024) || (rs == INVALID_SOCKET && WSAGetLastError() == WSAEACCES));
+    if (rs != INVALID_SOCKET) closesocket(rs);
+    CHECK(p_rresvport(NULL) == INVALID_SOCKET && WSAGetLastError() == WSAEFAULT);
+    char *host = "localhost";
+    CHECK(p_rcmd(&host, 514, "a", "b", "ls", NULL) == INVALID_SOCKET && WSAGetLastError() == WSAEOPNOTSUPP);
+    CHECK(p_sethostname("x", 1) == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
+    /* dn_expand: "www.example.com" then "mail" + a pointer back to "example.com" */
+    static const unsigned char msg[] = { 3, 'w', 'w', 'w', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 4, 'm', 'a', 'i', 'l', 0xC0, 4 };
+    char name[256];
+    CHECK(p_dn_expand(msg, msg + sizeof msg, msg + 17, name, sizeof name) == 7 && !strcmp(name, "mail.example.com"));
+    CHECK(p_dn_expand(msg, msg + 10, msg, name, sizeof name) == -1);   /* runs past the end */
+
+    /* EnumProtocols: PROTOCOL_INFO entries with the strings behind them */
+    DWORD len = 0;
+    CHECK(p_EnumProtocolsA(NULL, NULL, &len) == SOCKET_ERROR && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len >= 2 * sizeof(PROTOINFO));
+    char *pb = malloc(len);
+    int np = p_EnumProtocolsA(NULL, pb, &len);
+    CHECK(np == 4);
+    PROTOINFO *pi = (PROTOINFO *)pb;
+    CHECK(np > 0 && pi[0].iSocketType == SOCK_STREAM && pi[0].iProtocol == IPPROTO_TCP && (pi[0].dwServiceFlags & XP_GUARANTEED_DELIVERY) && !strcmp(pi[0].lpProtocol, "MSAFD Tcpip [TCP/IP]"));
+    CHECK(np > 1 && pi[1].iProtocol == IPPROTO_UDP && (pi[1].dwServiceFlags & XP_CONNECTIONLESS));
+    free(pb);
+    int udp_only[] = { IPPROTO_UDP, 0 };
+    len = 0; p_EnumProtocolsW(udp_only, NULL, &len);
+    pb = malloc(len);
+    np = p_EnumProtocolsW(udp_only, pb, &len);
+    pi = (PROTOINFO *)pb;
+    CHECK(np == 2 && pi[0].iProtocol == IPPROTO_UDP && !wcscmp(pi[0].lpProtocol, L"MSAFD Tcpip [UDP/IP]"));
+    free(pb);
+    CHECK(p_EnumProtocolsA(NULL, NULL, NULL) == SOCKET_ERROR);
+
+    /* service types: SVCID_TCP(port) */
+    GUID g, tcp80 = { (0x0009 << 16) | 80, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    CHECK(p_GetTypeByNameA("http", &g) == 0 && !memcmp(&g, &tcp80, sizeof g));
+    CHECK(p_GetTypeByNameA("no-such-service", &g) == SOCKET_ERROR && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+    char sname[32];
+    CHECK(p_GetNameByTypeA(&tcp80, sname, sizeof sname) == 0 && !strcmp(sname, "http"));
+    CHECK(p_GetNameByTypeA(&tcp80, sname, 2) == SOCKET_ERROR && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    GUID bogus = { 0x12345678, 1, 2, { 0 } };
+    CHECK(p_GetNameByTypeA(&bogus, sname, sizeof sname) == SOCKET_ERROR && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+    /* GetAddressByName: CSADDR_INFO for 127.0.0.1:80 over TCP */
+    char abuf[512]; DWORD alen = sizeof abuf;
+    CHECK(p_GetAddressByNameA(NS_DEFAULT, &tcp80, "127.0.0.1", NULL, 0, NULL, abuf, &alen, NULL, NULL) == 1);
+    CSADDR *ci = (CSADDR *)abuf;
+    struct sockaddr_in *ra = (struct sockaddr_in *)ci->RemoteAddr.lpSockaddr;
+    CHECK(ci->iSocketType == SOCK_STREAM && ci->iProtocol == IPPROTO_TCP && ci->RemoteAddr.iSockaddrLength == sizeof(struct sockaddr_in));
+    CHECK(ra->sin_family == AF_INET && ra->sin_port == htons(80) && ra->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    alen = 8;
+    CHECK(p_GetAddressByNameA(NS_DEFAULT, &tcp80, "127.0.0.1", NULL, 0, NULL, abuf, &alen, NULL, NULL) == SOCKET_ERROR && GetLastError() == ERROR_INSUFFICIENT_BUFFER && alen > 8);
+    alen = sizeof abuf;
+    CHECK(p_GetAddressByNameA(NS_DEFAULT, &bogus, "127.0.0.1", NULL, 0, NULL, abuf, &alen, NULL, NULL) == SOCKET_ERROR);
+    DWORD bl = sizeof abuf;
+    CHECK(p_GetServiceA(NS_DEFAULT, &tcp80, "http", PROP_ALL, abuf, &bl, NULL) == SOCKET_ERROR && GetLastError() == ERROR_SERVICE_NOT_FOUND);
+    DWORD st;
+    CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, abuf, NULL, &st) == SOCKET_ERROR && GetLastError() == ERROR_NOT_SUPPORTED);
+    DWORD rl = 0;
+    CHECK(p_WsControl(17, 0, abuf, &rl, abuf, &rl) == ERROR_INVALID_PARAMETER);   /* only IPPROTO_TCP */
+
+    /* recv on a datagram that does not fit: WSAEMSGSIZE (bug: was a success); WSARecvEx: MSG_PARTIAL */
+    SOCKET u1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), u2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(u1, (struct sockaddr *)&a, sizeof a);
+    int al = sizeof a; getsockname(u1, (struct sockaddr *)&a, &al);
+    char b[4];
+    sendto(u2, "123456", 6, 0, (struct sockaddr *)&a, sizeof a); Sleep(20);
+    CHECK(recv(u1, b, sizeof b, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE && !memcmp(b, "1234", 4));
+    sendto(u2, "abcdef", 6, 0, (struct sockaddr *)&a, sizeof a); Sleep(20);
+    int fl = 0;
+    CHECK(p_WSARecvEx(u1, b, sizeof b, &fl) == 4 && fl == MSG_PARTIAL && !memcmp(b, "abcd", 4));
+    sendto(u2, "xy", 2, 0, (struct sockaddr *)&a, sizeof a); Sleep(20);
+    fl = 0;
+    CHECK(p_WSARecvEx(u1, b, sizeof b, &fl) == 2 && fl == 0);
+    CHECK(p_WSARecvEx(u1, b, sizeof b, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    closesocket(u1); closesocket(u2);
+
+    /* WSAHtonl/WSANtohl/WSAHtons: the socket and the pointer are checked (bug: WSAHtons checked neither) */
+    SOCKET t = socket(AF_INET, SOCK_STREAM, 0);
+    u_long l; u_short sh;
+    CHECK(WSAHtonl(t, 0x01020304, &l) == 0 && l == 0x04030201);
+    CHECK(WSANtohl(t, 0x01020304, &l) == 0 && l == 0x04030201);
+    CHECK(WSAHtons(t, 0x0102, &sh) == 0 && sh == 0x0201);
+    CHECK(WSAHtonl((SOCKET)0xdead0, 1, &l) == SOCKET_ERROR && WSAGetLastError() == WSAENOTSOCK);
+    CHECK(WSAHtons((SOCKET)0xdead0, 1, &sh) == SOCKET_ERROR && WSAGetLastError() == WSAENOTSOCK);
+    CHECK(WSANtohl(t, 1, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    CHECK(WSANtohs(t, 1, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    /* WSAEnumProtocolsA, WSADuplicateSocketA */
+    len = 0;
+    CHECK(WSAEnumProtocolsA(NULL, NULL, &len) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS && len == 4 * sizeof(WSAPROTOCOL_INFOA));
+    WSAPROTOCOL_INFOA pa[4];
+    CHECK(WSAEnumProtocolsA(NULL, pa, &len) == 4 && pa[2].iAddressFamily == AF_INET6 && !strcmp(pa[0].szProtocol, "MSAFD Tcpip [TCP/IP]"));
+    WSAPROTOCOL_INFOA dup;
+    CHECK(WSADuplicateSocketA(t, GetCurrentProcessId(), &dup) == 0 && dup.iSocketType == SOCK_STREAM && dup.iAddressFamily == AF_INET);
+    SOCKET t2 = WSASocketA(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &dup, 0, 0);
+    CHECK(t2 != INVALID_SOCKET);
+    CHECK(WSADuplicateSocketA(t, GetCurrentProcessId(), NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    closesocket(t2);   /* (closing one duplicate still closes the shared fd: open item, see the 26-io-lifetime work) */
+    closesocket(t);
+    /* GetNameInfoW */
+    WCHAR hw[64], sw[16];
+    struct sockaddr_in sa = { 0 }; sa.sin_family = AF_INET; sa.sin_port = htons(8080); sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(GetNameInfoW((struct sockaddr *)&sa, sizeof sa, hw, 64, sw, 16, NI_NUMERICHOST | NI_NUMERICSERV) == 0 && !wcscmp(hw, L"127.0.0.1") && !wcscmp(sw, L"8080"));
+    CHECK(GetNameInfoW((struct sockaddr *)&sa, 0, hw, 64, sw, 16, NI_NUMERICHOST) != 0);
+    /* WSAConnectByName, WSASendDisconnect, WSARecvDisconnect */
+    struct sockaddr_in la; SOCKET l2 = listener(&la);
+    char ps[8]; snprintf(ps, sizeof ps, "%u", ntohs(la.sin_port));
+    SOCKET cc = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in loc, rem; DWORD ll = sizeof loc, rml = sizeof rem;
+    struct timeval tv = { 5, 0 };
+    CHECK(WSAConnectByNameA(cc, "127.0.0.1", ps, &ll, (struct sockaddr *)&loc, &rml, (struct sockaddr *)&rem, &tv, NULL));
+    CHECK(rem.sin_port == la.sin_port && rem.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && loc.sin_family == AF_INET && loc.sin_port != 0);
+    SOCKET sc = accept(l2, NULL, NULL);
+    CHECK(WSASendDisconnect(cc, NULL) == 0);
+    CHECK(recv(sc, b, sizeof b, 0) == 0);   /* the peer sees the end of the stream */
+    CHECK(WSARecvDisconnect(sc, NULL) == 0);
+    CHECK(WSASendDisconnect((SOCKET)0xdead0, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAENOTSOCK);
+    closesocket(cc); closesocket(sc);
+    struct sockaddr_in dead; SOCKET dl = listener(&dead); closesocket(dl);
+    snprintf(ps, sizeof ps, "%u", ntohs(dead.sin_port));
+    cc = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(!WSAConnectByNameA(cc, "127.0.0.1", ps, NULL, NULL, NULL, NULL, &tv, NULL) && WSAGetLastError() == WSAECONNREFUSED);
+    CHECK(!WSAConnectByNameA(cc, NULL, ps, NULL, NULL, NULL, NULL, &tv, NULL) && WSAGetLastError() == WSAEINVAL);
+    closesocket(cc); closesocket(l2);
+}
+
+/* WSAStartup: Windows' 32/64-bit WSADATA layouts (bug: the 32-bit one was laid out like x64, so
+ * szDescription came out empty) and the version it agrees on; blocking hooks for 1.1 callers */
+static void startup_and_hooks(void)
+{
+    WSADATA d;
+    memset(&d, 0xcc, sizeof d);
+    CHECK(WSAStartup(MAKEWORD(2, 0), &d) == 0 && d.wVersion == MAKEWORD(2, 0) && d.wHighVersion == MAKEWORD(2, 2));
+    CHECK(!strcmp(d.szDescription, "WinSock 2.0") && !strcmp(d.szSystemStatus, "Running"));
+    CHECK(WSAStartup(MAKEWORD(3, 1), &d) == 0 && d.wVersion == MAKEWORD(2, 2));
+    CHECK(WSAStartup(MAKEWORD(0, 9), &d) == WSAVERNOTSUPPORTED);
+    WSACleanup(); WSACleanup();
+    /* 2.x: the hooks are gone */
+    CHECK(WSASetBlockingHook((FARPROC)startup_and_hooks) == NULL && WSAGetLastError() == WSAEOPNOTSUPP);
+    CHECK(WSAUnhookBlockingHook() == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
+    CHECK(WSACancelBlockingCall() == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
+    CHECK(!WSAIsBlocking());
+    /* 1.1 */
+    CHECK(WSAStartup(MAKEWORD(1, 1), &d) == 0 && d.wVersion == MAKEWORD(1, 1) && d.iMaxSockets > 0);
+    FARPROC def = WSASetBlockingHook((FARPROC)startup_and_hooks);
+    CHECK(def != NULL);
+    CHECK(WSASetBlockingHook(def) == (FARPROC)startup_and_hooks);
+    CHECK(WSASetBlockingHook(NULL) == NULL && WSAGetLastError() == WSAEFAULT);
+    CHECK(WSAUnhookBlockingHook() == 0);
+    CHECK(WSACancelBlockingCall() == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);   /* nothing blocking */
+    WSACleanup();
+    CHECK(WSAStartup(MAKEWORD(2, 2), &d) == 0 && d.wVersion == MAKEWORD(2, 2));
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -343,6 +577,9 @@ int main(void)
     async_select_tcp();
     async_select_udp_and_errors();
     async_resolvers();
+    wsock32_ordinals();
+    winsock_extras();
+    startup_and_hooks();
     DestroyWindow(win);
     WSACleanup();
     if (!fails) printf("SOCKMSG OK\n");

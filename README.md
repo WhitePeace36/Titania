@@ -35,7 +35,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **Direct3D 12 via VKD3D-Proton 3.1** (d3d12 + d3d12core, DXGI from DXVK, swapchain on the queue) | ✅ |
 | **Games: Godot 4.7.2** (official Windows build; Vulkan and D3D12 renderers). Faster than Wine 11 when CPU-bound, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | ✅ |
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
-| Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
+| Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, `WSAAsyncSelect` and the `WSAAsyncGetXByY` resolvers, wsock32 (own ordinals, Winsock 1.1), overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
 | IP Helper: adapters, interface tables, LUIDs, change notifications (netlink) | ✅ |
 | Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on native PipeWire, PulseAudio protocol as fallback; waveOut/waveIn, PlaySound; builtin XAudio2 2.7-2.9 and X3DAudio | ✅ (DirectSound, xWMA: roadmap) |
 | Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx` | ✅ (WGI/DirectInput: roadmap) |

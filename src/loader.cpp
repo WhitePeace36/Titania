@@ -216,9 +216,11 @@ static const char *ordinal_name(const char *lname, const char *func)
 {
     if (func[0] != '#') return NULL;
     WORD ord = (WORD)atoi(func + 1);
-    const char *dll = !strcmp(lname, "wsock32") ? "ws2_32" : lname;   /* wsock32 shares ws2_32's ordinals */
+    /* each DLL has its own numbers: wsock32 #10-#12 are inet_addr/inet_ntoa/ioctlsocket, ws2_32's are
+     * ioctlsocket/inet_addr/inet_ntoa (bug: wsock32 borrowed ws2_32's table, so 4Classic's
+     * inet_addr(str) ran ioctlsocket) */
     for (const auto &o : ordinal_names)
-        if (o.ordinal == ord && !strcmp(o.dll, dll)) return o.name;
+        if (o.ordinal == ord && !strcmp(o.dll, lname)) return o.name;
     return NULL;
 }
 static void *builtin_lookup_name(const char *dll, const char *func);

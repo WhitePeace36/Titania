@@ -590,6 +590,12 @@ arrives after a new selection or `closesocket`.
 (pointers into the caller's buffer, 32/64-bit) before posting; the copy and `WSACancelAsyncRequest`
 share a lock, so a cancelled request never touches the buffer. `getprotobyname` uses Windows'
 protocol table, not the host's `/etc/protocols`.
+`wsock32` has its own ordinal numbers (`#10`-`#12` are `inet_addr`/`inet_ntoa`/`ioctlsocket`, not
+ws2_32's order) and Winsock 1.1 `IPPROTO_IP` option numbers in its `getsockopt`/`setsockopt`; the
+rest resolves through the group (ws2_32, mswsock). mswsock carries the NT4 name-service calls
+(`EnumProtocols`, `GetTypeByName`/`GetNameByType` on `SVCID_TCP`/`SVCID_UDP` GUIDs from the services
+database, `GetAddressByName` as `CSADDR_INFO`) and the BSD extras (`dn_expand`, `rresvport`,
+`inet_network`). Blocking hooks answer Winsock 1.1 callers only, as on Windows.
 
 ## 12. COM and audio (`include/com.h`, `src/audio.cpp`)
 

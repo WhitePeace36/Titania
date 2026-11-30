@@ -19,6 +19,8 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <resolv.h>
+#include <stddef.h>
 #include <poll.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -146,14 +148,27 @@ static void addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *w
 
 /* ------------------------------------------------------------------ startup */
 
-typedef struct { WORD wVersion, wHighVersion; USHORT iMaxSockets, iMaxUdpDg; char *lpVendorInfo; char szDescription[257]; char szSystemStatus[129]; } WSADATA64;
-static WINAPI int tt_WSAStartup(WORD ver, WSADATA64 *d)
+#if TT_64
+typedef struct { WORD wVersion, wHighVersion; USHORT iMaxSockets, iMaxUdpDg; char *lpVendorInfo; char szDescription[257]; char szSystemStatus[129]; } WS_WSADATA;
+TT_ASSERT64(sizeof(WS_WSADATA) == 408, "WSADATA layout");
+#else   /* 32-bit: the strings come first */
+typedef struct { WORD wVersion, wHighVersion; char szDescription[257]; char szSystemStatus[129]; USHORT iMaxSockets, iMaxUdpDg; char *lpVendorInfo; } WS_WSADATA;
+static_assert(sizeof(WS_WSADATA) == 400, "WSADATA layout");
+#endif
+#define WSAVERNOTSUPPORTED 10092
+static WORD wsa_version = 0x0202;   /* the version the last WSAStartup agreed on */
+static WINAPI int tt_WSAStartup(WORD ver, WS_WSADATA *d)
 {
+    if (!(BYTE)ver) return WSAVERNOTSUPPORTED;   /* below 1.0 */
     if (!d) return WSAEFAULT;
     memset(d, 0, sizeof *d);
-    d->wVersion = (BYTE)ver >= 2 ? 0x0202 : ver; d->wHighVersion = 0x0202;
-    snprintf(d->szDescription, sizeof d->szDescription, "Titania Winsock 2.2 (BSD sockets)");
+    BYTE major = (BYTE)ver, minor = (BYTE)(ver >> 8);
+    d->wVersion = major > 2 || (major == 2 && minor > 2) ? 0x0202 : ver;   /* min(requested, 2.2) */
+    d->wHighVersion = 0x0202;
+    if (major == 1) { d->iMaxSockets = 32767; d->iMaxUdpDg = 65467; }   /* Winsock 1.1 fields, 0 for 2.x callers */
+    snprintf(d->szDescription, sizeof d->szDescription, "WinSock 2.0");
     snprintf(d->szSystemStatus, sizeof d->szSystemStatus, "Running");
+    wsa_version = d->wVersion;
     __atomic_add_fetch(&wsa_started, 1, __ATOMIC_RELAXED);
     return 0;
 }
@@ -923,6 +938,7 @@ static WINAPI int tt_recv(SOCKET h, char *b, int len, int flags)
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
         if (tt_debug > 1) TT_TRACE("recv(%p fd %d, %d) -> %zd%s\n", (void *)h, r.fd, len, k, k < 0 ? strerror(errno) : "");
         if (k < 0) { if (got) break; return fail(); }
+        if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* bug: a truncated datagram was a success */
         trace_data("recv", h, b + got, (long)k);
         got += (size_t)k;
         if (!(flags & 8) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
@@ -1381,12 +1397,18 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     set_wsa(WSAEOPNOTSUPP);
     return FALSE;
 }
+/* recv that reports a datagram cut short as MSG_PARTIAL with the bytes received, not WSAEMSGSIZE */
 static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
 {
-    int f = flags ? *flags : 0;
-    int r = tt_recv(h, b, len, f);
-    if (flags) *flags = 0;
-    return r;
+    if (!flags) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (r.s->type == SOCK_STREAM) { int n = tt_recv(h, b, len, *flags); if (n >= 0) *flags = 0; return n; }
+    iovec v = { b, (size_t)(len > 0 ? len : 0) };
+    msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
+    ssize_t k = do_recvmsg(r, &m, host_rflags(*flags) & ~MSG_WAITALL);
+    if (k < 0) return fail();
+    *flags = (m.msg_flags & MSG_TRUNC) ? 0x8000 /* MSG_PARTIAL */ : 0;
+    return (int)k;
 }
 
 static const struct { WS_GUID g; void *fn; } ext_fns[] = {
@@ -1776,8 +1798,9 @@ static WINAPI LPCWSTR tt_InetNtopW(int af, const void *src, LPWSTR dst, size_t n
 { char b[64]; if (!tt_inet_ntop(af, src, b, sizeof b)) return nullptr; tt_utf8_to_utf16(b, -1, dst, (int)n); return dst; }
 static WINAPI USHORT tt_htons(USHORT v) { return __builtin_bswap16(v); }
 static WINAPI ULONG tt_htonl(ULONG v) { return __builtin_bswap32(v); }
-static WINAPI int tt_WSAHtons(SOCKET s, USHORT v, USHORT *o) { (void)s; *o = __builtin_bswap16(v); return 0; }
-static WINAPI int tt_WSANtohs(SOCKET s, USHORT v, USHORT *o) { (void)s; *o = __builtin_bswap16(v); return 0; }
+static int wsa_swap_check(SOCKET s, const void *out);
+static WINAPI int tt_WSAHtons(SOCKET s, USHORT v, USHORT *o) { if (wsa_swap_check(s, o)) return SOCKET_ERROR; *o = __builtin_bswap16(v); return 0; }   /* bug: no socket or pointer check */
+static WINAPI int tt_WSANtohs(SOCKET s, USHORT v, USHORT *o) { if (wsa_swap_check(s, o)) return SOCKET_ERROR; *o = __builtin_bswap16(v); return 0; }
 
 
 /* ------------------------------------------------------------------ protocols, WSAAsyncGetXByY */
@@ -2184,6 +2207,347 @@ static WINAPI int tt_WSAStringToAddressA(const char *str, int af, void *info, vo
 static WINAPI int tt_WSAStringToAddressW(const WCHAR *str, int af, void *info, void *out, int *len)
 { tt::U8 s(str); return tt_WSAStringToAddressA(s.c_str(), af, info, out, len); }
 
+/* ------------------------------------------------------------------ Winsock 1.1 leftovers, A variants, wsock32 */
+
+/* Blocking hooks exist for Winsock 1.1 callers only (WSAStartup agreed on 1.x); 2.x callers get
+ * WSAEOPNOTSUPP. Titania's blocking calls wait in the kernel and never call the hook. */
+static __thread FARPROC blocking_hook;
+static WINAPI BOOL tt_default_blocking_hook(void)
+{
+    alignas(8) char m[64];   /* MSG */
+    auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageA");
+    if (!peek(m, nullptr, 0, 0, 1 /* PM_REMOVE */)) return FALSE;
+    ((BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage"))(m);
+    ((LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageA"))(m);
+    return TRUE;
+}
+static bool winsock2_caller() { return (BYTE)wsa_version >= 2; }
+static WINAPI FARPROC tt_WSASetBlockingHook(FARPROC f)
+{
+    if (winsock2_caller()) { set_wsa(WSAEOPNOTSUPP); return nullptr; }
+    if (!f) { set_wsa(WSAEFAULT); return nullptr; }
+    FARPROC prev = blocking_hook ? blocking_hook : (FARPROC)tt_default_blocking_hook;
+    blocking_hook = f;
+    return prev;
+}
+static WINAPI int tt_WSAUnhookBlockingHook(void)
+{
+    if (winsock2_caller()) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+    blocking_hook = nullptr;
+    return 0;
+}
+static WINAPI int tt_WSACancelBlockingCall(void)
+{
+    set_wsa(winsock2_caller() ? WSAEOPNOTSUPP : WSAEINVAL);   /* 1.1: no blocking call is running a hook */
+    return SOCKET_ERROR;
+}
+static WINAPI BOOL tt_WSAIsBlocking(void) { return FALSE; }
+static WINAPI int tt_WSApSetPostRoutine(void *routine) { (void)routine; return 0; }   /* WOW's message post hook: messages go to PostMessage */
+static WINAPI int tt_WEP(void) { return 0; }
+
+/* WSAHtonl & co. check the socket like Windows (its provider defines the byte order) */
+static int wsa_swap_check(SOCKET s, const void *out)
+{
+    sref r; if (!r.get(s)) return SOCKET_ERROR;
+    if (!out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    return 0;
+}
+static WINAPI int tt_WSAHtonl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(s, o)) return SOCKET_ERROR; *o = __builtin_bswap32(v); return 0; }
+static WINAPI int tt_WSANtohl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(s, o)) return SOCKET_ERROR; *o = __builtin_bswap32(v); return 0; }
+
+static WINAPI int tt_GetNameInfoW(const void *sa, int salen, WCHAR *host, DWORD hl, WCHAR *serv, DWORD sl, int flags)
+{
+    char h[NI_MAXHOST], sv[NI_MAXSERV];
+    int r = tt_getnameinfo(sa, salen, host ? h : nullptr, host ? (DWORD)sizeof h : 0, serv ? sv : nullptr, serv ? (DWORD)sizeof sv : 0, flags);
+    if (r) return r;
+    if (host && tt_utf8_to_utf16(h, -1, host, (int)hl) <= 0 && hl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (serv && tt_utf8_to_utf16(sv, -1, serv, (int)sl) <= 0 && sl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    return 0;
+}
+
+/* WSAPROTOCOL_INFOA: the W layout with a char szProtocol[256] */
+static const int WSAPROTOCOL_INFOA_SIZE = (int)offsetof(WSAPROTOCOL_INFOW_, szProtocol) + 256;
+static void protocol_w_to_a(const WSAPROTOCOL_INFOW_ *w, char *a)
+{
+    memcpy(a, w, offsetof(WSAPROTOCOL_INFOW_, szProtocol));
+    tt_utf16_to_utf8(w->szProtocol, -1, a + offsetof(WSAPROTOCOL_INFOW_, szProtocol), 256);
+}
+static WINAPI int tt_WSAEnumProtocolsA(int *protos, char *buf, DWORD *len)
+{
+    WSAPROTOCOL_INFOW_ w[4]; DWORD wl = sizeof w;
+    int n = fill_protocols(protos, w, &wl);
+    if (n < 0) return n;
+    if (!len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    DWORD need = (DWORD)(n * WSAPROTOCOL_INFOA_SIZE);
+    if (!buf || *len < need) { *len = need; set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+    for (int i = 0; i < n; i++) protocol_w_to_a(&w[i], buf + i * WSAPROTOCOL_INFOA_SIZE);
+    return n;
+}
+static WINAPI int tt_WSADuplicateSocketA(SOCKET h, DWORD pid, char *info)
+{
+    WSAPROTOCOL_INFOW_ w;
+    if (!info) { sref r; if (!r.get(h)) return SOCKET_ERROR; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (tt_WSADuplicateSocketW(h, pid, &w)) return SOCKET_ERROR;
+    protocol_w_to_a(&w, info);
+    return 0;
+}
+static WINAPI int tt_WSALookupServiceBeginA(void *q, DWORD flags, HANDLE *h) { return tt_WSALookupServiceBeginW(q, flags, h); }
+static WINAPI int tt_WSALookupServiceNextA(HANDLE h, DWORD flags, DWORD *len, void *res) { return tt_WSALookupServiceNextW(h, flags, len, res); }
+static WINAPI int tt_WSAEnumNameSpaceProvidersA(DWORD *len, void *buf) { return tt_WSAEnumNameSpaceProvidersW(len, buf); }
+static WINAPI int tt_WSASetServiceA(void *q, int op, DWORD flags) { return tt_WSASetServiceW(q, op, flags); }
+
+/* TCP and UDP carry no disconnect data: these are shutdown() */
+static WINAPI int tt_WSASendDisconnect(SOCKET h, WSABUF *data) { (void)data; sref r; if (!r.get(h)) return SOCKET_ERROR; return shutdown(r.fd, SHUT_WR) ? fail() : 0; }
+static WINAPI int tt_WSARecvDisconnect(SOCKET h, WSABUF *data)
+{
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (shutdown(r.fd, SHUT_RD)) return fail();
+    if (data) data->len = 0;
+    return 0;
+}
+
+/* WSAConnectByName: resolve, then try each address until one connects within the timeout */
+static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
+{
+    sref r; if (!r.get(h)) return FALSE;
+    if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
+    if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
+    addrinfo hints = {}, *res = nullptr;
+    hints.ai_family = r.s->family; hints.ai_socktype = r.s->type;
+    int g = getaddrinfo(node, service, &hints, &res);
+    if (g) { set_wsa(eai_to_wsa(g)); return FALSE; }
+    int ms = tv ? (int)(tv->tv_sec * 1000 + tv->tv_usec / 1000) : -1;
+    int err = WSAEHOSTUNREACH;
+    bool ok = false;
+    for (addrinfo *a = res; a && !ok; a = a->ai_next) {
+        int rc;
+        do rc = connect(r.fd, a->ai_addr, a->ai_addrlen); while (rc < 0 && errno == EINTR);
+        if (rc && errno == EINPROGRESS) {
+            pollfd p = { r.fd, POLLOUT, 0 };
+            do rc = poll(&p, 1, ms); while (rc < 0 && errno == EINTR);
+            if (rc == 0) { err = WSAETIMEDOUT; break; }
+            int e = 0; socklen_t l = sizeof e; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &e, &l);
+            if (e) { err = errno_to_wsa(e); continue; }
+            rc = 0;
+        }
+        if (rc) { err = errno_to_wsa(errno); continue; }
+        ok = true;
+        if (raddr && rlen) { sockaddr_storage ss = {}; memcpy(&ss, a->ai_addr, a->ai_addrlen); int n = (int)*rlen; addr_out(&ss, a->ai_addrlen, raddr, &n); *rlen = (DWORD)n; }
+    }
+    freeaddrinfo(res);
+    if (!ok) { set_wsa(err); return FALSE; }
+    set_state(r.s, ST_CONNECTED);
+    if (laddr && llen) { sockaddr_storage ss; socklen_t sl = sizeof ss; getsockname(r.fd, (sockaddr *)&ss, &sl); int n = (int)*llen; addr_out(&ss, sl, laddr, &n); *llen = (DWORD)n; }
+    return TRUE;
+}
+static WINAPI BOOL tt_WSAConnectByNameA(SOCKET h, const char *node, const char *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
+{ return connect_by_name(h, node, service, llen, laddr, rlen, raddr, tv, reserved); }
+static WINAPI BOOL tt_WSAConnectByNameW(SOCKET h, const WCHAR *node, const WCHAR *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
+{
+    if (!node || !service) return connect_by_name(h, nullptr, nullptr, llen, laddr, rlen, raddr, tv, reserved);
+    tt::U8 n(node), s(service);
+    return connect_by_name(h, n.c_str(), s.c_str(), llen, laddr, rlen, raddr, tv, reserved);
+}
+
+/* ---- wsock32 (Winsock 1.1): its own option numbers, BSD extras and the NT4 name-service API */
+
+/* Winsock 1.1's IPPROTO_IP option numbers differ from Winsock 2's */
+static int ws1_ip_option(int level, int opt)
+{
+    if (level != 0) return opt;
+    static const int map[] = { -1, -1, 9, 10, 11, 12, 13, 4, 3, 14 };   /* 2 MULTICAST_IF ... 7 TTL, 8 TOS, 9 DONTFRAGMENT */
+    return opt >= 2 && opt <= 9 ? map[opt] : opt;
+}
+static WINAPI int tt_ws1_setsockopt(SOCKET h, int level, int opt, const char *val, int len) { return tt_setsockopt(h, level, ws1_ip_option(level, opt), val, len); }
+static WINAPI int tt_ws1_getsockopt(SOCKET h, int level, int opt, char *val, int *len) { return tt_getsockopt(h, level, ws1_ip_option(level, opt), val, len); }
+static WINAPI ULONG tt_inet_network(const char *s) { ULONG a = s ? tt_inet_addr(s) : 0xFFFFFFFFu; return a == 0xFFFFFFFFu ? a : __builtin_bswap32(a); }
+static WINAPI void *tt_getnetbyname(const char *name) { set_wsa(name ? WSANO_DATA : WSAEFAULT); return nullptr; }   /* Windows has no networks database */
+static WINAPI void tt_s_perror(const char *msg, void *unused)
+{
+    (void)unused;
+    fprintf(stderr, "%s: Winsock error %d\n", msg ? msg : "", wsa_error);
+}
+static WINAPI SOCKET tt_rresvport(int *port)
+{
+    if (!port) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
+    SOCKET s = tt_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return s;
+    for (int p = *port > 0 && *port < 1024 ? *port : 1023; p >= 512; p--) {   /* a reserved port, from *port downwards */
+        sockaddr_in a = {}; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)p);
+        if (!tt_bind(s, &a, sizeof a)) { *port = p; return s; }
+        if (wsa_error != WSAEADDRINUSE) break;
+    }
+    int e = wsa_error;
+    tt_closesocket(s);
+    set_wsa(e == WSAEADDRINUSE ? WSAEADDRINUSE : WSAEACCES);
+    return INVALID_SOCKET;
+}
+/* the r-commands need a reserved source port and rshd/rexecd on the peer: not offered */
+static WINAPI SOCKET tt_rcmd(char **host, USHORT port, const char *lu, const char *ru, const char *cmd, int *fd2) { (void)host; (void)port; (void)lu; (void)ru; (void)cmd; (void)fd2; set_wsa(WSAEOPNOTSUPP); return INVALID_SOCKET; }
+static WINAPI SOCKET tt_rexec(char **host, int port, const char *user, const char *pw, const char *cmd, int *fd2) { (void)host; (void)port; (void)user; (void)pw; (void)cmd; (void)fd2; set_wsa(WSAEOPNOTSUPP); return INVALID_SOCKET; }
+static WINAPI int tt_sethostname(const char *name, int len) { (void)name; (void)len; set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+static WINAPI int tt_dn_expand(const unsigned char *msg, const unsigned char *eom, const unsigned char *src, char *dst, int len)
+{
+    if (!msg || !eom || !src || !dst) { set_wsa(WSAEFAULT); return -1; }
+    return dn_expand(msg, eom, src, dst, len);
+}
+
+/* NT4 RNR API: service types are SVCID_TCP(port)/SVCID_UDP(port) GUIDs from the services database */
+#define ERROR_INSUFFICIENT_BUFFER_ 122
+#define ERROR_INVALID_PARAMETER_ 87
+#define ERROR_SERVICE_DOES_NOT_EXIST_ 1060
+#define ERROR_SERVICE_NOT_FOUND_ 1243
+#define ERROR_NOT_SUPPORTED_ 50
+static const uint8_t svcid_tail[8] = { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 };
+static int svcid_kind(const WS_GUID *g)   /* 9 TCP, 10 UDP, 0x2a8 host names, else 0 */
+{
+    if (!g || g->Data2 || memcmp(g->Data4, svcid_tail, 8)) return 0;
+    if ((g->Data1 >> 16) == 9 || (g->Data1 >> 16) == 10) return (int)(g->Data1 >> 16);
+    if (g->Data1 == 0x0002a800 || g->Data1 == 0x0002a803) return 0x2a8;
+    return 0;
+}
+static int type_by_name(const char *name, WS_GUID *g)
+{
+    if (!name || !g) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
+    struct servent se, *res = nullptr; char tmp[4096];
+    int kind = 9;
+    getservbyname_r(name, "tcp", &se, tmp, sizeof tmp, &res);
+    if (!res) { kind = 10; getservbyname_r(name, "udp", &se, tmp, sizeof tmp, &res); }
+    if (!res) { set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_); return SOCKET_ERROR; }
+    memset(g, 0, sizeof *g);
+    g->Data1 = ((uint32_t)kind << 16) | ntohs((uint16_t)res->s_port);
+    memcpy(g->Data4, svcid_tail, 8);
+    return 0;
+}
+static WINAPI int tt_GetTypeByNameA(const char *name, WS_GUID *g) { return type_by_name(name, g); }
+static WINAPI int tt_GetTypeByNameW(const WCHAR *name, WS_GUID *g) { if (!name) return type_by_name(nullptr, g); tt::U8 n(name); return type_by_name(n.c_str(), g); }
+static int name_by_type(const WS_GUID *g, std::string &out)
+{
+    int k = svcid_kind(g);
+    if (k != 9 && k != 10) { set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_); return SOCKET_ERROR; }
+    struct servent se, *res = nullptr; char tmp[4096];
+    getservbyport_r(htons((uint16_t)(g->Data1 & 0xFFFF)), k == 9 ? "tcp" : "udp", &se, tmp, sizeof tmp, &res);
+    if (!res) { set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_); return SOCKET_ERROR; }
+    out = res->s_name;
+    return 0;
+}
+static WINAPI int tt_GetNameByTypeA(const WS_GUID *g, char *name, DWORD len)
+{
+    std::string s;
+    if (!name) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
+    if (name_by_type(g, s)) return SOCKET_ERROR;
+    if (s.size() + 1 > len) { set_wsa(ERROR_INSUFFICIENT_BUFFER_); return SOCKET_ERROR; }
+    memcpy(name, s.c_str(), s.size() + 1);
+    return 0;
+}
+static WINAPI int tt_GetNameByTypeW(const WS_GUID *g, WCHAR *name, DWORD len)   /* len in bytes, as for the A form */
+{
+    std::string s;
+    if (!name) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
+    if (name_by_type(g, s)) return SOCKET_ERROR;
+    if ((s.size() + 1) * 2 > len) { set_wsa(ERROR_INSUFFICIENT_BUFFER_); return SOCKET_ERROR; }
+    tt_utf8_to_utf16(s.c_str(), -1, name, (int)(len / 2));
+    return 0;
+}
+/* GetAddressByName: CSADDR_INFO entries (local: the family's any-address, remote: the resolved one)
+ * followed by their sockaddrs; RES_SERVICE gives the local addresses to bind instead */
+typedef struct { void *lpSockaddr; INT iSockaddrLength; } WS_SOCKET_ADDRESS_;
+typedef struct { WS_SOCKET_ADDRESS_ LocalAddr, RemoteAddr; INT iSocketType, iProtocol; } WS_CSADDR_INFO;
+static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, const int *protos, DWORD res_flags, void *async,
+                           void *buf, DWORD *len, WCHAR *walias, char *alias, DWORD *alen)
+{
+    if (!type || !len || async) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
+    if (ns != 0 && ns != 10 && ns != 11 && ns != 12) { set_wsa(ERROR_SERVICE_NOT_FOUND_); return SOCKET_ERROR; }   /* NS_DEFAULT, TCPIP_LOCAL/HOSTS, DNS */
+    int kind = svcid_kind(type);
+    if (!kind) { set_wsa(ERROR_SERVICE_NOT_FOUND_); return SOCKET_ERROR; }
+    uint16_t port = kind == 0x2a8 ? 0 : (uint16_t)(type->Data1 & 0xFFFF);
+    std::vector<std::pair<int, int>> kinds;   /* socket type, protocol */
+    bool tcp = kind != 10, udp = kind == 10;
+    if (protos) { tcp = udp = false; for (const int *p = protos; *p; p++) { if (*p == IPPROTO_TCP) tcp = true; if (*p == IPPROTO_UDP) udp = true; } }
+    if (tcp) kinds.push_back({ SOCK_STREAM, IPPROTO_TCP });
+    if (udp) kinds.push_back({ SOCK_DGRAM, IPPROTO_UDP });
+    std::vector<uint32_t> addrs;
+    if (res_flags & 4 /* RES_SERVICE */) addrs.push_back(htonl(INADDR_ANY));
+    else {
+        db_entry e;
+        if (!host_by_name(name, &e)) for (auto &a : e.addrs) { uint32_t v; memcpy(&v, a.data(), 4); addrs.push_back(v); }
+    }
+    size_t n = addrs.size() * kinds.size();
+    DWORD need = (DWORD)(n * (sizeof(WS_CSADDR_INFO) + 2 * 16));
+    if (alen) {   /* no aliases: an empty multi-string */
+        DWORD w = walias ? 4 : 2;
+        if (*alen >= w && (walias || alias)) memset(walias ? (void *)walias : (void *)alias, 0, w);
+        *alen = w;
+    }
+    if (!buf || *len < need) { *len = need; set_wsa(ERROR_INSUFFICIENT_BUFFER_); return SOCKET_ERROR; }
+    WS_CSADDR_INFO *ci = (WS_CSADDR_INFO *)buf;
+    char *sa = (char *)(ci + n);
+    size_t i = 0;
+    for (uint32_t a : addrs)
+        for (auto &k : kinds) {
+            sockaddr_in *loc = (sockaddr_in *)(sa + i * 32), *rem = (sockaddr_in *)(sa + i * 32 + 16);
+            memset(loc, 0, 32); loc->sin_family = AF_INET; rem->sin_family = AF_INET; rem->sin_port = htons(port); rem->sin_addr.s_addr = a;
+            if (res_flags & 4) loc->sin_port = htons(port);
+            ci[i] = { { loc, 16 }, { rem, 16 }, k.first, k.second };
+            i++;
+        }
+    *len = need;
+    return (int)n;
+}
+static WINAPI int tt_GetAddressByNameA(DWORD ns, WS_GUID *type, char *name, int *protos, DWORD res, void *async, void *buf, DWORD *len, char *alias, DWORD *alen)
+{ return address_by_name(ns, type, name, protos, res, async, buf, len, nullptr, alias, alen); }
+static WINAPI int tt_GetAddressByNameW(DWORD ns, WS_GUID *type, WCHAR *name, int *protos, DWORD res, void *async, void *buf, DWORD *len, WCHAR *alias, DWORD *alen)
+{
+    tt::U8 n(name ? name : (const WCHAR *)u"");
+    return address_by_name(ns, type, name ? n.c_str() : nullptr, protos, res, async, buf, len, alias ? alias : nullptr, nullptr, alen);
+}
+/* no name-space providers to register with or query (as WSASetService/WSALookupService) */
+static WINAPI int tt_GetServiceA(DWORD ns, WS_GUID *g, char *name, DWORD props, void *buf, DWORD *len, void *async)
+{ (void)ns; (void)g; (void)name; (void)props; (void)buf; (void)len; (void)async; set_wsa(ERROR_SERVICE_NOT_FOUND_); return SOCKET_ERROR; }
+static WINAPI int tt_GetServiceW(DWORD ns, WS_GUID *g, WCHAR *name, DWORD props, void *buf, DWORD *len, void *async)
+{ (void)ns; (void)g; (void)name; (void)props; (void)buf; (void)len; (void)async; set_wsa(ERROR_SERVICE_NOT_FOUND_); return SOCKET_ERROR; }
+static WINAPI int tt_SetServiceA(DWORD ns, DWORD op, DWORD flags, void *info, void *async, DWORD *status)
+{ (void)ns; (void)op; (void)flags; (void)info; (void)async; if (status) *status = 0; set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
+static WINAPI int tt_SetServiceW(DWORD ns, DWORD op, DWORD flags, void *info, void *async, DWORD *status)
+{ (void)ns; (void)op; (void)flags; (void)info; (void)async; if (status) *status = 0; set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
+static WINAPI int tt_NPLoadNameSpaces(DWORD *ver, LONG *buf, DWORD *len) { (void)ver; (void)buf; (void)len; return 0; }   /* no name spaces */
+/* WsControl: the Windows 9x TCP/IP query interface; the request checks of Windows, then unsupported */
+static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *reqlen, void *resp, DWORD *resplen)
+{
+    (void)action; (void)resplen;
+    if (proto != IPPROTO_TCP || !req) return ERROR_INVALID_PARAMETER_;
+    if (!reqlen || *reqlen < 24 /* TDIObjectID */) return 12 /* ERROR_INVALID_ACCESS */;
+    if (!resp) return ERROR_INVALID_PARAMETER_;
+    TT_FIXME("WsControl(action %u) not supported\n", (unsigned)action);
+    return ERROR_NOT_SUPPORTED_;
+}
+/* PROTOCOL_INFO (EnumProtocols): the catalogue entries with the XP_* flags */
+typedef struct { DWORD dwServiceFlags; INT iAddressFamily, iMaxSockAddr, iMinSockAddr, iSocketType, iProtocol; DWORD dwMessageSize; void *lpProtocol; } WS_PROTOCOL_INFO;
+static int enum_protocols(const int *protos, void *buf, DWORD *len, bool wide)
+{
+    if (!len) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
+    WSAPROTOCOL_INFOW_ w[4]; DWORD wl = sizeof w;
+    int n = fill_protocols(protos, w, &wl);
+    if (n < 0) return n;
+    DWORD ssize = wide ? 256 * 2 : 256;
+    DWORD need = (DWORD)n * (DWORD)(sizeof(WS_PROTOCOL_INFO) + ssize);
+    if (!buf || *len < need) { *len = need; set_wsa(ERROR_INSUFFICIENT_BUFFER_); return SOCKET_ERROR; }
+    WS_PROTOCOL_INFO *pi = (WS_PROTOCOL_INFO *)buf;
+    char *str = (char *)(pi + n);
+    for (int i = 0; i < n; i++, str += ssize) {
+        DWORD f = w[i].dwServiceFlags1;
+        pi[i].dwServiceFlags = (f & 0x7FF) | ((f & 0x2000) ? 0x800 : 0) | ((f & 0x40000) ? 0x1000 : 0);   /* XP1_QOS_SUPPORTED, XP1_PARTIAL_MESSAGE */
+        pi[i].iAddressFamily = w[i].iAddressFamily; pi[i].iMaxSockAddr = w[i].iMaxSockAddr; pi[i].iMinSockAddr = w[i].iMinSockAddr;
+        pi[i].iSocketType = w[i].iSocketType; pi[i].iProtocol = w[i].iProtocol; pi[i].dwMessageSize = w[i].dwMessageSize;
+        if (wide) memcpy(str, w[i].szProtocol, ssize); else tt_utf16_to_utf8(w[i].szProtocol, -1, str, 256);
+        pi[i].lpProtocol = str;
+    }
+    *len = need;
+    return n;
+}
+static WINAPI int tt_EnumProtocolsA(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, false); }
+static WINAPI int tt_EnumProtocolsW(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, true); }
+
 TT_EXPORTS("ws2_32", ws2_32,
     TT_X(WSAStartup), TT_X(WSACleanup), TT_X(WSAGetLastError), TT_X(WSASetLastError), TT_X(socket), TT_X(WSASocketW), TT_X(WSASocketA),
     TT_X(closesocket), TT_X(shutdown), TT_X(bind), TT_X(listen), TT_X(accept), TT_X(WSAAccept), TT_X(connect), TT_X(WSAConnect), TT_X(send), TT_X(recv), TT_X(sendto),
@@ -2201,5 +2565,14 @@ TT_EXPORTS("ws2_32", ws2_32,
     TT_X(WSAAddressToStringW), TT_X(WSAAddressToStringA), TT_X(WSAStringToAddressW), TT_X(WSAStringToAddressA),
     TT_X(WSAEnumProtocolsW), TT_X(WSCEnumProtocols), TT_X(WSCGetProviderPath),
     TT_X(WSADuplicateSocketW), TT_X(WSALookupServiceBeginW), TT_X(WSALookupServiceNextW), TT_X(WSALookupServiceEnd),
-    TT_X(WSAEnumNameSpaceProvidersW), TT_X(WSASetServiceW))
-TT_EXPORTS("mswsock", mswsock, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx))
+    TT_X(WSAEnumNameSpaceProvidersW), TT_X(WSASetServiceW),
+    TT_X(WSASetBlockingHook), TT_X(WSAUnhookBlockingHook), TT_X(WSACancelBlockingCall), TT_X(WSAIsBlocking), TT_X(WSApSetPostRoutine), TT_X(WEP),
+    TT_X(WSAHtonl), TT_X(WSANtohl), TT_X(GetNameInfoW), TT_X(WSAEnumProtocolsA), TT_X(WSADuplicateSocketA),
+    TT_X(WSALookupServiceBeginA), TT_X(WSALookupServiceNextA), TT_X(WSAEnumNameSpaceProvidersA), TT_X(WSASetServiceA),
+    TT_X(WSASendDisconnect), TT_X(WSARecvDisconnect), TT_X(WSAConnectByNameA), TT_X(WSAConnectByNameW))
+TT_EXPORTS("mswsock", mswsock, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx),
+    TT_X(EnumProtocolsA), TT_X(EnumProtocolsW), TT_X(GetAddressByNameA), TT_X(GetAddressByNameW), TT_X(GetTypeByNameA), TT_X(GetTypeByNameW),
+    TT_X(GetNameByTypeA), TT_X(GetNameByTypeW), TT_X(GetServiceA), TT_X(GetServiceW), TT_X(SetServiceA), TT_X(SetServiceW), TT_X(NPLoadNameSpaces),
+    TT_X(dn_expand), TT_X(rcmd), TT_X(rexec), TT_X(rresvport), TT_X(s_perror), TT_X(sethostname), TT_X(getnetbyname), TT_X(inet_network))
+/* wsock32: everything else resolves through the group (ws2_32, mswsock); these differ from ws2_32's */
+TT_EXPORTS("wsock32", wsock32, { "setsockopt", (void *)tt_ws1_setsockopt }, { "getsockopt", (void *)tt_ws1_getsockopt }, TT_X(WsControl))
