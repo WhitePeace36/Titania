@@ -39,8 +39,80 @@ static int sse_fault(unsigned unmask, float a, float b, DWORD want)
     return fp_code == want && fp_nparams == 2 && fp_info0 == 0 && fp_info1 == fp_ctx_mxcsr;
 }
 
+/* dynamic function tables (JITs): RtlAddFunctionTable, RtlInstallFunctionTableCallback,
+ * RtlLookupFunctionEntry, RtlDeleteFunctionTable, growable tables. Code regions outside any module. */
+static BYTE *jit; static RUNTIME_FUNCTION cb_rf[1], other_rf[1];
+static int cb_calls, cb_inner_ok;
+static RUNTIME_FUNCTION *WINAPI table_cb(DWORD64 pc, void *ctx)
+{
+    cb_calls++;
+    /* bug: the dynamic-table lock was not recursive and held while callbacks ran, so a callback that
+     * adds a table or looks up another entry (JITs do) deadlocked. Wine and Windows allow it. */
+    DWORD64 ob = (DWORD64)(jit + 0x10000), b = 0;
+    BOOLEAN added = RtlAddFunctionTable(other_rf, 1, ob);
+    RUNTIME_FUNCTION *f = RtlLookupFunctionEntry(ob + 0x18, &b, NULL);
+    cb_inner_ok = ctx == (void *)0x1234 && pc == (DWORD64)jit + 0x120 && added && f == &other_rf[0] && b == ob && RtlDeleteFunctionTable(other_rf);
+    return &cb_rf[0];
+}
+static DWORD WINAPI cb_lookup_thread(void *arg)
+{
+    DWORD64 b = 0;
+    *(RUNTIME_FUNCTION **)arg = RtlLookupFunctionEntry((DWORD64)jit + 0x120, &b, NULL);
+    return b == (DWORD64)jit ? 0 : 1;
+}
+static int dyn_tables(void)
+{
+    int ok = 1;
+    jit = VirtualAlloc(NULL, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD64 base = (DWORD64)jit, b = 0;
+    static RUNTIME_FUNCTION rf[2];
+    rf[0].BeginAddress = 0x100; rf[0].EndAddress = 0x180; rf[0].UnwindData = 0x1000;
+    rf[1].BeginAddress = 0x200; rf[1].EndAddress = 0x280; rf[1].UnwindData = 0x1000;
+    other_rf[0].BeginAddress = 0x10; other_rf[0].EndAddress = 0x20; other_rf[0].UnwindData = 0x1000;
+    cb_rf[0].BeginAddress = 0x100; cb_rf[0].EndAddress = 0x140; cb_rf[0].UnwindData = 0x1000;
+    /* RtlAddFunctionTable / RtlLookupFunctionEntry / RtlDeleteFunctionTable */
+    if (RtlLookupFunctionEntry(base + 0x110, &b, NULL) != NULL) ok = 0;   /* not registered yet */
+    if (!RtlAddFunctionTable(rf, 2, base)) ok = 0;
+    if (RtlLookupFunctionEntry(base + 0x210, &b, NULL) != &rf[1] || b != base) ok = 0;
+    b = 1;
+    if (RtlLookupFunctionEntry(base + 0x1C0, &b, NULL) != NULL) ok = 0;   /* a gap between entries */
+    if (!RtlDeleteFunctionTable(rf)) ok = 0;
+    if (RtlDeleteFunctionTable(rf)) ok = 0;                                /* no longer registered */
+    if (RtlLookupFunctionEntry(base + 0x210, &b, NULL) != NULL) ok = 0;
+    printf("function tables: %s\n", ok ? "ok" : "FAIL");
+    /* RtlInstallFunctionTableCallback: the identifier's two low bits must be set */
+    if (RtlInstallFunctionTableCallback(base, base, 0x1000, table_cb, (void *)0x1234, NULL)) { ok = 0; printf("callback: identifier without low bits accepted\n"); }
+    if (!RtlInstallFunctionTableCallback(base | 3, base, 0x1000, table_cb, (void *)0x1234, NULL)) ok = 0;
+    RUNTIME_FUNCTION *found = NULL;
+    HANDLE th = CreateThread(NULL, 0, cb_lookup_thread, &found, 0, NULL);
+    if (WaitForSingleObject(th, 5000) != WAIT_OBJECT_0) {
+        printf("callback lookup deadlocked\nSEH FAIL\n"); fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), 1);
+    }
+    DWORD code = 1; GetExitCodeThread(th, &code); CloseHandle(th);
+    if (code || found != &cb_rf[0] || cb_calls != 1 || !cb_inner_ok) { ok = 0; printf("callback: code %lu found %p calls %d inner %d\n", code, found, cb_calls, cb_inner_ok); }
+    if (!RtlDeleteFunctionTable((RUNTIME_FUNCTION *)(base | 3))) ok = 0;
+    if (RtlLookupFunctionEntry(base + 0x120, &b, NULL) != NULL || cb_calls != 1) ok = 0;
+    /* growable tables: entries become visible as the table grows */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    DWORD (WINAPI *pRtlAddGrowableFunctionTable)(void **, RUNTIME_FUNCTION *, DWORD, DWORD, ULONG_PTR, ULONG_PTR) = (void *)GetProcAddress(nt, "RtlAddGrowableFunctionTable");
+    void (WINAPI *pRtlGrowFunctionTable)(void *, DWORD) = (void *)GetProcAddress(nt, "RtlGrowFunctionTable");
+    void (WINAPI *pRtlDeleteGrowableFunctionTable)(void *) = (void *)GetProcAddress(nt, "RtlDeleteGrowableFunctionTable");
+    void *gt = NULL;
+    if (pRtlAddGrowableFunctionTable(&gt, rf, 1, 2, base, base + 0x1000) != 0 || !gt) ok = 0;
+    if (RtlLookupFunctionEntry(base + 0x110, &b, NULL) != &rf[0] || RtlLookupFunctionEntry(base + 0x210, &b, NULL) != NULL) ok = 0;
+    pRtlGrowFunctionTable(gt, 2);
+    if (RtlLookupFunctionEntry(base + 0x210, &b, NULL) != &rf[1]) ok = 0;
+    pRtlDeleteGrowableFunctionTable(gt);
+    if (RtlLookupFunctionEntry(base + 0x110, &b, NULL) != NULL) ok = 0;
+    printf("dynamic function tables: %s\n", ok ? "ok" : "FAIL");
+    VirtualFree(jit, 0, MEM_RELEASE);
+    return ok;
+}
+
 int main(void) {
     AddVectoredExceptionHandler(1, veh);
+    if (!dyn_tables()) { printf("SEH FAIL\n"); return 1; }
     int fp_ok = 1;
     /* bug: every floating-point fault was reported as STATUS_FLOAT_DIVIDE_BY_ZERO without parameters */
     if (!sse_fault(0x200, 1.0f, 0.0f, STATUS_FLOAT_DIVIDE_BY_ZERO)) fp_ok = 0;      /* ZM: 1/0 */

@@ -47,7 +47,9 @@ typedef struct dyn_table {
     struct dyn_table *next;
 } dyn_table;
 static dyn_table *dyn_tables;
-static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
+/* recursive, as Wine's and Windows' lock: it is held while a table callback runs, and JIT callbacks
+ * add tables or look up other entries */
+static pthread_mutex_t dyn_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
 static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
 {
@@ -70,7 +72,7 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         *known_code = true;
         *base = (DWORD64)m->base;
         if (m->pdata) fe = search_table(m->pdata, m->npdata, (DWORD)(pc - *base));
-    } else {
+    } else if (__atomic_load_n(&dyn_tables, __ATOMIC_ACQUIRE)) {   /* no JIT tables: no lock (host frames) */
         pthread_mutex_lock(&dyn_lock);
         for (dyn_table *d = dyn_tables; d; d = d->next) {
             if (pc < d->start || pc >= d->end) continue;
@@ -103,8 +105,9 @@ static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD
 static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 base, DWORD len, void *cb, void *ctx, LPCWSTR dll)
 {
     (void)dll;
+    if ((id & 3) != 3) return FALSE;   /* both low bits must be set (they tell callback ids from tables) */
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
-    d->table = (RUNTIME_FUNCTION *)(id | 3); d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (WINAPI *)(DWORD64, void*))cb); d->ctx = ctx;
+    d->table = (RUNTIME_FUNCTION *)id; d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (WINAPI *)(DWORD64, void*))cb); d->ctx = ctx;
     pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
     return TRUE;
 }
@@ -112,7 +115,7 @@ static WINAPI BOOLEAN tt_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
 {
     pthread_mutex_lock(&dyn_lock);
     for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next)
-        if ((*pp)->table == t || (uintptr_t)(*pp)->table == ((uintptr_t)t | 3)) { dyn_table *d = *pp; *pp = d->next; free(d); pthread_mutex_unlock(&dyn_lock); return TRUE; }
+        if ((*pp)->table == t) { dyn_table *d = *pp; *pp = d->next; free(d); pthread_mutex_unlock(&dyn_lock); return TRUE; }
     pthread_mutex_unlock(&dyn_lock);
     return FALSE;
 }
