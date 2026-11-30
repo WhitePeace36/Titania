@@ -237,6 +237,37 @@ static HRESULT WINAPI ac_invoke(IMFAsyncCallback *i, IMFAsyncResult *r)
     return S_OK;
 }
 static IMFAsyncCallbackVtbl ac_vtbl = { ac_qi, ac_addref, ac_release, ac_params, ac_invoke };
+/* Media Foundation keeps its references to a callback until its work item is done, which may be
+ * after Invoke has returned (the result is released on the work-queue thread). A callback that
+ * lives on the stack must not go out of scope before they are gone. Bug (in this test): the
+ * resolver block ended right after the last Invoke; the resolver's ~AsyncResult released the
+ * callback through the dead stack frame on a work-queue thread ("mfsession playback" crashed in
+ * ~AsyncResult in about 1-3 of 10 runs). */
+static BOOL ac_idle(AsyncCb *c)
+{
+    for (int i = 0; i < 1000 && InterlockedCompareExchange(&c->ref, 0, 0) > 1; i++) Sleep(5);
+    return InterlockedCompareExchange(&c->ref, 0, 0) == 1;
+}
+
+/* a callback on its own pages, freed (MEM_RELEASE) by its last Release: any use by Media
+ * Foundation after the final Release faults at once instead of reading stale memory */
+typedef struct { IMFAsyncCallback iface; LONG ref; HANDLE done; IMFAsyncResult *result; LONG *live; } HeapCb;
+static ULONG WINAPI hc_addref(IMFAsyncCallback *i) { return InterlockedIncrement(&((HeapCb *)i)->ref); }
+static ULONG WINAPI hc_release(IMFAsyncCallback *i)
+{
+    HeapCb *c = (HeapCb *)i;
+    LONG r = InterlockedDecrement(&c->ref);
+    if (r == 0) { LONG *live = c->live; CloseHandle(c->done); VirtualFree(c, 0, MEM_RELEASE); InterlockedDecrement(live); }
+    return r;
+}
+static IMFAsyncCallbackVtbl hc_vtbl = { ac_qi, hc_addref, hc_release, ac_params, ac_invoke };
+static HeapCb *hc_new(LONG *live)
+{
+    HeapCb *c = VirtualAlloc(NULL, sizeof *c, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    c->iface.lpVtbl = &hc_vtbl; c->ref = 1; c->done = CreateEventW(NULL, FALSE, FALSE, NULL); c->result = NULL; c->live = live;
+    InterlockedIncrement(live);
+    return c;
+}
 
 /* ================================================================== without media */
 
@@ -811,7 +842,33 @@ static void test_resolver_files(void)
             IMFAsyncResult_Release(cb.result);
         }
         CHECK(IMFSourceResolver_BeginCreateObjectFromURL(r, L"mfsess.mp4", MF_RESOLUTION_MEDIASOURCE, NULL, NULL, NULL, NULL) == E_POINTER);
+        CHECK(ac_idle(&cb));   /* the work items let go of cb before it goes out of scope */
         CloseHandle(cb.done);
+    }
+    /* stress: the callback is freed by its last Release (the program's, or the resolver's on its
+     * work-queue thread, whichever comes last); nothing may touch it after that */
+    {
+        LONG live = 0;
+        for (int i = 0; i < 64; i++) {
+            HeapCb *c = hc_new(&live);
+            const WCHAR *url = i % 16 == 0 ? L"mfsess.mp4" : L"missing.mp4";
+            HRESULT hr = IMFSourceResolver_BeginCreateObjectFromURL(r, url, MF_RESOLUTION_MEDIASOURCE, NULL, NULL, &c->iface, NULL);
+            CHECK(hr == S_OK);
+            if (hr == S_OK && WaitForSingleObject(c->done, 5000) == WAIT_OBJECT_0 && c->result) {
+                IMFAsyncResult *res = c->result;
+                hr = IMFSourceResolver_EndCreateObjectFromURL(r, res, &type, &obj);
+                CHECK(i % 16 == 0 ? hr == S_OK && obj : hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !obj);
+                if (obj) {
+                    IMFMediaSource *src;
+                    if (IUnknown_QueryInterface(obj, &IID_IMFMediaSource, (void **)&src) == S_OK) { IMFMediaSource_Shutdown(src); IMFMediaSource_Release(src); }
+                    IUnknown_Release(obj); obj = NULL;
+                }
+                IMFAsyncCallback_Release(&c->iface);   /* ours goes first: the resolver may still hold one */
+                IMFAsyncResult_Release(res);
+            } else { CHECK(!"resolver callback"); IMFAsyncCallback_Release(&c->iface); }
+        }
+        for (int i = 0; i < 1000 && InterlockedCompareExchange(&live, 0, 0); i++) Sleep(5);
+        CHECK(live == 0);   /* every callback was released exactly to zero */
     }
     IMFSourceResolver_Release(r);
 
