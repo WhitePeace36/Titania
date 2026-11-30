@@ -549,20 +549,24 @@ public:
         if (dxgi == DXGI_BC1 || dxgi == DXGI_BC1_SRGB) { block_bytes = 8; block_w = 4; }
         else if (dxgi >= DXGI_BC2 && dxgi <= DXGI_BC3_SRGB) { block_bytes = 16; block_w = 4; }
         else block_bytes = wic_pf_find(*fmt)->bpp / 8;
-        size_t off = data_off;
-        for (UINT a = 0; a < array * faces; a++)
+        /* every subresource must lie inside the file: checked per subresource with overflow-checked
+         * sizes, which also bounds the number of frames by the file size */
+        uint64_t off = data_off;
+        for (uint64_t a = 0; a < (uint64_t)array * faces; a++)
             for (UINT m = 0; m < mips; m++) {
-                UINT w = std::max(1u, width >> m), h = std::max(1u, height >> m), dd = std::max(1u, depth >> m);
-                size_t sz = (size_t)((w + block_w - 1) / block_w) * ((h + block_w - 1) / block_w) * block_bytes;
+                UINT w = m < 32 ? std::max(1u, width >> m) : 1, h = m < 32 ? std::max(1u, height >> m) : 1, dd = m < 32 ? std::max(1u, depth >> m) : 1;
+                uint64_t sz;
+                if (__builtin_mul_overflow((uint64_t)((w + block_w - 1) / block_w) * ((h + block_w - 1) / block_w), (uint64_t)block_bytes, &sz))
+                    return WINCODEC_ERR_BADIMAGE;
                 for (UINT s = 0; s < dd; s++) {
-                    Sub sb = { a, m, s, off, w, h };
+                    if (sz > n - off) return WINCODEC_ERR_BADIMAGE;
+                    Sub sb = { (UINT)a, m, s, (size_t)off, w, h };
                     subs.push_back(sb);
-                    wic_frame_info f; f.w = w; f.h = h; f.fmt = fmt; f.off = off; f.len = sz;
+                    wic_frame_info f; f.w = w; f.h = h; f.fmt = fmt; f.off = (size_t)off; f.len = (size_t)sz;
                     frames.push_back(f);
                     off += sz;
                 }
             }
-        if (off > n) return WINCODEC_ERR_BADIMAGE;
         return S_OK;
     }
     static void rgb565(uint16_t c, BYTE *o) { o[2] = (BYTE)(((c >> 11) & 31) * 255 / 31); o[1] = (BYTE)(((c >> 5) & 63) * 255 / 63); o[0] = (BYTE)((c & 31) * 255 / 31); }

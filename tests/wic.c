@@ -1226,6 +1226,35 @@ static void test_malformed(void)
         free(px);
         IWICBitmapDecoder_Release(d);
     }
+    /* DDS DX10 R32G32B32A32_FLOAT, 2^30 x 2^30. Bug: the 2^64-byte surface size wrapped to 0, the
+     * "fits in the file" check passed and CopyBlocks read 8 GiB past the data. */
+    BYTE dds[148 + 16]; memset(dds, 0, sizeof dds);
+    memcpy(dds, "DDS ", 4); put32(dds + 4, 124); put32(dds + 8, 0x1007);
+    put32(dds + 12, 1u << 30); put32(dds + 16, 1u << 30);
+    put32(dds + 76, 32); put32(dds + 80, 4); memcpy(dds + 84, "DX10", 4);
+    put32(dds + 128, DXGI_FORMAT_R32G32B32A32_FLOAT); put32(dds + 132, 3); put32(dds + 140, 1);
+    d = decode_bytes(dds, sizeof dds, &hr);
+    CHECKHR(hr, WINCODEC_ERR_BADIMAGE);
+    if (d) {
+        IWICDdsDecoder *dd = NULL;
+        IWICBitmapDecoder_QueryInterface(d, &IID_IWICDdsDecoder, (void **)&dd);
+        fr = NULL; if (dd) IWICDdsDecoder_GetFrame(dd, 0, 0, 0, &fr);
+        if (fr) {
+            IWICDdsFrameDecode *df = NULL; BYTE blk[16]; WICRect rc = { 1 << 29, 0, 1, 1 };
+            IWICBitmapFrameDecode_QueryInterface(fr, &IID_IWICDdsFrameDecode, (void **)&df);
+            if (df) { IWICDdsFrameDecode_CopyBlocks(df, &rc, 16, 16, blk); IWICDdsFrameDecode_Release(df); }
+            IWICBitmapFrameDecode_Release(fr);
+        }
+        if (dd) IWICDdsDecoder_Release(dd);
+        IWICBitmapDecoder_Release(d);
+    }
+    /* DDS DX10 B8G8R8A8 1x1 with ArraySize 0xffffffff and one texel of data. Bug: the parser built all
+     * 4 billion frames before checking the file size (minutes of work, then out of memory). */
+    put32(dds + 12, 1); put32(dds + 16, 1);
+    put32(dds + 128, DXGI_FORMAT_B8G8R8A8_UNORM); put32(dds + 140, 0xffffffff);
+    d = decode_bytes(dds, 152, &hr);
+    CHECKHR(hr, WINCODEC_ERR_BADIMAGE);
+    if (d) IWICBitmapDecoder_Release(d);
 }
 
 /* ---- component infos ---- */
