@@ -109,12 +109,35 @@ struct gdi_dc : gdi_obj {
     RECT bounds = {}; bool track_bounds = false;
     RECT dirty = {}; bool has_dirty = false;   /* window DCs: what changed, for presentation */
     pixman_region32_t *visrgn = nullptr;       /* window DCs: where they may draw (surface pixels), NULL: all of vis */
+    struct gdi_mf *mf = nullptr;               /* metafile DCs: the recording (metafile.cpp) */
 };
 
 /* ---- handles */
 gdi_obj *gdi_get(HGDIOBJ h, int type = 0);   /* type 0 = any; G_DC also matches memory DCs */
 HGDIOBJ gdi_add(gdi_obj *o);
 gdi_dc *gdi_get_dc(HDC h);
+gdi_dc *gdi_new_metadc(bool emf);              /* a DC for CreateMetaFile/CreateEnhMetaFile (not in the table yet) */
+void gdi_free_dc(gdi_dc *dc);
+void gdi_destroy_obj(gdi_obj *o);
+
+/* ---- metafile recording (metafile.cpp): the drawing functions hand metafile DCs (dc->mf) their calls */
+enum { MF_BKMODE, MF_ROP2, MF_POLYFILL, MF_STRETCH, MF_MAPMODE, MF_TEXTALIGN, MF_RESTOREDC, MF_SAVEDC, MF_TEXTCOLOR, MF_BKCOLOR,
+       MF_WINORG, MF_WINEXT, MF_VPORG, MF_VPEXT, MF_MOVETO, MF_LINETO, MF_RECTANGLE, MF_ELLIPSE, MF_INTERSECT, MF_EXCLUDE,
+       MF_ARC, MF_CHORD, MF_PIE, MF_POLYGON, MF_POLYLINE, MF_POLYBEZIER, MF_POLYLINETO, MF_POLYBEZIERTO };
+void tt_mf_int(gdi_dc *dc, int op, int v);
+void tt_mf_color(gdi_dc *dc, int op, COLORREF c);
+void tt_mf_xy(gdi_dc *dc, int op, int x, int y);
+void tt_mf_rect(gdi_dc *dc, int op, int l, int t, int r, int b);
+void tt_mf_roundrect(gdi_dc *dc, int l, int t, int r, int b, int w, int h);
+void tt_mf_arc(gdi_dc *dc, int op, int l, int t, int r, int b, int xs, int ys, int xe, int ye);
+void tt_mf_poly(gdi_dc *dc, int op, const POINT *p, int n);
+void tt_mf_polypolygon(gdi_dc *dc, const POINT *p, const int *counts, int npoly);
+void tt_mf_pixel(gdi_dc *dc, int x, int y, COLORREF c);
+void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop);
+void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop);
+void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop);
+void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o);
+void tt_mf_object_deleted(HGDIOBJ h);
 void gdi_lock(void);
 void gdi_unlock(void);
 struct gdi_guard { gdi_guard() { gdi_lock(); } ~gdi_guard() { gdi_unlock(); } };

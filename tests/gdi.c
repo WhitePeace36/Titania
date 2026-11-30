@@ -103,6 +103,184 @@ static void test_frame_control(void)
     DeleteDC(dc); DeleteObject(bm);
 }
 
+
+/* ---- metafiles: recording, playback, conversions (src/metafile.cpp) ---- */
+static DWORD *mf_bits;
+static HDC mf_target(void)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 64, -64, 1, 32, BI_RGB } };
+    HDC dc = CreateCompatibleDC(NULL);
+    SelectObject(dc, CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&mf_bits, NULL, 0));
+    PatBlt(dc, 0, 0, 64, 64, WHITENESS);
+    return dc;
+}
+static DWORD mf_px(int x, int y) { return mf_bits[y * 64 + x] & 0xFFFFFF; }
+static int mf_records, mf_stop_after;
+static int CALLBACK count_wmf(HDC h, HANDLETABLE *t, METARECORD *r, int n, LPARAM lp) { (void)h; (void)t; (void)r; (void)n; (void)lp; mf_records++; return mf_stop_after ? mf_records < mf_stop_after : 1; }
+static int CALLBACK count_emf(HDC h, HANDLETABLE *t, const ENHMETARECORD *r, int n, LPARAM lp) { (void)h; (void)t; (void)n; (void)lp; if (r->iType == EMR_ELLIPSE) mf_records++; return 1; }
+static void test_metafiles(void)
+{
+    /* WMF: record a red rectangle and a line, play it */
+    HDC rec = CreateMetaFileW(NULL);
+    CHECK(rec && GetObjectType(rec) == OBJ_METADC);
+    HBRUSH red = CreateSolidBrush(RGB(255, 0, 0));
+    HGDIOBJ old = SelectObject(rec, red);
+    CHECK(Rectangle(rec, 10, 10, 50, 50));
+    SelectObject(rec, GetStockObject(BLACK_PEN));
+    CHECK(MoveToEx(rec, 0, 60, NULL) && LineTo(rec, 63, 60));
+    CHECK(SetPixel(rec, 5, 5, RGB(0, 0, 255)) == RGB(0, 0, 255));
+    SelectObject(rec, old);
+    DeleteObject(red);
+    HMETAFILE wmf = CloseMetaFile(rec);
+    CHECK(wmf != NULL && GetObjectType(wmf) == OBJ_METAFILE);
+    UINT n = GetMetaFileBitsEx(wmf, 0, NULL);
+    BYTE *bits = malloc(n);
+    CHECK(n > 18 && GetMetaFileBitsEx(wmf, n, bits) == n && *(WORD *)bits == 1 && ((WORD *)bits)[2] == 0x300);
+    HDC dc = mf_target();
+    CHECK(PlayMetaFile(dc, wmf));
+    CHECK(mf_px(30, 30) == 0xFF0000 && mf_px(10, 10) == 0 && mf_px(5, 5) == 0x0000FF && mf_px(30, 60) == 0 && mf_px(55, 30) == 0xFFFFFF);
+    /* bits -> handle, a file and back */
+    HMETAFILE w2 = SetMetaFileBitsEx(n, bits);
+    CHECK(w2 != NULL);
+    WCHAR tmp[MAX_PATH], file[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    swprintf(file, MAX_PATH, L"%sttsweep.wmf", tmp);
+    HMETAFILE w3 = CopyMetaFileW(w2, file);
+    CHECK(w3 != NULL);
+    HMETAFILE w4 = GetMetaFileW(file);
+    CHECK(w4 != NULL);
+    PatBlt(dc, 0, 0, 64, 64, WHITENESS);
+    CHECK(PlayMetaFile(dc, w4) && mf_px(30, 30) == 0xFF0000);
+    mf_records = 0; mf_stop_after = 0;
+    CHECK(EnumMetaFile(dc, w4, count_wmf, 0) && mf_records >= 8);
+    mf_records = 0; mf_stop_after = 2;
+    CHECK(!EnumMetaFile(dc, w4, count_wmf, 0) && mf_records == 2);     /* the callback stops it */
+    DeleteFileW(file);
+    /* failures */
+    SetLastError(0xdeadbeef);
+    CHECK(SetMetaFileBitsEx(4, (const BYTE *)"junk") == NULL && GetLastError() == ERROR_INVALID_DATA);
+    CHECK(!PlayMetaFile(NULL, wmf));
+    CHECK(CloseMetaFile(dc) == NULL);                                       /* not a metafile DC */
+    CHECK(GetMetaFileW(L"C:\\no\\such.wmf") == NULL);
+    CHECK(DeleteMetaFile(w2) && DeleteMetaFile(w3) && DeleteMetaFile(w4) && !DeleteMetaFile(w4));
+
+    /* EMF: a blue ellipse; bug: CloseEnhMetaFile made an empty metafile and PlayEnhMetaFile drew nothing */
+    rec = CreateEnhMetaFileW(NULL, NULL, NULL, L"app\0pic\0\0");
+    CHECK(rec && GetObjectType(rec) == OBJ_ENHMETADC);
+    HBRUSH blue = CreateSolidBrush(RGB(0, 0, 255));
+    old = SelectObject(rec, blue);
+    SelectObject(rec, GetStockObject(NULL_PEN));
+    CHECK(Ellipse(rec, 0, 0, 64, 64));
+    SelectObject(rec, old); DeleteObject(blue);
+    HENHMETAFILE emf = CloseEnhMetaFile(rec);
+    CHECK(emf != NULL);
+    ENHMETAHEADER eh;
+    CHECK(GetEnhMetaFileHeader(emf, sizeof eh, &eh) == sizeof eh && eh.dSignature == ENHMETA_SIGNATURE && eh.nRecords >= 5 && eh.nHandles >= 2);
+    CHECK(eh.rclBounds.left == 0 && eh.rclBounds.right == 63);
+    WCHAR desc[16];
+    CHECK(GetEnhMetaFileDescriptionW(emf, 16, desc) == 9 && !wcscmp(desc, L"app") && !wcscmp(desc + 4, L"pic"));
+    RECT all = { 0, 0, 64, 64 };
+    PatBlt(dc, 0, 0, 64, 64, WHITENESS);
+    CHECK(PlayEnhMetaFile(dc, emf, &all));
+    CHECK(mf_px(32, 32) == 0x0000FF && mf_px(1, 1) == 0xFFFFFF);
+    RECT half = { 0, 0, 32, 32 };                                           /* scaled into the given rectangle */
+    PatBlt(dc, 0, 0, 64, 64, WHITENESS);
+    CHECK(PlayEnhMetaFile(dc, emf, &half) && mf_px(16, 16) == 0x0000FF && mf_px(48, 48) == 0xFFFFFF);
+    mf_records = 0;
+    CHECK(EnumEnhMetaFile(NULL, emf, count_emf, NULL, NULL) && mf_records == 1);
+    SetLastError(0xdeadbeef);
+    CHECK(!PlayEnhMetaFile(dc, emf, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    UINT en = GetEnhMetaFileBits(emf, 0, NULL);
+    BYTE *eb = malloc(en);
+    CHECK(GetEnhMetaFileBits(emf, en, eb) == en);
+    HENHMETAFILE e2 = SetEnhMetaFileBits(en, eb);
+    CHECK(e2 != NULL);
+    swprintf(file, MAX_PATH, L"%sttsweep.emf", tmp);
+    HENHMETAFILE e3 = CopyEnhMetaFileW(e2, file), e4 = GetEnhMetaFileW(file);
+    CHECK(e3 && e4);
+    PatBlt(dc, 0, 0, 64, 64, WHITENESS);
+    CHECK(PlayEnhMetaFile(dc, e4, &all) && mf_px(32, 32) == 0x0000FF);
+    DeleteFileW(file);
+    CHECK(SetEnhMetaFileBits(4, (const BYTE *)"junk") == NULL);
+    /* conversions: the WMF as an EMF, the EMF as a WMF */
+    METAFILEPICT mfp = { MM_ANISOTROPIC, 0, 0, NULL };
+    HENHMETAFILE conv = SetWinMetaFileBits(n, bits, NULL, &mfp);
+    CHECK(conv != NULL);
+    mf_records = 0;
+    CHECK(conv && EnumEnhMetaFile(NULL, conv, count_emf, NULL, NULL));
+    UINT wn = GetWinMetaFileBits(emf, 0, NULL, MM_ANISOTROPIC, dc);
+    BYTE *wb = malloc(wn ? wn : 1);
+    CHECK(wn > 18 && GetWinMetaFileBits(emf, wn, wb, MM_ANISOTROPIC, dc) == wn && ((WORD *)wb)[2] == 0x300);
+    HMETAFILE back = SetMetaFileBitsEx(wn, wb);
+    PatBlt(dc, 0, 0, 64, 64, WHITENESS);
+    CHECK(back && PlayMetaFile(dc, back) && mf_px(32, 32) == 0x0000FF);
+    DeleteMetaFile(back); free(wb);
+    DeleteEnhMetaFile(conv); DeleteEnhMetaFile(e2); DeleteEnhMetaFile(e3); DeleteEnhMetaFile(e4);
+    CHECK(DeleteEnhMetaFile(emf) && !DeleteEnhMetaFile(emf));
+    free(eb); free(bits); DeleteMetaFile(wmf);
+    /* SetMapperFlags */
+    CHECK(SetMapperFlags(dc, 1) == 0 && SetMapperFlags(dc, 0) == 1);
+    CHECK(SetMapperFlags((HDC)0x1234, 1) == GDI_ERROR);
+    DeleteDC(dc);
+    /* DeleteDC throws a recording away */
+    rec = CreateMetaFileW(NULL);
+    Rectangle(rec, 0, 0, 5, 5);
+    CHECK(DeleteDC(rec));
+}
+
+/* ---- metafiles: unusual and malformed input ---- */
+static void test_metafile_edges(void)
+{
+    HDC dc = mf_target();
+    HANDLETABLE *ht = calloc(1, sizeof(HANDLETABLE) + 8 * sizeof(HGDIOBJ));
+    /* an EMR_POLYLINE claiming 0x7FFFFFFF points in a 28-byte record: refused, no huge allocation */
+    DWORD poly[7] = { EMR_POLYLINE, 28, 0, 0, 0, 0, 0x7FFFFFFF };
+    CHECK(!PlayEnhMetaFileRecord(dc, ht, (const ENHMETARECORD *)poly, 8));
+    /* EMR_POLYPOLYGON whose counts do not add up to its points */
+    DWORD pp[12] = { EMR_POLYPOLYGON, 48, 0, 0, 0, 0, 1, 1, 5, 0, 0, 0 };
+    CHECK(!PlayEnhMetaFileRecord(dc, ht, (const ENHMETARECORD *)pp, 8));
+    /* META_STRETCHDIB whose pixels run past the record */
+    WORD sd[40] = { 0 };
+    *(DWORD *)sd = 40; sd[2] = META_STRETCHDIB;
+    BITMAPINFOHEADER *bh = (BITMAPINFOHEADER *)(sd + 3 + 11);
+    bh->biSize = sizeof *bh; bh->biWidth = 1000; bh->biHeight = 1000; bh->biPlanes = 1; bh->biBitCount = 32;
+    CHECK(!PlayMetaFileRecord(dc, ht, (METARECORD *)sd, 8));
+    CHECK(!PlayEnhMetaFileRecord(NULL, ht, (const ENHMETARECORD *)poly, 8));
+    free(ht);
+    /* a header claiming more bytes than the file: GetEnhMetaFileHeader copies only what exists */
+    HDC rec = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    Rectangle(rec, 0, 0, 4, 4);
+    HENHMETAFILE e = CloseEnhMetaFile(rec);
+    UINT n = GetEnhMetaFileBits(e, 0, NULL);
+    BYTE *b = malloc(n);
+    GetEnhMetaFileBits(e, n, b);
+    ((ENHMETAHEADER *)b)->nSize = 100000;
+    HENHMETAFILE big = SetEnhMetaFileBits(n, b);
+    CHECK(big && GetEnhMetaFileHeader(big, 0, NULL) <= n);
+    DeleteEnhMetaFile(big); free(b);
+    /* handles of the wrong kind, twice, after close */
+    SetLastError(0xdeadbeef);
+    CHECK(!PlayMetaFile(dc, (HMETAFILE)e) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!DeleteMetaFile((HMETAFILE)e) && GetEnhMetaFileBits(e, 0, NULL) == n);
+    CHECK(CloseEnhMetaFile(rec) == NULL);                                   /* closed already */
+    CHECK(GetEnhMetaFileDescriptionW(e, 0, NULL) == 0);                     /* none given */
+    CHECK(DeleteEnhMetaFile(e) && GetEnhMetaFileBits(e, 0, NULL) == 0 && GetEnhMetaFileDescriptionW(e, 0, NULL) == GDI_ERROR);
+    /* deleting an object while it is in a recording frees its slot (META_DELETEOBJECT) */
+    rec = CreateMetaFileW(NULL);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(1, 2, 3));
+    SelectObject(rec, pen);
+    SelectObject(rec, GetStockObject(BLACK_PEN));
+    DeleteObject(pen);
+    HMETAFILE m = CloseMetaFile(rec);
+    UINT wn = GetMetaFileBitsEx(m, 0, NULL);
+    BYTE *wb = malloc(wn); GetMetaFileBitsEx(m, wn, wb);
+    int del = 0;
+    for (UINT off = 18; off + 6 <= wn; ) { DWORD sz = *(DWORD *)(wb + off) * 2; if (*(WORD *)(wb + off + 4) == META_DELETEOBJECT) del++; if (!sz) break; off += sz; }
+    CHECK(del == 1);
+    CHECK(GetMetaFileBitsEx(m, 4, wb) == 4);                                /* a small buffer gets the start */
+    free(wb); DeleteMetaFile(m);
+    DeleteDC(dc);
+}
+
 int main(void)
 {
     /* stock objects */
@@ -384,6 +562,8 @@ int main(void)
     DeleteDC(dc); DeleteDC(dc2); DeleteDC(mdc); DeleteDC(mdc2); DeleteDC(ddc);
     DeleteObject(bm); DeleteObject(bm2); DeleteObject(mono); DeleteObject(mono2); DeleteObject(ddb);
     test_frame_control();
+    test_metafiles();
+    test_metafile_edges();
     if (!fails) printf("GDI OK\n");
     return fails;
 }

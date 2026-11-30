@@ -294,6 +294,7 @@ static WINAPI BOOL tt_MoveToEx(HDC h, int x, int y, POINT *old)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
+    if (dc->mf) { if (old) { old->x = rnd(dc->s.cur_x); old->y = rnd(dc->s.cur_y); } tt_mf_xy(dc, MF_MOVETO, x, y); dc->s.cur_x = x; dc->s.cur_y = y; return TRUE; }
     if (old) { old->x = rnd(dc->s.cur_x); old->y = rnd(dc->s.cur_y); }
     dc->s.cur_x = x; dc->s.cur_y = y;
     if (recording(dc)) { double dx, dy; dev(dc, x, y, &dx, &dy); dc->path.x.push_back(dx); dc->path.y.push_back(dy); dc->path.type.push_back(6); }
@@ -313,6 +314,7 @@ static WINAPI BOOL tt_LineTo(HDC h, int x, int y)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
+    if (dc->mf) { tt_mf_xy(dc, MF_LINETO, x, y); dc->s.cur_x = x; dc->s.cur_y = y; return TRUE; }
     if (recording(dc)) { path_lineto(dc, x, y); dc->s.cur_x = x; dc->s.cur_y = y; return TRUE; }
     figure f;
     double ax, ay, bx, by; dev(dc, dc->s.cur_x, dc->s.cur_y, &ax, &ay); dev(dc, x, y, &bx, &by);
@@ -330,12 +332,14 @@ static WINAPI BOOL tt_Polyline(HDC h, const POINT *pts, int n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || n < 2) return FALSE;
+    if (dc->mf) { tt_mf_poly(dc, MF_POLYLINE, pts, n); return TRUE; }
     return emit(dc, { points_figure(dc, pts, n) }, false);
 }
 static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
+    if (dc->mf) { tt_mf_poly(dc, MF_POLYLINETO, pts, (int)n); if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
     if (recording(dc)) { for (DWORD i = 0; i < n; i++) path_lineto(dc, pts[i].x, pts[i].y); }
     else {
         figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y);
@@ -358,6 +362,7 @@ static WINAPI BOOL tt_Polygon(HDC h, const POINT *pts, int n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || n < 2) return FALSE;
+    if (dc->mf) { tt_mf_poly(dc, MF_POLYGON, pts, n); return TRUE; }
     figure f = points_figure(dc, pts, n); f.closed = true;
     return emit(dc, { f }, true, dc->s.polyfill == 2);
 }
@@ -365,6 +370,7 @@ static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, in
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || !counts) return FALSE;
+    if (dc->mf) { if (n <= 0) return FALSE; tt_mf_polypolygon(dc, pts, counts, n); return TRUE; }
     figures figs;
     for (int i = 0; i < n; i++) { if (counts[i] < 2) return FALSE; figure f = points_figure(dc, pts, counts[i]); f.closed = true; figs.push_back(f); pts += counts[i]; }
     return emit(dc, figs, true, dc->s.polyfill == 2);
@@ -373,6 +379,7 @@ static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || n < 4 || (n - 1) % 3) return FALSE;
+    if (dc->mf) { tt_mf_poly(dc, MF_POLYBEZIER, pts, (int)n); return TRUE; }
     figure f; double x, y; dev(dc, pts[0].x, pts[0].y, &x, &y); f.x.push_back(x); f.y.push_back(y);
     for (DWORD i = 1; i + 2 < n; i += 3) {
         double p[6]; for (int k = 0; k < 3; k++) dev(dc, pts[i + k].x, pts[i + k].y, &p[k * 2], &p[k * 2 + 1]);
@@ -384,6 +391,7 @@ static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || n % 3) return FALSE;
+    if (dc->mf) { tt_mf_poly(dc, MF_POLYBEZIERTO, pts, (int)n); if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
     if (recording(dc)) {
         gdi_path &p = dc->path;
         if (p.type.empty() || (p.type.back() & 1)) { double cx, cy; dev(dc, dc->s.cur_x, dc->s.cur_y, &cx, &cy); p.x.push_back(cx); p.y.push_back(cy); p.type.push_back(6); }
@@ -427,6 +435,7 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
+    if (dc->mf) { tt_mf_rect(dc, MF_RECTANGLE, l, t, r, b); return TRUE; }
     normalize(dc, &l, &t, &r, &b, recording(dc));
     if (recording(dc)) return emit(dc, { rect_figure(dc, l, t, r, b) }, true);
     figure f = rect_figure(dc, l, t, r, b);
@@ -440,6 +449,7 @@ static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
+    if (dc->mf) { tt_mf_rect(dc, MF_ELLIPSE, l, t, r, b); return TRUE; }
     normalize(dc, &l, &t, &r, &b, recording(dc));
     figure f; f.closed = true;
     ellipse_points(dc, l, t, r, b, 0, 2 * M_PI, f.x, f.y);
@@ -450,6 +460,7 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
+    if (dc->mf) { tt_mf_roundrect(dc, l, t, r, b, ew, eh); return TRUE; }
     normalize(dc, &l, &t, &r, &b, recording(dc));
     double rx = std::min(abs(ew), r - l) / 2.0, ry = std::min(abs(eh), b - t) / 2.0;
     if (rx < 1 || ry < 1) return tt_Rectangle(h, l, t, r + 1, b + 1);
@@ -466,6 +477,7 @@ static BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe,
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
+    if (dc->mf && kind < 3) { tt_mf_arc(dc, kind == 0 ? MF_ARC : kind == 1 ? MF_CHORD : MF_PIE, l, t, r, b, xs, ys, xe, ye); return TRUE; }
     if (l > r) std::swap(l, r);
     if (t > b) std::swap(t, b);
     if (!recording(dc)) { r--; b--; }
