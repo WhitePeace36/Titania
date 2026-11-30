@@ -2,7 +2,8 @@
  * Cryptography on the host's OpenSSL libcrypto:
  *   advapi32 CryptoAPI  CryptAcquireContext, hashes (MD5, SHA-1, SHA-2), HMAC, random, session keys
  *                       (CryptDeriveKey/GenKey/ImportKey: RC4, DES, 3DES, AES; CryptEncrypt/Decrypt)
- *   bcrypt (CNG)        hash and HMAC providers, AES (CBC, ECB, GCM), PBKDF2
+ *   bcrypt (CNG)        hash and HMAC providers, AES (CBC, ECB, GCM), PBKDF2; ECDH/ECDSA (P-256/384/521)
+ *                       and RSA key pairs, blobs, secret agreement + KDFs, signatures, RSA encryption
  *   crypt32             certificate stores (ROOT/AuthRoot = the host's CA bundle), contexts with a
  *                       filled CERT_INFO, properties, names, find, chain building and SSL policy
  *                       through OpenSSL's verifier, base64/hex strings, DPAPI
@@ -19,6 +20,10 @@
 #include <openssl/pem.h>
 #include <openssl/bn.h>
 #include <openssl/pkcs7.h>
+#include <openssl/ec.h>
+#include <openssl/rsa.h>
+#include <openssl/kdf.h>
+#include <openssl/param_build.h>
 #include <openssl/provider.h>
 #include <wctype.h>
 #include <fcntl.h>
@@ -30,6 +35,7 @@
 #include <vector>
 #include <algorithm>
 #include <deque>
+#include <memory>
 
 namespace {
 
@@ -120,7 +126,9 @@ struct hasher {
 /* ================================================================== CNG (bcrypt) */
 
 namespace {
-struct cng_alg { DWORD magic = 0x414c4748; std::string name; const EVP_MD *md = nullptr; bool hmac = false, aes = false, rng = false, pbkdf2 = false; std::string mode = "ChainingModeCBC"; };
+enum { AK_NONE, AK_ECDH, AK_ECDSA, AK_RSA };
+struct cng_alg { DWORD magic = 0x414c4748; std::string name; const EVP_MD *md = nullptr; bool hmac = false, aes = false, rng = false, pbkdf2 = false; std::string mode = "ChainingModeCBC";
+                 int asym = AK_NONE, curve = 0; bool generic = false;   /* ECDH/ECDSA/RSA; curve = 256/384/521 bits (generic ECDH/ECDSA: BCRYPT_ECC_CURVE_NAME) */ };
 struct cng_hash { DWORD magic = 0x48415348; hasher h; };
 struct cng_key { DWORD magic = 0x4b455920; cng_alg *alg; std::vector<unsigned char> key; std::string mode; };
 cng_alg *as_alg(void *h) { cng_alg *a = (cng_alg *)h; return a && a->magic == 0x414c4748 ? a : nullptr; }
@@ -185,6 +193,206 @@ NTSTATUS_ aes_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
     if (iv && cbiv >= 16 && k->mode == "ChainingModeCBC" && total >= 16) memcpy(iv, enc ? out + total - 16 : in + cbin - 16, 16);
     return ST_OK;
 }
+
+/* ---- asymmetric keys: ECDH, ECDSA (P-256/384/521) and RSA */
+constexpr NTSTATUS_ ST_INVALID_SIGNATURE = (NTSTATUS_)0xC000A000;
+constexpr ULONG ECDH_PUB_GENERIC = 0x504B4345, ECDH_PRIV_GENERIC = 0x564B4345, ECDSA_PUB_GENERIC = 0x50444345, ECDSA_PRIV_GENERIC = 0x56444345;
+constexpr ULONG RSA_PUB_MAGIC = 0x31415352, RSA_PRIV_MAGIC = 0x32415352, RSA_FULL_MAGIC = 0x33415352;
+
+struct cng_akey {
+    DWORD magic = 0x414b4559;
+    std::string alg;                           /* the provider's name (AlgorithmName) */
+    int kind = AK_NONE, bits = 0;              /* bits: curve size or RSA modulus size */
+    bool generic = false, finalized = false, priv = false;
+    EVP_PKEY *pk = nullptr;
+    ~cng_akey() { if (pk) EVP_PKEY_free(pk); }
+};
+struct cng_secret { DWORD magic = 0x53435254; std::vector<unsigned char> z; ~cng_secret() { OPENSSL_cleanse(z.data(), z.size()); } };
+cng_akey *as_akey(void *h) { cng_akey *a = (cng_akey *)h; return a && a->magic == 0x414b4559 ? a : nullptr; }
+cng_secret *as_secret(void *h) { cng_secret *a = (cng_secret *)h; return a && a->magic == 0x53435254 ? a : nullptr; }
+
+bool asym_alg_init(cng_alg *a, const std::string &n)
+{
+    static const struct { const char *name; int kind, curve; } t[] = {
+        { "ECDH_P256", AK_ECDH, 256 }, { "ECDH_P384", AK_ECDH, 384 }, { "ECDH_P521", AK_ECDH, 521 }, { "ECDH", AK_ECDH, 0 },
+        { "ECDSA_P256", AK_ECDSA, 256 }, { "ECDSA_P384", AK_ECDSA, 384 }, { "ECDSA_P521", AK_ECDSA, 521 }, { "ECDSA", AK_ECDSA, 0 },
+        { "RSA", AK_RSA, 0 }, { "RSA_SIGN", AK_RSA, 0 } };
+    for (auto &e : t)
+        if (n == e.name) { a->asym = e.kind; a->curve = e.curve; a->generic = e.kind != AK_RSA && !e.curve; return true; }
+    return false;
+}
+const char *ec_group(int bits) { return bits == 256 ? "prime256v1" : bits == 384 ? "secp384r1" : bits == 521 ? "secp521r1" : nullptr; }
+int ec_nid(int bits) { return bits == 256 ? NID_X9_62_prime256v1 : bits == 384 ? NID_secp384r1 : NID_secp521r1; }
+const char *ec_curve_name(int bits) { return bits == 256 ? "nistP256" : bits == 384 ? "nistP384" : "nistP521"; }
+int curve_from_name(const WCHAR *w)
+{
+    static const struct { const char *n; int bits; } t[] = { { "nistP256", 256 }, { "secP256r1", 256 }, { "nistP384", 384 }, { "secP384r1", 384 },
+                                                           { "nistP521", 521 }, { "secP521r1", 521 } };
+    for (auto &e : t) if (wieq(w, e.n)) return e.bits;
+    return 0;
+}
+unsigned ec_bytes(int bits) { return (unsigned)(bits + 7) / 8; }
+/* the BCRYPT_ECCKEY_BLOB magic for a key kind, curve and part */
+ULONG ecc_magic(int kind, int bits, bool priv, bool generic)
+{
+    if (generic) return kind == AK_ECDH ? (priv ? ECDH_PRIV_GENERIC : ECDH_PUB_GENERIC) : (priv ? ECDSA_PRIV_GENERIC : ECDSA_PUB_GENERIC);
+    ULONG n = bits == 256 ? 1 : bits == 384 ? 3 : 5;
+    if (priv) n++;
+    return (kind == AK_ECDH ? 0x004B4345u : 0x00534345u) | ((ULONG)('0' + n) << 24);   /* "ECK1".."ECK6", "ECS1".."ECS6" */
+}
+
+struct bn_guard { BIGNUM *b = nullptr; ~bn_guard() { BN_clear_free(b); } };
+/* an EC key from big-endian coordinates (and the private scalar); the public point of a private
+ * key comes from the scalar, and must match the given one unless validation is off */
+EVP_PKEY *ec_from(int bits, const BYTE *x, const BYTE *y, const BYTE *d, bool validate)
+{
+    unsigned cb = ec_bytes(bits);
+    std::vector<unsigned char> pub(1 + 2 * cb); pub[0] = 4;
+    memcpy(&pub[1], x, cb); memcpy(&pub[1 + cb], y, cb);
+    bn_guard bd;
+    if (d) {
+        bd.b = BN_bin2bn(d, (int)cb, NULL);
+        EC_GROUP *g = EC_GROUP_new_by_curve_name(ec_nid(bits));
+        EC_POINT *p = g ? EC_POINT_new(g) : NULL;
+        std::vector<unsigned char> calc(pub.size());
+        bool ok = p && !BN_is_zero(bd.b) && BN_cmp(bd.b, EC_GROUP_get0_order(g)) < 0 && EC_POINT_mul(g, p, bd.b, NULL, NULL, NULL) &&
+                  EC_POINT_point2oct(g, p, POINT_CONVERSION_UNCOMPRESSED, calc.data(), calc.size(), NULL) == calc.size();
+        EC_POINT_free(p); EC_GROUP_free(g);
+        if (!ok) return nullptr;
+        if (validate && memcmp(calc.data(), pub.data(), pub.size())) return nullptr;
+        pub = calc;
+    }
+    OSSL_PARAM_BLD *b = OSSL_PARAM_BLD_new();
+    if (!b) return nullptr;
+    OSSL_PARAM_BLD_push_utf8_string(b, OSSL_PKEY_PARAM_GROUP_NAME, ec_group(bits), 0);
+    OSSL_PARAM_BLD_push_octet_string(b, OSSL_PKEY_PARAM_PUB_KEY, pub.data(), pub.size());
+    if (d) OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_PRIV_KEY, bd.b);
+    OSSL_PARAM *prm = OSSL_PARAM_BLD_to_param(b);
+    OSSL_PARAM_BLD_free(b);
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, "EC", NULL);
+    EVP_PKEY *pk = NULL;
+    if (c && prm && EVP_PKEY_fromdata_init(c) > 0) EVP_PKEY_fromdata(c, &pk, d ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, prm);
+    EVP_PKEY_CTX_free(c); OSSL_PARAM_free(prm);
+    if (pk && !d) {   /* the point must be on the curve */
+        EVP_PKEY_CTX *v = EVP_PKEY_CTX_new_from_pkey(NULL, pk, NULL);
+        bool ok = v && EVP_PKEY_public_check(v) == 1;
+        EVP_PKEY_CTX_free(v);
+        if (!ok) { EVP_PKEY_free(pk); pk = nullptr; }
+    }
+    return pk;
+}
+bool bn_out(EVP_PKEY *pk, const char *name, BYTE *out, unsigned cb)
+{
+    BIGNUM *b = NULL;
+    if (!EVP_PKEY_get_bn_param(pk, name, &b)) return false;
+    bool ok = BN_bn2binpad(b, out, (int)cb) == (int)cb;
+    BN_clear_free(b);
+    return ok;
+}
+unsigned bn_size(EVP_PKEY *pk, const char *name)
+{
+    BIGNUM *b = NULL;
+    if (!EVP_PKEY_get_bn_param(pk, name, &b)) return 0;
+    unsigned n = (unsigned)BN_num_bytes(b);
+    BN_clear_free(b);
+    return n;
+}
+/* RSA: n, e and optionally the primes (the private exponent and CRT values follow from them) */
+EVP_PKEY *rsa_from(const BYTE *e, ULONG ce, const BYTE *n, ULONG cn, const BYTE *p, ULONG cp, const BYTE *q, ULONG cq)
+{
+    bn_guard N, E, P, Q, D, DP, DQ, QI;
+    N.b = BN_bin2bn(n, (int)cn, NULL); E.b = BN_bin2bn(e, (int)ce, NULL);
+    if (!N.b || !E.b || BN_is_zero(N.b) || BN_is_zero(E.b)) return nullptr;
+    BN_CTX *ctx = BN_CTX_new();
+    if (p) {
+        P.b = BN_bin2bn(p, (int)cp, NULL); Q.b = BN_bin2bn(q, (int)cq, NULL);
+        BIGNUM *p1 = BN_new(), *q1 = BN_new(), *phi = BN_new(), *t = BN_new();
+        D.b = BN_new(); DP.b = BN_new(); DQ.b = BN_new(); QI.b = BN_new();
+        bool ok = BN_mul(t, P.b, Q.b, ctx) && !BN_cmp(t, N.b) &&
+                  BN_sub(p1, P.b, BN_value_one()) && BN_sub(q1, Q.b, BN_value_one()) && BN_mul(phi, p1, q1, ctx) &&
+                  BN_mod_inverse(D.b, E.b, phi, ctx) && BN_mod(DP.b, D.b, p1, ctx) && BN_mod(DQ.b, D.b, q1, ctx) &&
+                  BN_mod_inverse(QI.b, Q.b, P.b, ctx);
+        BN_free(p1); BN_free(q1); BN_clear_free(phi); BN_free(t);
+        if (!ok) { BN_CTX_free(ctx); return nullptr; }
+    }
+    BN_CTX_free(ctx);
+    OSSL_PARAM_BLD *b = OSSL_PARAM_BLD_new();
+    if (!b) return nullptr;
+    OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_RSA_N, N.b);
+    OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_RSA_E, E.b);
+    if (p) {
+        OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_RSA_D, D.b);
+        OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_RSA_FACTOR1, P.b); OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_RSA_FACTOR2, Q.b);
+        OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_RSA_EXPONENT1, DP.b); OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_RSA_EXPONENT2, DQ.b);
+        OSSL_PARAM_BLD_push_BN(b, OSSL_PKEY_PARAM_RSA_COEFFICIENT1, QI.b);
+    }
+    OSSL_PARAM *prm = OSSL_PARAM_BLD_to_param(b);
+    OSSL_PARAM_BLD_free(b);
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, "RSA", NULL);
+    EVP_PKEY *pk = NULL;
+    if (c && prm && EVP_PKEY_fromdata_init(c) > 0) EVP_PKEY_fromdata(c, &pk, p ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, prm);
+    EVP_PKEY_CTX_free(c); OSSL_PARAM_free(prm);
+    return pk;
+}
+
+/* BCryptBufferDesc / BCryptBuffer */
+struct bc_buffer { ULONG cbBuffer, BufferType; void *pvBuffer; };
+struct bc_buffer_desc { ULONG ulVersion, cBuffers; bc_buffer *pBuffers; };
+struct kdf_params {
+    std::string hash; bool hmac_key_set = false; ULONG proto = 0x0301;
+    std::vector<unsigned char> prepend, append, hmac_key, label, seed, other;
+};
+/* KDF_* buffer types */
+enum { KDF_HASH_ALGORITHM = 0, KDF_SECRET_PREPEND, KDF_SECRET_APPEND, KDF_HMAC_KEY, KDF_TLS_PRF_LABEL, KDF_TLS_PRF_SEED, KDF_SECRET_HANDLE,
+       KDF_TLS_PRF_PROTOCOL, KDF_ALGORITHMID, KDF_PARTYUINFO, KDF_PARTYVINFO, KDF_SUPPPUBINFO, KDF_SUPPPRIVINFO };
+NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
+{
+    if (!d) return ST_OK;
+    if (d->cBuffers && !d->pBuffers) return ST_INVALID_PARAMETER;
+    std::vector<unsigned char> ids[5];   /* SP 800-56A OtherInfo: AlgorithmID, PartyUInfo, PartyVInfo, SuppPubInfo, SuppPrivInfo */
+    for (ULONG i = 0; i < d->cBuffers; i++) {
+        const bc_buffer &b = d->pBuffers[i];
+        const unsigned char *p = (const unsigned char *)b.pvBuffer;
+        if (b.cbBuffer && !p) return ST_INVALID_PARAMETER;
+        auto add = [&](std::vector<unsigned char> &v) { v.insert(v.end(), p, p + b.cbBuffer); };
+        switch (b.BufferType) {
+        case KDF_HASH_ALGORITHM: k->hash = wstr8((const WCHAR *)p); for (auto &c : k->hash) c = (char)toupper((unsigned char)c); break;
+        case KDF_SECRET_PREPEND: add(k->prepend); break;
+        case KDF_SECRET_APPEND: add(k->append); break;
+        case KDF_HMAC_KEY: add(k->hmac_key); k->hmac_key_set = true; break;
+        case KDF_TLS_PRF_LABEL: add(k->label); break;
+        case KDF_TLS_PRF_SEED: add(k->seed); break;
+        case KDF_TLS_PRF_PROTOCOL: if (b.cbBuffer != 4) return ST_INVALID_PARAMETER; memcpy(&k->proto, p, 4); break;
+        case KDF_ALGORITHMID: case KDF_PARTYUINFO: case KDF_PARTYVINFO: case KDF_SUPPPUBINFO: case KDF_SUPPPRIVINFO:
+            add(ids[b.BufferType - KDF_ALGORITHMID]); break;
+        default: break;   /* other KDFs' parameters */
+        }
+    }
+    for (auto &v : ids) k->other.insert(k->other.end(), v.begin(), v.end());
+    return ST_OK;
+}
+bool kdf_run(const char *name, const OSSL_PARAM *prm, unsigned char *out, size_t n)
+{
+    EVP_KDF *kdf = EVP_KDF_fetch(NULL, name, NULL);
+    EVP_KDF_CTX *c = kdf ? EVP_KDF_CTX_new(kdf) : NULL;
+    bool ok = c && EVP_KDF_derive(c, out, n, prm) > 0;
+    EVP_KDF_CTX_free(c); EVP_KDF_free(kdf);
+    return ok;
+}
+NTSTATUS_ akey_property(cng_akey *k, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res)
+{
+    if (wieq(prop, "AlgorithmName")) return put_wstr(k->alg.c_str(), out, cb, res);
+    if (wieq(prop, "KeyLength") || wieq(prop, "KeyStrength")) {
+        if (!k->bits) return ST_INVALID_HANDLE;
+        DWORD v = (DWORD)k->bits;
+        if (wieq(prop, "KeyStrength")) v = k->kind == AK_RSA ? (k->bits >= 15360 ? 256 : k->bits >= 7680 ? 192 : k->bits >= 3072 ? 128 : k->bits >= 2048 ? 112 : 80) : (DWORD)(k->bits == 521 ? 256 : k->bits / 2);
+        return put_dword(v, out, cb, res);
+    }
+    if (k->kind != AK_RSA && wieq(prop, "ECCCurveName")) { if (!k->bits) return ST_NOT_SUPPORTED; return put_wstr(ec_curve_name(k->bits), out, cb, res); }
+    if (wieq(prop, "SignatureLength") && k->kind != AK_ECDH && k->bits) return put_dword(k->kind == AK_RSA ? ec_bytes(k->bits) : 2 * ec_bytes(k->bits), out, cb, res);
+    if (wieq(prop, "BlockLength") && k->kind == AK_RSA && k->bits) return put_dword(ec_bytes(k->bits), out, cb, res);
+    return ST_NOT_SUPPORTED;
+}
 } // namespace
 
 static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
@@ -198,7 +406,7 @@ static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *
     else if (n == "AES") a->aes = true;
     else if (n == "RNG" || n == "FIPS186DSARNG" || n == "DUALECRNG") a->rng = true;
     else if (n == "PBKDF2") a->pbkdf2 = true;
-    else { delete a; return ST_NOT_FOUND; }
+    else if (!asym_alg_init(a, n)) { delete a; return ST_NOT_FOUND; }
     *out = a;
     return ST_OK;
 }
@@ -209,6 +417,8 @@ static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *o
     if (!prop) return ST_INVALID_PARAMETER;
     cng_alg *a = as_alg(h); cng_hash *hh = as_hash(h); cng_key *k = as_key(h);
     if (hh) { if (wieq(prop, "HashDigestLength")) return put_dword(hh->h.size(), out, cb, res); return ST_NOT_SUPPORTED; }
+    if (cng_akey *ak = as_akey(h)) return akey_property(ak, prop, out, cb, res);
+    if (k && wieq(prop, "KeyLength")) return put_dword((DWORD)k->key.size() * 8, out, cb, res);
     if (k) a = k->alg;
     if (!a) return ST_INVALID_HANDLE;
     if (wieq(prop, "AlgorithmName")) return put_wstr(a->name.c_str(), out, cb, res);
@@ -223,13 +433,31 @@ static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *o
         if (wieq(prop, "KeyLengths")) { if (res) *res = 12; if (!out) return ST_OK; if (cb < 12) return ST_BUFFER_TOO_SMALL; DWORD v[3] = { 128, 256, 64 }; memcpy(out, v, 12); return ST_OK; }
         if (wieq(prop, "AuthTagLength")) { if (res) *res = 12; if (!out) return ST_OK; if (cb < 12) return ST_BUFFER_TOO_SMALL; DWORD v[3] = { 12, 16, 1 }; memcpy(out, v, 12); return ST_OK; }
     }
+    if (a->asym) {
+        if (wieq(prop, "KeyLengths")) {   /* BCRYPT_KEY_LENGTHS_STRUCT */
+            DWORD v[3] = { 512, 16384, 64 };
+            if (a->asym != AK_RSA) { v[0] = v[1] = a->curve ? (DWORD)a->curve : 256; v[2] = 0; if (!a->curve) { v[1] = 521; v[2] = 1; } }
+            if (res) *res = 12; if (!out) return ST_OK; if (cb < 12) return ST_BUFFER_TOO_SMALL; memcpy(out, v, 12); return ST_OK;
+        }
+        if (a->asym != AK_RSA && wieq(prop, "ECCCurveName")) { if (!a->curve) return ST_NOT_SUPPORTED; return put_wstr(ec_curve_name(a->curve), out, cb, res); }
+    }
     return ST_NOT_SUPPORTED;
 }
 static WINAPI NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
 {
     (void)cb; (void)flags;
-    cng_alg *a = as_alg(h); cng_key *k = as_key(h);
-    if (!a && !k) return ST_INVALID_HANDLE;
+    cng_alg *a = as_alg(h); cng_key *k = as_key(h); cng_akey *ak = as_akey(h);
+    if (!a && !k && !ak) return ST_INVALID_HANDLE;
+    if (wieq(prop, "ECCCurveName")) {   /* generic ECDH/ECDSA: on the provider, or on a key before BCryptFinalizeKeyPair */
+        if (!in) return ST_INVALID_PARAMETER;
+        bool generic = ak ? ak->generic && ak->kind != AK_RSA : a && a->generic;
+        if (!generic || (ak && ak->finalized)) return ST_NOT_SUPPORTED;
+        int c = curve_from_name((const WCHAR *)in);
+        if (!c) return ST_NOT_SUPPORTED;
+        if (ak) ak->bits = c; else a->curve = c;
+        return ST_OK;
+    }
+    if (ak) return ST_NOT_SUPPORTED;
     if (wieq(prop, "ChainingMode") && in) {
         std::string m = wstr8((const WCHAR *)in);
         if (m != "ChainingModeCBC" && m != "ChainingModeECB" && m != "ChainingModeGCM") return ST_NOT_SUPPORTED;
@@ -291,11 +519,18 @@ static WINAPI NTSTATUS_ tt_BCryptGenerateSymmetricKey(void *alg, void **out, BYT
     *out = k;
     return ST_OK;
 }
-static WINAPI NTSTATUS_ tt_BCryptDestroyKey(void *k) { cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; OPENSSL_cleanse(x->key.data(), x->key.size()); x->magic = 0; delete x; return ST_OK; }
+static WINAPI NTSTATUS_ tt_BCryptDestroyKey(void *k)
+{
+    if (cng_akey *a = as_akey(k)) { a->magic = 0; delete a; return ST_OK; }
+    cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; OPENSSL_cleanse(x->key.data(), x->key.size()); x->magic = 0; delete x; return ST_OK;
+}
+static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *out, ULONG cbout, ULONG *res, ULONG flags);
 static WINAPI NTSTATUS_ tt_BCryptEncrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
-{ cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; return aes_crypt(x, true, in, cbin, pad, iv, cbiv, out, cbout, res, flags); }
+{ if (cng_akey *a = as_akey(k)) return rsa_crypt(a, true, in, cbin, pad, out, cbout, res, flags);
+  cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; return aes_crypt(x, true, in, cbin, pad, iv, cbiv, out, cbout, res, flags); }
 static WINAPI NTSTATUS_ tt_BCryptDecrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
-{ cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; return aes_crypt(x, false, in, cbin, pad, iv, cbiv, out, cbout, res, flags); }
+{ if (cng_akey *a = as_akey(k)) return rsa_crypt(a, false, in, cbin, pad, out, cbout, res, flags);
+  cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; return aes_crypt(x, false, in, cbin, pad, iv, cbiv, out, cbout, res, flags); }
 static WINAPI NTSTATUS_ tt_BCryptDeriveKeyPBKDF2(void *prf, BYTE *pw, ULONG cbpw, BYTE *salt, ULONG cbsalt, ULONGLONG iter, BYTE *out, ULONG cbout, ULONG flags)
 {
     (void)flags;
@@ -305,6 +540,393 @@ static WINAPI NTSTATUS_ tt_BCryptDeriveKeyPBKDF2(void *prf, BYTE *pw, ULONG cbpw
     return PKCS5_PBKDF2_HMAC((const char *)pw, (int)cbpw, salt, (int)cbsalt, (int)iter, a->md, (int)cbout, out) ? ST_OK : ST_INVALID_PARAMETER;
 }
 static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on) return ST_INVALID_PARAMETER; *on = FALSE; return ST_OK; }
+
+/* ---- asymmetric keys */
+static bool blob_is(const WCHAR *t, const char *n) { return t && wieq(t, n); }
+static WINAPI NTSTATUS_ tt_BCryptGenerateKeyPair(void *alg, void **out, ULONG bits, ULONG flags)
+{
+    (void)flags;
+    cng_alg *a = as_alg(alg);
+    NTSTATUS_ st = ST_OK;
+    if (!a || !a->asym) st = ST_INVALID_HANDLE;
+    else if (!out) st = ST_INVALID_PARAMETER;
+    else if (a->asym == AK_RSA && (bits < 512 || bits > 16384 || bits % 64)) st = ST_INVALID_PARAMETER;
+    else if (a->asym != AK_RSA && a->curve && bits && bits != (ULONG)a->curve) st = ST_INVALID_PARAMETER;
+    else if (a->asym != AK_RSA && !a->curve && bits && bits != 256 && bits != 384 && bits != 521) st = ST_INVALID_PARAMETER;
+    if (!st) {
+        cng_akey *k = new cng_akey();
+        k->alg = a->name; k->kind = a->asym; k->generic = a->generic;
+        k->bits = a->asym == AK_RSA ? (int)bits : a->curve ? a->curve : (int)bits;
+        *out = k;
+    }
+    if (tt_debug) TT_TRACE("BCryptGenerateKeyPair(%s, %u) -> %#x\n", a ? a->name.c_str() : "?", bits, (unsigned)st);
+    return st;
+}
+static WINAPI NTSTATUS_ tt_BCryptFinalizeKeyPair(void *key, ULONG flags)
+{
+    cng_akey *k = as_akey(key);
+    NTSTATUS_ st = ST_OK;
+    if (!k || k->finalized) st = ST_INVALID_HANDLE;
+    else if (flags) st = ST_INVALID_PARAMETER;
+    else if (!k->bits) st = ST_INVALID_PARAMETER;   /* generic ECDH/ECDSA without a curve */
+    else {
+        k->pk = k->kind == AK_RSA ? EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)k->bits) : EVP_PKEY_Q_keygen(NULL, NULL, "EC", ec_group(k->bits));
+        if (!k->pk) st = ST_NO_MEMORY;
+        else k->finalized = k->priv = true;
+    }
+    if (tt_debug) TT_TRACE("BCryptFinalizeKeyPair(%s %d) -> %#x\n", k ? k->alg.c_str() : "?", k ? k->bits : 0, (unsigned)st);
+    return st;
+}
+static NTSTATUS_ import_pair(cng_alg *a, const WCHAR *type, cng_akey **out, const BYTE *in, ULONG cbin, ULONG flags)
+{
+    bool validate = !(flags & 8);   /* BCRYPT_NO_KEY_VALIDATION */
+    std::unique_ptr<cng_akey> k(new cng_akey());
+    k->alg = a->name; k->kind = a->asym; k->generic = a->generic; k->finalized = true;
+    if (a->asym == AK_RSA) {
+        struct { ULONG magic, bits, cbexp, cbmod, cbp1, cbp2; } h;
+        if (cbin < sizeof h) return ST_INVALID_PARAMETER;
+        memcpy(&h, in, sizeof h);
+        bool ok_magic;
+        if (blob_is(type, "RSAPUBLICBLOB") || blob_is(type, "PUBLICBLOB")) ok_magic = h.magic == RSA_PUB_MAGIC;
+        else if (blob_is(type, "RSAPRIVATEBLOB")) ok_magic = h.magic == RSA_PRIV_MAGIC;
+        else if (blob_is(type, "RSAFULLPRIVATEBLOB")) ok_magic = h.magic == RSA_FULL_MAGIC;
+        else if (blob_is(type, "PRIVATEBLOB")) ok_magic = h.magic == RSA_PRIV_MAGIC || h.magic == RSA_FULL_MAGIC;
+        else return ST_NOT_SUPPORTED;
+        if (!ok_magic) return ST_INVALID_PARAMETER;
+        bool primes = h.magic != RSA_PUB_MAGIC;
+        uint64_t need = sizeof h + (uint64_t)h.cbexp + h.cbmod;
+        if (primes) need += (uint64_t)h.cbp1 + h.cbp2;
+        if (h.magic == RSA_FULL_MAGIC) need += 2 * (uint64_t)h.cbp1 + h.cbp2 + h.cbmod;
+        if (!h.cbexp || !h.cbmod || h.cbexp > 8 || need > cbin || (primes && (!h.cbp1 || !h.cbp2))) return ST_INVALID_PARAMETER;
+        const BYTE *e = in + sizeof h, *n = e + h.cbexp, *p = n + h.cbmod, *q = p + h.cbp1;
+        k->pk = rsa_from(e, h.cbexp, n, h.cbmod, primes ? p : nullptr, h.cbp1, primes ? q : nullptr, h.cbp2);
+        if (!k->pk) return ST_INVALID_PARAMETER;
+        k->priv = primes;
+        k->bits = EVP_PKEY_get_bits(k->pk);
+    } else {
+        bool priv;
+        if (blob_is(type, "ECCPUBLICBLOB") || blob_is(type, "PUBLICBLOB")) priv = false;
+        else if (blob_is(type, "ECCPRIVATEBLOB") || blob_is(type, "PRIVATEBLOB")) priv = true;
+        else return ST_NOT_SUPPORTED;
+        struct { ULONG magic, cbkey; } h;
+        if (cbin < sizeof h) return ST_INVALID_PARAMETER;
+        memcpy(&h, in, sizeof h);
+        int bits = h.cbkey == 32 ? 256 : h.cbkey == 48 ? 384 : h.cbkey == 66 ? 521 : 0;
+        if (!bits || (a->curve && bits != a->curve)) return ST_INVALID_PARAMETER;
+        bool named = h.magic == ecc_magic(a->asym, bits, priv, false), generic = h.magic == ecc_magic(a->asym, bits, priv, true);
+        if (!named && !(generic && a->generic)) return ST_INVALID_PARAMETER;
+        if (cbin < sizeof h + (priv ? 3u : 2u) * h.cbkey) return ST_INVALID_PARAMETER;
+        const BYTE *x = in + sizeof h;
+        k->pk = ec_from(bits, x, x + h.cbkey, priv ? x + 2 * h.cbkey : nullptr, validate);
+        if (!k->pk) return ST_INVALID_PARAMETER;
+        k->bits = bits; k->priv = priv;
+    }
+    *out = k.release();
+    return ST_OK;
+}
+static WINAPI NTSTATUS_ tt_BCryptImportKeyPair(void *alg, void *import_key, const WCHAR *type, void **out, BYTE *in, ULONG cbin, ULONG flags)
+{
+    cng_alg *a = as_alg(alg);
+    NTSTATUS_ st;
+    cng_akey *k = nullptr;
+    if (!a || !a->asym) st = ST_INVALID_HANDLE;
+    else if (import_key) st = ST_NOT_SUPPORTED;   /* encrypted key blobs */
+    else if (!out || !in || !type) st = ST_INVALID_PARAMETER;
+    else if (!(st = import_pair(a, type, &k, in, cbin, flags))) *out = k;
+    if (tt_debug) TT_TRACE("BCryptImportKeyPair(%s, %s, %u bytes) -> %#x\n", a ? a->name.c_str() : "?", wstr8(type).c_str(), cbin, (unsigned)st);
+    return st;
+}
+static NTSTATUS_ export_blob(std::vector<unsigned char> &v, ULONG cb, BYTE *out, ULONG *res)
+{
+    if (!res) return ST_INVALID_PARAMETER;
+    *res = (ULONG)v.size();
+    if (!out) return ST_OK;
+    if (cb < v.size()) return ST_BUFFER_TOO_SMALL;
+    memcpy(out, v.data(), v.size());
+    OPENSSL_cleanse(v.data(), v.size());
+    return ST_OK;
+}
+static NTSTATUS_ export_akey(cng_akey *k, const WCHAR *type, std::vector<unsigned char> &v)
+{
+    auto put32 = [&](ULONG x) { v.insert(v.end(), (unsigned char *)&x, (unsigned char *)&x + 4); };
+    auto putbn = [&](const char *name, unsigned cb) { size_t o = v.size(); v.resize(o + cb); return bn_out(k->pk, name, v.data() + o, cb); };
+    if (k->kind == AK_RSA) {
+        bool pub = blob_is(type, "RSAPUBLICBLOB") || (blob_is(type, "PUBLICBLOB"));
+        bool priv = blob_is(type, "RSAPRIVATEBLOB") || blob_is(type, "PRIVATEBLOB"), full = blob_is(type, "RSAFULLPRIVATEBLOB");
+        if (!pub && !priv && !full) return ST_NOT_SUPPORTED;
+        if (!pub && !k->priv) return ST_INVALID_PARAMETER;
+        unsigned cbe = bn_size(k->pk, OSSL_PKEY_PARAM_RSA_E), cbn = ec_bytes(k->bits), cbp = pub ? 0 : ec_bytes(k->bits / 2);
+        put32(pub ? RSA_PUB_MAGIC : priv ? RSA_PRIV_MAGIC : RSA_FULL_MAGIC); put32((ULONG)k->bits); put32(cbe); put32(cbn); put32(cbp); put32(cbp);
+        bool ok = putbn(OSSL_PKEY_PARAM_RSA_E, cbe) && putbn(OSSL_PKEY_PARAM_RSA_N, cbn);
+        if (!pub) ok = ok && putbn(OSSL_PKEY_PARAM_RSA_FACTOR1, cbp) && putbn(OSSL_PKEY_PARAM_RSA_FACTOR2, cbp);
+        if (full) ok = ok && putbn(OSSL_PKEY_PARAM_RSA_EXPONENT1, cbp) && putbn(OSSL_PKEY_PARAM_RSA_EXPONENT2, cbp) &&
+                       putbn(OSSL_PKEY_PARAM_RSA_COEFFICIENT1, cbp) && putbn(OSSL_PKEY_PARAM_RSA_D, cbn);
+        return ok ? ST_OK : ST_INVALID_PARAMETER;
+    }
+    bool pub = blob_is(type, "ECCPUBLICBLOB") || blob_is(type, "PUBLICBLOB"), priv = blob_is(type, "ECCPRIVATEBLOB") || blob_is(type, "PRIVATEBLOB");
+    if (!pub && !priv) return ST_NOT_SUPPORTED;
+    if (priv && !k->priv) return ST_INVALID_PARAMETER;
+    unsigned cb = ec_bytes(k->bits);
+    put32(ecc_magic(k->kind, k->bits, priv, k->generic)); put32(cb);
+    bool ok = putbn(OSSL_PKEY_PARAM_EC_PUB_X, cb) && putbn(OSSL_PKEY_PARAM_EC_PUB_Y, cb);
+    if (priv) ok = ok && putbn(OSSL_PKEY_PARAM_PRIV_KEY, cb);
+    return ok ? ST_OK : ST_INVALID_PARAMETER;
+}
+static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WCHAR *type, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
+{
+    (void)flags;
+    std::vector<unsigned char> v;
+    NTSTATUS_ st;
+    cng_akey *ak = as_akey(key); cng_key *sk = as_key(key);
+    if (!ak && !sk) st = ST_INVALID_HANDLE;
+    else if (export_key) st = ST_NOT_SUPPORTED;   /* key wrapping */
+    else if (!type || !res) st = ST_INVALID_PARAMETER;
+    else if (ak) st = !ak->finalized ? ST_INVALID_HANDLE : export_akey(ak, type, v);
+    else if (blob_is(type, "KeyDataBlob")) {   /* BCRYPT_KEY_DATA_BLOB_HEADER: 'KDBM', version 1, key length */
+        ULONG hdr[3] = { 0x4d42444b, 1, (ULONG)sk->key.size() };
+        v.assign((unsigned char *)hdr, (unsigned char *)hdr + 12); v.insert(v.end(), sk->key.begin(), sk->key.end());
+        st = ST_OK;
+    } else st = ST_NOT_SUPPORTED;
+    if (!st) st = export_blob(v, cb, out, res);
+    OPENSSL_cleanse(v.data(), v.size());
+    if (tt_debug) TT_TRACE("BCryptExportKey(%s, %s, %u) -> %#x (%u bytes)\n", ak ? ak->alg.c_str() : sk ? sk->alg->name.c_str() : "?", wstr8(type).c_str(), cb, (unsigned)st, res ? *res : 0);
+    return st;
+}
+static WINAPI NTSTATUS_ tt_BCryptImportKey(void *alg, void *import_key, const WCHAR *type, void **out, BYTE *obj, ULONG cbobj, BYTE *in, ULONG cbin, ULONG flags)
+{
+    (void)obj; (void)cbobj; (void)flags;
+    cng_alg *a = as_alg(alg);
+    if (!a || !a->aes) return ST_INVALID_HANDLE;
+    if (import_key) return ST_NOT_SUPPORTED;
+    if (!out || !in || !type) return ST_INVALID_PARAMETER;
+    if (!blob_is(type, "KeyDataBlob")) return ST_NOT_SUPPORTED;
+    ULONG hdr[3];
+    if (cbin < 12) return ST_INVALID_PARAMETER;
+    memcpy(hdr, in, 12);
+    if (hdr[0] != 0x4d42444b) return ST_INVALID_PARAMETER;
+    if (hdr[1] != 1) return ST_NOT_SUPPORTED;
+    if (hdr[2] > cbin - 12) return ST_INVALID_PARAMETER;
+    return tt_BCryptGenerateSymmetricKey(alg, out, NULL, 0, in + 12, hdr[2], 0);
+}
+static WINAPI NTSTATUS_ tt_BCryptSecretAgreement(void *priv, void *pub, void **out, ULONG flags)
+{
+    cng_akey *a = as_akey(priv), *b = as_akey(pub);
+    NTSTATUS_ st = ST_OK;
+    if (!a || !b || !a->finalized || !b->finalized) st = ST_INVALID_HANDLE;
+    else if (!out || flags) st = ST_INVALID_PARAMETER;
+    else if (a->kind != AK_ECDH || b->kind != AK_ECDH || !a->priv || a->bits != b->bits) st = ST_INVALID_PARAMETER;
+    else {
+        EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, a->pk, NULL);
+        size_t n = 0;
+        std::unique_ptr<cng_secret> s(new cng_secret());
+        bool ok = c && EVP_PKEY_derive_init(c) > 0 && EVP_PKEY_derive_set_peer(c, b->pk) > 0 && EVP_PKEY_derive(c, NULL, &n) > 0;
+        if (ok) { s->z.resize(n); ok = EVP_PKEY_derive(c, s->z.data(), &n) > 0; s->z.resize(n); }
+        EVP_PKEY_CTX_free(c);
+        if (!ok) st = ST_INVALID_PARAMETER;
+        else *out = s.release();
+    }
+    if (tt_debug) TT_TRACE("BCryptSecretAgreement(%s, %s) -> %#x\n", a ? a->alg.c_str() : "?", b ? b->alg.c_str() : "?", (unsigned)st);
+    return st;
+}
+static WINAPI NTSTATUS_ tt_BCryptDestroySecret(void *h) { cng_secret *s = as_secret(h); if (!s) return ST_INVALID_HANDLE; s->magic = 0; delete s; return ST_OK; }
+/* BCryptDeriveKey: Z is the big-endian x coordinate for the hash KDFs; TRUNCATE (BCRYPT_KDF_RAW_SECRET)
+ * returns it little-endian, as Windows does */
+static NTSTATUS_ derive(cng_secret *s, const WCHAR *kdf, const bc_buffer_desc *params, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
+{
+    if (!res) return ST_INVALID_PARAMETER;
+    kdf_params k;
+    if (NTSTATUS_ st = kdf_parse(params, &k)) return st;
+    std::vector<unsigned char> r;
+    if (wieq(kdf, "TRUNCATE")) {
+        r.assign(s->z.rbegin(), s->z.rend());
+        if (!out) { *res = (ULONG)r.size(); return ST_OK; }
+        ULONG n = std::min(cb, (ULONG)r.size());
+        memcpy(out, r.data(), n); *res = n;
+        OPENSSL_cleanse(r.data(), r.size());
+        return ST_OK;
+    }
+    if (wieq(kdf, "HASH") || wieq(kdf, "HMAC")) {
+        bool hmac = wieq(kdf, "HMAC");
+        const EVP_MD *md = md_by_name(k.hash.empty() ? "SHA1" : k.hash);
+        if (!md) return ST_NOT_SUPPORTED;
+        ULONG dl = (ULONG)EVP_MD_get_size(md);
+        if (!out) { *res = dl; return ST_OK; }
+        hasher h;
+        /* KDF_USE_SECRET_AS_HMAC_KEY_FLAG: the secret is the HMAC key as well */
+        const std::vector<unsigned char> &key = (flags & 1) ? s->z : k.hmac_key;
+        if (hmac && (flags & 1) && k.hmac_key_set) return ST_INVALID_PARAMETER;
+        if (!h.init(md, key.data(), key.size(), hmac) || !h.update(k.prepend.data(), k.prepend.size()) || !h.update(s->z.data(), s->z.size()) ||
+            !h.update(k.append.data(), k.append.size()) || !h.finish()) return ST_INVALID_PARAMETER;
+        ULONG n = std::min(cb, dl);
+        memcpy(out, h.value, n); *res = n;
+        OPENSSL_cleanse(h.value, sizeof h.value);
+        return ST_OK;
+    }
+    if (wieq(kdf, "TLS_PRF")) {
+        if (k.seed.size() != 64 || k.label.empty()) return ST_INVALID_PARAMETER;
+        const char *dig;
+        switch (k.proto) {
+        case 0x0301: case 0x0302: case 0xFEFF: dig = "MD5-SHA1"; break;   /* TLS 1.0, 1.1, DTLS 1.0 */
+        case 0x0303: case 0xFEFD: { const EVP_MD *md = md_by_name(k.hash.empty() ? "SHA256" : k.hash); if (!md || md == EVP_md5() || md == EVP_sha1()) return ST_NOT_SUPPORTED; dig = EVP_MD_get0_name(md); break; }
+        default: return ST_NOT_SUPPORTED;
+        }
+        if (!out) return ST_INVALID_PARAMETER;   /* the caller chooses the length */
+        std::vector<unsigned char> seed(k.label); seed.insert(seed.end(), k.seed.begin(), k.seed.end());
+        OSSL_PARAM p[4] = { OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, (char *)dig, 0),
+                            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SECRET, s->z.data(), s->z.size()),
+                            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SEED, seed.data(), seed.size()), OSSL_PARAM_construct_end() };
+        if (!kdf_run("TLS1-PRF", p, out, cb)) return ST_INVALID_PARAMETER;
+        *res = cb;
+        return ST_OK;
+    }
+    if (wieq(kdf, "SP800_56A_CONCAT")) {
+        const EVP_MD *md = md_by_name(k.hash.empty() ? "SHA1" : k.hash);
+        if (!md) return ST_NOT_SUPPORTED;
+        if (!out) return ST_INVALID_PARAMETER;   /* the caller chooses the length */
+        OSSL_PARAM p[4] = { OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, (char *)EVP_MD_get0_name(md), 0),
+                            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, s->z.data(), s->z.size()),
+                            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, k.other.data(), k.other.size()), OSSL_PARAM_construct_end() };
+        if (!kdf_run("SSKDF", p, out, cb)) return ST_INVALID_PARAMETER;
+        *res = cb;
+        return ST_OK;
+    }
+    return ST_NOT_SUPPORTED;
+}
+static WINAPI NTSTATUS_ tt_BCryptDeriveKey(void *secret, const WCHAR *kdf, void *params, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
+{
+    cng_secret *s = as_secret(secret);
+    NTSTATUS_ st = !s ? ST_INVALID_HANDLE : !kdf ? ST_INVALID_PARAMETER : derive(s, kdf, (const bc_buffer_desc *)params, out, cb, res, flags);
+    if (tt_debug) TT_TRACE("BCryptDeriveKey(%s, %u) -> %#x (%u bytes)\n", wstr8(kdf).c_str(), cb, (unsigned)st, res ? *res : 0);
+    return st;
+}
+/* RSA padding information */
+struct pkcs1_info { const WCHAR *alg; };
+struct pss_info { const WCHAR *alg; ULONG salt; };
+struct oaep_info { const WCHAR *alg; BYTE *label; ULONG cblabel; };
+enum { PAD_NONE = 1, PAD_PKCS1 = 2, PAD_OAEP = 4, PAD_PSS = 8 };
+/* an EVP_PKEY_CTX set up for an RSA signature (or ECDSA, which takes the hash as it is) */
+static NTSTATUS_ sig_ctx(cng_akey *k, void *pad, ULONG cbhash, ULONG flags, EVP_PKEY_CTX *c)
+{
+    if (k->kind != AK_RSA) return ST_OK;
+    if (flags & PAD_PSS) {
+        pss_info *pi = (pss_info *)pad;
+        if (!pi || !pi->alg) return ST_INVALID_PARAMETER;
+        const EVP_MD *md = md_by_name(wstr8(pi->alg));
+        if (!md) return ST_NOT_SUPPORTED;
+        if (cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
+        return EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PSS_PADDING) > 0 && EVP_PKEY_CTX_set_signature_md(c, md) > 0 &&
+               EVP_PKEY_CTX_set_rsa_mgf1_md(c, md) > 0 && EVP_PKEY_CTX_set_rsa_pss_saltlen(c, (int)pi->salt) > 0 ? ST_OK : ST_INVALID_PARAMETER;
+    }
+    if (flags & PAD_PKCS1) {
+        pkcs1_info *pi = (pkcs1_info *)pad;
+        if (EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) <= 0) return ST_INVALID_PARAMETER;
+        if (pi && pi->alg) {   /* without an algorithm the hash is padded as it is, with no DigestInfo */
+            const EVP_MD *md = md_by_name(wstr8(pi->alg));
+            if (!md) return ST_NOT_SUPPORTED;
+            if (cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
+            if (EVP_PKEY_CTX_set_signature_md(c, md) <= 0) return ST_INVALID_PARAMETER;
+        }
+        return ST_OK;
+    }
+    return ST_INVALID_PARAMETER;
+}
+static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG cbin, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
+{
+    cng_akey *k = as_akey(key);
+    NTSTATUS_ st = ST_OK;
+    if (!k || !k->finalized) st = ST_INVALID_HANDLE;
+    else if (!res) st = ST_INVALID_PARAMETER;
+    else if (k->kind == AK_ECDH) st = ST_NOT_SUPPORTED;
+    else {
+        ULONG need = k->kind == AK_RSA ? ec_bytes(k->bits) : 2 * ec_bytes(k->bits);
+        *res = need;
+        if (!out) return ST_OK;
+        if (!in || !k->priv) return ST_INVALID_PARAMETER;
+        if (cb < need) return ST_BUFFER_TOO_SMALL;
+        EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k->pk, NULL);
+        if (!c || EVP_PKEY_sign_init(c) <= 0) st = ST_INVALID_PARAMETER;
+        else st = sig_ctx(k, pad, cbin, flags, c);
+        std::vector<unsigned char> sig;
+        size_t sl = 0;
+        if (!st && (EVP_PKEY_sign(c, NULL, &sl, in, cbin) <= 0 || (sig.resize(sl), EVP_PKEY_sign(c, sig.data(), &sl, in, cbin) <= 0))) st = ST_INVALID_PARAMETER;
+        EVP_PKEY_CTX_free(c);
+        if (!st && k->kind == AK_RSA) { memset(out, 0, need); memcpy(out + need - sl, sig.data(), sl); }
+        else if (!st) {   /* DER to r || s */
+            const unsigned char *p = sig.data();
+            ECDSA_SIG *es = d2i_ECDSA_SIG(NULL, &p, (long)sl);
+            unsigned h = need / 2;
+            if (!es || BN_bn2binpad(ECDSA_SIG_get0_r(es), out, (int)h) != (int)h || BN_bn2binpad(ECDSA_SIG_get0_s(es), out + h, (int)h) != (int)h) st = ST_INVALID_PARAMETER;
+            ECDSA_SIG_free(es);
+        }
+    }
+    if (tt_debug) TT_TRACE("BCryptSignHash(%s, %u bytes, flags %#x) -> %#x\n", k ? k->alg.c_str() : "?", cbin, flags, (unsigned)st);
+    return st;
+}
+static WINAPI NTSTATUS_ tt_BCryptVerifySignature(void *key, void *pad, BYTE *hash, ULONG cbhash, BYTE *sig, ULONG cbsig, ULONG flags)
+{
+    cng_akey *k = as_akey(key);
+    NTSTATUS_ st = ST_OK;
+    if (!k || !k->finalized) st = ST_INVALID_HANDLE;
+    else if (!hash || !sig) st = ST_INVALID_PARAMETER;
+    else if (k->kind == AK_ECDH) st = ST_NOT_SUPPORTED;
+    else {
+        std::vector<unsigned char> der;
+        if (k->kind == AK_ECDSA) {
+            unsigned h = ec_bytes(k->bits);
+            if (cbsig != 2 * h) st = ST_INVALID_SIGNATURE;
+            else {
+                ECDSA_SIG *es = ECDSA_SIG_new();
+                BIGNUM *r = BN_bin2bn(sig, (int)h, NULL), *s = BN_bin2bn(sig + h, (int)h, NULL);
+                if (!es || !r || !s || !ECDSA_SIG_set0(es, r, s)) { BN_free(r); BN_free(s); st = ST_NO_MEMORY; }
+                else { int l = i2d_ECDSA_SIG(es, NULL); der.resize(l > 0 ? l : 0); unsigned char *p = der.data(); i2d_ECDSA_SIG(es, &p); }
+                ECDSA_SIG_free(es);
+            }
+        } else der.assign(sig, sig + cbsig);
+        EVP_PKEY_CTX *c = st ? NULL : EVP_PKEY_CTX_new_from_pkey(NULL, k->pk, NULL);
+        if (!st && (!c || EVP_PKEY_verify_init(c) <= 0)) st = ST_INVALID_PARAMETER;
+        if (!st) st = sig_ctx(k, pad, cbhash, flags, c);
+        if (!st && EVP_PKEY_verify(c, der.data(), der.size(), hash, cbhash) != 1) st = ST_INVALID_SIGNATURE;
+        EVP_PKEY_CTX_free(c);
+    }
+    if (tt_debug) TT_TRACE("BCryptVerifySignature(%s, %u-byte hash, %u-byte signature) -> %#x\n", k ? k->alg.c_str() : "?", cbhash, cbsig, (unsigned)st);
+    return st;
+}
+static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+{
+    if (!k->finalized) return ST_INVALID_HANDLE;
+    if (k->kind != AK_RSA) return ST_NOT_SUPPORTED;
+    if (!res) return ST_INVALID_PARAMETER;
+    ULONG mod = ec_bytes(k->bits);
+    if (!enc && !k->priv) return ST_INVALID_PARAMETER;
+    int padding = flags & PAD_OAEP ? RSA_PKCS1_OAEP_PADDING : flags & PAD_PKCS1 ? RSA_PKCS1_PADDING : flags & PAD_NONE ? RSA_NO_PADDING : 0;
+    if (!padding) return ST_INVALID_PARAMETER;
+    if (padding == RSA_NO_PADDING && cbin != mod && enc) return ST_INVALID_PARAMETER;
+    if (enc && !out) { *res = mod; return ST_OK; }
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k->pk, NULL);
+    NTSTATUS_ st = c && (enc ? EVP_PKEY_encrypt_init(c) : EVP_PKEY_decrypt_init(c)) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, padding) > 0 ? ST_OK : ST_INVALID_PARAMETER;
+    if (!st && padding == RSA_PKCS1_PADDING && !enc) EVP_PKEY_CTX_ctrl_str(c, "rsa_pkcs1_implicit_rejection", "0");   /* report failures, as Windows */
+    if (!st && padding == RSA_PKCS1_OAEP_PADDING) {
+        oaep_info *oi = (oaep_info *)pad;
+        const EVP_MD *md = oi && oi->alg ? md_by_name(wstr8(oi->alg)) : NULL;
+        if (!md) st = ST_INVALID_PARAMETER;
+        else if (EVP_PKEY_CTX_set_rsa_oaep_md(c, md) <= 0 || EVP_PKEY_CTX_set_rsa_mgf1_md(c, md) <= 0) st = ST_INVALID_PARAMETER;
+        else if (oi->label && oi->cblabel) {
+            void *l = OPENSSL_memdup(oi->label, oi->cblabel);
+            if (EVP_PKEY_CTX_set0_rsa_oaep_label(c, l, (int)oi->cblabel) <= 0) { OPENSSL_free(l); st = ST_INVALID_PARAMETER; }
+        }
+    }
+    std::vector<unsigned char> tmp(mod);
+    size_t n = tmp.size();
+    if (!st && (enc ? EVP_PKEY_encrypt(c, tmp.data(), &n, in, cbin) : EVP_PKEY_decrypt(c, tmp.data(), &n, in, cbin)) <= 0) st = ST_INVALID_PARAMETER;
+    EVP_PKEY_CTX_free(c);
+    if (!st) {
+        *res = (ULONG)n;
+        if (out && cbout < n) st = ST_BUFFER_TOO_SMALL;
+        else if (out) memcpy(out, tmp.data(), n);
+    }
+    OPENSSL_cleanse(tmp.data(), tmp.size());
+    return st;
+}
 
 /* ================================================================== CryptoAPI (advapi32) */
 
@@ -1996,7 +2618,9 @@ TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptOpenAlgorithmProvider), TT_X(BCryptCloseAlgorithmProvider), TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
     TT_X(BCryptCreateHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash), TT_X(BCryptDestroyHash), TT_X(BCryptDuplicateHash),
     TT_X(BCryptHash), TT_X(BCryptGenerateSymmetricKey), TT_X(BCryptDestroyKey), TT_X(BCryptEncrypt), TT_X(BCryptDecrypt),
-    TT_X(BCryptDeriveKeyPBKDF2), TT_X(BCryptGetFipsAlgorithmMode))
+    TT_X(BCryptDeriveKeyPBKDF2), TT_X(BCryptGetFipsAlgorithmMode), TT_X(BCryptGenerateKeyPair), TT_X(BCryptFinalizeKeyPair),
+    TT_X(BCryptImportKeyPair), TT_X(BCryptExportKey), TT_X(BCryptImportKey), TT_X(BCryptSecretAgreement), TT_X(BCryptDestroySecret),
+    TT_X(BCryptDeriveKey), TT_X(BCryptSignHash), TT_X(BCryptVerifySignature))
 TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
     TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA), TT_X(CryptCreateHash), TT_X(CryptSetHashParam), TT_X(CryptHashData),

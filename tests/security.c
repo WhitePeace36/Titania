@@ -16,6 +16,235 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 static int hexeq(const BYTE *b, DWORD n, const char *hex) { char buf[256] = { 0 }; for (DWORD i = 0; i < n && i < 120; i++) sprintf(buf + 2 * i, "%02x", b[i]); if (strcmp(buf, hex)) { printf("  got %s\n  want %s\n", buf, hex); return 0; } return 1; }
 
+/* ---- CNG asymmetric keys. Vectors: two P-256 keys and an RSA-1024 key made with the openssl CLI;
+ * Z from `openssl pkeyutl -derive`, the KDF results from Python's hashlib/hmac, signatures from
+ * `openssl dgst -sha256 -sign`. Bug: 4Classic's TClient imports BCryptGenerateKeyPair,
+ * FinalizeKeyPair, ExportKey, ImportKeyPair, SecretAgreement, DeriveKey, DestroySecret and
+ * VerifySignature (strings: ECDH_P256, ECDSA_P256, ECCPUBLICBLOB, HASH, SHA256); none existed. */
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
+#endif
+#ifndef STATUS_NOT_SUPPORTED
+#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BB)
+#endif
+static int unhex(const char *h, BYTE *out) { int n = 0; for (; h[0] && h[1]; h += 2) { unsigned v; sscanf(h, "%2x", &v); out[n++] = (BYTE)v; } return n; }
+static const char vA_d[] = "56a03a1f2b7d2c48754830793a33f9de0f0b4fb683721e09beb3f36cf0a29415",
+    vA_x[] = "25fa6f37cbc0f7fbecdc4025733b068a6f1634c8de8d32bf1875738e5f2cf07a", vA_y[] = "4349aa44546beb0d74c91c3f459be53650bb00ef8e991e32cb4a070006485846",
+    vB_x[] = "b954b1c12e69a5efd80475ee55adfa6faaf701c8fe2f23e986f5e12c9a95cd95", vB_y[] = "f3762d70c25ea195588054ad4e445c44fb54da9a3c290a39e9612dc8defe6eb7",
+    vB_d[] = "5d20f90b25c14f79232c8ea275ebf426f96d977e37d62c52708fd4d8e83842dc",
+    vZ[] = "74b8aca0199385e08c91d840bdc89b0243a0f7f758388b7cccceaff6a37ae96b";
+/* BCRYPT_ECCKEY_BLOB + X + Y (+ d) */
+static ULONG ecc_blob(BYTE *b, ULONG magic, const char *x, const char *y, const char *d)
+{
+    BCRYPT_ECCKEY_BLOB *h = (BCRYPT_ECCKEY_BLOB *)b;
+    h->dwMagic = magic; h->cbKey = 32;
+    unhex(x, b + 8); unhex(y, b + 40);
+    if (d) unhex(d, b + 72);
+    return d ? 104 : 72;
+}
+static void test_bcrypt_asym(void)
+{
+    BCRYPT_ALG_HANDLE ecdh, ecdsa, rsa;
+    BCRYPT_KEY_HANDLE ka, kb, kg, kg2, kpub;
+    BCRYPT_SECRET_HANDLE sec, sec2;
+    BYTE blob[1024], blob2[1024], out[256], want[256];
+    ULONG res, n;
+
+    CHECK(BCryptOpenAlgorithmProvider(&ecdh, BCRYPT_ECDH_P256_ALGORITHM, NULL, 0) == 0);
+    CHECK(BCryptOpenAlgorithmProvider(&ecdsa, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0) == 0);
+    CHECK(BCryptOpenAlgorithmProvider(&rsa, BCRYPT_RSA_ALGORITHM, NULL, 0) == 0);
+    CHECK(BCryptOpenAlgorithmProvider(&kg, L"ECDH_P192", NULL, 0) == (NTSTATUS)0xC0000225);   /* STATUS_NOT_FOUND */
+
+    /* BCryptImportKeyPair / BCryptExportKey: the exact blob comes back */
+    n = ecc_blob(blob, BCRYPT_ECDH_PRIVATE_P256_MAGIC, vA_x, vA_y, vA_d);
+    CHECK(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPRIVATE_BLOB, &ka, blob, n, 0) == 0);
+    res = 0;
+    CHECK(BCryptExportKey(ka, NULL, BCRYPT_ECCPRIVATE_BLOB, NULL, 0, &res, 0) == 0 && res == 104);
+    CHECK(BCryptExportKey(ka, NULL, BCRYPT_ECCPRIVATE_BLOB, blob2, 50, &res, 0) == (NTSTATUS)0xC0000023 && res == 104);   /* STATUS_BUFFER_TOO_SMALL */
+    CHECK(BCryptExportKey(ka, NULL, BCRYPT_ECCPRIVATE_BLOB, blob2, sizeof blob2, &res, 0) == 0 && res == 104 && !memcmp(blob, blob2, 104));
+    CHECK(BCryptExportKey(ka, NULL, BCRYPT_ECCPUBLIC_BLOB, blob2, sizeof blob2, &res, 0) == 0 && res == 72 &&
+          ((BCRYPT_ECCKEY_BLOB *)blob2)->dwMagic == BCRYPT_ECDH_PUBLIC_P256_MAGIC && ((BCRYPT_ECCKEY_BLOB *)blob2)->cbKey == 32 && !memcmp(blob + 8, blob2 + 8, 64));
+    n = ecc_blob(blob, BCRYPT_ECDH_PUBLIC_P256_MAGIC, vB_x, vB_y, NULL);
+    CHECK(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &kb, blob, n, 0) == 0);
+    CHECK(BCryptExportKey(kb, NULL, BCRYPT_ECCPRIVATE_BLOB, blob2, sizeof blob2, &res, 0) == STATUS_INVALID_PARAMETER);   /* no private part */
+    /* failing imports: an ECDSA magic for ECDH, a short blob, a point off the curve, a key blob for another curve */
+    n = ecc_blob(blob, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, vB_x, vB_y, NULL);
+    CHECK(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &kpub, blob, n, 0) == STATUS_INVALID_PARAMETER);
+    n = ecc_blob(blob, BCRYPT_ECDH_PUBLIC_P256_MAGIC, vB_x, vB_y, NULL);
+    CHECK(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &kpub, blob, n - 1, 0) == STATUS_INVALID_PARAMETER);
+    blob[71] ^= 1;
+    CHECK(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &kpub, blob, n, 0) == STATUS_INVALID_PARAMETER);
+    ((BCRYPT_ECCKEY_BLOB *)blob)->cbKey = 48;
+    CHECK(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &kpub, blob, sizeof blob, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptImportKeyPair(NULL, NULL, BCRYPT_ECCPUBLIC_BLOB, &kpub, blob, n, 0) == STATUS_INVALID_HANDLE);
+    /* a private blob whose public point does not belong to d */
+    n = ecc_blob(blob, BCRYPT_ECDH_PRIVATE_P256_MAGIC, vB_x, vB_y, vA_d);
+    CHECK(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPRIVATE_BLOB, &kpub, blob, n, 0) == STATUS_INVALID_PARAMETER);
+
+    /* BCryptGetProperty on keys */
+    DWORD dw = 0; WCHAR name[32];
+    CHECK(BCryptGetProperty(ka, BCRYPT_KEY_LENGTH, (PUCHAR)&dw, 4, &res, 0) == 0 && dw == 256 && res == 4);
+    CHECK(BCryptGetProperty(ka, BCRYPT_ALGORITHM_NAME, (PUCHAR)name, sizeof name, &res, 0) == 0 && !wcscmp(name, L"ECDH_P256"));
+    CHECK(BCryptGetProperty(ka, L"ECCCurveName", (PUCHAR)name, sizeof name, &res, 0) == 0 && !wcscmp(name, L"nistP256"));
+    CHECK(BCryptGetProperty(ka, BCRYPT_KEY_LENGTH, (PUCHAR)&dw, 2, &res, 0) == (NTSTATUS)0xC0000023);
+
+    /* BCryptSecretAgreement + BCryptDeriveKey */
+    CHECK(BCryptSecretAgreement(ka, kb, &sec, 0) == 0);
+    CHECK(BCryptSecretAgreement(kb, ka, &sec2, 0) == STATUS_INVALID_PARAMETER);   /* kb has no private key */
+    CHECK(BCryptSecretAgreement(NULL, kb, &sec2, 0) == STATUS_INVALID_HANDLE);
+    unhex(vZ, want);
+    res = 0;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_RAW_SECRET, NULL, NULL, 0, &res, 0) == 0 && res == 32);
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_RAW_SECRET, NULL, out, sizeof out, &res, 0) == 0 && res == 32);
+    { int rev = 1; for (int i = 0; i < 32; i++) if (out[i] != want[31 - i]) rev = 0; CHECK(rev); }   /* little-endian Z, as Windows */
+    BCryptBuffer bb[4]; BCryptBufferDesc bd = { BCRYPTBUFFER_VERSION, 1, bb };
+    bb[0].BufferType = KDF_HASH_ALGORITHM; bb[0].pvBuffer = (PVOID)BCRYPT_SHA256_ALGORITHM; bb[0].cbBuffer = sizeof BCRYPT_SHA256_ALGORITHM;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_HASH, &bd, NULL, 0, &res, 0) == 0 && res == 32);
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_HASH, &bd, out, 32, &res, 0) == 0 && res == 32 && hexeq(out, 32, "eaf6ef8a3b9d01d86d3383bc4769ef46bfcc2e9d5f917a8fc9f33f4c8f66c6fd"));
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_HASH, NULL, out, sizeof out, &res, 0) == 0 && res == 20 && hexeq(out, 20, "cbedb41efe647a9f4200696f373d3e2c444ab8a3"));   /* SHA1 by default */
+    bb[1].BufferType = KDF_SECRET_PREPEND; bb[1].pvBuffer = "pre"; bb[1].cbBuffer = 3;
+    bb[2].BufferType = KDF_SECRET_APPEND; bb[2].pvBuffer = "app"; bb[2].cbBuffer = 3;
+    bd.cBuffers = 3;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_HASH, &bd, out, 32, &res, 0) == 0 && hexeq(out, 32, "91c6ba87011a32305f1456d9b5fec674fc7214e73492dd02c622a657351fd397"));
+    bb[1].BufferType = KDF_HMAC_KEY; bb[1].pvBuffer = "hmackey"; bb[1].cbBuffer = 7; bd.cBuffers = 2;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_HMAC, &bd, out, 32, &res, 0) == 0 && res == 32 && hexeq(out, 32, "e531a6131d92a4ed424020cd273cb3a59e76550a19b69d12215f833d5b9eec8e"));
+    bd.cBuffers = 1;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_HMAC, &bd, out, 32, &res, KDF_USE_SECRET_AS_HMAC_KEY_FLAG) == 0 && hexeq(out, 32, "a750fae51c941e73abdde63a88ab447279fdcd9396c70543043b957cd109a5e4"));
+    bb[1].BufferType = KDF_ALGORITHMID; bb[1].pvBuffer = "alg"; bb[1].cbBuffer = 3;
+    bb[2].BufferType = KDF_PARTYUINFO; bb[2].pvBuffer = "U"; bb[2].cbBuffer = 1;
+    bb[3].BufferType = KDF_PARTYVINFO; bb[3].pvBuffer = "V"; bb[3].cbBuffer = 1;
+    bd.cBuffers = 4;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_SP80056A_CONCAT, &bd, out, 40, &res, 0) == 0 && res == 40 &&
+          hexeq(out, 40, "b6d368eb90f84ba4ab2b2a56f0bf729d1d036492174b9e3f4719ecb76186a3c197504c06cfbde905"));
+    BYTE seed[64]; for (int i = 0; i < 64; i++) seed[i] = (BYTE)i;
+    ULONG proto = 0x0303;   /* TLS1_2_PROTOCOL_VERSION */
+    bb[1].BufferType = KDF_TLS_PRF_LABEL; bb[1].pvBuffer = "master secret"; bb[1].cbBuffer = 13;
+    bb[2].BufferType = KDF_TLS_PRF_SEED; bb[2].pvBuffer = seed; bb[2].cbBuffer = 64;
+    bb[3].BufferType = KDF_TLS_PRF_PROTOCOL; bb[3].pvBuffer = &proto; bb[3].cbBuffer = 4;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_TLS_PRF, &bd, out, 48, &res, 0) == 0 && res == 48 &&
+          hexeq(out, 48, "2f3a72539f9e082df68671aa4fadd03db3d8d26cc17c4d27e8e9588605ad5f1a6b83b834216d053bfb6426c9a1b744a3"));
+    bb[2].cbBuffer = 32;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_TLS_PRF, &bd, out, 48, &res, 0) == STATUS_INVALID_PARAMETER);   /* the seed must be 64 bytes */
+    CHECK(BCryptDeriveKey(sec, L"NOSUCHKDF", NULL, out, 32, &res, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptDeriveKey(NULL, BCRYPT_KDF_HASH, NULL, out, 32, &res, 0) == STATUS_INVALID_HANDLE);
+    bb[0].pvBuffer = (PVOID)L"NOHASH"; bb[0].cbBuffer = 14; bd.cBuffers = 1;
+    CHECK(BCryptDeriveKey(sec, BCRYPT_KDF_HASH, &bd, out, 32, &res, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptDestroySecret(sec) == 0);
+    CHECK(BCryptDestroySecret(NULL) == STATUS_INVALID_HANDLE);
+
+    /* BCryptGenerateKeyPair + BCryptFinalizeKeyPair: two fresh keys agree on the same secret */
+    CHECK(BCryptGenerateKeyPair(ecdh, &kg, 384, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptGenerateKeyPair(ecdh, &kg, 256, 0) == 0);
+    CHECK(BCryptExportKey(kg, NULL, BCRYPT_ECCPUBLIC_BLOB, blob, sizeof blob, &res, 0) == STATUS_INVALID_HANDLE);   /* not finalized yet */
+    CHECK(BCryptFinalizeKeyPair(kg, 0) == 0);
+    CHECK(BCryptFinalizeKeyPair(kg, 0) == STATUS_INVALID_HANDLE);
+    CHECK(BCryptExportKey(kg, NULL, BCRYPT_ECCPUBLIC_BLOB, blob, sizeof blob, &res, 0) == 0 && res == 72 && ((BCRYPT_ECCKEY_BLOB *)blob)->dwMagic == BCRYPT_ECDH_PUBLIC_P256_MAGIC);
+    CHECK(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &kpub, blob, res, 0) == 0);
+    CHECK(BCryptSecretAgreement(ka, kpub, &sec, 0) == 0 && BCryptDeriveKey(sec, BCRYPT_KDF_RAW_SECRET, NULL, out, 32, &res, 0) == 0);
+    BCryptDestroySecret(sec);
+    CHECK(BCryptSecretAgreement(kg, ka, &sec, 0) == 0 && BCryptDeriveKey(sec, BCRYPT_KDF_RAW_SECRET, NULL, want, 32, &res, 0) == 0 && !memcmp(out, want, 32));
+    BCryptDestroySecret(sec); BCryptDestroyKey(kpub); BCryptDestroyKey(kg);
+    /* the generic ECDH provider takes its curve from BCRYPT_ECC_CURVE_NAME */
+    CHECK(BCryptOpenAlgorithmProvider(&kg2, L"ECDH", NULL, 0) == 0);
+    CHECK(BCryptSetProperty(kg2, L"ECCCurveName", (PUCHAR)L"nistX", 12, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptSetProperty(kg2, L"ECCCurveName", (PUCHAR)L"nistP384", 18, 0) == 0);
+    CHECK(BCryptGenerateKeyPair(kg2, &kg, 0, 0) == 0 && BCryptFinalizeKeyPair(kg, 0) == 0);
+    CHECK(BCryptGetProperty(kg, BCRYPT_KEY_LENGTH, (PUCHAR)&dw, 4, &res, 0) == 0 && dw == 384);
+    CHECK(BCryptExportKey(kg, NULL, BCRYPT_ECCPUBLIC_BLOB, NULL, 0, &res, 0) == 0 && res == 8 + 2 * 48);
+    BCryptDestroyKey(kg); BCryptCloseAlgorithmProvider(kg2, 0);
+
+    /* ECDSA: an openssl signature of SHA256("abc") verifies (raw r || s); one changed bit does not */
+    BYTE hash[32]; unhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", hash);
+    BYTE sig[64]; unhex("7ca9ebde8e719016e1ec08b7f0ad976c922b393be42472c566f1079f2d29e1f5a7fe84138be66931028b4bd78a9009bdfa25c1436ae4c42d0023056f98687591", sig);
+    n = ecc_blob(blob, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, vA_x, vA_y, NULL);
+    CHECK(BCryptImportKeyPair(ecdsa, NULL, BCRYPT_ECCPUBLIC_BLOB, &kpub, blob, n, 0) == 0);
+    CHECK(BCryptVerifySignature(kpub, NULL, hash, 32, sig, 64, 0) == 0);
+    sig[10] ^= 4;
+    CHECK(BCryptVerifySignature(kpub, NULL, hash, 32, sig, 64, 0) == (NTSTATUS)0xC000A000);   /* STATUS_INVALID_SIGNATURE */
+    CHECK(BCryptVerifySignature(NULL, NULL, hash, 32, sig, 64, 0) == STATUS_INVALID_HANDLE);
+    n = ecc_blob(blob, BCRYPT_ECDSA_PRIVATE_P256_MAGIC, vB_x, vB_y, vB_d);
+    CHECK(BCryptImportKeyPair(ecdsa, NULL, BCRYPT_ECCPRIVATE_BLOB, &kg, blob, n, 0) == 0);
+    CHECK(BCryptSignHash(kg, NULL, hash, 32, NULL, 0, &res, 0) == 0 && res == 64);
+    CHECK(BCryptSignHash(kg, NULL, hash, 32, sig, 63, &res, 0) == (NTSTATUS)0xC0000023);
+    CHECK(BCryptSignHash(kg, NULL, hash, 32, sig, 64, &res, 0) == 0 && res == 64);
+    CHECK(BCryptVerifySignature(kg, NULL, hash, 32, sig, 64, 0) == 0);
+    CHECK(BCryptSignHash(kpub, NULL, hash, 32, sig, 64, &res, 0) == STATUS_INVALID_PARAMETER);   /* public key only */
+    CHECK(BCryptGetProperty(kg, BCRYPT_ALGORITHM_NAME, (PUCHAR)name, sizeof name, &res, 0) == 0 && !wcscmp(name, L"ECDSA_P256"));
+    BCryptDestroyKey(kg); BCryptDestroyKey(kpub);
+    CHECK(BCryptDestroyKey(ka) == 0 && BCryptDestroyKey(kb) == 0);
+
+    /* RSA: RSAPRIVATEBLOB import (n, e, p, q), PKCS#1 v1.5 SHA-256 signature equal to openssl's,
+     * the full private blob's CRT values, PKCS#1 and OAEP round trips */
+    static const char rn[] = "cc7a34efb37b824bbe3f1431a4a679a5d068d02f173c77a6256195b9e98aafdb327f808d983e632dfac4d9ecc3d8824bae930b44007cb1f71d52b6975df6062a1d2ff21419cb23c0072a2150a91b5eb4de8dda8f932bcacbb687b07ac492383d119f41adb7a9443fcbe4a4f2d39fa80d927692994309c2d98d7bd1152b5216bb",
+        rp[] = "f7c8a06698d6bf237b24c44377a44fb29903202d7963cae67d2b876220aacbad417065a831cd18bb85ffa646e06898f4dd6d4b59d7486abdefb68e56a2c02811",
+        rq[] = "d341f6b57223811bb919fae843ea29ff9292e8f462229c1ab8dd2f174e876b9885072d5c95ed8c04c4960cc5f043621784fe335bb947be2fde7480861bd87e0b",
+        rdp[] = "ddc39b03982102dadf98ed6b30c6476a22163113620495912a4fee103e0a7ed626ae50dd730d0be8b1aa3808514a6c332386711d0c57cce907854ce96f2a29f1",
+        rdq[] = "a4e83b030c63f6a683696a58e09aebc9dacadf19d5791ace293c4f442c42bd94c35304efdf011d69a36355f93542045243b882b2b900edcf4421412a6e96225d",
+        rqi[] = "b3fc80d74f4898d2d91cf49c12ca6c1c723577624e44f93f280195f47b6a292ed68c8d56f7d30da43ac92635bb45e146a1f8d59402f592749f3d4cf524837f0c",
+        rsig[] = "ca70cb40185284574fa278d4d86f207869c12b41110592e56cc8fcff098249a0adf51fe9d6b6c85454a29a9caa227918c40be9a6348247d21dcf8a4506c0a14840b33467c9d7d8c1625ff902342d394838cfbde4ea1b3ab04aed2d632004b186eb0c6c66f7fa9401d38433b5572391247dbac86fa7348098b618b9c640559c9b";
+    BCRYPT_RSAKEY_BLOB *rb = (BCRYPT_RSAKEY_BLOB *)blob;
+    rb->Magic = BCRYPT_RSAPRIVATE_MAGIC; rb->BitLength = 1024; rb->cbPublicExp = 3; rb->cbModulus = 128; rb->cbPrime1 = rb->cbPrime2 = 64;
+    BYTE *p = blob + sizeof *rb; p[0] = 1; p[1] = 0; p[2] = 1; p += 3;
+    p += unhex(rn, p); p += unhex(rp, p); p += unhex(rq, p);
+    n = (ULONG)(p - blob);
+    CHECK(BCryptImportKeyPair(rsa, NULL, BCRYPT_RSAPUBLIC_BLOB, &kg, blob, n, 0) == STATUS_INVALID_PARAMETER);   /* magic RSA2 in a public blob */
+    CHECK(BCryptImportKeyPair(rsa, NULL, BCRYPT_RSAPRIVATE_BLOB, &kg, blob, n - 1, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptImportKeyPair(rsa, NULL, BCRYPT_RSAPRIVATE_BLOB, &kg, blob, n, 0) == 0);
+    CHECK(BCryptGetProperty(kg, BCRYPT_KEY_LENGTH, (PUCHAR)&dw, 4, &res, 0) == 0 && dw == 1024);
+    BCRYPT_PKCS1_PADDING_INFO pk1 = { BCRYPT_SHA256_ALGORITHM };
+    CHECK(BCryptSignHash(kg, &pk1, hash, 32, NULL, 0, &res, BCRYPT_PAD_PKCS1) == 0 && res == 128);
+    CHECK(BCryptSignHash(kg, &pk1, hash, 32, out, sizeof out, &res, BCRYPT_PAD_PKCS1) == 0 && res == 128);
+    unhex(rsig, want);
+    CHECK(!memcmp(out, want, 128));
+    CHECK(BCryptSignHash(kg, &pk1, hash, 20, out, sizeof out, &res, BCRYPT_PAD_PKCS1) == STATUS_INVALID_PARAMETER);   /* not a SHA-256 hash */
+    CHECK(BCryptExportKey(kg, NULL, BCRYPT_RSAPUBLIC_BLOB, blob2, sizeof blob2, &res, 0) == 0 && res == sizeof *rb + 3 + 128);
+    CHECK(((BCRYPT_RSAKEY_BLOB *)blob2)->Magic == BCRYPT_RSAPUBLIC_MAGIC && ((BCRYPT_RSAKEY_BLOB *)blob2)->cbPrime1 == 0 && !memcmp(blob2 + sizeof *rb, blob + sizeof *rb, 3 + 128));
+    CHECK(BCryptImportKeyPair(rsa, NULL, BCRYPT_RSAPUBLIC_BLOB, &kpub, blob2, res, 0) == 0);
+    CHECK(BCryptVerifySignature(kpub, &pk1, hash, 32, want, 128, BCRYPT_PAD_PKCS1) == 0);
+    want[127] ^= 1;
+    CHECK(BCryptVerifySignature(kpub, &pk1, hash, 32, want, 128, BCRYPT_PAD_PKCS1) == (NTSTATUS)0xC000A000);
+    CHECK(BCryptExportKey(kg, NULL, BCRYPT_RSAFULLPRIVATE_BLOB, blob2, sizeof blob2, &res, 0) == 0 && res == sizeof *rb + 3 + 128 + 64 * 5 + 128);
+    p = blob2 + sizeof *rb + 3 + 128 + 128;
+    CHECK(((BCRYPT_RSAKEY_BLOB *)blob2)->Magic == BCRYPT_RSAFULLPRIVATE_MAGIC && !memcmp(blob2 + sizeof *rb, blob + sizeof *rb, 3 + 128 + 128));
+    unhex(rdp, want); CHECK(!memcmp(p, want, 64));
+    unhex(rdq, want); CHECK(!memcmp(p + 64, want, 64));
+    unhex(rqi, want); CHECK(!memcmp(p + 128, want, 64));
+    /* PSS signs and verifies; PKCS#1 and OAEP encryption round trips */
+    BCRYPT_PSS_PADDING_INFO pss = { BCRYPT_SHA256_ALGORITHM, 32 };
+    CHECK(BCryptSignHash(kg, &pss, hash, 32, out, sizeof out, &res, BCRYPT_PAD_PSS) == 0 && res == 128);
+    CHECK(BCryptVerifySignature(kpub, &pss, hash, 32, out, 128, BCRYPT_PAD_PSS) == 0);
+    CHECK(BCryptVerifySignature(kpub, &pk1, hash, 32, out, 128, BCRYPT_PAD_PKCS1) == (NTSTATUS)0xC000A000);
+    CHECK(BCryptEncrypt(kpub, (PUCHAR)"hello", 5, NULL, NULL, 0, NULL, 0, &res, BCRYPT_PAD_PKCS1) == 0 && res == 128);
+    CHECK(BCryptEncrypt(kpub, (PUCHAR)"hello", 5, NULL, NULL, 0, out, sizeof out, &res, BCRYPT_PAD_PKCS1) == 0 && res == 128);
+    CHECK(BCryptDecrypt(kg, out, 128, NULL, NULL, 0, want, sizeof want, &res, BCRYPT_PAD_PKCS1) == 0 && res == 5 && !memcmp(want, "hello", 5));
+    CHECK(BCryptDecrypt(kpub, out, 128, NULL, NULL, 0, want, sizeof want, &res, BCRYPT_PAD_PKCS1) == STATUS_INVALID_PARAMETER);   /* no private key */
+    BCRYPT_OAEP_PADDING_INFO oaep = { BCRYPT_SHA1_ALGORITHM, (PUCHAR)"lbl", 3 };
+    CHECK(BCryptEncrypt(kpub, (PUCHAR)"oaep!", 5, &oaep, NULL, 0, out, sizeof out, &res, BCRYPT_PAD_OAEP) == 0 && res == 128);
+    CHECK(BCryptDecrypt(kg, out, 128, &oaep, NULL, 0, want, sizeof want, &res, BCRYPT_PAD_OAEP) == 0 && res == 5 && !memcmp(want, "oaep!", 5));
+    oaep.cbLabel = 2;
+    CHECK(BCryptDecrypt(kg, out, 128, &oaep, NULL, 0, want, sizeof want, &res, BCRYPT_PAD_OAEP) == STATUS_INVALID_PARAMETER);   /* another label */
+    BCryptDestroyKey(kpub); BCryptDestroyKey(kg);
+    CHECK(BCryptGenerateKeyPair(rsa, &kg, 1000, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptGenerateKeyPair(rsa, &kg, 1024, 0) == 0 && BCryptFinalizeKeyPair(kg, 0) == 0);
+    CHECK(BCryptExportKey(kg, NULL, BCRYPT_RSAPUBLIC_BLOB, blob2, sizeof blob2, &res, 0) == 0 && ((BCRYPT_RSAKEY_BLOB *)blob2)->BitLength == 1024 && ((BCRYPT_RSAKEY_BLOB *)blob2)->cbPublicExp == 3);
+    BCryptDestroyKey(kg);
+    BCryptCloseAlgorithmProvider(rsa, 0); BCryptCloseAlgorithmProvider(ecdsa, 0); BCryptCloseAlgorithmProvider(ecdh, 0);
+
+    /* symmetric keys: KeyLength, KeyDataBlob export and import */
+    BCRYPT_ALG_HANDLE aes; BYTE key16[16]; for (int i = 0; i < 16; i++) key16[i] = (BYTE)i;
+    CHECK(BCryptOpenAlgorithmProvider(&aes, BCRYPT_AES_ALGORITHM, NULL, 0) == 0);
+    CHECK(BCryptGenerateSymmetricKey(aes, &kg, NULL, 0, key16, 16, 0) == 0);
+    CHECK(BCryptGetProperty(kg, BCRYPT_KEY_LENGTH, (PUCHAR)&dw, 4, &res, 0) == 0 && dw == 128);
+    CHECK(BCryptExportKey(kg, NULL, BCRYPT_KEY_DATA_BLOB, blob, sizeof blob, &res, 0) == 0 && res == 12 + 16);
+    BCRYPT_KEY_DATA_BLOB_HEADER *kh = (BCRYPT_KEY_DATA_BLOB_HEADER *)blob;
+    CHECK(kh->dwMagic == BCRYPT_KEY_DATA_BLOB_MAGIC && kh->dwVersion == 1 && kh->cbKeyData == 16 && !memcmp(blob + 12, key16, 16));
+    CHECK(BCryptImportKey(aes, NULL, BCRYPT_KEY_DATA_BLOB, &kg2, NULL, 0, blob, res, 0) == 0);
+    CHECK(BCryptGetProperty(kg2, BCRYPT_KEY_LENGTH, (PUCHAR)&dw, 4, &res, 0) == 0 && dw == 128);
+    kh->dwMagic = 0;
+    CHECK(BCryptImportKey(aes, NULL, BCRYPT_KEY_DATA_BLOB, &kpub, NULL, 0, blob, 28, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyKey(kg2); BCryptDestroyKey(kg); BCryptCloseAlgorithmProvider(aes, 0);
+}
+
 /* ---- CryptoAPI session keys. Bug: CryptDeriveKey/CryptEncrypt/CryptDecrypt failed with
  * NTE_NOT_SUPPORTED; 4Classic's TClient derives an RC4 key from an MD5 hash
  * (PROV_RSA_FULL, CALG_RC4, CRYPT_EXPORTABLE) to encrypt its packets, logged
@@ -218,6 +447,7 @@ int main(void)
     ct[0] ^= 1;
     CHECK(BCryptDecrypt(k, ct, 16, &ai, NULL, 0, back2, sizeof back2, &res, 0) == (NTSTATUS)0xC000A002);   /* STATUS_AUTH_TAG_MISMATCH */
     BCryptDestroyKey(k); BCryptCloseAlgorithmProvider(alg, 0);
+    test_bcrypt_asym();
     test_capi_sym();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
