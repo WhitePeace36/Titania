@@ -1786,7 +1786,12 @@ static const struct zwp_locked_pointer_v1_listener locked_listener = { locked_lo
  * handled the warp is still on its way: either would move user32's cursor back (a mouse-look game
  * recentring every frame would see that as movement). So after a warp, motion is dropped until the
  * warp's own motion came or a wl_display.sync sent behind the warp returns. The syncs come on a queue
- * of their own, dispatched under the Wayland lock, so a reply can never beat its listener. */
+ * of their own, dispatched under the Wayland lock, so a reply can never beat its listener.
+ * That queue is dispatched after the default queue of the same read, so real motion that arrived in
+ * the same batch behind the sync is dropped too (the order between the two queues is lost after the
+ * read; motion events carry no serial to tell). That errs on the safe side: positions are absolute,
+ * the next motion corrects user32's cursor, whereas letting stale motion through would move the
+ * cursor back to where it was before the warp. */
 static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay);
 static struct {
     struct wp_pointer_warp_v1 *mgr;
@@ -1887,27 +1892,27 @@ int tt_wl_test_warps(int *hints, int *pending) { if (hints) *hints = pw.hints; i
 
 static void update_lock(void)
 {
+    /* event thread (enter, keyboard focus) and application threads (tt_wl_pointer_lock): decided and
+     * done under the lock, a second lock_pointer for the surface is the fatal already_constrained */
+    tt_wl_lock();
     struct tt_wl_window *f = wl.pointer_focus ? wl.pointer_focus : wl.keyboard_focus;
     /* a seat without a pointer has nothing to lock (the NULL wl_pointer was a marshalling error that
      * closed the connection: KWin's virtual backend has no pointer) */
     bool want = wl.want_lock && f && f->surface && wl.constraints && wl.pointer;
     if (want && !wl.locked) {
-        tt_wl_lock();
         pw.lock_ww = f; pw.lock_vk = f->vk_surface != NULL; pw.hint_ww = NULL;
         wl.locked_surface = f->vk_surface ? f->vk_surface : f->surface;
         wl.locked = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, wl.locked_surface, wl.pointer, NULL,
                                                           ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         zwp_locked_pointer_v1_add_listener(wl.locked, &locked_listener, NULL);
-        tt_wl_unlock();
     } else if (!want && wl.locked) {
-        tt_wl_lock();
         zwp_locked_pointer_v1_destroy(wl.locked);
         wl.locked = NULL;
         /* the hint may never have been committed (no frame since): the warp puts the pointer there */
         if (pw.hint_ww && pw.hint_ww == pw.lock_ww) warp_send(pw.hint_ww, pw.hint_x, pw.hint_y);
         pw.lock_ww = pw.hint_ww = NULL;
-        tt_wl_unlock();
     }
+    tt_wl_unlock();
 }
 void tt_wl_pointer_lock(bool lock)
 {

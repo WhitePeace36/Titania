@@ -221,6 +221,46 @@ static void test_warp(void)
     pump_for(100);
     CHECK(fake(1, 1, 1));
     CHECK(wait_pos(cx + 101, cy + 51, 2000));
+    /* the user moves while locked (the virtual cursor follows): the pointer comes back where the
+     * cursor is now, not where it was locked or last set (it jumped back on the first motion) */
+    ShowCursor(FALSE);
+    CHECK(SetCursorPos(cx, cy) && pos_is(cx, cy));   /* warp, then lock */
+    CHECK(wait_warps_done(2000));
+    pump_for(100);
+    CHECK(fake(1, 60, 40));
+    CHECK(wait_pos(cx + 60, cy + 40, 2000));         /* the virtual cursor */
+    ShowCursor(TRUE);
+    CHECK(wait_warps_done(2000));
+    pump_for(100);
+    CHECK(pos_is(cx + 60, cy + 40));
+    CHECK(fake(1, 1, 1));
+    CHECK(wait_pos(cx + 61, cy + 41, 2000));
+    /* the same with a clip-based mouse-look (hidden cursor + ClipCursor, no SetCursorPos while locked) */
+    RECT all = { 0, 0, sw, sh };
+    CHECK(SetCursorPos(400, 300) && wait_warps_done(2000));
+    ShowCursor(FALSE);
+    CHECK(ClipCursor(&all));
+    pump_for(200);
+    CHECK(fake(1, 150, 80));
+    CHECK(wait_pos(550, 380, 2000));
+    ClipCursor(NULL);                                /* still hidden: still locked */
+    ShowCursor(TRUE);
+    CHECK(wait_warps_done(2000));
+    pump_for(100);
+    CHECK(pos_is(550, 380));
+    CHECK(fake(1, 1, 1));
+    CHECK(wait_pos(551, 381, 2000));
+    /* cost per call while locked (mouse-look recentring: a hint, no warp) */
+    ShowCursor(FALSE);
+    CHECK(SetCursorPos(cx - 5, cy) && wait_warps_done(2000));
+    pump_for(100);
+    t = now_us();
+    for (int i = 0; i < 2000; i++) SetCursorPos(cx + (i & 1), cy);
+    printf("SetCursorPos while locked: %.2f us/call\n", (now_us() - t) / 2000);
+    pump_for(50);
+    ShowCursor(TRUE);
+    CHECK(wait_warps_done(2000));
+    pump_for(100);
     /* ClipCursor pulling the cursor in moves the real pointer too */
     RECT clip = { 200, 200, 300, 300 };
     CHECK(SetCursorPos(100, 100) && wait_warps_done(2000));

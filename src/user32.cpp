@@ -2617,13 +2617,22 @@ void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
 /* ------------------------------------------------------------------ input state APIs */
 
 static bool dinput_exclusive_mouse;
+static tt_window *cursor_root(void);
 static void update_pointer_mode(void)
 {
     /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor */
     bool lock = show_cursor_count < 0 || current_cursor == NULL;
     lock = lock && (clip_active || pointer_locked) && active_hwnd;
     lock = lock || (dinput_exclusive_mouse && active_hwnd);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
-    if (lock != pointer_locked) { pointer_locked = lock; tt_wl_pointer_lock(lock); }
+    if (lock == pointer_locked) return;
+    if (!lock) {
+        /* the virtual cursor moved with the user's motion while locked: the pointer comes back where
+         * the cursor is now (the lock hint, warped there on unlock), not where it was locked or last
+         * set. Unlocks the compositor makes (focus loss) never come here and warp nothing. */
+        tt_window *t = cursor_root();
+        if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, cursor_pos.x - ox, cursor_pos.y - oy); }
+    }
+    pointer_locked = lock; tt_wl_pointer_lock(lock);
 }
 
 /* for DirectInput: the active top-level window (read from the input thread too) and exclusive mouse mode */
@@ -2803,6 +2812,19 @@ static WINAPI BOOL tt_GetCursorPos(POINT *p)
     return TRUE;
 }
 static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
+/* the top-level window under the cursor, cheaply: the locked pointer's window, the capture's, the one
+ * the pointer is on, when the cursor is inside it; only else the full lookup (window_from_point
+ * scans and sorts the window table twice: ~20 us, SetCursorPos runs per mouse report in mouse-look) */
+static tt_window *cursor_root(void)
+{
+    auto holds = [](tt_window *w) { return w && w->visible && !w->minimized && pt_in(w->rect, cursor_pos) ? w : nullptr; };
+    tt_window *t = nullptr;
+    if (pointer_locked) t = holds(pointer_window ? pointer_window : tt_window_get(active_hwnd));
+    if (!t && capture_hwnd) t = holds(tt_window_get(tt_GetAncestor(capture_hwnd, 2 /* GA_ROOT */)));
+    if (!t) t = holds(pointer_window);
+    if (!t) t = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos), 2 /* GA_ROOT */));
+    return t;
+}
 /* the cursor was moved by the application (SetCursorPos) or for it (ClipCursor) from `old`: the
  * window under it gets a WM_MOUSEMOVE when it really moved (no raw input, no low-level hook, as on
  * Windows), and the Wayland pointer follows (a warp, or the locked pointer's position hint) */
@@ -2810,7 +2832,7 @@ static void cursor_moved(POINT old)
 {
     track_motion();
     if (old.x == cursor_pos.x && old.y == cursor_pos.y) return;
-    tt_window *t = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos), 2 /* GA_ROOT */));
+    tt_window *t = cursor_root();
     if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, cursor_pos.x - ox, cursor_pos.y - oy); }
     post_mouse(t, WM_MOUSEMOVE, 0);
 }
