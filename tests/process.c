@@ -154,6 +154,19 @@ int wmain(int argc, wchar_t **argv)
         CHECK(ExpandEnvironmentStringsW(L"%TT_NOPE%TT_EXPAND%", wb, 64) == 20 && !wcscmp(wb, L"%TT_NOPE%TT_EXPAND%"));
         SetEnvironmentVariableA("TT_EXPAND", NULL);
     }
+    /* bug: a NULL name crashed Get/SetEnvironmentVariable (strlen(NULL)) */
+    {
+        char buf[64]; WCHAR wb[64];
+        SetLastError(0xdeadbeef); CHECK(GetEnvironmentVariableA(NULL, NULL, 0) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        SetLastError(0xdeadbeef); CHECK(GetEnvironmentVariableA(NULL, buf, sizeof buf) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        SetLastError(0xdeadbeef); CHECK(GetEnvironmentVariableW(NULL, wb, 64) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        SetLastError(0xdeadbeef); CHECK(GetEnvironmentVariableA("", buf, sizeof buf) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        SetLastError(0xdeadbeef); CHECK(!SetEnvironmentVariableA(NULL, "x") && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        SetLastError(0xdeadbeef); CHECK(!SetEnvironmentVariableW(NULL, L"x") && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        CHECK(SetEnvironmentVariableA("TT_ENV_OK", "1") && GetEnvironmentVariableA("TT_ENV_OK", buf, sizeof buf) == 1 && !strcmp(buf, "1"));
+        CHECK(GetEnvironmentVariableA("TT_ENV_OK", buf, 1) == 2);   /* too small: the size with the terminator */
+        CHECK(SetEnvironmentVariableA("TT_ENV_OK", NULL));
+    }
 
     /* errors */
     WCHAR bad[] = L"C:\\no\\such\\program.exe";

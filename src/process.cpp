@@ -1053,6 +1053,7 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code) { (void)h; (void)cod
 
 static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
 {
+    if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }   /* not the "=C:" entries either */
     char *v = tt_env_get(name);
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     DWORD n = (DWORD)strlen(v);
@@ -1062,6 +1063,7 @@ static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD siz
 }
 static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
 {
+    if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     char *n8 = tt_w2u(name, -1), *v = tt_env_get(n8); free(n8);
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     WCHAR *w = tt_u2w(v, -1); free(v);
@@ -1070,8 +1072,13 @@ static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD s
     memcpy(buf, w, (n + 1) * 2); free(w);
     return n;
 }
-static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v) { tt_env_set(n, v); return TRUE; }
-static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v) { char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b); return TRUE; }
+static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
+{
+    if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
+    tt_env_set(n, v);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v) { if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; } char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b); return TRUE; }
 static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
 {
     pthread_mutex_lock(&tt_env_lock);
