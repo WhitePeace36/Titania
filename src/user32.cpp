@@ -181,7 +181,7 @@ static uint32_t qs_report(uint16_t qs)
     return QS_INTERNAL_ | ((qs & QS_KEY_) ? (uint32_t)QS_KEY_ : (uint32_t)QS_POSTED_);
 }
 /* key input an input-ordered internal message must not overtake: queued key input, and the key
- * messages posted for the input method (tt_post_ime_key) */
+ * messages posted for the input method (tt_post_ime_keys_then_call) */
 static bool key_class(uint16_t qs, UINT msg)
 {
     if (qs & QS_INTERNAL_) return false;
@@ -1865,20 +1865,21 @@ static uint64_t key_chars_pack(const WCHAR *c, int n, bool dead, bool sys)
     for (int i = 0; i < n && i < 3; i++) v |= (uint64_t)c[i] << (16 * i);
     return v | ((uint64_t)dead << 48) | ((uint64_t)sys << 49) | ((uint64_t)(n > 3 ? 3 : n) << 50) | (1ull << 52);
 }
-/* the thread's recently retrieved key-downs with characters (a program may translate a copy later) */
+/* the thread's recently retrieved key-downs with characters (a program may translate a copy later,
+ * even one whose hwnd it changed: matched by message, wParam, lParam and time) */
 struct key_stash { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; DWORD time; uint64_t xc; };
 static __thread key_stash key_stashes[8];
 static __thread unsigned key_stash_next;
 static void key_chars_stash(const MSG *m, uint64_t xc)
 {
     for (key_stash &k : key_stashes)   /* the same message seen again (PM_NOREMOVE, then PM_REMOVE) */
-        if (k.xc && k.hwnd == m->hwnd && k.msg == m->message && k.wp == m->wParam && k.lp == m->lParam && k.time == m->time) { k.xc = xc; return; }
+        if (k.xc && k.msg == m->message && k.wp == m->wParam && k.lp == m->lParam && k.time == m->time) { k.xc = xc; return; }
     key_stashes[key_stash_next++ % 8] = { m->hwnd, m->message, m->wParam, m->lParam, m->time, xc };
 }
 static uint64_t key_chars_take(const MSG *m)
 {
     for (key_stash &k : key_stashes)
-        if (k.xc && k.hwnd == m->hwnd && k.msg == m->message && k.wp == m->wParam && k.lp == m->lParam && k.time == m->time) {
+        if (k.xc && k.msg == m->message && k.wp == m->wParam && k.lp == m->lParam && k.time == m->time) {
             uint64_t v = k.xc; k.xc = 0; return v;
         }
     return 0;
@@ -2409,6 +2410,7 @@ static void move_size_loop(HWND h, int wmsz)
         if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) { quit = true; quit_code = (int)m.wParam; break; }
             if ((m.message >= WM_MOUSEMOVE && m.message <= 0x020E) || (m.message >= 0x00A0 && m.message <= 0x00AD)) continue;   /* the compositor's drag */
+            tt_TranslateMessage(&m);
             tt_DispatchMessageW(&m);
             continue;
         }
@@ -2631,6 +2633,46 @@ bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return w && w->thread && queue_post(w->thread, h, msg, wp, lp);
 }
 bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg) { return t && queue_post(t, NULL, TT_WM_CALL, (WPARAM)fn, (LPARAM)arg); }
+/* the same, but in the order of input: it runs after the keys queued before it (the input method) */
+bool tt_post_thread_call_input(tt_thread *t, void (*fn)(void *), void *arg) { return t && queue_post(t, NULL, TT_WM_CALL, (WPARAM)fn, (LPARAM)arg, false, QS_INTERNAL_ | QS_KEY_); }
+/* a key the input method presses (Backspace, Delete): key-down, its character, key-up, all posted in
+ * one go so they stay ahead of the text committed next; TranslateMessage adds nothing to that key-down */
+bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn)(void *), void *arg)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !w->thread) return false;
+    struct tt_msgq *q = queue_of(w->thread);
+    /* the block goes in at the head, where the event was (bug: appended at the tail, so input queued
+     * behind the event, another IME event or a key, overtook the commit): the posted keys come out
+     * first, the call is then the first input-ordered entry and stays behind the keys */
+    unsigned n = nback * 3 + ndel * 2 + 1;
+    pthread_mutex_lock(&q->lock);
+    unsigned used = (unsigned)((q->tail - q->head + QMAX) % QMAX);
+    if (used + n >= QMAX) { pthread_mutex_unlock(&q->lock); return false; }   /* no room: the caller runs the rest now */
+    int i = (q->head - (int)n + QMAX) % QMAX;
+    q->head = i;
+    DWORD t = msg_time();
+    auto put = [&](UINT m, WPARAM wp, LPARAM lp, uint16_t qs, uint64_t xc) {
+        q->ring[i] = (MSG){ m == TT_WM_CALL ? NULL : h, m, wp, lp, t, cursor_pos };
+        q->hw[i] = false; q->qs[i] = qs; q->xc[i] = xc;
+        __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
+        i = (i + 1) % QMAX;
+    };
+    uint64_t none = key_chars_pack(nullptr, 0, false, false);   /* TranslateMessage adds nothing */
+    for (unsigned k = 0; k < nback; k++) {
+        put(WM_KEYDOWN, 0x08 /* VK_BACK */, 1, QS_POSTED_, none);
+        put(WM_CHAR, 0x08, 1, QS_POSTED_, 0);
+        put(WM_KEYUP, 0x08, (LPARAM)0xC0000001, QS_POSTED_, 0);
+    }
+    for (unsigned k = 0; k < ndel; k++) {
+        put(WM_KEYDOWN, 0x2E /* VK_DELETE */, 1, QS_POSTED_, none);
+        put(WM_KEYUP, 0x2E, (LPARAM)0xC0000001, QS_POSTED_, 0);
+    }
+    put(TT_WM_CALL, (WPARAM)fn, (LPARAM)arg, QS_INTERNAL_ | QS_KEY_, 0);
+    pthread_mutex_unlock(&q->lock);
+    tt_thread_wake(w->thread);
+    return true;
+}
 void tt_user_on_close(tt_window *w) { queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF060, 0); }
 /* the compositor placed a popup (it may have slid or flipped it onto the screen): the window rectangle
  * follows, so hit-testing and drawing match what is on screen */
@@ -3126,8 +3168,9 @@ static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
     return TRUE;
 }
 /* ToUnicode keeps its own dead key state (Windows: the thread's, shared with TranslateMessage; here
- * WM_CHAR comes from the input path, which has its own, so a program calling ToUnicode on WM_KEYDOWN
- * sees the dead key exactly once). flags & 4: do not change that state. */
+ * the characters of real keys are worked out when the key comes, with the input path's own state,
+ * so a program calling ToUnicode on WM_KEYDOWN sees the dead key exactly once; TranslateMessage uses
+ * this state only for key messages a program made itself). flags & 4: do not change that state. */
 static WCHAR tu_dead;
 static WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
 {

@@ -688,8 +688,17 @@ static void test_menu_bar(void)
     DestroyWindow(plain);
 }
 
+static HANDLE wd_done;
+static DWORD WINAPI escape_later(void *arg)
+{
+    (void)arg;
+    if (WaitForSingleObject(wd_done, 3000) == WAIT_TIMEOUT) post_key(WM_KEYDOWN, VK_ESCAPE, 0);
+    return 0;
+}
+
 static void test_popup(void)
 {
+    if (!wd_done) wd_done = CreateEventW(NULL, FALSE, FALSE, NULL);
     HMENU pm = CreatePopupMenu();
     AppendMenuW(pm, MF_STRING, 11, L"&First");
     AppendMenuW(pm, MF_STRING | MF_CHECKED, 12, L"&Second");
@@ -733,6 +742,15 @@ static void test_popup(void)
     /* Escape cancels */
     post_key(WM_KEYDOWN, VK_ESCAPE, 0);
     CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 0);
+    /* a mnemonic: the key's WM_CHAR, made by TranslateMessage in the menu loop, chooses "&First"
+     * (bug: the loop did not translate, so no character came and the menu stayed open) */
+    post_key(WM_KEYDOWN, 'F', 0);
+    /* a watchdog ends the menu should the mnemonic be missed: an Escape posted with the key would
+     * come first (posted messages are FIFO, the WM_CHAR is posted during the loop, after it) */
+    HANDLE wd = CreateThread(NULL, 0, escape_later, NULL, 0, NULL);
+    CHECK(TrackPopupMenu(pm, TPM_RETURNCMD, co.x + 20, co.y + 10, 0, top, NULL) == 11);
+    SetEvent(wd_done); WaitForSingleObject(wd, INFINITE); CloseHandle(wd);
+    pump();
     /* TPM_NONOTIFY: no notifications */
     log_clear();
     post_key(WM_KEYDOWN, VK_DOWN, 0); post_key(WM_KEYDOWN, VK_ESCAPE, 0);

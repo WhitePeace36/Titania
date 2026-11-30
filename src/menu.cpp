@@ -1070,7 +1070,16 @@ bool run(tracker *t)
         }
         if (m.message == 0x0012 /* WM_QUIT */) { UI("user32", PostQuitMessage, void (WINAPI *)(int)); PostQuitMessage_((int)m.wParam); break; }
         if ((m.message >= 0x0200 && m.message <= 0x0209) || (m.message >= 0x00A0 && m.message <= 0x00A9)) { mouse(t, m.message, m.pt); continue; }
-        if (m.message == 0x0100 || m.message == 0x0104) { key(t, m.wParam); continue; }   /* WM_KEYDOWN, WM_SYSKEYDOWN */
+        if (m.message == 0x0100 || m.message == 0x0104) {   /* WM_KEYDOWN, WM_SYSKEYDOWN */
+            /* the character keys go through TranslateMessage: their WM_CHAR picks the mnemonic (bug: not
+             * translated, no WM_CHAR came and "&Beta" + B did nothing); the navigation keys do not */
+            switch (m.wParam) {
+            case 0x12: case 0x79: case 0x24: case 0x23: case 0x25: case 0x26: case 0x27: case 0x28: case 0x1B: case 0x0D: break;
+            default: translate(&m);
+            }
+            key(t, m.wParam);
+            continue;
+        }
         if (m.message == 0x0102 || m.message == 0x0106) { if (m.wParam != 0x1B && m.wParam != '\r') character(t, (WCHAR)m.wParam); continue; }
         if (m.message == 0x0101 || m.message == 0x0105) continue;   /* key releases */
         translate(&m);

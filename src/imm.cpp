@@ -130,13 +130,6 @@ void composition_changed(HWND h, imc *c, bool had_result)
     else if (c->composing && !had_result) send(h, WM_IME_COMPOSITION, 0, 0);   /* the composition went away */
     if (c->composing && c->comp.empty()) { c->composing = false; send(h, WM_IME_ENDCOMPOSITION, 0, 0); }
 }
-/* a key the input method presses (Backspace, Delete): its character comes from TranslateMessage */
-void key_press(HWND h, WPARAM vk)
-{
-    post(h, 0x0100 /* WM_KEYDOWN */, vk, 1);
-    post(h, 0x0101 /* WM_KEYUP */, vk, (LPARAM)0xC0000001);
-}
-
 /* one text-input "done": preedit (cursor range in UTF-16 units, -1 hidden), commit, deletions */
 struct ime_event { HWND target; std::u16string preedit, commit; int cbegin, cend; unsigned del_before, del_after; };
 void apply(void *p)
@@ -144,8 +137,16 @@ void apply(void *p)
     ime_event *e = (ime_event *)p;
     HWND h = e->target;
     if (h && tt_window_get(h)) {
-        for (unsigned i = 0; i < e->del_before; i++) key_press(h, 0x08 /* VK_BACK */);
-        for (unsigned i = 0; i < e->del_after; i++) key_press(h, 0x2E /* VK_DELETE */);
+        /* deletions first, characters with them, and the rest of the event (commit, preedit) only
+         * after the program retrieved them: a second call in the order of input runs after the posted
+         * keys (bug: the Backspace's WM_CHAR came after the commit and deleted the new text; then, for a
+         * program reading GCS_RESULTSTR itself, the result was sent before the posted keys arrived) */
+        if (e->del_before || e->del_after) {
+            /* keys and the second stage go where this event was, ahead of input queued after it */
+            unsigned b = e->del_before, d = e->del_after;
+            e->del_before = e->del_after = 0;
+            if (tt_post_ime_keys_then_call(h, b, d, apply, e)) return;
+        }
         imc *c = thread_disabled(current_tid()) ? nullptr : window_ctx(h);
         if (!c || !c->open) {   /* no IME here: committed text arrives as characters */
             for (char16_t ch : e->commit) post(h, 0x0102 /* WM_CHAR */, ch, 1);
@@ -173,7 +174,8 @@ void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const c
     tt_window *w = tt_window_get(target);
     if (!w || !w->thread) return;
     ime_event *e = new ime_event{ target, preedit ? preedit : u"", commit ? commit : u"", cbegin, cend, del_before, del_after };
-    if (!tt_post_thread_call(w->thread, apply, e)) delete e;
+    /* in the order of input: text committed after a key that is still queued comes after that key */
+    if (!tt_post_thread_call_input(w->thread, apply, e)) delete e;
 }
 /* user32's SetFocus: WM_IME_SETCONTEXT to both windows; text-input follows the new focus */
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus)

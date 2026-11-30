@@ -248,6 +248,10 @@ void tt_wl_drag_cancel(void);
 void tt_wl_drag_end(void);
 const std::string &tt_wl_drag_marker(void);   /* the MIME type marking our own drags */
 bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
+bool tt_post_thread_call_input(tt_thread *t, void (*fn)(void *), void *arg);   /* in the order of queued input */
+/* an input method's Backspaces (key-down, WM_CHAR 8, key-up) and Deletes, then fn(arg) in the order of
+ * input, inserted at the head of the window thread's queue (TranslateMessage adds no characters) */
+bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn)(void *), void *arg);
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
 

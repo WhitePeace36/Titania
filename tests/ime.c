@@ -13,8 +13,17 @@ static int fails;
 
 typedef struct { UINT msg; WPARAM wp; LPARAM lp; } note;
 static note notes[256]; static int nnotes;
+static int aware_ime;   /* the window takes GCS_RESULTSTR itself (an IME-aware editor) */
+#define NOTE_RESULT 0xFFFF
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_IME_COMPOSITION && aware_ime && (l & GCS_RESULTSTR)) {
+        HIMC c = ImmGetContext(h); WCHAR r[16] = { 0 };
+        ImmGetCompositionStringW(c, GCS_RESULTSTR, r, sizeof r - 2);
+        ImmReleaseContext(h, c);
+        if (nnotes < 256) { notes[nnotes].msg = NOTE_RESULT; notes[nnotes].wp = r[0]; notes[nnotes].lp = 0; nnotes++; }
+        return 0;
+    }
     switch (m) {
     case WM_IME_STARTCOMPOSITION: case WM_IME_ENDCOMPOSITION: case WM_IME_COMPOSITION: case WM_IME_NOTIFY: case WM_IME_SETCONTEXT:
     case WM_IME_CHAR: case WM_CHAR: case WM_KEYDOWN:
@@ -25,6 +34,33 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 static int find(UINT m, int from) { for (int i = from; i < nnotes; i++) if (notes[i].msg == m) return i; return -1; }
 static int count(UINT m) { int n = 0; for (int i = 0; i < nnotes; i++) if (notes[i].msg == m) n++; return n; }
+/* the WM_CHARs seen, in order, are exactly these */
+static int chars_are(const WCHAR *want)
+{
+    int k = 0;
+    for (int i = 0; i < nnotes; i++) if (notes[i].msg == WM_CHAR) { if (!want[k] || notes[i].wp != want[k]) return 0; k++; }
+    return !want[k];
+}
+/* the key-downs, characters and taken results seen, in order: "K08 C08 Rx" */
+static const char *seq(void)
+{
+    static char b[512]; b[0] = 0;
+    for (int i = 0; i < nnotes && strlen(b) < 480; i++) {
+        char t[16];
+        if (notes[i].msg == WM_KEYDOWN) sprintf(t, "K%02x ", (unsigned)notes[i].wp);
+        else if (notes[i].msg == WM_CHAR) sprintf(t, notes[i].wp >= 0x20 ? "C%c " : "C%02x ", (unsigned)notes[i].wp);
+        else if (notes[i].msg == NOTE_RESULT) sprintf(t, "R%c ", (int)notes[i].wp);
+        else continue;
+        strcat(b, t);
+    }
+    return b;
+}
+static int seq_is(const char *want)
+{
+    const char *got = seq();
+    if (strcmp(got, want)) { printf("ime sequence: got \"%s\", want \"%s\"\n", got, want); return 0; }
+    return 1;
+}
 static void pump(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } }
 typedef BOOL (WINAPI *inject_t)(const WCHAR *, int, int, const WCHAR *, unsigned, unsigned);
 static inject_t inject;
@@ -136,12 +172,84 @@ int main(void)
         nnotes = 0;
         ime(L"", -1, -1, L"", 2, 1);
         CHECK(count(WM_KEYDOWN) == 3 && notes[find(WM_KEYDOWN, 0)].wp == VK_BACK && count(WM_CHAR) == 2 && notes[find(WM_CHAR, 0)].wp == 8);
+        /* a deletion with a commit (autocorrect): the Backspace's character comes before the new text
+         * (bug: TranslateMessage made it after the already-posted commit, deleting the new character) */
+        nnotes = 0;
+        ime(L"", -1, -1, L"x", 1, 0);
+        CHECK(chars_are(L"\bx"));
+        /* a key still queued when the input method commits: its character comes first */
+        typedef BOOL (WINAPI *key_t)(UINT, BOOL, UINT);
+        key_t inject_key = (key_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaInjectKey");
+        CHECK(inject_key && inject_key(0, FALSE, 0));
+        if (inject_key) {
+            nnotes = 0;
+            inject_key(30 /* KEY_A */, TRUE, 'a'); inject_key(30, FALSE, 'a');
+            inject(L"", -1, -1, L"x", 0, 0);
+            pump();
+            CHECK(chars_are(L"ax"));
+            /* the same with a mouse-only PeekMessage in between: it skips the key, and the commit
+             * behind it waits (bug: it ran: "xa") */
+            nnotes = 0;
+            inject_key(30, TRUE, 'a'); inject_key(30, FALSE, 'a');
+            inject(L"", -1, -1, L"x", 0, 0);
+            MSG pm;
+            PeekMessageW(&pm, NULL, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE);
+            pump();
+            CHECK(chars_are(L"ax"));
+            /* and with a MsgWaitForMultipleObjects in between, the key already seen: the wait does
+             * not run the commit ahead of the key (bug: "xa"), nor does it spin on it */
+            nnotes = 0;
+            inject_key(30, TRUE, 'a'); inject_key(30, FALSE, 'a');
+            GetQueueStatus(QS_ALLINPUT);
+            inject(L"", -1, -1, L"x", 0, 0);
+            DWORD t0 = GetTickCount();
+            CHECK(MsgWaitForMultipleObjects(0, NULL, FALSE, 200, QS_POSTMESSAGE | QS_SENDMESSAGE) == WAIT_TIMEOUT);
+            CHECK(GetTickCount() - t0 >= 150);
+            CHECK(nnotes == 0);
+            pump();
+            CHECK(chars_are(L"ax"));
+        }
+        /* events that follow a replacing one before the program looks keep their order: the keys and
+         * the commit of the first stay where it was (bug: they went to the tail of the queue, so the
+         * next event or key overtook the commit) */
+        if (inject_key) {
+            for (int aware = 0; aware < 2; aware++) {
+                aware_ime = aware;
+                nnotes = 0;
+                inject(L"", -1, -1, L"x", 1, 0); inject(L"", -1, -1, L"y", 1, 0);
+                pump();
+                CHECK(seq_is(aware ? "K08 C08 Rx K08 C08 Ry " : "K08 C08 Cx K08 C08 Cy "));
+                nnotes = 0;
+                inject(L"", -1, -1, L"x", 1, 0); inject_key(30, TRUE, 'a'); inject_key(30, FALSE, 'a');
+                pump();
+                CHECK(seq_is(aware ? "K08 C08 Rx K41 Ca " : "K08 C08 Cx K41 Ca "));
+                nnotes = 0;
+                inject(L"", -1, -1, L"x", 1, 0); inject(L"", -1, -1, L"y", 0, 0);
+                pump();
+                CHECK(seq_is(aware ? "K08 C08 Rx Ry " : "K08 C08 Cx Cy "));
+            }
+            aware_ime = 0;
+        }
+        /* an IME-aware window takes the result itself: the Backspace (key and character) still comes
+         * first (bug: the result was sent inside the event, ahead of the posted Backspace) */
+        nnotes = 0; aware_ime = 1;
+        ime(L"", -1, -1, L"x", 1, 0);
+        aware_ime = 0;
+        {
+            int kd = find(WM_KEYDOWN, 0), ch = find(WM_CHAR, 0), res = find(NOTE_RESULT, 0);
+            if (!(kd >= 0 && ch > kd && res > ch)) printf("ime aware order: kd %d char %d result %d\n", kd, ch, res);
+            CHECK(kd >= 0 && notes[kd].wp == VK_BACK && ch > kd && notes[ch].wp == 8 && res > ch && notes[res].wp == 'x');
+            CHECK(count(WM_CHAR) == 1);   /* only the Backspace: the result was taken, never turned into characters */
+        }
         /* a window without an input context gets the text as characters, no IME messages */
         ImmAssociateContext(child, NULL);
         SetFocus(child);
         nnotes = 0;
         ime(L"", -1, -1, L"zq", 0, 0);
         CHECK(count(WM_CHAR) == 2 && count(WM_IME_COMPOSITION) == 0 && notes[find(WM_CHAR, 0)].wp == 'z');
+        nnotes = 0;
+        ime(L"", -1, -1, L"y", 1, 0);   /* without an input context too */
+        CHECK(chars_are(L"\by"));
         /* the IME closed: also characters */
         SetFocus(w);
         ImmSetOpenStatus(def, FALSE);

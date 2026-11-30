@@ -308,6 +308,16 @@ static void test_TranslateMessage(void)
     CHECK(!PeekMessageW(&msg, NULL, WM_CHAR, WM_CHAR, PM_NOREMOVE));
     CHECK(TranslateMessage(&kd));
     CHECK(next_msg(&msg) && msg.message == WM_CHAR && msg.wParam == 0x20AC);
+    /* a copy whose hwnd the program changed still finds its characters; the WM_CHAR goes to the
+     * new window (bug: the stash matched the hwnd too, and nothing was posted) */
+    HWND other = CreateWindowW(L"QTest", L"o", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    SendInput(1, &in, sizeof in);
+    CHECK(next_msg(&kd) && kd.message == WM_KEYDOWN && kd.wParam == VK_PACKET);
+    kd.hwnd = other;
+    CHECK(TranslateMessage(&kd));
+    CHECK(PeekMessageW(&msg, other, WM_CHAR, WM_CHAR, PM_REMOVE) && msg.wParam == 0x20AC);
+    DestroyWindow(other);
+    flush();
     /* a program's own VK_PACKET carries its character in the high word of wParam (as Wine reads it) */
     PostMessageW(g_hwnd, WM_KEYDOWN, MAKEWPARAM(VK_PACKET, 0x263A), 1);
     CHECK(next_msg(&kd) && TranslateMessage(&kd));
