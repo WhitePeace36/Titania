@@ -685,11 +685,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     Value v; v.name = name ? u16(name) : u16(); v.type = type;
     if (ansi && is_string_type(type)) v.data = from_ansi(data, len);
     else if (len) v.data.assign(data, data + len);
-    /* REG_SZ without terminator: add one so readers get a valid string */
-    if ((type == REG_SZ || type == REG_EXPAND_SZ) && (v.data.size() < 2 || v.data[v.data.size() - 1] || v.data[v.data.size() - 2])) {
-        if (v.data.size() % 2) v.data.push_back(0);
-        v.data.push_back(0); v.data.push_back(0);
-    }
+    /* stored as given, also without a terminator (Windows); readers that need one (RegGetValue) add it */
     record(OP_SET, k, &v);
     k->values[lower(v.name)] = std::move(v);
     touch(k);
@@ -719,24 +715,35 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     HANDLE k = h;
     HANDLE opened = nullptr;
     if (sub && *sub) { LONG r = open_key(h, sub, false, &opened, nullptr); if (r) return r; k = opened; }
-    DWORD t = 0, n = len ? *len : 0;
-    LONG r = query_value(k, name, &t, (BYTE *)data, len ? &n : nullptr, ansi);
+    if (data && !len) { if (opened) tt_handle_close(opened); return ERROR_INVALID_PARAMETER; }
+    /* the whole value first: strings get a terminator (stored data may lack one) and expansion */
+    DWORD t = 0, n = 0;
+    LONG r = query_value(k, name, &t, nullptr, &n, ansi);
+    std::vector<uint8_t> v(n + 2);
+    if (r == ERROR_SUCCESS) r = query_value(k, name, &t, v.data(), &n, ansi);
     if (opened) tt_handle_close(opened);
-    if (r == ERROR_SUCCESS || r == ERROR_MORE_DATA) {
-        if (!type_allowed(flags, t)) { if (len) *len = 0; return ERROR_UNSUPPORTED_TYPE; }
-        if (t == REG_EXPAND_SZ && !(flags & 0x10000000) && data && r == ERROR_SUCCESS && !ansi) {
-            /* expand %VAR% (RRF_NOEXPAND not set) */
-            DWORD (WINAPI *exp)(LPCWSTR, LPWSTR, DWORD) = (DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD))tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
-            DWORD need = exp((LPCWSTR)data, nullptr, 0);
-            std::vector<WCHAR> tmp(need ? need : 1);
-            need = exp((LPCWSTR)data, tmp.data(), (DWORD)tmp.size());
-            if (need > tmp.size() || need * 2 > *len) { *len = need * 2; return ERROR_MORE_DATA; }
-            memcpy(data, tmp.data(), need * 2); n = need * 2; t = REG_SZ;
-        }
+    if (r != ERROR_SUCCESS) return r;
+    if (!type_allowed(flags, t)) { if (len) *len = 0; return ERROR_UNSUPPORTED_TYPE; }
+    v.resize(n);
+    if (is_string_type(t)) {
+        size_t unit = ansi ? 1 : 2;
+        if (n < unit || v[n - 1] || (unit == 2 && v[n - 2])) v.insert(v.end(), unit, 0);
+    }
+    if (t == REG_EXPAND_SZ && !(flags & 0x10000000) && !ansi) {
+        /* expand %VAR% (RRF_NOEXPAND not set) */
+        DWORD (WINAPI *exp)(LPCWSTR, LPWSTR, DWORD) = (DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD))tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
+        DWORD need = exp((LPCWSTR)v.data(), nullptr, 0);
+        std::vector<WCHAR> tmp(need ? need : 1);
+        need = exp((LPCWSTR)v.data(), tmp.data(), (DWORD)tmp.size());
+        if (need <= tmp.size()) { v.assign((uint8_t *)tmp.data(), (uint8_t *)(tmp.data() + need)); t = REG_SZ; }
     }
     if (type) *type = t;
-    if (len) *len = n;
-    return r;
+    if (!len) return ERROR_SUCCESS;
+    DWORD need = (DWORD)v.size();
+    if (data && *len < need) { *len = need; return ERROR_MORE_DATA; }
+    if (data && need) memcpy(data, v.data(), need);
+    *len = need;
+    return ERROR_SUCCESS;
 }
 
 LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bool ansi, char *aname)

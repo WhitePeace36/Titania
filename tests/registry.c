@@ -280,6 +280,38 @@ static void test_enum_value_overflow(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaEnumOvf");
 }
 
+/* RegSetValueEx stores REG_SZ data as given, without adding a terminator (Wine's test_set_value: a
+ * zero-byte string reads back as zero bytes; bug: two NUL bytes were appended); RegGetValue still
+ * hands out a terminated string */
+static void test_sz_stored_as_given(void)
+{
+    HKEY k; DWORD type, len; LONG r; WCHAR buf[8];
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaSzAsGiven", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "sz key");
+    CHECK(RegSetValueExW(k, L"Empty", 0, REG_SZ, (const BYTE *)L"", 0) == 0, "set empty");
+    len = sizeof buf;
+    r = RegQueryValueExW(k, L"Empty", NULL, &type, (BYTE *)buf, &len);
+    CHECK(r == 0 && type == REG_SZ && len == 0, "zero-byte REG_SZ: r=%ld len=%lu", r, len);
+    CHECK(RegSetValueExA(k, "EmptyA", 0, REG_SZ, (const BYTE *)"", 0) == 0, "set empty A");
+    len = sizeof buf;
+    r = RegQueryValueExA(k, "EmptyA", NULL, &type, (BYTE *)buf, &len);
+    CHECK(r == 0 && len == 0, "zero-byte REG_SZ via A: r=%ld len=%lu", r, len);
+    CHECK(RegSetValueExW(k, L"NoTerm", 0, REG_SZ, (const BYTE *)L"abc", 6) == 0, "set unterminated");
+    memset(buf, 'x', sizeof buf); len = sizeof buf;
+    r = RegQueryValueExW(k, L"NoTerm", NULL, &type, (BYTE *)buf, &len);
+    CHECK(r == 0 && len == 6 && !memcmp(buf, L"abc", 6) && buf[3] == 0, "unterminated REG_SZ: r=%ld len=%lu", r, len);   /* terminated when there is room */
+    /* RegGetValue: the terminator counts; failing case: no room for it */
+    len = 6;
+    r = RegGetValueW(k, NULL, L"NoTerm", RRF_RT_REG_SZ, &type, buf, &len);
+    CHECK(r == ERROR_MORE_DATA && len == 8, "RegGetValue unterminated, small buffer: r=%ld len=%lu", r, len);
+    memset(buf, 'x', sizeof buf); len = 8;
+    r = RegGetValueW(k, NULL, L"NoTerm", RRF_RT_REG_SZ, &type, buf, &len);
+    CHECK(r == 0 && len == 8 && !wcscmp(buf, L"abc"), "RegGetValue unterminated: r=%ld len=%lu", r, len);
+    len = 0;
+    CHECK(RegGetValueW(k, NULL, L"NoTerm", RRF_RT_REG_SZ, &type, NULL, &len) == 0 && len == 8, "RegGetValue size of unterminated: len=%lu", len);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaSzAsGiven");
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -372,6 +404,7 @@ int main(int argc, char **argv) {
     test_embedded_nul();
     test_getvalue_long_expand();
     test_enum_value_overflow();
+    test_sz_stored_as_given();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }
