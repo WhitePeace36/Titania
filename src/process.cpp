@@ -962,12 +962,23 @@ static WINAPI DWORD tt_GetCurrentProcessorNumber(void) { int c = sched_getcpu();
 /* descriptions are kept per thread (GetThreadDescription) and become the host thread name
  * (15 characters: what tools like top and gdb show) */
 static pthread_mutex_t desc_lock = PTHREAD_MUTEX_INITIALIZER;
+/* the thread a handle names, or the HRESULT_FROM_NT error Windows returns */
+static tt_thread *desc_thread(HANDLE h, tt::Ref &o, LONG *hr)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
+    o = tt::handle(h, 0);
+    if (!o) { *hr = (LONG)0xD0000008; return NULL; }                                       /* STATUS_INVALID_HANDLE */
+    if (o->type != TT_OBJ_THREAD) { *hr = (LONG)0xD0000024; return NULL; }                 /* STATUS_OBJECT_TYPE_MISMATCH */
+    return o->u.thread.t;
+}
+/* a NULL description clears it (Windows) */
 static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
 {
-    tt_thread *t = h == (HANDLE)(LONG_PTR)-2 ? tt_current() : NULL;
-    tt::Ref o;
-    if (!t) { o = tt::handle(h, TT_OBJ_THREAD); if (o) t = o->u.thread.t; }
-    if (!t || !d) return (LONG)0x80070006;   /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
+    tt::Ref o; LONG hr = 0;
+    tt_thread *t = desc_thread(h, o, &hr);
+    if (!t) return hr;
+    static const WCHAR empty[1] = { 0 };
+    if (!d) d = empty;
     size_t n = tt_wcslen(d);
     WCHAR *copy = (WCHAR *)malloc((n + 1) * 2);
     memcpy(copy, d, (n + 1) * 2);
@@ -975,20 +986,22 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
     WCHAR *old = t->description; t->description = copy;
     pthread_mutex_unlock(&desc_lock);
     free(old);
-    char *s = tt_w2u(d, -1);
-    if (strlen(s) > 15) s[15] = 0;
-    pthread_setname_np(t->pthread, s);
-    free(s);
+    /* an ended thread keeps the name on its object only: glibc gives its pthread descriptor to new threads */
+    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+        char *s = tt_w2u(d, -1);
+        if (strlen(s) > 15) s[15] = 0;
+        pthread_setname_np(t->pthread, s);
+        free(s);
+    }
     return 0;
 }
 static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
 {
     if (!out) return (LONG)0x80070057;   /* E_INVALIDARG */
     *out = NULL;
-    tt_thread *t = h == (HANDLE)(LONG_PTR)-2 ? tt_current() : NULL;
-    tt::Ref o;
-    if (!t) { o = tt::handle(h, TT_OBJ_THREAD); if (o) t = o->u.thread.t; }
-    if (!t) return (LONG)0x80070006;
+    tt::Ref o; LONG hr = 0;
+    tt_thread *t = desc_thread(h, o, &hr);
+    if (!t) return hr;
     pthread_mutex_lock(&desc_lock);
     const WCHAR *d = t->description;
     size_t n = d ? tt_wcslen(d) : 0;

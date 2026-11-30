@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <string.h>
+#include <wchar.h>
 #include <windows.h>
 #ifdef _WIN64
 #define PC Rip
@@ -154,8 +156,48 @@ static int tls_free_tests(void)
     return ok;
 }
 
+/* SetThreadDescription / GetThreadDescription (Wine's kernel32/tests/thread.c values) */
+static DWORD WINAPI quick_thread(void *p) { (void)p; return 0; }
+static int thread_description_tests(void)
+{
+    int ok = 1;
+#define T(c) do { if (!(c)) { printf("description FAIL line %d: %s\n", __LINE__, #c); ok = 0; } } while (0)
+    WCHAR *d = NULL;
+    T(GetThreadDescription(GetCurrentThread(), &d) == S_OK && d && !wcscmp(d, L"")); LocalFree(d);
+    T(SetThreadDescription(GetCurrentThread(), L"main thread") == S_OK);
+    T(GetThreadDescription(GetCurrentThread(), &d) == S_OK && d && !wcscmp(d, L"main thread")); LocalFree(d);
+    /* bug: a NULL description failed with E_HANDLE; Windows clears the description */
+    T(SetThreadDescription(GetCurrentThread(), NULL) == S_OK);
+    T(GetThreadDescription(GetCurrentThread(), &d) == S_OK && d && !wcscmp(d, L"")); LocalFree(d);
+    /* bug: an invalid handle gave HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE); Windows returns
+     * HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */
+    T(SetThreadDescription((HANDLE)(ULONG_PTR)0xdead0, L"x") == (HRESULT)0xD0000008);
+    d = (WCHAR *)1;
+    T(GetThreadDescription((HANDLE)(ULONG_PTR)0xdead0, &d) == (HRESULT)0xD0000008 && d == NULL);
+    T(SetThreadDescription(CreateEventA(NULL, FALSE, FALSE, NULL), L"x") == (HRESULT)0xC0000024 + 0x10000000);   /* STATUS_OBJECT_TYPE_MISMATCH */
+    /* bug: naming a thread that had ended renamed whichever Linux thread had since been given the
+     * ended thread's pthread descriptor (glibc reuses them); the name stays with the thread object */
+    HANDLE a = CreateThread(NULL, 0, quick_thread, NULL, 0, NULL);
+    T(WaitForSingleObject(a, 5000) == WAIT_OBJECT_0);
+    Sleep(50);   /* let the ended thread give its stack back */
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE b = CreateThread(NULL, 0, idle_thread, go, 0, NULL);
+    T(SetThreadDescription(b, L"other") == S_OK);
+    T(SetThreadDescription(a, L"stale") == S_OK);
+    T(GetThreadDescription(a, &d) == S_OK && d && !wcscmp(d, L"stale")); LocalFree(d);
+    char path[96], comm[32] = ""; DWORD n = 0;
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", GetThreadId(b));
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) { ReadFile(f, comm, sizeof comm - 1, &n, NULL); CloseHandle(f); comm[n] = 0; }
+    T(!strncmp(comm, "other", 5));
+    SetEvent(go); WaitForSingleObject(b, 5000);
+    CloseHandle(a); CloseHandle(b); CloseHandle(go);
+#undef T
+    return ok;
+}
+
 int main(void) {
-    int sus_ok = suspend_tests() & tls_free_tests();
+    int sus_ok = suspend_tests() & tls_free_tests() & thread_description_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
     ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     HANDLE th[4];
