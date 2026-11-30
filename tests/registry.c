@@ -247,6 +247,39 @@ static void test_getvalue_long_expand(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaLongExpand");
 }
 
+/* RegEnumValue with a too-small name or data buffer: ERROR_MORE_DATA, the name and its length are
+ * left alone, the type and the data size are reported (Wine's test_enum_value; bug: the name length
+ * was changed and on a data overflow the name was written) */
+static void test_enum_value_overflow(void)
+{
+    HKEY k; LONG r; char value[20], data[30]; WCHAR valueW[20]; DWORD vc, dc, type;
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaEnumOvf");
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaEnumOvf", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "enum overflow key");
+    CHECK(RegSetValueExA(k, "Test", 0, REG_SZ, (const BYTE *)"foobar", 7) == 0, "set Test");
+    /* name too small */
+    vc = 3; dc = 16; type = 1234; strcpy(value, "xxxxxxxxxx"); strcpy(data, "xxxxxxxxxx");
+    r = RegEnumValueA(k, 0, value, &vc, NULL, &type, (BYTE *)data, &dc);
+    CHECK(r == ERROR_MORE_DATA && vc == 3 && type == REG_SZ && dc == 7 && !strcmp(value, "xxxxxxxxxx"), "name overflow A: r=%ld vc=%lu dc=%lu type=%lu '%s'", r, vc, dc, type, value);
+    vc = 0; dc = 16; type = 1234;
+    r = RegEnumValueA(k, 0, value, &vc, NULL, &type, (BYTE *)data, &dc);
+    CHECK(r == ERROR_MORE_DATA && vc == 0 && type == REG_SZ && dc == 7, "empty name buffer A: r=%ld vc=%lu dc=%lu", r, vc, dc);
+    /* data too small */
+    vc = 20; dc = 2; type = 1234; strcpy(value, "xxxxxxxxxx");
+    r = RegEnumValueA(k, 0, value, &vc, NULL, &type, (BYTE *)data, &dc);
+    CHECK(r == ERROR_MORE_DATA && vc == 20 && type == REG_SZ && dc == 7 && !strcmp(value, "xxxxxxxxxx") && !strcmp(data, "xxxxxxxxxx"),
+          "data overflow A: r=%ld vc=%lu dc=%lu '%s'", r, vc, dc, value);
+    /* W: name too small */
+    vc = 2; dc = 40; type = 1234; wcscpy(valueW, L"xxxx");
+    r = RegEnumValueW(k, 0, valueW, &vc, NULL, &type, (BYTE *)data, &dc);
+    CHECK(r == ERROR_MORE_DATA && vc == 2 && type == REG_SZ && dc == 14 && !wcscmp(valueW, L"xxxx"), "name overflow W: r=%ld vc=%lu dc=%lu", r, vc, dc);
+    /* no overflow */
+    vc = 20; dc = 20; type = 1234;
+    r = RegEnumValueA(k, 0, value, &vc, NULL, &type, (BYTE *)data, &dc);
+    CHECK(r == 0 && vc == 4 && dc == 7 && type == REG_SZ && !strcmp(value, "Test") && !strcmp(data, "foobar"), "enum A: r=%ld vc=%lu dc=%lu", r, vc, dc);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaEnumOvf");
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -338,6 +371,7 @@ int main(int argc, char **argv) {
     test_shared();
     test_embedded_nul();
     test_getvalue_long_expand();
+    test_enum_value_overflow();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

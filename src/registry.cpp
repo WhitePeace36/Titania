@@ -769,17 +769,24 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     auto it = k->values.begin();
     std::advance(it, idx);
     const Value &v = it->second;
-    if (ansi) {
-        std::string s = utf8(v.name);
-        if (*nlen <= s.size()) { *nlen = (DWORD)s.size() + 1; return ERROR_MORE_DATA; }
-        memcpy(aname, s.c_str(), s.size() + 1); *nlen = (DWORD)s.size();
-    } else {
-        if (*nlen <= v.name.size()) { *nlen = (DWORD)v.name.size() + 1; return ERROR_MORE_DATA; }
-        memcpy(name, v.name.c_str(), (v.name.size() + 1) * 2); *nlen = (DWORD)v.name.size();
+    if (data && !dlen) return ERROR_INVALID_PARAMETER;
+    std::string s = ansi ? utf8(v.name) : std::string();
+    size_t nsz = ansi ? s.size() : v.name.size();
+    std::vector<uint8_t> conv;
+    if (ansi && is_string_type(v.type)) conv = to_ansi(v.data);
+    const std::vector<uint8_t> &d = ansi && is_string_type(v.type) ? conv : v.data;
+    /* too small for the name or the data: neither is written and the name length stays; the type
+     * and the data size are reported (Windows) */
+    if (*nlen <= nsz || (data && *dlen < d.size())) {
+        if (type) *type = v.type;
+        if (dlen) *dlen = (DWORD)d.size();
+        return ERROR_MORE_DATA;
     }
+    if (ansi) memcpy(aname, s.c_str(), nsz + 1);
+    else memcpy(name, v.name.c_str(), (nsz + 1) * 2);
+    *nlen = (DWORD)nsz;
     if (!data && !dlen) { if (type) *type = v.type; return ERROR_SUCCESS; }
-    if (ansi && is_string_type(v.type)) return copy_out(to_ansi(v.data), v.type, type, data, dlen);
-    return copy_out(v.data, v.type, type, data, dlen);
+    return copy_out(d, v.type, type, data, dlen);
 }
 
 LONG delete_key(HANDLE h, const char16_t *sub, bool tree)
