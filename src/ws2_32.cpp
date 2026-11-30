@@ -1780,6 +1780,246 @@ static WINAPI int tt_WSAHtons(SOCKET s, USHORT v, USHORT *o) { (void)s; *o = __b
 static WINAPI int tt_WSANtohs(SOCKET s, USHORT v, USHORT *o) { (void)s; *o = __builtin_bswap16(v); return 0; }
 
 
+/* ------------------------------------------------------------------ protocols, WSAAsyncGetXByY */
+
+/* Windows' %SystemRoot%\system32\drivers\etc\protocol (getprotobyname does not read the host's) */
+static const struct { const char *name; int num; const char *alias; } win_protocols[] = {
+    { "ip", 0, "IP" }, { "icmp", 1, "ICMP" }, { "ggp", 3, "GGP" }, { "tcp", 6, "TCP" }, { "egp", 8, "EGP" },
+    { "pup", 12, "PUP" }, { "udp", 17, "UDP" }, { "hmp", 20, "HMP" }, { "xns-idp", 22, "XNS-IDP" }, { "rdp", 27, "RDP" },
+    { "ipv6", 41, "IPv6" }, { "ipv6-route", 43, "IPv6-Route" }, { "ipv6-frag", 44, "IPv6-Frag" }, { "esp", 50, "ESP" },
+    { "ah", 51, "AH" }, { "ipv6-icmp", 58, "IPv6-ICMP" }, { "ipv6-nonxt", 59, "IPv6-NoNxt" }, { "ipv6-opts", 60, "IPv6-Opts" },
+    { "rvd", 66, "RVD" },
+};
+static int proto_find(const char *name, int num)
+{
+    for (size_t i = 0; i < sizeof win_protocols / sizeof *win_protocols; i++)
+        if (name ? !strcasecmp(name, win_protocols[i].name) || !strcasecmp(name, win_protocols[i].alias) : num == win_protocols[i].num) return (int)i;
+    return -1;
+}
+typedef struct { char *p_name; char **p_aliases; short p_proto; } ws_protoent;
+static __thread struct { ws_protoent pe; char name[16]; char alias[16]; char *aliases[2]; } proto_buf;
+static ws_protoent *proto_result(int i)
+{
+    if (i < 0) { set_wsa(WSANO_DATA); return nullptr; }
+    auto &b = proto_buf;
+    snprintf(b.name, sizeof b.name, "%s", win_protocols[i].name); snprintf(b.alias, sizeof b.alias, "%s", win_protocols[i].alias);
+    b.aliases[0] = b.alias; b.aliases[1] = nullptr;
+    b.pe.p_name = b.name; b.pe.p_aliases = b.aliases; b.pe.p_proto = (short)win_protocols[i].num;
+    return &b.pe;
+}
+static WINAPI ws_protoent *tt_getprotobyname(const char *name)
+{
+    if (!name) { set_wsa(WSAEFAULT); return nullptr; }
+    return proto_result(proto_find(name, 0));
+}
+static WINAPI ws_protoent *tt_getprotobynumber(int num) { return proto_result(proto_find(nullptr, num)); }
+
+/* A database entry in neutral form; laid out in the caller's buffer as Windows' hostent/servent/
+ * protoent (pointers into the same buffer): the structure, the pointer arrays, the addresses, the
+ * strings. Runs on native threads: no TEB access. */
+namespace {
+struct db_entry {
+    int err = 0;
+    std::string name, proto;          /* proto: servent's s_proto */
+    std::vector<std::string> aliases;
+    int addrtype = 0, addrlen = 0; std::vector<std::string> addrs;   /* hostent */
+    int number = 0;                   /* servent port (network order), protoent number */
+};
+enum db_kind { DB_HOST, DB_SERV, DB_PROTO };
+}
+static int host_by_name(const char *name, db_entry *e)
+{
+    addrinfo h = {}, *res = nullptr;
+    h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
+    int r = getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res);
+    if (r) return eai_to_wsa(r);
+    e->name = res->ai_canonname ? res->ai_canonname : name;
+    e->addrtype = AF_INET; e->addrlen = 4;
+    for (addrinfo *a = res; a; a = a->ai_next) {
+        std::string ad((const char *)&((sockaddr_in *)a->ai_addr)->sin_addr, 4);
+        bool dup = false;
+        for (auto &x : e->addrs) if (x == ad) dup = true;
+        if (!dup && e->addrs.size() < 35) e->addrs.push_back(ad);
+    }
+    freeaddrinfo(res);
+    return 0;
+}
+static int host_by_addr(const char *addr, int len, int type, db_entry *e)
+{
+    sockaddr_storage ss = {}; socklen_t sl;
+    if (type == AF_INET && len == 4) { sockaddr_in *s = (sockaddr_in *)&ss; s->sin_family = AF_INET; memcpy(&s->sin_addr, addr, 4); sl = sizeof *s; }
+    else if (type == WS_AF_INET6 && len == 16) { sockaddr_in6 *s = (sockaddr_in6 *)&ss; s->sin6_family = AF_INET6; memcpy(&s->sin6_addr, addr, 16); sl = sizeof *s; }
+    else return type == AF_INET || type == WS_AF_INET6 ? WSAEFAULT : WSAEAFNOSUPPORT;
+    char host[NI_MAXHOST];
+    if (getnameinfo((sockaddr *)&ss, sl, host, sizeof host, nullptr, 0, NI_NAMEREQD)) return WSANO_DATA;
+    e->name = host; e->addrtype = type; e->addrlen = len;
+    e->addrs.push_back(std::string(addr, (size_t)len));   /* the address asked about, as on Windows */
+    return 0;
+}
+static int serv_lookup(const char *name, int port, const char *proto, db_entry *e)
+{
+    struct servent se, *res = nullptr; char tmp[4096];
+    if (name) getservbyname_r(name, proto, &se, tmp, sizeof tmp, &res);
+    else getservbyport_r(port, proto, &se, tmp, sizeof tmp, &res);
+    if (!res) return WSANO_DATA;
+    e->name = res->s_name; e->proto = res->s_proto; e->number = res->s_port;
+    for (char **a = res->s_aliases; a && *a; a++) e->aliases.push_back(*a);
+    return 0;
+}
+static int proto_lookup(const char *name, int num, db_entry *e)
+{
+    int i = proto_find(name, num);
+    if (i < 0) return WSANO_DATA;
+    e->name = win_protocols[i].name; e->aliases.push_back(win_protocols[i].alias); e->number = win_protocols[i].num;
+    return 0;
+}
+static size_t db_hdr(db_kind k) { return k == DB_HOST ? sizeof(ws_hostent) : k == DB_SERV ? sizeof(ws_servent) : sizeof(ws_protoent); }
+static size_t db_size(db_kind k, const db_entry &e)
+{
+    size_t n = db_hdr(k) + (e.aliases.size() + 1) * sizeof(char *) + e.name.size() + 1;
+    for (auto &a : e.aliases) n += a.size() + 1;
+    if (k == DB_HOST) n += (e.addrs.size() + 1) * sizeof(char *) + e.addrs.size() * (size_t)e.addrlen;
+    if (k == DB_SERV) n += e.proto.size() + 1;
+    return n;
+}
+static void db_write(db_kind k, const db_entry &e, char *buf)
+{
+    size_t hdr = db_hdr(k);
+    memset(buf, 0, hdr);
+    char **al = (char **)(buf + hdr);
+    char **ad = al + e.aliases.size() + 1;
+    char *p = (char *)(k == DB_HOST ? ad + e.addrs.size() + 1 : ad);
+    if (k == DB_HOST) {
+        for (size_t i = 0; i < e.addrs.size(); i++) { ad[i] = p; memcpy(p, e.addrs[i].data(), (size_t)e.addrlen); p += e.addrlen; }
+        ad[e.addrs.size()] = nullptr;
+    }
+    auto put = [&](const std::string &s) { char *r = p; memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; return r; };
+    char *name = put(e.name);
+    for (size_t i = 0; i < e.aliases.size(); i++) al[i] = put(e.aliases[i]);
+    al[e.aliases.size()] = nullptr;
+    if (k == DB_HOST) { ws_hostent *h = (ws_hostent *)buf; h->h_name = name; h->h_aliases = al; h->h_addrtype = (short)e.addrtype; h->h_length = (short)e.addrlen; h->h_addr_list = ad; }
+    else if (k == DB_SERV) { ws_servent *s = (ws_servent *)buf; s->s_name = name; s->s_aliases = al; s->s_proto = put(e.proto); s->s_port = (short)e.number; }
+    else { ws_protoent *pe = (ws_protoent *)buf; pe->p_name = name; pe->p_aliases = al; pe->p_proto = (short)e.number; }
+}
+
+/* WSAAsyncGetXByY: the lookup runs on a native thread; the result is copied into the caller's
+ * buffer and wMsg posted with wParam = the task handle, lParam = WSAMAKEASYNCREPLY(size, error)
+ * (WSAENOBUFS: the size needed, nothing copied). After a successful WSACancelAsyncRequest neither
+ * happens. */
+namespace {
+struct async_req {
+    uintptr_t handle = 0; HWND hwnd = nullptr; UINT msg = 0; char *buf = nullptr; int buflen = 0;
+    db_kind kind = DB_HOST; int op = 0;   /* op: 0 by name, 1 by address/port/number */
+    std::string a, b; bool has_b = false; int num = 0, alen = 0, atype = 0;
+    bool cancelled = false;
+};
+pthread_mutex_t async_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<async_req *> async_pending;
+uintptr_t async_done[32]; unsigned async_done_n;   /* recently finished handles: WSAEALREADY */
+uintptr_t async_next;
+}
+static void async_unlist(async_req *q)
+{
+    for (size_t i = 0; i < async_pending.size(); i++) if (async_pending[i] == q) { async_pending.erase(async_pending.begin() + (long)i); break; }
+}
+static void *async_worker(void *p)
+{
+    async_req *q = (async_req *)p;
+    db_entry e;
+    switch (q->kind) {
+    case DB_HOST: e.err = q->op ? host_by_addr(q->a.data(), q->alen, q->atype, &e) : host_by_name(q->a.c_str(), &e); break;
+    case DB_SERV: e.err = serv_lookup(q->op ? nullptr : q->a.c_str(), q->num, q->has_b ? q->b.c_str() : nullptr, &e); break;
+    case DB_PROTO: e.err = proto_lookup(q->op ? nullptr : q->a.c_str(), q->num, &e); break;
+    }
+    pthread_mutex_lock(&async_lock);   /* held while copying: after a successful cancel the buffer is never touched */
+    async_unlist(q);
+    async_done[async_done_n++ % 32] = q->handle;
+    if (!q->cancelled) {
+        ULONG lp;
+        if (e.err) lp = (ULONG)e.err << 16;
+        else {
+            size_t need = db_size(q->kind, e);
+            if (!q->buf || q->buflen < 0 || need > (size_t)q->buflen) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAENOBUFS << 16);
+            else { db_write(q->kind, e, q->buf); lp = (ULONG)(need & 0xFFFF); }
+        }
+        tt_post_native(q->hwnd, q->msg, (WPARAM)q->handle, (LPARAM)lp);
+    }
+    pthread_mutex_unlock(&async_lock);
+    delete q;
+    return nullptr;
+}
+static HANDLE async_start(async_req *q)
+{
+    pthread_mutex_lock(&async_lock);
+    do q->handle = ++async_next & 0xFFFFFFFF; while (!q->handle);
+    async_pending.push_back(q);
+    pthread_mutex_unlock(&async_lock);
+    uintptr_t h = q->handle;
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+    int r = pthread_create(&t, &at, async_worker, q);
+    pthread_attr_destroy(&at);
+    if (r) {
+        { tt::ScopedLock l(async_lock); async_unlist(q); }
+        delete q;
+        set_wsa(WSAENOBUFS);
+        return nullptr;
+    }
+    return (HANDLE)h;
+}
+static async_req *async_new(HWND hwnd, UINT msg, char *buf, int buflen, db_kind k, int op)
+{
+    async_req *q = new async_req();
+    q->hwnd = hwnd; q->msg = msg; q->buf = buf; q->buflen = buflen; q->kind = k; q->op = op;
+    return q;
+}
+static WINAPI HANDLE tt_WSAAsyncGetHostByName(HWND hwnd, UINT msg, const char *name, char *buf, int buflen)
+{
+    if (!name) { set_wsa(WSAEFAULT); return nullptr; }
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 0); q->a = name;
+    return async_start(q);
+}
+static WINAPI HANDLE tt_WSAAsyncGetHostByAddr(HWND hwnd, UINT msg, const char *addr, int len, int type, char *buf, int buflen)
+{
+    if (!addr || len <= 0 || len > 16) { set_wsa(WSAEFAULT); return nullptr; }
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 1); q->a.assign(addr, (size_t)len); q->alen = len; q->atype = type;
+    return async_start(q);
+}
+static WINAPI HANDLE tt_WSAAsyncGetServByName(HWND hwnd, UINT msg, const char *name, const char *proto, char *buf, int buflen)
+{
+    if (!name) { set_wsa(WSAEFAULT); return nullptr; }
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 0); q->a = name;
+    if (proto) { q->b = proto; q->has_b = true; }
+    return async_start(q);
+}
+static WINAPI HANDLE tt_WSAAsyncGetServByPort(HWND hwnd, UINT msg, int port, const char *proto, char *buf, int buflen)
+{
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 1); q->num = port;   /* network byte order, as getservbyport */
+    if (proto) { q->b = proto; q->has_b = true; }
+    return async_start(q);
+}
+static WINAPI HANDLE tt_WSAAsyncGetProtoByName(HWND hwnd, UINT msg, const char *name, char *buf, int buflen)
+{
+    if (!name) { set_wsa(WSAEFAULT); return nullptr; }
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 0); q->a = name;
+    return async_start(q);
+}
+static WINAPI HANDLE tt_WSAAsyncGetProtoByNumber(HWND hwnd, UINT msg, int num, char *buf, int buflen)
+{
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 1); q->num = num;
+    return async_start(q);
+}
+static WINAPI int tt_WSACancelAsyncRequest(HANDLE h)
+{
+    tt::ScopedLock l(async_lock);
+    for (async_req *q : async_pending)
+        if (q->handle == (uintptr_t)h && !q->cancelled) { q->cancelled = true; return 0; }
+    for (unsigned i = 0; h && i < 32 && i < async_done_n; i++)
+        if (async_done[i] == (uintptr_t)h) { set_wsa(WSAEALREADY); return SOCKET_ERROR; }
+    set_wsa(WSAEINVAL);
+    return SOCKET_ERROR;
+}
+
 /* ------------------------------------------------------------------ GetAddrInfoExW */
 
 typedef struct ws_addrinfoexw {
@@ -1953,7 +2193,9 @@ TT_EXPORTS("ws2_32", ws2_32,
     TT_X(WSASetEvent), TT_X(WSAResetEvent), TT_X(WSAWaitForMultipleEvents),
     TT_X(getaddrinfo), TT_X(freeaddrinfo), TT_X(GetAddrInfoW), TT_X(FreeAddrInfoW), TT_X(GetAddrInfoExW), TT_X(FreeAddrInfoExW),
     { "FreeAddrInfoEx", (void *)tt_FreeAddrInfoExW }, TT_X(GetAddrInfoExCancel), TT_X(GetAddrInfoExOverlappedResult),
-    TT_X(getnameinfo), TT_X(gethostbyname), TT_X(gethostbyaddr), TT_X(gethostname), TT_X(GetHostNameW), TT_X(getservbyname), TT_X(getservbyport),
+    TT_X(getnameinfo), TT_X(gethostbyname), TT_X(gethostbyaddr), TT_X(gethostname), TT_X(GetHostNameW), TT_X(getservbyname), TT_X(getservbyport), TT_X(getprotobyname), TT_X(getprotobynumber),
+    TT_X(WSAAsyncGetHostByName), TT_X(WSAAsyncGetHostByAddr), TT_X(WSAAsyncGetServByName), TT_X(WSAAsyncGetServByPort),
+    TT_X(WSAAsyncGetProtoByName), TT_X(WSAAsyncGetProtoByNumber), TT_X(WSACancelAsyncRequest),
     TT_X(inet_addr), TT_X(inet_ntoa), TT_X(inet_pton), TT_X(inet_ntop), TT_X(InetPtonW), TT_X(InetNtopW), TT_X(htons), TT_X(htonl),
     { "ntohs", (void *)tt_htons }, { "ntohl", (void *)tt_htonl }, TT_X(WSAHtons), TT_X(WSANtohs),
     TT_X(WSAAddressToStringW), TT_X(WSAAddressToStringA), TT_X(WSAStringToAddressW), TT_X(WSAStringToAddressA),

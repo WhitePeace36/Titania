@@ -585,6 +585,11 @@ kinds share the network-event state (mask, events reported but not yet re-enable
 `recv`/`send`/`accept`/`connect`, error codes); `WSAAsyncSelect` posts one message per event from the
 reactor through the native-thread post path (`tt_post_native`), under the socket lock, so nothing
 arrives after a new selection or `closesocket`.
+`WSAAsyncGetHostByName`/`ByAddr`, `WSAAsyncGetServByName`/`ByPort` and `WSAAsyncGetProtoByName`/
+`ByNumber` look up on a native thread each and copy Windows' `hostent`/`servent`/`protoent` layout
+(pointers into the caller's buffer, 32/64-bit) before posting; the copy and `WSACancelAsyncRequest`
+share a lock, so a cancelled request never touches the buffer. `getprotobyname` uses Windows'
+protocol table, not the host's `/etc/protocols`.
 
 ## 12. COM and audio (`include/com.h`, `src/audio.cpp`)
 

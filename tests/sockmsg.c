@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (wsa %d, err %lu)\n", __LINE__, #c, WSAGetLastError(), GetLastError()); fails++; } } while (0)
@@ -224,6 +225,114 @@ static void async_select_udp_and_errors(void)
     closesocket(u1); closesocket(u2);
 }
 
+/* the reply to an async request: wParam is the task handle */
+static LPARAM async_reply(HANDLE h)
+{
+    WPARAM wp; LPARAM lp;
+    if (!get_msg(WM_ASYNC, 10000, &wp, &lp)) { printf("FAIL: no reply for task %p\n", h); fails++; return (LPARAM)-1; }
+    if ((HANDLE)wp != h) { printf("FAIL: reply for task %p, wanted %p\n", (void *)wp, h); fails++; }
+    return lp;
+}
+#define INSIDE(p, buf) ((char *)(p) >= (buf) && (char *)(p) < (buf) + sizeof (buf))
+
+static void async_resolvers(void)
+{
+    static char buf[MAXGETHOSTSTRUCT];
+    /* host by name: the hostent and everything it points to lie in the caller's buffer */
+    HANDLE h = WSAAsyncGetHostByName(win, WM_ASYNC, "127.0.0.1", buf, sizeof buf);
+    CHECK(h != NULL);
+    LPARAM lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == 0 && WSAGETASYNCBUFLEN(lp) > sizeof(struct hostent) && WSAGETASYNCBUFLEN(lp) <= sizeof buf);
+    struct hostent *he = (struct hostent *)buf;
+    CHECK(he->h_addrtype == AF_INET && he->h_length == 4);
+    CHECK(INSIDE(he->h_name, buf) && !strcmp(he->h_name, "127.0.0.1"));
+    CHECK(INSIDE(he->h_aliases, buf) && INSIDE(he->h_addr_list, buf) && INSIDE(he->h_addr_list[0], buf));
+    CHECK(!memcmp(he->h_addr_list[0], "\x7f\0\0\1", 4) && he->h_addr_list[1] == NULL);
+    h = WSAAsyncGetHostByName(win, WM_ASYNC, "localhost", buf, sizeof buf);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == 0 && he->h_addr_list[0] && (unsigned char)he->h_addr_list[0][0] == 127);
+    /* too small: WSAENOBUFS with the size needed, the buffer untouched */
+    char small[16]; memset(small, 0x5a, sizeof small);
+    h = WSAAsyncGetHostByName(win, WM_ASYNC, "127.0.0.1", small, sizeof small);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == WSAENOBUFS && WSAGETASYNCBUFLEN(lp) > sizeof small);
+    CHECK(small[0] == 0x5a && small[15] == 0x5a);
+    int need = WSAGETASYNCBUFLEN(lp);
+    char *exact = malloc(need);
+    h = WSAAsyncGetHostByName(win, WM_ASYNC, "127.0.0.1", exact, need);   /* the reported size suffices */
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == 0 && WSAGETASYNCBUFLEN(lp) == need && !strcmp(((struct hostent *)exact)->h_name, "127.0.0.1"));
+    free(exact);
+    /* a name that does not exist */
+    h = WSAAsyncGetHostByName(win, WM_ASYNC, "no-such-host.invalid", buf, sizeof buf);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == WSAHOST_NOT_FOUND || WSAGETASYNCERROR(lp) == WSATRY_AGAIN || WSAGETASYNCERROR(lp) == WSANO_DATA);
+    CHECK(WSAAsyncGetHostByName(win, WM_ASYNC, NULL, buf, sizeof buf) == NULL && WSAGetLastError() == WSAEFAULT);
+
+    /* host by address: the name from the hosts file, the address asked about */
+    struct in_addr lo; lo.s_addr = htonl(INADDR_LOOPBACK);
+    h = WSAAsyncGetHostByAddr(win, WM_ASYNC, (char *)&lo, 4, AF_INET, buf, sizeof buf);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == 0 && he->h_addrtype == AF_INET && he->h_name[0] && !memcmp(he->h_addr_list[0], &lo, 4));
+    h = WSAAsyncGetHostByAddr(win, WM_ASYNC, (char *)&lo, 4, AF_UNIX, buf, sizeof buf);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == WSAEAFNOSUPPORT);
+
+    /* services */
+    h = WSAAsyncGetServByName(win, WM_ASYNC, "http", "tcp", buf, sizeof buf);
+    lp = async_reply(h);
+    struct servent *se = (struct servent *)buf;
+    CHECK(WSAGETASYNCERROR(lp) == 0 && se->s_port == htons(80) && INSIDE(se->s_name, buf) && !strcmp(se->s_name, "http"));
+    CHECK(INSIDE(se->s_proto, buf) && !strcmp(se->s_proto, "tcp") && INSIDE(se->s_aliases, buf));
+    h = WSAAsyncGetServByPort(win, WM_ASYNC, htons(80), "tcp", buf, sizeof buf);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == 0 && !strcmp(se->s_name, "http") && se->s_port == htons(80));
+    h = WSAAsyncGetServByName(win, WM_ASYNC, "no-such-service", "tcp", buf, sizeof buf);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == WSANO_DATA);
+    memset(small, 0x5a, sizeof small);
+    h = WSAAsyncGetServByName(win, WM_ASYNC, "http", "tcp", small, sizeof small);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == WSAENOBUFS && WSAGETASYNCBUFLEN(lp) > sizeof small && small[0] == 0x5a);
+
+    /* protocols (Windows' own protocol table) */
+    h = WSAAsyncGetProtoByName(win, WM_ASYNC, "tcp", buf, sizeof buf);
+    lp = async_reply(h);
+    struct protoent *pe = (struct protoent *)buf;
+    CHECK(WSAGETASYNCERROR(lp) == 0 && pe->p_proto == 6 && !strcmp(pe->p_name, "tcp") && pe->p_aliases[0] && !strcmp(pe->p_aliases[0], "TCP") && !pe->p_aliases[1]);
+    h = WSAAsyncGetProtoByNumber(win, WM_ASYNC, 17, buf, sizeof buf);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == 0 && pe->p_proto == 17 && !strcmp(pe->p_name, "udp") && INSIDE(pe->p_name, buf));
+    h = WSAAsyncGetProtoByNumber(win, WM_ASYNC, 250, buf, sizeof buf);
+    lp = async_reply(h);
+    CHECK(WSAGETASYNCERROR(lp) == WSANO_DATA);
+    struct protoent *sp = getprotobyname("UDP");
+    CHECK(sp && sp->p_proto == 17 && !strcmp(sp->p_name, "udp"));
+    sp = getprotobynumber(41);
+    CHECK(sp && !strcmp(sp->p_name, "ipv6"));
+    WSASetLastError(0);
+    CHECK(getprotobyname("no-such-proto") == NULL && WSAGetLastError() == WSANO_DATA);
+    CHECK(getprotobynumber(-1) == NULL && WSAGetLastError() == WSANO_DATA);
+
+    /* cancel: either in time (no reply, the buffer untouched) or too late (WSAEALREADY, the reply comes) */
+    memset(buf, 0x5a, sizeof buf);
+    h = WSAAsyncGetHostByName(win, WM_ASYNC, "localhost", buf, sizeof buf);
+    int r = WSACancelAsyncRequest(h);
+    if (r == 0) {
+        WPARAM wp;
+        CHECK(!get_msg(WM_ASYNC, 300, &wp, &lp));
+        CHECK(buf[0] == 0x5a && buf[sizeof buf - 1] == 0x5a);
+        CHECK(WSACancelAsyncRequest(h) == SOCKET_ERROR);   /* already cancelled */
+    } else {
+        CHECK(WSAGetLastError() == WSAEALREADY);
+        async_reply(h);
+    }
+    h = WSAAsyncGetProtoByName(win, WM_ASYNC, "udp", buf, sizeof buf);
+    async_reply(h);
+    CHECK(WSACancelAsyncRequest(h) == SOCKET_ERROR && WSAGetLastError() == WSAEALREADY);   /* finished */
+    CHECK(WSACancelAsyncRequest((HANDLE)(ULONG_PTR)0x7fff1234) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -233,6 +342,7 @@ int main(void)
     CHECK(win != NULL);
     async_select_tcp();
     async_select_udp_and_errors();
+    async_resolvers();
     DestroyWindow(win);
     WSACleanup();
     if (!fails) printf("SOCKMSG OK\n");
