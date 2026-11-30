@@ -607,6 +607,42 @@ static void test_path_edges(void)
     DeleteFileA("pe_dir\\f.bin"); RemoveDirectoryA("pe_dir"); RemoveDirectoryA("pe_sub");
 }
 
+/* a running image (the EXE, a loaded DLL): no open may write it (ERROR_SHARING_VIOLATION), it cannot be
+ * deleted or replaced (ERROR_ACCESS_DENIED), but it can be renamed; FreeLibrary frees it (bug:
+ * running images could be overwritten and deleted) */
+static void test_running_image(void)
+{
+    char self[MAX_PATH]; GetModuleFileNameA(NULL, self, MAX_PATH);
+    SetLastError(0);
+    SCHECK(CreateFileA(self, GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    SetLastError(0);
+    SCHECK(!DeleteFileA(self) && GetLastError() == ERROR_ACCESS_DENIED);
+    HANDLE h = CreateFileA(self, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);   /* reading is fine */
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    if (GetFileAttributesA("fakedll.dll") == INVALID_FILE_ATTRIBUTES) { printf("running image: fakedll.dll missing\n"); sfails++; return; }
+    SCHECK(CopyFileA("fakedll.dll", "img_a.dll", FALSE));
+    HMODULE m = LoadLibraryA(".\\img_a.dll");
+    SCHECK(m != NULL);
+    SetLastError(0);
+    SCHECK(CreateFileA("img_a.dll", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    SetLastError(0);
+    SCHECK(CreateFileA("img_a.dll", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0);
+    SCHECK(!DeleteFileA("img_a.dll") && GetLastError() == ERROR_ACCESS_DENIED && exists("img_a.dll"));
+    h = CreateFileA("img_a.dll", GENERIC_READ | DELETE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    FILE_DISPOSITION_INFO di = { TRUE };
+    SetLastError(0);
+    SCHECK(!SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(h);
+    make_file("img_b.dll");
+    SetLastError(0);
+    SCHECK(!MoveFileExA("img_b.dll", "img_a.dll", MOVEFILE_REPLACE_EXISTING) && GetLastError() == ERROR_ACCESS_DENIED);
+    SCHECK(MoveFileA("img_a.dll", "img_c.dll") && exists("img_c.dll"));   /* renaming a running image is allowed */
+    SCHECK(FreeLibrary(m));
+    SCHECK(DeleteFileA("img_c.dll") && DeleteFileA("img_b.dll"));
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strncmp(argv[1], "share-", 6)) return share_child(argc, argv);
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
@@ -689,6 +725,7 @@ int main(int argc, char **argv) {
     test_rename();
     test_copy_file();
     test_path_edges();
+    test_running_image();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;

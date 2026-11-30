@@ -11,6 +11,9 @@
  *   bytes 1-3  held (shared OFD lock) by a process with an open that reads / writes / deletes
  *   bytes 4-6  held by a process with an open that does not share read / write / delete
  *   byte 7     held by a process with any open of the file (also opens without data access)
+ *   byte 8     held by a process that runs the file as an image (its EXE, a DLL it loaded): no open
+ *              may write it (ERROR_SHARING_VIOLATION), it cannot be deleted (ERROR_ACCESS_DENIED,
+ *              STATUS_CANNOT_DELETE) or replaced, but it can be renamed, as with Windows' image sections
  *   content    the delete-pending flag (FileDispositionInformation, a closed DELETE_ON_CLOSE handle)
  * OFD locks belong to the lock file's open file description and vanish with a crashed process, so
  * stale state never blocks anyone; a delete-pending flag nobody holds byte 7 for is stale and
@@ -33,7 +36,7 @@
 #include <vector>
 
 namespace {
-enum { B_GUARD = 0, B_ACC = 1, B_DENY = 4, B_OPEN = 7, NB = 8 };
+enum { B_GUARD = 0, B_ACC = 1, B_DENY = 4, B_OPEN = 7, B_IMAGE = 8, NB = 9 };
 constexpr DWORD FILE_READ_DATA_ = 1, FILE_WRITE_DATA_ = 2, FILE_APPEND_DATA_ = 4, FILE_EXECUTE_ = 0x20, DELETE_ = 0x10000;
 constexpr NTSTATUS ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_CANNOT_DELETE = (NTSTATUS)0xC0000121,
                    ST_DIRECTORY_NOT_EMPTY = (NTSTATUS)0xC0000101, ST_NAME_COLLISION = (NTSTATUS)0xC0000035,
@@ -173,7 +176,7 @@ DWORD tt_share_access_bits(DWORD access) { return acc_bits(access); }
 
 /* a new open of o->u.file.fd with these FILE_* rights and FILE_SHARE_* mode: 0, or the error
  * (ERROR_SHARING_VIOLATION; ERROR_ACCESS_DENIED when the file is delete-pending) */
-DWORD tt_share_open(tt_object *o, DWORD access, DWORD share)
+DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close)
 {
     struct stat st;
     if (o->u.file.fd < 0 || fstat(o->u.file.fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return 0;
@@ -184,6 +187,7 @@ DWORD tt_share_open(tt_object *o, DWORD access, DWORD share)
     DWORD err = 0;
     if (pending(e)) err = ERROR_ACCESS_DENIED;
     else if (acc && conflict(e, acc, deny)) err = ERROR_SHARING_VIOLATION_;
+    else if (delete_on_close && held(e, B_IMAGE)) err = ERROR_ACCESS_DENIED;   /* a running image cannot be deleted */
     else {
         count(e, B_OPEN, 1);
         for (int b = 0; b < 3; b++) { if (acc >> b & 1) count(e, B_ACC + b, 1); if (deny >> b & 1) count(e, B_DENY + b, 1); }
@@ -290,6 +294,13 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
         if (S_ISDIR(st.st_mode) && named && !dir_empty(name.c_str())) return ST_DIRECTORY_NOT_EMPTY;
     }
     tt_share *s = o->u.file.share;
+    if ((flags & 1) && s) {   /* a running image */
+        Locked l;
+        guard(s->e->fd);
+        bool image = held(s->e, B_IMAGE);
+        unguard(s->e->fd);
+        if (image) return ST_CANNOT_DELETE;
+    }
     if (!s) {   /* no shared state: this handle alone decides */
         o->u.file.delete_on_close = flags & 1;
         return 0;
@@ -317,7 +328,7 @@ DWORD tt_share_delete_path(const char *path, bool dir)
     Locked l;
     entry *e = attach(st.st_dev, st.st_ino);
     DWORD err = 0;
-    if (e && pending(e)) err = ERROR_ACCESS_DENIED;
+    if (e && (pending(e) || held(e, B_IMAGE))) err = ERROR_ACCESS_DENIED;
     else if (e && held(e, B_DENY + 2)) err = ERROR_SHARING_VIOLATION_;
     else {
         int r = remove_name(path, st.st_dev, st.st_ino);
@@ -370,4 +381,31 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     if (ed) release(ed);
     if (es) release(es);
     return st;
+}
+
+/* images the loader mapped (the process' EXE and its DLLs): held until FreeLibrary unloads them */
+namespace { struct image_hold { const void *key; entry *e; }; std::vector<image_hold> images; }
+void tt_share_image_add(const void *key, const char *path)
+{
+    struct stat st;
+    if (!path || stat(path, &st) || !S_ISREG(st.st_mode)) return;
+    Locked l;
+    entry *e = attach(st.st_dev, st.st_ino);
+    if (!e) return;
+    count(e, B_OPEN, 1); count(e, B_DENY + 1, 1); count(e, B_IMAGE, 1);
+    images.push_back({ key, e });
+    release(e);
+}
+void tt_share_image_remove(const void *key)
+{
+    Locked l;
+    for (size_t i = 0; i < images.size(); i++) {
+        if (images[i].key != key) continue;
+        entry *e = images[i].e;
+        images[i] = images.back(); images.pop_back();
+        guard(e->fd);
+        count(e, B_OPEN, -1); count(e, B_DENY + 1, -1); count(e, B_IMAGE, -1);
+        release(e);
+        return;
+    }
 }

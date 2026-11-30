@@ -220,6 +220,9 @@ $(BUILD)/tests/dllpath.exe: tests/dllpath.c $(BUILD)/tests/fakedll.dll | $(BUILD
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/fakedll.dll: tests/fakedll_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
+# files: a loaded DLL is a running image (share modes, tests/files.c)
+$(BUILD)/tests/files.exe: tests/files.c $(BUILD)/tests/fakedll.dll | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 # the VC++ redistributable stand-in (tests/vcredist.sh), with a version resource
 $(BUILD)/tests/vcredist_fake.exe: tests/vcredist_fake.c tests/vcredist_fake.rc | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/vcredist_fake_rc.o tests/vcredist_fake.rc

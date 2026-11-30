@@ -147,7 +147,7 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
     if (trailing && existed && (!S_ISDIR(st.st_mode) || !(flags & FILE_FLAG_BACKUP_SEMANTICS))) {
         free(up); tt_set_last_error(S_ISDIR(st.st_mode) ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE;
     }
-    extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share);
+    extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close);
     if (existed && S_ISDIR(st.st_mode)) {
         /* without FILE_FLAG_BACKUP_SEMANTICS CreateFile opens non-directories only (STATUS_FILE_IS_A_DIRECTORY) */
         if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) { free(up); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
@@ -156,7 +156,7 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, up); o->u.file.is_dir = true; free(up);
         o->u.file.access = rights;
-        if (DWORD e = tt_share_open(o, rights, share)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+        if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         tt_set_last_error(disp == OPEN_ALWAYS || disp == CREATE_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
         return tt_handle_alloc(o);
@@ -187,7 +187,7 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
     }
     tt_object *o = file_obj(fd, up);
     o->u.file.access = rights;
-    if (DWORD e = tt_share_open(o, rights, share)) {
+    if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) {
         TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
         tt_object_release(o); free(up); tt_set_last_error(e); return INVALID_HANDLE_VALUE;
     }

@@ -756,6 +756,8 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     tt_module *m = (tt_module *)calloc(1, sizeof *m);
     m->base = base; m->size = size;
     m->unix_path = realpath(path, NULL);
+    extern void tt_share_image_add(const void *key, const char *path);
+    tt_share_image_add(base, m->unix_path);
     char *wp = tt_unix_to_win(m->unix_path ? m->unix_path : path);
     m->win_path = tt_u2w(wp, -1); free(wp);
     base_name_lower(path, m->name, sizeof m->name, false);
@@ -1003,6 +1005,8 @@ static tt_module *map_pe(const char *path, DWORD *err)
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
     m->base = base; m->size = size;
     m->unix_path = realpath(path, NULL);
+    extern void tt_share_image_add(const void *key, const char *path);
+    tt_share_image_add(base, m->unix_path);   /* a running image: no writing, no deleting (share.cpp) */
     char *wp = tt_unix_to_win(m->unix_path ? m->unix_path : path);
     m->win_path = tt_u2w(wp, -1); free(wp);
     base_name_lower(path, m->name, sizeof m->name, false);
@@ -1061,7 +1065,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         if (m) {
             module_link(m);
             bool skip_imports = steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
-            if (!skip_imports && !resolve_imports(m)) { module_unlink(m); pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_MOD_NOT_FOUND; return NULL; }
+            if (!skip_imports && !resolve_imports(m)) {
+                extern void tt_share_image_remove(const void *key);
+                tt_share_image_remove(m->base);   /* the file is free again */
+                module_unlink(m); pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_MOD_NOT_FOUND; return NULL;
+            }
             protect_sections(m);
             if (!skip_imports) tls_register(m);   /* unresolved imports: no TLS callbacks either (LDR_DONT_RESOLVE_REFS) */
         }
@@ -1703,6 +1711,8 @@ static void unload_module(tt_module *m)
         pthread_mutex_unlock(&tt_threads_lock);
     }
     tt_memory_unregister(c.base);
+    extern void tt_share_image_remove(const void *key);
+    tt_share_image_remove(c.base);
     munmap(c.base, c.size);
     free(c.ldr);
     free(c.unix_path);
