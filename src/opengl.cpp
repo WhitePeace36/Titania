@@ -243,7 +243,7 @@ static glsurf *surface_for(HWND hwnd, DWORD *err)
     tt_window *top = top_level(tt_window_get(hwnd));
     if (gl_wayland && top && top->wl) {
         void *display = NULL;
-        void *wls = tt_wl_vulkan_surface(top->wl, &display);
+        void *wls = tt_wl_content_surface(top->wl, &display);
         if (wls) {
             s->ww = top->wl;
             s->ew = h_wl_egl_window_create(wls, s->w, s->h);

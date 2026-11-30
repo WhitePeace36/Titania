@@ -161,7 +161,7 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
 | `TITANIA_STRICT` | abort on the first call to an unimplemented import |
 | `TITANIA_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |
-| `TITANIA_ALLOW_TEARING` | request async presentation (`tearing-control-v1`) |
+| `TITANIA_ALLOW_TEARING` | request async presentation (`tearing-control-v1`) for OpenGL and other processes' frames; Vulkan (DXVK, VKD3D-Proton) tears with vsync off by itself |
 | `TITANIA_AUDIO` | `null` = never connect to a sound server (silent real-time endpoint) |
 | `TITANIA_XINPUT` | `0` = disable gamepads |
 | `TITANIA_INPUT_DIR` | directory scanned for gamepads (default `/dev/input`; tests point it at FIFOs) |

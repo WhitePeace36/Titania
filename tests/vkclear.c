@@ -41,6 +41,12 @@ int main(int argc, char **argv)
     RegisterClassExW(&wc);
     HWND hwnd;
     int fullscreen = argc > 2 && !strcmp(argv[2], "fs");
+    /* "vkclear.exe N immediate": vsync off (IMMEDIATE where offered, else MAILBOX), as DXVK and
+     * VKD3D-Proton present with sync interval 0 */
+    int immediate = argc > 2 && !strcmp(argv[2], "immediate");
+    /* "... immediate unpaced": vsync off must not be paced to the refresh rate (on compositors that
+     * release buffers promptly, such as Weston) */
+    int unpaced = immediate && argc > 3 && !strcmp(argv[3], "unpaced");
     if (foreign) {
         hwnd = foreign;
         DWORD opid = 0; GetWindowThreadProcessId(hwnd, &opid);
@@ -66,7 +72,7 @@ int main(int argc, char **argv)
     LOAD(inst, vkCreateWin32SurfaceKHR); LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceQueueFamilyProperties);
     LOAD(inst, vkGetPhysicalDeviceSurfaceSupportKHR); LOAD(inst, vkGetPhysicalDeviceSurfaceCapabilitiesKHR); LOAD(inst, vkGetPhysicalDeviceSurfaceFormatsKHR);
     LOAD(inst, vkCreateDevice); LOAD(inst, vkGetDeviceProcAddr); LOAD(inst, vkGetPhysicalDeviceProperties);
-    LOAD(inst, vkGetPhysicalDeviceWin32PresentationSupportKHR);
+    LOAD(inst, vkGetPhysicalDeviceWin32PresentationSupportKHR); LOAD(inst, vkGetPhysicalDeviceSurfacePresentModesKHR);
 
     VkWin32SurfaceCreateInfoKHR sci = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0, wc.hInstance, hwnd };
     VkSurfaceKHR surf; CHECK(vkCreateWin32SurfaceKHR(inst, &sci, NULL, &surf));
@@ -105,6 +111,12 @@ int main(int argc, char **argv)
         caps.currentExtent, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
         caps.currentTransform, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, VK_NULL_HANDLE };
     if (caps.maxImageCount && sw.minImageCount > caps.maxImageCount) sw.minImageCount = caps.maxImageCount;
+    if (immediate) {
+        uint32_t nm = 8; VkPresentModeKHR modes[8]; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &nm, modes);
+        for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR && sw.presentMode == VK_PRESENT_MODE_FIFO_KHR) sw.presentMode = modes[i];
+        for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) sw.presentMode = modes[i];
+        printf("present mode %d (%u modes offered)\n", sw.presentMode, nm);
+    }
     VkSwapchainKHR chain; CHECK(vkCreateSwapchainKHR(dev, &sw, NULL, &chain));
     uint32_t ni = 8; VkImage imgs[8]; vkGetSwapchainImagesKHR(dev, chain, &ni, imgs);
     printf("swapchain: %u images, format %d\n", ni, fmts[0].format);
@@ -151,7 +163,13 @@ int main(int argc, char **argv)
     double secs = (double)(t1.QuadPart - t0.QuadPart) / f0.QuadPart;
     printf("presented %d frames in %.2fs (%.1f fps)\n", frames, secs, frames / secs);
     vkDestroySwapchainKHR(dev, chain, NULL);
-    printf("%s\n", frames == frames_wanted ? "VKCLEAR OK" : "VKCLEAR FAIL");
+    int ok = frames == frames_wanted;
+    if (unpaced) {
+        HDC dc = GetDC(NULL); int hz = GetDeviceCaps(dc, VREFRESH); ReleaseDC(NULL, dc);
+        printf("refresh %d Hz\n", hz);
+        if (frames / secs < 1.5 * (hz > 1 ? hz : 60)) { printf("vsync off is paced to the refresh rate\n"); ok = 0; }
+    }
+    printf("%s\n", ok ? "VKCLEAR OK" : "VKCLEAR FAIL");
     if (!foreign) DestroyWindow(hwnd);
-    return frames == frames_wanted ? 0 : 1;
+    return ok ? 0 : 1;
 }

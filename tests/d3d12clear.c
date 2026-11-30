@@ -4,6 +4,7 @@
 #define COBJMACROS
 #define WIDL_C_INLINE_WRAPPERS   /* C wrappers for methods that return structs (descriptor handles) */
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include <windows.h>
 #include <initguid.h>   /* instantiate the SDK IIDs (libuuid lacks the D3D12 ones) */
@@ -18,6 +19,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_D
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);   /* output survives a timeout kill */
     int want = argc > 1 ? atoi(argv[1]) : 120;
+    /* "d3d12clear.exe N 0 [unpaced]": sync interval 0 (vsync off); unpaced: fps must exceed the refresh rate */
+    UINT interval = argc > 2 ? (UINT)atoi(argv[2]) : 1;
+    int unpaced = !interval && argc > 3 && !strcmp(argv[3], "unpaced");
     WNDCLASSEXW wc = { sizeof wc, 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D3D12Clear", NULL };
     RegisterClassExW(&wc);
     RECT rc = { 0, 0, 960, 540 }; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
@@ -93,7 +97,7 @@ int main(int argc, char **argv) {
         ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &b);
         CHECK_HR(ID3D12GraphicsCommandList_Close(cl));
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList **)&cl);
-        HRESULT hr = IDXGISwapChain3_Present(sc, 1, 0);
+        HRESULT hr = IDXGISwapChain3_Present(sc, interval, 0);
         if (FAILED(hr)) { printf("Present failed %#lx\n", hr); break; }
         CHECK_HR(ID3D12CommandQueue_Signal(queue, fence, ++fval));
         fence_at[bi] = fval;
@@ -110,8 +114,13 @@ int main(int argc, char **argv) {
            (unsigned long long)ID3D12Fence_GetCompletedValue(fence), (unsigned long long)fval);
     /* Present(1, 0) is FIFO: unpaced thousands of fps mean frames were dropped */
     int paced = frames / s < 360.0;
-    if (!paced) printf("presentation is not paced: frames were not presented\n");
-    int ok = frames == want && paced && ID3D12Fence_GetCompletedValue(fence) == fval;
+    if (!paced && interval) printf("presentation is not paced: frames were not presented\n");
+    int ok = frames == want && (paced || !interval) && ID3D12Fence_GetCompletedValue(fence) == fval;
+    if (unpaced) {
+        HDC dc = GetDC(NULL); int hz = GetDeviceCaps(dc, VREFRESH); ReleaseDC(NULL, dc);
+        printf("refresh %d Hz\n", hz);
+        if (frames / s < 1.5 * (hz > 1 ? hz : 60)) { printf("vsync off is paced to the refresh rate\n"); ok = 0; }
+    }
 
     ID3D12GraphicsCommandList_Release(cl);
     for (UINT i = 0; i < FRAMES; i++) { ID3D12Resource_Release(bufs[i]); ID3D12CommandAllocator_Release(alloc[i]); }

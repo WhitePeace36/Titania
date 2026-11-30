@@ -352,7 +352,7 @@ to step host frames with their DWARF CFI (roadmap).
 | `pointer-constraints-unstable-v1` | pointer lock (mouse-look), `ClipCursor` | no | cursor can leave the window |
 | `cursor-shape-v1` | standard cursors (`IDC_*`) | no | compositor keeps its cursor |
 | `fractional-scale-v1` | per-surface preferred scale | no | integer `wl_output.scale` |
-| `tearing-control-v1` | async presentation (`TITANIA_ALLOW_TEARING=1`) | no | vsync only |
+| `tearing-control-v1` | async presentation: Mesa's Vulkan WSI for `VK_PRESENT_MODE_IMMEDIATE_KHR` (vsync off); `TITANIA_ALLOW_TEARING=1` for Titania's own presenters (OpenGL, other processes' frames), never on a surface a Vulkan WSI owns (a second tearing object is a protocol error) | no | vsync only (IMMEDIATE is not offered; vsync off is MAILBOX) |
 | `idle-inhibit-unstable-v1` | `SetThreadExecutionState` (no screen blanking in games) | no | screen may blank |
 | `xdg-activation-v1` | bound for focus requests (token plumbing on roadmap) | no | — |
 | `presentation-time`, `fifo-v1`, `commit-timing-v1`, `color-management-v1`, `linux-drm-syncobj-v1` | frame pacing, HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Titania passes the swapchain straight through and doesn't hide HDR extensions |

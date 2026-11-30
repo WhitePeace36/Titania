@@ -326,6 +326,8 @@ wayland_tests() {  # compositor-label
         kill $cp 2>/dev/null; wait $cp 2>/dev/null
     else skip "clipboard across processes" "the compositor has no seat with a keyboard (headless Weston)"; fi
     run "opengl on Wayland (window surface, swap pacing, resize)" "OPENGL OK" env TT_GL_PACING=$WL_SHOT ../titania opengl.exe
+    # Titania's own tearing hint stays on its own presenters (EGL has none of its own)
+    run "opengl on Wayland with TITANIA_ALLOW_TEARING=1" "OPENGL OK" env TITANIA_ALLOW_TEARING=1 ../titania opengl.exe
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
         sd=$(mktemp -d)
         (cd $T && exec ../titania opengl.exe present >/dev/null 2>&1) & gp=$!
@@ -338,11 +340,18 @@ wayland_tests() {  # compositor-label
     fi
     run "vkclear (win32 surface -> wayland, FIFO)"   "VKCLEAR OK" ../titania vkclear.exe 120
     run "vkclear fullscreen 800x600 mode emulation"  "VKCLEAR OK" ../titania vkclear.exe 60 fs
+    # vsync off: IMMEDIATE (MAILBOX without tearing-control) must run above the refresh rate. With
+    # TITANIA_ALLOW_TEARING Titania used to add its own wp_tearing_control to the surface Mesa's WSI owns:
+    # a protocol error ("Surface already has a tearing controller") that killed the Wayland connection.
+    run "vkclear vsync off (IMMEDIATE/MAILBOX)" "VKCLEAR OK" ../titania vkclear.exe 300 immediate ${WL_UNPACED:+unpaced}
+    run "vkclear vsync off with TITANIA_ALLOW_TEARING=1 (the WSI owns tearing-control)" "TEARING OK" \
+        sh -c "out=\$(TITANIA_ALLOW_TEARING=1 ../titania vkclear.exe 120 immediate 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKCLEAR OK' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost\|tearing controller' && echo TEARING OK"
     # Chromium's GPU process presents into the browser's window: swapchains on another process's HWND (64-bit)
     [ "$B" = build ] && run "vkclear into another process's window (dmabufs to the owner, frame-callback FIFO)" "REMOTE FRAMES OK" \
         sh -c "out=\$(TITANIA_MILESTONES=1 ../titania vkclear.exe 120 remote 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKCLEAR REMOTE OK' && printf '%s\n' \"\$out\" | grep -q 'milestone: frame (another process)' && echo REMOTE FRAMES OK"
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
+        run_dxvk "d3d11clear vsync off (sync interval 0)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 300 0 ${WL_UNPACED:+unpaced}
     else skip d3d11clear "set TITANIA_DLL_PATH to a DXVK build"; fi
     # the same draw-heavy workload on every DXVK front end (d3d10.dll is Titania's, over d3d10core)
     if have_dll d3d8.dll && have_dll d3d9.dll && have_dll d3d10core.dll && have_dll d3d11.dll; then
@@ -353,6 +362,7 @@ wayland_tests() {  # compositor-label
     # D3D12: VKD3D-Proton (d3d12 + d3d12core) presents itself; DXGI comes from DXVK's dxgi.dll
     if have_dll d3d12.dll && have_dll d3d12core.dll && have_dll dxgi.dll; then
         run "d3d12clear (VKD3D-Proton d3d12, DXVK dxgi)" "D3D12 OK" ../titania d3d12clear.exe 120
+        run "d3d12clear vsync off (sync interval 0)" "D3D12 OK" ../titania d3d12clear.exe 300 0 ${WL_UNPACED:+unpaced}
     else skip d3d12clear "add a VKD3D-Proton x64 directory to TITANIA_DLL_PATH"; fi
     # an installed Proton's components, found without TITANIA_DLL_PATH (src/proton.cpp)
     if [ -n "$TT_PROTON_DIR" ]; then
@@ -389,7 +399,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
         WPID=
     done
     if [ -n "$WPID" ]; then
-        WL_SHOT=1 WAYLAND_DISPLAY=titania-weston-$$ wayland_tests "headless Weston, $r renderer"; ran_wayland=1
+        WL_SHOT=1 WL_UNPACED=1 WAYLAND_DISPLAY=titania-weston-$$ wayland_tests "headless Weston, $r renderer"; ran_wayland=1
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else skip "Wayland tests on Weston" "weston failed to start"; fi
 fi

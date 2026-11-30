@@ -112,6 +112,7 @@ static struct {
     struct zwp_idle_inhibitor_v1 *idle_inhibitor;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
+    bool allow_tearing;     /* TITANIA_ALLOW_TEARING set (not empty, not "0") and the manager bound */
     struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
     struct xdg_activation_v1 *activation;
     struct zwp_text_input_manager_v3 *ti_mgr;
@@ -911,27 +912,38 @@ static void ensure_vk_surface(struct tt_wl_window *ww)
         wl_subsurface_set_position(ww->vk_sub, 0, 0);
         wl_subsurface_set_desync(ww->vk_sub);
         if (wl.viewporter) ww->vk_viewport = wp_viewporter_get_viewport(wl.viewporter, ww->vk_surface);
-        /* allow tearing when the app presents with IMMEDIATE (VRR/low latency); Mesa sets the
-         * hint itself on newer versions, this makes it work everywhere tearing-control exists */
-        if (wl.tearing_mgr && getenv("TITANIA_ALLOW_TEARING")) {
-            ww->tearing = wp_tearing_control_manager_v1_get_tearing_control(wl.tearing_mgr, ww->vk_surface);
-            wp_tearing_control_v1_set_presentation_hint(ww->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
-        }
         update_vk_viewport(ww);
         if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
     }
 }
-void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display)
+/* TITANIA_ALLOW_TEARING: async presentation for what Titania presents itself on the content surface
+ * (OpenGL through EGL, frames from other processes). A Vulkan WSI owns the hint on its surface (Mesa
+ * creates a wp_tearing_control for IMMEDIATE) and a second one is a protocol error that killed the
+ * connection, so a Vulkan surface drops ours. Under the lock. */
+static void own_tearing(struct tt_wl_window *ww, bool mine)
+{
+    if (mine && !ww->tearing && wl.allow_tearing) {
+        ww->tearing = wp_tearing_control_manager_v1_get_tearing_control(wl.tearing_mgr, ww->vk_surface);
+        wp_tearing_control_v1_set_presentation_hint(ww->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+    } else if (!mine && ww->tearing) {
+        wp_tearing_control_v1_destroy(ww->tearing);   /* the hint reverts to vsync until the WSI sets its own */
+        ww->tearing = NULL;
+    }
+}
+static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 {
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
     ensure_vk_surface(ww);
+    own_tearing(ww, !wsi);
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
     tt_wl_unlock();
     flush();
     return s;
 }
+void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, true); }
+void *tt_wl_content_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, false); }
 
 /* OpenGL frame pacing: a frame callback on the content subsurface, requested before the commit
  * eglSwapBuffers makes. *flag becomes 1 (futex-woken) when the compositor wants the next frame.
@@ -1020,6 +1032,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
     bool on = ww && ww->configured && ww->shown;
     if (on) {
         ensure_vk_surface(ww);
+        own_tearing(ww, true);
         wl_surface_attach(ww->vk_surface, b, 0, 0);
         wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
         if (frame_done) wl_callback_add_listener(wl_surface_frame(ww->vk_surface), &remote_frame_listener, new remote_frame{ frame_done, data });
@@ -1842,6 +1855,8 @@ static void wl_init(void)
     wl_display_roundtrip(wl.display);   /* xdg_output */
     if (!wl.compositor || !wl.wm_base || !wl.shm || !wl.subcompositor) { tt_log("compositor lacks core globals (xdg_wm_base/wl_shm)\n"); return; }
     wl.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    const char *tear = getenv("TITANIA_ALLOW_TEARING");
+    wl.allow_tearing = wl.tearing_mgr && tear && *tear && strcmp(tear, "0") != 0;
     wl.ok = true;
     /* Windows code assumes the primary monitor is the first one */
     for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }

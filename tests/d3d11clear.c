@@ -9,6 +9,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_D
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);   /* output survives a timeout kill */
     int want = argc > 1 ? atoi(argv[1]) : 120;
+    /* "d3d11clear.exe N 0": sync interval 0 (vsync off), the presenter picks IMMEDIATE or MAILBOX */
+    UINT interval = argc > 2 ? (UINT)atoi(argv[2]) : 1;
+    int unpaced = !interval && argc > 3 && !strcmp(argv[3], "unpaced");   /* fps must exceed the refresh rate */
     WNDCLASSEXW wc = { sizeof wc, 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D3D11Clear", NULL };
     RegisterClassExW(&wc);
     RECT rc = { 0, 0, 960, 540 }; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
@@ -33,7 +36,7 @@ int main(int argc, char **argv) {
         float t = frames / (float)want, col[4] = { 0.9f - 0.6f * t, 0.25f + 0.5f * t, 0.3f, 1.0f };
         ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
         ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, col);
-        hr = IDXGISwapChain_Present(sc, 1, 0);
+        hr = IDXGISwapChain_Present(sc, interval, 0);
         if (FAILED(hr)) { printf("Present failed %#lx\n", hr); break; }
         frames++;
     }
@@ -43,8 +46,13 @@ int main(int argc, char **argv) {
     /* Present(1, 0) is FIFO: unpaced thousands of fps mean DXVK dropped the frames (its Present
      * returns S_OK even when the presenter fails, e.g. VK_ERROR_SURFACE_LOST_KHR) */
     int paced = frames / s < 360.0;
-    if (!paced) printf("presentation is not paced: frames were not presented\n");
-    int ok = frames == want && paced;
+    if (!paced && interval) printf("presentation is not paced: frames were not presented\n");
+    int ok = frames == want && (paced || !interval);
+    if (unpaced) {
+        HDC dc = GetDC(NULL); int hz = GetDeviceCaps(dc, VREFRESH); ReleaseDC(NULL, dc);
+        printf("refresh %d Hz\n", hz);
+        if (frames / s < 1.5 * (hz > 1 ? hz : 60)) { printf("vsync off is paced to the refresh rate\n"); ok = 0; }
+    }
     printf("%s\n", ok ? "D3D11 OK" : "D3D11 FAIL");
     ID3D11RenderTargetView_Release(rtv); ID3D11Texture2D_Release(bb); IDXGISwapChain_Release(sc); ID3D11DeviceContext_Release(ctx); ID3D11Device_Release(dev);
     return ok ? 0 : 1;

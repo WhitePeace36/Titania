@@ -101,6 +101,7 @@ void  tt_wl_set_maximized(struct tt_wl_window *ww, bool max);
 void  tt_wl_set_minimized(struct tt_wl_window *ww);
 void  tt_wl_set_decorated(struct tt_wl_window *ww, bool deco);
 void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display);   /* returns wl_surface* for VK_KHR_wayland_surface */
+void *tt_wl_content_surface(struct tt_wl_window *ww, void **display);  /* the same surface for Titania's own presenters (EGL, other processes' frames) */
 void  tt_wl_set_cursor_shape(int idc);          /* IDC_* id, 0 = hidden */
 void  tt_wl_pointer_lock(bool lock);            /* relative mode for mouse-look */
 void  tt_wl_pointer_confine(tt_window *w, bool on);
