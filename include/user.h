@@ -106,6 +106,23 @@ int64_t tt_vblank_now(void);                         /* CLOCK_MONOTONIC */
 int     tt_wl_focus_monitor(void);                   /* the monitor of this process's focus window, -1 none */
 int     tt_wl_window_monitor(struct tt_wl_window *ww);   /* the output its surface is on, -1 unknown */
 
+/* commit pacing of the frames Titania commits itself (src/pace.cpp): fifo-v1 and commit-timing-v1 */
+enum { TT_PACE_FIFO = 1, TT_PACE_TIME = 2 };   /* wp_fifo_v1 barriers, wp_commit_timer_v1 timestamps */
+typedef struct {
+    int64_t last_commit_ns;    /* CLOCK_MONOTONIC time of the commit before */
+    int64_t last_target_ns;    /* the vblank that commit is expected to be shown at */
+    uint32_t epoch;            /* bumped when the bookkeeping starts over: older feedback no longer counts */
+    int32_t outstanding;       /* commits of this epoch neither presented nor discarded yet */
+    uint64_t commits, waits, stamps, presented, discarded;
+} tt_pace;
+typedef struct {
+    bool wait;                 /* queue behind the frame before (wait_barrier) */
+    int64_t target_ns;         /* set_timestamp for this CLOCK_MONOTONIC time, 0: none */
+    uint32_t epoch;            /* hand back to tt_pace_resolved */
+} tt_pace_plan;
+void    tt_pace_commit(tt_pace *p, int64_t now_ns, int64_t period_ns, int64_t next_vblank_ns, bool anchored, unsigned modes, tt_pace_plan *out);
+void    tt_pace_resolved(tt_pace *p, uint32_t epoch, bool presented);   /* that commit's wp_presentation feedback came */
+
 /* backend (wayland.c) */
 bool  tt_wl_available(void);
 int   tt_wl_monitor_count(void);
@@ -144,6 +161,7 @@ bool  tt_wl_test_key(uint32_t evdev, bool down);   /* a key through the xkb stat
 void  tt_wl_test_reenter(struct tt_wl_window *ww);
 void  tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing);
 int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
+int   tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max);   /* test hook: commit pacing state and frame log */
 void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved or changed size */
 
 /* backend -> user32 events (called on the Wayland thread) */

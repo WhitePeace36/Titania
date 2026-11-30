@@ -44,6 +44,8 @@
 #include "xdg-activation-v1-client-protocol.h"
 #include "kde-output-order-v1-client-protocol.h"   /* optional, KWin only */
 #include "presentation-time-client-protocol.h"
+#include "fifo-v1-client-protocol.h"
+#include "commit-timing-v1-client-protocol.h"
 #include <algorithm>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
@@ -92,6 +94,14 @@ struct tt_wl_window {
     struct pres_req *fb_main, *fb_content;
     struct wl_output *out_last;    /* the output entered last and not left since */
     uint32_t out_mask;             /* bit i: on wl.monitors[i] */
+    /* commit pacing of the GDI frames on the toplevel surface (pace.cpp); the objects exist only
+     * where the compositor has the protocols (and wp_presentation, which the bookkeeping needs) */
+    struct wp_fifo_v1 *fifo;
+    struct wp_commit_timer_v1 *timer;
+    tt_pace pace;
+    int pace_waiting;              /* commits sent with a constraint and not resolved yet: still queued in the compositor, or just shown */
+    struct pace_frame { int64_t commit_ns, present_ns; int flags; } pace_log[256];   /* test hook: the last frames (present_ns 0: discarded) */
+    unsigned pace_nlog;
 };
 
 static struct {
@@ -127,6 +137,10 @@ static struct {
     struct wl_data_device *data_device;      /* the clipboard (selection) */
     struct kde_output_order_v1 *kde_order;   /* KDE-specific: user's primary output */
     struct wp_presentation *presentation;    /* vblank timing (vblank.cpp) */
+    struct wp_fifo_manager_v1 *fifo_mgr;     /* commit pacing (pace.cpp) */
+    struct wp_commit_timing_manager_v1 *timing_mgr;
+    unsigned pace_modes;                     /* TITANIA_COMMIT_PACING: what Titania may ask for (default: nothing) */
+    bool pace_track;                         /* "track": ask for nothing, but keep the bookkeeping (measurements, tests) */
     clockid_t pres_clock = CLOCK_MONOTONIC;
     char order_first[64], order_pending[64];
     struct xkb_context *xkb;
@@ -155,8 +169,9 @@ static struct {
     bool ok;
 } wl;
 
-void tt_wl_lock(void) { pthread_mutex_lock(&wl.lock); }
-void tt_wl_unlock(void) { pthread_mutex_unlock(&wl.lock); }
+static int wl_lock_depth;   /* how often the owner holds the (recursive) lock; only the owner reads or writes it */
+void tt_wl_lock(void) { pthread_mutex_lock(&wl.lock); wl_lock_depth++; }
+void tt_wl_unlock(void) { wl_lock_depth--; pthread_mutex_unlock(&wl.lock); }
 bool tt_wl_available(void);
 static void flush(void) { if (wl.display) wl_display_flush(wl.display); }
 
@@ -246,10 +261,10 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f)
     tt_wl_unlock();
     delete r;
 }
-static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
+/* a presented event: its time on CLOCK_MONOTONIC, taken as the vblank of the output it names */
+static int64_t fb_report(struct tt_wl_window *ww, struct wl_output *out, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
                          uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
 {
-    pres_req *r = (pres_req *)d;
     int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
     if (wl.pres_clock != CLOCK_MONOTONIC) {   /* another clock (CLOCK_MONOTONIC_RAW, ...): shift by the clocks' offset now */
         struct timespec a, b;
@@ -259,10 +274,17 @@ static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t s
     tt_wl_lock();
     /* the output the frame was shown on, when it is one of ours (not one beyond the 16 monitors
      * kept, nor another library's wl_output binding): else the output the window is on */
-    struct wl_output *o = r->out && output_index(r->out) >= 0 ? r->out : r->ww->out_last;
+    struct wl_output *o = out && output_index(out) >= 0 ? out : ww->out_last;
     if (!o && wl.nmonitors) o = (struct wl_output *)wl.monitors[0].output;
     tt_wl_unlock();
     if (o) tt_vblank_feedback(o, ns, refresh, ((uint64_t)seq_hi << 32) | seq_lo, flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
+    return ns;
+}
+static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
+                         uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    pres_req *r = (pres_req *)d;
+    fb_report(r->ww, r->out, sec_hi, sec_lo, nsec, refresh, seq_hi, seq_lo, flags);
     fb_finish(r, f);
 }
 static void fb_discarded(void *d, struct wp_presentation_feedback *f) { fb_finish((pres_req *)d, f); }
@@ -275,6 +297,145 @@ static void pres_request(struct tt_wl_window *ww, bool content)
     if (!wl.presentation || !s || cur) return;
     cur = new pres_req{ ww, content, NULL };
     wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, s), &fb_listener, cur);
+}
+
+/* ------------------------------------------------------------------ commit pacing (pace.cpp) */
+
+/* Each GDI frame committed on a toplevel that has a wp_fifo_v1 or wp_commit_timer_v1 carries its
+ * own wp_presentation feedback (it also anchors the vblank grid), so pace.cpp knows what is not on
+ * screen yet. The request outlives the window like pres_req does. */
+struct pace_req { struct tt_wl_window *ww; uint32_t epoch; int64_t commit_ns; int flags; struct wl_output *out; };
+static void pace_done(pace_req *r, struct wp_presentation_feedback *f, int64_t present_ns)
+{
+    wp_presentation_feedback_destroy(f);
+    tt_wl_lock();
+    struct tt_wl_window *ww = r->ww;
+    tt_pace_resolved(&ww->pace, r->epoch, present_ns != 0);
+    if (r->flags && ww->pace_waiting > 0) ww->pace_waiting--;
+    ww->pace_log[ww->pace_nlog++ % 256] = { r->commit_ns, present_ns, r->flags };
+    tt_wl_unlock();
+    delete r;
+}
+static void pace_sync_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)f; ((pace_req *)d)->out = o; }
+static void pace_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
+                           uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    pace_req *r = (pace_req *)d;
+    int64_t ns = fb_report(r->ww, r->out, sec_hi, sec_lo, nsec, refresh, seq_hi, seq_lo, flags);
+    pace_done(r, f, ns ? ns : 1);
+}
+static void pace_discarded(void *d, struct wp_presentation_feedback *f) { pace_done((pace_req *)d, f, 0); }
+static const struct wp_presentation_feedback_listener pace_listener = { pace_sync_output, pace_presented, pace_discarded };
+/* under the lock, right before the commit of a GDI frame: false when this surface is not paced
+ * (no protocol objects; the caller then asks for the plain vblank feedback) */
+static bool pace_commit(struct tt_wl_window *ww)
+{
+    if (!ww->fifo && !ww->timer) return false;
+    unsigned modes = wl.pace_modes & ((ww->fifo ? TT_PACE_FIFO : 0) | (ww->timer ? TT_PACE_TIME : 0));
+    if (!modes && !wl.pace_track) return false;
+    int mon = ww->out_last ? output_index(ww->out_last) : -1;
+    int64_t now = tt_vblank_now();
+    tt_vblank_info v;
+    tt_vblank_query(mon < 0 ? 0 : mon, now, &v);
+    tt_pace_plan plan;
+    /* a surface on no output is not being shown: nothing to queue behind */
+    tt_pace_commit(&ww->pace, now, v.period_ns, v.last_ns + v.period_ns, v.anchored, mon < 0 ? 0 : modes, &plan);
+    if (ww->fifo && (modes & TT_PACE_FIFO)) {
+        wp_fifo_v1_set_barrier(ww->fifo);
+        if (plan.wait) wp_fifo_v1_wait_barrier(ww->fifo);
+    }
+    if (ww->timer && plan.target_ns) {
+        int64_t t = plan.target_ns;
+        if (wl.pres_clock != CLOCK_MONOTONIC) {   /* the compositor's clock: shift by the clocks' offset now */
+            struct timespec a, b;
+            clock_gettime(wl.pres_clock, &a); clock_gettime(CLOCK_MONOTONIC, &b);
+            t += ((int64_t)a.tv_sec - b.tv_sec) * 1000000000 + (a.tv_nsec - b.tv_nsec);
+        }
+        if (t > 0) wp_commit_timer_v1_set_timestamp(ww->timer, (uint32_t)((uint64_t)(t / 1000000000) >> 32), (uint32_t)(t / 1000000000), (uint32_t)(t % 1000000000));
+        else plan.target_ns = 0;
+    }
+    bool waits = plan.wait && ww->fifo && (modes & TT_PACE_FIFO);
+    pace_req *r = new pace_req{ ww, plan.epoch, now, (waits ? 1 : 0) | (plan.target_ns ? 2 : 0), NULL };
+    if (r->flags) ww->pace_waiting++;
+    wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, ww->surface), &pace_listener, r);
+    return true;
+}
+/* under the lock: the pacing objects of a new toplevel surface */
+static void pace_attach(struct tt_wl_window *ww)
+{
+    if (!wl.presentation) return;
+    if (wl.fifo_mgr && ((wl.pace_modes & TT_PACE_FIFO) || wl.pace_track)) ww->fifo = wp_fifo_manager_v1_get_fifo(wl.fifo_mgr, ww->surface);
+    if (wl.timing_mgr && ((wl.pace_modes & TT_PACE_TIME) || wl.pace_track)) ww->timer = wp_commit_timing_manager_v1_get_timer(wl.timing_mgr, ww->surface);
+}
+/* Under the lock (held once), before a request that must not overtake the window's commits (the
+ * role objects go and come back on hide: xdg_wm_base.get_xdg_surface on a surface that still has a
+ * buffer, because the unmapping commit is queued behind a waiting frame, is a protocol error).
+ * Requests that are not surface state are not queued with the content updates, so this waits until
+ * the compositor has taken the constrained commits: their feedback (presented or discarded) says
+ * so. That is a refresh or two; a compositor that does not answer (it is not showing the window)
+ * ends the wait after 100 ms.
+ * Bug this guards: hiding a window within a refresh of a queued frame ended the connection on
+ * Weston ("xdg_surface must not have a buffer at creation"). */
+static void pace_drain(struct tt_wl_window *ww)
+{
+    /* a commit older than a second is not in a queue of one frame any more, whatever the count says
+     * (feedback that never came) */
+    if (ww->pace_waiting <= 0 || tt_vblank_now() - ww->pace.last_commit_ns > 1000000000) return;
+    bool events = wl_lock_depth == 1 && !pthread_equal(pthread_self(), wl.thread);   /* else the event thread cannot report while we wait */
+    int64_t end = tt_vblank_now() + 100000000;
+    if (!events) {
+        /* the queue is short (pace.cpp): two periods after the last commit's target it is through */
+        tt_vblank_info v;
+        tt_vblank_query(0, tt_vblank_now(), &v);
+        int64_t t = ww->pace.last_target_ns + 2 * v.period_ns;
+        if (t < end) end = t;
+    }
+    wl_display_flush(wl.display);
+    while (ww->pace_waiting > 0 && tt_vblank_now() < end) {
+        if (events) tt_wl_unlock();
+        struct timespec ts = { 0, 500000 };
+        nanosleep(&ts, NULL);
+        if (events) tt_wl_lock();
+    }
+}
+static void pace_detach(struct tt_wl_window *ww)
+{
+    if (ww->fifo) wp_fifo_v1_destroy(ww->fifo);
+    if (ww->timer) wp_commit_timer_v1_destroy(ww->timer);
+    ww->fifo = NULL; ww->timer = NULL;
+}
+/* test hook. op 0: out = { TT_PACE_* in use on this window, commits, waits, timestamps, presented,
+ * discarded, outstanding, TT_PACE_* the compositor has (with wp_presentation) }; op 1: the frames
+ * resolved since the last call, oldest first, three values each (commit ns, present ns or 0 for discarded, flags: 1 waited, 2 timestamp); returns the
+ * number of values written, -1 on misuse */
+int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
+{
+    if (!ww || !out || max < 0 || (op != 0 && op != 1)) return -1;
+    tt_wl_lock();
+    int n = 0;
+    if (op == 0) {
+        const tt_pace &p = ww->pace;
+        int64_t v[8] = { (int64_t)(wl.pace_modes & ((ww->fifo ? TT_PACE_FIFO : 0) | (ww->timer ? TT_PACE_TIME : 0))), (int64_t)p.commits, (int64_t)p.waits,
+                         (int64_t)p.stamps, (int64_t)p.presented, (int64_t)p.discarded, p.outstanding,
+                         (int64_t)(wl.presentation ? (wl.fifo_mgr ? TT_PACE_FIFO : 0) | (wl.timing_mgr ? TT_PACE_TIME : 0) : 0) };
+        for (; n < 8 && n < max; n++) out[n] = v[n];
+    } else {
+        unsigned have = ww->pace_nlog < 256 ? ww->pace_nlog : 256, take = (unsigned)max / 3 < have ? (unsigned)max / 3 : have;
+        for (unsigned i = 0; i < take; i++) {
+            const auto &e = ww->pace_log[(ww->pace_nlog - have + i) % 256];
+            out[n++] = e.commit_ns; out[n++] = e.present_ns; out[n++] = e.flags;
+        }
+        /* what was read is gone; what did not fit stays */
+        if (take == have) ww->pace_nlog = 0;
+        else {
+            std::vector<tt_wl_window::pace_frame> rest(have - take);
+            for (unsigned i = 0; i < have - take; i++) rest[i] = ww->pace_log[(ww->pace_nlog - have + take + i) % 256];
+            for (unsigned i = 0; i < have - take; i++) ww->pace_log[i] = rest[i];
+            ww->pace_nlog = have - take;
+        }
+    }
+    tt_wl_unlock();
+    return n;
 }
 
 /* which outputs the toplevel surface is on */
@@ -396,7 +557,7 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     if (damage && (ww->surf_w == g->w && ww->surf_h == g->h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
     else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
-    pres_request(ww, false);
+    if (!pace_commit(ww)) pres_request(ww, false);
     wl_surface_commit(ww->surface);
     if (ww->probe_x >= 0) {
         int i = ww->nframes++;
@@ -639,6 +800,7 @@ static void create_surfaces(struct tt_wl_window *ww)
     wl_surface_add_listener(ww->surface, &surface_listener, ww);
     if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
     if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl.fscale_mgr, ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
+    pace_attach(ww);
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
     xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
     ww->top = xdg_surface_get_toplevel(ww->xdg);
@@ -848,6 +1010,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     } else if (!show && ww->shown) {
         ww->shown = false;
         ww->configured = false;   /* the new role objects get their own first configure */
+        pace_drain(ww);   /* may let go of the lock: the window is already marked hidden, nothing commits meanwhile */
         if (ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
         /* xdg requires re-creating the role objects to map again */
         if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
@@ -889,6 +1052,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->xdg) xdg_surface_destroy(ww->xdg);
     if (ww->fscale) wp_fractional_scale_v1_destroy(ww->fscale);
     if (ww->viewport) wp_viewport_destroy(ww->viewport);
+    pace_detach(ww);
     if (ww->surface) wl_surface_destroy(ww->surface);
     if (ww->bg) wl_buffer_destroy(ww->bg);
     /* in-flight events (configure_current) see a dead window: nothing left to use */
@@ -1925,6 +2089,8 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, xdg_activation_v1_interface.name)) wl.activation = BIND(xdg_activation_v1_interface, 1);
     else if (!strcmp(iface, wl_output_interface.name)) add_output(BIND(wl_output_interface, 4));
     else if (!strcmp(iface, wp_presentation_interface.name)) { wl.presentation = BIND(wp_presentation_interface, 1); wp_presentation_add_listener(wl.presentation, &pres_listener, NULL); }
+    else if (!strcmp(iface, wp_fifo_manager_v1_interface.name)) wl.fifo_mgr = BIND(wp_fifo_manager_v1_interface, 1);
+    else if (!strcmp(iface, wp_commit_timing_manager_v1_interface.name)) wl.timing_mgr = BIND(wp_commit_timing_manager_v1_interface, 1);
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {}
@@ -1970,6 +2136,15 @@ static void wl_init(void)
     wl.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     const char *tear = getenv("TITANIA_ALLOW_TEARING");
     wl.allow_tearing = wl.tearing_mgr && tear && *tear && strcmp(tear, "0") != 0;
+    /* TITANIA_COMMIT_PACING: fifo (fifo-v1 barriers), time (commit-timing-v1 timestamps), both, track
+     * (neither, only the bookkeeping: the baseline for measurements). Unset or anything else: off,
+     * GDI frames are committed as they come. */
+    if (const char *pc = getenv("TITANIA_COMMIT_PACING")) {
+        if (!strcmp(pc, "fifo")) wl.pace_modes = TT_PACE_FIFO;
+        else if (!strcmp(pc, "time")) wl.pace_modes = TT_PACE_TIME;
+        else if (!strcmp(pc, "both")) wl.pace_modes = TT_PACE_FIFO | TT_PACE_TIME;
+        else if (!strcmp(pc, "track")) wl.pace_track = true;
+    }
     wl.ok = true;
     /* Windows code assumes the primary monitor is the first one */
     for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }

@@ -1882,6 +1882,25 @@ static WINAPI int tt_TitaniaWlTestFrames(HWND h, int x, int y, DWORD *px, RECT *
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
     return w && w->wl ? tt_wl_test_frames(w->wl, x, y, (uint32_t *)px, damage, max) : -1;
 }
+/* test hook: commit pacing (wayland.cpp tt_wl_test_pace). h NULL: the pacing logic alone on the
+ * caller's state (a zeroed tt_pace): op 0 a commit, in = { now, period, next vblank, anchored,
+ * modes }, out = { wait, timestamp, epoch, outstanding, commits, waits }; op 1 feedback, in =
+ * { epoch, presented }, out the same. */
+static WINAPI int tt_TitaniaWlTestPace(HWND h, int op, LONGLONG *out, int max, void *state, const LONGLONG *in)
+{
+    if (!test_hooks_on()) return -1;
+    if (!h) {
+        tt_pace *p = (tt_pace *)state;
+        if (!p || !in || !out || max < 6 || (op != 0 && op != 1)) return -1;
+        tt_pace_plan plan = {};
+        if (op == 0) tt_pace_commit(p, in[0], in[1], in[2], in[3] != 0, (unsigned)in[4], &plan);
+        else tt_pace_resolved(p, (uint32_t)in[0], in[1] != 0);
+        out[0] = plan.wait; out[1] = plan.target_ns; out[2] = op == 0 ? plan.epoch : p->epoch; out[3] = p->outstanding; out[4] = (LONGLONG)p->commits; out[5] = (LONGLONG)p->waits;
+        return 6;
+    }
+    tt_window *w = tt_window_get(h);
+    return w && w->wl ? tt_wl_test_pace(w->wl, op, (int64_t *)out, max) : -1;
+}
 static WINAPI BOOL tt_TitaniaWlTestPointer(HWND h, int x, int y, UINT button, BOOL down, UINT serial)
 {
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
@@ -4251,7 +4270,7 @@ static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
 TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
-    TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab))
+    TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),

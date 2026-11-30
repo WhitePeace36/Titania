@@ -381,7 +381,8 @@ suspend for the tests; `TITANIA_TICK_START_MS` shifts the interrupt time (tick w
 | `idle-inhibit-unstable-v1` | `SetThreadExecutionState` (no screen blanking in games) | no | screen may blank |
 | `xdg-activation-v1` | bound for focus requests (token plumbing on roadmap) | no | — |
 | `presentation-time` | vblank timing per output (`src/vblank.cpp`): feedback on every commit Titania makes and chained on the content surface anchors a vblank grid that `DwmFlush`, `DwmGetCompositionTimingInfo`, `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` use; swapchain pacing itself is Mesa's | no | grid of the `wl_output` mode's refresh on CLOCK_MONOTONIC |
-| `fifo-v1`, `commit-timing-v1`, `color-management-v1`, `linux-drm-syncobj-v1` | frame pacing, HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Titania passes the swapchain straight through and doesn't hide HDR extensions |
+| `fifo-v1`, `commit-timing-v1` | swapchain pacing is **Mesa's Vulkan WSI** (FIFO present mode: barriers, and timestamps for `VK_EXT_present_timing`), see "Frame pacing" in §8; Titania's own use is opt-in (`TITANIA_COMMIT_PACING`) for GDI frames on the toplevel surface, never on the content surface a WSI may own (one object per surface) | no | GDI frames are committed as they come (the default anyway) |
+| `color-management-v1`, `linux-drm-syncobj-v1` | HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Titania passes the swapchain straight through and doesn't hide HDR extensions |
 | `text-input-unstable-v3` | IME composition (imm32, `WM_IME_*`) | no | committed text only through the keyboard; no composition |
 | `kde_output_order_v1` | primary monitor (KDE only, see §14) | no | first advertised output is primary |
 
@@ -421,6 +422,69 @@ support matrix for KWin, Mutter and wlroots is part of the audit requested in
   as "feature unavailable". `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` follow
   the monitor's vblank grid from `wp_presentation` feedback (`src/vblank.cpp`; scan lines from the
   EDID timing, else a CVT reduced-blanking estimate). DXGI's `WaitForVBlank` is DXVK's own.
+
+### Frame pacing: who uses `fifo-v1`, `commit-timing-v1` and `VK_EXT_present_timing`
+
+Audit of 2026-11-30 (Mesa 26.3.1 source, `wayland-info` and `vulkaninfo` on private compositors;
+no game was run for it and no protocol trace taken):
+
+| | Weston 15.0.1 (headless) | KWin 6.8.3 `--virtual` |
+|---|---|---|
+| `wp_fifo_manager_v1` | v1 | v1 |
+| `wp_commit_timing_manager_v1` | v1 | **not advertised** (a real DRM session was not checked) |
+| `wp_presentation` | v2, CLOCK_MONOTONIC_RAW | v2, CLOCK_MONOTONIC |
+| RADV `presentAtAbsoluteTimeSupported` | yes | **no** (Mesa: commit-timing and fifo) |
+
+- **Mesa's Wayland WSI** binds both protocols by itself (`MESA_VK_WSI_DEBUG=nowlts` turns the
+  timestamps off) and creates one `wp_fifo_v1` and, with `wp_presentation`, one `wp_commit_timer_v1`
+  per swapchain surface. Only `VK_PRESENT_MODE_FIFO_KHR` uses them: `set_barrier` + `wait_barrier`
+  per present, plus a timestamp with commit-timing; without fifo-v1 it throttles on frame callbacks.
+  MAILBOX and IMMEDIATE use neither. Mesa's EGL uses neither at all.
+- **`VK_EXT_present_timing`**: RADV exposes it (lavapipe does not). Stage queries
+  (`IMAGE_FIRST_PIXEL_OUT`, `QUEUE_OPERATIONS_END`) need only `wp_presentation`; presenting at an
+  absolute time needs commit-timing and fifo, so it works on Weston and not on KWin's virtual
+  backend. Relative time is never offered on Wayland.
+- **Titania hides none of it**: `hidden_ext` in `src/vulkan.cpp` does not list `VK_EXT_present_timing`,
+  `VK_KHR_present_id(2)`, `VK_KHR_present_wait(2)`, swapchain-maintenance1 or calibrated timestamps,
+  and the generated thunks forward the four present-timing commands (plain forwards on x86-64,
+  converting thunks on i386, the latter not exercised at run time yet). Titania creates no fifo or
+  commit-timer object on the content surface. One gap: a `vkQueuePresentKHR` that mixes a
+  cross-process swapchain with local ones re-presents the local ones without their `pNext` chain
+  (present timing, present id, present mode are lost for that call).
+- **DXVK 3.2** uses the extension by default (`dxvk.enablePresentTiming`): timing feedback for frame
+  statistics in FIFO modes, and target-time presents only under a frame-rate limit below the refresh
+  rate when absolute time is supported; otherwise `present_wait` and its sleep-based limiter.
+  **VKD3D-Proton 3.1** references the extension and has a frame-rate limiter with a CPU fallback
+  (`VKD3D_FRAME_RATE`); its exact conditions were not verified (release binaries, no source here).
+- Titania has no frame limiter of its own (the D3D layers bring theirs), so there is nothing to
+  move onto timestamps there.
+
+**GDI frames (`src/pace.cpp`, opt-in).** `TITANIA_COMMIT_PACING=fifo|time|both` lets a GDI frame
+that looks like a new animation frame (half a refresh period or more after the commit before, one
+or two commits not presented yet) queue behind its predecessor instead of replacing it: a
+`wait_barrier`, and/or a timestamp half a period before the vblank after the predecessor's on
+`src/vblank.cpp`'s grid (only once feedback anchored it; converted to the compositor's clock).
+Flushes in quick succession, a third frame behind a queue, a window on no output and four periods
+of silence stay unconstrained. Each paced commit has its own `wp_presentation` feedback. Hiding
+the window first waits for queued commits (the unmapping commit queues behind them, and a new
+`xdg_surface` on a surface that still has a buffer is a protocol error).
+
+It is **off by default** because the measurements do not justify it: a 144 Hz GDI animation with
+a timer that is up to 0.4 periods early or late, last 256 of 600 frames, four alternated runs on a
+loaded machine (`pace.exe measure`, `TITANIA_COMMIT_PACING=track` as the baseline):
+
+| headless Weston 144 Hz | frames dropped | refreshes that repeated a frame | commit-to-light |
+|---|---|---|---|
+| unpaced | 17-50 (mean 30) | 12-24 | 1.22 periods |
+| `fifo` | 3-14 (mean 9) | 0-6 | 1.70 periods |
+| `time` | 13-28 (mean 20) | 12-16 | 1.25 periods |
+| `both` | 8-43 (mean 21) | 2-32 | 1.81 periods |
+
+On KWin's virtual backend (fifo only) nothing was gained: 6-22 dropped unpaced, 14-18 with
+`fifo`, at 0.99 against 1.32 periods of latency. In the quietest runs of an earlier series the same
+animation lost no frame in any mode. Both test compositors are poor stand-ins for a display (headless Weston
+re-phases its refresh to the client when idle, KWin's virtual output stalls for 20 periods and
+more); the figures on a real output are still to be measured.
 
 ### OpenGL (`src/opengl.cpp`, `gen/gen_opengl.py`)
 

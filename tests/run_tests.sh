@@ -254,6 +254,7 @@ rm -rf "$HIDDIR"
 DRMDIR=$(mktemp -d)
 run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" sh -c "python3 -I ../../tests/fake_drm.py $DRMDIR >/dev/null && env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_DRM_ROOT=$DRMDIR ../titania display.exe"
 run "dwm (vblank timing headless: DwmFlush, DwmGetCompositionTimingInfo, D3DKMTGetScanLine/WaitForVerticalBlankEvent, injected feedback)" "DWM OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
+run "pace (commit pacing of GDI frames: the queueing logic on synthetic times, hook misuse, a window without a compositor)" "PACE OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe"
 rm -rf "$DRMDIR"
 # a real kernel HID device through /dev/uhid (HIDIOC* feature/input/output reports); needs access to
 # /dev/uhid and to the hidraw node it makes (setup in tests/uhid_dev.py)
@@ -445,6 +446,13 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
     WPID=$!; sleep 2
     if kill -0 $WPID 2>/dev/null; then
         run "dwm on Weston at 144 Hz (presentation feedback anchors the vblank grid)" "DWM WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe wayland 144
+        # commit pacing of GDI frames (TITANIA_COMMIT_PACING): off by default, fifo-v1 barriers, commit-timing-v1
+        # timestamps, both, and only the bookkeeping; each uses what the compositor has (Weston 15: both protocols)
+        run "pace off by default on Weston at 144 Hz (no protocol objects, no bookkeeping)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe wayland 144 off
+        run "pace with TITANIA_COMMIT_PACING=fifo (GDI frames queue behind each other; hide/resize/destroy with a queued frame)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=fifo ../titania pace.exe wayland 144 fifo
+        run "pace with TITANIA_COMMIT_PACING=time" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=time ../titania pace.exe wayland 144 time
+        run "pace with TITANIA_COMMIT_PACING=both" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=both ../titania pace.exe wayland 144 both
+        run "pace with TITANIA_COMMIT_PACING=track (nothing asked of the compositor)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=track ../titania pace.exe wayland 144 none
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else skip "dwm on Weston at 144 Hz" "weston failed to start"; fi
 fi
@@ -458,6 +466,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "dwm on KWin with two outputs (a vblank grid per VidPn source)" "DWM MULTI OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe multi
+        run "pace on KWin with TITANIA_COMMIT_PACING=both (fifo-v1; no commit-timing-v1 on the virtual backend)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=both ../titania pace.exe wayland 60 both
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "dwm on KWin with two outputs" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
