@@ -1502,8 +1502,11 @@ static WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
     }
     pixman_region32_t g; bool have = false;
     pixman_region32_init(&g);
-    if (rgn) have = tt_gdi_region_get((HANDLE)rgn, &g);
-    else if (r) { if (r->right > r->left && r->bottom > r->top) pixman_region32_init_rect(&g, r->left, r->top, (unsigned)(r->right - r->left), (unsigned)(r->bottom - r->top)); have = true; }
+    if (rgn) {
+        /* a handle that is no region fails; it does not mean the whole window as NULL does */
+        if (!tt_gdi_region_get((HANDLE)rgn, &g)) { pixman_region32_fini(&g); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        have = true;
+    } else if (r) { if (r->right > r->left && r->bottom > r->top) pixman_region32_init_rect(&g, r->left, r->top, (unsigned)(r->right - r->left), (unsigned)(r->bottom - r->top)); have = true; }
     if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_)) {
         if (!have || pixman_region32_not_empty(&g)) redraw_locked(w, have ? &g : nullptr, f);
     }

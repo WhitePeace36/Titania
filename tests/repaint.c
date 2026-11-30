@@ -285,6 +285,19 @@ static void test_update_region(void)
     SetLastError(0);
     CHECK(!GetUpdateRect((HWND)0xdead0, &u, FALSE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     CHECK(GetUpdateRgn(top, (HRGN)0xdead0, FALSE) == ERROR);
+    /* RedrawWindow/InvalidateRgn/ValidateRgn with a handle that is no region: FALSE and nothing changes
+     * (Wine's NtUserRedrawWindow fails when it cannot read the region; ReactOS also sets
+     * ERROR_INVALID_HANDLE). Bug: the bad handle counted as NULL, the whole window */
+    ValidateRect(top, NULL);
+    HBRUSH notrgn = CreateSolidBrush(0);
+    SetLastError(0);
+    CHECK(!RedrawWindow(top, NULL, (HRGN)0xdead0, RDW_INVALIDATE | RDW_ERASE) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!GetUpdateRect(top, NULL, FALSE));
+    CHECK(!InvalidateRgn(top, (HRGN)notrgn, TRUE) && !GetUpdateRect(top, NULL, FALSE));
+    InvalidateRect(top, NULL, FALSE);
+    CHECK(!ValidateRgn(top, (HRGN)0xdead0) && GetUpdateRect(top, NULL, FALSE));
+    ValidateRect(top, NULL);
+    DeleteObject(notrgn);
     CHECK(!ValidateRect((HWND)0xdead0, NULL));
 
     /* WS_CLIPCHILDREN: the parent's erase and paint leave the child alone; without it they cover the
