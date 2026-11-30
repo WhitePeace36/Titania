@@ -650,6 +650,14 @@ int main(int argc, char **argv)
     CHECK(GetFileAttributesW(L"ke_dir\\hard.txt") != INVALID_FILE_ATTRIBUTES);
     CHECK(CreateSymbolicLinkW(L"ke_dir\\sym.txt", L"b.dat", 0));
     CHECK(GetFileAttributesW(L"ke_dir\\sym.txt") != INVALID_FILE_ATTRIBUTES);
+    /* NULL names: ERROR_INVALID_PARAMETER. Bug: CreateSymbolicLinkW crashed on a NULL target (Microsoft's
+     * msvcp140 passes one through from std::experimental::filesystem's _Symlink) */
+    SetLastError(0);
+    CHECK(!CreateSymbolicLinkW(L"ke_dir\\sym2.txt", NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!CreateSymbolicLinkW(NULL, L"b.dat", 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!CreateHardLinkW(L"ke_dir\\hard2.txt", NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!CreateHardLinkW(NULL, L"ke_dir\\a.txt", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetFileAttributesW(L"ke_dir\\sym2.txt") == INVALID_FILE_ATTRIBUTES);
     DeleteFileA("ke_dir\\a.txt"); DeleteFileA("ke_dir\\b.dat"); DeleteFileA("ke_dir\\hard.txt"); DeleteFileA("ke_dir\\sym.txt"); RemoveDirectoryA("ke_dir");
 
     /* process memory: own buffers, faults reported, writes into read-only pages allowed */

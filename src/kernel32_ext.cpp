@@ -222,6 +222,7 @@ static char *w2unix(const WCHAR *w) { char *u = tt_w2u(w, -1); char *x = tt_win_
 static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
 {
     (void)sa;
+    if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     char *l = w2unix(link), *t = w2unix(target);
     int r = ::link(t, l), e = errno;
     free(l); free(t);
@@ -236,6 +237,7 @@ static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void
 static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *target, DWORD flags)
 {
     (void)flags;   /* SYMBOLIC_LINK_FLAG_DIRECTORY: POSIX symlinks are untyped */
+    if (!link || !target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
     char *l = w2unix(link), *t;
     char *tu = tt_w2u(target, -1);
     bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
