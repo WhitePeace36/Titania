@@ -416,6 +416,18 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base,
     if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
+    if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
+        /* Placeholders: reserved with MEM_RESERVE | MEM_RESERVE_PLACEHOLDER and PAGE_NOACCESS, replaced at their
+         * address with MEM_RESERVE [| MEM_COMMIT] | MEM_REPLACE_PLACEHOLDER; other combinations are invalid.
+         * Titania has no placeholders yet (splitting, replacing, preserving on unmap). Bug: the flags were
+         * passed on and the caller got an ordinary reservation that it could neither split nor replace;
+         * a clean failure lets programs take their path for systems without placeholders. */
+        bool reserve = type & 0x40000, replace = type & 0x4000;
+        if (reserve == replace || !(type & MEM_RESERVE_)) return ST_INVALID_PARAMETER;
+        if (reserve && ((type & MEM_COMMIT_) || prot != 1 /* PAGE_NOACCESS */)) return ST_INVALID_PARAMETER;
+        if (replace && !*base) return ST_INVALID_PARAMETER;
+        return ST_NOT_SUPPORTED;
+    }
     return alloc_ex(base, size, type, prot, req);
 }
 /* MAP_PROCESS (1): resident in the working set; MAP_SYSTEM (2) needs a privilege programs lack */

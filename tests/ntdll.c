@@ -530,6 +530,28 @@ static void test_sections(void)
     if (v) UnmapViewOfFile(v);
     CloseHandle(s); CloseHandle(f);
 
+    /* VirtualAlloc2 placeholders. Bug: MEM_RESERVE_PLACEHOLDER was passed through as an ordinary reservation,
+     * which could then neither be split (VirtualFree MEM_PRESERVE_PLACEHOLDER) nor replaced. The invalid
+     * combinations fail as on Windows; the valid one must give a working placeholder or fail cleanly. */
+    {
+        void *ph;
+        SetLastError(0xdeadbeef); ph = pVirtualAlloc2(NULL, NULL, 0x20000, MEM_RESERVE | 0x40000 /* MEM_RESERVE_PLACEHOLDER */, PAGE_READWRITE, NULL, 0);
+        CHECK(!ph && GetLastError() == ERROR_INVALID_PARAMETER);                              /* a placeholder is PAGE_NOACCESS */
+        SetLastError(0xdeadbeef); ph = pVirtualAlloc2(NULL, NULL, 0x20000, MEM_RESERVE | MEM_COMMIT | 0x40000, PAGE_NOACCESS, NULL, 0);
+        CHECK(!ph && GetLastError() == ERROR_INVALID_PARAMETER);                              /* and never committed */
+        SetLastError(0xdeadbeef); ph = pVirtualAlloc2(NULL, NULL, 0x20000, 0x40000, PAGE_NOACCESS, NULL, 0);
+        CHECK(!ph && GetLastError() == ERROR_INVALID_PARAMETER);                              /* needs MEM_RESERVE */
+        SetLastError(0xdeadbeef); ph = pVirtualAlloc2(NULL, NULL, 0x20000, MEM_RESERVE | MEM_COMMIT | 0x4000 /* MEM_REPLACE_PLACEHOLDER */, PAGE_READWRITE, NULL, 0);
+        CHECK(!ph && GetLastError() == ERROR_INVALID_PARAMETER);                              /* replacing needs the placeholder's address */
+        SetLastError(0xdeadbeef); ph = pVirtualAlloc2(NULL, NULL, 0x20000, MEM_RESERVE | 0x40000, PAGE_NOACCESS, NULL, 0);
+        if (ph) {   /* then it is a real placeholder: split in two, replace the first half */
+            CHECK(VirtualFree(ph, 0x10000, MEM_RELEASE | 2 /* MEM_PRESERVE_PLACEHOLDER */));
+            void *r = pVirtualAlloc2(NULL, ph, 0x10000, MEM_RESERVE | MEM_COMMIT | 0x4000, PAGE_READWRITE, NULL, 0);
+            CHECK(r == ph);
+            if (r == ph) *(char *)r = 1;
+            VirtualFree(ph, 0, MEM_RELEASE); VirtualFree((char *)ph + 0x10000, 0, MEM_RELEASE);
+        } else CHECK(GetLastError() != 0xdeadbeef && GetLastError() != 0);
+    }
     /* NtAllocateVirtualMemoryEx / VirtualAlloc2: range and alignment */
     void *a = NULL; SIZE_T as = 0x5000;
     CHECK(pNtAllocateVirtualMemoryEx(self, &a, &as, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, NULL, 0) == 0 && a && as == 0x5000);
