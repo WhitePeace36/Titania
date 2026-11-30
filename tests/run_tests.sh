@@ -317,6 +317,7 @@ run "wlhints (GetCursorPos/SetCursorPos/ClipCursor: clamping, WM_MOUSEMOVE, no r
 run "dpi (awareness contexts: process/thread/window, SetParent mixing, per-DPI metrics and frames, monitor DPI, points)" "DPI OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi.exe
 run "dpi manifest <dpiAwareness> list (PerMonitorV2 wins over dpiAware; set before the program runs)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_pm.exe pm
 run "dpi manifest <dpiAware> only (system aware)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_sys.exe sys
+run "msgqueue (GetQueueStatus, PM_QS_* and hWnd filters, posted/input/paint/timer order, MsgWaitForMultipleObjectsEx, WaitMessage)" "MSGQUEUE OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania msgqueue.exe
 run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected)" "XWINDOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania xwindow.exe
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe
 run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_SETCURSOR/WM_MOUSEACTIVATE/WM_PARENTNOTIFY, double clicks, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
