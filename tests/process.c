@@ -11,6 +11,7 @@ static WCHAR self[MAX_PATH];
 
 static void out(const char *s) { DWORD n; WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, lstrlenA(s), &n, NULL); }
 static DWORD WINAPI chatter(void *p) { (void)p; for (;;) { out("W"); Sleep(2); } }
+static DWORD WINAPI fill_stderr(void *p) { (void)p; static char b[4096]; DWORD n; memset(b, 'e', sizeof b); for (;;) WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, sizeof b, &n, NULL); }
 static DWORD WINAPI late_worker(void *p) { (void)p; Sleep(300); out("[worker done]"); return 42; }
 
 static int child(int argc, wchar_t **argv)
@@ -50,6 +51,14 @@ static int child(int argc, wchar_t **argv)
         if (!m) return 98;
         ((void (*)(void))GetProcAddress(m, "start_worker"))();
         ExitProcess(10);
+    }
+    if (!wcscmp(mode, L"detachhang")) {   /* a detach that never returns, with stderr a full pipe */
+        SetEnvironmentVariableA("TT_UNLOAD_REPORT", "1");
+        SetEnvironmentVariableA("TT_UNLOAD_HANG", "1");
+        if (!LoadLibraryA("unload_dll.dll")) return 98;
+        CreateThread(NULL, 0, fill_stderr, NULL, 0, NULL);
+        Sleep(500);   /* the pipe (64 KiB) is full by now: further writes to stderr block */
+        ExitProcess(11);
     }
     if (!wcscmp(mode, L"mainexit")) {   /* ExitThread on the main thread while another thread runs */
         CreateThread(NULL, 0, late_worker, NULL, 0, NULL);
@@ -151,6 +160,30 @@ int wmain(int argc, wchar_t **argv)
         CHECK(strstr(o, "[join 0 code 10 mutex 0x80]") != NULL);
         CHECK(took < 4000);   /* not the 5 s watchdog */
         if (!strstr(o, "[join 0 code 10 mutex 0x80]") || took >= 4000) printf("detachjoin child (%lu ms, code %lu) said: %s\n", took, c, o);
+    }
+    /* bug (same game): when DLL_PROCESS_DETACH never returns, the 5 s watchdog must end the process
+     * whatever the stopped threads hold; it wrote its message to stderr first and so hung for good
+     * when stderr was a pipe nobody reads (a launcher's) */
+    {
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE ord, owr, erd, ewr; PROCESS_INFORMATION hp;
+        CHECK(CreatePipe(&ord, &owr, &sa, 0) && CreatePipe(&erd, &ewr, &sa, 0));
+        SetHandleInformation(ord, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(erd, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si = { sizeof si }; si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = owr; si.hStdError = ewr;
+        DWORD t0 = GetTickCount();
+        CHECK(spawn(L"detachhang", 0, NULL, NULL, &si, &hp));
+        CloseHandle(owr); CloseHandle(ewr);
+        DWORD w = WaitForSingleObject(hp.hProcess, 15000), took = GetTickCount() - t0, c = 0;
+        CHECK(w == WAIT_OBJECT_0);
+        CHECK(took < 9000);
+        CHECK(GetExitCodeProcess(hp.hProcess, &c) && c == 11);
+        char o[256]; DWORD got = 0, r;
+        while (got < sizeof o - 1 && PeekNamedPipe(ord, NULL, 0, NULL, &r, NULL) && r && ReadFile(ord, o + got, sizeof o - 1 - got, &r, NULL) && r) got += r;
+        o[got] = 0;
+        CHECK(strstr(o, "[dll detach hang]") != NULL);
+        if (w != WAIT_OBJECT_0 || c != 11) { printf("detachhang child: wait %lu after %lu ms, code %lu, said: %s\n", w, took, c, o); TerminateProcess(hp.hProcess, 1); }
+        CloseHandle(hp.hThread); CloseHandle(hp.hProcess); CloseHandle(ord); CloseHandle(erd);
     }
     /* bug: ExitThread on the main thread ended the process. Windows: the process lives on until its
      * last thread ends and takes that thread's exit code */

@@ -41,6 +41,7 @@ tt_thread *tt_threads;
 pthread_mutex_t tt_threads_lock = PTHREAD_MUTEX_INITIALIZER;
 extern char *tt_dll_path;
 
+static int tt_log_fd(void);
 void tt_log(const char *fmt, ...)
 {
     char buf[2048];
@@ -53,9 +54,14 @@ void tt_log(const char *fmt, ...)
     int m = snprintf(out, sizeof out, "[titania:%d] %s", (int)syscall(SYS_gettid), buf);
     /* TITANIA_LOG=<file>: every Titania process appends there, including children whose stderr
      * was redirected (the fd is opened once; O_APPEND keeps lines whole across processes) */
-    static int log_fd = -2;
-    if (log_fd == -2) { const char *p = getenv("TITANIA_LOG"); log_fd = p && *p ? open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1; }
+    int log_fd = tt_log_fd();
     if (write(log_fd >= 0 ? log_fd : 2, out, m) < 0) {}
+}
+static int log_fd_cached = -2;
+static int tt_log_fd(void)
+{
+    if (log_fd_cached == -2) { const char *p = getenv("TITANIA_LOG"); log_fd_cached = p && *p ? open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1; }
+    return log_fd_cached;
 }
 
 void tt_milestone(int kind, const char *what)
@@ -1103,10 +1109,26 @@ static UINT shutdown_code;
 static void shutdown_watchdog(int sig)
 {
     (void)sig;
-    static const char msg[] = "titania: ExitProcess: DLL_PROCESS_DETACH did not finish within 5 s, ending the process\n";
-    if (write(2, msg, sizeof msg - 1) < 0) { /* nothing to do */ }
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, shutdown_code);
-    _exit((int)shutdown_code);
+    /* the message must not block the exit: TITANIA_LOG (a file) or stderr when it is a file, else a
+     * non-blocking reopen of stderr (a pipe nobody reads, a stopped terminal: the line is dropped) */
+    static const char msg[] = "titania: ExitProcess: DLL_PROCESS_DETACH did not finish within 5 s, ending the process\n";
+    int fd = log_fd_cached >= 0 ? log_fd_cached : -1;
+    struct stat st;
+    if (fd < 0 && fstat(2, &st) == 0) fd = S_ISREG(st.st_mode) ? 2 : open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (fd >= 0 && write(fd, msg, sizeof msg - 1) < 0) { /* dropped */ }
+    syscall(SYS_exit_group, (int)shutdown_code);
+}
+static void shutdown_watchdog_arm(void)
+{
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_handler = shutdown_watchdog;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGALRM, &sa, NULL);
+    sigset_t alrm; sigemptyset(&alrm); sigaddset(&alrm, SIGALRM);
+    pthread_sigmask(SIG_UNBLOCK, &alrm, NULL);   /* at least the shutdown thread takes it */
+    (void)tt_log_fd();   /* opened now: the handler only reads it */
+    alarm(5);
 }
 void __attribute__((noreturn)) tt_process_shutdown(UINT code)
 {
@@ -1117,8 +1139,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     }
     TT_TRACE("process shutdown, exit code %u\n", code);
     shutdown_code = code;
-    signal(SIGALRM, shutdown_watchdog);
-    alarm(5);
+    shutdown_watchdog_arm();
     pthread_mutex_lock(&tt_loader_lock);
     {   /* stop the other threads; the list lock keeps them listed (and allocated) meanwhile */
         tt_thread *self = tt_current();
