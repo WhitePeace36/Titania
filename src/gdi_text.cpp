@@ -1172,7 +1172,12 @@ void build_enum_list()
         enum_family &fam = enum_families[it->second];
         for (enum_face &f : fam.faces) if (lower(f.style) == lower(style)) return;   /* the same style twice (.ttf and .otf) */
         enum_face f;
-        f.style = style; f.full = full; f.lfull = lower(full); f.path = path; f.index = index; f.weight = weight; f.italic = italic;
+        /* the regular face's full name is the family name, as with Windows' fonts ("Arial", not "Arial
+         * Regular"): programs look a family up by EnumFontFamilies and compare elfFullName with the name
+         * they asked for (4Classic drew no text at all when Noto Sans reported "Noto Sans Regular") */
+        std::string ls = lower(style);
+        bool regular = ls == "regular" || ls == "normal" || ls == "book" || ls == "roman" || ls == "standard" || ls.empty();
+        f.style = style; f.full = regular ? family : full; f.lfull = lower(f.full); f.path = path; f.index = index; f.weight = weight; f.italic = italic;
         fam.faces.push_back(f);
     };
     for (const private_font &p : private_fonts) {

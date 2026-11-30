@@ -421,6 +421,111 @@ static void test_enum(void)
     DeleteDC(dc);
 }
 
+/* 4Classic's check that its font exists: GetTextFaceA of the selected font, then EnumFontFamiliesA with that
+ * name; the callback accepts the font only when elfFullName equals the name. Bug: the regular face of an
+ * installed family reported its name ID 4 ("Noto Sans Regular"), the game found no font and drew no text
+ * at all. Windows' regular faces report the family name ("Arial"). */
+struct fullname_ctx { const char *want; int calls, matched; };
+static int CALLBACK fullname_cb(const LOGFONTA *lf, const TEXTMETRICA *tm, DWORD type, LPARAM l)
+{
+    struct fullname_ctx *c = (struct fullname_ctx *)l;
+    const ENUMLOGFONTA *e = (const ENUMLOGFONTA *)lf;
+    (void)tm; (void)type;
+    c->calls++;
+    if (!lstrcmpiA((const char *)e->elfFullName, c->want)) { c->matched = 1; return 0; }
+    return 1;
+}
+static void test_enum_fullname(void)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    static const WCHAR *const faces[] = { L"2002L" /* not installed: realized with a fallback */, L"Arial", L"Courier New", L"Times New Roman", L"Tahoma" };
+    for (int i = 0; i < 5; i++) {
+        HFONT f = font(-12, FW_NORMAL, FALSE, faces[i]), old = SelectObject(dc, f);
+        char name[64] = "";
+        CHECK(GetTextFaceA(dc, sizeof name, name) > 0);
+        struct fullname_ctx c = { name, 0, 0 };
+        CHECK(EnumFontFamiliesA(dc, name, (FONTENUMPROCA)fullname_cb, (LPARAM)&c) == 0);
+        if (!c.matched) printf("  face %ls -> \"%s\": no enumerated face with that full name (%d entries)\n", faces[i], name, c.calls);
+        CHECK(c.calls > 0 && c.matched);
+        SelectObject(dc, old); DeleteObject(f);
+    }
+    /* the realized family of Arial under its own (installed) name: its regular face's full name is the family */
+    WCHAR fam[64], style[64]; realized(L"Arial", FW_NORMAL, fam, style);
+    int n = enum_ex(dc, fam, ANSI_CHARSET, &elog, &(int){0});
+    int regular = 0;
+    for (int i = 0; i < n && i < 256; i++)
+        if (!lstrcmpiW(elog.elf[i].elfStyle, L"Regular")) { regular++; CHECK(!lstrcmpW(elog.elf[i].elfFullName, fam)); }
+    CHECK(regular == 1);
+    DeleteDC(dc);
+}
+
+/* ------------------------------------------------------------------ text pixels */
+
+/* ExtTextOut/TextOut/DrawText (W and A) put glyph pixels into a DIB section, inside the text's extent;
+ * every quality, after the font was realized and measured before, and with a font recreated per call */
+static int ink(const DWORD *px, int w, int x0, int y0, int x1, int y1, DWORD bg)
+{
+    int n = 0;
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) if ((px[y * w + x] & 0xFFFFFF) != bg) n++;
+    return n;
+}
+static void test_text_pixels(void)
+{
+    static const int qualities[] = { DEFAULT_QUALITY, ANTIALIASED_QUALITY, NONANTIALIASED_QUALITY, CLEARTYPE_QUALITY };
+    static const WCHAR *const faces[] = { L"Arial", L"2002L", L"MS Sans Serif", L"Courier New" };
+    DWORD *px; HDC dc = dib_dc(256, 64, &px);
+    for (int fi = 0; fi < 4; fi++)
+        for (int q = 0; q < 4; q++)
+            for (int pass = 0; pass < 2; pass++) {   /* pass 1: the faces are cached */
+                for (int i = 0; i < 256 * 64; i++) px[i] = 0xFFFFFF;
+                HFONT f = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, qualities[q], 0, faces[fi]), old = SelectObject(dc, f);
+                SetBkMode(dc, TRANSPARENT); SetTextColor(dc, 0);
+                SIZE sz; CHECK(GetTextExtentPoint32W(dc, L"Login", 5, &sz) && sz.cx > 10 && sz.cy > 8);
+                CHECK(ExtTextOutW(dc, 4, 4, 0, NULL, L"Login", 5, NULL));
+                CHECK(TextOutA(dc, 4, 24, "Password:", 9));
+                RECT r = { 120, 4, 250, 60 };
+                CHECK(DrawTextA(dc, "Set up account", -1, &r, DT_SINGLELINE | DT_CENTER));
+                GdiFlush();
+                int a = ink(px, 256, 4, 4, 4 + sz.cx, 4 + sz.cy, 0xFFFFFF), b = ink(px, 256, 4, 24, 110, 44, 0xFFFFFF), c = ink(px, 256, 120, 4, 250, 30, 0xFFFFFF);
+                if (a < 20 || b < 20 || c < 20) printf("  %ls quality %d pass %d: ink %d %d %d\n", faces[fi], qualities[q], pass, a, b, c);
+                CHECK(a >= 20 && b >= 20 && c >= 20);
+                CHECK(ink(px, 256, 4 + sz.cx + 2, 4, 118, 22, 0xFFFFFF) == 0);   /* nothing right of the extent */
+                SelectObject(dc, old); DeleteObject(f);
+            }
+    DeleteDC(dc);
+}
+
+/* GetGlyphOutline bitmaps (games upload them as font textures): the size query and the data call agree,
+ * the buffer has set bits within the format's levels, also after GGO_METRICS answered from the cache;
+ * too small a buffer fails */
+static void test_glyph_bitmaps(void)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = font(-16, FW_NORMAL, FALSE, L"Arial"), old = SelectObject(dc, f);
+    MAT2 m = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+    static const UINT fmts[] = { GGO_BITMAP, GGO_GRAY2_BITMAP, GGO_GRAY4_BITMAP, GGO_GRAY8_BITMAP };
+    static const int maxv[] = { 255, 4, 16, 64 };
+    static BYTE buf[8192];
+    for (int k = 0; k < 4; k++)
+        for (UINT ch = 'A'; ch <= 'Z'; ch += 5) {
+            GLYPHMETRICS gm0, gm, gm2;
+            CHECK(GetGlyphOutlineW(dc, ch, GGO_METRICS, &gm0, 0, NULL, &m) != GDI_ERROR);   /* fills the box cache */
+            DWORD need = GetGlyphOutlineW(dc, ch, fmts[k], &gm, 0, NULL, &m);
+            CHECK(need != GDI_ERROR && need > 0 && need < sizeof buf);
+            if (need == GDI_ERROR || need >= sizeof buf) continue;
+            memset(buf, 0xEE, sizeof buf);
+            CHECK(GetGlyphOutlineW(dc, ch, fmts[k], &gm2, need, buf, &m) == need);
+            CHECK(gm2.gmBlackBoxX == gm.gmBlackBoxX && gm2.gmBlackBoxY == gm.gmBlackBoxY && gm.gmBlackBoxX > 0 && gm.gmBlackBoxY > 4);
+            CHECK(gm.gmCellIncX == gm0.gmCellIncX);
+            int set = 0, bad = 0;
+            for (DWORD i = 0; i < need; i++) { if (buf[i]) set++; if (k && buf[i] > maxv[k]) bad++; }
+            CHECK(set > 3 && !bad);
+            CHECK(buf[need] == 0xEE);   /* nothing written past the size */
+            CHECK(GetGlyphOutlineW(dc, ch, fmts[k], &gm2, need - 1, buf, &m) == GDI_ERROR);
+        }
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+}
+
 /* ------------------------------------------------------------------ kerning, charsets */
 
 static int find_pair(const KERNINGPAIR *p, int n, WCHAR a, WCHAR b) { for (int i = 0; i < n; i++) if (p[i].wFirst == a && p[i].wSecond == b) return i; return -1; }
@@ -554,6 +659,9 @@ int main(int argc, char **argv)
     test_enum();
     test_kerning();
     test_charset();
+    test_enum_fullname();
+    test_text_pixels();
+    test_glyph_bitmaps();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);
     return fails != 0;
 }
