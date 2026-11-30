@@ -496,7 +496,9 @@ typedef struct tt_object {
     struct tt_wait_entry *wait_head, *wait_tail;   /* waiters, oldest first */
     struct tt_object *own_next, *own_prev;         /* mutexes: the owner thread's owned_mutexes list */
     union {
-        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp) */
+        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid;
+                 struct tt_share *share; DWORD access; bool posix_delete; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
+                 share: CreateFile share mode and delete state (share.cpp); access: granted FILE_* rights (0: not opened by CreateFile) */
         struct tt_event_state event;
         struct tt_mutex_state mutex;
         struct tt_sem_state sem;
@@ -632,7 +634,8 @@ extern bool tt_elevated;
 extern __thread bool tt_spawn_elevate;   /* set around CreateProcess by ShellExecute("runas") */
 /* an inherited handle: fd-backed objects arrive at fd 4 + fd_slot in the child */
 struct tt_inherit_entry {
-    uint32_t handle, type, fd_slot, flags;    /* flags: 1 overlapped, 2 append, 4 pipe server, 8 message pipe, 16 pipe end */
+    uint32_t handle, type, fd_slot, flags;    /* flags: 1 overlapped, 2 append, 4 pipe server, 8 message pipe, 16 pipe end;
+                                              0x8000: share state follows: access bits << 8, deny bits << 11 (share.cpp) */
     uint64_t a __attribute__((aligned(8))), b;   /* mapping: size, protection; process: pid (8-aligned: 32- and 64-bit processes share it) */
     uint32_t path_off, pad;                   /* file: UTF-8 unix path (0: none); pad: granted access (0: unrestricted) */
 };

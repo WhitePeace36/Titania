@@ -49,13 +49,11 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.hid) tt_hid_release(o);   /* stops the reader before the fd closes */   /* completes a pending ReadDirectoryChangesW */
         if (o->u.file.pipe) tt_pipe_release(o);
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
+        extern void tt_share_close(tt_object *o);
+        if (!o->u.file.pipe && !o->u.file.sock && !o->u.file.hid) tt_share_close(o);   /* delete on close; needs the fd */
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
         extern void tt_flocks_free(struct tt_flocks *);
         if (o->u.file.locks) tt_flocks_free(o->u.file.locks);
-        if (o->u.file.delete_on_close && o->u.file.path) {
-            if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path);
-            tt_shortcuts_changed_unix(o->u.file.path);
-        }
         free(o->u.file.path);
     } else if (o->type == TT_OBJ_FIND) {
         if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
@@ -98,11 +96,23 @@ static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
     return TRUE;
 }
 
+/* the error for a path that could not be used: a missing (or non-directory) parent is
+ * ERROR_PATH_NOT_FOUND, a missing last element ERROR_FILE_NOT_FOUND, as Windows tells them apart */
+DWORD tt_path_error(const char *unix_path, int e)
+{
+    if ((e != ENOENT && e != ENOTDIR) || !unix_path) return tt_errno_to_win(e);
+    std::string parent(unix_path);
+    size_t sl = parent.rfind('/');
+    if (sl == std::string::npos) return ERROR_FILE_NOT_FOUND;
+    parent.resize(sl ? sl : 1);
+    struct stat st;
+    return !stat(parent.c_str(), &st) && S_ISDIR(st.st_mode) ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND;
+}
+
 /* ------------------------------------------------------------------ CreateFile */
 
 static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
-    (void)share;
     if (!strcasecmp(wpath, "CONOUT$")) return tt_std_handle(1);
     if (!strcasecmp(wpath, "CONIN$")) return tt_std_handle(0);
     if (!strcasecmp(wpath, "NUL") || !strcasecmp(wpath, "\\\\.\\NUL")) {
@@ -119,40 +129,62 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
+    /* the rights the open is granted: generic rights mapped, DELETE_ON_CLOSE asks for DELETE */
+    DWORD rights = tt_file_access(acc) & ~0x100000u;
+    if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
+    if (flags & FILE_FLAG_DELETE_ON_CLOSE) rights |= 0x10000 /* DELETE */;
     char *up = tt_win_to_unix(wpath);
     int of = O_CLOEXEC;
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
     of |= (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY;
     struct stat st;
     bool existed = stat(up, &st) == 0;
+    extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share);
     if (existed && S_ISDIR(st.st_mode)) {
-        if (!(flags & FILE_FLAG_BACKUP_SEMANTICS) && wr) { free(up); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
+        /* without FILE_FLAG_BACKUP_SEMANTICS CreateFile opens non-directories only (STATUS_FILE_IS_A_DIRECTORY) */
+        if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) { free(up); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
+        if (disp == CREATE_NEW) { free(up); tt_set_last_error(ERROR_FILE_EXISTS); return INVALID_HANDLE_VALUE; }
         int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, up); o->u.file.is_dir = true; free(up);
+        o->u.file.access = rights;
+        if (DWORD e = tt_share_open(o, rights, share)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+        o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+        tt_set_last_error(disp == OPEN_ALWAYS || disp == CREATE_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
         return tt_handle_alloc(o);
     }
+    /* the file is truncated only after the share check passed (CREATE_ALWAYS on a file another
+     * handle denies writing to must leave it as it is) */
+    bool truncate = false;
     switch (disp) {
     case CREATE_NEW: of |= O_CREAT | O_EXCL; break;
-    case CREATE_ALWAYS: of |= O_CREAT | O_TRUNC; break;
+    case CREATE_ALWAYS: of |= O_CREAT; truncate = true; break;
     case OPEN_EXISTING: break;
     case OPEN_ALWAYS: of |= O_CREAT; break;
-    case TRUNCATE_EXISTING: of |= O_TRUNC; break;
+    case TRUNCATE_EXISTING: truncate = true; break;
     default: free(up); tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
-    if ((of & O_TRUNC) && (of & O_ACCMODE) == O_RDONLY) of = (of & ~O_ACCMODE) | O_RDWR;
+    if (truncate && (of & O_ACCMODE) == O_RDONLY) of = (of & ~O_ACCMODE) | O_RDWR;
+    /* DELETE_ON_CLOSE on a read-only file: STATUS_CANNOT_DELETE */
+    if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && existed && !(st.st_mode & S_IWUSR)) { free(up); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     int fd = open(up, of, 0644);
+    if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
     if (fd < 0) {
-        DWORD e = tt_errno_to_win(errno);
-        if (errno == EEXIST) e = ERROR_FILE_EXISTS;
-        if (errno == ENOENT) { char *sl = strrchr(up, '/'); if (sl) { *sl = 0; if (access(up, F_OK) != 0) e = ERROR_PATH_NOT_FOUND; } }
+        DWORD e = errno == EEXIST ? ERROR_FILE_EXISTS : tt_path_error(up, errno);
         TT_TRACE("CreateFile(%s -> %s) failed: %u\n", wpath, up, e);
         free(up);
         tt_set_last_error(e);
         return INVALID_HANDLE_VALUE;
     }
-    if (wr) tt_shortcuts_changed_unix(up);
     tt_object *o = file_obj(fd, up);
+    o->u.file.access = rights;
+    if (DWORD e = tt_share_open(o, rights, share)) {
+        TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
+        tt_object_release(o); free(up); tt_set_last_error(e); return INVALID_HANDLE_VALUE;
+    }
+    struct stat now;   /* a file this call created is empty already: no change event for it */
+    if (truncate && !fstat(fd, &now) && now.st_size && ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); free(up); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    if (wr || truncate) tt_shortcuts_changed_unix(up);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
@@ -643,7 +675,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
         *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)st.st_nlink;
-        b[20] = 0; b[21] = S_ISDIR(st.st_mode);
+        extern bool tt_share_delete_pending(tt_object *o); b[20] = tt_share_delete_pending(o.get()); b[21] = S_ISDIR(st.st_mode);
     } else if (cls == 2 && size >= 8) {    /* FileNameInfo */
         char *wp = o->u.file.path ? tt_unix_to_win(o->u.file.path) : strdup("\\");
         char *np = wp[1] == ':' ? wp + 2 : wp;
@@ -657,16 +689,58 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     } else { ok = FALSE; tt_set_last_error(ERROR_NOT_SUPPORTED); }
     return ok;
 }
+static DWORD nt_error(NTSTATUS st)
+{
+    typedef DWORD (WINAPI *conv_t)(NTSTATUS);
+    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
+    return conv(st);
+}
+/* SetFileInformationByHandle: NtSetInformationFile with the matching class (ntdll.cpp). The rename
+ * classes take a DOS path, made absolute here; a bare name renames within the file's directory. */
 static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, DWORD size)
 {
-    tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    BOOL ok = TRUE;
-    if ((cls == 4 && size < 1) || ((cls == 5 || cls == 6) && size < 8) || !buf) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-    if (cls == 4) o->u.file.delete_on_close = *(BOOLEAN *)buf;                          /* FileDispositionInfo */
-    else if (cls == 6 && !(ok = ftruncate(fd, *(LONGLONG *)buf) == 0)) tt_set_last_error(tt_errno_to_win(errno));   /* FileEndOfFileInfo */
-    else if (cls == 5) ok = TRUE;                                                       /* FileAllocationInfo */
-    return ok;
+    struct IOSB { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
+    typedef NTSTATUS (WINAPI *set_t)(HANDLE, IOSB *, void *, ULONG, int);
+    static set_t nt_set = (set_t)tt_builtin_lookup("ntdll", "NtSetInformationFile");
+    int nt;
+    switch (cls) {
+    case 0: nt = 4; break;    /* FileBasicInfo -> FileBasicInformation */
+    case 3: nt = 10; break;   /* FileRenameInfo */
+    case 4: nt = 13; break;   /* FileDispositionInfo */
+    case 5: nt = 19; break;   /* FileAllocationInfo */
+    case 6: nt = 20; break;   /* FileEndOfFileInfo */
+    case 12: nt = 43; break;  /* FileIoPriorityHintInfo */
+    case 21: nt = 64; break;  /* FileDispositionInfoEx */
+    case 22: nt = 65; break;  /* FileRenameInfoEx */
+    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    NTSTATUS st;
+    if (nt == 10 || nt == 65) {
+        const size_t P = sizeof(void *);   /* FILE_RENAME_INFO: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
+        if (size < 2 * P + 4 || *(DWORD *)((uint8_t *)buf + 2 * P) > size - (2 * P + 4)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        DWORD nl = *(DWORD *)((uint8_t *)buf + 2 * P);
+        std::u16string name((const char16_t *)((uint8_t *)buf + 2 * P + 4), nl / 2);
+        HANDLE root = *(HANDLE *)((uint8_t *)buf + P);
+        bool bare = name.find(u'\\') == std::u16string::npos && name.find(u'/') == std::u16string::npos && name.find(u':') == std::u16string::npos;
+        if (!root && name.compare(0, 4, u"\\\\?\\") == 0) name = u"\\??\\" + name.substr(4);   /* \\?\C:\x */
+        else if (!root && !bare && name.compare(0, 4, u"\\??\\") != 0) {
+            std::u16string dos = name;
+            WCHAR full[4096];
+            typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+            static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+            DWORD l = gfp((const WCHAR *)dos.c_str(), 4096, full, NULL);
+            if (!l || l >= 4096) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+            name = u"\\??\\" + std::u16string((const char16_t *)full, l);
+        }
+        std::vector<uint8_t> ri(2 * P + 4 + name.size() * 2 + 2);
+        memcpy(ri.data(), buf, 2 * P);
+        *(DWORD *)(ri.data() + 2 * P) = (DWORD)name.size() * 2;
+        memcpy(ri.data() + 2 * P + 4, name.data(), name.size() * 2);
+        st = nt_set(h, &io, ri.data(), (ULONG)ri.size(), nt);
+    } else st = nt_set(h, &io, buf, size, nt);
+    if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+    return TRUE;
 }
 static WINAPI DWORD tt_GetFinalPathNameByHandleW(HANDLE h, LPWSTR buf, DWORD n, DWORD flags)
 {
@@ -687,22 +761,31 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleW(HANDLE h, LPWSTR buf, DWORD n, 
 #define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = tt_##name##A(a); free(a); return r; }
 
 static BOOL set_err(int ok) { if (!ok) tt_set_last_error(tt_errno_to_win(errno)); return ok; }
-/* a read-only file (or a directory) cannot be deleted: Windows fails with ERROR_ACCESS_DENIED where
- * unlink would succeed (it only needs a writable directory) */
-static BOOL delete_file(const char *u)
+/* share.cpp's view of attributes and directories */
+DWORD tt_file_attributes(const struct stat *st, const char *path) { return attrs_from_stat(st, path); }
+bool tt_dir_is_empty(const char *path)
 {
-    struct stat st;
-    if (u && lstat(u, &st) == 0 && (S_ISDIR(st.st_mode) || (attrs_from_stat(&st, u) & FILE_ATTRIBUTE_READONLY))) {
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return FALSE;
-    }
-    if (!set_err(unlink(u) == 0)) return FALSE;
-    tt_shortcuts_changed_unix(u);
+    DIR *d = opendir(path);
+    if (!d) return false;
+    bool empty = true;
+    while (struct dirent *e = readdir(d)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { empty = false; break; }
+    closedir(d);
+    return empty;
+}
+/* DeleteFile and RemoveDirectory (share.cpp): a read-only file or a directory cannot be deleted
+ * (ERROR_ACCESS_DENIED where unlink would succeed: it only needs a writable directory), an open
+ * that does not share delete blocks it (ERROR_SHARING_VIOLATION), the name goes at once */
+extern DWORD tt_share_delete_path(const char *path, bool dir);
+static BOOL delete_path(const char *u, bool dir)
+{
+    if (!u || !*u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    DWORD e = tt_share_delete_path(u, dir);
+    if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
-PATH_API_A(DeleteFile, delete_file(u))
+PATH_API_A(DeleteFile, delete_path(u, false))
 PATH_API_W(DeleteFile)
-PATH_API_A(RemoveDirectory, set_err(rmdir(u) == 0))
+PATH_API_A(RemoveDirectory, delete_path(u, true))
 PATH_API_W(RemoveDirectory)
 static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa) { (void)sa; char *u = tt_win_to_unix(p); BOOL r = mkdir(u, 0755) == 0; if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno)); free(u); return r; }
 static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = tt_CreateDirectoryA(a, sa); free(a); return r; }
@@ -712,7 +795,7 @@ static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p)
 {
     char *u = tt_win_to_unix(p);
     struct stat st;
-    if (stat(u, &st) != 0) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
+    if (stat(u, &st) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
     DWORD a = attrs_from_stat(&st, u);
     free(u);
     return a;
@@ -725,7 +808,7 @@ static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a)
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *u = tt_win_to_unix(p);
     struct stat st;
-    if (!u || stat(u, &st)) { tt_set_last_error(tt_errno_to_win(u ? errno : ENOENT)); free(u); return FALSE; }
+    if (!u || stat(u, &st)) { tt_set_last_error(u ? tt_path_error(u, errno) : ERROR_FILE_NOT_FOUND); free(u); return FALSE; }
     if (a == 0x80) a = 0;
     bool dir = S_ISDIR(st.st_mode);
     /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
@@ -751,7 +834,7 @@ static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBU
 {
     (void)lvl;
     char *u = tt_win_to_unix(p); struct stat st;
-    if (stat(u, &st) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
+    if (stat(u, &st) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u); free(u);
     unix_to_ft(&st.st_ctim, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
     d->nFileSizeHigh = (DWORD)(st.st_size >> 32); d->nFileSizeLow = (DWORD)st.st_size;
@@ -759,18 +842,23 @@ static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBU
 }
 static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { char *a = tt_w2u(p, -1); BOOL r = tt_GetFileAttributesExA(a, lvl, d); free(a); return r; }
 
+/* MoveFileEx: an open of the source for DELETE sharing everything, then FileRenameInformation
+ * (share.cpp: ERROR_SHARING_VIOLATION when an open of the source does not share delete,
+ * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
+ * file systems. No new name: DeleteFile. */
+extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
+static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail);
 static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags)
 {
-    char *ua = tt_win_to_unix(a);
-    /* no new name: delete (the error was not set: bug, tests/files.c checks it) */
-    if (!b) { BOOL ok = set_err(unlink(ua) == 0); if (ok) tt_shortcuts_changed_unix(ua); free(ua); return ok; }
-    char *ub = tt_win_to_unix(b);
-    BOOL ok;
-    if (!(flags & 1 /* REPLACE_EXISTING */) && access(ub, F_OK) == 0) { tt_set_last_error(ERROR_ALREADY_EXISTS); ok = FALSE; }
-    else ok = set_err(rename(ua, ub) == 0);
-    if (ok) { tt_shortcuts_changed_unix(ua); tt_shortcuts_changed_unix(ub); }
+    if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (!b) { char *ua = tt_win_to_unix(a); BOOL ok = delete_path(ua, false); free(ua); return ok; }
+    char *ua = tt_win_to_unix(a), *ub = tt_win_to_unix(b);
+    NTSTATUS st = tt_share_rename(ua, NULL, ub, flags & 1 /* REPLACE_EXISTING */);
     free(ua); free(ub);
-    return ok;
+    if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */))
+        return tt_CopyFileA(a, b, !(flags & 1)) && tt_DeleteFileA(a);
+    if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+    return TRUE;
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = tt_MoveFileExA(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 0); }

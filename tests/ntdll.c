@@ -228,7 +228,7 @@ int main(void)
         WCHAR tmp[MAX_PATH], fn[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"acc", 0, fn);
         HANDLE rw = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         CloseHandle(rw);
-        HANDLE ro = CreateFileW(fn, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE ro = CreateFileW(fn, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);   /* shares writing with rw */
         rw = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         ULONG obi[14];
         CHECK(ro != INVALID_HANDLE_VALUE && NtQueryObject(ro, 0, obi, sizeof obi, NULL) == 0 && !(obi[1] & (FILE_WRITE_DATA | FILE_APPEND_DATA)) && (obi[1] & FILE_READ_DATA));

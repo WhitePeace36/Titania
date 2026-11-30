@@ -1,0 +1,373 @@
+/*
+ * CreateFile share modes and delete dispositions, across handles and processes.
+ *
+ * Windows checks every open of a file against the opens that exist (IoCheckShareAccess): an open
+ * that reads, writes or deletes needs every other open to share that, and its own share mode must
+ * allow what the others do; an open with none of these rights is not checked and blocks nothing.
+ * The state belongs to the file (not to a name) and to the whole system, so it lives in a lock file
+ * per inode, $XDG_RUNTIME_DIR/titania-share/<dev>-<ino>, that every Titania process of the user opens
+ * next to the file:
+ *   byte 0     the guard: an exclusive OFD lock makes check-and-register atomic across processes
+ *   bytes 1-3  held (shared OFD lock) by a process with an open that reads / writes / deletes
+ *   bytes 4-6  held by a process with an open that does not share read / write / delete
+ *   byte 7     held by a process with any open of the file (also opens without data access)
+ *   content    the delete-pending flag (FileDispositionInformation, a closed DELETE_ON_CLOSE handle)
+ * OFD locks belong to the lock file's open file description and vanish with a crashed process, so
+ * stale state never blocks anyone; a delete-pending flag nobody holds byte 7 for is stale and
+ * cleared. A process keeps one descriptor per file and counts its own opens per byte; F_OFD_GETLK
+ * reports what the other processes hold. Byte-range locks (LockFile) use the data file, never this.
+ *
+ * Deleting: the last open of a delete-pending file (no byte-7 holder left anywhere) removes it, by
+ * the name the descriptor has now (/proc/self/fd), and removes the lock file, both under the guard;
+ * an opener re-checks after taking the guard that its lock file is still the one at the path.
+ * DeleteFile and RemoveDirectory use POSIX semantics as Windows 10 1809+ does on NTFS: the name goes
+ * at once, open handles keep working and report DeletePending.
+ */
+#include "titania.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string>
+#include <vector>
+
+namespace {
+enum { B_GUARD = 0, B_ACC = 1, B_DENY = 4, B_OPEN = 7, NB = 8 };
+constexpr DWORD FILE_READ_DATA_ = 1, FILE_WRITE_DATA_ = 2, FILE_APPEND_DATA_ = 4, FILE_EXECUTE_ = 0x20, DELETE_ = 0x10000;
+constexpr NTSTATUS ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_CANNOT_DELETE = (NTSTATUS)0xC0000121,
+                   ST_DIRECTORY_NOT_EMPTY = (NTSTATUS)0xC0000101, ST_NAME_COLLISION = (NTSTATUS)0xC0000035,
+                   ST_SHARING_VIOLATION = (NTSTATUS)0xC0000043, ST_DELETE_PENDING = (NTSTATUS)0xC0000056,
+                   ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
+constexpr DWORD ERROR_SHARING_VIOLATION_ = 32, ERROR_DIRECTORY_ = 267;
+
+struct entry { dev_t dev; ino_t ino; int fd; int cnt[NB]; };
+struct content { uint32_t magic; uint8_t delete_pending; uint8_t pad[3]; };
+constexpr uint32_t MAGIC = 0x54534831;   /* "TSH1" */
+pthread_mutex_t share_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<entry *> entries;
+char lock_dir[PATH_MAX];
+
+const char *dir_path(void)
+{
+    if (!lock_dir[0]) {
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        if (rt && *rt) snprintf(lock_dir, sizeof lock_dir, "%s/titania-share", rt);
+        else snprintf(lock_dir, sizeof lock_dir, "/tmp/titania-share-%u", (unsigned)getuid());
+        mkdir(lock_dir, 0700);
+    }
+    return lock_dir;
+}
+std::string lock_path(dev_t dev, ino_t ino)
+{
+    char b[PATH_MAX + 64];
+    snprintf(b, sizeof b, "%s/%llx-%llx", dir_path(), (unsigned long long)dev, (unsigned long long)ino);
+    return b;
+}
+bool lk(int fd, int cmd, short type, int byte)
+{
+    struct flock f = {};
+    f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
+    int r;
+    do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
+    return r == 0;
+}
+/* another open file description (another process) holds a lock on the byte */
+bool others(int fd, int byte)
+{
+    struct flock f = {};
+    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
+    if (fcntl(fd, F_OFD_GETLK, &f)) return false;
+    return f.l_type != F_UNLCK;
+}
+bool held(entry *e, int byte) { return e->cnt[byte] > 0 || others(e->fd, byte); }
+void guard(int fd) { lk(fd, F_OFD_SETLKW, F_WRLCK, B_GUARD); }
+void unguard(int fd) { lk(fd, F_OFD_SETLK, F_UNLCK, B_GUARD); }
+void count(entry *e, int byte, int d)
+{
+    int before = e->cnt[byte];
+    e->cnt[byte] += d;
+    if (!before && e->cnt[byte]) lk(e->fd, F_OFD_SETLK, F_RDLCK, byte);
+    else if (before && !e->cnt[byte]) lk(e->fd, F_OFD_SETLK, F_UNLCK, byte);
+}
+bool pending(entry *e) { content c = {}; return pread(e->fd, &c, sizeof c, 0) == (ssize_t)sizeof c && c.magic == MAGIC && c.delete_pending; }
+void set_pending(entry *e, bool on) { content c = { MAGIC, (uint8_t)on, {} }; if (pwrite(e->fd, &c, sizeof c, 0) != (ssize_t)sizeof c) {} }
+
+/* the process' entry for a file, its guard taken (share_lock held); NULL when no lock file can be
+ * made (no runtime directory): then nothing is enforced, as before */
+entry *attach(dev_t dev, ino_t ino)
+{
+    for (entry *e : entries)
+        if (e->dev == dev && e->ino == ino) { guard(e->fd); return e; }
+    std::string p = lock_path(dev, ino);
+    int fd;
+    for (int tries = 0;; tries++) {
+        fd = open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) return NULL;
+        guard(fd);
+        struct stat a, b;
+        if (!fstat(fd, &a) && !stat(p.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) break;
+        close(fd);   /* the last user removed it meanwhile: take the new one */
+        if (tries > 100) return NULL;
+    }
+    entry *e = new entry{ dev, ino, fd, {} };
+    if (!others(fd, B_OPEN) && pending(e)) set_pending(e, false);   /* left by a process that died */
+    entries.push_back(e);
+    return e;
+}
+/* drop the guard; an entry the process no longer uses goes, with the lock file if nobody else uses it */
+void release(entry *e)
+{
+    if (e->cnt[B_OPEN]) { unguard(e->fd); return; }
+    if (!others(e->fd, B_OPEN)) unlink(lock_path(e->dev, e->ino).c_str());
+    close(e->fd);   /* releases the guard */
+    for (size_t i = 0; i < entries.size(); i++) if (entries[i] == e) { entries[i] = entries.back(); entries.pop_back(); break; }
+    delete e;
+}
+/* the access an open counts with: read (FILE_READ_DATA, FILE_EXECUTE), write (FILE_WRITE_DATA,
+ * FILE_APPEND_DATA), delete; the share mode bits have the same order */
+uint8_t acc_bits(DWORD a)
+{
+    return (uint8_t)(((a & (FILE_READ_DATA_ | FILE_EXECUTE_)) ? 1 : 0) | ((a & (FILE_WRITE_DATA_ | FILE_APPEND_DATA_)) ? 2 : 0) | ((a & DELETE_) ? 4 : 0));
+}
+bool conflict(entry *e, uint8_t acc, uint8_t deny)
+{
+    for (int b = 0; b < 3; b++) {
+        if ((acc >> b & 1) && held(e, B_DENY + b)) return true;
+        if ((deny >> b & 1) && held(e, B_ACC + b)) return true;
+    }
+    return false;
+}
+/* remove the name if it still names this file (dev/ino) */
+int remove_name(const char *path, dev_t dev, ino_t ino)
+{
+    struct stat st;
+    if (lstat(path, &st)) return errno;
+    if (st.st_dev != dev || st.st_ino != ino) return ENOENT;
+    int r = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
+    if (r) return errno;
+    tt_shortcuts_changed_unix(path);
+    return 0;
+}
+}
+/* the name an open file has now (renames by other handles or processes included) */
+bool tt_fd_path(int fd, std::string *out)
+{
+    char l[64], b[PATH_MAX];
+    snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(l, b, sizeof b - 1);
+    if (n <= 0) return false;
+    b[n] = 0;
+    static const char del[] = " (deleted)";
+    if ((size_t)n > sizeof del - 1 && !strcmp(b + n - (sizeof del - 1), del)) return false;
+    *out = b;
+    return true;
+}
+namespace {
+struct Locked { Locked() { tt_nosuspend_enter(); pthread_mutex_lock(&share_lock); } ~Locked() { pthread_mutex_unlock(&share_lock); tt_nosuspend_leave(); } };
+}
+
+struct tt_share { entry *e; uint8_t acc, deny; };
+
+DWORD tt_share_access_bits(DWORD access) { return acc_bits(access); }
+
+/* a new open of o->u.file.fd with these FILE_* rights and FILE_SHARE_* mode: 0, or the error
+ * (ERROR_SHARING_VIOLATION; ERROR_ACCESS_DENIED when the file is delete-pending) */
+DWORD tt_share_open(tt_object *o, DWORD access, DWORD share)
+{
+    struct stat st;
+    if (o->u.file.fd < 0 || fstat(o->u.file.fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return 0;
+    uint8_t acc = acc_bits(access), deny = acc ? (uint8_t)(~share & 7) : 0;
+    Locked l;
+    entry *e = attach(st.st_dev, st.st_ino);
+    if (!e) return 0;
+    DWORD err = 0;
+    if (pending(e)) err = ERROR_ACCESS_DENIED;
+    else if (acc && conflict(e, acc, deny)) err = ERROR_SHARING_VIOLATION_;
+    else {
+        count(e, B_OPEN, 1);
+        for (int b = 0; b < 3; b++) { if (acc >> b & 1) count(e, B_ACC + b, 1); if (deny >> b & 1) count(e, B_DENY + b, 1); }
+        o->u.file.share = new tt_share{ e, acc, deny };
+    }
+    release(e);
+    return err;
+}
+/* a handle that came from another process (inheritance, DuplicateHandle): registered unchecked,
+ * the other process checked it */
+void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny)
+{
+    struct stat st;
+    if (o->u.file.share || o->u.file.fd < 0 || fstat(o->u.file.fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
+    Locked l;
+    entry *e = attach(st.st_dev, st.st_ino);
+    if (!e) return;
+    count(e, B_OPEN, 1);
+    for (int b = 0; b < 3; b++) { if (acc >> b & 1) count(e, B_ACC + b, 1); if (deny >> b & 1) count(e, B_DENY + b, 1); }
+    o->u.file.share = new tt_share{ e, acc, deny };
+    release(e);
+}
+bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny)
+{
+    tt_share *s = o->u.file.share;
+    if (!s) return false;
+    *acc = s->acc; *deny = s->deny;
+    return true;
+}
+
+/* the last handle of a file object goes (before its fd closes): a DELETE_ON_CLOSE handle makes the
+ * file delete-pending, a POSIX disposition removes the name now, and the last open anywhere deletes
+ * a delete-pending file. Objects without share state (no lock file possible) delete as before. */
+void tt_share_close(tt_object *o)
+{
+    tt_share *s = o->u.file.share;
+    int fd = o->u.file.fd;
+    if (!s) {
+        if (o->u.file.delete_on_close && o->u.file.path) {
+            if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path);
+            tt_shortcuts_changed_unix(o->u.file.path);
+        }
+        return;
+    }
+    Locked l;
+    entry *e = s->e;
+    guard(e->fd);
+    std::string name;
+    if (o->u.file.posix_delete) {
+        if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);
+        set_pending(e, false);   /* done: the name is gone, the other handles keep the file */
+    } else if (o->u.file.delete_on_close) set_pending(e, true);
+    count(e, B_OPEN, -1);
+    for (int b = 0; b < 3; b++) { if (s->acc >> b & 1) count(e, B_ACC + b, -1); if (s->deny >> b & 1) count(e, B_DENY + b, -1); }
+    if (!e->cnt[B_OPEN] && !others(e->fd, B_OPEN) && pending(e)) {
+        if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);   /* a non-empty directory stays */
+        set_pending(e, false);
+    }
+    o->u.file.share = NULL;
+    delete s;
+    release(e);
+}
+/* FileStandardInformation.DeletePending */
+bool tt_share_delete_pending(tt_object *o)
+{
+    struct stat st;
+    if (o->u.file.fd >= 0 && !fstat(o->u.file.fd, &st) && st.st_nlink == 0) return true;   /* POSIX-deleted: the name is gone */
+    tt_share *s = o->u.file.share;
+    if (!s) return false;
+    Locked l;
+    guard(s->e->fd);
+    bool r = pending(s->e) || o->u.file.posix_delete;
+    unguard(s->e->fd);
+    return r;
+}
+
+static bool dir_empty(const char *path)
+{
+    extern bool tt_dir_is_empty(const char *path);
+    return tt_dir_is_empty(path);
+}
+static bool readonly_file(const struct stat &st, const char *path)
+{
+    extern DWORD tt_file_attributes(const struct stat *st, const char *path);
+    return !S_ISDIR(st.st_mode) && (tt_file_attributes(&st, path) & 1 /* READONLY */);
+}
+
+/* FileDispositionInformation(Ex) on a handle: flags are the Ex flags (DELETE 1, POSIX_SEMANTICS 2,
+ * FORCE_IMAGE_SECTION_CHECK 4, ON_CLOSE 8, IGNORE_READONLY_ATTRIBUTE 0x10) */
+NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
+{
+    if (o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.fd < 0) return ST_INVALID_PARAMETER;
+    if (o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
+    if (flags & 8) {   /* FILE_DISPOSITION_ON_CLOSE: the handle's DELETE_ON_CLOSE flag */
+        o->u.file.delete_on_close = flags & 1;
+        return 0;
+    }
+    struct stat st;
+    if (fstat(o->u.file.fd, &st)) return ST_INVALID_PARAMETER;
+    std::string name;
+    bool named = tt_fd_path(o->u.file.fd, &name);
+    if (flags & 1) {
+        if (!(flags & 0x10) && named && readonly_file(st, name.c_str())) return ST_CANNOT_DELETE;
+        if (S_ISDIR(st.st_mode) && named && !dir_empty(name.c_str())) return ST_DIRECTORY_NOT_EMPTY;
+    }
+    tt_share *s = o->u.file.share;
+    if (!s) {   /* no shared state: this handle alone decides */
+        o->u.file.delete_on_close = flags & 1;
+        return 0;
+    }
+    Locked l;
+    guard(s->e->fd);
+    if (flags & 1) {
+        if (flags & 2) o->u.file.posix_delete = true;   /* the name goes when this handle closes */
+        set_pending(s->e, true);
+    } else { o->u.file.posix_delete = false; set_pending(s->e, false); }
+    unguard(s->e->fd);
+    return 0;
+}
+
+/* DeleteFile / RemoveDirectory (dir): what Windows does with an open for DELETE (sharing everything)
+ * and a POSIX disposition: ERROR_SHARING_VIOLATION when an open does not share delete,
+ * ERROR_ACCESS_DENIED when the file is delete-pending; the name goes at once */
+DWORD tt_share_delete_path(const char *path, bool dir)
+{
+    struct stat st;
+    extern DWORD tt_path_error(const char *unix_path, int e);
+    if (!path || lstat(path, &st)) return path ? tt_path_error(path, errno) : ERROR_FILE_NOT_FOUND;
+    if (dir != S_ISDIR(st.st_mode)) return dir ? ERROR_DIRECTORY_ : ERROR_ACCESS_DENIED;
+    if (readonly_file(st, path)) return ERROR_ACCESS_DENIED;
+    Locked l;
+    entry *e = attach(st.st_dev, st.st_ino);
+    DWORD err = 0;
+    if (e && pending(e)) err = ERROR_ACCESS_DENIED;
+    else if (e && held(e, B_DENY + 2)) err = ERROR_SHARING_VIOLATION_;
+    else {
+        int r = remove_name(path, st.st_dev, st.st_ino);
+        err = r == ENOTEMPTY || r == EEXIST ? ERROR_DIR_NOT_EMPTY : r ? tt_errno_to_win(r) : 0;
+    }
+    if (e) release(e);
+    return err;
+}
+
+/* the status of opening "path" for DELETE the way MoveFile does (sharing everything) */
+static NTSTATUS delete_open_status(entry *e)
+{
+    if (pending(e)) return ST_DELETE_PENDING;
+    if (held(e, B_DENY + 2)) return ST_SHARING_VIOLATION;
+    return 0;
+}
+/* rename src (a path; o: the handle it is renamed through, or NULL) to dst. flags: REPLACE_IF_EXISTS 1,
+ * POSIX_SEMANTICS 2, IGNORE_READONLY_ATTRIBUTE 0x40 (FileRenameInformationEx). The replaced target
+ * must not be open (STATUS_ACCESS_DENIED) unless POSIX semantics and every open shares delete; a
+ * directory or (without IGNORE_READONLY) read-only target is never replaced. */
+NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags)
+{
+    struct stat ss, ds;
+    if (lstat(src, &ss)) return errno == ENOENT ? (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : (NTSTATUS)0xC000003A /* OBJECT_PATH_NOT_FOUND */;
+    if (o && o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
+    bool target = !lstat(dst, &ds);
+    bool same = target && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;   /* a case change of one name */
+    if (target && !same) {
+        if (!(flags & 1)) return ST_NAME_COLLISION;
+        if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
+    }
+    Locked l;
+    /* two guards: always in (dev, ino) order, so two renames cannot deadlock */
+    entry *es = NULL, *ed = NULL;
+    bool dst_first = target && !same && (ds.st_dev < ss.st_dev || (ds.st_dev == ss.st_dev && ds.st_ino < ss.st_ino));
+    if (dst_first) ed = attach(ds.st_dev, ds.st_ino);
+    es = attach(ss.st_dev, ss.st_ino);
+    if (target && !same && !dst_first) ed = attach(ds.st_dev, ds.st_ino);
+    NTSTATUS st = 0;
+    if (!o && es) st = delete_open_status(es);   /* MoveFile opens the source for DELETE */
+    if (!st && ed) {
+        bool open_now = held(ed, B_OPEN) || pending(ed);
+        if (open_now && (!(flags & 2) || held(ed, B_DENY + 2))) st = ST_ACCESS_DENIED;
+    }
+    if (!st) {
+        if (rename(src, dst)) st = errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
+                                 : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
+        else { tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst); }
+    }
+    if (ed) release(ed);
+    if (es) release(es);
+    return st;
+}

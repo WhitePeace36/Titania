@@ -267,6 +267,7 @@ static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, ULON
     *written = need <= avail ? need : avail & ~1u;
     return need <= avail ? ST_SUCCESS : ST_BUFFER_OVERFLOW;
 }
+extern bool tt_share_delete_pending(tt_object *o);
 static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
     if (!io) return ST_INVALID_PARAMETER;
@@ -282,7 +283,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
     std::u16string rel = wn.size() > 2 && wn[1] == u':' ? wn.substr(2) : wn;   /* FileNameInformation omits the drive */
     switch (cls) {
     case 4: if (!need(40)) return io->Status; fill_basic(fi.st, fi.path, (FBASIC *)b); break;
-    case 5: if (!need(24)) return io->Status; fill_standard(fi.st, o->u.file.delete_on_close, (FSTANDARD *)b); break;
+    case 5: if (!need(24)) return io->Status; fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)b); break;
     case 6: if (!need(8)) return io->Status; *(uint64_t *)b = fi.st.st_ino; break;                     /* FileInternalInformation */
     case 7: if (!need(4)) return io->Status; *(ULONG *)b = 0; break;                                    /* FileEaInformation */
     case 8: if (!need(4)) return io->Status; *(ULONG *)b = 0x1F01FF; break;                             /* FileAccessInformation: FILE_ALL_ACCESS */
@@ -304,7 +305,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
         const ULONG fixed = 40 + 24 + 8 + 4 + 4 + 8 + 4 + 4 + 4;
         if (len < fixed) return io->Status = ST_INFO_LENGTH_MISMATCH;
         memset(b, 0, fixed);
-        fill_basic(fi.st, fi.path, (FBASIC *)b); fill_standard(fi.st, o->u.file.delete_on_close, (FSTANDARD *)(b + 40));
+        fill_basic(fi.st, fi.path, (FBASIC *)b); fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)(b + 40));
         *(uint64_t *)(b + 64) = fi.st.st_ino; *(ULONG *)(b + 76) = 0x1F01FF;
         off_t p = o->u.file.fd >= 0 ? lseek(o->u.file.fd, 0, SEEK_CUR) : 0; *(int64_t *)(b + 80) = p < 0 ? 0 : p;
         *(ULONG *)(b + 88) = 0x20;
@@ -332,36 +333,72 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
     if (!o) return io->Status = ST_INVALID_HANDLE;
     uint8_t *b = (uint8_t *)buf;
     switch (cls) {
-    case 13: if (len < 1) return io->Status = ST_INFO_LENGTH_MISMATCH; o->u.file.delete_on_close = b[0] != 0; break;           /* FileDispositionInformation */
-    case 64: if (len < 4) return io->Status = ST_INFO_LENGTH_MISMATCH; o->u.file.delete_on_close = (*(ULONG *)b & 1) != 0; break;   /* ...Ex */
-    case 14: if (len < 8 || o->u.file.fd < 0) return io->Status = ST_INVALID_PARAMETER; if (lseek(o->u.file.fd, *(int64_t *)b, SEEK_SET) < 0) return io->Status = ST_INVALID_PARAMETER; break;
-    case 19: case 20: if (len < 8 || o->u.file.fd < 0) return io->Status = ST_INVALID_PARAMETER;                               /* Allocation / EndOfFile */
-        if (cls == 20 && ftruncate(o->u.file.fd, *(int64_t *)b)) return io->Status = win32_to_status(tt_errno_to_win(errno));
+    case 13: case 64: {                                                                                                        /* FileDispositionInformation(Ex) */
+        if (len < (cls == 13 ? 1u : 4u)) return io->Status = ST_INFO_LENGTH_MISMATCH;
+        extern NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags);
+        NTSTATUS_ s = tt_share_set_disposition(o.get(), cls == 13 ? (b[0] ? 1 : 0) : *(ULONG *)b);
+        if (s) return io->Status = s;
         break;
-    case 4: {                                                                                                                  /* FileBasicInformation: times */
+    }
+    case 43: if (len < 4) return io->Status = ST_INFO_LENGTH_MISMATCH; if (*(ULONG *)b > 4) return io->Status = ST_INVALID_PARAMETER; break;   /* FileIoPriorityHintInformation */
+    case 14: if (len < 8 || o->u.file.fd < 0) return io->Status = ST_INVALID_PARAMETER; if (lseek(o->u.file.fd, *(int64_t *)b, SEEK_SET) < 0) return io->Status = ST_INVALID_PARAMETER; break;
+    case 19: case 20: {                                                                                                        /* Allocation / EndOfFile */
+        if (len < 8) return io->Status = ST_INFO_LENGTH_MISMATCH;
+        if (o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.is_dir) return io->Status = ST_INVALID_PARAMETER;
+        int64_t v = *(int64_t *)b;
+        if (v < 0) return io->Status = ST_INVALID_PARAMETER;
+        struct stat st; fstat(o->u.file.fd, &st);
+        /* an allocation below the end of the file cuts the file there; above it reserves space */
+        if (cls == 20 || v < st.st_size) { if (ftruncate(o->u.file.fd, v)) return io->Status = win32_to_status(tt_errno_to_win(errno)); }
+        else if (v > st.st_size) fallocate(o->u.file.fd, FALLOC_FL_KEEP_SIZE, 0, v);
+        break;
+    }
+    case 4: {                                                                                                                  /* FileBasicInformation: times, attributes */
         if (len < 40) return io->Status = ST_INFO_LENGTH_MISMATCH;
         FBASIC *bi = (FBASIC *)b;
         struct timespec ts[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
         auto set = [](int64_t ft, struct timespec &t) { if (ft > 0) { ft -= 116444736000000000LL; t.tv_sec = ft / 10000000; t.tv_nsec = (ft % 10000000) * 100; } };
         set(bi->Access, ts[0]); set(bi->Write, ts[1]);
-        if (o->u.file.fd >= 0) futimens(o->u.file.fd, ts); else if (o->u.file.path) utimensat(AT_FDCWD, o->u.file.path, ts, 0);
+        if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) futimens(o->u.file.fd, ts); else if (o->u.file.path) utimensat(AT_FDCWD, o->u.file.path, ts, 0);
+        if (bi->Attributes && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {   /* 0: unchanged */
+            extern bool tt_fd_path(int fd, std::string *out);
+            std::string cur;
+            FN(sfa, "kernel32", SetFileAttributesW, BOOL (WINAPI *SetFileAttributesW_t)(const WCHAR *, DWORD));
+            if (tt_fd_path(o->u.file.fd, &cur)) {
+                std::u16string wn = win_name(cur);
+                if (!sfa((const WCHAR *)wn.c_str(), bi->Attributes & ~0x10u)) return io->Status = win32_to_status(tt_get_last_error());
+            }
+        }
         break;
     }
     case 10: case 65: {                                                                                                        /* FileRenameInformation(Ex) */
         const size_t P = sizeof(void *);   /* FILE_RENAME_INFORMATION: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
-        if (len < 2 * P + 4 || !o->u.file.path) return io->Status = ST_INVALID_PARAMETER;
-        ULONG flags = cls == 65 ? *(ULONG *)b : b[0], nl = *(ULONG *)(b + 2 * P);
+        if (len < 2 * P + 4) return io->Status = ST_INFO_LENGTH_MISMATCH;
+        if (o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) return io->Status = ST_INVALID_PARAMETER;
+        ULONG flags = cls == 65 ? *(ULONG *)b : (b[0] ? 1 : 0), nl = *(ULONG *)(b + 2 * P);
         if (2 * P + 4 + nl > len) return io->Status = ST_INFO_LENGTH_MISMATCH;
+        extern bool tt_fd_path(int fd, std::string *out);
+        std::string src;
+        if (!tt_fd_path(o->u.file.fd, &src)) { if (!o->u.file.path) return io->Status = ST_INVALID_PARAMETER; src = o->u.file.path; }
         UNICODE_STRING us = {}; us.Length = us.MaximumLength = (USHORT)nl; us.Buffer = (WCHAR *)(b + 2 * P + 4);
-        OBJECT_ATTRIBUTES_ oa = { sizeof oa, *(HANDLE *)(b + P), &us, 0, NULL, NULL };
-        std::u16string dst; NTSTATUS_ s = nt_to_win32(&oa, dst);
-        if (s) return io->Status = s;
-        char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1), *ux = tt_win_to_unix(u8); free(u8);
-        bool replace = flags & 1;
-        if (!replace && access(ux, F_OK) == 0) { free(ux); return io->Status = ST_OBJECT_NAME_COLLISION; }
-        int r = rename(o->u.file.path, ux);
-        if (!r) { tt_shortcuts_changed_unix(o->u.file.path); tt_shortcuts_changed_unix(ux); free(o->u.file.path); o->u.file.path = ux; } else free(ux);
-        if (r) return io->Status = win32_to_status(tt_errno_to_win(errno));
+        std::u16string n = ustr(&us);
+        HANDLE root = *(HANDLE *)(b + P);
+        char *ux;
+        if (!root && !n.empty() && n[0] != u'\\') {   /* a relative name without a root: the file's own directory */
+            std::string dir = src.substr(0, src.rfind('/'));
+            std::string rel = utf8(n);
+            for (char &c : rel) if (c == '\\') c = '/';
+            ux = tt_win_to_unix(tt::U8((const WCHAR *)win_name(dir + "/" + rel).c_str()));
+        } else {
+            OBJECT_ATTRIBUTES_ oa = { sizeof oa, root, &us, 0, NULL, NULL };
+            std::u16string dst; NTSTATUS_ s = nt_to_win32(&oa, dst);
+            if (s) return io->Status = s;
+            char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1); ux = tt_win_to_unix(u8); free(u8);
+        }
+        extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
+        NTSTATUS_ s = tt_share_rename(src.c_str(), o.get(), ux, flags);
+        if (s) { free(ux); return io->Status = s; }
+        free(o->u.file.path); o->u.file.path = ux;
         break;
     }
     default: return io->Status = ST_INVALID_INFO_CLASS;

@@ -91,10 +91,12 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
         { 0xC00000BA, 5 },    /* FILE_IS_A_DIRECTORY -> ACCESS_DENIED */
         { 0xC00000BB, 50 },   /* NOT_SUPPORTED */
         { 0xC00000CC, 67 },   /* BAD_NETWORK_NAME */
+        { 0xC00000D4, 17 },   /* NOT_SAME_DEVICE */
         { 0xC00000FD, 1001 }, /* STACK_OVERFLOW */
         { 0xC0000101, 145 },  /* DIRECTORY_NOT_EMPTY -> DIR_NOT_EMPTY */
         { 0xC0000103, 267 },  /* NOT_A_DIRECTORY -> DIRECTORY */
         { 0xC0000120, 995 },  /* CANCELLED -> OPERATION_ABORTED */
+        { 0xC0000121, 5 },    /* CANNOT_DELETE -> ACCESS_DENIED */
         { 0xC0000135, 126 },  /* DLL_NOT_FOUND -> MOD_NOT_FOUND */
         { 0xC0000139, 127 },  /* ENTRYPOINT_NOT_FOUND -> PROC_NOT_FOUND */
         { 0xC000014B, 109 },  /* PIPE_BROKEN -> BROKEN_PIPE */

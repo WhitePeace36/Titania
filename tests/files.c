@@ -1,4 +1,6 @@
+#define _WIN32_WINNT 0x0A00
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 
@@ -117,7 +119,393 @@ static int test_set_file_pointer_errors(void)
     DeleteFileA("seekerr.bin");
     return rfails;
 }
-int main(void) {
+/* ---- share modes and delete semantics (src/share.cpp) ---- */
+static int sfails;
+#define SCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (err %lu)\n", __LINE__, #c, GetLastError()); sfails++; } } while (0)
+static BOOL exists(const char *p) { return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES; }
+static BOOL gone(const char *p) { return GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND; }
+static void make_file(const char *p) { HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w; WriteFile(h, "data", 4, &w, NULL); CloseHandle(h); }
+static BOOL delete_pending(HANDLE h) { FILE_STANDARD_INFO si; return GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.DeletePending; }
+/* Windows' rule (IoCheckShareAccess), as Wine's kernel32 tests state it */
+static DWORD map_access(DWORD a)
+{
+    if (a & GENERIC_READ) a |= FILE_GENERIC_READ;
+    if (a & GENERIC_WRITE) a |= FILE_GENERIC_WRITE;
+    if (a & GENERIC_EXECUTE) a |= FILE_GENERIC_EXECUTE;
+    return a & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | DELETE);
+}
+static BOOL share_ok(DWORD a1, DWORD s1, DWORD a2, DWORD s2)
+{
+    a1 = map_access(a1); a2 = map_access(a2);
+    if (!a1) s1 = 7;
+    if (!a2) s2 = 7;
+    if ((a1 & (FILE_READ_DATA | FILE_EXECUTE)) && !(s2 & FILE_SHARE_READ)) return FALSE;
+    if ((a1 & (FILE_WRITE_DATA | FILE_APPEND_DATA)) && !(s2 & FILE_SHARE_WRITE)) return FALSE;
+    if ((a1 & DELETE) && !(s2 & FILE_SHARE_DELETE)) return FALSE;
+    if ((a2 & (FILE_READ_DATA | FILE_EXECUTE)) && !(s1 & FILE_SHARE_READ)) return FALSE;
+    if ((a2 & (FILE_WRITE_DATA | FILE_APPEND_DATA)) && !(s1 & FILE_SHARE_WRITE)) return FALSE;
+    if ((a2 & DELETE) && !(s1 & FILE_SHARE_DELETE)) return FALSE;
+    return TRUE;
+}
+/* CreateFile share modes: every pair of opens of one file (bug: share modes were ignored, any open
+ * succeeded) */
+static void test_share_matrix(void)
+{
+    static const DWORD acc[] = { 0, GENERIC_READ, GENERIC_WRITE, GENERIC_READ | GENERIC_WRITE, DELETE, GENERIC_READ | DELETE,
+                                 FILE_READ_ATTRIBUTES, FILE_EXECUTE, FILE_APPEND_DATA, GENERIC_EXECUTE, FILE_WRITE_ATTRIBUTES };
+    int bad = 0;
+    make_file("share.bin");
+    for (int a1 = 0; a1 < (int)(sizeof acc / sizeof *acc); a1++)
+        for (DWORD s1 = 0; s1 < 8; s1++) {
+            HANDLE h = CreateFileA("share.bin", acc[a1], s1, NULL, OPEN_EXISTING, 0, NULL);
+            if (h == INVALID_HANDLE_VALUE) { printf("first open %lx/%lu failed %lu\n", acc[a1], s1, GetLastError()); bad++; continue; }
+            for (int a2 = 0; a2 < (int)(sizeof acc / sizeof *acc); a2++)
+                for (DWORD s2 = 0; s2 < 8; s2++) {
+                    SetLastError(0xdeadbeef);
+                    HANDLE h2 = CreateFileA("share.bin", acc[a2], s2, NULL, OPEN_EXISTING, 0, NULL);
+                    DWORD e = GetLastError();
+                    BOOL want = share_ok(acc[a1], s1, acc[a2], s2);
+                    if (want != (h2 != INVALID_HANDLE_VALUE) || (!want && e != ERROR_SHARING_VIOLATION) || (want && e != 0)) {
+                        if (bad++ < 8) printf("share %lx/%lu then %lx/%lu: %s (err %lu)\n", acc[a1], s1, acc[a2], s2, h2 != INVALID_HANDLE_VALUE ? "opened" : "failed", e);
+                    }
+                    if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
+                }
+            CloseHandle(h);
+        }
+    SCHECK(bad == 0);
+    /* CREATE_ALWAYS on a file another handle denies writing to fails and leaves the file as it is */
+    HANDLE h = CreateFileA("share.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    SCHECK(CreateFileA("share.bin", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    LARGE_INTEGER sz = { 0 };
+    SCHECK(GetFileSizeEx(h, &sz) && sz.QuadPart == 4);
+    /* duplicates are the same open: they add no share conflict */
+    HANDLE d;
+    SCHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CloseHandle(h);
+    SetLastError(0);
+    SCHECK(CreateFileA("share.bin", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    CloseHandle(d);
+    h = CreateFileA("share.bin", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);   /* the last close released it */
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    DeleteFileA("share.bin");
+}
+
+/* another process: "files.exe share-open <path> <access> <share>" exits with 0 or the error;
+ * "files.exe share-hold <path> <event>" opens with share 0, signals and waits to be killed */
+static int share_child(int argc, char **argv)
+{
+    if (!strcmp(argv[1], "share-open") && argc >= 5) {
+        HANDLE h = CreateFileA(argv[2], strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0), NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return (int)GetLastError();
+        CloseHandle(h);
+        return 0;
+    }
+    if (!strcmp(argv[1], "share-delete") && argc >= 3) return DeleteFileA(argv[2]) ? 0 : (int)GetLastError();
+    if (!strcmp(argv[1], "share-sleep")) { Sleep(60000); return 0; }
+    if (!strcmp(argv[1], "share-hold") && argc >= 4) {
+        HANDLE h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[3]);
+        if (h == INVALID_HANDLE_VALUE || !ev) return 1;
+        SetEvent(ev);
+        Sleep(60000);
+        return 0;
+    }
+    return 99;
+}
+static DWORD run_child(const char *args)
+{
+    char self[MAX_PATH], cmd[2 * MAX_PATH]; GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, args);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 0xFFFFFFFF;
+    WaitForSingleObject(pi.hProcess, 20000);
+    DWORD code = 0xFFFFFFFE; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code;
+}
+/* share modes hold across processes, and a process that dies releases its opens (bug: other
+ * processes were not checked at all) */
+static void test_share_cross_process(void)
+{
+    char full[MAX_PATH], args[MAX_PATH + 64];
+    make_file("xshare.bin");
+    GetFullPathNameA("xshare.bin", MAX_PATH, full, NULL);
+    HANDLE h = CreateFileA("xshare.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    snprintf(args, sizeof args, "share-open \"%s\" 0x%lx 7", full, (unsigned long)GENERIC_WRITE);
+    SCHECK(run_child(args) == ERROR_SHARING_VIOLATION);                        /* we deny writing */
+    snprintf(args, sizeof args, "share-open \"%s\" 0x%lx 1", full, (unsigned long)GENERIC_READ);
+    SCHECK(run_child(args) == 0);                                              /* read sharing read */
+    snprintf(args, sizeof args, "share-open \"%s\" 0x%lx 0", full, (unsigned long)GENERIC_READ);
+    SCHECK(run_child(args) == ERROR_SHARING_VIOLATION);                        /* it would deny our read */
+    snprintf(args, sizeof args, "share-open \"%s\" 0x%lx 0", full, (unsigned long)FILE_READ_ATTRIBUTES);
+    SCHECK(run_child(args) == 0);                                              /* no data access: never checked */
+    snprintf(args, sizeof args, "share-delete \"%s\"", full);
+    SCHECK(run_child(args) == ERROR_SHARING_VIOLATION && exists("xshare.bin")); /* we do not share delete */
+    CloseHandle(h);
+    snprintf(args, sizeof args, "share-open \"%s\" 0x%lx 0", full, (unsigned long)(GENERIC_READ | GENERIC_WRITE));
+    SCHECK(run_child(args) == 0);                                              /* closed: nothing left */
+    /* the other process holds the file with share 0 and is killed: its open goes with it */
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, "titania_share_hold");
+    char self[MAX_PATH], cmd[2 * MAX_PATH]; GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" share-hold \"%s\" titania_share_hold", self, full);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    SCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    SCHECK(WaitForSingleObject(ev, 20000) == WAIT_OBJECT_0);
+    SetLastError(0);
+    SCHECK(CreateFileA("xshare.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    SetLastError(0);
+    SCHECK(!DeleteFileA("xshare.bin") && GetLastError() == ERROR_SHARING_VIOLATION);
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(ev);
+    h = CreateFileA("xshare.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    /* an inherited handle keeps the share state in the child after the parent closed its copy */
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    h = CreateFileA("xshare.bin", GENERIC_READ, 0, &sa, OPEN_EXISTING, 0, NULL);
+    snprintf(cmd, sizeof cmd, "\"%s\" share-sleep", self);
+    SCHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+    CloseHandle(h);
+    Sleep(200);
+    SetLastError(0);
+    SCHECK(CreateFileA("xshare.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    SCHECK(DeleteFileA("xshare.bin"));
+}
+
+/* DeleteFile/RemoveDirectory: an open without FILE_SHARE_DELETE blocks them; with it the name goes at
+ * once (POSIX semantics, Windows 10 1809+) while the handle keeps working (bug: deleted regardless) */
+static void test_delete_open_file(void)
+{
+    make_file("del1.bin");
+    HANDLE h = CreateFileA("del1.bin", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    SCHECK(!DeleteFileA("del1.bin") && GetLastError() == ERROR_SHARING_VIOLATION && exists("del1.bin"));
+    SetLastError(0);
+    SCHECK(!MoveFileA("del1.bin", "del1b.bin") && GetLastError() == ERROR_SHARING_VIOLATION);
+    CloseHandle(h);
+    h = CreateFileA("del1.bin", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    SCHECK(!delete_pending(h));
+    SCHECK(DeleteFileA("del1.bin"));
+    SCHECK(gone("del1.bin"));
+    SCHECK(delete_pending(h));
+    char b[8] = { 0 }; DWORD n;
+    SCHECK(ReadFile(h, b, 4, &n, NULL) && n == 4 && !memcmp(b, "data", 4));
+    HANDLE h2 = CreateFileA("del1.bin", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);   /* the name is free again */
+    SCHECK(h2 != INVALID_HANDLE_VALUE);
+    CloseHandle(h2); CloseHandle(h);
+    SCHECK(DeleteFileA("del1.bin"));
+    SetLastError(0);
+    SCHECK(!DeleteFileA("del1.bin") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* directories */
+    SCHECK(CreateDirectoryA("deldir", NULL));
+    h = CreateFileA("deldir", DELETE, 0, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    SetLastError(0);
+    SCHECK(!RemoveDirectoryA("deldir") && GetLastError() == ERROR_SHARING_VIOLATION && exists("deldir"));
+    CloseHandle(h);
+    h = CreateFileA("deldir", DELETE, FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    SCHECK(RemoveDirectoryA("deldir") && gone("deldir"));
+    CloseHandle(h);
+    SetLastError(0);
+    SCHECK(!DeleteFileA(".") && GetLastError() == ERROR_ACCESS_DENIED);   /* a directory */
+    make_file("notadir.bin");
+    SetLastError(0);
+    SCHECK(!RemoveDirectoryA("notadir.bin") && GetLastError() == ERROR_DIRECTORY);
+    DeleteFileA("notadir.bin");
+}
+
+/* FILE_FLAG_DELETE_ON_CLOSE: the file goes when the last handle closes, not with the flagged one
+ * (bug: the flagged handle's close deleted it under the other handles); after that close the file is
+ * delete-pending and cannot be opened */
+static void test_delete_on_close(void)
+{
+    HANDLE h = CreateFileA("doc.bin", GENERIC_WRITE, FILE_SHARE_DELETE | FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    HANDLE h2 = CreateFileA("doc.bin", GENERIC_READ, FILE_SHARE_DELETE | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    SCHECK(h2 != INVALID_HANDLE_VALUE);                       /* not yet delete-pending */
+    SetLastError(0);                                         /* the flag asks for DELETE: share delete needed */
+    SCHECK(CreateFileA("doc.bin", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    CloseHandle(h);
+    SCHECK(exists("doc.bin"));
+    SetLastError(0);
+    SCHECK(CreateFileA("doc.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(h2);
+    SCHECK(gone("doc.bin"));
+    /* a read-only file cannot be opened DELETE_ON_CLOSE */
+    h = CreateFileA("doc_ro.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_READONLY, NULL);
+    CloseHandle(h);
+    SetFileAttributesA("doc_ro.bin", FILE_ATTRIBUTE_READONLY);
+    SetLastError(0);
+    SCHECK(CreateFileA("doc_ro.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    SetFileAttributesA("doc_ro.bin", FILE_ATTRIBUTE_NORMAL);
+    DeleteFileA("doc_ro.bin");
+    /* a non-empty directory opened DELETE_ON_CLOSE stays */
+    CreateDirectoryA("docdir", NULL); make_file("docdir\\x.bin");
+    h = CreateFileA("docdir", DELETE, 0, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    SCHECK(exists("docdir"));
+    DeleteFileA("docdir\\x.bin");
+    h = CreateFileA("docdir", DELETE, 0, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CloseHandle(h);
+    SCHECK(gone("docdir"));
+}
+
+/* SetFileInformationByHandle FileDispositionInfo(Ex) (bug: per handle, no DELETE access check, no
+ * delete-pending state, FileDispositionInfoEx unsupported) */
+static void test_disposition(void)
+{
+    FILE_DISPOSITION_INFO di; FILE_DISPOSITION_INFO_EX dx;
+    HANDLE h = CreateFileA("disp.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    di.DeleteFile = TRUE;
+    SetLastError(0);
+    SCHECK(!SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di) && GetLastError() == ERROR_ACCESS_DENIED);   /* no DELETE */
+    CloseHandle(h);
+    SCHECK(exists("disp.bin"));
+    /* set and reset */
+    h = CreateFileA("disp.bin", GENERIC_WRITE | DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SCHECK(SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di) && delete_pending(h));
+    di.DeleteFile = FALSE;
+    SCHECK(SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di) && !delete_pending(h));
+    CloseHandle(h);
+    SCHECK(exists("disp.bin"));
+    /* delete-pending: further opens fail with ERROR_ACCESS_DENIED, the last close deletes */
+    h = CreateFileA("disp.bin", GENERIC_WRITE | DELETE, FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE h2 = CreateFileA("disp.bin", DELETE, FILE_SHARE_DELETE | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    di.DeleteFile = TRUE;
+    SCHECK(SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di));
+    SCHECK(delete_pending(h2));                                /* the flag belongs to the file */
+    SetLastError(0);
+    SCHECK(CreateFileA("disp.bin", DELETE, FILE_SHARE_DELETE | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0);
+    SCHECK(!DeleteFileA("disp.bin") && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(h);
+    SCHECK(exists("disp.bin"));
+    CloseHandle(h2);
+    SCHECK(gone("disp.bin"));
+    /* FileDispositionInfo(FALSE) does not undo FILE_FLAG_DELETE_ON_CLOSE; FILE_DISPOSITION_FLAG_ON_CLOSE does */
+    h = CreateFileA("disp.bin", GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    di.DeleteFile = FALSE;
+    SCHECK(SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di));
+    CloseHandle(h);
+    SCHECK(gone("disp.bin"));
+    h = CreateFileA("disp.bin", GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    dx.Flags = FILE_DISPOSITION_FLAG_ON_CLOSE;
+    SCHECK(SetFileInformationByHandle(h, FileDispositionInfoEx, &dx, sizeof dx));
+    CloseHandle(h);
+    SCHECK(exists("disp.bin"));
+    /* POSIX semantics: the name goes when that handle closes, the other handle keeps the file */
+    h = CreateFileA("disp.bin", GENERIC_WRITE | DELETE, FILE_SHARE_DELETE | FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    h2 = CreateFileA("disp.bin", GENERIC_READ, FILE_SHARE_DELETE | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    dx.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
+    SCHECK(SetFileInformationByHandle(h, FileDispositionInfoEx, &dx, sizeof dx));
+    CloseHandle(h);
+    SCHECK(gone("disp.bin"));
+    char b[8] = { 0 }; DWORD n;
+    SCHECK(ReadFile(h2, b, 4, &n, NULL) && n == 0);           /* still a file: CREATE_ALWAYS left it empty */
+    CloseHandle(h2);
+    /* read-only: STATUS_CANNOT_DELETE (ERROR_ACCESS_DENIED), unless IGNORE_READONLY_ATTRIBUTE */
+    h = CreateFileA("disp_ro.bin", GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    SetFileAttributesA("disp_ro.bin", FILE_ATTRIBUTE_READONLY);
+    di.DeleteFile = TRUE;
+    SetLastError(0);
+    SCHECK(!SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di) && GetLastError() == ERROR_ACCESS_DENIED);
+    dx.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+    SCHECK(SetFileInformationByHandle(h, FileDispositionInfoEx, &dx, sizeof dx));
+    CloseHandle(h);
+    SCHECK(gone("disp_ro.bin"));
+    /* a non-empty directory: ERROR_DIR_NOT_EMPTY */
+    CreateDirectoryA("dispdir", NULL); make_file("dispdir\\f.bin");
+    h = CreateFileA("dispdir", DELETE, FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    SetLastError(0);
+    SCHECK(!SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di) && GetLastError() == ERROR_DIR_NOT_EMPTY);
+    DeleteFileA("dispdir\\f.bin");
+    SCHECK(SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di));
+    CloseHandle(h);
+    SCHECK(gone("dispdir"));
+    /* unknown and read-only classes */
+    h = CreateFileA("disp2.bin", GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    FILE_STANDARD_INFO si;
+    SetLastError(0);
+    SCHECK(!SetFileInformationByHandle(h, FileStandardInfo, &si, sizeof si) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    SCHECK(!SetFileInformationByHandle(h, FileDispositionInfoEx, &dx, 2) && GetLastError() == ERROR_BAD_LENGTH);
+    CloseHandle(h);
+    DeleteFileA("disp2.bin");
+}
+
+static BOOL rename_by_handle(HANDLE h, int cls, DWORD flags, const WCHAR *to)
+{
+    BYTE buf[sizeof(FILE_RENAME_INFO) + 2 * MAX_PATH];
+    FILE_RENAME_INFO *ri = (FILE_RENAME_INFO *)buf;
+    memset(buf, 0, sizeof buf);
+    ri->Flags = flags;
+    ri->FileNameLength = (DWORD)wcslen(to) * 2;
+    memcpy(ri->FileName, to, ri->FileNameLength);
+    return SetFileInformationByHandle(h, cls, ri, sizeof buf);
+}
+/* MoveFileEx and FileRenameInfo(Ex) (bug: sharing ignored, an open target replaced, a handle without
+ * DELETE access renamed the file) */
+static void test_rename(void)
+{
+    make_file("ren_a.bin"); make_file("ren_b.bin");
+    /* the replaced target must not be open */
+    HANDLE t = CreateFileA("ren_b.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    SCHECK(!MoveFileExA("ren_a.bin", "ren_b.bin", MOVEFILE_REPLACE_EXISTING) && GetLastError() == ERROR_ACCESS_DENIED && exists("ren_a.bin"));
+    SetLastError(0);
+    SCHECK(!MoveFileExA("ren_a.bin", "ren_b.bin", 0) && GetLastError() == ERROR_ALREADY_EXISTS);
+    CloseHandle(t);
+    SCHECK(MoveFileExA("ren_a.bin", "ren_b.bin", MOVEFILE_REPLACE_EXISTING) && gone("ren_a.bin") && exists("ren_b.bin"));
+    /* a source opened with FILE_SHARE_DELETE moves; the handle follows the file */
+    HANDLE h = CreateFileA("ren_b.bin", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    SCHECK(MoveFileA("ren_b.bin", "ren_c.bin") && exists("ren_c.bin"));
+    char b[8] = { 0 }; DWORD n;
+    SCHECK(ReadFile(h, b, 4, &n, NULL) && n == 4);
+    CloseHandle(h);
+    /* by handle: needs DELETE access */
+    h = CreateFileA("ren_c.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    SCHECK(!rename_by_handle(h, FileRenameInfo, 0, L"ren_d.bin") && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(h);
+    h = CreateFileA("ren_c.bin", GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SCHECK(rename_by_handle(h, FileRenameInfo, 0, L"ren_d.bin") && gone("ren_c.bin") && exists("ren_d.bin"));   /* a bare name: same directory */
+    WCHAR fullw[MAX_PATH]; GetFullPathNameW(L"ren_e.bin", MAX_PATH, fullw, NULL);
+    SCHECK(rename_by_handle(h, FileRenameInfo, 0, fullw) && gone("ren_d.bin") && exists("ren_e.bin"));
+    make_file("ren_f.bin");
+    SetLastError(0);
+    SCHECK(!rename_by_handle(h, FileRenameInfo, 0, L"ren_f.bin") && GetLastError() == ERROR_ALREADY_EXISTS);
+    /* FileRenameInfoEx: a read-only target only with IGNORE_READONLY_ATTRIBUTE; an open target only
+     * with POSIX semantics and when it shares delete */
+    SetFileAttributesA("ren_f.bin", FILE_ATTRIBUTE_READONLY);
+    SetLastError(0);
+    SCHECK(!rename_by_handle(h, FileRenameInfoEx, FILE_RENAME_FLAG_REPLACE_IF_EXISTS, L"ren_f.bin") && GetLastError() == ERROR_ACCESS_DENIED);
+    SCHECK(rename_by_handle(h, FileRenameInfoEx, FILE_RENAME_FLAG_REPLACE_IF_EXISTS | 0x40 /* IGNORE_READONLY_ATTRIBUTE */, L"ren_f.bin") && gone("ren_e.bin"));
+    CloseHandle(h);
+    make_file("ren_g.bin");
+    h = CreateFileA("ren_g.bin", GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    t = CreateFileA("ren_f.bin", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    SCHECK(!rename_by_handle(h, FileRenameInfoEx, FILE_RENAME_FLAG_REPLACE_IF_EXISTS, L"ren_f.bin") && GetLastError() == ERROR_ACCESS_DENIED);
+    SCHECK(rename_by_handle(h, FileRenameInfoEx, FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS, L"ren_f.bin") && gone("ren_g.bin"));
+    CloseHandle(t); CloseHandle(h);
+    /* a directory is never replaced */
+    CreateDirectoryA("ren_dir", NULL); make_file("ren_h.bin");
+    SetLastError(0);
+    SCHECK(!MoveFileExA("ren_h.bin", "ren_dir", MOVEFILE_REPLACE_EXISTING) && GetLastError() == ERROR_ACCESS_DENIED);
+    RemoveDirectoryA("ren_dir"); DeleteFileA("ren_h.bin"); DeleteFileA("ren_f.bin");
+    SetLastError(0);
+    SCHECK(!MoveFileA("ren_missing.bin", "ren_x.bin") && GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strncmp(argv[1], "share-", 6)) return share_child(argc, argv);
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
     HANDLE h = CreateFileA("C:\\titania_test\\Data.TXT", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -190,6 +578,13 @@ int main(void) {
     int rf = test_locks_attrs_times();
     rf |= test_sync_handle_overlapped_offset();
     rf |= test_set_file_pointer_errors();
+    test_share_matrix();
+    test_share_cross_process();
+    test_delete_open_file();
+    test_delete_on_close();
+    test_disposition();
+    test_rename();
+    rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;
 }
