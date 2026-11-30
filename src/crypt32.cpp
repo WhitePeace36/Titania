@@ -1317,6 +1317,18 @@ BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
     }
     return put_bytes(v.data(), v.size(), out, len);
 }
+/* a property change would be written through a store opened with CERT_STORE_READONLY_FLAG: a
+ * registry or file store, or a system store (collection) over them. Memory stores ignore the flag. */
+bool persists_read_only(context *c)
+{
+    for (context *x = c; x; x = x->link) {
+        store *s = x->st;
+        if (!s || s == world()) continue;
+        if (s->kind == SK_COLLECTION && (s->readonly || (s->flags & OPEN_READONLY))) return true;
+        if (!x->link && x->in_store && s->readonly && !s->loading && (s->kind == SK_REG || s->kind == SK_FILE)) return true;
+    }
+    return false;
+}
 BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
 {
     cprops *p = c->p;
@@ -1342,6 +1354,14 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
     }
     default: break;
     }
+    /* Windows: the store's provider refuses to persist it (the context keeps its old value);
+     * CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG sets it on the context alone, and with
+     * CERT_SET_PROPERTY_IGNORE_PERSIST_ERROR_FLAG a refused write does not fail the call */
+    bool inhibit = flags & 0x40000000;
+    if (!inhibit && persists_read_only(c)) {
+        if (!(flags & 0x80000000)) return fail(E_ACCESSDENIED_);
+        inhibit = true;
+    }
     if (!data) {
         tt::ScopedLock l(p->lock);
         for (auto it = p->list.begin(); it != p->list.end(); ++it) if (it->id == id) { p->list.erase(it); break; }
@@ -1358,7 +1378,8 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         set_prop_raw(p, id, b->pbData, b->cbData);
     }
     context *t = ctx_target(c);
-    if (t->st && t->in_store && !(flags & 0x80000000 /* CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG */)) persist_change(t->st, t, false);
+    /* bug: 0x80000000 (IGNORE_PERSIST_ERROR) was taken for INHIBIT_PERSIST (0x40000000) */
+    if (t->st && t->in_store && !inhibit) persist_change(t->st, t, false);
     return TRUE;
 }
 DWORD enum_props(context *c, DWORD prev)

@@ -769,6 +769,14 @@ static void test_serialization(void)
     CHECK(fs && count_certs(fs) == 1);
     CHECKERR(CertAddEncodedCertificateToStore(fs, X509_ASN_ENCODING, fx_inter_der, sizeof fx_inter_der, CERT_STORE_ADD_NEW, NULL), E_ACCESSDENIED);
     CHECKERR(CertControlStore(fs, 0, CERT_STORE_CTRL_COMMIT, NULL), E_ACCESSDENIED);
+    PCCERT_CONTEXT fc = CertEnumCertificatesInStore(fs, NULL);
+    CRYPT_DATA_BLOB ffn = { 4, (BYTE *)L"F" };
+    CHECK(fc != NULL);
+    if (fc) {   /* a read-only file store refuses persisted properties (CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG: the context only) */
+        CHECKERR(CertSetCertificateContextProperty(fc, CERT_FRIENDLY_NAME_PROP_ID, 0, &ffn), E_ACCESSDENIED);
+        CHECK(CertSetCertificateContextProperty(fc, CERT_FRIENDLY_NAME_PROP_ID, CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG, &ffn));
+        CertFreeCertificateContext(fc);
+    }
     CertCloseStore(fs, 0);
     CHECKERR(CertOpenStore(CERT_STORE_PROV_FILENAME_A, 0, 0, CERT_STORE_CREATE_NEW_FLAG, path), ERROR_FILE_EXISTS);
     CHECKERR(CertOpenStore(CERT_STORE_PROV_FILENAME_A, 0, 0, CERT_STORE_READONLY_FLAG | CERT_FILE_STORE_COMMIT_ENABLE_FLAG, path), E_INVALIDARG);
@@ -828,7 +836,41 @@ static void test_system_and_registry_stores(void)
     PCCERT_CONTEXT viaro = ro ? CertFindCertificateInStore(ro, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL) : NULL;
     CHECK(viaro != NULL);
     if (viaro) CHECKERR(CertDeleteCertificateFromStore(viaro), E_ACCESSDENIED);
+    /* bug: properties set through a read-only system store were written to the registry. Windows' provider
+     * refuses (the context keeps its old value) unless CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG asks for the
+     * context alone; key handles are never persisted */
+    CRYPT_DATA_BLOB fn2 = { 8, (BYTE *)L"New" };
+    if (viaro) {
+        CHECKERR(CertSetCertificateContextProperty(viaro, CERT_FRIENDLY_NAME_PROP_ID, 0, &fn2), E_ACCESSDENIED);
+        pl = sizeof pb;
+        CHECK(CertGetCertificateContextProperty(viaro, CERT_FRIENDLY_NAME_PROP_ID, pb, &pl) && !wcscmp((WCHAR *)pb, L"Code"));
+        CHECKERR(CertSetCertificateContextProperty(viaro, CERT_FRIENDLY_NAME_PROP_ID, 0, NULL), E_ACCESSDENIED);   /* removing it too */
+        CHECKERR(CertSetCertificateContextProperty(viaro, CERT_DESCRIPTION_PROP_ID, 0, &fn2), E_ACCESSDENIED);
+        CERT_KEY_CONTEXT kc = { sizeof kc, 0, AT_KEYEXCHANGE };
+        CHECK(CertSetCertificateContextProperty(viaro, CERT_KEY_CONTEXT_PROP_ID, 0, &kc));
+        CHECK(CertSetCertificateContextProperty(viaro, CERT_KEY_CONTEXT_PROP_ID, 0, NULL));
+        CHECK(CertSetCertificateContextProperty(viaro, CERT_FRIENDLY_NAME_PROP_ID, CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG, &fn2));
+        pl = sizeof pb;
+        CHECK(CertGetCertificateContextProperty(viaro, CERT_FRIENDLY_NAME_PROP_ID, pb, &pl) && !wcscmp((WCHAR *)pb, L"New"));
+        CRYPT_DATA_BLOB d2 = { 8, (BYTE *)L"Dsc" };
+        CHECK(CertSetCertificateContextProperty(viaro, CERT_DESCRIPTION_PROP_ID, CERT_SET_PROPERTY_IGNORE_PERSIST_ERROR_FLAG, &d2));   /* refused write, ignored */
+        pl = sizeof pb;
+        CHECK(CertGetCertificateContextProperty(viaro, CERT_DESCRIPTION_PROP_ID, pb, &pl) && !wcscmp((WCHAR *)pb, L"Dsc"));
+        CertFreeCertificateContext(viaro);
+    }
     CertCloseStore(ro, 0);
+    /* what the registry has (a registry store reads it afresh; opens of a system store share one cache) */
+    HKEY myk = NULL;
+    RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\SystemCertificates\\MY", 0, KEY_READ, &myk);
+    HCERTSTORE ro2 = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, CERT_STORE_READONLY_FLAG, myk);
+    PCCERT_CONTEXT viaro2 = ro2 ? CertFindCertificateInStore(ro2, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL) : NULL;
+    pl = sizeof pb;
+    CHECK(viaro2 && CertGetCertificateContextProperty(viaro2, CERT_FRIENDLY_NAME_PROP_ID, pb, &pl) && !wcscmp((WCHAR *)pb, L"Code"));   /* not persisted */
+    pl = sizeof pb;
+    CHECKERR(CertGetCertificateContextProperty(viaro2, CERT_DESCRIPTION_PROP_ID, pb, &pl), CRYPT_E_NOT_FOUND);
+    if (viaro2) CertFreeCertificateContext(viaro2);
+    CertCloseStore(ro2, 0);
+    RegCloseKey(myk);
     /* bug: CERT_SYSTEM_STORE_RELOCATE_FLAG (0x80000000) went unnoticed and its para was read as the name */
     CERT_SYSTEM_STORE_RELOCATE_PARA rp = { { HKEY_CURRENT_USER }, { L"MY" } };
     CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_RELOCATE_FLAG, &rp), E_INVALIDARG);
@@ -873,6 +915,35 @@ static void test_system_and_registry_stores(void)
     rs = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, rk);
     CHECK(rs && count_certs(rs) == 1);
     CertCloseStore(rs, 0);
+    /* a registry store opened read-only refuses persisted properties too; a writable one keeps them */
+    rs = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, CERT_STORE_READONLY_FLAG, rk);
+    PCCERT_CONTEXT rc = rs ? CertEnumCertificatesInStore(rs, NULL) : NULL;
+    CRYPT_DATA_BLOB rfn = { 6, (BYTE *)L"RO" };
+    CHECK(rc != NULL);
+    if (rc) { CHECKERR(CertSetCertificateContextProperty(rc, CERT_FRIENDLY_NAME_PROP_ID, 0, &rfn), E_ACCESSDENIED); CertFreeCertificateContext(rc); }
+    CertCloseStore(rs, 0);
+    rs = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, rk);
+    rc = rs ? CertEnumCertificatesInStore(rs, NULL) : NULL;
+    CHECK(rc && CertSetCertificateContextProperty(rc, CERT_FRIENDLY_NAME_PROP_ID, 0, &rfn));
+    CRYPT_DATA_BLOB rds = { 6, (BYTE *)L"In" };   /* writable store, CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG: the context only */
+    CHECK(rc && CertSetCertificateContextProperty(rc, CERT_DESCRIPTION_PROP_ID, CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG, &rds));
+    if (rc) CertFreeCertificateContext(rc);
+    CertCloseStore(rs, 0);
+    rs = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, CERT_STORE_READONLY_FLAG, rk);
+    rc = rs ? CertEnumCertificatesInStore(rs, NULL) : NULL;
+    BYTE rb[16]; DWORD rbl = sizeof rb;
+    CHECK(rc && CertGetCertificateContextProperty(rc, CERT_FRIENDLY_NAME_PROP_ID, rb, &rbl) && !wcscmp((WCHAR *)rb, L"RO"));
+    rbl = sizeof rb;
+    CHECKERR(CertGetCertificateContextProperty(rc, CERT_DESCRIPTION_PROP_ID, rb, &rbl), CRYPT_E_NOT_FOUND);   /* bug: the flag value was wrong, it persisted */
+    if (rc) CertFreeCertificateContext(rc);
+    CertCloseStore(rs, 0);
+    /* a memory store ignores CERT_STORE_READONLY_FLAG (as Windows) */
+    HCERTSTORE mro = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_READONLY_FLAG, NULL);
+    PCCERT_CONTEXT mc = NULL;
+    CHECK(mro && CertAddEncodedCertificateToStore(mro, X509_ASN_ENCODING, fx_inter_der, sizeof fx_inter_der, CERT_STORE_ADD_NEW, &mc));
+    CHECK(mc && CertSetCertificateContextProperty(mc, CERT_FRIENDLY_NAME_PROP_ID, 0, &rfn));
+    if (mc) CertFreeCertificateContext(mc);
+    CertCloseStore(mro, 0);
     CHECK(!CertOpenStore(CERT_STORE_PROV_REG, 0, 0, CERT_STORE_DELETE_FLAG, rk));
     rs = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, rk);
     CHECK(rs && count_certs(rs) == 0);
