@@ -1,0 +1,159 @@
+/*
+ * winmm multimedia timers: timeSetEvent/timeKillEvent, and timeGetSystemTime/mmsystemGetVersion.
+ *
+ * As on Windows, one timer thread at THREAD_PRIORITY_TIME_CRITICAL serves at most 16 timers;
+ * periodic timers keep their phase (each tick is due one period after the previous one was due).
+ * Callbacks (or SetEvent/PulseEvent) run on that thread without any lock held, so a callback may
+ * set or kill timers, its own included. TIME_KILL_SYNCHRONOUS: timeKillEvent returns only once no
+ * callback of the timer runs any more (unless called from the timer thread itself). Timer IDs are
+ * not reused right away (Wine's timer tests: a killed or expired ID fails with TIMERR_NOCANDO);
+ * they are 16-bit as Wine's (programs keep them in a WORD).
+ *
+ * A timer holds a timeBeginPeriod reference of its resolution (at least 1 ms, at most its delay)
+ * while it exists, as Windows raises the clock resolution for it: the KUSER_SHARED_DATA clocks then
+ * tick that finely even under TITANIA_TICK_MS=15.625. The thread runs with the MMCSS "Audio"
+ * scheduling (tt_mmcss_scope: realtime where rtkit or RLIMIT_RTPRIO allow it, a negative nice value
+ * otherwise; a callback that runs past RLIMIT_RTTIME only loses the boost, see avrt.cpp).
+ * During process shutdown (RtlDllShutdownInProgress) other threads are frozen, possibly inside a
+ * callback: timeSetEvent/timeKillEvent never block then (try-lock, no TIME_KILL_SYNCHRONOUS wait).
+ */
+#include "titania.h"
+#include "mmcss.h"
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+
+namespace {
+
+constexpr UINT TIME_PERIODIC = 0x1, TIME_CALLBACK_EVENT_SET = 0x10, TIME_CALLBACK_EVENT_PULSE = 0x20, TIME_KILL_SYNCHRONOUS = 0x100;
+constexpr UINT TIMERR_NOERROR = 0, TIMERR_NOCANDO = 97;
+constexpr UINT MAX_TIMERS = 16, MIN_DELAY = 1, MAX_DELAY = 1000000;   /* timeGetDevCaps' period range */
+typedef void (WINAPI *timecb_t)(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWORD_PTR dw2);
+typedef std::chrono::steady_clock clk;
+
+struct MmTimer {
+    UINT id = 0;   /* 0: free */
+    UINT delay = 0, flags = 0;
+    clk::time_point due;
+    void *func = nullptr;
+    DWORD_PTR user = 0;
+    UINT period = 0;   /* the timeBeginPeriod reference it holds (0: none) */
+};
+
+std::mutex lock;
+std::condition_variable wake;
+std::recursive_mutex cb_lock;   /* held around TIME_KILL_SYNCHRONOUS callbacks (recursive: a callback may kill its timer) */
+MmTimer timers[MAX_TIMERS];
+UINT created = 0;
+HANDLE thread = nullptr;
+DWORD thread_id = 0;
+
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+bool shutting_down() { return ((BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress"))() != 0; }
+void period_ref(UINT p, bool begin)
+{
+    if (!p) return;
+    typedef UINT (WINAPI *period_t)(UINT);
+    ((period_t)tt_builtin_lookup("winmm", begin ? "timeBeginPeriod" : "timeEndPeriod"))(p);
+}
+
+DWORD WINAPI timer_thread(void *)
+{
+    auto set_event = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent"), pulse_event = k32<BOOL (WINAPI *)(HANDLE)>("PulseEvent");
+    tt_mmcss_scope mmcss("Audio");   /* bug: SetThreadPriority(TIME_CRITICAL) alone is a no-op without CAP_SYS_NICE */
+    std::unique_lock<std::mutex> l(lock);
+    for (;;) {
+        MmTimer *next = nullptr;
+        for (MmTimer &t : timers)
+            if (t.id && (!next || t.due < next->due)) next = &t;
+        if (!next) { wake.wait(l); continue; }
+        if (clk::now() < next->due) { wake.wait_until(l, next->due); continue; }   /* re-evaluated: timers may have changed */
+        MmTimer t = *next;
+        if (t.flags & TIME_PERIODIC) next->due += std::chrono::milliseconds(t.delay);
+        else { next->id = 0; next->period = 0; }   /* a one-shot timer is gone once it fires */
+        /* TIME_KILL_SYNCHRONOUS: cb_lock is taken before the timer lock goes, so a timeKillEvent that
+         * finds the timer still set waits for this callback (bug in the first version: taken after,
+         * a kill in between returned and the callback still ran) */
+        std::unique_lock<std::recursive_mutex> c(cb_lock, std::defer_lock);
+        bool fn = !(t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE));
+        if (fn && (t.flags & TIME_KILL_SYNCHRONOUS)) c.lock();
+        l.unlock();
+        if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
+        else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
+        else ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);
+        if (c.owns_lock()) c.unlock();
+        if (!(t.flags & TIME_PERIODIC)) period_ref(t.period, false);
+        l.lock();
+    }
+    return 0;
+}
+
+}   // namespace
+
+static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWORD_PTR user, UINT flags)
+{
+    if (delay < MIN_DELAY || delay > MAX_DELAY) return 0;
+    if (!func && !(flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE))) return 0;
+    UINT period = resolution < 1 ? 1 : resolution > delay ? delay : resolution;
+    if (period >= 16) period = 0;   /* coarser than the default tick: changes nothing */
+    bool down = shutting_down();
+    UINT id = 0;
+    {
+        std::unique_lock<std::mutex> l(lock, std::defer_lock);
+        if (down) { if (!l.try_lock()) return 0; } else l.lock();   /* a frozen thread may hold it */
+        UINT i = 0;
+        while (i < MAX_TIMERS && timers[i].id) i++;
+        if (i == MAX_TIMERS) return 0;   /* Windows' limit (Wine's tests: the 17th fails) */
+        /* fresh 16-bit IDs (bug: they outgrew a WORD after ~4096 timers); i stays id % 16 */
+        do id = (WORD)(MAX_TIMERS * ++created + i); while (!id);
+        MmTimer &t = timers[i];
+        t.id = id; t.delay = delay; t.flags = flags; t.func = func; t.user = user;
+        t.period = down ? 0 : period;
+        t.due = clk::now() + std::chrono::milliseconds(delay);
+        if (!thread) {
+            thread = k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(
+                nullptr, 0, timer_thread, nullptr, 0, &thread_id);
+            if (!thread) { t.id = 0; return 0; }
+            k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(thread, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
+        }
+    }
+    period_ref(down ? 0 : period, true);   /* outside the lock: it takes its own */
+    wake.notify_one();
+    return id;
+}
+
+static WINAPI UINT tt_timeKillEvent(UINT id)
+{
+    UINT flags, period;
+    bool down = shutting_down();
+    {
+        std::unique_lock<std::mutex> l(lock, std::defer_lock);
+        if (down) { if (!l.try_lock()) return TIMERR_NOCANDO; } else l.lock();
+        MmTimer &t = timers[id % MAX_TIMERS];
+        if (!id || t.id != id) return TIMERR_NOCANDO;
+        flags = t.flags; period = t.period;
+        t.id = 0; t.period = 0;
+    }
+    wake.notify_one();
+    /* during shutdown the timer thread is frozen, maybe inside a callback holding cb_lock: no wait
+     * (bug: timeKillEvent from DLL_PROCESS_DETACH blocked until the exit watchdog, 5 s) */
+    if (down) return TIMERR_NOERROR;
+    period_ref(period, false);
+    /* wait for a running callback of it (the timer thread itself holds cb_lock already: recursive) */
+    if (flags & TIME_KILL_SYNCHRONOUS) { std::lock_guard<std::recursive_mutex> c(cb_lock); }
+    return TIMERR_NOERROR;
+}
+
+/* MMTIME in milliseconds since system start (timeGetTime); a short size leaves it alone */
+static WINAPI UINT tt_timeGetSystemTime(UINT *mmt, UINT size)
+{
+    if (!mmt) return 11;   /* MMSYSERR_INVALPARAM */
+    if (size >= 12 /* sizeof(MMTIME) */) {
+        mmt[0] = 1;   /* TIME_MS */
+        mmt[1] = ((DWORD (WINAPI *)(void))tt_builtin_lookup("winmm", "timeGetTime"))();
+    }
+    return 0;
+}
+static WINAPI UINT tt_mmsystemGetVersion(void) { return 0x030A; }
+
+TT_EXPORTS("winmm", winmm_timer, TT_X(timeSetEvent), TT_X(timeKillEvent), TT_X(timeGetSystemTime), TT_X(mmsystemGetVersion))

@@ -71,7 +71,8 @@ run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi ca
 run "rtl (Ldr (resources, loader lock, DLL notifications, directories, relocations, IFEO), environment blocks, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
 run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format suggest/details)" "MSACM OK" env TITANIA_STRICT=1 ../titania msacm.exe
-run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; waveIn/MIDI without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
+run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; multimedia timers; waveIn/MIDI without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
+run "winmm timers raise the KUSER_SHARED_DATA tick for their lifetime (TITANIA_TICK_MS=15.625, a 1 ms timeSetEvent)" "WINMM KUSER OK" env TITANIA_STRICT=1 TITANIA_TICK_MS=15.625 ../titania winmm.exe kuser
 # d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture
 if [ "$B" = build32 ]; then VKU=/usr/lib32/libvkd3d-utils.so.1; else VKU=/usr/lib/libvkd3d-utils.so.1; fi
 if [ -e "$VKU" ]; then

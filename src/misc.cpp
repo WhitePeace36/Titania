@@ -845,8 +845,6 @@ static WINAPI UINT tt_timeEndPeriod(UINT p)
 static WINAPI UINT tt_timeGetDevCaps(UINT *c, UINT n) { if (!c || n < 8) return 97 /* TIMERR_NOCANDO */; c[0] = 1; c[1] = 1000000; return 0; }
 static WINAPI DWORD tt_winmm_timeGetTime(void) { return (DWORD)tt_tick_ms(); }   /* as kernel32's timeGetTime and GetTickCount */
 static WINAPI UINT tt_midiOutGetNumDevs(void) { return 0; }
-static WINAPI UINT tt_timeSetEvent(UINT d, UINT r, void *cb, DWORD_PTR u, UINT f) { (void)d; (void)r; (void)cb; (void)u; (void)f; TT_FIXME("timeSetEvent\n"); return 1; }
-static WINAPI UINT tt_timeKillEvent(UINT id) { (void)id; return 0; }
 
 static WINAPI LONG tt_DwmIsCompositionEnabled(BOOL *e) { *e = TRUE; return S_OK; }
 /* the monitor whose vblanks are "the composition" for this process: the one its focus window is
@@ -953,7 +951,7 @@ static WINAPI LONG tt_DwmEnableBlurBehindWindow(HWND h, const void *b) { (void)h
 
 TT_EXPORTS("winmm", winmm,
     TT_X(timeBeginPeriod), TT_X(timeEndPeriod), TT_X(timeGetDevCaps), { "timeGetTime", (void *)tt_winmm_timeGetTime },
-    TT_X(midiOutGetNumDevs), TT_X(timeSetEvent), TT_X(timeKillEvent))
+    TT_X(midiOutGetNumDevs))   /* timeSetEvent/timeKillEvent: winmm_timer.cpp */
 TT_EXPORTS("dwmapi", dwmapi,
     TT_X(DwmIsCompositionEnabled), TT_X(DwmFlush), TT_X(DwmGetWindowAttribute), TT_X(DwmSetWindowAttribute), TT_X(DwmExtendFrameIntoClientArea),
     TT_X(DwmEnableMMCSS), TT_X(DwmGetCompositionTimingInfo), TT_X(DwmSetPresentParameters), TT_X(TitaniaVblankTest), TT_X(DwmGetColorizationColor), TT_X(DwmEnableBlurBehindWindow))

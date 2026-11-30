@@ -633,8 +633,177 @@ static void test_wavein_alaw(void)
     waveInClose(h);
 }
 
-int main(void)
+/* ---- multimedia timers (bug: timeSetEvent was a stub that returned an ID and never fired) ---- */
+static volatile LONG mmt_count, mmt_prio = -100, mmt_inside;
+static volatile UINT mmt_id_seen;
+static void CALLBACK mmt_tick(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWORD_PTR dw2)
 {
+    (void)msg; (void)user; (void)dw1; (void)dw2;
+    InterlockedIncrement(&mmt_inside);
+    mmt_id_seen = id;
+    mmt_prio = GetThreadPriority(GetCurrentThread());
+    InterlockedIncrement(&mmt_count);
+    Sleep(2);
+    InterlockedDecrement(&mmt_inside);
+}
+static volatile LONG mmt_kill_rc = -1;
+static void CALLBACK mmt_kill_self(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWORD_PTR dw2)
+{
+    (void)msg; (void)dw1; (void)dw2;
+    mmt_kill_rc = timeKillEvent(id);   /* from its own callback, also with TIME_KILL_SYNCHRONOUS */
+    SetEvent((HANDLE)user);
+}
+UINT WINAPI mmsystemGetVersion(void);   /* not in mingw-w64's mmsystem.h */
+static void test_mmtimer(void)
+{
+    /* bad delays, no callback */
+    CHECK(timeSetEvent(0, 0, mmt_tick, 0, TIME_PERIODIC) == 0);
+    CHECK(timeSetEvent(1000001, 0, mmt_tick, 0, TIME_PERIODIC) == 0);
+    CHECK(timeSetEvent(10, 0, NULL, 0, TIME_PERIODIC) == 0);
+    CHECK(timeKillEvent(0) == TIMERR_NOCANDO && timeKillEvent(12345) == TIMERR_NOCANDO);
+
+    /* periodic: about 25 ticks in 250 ms, on a time-critical thread, with the ID */
+    mmt_count = 0;
+    UINT id = timeSetEvent(10, 1, mmt_tick, 0, TIME_PERIODIC);
+    CHECK(id != 0);
+    Sleep(255);
+    LONG n = mmt_count;
+    CHECK(timeKillEvent(id) == TIMERR_NOERROR);
+    printf("mm timer: %ld ticks of 10 ms in 255 ms\n", n);
+    CHECK(n >= 15 && n <= 30);
+    CHECK(mmt_id_seen == id && mmt_prio == THREAD_PRIORITY_TIME_CRITICAL);
+    CHECK(timeKillEvent(id) == TIMERR_NOCANDO);   /* twice */
+    Sleep(30);
+    n = mmt_count;
+    Sleep(50);
+    CHECK(mmt_count == n);   /* no ticks after the kill */
+
+    /* one-shot: fires once, then its ID is gone */
+    mmt_count = 0;
+    id = timeSetEvent(20, 0, mmt_tick, 0, TIME_ONESHOT);
+    CHECK(id != 0);
+    Sleep(120);
+    CHECK(mmt_count == 1);
+    CHECK(timeKillEvent(id) == TIMERR_NOCANDO);
+
+    /* events; at most 16 timers; IDs are not reused right away */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    UINT many[17];
+    for (int i = 0; i < 17; i++) many[i] = timeSetEvent(10000, 0, (LPTIMECALLBACK)ev, 0, TIME_CALLBACK_EVENT_SET);
+    for (int i = 0; i < 16; i++) CHECK(many[i] != 0);
+    CHECK(many[16] == 0);
+    for (int i = 0; i < 16; i++) CHECK(timeKillEvent(many[i]) == TIMERR_NOERROR);
+    UINT a = timeSetEvent(10, 0, (LPTIMECALLBACK)ev, 0, TIME_CALLBACK_EVENT_SET);
+    CHECK(a && WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);
+    UINT b = timeSetEvent(1000, 0, (LPTIMECALLBACK)ev, 0, TIME_CALLBACK_EVENT_SET);
+    CHECK(b && b != a);
+    CHECK(timeKillEvent(a) == TIMERR_NOCANDO && timeKillEvent(b) == TIMERR_NOERROR);
+
+    /* killed from its own callback, with and without TIME_KILL_SYNCHRONOUS (no deadlock) */
+    mmt_kill_rc = -1;
+    CHECK(timeSetEvent(10, 0, mmt_kill_self, (DWORD_PTR)ev, TIME_PERIODIC) != 0);
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && mmt_kill_rc == TIMERR_NOERROR);
+    mmt_kill_rc = -1;
+    CHECK(timeSetEvent(10, 0, mmt_kill_self, (DWORD_PTR)ev, TIME_PERIODIC | TIME_KILL_SYNCHRONOUS) != 0);
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && mmt_kill_rc == TIMERR_NOERROR);
+
+    /* TIME_KILL_SYNCHRONOUS from another thread: no callback runs once timeKillEvent returned */
+    mmt_count = 0;
+    id = timeSetEvent(1, 0, mmt_tick, 0, TIME_PERIODIC | TIME_KILL_SYNCHRONOUS);
+    CHECK(id != 0);
+    DWORD dl = GetTickCount();
+    while (!mmt_inside && mmt_count < 50 && GetTickCount() - dl < 2000) Sleep(0);
+    CHECK(timeKillEvent(id) == TIMERR_NOERROR);
+    CHECK(mmt_inside == 0);
+
+    /* IDs fit a WORD however many timers came before (bug: they outgrew 16 bits after ~4096) */
+    int bad = 0;
+    for (int i = 0; i < 70000 && bad < 3; i++) {
+        UINT t = timeSetEvent(100000, 0, (LPTIMECALLBACK)ev, 0, TIME_CALLBACK_EVENT_SET);
+        if (!t || t > 0xFFFF || timeKillEvent((WORD)t) != TIMERR_NOERROR) bad++;
+    }
+    CHECK(bad == 0);
+    CloseHandle(ev);
+
+    /* timeGetSystemTime: milliseconds since start; a short size leaves the MMTIME alone */
+    MMTIME mt;
+    memset(&mt, 0xcc, sizeof mt);
+    CHECK(timeGetSystemTime(&mt, 4) == MMSYSERR_NOERROR && mt.wType == 0xcccccccc);
+    DWORD t0 = timeGetTime();
+    CHECK(timeGetSystemTime(&mt, sizeof mt) == MMSYSERR_NOERROR && mt.wType == TIME_MS && mt.u.ms - t0 < 100);
+    CHECK(mmsystemGetVersion() == 0x030A);
+}
+
+/* ExitProcess while a TIME_KILL_SYNCHRONOUS callback runs: DLL_PROCESS_DETACH kills the timer (the
+ * child of test_mmtimer_exit) */
+static int exit_child(void)
+{
+    HMODULE dll = LoadLibraryA("winmm_timer_dll.dll");
+    BOOL (*start)(HANDLE) = dll ? (BOOL (*)(HANDLE))GetProcAddress(dll, "start_timer") : NULL;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!start || !start(ev)) { printf("no timer\n"); return 1; }
+    WaitForSingleObject(ev, 2000);
+    ExitProcess(0);
+}
+/* bug: timeKillEvent in DLL_PROCESS_DETACH waited for the frozen timer thread's callback, and the
+ * exit took until the 5 s watchdog */
+static void test_mmtimer_exit(void)
+{
+    char cmd[MAX_PATH + 32], out[512] = "";
+    GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    strcat(cmd, " exitdetach");
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd, wr;
+    CHECK(CreatePipe(&rd, &wr, &sa, 0));
+    STARTUPINFOA si = { sizeof si };
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi;
+    DWORD t0 = GetTickCount();
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+    CloseHandle(wr);
+    DWORD n, got = 0;
+    while (got < sizeof out - 1 && ReadFile(rd, out + got, sizeof out - 1 - got, &n, NULL) && n) got += n;
+    out[got] = 0;
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+    DWORD el = GetTickCount() - t0;
+    printf("exit with a synchronous timer in its callback: %lu ms; child said: %s", el, out);
+    CHECK(strstr(out, "DETACH DONE kill=0") != NULL);   /* detach ran to its end, and the kill worked */
+    CHECK(el < 3000);
+    CloseHandle(rd); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* the KUSER_SHARED_DATA clocks tick at the timer's resolution while it exists, also with the coarse
+ * Windows default (run with TITANIA_TICK_MS=15.625); GetTickCount/timeGetTime advance per tick */
+static volatile LONG kt_n;
+static DWORD kt_itime[200], kt_tick[200];
+static void CALLBACK kt_cb(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWORD_PTR dw2)
+{
+    (void)id; (void)msg; (void)user; (void)dw1; (void)dw2;
+    LONG i = kt_n;
+    if (i >= 200) return;
+    kt_itime[i] = *(volatile DWORD *)0x7FFE0008;   /* InterruptTime.LowPart (100 ns) */
+    kt_tick[i] = GetTickCount();
+    kt_n = i + 1;
+}
+static int distinct(const DWORD *v, int n) { int d = 1; for (int i = 1; i < n; i++) d += v[i] != v[i - 1]; return d; }
+static int kuser_child(void)
+{
+    UINT id = timeSetEvent(1, 1, kt_cb, 0, TIME_PERIODIC);
+    CHECK(id != 0);
+    DWORD t0 = GetTickCount();
+    while (kt_n < 200 && GetTickCount() - t0 < 3000) Sleep(10);
+    timeKillEvent(id);
+    int di = distinct(kt_itime, 200), dt = distinct(kt_tick, 200);
+    printf("1 ms timer: %d distinct KUSER InterruptTime values, %d GetTickCount values in 200 ticks\n", di, dt);
+    CHECK(kt_n == 200 && di >= 100 && dt >= 100);   /* bug: the page stepped 15.6 ms (13 values) */
+    printf(fails ? "WINMM KUSER FAILED\n" : "WINMM KUSER OK\n");
+    return fails != 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "exitdetach")) return exit_child();
+    if (argc > 1 && !strcmp(argv[1], "kuser")) return kuser_child();
     static BYTE pcm[8000 * 2];                              /* 2 s of 8 kHz 8-bit mono */
     memset(pcm, 0x80, sizeof pcm);
     WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 1, 8000, 8000, 1, 8, 0 };
@@ -841,6 +1010,8 @@ int main(void)
         CHECK(midiOutGetErrorTextA(MMSYSERR_BADDEVICEID, (char *)&mc, 64) == MMSYSERR_NOERROR);
     }
 
+    test_mmtimer();
+    test_mmtimer_exit();
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_extensible();
     test_mixer();
