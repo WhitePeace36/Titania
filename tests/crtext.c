@@ -1689,6 +1689,117 @@ static void test_tempnames(void)
     SetCurrentDirectoryA(cwd);
 }
 
+/* ---- wide integer parsing (src/msvcrt.cpp): Unicode blanks and digits, ranges (Wine's string.c tables, Windows-verified) ---- */
+static void test_wide_ints(void)
+{
+    long (__cdecl *wtol_)(const wchar_t *, wchar_t **, int) = (long (__cdecl *)(const wchar_t *, wchar_t **, int))crt("wcstol");
+    unsigned long (__cdecl *wtoul_)(const wchar_t *, wchar_t **, int) = (unsigned long (__cdecl *)(const wchar_t *, wchar_t **, int))crt("wcstoul");
+    long long (__cdecl *wtoi64_)(const wchar_t *, wchar_t **, int) = (long long (__cdecl *)(const wchar_t *, wchar_t **, int))crt("_wcstoi64");
+    unsigned long long (__cdecl *wtoui64_)(const wchar_t *, wchar_t **, int) = (unsigned long long (__cdecl *)(const wchar_t *, wchar_t **, int))crt("_wcstoui64");
+    long long (__cdecl *wtoll_l)(const wchar_t *, wchar_t **, int, void *) = (long long (__cdecl *)(const wchar_t *, wchar_t **, int, void *))crt("_wcstoll_l");
+    int (__cdecl *wtoi)(const wchar_t *) = (int (__cdecl *)(const wchar_t *))crt("_wtoi");
+    long (__cdecl *wtol)(const wchar_t *) = (long (__cdecl *)(const wchar_t *))crt("_wtol");
+    long long (__cdecl *wtoi64)(const wchar_t *) = (long long (__cdecl *)(const wchar_t *))crt("_wtoi64");
+    int (__cdecl *wtoi_l)(const wchar_t *, void *) = (int (__cdecl *)(const wchar_t *, void *))crt("_wtoi_l");
+    long long (__cdecl *wtoll)(const wchar_t *) = (long long (__cdecl *)(const wchar_t *))crt("_wtoll");
+    int (__cdecl *atoi_)(const char *) = (int (__cdecl *)(const char *))crt("atoi");
+    long (__cdecl *atol_)(const char *) = (long (__cdecl *)(const char *))crt("atol");
+    int (__cdecl *atoi_l)(const char *, void *) = (int (__cdecl *)(const char *, void *))crt("_atoi_l");
+    HMODULE u = LoadLibraryA("ucrtbase.dll");
+    int (__cdecl *uwtoi)(const wchar_t *) = (int (__cdecl *)(const wchar_t *))GetProcAddress(u, "_wtoi");
+    long long (__cdecl *uwtoi64)(const wchar_t *) = (long long (__cdecl *)(const wchar_t *))GetProcAddress(u, "_wtoi64");
+    int (__cdecl *uatoi)(const char *) = (int (__cdecl *)(const char *))GetProcAddress(u, "atoi");
+    long (__cdecl *uwcstol)(const wchar_t *, wchar_t **, int) = (long (__cdecl *)(const wchar_t *, wchar_t **, int))GetProcAddress(u, "wcstol");
+    if (!wtol_ || !wtoul_ || !wtoi64_ || !wtoui64_ || !wtoll_l || !wtoi || !wtol || !wtoi64 || !wtoi_l || !wtoll || !atoi_ || !atol_ || !atoi_l ||
+        !uwtoi || !uwtoi64 || !uatoi || !uwcstol) { CHECK(0); return; }
+    static const struct { WCHAR str[24]; long res; unsigned long ures; int base; } t32[] = {
+        { L"9", 9, 9, 10 }, { L" ", 0, 0 }, { L"-1234", -1234, (unsigned long)-1234 }, { L"\x09\x0a\x0b\x0c\x0d -123", -123, (unsigned long)-123 },
+        { L"\xa0\x2002\x2003\x2028\x3000 +44", 44, 44 }, { { 0x3231 }, 0, 0 }, { { 0x4e00 }, 0, 0 }, { { 0x0bef }, 0, 0 },
+        { { 0x0e59 }, 9, 9 }, { { 0xff19 }, 9, 9 }, { { 0x00b9 }, 0, 0 }, { { '-',0x0e50,'x',0xff19,'1' }, -0x91, (unsigned long)-0x91 },
+        { { '+',0x0e50,0xff17,'1' }, 071, 071 }, { { 0xff19,'f',0x0e59,0xff46 }, 0x9f9, 0x9f9, 16 },
+        { L"2147483647", 2147483647, 2147483647 }, { L"2147483648", LONG_MAX, 2147483648ul }, { L"4294967295", LONG_MAX, 4294967295ul },
+        { L"4294967296", LONG_MAX, ULONG_MAX }, { L"9223372036854775807", LONG_MAX, ULONG_MAX }, { L"-2147483647", -2147483647, (unsigned long)-2147483647 },
+        { L"-2147483648", LONG_MIN, (unsigned long)LONG_MIN }, { L"-4294967295", LONG_MIN, 1 }, { L"-4294967296", LONG_MIN, 1 },
+        { L"-9223372036854775807", LONG_MIN, 1 },
+    };
+    for (size_t i = 0; i < sizeof t32 / sizeof *t32; i++) {
+        wchar_t *end;
+        long r = wtol_(t32[i].str, &end, t32[i].base);
+        if (r != t32[i].res || (!r && end != t32[i].str)) { printf("FAIL wcstol %u: %ld\n", (unsigned)i, r); fails++; }
+        unsigned long ur = wtoul_(t32[i].str, &end, t32[i].base);
+        if (ur != t32[i].ures) { printf("FAIL wcstoul %u: %lu\n", (unsigned)i, ur); fails++; }
+        if (uwcstol(t32[i].str, NULL, t32[i].base) != t32[i].res) { printf("FAIL ucrt wcstol %u\n", (unsigned)i); fails++; }
+    }
+    static const struct { WCHAR str[24]; long long res; unsigned long long ures; int base; } t64[] = {
+        { L"9", 9, 9, 10 }, { L"\xa0\x2002\x2003\x2028\x3000 +44", 44, 44 }, { { '-',0x0e50,'x',0xff19,'1' }, -0x91, (unsigned long long)-0x91 },
+        { L"4294967296", 4294967296LL, 4294967296ULL }, { L"9223372036854775807", 9223372036854775807LL, 9223372036854775807ULL },
+        { L"9223372036854775808", LLONG_MAX, 9223372036854775808ULL }, { L"18446744073709551615", LLONG_MAX, ULLONG_MAX },
+        { L"18446744073709551616", LLONG_MAX, ULLONG_MAX }, { L"-4294967296", -4294967296LL, (unsigned long long)-4294967296LL },
+        { L"-9223372036854775808", LLONG_MIN, 9223372036854775808ULL }, { L"-18446744073709551615", LLONG_MIN, 1 },
+        { L"-18446744073709551616", LLONG_MIN, 1 }, { L"-99999999999999999999999", LLONG_MIN, 1 },
+    };
+    for (size_t i = 0; i < sizeof t64 / sizeof *t64; i++) {
+        long long r = wtoi64_(t64[i].str, NULL, t64[i].base);
+        unsigned long long ur = wtoui64_(t64[i].str, NULL, t64[i].base);
+        if (r != t64[i].res || ur != t64[i].ures || wtoll_l(t64[i].str, NULL, t64[i].base, NULL) != r) { printf("FAIL wcstoi64 %u: %lld %llu\n", (unsigned)i, r, ur); fails++; }
+    }
+    static const WCHAR zeros[] = { 0x660, 0x6f0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xc66, 0xce6, 0xd66, 0xe50, 0xed0, 0xf20, 0x1040, 0x17e0, 0x1810, 0xff10 };
+    for (size_t i = 0; i < sizeof zeros / sizeof *zeros; i++) {
+        WCHAR tmp[] = { zeros[i] + 4, zeros[i], zeros[i] + 5, 0 };
+        if (wtol_(tmp, NULL, 0) != 405 || wtoi64_(tmp, NULL, 0) != 405 || wtoi(tmp) != 405) { printf("FAIL digits U+%04X\n", zeros[i]); fails++; }
+        tmp[1] = zeros[i] + 10;                               /* one past nine: not a digit */
+        if (wtol_(tmp, NULL, 16) != 4) { printf("FAIL digits+10 U+%04X\n", zeros[i]); fails++; }
+    }
+    /* errno and the end pointer */
+    wchar_t *end; const wchar_t *str;
+    errno = 0; CHECK(wtol_(L"2147483648", &end, 10) == LONG_MAX && errno == ERANGE && *end == 0);
+    errno = 0; CHECK(wtol_(L"-2147483648", NULL, 10) == LONG_MIN && errno == 0);
+    errno = 0; CHECK(wtoul_(L"-4294967296", NULL, 10) == 1 && errno == ERANGE);
+    errno = 0; CHECK(wtoul_(L"-1", NULL, 10) == ULONG_MAX && errno == 0);
+    errno = 0; CHECK(wtoui64_(L"-18446744073709551615", NULL, 10) == 1 && errno == 0);
+    str = L"  \x0661\x0662z"; CHECK(wtol_(str, &end, 10) == 12 && end == str + 4);
+    str = L"0x"; CHECK(wtol_(str, &end, 16) == 0 && end == str);       /* no hex digit after the prefix: nothing parsed */
+    str = L"0xg"; CHECK(wtol_(str, &end, 0) == 0 && end == str);
+    str = L"\xff10x1F"; CHECK(wtol_(str, &end, 0) == 0x1f && end == str + 4);
+    str = L"\xff10\xff58" L"1"; CHECK(wtol_(str, &end, 0) == 0 && end == str + 1);   /* a fullwidth x is no prefix: octal 0 */
+    str = L"010"; CHECK(wtol_(str, NULL, 0) == 8);
+    str = L"z"; CHECK(wtol_(str, &end, 36) == 35 && end == str + 1);
+    str = L"\x2003-"; CHECK(wtol_(str, &end, 10) == 0 && end == str);
+    /* misuse: bad bases and NULL */
+    str = L"12";
+    errno = 0; end = (wchar_t *)1; CHECK(wtol_(str, &end, 1) == 0 && errno == EINVAL && end == str);
+    errno = 0; CHECK(wtol_(str, NULL, 37) == 0 && errno == EINVAL);
+    errno = 0; CHECK(wtoi64_(str, NULL, -2) == 0 && errno == EINVAL);
+    errno = 0; CHECK(wtoul_(NULL, NULL, 10) == 0 && errno == EINVAL);
+    errno = 0; CHECK(wtoui64_(NULL, &end, 10) == 0 && errno == EINVAL && end == NULL);
+    /* _wtoi & co.: msvcrt.dll wraps without errno, the UCRT and the _l forms clamp with ERANGE */
+    errno = 0; CHECK(wtoi(L"4294967296") == 0 && wtol(L"4294967297") == 1 && wtoi(L"2147483648") == INT_MIN && errno == 0);
+    CHECK(wtoi(L"\x3000-\x0e51\x0e52x") == -12 && wtoi(L"\xff11\xff10") == 10 && wtoi(L"+") == 0 && wtoi(L"0x10") == 0);
+    CHECK(wtoi64(L"18446744073709551617") == 1 && wtoi64(L"-9223372036854775808") == LLONG_MIN);
+    errno = 0; CHECK(wtoi_l(L"4294967296", NULL) == INT_MAX && errno == ERANGE);
+    errno = 0; CHECK(wtoll(L"-99999999999999999999") == LLONG_MIN && errno == ERANGE);
+    errno = 0; CHECK(uwtoi(L"4294967296") == INT_MAX && errno == ERANGE);
+    errno = 0; CHECK(uwtoi(L"\x0664\x0662") == 42 && errno == 0);
+    errno = 0; CHECK(uwtoi64(L"9223372036854775808") == LLONG_MAX && errno == ERANGE);
+    errno = 0; CHECK(wtoi(NULL) == 0 && errno == EINVAL);
+    /* wide ctype where glibc differs: other scripts' digits are digits, not letters; no-break spaces are spaces */
+    {
+        int (__cdecl *isd)(wint_t) = (int (__cdecl *)(wint_t))crt("iswdigit"), (__cdecl *iss)(wint_t) = (int (__cdecl *)(wint_t))crt("iswspace");
+        int (__cdecl *isa)(wint_t) = (int (__cdecl *)(wint_t))crt("iswalpha"), (__cdecl *isan)(wint_t) = (int (__cdecl *)(wint_t))crt("iswalnum");
+        int (__cdecl *isb)(wint_t) = (int (__cdecl *)(wint_t))crt("iswblank");
+        CHECK(isd('0') == 4 && isd(0xff16) == 4 && isd(0x0660) == 4 && isd(0x0ce6) == 4 && isd(0x0e59) == 4 && !isd('a') && !isd(0x00b9) && !isd(0x4e00));
+        CHECK(!isa(0x0660) && !isa(0xff16) && isan(0x0660) && isa(0x0627));   /* ARABIC-INDIC DIGIT ZERO vs ARABIC LETTER ALEF */
+        CHECK(iss(0x00a0) && iss(0x2007) && iss(0x202f) && iss(0x3000) && iss(0x2028) && !iss(0x200b) && !iss('x'));
+        CHECK(isb(0x00a0) && isb(0x3000) && !isb(0x2028));
+    }
+    /* narrow atoi/atol: the same split */
+    errno = 0; CHECK(atoi_("4294967296") == 0 && atol_("4294967297") == 1 && atoi_(" -12x") == -12 && errno == 0);
+    CHECK(atoi_("99999999999999999999") == (int)1661992959);
+    errno = 0; CHECK(atoi_l("4294967296", NULL) == INT_MAX && errno == ERANGE);
+    errno = 0; CHECK(uatoi("4294967296") == INT_MAX && errno == ERANGE);
+    errno = 0; CHECK(uatoi("-12") == -12 && errno == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -1952,6 +2063,7 @@ int main(int argc, char **argv)
     test_conv_case();
     test_ftol();
     test_tempnames();
+    test_wide_ints();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }

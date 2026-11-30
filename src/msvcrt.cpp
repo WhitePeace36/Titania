@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "crt_locale.h"
 #include <string>
+#include <limits>
 #include <vector>
 #include <math.h>
 #include <fenv.h>
@@ -621,8 +622,9 @@ static CDECL int64_t tt__strtoi64(const char *s, char **e, int b) { return strto
 static CDECL uint64_t tt__strtoui64(const char *s, char **e, int b) { return strtoull(s, e, b); }
 static CDECL long long tt_strtoll(const char *s, char **e, int b) { return strtoll(s, e, b); }
 static CDECL unsigned long long tt_strtoull(const char *s, char **e, int b) { return strtoull(s, e, b); }
-static CDECL int tt_atoi(const char *s) { return (int)strtol(s, NULL, 10); }
-static CDECL LONG tt_atol(const char *s) { return (LONG)strtol(s, NULL, 10); }
+template <class T> static T ato_wrap(const char *s);
+static CDECL int tt_atoi(const char *s) { return ato_wrap<int32_t>(s); }
+static CDECL LONG tt_atol(const char *s) { return ato_wrap<int32_t>(s); }
 static CDECL long long tt_atoll(const char *s) { return atoll(s); }
 static CDECL int64_t tt__atoi64(const char *s) { return atoll(s); }
 static CDECL int tt_abs(int x) { return abs(x); }
@@ -812,6 +814,14 @@ static WORD wide_mask(WCHAR c) {
     if (iswcntrl_l(c, l)) r |= 0x20;
     if (iswblank_l(c, l)) r |= 0x40;
     if (iswalpha_l(c, l)) r |= 0x100;
+    /* where glibc and Windows disagree: decimal digits of other scripts are C1_DIGIT on Windows (glibc
+     * calls them alphabetic), and the no-break spaces U+00A0, U+2007, U+202F are C1_SPACE|C1_BLANK
+     * (bugs: iswdigit(0x0660) and iswspace(0x00a0) were 0) */
+    static const WCHAR nd_zeros[] = { 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6,
+                                      0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50,
+                                      0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10 };
+    for (WCHAR z : nd_zeros) { if (c < z) break; if (c <= z + 9) { r = (WORD)((r & ~0x103) | 0x4); break; } }
+    if (c == 0xa0 || c == 0x2007 || c == 0x202f) r |= 0x48;
     return r;
 }
 static CDECL int tt_iswspace(WCHAR c) { return wide_mask(c) & 0x8; }
@@ -839,24 +849,97 @@ static CDECL WORD tt_wctype(const char *name) {
     if (name) for (auto &e : tab) if (!strcmp(name, e.n)) return e.m;
     return 0;
 }
-/* wide number parsing: digits, signs, prefixes and exponents are ASCII, so the ASCII prefix of
- * the string parses with the narrow function and the end offset maps 1:1 to characters */
-static char *ascii_prefix(const WCHAR *s, char *small, size_t cap)
+/* ---- wide integer parsing as the Windows CRT does it ----
+ * Blanks are Unicode spaces (iswspace: U+00A0, U+2002, U+3000 ...), digits are the ASCII ones and those
+ * of the scripts the CRT's _wchartodigit knows (Arabic-Indic, Devanagari ... Thai, Lao, Tibetan,
+ * Myanmar, Khmer, Mongolian, fullwidth; not Tamil); the "0" of a "0x" prefix may be any of these zeros,
+ * the letters are ASCII only. (bug: only the ASCII prefix of the string was parsed, so U+0660.. digits
+ * and Unicode blanks ended the number) */
+static int wdigit(WCHAR c)
 {
-    size_t n = 0; while (s[n] && s[n] < 0x80) n++;
-    char *b = n < cap ? small : (char *)malloc(n + 1);
-    for (size_t i = 0; i < n; i++) b[i] = (char)s[i];
-    b[n] = 0;
-    return b;
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    static const WCHAR zeros[] = { 0x660, 0x6f0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xc66, 0xce6,
+                                   0xd66, 0xe50, 0xed0, 0xf20, 0x1040, 0x17e0, 0x1810, 0xff10 };
+    for (WCHAR z : zeros) { if (c < z) break; if (c <= z + 9) return c - z; }
+    return 99;
 }
-#define WIDE_CONV(name, type, call) \
-    static CDECL type name(const WCHAR *s, WCHAR **e, int b) \
-    { char sm[128], *a = ascii_prefix(s, sm, sizeof sm), *ae; type r = (type)call(a, &ae, b); if (e) *e = (WCHAR *)s + (ae - a); if (a != sm) free(a); return r; }
-WIDE_CONV(tt_wcstol, LONG, tt_strtol)
-WIDE_CONV(tt_wcstoul, ULONG, tt_strtoul)
-WIDE_CONV(tt__wcstoi64, int64_t, strtoll)
-static CDECL int tt__wtoi(const WCHAR *s) { return (int)tt_wcstol(s, NULL, 10); }
-static CDECL LONG tt__wtol(const WCHAR *s) { return tt_wcstol(s, NULL, 10); }
+struct wparse { uint64_t mag; bool neg, over; };
+/* the magnitude, saturated at 2^64-1 with over set; end as strtol sets it (the start when no digit) */
+static wparse wparse_int(const WCHAR *s, WCHAR **end, int base)
+{
+    wparse r = { 0, false, false };
+    if (end) *end = (WCHAR *)s;
+    if (!s || base < 0 || base == 1 || base > 36) { errno = EINVAL; return r; }
+    const WCHAR *p = s;
+    while (tt_iswspace(*p)) p++;
+    if (*p == '-') { r.neg = true; p++; } else if (*p == '+') p++;
+    if ((base == 0 || base == 16) && wdigit(*p) == 0 && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+    if (base == 0) base = wdigit(*p) == 0 ? 8 : 10;
+    const WCHAR *first = p;
+    for (int v; (v = wdigit(*p)) < base; p++) {
+        if (__builtin_mul_overflow(r.mag, (uint64_t)base, &r.mag) || __builtin_add_overflow(r.mag, (uint64_t)v, &r.mag)) { r.over = true; r.mag = UINT64_MAX; }
+    }
+    if (p != first && end) *end = (WCHAR *)p;
+    return r;
+}
+/* signed results clamp to the type's range; unsigned ones to its maximum, then the sign applies (msvcrt.dll:
+ * wcstoul("-4294967296") is 1); ERANGE on overflow */
+template <class T> static T wto_signed(const WCHAR *s, WCHAR **e, int b)
+{
+    wparse r = wparse_int(s, e, b);
+    uint64_t lim = r.neg ? (uint64_t)std::numeric_limits<T>::max() + 1 : (uint64_t)std::numeric_limits<T>::max();
+    if (r.over || r.mag > lim) { errno = ERANGE; return r.neg ? std::numeric_limits<T>::min() : std::numeric_limits<T>::max(); }
+    return r.neg ? (T)(0 - r.mag) : (T)r.mag;
+}
+template <class T> static T wto_unsigned(const WCHAR *s, WCHAR **e, int b)
+{
+    wparse r = wparse_int(s, e, b);
+    T v = (T)r.mag;
+    if (r.over || r.mag > std::numeric_limits<T>::max()) { errno = ERANGE; v = std::numeric_limits<T>::max(); }
+    return r.neg ? (T)(0 - v) : v;
+}
+static CDECL LONG tt_wcstol(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int32_t>(s, e, b); }
+static CDECL ULONG tt_wcstoul(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint32_t>(s, e, b); }
+static CDECL int64_t tt__wcstoi64(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int64_t>(s, e, b); }
+static CDECL uint64_t tt__wcstoui64(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
+/* msvcrt.dll's _wtoi/_wtol/_wtoi64 (and atoi/atol): no range check, the value wraps, errno is not touched;
+ * the UCRT's (and the _l forms) clamp with ERANGE */
+template <class T> static T wto_wrap(const WCHAR *s)
+{
+    if (!s) { errno = EINVAL; return 0; }
+    while (tt_iswspace(*s)) s++;
+    bool neg = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    uint64_t v = 0;
+    for (int d; (d = wdigit(*s)) < 10; s++) v = v * 10 + (uint64_t)d;
+    return (T)(neg ? 0 - v : v);
+}
+static CDECL int tt__wtoi(const WCHAR *s) { return wto_wrap<int32_t>(s); }
+static CDECL LONG tt__wtol(const WCHAR *s) { return wto_wrap<int32_t>(s); }
+static CDECL int64_t tt__wtoi64(const WCHAR *s) { return wto_wrap<int64_t>(s); }
+static CDECL int64_t tt__wtoi64_l(const WCHAR *s, void *l) { (void)l; return wto_wrap<int64_t>(s); }
+static CDECL int tt__wtoi_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int32_t>(s, nullptr, 10); }
+static CDECL LONG tt__wtol_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int32_t>(s, nullptr, 10); }
+static CDECL int64_t tt__wtoll(const WCHAR *s) { return wto_signed<int64_t>(s, nullptr, 10); }
+static CDECL int64_t tt__wtoll_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int64_t>(s, nullptr, 10); }
+static CDECL int ucrt__wtoi(const WCHAR *s) { return wto_signed<int32_t>(s, nullptr, 10); }
+static CDECL int64_t ucrt__wtoi64(const WCHAR *s) { return wto_signed<int64_t>(s, nullptr, 10); }
+/* narrow atoi/atol: msvcrt.dll wraps ("4294967296" is 0), the UCRT and _atoi_l/_atol_l clamp */
+template <class T> static T ato_wrap(const char *s)
+{
+    if (!s) { errno = EINVAL; return 0; }
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
+    bool neg = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    uint32_t v = 0;
+    for (; *s >= '0' && *s <= '9'; s++) v = v * 10 + (uint32_t)(*s - '0');
+    return (T)(neg ? 0 - v : v);
+}
+static CDECL LONG tt_strtol(const char *s, char **e, int b);
+static CDECL int ucrt_atoi(const char *s) { if (!s) { errno = EINVAL; return 0; } return tt_strtol(s, nullptr, 10); }
+static CDECL int tt__atoi_l(const char *s, void *l) { (void)l; return ucrt_atoi(s); }
 /* no source: the invalid-parameter handler, EINVAL, -1 (bug: it was read through) */
 static CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; } int l = tt_utf16_to_utf8(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; char *t = tt_w2u(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c); free(t); return (size_t)l < n ? (size_t)l : n; }
 static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; } int l = tt_utf8_to_utf16(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; WCHAR *t = tt_u2w(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c * 2); free(t); return (size_t)l < n ? (size_t)l : n; }
@@ -1225,6 +1308,8 @@ static CDECL int ucrt_strncmp(const char *a, const char *b, size_t n)
     while (--n && *a && *a == *b) { a++; b++; }
     return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
 }
+TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (void *)ucrt__wtoi }, { "_wtoi64", (void *)ucrt__wtoi64 },
+    { "atoi", (void *)ucrt_atoi }, { "atol", (void *)ucrt_atoi })
 TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
     { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp })
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);
@@ -1788,17 +1873,19 @@ TT_EXPORTS("msvcrt", crt_tz_ucrt,
 
 /* more of the integer/float conversion family; the locale only matters to the floating-point
  * forms (its decimal point) */
-WIDE_CONV(tt__wcstoui64, uint64_t, strtoull)
-static CDECL int64_t tt__wtoi64(const WCHAR *s) { return tt__wcstoi64(s, NULL, 10); }
 static CDECL int64_t tt__wcstoi64_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt__wcstoi64(s, e, b); }
 static CDECL uint64_t tt__wcstoui64_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt__wcstoui64(s, e, b); }
 static CDECL LONG tt__wcstol_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt_wcstol(s, e, b); }
 static CDECL ULONG tt__wcstoul_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt_wcstoul(s, e, b); }
+static CDECL int64_t tt__atoi64_l(const char *s, void *l) { (void)l; return strtoll(s, NULL, 10); }
 static CDECL int64_t tt__strtoi64_l(const char *s, char **e, int b, void *l) { (void)l; return strtoll(s, e, b); }
 static CDECL uint64_t tt__strtoui64_l(const char *s, char **e, int b, void *l) { (void)l; return strtoull(s, e, b); }
 static CDECL LONG tt__strtol_l(const char *s, char **e, int b, void *l) { (void)l; return tt_strtol(s, e, b); }
 static CDECL ULONG tt__strtoul_l(const char *s, char **e, int b, void *l) { (void)l; return tt_strtoul(s, e, b); }
 TT_EXPORTS("msvcrt", crt_conv_more,
     TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
+    { "_wcstoll_l", (void *)tt__wcstoi64_l }, { "_wcstoull_l", (void *)tt__wcstoui64_l }, TT_X(_wtoi64_l), TT_X(_wtoi_l),
+    TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l }, TT_X(_atoi64_l),
+    { "_atoll_l", (void *)tt__atoi64_l },
     TT_X(_wcstoi64_l), TT_X(_wcstoui64_l), TT_X(_wcstol_l), TT_X(_wcstoul_l), TT_X(_strtoi64_l), TT_X(_strtoui64_l),
     TT_X(_strtol_l), TT_X(_strtoul_l))
