@@ -14,6 +14,7 @@
 #include <dsound.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <dsconf.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -179,6 +180,230 @@ static void test_dllgetclassobject(void)
     if (cf) IClassFactory_Release(cf);
 }
 
+/* CLSID_DirectSoundPrivate: not registered (CoCreateInstance fails), but dsound's DllGetClassObject
+ * serves it (Wine's Windows-verified dsound.c/dsound8.c/propset.c; bug: CoCreateInstance created it) */
+static IKsPropertySet *private_props(void)
+{
+    HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) = (void *)GetProcAddress(GetModuleHandleA("dsound.dll"), "DllGetClassObject");
+    IClassFactory *cf = NULL;
+    IKsPropertySet *ps = (void *)1;
+    IUnknown *unk = (void *)1;
+    if (!gco) return NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSoundPrivate, NULL, CLSCTX_INPROC_SERVER, &IID_IKsPropertySet_, (void **)&ps), REGDB_E_CLASSNOTREG);
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSoundPrivate, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSound, (void **)&unk), REGDB_E_CLASSNOTREG);
+    CHECK_HR(gco(&CLSID_DirectSoundPrivate, &IID_IDirectSound, (void **)&unk), E_NOINTERFACE);
+    CHECK(unk == NULL);
+    CHECK_HR(gco(&CLSID_DirectSoundPrivate, &IID_IClassFactory, (void **)&cf), S_OK);
+    if (!cf) return NULL;
+    CHECK_HR(IClassFactory_CreateInstance(cf, NULL, &IID_IKsPropertySet_, NULL), DSERR_INVALIDPARAM);
+    unk = (void *)1;
+    CHECK_HR(IClassFactory_CreateInstance(cf, (IUnknown *)cf, &IID_IKsPropertySet_, (void **)&unk), CLASS_E_NOAGGREGATION);
+    CHECK(unk == NULL);
+    CHECK_HR(IClassFactory_CreateInstance(cf, NULL, &IID_IDirectSound, (void **)&unk), E_NOINTERFACE);
+    CHECK(unk == NULL);
+    ps = NULL;
+    CHECK_HR(IClassFactory_CreateInstance(cf, NULL, &IID_IKsPropertySet_, (void **)&ps), S_OK);
+    IClassFactory_Release(cf);
+    return ps;
+}
+
+static int penum_calls, penum_stop_after, penum_render, penum_capture;
+static GUID penum_first;
+static BOOL CALLBACK penum_w(PDSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W_DATA d, void *ctx)
+{
+    CHECK(ctx == (void *)0x5678);
+    CHECK(d->Type == DIRECTSOUNDDEVICE_TYPE_WDM);
+    CHECK(d->Description && d->Module && d->Interface && !wcsncmp(d->Interface, L"\\\\?\\SWD#MMDEVAPI#", 17));
+    if (d->DataFlow == DIRECTSOUNDDEVICE_DATAFLOW_RENDER) { CHECK(!penum_capture); if (!penum_render++) penum_first = d->DeviceId; }
+    else penum_capture++;
+    return ++penum_calls != penum_stop_after;
+}
+static BOOL CALLBACK penum_a(PDSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_A_DATA d, void *ctx)
+{
+    (void)ctx;
+    CHECK(d->Description && d->Module && d->Interface && !strncmp(d->Interface, "\\\\?\\SWD#MMDEVAPI#", 17));
+    penum_calls++;
+    return TRUE;
+}
+static BOOL CALLBACK penum_1(PDSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_1_DATA d, void *ctx)
+{
+    (void)ctx;
+    CHECK(d->DescriptionW[0] && d->DescriptionA[0] && d->ModuleW[0] == '{');
+    penum_calls++;
+    return TRUE;
+}
+
+static void test_private(void)
+{
+    IKsPropertySet *ps = private_props();
+    ULONG support = 0xdead, ret;
+    if (!ps) return;
+    /* QuerySupport: the eight device properties, read only */
+    CHECK_HR(IKsPropertySet_QuerySupport(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL), E_POINTER);
+    CHECK_HR(IKsPropertySet_QuerySupport(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, &support), S_OK);
+    CHECK(support == KSPROPERTY_SUPPORT_GET);
+    CHECK_HR(IKsPropertySet_QuerySupport(ps, &DSPROPSETID_DirectSoundDevice, 0, &support), E_PROP_ID_UNSUPPORTED_);
+    CHECK_HR(IKsPropertySet_QuerySupport(ps, &DSPROPSETID_DirectSoundDevice, 9, &support), E_PROP_ID_UNSUPPORTED_);
+    CHECK_HR(IKsPropertySet_QuerySupport(ps, &DSPROPSETID_EAX20_ListenerProperties_, 1, &support), E_PROP_ID_UNSUPPORTED_);
+    CHECK_HR(IKsPropertySet_Set(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, &support, sizeof support), E_PROP_ID_UNSUPPORTED_);
+
+    /* DESCRIPTION_W: GUID_NULL is the default playback device, the strings stay with the property set */
+    DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W_DATA dw;
+    memset(&dw, 0, sizeof dw);
+    ret = 0;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, &dw, sizeof dw - 1, &ret), E_INVALIDARG);
+    CHECK(ret == sizeof dw);   /* the size it needs */
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, NULL, sizeof dw, &ret), E_INVALIDARG);
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_EAX20_ListenerProperties_, 1, NULL, 0, &dw, sizeof dw, &ret), E_PROP_ID_UNSUPPORTED_);
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, &dw, sizeof dw, &ret), S_OK);
+    CHECK(ret == sizeof dw);
+    CHECK(dw.Type == DIRECTSOUNDDEVICE_TYPE_WDM && dw.DataFlow == DIRECTSOUNDDEVICE_DATAFLOW_RENDER);
+    CHECK(IsEqualGUID(&dw.DeviceId, &first_guid));
+    CHECK(dw.WaveDeviceId == 0);
+    CHECK(dw.Description && dw.Description[0] && dw.Module && dw.Module[0] == '{');
+    CHECK(dw.Interface && !wcsncmp(dw.Interface, L"\\\\?\\SWD#MMDEVAPI#{", 18));
+    WCHAR *desc_w = dw.Description;
+    /* the same device by its GUID and by DSDEVID_DefaultPlayback; an unknown GUID is not a device */
+    memset(&dw, 0, sizeof dw);
+    dw.DeviceId = DSDEVID_DefaultPlayback;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, &dw, sizeof dw, NULL), S_OK);
+    CHECK(IsEqualGUID(&dw.DeviceId, &first_guid));
+    GUID bogus = { 0xDEADBEEF, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    dw.DeviceId = bogus;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, &dw, sizeof dw, NULL), E_PROP_ID_UNSUPPORTED_);
+    dw.DeviceId = DSDEVID_DefaultCapture;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, &dw, sizeof dw, NULL),
+             devices_mode ? S_OK : E_PROP_ID_UNSUPPORTED_);   /* the null endpoint has no capture device */
+
+    /* DESCRIPTION_A and DESCRIPTION_1: the same device, narrow and inline strings */
+    DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_A_DATA da;
+    memset(&da, 0, sizeof da);
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_A, NULL, 0, &da, sizeof da, &ret), S_OK);
+    CHECK(ret == sizeof da && IsEqualGUID(&da.DeviceId, &first_guid) && da.DataFlow == DIRECTSOUNDDEVICE_DATAFLOW_RENDER);
+    CHECK(da.Description && !strcmp(da.Description, first_desc) && da.Module && !strcmp(da.Module, dev_module));
+    CHECK(da.Interface && !strncmp(da.Interface, "\\\\?\\SWD#MMDEVAPI#{", 18));
+    DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_1_DATA d1;
+    memset(&d1, 0xcc, sizeof d1);
+    d1.DeviceId = GUID_NULL;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_1, NULL, 0, &d1, sizeof d1 - 1, &ret), E_INVALIDARG);
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_1, NULL, 0, &d1, sizeof d1, &ret), S_OK);
+    CHECK(IsEqualGUID(&d1.DeviceId, &first_guid) && !strcmp(d1.DescriptionA, first_desc) && !strcmp(d1.ModuleA, dev_module));
+    CHECK(!lstrcmpW(d1.DescriptionW, desc_w) && d1.Type == DIRECTSOUNDDEVICE_TYPE_WDM && d1.WaveDeviceId == 0);
+
+    /* WAVEDEVICEMAPPING_A/W: a waveOut device name (the 31 characters of WAVEOUTCAPS) -> its GUID */
+    WAVEOUTCAPSW wc;
+    WAVEOUTCAPSA wca;
+    CHECK(waveOutGetDevCapsW(0, &wc, sizeof wc) == MMSYSERR_NOERROR);
+    CHECK(waveOutGetDevCapsA(0, &wca, sizeof wca) == MMSYSERR_NOERROR);
+    DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_W_DATA mw;
+    memset(&mw, 0, sizeof mw);
+    mw.DeviceName = wc.szPname; mw.DataFlow = DIRECTSOUNDDEVICE_DATAFLOW_RENDER;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_W, NULL, 0, &mw, sizeof mw, &ret), S_OK);
+    CHECK(ret == sizeof mw && IsEqualGUID(&mw.DeviceId, &first_guid));
+    mw.DeviceId = GUID_NULL;
+    mw.DeviceName = desc_w;   /* the full name works too */
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_W, NULL, 0, &mw, sizeof mw, NULL), S_OK);
+    CHECK(IsEqualGUID(&mw.DeviceId, &first_guid));
+    mw.DeviceId = GUID_NULL;
+    mw.DataFlow = DIRECTSOUNDDEVICE_DATAFLOW_CAPTURE;   /* a render device is not a capture device */
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_W, NULL, 0, &mw, sizeof mw, NULL), DSERR_INVALIDPARAM);
+    CHECK(IsEqualGUID(&mw.DeviceId, &GUID_NULL));
+    mw.DataFlow = 7;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_W, NULL, 0, &mw, sizeof mw, NULL), DSERR_INVALIDPARAM);
+    mw.DataFlow = DIRECTSOUNDDEVICE_DATAFLOW_RENDER;
+    mw.DeviceName = (WCHAR *)L"No such device";
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_W, NULL, 0, &mw, sizeof mw, NULL), DSERR_INVALIDPARAM);
+    mw.DeviceName = NULL;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_W, NULL, 0, &mw, sizeof mw, NULL), DSERR_INVALIDPARAM);
+    DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_A_DATA ma;
+    memset(&ma, 0, sizeof ma);
+    ma.DeviceName = wca.szPname; ma.DataFlow = DIRECTSOUNDDEVICE_DATAFLOW_RENDER;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_A, NULL, 0, &ma, sizeof ma - 1, &ret), E_INVALIDARG);
+    CHECK(ret == sizeof ma);
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_A, NULL, 0, &ma, sizeof ma, NULL), S_OK);
+    CHECK(IsEqualGUID(&ma.DeviceId, &first_guid));
+    ma.DeviceName = NULL;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_WAVEDEVICEMAPPING_A, NULL, 0, &ma, sizeof ma, NULL), DSERR_INVALIDPARAM);
+
+    /* ENUMERATE_W/A/1: render devices first, then capture; FALSE from the callback stops */
+    DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_W_DATA ew = { NULL, (void *)0x5678 };
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_W, NULL, 0, &ew, sizeof ew, NULL), E_INVALIDARG);
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_W, NULL, 0, &ew, sizeof ew - 1, NULL), E_INVALIDARG);
+    ew.Callback = penum_w;
+    penum_calls = penum_render = penum_capture = 0; penum_stop_after = -1;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_W, NULL, 0, &ew, sizeof ew, NULL), S_OK);
+    CHECK(penum_render >= 1 && IsEqualGUID(&penum_first, &first_guid));
+    CHECK(devices_mode ? penum_capture >= 1 : penum_capture == 0);
+    int all = penum_calls;
+    penum_calls = penum_render = penum_capture = 0; penum_stop_after = 1;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_W, NULL, 0, &ew, sizeof ew, NULL), S_OK);
+    CHECK(penum_calls == 1);
+    DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_A_DATA ea = { penum_a, NULL };
+    penum_calls = 0;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_A, NULL, 0, &ea, sizeof ea, NULL), S_OK);
+    CHECK(penum_calls == all);
+    DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_1_DATA e1 = { penum_1, NULL };
+    penum_calls = 0;
+    CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_ENUMERATE_1, NULL, 0, &e1, sizeof e1, NULL), S_OK);
+    CHECK(penum_calls == all);
+    CHECK(IKsPropertySet_Release(ps) == 0);
+}
+
+/* reference counting as dsound does it (Wine's Windows-verified dsound8.c/duplex.c): IDirectSound and
+ * IDirectSound8 share a count, IUnknown has its own, the object lives while either has references
+ * (bug: one count for all, so the IUnknown AddRef after QueryInterface said 3 instead of 2) */
+static void test_refcount(void)
+{
+    IDirectSound8 *ds8 = NULL;
+    IDirectSound *ds = NULL;
+    IUnknown *unk = NULL, *unk2 = NULL;
+    DSCAPS caps = { sizeof caps };
+    CHECK_HR(DirectSoundCreate8(NULL, &ds8, NULL), DS_OK);
+    if (!ds8) return;
+    CHECK_HR(IDirectSound8_QueryInterface(ds8, &IID_IUnknown, (void **)&unk), DS_OK);
+    CHECK(unk && (void *)unk != (void *)ds8);
+    CHECK(IDirectSound8_AddRef(ds8) == 2);
+    CHECK(IUnknown_AddRef(unk) == 2);
+    CHECK_HR(IDirectSound8_QueryInterface(ds8, &IID_IDirectSound, (void **)&ds), DS_OK);
+    CHECK(IDirectSound_AddRef(ds) == 4);   /* IDirectSound and IDirectSound8 together */
+    CHECK_HR(IUnknown_QueryInterface(unk, &IID_IUnknown, (void **)&unk2), DS_OK);
+    CHECK(unk2 == unk && IUnknown_Release(unk2) == 2);
+    CHECK(IDirectSound_Release(ds) == 3);
+    CHECK(IDirectSound_Release(ds) == 2);
+    CHECK(IDirectSound8_Release(ds8) == 1);
+    CHECK(IDirectSound8_Release(ds8) == 0);
+    CHECK(IDirectSound8_Release(ds8) == 0);   /* past zero: no effect, the object is still alive through IUnknown */
+    CHECK_HR(IUnknown_QueryInterface(unk, &IID_IDirectSound8, (void **)&ds8), DS_OK);
+    CHECK(ds8 && IDirectSound8_GetCaps(ds8, &caps) == DS_OK);
+    CHECK(IDirectSound8_Release(ds8) == 0);
+    CHECK(IUnknown_Release(unk) == 1);
+    CHECK(IUnknown_Release(unk) == 0);   /* the last interface: the object goes */
+
+    /* DirectSoundCapture (created without a device: its counts work all the same) */
+    IDirectSoundCapture *c = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSoundCapture, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSoundCapture, (void **)&c), S_OK);
+    if (c) {
+        CHECK_HR(IDirectSoundCapture_QueryInterface(c, &IID_IUnknown, NULL), E_POINTER);
+        CHECK_HR(IDirectSoundCapture_QueryInterface(c, &IID_IUnknown, (void **)&unk), S_OK);
+        CHECK(IUnknown_AddRef(unk) == 2 && IDirectSoundCapture_AddRef(c) == 2);
+        CHECK(IUnknown_Release(unk) == 1 && IUnknown_Release(unk) == 0);
+        CHECK(IDirectSoundCapture_Release(c) == 1 && IDirectSoundCapture_Release(c) == 0);
+    }
+
+    /* full duplex: IUnknown and IDirectSoundFullDuplex counted apart */
+    IDirectSoundFullDuplex *fd = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_DirectSoundFullDuplex, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSoundFullDuplex, (void **)&fd), S_OK);
+    if (fd) {
+        CHECK_HR(IDirectSoundFullDuplex_QueryInterface(fd, &IID_IUnknown, (void **)&unk), S_OK);
+        CHECK(IDirectSoundFullDuplex_AddRef(fd) == 2);
+        CHECK(IUnknown_AddRef(unk) == 2);
+        CHECK(IDirectSoundFullDuplex_Release(fd) == 1 && IDirectSoundFullDuplex_Release(fd) == 0);
+        CHECK_HR(IUnknown_QueryInterface(unk, &IID_IDirectSoundFullDuplex, (void **)&fd), S_OK);
+        CHECK(fd && IDirectSoundFullDuplex_Release(fd) == 0);
+        CHECK(IUnknown_Release(unk) == 1 && IUnknown_Release(unk) == 0);
+    }
+}
+
 static void test_create(void)
 {
     IDirectSound *ds7 = (IDirectSound *)1;
@@ -232,6 +457,8 @@ static void test_create(void)
     IClassFactory *cf = NULL;
     CHECK(gco && gco(&CLSID_DirectSound8, &IID_IClassFactory, (void **)&cf) == S_OK && cf);
     if (cf) {
+        /* a NULL result pointer: DSERR_INVALIDPARAM (Wine's propset.c; bug: E_POINTER) */
+        CHECK_HR(IClassFactory_CreateInstance(cf, NULL, &IID_IDirectSound8, NULL), DSERR_INVALIDPARAM);
         CHECK_HR(IClassFactory_CreateInstance(cf, NULL, &IID_IDirectSound8, (void **)&ds8), S_OK);
         if (ds8) IDirectSound8_Release(ds8);
         IClassFactory_Release(cf);
@@ -779,6 +1006,30 @@ static void test_notify(IDirectSound8 *ds)
     CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 0, NULL), DS_OK);   /* clears */
     CHECK(IDirectSoundNotify_Release(n) == 0);
     CHECK(IDirectSoundBuffer_Release(b) == 0);
+
+    /* a one-shot 44.1 kHz buffer of whole 10 ms periods into the 48 kHz endpoint: the resampling step
+     * falls a fraction short of the end, the last frame must not linger for another period. The
+     * notifications at the last two frames come with the end: the buffer is stopped and
+     * DSBPN_OFFSETSTOP is signaled when they arrive (bug: the one at the second-to-last frame came a
+     * period early, GetStatus still said playing; Wine's dsound.c notify test) */
+    len = 4410 * 2;
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLPOSITIONNOTIFY, &w, len, &b), DS_OK);
+    if (b && IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundNotify, (void **)&n) == DS_OK) {
+        for (int round = 0; round < 4; round++) {
+            pn[0].dwOffset = round & 1 ? len - 4 : len - 2; pn[0].hEventNotify = ev[0];
+            pn[1].dwOffset = DSBPN_OFFSETSTOP; pn[1].hEventNotify = ev[2];
+            CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 2, pn), DS_OK);
+            ResetEvent(ev[0]); ResetEvent(ev[2]);
+            CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, 0), DS_OK);
+            CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DS_OK);
+            CHECK(WaitForSingleObject(ev[0], 1000) == WAIT_OBJECT_0);
+            CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
+            CHECK(s == 0);
+            CHECK(WaitForSingleObject(ev[2], 0) == WAIT_OBJECT_0);
+        }
+        IDirectSoundNotify_Release(n);
+    }
+    if (b) CHECK(IDirectSoundBuffer_Release(b) == 0);
     for (int i = 0; i < 3; i++) CloseHandle(ev[i]);
 }
 
@@ -1079,7 +1330,14 @@ static void test_fx(IDirectSound8 *ds)
     CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_NULL, 0, &IID_IUnknown, &obj), DSERR_OBJECTNOTFOUND);
     CHECK(obj == (void *)0xdeadbeef);
     CHECK_HR(IDirectSoundBuffer8_AcquireResources(n8, 0, 0, NULL), DSERR_INVALIDCALL);   /* not DSBCAPS_LOCDEFER */
+    /* a deferred buffer has no location until it gets resources (bug: still 0 after AcquireResources,
+     * Wine's Windows-verified dsound8.c test_AcquireResources) */
+    DWORD st = 0xFFFF;
+    CHECK_HR(IDirectSoundBuffer8_GetStatus(b8, &st), DS_OK);
+    CHECK(st == 0);
     CHECK_HR(IDirectSoundBuffer8_AcquireResources(b8, 0, 0, NULL), DS_OK);
+    CHECK_HR(IDirectSoundBuffer8_GetStatus(b8, &st), DS_OK);
+    CHECK(st == DSBSTATUS_LOCSOFTWARE);
     /* not while locked or playing */
     CHECK_HR(IDirectSoundBuffer8_Lock(b8, 0, 0, &p1, &n1, &p2, &n2, DSBLOCK_ENTIREBUFFER), DS_OK);
     e[0].guidDSFXClass = GUID_NULL;
@@ -1260,7 +1518,9 @@ static void test_capture_nodev(void)
     DSBUFFERDESC rd = { sizeof rd, 0, 44100, 0, &w };
     CHECK_HR(DirectSoundCaptureCreate(NULL, NULL, NULL), DSERR_INVALIDPARAM);
     CHECK_HR(DirectSoundCaptureCreate8(NULL, &c, (IUnknown *)&c), DSERR_NOAGGREGATION);
-    CHECK(c == NULL);
+    CHECK(c == (IDirectSoundCapture *)1);   /* untouched (bug: cleared; Wine's Windows-verified capture.c) */
+    CHECK_HR(DirectSoundCaptureCreate(NULL, &c, (IUnknown *)&c), DSERR_NOAGGREGATION);
+    CHECK(c == (IDirectSoundCapture *)1);
     CHECK_HR(DirectSoundCaptureCreate(NULL, &c, NULL), DSERR_NODRIVER);
     CHECK_HR(DirectSoundCaptureCreate8(&DSDEVID_DefaultPlayback, &c, NULL), DSERR_NODRIVER);
     CHECK_HR(CoCreateInstance(&CLSID_DirectSoundCapture8, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSoundCapture, (void **)&c), S_OK);
@@ -1707,6 +1967,23 @@ static void test_capture(void)
         CHECK_HR(IDirectSoundFullDuplex_QueryInterface(fd, &IID_IDirectSound8, (void **)&ds8), DS_OK);
         CHECK_HR(IDirectSoundFullDuplex_QueryInterface(fd, &IID_IDirectSoundCapture, (void **)&dsc), DS_OK);
         CHECK_HR(IDirectSoundFullDuplex_Initialize(fd, &mic_guid, NULL, &fcd, &frd, hwnd, DSSCL_PRIORITY, &fcb, &frb), DSERR_ALREADYINITIALIZED);
+        /* one object: IUnknown of every part is the duplex object's, each interface keeps its own count,
+         * all of it lives while any interface has references (Wine's Windows-verified duplex.c; bug:
+         * IDirectSound8's IUnknown was the DirectSound object's, and it had one count for everything) */
+        IUnknown *u1 = NULL, *u2 = NULL, *u3 = NULL;
+        IDirectSoundFullDuplex *fd2 = NULL;
+        CHECK_HR(IDirectSoundFullDuplex_QueryInterface(fd, &IID_IUnknown, (void **)&u1), DS_OK);
+        if (ds8) CHECK_HR(IDirectSound8_QueryInterface(ds8, &IID_IUnknown, (void **)&u2), DS_OK);
+        if (dsc) CHECK_HR(IDirectSoundCapture_QueryInterface(dsc, &IID_IUnknown, (void **)&u3), DS_OK);
+        CHECK(u1 && u1 == u2 && u1 == u3);
+        if (ds8) {
+            CHECK(IDirectSound8_AddRef(ds8) == 2);
+            CHECK(IDirectSound8_Release(ds8) == 1);
+            CHECK_HR(IDirectSound8_QueryInterface(ds8, &IID_IDirectSoundFullDuplex, (void **)&fd2), DS_OK);
+            CHECK(fd2 == fd && IDirectSoundFullDuplex_Release(fd2) == 1);
+        }
+        if (dsc) CHECK(IDirectSoundCapture_AddRef(dsc) == 2 && IDirectSoundCapture_Release(dsc) == 1);
+        if (u1) { IUnknown_Release(u1); IUnknown_Release(u1); IUnknown_Release(u1); }
         if (ds8) IDirectSound8_Release(ds8);
         if (dsc) IDirectSoundCapture_Release(dsc);
         if (frb) IDirectSoundBuffer8_Release(frb);
@@ -1727,6 +2004,8 @@ int main(void)
     test_enumerate();
 
     test_dllgetclassobject();
+    test_private();
+    test_refcount();
     test_create();
     IDirectSound8 *ds = NULL;
     IDirectSound *ds7 = NULL;

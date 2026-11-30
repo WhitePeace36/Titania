@@ -182,7 +182,7 @@ $(BUILD)/tests/msvceh32.exe: tests/msvceh32.cpp | $(BUILD)/tests
 	  lld-link /nologo /out:$@ /entry:mainCRTStartup /subsystem:console /nodefaultlib /safeseh:no $(BUILD)/tests/msvceh32.o \
 	    /usr/i686-w64-mingw32/lib/libmsvcrt.a /usr/i686-w64-mingw32/lib/libkernel32.a; \
 	else echo "clang/lld-link not found: skipping msvceh32.exe"; fi
-$(BUILD)/tests/dsound.exe: TEST_LIBS += -ldsound
+$(BUILD)/tests/dsound.exe: TEST_LIBS += -ldsound -lwinmm
 $(BUILD)/tests/msacm.exe: TEST_LIBS += -lmsacm32
 $(BUILD)/tests/wic.exe: TEST_LIBS += -lwindowscodecs
 $(BUILD)/tests/gameinput.exe: TEST_LIBS += -lruntimeobject
