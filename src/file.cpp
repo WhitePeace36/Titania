@@ -48,10 +48,11 @@ void tt_file_object_destroy(tt_object *o)
         extern void tt_pipe_release(tt_object *o);
         if (o->u.file.watch) tt_dirwatch_destroy(o);
         if (o->u.file.hid) tt_hid_release(o);   /* stops the reader before the fd closes */   /* completes a pending ReadDirectoryChangesW */
+        if (o->u.file.comm) { extern void tt_comm_release(tt_object *o); tt_comm_release(o); }   /* stops the engine before the fd closes */
         if (o->u.file.pipe) tt_pipe_release(o);
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
         extern void tt_share_close(tt_object *o);
-        if (!o->u.file.pipe && !o->u.file.sock && !o->u.file.hid) tt_share_close(o);   /* delete on close; needs the fd */
+        if (!o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm) tt_share_close(o);   /* delete on close; needs the fd */
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
         extern void tt_flocks_free(struct tt_flocks *);
         if (o->u.file.locks) tt_flocks_free(o->u.file.locks);
@@ -125,6 +126,7 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         return tt_pipe_open_client(wpath + 9, acc, flags);
     }
     if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
+    { extern HANDLE tt_comm_open(const char *, DWORD, DWORD); if (HANDLE com = tt_comm_open(wpath, acc, flags)) return com; }   /* "COMn" (comm.cpp) */
     if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) */
         TT_TRACE("CreateFile on device %s not supported\n", wpath);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -232,6 +234,8 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
+    extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov);
+    if (o && o->u.file.comm) return tt_comm_read(o.get(), buf, n, nread, ov);   /* serial ports: COMMTIMEOUTS (comm.cpp) */
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
     if (o && o->u.file.pipe) return tt_pipe_io(h, o.get(), buf, n, nread, ov, false);   /* named pipe ends (pipe.cpp) */
     if (fd < 0) return FALSE;
@@ -266,6 +270,8 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
         return FALSE;
     }
     if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
+    extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov);
+    if (o->u.file.comm) return tt_comm_write(o.get(), buf, n, written, ov);
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
     if (o->u.file.pipe) return tt_pipe_io(h, o.get(), (void *)buf, n, written, ov, true);   /* named pipe ends (pipe.cpp) */
     if (fd < 0) return FALSE;
@@ -309,9 +315,9 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     tt::Ref o = file_handle(h);
     if (!o) return FALSE;
     int fd = o->u.file.fd;
-    bool file = fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.pipe && !o->u.file.append && seekable(fd);
+    bool file = fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && !o->u.file.pipe && !o->u.file.append && seekable(fd);
     DWORD last = tt_get_last_error();
-    if (!file && !o->u.file.sock && !o->u.file.hid && fd >= 0) {
+    if (!file && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && fd >= 0) {
         if (o->u.file.overlapped && fd > 2) {   /* pipes, devices: pend without a thread, the routine as an APC */
             int u = tt_async_io(h, o.get(), ov, b, n, write, NULL, cb);
             if (u == 0) return FALSE;
@@ -383,11 +389,25 @@ static void nt_signal(HANDLE ev)
     tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
     if (e) tt_event_set(e.get());
 }
+/* a zero-byte transfer on a serial port: succeeds with a byte offset (>= 0, or -1 FILE_WRITE_TO_END_OF_FILE for a
+ * write), else STATUS_INVALID_PARAMETER with the IO_STATUS_BLOCK untouched (serial.sys; Wine's comm.c tests) */
+static bool nt_comm_zero(HANDLE h, IO_STATUS_BLOCK_ *io, HANDLE ev, const LONGLONG *off, bool write, NTSTATUS *st)
+{
+    tt::Ref o = file_handle(h);
+    if (!o || !o->u.file.comm) return false;
+    if (!off || (*off < 0 && !(write && *off == -1))) { *st = (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */; return true; }
+    if (io) { io->Status = STATUS_SUCCESS; io->Information = 0; }
+    nt_signal(ev);
+    *st = STATUS_SUCCESS;
+    return true;
+}
 static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
                                       ULONG len, LONGLONG *off, ULONG *key)
 {
     (void)apc; (void)apc_ctx; (void)key;
     OVERLAPPED ov; DWORD done = 0;
+    NTSTATUS zs;
+    if (!len && nt_comm_zero(h, io, ev, off, true, &zs)) return zs;
     if (off && *off == -1) { tt::Ref o = file_handle(h); if (o && o->u.file.fd > 2) lseek(o->u.file.fd, 0, SEEK_END); }
     NTSTATUS st = tt_WriteFile(h, buf, len, &done, nt_offset(off, &ov)) ? STATUS_SUCCESS : win_error_to_status(tt_get_last_error());
     if (io) { io->Status = st; io->Information = done; }
@@ -399,6 +419,8 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
 {
     (void)apc; (void)apc_ctx; (void)key;
     OVERLAPPED ov; DWORD done = 0;
+    NTSTATUS zs;
+    if (!len && nt_comm_zero(h, io, ev, off, false, &zs)) return zs;
     NTSTATUS st = tt_ReadFile(h, buf, len, &done, nt_offset(off, &ov)) ? STATUS_SUCCESS : win_error_to_status(tt_get_last_error());
     if (st == STATUS_SUCCESS && !done && len) st = (NTSTATUS)0xC0000011;   /* STATUS_END_OF_FILE */
     if (io) { io->Status = st; io->Information = done; }
@@ -506,6 +528,8 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     extern BOOL tt_pipe_flush(tt_object *o);
     if (o && o->u.file.pipe) return tt_pipe_flush(o.get());   /* waits until the other end has read everything */
+    extern BOOL tt_comm_flush(tt_object *o);
+    if (o && o->u.file.comm) return tt_comm_flush(o.get());
     if (fd < 0) return FALSE;
     if (fd > 2) fdatasync(fd);
     return TRUE;

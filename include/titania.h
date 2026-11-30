@@ -497,7 +497,7 @@ typedef struct tt_object {
     struct tt_wait_entry *wait_head, *wait_tail;   /* waiters, oldest first */
     struct tt_object *own_next, *own_prev;         /* mutexes: the owner thread's owned_mutexes list */
     union {
-        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid;
+        struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; struct tt_comm *comm;
                  struct tt_share *share; DWORD access; bool posix_delete; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
                  share: CreateFile share mode and delete state (share.cpp); access: granted FILE_* rights (0: not opened by CreateFile) */
         struct tt_event_state event;

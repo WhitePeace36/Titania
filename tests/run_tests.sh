@@ -150,6 +150,7 @@ run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titan
 # TITANIA_TICK_MS=15.625: the NtSetTimerResolution checks need a coarse default to see requests change the page's tick
 run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
+run "comm (serial ports on a loopback pty: DCB, timeouts, queues, events, overlapped I/O, BuildCommDCB)" "COMM OK" env TITANIA_STRICT=1 python3 ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania comm.exe
 run "cxx (C++ exceptions, std::thread)"             "CXX OK"     ../titania cxx.exe
 run "registry (A/W, enum, RegGetValue, defaults; running processes share changes and notifications, volatile keys, compaction, path rules)" "REGISTRY OK" ../titania registry.exe
 run "registry persistence (second process)"        "REGISTRY PERSIST OK" ../titania registry.exe verify
