@@ -392,6 +392,65 @@ static void test_capi_sym(void)
     CryptReleaseContext(aesp, 0); CryptReleaseContext(base, 0); CryptReleaseContext(full, 0);
 }
 
+
+/* ---- CNG pseudo-handles (BCRYPT_*_ALG_HANDLE, used by .NET and newer code), BCryptGenRandom, hash
+ * objects (reusable, destroyed twice). Hashes of "test" (5 bytes with the NUL) from Wine's tests. */
+#ifndef STATUS_INVALID_HANDLE
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008)
+#endif
+static void test_bcrypt_pseudo(void)
+{
+    BYTE h[64], rnd[600];
+    static const char sha1_test[] = "961fa64958818f767707072755d7018dcd278e94", sha1_tset[] = "9314f62ff64197143c91fc86de37e9ae776a3fb8",
+                      hmac_sha256_test[] = "34c1aa473a4468a91d06e7cdbc75bc4f93b830ccfc2a47ffd74e8e6ed29e4c72";
+    /* bug: every function dereferenced the pseudo-handle and crashed */
+    CHECK(BCryptHash(BCRYPT_SHA1_ALG_HANDLE, NULL, 0, (UCHAR *)"test", 5, h, 20) == 0 && hexeq(h, 20, sha1_test));
+    CHECK(BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, (UCHAR *)"key", 4, (UCHAR *)"test", 5, h, 32) == 0 && hexeq(h, 32, hmac_sha256_test));
+    CHECK(BCryptHash(BCRYPT_SHA1_ALG_HANDLE, NULL, 0, (UCHAR *)"test", 5, h, 21) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptHash(BCRYPT_SHA1_ALG_HANDLE, NULL, 0, (UCHAR *)"test", 5, NULL, 20) == STATUS_INVALID_PARAMETER);   /* bug: crashed */
+    CHECK(BCryptHash((BCRYPT_ALG_HANDLE)0x51F1, NULL, 0, (UCHAR *)"test", 5, h, 20) == STATUS_INVALID_HANDLE);      /* no such pseudo-handle */
+    CHECK(BCryptHash((BCRYPT_ALG_HANDLE)0x42, NULL, 0, (UCHAR *)"test", 5, h, 20) == STATUS_INVALID_HANDLE);        /* not one at all */
+    ULONG len = 0, got = 0; WCHAR name[32];
+    CHECK(BCryptGetProperty(BCRYPT_SHA256_ALG_HANDLE, BCRYPT_HASH_LENGTH, (UCHAR *)&len, sizeof len, &got, 0) == 0 && len == 32 && got == 4);
+    CHECK(BCryptGetProperty(BCRYPT_AES_GCM_ALG_HANDLE, BCRYPT_CHAINING_MODE, (UCHAR *)name, sizeof name, &got, 0) == 0 && !wcscmp(name, BCRYPT_CHAIN_MODE_GCM));
+    CHECK(BCryptSetProperty(BCRYPT_AES_CBC_ALG_HANDLE, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) == STATUS_INVALID_HANDLE);   /* shared, fixed */
+    CHECK(BCryptCloseAlgorithmProvider(BCRYPT_SHA1_ALG_HANDLE, 0) == STATUS_INVALID_HANDLE);
+    BCRYPT_KEY_HANDLE key = NULL;
+    BYTE k16[16] = { 1 }, ct[32]; ULONG ctl = 0;
+    CHECK(BCryptGenerateSymmetricKey(BCRYPT_AES_ECB_ALG_HANDLE, &key, NULL, 0, k16, 16, 0) == 0 && key);
+    CHECK(BCryptEncrypt(key, (UCHAR *)"0123456789abcdef", 16, NULL, NULL, 0, ct, sizeof ct, &ctl, 0) == 0 && ctl == 16);
+    BCryptDestroyKey(key);
+    /* hash objects: BCRYPT_HASH_REUSABLE_FLAG starts over after BCryptFinishHash */
+    BCRYPT_HASH_HANDLE hh = NULL;
+    CHECK(BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &hh, NULL, 0, NULL, 0, BCRYPT_HASH_REUSABLE_FLAG) == 0 && hh);
+    CHECK(BCryptGetProperty(hh, BCRYPT_ALGORITHM_NAME, (UCHAR *)name, sizeof name, &got, 0) == 0 && !wcscmp(name, L"SHA1") && got == 10);
+    CHECK(BCryptHashData(hh, (UCHAR *)"test", 5, 0) == 0 && BCryptFinishHash(hh, h, 20, 0) == 0 && hexeq(h, 20, sha1_test));
+    CHECK(BCryptHashData(hh, (UCHAR *)"tset", 5, 0) == 0 && BCryptFinishHash(hh, h, 20, 0) == 0 && hexeq(h, 20, sha1_tset));
+    CHECK(BCryptFinishHash(hh, NULL, 20, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptDestroyHash(hh) == 0);
+    CHECK(BCryptDestroyHash(hh) == STATUS_INVALID_PARAMETER);   /* bug: read freed memory; Windows: STATUS_INVALID_PARAMETER */
+    CHECK(BCryptDestroyHash(NULL) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptHashData(hh, (UCHAR *)"x", 1, 0) == STATUS_INVALID_HANDLE);
+    CHECK(BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &hh, NULL, 0, NULL, 0, 0x1) == STATUS_INVALID_PARAMETER);   /* unknown flag */
+    CHECK(BCryptCreateHash(BCRYPT_HMAC_SHA1_ALG_HANDLE, &hh, NULL, 0, NULL, 4, 0) == STATUS_INVALID_PARAMETER);   /* a key length without the key */
+    /* single-use hash: finished is finished */
+    CHECK(BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &hh, NULL, 0, NULL, 0, 0) == 0);
+    CHECK(BCryptHashData(hh, (UCHAR *)"test", 5, 0) == 0 && BCryptFinishHash(hh, h, 20, 0) == 0);
+    CHECK(BCryptHashData(hh, (UCHAR *)"test", 5, 0) == STATUS_INVALID_PARAMETER);
+    BCryptDestroyHash(hh);
+    /* BCryptGenRandom: an RNG provider, its pseudo-handle, or BCRYPT_USE_SYSTEM_PREFERRED_RNG */
+    CHECK(BCryptGenRandom(NULL, rnd, sizeof rnd, 0) == STATUS_INVALID_HANDLE);
+    CHECK(BCryptGenRandom(NULL, NULL, 0, 0) == STATUS_INVALID_HANDLE);
+    CHECK(BCryptGenRandom(NULL, rnd, sizeof rnd, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);   /* bug: more than 256 bytes failed when getentropy refused */
+    CHECK(BCryptGenRandom(NULL, NULL, 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptGenRandom(NULL, NULL, 0, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    memset(rnd, 0, 16);
+    CHECK(BCryptGenRandom(BCRYPT_RNG_ALG_HANDLE, rnd, 16, 0) == 0 && memcmp(rnd, rnd + 8, 8));
+    BCRYPT_ALG_HANDLE rng = NULL, sha = NULL;
+    CHECK(BCryptOpenAlgorithmProvider(&rng, BCRYPT_RNG_ALGORITHM, NULL, 0) == 0 && BCryptGenRandom(rng, rnd, 32, 0) == 0);
+    CHECK(BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 && BCryptGenRandom(sha, rnd, 32, 0) == STATUS_INVALID_HANDLE);   /* not an RNG */
+    BCryptCloseAlgorithmProvider(rng, 0); BCryptCloseAlgorithmProvider(sha, 0);
+}
 /* ---- SDDL: ConvertStringSidToSid, ConvertStringSecurityDescriptorToSecurityDescriptor and back.
  * Expectations from Windows (Wine's advapi32/tests/security.c records them) and the SDDL docs.
  * Bug: ConvertStringSecurityDescriptorToSecurityDescriptor ignored the string and always returned
@@ -1417,6 +1476,7 @@ int main(int argc, char **argv)
     CHECK(BCryptDecrypt(k, ct, 16, &ai, NULL, 0, back2, sizeof back2, &res, 0) == (NTSTATUS)0xC000A002);   /* STATUS_AUTH_TAG_MISMATCH */
     BCryptDestroyKey(k); BCryptCloseAlgorithmProvider(alg, 0);
     test_bcrypt_asym();
+    test_bcrypt_pseudo();
     test_capi_sym();
     test_sddl();
     test_etw();

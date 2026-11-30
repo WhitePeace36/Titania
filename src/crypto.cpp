@@ -114,13 +114,44 @@ struct hasher {
 
 namespace {
 enum { AK_NONE, AK_ECDH, AK_ECDSA, AK_RSA };
-struct cng_alg { DWORD magic = 0x414c4748; std::string name; const EVP_MD *md = nullptr; bool hmac = false, aes = false, rng = false, pbkdf2 = false; std::string mode = "ChainingModeCBC";
+struct cng_alg { DWORD magic = 0x414c4748; std::string name; const EVP_MD *md = nullptr; bool hmac = false, aes = false, rng = false, pbkdf2 = false, pseudo = false; std::string mode = "ChainingModeCBC";
                  int asym = AK_NONE, curve = 0; bool generic = false;   /* ECDH/ECDSA/RSA; curve = 256/384/521 bits (generic ECDH/ECDSA: BCRYPT_ECC_CURVE_NAME) */ };
-struct cng_hash { DWORD magic = 0x48415348; hasher h; };
+/* hash objects stay allocated after BCryptDestroyHash (a pool reuses them), so a destroyed or
+ * doubly destroyed handle reads a cleared magic instead of freed memory */
+struct cng_hash { DWORD magic = 0x48415348; hasher h; std::string name; const EVP_MD *md = nullptr; bool hmac = false, reusable = false; std::vector<unsigned char> secret; };
 struct cng_key { DWORD magic = 0x4b455920; cng_alg *alg; std::vector<unsigned char> key; std::string mode; };
-cng_alg *as_alg(void *h) { cng_alg *a = (cng_alg *)h; return a && a->magic == 0x414c4748 ? a : nullptr; }
-cng_hash *as_hash(void *h) { cng_hash *a = (cng_hash *)h; return a && a->magic == 0x48415348 ? a : nullptr; }
-cng_key *as_key(void *h) { cng_key *a = (cng_key *)h; return a && a->magic == 0x4b455920 ? a : nullptr; }
+/* handles below 64 KiB are never objects: the pseudo-handles (BCRYPT_*_ALG_HANDLE, small values
+ * ending in 1) or garbage (bug: BCRYPT_SHA256_ALG_HANDLE and friends crashed every function) */
+bool small_handle(void *h) { return (uintptr_t)h < 0x10000; }
+cng_alg *pseudo_alg(uintptr_t v);
+cng_alg *as_alg(void *h)
+{
+    if (small_handle(h)) return ((uintptr_t)h & 0xF) == 1 ? pseudo_alg((uintptr_t)h) : nullptr;
+    cng_alg *a = (cng_alg *)h; return a->magic == 0x414c4748 ? a : nullptr;
+}
+cng_hash *as_hash(void *h) { cng_hash *a = (cng_hash *)h; return !small_handle(h) && a->magic == 0x48415348 ? a : nullptr; }
+pthread_mutex_t hash_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<cng_hash *> *hash_pool;
+cng_hash *hash_new()
+{
+    {
+        tt::ScopedLock l(hash_pool_lock);
+        if (hash_pool && !hash_pool->empty()) { cng_hash *h = hash_pool->back(); hash_pool->pop_back(); h->magic = 0x48415348; return h; }
+    }
+    return new cng_hash();
+}
+void hash_free(cng_hash *h)
+{
+    h->magic = 0;
+    if (h->h.md) { EVP_MD_CTX_free(h->h.md); h->h.md = nullptr; }
+    if (h->h.mac) { EVP_MAC_CTX_free(h->h.mac); h->h.mac = nullptr; }
+    h->h.done = false; h->h.vlen = 0; OPENSSL_cleanse(h->h.value, sizeof h->h.value);
+    OPENSSL_cleanse(h->secret.data(), h->secret.size()); h->secret.clear(); h->name.clear(); h->reusable = false;
+    tt::ScopedLock l(hash_pool_lock);
+    if (!hash_pool) hash_pool = new std::vector<cng_hash *>();
+    hash_pool->push_back(h);
+}
+cng_key *as_key(void *h) { cng_key *a = (cng_key *)h; return !small_handle(h) && a->magic == 0x4b455920 ? a : nullptr; }
 NTSTATUS_ put_dword(DWORD v, BYTE *out, ULONG cb, ULONG *res) { if (res) *res = 4; if (!out) return ST_OK; if (cb < 4) return ST_BUFFER_TOO_SMALL; memcpy(out, &v, 4); return ST_OK; }
 NTSTATUS_ put_wstr(const char *s, BYTE *out, ULONG cb, ULONG *res)
 {
@@ -195,8 +226,8 @@ struct cng_akey {
     ~cng_akey() { if (pk) EVP_PKEY_free(pk); }
 };
 struct cng_secret { DWORD magic = 0x53435254; std::vector<unsigned char> z; ~cng_secret() { OPENSSL_cleanse(z.data(), z.size()); } };
-cng_akey *as_akey(void *h) { cng_akey *a = (cng_akey *)h; return a && a->magic == 0x414b4559 ? a : nullptr; }
-cng_secret *as_secret(void *h) { cng_secret *a = (cng_secret *)h; return a && a->magic == 0x53435254 ? a : nullptr; }
+cng_akey *as_akey(void *h) { cng_akey *a = (cng_akey *)h; return !small_handle(h) && a->magic == 0x414b4559 ? a : nullptr; }
+cng_secret *as_secret(void *h) { cng_secret *a = (cng_secret *)h; return !small_handle(h) && a->magic == 0x53435254 ? a : nullptr; }
 
 bool asym_alg_init(cng_alg *a, const std::string &n)
 {
@@ -397,19 +428,76 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     *out = a;
     return ST_OK;
 }
+/* the pseudo-handles (bcrypt.h, Windows 10): algorithm providers that need no opening */
+namespace {
+struct pseudo_def { uintptr_t v; const char *name; bool hmac; const char *mode; };
+const pseudo_def pseudo_defs[] = {
+    { 0x01, "MD2", false, nullptr }, { 0x11, "MD4", false, nullptr }, { 0x21, "MD5", false, nullptr }, { 0x31, "SHA1", false, nullptr },
+    { 0x41, "SHA256", false, nullptr }, { 0x51, "SHA384", false, nullptr }, { 0x61, "SHA512", false, nullptr }, { 0x71, "RC4", false, nullptr },
+    { 0x81, "RNG", false, nullptr }, { 0x91, "MD5", true, nullptr }, { 0xa1, "SHA1", true, nullptr }, { 0xb1, "SHA256", true, nullptr },
+    { 0xc1, "SHA384", true, nullptr }, { 0xd1, "SHA512", true, nullptr }, { 0xe1, "RSA", false, nullptr }, { 0xf1, "ECDSA", false, nullptr },
+    { 0x121, "MD2", true, nullptr }, { 0x131, "MD4", true, nullptr },
+    { 0x1a1, "AES", false, "ChainingModeCBC" }, { 0x1b1, "AES", false, "ChainingModeECB" }, { 0x1c1, "AES", false, "ChainingModeCFB" },
+    { 0x1d1, "AES", false, "ChainingModeCCM" }, { 0x1e1, "AES", false, "ChainingModeGCM" },
+    { 0x281, "DH", false, nullptr }, { 0x291, "ECDH", false, nullptr }, { 0x2a1, "ECDH_P256", false, nullptr }, { 0x2b1, "ECDH_P384", false, nullptr },
+    { 0x2c1, "ECDH_P521", false, nullptr }, { 0x2d1, "DSA", false, nullptr }, { 0x2e1, "ECDSA_P256", false, nullptr }, { 0x2f1, "ECDSA_P384", false, nullptr },
+    { 0x301, "ECDSA_P521", false, nullptr }, { 0x311, "RSA_SIGN", false, nullptr }, { 0x331, "PBKDF2", false, nullptr },
+};
+cng_alg *pseudo_algs[sizeof pseudo_defs / sizeof pseudo_defs[0]];
+pthread_once_t pseudo_once = PTHREAD_ONCE_INIT;
+void pseudo_init()
+{
+    for (size_t i = 0; i < sizeof pseudo_defs / sizeof pseudo_defs[0]; i++) {
+        std::vector<WCHAR> w; for (const char *c = pseudo_defs[i].name; *c; c++) w.push_back((WCHAR)*c); w.push_back(0);
+        void *h = nullptr;
+        if (open_alg(&h, w.data(), nullptr, pseudo_defs[i].hmac ? 0x8 : 0)) continue;   /* not implemented: no handle */
+        cng_alg *a = (cng_alg *)h;
+        a->pseudo = true;
+        if (pseudo_defs[i].mode) a->mode = pseudo_defs[i].mode;
+        pseudo_algs[i] = a;
+    }
+}
+cng_alg *pseudo_alg(uintptr_t v)
+{
+    pthread_once(&pseudo_once, pseudo_init);
+    for (size_t i = 0; i < sizeof pseudo_defs / sizeof pseudo_defs[0]; i++) if (pseudo_defs[i].v == v) return pseudo_algs[i];
+    return nullptr;
+}
+}
 static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
 {
     NTSTATUS_ st = open_alg(out, id, impl, flags);
     if (tt_debug) TT_TRACE("BCryptOpenAlgorithmProvider(%s, flags %#x) -> %#x\n", wstr8(id).c_str(), flags, (unsigned)st);
     return st;
 }
-static WINAPI NTSTATUS_ tt_BCryptCloseAlgorithmProvider(void *h, ULONG flags) { (void)flags; cng_alg *a = as_alg(h); if (!a) return ST_INVALID_HANDLE; a->magic = 0; delete a; return ST_OK; }
+static WINAPI NTSTATUS_ tt_BCryptCloseAlgorithmProvider(void *h, ULONG flags) { (void)flags; cng_alg *a = as_alg(h); if (!a || a->pseudo) return ST_INVALID_HANDLE; a->magic = 0; delete a; return ST_OK; }
+/* BCryptGenRandom: the system RNG; an algorithm handle must be an RNG provider (or the pseudo-handle)
+ * unless BCRYPT_USE_SYSTEM_PREFERRED_RNG */
+static WINAPI NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG flags)
+{
+    if (!(flags & 0x2 /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */)) {
+        cng_alg *a = as_alg(alg);
+        if (!a || !a->rng) return ST_INVALID_HANDLE;
+    }
+    if (!n) return ST_OK;
+    if (!buf) return ST_INVALID_PARAMETER;
+    for (ULONG got = 0; got < n;) {   /* getrandom returns at most 32 MiB at a time */
+        ssize_t r = getrandom(buf + got, (size_t)(n - got), 0);
+        if (r < 0) { if (errno == EINTR) continue; return (NTSTATUS_)0xC0000001; }
+        got += (ULONG)r;
+    }
+    return ST_OK;
+}
 static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
     (void)flags;
     if (!prop) return ST_INVALID_PARAMETER;
     cng_alg *a = as_alg(h); cng_hash *hh = as_hash(h); cng_key *k = as_key(h);
-    if (hh) { if (wieq(prop, "HashDigestLength")) return put_dword(hh->h.size(), out, cb, res); return ST_NOT_SUPPORTED; }
+    if (hh) {
+        if (wieq(prop, "HashDigestLength")) return put_dword(hh->h.size(), out, cb, res);
+        if (wieq(prop, "AlgorithmName")) return put_wstr(hh->name.c_str(), out, cb, res);
+        return ST_NOT_SUPPORTED;
+    }
     if (cng_akey *ak = as_akey(h)) return akey_property(ak, prop, out, cb, res);
     if (k && wieq(prop, "KeyLength")) return put_dword((DWORD)k->key.size() * 8, out, cb, res);
     if (k) a = k->alg;
@@ -440,7 +528,7 @@ static NTSTATUS_ set_property(void *h, const WCHAR *prop, BYTE *in, ULONG cb, UL
 {
     (void)cb; (void)flags;
     cng_alg *a = as_alg(h); cng_key *k = as_key(h); cng_akey *ak = as_akey(h);
-    if (!a && !k && !ak) return ST_INVALID_HANDLE;
+    if ((!a && !k && !ak) || (a && a->pseudo)) return ST_INVALID_HANDLE;   /* pseudo-handles are shared and fixed */
     if (wieq(prop, "ECCCurveName")) {   /* generic ECDH/ECDSA: on the provider, or on a key before BCryptFinalizeKeyPair */
         if (!in) return ST_INVALID_PARAMETER;
         bool generic = ak ? ak->generic && ak->kind != AK_RSA : a && a->generic;
@@ -470,12 +558,16 @@ static WINAPI NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *i
 }
 static WINAPI NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
-    (void)obj; (void)cbobj; (void)flags;
+    (void)obj; (void)cbobj;
     cng_alg *a = as_alg(alg);
     if (!a || !a->md) return ST_INVALID_HANDLE;
     if (!out) return ST_INVALID_PARAMETER;
-    cng_hash *h = new cng_hash();
-    if (!h->h.init(a->md, secret, cbsecret, a->hmac)) { delete h; return ST_NOT_SUPPORTED; }
+    if (flags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */) return ST_INVALID_PARAMETER;
+    if (cbsecret && !secret) return ST_INVALID_PARAMETER;
+    cng_hash *h = hash_new();
+    if (!h->h.init(a->md, secret, cbsecret, a->hmac)) { hash_free(h); return ST_NOT_SUPPORTED; }
+    h->name = a->name; h->md = a->md; h->hmac = a->hmac; h->reusable = flags & 0x20;
+    if (h->reusable && cbsecret) h->secret.assign(secret, secret + cbsecret);
     *out = h;
     return ST_OK;
 }
@@ -485,18 +577,25 @@ static WINAPI NTSTATUS_ tt_BCryptFinishHash(void *h, BYTE *out, ULONG cb, ULONG 
     (void)flags;
     cng_hash *x = as_hash(h);
     if (!x) return ST_INVALID_HANDLE;
-    if (cb != x->h.size()) return ST_INVALID_PARAMETER;
+    if (!out || cb != x->h.size()) return ST_INVALID_PARAMETER;
     if (!x->h.finish()) return ST_INVALID_PARAMETER;
     memcpy(out, x->h.value, x->h.vlen);
+    if (x->reusable) {   /* BCRYPT_HASH_REUSABLE_FLAG: ready for the next message, with the same key */
+        if (x->h.md) { EVP_MD_CTX_free(x->h.md); x->h.md = nullptr; }
+        if (x->h.mac) { EVP_MAC_CTX_free(x->h.mac); x->h.mac = nullptr; }
+        x->h.done = false;
+        if (!x->h.init(x->md, x->secret.data(), x->secret.size(), x->hmac)) return ST_NO_MEMORY;
+    }
     return ST_OK;
 }
-static WINAPI NTSTATUS_ tt_BCryptDestroyHash(void *h) { cng_hash *x = as_hash(h); if (!x) return ST_INVALID_HANDLE; x->magic = 0; delete x; return ST_OK; }
+static WINAPI NTSTATUS_ tt_BCryptDestroyHash(void *h) { cng_hash *x = as_hash(h); if (!x) return ST_INVALID_PARAMETER; hash_free(x); return ST_OK; }   /* Windows: STATUS_INVALID_PARAMETER */
 static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, ULONG cbobj, ULONG flags)
 {
     (void)obj; (void)cbobj; (void)flags;
     cng_hash *x = as_hash(h);
     if (!x || !out) return ST_INVALID_HANDLE;
-    cng_hash *n = new cng_hash();
+    cng_hash *n = hash_new();
+    n->name = x->name; n->md = x->md; n->hmac = x->hmac; n->reusable = x->reusable; n->secret = x->secret;
     hasher *c = x->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
@@ -1420,7 +1519,7 @@ TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptHash), TT_X(BCryptGenerateSymmetricKey), TT_X(BCryptDestroyKey), TT_X(BCryptEncrypt), TT_X(BCryptDecrypt),
     TT_X(BCryptDeriveKeyPBKDF2), TT_X(BCryptGetFipsAlgorithmMode), TT_X(BCryptGenerateKeyPair), TT_X(BCryptFinalizeKeyPair),
     TT_X(BCryptImportKeyPair), TT_X(BCryptExportKey), TT_X(BCryptImportKey), TT_X(BCryptSecretAgreement), TT_X(BCryptDestroySecret),
-    TT_X(BCryptDeriveKey), TT_X(BCryptSignHash), TT_X(BCryptVerifySignature))
+    TT_X(BCryptDeriveKey), TT_X(BCryptSignHash), TT_X(BCryptVerifySignature), TT_X(BCryptGenRandom))
 TT_EXPORTS("ncrypt", ncrypt,
     TT_X(NCryptOpenStorageProvider), TT_X(NCryptFreeObject), TT_X(NCryptIsKeyHandle), TT_X(NCryptFreeBuffer), TT_X(NCryptIsAlgSupported),
     TT_X(NCryptCreatePersistedKey), TT_X(NCryptFinalizeKey), TT_X(NCryptOpenKey), TT_X(NCryptDeleteKey), TT_X(NCryptGetProperty), TT_X(NCryptSetProperty),

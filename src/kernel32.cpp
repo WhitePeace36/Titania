@@ -2074,7 +2074,6 @@ static WINAPI BOOL tt_EventEnabled(ULONGLONG h, const void *d) { (void)h; (void)
 static WINAPI BOOL tt_EventProviderEnabled(ULONGLONG h, BYTE l, ULONGLONG k) { (void)h; (void)l; (void)k; return FALSE; }
 
 /* bcrypt / advapi32 RNG used by CRTs and DXVK's hashing seeds */
-static WINAPI LONG tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG flags) { (void)alg; (void)flags; return getentropy(buf, n > 256 ? 256 : n) == 0 && n <= 256 ? 0 : (syscall(SYS_getrandom, buf, n, 0) == (long)n ? 0 : (LONG)0xC0000001); }
 static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return syscall(SYS_getrandom, buf, n, 0) == (long)n; }
 static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return syscall(SYS_getrandom, buf, n, 0) == (long)n; }
 
@@ -2120,7 +2119,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(SetProcessWorkingSetSize), TT_X(SetProcessPriorityBoost),
     TT_X(RegisterEventSourceW), TT_X(DeregisterEventSource), TT_X(ReportEventW), TT_X(EventRegister), TT_X(EventUnregister),
     TT_X(EventWriteTransfer), TT_X(EventSetInformation), TT_X(EventEnabled), TT_X(EventProviderEnabled),
-    TT_X(BCryptGenRandom), TT_X(SystemFunction036), TT_X(ProcessPrng))
+    TT_X(SystemFunction036), TT_X(ProcessPrng))
 
 /* overridden by the Wayland driver when it is linked in */
 __attribute__((weak)) void tt_wl_idle_inhibit(bool on) { (void)on; }
