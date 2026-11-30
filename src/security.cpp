@@ -701,6 +701,32 @@ static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWO
 static WINAPI BOOL tt_GetFileSecurityW(const WCHAR *f, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 { char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = file_security(p, what, sd, len, need); free(p); return r; }
 static WINAPI BOOL tt_GetFileSecurityA(const char *f, DWORD what, BYTE *sd, DWORD len, DWORD *need) { return file_security(f, what, sd, len, need); }
+/* EFS: Titania's drives are Linux directories without the Encrypting File System, so no file is ever
+ * encrypted. DecryptFile on a file or directory that exists succeeds with nothing to do, as on an
+ * unencrypted NTFS file (WiX Burn calls it on every file it caches); FileEncryptionStatus reports
+ * FILE_SYSTEM_NOT_SUPPORT. */
+static BOOL efs_target(const char *f)
+{
+    if (!f || !*f) { tt_set_last_error(f ? 3 /* ERROR_PATH_NOT_FOUND */ : ERROR_INVALID_PARAMETER); return FALSE; }
+    char *u = tt_win_to_unix(f);
+    struct stat st;
+    bool ok = u && !stat(u, &st);
+    free(u);
+    if (!ok) { tt_set_last_error(errno == ENOTDIR ? 3 : 2 /* ERROR_FILE_NOT_FOUND */); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_DecryptFileA(const char *f, DWORD reserved) { (void)reserved; return efs_target(f); }
+static WINAPI BOOL tt_DecryptFileW(const WCHAR *f, DWORD reserved)
+{ char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = efs_target(p); free(p); (void)reserved; return r; }
+static WINAPI BOOL tt_FileEncryptionStatusA(const char *f, DWORD *status)
+{
+    if (!status) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!efs_target(f)) return FALSE;
+    *status = 6;   /* FILE_SYSTEM_NOT_SUPPORT */
+    return TRUE;
+}
+static WINAPI BOOL tt_FileEncryptionStatusW(const WCHAR *f, DWORD *status)
+{ char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = tt_FileEncryptionStatusA(p, status); free(p); return r; }
 /* SDDL strings: a self-relative descriptor with the owner and a DACL present but empty of restrictions */
 static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorW(const WCHAR *s, DWORD rev, void **out, DWORD *len)
 {
@@ -1136,6 +1162,7 @@ TT_EXPORTS("advapi32", security,
     TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddMandatoryAce), TT_X(AddAce), TT_X(GetAce), TT_X(GetAclInformation), TT_X(MakeAbsoluteSD), TT_X(IsValidAcl),
     TT_X(GetSecurityInfo), TT_X(GetNamedSecurityInfoW), TT_X(GetNamedSecurityInfoA), TT_X(SetSecurityInfo),
     TT_X(SetNamedSecurityInfoW), TT_X(SetKernelObjectSecurity), TT_X(GetExplicitEntriesFromAclW), TT_X(SetFileSecurityW), TT_X(GetFileSecurityW), TT_X(GetFileSecurityA),
+    TT_X(DecryptFileA), TT_X(DecryptFileW), TT_X(FileEncryptionStatusA), TT_X(FileEncryptionStatusW),
     TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorW), TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorA),
     TT_X(SetEntriesInAclW), TT_X(EventWrite), TT_X(EventWriteEx), TT_X(EventWriteString), TT_X(EventActivityIdControl),
     TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),

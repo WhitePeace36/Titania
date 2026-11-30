@@ -292,6 +292,25 @@ int main(void)
         free(fsd);
         CHECK(!GetFileSecurityW(L"C:\\no\\such\\file", OWNER_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_FILE_NOT_FOUND);
     }
+    /* DecryptFile / FileEncryptionStatus: nothing is EFS-encrypted. Bug: DecryptFileW was an unimplemented
+     * stub, which WiX Burn (the VC++ redistributable) calls on every file it caches */
+    {
+        WCHAR self[MAX_PATH]; char selfa[MAX_PATH], dira[MAX_PATH];
+        GetModuleFileNameW(NULL, self, MAX_PATH); GetModuleFileNameA(NULL, selfa, MAX_PATH);
+        strcpy(dira, selfa); *strrchr(dira, '\\') = 0;
+        SetLastError(0xdead);
+        CHECK(DecryptFileW(self, 0) && GetLastError() == 0xdead);
+        CHECK(DecryptFileA(selfa, 0) && DecryptFileA(dira, 0));   /* directories too */
+        CHECK(!DecryptFileW(L"C:\\no\\such\\file.dll", 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        CHECK(!DecryptFileA("C:\\windows\\nosuchdir\\x", 0) && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND));
+        CHECK(!DecryptFileW(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        DWORD es = 0xdead;
+        CHECK(FileEncryptionStatusW(self, &es) && es == FILE_SYSTEM_NOT_SUPPORT);
+        es = 0xdead;
+        CHECK(FileEncryptionStatusA(dira, &es) && es == FILE_SYSTEM_NOT_SUPPORT);
+        CHECK(!FileEncryptionStatusW(L"C:\\no\\such\\file.dll", &es) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        CHECK(!FileEncryptionStatusW(self, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
     /* AddAce: MicrosoftEdgeUpdate.exe (WebView2 bootstrapper) delay-loads it and died with 0xC06D007F
      * while it was missing */
     {
