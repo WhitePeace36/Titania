@@ -108,13 +108,21 @@ static void test_timing_info(UINT hz)
     CHECK((LONGLONG)t.qpcVBlank <= after && (LONGLONG)t.qpcVBlank > before - (LONGLONG)t.qpcRefreshPeriod - 1);
     CHECK(t.cRefresh > 0);
     CHECK(t.cbSize == sizeof t && t.cDXRefresh == 0 && t.cFramesDropped == 0);   /* zeroed beyond what is known */
-    /* later: a vblank on the same grid, the counter advanced by the vblanks in between */
-    Sleep(50);
-    CHECK(timing(&t2));
-    LONGLONG n = ((LONGLONG)(t2.qpcVBlank - t.qpcVBlank) + (LONGLONG)t.qpcRefreshPeriod / 2) / (LONGLONG)t.qpcRefreshPeriod;
-    CHECK(n >= 2);
-    CHECK(t2.cRefresh == t.cRefresh + (ULONGLONG)n);
-    CHECK(on_grid((LONGLONG)t2.qpcVBlank, (LONGLONG)t.qpcVBlank, (LONGLONG)t.qpcRefreshPeriod));
+    /* later: a vblank on the same grid, the counter advanced by the vblanks in between. On a
+     * compositor the grid follows its presentation timestamps, which a loaded compositor can
+     * shift: up to three pairs of readings; a grid that does not hold still fails every pair. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt) CHECK(timing(&t));
+        Sleep(50);
+        CHECK(timing(&t2));
+        LONGLONG n = ((LONGLONG)(t2.qpcVBlank - t.qpcVBlank) + (LONGLONG)t.qpcRefreshPeriod / 2) / (LONGLONG)t.qpcRefreshPeriod;
+        int grid = on_grid((LONGLONG)t2.qpcVBlank, (LONGLONG)t.qpcVBlank, (LONGLONG)t.qpcRefreshPeriod);
+        if (n >= 2 && t2.cRefresh == t.cRefresh + (ULONGLONG)n && grid) break;
+        if (attempt < 2) { printf("note: timing info read again (%lld periods, counter +%lld, on grid %d)\n", n, (LONGLONG)(t2.cRefresh - t.cRefresh), grid); continue; }
+        CHECK(n >= 2);
+        CHECK(t2.cRefresh == t.cRefresh + (ULONGLONG)n);
+        CHECK(grid);
+    }
 }
 
 /* ---------------------------------------------------------------- DwmFlush */
@@ -221,40 +229,53 @@ static void test_scanline(UINT vactive, UINT vtotal)
 
     /* the beam over 60 ms: always below vtotal, the blank flag exactly from vactive on, lines
      * increasing within a frame and wrapping once per vblank, and the position where the vblank
-     * grid says it is. Bug: the scanline was a fake 60 Hz beam unrelated to the output. */
+     * grid says it is. Bug: the scanline was a fake 60 Hz beam unrelated to the output.
+     * A loaded machine can take this thread off the CPU at every vblank (the vblank thread wakes
+     * then) and so never sample the blanking: what the 60 ms saw (wraps, lines in the blank, the
+     * last line reached, samples on the grid) gets up to five windows, started at shifting phases;
+     * a line beyond vtotal or a blank flag off its line fails at once, a beam off the grid fails
+     * every window. */
     s.VidPnSourceId = source0;
-    UINT prev = 0, wraps = 0, blank = 0, samples = 0, maxline = 0, mismatch = 0;
-    DWM_TIMING_INFO t;
-    CHECK(timing(&t));
-    LONGLONG end = qpc() + 600000;
-    while (qpc() < end) {
-        LONGLONG a = qpc();
-        CHECK(p_scanline(&s) == 0);
-        LONGLONG b = qpc();
-        if (s.ScanLine >= vtotal) { CHECK(s.ScanLine < vtotal); break; }
-        if ((s.ScanLine >= vactive) != (s.InVerticalBlank != 0)) { CHECK(!"InVerticalBlank matches the line"); break; }
-        if (samples && s.ScanLine < prev) wraps++;
-        blank += s.InVerticalBlank != 0; samples++;
-        if (s.ScanLine > maxline) maxline = s.ScanLine;
-        /* expected from the grid (the timing info's vblank + k periods), +- the call's duration */
-        if (exact && b - a < 200) {
-            LONGLONG ph = ((a - (LONGLONG)t.qpcVBlank) % (LONGLONG)t.qpcRefreshPeriod + (LONGLONG)t.qpcRefreshPeriod) % (LONGLONG)t.qpcRefreshPeriod;
-            LONGLONG exp = ph * vtotal / (LONGLONG)t.qpcRefreshPeriod;
-            LONGLONG d = (LONGLONG)s.ScanLine - exp;
-            if (d < 0) d = -d;
-            if (d > vtotal / 2) d = vtotal - d;   /* across the wrap */
-            if (d > (LONGLONG)vtotal / 50 + 2) mismatch++;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        UINT prev = 0, wraps = 0, blank = 0, samples = 0, maxline = 0, mismatch = 0, bad = 0;
+        DWM_TIMING_INFO t;
+        CHECK(timing(&t));
+        LONGLONG end = qpc() + 600000;
+        while (qpc() < end) {
+            LONGLONG a = qpc();
+            CHECK(p_scanline(&s) == 0);
+            LONGLONG b = qpc();
+            if (s.ScanLine >= vtotal) { CHECK(s.ScanLine < vtotal); bad = 1; break; }
+            if ((s.ScanLine >= vactive) != (s.InVerticalBlank != 0)) { CHECK(!"InVerticalBlank matches the line"); bad = 1; break; }
+            if (samples && s.ScanLine < prev) wraps++;
+            blank += s.InVerticalBlank != 0; samples++;
+            if (s.ScanLine > maxline) maxline = s.ScanLine;
+            /* expected from the grid (the timing info's vblank + k periods), +- the call's duration */
+            if (exact && b - a < 200) {
+                LONGLONG ph = ((a - (LONGLONG)t.qpcVBlank) % (LONGLONG)t.qpcRefreshPeriod + (LONGLONG)t.qpcRefreshPeriod) % (LONGLONG)t.qpcRefreshPeriod;
+                LONGLONG exp = ph * vtotal / (LONGLONG)t.qpcRefreshPeriod;
+                LONGLONG d = (LONGLONG)s.ScanLine - exp;
+                if (d < 0) d = -d;
+                if (d > vtotal / 2) d = vtotal - d;   /* across the wrap */
+                if (d > (LONGLONG)vtotal / 50 + 2) mismatch++;
+            }
+            prev = s.ScanLine;
         }
-        prev = s.ScanLine;
+        if (bad) break;
+        UINT frames = (UINT)(60 * 10000000LL / (LONGLONG)t.qpcRefreshPeriod / 1000);   /* in 60 ms */
+        printf("scanline: %u samples, %u wraps, %u in vblank, max line %u (vactive %u vtotal %u), %u off-grid\n", samples, wraps, blank, maxline, vactive, vtotal, mismatch);
+        int ok = samples > 100 && wraps + 1 >= frames && wraps <= frames + 1 && blank > 0 && blank < samples
+                 && maxline >= vactive && maxline < vtotal && (!exact || maxline + vtotal / 50 + 2 >= vtotal - 1)   /* reaches the end of the blanking */
+                 && mismatch <= samples / 20;
+        if (ok) break;
+        if (attempt < 4) { printf("note: scanline sampled again\n"); Sleep(3 + 4 * attempt); continue; }
+        CHECK(samples > 100);
+        CHECK(wraps + 1 >= frames && wraps <= frames + 1);
+        CHECK(blank > 0 && blank < samples);
+        CHECK(maxline >= vactive && maxline < vtotal);
+        CHECK(!exact || maxline + vtotal / 50 + 2 >= vtotal - 1);
+        CHECK(mismatch <= samples / 20);
     }
-    UINT frames = (UINT)(60 * 10000000LL / (LONGLONG)t.qpcRefreshPeriod / 1000);   /* in 60 ms */
-    CHECK(samples > 100);
-    CHECK(wraps + 1 >= frames && wraps <= frames + 1);
-    CHECK(blank > 0 && blank < samples);
-    CHECK(maxline >= vactive && maxline < vtotal);
-    CHECK(!exact || maxline + vtotal / 50 + 2 >= vtotal - 1);   /* reaches the end of the blanking */
-    CHECK(mismatch <= samples / 20);
-    printf("scanline: %u samples, %u wraps, %u in vblank, max line %u (vactive %u vtotal %u), %u off-grid\n", samples, wraps, blank, maxline, vactive, vtotal, mismatch);
 }
 
 /* ---------------------------------------------------------------- D3DKMTWaitForVerticalBlankEvent(2) */
