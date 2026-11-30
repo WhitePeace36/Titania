@@ -1,0 +1,295 @@
+/*
+ * shell32: SHGetFileInfo and icon extraction.
+ *
+ *  - SHGetFileInfoW: display names (the Explorer rule: a registered type's extension is hidden unless
+ *    HideFileExt is 0; .lnk/.url never show theirs; drives read "Local Disk (C:)"), type names from
+ *    the prefix's file associations (HKCR\.ext -> ProgID -> its name; "XYZ File" for unknown
+ *    extensions, "File folder", "File"), SFGAO attributes, icon locations (DefaultIcon, the
+ *    executable's own first icon), icons, indices into the system image lists (one small, one large,
+ *    filled as icons are asked for), and SHGFI_EXETYPE from the PE header.
+ *    SHGFI_USEFILEATTRIBUTES works without the file; SHGFI_PIDL takes an item ID list.
+ *  - ExtractIcon(Ex): the real icons of an executable's icon groups or of a .ico file.
+ */
+#include "titania.h"
+#include <string>
+#include <vector>
+#include <wctype.h>
+
+template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define FN(dll, name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>(dll, #name)
+typedef std::u16string ustr;
+typedef void *HKEY;
+
+namespace {
+enum : UINT {
+    SHGFI_LARGEICON = 0, SHGFI_SMALLICON = 1, SHGFI_OPENICON = 2, SHGFI_SHELLICONSIZE = 4, SHGFI_PIDL = 8, SHGFI_USEFILEATTRIBUTES = 0x10,
+    SHGFI_ICON = 0x100, SHGFI_DISPLAYNAME = 0x200, SHGFI_TYPENAME = 0x400, SHGFI_ATTRIBUTES = 0x800, SHGFI_ICONLOCATION = 0x1000,
+    SHGFI_EXETYPE = 0x2000, SHGFI_SYSICONINDEX = 0x4000, SHGFI_ATTR_SPECIFIED = 0x20000,
+};
+struct SHFILEINFOW_ { HANDLE hIcon; int iIcon; DWORD dwAttributes; WCHAR szDisplayName[260]; WCHAR szTypeName[80]; };
+constexpr DWORD FILE_ATTRIBUTE_READONLY_ = 1, FILE_ATTRIBUTE_HIDDEN_ = 2, FILE_ATTRIBUTE_DIRECTORY_ = 0x10;
+
+ustr U(const char *s) { ustr r; for (; *s; s++) r += (char16_t)(unsigned char)*s; return r; }
+const WCHAR *W(const ustr &s) { return (const WCHAR *)s.c_str(); }
+ustr lower(ustr s) { for (auto &c : s) c = (char16_t)towlower(c); return s; }
+bool reg_string(HKEY root, const ustr &key, const WCHAR *value, ustr *out)
+{
+    FN("advapi32", RegGetValueW, LONG (WINAPI *)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
+    WCHAR buf[520]; DWORD n = sizeof buf;
+    if (RegGetValueW_(root, W(key), value, 0x2 | 0x4 /* REG_SZ, REG_EXPAND_SZ */, nullptr, buf, &n)) return false;
+    *out = (const char16_t *)buf;
+    return true;
+}
+bool reg_dword(HKEY root, const ustr &key, const WCHAR *value, DWORD *out)
+{
+    FN("advapi32", RegGetValueW, LONG (WINAPI *)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
+    DWORD n = sizeof *out;
+    return !RegGetValueW_(root, W(key), value, 0x10 /* RRF_RT_REG_DWORD */, nullptr, out, &n);
+}
+HKEY const HKCR = (HKEY)(ULONG_PTR)0x80000000, HKCU = (HKEY)(ULONG_PTR)0x80000001;
+ustr expand(const ustr &s)
+{
+    FN("kernel32", ExpandEnvironmentStringsW, DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD));
+    WCHAR b[520];
+    DWORD n = ExpandEnvironmentStringsW_(W(s), b, 520);
+    return n && n <= 520 ? ustr((const char16_t *)b) : s;
+}
+/* the item: path, name part, extension (lower case, with the dot) */
+struct item { ustr path, name, ext; bool folder, drive; DWORD attrs; };
+ustr progid_of(const ustr &ext) { ustr p; return !ext.empty() && reg_string(HKCR, ext, nullptr, &p) ? p : ustr(); }
+ustr type_name(const item &it)
+{
+    if (it.drive) return u"Local Disk";
+    if (it.folder) return u"File folder";
+    ustr pid = progid_of(it.ext), n;
+    if (!pid.empty() && reg_string(HKCR, pid, nullptr, &n) && !n.empty()) return n;
+    static const struct { const char *ext, *name; } builtin[] = {   /* the names a fresh Windows registry has */
+        { ".exe", "Application" }, { ".dll", "Application extension" }, { ".lnk", "Shortcut" }, { ".txt", "Text Document" },
+        { ".bat", "Windows Batch File" }, { ".ini", "Configuration settings" }, { ".url", "Internet Shortcut" } };
+    for (const auto &b : builtin) if (it.ext == U(b.ext)) return U(b.name);
+    if (it.ext.size() > 1) { ustr e = it.ext.substr(1); for (auto &c : e) c = (char16_t)towupper(c); return e + u" File"; }
+    return u"File";
+}
+ustr display_name(const item &it)
+{
+    if (it.drive) { ustr d = u"Local Disk ("; d += it.path.substr(0, 2); d += u")"; return d; }
+    if (it.folder || it.ext.empty()) return it.name;
+    bool never = it.ext == u".lnk" || it.ext == u".url" || it.ext == u".pif";
+    DWORD hide = 1;   /* Explorer's default: hide the extensions of known types */
+    reg_dword(HKCU, u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", (const WCHAR *)u"HideFileExt", &hide);
+    bool known = !progid_of(it.ext).empty();
+    if (never || (hide && known)) return it.name.substr(0, it.name.size() - it.ext.size());
+    return it.name;
+}
+DWORD sfgao(const item &it)
+{
+    DWORD a = 0x40000000 /* FILESYSTEM */ | 0x1 | 0x2 | 0x4 /* CANCOPY|CANMOVE|CANLINK */ | 0x40 /* HASPROPSHEET */;
+    if (it.drive) return 0xF0000144;                      /* FOLDER|FILESYSTEM|HASSUBFOLDER|FILESYSANCESTOR, CANLINK, HASPROPSHEET, DROPTARGET */
+    a |= 0x10 | 0x20;                                     /* CANRENAME | CANDELETE */
+    if (it.folder) a |= 0x20000000 /* FOLDER */ | 0x10000000 /* FILESYSANCESTOR */ | 0x100 /* DROPTARGET */ | 0x80000000 /* HASSUBFOLDER */;
+    else a |= 0x400000;                                   /* STREAM */
+    if (it.ext == u".lnk") a |= 0x10000;                  /* LINK */
+    if (it.attrs & FILE_ATTRIBUTE_READONLY_) a |= 0x40000;
+    if (it.attrs & FILE_ATTRIBUTE_HIDDEN_) a |= 0x80000;
+    return a;
+}
+/* icon groups of a module: their names, in resource order */
+std::vector<ustr> icon_group_names(const ustr &file)
+{
+    std::vector<ustr> names;
+    FN("kernel32", LoadLibraryExW, HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD));
+    FN("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
+    FN("kernel32", EnumResourceNamesW, BOOL (WINAPI *)(HMODULE, const WCHAR *, BOOL (WINAPI *)(HMODULE, const WCHAR *, WCHAR *, LONG_PTR), LONG_PTR));
+    HMODULE h = LoadLibraryExW_(W(file), nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
+    if (!h) return names;
+    EnumResourceNamesW_(h, (const WCHAR *)(uintptr_t)14 /* RT_GROUP_ICON */, [](HMODULE, const WCHAR *, WCHAR *n, LONG_PTR p) WINAPI -> BOOL {
+        auto *v = (std::vector<ustr> *)p;
+        if ((uintptr_t)n >> 16) v->push_back((const char16_t *)n);
+        else { ustr id = u"#"; char b[16]; snprintf(b, sizeof b, "%u", (unsigned)(uintptr_t)n); id += U(b); v->push_back(id); }
+        return TRUE;
+    }, (LONG_PTR)&names);
+    FreeLibrary_(h);
+    return names;
+}
+bool is_ico(const ustr &f) { ustr l = lower(f); return l.size() > 4 && l.compare(l.size() - 4, 4, u".ico") == 0; }
+/* one icon of a file at the given size: index >= 0 counts icon groups, < 0 is a resource id */
+HANDLE load_icon(const ustr &file, int index, int size)
+{
+    FN("user32", LoadImageW, HANDLE (WINAPI *)(HMODULE, const WCHAR *, UINT, int, int, UINT));
+    if (is_ico(file)) return index == 0 || index == -1 ? LoadImageW_(nullptr, W(file), 1 /* IMAGE_ICON */, size, size, 0x10 /* LR_LOADFROMFILE */) : nullptr;
+    FN("kernel32", LoadLibraryExW, HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD));
+    FN("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
+    const WCHAR *name = nullptr; ustr n;
+    if (index < 0) name = (const WCHAR *)(uintptr_t)(-index);
+    else {
+        std::vector<ustr> names = icon_group_names(file);
+        if ((size_t)index >= names.size()) return nullptr;
+        n = names[(size_t)index];
+        name = n[0] == u'#' ? (const WCHAR *)(uintptr_t)atoi(std::string(n.begin() + 1, n.end()).c_str()) : W(n);
+    }
+    HMODULE h = LoadLibraryExW_(W(file), nullptr, 0x2);
+    if (!h) return nullptr;
+    HANDLE icon = LoadImageW_(h, name, 1, size, size, 0);
+    FreeLibrary_(h);
+    return icon;
+}
+/* where the item's icon comes from: "file", index */
+void icon_location(const item &it, ustr *file, int *index)
+{
+    *file = u""; *index = 0;
+    ustr di;
+    if (!it.folder && !it.drive) {
+        if ((it.ext == u".exe" || it.ext == u".dll" || it.ext == u".ico") && (is_ico(it.path) || !icon_group_names(it.path).empty())) { *file = it.path; return; }
+        ustr pid = progid_of(it.ext);
+        if (!pid.empty() && reg_string(HKCR, pid + u"\\DefaultIcon", nullptr, &di) && !di.empty()) {
+            size_t comma = di.rfind(u',');
+            ustr f = comma == ustr::npos ? di : di.substr(0, comma);
+            if (f.size() >= 2 && f.front() == u'"' && f.back() == u'"') f = f.substr(1, f.size() - 2);
+            if (f == u"%1") { *file = it.path; return; }
+            *file = expand(f);
+            *index = comma == ustr::npos ? 0 : atoi(std::string(di.begin() + (long)comma + 1, di.end()).c_str());
+        }
+    }
+}
+/* the system image lists: one icon per location, added on first use */
+struct syslist { void *small = nullptr, *large = nullptr; std::vector<ustr> keys; };
+syslist sys;
+pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
+int sys_index(const ustr &file, int index)
+{
+    FN("comctl32", ImageList_Create, void *(WINAPI *)(int, int, UINT, int, int));
+    FN("comctl32", ImageList_ReplaceIcon, int (WINAPI *)(void *, int, HANDLE));
+    FN("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
+    FN("user32", LoadIconW, HANDLE (WINAPI *)(HMODULE, const WCHAR *));
+    char b[16]; snprintf(b, sizeof b, ",%d", index);
+    ustr key = lower(file) + U(b);
+    tt::ScopedLock l(sys_lock);
+    if (!sys.small) {
+        sys.small = ImageList_Create_(16, 16, 0x20 | 0x1 /* ILC_COLOR32 | ILC_MASK */, 0, 16);
+        sys.large = ImageList_Create_(32, 32, 0x20 | 0x1, 0, 16);
+    }
+    for (size_t i = 0; i < sys.keys.size(); i++) if (sys.keys[i] == key) return (int)i;
+    HANDLE s = file.empty() ? nullptr : load_icon(file, index, 16), g = file.empty() ? nullptr : load_icon(file, index, 32);
+    HANDLE stock = LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDI_APPLICATION */);
+    int i = ImageList_ReplaceIcon_(sys.small, -1, s ? s : stock);
+    ImageList_ReplaceIcon_(sys.large, -1, g ? g : stock);
+    if (s) DestroyIcon_(s);
+    if (g) DestroyIcon_(g);
+    if (i >= 0) sys.keys.push_back(key);
+    return i;
+}
+/* SHGFI_EXETYPE: 'PE' with the subsystem version for GUI programs, 0 in the high word for console ones */
+DWORD_PTR exe_type(const ustr &path)
+{
+    tt::U8 u((const WCHAR *)path.c_str());
+    char *p = tt_win_to_unix(u.c_str());
+    FILE *f = p ? fopen(p, "rb") : nullptr;
+    free(p);
+    if (!f) return 0;
+    unsigned char h[512] = {};
+    size_t n = fread(h, 1, sizeof h, f); fclose(f);
+    if (n < 64 || h[0] != 'M' || h[1] != 'Z') return 0;
+    uint32_t pe = h[60] | h[61] << 8 | h[62] << 16 | (uint32_t)h[63] << 24;
+    if (pe + 0x5C + 2 > n || memcmp(h + pe, "PE\0\0", 4)) return 0x5A4D;          /* 'MZ': DOS */
+    const unsigned char *opt = h + pe + 24;
+    WORD subsys = opt[68] | opt[69] << 8, maj = opt[48] | opt[49] << 8, min = opt[50] | opt[51] << 8;
+    if (subsys == 3 /* CUI */) return 0x4550;
+    return 0x4550 | (DWORD_PTR)((maj << 8 | min) & 0xFFFF) << 16;
+}
+}   // namespace
+
+static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILEINFOW_ *info, UINT cb, UINT flags)
+{
+    WCHAR pbuf[520];
+    if (flags & SHGFI_PIDL) {
+        FN("shell32", SHGetPathFromIDListW, BOOL (WINAPI *)(const void *, WCHAR *));
+        if (!path || !SHGetPathFromIDListW_(path, pbuf)) return 0;
+        path = pbuf;
+    }
+    if (!path || !*path) return 0;
+    if (info && cb < sizeof(SHFILEINFOW_)) cb = 0;
+    item it; it.path = (const char16_t *)path;
+    size_t slash = it.path.find_last_of(u"\\/");
+    it.name = slash == ustr::npos ? it.path : it.path.substr(slash + 1);
+    it.drive = it.path.size() <= 3 && it.path.size() >= 2 && it.path[1] == u':' && (it.path.size() == 2 || it.path[2] == u'\\' || it.path[2] == u'/');
+    if (flags & SHGFI_USEFILEATTRIBUTES) it.attrs = attrs;
+    else {
+        FN("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
+        it.attrs = GetFileAttributesW_(path);
+        if (it.attrs == 0xFFFFFFFF) return 0;                 /* no such file (GetLastError says why) */
+    }
+    it.folder = it.drive || (it.attrs & FILE_ATTRIBUTE_DIRECTORY_);
+    size_t dot = it.name.rfind(u'.');
+    it.ext = !it.folder && dot != ustr::npos && dot > 0 ? lower(it.name.substr(dot)) : ustr();
+    if (flags & SHGFI_EXETYPE) return (flags & SHGFI_USEFILEATTRIBUTES) ? 0 : exe_type(it.path);
+    bool large = !(flags & SHGFI_SMALLICON);
+    DWORD_PTR ret = 1;
+    ustr ifile; int iidx = 0;
+    if (flags & (SHGFI_ICON | SHGFI_ICONLOCATION | SHGFI_SYSICONINDEX)) icon_location(it, &ifile, &iidx);
+    if (flags & SHGFI_SYSICONINDEX) {
+        int i = sys_index(ifile, iidx);
+        if (info && cb) info->iIcon = i;
+        ret = (DWORD_PTR)(large ? sys.large : sys.small);
+    }
+    if (!info || !cb) return (flags & SHGFI_SYSICONINDEX) ? ret : (flags & (SHGFI_ICON | SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES | SHGFI_ICONLOCATION)) ? 0 : ret;
+    auto put = [](WCHAR *dst, size_t cap, const ustr &s) { size_t n = s.size() < cap - 1 ? s.size() : cap - 1; memcpy(dst, s.data(), n * 2); dst[n] = 0; };
+    if (flags & SHGFI_ICON) {
+        int size = large ? 32 : 16;
+        HANDLE h = ifile.empty() ? nullptr : load_icon(ifile, iidx, size);
+        if (!h) { FN("user32", CopyImage, HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)); FN("user32", LoadIconW, HANDLE (WINAPI *)(HMODULE, const WCHAR *));
+                  h = CopyImage_(LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)32512), 1, size, size, 0); }
+        info->hIcon = h;
+        info->iIcon = sys_index(ifile, iidx);
+    }
+    if (flags & SHGFI_DISPLAYNAME) put(info->szDisplayName, 260, display_name(it));
+    if (flags & SHGFI_TYPENAME) put(info->szTypeName, 80, type_name(it));
+    if (flags & SHGFI_ICONLOCATION) { put(info->szDisplayName, 260, ifile); info->iIcon = iidx; }
+    if (flags & SHGFI_ATTRIBUTES) {
+        DWORD a = sfgao(it);
+        info->dwAttributes = (flags & SHGFI_ATTR_SPECIFIED) ? a & info->dwAttributes : a;
+    }
+    return ret;
+}
+
+/* ExtractIcon(Ex): real icons. ExtractIcon: one large icon; index -1 counts the icons; 1 (as a
+ * HICON) when the file is not an icon source */
+static UINT icon_count(const WCHAR *file) { ustr f((const char16_t *)file); return is_ico(f) ? 1u : (UINT)icon_group_names(f).size(); }
+static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT index)
+{
+    (void)inst;
+    if (!file) return nullptr;
+    if ((int)index == -1) return (HANDLE)(uintptr_t)icon_count(file);
+    FN("user32", GetSystemMetrics, int (WINAPI *)(int));
+    return load_icon((const char16_t *)file, (int)index, GetSystemMetrics_(11 /* SM_CXICON */));
+}
+static WINAPI HANDLE tt_ExtractIconA(HINSTANCE inst, const char *file, UINT index)
+{
+    if (!file) return nullptr;
+    WCHAR *w = tt_u2w(file, -1); HANDLE r = tt_ExtractIconW(inst, w, index); free(w); return r;
+}
+static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large, HANDLE *small, UINT n)
+{
+    if (!file) return 0;
+    UINT total = icon_count(file);
+    if (index == -1 && !large && !small) return total;
+    FN("user32", GetSystemMetrics, int (WINAPI *)(int));
+    int cl = GetSystemMetrics_(11), cs = GetSystemMetrics_(49 /* SM_CXSMICON */);
+    UINT got = 0;
+    for (UINT i = 0; i < n; i++) {
+        int k = index < 0 ? index : index + (int)i;
+        HANDLE l = large ? load_icon((const char16_t *)file, k, cl) : nullptr, s = small ? load_icon((const char16_t *)file, k, cs) : nullptr;
+        if ((large && !l) || (small && !s)) break;
+        if (large) large[i] = l;
+        if (small) small[i] = s;
+        got++;
+        if (index < 0) break;
+    }
+    return got;
+}
+static WINAPI UINT tt_ExtractIconExA(const char *file, int index, HANDLE *large, HANDLE *small, UINT n)
+{
+    if (!file) return 0;
+    WCHAR *w = tt_u2w(file, -1); UINT r = tt_ExtractIconExW(w, index, large, small, n); free(w); return r;
+}
+
+TT_EXPORTS("shell32", shfileinfo, TT_X(SHGetFileInfoW), TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA))

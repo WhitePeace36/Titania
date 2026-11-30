@@ -17,6 +17,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <objidl.h>
+#include <commctrl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -524,6 +525,108 @@ static int make_link(int argc, WCHAR **argv)
     return hr != S_OK;
 }
 
+
+/* ---- SHGetFileInfoW, ExtractIcon(Ex) (src/shfileinfo.cpp) ---- */
+static void reg_sz(const WCHAR *key, const WCHAR *name, const WCHAR *val)
+{
+    HKEY k;
+    if (!RegCreateKeyExW(HKEY_CLASSES_ROOT, key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) {
+        RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)val, (DWORD)(wcslen(val) + 1) * 2); RegCloseKey(k);
+    }
+}
+static int icon_size(HICON h)
+{
+    ICONINFO ii; BITMAP bm = { 0 };
+    if (!GetIconInfo(h, &ii)) return 0;
+    GetObjectW(ii.hbmColor ? ii.hbmColor : ii.hbmMask, sizeof bm, &bm);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    DeleteObject(ii.hbmMask);
+    return bm.bmWidth;
+}
+static void test_file_info(void)
+{
+    WCHAR ico_exe[MAX_PATH], doc[MAX_PATH], unk[MAX_PATH];
+    swprintf(ico_exe, MAX_PATH, L"%s\\cursoricon.exe", selfdir);              /* has icon group 100 */
+    swprintf(doc, MAX_PATH, L"%s\\report.ttsweep", tmpdir);
+    swprintf(unk, MAX_PATH, L"%s\\data.qqzz", tmpdir);
+    HANDLE f = CreateFileW(doc, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(f);
+    f = CreateFileW(unk, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(f);
+    SetFileAttributesW(unk, FILE_ATTRIBUTE_READONLY);
+    reg_sz(L".ttsweep", NULL, L"TTSweep.Document");
+    reg_sz(L"TTSweep.Document", NULL, L"Sweep Report");
+    WCHAR di[MAX_PATH + 8]; swprintf(di, MAX_PATH + 8, L"%s,0", ico_exe);
+    reg_sz(L"TTSweep.Document\\DefaultIcon", NULL, di);
+
+    SHFILEINFOW fi;
+    /* a registered type: its name, the extension hidden (Explorer's default), DefaultIcon */
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(doc, 0, &fi, sizeof fi, SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES) == 1);
+    CHECK(!wcscmp(fi.szDisplayName, L"report") && !wcscmp(fi.szTypeName, L"Sweep Report"));
+    CHECK((fi.dwAttributes & SFGAO_FILESYSTEM) && (fi.dwAttributes & SFGAO_STREAM) && !(fi.dwAttributes & SFGAO_FOLDER));
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(doc, 0, &fi, sizeof fi, SHGFI_ICONLOCATION) == 1 && !_wcsicmp(fi.szDisplayName, ico_exe) && fi.iIcon == 0);
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(doc, 0, &fi, sizeof fi, SHGFI_ICON | SHGFI_SMALLICON) == 1 && fi.hIcon && icon_size(fi.hIcon) == 16);
+    if (fi.hIcon) DestroyIcon(fi.hIcon);
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(doc, 0, &fi, sizeof fi, SHGFI_ICON | SHGFI_LARGEICON) == 1 && fi.hIcon && icon_size(fi.hIcon) == 32);
+    if (fi.hIcon) DestroyIcon(fi.hIcon);
+    /* system image list: the same location, the same index */
+    memset(&fi, 0, sizeof fi);
+    HIMAGELIST il = (HIMAGELIST)SHGetFileInfoW(doc, 0, &fi, sizeof fi, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    int idx = fi.iIcon;
+    CHECK(il != NULL && idx >= 0 && ImageList_GetImageCount(il) > idx);
+    memset(&fi, 0, sizeof fi);
+    CHECK((HIMAGELIST)SHGetFileInfoW(ico_exe, 0, &fi, sizeof fi, SHGFI_SYSICONINDEX | SHGFI_SMALLICON) == il && fi.iIcon == idx);
+    /* unknown extension: "QQZZ File", the extension stays; read-only shows */
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(unk, 0, &fi, sizeof fi, SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES) == 1);
+    CHECK(!wcscmp(fi.szDisplayName, L"data.qqzz") && !wcscmp(fi.szTypeName, L"QQZZ File"));
+    CHECK(!(GetFileAttributesW(unk) & FILE_ATTRIBUTE_READONLY) || (fi.dwAttributes & SFGAO_READONLY));
+    /* folders and drives */
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(tmpdir, 0, &fi, sizeof fi, SHGFI_TYPENAME | SHGFI_ATTRIBUTES) == 1 && !wcscmp(fi.szTypeName, L"File folder") && (fi.dwAttributes & SFGAO_FOLDER));
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(L"C:\\", 0, &fi, sizeof fi, SHGFI_DISPLAYNAME) == 1 && !wcscmp(fi.szDisplayName, L"Local Disk (C:)"));
+    /* SHGFI_USEFILEATTRIBUTES: no file needed */
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(L"nothere.ttsweep", FILE_ATTRIBUTE_NORMAL, &fi, sizeof fi, SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME) == 1 && !wcscmp(fi.szTypeName, L"Sweep Report"));
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(L"zzz", FILE_ATTRIBUTE_DIRECTORY, &fi, sizeof fi, SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME) == 1 && !wcscmp(fi.szTypeName, L"File folder"));
+    /* SHGFI_ATTR_SPECIFIED masks with what the caller asks for */
+    fi.dwAttributes = SFGAO_FOLDER | SFGAO_CANRENAME;
+    CHECK(SHGetFileInfoW(doc, 0, &fi, sizeof fi, SHGFI_ATTRIBUTES | SHGFI_ATTR_SPECIFIED) == 1 && fi.dwAttributes == SFGAO_CANRENAME);
+    /* SHGFI_EXETYPE: 'PE' + subsystem version for GUI programs, plain 'PE' for console ones */
+    DWORD_PTR t = SHGetFileInfoW(self, 0, NULL, 0, SHGFI_EXETYPE);
+    CHECK(LOWORD(t) == 0x4550 && HIWORD(t) == 0);                          /* this test is a console program */
+    CHECK(SHGetFileInfoW(doc, 0, NULL, 0, SHGFI_EXETYPE) == 0);
+    /* failures: a missing file, an empty path */
+    memset(&fi, 0, sizeof fi);
+    CHECK(SHGetFileInfoW(L"C:\\no\\such\\file.txt", 0, &fi, sizeof fi, SHGFI_TYPENAME) == 0);
+    CHECK(SHGetFileInfoW(L"", 0, &fi, sizeof fi, SHGFI_TYPENAME) == 0);
+    /* bug: SHGetFileInfoA went through a W that returned 0 for everything */
+    SHFILEINFOA fa; char da[MAX_PATH]; WideCharToMultiByte(CP_UTF8, 0, unk, -1, da, MAX_PATH, NULL, NULL);
+    memset(&fa, 0, sizeof fa);
+    CHECK(SHGetFileInfoA(da, 0, &fa, sizeof fa, SHGFI_TYPENAME) == 1 && !strcmp(fa.szTypeName, "QQZZ File"));
+
+    /* ExtractIcon(Ex): the module's real icons (bug: a stock handle for every icon) */
+    CHECK(ExtractIconW(NULL, ico_exe, (UINT)-1) == (HICON)1);
+    HICON big = ExtractIconW(NULL, ico_exe, 0);
+    CHECK(big && big != LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION) && icon_size(big) == 32);
+    if (big) DestroyIcon(big);
+    CHECK(ExtractIconW(NULL, ico_exe, 1) == NULL);
+    HICON l = NULL, s = NULL;
+    CHECK(ExtractIconExW(ico_exe, 0, &l, &s, 1) == 1 && l && s && icon_size(l) == 32 && icon_size(s) == 16);
+    if (l) DestroyIcon(l);
+    if (s) DestroyIcon(s);
+    CHECK(ExtractIconExW(ico_exe, -100, &l, NULL, 1) == 1 && l);           /* by resource id */
+    if (l) DestroyIcon(l);
+    CHECK(ExtractIconExW(ico_exe, -1, NULL, NULL, 0) == 1);
+    CHECK(ExtractIconExW(self, 0, &l, NULL, 1) == 0);                      /* no icons */
+
+    DeleteFileW(doc); SetFileAttributesW(unk, 0); DeleteFileW(unk);
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L".ttsweep"); RegDeleteTreeW(HKEY_CLASSES_ROOT, L"TTSweep.Document");
+}
 int main(void)
 {
     int argc;
@@ -552,6 +655,7 @@ int main(void)
     test_persist_file();
     test_foreign();
     test_persist_stream();
+    test_file_info();
 
     WCHAR p[MAX_PATH];
     swprintf(p, MAX_PATH, L"%s\\test link.lnk", tmpdir);
