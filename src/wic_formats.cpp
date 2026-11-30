@@ -247,17 +247,21 @@ public:
         if (n < 40) return WINCODEC_ERR_BADIMAGE;
         UINT hs = le32(d), w = f.w, h = f.h, bpp = le16(d + 14);
         if (le32(d + 16) != 0 && le32(d + 16) != 3) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        if (bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return WINCODEC_ERR_BADIMAGE;
         UINT ncol = bpp <= 8 ? (le32(d + 32) ? std::min<UINT>(le32(d + 32), 256) : 1u << bpp) : 0;
         size_t po = hs, xo = po + (size_t)ncol * 4;
-        UINT xstride = ((w * bpp + 31) / 32) * 4, astride = ((w + 31) / 32) * 4;
-        size_t ao = xo + (size_t)xstride * h;
+        /* 64-bit offsets: the row bounds check must see the real row size and position */
+        uint64_t xstride = (((uint64_t)w * bpp + 31) / 32) * 4, astride = (((uint64_t)w + 31) / 32) * 4;
+        uint64_t ao = xo + xstride * h;
         bool has_alpha = false;
         for (UINT y = 0; y < h; y++) {
-            const BYTE *src = d + xo + (size_t)(h - 1 - y) * xstride;
+            uint64_t so = xo + (uint64_t)(h - 1 - y) * xstride;
+            bool in = so + xstride <= n;
+            const BYTE *src = in ? d + so : d;
             BYTE *o = dst + (size_t)y * stride;
             for (UINT x = 0; x < w; x++) {
                 BYTE b = 0, g = 0, r = 0, a = 255;
-                if ((size_t)(src - d) + xstride > n) { b = g = r = 0; }
+                if (!in) { b = g = r = 0; }
                 else if (bpp <= 8) {
                     unsigned idx = bpp == 8 ? src[x] : bpp == 4 ? (src[x / 2] >> (x & 1 ? 0 : 4)) & 15 : bpp == 2 ? (src[x / 4] >> (6 - 2 * (x & 3))) & 3 : (src[x / 8] >> (7 - (x & 7))) & 1;
                     if (idx < ncol && po + 4 * idx + 3 <= n) { b = d[po + 4 * idx]; g = d[po + 4 * idx + 1]; r = d[po + 4 * idx + 2]; }
@@ -269,7 +273,7 @@ public:
         }
         if (!has_alpha)   /* the AND mask: set bits are transparent */
             for (UINT y = 0; y < h; y++) {
-                size_t ro = ao + (size_t)(h - 1 - y) * astride;
+                uint64_t ro = ao + (uint64_t)(h - 1 - y) * astride;
                 BYTE *o = dst + (size_t)y * stride;
                 for (UINT x = 0; x < w; x++) {
                     bool t = ro + x / 8 < n && ((d[ro + x / 8] >> (7 - (x & 7))) & 1);

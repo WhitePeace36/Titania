@@ -1192,6 +1192,22 @@ static void test_malformed(void)
         IWICBitmapDecoder_Release(d);
     }
 #endif
+    /* ICO DIB entry with biBitCount 0, 1M pixels wide. Bug: the XOR row size was 0, so the bounds check
+     * passed and the 1bpp unpacking read 128 KiB past the entry. */
+    BYTE ico[6 + 16 + 44]; memset(ico, 0, sizeof ico);
+    put16(ico + 2, 1); put16(ico + 4, 1);
+    put32(ico + 6 + 8, 44); put32(ico + 6 + 12, 22);
+    put32(ico + 22, 40); put32(ico + 26, 1 << 20); put32(ico + 30, 2); put16(ico + 34, 1); put16(ico + 36, 0);
+    d = decode_guarded(ico, sizeof ico, &hr, &base);
+    CHECKHR(hr, S_OK);
+    if (d) {
+        BYTE *px = malloc(4 << 20);
+        fr = NULL; IWICBitmapDecoder_GetFrame(d, 0, &fr);
+        if (fr) { CHECKHR(IWICBitmapFrameDecode_CopyPixels(fr, NULL, 4 << 20, 4 << 20, px), WINCODEC_ERR_BADIMAGE); IWICBitmapFrameDecode_Release(fr); }
+        free(px);
+        IWICBitmapDecoder_Release(d);
+    }
+    VirtualFree(base, 0, MEM_RELEASE);
 }
 
 /* ---- component infos ---- */
