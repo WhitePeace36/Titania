@@ -943,6 +943,16 @@ int main(int argc, char **argv) {
     if (GetCompressedFileSizeW(L"csize.txt", &chi) != 10 || chi) { printf("GetCompressedFileSizeW\n"); ok2 = 0; }
     if (GetCompressedFileSizeW(L"no-such-file.txt", NULL) != INVALID_FILE_SIZE || GetLastError() != ERROR_FILE_NOT_FOUND) { printf("GetCompressedFileSizeW missing\n"); ok2 = 0; }
     DeleteFileA("csize.txt");
+    /* a root-relative path takes the current directory's drive (bug: always C:; the tests run on Z:) */
+    {
+        WCHAR cwd[MAX_PATH], full[MAX_PATH], *fp = NULL;
+        GetCurrentDirectoryW(MAX_PATH, cwd);
+        DWORD fl = GetFullPathNameW(L"\\rootrel\\x.txt", MAX_PATH, full, &fp);
+        if (fl != 16 || full[0] != cwd[0] || wcscmp(full + 1, L":\\rootrel\\x.txt") || fp != full + 11) { printf("GetFullPathNameW root-relative '%ls'\n", full); ok2 = 0; }
+        char fa[MAX_PATH], ca[MAX_PATH];
+        GetCurrentDirectoryA(MAX_PATH, ca);
+        if (GetFullPathNameA("\\a\\..\\b", MAX_PATH, fa, NULL) != 4 || fa[0] != ca[0] || strcmp(fa + 1, ":\\b")) { printf("GetFullPathNameA root-relative '%s'\n", fa); ok2 = 0; }
+    }
     int rf = test_locks_attrs_times();
     rf |= test_lock_ranges();
     rf |= test_lock_cross_process();

@@ -21,158 +21,13 @@ constexpr size_t MAXP = 260;
 typedef std::u16string ws;
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 void put(WCHAR *dst, const ws &s, size_t cap = MAXP) { size_t n = s.size() < cap ? s.size() : cap - 1; memcpy(dst, s.data(), n * 2); dst[n] = 0; }
-bool is_sep(char16_t c) { return c == u'\\' || c == u'/'; }
-char16_t lo(char16_t c) { return (char16_t)towlower(c); }
-bool ieq(const ws &a, const ws &b) { if (a.size() != b.size()) return false; for (size_t i = 0; i < a.size(); i++) if (lo(a[i]) != lo(b[i])) return false; return true; }
-size_t root_len(const ws &p)
-{
-    if (p.size() >= 2 && p[1] == u':') return p.size() >= 3 && is_sep(p[2]) ? 3 : 2;
-    if (p.size() >= 2 && is_sep(p[0]) && is_sep(p[1])) {   /* \\server\share\ */
-        size_t a = p.find_first_of(u"\\/", 2); if (a == ws::npos) return p.size();
-        size_t b = p.find_first_of(u"\\/", a + 1); return b == ws::npos ? p.size() : b + 1;
-    }
-    if (!p.empty() && is_sep(p[0])) return 1;
-    return 0;
-}
-size_t file_part(const ws &p) { size_t r = root_len(p), i = p.size(); while (i > r && !is_sep(p[i - 1])) i--; return i; }
-size_t ext_pos(const ws &p) { size_t f = file_part(p); size_t d = p.rfind(u'.'); return d == ws::npos || d < f || p.find(u' ', d) != ws::npos ? p.size() : d; }
-ws canon(const ws &in)
-{
-    size_t r = root_len(in);
-    ws root = in.substr(0, r), rest = in.substr(r);
-    std::vector<ws> segs; size_t i = 0;
-    bool trailing = !rest.empty() && is_sep(rest.back());
-    while (i <= rest.size()) {
-        size_t e = rest.find_first_of(u"\\/", i); if (e == ws::npos) e = rest.size();
-        ws s = rest.substr(i, e - i);
-        if (s == u"..") { if (!segs.empty()) segs.pop_back(); }
-        else if (!s.empty() && s != u".") segs.push_back(s);
-        i = e + 1;
-    }
-    ws out = root;
-    for (size_t k = 0; k < segs.size(); k++) { if (k) out += u'\\'; out += segs[k]; }
-    if (trailing && !segs.empty()) out += u'\\';
-    if (out.empty()) out = u"\\";
-    for (auto &c : out) if (c == u'/') c = u'\\';
-    return out;
-}
+const WCHAR *file_name_of(const WCHAR *p) { const WCHAR *r = p; for (; *p; p++) if ((*p == '\\' || *p == '/' || *p == ':') && p[1]) r = p + 1; return r; }
 char *unix_of(const WCHAR *p) { char *u = tt_w2u(p, -1); char *x = tt_win_to_unix(u); free(u); return x; }
-/* A wrappers: convert in, call W, convert back (buffers of MAX_PATH) */
-template <class F> BOOL a_inplace(char *p, F f)
-{
-    if (!p) return FALSE;
-    WCHAR *w = tt_u2w(p, -1), buf[MAXP + 2]; put(buf, W(w)); free(w);
-    BOOL r = f(buf);
-    char *u = tt_w2u(buf, -1); snprintf(p, MAXP, "%s", u); free(u);
-    return r;
-}
 } // namespace
 
 /* ------------------------------------------------------------------ Path* */
 
-static WINAPI BOOL tt_PathFileExistsW(const WCHAR *p)
-{
-    if (!p) return FALSE;
-    char *u = unix_of(p); bool ok = u && access(u, F_OK) == 0; free(u);
-    return ok;
-}
-static WINAPI BOOL tt_PathFileExistsA(const char *p) { if (!p) return FALSE; WCHAR *w = tt_u2w(p, -1); BOOL r = tt_PathFileExistsW(w); free(w); return r; }
-static WINAPI BOOL tt_PathIsDirectoryW(const WCHAR *p)
-{
-    if (!p) return FALSE;
-    char *u = unix_of(p); struct stat st; bool d = u && !stat(u, &st) && S_ISDIR(st.st_mode); free(u);
-    return d ? 0x10 : FALSE;   /* FILE_ATTRIBUTE_DIRECTORY */
-}
-static WINAPI BOOL tt_PathIsDirectoryA(const char *p) { if (!p) return FALSE; WCHAR *w = tt_u2w(p, -1); BOOL r = tt_PathIsDirectoryW(w); free(w); return r; }
-static WINAPI BOOL tt_PathIsDirectoryEmptyW(const WCHAR *p)
-{
-    char *u = p ? unix_of(p) : NULL; if (!u) return FALSE;
-    std::string cmd = u; free(u);
-    DIR *d = opendir(cmd.c_str()); if (!d) return FALSE;
-    bool empty = true; for (struct dirent *e; (e = readdir(d));) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { empty = false; break; }
-    closedir(d);
-    return empty;
-}
-static WINAPI WCHAR *tt_PathFindFileNameW(const WCHAR *p) { if (!p) return NULL; ws s = W(p); size_t f = file_part(s); if (f == s.size() && f > 0 && is_sep(s[f - 1])) { size_t e = f - 1; while (e > 0 && !is_sep(s[e - 1])) e--; return (WCHAR *)p + e; } return (WCHAR *)p + f; }
-static WINAPI char *tt_PathFindFileNameA(const char *p) { if (!p) return NULL; const char *r = p; for (const char *s = p; *s; s++) if ((*s == '\\' || *s == '/' || *s == ':') && s[1]) r = s + 1; return (char *)r; }
-static WINAPI WCHAR *tt_PathFindExtensionW(const WCHAR *p) { if (!p) return NULL; ws s = W(p); return (WCHAR *)p + ext_pos(s); }
-static WINAPI char *tt_PathFindExtensionA(const char *p) { if (!p) return NULL; const char *d = NULL; for (const char *s = p; *s; s++) { if (*s == '\\' || *s == ' ') d = NULL; else if (*s == '.') d = s; } return (char *)(d ? d : p + strlen(p)); }
-static WINAPI WCHAR *tt_PathFindNextComponentW(const WCHAR *p)
-{
-    if (!p || !*p) return NULL;
-    const WCHAR *s = p; while (*s && *s != '\\') s++;
-    return (WCHAR *)(*s ? s + 1 : s);
-}
-static WINAPI BOOL tt_PathRemoveFileSpecW(WCHAR *p)
-{
-    if (!p) return FALSE;
-    ws s = W(p); size_t r = root_len(s), f = file_part(s);
-    if (f == s.size() && f > r) { s.pop_back(); f = file_part(s); }   /* trailing separator */
-    if (f <= r) { if (s.size() == r) return FALSE; put(p, s.substr(0, r)); return TRUE; }
-    put(p, s.substr(0, f - 1 >= r ? f - 1 : r));
-    return TRUE;
-}
-static WINAPI BOOL tt_PathRemoveFileSpecA(char *p) { return a_inplace(p, tt_PathRemoveFileSpecW); }
-static WINAPI void tt_PathStripPathW(WCHAR *p) { if (!p) return; WCHAR *f = tt_PathFindFileNameW(p); if (f != p) memmove(p, f, (tt_wcslen(f) + 1) * 2); }
-static WINAPI void tt_PathStripPathA(char *p) { if (!p) return; char *f = tt_PathFindFileNameA(p); if (f != p) memmove(p, f, strlen(f) + 1); }
-static WINAPI void tt_PathRemoveExtensionW(WCHAR *p) { if (p) *tt_PathFindExtensionW(p) = 0; }
-static WINAPI void tt_PathRemoveExtensionA(char *p) { if (p) *tt_PathFindExtensionA(p) = 0; }
-static WINAPI BOOL tt_PathRenameExtensionW(WCHAR *p, const WCHAR *ext)
-{
-    if (!p || !ext) return FALSE;
-    ws s = W(p); s = s.substr(0, ext_pos(s)) + W(ext);
-    if (s.size() >= MAXP) return FALSE;
-    put(p, s); return TRUE;
-}
-static WINAPI BOOL tt_PathAddExtensionW(WCHAR *p, const WCHAR *ext)
-{
-    if (!p) return FALSE;
-    ws s = W(p); if (ext_pos(s) != s.size()) return FALSE;
-    s += ext ? W(ext) : ws(u".exe");
-    if (s.size() >= MAXP) return FALSE;
-    put(p, s); return TRUE;
-}
-static WINAPI WCHAR *tt_PathAddBackslashW(WCHAR *p)
-{
-    if (!p) return NULL;
-    size_t n = tt_wcslen(p);
-    if (n && p[n - 1] != '\\') { if (n + 1 >= MAXP) return NULL; p[n++] = '\\'; p[n] = 0; }
-    return p + n;
-}
-static WINAPI char *tt_PathAddBackslashA(char *p) { if (!p) return NULL; size_t n = strlen(p); if (n && p[n - 1] != '\\') { if (n + 1 >= MAXP) return NULL; p[n++] = '\\'; p[n] = 0; } return p + n; }
-static WINAPI WCHAR *tt_PathRemoveBackslashW(WCHAR *p)
-{
-    if (!p) return NULL;
-    size_t n = tt_wcslen(p);
-    if (n && p[n - 1] == '\\' && n > root_len(W(p))) p[--n] = 0;
-    return p + (n ? n - 1 : 0);
-}
-static WINAPI BOOL tt_PathIsRelativeW(const WCHAR *p) { if (!p || !*p) return TRUE; return !(p[0] == '\\' || (p[0] && p[1] == ':')); }
-static WINAPI BOOL tt_PathIsRelativeA(const char *p) { if (!p || !*p) return TRUE; return !(p[0] == '\\' || (p[0] && p[1] == ':')); }
-static WINAPI BOOL tt_PathIsRootW(const WCHAR *p)
-{
-    if (!p || !*p) return FALSE;
-    ws s = W(p); size_t r = root_len(s);
-    if (s.size() >= 2 && is_sep(s[0]) && is_sep(s[1])) return r == s.size() && s.find_first_of(u"\\/", s.find_first_of(u"\\/", 2) + 1) == ws::npos;
-    return r == s.size() && (r == 1 || r == 3);
-}
-static WINAPI BOOL tt_PathIsUNCW(const WCHAR *p) { return p && p[0] == '\\' && p[1] == '\\' && p[2] != '?'; }
-static WINAPI BOOL tt_PathIsUNCA(const char *p) { return p && p[0] == '\\' && p[1] == '\\' && p[2] != '?'; }
-static WINAPI BOOL tt_PathIsNetworkPathW(const WCHAR *p) { return tt_PathIsUNCW(p); }
-static WINAPI BOOL tt_PathIsNetworkPathA(const char *p) { return tt_PathIsUNCA(p); }
 static WINAPI BOOL tt_PathIsURLW(const WCHAR *p) { if (!p) return FALSE; const WCHAR *c = p; while (*c && (iswalnum(*c) || *c == '+' || *c == '-' || *c == '.')) c++; return c - p > 1 && *c == ':' && c[1] != 0; }
-static WINAPI BOOL tt_PathIsFileSpecW(const WCHAR *p) { if (!p) return FALSE; for (; *p; p++) if (*p == '\\' || *p == ':') return FALSE; return TRUE; }
-static WINAPI WCHAR *tt_PathSkipRootW(const WCHAR *p) { if (!p) return NULL; size_t r = root_len(W(p)); return r ? (WCHAR *)p + r : NULL; }
-static WINAPI BOOL tt_PathStripToRootW(WCHAR *p) { if (!p) return FALSE; ws s = W(p); size_t r = root_len(s); if (!r) return FALSE; p[r] = 0; return TRUE; }
-static WINAPI BOOL tt_PathStripToRootA(char *p)
-{
-    if (!p) return FALSE;
-    WCHAR *w = tt_u2w(p, -1);
-    BOOL r = tt_PathStripToRootW(w);
-    if (r) { char *u = tt_w2u(w, -1); strcpy(p, u); free(u); }
-    free(w);
-    return r;
-}
 /* UrlEscape: percent-encode unsafe characters; the query/fragment stays as is unless
  * URL_ESCAPE_SEGMENT_ONLY (0x2000); URL_ESCAPE_PERCENT (0x1000) also encodes '%',
  * URL_ESCAPE_SPACES_ONLY (0x4000000) encodes only spaces */
@@ -256,158 +111,6 @@ template <typename C> static LONG url_unescape(C *url, C *out, DWORD *len, DWORD
 static WINAPI LONG tt_UrlUnescapeW(WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
 { return url_unescape<char16_t>((char16_t *)url, (char16_t *)out, len, flags, flags & 0x40000); }
 static WINAPI LONG tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags) { return url_unescape<char>(url, out, len, flags, false); }
-static WINAPI int tt_PathGetDriveNumberW(const WCHAR *p) { if (p && iswalpha(p[0]) && p[1] == ':') return towupper(p[0]) - 'A'; return -1; }
-static WINAPI WCHAR *tt_PathBuildRootW(WCHAR *p, int d) { if (!p || d < 0 || d > 25) return p; p[0] = (WCHAR)('A' + d); p[1] = ':'; p[2] = '\\'; p[3] = 0; return p; }
-static WINAPI BOOL tt_PathIsSameRootW(const WCHAR *a, const WCHAR *b)
-{
-    if (!a || !b) return FALSE;
-    ws x = W(a), y = W(b); size_t r = root_len(x);
-    return r && root_len(y) == r && ieq(x.substr(0, r), y.substr(0, r));
-}
-static WINAPI BOOL tt_PathCanonicalizeW(WCHAR *out, const WCHAR *in) { if (!out || !in) return FALSE; ws c = canon(W(in)); if (c.size() >= MAXP) return FALSE; put(out, c); return TRUE; }
-static WINAPI BOOL tt_PathCanonicalizeA(char *out, const char *in)
-{
-    if (!out || !in) return FALSE;
-    WCHAR *w = tt_u2w(in, -1), buf[MAXP]; BOOL r = tt_PathCanonicalizeW(buf, w); free(w);
-    if (r) { char *u = tt_w2u(buf, -1); snprintf(out, MAXP, "%s", u); free(u); }
-    return r;
-}
-static WINAPI WCHAR *tt_PathCombineW(WCHAR *out, const WCHAR *dir, const WCHAR *file)
-{
-    if (!out || (!dir && !file)) return NULL;
-    ws d = W(dir), f = W(file), r;
-    if (!f.empty() && (root_len(f) == 3 || (f.size() > 1 && is_sep(f[0]) && is_sep(f[1])))) r = f;   /* absolute */
-    else if (!f.empty() && is_sep(f[0])) r = d.substr(0, root_len(d) >= 2 ? 2 : 0) + f;            /* root-relative */
-    else { r = d; if (!r.empty() && !is_sep(r.back()) && !f.empty()) r += u'\\'; r += f; }
-    ws c = canon(r);
-    if (c.size() >= MAXP) { out[0] = 0; return NULL; }
-    put(out, c);
-    return out;
-}
-static WINAPI char *tt_PathCombineA(char *out, const char *dir, const char *file)
-{
-    if (!out) return NULL;
-    WCHAR *d = dir ? tt_u2w(dir, -1) : NULL, *f = file ? tt_u2w(file, -1) : NULL, buf[MAXP];
-    WCHAR *r = tt_PathCombineW(buf, d, f); free(d); free(f);
-    if (!r) { out[0] = 0; return NULL; }
-    char *u = tt_w2u(buf, -1); snprintf(out, MAXP, "%s", u); free(u);
-    return out;
-}
-static WINAPI BOOL tt_PathAppendW(WCHAR *p, const WCHAR *more)
-{
-    if (!p || !more) return FALSE;
-    while (*more == '\\') more++;
-    WCHAR buf[MAXP]; ws base = W(p);
-    if (!tt_PathCombineW(buf, base.empty() ? NULL : p, more)) return FALSE;
-    put(p, W(buf)); return TRUE;
-}
-static WINAPI BOOL tt_PathAppendA(char *p, const char *more)
-{
-    if (!p || !more) return FALSE;
-    WCHAR *m = tt_u2w(more, -1);
-    BOOL r = a_inplace(p, [&](WCHAR *b) { return tt_PathAppendW(b, m); });
-    free(m);
-    return r;
-}
-static WINAPI BOOL tt_PathQuoteSpaces2(WCHAR *p)
-{
-    if (!p) return FALSE;
-    ws s = W(p); if (s.find(u' ') == ws::npos || (s.size() > 1 && s[0] == u'"')) return FALSE;
-    if (s.size() + 2 >= MAXP) return FALSE;
-    put(p, u"\"" + s + u"\""); return TRUE;
-}
-static WINAPI void tt_PathUnquoteSpacesW(WCHAR *p)
-{
-    if (!p) return;
-    size_t n = tt_wcslen(p);
-    if (n >= 2 && p[0] == '"' && p[n - 1] == '"') { memmove(p, p + 1, (n - 2) * 2); p[n - 2] = 0; }
-}
-static WINAPI WCHAR *tt_PathGetArgsW(const WCHAR *p)
-{
-    if (!p) return NULL;
-    bool q = false;
-    for (; *p; p++) { if (*p == '"') q = !q; else if (*p == ' ' && !q) return (WCHAR *)p + 1; }
-    return (WCHAR *)p;
-}
-static WINAPI void tt_PathRemoveArgsW(WCHAR *p)
-{
-    if (!p) return;
-    WCHAR *a = tt_PathGetArgsW(p);
-    if (*a) { a[-1] = 0; } else { size_t n = tt_wcslen(p); while (n && p[n - 1] == ' ') p[--n] = 0; }
-}
-static WINAPI void tt_PathRemoveBlanksW(WCHAR *p)
-{
-    if (!p) return;
-    WCHAR *s = p; while (*s == ' ') s++;
-    size_t n = tt_wcslen(s); while (n && s[n - 1] == ' ') n--;
-    memmove(p, s, n * 2); p[n] = 0;
-}
-static WINAPI BOOL tt_PathMatchSpecW(const WCHAR *file, const WCHAR *spec)
-{
-    if (!file || !spec) return FALSE;
-    char *f = tt_w2u(file, -1), *s = tt_w2u(spec, -1);
-    std::string fn = f; for (auto &c : fn) c = (char)tolower((unsigned char)c);
-    bool m = false;
-    for (char *tok = strtok(s, ";"); tok && !m; tok = strtok(NULL, ";")) {
-        while (*tok == ' ') tok++;
-        std::string pat = tok; for (auto &c : pat) c = (char)tolower((unsigned char)c);
-        if (pat == "*.*") pat = "*";
-        m = fnmatch(pat.c_str(), fn.c_str(), FNM_NOESCAPE) == 0;
-    }
-    free(f); free(s);
-    return m;
-}
-static WINAPI BOOL tt_PathMatchSpecA(const char *file, const char *spec)
-{
-    WCHAR *f = file ? tt_u2w(file, -1) : NULL, *s = spec ? tt_u2w(spec, -1) : NULL;
-    BOOL r = tt_PathMatchSpecW(f, s); free(f); free(s); return r;
-}
-static WINAPI LONG tt_PathMatchSpecExW(const WCHAR *file, const WCHAR *spec, DWORD flags) { (void)flags; return tt_PathMatchSpecW(file, spec) ? S_OK : S_FALSE; }
-static WINAPI int tt_PathCommonPrefixW(const WCHAR *a, const WCHAR *b, WCHAR *out)
-{
-    if (out) out[0] = 0;
-    if (!a || !b) return 0;
-    ws x = W(a), y = W(b); size_t last = 0, i = 0;
-    for (; i < x.size() && i < y.size() && lo(x[i]) == lo(y[i]); i++) if (x[i] == u'\\') last = i;
-    if (i == x.size() && (i == y.size() || y[i] == u'\\')) last = i;
-    else if (i == y.size() && x[i] == u'\\') last = i;
-    if (last == 2 && x.size() > 1 && x[1] == u':') last = 3;
-    if (out && last) put(out, x.substr(0, last));
-    return (int)last;
-}
-static WINAPI BOOL tt_PathIsPrefixW(const WCHAR *prefix, const WCHAR *path) { return prefix && path && tt_PathCommonPrefixW(prefix, path, NULL) == (int)tt_wcslen(prefix); }
-static WINAPI BOOL tt_PathRelativePathToW(WCHAR *out, const WCHAR *from, DWORD fattr, const WCHAR *to, DWORD tattr)
-{
-    if (!out || !from || !to) return FALSE;
-    out[0] = 0;
-    ws f = W(from), t = W(to);
-    if (!(fattr & 0x10)) f = f.substr(0, file_part(f));
-    if (!f.empty() && !is_sep(f.back())) f += u'\\';
-    (void)tattr;
-    size_t r = root_len(f);
-    if (!r || root_len(t) != r || !ieq(f.substr(0, r), t.substr(0, r))) return FALSE;
-    WCHAR pre[MAXP]; int common = tt_PathCommonPrefixW((const WCHAR *)f.c_str(), (const WCHAR *)t.c_str(), pre);
-    ws rest_f = f.substr((size_t)common), res;
-    for (char16_t c : rest_f) if (c == u'\\') res += u"..\\";
-    if (res.size() >= 3 && rest_f.size() && rest_f[0] == u'\\') res = res.substr(3);
-    ws rest_t = t.substr((size_t)common); if (!rest_t.empty() && rest_t[0] == u'\\') rest_t = rest_t.substr(1);
-    res = (res.empty() ? ws(u".\\") : res) + rest_t;
-    put(out, res);
-    return TRUE;
-}
-static WINAPI BOOL tt_PathCompactPathExW(WCHAR *out, const WCHAR *src, UINT max, DWORD flags)
-{
-    (void)flags;
-    if (!out || !src || !max) return FALSE;
-    ws s = W(src);
-    if (s.size() < max) { put(out, s, max); return TRUE; }
-    ws f = W(tt_PathFindFileNameW(src)), r;
-    if (f.size() + 3 < max) r = s.substr(0, max - 1 - 3 - f.size() - 1) + u"...\\" + f;
-    else r = u"..." + f.substr(f.size() - (max - 4));
-    put(out, r, max);
-    return TRUE;
-}
-static WINAPI BOOL tt_PathMakePrettyW(WCHAR *p) { if (!p) return FALSE; for (WCHAR *c = p; *c; c++) if (iswlower(*c)) return FALSE; for (WCHAR *c = p + 1; *c; c++) *c = (WCHAR)towlower(*c); return TRUE; }
 static WINAPI LONG tt_PathCreateFromUrlW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD r)
 {
     (void)r;
@@ -931,7 +634,7 @@ static WINAPI LONG tt_SHCreateStreamOnFileEx(const WCHAR *file, DWORD mode, DWOR
     int fd = open(u, flags, 0644);
     int e = errno; free(u);
     if (fd < 0) return e == ENOENT ? (LONG)0x80070002 : e == EACCES ? (LONG)0x80070005 : (LONG)0x80004005;
-    Stream *s = new Stream(); s->fd = fd; s->name = W(tt_PathFindFileNameW(file));
+    Stream *s = new Stream(); s->fd = fd; s->name = W(file_name_of(file));
     *out = s;
     return S_OK;
 }
@@ -973,17 +676,7 @@ static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
 TT_EXPORTS("ole32", ole32_streams, TT_X(CreateStreamOnHGlobal), TT_X(GetHGlobalFromStream))
 
 TT_EXPORTS("shlwapi", shlwapi,
-    TT_X(PathFileExistsW), TT_X(PathFileExistsA), TT_X(PathIsDirectoryW), TT_X(PathIsDirectoryA), TT_X(PathIsDirectoryEmptyW),
-    TT_X(PathFindFileNameW), TT_X(PathFindFileNameA), TT_X(PathFindExtensionW), TT_X(PathFindExtensionA), TT_X(PathFindNextComponentW),
-    TT_X(PathRemoveFileSpecW), TT_X(PathRemoveFileSpecA), TT_X(PathStripPathW), TT_X(PathStripPathA), TT_X(PathRemoveExtensionW),
-    TT_X(PathRemoveExtensionA), TT_X(PathRenameExtensionW), TT_X(PathAddExtensionW), TT_X(PathAddBackslashW), TT_X(PathAddBackslashA),
-    TT_X(PathRemoveBackslashW), TT_X(PathIsRelativeW), TT_X(PathIsRelativeA), TT_X(PathIsRootW), TT_X(PathIsUNCW), TT_X(PathIsUNCA),
-    TT_X(PathIsNetworkPathW), TT_X(PathIsNetworkPathA), TT_X(PathIsURLW), TT_X(PathIsFileSpecW), TT_X(PathSkipRootW),
-    TT_X(PathStripToRootW), TT_X(PathStripToRootA), TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(UrlUnescapeW), TT_X(UrlUnescapeA), TT_X(PathGetDriveNumberW), TT_X(PathBuildRootW), TT_X(PathIsSameRootW), TT_X(PathCanonicalizeW),
-    TT_X(PathCanonicalizeA), TT_X(PathCombineW), TT_X(PathCombineA), TT_X(PathAppendW), TT_X(PathAppendA),
-    { "PathQuoteSpacesW", (void *)tt_PathQuoteSpaces2 }, TT_X(PathUnquoteSpacesW), TT_X(PathGetArgsW), TT_X(PathRemoveArgsW),
-    TT_X(PathRemoveBlanksW), TT_X(PathMatchSpecW), TT_X(PathMatchSpecA), TT_X(PathMatchSpecExW), TT_X(PathCommonPrefixW),
-    TT_X(PathIsPrefixW), TT_X(PathRelativePathToW), TT_X(PathCompactPathExW), TT_X(PathMakePrettyW), TT_X(PathCreateFromUrlW),
+    TT_X(PathIsURLW), TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(UrlUnescapeW), TT_X(UrlUnescapeA), TT_X(PathCreateFromUrlW),
     TT_X(UrlCreateFromPathW),
     TT_X(StrCmpW), TT_X(StrCmpIW), TT_X(StrCmpNW), TT_X(StrCmpNIW), TT_X(StrCmpIA), TT_X(StrCmpNIA), TT_X(StrCmpNA), TT_X(ChrCmpIW),
     TT_X(StrStrW), TT_X(StrStrIW), TT_X(StrRStrIW), TT_X(StrStrIA), TT_X(StrStrA), TT_X(StrChrW), TT_X(StrChrIW), TT_X(StrRChrW),

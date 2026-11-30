@@ -1251,7 +1251,12 @@ static void full_path(const char *in, char *out, size_t n)
         if (toupper((unsigned char)cwd[0]) == toupper((unsigned char)in[0]) && cwd[1] == ':') snprintf(out, n, "%s\\%s", cwd, in + 2);
         else snprintf(out, n, "%c:\\%s", in[0], in + 2);
     } else if ((in[0] && in[1] == ':') || unc) snprintf(out, n, "%s", in);
-    else if (in[0] == '\\' || in[0] == '/') snprintf(out, n, "C:%s", in);
+    else if (in[0] == '\\' || in[0] == '/') {
+        /* root-relative: the current directory's drive (bug: always C:, so "\\foo" with the current
+         * directory on Z: became C:\foo) */
+        tt_GetCurrentDirectoryA(sizeof cwd, cwd);
+        snprintf(out, n, "%c:%s", cwd[0] && cwd[1] == ':' ? cwd[0] : 'C', in);
+    }
     else { tt_GetCurrentDirectoryA(sizeof cwd, cwd); snprintf(out, n, "%s\\%s", cwd, in); }
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
     /* collapse "." and ".." components */

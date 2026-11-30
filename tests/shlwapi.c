@@ -101,6 +101,325 @@ static void test_us_keys(void)
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, path); RegDeleteKeyW(HKEY_LOCAL_MACHINE, path);
 }
 
+/* Path* A and W: pure string functions (success, failure, NULL and too-long misuse; the last error
+ * stays untouched), then the file-system ones. Expected values: Microsoft's docs and Wine's tests. */
+#define AEQ(a, b) (!strcmp((a), (b)))
+static void test_path_strings(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    BOOL (WINAPI *pValidA)(char, DWORD) = (void *)GetProcAddress(shl, (LPCSTR)455);
+    BOOL (WINAPI *pValidW)(WCHAR, DWORD) = (void *)GetProcAddress(shl, (LPCSTR)456);
+    char *(WINAPI *pSkipSlashes)(const char *) = (void *)GetProcAddress(shl, (LPCSTR)170);
+    char a[MAX_PATH], longa[MAX_PATH * 2]; WCHAR w[MAX_PATH]; const char *pa;
+    CHECK(pValidA && pValidW && pSkipSlashes);
+    if (!pValidA || !pValidW || !pSkipSlashes) return;
+    memset(longa, 'a', sizeof longa - 1); longa[sizeof longa - 1] = 0;
+
+    /* PathFindFileName / PathFindExtension / PathFindNextComponent */
+    CHECK(AEQ(PathFindFileNameA("c:\\dir\\file.txt"), "file.txt") && AEQ(PathFindFileNameA("c:\\dir\\"), "dir\\"));
+    CHECK(AEQ(PathFindFileNameA("c:file"), "file") && AEQ(PathFindFileNameA("a/b"), "b") && PathFindFileNameA(NULL) == NULL);
+    CHECK(WEQ(PathFindFileNameW(L"\\\\srv\\share"), L"share") && PathFindFileNameW(NULL) == NULL);
+    pa = "c:\\a.b\\c d.e f"; CHECK(PathFindExtensionA(pa) == pa + strlen(pa));   /* a space ends the extension */
+    CHECK(AEQ(PathFindExtensionA("x.tar.gz"), ".gz") && AEQ(PathFindExtensionA("dir.x\\file"), "") && PathFindExtensionA(NULL) == NULL);
+    CHECK(WEQ(PathFindExtensionW(L"a.b/c"), L".b/c"));   /* only '\' separates */
+    CHECK(AEQ(PathFindNextComponentA("c:\\a\\b"), "a\\b") && AEQ(PathFindNextComponentA("\\\\srv\\x"), "srv\\x"));
+    pa = "last"; CHECK(PathFindNextComponentA(pa) == pa + 4 && PathFindNextComponentA("") == NULL && PathFindNextComponentW(NULL) == NULL);
+
+    /* PathGetArgs / PathRemoveArgs */
+    CHECK(AEQ(PathGetArgsA("\"c:\\a b\\x.exe\" -q -r"), "-q -r") && AEQ(PathGetArgsA("x.exe"), "") && PathGetArgsA(NULL) == NULL);
+    strcpy(a, "x.exe -a b"); PathRemoveArgsA(a); CHECK(AEQ(a, "x.exe"));
+    strcpy(a, "x.exe "); PathRemoveArgsA(a); CHECK(AEQ(a, "x.exe"));
+    wcscpy(w, L"\"a b\" c"); PathRemoveArgsW(w); CHECK(WEQ(w, L"\"a b\""));
+    PathRemoveArgsW(NULL);
+
+    /* PathIsRoot / PathIsRelative / PathIsUNC* */
+    CHECK(PathIsRootA("c:\\") && PathIsRootA("\\") && PathIsRootA("\\\\srv") && PathIsRootA("\\\\srv\\share"));
+    CHECK(!PathIsRootA("c:") && !PathIsRootA("c:\\x") && !PathIsRootA("\\\\srv\\share\\") && !PathIsRootA("") && !PathIsRootW(NULL));
+    CHECK(PathIsRelativeA("a\\b") && PathIsRelativeA("") && PathIsRelativeA(NULL) && !PathIsRelativeA("\\a") && !PathIsRelativeW(L"c:a"));
+    CHECK(PathIsUNCA("\\\\srv") && !PathIsUNCA("\\\\?\\c:\\") && !PathIsUNCW(L"c:\\") && !PathIsUNCW(NULL));
+    CHECK(PathIsUNCServerA("\\\\srv") && PathIsUNCServerA("\\\\") && !PathIsUNCServerA("\\\\srv\\") && !PathIsUNCServerW(L"c:\\") && !PathIsUNCServerW(NULL));
+    CHECK(PathIsUNCServerShareA("\\\\srv\\sh") && !PathIsUNCServerShareA("\\\\srv") && !PathIsUNCServerShareA("\\\\srv\\sh\\x"));
+    CHECK(PathIsUNCServerShareW(L"\\\\s\\") && !PathIsUNCServerShareW(NULL));
+
+    /* PathRemoveFileSpec / PathStripToRoot / PathSkipRoot */
+    strcpy(a, "c:\\dir\\"); CHECK(PathRemoveFileSpecA(a) && AEQ(a, "c:\\dir"));
+    strcpy(a, "c:file"); CHECK(PathRemoveFileSpecA(a) && AEQ(a, "c:"));
+    strcpy(a, "\\file"); CHECK(PathRemoveFileSpecA(a) && AEQ(a, "\\"));
+    strcpy(a, "\\\\srv\\share"); CHECK(PathRemoveFileSpecA(a) && AEQ(a, "\\\\srv"));
+    strcpy(a, "file"); CHECK(PathRemoveFileSpecA(a) && AEQ(a, ""));
+    a[0] = 0; CHECK(!PathRemoveFileSpecA(a) && !PathRemoveFileSpecW(NULL));
+    strcpy(a, "c:\\/\\/"); CHECK(PathStripToRootA(a) && AEQ(a, "c:\\"));
+    strcpy(a, "rel\\dir"); CHECK(!PathStripToRootA(a) && AEQ(a, ""));
+    wcscpy(w, L"\\\\srv\\sh\\a\\b"); CHECK(PathStripToRootW(w) && WEQ(w, L"\\\\srv\\sh") && !PathStripToRootW(NULL));
+    pa = "c:\\dir"; CHECK(PathSkipRootA(pa) == pa + 3 && PathSkipRootA("dir") == NULL && PathSkipRootA("") == NULL);
+    pa = "\\\\s\\sh\\x"; CHECK(PathSkipRootA(pa) == pa + 7 && PathSkipRootA("\\\\s\\sh") == NULL && PathSkipRootW(NULL) == NULL);
+
+    /* PathAddBackslash / PathRemoveBackslash */
+    strcpy(a, "dir"); CHECK(PathAddBackslashA(a) == a + 4 && AEQ(a, "dir\\"));
+    CHECK(PathAddBackslashA(a) == a + 4 && AEQ(a, "dir\\"));   /* already there */
+    a[0] = 0; CHECK(PathAddBackslashA(a) == a && !a[0]);
+    memset(a, 'x', MAX_PATH - 1); a[MAX_PATH - 1] = 0; CHECK(PathAddBackslashA(a) == NULL && strlen(a) == MAX_PATH - 1);
+    CHECK(PathAddBackslashA(longa) == NULL && PathAddBackslashW(NULL) == NULL);
+    strcpy(a, "c:\\dir\\"); CHECK(PathRemoveBackslashA(a) == a + 6 && AEQ(a, "c:\\dir"));
+    strcpy(a, "c:\\"); CHECK(PathRemoveBackslashA(a) == a + 2 && AEQ(a, "c:\\"));   /* a root keeps it */
+    a[0] = 0; CHECK(PathRemoveBackslashA(a) == a && PathRemoveBackslashW(NULL) == NULL);
+
+    /* extensions */
+    strcpy(a, "file"); CHECK(PathAddExtensionA(a, NULL) && AEQ(a, "file.exe"));
+    CHECK(!PathAddExtensionA(a, ".txt") && AEQ(a, "file.exe"));      /* has one */
+    strcpy(a, "file"); CHECK(PathAddExtensionA(a, "") && AEQ(a, "file.exe"));
+    wcscpy(w, L"f"); CHECK(PathAddExtensionW(w, L".txt") && WEQ(w, L"f.txt") && !PathAddExtensionW(NULL, L".x"));
+    memset(a, 'x', MAX_PATH - 3); a[MAX_PATH - 3] = 0; CHECK(!PathAddExtensionA(a, ".ab") && strlen(a) == MAX_PATH - 3);
+    strcpy(a, "f.txt"); CHECK(PathRenameExtensionA(a, ".doc") && AEQ(a, "f.doc"));
+    strcpy(a, "f"); CHECK(PathRenameExtensionA(a, ".doc") && AEQ(a, "f.doc") && !PathRenameExtensionA(a, NULL) && !PathRenameExtensionW(NULL, L".x"));
+    memset(a, 'x', MAX_PATH - 3); a[MAX_PATH - 3] = 0; CHECK(!PathRenameExtensionA(a, ".ab"));
+    strcpy(a, "a.b.c"); PathRemoveExtensionA(a); CHECK(AEQ(a, "a.b")); PathRemoveExtensionW(NULL);
+
+    /* PathStripPath / quotes / blanks */
+    strcpy(a, "c:\\dir\\f.txt"); PathStripPathA(a); CHECK(AEQ(a, "f.txt"));
+    strcpy(a, "c:\\dir\\"); PathStripPathA(a); CHECK(AEQ(a, "dir\\")); PathStripPathW(NULL);
+    strcpy(a, "\"q\""); PathUnquoteSpacesA(a); CHECK(AEQ(a, "q"));
+    strcpy(a, "\""); PathUnquoteSpacesA(a); CHECK(AEQ(a, ""));
+    strcpy(a, "\"q"); PathUnquoteSpacesA(a); CHECK(AEQ(a, "\"q")); PathUnquoteSpacesW(NULL);
+    strcpy(a, "a b"); CHECK(PathQuoteSpacesA(a) && AEQ(a, "\"a b\""));
+    strcpy(a, "ab"); CHECK(!PathQuoteSpacesA(a) && AEQ(a, "ab") && !PathQuoteSpacesW(NULL));
+    memset(a, 'x', MAX_PATH - 2); a[5] = ' '; a[MAX_PATH - 2] = 0; CHECK(!PathQuoteSpacesA(a) && a[0] == 'x');
+    strcpy(a, "  a b  "); PathRemoveBlanksA(a); CHECK(AEQ(a, "a b"));
+    wcscpy(w, L"   "); PathRemoveBlanksW(w); CHECK(WEQ(w, L"")); PathRemoveBlanksA(NULL);
+
+    /* PathIsFileSpec / PathIsLFNFileSpec */
+    CHECK(PathIsFileSpecA("f.txt") && !PathIsFileSpecA("c:f") && !PathIsFileSpecA("a\\b") && PathIsFileSpecA("a/b") && !PathIsFileSpecW(NULL));
+    CHECK(!PathIsLFNFileSpecA("FILENAME.TXT") && PathIsLFNFileSpecA("FILENAME9.TXT") && PathIsLFNFileSpecA("a.text"));
+    CHECK(PathIsLFNFileSpecA("a b") && PathIsLFNFileSpecA("a.b.c") && !PathIsLFNFileSpecW(L"") && !PathIsLFNFileSpecW(NULL));
+
+    /* PathGetDriveNumber / PathBuildRoot */
+    CHECK(PathGetDriveNumberA("z:x") == 25 && PathGetDriveNumberA("1:") == -1 && PathGetDriveNumberA(NULL) == -1);
+    CHECK(PathGetDriveNumberA("\\\\?\\c:\\") == -1 && PathGetDriveNumberW(L"\\\\?\\c:\\") == 2);
+    strcpy(a, "zz"); CHECK(PathBuildRootA(a, 1) == a && AEQ(a, "B:\\"));
+    strcpy(a, "zz"); CHECK(PathBuildRootA(a, 26) == a && AEQ(a, "zz") && PathBuildRootA(a, -1) == a && PathBuildRootW(NULL, 0) == NULL);
+
+    /* PathCommonPrefix / PathIsPrefix / PathIsSameRoot */
+    strcpy(a, "zz");
+    CHECK(PathCommonPrefixA(NULL, "c:\\", a) == 0 && AEQ(a, "zz"));    /* a NULL path leaves the output alone */
+    CHECK(PathCommonPrefixA("x", "c:\\", a) == 0 && AEQ(a, ""));
+    CHECK(PathCommonPrefixA("c:\\a\\b", "C:\\A\\c", a) == 4 && AEQ(a, "c:\\a"));
+    CHECK(PathCommonPrefixA("c:\\x", "c:\\y", a) == 3 && AEQ(a, "c:\\"));
+    CHECK(PathCommonPrefixA("one\\.two", "one\\.three", NULL) == 3);
+    CHECK(PathCommonPrefixA("\\\\s\\a", "c:\\s", a) == 0 && PathCommonPrefixW(L"\\\\s\\a\\x", L"\\\\s\\a\\y", w) == 5 && WEQ(w, L"\\\\s\\a"));
+    CHECK(PathIsPrefixA("c:\\a", "c:\\a\\b") && !PathIsPrefixA("c:\\a\\b", "c:\\a") && !PathIsPrefixA("c:\\ab", "c:\\a\\b") && !PathIsPrefixW(NULL, L"c:\\"));
+    CHECK(PathIsSameRootA("c:\\a", "C:\\b") && !PathIsSameRootA("c:\\a", "d:\\a") && !PathIsSameRootA("a", "a"));
+    CHECK(PathIsSameRootW(L"\\\\s\\sh\\a", L"\\\\s\\sh\\b") && !PathIsSameRootW(L"\\\\s\\sh\\a", L"\\\\s\\x\\b") && !PathIsSameRootW(NULL, L"c:\\"));
+
+    /* PathCanonicalize: only '\' separates; "." and ".." components; misuse */
+    CHECK(PathCanonicalizeA(a, "c:\\one\\.\\..\\two\\three\\..") && AEQ(a, "c:\\two"));
+    CHECK(PathCanonicalizeA(a, "c:\\one/.\\..\\two/three\\..\\four/.five") && AEQ(a, "c:\\four/.five"));
+    CHECK(PathCanonicalizeA(a, "c:\\..\\..") && AEQ(a, "c:\\") && PathCanonicalizeA(a, "c:") && AEQ(a, "c:\\"));
+    CHECK(PathCanonicalizeA(a, "") && AEQ(a, "\\") && PathCanonicalizeA(a, "a\\b\\") && AEQ(a, "a\\b\\"));
+    CHECK(PathCanonicalizeA(a, "..\\x") && AEQ(a, "\\x") && PathCanonicalizeA(a, "a\\\\b") && AEQ(a, "a\\\\b"));
+    CHECK(PathCanonicalizeA(a, "\\\\srv\\share\\..\\..\\x") && AEQ(a, "\\\\srv\\x"));   /* the server stays */
+    SetLastError(0xdeadbeef); strcpy(a, "keep");
+    CHECK(!PathCanonicalizeA(a, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && AEQ(a, "keep"));
+    SetLastError(0xdeadbeef); CHECK(!PathCanonicalizeW(NULL, L"c:\\") && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!PathCanonicalizeA(a, longa) && !a[0] && GetLastError() == 0xdeadbeef);
+    CHECK(PathCanonicalizeW(w, L"c:\\a\\.\\b\\..") && WEQ(w, L"c:\\a"));
+
+    /* PathCombine / PathAppend */
+    SetLastError(0xdeadbeef);
+    CHECK(PathCombineA(a, "c:\\", "\\one\\two\\") == a && AEQ(a, "c:\\one\\two\\"));
+    CHECK(PathCombineA(a, "c:\\/\\/", "\\x") == a && AEQ(a, "c:\\x"));
+    CHECK(PathCombineA(a, "c:\\", "one/two\\") == a && AEQ(a, "c:\\one/two\\"));
+    CHECK(PathCombineA(a, "../../one/two/", "*") == a && AEQ(a, "../../one/two/\\*"));
+    CHECK(PathCombineA(a, "c:\\dir", NULL) == a && AEQ(a, "c:\\dir") && PathCombineA(a, NULL, "f") == a && AEQ(a, "f"));
+    CHECK(PathCombineA(a, "c:\\dir", "\\\\srv\\x") == a && AEQ(a, "\\\\srv\\x"));
+    strcpy(a, "keep"); CHECK(PathCombineA(a, "rel\\dir", "\\x") == NULL && AEQ(a, ""));   /* no root to go below */
+    strcpy(a, "keep"); CHECK(PathCombineA(a, NULL, NULL) == NULL && AEQ(a, ""));
+    strcpy(a, "keep"); CHECK(PathCombineA(a, "c:\\", longa) == NULL && AEQ(a, ""));
+    CHECK(PathCombineA(NULL, "c:\\", "x") == NULL && GetLastError() == 0xdeadbeef);
+    wcscpy(w, L"c:\\a"); CHECK(PathCombineW(w, w, L"..\\b") == w && WEQ(w, L"c:\\b"));    /* output aliases the input */
+    strcpy(a, "c:\\one"); CHECK(PathAppendA(a, "\\two") && AEQ(a, "c:\\one\\two"));        /* a leading '\' is skipped */
+    strcpy(a, "c:\\one"); CHECK(PathAppendA(a, "\\\\srv\\x") && AEQ(a, "\\\\srv\\x"));       /* a UNC path replaces */
+    CHECK(!PathAppendA(longa, "x") && !longa[0] && !PathAppendA(NULL, "x") && !PathAppendW(w, NULL));
+    memset(longa, 'a', sizeof longa - 1);
+    strcpy(a, "c:\\one"); CHECK(!PathAppendA(a, longa) && !a[0]);
+    memset(a, 'b', 140); a[140] = 0; CHECK(!PathAppendA(a, a) && !a[0]);    /* 140 + 1 + 140 >= MAX_PATH */
+
+    /* PathMakePretty */
+    strcpy(a, "C:\\DIR\\FILE.TXT"); CHECK(PathMakePrettyA(a) && AEQ(a, "C:\\dir\\file.txt"));
+    strcpy(a, "C:\\Dir"); CHECK(!PathMakePrettyA(a) && AEQ(a, "C:\\Dir"));
+    a[0] = 0; CHECK(PathMakePrettyA(a) && !PathMakePrettyW(NULL));
+    wcscpy(w, L"\x00c4\x00d6"); CHECK(PathMakePrettyW(w) && w[0] == 0xc4 && w[1] == 0xf6);
+
+    /* PathRelativePathTo */
+    CHECK(PathRelativePathToA(a, "c:\\a\\b\\c", FILE_ATTRIBUTE_DIRECTORY, "c:\\a\\d\\e", FILE_ATTRIBUTE_DIRECTORY) && AEQ(a, "..\\..\\d\\e"));
+    CHECK(PathRelativePathToA(a, "c:\\a\\f.txt", 0, "c:\\a\\g.txt", 0) && AEQ(a, ".\\g.txt"));
+    CHECK(PathRelativePathToA(a, "c:\\a", FILE_ATTRIBUTE_DIRECTORY, "c:\\a", FILE_ATTRIBUTE_DIRECTORY) && AEQ(a, "."));
+    strcpy(a, "keep"); CHECK(!PathRelativePathToA(a, "c:\\a", FILE_ATTRIBUTE_DIRECTORY, "d:\\a", 0) && AEQ(a, ""));
+    wcscpy(w, L"keep"); CHECK(!PathRelativePathToA(NULL, "c:\\", 0, "c:\\", 0) && !PathRelativePathToW(w, NULL, 0, L"c:\\", 0) && WEQ(w, L"keep"));
+
+    /* PathMatchSpec(Ex): against the whole path */
+    pa = "c:\\foo\\bar\\filename.ext";
+    CHECK(PathMatchSpecA(pa, "*.ext") && PathMatchSpecA(pa, "  *.ext") && !PathMatchSpecA(pa, "*.ext ") && !PathMatchSpecA(pa, ".ext"));
+    CHECK(PathMatchSpecA(pa, "*.e?t") && !PathMatchSpecA(pa, "filename.ext") && PathMatchSpecA(pa, "*bar\\filename.ext"));
+    CHECK(PathMatchSpecA(pa, " foo; *.ext") && PathMatchSpecA("noext", "*.*") && PathMatchSpecW(L"A.TXT", L"*.txt") && !PathMatchSpecA(NULL, "*"));
+    CHECK(PathMatchSpecExA("a.c", "*.h;*.c", PMSF_NORMAL) == S_FALSE && PathMatchSpecExA("a.c", "*.h;*.c", PMSF_MULTIPLE) == S_OK);
+    CHECK(PathMatchSpecExW(L"a.c", L" *.c", PMSF_MULTIPLE | PMSF_DONT_STRIP_SPACES) == S_FALSE && PathMatchSpecExW(L"a.c", L" *.c", PMSF_NORMAL) == S_OK);
+    CHECK(PathMatchSpecExW(NULL, L"*", 0) == E_INVALIDARG && PathMatchSpecExA("a", NULL, 0) == E_INVALIDARG);
+
+    /* PathUndecorate */
+    wcscpy(w, L"c:\\t\\a[123].txt"); PathUndecorateW(w); CHECK(WEQ(w, L"c:\\t\\a.txt"));
+    wcscpy(w, L"a[]"); PathUndecorateW(w); CHECK(WEQ(w, L"a"));
+    wcscpy(w, L"[1]"); PathUndecorateW(w); CHECK(WEQ(w, L"[1]"));
+    wcscpy(w, L"a[1x]"); PathUndecorateW(w); CHECK(WEQ(w, L"a[1x]"));
+    strcpy(a, "a.txt[1]"); PathUndecorateA(a); CHECK(AEQ(a, "a.txt[1]")); PathUndecorateA(NULL);
+
+    /* PathFindSuffixArray / PathParseIconLocation */
+    {
+        const char *sa[] = { ".exe", ".TXT" }; const WCHAR *sw[] = { L"bar", NULL, L"foo.bar" };
+        CHECK(PathFindSuffixArrayA("x.txt", sa, 2) == sa[1] && PathFindSuffixArrayA("x.doc", sa, 2) == NULL && PathFindSuffixArrayA("x.exe", sa, 0) == NULL);
+        CHECK(PathFindSuffixArrayW(L"foo.bar", sw, 3) == sw[0] && PathFindSuffixArrayW(NULL, sw, 3) == NULL && PathFindSuffixArrayW(L"x", NULL, 1) == NULL);
+    }
+    strcpy(a, "c:\\x.dll,-12"); CHECK(PathParseIconLocationA(a) == -12 && AEQ(a, "c:\\x.dll"));
+    wcscpy(w, L"\" c:\\a,b\\x.dll \",3"); CHECK(PathParseIconLocationW(w) == 3 && WEQ(w, L"c:\\a,b\\x.dll"));
+    wcscpy(w, L"c:\\x.dll"); CHECK(PathParseIconLocationW(w) == 0 && WEQ(w, L"c:\\x.dll") && PathParseIconLocationW(NULL) == 0);
+
+    /* PathIsValidChar / PathGetCharType */
+    CHECK(pValidA('a', 0x01) && !pValidA('|', ~0u) && !pValidA('/', ~0u) && pValidA((char)0xe4, ~0u));
+    CHECK(pValidW('*', 0x02) && !pValidW('*', 0x80) && pValidW(0x4e00, ~0u) && !pValidW(0x4e00, 0));
+    CHECK(PathGetCharTypeA('a') == (GCT_LFNCHAR | GCT_SHORTCHAR) && PathGetCharTypeA('*') == GCT_WILD && PathGetCharTypeA('\\') == GCT_SEPARATOR);
+    CHECK(PathGetCharTypeW('|') == GCT_INVALID && PathGetCharTypeW(' ') == GCT_LFNCHAR && PathGetCharTypeW(0x4e00) == (GCT_LFNCHAR | GCT_SHORTCHAR));
+
+    /* PathCompactPathEx: at most max-1 characters */
+    CHECK(PathCompactPathExA(a, "c:\\dir\\sub\\file.txt", 15, 0) && AEQ(a, "c:...\\file.txt"));
+    CHECK(PathCompactPathExA(a, "c:\\x.txt", 9, 0) && AEQ(a, "c:\\x.txt"));
+    CHECK(PathCompactPathExA(a, "c:\\dir\\longfilename.txt", 8, 0) && AEQ(a, "long...") && strlen(a) == 7);
+    CHECK(!PathCompactPathExA(a, "c:\\x", 0, 0) && !PathCompactPathExA(NULL, "c:\\x", 9, 0) && !PathCompactPathExW(w, L"c:\\x", 9, 1));
+    CHECK(PathCompactPathExW(w, L"abcdef", 3, 0) && WEQ(w, L".."));
+    CHECK(AEQ(pSkipSlashes("//host/x"), "host/x") && AEQ(pSkipSlashes("/x"), "/x") && pSkipSlashes(NULL) == NULL);
+}
+
+static void test_path_files(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    BOOL (WINAPI *pDefExtA)(char *, DWORD) = (void *)GetProcAddress(shl, (LPCSTR)3);
+    BOOL (WINAPI *pDefExtW)(WCHAR *, DWORD) = (void *)GetProcAddress(shl, (LPCSTR)4);
+    BOOL (WINAPI *pFindExA)(char *, const char **, DWORD) = (void *)GetProcAddress(shl, (LPCSTR)5);
+    BOOL (WINAPI *pFindExW)(WCHAR *, const WCHAR **, DWORD) = (void *)GetProcAddress(shl, (LPCSTR)6);
+    BOOL (WINAPI *pExistsAttrA)(const char *, DWORD *) = (void *)GetProcAddress(shl, (LPCSTR)445);
+    BOOL (WINAPI *pExistsAttrW)(const WCHAR *, DWORD *) = (void *)GetProcAddress(shl, (LPCSTR)446);
+    char a[MAX_PATH], cwd[MAX_PATH]; WCHAR w[MAX_PATH], wcwd[MAX_PATH]; DWORD attr;
+    CHECK(pDefExtA && pDefExtW && pFindExA && pFindExW && pExistsAttrA && pExistsAttrW);
+    if (!pDefExtA || !pDefExtW || !pFindExA || !pFindExW || !pExistsAttrA || !pExistsAttrW) return;
+    GetCurrentDirectoryA(MAX_PATH, cwd); GetCurrentDirectoryW(MAX_PATH, wcwd);
+    RemoveDirectoryA("pth_dir\\sub"); DeleteFileA("pth_dir\\f.txt"); RemoveDirectoryA("pth_dir");
+    CHECK(CreateDirectoryA("pth_dir", NULL));
+    HANDLE h = CreateFileA("pth_f.bat", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
+
+    /* PathFileExists / PathIsDirectory: the last error is GetFileAttributes' */
+    SetLastError(0xdeadbeef);
+    CHECK(PathFileExistsA("pth_f.bat") && PathFileExistsW(L"pth_dir") && GetLastError() == 0xdeadbeef);
+    CHECK(!PathFileExistsA("pth_missing") && GetLastError() == ERROR_FILE_NOT_FOUND && !PathFileExistsW(NULL) && !PathFileExistsA(NULL));
+    CHECK(PathIsDirectoryA("pth_dir") == FILE_ATTRIBUTE_DIRECTORY && !PathIsDirectoryW(L"pth_f.bat") && !PathIsDirectoryW(L"pth_missing"));
+    CHECK(!PathIsDirectoryA("\\\\server") && !PathIsDirectoryA(NULL));
+
+    /* PathIsDirectoryEmpty */
+    CHECK(PathIsDirectoryEmptyA("pth_dir") && PathIsDirectoryEmptyW(L"pth_dir\\"));
+    h = CreateFileA("pth_dir\\f.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
+    CHECK(!PathIsDirectoryEmptyA("pth_dir") && !PathIsDirectoryEmptyA("pth_missing") && !PathIsDirectoryEmptyW(NULL));
+
+    /* PathFileExistsAndAttributes (#445/#446) */
+    attr = 0; CHECK(pExistsAttrA("pth_dir", &attr) && (attr & FILE_ATTRIBUTE_DIRECTORY));
+    attr = 0; CHECK(!pExistsAttrW(L"pth_missing", &attr) && attr == INVALID_FILE_ATTRIBUTES);
+    attr = 0; CHECK(!pExistsAttrW(NULL, &attr) && attr == INVALID_FILE_ATTRIBUTES && pExistsAttrA("pth_f.bat", NULL));
+
+    /* PathFileExistsDefExt (#3/#4): 8 = .bat; a match is appended */
+    strcpy(a, "pth_f"); CHECK(pDefExtA(a, 8) && AEQ(a, "pth_f.bat"));
+    strcpy(a, "pth_f"); CHECK(!pDefExtA(a, 4 | 2) && AEQ(a, "pth_f") && !pDefExtA(a, 0));
+    strcpy(a, "pth_f.bat"); CHECK(pDefExtA(a, 8) && AEQ(a, "pth_f.bat"));       /* has an extension: as is */
+    wcscpy(w, L"pth_f"); CHECK(pDefExtW(w, 0x3f) && WEQ(w, L"pth_f.bat") && !pDefExtW(NULL, 8));
+    wcscpy(w, L"\\\\srv\\share"); CHECK(!pDefExtW(w, 0));
+
+    /* PathFindOnPath(Ex): other directories first; only file names */
+    {
+        const char *dirs[] = { "c:\\nowhere", cwd, NULL }; const WCHAR *wdirs[] = { wcwd, NULL };
+        strcpy(a, "pth_f.bat"); CHECK(PathFindOnPathA(a, dirs) && !strncmp(a, cwd, strlen(cwd)) && AEQ(a + strlen(cwd), "\\pth_f.bat"));
+        strcpy(a, "pth_f"); CHECK(!PathFindOnPathA(a, dirs) && AEQ(a, "pth_f"));
+        strcpy(a, "pth_f"); CHECK(pFindExA(a, dirs, 8) && AEQ(a + strlen(cwd), "\\pth_f.bat"));
+        wcscpy(w, L"pth_f.bat"); CHECK(PathFindOnPathW(w, wdirs) && !wcsncmp(w, wcwd, wcslen(wcwd)));
+        wcscpy(w, L"x\\pth_f.bat"); CHECK(!pFindExW(w, wdirs, 0) && WEQ(w, L"x\\pth_f.bat") && !PathFindOnPathW(NULL, wdirs));
+        wcscpy(w, L"pth_not_anywhere.zzz"); CHECK(!PathFindOnPathW(w, NULL));
+    }
+
+    /* PathSearchAndQualify: SearchPath, else the full path (root-relative names take the current drive) */
+    CHECK(PathSearchAndQualifyA("pth_nofile", a, MAX_PATH) && !strncmp(a, cwd, strlen(cwd)) && AEQ(a + strlen(cwd), "\\pth_nofile"));
+    CHECK(PathSearchAndQualifyW(L"\\pth_x", w, MAX_PATH) && w[0] == wcwd[0] && WEQ(w + 1, L":\\pth_x"));
+    CHECK(!PathSearchAndQualifyA("pth_nofile", a, 3));
+
+    /* PathIsSystemFolder / PathMakeSystemFolder / PathUnmakeSystemFolder */
+    CHECK(!PathIsSystemFolderA("pth_dir", 0));
+    CHECK(PathMakeSystemFolderA("pth_dir") && PathIsSystemFolderW(L"pth_dir", 0));
+    CHECK(PathUnmakeSystemFolderW(L"pth_dir") && !PathIsSystemFolderA("pth_dir", 0));
+    CHECK(PathIsSystemFolderW(NULL, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY) && !PathIsSystemFolderW(L"", FILE_ATTRIBUTE_SYSTEM));
+    CHECK(!PathMakeSystemFolderA("pth_f.bat") && !PathMakeSystemFolderA("pth_missing") && !PathMakeSystemFolderW(NULL) && !PathUnmakeSystemFolderA(""));
+
+    /* PathIsNetworkPath */
+    CHECK(PathIsNetworkPathA("\\\\srv\\x") && !PathIsNetworkPathW(L"c:\\") && !PathIsNetworkPathW(L"rel") && !PathIsNetworkPathA(NULL));
+
+    /* PathIsContentType: HKCR\.ext "Content Type" */
+    {
+        HKEY k;
+        CHECK(!RegCreateKeyExA(HKEY_CLASSES_ROOT, ".pthct", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+        RegSetValueExA(k, "Content Type", 0, REG_SZ, (const BYTE *)"text/x-pth", 11); RegCloseKey(k);
+        CHECK(PathIsContentTypeA("c:\\a.pthct", "TEXT/x-pth") && !PathIsContentTypeA("a.pthct", "text/plain"));
+        CHECK(PathIsContentTypeW(L"a.PTHCT", L"text/x-pth") && !PathIsContentTypeW(L"noext", L"text/x-pth") && !PathIsContentTypeW(NULL, L"x"));
+        CHECK(!PathIsContentTypeA("a.nosuchext", "text/x-pth") && !PathIsContentTypeA("a.pthct", NULL));
+        RegDeleteKeyA(HKEY_CLASSES_ROOT, ".pthct");
+    }
+
+    /* PathUnExpandEnvStrings: the longest matching variable; untouched output on failure */
+    {
+        char sys[MAX_PATH], drv[8], exp[MAX_PATH]; WCHAR wsys[MAX_PATH];
+        GetSystemDirectoryA(sys, MAX_PATH); GetSystemDirectoryW(wsys, MAX_PATH);
+        SetLastError(0xdeadbeef);
+        CHECK(PathUnExpandEnvStringsA(sys, a, MAX_PATH) && !strncmp(a, "%SystemRoot%\\", 13));
+        sprintf(drv, "%c:%c:", sys[0], sys[0]); sprintf(exp, "%%SystemDrive%%%c:", sys[0]);
+        CHECK(PathUnExpandEnvStringsA(drv, a, MAX_PATH) && AEQ(a, exp));     /* a plain prefix */
+        strcpy(a, "xx"); CHECK(!PathUnExpandEnvStringsA(sys, a, 13) && AEQ(a, "xx"));
+        CHECK(!PathUnExpandEnvStringsA("somepath", a, MAX_PATH) && AEQ(a, "xx") && GetLastError() == 0xdeadbeef);
+        CHECK(PathUnExpandEnvStringsW(wsys, w, MAX_PATH) && !wcsncmp(w, L"%SystemRoot%\\", 13));
+        CHECK(!PathUnExpandEnvStringsW(NULL, w, MAX_PATH) && !PathUnExpandEnvStringsW(wsys, NULL, MAX_PATH));
+    }
+
+    /* PathCompactPath / PathSetDlgItemPath: fit into pixels */
+    {
+        HDC dc = CreateCompatibleDC(NULL); SIZE sz, full;
+        strcpy(a, "c:\\some directory\\another one\\file.txt");
+        GetTextExtentPoint32A(dc, a, (int)strlen(a), &full);
+        CHECK(PathCompactPathA(dc, a, full.cx + 10) && AEQ(a, "c:\\some directory\\another one\\file.txt"));
+        CHECK(PathCompactPathA(dc, a, full.cx / 2));
+        GetTextExtentPoint32A(dc, a, (int)strlen(a), &sz);
+        CHECK(sz.cx <= full.cx / 2 && strstr(a, "...\\file.txt") && !strncmp(a, "c:\\", 3));
+        wcscpy(w, L"c:\\dir\\averyveryverylongfilename.txt");
+        CHECK(PathCompactPathW(dc, w, 30) && wcsstr(w, L"...") && !wcschr(w, '\\'));
+        GetTextExtentPoint32W(dc, w, (int)wcslen(w), &sz); CHECK(sz.cx <= 30);
+        CHECK(!PathCompactPathW(dc, NULL, 100));
+        DeleteDC(dc);
+
+        HWND dlg = CreateWindowExA(0, "STATIC", "", WS_POPUP, 0, 0, 300, 100, NULL, NULL, NULL, NULL);
+        HWND item = CreateWindowExA(0, "STATIC", "old", WS_CHILD, 0, 0, 60, 20, dlg, (HMENU)7, NULL, NULL);
+        CHECK(dlg && item);
+        PathSetDlgItemPathA(dlg, 7, "c:\\some directory\\another one\\file.txt");
+        GetWindowTextA(item, a, MAX_PATH); CHECK(strstr(a, "...") != NULL);
+        PathSetDlgItemPathW(dlg, 7, L"c:\\x");
+        GetWindowTextW(item, w, MAX_PATH); CHECK(WEQ(w, L"c:\\x"));
+        PathSetDlgItemPathW(dlg, 7, NULL);
+        GetWindowTextW(item, w, MAX_PATH); CHECK(WEQ(w, L""));
+        PathSetDlgItemPathW(dlg, 8, L"c:\\x");    /* no such item: nothing happens */
+        DestroyWindow(dlg);
+    }
+
+    DeleteFileA("pth_dir\\f.txt"); RemoveDirectoryA("pth_dir"); DeleteFileA("pth_f.bat");
+}
+
 int main(void)
 {
     WCHAR buf[MAX_PATH];
@@ -272,6 +591,8 @@ int main(void)
     }
 
     test_us_keys();
+    test_path_strings();
+    test_path_files();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }
