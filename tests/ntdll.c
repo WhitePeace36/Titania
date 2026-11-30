@@ -256,6 +256,154 @@ static void test_sysinfo(void)
     CHECK(pNtPowerInformation(9999, NULL, 0, buf, sizeof buf) == ST_INVALID_PARAMETER);
 }
 
+/* ---- sections and virtual memory (src/ntdll_vm.cpp) ---- */
+typedef struct { DWORD64 Type; union { DWORD64 ULong64; void *Pointer; SIZE_T Size; HANDLE Handle; DWORD ULong; }; } EXTP;
+typedef struct { void *Lowest, *Highest; SIZE_T Alignment; } AREQ;
+static void test_sections(void)
+{
+    NTF(NTSTATUS, NtCreateSection, HANDLE *, ACCESS_MASK, OA *, LARGE_INTEGER *, ULONG, ULONG, HANDLE);
+    NTF(NTSTATUS, NtCreateSectionEx, HANDLE *, ACCESS_MASK, OA *, LARGE_INTEGER *, ULONG, ULONG, HANDLE, EXTP *, ULONG);
+    NTF(NTSTATUS, NtOpenSection, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtMapViewOfSection, HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, int, ULONG, ULONG);
+    NTF(NTSTATUS, NtMapViewOfSectionEx, HANDLE, HANDLE, void **, LARGE_INTEGER *, SIZE_T *, ULONG, ULONG, EXTP *, ULONG);
+    NTF(NTSTATUS, NtUnmapViewOfSection, HANDLE, void *);
+    NTF(NTSTATUS, NtUnmapViewOfSectionEx, HANDLE, void *, ULONG);
+    NTF(NTSTATUS, NtAreMappedFilesTheSame, void *, void *);
+    NTF(NTSTATUS, NtAllocateVirtualMemoryEx, HANDLE, void **, SIZE_T *, ULONG, ULONG, EXTP *, ULONG);
+    NTF(NTSTATUS, NtLockVirtualMemory, HANDLE, void **, SIZE_T *, ULONG);
+    NTF(NTSTATUS, NtUnlockVirtualMemory, HANDLE, void **, SIZE_T *, ULONG);
+    NTF(NTSTATUS, NtFlushVirtualMemory, HANDLE, void **, SIZE_T *, IOSB *);
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    HMODULE kb = LoadLibraryA("kernelbase.dll");   /* MapViewOfFile3 and VirtualAlloc2 are kernelbase-only */
+    void *(WINAPI *pMapViewOfFile3)(HANDLE, HANDLE, void *, ULONG64, SIZE_T, ULONG, ULONG, EXTP *, ULONG) = (void *)GetProcAddress(kb, "MapViewOfFile3");
+    void *(WINAPI *pVirtualAlloc2)(HANDLE, void *, SIZE_T, ULONG, ULONG, EXTP *, ULONG) = (void *)GetProcAddress(kb, "VirtualAlloc2");
+    void *(WINAPI *pMapViewOfFileExNuma)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, void *, DWORD) = (void *)GetProcAddress(k, "MapViewOfFileExNuma");
+    HANDLE (WINAPI *pCreateFileMappingFromApp)(HANDLE, void *, ULONG, ULONG64, const WCHAR *) = (void *)GetProcAddress(k, "CreateFileMappingFromApp");
+    CHECK(pMapViewOfFile3 && pVirtualAlloc2 && pMapViewOfFileExNuma && pCreateFileMappingFromApp);
+    if (fails) return;
+    USTR name; OA oa = { sizeof oa, NULL, &name, 0 }; HANDLE s = NULL, s2 = NULL; LARGE_INTEGER sz; NTSTATUS st;
+    HANDLE self = GetCurrentProcess();
+
+    /* pagefile-backed, named */
+    us(&name, L"\\BaseNamedObjects\\tt_nt_section");
+    sz.QuadPart = 0x30000;
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, NULL, PAGE_READWRITE, SEC_COMMIT, NULL) == (NTSTATUS)0xC00000F0);   /* no size */
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_NOACCESS, SEC_COMMIT, NULL) == (NTSTATUS)0xC0000045);
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, 0, NULL) == (NTSTATUS)0xC00000F2);
+    CHECK(pNtCreateSection(NULL, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL) == (NTSTATUS)0xC0000005);
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL) == 0 && s);
+    CHECK(pNtCreateSection(&s2, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_NAME_COLLISION);
+    CHECK(pNtOpenSection(&s2, SECTION_MAP_READ, &oa) == 0);
+    void *v = NULL; SIZE_T vs = 0; LARGE_INTEGER off; off.QuadPart = 0;
+    CHECK(pNtMapViewOfSection(s, self, &v, 0, 0, &off, &vs, 1 /* ViewShare */, 0, PAGE_READWRITE) == 0 && v && vs == 0x30000 && !((ULONG_PTR)v & 0xFFFF));
+    strcpy((char *)v + 0x10000, "through the section");
+    void *v2 = NULL; SIZE_T vs2 = 0x1000; off.QuadPart = 0x10000;
+    CHECK(pNtMapViewOfSection(s2, self, &v2, 0, 0, &off, &vs2, 2, 0, PAGE_READONLY) == 0 && vs2 == 0x1000 && !strcmp(v2, "through the section"));
+    MEMORY_BASIC_INFORMATION mbi;
+    CHECK(VirtualQuery(v2, &mbi, sizeof mbi) && mbi.Type == MEM_MAPPED && mbi.Protect == PAGE_READONLY);
+    void *v3 = NULL; SIZE_T vs3 = 0x1000;
+    CHECK(pNtMapViewOfSection(s2, self, &v3, 0, 0, NULL, &vs3, 1, 0, PAGE_READWRITE) == ST_ACCESS_DENIED);   /* a SECTION_MAP_READ handle */
+    off.QuadPart = 0x1000;
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC0000220);   /* STATUS_MAPPED_ALIGNMENT */
+    off.QuadPart = 0x30000;
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000001F);   /* STATUS_INVALID_VIEW_SIZE */
+    off.QuadPart = 0x20000; vs3 = 0x20000;
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000001F);   /* past the end */
+    vs3 = 0;
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 3, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F4);   /* no such inheritance */
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_EXECUTE_READ) == (NTSTATUS)0xC000004E); /* STATUS_SECTION_PROTECTION */
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_NOACCESS) == (NTSTATUS)0xC0000045);
+    CHECK(pNtMapViewOfSection((HANDLE)0xdead0, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == ST_INVALID_HANDLE);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(pNtMapViewOfSection(ev, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == ST_TYPE_MISMATCH);
+    CloseHandle(ev);
+    /* a fixed address that is taken */
+    v3 = v; vs3 = 0x10000; off.QuadPart = 0;
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC0000018);   /* STATUS_CONFLICTING_ADDRESSES */
+    /* write-copy view: private changes */
+    v3 = NULL; vs3 = 0;
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, NULL, &vs3, 1, 0, PAGE_WRITECOPY) == 0);
+    ((char *)v3)[0x10000] = 'T';
+    CHECK(((char *)v)[0x10000] == 't');
+    /* unmapping from inside the view, then the address is no view any more */
+    CHECK(pNtUnmapViewOfSection(self, (char *)v3 + 0x12345) == 0);
+    CHECK(pNtUnmapViewOfSection(self, v3) == (NTSTATUS)0xC0000019);                       /* STATUS_NOT_MAPPED_VIEW */
+    CHECK(pNtUnmapViewOfSection(self, &v3) == (NTSTATUS)0xC0000019);                      /* the stack */
+    CHECK(pNtUnmapViewOfSectionEx(self, v2, 4) == ST_INVALID_PARAMETER);
+    CHECK(pNtAreMappedFilesTheSame(v, v) == 0);
+    CHECK(pNtAreMappedFilesTheSame((void *)GetModuleHandleA(NULL), (void *)GetModuleHandleA(NULL)) == 0);
+    CHECK(pNtAreMappedFilesTheSame((void *)GetModuleHandleA(NULL), v) == (NTSTATUS)0xC00000D4);   /* STATUS_NOT_SAME_DEVICE */
+    CHECK(pNtUnmapViewOfSectionEx(self, v2, 0) == 0);
+    CHECK(pNtUnmapViewOfSection(self, v) == 0);
+    CloseHandle(s2); CloseHandle(s);
+    CHECK(pNtOpenSection(&s2, SECTION_MAP_READ, &oa) == ST_NAME_NOT_FOUND);
+
+    /* file-backed */
+    HANDLE f = CreateFileW(L"nt_section.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, f) == (NTSTATUS)0xC000011E);   /* empty file */
+    DWORD w; WriteFile(f, "file data", 9, &w, NULL);
+    sz.QuadPart = 0x2000;
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, &sz, PAGE_READONLY, SEC_COMMIT, f) == (NTSTATUS)0xC0000040);    /* STATUS_SECTION_TOO_BIG */
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_IMAGE, f) == (NTSTATUS)0xC00000BB);    /* images: the loader's */
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, (HANDLE)0xdead0) == ST_INVALID_HANDLE);
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0);
+    v = NULL; vs = 0;
+    CHECK(pNtMapViewOfSection(s, self, &v, 0, 0, NULL, &vs, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000004E);   /* read-only section */
+    CHECK(pNtMapViewOfSection(s, self, &v, 0, 0, NULL, &vs, 1, 0, PAGE_READONLY) == 0 && vs == 0x1000 && !memcmp(v, "file data", 9));
+    void *v4 = pMapViewOfFile3(s, self, NULL, 0, 0, 0, PAGE_READONLY, NULL, 0);
+    CHECK(v4 && !memcmp(v4, "file data", 9) && pNtAreMappedFilesTheSame(v, v4) == 0);
+    SIZE_T fs = 0; void *fb = v; IOSB io;
+    CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == 0 && fb == v && fs == 0x1000);
+    UnmapViewOfFile(v4); pNtUnmapViewOfSection(self, v);
+    CloseHandle(s);
+    CHECK(pMapViewOfFileExNuma(NULL, FILE_MAP_READ, 0, 0, 0, NULL, 5) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pCreateFileMappingFromApp(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0x1000, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    s = pCreateFileMappingFromApp(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0x1000, NULL);
+    CHECK(s != NULL);
+    /* MapViewOfFile3 with address requirements: 1 MiB aligned */
+    AREQ req = { NULL, NULL, 0x100000 }; EXTP ep; ep.Type = 1; ep.Pointer = &req;
+    v = pMapViewOfFile3(s, self, NULL, 0, 0, 0, PAGE_READWRITE, &ep, 1);
+    CHECK(v && !((ULONG_PTR)v & 0xFFFFF));
+    if (v) UnmapViewOfFile(v);
+    req.Alignment = 0x3000;
+    CHECK(pMapViewOfFile3(s, self, NULL, 0, 0, 0, PAGE_READWRITE, &ep, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(s); CloseHandle(f);
+
+    /* NtAllocateVirtualMemoryEx / VirtualAlloc2: range and alignment */
+    void *a = NULL; SIZE_T as = 0x5000;
+    CHECK(pNtAllocateVirtualMemoryEx(self, &a, &as, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, NULL, 0) == 0 && a && as == 0x5000);
+    VirtualFree(a, 0, MEM_RELEASE);
+    req.Lowest = (void *)0x200000000ull; req.Highest = (void *)0x3FFFFFFFFull; req.Alignment = 0x200000;
+    if (sizeof(void *) == 4) { req.Lowest = (void *)0x20000000; req.Highest = (void *)0x3FFFFFFF; }
+    a = pVirtualAlloc2(NULL, NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ep, 1);
+    CHECK(a && !((ULONG_PTR)a & 0x1FFFFF) && a >= req.Lowest && (char *)a + 0x10000 - 1 <= (char *)req.Highest);
+    if (a) { *(int *)a = 5; VirtualFree(a, 0, MEM_RELEASE); }
+    req.Highest = (void *)0x12345; a = (void *)1;
+    CHECK(pVirtualAlloc2(NULL, NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &ep, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);   /* Highest must end a 64 KiB unit */
+    ep.Type = 77;
+    CHECK(pVirtualAlloc2(NULL, NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &ep, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    a = NULL; as = 0x1000;
+    CHECK(pNtAllocateVirtualMemoryEx(self, &a, &as, 0, PAGE_READWRITE, NULL, 0) == ST_INVALID_PARAMETER);
+    CHECK(pNtAllocateVirtualMemoryEx(self, NULL, &as, MEM_COMMIT, PAGE_READWRITE, NULL, 0) == (NTSTATUS)0xC0000005);
+
+    /* VirtualLock / VirtualUnlock: committed pages, mlock; unlocking unlocked pages fails */
+    a = VirtualAlloc(NULL, 0x3000, MEM_RESERVE, PAGE_READWRITE);
+    VirtualAlloc(a, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+    CHECK(VirtualLock(a, 0x1000));
+    CHECK(VirtualUnlock(a, 0x1000));
+    CHECK(!VirtualUnlock(a, 0x1000) && GetLastError() == 158 /* ERROR_NOT_LOCKED */);
+    SetLastError(0);
+    CHECK(!VirtualLock((char *)a + 0x1000, 0x1000) && GetLastError() == ERROR_INVALID_ADDRESS);   /* reserved only */
+    void *lb = a; SIZE_T ls = 0x10;
+    CHECK(pNtLockVirtualMemory(self, &lb, &ls, 1) == 0 && lb == a && ls == 0x1000);
+    CHECK(pNtUnlockVirtualMemory(self, &lb, &ls, 1) == 0);
+    CHECK(pNtLockVirtualMemory(self, &lb, &ls, 2) == (NTSTATUS)0xC0000061);               /* MAP_SYSTEM: STATUS_PRIVILEGE_NOT_HELD */
+    CHECK(pNtLockVirtualMemory(self, &lb, &ls, 4) == ST_INVALID_PARAMETER);
+    VirtualFree(a, 0, MEM_RELEASE);
+    (void)st;
+}
+
 static void test_sync_objects(void)
 {
     NTF(NTSTATUS, NtCreateEvent, HANDLE *, ACCESS_MASK, OA *, int, BOOLEAN);
@@ -729,6 +877,7 @@ int main(void)
 
     test_sync_objects();
     test_sysinfo();
+    test_sections();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

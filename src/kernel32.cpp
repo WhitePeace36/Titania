@@ -58,25 +58,35 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
         { 0xC0000004, 24 },   /* INFO_LENGTH_MISMATCH -> BAD_LENGTH */
         { 0xC0000005, 998 },  /* ACCESS_VIOLATION -> NOACCESS */
         { 0xC0000008, 6 },    /* INVALID_HANDLE */
+        { 0xC000000B, 87 }, /* INVALID_CID -> INVALID_PARAMETER */
         { 0xC000000D, 87 },   /* INVALID_PARAMETER */
         { 0xC000000E, 2 },    /* NO_SUCH_DEVICE -> FILE_NOT_FOUND */
         { 0xC000000F, 2 },    /* NO_SUCH_FILE -> FILE_NOT_FOUND */
         { 0xC0000010, 1 },    /* INVALID_DEVICE_REQUEST -> INVALID_FUNCTION */
         { 0xC0000011, 38 },   /* END_OF_FILE -> HANDLE_EOF */
         { 0xC0000017, 8 },    /* NO_MEMORY -> NOT_ENOUGH_MEMORY */
+        { 0xC0000018, 487 }, /* CONFLICTING_ADDRESSES -> INVALID_ADDRESS */
+        { 0xC0000019, 487 }, /* NOT_MAPPED_VIEW -> INVALID_ADDRESS */
+        { 0xC000001A, 87 }, /* UNABLE_TO_FREE_VM -> INVALID_PARAMETER */
+        { 0xC000001F, 5 }, /* INVALID_VIEW_SIZE -> ACCESS_DENIED */
         { 0xC0000022, 5 },    /* ACCESS_DENIED */
         { 0xC0000023, 122 },  /* BUFFER_TOO_SMALL -> INSUFFICIENT_BUFFER */
         { 0xC0000024, 6 },    /* OBJECT_TYPE_MISMATCH -> INVALID_HANDLE */
+        { 0xC000002A, 158 }, /* NOT_LOCKED */
+        { 0xC000002D, 487 }, /* NOT_COMMITTED -> INVALID_ADDRESS */
         { 0xC0000033, 123 },  /* OBJECT_NAME_INVALID -> INVALID_NAME */
         { 0xC0000034, 2 },    /* OBJECT_NAME_NOT_FOUND -> FILE_NOT_FOUND */
         { 0xC0000035, 183 },  /* OBJECT_NAME_COLLISION -> ALREADY_EXISTS */
         { 0xC0000039, 161 },  /* OBJECT_PATH_INVALID -> BAD_PATHNAME */
         { 0xC000003A, 3 },    /* OBJECT_PATH_NOT_FOUND -> PATH_NOT_FOUND */
         { 0xC000003B, 161 },  /* OBJECT_PATH_SYNTAX_BAD -> BAD_PATHNAME */
+        { 0xC0000040, 8 }, /* SECTION_TOO_BIG -> NOT_ENOUGH_MEMORY */
         { 0xC0000043, 32 },   /* SHARING_VIOLATION */
         { 0xC0000044, 1816 }, /* QUOTA_EXCEEDED -> NOT_ENOUGH_QUOTA */
+        { 0xC0000045, 87 }, /* INVALID_PAGE_PROTECTION -> INVALID_PARAMETER */
         { 0xC0000046, 288 },  /* MUTANT_NOT_OWNED -> NOT_OWNER */
         { 0xC0000047, 298 },  /* SEMAPHORE_LIMIT_EXCEEDED -> TOO_MANY_POSTS */
+        { 0xC000004E, 87 }, /* SECTION_PROTECTION -> INVALID_PARAMETER */
         { 0xC0000054, 33 },   /* FILE_LOCK_CONFLICT -> LOCK_VIOLATION */
         { 0xC0000055, 33 },   /* LOCK_NOT_GRANTED -> LOCK_VIOLATION */
         { 0xC0000056, 5 },    /* DELETE_PENDING -> ACCESS_DENIED */
@@ -86,6 +96,7 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
         { 0xC0000073, 1332 }, /* NONE_MAPPED */
         { 0xC000007F, 112 },  /* DISK_FULL */
         { 0xC000009A, 1450 }, /* INSUFFICIENT_RESOURCES -> NO_SYSTEM_RESOURCES */
+        { 0xC00000A1, 1453 }, /* WORKING_SET_QUOTA */
         { 0xC00000AE, 231 },  /* PIPE_BUSY */
         { 0xC00000B0, 233 },  /* PIPE_DISCONNECTED */
         { 0xC00000B1, 232 },  /* PIPE_CLOSING -> NO_DATA */
@@ -98,19 +109,30 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
         { 0xC00000CC, 67 },   /* BAD_NETWORK_NAME */
         { 0xC00000D4, 17 },   /* NOT_SAME_DEVICE */
         { 0xC00000D9, 232 },  /* PIPE_EMPTY -> NO_DATA */
+        { 0xC00000EF, 87 }, /* INVALID_PARAMETER_1 */
+        { 0xC00000F0, 87 }, /* INVALID_PARAMETER_2 */
+        { 0xC00000F1, 87 }, /* INVALID_PARAMETER_3 */
+        { 0xC00000F2, 87 }, /* INVALID_PARAMETER_4 */
+        { 0xC00000F3, 87 }, /* INVALID_PARAMETER_5 */
+        { 0xC00000F4, 87 }, /* INVALID_PARAMETER_6 */
+        { 0xC00000F5, 87 }, /* INVALID_PARAMETER_7 */
+        { 0xC00000F6, 87 }, /* INVALID_PARAMETER_8 */
         { 0xC00000FD, 1001 }, /* STACK_OVERFLOW */
         { 0xC0000101, 145 },  /* DIRECTORY_NOT_EMPTY -> DIR_NOT_EMPTY */
         { 0xC0000103, 267 },  /* NOT_A_DIRECTORY -> DIRECTORY */
+        { 0xC000011E, 1006 }, /* MAPPED_FILE_SIZE_ZERO -> FILE_INVALID */
         { 0xC0000120, 995 },  /* CANCELLED -> OPERATION_ABORTED */
         { 0xC0000121, 5 },    /* CANNOT_DELETE -> ACCESS_DENIED */
         { 0xC0000135, 126 },  /* DLL_NOT_FOUND -> MOD_NOT_FOUND */
         { 0xC0000139, 127 },  /* ENTRYPOINT_NOT_FOUND -> PROC_NOT_FOUND */
+        { 0xC0000141, 487 }, /* INVALID_ADDRESS */
         { 0xC000014B, 109 },  /* PIPE_BROKEN -> BROKEN_PIPE */
         { 0xC0000184, 31 },   /* INVALID_DEVICE_STATE -> GEN_FAILURE */
         { 0xC0000194, 1131 }, /* POSSIBLE_DEADLOCK */
         { 0xC000020A, 52 },   /* ADDRESS_ALREADY_EXISTS -> DUP_NAME */
         { 0xC000020C, 64 },   /* CONNECTION_DISCONNECTED -> NETNAME_DELETED */
         { 0xC000020D, 64 },   /* CONNECTION_RESET -> NETNAME_DELETED */
+        { 0xC0000220, 1132 }, /* MAPPED_ALIGNMENT */
         { 0xC0000225, 1168 }, /* NOT_FOUND */
         { 0xC0000236, 1225 }, /* CONNECTION_REFUSED */
         { 0xC000023A, 1229 }, /* CONNECTION_INVALID */
@@ -303,7 +325,6 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
     return res;
 }
 static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr) { (void)p; return tt_VirtualAlloc(a, s, t, pr); }
-static WINAPI void *tt_VirtualAlloc2(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr, void *ext, ULONG n) { (void)p; (void)ext; (void)n; return tt_VirtualAlloc(a, s, t, pr); }
 
 static WINAPI BOOL tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 {
@@ -432,8 +453,6 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
     return sizeof *mbi;
 }
 static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l) { (void)p; return tt_VirtualQuery(a, m, l); }
-static WINAPI BOOL tt_VirtualLock(void *a, SIZE_T s) { (void)a; (void)s; return TRUE; }
-static WINAPI BOOL tt_VirtualUnlock(void *a, SIZE_T s) { (void)a; (void)s; return TRUE; }
 static WINAPI BOOL tt_FlushInstructionCache(HANDLE p, const void *a, SIZE_T s) { (void)p; (void)a; (void)s; return TRUE; }
 static WINAPI void tt_FlushProcessWriteBuffers(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); syscall(SYS_membarrier, 1 << 1 /* PRIVATE_EXPEDITED */, 0, 0); }
 static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
@@ -1529,9 +1548,8 @@ static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return syscall(SYS_getr
 
 TT_EXPORTS("kernel32", k32misc,
     TT_X(GetLastError), TT_X(SetLastError), TT_X(RestoreLastError), TT_X(SetErrorMode), TT_X(GetErrorMode), TT_X(GetThreadErrorMode), TT_X(SetThreadErrorMode), TT_X(RtlNtStatusToDosError),
-    TT_X(VirtualAlloc), TT_X(VirtualAllocEx), TT_X(VirtualAlloc2), TT_X(VirtualFree), TT_X(VirtualFreeEx),
-    TT_X(VirtualProtect), TT_X(VirtualProtectEx), TT_X(VirtualQuery), TT_X(VirtualQueryEx), TT_X(VirtualLock), TT_X(VirtualUnlock),
-    TT_X(FlushInstructionCache), TT_X(FlushProcessWriteBuffers), TT_X(GetLargePageMinimum),
+    TT_X(VirtualAlloc), TT_X(VirtualAllocEx), TT_X(VirtualFree), TT_X(VirtualFreeEx),
+    TT_X(VirtualProtect), TT_X(VirtualProtectEx), TT_X(VirtualQuery), TT_X(VirtualQueryEx), TT_X(FlushInstructionCache), TT_X(FlushProcessWriteBuffers), TT_X(GetLargePageMinimum),
     TT_X(GetProcessHeap), TT_X(HeapCreate), TT_X(HeapDestroy), TT_X(HeapAlloc), TT_X(HeapFree), TT_X(HeapSize), TT_X(HeapReAlloc),
     TT_X(HeapValidate), TT_X(HeapSetInformation), TT_X(HeapCompact), TT_X(GetProcessHeaps), TT_X(HeapLock), TT_X(HeapUnlock),
     TT_X(RtlAllocateHeap), TT_X(RtlFreeHeap), TT_X(RtlReAllocateHeap), TT_X(RtlSizeHeap),

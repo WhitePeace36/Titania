@@ -170,6 +170,9 @@ struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~Kee
 
 } // namespace
 
+/* for the other Nt object files (ntdll_vm.cpp): the kernel32 name of an OBJECT_ATTRIBUTES */
+NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name) { return object_name((const OA *)oa, out, need_name); }
+
 /* ================================================================== directories */
 
 static void dir_destroy(void *) {}
