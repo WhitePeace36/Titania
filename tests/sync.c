@@ -312,6 +312,37 @@ static void test_wait_all_dup_semaphore(void)
     CloseHandle(s);
 }
 
+/* bug: the thread whose signal completed a wait-all published the result and only then released
+ * the other objects' locks (and read the waiter's wait block): the woken waiter could close the
+ * handles, freeing those objects under it (a crash in wake_all_try at thread exit). Threads that
+ * exit at once, a wait-all on them, then closing the handles at once. */
+static DWORD WINAPI set_events_rev(void *p) { HANDLE *ev = p; for (int i = 3; i >= 0; i--) SetEvent(ev[i]); return 0; }
+static DWORD WINAPI exit_seven(void *p) { WaitForSingleObject(p, INFINITE); return 7; }
+static void test_wait_all_close_race(void)
+{
+    enum { N = 4 };
+    for (int round = 0; round < 400; round++) {
+        HANDLE th[N], go = CreateEventW(NULL, TRUE, FALSE, NULL);
+        for (int i = 0; i < N; i++) th[i] = CreateThread(NULL, 0, exit_seven, go, 0, NULL);
+        Sleep(round & 1);
+        SetEvent(go);   /* they exit together while the wait is queued */
+        CHECK(WaitForMultipleObjects(N, th, TRUE, 5000) == WAIT_OBJECT_0);
+        CloseHandle(go);
+        DWORD code = 0;
+        CHECK(GetExitCodeThread(th[N - 1], &code) && code == 7);
+        for (int i = 0; i < N; i++) CloseHandle(th[i]);
+    }
+    /* the same with events set by a thread while the waiter closes them right after its wait */
+    for (int round = 0; round < 400; round++) {
+        HANDLE ev[N];
+        for (int i = 0; i < N; i++) ev[i] = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE t = CreateThread(NULL, 0, set_events_rev, ev, 0, NULL);
+        CHECK(WaitForMultipleObjects(N, ev, TRUE, 5000) == WAIT_OBJECT_0);
+        WaitForSingleObject(t, 5000); CloseHandle(t);
+        for (int i = 0; i < N; i++) CloseHandle(ev[i]);
+    }
+}
+
 /* ------------------------------------------------------------------ SignalObjectAndWait */
 
 static HANDLE g_ready, g_pulse;
@@ -1107,6 +1138,7 @@ int main(int argc, char **argv)
     test_wait_single();
     test_wait_multiple();
     test_wait_all_dup_semaphore();
+    test_wait_all_close_race();
     test_signal_and_wait();
     test_apcs();
     test_timers();

@@ -640,9 +640,14 @@ static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
 /* a wait-all waiter, seen from one of its objects (o, locked with its page) */
 static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_object *o)
 {
+    /* q, its objs array and the other objects belong to the waiter: once the result is published
+     * it may return, close the handles and free the objects, so everything of q is read and every
+     * other lock released before the store, and only the never-freed tt_thread is touched after it */
     tt_object **objs = q->objs;
+    tt_thread *th = q->thread;
     DWORD n = q->count, i, k;
     bool ok = true;
+    int result = Q_PENDING;
     for (i = 0; i < n; i++) {
         if (objs[i] == o) continue;
         if (!trylk(&objs[i]->lock)) { ok = false; break; }
@@ -652,18 +657,17 @@ static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_objec
         bool all = true, ab = false;
         for (k = 0; k < n && all; k++) { all = obj_signaled(objs[k], q->tid); ab |= obj_abandoned(objs[k]); }
         if (all && q_claim(q, Q_CLAIMING)) {
-            for (k = 0; k < n; k++) { satisfy(objs[k], q->tid, q->thread); q_unlink_held(q, objs[k], k); }
-            __atomic_store_n(&q->signaled, ab ? Q_ABANDONED : 0, __ATOMIC_RELEASE);
-            wake_deferred(q->thread);
+            for (k = 0; k < n; k++) { satisfy(objs[k], q->tid, th); q_unlink_held(q, objs[k], k); }
+            result = ab ? Q_ABANDONED : 0;
         }
-    } else {
-        wake_deferred(q->thread);   /* contended: it retries under its own ordered locking */
     }
     for (k = 0; k < i; k++) {
         if (objs[k] == o) continue;
-        if (objs[k]->sh && objs[k] != o) ms_page_unlock(objs[k]);
+        if (objs[k]->sh) ms_page_unlock(objs[k]);
         unlk(&objs[k]->lock);
     }
+    if (result != Q_PENDING) __atomic_store_n(&q->signaled, result, __ATOMIC_RELEASE);
+    if (result != Q_PENDING || !ok) wake_deferred(th);   /* !ok: contended, it retries under its own ordered locking */
 }
 
 /* o (and its page) locked: hand it to its waiters, oldest first */
@@ -676,10 +680,11 @@ static WINAPI void wake_locked(tt_object *o)
         if (q->all) wake_all_try(q, o);
         else if (obj_signaled(o, q->tid) && q_claim(q, Q_CLAIMING)) {
             int v = e->index | (obj_abandoned(o) ? Q_ABANDONED : 0);
-            satisfy(o, q->tid, q->thread);
+            tt_thread *th = q->thread;   /* q is the waiter's: not touched after the store (see wake_all_try) */
+            satisfy(o, q->tid, th);
             entry_unlink(o, e);
             __atomic_store_n(&q->signaled, v, __ATOMIC_RELEASE);
-            wake_deferred(q->thread);
+            wake_deferred(th);
         }
         if (!obj_has_more(o)) break;
     }
