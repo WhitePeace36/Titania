@@ -109,7 +109,7 @@ static void test_wavein(void)
     printf("waveIn: 1 kHz energy ratio %.2f\n", r);
     CHECK(r > 0.8);
     t.wType = TIME_MS;
-    CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.u.ms >= 200);
+    CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.wType == TIME_BYTES && t.u.cb >= 6400);   /* TIME_MS comes back in bytes */
     t.wType = TIME_SAMPLES;
     CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.u.sample >= 3200);
     /* stop: the buffer being filled comes back with what it has, the empty one stays queued */
@@ -198,8 +198,14 @@ static void test_extensible(void)
     float p = play_peak(&x.Format, f, sizeof f);
     printf("winmm: float extensible peak %.3f\n", p);
     CHECK(fabsf(p - 0.5f) < 0.02f);
-    WAVEFORMATEX w6 = { WAVE_FORMAT_PCM, 6, 48000, 48000 * 12, 12, 16, 0 };   /* plain PCM, 5.1 */
-    p = play_peak(&w6, s6, sizeof s6);
+    /* 5.1 needs WAVE_FORMAT_EXTENSIBLE (plain PCM with more than two channels: WAVERR_BADFORMAT, Windows) */
+    WAVEFORMATEX w6 = { WAVE_FORMAT_PCM, 6, 48000, 48000 * 12, 12, 16, 0 };
+    HWAVEOUT h6 = (HWAVEOUT)1;
+    CHECK(waveOutOpen(&h6, WAVE_MAPPER, &w6, 0, 0, CALLBACK_NULL) == WAVERR_BADFORMAT && h6 == NULL);   /* bug: handle not cleared */
+    WAVEFORMATEXTENSIBLE x6 = { { WAVE_FORMAT_EXTENSIBLE, 6, 48000, 48000 * 12, 12, 16, 22 }, { 16 }, 0x3F };
+    static const GUID sub_pcm = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    x6.SubFormat = sub_pcm;
+    p = play_peak(&x6.Format, s6, sizeof s6);
     printf("winmm: 6-channel PCM peak %.3f\n", p);
     CHECK(fabsf(p - 0.5f) < 0.02f);
 }
@@ -242,6 +248,18 @@ int main(void)
     CHECK(waveOutPrepareHeader(h, NULL, sizeof a) == MMSYSERR_INVALPARAM);
     CHECK(waveOutPrepareHeader(h, &a, 4) == MMSYSERR_INVALPARAM);
     CHECK(waveOutWrite(h, &a, sizeof a) == WAVERR_UNPREPARED);
+    /* stale flags: Prepare makes them WHDR_PREPARED, a prepared header is left alone, and Unprepare of
+     * an unprepared header succeeds (Wine's Windows-verified wave.c; bug: WAVERR_STILLPLAYING) */
+    a.dwFlags = WHDR_DONE | WHDR_INQUEUE;
+    CHECK(waveOutPrepareHeader(h, &a, sizeof a) == MMSYSERR_NOERROR && a.dwFlags == WHDR_PREPARED);
+    a.dwFlags |= WHDR_INQUEUE;
+    CHECK(waveOutPrepareHeader(h, &a, sizeof a) == MMSYSERR_NOERROR && a.dwFlags == (WHDR_PREPARED | WHDR_INQUEUE));
+    a.dwFlags = WHDR_DONE;
+    CHECK(waveOutUnprepareHeader(h, &a, sizeof a) == MMSYSERR_NOERROR && a.dwFlags == WHDR_DONE);
+    a.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP | WHDR_DONE;   /* loop flags set before Prepare stay */
+    CHECK(waveOutPrepareHeader(h, &a, sizeof a) == MMSYSERR_NOERROR && a.dwFlags == (WHDR_PREPARED | WHDR_BEGINLOOP | WHDR_ENDLOOP));
+    CHECK(waveOutUnprepareHeader(h, &a, sizeof a) == MMSYSERR_NOERROR);
+    a.dwFlags = 0;
     CHECK(waveOutPrepareHeader(h, &a, sizeof a) == MMSYSERR_NOERROR && (a.dwFlags & WHDR_PREPARED));
     CHECK(waveOutPrepareHeader(h, &b, sizeof b) == MMSYSERR_NOERROR);
     CHECK(waveOutWrite(h, &a, sizeof a) == MMSYSERR_NOERROR && (a.dwFlags & WHDR_INQUEUE));
@@ -257,8 +275,9 @@ int main(void)
     CHECK(waveOutGetPosition((HWAVEOUT)(ULONG_PTR)0xdead0, &t, sizeof t) == MMSYSERR_INVALHANDLE);
     CHECK(waveOutGetPosition(h, NULL, sizeof t) == MMSYSERR_INVALPARAM);
     CHECK(waveOutGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.wType == TIME_BYTES && t.u.cb == 800);
-    t.wType = TIME_MS;
-    CHECK(waveOutGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.u.ms == 100);
+    t.wType = TIME_MS;   /* answered in bytes too (Windows; Wine's wave.c check_position) */
+    CHECK(waveOutGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.wType == TIME_BYTES && t.u.cb == 800);
+    CHECK(waveOutGetPosition(h, &t, sizeof t - 1) == MMSYSERR_ERROR);   /* bug: MMSYSERR_INVALPARAM */
     t.wType = TIME_SMPTE;                                                                    /* unsupported: answered in bytes */
     CHECK(waveOutGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.wType == TIME_BYTES && t.u.cb == 800);
 

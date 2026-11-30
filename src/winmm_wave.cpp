@@ -265,16 +265,66 @@ void wasapi_format(const WAVEFORMATEX_ *f, WFX_EXT *x)
     }
 }
 
-bool valid_format(const WAVEFORMATEX_ *f)
+/* Prepare, as Windows does it (Wine's Windows-verified wave.c): a prepared header is left alone;
+ * otherwise WHDR_DONE/WHDR_INQUEUE the application left are cleared and it is prepared (bug: a stale
+ * WHDR_INQUEUE failed with WAVERR_STILLPLAYING) */
+MMRESULT prepare(WAVEHDR_ *hdr)
 {
-    WORD tag = f->wFormatTag;
-    if (tag == 0xFFFE) { if (f->cbSize < 22) return false; tag = 1; }        /* extensible: audio.cpp validates the subformat */
-    if (tag != 1 && tag != 3) return false;
-    if (!f->nChannels || f->nChannels > 8 || f->nSamplesPerSec < 1000 || f->nSamplesPerSec > 384000) return false;
-    if (tag == 1 && f->wBitsPerSample != 8 && f->wBitsPerSample != 16 && f->wBitsPerSample != 24 && f->wBitsPerSample != 32) return false;
-    if (tag == 3 && f->wBitsPerSample != 32) return false;
-    return f->nBlockAlign == f->nChannels * f->wBitsPerSample / 8;
+    if (!(hdr->dwFlags & WHDR_PREPARED)) hdr->dwFlags = (hdr->dwFlags & ~(WHDR_DONE | WHDR_INQUEUE)) | WHDR_PREPARED;   /* loop flags stay */
+    return MMSYSERR_NOERROR;
 }
+/* waveOut/waveInGetPosition: a short MMTIME is MMSYSERR_ERROR, and TIME_MS is answered in
+ * TIME_BYTES like every other type but samples (Windows; bug: MMSYSERR_INVALPARAM, and milliseconds) */
+MMRESULT fill_position(MMTIME_ *t, UINT size, uint64_t bytes, const WAVEFORMATEX_ &f)
+{
+    if (!t) return MMSYSERR_INVALPARAM;
+    if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
+    if (t->wType == 2) t->u.sample = (DWORD)(bytes / f.nBlockAlign);   /* TIME_SAMPLES */
+    else { t->wType = 4; t->u.cb = (DWORD)bytes; }                     /* TIME_BYTES */
+    return MMSYSERR_NOERROR;
+}
+
+/* waveOutOpen/waveInOpen's verdict on a format, as Windows gives it (the validate_fmt of Wine's
+ * Windows-verified winmm wave.c): WAVERR_BADFORMAT, or MMSYSERR_INVALPARAM for odd sample sizes and a
+ * wrong extensible nAvgBytesPerSec with WAVE_FORMAT_DIRECT. Bug: extensible subformats and valid
+ * bits were not checked here (the open failed later with MMSYSERR_NOTENABLED or played garbage),
+ * and plain 24/16-bit float came back WAVERR_BADFORMAT instead of MMSYSERR_INVALPARAM.
+ * A-law/mu-law through the mapper (Windows converts them with ACM) are not supported yet. */
+MMRESULT check_format(const WAVEFORMATEX_ *f, bool direct)
+{
+    static const GUID pcm = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+    static const GUID flt = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+    WORD bits = f->wBitsPerSample, valid = bits;
+    bool ext = f->wFormatTag == 0xFFFE, is_pcm, is_float;
+    if (ext) {
+        if (f->cbSize < 22) return WAVERR_BADFORMAT;
+        const WFX_EXT *x = (const WFX_EXT *)f;
+        valid = x->valid;
+        is_pcm = x->sub == pcm; is_float = x->sub == flt;
+    } else {
+        is_pcm = f->wFormatTag == 1; is_float = f->wFormatTag == 3;
+        if (!is_pcm && !is_float) return WAVERR_BADFORMAT;
+        if (f->nChannels > 2) return WAVERR_BADFORMAT;
+    }
+    if (!f->nChannels || !f->nSamplesPerSec) return WAVERR_BADFORMAT;
+    if (f->nBlockAlign != f->nChannels * bits / 8) return WAVERR_BADFORMAT;
+    if (ext && f->nAvgBytesPerSec != (DWORD)f->nBlockAlign * f->nSamplesPerSec) return direct ? MMSYSERR_INVALPARAM : WAVERR_BADFORMAT;
+    if (f->nChannels > 18 || f->nSamplesPerSec < 1000 || f->nSamplesPerSec > 384000) return WAVERR_BADFORMAT;   /* beyond any device */
+    if (is_pcm) {
+        if (bits % 8 || !bits) return WAVERR_BADFORMAT;
+        if (bits == 32 && (!valid || valid > bits)) return WAVERR_BADFORMAT;
+        if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return direct ? MMSYSERR_INVALPARAM : WAVERR_BADFORMAT;
+        if (bits == 32 && valid == 24) return MMSYSERR_NOERROR;
+        return valid == bits ? MMSYSERR_NOERROR : WAVERR_BADFORMAT;
+    }
+    if (is_float) {
+        if (bits % 8 || !bits || !valid || valid > bits) return WAVERR_BADFORMAT;
+        if (bits != 32 && bits != 64) return direct ? MMSYSERR_INVALPARAM : WAVERR_BADFORMAT;
+        return bits == 32 && valid == 32 ? MMSYSERR_NOERROR : WAVERR_BADFORMAT;
+    }
+    return WAVERR_BADFORMAT;
+}
+bool valid_format(const WAVEFORMATEX_ *f) { return check_format(f, false) == MMSYSERR_NOERROR; }
 
 /* copy queued data into the endpoint buffer; returns headers that completed (to call back outside the lock) */
 void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
@@ -441,7 +491,8 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
         return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
-    if (!valid_format(fmt)) return WAVERR_BADFORMAT;
+    if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
+    if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (!out) return MMSYSERR_INVALPARAM;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
@@ -501,10 +552,7 @@ static WINAPI MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT siz
 {
     wave_out *w = from_handle(h);
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
-    if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
-    hdr->dwFlags |= WHDR_PREPARED;
-    hdr->dwFlags &= ~WHDR_DONE;
-    return MMSYSERR_NOERROR;
+    return prepare(hdr);
 }
 static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
@@ -576,7 +624,8 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 {
     wave_out *w = from_handle(h);
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!t || size < sizeof(MMTIME_)) return MMSYSERR_INVALPARAM;
+    if (!t) return MMSYSERR_INVALPARAM;
+    if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
     uint64_t bytes;
     {
         std::lock_guard<std::mutex> l(w->lock);
@@ -584,12 +633,7 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
         w->client->GetCurrentPadding(&pad);
         bytes = w->copied_bytes - (uint64_t)pad * w->fmt.nBlockAlign;
     }
-    switch (t->wType) {
-    case 1: t->u.ms = (DWORD)(bytes * 1000 / w->fmt.nAvgBytesPerSec); break;                     /* TIME_MS */
-    case 2: t->u.sample = (DWORD)(bytes / w->fmt.nBlockAlign); break;                            /* TIME_SAMPLES */
-    default: t->wType = 4; t->u.cb = (DWORD)bytes; break;                                        /* TIME_BYTES (also for unsupported types) */
-    }
-    return MMSYSERR_NOERROR;
+    return fill_position(t, size, bytes, w->fmt);
 }
 static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
 {
@@ -777,7 +821,8 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     if (flags & ~(CALLBACK_TYPEMASK | WAVE_FORMAT_QUERY | WAVE_ALLOWSYNC | WAVE_MAPPED | WAVE_FORMAT_DIRECT | 0x10)) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
-    if (!valid_format(fmt)) return WAVERR_BADFORMAT;
+    if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
+    if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (!out) return MMSYSERR_INVALPARAM;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
@@ -838,10 +883,7 @@ static WINAPI MMRESULT tt_waveInPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size
 {
     wave_in *w = in_from_handle(h);
     if (MMRESULT r = in_check_hdr(w, hdr, size)) return r;
-    if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
-    hdr->dwFlags |= WHDR_PREPARED;
-    hdr->dwFlags &= ~WHDR_DONE;
-    return MMSYSERR_NOERROR;
+    return prepare(hdr);
 }
 static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
@@ -911,18 +953,14 @@ static WINAPI MMRESULT tt_waveInGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 {
     wave_in *w = in_from_handle(h);
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!t || size < sizeof(MMTIME_)) return MMSYSERR_INVALPARAM;
+    if (!t) return MMSYSERR_INVALPARAM;
+    if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
     uint64_t bytes;
     {
         std::lock_guard<std::mutex> l(w->lock);
         bytes = w->bytes;
     }
-    switch (t->wType) {
-    case 1: t->u.ms = (DWORD)(bytes * 1000 / w->fmt.nAvgBytesPerSec); break;
-    case 2: t->u.sample = (DWORD)(bytes / w->fmt.nBlockAlign); break;
-    default: t->wType = 4; t->u.cb = (DWORD)bytes; break;
-    }
-    return MMSYSERR_NOERROR;
+    return fill_position(t, size, bytes, w->fmt);
 }
 static WINAPI MMRESULT tt_waveInGetID(HANDLE h, UINT *id)
 {
