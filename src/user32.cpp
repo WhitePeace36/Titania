@@ -964,6 +964,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
     if (focus_hwnd == h) focus_hwnd = NULL;
     if (active_hwnd == h) active_hwnd = NULL;
+    if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h); if (i >= 0 && windows[i] == w) windows[i] = NULL;

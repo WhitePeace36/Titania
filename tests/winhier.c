@@ -195,6 +195,30 @@ static void test_enable(void)
     CHECK(EnableWindow((HWND)(ULONG_PTR)0x1234, TRUE) == FALSE && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
 }
 
+/* DestroyWindow of the capture window releases the capture (Windows clears it with the window; Wine's
+ * server too). Bug: GetCapture kept returning the dead handle, and mouse input went to it */
+static void test_capture_destroyed(void)
+{
+    WNDCLASSA wc = { 0, DefWindowProcA, 0, 0, GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, "WinHierCapture" };
+    RegisterClassA(&wc);
+    HWND w = CreateWindowExA(0, "WinHierCapture", "cap", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    HWND c = CreateWindowExA(0, "WinHierCapture", "child", WS_CHILD | WS_VISIBLE, 0, 0, 20, 20, w, NULL, NULL, NULL);
+    SetCapture(w);
+    CHECK(GetCapture() == w);
+    CHECK(DestroyWindow(w) && GetCapture() == NULL);
+    w = CreateWindowExA(0, "WinHierCapture", "cap", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    c = CreateWindowExA(0, "WinHierCapture", "child", WS_CHILD | WS_VISIBLE, 0, 0, 20, 20, w, NULL, NULL, NULL);
+    SetCapture(c);   /* a child holding it: destroyed with its parent */
+    CHECK(GetCapture() == c);
+    CHECK(DestroyWindow(w) && GetCapture() == NULL);
+    w = CreateWindowExA(0, "WinHierCapture", "cap", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    c = CreateWindowExA(0, "WinHierCapture", "child", WS_CHILD | WS_VISIBLE, 0, 0, 20, 20, w, NULL, NULL, NULL);
+    SetCapture(w);   /* another window going away leaves it alone */
+    CHECK(DestroyWindow(c) && GetCapture() == w);
+    ReleaseCapture();
+    DestroyWindow(w);
+}
+
 int main(void)
 {
     create();
@@ -202,6 +226,7 @@ int main(void)
     test_points();
     test_track();
     test_enable();
+    test_capture_destroyed();
     DestroyWindow(A); DestroyWindow(B); DestroyWindow(M);
     if (!fails) printf("WINHIER OK\n");
     return fails;
