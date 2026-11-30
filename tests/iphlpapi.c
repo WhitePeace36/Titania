@@ -332,6 +332,9 @@ int main(void)
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) lo = a;
     }
     CHECK(adapters > 0 && lo != NULL);
+    /* Windows lists the loopback pseudo-interface after the real adapters (bug: first, so programs
+     * taking the first adapter's address got none) */
+    if (lo && adapters > 1) CHECK(lo->Next == NULL);
     if (lo) {
         int found = 0;
         for (IP_ADAPTER_UNICAST_ADDRESS *u = lo->FirstUnicastAddress; u; u = u->Next) {

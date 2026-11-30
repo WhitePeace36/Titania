@@ -334,6 +334,8 @@ static WINAPI ULONG tt_GetAdaptersAddresses(ULONG family, ULONG flags, void *res
         list.swap(keep);
     }
     if (list.empty()) return ERR_NO_DATA;
+    /* Windows lists the loopback pseudo-interface last */
+    std::stable_partition(list.begin(), list.end(), [](const ifc &i) { return i.iftype != 24; });
     std::vector<sockaddr_storage> dns = dns_servers();
     size_t need = layout_adapters(nullptr, family, flags, list, dns);
     if (!buf || *size < need) { *size = (ULONG)need; return ERR_BUFFER_OVERFLOW; }
