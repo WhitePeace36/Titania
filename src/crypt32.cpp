@@ -125,13 +125,17 @@ context *ctx_addref(context *c)
     if (c && __atomic_add_fetch(&c->ext, 1, __ATOMIC_ACQ_REL) == 1 && c->st) store_addref(c->st);
     return c;
 }
+/* a store's context: the last reference drops under the store lock, so that a concurrent delete or
+ * RESYNC (which free contexts without references, under the same lock) and this release never both
+ * free it (bug: the unlocked decrement let both see "no references") */
 void ctx_release(context *c)
 {
-    if (!c || __atomic_sub_fetch(&c->ext, 1, __ATOMIC_ACQ_REL)) return;
+    if (!c) return;
     store *s = c->st;
-    bool mine;
-    if (s) { tt::ScopedLock l(s->lock); mine = !c->in_store && !c->ext; }
-    else mine = true;
+    if (!s) { if (!__atomic_sub_fetch(&c->ext, 1, __ATOMIC_ACQ_REL)) ctx_free(c); return; }
+    bool last, mine;
+    { tt::ScopedLock l(s->lock); last = !__atomic_sub_fetch(&c->ext, 1, __ATOMIC_ACQ_REL); mine = last && !c->in_store; }
+    if (!last) return;
     if (mine) ctx_free(c);
     store_release(s);
 }
@@ -385,7 +389,10 @@ BOOL store_remove(context *c)
     store *s = c->st;
     if (!s || s == world()) return TRUE;
     if (!c->in_store) {
-        /* a collection's link: delete what it points to */
+        /* a collection's link: delete what it points to, unless the collection (a system store opened
+         * with CERT_STORE_READONLY_FLAG) is read-only (bug: its shared writable physical store let the
+         * delete through) */
+        if (c->link && (s->readonly || (s->flags & OPEN_READONLY))) return fail(E_ACCESSDENIED_);
         if (c->link) return store_remove(c->link);
         return TRUE;
     }
@@ -576,7 +583,8 @@ bool load_pkcs7(store *s, const BYTE *d, size_t n, DWORD *err)
 {
     const unsigned char *p = d;
     PKCS7 *p7 = d2i_PKCS7(NULL, &p, (long)n);
-    if (!p7 || !PKCS7_type_is_signed(p7)) { if (p7) PKCS7_free(p7); *err = E_ASN1_BADTAG; return false; }
+    /* the content is optional: SEQUENCE { signedData OID } alone decodes without d.sign */
+    if (!p7 || !PKCS7_type_is_signed(p7) || !p7->d.sign) { if (p7) PKCS7_free(p7); *err = E_ASN1_BADTAG; return false; }
     STACK_OF(X509) *certs = p7->d.sign->cert;
     STACK_OF(X509_CRL) *crls = p7->d.sign->crl;
     for (int i = 0; certs && i < sk_X509_num(certs); i++) {
@@ -838,7 +846,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     uintptr_t id = (uintptr_t)provider;
     if (id >> 16) {
         static const struct { const char *n; uintptr_t id; } names[] = {
-            { "Msg", 1 }, { "Memory", 2 }, { "File", 3 }, { "Reg", 4 }, { "PKCS7", 5 }, { "Serialized", 6 }, { "Collection", 11 },
+            { "Msg", 1 }, { "Memory", 2 }, { "File", 8 }, { "Reg", 4 }, { "PKCS7", 5 }, { "Serialized", 6 }, { "Collection", 11 },
             { "System", 10 }, { "SystemRegistry", 13 }, { "Physical", 14 }, { "SmartCard", 15 }, { "Ldap", 16 }, { "PKCS12", 17 } };
         uintptr_t m = 0;
         for (auto &n : names) if (!strcasecmp(n.n, provider)) m = n.id;
@@ -861,13 +869,14 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     }
     case 9: case 10: case 12: case 13: {   /* system stores by name */
         if (!para) { *err = E_INVALIDARG_; return nullptr; }
+        /* CERT_SYSTEM_STORE_RELOCATE_FLAG: para is a CERT_SYSTEM_STORE_RELOCATE_PARA, not a name (unsupported) */
+        if (flags & 0x80000000u) { *err = E_INVALIDARG_; return nullptr; }
         std::string name = id == 9 || id == 12 ? std::string((const char *)para) : w2u((const WCHAR *)para);
-        if (flags & 0x8000000 /* CERT_SYSTEM_STORE_RELOCATE_FLAG */) { *err = E_INVALIDARG_; return nullptr; }
         if (loc > LOC_LM_ENT || loc == 3) { *err = E_INVALIDARG_; return nullptr; }
         return system_store(loc, name, flags & ~0x00FF0000u, err);
     }
     case 14: {   /* CERT_STORE_PROV_PHYSICAL_W: "Name\\Physical" */
-        if (!para) { *err = E_INVALIDARG_; return nullptr; }
+        if (!para || (flags & 0x80000000u /* RELOCATE */)) { *err = E_INVALIDARG_; return nullptr; }
         std::string full = w2u((const WCHAR *)para);
         size_t bs = full.find('\\');
         std::string name = full.substr(0, bs), phys = bs == std::string::npos ? ".Default" : full.substr(bs + 1);
@@ -1180,9 +1189,11 @@ BOOL kpi_out(const std::vector<BYTE> &v, void *out, DWORD *len)
 {
     if (v.size() < sizeof(store_kpi)) return fail(E_NOT_FOUND);
     const store_kpi *h = (const store_kpi *)v.data();
+    /* the stored form may come from a serialized store or the registry: only the parameters it holds */
+    DWORD np = h->params && h->params <= v.size() ? (DWORD)std::min<size_t>(h->nparam, (v.size() - h->params) / sizeof(store_kpp)) : 0;
     return fill_out(out, len, [&](packer &pk) {
         KEY_PROV_INFO *k = pk.alloc<KEY_PROV_INFO>();
-        KEY_PROV_PARAM *pp = h->nparam ? pk.alloc<KEY_PROV_PARAM>(h->nparam) : nullptr;
+        KEY_PROV_PARAM *pp = np ? pk.alloc<KEY_PROV_PARAM>(np) : nullptr;
         auto wstr = [&](DWORD off) -> WCHAR * {
             if (!off || off >= v.size()) return nullptr;
             size_t n = 0; const WCHAR *s = (const WCHAR *)(v.data() + off);
@@ -1191,10 +1202,10 @@ BOOL kpi_out(const std::vector<BYTE> &v, void *out, DWORD *len)
             return pk.wstr(w);
         };
         WCHAR *c = wstr(h->container), *p = wstr(h->prov);
-        if (k) { k->pwszContainerName = c; k->pwszProvName = p; k->dwProvType = h->type; k->dwFlags = h->flags; k->cProvParam = h->nparam; k->rgProvParam = pp; k->dwKeySpec = h->keyspec; }
-        const store_kpp *sp = (const store_kpp *)(v.data() + h->params);
-        for (DWORD i = 0; i < h->nparam && h->params + (i + 1) * sizeof(store_kpp) <= v.size(); i++) {
-            BYTE *d = sp[i].cb && sp[i].data + sp[i].cb <= v.size() ? pk.bytes(v.data() + sp[i].data, sp[i].cb) : nullptr;
+        if (k) { k->pwszContainerName = c; k->pwszProvName = p; k->dwProvType = h->type; k->dwFlags = h->flags; k->cProvParam = np; k->rgProvParam = pp; k->dwKeySpec = h->keyspec; }
+        const store_kpp *sp = (const store_kpp *)(v.data() + (np ? h->params : 0));
+        for (DWORD i = 0; i < np; i++) {
+            BYTE *d = sp[i].cb && sp[i].cb <= v.size() && sp[i].data <= v.size() - sp[i].cb ? pk.bytes(v.data() + sp[i].data, sp[i].cb) : nullptr;
             if (pp) pp[i] = { sp[i].param, d, sp[i].cb, sp[i].flags };
         }
         return pk.pos;

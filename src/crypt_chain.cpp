@@ -157,8 +157,7 @@ std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const 
 {
     std::vector<const CERT_CONTEXT *> v;
     typedef const CERT_CONTEXT *(WINAPI *find_t)(void *, DWORD, DWORD, DWORD, const void *, const CERT_CONTEXT *);
-    static find_t find;
-    if (!find) find = api<find_t>("crypt32", "CertFindCertificateInStore");
+    find_t find = api<find_t>("crypt32", "CertFindCertificateInStore");
     for (void *s : stores) {
         if (!s) continue;
         const CERT_CONTEXT *c = nullptr;
@@ -281,7 +280,9 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
     std::vector<DWORD> info(1, 0);
     DWORD chain_err = 0;
     bool cyclic = false, peer = false;
-    if (store_has_cert(e->exclusive_peers ? e->exclusive_peers : e->peers, leaf) && !self_issued(leaf)) peer = true;
+    /* TrustedPeople only with CERT_CHAIN_ENABLE_PEER_TRUST; an engine's exclusive peers always */
+    void *peers = e->exclusive_peers ? e->exclusive_peers : (flags & 0x400) ? e->peers : nullptr;
+    if (peers && store_has_cert(peers, leaf) && !self_issued(leaf)) peer = true;
     while (!peer && path.size() < 20) {
         const CERT_CONTEXT *cur = path.back();
         if (self_signed_status(cur) && sig_ok(cur, cur)) break;
@@ -415,7 +416,8 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
 static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void **out)
 {
     if (!cfg || !out) return fail(E_INVALIDARG_);
-    if (cfg->cbSize != ENGINE_CONFIG_V1 && cfg->cbSize != offsetof(ENGINE_CONFIG, dwExclusiveFlags) + sizeof(DWORD) && cfg->cbSize != sizeof(ENGINE_CONFIG)) {
+    /* the pre-Windows 7, Windows 7 (up to hExclusiveTrustedPeople) and Windows 8 sizes (bug: the Windows 7 size was rejected) */
+    if (cfg->cbSize != ENGINE_CONFIG_V1 && cfg->cbSize != offsetof(ENGINE_CONFIG, dwExclusiveFlags) && cfg->cbSize != sizeof(ENGINE_CONFIG)) {
         *out = nullptr;
         return fail(E_INVALIDARG_);
     }
@@ -461,7 +463,7 @@ constexpr DWORD CERT_E_EXPIRED_ = 0x800B0101, CERT_E_UNTRUSTEDROOT_ = 0x800B0109
                 CERT_E_WRONG_USAGE_ = 0x800B0110, CERT_E_CRITICAL_ = 0x800B0105, TRUST_E_CERT_SIGNATURE_ = 0x80096004, TRUST_E_BASIC_CONSTRAINTS_ = 0x80096019,
                 TRUST_E_EXPLICIT_DISTRUST_ = 0x800B0111, CERT_E_UNTRUSTEDTESTROOT_ = 0x800B010D, CERT_E_REVOKED_ = 0x800B010C, CERT_E_UNTRUSTEDCA_ = 0x800B0112;
 constexpr DWORD F_IGNORE_TIME = 0x7, F_ALLOW_UNKNOWN_CA = 0x10, F_IGNORE_WRONG_USAGE = 0x20, F_IGNORE_END_REV = 0x100, F_IGNORE_CTL_SIGNER_REV = 0x200,
-                F_IGNORE_CA_REV = 0x400, F_IGNORE_ROOT_REV = 0x800, F_IGNORE_CRITICAL = 0x2000, F_IGNORE_BASIC_CONSTRAINTS = 0x80, F_IGNORE_NAME_CONSTRAINTS = 0x1000,
+                F_IGNORE_CA_REV = 0x400, F_IGNORE_ROOT_REV = 0x800, F_IGNORE_CRITICAL = 0x2000, F_IGNORE_BASIC_CONSTRAINTS = 0x8 /* bug: was 0x80, IGNORE_INVALID_POLICY */,
                 F_IGNORE_EXPLICIT_DISTRUST = 0x10000;
 bool find_err(const CHAIN *c, DWORD bit, LONG *ci, LONG *ei)
 {
@@ -543,10 +545,18 @@ bool name_matches(const CERT_CONTEXT *c, const std::string &host)
     if (!san) san = find_ext(c->pCertInfo, "2.5.29.7");
     if (san) {
         ALT_INFO *a = decode_ext<ALT_INFO>(san, 12);
+        /* dNSNames with a NUL byte never match (bug: "good.com\0.evil.com" matched good.com: the decoded
+         * string ends at the NUL); the raw GeneralNames in the decoded entries' order */
+        std::vector<bool> nul;
+        tlv seq, g; DWORD err;
+        if (a && der_read(san->Value.pbData, san->Value.cbData, seq, &err)) {
+            der_reader r(seq.v, seq.len);
+            while (r.more() && r.next(g)) nul.push_back(g.tag == 0x82 && memchr(g.v, 0, g.len));
+        }
         bool m = false;
         for (DWORD i = 0; a && i < a->cAltEntry && !m; i++) {
             const ALT_ENTRY &en = a->rgAltEntry[i];
-            if (en.dwAltNameChoice == 3 && !is_ip) m = dns_match(w2u(en.pwsz), host);
+            if (en.dwAltNameChoice == 3 && !is_ip) m = (i >= nul.size() || !nul[i]) && dns_match(w2u(en.pwsz), host);
             else if (en.dwAltNameChoice == 8 && is_ip) m = en.blob.cbData == ipn && !memcmp(en.blob.pbData, ip, ipn);
         }
         if (a) tt_heap_free(a);
@@ -560,7 +570,11 @@ bool name_matches(const CERT_CONTEXT *c, const std::string &host)
     for (DWORD i = 0; i < ni->cRDN && !m; i++)
         for (DWORD k = 0; k < ni->rgRDN[i].cRDNAttr && !m; k++)
             if (!strcmp(ni->rgRDN[i].rgRDNAttr[k].pszObjId, "2.5.4.3")) {
-                std::string cn = w2u((const WCHAR *)ni->rgRDN[i].rgRDNAttr[k].Value.pbData);
+                const BLOB &v = ni->rgRDN[i].rgRDNAttr[k].Value;   /* UTF-16 of cbData bytes: a NUL inside never matches */
+                const WCHAR *w = (const WCHAR *)v.pbData; size_t wl = 0;
+                while (wl < v.cbData / 2 && w[wl]) wl++;
+                if (wl != v.cbData / 2) continue;
+                std::string cn = w2u(w);
                 m = is_ip ? cn == host : dns_match(cn, host);
             }
     tt_heap_free(ni);
@@ -685,7 +699,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
         cert_free(start);
         if (!c) return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND);
     }
-    void *eng = flags & 0x8000 /* CERT_CHAIN_FIND_BY_ISSUER_LOCAL_MACHINE_FLAG */ ? (void *)1 : nullptr;
+    void *eng = flags & 0x8 /* CERT_CHAIN_FIND_BY_ISSUER_LOCAL_MACHINE_FLAG (bug: tested 0x8000, CACHE_ONLY) */ ? (void *)1 : nullptr;
     while ((c = en(s, c))) {
         std::vector<BYTE> v;
         bool key = cert_get_prop(c, 2, v) || cert_get_prop(c, 5, v) || cert_get_prop(c, 78, v);
@@ -695,7 +709,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
         char *usage = (char *)p->pszUsageIdentifier;
         if (usage) { cp.RequestedUsage.Usage.cUsageIdentifier = 1; cp.RequestedUsage.Usage.rgpszUsageIdentifier = &usage; }
         const CHAIN *ch = nullptr;
-        DWORD cflags = flags & 0x8000 ? 8 : 0;
+        DWORD cflags = flags & 0x8 ? 8 : 0;
         if (!tt_CertGetCertificateChain(eng, c, nullptr, s, &cp, cflags, nullptr, &ch)) continue;
         bool ok = !(usage && (ch->TrustStatus.dwErrorStatus & T_NOT_VALID_FOR_USAGE));
         DWORD ci = 0, ei = 0;
@@ -710,7 +724,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
             if (!ok && (flags & 1 /* COMPARE_KEY_FLAG */)) ok = false;
         }
         if (ok && p->pfnFindCallback) ok = p->pfnFindCallback(c, p->pvFindArg) != FALSE;
-        if (ok && (flags & 0x2000 /* CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_FLAG */) == 0 && (ch->TrustStatus.dwErrorStatus & (T_NOT_SIGNATURE_VALID))) ok = false;
+        if (ok && (flags & 0x8000 /* CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_FLAG (bug: was 0x2000) */) == 0 && (ch->TrustStatus.dwErrorStatus & (T_NOT_SIGNATURE_VALID))) ok = false;
         if (ok) {
             if (p->cbSize >= sizeof(FIND_BY_ISSUER)) { if (p->pdwIssuerChainIndex) *p->pdwIssuerChainIndex = ci; if (p->pdwIssuerElementIndex) *p->pdwIssuerElementIndex = ei; }
             cert_free(c);

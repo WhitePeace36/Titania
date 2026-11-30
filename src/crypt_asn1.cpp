@@ -857,7 +857,6 @@ DEC(dec_signer_info)
     if (!r.expect(T_SEQ, x) || !d_algid(c, x, s ? &s->HashEncryptionAlgorithm : nullptr)) return c.fail(r.err);
     if (!r.expect(T_OCTETS, x)) return c.fail(r.err);
     d_octets(c, x, s ? &s->EncryptedHash : nullptr);
-    if (s && s->EncryptedHash.pbData) std::reverse(s->EncryptedHash.pbData, s->EncryptedHash.pbData + s->EncryptedHash.cbData);
     return d_signer_attrs(c, r, 0xA1, s ? &s->UnauthAttrs : nullptr);
 }
 DEC(dec_cms_signer_info)
@@ -876,7 +875,6 @@ DEC(dec_cms_signer_info)
     if (!r.expect(T_SEQ, x) || !d_algid(c, x, s ? &s->HashEncryptionAlgorithm : nullptr)) return c.fail(r.err);
     if (!r.expect(T_OCTETS, x)) return c.fail(r.err);
     d_octets(c, x, s ? &s->EncryptedHash : nullptr);
-    if (s && s->EncryptedHash.pbData) std::reverse(s->EncryptedHash.pbData, s->EncryptedHash.pbData + s->EncryptedHash.cbData);
     return d_signer_attrs(c, r, 0xA1, s ? &s->UnauthAttrs : nullptr);
 }
 DEC(dec_ecc_sig)
@@ -1482,8 +1480,7 @@ bool e_signer_common(ectx &c, const ALGID &ha, const ATTRS &aa, const ALGID &ea,
     if (!e_algid(c, ha, v, true)) return false;
     if (aa.cAttr && !e_attrs(c, aa.cAttr, aa.rgAttr, v, 0xA0)) return false;
     if (!e_algid(c, ea, v, true)) return false;
-    bytes rev(eh.pbData, eh.pbData + eh.cbData); std::reverse(rev.begin(), rev.end());
-    der_put(v, T_OCTETS, rev);
+    der_put(v, T_OCTETS, eh.pbData, eh.cbData);   /* EncryptedHash is kept as in the DER (unlike certificate signatures) */
     if (ua.cAttr && !e_attrs(c, ua.cAttr, ua.rgAttr, v, 0xA1)) return false;
     return true;
 }
@@ -2212,8 +2209,7 @@ static WINAPI void *tt_CryptMemAlloc(ULONG n) { return tt_local_alloc(n ? n : 1,
 static WINAPI void *tt_CryptMemRealloc(void *p, ULONG n)
 {
     typedef void *(WINAPI *realloc_t)(void *, SIZE_T, UINT);
-    static realloc_t r;
-    if (!r) r = (realloc_t)tt_builtin_lookup("kernel32", "LocalReAlloc");
+    realloc_t r = (realloc_t)tt_builtin_lookup("kernel32", "LocalReAlloc");
     if (!p) return tt_CryptMemAlloc(n);
     return r(p, n ? n : 1, 2 /* LMEM_MOVEABLE */);
 }

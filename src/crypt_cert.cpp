@@ -20,7 +20,14 @@ typedef const CERT_CONTEXT *(WINAPI *enum_cert_t)(void *, const CERT_CONTEXT *);
 typedef const CRL_CONTEXT *(WINAPI *enum_crl_t)(void *, const CRL_CONTEXT *);
 typedef const CTL_CONTEXT *(WINAPI *enum_ctl_t)(void *, const CTL_CONTEXT *);
 typedef BOOL (WINAPI *getprop_t)(const void *, DWORD, void *, DWORD *);
-enum_cert_t enum_certs() { static enum_cert_t f; if (!f) f = api<enum_cert_t>("crypt32", "CertEnumCertificatesInStore"); return f; }
+/* function-local statics are not thread-safe here: cache with atomics */
+enum_cert_t enum_certs()
+{
+    static enum_cert_t f;
+    enum_cert_t p = __atomic_load_n(&f, __ATOMIC_ACQUIRE);
+    if (!p) { p = api<enum_cert_t>("crypt32", "CertEnumCertificatesInStore"); __atomic_store_n(&f, p, __ATOMIC_RELEASE); }
+    return p;
+}
 bool get_prop(const CERT_CONTEXT *c, DWORD id, std::vector<BYTE> &v) { return cert_get_prop(c, id, v); }
 bool blob_eq(const BLOB &a, const BLOB &b) { return a.cbData == b.cbData && (!a.cbData || !memcmp(a.pbData, b.pbData, a.cbData)); }
 const EXT *find_ext(const CERT_INFO *ci, const char *oid)
@@ -762,7 +769,7 @@ static BOOL verify_subject(const CERT_CONTEXT *subject, const CERT_CONTEXT *issu
                 }
                 crl_free(crl);
             }
-        if (!any) *flags = (*flags & ~4u) | 0x10000;   /* CERT_STORE_NO_CRL_FLAG */
+        if (!any) *flags |= 0x10000;   /* CERT_STORE_NO_CRL_FLAG; REVOCATION stays set: not checked */
         else if (!revoked) *flags &= ~4u;
     }
     return TRUE;
@@ -797,8 +804,7 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
 {
     (void)enc;
     if (type > 3) { if (prev) crl_free(prev); return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
-    static enum_crl_t en;
-    if (!en) en = api<enum_crl_t>("crypt32", "CertEnumCRLsInStore");
+    enum_crl_t en = api<enum_crl_t>("crypt32", "CertEnumCRLsInStore");
     const CRL_CONTEXT *c = prev;
     while ((c = en(s, c))) {
         bool m = false;
@@ -824,8 +830,10 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
 }
 static WINAPI const CRL_CONTEXT *tt_CertGetCRLFromStore(void *s, const CERT_CONTEXT *issuer, const CRL_CONTEXT *prev, DWORD *flags)
 {
-    if (!flags || (*flags & ~3u)) { if (prev) crl_free(prev); return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
-    const CRL_CONTEXT *c = tt_CertFindCRLInStore(s, 1, 0, 1, issuer, prev);
+    /* SIGNATURE, TIME_VALIDITY, BASE_CRL (0x100), DELTA_CRL (0x200) */
+    if (!flags || (*flags & ~0x303u)) { if (prev) crl_free(prev); return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    DWORD kind = *flags & 0x300;   /* only one of them: CRLs of that kind (CRL_FIND_ISSUED_BY_BASE/DELTA_FLAG) */
+    const CRL_CONTEXT *c = tt_CertFindCRLInStore(s, 1, kind == 0x100 ? 8 : kind == 0x200 ? 4 : 0, 1, issuer, prev);
     if (!c) return nullptr;
     if ((*flags & 1) && issuer) { DWORD e; if (verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &e)) *flags &= ~1u; }
     if (*flags & 2) { if (tt_CertVerifyCRLTimeValidity(nullptr, c->pCrlInfo) == 0) *flags &= ~2u; }
@@ -892,8 +900,7 @@ static WINAPI BOOL tt_CertVerifyCRLRevocation(DWORD enc, const CERT_INFO *subjec
 static WINAPI const CTL_CONTEXT *tt_CertFindCTLInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CTL_CONTEXT *prev)
 {
     (void)enc; (void)fflags;
-    static enum_ctl_t en;
-    if (!en) en = api<enum_ctl_t>("crypt32", "CertEnumCTLsInStore");
+    enum_ctl_t en = api<enum_ctl_t>("crypt32", "CertEnumCTLsInStore");
     if (type > 5) { if (prev) api<BOOL (WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertFreeCTLContext")(prev); return (const CTL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
     const CTL_CONTEXT *c = prev;
     typedef BOOL (WINAPI *gp_t)(const CTL_CONTEXT *, DWORD, void *, DWORD *);
@@ -921,7 +928,7 @@ static WINAPI const CTL_CONTEXT *tt_CertFindCTLInStore(void *s, DWORD enc, DWORD
         case 4: {   /* SUBJECT: CTL_FIND_SUBJECT_PARA { cbSize, pUsagePara, dwSubjectType, pvSubject } (a CERT_CONTEXT: its SHA-1) */
             struct sp { DWORD cbSize; void *pUsagePara; DWORD dwSubjectType; const void *pvSubject; };
             const sp *p = (const sp *)para;
-            if (p && p->dwSubjectType == 1 /* CTL_CERT_SUBJECT_TYPE */) {
+            if (p && p->dwSubjectType == 2 /* CTL_CERT_SUBJECT_TYPE (bug: tested CTL_ANY_SUBJECT_TYPE, 1) */) {
                 std::vector<BYTE> h;
                 if (cert_get_prop((const CERT_CONTEXT *)p->pvSubject, 3, h))
                     for (DWORD i = 0; i < c->pCtlInfo->cCTLEntry && !m; i++) m = c->pCtlInfo->rgCTLEntry[i].SubjectIdentifier.cbData == h.size() && !memcmp(c->pCtlInfo->rgCTLEntry[i].SubjectIdentifier.pbData, h.data(), h.size());

@@ -211,6 +211,11 @@ static WINAPI LONG tt_NCryptFinalizeKey(ULONG_PTR h, DWORD flags)
     nc_key *k = as_nckey(h);
     if (!k || k->finalized) return NTE_INVALID_HANDLE__;
     if (flags & ~(NCRYPT_SILENT | 0x8 /* NCRYPT_NO_KEY_VALIDATION */ | 0x10000 /* NCRYPT_WRITE_KEY_TO_LEGACY_STORE_FLAG */)) return NTE_BAD_FLAGS__;
+    if (k->k) {   /* imported with NCRYPT_DO_NOT_FINALIZE: the key exists, its properties are set now */
+        k->finalized = true;
+        if (k->k->priv && !nc_persist(k)) return NTE_PERM___;
+        return 0;
+    }
     int bits;
     int kind = alg_kind(k->alg, &bits);
     if (!bits && kind != AK_RSA) {
@@ -370,7 +375,9 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         alg = a;
     }
     nc_key *k = new nc_key();
-    k->alg = alg; k->machine = flags & NCRYPT_MACHINE_KEY; k->finalized = true;
+    /* NCRYPT_DO_NOT_FINALIZE: properties (Export Policy) may follow until NCryptFinalizeKey persists it
+     * (bug: the flag was ignored, so the policy could not be set and finalizing failed) */
+    k->alg = alg; k->machine = flags & NCRYPT_MACHINE_KEY; k->finalized = !(flags & NCRYPT_DO_NOT_FINALIZE);
     k->export_policy = 0;
     k->k = akey_of(pk, alg);
     k->length = (DWORD)EVP_PKEY_get_bits(pk);
@@ -379,7 +386,7 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     if (!k->name.empty()) {
         struct stat st;
         if (!(flags & NCRYPT_OVERWRITE) && !stat(nc_path(k->name, k->machine).c_str(), &st)) { delete k; return NTE_EXISTS___; }
-        if (k->k->priv && !nc_persist(k)) { delete k; return NTE_PERM___; }
+        if (k->finalized && k->k->priv && !nc_persist(k)) { delete k; return NTE_PERM___; }
     }
     nc_register(k);
     *out = (ULONG_PTR)k;

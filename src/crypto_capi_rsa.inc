@@ -296,16 +296,18 @@ static void prov_release(capi_prov *p)
     }
 }
 namespace {
+/* names fit PROV_ENUMALGS(_EX): szName[20], szLongName[40] with the NUL (bug: long names up to 43
+ * bytes overran szLongName and came back without a NUL) */
 struct alg_row { DWORD algid, def, min, max, protocols; const char *name, *longname; };
 const alg_row algs[] = {
-    { 0x6602, 128, 40, 128, 0, "RC2", "RSA Data Security's RC2 block encryption" }, { 0x6801, 128, 40, 128, 0, "RC4", "RSA Data Security's RC4 stream encryption" },
+    { 0x6602, 128, 40, 128, 0, "RC2", "RSA Data Security's RC2" }, { 0x6801, 128, 40, 128, 0, "RC4", "RSA Data Security's RC4" },
     { 0x6601, 56, 56, 56, 0, "DES", "Data Encryption Standard (DES)" }, { 0x6609, 112, 112, 112, 0, "3DES TWO KEY", "Two Key Triple DES" },
     { 0x6603, 168, 168, 168, 0, "3DES", "Three Key Triple DES" }, { 0x8004, 160, 160, 160, 0, "SHA-1", "Secure Hash Algorithm (SHA-1)" },
     { 0x8003, 128, 128, 128, 0, "MD5", "Message Digest 5 (MD5)" }, { 0x800c, 256, 256, 256, 0, "SHA-256", "Secure Hash Algorithm (SHA-256)" },
     { 0x800d, 384, 384, 384, 0, "SHA-384", "Secure Hash Algorithm (SHA-384)" }, { 0x800e, 512, 512, 512, 0, "SHA-512", "Secure Hash Algorithm (SHA-512)" },
     { 0x8009, 0, 0, 0, 0, "HMAC", "Hugo's MAC (HMAC)" }, { 0x2400, 1024, 384, 16384, 0x30, "RSA_SIGN", "RSA Signature" },
-    { 0xA400, 1024, 384, 16384, 0x30, "RSA_KEYX", "RSA Key Exchange" }, { 0x660e, 128, 128, 128, 0, "AES 128", "Advanced Encryption Standard (AES) 128 bit" },
-    { 0x660f, 192, 192, 192, 0, "AES 192", "Advanced Encryption Standard (AES) 192 bit" }, { 0x6610, 256, 256, 256, 0, "AES 256", "Advanced Encryption Standard (AES) 256 bit" },
+    { 0xA400, 1024, 384, 16384, 0x30, "RSA_KEYX", "RSA Key Exchange" }, { 0x660e, 128, 128, 128, 0, "AES 128", "Advanced Encryption Standard (AES-128)" },
+    { 0x660f, 192, 192, 192, 0, "AES 192", "Advanced Encryption Standard (AES-192)" }, { 0x6610, 256, 256, 256, 0, "AES 256", "Advanced Encryption Standard (AES-256)" },
 };
 thread_local size_t enum_alg_pos, enum_cont_pos;
 }

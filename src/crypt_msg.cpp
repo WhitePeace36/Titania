@@ -316,7 +316,9 @@ bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *of
     size_t dd = pe + 24 + (magic == 0x20b ? 112 : 96);
     *dir = dd + 4 * 8;   /* IMAGE_DIRECTORY_ENTRY_SECURITY */
     *off = rd32(f, *dir); *len = rd32(f, *dir + 4);
-    if (!*off || *len < 8 || (size_t)*off + *len > f.size()) return false;
+    /* the table lies after the headers and inside the file (bug: an offset into the headers made the
+     * image hash's ranges wrap; off + len could wrap on 32-bit) */
+    if (*dir + 8 > f.size() || !*off || *len < 8 || *len > f.size() || *off > f.size() - *len || *off < *dir + 8) return false;
     uint32_t wl = rd32(f, *off);
     if (rd16(f, *off + 6) != 2 /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */ || wl < 8 || wl > *len) return false;
     if (sig) sig->assign(f.begin() + *off + 8, f.begin() + *off + wl);
@@ -650,6 +652,7 @@ static WINAPI BOOL tt_CryptMsgGetParam(void *h, DWORD type, DWORD index, void *b
         if ((int)index >= nsig) { tt_set_last_error((DWORD)0x80091008); return FALSE; }
         unsigned char *d = NULL; int dl;
         dl = i2d_PKCS7_SIGNER_INFO(sk_PKCS7_SIGNER_INFO_value(sis, (int)index), &d);
+        if (dl <= 0) { OPENSSL_free(d); return fail(0x80091001 /* CRYPT_E_MSG_ERROR */); }
         std::vector<BYTE> der(d, d + dl); OPENSSL_free(d);
         return ((BOOL (WINAPI *)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, void *, DWORD *))tt_builtin_lookup("crypt32", "CryptDecodeObjectEx"))(
             0x10001, x509_type(501), der.data(), (DWORD)der.size(), 0, nullptr, buf, len);
@@ -1201,6 +1204,7 @@ static BOOL encode_update(crypt_msg *m, const BYTE *d, DWORD n, BOOL final)
         /* the other parameters (signer info, certificates, CryptMsgControl) read the encoded message */
         const unsigned char *p = e->out.data();
         m->p7 = d2i_PKCS7(NULL, &p, (long)e->out.size());
+        m->der = e->out;   /* CMSG_ENCODED_MESSAGE */
         if (m->p7 && e->detached) { m->detached = m->content_done = true; m->content = e->data; }
     }
     e->done = true;

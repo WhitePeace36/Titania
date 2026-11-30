@@ -359,10 +359,15 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
             unsigned char *der = NULL; int l = p8 ? i2d_PKCS8_PRIV_KEY_INFO(p8, &der) : 0;
             PKCS8_PRIV_KEY_INFO_free(p8);
             std::vector<WCHAR> t = u2w("PKCS8_PRIVATEKEY");
+            typedef LONG (WINAPI *set_t)(ULONG_PTR, const WCHAR *, BYTE *, DWORD, DWORD);
+            std::vector<WCHAR> ep = u2w("Export Policy");
+            DWORD pol = exportable ? 3 : 0;   /* CRYPT_EXPORTABLE: NCRYPT_ALLOW_EXPORT | NCRYPT_ALLOW_PLAINTEXT_EXPORT */
             if (l > 0 && !api<open_t>("ncrypt", "NCryptOpenStorageProvider")(&prov, nullptr, 0) &&
-                !api<imp_t>("ncrypt", "NCryptImportKey")(prov, 0, t.data(), nullptr, &nk, der, (DWORD)l, 0)) {
+                !api<imp_t>("ncrypt", "NCryptImportKey")(prov, 0, t.data(), nullptr, &nk, der, (DWORD)l, 0x400 /* NCRYPT_DO_NOT_FINALIZE */) &&
+                !api<set_t>("ncrypt", "NCryptSetProperty")(nk, ep.data(), (BYTE *)&pol, 4, 0) &&
+                !api<LONG (WINAPI *)(ULONG_PTR, DWORD)>("ncrypt", "NCryptFinalizeKey")(nk, 0)) {
                 api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */, 0, &nk);
-            } else ok = FALSE;
+            } else { if (nk) api<ncfree_t>("ncrypt", "NCryptFreeObject")(nk); ok = FALSE; }
             if (der) { OPENSSL_cleanse(der, (size_t)l); OPENSSL_free(der); }
             if (prov) api<ncfree_t>("ncrypt", "NCryptFreeObject")(prov);
         } else if (cng) {
@@ -409,8 +414,8 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
                 if (spec == NCRYPT_KEY_SPEC) {
                     DWORD pol = 0, r = 0;
                     std::vector<WCHAR> pn = u2w("Export Policy");
-                    api<LONG (WINAPI *)(ULONG_PTR, const WCHAR *, BYTE *, DWORD, DWORD *, DWORD)>("ncrypt", "NCryptGetProperty")(h, pn.data(), (BYTE *)&pol, 4, &r, 0);
-                    exportable = pol & 2;
+                    /* NCRYPT_ALLOW_EXPORT_FLAG: the PFX holds the key encrypted (bug: asked for plaintext export) */
+                    exportable = !api<LONG (WINAPI *)(ULONG_PTR, const WCHAR *, BYTE *, DWORD, DWORD *, DWORD)>("ncrypt", "NCryptGetProperty")(h, pn.data(), (BYTE *)&pol, 4, &r, 0) && (pol & 1);
                 } else {
                     ULONG_PTR uk = 0; DWORD perm = 0, pl = 4;
                     exportable = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, ULONG_PTR *)>("advapi32", "CryptGetUserKey")(h, spec, &uk) &&

@@ -13,6 +13,7 @@
 #include <wincrypt.h>
 #include <bcrypt.h>
 #include <ncrypt.h>
+#include <mscat.h>
 #include <wchar.h>
 #include <stdlib.h>
 #ifndef CERT_CERT_PROP_ID
@@ -537,6 +538,12 @@ static void test_memory_store(void)
     CHECK(f && flags == 0); CertFreeCRLContext(f);
     flags = 0x80;
     CHECKERR(CertGetCRLFromStore(s, inter, NULL, &flags), E_INVALIDARG);
+    /* bug: CERT_STORE_BASE_CRL_FLAG / CERT_STORE_DELTA_CRL_FLAG were rejected with E_INVALIDARG */
+    flags = CERT_STORE_BASE_CRL_FLAG;
+    f = CertGetCRLFromStore(s, inter, NULL, &flags);
+    CHECK(f && flags == CERT_STORE_BASE_CRL_FLAG); CertFreeCRLContext(f);
+    flags = CERT_STORE_DELTA_CRL_FLAG;
+    CHECK(CertGetCRLFromStore(s, inter, NULL, &flags) == NULL);   /* the fixture CRL is a base CRL */
     PCCERT_CONTEXT rev = mk(fx_rev_der, sizeof fx_rev_der);
     PCRL_ENTRY entry = (PCRL_ENTRY)1;
     CHECK(CertFindCertificateInCRL(rev, crl, 0, NULL, &entry) && entry && entry->cExtension == 1);
@@ -683,6 +690,31 @@ static void test_serialization(void)
     CHECKERR(CertAddSerializedElementToStore(NULL, buf, n, CERT_STORE_ADD_NEW, 0, CERT_STORE_CRL_CONTEXT_FLAG, &type, NULL), CRYPT_E_FILE_ERROR);   /* not a CRL */
     CHECKERR(CertAddSerializedElementToStore(NULL, buf, 8, CERT_STORE_ADD_NEW, 0, CERT_STORE_ALL_CONTEXT_FLAG, &type, NULL), CRYPT_E_FILE_ERROR);
     CHECKERR(CertAddSerializedElementToStore(NULL, NULL, 0, CERT_STORE_ADD_NEW, 0, CERT_STORE_ALL_CONTEXT_FLAG, &type, NULL), ERROR_END_OF_MEDIA);
+    /* a serialized CERT_KEY_PROV_INFO_PROP_ID with a parameter pointing outside it (bug: data + cb wrapped
+     * at 32 bits and the property read far out of bounds) */
+    {
+        static BYTE el[128 + sizeof fx_leaf_der];
+        DWORD kpi[7 + 4] = { 0, 0, 1, 0, 1, 28, 1, 5, 0xFFFFFFF0u, 0x20, 0 };   /* container, prov, type, flags, nparam, params, keyspec; param */
+        DWORD *h = (DWORD *)el; DWORD o = 0;
+        h[0] = CERT_KEY_PROV_INFO_PROP_ID; h[1] = 1; h[2] = sizeof kpi; o = 12; memcpy(el + o, kpi, sizeof kpi); o += sizeof kpi;
+        h = (DWORD *)(el + o); h[0] = 32 /* CERT_CERT_PROP_ID */; h[1] = 1; h[2] = sizeof fx_leaf_der; o += 12; memcpy(el + o, fx_leaf_der, sizeof fx_leaf_der); o += sizeof fx_leaf_der;
+        back = NULL;
+        CHECK(CertAddSerializedElementToStore(NULL, el, o, CERT_STORE_ADD_NEW, 0, CERT_STORE_ALL_CONTEXT_FLAG, &type, (const void **)&back) && back);
+        BYTE kb[256]; DWORD kl = sizeof kb;
+        CHECK(back && CertGetCertificateContextProperty(back, CERT_KEY_PROV_INFO_PROP_ID, kb, &kl) &&
+              ((CRYPT_KEY_PROV_INFO *)kb)->cProvParam == 1 && ((CRYPT_KEY_PROV_INFO *)kb)->rgProvParam[0].pbData == NULL);
+        CertFreeCertificateContext(back);
+        kpi[4] = 0x40000000;   /* far more parameters than it holds */
+        memcpy(el + 12, kpi, sizeof kpi);
+        back = NULL; kl = sizeof kb;
+        CHECK(CertAddSerializedElementToStore(NULL, el, o, CERT_STORE_ADD_NEW, 0, CERT_STORE_ALL_CONTEXT_FLAG, &type, (const void **)&back) && back &&
+              CertGetCertificateContextProperty(back, CERT_KEY_PROV_INFO_PROP_ID, kb, &kl) && ((CRYPT_KEY_PROV_INFO *)kb)->cProvParam == 1);
+        if (back) CertFreeCertificateContext(back);
+    }
+    /* bug: a signedData ContentInfo without its (optional) content crashed the PKCS#7 store */
+    static const BYTE no_content[] = { 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02 };
+    CRYPT_DATA_BLOB nc = { sizeof no_content, (BYTE *)no_content };
+    CHECKERR(CertOpenStore(CERT_STORE_PROV_PKCS7, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, &nc), CRYPT_E_ASN1_BADTAG);
     /* stores as serialized blobs and PKCS#7 */
     HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     CertAddCertificateContextToStore(s, c, CERT_STORE_ADD_NEW, NULL);
@@ -743,6 +775,11 @@ static void test_serialization(void)
     CHECK(hs && count_certs(hs) == 1);
     CertCloseStore(hs, 0); CloseHandle(hf);
     CHECKERR(CertOpenStore(CERT_STORE_PROV_FILE, 0, 0, 0, NULL), ERROR_INVALID_HANDLE);
+    /* bug: the provider name "File" (sz_CERT_STORE_PROV_FILENAME_W) took the file name as a handle */
+    WCHAR wpath[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH);
+    hs = CertOpenStore(sz_CERT_STORE_PROV_FILENAME_W, 0, 0, CERT_STORE_READONLY_FLAG, wpath);
+    CHECK(hs && count_certs(hs) == 1);
+    CertCloseStore(hs, 0);
     SetLastError(0xdeadbeef);
     CHECK(!CertOpenStore(CERT_STORE_PROV_FILENAME_A, 0, 0, CERT_STORE_DELETE_FLAG, path) && GetLastError() == 0 && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
     /* a single DER certificate as a file */
@@ -783,6 +820,16 @@ static void test_system_and_registry_stores(void)
     PCCERT_CONTEXT again = CertFindCertificateInStore(my, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL);
     BYTE pb[32]; DWORD pl = sizeof pb;
     CHECK(again && CertGetCertificateContextProperty(again, CERT_FRIENDLY_NAME_PROP_ID, pb, &pl) && !wcscmp((WCHAR *)pb, L"Code"));
+    /* bug: a system store opened read-only deleted through its shared writable physical store */
+    HCERTSTORE ro = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG, L"MY");
+    PCCERT_CONTEXT viaro = ro ? CertFindCertificateInStore(ro, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL) : NULL;
+    CHECK(viaro != NULL);
+    if (viaro) CHECKERR(CertDeleteCertificateFromStore(viaro), E_ACCESSDENIED);
+    CertCloseStore(ro, 0);
+    /* bug: CERT_SYSTEM_STORE_RELOCATE_FLAG (0x80000000) went unnoticed and its para was read as the name */
+    CERT_SYSTEM_STORE_RELOCATE_PARA rp = { { HKEY_CURRENT_USER }, { L"MY" } };
+    CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_RELOCATE_FLAG, &rp), E_INVALIDARG);
+    CHECKERR(CertOpenStore(CERT_STORE_PROV_PHYSICAL_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_RELOCATE_FLAG, &rp), E_INVALIDARG);
     CHECK(again && CertDeleteCertificateFromStore(again));
     CHECKERR(CertFindCertificateInStore(my, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL), CRYPT_E_NOT_FOUND);
     CertCloseStore(my, 0);
@@ -843,6 +890,54 @@ static void test_system_and_registry_stores(void)
     CertCloseStore(m, 0);
 }
 static BOOL WINAPI enum_cb(const void *name, DWORD flags, PCERT_SYSTEM_STORE_INFO info, void *res, void *arg) { (void)name; (void)flags; (void)info; (void)res; (*(int *)arg)++; return TRUE; }
+/* a DER element with a definite length at o; its size */
+static DWORD der_tlv(BYTE *o, BYTE tag, const BYTE *v, DWORD n)
+{
+    DWORD h = 0;
+    o[h++] = tag;
+    if (n < 0x80) o[h++] = (BYTE)n;
+    else if (n < 0x100) { o[h++] = 0x81; o[h++] = (BYTE)n; }
+    else { o[h++] = 0x82; o[h++] = (BYTE)(n >> 8); o[h++] = (BYTE)n; }
+    memmove(o + h, v, n);
+    return h + n;
+}
+/* CertFindCTLInStore(CTL_FIND_SUBJECT): a CTL listing leaf's SHA-1 in an unsigned SignedData */
+static void test_ctl_find(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
+{
+    BYTE hash[20]; DWORD hn = sizeof hash;
+    CHECK(CertGetCertificateContextProperty(leaf, CERT_SHA1_HASH_PROP_ID, hash, &hn));
+    LPSTR usage = (LPSTR)szOID_PKIX_KP_SERVER_AUTH;
+    CTL_ENTRY ent = { { sizeof hash, hash }, 0, NULL };
+    CTL_INFO ci; memset(&ci, 0, sizeof ci);
+    ci.dwVersion = CTL_V1; ci.SubjectUsage.cUsageIdentifier = 1; ci.SubjectUsage.rgpszUsageIdentifier = &usage;
+    SYSTEMTIME st = { 2024, 1, 1, 1 }; SystemTimeToFileTime(&st, &ci.ThisUpdate);
+    ci.SubjectAlgorithm.pszObjId = (LPSTR)szOID_OIWSEC_sha1; ci.cCTLEntry = 1; ci.rgCTLEntry = &ent;
+    BYTE ctl[512], a[700], b[700]; DWORD cl = sizeof ctl;
+    CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS_CTL, &ci, 0, NULL, ctl, &cl));
+    static const BYTE ctl_oid[] = { 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0a, 0x01 };   /* 1.3.6.1.4.1.311.10.1 */
+    static const BYTE sd_oid[] = { 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02 };    /* signedData */
+    DWORD n = der_tlv(a, 0xA0, ctl, cl);                    /* [0] CTL */
+    memcpy(b, ctl_oid, sizeof ctl_oid); memcpy(b + sizeof ctl_oid, a, n);
+    n = der_tlv(a, 0x30, b, sizeof ctl_oid + n);            /* encapContentInfo */
+    static const BYTE ver_algs[] = { 0x02, 0x01, 0x01, 0x31, 0x00 };
+    memcpy(b, ver_algs, sizeof ver_algs); memcpy(b + sizeof ver_algs, a, n); n += sizeof ver_algs;
+    b[n++] = 0x31; b[n++] = 0x00;                           /* no signers */
+    n = der_tlv(a, 0x30, b, n);                             /* SignedData */
+    n = der_tlv(b, 0xA0, a, n);
+    memcpy(a, sd_oid, sizeof sd_oid); memcpy(a + sizeof sd_oid, b, n);
+    n = der_tlv(b, 0x30, a, sizeof sd_oid + n);             /* ContentInfo */
+    HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(CertAddEncodedCTLToStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, b, n, CERT_STORE_ADD_ALWAYS, NULL));
+    CTL_FIND_SUBJECT_PARA fp = { sizeof fp, NULL, CTL_CERT_SUBJECT_TYPE, (void *)leaf };
+    /* bug: the subject type was compared with CTL_ANY_SUBJECT_TYPE, so certificates never matched */
+    PCCTL_CONTEXT f = CertFindCTLInStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CTL_FIND_SUBJECT, &fp, NULL);
+    CHECK(f && f->pCtlInfo->cCTLEntry == 1);
+    if (f) CertFreeCTLContext(f);
+    fp.pvSubject = (void *)inter;
+    CHECKERR(CertFindCTLInStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CTL_FIND_SUBJECT, &fp, NULL), CRYPT_E_NOT_FOUND);
+    CertCloseStore(s, 0);
+}
+
 static void test_find(void)
 {
     HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
@@ -916,7 +1011,8 @@ static void test_find(void)
     fl = CERT_STORE_SIGNATURE_FLAG;   /* a wrong issuer fails the signature check: the flag stays set */
     CHECK(CertVerifySubjectCertificateContext(leaf, root, &fl) && fl == CERT_STORE_SIGNATURE_FLAG);
     fl = CERT_STORE_SIGNATURE_FLAG | CERT_STORE_REVOCATION_FLAG;   /* no CRL in the issuer's store */
-    CHECK(CertVerifySubjectCertificateContext(leaf, inter, &fl) && fl == CERT_STORE_NO_CRL_FLAG);
+    /* bug: REVOCATION was cleared, so the certificate looked checked; it stays set next to NO_CRL */
+    CHECK(CertVerifySubjectCertificateContext(leaf, inter, &fl) && fl == (CERT_STORE_NO_CRL_FLAG | CERT_STORE_REVOCATION_FLAG));
     fl = CERT_STORE_SIGNATURE_FLAG;
     CHECKERR(CertVerifySubjectCertificateContext(leaf, NULL, &fl), E_INVALIDARG);
     /* signatures and hashes */
@@ -948,6 +1044,7 @@ static void test_find(void)
     int stores = 0;
     CHECK(CertEnumSystemStore(CERT_SYSTEM_STORE_CURRENT_USER, NULL, &stores, enum_cb) && stores >= 8);
     CHECKERR(CertEnumSystemStore(0, NULL, &stores, enum_cb), E_INVALIDARG);
+    test_ctl_find(leaf, inter);
     CertFreeCertificateContext(root); CertFreeCertificateContext(leaf); CertFreeCertificateContext(inter);
     CertCloseStore(s, 0);
 }
@@ -1150,6 +1247,22 @@ static void test_chains(void)
     cfg.cbSize = sizeof cfg;
     CHECK(CertCreateCertificateChainEngine(&cfg, &e2) && e2);
     CertFreeCertificateChainEngine(e2);
+    cfg.cbSize = offsetof(CERT_CHAIN_ENGINE_CONFIG, dwExclusiveFlags);   /* bug: the Windows 7 size was rejected */
+    e2 = NULL;
+    CHECK(CertCreateCertificateChainEngine(&cfg, &e2) && e2);
+    CertFreeCertificateChainEngine(e2);
+    /* TrustedPeople: only with CERT_CHAIN_ENABLE_PEER_TRUST (bug: always) */
+    HCERTSTORE tp = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"TrustedPeople");
+    PCCERT_CONTEXT peer = NULL;
+    CHECK(tp && CertAddEncodedCertificateToStore(tp, X509_ASN_ENCODING, fx_code_der, sizeof fx_code_der, CERT_STORE_ADD_NEW, &peer));
+    PCCERT_CHAIN_CONTEXT pc = chain_of(NULL, fx_code_der, sizeof fx_code_der, NULL, 0, NULL);
+    CHECK(pc && !(pc->rgpChain[0]->rgpElement[0]->TrustStatus.dwInfoStatus & CERT_TRUST_IS_PEER_TRUSTED) && pc->TrustStatus.dwErrorStatus);
+    if (pc) CertFreeCertificateChain(pc);
+    pc = chain_of(NULL, fx_code_der, sizeof fx_code_der, NULL, CERT_CHAIN_ENABLE_PEER_TRUST, NULL);
+    CHECK(pc && (pc->rgpChain[0]->rgpElement[0]->TrustStatus.dwInfoStatus & CERT_TRUST_IS_PEER_TRUSTED));
+    if (pc) CertFreeCertificateChain(pc);
+    if (peer) CertDeleteCertificateFromStore(peer);
+    CertCloseStore(tp, 0);
     CertFreeCertificateChainEngine(NULL);
     CertFreeCertificateChain(NULL);
     CHECKERR(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_BASE, NULL, NULL, &ps), E_INVALIDARG);
@@ -1210,6 +1323,11 @@ static void test_capi_rsa(void)
     CHECK(GetLastError() == ERROR_NO_MORE_ITEMS && nalg >= 10 && have_rsa);
     PROV_ENUMALGS_EX ex; el = sizeof ex;
     CHECK(CryptGetProvParam(p, PP_ENUMALGS_EX, (BYTE *)&ex, &el, CRYPT_FIRST) && ex.dwNameLen > 1);
+    /* bug: some long names overran szLongName[40] and had no NUL */
+    int names_ok = 1;
+    for (DWORD f = CRYPT_FIRST; el = sizeof ex, CryptGetProvParam(p, PP_ENUMALGS_EX, (BYTE *)&ex, &el, f); f = 0)
+        if (ex.dwLongNameLen > sizeof ex.szLongName || strlen(ex.szLongName) + 1 != ex.dwLongNameLen || strlen(ex.szName) + 1 != ex.dwNameLen) names_ok = 0;
+    CHECK(names_ok && GetLastError() == ERROR_NO_MORE_ITEMS);
     /* keys: none yet; generate a signature key */
     HCRYPTKEY k = 0, uk = 0;
     CHECKERR(CryptGetUserKey(p, AT_SIGNATURE, &uk), NTE_NO_KEY);
@@ -1384,6 +1502,24 @@ static void test_ncrypt(void)
     *(DWORD *)blob = 0x12345678;
     CHECK(NCryptImportKey(prov, 0, BCRYPT_PUBLIC_KEY_BLOB, NULL, &key2, blob, bl, 0) == NTE_INVALID_PARAMETER);
     NCryptFreeObject(pubk); NCryptFreeObject(key);
+    /* NCRYPT_DO_NOT_FINALIZE: the export policy set after the import holds (bug: the flag was ignored) */
+    DWORD ep = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+    CHECK(NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0, 0) == 0 &&
+          NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&ep, 4, 0) == 0 && NCryptFinalizeKey(key, 0) == 0);
+    BYTE p8[512]; DWORD p8l = 0;
+    CHECK(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, p8, sizeof p8, &p8l, 0) == 0 && p8l > 32);
+    NCryptFreeObject(key);
+    NCryptBuffer nb = { (ULONG)(wcslen(L"titania-nc-dnf") + 1) * 2, NCRYPTBUFFER_PKCS_KEY_NAME, (void *)L"titania-nc-dnf" };
+    NCryptBufferDesc nd = { NCRYPTBUFFER_VERSION, 1, &nb };
+    CHECK(NCryptImportKey(prov, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &nd, &key, p8, p8l, NCRYPT_DO_NOT_FINALIZE_FLAG | NCRYPT_OVERWRITE_KEY_FLAG) == 0);
+    CHECK(NCryptOpenKey(prov, &key2, L"titania-nc-dnf", 0, 0) == NTE_BAD_KEYSET);   /* not persisted before NCryptFinalizeKey */
+    CHECK(NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&ep, 4, 0) == 0 && NCryptFinalizeKey(key, 0) == 0);
+    CHECK(NCryptFinalizeKey(key, 0) == NTE_INVALID_HANDLE);
+    NCryptFreeObject(key);
+    CHECK(NCryptOpenKey(prov, &key, L"titania-nc-dnf", 0, 0) == 0);
+    DWORD p8l2 = 0;
+    CHECK(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, blob, sizeof blob, &p8l2, 0) == 0 && p8l2 > 32);
+    CHECK(NCryptDeleteKey(key, 0) == 0);
     /* handles */
     CHECK(NCryptFreeObject(0) == NTE_INVALID_HANDLE);
     void *junk = calloc(1, 64);
@@ -1406,6 +1542,24 @@ static void test_cert_keys(void)
     CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &ss->pCertInfo->Subject, &ss->pCertInfo->Issuer) && ss->pCertInfo->dwVersion == CERT_V3);
     CHECK(CryptVerifyCertificateSignatureEx(0, X509_ASN_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, (void *)ss, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, (void *)ss, 0, NULL));
     CHECKERR(CertCreateSelfSignCertificate(0, NULL, 0, NULL, NULL, NULL, NULL, NULL), E_INVALIDARG);
+    /* bug: a dNSName with a NUL ("good.test\0.evil.test") matched good.test, the string up to the NUL */
+    {
+        static const BYTE san[] = { 0x30, 0x1e, 0x82, 0x14, 'g','o','o','d','.','t','e','s','t',0,'.','e','v','i','l','.','t','e','s','t',
+                                    0x82, 0x06, 'o','k','.','t','s','t' };
+        CERT_EXTENSION ext = { (LPSTR)szOID_SUBJECT_ALT_NAME2, FALSE, { sizeof san, (BYTE *)san } };
+        CERT_EXTENSIONS exts = { 1, &ext };
+        PCCERT_CONTEXT nul = CertCreateSelfSignCertificate(0, &subject, 0, NULL, NULL, NULL, NULL, &exts);
+        CERT_CHAIN_PARA cp = { sizeof cp };
+        PCCERT_CHAIN_CONTEXT ch = NULL;
+        CHECK(nul && CertGetCertificateChain(NULL, nul, NULL, NULL, &cp, 0, NULL, &ch) && ch);
+        SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl = { { sizeof ssl }, AUTHTYPE_SERVER, 0x100 /* SECURITY_FLAG_IGNORE_UNKNOWN_CA */, (WCHAR *)L"ok.tst" };
+        DWORD pe = policy(CERT_CHAIN_POLICY_SSL, ch, 0, &ssl, NULL);
+        CHECK(pe == 0);
+        ssl.pwszServerName = (WCHAR *)L"good.test";
+        CHECK(policy(CERT_CHAIN_POLICY_SSL, ch, 0, &ssl, NULL) == (DWORD)CERT_E_CN_NO_MATCH);
+        if (ch) CertFreeCertificateChain(ch);
+        if (nul) CertFreeCertificateContext(nul);
+    }
     /* its private key, as a CSP and as an NCrypt handle */
     HCRYPTPROV_OR_NCRYPT_KEY_HANDLE h = 0; DWORD spec = 0; BOOL fr = FALSE;
     CHECK(CryptAcquireCertificatePrivateKey(ss, CRYPT_ACQUIRE_COMPARE_KEY_FLAG, NULL, &h, &spec, &fr) && h && spec == AT_SIGNATURE && fr);
@@ -1512,6 +1666,20 @@ static void test_pfx(void)
     s = PFXImportCertStore(&pfx, L"titania", PKCS12_NO_PERSIST_KEY);
     leaf = s ? CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_HAS_PRIVATE_KEY, NULL, NULL) : NULL;
     CHECK(leaf && CryptAcquireCertificatePrivateKey(leaf, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, NULL, &h, &spec, &fr) && spec == CERT_NCRYPT_KEY_SPEC && !fr);
+    out2.cbData = 0; out2.pbData = NULL;
+    CHECKERR(PFXExportCertStoreEx(s, &out2, L"x", NULL, EXPORT_PRIVATE_KEYS | REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY), NTE_BAD_KEY);
+    CertFreeCertificateContext(leaf);
+    CertCloseStore(s, 0);
+    /* bug: PKCS12_NO_PERSIST_KEY dropped CRYPT_EXPORTABLE */
+    s = PFXImportCertStore(&pfx, L"titania", PKCS12_NO_PERSIST_KEY | CRYPT_EXPORTABLE);
+    leaf = s ? CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_HAS_PRIVATE_KEY, NULL, NULL) : NULL;
+    DWORD pol = 0, pr = 0;
+    CHECK(leaf && CryptAcquireCertificatePrivateKey(leaf, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, NULL, &h, &spec, &fr) &&
+          NCryptGetProperty(h, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&pol, 4, &pr, 0) == 0 && pol == (NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG));
+    /* bug: PFX export asked for plaintext export; NCRYPT_ALLOW_EXPORT_FLAG is enough (the PFX encrypts the key) */
+    pol = NCRYPT_ALLOW_EXPORT_FLAG;
+    CHECK(h && NCryptSetProperty(h, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&pol, 4, 0) == 0);
+    CHECK(PFXExportCertStoreEx(s, &out2, L"x", NULL, EXPORT_PRIVATE_KEYS | REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY) && out2.cbData);
     CertFreeCertificateContext(leaf);
     CertCloseStore(s, 0);
 }
@@ -1547,8 +1715,40 @@ static BOOL has_attr(const CRYPT_ATTRIBUTES *a, const char *oid)
     return FALSE;
 }
 
+/* CERT_CHAIN_POLICY_IGNORE_INVALID_BASIC_CONSTRAINTS_FLAG on a certificate issued by the (non-CA) leaf */
+static void test_basic_constraints_flag(PCCERT_CONTEXT leaf)
+{
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh = 0; DWORD spec = 0; BOOL fr = FALSE;
+    CHECK(CryptAcquireCertificatePrivateKey(leaf, 0, NULL, &kh, &spec, &fr));
+    BYTE nb[64]; DWORD nl = sizeof nb;
+    CHECK(CertStrToNameW(X509_ASN_ENCODING, L"CN=sub.example.test", CERT_X500_NAME_STR, NULL, nb, &nl, NULL));
+    BYTE sn[] = { 0x42 };
+    CERT_INFO ci = *leaf->pCertInfo;
+    ci.SerialNumber.cbData = 1; ci.SerialNumber.pbData = sn;
+    ci.Issuer = leaf->pCertInfo->Subject; ci.Subject.cbData = nl; ci.Subject.pbData = nb;
+    ci.cExtension = 0; ci.rgExtension = NULL;
+    CRYPT_ALGORITHM_IDENTIFIER alg = { (LPSTR)szOID_RSA_SHA256RSA };
+    BYTE der[2048]; DWORD dl = sizeof der;
+    CHECK(CryptSignAndEncodeCertificate(kh, spec, X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, &ci, &alg, NULL, der, &dl));
+    if (fr) CryptReleaseContext(kh, 0);
+    HCERTCHAINENGINE eng = pki_engine();
+    HCERTSTORE extra = pki_store();
+    CertAddCertificateContextToStore(extra, leaf, CERT_STORE_ADD_REPLACE_EXISTING, NULL);
+    PCCERT_CHAIN_CONTEXT ch = chain_of(eng, der, dl, extra, 0, NULL);
+    CHECK(ch && (ch->TrustStatus.dwErrorStatus & CERT_TRUST_INVALID_BASIC_CONSTRAINTS));
+    const DWORD U = CERT_CHAIN_POLICY_IGNORE_WRONG_USAGE_FLAG;   /* the leaf's EKU does not cover the new certificate */
+    CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, U, NULL, NULL) == (DWORD)TRUST_E_BASIC_CONSTRAINTS);
+    /* bug: the flag was taken as 0x80 (CERT_CHAIN_POLICY_IGNORE_INVALID_POLICY_FLAG) */
+    CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, U | CERT_CHAIN_POLICY_IGNORE_INVALID_BASIC_CONSTRAINTS_FLAG, NULL, NULL) == 0);
+    CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, U | CERT_CHAIN_POLICY_IGNORE_INVALID_POLICY_FLAG, NULL, NULL) == (DWORD)TRUST_E_BASIC_CONSTRAINTS);
+    if (ch) CertFreeCertificateChain(ch);
+    CertCloseStore(extra, 0);
+    CertFreeCertificateChainEngine(eng);
+}
+
 static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
 {
+    test_basic_constraints_flag(leaf);
     const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
     CRYPT_VERIFY_MESSAGE_PARA vp = { sizeof vp, ENC };
     CRYPT_SIGN_MESSAGE_PARA sp; memset(&sp, 0, sizeof sp);
@@ -1804,6 +2004,47 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     CHECK(CryptMsgCalculateEncodedLength(ENC, 0, 9, NULL, NULL, 3) == 0 && GetLastError() == CRYPT_E_INVALID_MSG_TYPE);
     SetLastError(0xdeadbeef);
     CHECK(CryptMsgCalculateEncodedLength(X509_ASN_ENCODING, 0, CMSG_DATA, NULL, NULL, 3) == 0 && GetLastError() == E_INVALIDARG);
+
+    /* EncryptedHash is the same in CMSG_SIGNER_INFO and CMSG_CMS_SIGNER_INFO (bug: the CMS form came back byte-reversed) */
+    ml = sizeof msg;
+    CHECK(CryptSignMessage(&sp, FALSE, 1, one, one_l, msg, &ml));
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+    DWORD l1 = 0, l2 = 0;
+    CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE) && CryptMsgGetParam(h, CMSG_SIGNER_INFO_PARAM, 0, NULL, &l1) && CryptMsgGetParam(h, CMSG_CMS_SIGNER_INFO_PARAM, 0, NULL, &l2));
+    CMSG_SIGNER_INFO *s1 = malloc(l1); CMSG_CMS_SIGNER_INFO *s2 = malloc(l2);
+    CHECK(CryptMsgGetParam(h, CMSG_SIGNER_INFO_PARAM, 0, s1, &l1) && CryptMsgGetParam(h, CMSG_CMS_SIGNER_INFO_PARAM, 0, s2, &l2) &&
+          s1->EncryptedHash.cbData == s2->EncryptedHash.cbData && !memcmp(s1->EncryptedHash.pbData, s2->EncryptedHash.pbData, s1->EncryptedHash.cbData));
+    /* ... and as in the DER: the message ends with it */
+    CHECK(s1->EncryptedHash.cbData < ml && !memcmp(msg + ml - s1->EncryptedHash.cbData, s1->EncryptedHash.pbData, s1->EncryptedHash.cbData));
+    free(s1); free(s2);
+    CryptMsgClose(h);
+    /* bug: CMSG_ENCODED_MESSAGE on a signed encode handle returned success with 0 bytes */
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh2 = 0; DWORD spec2 = 0; BOOL fr2 = FALSE;
+    CHECK(CryptAcquireCertificatePrivateKey(leaf, 0, NULL, &kh2, &spec2, &fr2));
+    se.hCryptProv = kh2; se.dwKeySpec = spec2;
+    sei.cSigners = 1; sei.cCertEncoded = 0; sei.cCrlEncoded = 0;
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"abc", 3, TRUE));
+    ml = sizeof msg; ml2 = sizeof msg2;
+    CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml) && CryptMsgGetParam(h, CMSG_ENCODED_MESSAGE, 0, msg2, &ml2) && ml2 == ml && !memcmp(msg, msg2, ml));
+    CryptMsgClose(h);
+    if (fr2) CryptReleaseContext(kh2, 0);
+
+    /* bug: a PE whose security directory points into its headers made the image hash read out of bounds */
+    static BYTE pe[0x200];
+    memset(pe, 0, sizeof pe);
+    pe[0] = 'M'; pe[1] = 'Z'; pe[0x3c] = 0x40;
+    memcpy(pe + 0x40, "PE\0\0", 4);
+    pe[0x58] = 0x0b; pe[0x59] = 0x01;                           /* PE32 optional header */
+    pe[0xd8] = 0x10; pe[0xdc] = 0x10;                           /* IMAGE_DIRECTORY_ENTRY_SECURITY: offset 0x10, size 0x10 */
+    pe[0x10] = 0x10; pe[0x16] = 0x02;                           /* a WIN_CERTIFICATE there (dwLength 0x10, PKCS_SIGNED_DATA) */
+    char pp[MAX_PATH]; GetTempPathA(MAX_PATH, pp); strcat(pp, "tt_crypt32_badpe.exe");
+    HANDLE f = CreateFileA(pp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
+    WriteFile(f, pe, sizeof pe, &w, NULL);
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    BYTE fh[20]; DWORD fhl = sizeof fh;
+    CHECK(CryptCATAdminCalcHashFromFileHandle(f, &fhl, fh, 0) && fhl == 20);
+    CloseHandle(f); DeleteFileA(pp);
 }
 
 static void test_messages(void)
