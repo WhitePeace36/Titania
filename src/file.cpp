@@ -362,8 +362,9 @@ static WINAPI BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) return FALSE;
+    if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
-    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
     if (newpos) *newpos = r;
     return TRUE;
 }

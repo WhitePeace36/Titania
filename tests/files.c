@@ -94,6 +94,29 @@ static int test_sync_handle_overlapped_offset(void)
     DeleteFileA("ovpos.bin");
     return rfails;
 }
+/* SetFilePointer(Ex): a position before the start fails with ERROR_NEGATIVE_SEEK and an unknown
+ * move method with ERROR_INVALID_PARAMETER (bug: ERROR_INVALID_PARAMETER from lseek's EINVAL, and
+ * an unknown method moved from the end) */
+static int test_set_file_pointer_errors(void)
+{
+    HANDLE h = CreateFileA("seekerr.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD n; LARGE_INTEGER d, np;
+    RCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "0123456789", 10, &n, NULL));
+    d.QuadPart = 4; np.QuadPart = 0;
+    RCHECK(SetFilePointerEx(h, d, &np, FILE_BEGIN) && np.QuadPart == 4);
+    SetLastError(0);
+    RCHECK(SetFilePointer(h, -1, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER && GetLastError() == ERROR_NEGATIVE_SEEK);
+    d.QuadPart = -5;
+    SetLastError(0);
+    RCHECK(!SetFilePointerEx(h, d, &np, FILE_CURRENT) && GetLastError() == ERROR_NEGATIVE_SEEK);
+    d.QuadPart = 0;
+    SetLastError(0);
+    RCHECK(!SetFilePointerEx(h, d, &np, 3) && GetLastError() == ERROR_INVALID_PARAMETER);
+    RCHECK(SetFilePointer(h, 0, NULL, FILE_CURRENT) == 4);   /* the failures left it alone */
+    CloseHandle(h);
+    DeleteFileA("seekerr.bin");
+    return rfails;
+}
 int main(void) {
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
@@ -166,6 +189,7 @@ int main(void) {
     DeleteFileA("csize.txt");
     int rf = test_locks_attrs_times();
     rf |= test_sync_handle_overlapped_offset();
+    rf |= test_set_file_pointer_errors();
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;
 }
