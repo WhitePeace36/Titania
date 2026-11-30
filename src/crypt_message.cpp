@@ -4,6 +4,7 @@
  * (crypt_cmsg.cpp), with Windows' parameter checks.
  */
 #include "crypt_int.h"
+#include <openssl/crypto.h>
 
 using namespace cr;
 
@@ -167,6 +168,192 @@ static WINAPI BOOL tt_CryptSignMessage(SIGN_MESSAGE_PARA_ *para, BOOL detached, 
     return ok;
 }
 
+/* ---- digested messages: CryptHashMessage, CryptVerifyMessageHash, CryptVerifyDetachedMessageHash ---- */
+struct HASH_MESSAGE_PARA_ { DWORD cbSize, dwMsgEncodingType; ULONG_PTR hCryptProv; ALGID HashAlgorithm; void *pvHashAuxInfo; };
+namespace { struct HASHED_ENCODE_INFO_ { DWORD cbSize; ULONG_PTR hCryptProv; ALGID HashAlgorithm; void *pvHashAuxInfo; }; }
+/* Windows' oddities kept: a foreign encoding type or no pcbHashedBlob "succeeds" without doing
+ * anything, and the size alone comes from CryptMsgCalculateEncodedLength (so it succeeds where
+ * the encoding itself fails: several pieces without fDetachedHash) */
+static WINAPI BOOL tt_CryptHashMessage(HASH_MESSAGE_PARA_ *para, BOOL detached, DWORD count, const BYTE **items, DWORD *sizes,
+                                       BYTE *out, DWORD *len, BYTE *hash, DWORD *hash_len)
+{
+    if (!para || para->cbSize != sizeof *para) return fail(E_INVALIDARG_);
+    if ((para->dwMsgEncodingType & 0xFFFF0000) != 0x10000 || !len) return TRUE;
+    if (count && (!items || !sizes)) return fail(E_INVALIDARG_);
+    HASHED_ENCODE_INFO_ hi = { sizeof hi, para->hCryptProv, para->HashAlgorithm, para->pvHashAuxInfo };
+    DWORD flags = detached ? 4 /* CMSG_DETACHED_FLAG */ : 0;
+    if (!out && !hash_len) {
+        DWORD total = 0;
+        for (DWORD i = 0; i < count; i++) { if (total + sizes[i] < total) return fail(534 /* ERROR_ARITHMETIC_OVERFLOW */); total += sizes[i]; }
+        DWORD l = ((DWORD (WINAPI *)(DWORD, DWORD, DWORD, const void *, const char *, DWORD))tt_builtin_lookup("crypt32", "CryptMsgCalculateEncodedLength"))(
+            para->dwMsgEncodingType, flags, 5 /* CMSG_HASHED */, &hi, nullptr, total);
+        if (!l) return FALSE;
+        *len = l;
+        return TRUE;
+    }
+    void *h = api<open_enc_t>("CryptMsgOpenToEncode")(para->dwMsgEncodingType, flags, 5, &hi, nullptr, nullptr);
+    if (!h) return FALSE;
+    BOOL ok = update_pieces(h, count, items, sizes) && param(h, 2 /* CMSG_CONTENT_PARAM */, 0, out, len);
+    if (ok && hash_len) ok = param(h, 22 /* CMSG_COMPUTED_HASH_PARAM */, 0, hash, hash_len);
+    close_keep_error(h);
+    return ok;
+}
+namespace {
+bool hash_para_ok(const HASH_MESSAGE_PARA_ *p) { return p && p->cbSize == sizeof *p && (p->dwMsgEncodingType & 0xFFFF0000) == 0x10000; }
+}
+static WINAPI BOOL tt_CryptVerifyMessageHash(HASH_MESSAGE_PARA_ *para, BYTE *blob, DWORD n, BYTE *out, DWORD *len, BYTE *hash, DWORD *hash_len)
+{
+    if (!hash_para_ok(para)) return fail(E_INVALIDARG_);
+    void *h = dec_open(para->dwMsgEncodingType, 0, para->hCryptProv);
+    BOOL ok = h && upd(h, blob, n, TRUE);
+    if (ok) {
+        /* Windows: a message without its content (detached) "verifies" */
+        if (msg_has_content(h)) ok = control(h, 5 /* CMSG_CTRL_VERIFY_HASH */, nullptr);
+    }
+    if (ok && len) ok = param(h, 2, 0, out, len);
+    if (ok && hash_len) ok = param(h, 22 /* CMSG_COMPUTED_HASH_PARAM */, 0, hash, hash_len);
+    if (h) close_keep_error(h);
+    return ok;
+}
+static WINAPI BOOL tt_CryptVerifyDetachedMessageHash(HASH_MESSAGE_PARA_ *para, BYTE *blob, DWORD n, DWORD count, const BYTE **items, DWORD *sizes,
+                                                     BYTE *hash, DWORD *hash_len)
+{
+    if (!hash_para_ok(para)) return fail(E_INVALIDARG_);
+    if (count && (!items || !sizes)) return fail(E_INVALIDARG_);
+    void *h = dec_open(para->dwMsgEncodingType, 4 /* CMSG_DETACHED_FLAG */, para->hCryptProv);
+    BOOL ok = h && upd(h, blob, n, TRUE);
+    /* Windows: no pieces and no computed hash asked for: nothing is checked */
+    if (ok && (count || hash_len)) {
+        ok = update_pieces(h, count, items, sizes) && control(h, 5 /* CMSG_CTRL_VERIFY_HASH */, nullptr);
+        if (ok && hash_len) ok = param(h, 22, 0, hash, hash_len);
+    }
+    if (h) close_keep_error(h);
+    return ok;
+}
+
+/* ---- enveloped messages: CryptEncryptMessage, CryptDecryptMessage, and with a signature inside ---- */
+struct ENCRYPT_MESSAGE_PARA_ { DWORD cbSize, dwMsgEncodingType; ULONG_PTR hCryptProv; ALGID ContentEncryptionAlgorithm; void *pvEncryptionAuxInfo; DWORD dwFlags, dwInnerContentType; };
+struct DECRYPT_MESSAGE_PARA_ { DWORD cbSize, dwMsgAndCertEncodingType, cCertStore; void **rghCertStore; DWORD dwFlags; };
+namespace {
+struct ENVELOPED_ENCODE_INFO_ { DWORD cbSize; ULONG_PTR hCryptProv; ALGID ContentEncryptionAlgorithm; void *pvEncryptionAuxInfo; DWORD cRecipients; CERT_INFO **rgpRecipients; };
+BOOL encrypt_message(const ENCRYPT_MESSAGE_PARA_ *para, DWORD n, const CERT_CONTEXT **certs, const BYTE *data, DWORD dl, BYTE *out, DWORD *len, const char *inner)
+{
+    if (!para || !len) return fail(E_INVALIDARG_);
+    if ((para->cbSize != offsetof(ENCRYPT_MESSAGE_PARA_, dwFlags) && para->cbSize != sizeof *para) || (para->dwMsgEncodingType & 0xFFFF0000) != 0x10000) {
+        *len = 0; return fail(E_INVALIDARG_);
+    }
+    if ((n && !certs) || (dl && !data)) { *len = 0; return fail(E_INVALIDARG_); }
+    std::vector<CERT_INFO *> ci(n);
+    for (DWORD i = 0; i < n; i++) { if (!certs[i]) { *len = 0; return fail(E_INVALIDARG_); } ci[i] = certs[i]->pCertInfo; }
+    ENVELOPED_ENCODE_INFO_ ei = { sizeof ei, para->hCryptProv, para->ContentEncryptionAlgorithm, para->pvEncryptionAuxInfo, n, ci.data() };
+    DWORD flags = para->cbSize == sizeof *para && (para->dwFlags & 1 /* CRYPT_MESSAGE_BARE_CONTENT_OUT_FLAG */) ? 1 : 0;
+    void *h = api<open_enc_t>("CryptMsgOpenToEncode")(para->dwMsgEncodingType, flags, 3 /* CMSG_ENVELOPED */, &ei, inner, nullptr);
+    BOOL ok = h && upd(h, data, dl, TRUE) && param(h, flags ? 3 : 2, 0, out, len);
+    if (h) close_keep_error(h);
+    if (!ok && tt_get_last_error() != ERROR_MORE_DATA) *len = 0;
+    return ok;
+}
+/* decrypts with the first recipient whose certificate (with a private key) is in one of the stores */
+BOOL decrypt_message(const DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD n, std::vector<BYTE> &content, const CERT_CONTEXT **xchg)
+{
+    if (!para || (para->cbSize != offsetof(DECRYPT_MESSAGE_PARA_, dwFlags) && para->cbSize != sizeof *para) ||
+        (para->dwMsgAndCertEncodingType & 0xFFFF0000) != 0x10000 || (para->cCertStore && !para->rghCertStore)) return fail(E_INVALIDARG_);
+    void *h = dec_open(para->dwMsgAndCertEncodingType, 0, 0);
+    if (!h) return FALSE;
+    BOOL ok = upd(h, blob, n, TRUE);
+    DWORD type = 0, tl = sizeof type;
+    if (ok && (!param(h, 1 /* CMSG_TYPE_PARAM */, 0, &type, &tl) || type != 3)) ok = fail(0x8009200A /* CRYPT_E_UNEXPECTED_MSG_TYPE */);
+    DWORD count = 0, cl = sizeof count;
+    if (ok) ok = param(h, 17 /* CMSG_RECIPIENT_COUNT_PARAM */, 0, &count, &cl);
+    const CERT_CONTEXT *found = nullptr; DWORD at = 0;
+    typedef const CERT_CONTEXT *(WINAPI *subj_t)(void *, DWORD, const void *);
+    for (DWORD r = 0; ok && !found && r < count; r++) {
+        DWORD l = 0;
+        if (!param(h, 19 /* CMSG_RECIPIENT_INFO_PARAM */, r, nullptr, &l)) continue;
+        std::vector<BYTE> ci(l);
+        if (!param(h, 19, r, ci.data(), &l)) continue;
+        for (DWORD s = 0; !found && s < para->cCertStore; s++) {
+            const CERT_CONTEXT *c = api<subj_t>("CertGetSubjectCertificateFromStore")(para->rghCertStore[s], 0x10001, ci.data());
+            if (!c) continue;
+            std::vector<BYTE> pi;
+            if (cert_get_prop(c, 2 /* KEY_PROV_INFO */, pi) || cert_get_prop(c, 5 /* KEY_CONTEXT */, pi) || cert_get_prop(c, 78 /* NCRYPT_KEY_HANDLE */, pi)) { found = c; at = r; }
+            else cert_free(c);
+        }
+    }
+    if (ok && !found) ok = fail(0x8009200C /* CRYPT_E_NO_DECRYPT_CERT */);
+    if (ok) {
+        typedef BOOL (WINAPI *acq_t)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
+        ULONG_PTR prov = 0; DWORD spec = 0; BOOL fr = FALSE;
+        ok = api<acq_t>("CryptAcquireCertificatePrivateKey")(found, 1 /* CACHE */ | 0x10000 /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &fr);
+        if (ok) {
+            struct { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwKeySpec, dwRecipientIndex; } dp = { sizeof dp, prov, spec, at };
+            ok = control(h, 2 /* CMSG_CTRL_DECRYPT */, &dp);
+            if (fr) {
+                DWORD e = tt_get_last_error();
+                if (spec == 0xFFFFFFFF) ((LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject"))(prov);
+                else ((BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext"))(prov, 0);
+                tt_set_last_error(e);
+            }
+        }
+    }
+    if (ok) {
+        DWORD l = 0;
+        ok = param(h, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &l);
+        content.resize(l);
+        if (ok) ok = param(h, 2, 0, content.data(), &l);
+        content.resize(ok ? l : 0);
+    }
+    close_keep_error(h);
+    if (ok && xchg) *xchg = found;
+    else if (found) { DWORD e = tt_get_last_error(); cert_free(found); tt_set_last_error(e); }
+    return ok;
+}
+}
+static WINAPI BOOL tt_CryptEncryptMessage(ENCRYPT_MESSAGE_PARA_ *para, DWORD n, const CERT_CONTEXT **certs, const BYTE *data, DWORD dl, BYTE *out, DWORD *len)
+{
+    const char *inner = para && para->cbSize == sizeof *para ? inner_oid(para->dwInnerContentType) : nullptr;
+    return encrypt_message(para, n, certs, data, dl, out, len, inner);
+}
+static WINAPI BOOL tt_CryptDecryptMessage(DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD n, BYTE *out, DWORD *len, const CERT_CONTEXT **xchg)
+{
+    if (xchg) *xchg = nullptr;
+    std::vector<BYTE> c;
+    if (!decrypt_message(para, blob, n, c, xchg)) { if (len) *len = 0; return FALSE; }
+    if (!len) return TRUE;
+    BOOL ok = put_bytes(c.data(), c.size(), out, len);
+    OPENSSL_cleanse(c.data(), c.size());
+    if (!ok && xchg && *xchg) { cert_free(*xchg); *xchg = nullptr; tt_set_last_error(ERROR_MORE_DATA); }
+    return ok;
+}
+/* CryptSignAndEncryptMessage: a signed message enveloped for the recipients */
+static WINAPI BOOL tt_CryptSignAndEncryptMessage(SIGN_MESSAGE_PARA_ *sp, ENCRYPT_MESSAGE_PARA_ *ep, DWORD n, const CERT_CONTEXT **certs,
+                                                 const BYTE *data, DWORD dl, BYTE *out, DWORD *len)
+{
+    if (!sp || !ep || !len) return fail(E_INVALIDARG_);
+    const BYTE *items[1] = { data }; DWORD sizes[1] = { dl };
+    DWORD sl = 0;
+    if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, nullptr, &sl)) { *len = 0; return FALSE; }
+    std::vector<BYTE> sig(sl);
+    if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, sig.data(), &sl)) { *len = 0; return FALSE; }
+    sig.resize(sl);
+    return encrypt_message(ep, n, certs, sig.data(), sl, out, len, "1.2.840.113549.1.7.2");
+}
+static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA_ *dp, VERIFY_MESSAGE_PARA_ *vp, DWORD index, const BYTE *blob, DWORD n,
+                                                            BYTE *out, DWORD *len, const CERT_CONTEXT **xchg, const CERT_CONTEXT **signer)
+{
+    if (xchg) *xchg = nullptr;
+    if (signer) *signer = nullptr;
+    if (!verify_para_ok(vp)) { if (len) *len = 0; return fail(E_INVALIDARG_); }
+    std::vector<BYTE> c;
+    const CERT_CONTEXT *x = nullptr;
+    if (!decrypt_message(dp, blob, n, c, &x)) { if (len) *len = 0; return FALSE; }
+    BOOL ok = tt_CryptVerifyMessageSignature(vp, index, c.data(), (DWORD)c.size(), out, len, signer);
+    if (ok && xchg) *xchg = x; else { DWORD e = tt_get_last_error(); cert_free(x); tt_set_last_error(e); }
+    return ok;
+}
+
 TT_EXPORTS("crypt32", crypt32_message,
     TT_X(CryptVerifyMessageSignature), TT_X(CryptVerifyDetachedMessageSignature), TT_X(CryptGetMessageSignerCount),
-    TT_X(CryptGetMessageCertificates), TT_X(CryptSignMessage))
+    TT_X(CryptGetMessageCertificates), TT_X(CryptSignMessage), TT_X(CryptHashMessage), TT_X(CryptVerifyMessageHash),
+    TT_X(CryptVerifyDetachedMessageHash), TT_X(CryptEncryptMessage), TT_X(CryptDecryptMessage), TT_X(CryptSignAndEncryptMessage),
+    TT_X(CryptDecryptAndVerifyMessageSignature))

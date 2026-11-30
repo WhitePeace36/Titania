@@ -2622,6 +2622,143 @@ static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     if (fr) CryptReleaseContext(kh, 0);
 }
 
+
+/* the simplified functions: CryptHashMessage, CryptVerify(Detached)MessageHash, CryptEncryptMessage,
+ * CryptDecryptMessage, CryptSignAndEncryptMessage, CryptDecryptAndVerifyMessageSignature */
+static void test_simple_messages(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
+{
+    const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    static BYTE msg[8192], buf[8192]; DWORD ml, l, hl;
+    BYTE hash[32], want[32]; DWORD wl = sizeof want;
+    const BYTE *two[2] = { (const BYTE *)"hel", (const BYTE *)"lo" }; DWORD two_l[2] = { 3, 2 };
+    const BYTE *one[1] = { (const BYTE *)"hello" }; DWORD one_l[1] = { 5 };
+    CHECK(CryptHashCertificate(0, CALG_SHA_256, 0, (const BYTE *)"hello", 5, want, &wl));
+    CRYPT_HASH_MESSAGE_PARA hp = { sizeof hp, ENC, 0, { (LPSTR)szOID_NIST_sha256, { 0, NULL } }, NULL };
+    /* CryptHashMessage */
+    ml = sizeof msg; hl = sizeof hash;
+    CHECK(CryptHashMessage(&hp, FALSE, 1, one, one_l, msg, &ml, hash, &hl) && hl == 32 && memeq(hash, want, 32));
+    l = 0; CHECK(CryptHashMessage(&hp, FALSE, 1, one, one_l, NULL, &l, NULL, NULL) && l == ml);   /* the size alone */
+    DWORD small = 3;
+    CHECKERR(CryptHashMessage(&hp, FALSE, 1, one, one_l, msg + 4000, &small, NULL, NULL), ERROR_MORE_DATA);
+    CHECK(small == ml);
+    CHECK(CryptHashMessage(&hp, FALSE, 0, NULL, NULL, NULL, NULL, NULL, NULL));   /* Windows: no output wanted, nothing done */
+    hp.dwMsgEncodingType = X509_ASN_ENCODING;
+    l = 7; CHECK(CryptHashMessage(&hp, FALSE, 1, one, one_l, NULL, &l, NULL, NULL) && l == 7);   /* a foreign encoding type "succeeds" untouched */
+    hp.dwMsgEncodingType = ENC; hp.cbSize = 4;
+    CHECKERR(CryptHashMessage(&hp, FALSE, 1, one, one_l, NULL, &l, NULL, NULL), E_INVALIDARG);
+    hp.cbSize = sizeof hp; hp.HashAlgorithm.pszObjId = (LPSTR)"1.2.3";
+    CHECKERR(CryptHashMessage(&hp, FALSE, 1, one, one_l, msg + 4000, &l, NULL, NULL), CRYPT_E_UNKNOWN_ALGO);
+    hp.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+    l = sizeof buf; CHECKERR(CryptHashMessage(&hp, FALSE, 2, two, two_l, buf, &l, NULL, NULL), CRYPT_E_MSG_ERROR);   /* several pieces need fDetachedHash */
+    /* CryptVerifyMessageHash */
+    l = sizeof buf; hl = sizeof hash; memset(hash, 0, sizeof hash);
+    CHECK(CryptVerifyMessageHash(&hp, msg, ml, buf, &l, hash, &hl) && l == 5 && memeq(buf, "hello", 5) && hl == 32 && memeq(hash, want, 32));
+    BYTE bad[512]; memcpy(bad, msg, ml);
+    for (DWORD i = 0; i + 5 <= ml; i++) if (memeq(bad + i, "hello", 5)) { bad[i] = 'y'; break; }
+    CHECKERR(CryptVerifyMessageHash(&hp, bad, ml, NULL, NULL, NULL, NULL), CRYPT_E_HASH_VALUE);
+    CHECKERR(CryptVerifyMessageHash(&hp, NULL, 0, NULL, NULL, NULL, NULL), CRYPT_E_ASN1_EOD);
+    hp.dwMsgEncodingType = X509_ASN_ENCODING;
+    CHECKERR(CryptVerifyMessageHash(&hp, msg, ml, NULL, NULL, NULL, NULL), E_INVALIDARG);
+    hp.dwMsgEncodingType = ENC;
+    /* detached: CryptHashMessage + CryptVerifyDetachedMessageHash over the pieces */
+    ml = sizeof msg;
+    CHECK(CryptHashMessage(&hp, TRUE, 2, two, two_l, msg, &ml, NULL, NULL));
+    hl = sizeof hash;
+    CHECK(CryptVerifyDetachedMessageHash(&hp, msg, ml, 2, two, two_l, hash, &hl) && hl == 32 && memeq(hash, want, 32));
+    CHECK(CryptVerifyDetachedMessageHash(&hp, msg, ml, 1, one, one_l, NULL, NULL));
+    CHECKERR(CryptVerifyDetachedMessageHash(&hp, msg, ml, 1, two, two_l, NULL, NULL), CRYPT_E_HASH_VALUE);
+    CHECK(CryptVerifyDetachedMessageHash(&hp, msg, ml, 0, NULL, NULL, NULL, NULL));   /* Windows: nothing to check */
+    CHECKERR(CryptVerifyDetachedMessageHash(&hp, msg, ml, 0, NULL, NULL, NULL, &hl), CRYPT_E_HASH_VALUE);   /* ... unless the hash is asked for */
+    CHECK(CryptVerifyMessageHash(&hp, msg, ml, NULL, NULL, NULL, NULL));   /* Windows: a detached hash "verifies" */
+    CHECKERR(CryptVerifyDetachedMessageHash(&hp, msg, ml, 1, NULL, NULL, NULL, NULL), E_INVALIDARG);
+    /* CryptEncryptMessage / CryptDecryptMessage */
+    PCCERT_CONTEXT rcpt[2] = { inter, leaf };
+    CRYPT_ENCRYPT_MESSAGE_PARA ep; memset(&ep, 0, sizeof ep);
+    ep.cbSize = sizeof ep; ep.dwMsgEncodingType = ENC; ep.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC;
+    ml = sizeof msg;
+    CHECK(CryptEncryptMessage(&ep, 2, rcpt, (const BYTE *)"top secret", 10, msg, &ml));
+    HCERTSTORE keys = leaf->hCertStore;
+    CRYPT_DECRYPT_MESSAGE_PARA dp = { sizeof dp, ENC, 1, &keys };
+    PCCERT_CONTEXT xchg = NULL;
+    l = sizeof buf;
+    CHECK(CryptDecryptMessage(&dp, msg, ml, buf, &l, &xchg) && l == 10 && memeq(buf, "top secret", 10) && xchg && CertCompareCertificate(X509_ASN_ENCODING, xchg->pCertInfo, leaf->pCertInfo));
+    CertFreeCertificateContext(xchg);
+    l = 0; CHECK(CryptDecryptMessage(&dp, msg, ml, NULL, &l, NULL) && l == 10);
+    l = 3; xchg = (PCCERT_CONTEXT)1;
+    CHECKERR(CryptDecryptMessage(&dp, msg, ml, buf, &l, &xchg), ERROR_MORE_DATA);
+    CHECK(l == 10 && xchg == NULL);
+    HCERTSTORE empty = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CRYPT_DECRYPT_MESSAGE_PARA dp0 = { sizeof dp0, ENC, 1, &empty };
+    l = sizeof buf;
+    CHECKERR(CryptDecryptMessage(&dp0, msg, ml, buf, &l, NULL), CRYPT_E_NO_DECRYPT_CERT);
+    CertAddCertificateContextToStore(empty, inter, CERT_STORE_ADD_ALWAYS, NULL);   /* a recipient, but no private key */
+    CHECKERR(CryptDecryptMessage(&dp0, msg, ml, buf, &l, NULL), CRYPT_E_NO_DECRYPT_CERT);
+    CertCloseStore(empty, 0);
+    CHECKERR(CryptDecryptMessage(&dp, one[0], 5, buf, &l, NULL), CRYPT_E_ASN1_BADTAG);
+    ml = sizeof msg;   /* not an enveloped message */
+    CHECK(CryptHashMessage(&hp, FALSE, 1, one, one_l, msg + 4096, &ml, NULL, NULL));
+    CHECKERR(CryptDecryptMessage(&dp, msg + 4096, ml, buf, &l, NULL), CRYPT_E_UNEXPECTED_MSG_TYPE);
+    dp.cbSize = 4;
+    CHECKERR(CryptDecryptMessage(&dp, msg, ml, buf, &l, NULL), E_INVALIDARG);
+    dp.cbSize = sizeof dp; dp.rghCertStore = NULL;
+    CHECKERR(CryptDecryptMessage(&dp, msg, ml, buf, &l, NULL), E_INVALIDARG);
+    dp.rghCertStore = &keys;
+    ep.ContentEncryptionAlgorithm.pszObjId = (LPSTR)"1.2.3";
+    l = 99; CHECKERR(CryptEncryptMessage(&ep, 2, rcpt, (const BYTE *)"x", 1, msg, &l), CRYPT_E_UNKNOWN_ALGO);
+    CHECK(l == 0);
+    ep.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC; ep.dwMsgEncodingType = X509_ASN_ENCODING;
+    l = 99; CHECKERR(CryptEncryptMessage(&ep, 2, rcpt, (const BYTE *)"x", 1, msg, &l), E_INVALIDARG);
+    CHECK(l == 0);
+    ep.dwMsgEncodingType = ENC;
+    l = 99; CHECKERR(CryptEncryptMessage(&ep, 2, NULL, (const BYTE *)"x", 1, msg, &l), E_INVALIDARG);
+    /* CryptSignAndEncryptMessage / CryptDecryptAndVerifyMessageSignature */
+    CRYPT_SIGN_MESSAGE_PARA sp; memset(&sp, 0, sizeof sp);
+    sp.cbSize = sizeof sp; sp.dwMsgEncodingType = ENC; sp.pSigningCert = leaf; sp.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+    sp.cMsgCert = 1; sp.rgpMsgCert = &leaf;
+    ml = sizeof msg;
+    CHECK(CryptSignAndEncryptMessage(&sp, &ep, 1, &rcpt[1], (const BYTE *)"signed+sealed", 13, msg, &ml));
+    CRYPT_VERIFY_MESSAGE_PARA vp = { sizeof vp, ENC };
+    PCCERT_CONTEXT signer = NULL; xchg = NULL;
+    l = sizeof buf;
+    CHECK(CryptDecryptAndVerifyMessageSignature(&dp, &vp, 0, msg, ml, buf, &l, &xchg, &signer) && l == 13 && memeq(buf, "signed+sealed", 13) && signer && xchg);
+    if (signer) CertFreeCertificateContext(signer);
+    if (xchg) CertFreeCertificateContext(xchg);
+    HCRYPTMSG h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);   /* the inner content type says signed */
+    CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_INNER_CONTENT_TYPE_PARAM, 0, buf, &l) && !strcmp((char *)buf, szOID_RSA_signedData));
+    CryptMsgClose(h);
+    signer = (PCCERT_CONTEXT)1; xchg = (PCCERT_CONTEXT)1;
+    CHECKERR(CryptDecryptAndVerifyMessageSignature(&dp, &vp, 1, msg, ml, buf, &l, &xchg, &signer), CRYPT_E_NO_SIGNER);
+    CHECK(signer == NULL && xchg == NULL);
+    vp.cbSize = 4;
+    CHECKERR(CryptDecryptAndVerifyMessageSignature(&dp, &vp, 0, msg, ml, buf, &l, NULL, NULL), E_INVALIDARG);
+    vp.cbSize = sizeof vp;
+    CHECKERR(CryptSignAndEncryptMessage(NULL, &ep, 1, &rcpt[1], (const BYTE *)"x", 1, msg, &ml), E_INVALIDARG);
+    CMSG_ENVELOPED_ENCODE_INFO ei; memset(&ei, 0, sizeof ei);
+    ei.cbSize = sizeof ei; ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, (LPSTR)"not.an.oid", NULL), CRYPT_E_OID_FORMAT);   /* bug: wrote a broken OID */
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_DATA, NULL, (LPSTR)"not.an.oid", NULL);   /* data messages ignore it (as Windows) */
+    CHECK(h != NULL);
+    CryptMsgClose(h);
+    BYTE av[] = { 0x05, 0x00 }; CRYPT_ATTR_BLOB ab = { 2, av }; CRYPT_ATTRIBUTE at = { (LPSTR)"one.two", 1, &ab };
+    sp.cAuthAttr = 1; sp.rgAuthAttr = &at; ml = sizeof msg;
+    CHECKERR(CryptSignMessage(&sp, FALSE, 1, one, one_l, msg, &ml), E_INVALIDARG);   /* bug: an attribute OID that is no OID was written as 06 00 */
+    sp.cAuthAttr = 0; sp.rgAuthAttr = NULL;
+    /* a signer certificate whose public key names no algorithm: Windows reports it not found */
+    CRYPT_VERIFY_MESSAGE_PARA vp2 = { sizeof vp2, ENC };
+    CERT_INFO ci; memset(&ci, 0, sizeof ci);
+    ci.Issuer = leaf->pCertInfo->Issuer; ci.SerialNumber = leaf->pCertInfo->SerialNumber; ci.SubjectPublicKeyInfo.Algorithm.pszObjId = (LPSTR)"";
+    ml = sizeof msg;
+    CHECK(CryptSignMessage(&sp, FALSE, 1, one, one_l, msg, &ml));
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE));
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, &ci), CRYPT_E_NOT_FOUND);
+    ci.SubjectPublicKeyInfo.Algorithm.pszObjId = NULL;   /* no OID at all: an RSA key, here an empty one */
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, &ci), CRYPT_E_ASN1_EOD);
+    CryptMsgClose(h);
+    (void)vp2;
+}
+
 static void test_messages(void)
 {
     CRYPT_DATA_BLOB pfx = { sizeof fx_leaf_pfx, (BYTE *)fx_leaf_pfx };
@@ -2723,6 +2860,7 @@ static void test_messages(void)
     test_cmsg_enveloped(leaf);
     test_cmsg_streaming(leaf);
     test_cmsg_controls(leaf, inter);
+    test_simple_messages(leaf, inter);
     CertFreeCertificateContext(inter); CertFreeCertificateContext(leaf);
     CertCloseStore(s, 0);
 }

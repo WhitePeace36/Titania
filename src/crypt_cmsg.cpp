@@ -121,6 +121,7 @@ bytes attrs_der(const std::vector<attr_t> &attrs, BYTE tag)
     return set_of(items, tag);
 }
 bytes octets_der(const BYTE *d, size_t n) { bytes o; der_put(o, 0x04, d, n); return o; }
+bool oid_ok(const char *oid) { bytes c; return oid && oid_encode(oid, c); }
 
 /* reading */
 bool read_algid(const tlv &t, algid_t &a, DWORD *err)
@@ -888,7 +889,7 @@ bytes enveloped_head(msg_t *m)   /* version, originatorInfo, recipientInfos */
 bytes enveloped_bare(msg_t *m)
 {
     bytes v = enveloped_head(m);
-    bytes eci = der_oid(OID_DATA);
+    bytes eci = der_oid(m->inner.empty() ? OID_DATA : m->inner.c_str());
     append(eci, algid_der(m->ce_alg));
     if (!(m->flags & F_DETACHED)) der_put(eci, 0x80, m->encrypted);
     der_put(v, 0x30, eci);
@@ -961,7 +962,7 @@ bool stream_header(msg_t *m)
         h.push_back(0x30); h.push_back(0x80);
         append(h, enveloped_head(m));
         h.push_back(0x30); h.push_back(0x80);
-        append(h, der_oid(OID_DATA));
+        append(h, der_oid(m->inner.empty() ? OID_DATA : m->inner.c_str()));
         append(h, algid_der(m->ce_alg));
         if (!det) { h.push_back(0xA0); h.push_back(0x80); }
     }
@@ -1066,7 +1067,7 @@ bool make_signer(const SIGNER_ENCODE_INFO_ &e, signer_t &s, DWORD *err)
         for (DWORD k = 0; k < n; k++) {
             if (!a[k].pszObjId || (a[k].cValue && !a[k].rgValue)) return false;
             attr_t at; at.oid = a[k].pszObjId;
-            if (der_oid(a[k].pszObjId).empty()) return false;
+            if (!oid_ok(a[k].pszObjId)) return false;
             for (DWORD j = 0; j < a[k].cValue; j++) {
                 const BLOB &v = a[k].rgValue[j];
                 tlv t; DWORD err;
@@ -1098,7 +1099,10 @@ static WINAPI void *tt_CryptMsgOpenToEncode(DWORD enc, DWORD flags, DWORD type, 
     std::unique_ptr<msg_t> m(new msg_t);
     m->encode = true; m->flags = flags; m->type = type;
     if (stream) { m->streamed = true; m->si = *(const STREAM_INFO_ *)stream; }
-    if (inner && type != M_DATA) m->inner = inner;
+    if (inner && type != M_DATA) {
+        if (!oid_ok(inner)) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
+        m->inner = inner;
+    }
     switch (type) {
     case M_DATA:
         if (info) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
@@ -1662,6 +1666,7 @@ DWORD verify_signer_key(msg_t *m, DWORD i, EVP_PKEY *key)
 EVP_PKEY *spki_key(const SPKI *spki, DWORD *err)
 {
     const char *o = spki->Algorithm.pszObjId;
+    if (o && !*o) { *err = E_NOT_FOUND; return nullptr; }   /* no algorithm to look up (Windows: CRYPT_E_NOT_FOUND) */
     if (!o || !strncmp(o, "1.2.840.113549.1.1.", 19)) {
         tlv t;
         if (!spki->PublicKey.cbData || !spki->PublicKey.pbData) { *err = E_ASN1_EOD; return nullptr; }
@@ -2111,6 +2116,7 @@ void *msg_decode(const BYTE *d, size_t n, bool want_signed, DWORD *err)
 }
 BOOL msg_get_param(void *h, DWORD type, DWORD index, void *buf, DWORD *len) { return tt_CryptMsgGetParam(h, type, index, buf, len); }
 void msg_close(void *h) { tt_CryptMsgClose(h); }
+bool msg_has_content(void *h) { msg_t *m = as_msg(h); return m && m->has_content; }
 }
 
 TT_EXPORTS("crypt32", crypt32_cmsg,
