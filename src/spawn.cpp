@@ -470,7 +470,7 @@ static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr
                                      void *env, const char *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
     WCHAR *a = app ? tt_u2w(app, -1) : NULL, *c = cmdline ? tt_u2w(cmdline, -1) : NULL, *d = dir ? tt_u2w(dir, -1) : NULL;
-    BOOL r = tt_CreateProcessW(a, c, pattr, tattr, inherit, flags & ~0x400u, env, d, si, pi);   /* STARTUPINFOA: same layout for what is read */
+    BOOL r = tt_CreateProcessW(a, c, pattr, tattr, inherit, flags, env, d, si, pi);   /* STARTUPINFOA: same layout for what is read; CREATE_UNICODE_ENVIRONMENT holds for the A variant too */
     free(a); free(c); free(d);
     return r;
 }

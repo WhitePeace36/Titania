@@ -25,6 +25,7 @@ static int child(int argc, wchar_t **argv)
     }
     if (!wcscmp(mode, L"touch")) { CloseHandle(CreateFileW(argv[3], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)); return 5; }
     if (!wcscmp(mode, L"sleep")) { Sleep(30000); return 1; }
+    if (!wcscmp(mode, L"envcheck")) { WCHAR v[64] = L""; GetEnvironmentVariableW(L"TT_SPAWN_TEST", v, 64); return !wcscmp(v, L"wide") ? 7 : 8; }
     return 99;
 }
 
@@ -124,6 +125,19 @@ int wmain(int argc, wchar_t **argv)
         HANDLE e = CreateEventW(&sa0, TRUE, FALSE, NULL);
         CHECK(e && GetHandleInformation(e, &fl) && (fl & HANDLE_FLAG_INHERIT));
         CloseHandle(e);
+    }
+
+    /* bug: CreateProcessA dropped CREATE_UNICODE_ENVIRONMENT and parsed a UTF-16 block as ANSI:
+     * the child got an empty environment */
+    {
+        char cmd[1024]; snprintf(cmd, sizeof cmd, "\"%ls\" child envcheck", self);
+        STARTUPINFOA sia = { sizeof sia };
+        static const WCHAR wenv[] = L"TT_SPAWN_TEST=wide\0OTHER=1\0";
+        PROCESS_INFORMATION pia;
+        DWORD code = 0;
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT, (void *)wenv, NULL, &sia, &pia));
+        CHECK(WaitForSingleObject(pia.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pia.hProcess, &code) && code == 7);
+        CloseHandle(pia.hProcess); CloseHandle(pia.hThread);
     }
 
     /* errors */
