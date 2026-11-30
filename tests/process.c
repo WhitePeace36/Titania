@@ -73,6 +73,19 @@ static int child(int argc, wchar_t **argv)
         CreateThread(NULL, 0, main_killer, NULL, 0, NULL);
         for (;;) Sleep(1);
     }
+    if (!wcscmp(mode, L"jobself")) {   /* this process in a job: IsProcessInJob, the id list, TerminateJobObject ends it */
+        HANDLE job = CreateJobObjectW(NULL, NULL);
+        BOOL in = TRUE;
+        if (!IsProcessInJob(GetCurrentProcess(), NULL, &in) || in) return 90;
+        if (!AssignProcessToJobObject(job, GetCurrentProcess()) || !AssignProcessToJobObject(job, GetCurrentProcess())) return 91;
+        if (!IsProcessInJob(GetCurrentProcess(), NULL, &in) || !in || !IsProcessInJob(GetCurrentProcess(), job, &in) || !in) return 92;
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acc; DWORD rl = 0;
+        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &acc, sizeof acc, &rl) || acc.TotalProcesses != 1 || acc.ActiveProcesses != 1) return 93;
+        struct { DWORD n, listed; ULONG_PTR pid[2]; } ids;
+        if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, &ids, sizeof ids, &rl) || ids.n != 1 || ids.listed != 1 || ids.pid[0] != GetCurrentProcessId()) return 94;
+        TerminateJobObject(job, 77);
+        return 95;
+    }
     if (!wcscmp(mode, L"envcheck")) { WCHAR v[64] = L""; GetEnvironmentVariableW(L"TT_SPAWN_TEST", v, 64); return !wcscmp(v, L"wide") ? 7 : 8; }
     return 99;
 }
@@ -250,6 +263,153 @@ static void test_nt_threads(void)
     CHECK(pNtOpenProcessToken(self, TOKEN_QUERY, &tok) == 0 && tok); CloseHandle(tok);
     CHECK(pNtOpenProcessToken(self, TOKEN_QUERY, NULL) == (NTSTATUS_)0xC0000005);
     CHECK(pNtOpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok) == (NTSTATUS_)0xC000007C);   /* STATUS_NO_TOKEN: not impersonating */
+}
+
+/* ---- job objects: kernel32 and ntdll (src/spawn.cpp) ---- */
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR_;
+static void test_jobs(void)
+{
+    PROCESS_INFORMATION pi, pi2; DWORD code = 0, rl = 0;
+    NTSTATUS_ (WINAPI *pNtCreateJobObject)(HANDLE *, ACCESS_MASK, OA_ *) = ntp("NtCreateJobObject");
+    NTSTATUS_ (WINAPI *pNtOpenJobObject)(HANDLE *, ACCESS_MASK, OA_ *) = ntp("NtOpenJobObject");
+    NTSTATUS_ (WINAPI *pNtAssignProcessToJobObject)(HANDLE, HANDLE) = ntp("NtAssignProcessToJobObject");
+    NTSTATUS_ (WINAPI *pNtIsProcessInJob)(HANDLE, HANDLE) = ntp("NtIsProcessInJob");
+    NTSTATUS_ (WINAPI *pNtSetInformationJobObject)(HANDLE, ULONG, void *, ULONG) = ntp("NtSetInformationJobObject");
+    NTSTATUS_ (WINAPI *pNtQueryInformationJobObject)(HANDLE, ULONG, void *, ULONG, ULONG *) = ntp("NtQueryInformationJobObject");
+    NTSTATUS_ (WINAPI *pNtTerminateJobObject)(HANDLE, NTSTATUS_) = ntp("NtTerminateJobObject");
+    HANDLE (WINAPI *pOpenJobObjectA)(DWORD, BOOL, const char *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "OpenJobObjectA");
+    CHECK(pOpenJobObjectA != NULL);
+    if (fails) return;
+
+    /* names: create, create again (the same job), open (A/W), other types, gone with the last handle */
+    SetLastError(0xdeadbeef);
+    HANDLE j1 = CreateJobObjectW(NULL, L"tt-job-a");
+    CHECK(j1 && GetLastError() == 0);
+    HANDLE j2 = CreateJobObjectA(NULL, "tt-job-a");
+    CHECK(j2 && j2 != j1 && GetLastError() == ERROR_ALREADY_EXISTS);
+    HANDLE j3 = OpenJobObjectW(JOB_OBJECT_ALL_ACCESS, TRUE, L"tt-job-a"), j4 = pOpenJobObjectA(JOB_OBJECT_QUERY, FALSE, "tt-job-a");
+    DWORD fl = 0;
+    CHECK(j3 && j4 && GetHandleInformation(j3, &fl) && (fl & HANDLE_FLAG_INHERIT) && GetHandleInformation(j4, &fl) && !(fl & HANDLE_FLAG_INHERIT));
+    CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+    CHECK(AssignProcessToJobObject(j2, pi.hProcess));
+    BOOL in = FALSE;
+    CHECK(IsProcessInJob(pi.hProcess, j4, &in) && in);                                 /* one job behind all four handles */
+    CHECK(IsProcessInJob(pi.hProcess, NULL, &in) && in);                               /* any job */
+    CHECK(IsProcessInJob(GetCurrentProcess(), NULL, &in) && !in);
+    SetLastError(0xdeadbeef); CHECK(!OpenJobObjectW(JOB_OBJECT_ALL_ACCESS, FALSE, L"tt-job-none") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!OpenJobObjectW(JOB_OBJECT_ALL_ACCESS, FALSE, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pOpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, L"tt-job-event");
+    SetLastError(0xdeadbeef); CHECK(!CreateJobObjectW(NULL, L"tt-job-event") && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!OpenJobObjectW(JOB_OBJECT_ALL_ACCESS, FALSE, L"tt-job-event") && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!CreateEventW(NULL, FALSE, FALSE, L"tt-job-a") && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* wrong handles */
+    SetLastError(0xdeadbeef); CHECK(!AssignProcessToJobObject(ev, pi.hProcess) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!AssignProcessToJobObject(j1, ev) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!AssignProcessToJobObject((HANDLE)0xdead0, pi.hProcess) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!IsProcessInJob(ev, NULL, &in) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!TerminateJobObject(ev, 1) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!QueryInformationJobObject(ev, JobObjectBasicAccountingInformation, NULL, 0, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* limits: exact sizes, valid flags; UI restrictions round trip */
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+    li.BasicLimitInformation.LimitFlags = 0x80000000;
+    SetLastError(0xdeadbeef); CHECK(!SetInformationJobObject(j1, JobObjectExtendedLimitInformation, &li, sizeof li) && GetLastError() == ERROR_INVALID_PARAMETER);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    SetLastError(0xdeadbeef); CHECK(!SetInformationJobObject(j1, JobObjectExtendedLimitInformation, &li, sizeof li - 8) && GetLastError() == ERROR_BAD_LENGTH);
+    SetLastError(0xdeadbeef); CHECK(!SetInformationJobObject(j1, JobObjectBasicLimitInformation, &li, sizeof li.BasicLimitInformation) && GetLastError() == ERROR_INVALID_PARAMETER);   /* an extended-only flag */
+    CHECK(SetInformationJobObject(j1, JobObjectExtendedLimitInformation, &li, sizeof li));
+    JOBOBJECT_BASIC_LIMIT_INFORMATION bl;
+    CHECK(QueryInformationJobObject(j3, JobObjectBasicLimitInformation, &bl, sizeof bl, &rl) && rl == sizeof bl && bl.LimitFlags == JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION);
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui = { JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_DESKTOP };
+    CHECK(SetInformationJobObject(j1, JobObjectBasicUIRestrictions, &ui, sizeof ui));
+    ui.UIRestrictionsClass = 0;
+    CHECK(QueryInformationJobObject(j1, JobObjectBasicUIRestrictions, &ui, sizeof ui, &rl) && ui.UIRestrictionsClass == (JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_DESKTOP));
+    ui.UIRestrictionsClass = 0x100;
+    SetLastError(0xdeadbeef); CHECK(!SetInformationJobObject(j1, JobObjectBasicUIRestrictions, &ui, sizeof ui) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!SetInformationJobObject(j1, (JOBOBJECTINFOCLASS)0, &ui, sizeof ui) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* queries: sizes, a list that does not fit, accounting with I/O, no job */
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acc;
+    SetLastError(0xdeadbeef); CHECK(!QueryInformationJobObject(j1, JobObjectBasicAccountingInformation, &acc, sizeof acc - 1, &rl) && GetLastError() == ERROR_BAD_LENGTH);
+    CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi2));
+    CHECK(AssignProcessToJobObject(j1, pi2.hProcess));
+    struct { DWORD n, listed; ULONG_PTR pid[1]; } one;
+    rl = 0; SetLastError(0xdeadbeef);
+    CHECK(!QueryInformationJobObject(j1, JobObjectBasicProcessIdList, &one, sizeof one, &rl) && GetLastError() == ERROR_MORE_DATA && one.n == 2 && one.listed == 1 &&
+          (one.pid[0] == pi.dwProcessId || one.pid[0] == pi2.dwProcessId) && rl == sizeof one);
+    SetLastError(0xdeadbeef); CHECK(!QueryInformationJobObject(j1, JobObjectBasicProcessIdList, &one, 8, &rl) && GetLastError() == ERROR_BAD_LENGTH);
+    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION aio;
+    CHECK(QueryInformationJobObject(j1, JobObjectBasicAndIoAccountingInformation, &aio, sizeof aio, &rl) && rl == sizeof aio &&
+          aio.BasicInfo.TotalProcesses == 2 && aio.BasicInfo.ActiveProcesses == 2);
+    CHECK(QueryInformationJobObject(NULL, JobObjectBasicAccountingInformation, &acc, sizeof acc, &rl) && acc.TotalProcesses == 0);   /* the caller's job: none */
+    SetLastError(0xdeadbeef); CHECK(!QueryInformationJobObject(j1, (JOBOBJECTINFOCLASS)0, &acc, sizeof acc, &rl) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* TerminateJobObject ends every member with the code */
+    CHECK(TerminateJobObject(j4, 5));
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 5);
+    CHECK(WaitForSingleObject(pi2.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi2.hProcess, &code) && code == 5);
+    CHECK(IsProcessInJob(pi.hProcess, j1, &in) && in);                                 /* ended members still name the job */
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(pi2.hThread); CloseHandle(pi2.hProcess);
+    CloseHandle(j1); CloseHandle(j2); CloseHandle(j3); CloseHandle(j4);
+    SetLastError(0xdeadbeef); CHECK(!OpenJobObjectW(JOB_OBJECT_ALL_ACCESS, FALSE, L"tt-job-a") && GetLastError() == ERROR_FILE_NOT_FOUND);   /* the name went with the job */
+    CloseHandle(ev);
+    SECURITY_ATTRIBUTES isa = { sizeof isa, NULL, TRUE };
+    j1 = CreateJobObjectW(&isa, NULL);
+    CHECK(j1 && GetHandleInformation(j1, &fl) && (fl & HANDLE_FLAG_INHERIT));
+    CloseHandle(j1);
+
+    /* this process in a job (a child: TerminateJobObject ends it) */
+    {
+        char o[64]; DWORD c = 0;
+        CHECK(run_child(L"jobself", o, sizeof o, &c) && c == 77);
+        if (c != 77) printf("jobself child: exit code %lu\n", c);
+    }
+
+    /* ntdll */
+    WCHAR nb[] = L"\\BaseNamedObjects\\tt-job-nt";
+    USTR_ us = { sizeof nb - 2, sizeof nb, nb };
+    OA_ oa = { sizeof oa, NULL, &us, 0, NULL, NULL };
+    HANDLE n1 = NULL, n2 = NULL, n3 = NULL;
+    CHECK(pNtCreateJobObject(&n1, JOB_OBJECT_ALL_ACCESS, &oa) == 0 && n1);
+    CHECK(pNtCreateJobObject(&n2, JOB_OBJECT_ALL_ACCESS, &oa) == (NTSTATUS_)0xC0000035);   /* STATUS_OBJECT_NAME_COLLISION */
+    oa.Attributes = 0x80;   /* OBJ_OPENIF */
+    CHECK(pNtCreateJobObject(&n2, JOB_OBJECT_ALL_ACCESS, &oa) == 0x40000000 && n2);       /* STATUS_OBJECT_NAME_EXISTS */
+    CloseHandle(n2);
+    oa.Attributes = 0;
+    CHECK(pNtOpenJobObject(&n3, JOB_OBJECT_ALL_ACCESS, &oa) == 0 && n3);
+    CHECK(pNtCreateJobObject(NULL, JOB_OBJECT_ALL_ACCESS, &oa) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtCreateJobObject(&n2, JOB_OBJECT_ALL_ACCESS, NULL) == 0);                     /* unnamed */
+    CloseHandle(n2);
+    WCHAR bad[] = L"\\BaseNamedObjects\\tt-job-missing";
+    USTR_ us2 = { sizeof bad - 2, sizeof bad, bad };
+    OA_ oa2 = { sizeof oa2, NULL, &us2, 0, NULL, NULL };
+    CHECK(pNtOpenJobObject(&n2, JOB_OBJECT_ALL_ACCESS, &oa2) == (NTSTATUS_)0xC0000034);   /* STATUS_OBJECT_NAME_NOT_FOUND */
+    CHECK(pNtOpenJobObject(&n2, JOB_OBJECT_ALL_ACCESS, NULL) == (NTSTATUS_)0xC000000D);
+    CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+    CHECK(pNtIsProcessInJob(pi.hProcess, n1) == 0x123);                                   /* STATUS_PROCESS_NOT_IN_JOB */
+    CHECK(pNtAssignProcessToJobObject(n1, pi.hProcess) == 0);
+    CHECK(pNtIsProcessInJob(pi.hProcess, n3) == 0x124 && pNtIsProcessInJob(pi.hProcess, NULL) == 0x124);   /* STATUS_PROCESS_IN_JOB */
+    HANDLE ev2 = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(pNtAssignProcessToJobObject(ev2, pi.hProcess) == (NTSTATUS_)0xC0000024 && pNtAssignProcessToJobObject(n1, ev2) == (NTSTATUS_)0xC0000024);
+    CHECK(pNtIsProcessInJob(pi.hProcess, (HANDLE)0xdead0) == (NTSTATUS_)0xC0000008);
+    ULONG nrl = 0;
+    CHECK(pNtQueryInformationJobObject(n1, JobObjectBasicAccountingInformation, &acc, sizeof acc, &nrl) == 0 && nrl == sizeof acc && acc.ActiveProcesses == 1);
+    CHECK(pNtQueryInformationJobObject(n1, JobObjectBasicAccountingInformation, &acc, 4, &nrl) == (NTSTATUS_)0xC0000004);
+    CHECK(pNtQueryInformationJobObject(n1, JobObjectBasicAccountingInformation, NULL, sizeof acc, &nrl) == (NTSTATUS_)0xC0000005);
+    struct { DWORD n, listed; ULONG_PTR pid[1]; } none = { 0 };
+    CHECK(pNtQueryInformationJobObject(n1, JobObjectBasicProcessIdList, &none, sizeof none, &nrl) == 0 && none.n == 1 && none.pid[0] == pi.dwProcessId);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    CHECK(pNtSetInformationJobObject(n1, JobObjectExtendedLimitInformation, &li, sizeof li) == 0);
+    CHECK(pNtSetInformationJobObject(n1, JobObjectExtendedLimitInformation, &li, sizeof li + 8) == (NTSTATUS_)0xC0000004);
+    CHECK(pNtSetInformationJobObject(n1, JobObjectExtendedLimitInformation, NULL, sizeof li) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtTerminateJobObject(ev2, 1) == (NTSTATUS_)0xC0000024);
+    CloseHandle(ev2);
+    CloseHandle(n1); CloseHandle(n3);                                                     /* kill on close */
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    CHECK(pNtOpenJobObject(&n2, JOB_OBJECT_ALL_ACCESS, &oa) == (NTSTATUS_)0xC0000034);
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -636,6 +796,7 @@ int wmain(int argc, wchar_t **argv)
     }
 
     test_nt_threads();
+    test_jobs();
 
     if (!fails) printf("PROCESS OK\n");
     return fails;

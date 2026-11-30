@@ -14,6 +14,7 @@
  *
  * Job objects keep their member processes; KILL_ON_JOB_CLOSE terminates them when the last job
  * handle closes; TerminateJobObject terminates them all. Resource limits are recorded, not enforced.
+ * Named jobs are found within the process (not across processes).
  */
 #include "titania.h"
 #include <errno.h>
@@ -557,7 +558,7 @@ HANDLE tt_spawn_open(DWORD pid)
 namespace {
 /* procs: the running members (one reference each); a member that ends leaves the list but keeps the
  * job's id, so IsProcessInJob still names the job (Windows: the process object points at its job) */
-struct job { std::vector<tt_object *> procs; bool has_self = false; DWORD limit_flags = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0; DWORD total = 0; };
+struct job { std::vector<tt_object *> procs; bool has_self = false; DWORD limit_flags = 0, ui = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0; DWORD total = 0; };
 std::vector<job *> all_jobs;   /* under job_lock */
 uint32_t job_serial;           /* under job_lock */
 pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -575,11 +576,6 @@ void job_destroy(void *p)
     }
     delete j;
 }
-job *job_of(HANDLE h, tt::Ref &ref)
-{
-    ref = tt::handle(h, TT_OBJ_CUSTOM);
-    return ref && ref->u.custom.kind == 'J' ? (job *)ref->u.custom.data : NULL;
-}
 }
 /* the monitor thread (native, no TEB) reports a child's end to the jobs that contain it */
 static void jobs_process_exited(tt_object *o, DWORD code)
@@ -595,26 +591,93 @@ static void jobs_process_exited(tt_object *o, DWORD code)
         if (!alive && !j->has_self) job_post(j, JOB_MSG_ACTIVE_PROCESS_ZERO, 0);
     }
 }
-static WINAPI HANDLE tt_CreateJobObjectW(void *sa, const WCHAR *name)
+/* The job calls work on NTSTATUS (ntdll's Nt*JobObject); kernel32's are thin wrappers. Named jobs
+ * live in this process's namespace index (tt_named_register): CreateJobObject/OpenJobObject of a
+ * name find them in this process, not in other processes. */
+namespace {
+constexpr NTSTATUS J_SUCCESS = 0, J_MORE_ENTRIES = 0x105, J_PROCESS_NOT_IN_JOB = 0x123, J_PROCESS_IN_JOB = 0x124,
+    J_OBJECT_NAME_EXISTS = 0x40000000, J_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004, J_ACCESS_VIOLATION = (NTSTATUS)0xC0000005,
+    J_INVALID_HANDLE = (NTSTATUS)0xC0000008, J_INVALID_PARAMETER = (NTSTATUS)0xC000000D, J_NO_MEMORY = (NTSTATUS)0xC0000017,
+    J_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, J_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
+    J_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035;
+constexpr ULONG J_OBJ_INHERIT = 0x2, J_OBJ_OPENIF = 0x80;
+struct JOA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
+/* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
+constexpr DWORD JOB_BASIC_LIMIT = TT_64 ? 64 : 48, JOB_EXT_LIMIT = TT_64 ? 144 : 112;
+/* JOB_OBJECT_BASIC_LIMIT_VALID_FLAGS, JOB_OBJECT_EXTENDED_LIMIT_VALID_FLAGS (winnt.h) */
+constexpr DWORD JOB_BASIC_FLAGS = 0xFF, JOB_EXT_FLAGS = 0x7FFF;
+bool is_job(const tt_object *o) { return o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'J'; }
+/* the job of a handle: INVALID_HANDLE / OBJECT_TYPE_MISMATCH otherwise */
+NTSTATUS job_ref(HANDLE h, tt::Ref &ref, job **j)
 {
-    (void)sa; (void)name;
+    ref = tt::handle(h, 0);
+    if (!ref) return J_INVALID_HANDLE;
+    if (!is_job(ref.get())) return J_OBJECT_TYPE_MISMATCH;
+    *j = (job *)ref->u.custom.data;
+    return J_SUCCESS;
+}
+HANDLE job_handle(tt_object *o, bool inherit)
+{
+    HANDLE h = tt_handle_alloc(o);
+    if (h && inherit) tt_handle_set_flags(h, 1, 1);
+    return h;
+}
+/* name: UTF-8, NULL for an unnamed job; openif: an existing job of that name is opened
+ * (OBJECT_NAME_EXISTS), else that is a collision */
+NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif)
+{
+    if (name && !*name) name = NULL;
+    if (name) {
+        if (tt_object *ex = tt_named_lookup(name)) {
+            if (!is_job(ex)) { tt_object_release(ex); return J_OBJECT_TYPE_MISMATCH; }
+            if (!openif) { tt_object_release(ex); return J_OBJECT_NAME_COLLISION; }
+            HANDLE h = job_handle(ex, inherit);
+            if (!h) { tt_object_release(ex); return J_NO_MEMORY; }
+            *out = h;
+            return J_OBJECT_NAME_EXISTS;
+        }
+    }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     job *j = new job();
     o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
     { tt::ScopedLock l(job_lock); j->id = ++job_serial; all_jobs.push_back(j); }
-    return tt_handle_alloc(o);
+    if (name) { o->name = strdup(name); tt_named_register(o); }
+    HANDLE h = job_handle(o, inherit);
+    if (!h) { tt_object_release(o); return J_NO_MEMORY; }
+    *out = h;
+    return J_SUCCESS;
 }
-static WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name) { (void)name; return tt_CreateJobObjectW(sa, NULL); }
-static WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *name) { (void)access; (void)inherit; (void)name; tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
-static WINAPI BOOL tt_AssignProcessToJobObject(HANDLE jh, HANDLE ph)
+NTSTATUS job_open(HANDLE *out, const char *name, bool inherit)
 {
-    tt::Ref jr; job *j = job_of(jh, jr);
-    if (!j) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_object *o = name && *name ? tt_named_lookup(name) : NULL;
+    if (!o) return J_OBJECT_NAME_NOT_FOUND;
+    if (!is_job(o)) { tt_object_release(o); return J_OBJECT_TYPE_MISMATCH; }
+    HANDLE h = job_handle(o, inherit);
+    if (!h) { tt_object_release(o); return J_NO_MEMORY; }
+    *out = h;
+    return J_SUCCESS;
+}
+bool self_process(const tt_object *o) { return o->u.process.pid == getpid(); }
+/* this process is in a job (no process object stands for it: the jobs remember it) */
+bool self_in_any_job(void) { for (job *j : all_jobs) if (j->has_self) return true; return false; }
+NTSTATUS job_assign(HANDLE jh, HANDLE ph)
+{
+    tt::Ref jr; job *j;
+    if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
     tt::ScopedLock l(job_lock);
-    if (ph == (HANDLE)(LONG_PTR)-1) { j->has_self = true; return TRUE; }
+    tt::Ref self_ref;
+    if (ph != (HANDLE)(LONG_PTR)-1) {
+        self_ref = tt::handle(ph, 0);
+        if (!self_ref) return J_INVALID_HANDLE;
+        if (self_ref->type != TT_OBJ_PROCESS) return J_OBJECT_TYPE_MISMATCH;
+    }
+    if (ph == (HANDLE)(LONG_PTR)-1 || self_process(self_ref.get())) {
+        if (!j->has_self) { j->has_self = true; j->total++; job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid()); }
+        return J_SUCCESS;
+    }
     tt_object *o = tt_handle_get(ph, TT_OBJ_PROCESS);   /* the job keeps this reference while it runs */
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (o->u.process.job_id == j->id) { tt_object_release(o); return TRUE; }   /* already a member */
+    if (!o) return J_INVALID_HANDLE;
+    if (o->u.process.job_id == j->id) { tt_object_release(o); return J_SUCCESS; }   /* already a member */
     o->u.process.job_id = j->id;
     j->total++;
     job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
@@ -628,88 +691,208 @@ static WINAPI BOOL tt_AssignProcessToJobObject(HANDLE jh, HANDLE ph)
         if (!alive && !j->has_self) job_post(j, JOB_MSG_ACTIVE_PROCESS_ZERO, 0);
         tt_object_release(o);
     }
-    return TRUE;
+    return J_SUCCESS;
 }
-static WINAPI BOOL tt_IsProcessInJob(HANDLE ph, HANDLE jh, BOOL *result)
+/* jh NULL: any job */
+NTSTATUS job_contains(HANDLE ph, HANDLE jh)
 {
-    if (!result) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *result = FALSE;
-    if (!jh) return TRUE;   /* "any job": Titania processes start outside jobs */
-    tt::Ref jr; job *j = job_of(jh, jr);
-    if (!j) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::Ref jr; job *j = NULL;
+    if (jh) if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
+    tt::Ref p;
+    if (ph != (HANDLE)(LONG_PTR)-1) {
+        p = tt::handle(ph, 0);
+        if (!p) return J_INVALID_HANDLE;
+        if (p->type != TT_OBJ_PROCESS) return J_OBJECT_TYPE_MISMATCH;
+    }
     tt::ScopedLock l(job_lock);
-    if (ph == (HANDLE)(LONG_PTR)-1) { *result = j->has_self; return TRUE; }
-    tt::Ref p = tt::handle(ph, TT_OBJ_PROCESS);
-    if (p && p->u.process.job_id == j->id) *result = TRUE;   /* also once it has ended */
-    return TRUE;
+    bool in;
+    if (ph == (HANDLE)(LONG_PTR)-1 || self_process(p.get())) in = j ? j->has_self : self_in_any_job();
+    else in = j ? p->u.process.job_id == j->id : p->u.process.job_id != 0;   /* also once it has ended */
+    return in ? J_PROCESS_IN_JOB : J_PROCESS_NOT_IN_JOB;
 }
-/* JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags is at offset 16 in both the basic (2) and extended (9) classes */
-static WINAPI BOOL tt_SetInformationJobObject(HANDLE jh, int cls, void *info, DWORD len)
+NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
 {
-    tt::Ref jr; job *j = job_of(jh, jr);
-    if (!j) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (cls == 7) {   /* JOBOBJECT_ASSOCIATE_COMPLETION_PORT: { CompletionKey, CompletionPort } */
-        if (!info || len < 2 * sizeof(void *)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-        tt_object *p = tt_handle_get(*(HANDLE *)((BYTE *)info + sizeof(void *)), TT_OBJ_IOCP);
-        if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::Ref jr; job *j;
+    if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
+    switch (cls) {
+    case 7: {   /* JobObjectAssociateCompletionPortInformation: { CompletionKey, CompletionPort } */
+        if (len != 2 * sizeof(void *)) return J_INFO_LENGTH_MISMATCH;
+        if (!info) return J_ACCESS_VIOLATION;
+        tt_object *p = tt_handle_get(*(HANDLE *)((const BYTE *)info + sizeof(void *)), TT_OBJ_IOCP);
+        if (!p) return J_INVALID_PARAMETER;
         tt::ScopedLock l(job_lock);
         if (j->port) tt_object_release(j->port);
-        j->port = p; j->key = *(ULONG_PTR *)info;
-        return TRUE;
+        j->port = p; j->key = *(const ULONG_PTR *)info;
+        return J_SUCCESS;
     }
-    if (cls == 2 || cls == 9) {
-        if (!info || len < (cls == 2 ? (TT_64 ? 64u : 48u) : (TT_64 ? 144u : 112u))) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-        j->limit_flags = *(DWORD *)((BYTE *)info + 16);
+    case 2: case 9: {   /* basic / extended limits: the flags are kept (KILL_ON_JOB_CLOSE acts) */
+        if (len != (cls == 2 ? JOB_BASIC_LIMIT : JOB_EXT_LIMIT)) return J_INFO_LENGTH_MISMATCH;
+        if (!info) return J_ACCESS_VIOLATION;
+        DWORD f = *(const DWORD *)((const BYTE *)info + 16);
+        if (f & ~(cls == 2 ? JOB_BASIC_FLAGS : JOB_EXT_FLAGS)) return J_INVALID_PARAMETER;
+        tt::ScopedLock l(job_lock);
+        j->limit_flags = f;
+        return J_SUCCESS;
     }
-    return TRUE;   /* other classes (UI restrictions, CPU rates, completion ports) are accepted */
+    case 4:   /* JobObjectBasicUIRestrictions: { UIRestrictionsClass } */
+        if (len != 4) return J_INFO_LENGTH_MISMATCH;
+        if (!info) return J_ACCESS_VIOLATION;
+        if (*(const DWORD *)info & ~0xFFu) return J_INVALID_PARAMETER;   /* JOB_OBJECT_UI_VALID_FLAGS */
+        { tt::ScopedLock l(job_lock); j->ui = *(const DWORD *)info; }
+        return J_SUCCESS;
+    default:
+        if (cls == 0 || cls > 50) return J_INVALID_PARAMETER;   /* past MaxJobObjectInfoClass */
+        return J_SUCCESS;   /* the other limits (CPU rates, network, notifications) are accepted, not enforced */
+    }
 }
-/* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
-static const DWORD JOB_BASIC_LIMIT = TT_64 ? 64 : 48, JOB_EXT_LIMIT = TT_64 ? 144 : 112;
-static WINAPI BOOL tt_QueryInformationJobObject(HANDLE jh, int cls, void *info, DWORD len, DWORD *ret)
+NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret)
 {
-    tt::Ref jr; job *j = jh ? job_of(jh, jr) : NULL;
-    if (jh && !j) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::Ref jr; job *j = NULL;
+    if (jh) if (NTSTATUS st = job_ref(jh, jr, &j)) return st;   /* NULL: the caller's job (none: zeros) */
     BYTE *b = (BYTE *)info;
-    auto need = [&](DWORD n) { if (ret) *ret = n; if (!b || len < n) { tt_set_last_error(ERROR_BAD_LENGTH); return false; } memset(b, 0, n); return true; };
+    auto need = [&](ULONG n) -> NTSTATUS { if (len < n) return J_INFO_LENGTH_MISMATCH; if (!b) return J_ACCESS_VIOLATION; memset(b, 0, n); if (ret) *ret = n; return J_SUCCESS; };
     tt::ScopedLock l(job_lock);
+    NTSTATUS st;
     switch (cls) {
-    case 1:   /* basic accounting: TotalProcesses, ActiveProcesses */
-        if (!need(48)) return FALSE;
-        if (j) { *(DWORD *)(b + 36) = j->total + j->has_self; *(DWORD *)(b + 40) = (DWORD)j->procs.size() + j->has_self; }
-        return TRUE;
-    case 2: if (!need(JOB_BASIC_LIMIT)) return FALSE; if (j) *(DWORD *)(b + 16) = j->limit_flags; return TRUE;
-    case 9: if (!need(JOB_EXT_LIMIT)) return FALSE; if (j) *(DWORD *)(b + 16) = j->limit_flags; return TRUE;
-    case 3: {   /* JOBOBJECT_BASIC_PROCESS_ID_LIST */
-        const DWORD E = sizeof(ULONG_PTR);
-        DWORD n = j ? (DWORD)j->procs.size() + j->has_self : 0, fit = len >= 8 ? (len - 8) / E : 0;
-        if (ret) *ret = 8 + E * n;
-        if (!b || len < 8) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-        ((DWORD *)b)[0] = n; ((DWORD *)b)[1] = n < fit ? n : fit;
-        DWORD k = 0;
-        if (j && j->has_self && k < fit) ((ULONG_PTR *)(b + 8))[k++] = (ULONG_PTR)getpid();
-        if (j) for (tt_object *o : j->procs) if (k < fit) ((ULONG_PTR *)(b + 8))[k++] = (ULONG_PTR)o->u.process.pid;
-        if (fit < n) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-        return TRUE;
+    case 1: case 8:   /* basic accounting (48 bytes: TotalProcesses at 36, ActiveProcesses at 40), + IO_COUNTERS (48) */
+        if ((st = need(cls == 1 ? 48 : 96))) return st;
+        if (j) { *(DWORD *)(b + 36) = j->total; *(DWORD *)(b + 40) = (DWORD)j->procs.size() + j->has_self; }
+        return J_SUCCESS;
+    case 2: if ((st = need(JOB_BASIC_LIMIT))) return st; if (j) *(DWORD *)(b + 16) = j->limit_flags; return J_SUCCESS;
+    case 9: if ((st = need(JOB_EXT_LIMIT))) return st; if (j) *(DWORD *)(b + 16) = j->limit_flags; return J_SUCCESS;
+    case 4: if ((st = need(4))) return st; if (j) *(DWORD *)b = j->ui; return J_SUCCESS;
+    case 3: {   /* JOBOBJECT_BASIC_PROCESS_ID_LIST: the running members */
+        const ULONG E = sizeof(ULONG_PTR), H = 2 * sizeof(DWORD) > E ? 2 * sizeof(DWORD) : E;
+        if (len < H + E) return J_INFO_LENGTH_MISMATCH;   /* the header and one entry */
+        if (!b) return J_ACCESS_VIOLATION;
+        DWORD n = j ? (DWORD)j->procs.size() + j->has_self : 0, fit = (len - H) / E, k = 0;
+        ULONG_PTR *ids = (ULONG_PTR *)(b + H);
+        if (j && j->has_self && k < fit) ids[k++] = (ULONG_PTR)getpid();
+        if (j) for (tt_object *o : j->procs) if (k < fit) ids[k++] = (ULONG_PTR)o->u.process.pid;
+        ((DWORD *)b)[0] = n; ((DWORD *)b)[1] = k;
+        if (ret) *ret = H + E * k;
+        return k < n ? J_MORE_ENTRIES : J_SUCCESS;
     }
-    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    default: return cls == 0 || cls > 50 ? J_INVALID_PARAMETER : (NTSTATUS)0xC0000002 /* STATUS_NOT_IMPLEMENTED */;
     }
 }
-static WINAPI BOOL tt_TerminateJobObject(HANDLE jh, UINT code)
+NTSTATUS job_terminate(HANDLE jh, UINT code)
 {
-    tt::Ref jr; job *j = job_of(jh, jr);
-    if (!j) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::Ref jr; job *j;
+    if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
     std::vector<tt_object *> procs;
-    { tt::ScopedLock l(job_lock); procs = j->procs; }
+    bool self;
+    { tt::ScopedLock l(job_lock); procs = j->procs; for (tt_object *o : procs) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); self = j->has_self; }
     for (tt_object *o : procs) {
-        if (o->u.process.exited) continue;
-        if (o->u.process.shared && !tt_spawn_claim_exit(o->u.process.shared, code)) continue;   /* it ended first */
-        if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
+        if (!o->u.process.exited && (!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, code)) && o->u.process.pidfd >= 0)
+            pidfd_kill(o->u.process.pidfd, SIGKILL);   /* (claim fails: it ended first) */
+        tt_object_release(o);
     }
-    if (j->has_self) tt_exit_process((int)code);
+    if (self) tt_exit_process((int)code);
+    return J_SUCCESS;
+}
+/* kernel32's last error for a job call's NTSTATUS */
+DWORD job_error(NTSTATUS st)
+{
+    switch (st) {
+    case J_INFO_LENGTH_MISMATCH: return ERROR_BAD_LENGTH;
+    case J_INVALID_HANDLE: case J_OBJECT_TYPE_MISMATCH: return ERROR_INVALID_HANDLE;
+    case J_ACCESS_VIOLATION: return 998;   /* ERROR_NOACCESS */
+    case J_MORE_ENTRIES: return ERROR_MORE_DATA;
+    case J_OBJECT_NAME_NOT_FOUND: return ERROR_FILE_NOT_FOUND;
+    case J_NO_MEMORY: return ERROR_NOT_ENOUGH_MEMORY;
+    case (NTSTATUS)0xC0000002: return ERROR_INVALID_FUNCTION;
+    default: return ERROR_INVALID_PARAMETER;
+    }
+}
+BOOL job_bool(NTSTATUS st) { if (st) { tt_set_last_error(job_error(st)); return FALSE; } return TRUE; }
+}
+
+/* ------------------------------------------------------------------ kernel32 */
+
+static WINAPI HANDLE tt_CreateJobObjectW(void *sa, const WCHAR *name)
+{
+    tt::U8 n(name);
+    HANDLE h = NULL;
+    NTSTATUS st = job_create(&h, n, tt_sa_inherit(sa), true);
+    if (st == J_OBJECT_NAME_EXISTS) { tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
+    if (st) { tt_set_last_error(job_error(st)); return NULL; }
+    tt_set_last_error(0);
+    return h;
+}
+static WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name) { tt::U16 n(name); return tt_CreateJobObjectW(sa, n); }
+static WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *name)
+{
+    (void)access;
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    tt::U8 n(name);
+    HANDLE h = NULL;
+    NTSTATUS st = job_open(&h, n, inherit);
+    if (st) { tt_set_last_error(job_error(st)); return NULL; }
+    return h;
+}
+static WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    tt::U16 n(name);
+    return tt_OpenJobObjectW(access, inherit, n);
+}
+static WINAPI BOOL tt_AssignProcessToJobObject(HANDLE jh, HANDLE ph) { return job_bool(job_assign(jh, ph)); }
+static WINAPI BOOL tt_IsProcessInJob(HANDLE ph, HANDLE jh, BOOL *result)
+{
+    NTSTATUS st = job_contains(ph, jh);
+    if (st != J_PROCESS_IN_JOB && st != J_PROCESS_NOT_IN_JOB) { tt_set_last_error(job_error(st)); return FALSE; }
+    if (!result) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    *result = st == J_PROCESS_IN_JOB;
     return TRUE;
 }
+static WINAPI BOOL tt_SetInformationJobObject(HANDLE jh, int cls, void *info, DWORD len) { return job_bool(job_set(jh, (ULONG)cls, info, len)); }
+static WINAPI BOOL tt_QueryInformationJobObject(HANDLE jh, int cls, void *info, DWORD len, DWORD *ret)
+{
+    ULONG r = 0;
+    NTSTATUS st = job_query(jh, (ULONG)cls, info, len, &r);
+    if (ret && (!st || st == J_MORE_ENTRIES)) *ret = r;
+    return job_bool(st);
+}
+static WINAPI BOOL tt_TerminateJobObject(HANDLE jh, UINT code) { return job_bool(job_terminate(jh, code)); }
+
+/* ------------------------------------------------------------------ ntdll */
+
+extern NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);   /* ntdll_obj.cpp */
+static WINAPI NTSTATUS tt_NtCreateJobObject(HANDLE *out, DWORD access, const JOA *oa)
+{
+    (void)access;
+    if (!out) return J_ACCESS_VIOLATION;
+    std::u16string n;
+    if (NTSTATUS st = tt_nt_object_name(oa, n, false)) return st;
+    tt::U8 name(n.empty() ? NULL : (const WCHAR *)n.c_str());
+    return job_create(out, name, oa && (oa->Attributes & J_OBJ_INHERIT), oa && (oa->Attributes & J_OBJ_OPENIF));
+}
+static WINAPI NTSTATUS tt_NtOpenJobObject(HANDLE *out, DWORD access, const JOA *oa)
+{
+    (void)access;
+    if (!out) return J_ACCESS_VIOLATION;
+    if (!oa) return J_INVALID_PARAMETER;
+    std::u16string n;
+    if (NTSTATUS st = tt_nt_object_name(oa, n, true)) return st;
+    tt::U8 name((const WCHAR *)n.c_str());
+    return job_open(out, name, oa->Attributes & J_OBJ_INHERIT);
+}
+static WINAPI NTSTATUS tt_NtAssignProcessToJobObject(HANDLE jh, HANDLE ph) { return job_assign(jh, ph); }
+static WINAPI NTSTATUS tt_NtIsProcessInJob(HANDLE ph, HANDLE jh) { return job_contains(ph, jh); }
+static WINAPI NTSTATUS tt_NtSetInformationJobObject(HANDLE jh, ULONG cls, void *info, ULONG len) { return job_set(jh, cls, info, len); }
+static WINAPI NTSTATUS tt_NtQueryInformationJobObject(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret) { return job_query(jh, cls, info, len, ret); }
+static WINAPI NTSTATUS tt_NtTerminateJobObject(HANDLE jh, NTSTATUS code) { return job_terminate(jh, (UINT)code); }
+
+TT_EXPORTS("ntdll", spawn_jobs,
+    TT_X(NtCreateJobObject), TT_X(NtOpenJobObject), TT_X(NtAssignProcessToJobObject), TT_X(NtIsProcessInJob),
+    TT_X(NtSetInformationJobObject), TT_X(NtQueryInformationJobObject), TT_X(NtTerminateJobObject),
+    { "ZwCreateJobObject", (void *)tt_NtCreateJobObject }, { "ZwOpenJobObject", (void *)tt_NtOpenJobObject },
+    { "ZwAssignProcessToJobObject", (void *)tt_NtAssignProcessToJobObject }, { "ZwIsProcessInJob", (void *)tt_NtIsProcessInJob },
+    { "ZwSetInformationJobObject", (void *)tt_NtSetInformationJobObject }, { "ZwQueryInformationJobObject", (void *)tt_NtQueryInformationJobObject },
+    { "ZwTerminateJobObject", (void *)tt_NtTerminateJobObject })
 
 TT_EXPORTS("kernel32", spawn,
     TT_X(CreateProcessW), TT_X(CreateProcessA), TT_X(GetExitCodeProcess),
-    TT_X(CreateJobObjectW), TT_X(CreateJobObjectA), TT_X(OpenJobObjectW), TT_X(AssignProcessToJobObject), TT_X(IsProcessInJob),
+    TT_X(CreateJobObjectW), TT_X(CreateJobObjectA), TT_X(OpenJobObjectW), TT_X(OpenJobObjectA), TT_X(AssignProcessToJobObject), TT_X(IsProcessInJob),
     TT_X(SetInformationJobObject), TT_X(QueryInformationJobObject), TT_X(TerminateJobObject))
