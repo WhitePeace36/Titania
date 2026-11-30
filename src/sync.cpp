@@ -1882,42 +1882,100 @@ static WINAPI BOOL tt_TlsSetValue(DWORD i, void *v)
     return FALSE;
 }
 
-/* FLS: like TLS plus destructor callbacks at thread exit (MSVC CRT depends on these). */
+/* FLS: like TLS plus destructor callbacks at thread exit (MSVC CRT depends on these). Every
+ * thread and fiber with values has a block on one list, so FlsFree can run the slot's callback
+ * for the values of all of them and clear them, as Windows does: a later FlsAlloc that gets the
+ * same index must not find (and hand its own callback) another module's stale pointers. */
 #define FLS_MAX 4096
 typedef void (WINAPI *fls_cb_t)(void *);
 static fls_cb_t fls_cbs[FLS_MAX];
 static uint8_t fls_used[FLS_MAX];
 static __thread void **fls_values;
+struct fls_block { fls_block *prev, *next; void *v[FLS_MAX]; };
+static fls_block *fls_blocks;
+static pthread_mutex_t fls_list_lock = PTHREAD_MUTEX_INITIALIZER;   /* after tls_lock */
+static fls_block *fls_block_of(void **values) { return (fls_block *)((char *)values - offsetof(fls_block, v)); }
+static void **fls_block_new(void)
+{
+    fls_block *b = (fls_block *)calloc(1, sizeof *b);
+    if (!b) return NULL;
+    pthread_mutex_lock(&fls_list_lock);
+    b->next = fls_blocks; if (fls_blocks) fls_blocks->prev = b; fls_blocks = b;
+    pthread_mutex_unlock(&fls_list_lock);
+    return b->v;
+}
+static void fls_block_unlink(void **values)
+{
+    fls_block *b = fls_block_of(values);
+    pthread_mutex_lock(&fls_list_lock);
+    if (b->prev) b->prev->next = b->next; else fls_blocks = b->next;
+    if (b->next) b->next->prev = b->prev;
+    b->prev = b->next = NULL;
+    pthread_mutex_unlock(&fls_list_lock);
+}
 
 static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
 {
     pthread_mutex_lock(&tls_lock);
     for (DWORD i = 1; i < FLS_MAX; i++) if (!fls_used[i]) { fls_used[i] = 1; fls_cbs[i] = cb; pthread_mutex_unlock(&tls_lock); return i; }
     pthread_mutex_unlock(&tls_lock);
+    tt_set_last_error(ERROR_NO_MORE_ITEMS);
     return 0xFFFFFFFF;
 }
-static WINAPI BOOL tt_FlsFree(DWORD i) { if (i >= FLS_MAX) return FALSE; fls_used[i] = 0; fls_cbs[i] = NULL; return TRUE; }
-static WINAPI void *tt_FlsGetValue(DWORD i) { return (fls_values && i < FLS_MAX) ? fls_values[i] : NULL; }
+/* the slot's callback runs (on this thread) for every non-NULL value of every thread and fiber */
+static WINAPI BOOL tt_FlsFree(DWORD i)
+{
+    pthread_mutex_lock(&tls_lock);
+    if (!i || i >= FLS_MAX || !fls_used[i]) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    fls_cb_t cb = fls_cbs[i];
+    size_t n = 0, cap = 0;
+    void **vals = NULL;
+    pthread_mutex_lock(&fls_list_lock);
+    for (fls_block *b = fls_blocks; b; b = b->next) {
+        void *v = b->v[i];
+        if (!v) continue;
+        b->v[i] = NULL;
+        if (!cb) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 16; void **nv = (void **)realloc(vals, cap * sizeof *vals); if (!nv) break; vals = nv; }
+        vals[n++] = v;
+    }
+    pthread_mutex_unlock(&fls_list_lock);
+    fls_cbs[i] = NULL;
+    fls_used[i] = 0;
+    pthread_mutex_unlock(&tls_lock);
+    for (size_t k = 0; k < n; k++) cb(vals[k]);
+    free(vals);
+    return TRUE;
+}
+static WINAPI void *tt_FlsGetValue(DWORD i)
+{
+    if (!i || i >= FLS_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    tt_set_last_error(0);
+    return fls_values ? fls_values[i] : NULL;
+}
 static WINAPI BOOL tt_FlsSetValue(DWORD i, void *v)
 {
-    if (i >= FLS_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!fls_values) fls_values = ((void**)calloc(FLS_MAX, sizeof(void *)));
+    if (!i || i >= FLS_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!fls_values && !(fls_values = fls_block_new())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     fls_values[i] = v;
     return TRUE;
 }
 /* fibers: each has its own FLS values; SwitchToFiber swaps the thread's pointer */
 void **tt_fls_swap(void **values) { void **old = fls_values; fls_values = values; return old; }
-void tt_fls_destroy(void **values)
+static void fls_run_callbacks(void **values)
 {
+    fls_block_unlink(values);   /* FlsFree no longer sees them */
     for (int i = 1; i < FLS_MAX; i++) if (values[i] && fls_cbs[i]) { void *v = values[i]; values[i] = NULL; fls_cbs[i](v); }
-    free(values);
+    free(fls_block_of(values));
 }
+void tt_fls_destroy(void **values) { fls_run_callbacks(values); }
 void tt_fls_thread_exit(tt_thread *t)
 {
     (void)t;
     if (!fls_values) return;
-    for (int i = 1; i < FLS_MAX; i++) if (fls_values[i] && fls_cbs[i]) { void *v = fls_values[i]; fls_values[i] = NULL; fls_cbs[i](v); }
-    free(fls_values); fls_values = NULL;
+    void **v = fls_values;
+    fls_run_callbacks(v);
+    fls_values = NULL;
 }
 
 /* ------------------------------------------------------------------ interlocked SLIST */

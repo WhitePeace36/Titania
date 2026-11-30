@@ -53,6 +53,65 @@ static DWORD WINAPI thread_with_fiber(void *arg)
     return 2;
 }
 
+/* FlsAlloc/FlsFree/FlsGetValue/FlsSetValue (Wine's kernel32/tests/fiber.c values) */
+static volatile LONG fls_free_cb_calls; static void *volatile fls_free_cb_last;
+static void WINAPI fls_free_cb(void *v) { InterlockedIncrement(&fls_free_cb_calls); fls_free_cb_last = v; }
+static void WINAPI fls_other_cb(void *v) { if (v) fls_free_cb_last = (void *)0xBAD; }
+static HANDLE fls_set_ev, fls_go_ev; static DWORD fls_thread_index;
+static DWORD WINAPI fls_thread(void *p)
+{
+    (void)p;
+    FlsSetValue(fls_thread_index, (void *)0x7777);
+    SetEvent(fls_set_ev);
+    WaitForSingleObject(fls_go_ev, 10000);
+    return FlsGetValue(fls_thread_index) == NULL ? 0 : 1;   /* cleared by FlsFree on the other thread */
+}
+static void test_fls_free(void)
+{
+    DWORD i;
+    /* failures: index 0, out of range, not allocated */
+    SetLastError(0xdeadbeef); CHECK(!FlsFree(0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!FlsFree(FLS_OUT_OF_INDEXES) && GetLastError() == ERROR_INVALID_PARAMETER);
+    i = FlsAlloc(NULL);
+    CHECK(i != FLS_OUT_OF_INDEXES && i != 0);
+    CHECK(FlsFree(i));
+    SetLastError(0xdeadbeef); CHECK(!FlsFree(i) && GetLastError() == ERROR_INVALID_PARAMETER);   /* freed twice */
+    SetLastError(0xdeadbeef); CHECK(!FlsSetValue(0, (void *)1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(FlsGetValue(0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* success: FlsGetValue clears the last error */
+    i = FlsAlloc(NULL);
+    CHECK(FlsSetValue(i, (void *)0x1234));
+    SetLastError(0xdeadbeef); CHECK(FlsGetValue(i) == (void *)0x1234 && GetLastError() == ERROR_SUCCESS);
+    CHECK(FlsFree(i));
+
+    /* bug: FlsFree neither ran the callback nor cleared the values, so the next FlsAlloc of the
+     * index found another owner's stale pointer and its callback got it at thread exit */
+    fls_free_cb_calls = 0; fls_free_cb_last = NULL;
+    i = FlsAlloc(fls_free_cb);
+    CHECK(FlsSetValue(i, (void *)0x1587));
+    CHECK(FlsFree(i) && fls_free_cb_calls == 1 && fls_free_cb_last == (void *)0x1587);
+    DWORD j = FlsAlloc(fls_other_cb);
+    CHECK(j == i);                       /* the same index again (not a requirement, makes the check meaningful) */
+    CHECK(FlsGetValue(j) == NULL);       /* starts out empty */
+    CHECK(FlsFree(j));
+    /* a NULL value: no callback */
+    fls_free_cb_calls = 0;
+    i = FlsAlloc(fls_free_cb);
+    CHECK(FlsSetValue(i, NULL) && FlsFree(i) && fls_free_cb_calls == 0);
+    /* values of other threads: their callbacks run here, the values are cleared */
+    fls_free_cb_calls = 0; fls_free_cb_last = NULL;
+    fls_thread_index = FlsAlloc(fls_free_cb);
+    fls_set_ev = CreateEventA(NULL, FALSE, FALSE, NULL); fls_go_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, fls_thread, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(fls_set_ev, 10000) == WAIT_OBJECT_0);
+    CHECK(FlsFree(fls_thread_index) && fls_free_cb_calls == 1 && fls_free_cb_last == (void *)0x7777);
+    SetEvent(fls_go_ev);
+    DWORD code = 99;
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0);
+    CHECK(fls_free_cb_calls == 1);       /* not again at the thread's exit */
+    CloseHandle(t); CloseHandle(fls_set_ev); CloseHandle(fls_go_ev);
+}
+
 int main(void)
 {
     CHECK(!IsThreadAFiber());
@@ -82,6 +141,8 @@ int main(void)
     DWORD code = 99;
     CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0 && returned_proc_ran);
     CloseHandle(t);
+
+    test_fls_free();
 
     if (!fails) printf("FIBER OK\n");
     return fails;
