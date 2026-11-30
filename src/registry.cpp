@@ -200,8 +200,25 @@ void destroy_children(Key *k)
 
 /* ------------------------------------------------------------------ persistence */
 
-std::string utf8(const u16 &s) { tt::U8 u((const WCHAR *)s.c_str(), (int)s.size()); return u.c_str() ? u.c_str() : ""; }
-u16 utf16(const std::string &s) { tt::U16 w(s.c_str(), (int)s.size()); return w.c_str() ? u16((const char16_t *)w.c_str()) : u16(); }
+/* conversions keep embedded NULs (REG_SZ data may hold them) */
+std::string utf8(const u16 &s)
+{
+    std::string r;
+    if (s.empty()) return r;
+    int n = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
+    r.resize(n > 0 ? n : 0);
+    if (n > 0) tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), &r[0], n);
+    return r;
+}
+u16 utf16(const std::string &s)
+{
+    u16 r;
+    if (s.empty()) return r;
+    int n = tt_utf8_to_utf16(s.data(), (int)s.size(), nullptr, 0);
+    r.resize(n > 0 ? n : 0);
+    if (n > 0) tt_utf8_to_utf16(s.data(), (int)s.size(), (WCHAR *)&r[0], n);
+    return r;
+}
 
 std::string escape(const u16 &s)
 {

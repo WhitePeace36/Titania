@@ -88,9 +88,16 @@ static BOOL has_shared(const WCHAR *name)
     if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, KEY_READ, &k)) { ok = !RegQueryValueExW(k, name, NULL, NULL, (BYTE *)&v, &l); RegCloseKey(k); }
     return ok;
 }
+static const WCHAR zeroed_str[] = L"This\0Breaks\0\0A\0Lot\0\0";   /* test_embedded_nul */
 static int child_mode(int argc, char **argv)
 {
     WCHAR name[64];
+    if (!strcmp(argv[1], "child-nul")) {   /* the zeroed string as the parent stored it */
+        WCHAR buf[64]; DWORD len = sizeof buf, type = 0;
+        LONG r = RegGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaNul", L"Zeroed", RRF_RT_ANY, &type, buf, &len);
+        if (r || type != REG_SZ || len != sizeof zeroed_str || memcmp(buf, zeroed_str, len)) { printf("child-nul: r=%ld len=%lu\n", r, len); return 1; }
+        return 0;
+    }
     if (!strcmp(argv[1], "child-write")) { swprintf(name, 64, L"%hs", argv[2]); set_shared(name, 1); return 0; }   /* saved at exit */
     if (!strcmp(argv[1], "child-hold")) {   /* loads the registry, waits for the go file, then changes something else */
         swprintf(name, 64, L"%hs", argv[2]);
@@ -194,6 +201,27 @@ static int share_tests(int argc, char **argv)
     return !ok;
 }
 
+/* REG_SZ data with embedded NULs keeps all its bytes when the hive is saved and read back (bug: the
+ * stored text was cut at the first NUL, so RegFlushKey or any other process's save shortened it) */
+static void test_embedded_nul(void)
+{
+    HKEY k; DWORD type, len; LONG r;
+    const WCHAR *str = zeroed_str;
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNul", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "nul key");
+    CHECK(RegSetValueExW(k, L"Zeroed", 0, REG_SZ, (const BYTE *)str, sizeof zeroed_str) == 0, "set zeroed");
+    CHECK(RegFlushKey(k) == 0, "flush");
+    WCHAR buf[64]; len = sizeof buf;
+    r = RegQueryValueExW(k, L"Zeroed", NULL, &type, (BYTE *)buf, &len);
+    CHECK(r == 0 && type == REG_SZ && len == sizeof zeroed_str && !memcmp(buf, str, sizeof zeroed_str), "zeroed string: r=%ld len=%lu", r, len);
+    CHECK(run_self("child-nul x") == 0, "zeroed string read back from the saved hive by another process");
+    /* failing case: a buffer too small for all of it */
+    len = 10;
+    r = RegQueryValueExW(k, L"Zeroed", NULL, &type, (BYTE *)buf, &len);
+    CHECK(r == ERROR_MORE_DATA && len == sizeof zeroed_str, "zeroed string size r=%ld len=%lu", r, len);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaNul");
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -283,6 +311,7 @@ int main(int argc, char **argv) {
     printf("ProductName=%s, CPU=%s\n", prod, cpu);
     test_notify();
     test_shared();
+    test_embedded_nul();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }
