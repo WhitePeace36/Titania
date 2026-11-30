@@ -1120,6 +1120,27 @@ static void test_dds(void)
     }
 }
 
+/* ---- malformed files: sizes and lengths taken from the file must never reach memory unchecked ---- */
+static void test_malformed(void)
+{
+    HRESULT hr; IWICBitmapDecoder *d; IWICBitmapFrameDecode *fr;
+    /* BMP RLE8, width 0x40000001: the 32bppBGR row is 0x100000004 bytes. Bug: CopyPixels truncated the
+     * row size to 32 bits (4), accepted stride 4 and the decoder cleared 16 GiB of the caller's buffer. */
+    BYTE bmp[14 + 40 + 4 + 2]; memset(bmp, 0, sizeof bmp);
+    bmp[0] = 'B'; bmp[1] = 'M'; put32(bmp + 2, sizeof bmp); put32(bmp + 10, 14 + 40 + 4);
+    put32(bmp + 14, 40); put32(bmp + 18, 0x40000001); put32(bmp + 22, 1); put16(bmp + 26, 1); put16(bmp + 28, 8);
+    put32(bmp + 30, BI_RLE8); put32(bmp + 46, 1);
+    bmp[58] = 0; bmp[59] = 1;   /* end of bitmap */
+    d = decode_bytes(bmp, sizeof bmp, &hr);
+    CHECKHR(hr, S_OK);
+    if (d) {
+        BYTE px[4];
+        fr = NULL; IWICBitmapDecoder_GetFrame(d, 0, &fr);
+        if (fr) { CHECKHR(IWICBitmapFrameDecode_CopyPixels(fr, NULL, 4, 4, px), E_INVALIDARG); IWICBitmapFrameDecode_Release(fr); }
+        IWICBitmapDecoder_Release(d);
+    }
+}
+
 /* ---- component infos ---- */
 static void test_info(void)
 {
@@ -1244,6 +1265,7 @@ int main(int argc, char **argv)
     test_ico();
     test_tiff();
     test_dds();
+    test_malformed();
     test_info();
     IWICImagingFactory_Release(fac);
     if (!fails) printf("WIC OK\n");

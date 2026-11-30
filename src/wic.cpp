@@ -39,7 +39,7 @@ HRESULT wic_check_rect(const WICRect *rc, UINT w, UINT h, UINT bpp, UINT stride,
         return E_INVALIDARG;
     *out = *rc;
     if (!rc->Width || !rc->Height) return S_OK;
-    UINT rb = wic_row_bytes(bpp, rc->Width);
+    uint64_t rb = ((uint64_t)bpp * (UINT)rc->Width + 7) / 8;   /* 64-bit: a row can exceed 4 GiB */
     if (stride < rb) return E_INVALIDARG;
     if (!buf) return E_INVALIDARG;
     if ((uint64_t)stride * (rc->Height - 1) + rb > size) return WINCODEC_ERR_INSUFFICIENTBUFFER;
