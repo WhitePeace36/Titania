@@ -45,7 +45,7 @@ enum { NP_PTR = 3, NP_LDOUBLE, NP_DOUBLE, NP_UINT64, NP_INT64, NP_ULONG, NP_LONG
 /* numpunct's vftable slots */
 enum { NPU_DP = 3, NPU_SEP, NPU_GROUPING, NPU_FALSE, NPU_TRUE };
 typedef int (CDECL *snprintf_t)(char *, size_t, const char *, ...);
-inline snprintf_t crt_snprintf() { return MSVCP_API("msvcrt", "_snprintf", snprintf_t); }
+inline snprintf_t crt_snprintf() { return MSVCP_API("ucrtbase", "_snprintf", snprintf_t); }
 
 template <class C> void put_char(ostreambuf_iter<C> *it, C c)
 {

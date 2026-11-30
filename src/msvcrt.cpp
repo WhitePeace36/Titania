@@ -60,240 +60,13 @@ void tt_crt_flush_all(void) { fflush(NULL); }
 static CDECL msFILE *tt___iob_func(void) { return iob; }
 static CDECL msFILE *tt___acrt_iob_func(unsigned i) { return i < IOB_ENTRIES ? &iob[i] : NULL; }
 
-/* ------------------------------------------------------------------ printf engine */
-
-typedef struct { char *buf; size_t len, cap; } sbuf;
-static void sb_put(sbuf *s, const char *p, size_t n)
-{
-    if (s->len + n + 1 > s->cap) { s->cap = (s->len + n + 1) * 2 + 64; s->buf = ((char*)realloc(s->buf, s->cap)); }
-    memcpy(s->buf + s->len, p, n); s->len += n; s->buf[s->len] = 0;
-}
-
-static size_t w16len_n(const WCHAR *w, int max) { size_t n = 0; while ((max < 0 || (int)n < max) && w[n]) n++; return n; }
-
-/* wide: called from a wide function (%s means WCHAR*, %c means WCHAR) */
-/* Variable arguments as the caller laid them out: on x64 every argument has an 8-byte slot; on
- * x86 ints and pointers take 4 bytes, 64-bit integers and doubles 8 (no alignment padding). */
-static inline uint64_t next_arg(const uint8_t **ap, int bytes)
-{
-    uint64_t v;
-#ifdef __x86_64__
-    (void)bytes; memcpy(&v, *ap, 8); *ap += 8;
-#else
-    if (bytes == 8) { memcpy(&v, *ap, 8); *ap += 8; } else { uint32_t w; memcpy(&w, *ap, 4); v = w; *ap += 4; }
-#endif
-    return v;
-}
-#define ARG(bytes) next_arg(&ap, bytes)
-
-/* the _locale_t of the UCRT entry point being formatted (NULL: the current locale) */
-static __thread void *printf_locale;
-struct use_loc { explicit use_loc(void *l) { printf_locale = l; } ~use_loc() { printf_locale = nullptr; } };
-static void vformat(sbuf *out, const char *fmt, uint64_t *args, bool wide)
-{
-    const uint8_t *ap = (const uint8_t *)args;
-    if (!out->buf) { out->cap = 128; out->buf = ((char*)malloc(out->cap)); out->buf[0] = 0; }
-    size_t written_base = out->len;
-    for (const char *p = fmt; *p; ) {
-        if (*p != '%') { const char *q = strchr(p, '%'); size_t n = q ? (size_t)(q - p) : strlen(p); sb_put(out, p, n); p += n; continue; }
-        const char *start = p++;
-        if (*p == '%') { sb_put(out, "%", 1); p++; continue; }
-        char flags[8]; int nf = 0;
-        while (strchr("-+ #0", *p) && nf < 6) flags[nf++] = *p++;
-        flags[nf] = 0;
-        int width = -1, prec = -1;
-        if (*p == '*') { width = (int)(int32_t)ARG(4); p++; if (width < 0) { if (nf < 6) { flags[nf++] = '-'; flags[nf] = 0; } width = -width; } }
-        else if (isdigit((unsigned char)*p)) { width = 0; while (isdigit((unsigned char)*p)) width = width * 10 + (*p++ - '0'); }
-        if (*p == '.') {
-            p++; prec = 0;
-            if (*p == '*') { prec = (int)(int32_t)ARG(4); p++; }
-            else while (isdigit((unsigned char)*p)) prec = prec * 10 + (*p++ - '0');
-        }
-        int size = 4;           /* bytes of integer argument */
-        int lng = 0;            /* 1 = l/w (wide for c/s), 2 = h (narrow for c/s) */
-        for (;;) {
-            if (*p == 'h') { p++; if (*p == 'h') { p++; size = 1; } else size = 2; lng = 2; }
-            else if (*p == 'l') { p++; if (*p == 'l') { p++; size = 8; } else { size = 4; lng = 1; } }
-            else if (*p == 'w') { p++; lng = 1; }
-            else if (*p == 'L') { p++; }
-            else if (*p == 'I') { p++; if (p[0] == '6' && p[1] == '4') { p += 2; size = 8; } else if (p[0] == '3' && p[1] == '2') { p += 2; size = 4; } else size = (int)sizeof(void *); }
-            else if (*p == 'j') { p++; size = 8; }
-            else if (*p == 'z' || *p == 't') { p++; size = (int)sizeof(void *); }
-            else break;
-        }
-        char conv = *p ? *p++ : 0;
-        char spec[64], tmp[512];
-        int sl = snprintf(spec, sizeof spec, "%%%s", flags);
-        if (width >= 0) sl += snprintf(spec + sl, sizeof spec - sl, "%d", width);
-        if (prec >= 0) sl += snprintf(spec + sl, sizeof spec - sl, ".%d", prec);
-        switch (conv) {
-        case 'd': case 'i': {
-            int64_t v = (int64_t)ARG(size == 8 ? 8 : 4);
-            if (size == 1) v = (int8_t)v; else if (size == 2) v = (int16_t)v; else if (size == 4) v = (int32_t)v;
-            snprintf(spec + sl, sizeof spec - sl, "lld");
-            int n = snprintf(tmp, sizeof tmp, spec, (long long)v); sb_put(out, tmp, n > (int)sizeof tmp - 1 ? sizeof tmp - 1 : (size_t)n);
-            break;
-        }
-        case 'u': case 'x': case 'X': case 'o': {
-            uint64_t v = ARG(size == 8 ? 8 : 4);
-            if (size == 1) v = (uint8_t)v; else if (size == 2) v = (uint16_t)v; else if (size == 4) v = (uint32_t)v;
-            snprintf(spec + sl, sizeof spec - sl, "ll%c", conv);
-            int n = snprintf(tmp, sizeof tmp, spec, (unsigned long long)v); sb_put(out, tmp, n > (int)sizeof tmp - 1 ? sizeof tmp - 1 : (size_t)n);
-            break;
-        }
-        case 'p': {
-            uint64_t v = ARG((int)sizeof(void *));
-            int n = snprintf(tmp, sizeof tmp, "%0*llX", (int)(2 * sizeof(void *)), (unsigned long long)v);
-            if (width > n) { char pad[256]; int k = width - n < 255 ? width - n : 255; memset(pad, ' ', k); if (strchr(flags, '-')) { sb_put(out, tmp, n); sb_put(out, pad, k); } else { sb_put(out, pad, k); sb_put(out, tmp, n); } }
-            else sb_put(out, tmp, n);
-            break;
-        }
-        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
-            union { uint64_t u; double d; } v = { ARG(8) };
-            /* %a without a precision prints all 13 hex digits of a double ("0x1.0000000000000p+0"),
-             * where glibc prints the shortest exact form */
-            if ((conv == 'a' || conv == 'A') && prec < 0 && isfinite(v.d)) sl += snprintf(spec + sl, sizeof spec - sl, ".13");
-            snprintf(spec + sl, sizeof spec - sl, "%c", conv);
-            int n = snprintf(NULL, 0, spec, v.d);
-            char *b = n < (int)sizeof tmp ? tmp : (char *)malloc(n + 1);
-            snprintf(b, n + 1, spec, v.d);
-            const char *dp = crt_decimal_point(printf_locale);
-            char *dot = (dp[0] != '.' || dp[1]) ? strchr(b, '.') : nullptr;
-            if (dot) { sb_put(out, b, dot - b); sb_put(out, dp, strlen(dp)); sb_put(out, dot + 1, n - (dot + 1 - b)); }   /* LC_NUMERIC */
-            else sb_put(out, b, n);
-            if (b != tmp) free(b);
-            break;
-        }
-        case 'c': case 'C': {
-            bool w = (conv == 'C') ? !(lng == 2) : (lng == 1 || (wide && lng != 2));
-            uint32_t c = (uint32_t)ARG(4);
-            char cs[8]; int cl;
-            if (w) { WCHAR wc = (WCHAR)c; cl = tt_utf16_to_utf8(&wc, 1, cs, 7); } else { cs[0] = (char)c; cl = 1; }
-            cs[cl < 0 ? 0 : cl] = 0;
-            snprintf(spec + sl, sizeof spec - sl, "s");
-            /* precision does not apply to %c */
-            int n = snprintf(tmp, sizeof tmp, "%*s", width > 0 ? (strchr(flags, '-') ? -width : width) : 0, cs);
-            if (!cs[0] && cl == 1) { sb_put(out, "\0", 1); out->len--; /* embedded NUL: keep length semantics simple */ }
-            sb_put(out, tmp, n);
-            break;
-        }
-        case 's': case 'S': case 'Z': {
-            bool w = (conv == 'S') ? !(lng == 2) : (lng == 1 || (wide && lng != 2));
-            void *ptr = (void *)(uintptr_t)ARG((int)sizeof(void *));
-            const char *s; char *alloc = NULL;
-            if (conv == 'Z' && ptr) {   /* ANSI_STRING / UNICODE_STRING */
-                USHORT len = *(USHORT *)ptr; void *b = *(void **)((uint8_t *)ptr + sizeof(void *));
-                if (w) s = alloc = tt_w2u(((const WCHAR*)b), len / 2); else { alloc = (char *)malloc(len + 1); memcpy(alloc, b, len); alloc[len] = 0; s = alloc; }
-            } else if (!ptr) s = "(null)";
-            else if (w) s = alloc = tt_w2u(((const WCHAR*)ptr), (int)w16len_n(((const WCHAR*)ptr), prec));
-            else s = ((char*)ptr);
-            snprintf(spec + sl, sizeof spec - sl, "s");
-            int n = snprintf(NULL, 0, spec, s);
-            char *b = n < (int)sizeof tmp ? tmp : (char *)malloc(n + 1);
-            snprintf(b, n + 1, spec, s); sb_put(out, b, n);
-            if (b != tmp) free(b);
-            free(alloc);
-            break;
-        }
-        case 'n': {
-            void *ptr = (void *)(uintptr_t)ARG((int)sizeof(void *));
-            int cnt = (int)(out->len - written_base);
-            if (size == 8) *(int64_t *)ptr = cnt; else if (size == 2) *(int16_t *)ptr = (int16_t)cnt; else *(int32_t *)ptr = cnt;
-            break;
-        }
-        default:
-            sb_put(out, start, p - start);
-            break;
-        }
-    }
-}
-
-/* format a narrow format string with ms va_list cursor */
-static char *format_a(const char *fmt, uint64_t *args, size_t *len)
-{
-    sbuf s = { 0 };
-    vformat(&s, fmt, args, false);
-    *len = s.len;
-    return s.buf;
-}
-/* wide format -> UTF-16 result */
-static WCHAR *format_w(const WCHAR *fmt, uint64_t *args, size_t *wlen)
-{
-    char *f8 = tt_w2u(fmt, -1);
-    sbuf s = { 0 };
-    vformat(&s, f8, args, true);
-    free(f8);
-    WCHAR *w = tt_u2w(s.buf, (int)s.len);
-    *wlen = tt_wcslen(w);
-    free(s.buf);
-    return w;
-}
+/* ------------------------------------------------------------------ printf: src/msvcrt_printf.cpp */
 
 static int out_file(void *f, const char *s, size_t n) { FILE *h = H(f); if (!h) return -1; return (int)fwrite(s, 1, n, h); }
-static int copy_bounded(char *buf, size_t count, const char *s, size_t n, bool c99)
-{
-    if (!buf || !count) return c99 ? (int)n : (n ? -1 : 0);
-    if (n < count) { memcpy(buf, s, n + 1); return (int)n; }
-    memcpy(buf, s, count - 1 + (c99 ? 0 : 1) > count ? count : count);
-    if (c99) { memcpy(buf, s, count - 1); buf[count - 1] = 0; return (int)n; }
-    memcpy(buf, s, count);   /* _snprintf: no terminator when truncated */
-    return -1;
-}
-static int copy_bounded_w(WCHAR *buf, size_t count, const WCHAR *s, size_t n, bool c99)
-{
-    if (!buf || !count) return c99 ? (int)n : (n ? -1 : 0);
-    if (n < count) { memcpy(buf, s, (n + 1) * 2); return (int)n; }
-    if (c99) { memcpy(buf, s, (count - 1) * 2); buf[count - 1] = 0; return (int)n; }
-    memcpy(buf, s, count * 2);
-    return -1;
-}
+extern "C" int tt_crt_write_file(void *f, const char *s, size_t n) { return out_file(f, s, n); }
 
 #define VA_BEGIN(last) tt_va_list ap_; tt_va_start(ap_, last); uint64_t *args = (uint64_t *)ap_
 #define VA_END() tt_va_end(ap_)
-
-static CDECL int tt_vfprintf(void *f, const char *fmt, uint64_t *args) { size_t n; char *s = format_a(fmt, args, &n); int r = out_file(f, s, n); free(s); return r < 0 ? -1 : (int)n; }
-static CDECL int tt_fprintf(void *f, const char *fmt, ...) { VA_BEGIN(fmt); int r = tt_vfprintf(f, fmt, args); VA_END(); return r; }
-static CDECL int tt_vprintf(const char *fmt, uint64_t *args) { return tt_vfprintf(&iob[1], fmt, args); }
-static CDECL int tt_printf(const char *fmt, ...) { VA_BEGIN(fmt); int r = tt_vfprintf(&iob[1], fmt, args); VA_END(); return r; }
-static CDECL int tt_vsprintf(char *buf, const char *fmt, uint64_t *args) { size_t n; char *s = format_a(fmt, args, &n); memcpy(buf, s, n + 1); free(s); return (int)n; }
-static CDECL int tt_sprintf(char *buf, const char *fmt, ...) { VA_BEGIN(fmt); int r = tt_vsprintf(buf, fmt, args); VA_END(); return r; }
-static CDECL int tt_vsnprintf(char *buf, size_t c, const char *fmt, uint64_t *args) { size_t n; char *s = format_a(fmt, args, &n); int r = copy_bounded(buf, c, s, n, true); free(s); return r; }
-static CDECL int tt_snprintf(char *buf, size_t c, const char *fmt, ...) { VA_BEGIN(fmt); int r = tt_vsnprintf(buf, c, fmt, args); VA_END(); return r; }
-static CDECL int tt__vsnprintf(char *buf, size_t c, const char *fmt, uint64_t *args) { size_t n; char *s = format_a(fmt, args, &n); int r = copy_bounded(buf, c, s, n, false); free(s); return r; }
-static CDECL int tt__snprintf(char *buf, size_t c, const char *fmt, ...) { VA_BEGIN(fmt); int r = tt__vsnprintf(buf, c, fmt, args); VA_END(); return r; }
-static CDECL int tt_sprintf_s(char *buf, size_t c, const char *fmt, ...) { VA_BEGIN(fmt); int r = tt_vsnprintf(buf, c, fmt, args); VA_END(); return r; }
-static CDECL int tt_vsprintf_s(char *buf, size_t c, const char *fmt, uint64_t *args) { return tt_vsnprintf(buf, c, fmt, args); }
-static CDECL int tt__vscprintf(const char *fmt, uint64_t *args) { size_t n; char *s = format_a(fmt, args, &n); free(s); return (int)n; }
-static CDECL int tt__scprintf(const char *fmt, ...) { VA_BEGIN(fmt); int r = tt__vscprintf(fmt, args); VA_END(); return r; }
-
-static CDECL int tt_vfwprintf(void *f, const WCHAR *fmt, uint64_t *args) { size_t n; WCHAR *w = format_w(fmt, args, &n); char *s = tt_w2u(w, (int)n); int r = out_file(f, s, strlen(s)); free(s); free(w); return r < 0 ? -1 : (int)n; }
-static CDECL int tt_fwprintf(void *f, const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt_vfwprintf(f, fmt, args); VA_END(); return r; }
-static CDECL int tt_wprintf(const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt_vfwprintf(&iob[1], fmt, args); VA_END(); return r; }
-static CDECL int tt__vsnwprintf(WCHAR *buf, size_t c, const WCHAR *fmt, uint64_t *args) { size_t n; WCHAR *w = format_w(fmt, args, &n); int r = copy_bounded_w(buf, c, w, n, false); free(w); return r; }
-static CDECL int tt__snwprintf(WCHAR *buf, size_t c, const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt__vsnwprintf(buf, c, fmt, args); VA_END(); return r; }
-static CDECL int tt_vswprintf_s(WCHAR *buf, size_t c, const WCHAR *fmt, uint64_t *args) { size_t n; WCHAR *w = format_w(fmt, args, &n); int r = copy_bounded_w(buf, c, w, n, true); free(w); return r; }
-static CDECL int tt_swprintf_s(WCHAR *buf, size_t c, const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt_vswprintf_s(buf, c, fmt, args); VA_END(); return r; }
-static CDECL int tt__vswprintf(WCHAR *buf, const WCHAR *fmt, uint64_t *args) { size_t n; WCHAR *w = format_w(fmt, args, &n); memcpy(buf, w, (n + 1) * 2); free(w); return (int)n; }
-static CDECL int tt_swprintf(WCHAR *buf, const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt__vswprintf(buf, fmt, args); VA_END(); return r; }
-static CDECL int tt__vscwprintf(const WCHAR *fmt, uint64_t *args) { size_t n; WCHAR *w = format_w(fmt, args, &n); free(w); return (int)n; }
-
-/* UCRT common entry points: options bit 1 (_CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION)
- * and bit 2 (STANDARD_SNPRINTF_BEHAVIOR) select the truncation semantics. */
-static CDECL int tt___stdio_common_vfprintf(uint64_t opt, void *f, const char *fmt, void *loc, uint64_t *args) { (void)opt; use_loc ul_(loc); return tt_vfprintf(f, fmt, args); }
-static CDECL int tt___stdio_common_vsprintf(uint64_t opt, char *buf, size_t c, const char *fmt, void *loc, uint64_t *args)
-{
-    use_loc ul_(loc); size_t n; char *s = format_a(fmt, args, &n);
-    int r = copy_bounded(buf, c, s, n, (opt & 2) != 0);
-    if (!(opt & 2) && r < 0 && buf && c && !(opt & 1)) buf[c - 1] = 0;
-    free(s); return r;
-}
-static CDECL int tt___stdio_common_vsprintf_s(uint64_t opt, char *buf, size_t c, const char *fmt, void *loc, uint64_t *args) { (void)opt; use_loc ul_(loc); return tt_vsnprintf(buf, c, fmt, args); }
-static CDECL int tt__vsnprintf_s(char *buf, size_t size, size_t count, const char *fmt, uint64_t *args);
-static CDECL int tt___stdio_common_vsnprintf_s(uint64_t opt, char *buf, size_t c, size_t cnt, const char *fmt, void *loc, uint64_t *args) { (void)opt; use_loc ul_(loc); return tt__vsnprintf_s(buf, c, cnt, fmt, args); }
-static CDECL int tt___stdio_common_vfwprintf(uint64_t opt, void *f, const WCHAR *fmt, void *loc, uint64_t *args) { (void)opt; use_loc ul_(loc); return tt_vfwprintf(f, fmt, args); }
-static CDECL int tt___stdio_common_vswprintf(uint64_t opt, WCHAR *buf, size_t c, const WCHAR *fmt, void *loc, uint64_t *args)
-{ use_loc ul_(loc); size_t n; WCHAR *w = format_w(fmt, args, &n); int r = copy_bounded_w(buf, c, w, n, (opt & 2) != 0); free(w); return r; }
-static CDECL int tt___stdio_common_vswprintf_s(uint64_t opt, WCHAR *buf, size_t c, const WCHAR *fmt, void *loc, uint64_t *args) { (void)opt; use_loc ul_(loc); return tt_vswprintf_s(buf, c, fmt, args); }
 
 /* the scanf family lives in msvcrt_scanf.cpp */
 
@@ -803,7 +576,10 @@ static CDECL void tt__invalid_parameter(const WCHAR *expr, const WCHAR *func, co
     else TT_TRACE("CRT invalid parameter\n");
 }
 static CDECL void tt__invalid_parameter_noinfo(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); }
-static CDECL void tt__invalid_parameter_noinfo_noreturn(void) { tt_log("CRT invalid parameter (noreturn)\n"); tt_exit_process(0xC000000D); }
+extern "C" void tt_crt_invalid_parameter(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); }
+/* the handler runs, then the process ends as _invoke_watson ends it: __fastfail(FAST_FAIL_INVALID_ARG),
+ * STATUS_STACK_BUFFER_OVERRUN (bug: no handler call, and STATUS_INVALID_PARAMETER) */
+static CDECL void tt__invalid_parameter_noinfo_noreturn(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); tt_log("CRT invalid parameter (noreturn)\n"); tt_exit_process(0xC0000409); }
 static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r) { (void)a; (void)b; (void)c; (void)l; (void)r; tt_exit_process(0xC0000409); }
 static CDECL int tt__crt_debugger_hook(int x) { return x; }
 static CDECL unsigned tt__controlfp(unsigned n, unsigned m) { (void)n; (void)m; return 0x9001F; }
@@ -1624,12 +1400,6 @@ TT_EXPORTS("msvcrt", crt,
     { TT_64 ? "?_type_info_dtor_internal_method@type_info@@QEAAXXZ" : "?_type_info_dtor_internal_method@type_info@@QAEXXZ", (void *)tt_type_info_dtor_internal },
     TT_X(__CppXcptFilter), TT_X(__crtUnhandledException), TT_X(__crtTerminateProcess), TT_X(__crtCaptureCurrentContext),
     { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), { "_iob", (void *)iob }, { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 },
-    TT_X(vfprintf), TT_X(fprintf), TT_X(vprintf), TT_X(printf), TT_X(vsprintf), TT_X(sprintf), TT_X(vsnprintf), TT_X(snprintf),
-    TT_X(_vsnprintf), TT_X(_snprintf), TT_X(sprintf_s), TT_X(vsprintf_s), TT_X(_vscprintf), TT_X(_scprintf),
-    TT_X(vfwprintf), TT_X(fwprintf), TT_X(wprintf), TT_X(_vsnwprintf), TT_X(_snwprintf), TT_X(vswprintf_s), TT_X(swprintf_s),
-    { "_vswprintf", (void *)tt__vswprintf }, TT_X(swprintf), { "_swprintf", (void *)tt_swprintf }, TT_X(_vscwprintf),
-    TT_X(__stdio_common_vfprintf), TT_X(__stdio_common_vsprintf), TT_X(__stdio_common_vsprintf_s), TT_X(__stdio_common_vsnprintf_s),
-    TT_X(__stdio_common_vfwprintf), TT_X(__stdio_common_vswprintf), TT_X(__stdio_common_vswprintf_s),
     TT_X(fputc), TT_X(putc), TT_X(putchar), TT_X(fputs), TT_X(puts), TT_X(fwrite), TT_X(fread), TT_X(fgetc), TT_X(getc), TT_X(getchar),
     TT_X(ungetc), TT_X(fgets), TT_X(fflush), TT_X(feof), TT_X(ferror), TT_X(clearerr), TT_X(fseek), TT_X(_fseeki64), TT_X(ftell),
     TT_X(_ftelli64), TT_X(rewind), TT_X(fgetpos), TT_X(fsetpos), TT_X(setvbuf), TT_X(setbuf), TT_X(_fileno), TT_X(_lock_file), TT_X(_unlock_file),
@@ -1738,20 +1508,6 @@ static CDECL int tt__fstat64i32(int fd, ms_stat64i32 *m)
     return 0;
 }
 static CDECL void tt_perror(const char *s) { if (s && *s) fprintf(stderr, "%s: %s\n", s, strerror(errno)); else fprintf(stderr, "%s\n", strerror(errno)); }
-/* _vsnprintf_s(buf, size, count, fmt, args): count _TRUNCATE (-1) truncates; otherwise output
- * that does not fit in min(count, size - 1) is an error with buf emptied */
-static CDECL int tt__vsnprintf_s(char *buf, size_t size, size_t count, const char *fmt, uint64_t *args)
-{
-    if (!buf || !size || !fmt) { errno = EINVAL; return -1; }
-    size_t n; char *s = format_a(fmt, args, &n);
-    size_t lim = count == (size_t)-1 ? size - 1 : (count < size - 1 ? count : size - 1);
-    int r;
-    if (n <= lim) { memcpy(buf, s, n); buf[n] = 0; r = (int)n; }
-    else if (count == (size_t)-1 || count < size) { memcpy(buf, s, lim); buf[lim] = 0; r = -1; }
-    else { buf[0] = 0; errno = ERANGE; r = -1; }
-    free(s);
-    return r;
-}
 static CDECL int tt_freopen_s(void **out, const char *p, const char *m, void *f) { void *r = tt_freopen(p, m, f); if (out) *out = r; return r ? 0 : errno; }
 static int crt_maxstdio = 512;
 static CDECL int tt__getmaxstdio(void) { return crt_maxstdio; }
@@ -1773,7 +1529,7 @@ static CDECL char **tt___p__tzname(void) { return crt_tzname; }
 
 TT_EXPORTS("msvcrt", crt_games,
     TT_X(_fsopen), TT_X(_wfsopen), TT_X(_wgetcwd), TT_X(_wchdir), TT_X(_fstat64i32),
-    TT_X(perror), TT_X(_vsnprintf_s), TT_X(freopen_s), TT_X(_getmaxstdio), TT_X(_setmaxstdio),
+    TT_X(perror), TT_X(freopen_s), TT_X(_getmaxstdio), TT_X(_setmaxstdio),
     TT_X(_chsize), TT_X(_chsize_s), { "_timezone", (void *)&crt_timezone }, { "_daylight", (void *)&crt_daylight },
     { "_dstbias", (void *)&crt_dstbias }, { "_tzname", (void *)crt_tzname }, { "__p__timezone", (void *)tt___p__timezone },
     { "__p__daylight", (void *)tt___p__daylight }, { "__p__tzname", (void *)tt___p__tzname })
@@ -1973,31 +1729,6 @@ static CDECL int tt__flsbuf(int c, void *f) { return tt_fputc(c & 0xff, f); }
 static CDECL int tt__filbuf(void *f) { return tt_fgetc(f); }
 TT_EXPORTS("msvcrt", crt_macro_buf, TT_X(_flsbuf), TT_X(_filbuf))
 
-/* _snprintf_s family: at most min(count, size - 1) characters. count == _TRUNCATE: cut to fit,
- * return -1 when cut. Otherwise output that fits neither count nor the buffer empties the
- * buffer and sets ERANGE (the invalid-parameter path, without calling a handler). */
-template <class C> static int copy_secure(C *buf, size_t size, size_t count, const C *s, size_t n)
-{
-    if (!buf || !size) { errno = EINVAL; return -1; }
-    const size_t TRUNC = (size_t)-1;
-    if (count != TRUNC && count < size) {
-        size_t k = n < count ? n : count;
-        memcpy(buf, s, k * sizeof(C)); buf[k] = 0;
-        return n <= count ? (int)n : -1;
-    }
-    if (n < size) { memcpy(buf, s, (n + 1) * sizeof(C)); return (int)n; }
-    if (count == TRUNC) { memcpy(buf, s, (size - 1) * sizeof(C)); buf[size - 1] = 0; return -1; }
-    buf[0] = 0; errno = ERANGE;
-    return -1;
-}
-static CDECL int tt__vsnwprintf_s(WCHAR *buf, size_t size, size_t count, const WCHAR *fmt, uint64_t *args)
-{ size_t n; WCHAR *w = format_w(fmt, args, &n); int r = copy_secure(buf, size, count, w, n); free(w); return r; }
-static CDECL int tt__snwprintf_s(WCHAR *buf, size_t size, size_t count, const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt__vsnwprintf_s(buf, size, count, fmt, args); VA_END(); return r; }
-static CDECL int tt__snprintf_s(char *buf, size_t size, size_t count, const char *fmt, ...) { VA_BEGIN(fmt); int r = tt__vsnprintf_s(buf, size, count, fmt, args); VA_END(); return r; }
-static CDECL int tt__scwprintf(const WCHAR *fmt, ...) { VA_BEGIN(fmt); int r = tt__vscwprintf(fmt, args); VA_END(); return r; }
-static CDECL int tt___stdio_common_vsnwprintf_s(uint64_t opt, WCHAR *buf, size_t size, size_t count, const WCHAR *fmt, void *loc, uint64_t *args)
-{ (void)opt; use_loc ul_(loc); return tt__vsnwprintf_s(buf, size, count, fmt, args); }
-TT_EXPORTS("msvcrt", crt_secure_printf, TT_X(_vsnwprintf_s), TT_X(_snwprintf_s), TT_X(_snprintf_s), TT_X(_scwprintf), TT_X(__stdio_common_vsnwprintf_s))
 
 /* more of the integer/float conversion family; the locale only matters to the floating-point
  * forms (its decimal point) */

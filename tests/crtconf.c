@@ -5,6 +5,9 @@
  * to their checks. */
 #include <direct.h>
 #include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <winternl.h>
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -244,6 +247,79 @@ static void test_stat(void)
     DeleteFileA(file); DeleteFileA(exe); RemoveDirectoryA(dir);
 }
 
+/* ---- printf: msvcrt.dll's legacy rules and the UCRT's options (Wine's printf tests, run on Windows) ---- */
+typedef int (__cdecl *sprintf_fn)(char *, const char *, ...);
+static int __cdecl ucrt_vs(unsigned __int64 opt, char *b, size_t n, const char *f, ...)
+{
+    va_list a; va_start(a, f); int r = __stdio_common_vsprintf(opt, b, n, f, NULL, a); va_end(a); return r;
+}
+static void test_printf(void)
+{
+    char b[128]; int x = 0;
+    sprintf_fn ms = (sprintf_fn)crt("sprintf");
+    double ind; unsigned __int64 indbits = 0xFFF8000000000000ull; memcpy(&ind, &indbits, 8);
+    /* bug: msvcrt.dll prints three exponent digits, the old formatter two */
+    CHECK(ms(b, "%+#23.15e", 789456123.0) == 23 && !strcmp(b, "+7.894561230000000e+008"));
+    CHECK(ms(b, "%#1.1g", 789456123.0) && !strcmp(b, "8.e+008"));
+    /* bug: invalid characters print as text; a format ending in a conversion prints nothing */
+    ms(b, "%_1I64d", 100ull); CHECK(!strcmp(b, "_1I64d"));
+    ms(b, "%Iq", 1); CHECK(!strcmp(b, "Iq"));
+    ms(b, "%I64D", 1ull); CHECK(!strcmp(b, "D"));
+    ms(b, "%b%3h"); CHECK(!strcmp(b, "b"));
+    ms(b, "%k%m%q%r%t%v%y%z"); CHECK(!strcmp(b, "kmqrtvyz"));
+    ms(b, "%w0s", L"x"); CHECK(!strcmp(b, "0s"));
+    ms(b, "%#+ -03whlls", L"wide"); CHECK(!strcmp(b, "wide"));   /* l/w win over h */
+    ms(b, "%04s|%04c", "foo", '1'); CHECK(!strcmp(b, "0foo|0001"));
+    ms(b, "%#012x|%#.0x|%#o", 1, 0, 0); CHECK(!strcmp(b, "0x0000000001||0"));
+    ms(b, "%hhx", 0x12345); CHECK(!strcmp(b, "2345"));              /* msvcrt.dll: hh is h */
+    /* bug: specials and halfway rounding */
+    ms(b, "%lf|%le|%lg", ind, NAN, INFINITY); CHECK(!strcmp(b, "-1.#IND00|1.#QNAN0e+000|1.#INF"));
+    ms(b, "%010.2lf", INFINITY); CHECK(!strcmp(b, "0000001.#J"));
+    ms(b, "%.0f %.0f %.0f", 0.5, 1.5, -0.5); CHECK(!strcmp(b, "1 2 -1"));
+    ms(b, "%.30f", 1.0 / 3.0); CHECK(!strcmp(b, "0.333333333333333310000000000000"));   /* 17 digits */
+    ms(b, "%*1d|%0*0d", 1, 3, 1, 2); CHECK(!strcmp(b, "          3|0000000002"));
+    errno = 0;
+    CHECK(ms(b, "%wZ", &(UNICODE_STRING){ 5, 8, (wchar_t *)L"wide" }) == -1 && errno == EINVAL);
+    CHECK(ms(b, "asdf%n", &x) == 4 && x == 4);
+    /* the UCRT */
+    CHECK(ucrt_vs(0, b, sizeof b, "%E|%.0f|%.0f", 1.23, 0.5, 2.5) && !strcmp(b, "1.230000E+00|1|3"));
+    CHECK(ucrt_vs(0x20, b, sizeof b, "%.0f|%.0f", 0.5, 2.5) && !strcmp(b, "0|2"));                 /* STANDARD_ROUNDING */
+    CHECK(ucrt_vs(0, b, sizeof b, "%f %F %f", INFINITY, NAN, ind) && !strcmp(b, "inf NAN -nan(ind)"));
+    CHECK(ucrt_vs(0x8, b, sizeof b, "%f|%Fd", NAN, 7) && !strcmp(b, "1.#QNAN0|7"));
+    CHECK(ucrt_vs(0, b, sizeof b, "%.30f", 1.0 / 3.0) && !strcmp(b, "0.333333333333333314829616256247"));
+    CHECK(ucrt_vs(0, b, sizeof b, "%a|%.0a|%.2a", 0.1, 1.5, 0.1) && !strcmp(b, "0x1.999999999999ap-4|0x2p+0|0x1.9ap-4"));
+    CHECK(ucrt_vs(0, b, sizeof b, "%0*2d|%*0d", 1, 3, 1, 2) && !strcmp(b, "03|2"));
+    CHECK(ucrt_vs(0, b, sizeof b, "%zx %jd", (size_t)-1, (intmax_t)-5) && !strcmp(b, sizeof(void *) == 8 ? "ffffffffffffffff -5" : "ffffffff -5"));
+    CHECK(ucrt_vs(2, b, sizeof b, "Z:\\proc\\self\\task\\%lu\\comm|%llu|%hu", (unsigned long)4242, 1ull << 40, 0x12345) && !strcmp(b, "Z:\\proc\\self\\task\\4242\\comm|1099511627776|9029"));
+    /* buffer rules: legacy (no terminator when it just fits), C99, the UCRT default (-2) */
+    memset(b, 'X', 8);
+    CHECK(ucrt_vs(1, b, 4, "abcd") == 4 && b[4] == 'X');
+    CHECK(ucrt_vs(2, b, 4, "abcdef") == 6 && !strcmp(b, "abc"));
+    CHECK(ucrt_vs(0, b, 4, "abcdef") == -2 && !strcmp(b, "abc"));
+    CHECK(ucrt_vs(0, NULL, 0, "abcdef") == 6 && ucrt_vs(0, b, 0, "") == -1);
+    /* bug: %n in the UCRT is an invalid parameter until _set_printf_count_output */
+    errno = 0;
+    CHECK(ucrt_vs(0, b, sizeof b, "ab%n", &x) == -1 && errno == EINVAL);
+    _set_printf_count_output(1);
+    CHECK(ucrt_vs(0, b, sizeof b, "ab%n", &x) == 2 && x == 2);
+    _set_printf_count_output(0);
+    /* positional arguments: only the _p functions */
+    CHECK(_sprintf_p(b, sizeof b, "%2$s %1$d", 1234, "test") == 9 && !strcmp(b, "test 1234"));
+    CHECK(_sprintf_p(b, sizeof b, "%2$*3$s %2$.*1$s", 2, "test", 3) == 7 && !strcmp(b, "test te"));
+    errno = 0;
+    CHECK(_sprintf_p(b, sizeof b, "%d %1$d", 1) == -1 && errno == EINVAL);
+    /* the _s functions: too small is an invalid parameter, the buffer emptied */
+    errno = 0;
+    CHECK(sprintf_s(b, 4, "%s", "abcd") == -1 && errno == ERANGE && !b[0]);
+    CHECK(_snprintf_s(b, 6, _TRUNCATE, "AB%uC", 123) == -1 && !strcmp(b, "AB123"));
+    CHECK(_scprintf("%d-%s", 42, "xy") == 5);
+    /* missing before: _get/_set_output_format */
+    unsigned (__cdecl *set_of)(unsigned) = (unsigned (__cdecl *)(unsigned))crt("_set_output_format");
+    CHECK(set_of(1 /* _TWO_DIGIT_EXPONENT */) == 0);
+    ms(b, "%e", 1.0); CHECK(!strcmp(b, "1.000000e+00"));
+    set_of(0);
+}
+
 /* ---- paths and the environment: _makepath(_s), _searchenv(_s), _fullpath ---- */
 static void test_paths(void)
 {
@@ -320,6 +396,7 @@ int main(void)
 {
     test_exports();
     test_time();
+    test_printf();
     test_stat();
     test_paths();
     test_misc();
