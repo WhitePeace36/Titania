@@ -565,12 +565,6 @@ static CDECL unsigned tt__control87(unsigned v, unsigned mask) { CRT(_controlfp,
 #else
 #define THISCALL __attribute__((thiscall))
 #endif
-/* type_info's destructor frees the undecorated name type_info::name() cached */
-static THISCALL void tt_type_info_dtor(void *self)
-{
-    void **cache = (void **)((char *)self + sizeof(void *));
-    if (*cache) { CRT(free, void (CDECL *)(void *)); free_(*cache); *cache = nullptr; }
-}
 static int adjust_fdiv;                                                 /* no Pentium FDIV bug */
 
 TT_EXPORTS("msvcrt", msvcrt_extra,
@@ -594,7 +588,7 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_X(_wstrdate_s), TT_X(_wstrtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
     TT_X(_wcsrev), TT_X(_wcserror), TT_X(_wperror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen), TT_X(_mbslen),
     TT_X(_mbscmp), TT_X(_ismbblead), TT_X(isleadbyte), TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
-    TT_X(_control87), { TT_64 ? "??1type_info@@UEAA@XZ" : "??1type_info@@UAE@XZ", (void *)tt_type_info_dtor },
+    TT_X(_control87),
     { "_adjust_fdiv", (void *)&adjust_fdiv })
 /* the UCRT's stat functions: a trailing slash on a directory is fine there */
 TT_EXPORTS("ucrtbase", ucrt_stat,

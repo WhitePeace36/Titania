@@ -3,7 +3,7 @@
  *  - _CIxxx: operands on the x87 stack (binary ones: x in ST(1), y in ST(0)), result in ST(0);
  *  - _libm_sse2_xxx_precise: operand in XMM0 (pow: XMM0, XMM1), result in XMM0.
  * Compilers emit calls to them for sin(), pow() and friends with /arch:SSE2 or /Oi; they forward
- * to the host's libm. _ldclass (long double is double for MSVC).
+ * to the host's libm. (_ldclass is msvcrt.cpp's _dclass: long double is double for MSVC.)
  */
 #ifndef __x86_64__
 #include "titania.h"
@@ -39,10 +39,6 @@ __asm__(".text\n.globl tt__libm_sse2_pow_precise\ntt__libm_sse2_pow_precise:\n\t
         "subl $28, %esp\n\tmovsd %xmm0, (%esp)\n\tmovsd %xmm1, 8(%esp)\n\tcall pow\n\tfstpl (%esp)\n\tmovsd (%esp), %xmm0\n\taddl $28, %esp\n\tret\n");
 }
 
-static CDECL int tt__ldclass(double x)
-{
-    switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return 1; case FP_ZERO: return 0; case FP_SUBNORMAL: return -2; default: return -1; }
-}
 
 TT_EXPORTS("msvcrt", math32,
     { "_CIacos", (void *)tt__CIacos }, { "_CIasin", (void *)tt__CIasin }, { "_CIatan", (void *)tt__CIatan }, { "_CIcos", (void *)tt__CIcos },
@@ -54,5 +50,5 @@ TT_EXPORTS("msvcrt", math32,
     { "_libm_sse2_exp_precise", (void *)tt__libm_sse2_exp_precise }, { "_libm_sse2_log_precise", (void *)tt__libm_sse2_log_precise },
     { "_libm_sse2_log10_precise", (void *)tt__libm_sse2_log10_precise }, { "_libm_sse2_pow_precise", (void *)tt__libm_sse2_pow_precise },
     { "_libm_sse2_sin_precise", (void *)tt__libm_sse2_sin_precise }, { "_libm_sse2_sqrt_precise", (void *)tt__libm_sse2_sqrt_precise },
-    { "_libm_sse2_tan_precise", (void *)tt__libm_sse2_tan_precise }, TT_X(_ldclass))
+    { "_libm_sse2_tan_precise", (void *)tt__libm_sse2_tan_precise })
 #endif

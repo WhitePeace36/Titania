@@ -331,14 +331,7 @@ static CDECL BOOL tt___uncaught_exception(void) { return FALSE; }
 
 /* ------------------------------------------------------------------ type_info (msvcrt exports) */
 
-static void __attribute__((thiscall)) ti_dtor(type_info_ *ti) { free(ti->name); ti->name = NULL; }
-static void *__attribute__((thiscall)) ti_vector_dtor(type_info_ *ti, unsigned flags)
-{
-    ti_dtor(ti);
-    if (flags & 1) free(ti);
-    return ti;
-}
-static const void *type_info_vtable[2] = { (void *)ti_vector_dtor, NULL };   /* ??_7type_info@@6B@ (data) */
+/* the vtable and destructor are src/vcruntime.cpp's (one owner for the cached name) */
 static const char *__attribute__((thiscall)) ti_raw_name(type_info_ *ti) { return ti->mangled; }
 /* undecorated name: ".?AVFoo@@" -> "class Foo", ".?AUBar@@" -> "struct Bar"; others as stored */
 static const char *__attribute__((thiscall)) ti_name(type_info_ *ti)
@@ -351,9 +344,11 @@ static const char *__attribute__((thiscall)) ti_name(type_info_ *ti)
         int n = e ? (int)(e - (m + 4)) : (int)strlen(m + 4);
         snprintf(buf, sizeof buf, "%s %.*s", m[3] == 'V' ? "class" : "struct", n, m + 4);
     } else snprintf(buf, sizeof buf, "%s", m);
-    char *s = strdup(buf);
+    size_t len = strlen(buf) + 1;
+    char *s = (char *)tt_heap_alloc(len, false);   /* freed by the type_info destructor (tt_heap_free) */
+    memcpy(s, buf, len);
     char *expected = NULL;
-    if (!__atomic_compare_exchange_n(&ti->name, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(s);
+    if (!__atomic_compare_exchange_n(&ti->name, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) tt_heap_free(s);
     return ti->name;
 }
 static int __attribute__((thiscall)) ti_eq(type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->mangled, b->mangled); }
@@ -366,7 +361,6 @@ TT_EXPORTS("msvcrt", eh32,
     TT_X(_CxxThrowException), TT_X(__CxxFrameHandler), { "__CxxFrameHandler2", (void *)tt___CxxFrameHandler },
     { "__CxxFrameHandler3", (void *)tt___CxxFrameHandler }, TT_X(__CxxDetectRethrow), TT_X(__CxxExceptionFilter),
     TT_X(__CxxQueryExceptionSize), TT_X(__uncaught_exception),
-    { "??_7type_info@@6B@", (void *)type_info_vtable }, { "??1type_info@@UAE@XZ", (void *)ti_dtor },
     { "?raw_name@type_info@@QBEPBDXZ", (void *)ti_raw_name }, { "?name@type_info@@QBEPBDXZ", (void *)ti_name },
     { "??8type_info@@QBEHABV0@@Z", (void *)ti_eq }, { "??9type_info@@QBEHABV0@@Z", (void *)ti_ne },
     { "?before@type_info@@QBEHABV1@@Z", (void *)ti_before })

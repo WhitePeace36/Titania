@@ -41,6 +41,30 @@ static void test_exports(void)
         CHECK(GetProcAddress(ids, "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A") != NULL);
     }
 #endif
+#ifdef _WIN64
+    /* type_info's destructor (__std_type_info_name takes the data after the vtable): one owner for the cached name (bug: msvcrt's "??1type_info" freed it with
+     * another allocator and left it in vcruntime's list, which __std_type_info_destroy_list freed again) */
+    {
+        struct { const void *vt; char *name; char mangled[16]; } ti = { NULL, NULL, ".?AVFoo@@" };
+        struct { void *next; } list = { NULL };
+        HMODULE vc = LoadLibraryA("vcruntime140.dll");
+        const char *(__cdecl *name_fn)(void *, void *) = (const char *(__cdecl *)(void *, void *))GetProcAddress(vc, "__std_type_info_name");
+        void (__cdecl *destroy)(void *) = (void (__cdecl *)(void *))GetProcAddress(vc, "__std_type_info_destroy_list");
+        void (*dtor)(void *) = (void (*)(void *))crt("??1type_info@@UEAA@XZ");
+        ti.vt = crt("??_7type_info@@6B@");
+        CHECK(name_fn && destroy && dtor && ti.vt);
+        if (name_fn && destroy && dtor) {
+            const char *n = name_fn(&ti.name, &list);
+            CHECK(n && !strcmp(n, "class Foo") && ti.name == n);
+            dtor(&ti);
+            CHECK(ti.name == NULL);
+            destroy(&list);                  /* must not free the name a second time */
+            CHECK(!strcmp(name_fn(&ti.name, &list), "class Foo"));
+            destroy(&list);
+            CHECK(ti.name == NULL);
+        }
+    }
+#endif
     SetLastError(0xdeadbeef);
     CHECK(!GetProcAddress(msvcrt(), "no_such_crt_function") && GetLastError() == ERROR_PROC_NOT_FOUND);
 }

@@ -299,19 +299,27 @@ static CDECL BOOL tt___vcrt_InitializeCriticalSectionEx(void *cs, DWORD spin, DW
 /* type_info's vftable (data export "??_7type_info@@6B@"): the RTTI descriptors of every MSVC program point at
  * it. One virtual function, the scalar deleting destructor, which frees the cached undecorated name. */
 #ifdef __x86_64__
-#define TI_THISCALL
+#define TI_THISCALL __attribute__((ms_abi))   /* bug: was SysV, called by programs with the Windows convention */
 #else
 #define TI_THISCALL __attribute__((thiscall))
 #endif
-static TI_THISCALL void *type_info_deleting_dtor(type_info_ *self, unsigned flags)
+/* type_info::~type_info (msvcrt's "??1type_info@@..." too): frees the undecorated name whichever name()
+ * cached it -- __std_type_info_name (Titania's heap, listed for __std_type_info_destroy_list) or msvcrt's
+ * ?name@type_info (src/msvcrt_eh32.cpp). One destructor for all of them (bug: msvcrt_eh32.cpp, msvcrt_extra.cpp
+ * and this file each exported their own, each freeing with another allocator and leaving the others' lists) */
+static TI_THISCALL void type_info_dtor(type_info_ *self)
 {
-    (void)flags;                                                   /* type_info objects are never heap objects */
     char *n = __atomic_exchange_n(&self->data.undecorated, (char *)nullptr, __ATOMIC_ACQ_REL);
     if (n) {
         std::lock_guard<std::mutex> l(names_lock);
         for (size_t i = 0; i < name_cache.size(); i++) if (name_cache[i].name == n) { name_cache.erase(name_cache.begin() + (long)i); break; }
         tt_heap_free(n);
     }
+}
+static TI_THISCALL void *type_info_deleting_dtor(type_info_ *self, unsigned flags)
+{
+    (void)flags;                                                   /* type_info objects are never heap objects */
+    type_info_dtor(self);
     return self;
 }
 static struct { const void *col; const void *fn[1]; } type_info_vtable = { nullptr, { (const void *)type_info_deleting_dtor } };
@@ -322,4 +330,4 @@ TT_EXPORTS("msvcrt", vcruntime,
     TT_X(__std_exception_destroy), TT_X(__std_terminate), TT_X(set_unexpected), TT_X(_get_unexpected), TT_X(unexpected),
     TT_X(_SetWinRTOutOfMemoryExceptionCallback), TT_X(__telemetry_main_invoke_trigger), TT_X(__telemetry_main_return_trigger),
     TT_X(__vcrt_GetModuleFileNameW), TT_X(__vcrt_GetModuleHandleW), TT_X(__vcrt_LoadLibraryExW), TT_X(__vcrt_InitializeCriticalSectionEx),
-    { "??_7type_info@@6B@", (void *)type_info_vtable.fn })
+    { "??_7type_info@@6B@", (void *)type_info_vtable.fn }, { TT_64 ? "??1type_info@@UEAA@XZ" : "??1type_info@@UAE@XZ", (void *)type_info_dtor })
