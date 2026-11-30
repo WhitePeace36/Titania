@@ -85,6 +85,15 @@ static void test_integers(void)
     static const BYTE big5[] = { 0x02, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05 };
     dl = sizeof dec;
     CHECKERR(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_INTEGER, big5, sizeof big5, 0, NULL, dec, &dl), CRYPT_E_ASN1_LARGE);
+    /* BER indefinite lengths decode; nested without end they fail instead of recursing forever */
+    static const BYTE indef[] = { 0x30, 0x80, 0x02, 0x01, 0x05, 0x00, 0x00 };
+    CRYPT_SEQUENCE_OF_ANY *sq = NULL;
+    CHECK(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_SEQUENCE_OF_ANY, indef, sizeof indef, CRYPT_DECODE_ALLOC_FLAG, NULL, &sq, &dl) && sq && sq->cValue == 1);
+    LocalFree(sq);
+    static BYTE deep[200000];
+    for (unsigned i = 0; i < sizeof deep; i += 2) { deep[i] = 0x30; deep[i + 1] = 0x80; }
+    dl = sizeof dec;
+    CHECKERR(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_SEQUENCE_OF_ANY, deep, sizeof deep, 0, NULL, dec, &dl), CRYPT_E_ASN1_CORRUPT);
     /* CryptDecodeObject (no Ex): same decoders, no allocation flag */
     dl = sizeof dec;
     CHECK(CryptDecodeObject(X509_ASN_ENCODING, X509_INTEGER, bin1, 3, 0, dec, &dl) && *(int *)dec == 1);

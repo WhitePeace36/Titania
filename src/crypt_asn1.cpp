@@ -42,7 +42,9 @@ BOOL put_bytes(const void *d, size_t n, void *out, DWORD *len)
 
 /* ================================================================== DER */
 
-bool der_read(const BYTE *d, size_t n, tlv &t, DWORD *err)
+static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int depth);
+bool der_read(const BYTE *d, size_t n, tlv &t, DWORD *err) { return der_read_depth(d, n, t, err, 0); }
+static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int depth)
 {
     if (n < 2) { *err = n ? E_ASN1_CORRUPT : E_ASN1_EOD; return false; }
     t.start = d; t.tag = d[0];
@@ -51,11 +53,12 @@ bool der_read(const BYTE *d, size_t n, tlv &t, DWORD *err)
     if (d[1] < 0x80) { len = d[1]; hl = 2; }
     else if (d[1] == 0x80) {   /* BER indefinite length (constructed only): ends at 00 00 */
         if (!(d[0] & 0x20)) { *err = E_ASN1_CORRUPT; return false; }
+        if (depth > 32) { *err = E_ASN1_CORRUPT; return false; }   /* nested indefinite lengths: no unbounded recursion */
         const BYTE *p = d + 2, *e = d + n;
         for (;;) {
             if (e - p < 2) { *err = E_ASN1_EOD; return false; }
             if (!p[0] && !p[1]) break;
-            tlv c; if (!der_read(p, (size_t)(e - p), c, err)) return false;
+            tlv c; if (!der_read_depth(p, (size_t)(e - p), c, err, depth + 1)) return false;
             p += c.total;
         }
         t.v = d + 2; t.len = (size_t)(p - (d + 2)); t.total = (size_t)(p + 2 - d);
