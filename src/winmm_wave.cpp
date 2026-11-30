@@ -80,7 +80,12 @@ struct IAudioCaptureClient_ : IUnk {
     virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames) = 0;
     virtual HRESULT WINAPI GetNextPacketSize(UINT32 *frames) = 0;
 };
-struct ISimpleAudioVolume_ : IUnk { virtual HRESULT WINAPI SetMasterVolume(float v, const GUID *ctx) = 0; };
+struct ISimpleAudioVolume_ : IUnk {
+    virtual HRESULT WINAPI SetMasterVolume(float v, const GUID *ctx) = 0;
+    virtual HRESULT WINAPI GetMasterVolume(float *v) = 0;
+    virtual HRESULT WINAPI SetMute(BOOL mute, const GUID *ctx) = 0;
+    virtual HRESULT WINAPI GetMute(BOOL *mute) = 0;
+};
 
 } // namespace tt_wmm
 using namespace tt_wmm;
@@ -1186,6 +1191,566 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     return TRUE;
 }
 
+/* ================================================================== mixer
+ *
+ * Windows Vista+ semantics (and Wine's Windows-verified mixer.c): one mixer per endpoint, render
+ * endpoints first (mixer i = waveOut device i), then capture endpoints (mixer nout + j = waveIn j).
+ * Each mixer has one destination line (render: "Master Volume", speakers; capture: wave-in) with one
+ * source line (render: wave-out; capture: microphone), and each line a Volume and a Mute control.
+ * As on Vista, where legacy mixer applications were virtualised to their own audio session, the
+ * controls act on this process's default session of the endpoint: the session waveOut/waveIn play
+ * in, so a mixer volume change is the same as waveOutSetVolume's. Handles opened with a window,
+ * thread or event callback hear about every change of the session's volume or mute
+ * (MM_MIXM_CONTROL_CHANGE with the control ID; also changes made elsewhere, e.g. waveOutSetVolume).
+ */
+namespace tt_wmm {
+struct IAudioSessionEvents_ : IUnk {
+    virtual HRESULT WINAPI OnDisplayNameChanged(LPCWSTR, const GUID *) = 0;
+    virtual HRESULT WINAPI OnIconPathChanged(LPCWSTR, const GUID *) = 0;
+    virtual HRESULT WINAPI OnSimpleVolumeChanged(float v, BOOL mute, const GUID *ctx) = 0;
+    virtual HRESULT WINAPI OnChannelVolumeChanged(DWORD n, float *v, DWORD ch, const GUID *ctx) = 0;
+    virtual HRESULT WINAPI OnGroupingParamChanged(const GUID *, const GUID *) = 0;
+    virtual HRESULT WINAPI OnStateChanged(int) = 0;
+    virtual HRESULT WINAPI OnSessionDisconnected(int) = 0;
+};
+struct IAudioSessionControl_ : IUnk {
+    virtual HRESULT WINAPI GetState(int *) = 0;
+    virtual HRESULT WINAPI GetDisplayName(LPWSTR *) = 0;
+    virtual HRESULT WINAPI SetDisplayName(LPCWSTR, const GUID *) = 0;
+    virtual HRESULT WINAPI GetIconPath(LPWSTR *) = 0;
+    virtual HRESULT WINAPI SetIconPath(LPCWSTR, const GUID *) = 0;
+    virtual HRESULT WINAPI GetGroupingParam(GUID *) = 0;
+    virtual HRESULT WINAPI SetGroupingParam(const GUID *, const GUID *) = 0;
+    virtual HRESULT WINAPI RegisterAudioSessionNotification(IAudioSessionEvents_ *) = 0;
+    virtual HRESULT WINAPI UnregisterAudioSessionNotification(IAudioSessionEvents_ *) = 0;
+};
+struct IAudioSessionManager_ : IUnk {
+    virtual HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD flags, IAudioSessionControl_ **out) = 0;
+    virtual HRESULT WINAPI GetSimpleAudioVolume(const GUID *session, DWORD flags, ISimpleAudioVolume_ **out) = 0;
+};
+}   // namespace tt_wmm
+
+namespace {
+
+TT_GUID(IID_IAudioSessionManager_, 0xBFA971F1, 0x4D5E, 0x40BB, 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4);
+TT_GUID(IID_IAudioSessionEvents_, 0x24918ACC, 0x64B3, 0x37C1, 0x8C, 0xA9, 0x74, 0xA6, 0x6E, 0x99, 0x57, 0xA8);
+TT_GUID(IID_IUnknown_, 0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+constexpr MMRESULT MIXERR_INVALLINE = 1024, MIXERR_INVALCONTROL = 1025;
+constexpr DWORD MIXER_OBJECTF_HANDLE = 0x80000000, MIXER_OBJECTF_TYPEMASK = 0x70000000, OBJ_MIXER = 0, OBJ_WAVEOUT = 0x10000000,
+    OBJ_WAVEIN = 0x20000000, OBJ_MIDIOUT = 0x30000000, OBJ_MIDIIN = 0x40000000, OBJ_AUX = 0x50000000;
+constexpr DWORD LINE_DEST = 0xFFFF0000, LINE_SRC = 0;
+constexpr DWORD CT_VOLUME = 0x50030001, CT_MUTE = 0x20010002;
+constexpr DWORD DST_SPEAKERS = 4, DST_WAVEIN = 7, SRC_MICROPHONE = 0x1003, SRC_WAVEOUT = 0x1008;
+constexpr DWORD TARGET_UNDEFINED = 0, TARGET_WAVEOUT = 1, TARGET_WAVEIN = 2;
+constexpr UINT MM_MIXM_CONTROL_CHANGE = 0x3D1;
+
+/* mmsystem.h packs its structures to 1 byte */
+#pragma pack(push, 1)
+struct MIXERCAPSW_ { WORD wMid, wPid; UINT vDriverVersion; WCHAR szPname[32]; DWORD fdwSupport, cDestinations; };
+struct MIXERCAPSA_ { WORD wMid, wPid; UINT vDriverVersion; char szPname[32]; DWORD fdwSupport, cDestinations; };
+struct MIXERLINEW_ {
+    DWORD cbStruct, dwDestination, dwSource, dwLineID, fdwLine; DWORD_PTR dwUser; DWORD dwComponentType, cChannels, cConnections, cControls;
+    WCHAR szShortName[16], szName[64];
+    struct { DWORD dwType, dwDeviceID; WORD wMid, wPid; UINT vDriverVersion; WCHAR szPname[32]; } Target;
+};
+struct MIXERLINEA_ {
+    DWORD cbStruct, dwDestination, dwSource, dwLineID, fdwLine; DWORD_PTR dwUser; DWORD dwComponentType, cChannels, cConnections, cControls;
+    char szShortName[16], szName[64];
+    struct { DWORD dwType, dwDeviceID; WORD wMid, wPid; UINT vDriverVersion; char szPname[32]; } Target;
+};
+struct MIXERCONTROLW_ {
+    DWORD cbStruct, dwControlID, dwControlType, fdwControl, cMultipleItems; WCHAR szShortName[16], szName[64];
+    DWORD Bounds[6], Metrics[6];
+};
+struct MIXERCONTROLA_ {
+    DWORD cbStruct, dwControlID, dwControlType, fdwControl, cMultipleItems; char szShortName[16], szName[64];
+    DWORD Bounds[6], Metrics[6];
+};
+struct MIXERLINECONTROLSW_ { DWORD cbStruct, dwLineID, dwControlID /* or dwControlType */, cControls, cbmxctrl; MIXERCONTROLW_ *pamxctrl; };
+struct MIXERLINECONTROLSA_ { DWORD cbStruct, dwLineID, dwControlID, cControls, cbmxctrl; MIXERCONTROLA_ *pamxctrl; };
+struct MIXERCONTROLDETAILS_ { DWORD cbStruct, dwControlID, cChannels; union { HANDLE hwndOwner; DWORD cMultipleItems; }; DWORD cbDetails; void *paDetails; };
+#pragma pack(pop)
+static_assert(sizeof(MIXERCONTROLW_) == 228 && sizeof(MIXERCONTROLA_) == 148);
+static_assert(sizeof(MIXERLINEW_) == 276 + sizeof(void *) && sizeof(MIXERLINEA_) == 164 + sizeof(void *));
+static_assert(sizeof(MIXERLINECONTROLSW_) == 20 + sizeof(void *) && sizeof(MIXERCONTROLDETAILS_) == 16 + 2 * sizeof(void *));
+
+void mixer_notify(DWORD type, DWORD_PTR cb, HANDLE hmx, DWORD control)
+{
+    switch (type) {
+    case CALLBACK_WINDOW: api<BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")((HANDLE)cb, MM_MIXM_CONTROL_CHANGE, (WPARAM)hmx, control); break;
+    case CALLBACK_THREAD: api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")((DWORD)cb, MM_MIXM_CONTROL_CHANGE, (WPARAM)hmx, control); break;
+    case CALLBACK_EVENT: api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")((HANDLE)cb); break;
+    }
+}
+/* session volume/mute changes for a handle with a callback. They come on the audio notification
+ * thread, possibly still after mixerClose unregistered them: everything needed is here, and a
+ * closed handle posts nothing. */
+class MixerEvents final : public IAudioSessionEvents_ {
+    LONG ref_ = 1;
+public:
+    std::mutex lock;
+    bool closed = false;
+    DWORD cb_type;
+    DWORD_PTR cb;
+    HANDLE hmx;
+    float last_vol = 1.0f;
+    BOOL last_mute = FALSE;
+    MixerEvents(DWORD t, DWORD_PTR c, HANDLE h) : cb_type(t), cb(c), hmx(h) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown_ || iid == IID_IAudioSessionEvents_) { *out = this; AddRef(); return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI OnDisplayNameChanged(LPCWSTR, const GUID *) override { return S_OK; }
+    HRESULT WINAPI OnIconPathChanged(LPCWSTR, const GUID *) override { return S_OK; }
+    HRESULT WINAPI OnSimpleVolumeChanged(float v, BOOL mute, const GUID *ctx) override;
+    HRESULT WINAPI OnChannelVolumeChanged(DWORD, float *, DWORD, const GUID *) override { return S_OK; }
+    HRESULT WINAPI OnGroupingParamChanged(const GUID *, const GUID *) override { return S_OK; }
+    HRESULT WINAPI OnStateChanged(int) override { return S_OK; }
+    HRESULT WINAPI OnSessionDisconnected(int) override { return S_OK; }
+};
+
+struct mixer {
+    uint32_t magic = 0x4D495852;   /* 'MIXR' */
+    UINT id = 0;                   /* mixer device ID */
+    IAudioSessionControl_ *ctl = nullptr;
+    MixerEvents *events = nullptr; /* with a callback */
+};
+mixer *mixer_handles[64];
+mixer *mixer_from_handle(HANDLE h)
+{
+    std::lock_guard<std::mutex> l(handles_lock);
+    for (auto *m : mixer_handles) if (m && (HANDLE)m == h) return m;
+    return nullptr;
+}
+
+HRESULT WINAPI MixerEvents::OnSimpleVolumeChanged(float v, BOOL mute, const GUID *)
+{
+    std::lock_guard<std::mutex> l(lock);
+    if (closed) return S_OK;
+    bool vol_changed = v != last_vol, mute_changed = !mute != !last_mute;
+    last_vol = v; last_mute = mute;
+    /* both lines show the session's volume and mute */
+    if (vol_changed) { mixer_notify(cb_type, cb, hmx, 0); mixer_notify(cb_type, cb, hmx, 2); }
+    if (mute_changed) { mixer_notify(cb_type, cb, hmx, 1); mixer_notify(cb_type, cb, hmx, 3); }
+    return S_OK;
+}
+
+UINT mixer_count(UINT *nout) { UINT o = num_devs(eRender_), i = num_devs(eCapture_); if (nout) *nout = o; return o + i; }
+
+/* the mixer device ID an object stands for (MIXER_OBJECTF_*); MMSYSERR_* on failure */
+MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
+{
+    UINT nout, n = mixer_count(&nout);
+    UINT_PTR v = (UINT_PTR)obj;
+    switch (flags & (MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) {
+    case OBJ_MIXER:   /* a device ID, or a mixer handle (Windows accepts both) */
+        if (v < n) { *out = (UINT)v; return MMSYSERR_NOERROR; }
+        [[fallthrough]];
+    case MIXER_OBJECTF_HANDLE | OBJ_MIXER:
+        if (mixer *m = mixer_from_handle(obj)) { *out = m->id; return m->id < n ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER; }
+        return (flags & MIXER_OBJECTF_HANDLE) ? MMSYSERR_INVALHANDLE : MMSYSERR_BADDEVICEID;
+    case OBJ_WAVEOUT:
+        if ((UINT)v == WAVE_MAPPER) v = default_id(eRender_);
+        if (v >= nout) return MMSYSERR_BADDEVICEID;
+        *out = (UINT)v;
+        return MMSYSERR_NOERROR;
+    case MIXER_OBJECTF_HANDLE | OBJ_WAVEOUT: {
+        wave_out *w = from_handle(obj);
+        if (!w) return MMSYSERR_INVALHANDLE;
+        UINT d = w->dev == WAVE_MAPPER ? default_id(eRender_) : w->dev;
+        if (d >= nout) return MMSYSERR_NODRIVER;
+        *out = d;
+        return MMSYSERR_NOERROR;
+    }
+    case OBJ_WAVEIN:
+        if ((UINT)v == WAVE_MAPPER) v = default_id(eCapture_);
+        if (v >= n - nout) return MMSYSERR_BADDEVICEID;
+        *out = nout + (UINT)v;
+        return MMSYSERR_NOERROR;
+    case MIXER_OBJECTF_HANDLE | OBJ_WAVEIN: {
+        wave_in *w = in_from_handle(obj);
+        if (!w) return MMSYSERR_INVALHANDLE;
+        UINT d = w->dev == WAVE_MAPPER ? default_id(eCapture_) : w->dev;
+        if (d >= n - nout) return MMSYSERR_NODRIVER;
+        *out = nout + d;
+        return MMSYSERR_NOERROR;
+    }
+    case OBJ_MIDIOUT: case OBJ_MIDIIN: case OBJ_AUX:   /* no MIDI/aux devices: no IDs to name */
+        return MMSYSERR_BADDEVICEID;
+    case MIXER_OBJECTF_HANDLE | OBJ_MIDIOUT: case MIXER_OBJECTF_HANDLE | OBJ_MIDIIN:
+        return MMSYSERR_INVALHANDLE;
+    }
+    return MMSYSERR_INVALFLAG;
+}
+
+/* the session volume of a mixer's endpoint; the caller releases it */
+ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr)
+{
+    UINT nout;
+    if (id >= mixer_count(&nout)) return nullptr;
+    IMMDevice_ *d = id < nout ? get_dev(eRender_, id) : get_dev(eCapture_, id - nout);
+    IAudioSessionManager_ *sm = nullptr;
+    ISimpleAudioVolume_ *v = nullptr;
+    if (d && d->Activate(IID_IAudioSessionManager_, 1, nullptr, (void **)&sm) == S_OK) {
+        sm->GetSimpleAudioVolume(nullptr, FALSE, &v);   /* the default session: where waveOut/waveIn play */
+        if (ctl) sm->GetAudioSessionControl(nullptr, FALSE, ctl);
+        sm->Release();
+    }
+    if (d) d->Release();
+    return v;
+}
+
+void copy_w(WCHAR *dst, const char *s, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) dst[i] = (WCHAR)s[i]; dst[i] = 0; }
+void w_to_a(char *dst, const WCHAR *s, int n) { tt_utf16_to_utf8(s, -1, dst, n); dst[n - 1] = 0; }
+
+}   // namespace
+
+static WINAPI UINT tt_mixerGetNumDevs(void) { return mixer_count(nullptr); }
+
+static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT size)
+{
+    UINT nout, n = mixer_count(&nout), m;
+    if (id < n) m = (UINT)id;
+    else if (mixer *h = mixer_from_handle((HANDLE)id)) m = h->id;   /* a handle stands for its device */
+    else return MMSYSERR_BADDEVICEID;
+    if (m >= n) return MMSYSERR_NODRIVER;
+    if (!caps) return MMSYSERR_INVALPARAM;
+    if (!size) return MMSYSERR_NOERROR;
+    MIXERCAPSW_ c = {};
+    c.wMid = 0xFF; c.wPid = 0xFFFF;   /* as waveOut/waveIn: MM_UNMAPPED / MM_PID_UNMAPPED */
+    c.vDriverVersion = 0x0100;
+    if (m < nout) dev_name(eRender_, m, c.szPname); else dev_name(eCapture_, m - nout, c.szPname);
+    c.cDestinations = 1;
+    memcpy(caps, &c, size < sizeof c ? size : sizeof c);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_mixerGetDevCapsA(UINT_PTR id, MIXERCAPSA_ *caps, UINT size)
+{
+    if (!caps) return mixer_from_handle((HANDLE)id) || id < mixer_count(nullptr) ? MMSYSERR_INVALPARAM : MMSYSERR_BADDEVICEID;
+    MIXERCAPSW_ w;
+    if (MMRESULT r = tt_mixerGetDevCapsW(id, &w, sizeof w)) return r;
+    MIXERCAPSA_ a = {};
+    a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
+    w_to_a(a.szPname, w.szPname, 32);
+    a.fdwSupport = w.fdwSupport; a.cDestinations = w.cDestinations;
+    memcpy(caps, &a, size < sizeof a ? size : sizeof a);
+    return MMSYSERR_NOERROR;
+}
+
+namespace {
+/* mixerOpen takes handles as a UINT: Windows' wave/mixer handles are small values, Titania's are
+ * pointers, so a handle is found by its low 32 bits */
+HANDLE widen_handle(UINT id, DWORD flags)
+{
+    if (!(flags & MIXER_OBJECTF_HANDLE)) return (HANDLE)(UINT_PTR)id;
+    std::lock_guard<std::mutex> l(handles_lock);
+    DWORD type = flags & MIXER_OBJECTF_TYPEMASK;
+    if (type == OBJ_WAVEOUT) { for (auto *w : handles) if (w && (UINT)(UINT_PTR)w == id) return (HANDLE)w; }
+    else if (type == OBJ_WAVEIN) { for (auto *w : in_handles) if (w && (UINT)(UINT_PTR)w == id) return (HANDLE)w; }
+    else if (type == OBJ_MIXER) { for (auto *m : mixer_handles) if (m && (UINT)(UINT_PTR)m == id) return (HANDLE)m; }
+    return (HANDLE)(UINT_PTR)id;
+}
+}   // namespace
+
+static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
+{
+    (void)inst;   /* only function callbacks would get it, and mixers have none */
+    if (!out) return MMSYSERR_INVALPARAM;
+    DWORD type = flags & CALLBACK_TYPEMASK;
+    if (flags & ~(CALLBACK_TYPEMASK | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
+    if (type == CALLBACK_FUNCTION) return MMSYSERR_INVALFLAG;   /* mixers have no callback function (Windows 2000 on) */
+    if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_EVENT) return MMSYSERR_INVALFLAG;
+    if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
+    UINT m;
+    /* the object types of mixerGetID; a plain number is a mixer device ID here, never a handle */
+    if (!(flags & (MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK))) {
+        if (id >= mixer_count(nullptr)) return MMSYSERR_BADDEVICEID;
+        m = id;
+    } else if (MMRESULT r = mixer_id(widen_handle(id, flags), flags & (MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK), &m)) return r;
+    mixer *x = new mixer;
+    x->id = m;
+    {
+        std::lock_guard<std::mutex> l(handles_lock);
+        size_t i = 0;
+        while (i < 64 && mixer_handles[i]) i++;
+        if (i == 64) { delete x; return MMSYSERR_NOMEM; }
+        mixer_handles[i] = x;
+    }
+    if (type != CALLBACK_NULL && cb) {   /* listen to the session */
+        x->events = new MixerEvents(type, cb, (HANDLE)x);
+        if (ISimpleAudioVolume_ *v = mixer_volume(m, &x->ctl)) {
+            v->GetMasterVolume(&x->events->last_vol); v->GetMute(&x->events->last_mute);
+            v->Release();
+        }
+        if (x->ctl) x->ctl->RegisterAudioSessionNotification(x->events);
+    }
+    *out = (HANDLE)x;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_mixerClose(HANDLE h)
+{
+    mixer *x;
+    {
+        std::lock_guard<std::mutex> l(handles_lock);
+        size_t i = 0;
+        while (i < 64 && (HANDLE)mixer_handles[i] != h) i++;
+        if (i == 64 || !h) return MMSYSERR_INVALHANDLE;
+        x = mixer_handles[i];
+        mixer_handles[i] = nullptr;
+    }
+    if (x->events) { std::lock_guard<std::mutex> l(x->events->lock); x->events->closed = true; }
+    if (x->ctl) {
+        if (x->events) x->ctl->UnregisterAudioSessionNotification(x->events);
+        x->ctl->Release();
+    }
+    if (x->events) x->events->Release();
+    delete x;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_mixerGetID(HANDLE obj, UINT *id, DWORD flags)
+{
+    if (!id) return MMSYSERR_INVALPARAM;
+    if (flags & ~(MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
+    UINT m;
+    MMRESULT r = mixer_id(obj, flags, &m);
+    if (r == MMSYSERR_NODRIVER) *id = (UINT)-1;   /* documented: -1 when the object has no mixer */
+    if (r) return r;
+    *id = m;
+    return MMSYSERR_NOERROR;
+}
+
+namespace {
+/* the line of a mixer: destination (LINE_DEST) or its one source (LINE_SRC) */
+void fill_line(UINT m, DWORD line, MIXERLINEW_ *l)
+{
+    UINT nout;
+    mixer_count(&nout);
+    bool render = m < nout;
+    UINT dev = render ? m : m - nout;
+    l->dwDestination = 0;
+    l->dwLineID = line;
+    l->dwUser = 0;
+    l->cControls = 2;
+    copy_w(l->szShortName, "Volume", 16);
+    copy_w(l->szName, "Master Volume", 64);
+    l->Target.dwDeviceID = dev;
+    l->Target.wMid = 0xFF; l->Target.wPid = 0xFFFF; l->Target.vDriverVersion = 0x0100;
+    WCHAR name[32];
+    dev_name(render ? eRender_ : eCapture_, dev, name);
+    if (line == LINE_DEST) {
+        l->dwSource = 0xFFFFFFFF;
+        l->fdwLine = 1;   /* MIXERLINE_LINEF_ACTIVE */
+        l->cConnections = 1;
+        l->dwComponentType = render ? DST_SPEAKERS : DST_WAVEIN;
+        l->cChannels = 2;
+        if (IMMDevice_ *d = get_dev(render ? eRender_ : eCapture_, dev)) {   /* the endpoint's channel count */
+            IAudioClient_ *c = nullptr;
+            WAVEFORMATEX_ *f = nullptr;
+            if (d->Activate(IID_IAudioClient_, 1, nullptr, (void **)&c) == S_OK && c->GetMixFormat(&f) == S_OK && f) { l->cChannels = f->nChannels; free(f); }
+            if (c) c->Release();
+            d->Release();
+        }
+        l->Target.dwType = render ? TARGET_UNDEFINED : TARGET_WAVEIN;
+        memcpy(l->Target.szPname, render ? (const WCHAR *)u"" : name, render ? sizeof(WCHAR) : sizeof name);
+    } else {
+        l->dwSource = 0;
+        l->fdwLine = 0x80000001;   /* ACTIVE | SOURCE */
+        l->cConnections = 0;
+        l->cChannels = 1;          /* volume and mute act on all channels */
+        l->dwComponentType = render ? SRC_WAVEOUT : SRC_MICROPHONE;
+        l->Target.dwType = render ? TARGET_WAVEOUT : TARGET_UNDEFINED;
+        memcpy(l->Target.szPname, render ? name : (const WCHAR *)u"", render ? sizeof name : sizeof(WCHAR));
+    }
+}
+/* a line's control (index 0 = Volume, 1 = Mute); control IDs: destination 0/1, source 2/3 */
+void fill_control(DWORD line, int which, MIXERCONTROLW_ *c)
+{
+    memset(c, 0, sizeof *c);
+    c->cbStruct = sizeof *c;
+    c->dwControlID = (line == LINE_DEST ? 0 : 2) + which;
+    c->dwControlType = which ? CT_MUTE : CT_VOLUME;
+    c->fdwControl = 1;   /* MIXERCONTROL_CONTROLF_UNIFORM */
+    copy_w(c->szShortName, which ? "Mute" : "Volume", 16);
+    copy_w(c->szName, which ? "Mute" : "Volume", 64);
+    c->Bounds[0] = 0;
+    c->Bounds[1] = which ? 1 : 0xFFFF;
+    c->Metrics[0] = which ? 0 : 192;
+}
+}   // namespace
+
+static WINAPI MMRESULT tt_mixerGetLineInfoW(HANDLE obj, MIXERLINEW_ *l, DWORD flags)
+{
+    if (!l || l->cbStruct < sizeof *l) return MMSYSERR_INVALPARAM;
+    if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
+    DWORD query = flags & 0xF;
+    if (query > 4) return MMSYSERR_INVALFLAG;
+    UINT m, nout;
+    if (MMRESULT r = mixer_id(obj, flags & ~0xFu, &m)) return r;
+    mixer_count(&nout);
+    bool render = m < nout;
+    DWORD line;
+    switch (query) {
+    case 0:   /* MIXER_GETLINEINFOF_DESTINATION */
+        if (l->dwDestination != 0) return MIXERR_INVALLINE;
+        line = LINE_DEST;
+        break;
+    case 1:   /* MIXER_GETLINEINFOF_SOURCE */
+        if (l->dwDestination != 0 || l->dwSource != 0) return MIXERR_INVALLINE;
+        line = LINE_SRC;
+        break;
+    case 2:   /* MIXER_GETLINEINFOF_LINEID */
+        if (l->dwLineID != LINE_DEST && l->dwLineID != LINE_SRC) return MIXERR_INVALLINE;
+        line = l->dwLineID;
+        break;
+    case 3:   /* MIXER_GETLINEINFOF_COMPONENTTYPE */
+        if (l->dwComponentType == (render ? DST_SPEAKERS : DST_WAVEIN)) line = LINE_DEST;
+        else if (l->dwComponentType == (render ? SRC_WAVEOUT : SRC_MICROPHONE)) line = LINE_SRC;
+        else return MIXERR_INVALLINE;
+        break;
+    default:  /* MIXER_GETLINEINFOF_TARGETTYPE: the line whose target is that kind of device */
+        if (render && l->Target.dwType == TARGET_WAVEOUT) line = LINE_SRC;
+        else if (!render && l->Target.dwType == TARGET_WAVEIN) line = LINE_DEST;
+        else return MIXERR_INVALLINE;
+        break;
+    }
+    fill_line(m, line, l);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_mixerGetLineInfoA(HANDLE obj, MIXERLINEA_ *a, DWORD flags)
+{
+    if (!a || a->cbStruct != sizeof *a) return MMSYSERR_INVALPARAM;
+    MIXERLINEW_ w = {};
+    w.cbStruct = sizeof w;
+    w.dwDestination = a->dwDestination; w.dwSource = a->dwSource; w.dwLineID = a->dwLineID; w.dwComponentType = a->dwComponentType;
+    w.Target.dwType = a->Target.dwType;
+    if (MMRESULT r = tt_mixerGetLineInfoW(obj, &w, flags)) return r;
+    a->dwDestination = w.dwDestination; a->dwSource = w.dwSource; a->dwLineID = w.dwLineID; a->fdwLine = w.fdwLine; a->dwUser = w.dwUser;
+    a->dwComponentType = w.dwComponentType; a->cChannels = w.cChannels; a->cConnections = w.cConnections; a->cControls = w.cControls;
+    w_to_a(a->szShortName, w.szShortName, 16);
+    w_to_a(a->szName, w.szName, 64);
+    a->Target.dwType = w.Target.dwType; a->Target.dwDeviceID = w.Target.dwDeviceID;
+    a->Target.wMid = w.Target.wMid; a->Target.wPid = w.Target.wPid; a->Target.vDriverVersion = w.Target.vDriverVersion;
+    w_to_a(a->Target.szPname, w.Target.szPname, 32);
+    return MMSYSERR_NOERROR;
+}
+
+static WINAPI MMRESULT tt_mixerGetLineControlsW(HANDLE obj, MIXERLINECONTROLSW_ *lc, DWORD flags)
+{
+    if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
+    DWORD query = flags & 0xF;
+    if (query > 2) return MMSYSERR_INVALFLAG;
+    if (!lc || lc->cbStruct < sizeof *lc || !lc->pamxctrl || lc->cbmxctrl < sizeof(MIXERCONTROLW_)) return MMSYSERR_INVALPARAM;
+    UINT m;
+    if (MMRESULT r = mixer_id(obj, flags & ~0xFu, &m)) return r;
+    switch (query) {
+    case 0:   /* MIXER_GETLINECONTROLSF_ALL */
+        if (lc->dwLineID != LINE_DEST && lc->dwLineID != LINE_SRC) return MIXERR_INVALLINE;
+        if (lc->cControls != 2) return MMSYSERR_INVALPARAM;
+        for (int i = 0; i < 2; i++) fill_control(lc->dwLineID, i, (MIXERCONTROLW_ *)((BYTE *)lc->pamxctrl + (size_t)i * lc->cbmxctrl));
+        return MMSYSERR_NOERROR;
+    case 1:   /* MIXER_GETLINECONTROLSF_ONEBYID: returns the line it belongs to */
+        if (lc->dwControlID > 3) return MIXERR_INVALCONTROL;
+        lc->dwLineID = lc->dwControlID < 2 ? LINE_DEST : LINE_SRC;
+        fill_control(lc->dwLineID, lc->dwControlID & 1, lc->pamxctrl);
+        lc->cControls = 1;
+        return MMSYSERR_NOERROR;
+    default:  /* MIXER_GETLINECONTROLSF_ONEBYTYPE */
+        if (lc->dwLineID != LINE_DEST && lc->dwLineID != LINE_SRC) return MIXERR_INVALLINE;
+        if (lc->dwControlID != CT_VOLUME && lc->dwControlID != CT_MUTE) return MIXERR_INVALCONTROL;
+        fill_control(lc->dwLineID, lc->dwControlID == CT_MUTE, lc->pamxctrl);
+        return MMSYSERR_NOERROR;
+    }
+}
+static WINAPI MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECONTROLSA_ *a, DWORD flags)
+{
+    if (!a || a->cbStruct != sizeof *a || a->cbmxctrl != sizeof(MIXERCONTROLA_) || !a->pamxctrl) return MMSYSERR_INVALPARAM;
+    /* ONEBYTYPE and ONEBYID answer one control whatever cControls says (Wine: a game relies on it) */
+    DWORD query = flags & 0xF;
+    DWORD n = query == 1 || query == 2 ? 1 : a->cControls;
+    if (n > 2) n = 3;   /* still a wrong count for ALL: the W call rejects it */
+    MIXERCONTROLW_ wc[3];
+    MIXERLINECONTROLSW_ w = { sizeof w, a->dwLineID, a->dwControlID, n, sizeof(MIXERCONTROLW_), wc };
+    if (MMRESULT r = tt_mixerGetLineControlsW(obj, &w, flags)) return r;
+    a->dwLineID = w.dwLineID;
+    for (DWORD i = 0; i < (query == 0 ? w.cControls : 1); i++) {
+        MIXERCONTROLA_ &c = a->pamxctrl[i];
+        c.cbStruct = sizeof c; c.dwControlID = wc[i].dwControlID; c.dwControlType = wc[i].dwControlType;
+        c.fdwControl = wc[i].fdwControl; c.cMultipleItems = wc[i].cMultipleItems;
+        w_to_a(c.szShortName, wc[i].szShortName, 16);
+        w_to_a(c.szName, wc[i].szName, 64);
+        memcpy(c.Bounds, wc[i].Bounds, sizeof c.Bounds);
+        memcpy(c.Metrics, wc[i].Metrics, sizeof c.Metrics);
+    }
+    return MMSYSERR_NOERROR;
+}
+
+namespace {
+/* checks shared by Get/SetControlDetails; the line's channel count bounds cChannels */
+MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, UINT *m)
+{
+    if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
+    if (!d || d->cbStruct < sizeof *d) return MMSYSERR_INVALPARAM;
+    if (MMRESULT r = mixer_id(obj, flags & ~0xFu, m)) return r;
+    if (d->dwControlID > 3) return MIXERR_INVALCONTROL;
+    if (!d->paDetails || d->cbDetails < 4 || d->cMultipleItems) return MMSYSERR_INVALPARAM;
+    if (d->cChannels > 1) {   /* uniform controls: one value, or one per channel of the line */
+        MIXERLINEW_ l = {};
+        fill_line(*m, d->dwControlID < 2 ? LINE_DEST : LINE_SRC, &l);
+        if (d->cChannels > l.cChannels) return MMSYSERR_INVALPARAM;
+    }
+    return MMSYSERR_NOERROR;
+}
+}   // namespace
+
+static WINAPI MMRESULT tt_mixerGetControlDetailsW(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
+{
+    UINT m;
+    if (MMRESULT r = check_details(obj, d, flags, &m)) return r;
+    if ((flags & 0xF) != 0) return (flags & 0xF) == 1 ? MMSYSERR_INVALPARAM /* LISTTEXT: these are not list controls */ : MMSYSERR_INVALFLAG;
+    ISimpleAudioVolume_ *v = mixer_volume(m);
+    if (!v) return MMSYSERR_NODRIVER;
+    float vol = 1.0f;
+    BOOL mute = FALSE;
+    HRESULT hr = d->dwControlID & 1 ? v->GetMute(&mute) : v->GetMasterVolume(&vol);
+    v->Release();
+    if (hr != S_OK) return MMSYSERR_ERROR;
+    DWORD value = d->dwControlID & 1 ? (mute ? 1 : 0) : (DWORD)(vol * 65535.0f + 0.5f);
+    for (DWORD i = 0; i < (d->cChannels ? d->cChannels : 1); i++) *(DWORD *)((BYTE *)d->paDetails + (size_t)i * d->cbDetails) = value;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_mixerGetControlDetailsA(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
+{
+    if (!d || d->cbStruct != sizeof *d) return MMSYSERR_INVALPARAM;
+    return tt_mixerGetControlDetailsW(obj, d, flags);   /* values carry no strings */
+}
+static WINAPI MMRESULT tt_mixerSetControlDetails(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
+{
+    if ((flags & 0xF) == 1) return MMSYSERR_NOTSUPPORTED;   /* MIXER_SETCONTROLDETAILSF_CUSTOM: no custom controls */
+    UINT m;
+    if (MMRESULT r = check_details(obj, d, flags, &m)) return r;
+    if ((flags & 0xF) != 0) return MMSYSERR_INVALFLAG;
+    DWORD value = *(const DWORD *)d->paDetails;   /* uniform: the first channel's value */
+    if (!(d->dwControlID & 1) && value > 0xFFFF) return MMSYSERR_INVALPARAM;
+    ISimpleAudioVolume_ *v = mixer_volume(m);
+    if (!v) return MMSYSERR_NODRIVER;
+    HRESULT hr = d->dwControlID & 1 ? v->SetMute(value != 0, nullptr) : v->SetMasterVolume(value / 65535.0f, nullptr);
+    v->Release();
+    return hr == S_OK ? MMSYSERR_NOERROR : MMSYSERR_ERROR;
+}
+static WINAPI DWORD tt_mixerMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_PTR b)
+{
+    (void)msg; (void)a; (void)b;
+    if (!mixer_from_handle(h) && (UINT_PTR)h >= mixer_count(nullptr)) return MMSYSERR_INVALHANDLE;
+    return MMSYSERR_NOTSUPPORTED;   /* no driver-specific messages */
+}
+
+
 TT_EXPORTS("winmm", winmm_wave,
     TT_X(waveOutGetNumDevs), TT_X(waveOutGetDevCapsW), TT_X(waveOutGetDevCapsA), TT_X(waveOutOpen), TT_X(waveOutClose),
     TT_X(waveOutPrepareHeader), TT_X(waveOutUnprepareHeader), TT_X(waveOutWrite), TT_X(waveOutPause), TT_X(waveOutRestart),
@@ -1196,6 +1761,9 @@ TT_EXPORTS("winmm", winmm_wave,
     TT_X(waveInStop), TT_X(waveInReset), TT_X(waveInPrepareHeader), TT_X(waveInUnprepareHeader), TT_X(waveInAddBuffer),
     TT_X(waveInGetPosition), TT_X(waveInGetID), TT_X(waveInMessage),
     TT_X(waveInGetErrorTextW), TT_X(waveInGetErrorTextA),
+    TT_X(mixerGetNumDevs), TT_X(mixerGetDevCapsW), TT_X(mixerGetDevCapsA), TT_X(mixerOpen), TT_X(mixerClose), TT_X(mixerGetID),
+    TT_X(mixerGetLineInfoW), TT_X(mixerGetLineInfoA), TT_X(mixerGetLineControlsW), TT_X(mixerGetLineControlsA),
+    TT_X(mixerGetControlDetailsW), TT_X(mixerGetControlDetailsA), TT_X(mixerSetControlDetails), TT_X(mixerMessage),
     TT_X(midiInGetNumDevs), { "midiOutGetDevCapsW", (void *)tt_midiGetDevCaps }, { "midiOutGetDevCapsA", (void *)tt_midiGetDevCaps },
     { "midiInGetDevCapsW", (void *)tt_midiGetDevCaps }, { "midiInGetDevCapsA", (void *)tt_midiGetDevCaps },
     { "midiOutOpen", (void *)tt_midiOpen }, { "midiInOpen", (void *)tt_midiOpen }, TT_X(midiStreamOpen),

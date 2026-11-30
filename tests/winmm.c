@@ -211,6 +211,286 @@ static void test_extensible(void)
     CHECK(fabsf(p - 0.5f) < 0.02f);
 }
 
+
+/* ---- mixer: one per endpoint (render first), on the process's session volume ---- */
+static LRESULT CALLBACK mix_wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) { return DefWindowProcW(w, m, wp, lp); }
+/* MM_MIXM_CONTROL_CHANGE messages for a window, as a bit mask of control IDs (they come from the audio notification thread) */
+static DWORD mix_changes(HWND w, HMIXER expect, DWORD want)
+{
+    DWORD got = 0, t0 = GetTickCount();
+    MSG msg;
+    while (GetTickCount() - t0 < 2000 && (got & want) != want) {
+        while (PeekMessageW(&msg, w, 0, 0, PM_REMOVE))
+            if (msg.message == MM_MIXM_CONTROL_CHANGE && (HMIXER)msg.wParam == expect && msg.lParam < 32) got |= 1u << msg.lParam;
+        Sleep(10);
+    }
+    Sleep(50);   /* nothing else follows */
+    while (PeekMessageW(&msg, w, 0, 0, PM_REMOVE))
+        if (msg.message == MM_MIXM_CONTROL_CHANGE && (HMIXER)msg.wParam == expect && msg.lParam < 32) got |= 1u << msg.lParam;
+    return got;
+}
+static MMRESULT set_value(HMIXEROBJ m, DWORD id, DWORD v, DWORD flags)
+{
+    MIXERCONTROLDETAILS d = { sizeof d, id, 1, { 0 }, sizeof(DWORD), &v };
+    return mixerSetControlDetails(m, &d, flags);
+}
+static MMRESULT get_value(HMIXEROBJ m, DWORD id, DWORD *v, DWORD flags)
+{
+    MIXERCONTROLDETAILS d = { sizeof d, id, 1, { 0 }, sizeof(DWORD), v };
+    return mixerGetControlDetailsW(m, &d, flags);
+}
+static volatile LONG mix_thread_fail;
+static DWORD WINAPI mix_thread(void *p)
+{
+    (void)p;
+    for (int i = 0; i < 50; i++) {
+        HMIXER m;
+        DWORD v = 0;
+        if (mixerOpen(&m, 0, 0, 0, 0)) { InterlockedIncrement(&mix_thread_fail); continue; }
+        if (get_value((HMIXEROBJ)m, i & 1, &v, MIXER_OBJECTF_HMIXER)) InterlockedIncrement(&mix_thread_fail);
+        if (mixerClose(m)) InterlockedIncrement(&mix_thread_fail);
+    }
+    return 0;
+}
+static void test_mixer(void)
+{
+    UINT nout = waveOutGetNumDevs(), nin = waveInGetNumDevs(), n = mixerGetNumDevs();
+    CHECK(n == nout + nin);
+    MIXERCAPSW caps; MIXERCAPSA capsa;
+    WAVEOUTCAPSW wcaps;
+    CHECK(mixerGetDevCapsW(n, &caps, sizeof caps) == MMSYSERR_BADDEVICEID);
+    CHECK(mixerGetDevCapsW(0, NULL, sizeof caps) == MMSYSERR_INVALPARAM);
+    CHECK(mixerGetDevCapsA(0, NULL, sizeof capsa) == MMSYSERR_INVALPARAM);
+    memset(&caps, 0xcc, sizeof caps);
+    CHECK(mixerGetDevCapsW(0, &caps, 0) == MMSYSERR_NOERROR && caps.wMid == 0xcccc);   /* size 0: nothing written */
+    CHECK(mixerGetDevCapsW(0, &caps, 4) == MMSYSERR_NOERROR && caps.wMid == 0xFF && caps.wPid == 0xFFFF && caps.vDriverVersion == 0xcccccccc);
+    CHECK(mixerGetDevCapsW(0, &caps, sizeof caps) == MMSYSERR_NOERROR && caps.cDestinations == 1 && caps.fdwSupport == 0);
+    CHECK(waveOutGetDevCapsW(0, &wcaps, sizeof wcaps) == MMSYSERR_NOERROR && !wcscmp(caps.szPname, wcaps.szPname));   /* the endpoint's name */
+    CHECK(mixerGetDevCapsA(0, &capsa, sizeof capsa) == MMSYSERR_NOERROR && capsa.cDestinations == 1 && capsa.szPname[0]);
+
+    /* ---- mixerOpen / mixerClose */
+    HMIXER mix = (HMIXER)0xdead;
+    CHECK(mixerOpen(NULL, 0, 0, 0, 0) == MMSYSERR_INVALPARAM);
+    CHECK(mixerOpen(&mix, n, 0, 0, 0) == MMSYSERR_BADDEVICEID);
+    CHECK(mixerOpen(&mix, (UINT)-1, 0, 0, 0) == MMSYSERR_BADDEVICEID);
+    CHECK(mixerOpen(&mix, 0, 0, 0, CALLBACK_FUNCTION) == MMSYSERR_INVALFLAG);   /* mixers have no function callbacks */
+    CHECK(mixerOpen(&mix, 0, 0xdeadbeef, 0, CALLBACK_WINDOW) == MMSYSERR_INVALPARAM);
+    CHECK(mixerOpen(&mix, 0, 0, 0, 0x70000) == MMSYSERR_INVALFLAG);
+    CHECK(mixerOpen(&mix, 0, 0, 0, 0x1) == MMSYSERR_INVALFLAG);
+    CHECK(mixerOpen(&mix, 0, 0, 0, CALLBACK_WINDOW) == MMSYSERR_NOERROR && mixerClose(mix) == MMSYSERR_NOERROR);   /* NULL window: no messages */
+    CHECK(mixerOpen(&mix, 0, 0, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR && mixerClose(mix) == MMSYSERR_NOERROR);
+    CHECK(mixerOpen(&mix, 0, 0, 0, CALLBACK_THREAD) == MMSYSERR_NOERROR && mixerClose(mix) == MMSYSERR_NOERROR);
+    CHECK(mixerOpen(&mix, WAVE_MAPPER, 0, 0, MIXER_OBJECTF_WAVEOUT) == MMSYSERR_NOERROR && mixerClose(mix) == MMSYSERR_NOERROR);
+    CHECK(mixerClose(mix) == MMSYSERR_INVALHANDLE);   /* twice */
+    CHECK(mixerClose(NULL) == MMSYSERR_INVALHANDLE);
+    CHECK(mixerClose((HMIXER)0x1234) == MMSYSERR_INVALHANDLE);
+    CHECK(mixerOpen(&mix, 0, 0, 0, 0) == MMSYSERR_NOERROR);
+    CHECK(mixerGetDevCapsW((UINT_PTR)mix, &caps, sizeof caps) == MMSYSERR_NOERROR && !wcscmp(caps.szPname, wcaps.szPname));   /* a handle for an ID */
+
+    /* ---- mixerGetID */
+    UINT id = 77;
+    CHECK(mixerGetID((HMIXEROBJ)mix, NULL, MIXER_OBJECTF_HMIXER) == MMSYSERR_INVALPARAM);
+    CHECK(mixerGetID((HMIXEROBJ)mix, &id, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR && id == 0);
+    CHECK(mixerGetID((HMIXEROBJ)mix, &id, 0x1) == MMSYSERR_INVALFLAG);
+    CHECK(mixerGetID((HMIXEROBJ)0x1234, &id, MIXER_OBJECTF_HMIXER) == MMSYSERR_INVALHANDLE);
+    CHECK(mixerGetID((HMIXEROBJ)0x1234, &id, MIXER_OBJECTF_HWAVEOUT) == MMSYSERR_INVALHANDLE);
+    CHECK(mixerGetID((HMIXEROBJ)0x1234, &id, MIXER_OBJECTF_HMIDIOUT) == MMSYSERR_INVALHANDLE);
+    CHECK(mixerGetID((HMIXEROBJ)0, &id, MIXER_OBJECTF_MIDIOUT) == MMSYSERR_BADDEVICEID);   /* no MIDI devices */
+    CHECK(mixerGetID((HMIXEROBJ)(UINT_PTR)nout, &id, MIXER_OBJECTF_WAVEOUT) == MMSYSERR_BADDEVICEID);
+    CHECK(mixerGetID((HMIXEROBJ)(UINT_PTR)WAVE_MAPPER, &id, MIXER_OBJECTF_WAVEOUT) == MMSYSERR_NOERROR && id < nout);
+    CHECK(mixerGetID((HMIXEROBJ)(UINT_PTR)n, &id, MIXER_OBJECTF_MIXER) == MMSYSERR_BADDEVICEID);
+    CHECK(mixerGetID((HMIXEROBJ)0, &id, 0x60000000) == MMSYSERR_INVALFLAG);
+    if (nin) CHECK(mixerGetID((HMIXEROBJ)0, &id, MIXER_OBJECTF_WAVEIN) == MMSYSERR_NOERROR && id == nout);
+    else CHECK(mixerGetID((HMIXEROBJ)0, &id, MIXER_OBJECTF_WAVEIN) == MMSYSERR_BADDEVICEID);
+    {   /* a waveOut handle names its device's mixer */
+        WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
+        HWAVEOUT wo;
+        CHECK(waveOutOpen(&wo, 0, &wf, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR);
+        id = 77;
+        CHECK(mixerGetID((HMIXEROBJ)wo, &id, MIXER_OBJECTF_HWAVEOUT) == MMSYSERR_NOERROR && id == 0);
+        HMIXER m2;
+        CHECK(mixerOpen(&m2, (UINT)(UINT_PTR)wo, 0, 0, MIXER_OBJECTF_HWAVEOUT) == MMSYSERR_NOERROR);
+        CHECK(mixerGetID((HMIXEROBJ)m2, &id, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR && id == 0);
+        CHECK(mixerClose(m2) == MMSYSERR_NOERROR);
+        /* waveOutSetVolume and the mixer's volume are the same session volume */
+        DWORD v = 0;
+        CHECK(waveOutSetVolume(wo, 0x40004000) == MMSYSERR_NOERROR);
+        CHECK(get_value((HMIXEROBJ)mix, 0, &v, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR && v == 0x4000);
+        CHECK(waveOutSetVolume(wo, 0xFFFFFFFF) == MMSYSERR_NOERROR);
+        waveOutClose(wo);
+        CHECK(mixerGetID((HMIXEROBJ)wo, &id, MIXER_OBJECTF_HWAVEOUT) == MMSYSERR_INVALHANDLE);   /* closed */
+    }
+
+    /* ---- mixerGetLineInfo */
+    MIXERLINEW l; MIXERLINEA la;
+    memset(&l, 0, sizeof l); l.cbStruct = sizeof l; l.dwUser = 0xdeadbeef;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_DESTINATION) == MMSYSERR_NOERROR);
+    CHECK(l.dwUser == 0 && l.dwLineID == 0xFFFF0000 && l.dwSource == 0xFFFFFFFF && l.fdwLine == MIXERLINE_LINEF_ACTIVE && l.cConnections == 1
+          && l.cControls == 2 && l.cChannels >= 1 && l.dwComponentType == MIXERLINE_COMPONENTTYPE_DST_SPEAKERS && l.Target.dwType == MIXERLINE_TARGETTYPE_UNDEFINED
+          && l.Target.dwDeviceID == 0 && !wcscmp(l.szName, L"Master Volume") && !wcscmp(l.szShortName, L"Volume"));
+    DWORD dest_channels = l.cChannels;
+    l.dwDestination = 0; l.dwSource = 0;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_SOURCE) == MMSYSERR_NOERROR);
+    CHECK(l.dwLineID == 0 && l.dwSource == 0 && l.dwDestination == 0 && l.fdwLine == (MIXERLINE_LINEF_ACTIVE | MIXERLINE_LINEF_SOURCE) && l.cConnections == 0
+          && l.cChannels == 1 && l.dwComponentType == MIXERLINE_COMPONENTTYPE_SRC_WAVEOUT && l.Target.dwType == MIXERLINE_TARGETTYPE_WAVEOUT
+          && !wcscmp(l.Target.szPname, wcaps.szPname));
+    l.dwLineID = 0xFFFF0000;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_LINEID) == MMSYSERR_NOERROR && l.dwComponentType == MIXERLINE_COMPONENTTYPE_DST_SPEAKERS);
+    l.dwComponentType = MIXERLINE_COMPONENTTYPE_SRC_WAVEOUT;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_COMPONENTTYPE) == MMSYSERR_NOERROR && l.dwLineID == 0);
+    l.Target.dwType = MIXERLINE_TARGETTYPE_WAVEOUT;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_TARGETTYPE) == MMSYSERR_NOERROR && l.dwLineID == 0);
+    /* errors */
+    l.dwDestination = 1;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_DESTINATION) == MIXERR_INVALLINE);
+    l.dwDestination = 0; l.dwSource = 1;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_SOURCE) == MIXERR_INVALLINE);
+    l.dwLineID = 5;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_LINEID) == MIXERR_INVALLINE);
+    l.dwComponentType = MIXERLINE_COMPONENTTYPE_SRC_MICROPHONE;   /* a render mixer has no microphone */
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_COMPONENTTYPE) == MIXERR_INVALLINE);
+    l.Target.dwType = MIXERLINE_TARGETTYPE_MIDIOUT;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, MIXER_GETLINEINFOF_TARGETTYPE) == MIXERR_INVALLINE);
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, 5) == MMSYSERR_INVALFLAG);
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, (DWORD)-1) == MMSYSERR_INVALFLAG);
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, NULL, 0) == MMSYSERR_INVALPARAM);
+    l.cbStruct = sizeof l - 1;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)mix, &l, 0) == MMSYSERR_INVALPARAM);
+    l.cbStruct = sizeof l; l.dwDestination = 0;
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)0x1234, &l, MIXER_OBJECTF_HMIXER) == MMSYSERR_INVALHANDLE);
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)(UINT_PTR)n, &l, MIXER_OBJECTF_MIXER) == MMSYSERR_BADDEVICEID);
+    CHECK(mixerGetLineInfoW((HMIXEROBJ)0, &l, MIXER_OBJECTF_WAVEOUT | MIXER_GETLINEINFOF_DESTINATION) == MMSYSERR_NOERROR && l.dwLineID == 0xFFFF0000);
+    memset(&la, 0, sizeof la); la.cbStruct = sizeof la;
+    CHECK(mixerGetLineInfoA((HMIXEROBJ)mix, &la, MIXER_GETLINEINFOF_SOURCE) == MMSYSERR_NOERROR && !strcmp(la.szName, "Master Volume") && la.Target.szPname[0]);
+    la.cbStruct = sizeof l;   /* the W size for the A call */
+    CHECK(mixerGetLineInfoA((HMIXEROBJ)mix, &la, MIXER_GETLINEINFOF_SOURCE) == MMSYSERR_INVALPARAM);
+    if (nin) {   /* the capture mixer: wave-in destination with the microphone */
+        memset(&l, 0, sizeof l); l.cbStruct = sizeof l;
+        CHECK(mixerGetLineInfoW((HMIXEROBJ)(UINT_PTR)nout, &l, MIXER_GETLINEINFOF_DESTINATION) == MMSYSERR_NOERROR
+              && l.dwComponentType == MIXERLINE_COMPONENTTYPE_DST_WAVEIN && l.Target.dwType == MIXERLINE_TARGETTYPE_WAVEIN && l.Target.szPname[0]);
+        l.dwSource = 0;
+        CHECK(mixerGetLineInfoW((HMIXEROBJ)(UINT_PTR)nout, &l, MIXER_GETLINEINFOF_SOURCE) == MMSYSERR_NOERROR
+              && l.dwComponentType == MIXERLINE_COMPONENTTYPE_SRC_MICROPHONE);
+    }
+
+    /* ---- mixerGetLineControls */
+    MIXERCONTROLW ctl[3]; MIXERCONTROLA ctla[2];
+    MIXERLINECONTROLSW lc = { sizeof lc, 0xFFFF0000, { 0 }, 2, sizeof(MIXERCONTROLW), ctl };
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ALL) == MMSYSERR_NOERROR);
+    CHECK(ctl[0].dwControlID == 0 && ctl[0].dwControlType == MIXERCONTROL_CONTROLTYPE_VOLUME && ctl[0].fdwControl == MIXERCONTROL_CONTROLF_UNIFORM
+          && ctl[0].Bounds.dwMinimum == 0 && ctl[0].Bounds.dwMaximum == 0xFFFF && ctl[0].Metrics.cSteps == 192 && !wcscmp(ctl[0].szName, L"Volume"));
+    CHECK(ctl[1].dwControlID == 1 && ctl[1].dwControlType == MIXERCONTROL_CONTROLTYPE_MUTE && ctl[1].Bounds.dwMaximum == 1 && !wcscmp(ctl[1].szName, L"Mute"));
+    lc.dwLineID = 0;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ALL) == MMSYSERR_NOERROR && ctl[0].dwControlID == 2 && ctl[1].dwControlID == 3);
+    lc.cControls = 3;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ALL) == MMSYSERR_INVALPARAM);
+    lc.cControls = 2; lc.dwLineID = 7;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ALL) == MIXERR_INVALLINE);
+    lc.dwLineID = 0; lc.cbmxctrl = sizeof(MIXERCONTROLW) - 4;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ALL) == MMSYSERR_INVALPARAM);
+    lc.cbmxctrl = sizeof(MIXERCONTROLW); lc.pamxctrl = NULL;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ALL) == MMSYSERR_INVALPARAM);
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, NULL, MIXER_GETLINECONTROLSF_ALL) == MMSYSERR_INVALPARAM);
+    lc.pamxctrl = ctl;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, 3) == MMSYSERR_INVALFLAG);
+    lc.dwLineID = 0xdead; lc.dwControlID = 3; lc.cControls = 1;   /* by ID: the line comes back */
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ONEBYID) == MMSYSERR_NOERROR && lc.dwLineID == 0
+          && ctl[0].dwControlID == 3 && ctl[0].dwControlType == MIXERCONTROL_CONTROLTYPE_MUTE);
+    lc.dwControlID = 4;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ONEBYID) == MIXERR_INVALCONTROL);
+    lc.dwLineID = 0xFFFF0000; lc.dwControlType = MIXERCONTROL_CONTROLTYPE_MUTE;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ONEBYTYPE) == MMSYSERR_NOERROR && ctl[0].dwControlID == 1);
+    lc.dwControlType = MIXERCONTROL_CONTROLTYPE_BASS;
+    CHECK(mixerGetLineControlsW((HMIXEROBJ)mix, &lc, MIXER_GETLINECONTROLSF_ONEBYTYPE) == MIXERR_INVALCONTROL);
+    {   /* A: one control by type whatever cControls says (a game passes 0, Wine's notes) */
+        MIXERLINECONTROLSA lca = { sizeof lca, 0, { MIXERCONTROL_CONTROLTYPE_VOLUME }, 0, sizeof(MIXERCONTROLA), ctla };
+        CHECK(mixerGetLineControlsA((HMIXEROBJ)mix, &lca, MIXER_GETLINECONTROLSF_ONEBYTYPE) == MMSYSERR_NOERROR && ctla[0].dwControlID == 2 && !strcmp(ctla[0].szName, "Volume"));
+        lca.cControls = 2; lca.dwLineID = 0xFFFF0000;
+        CHECK(mixerGetLineControlsA((HMIXEROBJ)mix, &lca, MIXER_GETLINECONTROLSF_ALL) == MMSYSERR_NOERROR && ctla[1].dwControlID == 1 && ctla[1].cbStruct == sizeof(MIXERCONTROLA));
+        lca.cbmxctrl = sizeof(MIXERCONTROLW);
+        CHECK(mixerGetLineControlsA((HMIXEROBJ)mix, &lca, MIXER_GETLINECONTROLSF_ALL) == MMSYSERR_INVALPARAM);
+    }
+
+    /* ---- mixerGet/SetControlDetails */
+    DWORD v = 0, two[2] = { 0, 0 };
+    CHECK(set_value((HMIXEROBJ)mix, 0, 0x8000, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);
+    CHECK(get_value((HMIXEROBJ)mix, 0, &v, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR && v == 0x8000);
+    CHECK(get_value((HMIXEROBJ)mix, 2, &v, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR && v == 0x8000);   /* both lines: the session volume */
+    CHECK(get_value((HMIXEROBJ)0, 0, &v, MIXER_OBJECTF_MIXER) == MMSYSERR_NOERROR && v == 0x8000);       /* by device ID */
+    CHECK(set_value((HMIXEROBJ)mix, 3, 1, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);
+    CHECK(get_value((HMIXEROBJ)mix, 1, &v, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR && v == 1);
+    CHECK(set_value((HMIXEROBJ)mix, 1, 0, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);
+    CHECK(get_value((HMIXEROBJ)mix, 3, &v, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR && v == 0);
+    CHECK(set_value((HMIXEROBJ)mix, 0, 0x10000, MIXER_OBJECTF_HMIXER) == MMSYSERR_INVALPARAM);
+    CHECK(get_value((HMIXEROBJ)mix, 0, &v, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR && v == 0x8000);   /* unchanged */
+    CHECK(set_value((HMIXEROBJ)mix, 4, 0, MIXER_OBJECTF_HMIXER) == MIXERR_INVALCONTROL);
+    CHECK(get_value((HMIXEROBJ)mix, 4, &v, MIXER_OBJECTF_HMIXER) == MIXERR_INVALCONTROL);
+    CHECK(set_value((HMIXEROBJ)mix, 0, 0, MIXER_SETCONTROLDETAILSF_CUSTOM) == MMSYSERR_NOTSUPPORTED);
+    CHECK(set_value((HMIXEROBJ)mix, 0, 0, 5) == MMSYSERR_INVALFLAG);
+    CHECK(get_value((HMIXEROBJ)mix, 0, &v, MIXER_GETCONTROLDETAILSF_LISTTEXT) == MMSYSERR_INVALPARAM);   /* not a list control */
+    CHECK(get_value((HMIXEROBJ)0x1234, 0, &v, MIXER_OBJECTF_HMIXER) == MMSYSERR_INVALHANDLE);
+    {
+        MIXERCONTROLDETAILS d = { sizeof d, 0, 1, { 0 }, sizeof(DWORD), NULL };
+        CHECK(mixerGetControlDetailsW((HMIXEROBJ)mix, &d, 0) == MMSYSERR_INVALPARAM);
+        CHECK(mixerSetControlDetails((HMIXEROBJ)mix, &d, 0) == MMSYSERR_INVALPARAM);
+        CHECK(mixerGetControlDetailsW((HMIXEROBJ)mix, NULL, 0) == MMSYSERR_INVALPARAM);
+        CHECK(mixerSetControlDetails((HMIXEROBJ)mix, NULL, 0) == MMSYSERR_INVALPARAM);
+        d.paDetails = &v; d.cbDetails = 2;
+        CHECK(mixerGetControlDetailsW((HMIXEROBJ)mix, &d, 0) == MMSYSERR_INVALPARAM);
+        d.cbDetails = sizeof(DWORD); d.cbStruct = sizeof d - 4;
+        CHECK(mixerGetControlDetailsW((HMIXEROBJ)mix, &d, 0) == MMSYSERR_INVALPARAM);
+        CHECK(mixerGetControlDetailsA((HMIXEROBJ)mix, &d, 0) == MMSYSERR_INVALPARAM);
+        d.cbStruct = sizeof d;
+        CHECK(mixerGetControlDetailsA((HMIXEROBJ)mix, &d, 0) == MMSYSERR_NOERROR && v == 0x8000);
+        /* a uniform control read per channel of its line: the same value in each */
+        d.cChannels = dest_channels >= 2 ? 2 : 1; d.paDetails = two;
+        CHECK(mixerGetControlDetailsW((HMIXEROBJ)mix, &d, 0) == MMSYSERR_NOERROR && two[0] == 0x8000 && (d.cChannels < 2 || two[1] == 0x8000));
+        d.cChannels = dest_channels + 1;
+        CHECK(mixerGetControlDetailsW((HMIXEROBJ)mix, &d, 0) == MMSYSERR_INVALPARAM);
+        d.dwControlID = 2; d.cChannels = 2;   /* the source line has one channel */
+        CHECK(mixerGetControlDetailsW((HMIXEROBJ)mix, &d, 0) == MMSYSERR_INVALPARAM);
+    }
+
+    /* ---- notifications: every handle with a window hears every change of the session volume */
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = mix_wndproc; wc.lpszClassName = L"TitaniaMixerTest"; wc.hInstance = GetModuleHandleW(NULL);
+    RegisterClassW(&wc);
+    HWND w = CreateWindowExW(0, L"TitaniaMixerTest", L"", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    HMIXER mw;
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HMIXER me;
+    CHECK(mixerOpen(&mw, 0, (DWORD_PTR)w, 0, CALLBACK_WINDOW) == MMSYSERR_NOERROR);
+    CHECK(mixerOpen(&me, 0, (DWORD_PTR)ev, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR);
+    CHECK(set_value((HMIXEROBJ)mix, 0, 0x6000, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);   /* through another handle */
+    CHECK(mix_changes(w, mw, 0x5) == 0x5);   /* Volume on both lines, nothing about Mute */
+    CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+    CHECK(set_value((HMIXEROBJ)mw, 1, 1, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);
+    CHECK(mix_changes(w, mw, 0xA) == 0xA);
+    CHECK(set_value((HMIXEROBJ)mw, 1, 1, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);   /* no change, no message */
+    CHECK(mix_changes(w, mw, 0) == 0);
+    CHECK(mixerClose(mw) == MMSYSERR_NOERROR);
+    CHECK(set_value((HMIXEROBJ)mix, 1, 0, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);   /* closed: no messages */
+    CHECK(mix_changes(w, mw, 0) == 0);
+    CHECK(mixerClose(me) == MMSYSERR_NOERROR);
+    CloseHandle(ev);
+    DestroyWindow(w);
+
+    /* ---- mixerMessage */
+    CHECK(mixerMessage(mix, 0x900, 0, 0) == MMSYSERR_NOTSUPPORTED);
+    CHECK(mixerMessage((HMIXER)0x1234, 0x900, 0, 0) == MMSYSERR_INVALHANDLE);
+
+    /* many threads opening, reading and closing at once */
+    HANDLE t[6];
+    for (int i = 0; i < 6; i++) t[i] = CreateThread(NULL, 0, mix_thread, NULL, 0, NULL);
+    WaitForMultipleObjects(6, t, TRUE, 30000);
+    for (int i = 0; i < 6; i++) CloseHandle(t[i]);
+    CHECK(mix_thread_fail == 0);
+
+    CHECK(set_value((HMIXEROBJ)mix, 0, 0xFFFF, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);
+    CHECK(set_value((HMIXEROBJ)mix, 1, 0, MIXER_OBJECTF_HMIXER) == MMSYSERR_NOERROR);
+    CHECK(mixerClose(mix) == MMSYSERR_NOERROR);
+}
+
 int main(void)
 {
     static BYTE pcm[8000 * 2];                              /* 2 s of 8 kHz 8-bit mono */
@@ -421,6 +701,7 @@ int main(void)
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_extensible();
+    test_mixer();
     /* timeGetDevCaps: NULL or a short size is TIMERR_NOCANDO (bug: NULL crashed) */
     TIMECAPS tc = { 0 };
     CHECK(timeGetDevCaps(&tc, sizeof tc) == MMSYSERR_NOERROR && tc.wPeriodMin == 1 && tc.wPeriodMax >= 1000);
