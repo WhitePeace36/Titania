@@ -521,10 +521,17 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     if (flags) return ST_INVALID_PARAMETER;
     std::u16string n; NTSTATUS st = object_name(oa, n, false);
     if (st) return st;
-    /* named keyed events share this process's namespace index with the other named objects */
+    /* named keyed events share this process's namespace index with the other named objects; the
+     * lookup and the creation are one step (two creators racing get one object) */
     tt::U8 name(wname(n));
+    keyed_event *k = new keyed_event;
+    pthread_mutex_init(&k->lock, NULL); k->head = NULL;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.kind = KEYED_KIND; o->u.custom.data = k; o->u.custom.destroy = keyed_destroy;
     if (name) {
-        if (tt_object *ex = tt_named_lookup(name)) {
+        o->name = strdup(name);
+        if (tt_object *ex = tt_named_insert(o)) {
+            tt_object_release(o);
             bool keyed = ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KEYED_KIND;
             if (!keyed) { tt_object_release(ex); return ST_OBJECT_TYPE_MISMATCH; }
             if (!(oa->Attributes & OBJ_OPENIF)) { tt_object_release(ex); return ST_OBJECT_NAME_COLLISION; }
@@ -536,11 +543,6 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
             return ST_OBJECT_NAME_EXISTS;
         }
     }
-    keyed_event *k = new keyed_event;
-    pthread_mutex_init(&k->lock, NULL); k->head = NULL;
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    o->u.custom.kind = KEYED_KIND; o->u.custom.data = k; o->u.custom.destroy = keyed_destroy;
-    if (name) { o->name = strdup(name); tt_named_register(o); }
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     tt_handle_set_access(h, keyed_rights(access));

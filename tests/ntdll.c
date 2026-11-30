@@ -723,6 +723,68 @@ static void test_sync_objects(void)
     CHECK(pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)0x7FFFFFF0) == (NTSTATUS)0xC000000B);    /* STATUS_INVALID_CID */
 }
 
+
+/* ---- named create races: two creators of one name must get one object (bug: the lookup and the
+ * creation were separate steps, so racing creators could each make their own object) ---- */
+typedef NTSTATUS (WINAPI *ckeyed_t)(HANDLE *, ACCESS_MASK, OA *, ULONG);
+static ckeyed_t race_ckeyed;
+static HANDLE race_go;
+static const WCHAR *race_name;
+typedef struct { int kind; HANDLE h; NTSTATUS st; DWORD err; } race_slot;
+static DWORD WINAPI race_thread(void *p)
+{
+    race_slot *r = p;
+    WaitForSingleObject(race_go, INFINITE);
+    if (r->kind == 0) {   /* NtCreateKeyedEvent with OBJ_OPENIF */
+        USTR n; OA oa = { sizeof oa, NULL, &n, 0x80 /* OBJ_OPENIF */, NULL, NULL };
+        us(&n, race_name);
+        r->st = race_ckeyed(&r->h, 0xF0003, &oa, 0);
+    } else {              /* CreateWaitableTimerW */
+        r->h = CreateWaitableTimerW(NULL, TRUE, race_name);
+        r->err = GetLastError();
+    }
+    return 0;
+}
+static void test_named_create_race(void)
+{
+    race_ckeyed = (ckeyed_t)ntfn("NtCreateKeyedEvent");
+    enum { N = 4 };
+    for (int kind = 0; kind < 2; kind++)
+        for (int round = 0; round < 40; round++) {
+            WCHAR nm[80];
+            swprintf(nm, 80, kind ? L"tt_race_timer_%d" : L"\\BaseNamedObjects\\tt_race_keyed_%d", round);
+            race_name = nm;
+            race_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+            race_slot r[N]; HANDLE th[N];
+            for (int i = 0; i < N; i++) { r[i].kind = kind; r[i].h = NULL; r[i].st = -1; r[i].err = 99; th[i] = CreateThread(NULL, 0, race_thread, &r[i], 0, NULL); }
+            Sleep(1);
+            SetEvent(race_go);
+            WaitForMultipleObjects(N, th, TRUE, 5000);
+            int created = 0, opened = 0;
+            for (int i = 0; i < N; i++) {
+                CHECK(r[i].h != NULL);
+                if (kind == 0) { created += r[i].st == 0; opened += r[i].st == ST_OBJECT_NAME_EXISTS; }
+                else { created += r[i].err == 0; opened += r[i].err == ERROR_ALREADY_EXISTS; }
+            }
+            CHECK(created == 1 && opened == N - 1);
+            if (kind == 1) {   /* one object: setting the timer through one handle signals them all */
+                LARGE_INTEGER due; due.QuadPart = -1;
+                CHECK(SetWaitableTimer(r[0].h, &due, 0, NULL, NULL, FALSE));
+                for (int i = 0; i < N; i++) CHECK(WaitForSingleObject(r[i].h, 2000) == WAIT_OBJECT_0);
+            }
+            for (int i = 0; i < N; i++) { CloseHandle(r[i].h); CloseHandle(th[i]); }
+            CloseHandle(race_go);
+        }
+    /* after the last handle is closed the name is free again: a new creator makes a new object */
+    HANDLE t = CreateWaitableTimerW(NULL, TRUE, L"tt_race_timer_0");
+    CHECK(t && GetLastError() == 0);
+    HANDLE t2 = CreateWaitableTimerW(NULL, TRUE, L"tt_race_timer_0");
+    CHECK(t2 && GetLastError() == ERROR_ALREADY_EXISTS);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"tt_race_event_x");
+    CHECK(!CreateWaitableTimerW(NULL, TRUE, L"tt_race_event_x") && GetLastError() == ERROR_INVALID_HANDLE);   /* another type's name */
+    CloseHandle(ev); CloseHandle(t2); CloseHandle(t);
+}
+
 int main(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -972,6 +1034,7 @@ int main(void)
     }
 
     test_sync_objects();
+    test_named_create_race();
     test_sysinfo();
     test_external_affinity();
     test_sections();

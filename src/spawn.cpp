@@ -627,8 +627,14 @@ HANDLE job_handle(tt_object *o, bool inherit)
 NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif)
 {
     if (name && !*name) name = NULL;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    job *j = new job();
+    o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
+    { tt::ScopedLock l(job_lock); j->id = ++job_serial; all_jobs.push_back(j); }
     if (name) {
-        if (tt_object *ex = tt_named_lookup(name)) {
+        o->name = strdup(name);
+        if (tt_object *ex = tt_named_insert(o)) {   /* atomic: two creators get one job */
+            tt_object_release(o);
             if (!is_job(ex)) { tt_object_release(ex); return J_OBJECT_TYPE_MISMATCH; }
             if (!openif) { tt_object_release(ex); return J_OBJECT_NAME_COLLISION; }
             HANDLE h = job_handle(ex, inherit);
@@ -637,11 +643,6 @@ NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif)
             return J_OBJECT_NAME_EXISTS;
         }
     }
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    job *j = new job();
-    o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
-    { tt::ScopedLock l(job_lock); j->id = ++job_serial; all_jobs.push_back(j); }
-    if (name) { o->name = strdup(name); tt_named_register(o); }
     HANDLE h = job_handle(o, inherit);
     if (!h) { tt_object_release(o); return J_NO_MEMORY; }
     *out = h;

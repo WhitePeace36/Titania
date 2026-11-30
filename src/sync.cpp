@@ -376,6 +376,18 @@ static tt_object *named_find(const char *name, int type)
     return r;
 }
 tt_object *tt_named_lookup(const char *name) { return named_find(name, 0); }
+tt_object *tt_named_insert(tt_object *o)
+{
+    tt::ScopedLock l(named_lock);
+    auto [it, added] = named_index.emplace(o->name, o);
+    if (added) return NULL;
+    tt_object *ex = it->second;
+    auto n = __atomic_load_n(&ex->refs, __ATOMIC_ACQUIRE);
+    while (n > 0 && !__atomic_compare_exchange_n(&ex->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    if (n > 0) return ex;
+    it->second = o;   /* the old one is being destroyed (its unregister skips an entry that is no longer its own) */
+    return NULL;
+}
 
 /* Small helpers are always inlined: an outlined part of a SysV helper (GCC's partial inlining)
  * would be a SysV call from the ms_abi hot paths and bring back the xmm6-15 spills */
@@ -1510,19 +1522,26 @@ static void *timer_main(void *)
 static WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name)
 {
     tt::U8 n(name && *name ? name : NULL);
+    tt_object *ex = NULL;
     if (n) {
-        tt_object *ex = named_find(n, 0);
-        if (!ex) {
-            bool existed; DWORD err;
-            for (int type : { TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE })   /* the shared namespace: other types */
-                if ((ex = tt_shobj_named(type, n, NULL, false, &existed, &err))) break;
-        }
-        if (ex && ex->type != TT_OBJ_TIMER) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        if (ex) { HANDLE h = tt_handle_alloc_sa(ex, sa); if (!h) { tt_object_release(ex); return NULL; } tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
+        bool existed; DWORD err;
+        for (int type : { TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE })   /* the shared namespace: other types */
+            if ((ex = tt_shobj_named(type, n, NULL, false, &existed, &err))) break;
     }
-    tt_object *o = tt_object_new(TT_OBJ_TIMER);
-    o->u.timer.manual = manual;
-    if (n) { o->name = strdup(n); tt_named_register(o); }
+    tt_object *o = NULL;
+    if (!ex) {
+        o = tt_object_new(TT_OBJ_TIMER);
+        o->u.timer.manual = manual;
+        if (n) { o->name = strdup(n); ex = tt_named_insert(o); }   /* atomic: two creators get one timer */
+        if (ex) { tt_object_release(o); o = NULL; }
+    }
+    if (ex) {
+        if (ex->type != TT_OBJ_TIMER) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        HANDLE h = tt_handle_alloc_sa(ex, sa);
+        if (!h) { tt_object_release(ex); return NULL; }
+        tt_set_last_error(ERROR_ALREADY_EXISTS);
+        return h;
+    }
     HANDLE h = tt_handle_alloc_sa(o, sa);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_set_last_error(0);

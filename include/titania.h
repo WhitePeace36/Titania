@@ -587,6 +587,9 @@ void tt_dirwatch_destroy(tt_object *o);           /* dirwatch.cpp: ReadDirectory
 bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
 void tt_named_register(tt_object *o);           /* sync.cpp: index a named object for lookups by name */
 tt_object *tt_named_lookup(const char *name);  /* sync.cpp: this process's object of that name (+ a reference) or NULL */
+/* sync.cpp: atomic create-or-open: indexes o (named) and returns NULL, or, when a live object of that name
+ * exists, leaves o unindexed and returns that object (+ a reference) */
+tt_object *tt_named_insert(tt_object *o);
 DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rights */
 DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
 
