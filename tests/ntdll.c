@@ -202,6 +202,41 @@ static void test_sysinfo(void)
     memset(buf, 0, sizeof buf);
     CHECK(pNtQuerySystemInformation(2, buf, 344, &ret) == 0 && ret == 344 && *(ULONG *)(buf + 296) > 0 && *(ULONG *)(buf + 320) == 0);
     MEMORYSTATUSEX ms = { sizeof ms }; GlobalMemoryStatusEx(&ms);
+    /* bug: GlobalMemoryStatusEx did not check dwLength and told a 32-bit process the 64-bit address space;
+     * ullAvailVirtual was a constant. Total is the process' user address space, available what is unmapped. */
+    {
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        ULONGLONG space = (ULONG_PTR)si.lpMaximumApplicationAddress + 1 - (ULONG_PTR)si.lpMinimumApplicationAddress;
+        MEMORYSTATUSEX bad; memset(&bad, 0x55, sizeof bad);
+        bad.dwLength = sizeof bad - 1; SetLastError(0xdeadbeef);
+        CHECK(!GlobalMemoryStatusEx(&bad) && GetLastError() == ERROR_INVALID_PARAMETER && bad.ullTotalPhys == 0x5555555555555555ull);
+        bad.dwLength = 0; SetLastError(0xdeadbeef);
+        CHECK(!GlobalMemoryStatusEx(&bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+        bad.dwLength = sizeof(MEMORYSTATUS); SetLastError(0xdeadbeef);
+        CHECK(!GlobalMemoryStatusEx(&bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(GlobalMemoryStatusEx(&ms) && ms.dwLength == sizeof ms && ms.dwMemoryLoad <= 100);
+        CHECK(ms.ullTotalVirtual == space && ms.ullAvailVirtual > 0 && ms.ullAvailVirtual < ms.ullTotalVirtual && ms.ullAvailExtendedVirtual == 0);
+        CHECK(ms.ullAvailPhys <= ms.ullTotalPhys && ms.ullAvailPageFile <= ms.ullTotalPageFile && ms.ullTotalPageFile >= ms.ullTotalPhys);
+        /* a reservation shows in ullAvailVirtual (32-bit: the count may be up to 50 ms old) */
+        SIZE_T big = sizeof(void *) == 4 ? 0x10000000 : (SIZE_T)1 << 36;
+        void *res = VirtualAlloc(NULL, big, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(res != NULL);
+        Sleep(80);
+        MEMORYSTATUSEX after = { sizeof after };
+        CHECK(GlobalMemoryStatusEx(&after) && after.ullTotalVirtual == ms.ullTotalVirtual);
+        /* (open issue: a 32-bit program that is not large-address-aware still gets allocations above its 2 GiB
+         * limit from Titania; those do not count against its address space) */
+        if (res && (ULONG_PTR)res + big - 1 <= (ULONG_PTR)si.lpMaximumApplicationAddress) CHECK(after.ullAvailVirtual + big / 2 < ms.ullAvailVirtual);
+        /* GlobalMemoryStatus: SIZE_T values; a 32-bit program that is not large-address-aware sees at most 2 GiB */
+        MEMORYSTATUS old; memset(&old, 0, sizeof old);
+        GlobalMemoryStatus(&old);
+        CHECK(old.dwLength == sizeof old && old.dwMemoryLoad <= 100 && old.dwTotalVirtual == (SIZE_T)space && old.dwAvailVirtual > 0 && old.dwAvailVirtual < old.dwTotalVirtual);
+        CHECK(old.dwAvailPhys <= old.dwTotalPhys && old.dwTotalPhys > 0);
+        if (sizeof(void *) == 4 && space < 0x80000000u) CHECK(old.dwTotalPhys <= 0x7FFFFFFFu && old.dwAvailPhys <= 0x7FFFFFFFu && old.dwAvailVirtual <= 0x7FFFFFFFu);
+        if (sizeof(void *) == 8) CHECK(old.dwTotalPhys == ms.ullTotalPhys);
+        VirtualFree(res, 0, MEM_RELEASE);
+    }
     ULONG avail = *(ULONG *)(buf + 32 + 12), commit = *(ULONG *)(buf + 32 + 16), limit = *(ULONG *)(buf + 32 + 20);
     CHECK(*(LONGLONG *)buf > 0 && avail > 0 && (ULONGLONG)avail * 4096 <= ms.ullTotalPhys && commit > 0 && limit >= commit);
     /* SystemTimeAdjustmentInformation */

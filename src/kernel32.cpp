@@ -962,12 +962,58 @@ static WINAPI void tt_GlobalMemoryStatus(MEMORYSTATUS_ *m)
     m->dwLength = sizeof *m; m->dwMemoryLoad = x.dwMemoryLoad;
     m->dwTotalPhys = clamp(x.ullTotalPhys); m->dwAvailPhys = clamp(x.ullAvailPhys);
     m->dwTotalPageFile = clamp(x.ullTotalPageFile); m->dwAvailPageFile = clamp(x.ullAvailPageFile);
+    m->dwTotalVirtual = clamp(x.ullTotalVirtual); m->dwAvailVirtual = clamp(x.ullAvailVirtual);
+#ifndef __x86_64__
+    /* a 32-bit program that is not large-address-aware never sees more than 2 GiB of physical or free
+     * virtual memory here (its size math is signed); the page file values are not limited.
+     * Bug: dwAvailVirtual was half of dwTotalVirtual whatever was mapped. */
     extern uintptr_t tt_max_app_address(void);
-    m->dwTotalVirtual = TT_64 ? (SIZE_T)x.ullTotalVirtual : (SIZE_T)(tt_max_app_address() + 1 - 0x10000);
-    m->dwAvailVirtual = TT_64 ? (SIZE_T)x.ullAvailVirtual : m->dwTotalVirtual / 2;
+    if (tt_max_app_address() < 0x80000000u) {
+        if (m->dwTotalPhys > 0x7FFFFFFFu) m->dwTotalPhys = 0x7FFFFFFFu;
+        if (m->dwAvailPhys > 0x7FFFFFFFu) m->dwAvailPhys = 0x7FFFFFFFu;
+        if (m->dwAvailVirtual > 0x7FFFFFFFu) m->dwAvailVirtual = 0x7FFFFFFFu;
+    }
+#endif
 }
+/* the bytes mapped in [lo, hi) (Linux mappings of any kind: they are what an allocation cannot use).
+ * 64-bit: the process' virtual size (one short read; everything lies inside the range). 32-bit: counted
+ * from the map, since a 2 GiB program does not get the mappings above its limit; programs poll this, so
+ * the count is kept for 50 ms. */
+static ULONGLONG mapped_bytes(uintptr_t lo, uintptr_t hi)
+{
+#ifdef __x86_64__
+    (void)lo; (void)hi;
+    unsigned long pages = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) { if (fscanf(f, "%lu", &pages) != 1) pages = 0; fclose(f); }
+    return (ULONGLONG)pages * 4096;
+#else
+    static uint64_t cached_at, cached;   /* both atomics; a mixed pair is at most 50 ms stale */
+    uint64_t now = tt_tick_ms(), at = __atomic_load_n(&cached_at, __ATOMIC_RELAXED);
+    if (at && now - at < 50) return __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    ULONGLONG used = 0; char line[512];
+    while (fgets(line, sizeof line, f)) {
+        unsigned long a, b;
+        if (sscanf(line, "%lx-%lx", &a, &b) != 2) continue;
+        if (a < lo) a = lo;
+        if (b > hi) b = hi;
+        if (b > a) used += b - a;
+    }
+    fclose(f);
+    __atomic_store_n(&cached, used, __ATOMIC_RELAXED);
+    __atomic_store_n(&cached_at, now ? now : 1, __ATOMIC_RELAXED);
+    return used;
+#endif
+}
+/* Bug: dwLength was not checked; a 32-bit process was told the 64-bit address space (128 TiB total, a
+ * constant "available" value): programs that size caches or decide on streaming budgets from ullAvailVirtual
+ * got nonsense. ullTotalVirtual is the user address space of this process (2 GiB, 4 GiB large-address-aware,
+ * 128 TiB), ullAvailVirtual what is not mapped in it. */
 static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m)
 {
+    if (!m || m->dwLength != sizeof *m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     struct sysinfo si; sysinfo(&si);
     ULONGLONG tot = (ULONGLONG)si.totalram * si.mem_unit, avail = (ULONGLONG)(si.freeram + si.bufferram) * si.mem_unit;
     FILE *f = fopen("/proc/meminfo", "r");
@@ -975,7 +1021,12 @@ static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m)
     m->dwMemoryLoad = tot ? (DWORD)(100 - avail * 100 / tot) : 0;
     m->ullTotalPhys = tot; m->ullAvailPhys = avail;
     m->ullTotalPageFile = tot + (ULONGLONG)si.totalswap * si.mem_unit; m->ullAvailPageFile = avail + (ULONGLONG)si.freeswap * si.mem_unit;
-    m->ullTotalVirtual = 0x7FFFFFFE0000ull; m->ullAvailVirtual = 0x7FFFFFFE0000ull - (1ull << 32); m->ullAvailExtendedVirtual = 0;
+    extern uintptr_t tt_max_app_address(void);
+    uintptr_t lo = 0x10000, hi = tt_max_app_address() + 1;
+    m->ullTotalVirtual = hi - lo;
+    ULONGLONG used = mapped_bytes(lo, hi);
+    m->ullAvailVirtual = used < m->ullTotalVirtual ? m->ullTotalVirtual - used : 0;
+    m->ullAvailExtendedVirtual = 0;
     return TRUE;
 }
 
