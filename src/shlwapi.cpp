@@ -547,30 +547,86 @@ static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
     }
     return *a ? 1 : *b ? -1 : 0;
 }
-static WCHAR *format_size(LONGLONG n, WCHAR *buf, UINT cap, bool kb_only)
+/* StrFormatByteSize / StrFormatKBSize as Explorer shows sizes: below 1024 "N bytes"; otherwise three
+ * significant digits of KB/MB/GB/TB/PB/EB ("1.50 KB", "12.3 MB", "976 KB"), cut off (or rounded with
+ * SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT), with the user locale's decimal separator; KB sizes are
+ * rounded up whole kilobytes with the thousands separator ("1,234 KB"). Exact integer arithmetic: the
+ * old double version printed 1.14 KB for 1178 bytes (1.150390625). */
+static std::u16string u8to16(const char *s) { std::u16string r; for (; *s; s++) r += (char16_t)(unsigned char)*s; return r; }
+static WCHAR locale_sep(DWORD type, WCHAR dflt)
+{
+    typedef int (WINAPI *gli_t)(DWORD, DWORD, WCHAR *, int);
+    static gli_t gli = (gli_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
+    WCHAR b[8] = {};
+    return gli && gli(0x400 /* LOCALE_USER_DEFAULT */, type, b, 8) > 1 ? b[0] : dflt;
+}
+static std::u16string byte_size_text(ULONGLONG n, bool round)
 {
     char tmp[64];
-    if (kb_only) {   /* StrFormatKBSize: "1,234 KB" */
-        long long k = (n + 1023) / 1024; char digits[32]; snprintf(digits, sizeof digits, "%lld", k);
-        std::string g; int len = (int)strlen(digits);
-        for (int i = 0; i < len; i++) { g += digits[i]; if ((len - i - 1) % 3 == 0 && i + 1 < len) g += ','; }
-        snprintf(tmp, sizeof tmp, "%s KB", g.c_str());
-    } else if (n < 1024) snprintf(tmp, sizeof tmp, "%lld bytes", (long long)n);
-    else {
-        static const char *const u[] = { "KB", "MB", "GB", "TB", "PB", "EB" };
-        double v = (double)n; int i = -1; while (v >= 1024 && i < 5) { v /= 1024; i++; }
-        if (v >= 100) snprintf(tmp, sizeof tmp, "%d %s", (int)v, u[i]);
-        else if (v >= 10) snprintf(tmp, sizeof tmp, "%.1f %s", (int)(v * 10) / 10.0, u[i]);
-        else snprintf(tmp, sizeof tmp, "%.2f %s", (int)(v * 100) / 100.0, u[i]);
+    if (n < 1024) { snprintf(tmp, sizeof tmp, "%llu bytes", (unsigned long long)n); return u8to16(tmp); }
+    static const char *const units[] = { "KB", "MB", "GB", "TB", "PB", "EB" };
+    int i = 0, shift = 10;
+    while (i < 5 && (n >> shift) >= 1024) { i++; shift += 10; }
+    ULONGLONG whole = n >> shift, rem = n & ((1ULL << shift) - 1);
+    int decimals = whole >= 100 ? 0 : whole >= 10 ? 1 : 2;
+    ULONGLONG scale = decimals == 2 ? 100 : decimals == 1 ? 10 : 1;
+    /* fraction * scale, exactly: rem < 2^shift; drop low bits first where the product could overflow */
+    int pre = shift > 56 ? shift - 56 : 0;
+    ULONGLONG frac_num = (rem >> pre) * scale, frac = frac_num >> (shift - pre);
+    ULONGLONG value = whole * scale + frac;
+    if (round && ((frac_num >> (shift - pre - 1)) & 1)) value++;     /* the first dropped bit: >= one half */
+    if (value >= 1000 && decimals) { decimals--; scale /= 10; value /= 10; }   /* rounded up to a new digit: 9.995 -> 10.0 */
+    std::u16string s = u8to16(std::to_string(value / scale).c_str());
+    if (decimals) {
+        char d[8]; snprintf(d, sizeof d, "%0*llu", decimals, (unsigned long long)(value % scale));
+        s += (char16_t)locale_sep(0x0E /* LOCALE_SDECIMAL */, '.');
+        s += u8to16(d);
     }
-    if (!buf || !cap) return buf;
-    UINT i = 0; for (; tmp[i] && i + 1 < cap; i++) buf[i] = (WCHAR)tmp[i]; buf[i] = 0;
+    s += u' '; s += u8to16(units[i]);
+    return s;
+}
+static WCHAR *put_text(const std::u16string &s, WCHAR *buf, UINT cap, bool all_or_nothing)
+{
+    if (!buf || !cap) return nullptr;
+    if (all_or_nothing && s.size() + 1 > cap) return nullptr;
+    size_t k = s.size() < cap - 1 ? s.size() : cap - 1;
+    memcpy(buf, s.data(), k * sizeof(WCHAR)); buf[k] = 0;
     return buf;
 }
-static WINAPI WCHAR *tt_StrFormatByteSizeW(LONGLONG n, WCHAR *buf, UINT cap) { return format_size(n, buf, cap, false); }
-static WINAPI LONG tt_StrFormatByteSizeEx(ULONGLONG n, int flags, WCHAR *buf, UINT cap) { (void)flags; format_size((LONGLONG)n, buf, cap, false); return S_OK; }
-static WINAPI char *tt_StrFormatByteSize64A(LONGLONG n, char *buf, UINT cap) { WCHAR w[64]; format_size(n, w, 64, false); UINT i = 0; for (; w[i] && i + 1 < cap; i++) buf[i] = (char)w[i]; if (cap) buf[i] = 0; return buf; }
-static WINAPI WCHAR *tt_StrFormatKBSizeW(LONGLONG n, WCHAR *buf, UINT cap) { return format_size(n, buf, cap, true); }
+static WINAPI WCHAR *tt_StrFormatByteSizeW(LONGLONG n, WCHAR *buf, UINT cap) { return put_text(byte_size_text((ULONGLONG)n, false), buf, cap, false); }
+/* SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT 1, SFBS_FLAGS_TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS 2 */
+static WINAPI LONG tt_StrFormatByteSizeEx(ULONGLONG n, int flags, WCHAR *buf, UINT cap)
+{
+    if ((flags != 1 && flags != 2) || !buf || !cap) return E_INVALIDARG;
+    std::u16string s = byte_size_text(n, flags == 1);
+    if (s.size() + 1 > cap) { buf[0] = 0; return (LONG)0x8007007A; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */ }
+    put_text(s, buf, cap, true);
+    return S_OK;
+}
+static char *to_ansi_size(const std::u16string &s, char *buf, UINT cap)
+{
+    if (!buf || !cap) return nullptr;
+    std::string a(s.size() * 3 + 1, 0);
+    int n = tt_utf16_to_utf8((const WCHAR *)s.c_str(), -1, a.data(), (int)a.size());
+    size_t k = n > 0 ? (size_t)n - 1 : 0;
+    if (k > cap - 1) k = cap - 1;
+    memcpy(buf, a.data(), k); buf[k] = 0;
+    return buf;
+}
+static WINAPI char *tt_StrFormatByteSize64A(LONGLONG n, char *buf, UINT cap) { return to_ansi_size(byte_size_text((ULONGLONG)n, false), buf, cap); }
+/* StrFormatByteSizeA takes a DWORD (bug: it was the 64-bit function, which read the buffer pointer
+ * as the size's high half on x86) */
+static WINAPI char *tt_StrFormatByteSizeA(DWORD n, char *buf, UINT cap) { return to_ansi_size(byte_size_text(n, false), buf, cap); }
+static WINAPI WCHAR *tt_StrFormatKBSizeW(LONGLONG n, WCHAR *buf, UINT cap)
+{
+    unsigned long long k = ((unsigned long long)n + 1023) / 1024;
+    std::string digits = std::to_string(k);
+    WCHAR sep = locale_sep(0x0F /* LOCALE_STHOUSAND */, ',');
+    std::u16string s;
+    for (size_t i = 0; i < digits.size(); i++) { s += (char16_t)digits[i]; if ((digits.size() - i - 1) % 3 == 0 && i + 1 < digits.size()) s += (char16_t)sep; }
+    s += u" KB";
+    return put_text(s, buf, cap, true);
+}
 
 /* wnsprintf / wsprintf: the CRT formatter with a size limit (wsprintf: 1024 characters) */
 typedef int (WINAPI *vsnw_t)(WCHAR *, size_t, const WCHAR *, uint64_t *);   /* a Windows va_list points at the arguments */
@@ -934,7 +990,7 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(StrRChrIW), TT_X(StrChrA), TT_X(StrRChrA), TT_X(StrPBrkW), TT_X(StrSpnW), TT_X(StrCSpnW), TT_X(StrDupW), TT_X(StrDupA),
     TT_X(StrCpyW), TT_X(StrCpyNW), { "StrNCpyW", (void *)tt_StrCpyNW }, TT_X(StrCatW), TT_X(StrCatBuffW), TT_X(StrNCatW),
     TT_X(StrToIntExW), TT_X(StrToIntW), TT_X(StrToIntA), TT_X(StrToIntExA), TT_X(StrTrimW), TT_X(StrCmpLogicalW),
-    TT_X(StrFormatByteSizeW), TT_X(StrFormatByteSizeEx), TT_X(StrFormatByteSize64A), { "StrFormatByteSizeA", (void *)tt_StrFormatByteSize64A },
+    TT_X(StrFormatByteSizeW), TT_X(StrFormatByteSizeEx), TT_X(StrFormatByteSize64A), TT_X(StrFormatByteSizeA),
     TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA),
     TT_X(SHGetValueW), TT_X(SHGetValueA), TT_X(SHQueryValueExW), TT_X(SHQueryValueExA), TT_X(SHSetValueW), TT_X(SHDeleteKeyW), TT_X(SHDeleteValueW), TT_X(SHRegGetValueW),
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),

@@ -163,6 +163,26 @@ int main(void)
     CHECK(StrFormatByteSizeW(532, buf, MAX_PATH) && WEQ(buf, L"532 bytes"));
     CHECK(StrFormatByteSizeW(1340, buf, MAX_PATH) && WEQ(buf, L"1.30 KB"));
     CHECK(StrFormatByteSizeW(2400016, buf, MAX_PATH) && WEQ(buf, L"2.28 MB"));
+    /* bug: 1178 bytes (1.150390625 KB) printed as "1.14 KB" (double truncation) */
+    CHECK(StrFormatByteSizeW(1178, buf, MAX_PATH) && WEQ(buf, L"1.15 KB"));
+    CHECK(StrFormatByteSizeW(1023, buf, MAX_PATH) && WEQ(buf, L"1023 bytes") && StrFormatByteSizeW(1024, buf, MAX_PATH) && WEQ(buf, L"1.00 KB"));
+    CHECK(StrFormatByteSizeW(1000000, buf, MAX_PATH) && WEQ(buf, L"976 KB") && StrFormatByteSizeW(10485760, buf, MAX_PATH) && WEQ(buf, L"10.0 MB"));
+    CHECK(StrFormatByteSizeW(0x7FFFFFFFFFFFFFFFLL, buf, MAX_PATH) && WEQ(buf, L"7.99 EB"));
+    CHECK(StrFormatByteSizeW(1340, buf, 4) && WEQ(buf, L"1.3"));               /* truncated to the buffer */
+    /* StrFormatByteSizeEx: truncate or round to the shown digits; E_INVALIDARG for bad flags or buffers */
+    CHECK(StrFormatByteSizeEx(2047, SFBS_FLAGS_TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS, buf, MAX_PATH) == S_OK && WEQ(buf, L"1.99 KB"));
+    CHECK(StrFormatByteSizeEx(2047, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, buf, MAX_PATH) == S_OK && WEQ(buf, L"2.00 KB"));
+    CHECK(StrFormatByteSizeEx(10234, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, buf, MAX_PATH) == S_OK && WEQ(buf, L"9.99 KB"));    /* 9.994 */
+    CHECK(StrFormatByteSizeEx(10235, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, buf, MAX_PATH) == S_OK && WEQ(buf, L"10.0 KB"));
+    CHECK(StrFormatByteSizeEx(5, 3, buf, MAX_PATH) == E_INVALIDARG && StrFormatByteSizeEx(5, 1, NULL, 10) == E_INVALIDARG);
+    CHECK(StrFormatByteSizeEx(1340, 1, buf, 4) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    /* StrFormatKBSize: whole KB rounded up, thousands separator; NULL when it does not fit */
+    CHECK(StrFormatKBSizeW(1, buf, MAX_PATH) == buf && WEQ(buf, L"1 KB") && StrFormatKBSizeW(1263955968, buf, MAX_PATH) && WEQ(buf, L"1,234,332 KB"));
+    CHECK(StrFormatKBSizeW(1263955968, buf, 5) == NULL);
+    /* the ANSI forms; StrFormatByteSizeA takes a DWORD (bug: it was the 64-bit form) */
+    char ab[32];
+    CHECK(StrFormatByteSizeA(1340, ab, sizeof ab) == ab && !strcmp(ab, "1.30 KB"));
+    CHECK(StrFormatByteSize64A(5368709120LL, ab, sizeof ab) == ab && !strcmp(ab, "5.00 GB"));
     CHECK(wnsprintfW(buf, 8, L"%d-%s", 12345, L"abcdef") == -1 && wcslen(buf) == 7);
     CHECK(wsprintfW(buf, L"%d:%04x:%s", 7, 0xab, L"w") == 8 && WEQ(buf, L"7:00ab:w"));
     char abuf[64]; CHECK(wsprintfA(abuf, "%s=%u", "n", 5u) == 3 && !strcmp(abuf, "n=5"));
