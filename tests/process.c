@@ -13,6 +13,8 @@ static void out(const char *s) { DWORD n; WriteFile(GetStdHandle(STD_OUTPUT_HAND
 static DWORD WINAPI chatter(void *p) { (void)p; for (;;) { out("W"); Sleep(2); } }
 static DWORD WINAPI fill_stderr(void *p) { (void)p; static char b[4096]; DWORD n; memset(b, 'e', sizeof b); for (;;) WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, sizeof b, &n, NULL); }
 static DWORD WINAPI late_worker(void *p) { (void)p; Sleep(300); out("[worker done]"); return 42; }
+static HANDLE main_handle;
+static DWORD WINAPI main_killer(void *p) { (void)p; Sleep(50); if (!TerminateThread(main_handle, 3)) return 97; Sleep(200); out("[killer done]"); return 43; }
 
 static int child(int argc, wchar_t **argv)
 {
@@ -66,6 +68,11 @@ static int child(int argc, wchar_t **argv)
         CreateThread(NULL, 0, late_worker, NULL, 0, NULL);
         ExitThread(5);
     }
+    if (!wcscmp(mode, L"mainterm")) {   /* another thread terminates the main thread: the process ends with the last thread */
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &main_handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        CreateThread(NULL, 0, main_killer, NULL, 0, NULL);
+        for (;;) Sleep(1);
+    }
     if (!wcscmp(mode, L"envcheck")) { WCHAR v[64] = L""; GetEnvironmentVariableW(L"TT_SPAWN_TEST", v, 64); return !wcscmp(v, L"wide") ? 7 : 8; }
     return 99;
 }
@@ -96,6 +103,153 @@ static BOOL run_child(const WCHAR *args, char *buf, DWORD n, DWORD *code)
     ok = WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return ok;
+}
+
+/* ---- ntdll thread/process calls (src/ntdll_thread.cpp) ---- */
+typedef LONG NTSTATUS_;
+typedef struct { HANDLE UniqueProcess, UniqueThread; } CID;
+typedef struct { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SD, *SQOS; } OA_;
+typedef struct { ULONG_PTR Attribute; SIZE_T Size; void *ValuePtr; SIZE_T *ReturnLength; } PSATTR;
+typedef struct { SIZE_T TotalLength; PSATTR Attributes[2]; } PSATTRS;
+static volatile LONG nt_counter;
+static DWORD WINAPI nt_thread_fn(void *p) { InterlockedExchangeAdd(&nt_counter, (LONG)(ULONG_PTR)p); return 7; }
+static DWORD WINAPI nt_spin_fn(void *p) { (void)p; for (;;) { InterlockedIncrement(&nt_counter); Sleep(1); } }
+static HANDLE hold_mtx, hold_ev;
+static DWORD WINAPI hold_fn(void *p) { (void)p; WaitForSingleObject(hold_mtx, INFINITE); SetEvent(hold_ev); for (;;) Sleep(1); }
+static ULONG_PTR apc_args[3]; static volatile LONG apc_ran;
+static void WINAPI apc3(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c) { apc_args[0] = a; apc_args[1] = b; apc_args[2] = c; apc_ran++; }
+static void WINAPI apc1(ULONG_PTR a) { apc_args[0] = a; apc_ran++; }
+static void *ntp(const char *n) { void *p = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), n); if (!p) { printf("FAIL missing ntdll!%s\n", n); fails++; } return p; }
+static void test_nt_threads(void)
+{
+    NTSTATUS_ (WINAPI *pNtCreateThreadEx)(HANDLE *, ACCESS_MASK, OA_ *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, PSATTRS *) = ntp("NtCreateThreadEx");
+    NTSTATUS_ (WINAPI *pRtlCreateUserThread)(HANDLE, void *, BOOLEAN, ULONG, SIZE_T, SIZE_T, void *, void *, HANDLE *, CID *) = ntp("RtlCreateUserThread");
+    NTSTATUS_ (WINAPI *pNtOpenThread)(HANDLE *, ACCESS_MASK, OA_ *, CID *) = ntp("NtOpenThread");
+    NTSTATUS_ (WINAPI *pNtSuspendThread)(HANDLE, ULONG *) = ntp("NtSuspendThread");
+    NTSTATUS_ (WINAPI *pNtResumeThread)(HANDLE, ULONG *) = ntp("NtResumeThread");
+    NTSTATUS_ (WINAPI *pNtTerminateThread)(HANDLE, LONG) = ntp("NtTerminateThread");
+    NTSTATUS_ (WINAPI *pNtGetContextThread)(HANDLE, CONTEXT *) = ntp("NtGetContextThread");
+    NTSTATUS_ (WINAPI *pNtQueueApcThread)(HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR) = ntp("NtQueueApcThread");
+    NTSTATUS_ (WINAPI *pNtQueueApcThreadEx)(HANDLE, HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR) = ntp("NtQueueApcThreadEx");
+    NTSTATUS_ (WINAPI *pNtTestAlert)(void) = ntp("NtTestAlert");
+    BOOLEAN (WINAPI *pRtlIsCurrentProcess)(HANDLE) = ntp("RtlIsCurrentProcess");
+    BOOLEAN (WINAPI *pRtlIsCurrentThread)(HANDLE) = ntp("RtlIsCurrentThread");
+    void *(WINAPI *pRtlGetCurrentPeb)(void) = ntp("RtlGetCurrentPeb");
+    ULONG (WINAPI *pNtGetCurrentProcessorNumber)(void) = ntp("NtGetCurrentProcessorNumber");
+    ULONG (WINAPI *pNtGetTickCount)(void) = ntp("NtGetTickCount");
+    NTSTATUS_ (WINAPI *pNtFlushProcessWriteBuffers)(void) = ntp("NtFlushProcessWriteBuffers");
+    NTSTATUS_ (WINAPI *pNtOpenProcessToken)(HANDLE, ACCESS_MASK, HANDLE *) = ntp("NtOpenProcessToken");
+    NTSTATUS_ (WINAPI *pNtOpenThreadToken)(HANDLE, ACCESS_MASK, BOOLEAN, HANDLE *) = ntp("NtOpenThreadToken");
+    BOOL (WINAPI *pQueueUserAPC2)(void *, HANDLE, ULONG_PTR, int) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "QueueUserAPC2");
+    CHECK(pQueueUserAPC2 != NULL);
+    if (fails) return;
+    HANDLE h = NULL, self = GetCurrentProcess(); ULONG prev = 99; DWORD code = 0;
+
+    /* NtCreateThreadEx: suspended, with the client id and TEB outputs */
+    CID cid = { 0 }; void *teb = NULL; SIZE_T rl = 0;
+    PSATTRS attrs = { sizeof attrs, { { 0x10003, sizeof cid, &cid, &rl }, { 0x10004, sizeof teb, &teb, NULL } } };
+    nt_counter = 0;
+    CHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, NULL, self, nt_thread_fn, (void *)5, 1 /* suspended */, 0, 0, 0, &attrs) == 0 && h);
+    CHECK((DWORD)(ULONG_PTR)cid.UniqueThread == GetThreadId(h) && (DWORD)(ULONG_PTR)cid.UniqueProcess == GetCurrentProcessId() && rl == sizeof cid && teb);
+    Sleep(30); CHECK(nt_counter == 0);                                                    /* still suspended */
+    CHECK(pNtResumeThread(h, &prev) == 0 && prev == 1);
+    CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == 7 && nt_counter == 5);
+    CHECK(pNtResumeThread(h, &prev) == 0 && prev == 0);                                   /* not suspended: 0 */
+    CloseHandle(h);
+    CHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, NULL, self, nt_thread_fn, NULL, 0x100, 0, 0, 0, NULL) == (NTSTATUS_)0xC000000D);   /* unknown flag */
+    CHECK(pNtCreateThreadEx(NULL, THREAD_ALL_ACCESS, NULL, self, nt_thread_fn, NULL, 0, 0, 0, 0, NULL) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, NULL, (HANDLE)0xdead0, nt_thread_fn, NULL, 0, 0, 0, 0, NULL) == (NTSTATUS_)0xC0000008);
+    /* RtlCreateUserThread */
+    CID cid2;
+    CHECK(pRtlCreateUserThread(self, NULL, FALSE, 0, 0, 0, nt_thread_fn, (void *)2, &h, &cid2) == 0 && (DWORD)(ULONG_PTR)cid2.UniqueThread == GetThreadId(h));
+    CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0 && nt_counter == 7);
+    CloseHandle(h);
+
+    /* NtOpenThread, suspend counts, NtTerminateThread, context */
+    HANDLE spin = CreateThread(NULL, 0, nt_spin_fn, NULL, 0, NULL), h2 = NULL;
+    CID want = { NULL, (HANDLE)(ULONG_PTR)GetThreadId(spin) };
+    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, NULL, &want) == 0 && h2 && GetThreadId(h2) == GetThreadId(spin));
+    CHECK(pNtSuspendThread(h2, &prev) == 0 && prev == 0);
+    CHECK(pNtSuspendThread(h2, &prev) == 0 && prev == 1);
+    LONG c1 = nt_counter; Sleep(30); CHECK(nt_counter == c1);
+    CONTEXT ctx; memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_CONTROL;
+    CHECK(pNtGetContextThread(h2, &ctx) == 0 && ctx.ContextFlags);
+    CHECK(pNtGetContextThread(h2, NULL) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtResumeThread(h2, &prev) == 0 && prev == 2 && pNtResumeThread(h2, &prev) == 0 && prev == 1);
+    CHECK(pNtTerminateThread(h2, 0x55) == 0);
+    CHECK(WaitForSingleObject(spin, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(spin, &code) && code == 0x55);
+    CloseHandle(h2); CloseHandle(spin);
+    want.UniqueThread = (HANDLE)(ULONG_PTR)0x7FFFFFF0;
+    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, NULL, &want) == (NTSTATUS_)0xC000000B);   /* STATUS_INVALID_CID */
+    want.UniqueProcess = (HANDLE)(ULONG_PTR)0x7FFFFFF0; want.UniqueThread = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
+    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, NULL, &want) == (NTSTATUS_)0xC000000B);   /* another process' id */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(pNtSuspendThread(ev, &prev) == (NTSTATUS_)0xC0000024 && pNtResumeThread((HANDLE)0xdead0, &prev) == (NTSTATUS_)0xC0000008);
+    CloseHandle(ev);
+
+    /* TerminateThread (bug: was a stub that failed with no error code) */
+    {
+        HANDLE mtx = CreateMutexW(NULL, FALSE, NULL), held = CreateEventW(NULL, TRUE, FALSE, NULL);
+        hold_mtx = mtx; hold_ev = held;
+        HANDLE th = CreateThread(NULL, 0, hold_fn, NULL, 0, NULL);
+        CHECK(WaitForSingleObject(held, 5000) == WAIT_OBJECT_0);
+        CHECK(TerminateThread(th, 0x1234));
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 0x1234);
+        CHECK(TerminateThread(th, 1) && GetExitCodeThread(th, &code) && code == 0x1234);   /* already ended: no change */
+        CHECK(ResumeThread(th) == 0);                                                     /* terminated threads stay stopped */
+        CloseHandle(th);
+        th = CreateThread(NULL, 0, nt_thread_fn, (void *)100, CREATE_SUSPENDED, NULL);     /* never ran */
+        LONG before = nt_counter;
+        CHECK(TerminateThread(th, 9) && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 9);
+        CHECK(ResumeThread(th) == 0); Sleep(30); CHECK(nt_counter == before);             /* its start routine never runs */
+        CloseHandle(th);
+        CHECK(WaitForSingleObject(mtx, 5000) == WAIT_ABANDONED && ReleaseMutex(mtx));   /* its mutex is abandoned */
+        CloseHandle(mtx); CloseHandle(held);
+        SetLastError(0xdeadbeef); CHECK(!TerminateThread((HANDLE)0xdead0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        SetLastError(0xdeadbeef); CHECK(!TerminateThread(ev, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+        CHECK(pNtTerminateThread(ev, 0) == (NTSTATUS_)0xC0000024);                        /* STATUS_OBJECT_TYPE_MISMATCH */
+        CloseHandle(ev);
+    }
+    /* GetThreadId at once after CreateThread without a tid output, then OpenThread by that id
+     * (NtOpenThread above relies on it; the thread is still running: Titania cannot open an ended
+     * thread by id, Linux reuses its tid) */
+    hold_mtx = CreateEventW(NULL, TRUE, FALSE, NULL); hold_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < 50; i++) {
+        HANDLE th = CreateThread(NULL, 0, hold_fn, NULL, i & 1 ? CREATE_SUSPENDED : 0, NULL);
+        DWORD id = GetThreadId(th);
+        HANDLE o = id ? OpenThread(THREAD_QUERY_INFORMATION, FALSE, id) : NULL;
+        CHECK(id != 0 && o != NULL && GetThreadId(o) == id);
+        if (o) CloseHandle(o);
+        TerminateThread(th, 0); CloseHandle(th);
+    }
+    CloseHandle(hold_mtx); CloseHandle(hold_ev);
+
+    /* APCs with three arguments, delivered by NtTestAlert */
+    apc_ran = 0;
+    CHECK(pNtQueueApcThread(GetCurrentThread(), apc3, 1, 2, 3) == 0 && apc_ran == 0);
+    CHECK(pNtTestAlert() == 0 && apc_ran == 1 && apc_args[0] == 1 && apc_args[1] == 2 && apc_args[2] == 3);
+    CHECK(pNtQueueApcThreadEx(GetCurrentThread(), NULL, apc3, 4, 5, 6) == 0 && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[2] == 6);
+    CHECK(pNtQueueApcThread(GetCurrentThread(), NULL, 0, 0, 0) == (NTSTATUS_)0xC000000D);
+    CHECK(pNtQueueApcThreadEx(GetCurrentThread(), (HANDLE)1, apc3, 0, 0, 0) == (NTSTATUS_)0xC00000BB);   /* special APCs */
+    CHECK(pQueueUserAPC2(apc1, GetCurrentThread(), 9, 0) && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[0] == 9);
+    CHECK(!pQueueUserAPC2(apc1, GetCurrentThread(), 9, 1) && GetLastError() == ERROR_NOT_SUPPORTED);
+    CHECK(pNtTestAlert() == 0 && apc_ran == 3);                                           /* nothing queued: nothing runs */
+
+    /* identity helpers */
+    CHECK(pRtlIsCurrentProcess(self) && !pRtlIsCurrentProcess((HANDLE)0xdead0));
+    HANDLE me = NULL;
+    DuplicateHandle(self, GetCurrentThread(), self, &me, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CHECK(pRtlIsCurrentThread(GetCurrentThread()) && pRtlIsCurrentThread(me) && !pRtlIsCurrentThread(self));
+    CloseHandle(me);
+    CHECK(pRtlGetCurrentPeb() == ((void **)NtCurrentTeb())[sizeof(void *) == 8 ? 12 : 12]);   /* TEB.ProcessEnvironmentBlock: 0x60 / 0x30 */
+    CHECK(pNtGetCurrentProcessorNumber() < 1024);
+    DWORD t0 = GetTickCount(); ULONG nt_t = pNtGetTickCount(); CHECK(nt_t - t0 < 100);
+    CHECK(pNtFlushProcessWriteBuffers() == 0);
+    HANDLE tok = NULL;
+    CHECK(pNtOpenProcessToken(self, TOKEN_QUERY, &tok) == 0 && tok); CloseHandle(tok);
+    CHECK(pNtOpenProcessToken(self, TOKEN_QUERY, NULL) == (NTSTATUS_)0xC0000005);
+    CHECK(pNtOpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok) == (NTSTATUS_)0xC000007C);   /* STATUS_NO_TOKEN: not impersonating */
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -197,6 +351,9 @@ int wmain(int argc, wchar_t **argv)
         char o[256]; DWORD c = 0;
         CHECK(run_child(L"mainexit", o, sizeof o, &c) && c == 42 && strstr(o, "[worker done]"));
         if (c != 42) printf("mainexit child: exit code %lu, said: %s\n", c, o);
+        /* the main thread did not count as a live thread once terminated: the process never ended */
+        CHECK(run_child(L"mainterm", o, sizeof o, &c) && c == 43 && strstr(o, "[killer done]"));
+        if (c != 43) printf("mainterm child: exit code %lu, said: %s\n", c, o);
     }
 
     /* CREATE_SUSPENDED: nothing runs before ResumeThread */
@@ -477,6 +634,8 @@ int wmain(int argc, wchar_t **argv)
         SetLastError(0xdeadbeef); CHECK(!GetProcessTimes((HANDLE)(UINT_PTR)0x1234, &c, &e, &k, &u) && GetLastError() == ERROR_INVALID_HANDLE);
         SetLastError(0xdeadbeef); CHECK(!GetThreadTimes((HANDLE)(UINT_PTR)0x1234, &c, &e, &k, &u) && GetLastError() == ERROR_INVALID_HANDLE);
     }
+
+    test_nt_threads();
 
     if (!fails) printf("PROCESS OK\n");
     return fails;

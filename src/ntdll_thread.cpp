@@ -1,0 +1,286 @@
+/*
+ * ntdll's thread and process calls (tests/process.c):
+ *
+ *   threads    NtCreateThreadEx (suspended, PS_ATTRIBUTE_CLIENT_ID/TEB_ADDRESS outputs),
+ *              RtlCreateUserThread, NtOpenThread, NtSuspendThread/NtResumeThread (previous
+ *              counts), NtTerminateThread (NULL: the calling thread), NtGet/SetContextThread,
+ *              NtQueueApcThread(Ex) (three-argument APCs), NtTestAlert, QueueUserAPC2
+ *   process    NtTerminateProcess, RtlExitUserProcess, RtlIsCurrentProcess/Thread,
+ *              RtlGetCurrentPeb, NtGetCurrentProcessorNumber, NtGetTickCount,
+ *              NtFlushProcessWriteBuffers
+ *   tokens     NtOpenProcessToken(Ex), NtOpenThreadToken(Ex)
+ * Other processes: what kernel32 can do for them (CreateProcess children), else
+ * STATUS_ACCESS_DENIED as CreateRemoteThread gives.
+ */
+#include "titania.h"
+#include <unistd.h>
+
+namespace {
+
+constexpr NTSTATUS ST_SUCCESS = 0, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008,
+    ST_INVALID_CID = (NTSTATUS)0xC000000B, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017,
+    ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_NO_TOKEN = (NTSTATUS)0xC000007C,
+    ST_SUSPEND_COUNT_EXCEEDED = (NTSTATUS)0xC000004A, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB;
+
+template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+
+struct OA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
+struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
+struct PS_ATTRIBUTE { ULONG_PTR Attribute; SIZE_T Size; union { ULONG_PTR Value; void *ValuePtr; }; SIZE_T *ReturnLength; };
+struct PS_ATTRIBUTE_LIST { SIZE_T TotalLength; PS_ATTRIBUTE Attributes[1]; };
+
+/* a failed kernel32 call -> NTSTATUS */
+NTSTATUS last_status(void)
+{
+    switch (tt_get_last_error()) {
+    case ERROR_INVALID_HANDLE: return ST_INVALID_HANDLE;
+    case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
+    case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
+    case ERROR_NOT_ENOUGH_MEMORY: case 14 /* ERROR_OUTOFMEMORY */: return ST_NO_MEMORY;
+    case 156 /* ERROR_SIGNAL_REFUSED */: return ST_SUSPEND_COUNT_EXCEEDED;
+    case 1008 /* ERROR_NO_TOKEN */: return ST_NO_TOKEN;
+    case ERROR_NOT_SUPPORTED: return ST_NOT_SUPPORTED;
+    default: return ST_INVALID_HANDLE;
+    }
+}
+/* the thread object of a handle: INVALID_HANDLE / OBJECT_TYPE_MISMATCH */
+NTSTATUS thread_ref(HANDLE h, tt::Ref &r)
+{
+    r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    return r->type == TT_OBJ_THREAD ? ST_SUCCESS : ST_OBJECT_TYPE_MISMATCH;
+}
+bool is_self_process(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return true;
+    tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
+    return r && r->u.process.pid == getpid();
+}
+
+/* the three-argument APC of NtQueueApcThread on kernel32's one-argument queue */
+struct apc3 { void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR); ULONG_PTR a1, a2, a3; };
+void WINAPI apc3_thunk(ULONG_PTR p)
+{
+    apc3 a = *(apc3 *)p;
+    free((void *)p);
+    a.fn(a.a1, a.a2, a.a3);
+}
+NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, SIZE_T stack, CLIENT_ID_ *cid, void **teb)
+{
+    if (!out) return ST_ACCESS_VIOLATION;
+    if (!is_self_process(process)) return tt::handle(process, TT_OBJ_PROCESS) ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;
+    if (!start) return ST_ACCESS_VIOLATION;
+    API(ct, "kernel32", CreateThread, HANDLE (WINAPI *CreateThread_t)(void *, SIZE_T, void *, void *, DWORD, DWORD *));
+    KeepLastError keep;
+    DWORD tid = 0;
+    HANDLE h = ct(NULL, stack, start, arg, suspended ? 4 /* CREATE_SUSPENDED */ : 0, &tid);
+    if (!h) return last_status();
+    if (cid) { cid->UniqueProcess = (HANDLE)(ULONG_PTR)getpid(); cid->UniqueThread = (HANDLE)(ULONG_PTR)tid; }
+    if (teb) { tt::Ref r = tt::handle(h, TT_OBJ_THREAD); *teb = r && r->u.thread.t ? r->u.thread.t->teb : NULL; }
+    *out = h;
+    return ST_SUCCESS;
+}
+
+} // namespace
+
+/* ================================================================== threads */
+
+/* flags: THREAD_CREATE_FLAGS_CREATE_SUSPENDED 1, SKIP_THREAD_ATTACH 2, HIDE_FROM_DEBUGGER 4,
+ * ..._LOADER_WORKER 0x10, SKIP_LOADER_INIT 0x20, BYPASS_PROCESS_FREEZE 0x40 */
+static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
+                                           SIZE_T zero_bits, SIZE_T stack, SIZE_T max_stack, PS_ATTRIBUTE_LIST *attrs)
+{
+    (void)access; (void)oa; (void)zero_bits; (void)max_stack;
+    if (flags & ~0x7Fu) return ST_INVALID_PARAMETER;
+    CLIENT_ID_ *cid = NULL; void **teb = NULL;
+    if (attrs) {
+        if (attrs->TotalLength < sizeof(SIZE_T)) return ST_INVALID_PARAMETER;
+        size_t n = (attrs->TotalLength - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
+        for (size_t i = 0; i < n; i++) {
+            PS_ATTRIBUTE &a = attrs->Attributes[i];
+            if (a.Attribute == 0x10003 && a.Size >= sizeof(CLIENT_ID_)) cid = (CLIENT_ID_ *)a.ValuePtr;   /* PS_ATTRIBUTE_CLIENT_ID */
+            else if (a.Attribute == 0x10004 && a.Size >= sizeof(void *)) teb = (void **)a.ValuePtr;     /* PS_ATTRIBUTE_TEB_ADDRESS */
+        }
+    }
+    NTSTATUS st = create_thread(out, process, start, arg, flags & 1, stack, cid, teb);
+    if (!st && attrs) {
+        size_t n = (attrs->TotalLength - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
+        for (size_t i = 0; i < n; i++) {
+            PS_ATTRIBUTE &a = attrs->Attributes[i];
+            if (a.ReturnLength && (a.Attribute == 0x10003 || a.Attribute == 0x10004)) *a.ReturnLength = a.Attribute == 0x10003 ? sizeof(CLIENT_ID_) : sizeof(void *);
+        }
+    }
+    return st;
+}
+static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN suspended, ULONG zero_bits, SIZE_T max_stack, SIZE_T commit,
+                                              void *start, void *arg, HANDLE *out, CLIENT_ID_ *cid)
+{
+    (void)sd; (void)zero_bits; (void)max_stack;
+    HANDLE h = NULL;
+    NTSTATUS st = create_thread(&h, process, start, arg, suspended, commit, cid, NULL);
+    if (st) return st;
+    if (out) *out = h; else tt_handle_close(h);
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid)
+{
+    if (!out || !cid) return ST_ACCESS_VIOLATION;
+    if (cid->UniqueProcess && (ULONG_PTR)cid->UniqueProcess != (ULONG_PTR)getpid()) return ST_INVALID_CID;
+    API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
+    KeepLastError keep;
+    HANDLE h = ot(access, oa && (oa->Attributes & 2), (DWORD)(ULONG_PTR)cid->UniqueThread);
+    if (!h) return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status();
+    *out = h;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
+{
+    tt::Ref r;
+    if (NTSTATUS st = thread_ref(h, r)) return st;
+    API(st_, "kernel32", SuspendThread, DWORD (WINAPI *SuspendThread_t)(HANDLE));
+    KeepLastError keep;
+    DWORD n = st_(h);
+    if (n == 0xFFFFFFFF) return last_status();
+    if (prev) *prev = n;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtResumeThread(HANDLE h, ULONG *prev)
+{
+    tt::Ref r;
+    if (NTSTATUS st = thread_ref(h, r)) return st;
+    API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
+    KeepLastError keep;
+    DWORD n = rt(h);
+    if (n == 0xFFFFFFFF) return last_status();
+    if (prev) *prev = n;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
+{
+    if (!h || h == (HANDLE)(LONG_PTR)-2) { API(et, "kernel32", ExitThread, void (WINAPI *ExitThread_t)(DWORD)); et((DWORD)code); }
+    tt::Ref r;
+    if (NTSTATUS st = thread_ref(h, r)) return st;
+    API(tt_, "kernel32", TerminateThread, BOOL (WINAPI *TerminateThread_t)(HANDLE, DWORD));
+    KeepLastError keep;
+    return tt_(h, (DWORD)code) ? ST_SUCCESS : last_status();
+}
+static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
+{
+    if (!ctx) return ST_ACCESS_VIOLATION;
+    API(gtc, "kernel32", GetThreadContext, BOOL (WINAPI *GetThreadContext_t)(HANDLE, void *));
+    KeepLastError keep;
+    return gtc(h, ctx) ? ST_SUCCESS : last_status();
+}
+static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
+{
+    if (!ctx) return ST_ACCESS_VIOLATION;
+    API(stc, "kernel32", SetThreadContext, BOOL (WINAPI *SetThreadContext_t)(HANDLE, const void *));
+    KeepLastError keep;
+    return stc(h, ctx) ? ST_SUCCESS : last_status();
+}
+static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+{
+    tt::Ref r;
+    if (NTSTATUS st = thread_ref(h, r)) return st;
+    if (!fn) return ST_INVALID_PARAMETER;
+    apc3 *a = (apc3 *)malloc(sizeof *a);
+    if (!a) return ST_NO_MEMORY;
+    a->fn = (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn; a->a1 = a1; a->a2 = a2; a->a3 = a3;
+    API(qa, "kernel32", QueueUserAPC, DWORD (WINAPI *QueueUserAPC_t)(void *, HANDLE, ULONG_PTR));
+    KeepLastError keep;
+    if (!qa((void *)apc3_thunk, h, (ULONG_PTR)a)) { free(a); return last_status(); }
+    return ST_SUCCESS;
+}
+/* reserve: a reserve object (NULL here) or, on Windows 11, QUEUE_USER_APC_FLAGS (special APCs are
+ * not available: they would interrupt the thread anywhere) */
+static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+{
+    if ((ULONG_PTR)reserve == 1) return ST_NOT_SUPPORTED;
+    if (reserve) return ST_INVALID_HANDLE;
+    return tt_NtQueueApcThread(h, fn, a1, a2, a3);
+}
+static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+{
+    if (flags & 1) return ST_NOT_SUPPORTED;
+    if (flags) return ST_INVALID_PARAMETER;
+    if (reserve) return ST_INVALID_HANDLE;
+    return tt_NtQueueApcThread(h, fn, a1, a2, a3);
+}
+/* delivers the calling thread's queued APCs */
+static WINAPI NTSTATUS tt_NtTestAlert(void)
+{
+    API(se, "kernel32", SleepEx, DWORD (WINAPI *SleepEx_t)(DWORD, BOOL));
+    KeepLastError keep;
+    se(0, TRUE);
+    return ST_SUCCESS;
+}
+static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int flags)
+{
+    if (flags & 1) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC */
+    if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    API(qa, "kernel32", QueueUserAPC, DWORD (WINAPI *QueueUserAPC_t)(void *, HANDLE, ULONG_PTR));
+    return qa(fn, thread, data) != 0;
+}
+
+/* ================================================================== process */
+
+static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
+{
+    if (!h) return ST_NOT_SUPPORTED;   /* "all other threads": only the process' own exit path does that */
+    API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));
+    KeepLastError keep;
+    return tp(h, (UINT)code) ? ST_SUCCESS : last_status();
+}
+static WINAPI void tt_RtlExitUserProcess(DWORD code) { API(ep, "kernel32", ExitProcess, void (WINAPI *ExitProcess_t)(UINT)); ep(code); }
+static WINAPI BOOLEAN tt_RtlIsCurrentProcess(HANDLE h) { return is_self_process(h); }
+static WINAPI BOOLEAN tt_RtlIsCurrentThread(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return TRUE;
+    tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
+    return r && r->u.thread.t == tt_current();
+}
+static WINAPI void *tt_RtlGetCurrentPeb(void) { return tt_peb; }
+static WINAPI ULONG tt_NtGetCurrentProcessorNumber(void) { API(g, "kernel32", GetCurrentProcessorNumber, DWORD (WINAPI *GetCurrentProcessorNumber_t)(void)); return g(); }
+static WINAPI ULONG tt_NtGetTickCount(void) { API(g, "kernel32", GetTickCount, DWORD (WINAPI *GetTickCount_t)(void)); return g(); }
+static WINAPI NTSTATUS tt_NtFlushProcessWriteBuffers(void) { API(f, "kernel32", FlushProcessWriteBuffers, void (WINAPI *FlushProcessWriteBuffers_t)(void)); f(); return ST_SUCCESS; }
+
+/* ================================================================== tokens */
+
+static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULONG attrs, HANDLE *token)
+{
+    if (!token) return ST_ACCESS_VIOLATION;
+    if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
+    API(opt, "advapi32", OpenProcessToken, BOOL (WINAPI *OpenProcessToken_t)(HANDLE, DWORD, HANDLE *));
+    KeepLastError keep;
+    if (!opt(process, access, token)) return last_status();
+    if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(*token, 1, 1);
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token) { return tt_NtOpenProcessTokenEx(process, access, 0, token); }
+static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLEAN as_self, ULONG attrs, HANDLE *token)
+{
+    if (!token) return ST_ACCESS_VIOLATION;
+    if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
+    API(ott, "advapi32", OpenThreadToken, BOOL (WINAPI *OpenThreadToken_t)(HANDLE, DWORD, BOOL, HANDLE *));
+    KeepLastError keep;
+    if (!ott(thread, access, as_self, token)) return last_status();
+    if (attrs & 2) tt_handle_set_flags(*token, 1, 1);
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtOpenThreadToken(HANDLE thread, DWORD access, BOOLEAN as_self, HANDLE *token) { return tt_NtOpenThreadTokenEx(thread, access, as_self, 0, token); }
+
+TT_EXPORTS("ntdll", ntdll_thread,
+    TT_X(NtCreateThreadEx), TT_X(RtlCreateUserThread), TT_X(NtOpenThread), TT_X(NtSuspendThread), TT_X(NtResumeThread), TT_X(NtTerminateThread),
+    TT_X(NtGetContextThread), TT_X(NtSetContextThread), TT_X(NtQueueApcThread), TT_X(NtQueueApcThreadEx), TT_X(NtQueueApcThreadEx2), TT_X(NtTestAlert),
+    TT_X(NtTerminateProcess), TT_X(RtlExitUserProcess), TT_X(RtlIsCurrentProcess), TT_X(RtlIsCurrentThread), TT_X(RtlGetCurrentPeb),
+    TT_X(NtGetCurrentProcessorNumber), TT_X(NtGetTickCount), TT_X(NtFlushProcessWriteBuffers),
+    TT_X(NtOpenProcessToken), TT_X(NtOpenProcessTokenEx), TT_X(NtOpenThreadToken), TT_X(NtOpenThreadTokenEx),
+    { "ZwCreateThreadEx", (void *)tt_NtCreateThreadEx }, { "ZwOpenThread", (void *)tt_NtOpenThread }, { "ZwSuspendThread", (void *)tt_NtSuspendThread },
+    { "ZwResumeThread", (void *)tt_NtResumeThread }, { "ZwTerminateThread", (void *)tt_NtTerminateThread },
+    { "ZwGetContextThread", (void *)tt_NtGetContextThread }, { "ZwSetContextThread", (void *)tt_NtSetContextThread },
+    { "ZwQueueApcThread", (void *)tt_NtQueueApcThread }, { "ZwTerminateProcess", (void *)tt_NtTerminateProcess },
+    { "ZwOpenProcessToken", (void *)tt_NtOpenProcessToken }, { "ZwOpenProcessTokenEx", (void *)tt_NtOpenProcessTokenEx },
+    { "ZwOpenThreadToken", (void *)tt_NtOpenThreadToken }, { "ZwOpenThreadTokenEx", (void *)tt_NtOpenThreadTokenEx })
+TT_EXPORTS("kernel32", ntdll_thread_k32, TT_X(QueueUserAPC2))

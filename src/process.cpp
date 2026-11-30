@@ -674,6 +674,13 @@ static void apply_pending(tt_thread *t);
 static int live_threads = 1;
 static tt_thread *main_thread;
 void __attribute__((noreturn)) tt_process_shutdown(UINT code);
+/* t no longer keeps the process alive: once only, whether it ended itself or TerminateThread ended
+ * it (a thread terminated while on its way out must not be dropped twice) */
+static void drop_live(tt_thread *t, DWORD code)
+{
+    if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0)
+        tt_process_shutdown(code);   /* the last thread */
+}
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
@@ -689,7 +696,7 @@ static void *thread_trampoline(void *p)
     if (!sigsetjmp(jb, 0)) code = t->start(t->arg);
     else code = t->exit_code;
     t->exit_code = code;
-    if (t->counted && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) tt_process_shutdown(code);   /* the last thread */
+    drop_live(t, code);
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
     thread_list_remove(t);
@@ -871,7 +878,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
  * the process ends with the last thread */
 static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
 {
-    if (__atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) tt_process_shutdown(code);
+    drop_live(t, code);
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
     thread_list_remove(t);
@@ -1240,7 +1247,29 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
     if (tt_spawn_terminate(h, code)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
 }
-static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code) { (void)h; (void)code; TT_FIXME("TerminateThread unsupported\n"); return FALSE; }
+/* Another thread: stopped where it is (outside Titania's own locks, as SuspendThread stops it) and
+ * parked for good; to the program it has ended: its handle is signalled with the exit code, its
+ * mutexes are abandoned, no DLL detach runs and its stack is not freed (as on Windows). The process
+ * ends when the remaining threads end. Bug: this was a stub that failed without an error code. */
+static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
+{
+    tt_thread *t = thread_from_handle(h);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (t == tt_current()) tt_ExitThread(code);
+    pthread_mutex_lock(&suspend_lock);
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return TRUE; }
+    if (t->suspended) {   /* never ran: the trampoline parks once it sees it finished */
+        tt_thread_terminated_at_exit(t, code);
+        __atomic_store_n(&t->resume_futex, 1, __ATOMIC_RELEASE); tt_futex_wake(&t->resume_futex, 1);
+    } else {
+        suspend_thread(t, true);
+        /* it may have ended by itself meanwhile (its exit code stays) */
+        if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) tt_thread_terminated_at_exit(t, code);
+    }
+    pthread_mutex_unlock(&suspend_lock);
+    drop_live(t, code);
+    return TRUE;
+}
 
 /* ------------------------------------------------------------------ environment APIs */
 
@@ -1380,6 +1409,7 @@ static void *win_main_thread(void *p)
     tt_thread *t = tt_thread_setup(NULL, NULL);
     t->handle_obj = tt_thread_object_new(t);
     t->resume_futex = 1;
+    t->counted = true;   /* the 1 live_threads starts with */
     main_thread = t;
     tt_spawn_child_wait_resume();   /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread */
     tt_seh_init();
