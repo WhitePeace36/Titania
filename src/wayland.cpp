@@ -47,6 +47,7 @@
 #include "fifo-v1-client-protocol.h"
 #include "commit-timing-v1-client-protocol.h"
 #include "pointer-warp-v1-client-protocol.h"
+#include "content-type-v1-client-protocol.h"
 #include <algorithm>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
@@ -87,6 +88,8 @@ struct tt_wl_window {
     struct tt_wl_window *parent;
     bool is_popup, grab, mapped_parent_fallback;
     uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
+    struct wp_content_type_v1 *ctype;   /* content-type-v1: "game" once the window has a swapchain */
+    int ctype_value;
     /* test hooks: every committed GDI frame's damage and the pixel at a probe point */
     int probe_x = -1, probe_y = 0, nframes = 0;
     uint32_t frame_px[64];
@@ -1178,6 +1181,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     for (int i = 0; i < 3; i++) { gdi_buf_free(&ww->gdi[i]); ww->gdi[i].owner = NULL; }
     free(ww->pend); ww->pend = NULL;
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
+    if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; }
     if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
     if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);
     /* vk_surface belongs to the Vulkan swapchain's lifetime; destroyed with the window */
@@ -1344,12 +1348,47 @@ static void own_tearing(struct tt_wl_window *ww, bool mine)
         ww->tearing = NULL;
     }
 }
+/* ------------------------------------------------------------------ content-type-v1
+ *
+ * A window that presents through a swapchain (a Vulkan surface: DXVK, VKD3D-Proton, native Vulkan;
+ * or an OpenGL window surface) is a game to the compositor: KWin's adaptive-sync policy and HDMI ALLM
+ * key off the "game" content type. GDI-only windows keep the default (no object). The type goes on
+ * the toplevel's own surface (the window the compositor knows), never on the content subsurface,
+ * which Mesa's WSI owns. TITANIA_CONTENT_TYPE=none|game|video|photo replaces "game" (none: no hint). */
+static struct { struct wp_content_type_manager_v1 *mgr; int type; bool parsed; } ct;
+static int content_type_wanted(void)
+{
+    if (!ct.parsed) {
+        const char *e = getenv("TITANIA_CONTENT_TYPE");
+        ct.type = WP_CONTENT_TYPE_V1_TYPE_GAME;
+        if (e && !strcmp(e, "none")) ct.type = WP_CONTENT_TYPE_V1_TYPE_NONE;
+        else if (e && !strcmp(e, "video")) ct.type = WP_CONTENT_TYPE_V1_TYPE_VIDEO;
+        else if (e && !strcmp(e, "photo")) ct.type = WP_CONTENT_TYPE_V1_TYPE_PHOTO;
+        else if (e && *e && strcmp(e, "game")) tt_log("TITANIA_CONTENT_TYPE=%s: not none, game, video or photo; using game\n", e);
+        ct.parsed = true;
+    }
+    return ct.type;
+}
+/* under the lock: ww got a swapchain */
+static void content_type_swapchain(struct tt_wl_window *ww)
+{
+    int t = content_type_wanted();
+    if (!ct.mgr || !ww->surface || ww->ctype || t == WP_CONTENT_TYPE_V1_TYPE_NONE) return;
+    ww->ctype = wp_content_type_manager_v1_get_surface_content_type(ct.mgr, ww->surface);
+    wp_content_type_v1_set_content_type(ww->ctype, (uint32_t)t);
+    ww->ctype_value = t;
+    if (ww->configured && ww->shown) wl_surface_commit(ww->surface);   /* double-buffered */
+}
+/* test hooks: the content type sent for ww (0 none/no object) */
+int tt_wl_test_content_type(struct tt_wl_window *ww) { return ww && ww->ctype ? ww->ctype_value : 0; }
+
 static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 {
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
     ensure_vk_surface(ww);
     own_tearing(ww, !wsi);
+    content_type_swapchain(ww);
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
     tt_wl_unlock();
@@ -2361,6 +2400,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
         if ((wl.pace_modes & TT_PACE_TIME) || wl.pace_track) wl.timing_mgr = BIND(wp_commit_timing_manager_v1_interface, 1);
     }
     else if (!strcmp(iface, wp_pointer_warp_v1_interface.name)) pw.mgr = BIND(wp_pointer_warp_v1_interface, 1);
+    else if (!strcmp(iface, wp_content_type_manager_v1_interface.name)) ct.mgr = BIND(wp_content_type_manager_v1_interface, 1);
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {}
@@ -2427,9 +2467,9 @@ static void wl_init(void)
     wl.ok = true;
     /* Windows code assumes the primary monitor is the first one */
     for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }
-    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d\n",
+    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d\n",
              wl.nmonitors, wl.monitors[0].name, wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
-             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr);
+             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr);
     pthread_create(&wl.thread, NULL, event_thread, NULL);
 }
 bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }

@@ -61,6 +61,7 @@ PROTOCOLS := \
   unstable/text-input/text-input-unstable-v3.xml \
   unstable/tablet/tablet-unstable-v2.xml \
   staging/pointer-warp/pointer-warp-v1.xml \
+  staging/content-type/content-type-v1.xml \
   kde-output-order-v1.xml
 
 PROTO_NAMES := $(basename $(notdir $(PROTOCOLS)))

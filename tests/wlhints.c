@@ -10,14 +10,17 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <GL/gl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (err %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
 
 typedef BOOL (WINAPI *fake_t)(int, int, int);
 typedef int (WINAPI *warps_t)(int *, int *);
+typedef int (WINAPI *hints_t)(HWND, int);
 static fake_t fake;
 static warps_t warps;
+static hints_t hints;
 
 static HWND win;
 static int moves, inputs;
@@ -230,6 +233,40 @@ static void test_warp(void)
     RegisterRawInputDevices(&rid, 1, sizeof rid);
 }
 
+/* content-type-v1: a window with a swapchain (here an OpenGL window surface) is "game" (3), or what
+ * TITANIA_CONTENT_TYPE says (none 0, photo 1, video 2); GDI windows carry nothing */
+static void test_content_type(void)
+{
+    char env[32] = "";
+    GetEnvironmentVariableA("TITANIA_CONTENT_TYPE", env, sizeof env);
+    int want = !strcmp(env, "none") ? 0 : !strcmp(env, "photo") ? 1 : !strcmp(env, "video") ? 2 : 3;
+    CHECK(hints(win, 0) == 0);                          /* GDI only */
+    CHECK(hints(NULL, 0) == -1 && hints((HWND)0x7654, 0) == -1);
+    HWND gl = CreateWindowExW(0, L"WlHints", L"gl", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 320, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HWND child = CreateWindowExW(0, L"WlHints", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, gl, NULL, NULL, NULL);
+    CHECK(hints(child, 0) == -1);                       /* no toplevel of its own */
+    pump_for(300);
+    CHECK(hints(gl, 0) == 0);                           /* nothing before the swapchain */
+    HDC dc = GetDC(gl);
+    PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+    int pf = ChoosePixelFormat(dc, &pfd);
+    CHECK(pf > 0 && SetPixelFormat(dc, pf, &pfd));
+    HGLRC rc = wglCreateContext(dc);
+    if (!rc || !wglMakeCurrent(dc, rc)) { printf("SKIP content type: no OpenGL (err %lu)\n", GetLastError()); ReleaseDC(gl, dc); DestroyWindow(gl); return; }
+    glClearColor(0, 0.5f, 1, 1); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc);
+    pump_for(200);
+    CHECK(hints(gl, 0) == want);
+    CHECK(hints(win, 0) == 0);                          /* the other window stays without */
+    glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc);      /* a second frame: still one object, same type */
+    CHECK(hints(gl, 0) == want);
+    ShowWindow(gl, SW_HIDE); pump_for(100); ShowWindow(gl, SW_SHOW); pump_for(200);
+    CHECK(hints(gl, 0) == want);                        /* kept across hide/show (the surface stays) */
+    wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); ReleaseDC(gl, dc);
+    DestroyWindow(gl);
+    CHECK(hints(gl, 0) == -1);
+    pump_for(100);
+}
+
 /* no compositor (or no hooks): nothing is sent */
 static void test_no_backend(void)
 {
@@ -240,15 +277,21 @@ static void test_no_backend(void)
 
 int main(int argc, char **argv)
 {
-    BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland");
+    BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content");
     HMODULE u = GetModuleHandleW(L"user32.dll");
     fake = (fake_t)GetProcAddress(u, "TitaniaWlTestFakePointer");
     warps = (warps_t)GetProcAddress(u, "TitaniaWlTestWarps");
+    hints = (hints_t)GetProcAddress(u, "TitaniaWlTestHints");
     WNDCLASSW wc = { 0 };
     wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"WlHints"; wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassW(&wc);
     test_cursor_api();
-    if (wayland) {
+    if (content) {   /* only the content type (run with each TITANIA_CONTENT_TYPE) */
+        if (!hints || hints(NULL, 0) != -1) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
+        win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);
+        pump_for(300);
+        test_content_type();
+    } else if (wayland) {
         if (!fake || !warps || warps(NULL, NULL) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);
         pump_for(500);
@@ -264,6 +307,7 @@ int main(int argc, char **argv)
         pump_for(100);
         test_mousemove();
         test_warp();
+        test_content_type();
     } else {
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
         pump_for(100);

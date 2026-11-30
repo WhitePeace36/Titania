@@ -1,6 +1,6 @@
 /*
  * user32's side of the optional Wayland window hints (wayland.cpp has the protocol objects):
- * test hooks (TITANIA_TEST_HOOKS=1) for the pointer warp.
+ * test hooks (TITANIA_TEST_HOOKS=1) for the pointer warp and the hints a toplevel carries.
  */
 #include "user.h"
 
@@ -19,4 +19,16 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
     return n;
 }
 
-TT_EXPORTS("user32", user32_wlhints, TT_X(TitaniaWlTestFakePointer), TT_X(TitaniaWlTestWarps))
+/* what a toplevel's Wayland surface carries: 0 its content-type-v1 type (0 none); -1 without hooks or
+ * for a window without a Wayland toplevel */
+static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
+{
+    tt_window *w = hooks_on() ? tt_window_get(h) : nullptr;
+    if (!w || !w->wl) return -1;
+    switch (what) {
+    case 0: return tt_wl_test_content_type(w->wl);
+    }
+    return -1;
+}
+
+TT_EXPORTS("user32", user32_wlhints, TT_X(TitaniaWlTestFakePointer), TT_X(TitaniaWlTestWarps), TT_X(TitaniaWlTestHints))
