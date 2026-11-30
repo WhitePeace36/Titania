@@ -224,15 +224,19 @@ void tt_iocp_last_close(tt_object *o)
 void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR bytes, bool sync_success)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    /* Everything needed from the OVERLAPPED is read before Internal says done: from then on it is
+     * the program's again, which may free it or reuse it for the next operation (bug: hEvent was
+     * read after Internal was written, so a program that reused its OVERLAPPED with a new event at
+     * once had that event set by the old completion; tests/pipe.c test_cancelio_thread failed now
+     * and then) */
+    bool no_port = (uintptr_t)ov->hEvent & 1;   /* the low bit of hEvent: do not queue a packet */
+    HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
+    tt::Ref e;
+    if (ev) e = tt::handle(ev, TT_OBJ_EVENT);
     ov->InternalHigh = bytes;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
     syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
-    bool no_port = (uintptr_t)ov->hEvent & 1;   /* the low bit of hEvent: do not queue a packet */
-    HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
-    if (ev) {
-        tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
-        if (e) tt_event_set(e.get());
-    }
+    if (e) tt_event_set(e.get());
     if (o && o->port && !no_port && !(sync_success && (o->port_flags & 1))) tt_iocp_post(o->port, o->port_key, ov, status, bytes);
 }
 

@@ -524,6 +524,37 @@ static void test_close_after_completion(void)
     CHECK(CreateFileW(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
 }
 
+/* Once an operation is seen complete, the program may reuse its OVERLAPPED: the completion has
+ * read everything it needs from it (bug: the event was taken from ov->hEvent after Internal was
+ * written; test_cancelio_thread reuses its static OVERLAPPED with a new event right after the
+ * first round's read completed, and the late completion set the second round's event) */
+static void test_event_after_result(void)
+{
+    HANDLE srv, cli;
+    make_pair("evafter", &srv, &cli);
+    int bad = 0, i;
+    for (i = 0; i < 500 && !bad; i++) {
+        static OVERLAPPED o; char c; DWORD n;
+        memset(&o, 0, sizeof o);
+        HANDLE ev1 = CreateEventW(NULL, TRUE, FALSE, NULL), ev2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        o.hEvent = ev1;
+        if (ReadFile(srv, &c, 1, &n, &o) || GetLastError() != ERROR_IO_PENDING) { bad = 3; CloseHandle(ev1); CloseHandle(ev2); break; }
+        CancelIoEx(srv, &o);
+        DWORD t0 = GetTickCount();
+        while (!HasOverlappedIoCompleted((volatile OVERLAPPED *)&o) && GetTickCount() - t0 < 2000) YieldProcessor();   /* see it at once */
+        DWORD st = (DWORD)o.Internal;
+        o.hEvent = ev2;   /* the OVERLAPPED is the program's again */
+        Sleep(1);
+        if (WaitForSingleObject(ev2, 0) != WAIT_TIMEOUT) bad = 1;
+        else if (st != STATUS_CANCELLED || WaitForSingleObject(ev1, 0) != WAIT_OBJECT_0) bad = 2;
+        CloseHandle(ev1); CloseHandle(ev2);
+    }
+    if (bad) printf("event after result (round %d): %s\n", i, bad == 1 ? "the completion set the event of the reused OVERLAPPED" :
+                    bad == 2 ? "the cancelled read did not end with STATUS_CANCELLED and its event" : "setup failed");
+    CHECK(!bad);
+    CloseHandle(cli); CloseHandle(srv);
+}
+
 /* ---- the Windows pipe model (src/pipe.cpp) ---- */
 static void pname(WCHAR *out, const WCHAR *tag) { wsprintfW(out, L"\\\\.\\pipe\\titania_%s_%lu", tag, GetCurrentProcessId()); }
 static HANDLE client_of(const WCHAR *name) { return CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL); }
@@ -1143,6 +1174,7 @@ int main(int argc, char **argv)
     printf("disconnect_reuse\n"); test_disconnect_reuse();
     printf("connect_then_read\n"); test_connect_then_read();
     printf("close_after_completion\n"); test_close_after_completion();
+    printf("event_after_result\n"); test_event_after_result();
     printf("message_reads\n"); test_message_reads();
     printf("instances\n"); test_instances();
     printf("states\n"); test_states();
