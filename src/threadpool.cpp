@@ -37,41 +37,43 @@ struct item_owner {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
     int queued = 0, running = 0;
+    int waiting = 0;                                          /* wait objects: the thread waiting for the handle (no callback) */
     struct cleanup_group *group = nullptr;
     HMODULE race_dll = nullptr;
     void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
     void *cb = nullptr, *ctx = nullptr;
     int kind = 0;                                             /* 'W'ork, 'T'imer, 'A'wait, 'S'imple */
-    bool closed = false;                                      /* closed from its own callback: freed when idle */
+    bool closed = false;                                      /* closed while callbacks were outstanding: freed when idle */
     void (*destroy)(item_owner *) = nullptr;                  /* frees the object (Close*) */
     void (*free_legacy)(void *) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
     HANDLE done_event = nullptr;                              /* signalled when a deferred close frees it */
 };
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
 __thread item_owner *tp_current;
-void owner_done(item_owner *o, bool was_running)
+enum { DONE_QUEUED, DONE_RUNNING, DONE_WAITING };
+void owner_done(item_owner *o, int what)
 {
     pthread_mutex_lock(&o->lock);
-    if (was_running) o->running--; else o->queued--;
-    bool idle = !o->queued && !o->running, reap = idle && o->closed;
+    if (what == DONE_RUNNING) o->running--; else if (what == DONE_WAITING) o->waiting--; else o->queued--;
+    bool idle = !o->queued && !o->running && !o->waiting, reap = idle && o->closed;
     if (idle && !reap) pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
     pthread_mutex_unlock(&o->lock);
     if (reap) o->destroy(o);
 }
-/* Close* called from one of the object's own callbacks: waiting for the callbacks would wait for the
- * caller, so the object is freed when the last outstanding callback returns (Windows frees it
- * asynchronously). false: not inside its callback, the caller waits and frees. */
-bool close_from_callback(item_owner *o)
+/* Close* (CloseThreadpoolWork/Timer/Wait, DeleteTimerQueueTimer, UnregisterWait): Windows does not
+ * wait. The object is freed now when nothing is outstanding, otherwise when its last queued or running
+ * callback returns (also when the closer is that callback). *others: callbacks outstanding besides the
+ * caller's own. Returns true when it was freed now. */
+bool close_async(item_owner *o, int *others = nullptr)
 {
-    if (tp_current != o) return false;
     pthread_mutex_lock(&o->lock);
     o->closed = true;
-    bool idle = !o->queued && !o->running;   /* DisassociateCurrentThreadFromCallback ran */
+    bool idle = !o->queued && !o->running && !o->waiting;
+    if (others) *others = o->queued + o->running - (tp_current == o ? 1 : 0);
     pthread_mutex_unlock(&o->lock);
     if (idle) o->destroy(o);
-    return true;
+    return idle;
 }
-
 /* ---- the work queue and workers ---- */
 struct job { item_owner *owner; void *arg; };
 pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -108,7 +110,7 @@ DWORD WINAPI worker_main(void *)
         o->run(o, &in, j.arg);
         tp_current = nullptr;
         run_instance_actions(in);
-        if (!in.disassociated) owner_done(o, true);
+        if (!in.disassociated) owner_done(o, DONE_RUNNING);
         pthread_mutex_lock(&q_lock);
     }
 }
@@ -145,7 +147,7 @@ void wait_idle(item_owner *o, bool cancel)
 {
     if (cancel) cancel_queued(o);
     pthread_mutex_lock(&o->lock);
-    while (o->queued || o->running) pthread_cond_wait(&o->idle, &o->lock);
+    while (o->queued || o->running || o->waiting) pthread_cond_wait(&o->idle, &o->lock);
     pthread_mutex_unlock(&o->lock);
 }
 
@@ -256,12 +258,21 @@ DWORD WINAPI wait_thread(void *p)
     if (current) w->armed = false;   /* a wait fires once per SetThreadpoolWait */
     pthread_mutex_unlock(&w->lock);
     if (current && r != WAIT_OBJECT_0) submit(&w->owner, (void *)(uintptr_t)(r == WAIT_OBJECT_0 + 1 ? 0 /* WAIT_OBJECT_0 */ : 0x102 /* WAIT_TIMEOUT */));
-    owner_done(&w->owner, true);     /* the waiter thread itself counted as running */
+    owner_done(&w->owner, DONE_WAITING);   /* the waiter thread itself */
     free(a);
     return 0;
 }
 
 } // namespace
+
+/* the blocking close: CloseThreadpoolCleanupGroupMembers, DeleteTimerQueueTimer/UnregisterWaitEx with
+ * INVALID_HANDLE_VALUE (from the object's own callback it cannot wait for itself: freed afterwards) */
+static void close_wait(item_owner *o)
+{
+    if (tp_current == o) { close_async(o); return; }
+    wait_idle(o, false);
+    o->destroy(o);
+}
 
 /* ------------------------------------------------------------------ work */
 
@@ -287,12 +298,9 @@ static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx
 }
 static WINAPI void tt_SubmitThreadpoolWork(item_owner *w) { if (w) submit(w, nullptr); }
 static WINAPI void tt_WaitForThreadpoolWorkCallbacks(item_owner *w, BOOL cancel) { if (w) wait_idle(w, cancel); }
-static WINAPI void tt_CloseThreadpoolWork(item_owner *w)
-{
-    if (!w || close_from_callback(w)) return;
-    wait_idle(w, FALSE);   /* Windows releases it once outstanding callbacks finish */
-    destroy_work(w);
-}
+/* asynchronous, as on Windows (bug: it waited for the outstanding callbacks): queued callbacks still
+ * run, the object goes after the last one */
+static WINAPI void tt_CloseThreadpoolWork(item_owner *w) { if (w) close_async(w); }
 static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -375,15 +383,14 @@ static WINAPI void tt_WaitForThreadpoolTimerCallbacks(tp_timer *t, BOOL cancel)
     if (cancel) timer_arm(&t->entry, 0, 0, false);
     wait_idle(&t->owner, cancel);
 }
-static WINAPI void tt_CloseThreadpoolTimer(tp_timer *t)
+/* stops the timer; frees it now or after its outstanding callbacks (asynchronous, as on Windows) */
+static void close_timer_async(tp_timer *t, int *others)
 {
-    if (!t) return;
     timer_arm(&t->entry, 0, 0, false);
     timer_forget(&t->entry);
-    if (close_from_callback(&t->owner)) return;
-    wait_idle(&t->owner, FALSE);
-    destroy_timer(&t->owner);
+    close_async(&t->owner, others);
 }
+static WINAPI void tt_CloseThreadpoolTimer(tp_timer *t) { if (t) close_timer_async(t, nullptr); }
 
 /* ------------------------------------------------------------------ waits */
 
@@ -432,9 +439,9 @@ static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *
     w->handle = h; w->timeout = ms; w->armed = true;
     wait_arg *a = (wait_arg *)malloc(sizeof *a); a->w = w; a->generation = w->generation;
     pthread_mutex_unlock(&w->lock);
-    pthread_mutex_lock(&w->owner.lock); w->owner.running++; pthread_mutex_unlock(&w->owner.lock);
+    pthread_mutex_lock(&w->owner.lock); w->owner.waiting++; pthread_mutex_unlock(&w->owner.lock);
     HANDLE th = ct(nullptr, 0, wait_thread, a, 0, nullptr);
-    if (th) ch(th); else { free(a); owner_done(&w->owner, true); }
+    if (th) ch(th); else { free(a); owner_done(&w->owner, DONE_WAITING); }
 }
 static WINAPI BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t *timeout, void *reserved)
 {
@@ -449,15 +456,10 @@ static WINAPI void tt_WaitForThreadpoolWaitCallbacks(wait_state *w, BOOL cancel)
     if (cancel) wait_disarm(w);
     wait_idle(&w->owner, cancel);
 }
-static WINAPI void tt_CloseThreadpoolWait(wait_state *w)
-{
-    if (!w) return;
-    bool inside = tp_current == &w->owner;
-    wait_disarm(w, !inside);
-    if (inside) { close_from_callback(&w->owner); return; }
-    wait_idle(&w->owner, FALSE);
-    destroy_wait(&w->owner);
-}
+/* asynchronous, as on Windows: the waiter thread is told to stop, the object goes once it and the
+ * outstanding callbacks are done */
+static void close_wait_async(wait_state *w, int *others) { wait_disarm(w, false); close_async(&w->owner, others); }
+static WINAPI void tt_CloseThreadpoolWait(wait_state *w) { if (w) close_wait_async(w, nullptr); }
 
 /* ------------------------------------------------------------------ pools and cleanup groups */
 
@@ -479,9 +481,10 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         pthread_mutex_unlock(&g->lock);
         o->group = nullptr;
         switch (o->kind) {
-        case 'W': if (cancel) cancel_queued(o); tt_CloseThreadpoolWork(o); break;
-        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); if (cancel) cancel_queued(o); tt_CloseThreadpoolTimer(t); break; }
-        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); if (cancel) cancel_queued(o); tt_CloseThreadpoolWait(w); break; }
+        /* this one waits for the callbacks (bug fix kept: only the Close* functions are asynchronous) */
+        case 'W': if (cancel) cancel_queued(o); close_wait(o); break;
+        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) cancel_queued(o); close_wait(o); break; }
+        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_disarm(w, false); if (cancel) cancel_queued(o); close_wait(o); break; }
         default: break;
         }
     }
@@ -491,16 +494,42 @@ static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g) { delete g; 
 /* ------------------------------------------------------------------ legacy timer queues and registered waits */
 
 typedef void (WINAPI *WAITORTIMER)(void *, BOOLEAN);
-struct legacy_timer { tp_timer *tp; WAITORTIMER cb; void *ctx; };
+/* a timer queue: its timers, so DeleteTimerQueueEx deletes them (bug: they kept firing, with contexts
+ * the program had freed); NULL is the default queue */
+struct timer_queue {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::deque<struct legacy_timer *> timers;
+    bool deleting = false;
+    HANDLE done = nullptr;   /* DeleteTimerQueueEx's event: set when the last timer is gone */
+};
+struct legacy_timer { tp_timer *tp; WAITORTIMER cb; void *ctx; timer_queue *q; };
+static timer_queue default_queue;
 static void WINAPI legacy_timer_cb(instance *in, void *ctx, tp_timer *t) { (void)in; (void)t; legacy_timer *l = (legacy_timer *)ctx; l->cb(l->ctx, TRUE); }
-static WINAPI HANDLE tt_CreateTimerQueue(void) { return (HANDLE)new int(0); }
+/* the timer's pool object is gone: out of its queue; a queue being deleted goes with its last timer */
+static void legacy_timer_free(void *p)
+{
+    legacy_timer *l = (legacy_timer *)p;
+    timer_queue *q = l->q;
+    pthread_mutex_lock(&q->lock);
+    for (auto it = q->timers.begin(); it != q->timers.end(); ++it) if (*it == l) { q->timers.erase(it); break; }
+    delete l;
+    bool last = q->deleting && q->timers.empty();
+    HANDLE done = q->done;
+    pthread_mutex_unlock(&q->lock);
+    if (!last) return;
+    delete q;
+    if (done) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(done); }
+}
+static WINAPI HANDLE tt_CreateTimerQueue(void) { return (HANDLE)new timer_queue(); }
 static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIMER cb, void *ctx, DWORD due, DWORD period, ULONG flags)
 {
-    (void)queue; (void)flags;
+    (void)flags;
     if (!out || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    legacy_timer *l = new legacy_timer{ nullptr, cb, ctx };
+    timer_queue *q = queue ? (timer_queue *)queue : &default_queue;
+    legacy_timer *l = new legacy_timer{ nullptr, cb, ctx, q };
     l->tp = tt_CreateThreadpoolTimer(legacy_timer_cb, l, nullptr);
-    l->tp->owner.legacy = l; l->tp->owner.free_legacy = [](void *p) { delete (legacy_timer *)p; };
+    l->tp->owner.legacy = l; l->tp->owner.free_legacy = legacy_timer_free;
+    pthread_mutex_lock(&q->lock); q->timers.push_back(l); pthread_mutex_unlock(&q->lock);
     int64_t rel = -(int64_t)due * 10000;
     tt_SetThreadpoolTimer(l->tp, &rel, period, 0);
     *out = (HANDLE)l;
@@ -510,30 +539,65 @@ static WINAPI BOOL tt_ChangeTimerQueueTimer(HANDLE queue, HANDLE timer, ULONG du
 {
     (void)queue;
     legacy_timer *l = (legacy_timer *)timer;
-    if (!l) return FALSE;
+    if (!l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int64_t rel = -(int64_t)due * 10000;
     tt_SetThreadpoolTimer(l->tp, &rel, period, 0);
     return TRUE;
 }
+/* completion INVALID_HANDLE_VALUE: wait for a running callback, TRUE. Otherwise asynchronous, as on
+ * Windows (bug: it blocked until a running callback returned, from any thread): TRUE when the timer
+ * is gone at once, else FALSE with ERROR_IO_PENDING and the timer goes (and the event is set) when
+ * its callback returns */
 static WINAPI BOOL tt_DeleteTimerQueueTimer(HANDLE queue, HANDLE timer, HANDLE completion)
 {
     (void)queue;
     legacy_timer *l = (legacy_timer *)timer;
-    if (!l) return FALSE;
-    if (tp_current == &l->tp->owner) {   /* from its own callback: freed (and the event set) when the callback returns */
-        if (completion != (HANDLE)(LONG_PTR)-1) l->tp->owner.done_event = completion;
-        tt_CloseThreadpoolTimer(l->tp);
-        tt_set_last_error(997 /* ERROR_IO_PENDING */);
-        return FALSE;
+    if (!l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tp_timer *t = l->tp;
+    if (completion == (HANDLE)(LONG_PTR)-1 && tp_current != &t->owner) {
+        timer_arm(&t->entry, 0, 0, false);
+        timer_forget(&t->entry);
+        close_wait(&t->owner);
+        return TRUE;
     }
-    tt_CloseThreadpoolTimer(l->tp);   /* waits for running callbacks, frees l */
-    if (completion && completion != (HANDLE)(LONG_PTR)-1) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+    if (completion != (HANDLE)(LONG_PTR)-1) t->owner.done_event = completion;
+    pthread_mutex_lock(&t->owner.lock);
+    bool busy = t->owner.queued || t->owner.running;
+    pthread_mutex_unlock(&t->owner.lock);
+    close_timer_async(t, nullptr);   /* may free l and t */
+    if (busy) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     return TRUE;
 }
+/* deletes the queue's timers; INVALID_HANDLE_VALUE waits for their callbacks. Otherwise TRUE when all
+ * are gone at once, else FALSE with ERROR_IO_PENDING (the event is set when the last one goes) */
 static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
 {
-    delete (int *)queue;
-    if (completion && completion != (HANDLE)(LONG_PTR)-1) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+    if (!queue) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    timer_queue *q = (timer_queue *)queue;
+    bool wait = completion == (HANDLE)(LONG_PTR)-1;
+    pthread_mutex_lock(&q->lock);
+    std::deque<legacy_timer *> ts = q->timers;
+    q->deleting = true; q->done = wait ? nullptr : completion;
+    bool empty = ts.empty();
+    pthread_mutex_unlock(&q->lock);
+    if (empty) {
+        delete q;
+        if (completion && !wait) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+        return TRUE;
+    }
+    if (wait) {
+        HANDLE ev = k32<CreateEventW_fn>("CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+        pthread_mutex_lock(&q->lock); q->done = ev; pthread_mutex_unlock(&q->lock);
+        for (legacy_timer *l : ts) tt_DeleteTimerQueueTimer(queue, (HANDLE)l, nullptr);
+        static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
+        wmo(1, &ev, FALSE, INFINITE);
+        static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+        ch(ev);
+        return TRUE;
+    }
+    bool pending = false;
+    for (legacy_timer *l : ts) if (!tt_DeleteTimerQueueTimer(queue, (HANDLE)l, nullptr)) pending = true;   /* the last one may free q */
+    if (pending) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_DeleteTimerQueue(HANDLE queue) { return tt_DeleteTimerQueueEx(queue, nullptr); }
@@ -560,18 +624,25 @@ static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORT
     *out = (HANDLE)l;
     return TRUE;
 }
+/* completion INVALID_HANDLE_VALUE: waits for a running callback. Otherwise asynchronous, as on Windows
+ * (bug: it blocked until a running callback returned): FALSE with ERROR_IO_PENDING while a callback of
+ * another thread is outstanding, the wait goes (and the event is set) when it returns. From its own
+ * callback it succeeds. */
 static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
 {
     legacy_wait *l = (legacy_wait *)wait;
-    if (!l) return FALSE;
+    if (!l) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     __atomic_store_n(&l->unregistered, true, __ATOMIC_RELEASE);
-    if (tp_current == &l->w->owner) {   /* from its own callback: freed (and the event set) when the callback returns */
-        if (completion != (HANDLE)(LONG_PTR)-1) l->w->owner.done_event = completion;
-        tt_CloseThreadpoolWait(l->w);
+    wait_state *w = l->w;
+    if (completion == (HANDLE)(LONG_PTR)-1 && tp_current != &w->owner) {
+        wait_disarm(w, false);
+        close_wait(&w->owner);
         return TRUE;
     }
-    tt_CloseThreadpoolWait(l->w);   /* waits for running callbacks, frees l */
-    if (completion && completion != (HANDLE)(LONG_PTR)-1) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+    if (completion != (HANDLE)(LONG_PTR)-1) w->owner.done_event = completion;
+    int others = 0;
+    close_wait_async(w, &others);   /* may free l and w */
+    if (others > 0) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_UnregisterWait(HANDLE wait) { return tt_UnregisterWaitEx(wait, nullptr); }

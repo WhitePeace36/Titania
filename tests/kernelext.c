@@ -65,6 +65,112 @@ static void test_tp_close_from_callback(void)
     CloseHandle(ev);
 }
 
+/* closing pool objects and legacy timers/waits from another thread while a callback runs: Windows
+ * does not wait (bug: Close*, DeleteTimerQueueTimer(.., NULL) and UnregisterWait blocked until the
+ * callback returned). DeleteTimerQueueTimer/UnregisterWait fail with ERROR_IO_PENDING and the object
+ * goes (the event is set) when the callback returns; INVALID_HANDLE_VALUE waits. */
+static HANDLE slow_started; static volatile LONG slow_running, slow_calls;
+static void slow_body(void) { InterlockedIncrement(&slow_calls); slow_running = 1; SetEvent(slow_started); Sleep(400); slow_running = 0; }
+static void CALLBACK slow_legacy(void *ctx, BOOLEAN fired) { (void)ctx; (void)fired; slow_body(); }
+static void CALLBACK slow_work(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)c; (void)w; slow_body(); }
+static void CALLBACK slow_timer(PTP_CALLBACK_INSTANCE i, void *c, PTP_TIMER t) { (void)i; (void)c; (void)t; slow_body(); }
+static void CALLBACK slow_wait(PTP_CALLBACK_INSTANCE i, void *c, PTP_WAIT w, TP_WAIT_RESULT r) { (void)i; (void)c; (void)w; (void)r; slow_body(); }
+static void test_tp_close_async(void)
+{
+    slow_started = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE q = CreateTimerQueue(), t, done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD t0;
+    /* DeleteTimerQueueTimer(NULL event) while the callback runs */
+    CHECK(CreateTimerQueueTimer(&t, q, slow_legacy, NULL, 0, 0, 0));
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    t0 = GetTickCount(); SetLastError(0);
+    CHECK(!DeleteTimerQueueTimer(q, t, NULL) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetTickCount() - t0 < 200 && slow_running);
+    while (slow_running) Sleep(10);
+    /* with an event: set when the callback has returned */
+    CHECK(CreateTimerQueueTimer(&t, q, slow_legacy, NULL, 0, 0, 0));
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    SetLastError(0);
+    CHECK(!DeleteTimerQueueTimer(q, t, done) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(done, 0) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(done, 3000) == WAIT_OBJECT_0 && !slow_running);
+    ResetEvent(done);
+    /* INVALID_HANDLE_VALUE: waits for the callback */
+    CHECK(CreateTimerQueueTimer(&t, q, slow_legacy, NULL, 0, 0, 0));
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    CHECK(DeleteTimerQueueTimer(q, t, INVALID_HANDLE_VALUE) && !slow_running);
+    /* a timer that never fired goes at once */
+    CHECK(CreateTimerQueueTimer(&t, q, slow_legacy, NULL, 100000, 0, 0));
+    SetLastError(0xdeadbeef);
+    CHECK(DeleteTimerQueueTimer(q, t, done) && GetLastError() == 0xdeadbeef && WaitForSingleObject(done, 0) == WAIT_OBJECT_0);
+    ResetEvent(done);
+    CHECK(CreateTimerQueueTimer(&t, q, slow_legacy, NULL, 100000, 0, 0));
+    CHECK(DeleteTimerQueueTimer(q, t, NULL));
+    SetLastError(0); CHECK(!DeleteTimerQueueTimer(q, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE));
+    /* DeleteTimerQueueEx deletes the queue's timers (bug: they kept firing) */
+    q = CreateTimerQueue();
+    LONG before = slow_calls;
+    CHECK(CreateTimerQueueTimer(&t, q, slow_legacy, NULL, 300, 0, 0));
+    CHECK(DeleteTimerQueueEx(q, done));
+    CHECK(WaitForSingleObject(done, 1000) == WAIT_OBJECT_0);
+    Sleep(500);
+    CHECK(slow_calls == before);
+    ResetEvent(done);
+    q = CreateTimerQueue();
+    CHECK(CreateTimerQueueTimer(&t, q, slow_legacy, NULL, 0, 0, 0));
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    SetLastError(0);
+    CHECK(!DeleteTimerQueueEx(q, done) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(done, 3000) == WAIT_OBJECT_0 && !slow_running);
+    SetLastError(0); CHECK(!DeleteTimerQueueEx(NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* UnregisterWait while the callback runs: ERROR_IO_PENDING at once; an idle wait: TRUE */
+    HANDLE ev = CreateEventW(NULL, FALSE, TRUE, NULL), rw;
+    CHECK(RegisterWaitForSingleObject(&rw, ev, slow_legacy, NULL, INFINITE, WT_EXECUTEONLYONCE));
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    t0 = GetTickCount(); SetLastError(0);
+    CHECK(!UnregisterWait(rw) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetTickCount() - t0 < 200 && slow_running);
+    while (slow_running) Sleep(10);
+    CHECK(RegisterWaitForSingleObject(&rw, ev, slow_legacy, NULL, INFINITE, 0));   /* ev is not signaled now */
+    CHECK(UnregisterWait(rw));
+    SetEvent(ev);
+    CHECK(RegisterWaitForSingleObject(&rw, ev, slow_legacy, NULL, INFINITE, WT_EXECUTEONLYONCE));
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    CHECK(UnregisterWaitEx(rw, INVALID_HANDLE_VALUE) && !slow_running);
+    SetLastError(0); CHECK(!UnregisterWait(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* CloseThreadpoolWork/Timer/Wait return while the callback still runs */
+    PTP_WORK w = CreateThreadpoolWork(slow_work, NULL, NULL);
+    SubmitThreadpoolWork(w);
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    t0 = GetTickCount(); CloseThreadpoolWork(w);
+    CHECK(GetTickCount() - t0 < 200 && slow_running);
+    while (slow_running) Sleep(10);
+    PTP_TIMER pt = CreateThreadpoolTimer(slow_timer, NULL, NULL);
+    FILETIME now = { 0, 0 }; SetThreadpoolTimer(pt, &now, 0, 0);
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    t0 = GetTickCount(); CloseThreadpoolTimer(pt);
+    CHECK(GetTickCount() - t0 < 200 && slow_running);
+    while (slow_running) Sleep(10);
+    SetEvent(ev);
+    PTP_WAIT pw = CreateThreadpoolWait(slow_wait, NULL, NULL);
+    SetThreadpoolWait(pw, ev, NULL);
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    t0 = GetTickCount(); CloseThreadpoolWait(pw);
+    CHECK(GetTickCount() - t0 < 200 && slow_running);
+    while (slow_running) Sleep(10);
+    /* a work object closed with callbacks still queued: they run, then it goes */
+    LONG c0 = slow_calls;
+    w = CreateThreadpoolWork(slow_work, NULL, NULL);
+    SubmitThreadpoolWork(w); SubmitThreadpoolWork(w);
+    CloseThreadpoolWork(w);
+    Sleep(1200);
+    CHECK(slow_calls == c0 + 2 && !slow_running);
+    CloseHandle(ev); CloseHandle(done); CloseHandle(slow_started);
+}
+
 static int cmpw(const WCHAR *loc, DWORD flags, const WCHAR *a, const WCHAR *b) { return CompareStringEx(loc, flags, a, -1, b, -1, NULL, NULL, 0); }
 static unsigned rnd_state = 12345;
 static unsigned rnd(void) { rnd_state = rnd_state * 1103515245u + 12345u; return (rnd_state >> 16) & 0x7fff; }
@@ -527,6 +633,7 @@ int main(int argc, char **argv)
     Sleep(100);
     CHECK(DeleteTimerQueueTimer(NULL, qt, INVALID_HANDLE_VALUE) && timerq_count == 1);
     test_tp_close_from_callback();
+    test_tp_close_async();
 
     /* CRT directory enumeration, links */
     CreateDirectoryA("ke_dir", NULL);
