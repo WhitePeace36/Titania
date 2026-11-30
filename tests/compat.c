@@ -101,6 +101,116 @@ static void test_actctx(void)
     CHECK(CreateActCtxW(&ac) == INVALID_HANDLE_VALUE);
 }
 
+/* QueryActCtxSettingsW: <windowsSettings> of a context's manifest (cases from Wine's kernel32 actctx
+ * tests, which record Windows' results) */
+static HANDLE settings_ctx(const char *xml)
+{
+    char dir[MAX_PATH], path[MAX_PATH + 32];
+    GetTempPathA(MAX_PATH, dir);
+    snprintf(path, sizeof path, "%stt_settings_%lu.manifest", dir, GetCurrentProcessId());
+    FILE *f = fopen(path, "wb"); fputs(xml, f); fclose(f);
+    ACTCTXA ac = { sizeof ac };
+    ac.lpSource = path;
+    HANDLE h = CreateActCtxA(&ac);
+    DeleteFileA(path);
+    return h;
+}
+static void test_actctx_settings(void)
+{
+    static const char m1[] =
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+        "<assemblyIdentity version=\"1.0.0.0\" name=\"Titania.Test\" type=\"win32\"></assemblyIdentity>"
+        "<application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>"
+        "<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware>"
+        "<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</dpiAwareness>"
+        "</windowsSettings></application></assembly>";
+    static const char m2[] =   /* prefixed namespaces */
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+        "<application xmlns=\"urn:schemas-microsoft-com:asm.v3\" xmlns:ws05=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\""
+        " xmlns:ws16=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\"><windowsSettings>"
+        "<ws05:disableTheming>true</ws05:disableTheming><ws05:dpiAware>True/PM</ws05:dpiAware>"
+        "<ws16:longPathAware>true</ws16:longPathAware></windowsSettings></application></assembly>";
+    static const char m3[] =   /* broken: the asmv3 prefix is never declared -> nothing found */
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><asmv3:application>"
+        "<asmv3:windowsSettings xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\"><dpiAware>true</dpiAware>"
+        "</asmv3:windowsSettings></asmv3:application></assembly>";
+    static const char m4[] =   /* only the first application element with content is looked at */
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><application/>"
+        "<application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>"
+        "<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware></windowsSettings></application>"
+        "<application/><application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>"
+        "<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</dpiAwareness></windowsSettings></application>"
+        "</assembly>";
+    static const WCHAR ns05[] = L"http://schemas.microsoft.com/SMI/2005/WindowsSettings";
+    static const WCHAR ns16[] = L"http://schemas.microsoft.com/SMI/2016/WindowsSettings";
+    WCHAR buf[80]; SIZE_T size;
+    HANDLE h = settings_ctx(m1);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(1, h, NULL, L"dpiAware", buf, 80, &size) && GetLastError() == ERROR_INVALID_PARAMETER);   /* flags */
+    SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, L"dummy", L"dpiAware", buf, 80, &size) && GetLastError() == ERROR_INVALID_PARAMETER);   /* unknown namespace */
+    SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, NULL, NULL, buf, 80, &size) && GetLastError() == ERROR_INVALID_PARAMETER);   /* no name */
+    SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, (HANDLE)(ULONG_PTR)0x1234, NULL, L"dpiAware", buf, 80, &size) && GetLastError() == ERROR_INVALID_PARAMETER);   /* bad handle */
+    size = 0xdead; memset(buf, 0xcc, sizeof buf);
+    CHECK(QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 80, &size) && !wcscmp(buf, L"true") && size == 5);   /* 2005 namespace by default */
+    size = 0xdead; memset(buf, 0xcc, sizeof buf); SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, NULL, L"dummy", buf, 80, &size) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND && buf[0] == 0xcccc);
+    size = 0xdead; memset(buf, 0xcc, sizeof buf);
+    CHECK(QueryActCtxSettingsW(0, h, ns05, L"dpiAware", buf, 5, &size) && !wcscmp(buf, L"true") && size == 5);
+    memset(buf, 0xcc, sizeof buf); SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, ns16, L"dpiAware", buf, 5, &size) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND && buf[0] == 0xcccc);   /* other namespace */
+    memset(buf, 0xcc, sizeof buf); SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, NULL, L"dpiAwareness", buf, 5, &size) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND && buf[0] == 0xcccc);
+    size = 0xdead; memset(buf, 0xcc, sizeof buf);
+    CHECK(QueryActCtxSettingsW(0, h, ns16, L"dpiAwareness", buf, 5, &size) && !wcscmp(buf, L"true") && size == 5);
+    size = 0xdead; memset(buf, 0xcc, sizeof buf);
+    CHECK(QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 4, &size) && !wcscmp(buf, L"true") && size == 5);   /* Windows: the string's length is enough */
+    size = 0xdead; memset(buf, 0xcc, sizeof buf); SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 3, &size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && buf[0] == 0xcccc && size == 5);
+    size = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, NULL, L"dpiAware", NULL, 0, &size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size == 5);   /* size query */
+    CHECK(QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 80, NULL) && !wcscmp(buf, L"true"));   /* no length wanted */
+    ReleaseActCtx(h);
+    h = settings_ctx(m2);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CHECK(QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 80, &size) && !wcscmp(buf, L"True/PM") && size == 8);   /* value as written */
+    CHECK(QueryActCtxSettingsW(0, h, ns16, L"longPathAware", buf, 80, &size) && !wcscmp(buf, L"true"));
+    ReleaseActCtx(h);
+    h = settings_ctx(m3);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 80, &size) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+    ReleaseActCtx(h);
+    h = settings_ctx(m4);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CHECK(QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 80, &size));
+    SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, h, ns16, L"dpiAwareness", buf, 80, &size) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+    ReleaseActCtx(h);
+    /* not XML at all: nothing to find */
+    h = settings_ctx("this is not a manifest");
+    if (h != INVALID_HANDLE_VALUE) {
+        SetLastError(0xdeadbeef);
+        CHECK(!QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 80, &size) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        ReleaseActCtx(h);
+    }
+    /* the process default context: compat.exe has no manifest */
+    SetLastError(0xdeadbeef);
+    CHECK(!QueryActCtxSettingsW(0, NULL, NULL, L"dpiAware", buf, 80, &size) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+    /* a context made from a PE file without a manifest resource */
+    WCHAR exe[MAX_PATH]; GetModuleFileNameW(NULL, exe, MAX_PATH);
+    ACTCTXW ac = { sizeof ac }; ac.lpSource = exe;
+    h = CreateActCtxW(&ac);
+    if (h != INVALID_HANDLE_VALUE) {
+        SetLastError(0xdeadbeef);
+        CHECK(!QueryActCtxSettingsW(0, h, NULL, L"dpiAware", buf, 80, &size) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        ReleaseActCtx(h);
+    }
+}
+
 static void test_mmio(void)
 {
     /* write a WAV into a growable memory file, read it back with chunk navigation */
@@ -556,6 +666,7 @@ int main(void)
     test_atoms();
     test_ini();
     test_actctx();
+    test_actctx_settings();
     test_mmio();
     test_normalize();
     test_topology();
