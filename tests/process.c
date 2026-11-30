@@ -203,6 +203,53 @@ int wmain(int argc, wchar_t **argv)
         CHECK(ExpandEnvironmentStringsW(L"%TT_NOPE%TT_EXPAND%", wb, 64) == 20 && !wcscmp(wb, L"%TT_NOPE%TT_EXPAND%"));
         SetEnvironmentVariableA("TT_EXPAND", NULL);
     }
+    /* bug: a buffer too small got nothing at all and the A function returned the plain size. Windows
+     * (Wine's kernel32/tests/environ.c tables): the W function copies what fits (a variable's value
+     * whole or not at all, a NUL right after it or where it would start) and returns the size needed;
+     * the A function needs one byte more than the result, writes only a NUL and returns size + 1
+     * when that is missing. The last error stays. */
+    {
+        static const struct { const WCHAR *in, *out; int count, ret; } tw[] = {
+            { L"Long long value", L"abcdefghijklmnopqrstuv", 0, 16 }, { L"Long long value", L"abcdefghijklmnopqrstuv", 1, 16 },
+            { L"Long long value", L"Lbcdefghijklmnopqrstuv", 2, 16 }, { L"Long long value", L"Long long valuopqrstuv", 15, 16 },
+            { L"Long long value", L"Long long value", 16, 16 }, { L"Long long value", L"Long long value", 17, 16 },
+            { L"%TVAR% long long", L"abcdefghijklmnopqrstuv", 0, 15 }, { L"%TVAR% long long", L"", 1, 15 },
+            { L"%TVAR% long long", L"", 4, 15 }, { L"%TVAR% long long", L"WINE", 5, 15 },
+            { L"%TVAR% long long", L"WINE fghijklmnopqrstuv", 6, 15 }, { L"%TVAR% long long", L"WINE long long", 15, 15 },
+            { L"%TVAR%%TVAR% long", L"WINE", 8, 14 }, { L"%TVAR%%TVAR% long", L"WINEWINE", 9, 14 },
+            { L"%TVAR%%TVAR% long", L"WINEWINE jklmnopqrstuv", 10, 14 }, { L"%TVAR% %TVAR% long", L"WINE ", 9, 15 },
+            { L"%TVAR% %TVAR% long", L"WINE WINE lonnopqrstuv", 14, 15 }, { L"%TVAR2% long long", L"%bcdefghijklmnopqrstuv", 2, 18 },
+            { L"%TVAR2% long long", L"%TVAR2ghijklmnopqrstuv", 7, 18 }, { L"%TVAR2% long long", L"%TVAR2% ijklmnopqrstuv", 9, 18 },
+            { L"%TVAR2% long long", L"%TVAR2% long long", 18, 18 }, { L"%TVAR long long", L"%Tcdefghijklmnopqrstuv", 3, 16 },
+            { L"%TVAR long long", L"%TVAR long long", 16, 16 },
+        };
+        static const struct { const char *in, *out; int count, ret; } ta[] = {
+            { "Long long value", "", 0, 17 }, { "Long long value", "", 2, 17 }, { "Long long value", "", 16, 17 },
+            { "Long long value", "Long long value", 17, 16 }, { "%TVAR% long long", "", 5, 16 }, { "%TVAR% long long", "", 15, 16 },
+            { "%TVAR% long long", "WINE long long", 16, 15 }, { "%TVAR%%TVAR% long", "", 14, 15 }, { "%TVAR%%TVAR% long", "WINEWINE long", 15, 14 },
+            { "%TVAR2% long long", "", 18, 19 }, { "%TVAR2% long long", "%TVAR2% long long", 19, 18 },
+            { "%TVAR long long", "", 16, 17 }, { "%TVAR long long", "%TVAR long long", 17, 16 },
+        };
+        WCHAR wb[64]; char ab[64];
+        SetEnvironmentVariableA("TVAR", "WINE");
+        SetEnvironmentVariableA("TVAR2", NULL);
+        SetLastError(0xdeadbeef);
+        CHECK(ExpandEnvironmentStringsW(L"Long long value", NULL, 0) == 16 && GetLastError() == 0xdeadbeef);
+        for (int i = 0; i < (int)(sizeof tw / sizeof tw[0]); i++) {
+            wcscpy(wb, L"abcdefghijklmnopqrstuv");
+            SetLastError(0xdeadbeef);
+            DWORD r = ExpandEnvironmentStringsW(tw[i].in, wb, tw[i].count);
+            if (r != (DWORD)tw[i].ret || wcscmp(wb, tw[i].out) || GetLastError() != 0xdeadbeef) { printf("W %d: %lu [%ls] %lu\n", i, r, wb, GetLastError()); fails++; }
+        }
+        for (int i = 0; i < (int)(sizeof ta / sizeof ta[0]); i++) {
+            strcpy(ab, "abcdefghijklmnopqrstuv");
+            SetLastError(0xdeadbeef);
+            DWORD r = ExpandEnvironmentStringsA(ta[i].in, ab, ta[i].count);
+            if (r != (DWORD)ta[i].ret || strcmp(ab, ta[i].out) || GetLastError() != 0xdeadbeef) { printf("A %d: %lu [%s] %lu\n", i, r, ab, GetLastError()); fails++; }
+        }
+        CHECK(ExpandEnvironmentStringsA(NULL, ab, sizeof ab) == 1 && !ab[0]);   /* NULL source: empty */
+        SetEnvironmentVariableA("TVAR", NULL);
+    }
     /* bug: a NULL name crashed Get/SetEnvironmentVariable (strlen(NULL)) */
     {
         char buf[64]; WCHAR wb[64];

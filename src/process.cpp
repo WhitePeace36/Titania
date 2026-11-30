@@ -1102,35 +1102,64 @@ static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
 }
 static WINAPI BOOL tt_FreeEnvironmentStringsA(LPSTR p) { free(p); return TRUE; }
 static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p) { free(p); return TRUE; }
-static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD size)
+/* RtlExpandEnvironmentStrings: the size needed (with the NUL). What fits of the result is copied: text
+ * up to count - 1 characters, a variable's value whole or not at all, with a NUL right after it (or
+ * where it would start); an unknown %NAME% is copied verbatim, an unfinished one as text (Windows,
+ * Wine's kernel32 environ tests) */
+static DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
 {
-    char out[32768]; size_t o = 0;
-    for (const char *p = src; *p && o < sizeof out - 1; ) {
-        const char *e;
-        if (*p == '%' && (e = strchr(p + 1, '%'))) {
-            char name[256]; snprintf(name, sizeof name, "%.*s", (int)(e - p - 1), p + 1);
-            char *v = tt_env_get(name);
-            if (v) { size_t l = strlen(v); if (o + l < sizeof out) { memcpy(out + o, v, l); o += l; } free(v); p = e + 1; continue; }
-            /* an unknown variable is copied as it is, both '%' included (Windows, RtlExpandEnvironmentStrings) */
-            size_t l = (size_t)(e + 1 - p);
-            if (o + l < sizeof out) { memcpy(out + o, p, l); o += l; }
-            p = e + 1;
-            continue;
+    size_t total = 1, src_len = src ? tt_wcslen(src) : 0;
+    while (src_len) {
+        const WCHAR *var; size_t len, copy; WCHAR *val = NULL;
+        if (*src != '%') {
+            for (len = 0; len < src_len && src[len] != '%'; len++) {}
+            var = src; src += len; src_len -= len; copy = len;
+        } else {
+            for (len = 1; len < src_len && src[len] != '%'; len++) {}
+            char *name = len < src_len ? tt_w2u(src + 1, (int)(len - 1)) : NULL;
+            char *v = name && *name ? tt_env_get(name) : NULL;
+            free(name);
+            if (v) {
+                val = tt_u2w(v, -1); free(v);
+                var = val; src += len + 1; src_len -= len + 1;
+                len = copy = tt_wcslen(val);
+                if (count <= copy) copy = 0;
+                if (count && dst) dst[copy] = 0;
+            } else if (len < src_len) { var = src; len++; src += len; src_len -= len; copy = len; }   /* unknown: verbatim */
+            else { var = src; src += len; src_len = 0; copy = len; }                                /* unfinished */
         }
-        out[o++] = *p++;
+        total += len;
+        if (count && dst) {
+            if (count < len) len = count;
+            if (count <= copy) copy = count - 1;
+            memcpy(dst, var, copy * sizeof(WCHAR));
+            count -= (DWORD)len; dst += copy;
+        }
+        free(val);
     }
-    out[o] = 0;
-    if (o + 1 <= size && dst) memcpy(dst, out, o + 1);
-    return (DWORD)o + 1;
+    if (count && dst) *dst = 0;
+    return (DWORD)total;
 }
 static WINAPI DWORD tt_ExpandEnvironmentStringsW(LPCWSTR src, LPWSTR dst, DWORD size)
 {
-    char *s = tt_w2u(src, -1); char out[32768];
-    tt_ExpandEnvironmentStringsA(s, out, sizeof out); free(s);
-    WCHAR *w = tt_u2w(out, -1); DWORD n = (DWORD)tt_wcslen(w) + 1;
-    if (n <= size && dst) memcpy(dst, w, n * 2);
-    free(w);
-    return n;
+    return expand_env(src, dst, size < 0x7FFF ? size : 0x7FFF);   /* UNICODE_STRING_MAX_CHARS */
+}
+/* the A function needs one byte more than the result: with less it writes only a NUL and returns the
+ * size + 1 (Windows) */
+static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD size)
+{
+    WCHAR *ws = src ? tt_u2w(src, -1) : NULL;
+    DWORD nw = expand_env(ws, NULL, 0);
+    WCHAR *wd = (WCHAR *)calloc(nw, sizeof(WCHAR));
+    if (wd) expand_env(ws, wd, nw);
+    free(ws);
+    char *a = wd ? tt_w2u(wd, -1) : NULL;
+    free(wd);
+    DWORD need = a ? (DWORD)strlen(a) + 1 : 1;
+    if (size > need && dst && a) memcpy(dst, a, need);
+    else if (dst) *dst = 0;
+    free(a);
+    return need >= size ? need + 1 : need;
 }
 static WINAPI LPSTR tt_GetCommandLineA(void) { return tt_cmdline_a; }
 static WINAPI LPWSTR tt_GetCommandLineW(void) { return tt_cmdline_w; }
