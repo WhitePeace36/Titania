@@ -331,6 +331,40 @@ static void test_cancelio_thread(void)
     CloseHandle(cli); CloseHandle(ct_srv); CloseHandle(ct_go); CloseHandle(ct_done);
 }
 
+/* CancelIoEx racing a readiness completion: two reads pend on one pipe, one byte arrives, and the
+ * second read is cancelled at once. Whichever read took the byte, the cancelled one must complete
+ * (bug: with io_uring, when the cancel came while the reaper held the poll completion and the other
+ * read had taken the data, the cancel matched nothing, the poll was armed again and the read never
+ * completed) */
+static void test_cancel_ready_race(void)
+{
+    HANDLE srv, cli;
+    make_pair("cancelrace", &srv, &cli);
+    int stuck = 0;
+    for (int i = 0; i < 400 && !stuck; i++) {
+        OVERLAPPED o1 = { 0 }, o2 = { 0 }; char b1[4], b2[4]; DWORD n;
+        o1.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); o2.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        BOOL r1 = ReadFile(srv, b1, 1, &n, &o1), r2 = ReadFile(srv, b2, 1, &n, &o2);
+        if (r1 || r2 || GetLastError() != ERROR_IO_PENDING) { stuck = 2; break; }
+        WriteFile(cli, "z", 1, &n, NULL);
+        CancelIoEx(srv, &o2);
+        if (WaitForSingleObject(o2.hEvent, 2000) != WAIT_OBJECT_0) stuck = 1;
+        if (!stuck && o2.Internal == STATUS_CANCELLED && (CancelIoEx(srv, &o2) || GetLastError() != ERROR_NOT_FOUND)) stuck = 3;   /* cancelled once only */
+        CancelIoEx(srv, &o1);
+        if (WaitForSingleObject(o1.hEvent, 2000) != WAIT_OBJECT_0) stuck = 1;
+        GetOverlappedResult(srv, &o1, &n, FALSE); GetOverlappedResult(srv, &o2, &n, FALSE);
+        DWORD avail = 0;   /* both cancelled before the byte was taken: read it now */
+        if (PeekNamedPipe(srv, NULL, 0, NULL, &avail, NULL) && avail) {
+            OVERLAPPED d = { 0 }; d.hEvent = o1.hEvent; ResetEvent(d.hEvent);
+            if (!ReadFile(srv, b1, 1, &n, &d)) GetOverlappedResult(srv, &d, &n, TRUE);
+        }
+        CloseHandle(o1.hEvent); CloseHandle(o2.hEvent);
+    }
+    if (stuck) printf("cancel race: %s\n", stuck == 1 ? "a cancelled read never completed" : stuck == 3 ? "a second CancelIoEx found the cancelled read" : "setup failed");
+    CHECK(!stuck);
+    CloseHandle(cli); CloseHandle(srv);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -447,6 +481,7 @@ int main(int argc, char **argv)
     test_close_cancels();
     test_cancel_reused_handle();
     test_cancelio_thread();
+    test_cancel_ready_race();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

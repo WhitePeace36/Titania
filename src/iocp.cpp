@@ -323,7 +323,7 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1;
-                 completion_t apc = nullptr; tt_thread *thread = nullptr; tt_thread *issuer = nullptr; };
+                 completion_t apc = nullptr; tt_thread *thread = nullptr; tt_thread *issuer = nullptr; bool cancelled = false; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
 
@@ -338,6 +338,31 @@ bool transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
     if (r == 0 && !p->write && p->n) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }   /* the writer closed: ERROR_BROKEN_PIPE */
     *status = 0; *bytes = (DWORD)r;
     return true;
+}
+/* A transfer that never blocks, whatever the fd's mode. Sockets (named pipes) use MSG_DONTWAIT.
+ * Other fds toggle O_NONBLOCK, which lives in the shared file description, under one lock (bug: two
+ * workers on one pipe toggled it unlocked, so one restored blocking mode while the other was about
+ * to read: that read blocked in read() with the data gone to the first, never saw its cancel
+ * eventfd, and a cancelled read never completed) */
+pthread_mutex_t nb_lock = PTHREAD_MUTEX_INITIALIZER;
+bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
+{
+    int type; socklen_t tl = sizeof type;
+    if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl)) {
+        ssize_t r;
+        do r = p->write ? send(fd, p->buf, p->n, MSG_DONTWAIT | MSG_NOSIGNAL) : recv(fd, p->buf, p->n, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        if (r < 0 && errno == EAGAIN) return false;
+        if (r < 0) { *status = errno_status(errno); *bytes = 0; return true; }
+        if (r == 0 && !p->write && p->n) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
+        *status = 0; *bytes = (DWORD)r;
+        return true;
+    }
+    tt::ScopedLock l(nb_lock);
+    int fl = fcntl(fd, F_GETFL); bool nb = fl & O_NONBLOCK;
+    if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    bool done = transfer(fd, p, status, bytes);
+    if (!nb) fcntl(fd, F_SETFL, fl);
+    return done;
 }
 /* ConnectNamedPipe: wait for a client on the (non-blocking) listening socket */
 DWORD accept_client(pending *p)
@@ -377,10 +402,7 @@ bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
     }
     int fd = p->o->u.file.fd;
     if (revents & POLLNVAL) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
-    int fl = fcntl(fd, F_GETFL); bool nb = fl & O_NONBLOCK;
-    if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    bool done = transfer(fd, p, status, bytes);
-    if (!nb) fcntl(fd, F_SETFL, fl);
+    bool done = nb_transfer(fd, p, status, bytes);
     if (!done && (revents & (POLLERR | POLLHUP)) && !p->write) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
     return done;
 }
@@ -396,11 +418,7 @@ void *worker(void *arg)
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; break; }
         if (pf[1].revents) { status = ST_CANCELLED; break; }
         if (pf[0].revents & (POLLERR | POLLNVAL)) { status = ST_PIPE_BROKEN; break; }
-        int fl = fcntl(fd, F_GETFL); bool nb = fl & O_NONBLOCK;
-        if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);   /* readiness can be stale when several readers share a pipe */
-        bool done = transfer(fd, p, &status, &bytes);
-        if (!nb) fcntl(fd, F_SETFL, fl);
-        if (done) break;
+        if (nb_transfer(fd, p, &status, &bytes)) break;   /* readiness can be stale when several readers share a pipe */
     }
     { tt::ScopedLock l(pend_lock); for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; } }
     complete_pending(p, status, bytes);
@@ -424,11 +442,8 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = tt_thread_has_teb() ? tt_current() : nullptr;
     struct pollfd pf = { o->u.file.fd, (short)(write ? POLLOUT : POLLIN), 0 };
     if (poll(&pf, 1, 0) == 1) {
-        int fl = fcntl(pf.fd, F_GETFL); bool nb = fl & O_NONBLOCK;
-        if (!nb) fcntl(pf.fd, F_SETFL, fl | O_NONBLOCK);
         DWORD status = 0, bytes = 0;
-        bool fin = transfer(pf.fd, &probe, &status, &bytes);
-        if (!nb) fcntl(pf.fd, F_SETFL, fl);
+        bool fin = nb_transfer(pf.fd, &probe, &status, &bytes);
         if (fin) {
             if (done) *done = bytes;
             /* a failure at once completes nothing (no event, no packet: the caller handles it);
@@ -502,7 +517,10 @@ static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     bool any = false;
     tt::ScopedLock l(pend_lock);
     for (pending *p : pend)
-        if (p->o == o && (!ov || p->ov == ov) && (!only || p->issuer == only)) { uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true; }
+        if (p->o == o && (!ov || p->ov == ov) && (!only || p->issuer == only) && !p->cancelled) {
+            p->cancelled = true;
+            uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true;
+        }
     return any;
 }
 static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)

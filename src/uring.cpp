@@ -44,6 +44,7 @@ struct op {
     bool (*ready)(void *ctx, int revents, DWORD *status, DWORD *bytes) = nullptr;
     void (*done)(void *ctx) = nullptr;
     void *ctx = nullptr;
+    bool cancelled = false;   /* CancelIo(Ex) asked (lock): a readiness request is not polled again */
 };
 struct ring {
     int fd = -1;
@@ -164,8 +165,10 @@ void *tt_uring_reaper(void *)
                     tt::ScopedLock l(lock);
                     bool still = false;
                     for (op *y : pending) if (y == x) still = true;
-                    if (still && submit_locked(IORING_OP_POLL_ADD, x->fd, NULL, 0, 0, (uint64_t)(uintptr_t)x, (unsigned)x->events)) continue;
-                    status = ST_CANCELLED;   /* cancelled while it was being serviced */
+                    if (still && !x->cancelled && submit_locked(IORING_OP_POLL_ADD, x->fd, NULL, 0, 0, (uint64_t)(uintptr_t)x, (unsigned)x->events)) continue;
+                    status = ST_CANCELLED;   /* cancelled while it was being serviced (bug: the cancel found the poll
+                                              * already completed, matched nothing, and the poll was armed again: the
+                                              * request never completed) */
                 }
                 {
                     tt::ScopedLock l(lock);
@@ -286,7 +289,8 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only)
     bool any = false;
     tt::ScopedLock l(lock);
     for (op *x : pending)
-        if (x->o == o && (!ov || x->ov == ov) && (!only || x->thread == only)) {
+        if (x->o == o && (!ov || x->ov == ov) && (!only || x->thread == only) && !x->cancelled) {
+            x->cancelled = true;   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
             submit_locked(IORING_OP_ASYNC_CANCEL, -1, (void *)x, 0, 0, 0);
             any = true;
         }
