@@ -456,7 +456,9 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     tt_dll_path = getenv("TITANIA_DLL_PATH");
     extern char **environ;
     for (char **e = environ; *e; e++) {
-        if (!strncmp(*e, "PATH=", 5) || !strncmp(*e, "TEMP=", 5) || !strncmp(*e, "TMP=", 4)) continue;
+        /* TZ names the host's zone in POSIX/tzdata form ("Europe/Berlin"); Windows programs see that zone
+         * through GetTimeZoneInformation, and the CRT would misread the host form as "Eur" at UTC+0 */
+        if (!strncmp(*e, "PATH=", 5) || !strncmp(*e, "TEMP=", 5) || !strncmp(*e, "TMP=", 4) || !strncmp(*e, "TZ=", 3)) continue;
         char *eq = strchr(*e, '=');
         if (!eq) continue;
         char name[256]; snprintf(name, sizeof name, "%.*s", (int)(eq - *e), *e);

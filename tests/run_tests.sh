@@ -86,6 +86,7 @@ run "comrt (COM activation: registry servers, CoRegisterClassObject, bind contex
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
 run "crtext (scanf with MSVC rules; _sopen/_stat/_locking/_utime; paths, temp names, time, wide numbers, UTF-8 conversions, _XcptFilter)" "CRTEXT OK" env TITANIA_STRICT=1 ../titania crtext.exe
+run "crtext tz (_tzset: Windows defaults, GetTimeZoneInformation names, TZ syntax and US rules, the 32-bit globals)" "CRTEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania crtext.exe tz
 run "console (no terminal: console input calls fail)" "CONSOLE OK" env TITANIA_STRICT=1 ../titania console.exe </dev/null
 if command -v script >/dev/null 2>&1; then
     run "console on a pseudo-terminal (key events from terminal bytes, WriteConsoleInput, ReadConsoleW)" "CONSOLE OK" \

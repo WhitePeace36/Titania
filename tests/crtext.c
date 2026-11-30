@@ -1371,6 +1371,144 @@ static void test_ftol(void)
 static void test_ftol(void) {}
 #endif
 
+/* ---- _tzset and the zone globals (src/msvcrt.cpp): runs as "crtext.exe tz" with the host's TZ=Europe/Berlin ---- */
+typedef struct { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; } TM9;
+static TM9 *lt64(long long t) { TM9 *(__cdecl *f)(const long long *) = (TM9 *(__cdecl *)(const long long *))crt("_localtime64"); return f(&t); }
+static int lt_is(long long t, int y, int mon, int d, int h, int mi, int s, int dst)
+{
+    TM9 *m = lt64(t);
+    int ok = m && m->tm_year == y - 1900 && m->tm_mon == mon - 1 && m->tm_mday == d && m->tm_hour == h && m->tm_min == mi && m->tm_sec == s && m->tm_isdst == dst;
+    if (!ok && m) printf("  localtime(%lld) = %d-%d-%d %d:%d:%d dst %d\n", t, m->tm_year + 1900, m->tm_mon + 1, m->tm_mday, m->tm_hour, m->tm_min, m->tm_sec, m->tm_isdst);
+    return ok;
+}
+static volatile LONG tz_thread_bad;
+static DWORD WINAPI tzset_thread(void *p)
+{
+    void (__cdecl *tzs)(void) = (void (__cdecl *)(void))p;
+    for (int i = 0; i < 300; i++) { tzs(); TM9 *m = lt64(1705320000); if (!m || m->tm_hour != 4 || m->tm_isdst) InterlockedIncrement(&tz_thread_bad); }
+    return 0;
+}
+static int test_tz_child(void)
+{
+    int *tzp = (int *)crt("_timezone"), *dl = (int *)crt("_daylight"), *bias = (int *)crt("_dstbias");
+    char **names = (char **)crt("_tzname");
+    void (__cdecl *tzs)(void) = (void (__cdecl *)(void))crt("_tzset");
+    int (__cdecl *penv)(const char *) = (int (__cdecl *)(const char *))crt("_putenv");
+    int (__cdecl *get_tz)(long *) = (int (__cdecl *)(long *))crt("_get_timezone");
+    int (__cdecl *get_dst)(long *) = (int (__cdecl *)(long *))crt("_get_dstbias");
+    int (__cdecl *get_dl)(int *) = (int (__cdecl *)(int *))crt("_get_daylight");
+    int (__cdecl *get_name)(size_t *, char *, size_t, int) = (int (__cdecl *)(size_t *, char *, size_t, int))crt("_get_tzname");
+    long long (__cdecl *mk64)(TM9 *) = (long long (__cdecl *)(TM9 *))crt("_mktime64");
+    size_t (__cdecl *sft)(char *, size_t, const char *, const TM9 *) = (size_t (__cdecl *)(char *, size_t, const char *, const TM9 *))crt("strftime");
+    size_t (__cdecl *usft)(char *, size_t, const char *, const TM9 *) =
+        (size_t (__cdecl *)(char *, size_t, const char *, const TM9 *))GetProcAddress(LoadLibraryA("ucrtbase.dll"), "strftime");
+    void (__cdecl *ft64)(struct __timeb64 *) = (void (__cdecl *)(struct __timeb64 *))crt("_ftime64");
+    if (!tzp || !dl || !bias || !names || !tzs || !penv || !get_tz || !get_dst || !get_dl || !get_name || !mk64 || !sft || !usft || !ft64) return 1;
+    /* before the first _tzset: the CRT's built-in Pacific defaults (msvcrt.dll and the UCRT) */
+    CHECK(*tzp == 28800 && *dl == 1 && *bias == -3600 && !strcmp(names[0], "PST") && !strcmp(names[1], "PDT"));
+    /* the host's TZ is not part of the Windows environment (bug: "Europe/Berlin" read as zone "Eur" at UTC+0) */
+    char ev[64];
+    SetLastError(0xdead);
+    CHECK(!GetEnvironmentVariableA("TZ", ev, sizeof ev) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    /* no TZ: GetTimeZoneInformation's values and full names */
+    tzs();
+    CHECK(*tzp == -3600 && *dl == 1 && *bias == -3600);
+    CHECK(!strcmp(names[0], "W. Europe Standard Time") && !strcmp(names[1], "W. Europe Daylight Time"));
+    CHECK(lt_is(1719835200, 2024, 7, 1, 14, 0, 0, 1) && lt_is(1705320000, 2024, 1, 15, 13, 0, 0, 0));
+    TM9 *m = lt64(1719835200); TM9 jul = *m; char b[64];
+    CHECK(sft(b, sizeof b, "%Z|%z", &jul) && !strcmp(b, "W. Europe Daylight Time|W. Europe Daylight Time"));   /* msvcrt.dll: %z is the name */
+    CHECK(usft(b, sizeof b, "%Z|%z", &jul) && !strcmp(b, "W. Europe Daylight Time|+0200"));                    /* UCRT: %z the offset */
+    TM9 jan = *lt64(1705320000);
+    CHECK(usft(b, sizeof b, "%Z %z", &jan) && !strcmp(b, "W. Europe Standard Time +0100"));
+    /* TZ in the program's environment: three-letter names, the offset, the US summer-time rules */
+    CHECK(penv("TZ=PST8PDT") == 0);
+    CHECK(*tzp == -3600);                                       /* nothing changes before _tzset */
+    tzs();
+    CHECK(*tzp == 28800 && *dl == 'P' && *bias == -3600 && !strcmp(names[0], "PST") && !strcmp(names[1], "PDT"));   /* _daylight is the character */
+    CHECK(lt_is(1719835200, 2024, 7, 1, 5, 0, 0, 1) && lt_is(1705320000, 2024, 1, 15, 4, 0, 0, 0));
+    CHECK(lt_is(1710064800, 2024, 3, 10, 3, 0, 0, 1) && lt_is(1710064799, 2024, 3, 10, 1, 59, 59, 0));     /* 2nd Sunday of March, 02:00 */
+    CHECK(lt_is(1730624400, 2024, 11, 3, 1, 0, 0, 0) && lt_is(1730624399, 2024, 11, 3, 1, 59, 59, 1));     /* 1st Sunday of November, 02:00 summer time */
+    CHECK(lt_is(1143972000, 2006, 4, 2, 3, 0, 0, 1) && lt_is(1162112400, 2006, 10, 29, 1, 0, 0, 0));       /* before 2007: 1st Sunday of April .. last of October */
+    CHECK(lt_is(514980000, 1986, 4, 27, 3, 0, 0, 1) && lt_is(514375200, 1986, 4, 20, 2, 0, 0, 0));         /* before 1987: the last Sunday of April */
+    jul = *lt64(1719835200);
+    CHECK(sft(b, sizeof b, "%Z", &jul) && !strcmp(b, "PDT") && usft(b, sizeof b, "%z", &jul) && !strcmp(b, "-0700"));
+    {   /* mktime: the fields plus _timezone, plus _dstbias in summer time; tm_isdst decides when set */
+        TM9 t = { 0, 0, 5, 1, 6, 124, 0, 0, -1 };
+        CHECK(mk64(&t) == 1719835200 && t.tm_isdst == 1 && t.tm_hour == 5);
+        TM9 u = { 0, 0, 5, 1, 6, 124, 0, 0, 0 };              /* "standard time" in July: an hour later */
+        CHECK(mk64(&u) == 1719838800 && u.tm_isdst == 1 && u.tm_hour == 6);
+        TM9 w = { 0, 0, 4, 15, 0, 124, 0, 0, 1 };             /* "summer time" in January: an hour earlier */
+        CHECK(mk64(&w) == 1705316400 && w.tm_isdst == 0 && w.tm_hour == 3);
+        TM9 x = { 0, 0, 4, 15, 0, 124, 0, 0, -1 };
+        CHECK(mk64(&x) == 1705320000 && x.tm_isdst == 0 && x.tm_wday == 1 && x.tm_yday == 14);
+    }
+    {   /* _ftime: minutes west in standard time, the CRT's summer-time flag */
+        struct __timeb64 tb; memset(&tb, 0x55, sizeof tb);
+        ft64(&tb);
+        TM9 *now = lt64(tb.time);
+        CHECK(tb.timezone == 480 && now && tb.dstflag == now->tm_isdst);
+    }
+    /* the globals are read on each conversion: a program's own store counts (bug on x64: _timezone was a
+     * 64-bit long, so this 4-byte store over a negative value left 0xffffffff in the upper half) */
+    *tzp = -3600; *tzp = 3600;
+    *dl = 0;
+    CHECK(lt_is(1705320000, 2024, 1, 15, 11, 0, 0, 0) && lt_is(1719835200, 2024, 7, 1, 11, 0, 0, 0));
+    /* misuse of the TZ syntax: Windows' parser, character for character */
+    struct { const char *tz; int zone, daylight; const char *n0, *n1; } cases[] = {
+        { "TZ=GMT-1:30", -5400, 0, "GMT", "" }, { "TZ=EST+5:00:30EDT", 18030, 'E', "EST", "EDT" }, { "TZ=AB", 0, 0, "AB", "" },
+        { "TZ=PST 8PDT", 28800, ' ', "PST", " 8P" }, { "TZ=XYZ-01", -3600, 0, "XYZ", "" }, { "TZ=ABCDEFG", 0, 'D', "ABC", "DEF" },
+        { "TZ=UTC0", 0, 0, "UTC", "" }, { "TZ=JST-9JDT", -32400, 'J', "JST", "JDT" }, { "TZ=NZT-12:45:59NZD", -45959, 'N', "NZT", "NZD" },
+        { "TZ=X", 0, 0, "X", "" }, { "TZ=ABC99999999", (int)(99999999u * 3600u), 0, "ABC", "" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        penv(cases[i].tz); tzs();
+        if (!(*tzp == cases[i].zone && *dl == cases[i].daylight && !strcmp(names[0], cases[i].n0) && !strcmp(names[1], cases[i].n1))) {
+            printf("FAIL %s: %d %d '%s' '%s'\n", cases[i].tz, *tzp, *dl, names[0], names[1]); fails++;
+        }
+        CHECK(*bias == -3600);                                  /* TZ leaves _dstbias alone */
+    }
+    penv("TZ=GMT0"); tzs();
+    CHECK(lt_is(1719835200, 2024, 7, 1, 12, 0, 0, 0));          /* no summer-time name: no summer time */
+    /* _get_timezone & co. write a 32-bit long (bug on x64: 8 bytes were written into the caller's 4) */
+    {
+        int v[2] = { 0x55, 0x55 }; long l; int d;
+        CHECK(get_tz((long *)v) == 0 && v[0] == 0 && v[1] == 0x55);
+        v[0] = v[1] = 0x55;
+        CHECK(get_dst((long *)v) == 0 && v[0] == -3600 && v[1] == 0x55);
+        errno = 0; CHECK(get_tz(NULL) == EINVAL && errno == EINVAL);
+        errno = 0; CHECK(get_dst(NULL) == EINVAL && errno == EINVAL);
+        errno = 0; CHECK(get_dl(NULL) == EINVAL && errno == EINVAL);
+        CHECK(get_dl(&d) == 0 && d == 0 && get_tz(&l) == 0);
+    }
+    {   /* _get_tzname: sizes, the index, and the buffer emptied before the index is checked */
+        size_t r = 99; char nb[8] = "xxxxxxx";
+        CHECK(get_name(&r, NULL, 0, 0) == 0 && r == 4);
+        CHECK(get_name(&r, nb, sizeof nb, 0) == 0 && r == 4 && !strcmp(nb, "GMT"));
+        CHECK(get_name(&r, nb, sizeof nb, 1) == 0 && r == 1 && nb[0] == 0);
+        strcpy(nb, "abc"); r = 99;
+        CHECK(get_name(&r, nb, 3, 0) == ERANGE && r == 4);
+        strcpy(nb, "abc"); errno = 0;
+        CHECK(get_name(&r, nb, sizeof nb, 2) == EINVAL && errno == EINVAL && nb[0] == 0);
+        strcpy(nb, "abc");
+        CHECK(get_name(NULL, nb, sizeof nb, 0) == EINVAL && nb[0] == 0);
+        CHECK(get_name(&r, nb, 0, 0) == EINVAL && get_name(&r, NULL, 4, 0) == EINVAL);
+        CHECK(get_name(&r, NULL, 0, -1) == EINVAL);
+    }
+    /* _tzset from several threads while others convert */
+    penv("TZ=PST8PDT"); tzs();
+    HANDLE th[4];
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, tzset_thread, (void *)tzs, 0, NULL);
+    WaitForMultipleObjects(4, th, TRUE, 30000);
+    for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+    CHECK(tz_thread_bad == 0);
+    /* TZ removed: back to the system's zone */
+    penv("TZ="); tzs();
+    CHECK(*tzp == -3600 && *dl == 1 && !strcmp(names[0], "W. Europe Standard Time"));
+    CHECK(lt_is(1719835200, 2024, 7, 1, 14, 0, 0, 1));
+    printf(fails ? "CRTEXT TZ FAILED\n" : "CRTEXT TZ OK\n");
+    return fails;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -1379,6 +1517,7 @@ int main(int argc, char **argv)
         return r == 7 ? 0 : errno;
     }
     if (argc == 2 && !strcmp(argv[1], "lockorder")) return lockorder_child();
+    if (argc == 2 && !strcmp(argv[1], "tz")) return test_tz_child();
     /* ---- sscanf / swscanf / fscanf (UCRT __stdio_common_*) ---- */
     {
         int a = 0, b = 0, c = 0, n = -1; double d = 0; char s[16] = "", set[16] = "", ch[4] = "";

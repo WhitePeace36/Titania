@@ -312,15 +312,16 @@ static CDECL int tt_tmpnam_s(char *buf, size_t n)
 }
 
 /* ================================================================== time */
+extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst);   /* src/msvcrt.cpp */
 struct timeb64_ { I64 time_; uint16_t millitm; int16_t timezone_, dstflag; };
 struct timeb32_ { int32_t time_; uint16_t millitm; int16_t timezone_, dstflag; };
 static void now_timeb(int64_t *t, uint16_t *ms, int16_t *tz, int16_t *dst)
 {
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    struct tm lt; time_t s = ts.tv_sec; localtime_r(&s, &lt);
     *t = ts.tv_sec; *ms = (uint16_t)(ts.tv_nsec / 1000000);
-    *dst = lt.tm_isdst > 0;
-    *tz = (int16_t)(-(lt.tm_gmtoff / 60) + (lt.tm_isdst > 0 ? 60 : 0));   /* minutes west of UTC, standard time */
+    /* _timezone / 60 (minutes west, standard time) and the CRT's summer-time flag (bug: the host zone was
+     * asked, so a TZ set by the program was ignored, and a 30-minute summer shift counted as 60) */
+    tt_crt_ftime_zone(ts.tv_sec, tz, dst);
 }
 static CDECL void tt__ftime64(timeb64_ *b) { if (!b) { fail(EINVAL_); return; } int64_t t; now_timeb(&t, &b->millitm, &b->timezone_, &b->dstflag); b->time_ = t; }
 static CDECL int tt__ftime64_s(timeb64_ *b) { if (!b) return fail(EINVAL_); tt__ftime64(b); return 0; }

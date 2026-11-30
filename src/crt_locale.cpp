@@ -761,11 +761,12 @@ size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *
         case 'x': picture(o, alt ? td->ww_ldatefmt : td->ww_sdatefmt, h, td); break;
         case 'X': picture(o, td->ww_timefmt, h, td); break;
         case 'r': { char b[32]; strftime(b, sizeof b, alt ? "%-I:%M:%S" : "%I:%M:%S", h); o += b; o += ' '; o += td->ampm[h->tm_hour >= 12]; break; }
+        case 'z': if (c99) goto numeric; o += h->tm_zone ? h->tm_zone : ""; break;   /* msvcrt.dll: %z is the zone's name, like %Z */
         case 'n': o += '\n'; break;
         case 't': o += '\t'; break;
         case '%': o += '%'; break;
         case 'C': case 'd': case 'D': case 'e': case 'F': case 'g': case 'G': case 'H': case 'I': case 'j': case 'm': case 'M': case 'R':
-        case 'S': case 'T': case 'u': case 'U': case 'V': case 'w': case 'W': case 'y': case 'Y': case 'z': case 'Z': {
+        case 'S': case 'T': case 'u': case 'U': case 'V': case 'w': case 'W': case 'y': case 'Y': case 'Z': numeric: {
             /* the '#' flag drops leading zeros: glibc's '-' */
             char spec[4] = { '%', 0, 0, 0 }, b[128];
             if (alt && strchr("dHIjmMSUwWyY", c)) { spec[1] = '-'; spec[2] = c; } else spec[1] = c;
