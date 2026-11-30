@@ -404,6 +404,21 @@ static void test_apcs(void)
     CHECK(WaitForMultipleObjectsEx(2, all, TRUE, 1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 5);
     CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
     CHECK(SignalObjectAndWait(sig, ev, 1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 6);
+    /* bug: NtDelayExecution ignored Alertable: queued APCs did not run and it slept the full
+     * interval with STATUS_SUCCESS instead of returning STATUS_USER_APC */
+    {
+        LONG (WINAPI *pNtDelayExecution)(BOOLEAN, const LARGE_INTEGER *) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDelayExecution");
+        LARGE_INTEGER rel; rel.QuadPart = -10 * 1000 * 1000;   /* 1 s */
+        CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
+        DWORD t0 = GetTickCount();
+        CHECK(pNtDelayExecution(TRUE, &rel) == 0xC0 /* STATUS_USER_APC */ && apc_count == 7 && GetTickCount() - t0 < 500);
+        CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
+        rel.QuadPart = -10 * 1000 * 20;   /* 20 ms, not alertable: the APC stays queued */
+        CHECK(pNtDelayExecution(FALSE, &rel) == 0 && apc_count == 7);
+        CHECK(pNtDelayExecution(TRUE, &rel) == 0xC0 && apc_count == 8);
+        CHECK(pNtDelayExecution(TRUE, &rel) == 0);   /* nothing queued: sleeps, STATUS_SUCCESS */
+    }
     /* failures */
     SetLastError(0xdeadbeef); CHECK(!QueueUserAPC(count_apc, (HANDLE)0xdeadbee0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(!QueueUserAPC(count_apc, ev, 0) && GetLastError() == ERROR_INVALID_HANDLE);

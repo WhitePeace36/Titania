@@ -1137,9 +1137,26 @@ static WINAPI DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 static WINAPI void tt_Sleep(DWORD ms) { tt_SleepEx(ms, FALSE); }
 
 /* NtDelayExecution: interval in 100ns, negative = relative. Used by games for precise sleeps. */
+/* Alertable: queued APCs run and the call returns STATUS_USER_APC (the wait is in whole ms). */
+static __attribute__((noinline)) NTSTATUS delay_alertable(const LONGLONG *interval)
+{
+    DWORD ms = INFINITE;
+    if (interval) {
+        LONGLONG v = *interval;
+        if (v > 0) {   /* absolute UTC FILETIME */
+            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+            v -= (LONGLONG)now.tv_sec * 10000000 + now.tv_nsec / 100 + 116444736000000000LL;
+            v = v > 0 ? -v : 0;
+        }
+        LONGLONG r = (-v + 9999) / 10000;
+        ms = r >= (LONGLONG)INFINITE ? INFINITE - 1 : (DWORD)r;
+    }
+    DWORD err;
+    return wait_core(NULL, 0, false, ms, true, NULL, NULL, &err) == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : 0;
+}
 static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *interval)
 {
-    (void)alertable;
+    if (alertable) return delay_alertable(interval);
     if (!interval) { for (;;) pause(); }
     LONGLONG v = *interval;
     if (v == 0) { sched_yield(); return 0; }
