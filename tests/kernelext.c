@@ -25,6 +25,46 @@ static DWORD WINAPI legacy_cb(void *ctx) { InterlockedIncrement(&legacy_count); 
 static void CALLBACK timerq_cb(void *ctx, BOOLEAN fired) { (void)ctx; if (fired) InterlockedIncrement(&timerq_count); }
 
 /* ---- national language support (src/nls.cpp; the runner sets TITANIA_LOCALE=en-US) ---- */
+/* closing a pool object from its own callback (bug: Close* waited for the object's callbacks to
+ * finish, including the one calling it, and the worker deadlocked); the callbacks set an event after
+ * the close returns */
+static HANDLE sc_done; static PTP_WORK sc_work; static PTP_TIMER sc_timer; static PTP_WAIT sc_wait;
+static HANDLE sc_legacy_wait, sc_legacy_timer; static volatile LONG sc_unreg_ok, sc_del_ok, sc_del_err;
+static void CALLBACK sc_work_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WORK w) { (void)i; (void)ctx; CloseThreadpoolWork(w); SetEvent(sc_done); }
+static void CALLBACK sc_timer_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_TIMER t) { (void)i; (void)ctx; CloseThreadpoolTimer(t); SetEvent(sc_done); }
+static void CALLBACK sc_wait_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_WAIT_RESULT r) { (void)i; (void)ctx; (void)r; CloseThreadpoolWait(w); SetEvent(sc_done); }
+static void CALLBACK sc_legacy_wait_cb(void *ctx, BOOLEAN fired) { (void)ctx; (void)fired; sc_unreg_ok = UnregisterWait(sc_legacy_wait); SetEvent(sc_done); }
+static void CALLBACK sc_legacy_timer_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    SetLastError(0);
+    sc_del_ok = DeleteTimerQueueTimer(NULL, sc_legacy_timer, NULL);
+    sc_del_err = GetLastError();
+    SetEvent(sc_done);
+}
+static void test_tp_close_from_callback(void)
+{
+    sc_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    sc_work = CreateThreadpoolWork(sc_work_cb, NULL, NULL);
+    SubmitThreadpoolWork(sc_work);
+    CHECK(WaitForSingleObject(sc_done, 3000) == WAIT_OBJECT_0);
+    sc_timer = CreateThreadpoolTimer(sc_timer_cb, NULL, NULL);
+    FILETIME now = { 0, 0 };
+    SetThreadpoolTimer(sc_timer, &now, 0, 0);
+    CHECK(WaitForSingleObject(sc_done, 3000) == WAIT_OBJECT_0);
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    sc_wait = CreateThreadpoolWait(sc_wait_cb, NULL, NULL);
+    SetThreadpoolWait(sc_wait, ev, NULL);
+    CHECK(WaitForSingleObject(sc_done, 3000) == WAIT_OBJECT_0);
+    /* legacy APIs: UnregisterWait from the callback succeeds; DeleteTimerQueueTimer with no event
+     * fails with ERROR_IO_PENDING (the timer goes once the callback returns) */
+    CHECK(RegisterWaitForSingleObject(&sc_legacy_wait, ev, sc_legacy_wait_cb, NULL, INFINITE, WT_EXECUTEONLYONCE));
+    CHECK(WaitForSingleObject(sc_done, 3000) == WAIT_OBJECT_0 && sc_unreg_ok);
+    CHECK(CreateTimerQueueTimer(&sc_legacy_timer, NULL, sc_legacy_timer_cb, NULL, 1, 0, 0));
+    CHECK(WaitForSingleObject(sc_done, 3000) == WAIT_OBJECT_0 && !sc_del_ok && sc_del_err == ERROR_IO_PENDING);
+    CloseHandle(ev);
+}
+
 static int cmpw(const WCHAR *loc, DWORD flags, const WCHAR *a, const WCHAR *b) { return CompareStringEx(loc, flags, a, -1, b, -1, NULL, NULL, 0); }
 static unsigned rnd_state = 12345;
 static unsigned rnd(void) { rnd_state = rnd_state * 1103515245u + 12345u; return (rnd_state >> 16) & 0x7fff; }
@@ -466,6 +506,7 @@ int main(int argc, char **argv)
     CHECK(CreateTimerQueueTimer(&qt, NULL, timerq_cb, NULL, 5, 0, 0));
     Sleep(100);
     CHECK(DeleteTimerQueueTimer(NULL, qt, INVALID_HANDLE_VALUE) && timerq_count == 1);
+    test_tp_close_from_callback();
 
     /* CRT directory enumeration, links */
     CreateDirectoryA("ke_dir", NULL);

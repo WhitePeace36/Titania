@@ -42,15 +42,34 @@ struct item_owner {
     void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
     void *cb = nullptr, *ctx = nullptr;
     int kind = 0;                                             /* 'W'ork, 'T'imer, 'A'wait, 'S'imple */
-    bool closed = false;
+    bool closed = false;                                      /* closed from its own callback: freed when idle */
+    void (*destroy)(item_owner *) = nullptr;                  /* frees the object (Close*) */
+    void (*free_legacy)(void *) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
+    HANDLE done_event = nullptr;                              /* signalled when a deferred close frees it */
 };
+/* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
+__thread item_owner *tp_current;
 void owner_done(item_owner *o, bool was_running)
 {
     pthread_mutex_lock(&o->lock);
     if (was_running) o->running--; else o->queued--;
-    bool idle = !o->queued && !o->running;
+    bool idle = !o->queued && !o->running, reap = idle && o->closed;
+    if (idle && !reap) pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
     pthread_mutex_unlock(&o->lock);
-    if (idle) pthread_cond_broadcast(&o->idle);
+    if (reap) o->destroy(o);
+}
+/* Close* called from one of the object's own callbacks: waiting for the callbacks would wait for the
+ * caller, so the object is freed when the last outstanding callback returns (Windows frees it
+ * asynchronously). false: not inside its callback, the caller waits and frees. */
+bool close_from_callback(item_owner *o)
+{
+    if (tp_current != o) return false;
+    pthread_mutex_lock(&o->lock);
+    o->closed = true;
+    bool idle = !o->queued && !o->running;   /* DisassociateCurrentThreadFromCallback ran */
+    pthread_mutex_unlock(&o->lock);
+    if (idle) o->destroy(o);
+    return true;
 }
 
 /* ---- the work queue and workers ---- */
@@ -85,7 +104,9 @@ DWORD WINAPI worker_main(void *)
         item_owner *o = j.owner;
         pthread_mutex_lock(&o->lock); o->queued--; o->running++; pthread_mutex_unlock(&o->lock);
         instance in; in.owner = o;
+        tp_current = o;
         o->run(o, &in, j.arg);
+        tp_current = nullptr;
         run_instance_actions(in);
         if (!in.disassociated) owner_done(o, true);
         pthread_mutex_lock(&q_lock);
@@ -247,12 +268,20 @@ DWORD WINAPI wait_thread(void *p)
 typedef void (WINAPI *TP_WORK_CALLBACK)(instance *, void *, item_owner *);
 typedef void (WINAPI *TP_SIMPLE_CALLBACK)(instance *, void *);
 static void run_work(item_owner *o, instance *in, void *) { ((TP_WORK_CALLBACK)o->cb)(in, o->ctx, o); }
+/* the end of a pool object: its legacy wrapper, the cleanup group, a deferred close's event */
+static void destroy_common(item_owner *o)
+{
+    group_remove(o);
+    if (o->free_legacy) o->free_legacy(o->legacy);
+    if (o->done_event) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(o->done_event); }
+}
+static void destroy_work(item_owner *o) { destroy_common(o); delete o; }
 
 static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     item_owner *o = new item_owner();
-    o->kind = 'W'; o->cb = (void *)cb; o->ctx = ctx; o->run = run_work;
+    o->kind = 'W'; o->cb = (void *)cb; o->ctx = ctx; o->run = run_work; o->destroy = destroy_work;
     apply_env(o, env);
     return o;
 }
@@ -260,10 +289,9 @@ static WINAPI void tt_SubmitThreadpoolWork(item_owner *w) { if (w) submit(w, nul
 static WINAPI void tt_WaitForThreadpoolWorkCallbacks(item_owner *w, BOOL cancel) { if (w) wait_idle(w, cancel); }
 static WINAPI void tt_CloseThreadpoolWork(item_owner *w)
 {
-    if (!w) return;
+    if (!w || close_from_callback(w)) return;
     wait_idle(w, FALSE);   /* Windows releases it once outstanding callbacks finish */
-    group_remove(w);
-    delete w;
+    destroy_work(w);
 }
 static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
@@ -317,11 +345,12 @@ static WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
 struct tp_timer { item_owner owner; timer_entry entry; };
 typedef void (WINAPI *TP_TIMER_CALLBACK)(instance *, void *, tp_timer *);
 static void run_timer(item_owner *o, instance *in, void *) { ((TP_TIMER_CALLBACK)o->cb)(in, o->ctx, (tp_timer *)o); }
+static void destroy_timer(item_owner *o) { destroy_common(o); delete (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); }
 static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tp_timer *t = new tp_timer();
-    t->owner.kind = 'T'; t->owner.cb = (void *)cb; t->owner.ctx = ctx; t->owner.run = run_timer;
+    t->owner.kind = 'T'; t->owner.cb = (void *)cb; t->owner.ctx = ctx; t->owner.run = run_timer; t->owner.destroy = destroy_timer;
     t->entry.owner = &t->owner;
     apply_env(&t->owner, env);
     return t;
@@ -351,9 +380,9 @@ static WINAPI void tt_CloseThreadpoolTimer(tp_timer *t)
     if (!t) return;
     timer_arm(&t->entry, 0, 0, false);
     timer_forget(&t->entry);
+    if (close_from_callback(&t->owner)) return;
     wait_idle(&t->owner, FALSE);
-    group_remove(&t->owner);
-    delete t;
+    destroy_timer(&t->owner);
 }
 
 /* ------------------------------------------------------------------ waits */
@@ -363,23 +392,32 @@ static void run_wait(item_owner *o, instance *in, void *arg)
 {
     ((TP_WAIT_CALLBACK)o->cb)(in, o->ctx, (wait_state *)o, (DWORD)(uintptr_t)arg);
 }
+static void destroy_wait(item_owner *o)
+{
+    wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
+    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+    ch(w->cancel);
+    destroy_common(o);
+    delete w;
+}
 static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
     wait_state *w = new wait_state();
-    w->owner.kind = 'A'; w->owner.cb = (void *)cb; w->owner.ctx = ctx; w->owner.run = run_wait;
+    w->owner.kind = 'A'; w->owner.cb = (void *)cb; w->owner.ctx = ctx; w->owner.run = run_wait; w->owner.destroy = destroy_wait;
     w->cancel = ce(nullptr, TRUE, FALSE, nullptr);
     apply_env(&w->owner, env);
     return w;
 }
-static void wait_disarm(wait_state *w)
+/* wait=false (closing from its own callback): stop the waiter thread without waiting for it */
+static void wait_disarm(wait_state *w, bool wait = true)
 {
     static Handle_fn se = k32<Handle_fn>("SetEvent"), re = k32<Handle_fn>("ResetEvent");
     pthread_mutex_lock(&w->lock);
     bool was = w->armed; w->armed = false; w->generation++;
     pthread_mutex_unlock(&w->lock);
-    if (was) { se(w->cancel); wait_idle(&w->owner, FALSE); re(w->cancel); }
+    if (was) { se(w->cancel); if (!wait) return; wait_idle(&w->owner, FALSE); re(w->cancel); }
 }
 static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *timeout)
 {
@@ -414,12 +452,11 @@ static WINAPI void tt_WaitForThreadpoolWaitCallbacks(wait_state *w, BOOL cancel)
 static WINAPI void tt_CloseThreadpoolWait(wait_state *w)
 {
     if (!w) return;
-    wait_disarm(w);
+    bool inside = tp_current == &w->owner;
+    wait_disarm(w, !inside);
+    if (inside) { close_from_callback(&w->owner); return; }
     wait_idle(&w->owner, FALSE);
-    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
-    ch(w->cancel);
-    group_remove(&w->owner);
-    delete w;
+    destroy_wait(&w->owner);
 }
 
 /* ------------------------------------------------------------------ pools and cleanup groups */
@@ -463,6 +500,7 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
     if (!out || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_timer *l = new legacy_timer{ nullptr, cb, ctx };
     l->tp = tt_CreateThreadpoolTimer(legacy_timer_cb, l, nullptr);
+    l->tp->owner.legacy = l; l->tp->owner.free_legacy = [](void *p) { delete (legacy_timer *)p; };
     int64_t rel = -(int64_t)due * 10000;
     tt_SetThreadpoolTimer(l->tp, &rel, period, 0);
     *out = (HANDLE)l;
@@ -482,8 +520,13 @@ static WINAPI BOOL tt_DeleteTimerQueueTimer(HANDLE queue, HANDLE timer, HANDLE c
     (void)queue;
     legacy_timer *l = (legacy_timer *)timer;
     if (!l) return FALSE;
-    tt_CloseThreadpoolTimer(l->tp);   /* waits for running callbacks */
-    delete l;
+    if (tp_current == &l->tp->owner) {   /* from its own callback: freed (and the event set) when the callback returns */
+        if (completion != (HANDLE)(LONG_PTR)-1) l->tp->owner.done_event = completion;
+        tt_CloseThreadpoolTimer(l->tp);
+        tt_set_last_error(997 /* ERROR_IO_PENDING */);
+        return FALSE;
+    }
+    tt_CloseThreadpoolTimer(l->tp);   /* waits for running callbacks, frees l */
     if (completion && completion != (HANDLE)(LONG_PTR)-1) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
     return TRUE;
 }
@@ -495,13 +538,13 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
 }
 static WINAPI BOOL tt_DeleteTimerQueue(HANDLE queue) { return tt_DeleteTimerQueueEx(queue, nullptr); }
 
-struct legacy_wait { wait_state *w; WAITORTIMER cb; void *ctx; HANDLE h; DWORD ms; bool once; };
+struct legacy_wait { wait_state *w; WAITORTIMER cb; void *ctx; HANDLE h; DWORD ms; bool once; bool unregistered = false; };
 static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD result)
 {
     (void)in;
     legacy_wait *l = (legacy_wait *)ctx;
     l->cb(l->ctx, result == 0x102);
-    if (!l->once) {                     /* rearm unless WT_EXECUTEONLYONCE */
+    if (!l->once && !__atomic_load_n(&l->unregistered, __ATOMIC_ACQUIRE)) {   /* rearm unless WT_EXECUTEONLYONCE or unregistered */
         int64_t rel = -(int64_t)l->ms * 10000;
         tt_SetThreadpoolWait(w, l->h, l->ms == 0xFFFFFFFF ? nullptr : &rel);
     }
@@ -511,6 +554,7 @@ static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORT
     if (!out || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_wait *l = new legacy_wait{ nullptr, cb, ctx, h, ms, (flags & 0x8) != 0 };
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
+    l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p) { delete (legacy_wait *)p; };
     int64_t rel = -(int64_t)ms * 10000;
     tt_SetThreadpoolWait(l->w, h, ms == 0xFFFFFFFF ? nullptr : &rel);
     *out = (HANDLE)l;
@@ -520,8 +564,13 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
 {
     legacy_wait *l = (legacy_wait *)wait;
     if (!l) return FALSE;
-    tt_CloseThreadpoolWait(l->w);
-    delete l;
+    __atomic_store_n(&l->unregistered, true, __ATOMIC_RELEASE);
+    if (tp_current == &l->w->owner) {   /* from its own callback: freed (and the event set) when the callback returns */
+        if (completion != (HANDLE)(LONG_PTR)-1) l->w->owner.done_event = completion;
+        tt_CloseThreadpoolWait(l->w);
+        return TRUE;
+    }
+    tt_CloseThreadpoolWait(l->w);   /* waits for running callbacks, frees l */
     if (completion && completion != (HANDLE)(LONG_PTR)-1) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
     return TRUE;
 }
