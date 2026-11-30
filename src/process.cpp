@@ -209,18 +209,58 @@ static char *resolve_ci(const char *path)
     return out;
 }
 
+/* Win32 path normalisation (RtlGetFullPathName_U), in place on a '/'-separated path: "." and ".."
+ * elements go lexically (".." never above the root of a rooted path; "C:\no\..\x" is "C:\x" even
+ * when "no" does not exist), the last element loses its trailing dots and spaces ("file." is
+ * "file"), and an inner element ending in a dot loses that one dot ("dir.\x" is "dir\x", "dir..\x"
+ * is "dir.\x"). \\?\ paths are taken as they are. */
+static void normalize_win_path(char *p, bool rooted)
+{
+    std::vector<std::string> out;
+    size_t lead = 0;   /* leading ".." of a relative path stay */
+    bool trailing_sep = false;
+    for (char *c = p; *c; ) {
+        while (*c == '/') c++;
+        if (!*c) break;
+        char *e = strchr(c, '/');
+        std::string comp(c, e ? (size_t)(e - c) : strlen(c));
+        bool last = !e;
+        if (e) { char *n = e; while (*n == '/') n++; if (!*n) { last = true; trailing_sep = true; } }
+        c = e ? e : c + comp.size();
+        if (comp == ".") continue;
+        if (comp == "..") {
+            if (out.size() > lead) out.pop_back();
+            else if (!rooted) { out.push_back(comp); lead++; }
+            continue;
+        }
+        bool dots = comp.find_first_not_of('.') == std::string::npos;
+        if (!dots) {
+            if (last && !trailing_sep) { while (!comp.empty() && (comp.back() == '.' || comp.back() == ' ')) comp.pop_back(); }
+            else if (comp.back() == '.') comp.pop_back();
+        }
+        if (comp.empty()) continue;
+        out.push_back(comp);
+    }
+    std::string r = rooted || p[0] == '/' ? "/" : "";
+    for (size_t i = 0; i < out.size(); i++) { if (i) r += '/'; r += out[i]; }
+    if (r.empty()) r = ".";
+    if (trailing_sep && !out.empty()) r += '/';
+    memcpy(p, r.c_str(), r.size() + 1);   /* never longer than the input */
+}
 char *tt_win_to_unix(const char *win)
 {
     if (!win) return NULL;
     char *tmp = strdup(win);
     for (char *c = tmp; *c; c++) if (*c == '\\') *c = '/';
     char *s = tmp;
+    bool verbatim = !strncmp(s, "//?/", 4);
     if (!strncmp(s, "//?/", 4) || !strncmp(s, "//./", 4)) s += 4;
     char *res;
     if (s[0] && s[1] == ':') {
         char drive = (char)tolower((unsigned char)s[0]);
-        const char *rest = s + 2;
+        char *rest = s + 2;
         while (*rest == '/') rest++;
+        if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
         if (drive == 'z') { res = ((char*)malloc(strlen(rest) + 2)); sprintf(res, "/%s", rest); }
         else {
             char link[64]; snprintf(link, sizeof link, "dosdevices/%c:", drive);
@@ -233,9 +273,13 @@ char *tt_win_to_unix(const char *win)
     } else if (s[0] == '/' && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
                s[1] != 0 && strncmp(s, "/tmp", 4) && strncmp(s, "/home", 5) && strncmp(s, "/usr", 4)) {
         /* "\foo" = root of the current drive (C:) */
+        if (!verbatim && s[1] != '/') normalize_win_path(s, true);
         res = ((char*)malloc(strlen(tt_prefix) + strlen(s) + 16));
         sprintf(res, "%s/drive_c%s", tt_prefix, s);
-    } else res = strdup(s);
+    } else {
+        if (!verbatim && s[0] != '/' && *s) normalize_win_path(s, false);   /* relative to the current directory */
+        res = strdup(s);
+    }
     free(tmp);
     size_t l = strlen(res);
     while (l > 1 && res[l - 1] == '/') res[--l] = 0;

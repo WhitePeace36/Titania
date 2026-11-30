@@ -552,6 +552,61 @@ static void test_copy_file(void)
     DeleteFileA("cp_src.bin"); DeleteFileA("cp_dst.bin");
 }
 
+/* path edge cases. A trailing backslash names a directory: an existing directory opens only with
+ * FILE_FLAG_BACKUP_SEMANTICS (ERROR_PATH_NOT_FOUND otherwise), a file is ERROR_INVALID_NAME (bug:
+ * the backslash was dropped and the directory or file opened). The last path element loses trailing
+ * dots and spaces, an inner element one trailing dot, and "..", "." go lexically (bug: taken
+ * literally, "file." was another file and "missing\..\x" failed); \\?\ paths stay as they are. */
+static void test_path_edges(void)
+{
+    SCHECK(CreateDirectoryA("pe_dir", NULL));
+    make_file("pe_dir\\f.bin");
+    HANDLE h;
+    SetLastError(0);
+    SCHECK(CreateFileA("pe_dir\\", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0);
+    SCHECK(CreateFileA("pe_dir\\", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
+    h = CreateFileA("pe_dir\\", GENERIC_READ, 3, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    SetLastError(0);
+    SCHECK(CreateFileA("pe_dir", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0);
+    SCHECK(CreateFileA("pe_dir", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0);
+    SCHECK(CreateFileA("pe_dir\\f.bin\\", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
+    SetLastError(0);
+    SCHECK(CreateFileA("pe_dir\\nothere\\", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0);
+    SCHECK(CreateFileA("pe_dir\\new.bin\\", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME && gone("pe_dir\\new.bin"));
+    SetLastError(0);
+    SCHECK(CreateFileA("pe_dir", GENERIC_READ, 3, NULL, CREATE_NEW, FILE_FLAG_BACKUP_SEMANTICS, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS);
+    /* trailing dots and spaces */
+    h = CreateFileA("pe_dir\\f.bin. . ", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL);
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    SCHECK(CreateDirectoryA("pe_sub.", NULL) && exists("pe_sub") && exists("pe_sub."));
+    make_file("pe_sub.\\g.bin");                               /* an inner element loses one dot */
+    SCHECK(exists("pe_sub\\g.bin"));
+    SetLastError(0);
+    SCHECK(GetFileAttributesA("pe_sub..\\g.bin") == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SCHECK(exists("pe_sub "));
+    SetLastError(0);
+    SCHECK(GetFileAttributesA("pe_sub \\g.bin") == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND);   /* spaces stay inside */
+    /* "." and ".." are lexical */
+    SCHECK(exists("pe_missing\\..\\pe_dir\\.\\f.bin"));
+    SCHECK(exists("C:\\..\\..\\windows"));
+    SCHECK(DeleteFileA("pe_nothing\\..\\pe_sub\\g.bin.") && gone("pe_sub\\g.bin"));
+    /* \\?\ is verbatim */
+    char full[MAX_PATH], v[MAX_PATH + 8];
+    GetFullPathNameA("pe_dir\\f.bin", MAX_PATH, full, NULL);
+    snprintf(v, sizeof v, "\\\\?\\%s", full);
+    SCHECK(exists(v));
+    strcat(v, ".");
+    SCHECK(gone(v));
+    DeleteFileA("pe_dir\\f.bin"); RemoveDirectoryA("pe_dir"); RemoveDirectoryA("pe_sub");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strncmp(argv[1], "share-", 6)) return share_child(argc, argv);
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
@@ -633,6 +688,7 @@ int main(int argc, char **argv) {
     test_disposition();
     test_rename();
     test_copy_file();
+    test_path_edges();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;

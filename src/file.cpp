@@ -140,6 +140,13 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
     of |= (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY;
     struct stat st;
     bool existed = stat(up, &st) == 0;
+    /* a trailing backslash names a directory: an existing one opens only as a directory
+     * (ERROR_PATH_NOT_FOUND without FILE_FLAG_BACKUP_SEMANTICS), a file is no directory */
+    size_t wl = strlen(wpath);
+    bool trailing = wl && (wpath[wl - 1] == '\\' || wpath[wl - 1] == '/');
+    if (trailing && existed && (!S_ISDIR(st.st_mode) || !(flags & FILE_FLAG_BACKUP_SEMANTICS))) {
+        free(up); tt_set_last_error(S_ISDIR(st.st_mode) ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE;
+    }
     extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share);
     if (existed && S_ISDIR(st.st_mode)) {
         /* without FILE_FLAG_BACKUP_SEMANTICS CreateFile opens non-directories only (STATUS_FILE_IS_A_DIRECTORY) */
@@ -154,6 +161,7 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         tt_set_last_error(disp == OPEN_ALWAYS || disp == CREATE_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
         return tt_handle_alloc(o);
     }
+    if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) { free(up); tt_set_last_error(123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE; }
     /* the file is truncated only after the share check passed (CREATE_ALWAYS on a file another
      * handle denies writing to must leave it as it is) */
     bool truncate = false;
