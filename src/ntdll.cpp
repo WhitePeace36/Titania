@@ -203,11 +203,77 @@ NTSTATUS_ reg_status(LONG e)
 
 /* ================================================================== files */
 
+/* ---- named pipes in the NT namespace (pipe.cpp): \Device\NamedPipe\<name>, \??\pipe\<name>, names
+ * relative to the pipe directory, and "" relative to a server end (its instance: unnamed pipes) */
+extern HANDLE tt_pipe_nt_dir(void);
+extern bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_dir);
+extern NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
+                                  ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit);
+extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info);
+extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info);
+extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
+namespace {
+/* true when oa names a pipe (or the pipe directory: *name empty) */
+bool nt_pipe_name(const OBJECT_ATTRIBUTES_ *oa, std::string *name, bool *is_dir)
+{
+    if (!oa || !oa->ObjectName) return false;
+    std::u16string n = ustr(oa->ObjectName);
+    *is_dir = false;
+    if (oa->RootDirectory) {
+        std::string rel = utf8(n);
+        return tt_pipe_nt_root(oa->RootDirectory, rel.c_str(), name, is_dir) && (*is_dir ? (*is_dir = rel.empty(), true) : true);
+    }
+    size_t skip = 0;
+    if (istarts(n, "\\Device\\NamedPipe")) skip = 17;
+    else if (istarts(n, "\\??\\pipe\\") || istarts(n, "\\GLOBAL??\\pipe\\")) skip = n.find(u'\\', istarts(n, "\\??\\") ? 4 : 10) + 1;
+    else return false;
+    if (skip == 17 && n.size() > 17 && n[17] != u'\\') return false;   /* \Device\NamedPipeX */
+    std::u16string rest = n.substr(skip);
+    if (!rest.empty() && rest[0] == u'\\' && skip == 17) rest = rest.substr(1);
+    *name = utf8(rest);
+    *is_dir = rest.empty();
+    return true;
+}
+}
+static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG disp, ULONG opts,
+                                                 ULONG type, ULONG rmode, ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, LONGLONG *timeout)
+{
+    (void)share;
+    if (!out || !io) return ST_INVALID_PARAMETER;
+    *out = NULL;
+    std::string name; bool dir;
+    if (!nt_pipe_name(oa, &name, &dir)) return io->Status = ST_OBJECT_NAME_INVALID;
+    if (dir && !oa->RootDirectory) return io->Status = ST_OBJECT_NAME_INVALID;
+    NTSTATUS_ st = tt_pipe_nt_create(out, access, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout, (oa->Attributes & 2) != 0);
+    io->Status = st;
+    io->Information = st ? 0 : 2;   /* FILE_CREATED */
+    return st;
+}
 static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
 {
     (void)alloc; (void)ea; (void)ealen;
     if (!out || !io) return ST_INVALID_PARAMETER;
     *out = NULL;
+    {
+        std::string pipe; bool pdir;
+        if (nt_pipe_name(oa, &pipe, &pdir)) {   /* the pipe directory, or the client end of a pipe */
+            HANDLE h;
+            if (pdir) h = tt_pipe_nt_dir();
+            else {
+                FN(cfp, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+                std::u16string w = u"\\\\.\\pipe\\" + wide(pipe);
+                struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, NULL, (oa->Attributes & 2) != 0 };
+                h = cfp((const WCHAR *)w.c_str(), access, share, &sa, 3, (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */, NULL);
+                if (h == (HANDLE)(LONG_PTR)-1) {
+                    DWORD e = tt_get_last_error();
+                    return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);
+                }
+            }
+            *out = h;
+            io->Information = 1;   /* FILE_OPENED */
+            return io->Status = ST_SUCCESS;
+        }
+    }
     std::u16string path;
     NTSTATUS_ st = nt_to_win32(oa, path);
     if (st) { io->Status = st; return st; }
@@ -275,6 +341,12 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
     if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o) return io->Status = ST_INVALID_HANDLE;
+    if (o->u.file.pipe && (cls == 23 || cls == 24)) {   /* FilePipeInformation, FilePipeLocalInformation */
+        ULONG_PTR info = 0;
+        NTSTATUS_ st = tt_pipe_query_info(o.get(), cls, buf, len, &info);
+        io->Information = info;
+        return io->Status = st;
+    }
     file_info fi = stat_handle(h);
     if (!fi.ok && cls != 14 && cls != 16 && cls != 8) return io->Status = ST_INVALID_HANDLE;
     uint8_t *b = (uint8_t *)buf;
@@ -331,6 +403,7 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
     io->Information = 0;
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o) return io->Status = ST_INVALID_HANDLE;
+    if (o->u.file.pipe && cls == 23) return io->Status = tt_pipe_set_info(o.get(), cls, buf, len);   /* FilePipeInformation */
     uint8_t *b = (uint8_t *)buf;
     switch (cls) {
     case 13: case 64: {                                                                                                        /* FileDispositionInformation(Ex) */
@@ -555,8 +628,23 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
     if (io) { io->Status = ST_INVALID_DEVICE_REQUEST; io->Information = 0; }
     return ST_INVALID_DEVICE_REQUEST;
 }
+/* named pipes take the FSCTL_PIPE_* codes (pipe.cpp; synchronous) */
 static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
-{ return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl); }
+{
+    tt::Ref o = tt::handle(h, 0);
+    if (o && o->type == TT_OBJ_FILE && o->u.file.pipe && (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */) {
+        o = tt::Ref();
+        DWORD saved = tt_get_last_error();
+        ULONG_PTR info = 0;
+        NTSTATUS_ st = tt_pipe_fsctl(h, code, in, inl, out, outl, &info);
+        tt_set_last_error(saved);
+        if (io) { io->Status = st; io->Information = info; }
+        if (ev && st >= 0) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+        (void)apc; (void)ctx;
+        return st;
+    }
+    return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
+}
 static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
@@ -1379,7 +1467,7 @@ TT_EXPORTS("userenv", userenv_gp, TT_X(RegisterGPNotification), TT_X(UnregisterG
 
 TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(NtCreateFile), TT_X(NtOpenFile), TT_X(NtClose), TT_X(NtQueryInformationFile), TT_X(NtSetInformationFile),
-    TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile), TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile),
+    TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile), TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile), TT_X(NtCreateNamedPipeFile),
     TT_X(NtFlushBuffersFile), TT_X(NtQuerySystemInformation), TT_X(NtQueryInformationProcess), TT_X(NtSetInformationProcess),
     TT_X(NtQueryInformationThread), TT_X(NtSetInformationThread), TT_X(NtYieldExecution), TT_X(NtQueryObject),
     TT_X(NtDuplicateObject), TT_X(NtWaitForMultipleObjects), TT_X(NtWaitForSingleObject), TT_X(NtCreateEvent), TT_X(NtSetEvent),

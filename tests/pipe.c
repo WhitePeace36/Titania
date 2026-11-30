@@ -831,6 +831,82 @@ static void test_cross_process_instances(void)
     CloseHandle(mine);
 }
 
+/* the NT layer: \Device\NamedPipe\ as a directory, NtCreateNamedPipeFile (also unnamed pipes, opened
+ * relative to the server end), FSCTL_PIPE_*, FilePipe(Local)Information (bug: all missing) */
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR_;
+typedef struct { ULONG Length; HANDLE RootDirectory; USTR_ *ObjectName; ULONG Attributes; void *sd, *sqos; } OA_;
+typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB2_;
+typedef LONG (WINAPI *ntcnp_t)(HANDLE *, ULONG, OA_ *, IOSB2_ *, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, LARGE_INTEGER *);
+typedef LONG (WINAPI *ntopen_t)(HANDLE *, ULONG, OA_ *, IOSB2_ *, ULONG, ULONG);
+typedef LONG (WINAPI *ntfsctl_t)(HANDLE, HANDLE, void *, void *, IOSB2_ *, ULONG, void *, ULONG, void *, ULONG);
+typedef LONG (WINAPI *ntqi_t)(HANDLE, IOSB2_ *, void *, ULONG, int);
+static void ustr(USTR_ *u, const WCHAR *s) { u->Buffer = (WCHAR *)s; u->Length = u->MaximumLength = (USHORT)(wcslen(s) * 2); }
+static void test_nt_layer(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    ntcnp_t cnp = (ntcnp_t)GetProcAddress(nt, "NtCreateNamedPipeFile");
+    ntopen_t nopen = (ntopen_t)GetProcAddress(nt, "NtOpenFile");
+    ntfsctl_t fsctl = (ntfsctl_t)GetProcAddress(nt, "NtFsControlFile");
+    ntqi_t qi = (ntqi_t)GetProcAddress(nt, "NtQueryInformationFile"), si = (ntqi_t)GetProcAddress(nt, "NtSetInformationFile");
+    CHECK(cnp && nopen && fsctl && qi && si);
+    if (!cnp || !nopen || !fsctl || !qi || !si) return;
+    USTR_ us; OA_ oa = { sizeof oa, NULL, &us, 0x40, NULL, NULL }; IOSB2_ io;
+    HANDLE dir = NULL, srv = NULL, cli = NULL;
+    ustr(&us, L"\\Device\\NamedPipe\\");
+    CHECK(nopen(&dir, GENERIC_READ | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) == 0 && dir);
+    /* an unnamed pipe: created relative to the directory, its client relative to the server end */
+    LARGE_INTEGER to; to.QuadPart = -500000;   /* 50 ms */
+    ustr(&us, L""); oa.RootDirectory = dir;
+    CHECK(cnp(&srv, GENERIC_READ | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 2 /* FILE_CREATE */,
+              0x20 /* FILE_SYNCHRONOUS_IO_NONALERT */, 0, 0, 0, 1, 4096, 4096, &to) == 0 && srv && io.Information == 2);
+    oa.RootDirectory = srv;
+    CHECK(nopen(&cli, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ, 0x20) == 0 && cli);
+    DWORD n; char b[16] = { 0 };
+    CHECK(WriteFile(cli, "unnamed", 7, &n, NULL) && ReadFile(srv, b, sizeof b, &n, NULL) && n == 7 && !memcmp(b, "unnamed", 7));
+    struct { ULONG type, config, max, cur, inq, avail, outq, wq, state, end; } local;
+    CHECK(qi(srv, &io, &local, sizeof local, 24) == 0 && io.Information == 40 && local.type == 0 && local.config == 0 /* inbound */ &&
+          local.max == 1 && local.cur == 1 && local.state == 3 /* connected */ && local.end == 1);
+    CHECK(qi(cli, &io, &local, sizeof local, 24) == 0 && local.end == 0);
+    CHECK(qi(srv, &io, &local, 8, 24) == (LONG)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
+    CloseHandle(cli); CloseHandle(srv);
+    /* a named message pipe: FILE_CREATE twice is STATUS_ACCESS_DENIED; read mode through FilePipeInformation */
+    WCHAR full[96]; wsprintfW(full, L"\\Device\\NamedPipe\\titania_nt_%lu", GetCurrentProcessId());
+    ustr(&us, full); oa.RootDirectory = NULL;
+    CHECK(cnp(&srv, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 2, 0x20, 1, 1, 0, 2, 0, 0, &to) == 0);
+    HANDLE again = NULL;
+    CHECK(cnp(&again, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 2, 0x20, 1, 1, 0, 2, 0, 0, &to) == (LONG)0xC0000022);
+    struct { ULONG read_mode, completion; } pi;
+    CHECK(qi(srv, &io, &pi, sizeof pi, 23) == 0 && pi.read_mode == 1 && pi.completion == 0);
+    WCHAR win[96]; wsprintfW(win, L"\\\\.\\pipe\\titania_nt_%lu", GetCurrentProcessId());
+    cli = CreateFileW(win, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(cli != INVALID_HANDLE_VALUE);
+    pi.read_mode = 1; pi.completion = 0;
+    CHECK(si(cli, &io, &pi, sizeof pi, 23) == 0);
+    DWORD state = 0;
+    CHECK(GetNamedPipeHandleStateW(cli, &state, NULL, NULL, NULL, NULL, 0) && state == PIPE_READMODE_MESSAGE);
+    /* FSCTL_PIPE_PEEK: FILE_PIPE_PEEK_BUFFER with the state, the bytes and the message */
+    CHECK(WriteFile(srv, "message", 7, &n, NULL));
+    struct { ULONG state, avail, msgs, msglen; char data[4]; } pk;
+    CHECK(fsctl(cli, NULL, NULL, NULL, &io, 0x11400C, NULL, 0, &pk, sizeof pk) == (LONG)0x80000005 && io.Information == 20 &&
+          pk.state == 3 && pk.avail == 7 && pk.msgs == 1 && pk.msglen == 7 && !memcmp(pk.data, "mess", 4));
+    CHECK(ReadFile(cli, b, sizeof b, &n, NULL) && n == 7);
+    /* FSCTL_PIPE_WAIT on the directory: the instance is busy, the wait times out */
+    struct { LARGE_INTEGER t; ULONG len; BOOLEAN specified; WCHAR name[64]; } wt;
+    WCHAR rel[64]; wsprintfW(rel, L"titania_nt_%lu", GetCurrentProcessId());
+    wt.t.QuadPart = -1000000; wt.len = (ULONG)wcslen(rel) * 2; wt.specified = TRUE; memcpy(wt.name, rel, wt.len);
+    CHECK(fsctl(dir, NULL, NULL, NULL, &io, 0x110018, &wt, 14 + wt.len, NULL, 0) == (LONG)0xC00000B5);   /* STATUS_IO_TIMEOUT */
+    /* FSCTL_PIPE_DISCONNECT, then the state; FSCTL_PIPE_LISTEN on a disconnected instance waits for a client */
+    CHECK(fsctl(srv, NULL, NULL, NULL, &io, 0x110004, NULL, 0, NULL, 0) == 0);
+    CHECK(qi(srv, &io, &local, sizeof local, 24) == 0 && local.state == 1 /* disconnected */);
+    CHECK(fsctl(cli, NULL, NULL, NULL, &io, 0x11400C, NULL, 0, &pk, sizeof pk) == (LONG)0xC00000B0);   /* STATUS_PIPE_DISCONNECTED */
+    CloseHandle(cli);
+    CHECK(fsctl(dir, NULL, NULL, NULL, &io, 0x110008, NULL, 0, NULL, 0) == (LONG)0xC0000010);   /* not on the directory */
+    CloseHandle(srv);
+    ustr(&us, L"\\Device\\NamedPipe\\titania_no_such_pipe");
+    CHECK(nopen(&cli, GENERIC_READ | SYNCHRONIZE, &oa, &io, 0, 0x20) == (LONG)0xC0000034);   /* STATUS_OBJECT_NAME_NOT_FOUND */
+    CloseHandle(dir);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* a hang shows how far it got */
@@ -958,6 +1034,7 @@ int main(int argc, char **argv)
     printf("flush\n"); test_flush();
     printf("transact\n"); test_transact();
     printf("cross_process_instances\n"); test_cross_process_instances();
+    printf("nt_layer\n"); test_nt_layer();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

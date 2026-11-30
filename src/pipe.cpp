@@ -174,6 +174,7 @@ struct tt_pipe {
     int listen_fd = -1;              /* server: the instance's listening socket */
     uint32_t sock_id = 0;            /* server: its name (sock_path) */
     bool server = false, message = false, nowait = false;
+    bool dir = false;                /* \Device\NamedPipe\ itself (NtOpenFile): the root of pipe names */
     DWORD read_mode = 0;             /* PIPE_READMODE_MESSAGE (2) or byte (0) */
     std::string name;                /* as given after \\.\pipe\ */
     pthread_mutex_t rl = PTHREAD_MUTEX_INITIALIZER;   /* reads and the leftover */
@@ -564,6 +565,7 @@ static WINAPI BOOL tt_WaitNamedPipeA(const char *name, DWORD timeout) { tt::U16 
 /* ================================================================== I/O (file.cpp's ReadFile/WriteFile) */
 
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
+typedef struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } SECURITY_ATTRIBUTES_;
 /* ReadFile/WriteFile on a pipe end. An overlapped handle pends through iocp.cpp; a synchronous one
  * waits (PIPE_NOWAIT: ERROR_NO_DATA at once). A failure before the transfer leaves the OVERLAPPED
  * pending and signals nothing, as Windows does. */
@@ -921,6 +923,185 @@ bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok)
         free(w);
     } else { *ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); }
     return true;
+}
+
+/* ================================================================== the NT layer (ntdll.cpp) */
+
+/* \Device\NamedPipe\ opened as a directory: the root of relative pipe names, FSCTL_PIPE_WAIT */
+HANDLE tt_pipe_nt_dir(void)
+{
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    o->u.file.fd = -1;
+    tt_pipe *p = new tt_pipe();
+    p->dir = true;
+    o->u.file.pipe = p;
+    return tt_handle_alloc(o);
+}
+/* the pipe name a relative NT name stands for: under the pipe directory, or "" under a server end
+ * (its own instance: how unnamed pipes get their client); false: not a pipe root */
+bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_dir)
+{
+    tt::Ref ref; tt_pipe *p = pipe_of(root, ref);
+    if (!p) return false;
+    *is_dir = p->dir;
+    if (p->dir) { *name = rel; return true; }
+    if (*rel) return false;
+    *name = p->name;
+    return true;
+}
+/* NtCreateNamedPipeFile: an instance of "name" ("" makes an unnamed pipe); access and options give
+ * the direction and overlapped mode, the disposition FILE_CREATE is FILE_FLAG_FIRST_PIPE_INSTANCE */
+NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
+                           ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit)
+{
+    static uint32_t unnamed;
+    std::string n = name;
+    if (n.empty()) {   /* an unnamed pipe: a name nobody else can guess */
+        char b[96]; uint64_t r = tt_monotonic_100ns();
+        snprintf(b, sizeof b, "<unnamed>\\%u.%u.%llx", (unsigned)getpid(), __atomic_add_fetch(&unnamed, 1, __ATOMIC_RELAXED), (unsigned long long)r);
+        n = b;
+    }
+    DWORD rights = tt_file_access(access);
+    DWORD open_mode = ((rights & 1) ? 1u : 0u) | ((rights & 2) ? 2u : 0u);   /* FILE_READ_DATA: inbound; FILE_WRITE_DATA: outbound */
+    if (!(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */)) open_mode |= 0x40000000;   /* FILE_FLAG_OVERLAPPED */
+    if (disp == 2 /* FILE_CREATE */) open_mode |= 0x00080000;
+    else if (disp != 3 /* FILE_OPEN_IF */ && disp != 1 /* FILE_OPEN */) return ST_INVALID_PARAMETER;
+    if (type > 1 || rmode > 1 || cmode > 1) return ST_INVALID_PARAMETER;
+    DWORD mode = type << 2 | rmode << 1 | cmode;
+    DWORD ms = 0;
+    if (timeout && *timeout < 0) ms = (DWORD)(-*timeout / 10000);
+    std::string full = "\\\\.\\pipe\\" + n;
+    tt::U16 w(full.c_str());
+    SECURITY_ATTRIBUTES_ sa = { sizeof sa, NULL, inherit };
+    HANDLE h = tt_CreateNamedPipeW(w, open_mode, mode, max_inst == 0xFFFFFFFF ? 255 : max_inst, out_quota, in_quota, ms, &sa);
+    if (h == INVALID_HANDLE_VALUE) {
+        switch (tt_get_last_error()) {
+        case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;
+        case ERROR_PIPE_BUSY_: return (NTSTATUS)0xC000020E;   /* STATUS_INSTANCE_NOT_AVAILABLE */
+        case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
+        case ERROR_INVALID_NAME_: return (NTSTATUS)0xC0000033;
+        default: return (NTSTATUS)0xC000009A;   /* INSUFFICIENT_RESOURCES */
+        }
+    }
+    *out = h;
+    return 0;
+}
+/* FSCTL_PIPE_*: synchronous here (an overlapped handle's LISTEN waits too) */
+NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info)
+{
+    tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
+    *info = 0;
+    if (!p) return (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
+    auto fail = [](void) -> NTSTATUS {
+        switch (tt_get_last_error()) {
+        case ERROR_PIPE_CONNECTED_: return (NTSTATUS)0xC00000B2;
+        case ERROR_PIPE_LISTENING_: return ST_PIPE_LISTENING;
+        case ERROR_PIPE_NOT_CONNECTED_: return ST_PIPE_DISCONNECTED;
+        case ERROR_NO_DATA_: return ST_PIPE_CLOSING;
+        case ERROR_BAD_PIPE_: return (NTSTATUS)0xC00000AD;   /* STATUS_INVALID_PIPE_STATE */
+        case ERROR_PIPE_BUSY_: return (NTSTATUS)0xC00000AE;
+        case ERROR_SEM_TIMEOUT_: return (NTSTATUS)0xC00000B5;   /* STATUS_IO_TIMEOUT */
+        case ERROR_FILE_NOT_FOUND: return (NTSTATUS)0xC0000034;
+        case ERROR_MORE_DATA: return ST_BUFFER_OVERFLOW;
+        case ERROR_BROKEN_PIPE_: return ST_PIPE_BROKEN;
+        case ERROR_INVALID_FUNCTION_: return (NTSTATUS)0xC0000010;
+        default: return (NTSTATUS)0xC0000001;
+        }
+    };
+    switch (code) {
+    case 0x110008: {   /* FSCTL_PIPE_LISTEN */
+        if (p->dir) return (NTSTATUS)0xC0000010;
+        bool ov = ref->u.file.overlapped;
+        ref->u.file.overlapped = false;   /* wait here */
+        BOOL ok = tt_ConnectNamedPipe(h, NULL);
+        ref->u.file.overlapped = ov;
+        return ok ? 0 : fail();
+    }
+    case 0x110004: return tt_DisconnectNamedPipe(h) ? 0 : fail();   /* FSCTL_PIPE_DISCONNECT */
+    case 0x11400C: {   /* FSCTL_PIPE_PEEK: FILE_PIPE_PEEK_BUFFER { state, available, messages, message length, data } */
+        if (outl < 16) return (NTSTATUS)0xC0000023;
+        DWORD got = 0, avail = 0, left = 0;
+        if (!peek_pipe(ref.get(), p, (char *)out + 16, outl - 16, &got, &avail, &left)) return fail();
+        ULONG *b = (ULONG *)out;
+        b[0] = 3;   /* FILE_PIPE_CONNECTED_STATE */
+        b[1] = avail; b[2] = p->message && avail ? 1 : 0; b[3] = p->message ? got + left : 0;
+        *info = 16 + got;
+        return p->message && left ? ST_BUFFER_OVERFLOW : 0;
+    }
+    case 0x11C017: {   /* FSCTL_PIPE_TRANSCEIVE */
+        DWORD n = 0;
+        BOOL ok = tt_TransactNamedPipe(h, in, inl, out, outl, &n, NULL);
+        *info = n;
+        return ok ? 0 : fail();
+    }
+    case 0x110018: {   /* FSCTL_PIPE_WAIT on the pipe directory: FILE_PIPE_WAIT_FOR_BUFFER */
+        if (!p->dir) return (NTSTATUS)0xC0000010;
+        if (inl < 14) return ST_INVALID_PARAMETER;
+        LONGLONG t = *(LONGLONG *)in;
+        ULONG nl = *(ULONG *)((char *)in + 8);
+        bool specified = *((BOOLEAN *)in + 12);
+        if (16 + nl > inl + 2 && nl) return ST_INVALID_PARAMETER;
+        std::u16string nm((const char16_t *)((char *)in + 14), nl / 2);
+        std::u16string full = u"\\\\.\\pipe\\" + nm;
+        DWORD ms = !specified ? 0 /* the server's default */ : t < 0 ? (DWORD)(-t / 10000) : t == 0 ? 0 : 0xFFFFFFFF;
+        if (specified && t < 0 && !ms) ms = 1;
+        return tt_WaitNamedPipeW((const WCHAR *)full.c_str(), ms) ? 0 : fail();
+    }
+    case 0x11C028: {   /* FSCTL_PIPE_QUERY_CLIENT_PROCESS (the pid, as a ULONG_PTR) */
+        if (outl < sizeof(ULONG_PTR)) return (NTSTATUS)0xC0000023;
+        ULONG pid = 0;
+        if (!pipe_pid(h, &pid, true)) return fail();
+        *(ULONG_PTR *)out = pid; *info = sizeof(ULONG_PTR);
+        return 0;
+    }
+    }
+    return (NTSTATUS)0xC0000010;
+}
+/* FilePipeInformation (23: read mode, completion mode) and FilePipeLocalInformation (24) */
+NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info)
+{
+    tt_pipe *p = o->u.file.pipe;
+    ULONG *b = (ULONG *)buf;
+    *info = 0;
+    if (cls == 23) {
+        if (len < 8) return (NTSTATUS)0xC0000004;
+        b[0] = p->read_mode ? 1 : 0; b[1] = p->nowait ? 1 : 0;
+        *info = 8;
+        return 0;
+    }
+    if (cls == 24) {
+        if (len < 40) return (NTSTATUS)0xC0000004;
+        ns_slot *s = slot_of(p);
+        memset(b, 0, 40);
+        b[0] = p->message ? 1 : 0;                                   /* NamedPipeType */
+        b[1] = s ? (s->open_mode == 3 ? 2 : s->open_mode == 1 ? 0 : 1) : 2;   /* NamedPipeConfiguration: inbound 0, outbound 1, full duplex 2 */
+        b[2] = p->n ? p->n->pg->max_inst : 1;                         /* MaximumInstances */
+        if (p->n) { guard(p->n); b[3] = (ULONG)live_count(p->n); unguard(p->n); } else b[3] = 1;   /* CurrentInstances */
+        b[4] = s ? s->in_size : 4096;                                 /* InboundQuota */
+        int q = 0;
+        if (o->u.file.fd >= 0 && ioctl(o->u.file.fd, FIONREAD, &q) < 0) q = 0;
+        b[5] = (ULONG)q + (ULONG)p->left_size();                     /* ReadDataAvailable */
+        b[6] = s ? s->out_size : 4096;                                /* OutboundQuota */
+        b[7] = b[6];                                                  /* WriteQuotaAvailable */
+        uint32_t st = p->server ? slot_state(p) : client_dropped(p) ? (uint32_t)S_DISCONNECTED : (uint32_t)S_CONNECTED;
+        b[8] = st == S_LISTENING ? 2 : st == S_CONNECTED ? 3 : 1;    /* NamedPipeState: disconnected 1, listening 2, connected 3 */
+        b[9] = p->server ? 1 : 0;                                     /* NamedPipeEnd: client 0, server 1 */
+        *info = 40;
+        return 0;
+    }
+    return (NTSTATUS)0xC0000003;
+}
+NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len)
+{
+    tt_pipe *p = o->u.file.pipe;
+    if (cls != 23) return (NTSTATUS)0xC0000003;
+    if (len < 8) return (NTSTATUS)0xC0000004;
+    ULONG *b = (ULONG *)buf;
+    if (b[0] > 1 || b[1] > 1) return ST_INVALID_PARAMETER;
+    if (b[0] && !p->message) return (NTSTATUS)0xC00000B4;   /* STATUS_INVALID_READ_MODE */
+    p->read_mode = b[0] ? 2 : 0;
+    p->nowait = b[1];
+    return 0;
 }
 
 TT_EXPORTS("kernel32", pipes,
