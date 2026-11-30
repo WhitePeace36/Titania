@@ -1404,8 +1404,8 @@ static void test_mix_loopback(IDirectSound8 *ds)
         CHECK_HR(IDirectSoundBuffer_SetPan(b, DSBPAN_LEFT), DS_OK);
         CHECK_HR(IDirectSoundBuffer_SetPan(b2, DSBPAN_RIGHT), DS_OK);
         CHECK_HR(IDirectSoundBuffer_Play(b2, 0, 0, DSBPLAY_LOOPING), DS_OK);
-        rec_pump(250, 0);
-        rec_pump(300, 1);
+        double sl, sr;
+        measure(1500, &sl, &sr);   /* settles on the new tone first, then records 300 ms */
         double l1 = goertzel(rec.buf, rec.n, rec.ch, 1000, rec.rate), r1 = goertzel(rec.buf + 1, rec.n, rec.ch, 1000, rec.rate);
         double l2 = goertzel(rec.buf, rec.n, rec.ch, 1500, rec.rate), r2 = goertzel(rec.buf + 1, rec.n, rec.ch, 1500, rec.rate);
         CHECK(fabs(db(l1, l0)) < 1.5 && fabs(db(r2, l0)) < 1.5 && db(r1, l1) < -40 && db(l2, r2) < -40);
