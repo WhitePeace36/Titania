@@ -89,6 +89,17 @@ static IXAudio2VoiceCallbackVtbl cb_vtbl = { cb_pass_start, cb_pass_end, cb_stre
 static IXAudio2VoiceCallback vcb = { &cb_vtbl };
 static void cb_reset(void) { n_start = n_end = n_loop = n_stream = n_pass_start = n_pass_end = 0; last_end_ctx = NULL; refill_voice = NULL; refills = 0; }
 
+/* which voice's OnVoiceProcessingPassStart came in which order (0: order_cb[0], 1: order_cb[1]) */
+static volatile LONG order_n;
+static int order_log[16];
+static IXAudio2VoiceCallback order_cb[2];
+static void WINAPI ocb_pass_start(IXAudio2VoiceCallback *This, UINT32 req) { (void)req; if (order_n < 16) order_log[order_n++] = (int)(This - order_cb); }
+static void WINAPI ocb_nop(IXAudio2VoiceCallback *This) { (void)This; }
+static void WINAPI ocb_ctx(IXAudio2VoiceCallback *This, void *c) { (void)This; (void)c; }
+static void WINAPI ocb_err(IXAudio2VoiceCallback *This, void *c, HRESULT e) { (void)This; (void)c; (void)e; }
+static IXAudio2VoiceCallbackVtbl ocb_vtbl = { ocb_pass_start, ocb_nop, ocb_nop, ocb_ctx, ocb_ctx, ocb_ctx, ocb_err };
+static IXAudio2VoiceCallback order_cb[2] = { { &ocb_vtbl }, { &ocb_vtbl } };
+
 static volatile LONG e_start, e_end;
 static void WINAPI ecb_start(IXAudio2EngineCallback *This) { (void)This; InterlockedIncrement(&e_start); }
 static void WINAPI ecb_end(IXAudio2EngineCallback *This) { (void)This; InterlockedIncrement(&e_end); }
@@ -417,6 +428,82 @@ static void test_xaudio29(HMODULE xa_dll)
     IXAudio2_Release(xa);
 }
 
+/* A source voice whose queue runs dry while it is resampled (44.1 -> 48 kHz): its last frames still
+ * play and count in SamplesPlayed (bug: the two frames the interpolator needed lookahead for waited
+ * for the next buffer, SamplesPlayed stopped two short of the frames submitted, and an
+ * end-of-stream buffer lost them). */
+static int loud_frames(void) { int n = 0; for (int i = 0; i < tap_frames; i++) if (fabsf(tap_buf[i]) > 0.25f) n++; return n; }
+static UINT64 samples_played(IXAudio2SourceVoice *s) { XAUDIO2_VOICE_STATE st; IXAudio2SourceVoice_GetState(s, &st, 0); return st.SamplesPlayed; }
+/* a few more passes of the voice (robust under load, unlike a fixed sleep) */
+static void settle(void) { LONG p = n_pass_end; CHECK(wait_for(&n_pass_end, p + 3, 3000)); }
+static void test_starve29(create_t create)
+{
+    IXAudio2 *xa = NULL;
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa) return;
+    XAUDIO2_EFFECT_DESCRIPTOR tapd = { (IUnknown *)&tap, TRUE, 1 };
+    XAUDIO2_EFFECT_CHAIN tapc = { 1, &tapd };
+    IXAudio2MasteringVoice *master = NULL;
+    IXAudio2SourceVoice *src = NULL;
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &master, 1, 48000, 0, NULL, &tapc, AudioCategory_GameEffects) == S_OK && master);
+    WAVEFORMATEX f = { WAVE_FORMAT_IEEE_FLOAT, 1, 44100, 44100 * 4, 4, 32, 0 };
+    CHECK(master && IXAudio2_CreateSourceVoice(xa, &src, &f, 0, 2.0f, &vcb, NULL, NULL) == S_OK && src);
+    if (!src) { IXAudio2_Release(xa); return; }
+    for (int i = 0; i < 4410; i++) src_f[i] = 0.5f;   /* 100 ms of DC */
+    XAUDIO2_BUFFER b = { 0, 4410 * 4, (const BYTE *)src_f, 0, 0, 0, 0, 0, NULL };
+    cb_reset();
+    tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL) == S_OK);
+    CHECK(IXAudio2SourceVoice_Start(src, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+    CHECK(wait_for(&n_end, 1, 2000));
+    settle();   /* starving passes */
+    tap_stop();
+    int loud = loud_frames();
+    printf("starved: SamplesPlayed %u, %d loud output frames (4800 expected)\n", (unsigned)samples_played(src), loud);
+    CHECK(samples_played(src) == 4410);
+    CHECK(loud >= 4799 && loud <= 4801);   /* 4410 frames at 48/44.1 */
+    /* the next buffer continues the count; starving again changes nothing */
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL) == S_OK);
+    CHECK(wait_for(&n_end, 2, 2000));
+    settle();
+    CHECK(samples_played(src) == 2 * 4410);
+    /* five buffers with a rate change on the way (Wine's test): every frame counts */
+    IXAudio2SourceVoice_Stop(src, 0, XAUDIO2_COMMIT_NOW);
+    UINT64 base = samples_played(src);
+    cb_reset();
+    for (int i = 0; i < 5; i++) CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL) == S_OK);
+    CHECK(IXAudio2SourceVoice_SetFrequencyRatio(src, 48000.0f / 44100.0f, XAUDIO2_COMMIT_NOW) == S_OK);
+    IXAudio2SourceVoice_Start(src, 0, XAUDIO2_COMMIT_NOW);
+    Sleep(150);
+    IXAudio2SourceVoice_SetFrequencyRatio(src, 0.9f, XAUDIO2_COMMIT_NOW);
+    CHECK(wait_for(&n_end, 5, 3000));
+    settle();
+    CHECK(samples_played(src) - base == 5 * 4410);
+    IXAudio2SourceVoice_SetFrequencyRatio(src, 1.0f, XAUDIO2_COMMIT_NOW);
+    /* an end-of-stream buffer plays to its last frame, then SamplesPlayed starts over */
+    b.Flags = XAUDIO2_END_OF_STREAM;
+    cb_reset();
+    tap_start();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL) == S_OK);
+    CHECK(wait_for(&n_stream, 1, 2000));
+    settle();
+    tap_stop();
+    loud = loud_frames();
+    printf("end of stream: %d loud output frames (4800 expected)\n", loud);
+    CHECK(loud >= 4799 && loud <= 4801);
+    CHECK(samples_played(src) == 0);
+    /* and the voice starts afresh on a new stream */
+    b.Flags = 0;
+    cb_reset();
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL) == S_OK);
+    CHECK(wait_for(&n_end, 1, 2000));
+    settle();
+    CHECK(samples_played(src) == 4410);
+    IXAudio2SourceVoice_DestroyVoice(src);
+    IXAudio2MasteringVoice_DestroyVoice(master);
+    IXAudio2_Release(xa);
+}
+
 /* ------------------------------------------------------------------ 2.7 through COM */
 /* the 2.7 IXAudio2 vtable: three methods more, the device index in CreateMasteringVoice */
 typedef struct { WCHAR DeviceID[256], DisplayName[256]; int Role; WAVEFORMATEXTENSIBLE OutputFormat; } XA27_DEVICE_DETAILS;
@@ -434,6 +521,9 @@ typedef struct {
                                         const XAUDIO2_VOICE_SENDS *, const XAUDIO2_EFFECT_CHAIN *);
     HRESULT (WINAPI *CreateSubmixVoice)(IXAudio27 *, void **, UINT32, UINT32, UINT32, UINT32, const XAUDIO2_VOICE_SENDS *, const XAUDIO2_EFFECT_CHAIN *);
     HRESULT (WINAPI *CreateMasteringVoice)(IXAudio27 *, IXAudio2MasteringVoice **, UINT32, UINT32, UINT32, UINT32, const XAUDIO2_EFFECT_CHAIN *);
+    HRESULT (WINAPI *StartEngine)(IXAudio27 *);
+    void (WINAPI *StopEngine)(IXAudio27 *);
+    HRESULT (WINAPI *CommitChanges)(IXAudio27 *, UINT32);
 } IXAudio27Vtbl;
 struct IXAudio27 { IXAudio27Vtbl *lpVtbl; };
 DEFINE_GUID(CLSID_XAudio27, 0x5a508685, 0xa254, 0x4fba, 0x9b, 0x82, 0x9a, 0x24, 0xb0, 0x03, 0x06, 0xaf);
@@ -475,7 +565,9 @@ static void test_xaudio27(void)
     IXAudio2SourceVoice_Start(src, 0, 0);
     CHECK(wait_for(&n_stream, 1, 2000));
     tap_stop();
-    /* GetState in 2.7 has no flags argument: SamplesPlayed is always filled in */
+    /* GetState in 2.7 has no flags argument: SamplesPlayed is always filled in. On i386 these calls
+     * also check the stack stays balanced (bug: the 2.8 GetState popped one argument more than 2.7
+     * callers push; the repeated calls below crashed the 32-bit test) */
     typedef void (WINAPI *getstate27_t)(IXAudio2SourceVoice *, XAUDIO2_VOICE_STATE *);
     XAUDIO2_VOICE_STATE st = { (void *)1, 9, 77 };
     ((getstate27_t)src->lpVtbl->GetState)(src, &st);
@@ -483,7 +575,80 @@ static void test_xaudio27(void)
     int at = first_nonzero(tap_buf, tap_frames, 1);
     CHECK(at >= 0 && fabs(goertzel(tap_buf + at, 4000, 1, 440, 48000) - 0.5) < 0.01);
     CHECK(IXAudio2SourceVoice_SetSourceSampleRate(src, 44100) == S_OK);
+    CHECK(IXAudio2SourceVoice_SetSourceSampleRate(src, 48000) == S_OK);
+
+    /* a loop that ends before PlayBegin is never reached: 2.7 plays just the play region
+     * (bug: it looped back to LoopBegin) */
+    XAUDIO2_BUFFER lb = { 0, 4800 * 4, (const BYTE *)src_f, 2400, 0, 0, 2400, 1, NULL };
+    cb_reset();
+    ((getstate27_t)src->lpVtbl->GetState)(src, &st);
+    UINT64 base = st.SamplesPlayed;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &lb, NULL) == S_OK);
+    CHECK(wait_for(&n_end, 1, 2000));
+    settle();
+    ((getstate27_t)src->lpVtbl->GetState)(src, &st);
+    CHECK(n_loop == 0 && st.SamplesPlayed - base == 2400);
+    /* a loop ending after PlayEnd (refused by 2.8+): to LoopEnd, once round the loop, then PlayEnd */
+    lb.PlayBegin = 2400; lb.PlayLength = 480; lb.LoopBegin = 0; lb.LoopLength = 3600; lb.LoopCount = 1;
+    cb_reset();
+    base = st.SamplesPlayed;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &lb, NULL) == S_OK);
+    CHECK(wait_for(&n_end, 1, 2000));
+    settle();
+    ((getstate27_t)src->lpVtbl->GetState)(src, &st);
+    CHECK(n_loop == 1 && st.SamplesPlayed - base == 1200 + 2880);
     IXAudio2SourceVoice_DestroyVoice(src);
+
+    /* 2.7 processes the newest source voice first (Wine's callback-order tests) */
+    IXAudio2SourceVoice *older = NULL, *newer = NULL;
+    CHECK(xa->lpVtbl->CreateSourceVoice(xa, &older, &f32, 0, 2.0f, &order_cb[0], NULL, NULL) == S_OK);
+    CHECK(xa->lpVtbl->CreateSourceVoice(xa, &newer, &f32, 0, 2.0f, &order_cb[1], NULL, NULL) == S_OK);
+    XAUDIO2_BUFFER ob = { 0, 4800 * 4, (const BYTE *)src_f, 0, 0, 0, 0, 0, NULL };
+    if (older && newer) {
+        IXAudio2SourceVoice_SubmitSourceBuffer(older, &ob, NULL);
+        IXAudio2SourceVoice_SubmitSourceBuffer(newer, &ob, NULL);
+        order_n = 0;
+        IXAudio2SourceVoice_Start(older, 0, 9);
+        IXAudio2SourceVoice_Start(newer, 0, 9);
+        CHECK(xa->lpVtbl->CommitChanges(xa, 9) == S_OK);   /* both start in the same pass */
+        DWORD t0 = GetTickCount();
+        while (order_n < 8 && GetTickCount() - t0 < 2000) Sleep(5);
+        int ok = order_n >= 8;
+        for (int i = 0; ok && i < 8; i++) ok = order_log[i] == (i % 2 ? 0 : 1);
+        CHECK(ok);
+        IXAudio2SourceVoice_DestroyVoice(older);
+        IXAudio2SourceVoice_DestroyVoice(newer);
+    }
+
+    /* a submix may send to another of its own stage in 2.7 (2.8+ refuse it), without cycles; the
+     * sender is mixed first even when it was created later (bug: refused with XAUDIO2_E_INVALID_CALL) */
+    IXAudio2SubmixVoice *first = NULL, *second = NULL;
+    CHECK(xa->lpVtbl->CreateSubmixVoice(xa, (void **)&first, 1, 48000, 0, 0, NULL, NULL) == S_OK);
+    CHECK(xa->lpVtbl->CreateSubmixVoice(xa, (void **)&second, 1, 48000, 0, 0, NULL, NULL) == S_OK);
+    if (first && second) {
+        XAUDIO2_SEND_DESCRIPTOR sd = { 0, (IXAudio2Voice *)first };
+        XAUDIO2_VOICE_SENDS to_first = { 1, &sd };
+        CHECK(IXAudio2SubmixVoice_SetOutputVoices(second, &to_first) == S_OK);
+        sd.pOutputVoice = (IXAudio2Voice *)second;
+        CHECK(IXAudio2SubmixVoice_SetOutputVoices(first, &to_first) == XAUDIO2_E_INVALID_CALL);   /* a cycle */
+        CHECK(IXAudio2SubmixVoice_SetOutputVoices(second, &to_first) == XAUDIO2_E_INVALID_CALL);   /* to itself */
+        sd.pOutputVoice = (IXAudio2Voice *)second;
+        XAUDIO2_VOICE_SENDS to_second = { 1, &sd };
+        CHECK(xa->lpVtbl->CreateSourceVoice(xa, &src, &f32, 0, 2.0f, &vcb, &to_second, NULL) == S_OK);
+        b.Flags = XAUDIO2_END_OF_STREAM;
+        cb_reset();
+        IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL);
+        tap_start();
+        IXAudio2SourceVoice_Start(src, 0, 0);
+        CHECK(wait_for(&n_stream, 1, 2000));
+        settle();
+        tap_stop();
+        at = first_nonzero(tap_buf, tap_frames, 1);
+        CHECK(at >= 0 && fabs(goertzel(tap_buf + at, 4000, 1, 440, 48000) - 0.5) < 0.01);   /* source -> second -> first -> master */
+        IXAudio2SourceVoice_DestroyVoice(src);
+        IXAudio2SubmixVoice_DestroyVoice(second);
+        IXAudio2SubmixVoice_DestroyVoice(first);
+    }
     IXAudio2MasteringVoice_DestroyVoice(master);
     tap_ixapo27 = 0;
     xa->lpVtbl->Release(xa);
@@ -709,6 +874,28 @@ static IXAPO *fx_new(cfx_t cfx, REFCLSID clsid, IXAPOParameters **par)
     IUnknown_Release(u);
     return x;
 }
+DEFINE_GUID(CLSID_AudioVolumeMeter20_, 0xc0c56f46, 0x29b1, 0x44e9, 0x99, 0x39, 0xa3, 0x2c, 0xe8, 0x68, 0x67, 0xe2);
+DEFINE_GUID(CLSID_AudioVolumeMeter21_, 0xc1e3f122, 0xa2ea, 0x442c, 0x85, 0x4f, 0x20, 0xd9, 0x8f, 0x83, 0x57, 0xa1);
+DEFINE_GUID(CLSID_AudioVolumeMeter22_, 0xf5ca7b34, 0x8055, 0x42c0, 0xb8, 0x36, 0x21, 0x61, 0x29, 0xeb, 0x7e, 0x30);
+DEFINE_GUID(CLSID_AudioVolumeMeter23_, 0xe180344b, 0xac83, 0x4483, 0x95, 0x9e, 0x18, 0xa5, 0xc5, 0x6a, 0x5e, 0x19);
+DEFINE_GUID(CLSID_AudioVolumeMeter24_, 0xc7338b95, 0x52b8, 0x4542, 0xaa, 0x79, 0x42, 0xeb, 0x01, 0x6c, 0x8c, 0x1c);
+DEFINE_GUID(CLSID_AudioVolumeMeter25_, 0x2139e6da, 0xc341, 0x4774, 0x9a, 0xc3, 0xb4, 0xe0, 0x26, 0x34, 0x7f, 0x64);
+DEFINE_GUID(CLSID_AudioVolumeMeter26_, 0xe48c5a3f, 0x93ef, 0x43bb, 0xa0, 0x92, 0x2c, 0x7c, 0xeb, 0x94, 0x6f, 0x27);
+DEFINE_GUID(CLSID_AudioVolumeMeter27_, 0xcac1105f, 0x619b, 0x4d04, 0x83, 0x1a, 0x44, 0xe1, 0xcb, 0xf1, 0x2d, 0x57);
+DEFINE_GUID(CLSID_AudioReverb20_, 0x6f6ea3a9, 0x2cf5, 0x41cf, 0x91, 0xc1, 0x21, 0x70, 0xb1, 0x54, 0x00, 0x63);
+DEFINE_GUID(CLSID_AudioReverb21_, 0xf4769300, 0xb949, 0x4df9, 0xb3, 0x33, 0x00, 0xd3, 0x39, 0x32, 0xe9, 0xa6);
+DEFINE_GUID(CLSID_AudioReverb22_, 0x629cf0de, 0x3ecc, 0x41e7, 0x99, 0x26, 0xf7, 0xe4, 0x3e, 0xeb, 0xec, 0x51);
+DEFINE_GUID(CLSID_AudioReverb23_, 0x9cab402c, 0x1d37, 0x44b4, 0x88, 0x6d, 0xfa, 0x4f, 0x36, 0x17, 0x0a, 0x4c);
+DEFINE_GUID(CLSID_AudioReverb24_, 0x8bb7778b, 0x645b, 0x4475, 0x9a, 0x73, 0x1d, 0xe3, 0x17, 0x0b, 0xd3, 0xaf);
+DEFINE_GUID(CLSID_AudioReverb25_, 0xd06df0d0, 0x8518, 0x441e, 0x82, 0x2f, 0x54, 0x51, 0xd5, 0xc5, 0x95, 0xb8);
+DEFINE_GUID(CLSID_AudioReverb26_, 0xcecec95a, 0xd894, 0x491a, 0xbe, 0xe3, 0x5e, 0x10, 0x6f, 0xb5, 0x9f, 0x2d);
+DEFINE_GUID(CLSID_AudioReverb27_, 0x6a93130e, 0x1d53, 0x41d1, 0xa9, 0xcf, 0xe7, 0x58, 0x80, 0x0b, 0xb1, 0x79);
+DEFINE_GUID(CLSID_AudioVolumeMeter29_, 0x4fc3b166, 0x972a, 0x40cf, 0xbc, 0x37, 0x7d, 0xb0, 0x3d, 0xb2, 0xfb, 0xa3);
+DEFINE_GUID(CLSID_AudioReverb29_, 0xc2633b16, 0x471b, 0x4498, 0xb8, 0xc5, 0x4f, 0x09, 0x59, 0xe2, 0xec, 0x09);
+static const GUID *const old_meter[8] = { &CLSID_AudioVolumeMeter20_, &CLSID_AudioVolumeMeter21_, &CLSID_AudioVolumeMeter22_, &CLSID_AudioVolumeMeter23_,
+                                          &CLSID_AudioVolumeMeter24_, &CLSID_AudioVolumeMeter25_, &CLSID_AudioVolumeMeter26_, &CLSID_AudioVolumeMeter27_ };
+static const GUID *const old_reverb[8] = { &CLSID_AudioReverb20_, &CLSID_AudioReverb21_, &CLSID_AudioReverb22_, &CLSID_AudioReverb23_,
+                                           &CLSID_AudioReverb24_, &CLSID_AudioReverb25_, &CLSID_AudioReverb26_, &CLSID_AudioReverb27_ };
 static void test_xapofx(cfx_t cfx, cfx_t cfx15)
 {
     IUnknown *u = (IUnknown *)1;
@@ -725,6 +912,50 @@ static void test_xapofx(cfx_t cfx, cfx_t cfx15)
         if (x27) IUnknown_Release(x27);
         if (u) IUnknown_Release(u);
     }
+    /* xapofx1_x's CreateFX takes two arguments: whatever a caller leaves where 2.8's init data goes is
+     * not read (bug: read as FXECHO_INITDATA, FXEcho failed with E_INVALIDARG for two-argument callers) */
+    float junk = 0.5f;
+    u = NULL;
+    CHECK(cfx15(&CLSID_FXEcho27, &u, &junk, 2) == S_OK && u);
+    if (u) IUnknown_Release(u);
+    u = (IUnknown *)1;
+    CHECK(cfx15(&IID_IUnknown, &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
+    CHECK(cfx15(&CLSID_FXEQ27, NULL, NULL, 0) == E_POINTER);
+    /* every version's AudioVolumeMeter and AudioReverb: a COM class, and through CreateFX of xapofx1_x
+     * and 2.9 (Wine's tests; bug: only 2.7's were registered and CreateFX knew none of them) */
+    for (int i = 0; i < 8; i++) {
+        const GUID *c[2] = { old_meter[i], old_reverb[i] };
+        for (int k = 0; k < 2; k++) {
+            IUnknown *x27 = NULL;
+            u = NULL;
+            CHECK(cfx15(c[k], &u, NULL, 0) == S_OK && u);
+            CHECK(u && IUnknown_QueryInterface(u, &IID_IXAPO27, (void **)&x27) == S_OK && x27);
+            if (x27) IUnknown_Release(x27);
+            CHECK(!u || IUnknown_Release(u) == 0);
+            u = NULL;
+            CHECK(cfx(c[k], &u, NULL, 0) == S_OK && u);
+            if (u) IUnknown_Release(u);
+            u = NULL;
+            CHECK(CoCreateInstance(c[k], NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == S_OK && u);
+            XAPO_REGISTRATION_PROPERTIES *rp = NULL;
+            x27 = NULL;
+            if (u) IUnknown_QueryInterface(u, &IID_IXAPO27, (void **)&x27);
+            CHECK(x27 && IXAPO_GetRegistrationProperties((IXAPO *)x27, &rp) == S_OK && rp && IsEqualGUID(&rp->clsid, c[k]));
+            CoTaskMemFree(rp);
+            if (x27) IUnknown_Release(x27);
+            if (u) IUnknown_Release(u);
+        }
+    }
+    /* 2.9's own meter and reverb through CreateFX; the xapofx effects are not COM classes */
+    u = NULL;
+    CHECK(cfx(&CLSID_AudioVolumeMeter29_, &u, NULL, 0) == S_OK && u);
+    if (u) IUnknown_Release(u);
+    u = NULL;
+    CHECK(cfx(&CLSID_AudioReverb29_, &u, NULL, 0) == S_OK && u);
+    if (u) IUnknown_Release(u);
+    u = (IUnknown *)1;
+    CHECK(CoCreateInstance(&CLSID_FXEcho27, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == REGDB_E_CLASSNOTREG);
+    CHECK(CoCreateInstance(&CLSID_FXReverb, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == REGDB_E_CLASSNOTREG);
     /* FXEcho: init data, defaults, an echo of an impulse after the delay */
     FXECHO_P ep;
     float md = 0.5f;
@@ -830,6 +1061,7 @@ int main(int argc, char **argv)
     CHECK(cfx15 && cfx);
     if (cfx && cfx15) test_xapofx(cfx, cfx15);
     if (xa) test_xaudio29(xa);
+    if (xa) test_starve29((create_t)GetProcAddress(xa, "XAudio2Create"));
     test_xaudio27();
     if (x3d) test_x3daudio(x3d);
     CoUninitialize();
