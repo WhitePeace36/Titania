@@ -319,7 +319,7 @@ static WINAPI BOOL tt_CryptDecryptMessage(DECRYPT_MESSAGE_PARA_ *para, const BYT
     if (xchg) *xchg = nullptr;
     std::vector<BYTE> c;
     if (!decrypt_message(para, blob, n, c, xchg)) { if (len) *len = 0; return FALSE; }
-    if (!len) return TRUE;
+    if (!len) { OPENSSL_cleanse(c.data(), c.size()); return TRUE; }
     BOOL ok = put_bytes(c.data(), c.size(), out, len);
     OPENSSL_cleanse(c.data(), c.size());
     if (!ok && xchg && *xchg) { cert_free(*xchg); *xchg = nullptr; tt_set_last_error(ERROR_MORE_DATA); }
@@ -348,6 +348,9 @@ static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA
     const CERT_CONTEXT *x = nullptr;
     if (!decrypt_message(dp, blob, n, c, &x)) { if (len) *len = 0; return FALSE; }
     BOOL ok = tt_CryptVerifyMessageSignature(vp, index, c.data(), (DWORD)c.size(), out, len, signer);
+    DWORD e0 = tt_get_last_error();
+    OPENSSL_cleanse(c.data(), c.size());   /* the plaintext does not stay in freed memory */
+    tt_set_last_error(e0);
     if (ok && xchg) *xchg = x; else { DWORD e = tt_get_last_error(); cert_free(x); tt_set_last_error(e); }
     return ok;
 }
