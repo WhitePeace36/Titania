@@ -800,6 +800,9 @@ void tt_sock_destroy(tt_object *o)
 
 /* ---- socket lookup */
 
+static __thread FARPROC blocking_hook;
+static __thread bool in_blocking, cancel_blocking;
+static bool winsock2_caller() { return (BYTE)wsa_version >= 2; }
 static pthread_mutex_t adopt_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_sock *sock_new(tt_object *o, int family, int type, int proto)
 {
@@ -833,6 +836,7 @@ struct sref {
     tt::Ref o; tt_sock *s = nullptr; int fd = -1;
     bool get(SOCKET h)
     {
+        if (in_blocking) { set_wsa(WSAEINPROGRESS); return false; }   /* a blocking hook called back into Winsock 1.1 */
         o = tt::handle((HANDLE)h, TT_OBJ_FILE);
         if (o) { s = o->u.file.sock ? o->u.file.sock : adopt(o.get()); fd = o->u.file.fd; }
         if (!s || fd < 0) { set_wsa(WSAENOTSOCK); return false; }
@@ -879,11 +883,32 @@ static void set_connected(tt_sock *s)
     update_interest(s);
     pthread_mutex_unlock(&s->m);
 }
+/* Winsock 1.1 blocking hooks (WSASetBlockingHook): a blocking call on a thread with a hook runs it
+ * in a loop, as the 1.1 specification describes, until the operation can complete or the hook
+ * calls WSACancelBlockingCall (the call then fails with WSAEINTR). Other Winsock calls from inside
+ * the hook fail with WSAEINPROGRESS. */
+static uint64_t mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+/* false with errno ETIMEDOUT (ms elapsed; 0 waits forever) or EINTR (WSACancelBlockingCall) */
 static bool wait_fd(int fd, short ev, DWORD ms)
 {
     pollfd p = { fd, ev, 0 };
     int r;
+    if (blocking_hook && !winsock2_caller() && !in_blocking) {
+        uint64_t end = ms ? mono_ms() + ms : 0;
+        in_blocking = true; cancel_blocking = false;
+        bool ok = false;
+        for (;;) {
+            while (((BOOL (WINAPI *)(void))blocking_hook)()) if (cancel_blocking) break;
+            if (cancel_blocking) { errno = EINTR; break; }
+            do r = poll(&p, 1, 1); while (r < 0 && errno == EINTR);
+            if (r > 0) { ok = true; break; }
+            if (end && mono_ms() >= end) { errno = ETIMEDOUT; break; }
+        }
+        in_blocking = cancel_blocking = false;
+        return ok;
+    }
     do r = poll(&p, 1, ms ? (int)ms : -1); while (r < 0 && errno == EINTR);
+    if (r <= 0) errno = ETIMEDOUT;
     return r > 0;
 }
 /* blocking or non-blocking receive into an iovec list */
@@ -895,7 +920,7 @@ static ssize_t do_recvmsg(sref &r, msghdr *m, int flags)
         if (n >= 0) break;
         if (errno == EINTR) continue;
         if (errno != EAGAIN || r.s->nonblock) break;
-        if (!wait_fd(r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms)) { errno = ETIMEDOUT; break; }
+        if (!wait_fd(r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms)) break;
     }
     int e = errno;
     if (n >= 0 && r.s->state == ST_CONNECTING) set_state(r.s, ST_CONNECTED);
@@ -925,7 +950,7 @@ static ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *t
         if (errno == EINTR) continue;
         if (errno == EAGAIN) {
             if (r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE); errno = EAGAIN; return -1; }
-            if (!wait_fd(r.fd, POLLOUT, r.s->snd_ms)) { if (sent) break; errno = ETIMEDOUT; return -1; }
+            if (!wait_fd(r.fd, POLLOUT, r.s->snd_ms)) { if (sent) break; return -1; }
             continue;
         }
         if (sent) break;
@@ -1071,7 +1096,7 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
         if (fd >= 0) break;
         if (errno == EINTR || errno == ECONNABORTED) continue;
         if (errno != EAGAIN || r.s->nonblock) break;
-        wait_fd(r.fd, POLLIN, 0);
+        if (!wait_fd(r.fd, POLLIN, 0)) break;
     }
     int e = errno;
     reenable(r.s, WS_FD_ACCEPT);
@@ -1110,7 +1135,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE);
     if (tt_debug) TT_TRACE("connect(%p fd %d family %d): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, (unsigned)r.s->mask, r.s->armed);
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
-    wait_fd(r.fd, POLLOUT, 0);
+    if (!wait_fd(r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     int err = 0; socklen_t l = sizeof err; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &l);
     if (err) { set_state(r.s, ST_FRESH); set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
     set_connected(r.s);
@@ -1873,7 +1898,7 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             set_wsa(0);
             return TRUE;
         }
-        if (!wait_fd(r.s->o->u.file.fd, POLLOUT, r.s->snd_ms)) { delete op; set_wsa(WSAETIMEDOUT); return FALSE; }
+        if (!wait_fd(r.s->o->u.file.fd, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
     }
 }
 static bool xmit_connected(sref &r)
@@ -2816,7 +2841,6 @@ static WINAPI int tt_WSAStringToAddressW(const WCHAR *str, int af, void *info, v
 
 /* Blocking hooks exist for Winsock 1.1 callers only (WSAStartup agreed on 1.x); 2.x callers get
  * WSAEOPNOTSUPP. Titania's blocking calls wait in the kernel and never call the hook. */
-static __thread FARPROC blocking_hook;
 static WINAPI BOOL tt_default_blocking_hook(void)
 {
     alignas(8) char m[64];   /* MSG */
@@ -2826,7 +2850,6 @@ static WINAPI BOOL tt_default_blocking_hook(void)
     ((LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageA"))(m);
     return TRUE;
 }
-static bool winsock2_caller() { return (BYTE)wsa_version >= 2; }
 static WINAPI FARPROC tt_WSASetBlockingHook(FARPROC f)
 {
     if (winsock2_caller()) { set_wsa(WSAEOPNOTSUPP); return nullptr; }
@@ -2843,10 +2866,12 @@ static WINAPI int tt_WSAUnhookBlockingHook(void)
 }
 static WINAPI int tt_WSACancelBlockingCall(void)
 {
-    set_wsa(winsock2_caller() ? WSAEOPNOTSUPP : WSAEINVAL);   /* 1.1: no blocking call is running a hook */
-    return SOCKET_ERROR;
+    if (winsock2_caller()) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+    if (!in_blocking) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no blocking call is running a hook */
+    cancel_blocking = true;
+    return 0;
 }
-static WINAPI BOOL tt_WSAIsBlocking(void) { return FALSE; }
+static WINAPI BOOL tt_WSAIsBlocking(void) { return in_blocking; }
 static WINAPI int tt_WSApSetPostRoutine(void *routine) { (void)routine; return 0; }   /* WOW's message post hook: messages go to PostMessage */
 static WINAPI int tt_WEP(void) { return 0; }
 

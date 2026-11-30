@@ -620,6 +620,51 @@ static void socket_options(void)
     closesocket(c); closesocket(p); closesocket(s); closesocket(u);
 }
 
+/* ------------------------------------------------------------------ Winsock 1.1 blocking hooks */
+
+static int hook_calls, hook_cancel_at; static BOOL hook_saw_blocking; static int hook_inner_err; static SOCKET hook_other;
+static BOOL WINAPI test_hook(void)
+{
+    hook_calls++;
+    if (WSAIsBlocking()) hook_saw_blocking = TRUE;
+    if (hook_calls == 1) { char b; hook_inner_err = recv(hook_other, &b, 1, 0) == SOCKET_ERROR ? WSAGetLastError() : 0; }
+    if (hook_cancel_at && hook_calls == hook_cancel_at) CHECK(WSACancelBlockingCall() == 0);
+    return FALSE;
+}
+static DWORD WINAPI late_sender(void *p) { Sleep(100); send((SOCKET)p, "late", 4, 0); return 0; }
+/* the hook was stored but never run; WSAIsBlocking was always FALSE, WSACancelBlockingCall always failed */
+static void blocking_hooks(void)
+{
+    WSADATA d;
+    CHECK(WSAStartup(MAKEWORD(1, 1), &d) == 0);
+    SOCKET c, s; tcp_pair(&c, &s);
+    hook_other = s;
+    CHECK(WSASetBlockingHook((FARPROC)test_hook) != NULL);
+    /* the hook cancels the call: WSAEINTR; Winsock calls inside it fail with WSAEINPROGRESS */
+    hook_calls = 0; hook_cancel_at = 3; hook_saw_blocking = FALSE; hook_inner_err = 0;
+    char buf[8];
+    CHECK(recv(c, buf, sizeof buf, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
+    CHECK(hook_calls == 3 && hook_saw_blocking && hook_inner_err == WSAEINPROGRESS);
+    CHECK(!WSAIsBlocking());
+    CHECK(WSACancelBlockingCall() == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);   /* nothing blocks now */
+    /* the call completes normally while the hook runs */
+    hook_calls = 0; hook_cancel_at = 0;
+    HANDLE t = CreateThread(NULL, 0, late_sender, (void *)s, 0, NULL);
+    CHECK(recv(c, buf, sizeof buf, 0) == 4 && !memcmp(buf, "late", 4));
+    CHECK(hook_calls > 1);
+    WaitForSingleObject(t, 2000); CloseHandle(t);
+    /* unhooked: no more calls */
+    CHECK(WSAUnhookBlockingHook() == 0);
+    hook_calls = 0;
+    t = CreateThread(NULL, 0, late_sender, (void *)s, 0, NULL);
+    CHECK(recv(c, buf, sizeof buf, 0) == 4 && hook_calls == 0);
+    WaitForSingleObject(t, 2000); CloseHandle(t);
+    closesocket(c); closesocket(s);
+    WSACleanup();
+    CHECK(WSAStartup(MAKEWORD(2, 2), &d) == 0);
+    CHECK(WSACancelBlockingCall() == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child_main();
@@ -633,6 +678,7 @@ int main(int argc, char **argv)
     disconnect_ex();
     recv_send_msg();
     socket_options();
+    blocking_hooks();
     WSACleanup();
     if (!fails) printf("SOCKEXT OK\n");
     return fails;
