@@ -646,9 +646,206 @@ static int run_bench(void)
     return 0;
 }
 
+/* Font substitution: FontSubstitutes apply before matching, Windows core fonts realize as their
+ * metric-compatible families (Liberation, Carlito, Caladea, Selawik) when installed, FontLink\SystemLink
+ * picks the fallback for characters the face lacks. */
+struct realized { WCHAR family[64], textface[64]; TEXTMETRICW tm; INT widths[95]; };
+static void realize_face(const WCHAR *face, BYTE charset, BYTE pitch, struct realized *r)
+{
+    HDC dc = dib_dc(16, 16, NULL);
+    HFONT f = CreateFontW(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, charset, 0, 0, ANTIALIASED_QUALITY, pitch, face), old = SelectObject(dc, f);
+    memset(r, 0, sizeof *r);
+    otm_family(dc, r->family, 64);
+    GetTextFaceW(dc, 64, r->textface);
+    GetTextMetricsW(dc, &r->tm);
+    GetCharWidth32W(dc, 32, 126, r->widths);
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+}
+static BOOL same_metrics(const struct realized *a, const struct realized *b)
+{
+    return a->tm.tmHeight == b->tm.tmHeight && a->tm.tmAscent == b->tm.tmAscent && a->tm.tmDescent == b->tm.tmDescent &&
+           a->tm.tmAveCharWidth == b->tm.tmAveCharWidth && a->tm.tmMaxCharWidth == b->tm.tmMaxCharWidth &&
+           !memcmp(a->widths, b->widths, sizeof a->widths);
+}
+#define SUBST_KEY "Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes"
+#define LINK_KEY "Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink"
+/* before any font is realized: Windows reads these at boot, Titania when fonts are first matched */
+static void subst_setup(void)
+{
+    HKEY k;
+    if (!RegCreateKeyExA(HKEY_LOCAL_MACHINE, SUBST_KEY, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) {
+        RegSetValueExA(k, "Titania Test Face", 0, REG_SZ, (const BYTE *)"Courier New", 12);
+        RegSetValueExA(k, "Titania Charset Face,204", 0, REG_SZ, (const BYTE *)"Times New Roman,204", 20);
+        /* misuse: wrong type, a non-numeric charset, a cycle, an empty target, no terminator */
+        DWORD d = 5; RegSetValueExA(k, "Titania Dword Face", 0, REG_DWORD, (const BYTE *)&d, 4);
+        RegSetValueExA(k, "Titania Bad Charset,abc", 0, REG_SZ, (const BYTE *)"Courier New", 12);
+        RegSetValueExA(k, "Titania Loop A", 0, REG_SZ, (const BYTE *)"Titania Loop B", 15);
+        RegSetValueExA(k, "Titania Loop B", 0, REG_SZ, (const BYTE *)"Titania Loop A", 15);
+        RegSetValueExA(k, "Titania Empty", 0, REG_SZ, (const BYTE *)"", 1);
+        RegSetValueExA(k, "Titania Unterminated", 0, REG_SZ, (const BYTE *)"Courier New", 11);
+        RegCloseKey(k);
+    }
+    if (!RegCreateKeyExA(HKEY_LOCAL_MACHINE, LINK_KEY, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) {
+        static const char link[] = "JUSTAFILE.TTF\0\0MISSING.TTF,No Such Face\0DejaVuSansMono.ttf,DejaVu Sans Mono\0";
+        RegSetValueExA(k, "Arial", 0, REG_MULTI_SZ, (const BYTE *)link, sizeof link);
+        RegCloseKey(k);
+    }
+}
+static void subst_cleanup(void)
+{
+    HKEY k;
+    if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, SUBST_KEY, 0, KEY_ALL_ACCESS, &k)) {
+        RegDeleteValueA(k, "Titania Test Face"); RegDeleteValueA(k, "Titania Charset Face,204");
+        RegDeleteValueA(k, "Titania Dword Face"); RegDeleteValueA(k, "Titania Bad Charset,abc"); RegDeleteValueA(k, "Titania Loop A");
+        RegDeleteValueA(k, "Titania Loop B"); RegDeleteValueA(k, "Titania Empty"); RegDeleteValueA(k, "Titania Unterminated");
+        RegCloseKey(k);
+    }
+    if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, LINK_KEY, 0, KEY_ALL_ACCESS, &k)) { RegDeleteValueA(k, "Arial"); RegCloseKey(k); }
+}
+
+/* the text really reaches the bitmap: ink pixels of TextOut with a face, and the leftmost and
+ * rightmost inked columns (glyphs laid out at the face's advances) */
+static int face_ink(const WCHAR *face, BYTE charset, const WCHAR *text, int *left, int *right)
+{
+    DWORD *px; HDC dc = dib_dc(200, 40, &px);
+    for (int i = 0; i < 200 * 40; i++) px[i] = 0xFFFFFF;
+    HFONT f = CreateFontW(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, charset, 0, 0, ANTIALIASED_QUALITY, 0, face), old = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, 0);
+    TextOutW(dc, 2, 4, text, lstrlenW(text));
+    GdiFlush();
+    int n = 0, l = 200, r = -1;
+    for (int y = 0; y < 40; y++)
+        for (int x = 0; x < 200; x++)
+            if ((px[y * 200 + x] & 0xFFFFFF) != 0xFFFFFF) { n++; if (x < l) l = x; if (x > r) r = x; }
+    SIZE sz = { 0 }; GetTextExtentPoint32W(dc, text, lstrlenW(text), &sz);
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+    if (left) *left = l;
+    if (right) *right = r;
+    return n && r - l <= sz.cx + 4 ? n : -n;   /* negative: ink outside the measured extent */
+}
+static void test_substitutes(void)
+{
+    /* the prefix has Windows' default substitutes */
+    { HKEY k; char v[64]; DWORD n = sizeof v, type = 0;
+      CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, SUBST_KEY, 0, KEY_READ, &k));
+      CHECK(!RegQueryValueExA(k, "MS Shell Dlg 2", NULL, &type, (BYTE *)v, &n) && type == REG_SZ && !strcmp(v, "Tahoma"));
+      n = sizeof v; CHECK(!RegQueryValueExA(k, "MS Shell Dlg", NULL, &type, (BYTE *)v, &n) && !strcmp(v, "Microsoft Sans Serif"));
+      n = sizeof v; CHECK(!RegQueryValueExA(k, "Helvetica", NULL, &type, (BYTE *)v, &n) && !strcmp(v, "Arial"));
+      n = sizeof v; CHECK(RegQueryValueExA(k, "Arial", NULL, &type, (BYTE *)v, &n) == ERROR_FILE_NOT_FOUND);
+      RegCloseKey(k); }
+
+    static const struct { const WCHAR *win, *metric; } core[] = {
+        { L"Arial", L"Liberation Sans" }, { L"Arial", L"Arimo" },
+        { L"Times New Roman", L"Liberation Serif" }, { L"Times New Roman", L"Tinos" },
+        { L"Courier New", L"Liberation Mono" }, { L"Courier New", L"Cousine" },
+        { L"Calibri", L"Carlito" }, { L"Cambria", L"Caladea" }, { L"Segoe UI", L"Selawik" },
+    };
+    /* bug: Arial, Times New Roman, Courier New, Calibri went to fontconfig's generic sans/serif/monospace
+     * (Adwaita/Noto/DejaVu) although their metric-compatible families were installed */
+    int checked = 0;
+    for (size_t i = 0; i < sizeof core / sizeof *core; i++) {
+        if (!enum_count(core[i].metric)) continue;
+        if (i && !lstrcmpW(core[i].win, core[i - 1].win) && enum_count(core[i - 1].metric)) continue;   /* the first one wins */
+        struct realized w, m;
+        realize_face(core[i].win, DEFAULT_CHARSET, 0, &w);
+        realize_face(core[i].metric, DEFAULT_CHARSET, 0, &m);
+        if (lstrcmpW(w.family, core[i].metric)) printf("%ls realized as %ls, want %ls\n", core[i].win, w.family, core[i].metric);
+        CHECK(!lstrcmpW(w.family, core[i].metric));
+        CHECK(same_metrics(&w, &m));
+        CHECK(!lstrcmpW(w.textface, core[i].win));   /* GetTextFace keeps the core font's name */
+        checked++;
+    }
+    if (!checked) printf("note: no metric-compatible core font families installed\n");
+
+    BOOL lib_sans = enum_count(L"Liberation Sans") > 0, lib_serif = enum_count(L"Liberation Serif") > 0, lib_mono = enum_count(L"Liberation Mono") > 0;
+    struct realized r, arial, tnr, cnew;
+    realize_face(L"Arial", DEFAULT_CHARSET, 0, &arial);
+    realize_face(L"Times New Roman", DEFAULT_CHARSET, 0, &tnr);
+    realize_face(L"Courier New", DEFAULT_CHARSET, 0, &cnew);
+    /* FontSubstitutes: Helvetica -> Arial; GetTextFace reports the requested name, as Windows does */
+    realize_face(L"Helvetica", DEFAULT_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.family, arial.family) && same_metrics(&r, &arial));
+    CHECK(!lstrcmpW(r.textface, L"Helvetica"));
+    realize_face(L"Times", DEFAULT_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.family, tnr.family) && same_metrics(&r, &tnr));
+    /* MS Shell Dlg -> Microsoft Sans Serif (Arial's metrics); MS Shell Dlg 2 -> Tahoma */
+    realize_face(L"MS Shell Dlg", DEFAULT_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.textface, L"MS Shell Dlg"));
+    if (lib_sans) CHECK(!lstrcmpW(r.family, L"Liberation Sans"));
+    realize_face(L"MS Shell Dlg 2", DEFAULT_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.textface, L"MS Shell Dlg 2"));
+    { struct realized t; realize_face(L"Tahoma", DEFAULT_CHARSET, 0, &t); CHECK(!lstrcmpW(r.family, t.family) && same_metrics(&r, &t)); }
+    /* a substitute added to the registry (read before the first match) */
+    realize_face(L"Titania Test Face", DEFAULT_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.family, cnew.family) && same_metrics(&r, &cnew));
+    CHECK(!lstrcmpW(r.textface, L"Titania Test Face"));
+    if (lib_mono) CHECK(!lstrcmpW(r.family, L"Liberation Mono"));
+    /* "Face,charset" entries apply to that charset only (Arial CYR,204 -> Arial,204) */
+    realize_face(L"Titania Charset Face", RUSSIAN_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.family, tnr.family) && same_metrics(&r, &tnr));
+    realize_face(L"Titania Charset Face", ANSI_CHARSET, FF_MODERN, &r);   /* no entry for ANSI: an unknown face */
+    CHECK(lstrcmpW(r.family, tnr.family));
+    realize_face(L"Arial CYR", RUSSIAN_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.family, arial.family) && same_metrics(&r, &arial));
+    /* an unknown face falls back by its pitch and family: FF_ROMAN serif, FF_MODERN monospace */
+    realize_face(L"No Such Face Here", DEFAULT_CHARSET, FIXED_PITCH | FF_MODERN, &r);
+    /* bug: Noto Sans Mono (isFixedPitch 0, PANOSE monospaced) reported variable pitch */
+    if (r.tm.tmPitchAndFamily & TMPF_FIXED_PITCH) printf("fixed-pitch fallback %ls: tmPitchAndFamily %#x\n", r.family, r.tm.tmPitchAndFamily);
+    CHECK(!(r.tm.tmPitchAndFamily & TMPF_FIXED_PITCH));   /* the bit set means variable pitch */
+    CHECK(r.widths['i' - 32] == r.widths['W' - 32]);
+
+
+    /* misuse in the registry: ignored entries leave an unknown face, a cycle is followed one step
+     * (as Windows), an unterminated string still names its face */
+    realize_face(L"Titania Dword Face", DEFAULT_CHARSET, 0, &r);
+    CHECK(lstrcmpW(r.family, cnew.family) && lstrcmpW(r.textface, L"Titania Dword Face"));   /* not a substitute: an unknown face */
+    realize_face(L"Titania Bad Charset", DEFAULT_CHARSET, 0, &r);
+    CHECK(lstrcmpW(r.family, cnew.family));
+    realize_face(L"Titania Loop A", DEFAULT_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.textface, L"Titania Loop A") && r.tm.tmHeight > 0);
+    realize_face(L"Titania Empty", DEFAULT_CHARSET, 0, &r);
+    CHECK(r.tm.tmHeight > 0 && lstrcmpW(r.textface, L"Titania Empty"));
+    realize_face(L"Titania Unterminated", DEFAULT_CHARSET, 0, &r);
+    CHECK(!lstrcmpW(r.family, cnew.family) && same_metrics(&r, &cnew));
+    /* every substituted, metric-mapped, unknown and linked face draws its glyphs */
+    static const struct { const WCHAR *face; BYTE cs; } drawn[] = {
+        { L"Arial", DEFAULT_CHARSET }, { L"Helvetica", DEFAULT_CHARSET }, { L"Times New Roman", DEFAULT_CHARSET },
+        { L"Courier New", DEFAULT_CHARSET }, { L"Calibri", DEFAULT_CHARSET }, { L"Cambria", DEFAULT_CHARSET },
+        { L"Segoe UI", DEFAULT_CHARSET }, { L"Tahoma", DEFAULT_CHARSET }, { L"MS Shell Dlg", DEFAULT_CHARSET },
+        { L"MS Shell Dlg 2", DEFAULT_CHARSET }, { L"Titania Test Face", DEFAULT_CHARSET },
+        { L"Titania Charset Face", RUSSIAN_CHARSET }, { L"Arial CYR", RUSSIAN_CHARSET }, { L"No Such Face Here", DEFAULT_CHARSET },
+        { L"", DEFAULT_CHARSET }, { L"Titania Loop A", DEFAULT_CHARSET }, { L"Titania Empty", DEFAULT_CHARSET },
+    };
+    for (size_t i = 0; i < sizeof drawn / sizeof *drawn; i++) {
+        int n = face_ink(drawn[i].face, drawn[i].cs, L"Hamburgefonts", NULL, NULL);
+        if (n < 200) printf("'%ls' drew %d ink pixels\n", drawn[i].face, n);
+        CHECK(n >= 200);
+    }
+    /* same widths draw the same width: Helvetica covers what Arial covers */
+    { int l1, r1, l2, r2; face_ink(L"Arial", DEFAULT_CHARSET, L"Hamburgefonts", &l1, &r1); face_ink(L"Helvetica", DEFAULT_CHARSET, L"Hamburgefonts", &l2, &r2);
+      CHECK(l1 == l2 && r1 == r2); }
+    /* a character only a linked face has is drawn, not left blank */
+    { int n = face_ink(L"Arial", DEFAULT_CHARSET, L"\x2600\x2600", NULL, NULL); CHECK(n >= 20); }
+    /* FontLink\SystemLink: Arial's linked faces serve characters it lacks (U+2600), in order; a missing
+     * face is skipped. Without the link fontconfig's choice (DejaVu Sans) would answer. */
+    if (lib_sans && enum_count(L"DejaVu Sans Mono")) {
+        HDC dc = dib_dc(16, 16, NULL);
+        HFONT f = CreateFontW(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial"), old = SelectObject(dc, f);
+        INT sun = 0, mono_sun = 0, mono_m = 0;
+        CHECK(GetCharWidth32W(dc, 0x2600, 0x2600, &sun));
+        SelectObject(dc, old); DeleteObject(f);
+        f = CreateFontW(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"DejaVu Sans Mono"); SelectObject(dc, f);
+        CHECK(GetCharWidth32W(dc, 0x2600, 0x2600, &mono_sun) && GetCharWidth32W(dc, 'M', 'M', &mono_m));
+        SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+        if (sun != mono_sun) printf("U+2600 in Arial: %d, in DejaVu Sans Mono: %d\n", sun, mono_sun);
+        CHECK(sun == mono_sun && mono_sun == mono_m);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "bench")) return run_bench();
+    subst_setup();
     test_face_cache();
     test_quality();
     test_threads();
@@ -662,6 +859,8 @@ int main(int argc, char **argv)
     test_enum_fullname();
     test_text_pixels();
     test_glyph_bitmaps();
+    test_substitutes();
+    subst_cleanup();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);
     return fails != 0;
 }

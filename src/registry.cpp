@@ -863,6 +863,27 @@ void seed_defaults()
         set_sz(nt, u"RegisteredOwner", "Titania");
         set_sz(nt, u"RegisteredOrganization", "");
     }
+    /* Windows 10's font substitutes: GDI applies them before matching (gdi_text.cpp) */
+    Key *fs = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", true);
+    if (!has(fs, u"MS Shell Dlg")) {
+        static const char16_t *const subst[][2] = {
+            { u"Arial Baltic,186", u"Arial,186" }, { u"Arial CE,238", u"Arial,238" }, { u"Arial CYR,204", u"Arial,204" },
+            { u"Arial Greek,161", u"Arial,161" }, { u"Arial TUR,162", u"Arial,162" },
+            { u"Courier New Baltic,186", u"Courier New,186" }, { u"Courier New CE,238", u"Courier New,238" },
+            { u"Courier New CYR,204", u"Courier New,204" }, { u"Courier New Greek,161", u"Courier New,161" },
+            { u"Courier New TUR,162", u"Courier New,162" },
+            { u"Helv", u"MS Sans Serif" }, { u"Helvetica", u"Arial" }, { u"MS Shell Dlg", u"Microsoft Sans Serif" },
+            { u"MS Shell Dlg 2", u"Tahoma" }, { u"Times", u"Times New Roman" }, { u"Tms Rmn", u"MS Serif" },
+            { u"Times New Roman Baltic,186", u"Times New Roman,186" }, { u"Times New Roman CE,238", u"Times New Roman,238" },
+            { u"Times New Roman CYR,204", u"Times New Roman,204" }, { u"Times New Roman Greek,161", u"Times New Roman,161" },
+            { u"Times New Roman TUR,162", u"Times New Roman,162" },
+        };
+        for (auto &e : subst) {
+            std::string v;
+            for (const char16_t *c = e[1]; *c; c++) v += (char)*c;
+            if (!has(fs, e[0])) set_sz(fs, e[0], v);   /* never overwrite a value the user changed */
+        }
+    }
     Key *win = walk(m, u"Software\\Microsoft\\Windows\\CurrentVersion", true);
     if (!has(win, u"ProgramFilesDir")) {
         set_sz(win, u"ProgramFilesDir", "C:\\Program Files");

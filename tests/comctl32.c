@@ -634,7 +634,11 @@ static void test_treeview(void)
     CHECK(TreeView_EnsureVisible(tv, far_item) && TreeView_GetFirstVisible(tv) != first);
     SendMessageW(tv, WM_VSCROLL, SB_TOP, 0);
     CHECK(TreeView_GetFirstVisible(tv) == first);
-    CHECK(TreeView_Select(tv, far_item, TVGN_FIRSTVISIBLE) && TreeView_GetFirstVisible(tv) == far_item);
+    /* the last page cannot scroll past the end: pick the item that can be first (with Liberation Sans as
+     * MS Shell Dlg the rows are shorter than with the generic sans, so more of them fit) */
+    { int last_top = 50 - (int)TreeView_GetVisibleCount(tv); HTREEITEM top_item = first;
+      for (int k = 0; k < (last_top < 40 ? last_top : 40); k++) top_item = TreeView_GetNextSibling(tv, top_item);
+      CHECK(TreeView_Select(tv, top_item, TVGN_FIRSTVISIBLE) && TreeView_GetFirstVisible(tv) == top_item); }
     DestroyWindow(tv);
 
     /* check boxes */

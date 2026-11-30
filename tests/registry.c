@@ -707,6 +707,14 @@ int main(int argc, char **argv) {
         char s[64]; len = sizeof s; r = RegGetValueA(HKEY_CURRENT_USER, "Software\\TitaniaTest", "Greeting", RRF_RT_REG_SZ, &type, s, &len);
         CHECK(r == 0 && !strcmp(s, "Grüße aus Titania"), "persisted string via A: r=%ld '%s'", r, s);
         RegCloseKey(k);
+        /* the default font substitutes come back when one is missing, but a changed one is kept
+         * (bug: when one default was missing, re-seeding overwrote every other one) */
+        { WCHAR v[64]; DWORD n = sizeof v;
+          r = RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", L"MS Shell Dlg", RRF_RT_REG_SZ, NULL, v, &n);
+          CHECK(r == 0 && !wcscmp(v, L"Microsoft Sans Serif"), "re-seeded MS Shell Dlg r=%ld", r);
+          n = sizeof v; r = RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", L"Helv", RRF_RT_REG_SZ, NULL, v, &n);
+          CHECK(r == 0 && !wcscmp(v, L"Titania Changed"), "changed Helv kept r=%ld '%ls'", r, v);
+          RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", L"Helv", REG_SZ, L"MS Sans Serif", 28); }
         r = RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaTest");
         CHECK(r == 0, "RegDeleteTree %ld", r);
         CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "deleted tree still present");
@@ -714,6 +722,9 @@ int main(int argc, char **argv) {
         return !ok;
     }
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaTest");
+    /* for verify: one default substitute changed, one deleted */
+    CHECK(RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", L"Helv", REG_SZ, L"Titania Changed", 32) == 0, "change Helv");
+    CHECK(RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", L"MS Shell Dlg") == 0, "delete MS Shell Dlg");
     r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest\\Sub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp);
     CHECK(r == 0 && disp == REG_CREATED_NEW_KEY, "create %ld disp %lu", r, disp);
     RegCloseKey(k);

@@ -67,6 +67,14 @@ struct ft_file { std::string key, path; int index = 0; FT_Face face = nullptr; m
 std::unordered_map<std::string, ft_file *> files;
 
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
+/* fixed pitch: the post table's isFixedPitch, or PANOSE proportion "monospaced" (Noto Sans Mono and
+ * other fonts clear isFixedPitch but say so in PANOSE) */
+bool fixed_pitch(FT_Face face)
+{
+    if (FT_IS_FIXED_WIDTH(face)) return true;
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+    return os2 && os2->panose[0] == 2 /* Latin text */ && os2->panose[3] == 9 /* monospaced */;
+}
 ft_file *open_file(const std::string &path, int index, mem_font *mem)
 {
     char tail[48]; snprintf(tail, sizeof tail, "\n%d\n%p", index, (void *)mem);
@@ -139,7 +147,7 @@ struct font_cache { double sy, sx; gdi_face *face; };
 std::unordered_map<gdi_font *, std::vector<font_cache>> sized;   /* per font: the faces it was realized at */
 std::map<face_key, gdi_face *> faces;
 
-/* Windows family names and their fontconfig counterparts */
+/* Generic fontconfig aliases for Windows families without an installed metric-compatible font */
 std::string family_for(const std::string &face, int pitch)
 {
     std::string l = lower(face);
@@ -147,12 +155,180 @@ std::string family_for(const std::string &face, int pitch)
     static const struct { const char *win, *fc; } map[] = {
         { "ms shell dlg", "sans-serif" }, { "ms shell dlg 2", "sans-serif" }, { "ms sans serif", "sans-serif" }, { "system", "sans-serif" },
         { "tahoma", "sans-serif" }, { "segoe ui", "sans-serif" }, { "arial", "sans-serif" }, { "verdana", "sans-serif" }, { "microsoft sans serif", "sans-serif" },
+        { "calibri", "sans-serif" }, { "arial narrow", "sans-serif" }, { "trebuchet ms", "sans-serif" },
         { "courier new", "monospace" }, { "courier", "monospace" }, { "consolas", "monospace" }, { "lucida console", "monospace" },
         { "fixedsys", "monospace" }, { "terminal", "monospace" }, { "times new roman", "serif" }, { "times", "serif" }, { "georgia", "serif" },
+        { "cambria", "serif" }, { "ms serif", "serif" },
         { "segoe ui emoji", "emoji" }, { "segoe ui symbol", "sans-serif" }, { "marlett", "sans-serif" },
     };
     for (auto &m : map) if (l == m.win) return m.fc;
     return face;
+}
+/* the generic family a LOGFONT's pitch-and-family byte asks for (FF_ROMAN, FF_MODERN, fixed pitch) */
+const char *generic_for(int pitch)
+{
+    if ((pitch & 3) == 1 || (pitch & 0xF0) == 0x30 /* FF_MODERN */) return "monospace";
+    if ((pitch & 0xF0) == 0x10 /* FF_ROMAN */) return "serif";
+    return "sans-serif";
+}
+/* Windows core fonts -> families with the same advance widths and vertical metrics (Liberation and
+ * the ChromeOS core fonts are metric-compatible by design; Selawik with Segoe UI, Gelasio with
+ * Georgia), so text laid out for Windows fits. The first installed one wins. */
+const char *const metric_sans[] = { "Liberation Sans", "Arimo", nullptr }, *const metric_serif[] = { "Liberation Serif", "Tinos", nullptr },
+    *const metric_mono[] = { "Liberation Mono", "Cousine", nullptr }, *const carlito[] = { "Carlito", nullptr },
+    *const caladea[] = { "Caladea", nullptr }, *const selawik[] = { "Selawik", nullptr }, *const narrow[] = { "Liberation Sans Narrow", nullptr },
+    *const gelasio[] = { "Gelasio", nullptr }, *const dejavu[] = { "DejaVu Sans", nullptr };
+const char *const *metric_family(const std::string &lface)   /* constant tables: no function-local statics to construct */
+{
+    const char *const *sans = metric_sans, *const *serif = metric_serif, *const *mono = metric_mono;
+    const struct { const char *win; const char *const *to; } map[] = {
+        { "arial", sans }, { "helvetica", sans }, { "microsoft sans serif", sans }, { "ms sans serif", sans },
+        { "times new roman", serif }, { "times", serif }, { "ms serif", serif },
+        { "courier new", mono }, { "courier", mono },
+        { "calibri", carlito }, { "cambria", caladea }, { "segoe ui", selawik }, { "arial narrow", narrow },
+        { "georgia", gelasio }, { "tahoma", dejavu }, { "verdana", dejavu },
+    };
+    for (auto &m : map) if (lface == m.win) return m.to;
+    return nullptr;
+}
+/* fontconfig knows a family by exactly this name (or the program added it) */
+std::unordered_map<std::string, bool> installed_names;
+unsigned installed_generation;
+bool installed_family(const std::string &family)
+{
+    if (installed_generation != font_generation) { installed_names.clear(); installed_generation = font_generation; }
+    std::string l = lower(family);
+    auto it = installed_names.find(l);
+    if (it != installed_names.end()) return it->second;
+    bool found = false;
+    for (const private_font &p : private_fonts) if (lower(p.family) == l) found = true;
+    if (!found) {
+        FcPattern *pat = FcPatternCreate();
+        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)family.c_str());
+        FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, (char *)nullptr);
+        FcFontSet *set = FcFontList(nullptr, pat, os);
+        found = set && set->nfont > 0;
+        if (set) FcFontSetDestroy(set);
+        FcObjectSetDestroy(os); FcPatternDestroy(pat);
+    }
+    if (installed_names.size() >= 1024) installed_names.clear();
+    installed_names[l] = found;
+    return found;
+}
+/* the fontconfig family for a (substituted) face name: itself when installed, else its first
+ * installed metric-compatible family, else empty (fontconfig's alias rules and the generic family) */
+std::string installed_for(const std::string &face)
+{
+    if (face.empty()) return {};
+    if (installed_family(face)) return face;
+    if (const char *const *m = metric_family(lower(face)))
+        for (; *m; m++) if (installed_family(*m)) return *m;
+    return {};
+}
+
+/* HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes ("Face" or "Face,charset" ->
+ * "Face" or "Face,charset") and FontLink\SystemLink (face -> "FILE,Face[,scale]" lines), read like
+ * Windows reads them: once, again only when the program changes its fonts. */
+struct subst_entry { std::string to; int from_charset, to_charset; };
+std::unordered_map<std::string, std::vector<subst_entry>> substitutes;   /* lower(from face) */
+std::unordered_map<std::string, std::vector<std::string>> font_links;    /* lower(face) -> linked faces */
+unsigned subst_generation;
+typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+typedef LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
+template <class F> void enum_hklm_values(const char16_t *path, F fn)
+{
+    auto open = (RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto enumv = (RegEnumValueW_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
+    auto close = (RegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    HANDLE k;
+    if (!open || !enumv || !close || open((HANDLE)(LONG_PTR)(LONG)0x80000002, (const WCHAR *)path, 0, 0x20019 /* KEY_READ */, &k)) return;
+    std::vector<WCHAR> name(16384), data(4096);   /* value names are at most 16383 characters */
+    for (DWORD i = 0; i < 100000; i++) {
+        DWORD nl = (DWORD)name.size(), dl = (DWORD)(data.size() * 2 - 2), type = 0;
+        LONG r = enumv(k, i, name.data(), &nl, nullptr, &type, (BYTE *)data.data(), &dl);
+        if (r == 234 /* ERROR_MORE_DATA */ && data.size() < (1u << 20)) { data.resize(data.size() * 4); i--; continue; }
+        if (r) break;
+        name[std::min<size_t>(nl, name.size() - 1)] = 0;
+        size_t chars = std::min<size_t>(dl / 2, data.size() - 1);
+        data[chars] = 0;
+        fn(std::u16string((const char16_t *)name.data()), type, std::u16string((const char16_t *)data.data(), chars));
+    }
+    close(k);
+}
+std::string utf8(const std::u16string &s) { tt::U8 u((const WCHAR *)s.c_str()); return u.c_str(); }
+/* "Face,charset" -> face and charset (-1 without one) */
+void split_charset(const std::string &v, std::string *face, int *cs)
+{
+    size_t c = v.rfind(',');
+    *cs = -1; *face = v;
+    if (c != std::string::npos && c + 1 < v.size() && v.find_first_not_of("0123456789", c + 1) == std::string::npos) {
+        *face = v.substr(0, c); *cs = atoi(v.c_str() + c + 1);
+    }
+    while (!face->empty() && face->back() == ' ') face->pop_back();
+}
+void load_substitutes()
+{
+    if (subst_generation == font_generation) return;
+    subst_generation = font_generation;
+    substitutes.clear(); font_links.clear();
+    enum_hklm_values(u"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
+        [](const std::u16string &name, DWORD type, const std::u16string &data) {
+            if (type != 1 /* REG_SZ */ && type != 2 /* REG_EXPAND_SZ */) return;
+            subst_entry e; std::string from;
+            split_charset(utf8(name), &from, &e.from_charset);
+            split_charset(utf8(std::u16string(data.c_str())), &e.to, &e.to_charset);
+            if (!from.empty() && !e.to.empty()) substitutes[lower(from)].push_back(e);
+        });
+    enum_hklm_values(u"Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink",
+        [](const std::u16string &name, DWORD type, const std::u16string &data) {
+            if (type != 7 /* REG_MULTI_SZ */ && type != 1 /* REG_SZ */) return;
+            std::vector<std::string> &faces = font_links[lower(utf8(name))];
+            for (size_t at = 0; at < data.size();) {   /* "FILE.TTF,Face Name[,scale,scale]" per string */
+                size_t end = data.find(u'\0', at);
+                if (end == std::u16string::npos) end = data.size();
+                std::string line = utf8(data.substr(at, end - at));
+                size_t c = line.find(',');
+                if (c != std::string::npos) {
+                    std::string face = line.substr(c + 1);
+                    size_t c2 = face.find(',');
+                    if (c2 != std::string::npos) face.resize(c2);
+                    if (!face.empty()) faces.push_back(face);
+                }
+                at = end + 1;
+            }
+        });
+}
+/* the FontSubstitutes entry for a face and charset: exact charset first, then one without a charset
+ * (and any charset for a DEFAULT_CHARSET request); empty when there is none */
+std::string substitute(const std::string &face, int charset, int *to_charset)
+{
+    if (face.empty()) return {};
+    load_substitutes();
+    auto it = substitutes.find(lower(face));
+    if (it == substitutes.end()) return {};
+    const subst_entry *best = nullptr;
+    for (const subst_entry &e : it->second) if (e.from_charset == charset) best = &e;
+    if (!best) for (const subst_entry &e : it->second) if (e.from_charset == -1) best = &e;
+    if (!best && charset == 1 /* DEFAULT_CHARSET */) best = &it->second.front();
+    if (!best) return {};
+    if (to_charset) *to_charset = best->to_charset;
+    return best->to;
+}
+/* the faces SystemLink lists for a realized family: under its own name and under the Windows names
+ * that map to it (Liberation Sans serves Arial, so Arial's links apply) */
+std::vector<std::string> links_for(const std::string &family)
+{
+    load_substitutes();
+    std::vector<std::string> out;
+    if (font_links.empty()) return out;
+    std::string l = lower(family);
+    for (auto &k : font_links) {
+        bool match = k.first == l;
+        if (!match) if (const char *const *m = metric_family(k.first)) for (; *m; m++) if (lower(*m) == l) match = true;
+        if (match) out.insert(out.end(), k.second.begin(), k.second.end());
+    }
+    return out;
 }
 int fc_weight(int weight) { return weight >= 700 ? FC_WEIGHT_BOLD : weight >= 600 ? FC_WEIGHT_DEMIBOLD : weight >= 500 ? FC_WEIGHT_MEDIUM : weight > 0 && weight <= 300 ? FC_WEIGHT_LIGHT : FC_WEIGHT_REGULAR; }
 /* the file for a family, weight and slant (private fonts first) */
@@ -170,8 +346,12 @@ bool find_file_uncached(const std::string &family, int weight, bool italic, int 
         if (best) { *path = best->path; *index = best->index; *mem = best->mem; return true; }
     }
     FcPattern *pat = FcPatternCreate();
-    std::string fam = family_for(family, pitch);
+    /* the face itself, else its metric-compatible family, else fontconfig's alias; the generic
+     * family of its pitch and family second (an unknown name falls back by FF_ROMAN etc.) */
+    std::string fam = need_char ? family : installed_for(family);
+    if (fam.empty()) fam = family_for(family, pitch);
     FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam.c_str());
+    if (lower(fam) != generic_for(pitch)) FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)generic_for(pitch));
     FcPatternAddInteger(pat, FC_WEIGHT, fc_weight(weight));
     FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
     if ((pitch & 3) == 1) FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
@@ -264,7 +444,10 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     tt::U8 name(lf.lfFaceName);
     std::string path; int index = 0; mem_font *mem = nullptr;
     ft_file *file = nullptr;
-    if (find_file(name.c_str(), lf.lfWeight, lf.lfItalic, lf.lfPitchAndFamily, &path, &index, &mem)) file = open_file(path, index, mem);
+    /* FontSubstitutes apply before matching (MS Shell Dlg -> Microsoft Sans Serif, Helvetica -> Arial) */
+    std::string want = substitute(name.c_str(), lf.lfCharSet, nullptr);
+    if (want.empty()) want = name.c_str();
+    if (find_file(want, lf.lfWeight, lf.lfItalic, lf.lfPitchAndFamily, &path, &index, &mem)) file = open_file(path, index, mem);
     if (!file && find_file("sans-serif", lf.lfWeight, lf.lfItalic, 0, &path, &index, &mem)) file = open_file(path, index, mem);
     if (!file) return nullptr;
     FT_Face face = file->face;
@@ -342,8 +525,20 @@ gdi_face_impl *fallback_for(gdi_face *f, uint32_t ch)
     if (it != f->fallback.end()) return it->second;
     std::string path; int index; mem_font *mem;
     gdi_face_impl *fb = nullptr;
-    if (find_file(f->main.family, 400, false, 0, &path, &index, &mem, ch) && path != f->main.path)
-        if (ft_file *file = open_file(path, index, nullptr)) {
+    /* FontLink\SystemLink first: the first linked face that is installed and has the character */
+    bool linked = false;
+    for (const std::string &l : links_for(f->main.family)) {
+        std::string fam = installed_for(l);
+        if (fam.empty() || !find_file(fam, 400, false, 0, &path, &index, &mem) || path == f->main.path) continue;
+        ft_file *file = open_file(path, index, mem);
+        if (!file) continue;
+        linked = FT_Get_Char_Index(file->face, ch) != 0;
+        release_file(file);
+        if (linked) break;
+    }
+    if (!linked) mem = nullptr;
+    if ((linked || find_file(f->main.family, 400, false, 0, &path, &index, &mem, ch)) && path != f->main.path)
+        if (ft_file *file = open_file(path, index, linked ? mem : nullptr)) {
             fb = new gdi_face_impl();
             if (impl_init(*fb, file)) { fb->mono_render = f->main.mono_render; set_size(*fb, f->main.em, f->main.xscale); }
             else { delete fb; fb = nullptr; }
@@ -531,7 +726,7 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     tm->tmDigitizedAspectX = tm->tmDigitizedAspectY = 96;
     tm->tmFirstChar = 0x1E; tm->tmLastChar = 0xFFFC; tm->tmDefaultChar = 0x1F; tm->tmBreakChar = 0x20;
     tm->tmItalic = font->lf.lfItalic ? 255 : 0; tm->tmUnderlined = font->lf.lfUnderline ? 255 : 0; tm->tmStruckOut = font->lf.lfStrikeOut ? 255 : 0;
-    bool fixed = FT_IS_FIXED_WIDTH(m.face);
+    bool fixed = fixed_pitch(m.face);
     int family = font->lf.lfPitchAndFamily & 0xF0;
     if (!family) family = fixed ? 0x30 /* FF_MODERN */ : 0x20 /* FF_SWISS */;
     tm->tmPitchAndFamily = (BYTE)(family | (fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */) | 2 /* TMPF_VECTOR */ | 4 /* TMPF_TRUETYPE */);
@@ -567,9 +762,11 @@ static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return 0;
-    /* the requested name when it was a known family, else the matched one */
+    /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
+     * "MS Shell Dlg", not its substitute), else the matched one */
     std::u16string name;
-    if (font->lf.lfFaceName[0] && known_family(font->lf.lfFaceName)) name = (const char16_t *)font->lf.lfFaceName;
+    if (font->lf.lfFaceName[0] && (known_family(font->lf.lfFaceName) || !substitute(tt::U8(font->lf.lfFaceName).c_str(), font->lf.lfCharSet, nullptr).empty()))
+        name = (const char16_t *)font->lf.lfFaceName;
     else { tt::U16 w(f->main.family.c_str()); name = (const char16_t *)w.c_str(); }
     if (!out) return (int)name.size() + 1;
     int c = std::min<int>(n - 1, (int)name.size());
@@ -1209,7 +1406,7 @@ UINT muldiv_round(long a, long b, long c) { return c ? (UINT)((a * b + c / 2) / 
 /* FF_* from the PANOSE classification (fixed pitch: FF_MODERN) */
 BYTE family_bits(FT_Face face)
 {
-    if (FT_IS_FIXED_WIDTH(face)) return 0x30;   /* FF_MODERN */
+    if (fixed_pitch(face)) return 0x30;   /* FF_MODERN */
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
     if (!os2) return 0x20;
     switch (os2->panose[0]) {
@@ -1253,7 +1450,7 @@ bool enum_data(enum_face &e, const std::string &family)
     tm.tmDigitizedAspectX = tm.tmDigitizedAspectY = 96;
     tm.tmFirstChar = 0x1E; tm.tmLastChar = 0xFFFC; tm.tmDefaultChar = 0x1F; tm.tmBreakChar = 0x20;
     tm.tmItalic = e.italic ? 255 : 0;
-    bool fixed = FT_IS_FIXED_WIDTH(face);
+    bool fixed = fixed_pitch(face);
     tm.tmPitchAndFamily = (BYTE)(family_bits(face) | (fixed ? 0 : 1) | 2 /* TMPF_VECTOR */ | (FT_IS_SFNT(face) ? 4 /* TMPF_TRUETYPE */ : 0));
     FT_ULong len = 0;
     e.ntm.ntmFlags = (e.italic ? 1 /* NTM_ITALIC */ : 0) | (e.weight > 550 ? 0x20 /* NTM_BOLD */ : 0);
