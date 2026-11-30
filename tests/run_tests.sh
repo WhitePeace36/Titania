@@ -78,7 +78,7 @@ run "unixcall (Wine/Proton unix libraries: winecrt0 handshake, host functions, f
 run "dbghelp (export symbols, StackWalk64, image helpers, minidumps)" "DBGHELP OK" env TITANIA_STRICT=1 ../titania dbghelp.exe
 run "winhier (window enumeration and z-order, FindWindowEx, hit-testing, TrackMouseEvent)" "WINHIER OK" env TITANIA_STRICT=1 ../titania winhier.exe
 run "cursoricon (icons and cursors: resources, files, DIB/PNG images, masks, DrawIconEx)" "CURSORICON OK" env TITANIA_STRICT=1 ../titania cursoricon.exe
-run "comrt (COM activation: registry servers, CoRegisterClassObject, bind contexts, ROT)" "COMRT OK" env TITANIA_STRICT=1 ../titania comrt.exe
+run "comrt (COM activation: registry servers, CoRegisterClassObject, bind contexts, ROT; OLE registry, storage, advise, in-place menu helpers)" "COMRT OK" env TITANIA_STRICT=1 ../titania comrt.exe
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
 run "crtext (scanf with MSVC rules; _sopen/_stat/_locking/_utime; paths, temp names, time, wide numbers, UTF-8 conversions, _XcptFilter)" "CRTEXT OK" env TITANIA_STRICT=1 ../titania crtext.exe

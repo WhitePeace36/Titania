@@ -7,6 +7,9 @@
 #include <windows.h>
 #include <objbase.h>
 #include <objidl.h>
+#include <ole2.h>
+#include <oleidl.h>
+#include <wchar.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -430,6 +433,281 @@ static void test_server_helpers(void)
     CHECK_HR(CoGetObject(L"new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, NULL), E_POINTER);
 }
 
+
+/* ---- OLE document helpers (src/ole32_ole.cpp) ---- */
+/* an in-memory IStorage: named HGLOBAL streams and a class id */
+typedef struct { IStorage iface; LONG ref; CLSID clsid; WCHAR names[4][32]; IStream *streams[4]; } mem_stg;
+static HRESULT WINAPI ms_qi(IStorage *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IStorage)) { *out = s; IStorage_AddRef(s); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ms_addref(IStorage *s) { return InterlockedIncrement(&((mem_stg *)s)->ref); }
+static ULONG WINAPI ms_release(IStorage *s) { return InterlockedDecrement(&((mem_stg *)s)->ref); }
+static HRESULT WINAPI ms_create(IStorage *s, LPCOLESTR name, DWORD mode, DWORD r1, DWORD r2, IStream **out)
+{
+    mem_stg *m = (mem_stg *)s; (void)mode; (void)r1; (void)r2;
+    int slot = -1;
+    for (int i = 0; i < 4; i++) if (m->streams[i] && !wcscmp(m->names[i], name)) slot = i;
+    if (slot < 0) for (int i = 0; i < 4; i++) if (!m->streams[i]) { slot = i; break; }
+    if (slot < 0) return STG_E_INSUFFICIENTMEMORY;
+    if (m->streams[slot]) IStream_Release(m->streams[slot]);
+    CreateStreamOnHGlobal(NULL, TRUE, &m->streams[slot]);
+    lstrcpyW(m->names[slot], name);
+    IStream_Clone(m->streams[slot], out);
+    return S_OK;
+}
+static HRESULT WINAPI ms_open(IStorage *s, LPCOLESTR name, void *r1, DWORD mode, DWORD r2, IStream **out)
+{
+    mem_stg *m = (mem_stg *)s; (void)r1; (void)mode; (void)r2;
+    for (int i = 0; i < 4; i++) if (m->streams[i] && !wcscmp(m->names[i], name)) {
+        LARGE_INTEGER z = { { 0, 0 } };
+        IStream_Clone(m->streams[i], out); IStream_Seek(*out, z, STREAM_SEEK_SET, NULL);
+        return S_OK;
+    }
+    *out = NULL;
+    return STG_E_FILENOTFOUND;
+}
+static HRESULT WINAPI ms_notimpl() { return E_NOTIMPL; }
+static HRESULT WINAPI ms_setclass(IStorage *s, REFCLSID c) { ((mem_stg *)s)->clsid = *c; return S_OK; }
+static HRESULT WINAPI ms_stat(IStorage *s, STATSTG *st, DWORD flags) { (void)flags; memset(st, 0, sizeof *st); st->type = STGTY_STORAGE; st->clsid = ((mem_stg *)s)->clsid; return S_OK; }
+static IStorageVtbl ms_vtbl = { ms_qi, ms_addref, ms_release, ms_create, (void *)ms_open, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl,
+    (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl,
+    ms_setclass, (void *)ms_notimpl, ms_stat };
+static void mem_stg_free(mem_stg *m) { for (int i = 0; i < 4; i++) if (m->streams[i]) IStream_Release(m->streams[i]); }
+
+/* an IAdviseSink that counts */
+typedef struct { IAdviseSink iface; LONG ref; int data, save, close, rename; } count_sink;
+static HRESULT WINAPI cs_qi(IAdviseSink *s, REFIID iid, void **out) { if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IAdviseSink)) { *out = s; IAdviseSink_AddRef(s); return S_OK; } *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI cs_addref(IAdviseSink *s) { return InterlockedIncrement(&((count_sink *)s)->ref); }
+static ULONG WINAPI cs_release(IAdviseSink *s) { return InterlockedDecrement(&((count_sink *)s)->ref); }
+static void WINAPI cs_data(IAdviseSink *s, FORMATETC *f, STGMEDIUM *m) { (void)f; (void)m; ((count_sink *)s)->data++; }
+static void WINAPI cs_view(IAdviseSink *s, DWORD a, LONG i) { (void)s; (void)a; (void)i; }
+static void WINAPI cs_rename(IAdviseSink *s, IMoniker *mk) { (void)mk; ((count_sink *)s)->rename++; }
+static void WINAPI cs_save(IAdviseSink *s) { ((count_sink *)s)->save++; }
+static void WINAPI cs_close(IAdviseSink *s) { ((count_sink *)s)->close++; }
+static IAdviseSinkVtbl cs_vtbl = { cs_qi, cs_addref, cs_release, cs_data, cs_view, cs_rename, cs_save, cs_close };
+
+/* in-place frame stub: TranslateAccelerator records the command */
+static WORD frame_cmd;
+static HRESULT WINAPI fr_qi(IOleInPlaceFrame *f, REFIID iid, void **out) { (void)f; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI fr_ref(IOleInPlaceFrame *f) { (void)f; return 1; }
+static HRESULT WINAPI fr_ta(IOleInPlaceFrame *f, LPMSG m, WORD id) { (void)f; (void)m; frame_cmd = id; return S_OK; }
+static IOleInPlaceFrameVtbl fr_vtbl = { fr_qi, fr_ref, fr_ref, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl,
+    (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, (void *)ms_notimpl, fr_ta };
+
+static int obj_cmds, frame_cmds;
+static LRESULT CALLBACK obj_proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_COMMAND) obj_cmds++; return DefWindowProcW(h, m, w, l); }
+static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_COMMAND) frame_cmds++; return DefWindowProcW(h, m, w, l); }
+
+static void set_sz(HKEY root, const WCHAR *path, const WCHAR *val) { HKEY k; if (!RegCreateKeyExW(root, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) { RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)val, (DWORD)(wcslen(val) + 1) * 2); RegCloseKey(k); } }
+static void test_ole_document_helpers(void)
+{
+    static const CLSID clsid = { 0x7f3c1a10, 0x1234, 0x4abc, { 0x9a, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 } };
+    static const CLSID other = { 0x7f3c1a11, 0x1234, 0x4abc, { 0x9a, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 } };
+    static const CLSID missing = { 0x7f3c1a12, 0x1234, 0x4abc, { 0x9a, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 } };
+    const WCHAR *base = L"CLSID\\{7F3C1A10-1234-4ABC-9A01-020304050607}";
+    WCHAR p[200];
+    set_sz(HKEY_CLASSES_ROOT, base, L"Titania Test Object");
+    swprintf(p, 200, L"%s\\AuxUserType\\2", base); set_sz(HKEY_CLASSES_ROOT, p, L"TTO");
+    swprintf(p, 200, L"%s\\MiscStatus", base); set_sz(HKEY_CLASSES_ROOT, p, L"16");
+    swprintf(p, 200, L"%s\\MiscStatus\\1", base); set_sz(HKEY_CLASSES_ROOT, p, L"32");
+    swprintf(p, 200, L"%s\\Verb\\0", base); set_sz(HKEY_CLASSES_ROOT, p, L"&Edit,0,2");
+    swprintf(p, 200, L"%s\\Verb\\1", base); set_sz(HKEY_CLASSES_ROOT, p, L"&Open,8,3");
+    swprintf(p, 200, L"%s\\Verb\\-3", base); set_sz(HKEY_CLASSES_ROOT, p, L"Hide,0,0");
+    set_sz(HKEY_CLASSES_ROOT, L"CLSID\\{7F3C1A11-1234-4ABC-9A01-020304050607}", L"Other");
+
+    /* OleRegGetUserType */
+    LPOLESTR s = NULL;
+    CHECK_HR(OleRegGetUserType(&clsid, USERCLASSTYPE_FULL, &s), S_OK);
+    CHECK(s && !wcscmp(s, L"Titania Test Object")); CoTaskMemFree(s);
+    CHECK_HR(OleRegGetUserType(&clsid, USERCLASSTYPE_SHORT, &s), S_OK);
+    CHECK(s && !wcscmp(s, L"TTO")); CoTaskMemFree(s);
+    CHECK_HR(OleRegGetUserType(&clsid, USERCLASSTYPE_APPNAME, &s), S_OK);          /* falls back to the full name */
+    CHECK(s && !wcscmp(s, L"Titania Test Object")); CoTaskMemFree(s);
+    CHECK_HR(OleRegGetUserType(&missing, USERCLASSTYPE_FULL, &s), REGDB_E_CLASSNOTREG);
+    CHECK(s == NULL);
+    /* OleRegGetMiscStatus */
+    DWORD st = 99;
+    CHECK_HR(OleRegGetMiscStatus(&clsid, DVASPECT_CONTENT, &st), S_OK); CHECK(st == 32);
+    CHECK_HR(OleRegGetMiscStatus(&clsid, DVASPECT_ICON, &st), S_OK); CHECK(st == 16);
+    CHECK_HR(OleRegGetMiscStatus(&other, DVASPECT_CONTENT, &st), S_OK); CHECK(st == 0);
+    CHECK_HR(OleRegGetMiscStatus(&missing, DVASPECT_CONTENT, &st), REGDB_E_CLASSNOTREG);
+    /* OleRegEnumVerbs: by verb number */
+    IEnumOLEVERB *ev = NULL;
+    CHECK_HR(OleRegEnumVerbs(&clsid, &ev), S_OK);
+    if (ev) {
+        OLEVERB v[4]; ULONG got = 0;
+        CHECK_HR(IEnumOLEVERB_Next(ev, 4, v, &got), S_FALSE);
+        CHECK(got == 3 && v[0].lVerb == -3 && v[1].lVerb == 0 && v[2].lVerb == 1);
+        CHECK(got == 3 && !wcscmp(v[1].lpszVerbName, L"&Edit") && v[1].grfAttribs == 2 && v[2].fuFlags == 8 && v[2].grfAttribs == 3);
+        for (ULONG i = 0; i < got; i++) CoTaskMemFree(v[i].lpszVerbName);
+        IEnumOLEVERB_Release(ev);
+    }
+    CHECK_HR(OleRegEnumVerbs(&other, &ev), OLEOBJ_E_NOVERBS);
+    CHECK_HR(OleRegEnumVerbs(&missing, &ev), REGDB_E_CLASSNOTREG);
+    /* CoTreatAsClass / CoGetTreatAsClass */
+    CLSID got;
+    CHECK_HR(CoGetTreatAsClass(&clsid, &got), S_FALSE); CHECK(IsEqualGUID(&got, &clsid));
+    CHECK_HR(CoTreatAsClass(&clsid, &other), S_OK);
+    CHECK_HR(CoGetTreatAsClass(&clsid, &got), S_OK); CHECK(IsEqualGUID(&got, &other));
+    CHECK_HR(CoTreatAsClass(&clsid, &CLSID_NULL), S_OK);
+    CHECK_HR(CoGetTreatAsClass(&clsid, &got), S_FALSE); CHECK(IsEqualGUID(&got, &clsid));
+    CHECK_HR(CoTreatAsClass(&missing, &other), REGDB_E_CLASSNOTREG);
+    /* OleSetAutoConvert / OleGetAutoConvert */
+    CHECK_HR(OleGetAutoConvert(&clsid, &got), REGDB_E_KEYMISSING);
+    CHECK_HR(OleSetAutoConvert(&clsid, &other), S_OK);
+    CHECK_HR(OleGetAutoConvert(&clsid, &got), S_OK); CHECK(IsEqualGUID(&got, &other));
+    /* IsEqualGUID / StringFromIID */
+    CHECK(IsEqualGUID(&clsid, &clsid) && !IsEqualGUID(&clsid, &other));
+    CHECK_HR(StringFromIID(&clsid, &s), S_OK);
+    CHECK(s && !wcscmp(s, L"{7F3C1A10-1234-4ABC-9A01-020304050607}")); CoTaskMemFree(s);
+    CHECK_HR(StringFromIID(&clsid, NULL), E_INVALIDARG);
+
+    {   /* bug: IStream::Clone of a memory stream copied the data, so what a clone wrote (the
+         * storages above hand out clones) never reached the original */
+        IStream *a = NULL, *c = NULL; char buf[8] = ""; ULONG n = 0; LARGE_INTEGER z = { { 0, 0 } };
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &a) == S_OK && IStream_Clone(a, &c) == S_OK);
+        if (a && c) {
+            IStream_Write(c, "shared", 7, &n);
+            IStream_Seek(a, z, STREAM_SEEK_SET, NULL);
+            CHECK(IStream_Read(a, buf, 7, &n) == S_OK && n == 7 && !strcmp(buf, "shared"));
+            HGLOBAL hg = NULL;
+            CHECK(GetHGlobalFromStream(a, &hg) == S_OK && hg && !memcmp(GlobalLock(hg), "shared", 7));
+            if (hg) GlobalUnlock(hg);
+            IStream_Release(c); IStream_Release(a);
+        }
+    }
+    /* storage helpers on the program's IStorage */
+    mem_stg m = { { &ms_vtbl }, 1, { 0 }, { { 0 } }, { 0 } };
+    IStorage *stg = &m.iface;
+    CHECK_HR(WriteClassStg(stg, &clsid), S_OK);
+    CHECK_HR(ReadClassStg(stg, &got), S_OK); CHECK(IsEqualGUID(&got, &clsid));
+    CHECK_HR(ReadClassStg(NULL, &got), E_INVALIDARG);
+    CLIPFORMAT cf = 0;
+    CHECK_HR(ReadFmtUserTypeStg(stg, &cf, &s), STG_E_FILENOTFOUND);
+    CHECK_HR(WriteFmtUserTypeStg(stg, CF_TEXT, L"My Type"), S_OK);
+    CHECK_HR(ReadFmtUserTypeStg(stg, &cf, &s), S_OK);
+    CHECK(cf == CF_TEXT && s && !wcscmp(s, L"My Type")); CoTaskMemFree(s);
+    UINT reg = RegisterClipboardFormatW(L"Titania CompObj Format");
+    CHECK_HR(WriteFmtUserTypeStg(stg, (CLIPFORMAT)reg, L"Other Type"), S_OK);
+    CHECK_HR(ReadFmtUserTypeStg(stg, &cf, &s), S_OK);
+    CHECK(cf == reg && s && !wcscmp(s, L"Other Type")); CoTaskMemFree(s);
+    {   /* the MS-OLEDS layout: header, then the storage's CLSID */
+        IStream *cs = NULL; BYTE b[32]; ULONG n = 0;
+        CHECK(IStorage_OpenStream(stg, L"\1CompObj", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &cs) == S_OK);
+        if (cs) { IStream_Read(cs, b, 32, &n); IStream_Release(cs); }
+        CHECK(n == 32 && *(DWORD *)b == 0xFFFE0001 && !memcmp(b + 12, &clsid, 16));
+    }
+    CHECK_HR(GetConvertStg(stg), STG_E_FILENOTFOUND);
+    CHECK_HR(SetConvertStg(stg, TRUE), S_OK);
+    CHECK_HR(GetConvertStg(stg), S_OK);
+    CHECK_HR(SetConvertStg(stg, FALSE), S_OK);
+    CHECK_HR(GetConvertStg(stg), S_FALSE);
+    CHECK_HR(SetConvertStg(NULL, TRUE), E_INVALIDARG);
+    mem_stg_free(&m);
+
+    /* advise holders */
+    count_sink sink = { { &cs_vtbl }, 1, 0, 0, 0, 0 };
+    IOleAdviseHolder *oah = NULL; DWORD c1 = 0, c2 = 0;
+    CHECK_HR(CreateOleAdviseHolder(&oah), S_OK);
+    if (oah) {
+        CHECK_HR(IOleAdviseHolder_Advise(oah, &sink.iface, &c1), S_OK);
+        CHECK_HR(IOleAdviseHolder_Advise(oah, &sink.iface, &c2), S_OK);
+        CHECK(c1 && c2 && c1 != c2 && sink.ref == 3);
+        CHECK_HR(IOleAdviseHolder_SendOnSave(oah), S_OK); CHECK(sink.save == 2);
+        CHECK_HR(IOleAdviseHolder_Unadvise(oah, c1), S_OK);
+        CHECK_HR(IOleAdviseHolder_Unadvise(oah, c1), OLE_E_NOCONNECTION);
+        CHECK_HR(IOleAdviseHolder_SendOnClose(oah), S_OK); CHECK(sink.close == 1);
+        IEnumSTATDATA *es = NULL; STATDATA sd; ULONG n = 0;
+        CHECK_HR(IOleAdviseHolder_EnumAdvise(oah, &es), S_OK);
+        if (es) { CHECK(IEnumSTATDATA_Next(es, 1, &sd, &n) == S_OK && n == 1 && sd.dwConnection == c2 && sd.pAdvSink == &sink.iface); if (n) IAdviseSink_Release(sd.pAdvSink); IEnumSTATDATA_Release(es); }
+        CHECK_HR(IOleAdviseHolder_Advise(oah, NULL, &c1), E_INVALIDARG);
+        /* objects without IRunnableObject count as running */
+        CHECK_HR(OleRun((IUnknown *)oah), S_OK);
+        CHECK(OleIsRunning((IOleObject *)oah));
+        CHECK_HR(OleSetContainedObject((IUnknown *)oah, TRUE), S_OK);
+        IOleAdviseHolder_Release(oah);
+        CHECK(sink.ref == 1);
+    }
+    CHECK_HR(OleRun(NULL), E_INVALIDARG);
+    CHECK(!OleIsRunning(NULL));
+    IDataAdviseHolder *dah = NULL;
+    CHECK_HR(CreateDataAdviseHolder(&dah), S_OK);
+    if (dah) {
+        FORMATETC fe = { CF_TEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        IDataObject *clip = NULL; OleGetClipboard(&clip);
+        CHECK_HR(IDataAdviseHolder_Advise(dah, clip, &fe, ADVF_NODATA | ADVF_PRIMEFIRST, &sink.iface, &c1), S_OK);
+        CHECK(sink.data == 1);                                          /* primed */
+        CHECK_HR(IDataAdviseHolder_Advise(dah, NULL, &fe, ADVF_NODATA | ADVF_ONLYONCE, &sink.iface, &c2), S_OK);
+        CHECK_HR(IDataAdviseHolder_SendOnDataChange(dah, clip, 0, 0), S_OK);
+        CHECK(sink.data == 3);
+        CHECK_HR(IDataAdviseHolder_Unadvise(dah, c2), OLE_E_NOCONNECTION);   /* ADVF_ONLYONCE: gone */
+        CHECK_HR(IDataAdviseHolder_Unadvise(dah, c1), S_OK);
+        CHECK_HR(IDataAdviseHolder_Advise(dah, NULL, NULL, 0, &sink.iface, &c1), E_INVALIDARG);
+        if (clip) IDataObject_Release(clip);
+        IDataAdviseHolder_Release(dah);
+    }
+    CHECK(sink.ref == 1);
+    CHECK_HR(OleQueryCreateFromData(NULL), E_INVALIDARG);
+
+    /* in-place menus: commands from the object's groups go to the object's window */
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = frame_proc; wc.lpszClassName = L"TTOleFrame"; RegisterClassW(&wc);
+    wc.lpfnWndProc = obj_proc; wc.lpszClassName = L"TTOleObj"; RegisterClassW(&wc);
+    HWND frame = CreateWindowW(L"TTOleFrame", L"f", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    HWND obj = CreateWindowW(L"TTOleObj", L"o", WS_CHILD, 0, 0, 10, 10, frame, NULL, NULL, NULL);
+    HMENU bar = CreateMenu(), file = CreatePopupMenu(), edit = CreatePopupMenu();
+    AppendMenuW(file, MF_STRING, 10, L"Exit"); AppendMenuW(edit, MF_STRING, 20, L"Cut");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)file, L"File"); AppendMenuW(bar, MF_POPUP, (UINT_PTR)edit, L"Edit");
+    OLEMENUGROUPWIDTHS w = { { 1, 1, 0, 0, 0, 0 } };
+    CHECK(OleCreateMenuDescriptor(NULL, &w) == NULL);
+    HOLEMENU hm = OleCreateMenuDescriptor(bar, &w);
+    CHECK(hm != NULL);
+    CHECK_HR(OleSetMenuDescriptor(hm, frame, obj, NULL, NULL), S_OK);
+    SendMessageW(frame, WM_INITMENUPOPUP, (WPARAM)edit, MAKELPARAM(1, FALSE));
+    SendMessageW(frame, WM_COMMAND, MAKEWPARAM(20, 0), 0);
+    CHECK(obj_cmds == 1 && frame_cmds == 0);
+    SendMessageW(frame, WM_INITMENUPOPUP, (WPARAM)file, MAKELPARAM(0, FALSE));
+    SendMessageW(frame, WM_COMMAND, MAKEWPARAM(10, 0), 0);
+    CHECK(obj_cmds == 1 && frame_cmds == 1);
+    CHECK_HR(OleSetMenuDescriptor(NULL, frame, NULL, NULL, NULL), S_OK);
+    SendMessageW(frame, WM_INITMENUPOPUP, (WPARAM)edit, MAKELPARAM(1, FALSE));
+    SendMessageW(frame, WM_COMMAND, MAKEWPARAM(20, 0), 0);
+    CHECK(obj_cmds == 1 && frame_cmds == 2);                            /* removed: the frame gets it */
+    CHECK_HR(OleSetMenuDescriptor(hm, (HWND)0x1234, obj, NULL, NULL), E_INVALIDARG);
+    CHECK_HR(OleDestroyMenuDescriptor(hm), S_OK);
+    /* destroying a descriptor that is still installed takes it off the frame first (it stayed hooked to freed memory) */
+    HOLEMENU hm2 = OleCreateMenuDescriptor(bar, &w);
+    CHECK_HR(OleSetMenuDescriptor(hm2, frame, obj, NULL, NULL), S_OK);
+    CHECK_HR(OleDestroyMenuDescriptor(hm2), S_OK);
+    SendMessageW(frame, WM_INITMENUPOPUP, (WPARAM)edit, MAKELPARAM(1, FALSE));
+    SendMessageW(frame, WM_COMMAND, MAKEWPARAM(20, 0), 0);
+    CHECK(obj_cmds == 1 && frame_cmds == 3);
+    CHECK_HR(OleDestroyMenuDescriptor(NULL), S_OK);
+    DestroyWindow(frame); DestroyMenu(bar);
+    /* IsAccelerator / OleTranslateAccelerator */
+    ACCEL acc[2] = { { FVIRTKEY, VK_F5, 102 }, { 0, 'x', 101 } };
+    HACCEL ha = CreateAcceleratorTableW(acc, 2);
+    MSG msg = { 0 }; WORD cmd = 0;
+    msg.message = WM_KEYDOWN; msg.wParam = VK_F5;
+    CHECK(IsAccelerator(ha, 2, &msg, &cmd) && cmd == 102);
+    msg.message = WM_CHAR; msg.wParam = 'x';
+    CHECK(IsAccelerator(ha, 2, &msg, &cmd) && cmd == 101);
+    msg.message = WM_KEYDOWN; msg.wParam = VK_F6;
+    CHECK(!IsAccelerator(ha, 2, &msg, &cmd));
+    msg.message = WM_LBUTTONDOWN;
+    CHECK(!IsAccelerator(ha, 2, &msg, &cmd) && !IsAccelerator(NULL, 2, &msg, &cmd));
+    IOleInPlaceFrame fr = { &fr_vtbl };
+    OLEINPLACEFRAMEINFO fi = { sizeof fi, FALSE, NULL, ha, 2 };
+    msg.message = WM_KEYDOWN; msg.wParam = VK_F5;
+    CHECK_HR(OleTranslateAccelerator(&fr, &fi, &msg), S_OK); CHECK(frame_cmd == 102);
+    msg.wParam = VK_F6;
+    CHECK_HR(OleTranslateAccelerator(&fr, &fi, &msg), S_FALSE);
+    CHECK_HR(OleTranslateAccelerator(&fr, NULL, &msg), E_INVALIDARG);
+    DestroyAcceleratorTable(ha);
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, base);
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L"CLSID\\{7F3C1A11-1234-4ABC-9A01-020304050607}");
+}
 int main(void)
 {
     DWORD c;
@@ -444,6 +722,7 @@ int main(void)
     test_rot();
     test_server_helpers();
     CoUninitialize();
+    test_ole_document_helpers();
     if (!fails) printf("COMRT OK\n");
     return fails;
 }

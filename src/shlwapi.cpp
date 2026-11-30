@@ -786,31 +786,42 @@ const GUID IID_IUnknown_ = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 const GUID IID_ISequentialStream_ = { 0x0c733a30, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
 /* one class for both: a file descriptor or a growable memory buffer */
 struct Stream final : IStream_ {
-    LONG refs = 1; int fd = -1; std::vector<BYTE> mem; uint64_t pos = 0; std::u16string name;
-    void *hg = NULL; bool hg_delete = false;   /* CreateStreamOnHGlobal: the HGLOBAL GetHGlobalFromStream returns */
+    /* the memory (and the HGLOBAL of CreateStreamOnHGlobal, which GetHGlobalFromStream returns) is shared
+     * by the stream and its clones, as on Windows: what a clone writes, the original reads */
+    struct membuf { LONG refs = 1; std::vector<BYTE> data; void *hg = NULL; bool hg_delete = false; };
+    LONG refs = 1; int fd = -1; membuf *mb = new membuf(); uint64_t pos = 0; std::u16string name;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (iid == IID_IUnknown_ || iid == IID_ISequentialStream_ || iid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { if (fd >= 0) close(fd); if (hg && hg_delete) tt_heap_free(hg); delete this; } return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            if (fd >= 0) close(fd);
+            if (!__atomic_sub_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL)) { if (mb->hg && mb->hg_delete) tt_heap_free(mb->hg); delete mb; }
+            delete this;
+        }
+        return (ULONG)r;
+    }
     HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
     {
         ULONG r = 0;
         if (fd >= 0) { ssize_t x = pread(fd, b, n, (off_t)pos); r = x > 0 ? (ULONG)x : 0; }
-        else if (pos < mem.size()) { r = (ULONG)(mem.size() - pos < n ? mem.size() - pos : n); memcpy(b, mem.data() + pos, r); }
+        else if (pos < mb->data.size()) { r = (ULONG)(mb->data.size() - pos < n ? mb->data.size() - pos : n); memcpy(b, mb->data.data() + pos, r); }
         pos += r; if (got) *got = r;
         return r < n ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Write(const void *b, ULONG n, ULONG *put_) override
     {
         if (fd >= 0) { ssize_t x = pwrite(fd, b, n, (off_t)pos); if (x < 0) return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */ pos += (uint64_t)x; if (put_) *put_ = (ULONG)x; return S_OK; }
-        if (pos + n > mem.size()) mem.resize(pos + n);
-        memcpy(mem.data() + pos, b, n); pos += n; if (put_) *put_ = n;
+        if (pos + n > mb->data.size()) mb->data.resize(pos + n);
+        memcpy(mb->data.data() + pos, b, n); pos += n; if (put_) *put_ = n;
         return S_OK;
     }
-    uint64_t size() { if (fd >= 0) { struct stat st; return fstat(fd, &st) ? 0 : (uint64_t)st.st_size; } return mem.size(); }
+    uint64_t size() { if (fd >= 0) { struct stat st; return fstat(fd, &st) ? 0 : (uint64_t)st.st_size; } return mb->data.size(); }
     HRESULT WINAPI Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
         int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)pos : origin == 2 ? (int64_t)size() : -1;
@@ -818,7 +829,7 @@ struct Stream final : IStream_ {
         pos = (uint64_t)(base + off); if (newpos) *newpos = pos;
         return S_OK;
     }
-    HRESULT WINAPI SetSize(uint64_t n) override { if (fd >= 0) return ftruncate(fd, (off_t)n) ? (HRESULT)0x80030070 : S_OK; mem.resize(n); return S_OK; }
+    HRESULT WINAPI SetSize(uint64_t n) override { if (fd >= 0) return ftruncate(fd, (off_t)n) ? (HRESULT)0x80030070 : S_OK; mb->data.resize(n); return S_OK; }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
         uint64_t total = 0; BYTE buf[65536];
@@ -842,7 +853,8 @@ struct Stream final : IStream_ {
     {
         if (!out) return E_INVALIDARG;
         Stream *c = new Stream(); c->pos = pos; c->name = name;
-        if (fd >= 0) c->fd = dup(fd); else c->mem = mem;
+        if (fd >= 0) c->fd = dup(fd);
+        else { delete c->mb; c->mb = mb; __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL); }
         *out = c;
         return S_OK;
     }
@@ -872,7 +884,7 @@ static WINAPI LONG tt_SHCreateStreamOnFileA(const char *file, DWORD mode, IStrea
 static WINAPI IStream_ *tt_SHCreateMemStream(const BYTE *init, UINT n)
 {
     Stream *s = new Stream();
-    if (init && n) s->mem.assign(init, init + n);
+    if (init && n) s->mb->data.assign(init, init + n);
     return s;
 }
 
@@ -882,8 +894,8 @@ static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
     Stream *s = new Stream();
-    if (hg) { size_t n = tt_heap_size(hg); s->mem.assign((BYTE *)hg, (BYTE *)hg + n); }
-    s->hg = hg; s->hg_delete = del;
+    if (hg) { size_t n = tt_heap_size(hg); s->mb->data.assign((BYTE *)hg, (BYTE *)hg + n); }
+    s->mb->hg = hg; s->mb->hg_delete = del;
     *out = s;
     return S_OK;
 }
@@ -892,14 +904,14 @@ static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
     if (!st || !out) return E_INVALIDARG;
     Stream *s = static_cast<Stream *>(st);
     if (s->fd >= 0) return E_INVALIDARG;
-    size_t n = s->mem.size();
-    if (!s->hg || tt_heap_size(s->hg) < n) {
+    size_t n = s->mb->data.size();
+    if (!s->mb->hg || tt_heap_size(s->mb->hg) < n) {
         void *nh = tt_heap_alloc(n ? n : 1, true);
-        if (s->hg && s->hg_delete) tt_heap_free(s->hg);
-        s->hg = nh; s->hg_delete = true;
+        if (s->mb->hg && s->mb->hg_delete) tt_heap_free(s->mb->hg);
+        s->mb->hg = nh; s->mb->hg_delete = true;
     }
-    if (n) memcpy(s->hg, s->mem.data(), n);
-    *out = s->hg;
+    if (n) memcpy(s->mb->hg, s->mb->data.data(), n);
+    *out = s->mb->hg;
     return S_OK;
 }
 TT_EXPORTS("ole32", ole32_streams, TT_X(CreateStreamOnHGlobal), TT_X(GetHGlobalFromStream))

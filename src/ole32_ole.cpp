@@ -1,0 +1,826 @@
+/*
+ * ole32: the OLE document helpers MFC's OLE container/server classes use.
+ *
+ *  - Registry: OleRegGetUserType, OleRegGetMiscStatus, OleRegEnumVerbs, CoTreatAsClass /
+ *    CoGetTreatAsClass, OleGetAutoConvert / OleSetAutoConvert (HKCR\CLSID\{...}).
+ *  - Storage helpers on any IStorage/IStream the program gives: ReadClassStg / WriteClassStg,
+ *    ReadFmtUserTypeStg / WriteFmtUserTypeStg (the "\1CompObj" stream, MS-OLEDS layout),
+ *    SetConvertStg / GetConvertStg (the "\1Ole" stream), OleLoadFromStream.
+ *  - Advise holders: CreateDataAdviseHolder, CreateOleAdviseHolder.
+ *  - In-place menus and accelerators: OleCreateMenuDescriptor / OleDestroyMenuDescriptor /
+ *    OleSetMenuDescriptor (the frame window is subclassed: commands from the object's menu groups go
+ *    to the object's window), IsAccelerator, OleTranslateAccelerator.
+ *  - IRunnableObject helpers: OleRun, OleIsRunning, OleSetContainedObject, OleNoteObjectVisible;
+ *    OleQueryCreateFromData / OleQueryLinkFromData; IsEqualGUID, StringFromIID.
+ */
+#include "user.h"
+#include "com.h"
+#include <vector>
+#include <string>
+#include <string.h>
+
+template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define FN(dll, name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>(dll, #name)
+
+#define REGDB_E_CLASSNOTREG ((HRESULT)0x80040154)
+#define REGDB_E_KEYMISSING ((HRESULT)0x80040152)
+#define REGDB_E_READREGDB ((HRESULT)0x80040150)
+#define REGDB_E_WRITEREGDB ((HRESULT)0x80040151)
+#define OLEOBJ_E_NOVERBS ((HRESULT)0x80040180)
+#define OLE_E_NOCONNECTION ((HRESULT)0x80040004)
+#define OLE_E_ADVF ((HRESULT)0x80040001)
+#define OLE_S_STATIC ((HRESULT)0x00040003)
+#define STG_E_FILENOTFOUND_ ((HRESULT)0x80030002)
+#define E_OUTOFMEMORY_ ((HRESULT)0x8007000E)
+#define E_INVALIDARG_ ((HRESULT)0x80070057)
+#define E_POINTER_ ((HRESULT)0x80004003)
+
+/* interfaces we call on the program's objects: outside an anonymous namespace (see CLAUDE.md) */
+typedef void *HKEY;
+struct FILETIME_ { DWORD lo, hi; };
+#define LOWORD_(x) ((WORD)((DWORD_PTR)(x) & 0xFFFF))
+#define HIWORD_(x) ((WORD)(((DWORD_PTR)(x) >> 16) & 0xFFFF))
+namespace tt_oleole {
+struct FORMATETC_ { WORD cfFormat; void *ptd; DWORD dwAspect; LONG lindex; DWORD tymed; };
+struct STGMEDIUM_ { DWORD tymed; HANDLE h; tt::IUnknown *pUnkForRelease; };
+struct STATSTG_ { WCHAR *pwcsName; DWORD type; uint64_t cbSize; FILETIME_ mtime, ctime, atime; DWORD grfMode, grfLocksSupported; GUID clsid; DWORD grfStateBits, reserved; };
+struct IStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *buf, ULONG n, ULONG *read) = 0;
+    virtual HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) = 0;
+    virtual HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *pos) = 0;
+    virtual HRESULT WINAPI SetSize(uint64_t n) = 0;
+};
+struct IStorage_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateStream(const WCHAR *name, DWORD mode, DWORD r1, DWORD r2, IStream_ **out) = 0;
+    virtual HRESULT WINAPI OpenStream(const WCHAR *name, void *r1, DWORD mode, DWORD r2, IStream_ **out) = 0;
+    virtual HRESULT WINAPI CreateStorage(const WCHAR *, DWORD, DWORD, DWORD, IStorage_ **) = 0;
+    virtual HRESULT WINAPI OpenStorage(const WCHAR *, IStorage_ *, DWORD, WCHAR **, DWORD, IStorage_ **) = 0;
+    virtual HRESULT WINAPI CopyTo(DWORD, const GUID *, WCHAR **, IStorage_ *) = 0;
+    virtual HRESULT WINAPI MoveElementTo(const WCHAR *, IStorage_ *, const WCHAR *, DWORD) = 0;
+    virtual HRESULT WINAPI Commit(DWORD) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI EnumElements(DWORD, void *, DWORD, void **) = 0;
+    virtual HRESULT WINAPI DestroyElement(const WCHAR *) = 0;
+    virtual HRESULT WINAPI RenameElement(const WCHAR *, const WCHAR *) = 0;
+    virtual HRESULT WINAPI SetElementTimes(const WCHAR *, const FILETIME_ *, const FILETIME_ *, const FILETIME_ *) = 0;
+    virtual HRESULT WINAPI SetClass(const GUID &clsid) = 0;
+    virtual HRESULT WINAPI SetStateBits(DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI Stat(STATSTG_ *st, DWORD flags) = 0;
+};
+struct IRunnableObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetRunningClass(GUID *clsid) = 0;
+    virtual HRESULT WINAPI Run(void *bindctx) = 0;
+    virtual BOOL WINAPI IsRunning() = 0;
+    virtual HRESULT WINAPI LockRunning(BOOL lock, BOOL last_unlock_closes) = 0;
+    virtual HRESULT WINAPI SetContainedObject(BOOL contained) = 0;
+};
+struct IPersistStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(IStream_ *s) = 0;
+};
+struct IAdviseSink_ : tt::IUnknown {
+    virtual void WINAPI OnDataChange(FORMATETC_ *f, STGMEDIUM_ *m) = 0;
+    virtual void WINAPI OnViewChange(DWORD aspect, LONG index) = 0;
+    virtual void WINAPI OnRename(void *moniker) = 0;
+    virtual void WINAPI OnSave() = 0;
+    virtual void WINAPI OnClose() = 0;
+};
+struct IEnumFORMATETC_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, FORMATETC_ *out, ULONG *fetched) = 0;
+};
+struct IDataObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) = 0;
+    virtual HRESULT WINAPI GetDataHere(FORMATETC_ *f, STGMEDIUM_ *m) = 0;
+    virtual HRESULT WINAPI QueryGetData(FORMATETC_ *f) = 0;
+    virtual HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) = 0;
+    virtual HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL release) = 0;
+    virtual HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) = 0;
+};
+struct IOleInPlaceFrame_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetWindow(HWND *) = 0;
+    virtual HRESULT WINAPI ContextSensitiveHelp(BOOL) = 0;
+    virtual HRESULT WINAPI GetBorder(RECT *) = 0;
+    virtual HRESULT WINAPI RequestBorderSpace(const RECT *) = 0;
+    virtual HRESULT WINAPI SetBorderSpace(const RECT *) = 0;
+    virtual HRESULT WINAPI SetActiveObject(void *, const WCHAR *) = 0;
+    virtual HRESULT WINAPI InsertMenus(HANDLE, void *) = 0;
+    virtual HRESULT WINAPI SetMenu(HANDLE, HANDLE, HWND) = 0;
+    virtual HRESULT WINAPI RemoveMenus(HANDLE) = 0;
+    virtual HRESULT WINAPI SetStatusText(const WCHAR *) = 0;
+    virtual HRESULT WINAPI EnableModeless(BOOL) = 0;
+    virtual HRESULT WINAPI TranslateAccelerator(MSG *msg, WORD id) = 0;
+};
+TT_GUID(IID_IRunnableObject_, 0x00000126, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_IPersistStream_, 0x00000109, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_IDataAdviseHolder_, 0x00000110, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_IOleAdviseHolder_, 0x00000111, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_IEnumSTATDATA_, 0x00000105, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_IEnumOLEVERB_, 0x00000104, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+struct STATDATA_ { FORMATETC_ formatetc; DWORD advf; IAdviseSink_ *pAdvSink; DWORD dwConnection; };
+struct OLEVERB_ { LONG lVerb; WCHAR *lpszVerbName; DWORD fuFlags, grfAttribs; };
+struct IEnumSTATDATA_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, STATDATA_ *out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATDATA_ **out) = 0;
+};
+struct IEnumOLEVERB_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, OLEVERB_ *out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumOLEVERB_ **out) = 0;
+};
+struct IDataAdviseHolder_ : tt::IUnknown {
+    virtual HRESULT WINAPI Advise(IDataObject_ *data, FORMATETC_ *f, DWORD advf, IAdviseSink_ *sink, DWORD *conn) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD conn) = 0;
+    virtual HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) = 0;
+    virtual HRESULT WINAPI SendOnDataChange(IDataObject_ *data, DWORD reserved, DWORD advf) = 0;
+};
+struct IOleAdviseHolder_ : tt::IUnknown {
+    virtual HRESULT WINAPI Advise(IAdviseSink_ *sink, DWORD *conn) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD conn) = 0;
+    virtual HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) = 0;
+    virtual HRESULT WINAPI SendOnRename(void *moniker) = 0;
+    virtual HRESULT WINAPI SendOnSave() = 0;
+    virtual HRESULT WINAPI SendOnClose() = 0;
+};
+}
+using namespace tt_oleole;
+
+namespace {
+const GUID CLSID_NULL_ = {};
+bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
+WCHAR *co_strdup(const WCHAR *s)
+{
+    size_t n = (tt_wcslen(s) + 1) * sizeof(WCHAR);
+    WCHAR *r = (WCHAR *)api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(n);
+    if (r) memcpy(r, s, n);
+    return r;
+}
+std::u16string u16(const char *s) { std::u16string r; for (; *s; s++) r += (char16_t)(unsigned char)*s; return r; }
+std::u16string guid_str(const GUID &g)
+{
+    WCHAR b[40]; FN("ole32", StringFromGUID2, int (WINAPI *)(const GUID *, WCHAR *, int));
+    StringFromGUID2_(&g, b, 40);
+    return std::u16string((const char16_t *)b);
+}
+/* HKCR\CLSID\{clsid}[\sub] */
+LONG open_clsid_key(const GUID &clsid, const char *sub, DWORD access, HKEY *out)
+{
+    std::u16string k = u"CLSID\\" + guid_str(clsid);
+    if (sub) { k += u'\\'; k += u16(sub); }
+    FN("advapi32", RegOpenKeyExW, LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *));
+    return RegOpenKeyExW_((HKEY)(ULONG_PTR)0x80000000, (const WCHAR *)k.c_str(), 0, access, out);
+}
+bool key_default(HKEY k, const char *sub, std::u16string *out)
+{
+    FN("advapi32", RegGetValueW, LONG (WINAPI *)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
+    WCHAR buf[512]; DWORD n = sizeof buf;
+    std::u16string s = sub ? u16(sub) : std::u16string();
+    if (RegGetValueW_(k, sub ? (const WCHAR *)s.c_str() : nullptr, nullptr, 0x2 | 0x4 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, buf, &n)) return false;
+    *out = (const char16_t *)buf;
+    return true;
+}
+void close_key(HKEY k) { FN("advapi32", RegCloseKey, LONG (WINAPI *)(HKEY)); RegCloseKey_(k); }
+}
+
+/* ------------------------------------------------------------------ registry */
+
+static WINAPI HRESULT tt_OleRegGetUserType(const GUID *clsid, DWORD form, WCHAR **out)
+{
+    if (!clsid || !out) return E_INVALIDARG_;
+    *out = nullptr;
+    HKEY k;
+    if (open_clsid_key(*clsid, nullptr, 0x20019 /* KEY_READ */, &k)) return REGDB_E_CLASSNOTREG;
+    std::u16string v; bool ok = false;
+    if (form != 1 /* USERCLASSTYPE_FULL */) { char sub[32]; snprintf(sub, sizeof sub, "AuxUserType\\%u", (unsigned)form); ok = key_default(k, sub, &v) && !v.empty(); }
+    if (!ok) ok = key_default(k, nullptr, &v) && !v.empty();      /* the full name stands in for the others */
+    close_key(k);
+    if (!ok) return REGDB_E_READREGDB;
+    *out = co_strdup((const WCHAR *)v.c_str());
+    return *out ? S_OK : E_OUTOFMEMORY_;
+}
+static WINAPI HRESULT tt_OleRegGetMiscStatus(const GUID *clsid, DWORD aspect, DWORD *status)
+{
+    if (!clsid || !status) return E_INVALIDARG_;
+    *status = 0;
+    HKEY k;
+    if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return REGDB_E_CLASSNOTREG;
+    close_key(k);
+    if (open_clsid_key(*clsid, "MiscStatus", 0x20019, &k)) return S_OK;      /* no MiscStatus: 0 */
+    std::u16string v;
+    char sub[16]; snprintf(sub, sizeof sub, "%u", (unsigned)aspect);
+    if ((key_default(k, sub, &v) && !v.empty()) || key_default(k, nullptr, &v)) {
+        DWORD n = 0; for (char16_t c : v) { if (c < '0' || c > '9') break; n = n * 10 + (c - '0'); }
+        *status = n;
+    }
+    close_key(k);
+    return S_OK;
+}
+namespace {
+class VerbEnum final : public tt::Com<VerbEnum, IEnumOLEVERB_> {
+    struct verb { LONG id; std::u16string name; DWORD flags, attribs; };
+    std::vector<verb> v_; size_t pos_ = 0;
+public:
+    explicit VerbEnum(std::vector<verb> v) : v_(std::move(v)) {}
+    static VerbEnum *from_key(HKEY k)
+    {
+        FN("advapi32", RegEnumKeyExW, LONG (WINAPI *)(HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, FILETIME_ *));
+        std::vector<verb> v;
+        for (DWORD i = 0; ; i++) {
+            WCHAR name[64]; DWORD nl = 64;
+            if (RegEnumKeyExW_(k, i, name, &nl, nullptr, nullptr, nullptr, nullptr)) break;
+            char an[64]; tt_utf16_to_utf8(name, -1, an, sizeof an);
+            std::u16string val;
+            if (!key_default(k, an, &val)) continue;
+            /* "&Edit,0,2": name, menu flags, attributes */
+            verb e = { (LONG)atol(an), u"", 0, 0 };
+            size_t c1 = val.find(u','), c2 = c1 == std::u16string::npos ? c1 : val.find(u',', c1 + 1);
+            e.name = val.substr(0, c1);
+            auto num = [&](size_t from) { DWORD n = 0; for (size_t j = from; j < val.size() && val[j] >= '0' && val[j] <= '9'; j++) n = n * 10 + (val[j] - '0'); return n; };
+            if (c1 != std::u16string::npos) e.flags = num(c1 + 1);
+            if (c2 != std::u16string::npos) e.attribs = num(c2 + 1);
+            v.push_back(e);
+        }
+        for (size_t i = 1; i < v.size(); i++) for (size_t j = i; j && v[j].id < v[j - 1].id; j--) std::swap(v[j], v[j - 1]);   /* by verb number */
+        return new VerbEnum(std::move(v));
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumOLEVERB_ }); }
+    HRESULT WINAPI Next(ULONG n, OLEVERB_ *out, ULONG *fetched) override
+    {
+        if (!out || (n > 1 && !fetched)) return E_INVALIDARG_;
+        ULONG k = 0;
+        for (; k < n && pos_ < v_.size(); k++, pos_++)
+            out[k] = { v_[pos_].id, co_strdup((const WCHAR *)v_[pos_].name.c_str()), v_[pos_].flags, v_[pos_].attribs };
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > v_.size()) { pos_ = v_.size(); return S_FALSE; } return S_OK; }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumOLEVERB_ **out) override { if (!out) return E_POINTER_; VerbEnum *e = new VerbEnum(v_); e->pos_ = pos_; *out = e; return S_OK; }
+};
+}
+static WINAPI HRESULT tt_OleRegEnumVerbs(const GUID *clsid, IEnumOLEVERB_ **out)
+{
+    if (!clsid || !out) return E_INVALIDARG_;
+    *out = nullptr;
+    HKEY k;
+    if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return REGDB_E_CLASSNOTREG;
+    close_key(k);
+    if (open_clsid_key(*clsid, "Verb", 0x20019, &k)) return OLEOBJ_E_NOVERBS;
+    VerbEnum *e = VerbEnum::from_key(k);
+    close_key(k);
+    *out = e;
+    return S_OK;
+}
+/* TreatAs / AutoConvertTo: a CLSID in a subkey's default value */
+static HRESULT get_clsid_value(const GUID &clsid, const char *sub, GUID *out)
+{
+    HKEY k;
+    if (open_clsid_key(clsid, nullptr, 0x20019, &k)) return REGDB_E_CLASSNOTREG;
+    std::u16string v; bool ok = key_default(k, sub, &v);
+    close_key(k);
+    if (!ok) return REGDB_E_KEYMISSING;
+    FN("ole32", CLSIDFromString, HRESULT (WINAPI *)(const WCHAR *, GUID *));
+    return CLSIDFromString_((const WCHAR *)v.c_str(), out) < 0 ? REGDB_E_READREGDB : S_OK;
+}
+static HRESULT set_clsid_value(const GUID &clsid, const char *sub, const GUID *val)
+{
+    HKEY k;
+    if (open_clsid_key(clsid, nullptr, 0x20019 | 0x20006 /* KEY_READ | KEY_WRITE */, &k)) return REGDB_E_CLASSNOTREG;
+    std::u16string s = u16(sub);
+    HRESULT hr = S_OK;
+    if (!val || guid_eq(*val, CLSID_NULL_)) {
+        FN("advapi32", RegDeleteKeyW, LONG (WINAPI *)(HKEY, const WCHAR *));
+        RegDeleteKeyW_(k, (const WCHAR *)s.c_str());
+    } else {
+        std::u16string g = guid_str(*val);
+        FN("advapi32", RegSetValueW, LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, const WCHAR *, DWORD));
+        if (RegSetValueW_(k, (const WCHAR *)s.c_str(), 1 /* REG_SZ */, (const WCHAR *)g.c_str(), (DWORD)(g.size() * 2))) hr = REGDB_E_WRITEREGDB;
+    }
+    close_key(k);
+    return hr;
+}
+static WINAPI HRESULT tt_CoGetTreatAsClass(const GUID *old, GUID *out)
+{
+    if (!old || !out) return E_INVALIDARG_;
+    *out = *old;
+    GUID g;
+    if (get_clsid_value(*old, "TreatAs", &g) < 0) return S_FALSE;
+    *out = g;
+    return S_OK;
+}
+/* clsidNew == CLSID_NULL (or the old one) removes TreatAs, putting AutoTreatAs back when there is one */
+static WINAPI HRESULT tt_CoTreatAsClass(const GUID *old, const GUID *nw)
+{
+    if (!old || !nw) return E_INVALIDARG_;
+    if (guid_eq(*nw, CLSID_NULL_) || guid_eq(*nw, *old)) {
+        GUID a;
+        if (get_clsid_value(*old, "AutoTreatAs", &a) >= 0 && !guid_eq(a, *old)) return set_clsid_value(*old, "TreatAs", &a);
+        return set_clsid_value(*old, "TreatAs", nullptr);
+    }
+    return set_clsid_value(*old, "TreatAs", nw);
+}
+static WINAPI HRESULT tt_OleGetAutoConvert(const GUID *old, GUID *out)
+{
+    if (!old || !out) return E_INVALIDARG_;
+    HRESULT hr = get_clsid_value(*old, "AutoConvertTo", out);
+    if (hr < 0) *out = CLSID_NULL_;
+    return hr;
+}
+static WINAPI HRESULT tt_OleSetAutoConvert(const GUID *old, const GUID *nw)
+{
+    if (!old) return E_INVALIDARG_;
+    return set_clsid_value(*old, "AutoConvertTo", nw);
+}
+
+/* ------------------------------------------------------------------ storage helpers */
+
+static WINAPI HRESULT tt_ReadClassStg(IStorage_ *stg, GUID *clsid)
+{
+    if (!stg || !clsid) return E_INVALIDARG_;
+    STATSTG_ st = {};
+    HRESULT hr = stg->Stat(&st, 1 /* STATFLAG_NONAME */);
+    *clsid = hr >= 0 ? st.clsid : CLSID_NULL_;
+    return hr;
+}
+static WINAPI HRESULT tt_WriteClassStg(IStorage_ *stg, const GUID *clsid)
+{
+    if (!stg || !clsid) return E_INVALIDARG_;
+    return stg->SetClass(*clsid);
+}
+namespace {
+const WCHAR compobj_name[] = { 1, 'C', 'o', 'm', 'p', 'O', 'b', 'j', 0 };
+const WCHAR ole_name[] = { 1, 'O', 'l', 'e', 0 };
+constexpr DWORD UNICODE_MARKER = 0x71B239F4;
+void put32(std::vector<uint8_t> &b, DWORD v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (i * 8))); }
+void put_ansi(std::vector<uint8_t> &b, const std::string &s) { if (s.empty()) { put32(b, 0); return; } put32(b, (DWORD)s.size() + 1); b.insert(b.end(), s.begin(), s.end()); b.push_back(0); }
+void put_wide(std::vector<uint8_t> &b, const std::u16string &s)
+{
+    if (s.empty()) { put32(b, 0); return; }
+    put32(b, (DWORD)s.size() + 1);
+    for (char16_t c : s) { b.push_back((uint8_t)c); b.push_back((uint8_t)(c >> 8)); }
+    b.push_back(0); b.push_back(0);
+}
+std::string narrow(const std::u16string &s) { std::string r(s.size() * 3 + 1, 0); int n = tt_utf16_to_utf8((const WCHAR *)s.c_str(), -1, r.data(), (int)r.size()); r.resize(n > 0 ? (size_t)n - 1 : 0); return r; }
+/* the clipboard format as MS-OLEDS writes it: 0 none, 0xFFFFFFFE + id for a standard format, the name for a registered one */
+void put_format(std::vector<uint8_t> &b, UINT cf, bool wide)
+{
+    if (!cf) { put32(b, 0); return; }
+    if (cf < 0xC000) { put32(b, 0xFFFFFFFE); put32(b, cf); return; }
+    WCHAR name[256] = {};
+    FN("user32", GetClipboardFormatNameW, int (WINAPI *)(UINT, WCHAR *, int));
+    if (GetClipboardFormatNameW_(cf, name, 256) <= 0) { put32(b, 0); return; }
+    if (wide) put_wide(b, std::u16string((const char16_t *)name)); else put_ansi(b, narrow(std::u16string((const char16_t *)name)));
+}
+struct reader {
+    std::vector<uint8_t> d; size_t p = 0; bool bad = false;
+    DWORD u32() { if (p + 4 > d.size()) { bad = true; return 0; } DWORD v = d[p] | d[p + 1] << 8 | d[p + 2] << 16 | (DWORD)d[p + 3] << 24; p += 4; return v; }
+    std::string ansi() { DWORD n = u32(); if (bad || !n) return std::string(); if (p + n > d.size() || n > 0x10000) { bad = true; return std::string(); } std::string s((const char *)&d[p], n - 1); p += n; return s; }
+    std::u16string wide()
+    {
+        DWORD n = u32(); if (bad || !n) return std::u16string();
+        if (p + n * 2 > d.size() || n > 0x10000) { bad = true; return std::u16string(); }
+        std::u16string s; for (DWORD i = 0; i + 1 < n; i++) s += (char16_t)(d[p + i * 2] | d[p + i * 2 + 1] << 8);
+        p += n * 2; return s;
+    }
+    UINT format(bool wide_name)
+    {
+        DWORD m = u32();
+        if (bad || !m) return 0;
+        if (m == 0xFFFFFFFF || m == 0xFFFFFFFE) return u32();
+        p -= 4;
+        std::u16string name = wide_name ? wide() : u16(ansi().c_str());
+        if (bad || name.empty()) return 0;
+        FN("user32", RegisterClipboardFormatW, UINT (WINAPI *)(const WCHAR *));
+        return RegisterClipboardFormatW_((const WCHAR *)name.c_str());
+    }
+};
+HRESULT read_stream(IStorage_ *stg, const WCHAR *name, std::vector<uint8_t> *out)
+{
+    IStream_ *s = nullptr;
+    HRESULT hr = stg->OpenStream(name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s);
+    if (hr < 0) return hr;
+    uint8_t buf[4096]; ULONG got = 0;
+    while (out->size() < (1u << 20) && s->Read(buf, sizeof buf, &got) >= 0 && got) out->insert(out->end(), buf, buf + got);
+    s->Release();
+    return S_OK;
+}
+HRESULT write_stream(IStorage_ *stg, const WCHAR *name, const std::vector<uint8_t> &data)
+{
+    IStream_ *s = nullptr;
+    HRESULT hr = stg->CreateStream(name, 0x1011 /* STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s);
+    if (hr < 0) return hr;
+    ULONG w = 0;
+    hr = s->Write(data.data(), (ULONG)data.size(), &w);
+    s->Release();
+    return hr < 0 ? hr : S_OK;
+}
+}
+/* "\1CompObj" (MS-OLEDS 2.3.8): header + CLSID, ANSI user type, clipboard format, ProgID, then the
+ * Unicode marker and the same three as Unicode */
+static WINAPI HRESULT tt_WriteFmtUserTypeStg(IStorage_ *stg, WORD cf, const WCHAR *user_type)
+{
+    if (!stg) return E_INVALIDARG_;
+    GUID clsid = CLSID_NULL_;
+    tt_ReadClassStg(stg, &clsid);
+    std::u16string ut = user_type ? std::u16string((const char16_t *)user_type) : std::u16string(), progid;
+    WCHAR *pid = nullptr;
+    FN("ole32", ProgIDFromCLSID, HRESULT (WINAPI *)(const GUID *, WCHAR **));
+    if (!guid_eq(clsid, CLSID_NULL_) && ProgIDFromCLSID_(&clsid, &pid) >= 0 && pid) {
+        progid = (const char16_t *)pid;
+        api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(pid);
+    }
+    std::vector<uint8_t> b;
+    put32(b, 0xFFFE0001); put32(b, 0x00000A03); put32(b, 0xFFFFFFFF);
+    const uint8_t *g = (const uint8_t *)&clsid; b.insert(b.end(), g, g + 16);
+    put_ansi(b, narrow(ut)); put_format(b, cf, false); put_ansi(b, narrow(progid));
+    put32(b, UNICODE_MARKER);
+    put_wide(b, ut); put_format(b, cf, true); put_wide(b, progid);
+    return write_stream(stg, compobj_name, b);
+}
+static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **user_type)
+{
+    if (!stg) return E_INVALIDARG_;
+    if (user_type) *user_type = nullptr;
+    reader r;
+    HRESULT hr = read_stream(stg, compobj_name, &r.d);
+    if (hr < 0) return hr;
+    r.u32(); r.u32(); r.u32(); r.p += 16;                     /* header, CLSID */
+    std::u16string ut = u16(r.ansi().c_str());
+    UINT fmt = r.format(false);
+    r.ansi();                                                  /* ProgID */
+    if (!r.bad && r.p + 4 <= r.d.size() && r.u32() == UNICODE_MARKER) {
+        std::u16string w = r.wide();
+        UINT wf = r.format(true);
+        if (!r.bad) { if (!w.empty()) ut = w; if (wf) fmt = wf; }
+    }
+    if (r.d.size() < 28) return (HRESULT)0x80030103;           /* STG_E_READFAULT: not even the header */
+    if (cf) *cf = (WORD)fmt;
+    if (user_type) { *user_type = co_strdup((const WCHAR *)ut.c_str()); if (!*user_type) return E_OUTOFMEMORY_; }
+    return S_OK;
+}
+/* "\1Ole": version 0x02000001, flags (bit 2: convert), link update option, reserved, moniker size */
+static WINAPI HRESULT tt_SetConvertStg(IStorage_ *stg, BOOL convert)
+{
+    if (!stg) return E_INVALIDARG_;
+    std::vector<uint8_t> d;
+    if (read_stream(stg, ole_name, &d) < 0 || d.size() < 20) { d.assign(20, 0); d[0] = 1; d[3] = 2; }
+    DWORD flags = d[4] | d[5] << 8 | d[6] << 16 | (DWORD)d[7] << 24;
+    DWORD nf = convert ? flags | 4 : flags & ~4u;
+    if (nf == flags && d.size() >= 20) {
+        IStream_ *s = nullptr;
+        if (stg->OpenStream(ole_name, nullptr, 0x10, 0, &s) >= 0) { s->Release(); return S_OK; }
+    }
+    for (int i = 0; i < 4; i++) d[4 + i] = (uint8_t)(nf >> (i * 8));
+    return write_stream(stg, ole_name, d);
+}
+static WINAPI HRESULT tt_GetConvertStg(IStorage_ *stg)
+{
+    if (!stg) return E_INVALIDARG_;
+    std::vector<uint8_t> d;
+    HRESULT hr = read_stream(stg, ole_name, &d);
+    if (hr < 0) return hr;
+    if (d.size() < 8) return (HRESULT)0x80030103;              /* STG_E_READFAULT */
+    return (d[4] & 4) ? S_OK : S_FALSE;
+}
+static WINAPI HRESULT tt_OleLoadFromStream(IStream_ *stm, const GUID *iid, void **out)
+{
+    if (!stm || !iid || !out) return E_INVALIDARG_;
+    *out = nullptr;
+    GUID clsid;
+    FN("ole32", ReadClassStm, HRESULT (WINAPI *)(IStream_ *, GUID *));
+    HRESULT hr = ReadClassStm_(stm, &clsid);
+    if (hr < 0) return hr;
+    tt::IUnknown *obj = nullptr;
+    FN("ole32", CoCreateInstance, HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **));
+    hr = CoCreateInstance_(&clsid, nullptr, 0x17 /* CLSCTX_ALL */, iid, (void **)&obj);
+    if (hr < 0) return hr;
+    IPersistStream_ *ps = nullptr;
+    hr = obj->QueryInterface(IID_IPersistStream_, (void **)&ps);
+    if (hr >= 0) { hr = ps->Load(stm); ps->Release(); }
+    if (hr < 0) { obj->Release(); return hr; }
+    *out = obj;
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ advise holders */
+namespace {
+class StatEnum final : public tt::Com<StatEnum, IEnumSTATDATA_> {
+    std::vector<STATDATA_> v_; size_t pos_ = 0;
+public:
+    explicit StatEnum(std::vector<STATDATA_> v) : v_(std::move(v)) { for (auto &s : v_) if (s.pAdvSink) s.pAdvSink->AddRef(); }
+    ~StatEnum() { for (auto &s : v_) if (s.pAdvSink) s.pAdvSink->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATDATA_ }); }
+    HRESULT WINAPI Next(ULONG n, STATDATA_ *out, ULONG *fetched) override
+    {
+        if (!out || (n > 1 && !fetched)) return E_INVALIDARG_;
+        ULONG k = 0;
+        for (; k < n && pos_ < v_.size(); k++, pos_++) { out[k] = v_[pos_]; if (out[k].pAdvSink) out[k].pAdvSink->AddRef(); }
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > v_.size()) { pos_ = v_.size(); return S_FALSE; } return S_OK; }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumSTATDATA_ **out) override { if (!out) return E_POINTER_; StatEnum *e = new StatEnum(v_); e->pos_ = pos_; *out = e; return S_OK; }
+};
+constexpr DWORD ADVF_NODATA = 1, ADVF_PRIMEFIRST = 2, ADVF_ONLYONCE = 4;
+class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolder_> {
+    std::vector<STATDATA_> s_; DWORD next_ = 1;
+    static void notify(IDataObject_ *data, const STATDATA_ &sd)
+    {
+        FORMATETC_ f = sd.formatetc;
+        STGMEDIUM_ m = {};
+        if (!(sd.advf & ADVF_NODATA) && data) {
+            if (data->GetData(&f, &m) < 0) return;
+            sd.pAdvSink->OnDataChange(&f, &m);
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+        } else sd.pAdvSink->OnDataChange(&f, &m);
+    }
+public:
+    ~DataAdviseHolder() { for (auto &s : s_) s.pAdvSink->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataAdviseHolder_ }); }
+    HRESULT WINAPI Advise(IDataObject_ *data, FORMATETC_ *f, DWORD advf, IAdviseSink_ *sink, DWORD *conn) override
+    {
+        if (conn) *conn = 0;
+        if (!f || !sink) return E_INVALIDARG_;
+        STATDATA_ sd = { *f, advf, sink, next_++ };
+        sd.formatetc.ptd = nullptr;
+        sink->AddRef();
+        s_.push_back(sd);
+        if (conn) *conn = sd.dwConnection;
+        if ((advf & ADVF_PRIMEFIRST) && data) {
+            notify(data, sd);
+            if (advf & ADVF_ONLYONCE) { Unadvise(sd.dwConnection); }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Unadvise(DWORD conn) override
+    {
+        for (size_t i = 0; i < s_.size(); i++) if (s_[i].dwConnection == conn) { IAdviseSink_ *k = s_[i].pAdvSink; s_.erase(s_.begin() + (long)i); k->Release(); return S_OK; }
+        return OLE_E_NOCONNECTION;
+    }
+    HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override { if (!out) return E_INVALIDARG_; *out = new StatEnum(s_); return S_OK; }
+    HRESULT WINAPI SendOnDataChange(IDataObject_ *data, DWORD reserved, DWORD advf) override
+    {
+        (void)reserved; (void)advf;
+        std::vector<STATDATA_> now = s_;
+        for (auto &s : now) s.pAdvSink->AddRef();
+        for (auto &s : now) {
+            notify(data, s);
+            if (s.advf & ADVF_ONLYONCE) Unadvise(s.dwConnection);
+        }
+        for (auto &s : now) s.pAdvSink->Release();
+        return S_OK;
+    }
+};
+class OleAdviseHolder final : public tt::Com<OleAdviseHolder, IOleAdviseHolder_> {
+    std::vector<STATDATA_> s_; DWORD next_ = 1;
+    template <class F> void each(F f) { std::vector<IAdviseSink_ *> v; for (auto &s : s_) { s.pAdvSink->AddRef(); v.push_back(s.pAdvSink); } for (auto *k : v) { f(k); k->Release(); } }
+public:
+    ~OleAdviseHolder() { for (auto &s : s_) s.pAdvSink->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOleAdviseHolder_ }); }
+    HRESULT WINAPI Advise(IAdviseSink_ *sink, DWORD *conn) override
+    {
+        if (!conn) return E_INVALIDARG_;
+        *conn = 0;
+        if (!sink) return E_INVALIDARG_;
+        sink->AddRef();
+        STATDATA_ sd = { { 0, nullptr, 1, -1, 0 }, 0, sink, next_++ };
+        s_.push_back(sd);
+        *conn = sd.dwConnection;
+        return S_OK;
+    }
+    HRESULT WINAPI Unadvise(DWORD conn) override
+    {
+        for (size_t i = 0; i < s_.size(); i++) if (s_[i].dwConnection == conn) { IAdviseSink_ *k = s_[i].pAdvSink; s_.erase(s_.begin() + (long)i); k->Release(); return S_OK; }
+        return OLE_E_NOCONNECTION;
+    }
+    HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override { if (!out) return E_INVALIDARG_; *out = new StatEnum(s_); return S_OK; }
+    HRESULT WINAPI SendOnRename(void *mk) override { if (!mk) return E_INVALIDARG_; each([&](IAdviseSink_ *k) { k->OnRename(mk); }); return S_OK; }
+    HRESULT WINAPI SendOnSave() override { each([](IAdviseSink_ *k) { k->OnSave(); }); return S_OK; }
+    HRESULT WINAPI SendOnClose() override { each([](IAdviseSink_ *k) { k->OnClose(); }); return S_OK; }
+};
+}
+static WINAPI HRESULT tt_CreateDataAdviseHolder(IDataAdviseHolder_ **out) { if (!out) return E_INVALIDARG_; *out = new DataAdviseHolder(); return S_OK; }
+static WINAPI HRESULT tt_CreateOleAdviseHolder(IOleAdviseHolder_ **out) { if (!out) return E_INVALIDARG_; *out = new OleAdviseHolder(); return S_OK; }
+
+/* ------------------------------------------------------------------ in-place menus, accelerators */
+namespace {
+/* HOLEMENU: an HGLOBAL with the combined menu and the six group widths (container groups 0/2/4,
+ * object groups 1/3/5) */
+struct ole_menu { HANDLE combined; LONG widths[6]; HWND frame, object; IOleInPlaceFrame_ *ipframe; void *active; LONG_PTR old_proc; bool object_menu; };
+const WCHAR menu_prop[] = { 'T', 'T', 'O', 'l', 'e', 'M', 'e', 'n', 'u', 0 };
+template <class T> T *lock(HANDLE h) { return (T *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(h); }
+void unlock(HANDLE h) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h); }
+/* which group a top-level popup of the combined menu belongs to: odd groups are the object's */
+bool popup_is_object(const ole_menu &m, HANDLE popup)
+{
+    FN("user32", GetMenuItemCount, int (WINAPI *)(HANDLE));
+    FN("user32", GetSubMenu, HANDLE (WINAPI *)(HANDLE, int));
+    int n = GetMenuItemCount_(m.combined), pos = -1;
+    for (int i = 0; i < n; i++) if (GetSubMenu_(m.combined, i) == popup) { pos = i; break; }
+    if (pos < 0) return false;
+    for (int g = 0, start = 0; g < 6; start += m.widths[g], g++) if (pos >= start && pos < start + m.widths[g]) return g & 1;
+    return false;
+}
+LRESULT WINAPI frame_hook(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    FN("user32", GetPropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
+    FN("user32", CallWindowProcW, LRESULT (WINAPI *)(LONG_PTR, HWND, UINT, WPARAM, LPARAM));
+    HANDLE hm = GetPropW_(h, menu_prop);
+    ole_menu *m = hm ? lock<ole_menu>(hm) : nullptr;
+    if (!m) return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW")(h, msg, wp, lp);
+    LONG_PTR old = m->old_proc;
+    HWND obj = m->object;
+    bool forward = false;
+    switch (msg) {
+    case 0x0117:                                         /* WM_INITMENUPOPUP */
+        if (!HIWORD_(lp)) { m->object_menu = popup_is_object(*m, (HANDLE)wp); forward = m->object_menu; }
+        break;
+    case 0x011F:                                         /* WM_MENUSELECT */
+        if (lp && (HIWORD_(wp) & 0x0010 /* MF_POPUP */)) { FN("user32", GetSubMenu, HANDLE (WINAPI *)(HANDLE, int)); m->object_menu = popup_is_object(*m, GetSubMenu_((HANDLE)lp, LOWORD_(wp))); }
+        forward = m->object_menu;
+        break;
+    case 0x0111:                                         /* WM_COMMAND from a menu */
+        if (!HIWORD_(wp) && !lp && m->object_menu) { forward = true; m->object_menu = false; }
+        break;
+    }
+    unlock(hm);
+    if (forward && obj) return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(obj, msg, wp, lp);
+    return CallWindowProcW_(old, h, msg, wp, lp);
+}
+}
+static WINAPI HANDLE tt_OleCreateMenuDescriptor(HANDLE combined, const LONG *widths)
+{
+    if (!combined || !widths) return nullptr;
+    HANDLE h = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(ole_menu));
+    ole_menu *m = h ? lock<ole_menu>(h) : nullptr;
+    if (!m) return nullptr;
+    m->combined = combined;
+    memcpy(m->widths, widths, sizeof m->widths);
+    unlock(h);
+    return h;
+}
+static WINAPI HRESULT tt_OleSetMenuDescriptor(HANDLE holemenu, HWND frame, HWND object, IOleInPlaceFrame_ *ipframe, void *active);
+/* a descriptor still installed on its frame comes off first: the frame's hook would read freed memory */
+static WINAPI HRESULT tt_OleDestroyMenuDescriptor(HANDLE h)
+{
+    if (!h) return S_OK;
+    HWND frame = nullptr; bool installed = false;
+    if (ole_menu *m = lock<ole_menu>(h)) { frame = m->frame; installed = m->old_proc != 0; unlock(h); }
+    FN("user32", GetPropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
+    if (installed && frame && GetPropW_(frame, menu_prop) == h) tt_OleSetMenuDescriptor(nullptr, frame, nullptr, nullptr, nullptr);
+    api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(h);
+    return S_OK;
+}
+static WINAPI HRESULT tt_OleSetMenuDescriptor(HANDLE holemenu, HWND frame, HWND object, IOleInPlaceFrame_ *ipframe, void *active)
+{
+    FN("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    FN("user32", GetPropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
+    FN("user32", SetPropW, BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE));
+    FN("user32", RemovePropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
+    FN("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
+    if (!frame || !IsWindow_(frame)) return E_INVALIDARG_;
+    if (holemenu && (!object || !IsWindow_(object))) return E_INVALIDARG_;
+    /* uninstall what is there */
+    if (HANDLE cur = GetPropW_(frame, menu_prop)) {
+        if (ole_menu *m = lock<ole_menu>(cur)) { SetWindowLongPtrW_(frame, -4 /* GWLP_WNDPROC */, m->old_proc); m->old_proc = 0; unlock(cur); }
+        RemovePropW_(frame, menu_prop);
+    }
+    if (!holemenu) return S_OK;
+    ole_menu *m = lock<ole_menu>(holemenu);
+    if (!m) return E_INVALIDARG_;
+    m->frame = frame; m->object = object; m->ipframe = ipframe; m->active = active; m->object_menu = false;
+    SetPropW_(frame, menu_prop, holemenu);
+    m->old_proc = SetWindowLongPtrW_(frame, -4, (LONG_PTR)frame_hook);
+    unlock(holemenu);
+    return S_OK;
+}
+namespace { struct ACCEL_ { BYTE fVirt; WORD key, cmd; }; }
+static WINAPI BOOL tt_IsAccelerator(HANDLE haccel, int n, const MSG *msg, WORD *cmd)
+{
+    if (!haccel || n <= 0 || !msg) return FALSE;
+    UINT m = msg->message;
+    if (m != 0x0100 && m != 0x0104 && m != 0x0102 && m != 0x0106) return FALSE;   /* WM_(SYS)KEYDOWN, WM_(SYS)CHAR */
+    std::vector<ACCEL_> t((size_t)n);
+    FN("user32", CopyAcceleratorTableW, int (WINAPI *)(HANDLE, ACCEL_ *, int));
+    n = CopyAcceleratorTableW_(haccel, t.data(), n);
+    FN("user32", GetKeyState, SHORT (WINAPI *)(int));
+    BYTE mods = 0;
+    if (GetKeyState_(0x10) < 0) mods |= 0x04;               /* FSHIFT */
+    if (GetKeyState_(0x11) < 0) mods |= 0x08;               /* FCONTROL */
+    if (m == 0x0104 || m == 0x0106 || GetKeyState_(0x12) < 0) mods |= 0x10;   /* FALT */
+    bool virt = m == 0x0100 || m == 0x0104;
+    for (int i = 0; i < n; i++) {
+        const ACCEL_ &a = t[(size_t)i];
+        if (a.fVirt & 0x01 /* FVIRTKEY */) {
+            if (!virt || a.key != (WORD)msg->wParam) continue;
+            if ((a.fVirt & 0x1C) != mods) continue;
+        } else {
+            if (virt || a.key != (WORD)msg->wParam) continue;
+            if ((a.fVirt & 0x10) && !(mods & 0x10)) continue;
+        }
+        if (cmd) *cmd = a.cmd;
+        return TRUE;
+    }
+    return FALSE;
+}
+namespace { struct OLEINPLACEFRAMEINFO_ { UINT cb; BOOL fMDIApp; HWND hwndFrame; HANDLE haccel; UINT cAccelEntries; }; }
+static WINAPI HRESULT tt_OleTranslateAccelerator(IOleInPlaceFrame_ *frame, const OLEINPLACEFRAMEINFO_ *info, MSG *msg)
+{
+    if (!frame || !info || !msg) return E_INVALIDARG_;
+    WORD cmd = 0;
+    if (!tt_IsAccelerator(info->haccel, (int)info->cAccelEntries, msg, &cmd)) return S_FALSE;
+    return frame->TranslateAccelerator(msg, cmd);
+}
+
+/* ------------------------------------------------------------------ running objects, data queries */
+static WINAPI HRESULT tt_OleRun(tt::IUnknown *unk)
+{
+    if (!unk) return E_INVALIDARG_;
+    IRunnableObject_ *r = nullptr;
+    if (unk->QueryInterface(IID_IRunnableObject_, (void **)&r) < 0 || !r) return S_OK;   /* not runnable: running */
+    HRESULT hr = r->Run(nullptr);
+    r->Release();
+    return hr;
+}
+static WINAPI BOOL tt_OleIsRunning(tt::IUnknown *obj)
+{
+    if (!obj) return FALSE;
+    IRunnableObject_ *r = nullptr;
+    if (obj->QueryInterface(IID_IRunnableObject_, (void **)&r) < 0 || !r) return TRUE;
+    BOOL b = r->IsRunning();
+    r->Release();
+    return b;
+}
+static WINAPI HRESULT tt_OleSetContainedObject(tt::IUnknown *unk, BOOL contained)
+{
+    if (!unk) return E_INVALIDARG_;
+    IRunnableObject_ *r = nullptr;
+    if (unk->QueryInterface(IID_IRunnableObject_, (void **)&r) < 0 || !r) return S_OK;
+    HRESULT hr = r->SetContainedObject(contained);
+    r->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_OleNoteObjectVisible(tt::IUnknown *unk, BOOL visible)
+{
+    if (!unk) return E_INVALIDARG_;
+    return api<HRESULT (WINAPI *)(tt::IUnknown *, BOOL, BOOL)>("ole32", "CoLockObjectExternal")(unk, visible, TRUE);
+}
+namespace {
+/* the formats a data object offers, by registered name or standard id */
+template <class F> HRESULT each_format(IDataObject_ *d, F f)
+{
+    if (!d) return E_INVALIDARG_;
+    IEnumFORMATETC_ *e = nullptr;
+    HRESULT hr = d->EnumFormatEtc(1, &e);
+    if (hr < 0 || !e) return hr < 0 ? hr : E_FAIL;
+    FORMATETC_ fe; ULONG got = 0;
+    while (e->Next(1, &fe, &got) == S_OK && got == 1) {
+        if (fe.ptd) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(fe.ptd);
+        WCHAR name[128] = {};
+        if (fe.cfFormat >= 0xC000) api<int (WINAPI *)(UINT, WCHAR *, int)>("user32", "GetClipboardFormatNameW")(fe.cfFormat, name, 128);
+        if (f(fe.cfFormat, name)) break;
+    }
+    e->Release();
+    return S_OK;
+}
+bool name_is(const WCHAR *n, const char *s) { for (; *s; s++, n++) if (*n != (WCHAR)*s) return false; return !*n; }
+}
+static WINAPI HRESULT tt_OleQueryCreateFromData(IDataObject_ *d)
+{
+    int found = 0;   /* 2: embeddable, 1: static picture */
+    HRESULT hr = each_format(d, [&](UINT cf, const WCHAR *n) {
+        if (name_is(n, "Embedded Object") || name_is(n, "Embed Source") || name_is(n, "FileName") || name_is(n, "FileNameW")) { found = 2; return true; }
+        if (cf == 3 || cf == 2 || cf == 8 || cf == 14) found = found ? found : 1;    /* METAFILEPICT, BITMAP, DIB, ENHMETAFILE */
+        return false;
+    });
+    if (hr < 0) return hr;
+    return found == 2 ? S_OK : found == 1 ? OLE_S_STATIC : S_FALSE;
+}
+static WINAPI HRESULT tt_OleQueryLinkFromData(IDataObject_ *d)
+{
+    bool link = false;
+    HRESULT hr = each_format(d, [&](UINT, const WCHAR *n) { if (name_is(n, "Link Source")) { link = true; return true; } return false; });
+    if (hr < 0) return hr;
+    return link ? S_OK : S_FALSE;
+}
+static WINAPI BOOL tt_IsEqualGUID(const GUID *a, const GUID *b) { return a && b && guid_eq(*a, *b); }
+static WINAPI HRESULT tt_StringFromIID(const GUID *iid, WCHAR **out)
+{
+    if (!out) return E_INVALIDARG_;
+    *out = nullptr;
+    if (!iid) return E_INVALIDARG_;
+    *out = co_strdup((const WCHAR *)guid_str(*iid).c_str());
+    return *out ? S_OK : E_OUTOFMEMORY_;
+}
+
+TT_EXPORTS("ole32", ole32_ole,
+    TT_X(OleRegGetUserType), TT_X(OleRegGetMiscStatus), TT_X(OleRegEnumVerbs), TT_X(CoGetTreatAsClass), TT_X(CoTreatAsClass),
+    TT_X(OleGetAutoConvert), TT_X(OleSetAutoConvert), TT_X(ReadClassStg), TT_X(WriteClassStg), TT_X(WriteFmtUserTypeStg),
+    TT_X(ReadFmtUserTypeStg), TT_X(SetConvertStg), TT_X(GetConvertStg), TT_X(OleLoadFromStream), TT_X(CreateDataAdviseHolder),
+    TT_X(CreateOleAdviseHolder), TT_X(OleCreateMenuDescriptor), TT_X(OleDestroyMenuDescriptor), TT_X(OleSetMenuDescriptor),
+    TT_X(IsAccelerator), TT_X(OleTranslateAccelerator), TT_X(OleRun), TT_X(OleIsRunning), TT_X(OleSetContainedObject),
+    TT_X(OleNoteObjectVisible), TT_X(OleQueryCreateFromData), TT_X(OleQueryLinkFromData), TT_X(IsEqualGUID), TT_X(StringFromIID))
