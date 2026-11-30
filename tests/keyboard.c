@@ -219,6 +219,19 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m) {
     case WM_INPUT: {
         RAWINPUT ri; UINT sz = sizeof ri;
+        if (!nraw) {   /* GetRawInputData's sizes and errors, for this architecture (bug: 64-bit sizes on 32-bit) */
+            UINT need = 0, small = 4; RAWINPUTHEADER hd;
+            CHECK(GetRawInputData((HRAWINPUT)l, RID_INPUT, NULL, &need, sizeof(RAWINPUTHEADER)) == 0 && need == sizeof(RAWINPUTHEADER) + sizeof(RAWKEYBOARD));
+            CHECK(GetRawInputData((HRAWINPUT)l, RID_HEADER, NULL, &need, sizeof(RAWINPUTHEADER)) == 0 && need == sizeof(RAWINPUTHEADER));
+            CHECK(GetRawInputData((HRAWINPUT)l, RID_HEADER, &hd, &need, sizeof(RAWINPUTHEADER)) == sizeof hd && hd.dwType == RIM_TYPEKEYBOARD);
+            SetLastError(0xdeadbeef);
+            CHECK(GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &small, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+            SetLastError(0xdeadbeef);
+            CHECK(GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER) + 1) == (UINT)-1 && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(GetRawInputData((HRAWINPUT)(ULONG_PTR)0x1234, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_INVALID_HANDLE);
+            sz = sizeof ri;
+        }
         if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEKEYBOARD && nraw < 16)
             raw_[nraw++] = ri.data.keyboard;
         break;

@@ -2853,9 +2853,14 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
 static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v < 0x52000000u || v >= 0x52000000u + RAW_RING || hdr != 24) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
+    /* sizes of this architecture's RAWINPUTHEADER (16/24 bytes) and RAWMOUSE/RAWKEYBOARD; a wrong
+     * cbSizeHeader is ERROR_INVALID_PARAMETER (bug: the 64-bit sizes were hard-coded, so every
+     * 32-bit program got ERROR_INVALID_HANDLE and no raw input) */
+    const UINT hsize = (UINT)offsetof(RAWINPUT, d);
+    if (hdr != hsize) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    if (v < 0x52000000u || v >= 0x52000000u + RAW_RING) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
     RAWINPUT *ri = &raw_ring[v - 0x52000000u];
-    UINT need = cmd == 0x10000005 /* RID_HEADER */ ? 24 : (ri->dwType == 0 ? 48 : 40);
+    UINT need = cmd == 0x10000005 /* RID_HEADER */ ? hsize : hsize + (ri->dwType == 0 ? 24u : 16u);
     if (!data) { *size = need; return 0; }
     if (*size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
     memcpy(data, ri, need);
