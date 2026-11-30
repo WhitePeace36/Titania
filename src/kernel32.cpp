@@ -1310,36 +1310,168 @@ static WINAPI BOOL tt_GetCPInfo(UINT cp, CPINFO *ci) { memset(ci, 0, sizeof *ci)
 static WINAPI BOOL tt_IsDBCSLeadByte(BYTE b) { (void)b; return FALSE; }
 static WINAPI BOOL tt_IsDBCSLeadByteEx(UINT cp, BYTE b) { (void)cp; (void)b; return FALSE; }
 
+/* ---- UTF-8 <-> UTF-16 with Windows' rules (the RtlUTF8ToUnicodeN / RtlUnicodeToUTF8N vectors in Wine's
+ * ntdll rtlstr.c tests, observed on Windows 10): an unpaired surrogate becomes U+FFFD (EF BF BD); an
+ * invalid UTF-8 sequence (overlong, encoded surrogate, beyond U+10FFFF, stray continuation byte, cut
+ * short) becomes one U+FFFD per invalid prefix and decoding resumes at the first byte that does not
+ * belong to it. MB_ERR_INVALID_CHARS / WC_ERR_INVALID_CHARS turn either into ERROR_NO_UNICODE_TRANSLATION.
+ * A too-small buffer gets what fits (never half a character) and ERROR_INSUFFICIENT_BUFFER. Before, an
+ * unpaired surrogate came out as CESU bytes (ED A0 80) and invalid UTF-8 decoded as garbage code points. */
+static unsigned utf8_decode(unsigned char ch, const unsigned char **str, const unsigned char *end)
+{
+    /* continuation bytes after a lead byte 0xC0-0xFF */
+    static const unsigned char follow[64] = {
+        0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+        2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2, 3,3,3,3,3,0,0,0,0,0,0,0,0,0,0,0 };
+    static const unsigned char mask[4] = { 0x7f, 0x1f, 0x0f, 0x07 };
+    if (ch < 0xC0) return ~0u;                       /* a continuation byte on its own */
+    unsigned len = follow[ch - 0xC0], res = ch & mask[len], c;
+    const unsigned char *s = *str;
+    auto next = [&]() { return s < end && (c = *s ^ 0x80u) < 0x40; };
+    switch (len) {
+    case 3:
+        if (!next()) break;
+        res = (res << 6) | c; s++;
+        if (res < 0x10) break;                        /* overlong */
+        /* fall through */
+    case 2:
+        if (!next()) break;
+        res = (res << 6) | c;
+        if (res >= 0x110000 >> 6) break;              /* beyond U+10FFFF: this byte starts anew */
+        s++;
+        if (res < 0x20) break;                        /* overlong */
+        if (res >= 0xd800 >> 6 && res <= 0xdfff >> 6) break;   /* an encoded surrogate */
+        /* fall through */
+    case 1:
+        if (!next()) break;
+        res = (res << 6) | c; s++;
+        if (res < 0x80) break;                        /* overlong */
+        *str = s;
+        return res;
+    }
+    *str = s;
+    return ~0u;
+}
+/* ASCII runs go 8 bytes / 4 WCHARs at a time (the common case; the conversions run on every A-API call
+ * of a program and must not be slower than the old lenient ones). Locals instead of *invalid: stores
+ * through the char/WCHAR output may alias it and would force reloads. */
+static inline uint64_t load8(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+/* the UTF-16 length (out NULL) or the converted text; -1: out too small (what fits is written) */
+static int utf8_to_wide(const char *src, int n, WCHAR *out, int outlen, bool *invalid)
+{
+    const unsigned char *p = (const unsigned char *)src, *e = p + n;
+    int k = 0;
+    bool bad = false;
+    while (p < e) {
+        if (e - p >= 8 && !(load8(p) & 0x8080808080808080ull)) {
+            if (out) {
+                if (outlen - k < 8) { for (; k < outlen; k++) out[k] = *p++; return -1; }
+                for (int i = 0; i < 8; i++) out[k + i] = p[i];
+            }
+            p += 8; k += 8;
+            continue;
+        }
+        unsigned char ch = *p++;
+        unsigned cp = ch < 0x80 ? ch : utf8_decode(ch, &p, e);
+        if (cp == ~0u) { cp = 0xFFFD; bad = true; }
+        if (cp < 0x10000) {
+            if (out) { if (k >= outlen) { *invalid |= bad; return -1; } out[k] = (WCHAR)cp; }
+            k++;
+        } else {
+            if (out) {
+                if (outlen - k < 2) { *invalid |= bad; return -1; }
+                out[k] = (WCHAR)(0xD800 + ((cp - 0x10000) >> 10)); out[k + 1] = (WCHAR)(0xDC00 + (cp & 0x3FF));
+            }
+            k += 2;
+        }
+    }
+    *invalid |= bad;
+    return k;
+}
+static int wide_to_utf8(const WCHAR *w, int n, char *out, int outlen, bool *invalid)
+{
+    int k = 0, i = 0;
+    bool bad = false;
+    while (i < n) {
+        if (n - i >= 4 && !(load8(w + i) & 0xFF80FF80FF80FF80ull)) {
+            if (out) {
+                if (outlen - k < 4) { while (k < outlen) out[k++] = (char)w[i++]; return -1; }
+                for (int j = 0; j < 4; j++) out[k + j] = (char)w[i + j];
+            }
+            i += 4; k += 4;
+            continue;
+        }
+        unsigned c = w[i++];
+        int m;
+        if (c < 0x80) m = 1;
+        else if (c < 0x800) m = 2;
+        else if (c < 0xD800 || c >= 0xE000) m = 3;
+        else if (c < 0xDC00 && i < n && w[i] >= 0xDC00 && w[i] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (w[i++] - 0xDC00u); m = 4; }
+        else { c = 0xFFFD; bad = true; m = 3; }   /* unpaired surrogate */
+        if (out) {
+            if (outlen - k < m) { *invalid |= bad; return -1; }
+            char *o = out + k;
+            switch (m) {
+            case 1: o[0] = (char)c; break;
+            case 2: o[0] = (char)(0xC0 | (c >> 6)); o[1] = (char)(0x80 | (c & 0x3F)); break;
+            case 3: o[0] = (char)(0xE0 | (c >> 12)); o[1] = (char)(0x80 | ((c >> 6) & 0x3F)); o[2] = (char)(0x80 | (c & 0x3F)); break;
+            default: o[0] = (char)(0xF0 | (c >> 18)); o[1] = (char)(0x80 | ((c >> 12) & 0x3F)); o[2] = (char)(0x80 | ((c >> 6) & 0x3F)); o[3] = (char)(0x80 | (c & 0x3F));
+            }
+        }
+        k += m;
+    }
+    *invalid |= bad;
+    return k;
+}
+
+#define MB_ERR_INVALID_CHARS_ 0x08
+#ifndef ERROR_NO_UNICODE_TRANSLATION
+#define ERROR_NO_UNICODE_TRANSLATION 1113
+#endif
+#define WC_ERR_INVALID_CHARS_ 0x80
+/* Checks in Windows' order (Wine's codepage.c tests): parameters, the code page, then the flags. The
+ * flags every code page knows are accepted for UTF-8 too (Windows 10 1709+): CP_ACP is UTF-8 here, and
+ * programs pass WC_NO_BEST_FIT_CHARS or MB_PRECOMPOSED with it. */
 static WINAPI int tt_MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR s, int slen, LPWSTR out, int outlen)
 {
-    (void)flags;
-    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!s || !slen || (!out && outlen) || outlen < 0 || cp > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (flags & ~0xFu /* PRECOMPOSED COMPOSITE USEGLYPHCHARS ERR_INVALID_CHARS */) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    int n = slen < 0 ? (int)strlen(s) + 1 : slen;
     if (cp == 1252 || cp == 28591 || cp == 20127) {   /* Latin-1-ish fast path */
-        int n = slen < 0 ? (int)strlen(s) + 1 : slen;
         if (!outlen) return n;
+        int k = n < outlen ? n : outlen;
+        for (int i = 0; i < k; i++) out[i] = (unsigned char)s[i];
         if (n > outlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        for (int i = 0; i < n; i++) out[i] = (unsigned char)s[i];
         return n;
     }
-    int n = tt_utf8_to_utf16(s, slen, outlen ? out : NULL, outlen);
-    if (n < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    return n;
+    bool invalid = false;
+    int k = utf8_to_wide(s, n, outlen ? out : NULL, outlen, &invalid);
+    if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (invalid && (flags & MB_ERR_INVALID_CHARS_)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION); return 0; }
+    return k;
 }
 static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wlen, LPSTR out, int outlen, LPCSTR def, BOOL *used)
 {
-    (void)flags; (void)def;
+    if (!w || !wlen || (!out && outlen) || outlen < 0 || cp > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    /* DISCARDNS SEPCHARS DEFAULTCHAR ERR_INVALID_CHARS COMPOSITECHECK NO_BEST_FIT_CHARS */
+    if (flags & ~(0x10u | 0x20u | 0x40u | 0x80u | 0x200u | 0x400u)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     if (used) *used = FALSE;
-    if (!w) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
     if (cp == 1252 || cp == 28591 || cp == 20127) {
-        int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
-        if (!outlen) return n;
-        if (n > outlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        for (int i = 0; i < n; i++) { out[i] = w[i] < 256 ? (char)w[i] : '?'; if (w[i] >= 256 && used) *used = TRUE; }
+        char dc = def ? def[0] : '?';
+        int k = !outlen ? 0 : n < outlen ? n : outlen;
+        int scan = outlen ? k : n;   /* lpUsedDefaultChar: the characters converted (all of them for a size query) */
+        for (int i = 0; i < scan; i++) if (w[i] >= 256 && used) *used = TRUE;
+        for (int i = 0; i < k; i++) out[i] = w[i] < 256 ? (char)w[i] : dc;
+        if (outlen && n > outlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
         return n;
     }
-    int n = tt_utf16_to_utf8(w, wlen, outlen ? out : NULL, outlen);
-    if (n < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    return n;
+    bool invalid = false;
+    int k = wide_to_utf8(w, n, outlen ? out : NULL, outlen, &invalid);
+    if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (invalid && (flags & WC_ERR_INVALID_CHARS_)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION); return 0; }
+    if (invalid && used) *used = TRUE;
+    return k;
 }
 
 /* the locale functions live in nls.cpp */

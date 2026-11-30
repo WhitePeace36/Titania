@@ -184,6 +184,141 @@ static BOOL CALLBACK enum_ex(LPWSTR name, DWORD flags, LPARAM lp)
 }
 static int enum_lcids, enum_has_0407;
 static BOOL CALLBACK enum_w(LPWSTR s) { enum_lcids++; if (!wcscmp(s, L"00000407")) enum_has_0407 = 1; return TRUE; }
+/* MultiByteToWideChar / WideCharToMultiByte: UTF-8 replacement rules (Windows 10 vectors from Wine's
+ * ntdll rtlstr.c), the strict flags, parameter checks, partial output */
+static int u8w(const char *s, int n, WCHAR *out, int outlen, DWORD flags) { return MultiByteToWideChar(CP_UTF8, flags, s, n, out, outlen); }
+static void test_codepage_conv(void)
+{
+    static const struct { const char *u8; int n; WCHAR w[12]; int wn; } dec[] = {
+        { "-\xC2\x80-\xF4\x8F\xBF\xBF-", 9, { '-', 0x80, '-', 0xdbff, 0xdfff, '-' }, 6 },
+        { "-\xED\xA0\x80-", 5, { '-', 0xfffd, 0xfffd, '-' }, 4 },                      /* an encoded surrogate (CESU) */
+        { "\xED\xAF\xBF\xED\xBF\xBF", 6, { 0xfffd, 0xfffd, 0xfffd, 0xfffd }, 4 },        /* an encoded pair */
+        { "-\xF4\x90\x80\x80-", 6, { '-', 0xfffd, 0xfffd, 0xfffd, '-' }, 5 },           /* beyond U+10FFFF */
+        { "-\xC0\xAD-\xE0\x80\xAD-", 8, { '-', 0xfffd, 0xfffd, '-', 0xfffd, 0xfffd, '-' }, 7 },   /* overlong */
+        { "-\xF0\x8F\xBF\xBF-", 6, { '-', 0xfffd, 0xfffd, 0xfffd, '-' }, 5 },
+        { "\xFF\x40\x80", 3, { 0xfffd, 0x40, 0xfffd }, 3 },                              /* invalid lead, stray continuation */
+        { "\xC2-", 2, { 0xfffd, '-' }, 2 },                                              /* cut short: the next byte stays */
+        { "\xF0\x90\x80-", 4, { 0xfffd, '-' }, 2 },
+        { "\xE0\xA0\x80\x80-", 5, { 0x800, 0xfffd, '-' }, 3 },
+        { "\xE0\x41", 2, { 0xfffd, 'A' }, 2 },                                           /* cut short at the end */
+        { "\xF0\x90\x80", 3, { 0xfffd }, 1 },
+        { "\xEF\xBB\xBF\xEF\xBF\xBF", 6, { 0xfeff, 0xffff }, 2 },                        /* noncharacters pass */
+    };
+    WCHAR wb[32]; char ab[32]; BOOL used;
+    for (unsigned i = 0; i < sizeof dec / sizeof dec[0]; i++) {
+        int bad = 0;
+        for (int j = 0; j < dec[i].wn; j++) if (dec[i].w[j] == 0xfffd) bad = 1;
+        memset(wb, 0x55, sizeof wb);
+        SetLastError(0xdeadbeef);
+        int r = u8w(dec[i].u8, dec[i].n, wb, 32, 0);
+        if (r != dec[i].wn || memcmp(wb, dec[i].w, (size_t)r * 2) || wb[r] != 0x5555 || GetLastError() != 0xdeadbeef) { printf("FAIL decode %u: %d\n", i, r); fails++; }
+        if (u8w(dec[i].u8, dec[i].n, NULL, 0, 0) != dec[i].wn) { printf("FAIL decode size %u\n", i); fails++; }
+        SetLastError(0xdeadbeef);
+        r = u8w(dec[i].u8, dec[i].n, wb, 32, MB_ERR_INVALID_CHARS);
+        if (bad ? (r || GetLastError() != ERROR_NO_UNICODE_TRANSLATION) : r != dec[i].wn) { printf("FAIL decode strict %u: %d %lu\n", i, r, GetLastError()); fails++; }
+    }
+    /* unpaired surrogates become U+FFFD (bug: ED A0 80 / ED B0 80 came out) */
+    static const WCHAR lone[] = { '-', 0xd800, '-', 0xdc00, '-', 0xdfff, 0xdbff, '-', 0xd83d, 0xde00, 0 };
+    static const char lone8[] = "-\xEF\xBF\xBD-\xEF\xBF\xBD-\xEF\xBF\xBD\xEF\xBF\xBD-\xF0\x9F\x98\x80";
+    memset(ab, 0x55, sizeof ab);
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, lone, -1, ab, 32, NULL, NULL) == (int)sizeof lone8 && !memcmp(ab, lone8, sizeof lone8) && GetLastError() == 0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, lone, -1, NULL, 0, NULL, NULL) == (int)sizeof lone8);
+    CHECK(WideCharToMultiByte(CP_ACP, 0, lone, 2, ab, 32, NULL, NULL) == 4 && !memcmp(ab, "-\xEF\xBF\xBD", 4));   /* CP_ACP is UTF-8 */
+    /* a high surrogate at the end of the counted input is unpaired even when one follows in memory */
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, lone + 8, 1, ab, 32, NULL, NULL) == 3 && !memcmp(ab, "\xEF\xBF\xBD", 3));
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, lone, -1, ab, 32, NULL, NULL) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, lone, -1, NULL, 0, NULL, NULL) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+    CHECK(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, lone + 8, 2, ab, 32, NULL, NULL) == 4);                /* a valid pair */
+    used = 7;
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, lone, 3, ab, 32, NULL, &used) == 5 && used == TRUE);                       /* allowed since Win10 1709 */
+    used = 7;
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, L"ok", 2, ab, 32, "?", &used) == 2 && used == FALSE);
+    CHECK(WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS | WC_COMPOSITECHECK, L"ok", -1, ab, 32, NULL, NULL) == 3 && !strcmp(ab, "ok"));
+    /* parameters: src NULL, length 0, dst NULL with a size, negative size, unknown code page, flags */
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, NULL, -1, ab, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, L"x", 0, ab, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, L"x", -1, NULL, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, L"x", -1, ab, -1, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(0xdeadbeef, 0x100, L"x", -1, ab, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);   /* before the flags */
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_ACP, 0x100, L"x", -1, ab, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0x800, L"x", -1, ab, 32, NULL, NULL) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(MultiByteToWideChar(CP_ACP, 0x10, "x", -1, wb, 32) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdeadbeef);
+    CHECK(MultiByteToWideChar(0xdeadbeef, 0x10, "x", -1, wb, 32) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(MultiByteToWideChar(CP_UTF8, 0, NULL, -1, wb, 32) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(MultiByteToWideChar(CP_UTF8, 0, "x", 0, wb, 32) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(MultiByteToWideChar(CP_UTF8, 0, "x", -1, NULL, 32) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(MultiByteToWideChar(CP_UTF8, 0, "x", -1, wb, -1000) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, "ok", -2002, wb, 32) == 3 && !wcscmp(wb, L"ok"));            /* any negative: NUL-terminated */
+    /* too small: what fits, never half a character */
+    memset(ab, 'x', sizeof ab);
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, L"a\x20ac", -1, ab, 3, NULL, NULL) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && ab[0] == 'a' && ab[1] == 'x');
+    memset(wb, 0x55, sizeof wb);
+    SetLastError(0xdeadbeef);
+    CHECK(u8w("a\xF0\x9F\x98\x80", 5, wb, 2, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && wb[0] == 'a' && wb[1] == 0x5555);
+    SetLastError(0xdeadbeef);
+    CHECK(MultiByteToWideChar(CP_UTF8, 0, "foobar", -1, wb, 6) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    /* the ASCII fast paths (8 bytes / 4 WCHARs at a time): every split point of a too-small buffer gets the
+     * longest prefix of whole characters and nothing after it; a non-ASCII character at every position */
+    for (int q = 0; q < 21; q++) {
+        WCHAR w[24]; char want[48]; int wn = 0, an = 0, ends[24];
+        for (int i = 0; i < 21; i++) {
+            if (i == q) { w[wn++] = 0x20ac; want[an++] = (char)0xE2; want[an++] = (char)0x82; want[an++] = (char)0xAC; }
+            else if (i == 20 - q && q != 10) { w[wn++] = 0xd83d; w[wn++] = 0xde00; memcpy(want + an, "\xF0\x9F\x98\x80", 4); an += 4; }
+            else { w[wn++] = (WCHAR)('a' + i); want[an++] = (char)('a' + i); }
+            ends[i] = an;
+        }
+        int ok = WideCharToMultiByte(CP_UTF8, 0, w, wn, NULL, 0, NULL, NULL) == an;
+        WCHAR back[48];
+        ok &= MultiByteToWideChar(CP_UTF8, 0, want, an, NULL, 0) == wn;
+        ok &= MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, want, an, back, 48) == wn && !memcmp(back, w, (size_t)wn * 2);
+        for (int lim = 1; lim <= an; lim++) {
+            char o[48]; memset(o, 'x', sizeof o);
+            SetLastError(0xdeadbeef);
+            int r = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, wn, o, lim, NULL, NULL);
+            int fit = 0;
+            for (int i = 0; i < 21; i++) if (ends[i] <= lim) fit = ends[i];
+            if (lim == an) ok &= r == an && !memcmp(o, want, (size_t)an);
+            else ok &= !r && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !memcmp(o, want, (size_t)fit) && o[fit] == 'x';
+        }
+        for (int lim = 1; lim < wn; lim++) {
+            WCHAR o[48]; memset(o, 0x55, sizeof o);
+            SetLastError(0xdeadbeef);
+            int r = MultiByteToWideChar(CP_UTF8, 0, want, an, o, lim);
+            int fit = lim;
+            if (lim > 0 && w[lim - 1] == 0xd83d) fit = lim - 1;   /* never half a pair */
+            ok &= !r && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !memcmp(o, w, (size_t)fit * 2) && o[fit] == 0x5555;
+        }
+        if (!ok) { printf("FAIL fast path split q=%d\n", q); fails++; }
+    }
+    /* lpUsedDefaultChar only for the characters converted (bug: also for the ones that did not fit) */
+    used = 7;
+    SetLastError(0xdeadbeef);
+    CHECK(WideCharToMultiByte(1252, 0, L"Th\x0440i", -1, ab, 1, NULL, &used) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && used == FALSE && ab[0] == 'T');
+    used = 7;
+    CHECK(WideCharToMultiByte(1252, 0, L"Th\x0440i", -1, NULL, 0, NULL, &used) == 5 && used == TRUE);   /* a size query looks at all */
+    /* Latin-1 code pages: the default character and the flag that reports it */
+    used = 7;
+    CHECK(WideCharToMultiByte(28591, 0, L"a\x20ac", 2, ab, 32, "#", &used) == 2 && ab[0] == 'a' && ab[1] == '#' && used == TRUE);
+    used = 7;
+    CHECK(WideCharToMultiByte(28591, 0, L"ab", 2, ab, 32, NULL, &used) == 2 && used == FALSE);
+}
 static void test_nls(void)
 {
     WCHAR b[128]; char a[128]; DWORD v; int r;
@@ -1787,6 +1922,7 @@ int main(int argc, char **argv)
     /* SetHandleCount: Win32 has no limit (Unigine Heaven calls it) */
     CHECK(SetHandleCount(20) == 20 && SetHandleCount(255) == 255);
     test_nls();
+    test_codepage_conv();
     test_binary_type();
     test_calendars();
     test_process_accounting();
