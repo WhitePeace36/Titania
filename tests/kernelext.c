@@ -451,6 +451,17 @@ int main(int argc, char **argv)
     CHECK(GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(NULL), &mi, sizeof mi) && mi.lpBaseOfDll == GetModuleHandleW(NULL) && mi.SizeOfImage > 0);
     CHECK(GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc) && pmc.WorkingSetSize > 0);
     CHECK(EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need) && need >= 2 * sizeof(HMODULE));
+    /* kernel32 exported the K32 psapi functions twice (bug: a second, older copy could win: it counted
+     * 8 bytes per module on 32-bit, did not check the counters' size and left cb unset) */
+    {
+        DWORD need_ex = 0, n2 = 0; PROCESS_MEMORY_COUNTERS pm2;
+        CHECK(K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &n2) && K32EnumProcessModulesEx(GetCurrentProcess(), mods, sizeof mods, &need_ex, LIST_MODULES_ALL));
+        CHECK(n2 == need_ex && n2 % sizeof(HMODULE) == 0 && mods[0] != NULL);
+        memset(&pm2, 0xcc, sizeof pm2);
+        CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), &pm2, sizeof pm2) && pm2.cb == sizeof pm2 && pm2.WorkingSetSize > 0);
+        SetLastError(0);
+        CHECK(!K32GetProcessMemoryInfo(GetCurrentProcess(), &pm2, 2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    }
 
     /* date and time formatting (en-US) */
     SYSTEMTIME st = { 2003, 1, 0, 2, 13, 5, 9, 0 }; WCHAR buf[128];

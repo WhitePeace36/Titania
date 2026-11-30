@@ -789,37 +789,7 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 }
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s) { (void)pid; *s = 1; return TRUE; }
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }
-static WINAPI BOOL tt_GetModuleInformation(HANDLE p, HMODULE m, void *mi, DWORD n)
-{
-    (void)p; (void)n; tt_module *mod = tt_find_module_by_addr(m);
-    if (!mod) return FALSE;
-    struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; } *o = (MODULEINFO_ *)mi;
-    if (n < sizeof *o) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    o->lpBaseOfDll = mod->base; o->SizeOfImage = (DWORD)mod->size; o->EntryPoint = mod->entry;
-    return TRUE;
-}
-static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, DWORD *need)
-{
-    (void)p; DWORD n = 0;
-    for (tt_module *m = tt_modules; m; m = m->next) { if ((n + 1) * 8 <= cb) mods[n] = m->base; n++; }
-    *need = n * 8;
-    return TRUE;
-}
-static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE m, LPWSTR b, DWORD n)
-{
-    (void)p; tt_module *mod = m ? tt_find_module_by_addr(m) : tt_main_module;
-    if (!mod) return 0;
-    return (DWORD)(tt_utf8_to_utf16(mod->name, -1, b, (int)n) - 1);
-}
-typedef struct { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, a, b, c, d, PagefileUsage, PeakPagefileUsage, PrivateUsage; } PMC;
-static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PMC *c, DWORD n)
-{
-    (void)p; memset((uint8_t *)c + 4, 0, n - 4);
-    FILE *f = fopen("/proc/self/statm", "r"); unsigned long sz = 0, rss = 0;
-    if (f) { if (fscanf(f, "%lu %lu", &sz, &rss) != 2) {} fclose(f); }
-    c->WorkingSetSize = c->PeakWorkingSetSize = rss * 4096; c->PagefileUsage = c->PrivateUsage = c->PeakPagefileUsage = rss * 4096;
-    return TRUE;
-}
+/* the psapi functions (K32* and the plain names) live in kernel32_ext.cpp */
 typedef unsigned (WINAPI *beginthread_fn)(void *);
 static CDECL uintptr_t tt__beginthreadex(void *sec, unsigned stack, beginthread_fn fn, void *arg, unsigned flags, unsigned *tid)
 {
@@ -842,9 +812,7 @@ static CDECL WCHAR tt_ungetwc(WCHAR c, void *f) { int (CDECL *u)(int, void *) = 
 
 TT_EXPORTS("kernel32", k32extra,
     TT_X(DeviceIoControl), TT_X(GetThreadContext), TT_X(SetThreadContext), TT_X(OpenProcess), TT_X(ProcessIdToSessionId),
-    TT_X(AllocateLocallyUniqueId), { "K32GetModuleInformation", (void *)tt_GetModuleInformation },
-    { "GetModuleInformation", (void *)tt_GetModuleInformation }, TT_X(K32EnumProcessModules), { "EnumProcessModules", (void *)tt_K32EnumProcessModules },
-    TT_X(K32GetModuleBaseNameW), TT_X(K32GetProcessMemoryInfo), { "GetProcessMemoryInfo", (void *)tt_K32GetProcessMemoryInfo })
+    TT_X(AllocateLocallyUniqueId))
 TT_EXPORTS("msvcrt", crtextra,
     TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread), TT_X(_assert), TT_X(_wassert), TT_X(_filelengthi64),
     TT_X(_filelength), TT_X(getwc), TT_X(putwc), TT_X(ungetwc))
