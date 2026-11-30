@@ -179,8 +179,117 @@ template <class C> static int make_path(C *buf, size_t n, const C *drive, const 
     memcpy(buf, s.c_str(), (s.size() + 1) * sizeof(C));
     return 0;
 }
-static CDECL int tt__makepath_s(char *b, size_t n, const char *d, const char *dir, const char *f, const char *e) { int r = make_path(b, n, d, dir, f, e); return r ? fail(r) : 0; }
-static CDECL int tt__wmakepath_s(WCHAR *b, size_t n, const WCHAR *d, const WCHAR *dir, const WCHAR *f, const WCHAR *e) { int r = make_path(b, n, d, dir, f, e); return r ? fail(r) : 0; }
+/* _makepath_s writes the parts in place, as far as they fit, then empties the buffer when one does not:
+ * a part may be the buffer itself (the parts move, nothing is staged), and what a too-small buffer
+ * holds afterwards is what Windows leaves there */
+template <class C> static size_t slen(const C *s) { size_t n = 0; while (s[n]) n++; return n; }
+template <class C> static int make_path_s(C *buf, size_t n, const C *drive, const C *dir, const C *fname, const C *ext)
+{
+    if (!buf || !n) return EINVAL_;
+    C *p = buf;
+    size_t left = n;
+    auto part = [&](const C *s, size_t len) {   /* false: it did not fit (as much as fits was copied) */
+        if (left < 2) return false;
+        size_t c = len < left - 1 ? len : left - 1;
+        memmove(p, s, c * sizeof(C));
+        if (left <= len) return false;
+        p += len; left -= len;
+        return true;
+    };
+    bool ok = true;
+    if (drive && drive[0]) {
+        if (left <= 2) ok = false;
+        else { p[0] = drive[0]; p[1] = ':'; p += 2; left -= 2; }
+    }
+    if (ok && dir && dir[0]) {
+        size_t len = slen(dir);
+        bool sep = dir[len - 1] != '/' && dir[len - 1] != '\\';
+        ok = part(dir, len);
+        if (ok && sep) { if (left < 2) ok = false; else { *p++ = '\\'; left--; } }
+    }
+    if (ok && fname && fname[0]) ok = part(fname, slen(fname));
+    if (ok && ext && ext[0]) {
+        if (left < 2) ok = false;
+        else {
+            if (ext[0] != '.') { *p++ = '.'; left--; }
+            ok = part(ext, slen(ext));
+        }
+    }
+    if (!ok) { buf[0] = 0; return ERANGE_; }
+    *p = 0;
+    return 0;
+}
+static CDECL int tt__makepath_s(char *b, size_t n, const char *d, const char *dir, const char *f, const char *e) { int r = make_path_s(b, n, d, dir, f, e); return r ? fail(r) : 0; }
+static CDECL int tt__wmakepath_s(WCHAR *b, size_t n, const WCHAR *d, const WCHAR *dir, const WCHAR *f, const WCHAR *e) { int r = make_path_s(b, n, d, dir, f, e); return r ? fail(r) : 0; }
+/* _makepath: no size, the caller's buffer is large enough; the parts may overlap it */
+template <class C> static void make_path_any(C *buf, const C *drive, const C *dir, const C *fname, const C *ext)
+{
+    if (!buf) return;
+    C *p = buf;
+    if (drive && drive[0]) { C d = drive[0]; *p++ = d; *p++ = ':'; }
+    if (dir && dir[0]) { size_t len = slen(dir); memmove(p, dir, len * sizeof(C)); p += len; if (p[-1] != '/' && p[-1] != '\\') *p++ = '\\'; }
+    if (fname && fname[0]) { size_t len = slen(fname); memmove(p, fname, len * sizeof(C)); p += len; }
+    if (ext && ext[0]) { if (ext[0] != '.') *p++ = '.'; size_t len = slen(ext); memmove(p, ext, (len + 1) * sizeof(C)); }
+    else *p = 0;
+}
+static CDECL void tt__makepath(char *b, const char *d, const char *dir, const char *f, const char *e) { make_path_any(b, d, dir, f, e); }
+static CDECL void tt__wmakepath(WCHAR *b, const WCHAR *d, const WCHAR *dir, const WCHAR *f, const WCHAR *e) { make_path_any(b, d, dir, f, e); }
+
+/* _searchenv: the file in the current directory (as a full path), else in the directories the
+ * environment variable lists (';'-separated, double quotes removed); "" and ENOENT when it is nowhere */
+static int search_env(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n)
+{
+    if (!file || !buf || !n) return fail(EINVAL_);
+    buf[0] = 0;
+    auto attrs = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW");
+    auto full = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
+    if (attrs(file) != 0xFFFFFFFF) {
+        WCHAR tmp[260];
+        DWORD r = full(file, 260, tmp, nullptr);
+        if (!r || r >= 260) return fail(ERANGE_);
+        if (r + 1 > n) return fail(ERANGE_);
+        memcpy(buf, tmp, (r + 1) * sizeof(WCHAR));
+        return 0;
+    }
+    CRT(_wgetenv, WCHAR *(CDECL *)(const WCHAR *));
+    const WCHAR *v = var ? _wgetenv_(var) : nullptr;
+    if (!v) return fail(2 /* ENOENT */);
+    size_t flen = slen(file);
+    for (const WCHAR *s = v; *s; ) {
+        WCHAR path[260]; size_t len = 0;
+        while (*s && *s != ';' && len < 260) {
+            if (*s == '"') { s++; while (*s && *s != '"' && len < 260) path[len++] = *s++; if (*s == '"') s++; continue; }
+            path[len++] = *s++;
+        }
+        while (*s && *s != ';') s++;
+        if (*s == ';') s++;
+        if (!len || len >= 260) continue;
+        if (path[len - 1] != '\\' && path[len - 1] != '/') path[len++] = '\\';
+        if (len + flen >= 260) continue;
+        memcpy(path + len, file, (flen + 1) * sizeof(WCHAR));
+        if (attrs(path) == 0xFFFFFFFF) continue;
+        if (len + flen + 1 > n) return fail(ERANGE_);
+        memcpy(buf, path, (len + flen + 1) * sizeof(WCHAR));
+        return 0;
+    }
+    return fail(2 /* ENOENT */);
+}
+static CDECL int tt__wsearchenv_s(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n) { return search_env(file, var, buf, n); }
+static CDECL void tt__wsearchenv(const WCHAR *file, const WCHAR *var, WCHAR *buf) { search_env(file, var, buf, 260); }
+static CDECL int tt__searchenv_s(const char *file, const char *var, char *buf, size_t n)
+{
+    if (!file || !buf || !n) return fail(EINVAL_);
+    WCHAR *wf = tt_u2w(file, -1), *wv = var ? tt_u2w(var, -1) : nullptr, wb[260];
+    int r = search_env(wf, wv, wb, 260);
+    free(wf); free(wv);
+    buf[0] = 0;
+    if (r) return r;
+    std::string s = u8(wb);
+    if (s.size() + 1 > n) return fail(ERANGE_);
+    memcpy(buf, s.c_str(), s.size() + 1);
+    return 0;
+}
+static CDECL void tt__searchenv(const char *file, const char *var, char *buf) { tt__searchenv_s(file, var, buf, 260); }
 
 /* temporary names in the Windows temp directory, unique when generated */
 static std::string temp_name(const char *dir, const char *prefix)
@@ -270,6 +379,10 @@ static CDECL char *tt__strdate(char *b) { time_t s = time(nullptr); struct tm lt
 static CDECL char *tt__strtime(char *b) { time_t s = time(nullptr); struct tm lt; localtime_r(&s, &lt); strftime(b, 9, "%H:%M:%S", &lt); return b; }
 static CDECL int tt__strdate_s(char *b, size_t n) { if (!b || !n) return fail(EINVAL_); if (n < 9) { b[0] = 0; return fail(ERANGE_); } tt__strdate(b); return 0; }
 static CDECL int tt__strtime_s(char *b, size_t n) { if (!b || !n) return fail(EINVAL_); if (n < 9) { b[0] = 0; return fail(ERANGE_); } tt__strtime(b); return 0; }
+static CDECL WCHAR *tt__wstrdate(WCHAR *b) { char a[9]; tt__strdate(a); for (int i = 0; i < 9; i++) b[i] = (unsigned char)a[i]; return b; }
+static CDECL WCHAR *tt__wstrtime(WCHAR *b) { char a[9]; tt__strtime(a); for (int i = 0; i < 9; i++) b[i] = (unsigned char)a[i]; return b; }
+static CDECL int tt__wstrdate_s(WCHAR *b, size_t n) { if (!b || !n) return fail(EINVAL_); if (n < 9) { b[0] = 0; return fail(ERANGE_); } tt__wstrdate(b); return 0; }
+static CDECL int tt__wstrtime_s(WCHAR *b, size_t n) { if (!b || !n) return fail(EINVAL_); if (n < 9) { b[0] = 0; return fail(ERANGE_); } tt__wstrtime(b); return 0; }
 
 /* ================================================================== numbers and strings */
 template <class C> static int int_to_str(uint64_t v, bool neg, C *buf, size_t n, int radix)
@@ -375,6 +488,26 @@ static CDECL size_t tt__mbstrlen(const char *s)
 static CDECL size_t tt__mbslen(const unsigned char *s) { size_t r = tt__mbstrlen((const char *)s); return r == (size_t)-1 ? strlen((const char *)s) : r; }
 static CDECL int tt__mbscmp(const unsigned char *a, const unsigned char *b) { if (!a || !b) return fail(EINVAL_), 0x7FFFFFFF; return strcmp((const char *)a, (const char *)b); }
 static CDECL int tt__ismbblead(unsigned c) { (void)c; return 0; }
+/* the multibyte code page of the _mbs* functions: 0 (_MB_CP_SBCS) until _setmbcp; the special values
+ * pick the ANSI (-3), OEM (-2) or LC_CTYPE (-4) page. Titania's _mbs* functions work on UTF-8 and
+ * ASCII whatever the page; programs read it back. */
+static int mb_codepage;
+static CDECL int tt__getmbcp(void) { return __atomic_load_n(&mb_codepage, __ATOMIC_RELAXED); }
+static CDECL int tt__setmbcp(int cp)
+{
+    auto acp = k32<UINT (WINAPI *)(void)>("GetACP");
+    switch (cp) {
+    case -3: case -4: cp = (int)acp(); break;                                     /* _MB_CP_ANSI, _MB_CP_LOCALE */
+    case -2: cp = (int)k32<UINT (WINAPI *)(void)>("GetOEMCP")(); break;           /* _MB_CP_OEM */
+    case 0: break;
+    default:
+        if (!k32<BOOL (WINAPI *)(UINT)>("IsValidCodePage")((UINT)cp)) return fail(EINVAL_), -1;
+    }
+    __atomic_store_n(&mb_codepage, cp, __ATOMIC_RELAXED);
+    return 0;
+}
+/* the CRT heap is the process heap (malloc, HeapAlloc and LocalAlloc memory mix) */
+static CDECL intptr_t tt__get_heap_handle(void) { return (intptr_t)k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")(); }
 static CDECL int tt_isleadbyte(int c) { (void)c; return 0; }
 static CDECL void *tt__lfind(const void *key, const void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *))
 {
@@ -430,12 +563,13 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(isctype), TT_X(_wcstold_l),
     TT_X(_sopen), TT_X(_wsopen), TT_X(_sopen_s), TT_X(_wsopen_s), TT_X(_creat), TT_X(_telli64), TT_X(_tell),
     TT_X(_eof), TT_X(_wunlink), TT_X(_stat), TT_X(_wstat), TT_X(_stat64i32), TT_X(_wstat64i32), TT_X(_stati64), TT_X(_wstati64), TT_X(_fstat32), TT_X(_locking), TT_X(_utime64),
-    TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_tempnam), TT_X(_wtempnam),
+    TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
+    TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_getmbcp), TT_X(_setmbcp), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),
     { "_ftime", TT_64 ? (void *)tt__ftime64 : (void *)tt__ftime32 }, TT_X(_difftime64), TT_X(_difftime32),
     { "difftime", TT_64 ? (void *)tt__difftime64 : (void *)tt__difftime32 }, TT_X(_localtime64_s), TT_X(_localtime32_s),
     { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_ctime32), TT_X(_strdate), TT_X(_strtime),
-    TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
+    TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_X(_wstrdate_s), TT_X(_wstrtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
     TT_X(_wcsrev), TT_X(_wcserror), TT_X(_wperror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen), TT_X(_mbslen),
     TT_X(_mbscmp), TT_X(_ismbblead), TT_X(isleadbyte), TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
     TT_X(_control87), { TT_64 ? "??1type_info@@UEAA@XZ" : "??1type_info@@UAE@XZ", (void *)tt_type_info_dtor },

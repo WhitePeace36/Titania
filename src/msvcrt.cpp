@@ -1398,7 +1398,21 @@ static CDECL int tt__getpid(void) { return getpid(); }
 static CDECL unsigned tt__getdrive(void) { return 3; }
 static CDECL int tt_system(const char *c) { TT_FIXME("system(\"%s\") not supported\n", c ? c : ""); return -1; }
 static CDECL void tt__sleep(ULONG ms) { usleep(ms * 1000); }
-static CDECL char *tt__fullpath(char *b, const char *p, size_t n) { DWORD (WINAPI *gfp)(LPCSTR, DWORD, LPSTR, LPSTR *) = ((DWORD (WINAPI *)(LPCSTR, DWORD, LPSTR, char**))tt_builtin_lookup("kernel32", "GetFullPathNameA")); if (!b) { b = ((char*)malloc(MAX_PATH * 2)); n = MAX_PATH * 2; } return gfp(p, (DWORD)n, b, NULL) ? b : NULL; }
+static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n);
+/* bug: a buffer too small for the full path was filled anyway and returned (GetFullPathNameA's
+ * "size needed" read as success); now NULL with ERANGE, as _wfullpath */
+static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
+{
+    WCHAR *wp = p ? tt_u2w(p, -1) : NULL, *w = tt__wfullpath(NULL, wp, 0);
+    free(wp);
+    if (!w) return NULL;
+    int need = tt_utf16_to_utf8(w, -1, NULL, 0);
+    if (!b) { b = (char *)tt_heap_alloc((size_t)need, false); n = (size_t)need; }   /* freed with free() */
+    else if (n < (size_t)need) { tt_heap_free(w); errno = ERANGE; return NULL; }
+    tt_utf16_to_utf8(w, -1, b, need);
+    tt_heap_free(w);
+    return b;
+}
 static CDECL void tt__splitpath(const char *path, char *drv, char *dir, char *fn, char *ext)
 {
     const char *p = path, *d = NULL, *e = NULL;
