@@ -132,8 +132,30 @@ static int test_priority_affinity(void)
     PCHECK(SetProcessAffinityMask(GetCurrentProcess(), sm));
     return pfails;
 }
+/* TlsAlloc/TlsFree (Wine's kernel32/tests/thread.c values) */
+static int tls_free_tests(void)
+{
+    int ok = 1;
+#define T(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ok = 0; } } while (0)
+    DWORD i = TlsAlloc();
+    T(i != TLS_OUT_OF_INDEXES);
+    T(TlsGetValue(i) == NULL);
+    SetLastError(0xCAFEF00D);
+    T(TlsFree(i) && GetLastError() == 0xCAFEF00D);
+    /* bug: freeing an index twice, out of range or never allocated did not fail with
+     * ERROR_INVALID_PARAMETER (TRUE for an unallocated one, no error code otherwise) */
+    SetLastError(0xCAFEF00D);
+    T(!TlsFree(i) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xCAFEF00D);
+    T(!TlsFree(TLS_OUT_OF_INDEXES) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xCAFEF00D);
+    T(!TlsFree(1087) && GetLastError() == ERROR_INVALID_PARAMETER);   /* the last expansion slot, never allocated */
+#undef T
+    return ok;
+}
+
 int main(void) {
-    int sus_ok = suspend_tests();
+    int sus_ok = suspend_tests() & tls_free_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
     ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     HANDLE th[4];

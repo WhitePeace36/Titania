@@ -1863,9 +1863,19 @@ static WINAPI DWORD tt_TlsAlloc(void)
             return i;
         }
     pthread_mutex_unlock(&tls_lock);
+    tt_set_last_error(ERROR_NO_MORE_ITEMS);
     return 0xFFFFFFFF;
 }
-static WINAPI BOOL tt_TlsFree(DWORD i) { if (i >= sizeof tls_used) return FALSE; tls_used[i] = 0; return TRUE; }
+/* an index that is not allocated (out of range, freed already): ERROR_INVALID_PARAMETER */
+static WINAPI BOOL tt_TlsFree(DWORD i)
+{
+    pthread_mutex_lock(&tls_lock);
+    bool ok = i < sizeof tls_used && tls_used[i];
+    if (ok) tls_used[i] = 0;
+    pthread_mutex_unlock(&tls_lock);
+    if (!ok) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return ok;
+}
 static WINAPI void *tt_TlsGetValue(DWORD i)
 {
     tt_set_last_error(0);
