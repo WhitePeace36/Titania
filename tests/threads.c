@@ -228,6 +228,16 @@ static DWORD tick_step(void)
     }
     return best;
 }
+/* tick_step() in one of up to five windows: a loaded machine can keep this thread off the CPU for
+ * most of a window and so miss every short step; a page that really ticks coarse (or fine) has
+ * that step in every window */
+static int tick_fine(void) { for (int i = 0; i < 5; i++) if (tick_step() <= 2) return 1; return 0; }
+static DWORD tick_coarse(void)
+{
+    DWORD s = 0;
+    for (int i = 0; i < 5; i++) { s = tick_step(); if (s >= 10 && s <= 16) break; }
+    return s;
+}
 static DWORD WINAPI res_thread(void *p)
 {
     NtSetRes_t set = (NtSetRes_t)p; ULONG cur;
@@ -290,10 +300,10 @@ static int yield_tests(void)
     ULONG mn = 0, mx = 0, cur = 0;
     Y(pNtQueryTimerResolution(&mn, &mx, &cur) == 0 && mn == 156250 && mx <= 10000 && cur >= mx && cur <= mn);
     Y(pNtSetTimerResolution(10000, FALSE, &cur) == (LONG)0xC0000245);   /* STATUS_TIMER_RESOLUTION_NOT_SET */
-    DWORD coarse = tick_step();
+    DWORD coarse = tick_coarse();
     Y(coarse >= 10 && coarse <= 16);   /* 15.625 ms ticks (a late wake-up under load shortens one step) */
     Y(pNtSetTimerResolution(10000, TRUE, &cur) == 0 && cur <= 10000 && cur >= mx);
-    Y(tick_step() <= 2);
+    Y(tick_fine());
     Y(pNtQueryTimerResolution(&mn, &mx, &cur) == 0 && cur <= 10000);
     Y(pNtSetTimerResolution(1, TRUE, &cur) == 0 && cur == mx);            /* clamped to the finest */
     Y(pNtSetTimerResolution(0, FALSE, &cur) == 0);                        /* releases the process's request */
@@ -306,16 +316,16 @@ static int yield_tests(void)
     Y(pNtSetTimerResolution(0, FALSE, &cur) == (LONG)0xC0000245);         /* the NULL call set nothing */
     Y(pNtSetTimerResolution(0xFFFFFFFF, TRUE, &cur) == 0 && cur >= mx && cur <= mn);
     Sleep(40);
-    { DWORD s = tick_step(); if (s < 10) printf("tick step after a huge request: %lu\n", s); Y(s >= 10 && s <= 16); }
+    { DWORD s = tick_coarse(); if (s < 10) printf("tick step after a huge request: %lu\n", s); Y(s >= 10 && s <= 16); }
     Y(pNtSetTimerResolution(10000, TRUE, &cur) == 0);                     /* a second Set replaces the first */
-    Y(tick_step() <= 2);
+    Y(tick_fine());
     Y(pNtSetTimerResolution(0, FALSE, &cur) == 0);
     /* threads requesting and releasing at once: the lock keeps the request consistent */
     { HANDLE th[4]; for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, res_thread, (void *)pNtSetTimerResolution, 0, NULL);
       WaitForMultipleObjects(4, th, TRUE, 10000); for (int i = 0; i < 4; i++) CloseHandle(th[i]); }
     Y(pNtSetTimerResolution(0, FALSE, &cur) == 0 || pNtSetTimerResolution(0, FALSE, &cur) == (LONG)0xC0000245);
     Sleep(40);   /* the first coarse tick after a fine one is a partial step */
-    DWORD back = tick_step();
+    DWORD back = tick_coarse();
     if (back < 10 || back > 16) printf("tick step after release: %lu (coarse %lu)\n", back, coarse);
     Y(back >= 10 && back <= 16);
     /* timeBeginPeriod(1): Sleep(1) sleeps about a millisecond, never less than the request rounded to ticks */

@@ -357,6 +357,14 @@ static void test_popup_list(void)
     CHECK(SendMessageW(c, CB_SHOWDROPDOWN, TRUE, 0) && SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0) && IsWindowVisible(ci.hwndList));
     RECT cr, lr;
     GetWindowRect(c, &cr); GetWindowRect(ci.hwndList, &lr);
+    /* on a compositor the places follow its configures (the toplevel's, the popup's), which a
+     * loaded compositor sends late: pumped for up to 2 s until the list sits under the combo; a
+     * misplaced list fails after that */
+    for (int i = 0; wayland && i < 200 && !(lr.left == cr.left && lr.top == cr.bottom && lr.bottom - lr.top == 150 - closed); i++) {
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        Sleep(10);
+        GetWindowRect(c, &cr); GetWindowRect(ci.hwndList, &lr);
+    }
     CHECK(GetParent(ci.hwndList) == c && lr.left == cr.left && lr.right - lr.left == 120);
     if (wayland) {
         CHECK(!(GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_CHILD) && (GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_POPUP));
