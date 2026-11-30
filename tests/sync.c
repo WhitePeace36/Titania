@@ -4,6 +4,7 @@
  * under contention). Expected values follow Windows (Wine's kernel32/tests/sync.c). */
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails;
@@ -438,6 +439,36 @@ static void test_apcs(void)
 
 static volatile LONG timer_apc_calls; static void *timer_apc_arg; static DWORD timer_apc_high;
 static void CALLBACK timer_apc(void *arg, DWORD low, DWORD high) { (void)low; timer_apc_arg = arg; timer_apc_high = high; InterlockedIncrement(&timer_apc_calls); }
+
+static int cmp_ll(const void *a, const void *b) { LONGLONG x = *(const LONGLONG *)a, y = *(const LONGLONG *)b; return x < y ? -1 : x > y; }
+/* high-resolution timers fire on time: frame limiters (4Classic's FpsLock) sleep on one per frame. Bug:
+ * the timer thread kept the kernel's default 50 us timer slack, so expiries were ~70 us late (median; a
+ * 280 Hz limiter reached 274 fps). Load (a parallel build) can delay a whole series, so the best median
+ * of three series of 101 waits is checked. */
+static void test_timer_precision(void)
+{
+    HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    CHECK(t != NULL);
+    LARGE_INTEGER f, a, b, due; QueryPerformanceFrequency(&f);
+    LONGLONG late[101], best = -1, early = 0;
+    for (int run = 0; run < 3 && (best < 0 || best >= 50); run++) {
+        for (int i = 0; i < 101; i++) {
+            due.QuadPart = -20000;   /* 2 ms */
+            QueryPerformanceCounter(&a);
+            CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE));
+            CHECK(WaitForSingleObject(t, 1000) == WAIT_OBJECT_0);
+            QueryPerformanceCounter(&b);
+            late[i] = (b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart - 2000;   /* microseconds */
+        }
+        qsort(late, 101, sizeof *late, cmp_ll);
+        printf("high-resolution timer: median %lld us late, min %lld\n", late[50], late[0]);
+        if (late[0] < 0) early = late[0];
+        if (best < 0 || late[50] < best) best = late[50];
+    }
+    CHECK(early == 0);   /* never early */
+    CHECK(best < 50);    /* was ~70 with the default slack */
+    CloseHandle(t);
+}
 
 static void test_timers(void)
 {
@@ -907,6 +938,7 @@ int main(int argc, char **argv)
     test_signal_and_wait();
     test_apcs();
     test_timers();
+    test_timer_precision();
     test_condvars();
     test_init_once();
     for (int i = 0; i < stress_reps; i++) {

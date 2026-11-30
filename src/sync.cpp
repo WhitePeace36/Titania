@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include <linux/futex.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <errno.h>
@@ -1439,6 +1440,10 @@ static WINAPI void timer_apc_thunk(ULONG_PTR p)
 static void *timer_main(void *)
 {
     pthread_setname_np(pthread_self(), "tt-timers");
+    /* waitable timers are high resolution (frame limiters pace on them): without this the kernel's
+     * default 50 us timer slack makes every expiry late by about that much (a 280 Hz limiter
+     * reached 274 fps) */
+    prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
     for (;;) {
         tt_object *fire[32]; uint32_t gens[32]; int n = 0;
         pthread_mutex_lock(&timer_lock);
