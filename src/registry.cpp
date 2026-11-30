@@ -561,13 +561,14 @@ void hive_unlock(int hive, bool exclusive)
     }
     if (h.lock_fd >= 0) flock(h.lock_fd, LOCK_UN);
 }
+/* [0] the futex word bumped with every change, [1] how many watcher threads wait on it */
 uint32_t *change_word() { return reg.gen ? (uint32_t *)&reg.gen[2] : nullptr; }
 void bump(int hive)
 {
     if (!reg.gen) return;
     reg.hv[hive].seen_gen = __atomic_add_fetch(&reg.gen[hive], 1, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(change_word(), 1, __ATOMIC_ACQ_REL);
-    syscall(SYS_futex, change_word(), FUTEX_WAKE, INT32_MAX, NULL, NULL, 0);
+    if (__atomic_load_n(change_word() + 1, __ATOMIC_ACQUIRE)) syscall(SYS_futex, change_word(), FUTEX_WAKE, INT32_MAX, NULL, NULL, 0);
 }
 
 /* make the live tree look like `fresh`, keeping the nodes open handles point at; watchers see the
@@ -620,6 +621,8 @@ void reload(int hive)
 void catch_up(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
+    /* nobody logged anything since we last caught up (every append and compaction bumps the counter) */
+    if (reg.gen && h.log_fd >= 0 && __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) == h.seen_gen) return;
     struct stat st;
     if (stat(log_path(hive).c_str(), &st)) { if (h.log_fd >= 0) reload(hive); return; }
     if (h.log_fd < 0 || st.st_ino != h.log_ino || st.st_dev != h.log_dev || st.st_size < h.log_off) { reload(hive); return; }
@@ -1755,7 +1758,9 @@ static void *registry_watcher(void *)
             tt::ScopedLock l(reg.lock);
             if (!watches.empty()) { refresh(0); refresh(1); }
         }
+        __atomic_add_fetch(w + 1, 1, __ATOMIC_ACQ_REL);   /* writers wake only when someone waits */
         syscall(SYS_futex, w, FUTEX_WAIT, v, NULL, NULL, 0);
+        __atomic_sub_fetch(w + 1, 1, __ATOMIC_ACQ_REL);
     }
     return nullptr;
 }
