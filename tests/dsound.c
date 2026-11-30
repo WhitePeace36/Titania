@@ -624,6 +624,10 @@ static void test_lock(IDirectSound8 *ds)
     CHECK_HR(IDirectSoundBuffer_Lock(b, 3992, 16, &p1, &n1, NULL, NULL, 0), DS_OK);
     CHECK(n1 == 8);
     CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, NULL, 0), DS_OK);
+    /* ...and only it is locked: the start of the buffer stays free (a game locking with NULL second
+     * outputs every frame would otherwise lock itself out) */
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 8, &p1, &n1, NULL, NULL, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, NULL, 0), DS_OK);
     /* DSBLOCK_FROMWRITECURSOR on a stopped buffer: the current position */
     CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, 2000), DS_OK);
     CHECK_HR(IDirectSoundBuffer_Lock(b, 123, 100, &p1, &n1, &p2, &n2, DSBLOCK_FROMWRITECURSOR), DS_OK);
