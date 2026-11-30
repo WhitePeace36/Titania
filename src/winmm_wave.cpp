@@ -25,6 +25,7 @@
 #include "titania.h"
 #include "com.h"
 #include "mmcss.h"
+#include "acm.h"
 #include <deque>
 #include <mutex>
 #include <condition_variable>
@@ -213,6 +214,12 @@ struct wave_out {
     DWORD loops_left = 0;
     bool break_loop = false;
     uint64_t copied_bytes = 0;               /* written to the endpoint since the last reset */
+    UINT ep_align = 0;                       /* bytes per endpoint frame: fmt.nBlockAlign, or 16-bit PCM for a codec */
+    /* A-law, u-law, IMA/Microsoft ADPCM through the mapper: decoded here to 16-bit PCM (Windows uses ACM) */
+    bool codec = false;
+    tt_acm::Format acm;
+    std::vector<int16_t> dec;                /* decoded frames of the current header not yet in the endpoint */
+    DWORD dec_pos = 0, dec_frames = 0;
     bool paused = false, quit = false, reset_req = false;
     DWORD volume = 0xFFFFFFFF;
     IAudioClient_ *client = nullptr;
@@ -281,11 +288,11 @@ MMRESULT prepare(WAVEHDR_ *hdr)
 }
 /* waveOut/waveInGetPosition: a short MMTIME is MMSYSERR_ERROR, and TIME_MS is answered in
  * TIME_BYTES like every other type but samples (Windows; bug: MMSYSERR_INVALPARAM, and milliseconds) */
-MMRESULT fill_position(MMTIME_ *t, UINT size, uint64_t bytes, const WAVEFORMATEX_ &f)
+MMRESULT fill_position(MMTIME_ *t, UINT size, uint64_t bytes, const WAVEFORMATEX_ &f, uint64_t samples = ~0ull)
 {
     if (!t) return MMSYSERR_INVALPARAM;
     if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
-    if (t->wType == 2) t->u.sample = (DWORD)(bytes / f.nBlockAlign);   /* TIME_SAMPLES */
+    if (t->wType == 2) t->u.sample = (DWORD)(samples != ~0ull ? samples : bytes / f.nBlockAlign);   /* TIME_SAMPLES */
     else { t->wType = 4; t->u.cb = (DWORD)bytes; }                     /* TIME_BYTES */
     return MMSYSERR_NOERROR;
 }
@@ -295,9 +302,14 @@ MMRESULT fill_position(MMTIME_ *t, UINT size, uint64_t bytes, const WAVEFORMATEX
  * wrong extensible nAvgBytesPerSec with WAVE_FORMAT_DIRECT. Bug: extensible subformats and valid
  * bits were not checked here (the open failed later with MMSYSERR_NOTENABLED or played garbage),
  * and plain 24/16-bit float came back WAVERR_BADFORMAT instead of MMSYSERR_INVALPARAM.
- * A-law/mu-law through the mapper (Windows converts them with ACM) are not supported yet. */
+ * A-law, u-law, IMA ADPCM and Microsoft ADPCM go through the mapper (Windows converts them with
+ * ACM; Wine maps them too unless WAVE_FORMAT_DIRECT): a direct open is WAVERR_BADFORMAT. */
 MMRESULT check_format(const WAVEFORMATEX_ *f, bool direct)
 {
+    if (f->wFormatTag == tt_acm::TAG_ALAW || f->wFormatTag == tt_acm::TAG_MULAW || f->wFormatTag == tt_acm::TAG_IMA || f->wFormatTag == tt_acm::TAG_MSADPCM) {
+        tt_acm::Format a;
+        return !direct && tt_acm::parse(f, &a) ? MMSYSERR_NOERROR : WAVERR_BADFORMAT;
+    }
     static const GUID pcm = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
     static const GUID flt = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
     WORD bits = f->wBitsPerSample, valid = bits;
@@ -337,7 +349,7 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
 {
     UINT32 pad = 0;
     if (w->client->GetCurrentPadding(&pad) != S_OK) return;
-    uint64_t played = w->copied_bytes - (uint64_t)pad * w->fmt.nBlockAlign;
+    uint64_t played = w->copied_bytes - (uint64_t)pad * w->ep_align;
     while (!w->pending.empty() && w->pending.front().second <= played) {
         WAVEHDR_ *h = w->pending.front().first;
         w->pending.pop_front();
@@ -356,20 +368,50 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
     UINT32 room = w->bufsize > pad ? w->bufsize - pad : 0;
     while (room && w->cur < w->queue.size()) {
         WAVEHDR_ *h = w->queue[w->cur];
-        if (w->cur_off == 0 && (h->dwFlags & WHDR_BEGINLOOP) && w->loop_start != w->cur) { w->loop_start = w->cur; w->loops_left = h->dwLoops; }
-        DWORD left = h->dwBufferLength - w->cur_off;
-        UINT32 frames = left / w->fmt.nBlockAlign;
-        if (frames > room) frames = room;
-        if (frames) {
-            BYTE *dst;
-            if (w->render->GetBuffer(frames, &dst) != S_OK) break;
-            memcpy(dst, h->lpData + w->cur_off, (size_t)frames * w->fmt.nBlockAlign);
-            w->render->ReleaseBuffer(frames, 0);
-            w->cur_off += frames * w->fmt.nBlockAlign;
-            w->copied_bytes += (uint64_t)frames * w->fmt.nBlockAlign;
-            room -= frames;
+        if (w->cur_off == 0 && w->dec_pos == w->dec_frames && (h->dwFlags & WHDR_BEGINLOOP) && w->loop_start != w->cur) { w->loop_start = w->cur; w->loops_left = h->dwLoops; }
+        UINT32 frames = 0;
+        DWORD unit = w->fmt.nBlockAlign;   /* less than this left: the header is used up (a partial last frame is dropped) */
+        if (!w->codec) {
+            DWORD left = h->dwBufferLength - w->cur_off;
+            frames = left / w->fmt.nBlockAlign;
+            if (frames > room) frames = room;
+            if (frames) {
+                BYTE *dst;
+                if (w->render->GetBuffer(frames, &dst) != S_OK) break;
+                memcpy(dst, h->lpData + w->cur_off, (size_t)frames * w->fmt.nBlockAlign);
+                w->render->ReleaseBuffer(frames, 0);
+                w->cur_off += frames * w->fmt.nBlockAlign;
+                w->copied_bytes += (uint64_t)frames * w->ep_align;
+                room -= frames;
+            }
+        } else {
+            /* decode a block (G.711: up to 1024 frames) at a time; it goes out as the endpoint has room */
+            unit = tt_acm::min_unit(w->acm);
+            bool block = w->acm.tag == tt_acm::TAG_IMA || w->acm.tag == tt_acm::TAG_MSADPCM;
+            if (w->dec_pos == w->dec_frames) {
+                DWORD left = h->dwBufferLength - w->cur_off, n = block ? w->acm.align : w->acm.align * 1024u;
+                if (n > left) n = left;
+                w->dec_pos = w->dec_frames = 0;
+                if (n >= unit) {
+                    w->dec.resize((size_t)(block ? w->acm.spb : 1024) * w->acm.channels);
+                    w->dec_frames = tt_acm::decode(w->acm, (const BYTE *)h->lpData + w->cur_off, n, w->dec.data());
+                    w->cur_off += block ? n : w->dec_frames * w->acm.align;
+                    if (!w->dec_frames) w->cur_off = h->dwBufferLength;
+                }
+            }
+            frames = w->dec_frames - w->dec_pos;
+            if (frames > room) frames = room;
+            if (frames) {
+                BYTE *dst;
+                if (w->render->GetBuffer(frames, &dst) != S_OK) break;
+                memcpy(dst, w->dec.data() + (size_t)w->dec_pos * w->acm.channels, (size_t)frames * w->ep_align);
+                w->render->ReleaseBuffer(frames, 0);
+                w->dec_pos += frames;
+                w->copied_bytes += (uint64_t)frames * w->ep_align;
+                room -= frames;
+            }
         }
-        if (h->dwBufferLength - w->cur_off < w->fmt.nBlockAlign) {   /* this header is copied (a partial last frame is dropped) */
+        if (h->dwBufferLength - w->cur_off < unit && w->dec_pos == w->dec_frames) {   /* this header is copied */
             w->cur_off = 0;
             bool in_loop = w->loop_start != (size_t)-1, end_loop = in_loop && (h->dwFlags & WHDR_ENDLOOP);
             if (end_loop && w->loops_left > 1 && !w->break_loop) { w->loops_left--; w->cur = w->loop_start; continue; }
@@ -507,7 +549,13 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     w->dev = id;
     memcpy(&w->fmt, fmt, 18);
     w->fmt.cbSize = 0;   /* the plain header for the byte arithmetic; WASAPI gets the full format */
-    wasapi_format(fmt, &w->wfx);
+    w->ep_align = fmt->nBlockAlign;
+    if (tt_acm::parse(fmt, &w->acm) && tt_acm::decodable(w->acm)) {   /* the mapper's conversion: 16-bit PCM */
+        w->codec = true;
+        WAVEFORMATEX_ pcm = { 1, w->acm.channels, w->acm.rate, w->acm.rate * 2u * w->acm.channels, (WORD)(2 * w->acm.channels), 16, 0 };
+        w->ep_align = pcm.nBlockAlign;
+        wasapi_format(&pcm, &w->wfx);
+    } else wasapi_format(fmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
     w->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, worker, w, 0, &w->tid);
@@ -613,6 +661,7 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
         for (auto *hd : w->queue) { hd->dwFlags = (hd->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE; done.push_back(hd); }
         w->queue.clear(); w->pending.clear();
         w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->loop_start = (size_t)-1; w->break_loop = false;
+        w->dec_pos = w->dec_frames = 0;
         w->paused = false;
         w->client->Start();
     }
@@ -633,14 +682,16 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
     if (!w) return MMSYSERR_INVALHANDLE;
     if (!t) return MMSYSERR_INVALPARAM;
     if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
-    uint64_t bytes;
+    uint64_t frames;
     {
         std::lock_guard<std::mutex> l(w->lock);
         UINT32 pad = 0;
         w->client->GetCurrentPadding(&pad);
-        bytes = w->copied_bytes - (uint64_t)pad * w->fmt.nBlockAlign;
+        frames = w->copied_bytes / w->ep_align - pad;
     }
-    return fill_position(t, size, bytes, w->fmt);
+    /* a decoded format counts in its own bytes: frames at its average byte rate, as Wine's mapper does */
+    uint64_t bytes = w->codec ? frames * w->fmt.nAvgBytesPerSec / w->fmt.nSamplesPerSec : frames * w->fmt.nBlockAlign;
+    return fill_position(t, size, bytes, w->fmt, frames);
 }
 static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
 {
@@ -684,6 +735,8 @@ namespace {
 struct wave_in {
     uint32_t magic = 0x5749494E;   /* 'WIIN' */
     UINT dev = 0;
+    WORD g711 = 0;                 /* A-law/u-law through the mapper: recorded as 16-bit PCM, encoded here */
+    std::vector<BYTE> enc;
     WAVEFORMATEX_ fmt{};
     WFX_EXT wfx{};
     DWORD cb_type = 0;
@@ -731,6 +784,15 @@ void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
         BYTE *data = nullptr; UINT32 frames = 0; DWORD flags = 0;
         if (w->capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr) != S_OK) break;
         size_t n = (size_t)frames * w->fmt.nBlockAlign, off = 0;
+        if (w->started && w->g711) {
+            w->enc.resize(n);
+            for (size_t i = 0; i < n; i++) {
+                int16_t v = flags & 2 ? 0 : (int16_t)(data[2 * i] | data[2 * i + 1] << 8);
+                w->enc[i] = w->g711 == tt_acm::TAG_ALAW ? tt_acm::linear_to_alaw(v) : tt_acm::linear_to_ulaw(v);
+            }
+            data = w->enc.data();
+            flags &= ~2u;
+        }
         if (w->started) {
             w->bytes += n;
             while (off < n && !w->queue.empty()) {
@@ -831,6 +893,8 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
         return MMSYSERR_INVALFLAG;
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
+    /* recording into ADPCM through the mapper is not available (A-law/u-law are) */
+    if (fmt->wFormatTag == tt_acm::TAG_IMA || fmt->wFormatTag == tt_acm::TAG_MSADPCM) return WAVERR_BADFORMAT;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (!out) return MMSYSERR_INVALPARAM;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
@@ -838,7 +902,11 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     w->dev = id;
     memcpy(&w->fmt, fmt, 18);
     w->fmt.cbSize = 0;
-    wasapi_format(fmt, &w->wfx);
+    if (fmt->wFormatTag == tt_acm::TAG_ALAW || fmt->wFormatTag == tt_acm::TAG_MULAW) {
+        w->g711 = fmt->wFormatTag;
+        WAVEFORMATEX_ pcm = { 1, fmt->nChannels, fmt->nSamplesPerSec, fmt->nSamplesPerSec * 2u * fmt->nChannels, (WORD)(2 * fmt->nChannels), 16, 0 };
+        wasapi_format(&pcm, &w->wfx);
+    } else wasapi_format(fmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
     w->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, in_worker, w, 0, nullptr);

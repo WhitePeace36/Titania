@@ -1,0 +1,425 @@
+/* msacm32: the built-in ACM codecs and the stream API (src/msacm.cpp). Known decoder outputs are
+ * worked out by hand from the format descriptions (G.711 tables, IMA and Microsoft ADPCM steps);
+ * encoders are checked by round trips. Wine's msacm conformance test covers more of the PCM
+ * converter (its expected outputs come from Windows). */
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <windows.h>
+#include <mmsystem.h>
+#include <mmreg.h>
+#include <msacm.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static WAVEFORMATEX pcm(WORD ch, DWORD rate, WORD bits)
+{
+    WAVEFORMATEX f = { WAVE_FORMAT_PCM, ch, rate, rate * ch * bits / 8, (WORD)(ch * bits / 8), bits, 0 };
+    return f;
+}
+static WAVEFORMATEX g711(WORD tag, WORD ch, DWORD rate)
+{
+    WAVEFORMATEX f = { tag, ch, rate, rate * ch, ch, 8, 0 };
+    return f;
+}
+static IMAADPCMWAVEFORMAT ima(WORD ch, DWORD rate, WORD align)
+{
+    IMAADPCMWAVEFORMAT f;
+    memset(&f, 0, sizeof f);
+    f.wfx.wFormatTag = WAVE_FORMAT_IMA_ADPCM; f.wfx.nChannels = ch; f.wfx.nSamplesPerSec = rate; f.wfx.nBlockAlign = align;
+    f.wfx.wBitsPerSample = 4; f.wfx.cbSize = 2;
+    f.wSamplesPerBlock = (WORD)((align - 4 * ch) * 8 / (4 * ch) + 1);
+    f.wfx.nAvgBytesPerSec = rate * align / f.wSamplesPerBlock;
+    return f;
+}
+struct msadpcm_fmt { union { ADPCMWAVEFORMAT f; BYTE raw[64]; }; };
+static struct msadpcm_fmt msadpcm(WORD ch, DWORD rate, WORD align)
+{
+    static const short c[14] = { 256, 0, 512, -256, 0, 0, 192, 64, 240, 0, 460, -208, 392, -232 };
+    struct msadpcm_fmt m;
+    memset(&m, 0, sizeof m);
+    m.f.wfx.wFormatTag = WAVE_FORMAT_ADPCM; m.f.wfx.nChannels = ch; m.f.wfx.nSamplesPerSec = rate; m.f.wfx.nBlockAlign = align;
+    m.f.wfx.wBitsPerSample = 4; m.f.wfx.cbSize = 32;
+    m.f.wSamplesPerBlock = (WORD)((align - 7 * ch) * 2 / ch + 2);
+    m.f.wfx.nAvgBytesPerSec = rate * align / m.f.wSamplesPerBlock;
+    m.f.wNumCoef = 7;
+    memcpy(m.raw + 22, c, sizeof c);   /* aCoef[] (declared with one element) at offset 22 */
+    return m;
+}
+
+/* one conversion of src into dst; returns the bytes produced or -1 */
+static int convert(const void *fsrc, const void *fdst, const BYTE *src, DWORD n, BYTE *dst, DWORD cap, DWORD flags, DWORD *used)
+{
+    HACMSTREAM s;
+    if (acmStreamOpen(&s, NULL, (WAVEFORMATEX *)fsrc, (WAVEFORMATEX *)fdst, NULL, 0, 0, 0)) return -1;
+    ACMSTREAMHEADER h;
+    memset(&h, 0, sizeof h);
+    h.cbStruct = sizeof h; h.pbSrc = (BYTE *)src; h.cbSrcLength = n; h.pbDst = dst; h.cbDstLength = cap;
+    int r = -1;
+    if (!acmStreamPrepareHeader(s, &h, 0) && !acmStreamConvert(s, &h, flags)) { r = (int)h.cbDstLengthUsed; if (used) *used = h.cbSrcLengthUsed; }
+    acmStreamUnprepareHeader(s, &h, 0);
+    acmStreamClose(s, 0);
+    return r;
+}
+
+static void test_open(void)
+{
+    WAVEFORMATEX p16 = pcm(1, 8000, 16), p8 = pcm(1, 8000, 8), a = g711(WAVE_FORMAT_ALAW, 1, 8000), u = g711(WAVE_FORMAT_MULAW, 1, 8000);
+    IMAADPCMWAVEFORMAT i = ima(1, 8000, 256);
+    struct msadpcm_fmt m = msadpcm(1, 8000, 256);
+    HACMSTREAM s = (HACMSTREAM)0xdead;
+    /* the conversions the built-in drivers make */
+    CHECK(!acmStreamOpen(NULL, NULL, &p16, &p8, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
+    CHECK(!acmStreamOpen(NULL, NULL, &a, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
+    CHECK(!acmStreamOpen(NULL, NULL, &p16, &u, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
+    CHECK(!acmStreamOpen(NULL, NULL, &a, &u, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
+    CHECK(!acmStreamOpen(NULL, NULL, &i.wfx, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
+    CHECK(!acmStreamOpen(NULL, NULL, &p16, &i.wfx, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
+    CHECK(!acmStreamOpen(NULL, NULL, &m.f.wfx, &p8, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
+    /* and those they do not */
+    CHECK(acmStreamOpen(NULL, NULL, &p16, &m.f.wfx, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);   /* no MS ADPCM encoder */
+    WAVEFORMATEX p16r = pcm(1, 22050, 16), p24 = pcm(1, 8000, 24), p16s = pcm(2, 8000, 16);
+    CHECK(acmStreamOpen(NULL, NULL, &a, &p16r, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);   /* codecs never resample */
+    CHECK(acmStreamOpen(NULL, NULL, &a, &p16s, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);   /* ... nor remix */
+    CHECK(acmStreamOpen(NULL, NULL, &p24, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);
+    CHECK(acmStreamOpen(NULL, NULL, &a, &i.wfx, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);
+    {   /* inconsistent ADPCM block layouts */
+        IMAADPCMWAVEFORMAT bad = i;
+        bad.wSamplesPerBlock++;
+        CHECK(acmStreamOpen(NULL, NULL, &bad.wfx, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);
+        bad = i; bad.wfx.nBlockAlign = 257;
+        CHECK(acmStreamOpen(NULL, NULL, &bad.wfx, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);
+        struct msadpcm_fmt bm = m;
+        bm.f.wNumCoef = 0;
+        CHECK(acmStreamOpen(NULL, NULL, &bm.f.wfx, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);
+        bm = m; bm.f.wfx.cbSize = 20;   /* too short for 7 coefficients */
+        CHECK(acmStreamOpen(NULL, NULL, &bm.f.wfx, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);
+    }
+    /* misuse */
+    CHECK(acmStreamOpen(&s, NULL, NULL, &p16, NULL, 0, 0, 0) == MMSYSERR_INVALPARAM && s == NULL);
+    CHECK(acmStreamOpen(&s, NULL, &p16, NULL, NULL, 0, 0, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmStreamOpen(NULL, NULL, &p16, &p8, NULL, 0, 0, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmStreamOpen(&s, NULL, &p16, &p8, NULL, 0, 0, 0x100) == MMSYSERR_INVALFLAG);
+    CHECK(acmStreamOpen(&s, NULL, &p16, &p8, NULL, 0, 0, CALLBACK_FUNCTION) == MMSYSERR_INVALFLAG);   /* callbacks need ASYNC */
+    CHECK(acmStreamOpen(&s, (HACMDRIVER)0x1234, &p16, &p8, NULL, 0, 0, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmStreamOpen(&s, NULL, &p16, &p8, NULL, 0, 0, ACM_STREAMOPENF_ASYNC) == ACMERR_NOTPOSSIBLE && s == NULL);
+    WAVEFILTER flt = { sizeof flt, 1 };
+    CHECK(acmStreamOpen(&s, NULL, &p16, &p8, &flt, 0, 0, 0) == ACMERR_NOTPOSSIBLE);
+    /* close */
+    CHECK(!acmStreamOpen(&s, NULL, &p16, &p8, NULL, 0, 0, ACM_STREAMOPENF_NONREALTIME) && s);
+    CHECK(acmStreamClose(s, 1) == MMSYSERR_INVALFLAG);
+    CHECK(!acmStreamClose(s, 0));
+    CHECK(acmStreamClose(s, 0) == MMSYSERR_INVALHANDLE);   /* twice */
+    CHECK(acmStreamClose(NULL, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmStreamReset((HACMSTREAM)0x1234, 0) == MMSYSERR_INVALHANDLE);
+}
+
+static void test_size_and_headers(void)
+{
+    WAVEFORMATEX p16 = pcm(1, 22050, 16), p8 = pcm(1, 8000, 8);
+    IMAADPCMWAVEFORMAT i = ima(1, 22050, 512);   /* 1017 frames per block */
+    HACMSTREAM s;
+    DWORD out = 0;
+    CHECK(i.wSamplesPerBlock == 1017);
+    CHECK(!acmStreamOpen(&s, NULL, &i.wfx, &p16, NULL, 0, 0, 0));
+    CHECK(!acmStreamSize(s, 512, &out, ACM_STREAMSIZEF_SOURCE) && out == 1017 * 2);
+    CHECK(!acmStreamSize(s, 513, &out, ACM_STREAMSIZEF_SOURCE) && out == 2 * 1017 * 2);   /* room for the partial block */
+    CHECK(acmStreamSize(s, 511, &out, ACM_STREAMSIZEF_SOURCE) == ACMERR_NOTPOSSIBLE);
+    CHECK(!acmStreamSize(s, 1017 * 2 * 3, &out, ACM_STREAMSIZEF_DESTINATION) && out == 512 * 3);
+    CHECK(acmStreamSize(s, 100, &out, ACM_STREAMSIZEF_DESTINATION) == ACMERR_NOTPOSSIBLE);
+    CHECK(acmStreamSize(s, 512, NULL, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmStreamSize(s, 512, &out, 2) == MMSYSERR_INVALFLAG);
+    CHECK(acmStreamSize((HACMSTREAM)0x1234, 512, &out, 0) == MMSYSERR_INVALHANDLE);
+
+    static BYTE src[2048], dst[8192];
+    ACMSTREAMHEADER h;
+    memset(&h, 0, sizeof h);
+    h.cbStruct = sizeof h; h.pbSrc = src; h.cbSrcLength = 1024; h.pbDst = dst; h.cbDstLength = sizeof dst;
+    CHECK(acmStreamConvert(s, &h, 0) == ACMERR_UNPREPARED);
+    CHECK(acmStreamUnprepareHeader(s, &h, 0) == ACMERR_UNPREPARED);
+    CHECK(acmStreamPrepareHeader(s, NULL, 0) == MMSYSERR_INVALPARAM);
+    h.cbStruct = sizeof h - 4;
+    CHECK(acmStreamPrepareHeader(s, &h, 0) == MMSYSERR_INVALPARAM);
+    h.cbStruct = sizeof h; h.pbDst = NULL;
+    CHECK(acmStreamPrepareHeader(s, &h, 0) == MMSYSERR_INVALPARAM);
+    h.pbDst = dst;
+    CHECK(acmStreamPrepareHeader((HACMSTREAM)0x1234, &h, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(!acmStreamPrepareHeader(s, &h, 0) && h.fdwStatus == ACMSTREAMHEADER_STATUSF_PREPARED);
+    CHECK(!acmStreamPrepareHeader(s, &h, 0));   /* prepared twice: fine */
+    CHECK(acmStreamConvert(s, &h, 0x1000) == MMSYSERR_INVALFLAG);
+    h.cbSrcLength = 2048;   /* grown since it was prepared */
+    CHECK(acmStreamConvert(s, &h, 0) == MMSYSERR_INVALPARAM);
+    h.cbSrcLength = 1000;   /* one block and a partial one */
+    CHECK(!acmStreamConvert(s, &h, ACM_STREAMCONVERTF_BLOCKALIGN) && h.cbSrcLengthUsed == 512 && h.cbDstLengthUsed == 1017 * 2);
+    CHECK(h.fdwStatus == (ACMSTREAMHEADER_STATUSF_PREPARED | ACMSTREAMHEADER_STATUSF_DONE));
+    /* without BLOCKALIGN the partial block is decoded too: 4 header bytes + 484 bytes = 1 + 968 frames */
+    CHECK(!acmStreamConvert(s, &h, 0) && h.cbSrcLengthUsed == 1000 && h.cbDstLengthUsed == (1017 + 969) * 2);
+    CHECK(acmStreamUnprepareHeader(s, &h, 1) == MMSYSERR_INVALFLAG);
+    CHECK(!acmStreamUnprepareHeader(s, &h, 0) && h.fdwStatus == ACMSTREAMHEADER_STATUSF_DONE);
+    CHECK(!acmStreamReset(s, 0) && acmStreamReset(s, 1) == MMSYSERR_INVALFLAG);
+    CHECK(!acmStreamClose(s, 0));
+
+    /* PCM: sizes follow the rates */
+    CHECK(!acmStreamOpen(&s, NULL, &p16, &p8, NULL, 0, 0, 0));
+    CHECK(!acmStreamSize(s, 22050 * 2, &out, ACM_STREAMSIZEF_SOURCE) && out == 8000);
+    CHECK(!acmStreamSize(s, 8000, &out, ACM_STREAMSIZEF_DESTINATION) && out == 22050 * 2);
+    CHECK(acmStreamSize(s, 1, &out, ACM_STREAMSIZEF_SOURCE) == ACMERR_NOTPOSSIBLE);   /* not a frame */
+    CHECK(!acmStreamClose(s, 0));
+}
+
+static void test_g711(void)
+{
+    WAVEFORMATEX p16 = pcm(1, 8000, 16), a = g711(WAVE_FORMAT_ALAW, 1, 8000), u = g711(WAVE_FORMAT_MULAW, 1, 8000);
+    BYTE codes[256], back[256], x[256];
+    short lin[256];
+    for (int c = 0; c < 256; c++) codes[c] = (BYTE)c;
+    /* the G.711 decoding tables */
+    CHECK(convert(&a, &p16, codes, 256, (BYTE *)lin, sizeof lin * 2, 0, NULL) == 512);
+    CHECK(lin[0xD5] == 8 && lin[0x55] == -8 && lin[0xAA] == 32256 && lin[0x2A] == -32256 && lin[0x80] == 5504 && lin[0x00] == -5504);
+    CHECK(convert(&p16, &a, (BYTE *)lin, 512, back, sizeof back, 0, NULL) == 256 && !memcmp(back, codes, 256));   /* A-law round trips */
+    CHECK(convert(&u, &p16, codes, 256, (BYTE *)lin, sizeof lin * 2, 0, NULL) == 512);
+    CHECK(lin[0xFF] == 0 && lin[0x7F] == 0 && lin[0x80] == 32124 && lin[0x00] == -32124 && lin[0xF0] == 120 && lin[0x70] == -120);
+    CHECK(convert(&p16, &u, (BYTE *)lin, 512, back, sizeof back, 0, NULL) == 256);
+    int same = 1;
+    for (int c = 0; c < 256; c++) if (back[c] != (c == 0x7F ? 0xFF : c)) same = 0;   /* -0 comes back as +0 */
+    CHECK(same);
+    /* A-law <-> u-law, and the extremes */
+    CHECK(convert(&a, &u, codes, 256, x, sizeof x, 0, NULL) == 256 && x[0xD5] == 0xFE);   /* +8 is u-law 0xFE */
+    short big[2] = { 32767, -32768 };
+    CHECK(convert(&p16, &u, (BYTE *)big, 4, x, 2, 0, NULL) == 2 && x[0] == 0x80 && x[1] == 0x00);
+    CHECK(convert(&p16, &a, (BYTE *)big, 4, x, 2, 0, NULL) == 2 && x[0] == 0xAA && x[1] == 0x2A);
+    /* a short destination: the frames that fit */
+    DWORD used = 0;
+    CHECK(convert(&a, &p16, codes, 256, (BYTE *)lin, 100, 0, &used) == 100 && used == 50);
+}
+
+static double snr_db(const short *a, const short *b, int n)
+{
+    double s = 0, e = 0;
+    for (int i = 0; i < n; i++) { s += (double)a[i] * a[i]; e += (double)(a[i] - b[i]) * (a[i] - b[i]); }
+    return e > 0 ? 10 * log10(s / e) : 99;
+}
+
+static void test_ima(void)
+{
+    WAVEFORMATEX p16 = pcm(1, 8000, 16), p8 = pcm(1, 8000, 8), p16s = pcm(2, 8000, 16);
+    IMAADPCMWAVEFORMAT i = ima(1, 8000, 256), is = ima(2, 8000, 512);
+    CHECK(i.wSamplesPerBlock == 505 && is.wSamplesPerBlock == 505);
+    /* a hand-decoded block: first sample 1000 at step index 0, then nibbles 7, 7, 0, 8 */
+    BYTE blk[256] = { 0xE8, 0x03, 0, 0, 0x77, 0x80 };
+    short out[1024];
+    CHECK(convert(&i.wfx, &p16, blk, 256, (BYTE *)out, sizeof out, 0, NULL) == 505 * 2);
+    /* 7 at step 7: +11 -> 1011, index 8 (step 16); 7: +30 -> 1041, index 16 (step 34); 0: +4 -> 1045, index 15 (step 31);
+     * 8: -3 -> 1042, index 14 */
+    CHECK(out[0] == 1000 && out[1] == 1011 && out[2] == 1041 && out[3] == 1045 && out[4] == 1042);
+    BYTE out8[512];
+    CHECK(convert(&i.wfx, &p8, blk, 256, out8, sizeof out8, 0, NULL) == 505 && out8[0] == 131);   /* 1000 >> 8 = 3, + 128 */
+    /* round trip of a tone through the encoder: close to the original */
+    static short tone[505 * 8], dec[505 * 8 + 16];
+    static BYTE enc[256 * 8];
+    for (int n = 0; n < 505 * 8; n++) tone[n] = (short)(12000 * sin(n * 2 * 3.14159265 * 440 / 8000));
+    DWORD used = 0;
+    CHECK(convert(&p16, &i.wfx, (BYTE *)tone, sizeof tone, enc, sizeof enc, 0, &used) == 256 * 8 && used == sizeof tone);
+    CHECK(convert(&i.wfx, &p16, enc, sizeof enc, (BYTE *)dec, sizeof dec, 0, NULL) == (int)sizeof tone);
+    CHECK(snr_db(tone, dec, 505 * 8) > 20);
+    /* encoding uses whole blocks only: a block and a half in, one block out */
+    CHECK(convert(&p16, &i.wfx, (BYTE *)tone, 505 * 3, enc, sizeof enc, 0, &used) == 256 && used == 505 * 2);
+    /* stereo: channels stay apart (8-sample groups per channel in the block) */
+    static short st[505 * 2 * 2], std_[505 * 2 * 2];
+    static BYTE senc[1024];
+    for (int n = 0; n < 505 * 2; n++) { st[2 * n] = (short)(10000 * sin(n * 0.05)); st[2 * n + 1] = (short)(-6000 * sin(n * 0.11)); }
+    CHECK(convert(&p16s, &is.wfx, (BYTE *)st, sizeof st, senc, sizeof senc, 0, NULL) == 1024);
+    CHECK(convert(&is.wfx, &p16s, senc, 1024, (BYTE *)std_, sizeof std_, 0, NULL) == (int)sizeof st);
+    CHECK(snr_db(st, std_, 505 * 2 * 2) > 20);
+    short l[505 * 2], r[505 * 2], dl[505 * 2], dr[505 * 2];
+    for (int n = 0; n < 505 * 2; n++) { l[n] = st[2 * n]; r[n] = st[2 * n + 1]; dl[n] = std_[2 * n]; dr[n] = std_[2 * n + 1]; }
+    CHECK(snr_db(l, dl, 505 * 2) > 20 && snr_db(r, dr, 505 * 2) > 20);
+    /* a step index beyond the table in a header is clamped, never read out of bounds */
+    BYTE wild[256] = { 0, 0, 200, 0, 0x7F };
+    /* index 88 (step 32767): 0xF takes everything away (clamped), 7 adds it back */
+    CHECK(convert(&i.wfx, &p16, wild, 256, (BYTE *)out, sizeof out, 0, NULL) == 505 * 2 && out[1] == -32768 && out[2] == -32768 + 61436);
+}
+
+static void test_msadpcm(void)
+{
+    WAVEFORMATEX p16 = pcm(1, 8000, 16), p16s = pcm(2, 8000, 16);
+    struct msadpcm_fmt m = msadpcm(1, 8000, 256), ms = msadpcm(2, 8000, 512);
+    CHECK(m.f.wSamplesPerBlock == 500 && ms.f.wSamplesPerBlock == 500);
+    /* predictor 0 (256, 0), delta 16, sample1 100, sample2 50; nibbles 1, 0, -1 (0xF), 7 */
+    BYTE blk[256] = { 0, 16, 0, 100, 0, 50, 0, 0x10, 0xF7 };
+    short out[1024];
+    CHECK(convert(&m.f.wfx, &p16, blk, 256, (BYTE *)out, sizeof out, 0, NULL) == 500 * 2);
+    /* 50, 100 come first (oldest first); 1: 100 + 16 = 116, delta 230*16/256 -> 16 (minimum); 0: 116;
+     * -1: 116 - 16 = 100, delta 16; 7: 100 + 7*16 = 212, delta 512*16/256 = 32 */
+    CHECK(out[0] == 50 && out[1] == 100 && out[2] == 116 && out[3] == 116 && out[4] == 100 && out[5] == 212);
+    /* the next nibble (0) moves by nothing: 212 */
+    CHECK(out[6] == 212);
+    /* stereo: high nibble left, low nibble right */
+    BYTE sblk[512] = { 0, 0, 16, 0, 16, 0, 10, 0, 20, 0, 1, 0, 2, 0, 0x1F };
+    CHECK(convert(&ms.f.wfx, &p16s, sblk, 512, (BYTE *)out, sizeof out, 0, NULL) == 500 * 4);
+    CHECK(out[0] == 1 && out[1] == 2 && out[2] == 10 && out[3] == 20 && out[4] == 26 && out[5] == 4);
+    /* a predictor index beyond the coefficients falls back to the first pair */
+    BYTE odd[256] = { 9, 16, 0, 100, 0, 50, 0, 0x10 };
+    CHECK(convert(&m.f.wfx, &p16, odd, 256, (BYTE *)out, sizeof out, 0, NULL) == 500 * 2 && out[2] == 116);
+}
+
+static void test_pcm(void)
+{
+    BYTE in[64], one[256], two[256];
+    for (int n = 0; n < 64; n++) in[n] = (BYTE)n;
+    /* streaming in two pieces gives what one call gives (the converter keeps its position) */
+    static const DWORD rates[][2] = { { 22050, 8000 }, { 8000, 11025 }, { 11025, 22050 }, { 44100, 8000 } };
+    for (int k = 0; k < 4; k++) {
+        WAVEFORMATEX s = pcm(1, rates[k][0], 8), d = pcm(1, rates[k][1], 8);
+        int n1 = convert(&s, &d, in, 64, one, sizeof one, 0, NULL);
+        HACMSTREAM h;
+        CHECK(!acmStreamOpen(&h, NULL, &s, &d, NULL, 0, 0, 0));
+        ACMSTREAMHEADER a, b;
+        memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+        a.cbStruct = b.cbStruct = sizeof a;
+        a.pbSrc = in; a.cbSrcLength = 29; a.pbDst = two; a.cbDstLength = sizeof two;
+        b.pbSrc = in + 29; b.cbSrcLength = 35; b.pbDst = two; b.cbDstLength = sizeof two;
+        CHECK(!acmStreamPrepareHeader(h, &a, 0) && !acmStreamPrepareHeader(h, &b, 0));
+        CHECK(!acmStreamConvert(h, &a, ACM_STREAMCONVERTF_START) && a.cbSrcLengthUsed == 29);
+        DWORD first = a.cbDstLengthUsed;
+        b.pbDst = two + first; b.cbDstLength = sizeof two - first;
+        CHECK(!acmStreamConvert(h, &b, 0) && b.cbSrcLengthUsed == 35);
+        CHECK(n1 == (int)(first + b.cbDstLengthUsed) && !memcmp(one, two, n1));
+        acmStreamUnprepareHeader(h, &a, 0); acmStreamUnprepareHeader(h, &b, 0);
+        acmStreamClose(h, 0);
+    }
+    /* a destination that fills up keeps the source frames still needed */
+    WAVEFORMATEX s = pcm(1, 8000, 8), d = pcm(1, 22050, 8);
+    DWORD used = 0;
+    CHECK(convert(&s, &d, in, 64, one, 10, 0, &used) == 10 && used == 4);   /* outputs 0..9 come from frames 0..3; output 10 needs frame 4 */
+    /* 16-bit stereo to 8-bit mono: the channels add up */
+    WAVEFORMATEX s16 = pcm(2, 8000, 16), d8 = pcm(1, 8000, 8);
+    short st[4] = { 0x1000, 0x2000, -0x4000, -0x5000 };
+    CHECK(convert(&s16, &d8, (BYTE *)st, 8, one, 2, 0, NULL) == 2 && one[0] == 0x30 + 128 && one[1] == 0);   /* -0x9000 clips */
+}
+
+static void test_suggest(void)
+{
+    WAVEFORMATEX s = pcm(1, 22050, 16), d;
+    BYTE big[64];
+    DWORD max = 0;
+    CHECK(!acmMetrics(NULL, ACM_METRIC_MAX_SIZE_FORMAT, &max) && max == 50);
+    memset(&d, 0xcc, sizeof d);
+    CHECK(!acmFormatSuggest(NULL, &s, &d, sizeof(PCMWAVEFORMAT), 0) && d.wFormatTag == WAVE_FORMAT_PCM && d.wBitsPerSample == 16 && d.cbSize == 0xcccc);
+    /* to IMA ADPCM: imaadp32's block for 22.05 kHz is 512 bytes per channel */
+    IMAADPCMWAVEFORMAT *im = (IMAADPCMWAVEFORMAT *)big;
+    im->wfx.wFormatTag = WAVE_FORMAT_IMA_ADPCM;
+    CHECK(!acmFormatSuggest(NULL, &s, &im->wfx, sizeof *im, ACM_FORMATSUGGESTF_WFORMATTAG));
+    CHECK(im->wfx.nBlockAlign == 512 && im->wSamplesPerBlock == 1017 && im->wfx.wBitsPerSample == 4 && im->wfx.cbSize == 2 && im->wfx.nSamplesPerSec == 22050);
+    CHECK(acmFormatSuggest(NULL, &s, &im->wfx, sizeof *im - 1, ACM_FORMATSUGGESTF_WFORMATTAG) == MMSYSERR_INVALPARAM);
+    /* from A-law: 16-bit PCM, and with a bits constraint 8-bit */
+    WAVEFORMATEX a = g711(WAVE_FORMAT_ALAW, 2, 8000);
+    CHECK(!acmFormatSuggest(NULL, &a, &d, sizeof d, 0) && d.wFormatTag == WAVE_FORMAT_PCM && d.wBitsPerSample == 16 && d.nChannels == 2 && d.nBlockAlign == 4);
+    d.wBitsPerSample = 8;
+    CHECK(!acmFormatSuggest(NULL, &a, &d, sizeof d, ACM_FORMATSUGGESTF_WBITSPERSAMPLE) && d.wBitsPerSample == 8 && d.nBlockAlign == 2);
+    /* PCM to u-law; to Microsoft ADPCM there is no encoder */
+    d.wFormatTag = WAVE_FORMAT_MULAW;
+    CHECK(!acmFormatSuggest(NULL, &s, &d, sizeof d, ACM_FORMATSUGGESTF_WFORMATTAG) && d.wFormatTag == WAVE_FORMAT_MULAW && d.wBitsPerSample == 8 && d.nBlockAlign == 1);
+    ((WAVEFORMATEX *)big)->wFormatTag = WAVE_FORMAT_ADPCM;
+    CHECK(acmFormatSuggest(NULL, &s, (WAVEFORMATEX *)big, sizeof big, ACM_FORMATSUGGESTF_WFORMATTAG) == MMSYSERR_NODRIVER);
+    /* channel and rate constraints between PCM formats */
+    d.nChannels = 2; d.nSamplesPerSec = 44100;
+    CHECK(!acmFormatSuggest(NULL, &s, &d, sizeof d, ACM_FORMATSUGGESTF_NCHANNELS | ACM_FORMATSUGGESTF_NSAMPLESPERSEC) && d.nChannels == 2 && d.nSamplesPerSec == 44100 && d.nAvgBytesPerSec == 44100 * 4);
+    /* misuse */
+    CHECK(acmFormatSuggest(NULL, &s, &d, sizeof d, 0x1000) == MMSYSERR_INVALFLAG);
+    CHECK(acmFormatSuggest(NULL, NULL, &d, sizeof d, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmFormatSuggest(NULL, &s, NULL, sizeof d, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmFormatSuggest((HACMDRIVER)0x1234, &s, &d, sizeof d, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmFormatSuggest(NULL, &s, &d, 15, 0) == MMSYSERR_INVALPARAM);
+    WAVEFORMATEX unk = s;
+    unk.wFormatTag = 0x1234;
+    CHECK(acmFormatSuggest(NULL, &unk, (WAVEFORMATEX *)big, 49, 0) == MMSYSERR_INVALPARAM);
+    CHECK(acmFormatSuggest(NULL, &unk, (WAVEFORMATEX *)big, 50, 0) == MMSYSERR_NODRIVER);
+}
+
+static void test_metrics_and_details(void)
+{
+    DWORD v = 0;
+    CHECK(!acmMetrics(NULL, ACM_METRIC_COUNT_DRIVERS, &v) && v == 4);
+    CHECK(!acmMetrics(NULL, ACM_METRIC_COUNT_CODECS, &v) && v == 3);
+    CHECK(!acmMetrics(NULL, ACM_METRIC_COUNT_FILTERS, &v) && v == 0);
+    CHECK(acmMetrics(NULL, ACM_METRIC_MAX_SIZE_FORMAT, NULL) == MMSYSERR_INVALPARAM);
+    CHECK(acmMetrics(NULL, 999, &v) == MMSYSERR_NOTSUPPORTED);
+    CHECK(acmMetrics((HACMOBJ)0x1234, ACM_METRIC_MAX_SIZE_FORMAT, &v) == MMSYSERR_INVALHANDLE);
+
+    ACMFORMATTAGDETAILSW t;
+    memset(&t, 0, sizeof t); t.cbStruct = sizeof t; t.dwFormatTag = WAVE_FORMAT_ALAW;
+    CHECK(!acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_FORMATTAG) && t.cbFormatSize == sizeof(WAVEFORMATEX) && !wcscmp(t.szFormatTag, L"CCITT A-Law")
+          && t.fdwSupport == ACMDRIVERDETAILS_SUPPORTF_CODEC && t.cStandardFormats == 8);
+    t.dwFormatTag = WAVE_FORMAT_MPEGLAYER3;
+    CHECK(acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_FORMATTAG) == ACMERR_NOTPOSSIBLE);
+    t.dwFormatTagIndex = 0;
+    CHECK(!acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_INDEX) && t.dwFormatTag == WAVE_FORMAT_PCM && t.cbFormatSize == 16
+          && t.fdwSupport == ACMDRIVERDETAILS_SUPPORTF_CONVERTER && !wcscmp(t.szFormatTag, L"PCM"));
+    t.dwFormatTagIndex = 5;
+    CHECK(acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_INDEX) == ACMERR_NOTPOSSIBLE);
+    t.dwFormatTag = WAVE_FORMAT_UNKNOWN;
+    CHECK(!acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_LARGESTSIZE) && t.dwFormatTag == WAVE_FORMAT_ADPCM && t.cbFormatSize == 50);
+    CHECK(acmFormatTagDetailsW(NULL, &t, 7) == MMSYSERR_INVALFLAG);
+    CHECK(acmFormatTagDetailsW(NULL, NULL, 0) == MMSYSERR_INVALPARAM);
+    t.cbStruct = sizeof t - 2;
+    CHECK(acmFormatTagDetailsW(NULL, &t, 0) == MMSYSERR_INVALPARAM);
+    ACMFORMATTAGDETAILSA ta;
+    memset(&ta, 0, sizeof ta); ta.cbStruct = sizeof ta; ta.dwFormatTag = WAVE_FORMAT_IMA_ADPCM;
+    CHECK(!acmFormatTagDetailsA(NULL, &ta, ACM_FORMATTAGDETAILSF_FORMATTAG) && !strcmp(ta.szFormatTag, "IMA ADPCM") && ta.cbFormatSize == 20);
+
+    WAVEFORMATEX f = pcm(2, 22050, 16), buf;
+    ACMFORMATDETAILSW d;
+    memset(&d, 0, sizeof d); d.cbStruct = sizeof d; d.dwFormatTag = WAVE_FORMAT_PCM; d.pwfx = &f; d.cbwfx = sizeof f;
+    CHECK(!acmFormatDetailsW(NULL, &d, ACM_FORMATDETAILSF_FORMAT) && !wcscmp(d.szFormat, L"22.050 kHz, 16 Bit, Stereo") && d.fdwSupport == ACMDRIVERDETAILS_SUPPORTF_CONVERTER);
+    d.dwFormatTag = WAVE_FORMAT_ALAW;   /* not the format's tag */
+    CHECK(acmFormatDetailsW(NULL, &d, ACM_FORMATDETAILSF_FORMAT) == ACMERR_NOTPOSSIBLE);
+    d.pwfx = &buf; d.dwFormatIndex = 1;
+    CHECK(!acmFormatDetailsW(NULL, &d, ACM_FORMATDETAILSF_INDEX) && buf.wFormatTag == WAVE_FORMAT_ALAW && buf.nChannels == 2 && buf.nSamplesPerSec == 8000
+          && !wcscmp(d.szFormat, L"8.000 kHz, 8 Bit, Stereo"));
+    d.dwFormatIndex = 8;
+    CHECK(acmFormatDetailsW(NULL, &d, ACM_FORMATDETAILSF_INDEX) == ACMERR_NOTPOSSIBLE);
+    d.dwFormatIndex = 0; d.cbwfx = 10;
+    CHECK(acmFormatDetailsW(NULL, &d, ACM_FORMATDETAILSF_INDEX) == MMSYSERR_INVALPARAM);
+    d.cbwfx = sizeof buf; d.pwfx = NULL;
+    CHECK(acmFormatDetailsW(NULL, &d, ACM_FORMATDETAILSF_INDEX) == MMSYSERR_INVALPARAM);
+    d.pwfx = &buf;
+    CHECK(acmFormatDetailsW(NULL, &d, 5) == MMSYSERR_INVALFLAG);
+    ACMFORMATDETAILSA da;
+    memset(&da, 0, sizeof da); da.cbStruct = sizeof da; da.dwFormatTag = WAVE_FORMAT_PCM; da.pwfx = &f; da.cbwfx = sizeof f;
+    CHECK(!acmFormatDetailsA(NULL, &da, ACM_FORMATDETAILSF_FORMAT) && !strcmp(da.szFormat, "22.050 kHz, 16 Bit, Stereo"));
+}
+
+/* streams from several threads at once */
+static volatile LONG thread_fail;
+static DWORD WINAPI worker(void *p)
+{
+    (void)p;
+    WAVEFORMATEX s = pcm(1, 8000, 16), d = g711(WAVE_FORMAT_MULAW, 1, 8000);
+    short in[800];
+    BYTE out[800];
+    for (int n = 0; n < 800; n++) in[n] = (short)(n * 40);
+    for (int k = 0; k < 100; k++)
+        if (convert(&s, &d, (BYTE *)in, sizeof in, out, sizeof out, 0, NULL) != 800) InterlockedIncrement(&thread_fail);
+    return 0;
+}
+
+int main(void)
+{
+    test_open();
+    test_size_and_headers();
+    test_g711();
+    test_ima();
+    test_msadpcm();
+    test_pcm();
+    test_suggest();
+    test_metrics_and_details();
+    HANDLE t[4];
+    for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    WaitForMultipleObjects(4, t, TRUE, 30000);
+    for (int i = 0; i < 4; i++) CloseHandle(t[i]);
+    CHECK(thread_fail == 0);
+    printf(fails ? "MSACM FAILED (%d)\n" : "MSACM OK\n", fails);
+    return fails != 0;
+}

@@ -491,6 +491,148 @@ static void test_mixer(void)
     CHECK(mixerClose(mix) == MMSYSERR_NOERROR);
 }
 
+/* ---- compressed formats through the mapper: A-law/u-law, IMA ADPCM, Microsoft ADPCM ---- */
+static volatile LONG codec_done;
+static void CALLBACK codec_cb(HWAVEOUT h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    (void)h; (void)inst; (void)p1; (void)p2;
+    if (msg == WOM_DONE) InterlockedIncrement(&codec_done);
+}
+/* plays one header through a fresh device; returns the milliseconds until WOM_DONE (or -1) and the samples played */
+static int play_codec(const WAVEFORMATEX *f, BYTE *data, DWORD len, DWORD hdr_flags, DWORD loops, DWORD *samples)
+{
+    HWAVEOUT h;
+    codec_done = 0;
+    if (waveOutOpen(&h, WAVE_MAPPER, f, (DWORD_PTR)codec_cb, 0, CALLBACK_FUNCTION)) return -2;
+    WAVEHDR hd;
+    memset(&hd, 0, sizeof hd);
+    hd.lpData = (LPSTR)data; hd.dwBufferLength = len; hd.dwFlags = hdr_flags; hd.dwLoops = loops;
+    waveOutPrepareHeader(h, &hd, sizeof hd);
+    DWORD t0 = GetTickCount();
+    waveOutWrite(h, &hd, sizeof hd);
+    while (!codec_done && GetTickCount() - t0 < 5000) Sleep(5);
+    int ms = codec_done ? (int)(GetTickCount() - t0) : -1;
+    MMTIME t = { TIME_SAMPLES };
+    waveOutGetPosition(h, &t, sizeof t);
+    *samples = t.u.sample;
+    waveOutUnprepareHeader(h, &hd, sizeof hd);
+    waveOutClose(h);
+    return ms;
+}
+static void test_codecs(void)
+{
+    WAVEFORMATEX mu = { WAVE_FORMAT_MULAW, 1, 8000, 8000, 1, 8, 0 }, al = { WAVE_FORMAT_ALAW, 2, 8000, 16000, 2, 8, 0 };
+    IMAADPCMWAVEFORMAT ima;
+    memset(&ima, 0, sizeof ima);
+    ima.wfx.wFormatTag = WAVE_FORMAT_IMA_ADPCM; ima.wfx.nChannels = 1; ima.wfx.nSamplesPerSec = 8000; ima.wfx.nBlockAlign = 256;
+    ima.wfx.wBitsPerSample = 4; ima.wfx.cbSize = 2; ima.wSamplesPerBlock = 505; ima.wfx.nAvgBytesPerSec = 8000 * 256 / 505;
+    struct { union { ADPCMWAVEFORMAT f; BYTE raw[64]; }; } msa;
+    static const short coef[14] = { 256, 0, 512, -256, 0, 0, 192, 64, 240, 0, 460, -208, 392, -232 };
+    memset(&msa, 0, sizeof msa);
+    msa.f.wfx.wFormatTag = WAVE_FORMAT_ADPCM; msa.f.wfx.nChannels = 1; msa.f.wfx.nSamplesPerSec = 8000; msa.f.wfx.nBlockAlign = 256;
+    msa.f.wfx.wBitsPerSample = 4; msa.f.wfx.cbSize = 32; msa.f.wSamplesPerBlock = 500; msa.f.wNumCoef = 7; msa.f.wfx.nAvgBytesPerSec = 8000 * 256 / 500;
+    memcpy(msa.raw + 22, coef, sizeof coef);   /* aCoef[] (declared with one element) at offset 22 */
+    HWAVEOUT h;
+    /* the mapper takes them; a direct open does not */
+    CHECK(waveOutOpen(NULL, WAVE_MAPPER, &mu, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_NOERROR);
+    CHECK(waveOutOpen(NULL, 0, &mu, 0, 0, WAVE_FORMAT_QUERY | WAVE_MAPPED) == MMSYSERR_NOERROR);
+    CHECK(waveOutOpen(&h, 0, &mu, 0, 0, WAVE_FORMAT_DIRECT) == WAVERR_BADFORMAT);
+    CHECK(waveOutOpen(NULL, WAVE_MAPPER, &ima.wfx, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_NOERROR);
+    CHECK(waveOutOpen(NULL, WAVE_MAPPER, &msa.f.wfx, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_NOERROR);
+    {   /* inconsistent compressed formats */
+        IMAADPCMWAVEFORMAT bad = ima;
+        bad.wSamplesPerBlock = 504;
+        CHECK(waveOutOpen(NULL, WAVE_MAPPER, &bad.wfx, 0, 0, WAVE_FORMAT_QUERY) == WAVERR_BADFORMAT);
+        WAVEFORMATEX m2 = mu;
+        m2.nBlockAlign = 2;
+        CHECK(waveOutOpen(NULL, WAVE_MAPPER, &m2, 0, 0, WAVE_FORMAT_QUERY) == WAVERR_BADFORMAT);
+        m2 = mu; m2.wBitsPerSample = 16;
+        CHECK(waveOutOpen(NULL, WAVE_MAPPER, &m2, 0, 0, WAVE_FORMAT_QUERY) == WAVERR_BADFORMAT);
+    }
+    /* playback takes real time and positions count the format's own frames */
+    static BYTE ulaw[3200], alaw[3200 * 2], adpcm[256 * 4 + 100];
+    for (int i = 0; i < 3200; i++) ulaw[i] = (BYTE)(i * 7);
+    memset(alaw, 0xD5, sizeof alaw);
+    for (int b = 0; b < 4; b++) { memset(adpcm + 256 * b, 0x17, 256); adpcm[256 * b + 2] = 0; adpcm[256 * b + 3] = 0; }
+    memset(adpcm + 1024, 0x17, 100); adpcm[1026] = 0; adpcm[1027] = 0;
+    DWORD samples = 0;
+    int ms = play_codec(&mu, ulaw, sizeof ulaw, 0, 0, &samples);            /* 400 ms */
+    CHECK(ms >= 300 && ms < 2000 && samples == 3200);
+    ms = play_codec(&al, alaw, sizeof alaw, 0, 0, &samples);                /* stereo, 400 ms */
+    CHECK(ms >= 300 && ms < 2000 && samples == 3200);
+    ms = play_codec(&ima.wfx, adpcm, 1024, 0, 0, &samples);                 /* 4 blocks: 2020 frames, 252 ms */
+    CHECK(ms >= 180 && ms < 2000 && samples == 2020);
+    ms = play_codec(&ima.wfx, adpcm, 1024 + 100, 0, 0, &samples);           /* and a partial block: 1 + 96 / 4 * 8 frames more */
+    CHECK(ms >= 180 && ms < 2000 && samples == 2020 + 193);
+    ms = play_codec(&msa.f.wfx, adpcm, 512, 0, 0, &samples);                /* 2 blocks: 1000 frames */
+    CHECK(ms >= 80 && ms < 2000 && samples == 1000);
+    ms = play_codec(&mu, ulaw, 1600, WHDR_BEGINLOOP | WHDR_ENDLOOP, 3, &samples);   /* 3 x 200 ms */
+    CHECK(ms >= 450 && ms < 2500 && samples == 4800);
+    {   /* reset in the middle of a block, then play again from the start */
+        HWAVEOUT hw;
+        codec_done = 0;
+        CHECK(waveOutOpen(&hw, WAVE_MAPPER, &ima.wfx, (DWORD_PTR)codec_cb, 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR);
+        WAVEHDR hd;
+        memset(&hd, 0, sizeof hd);
+        hd.lpData = (LPSTR)adpcm; hd.dwBufferLength = 1024;
+        waveOutPrepareHeader(hw, &hd, sizeof hd);
+        waveOutWrite(hw, &hd, sizeof hd);
+        Sleep(60);
+        CHECK(waveOutReset(hw) == MMSYSERR_NOERROR && codec_done == 1);
+        MMTIME t = { TIME_SAMPLES };
+        CHECK(waveOutGetPosition(hw, &t, sizeof t) == MMSYSERR_NOERROR && t.u.sample == 0);
+        codec_done = 0;
+        waveOutWrite(hw, &hd, sizeof hd);
+        DWORD t0 = GetTickCount();
+        while (!codec_done && GetTickCount() - t0 < 5000) Sleep(5);
+        t.wType = TIME_SAMPLES;
+        CHECK(codec_done == 1 && waveOutGetPosition(hw, &t, sizeof t) == MMSYSERR_NOERROR && t.u.sample == 2020);
+        t.wType = TIME_BYTES;   /* the format's bytes: frames at its average byte rate */
+        CHECK(waveOutGetPosition(hw, &t, sizeof t) == MMSYSERR_NOERROR && t.u.cb == 2020 * ima.wfx.nAvgBytesPerSec / 8000);
+        waveOutUnprepareHeader(hw, &hd, sizeof hd);
+        waveOutClose(hw);
+    }
+    /* recording: A-law/u-law through the mapper, ADPCM not */
+    if (waveInGetNumDevs()) {
+        CHECK(waveInOpen(NULL, WAVE_MAPPER, &mu, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_NOERROR);
+        CHECK(waveInOpen(NULL, WAVE_MAPPER, &mu, 0, 0, WAVE_FORMAT_QUERY | WAVE_FORMAT_DIRECT) == WAVERR_BADFORMAT);
+        CHECK(waveInOpen(NULL, WAVE_MAPPER, &ima.wfx, 0, 0, WAVE_FORMAT_QUERY) == WAVERR_BADFORMAT);
+    }
+}
+
+/* waveIn into A-law: the runner's 1 kHz tone comes through the encoder */
+static void test_wavein_alaw(void)
+{
+    UINT n = waveInGetNumDevs(), dev = (UINT)-1;
+    WAVEINCAPSW ic;
+    for (UINT i = 0; i < n; i++)
+        if (waveInGetDevCapsW(i, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcscmp(ic.szPname, L"TitaniaTestMic")) dev = i;
+    if (dev == (UINT)-1) return;
+    WAVEFORMATEX al = { WAVE_FORMAT_ALAW, 1, 16000, 16000, 1, 8, 0 };
+    HWAVEIN h;
+    CHECK(waveInOpen(&h, dev, &al, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR);
+    static BYTE rec[2][1600];
+    WAVEHDR hd[2];
+    memset(hd, 0, sizeof hd);
+    for (int i = 0; i < 2; i++) { hd[i].lpData = (LPSTR)rec[i]; hd[i].dwBufferLength = sizeof rec[i]; waveInPrepareHeader(h, &hd[i], sizeof hd[i]); waveInAddBuffer(h, &hd[i], sizeof hd[i]); }
+    waveInStart(h);
+    DWORD t0 = GetTickCount();
+    while (!(hd[1].dwFlags & WHDR_DONE) && GetTickCount() - t0 < 3000) Sleep(10);
+    CHECK((hd[1].dwFlags & WHDR_DONE) && hd[1].dwBytesRecorded == sizeof rec[1]);
+    static short lin[1600];
+    for (int i = 0; i < 1600; i++) {   /* G.711 A-law decoding */
+        int a = rec[1][i] ^ 0x55, seg = (a >> 4) & 7, t = ((a & 15) << 4) + (seg ? 0x108 : 8);
+        if (seg > 1) t <<= seg - 1;
+        lin[i] = (short)(a & 0x80 ? t : -t);
+    }
+    double r = tone_ratio16(lin, 1600, 1000.0, 16000.0);
+    printf("waveIn A-law: 1 kHz energy ratio %.2f\n", r);
+    CHECK(r > 0.8);
+    waveInReset(h);
+    for (int i = 0; i < 2; i++) waveInUnprepareHeader(h, &hd[i], sizeof hd[i]);
+    waveInClose(h);
+}
+
 int main(void)
 {
     static BYTE pcm[8000 * 2];                              /* 2 s of 8 kHz 8-bit mono */
@@ -627,7 +769,7 @@ int main(void)
     }
 
     /* ---- waveIn: the test source, or no capture devices without a server ---- */
-    if (devices_mode) test_wavein();
+    if (devices_mode) { test_wavein(); test_wavein_alaw(); }
     else {
         HWAVEIN wi = (HWAVEIN)1; WAVEINCAPSW ic; WAVEHDR hd = { 0 };
         CHECK(waveInGetNumDevs() == 0);
@@ -702,6 +844,7 @@ int main(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_extensible();
     test_mixer();
+    test_codecs();
     /* timeGetDevCaps: NULL or a short size is TIMERR_NOCANDO (bug: NULL crashed) */
     TIMECAPS tc = { 0 };
     CHECK(timeGetDevCaps(&tc, sizeof tc) == MMSYSERR_NOERROR && tc.wPeriodMin == 1 && tc.wPeriodMax >= 1000);

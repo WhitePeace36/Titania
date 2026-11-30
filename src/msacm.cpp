@@ -1,0 +1,719 @@
+/*
+ * msacm32: the Audio Compression Manager with the codecs Windows ships built in.
+ *
+ * Codecs (acm.h): CCITT G.711 A-law and u-law (msg711: both directions, also A-law <-> u-law),
+ * IMA ADPCM (imaadp32: both directions), Microsoft ADPCM (msadp32: decoding) and the PCM converter
+ * (8/16 bits, mono/stereo, any sample rates). They are written from the ITU, IMA and Microsoft
+ * format descriptions; Wine's Windows-verified dlls/msacm32/tests/msacm.c pins the observable
+ * behaviour (PCM rate conversion picks source frames exactly as Windows does).
+ *
+ * Streams are synchronous (ACM_STREAMOPENF_ASYNC and filters are ACMERR_NOTPOSSIBLE, as for the
+ * built-in drivers). There are no installable drivers: HACMDRIVER/HACMDRIVERID arguments other
+ * than NULL are invalid handles. winmm's wave mapper decodes with the same code (winmm_wave.cpp).
+ */
+#include "acm.h"
+#include <mutex>
+#include <set>
+#include <vector>
+
+namespace tt_acm {
+
+#pragma pack(push, 1)
+struct WFX { WORD tag, ch; DWORD rate, avg; WORD align, bits, cb; };
+#pragma pack(pop)
+
+DWORD format_size(WORD tag, WORD ncoef)
+{
+    switch (tag) {
+    case TAG_PCM: return 16;
+    case TAG_IMA: return 20;
+    case TAG_MSADPCM: return 18 + 4 + 4u * ncoef;
+    default: return 18;
+    }
+}
+
+bool parse(const void *p, Format *f)
+{
+    if (!p) return false;
+    WFX w;
+    memcpy(&w, p, sizeof w - 2);   /* PCMWAVEFORMAT has no cbSize */
+    *f = Format();
+    f->tag = w.tag; f->channels = w.ch; f->rate = w.rate; f->avg = w.avg; f->align = w.align; f->bits = w.bits;
+    if (!w.ch || !w.rate) return false;
+    switch (w.tag) {
+    case TAG_PCM:
+        if (!w.bits || w.bits % 8 || w.bits > 32 || w.align != w.ch * w.bits / 8) return false;
+        return true;
+    case TAG_ALAW: case TAG_MULAW:
+        return w.bits == 8 && w.ch <= 2 && w.align == w.ch;
+    case TAG_IMA: {
+        memcpy(&w, p, sizeof w);
+        if (w.bits != 4 || w.ch > 2 || w.cb < 2 || w.align <= 4 * w.ch || (w.align - 4 * w.ch) % (4 * w.ch)) return false;
+        memcpy(&f->spb, (const BYTE *)p + 18, 2);
+        return f->spb == (w.align - 4 * w.ch) * 8 / (4 * w.ch) + 1;
+    }
+    case TAG_MSADPCM: {
+        memcpy(&w, p, sizeof w);
+        if (w.bits != 4 || w.ch > 2 || w.cb < 4 || w.align <= 7 * w.ch) return false;
+        memcpy(&f->spb, (const BYTE *)p + 18, 2);
+        memcpy(&f->ncoef, (const BYTE *)p + 20, 2);
+        if (!f->ncoef || f->ncoef > 32 || w.cb < 4 + 4 * f->ncoef) return false;
+        memcpy(f->coef, (const BYTE *)p + 22, 4u * f->ncoef);
+        return f->spb == (w.align - 7 * w.ch) * 2 / w.ch + 2;
+    }
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ G.711 (ITU-T G.711) */
+
+int16_t alaw_to_linear(BYTE a)
+{
+    a ^= 0x55;
+    int seg = (a >> 4) & 7, t = (a & 0x0F) << 4;
+    t += seg ? 0x108 : 8;
+    if (seg > 1) t <<= seg - 1;
+    return (int16_t)(a & 0x80 ? t : -t);
+}
+int16_t ulaw_to_linear(BYTE u)
+{
+    u = ~u;
+    int t = (((u & 0x0F) << 3) + 0x84) << ((u >> 4) & 7);
+    return (int16_t)(u & 0x80 ? 0x84 - t : t - 0x84);
+}
+BYTE linear_to_alaw(int16_t s)
+{
+    int v = s >> 3, mask;   /* 13 bits */
+    if (v >= 0) mask = 0xD5; else { mask = 0x55; v = -v - 1; }
+    static const int seg_end[8] = { 0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF };
+    int seg = 0;
+    while (seg < 8 && v > seg_end[seg]) seg++;
+    if (seg >= 8) return (BYTE)(0x7F ^ mask);
+    int a = seg << 4;
+    a |= seg < 2 ? (v >> 1) & 0x0F : (v >> seg) & 0x0F;
+    return (BYTE)(a ^ mask);
+}
+BYTE linear_to_ulaw(int16_t s)
+{
+    int v = s >> 2, mask;   /* 14 bits */
+    if (v < 0) { v = -v; mask = 0x7F; } else mask = 0xFF;
+    if (v > 8159) v = 8159;
+    v += 0x21;
+    static const int seg_end[8] = { 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF, 0x1FFF };
+    int seg = 0;
+    while (seg < 8 && v > seg_end[seg]) seg++;
+    if (seg >= 8) return (BYTE)(0x7F ^ mask);
+    return (BYTE)(((seg << 4) | ((v >> (seg + 1)) & 0x0F)) ^ mask);
+}
+
+/* ------------------------------------------------------------------ IMA ADPCM (IMA/DVI, Microsoft block layout) */
+
+const int16_t ima_steps[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060,
+    1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484,
+    7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767 };
+const int ima_index_step[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
+
+int clamp16(int v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : v; }
+int ima_nibble(int &pred, int &idx, int n)
+{
+    int step = ima_steps[idx], diff = step >> 3;
+    if (n & 1) diff += step >> 2;
+    if (n & 2) diff += step >> 1;
+    if (n & 4) diff += step;
+    pred = clamp16(n & 8 ? pred - diff : pred + diff);
+    idx += ima_index_step[n & 7];
+    idx = idx < 0 ? 0 : idx > 88 ? 88 : idx;
+    return pred;
+}
+/* the nibble that best matches the next sample (the decoder's own arithmetic) */
+int ima_encode_nibble(int &pred, int &idx, int sample)
+{
+    int step = ima_steps[idx], diff = sample - pred, n = 0;
+    if (diff < 0) { n = 8; diff = -diff; }
+    if (diff >= step) { n |= 4; diff -= step; }
+    step >>= 1;
+    if (diff >= step) { n |= 2; diff -= step; }
+    step >>= 1;
+    if (diff >= step) n |= 1;
+    ima_nibble(pred, idx, n);
+    return n;
+}
+/* one block: a header per channel (first sample, step index), then 8-sample groups per channel */
+DWORD ima_decode(const Format &f, const BYTE *src, DWORD bytes, int16_t *out)
+{
+    unsigned ch = f.channels;
+    if (bytes > f.align) bytes = f.align;
+    if (bytes < 4 * ch) return 0;
+    int pred[2], idx[2];
+    for (unsigned c = 0; c < ch; c++) {
+        pred[c] = (int16_t)(src[4 * c] | src[4 * c + 1] << 8);
+        idx[c] = src[4 * c + 2] > 88 ? 88 : src[4 * c + 2];
+        out[c] = (int16_t)pred[c];
+    }
+    DWORD groups = (bytes - 4 * ch) / (4 * ch), frames = 1;
+    const BYTE *p = src + 4 * ch;
+    for (DWORD g = 0; g < groups; g++, frames += 8)
+        for (unsigned c = 0; c < ch; c++)
+            for (int i = 0; i < 4; i++) {
+                BYTE b = *p++;
+                out[(frames + 2 * i) * ch + c] = (int16_t)ima_nibble(pred[c], idx[c], b & 0x0F);
+                out[(frames + 2 * i + 1) * ch + c] = (int16_t)ima_nibble(pred[c], idx[c], b >> 4);
+            }
+    return frames;
+}
+/* one block from f.spb frames; pred/idx carry the encoder's state from block to block */
+void ima_encode(const Format &f, const int16_t *in, BYTE *dst, int *pred, int *idx)
+{
+    unsigned ch = f.channels;
+    for (unsigned c = 0; c < ch; c++) {
+        pred[c] = in[c];
+        dst[4 * c] = (BYTE)(in[c] & 0xFF); dst[4 * c + 1] = (BYTE)((uint16_t)in[c] >> 8);
+        dst[4 * c + 2] = (BYTE)idx[c]; dst[4 * c + 3] = 0;
+    }
+    BYTE *p = dst + 4 * ch;
+    for (DWORD fr = 1; fr + 8 <= f.spb; fr += 8)
+        for (unsigned c = 0; c < ch; c++)
+            for (int i = 0; i < 4; i++) {
+                int lo = ima_encode_nibble(pred[c], idx[c], in[(fr + 2 * i) * ch + c]);
+                int hi = ima_encode_nibble(pred[c], idx[c], in[(fr + 2 * i + 1) * ch + c]);
+                *p++ = (BYTE)(lo | hi << 4);
+            }
+}
+
+/* ------------------------------------------------------------------ Microsoft ADPCM */
+
+const int ms_adapt[16] = { 230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230 };
+
+/* one block: per channel predictor index, delta, two history samples (oldest is played first),
+ * then nibbles, high nibble first, channels interleaved */
+DWORD msadpcm_decode(const Format &f, const BYTE *src, DWORD bytes, int16_t *out)
+{
+    unsigned ch = f.channels;
+    if (bytes > f.align) bytes = f.align;
+    if (bytes < 7 * ch) return 0;
+    int c1[2], c2[2], delta[2], s1[2], s2[2];
+    auto rd16 = [&](unsigned off) { return (int)(int16_t)(src[off] | src[off + 1] << 8); };
+    for (unsigned c = 0; c < ch; c++) {
+        unsigned pi = src[c] < f.ncoef ? src[c] : 0;
+        c1[c] = f.coef[2 * pi]; c2[c] = f.coef[2 * pi + 1];
+        delta[c] = rd16(ch + 2 * c);
+        s1[c] = rd16(3 * ch + 2 * c);
+        s2[c] = rd16(5 * ch + 2 * c);
+        out[c] = (int16_t)s2[c];
+        out[ch + c] = (int16_t)s1[c];
+    }
+    DWORD n = (bytes - 7 * ch) * 2, k = 2 * ch;
+    const BYTE *p = src + 7 * ch;
+    for (DWORD i = 0; i < n; i++) {
+        unsigned c = i % ch;
+        int nib = i & 1 ? p[i / 2] & 0x0F : p[i / 2] >> 4;
+        int sn = nib & 8 ? nib - 16 : nib;
+        int pred = clamp16((s1[c] * c1[c] + s2[c] * c2[c]) / 256 + sn * delta[c]);
+        s2[c] = s1[c]; s1[c] = pred;
+        delta[c] = ms_adapt[nib] * delta[c] / 256;
+        if (delta[c] < 16) delta[c] = 16;
+        out[k++] = (int16_t)pred;
+    }
+    return k / ch;
+}
+
+DWORD decode(const Format &f, const BYTE *src, DWORD bytes, int16_t *out)
+{
+    switch (f.tag) {
+    case TAG_ALAW: for (DWORD i = 0; i < bytes / f.align * f.align; i++) out[i] = alaw_to_linear(src[i]); return bytes / f.align;
+    case TAG_MULAW: for (DWORD i = 0; i < bytes / f.align * f.align; i++) out[i] = ulaw_to_linear(src[i]); return bytes / f.align;
+    case TAG_IMA: return ima_decode(f, src, bytes, out);
+    case TAG_MSADPCM: return msadpcm_decode(f, src, bytes, out);
+    }
+    return 0;
+}
+
+}   // namespace tt_acm
+
+/* ================================================================== msacm32 API */
+
+using namespace tt_acm;
+
+namespace {
+
+template <class F> F api_fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; };
+typedef UINT MMRESULT;
+constexpr MMRESULT MMSYSERR_NOERROR = 0, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6, MMSYSERR_NOMEM = 7, MMSYSERR_NOTSUPPORTED = 8,
+    MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11, ACMERR_NOTPOSSIBLE = 512, ACMERR_BUSY = 513, ACMERR_UNPREPARED = 514;
+constexpr DWORD STATUS_DONE = 0x10000, STATUS_PREPARED = 0x20000, STATUS_INQUEUE = 0x100000;
+constexpr DWORD OPEN_QUERY = 1, OPEN_ASYNC = 2, OPEN_NONREALTIME = 4, CALLBACK_TYPEMASK = 0x70000;
+constexpr DWORD CONVERT_BLOCKALIGN = 4, CONVERT_START = 0x10, CONVERT_END = 0x20;
+constexpr DWORD MAX_FORMAT_SIZE = 50;   /* Microsoft ADPCM's WAVEFORMATEX with its 7 coefficients */
+
+#pragma pack(push, 1)
+struct ACMSTREAMHEADER_ {
+    DWORD cbStruct, fdwStatus; DWORD_PTR dwUser; BYTE *pbSrc; DWORD cbSrcLength, cbSrcLengthUsed; DWORD_PTR dwSrcUser;
+    BYTE *pbDst; DWORD cbDstLength, cbDstLengthUsed; DWORD_PTR dwDstUser; DWORD dwReservedDriver[sizeof(void *) == 8 ? 15 : 10];
+};
+struct ACMFORMATTAGDETAILSW_ { DWORD cbStruct, dwFormatTagIndex, dwFormatTag, cbFormatSize, fdwSupport, cStandardFormats; WCHAR szFormatTag[48]; };
+struct ACMFORMATTAGDETAILSA_ { DWORD cbStruct, dwFormatTagIndex, dwFormatTag, cbFormatSize, fdwSupport, cStandardFormats; char szFormatTag[48]; };
+struct ACMFORMATDETAILSW_ { DWORD cbStruct, dwFormatIndex, dwFormatTag, fdwSupport; void *pwfx; DWORD cbwfx; WCHAR szFormat[128]; };
+struct ACMFORMATDETAILSA_ { DWORD cbStruct, dwFormatIndex, dwFormatTag, fdwSupport; void *pwfx; DWORD cbwfx; char szFormat[128]; };
+#pragma pack(pop)
+static_assert(sizeof(ACMSTREAMHEADER_) == (sizeof(void *) == 8 ? 124 : 84));
+
+enum Kind { K_PCM, K_DECODE, K_ENCODE, K_XCODE };
+struct Stream {
+    uint32_t magic = 0x4143534D;   /* 'ACSM' */
+    Format src, dst;
+    Kind kind = K_PCM;
+    /* PCM rate conversion: output frames made and input frames consumed since the start */
+    uint64_t out_pos = 0, in_pos = 0;
+    int ima_pred[2] = {}, ima_idx[2] = {};
+    std::vector<int16_t> tmp;
+};
+std::mutex lock;
+std::set<Stream *> streams;
+Stream *stream_of(HANDLE h)
+{
+    std::lock_guard<std::mutex> l(lock);
+    return streams.count((Stream *)h) ? (Stream *)h : nullptr;
+}
+
+bool pcm16_or_8(const Format &f) { return f.tag == TAG_PCM && (f.bits == 8 || f.bits == 16) && f.channels <= 2; }
+/* which conversion the built-in drivers make between two formats; false: none */
+bool pick(const Format &s, const Format &d, Kind *k)
+{
+    if (s.tag == TAG_PCM && d.tag == TAG_PCM) { *k = K_PCM; return pcm16_or_8(s) && pcm16_or_8(d); }
+    if (s.rate != d.rate || s.channels != d.channels) return false;   /* codecs never resample or remix */
+    if (decodable(s) && d.tag == TAG_PCM) { *k = K_DECODE; return pcm16_or_8(d); }
+    if (s.tag == TAG_PCM && (d.tag == TAG_ALAW || d.tag == TAG_MULAW || d.tag == TAG_IMA)) { *k = K_ENCODE; return pcm16_or_8(s); }
+    if ((s.tag == TAG_ALAW && d.tag == TAG_MULAW) || (s.tag == TAG_MULAW && d.tag == TAG_ALAW)) { *k = K_XCODE; return true; }
+    return false;   /* Microsoft ADPCM encoding is not available */
+}
+
+int read_sample(const BYTE *p, WORD bits) { return bits == 8 ? (*p - 128) << 8 : (int16_t)(p[0] | p[1] << 8); }
+void write_sample(BYTE *p, WORD bits, int v)
+{
+    v = clamp16(v);
+    if (bits == 8) *p = (BYTE)((v >> 8) + 128);
+    else { p[0] = (BYTE)v; p[1] = (BYTE)(v >> 8); }
+}
+/* one destination frame from one source frame: 2 -> 1 channels adds, 1 -> 2 doubles */
+void convert_frame(const Format &s, const Format &d, const BYTE *in, BYTE *out)
+{
+    int l = read_sample(in, s.bits), r = s.channels == 2 ? read_sample(in + s.bits / 8, s.bits) : l;
+    if (d.channels == 1) write_sample(out, d.bits, s.channels == 2 ? l + r : l);
+    else { write_sample(out, d.bits, l); write_sample(out + d.bits / 8, d.bits, r); }
+}
+/* the source frame of output frame o (Windows' choice: downsampling takes the frame under the
+ * middle of the output period, upsampling the nearest one, halves rounding down) */
+uint64_t source_frame(uint64_t o, DWORD s, DWORD d)
+{
+    if (s == d) return o;
+    if (s > d) return ((2 * o + 1) * s) / (2 * d);
+    uint64_t num = 2 * o * s;   /* round half down: ceil((2os - d) / 2d) */
+    return num <= d ? 0 : (num - d + 2 * d - 1) / (2 * d);
+}
+
+MMRESULT stream_size(const Stream *st, DWORD in, DWORD *out, bool from_source)
+{
+    const Format &s = st->src, &d = st->dst;
+    uint64_t r = 0;
+    switch (st->kind) {
+    case K_PCM: {
+        const Format &a = from_source ? s : d, &b = from_source ? d : s;
+        uint64_t frames = in / a.align;
+        if (!frames) return ACMERR_NOTPOSSIBLE;
+        r = (frames * b.rate + a.rate - 1) / a.rate * b.align;
+        break;
+    }
+    case K_DECODE: case K_ENCODE: case K_XCODE: {
+        const Format &a = from_source ? s : d, &b = from_source ? d : s;
+        bool a_block = a.tag == TAG_IMA || a.tag == TAG_MSADPCM, b_block = b.tag == TAG_IMA || b.tag == TAG_MSADPCM;
+        if (in < a.align) return ACMERR_NOTPOSSIBLE;
+        uint64_t frames = a_block ? (uint64_t)(in + a.align - 1) / a.align * a.spb : in / a.align;
+        if (b_block) { frames /= b.spb; if (!frames) return ACMERR_NOTPOSSIBLE; r = frames * b.align; }
+        else r = frames * b.align;
+        break;
+    }
+    }
+    if (r > 0xFFFFFFFFu) return ACMERR_NOTPOSSIBLE;
+    *out = (DWORD)r;
+    return MMSYSERR_NOERROR;
+}
+
+/* the conversion itself: sets the used lengths */
+void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
+{
+    const Format &s = st->src, &d = st->dst;
+    DWORD src_len = h->cbSrcLength, dst_len = h->cbDstLength, used = 0, made = 0;
+    if (flags & CONVERT_START) { st->out_pos = st->in_pos = 0; for (int c = 0; c < 2; c++) st->ima_pred[c] = st->ima_idx[c] = 0; }
+    switch (st->kind) {
+    case K_PCM: {
+        uint64_t frames = src_len / s.align, base = st->in_pos;
+        for (;;) {
+            uint64_t i = source_frame(st->out_pos, s.rate, d.rate);
+            if (i >= base + frames) break;   /* all source frames used */
+            if (made + d.align > dst_len) { frames = i - base; break; }   /* full: the frames still needed stay unused */
+            convert_frame(s, d, h->pbSrc + (i - base) * s.align, h->pbDst + made);
+            made += d.align;
+            st->out_pos++;
+        }
+        used = (DWORD)(frames * s.align);
+        st->in_pos = base + frames;
+        break;
+    }
+    case K_DECODE: {
+        bool block = s.tag == TAG_IMA || s.tag == TAG_MSADPCM;
+        DWORD unit = block ? s.align : s.align * 4096;
+        st->tmp.resize((size_t)(block ? s.spb : 4096) * s.channels);
+        while (used < src_len && made < dst_len) {
+            DWORD n = src_len - used < unit ? src_len - used : unit;
+            if (!block && n / s.align > (dst_len - made) / d.align) n = (dst_len - made) / d.align * s.align;   /* G.711: what fits */
+            if (block && n < s.align && ((flags & CONVERT_BLOCKALIGN) || n < min_unit(s))) break;   /* a partial block */
+            if (!block && n < s.align) break;
+            DWORD fr = decode(s, h->pbSrc + used, n, st->tmp.data());
+            if (!fr) break;
+            /* a block whose output was started is used up, even when the rest does not fit (Windows) */
+            used += block ? n : fr * s.align;
+            for (DWORD i = 0; i < fr * s.channels && made + d.bits / 8 <= dst_len; i++, made += d.bits / 8) write_sample(h->pbDst + made, d.bits, st->tmp[i]);
+            made -= made % d.align;
+        }
+        break;
+    }
+    case K_ENCODE: {
+        if (d.tag == TAG_IMA) {
+            DWORD in_block = (DWORD)d.spb * s.align;
+            st->tmp.resize((size_t)d.spb * d.channels);
+            while (src_len - used >= in_block && dst_len - made >= d.align) {
+                for (DWORD i = 0; i < (DWORD)d.spb * d.channels; i++) st->tmp[i] = (int16_t)read_sample(h->pbSrc + used + i * (s.bits / 8), s.bits);
+                ima_encode(d, st->tmp.data(), h->pbDst + made, st->ima_pred, st->ima_idx);
+                used += in_block; made += d.align;
+            }
+        } else {
+            DWORD n = src_len / s.align, room = dst_len / d.align;
+            if (n > room) n = room;
+            for (DWORD i = 0; i < n * s.channels; i++) {
+                int16_t v = (int16_t)read_sample(h->pbSrc + i * (s.bits / 8), s.bits);
+                h->pbDst[i] = d.tag == TAG_ALAW ? linear_to_alaw(v) : linear_to_ulaw(v);
+            }
+            used = n * s.align; made = n * d.align;
+        }
+        break;
+    }
+    case K_XCODE: {
+        DWORD n = src_len < dst_len ? src_len : dst_len;
+        for (DWORD i = 0; i < n; i++)
+            h->pbDst[i] = s.tag == TAG_ALAW ? linear_to_ulaw(alaw_to_linear(h->pbSrc[i])) : linear_to_alaw(ulaw_to_linear(h->pbSrc[i]));
+        used = made = n / s.align * s.align;
+        break;
+    }
+    }
+    h->cbSrcLengthUsed = used;
+    h->cbDstLengthUsed = made;
+}
+
+/* the format tags the built-in drivers know, in the order Windows lists them */
+struct TagInfo { WORD tag; const char *name; DWORD support; };
+const TagInfo tags[] = {
+    { TAG_PCM, "PCM", 2 /* CONVERTER */ }, { TAG_MSADPCM, "Microsoft ADPCM", 1 /* CODEC */ }, { TAG_IMA, "IMA ADPCM", 1 },
+    { TAG_ALAW, "CCITT A-Law", 1 }, { TAG_MULAW, "CCITT u-Law", 1 },
+};
+const DWORD std_rates[] = { 8000, 11025, 22050, 44100 };
+/* standard formats per tag: rates x channels (x 8/16 bits for PCM) */
+DWORD std_count(WORD tag) { return tag == TAG_PCM ? 16 : 8; }
+const TagInfo *tag_info(WORD tag) { for (const TagInfo &t : tags) if (t.tag == tag) return &t; return nullptr; }
+
+/* builds a format of the tag; returns its size */
+DWORD make_format(WORD tag, WORD ch, DWORD rate, WORD bits, BYTE *out)
+{
+    WFX w = {};
+    w.tag = tag; w.ch = ch; w.rate = rate;
+    BYTE extra[4 + 4 * 7] = {};
+    DWORD size = format_size(tag);
+    switch (tag) {
+    case TAG_PCM: w.bits = bits; w.align = (WORD)(ch * bits / 8); w.avg = rate * w.align; break;
+    case TAG_ALAW: case TAG_MULAW: w.bits = 8; w.align = ch; w.avg = rate * ch; break;
+    case TAG_IMA: {   /* 256 bytes per channel and 11.025 kHz, as imaadp32 suggests */
+        DWORD mult = rate / 11025 ? rate / 11025 : 1;
+        w.bits = 4; w.cb = 2; w.align = (WORD)(256 * ch * mult);
+        WORD spb = (WORD)((w.align - 4 * ch) * 8 / (4 * ch) + 1);
+        memcpy(extra, &spb, 2);
+        w.avg = (DWORD)((uint64_t)rate * w.align / spb);
+        break;
+    }
+    case TAG_MSADPCM: {
+        static const int16_t std_coef[14] = { 256, 0, 512, -256, 0, 0, 192, 64, 240, 0, 460, -208, 392, -232 };
+        DWORD mult = rate / 11025 ? rate / 11025 : 1;
+        w.bits = 4; w.cb = 32; w.align = (WORD)(256 * ch * mult);
+        WORD spb = (WORD)((w.align - 7 * ch) * 2 / ch + 2), n = 7;
+        memcpy(extra, &spb, 2); memcpy(extra + 2, &n, 2); memcpy(extra + 4, std_coef, sizeof std_coef);
+        w.avg = (DWORD)((uint64_t)rate * w.align / spb);
+        break;
+    }
+    }
+    memcpy(out, &w, size < sizeof w ? size : sizeof w);
+    if (size > sizeof w) memcpy(out + sizeof w, extra, size - sizeof w);
+    return size;
+}
+void std_format(WORD tag, DWORD index, BYTE *out)
+{
+    DWORD rate = std_rates[index / (tag == TAG_PCM ? 4 : 2) % 4];
+    WORD ch = (WORD)(index % 2 + 1), bits = tag == TAG_PCM ? (index / 2 % 2 ? 16 : 8) : 0;
+    make_format(tag, ch, rate, bits, out);
+}
+/* "22.050 kHz, 16 Bit, Stereo" */
+void describe(const Format &f, char *out, size_t n)
+{
+    snprintf(out, n, "%u.%03u kHz, %u Bit, %s", (unsigned)(f.rate / 1000), (unsigned)(f.rate % 1000), (unsigned)f.bits, f.channels == 1 ? "Mono" : f.channels == 2 ? "Stereo" : "");
+    if (f.channels > 2) snprintf(out + strlen(out), n - strlen(out), "%u Channels", (unsigned)f.channels);
+}
+void to_w(WCHAR *dst, const char *s, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) dst[i] = (WCHAR)(BYTE)s[i]; dst[i] = 0; }
+
+}   // namespace
+
+static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *wsrc, const void *wdst, const void *filter, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
+{
+    (void)cb; (void)inst;
+    if (phas) *phas = nullptr;
+    if (!wsrc || !wdst) return MMSYSERR_INVALPARAM;
+    if (flags & ~(OPEN_QUERY | OPEN_ASYNC | OPEN_NONREALTIME | CALLBACK_TYPEMASK)) return MMSYSERR_INVALFLAG;
+    if ((flags & CALLBACK_TYPEMASK) && !(flags & OPEN_ASYNC)) return MMSYSERR_INVALFLAG;
+    if (!phas && !(flags & OPEN_QUERY)) return MMSYSERR_INVALPARAM;
+    if (had) return MMSYSERR_INVALHANDLE;   /* no installable drivers to have handles of */
+    Format s, d;
+    Kind k;
+    if (!parse(wsrc, &s) || !parse(wdst, &d) || !pick(s, d, &k)) return ACMERR_NOTPOSSIBLE;
+    if (filter || (flags & OPEN_ASYNC)) return ACMERR_NOTPOSSIBLE;   /* the built-in drivers are synchronous, without filters */
+    if (flags & OPEN_QUERY) return MMSYSERR_NOERROR;
+    Stream *st = new Stream;
+    st->src = s; st->dst = d; st->kind = k;
+    { std::lock_guard<std::mutex> l(lock); streams.insert(st); }
+    *phas = (HANDLE)st;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
+{
+    Stream *st;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        st = streams.count((Stream *)has) ? (Stream *)has : nullptr;
+        if (!st) return MMSYSERR_INVALHANDLE;
+        if (flags) return MMSYSERR_INVALFLAG;
+        streams.erase(st);
+    }
+    delete st;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_acmStreamSize(HANDLE has, DWORD in, DWORD *out, DWORD flags)
+{
+    Stream *st = stream_of(has);
+    if (!st) return MMSYSERR_INVALHANDLE;
+    if (!out) return MMSYSERR_INVALPARAM;
+    if (flags & ~1u) return MMSYSERR_INVALFLAG;
+    *out = 0;
+    return stream_size(st, in, out, !(flags & 1));
+}
+static WINAPI MMRESULT tt_acmStreamReset(HANDLE has, DWORD flags)
+{
+    Stream *st = stream_of(has);
+    if (!st) return MMSYSERR_INVALHANDLE;
+    if (flags) return MMSYSERR_INVALFLAG;
+    return MMSYSERR_NOERROR;   /* synchronous: nothing is pending */
+}
+static WINAPI MMRESULT tt_acmStreamMessage(HANDLE has, UINT msg, LPARAM a, LPARAM b)
+{
+    (void)msg; (void)a; (void)b;
+    return stream_of(has) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+}
+static WINAPI MMRESULT tt_acmStreamPrepareHeader(HANDLE has, ACMSTREAMHEADER_ *h, DWORD flags)
+{
+    Stream *st = stream_of(has);
+    if (!st) return MMSYSERR_INVALHANDLE;
+    if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
+    if (flags) return MMSYSERR_INVALFLAG;
+    if (h->fdwStatus & STATUS_PREPARED) return MMSYSERR_NOERROR;
+    if (!h->pbSrc || !h->pbDst || !h->cbSrcLength) return MMSYSERR_INVALPARAM;
+    DWORD need;
+    if (MMRESULT r = stream_size(st, h->cbSrcLength, &need, true)) return r;
+    if (sizeof(void *) == 8) {   /* 64-bit Windows checks the destination is writable (Wine's test: a length of -4 fails there) */
+        MBI_ mbi;
+        auto vq = api_fn<SIZE_T (WINAPI *)(const void *, MBI_ *, SIZE_T)>("kernel32", "VirtualQuery");
+        for (BYTE *p = h->pbDst, *end = h->pbDst + h->cbDstLength; p < end; ) {
+            if (!vq(p, &mbi, sizeof mbi) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xCC /* RW, WC, ERW, EWC */)) return MMSYSERR_INVALPARAM;
+            p = (BYTE *)mbi.BaseAddress + mbi.RegionSize;
+        }
+    }
+    h->fdwStatus = (h->fdwStatus & STATUS_DONE) | STATUS_PREPARED;
+    h->dwReservedDriver[0] = h->cbSrcLength;   /* what was prepared */
+    h->dwReservedDriver[1] = h->cbDstLength;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_acmStreamUnprepareHeader(HANDLE has, ACMSTREAMHEADER_ *h, DWORD flags)
+{
+    Stream *st = stream_of(has);
+    if (!st) return MMSYSERR_INVALHANDLE;
+    if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
+    if (flags) return MMSYSERR_INVALFLAG;
+    if (!(h->fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
+    if (h->fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
+    h->fdwStatus &= ~STATUS_PREPARED;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWORD flags)
+{
+    Stream *st = stream_of(has);
+    if (!st) return MMSYSERR_INVALHANDLE;
+    if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
+    if (flags & ~(CONVERT_BLOCKALIGN | CONVERT_START | CONVERT_END)) return MMSYSERR_INVALFLAG;
+    if (!(h->fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
+    if (h->fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
+    if (h->cbSrcLength > h->dwReservedDriver[0] || h->cbDstLength > h->dwReservedDriver[1]) return MMSYSERR_INVALPARAM;   /* grown since prepared */
+    h->fdwStatus &= ~STATUS_DONE;
+    convert(st, h, flags);
+    h->fdwStatus |= STATUS_DONE;
+    return MMSYSERR_NOERROR;
+}
+
+/* the format the drivers would convert pwfxSrc to, within the constraints of the flags */
+static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *wdst, DWORD cb, DWORD flags)
+{
+    constexpr DWORD F_TAG = 0x10000, F_CH = 0x20000, F_RATE = 0x40000, F_BITS = 0x80000;
+    if (flags & ~(F_TAG | F_CH | F_RATE | F_BITS)) return MMSYSERR_INVALFLAG;
+    if (!wsrc || !wdst) return MMSYSERR_INVALPARAM;
+    if (had) return MMSYSERR_INVALHANDLE;
+    WFX s = {}, d = {};
+    memcpy(&s, wsrc, sizeof s - 2);
+    memcpy(&d, wdst, sizeof d - 2);
+    WORD tag = flags & F_TAG ? d.tag : s.tag == TAG_PCM || tag_info(s.tag) ? TAG_PCM : 0;
+    DWORD need = tag && tag_info(tag) ? format_size(tag) : MAX_FORMAT_SIZE;
+    if (cb < need) return MMSYSERR_INVALPARAM;
+    if (!tag_info(s.tag) || !tag || !tag_info(tag)) return MMSYSERR_NODRIVER;
+    WORD ch = flags & F_CH ? d.ch : s.ch;
+    DWORD rate = flags & F_RATE ? d.rate : s.rate;
+    WORD bits = flags & F_BITS ? d.bits : tag == TAG_PCM ? (s.tag == TAG_PCM ? s.bits : 16) : 0;
+    BYTE out[64];
+    make_format(tag, ch, rate, bits, out);
+    /* the suggestion must be something a driver converts to (a PCM source keeps odd rates: Windows) */
+    Format fs, fd;
+    Kind k;
+    bool src_ok = parse(wsrc, &fs) || (s.tag == TAG_PCM && s.ch && (s.bits == 8 || s.bits == 16));
+    if (!src_ok) return ACMERR_NOTPOSSIBLE;
+    if (s.tag == TAG_PCM && tag == TAG_PCM) {
+        if (!ch || ch > 2 || (bits != 8 && bits != 16)) return ACMERR_NOTPOSSIBLE;
+    } else if (!parse(out, &fd) || !pick(fs, fd, &k)) return MMSYSERR_NODRIVER;
+    memcpy(wdst, out, need);
+    return MMSYSERR_NOERROR;
+}
+
+static WINAPI MMRESULT tt_acmMetrics(HANDLE hao, UINT metric, void *out)
+{
+    if (!out) return MMSYSERR_INVALPARAM;
+    if (hao && !stream_of(hao)) return MMSYSERR_INVALHANDLE;
+    DWORD v;
+    switch (metric) {
+    case 1: v = 4; break;                 /* ACM_METRIC_COUNT_DRIVERS: msadp32, imaadp32, msg711, the PCM converter */
+    case 2: v = 3; break;                 /* COUNT_CODECS */
+    case 3: v = 1; break;                 /* COUNT_CONVERTERS */
+    case 4: case 5: case 6: v = 0; break; /* COUNT_FILTERS, COUNT_DISABLED, COUNT_HARDWARE */
+    case 20: v = 4; break;                /* COUNT_LOCAL_DRIVERS */
+    case 21: v = 3; break;
+    case 22: v = 1; break;
+    case 23: case 24: v = 0; break;
+    case 50: v = MAX_FORMAT_SIZE; break;  /* MAX_SIZE_FORMAT */
+    case 51: v = 0; break;                /* MAX_SIZE_FILTER: no filters */
+    default: return MMSYSERR_NOTSUPPORTED;
+    }
+    if (hao) return MMSYSERR_NOTSUPPORTED;   /* the counts are global */
+    *(DWORD *)out = v;
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT tag_details(HANDLE had, ACMFORMATTAGDETAILSW_ *d, DWORD flags)
+{
+    if (had) return MMSYSERR_INVALHANDLE;
+    if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
+    const TagInfo *t = nullptr;
+    switch (flags) {
+    case 0:   /* ACM_FORMATTAGDETAILSF_INDEX */
+        if (d->dwFormatTagIndex >= sizeof tags / sizeof tags[0]) return ACMERR_NOTPOSSIBLE;
+        t = &tags[d->dwFormatTagIndex];
+        break;
+    case 1:   /* FORMATTAG */
+        t = tag_info((WORD)d->dwFormatTag);
+        if (!t || d->dwFormatTag > 0xFFFF) return ACMERR_NOTPOSSIBLE;
+        break;
+    case 2:   /* LARGESTSIZE: of a tag, or of all (WAVE_FORMAT_UNKNOWN) */
+        if (!d->dwFormatTag) t = tag_info(TAG_MSADPCM);
+        else if (!(t = tag_info((WORD)d->dwFormatTag)) || d->dwFormatTag > 0xFFFF) return ACMERR_NOTPOSSIBLE;
+        break;
+    default: return MMSYSERR_INVALFLAG;
+    }
+    d->dwFormatTagIndex = (DWORD)(t - tags);
+    d->dwFormatTag = t->tag;
+    d->cbFormatSize = format_size(t->tag);
+    d->fdwSupport = t->support;
+    d->cStandardFormats = std_count(t->tag);
+    to_w(d->szFormatTag, t->name, 48);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_acmFormatTagDetailsW(HANDLE had, ACMFORMATTAGDETAILSW_ *d, DWORD flags)
+{
+    if (!d || d->cbStruct < sizeof *d) return MMSYSERR_INVALPARAM;
+    return tag_details(had, d, flags);
+}
+static WINAPI MMRESULT tt_acmFormatTagDetailsA(HANDLE had, ACMFORMATTAGDETAILSA_ *a, DWORD flags)
+{
+    if (!a || a->cbStruct < sizeof *a) return MMSYSERR_INVALPARAM;
+    ACMFORMATTAGDETAILSW_ w = {};
+    w.cbStruct = sizeof w; w.dwFormatTagIndex = a->dwFormatTagIndex; w.dwFormatTag = a->dwFormatTag;
+    if (MMRESULT r = tag_details(had, &w, flags)) return r;
+    a->dwFormatTagIndex = w.dwFormatTagIndex; a->dwFormatTag = w.dwFormatTag; a->cbFormatSize = w.cbFormatSize;
+    a->fdwSupport = w.fdwSupport; a->cStandardFormats = w.cStandardFormats;
+    tt_utf16_to_utf8(w.szFormatTag, -1, a->szFormatTag, 48);
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT format_details(HANDLE had, DWORD *index, DWORD tag, DWORD *support, void *pwfx, DWORD cbwfx, char *text, DWORD flags)
+{
+    if (had) return MMSYSERR_INVALHANDLE;
+    if (!pwfx) return MMSYSERR_INVALPARAM;
+    const TagInfo *t = tag_info((WORD)tag);
+    Format f;
+    switch (flags) {
+    case 0:   /* ACM_FORMATDETAILSF_INDEX: standard format #index of the tag */
+        if (!t || tag > 0xFFFF || *index >= std_count((WORD)tag)) return ACMERR_NOTPOSSIBLE;
+        if (cbwfx < format_size((WORD)tag)) return MMSYSERR_INVALPARAM;
+        std_format((WORD)tag, *index, (BYTE *)pwfx);
+        parse(pwfx, &f);
+        break;
+    case 1:   /* FORMAT: details of the given format */
+        if (cbwfx < 16) return MMSYSERR_INVALPARAM;
+        if (!t || ((const WFX *)pwfx)->tag != tag || !parse(pwfx, &f)) return ACMERR_NOTPOSSIBLE;
+        break;
+    default: return MMSYSERR_INVALFLAG;
+    }
+    *support = t->support;
+    describe(f, text, 128);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_acmFormatDetailsW(HANDLE had, ACMFORMATDETAILSW_ *d, DWORD flags)
+{
+    if (!d || d->cbStruct < sizeof *d) return MMSYSERR_INVALPARAM;
+    char text[128];
+    if (MMRESULT r = format_details(had, &d->dwFormatIndex, d->dwFormatTag, &d->fdwSupport, d->pwfx, d->cbwfx, text, flags)) return r;
+    to_w(d->szFormat, text, 128);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_acmFormatDetailsA(HANDLE had, ACMFORMATDETAILSA_ *d, DWORD flags)
+{
+    if (!d || d->cbStruct < sizeof *d) return MMSYSERR_INVALPARAM;
+    char text[128];
+    if (MMRESULT r = format_details(had, &d->dwFormatIndex, d->dwFormatTag, &d->fdwSupport, d->pwfx, d->cbwfx, text, flags)) return r;
+    memcpy(d->szFormat, text, sizeof text);
+    return MMSYSERR_NOERROR;
+}
+
+TT_EXPORTS("msacm32", msacm32,
+    TT_X(acmStreamOpen), TT_X(acmStreamClose), TT_X(acmStreamSize), TT_X(acmStreamReset), TT_X(acmStreamMessage),
+    TT_X(acmStreamPrepareHeader), TT_X(acmStreamUnprepareHeader), TT_X(acmStreamConvert), TT_X(acmFormatSuggest),
+    TT_X(acmMetrics), TT_X(acmFormatTagDetailsW), TT_X(acmFormatTagDetailsA), TT_X(acmFormatDetailsW), TT_X(acmFormatDetailsA))
