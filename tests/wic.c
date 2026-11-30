@@ -1177,6 +1177,21 @@ static void test_malformed(void)
         CHECK(px[0] == 0 && px[31] == 0);   /* a row outside the file reads as zeros */
         IWICBitmapDecoder_Release(d);
     }
+#ifndef _WIN64
+    /* 8bpp 65536 x 65536 BMP, a 1x1 sub-rectangle. Bug: the full-frame cache size (4 GiB) wrapped to 0
+     * in 32-bit size_t and the decoder wrote rows into an empty buffer. */
+    BYTE big[14 + 40 + 4]; memset(big, 0, sizeof big);
+    big[0] = 'B'; big[1] = 'M'; put32(big + 10, sizeof big);
+    put32(big + 14, 40); put32(big + 18, 65536); put32(big + 22, 65536); put16(big + 26, 1); put16(big + 28, 8); put32(big + 46, 1);
+    d = decode_bytes(big, sizeof big, &hr);
+    CHECKHR(hr, S_OK);
+    if (d) {
+        BYTE px[1]; WICRect rc = { 0, 0, 1, 1 };
+        fr = NULL; IWICBitmapDecoder_GetFrame(d, 0, &fr);
+        if (fr) { CHECKHR(IWICBitmapFrameDecode_CopyPixels(fr, &rc, 1, 1, px), E_OUTOFMEMORY); IWICBitmapFrameDecode_Release(fr); }
+        IWICBitmapDecoder_Release(d);
+    }
+#endif
 }
 
 /* ---- component infos ---- */

@@ -295,7 +295,9 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
             tt::ScopedLock dl(dec->lock);
             return dec->be->decode(index, buf, stride);   /* the caller's buffer, no cache */
         }
-        cstride = wic_default_stride(pf->bpp, f.w);
+        uint64_t cs = (((uint64_t)pf->bpp * f.w + 31) / 32) * 4;
+        if (cs > UINT32_MAX || cs * f.h > SIZE_MAX) return E_OUTOFMEMORY;   /* would wrap the cache size */
+        cstride = (UINT)cs;
         cache.assign((size_t)cstride * f.h, 0);
         {
             tt::ScopedLock dl(dec->lock);
