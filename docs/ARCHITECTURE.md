@@ -376,6 +376,10 @@ support matrix for KWin, Mutter and wlroots is part of the audit requested in
     Xlib/XCB/Wayland) and advertise `VK_KHR_win32_surface`.
   - `currentExtent` reports the client size, like Windows drivers (Wayland reports
     "undefined").
+  - Calibrated timestamps offer `VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR` instead of the
+    host's CLOCK_MONOTONIC(_RAW), as Windows drivers do: QPC is CLOCK_MONOTONIC in 100 ns ticks, so
+    the driver's CLOCK_MONOTONIC timestamps are divided by 100. DXVK's and VKD3D-Proton's
+    `VK_EXT_present_timing` support and `GetClockCalibration` map their times through it.
   - Debug-utils/report callbacks are wrapped from ms_abi to host.
 - `vkGetPhysicalDeviceSurfaceSupportKHR` on a Wayland-backed surface also requires the
   driver's `vkGetPhysicalDeviceWaylandPresentationSupportKHR`. Mesa answers "supported" for

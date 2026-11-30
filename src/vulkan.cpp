@@ -382,6 +382,54 @@ static VKT_WINAPI VkResult tt_vk_special_vkWaitSemaphores(VkDevice d, const VkSe
 }
 
 
+/* ------------------------------------------------------------------ calibrated timestamps: the QPC time domain */
+
+/* Windows drivers calibrate against VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR (DXVK and VKD3D-Proton
+ * map present timing and GetClockCalibration to QPC with it); Linux drivers offer CLOCK_MONOTONIC(_RAW).
+ * Titania's QPC is CLOCK_MONOTONIC in 100 ns ticks (tt_monotonic_100ns), so QPC is offered wherever the
+ * driver calibrates CLOCK_MONOTONIC, and its timestamps are the driver's divided by 100. The Linux clock
+ * domains are not listed, as on Windows. */
+static VkResult calibrateable_domains(VkResult (*real)(VkPhysicalDevice, uint32_t *, VkTimeDomainKHR *), VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
+{
+    uint32_t n = 0;
+    VkResult r = real(pd, &n, NULL);
+    if (r < 0) return r;
+    std::vector<VkTimeDomainKHR> host(n), mine;
+    if (n) { r = real(pd, &n, host.data()); if (r < 0) return r; host.resize(n); }
+    for (VkTimeDomainKHR d : host) {
+        if (d == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR) continue;
+        if (d == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) d = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+        if (std::find(mine.begin(), mine.end(), d) == mine.end()) mine.push_back(d);
+    }
+    if (!out) { *count = (uint32_t)mine.size(); return VK_SUCCESS; }
+    uint32_t k = std::min(*count, (uint32_t)mine.size());
+    std::copy(mine.begin(), mine.begin() + k, out);
+    *count = k;
+    return k < mine.size() ? VK_INCOMPLETE : VK_SUCCESS;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
+{ return calibrateable_domains(tt_real_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR, pd, count, out); }
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
+{ return calibrateable_domains(tt_real_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT, pd, count, out); }
+
+static VkResult calibrated_timestamps(VkResult (*real)(VkDevice, uint32_t, const VkCalibratedTimestampInfoKHR *, uint64_t *, uint64_t *),
+                                      VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
+{
+    bool qpc = false;
+    for (uint32_t i = 0; i < n && !qpc; i++) qpc = info[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+    if (!qpc) return real(dev, n, info, ts, dev_max);
+    std::vector<VkCalibratedTimestampInfoKHR> host(info, info + n);   /* pNext chains (swapchain domains) stay as they are */
+    for (auto &h : host) if (h.timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) h.timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+    VkResult r = real(dev, n, host.data(), ts, dev_max);
+    if (r == VK_SUCCESS)   /* maxDeviation stays in nanoseconds, as the spec defines it */
+        for (uint32_t i = 0; i < n; i++) if (info[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) ts[i] /= 100;
+    return r;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsKHR(VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
+{ return calibrated_timestamps(tt_real_vkGetCalibratedTimestampsKHR, dev, n, info, ts, dev_max); }
+static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsEXT(VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
+{ return calibrated_timestamps(tt_real_vkGetCalibratedTimestampsEXT, dev, n, info, ts, dev_max); }
+
 /* ------------------------------------------------------------------ swapchains on another process's window */
 /*
  * Windows lets a process present into another process's window (Chromium's GPU process renders
