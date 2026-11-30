@@ -365,6 +365,42 @@ static void test_cancel_ready_race(void)
     CloseHandle(cli); CloseHandle(srv);
 }
 
+/* DisconnectNamedPipe while a read is pending and data is arriving, then a new client: the old
+ * (cancelled) read must not take the new connection's data (bug: the pending read transferred from
+ * whatever fd the object had when it got to run, which could be the next client's) */
+static void test_disconnect_reuse(void)
+{
+    WCHAR name[96]; wsprintfW(name, L"\\\\.\\pipe\\titania_discreuse_%lu", GetCurrentProcessId());
+    HANDLE srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    int stolen = 0;
+    for (int i = 0; i < 300 && !stolen; i++) {
+        HANDLE cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        OVERLAPPED co = { 0 }; ConnectNamedPipe(srv, &co);
+        OVERLAPPED o = { 0 }; char b[4] = { 0 }; DWORD n;
+        o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ReadFile(srv, b, 1, &n, &o);
+        WriteFile(cli, "a", 1, &n, NULL);
+        DisconnectNamedPipe(srv);
+        CloseHandle(cli);
+        HANDLE c2 = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        memset(&co, 0, sizeof co); ConnectNamedPipe(srv, &co);
+        WriteFile(c2, "b", 1, &n, NULL);
+        WaitForSingleObject(o.hEvent, 2000);
+        if (b[0] == 'b') stolen = 1;
+        OVERLAPPED r = { 0 }; r.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); char c = 0;
+        if (!stolen) {
+            if (!ReadFile(srv, &c, 1, &n, &r)) GetOverlappedResult(srv, &r, &n, TRUE);
+            if (c != 'b') stolen = 2;
+        }
+        CloseHandle(r.hEvent); CloseHandle(o.hEvent);
+        DisconnectNamedPipe(srv);
+        CloseHandle(c2);
+    }
+    if (stolen) printf("disconnect reuse: %s\n", stolen == 1 ? "the old read took the new client's data" : "the new client's data went missing");
+    CHECK(!stolen);
+    CloseHandle(srv);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -482,6 +518,7 @@ int main(int argc, char **argv)
     test_cancel_reused_handle();
     test_cancelio_thread();
     test_cancel_ready_race();
+    test_disconnect_reuse();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

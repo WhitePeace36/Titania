@@ -322,7 +322,9 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
-struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1;
+/* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
+ * a new client brings another; transfers on the object's current fd took the next client's data. */
+struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1;
                  completion_t apc = nullptr; tt_thread *thread = nullptr; tt_thread *issuer = nullptr; bool cancelled = false; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
@@ -400,17 +402,17 @@ bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
         if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) return false;
         *status = 0xC0000185; return true;
     }
-    int fd = p->o->u.file.fd;
+    int fd = p->fd;
     if (revents & POLLNVAL) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
     bool done = nb_transfer(fd, p, status, bytes);
     if (!done && (revents & (POLLERR | POLLHUP)) && !p->write) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
     return done;
 }
-void uring_done(void *ctx) { pending *p = (pending *)ctx; delete p; }
+void uring_done(void *ctx) { pending *p = (pending *)ctx; if (p->fd >= 0) close(p->fd); delete p; }
 void *worker(void *arg)
 {
     pending *p = (pending *)arg;
-    int fd = p->o->u.file.fd;
+    int fd = p->fd;
     DWORD status = ST_CANCELLED, bytes = 0;
     if (p->listen_fd >= 0) status = accept_client(p);
     else for (;;) {
@@ -423,6 +425,7 @@ void *worker(void *arg)
     { tt::ScopedLock l(pend_lock); for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; } }
     complete_pending(p, status, bytes);
     close(p->cancel);
+    if (p->fd >= 0) close(p->fd);
     tt_object_release(p->o);
     delete p;
     return NULL;
@@ -457,14 +460,17 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     /* not ready: poll on io_uring (no thread), else a worker thread */
     {
         pending *u = new pending(probe);
-        if (tt_uring_poll(h, o, ov, o->u.file.fd, (short)(write ? POLLOUT : POLLIN), apc, uring_ready, uring_done, u)) {
+        u->fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
+        if (u->fd >= 0 && tt_uring_poll(h, o, ov, u->fd, (short)(write ? POLLOUT : POLLIN), apc, uring_ready, uring_done, u)) {
             if (done) *done = 0;
             tt_set_last_error(997 /* ERROR_IO_PENDING */);
             return -1;
         }
+        if (u->fd >= 0) close(u->fd);
         delete u;
     }
     pending *p = new pending(probe);
+    p->fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
     p->cancel = eventfd(0, EFD_CLOEXEC);
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
@@ -475,7 +481,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (pthread_create(&th, &a, worker, p)) {
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); pend.pop_back(); }
-        close(p->cancel); tt_object_release(o); delete p;
+        close(p->cancel); if (p->fd >= 0) close(p->fd); tt_object_release(o); delete p;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }

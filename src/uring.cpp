@@ -159,7 +159,8 @@ void *tt_uring_reaper(void *)
             if (x->ready) {   /* a readiness request: transfer now, or poll again */
                 DWORD status = ST_CANCELLED, bytes = 0;
                 bool fin = true;
-                if (c.res >= 0) fin = x->ready(x->ctx, c.res, &status, &bytes);
+                if (__atomic_load_n(&x->cancelled, __ATOMIC_RELAXED)) fin = true;   /* cancelled: no transfer (status stays CANCELLED) */
+                else if (c.res >= 0) fin = x->ready(x->ctx, c.res, &status, &bytes);
                 else if (c.res != -ECANCELED && c.res != -EINTR) status = 0xC0000185;   /* STATUS_IO_DEVICE_ERROR */
                 if (!fin) {
                     tt::ScopedLock l(lock);
@@ -290,7 +291,7 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only)
     tt::ScopedLock l(lock);
     for (op *x : pending)
         if (x->o == o && (!ov || x->ov == ov) && (!only || x->thread == only) && !x->cancelled) {
-            x->cancelled = true;   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
+            __atomic_store_n(&x->cancelled, true, __ATOMIC_RELAXED);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
             submit_locked(IORING_OP_ASYNC_CANCEL, -1, (void *)x, 0, 0, 0);
             any = true;
         }
