@@ -448,7 +448,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         for (tt_thread *t = tt_threads; t; t = t->next) {
             if (t->finished) continue;
             THREADENTRY32_ &e = s->threads[s->nthreads++];
-            e.dwSize = sizeof e; e.th32ThreadID = (DWORD)t->tid; e.th32OwnerProcessID = (DWORD)getpid(); e.tpBasePri = 8;
+            e.dwSize = sizeof e; e.th32ThreadID = tt_thread_id(t); e.th32OwnerProcessID = (DWORD)getpid(); e.tpBasePri = 8;
         }
         pthread_mutex_unlock(&tt_threads_lock);
     }

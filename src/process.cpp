@@ -616,6 +616,7 @@ static void thread_bind(tt_thread *t)
     stack_t ss = {}; ss.ss_sp = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); ss.ss_size = 1 << 16;
     sigaltstack(&ss, NULL);
     __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
+    tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);   /* tt_thread_id() callers waiting for a new thread to start */
     t->pthread = pthread_self();
     *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)getpid();
     *(ULONG_PTR *)(t->teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)t->tid;
@@ -630,6 +631,15 @@ static void thread_bind(tt_thread *t)
         *(void **)(t->teb + TEB_StackLimit) = t->stack_limit;
         *(void **)(t->teb + TEB_DeallocationStack) = lo;
     }
+}
+
+/* the thread's ID. Windows assigns it at creation; here it is the Linux tid, known once the new
+ * thread runs: wait for that (a new thread binds before anything else, even CREATE_SUSPENDED) */
+DWORD tt_thread_id(tt_thread *t)
+{
+    pid_t id;
+    while (!(id = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE))) tt_futex_wait((uint32_t *)&t->tid, 0, NULL);
+    return (DWORD)id;
 }
 
 tt_thread *tt_thread_setup(void *sb, void *sl)
@@ -714,10 +724,7 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     int r = pthread_create(&t->pthread, &a, thread_trampoline, t);
     pthread_attr_destroy(&a);
     if (r) { if (t->counted) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL); thread_list_remove(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); tt_handle_close(h); return NULL; }
-    if (tid) {  /* tid is only known once the thread runs; spin briefly */
-        while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) sched_yield();
-        *tid = (DWORD)t->tid;
-    }
+    if (tid) *tid = tt_thread_id(t);
     return h;
 }
 
@@ -899,8 +906,7 @@ static WINAPI DWORD tt_GetThreadId(HANDLE h)
     if (h == (HANDLE)(LONG_PTR)-2) return (DWORD)tt_current()->tid;
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) return 0;
-    DWORD id = (DWORD)o->u.thread.t->tid;
-    return id;
+    return tt_thread_id(o->u.thread.t);   /* bug: 0 for a thread that had not started running yet */
 }
 static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)getpid(); }

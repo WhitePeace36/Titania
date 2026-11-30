@@ -817,7 +817,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         memset(o, 0, sizeof *o);
         o->ExitStatus = t->finished ? (LONG)t->exit_code : 0x103;
         o->TebBaseAddress = t->teb;
-        o->UniqueProcess = (ULONG_PTR)getpid(); o->UniqueThread = (ULONG_PTR)t->tid;
+        o->UniqueProcess = (ULONG_PTR)getpid(); o->UniqueThread = (ULONG_PTR)tt_thread_id(t);
         int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         o->Priority = 8; o->BasePriority = 8;
         return ST_SUCCESS;

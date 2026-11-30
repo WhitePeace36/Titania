@@ -158,6 +158,7 @@ static int tls_free_tests(void)
 
 /* SetThreadDescription / GetThreadDescription (Wine's kernel32/tests/thread.c values) */
 static DWORD WINAPI quick_thread(void *p) { (void)p; return 0; }
+static DWORD WINAPI own_id_thread(void *p) { (void)p; return GetCurrentThreadId(); }
 static int thread_description_tests(void)
 {
     int ok = 1;
@@ -185,6 +186,18 @@ static int thread_description_tests(void)
     T(SetThreadDescription(b, L"other") == S_OK);
     T(SetThreadDescription(a, L"stale") == S_OK);
     T(GetThreadDescription(a, &d) == S_OK && d && !wcscmp(d, L"stale")); LocalFree(d);
+    /* bug: GetThreadId gave 0 for a thread that had not run yet (the ID was only known once it
+     * started); Windows assigns it at creation, and the comm check below read task/0 */
+    for (int i = 0; i < 20; i++) {
+        HANDLE s = CreateThread(NULL, 0, own_id_thread, NULL, CREATE_SUSPENDED, NULL);
+        DWORD id = GetThreadId(s), code = 0;
+        HANDLE o = OpenThread(THREAD_QUERY_INFORMATION, FALSE, id);
+        T(id != 0 && o != NULL);
+        if (o) { T(GetThreadId(o) == id); CloseHandle(o); }
+        ResumeThread(s);
+        T(WaitForSingleObject(s, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(s, &code) && code == id);
+        CloseHandle(s);
+    }
     char path[96], comm[32] = ""; DWORD n = 0;
     snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", GetThreadId(b));
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
