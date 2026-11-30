@@ -1293,6 +1293,84 @@ static void test_conv_case(void)
     _set_invalid_parameter_handler(old_ip);
 }
 
+
+/* ---- i386 _ftol family (src/msvcrt_math32.cpp): x87 value in, ST(0) popped, EDX:EAX out ---- */
+#ifndef _WIN64
+static unsigned long long call_ftol(void *fn, long double v, unsigned short *cw_after, int *top_delta)
+{
+    unsigned long long r; unsigned short sw0, sw1, cw;
+    __asm__ volatile("fnstsw %w0" : "=m"(sw0));
+    __asm__ volatile("movl $0xdeadbeef, %%edx\n\tfldt %1\n\tcall *%2" : "=A"(r) : "m"(v), "r"(fn) : "ecx", "memory");
+    __asm__ volatile("fnstsw %w0\n\tfnstcw %w1" : "=m"(sw1), "=m"(cw));
+    if (cw_after) *cw_after = cw;
+    if (top_delta) *top_delta = ((sw1 >> 11) & 7) - ((sw0 >> 11) & 7);
+    return r;
+}
+static void set_cw(unsigned short cw) { __asm__ volatile("fnclex\n\tfldcw %0" : : "m"(cw)); }
+static unsigned short get_sw(void) { unsigned short sw; __asm__ volatile("fnstsw %w0" : "=m"(sw)); return sw; }
+static void test_ftol(void)
+{
+    void *ftol = crt("_ftol"), *ftol2 = crt("_ftol2"), *sse = crt("_ftol2_sse"), *excpt = crt("_ftol2_sse_excpt");
+    if (!ftol || !ftol2 || !sse || !excpt) return;
+    unsigned short cw0; __asm__ volatile("fnstcw %w0" : "=m"(cw0));
+    void *fns[2] = { ftol, ftol2 };
+    for (int i = 0; i < 2; i++) {
+        unsigned short cw; int top = 99;
+        set_cw(0x27f);                                         /* round to nearest, all masked, 53-bit */
+        CHECK((long long)call_ftol(fns[i], 2.7L, &cw, &top) == 2);
+        CHECK(cw == 0x27f && top == 0);                        /* control word restored, operand popped */
+        CHECK((long long)call_ftol(fns[i], -2.7L, NULL, NULL) == -2);   /* truncation toward zero, not floor */
+        CHECK((long long)call_ftol(fns[i], 0.0L, NULL, NULL) == 0 && (long long)call_ftol(fns[i], -0.9L, NULL, NULL) == 0);
+        CHECK(call_ftol(fns[i], 3e9L, NULL, NULL) == 3000000000ULL);   /* 64-bit result: EDX is written */
+        CHECK((long long)call_ftol(fns[i], -1e15L, NULL, NULL) == -1000000000000000LL);
+        set_cw(0x37f);                                         /* 64-bit precision: the extended value is converted as is */
+        CHECK(call_ftol(fns[i], 9223372036854775807.0L, NULL, NULL) == 0x7fffffffffffffffULL);   /* 2^63 - 1: not a double */
+        CHECK(call_ftol(fns[i], 9223372036854775806.5L, NULL, NULL) == 0x7ffffffffffffffeULL);
+        CHECK(call_ftol(fns[i], 9007199254740993.0L, NULL, NULL) == 9007199254740993ULL);   /* 2^53 + 1 keeps its last bit */
+        set_cw(0xb7f);                                         /* the program rounds up: still truncated, its mode kept */
+        CHECK((long long)call_ftol(fns[i], 2.2L, &cw, &top) == 2 && cw == 0xb7f && top == 0);
+        CHECK((long long)call_ftol(fns[i], -2.2L, NULL, NULL) == -2);
+        /* misuse: out of range, infinity and NaN give the integer indefinite and raise IE */
+        set_cw(0x27f);
+        CHECK(call_ftol(fns[i], 1e19L, NULL, NULL) == 0x8000000000000000ULL && (get_sw() & 1));
+        set_cw(0x27f);
+        CHECK(call_ftol(fns[i], -1e300L, NULL, NULL) == 0x8000000000000000ULL);
+        CHECK(call_ftol(fns[i], __builtin_infl(), NULL, NULL) == 0x8000000000000000ULL);
+        CHECK(call_ftol(fns[i], __builtin_nanl(""), &cw, &top) == 0x8000000000000000ULL && cw == 0x27f && top == 0);
+        set_cw(0x27f);
+        CHECK(call_ftol(fns[i], -9223372036854775808.0L, NULL, NULL) == 0x8000000000000000ULL && !(get_sw() & 1));   /* -2^63 fits */
+    }
+    /* _ftol2_sse: the 32-bit cast; EDX is not part of the result */
+    {
+        unsigned short cw; int top = 99;
+        set_cw(0x27f);
+        CHECK((int)call_ftol(sse, 3.99L, &cw, &top) == 3 && cw == 0x27f && top == 0);
+        CHECK((int)call_ftol(sse, -3.99L, NULL, NULL) == -3);
+        CHECK((int)call_ftol(sse, 2147483647.0L, NULL, NULL) == 2147483647);
+        CHECK((unsigned)call_ftol(sse, 3e9L, NULL, NULL) == 0x80000000u);         /* out of int range: indefinite, not the low bits */
+        CHECK((unsigned)call_ftol(sse, -2147483649.0L, NULL, NULL) == 0x80000000u);
+        CHECK((unsigned)call_ftol(sse, __builtin_nanl(""), &cw, &top) == 0x80000000u && top == 0);
+        CHECK((call_ftol(sse, 1.0L, NULL, NULL) >> 32) == 0xdeadbeefu);           /* EDX untouched, as in msvcrt.dll */
+        set_cw(0xf7f);                                                             /* chop mode: still a truncation */
+        CHECK((int)call_ftol(sse, -7.5L, &cw, NULL) == -7 && cw == 0xf7f);
+    }
+    /* _ftol2_sse_excpt: SSE while all x87 exceptions are masked, the x87 path otherwise */
+    set_cw(0x27f);
+    CHECK((unsigned)call_ftol(excpt, 3e9L, NULL, NULL) == 0x80000000u);
+    CHECK((int)call_ftol(excpt, -5.5L, NULL, NULL) == -5);
+    set_cw(0x27e);                                                                 /* invalid-operation unmasked */
+    unsigned short cw; int top = 99;
+    CHECK(call_ftol(excpt, 3e9L, &cw, &top) == 3000000000ULL && cw == 0x27e && top == 0);   /* fits 64 bits: no fault */
+    set_cw(cw0);
+    /* ntdll exports the same functions */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    CHECK(GetProcAddress(nt, "_ftol") != NULL);
+    if (GetProcAddress(nt, "_ftol")) CHECK((long long)call_ftol((void *)GetProcAddress(nt, "_ftol"), -9.99L, NULL, NULL) == -9);
+}
+#else
+static void test_ftol(void) {}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -1553,6 +1631,7 @@ int main(int argc, char **argv)
     test_strtod_split();
     test_itoa();
     test_conv_case();
+    test_ftol();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }
