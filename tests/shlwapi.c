@@ -420,6 +420,182 @@ static void test_path_files(void)
     DeleteFileA("pth_dir\\f.txt"); RemoveDirectoryA("pth_dir"); DeleteFileA("pth_f.bat");
 }
 
+/* Str*: comparisons, searches, copies, numbers, STRRET and the SH* string helpers (A and W) */
+static void test_str_family(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+#define ORD(name, n, ...) __typeof__(__VA_ARGS__) name = (__typeof__(__VA_ARGS__))GetProcAddress(shl, (LPCSTR)(n)); CHECK(name != NULL); if (!name) return
+    ORD(pA2U, 215, int (WINAPI *)(const char *, WCHAR *, int));
+    ORD(pA2UCP, 216, int (WINAPI *)(UINT, const char *, WCHAR *, int));
+    ORD(pU2A, 217, int (WINAPI *)(const WCHAR *, char *, int));
+    ORD(pU2ACP, 218, int (WINAPI *)(UINT, const WCHAR *, char *, int));
+    ORD(pA2A, 345, DWORD (WINAPI *)(const char *, char *, int));
+    ORD(pU2U, 346, DWORD (WINAPI *)(const WCHAR *, WCHAR *, int));
+    ORD(pStripA, 203, char (WINAPI *)(char *));
+    ORD(pStripW, 225, WCHAR (WINAPI *)(WCHAR *));
+    ORD(pGuidFromA, 269, BOOL (WINAPI *)(const char *, GUID *));
+    ORD(pGuidFromW, 270, BOOL (WINAPI *)(const WCHAR *, GUID *));
+    ORD(pGuidToA, 23, int (WINAPI *)(const GUID *, char *, int));
+    ORD(pGuidToW, 24, int (WINAPI *)(const GUID *, WCHAR *, int));
+    ORD(pRoundA, 364, BOOL (WINAPI *)(const char *, char *, int));
+    ORD(pRoundW, 365, BOOL (WINAPI *)(const WCHAR *, char *, int));
+    ORD(pFmtA, 353, int (WINAPI *)(const FILETIME *, DWORD *, char *, UINT));
+    ORD(pFmtW, 354, int (WINAPI *)(const FILETIME *, DWORD *, WCHAR *, UINT));
+    ORD(pSpaceW, 29, BOOL (WINAPI *)(WCHAR)); ORD(pBlankW, 30, BOOL (WINAPI *)(WCHAR)); ORD(pPunctW, 31, BOOL (WINAPI *)(WCHAR));
+    ORD(pCntrlW, 32, BOOL (WINAPI *)(WCHAR)); ORD(pDigitW, 33, BOOL (WINAPI *)(WCHAR)); ORD(pXDigitW, 34, BOOL (WINAPI *)(WCHAR));
+    ORD(pCpyNXA, 399, char *(WINAPI *)(char *, const char *, int));
+    ORD(pCpyNXW, 400, WCHAR *(WINAPI *)(WCHAR *, const WCHAR *, int));
+    ORD(pWvsprintfWrapW, 150, int (WINAPI *)(WCHAR *, const WCHAR *, va_list));
+#undef ORD
+    BOOL (WINAPI *pIntlA)(BOOL, const char *, const char *, int) = (void *)GetProcAddress(shl, "IntlStrEqWorkerA");
+    BOOL (WINAPI *pSpaceA)(char) = (void *)GetProcAddress(shl, "IsCharSpaceA");
+    CHECK(pIntlA && pSpaceA);
+    char a[64]; WCHAR w[64]; const char *s = "Hello World"; const WCHAR *sw = L"Hello World"; LONGLONG ll; int iv;
+
+    /* comparisons: locale (StrCmp/StrCmpI/StrCmpN/StrCmpNI) and code-unit ("C") variants */
+    CHECK(StrCmpW(L"abc", L"abd") < 0 && StrCmpW(L"b", L"a") > 0 && StrCmpW(L"x", L"x") == 0);
+    CHECK(StrCmpIA("HELLO", "hello") == 0 && StrCmpIW(L"\x00c4x", L"\x00e4X") == 0 && StrCmpIA("a", "b") < 0);
+    CHECK(StrCmpNA("abcX", "abcY", 3) == 0 && StrCmpNA("abcX", "abcY", 4) < 0 && StrCmpNW(L"ab", L"abc", 5) < 0 && StrCmpNW(L"a", L"b", 0) == 0);
+    CHECK(StrCmpNIA("ABCx", "abcY", 3) == 0 && StrCmpNIW(L"ABCx", L"abcY", 4) < 0 && StrCmpNIW(L"q", L"r", -1) < 0);
+    CHECK(StrCmpCA("a", "B") > 0 && StrCmpCW(L"B", L"a") < 0 && StrCmpCA("same", "same") == 0);    /* 'a' (0x61) > 'B' */
+    CHECK(StrCmpICA("abc", "ABC") == 0 && StrCmpICW(L"_", L"a") > 0 && StrCmpNCA("abX", "abY", 2) == 0 && StrCmpNCW(L"abX", L"abY", 3) < 0);
+    CHECK(StrCmpNICA("ABx", "aby", 2) == 0 && StrCmpNICW(L"ABx", L"aby", 3) < 0 && StrCmpNICA("a", "b", 0) == 0);
+    CHECK(StrCmpW(NULL, L"a") < 0 && StrCmpW(L"a", NULL) > 0 && StrCmpCW(NULL, NULL) == 0);
+    CHECK(StrIsIntlEqualA(FALSE, "ABCD", "abcx", 3) && !StrIsIntlEqualA(TRUE, "ABCD", "abcx", 3) && StrIsIntlEqualW(TRUE, L"ab", L"ab", -1));
+    CHECK(!StrIsIntlEqualW(TRUE, NULL, L"a", 1) && pIntlA && pIntlA(FALSE, "Xy", "xY", 2));
+    CHECK(!ChrCmpIA('a', 'A') && ChrCmpIA('a', 'b') && !ChrCmpIW(0xe4, 0xc4) && ChrCmpIW('x', 'y'));
+
+    /* searches */
+    CHECK(StrChrA(s, 'o') == s + 4 && StrChrA(s, 'z') == NULL && StrChrA(s, 0) == NULL && StrChrA(NULL, 'a') == NULL && StrChrA(s, 0x16f) == NULL);
+    CHECK(StrChrIA(s, 'W') == s + 6 && StrChrIA(s, 'w') == s + 6 && StrChrIW(sw, 'L') == sw + 2 && StrChrW(sw, 'W') == sw + 6);
+    CHECK(StrChrNW(sw, 'W', 6) == NULL && StrChrNW(sw, 'W', 7) == sw + 6 && StrChrNW(NULL, 'a', 9) == NULL);
+    CHECK(StrRChrA(s, NULL, 'o') == s + 7 && StrRChrA(s, s + 7, 'o') == s + 4 && StrRChrA(s, NULL, 'z') == NULL && StrRChrA(NULL, NULL, 'a') == NULL);
+    CHECK(StrRChrIA(s, NULL, 'L') == s + 9 && StrRChrIW(sw, NULL, 'h') == sw && StrRChrW(sw, sw + 3, 'l') == sw + 2);
+    CHECK(StrStrA(s, "World") == s + 6 && StrStrA(s, "world") == NULL && StrStrA(s, "") == NULL && StrStrA(NULL, "a") == NULL && StrStrA(s, NULL) == NULL);
+    CHECK(StrStrIA(s, "WORLD") == s + 6 && StrStrIW(sw, L"o w") == sw + 4 && StrStrW(sw, L"") == NULL && StrStrW(L"", L"") == NULL);
+    CHECK(StrStrNW(sw, L"World", 6) == NULL && StrStrNW(sw, L"World", 7) == sw + 6 && StrStrNW(sw, L"World", 0) == NULL);   /* starts below the count */
+    CHECK(StrStrNIW(sw, L"wORLD", 7) == sw + 6 && StrStrNIW(sw, L"cafe", 99) == NULL && StrStrNIW(NULL, L"a", 9) == NULL);
+    {
+        const char *t = "ABABABAB";
+        CHECK(StrRStrIA(t, t + 3, "ab") == t + 2 && StrRStrIA(t, t + 2, "ab") == t && StrRStrIA(t, t, "ab") == NULL && StrRStrIA(t, NULL, "ab") == t + 6);
+        CHECK(StrRStrIW(L"x", NULL, L"") == NULL && StrRStrIA(NULL, NULL, "a") == NULL);
+    }
+    CHECK(StrSpnA("aabbc", "ab") == 4 && StrSpnW(L"xyz", L"") == 0 && StrSpnA(NULL, "a") == 0);
+    CHECK(StrCSpnA("abc;d", ";") == 3 && StrCSpnW(L"abc", L";") == 3 && StrCSpnIA("abcD", "d") == 3 && StrCSpnIW(L"ABCd", L"D") == 3 && StrCSpnIA(NULL, "a") == 0);
+    CHECK(StrPBrkA(s, "dW") == s + 6 && StrPBrkW(sw, L"z") == NULL && StrPBrkA(NULL, "a") == NULL && StrPBrkW(sw, NULL) == NULL);
+
+    /* copies and concatenation */
+    memset(a, 'x', sizeof a); CHECK(StrCpyNA(a, s, 6) == a && !strcmp(a, "Hello") && a[6] == 'x');
+    memset(w, 0xbf, sizeof w); CHECK(StrCpyNW(w, (const WCHAR *)1, 5) == w && w[0] == 0 && w[1] == 0xbfbf);   /* a bad pointer copies nothing */
+    memset(w, 0xbf, sizeof w); CHECK(StrCpyNW(w, sw, 0) == w && w[0] == 0xbfbf && StrCpyNW(w, NULL, 3) == w && !w[0] && StrCpyNW(NULL, sw, 3) == NULL);
+    CHECK(pCpyNXA(a, "abc", 10) == a + 3 && !strcmp(a, "abc") && pCpyNXA(a, "abcdef", 3) == a + 2 && !strcmp(a, "ab"));
+    CHECK(pCpyNXW(w, L"xy", 9) == w + 2 && pCpyNXW(w, L"xy", 0) == w);
+    CHECK(StrCpyW(w, L"abc") == w && WEQ(w, L"abc") && StrCatW(w, L"de") == w && WEQ(w, L"abcde") && StrCatW(w, NULL) == w);
+    strcpy(a, "abc"); CHECK(StrCatBuffA(a, "defgh", 6) == a && !strcmp(a, "abcde"));
+    CHECK(StrCatBuffA(a, "x", 3) == a && !strcmp(a, "abcde") && StrCatBuffW(NULL, L"x", 9) == NULL);
+    strcpy(a, "ab"); CHECK(StrNCatA(a, "cdef", 3) == a && !strcmp(a, "abcd"));
+    wcscpy(w, L"ab"); CHECK(StrNCatW(w, L"cd", 0) == w && WEQ(w, L"ab") && StrNCatW(NULL, L"x", 3) == NULL);
+    memset(w, 0x11, sizeof w);
+    CHECK(StrCatChainW(w, 32, 0, L"DeAd") == 4 && WEQ(w, L"DeAd") && StrCatChainW(w, 32, -1, L"BeEf") == 8 && WEQ(w, L"DeAdBeEf"));
+    CHECK(StrCatChainW(w, 4, 1, L"BeEf") == 3 && WEQ(w, L"DBe") && StrCatChainW(w, 4, 4, L"x") == 3 && StrCatChainW(w, 4, 9, L"x") == 9);
+    CHECK(StrCatChainW(NULL, 0, 0, L"x") == 0 && StrCatChainW(w, 0, 0, L"x") == 0 && w[0] == 'D');
+    {
+        char *d = StrDupA(NULL); CHECK(d && !d[0]); LocalFree(d);
+        WCHAR *dw = StrDupW(L"dup"); CHECK(dw && WEQ(dw, L"dup") && LocalSize(dw) >= 8); LocalFree(dw);
+    }
+    strcpy(a, "--a-b--"); CHECK(StrTrimA(a, "-") && !strcmp(a, "a-b") && !StrTrimA(a, "-") && !StrTrimA(a, "") && !StrTrimA(NULL, "-"));
+    strcpy(a, "xxx"); CHECK(StrTrimA(a, "x") && !a[0]);
+
+    /* numbers */
+    CHECK(StrToIntA("-55x") == -55 && StrToIntA("+5") == 0 && StrToIntA(" 5") == 0 && StrToIntW(L"0x10") == 0 && StrToIntA(NULL) == 0);
+    CHECK(StrToIntExA(" \t\n+12", 0, &iv) && iv == 12 && StrToIntExW(L"-0x1f", STIF_SUPPORT_HEX, &iv) && iv == 0x1f);
+    CHECK(StrToIntExA("0x1f", 0, &iv) && iv == 0);
+    iv = 7; CHECK(!StrToIntExA("\v4", 0, &iv) && !StrToIntExA("- 5", 0, &iv) && !StrToIntExA("x", 0, &iv) && iv == 7 && !StrToIntExA("1", 0, NULL));
+    CHECK(StrToInt64ExA("4294967319", 0, &ll) && ll == 0x100000017LL && StrToIntExA("4294967319", 0, &iv) && iv == 23);
+    CHECK(StrToInt64ExW(L"0x2bdc546291f4b1", STIF_SUPPORT_HEX, &ll) && ll == 0x2bdc546291f4b1LL && !StrToInt64ExW(NULL, 0, &ll));
+
+    /* StrFromTimeInterval: significant digits over hours, minutes, seconds */
+    CHECK(StrFromTimeIntervalA(a, sizeof a, 150999850, 3) == 13 && !strcmp(a, " 41 hr 50 min"));
+    CHECK(StrFromTimeIntervalW(w, 64, 3999997, 7) == 18 && WEQ(w, L" 1 hr 6 min 40 sec"));
+    CHECK(StrFromTimeIntervalA(a, sizeof a, 1, 1) == 6 && !strcmp(a, " 0 sec") && StrFromTimeIntervalA(a, sizeof a, 149999851, 7) && !strcmp(a, " 41 hr 40 min 0 sec"));
+    CHECK(StrFromTimeIntervalA(a, 5, 1000000, 2) == 4 && !strcmp(a, " 16 ") && StrFromTimeIntervalA(NULL, 9, 1, 1) == 0 && StrFromTimeIntervalW(w, 0, 1, 1) == 0);
+
+    /* STRRET */
+    {
+        STRRET sr; char *ra; WCHAR *rw; BSTR b; BYTE pidl[16] = { 0 };
+        sr.uType = STRRET_WSTR; sr.pOleStr = StrDupW(L"0123456789abc");   /* LocalAlloc'd: tests use CoTaskMem below */
+        LocalFree(sr.pOleStr);
+        sr.pOleStr = CoTaskMemAlloc(28); wcscpy(sr.pOleStr, L"0123456789abc");
+        memset(w, 0xbf, sizeof w);
+        CHECK(StrRetToBufW(&sr, NULL, w, 10) == E_NOT_SUFFICIENT_BUFFER && !w[0] && !w[9] && w[10] == 0xbfbf);    /* and frees the string */
+        sr.uType = STRRET_CSTR; strcpy(sr.cStr, "0123456789abc");
+        CHECK(StrRetToBufW(&sr, NULL, w, 10) == S_OK && WEQ(w, L"012345678"));
+        CHECK(StrRetToBufA(&sr, NULL, a, 10) == E_NOT_SUFFICIENT_BUFFER && !strcmp(a, "012345678"));
+        CHECK(StrRetToBufA(&sr, NULL, a, sizeof a) == S_OK && !strcmp(a, "0123456789abc"));
+        sr.uType = STRRET_WSTR; sr.pOleStr = NULL;
+        CHECK(StrRetToBufW(&sr, NULL, w, 10) == E_FAIL && !w[0]);
+        sr.uType = STRRET_OFFSET; sr.uOffset = 4; strcpy((char *)pidl + 4, "off");
+        CHECK(StrRetToStrA(&sr, (LPCITEMIDLIST)pidl, &ra) == S_OK && !strcmp(ra, "off")); CoTaskMemFree(ra);
+        CHECK(StrRetToStrW(&sr, NULL, &rw) == E_FAIL && rw == NULL);
+        sr.uType = STRRET_WSTR; sr.pOleStr = CoTaskMemAlloc(8); wcscpy(sr.pOleStr, L"abc");
+        CHECK(StrRetToStrW(&sr, NULL, &rw) == S_OK && WEQ(rw, L"abc")); CoTaskMemFree(rw);
+        sr.uType = STRRET_CSTR; strcpy(sr.cStr, "bstr");
+        CHECK(StrRetToBSTR(&sr, NULL, &b) == S_OK && WEQ(b, L"bstr") && SysStringLen(b) == 4); SysFreeString(b);
+        sr.uType = 99; CHECK(StrRetToBSTR(&sr, NULL, &b) == E_FAIL && b == NULL && StrRetToStrA(NULL, NULL, &ra) == E_INVALIDARG);
+    }
+
+    /* SHAnsiToAnsi / SHUnicodeToUnicode / SHAnsiToUnicode / SHUnicodeToAnsi */
+    memset(a, '\n', 8); CHECK(pA2A("hello", a, 8) == 6 && !memcmp(a, "hello\0\n\n", 8) && pA2A("hello", a, 3) == 3 && !strcmp(a, "he") && pA2A("x", NULL, 3) == 0);
+    CHECK(pU2U(L"hi", w, 8) == 3 && WEQ(w, L"hi") && pU2U(L"hi", w, 0) == 0);
+    CHECK(pA2U("h\xc3\xa4y", w, 8) == 4 && WEQ(w, L"h\x00e4y") && pA2U("abcdef", w, 4) == 4 && WEQ(w, L"abc"));
+    CHECK(pA2U(NULL, w, 4) == 0 && !w[0] && pA2UCP(CP_UTF8, "\xe2\x82\xac", w, 4) == 2 && w[0] == 0x20ac);
+    CHECK(pU2A(L"h\x00e4y", a, 8) == 5 && !strcmp(a, "h\xc3\xa4y") && pU2A(L"\x00e4\x00e4", a, 4) == 3 && !strcmp(a, "\xc3\xa4"));   /* cut between characters */
+    CHECK(pU2ACP(CP_UTF8, L"\xd83d\xde00", a, 5) == 5 && pU2ACP(CP_UTF8, L"\xd83d\xde00", a, 4) == 1 && !a[0] /* bug: the failed conversion left a partial byte */ && pU2A(L"x", NULL, 3) == 0);
+
+    /* SHStripMneumonic, DoesStringRoundTrip, GUIDs */
+    strcpy(a, "&File"); CHECK(pStripA(a) == 'F' && !strcmp(a, "File"));
+    strcpy(a, "Save && E&xit"); CHECK(pStripA(a) == 'x' && !strcmp(a, "Save && Exit"));
+    wcscpy(w, L"Open(&O)"); CHECK(pStripW(w) == 'O' && WEQ(w, L"Open"));
+    wcscpy(w, L"plain"); CHECK(pStripW(w) == 0 && WEQ(w, L"plain") && pStripW(NULL) == 0);
+    CHECK(pRoundW(L"h\x00e4", a, sizeof a) && !strcmp(a, "h\xc3\xa4") && !pRoundW(NULL, a, 4));
+    CHECK(pRoundA("abc", a, sizeof a) && !strcmp(a, "abc") && !pRoundA("abcdef", a, 3));
+    {
+        static const GUID g = { 0x01020304, 0x0506, 0x0708, { 9, 10, 11, 12, 13, 14, 15, 10 } }; GUID r;
+        memset(a, ':', sizeof a);
+        CHECK(pGuidToA(&g, a, 38) == 0 && a[0] == ':' && pGuidToA(&g, a, 39) == 39 && !strcmp(a, "{01020304-0506-0708-090A-0B0C0D0E0F0A}"));
+        CHECK(pGuidFromA(a, &r) && IsEqualGUID(&g, &r));
+        CHECK(pGuidToW(&g, w, 64) == 39 && pGuidFromW(w, &r) && IsEqualGUID(&g, &r));
+        a[37] = 'X'; CHECK(!pGuidFromA(a, &r));
+        CHECK(!pGuidFromA("{01020304-0506-0708-090A-0B0C0D0E0F0A}x", &r) && !pGuidFromA("01020304-0506-0708-090A-0B0C0D0E0F0A", &r) && !pGuidFromW(NULL, &r));
+    }
+
+    /* IsChar* */
+    CHECK(pSpaceA && pSpaceA(' ') && !pSpaceA('x') && pSpaceW(0x3000) && pBlankW('\t') && !pBlankW('a') && pPunctW('!') && !pPunctW('a'));
+    CHECK(pCntrlW(1) && !pCntrlW('a') && pDigitW('7') && !pDigitW('a') && pXDigitW('F') && !pXDigitW('g'));
+
+    /* SHFormatDateTime: date and/or time as GetDateFormat/GetTimeFormat */
+    {
+        SYSTEMTIME st = { 2024, 3, 0, 5, 14, 7, 9, 0 }, lst; FILETIME ft, lft; char d[64], t[64], e[128]; DWORD f;
+        SystemTimeToFileTime(&st, &lft); LocalFileTimeToFileTime(&lft, &ft); FileTimeToSystemTime(&lft, &lst);
+        GetDateFormatA(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &lst, NULL, d, 64);
+        GetTimeFormatA(LOCALE_USER_DEFAULT, TIME_NOSECONDS, &lst, NULL, t, 64);
+        sprintf(e, "%s %s", d, t);
+        SetLastError(0xdeadbeef);
+        CHECK(pFmtA(&ft, NULL, a, sizeof a) == (int)strlen(e) + 1 && !strcmp(a, e) && GetLastError() == 0xdeadbeef);
+        f = FDTF_SHORTDATE; CHECK(pFmtA(&ft, &f, a, sizeof a) == (int)strlen(d) + 1 && !strcmp(a, d));
+        GetTimeFormatA(LOCALE_USER_DEFAULT, 0, &lst, NULL, t, 64);
+        f = FDTF_LONGTIME | FDTF_SHORTTIME; CHECK(pFmtW(&ft, &f, w, 64) > 0 && pFmtA(&ft, &f, a, sizeof a) && !strcmp(a, t));
+        strcpy(a, "a"); CHECK(pFmtA(&ft, NULL, a, 0) == 0 && a[0] == 'a' && pFmtA(&ft, NULL, NULL, 9) == 0);
+    }
+
+    /* wvsprintfWrapW (#150) is wvsprintfW */
+    CHECK(pWvsprintfWrapW == (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "wvsprintfW"));
+
+    /* StrFormatByteSize64A / StrFormatKBSize: negative sizes, the unit switch below 1000 */
+    CHECK(!strcmp(StrFormatByteSize64A(-1023, a, sizeof a), "-1023 bytes") && !strcmp(StrFormatKBSizeA(-1023, a, sizeof a), "0 KB"));
+    CHECK(!strcmp(StrFormatByteSize64A(1046862, a, sizeof a), "0.99 MB") && !strcmp(StrFormatByteSize64A(1022286, a, sizeof a), "998 KB"));
+}
+
 int main(void)
 {
     WCHAR buf[MAX_PATH];
@@ -474,7 +650,7 @@ int main(void)
     const WCHAR *hay = L"abcABCabc";
     CHECK(StrRStrIW(hay, NULL, L"ABC") == hay + 6);
     CHECK(WEQ(StrChrW(L"a,b", L','), L",b") && WEQ(StrRChrW(L"a,b,c", NULL, L','), L",c"));
-    CHECK(StrToIntW(L"  -42x") == -42);
+    CHECK(StrToIntW(L"-42x") == -42 && StrToIntW(L"  -42x") == 0);   /* no leading blanks (Windows) */
     int v; CHECK(StrToIntExW(L"0x1F", STIF_SUPPORT_HEX, &v) && v == 31);
     CHECK(StrCmpLogicalW(L"file2", L"file10") < 0 && StrCmpLogicalW(L"File10", L"file10") == 0);
     WCHAR *d = StrDupW(L"dup"); CHECK(d && WEQ(d, L"dup")); LocalFree(d);
@@ -593,6 +769,7 @@ int main(void)
     test_us_keys();
     test_path_strings();
     test_path_files();
+    test_str_family();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }

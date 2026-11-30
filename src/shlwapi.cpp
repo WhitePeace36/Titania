@@ -145,93 +145,6 @@ static WINAPI LONG tt_UrlCreateFromPathW(const WCHAR *path, WCHAR *out, DWORD *l
 
 /* ------------------------------------------------------------------ Str* */
 
-static int cmp(const WCHAR *a, const WCHAR *b, size_t n, bool ci)
-{
-    for (size_t i = 0; i < n; i++) {
-        WCHAR x = a[i], y = b[i];
-        if (ci) { x = (WCHAR)towlower(x); y = (WCHAR)towlower(y); }
-        if (x != y) return x < y ? -1 : 1;
-        if (!x) return 0;
-    }
-    return 0;
-}
-static WINAPI int tt_StrCmpW(const WCHAR *a, const WCHAR *b) { return cmp(a, b, (size_t)-1, false); }
-static WINAPI int tt_StrCmpIW(const WCHAR *a, const WCHAR *b) { return cmp(a, b, (size_t)-1, true); }
-static WINAPI int tt_StrCmpNW(const WCHAR *a, const WCHAR *b, int n) { return n <= 0 ? 0 : cmp(a, b, (size_t)n, false); }
-static WINAPI int tt_StrCmpNIW(const WCHAR *a, const WCHAR *b, int n) { return n <= 0 ? 0 : cmp(a, b, (size_t)n, true); }
-static WINAPI int tt_StrCmpIA(const char *a, const char *b) { return strcasecmp(a, b); }
-static WINAPI int tt_StrCmpNIA(const char *a, const char *b, int n) { return n <= 0 ? 0 : strncasecmp(a, b, (size_t)n); }
-static WINAPI int tt_StrCmpNA(const char *a, const char *b, int n) { return n <= 0 ? 0 : strncmp(a, b, (size_t)n); }
-static WINAPI BOOL tt_ChrCmpIW(WCHAR a, WCHAR b) { return towlower(a) != towlower(b); }
-static WCHAR *find_sub(const WCHAR *hay, const WCHAR *needle, bool ci, bool last)
-{
-    if (!hay || !needle) return NULL;
-    size_t hn = tt_wcslen(hay), nn = tt_wcslen(needle);
-    if (!nn) return last ? NULL : (WCHAR *)hay;
-    WCHAR *found = NULL;
-    for (size_t i = 0; i + nn <= hn; i++) if (!cmp(hay + i, needle, nn, ci)) { found = (WCHAR *)hay + i; if (!last) break; }
-    return found;
-}
-static WINAPI WCHAR *tt_StrStrW(const WCHAR *h, const WCHAR *n) { return find_sub(h, n, false, false); }
-static WINAPI WCHAR *tt_StrStrIW(const WCHAR *h, const WCHAR *n) { return find_sub(h, n, true, false); }
-static WINAPI WCHAR *tt_StrRStrIW(const WCHAR *h, const WCHAR *end, const WCHAR *n)
-{
-    if (!h || !n) return NULL;
-    WCHAR *last = NULL; size_t nn = tt_wcslen(n), hn = end ? (size_t)(end - h) : tt_wcslen(h);
-    for (size_t i = 0; i + nn <= hn; i++) if (!cmp(h + i, n, nn, true)) last = (WCHAR *)h + i;
-    return last;
-}
-static WINAPI char *tt_StrStrIA(const char *h, const char *n) { if (!h || !n) return NULL; size_t nn = strlen(n); for (const char *p = h; *p; p++) if (!strncasecmp(p, n, nn)) return (char *)p; return NULL; }
-static WINAPI char *tt_StrStrA(const char *h, const char *n) { return h && n ? (char *)strstr(h, n) : NULL; }
-static WINAPI WCHAR *tt_StrChrW(const WCHAR *s, WCHAR c) { if (!s) return NULL; for (; *s; s++) if (*s == c) return (WCHAR *)s; return NULL; }
-static WINAPI WCHAR *tt_StrChrIW(const WCHAR *s, WCHAR c) { if (!s) return NULL; for (; *s; s++) if (towlower(*s) == towlower(c)) return (WCHAR *)s; return NULL; }
-static WINAPI WCHAR *tt_StrRChrW(const WCHAR *s, const WCHAR *end, WCHAR c) { if (!s) return NULL; WCHAR *r = NULL; for (; *s && (!end || s < end); s++) if (*s == c) r = (WCHAR *)s; return r; }
-static WINAPI WCHAR *tt_StrRChrIW(const WCHAR *s, const WCHAR *end, WCHAR c) { if (!s) return NULL; WCHAR *r = NULL; for (; *s && (!end || s < end); s++) if (towlower(*s) == towlower(c)) r = (WCHAR *)s; return r; }
-static WINAPI char *tt_StrChrA(const char *s, WORD c) { return s ? (char *)strchr(s, (char)c) : NULL; }
-static WINAPI char *tt_StrRChrA(const char *s, const char *end, WORD c) { if (!s) return NULL; char *r = NULL; for (; *s && (!end || s < end); s++) if (*s == (char)c) r = (char *)s; return r; }
-static WINAPI WCHAR *tt_StrPBrkW(const WCHAR *s, const WCHAR *set) { if (!s || !set) return NULL; for (; *s; s++) for (const WCHAR *c = set; *c; c++) if (*s == *c) return (WCHAR *)s; return NULL; }
-static WINAPI int tt_StrSpnW(const WCHAR *s, const WCHAR *set) { int n = 0; for (; s && s[n]; n++) { bool in = false; for (const WCHAR *c = set; *c; c++) if (s[n] == *c) in = true; if (!in) break; } return n; }
-static WINAPI int tt_StrCSpnW(const WCHAR *s, const WCHAR *set) { int n = 0; for (; s && s[n]; n++) for (const WCHAR *c = set; *c; c++) if (s[n] == *c) return n; return n; }
-static WINAPI WCHAR *tt_StrDupW(const WCHAR *s)
-{
-    size_t n = s ? tt_wcslen(s) : 0;
-    WCHAR *d = (WCHAR *)tt_local_alloc((n + 1) * 2, false);   /* freed with LocalFree */
-    if (d) { if (s) memcpy(d, s, n * 2); d[n] = 0; }
-    return d;
-}
-static WINAPI char *tt_StrDupA(const char *s) { size_t n = s ? strlen(s) : 0; char *d = (char *)tt_local_alloc(n + 1, false); if (d) { if (s) memcpy(d, s, n); d[n] = 0; } return d; }
-static WINAPI WCHAR *tt_StrCpyW(WCHAR *d, const WCHAR *s) { if (d && s) memcpy(d, s, (tt_wcslen(s) + 1) * 2); return d; }
-static WINAPI WCHAR *tt_StrCpyNW(WCHAR *d, const WCHAR *s, int n) { if (d && s && n > 0) { int i = 0; for (; i < n - 1 && s[i]; i++) d[i] = s[i]; d[i] = 0; } return d; }
-static WINAPI WCHAR *tt_StrCatW(WCHAR *d, const WCHAR *s) { if (d && s) tt_StrCpyW(d + tt_wcslen(d), s); return d; }
-static WINAPI WCHAR *tt_StrCatBuffW(WCHAR *d, const WCHAR *s, int cap) { if (d && s && cap > 0) { size_t n = tt_wcslen(d); if ((int)n < cap) tt_StrCpyNW(d + n, s, cap - (int)n); } return d; }
-static WINAPI WCHAR *tt_StrNCatW(WCHAR *d, const WCHAR *s, int n) { if (d && s && n > 0) { size_t l = tt_wcslen(d); int i = 0; for (; i < n && s[i]; i++) d[l + i] = s[i]; d[l + i] = 0; } return d; }
-static WINAPI BOOL tt_StrToIntExW(const WCHAR *s, DWORD flags, int *out)
-{
-    if (!s || !out) return FALSE;
-    while (*s == ' ' || *s == '\t') s++;
-    bool neg = false; if (*s == '-' || *s == '+') neg = *s++ == '-';
-    int base = 10;
-    if ((flags & 1 /* STIF_SUPPORT_HEX */) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
-    if (!(base == 16 ? iswxdigit(*s) : iswdigit(*s))) return FALSE;
-    long long v = 0;
-    for (; base == 16 ? iswxdigit(*s) : iswdigit(*s); s++) v = v * base + (iswdigit(*s) ? *s - '0' : towlower(*s) - 'a' + 10);
-    *out = (int)(neg ? -v : v);
-    return TRUE;
-}
-static WINAPI int tt_StrToIntW(const WCHAR *s) { int v = 0; tt_StrToIntExW(s, 0, &v); return v; }
-static WINAPI int tt_StrToIntA(const char *s) { return s ? atoi(s) : 0; }
-static WINAPI BOOL tt_StrToIntExA(const char *s, DWORD flags, int *out) { if (!s) return FALSE; WCHAR *w = tt_u2w(s, -1); BOOL r = tt_StrToIntExW(w, flags, out); free(w); return r; }
-static WINAPI BOOL tt_StrTrimW(WCHAR *s, const WCHAR *set)
-{
-    if (!s || !set) return FALSE;
-    auto in = [&](WCHAR c) { for (const WCHAR *p = set; *p; p++) if (*p == c) return true; return false; };
-    size_t n = tt_wcslen(s), a = 0; while (a < n && in(s[a])) a++;
-    size_t b = n; while (b > a && in(s[b - 1])) b--;
-    if (a == 0 && b == n) return FALSE;
-    memmove(s, s + a, (b - a) * 2); s[b - a] = 0;
-    return TRUE;
-}
-/* "Explorer" order: digit runs compare by value */
 static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
@@ -263,13 +176,15 @@ static WCHAR locale_sep(DWORD type, WCHAR dflt)
     WCHAR b[8] = {};
     return gli && gli(0x400 /* LOCALE_USER_DEFAULT */, type, b, 8) > 1 ? b[0] : dflt;
 }
-static std::u16string byte_size_text(ULONGLONG n, bool round)
+static std::u16string byte_size_text(ULONGLONG n, bool round, bool is_signed = false)
 {
     char tmp[64];
+    /* the LONGLONG functions print negative sizes as bytes ("-1023 bytes") */
+    if (is_signed && (LONGLONG)n < 0) { snprintf(tmp, sizeof tmp, "%lld bytes", (long long)n); return u8to16(tmp); }
     if (n < 1024) { snprintf(tmp, sizeof tmp, "%llu bytes", (unsigned long long)n); return u8to16(tmp); }
     static const char *const units[] = { "KB", "MB", "GB", "TB", "PB", "EB" };
     int i = 0, shift = 10;
-    while (i < 5 && (n >> shift) >= 1024) { i++; shift += 10; }
+    while (i < 5 && (n >> shift) >= 1000) { i++; shift += 10; }   /* "0.99 MB", not "1022 KB" */
     ULONGLONG whole = n >> shift, rem = n & ((1ULL << shift) - 1);
     int decimals = whole >= 100 ? 0 : whole >= 10 ? 1 : 2;
     ULONGLONG scale = decimals == 2 ? 100 : decimals == 1 ? 10 : 1;
@@ -296,7 +211,7 @@ static WCHAR *put_text(const std::u16string &s, WCHAR *buf, UINT cap, bool all_o
     memcpy(buf, s.data(), k * sizeof(WCHAR)); buf[k] = 0;
     return buf;
 }
-static WINAPI WCHAR *tt_StrFormatByteSizeW(LONGLONG n, WCHAR *buf, UINT cap) { return put_text(byte_size_text((ULONGLONG)n, false), buf, cap, false); }
+static WINAPI WCHAR *tt_StrFormatByteSizeW(LONGLONG n, WCHAR *buf, UINT cap) { return put_text(byte_size_text((ULONGLONG)n, false, true), buf, cap, false); }
 /* SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT 1, SFBS_FLAGS_TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS 2 */
 static WINAPI LONG tt_StrFormatByteSizeEx(ULONGLONG n, int flags, WCHAR *buf, UINT cap)
 {
@@ -316,16 +231,18 @@ static char *to_ansi_size(const std::u16string &s, char *buf, UINT cap)
     memcpy(buf, a.data(), k); buf[k] = 0;
     return buf;
 }
-static WINAPI char *tt_StrFormatByteSize64A(LONGLONG n, char *buf, UINT cap) { return to_ansi_size(byte_size_text((ULONGLONG)n, false), buf, cap); }
+static WINAPI char *tt_StrFormatByteSize64A(LONGLONG n, char *buf, UINT cap) { return to_ansi_size(byte_size_text((ULONGLONG)n, false, true), buf, cap); }
 /* StrFormatByteSizeA takes a DWORD (bug: it was the 64-bit function, which read the buffer pointer
  * as the size's high half on x86) */
 static WINAPI char *tt_StrFormatByteSizeA(DWORD n, char *buf, UINT cap) { return to_ansi_size(byte_size_text(n, false), buf, cap); }
 static WINAPI WCHAR *tt_StrFormatKBSizeW(LONGLONG n, WCHAR *buf, UINT cap)
 {
-    unsigned long long k = ((unsigned long long)n + 1023) / 1024;
-    std::string digits = std::to_string(k);
+    /* rounded up to whole kilobytes; negative sizes above -1024 give "0 KB" */
+    long long k = n > 0 ? (long long)(((unsigned long long)n + 1023) / 1024) : (n + 1023) / 1024;
+    std::string digits = std::to_string(k < 0 ? -k : k);
     WCHAR sep = locale_sep(0x0F /* LOCALE_STHOUSAND */, ',');
     std::u16string s;
+    if (k < 0) s += u'-';
     for (size_t i = 0; i < digits.size(); i++) { s += (char16_t)digits[i]; if ((digits.size() - i - 1) % 3 == 0 && i + 1 < digits.size()) s += (char16_t)sep; }
     s += u" KB";
     return put_text(s, buf, cap, true);
@@ -529,7 +446,7 @@ static WINAPI LONG tt_SHLoadIndirectString(const WCHAR *src, WCHAR *out, UINT ca
     (void)reserved;
     if (!src || !out || !cap) return E_INVALIDARG;
     if (src[0] == '@') { out[0] = 0; return E_FAIL; }
-    tt_StrCpyNW(out, src, (int)cap);
+    put(out, W(src), cap);
     return S_OK;
 }
 static WINAPI LONG tt_SHAutoComplete(HWND h, DWORD f) { (void)h; (void)f; return S_OK; }
@@ -678,17 +595,12 @@ TT_EXPORTS("ole32", ole32_streams, TT_X(CreateStreamOnHGlobal), TT_X(GetHGlobalF
 TT_EXPORTS("shlwapi", shlwapi,
     TT_X(PathIsURLW), TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(UrlUnescapeW), TT_X(UrlUnescapeA), TT_X(PathCreateFromUrlW),
     TT_X(UrlCreateFromPathW),
-    TT_X(StrCmpW), TT_X(StrCmpIW), TT_X(StrCmpNW), TT_X(StrCmpNIW), TT_X(StrCmpIA), TT_X(StrCmpNIA), TT_X(StrCmpNA), TT_X(ChrCmpIW),
-    TT_X(StrStrW), TT_X(StrStrIW), TT_X(StrRStrIW), TT_X(StrStrIA), TT_X(StrStrA), TT_X(StrChrW), TT_X(StrChrIW), TT_X(StrRChrW),
-    TT_X(StrRChrIW), TT_X(StrChrA), TT_X(StrRChrA), TT_X(StrPBrkW), TT_X(StrSpnW), TT_X(StrCSpnW), TT_X(StrDupW), TT_X(StrDupA),
-    TT_X(StrCpyW), TT_X(StrCpyNW), { "StrNCpyW", (void *)tt_StrCpyNW }, TT_X(StrCatW), TT_X(StrCatBuffW), TT_X(StrNCatW),
-    TT_X(StrToIntExW), TT_X(StrToIntW), TT_X(StrToIntA), TT_X(StrToIntExA), TT_X(StrTrimW), TT_X(StrCmpLogicalW),
+    TT_X(StrCmpLogicalW),
     TT_X(StrFormatByteSizeW), TT_X(StrFormatByteSizeEx), TT_X(StrFormatByteSize64A), TT_X(StrFormatByteSizeA),
-    TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA),
+    TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA), { "wvsprintfWrapW", (void *)tt_wvsprintfW },
     TT_X(SHGetValueW), TT_X(SHGetValueA), TT_X(SHQueryValueExW), TT_X(SHQueryValueExA), TT_X(SHSetValueW), TT_X(SHDeleteKeyW), TT_X(SHDeleteValueW), TT_X(SHRegGetValueW),
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),
     TT_X(SHLoadIndirectString), TT_X(SHAutoComplete), TT_X(AssocQueryStringW), TT_X(AssocQueryStringA),
     TT_X(SHCreateStreamOnFileEx), TT_X(SHCreateStreamOnFileW), TT_X(SHCreateStreamOnFileA), TT_X(SHCreateMemStream))
-/* shell32 also exports StrRStrIW; user32 the wsprintf family */
-TT_EXPORTS("shell32", shell32_str, TT_X(StrRStrIW), { "StrStrIW", (void *)tt_StrStrIW }, { "StrChrW", (void *)tt_StrChrW })
+/* user32 the wsprintf family */
 TT_EXPORTS("user32", user32_wsprintf, TT_X(wsprintfW), TT_X(wsprintfA), TT_X(wvsprintfW), TT_X(wvsprintfA))
