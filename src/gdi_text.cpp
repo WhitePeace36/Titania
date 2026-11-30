@@ -3,7 +3,9 @@
  *
  * A LOGFONT is matched through fontconfig (Windows family names map to the usual aliases:
  * "MS Shell Dlg"/"Tahoma"/"Segoe UI" to sans-serif, "Courier New"/"Consolas" to monospace, ...).
- * Faces are cached per font and device size. Characters a face lacks come from a fallback face
+ * Matches, open font files, sized faces and their rendered glyphs are cached process-wide (see the
+ * comment above ft_file), so fonts created per frame cost a hash lookup, not a fontconfig match.
+ * Characters a face lacks come from a fallback face
  * fontconfig picks for that character, so mixed-script text renders like with Windows' font
  * linking. Glyphs are rendered grayscale (monochrome for NONANTIALIASED_QUALITY) and blended
  * with the text colour; advances are whole pixels, as GDI's are.
@@ -22,9 +24,11 @@
 #include FT_OUTLINE_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SFNT_NAMES_H
+#include FT_SIZES_H
 #include <math.h>
 #include <wctype.h>
 #include <algorithm>
+#include <list>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -34,30 +38,105 @@ FT_Library ft;
 pthread_once_t ft_once = PTHREAD_ONCE_INIT;
 void ft_init() { FT_Init_FreeType(&ft); FcInit(); }
 
+/* Fonts the program added. A memory resource (AddFontMemResourceEx) keeps one copy of its data,
+ * shared by its faces and by the open FT_Faces made from it. */
+struct mem_font { std::vector<uint8_t> data; int refs = 0; };
+struct private_font {
+    std::string family, path;   /* path: the Unix file (empty for memory fonts) */
+    int index;
+    mem_font *mem;
+    bool enumerable;            /* a file added without FR_NOT_ENUM (memory fonts never are) */
+    uintptr_t resource;         /* AddFontMemResourceEx handle (0 for files) */
+};
+std::vector<private_font> private_fonts;
+/* bumped whenever the private fonts change: cached matches and enumeration data are stale then */
+unsigned font_generation = 1;
+
+/* Every cache here is guarded by the GDI lock (gdi_guard): face_for and the functions below run
+ * under it.
+ *
+ * ft_file: one FT_Face per font file and face index, shared by all sizes and fonts using it.
+ * gdi_face: a file at one pixel size, width scale and render mode (its own FT_Size on the shared
+ *   FT_Face, plus rendered glyphs and character fallbacks), shared by all fonts realized at it.
+ * Requests: the LOGFONT fields matching depends on + the DC scale -> gdi_face, LRU-bounded; programs
+ *   that create and delete the same fonts every frame hit it instead of fontconfig.
+ * Matches: family/weight/slant/pitch (or a fallback character) -> font file, fontconfig's answer. */
+struct ft_file { std::string key, path; int index = 0; FT_Face face = nullptr; mem_font *mem = nullptr; int refs = 0; };
+std::unordered_map<std::string, ft_file *> files;
+
+std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
+ft_file *open_file(const std::string &path, int index, mem_font *mem)
+{
+    char tail[48]; snprintf(tail, sizeof tail, "\n%d\n%p", index, (void *)mem);
+    std::string key = path + tail;
+    auto it = files.find(key);
+    if (it != files.end()) { it->second->refs++; return it->second; }
+    FT_Face face;
+    if (mem ? FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), index, &face) : FT_New_Face(ft, path.c_str(), index, &face)) return nullptr;
+    ft_file *f = new ft_file();
+    f->key = key; f->path = path; f->index = index; f->face = face; f->mem = mem; f->refs = 1;
+    if (mem) mem->refs++;
+    files[key] = f;
+    return f;
+}
+void release_file(ft_file *f)
+{
+    if (--f->refs) return;
+    files.erase(f->key);
+    FT_Done_Face(f->face);
+    if (f->mem && !--f->mem->refs) delete f->mem;
+    delete f;
+}
+
 struct glyph { int left = 0, top = 0, w = 0, h = 0, pitch = 0; int adv = 0; std::vector<uint8_t> bits; bool mono = false; };
+struct outline_box { FT_BBox cbox; FT_Pos adv; };
+const size_t max_glyphs = 4096;   /* per face and size: a CJK font's whole repertoire is not kept */
 struct gdi_face_impl {
-    FT_Face face = nullptr;
-    std::vector<uint8_t> memory;   /* AddFontMemResourceEx data */
+    ft_file *file = nullptr;
+    FT_Face face = nullptr;        /* file->face: activate() selects this size on it */
+    FT_Size size = nullptr;
     int em = 0;                    /* pixel size (device) */
     int ascent = 0, descent = 0, ext_leading = 0, avg_width = 0, max_width = 0;
     bool mono_render = false;
-    std::unordered_map<uint32_t, glyph> glyphs;   /* by glyph index */
+    std::unordered_map<uint32_t, glyph> glyphs;        /* by glyph index */
+    std::unordered_map<uint32_t, outline_box> boxes;   /* GetGlyphOutline metrics: glyph index | unhinted << 31 */
     std::string family, style, path;
     int index = 0;
     double xscale = 1;             /* lfWidth */
 };
-struct private_font { std::string family; std::vector<uint8_t> data; std::string path; int index; };
-std::vector<private_font> private_fonts;
+/* takes over one reference to the file */
+bool impl_init(gdi_face_impl &f, ft_file *file)
+{
+    if (FT_New_Size(file->face, &f.size)) { f.size = nullptr; release_file(file); return false; }
+    f.file = file; f.face = file->face; f.path = file->path; f.index = file->index;
+    f.family = f.face->family_name ? f.face->family_name : "";
+    f.style = f.face->style_name ? f.face->style_name : "Regular";
+    return true;
+}
+void impl_done(gdi_face_impl &f) { if (f.size) FT_Done_Size(f.size); if (f.file) release_file(f.file); }
+FT_Face activate(gdi_face_impl &f) { if (f.face->size != f.size) FT_Activate_Size(f.size); return f.face; }
+struct face_key {
+    ft_file *file; int em; double xscale; bool mono;
+    bool operator<(const face_key &o) const
+    {
+        if (file != o.file) return file < o.file;
+        if (em != o.em) return em < o.em;
+        if (xscale != o.xscale) return xscale < o.xscale;
+        return mono < o.mono;
+    }
+};
 }
 struct gdi_face {
     gdi_face_impl main;
-    std::map<uint32_t, gdi_face *> fallback;   /* by codepoint block */
+    std::map<uint32_t, gdi_face_impl *> fallback;   /* by codepoint block (owned; nullptr: none) */
+    face_key key;
+    int refs = 0;
 };
 namespace {
 struct font_cache { double sy, sx; gdi_face *face; };
-std::unordered_map<gdi_font *, std::vector<font_cache>> sized;
+std::unordered_map<gdi_font *, std::vector<font_cache>> sized;   /* per font: the faces it was realized at */
+std::map<face_key, gdi_face *> faces;
 
-std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
 /* Windows family names and their fontconfig counterparts */
 std::string family_for(const std::string &face, int pitch)
 {
@@ -73,22 +152,18 @@ std::string family_for(const std::string &face, int pitch)
     for (auto &m : map) if (l == m.win) return m.fc;
     return face;
 }
-bool load(gdi_face_impl &f, const std::string &path, int index, const std::vector<uint8_t> *mem)
-{
-    if (mem) { f.memory = *mem; return !FT_New_Memory_Face(ft, f.memory.data(), (FT_Long)f.memory.size(), index, &f.face); }
-    return !FT_New_Face(ft, path.c_str(), index, &f.face);
-}
+int fc_weight(int weight) { return weight >= 700 ? FC_WEIGHT_BOLD : weight >= 600 ? FC_WEIGHT_DEMIBOLD : weight >= 500 ? FC_WEIGHT_MEDIUM : weight > 0 && weight <= 300 ? FC_WEIGHT_LIGHT : FC_WEIGHT_REGULAR; }
 /* the file for a family, weight and slant (private fonts first) */
-bool find_file(const std::string &family, int weight, bool italic, int pitch, std::string *path, int *index, const std::vector<uint8_t> **mem, uint32_t need_char = 0)
+bool find_file_uncached(const std::string &family, int weight, bool italic, int pitch, std::string *path, int *index, mem_font **mem, uint32_t need_char)
 {
     *mem = nullptr;
     if (!need_char)
         for (private_font &p : private_fonts)
-            if (lower(p.family) == lower(family)) { *path = p.path; *index = p.index; *mem = p.data.empty() ? nullptr : &p.data; return true; }
+            if (lower(p.family) == lower(family)) { *path = p.path; *index = p.index; *mem = p.mem; return true; }
     FcPattern *pat = FcPatternCreate();
     std::string fam = family_for(family, pitch);
     FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam.c_str());
-    FcPatternAddInteger(pat, FC_WEIGHT, weight >= 700 ? FC_WEIGHT_BOLD : weight >= 600 ? FC_WEIGHT_DEMIBOLD : weight >= 500 ? FC_WEIGHT_MEDIUM : weight > 0 && weight <= 300 ? FC_WEIGHT_LIGHT : FC_WEIGHT_REGULAR);
+    FcPatternAddInteger(pat, FC_WEIGHT, fc_weight(weight));
     FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
     if ((pitch & 3) == 1) FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
     FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
@@ -105,9 +180,30 @@ bool find_file(const std::string &family, int weight, bool italic, int pitch, st
     FcPatternDestroy(m);
     return ok;
 }
+struct match { bool ok; std::string path; int index; mem_font *mem; };
+std::unordered_map<std::string, match> matches;
+unsigned matches_generation;
+const size_t max_matches = 4096;
+bool find_file(const std::string &family, int weight, bool italic, int pitch, std::string *path, int *index, mem_font **mem, uint32_t need_char = 0)
+{
+    if (matches_generation != font_generation) { matches.clear(); matches_generation = font_generation; }
+    char tail[64]; snprintf(tail, sizeof tail, "\n%d\n%d\n%d\n%u", fc_weight(weight), italic ? 1 : 0, (pitch & 3) == 1 ? 1 : 0, need_char);
+    std::string key = lower(family) + tail;
+    auto it = matches.find(key);
+    if (it == matches.end()) {
+        match m = { false, {}, 0, nullptr };
+        m.ok = find_file_uncached(family, weight, italic, pitch, &m.path, &m.index, &m.mem, need_char);
+        if (matches.size() >= max_matches) matches.clear();
+        it = matches.emplace(key, m).first;
+    }
+    if (!it->second.ok) return false;
+    *path = it->second.path; *index = it->second.index; *mem = it->second.mem;
+    return true;
+}
 void set_size(gdi_face_impl &f, int em, double xscale)
 {
     f.em = em; f.xscale = xscale;
+    activate(f);
     FT_Set_Pixel_Sizes(f.face, (FT_UInt)std::max(1L, lround(em * xscale)), (FT_UInt)std::max(1, em));
     FT_Size_Metrics &sm = f.face->size->metrics;
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f.face, FT_SFNT_OS2);
@@ -130,36 +226,103 @@ void set_size(gdi_face_impl &f, int em, double xscale)
         else f.avg_width = std::max(1, em / 2);
     }
 }
-/* the face for a font at the DC's scale */
-gdi_face *face_for(gdi_font *font, gdi_dc *dc)
+/* a file at a size: shared, one more reference */
+gdi_face *get_face(ft_file *file, int em, double xscale, bool mono)
 {
-    pthread_once(&ft_once, ft_init);
-    const LOGFONTW_ &lf = font->lf;
-    double sy = dc ? gdi_scale_y(dc) : 1, sx = dc ? gdi_scale_x(dc) : 1;
-    std::vector<font_cache> &cache = sized[font];
-    for (const font_cache &c : cache) if (c.sy == sy && c.sx == sx) return c.face;
+    face_key k = { file, em, xscale, mono };
+    auto it = faces.find(k);
+    if (it != faces.end()) { it->second->refs++; return it->second; }
     gdi_face *f = new gdi_face();
+    file->refs++;
+    if (!impl_init(f->main, file)) { delete f; return nullptr; }
+    f->main.mono_render = mono;
+    set_size(f->main, em, xscale);
+    f->key = k; f->refs = 1;
+    faces[k] = f;
+    return f;
+}
+void release_face(gdi_face *f)
+{
+    if (--f->refs) return;
+    faces.erase(f->key);
+    for (auto &fb : f->fallback) if (fb.second) { impl_done(*fb.second); delete fb.second; }
+    impl_done(f->main);
+    delete f;
+}
+/* a LOGFONT at a DC scale -> a new reference to its face */
+gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
+{
     tt::U8 name(lf.lfFaceName);
-    std::string path; int index = 0; const std::vector<uint8_t> *mem = nullptr;
-    if (!find_file(name.c_str(), lf.lfWeight, lf.lfItalic, lf.lfPitchAndFamily, &path, &index, &mem) || !load(f->main, path, index, mem)) {
-        if (!find_file("sans-serif", lf.lfWeight, lf.lfItalic, 0, &path, &index, &mem) || !load(f->main, path, index, mem)) { delete f; return nullptr; }
-    }
-    f->main.path = path; f->main.index = index;
-    f->main.family = f->main.face->family_name ? f->main.face->family_name : "";
-    f->main.style = f->main.face->style_name ? f->main.face->style_name : "Regular";
+    std::string path; int index = 0; mem_font *mem = nullptr;
+    ft_file *file = nullptr;
+    if (find_file(name.c_str(), lf.lfWeight, lf.lfItalic, lf.lfPitchAndFamily, &path, &index, &mem)) file = open_file(path, index, mem);
+    if (!file && find_file("sans-serif", lf.lfWeight, lf.lfItalic, 0, &path, &index, &mem)) file = open_file(path, index, mem);
+    if (!file) return nullptr;
+    FT_Face face = file->face;
     /* lfHeight < 0: the em size; > 0: the cell height (ascent + descent); 0: a default */
     int em;
     if (lf.lfHeight < 0) em = (int)lround(-lf.lfHeight * sy);
     else {
         int cell = lf.lfHeight ? (int)lround(lf.lfHeight * sy) : 16;
-        TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f->main.face, FT_SFNT_OS2);
-        double units = os2 && os2->usWinAscent + os2->usWinDescent ? os2->usWinAscent + os2->usWinDescent : f->main.face->height ? f->main.face->height : f->main.face->units_per_EM;
-        em = (int)lround(cell * (double)f->main.face->units_per_EM / units);
+        TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+        double units = os2 && os2->usWinAscent + os2->usWinDescent ? os2->usWinAscent + os2->usWinDescent : face->height ? face->height : face->units_per_EM;
+        em = (int)lround(cell * (double)face->units_per_EM / units);
     }
     if (em < 1) em = 1;
-    set_size(f->main, em, 1);
-    if (lf.lfWidth > 0 && f->main.avg_width > 0) set_size(f->main, em, lf.lfWidth * sx / f->main.avg_width);
-    f->main.mono_render = lf.lfQuality == 3;   /* NONANTIALIASED_QUALITY */
+    bool mono = lf.lfQuality == 3;   /* NONANTIALIASED_QUALITY */
+    gdi_face *f = get_face(file, em, 1, mono);
+    if (f && lf.lfWidth > 0 && f->main.avg_width > 0) {
+        gdi_face *w = get_face(file, em, lf.lfWidth * sx / f->main.avg_width, mono);
+        release_face(f);
+        f = w;
+    }
+    release_file(file);
+    return f;
+}
+/* the request cache: the LOGFONT fields that matching and sizing read (face names compare ASCII
+ * case-insensitively, like fontconfig's family names) and the DC scale */
+struct request { std::string key; gdi_face *face; };
+std::list<request> lru;
+std::unordered_map<std::string, std::list<request>::iterator> requests;
+unsigned requests_generation;
+const size_t max_requests = 256;
+std::string request_key(const LOGFONTW_ &lf, double sy, double sx)
+{
+    struct { double sy, sx; LONG height, width, weight; BYTE italic, charset, mono, pitch; WCHAR face[32]; } k;
+    memset(&k, 0, sizeof k);
+    k.sy = sy; k.sx = sx; k.height = lf.lfHeight; k.width = lf.lfWidth; k.weight = lf.lfWeight;
+    k.italic = lf.lfItalic ? 1 : 0; k.charset = lf.lfCharSet; k.mono = lf.lfQuality == 3; k.pitch = lf.lfPitchAndFamily;
+    for (int i = 0; i < 31 && lf.lfFaceName[i]; i++) { WCHAR c = lf.lfFaceName[i]; k.face[i] = c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
+    return std::string((const char *)&k, sizeof k);
+}
+void flush_requests()
+{
+    for (request &r : lru) release_face(r.face);
+    lru.clear(); requests.clear();
+}
+gdi_face *resolve(const LOGFONTW_ &lf, double sy, double sx)
+{
+    if (requests_generation != font_generation) { flush_requests(); requests_generation = font_generation; }
+    std::string key = request_key(lf, sy, sx);
+    auto it = requests.find(key);
+    if (it != requests.end()) { lru.splice(lru.begin(), lru, it->second); return it->second->face; }
+    gdi_face *f = realize(lf, sy, sx);
+    if (!f) return nullptr;
+    lru.push_front({ key, f });
+    requests[key] = lru.begin();
+    while (lru.size() > max_requests) { requests.erase(lru.back().key); release_face(lru.back().face); lru.pop_back(); }
+    return f;
+}
+/* the face for a font at the DC's scale */
+gdi_face *face_for(gdi_font *font, gdi_dc *dc)
+{
+    pthread_once(&ft_once, ft_init);
+    double sy = dc ? gdi_scale_y(dc) : 1, sx = dc ? gdi_scale_x(dc) : 1;
+    std::vector<font_cache> &cache = sized[font];
+    for (const font_cache &c : cache) if (c.sy == sy && c.sx == sx) return c.face;
+    gdi_face *f = resolve(font->lf, sy, sx);
+    if (!f) return nullptr;
+    f->refs++;
     cache.push_back({ sy, sx, f });
     return f;
 }
@@ -167,25 +330,28 @@ gdi_face_impl *fallback_for(gdi_face *f, uint32_t ch)
 {
     uint32_t block = ch >> 8;
     auto it = f->fallback.find(block);
-    if (it != f->fallback.end()) return it->second ? &it->second->main : nullptr;
-    std::string path; int index; const std::vector<uint8_t> *mem;
-    gdi_face *fb = nullptr;
-    if (find_file(f->main.family, 400, false, 0, &path, &index, &mem, ch) && path != f->main.path) {
-        fb = new gdi_face();
-        if (load(fb->main, path, index, nullptr)) { fb->main.path = path; fb->main.mono_render = f->main.mono_render; set_size(fb->main, f->main.em, f->main.xscale); }
-        else { delete fb; fb = nullptr; }
-    }
+    if (it != f->fallback.end()) return it->second;
+    std::string path; int index; mem_font *mem;
+    gdi_face_impl *fb = nullptr;
+    if (find_file(f->main.family, 400, false, 0, &path, &index, &mem, ch) && path != f->main.path)
+        if (ft_file *file = open_file(path, index, nullptr)) {
+            fb = new gdi_face_impl();
+            if (impl_init(*fb, file)) { fb->mono_render = f->main.mono_render; set_size(*fb, f->main.em, f->main.xscale); }
+            else { delete fb; fb = nullptr; }
+        }
     f->fallback[block] = fb;
-    return fb ? &fb->main : nullptr;
+    return fb;
 }
 const glyph &render(gdi_face_impl &f, FT_UInt gi)
 {
     auto it = f.glyphs.find(gi);
     if (it != f.glyphs.end()) return it->second;
+    if (f.glyphs.size() >= max_glyphs) f.glyphs.clear();
     glyph &g = f.glyphs[gi];
+    FT_Face face = activate(f);
     int flags = FT_LOAD_DEFAULT | (f.mono_render ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
-    if (FT_Load_Glyph(f.face, gi, flags)) return g;
-    FT_GlyphSlot s = f.face->glyph;
+    if (FT_Load_Glyph(face, gi, flags)) return g;
+    FT_GlyphSlot s = face->glyph;
     g.adv = (int)((s->advance.x + 32) >> 6);
     if (FT_Render_Glyph(s, f.mono_render ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return g;
     FT_Bitmap &b = s->bitmap;
@@ -292,11 +458,7 @@ void gdi_font_destroy(gdi_font *f)
 {
     auto it = sized.find(f);
     if (it == sized.end()) return;
-    for (font_cache &c : it->second) {
-        for (auto &fb : c.face->fallback) if (fb.second) { FT_Done_Face(fb.second->main.face); delete fb.second; }
-        FT_Done_Face(c.face->main.face);
-        delete c.face;
-    }
+    for (font_cache &c : it->second) release_face(c.face);
     sized.erase(it);
 }
 
@@ -669,14 +831,26 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     FT_UInt gi; gdi_face_impl *fi;
     if (fmt & 0x80 /* GGO_GLYPH_INDEX */) { gi = ch; fi = &f->main; } else fi = char_face(f, ch, &gi);
     UINT kind = fmt & 0x7;
-    int load = (fmt & 0x100 /* GGO_UNHINTED */) ? FT_LOAD_NO_HINTING : FT_LOAD_DEFAULT;
-    if (FT_Load_Glyph(fi->face, gi, load)) return 0xFFFFFFFF;
-    FT_GlyphSlot s = fi->face->glyph;
-    FT_BBox bb; FT_Outline_Get_CBox(&s->outline, &bb);
+    bool unhinted = fmt & 0x100 /* GGO_UNHINTED */;
+    int load = unhinted ? FT_LOAD_NO_HINTING : FT_LOAD_DEFAULT;
+    /* GGO_METRICS (layout code asks per character, per frame) comes from the face's box cache */
+    uint32_t box_key = gi | (unhinted ? 0x80000000u : 0);
+    auto cached = kind == 0 ? fi->boxes.find(box_key) : fi->boxes.end();
+    FT_BBox bb; FT_Pos adv;
+    FT_GlyphSlot s = nullptr;
+    if (cached != fi->boxes.end()) { bb = cached->second.cbox; adv = cached->second.adv; }
+    else {
+        if (FT_Load_Glyph(activate(*fi), gi, load)) return 0xFFFFFFFF;
+        s = fi->face->glyph;
+        FT_Outline_Get_CBox(&s->outline, &bb);
+        adv = s->advance.x;
+        if (fi->boxes.size() >= max_glyphs) fi->boxes.clear();
+        fi->boxes[box_key] = { bb, adv };
+    }
     long x0 = bb.xMin >> 6, y0 = bb.yMin >> 6, x1 = (bb.xMax + 63) >> 6, y1 = (bb.yMax + 63) >> 6;
     gm->gmBlackBoxX = (UINT)std::max(1L, x1 - x0); gm->gmBlackBoxY = (UINT)std::max(1L, y1 - y0);
     gm->gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
-    gm->gmCellIncX = (short)((s->advance.x + 32) >> 6); gm->gmCellIncY = 0;
+    gm->gmCellIncX = (short)((adv + 32) >> 6); gm->gmCellIncY = 0;
     if (kind == 0) return 1;   /* GGO_METRICS */
     if (kind == 2 || kind == 3) {   /* GGO_NATIVE, GGO_BEZIER */
         outline_writer w; w.cubic = kind == 3;
@@ -994,11 +1168,12 @@ static int add_font_file(const char *unix_path)
     for (int i = 0; ; i++) {
         if (FT_New_Face(ft, unix_path, i, &f)) break;
         int count = (int)f->num_faces;
-        if (f->family_name) { private_fonts.push_back({ f->family_name, {}, unix_path, i }); added++; }
+        if (f->family_name) { private_fonts.push_back({ f->family_name, unix_path, i, nullptr, true, 0 }); added++; }
         FT_Done_Face(f);
         if (i + 1 >= count) break;
     }
     FcConfigAppFontAddFile(nullptr, (const FcChar8 *)unix_path);
+    font_generation++;
     return added;
 }
 static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
@@ -1024,16 +1199,19 @@ static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, 
     if (!data || !size) return nullptr;
     pthread_once(&ft_once, ft_init);
     gdi_guard g;
-    std::vector<uint8_t> copy((uint8_t *)data, (uint8_t *)data + size);
+    mem_font *mem = new mem_font();
+    mem->data.assign((uint8_t *)data, (uint8_t *)data + size);
     FT_Face f;
     int added = 0;
     for (int i = 0; ; i++) {
-        if (FT_New_Memory_Face(ft, copy.data(), (FT_Long)copy.size(), i, &f)) break;
+        if (FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), i, &f)) break;
         int n = (int)f->num_faces;
-        if (f->family_name) { private_fonts.push_back({ f->family_name, copy, "", i }); added++; }
+        if (f->family_name) { private_fonts.push_back({ f->family_name, "", i, mem, true, 0 }); mem->refs++; added++; }
         FT_Done_Face(f);
         if (i + 1 >= n) break;
     }
+    if (!added) delete mem;
+    else font_generation++;
     if (count) *count = (DWORD)added;
     return added ? (HANDLE)(uintptr_t)(0xF0F00000 + private_fonts.size()) : nullptr;
 }
