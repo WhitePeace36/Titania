@@ -164,6 +164,8 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_ALLOW_TEARING` | request async presentation (`tearing-control-v1`) for OpenGL and other processes' frames; Vulkan (DXVK, VKD3D-Proton) tears with vsync off by itself |
 | `TITANIA_COMMIT_PACING` | `fifo`, `time` or `both`: GDI animation frames queue behind each other in the compositor (`fifo-v1` barriers, `commit-timing-v1` timestamps) instead of replacing a frame not shown yet; off by default (costs up to half a refresh of latency, see ARCHITECTURE §8); `track` only keeps the statistics |
 | `TITANIA_INHIBIT_SHORTCUTS` | `1` = a focused fullscreen window takes the compositor's shortcuts (Alt+Tab, the Windows key; `keyboard-shortcuts-inhibit-v1`); default off, so they keep working in fullscreen games as on Windows |
+| `TITANIA_EXPLICIT_SYNC` | `0`: swapchains on another process's window (a launcher's embedded browser) never use `linux-drm-syncobj-v1`; the presenter waits for the GPU as before |
+| `TITANIA_XP_STATS` | `1`: log what those swapchains cost: time in `vkQueuePresentKHR`, time from there to the commit and to the screen |
 | `TITANIA_AUDIO` | `null` = never connect to a sound server (silent real-time endpoint) |
 | `TITANIA_TICK_MS` | period at which the clocks in `KUSER_SHARED_DATA` (`TickCount`, `InterruptTime`, `SystemTime`) tick, in ms: `1` (default, finer than Windows on purpose: smoother for games that read the page) to `15.625` (Windows' tick); `timeBeginPeriod` can only make it finer. `GetTickCount`, `GetTickCount64` and `timeGetTime` always read the clock itself (1 ms) |
 | `TITANIA_XINPUT` | `0` = disable gamepads |

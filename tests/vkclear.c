@@ -202,6 +202,26 @@ int main(int argc, char **argv)
     DLOAD(vkCmdClearColorImage); DLOAD(vkQueueSubmit); DLOAD(vkCreateFence); DLOAD(vkWaitForFences); DLOAD(vkResetFences); DLOAD(vkCreateSemaphore);
     DLOAD(vkResetCommandBuffer); DLOAD(vkDeviceWaitIdle); DLOAD(vkDestroySwapchainKHR);
     VkQueue q; vkGetDeviceQueue(dev, qi, 0, &q);
+    /* VKCLEAR_LOAD=n: n blits between two 2048x2048 images in every frame, so that a frame costs
+     * GPU time (what a present must not wait for on the CPU) */
+    int load = getenv("VKCLEAR_LOAD") ? atoi(getenv("VKCLEAR_LOAD")) : 0;
+    VkImage limg[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    if (load > 0) {
+        DLOAD(vkCreateImage); DLOAD(vkGetImageMemoryRequirements); DLOAD(vkAllocateMemory); DLOAD(vkBindImageMemory);
+        LOAD(inst, vkGetPhysicalDeviceMemoryProperties);
+        VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+        for (int i = 0; i < 2; i++) {
+            VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, { 2048, 2048, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+            CHECK(vkCreateImage(dev, &ic, NULL, &limg[i]));
+            VkMemoryRequirements req; vkGetImageMemoryRequirements(dev, limg[i], &req);
+            uint32_t type = 0; while (type < mp.memoryTypeCount && !(req.memoryTypeBits & (1u << type))) type++;
+            VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, type };
+            VkDeviceMemory mem; CHECK(vkAllocateMemory(dev, &mai, NULL, &mem)); CHECK(vkBindImageMemory(dev, limg[i], mem, 0));
+        }
+        printf("GPU load: %d blits of 2048x2048 per frame\n", load);
+    }
+    DLOAD(vkCmdBlitImage);
 
     VkSurfaceCapabilitiesKHR caps; vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps);
     RECT cr; GetClientRect(hwnd, &cr);
@@ -287,6 +307,14 @@ int main(int argc, char **argv)
         float t = frames / (float)frames_wanted;
         VkClearColorValue col = { { 0.1f + 0.8f * t, 0.35f, 0.9f - 0.7f * t, 1.0f } };
         vkCmdClearColorImage(cmd, imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &col, 1, &range);
+        if (load > 0) {
+            VkImageMemoryBarrier lb[2];
+            for (int i = 0; i < 2; i++) { lb[i] = b1; lb[i].image = limg[i]; lb[i].srcAccessMask = 0; lb[i].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; lb[i].newLayout = VK_IMAGE_LAYOUT_GENERAL; }
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, lb);
+            vkCmdClearColorImage(cmd, limg[0], VK_IMAGE_LAYOUT_GENERAL, &col, 1, &range);
+            VkImageBlit blit = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { 0, 0, 0 }, { 2048, 2048, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { 1, 1, 0 }, { 2047, 2047, 1 } } };
+            for (int i = 0; i < load; i++) vkCmdBlitImage(cmd, limg[i & 1], VK_IMAGE_LAYOUT_GENERAL, limg[!(i & 1)], VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+        }
         VkImageMemoryBarrier b2 = b1; b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b2.dstAccessMask = 0; b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b2);
         vkEndCommandBuffer(cmd);

@@ -354,7 +354,19 @@ suspend for the tests; `TITANIA_TICK_START_MS` shifts the interrupt time (tick w
   wraps them with `zwp_linux_dmabuf_v1` and attaches them to the window's content subsurface,
   paced by frame callbacks (FIFO queues, MAILBOX keeps the newest), and gives each back on
   `wl_buffer.release`. Acquire/present fences and semaphores are signalled by importing
-  already-signalled sync files. This is how Chromium's GPU process (ANGLE on D3D11 over DXVK)
+  already-signalled sync files. Without explicit sync, present waits for the frame's GPU work on
+  the CPU before the owner gets the image. With `linux-drm-syncobj-v1` in the owner's compositor
+  (and sync-file export plus DRM syncobj timelines on the presenter's side) nothing waits: the
+  presenter owns one acquire timeline per swapchain and one release timeline per image, passes
+  their fds over the channel, turns each present's fence into the frame's acquire point, and takes
+  an image back when the compositor signals its release point (or the owner returns the frame
+  uncommitted); the owner sets both points with each commit. A window the owner presents into
+  itself (Vulkan, GL) keeps implicit sync: the surface's one syncobj object is the WSI's.
+  `TITANIA_EXPLICIT_SYNC=0` turns it off. The formats offered come from the `linux-dmabuf` v4
+  feedback of the content surface; while the window is fullscreen the presenter allocates with the
+  scan-out tranche's modifiers, and a swapchain made before the list changed reports
+  `VK_SUBOPTIMAL_KHR`. `TITANIA_XP_STATS=1` logs the time in `vkQueuePresentKHR` (presenter) and
+  from there to the commit and the screen (owner, `wp_presentation`). This is how Chromium's GPU process (ANGLE on D3D11 over DXVK)
   renders into the browser's window. Not yet across processes: messages (`SendMessage`/
   `PostMessage`), `FindWindow`/`EnumWindows`, `SetParent` (Chromium's DirectComposition child
   windows would need it), GDI on another process's window.
@@ -389,6 +401,8 @@ suspend for the tests; `TITANIA_TICK_START_MS` shifts the interrupt time (tick w
 | `xdg-dialog-v1` | owned top-level windows are children of the owner's toplevel (`xdg_toplevel.set_parent`, also without this global; re-applied whenever the owner is mapped, never a cycle); dialogs (`#32770`) and windows whose owner is disabled (DialogBox, modal loops) get an `xdg_dialog_v1`, modal while the owner is disabled | no | parent only: no dialog/modal treatment |
 | `ext-idle-notify-v1` | `GetLastInputInfo` sees input to native windows: the seat's resume after a second without input counts as input (v2's input notification ignores inhibitors) | no | only input to Titania windows, `SendInput` and process starts count |
 | `xdg-activation-v1` | bound for focus requests (token plumbing on roadmap) | no | — |
+| `linux-drm-syncobj-v1` | explicit sync for frames of other processes on the content subsurface (acquire and release points per commit); never while a Vulkan WSI or EGL of this process has that surface | no | implicit sync: the presenter waits for the GPU before handing a frame over |
+| `linux-dmabuf-v1` v4 | feedback (format table, tranches) for the same frames: formats best first, the scan-out tranche for fullscreen windows | no | v3 modifier events; without the protocol other processes' frames are not shown |
 | `presentation-time` | vblank timing per output (`src/vblank.cpp`): feedback on every commit Titania makes and chained on the content surface anchors a vblank grid that `DwmFlush`, `DwmGetCompositionTimingInfo`, `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` use; swapchain pacing itself is Mesa's | no | grid of the `wl_output` mode's refresh on CLOCK_MONOTONIC |
 | `fifo-v1`, `commit-timing-v1` | swapchain pacing is **Mesa's Vulkan WSI** (FIFO present mode: barriers, and timestamps for `VK_EXT_present_timing`), see "Frame pacing" in §8; Titania's own use is opt-in (`TITANIA_COMMIT_PACING`) for GDI frames on the toplevel surface, never on the content surface a WSI may own (one object per surface) | no | GDI frames are committed as they come (the default anyway) |
 | `color-management-v1`, `linux-drm-syncobj-v1` | HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Titania passes the swapchain straight through and doesn't hide HDR extensions |

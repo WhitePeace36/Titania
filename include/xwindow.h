@@ -46,9 +46,10 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *info);   /* user32.cpp: answers fo
  * swapchain keeps working and reports VK_SUBOPTIMAL_KHR until the application makes a new one. */
 enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5, XP_TIMELINE = 6, XP_SUBOPTIMAL = 7 };
 #define XP_TIMELINE_ACQUIRE 0xFFFFFFFFu
-/* XP_PRESENT: flags = the VkPresentModeKHR, point = the frame's timeline point (0: implicit sync);
+/* XP_PRESENT: flags = the VkPresentModeKHR, point = the frame's timeline point (0: implicit sync),
+ *             stamp = CLOCK_MONOTONIC ns at vkQueuePresentKHR when TITANIA_XP_STATS measures (else 0);
  * XP_RELEASE: point = the released frame's (0: whatever was presented last) */
-struct tt_xp_msg { uint32_t op, id, w, h, format, offset, stride, flags; uint64_t modifier, point; };
+struct tt_xp_msg { uint32_t op, id, w, h, format, offset, stride, flags; uint64_t modifier, point, stamp; };
 #define TT_XP_MAX_FORMATS 512
 enum { XPF_SYNCOBJ = 1 };   /* tt_xp_formats.flags */
 enum { XPF_SCANOUT = 1 };   /* tt_xp_formats.f[].flags, tt_dmabuf_fmt.flags */
@@ -86,9 +87,17 @@ void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t);
 struct tt_wl_frame {
     struct wp_linux_drm_syncobj_timeline_v1 *acquire, *release;   /* explicit sync: the timelines of `point` */
     uint64_t point;                                               /* 0: an implicitly synchronised frame */
+    /* wp_presentation feedback for this commit (Wayland event thread): the CLOCK_MONOTONIC time it
+     * was shown, 0 when it never was (discarded; also at once without wp_presentation) */
+    void (*shown)(void *data, int64_t ns);
+    void *shown_data;
 };
 /* false: not on screen (or its points cannot be used: the buffer was not committed); frame_done
  * (Wayland event thread, under tt_wl_lock) when the compositor wants the next frame */
 bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f = NULL);
-bool tt_xp_explicit_sync(void);   /* TITANIA_EXPLICIT_SYNC=0 turns it off (either side of a channel) */
+bool tt_xp_explicit_sync(void);
+/* TITANIA_XP_STATS=1: both sides log what a swapchain on another process's window costs: the
+ * presenter the time in vkQueuePresentKHR (wall and CPU), the owner the time from there to the
+ * commit and to the screen (wp_presentation) */
+bool tt_xp_stats(void);   /* TITANIA_EXPLICIT_SYNC=0 turns it off (either side of a channel) */
 int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */

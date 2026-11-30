@@ -1966,6 +1966,32 @@ void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t)
     tt_wl_lock(); wp_linux_drm_syncobj_timeline_v1_destroy(t); tt_wl_unlock();
     flush();
 }
+/* wp_presentation feedback for one such commit (tt_wl_frame.shown) */
+struct remote_shown { void (*cb)(void *, int64_t); void *data; };
+static void remote_shown_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)d; (void)f; (void)o; }
+static void remote_shown_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
+                                   uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    (void)refresh; (void)seq_hi; (void)seq_lo; (void)flags;
+    remote_shown *r = (remote_shown *)d;
+    int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
+    if (wl.pres_clock != CLOCK_MONOTONIC) {   /* as fb_presented: shift by the clocks' offset now */
+        struct timespec a, b;
+        clock_gettime(wl.pres_clock, &a); clock_gettime(CLOCK_MONOTONIC, &b);
+        ns += ((int64_t)b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+    }
+    wp_presentation_feedback_destroy(f);
+    r->cb(r->data, ns > 0 ? ns : 1);
+    delete r;
+}
+static void remote_shown_discarded(void *d, struct wp_presentation_feedback *f)
+{
+    remote_shown *r = (remote_shown *)d;
+    wp_presentation_feedback_destroy(f);
+    r->cb(r->data, 0);
+    delete r;
+}
+static const struct wp_presentation_feedback_listener remote_shown_listener = { remote_shown_output, remote_shown_presented, remote_shown_discarded };
 bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
     if (!wl.ok || !b) return false;
@@ -1988,10 +2014,14 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
         wl_surface_attach(ww->vk_surface, b, 0, 0);
         wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
         if (frame_done) wl_callback_add_listener(wl_surface_frame(ww->vk_surface), &remote_frame_listener, new remote_frame{ frame_done, data });
+        if (f && f->shown && wl.presentation)
+            wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, ww->vk_surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
         wl_surface_commit(ww->vk_surface);
     }
+    bool told = on && f && f->shown && wl.presentation;
     tt_wl_unlock();
     if (on) flush();
+    if (on && f && f->shown && !told) f->shown(f->shown_data, 0);   /* no wp_presentation: never known */
     return on;
 }
 

@@ -495,6 +495,8 @@ struct rswap {
     uint32_t acquire, carrier;
     uint64_t serial;
     int evfd;   /* signalled with a watched release point; -1: this kernel cannot, timed waits instead */
+    /* TITANIA_XP_STATS: the time spent in vkQueuePresentKHR (ns) */
+    uint64_t st_n, st_wall, st_wall_max, st_cpu, st_cpu_max;
 };
 std::vector<dev_rec *> devs;
 std::vector<rswap *> rswaps;
@@ -643,8 +645,12 @@ bool sync_setup(rswap *r)
     if (!ok) sync_teardown(r);
     return ok;
 }
+uint64_t clock_ns(clockid_t c) { timespec t; clock_gettime(c, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 void rswap_free(rswap *r, VkDevice dev)
 {
+    if (r->st_n)
+        tt_log("xp stats (presenter, %s sync): %llu presents, vkQueuePresentKHR wall avg %.1f us (max %.1f), thread CPU avg %.1f us (max %.1f)\n",
+               r->sync ? "explicit" : "implicit", (unsigned long long)r->st_n, r->st_wall / 1e3 / r->st_n, r->st_wall_max / 1e3, r->st_cpu / 1e3 / r->st_n, r->st_cpu_max / 1e3);
     sync_teardown(r);
     if (r->sock >= 0) close(r->sock);   /* the owner drops the buffers */
     for (rimage &i : r->images) { if (i.image) tt_real_vkDestroyImage(dev, i.image, NULL); if (i.mem) tt_real_vkFreeMemory(dev, i.mem, NULL); }
@@ -772,7 +778,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     int sock = tt_xwin_channel(hwnd, &info);
     if (sock < 0) return VK_ERROR_SURFACE_LOST_KHR;
     rswap *r = new rswap{ VK_NULL_HANDLE, d, sock, hwnd, ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, {}, VK_NULL_HANDLE, 0, false, false, ci->presentMode,
-                          false, 0, 0, 0, -1 };
+                          false, 0, 0, 0, -1, 0, 0, 0, 0, 0 };
     /* the owner's compositor formats come first */
     static tt_xp_formats f;
     static pthread_mutex_t fl = PTHREAD_MUTEX_INITIALIZER;
@@ -888,6 +894,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
      * waits for it here; with explicit sync on every swapchain the fence leaves as a sync file and
      * becomes each frame's acquire point, which the compositor waits for. */
     VkDevice dev = first->d->dev;
+    bool stats = tt_xp_stats();
+    uint64_t wall0 = stats ? clock_ns(CLOCK_MONOTONIC) : 0, cpu0 = stats ? clock_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
     bool cpu_wait = false;
     for (uint32_t i = 0; i < pi->swapchainCount && !cpu_wait; i++) { rswap *r = rswap_of(pi->pSwapchains[i]); cpu_wait = !r || !r->sync; }
     std::vector<VkPipelineStageFlags> stages(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -917,6 +925,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         VkResult one = VK_SUCCESS;
         if (r) {
             tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = pi->pImageIndices[i]; m.flags = (pm && i < pm->swapchainCount) ? (uint32_t)pm->pPresentModes[i] : (uint32_t)r->mode;
+            m.stamp = wall0;
             if (r->sync && !r->lost) {
                 m.point = ++r->serial;
                 /* a point that cannot be made would hold the owner's surface up for good: nothing is sent */
@@ -946,6 +955,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         VkResult r2 = tt_real_vkQueuePresentKHR(q, &p);
         for (size_t k = 0; k < lr.size(); k++) if (pi->pResults) pi->pResults[local_pos[k]] = lr[k];
         if (r2 < 0 || (worst == VK_SUCCESS && r2 != VK_SUCCESS)) worst = r2;
+    }
+    if (stats) {
+        uint64_t wall = clock_ns(CLOCK_MONOTONIC) - wall0, cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu0;
+        first->st_n++; first->st_wall += wall; first->st_cpu += cpu;
+        if (wall > first->st_wall_max) first->st_wall_max = wall;
+        if (cpu > first->st_cpu_max) first->st_cpu_max = cpu;
     }
     return worst;
 }

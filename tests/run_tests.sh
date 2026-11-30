@@ -360,7 +360,7 @@ remote_test() {
     [ "$rt_want" = sync ] && rt_sync="printf '%s\n' \"\$out\" | grep -q 'milestone: frame (another process, explicit sync)'"
     [ "$rt_want" = nosync ] && rt_sync="! printf '%s\n' \"\$out\" | grep -q 'explicit sync)'"
     run "$rt_label" "REMOTE FRAMES OK" env TITANIA_TEST_HOOKS=1 TITANIA_MILESTONES=1 "$@" \
-        sh -c "out=\$(../titania vkclear.exe 120 remote $rt_mode 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q '$rt_ok' && printf '%s\n' \"\$out\" | grep -q 'milestone: frame (another process)' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && $rt_sync && echo REMOTE FRAMES OK"
+        sh -c "out=\$(../titania vkclear.exe 120 remote $rt_mode 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q '$rt_ok' && printf '%s\n' \"\$out\" | grep -q 'milestone: frame (another process)' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost\|xp stats' && $rt_sync && echo REMOTE FRAMES OK"
 }
 # with the compositor's wp_linux_drm_syncobj_manager_v1 (KWin) the frames carry acquire and release
 # points and nothing waits for the GPU on the CPU; without it (headless Weston), or with
@@ -381,6 +381,12 @@ remote_tests() {
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out tranche)" fullscreen $rs
     remote_test "remote swapchain: the window is destroyed (VK_ERROR_SURFACE_LOST_KHR)" lost $rs
     remote_test "remote swapchain: the owning process dies (VK_ERROR_SURFACE_LOST_KHR)" kill $rs
+    # TITANIA_XP_STATS=1: both sides say what the frames cost. With a GPU load of several ms per frame
+    # (VKCLEAR_LOAD blits) an explicitly synchronised present does not wait for it: well under 3 ms on
+    # average, where the implicit path takes the frame's GPU time
+    xs_limit=1000000; [ $rs = sync ] && xs_limit=3000
+    run "remote swapchain: TITANIA_XP_STATS (time in vkQueuePresentKHR, present-to-commit/-display${rs:+; $rn})" "XP STATS OK" env TITANIA_XP_STATS=1 VKCLEAR_LOAD=12 \
+        sh -c "out=\$(../titania vkclear.exe 120 remote 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKCLEAR REMOTE OK' && printf '%s\n' \"\$out\" | grep -q 'xp stats (owner.* frames committed' && printf '%s\n' \"\$out\" | sed -n 's/.*xp stats (presenter, [a-z]* sync): 120 presents, vkQueuePresentKHR wall avg \([0-9.]*\) us.*/\1/p' | awk -v lim=$xs_limit 'NF { n++; if (\$1 + 0 >= lim) bad = 1 } END { exit !(n == 1 && !bad) }' && echo XP STATS OK"
     if [ $rs = sync ]; then
         remote_test "remote swapchain: TITANIA_EXPLICIT_SYNC=0 keeps implicit sync" "" nosync TITANIA_EXPLICIT_SYNC=0
         remote_test "remote swapchain: TITANIA_EXPLICIT_SYNC=0, MAILBOX" mailbox nosync TITANIA_EXPLICIT_SYNC=0
