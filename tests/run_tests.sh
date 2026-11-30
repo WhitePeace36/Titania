@@ -39,6 +39,17 @@ run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRIC
 [ -f "$T/msvceh64.exe" ] && run "msvceh64 (MSVC x64 C++ EH and RTTI via the builtin vcruntime140)" "MSVCEH64 OK" env TITANIA_STRICT=1 ../titania msvceh64.exe
 [ -f "$T/msvcp.exe" ] && run "msvcp (builtin msvcp140: STL exceptions, exception_ptr, error categories, C threads layer, locks, chores, ymath, pmr, atomic waits, locales, facets, iostreams)" "MSVCP OK" env TITANIA_STRICT=1 ../titania msvcp.exe
 [ -f "$T/msvcp_native/msvcp_native.exe" ] && run "msvcp140 shipped with the program wins over the builtin" "MSVCP NATIVE OK" env TITANIA_STRICT=1 ../titania msvcp_native/msvcp_native.exe
+[ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES=msvcp140=b forces the builtin over the program's copy" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 TITANIA_DLLOVERRIDES=msvcp140=b ../titania msvcp_native/msvcp_native.exe builtin
+[ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES: names with .dll, any case, trailing *" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 "TITANIA_DLLOVERRIDES=d3d11=n;MSVCP140*.DLL,vcruntime140=B" ../titania msvcp_native/msvcp_native.exe builtin
+run "TITANIA_DLLOVERRIDES=...=n: no builtin fallback" "FAILED 126" env TITANIA_DLLOVERRIDES=d3dcompiler_47=n ../titania dllpath.exe d3dcompiler_47.dll
+run "TITANIA_DLLOVERRIDES does not affect system DLLs" "LOADED" env TITANIA_DLLOVERRIDES=kernel32=n ../titania dllpath.exe kernel32.dll
+# WOW64: 32-bit processes load native DLLs from SysWOW64 (by name and by a system32 path), 64-bit ones from system32
+W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64"
+if [ "$B" = build32 ]; then WOWD=SysWOW64 WOWO=system32; else WOWD=system32 WOWO=SysWOW64; fi
+cp "$T/fakedll.dll" "$W/$WOWD/ttwowtest.dll" && echo 'not a PE file' >"$W/$WOWO/ttwowtest.dll"
+run "native DLLs of this architecture's system directory ($WOWD)" "LOADED C:.windows.$WOWD.ttwowtest.dll" ../titania dllpath.exe ttwowtest.dll
+run "a system32 path loads from this architecture's system directory ($WOWD)" "LOADED C:.windows.$WOWD.ttwowtest.dll" ../titania dllpath.exe 'C:\windows\system32\ttwowtest.dll'
+rm -f "${W:?}/system32/ttwowtest.dll" "${W:?}/SysWOW64/ttwowtest.dll"
 [ -f "$T/msvceh32.exe" ] && run "msvceh32 (MSVC x86 SEH and C++ EH via msvcrt helpers)" "MSVCEH32 OK" env TITANIA_STRICT=1 ../titania msvceh32.exe
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
 run "rtl (Ldr, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe

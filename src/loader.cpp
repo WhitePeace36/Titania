@@ -166,6 +166,33 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     return NULL;
 }
 
+/* TITANIA_DLLOVERRIDES="msvcp140*,vcruntime140=b;d3d11=n" (WINEDLLOVERRIDES syntax; a trailing *
+ * matches a prefix): b = always the builtin, even when a native copy exists (next to the program,
+ * in the prefix); n = native only, no builtin fallback. System DLLs (builtins[]) stay builtin.
+ * 'b', 'n' or 0 for a lowercase name without .dll. */
+static char dll_override(const char *lname)
+{
+    static const char *env = (const char *)-1;   /* set once at the first load, before threads use it */
+    if (env == (const char *)-1) env = getenv("TITANIA_DLLOVERRIDES");
+    if (!env || !*env) return 0;
+    char mode = 0;
+    for (const char *g = env; *g;) {
+        const char *ge = strchr(g, ';'); if (!ge) ge = g + strlen(g);
+        const char *eq = (const char *)memchr(g, '=', (size_t)(ge - g));
+        char m = eq && eq + 1 < ge ? (char)tolower((unsigned char)eq[1]) : 0;
+        for (const char *n = g; eq && n < eq;) {
+            const char *ne = (const char *)memchr(n, ',', (size_t)(eq - n)); if (!ne) ne = eq;
+            size_t l = (size_t)(ne - n);
+            if (l > 4 && !strncasecmp(ne - 4, ".dll", 4)) l -= 4;
+            bool star = l && n[l - 1] == '*';
+            if (star ? !strncasecmp(lname, n, l - 1) : (strlen(lname) == l && !strncasecmp(lname, n, l))) mode = m;
+            n = ne + 1;
+        }
+        g = *ge ? ge + 1 : ge;
+    }
+    return mode == 'b' || mode == 'n' ? mode : 0;
+}
+
 /* a builtin DLL name (lowercase, without .dll): version.dll synthesises version resources for these */
 bool tt_is_builtin_dll(const char *lname) { return builtin_group(lname) != NULL; }
 
@@ -561,6 +588,16 @@ static bool search_wine_dll(const char *fname, char *out, size_t outsz)
     }
     return false;
 }
+/* a 32-bit process loading C:\windows\system32\x.dll by path gets SysWOW64's x.dll, as WOW64 redirects it */
+static void wow64_dll_redirect(char *path, size_t n)
+{
+    char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/", tt_prefix);
+    size_t l = strlen(sys);
+    if (strncmp(path, sys, l) || strncasecmp(path + l, "system32/", 9) || strchr(path + l + 9, '/')) return;
+    char alt[4096]; snprintf(alt, sizeof alt, "%sSysWOW64", sys);
+    char found[4096];
+    if (file_exists_ci(alt, path + l + 9, found, sizeof found)) snprintf(path, n, "%s", found);
+}
 static bool search_dll(const char *name, char *out, size_t outsz)
 {
     char fname[128];
@@ -582,7 +619,9 @@ static bool search_dll(const char *name, char *out, size_t outsz)
     case 1: return true;
     case -1: return false;   /* disabled by a PROTON_* switch */
     }
-    char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/system32", tt_prefix);
+    /* 32-bit processes see SysWOW64 as system32 (WOW64 redirection): native 32-bit DLLs such as the
+     * x86 VC++ runtime live there, the 64-bit ones in system32 */
+    char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/%s", tt_prefix, TT_64 ? "system32" : "SysWOW64");
     if (file_exists_ci(sys, fname, out, outsz)) return true;
     if (file_exists_ci(".", fname, out, outsz)) return true;
     /* the standard search order ends with the directories in PATH (programs put their own bin there) */
@@ -1000,6 +1039,8 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     bool only_builtin = false;
     if (is_builtin_only(lname)) only_builtin = true;
     if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) only_builtin = true;
+    char ovr = only_builtin ? 0 : dll_override(lname);
+    if (ovr == 'b' && builtin_group(lname)) only_builtin = true;
 
     char path[4096] = "";
     bool have_file = false, new_builtin = false;
@@ -1007,6 +1048,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         if (strchr(name, '\\') || strchr(name, '/')) {
             char *up = (name[0] == '/') ? strdup(name) : tt_win_to_unix(name);
             if (up && access(up, R_OK) == 0) { snprintf(path, sizeof path, "%s", up); have_file = true; }
+            if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
             free(up);
         }
         if (!have_file) have_file = search_dll(name, path, sizeof path);
@@ -1021,7 +1063,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             protect_sections(m);
             if (!skip_imports) tls_register(m);   /* unresolved imports: no TLS callbacks either (LDR_DONT_RESOLVE_REFS) */
         }
-    } else if (builtin_group(lname) || only_builtin) {
+    } else if ((builtin_group(lname) && ovr != 'n') || only_builtin) {
         m = builtin_module(lname);
         new_builtin = true;
     } else {
