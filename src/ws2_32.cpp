@@ -248,6 +248,7 @@ struct tt_sock {
     tt_object *ev = nullptr; LONG mask = 0, enabled = 0x3FF, recorded = 0; int errs[10] = {};
     HWND hwnd = nullptr; UINT wmsg = 0; ULONG_PTR wparam = 0;   /* WSAAsyncSelect: window, message, the SOCKET it names (then ev is null; mask/enabled/errs are shared) */
     std::deque<sock_op *> rq, wq;
+    std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     time_t connected_at = 0;
 };
 
@@ -782,7 +783,7 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     if (!s) return false;
     std::vector<sock_op *> c;
     pthread_mutex_lock(&s->m);
-    for (std::deque<sock_op *> *q : { &s->rq, &s->wq })
+    for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only)) { c.push_back(*it); it = q->erase(it); } else ++it;
     if (!c.empty()) update_interest(s);
@@ -1039,7 +1040,8 @@ static void sock_teardown(tt_object *o)
     s->closed = true;
     for (sock_op *op : s->rq) c.push_back(op);
     for (sock_op *op : s->wq) c.push_back(op);
-    s->rq.clear(); s->wq.clear();
+    for (sock_op *op : s->notes) c.push_back(op);
+    s->rq.clear(); s->wq.clear(); s->notes.clear();
     int fd = o->u.file.fd;
     if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->armed = 0; defer_release(o); }
     tt_object *ev = s->ev; s->ev = nullptr; s->mask = 0; s->hwnd = nullptr;
@@ -2032,9 +2034,22 @@ static const struct { WS_GUID g; void *fn; } ext_fns[] = {
     { { 0x18c76f85, 0xdc66, 0x4964, { 0x97, 0x2e, 0x23, 0xc2, 0x72, 0x38, 0x31, 0x2b } }, (void *)tt_WSAPoll },
 };
 
+void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx);   /* iphlpapi.cpp: once, at the next change */
+/* IP Helper saw an address change: the socket's SIO_ADDRESS_LIST_CHANGE requests complete */
+static void addr_changed(void *p)
+{
+    tt_object *o = (tt_object *)p;
+    std::vector<sock_op *> c;
+    if (tt_sock *s = o->u.file.sock) {
+        pthread_mutex_lock(&s->m);
+        c.assign(s->notes.begin(), s->notes.end()); s->notes.clear(); s->note_armed = false;
+        pthread_mutex_unlock(&s->m);
+    }
+    for (sock_op *op : c) finish(op, 0, false);
+    tt_object_release(o);
+}
 static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
 {
-    (void)cb;
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     DWORD dummy; if (!ret) ret = &dummy;
     *ret = 0;
@@ -2160,9 +2175,23 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     case 0x4004747B:   /* SIO_IDEAL_SEND_BACKLOG_QUERY */
         if (!out || outl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(ULONG *)out = 65536; return done(4);
-    case 0x28000017:   /* SIO_ADDRESS_LIST_CHANGE: no change is ever reported */
-        if (ov) { ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
-        set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR;
+    case 0x28000017: {   /* SIO_ADDRESS_LIST_CHANGE: completes at the next address change (bug: never) */
+        if (ov) {
+            sock_op *op = new_op(r.o.get(), ov, cb);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            pthread_mutex_lock(&r.s->m);
+            if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+            r.s->notes.push_back(op);
+            bool arm = !r.s->note_armed; r.s->note_armed = true;
+            pthread_mutex_unlock(&r.s->m);
+            if (arm) { __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL); tt_iphlp_on_addr_change(addr_changed, r.o.get()); }
+            set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
+        }
+        if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
+        ((DWORD (WINAPI *)(HANDLE *, void *))tt_builtin_lookup("iphlpapi", "NotifyAddrChange"))(nullptr, nullptr);   /* blocks until a change */
+        return done(0);
+    }
     case 0x48000016: {   /* SIO_ADDRESS_LIST_QUERY: SOCKET_ADDRESS_LIST of this family's local addresses */
         ifaddrs *ifs = nullptr;
         if (getifaddrs(&ifs)) return fail();

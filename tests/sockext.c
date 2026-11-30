@@ -905,7 +905,21 @@ static void ioctl_codes(void)
     /* SIO_IDEAL_SEND_BACKLOG_CHANGE stays pending */
     WSAOVERLAPPED ov = { 0 };
     CHECK(WSAIoctl(c, SIO_IDEAL_SEND_BACKLOG_CHANGE, NULL, 0, NULL, 0, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    /* SIO_ADDRESS_LIST_CHANGE: pending until an address changes (none does here); CancelIoEx and
+     * the last handle end it (bug: it stayed pending forever, even after closesocket) */
+    WSAOVERLAPPED lov = { 0 }; lov.hEvent = WSACreateEvent();
+    CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, &lov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(WaitForSingleObject(lov.hEvent, 100) == WAIT_TIMEOUT);
+    CHECK(CancelIoEx((HANDLE)u, (OVERLAPPED *)&lov));
+    DWORD fl;
+    CHECK(WaitForSingleObject(lov.hEvent, 2000) == WAIT_OBJECT_0 && !WSAGetOverlappedResult(u, &lov, &n, FALSE, &fl) && WSAGetLastError() == WSA_OPERATION_ABORTED);
+    WSAResetEvent(lov.hEvent);
+    CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, &lov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    u_long nb = 1; ioctlsocket(c, FIONBIO, &nb);
+    CHECK(WSAIoctl(c, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
     closesocket(c); closesocket(s); closesocket(u);
+    CHECK(WaitForSingleObject(lov.hEvent, 2000) == WAIT_OBJECT_0 && lov.Internal == (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */);
+    WSACloseEvent(lov.hEvent);
 }
 
 INT WSAAPI GetAddrInfoExOverlappedResult(LPOVERLAPPED);

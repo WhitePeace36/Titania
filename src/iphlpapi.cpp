@@ -763,6 +763,7 @@ std::vector<OV_ *> addr_waiters, route_waiters;   /* NotifyAddrChange / NotifyRo
 std::vector<mib_sub *> subs;
 uint64_t note_gen;
 bool monitor_started;
+std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_ADDRESS_LIST_CHANGE: called once at the next change */
 HANDLE note_handle;
 
 void complete_waiters(std::vector<OV_ *> &w)
@@ -805,13 +806,15 @@ WINAPI DWORD monitor(void *)
             if (h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK) link = true;
             if (h->nlmsg_type == RTM_NEWROUTE || h->nlmsg_type == RTM_DELROUTE) route = true;
         }
+        std::vector<std::pair<void (*)(void *), void *>> hooks;
         {
             tt::ScopedLock l(note_lock);
-            if (addr || link) complete_waiters(addr_waiters);
+            if (addr || link) { complete_waiters(addr_waiters); hooks.swap(addr_hooks); }
             if (route) complete_waiters(route_waiters);
             note_gen++;
             pthread_cond_broadcast(&note_cond);
         }
+        for (auto &hk : hooks) hk.first(hk.second);
         std::vector<ifc> list = interfaces();
         const ifc *any = list.empty() ? nullptr : &list.back();
         if (link || addr) call_subs(0, 0 /* MibParameterNotification */, any);
@@ -853,6 +856,12 @@ DWORD notify(std::vector<OV_ *> &w, HANDLE *h, OV_ *ov)
 }
 }
 static WINAPI DWORD tt_NotifyAddrChange(HANDLE *h, OV_ *ov) { return notify(addr_waiters, h, ov); }
+void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx)
+{
+    start_monitor();
+    tt::ScopedLock l(note_lock);
+    addr_hooks.push_back({ fn, ctx });
+}
 static WINAPI DWORD tt_NotifyRouteChange(HANDLE *h, OV_ *ov) { return notify(route_waiters, h, ov); }
 static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
 {
