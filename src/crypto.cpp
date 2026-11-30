@@ -395,7 +395,7 @@ NTSTATUS_ akey_property(cng_akey *k, const WCHAR *prop, BYTE *out, ULONG cb, ULO
 }
 } // namespace
 
-static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
+static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
 {
     (void)impl;
     if (!out || !id) return ST_INVALID_PARAMETER;
@@ -409,6 +409,12 @@ static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *
     else if (!asym_alg_init(a, n)) { delete a; return ST_NOT_FOUND; }
     *out = a;
     return ST_OK;
+}
+static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
+{
+    NTSTATUS_ st = open_alg(out, id, impl, flags);
+    if (tt_debug) TT_TRACE("BCryptOpenAlgorithmProvider(%s, flags %#x) -> %#x\n", wstr8(id).c_str(), flags, (unsigned)st);
+    return st;
 }
 static WINAPI NTSTATUS_ tt_BCryptCloseAlgorithmProvider(void *h, ULONG flags) { (void)flags; cng_alg *a = as_alg(h); if (!a) return ST_INVALID_HANDLE; a->magic = 0; delete a; return ST_OK; }
 static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
@@ -443,7 +449,7 @@ static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *o
     }
     return ST_NOT_SUPPORTED;
 }
-static WINAPI NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
+static NTSTATUS_ set_property(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
 {
     (void)cb; (void)flags;
     cng_alg *a = as_alg(h); cng_key *k = as_key(h); cng_akey *ak = as_akey(h);
@@ -465,6 +471,15 @@ static WINAPI NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *i
         return ST_OK;
     }
     return ST_NOT_SUPPORTED;
+}
+static WINAPI NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
+{
+    NTSTATUS_ st = set_property(h, prop, in, cb, flags);
+    if (tt_debug) {
+        bool str = in && cb >= 2 && !(cb & 1) && !((const WCHAR *)in)[cb / 2 - 1];
+        TT_TRACE("BCryptSetProperty(%s, %s, %u bytes) -> %#x\n", wstr8(prop).c_str(), str ? wstr8((const WCHAR *)in).c_str() : "<binary>", cb, (unsigned)st);
+    }
+    return st;
 }
 static WINAPI NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
@@ -517,6 +532,7 @@ static WINAPI NTSTATUS_ tt_BCryptGenerateSymmetricKey(void *alg, void **out, BYT
     if (!out || (cbsecret != 16 && cbsecret != 24 && cbsecret != 32)) return ST_INVALID_PARAMETER;
     cng_key *k = new cng_key(); k->alg = a; k->key.assign(secret, secret + cbsecret); k->mode = a->mode;
     *out = k;
+    if (tt_debug) TT_TRACE("BCryptGenerateSymmetricKey(%s %s, %u-bit)\n", a->name.c_str(), k->mode.c_str(), cbsecret * 8);
     return ST_OK;
 }
 static WINAPI NTSTATUS_ tt_BCryptDestroyKey(void *k)
@@ -525,12 +541,48 @@ static WINAPI NTSTATUS_ tt_BCryptDestroyKey(void *k)
     cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; OPENSSL_cleanse(x->key.data(), x->key.size()); x->magic = 0; delete x; return ST_OK;
 }
 static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *out, ULONG cbout, ULONG *res, ULONG flags);
+/* TITANIA_DEBUG=3: the plaintext's shape for protocol debugging without leaking credentials:
+ * letters become a/A, digits 9, other printable characters '*' ('@', '.', '-', '_' and space
+ * stay), anything else is shown as <hex> */
+static void trace_shape(const char *what, const BYTE *p, ULONG n)
+{
+    std::string o;
+    for (ULONG i = 0; i < n && o.size() < 2000; i++) {
+        unsigned char c = p[i];
+        if (c >= 'a' && c <= 'z') o += 'a';
+        else if (c >= 'A' && c <= 'Z') o += 'A';
+        else if (c >= '0' && c <= '9') o += '9';
+        else if (c == '@' || c == '.' || c == '-' || c == '_' || c == ' ') o += (char)c;
+        else if (c > ' ' && c < 127) o += '*';
+        else { char b[8]; snprintf(b, sizeof b, "<%02x>", c); o += b; }
+    }
+    tt_log("%s plaintext shape (%u bytes): %s\n", what, n, o.c_str());
+}
+static void trace_sym(const char *what, cng_key *k, ULONG cbin, void *pad, ULONG cbiv, ULONG cbout, ULONG flags, NTSTATUS_ st, ULONG *res)
+{
+    auth_info *ai = k->mode == "ChainingModeGCM" ? (auth_info *)pad : nullptr;
+    TT_TRACE("%s(%s %s %u-bit, in %u, out buffer %u, iv %u, nonce %u, aad %u, tag %u, info flags %#x, flags %#x) -> %#x (%u bytes)\n", what,
+             k->alg ? k->alg->name.c_str() : "?", k->mode.c_str(), (unsigned)k->key.size() * 8, cbin, cbout, cbiv,
+             ai ? ai->cbNonce : 0, ai ? ai->cbAuthData : 0, ai ? ai->cbTag : 0, ai ? ai->dwFlags : 0, flags, (unsigned)st, res ? *res : 0);
+}
 static WINAPI NTSTATUS_ tt_BCryptEncrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
-{ if (cng_akey *a = as_akey(k)) return rsa_crypt(a, true, in, cbin, pad, out, cbout, res, flags);
-  cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; return aes_crypt(x, true, in, cbin, pad, iv, cbiv, out, cbout, res, flags); }
+{
+    if (cng_akey *a = as_akey(k)) return rsa_crypt(a, true, in, cbin, pad, out, cbout, res, flags);
+    cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE;
+    if (tt_debug > 2 && in && out) trace_shape("BCryptEncrypt", in, cbin);
+    NTSTATUS_ st = aes_crypt(x, true, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
+    if (tt_debug) trace_sym("BCryptEncrypt", x, cbin, pad, cbiv, cbout, flags, st, res);
+    return st;
+}
 static WINAPI NTSTATUS_ tt_BCryptDecrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
-{ if (cng_akey *a = as_akey(k)) return rsa_crypt(a, false, in, cbin, pad, out, cbout, res, flags);
-  cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE; return aes_crypt(x, false, in, cbin, pad, iv, cbiv, out, cbout, res, flags); }
+{
+    if (cng_akey *a = as_akey(k)) return rsa_crypt(a, false, in, cbin, pad, out, cbout, res, flags);
+    cng_key *x = as_key(k); if (!x) return ST_INVALID_HANDLE;
+    NTSTATUS_ st = aes_crypt(x, false, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
+    if (tt_debug) trace_sym("BCryptDecrypt", x, cbin, pad, cbiv, cbout, flags, st, res);
+    if (tt_debug > 2 && !st && out && res) trace_shape("BCryptDecrypt", out, *res);
+    return st;
+}
 static WINAPI NTSTATUS_ tt_BCryptDeriveKeyPBKDF2(void *prf, BYTE *pw, ULONG cbpw, BYTE *salt, ULONG cbsalt, ULONGLONG iter, BYTE *out, ULONG cbout, ULONG flags)
 {
     (void)flags;
@@ -796,7 +848,18 @@ static WINAPI NTSTATUS_ tt_BCryptDeriveKey(void *secret, const WCHAR *kdf, void 
 {
     cng_secret *s = as_secret(secret);
     NTSTATUS_ st = !s ? ST_INVALID_HANDLE : !kdf ? ST_INVALID_PARAMETER : derive(s, kdf, (const bc_buffer_desc *)params, out, cb, res, flags);
-    if (tt_debug) TT_TRACE("BCryptDeriveKey(%s, %u) -> %#x (%u bytes)\n", wstr8(kdf).c_str(), cb, (unsigned)st, res ? *res : 0);
+    if (tt_debug) {   /* the parameter list: buffer types and sizes, the hash name; no key material */
+        std::string pl;
+        const bc_buffer_desc *d = (const bc_buffer_desc *)params;
+        for (ULONG i = 0; d && d->pBuffers && i < d->cBuffers && i < 16; i++) {
+            char b[96];
+            const bc_buffer &x = d->pBuffers[i];
+            if (x.BufferType == KDF_HASH_ALGORITHM && x.pvBuffer) snprintf(b, sizeof b, " [hash %s]", wstr8((const WCHAR *)x.pvBuffer).c_str());
+            else snprintf(b, sizeof b, " [type %u, %u bytes]", x.BufferType, x.cbBuffer);
+            pl += b;
+        }
+        TT_TRACE("BCryptDeriveKey(%s,%s flags %#x, %u) -> %#x (%u bytes)\n", wstr8(kdf).c_str(), pl.c_str(), flags, cb, (unsigned)st, res ? *res : 0);
+    }
     return st;
 }
 /* RSA padding information */
