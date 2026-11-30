@@ -379,6 +379,7 @@ remote_tests() {
     remote_test "remote swapchain: the presenter dies with frames in flight, a second one presents" crash $rs
     remote_test "remote swapchain: the owner has a Vulkan surface on the window (implicit sync), then not any more" local $rs
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out tranche)" fullscreen $rs
+    remote_test "remote swapchain: one present for it and a window of the presenter's own: the present id reaches the own swapchain" mixed any
     remote_test "remote swapchain: the window is destroyed (VK_ERROR_SURFACE_LOST_KHR)" lost $rs
     remote_test "remote swapchain: the owning process dies (VK_ERROR_SURFACE_LOST_KHR)" kill $rs
     # TITANIA_XP_STATS=1: both sides say what the frames cost. With a GPU load of several ms per frame

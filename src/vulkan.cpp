@@ -12,6 +12,7 @@
 #include "user.h"
 #include "xwindow.h"
 #include <algorithm>
+#include <deque>
 #include <unistd.h>
 #include <vector>
 #define VK_NO_PROTOTYPES
@@ -883,6 +884,63 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, co
     if (!r) return tt_real_vkAcquireNextImage2KHR(dev, ai, idx);
     return remote_acquire(r, dev, ai->timeout, ai->semaphore, ai->fence, idx);
 }
+/* The pNext chain of a vkQueuePresentKHR for some of its swapchains (`pos`: their indices in the
+ * call): every structure with one entry per swapchain is rebuilt with those entries only, in the
+ * new order; structures about the present as a whole are copied. The swapchains of this process's
+ * own windows in a present that also has remote ones used to be presented with their present
+ * fences only: present ids, per-present modes, timing requests and regions were lost (a
+ * vkWaitForPresentKHR on the id never came back). */
+namespace {
+struct present_chain {
+    struct counted { VkStructureType sType; const void *pNext; uint32_t swapchainCount; const void *entries; };   /* the layout they share */
+    std::deque<counted> counted_links;
+    std::deque<std::vector<char>> arrays;
+    VkDeviceGroupPresentInfoKHR group;
+    VkFrameBoundaryEXT boundary;
+    const void *head = NULL;
+};
+size_t present_entry_size(VkStructureType t)
+{
+    switch ((int)t) {
+    case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR: return sizeof(VkPresentRegionKHR);
+    case VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE: return sizeof(VkPresentTimeGOOGLE);
+    case VK_STRUCTURE_TYPE_PRESENT_ID_KHR: case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR: return sizeof(uint64_t);
+    case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR: return sizeof(VkFence);
+    case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR: return sizeof(VkPresentModeKHR);
+    case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT: return sizeof(VkPresentTimingInfoEXT);
+    default: return 0;
+    }
+}
+const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &pos, present_chain *out)
+{
+    const void **tail = &out->head;
+    auto slice = [&](const void *entries, uint32_t have, size_t size) -> const void * {
+        if (!entries) return NULL;
+        out->arrays.emplace_back(pos.size() * size);   /* zeroed: an entry the application's array does not have */
+        for (size_t k = 0; k < pos.size(); k++) if (pos[k] < have) memcpy(out->arrays.back().data() + k * size, (const char *)entries + pos[k] * size, size);
+        return out->arrays.back().data();
+    };
+    for (const VkBaseInStructure *x = (const VkBaseInStructure *)chain; x; x = x->pNext) {
+        size_t size = present_entry_size(x->sType);
+        if (size) {
+            const present_chain::counted *c = (const present_chain::counted *)x;
+            out->counted_links.push_back({ c->sType, NULL, (uint32_t)pos.size(), slice(c->entries, c->swapchainCount, size) });
+            *tail = &out->counted_links.back(); tail = &out->counted_links.back().pNext;
+        } else if (x->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR) {
+            out->group = *(const VkDeviceGroupPresentInfoKHR *)x;
+            out->group.pNext = NULL;
+            out->group.pDeviceMasks = (const uint32_t *)slice(out->group.pDeviceMasks, out->group.swapchainCount, sizeof(uint32_t));
+            out->group.swapchainCount = out->group.pDeviceMasks ? (uint32_t)pos.size() : 0;
+            *tail = &out->group; tail = &out->group.pNext;
+        } else if (x->sType == VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT) {
+            out->boundary = *(const VkFrameBoundaryEXT *)x;
+            out->boundary.pNext = NULL;
+            *tail = &out->boundary; tail = &out->boundary.pNext;
+        } else TT_TRACE("vkQueuePresentKHR: structure %d is not passed on to the swapchains presented apart from another process's window\n", (int)x->sType);
+    }
+    return out->head;
+}
+}
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return tt_real_vkQueuePresentKHR(q, pi);
@@ -919,7 +977,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
     for (const VkBaseInStructure *x = (const VkBaseInStructure *)pi->pNext; x; x = x->pNext)
         if (x->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) pf = (const VkSwapchainPresentFenceInfoKHR *)x;
         else if (x->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR) pm = (const VkSwapchainPresentModeInfoKHR *)x;
-    std::vector<VkSwapchainKHR> local_sc; std::vector<uint32_t> local_idx; std::vector<uint32_t> local_pos; std::vector<VkFence> local_fences;
+    std::vector<VkSwapchainKHR> local_sc; std::vector<uint32_t> local_idx; std::vector<uint32_t> local_pos;
     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
         rswap *r = rswap_of(pi->pSwapchains[i]);
         VkResult one = VK_SUCCESS;
@@ -941,7 +999,6 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
             }
         } else {
             local_sc.push_back(pi->pSwapchains[i]); local_idx.push_back(pi->pImageIndices[i]); local_pos.push_back(i);
-            local_fences.push_back(pf && i < pf->swapchainCount ? pf->pFences[i] : VK_NULL_HANDLE);
             continue;
         }
         if (pi->pResults) pi->pResults[i] = one;
@@ -950,8 +1007,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
     if (sync_file >= 0) close(sync_file);
     if (!local_sc.empty()) {   /* the semaphores were waited for above */
         std::vector<VkResult> lr(local_sc.size());
-        VkSwapchainPresentFenceInfoKHR lpf = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, NULL, (uint32_t)local_fences.size(), local_fences.data() };
-        VkPresentInfoKHR p = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, pf ? &lpf : NULL, 0, NULL, (uint32_t)local_sc.size(), local_sc.data(), local_idx.data(), lr.data() };
+        present_chain chain;   /* their entries of the per-swapchain structures (ids, fences, modes, timings, regions) */
+        VkPresentInfoKHR p = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, slice_present_chain(pi->pNext, local_pos, &chain), 0, NULL, (uint32_t)local_sc.size(), local_sc.data(), local_idx.data(), lr.data() };
         VkResult r2 = tt_real_vkQueuePresentKHR(q, &p);
         for (size_t k = 0; k < lr.size(); k++) if (pi->pResults) pi->pResults[local_pos[k]] = lr[k];
         if (r2 < 0 || (worst == VK_SUCCESS && r2 != VK_SUCCESS)) worst = r2;

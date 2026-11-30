@@ -28,6 +28,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
  *   fullscreen  the window goes fullscreen under the presenter: the compositor's formats for it
  *             change (a scan-out tranche; the test hook makes every tranche one), the swapchain
  *             reports VK_SUBOPTIMAL_KHR, and a new one does not
+ *   mixed     one vkQueuePresentKHR for the other process's window and a window of the presenter's
+ *             own, with a VkPresentIdKHR: the own swapchain must get its id (vkWaitForPresentKHR)
  *   lost      the window is destroyed while the presenter runs: it must see VK_ERROR_SURFACE_LOST_KHR
  *   kill      the owning process dies instead */
 static DWORD remote_child(int frames, HWND hwnd, const char *mode, int wait_ms, HANDLE *process)
@@ -193,8 +195,21 @@ int main(int argc, char **argv)
     printf("device: %s, present queue family %u, win32 presentation support %u\n", props.deviceName, qi, vkGetPhysicalDeviceWin32PresentationSupportKHR(pd, qi));
     float prio = 1;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qi, 1, &prio };
-    const char *dexts[] = { "VK_KHR_swapchain" };
-    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 1, dexts, NULL };
+    const char *dexts[] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
+    VkPhysicalDevicePresentWaitFeaturesKHR fwait = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, NULL, VK_TRUE };
+    VkPhysicalDevicePresentIdFeaturesKHR fid = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &fwait, VK_TRUE };
+    /* "mixed" needs present ids and waits (not checked on a device without them) */
+    int mixed = foreign && argc > 4 && !strcmp(argv[4], "mixed");
+    if (mixed) {
+        LOAD(inst, vkEnumerateDeviceExtensionProperties);
+        uint32_t ne = 0; vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, NULL);
+        VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep); vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, ep);
+        int have = 0;
+        for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, "VK_KHR_present_id") || !strcmp(ep[i].extensionName, "VK_KHR_present_wait")) have++;
+        free(ep);
+        if (have != 2) { printf("mixed: the device has no VK_KHR_present_id/present_wait, not checked\n"); mixed = 0; }
+    }
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, mixed ? &fid : NULL, 0, 1, &qci, 0, NULL, mixed ? 3 : 1, dexts, NULL };
     VkDevice dev; CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
 #define DLOAD(f) PFN_##f f = (PFN_##f)vkGetDeviceProcAddr(dev, #f)
     DLOAD(vkGetDeviceQueue); DLOAD(vkCreateSwapchainKHR); DLOAD(vkGetSwapchainImagesKHR); DLOAD(vkAcquireNextImageKHR); DLOAD(vkQueuePresentKHR);
@@ -271,6 +286,28 @@ int main(int argc, char **argv)
         if (r != VK_TIMEOUT || x != 99 || waited < 30 || waited > 2000) { printf("hold: one image too many, timeout 40 ms -> %d after %lu ms, index %u (expected VK_TIMEOUT)\n", r, waited, x); bad = 1; }
         printf("hold: %d images held, one more is not ready\n", nheld);
     }
+    /* "mixed": a second swapchain on a window of this process, presented in the same call */
+    VkSwapchainKHR chain2 = VK_NULL_HANDLE; VkImage imgs2[8]; VkSemaphore acq2 = VK_NULL_HANDLE; int ids_ok = 0;
+    DLOAD(vkWaitForPresentKHR);
+    if (mixed) {
+        RECT rc = { 0, 0, 320, 200 }; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+        HWND own = CreateWindowExW(0, L"VkClear", L"Titania Vulkan clear (own)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
+        { MSG m; for (int i = 0; i < 20; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); } }
+        VkWin32SurfaceCreateInfoKHR sci2 = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0, wc.hInstance, own };
+        VkSurfaceKHR surf2; CHECK(vkCreateWin32SurfaceKHR(inst, &sci2, NULL, &surf2));
+        VkBool32 sup = 0; vkGetPhysicalDeviceSurfaceSupportKHR(pd, qi, surf2, &sup);
+        VkSurfaceCapabilitiesKHR caps2; vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf2, &caps2);
+        uint32_t nf2 = 16; VkSurfaceFormatKHR fmts2[16]; vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surf2, &nf2, fmts2);
+        VkSwapchainCreateInfoKHR sw2 = sw;
+        sw2.surface = surf2; sw2.minImageCount = caps2.minImageCount + 1; sw2.imageFormat = fmts2[0].format; sw2.imageColorSpace = fmts2[0].colorSpace;
+        sw2.imageExtent = caps2.currentExtent; sw2.preTransform = caps2.currentTransform; sw2.presentMode = VK_PRESENT_MODE_FIFO_KHR; sw2.oldSwapchain = VK_NULL_HANDLE;
+        if (caps2.maxImageCount && sw2.minImageCount > caps2.maxImageCount) sw2.minImageCount = caps2.maxImageCount;
+        if (!sup) { printf("the queue cannot present to the own window\n"); return 1; }
+        CHECK(vkCreateSwapchainKHR(dev, &sw2, NULL, &chain2));
+        uint32_t n2 = 8; vkGetSwapchainImagesKHR(dev, chain2, &n2, imgs2);
+        vkCreateSemaphore(dev, &semi, NULL, &acq2);
+        printf("mixed: an own swapchain with %u images next to the other process's window\n", n2);
+    }
     VkSwapchainKHR next_chain = VK_NULL_HANDLE;
     DWORD started = GetTickCount();
     VkResult lost = VK_SUCCESS;
@@ -317,12 +354,32 @@ int main(int argc, char **argv)
         }
         VkImageMemoryBarrier b2 = b1; b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b2.dstAccessMask = 0; b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b2);
+        uint32_t idx2 = 0;
+        if (mixed) {
+            CHECK(vkAcquireNextImageKHR(dev, chain2, UINT64_MAX, acq2, VK_NULL_HANDLE, &idx2));
+            VkImageMemoryBarrier c1 = b1, c2 = b2; c1.image = c2.image = imgs2[idx2];
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &c1);
+            vkCmdClearColorImage(cmd, imgs2[idx2], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &col, 1, &range);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &c2);
+        }
         vkEndCommandBuffer(cmd);
-        VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 1, &as, &ws, 1, &cmd, 1, &done };
+        VkPipelineStageFlags ws[2] = { VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT };
+        VkSemaphore waits[2] = { as, acq2 };
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, mixed ? 2 : 1, waits, ws, 1, &cmd, 1, &done };
         vkQueueSubmit(q, 1, &si, fence);
-        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &done, 1, &chain, &idx, NULL };
+        /* the other process's window first: the own swapchain's entries are the second ones of the
+         * call's arrays, and the first of what its WSI gets */
+        VkSwapchainKHR both[2] = { chain, chain2 }; uint32_t both_idx[2] = { idx, idx2 }; VkResult both_res[2] = { 99, 99 };
+        uint64_t ids[2] = { 0, (uint64_t)frames + 1 };
+        VkPresentIdKHR pid = { VK_STRUCTURE_TYPE_PRESENT_ID_KHR, NULL, 2, ids };
+        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, mixed ? &pid : NULL, 1, &done, mixed ? 2 : 1, both, both_idx, mixed ? both_res : NULL };
         VkResult pr = vkQueuePresentKHR(q, &pi);
+        if (mixed && pr >= 0) {
+            VkResult wr = vkWaitForPresentKHR(dev, chain2, ids[1], 3000000000ull);
+            if (wr == VK_SUCCESS && both_res[0] >= 0 && both_res[1] >= 0) ids_ok++;
+            else if (ids_ok == frames) printf("mixed: frame %d: results %d/%d, vkWaitForPresentKHR(own swapchain, id %llu) -> %d (the present id did not reach it)\n", frames, both_res[0], both_res[1], (unsigned long long)ids[1], wr);
+            if (wr != VK_SUCCESS && frames >= 2) { bad = 1; break; }   /* each miss waits 3 s */
+        }
         if (pr < 0) { printf("present failed %d\n", pr); lost = pr; break; }
         frames++;
         if (want_sub) {
@@ -359,6 +416,7 @@ int main(int argc, char **argv)
     printf("presented %d frames in %.2fs (%.1f fps)\n", frames, secs, frames / secs);
     vkDestroySwapchainKHR(dev, chain, NULL);
     int ok = frames == frames_wanted && !bad;
+    if (mixed) { printf("mixed: %d of %d present ids reached the own swapchain\n", ids_ok, frames); ok = ok && ids_ok == frames; vkDestroySwapchainKHR(dev, chain2, NULL); }
     if (unpaced) {
         HDC dc = GetDC(NULL); int hz = GetDeviceCaps(dc, VREFRESH); ReleaseDC(NULL, dc);
         printf("refresh %d Hz\n", hz);
