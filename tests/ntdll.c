@@ -824,6 +824,55 @@ static void test_sync_objects(void)
     CHECK(pNtWaitForKeyedEvent(h, (void *)8, FALSE, &tmo) == ST_ACCESS_DENIED && pNtReleaseKeyedEvent(h, (void *)8, FALSE, &tmo) == 0x102);
     CHECK(pNtCreateEvent(&h2, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_TYPE_MISMATCH);              /* the name is a keyed event's */
     CloseHandle(h);
+    /* bug: WaitForSingleObject on a keyed event handle returned WAIT_OBJECT_0 whatever its rights. Waiting
+     * needs SYNCHRONIZE, which KEYEDEVENT_ALL_ACCESS and GENERIC_ALL do not include (Windows: ERROR_ACCESS_DENIED);
+     * with it the keyed event counts as signaled (Wine ntdll/tests/sync.c test_keyed_events) */
+    {
+        NTSTATUS (WINAPI *pNtWaitForSingleObject)(HANDLE, BOOLEAN, const LARGE_INTEGER *) = ntfn("NtWaitForSingleObject");
+        NTSTATUS (WINAPI *pNtWaitForMultipleObjects)(ULONG, const HANDLE *, int, BOOLEAN, const LARGE_INTEGER *) = ntfn("NtWaitForMultipleObjects");
+        LARGE_INTEGER z; z.QuadPart = 0;
+        HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL), hs[2], dup = NULL;
+        static const ACCESS_MASK denied[] = { 0xF0003 /* KEYEDEVENT_ALL_ACCESS */, GENERIC_ALL, GENERIC_READ, 1 /* KEYEDEVENT_WAIT */, 0 };
+        for (unsigned i = 0; i < sizeof denied / sizeof denied[0]; i++) {
+            CHECK(pNtCreateKeyedEvent(&h, denied[i], NULL, 0) == 0);
+            SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(h, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0xdeadbeef); CHECK(WaitForSingleObjectEx(h, 100, TRUE) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0xdeadbeef); CHECK(WaitForSingleObject((HANDLE)((ULONG_PTR)h | 3), 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);   /* tag bits: the same handle */
+            hs[0] = ev; hs[1] = h;
+            SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(2, hs, TRUE, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(2, hs, FALSE, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);   /* checked before any object is looked at */
+            SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(ev, h, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0xdeadbeef);
+            CHECK(pNtWaitForSingleObject(h, FALSE, &z) == ST_ACCESS_DENIED && pNtWaitForMultipleObjects(2, hs, 1, FALSE, &z) == ST_ACCESS_DENIED);
+            CHECK(pNtSignalAndWaitForSingleObject(ev, h, FALSE, &z) == ST_ACCESS_DENIED);
+            CHECK(GetLastError() == 0xdeadbeef);                                                   /* Nt calls leave the last error alone */
+            /* the keyed-event rights themselves are unchanged */
+            st = pNtWaitForKeyedEvent(h, (void *)8, FALSE, &tmo);
+            CHECK(st == (denied[i] == 0 ? ST_ACCESS_DENIED : 0x102));
+            CHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));   /* a same-access duplicate cannot wait either */
+            SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(dup, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+            CloseHandle(dup); CloseHandle(h);
+        }
+        static const ACCESS_MASK allowed[] = { 0xF0003 | SYNCHRONIZE, SYNCHRONIZE, GENERIC_ALL | SYNCHRONIZE };
+        for (unsigned i = 0; i < sizeof allowed / sizeof allowed[0]; i++) {
+            CHECK(pNtCreateKeyedEvent(&h, allowed[i], NULL, 0) == 0);
+            CHECK(WaitForSingleObject(h, 1000) == WAIT_OBJECT_0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0);
+            hs[0] = h; hs[1] = ev;
+            CHECK(WaitForMultipleObjects(2, hs, TRUE, 0) == WAIT_OBJECT_0 && pNtWaitForSingleObject(h, FALSE, &z) == 0);
+            st = pNtReleaseKeyedEvent(h, (void *)8, FALSE, &tmo);
+            CHECK(st == (allowed[i] == SYNCHRONIZE ? ST_ACCESS_DENIED : 0x102));
+            CloseHandle(h);
+        }
+        /* the other failures of the Nt waits keep their own status and the caller's last error */
+        SetLastError(0xdeadbeef);
+        CHECK(pNtWaitForSingleObject((HANDLE)0xdead0, FALSE, &z) == ST_INVALID_HANDLE);
+        hs[0] = ev; hs[1] = ev;
+        CHECK(pNtWaitForMultipleObjects(2, hs, 0 /* WaitAll */, FALSE, &z) == (NTSTATUS)0xC0000030);   /* STATUS_INVALID_PARAMETER_MIX */
+        CHECK(pNtWaitForMultipleObjects(0, hs, 1, FALSE, &z) == (NTSTATUS)0xC00000EF);                 /* STATUS_INVALID_PARAMETER_1 */
+        CHECK(pNtWaitForMultipleObjects(65, hs, 1, FALSE, &z) == (NTSTATUS)0xC00000EF);
+        CHECK(GetLastError() == 0xdeadbeef);
+        CloseHandle(ev);
+    }
     HANDLE plain = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(pNtWaitForKeyedEvent(plain, (void *)8, FALSE, &tmo) == ST_TYPE_MISMATCH);
     CHECK(pNtOpenKeyedEvent(&h2, 0xF0003, &oa) == ST_NAME_NOT_FOUND);

@@ -267,6 +267,7 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = tt_file_access(access);
         return true;
     }
+    if (o->type == TT_OBJ_CUSTOM && (opts & 2)) { *want = granted; return true; }   /* keyed events: DUPLICATE_SAME_ACCESS keeps the rights */
     if (o->type != TT_OBJ_MAPPING) return true;
     DWORD have = granted ? granted : 0xF001F;
     if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }
@@ -1062,6 +1063,15 @@ done:
     return ((s & Q_ABANDONED) ? WAIT_ABANDONED_0 : WAIT_OBJECT_0) + (DWORD)(s & 0x7F);
 }
 
+/* Waiting needs SYNCHRONIZE. Titania tracks granted rights for few object types; of the waitable ones
+ * only keyed events (TT_OBJ_CUSTOM), whose KEYEDEVENT_ALL_ACCESS does not include it: Windows fails such a
+ * wait with STATUS_ACCESS_DENIED. Bug: the wait returned WAIT_OBJECT_0. */
+static WINAPI __attribute__((noinline, cold)) bool wait_denied(HANDLE h)
+{
+    DWORD a = tt_handle_access(h);
+    return a && !(a & 0x100000 /* SYNCHRONIZE */);
+}
+static TT_AI bool wait_access_ok(tt_object *o, HANDLE h) { return __builtin_expect(o->type != TT_OBJ_CUSTOM, 1) || !wait_denied(h); }
 /* handles -> referenced objects. single: WaitForSingleObject rules (pseudo handles allowed).
  * Returns false with *err; on success *count_out objects hold references. */
 static WINAPI __attribute__((noinline)) HANDLE ms_std_handle(int fd) { return tt_std_handle(fd); }
@@ -1088,6 +1098,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
         HANDLE h = kernel32 ? std_translate(hs[i]) : hs[i];
         objs[i] = h == (HANDLE)(LONG_PTR)-2 ? NULL : href(h, 0);   /* no pseudo handles here */
         if (!objs[i]) { drop_all(objs, i); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+        if (!wait_access_ok(objs[i], h)) { drop_all(objs, i + 1); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     }
     if (all)   /* the same object twice: STATUS_INVALID_PARAMETER_MIX */
         for (DWORD i = 1; i < count; i++)
@@ -1115,6 +1126,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
             return WAIT_FAILED;
         }
     }
+    if (!wait_access_ok(o, h)) { oref_drop(o); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
@@ -1169,6 +1181,7 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
     tt_object *o = href(w, 0);
     if (!o) { HANDLE t = std_translate(w); if (t != w) o = href(t, 0); }
     if (!o) { oref_drop(s); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    if (!wait_access_ok(o, w)) { oref_drop(o); oref_drop(s); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     DWORD err = 0;
     DWORD r = wait_core(&o, 1, false, ms, alertable, NULL, s, &err);
     oref_drop(o); oref_drop(s);

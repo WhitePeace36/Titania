@@ -448,6 +448,7 @@ static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait
     case ERROR_NOT_OWNER: return ST_MUTANT_NOT_OWNED;
     case ERROR_TOO_MANY_POSTS: return ST_SEMAPHORE_LIMIT_EXCEEDED;
     case ERROR_INVALID_PARAMETER: return ST_OBJECT_TYPE_MISMATCH;   /* not a signalable object */
+    case 5 /* ERROR_ACCESS_DENIED */: return ST_ACCESS_DENIED;      /* the wait handle has no SYNCHRONIZE */
     default: return ST_INVALID_HANDLE;
     }
 }
@@ -461,15 +462,21 @@ struct keyed_event { pthread_mutex_t lock; keyed_entry *head; };
 keyed_event global_keyed = { PTHREAD_MUTEX_INITIALIZER, NULL };   /* the NULL handle's keyed event */
 void keyed_destroy(void *p) { keyed_event *k = (keyed_event *)p; pthread_mutex_destroy(&k->lock); delete k; }
 constexpr ACCESS_MASK KEYEDEVENT_WAIT = 1, KEYEDEVENT_WAKE = 2, GENERIC_READ_ = 0x80000000, GENERIC_WRITE_ = 0x40000000,
-    GENERIC_ALL_ = 0x10000000;
-/* the granted rights kept with the handle (never 0: tt_handle_access reads 0 as unrestricted, as
- * for a duplicated handle) */
+    GENERIC_EXECUTE_ = 0x20000000, GENERIC_ALL_ = 0x10000000, MAXIMUM_ALLOWED_ = 0x02000000;
+/* The granted rights kept with the handle, by the keyed event's generic mapping: GENERIC_ALL is
+ * KEYEDEVENT_ALL_ACCESS (0xF0003), which has no SYNCHRONIZE: only a handle opened with SYNCHRONIZE can be
+ * waited on (WaitForSingleObject then returns at once; sync.cpp wait_denied). Bug: SYNCHRONIZE was added
+ * to every handle. Never 0 (tt_handle_access reads 0 as unrestricted): a handle without any right
+ * carries TT_ACCESS_NONE, a bit no access mask uses (NtQueryObject hides it). */
 ACCESS_MASK keyed_rights(ACCESS_MASK a)
 {
-    if (a & GENERIC_ALL_) a |= 3;
-    if (a & GENERIC_READ_) a |= KEYEDEVENT_WAIT;
-    if (a & GENERIC_WRITE_) a |= KEYEDEVENT_WAKE;
-    return (a & 0x1F0003) | 0x100000 /* SYNCHRONIZE */;
+    if (a & GENERIC_READ_) a |= 0x20000 | KEYEDEVENT_WAIT;
+    if (a & GENERIC_WRITE_) a |= 0x20000 | KEYEDEVENT_WAKE;
+    if (a & GENERIC_EXECUTE_) a |= 0x20000;
+    if (a & GENERIC_ALL_) a |= 0xF0003;
+    if (a & MAXIMUM_ALLOWED_) a |= 0xF0003;
+    a &= 0x1F0003;
+    return a ? a : 0x00800000 /* TT_ACCESS_NONE */;
 }
 /* meet a thread of the other kind waiting on key, or wait for one */
 NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool release)

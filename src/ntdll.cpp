@@ -875,7 +875,7 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
         if (len < 56 || !b) return ST_INFO_LENGTH_MISMATCH;
         /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
          * checks that a "read-only" file handle cannot write) */
-        ULONG granted = tt_handle_access(h);
+        ULONG granted = tt_handle_access(h) & ~0x00800000u;   /* TT_ACCESS_NONE (ntdll_obj.cpp keyed_rights) */
         if (!granted && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
             int fl = fcntl(o->u.file.fd, F_GETFL);
             int acc = fl < 0 ? O_RDWR : fl & O_ACCMODE;
@@ -917,16 +917,28 @@ static DWORD timeout_ms(const LONGLONG *t)
     int64_t d = v - to_ft(now);
     return d <= 0 ? 0 : (DWORD)((d + 9999) / 10000);
 }
+/* a failed wait (the wait core reports Win32 codes) as the NT status; the caller's last error stays.
+ * Bug: every failure was STATUS_INVALID_HANDLE and the last error was overwritten. */
+static NTSTATUS_ wait_failure(DWORD saved_error, ULONG n)
+{
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(saved_error);
+    if (e == 5) return ST_ACCESS_DENIED;                                    /* no SYNCHRONIZE */
+    if (e == 87) return n == 0 || n > 64 ? (NTSTATUS_)0xC00000EF /* STATUS_INVALID_PARAMETER_1 */ : (NTSTATUS_)0xC0000030 /* STATUS_INVALID_PARAMETER_MIX: an object twice in a wait-all */;
+    return ST_INVALID_HANDLE;
+}
 static WINAPI NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, int type, BOOLEAN alertable, const LONGLONG *t)
 {
+    DWORD saved = tt_get_last_error();
     DWORD r = tt_wait(n, hs, type == 0 /* WaitAll */, timeout_ms(t), alertable);
-    if (r == 0xFFFFFFFF) return ST_INVALID_HANDLE;
+    if (r == 0xFFFFFFFF) return wait_failure(saved, n);
     return (NTSTATUS_)r;   /* WAIT_OBJECT_0+i, WAIT_ABANDONED_0+i, STATUS_TIMEOUT (0x102), STATUS_USER_APC (0xC0) */
 }
 static WINAPI NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, const LONGLONG *t)
 {
+    DWORD saved = tt_get_last_error();
     DWORD r = tt_wait_single(h, timeout_ms(t), alertable);
-    return r == 0xFFFFFFFF ? ST_INVALID_HANDLE : (NTSTATUS_)r;
+    return r == 0xFFFFFFFF ? wait_failure(saved, 1) : (NTSTATUS_)r;
 }
 /* events, mutants, semaphores, timers, keyed events: src/ntdll_obj.cpp */
 
