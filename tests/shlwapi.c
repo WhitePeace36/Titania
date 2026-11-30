@@ -103,6 +103,10 @@ static void test_us_keys(void)
 
 /* Path* A and W: pure string functions (success, failure, NULL and too-long misuse; the last error
  * stays untouched), then the file-system ones. Expected values: Microsoft's docs and Wine's tests. */
+#define ORD(name, n, ...) __typeof__(__VA_ARGS__) name = (__typeof__(__VA_ARGS__))GetProcAddress(shl, (LPCSTR)(n)); CHECK(name != NULL); if (!name) return
+#ifndef SHKEY_Root_HKCU
+enum { SHKEY_Root_HKCU = 1, SHKEY_Root_HKLM = 2, SHKEY_Key_Explorer = 0 };
+#endif
 #define AEQ(a, b) (!strcmp((a), (b)))
 static void test_path_strings(void)
 {
@@ -424,7 +428,6 @@ static void test_path_files(void)
 static void test_str_family(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll");
-#define ORD(name, n, ...) __typeof__(__VA_ARGS__) name = (__typeof__(__VA_ARGS__))GetProcAddress(shl, (LPCSTR)(n)); CHECK(name != NULL); if (!name) return
     ORD(pA2U, 215, int (WINAPI *)(const char *, WCHAR *, int));
     ORD(pA2UCP, 216, int (WINAPI *)(UINT, const char *, WCHAR *, int));
     ORD(pU2A, 217, int (WINAPI *)(const WCHAR *, char *, int));
@@ -446,7 +449,6 @@ static void test_str_family(void)
     ORD(pCpyNXA, 399, char *(WINAPI *)(char *, const char *, int));
     ORD(pCpyNXW, 400, WCHAR *(WINAPI *)(WCHAR *, const WCHAR *, int));
     ORD(pWvsprintfWrapW, 150, int (WINAPI *)(WCHAR *, const WCHAR *, va_list));
-#undef ORD
     BOOL (WINAPI *pIntlA)(BOOL, const char *, const char *, int) = (void *)GetProcAddress(shl, "IntlStrEqWorkerA");
     BOOL (WINAPI *pSpaceA)(char) = (void *)GetProcAddress(shl, "IsCharSpaceA");
     CHECK(pIntlA && pSpaceA);
@@ -596,6 +598,123 @@ static void test_str_family(void)
     CHECK(!strcmp(StrFormatByteSize64A(1046862, a, sizeof a), "0.99 MB") && !strcmp(StrFormatByteSize64A(1022286, a, sizeof a), "998 KB"));
 }
 
+/* SH* registry helpers: expansion rules, deletion, copies, enumeration, shell keys, MIME database */
+static void test_reg_helpers(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    ORD(pShellKey, 491, HKEY (WINAPI *)(DWORD, const WCHAR *, BOOL));
+    ORD(pSKGet, 516, HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD *, void *, DWORD *));
+    ORD(pSKSet, 517, HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD));
+    ORD(pSKDel, 518, HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *));
+    ORD(pSKAlloc, 519, HRESULT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD *, void **, DWORD *));
+    ORD(pGoodBootA, 205, LONG (WINAPI *)(HKEY, const char *, const char *, DWORD *, void *, DWORD *));
+    ORD(pMimeKeyA, 328, BOOL (WINAPI *)(const char *, char *, DWORD));
+    ORD(pMimeKeyW, 329, BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD));
+    ORD(pRegMimeA, 320, BOOL (WINAPI *)(const char *, const char *));
+    ORD(pUnregMimeW, 323, BOOL (WINAPI *)(const WCHAR *));
+    ORD(pRegExtW, 325, BOOL (WINAPI *)(const WCHAR *, const WCHAR *));
+    ORD(pUnregExtA, 326, BOOL (WINAPI *)(const char *));
+    ORD(pMimeExtA, 330, BOOL (WINAPI *)(const char *, char *, int));
+    ORD(pMimeExtW, 331, BOOL (WINAPI *)(const WCHAR *, WCHAR *, int));
+    LONG (WINAPI *pOrphanW)(HKEY, const WCHAR *) = (void *)GetProcAddress(shl, "SHDeleteOrphanKeyW");
+    LONG (WINAPI *pEmptyA)(HKEY, const char *) = (void *)GetProcAddress(shl, "SHDeleteEmptyKeyA");
+    CHECK(pOrphanW && pEmptyA);
+    if (!pOrphanW || !pEmptyA) return;
+    const char *base = "Software\\TitaniaSHReg";
+    HKEY k, k2; DWORD t, n, v, subs, vals, maxs, maxv; char a[128]; WCHAR w[128];
+    SHDeleteKeyA(HKEY_CURRENT_USER, base);
+    SetEnvironmentVariableA("TT_SHREG_LONG", "ImARatherLongButIndeedNeededString");
+    CHECK(!RegCreateKeyA(HKEY_CURRENT_USER, base, &k));
+    RegSetValueExA(k, "Exp", 0, REG_EXPAND_SZ, (const BYTE *)"%TT_SHREG_LONG%\\sub", 20);
+    RegSetValueExA(k, "Sz", 0, REG_SZ, (const BYTE *)"%TT_SHREG_LONG%", 16);
+
+    /* SHQueryValueEx: expanded as REG_SZ; the size is the larger of stored and expanded */
+    t = 0; n = 0; CHECK(SHQueryValueExA(k, "Exp", NULL, &t, NULL, &n) == 0 && t == REG_SZ && n == 39);
+    n = sizeof a; CHECK(SHQueryValueExA(k, "Exp", NULL, &t, a, &n) == 0 && !strcmp(a, "ImARatherLongButIndeedNeededString\\sub") && n == 39);
+    strcpy(a, "untouched"); n = 6; CHECK(SHQueryValueExA(k, "Exp", NULL, &t, a, &n) == ERROR_MORE_DATA && !strcmp(a, "untouched") && n == 39);
+    strcpy(a, "untouched"); n = 25; CHECK(SHQueryValueExA(k, "Exp", NULL, &t, a, &n) == ERROR_MORE_DATA && !a[0] && n == 39);   /* stored fits, expanded not */
+    n = sizeof w; CHECK(SHQueryValueExW(k, L"Exp", NULL, &t, w, &n) == 0 && t == REG_SZ && n == 78 && WEQ(w, L"ImARatherLongButIndeedNeededString\\sub"));
+    n = sizeof a; CHECK(SHQueryValueExA(k, "Sz", NULL, &t, a, &n) == 0 && !strcmp(a, "%TT_SHREG_LONG%") && t == REG_SZ);   /* REG_SZ is not expanded */
+    CHECK(SHQueryValueExA(k, "Missing", NULL, &t, a, &n) == ERROR_FILE_NOT_FOUND && SHQueryValueExW(k, L"Sz", NULL, &t, w, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(SHQueryValueExA(k, "Exp", NULL, NULL, NULL, NULL) == 0);
+
+    /* SHGetValue / SHSetValue / SHDeleteValue */
+    n = sizeof a; CHECK(SHGetValueA(HKEY_CURRENT_USER, base, "Exp", &t, a, &n) == 0 && t == REG_SZ && a[0] == 'I');
+    n = sizeof a; CHECK(pGoodBootA(HKEY_CURRENT_USER, base, "Sz", &t, a, &n) == 0 && !strcmp(a, "%TT_SHREG_LONG%"));
+    CHECK(SHGetValueA(HKEY_CURRENT_USER, "Software\\TitaniaNoSuchKey", "x", &t, a, &n) == ERROR_FILE_NOT_FOUND);
+    CHECK(SHSetValueA(HKEY_CURRENT_USER, "Software\\TitaniaSHReg\\New\\Deep", "s", REG_SZ, "ansi", 5) == 0);
+    n = sizeof w; CHECK(SHGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaSHReg\\New\\Deep", L"s", &t, w, &n) == 0 && WEQ(w, L"ansi") && n == 10);
+    v = 7; CHECK(SHSetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaSHReg", L"d", REG_DWORD, &v, 4) == 0);
+    CHECK(SHDeleteValueA(HKEY_CURRENT_USER, base, "d") == 0 && SHDeleteValueA(HKEY_CURRENT_USER, base, "d") == ERROR_FILE_NOT_FOUND);
+    CHECK(SHDeleteValueW(HKEY_CURRENT_USER, L"Software\\TitaniaNoSuchKey", L"d") == ERROR_FILE_NOT_FOUND);
+
+    /* SHRegGetValue: SRRF_RT_REG_EXPAND_SZ needs SRRF_NOEXPAND */
+    n = sizeof a; CHECK(SHRegGetValueA(HKEY_CURRENT_USER, base, "Exp", SRRF_RT_REG_EXPAND_SZ, &t, a, &n) == ERROR_INVALID_PARAMETER);
+    n = sizeof a; CHECK(SHRegGetValueA(HKEY_CURRENT_USER, base, "Sz", SRRF_RT_REG_EXPAND_SZ, &t, a, &n) == ERROR_INVALID_PARAMETER);
+    n = sizeof a; CHECK(SHRegGetValueA(HKEY_CURRENT_USER, base, "Exp", SRRF_RT_REG_SZ, &t, a, &n) == 0 && t == REG_SZ && a[0] == 'I');
+    n = sizeof a; CHECK(SHRegGetValueA(HKEY_CURRENT_USER, base, "Exp", SRRF_RT_REG_DWORD, &t, a, &n) == ERROR_UNSUPPORTED_TYPE);
+    n = sizeof w; CHECK(SHRegGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaSHReg", L"Exp", SRRF_RT_REG_EXPAND_SZ | SRRF_NOEXPAND, &t, w, &n) == 0 && t == REG_EXPAND_SZ && w[0] == '%');
+
+    /* SHEnumKeyEx / SHEnumValue / SHQueryInfoKey */
+    n = sizeof a; CHECK(SHEnumKeyExA(k, 0, a, &n) == 0 && !strcmp(a, "New") && n == 3);
+    n = 2; CHECK(SHEnumKeyExA(k, 0, a, &n) == ERROR_MORE_DATA);
+    n = 64; CHECK(SHEnumKeyExW(k, 1, w, &n) == ERROR_NO_MORE_ITEMS);
+    {
+        char nm[32], d[64]; DWORD nl = 32, dl = 64;
+        CHECK(SHEnumValueA(k, 0, nm, &nl, &t, d, &dl) == 0 && (!strcmp(nm, "Exp") || !strcmp(nm, "Sz")) && dl == strlen(d) + 1);
+        nl = 32; CHECK(SHEnumValueA(k, 5, nm, &nl, &t, d, &dl) == ERROR_NO_MORE_ITEMS);
+        nl = 32; CHECK(SHEnumValueW(k, 0, w, &nl, NULL, NULL, NULL) == 0 && nl == 3);
+    }
+    CHECK(SHQueryInfoKeyA(k, &subs, &maxs, &vals, &maxv) == 0 && subs == 1 && maxs == 3 && vals == 2 && maxv == 3);
+    CHECK(SHQueryInfoKeyW((HKEY)(ULONG_PTR)0xdead, &subs, &maxs, &vals, &maxv) == ERROR_INVALID_HANDLE);
+
+    /* SHCopyKey: values and subkeys, recursively */
+    CHECK(!RegCreateKeyA(HKEY_CURRENT_USER, "Software\\TitaniaSHReg\\Copy", &k2));
+    CHECK(SHCopyKeyA(HKEY_CURRENT_USER, "Software\\TitaniaSHReg\\New", k2, 0) == 0);
+    n = sizeof a; CHECK(SHGetValueA(k2, "Deep", "s", &t, a, &n) == 0 && !strcmp(a, "ansi"));
+    CHECK(SHCopyKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaNoSuchKey", k2, 0) == ERROR_FILE_NOT_FOUND && SHCopyKeyA(k, NULL, NULL, 0) == ERROR_INVALID_PARAMETER);
+    RegCloseKey(k2);
+
+    /* SHDeleteEmptyKey / SHDeleteOrphanKey / SHDeleteKey */
+    CHECK(!RegCreateKeyA(k, "Empty", &k2)); RegCloseKey(k2);
+    CHECK(pEmptyA(k, "New") == ERROR_KEY_HAS_CHILDREN && pEmptyA(k, "Empty") == 0 && pEmptyA(k, "Empty") == ERROR_FILE_NOT_FOUND);
+    CHECK(!RegCreateKeyA(k, "Orphan", &k2)); RegSetValueExA(k2, "named", 0, REG_SZ, (const BYTE *)"x", 2);
+    CHECK(pOrphanW(k, L"Orphan") == 0);                 /* named values do not keep it */
+    CHECK(!RegCreateKeyA(k, "Orphan", &k2)); RegSetValueExA(k2, NULL, 0, REG_SZ, (const BYTE *)"x", 2); RegCloseKey(k2);
+    CHECK(pOrphanW(k, L"Orphan") == ERROR_KEY_HAS_CHILDREN);   /* a default value does */
+    CHECK(SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaSHReg\\New") == 0 && RegOpenKeyA(k, "New", &k2) == ERROR_FILE_NOT_FOUND);
+    CHECK(SHDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaSHReg\\New") == ERROR_FILE_NOT_FOUND);
+
+    /* SHGetShellKey / SK*Value (#491, #516-#519) */
+    {
+        HKEY sk = pShellKey(SHKEY_Root_HKCU | SHKEY_Key_Explorer, L"TitaniaSK", TRUE); DWORD *p = NULL;
+        CHECK(sk != NULL); RegCloseKey(sk);
+        CHECK(pShellKey(SHKEY_Root_HKLM, L"TitaniaNoSuch", FALSE) == NULL && pShellKey(0, NULL, FALSE) == NULL);
+        n = 4; CHECK(pSKGet(SHKEY_Root_HKCU, L"TitaniaSK", L"v", NULL, &v, &n) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+        v = 1234; CHECK(pSKSet(SHKEY_Root_HKCU, L"TitaniaSK", L"v", REG_DWORD, &v, 4) == S_OK);
+        n = 1; CHECK(pSKGet(SHKEY_Root_HKCU, L"TitaniaSK", L"v", NULL, NULL, &n) == S_OK && n == 4);
+        v = 0; n = 4; CHECK(pSKGet(SHKEY_Root_HKCU, L"TitaniaSK", L"v", &t, &v, &n) == S_OK && v == 1234 && t == REG_DWORD);
+        CHECK(pSKAlloc(SHKEY_Root_HKCU, L"TitaniaSK", L"v", NULL, (void **)&p, &n) == S_OK && p && *p == 1234 && n == 4); LocalFree(p);
+        CHECK(pSKDel(SHKEY_Root_HKCU, L"TitaniaSK", L"v") == S_OK && pSKDel(SHKEY_Root_HKCU, L"TitaniaSK", L"v") == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+        CHECK(pSKAlloc(SHKEY_Root_HKCU, L"TitaniaSK", L"v", NULL, (void **)&p, &n) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && p == NULL);
+        SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TitaniaSK");
+    }
+
+    /* MIME database (#320-#331) */
+    CHECK(pMimeKeyA("text/x-tt", a, sizeof a) && !strcmp(a, "MIME\\Database\\Content Type\\text/x-tt"));
+    strcpy(a, "x"); CHECK(!pMimeKeyA("text/x-tt", a, 10) && !a[0] && !pMimeKeyW(NULL, w, 64));
+    CHECK(pMimeKeyW(L"a/b", w, 64) && WEQ(w, L"MIME\\Database\\Content Type\\a/b"));
+    CHECK(pRegMimeA(".ttmime", "text/x-tt") && PathIsContentTypeA("f.ttmime", "text/x-tt"));
+    CHECK(pUnregMimeW(L".ttmime") && !PathIsContentTypeA("f.ttmime", "text/x-tt") && !pRegMimeA(NULL, "x"));
+    CHECK(pRegExtW(L"ttm", L"text/x-tt") && pMimeExtA("text/x-tt", a, sizeof a) && !strcmp(a, ".ttm"));   /* the '.' is added */
+    CHECK(pRegExtW(L".ttm", L"text/x-tt") && pMimeExtW(L"text/x-tt", w, 64) && WEQ(w, L".ttm") && !pMimeExtW(L"text/x-tt", w, 4));
+    CHECK(pUnregExtA("text/x-tt") && !pMimeExtA("text/x-tt", a, sizeof a) && !a[0] && !pMimeExtA(NULL, a, 9));
+    SHDeleteKeyA(HKEY_CLASSES_ROOT, "MIME\\Database\\Content Type\\text/x-tt");
+
+    RegCloseKey(k);
+    SHDeleteKeyA(HKEY_CURRENT_USER, base);
+}
+
 int main(void)
 {
     WCHAR buf[MAX_PATH];
@@ -693,15 +812,15 @@ int main(void)
         const WCHAR ex[] = L"%SystemRoot%\\x";
         RegSetValueExW(k, L"E", 0, REG_EXPAND_SZ, (const BYTE *)ex, sizeof ex);
         n = sizeof wv;
-        CHECK(SHQueryValueExW(k, L"E", NULL, &type, wv, &n) == ERROR_SUCCESS && type == REG_SZ && WEQ(wv, L"C:\\windows\\x") && n == sizeof(L"C:\\windows\\x"));
-        n = 0;   /* size query: the expanded size */
-        CHECK(SHQueryValueExW(k, L"E", NULL, &type, NULL, &n) == ERROR_SUCCESS && n == sizeof(L"C:\\windows\\x"));
+        CHECK(SHQueryValueExW(k, L"E", NULL, &type, wv, &n) == ERROR_SUCCESS && type == REG_SZ && WEQ(wv, L"C:\\windows\\x") && n == sizeof ex);
+        n = 0;   /* size query: the larger of the stored and the expanded size (Windows; Wine's shreg tests) */
+        CHECK(SHQueryValueExW(k, L"E", NULL, &type, NULL, &n) == ERROR_SUCCESS && n == sizeof ex);
         n = 4;
-        CHECK(SHQueryValueExW(k, L"E", NULL, &type, wv, &n) == ERROR_MORE_DATA && n == sizeof(L"C:\\windows\\x"));
+        CHECK(SHQueryValueExW(k, L"E", NULL, &type, wv, &n) == ERROR_MORE_DATA && n == sizeof ex);
         n = sizeof out;
         CHECK(SHQueryValueExW(k, L"N", NULL, &type, &out, &n) == ERROR_SUCCESS && type == REG_DWORD && out == 77 && n == 4);
         n = sizeof av;
-        CHECK(SHQueryValueExA(k, "E", NULL, &type, av, &n) == ERROR_SUCCESS && type == REG_SZ && !strcmp(av, "C:\\windows\\x") && n == 13);
+        CHECK(SHQueryValueExA(k, "E", NULL, &type, av, &n) == ERROR_SUCCESS && type == REG_SZ && !strcmp(av, "C:\\windows\\x") && n == 15);
         n = sizeof wv;
         CHECK(SHQueryValueExW(k, L"Missing", NULL, &type, wv, &n) == ERROR_FILE_NOT_FOUND);
         RegCloseKey(k);
@@ -770,6 +889,7 @@ int main(void)
     test_path_strings();
     test_path_files();
     test_str_family();
+    test_reg_helpers();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }

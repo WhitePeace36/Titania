@@ -276,98 +276,6 @@ static CDECL int tt_wsprintfA(char *buf, const char *fmt, ...) { tt_va_list ap; 
 
 /* ------------------------------------------------------------------ SH* registry helpers */
 
-typedef LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-typedef LONG (WINAPI *RegSetKeyValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD);
-typedef LONG (WINAPI *RegDeleteTreeW_t)(HANDLE, const WCHAR *);
-typedef LONG (WINAPI *RegDeleteKeyValueW_t)(HANDLE, const WCHAR *, const WCHAR *);
-static WINAPI LONG tt_SHGetValueW(HANDLE k, const WCHAR *sub, const WCHAR *val, DWORD *type, void *data, DWORD *len)
-{
-    static RegGetValueW_t f = (RegGetValueW_t)tt_builtin_lookup("advapi32", "RegGetValueW");
-    return f(k, sub, val, 0xFFFF /* RRF_RT_ANY */ | 0x10000000 /* RRF_NOEXPAND */, type, data, len);
-}
-static WINAPI LONG tt_SHGetValueA(HANDLE k, const char *sub, const char *val, DWORD *type, void *data, DWORD *len)
-{
-    WCHAR *s = sub ? tt_u2w(sub, -1) : NULL, *v = val ? tt_u2w(val, -1) : NULL;
-    DWORD t = 0, wl = 0;
-    LONG r = tt_SHGetValueW(k, s, v, &t, NULL, &wl);
-    if (!r) {
-        std::vector<BYTE> w(wl + 2);
-        r = tt_SHGetValueW(k, s, v, &t, w.data(), &wl);
-        if (!r && (t == 1 || t == 2)) {   /* strings come back narrow */
-            char *u = tt_w2u((WCHAR *)w.data(), (int)(wl / 2)); DWORD n = (DWORD)strlen(u) + 1;
-            if (data && len && *len >= n) memcpy(data, u, n); else if (data) r = 234;
-            if (len) *len = n; free(u);
-        } else if (!r) { if (data && len && *len >= wl) memcpy(data, w.data(), wl); else if (data) r = 234; if (len) *len = wl; }
-    }
-    if (type) *type = t;
-    free(s); free(v);
-    return r;
-}
-static WINAPI LONG tt_SHSetValueW(HANDLE k, const WCHAR *sub, const WCHAR *val, DWORD type, const void *data, DWORD len)
-{
-    static RegSetKeyValueW_t f = (RegSetKeyValueW_t)tt_builtin_lookup("advapi32", "RegSetKeyValueW");
-    return f(k, sub, val, type, data, len);
-}
-static WINAPI LONG tt_SHDeleteKeyW(HANDLE k, const WCHAR *sub) { static RegDeleteTreeW_t f = (RegDeleteTreeW_t)tt_builtin_lookup("advapi32", "RegDeleteTreeW"); return f(k, sub); }
-static WINAPI LONG tt_SHDeleteValueW(HANDLE k, const WCHAR *sub, const WCHAR *val) { static RegDeleteKeyValueW_t f = (RegDeleteKeyValueW_t)tt_builtin_lookup("advapi32", "RegDeleteKeyValueW"); return f(k, sub, val); }
-static WINAPI LONG tt_SHRegGetValueW(HANDLE k, const WCHAR *sub, const WCHAR *val, int flags, DWORD *type, void *data, DWORD *len)
-{
-    static RegGetValueW_t f = (RegGetValueW_t)tt_builtin_lookup("advapi32", "RegGetValueW");
-    return f(k, sub, val, (DWORD)flags, type, data, len);
-}
-
-/* SHQueryValueEx: RegQueryValueEx, but REG_EXPAND_SZ comes back expanded as REG_SZ (sizes are those
- * of the expanded string); MicrosoftEdgeUpdate.exe delay-loads the W version */
-static WINAPI LONG tt_SHQueryValueExW(HANDLE k, const WCHAR *name, DWORD *reserved, DWORD *type, void *data, DWORD *len)
-{
-    typedef LONG (WINAPI *rqv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-    static rqv_t rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    (void)reserved;
-    DWORD t = 0, n = 0;
-    LONG r = rqv(k, name, nullptr, &t, nullptr, &n);
-    if (r) return r;
-    std::vector<BYTE> raw(n + 2);
-    r = rqv(k, name, nullptr, &t, raw.data(), &n);
-    if (r) return r;
-    if (t == 2 /* REG_EXPAND_SZ */) {
-        typedef DWORD (WINAPI *ees_t)(const WCHAR *, WCHAR *, DWORD);
-        static ees_t ees = (ees_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
-        raw[n] = raw[n + 1] = 0;
-        DWORD need = ees((const WCHAR *)raw.data(), nullptr, 0);
-        std::vector<BYTE> exp((size_t)need * 2 + 2);
-        ees((const WCHAR *)raw.data(), (WCHAR *)exp.data(), need);
-        raw = exp; n = need * 2; t = 1 /* REG_SZ */;
-    }
-    if (type) *type = t;
-    if (!len) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
-    if (data && *len < n) { *len = n; return 234 /* ERROR_MORE_DATA */; }
-    if (data) memcpy(data, raw.data(), n);
-    *len = n;
-    return ERROR_SUCCESS;
-}
-static WINAPI LONG tt_SHQueryValueExA(HANDLE k, const char *name, DWORD *reserved, DWORD *type, void *data, DWORD *len)
-{
-    WCHAR *w = name ? tt_u2w(name, -1) : nullptr;
-    DWORD t = 0, n = 0;
-    LONG r = tt_SHQueryValueExW(k, w, reserved, &t, nullptr, &n);
-    std::vector<BYTE> buf(n + 2);
-    if (!r) r = tt_SHQueryValueExW(k, w, reserved, &t, buf.data(), &n);
-    free(w);
-    if (r) return r;
-    if (t == 1 || t == 7) {   /* strings come back narrow (ANSI code page: UTF-8), same layout */
-        int need = tt_utf16_to_utf8((const WCHAR *)buf.data(), (int)(n / 2), nullptr, 0);
-        std::vector<BYTE> nb((size_t)need + 1, 0);
-        tt_utf16_to_utf8((const WCHAR *)buf.data(), (int)(n / 2), (char *)nb.data(), need);
-        buf = nb; n = (DWORD)need;
-    }
-    if (type) *type = t;
-    if (!len) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
-    if (data && *len < n) { *len = n; return 234; }
-    if (data) memcpy(data, buf.data(), n);
-    *len = n;
-    return ERROR_SUCCESS;
-}
-
 /* ------------------------------------------------------------------ colors, misc */
 
 static WORD hue_to_rgb(WORD m1, WORD m2, int h)
@@ -598,7 +506,6 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(StrCmpLogicalW),
     TT_X(StrFormatByteSizeW), TT_X(StrFormatByteSizeEx), TT_X(StrFormatByteSize64A), TT_X(StrFormatByteSizeA),
     TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA), { "wvsprintfWrapW", (void *)tt_wvsprintfW },
-    TT_X(SHGetValueW), TT_X(SHGetValueA), TT_X(SHQueryValueExW), TT_X(SHQueryValueExA), TT_X(SHSetValueW), TT_X(SHDeleteKeyW), TT_X(SHDeleteValueW), TT_X(SHRegGetValueW),
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),
     TT_X(SHLoadIndirectString), TT_X(SHAutoComplete), TT_X(AssocQueryStringW), TT_X(AssocQueryStringA),
     TT_X(SHCreateStreamOnFileEx), TT_X(SHCreateStreamOnFileW), TT_X(SHCreateStreamOnFileA), TT_X(SHCreateMemStream))

@@ -495,11 +495,6 @@ static WINAPI int tt_SHRegGetIntW(HANDLE k, const WCHAR *value, int def)
     for (const WCHAR *p = b; *p >= '0' && *p <= '9'; p++) v = v * 10 + (*p - '0');
     return v;
 }
-static WINAPI LONG tt_SHRegGetValueA(HANDLE k, const char *sub, const char *value, int flags, DWORD *type, void *data, DWORD *len)
-{
-    static RegGetValueA_t gv = api<RegGetValueA_t>("advapi32", "RegGetValueA");
-    return gv(k, sub, value, (DWORD)flags, type, data, len);
-}
 static WINAPI HANDLE tt_SHRegDuplicateHKey(HANDLE k)
 {
     HANDLE r = nullptr;
@@ -531,6 +526,6 @@ static WINAPI LONG tt_SHRegGetCLSIDKeyA(const GUID *g, const char *value, BOOL u
     TT_X(SHRegEnumUSKeyW), TT_X(SHRegEnumUSKeyA), TT_X(SHRegEnumUSValueW), TT_X(SHRegEnumUSValueA), TT_X(SHRegQueryInfoUSKeyW), \
     TT_X(SHRegQueryInfoUSKeyA)
 TT_EXPORTS("shlwapi", shreg, US_EXPORTS,
-    TT_X(SHRegGetPathW), TT_X(SHRegGetPathA), TT_X(SHRegSetPathW), TT_X(SHRegSetPathA), TT_X(SHRegGetIntW), TT_X(SHRegGetValueA),
+    TT_X(SHRegGetPathW), TT_X(SHRegGetPathA), TT_X(SHRegSetPathW), TT_X(SHRegSetPathA), TT_X(SHRegGetIntW),
     TT_X(SHRegDuplicateHKey), TT_X(SHRegGetCLSIDKeyW), TT_X(SHRegGetCLSIDKeyA))
 TT_EXPORTS("kernelbase", shreg_kb, US_EXPORTS)
