@@ -217,13 +217,28 @@ template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint
 /* ---------------------------------------------------------------- floating point */
 /* the exact decimal expansion: value = 0.D * 10^(e10 + 1), D without trailing zeros ("0" for zero) */
 struct decimal { std::string d; int e10; };
-decimal exact_decimal(double v)
+/* The digits rounding needs: the first 'want' significant digits exactly, and whether the rest is above,
+ * at or below half. Twenty guard digits decide that unless they are all 0 or all 9 (a possible tie, or a
+ * carry glibc's own rounding made); then the whole expansion (up to 767 digits) is taken. Printing all
+ * 767 digits for every %f cost microseconds per conversion. */
+decimal exact_decimal(double v, int want)
 {
     decimal r;
     v = fabs(v);
     if (v == 0) { r.d = "0"; r.e10 = 0; return r; }
     char buf[800];
-    snprintf(buf, sizeof buf, "%.767e", v);
+    if (want < 1) want = 1;
+    int prec = want + 20;
+    if (prec < 767) {
+        snprintf(buf, sizeof buf, "%.*e", prec, v);
+        char *e = strchr(buf, 'e');
+        /* digits: buf[0], then buf[2..e); the guard digits are those after index 'want' */
+        int ndig = 1 + (int)(e - (buf + 2));
+        bool zeros = true, nines = true;
+        for (int i = want; i < ndig; i++) { char c = i == 0 ? buf[0] : buf[1 + i]; if (c != '0') zeros = false; if (c != '9') nines = false; }
+        if (zeros || nines) prec = 767;
+    } else prec = 767;
+    if (prec == 767) snprintf(buf, sizeof buf, "%.767e", v);
     char *e = strchr(buf, 'e');
     r.e10 = atoi(e + 1);
     r.d.push_back(buf[0]);
@@ -336,9 +351,13 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         emit_padded(o, s, widen_ascii<C>(prefix), widen_ascii<C>(body), s.zero && !s.minus);
         return;
     }
-    decimal x = exact_decimal(v);
-    if (opt & O_MSVCRT_DLL) round_digits(x, 17, false);   /* msvcrt.dll keeps 17 significant digits */
     int prec = s.prec >= 0 ? s.prec : 6;
+    int e10 = (int)floor(log10(fabs(v) > 0 ? fabs(v) : 1.0));
+    int want = lc == 'f' ? e10 + 2 + prec : lc == 'e' ? prec + 2 : (prec ? prec : 1) + 1;
+    if (want > 800) want = 800;
+    if ((opt & O_MSVCRT_DLL) && want > 18) want = 18;
+    decimal x = exact_decimal(v, want);
+    if (opt & O_MSVCRT_DLL) round_digits(x, 17, false);   /* msvcrt.dll keeps 17 significant digits */
     auto exp_str = [&](int e) {
         char b[16]; int a = e < 0 ? -e : e;
         snprintf(b, sizeof b, "%c%c%0*d", upper ? 'E' : 'e', e < 0 ? '-' : '+', three ? 3 : 2, a);

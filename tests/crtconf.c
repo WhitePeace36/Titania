@@ -312,6 +312,11 @@ static void test_printf(void)
     CHECK(ucrt_vs(0, b, sizeof b, "%f %F %f", INFINITY, NAN, ind) && !strcmp(b, "inf NAN -nan(ind)"));
     CHECK(ucrt_vs(0x8, b, sizeof b, "%f|%Fd", NAN, 7) && !strcmp(b, "1.#QNAN0|7"));
     CHECK(ucrt_vs(0, b, sizeof b, "%.30f", 1.0 / 3.0) && !strcmp(b, "0.333333333333333314829616256247"));
+    /* exact ties need the whole expansion, near-ties must not be taken for ties */
+    CHECK(ucrt_vs(0, b, sizeof b, "%.1f|%.2f|%.1f", 0.25, 1.005, 0.35) && !strcmp(b, "0.3|1.00|0.3"));
+    CHECK(ucrt_vs(0x20, b, sizeof b, "%.1f|%.1f", 0.25, 0.75) && !strcmp(b, "0.2|0.8"));
+    CHECK(ucrt_vs(0, b, sizeof b, "%.3e|%.0e", 9.9995, 5e-324) && !strcmp(b, "9.999e+00|5e-324"));
+    { char big[400]; CHECK(ucrt_vs(0, big, sizeof big, "%.0f", 1e300) == 301 && !strncmp(big, "100000000000000005250", 21)); }
     CHECK(ucrt_vs(0, b, sizeof b, "%a|%.0a|%.2a", 0.1, 1.5, 0.1) && !strcmp(b, "0x1.999999999999ap-4|0x2p+0|0x1.9ap-4"));
     CHECK(ucrt_vs(0, b, sizeof b, "%0*2d|%*0d", 1, 3, 1, 2) && !strcmp(b, "03|2"));
     CHECK(ucrt_vs(0, b, sizeof b, "%zx %jd", (size_t)-1, (intmax_t)-5) && !strcmp(b, sizeof(void *) == 8 ? "ffffffffffffffff -5" : "ffffffff -5"));
