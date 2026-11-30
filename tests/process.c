@@ -140,6 +140,21 @@ int wmain(int argc, wchar_t **argv)
         CloseHandle(pia.hProcess); CloseHandle(pia.hThread);
     }
 
+    /* ExpandEnvironmentStrings */
+    {
+        char buf[256];
+        SetEnvironmentVariableA("TT_EXPAND", "val");
+        CHECK(ExpandEnvironmentStringsA("a%TT_EXPAND%b", buf, sizeof buf) == 6 && !strcmp(buf, "avalb"));
+        /* bug: an unknown %NAME% kept only its first '%' and the scan restarted inside it, so its
+         * closing '%' opened a new variable: Windows copies %NAME% verbatim */
+        CHECK(ExpandEnvironmentStringsA("%TT_NOPE%TT_EXPAND%", buf, sizeof buf) == 20 && !strcmp(buf, "%TT_NOPE%TT_EXPAND%"));
+        CHECK(ExpandEnvironmentStringsA("%TT_NOPE%%TT_EXPAND%", buf, sizeof buf) == 13 && !strcmp(buf, "%TT_NOPE%val"));
+        CHECK(ExpandEnvironmentStringsA("50% off", buf, sizeof buf) == 8 && !strcmp(buf, "50% off"));   /* unfinished name */
+        WCHAR wb[64];
+        CHECK(ExpandEnvironmentStringsW(L"%TT_NOPE%TT_EXPAND%", wb, 64) == 20 && !wcscmp(wb, L"%TT_NOPE%TT_EXPAND%"));
+        SetEnvironmentVariableA("TT_EXPAND", NULL);
+    }
+
     /* errors */
     WCHAR bad[] = L"C:\\no\\such\\program.exe";
     STARTUPINFOW si = { sizeof si };

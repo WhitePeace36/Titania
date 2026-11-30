@@ -1104,6 +1104,11 @@ static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD si
             char name[256]; snprintf(name, sizeof name, "%.*s", (int)(e - p - 1), p + 1);
             char *v = tt_env_get(name);
             if (v) { size_t l = strlen(v); if (o + l < sizeof out) { memcpy(out + o, v, l); o += l; } free(v); p = e + 1; continue; }
+            /* an unknown variable is copied as it is, both '%' included (Windows, RtlExpandEnvironmentStrings) */
+            size_t l = (size_t)(e + 1 - p);
+            if (o + l < sizeof out) { memcpy(out + o, p, l); o += l; }
+            p = e + 1;
+            continue;
         }
         out[o++] = *p++;
     }
