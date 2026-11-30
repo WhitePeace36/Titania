@@ -827,8 +827,13 @@ static void system_info(SYSTEM_INFO *si, bool native)
     si->dwNumberOfProcessors = (DWORD)(n > bits ? bits : n);
     si->dwProcessorType = x64 ? 8664 : 586;
     si->dwAllocationGranularity = 0x10000;
+    /* Level: the family with the extended family; Revision: model (with the extended model) << 8 |
+     * stepping (bug: the raw base family and CPUID signature, so a Zen CPU said level 15) */
     unsigned a, b, c, d; __cpuid(1, a, b, c, d);
-    si->wProcessorLevel = (WORD)((a >> 8) & 0xF); si->wProcessorRevision = (WORD)(a & 0xFFFF);
+    unsigned family = (a >> 8) & 0xF, model = (a >> 4) & 0xF;
+    if (family == 0xF) family += (a >> 20) & 0xFF;
+    if (family >= 6) model |= ((a >> 16) & 0xF) << 4;
+    si->wProcessorLevel = (WORD)family; si->wProcessorRevision = (WORD)(model << 8 | (a & 0xF));
 }
 static WINAPI void tt_GetSystemInfo(SYSTEM_INFO *si) { system_info(si, false); }
 static WINAPI void tt_GetNativeSystemInfo(SYSTEM_INFO *si) { system_info(si, true); }
@@ -964,7 +969,8 @@ static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
  * layout from these records, so the relation filter and the record layouts matter. */
 namespace {
 struct topo_cache { int level, type; DWORD size, line, ways; uint64_t mask; };
-struct topo { int n = 0; std::vector<uint64_t> cores, packages, nodes; std::vector<bool> smt; std::vector<topo_cache> caches; };
+struct topo { int n = 0; std::vector<int> ids; std::vector<uint64_t> cores, packages, nodes; std::vector<bool> smt; std::vector<BYTE> eff;
+              std::vector<topo_cache> caches; };   /* ids: Linux CPU of each index; eff: EfficiencyClass per core */
 }
 static int read_int_file(const char *path, int def)
 {
@@ -1005,6 +1011,8 @@ static const topo &get_topo(void)
     { cpu_set_t aff; if (!sched_getaffinity(0, sizeof aff, &aff)) { std::vector<int> k; for (int c : ids) if (c < CPU_SETSIZE && CPU_ISSET(c, &aff)) k.push_back(c); if (!k.empty()) ids.swap(k); } }
     if (ids.size() > 8 * sizeof(ULONG_PTR)) ids.resize(8 * sizeof(ULONG_PTR));
     nt->n = (int)ids.size();
+    nt->ids = ids;
+    std::vector<long> cap;   /* cpu_capacity (hybrid CPUs: bigger is faster), -1 if unknown */
     auto bit = [](int i) { return (uint64_t)1 << i; };
     auto index_of = [&](int cpu) { for (size_t i = 0; i < ids.size(); i++) if (ids[i] == cpu) return (int)i; return -1; };
     auto mask_of_list = [&](const char *list) { uint64_t m = 0; for (int c : parse_cpulist(list)) { int i = index_of(c); if (i >= 0) m |= bit(i); } return m; };
@@ -1013,6 +1021,8 @@ static const topo &get_topo(void)
         char p[160];
         snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", ids[i]);
         long pkg = read_int_file(p, 0);
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpu_capacity", ids[i]);
+        cap.push_back(read_int_file(p, -1));
         snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/core_id", ids[i]);
         long core = read_int_file(p, i) + pkg * 65536;
         bool found = false;
@@ -1039,7 +1049,15 @@ static const topo &get_topo(void)
             if (!dup) nt->caches.push_back(tc);
         }
     }
-    for (auto &k : core_keys) { nt->cores.push_back(k.second); nt->smt.push_back(__builtin_popcountll(k.second) > 1); }
+    /* EfficiencyClass: the rank of the core's capacity among the distinct capacities (0: slowest) */
+    std::vector<long> caps;
+    for (long c : cap) if (c >= 0) { bool dup = false; for (long x : caps) dup |= x == c; if (!dup) caps.push_back(c); }
+    for (auto &k : core_keys) {
+        nt->cores.push_back(k.second); nt->smt.push_back(__builtin_popcountll(k.second) > 1);
+        long c = cap[__builtin_ctzll(k.second)]; BYTE rank = 0;
+        if (c >= 0) for (long x : caps) rank += x < c;
+        nt->eff.push_back(rank);
+    }
     for (auto &k : pkg_keys) nt->packages.push_back(k.second);
     for (int nn = 0; nn < 64; nn++) {
         char p[96]; snprintf(p, sizeof p, "/sys/devices/system/node/node%d/cpulist", nn);
@@ -1089,6 +1107,7 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
     if (all || rel == 0) for (size_t i = 0; i < t.cores.size(); i++) {             /* RelationProcessorCore: PROCESSOR_RELATIONSHIP */
         size_t o = add(0, proc_sz);
         out[o + 8] = t.smt[i] ? 1 : 0;                                                /* Flags: LTP_PC_SMT */
+        out[o + 9] = t.eff[i];                                                        /* EfficiencyClass */
         *(WORD *)&out[o + 30] = 1;                                                    /* GroupCount */
         put_group_affinity(o + 32, t.cores[i]);
     }
@@ -1123,6 +1142,8 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
     *len = need;
     return TRUE;
 }
+/* the Linux CPU behind a logical processor index (-1: none) */
+int tt_topo_cpu_id(int index) { const topo &t = get_topo(); return index >= 0 && index < t.n ? t.ids[index] : -1; }
 static WINAPI BOOL tt_GetSystemTimes(FILETIME *idle, FILETIME *kern, FILETIME *user)
 {
     FILE *f = fopen("/proc/stat", "r"); unsigned long long u = 0, ni = 0, s = 0, id = 0;

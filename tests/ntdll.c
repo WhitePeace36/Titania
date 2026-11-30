@@ -3,6 +3,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include <intrin.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -85,6 +86,176 @@ static DWORD WINAPI alert_thread(void *arg)
     alert_result = pWaitAlert(NULL, NULL);   /* until the main thread alerts it */
     return 0;
 }
+/* ---- system information classes, CPU sets (src/ntdll_sysinfo.cpp) ---- */
+static void test_sysinfo(void)
+{
+    NTF(NTSTATUS, NtQuerySystemInformation, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtQuerySystemInformationEx, int, void *, ULONG, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, RtlGetNativeSystemInformation, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtPowerInformation, int, void *, ULONG, void *, ULONG);
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    BOOL (WINAPI *pGetSystemCpuSetInformation)(void *, ULONG, ULONG *, HANDLE, ULONG) = (void *)GetProcAddress(k, "GetSystemCpuSetInformation");
+    BOOL (WINAPI *pSetThreadSelectedCpuSets)(HANDLE, const ULONG *, ULONG) = (void *)GetProcAddress(k, "SetThreadSelectedCpuSets");
+    BOOL (WINAPI *pGetThreadSelectedCpuSets)(HANDLE, ULONG *, ULONG, ULONG *) = (void *)GetProcAddress(k, "GetThreadSelectedCpuSets");
+    BOOL (WINAPI *pSetProcessDefaultCpuSets)(HANDLE, const ULONG *, ULONG) = (void *)GetProcAddress(k, "SetProcessDefaultCpuSets");
+    BOOL (WINAPI *pGetProcessDefaultCpuSets)(HANDLE, ULONG *, ULONG, ULONG *) = (void *)GetProcAddress(k, "GetProcessDefaultCpuSets");
+    CHECK(pGetSystemCpuSetInformation && pSetThreadSelectedCpuSets && pGetThreadSelectedCpuSets && pSetProcessDefaultCpuSets && pGetProcessDefaultCpuSets);
+    if (fails) return;
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    ULONG ret = 0; BYTE buf[4096]; NTSTATUS st;
+
+    /* SystemProcessorInformation: exact size; the architecture of the process' view */
+    struct { USHORT arch, level, rev, maxp; ULONG feat; } pi;
+    CHECK(pNtQuerySystemInformation(1, &pi, sizeof pi, &ret) == 0 && ret == 12);
+    CHECK(pi.arch == si.wProcessorArchitecture && pi.level == si.wProcessorLevel && pi.rev == si.wProcessorRevision && pi.maxp == si.dwNumberOfProcessors);
+    CHECK(pi.feat & 0x2000);                                                           /* KF_XMMI: SSE */
+    {   /* the family with its extension, model << 8 | stepping (bug: GetSystemInfo gave the raw base family and signature) */
+        int r[4]; __cpuid(r, 1);
+        unsigned fam = (r[0] >> 8) & 0xF, model = (r[0] >> 4) & 0xF;
+        if (fam == 0xF) fam += (r[0] >> 20) & 0xFF;
+        if (fam >= 6) model |= ((r[0] >> 16) & 0xF) << 4;
+        CHECK(si.wProcessorLevel == fam && si.wProcessorRevision == (model << 8 | (r[0] & 0xF)));
+    }
+    CHECK(pNtQuerySystemInformation(1, &pi, 16, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 12);
+    CHECK(pRtlGetNativeSystemInformation(1, &pi, sizeof pi, NULL) == 0 && pi.arch == 9 /* AMD64 */);
+    CHECK(pNtQuerySystemInformation(63, &pi, sizeof pi, NULL) == 0 && pi.arch == 0 /* x86 */);
+    /* SystemPerformanceInformation */
+    /* bug: the structure was taken as 336 bytes (312 failed) with ContextSwitches at 320 and
+     * NonPagedPoolUsage in NonPagedPoolFrees' place (winternl.h: 312, ContextSwitches at 296) */
+    CHECK(pNtQuerySystemInformation(2, buf, 100, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 312);
+    memset(buf, 0, sizeof buf);
+    CHECK(pNtQuerySystemInformation(2, buf, 312, &ret) == 0 && ret == 312 && *(ULONG *)(buf + 296) > 0);
+    memset(buf, 0, sizeof buf);
+    CHECK(pNtQuerySystemInformation(2, buf, 344, &ret) == 0 && ret == 344 && *(ULONG *)(buf + 296) > 0 && *(ULONG *)(buf + 320) == 0);
+    MEMORYSTATUSEX ms = { sizeof ms }; GlobalMemoryStatusEx(&ms);
+    ULONG avail = *(ULONG *)(buf + 32 + 12), commit = *(ULONG *)(buf + 32 + 16), limit = *(ULONG *)(buf + 32 + 20);
+    CHECK(*(LONGLONG *)buf > 0 && avail > 0 && (ULONGLONG)avail * 4096 <= ms.ullTotalPhys && commit > 0 && limit >= commit);
+    /* SystemTimeAdjustmentInformation */
+    struct { ULONG adj, inc; BOOLEAN disabled; } ta;
+    CHECK(pNtQuerySystemInformation(28, &ta, sizeof ta, &ret) == 0 && ta.inc == 156250 && ta.disabled == TRUE);
+    CHECK(pNtQuerySystemInformation(28, &ta, 8, &ret) == ST_INFO_LENGTH_MISMATCH);
+    /* SystemEmulationBasicInformation = SystemBasicInformation */
+    BYTE b1[64], b2[64];
+    CHECK(pNtQuerySystemInformation(0, b1, sizeof(void *) == 8 ? 64 : 44, NULL) == 0 && pNtQuerySystemInformation(62, b2, sizeof(void *) == 8 ? 64 : 44, NULL) == 0 &&
+          !memcmp(b1, b2, sizeof(void *) == 8 ? 64 : 44));
+    /* SystemLogicalProcessorInformation = GetLogicalProcessorInformation */
+    DWORD glen = 0; GetLogicalProcessorInformation(NULL, &glen);
+    CHECK(pNtQuerySystemInformation(73, buf, 8, &ret) == ST_INFO_LENGTH_MISMATCH && ret == glen);
+    CHECK(glen <= sizeof buf && pNtQuerySystemInformation(73, buf, sizeof buf, &ret) == 0 && ret == glen);
+    /* SystemProcessIdInformation: our image as an NT path, the caller's buffer */
+    struct { HANDLE pid; USTR name; } pid_info; WCHAR nb[MAX_PATH];
+    pid_info.pid = (HANDLE)(ULONG_PTR)GetCurrentProcessId(); pid_info.name.Buffer = nb; pid_info.name.MaximumLength = 4; pid_info.name.Length = 0;
+    CHECK(pNtQuerySystemInformation(88, &pid_info, sizeof pid_info, &ret) == ST_INFO_LENGTH_MISMATCH && pid_info.name.MaximumLength > 4);
+    pid_info.name.MaximumLength = sizeof nb;
+    CHECK(pNtQuerySystemInformation(88, &pid_info, sizeof pid_info, &ret) == 0 && !wcsncmp(nb, L"\\Device\\", 8) && wcsstr(nb, L"ntdll.exe") &&
+          pid_info.name.Length == wcslen(nb) * 2);
+    pid_info.pid = (HANDLE)(ULONG_PTR)0x7FFFFFF0;
+    CHECK(pNtQuerySystemInformation(88, &pid_info, sizeof pid_info, &ret) == (NTSTATUS)0xC000000B);   /* STATUS_INVALID_CID */
+    CHECK(pNtQuerySystemInformation(88, &pid_info, 4, &ret) == ST_INFO_LENGTH_MISMATCH);
+    /* SystemBootEnvironmentInformation */
+    struct { GUID id; ULONG fw; ULONGLONG flags; } be; memset(&be, 0, sizeof be);
+    CHECK(pNtQuerySystemInformation(90, &be, sizeof be, &ret) == 0 && (be.fw == 1 || be.fw == 2) && be.id.Data1 | be.id.Data2);
+    FIRMWARE_TYPE ft; typedef BOOL (WINAPI *gft_t)(FIRMWARE_TYPE *); gft_t pGetFirmwareType = (gft_t)GetProcAddress(k, "GetFirmwareType");
+    CHECK(pGetFirmwareType && pGetFirmwareType(&ft) && (ULONG)ft == be.fw);
+    {   /* EFI variables: a BIOS machine has none; reading needs a privilege a normal process lacks; writing is refused */
+        BYTE v[64];
+        DWORD (WINAPI *pGetFw)(const WCHAR *, const WCHAR *, void *, DWORD) = (void *)GetProcAddress(k, "GetFirmwareEnvironmentVariableW");
+        DWORD (WINAPI *pGetFwA)(const char *, const char *, void *, DWORD) = (void *)GetProcAddress(k, "GetFirmwareEnvironmentVariableA");
+        BOOL (WINAPI *pSetFw)(const WCHAR *, const WCHAR *, void *, DWORD) = (void *)GetProcAddress(k, "SetFirmwareEnvironmentVariableW");
+        CHECK(pGetFw && pGetFwA && pSetFw);
+        DWORD expect = be.fw == 1 ? ERROR_INVALID_FUNCTION : ERROR_PRIVILEGE_NOT_HELD;
+        SetLastError(0); CHECK(pGetFw(L"", L"{00000000-0000-0000-0000-000000000000}", v, sizeof v) == 0 && GetLastError() == expect);
+        SetLastError(0); CHECK(pGetFwA("SecureBoot", "{8be4df61-93ca-11d2-aa0d-00e098032b8c}", v, sizeof v) == 0 && GetLastError() == expect);
+        SetLastError(0); CHECK(!pSetFw(L"TT", L"{00000000-0000-0000-0000-000000000000}", v, 1) && GetLastError() == expect);
+        CHECK(!pGetFirmwareType(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* with SeSystemEnvironmentPrivilege enabled (an elevated token holds it): the variable itself */
+        HANDLE tok; TOKEN_PRIVILEGES tp = { 1 };
+        if (be.fw == 2 && OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok) &&
+            LookupPrivilegeValueA(NULL, "SeSystemEnvironmentPrivilege", &tp.Privileges[0].Luid)) {
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if (AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == 0) {
+                SetLastError(0xdead);
+                DWORD n = pGetFwA("SecureBoot", "{8be4df61-93ca-11d2-aa0d-00e098032b8c}", v, sizeof v);
+                CHECK((n == 1 && v[0] <= 1) || (n == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND));
+                CHECK(pGetFw(L"NoSuchVariable", L"{00000000-0000-0000-0000-000000000000}", v, sizeof v) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+                CHECK(pGetFw(L"x", L"not-a-guid", v, sizeof v) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+                CHECK(!pSetFw(L"TT", L"{00000000-0000-0000-0000-000000000000}", v, 1) && GetLastError() == ERROR_ACCESS_DENIED);
+                tp.Privileges[0].Attributes = 0; AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
+            }
+            CloseHandle(tok);
+        }
+    }
+    /* SystemSecureBootInformation: UEFI only */
+    BYTE sb[2] = { 9, 9 };
+    st = pNtQuerySystemInformation(145, sb, 2, &ret);
+    CHECK(be.fw == 2 ? st == 0 && sb[1] == 1 && sb[0] <= 1 : st == ST_INVALID_INFO_CLASS);
+    /* SystemFirmwareTableInformation: the RSMB provider through the request header */
+    ULONG *fw = (ULONG *)buf; memset(buf, 0, 64);
+    fw[0] = 0x52534D42 /* 'RSMB' */; fw[1] = 1 /* get */; fw[2] = 0; fw[3] = 0;
+    st = pNtQuerySystemInformation(76, buf, 16, &ret);
+    UINT smb = GetSystemFirmwareTable(0x52534D42, 0, NULL, 0);
+    CHECK(st == (NTSTATUS)0xC0000023 && fw[3] == smb && ret == 16 + smb);
+    BYTE *big = malloc(16 + smb); memcpy(big, buf, 16);
+    CHECK(pNtQuerySystemInformation(76, big, 16 + smb, &ret) == 0 && ((ULONG *)big)[3] == smb && big[16 + 1] == 3 /* SMBIOS 3 */);
+    free(big);
+    fw[0] = 0x58585858; CHECK(pNtQuerySystemInformation(76, buf, 64, &ret) != 0);
+    fw[0] = 0x52534D42; fw[1] = 7; CHECK(pNtQuerySystemInformation(76, buf, 64, &ret) == ST_INVALID_PARAMETER);
+    CHECK(pNtQuerySystemInformation(76, buf, 8, &ret) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(pNtQuerySystemInformation(9999, buf, sizeof buf, &ret) == ST_INVALID_INFO_CLASS);
+
+    /* NtQuerySystemInformationEx 107 = GetLogicalProcessorInformationEx */
+    int rel = 0xFFFF; DWORD xlen = 0; GetLogicalProcessorInformationEx(RelationAll, NULL, &xlen);
+    CHECK(pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, 8, &ret) == ST_INFO_LENGTH_MISMATCH && ret == xlen);
+    CHECK(xlen <= sizeof buf && pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, sizeof buf, &ret) == 0 && ret == xlen);
+    rel = 99; CHECK(pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, sizeof buf, &ret) == ST_INVALID_PARAMETER);
+    CHECK(pNtQuerySystemInformationEx(107, NULL, 0, buf, sizeof buf, &ret) == ST_INVALID_PARAMETER);
+    /* 181: supported architectures, zero-terminated */
+    HANDLE self = GetCurrentProcess(); ULONG arch[4] = { 1, 1, 1, 1 };
+    CHECK(pNtQuerySystemInformationEx(181, &self, sizeof self, arch, sizeof arch, &ret) == 0 && ret == 12 && arch[2] == 0);
+    CHECK((arch[0] & 0xFFFF) == 0x8664 && (arch[0] & (1 << 18)) && (arch[1] & 0xFFFF) == 0x14C);
+    CHECK(((arch[sizeof(void *) == 8 ? 0 : 1] >> 19) & 1) == 1);                     /* the process' own machine */
+    CHECK(pNtQuerySystemInformationEx(181, &self, sizeof self, arch, 8, &ret) == (NTSTATUS)0xC0000023);
+    HANDLE bad = (HANDLE)0xdead0;
+    CHECK(pNtQuerySystemInformationEx(181, &bad, sizeof bad, arch, sizeof arch, &ret) == ST_INVALID_HANDLE);
+    CHECK(pNtQuerySystemInformationEx(5, &self, sizeof self, arch, sizeof arch, &ret) == ST_INVALID_INFO_CLASS);
+
+    /* CPU sets: one per logical processor, ids 0x100 + index */
+    ULONG need = 0;
+    CHECK(!pGetSystemCpuSetInformation(NULL, 0, &need, GetCurrentProcess(), 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 32 * si.dwNumberOfProcessors);
+    CHECK(need <= sizeof buf && pGetSystemCpuSetInformation(buf, sizeof buf, &need, NULL, 0));
+    for (DWORD i = 0; i < si.dwNumberOfProcessors && i * 32 < sizeof buf; i++) {
+        BYTE *e = buf + 32 * i;
+        CHECK(*(DWORD *)e == 32 && *(DWORD *)(e + 4) == 0 && *(DWORD *)(e + 8) == 0x100 + i && *(WORD *)(e + 12) == 0 && e[14] == i && e[15] <= i && e[16] <= i);
+    }
+    CHECK(!pGetSystemCpuSetInformation(buf, sizeof buf, &need, NULL, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!pGetSystemCpuSetInformation(buf, sizeof buf, &need, (HANDLE)0xdead0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE cs = GetCurrentProcess();
+    CHECK(pNtQuerySystemInformationEx(175, &cs, sizeof cs, buf, sizeof buf, &ret) == 0 && ret == need);
+    ULONG ids[4], req = 99, one = 0x100;
+    CHECK(pGetThreadSelectedCpuSets(GetCurrentThread(), ids, 4, &req) && req == 0);
+    CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), &one, 1));
+    CHECK(pGetThreadSelectedCpuSets(GetCurrentThread(), ids, 4, &req) && req == 1 && ids[0] == 0x100);
+    CHECK(!pGetThreadSelectedCpuSets(GetCurrentThread(), ids, 0, &req) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && req == 1);
+    for (int i = 0; i < 20; i++) { Sleep(1); CHECK(GetCurrentProcessorNumber() == 0); }   /* it runs only there */
+    CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), NULL, 0));
+    CHECK(pGetThreadSelectedCpuSets(GetCurrentThread(), ids, 4, &req) && req == 0);
+    ULONG badid = 0x100 + si.dwNumberOfProcessors;
+    CHECK(!pSetThreadSelectedCpuSets(GetCurrentThread(), &badid, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    badid = 5; CHECK(!pSetThreadSelectedCpuSets(GetCurrentThread(), &badid, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!pSetThreadSelectedCpuSets((HANDLE)0xdead0, &one, 1) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!pGetThreadSelectedCpuSets(GetCurrentThread(), ids, 4, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pSetProcessDefaultCpuSets(GetCurrentProcess(), &one, 1));
+    CHECK(pGetProcessDefaultCpuSets(GetCurrentProcess(), ids, 4, &req) && req == 1 && ids[0] == 0x100);
+    CHECK(pSetProcessDefaultCpuSets(GetCurrentProcess(), NULL, 0));
+    CHECK(pGetProcessDefaultCpuSets(GetCurrentProcess(), ids, 4, &req) && req == 0);
+    CHECK(!pSetProcessDefaultCpuSets(GetCurrentProcess(), NULL, 2) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* NtPowerInformation (= CallNtPowerInformation): ProcessorInformation per CPU */
+    CHECK(pNtPowerInformation(11, NULL, 0, buf, 4) == (NTSTATUS)0xC0000023);
+    CHECK(pNtPowerInformation(11, NULL, 0, buf, sizeof buf) == 0 && *(ULONG *)(buf + 24) == 1 && *(ULONG *)(buf + 4) > 0);   /* Number of the 2nd, MaxMhz */
+    CHECK(pNtPowerInformation(9999, NULL, 0, buf, sizeof buf) == ST_INVALID_PARAMETER);
+}
+
 static void test_sync_objects(void)
 {
     NTF(NTSTATUS, NtCreateEvent, HANDLE *, ACCESS_MASK, OA *, int, BOOLEAN);
@@ -557,6 +728,7 @@ int main(void)
     }
 
     test_sync_objects();
+    test_sysinfo();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

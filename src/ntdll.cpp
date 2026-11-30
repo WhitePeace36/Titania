@@ -736,8 +736,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
     case 35: { if (!need(2)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; b[1] = 1; return ST_SUCCESS; }            /* SystemKernelDebuggerInformation: none */
     case 50: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = TT_64 ? (ULONG_PTR)0xFFFF800000000000ull : (ULONG_PTR)0x80000000u; return ST_SUCCESS; }   /* SystemRangeStartInformation */
     case 103: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; ((ULONG *)b)[0] = 8; ((ULONG *)b)[1] = 1; return ST_SUCCESS; }   /* SystemCodeIntegrityInformation: enabled */
-    case 76: return ST_NOT_IMPLEMENTED;   /* SystemFirmwareTableInformation */
-    default: if (ret) *ret = 0; return ST_INVALID_INFO_CLASS;
+    default: { extern NTSTATUS tt_sysinfo_more(int, void *, ULONG, ULONG *); return tt_sysinfo_more(cls, buf, len, ret); }   /* ntdll_sysinfo.cpp */
     }
 }
 static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)

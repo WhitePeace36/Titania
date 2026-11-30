@@ -1,0 +1,529 @@
+/*
+ * More NtQuerySystemInformation classes, NtQuerySystemInformationEx, NtPowerInformation and the
+ * CPU set API (tests/ntdll.c, tests/kernelext.c). Values come from the host:
+ *
+ *   1/63    SystemProcessorInformation / SystemEmulationProcessorInformation: CPUID family,
+ *           model, stepping, feature bits
+ *   2       SystemPerformanceInformation: idle time, memory and commit (/proc/meminfo), page
+ *           faults (/proc/vmstat), context switches (/proc/stat)
+ *   28      SystemTimeAdjustmentInformation
+ *   62      SystemEmulationBasicInformation (= SystemBasicInformation)
+ *   73      SystemLogicalProcessorInformation (= GetLogicalProcessorInformation)
+ *   76      SystemFirmwareTableInformation (the providers of GetSystemFirmwareTable)
+ *   88      SystemProcessIdInformation: the image of a prefix process (proclist.cpp)
+ *   90      SystemBootEnvironmentInformation: boot id, BIOS or UEFI
+ *   145     SystemSecureBootInformation (the EFI SecureBoot variable)
+ *   Ex 107  SystemLogicalProcessorAndGroupInformation (= GetLogicalProcessorInformationEx)
+ *   Ex 175  SystemCpuSetInformation; Ex 181 SystemSupportedProcessorArchitectures
+ *   CPU sets: GetSystemCpuSetInformation, Get/SetProcessDefaultCpuSets,
+ *           Get/SetThreadSelectedCpuSets (ids 0x100 + logical index; a selection restricts
+ *           where the threads run, through their Linux affinity)
+ */
+#include "titania.h"
+#include <cpuid.h>
+#include <sched.h>
+#include <stdio.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+#include <string>
+#include <vector>
+#include <unordered_map>
+
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
+bool tt_procinfo_of(DWORD pid, tt_procinfo &out);
+int tt_topo_cpu_id(int index);
+
+namespace {
+
+constexpr DWORD ERROR_PRIVILEGE_NOT_HELD_ = 1314;
+constexpr NTSTATUS ST_SUCCESS = 0, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004,
+    ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_CID = (NTSTATUS)0xC000000B, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D,
+    ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002;
+
+template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+
+/* /proc/meminfo field in kB (-1 if absent) */
+long long meminfo_kb(const char *field)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256]; long long v = -1; size_t n = strlen(field);
+    while (fgets(line, sizeof line, f)) if (!strncmp(line, field, n) && line[n] == ':') { v = atoll(line + n + 1); break; }
+    fclose(f);
+    return v;
+}
+unsigned long long file_counter(const char *path, const char *key)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[512]; unsigned long long v = 0; size_t n = strlen(key);
+    while (fgets(line, sizeof line, f)) if (!strncmp(line, key, n) && line[n] == ' ') { v = strtoull(line + n + 1, NULL, 10); break; }
+    fclose(f);
+    return v;
+}
+bool read_line(const char *path, char *out, size_t n)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    bool ok = fgets(out, (int)n, f) != NULL;
+    fclose(f);
+    if (ok) { size_t l = strlen(out); while (l && (out[l - 1] == '\n' || out[l - 1] == ' ')) out[--l] = 0; }
+    return ok;
+}
+
+/* SYSTEM_PROCESSOR_INFORMATION { USHORT Architecture, Level, Revision, MaximumProcessors; ULONG FeatureBits; } */
+NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
+{
+    if (ret) *ret = 12;
+    if (len != 12) return ST_INFO_LENGTH_MISMATCH;
+    unsigned a, b, c, d, family = 0, model = 0, stepping = 0;
+    ULONG feat = 0;
+    if (__get_cpuid(1, &a, &b, &c, &d)) {
+        family = (a >> 8) & 0xF; model = (a >> 4) & 0xF; stepping = a & 0xF;
+        if (family == 0xF) family += (a >> 20) & 0xFF;
+        if (family >= 6) model |= ((a >> 16) & 0xF) << 4;
+        if (d & (1u << 1)) feat |= 0x4;          /* KF_V86_VIS (VME) */
+        if (d & (1u << 4)) feat |= 0x2;          /* KF_RDTSC */
+        if (d & (1u << 15)) feat |= 0x8;         /* KF_CMOV */
+        if (d & (1u << 13)) feat |= 0x10;        /* KF_GLOBAL_PAGE */
+        if (d & (1u << 3)) feat |= 0x20;         /* KF_LARGE_PAGE */
+        if (d & (1u << 12)) feat |= 0x40;        /* KF_MTRR */
+        if (d & (1u << 8)) feat |= 0x80;         /* KF_CMPXCHG8B */
+        if (d & (1u << 23)) feat |= 0x100;       /* KF_MMX */
+        if (d & (1u << 16)) feat |= 0x400;       /* KF_PAT */
+        if (d & (1u << 24)) feat |= 0x800;       /* KF_FXSR */
+        if (d & (1u << 25)) feat |= 0x2000;      /* KF_XMMI */
+        if (d & (1u << 26)) feat |= 0x10000;     /* KF_XMMI64 */
+        if (c & (1u << 0)) feat |= 0x80000;      /* KF_SSE3 */
+        if (c & (1u << 13)) feat |= 0x400000;    /* KF_CMPXCHG16B */
+        if (c & (1u << 26)) feat |= 0x800000;    /* KF_XSTATE */
+    }
+    if (__get_cpuid(0x80000001, &a, &b, &c, &d) && (d & (1u << 20))) feat |= 0x20000000;   /* KF_NX_BIT */
+    USHORT *o = (USHORT *)buf;
+    o[0] = arch; o[1] = (USHORT)family; o[2] = (USHORT)(model << 8 | stepping); o[3] = (USHORT)tt_ncpus();
+    *(ULONG *)(o + 4) = feat;
+    return ST_SUCCESS;
+}
+
+/* SYSTEM_PERFORMANCE_INFORMATION: 312 bytes (344 with the newer tail, zeros, when there is room) */
+NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
+{
+    ULONG size = len >= 344 ? 344 : 312;
+    if (ret) *ret = size;
+    if (len < 312) return ST_INFO_LENGTH_MISMATCH;
+    uint8_t *b = (uint8_t *)buf;
+    memset(b, 0, size);
+    unsigned long long u = 0, ni = 0, sy = 0, id = 0, io = 0;
+    FILE *f = fopen("/proc/stat", "r");
+    if (f) { if (fscanf(f, "cpu %llu %llu %llu %llu %llu", &u, &ni, &sy, &id, &io) < 4) {} fclose(f); }
+    long hz = sysconf(_SC_CLK_TCK);
+    *(LONGLONG *)b = (LONGLONG)((id + io) * (10000000ull / (unsigned long long)(hz > 0 ? hz : 100)));   /* IdleTime */
+    ULONG *w = (ULONG *)(b + 32);   /* ReadOperationCount, ... */
+    long long avail = meminfo_kb("MemAvailable"), committed = meminfo_kb("Committed_AS"), total = meminfo_kb("MemTotal"), swap = meminfo_kb("SwapTotal");
+    w[3] = (ULONG)(avail > 0 ? avail / 4 : 0);                                     /* AvailablePages */
+    w[4] = (ULONG)(committed > 0 ? committed / 4 : 0);                             /* TotalCommittedPages */
+    w[5] = (ULONG)((total > 0 ? total : 0) / 4 + (swap > 0 ? swap : 0) / 4);       /* TotalCommitLimit: RAM + swap */
+    static ULONG peak;
+    ULONG p = __atomic_load_n(&peak, __ATOMIC_RELAXED);
+    while (w[4] > p && !__atomic_compare_exchange_n(&peak, &p, w[4], false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    w[6] = w[4] > p ? w[4] : p;                                                     /* PeakCommitment */
+    w[7] = (ULONG)file_counter("/proc/vmstat", "pgfault");                          /* PageFaults */
+    w[12] = (ULONG)file_counter("/proc/vmstat", "pgmajfault");                      /* PagesRead */
+    w[13] = w[12];                                                                  /* PageReadIos */
+    w[21] = (ULONG)(meminfo_kb("SUnreclaim") > 0 ? meminfo_kb("SUnreclaim") / 4 : 0);   /* NonPagedPoolUsage (pages) */
+    w[66] = (ULONG)file_counter("/proc/stat", "ctxt");                             /* ContextSwitches (offset 296) */
+    return ST_SUCCESS;
+}
+
+/* "C:\x\y.exe" -> "\Device\HarddiskVolume1\x\y.exe" (the same device names NtQueryObject uses) */
+std::u16string nt_image_name(const std::u16string &w)
+{
+    return w.size() > 2 && w[1] == u':' ? u"\\Device\\HarddiskVolume1" + w.substr(2) : w;
+}
+
+/* SYSTEM_PROCESS_ID_INFORMATION { HANDLE ProcessId; UNICODE_STRING ImageName; } with the caller's buffer */
+NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
+{
+    struct PII { HANDLE ProcessId; UNICODE_STRING ImageName; };
+    if (ret) *ret = sizeof(PII);
+    if (len != sizeof(PII)) return ST_INFO_LENGTH_MISMATCH;
+    PII *pi = (PII *)buf;
+    DWORD pid = (DWORD)(ULONG_PTR)pi->ProcessId;
+    std::u16string img;
+    if (pid == (DWORD)getpid()) {
+        if (tt_main_module && tt_main_module->win_path) img = (const char16_t *)tt_main_module->win_path;
+    } else {
+        tt_procinfo info;
+        if (!tt_procinfo_of(pid, info)) return ST_INVALID_CID;
+        WCHAR *w = tt_u2w(info.image.c_str(), -1); img = (const char16_t *)w; free(w);
+    }
+    img = nt_image_name(img);
+    USHORT need = (USHORT)(img.size() * 2 + 2);
+    if (pi->ImageName.MaximumLength < need || !pi->ImageName.Buffer) { pi->ImageName.MaximumLength = need; return ST_INFO_LENGTH_MISMATCH; }
+    memcpy(pi->ImageName.Buffer, img.c_str(), need);
+    pi->ImageName.Length = (USHORT)(need - 2);
+    return ST_SUCCESS;
+}
+
+/* SYSTEM_BOOT_ENVIRONMENT_INFORMATION { GUID BootIdentifier; FIRMWARE_TYPE FirmwareType; ULONGLONG BootFlags; } */
+NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
+{
+    if (ret) *ret = 32;
+    if (len < 32) return ST_INFO_LENGTH_MISMATCH;
+    uint8_t *b = (uint8_t *)buf;
+    memset(b, 0, 32);
+    char id[64];
+    if (read_line("/proc/sys/kernel/random/boot_id", id, sizeof id)) {   /* 8-4-4-4-12 hex, like a GUID */
+        unsigned d1, d2, d3, x[8];
+        if (sscanf(id, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &d1, &d2, &d3, &x[0], &x[1], &x[2], &x[3], &x[4], &x[5], &x[6], &x[7]) == 11) {
+            *(uint32_t *)b = d1; *(uint16_t *)(b + 4) = (uint16_t)d2; *(uint16_t *)(b + 6) = (uint16_t)d3;
+            for (int i = 0; i < 8; i++) b[8 + i] = (uint8_t)x[i];
+        }
+    }
+    *(ULONG *)(b + 16) = access("/sys/firmware/efi", F_OK) == 0 ? 2 /* FirmwareTypeUefi */ : 1 /* FirmwareTypeBios */;
+    return ST_SUCCESS;
+}
+/* SYSTEM_SECUREBOOT_INFORMATION { BOOLEAN SecureBootEnabled, SecureBootCapable; } */
+NTSTATUS secure_boot(void *buf, ULONG len, ULONG *ret)
+{
+    if (ret) *ret = 2;
+    if (len < 2) return ST_INFO_LENGTH_MISMATCH;
+    if (access("/sys/firmware/efi", F_OK)) return ST_INVALID_INFO_CLASS;   /* BIOS machines do not know the class */
+    uint8_t *b = (uint8_t *)buf;
+    b[0] = 0; b[1] = 1;
+    FILE *f = fopen("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", "rb");
+    if (f) { uint8_t v[5]; if (fread(v, 1, 5, f) == 5) b[0] = v[4] ? 1 : 0; fclose(f); }   /* 4 attribute bytes, then the value */
+    return ST_SUCCESS;
+}
+
+/* SYSTEM_FIRMWARE_TABLE_INFORMATION { ULONG ProviderSignature, Action, TableID, TableBufferLength; UCHAR TableBuffer[]; } */
+NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
+{
+    if (len < 16 || !buf) { if (ret) *ret = 16; return ST_INFO_LENGTH_MISMATCH; }
+    ULONG *h = (ULONG *)buf;
+    ULONG provider = h[0], action = h[1], id = h[2], room = len - 16;
+    KeepLastError keep;
+    UINT n;
+    if (action == 0) { API(enumt, "kernel32", EnumSystemFirmwareTables, UINT (WINAPI *EnumSystemFirmwareTables_t)(DWORD, void *, DWORD)); tt_set_last_error(0); n = enumt(provider, h + 4, room); }
+    else if (action == 1) { API(gett, "kernel32", GetSystemFirmwareTable, UINT (WINAPI *GetSystemFirmwareTable_t)(DWORD, DWORD, void *, DWORD)); tt_set_last_error(0); n = gett(provider, id, h + 4, room); }
+    else return ST_INVALID_PARAMETER;
+    if (!n) return ST_NOT_IMPLEMENTED;   /* an unknown provider */
+    h[3] = n;
+    if (ret) *ret = 16 + n;
+    return n > room ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
+}
+
+bool process_handle_ok(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return true;
+    tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
+    return (bool)r;
+}
+
+/* the logical-processor view of the CPU sets: one record per logical processor */
+struct cpu_rec { BYTE core, llc, node, eff; };
+std::vector<cpu_rec> cpu_records(void)
+{
+    API(glpiex, "kernel32", GetLogicalProcessorInformationEx, BOOL (WINAPI *GetLogicalProcessorInformationEx_t)(int, void *, DWORD *));
+    KeepLastError keep;
+    DWORD len = 0;
+    glpiex(0xFFFF, NULL, &len);
+    std::vector<uint8_t> buf(len);
+    int n = tt_ncpus();
+    std::vector<cpu_rec> r((size_t)n, cpu_rec{ 0, 0, 0, 0 });
+    for (int i = 0; i < n; i++) r[i].core = r[i].llc = (BYTE)i;
+    if (!len || !glpiex(0xFFFF, buf.data(), &len)) return r;
+    int best_level = 0;
+    for (DWORD o = 0; o + 8 <= len;) {
+        DWORD rel = *(DWORD *)&buf[o], size = *(DWORD *)&buf[o + 4];
+        if (!size) break;
+        if (rel == 0 || rel == 1) {
+            uint64_t m = *(ULONG_PTR *)&buf[o + 32];
+            if (m) {
+                BYTE low = (BYTE)__builtin_ctzll(m);
+                for (int i = 0; i < n && i < 64; i++) if (m >> i & 1) {   /* masks have 64 bits */
+                    if (rel == 0) { r[i].core = low; r[i].eff = buf[o + 9]; }
+                    else r[i].node = (BYTE)*(DWORD *)&buf[o + 8];
+                }
+            }
+        } else if (rel == 2) {
+            int level = buf[o + 8]; DWORD type = *(DWORD *)&buf[o + 16];
+            uint64_t m = *(ULONG_PTR *)&buf[o + 40];
+            if (type != 1 /* not an instruction cache */ && level >= best_level && m) {
+                if (level > best_level) { best_level = level; for (int i = 0; i < n; i++) r[i].llc = (BYTE)i; }
+                BYTE low = (BYTE)__builtin_ctzll(m);
+                for (int i = 0; i < n; i++) if (m >> i & 1) r[i].llc = low;
+            }
+        }
+        o += size;
+    }
+    return r;
+}
+NTSTATUS cpu_set_info(HANDLE process, void *buf, ULONG len, ULONG *ret)
+{
+    if (!process_handle_ok(process)) return ST_INVALID_HANDLE;
+    std::vector<cpu_rec> r = cpu_records();
+    ULONG need = (ULONG)r.size() * 32;
+    if (ret) *ret = need;
+    if (len < need || !buf) return ST_BUFFER_TOO_SMALL;
+    uint8_t *b = (uint8_t *)buf;
+    memset(b, 0, need);
+    for (size_t i = 0; i < r.size(); i++, b += 32) {
+        *(DWORD *)b = 32; *(DWORD *)(b + 4) = 0;              /* Size, CpuSetInformation */
+        *(DWORD *)(b + 8) = 0x100 + (DWORD)i;                 /* Id */
+        b[14] = (BYTE)i; b[15] = r[i].core; b[16] = r[i].llc; b[17] = r[i].node; b[18] = r[i].eff;
+    }
+    return ST_SUCCESS;
+}
+/* SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION entries: Machine | KernelMode 16 | UserMode 17
+ * | Native 18 | Process 19 | WoW64Container 20, ended by a zero entry */
+NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *ret)
+{
+    if (!process_handle_ok(process)) return ST_INVALID_HANDLE;
+    bool self64 = TT_64;   /* other processes of the prefix: 64-bit unless we know better */
+    if (process != (HANDLE)(LONG_PTR)-1) {
+        typedef BOOL (WINAPI *iw_t)(HANDLE, BOOL *);
+        BOOL wow = FALSE;
+        if (((iw_t)tt_builtin_lookup("kernel32", "IsWow64Process"))(process, &wow)) self64 = !wow;
+    }
+    ULONG e[3] = { 0x8664u | 1u << 16 | 1u << 17 | 1u << 18 | (self64 ? 1u << 19 : 0), 0x14Cu | 1u << 17 | 1u << 20 | (self64 ? 0 : 1u << 19), 0 };
+    if (ret) *ret = sizeof e;
+    if (len < sizeof e || !buf) return ST_BUFFER_TOO_SMALL;
+    memcpy(buf, e, sizeof e);
+    return ST_SUCCESS;
+}
+
+} // namespace
+
+/* the classes ntdll.cpp's NtQuerySystemInformation does not handle itself */
+NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
+{
+    switch (cls) {
+    case 1: return processor_info(buf, len, ret, TT_64 ? 9 : 0);
+    case 63: return processor_info(buf, len, ret, 0);
+    case 2: return performance_info(buf, len, ret);
+    case 28: {   /* SYSTEM_TIME_ADJUSTMENT_QUERY { ULONG TimeAdjustment, TimeIncrement; BOOLEAN Enable; } */
+        if (ret) *ret = 12;
+        if (len != 12) return ST_INFO_LENGTH_MISMATCH;
+        ULONG *o = (ULONG *)buf; o[0] = 156250; o[1] = 156250; o[2] = 0; ((BOOLEAN *)buf)[8] = 1;   /* no adjustment in effect */
+        return ST_SUCCESS;
+    }
+    case 62: { typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *); return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(0, buf, len, ret); }
+    case 73: {
+        API(glpi, "kernel32", GetLogicalProcessorInformation, BOOL (WINAPI *GetLogicalProcessorInformation_t)(void *, DWORD *));
+        KeepLastError keep;
+        DWORD n = len;
+        BOOL ok = glpi(len ? buf : NULL, &n);
+        if (ret) *ret = n;
+        return ok ? ST_SUCCESS : ST_INFO_LENGTH_MISMATCH;
+    }
+    case 76: return firmware_table(buf, len, ret);
+    case 88: return process_id_info(buf, len, ret);
+    case 90: return boot_environment(buf, len, ret);
+    case 145: return secure_boot(buf, len, ret);
+    default: if (ret) *ret = 0; return ST_INVALID_INFO_CLASS;
+    }
+}
+
+static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG qlen, void *buf, ULONG len, ULONG *ret)
+{
+    switch (cls) {
+    case 107: {   /* SystemLogicalProcessorAndGroupInformation: query = LOGICAL_PROCESSOR_RELATIONSHIP */
+        if (!query || qlen < sizeof(DWORD)) return ST_INVALID_PARAMETER;
+        API(glpiex, "kernel32", GetLogicalProcessorInformationEx, BOOL (WINAPI *GetLogicalProcessorInformationEx_t)(int, void *, DWORD *));
+        KeepLastError keep;
+        DWORD n = len;
+        if (glpiex(*(int *)query, len ? buf : NULL, &n)) { if (ret) *ret = n; return ST_SUCCESS; }
+        if (tt_get_last_error() == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
+        if (ret) *ret = n;
+        return ST_INFO_LENGTH_MISMATCH;
+    }
+    case 175:   /* SystemCpuSetInformation: query = a process handle */
+        if (!query || qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
+        return cpu_set_info(*(HANDLE *)query, buf, len, ret);
+    case 181:   /* SystemSupportedProcessorArchitectures: query = a process handle */
+        if (!query || qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
+        return supported_architectures(*(HANDLE *)query, buf, len, ret);
+    default:
+        if (ret) *ret = 0;
+        return ST_INVALID_INFO_CLASS;
+    }
+}
+/* the native view of the system; a 32-bit process here runs on a 64-bit CPU */
+static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
+{
+    if (cls == 1) return processor_info(buf, len, ret, 9);
+    typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *);
+    return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(cls, buf, len, ret);
+}
+
+/* ================================================================== CPU sets */
+
+namespace {
+pthread_mutex_t cpuset_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<ULONG> process_sets;                            /* SetProcessDefaultCpuSets */
+std::unordered_map<pid_t, std::vector<ULONG>> thread_sets;  /* SetThreadSelectedCpuSets, by tid */
+
+/* ids -> a mask of logical indexes; false: an unknown id */
+bool sets_mask(const ULONG *ids, ULONG n, uint64_t *mask)
+{
+    int cpus = tt_ncpus();
+    if (cpus > 64) cpus = 64;   /* one 64-bit mask (bug: undefined shifts past 64 CPUs) */
+    *mask = 0;
+    for (ULONG i = 0; i < n; i++) {
+        if (ids[i] < 0x100 || ids[i] >= 0x100u + (ULONG)cpus) return false;
+        *mask |= 1ull << (ids[i] - 0x100);
+    }
+    return true;
+}
+/* a thread runs where its selection (or else the process default) allows; no selection: everywhere */
+void apply_sets(pid_t tid, uint64_t mask)
+{
+    cpu_set_t cs; CPU_ZERO(&cs);
+    int cpus = tt_ncpus();
+    for (int i = 0; i < cpus && i < 64; i++)
+        if (!mask || (mask >> i & 1)) { int c = tt_topo_cpu_id(i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs); }
+    sched_setaffinity(tid, sizeof cs, &cs);
+}
+tt_thread *thread_of_handle(HANDLE h, tt::Ref &ref)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
+    ref = tt::handle(h, TT_OBJ_THREAD);
+    return ref ? ref->u.thread.t : NULL;
+}
+BOOL give_ids(const std::vector<ULONG> &v, ULONG *out, ULONG count, ULONG *required)
+{
+    *required = (ULONG)v.size();
+    if (count < v.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!v.empty()) memcpy(out, v.data(), v.size() * sizeof(ULONG));
+    return TRUE;
+}
+} // namespace
+
+static WINAPI BOOL tt_GetSystemCpuSetInformation(void *info, ULONG len, ULONG *retlen, HANDLE process, ULONG flags)
+{
+    if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ULONG need = 0;
+    NTSTATUS st = cpu_set_info(process ? process : (HANDLE)(LONG_PTR)-1, info, len, &need);
+    if (st == ST_INVALID_HANDLE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (retlen) *retlen = need;
+    if (st) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids, ULONG count)
+{
+    if (process != (HANDLE)(LONG_PTR)-1) {
+        if (!process_handle_ok(process)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        tt_set_last_error(ERROR_ACCESS_DENIED);   /* other processes keep their own scheduling */
+        return FALSE;
+    }
+    if (count && !ids) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint64_t mask;
+    if (!sets_mask(ids, count, &mask)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(cpuset_lock);
+    process_sets.assign(ids, ids + count);
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (!t->finished && t->tid && !thread_sets.count(t->tid)) apply_sets(t->tid, mask);
+    pthread_mutex_unlock(&tt_threads_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetProcessDefaultCpuSets(HANDLE process, ULONG *ids, ULONG count, ULONG *required)
+{
+    if (!required) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!process_handle_ok(process)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock l(cpuset_lock);
+    static const std::vector<ULONG> none;
+    return give_ids(process == (HANDLE)(LONG_PTR)-1 ? process_sets : none, ids, count, required);
+}
+static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, ULONG count)
+{
+    tt::Ref ref;
+    tt_thread *t = thread_of_handle(thread, ref);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (count && !ids) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint64_t mask;
+    if (!sets_mask(ids, count, &mask)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(cpuset_lock);
+    if (t->finished) return TRUE;
+    if (count) thread_sets[t->tid].assign(ids, ids + count);
+    else {   /* back to the process default */
+        thread_sets.erase(t->tid);
+        sets_mask(process_sets.data(), (ULONG)process_sets.size(), &mask);
+    }
+    apply_sets(t->tid, mask);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetThreadSelectedCpuSets(HANDLE thread, ULONG *ids, ULONG count, ULONG *required)
+{
+    if (!required) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::Ref ref;
+    tt_thread *t = thread_of_handle(thread, ref);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock l(cpuset_lock);
+    auto it = thread_sets.find(t->tid);
+    static const std::vector<ULONG> none;
+    return give_ids(it != thread_sets.end() ? it->second : none, ids, count, required);
+}
+
+/* ================================================================== firmware */
+
+static bool uefi(void) { return access("/sys/firmware/efi", F_OK) == 0; }
+static WINAPI BOOL tt_IsSystemResumeAutomatic(void) { return FALSE; }
+/* EFI variables: BIOS machines have none (ERROR_INVALID_FUNCTION); reading needs
+ * SE_SYSTEM_ENVIRONMENT_NAME enabled in the token (an elevated process holds it, disabled until
+ * AdjustTokenPrivileges); then efivarfs answers */
+bool tt_privilege_enabled(DWORD luid);
+static DWORD fw_get(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size, DWORD *attrs)
+{
+    if (!uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return 0; }
+    if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return 0; }
+    if (!name || !guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    tt::U8 n(name), g(guid);
+    std::string gs = g.c_str();
+    if (gs.size() == 38 && gs[0] == '{' && gs[37] == '}') gs = gs.substr(1, 36);
+    if (gs.size() != 36) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    for (char &c : gs) c = (char)tolower((unsigned char)c);
+    if (!*n.c_str() || strchr(n.c_str(), '/')) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    std::string path = std::string("/sys/firmware/efi/efivars/") + n.c_str() + "-" + gs;
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    std::vector<unsigned char> data(4);
+    size_t got = fread(data.data(), 1, 4, f);
+    unsigned char chunk[4096]; size_t r;
+    while ((r = fread(chunk, 1, sizeof chunk, f)) > 0) data.insert(data.end(), chunk, chunk + r);
+    fclose(f);
+    if (got != 4) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    DWORD len = (DWORD)(data.size() - 4);
+    if (!buf || size < len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    memcpy(buf, data.data() + 4, len);
+    if (attrs) *attrs = *(DWORD *)data.data();
+    tt_set_last_error(0);
+    return len;
+}
+static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExW(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size, DWORD *attrs) { return fw_get(name, guid, buf, size, attrs); }
+static WINAPI DWORD tt_GetFirmwareEnvironmentVariableW(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size) { return fw_get(name, guid, buf, size, NULL); }
+static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExA(const char *name, const char *guid, void *buf, DWORD size, DWORD *attrs)
+{ tt::U16 n(name), g(guid); return fw_get(n, g, buf, size, attrs); }
+static WINAPI DWORD tt_GetFirmwareEnvironmentVariableA(const char *name, const char *guid, void *buf, DWORD size) { return tt_GetFirmwareEnvironmentVariableExA(name, guid, buf, size, NULL); }
+/* writing EFI variables is the host's business: never from a Windows program */
+static BOOL fw_set(void)
+{
+    tt_set_last_error(!uefi() ? ERROR_INVALID_FUNCTION : !tt_privilege_enabled(22) ? ERROR_PRIVILEGE_NOT_HELD_ : ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+static WINAPI BOOL tt_SetFirmwareEnvironmentVariableW(const WCHAR *n, const WCHAR *g, void *v, DWORD s) { (void)n; (void)g; (void)v; (void)s; return fw_set(); }
+static WINAPI BOOL tt_SetFirmwareEnvironmentVariableA(const char *n, const char *g, void *v, DWORD s) { (void)n; (void)g; (void)v; (void)s; return fw_set(); }
+static WINAPI BOOL tt_SetFirmwareEnvironmentVariableExW(const WCHAR *n, const WCHAR *g, void *v, DWORD s, DWORD a) { (void)n; (void)g; (void)v; (void)s; (void)a; return fw_set(); }
+static WINAPI BOOL tt_SetFirmwareEnvironmentVariableExA(const char *n, const char *g, void *v, DWORD s, DWORD a) { (void)n; (void)g; (void)v; (void)s; (void)a; return fw_set(); }
+
+TT_EXPORTS("kernel32", firmware, TT_X(IsSystemResumeAutomatic), TT_X(GetFirmwareEnvironmentVariableW),
+    TT_X(GetFirmwareEnvironmentVariableA), TT_X(GetFirmwareEnvironmentVariableExW), TT_X(GetFirmwareEnvironmentVariableExA),
+    TT_X(SetFirmwareEnvironmentVariableW), TT_X(SetFirmwareEnvironmentVariableA), TT_X(SetFirmwareEnvironmentVariableExW),
+    TT_X(SetFirmwareEnvironmentVariableExA))
+TT_EXPORTS("ntdll", ntdll_sysinfo, TT_X(NtQuerySystemInformationEx), { "ZwQuerySystemInformationEx", (void *)tt_NtQuerySystemInformationEx },
+    TT_X(RtlGetNativeSystemInformation))
+TT_EXPORTS("kernel32", cpusets, TT_X(GetSystemCpuSetInformation), TT_X(SetProcessDefaultCpuSets), TT_X(GetProcessDefaultCpuSets),
+    TT_X(SetThreadSelectedCpuSets), TT_X(GetThreadSelectedCpuSets))

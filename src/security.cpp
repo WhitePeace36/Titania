@@ -336,6 +336,13 @@ static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, 
     *len = l;
     return TRUE;
 }
+/* is a privilege (by LUID) held and enabled in the process token */
+bool tt_privilege_enabled(DWORD luid)
+{
+    tt::ScopedLock l(priv_lock);
+    for (auto &p : held_privs()) if (p.luid == luid) return (p.attrs & 2) != 0;
+    return false;
+}
 /* only privileges the token holds can change; others give ERROR_NOT_ALL_ASSIGNED with TRUE */
 static WINAPI BOOL tt_AdjustTokenPrivileges(HANDLE t, BOOL disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
 {
