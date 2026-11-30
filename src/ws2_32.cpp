@@ -2870,7 +2870,10 @@ static WINAPI DWORD gai_thread(void *p)
         if (q->looked_up) { r = q->err; res = q->res; break; }
         if (q->cancelled) { r = 10111; /* WSA_E_CANCELLED */ q->abandoned = true; break; }
         if (q->timeout_ms >= 0) {
-            if (pthread_cond_timedwait(&q->c, &q->m, &end) == ETIMEDOUT && !q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; break; }
+            /* the deadline is CLOCK_MONOTONIC: so must the wait be (bug: pthread_cond_timedwait on a
+             * default condition variable took it as CLOCK_REALTIME, a moment in 1970, so every timeout
+             * expired at once and a lookup that had not finished by then failed with WSAETIMEDOUT) */
+            if (pthread_cond_clockwait(&q->c, &q->m, CLOCK_MONOTONIC, &end) == ETIMEDOUT && !q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; break; }
         } else pthread_cond_wait(&q->c, &q->m);
     }
     pthread_mutex_unlock(&q->m);

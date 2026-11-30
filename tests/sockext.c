@@ -942,6 +942,28 @@ static void addrinfo_ex(void)
     CHECK(WaitForSingleObject(wov.hEvent, 5000) == WAIT_OBJECT_0 && GetAddrInfoExOverlappedResult(&wov) == 0 && wr);
     if (wr) FreeAddrInfoExW(wr);
     CHECK(GetAddrInfoExCancel(&cancel) == WSA_INVALID_HANDLE);   /* finished */
+    /* many at once, each with a 5 s timeout: every lookup finishes long before it. Bug: the timeout
+     * was a CLOCK_MONOTONIC deadline waited for as CLOCK_REALTIME, so it expired at once: a lookup
+     * that was not done by the time its waiter looked failed with WSAETIMEDOUT (flaky under load) */
+    {
+        enum { NQ = 32 };
+        OVERLAPPED qov[NQ]; ADDRINFOEXW *qr[NQ]; int started = 0, ok = 0, timedout = 0;
+        for (int i = 0; i < NQ; i++) {
+            memset(&qov[i], 0, sizeof qov[i]); qov[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); qr[i] = NULL;
+            if (GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &qr[i], &to, &qov[i], NULL, NULL) == WSA_IO_PENDING) started++;
+        }
+        for (int i = 0; i < NQ; i++) {
+            if (WaitForSingleObject(qov[i].hEvent, 10000) == WAIT_OBJECT_0) {
+                int e = GetAddrInfoExOverlappedResult(&qov[i]);
+                if (e == 0 && qr[i]) ok++;
+                if (e == WSAETIMEDOUT) timedout++;
+            }
+            if (qr[i]) FreeAddrInfoExW(qr[i]);
+            CloseHandle(qov[i].hEvent);
+        }
+        if (ok != NQ) printf("%d of %d overlapped lookups with a 5 s timeout succeeded, %d timed out\n", ok, NQ, timedout);
+        CHECK(started == NQ && ok == NQ && timedout == 0);
+    }
     /* cancelled right away: WSA_E_CANCELLED and no result, or the result if the lookup won */
     ResetEvent(wov.hEvent); wr = NULL;
     CHECK(GetAddrInfoExW(L"localhost", NULL, NS_ALL, NULL, NULL, &wr, NULL, &wov, NULL, &cancel) == WSA_IO_PENDING);
