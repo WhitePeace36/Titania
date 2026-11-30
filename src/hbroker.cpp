@@ -124,6 +124,7 @@ void *listener(void *arg)
 }
 int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL)
 {
+    *reply_fd = -1;   /* callers close it on every path, also when no reply came */
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
     sockaddr_un a; socklen_t al = addr_of(pid, &a);

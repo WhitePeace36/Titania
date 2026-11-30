@@ -68,6 +68,16 @@ int wmain(int argc, wchar_t **argv)
         CHECK(GetProcessId(pi.hProcess) == pi.dwProcessId && pi.dwProcessId != GetCurrentProcessId());
         CHECK(strstr(out, "argc=6 a3=[a b] a4=[c\"d] a5=[e\\] env=[hello world] path=1 cwd=spawn_dir") != NULL);
         if (fails) printf("child said: %s", out);
+        /* bug: when the handle broker could not reach the target (it has exited), DuplicateHandle
+         * closed an uninitialised reply fd: whatever fd number the stack held, possibly one of ours */
+        {
+            HANDLE f = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL), d = NULL;
+            CHECK(f != INVALID_HANDLE_VALUE);
+            for (int i = 0; i < 20; i++) CHECK(!DuplicateHandle(GetCurrentProcess(), f, pi.hProcess, &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+            char mz[2] = ""; DWORD n2 = 0;
+            CHECK(SetFilePointer(f, 0, NULL, FILE_BEGIN) == 0 && ReadFile(f, mz, 2, &n2, NULL) && n2 == 2 && mz[0] == 'M' && mz[1] == 'Z');
+            CloseHandle(f);
+        }
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         RemoveDirectoryW(L"spawn_dir");
     }
