@@ -133,9 +133,16 @@ void set_sched(pid_t tid, const Sched &s)
 /* threads made realtime here, for the SIGXCPU handler (lock-free: it runs in signal context) */
 struct RtSlot { pid_t tid; int policy, nice; };
 RtSlot rt_slots[128];
-void rt_track(pid_t tid, const Sched &old)
+bool tid_gone(pid_t tid) { return syscall(SYS_tgkill, getpid(), tid, 0) && errno == ESRCH; }
+void rt_track(pid_t tid, const Sched &old)   /* mm_lock held */
 {
     for (RtSlot &s : rt_slots) if (__atomic_load_n(&s.tid, __ATOMIC_ACQUIRE) == tid) return;
+    /* threads that exited without reverting give their slots back (bug: after 128 of them new realtime
+     * threads went untracked, and a runaway one met the hard RLIMIT_RTTIME: SIGKILL) */
+    for (RtSlot &s : rt_slots) {
+        pid_t t = __atomic_load_n(&s.tid, __ATOMIC_ACQUIRE);
+        if (t > 0 && tid_gone(t)) __atomic_compare_exchange_n(&s.tid, &t, (pid_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
     for (RtSlot &s : rt_slots) {
         pid_t zero = 0;
         if (!__atomic_compare_exchange_n(&s.tid, &zero, (pid_t)-1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
@@ -388,25 +395,40 @@ void report_demotions()
     int n = __atomic_exchange_n(&xcpu_demotions, 0, __ATOMIC_RELAXED);
     if (n) tt_log("avrt: %d realtime thread(s) ran past RLIMIT_RTTIME without sleeping and were demoted\n", n);
 }
+/* how many entries made each thread realtime: the SIGXCPU slot goes when the last of them does
+ * (bug: reverting one of two handles on a thread left the other's realtime unguarded) */
+std::map<pid_t, int> rt_users;
+void rt_drop(Entry &e)   /* mm_lock held */
+{
+    e.rt_now = false;
+    auto it = rt_users.find(e.tid);
+    if (it != rt_users.end() && --it->second > 0) return;
+    if (it != rt_users.end()) rt_users.erase(it);
+    rt_untrack(e.tid);
+}
 void apply(Entry &e)   /* mm_lock held */
 {
     report_demotions();
     int win = win_priority(e.task, e.avprio);
     if (e.task.rt && try_rt(e, win)) {
-        if (!e.rt_now) { e.rt_now = true; rt_track(e.tid, e.saved); }
+        if (!e.rt_now) { e.rt_now = true; rt_users[e.tid]++; }
+        /* every time: the SIGXCPU handler may have demoted the thread and freed its slot (bug: realtime
+         * again after AvSetMmThreadPriority, but untracked) */
+        rt_track(e.tid, e.saved);
         return;
     }
     if (e.rt_now) {   /* realtime earlier, refused now: back to the old policy, then nice */
-        rt_untrack(e.tid);
-        e.rt_now = false;
+        rt_drop(e);
         set_sched(e.tid, e.saved);
     }
     apply_nice(e, win);
 }
 void revert(Entry &e)   /* mm_lock held */
 {
-    if (e.rt_now) rt_untrack(e.tid);
+    if (e.rt_now) rt_drop(e);
     set_sched(e.tid, e.saved);
+    /* back to realtime set by an earlier handle on this thread (reverted out of order): still guarded */
+    if (is_rt_policy(e.saved.policy)) rt_track(e.tid, e.saved);
 }
 
 bool builtin_task(const char16_t *name, Task *t)
