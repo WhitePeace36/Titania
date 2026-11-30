@@ -978,6 +978,151 @@ static void test_object_security(void)
     }
 }
 
+/* ---- impersonation: a thread's own token. Bug: ImpersonateSelf, SetThreadToken, ImpersonateLoggedOnUser,
+ * ImpersonateAnonymousToken and ImpersonateNamedPipeClient said TRUE and changed nothing, so the common
+ * "ImpersonateSelf, OpenThreadToken, AdjustTokenPrivileges, RevertToSelf" got ERROR_NO_TOKEN. */
+static DWORD tok_dword(HANDLE t, TOKEN_INFORMATION_CLASS c) { DWORD v = 0xdeadbeef, l; if (!GetTokenInformation(t, c, &v, sizeof v, &l)) return 0xffffffff; return v; }
+static HANDLE imp_ready, imp_go;
+static volatile LONG imp_thread_result;
+static DWORD WINAPI imp_thread(void *arg)
+{
+    (void)arg;
+    HANDLE t = NULL;
+    LONG r = 0;
+    /* the other thread's impersonation does not show here */
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN) r |= 1;
+    if (ImpersonateSelf(SecurityIdentification) && OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t)) { r |= 2; if (tok_dword(t, TokenImpersonationLevel) == SecurityIdentification) r |= 4; CloseHandle(t); }
+    RevertToSelf();
+    SetEvent(imp_ready);
+    WaitForSingleObject(imp_go, 5000);
+    /* the main thread gave this one a token with SetThreadToken */
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t)) { r |= 8; if (tok_dword(t, TokenImpersonationLevel) == SecurityDelegation) r |= 16; CloseHandle(t); }
+    imp_thread_result = r;
+    return 0;
+}
+static void test_impersonation(void)
+{
+    HANDLE t = (HANDLE)0x1234, proc, imp, imp2, prim;
+    char me[128];
+    BYTE buf[256]; DWORD l;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
+    CHECK(GetTokenInformation(proc, TokenUser, buf, sizeof buf, &l)); strcpy(me, sid_str(((TOKEN_USER *)buf)->User.Sid));
+    CHECK(tok_dword(proc, TokenType) == TokenPrimary);
+    SetLastError(0xdeadbeef); CHECK(!GetTokenInformation(proc, TokenImpersonationLevel, buf, sizeof buf, &l) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* not impersonating */
+    SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN && t == NULL);
+    SetLastError(0xdeadbeef); CHECK(!GetTokenInformation((HANDLE)(LONG_PTR)-5 /* GetCurrentThreadToken */, TokenType, buf, sizeof buf, &l) && GetLastError() == ERROR_NO_TOKEN);
+    CHECK(tok_dword((HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */, TokenType) == TokenPrimary);
+    /* ImpersonateSelf: the thread gets an impersonation token of the user */
+    CHECK(ImpersonateSelf(SecurityImpersonation));
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, TRUE, &t) && t);
+    CHECK(tok_dword(t, TokenType) == TokenImpersonation && tok_dword(t, TokenImpersonationLevel) == SecurityImpersonation);
+    CHECK(GetTokenInformation(t, TokenUser, buf, sizeof buf, &l) && !strcmp(sid_str(((TOKEN_USER *)buf)->User.Sid), me));
+    {
+        TOKEN_STATISTICS st; CHECK(GetTokenInformation(t, TokenStatistics, &st, sizeof st, &l) && st.TokenType == TokenImpersonation && st.ImpersonationLevel == SecurityImpersonation);
+        TOKEN_PRIVILEGES tp = { 1 }; LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &tp.Privileges[0].Luid); tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        CHECK(AdjustTokenPrivileges(t, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS);
+        PSID bu = NULL; BOOL member = FALSE; CHECK(ConvertStringSidToSidA("BU", &bu));
+        CHECK(CheckTokenMembership(t, bu, &member) && member);
+        CHECK(CheckTokenMembership(NULL, bu, &member) && member);
+        /* a primary token is no impersonation token */
+        SetLastError(0xdeadbeef); CHECK(!CheckTokenMembership(proc, bu, &member) && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN);
+        SetLastError(0xdeadbeef); CHECK(!CheckTokenMembership((HANDLE)0xdead0, bu, &member) && GetLastError() == ERROR_INVALID_HANDLE);
+        LocalFree(bu);
+    }
+    CHECK(tok_dword((HANDLE)(LONG_PTR)-5, TokenType) == TokenImpersonation && tok_dword((HANDLE)(LONG_PTR)-6, TokenType) == TokenImpersonation);
+    CloseHandle(t);
+    CHECK(RevertToSelf());
+    SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &t) && GetLastError() == ERROR_NO_TOKEN);
+    CHECK(RevertToSelf());   /* twice is fine */
+    /* levels */
+    SetLastError(0xdeadbeef); CHECK(!ImpersonateSelf((SECURITY_IMPERSONATION_LEVEL)7) && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL);
+    CHECK(ImpersonateSelf(SecurityAnonymous));
+    SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_CANT_OPEN_ANONYMOUS);
+    CHECK(RevertToSelf());
+    /* DuplicateToken(Ex) */
+    CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityIdentification, TokenImpersonation, &imp));
+    CHECK(tok_dword(imp, TokenType) == TokenImpersonation && tok_dword(imp, TokenImpersonationLevel) == SecurityIdentification);
+    SetLastError(0xdeadbeef); CHECK(!DuplicateTokenEx(imp, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &prim) && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL);
+    SetLastError(0xdeadbeef); CHECK(!DuplicateTokenEx(imp, TOKEN_ALL_ACCESS, NULL, SecurityDelegation, TokenImpersonation, &imp2) && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL);
+    SetLastError(0xdeadbeef); CHECK(!DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, (TOKEN_TYPE)5, &imp2) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, (SECURITY_IMPERSONATION_LEVEL)9, TokenImpersonation, &imp2) && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL);
+    CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, &prim) && tok_dword(prim, TokenType) == TokenPrimary);
+    CHECK(DuplicateToken(proc, SecurityDelegation, &imp2) && tok_dword(imp2, TokenImpersonationLevel) == SecurityDelegation);
+    /* AccessCheck needs an impersonation token too */
+    {
+        PSECURITY_DESCRIPTOR sd = sddl_sd("O:BAD:(A;;FA;;;WD)");
+        GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+        PRIVILEGE_SET ps; DWORD pslen = sizeof ps, granted = 0; BOOL ok = FALSE;
+        SetLastError(0xdeadbeef); CHECK(!AccessCheck(sd, proc, FILE_READ_DATA, &map, &ps, &pslen, &granted, &ok) && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN);
+        CHECK(AccessCheck(sd, imp2, FILE_READ_DATA, &map, &ps, &pslen, &granted, &ok) && ok && granted == FILE_READ_DATA);
+        LocalFree(sd);
+    }
+    /* SetThreadToken: impersonation tokens only, on this or another thread */
+    SetLastError(0xdeadbeef); CHECK(!SetThreadToken(NULL, prim) && GetLastError() == ERROR_BAD_TOKEN_TYPE);
+    SetLastError(0xdeadbeef); CHECK(!SetThreadToken(NULL, (HANDLE)0xdead0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(SetThreadToken(NULL, imp));
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && tok_dword(t, TokenImpersonationLevel) == SecurityIdentification);
+    CloseHandle(t);
+    CHECK(SetThreadToken(NULL, NULL));
+    SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN);
+    {
+        imp_ready = CreateEventW(NULL, FALSE, FALSE, NULL); imp_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+        CHECK(ImpersonateSelf(SecurityImpersonation));   /* this thread's token is not the other's */
+        HANDLE th = CreateThread(NULL, 0, imp_thread, NULL, 0, NULL);
+        CHECK(WaitForSingleObject(imp_ready, 5000) == WAIT_OBJECT_0);
+        SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(th, TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN);
+        CHECK(SetThreadToken(&th, imp2));
+        CHECK(OpenThreadToken(th, TOKEN_QUERY, TRUE, &t) && tok_dword(t, TokenImpersonationLevel) == SecurityDelegation); CloseHandle(t);
+        SetEvent(imp_go);
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        CHECK(imp_thread_result == 31);
+        CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && tok_dword(t, TokenImpersonationLevel) == SecurityImpersonation); CloseHandle(t);
+        CHECK(RevertToSelf());
+        HANDLE bogus = (HANDLE)0xdead0;
+        SetLastError(0xdeadbeef); CHECK(!SetThreadToken(&bogus, imp) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(bogus, TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_INVALID_HANDLE);
+        CloseHandle(th); CloseHandle(imp_ready); CloseHandle(imp_go);
+    }
+    /* ImpersonateLoggedOnUser: a primary token is impersonated at SecurityImpersonation */
+    CHECK(ImpersonateLoggedOnUser(proc));
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && tok_dword(t, TokenImpersonationLevel) == SecurityImpersonation); CloseHandle(t);
+    CHECK(ImpersonateLoggedOnUser(imp));
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && tok_dword(t, TokenImpersonationLevel) == SecurityIdentification); CloseHandle(t);
+    CHECK(RevertToSelf());
+    SetLastError(0xdeadbeef); CHECK(!ImpersonateLoggedOnUser((HANDLE)0xdead0) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* ImpersonateAnonymousToken: ANONYMOUS LOGON */
+    CHECK(ImpersonateAnonymousToken(GetCurrentThread()));
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t));
+    CHECK(GetTokenInformation(t, TokenUser, buf, sizeof buf, &l) && !strcmp(sid_str(((TOKEN_USER *)buf)->User.Sid), "S-1-5-7"));
+    {
+        PSID bu = NULL, an = NULL; BOOL member = TRUE; ConvertStringSidToSidA("BU", &bu); ConvertStringSidToSidA("AN", &an);
+        CHECK(CheckTokenMembership(NULL, bu, &member) && !member);
+        CHECK(CheckTokenMembership(NULL, an, &member) && member);
+        LocalFree(bu); LocalFree(an);
+    }
+    CloseHandle(t);
+    CHECK(RevertToSelf());
+    SetLastError(0xdeadbeef); CHECK(!ImpersonateAnonymousToken((HANDLE)0xdead0) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* ImpersonateNamedPipeClient: the server end of a pipe whose client wrote */
+    {
+        HANDLE srv = CreateNamedPipeW(L"\\\\.\\pipe\\titania_imp_test", PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 512, 512, 0, NULL);
+        CHECK(srv != INVALID_HANDLE_VALUE);
+        HANDLE cli = CreateFileW(L"\\\\.\\pipe\\titania_imp_test", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(cli != INVALID_HANDLE_VALUE);
+        DWORD n; char c = 'x';
+        CHECK(WriteFile(cli, &c, 1, &n, NULL) && ReadFile(srv, &c, 1, &n, NULL) && n == 1);
+        CHECK(ImpersonateNamedPipeClient(srv));
+        CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && tok_dword(t, TokenType) == TokenImpersonation); CloseHandle(t);
+        CHECK(RevertToSelf());
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        SetLastError(0xdeadbeef); CHECK(!ImpersonateNamedPipeClient(ev) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN);
+        CloseHandle(ev); CloseHandle(cli); CloseHandle(srv);
+    }
+    CloseHandle(imp); CloseHandle(imp2); CloseHandle(prim); CloseHandle(proc);
+}
+
 int main(void)
 {
     /* ---- token ---- */
@@ -1079,6 +1224,7 @@ int main(void)
     test_sddl();
     test_etw();
     test_object_security();
+    test_impersonation();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");

@@ -183,17 +183,29 @@ int token_groups(group_def *out)
     out[n++] = { make_sid(16, { tt_elevated ? 12288u : 8192u }), 0x60 };   /* High / Medium Mandatory Level (SE_GROUP_INTEGRITY|ENABLED) */
     return n;
 }
-bool is_token(HANDLE h)
+/* Every token is the process user's; what differs is its kind: (TOKEN_TYPE << 8) | impersonation
+ * level, TokenPrimary (1) or TokenImpersonation (2) with SecurityAnonymous..SecurityDelegation (0-3);
+ * IMP_ANONYMOUS marks ImpersonateAnonymousToken's ANONYMOUS LOGON token. A thread's impersonation
+ * token is the kind in its tt_thread (0: none). */
+constexpr DWORD KIND_PRIMARY = 1u << 8, IMP_ANONYMOUS = 0x10000;
+DWORD imp_kind(int level) { return (2u << 8) | (DWORD)level; }
+DWORD thread_imp(void) { tt_thread *t = tt_current(); return t ? __atomic_load_n(&t->imp_token, __ATOMIC_ACQUIRE) : 0; }
+/* the kind of a token handle; 0 for anything else. -4 GetCurrentProcessToken, -5 GetCurrentThreadToken,
+ * -6 GetCurrentThreadEffectiveToken (the thread's token, else the process's) */
+DWORD token_kind(HANDLE h)
 {
-    if (h == (HANDLE)(LONG_PTR)-4 || h == (HANDLE)(LONG_PTR)-6) return true;   /* GetCurrentProcessToken / EffectiveToken */
+    if (h == (HANDLE)(LONG_PTR)-4) return KIND_PRIMARY;
+    if (h == (HANDLE)(LONG_PTR)-5) return thread_imp();
+    if (h == (HANDLE)(LONG_PTR)-6) { DWORD k = thread_imp(); return k ? k : KIND_PRIMARY; }
     tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    return r && r->u.custom.kind == 'K';
+    return r && r->u.custom.kind == 'K' ? (DWORD)(uintptr_t)r->u.custom.data : 0;
 }
+bool is_token(HANDLE h) { return token_kind(h) != 0; }
 void nodestroy(void *) {}
-HANDLE new_token(void)
+HANDLE new_token(DWORD kind = KIND_PRIMARY)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    o->u.custom.kind = 'K'; o->u.custom.destroy = nodestroy;
+    o->u.custom.kind = 'K'; o->u.custom.destroy = nodestroy; o->u.custom.data = (void *)(uintptr_t)kind;
     return tt_handle_alloc(o);
 }
 
@@ -231,35 +243,104 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
     *t = new_token();
     return TRUE;
 }
-/* no impersonation: a thread has no token of its own */
+#ifndef ERROR_NO_TOKEN
+#define ERROR_NO_TOKEN 1008
+#endif
+#define ERROR_NO_IMPERSONATION_TOKEN_ 1309
+#define ERROR_BAD_IMPERSONATION_LEVEL_ 1346
+#define ERROR_CANT_OPEN_ANONYMOUS_ 1347
+#define ERROR_BAD_TOKEN_TYPE_ 1349
+/* the tt_thread a thread handle names (-2: the calling thread) */
+static tt_thread *thread_of(HANDLE th)
+{
+    if (th == (HANDLE)(LONG_PTR)-2) return tt_current();
+    tt::Ref r = tt::handle(th, TT_OBJ_THREAD);
+    return r ? r->u.thread.t : nullptr;
+}
+static void set_thread_imp(tt_thread *t, DWORD kind) { if (t) __atomic_store_n(&t->imp_token, kind, __ATOMIC_RELEASE); }
+/* OpenThreadToken: the thread's impersonation token; ERROR_NO_TOKEN when it has none */
 static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *t)
 {
-    (void)th; (void)access; (void)self;
-    if (t) *t = NULL;
-    tt_set_last_error(1008 /* ERROR_NO_TOKEN */);
-    return FALSE;
+    (void)access; (void)self;
+    if (!t) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    *t = NULL;
+    tt_thread *thr = thread_of(th);
+    if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD k = __atomic_load_n(&thr->imp_token, __ATOMIC_ACQUIRE);
+    if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
+    if ((k & 0xFF) == 0 /* SecurityAnonymous */) { tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
+    *t = new_token(k);
+    return TRUE;
 }
 static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, void *sa, int level, int type, HANDLE *out)
 {
-    (void)access; (void)sa; (void)level; (void)type;
-    if (!is_token(src) || !out) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    *out = new_token();
+    (void)access; (void)sa;
+    DWORD k = token_kind(src);
+    if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!out) { tt_set_last_error(998); return FALSE; }
+    if (type != 1 && type != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (level < 0 || level > 3) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
+    /* an impersonation token cannot become one with a higher level, nor a primary one below SecurityImpersonation */
+    if ((k >> 8 & 0xFF) == 2 && ((type == 2 && level > (int)(k & 0xFF)) || (type == 1 && (k & 0xFF) < 2))) {
+        tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE;
+    }
+    *out = new_token(type == 1 ? KIND_PRIMARY | (k & IMP_ANONYMOUS) : imp_kind(level) | (k & IMP_ANONYMOUS));
     return TRUE;
 }
 static WINAPI BOOL tt_DuplicateToken(HANDLE src, int level, HANDLE *out) { return tt_DuplicateTokenEx(src, 0, NULL, level, 2, out); }
-static WINAPI BOOL tt_ImpersonateSelf(int level) { (void)level; return TRUE; }
-static WINAPI BOOL tt_RevertToSelf(void) { return TRUE; }
-static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t) { (void)th; (void)t; return TRUE; }
-static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t) { (void)t; return TRUE; }
-
+static WINAPI BOOL tt_ImpersonateSelf(int level)
+{
+    if (level < 0 || level > 3) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
+    set_thread_imp(tt_current(), imp_kind(level));
+    return TRUE;
+}
+static WINAPI BOOL tt_RevertToSelf(void) { set_thread_imp(tt_current(), 0); return TRUE; }
+/* SetThreadToken: NULL thread = the calling one, NULL token = stop impersonating */
+static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
+{
+    tt_thread *thr = th ? thread_of(*th) : tt_current();
+    if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD k = 0;
+    if (t) {
+        k = token_kind(t);
+        if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if ((k >> 8 & 0xFF) != 2) { tt_set_last_error(ERROR_BAD_TOKEN_TYPE_); return FALSE; }
+    }
+    set_thread_imp(thr, k);
+    return TRUE;
+}
+/* ImpersonateLoggedOnUser: a primary token is impersonated at SecurityImpersonation */
+static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
+{
+    DWORD k = token_kind(t);
+    if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    set_thread_imp(tt_current(), (k >> 8 & 0xFF) == 1 ? imp_kind(2) | (k & IMP_ANONYMOUS) : k);
+    return TRUE;
+}
+static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
+{
+    tt_thread *thr = thread_of(th);
+    if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    set_thread_imp(thr, imp_kind(2) | IMP_ANONYMOUS);
+    return TRUE;
+}
+/* the client of a named pipe runs as the same user: its token is the process's, impersonated */
+static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
+{
+    tt::Ref r = tt::handle(pipe, TT_OBJ_FILE);
+    if (!r || !r->u.file.pipe) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    set_thread_imp(tt_current(), imp_kind(2));
+    return TRUE;
+}
 static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD len, DWORD *ret)
 {
-    if (!is_token(t)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD kind = token_kind(t);
+    if (!kind) { tt_set_last_error(t == (HANDLE)(LONG_PTR)-5 ? ERROR_NO_TOKEN : ERROR_INVALID_HANDLE); return FALSE; }
     out_buf o = { (uint8_t *)info, len, 0 };
     switch (cls) {
     case 1: {   /* TokenUser: { SID_AND_ATTRIBUTES } */
         void **hdr = (void **)reserve(o, 2 * sizeof(void *));
-        void *s = put_sid(o, user_sid());
+        void *s = put_sid(o, (kind & IMP_ANONYMOUS) ? make_sid(5, { 7 }) /* ANONYMOUS LOGON */ : user_sid());
         if (hdr && s) { hdr[0] = s; *(DWORD *)&hdr[1] = 0; }
         return finish(o, ret);
     }
@@ -310,21 +391,23 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (s) { memcpy(s, "User32  ", 8); memset(s + 8, 0, 8); s[8] = 0x7a; }
         return finish(o, ret);
     }
-    case 8: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return finish(o, ret); }        /* TokenType: TokenPrimary */
-    case 9: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;                              /* only for impersonation tokens */
+    case 8: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = kind >> 8 & 0xFF; return finish(o, ret); }   /* TokenType */
+    case 9:   /* TokenImpersonationLevel: only for impersonation tokens */
+        if ((kind >> 8 & 0xFF) != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = kind & 0xFF; return finish(o, ret); }
     case 10: {   /* TokenStatistics */
         BYTE *s = (BYTE *)reserve(o, 56, 8);
         if (s) {
             memset(s, 0, 56);
             *(DWORD *)s = 0x1234 + (DWORD)getpid(); *(DWORD *)(s + 8) = 0x3e7 + 0x1000; *(int64_t *)(s + 16) = INT64_MAX;
-            *(DWORD *)(s + 24) = 1; group_def g[16]; *(DWORD *)(s + 40) = (DWORD)token_groups(g); *(DWORD *)(s + 44) = (DWORD)npriv();
+            *(DWORD *)(s + 24) = kind >> 8 & 0xFF; *(DWORD *)(s + 28) = (kind >> 8 & 0xFF) == 2 ? kind & 0xFF : 0; group_def g[16]; *(DWORD *)(s + 40) = (DWORD)token_groups(g); *(DWORD *)(s + 44) = (DWORD)npriv();
         }
         return finish(o, ret);
     }
     case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return finish(o, ret); }       /* TokenSessionId */
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return finish(o, ret); }   /* TokenOrigin */
     case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated ? 2 : 3; return finish(o, ret); }   /* TokenElevationType: Full / Limited (an admin under UAC) */
-    case 19: { HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE)); if (v) *v = new_token(); return finish(o, ret); }   /* TokenLinkedToken: the other half of the split token */
+    case 19: { HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE)); if (v) *v = new_token(imp_kind(1)); return finish(o, ret); }   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification */
     case 20: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tt_elevated; return finish(o, ret); }   /* TokenElevation */
     case 21: case 23: case 24: case 26: case 29: case 32: {                               /* Elevation, HasRestrictions, Virtualization*, UIAccess, IsAppContainer, AppContainerNumber */
         DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 0; return finish(o, ret);
@@ -343,11 +426,20 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     }
 }
 static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD len) { (void)cls; (void)info; (void)len; return is_token(t) ? TRUE : FALSE; }
+/* CheckTokenMembership: NULL = the thread's impersonation token, else the process's; a token
+ * handle must be an impersonation token, as on Windows */
 static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
 {
-    (void)t;
+    DWORD kind = t ? token_kind(t) : (thread_imp() ? thread_imp() : imp_kind(2));
+    if (!kind) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if ((kind >> 8 & 0xFF) != 2) { tt_set_last_error(1309 /* ERROR_NO_IMPERSONATION_TOKEN */); return FALSE; }
     if (!is || !sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *is = FALSE;
+    if (kind & IMP_ANONYMOUS) {   /* ANONYMOUS LOGON and Everyone */
+        sid_buf an = make_sid(5, { 7 }), wd = make_sid(1, { 0 });
+        *is = sid_eq(sid, an.b) || sid_eq(sid, wd.b);
+        return TRUE;
+    }
     sid_buf u = user_sid();
     if (sid_eq(sid, u.b)) { *is = TRUE; return TRUE; }
     group_def g[16]; int n = token_groups(g);
@@ -1761,6 +1853,9 @@ static WINAPI BOOL tt_AccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GE
                                   DWORD *granted, BOOL *status)
 {
     (void)privs;
+    DWORD kind = token_kind(token);
+    if (!kind) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if ((kind >> 8 & 0xFF) != 2) { tt_set_last_error(1309 /* ERROR_NO_IMPERSONATION_TOKEN */); return FALSE; }
     if (!sd || !map || !granted || !status) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (privlen && *privlen < 20) { *privlen = 20; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     void *owner = NULL, *dacl = NULL; sd_parts(sd, &owner, NULL, NULL, &dacl);
@@ -1806,8 +1901,6 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE token, DWORD flags, DWORD ndi
     (void)flags; (void)ndis; (void)dis; (void)ndel; (void)del; (void)nres; (void)res;
     return tt_DuplicateTokenEx(token, 0x2000000 /* MAXIMUM_ALLOWED */, NULL, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out);
 }
-static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE thread) { (void)thread; return TRUE; }
-static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe) { (void)pipe; return TRUE; }   /* the client is the same user */
 static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHAR *pw, DWORD type, DWORD prov, HANDLE *tok)
 {
     (void)user; (void)dom; (void)pw; (void)type; (void)prov;
