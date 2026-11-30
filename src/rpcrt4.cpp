@@ -4,6 +4,7 @@
  * (RpcBinding* fail with RPC_S_PROTSEQ_NOT_SUPPORTED-style errors through the stub path).
  */
 #include "titania.h"
+#include <vector>
 #include "com.h"
 #include <sys/random.h>
 #include <time.h>
@@ -59,7 +60,25 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
     static uint8_t node[6]; static uint16_t clock_seq; static uint64_t last;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     tt::ScopedLock l(lock);
-    if (!node[0] && !node[1] && !node[2]) { random_bytes(node, 6); node[0] |= 1; random_bytes(&clock_seq, 2); }
+    static LONG status = RPC_S_OK;
+    if (!node[0] && !node[1] && !node[2]) {
+        random_bytes(&clock_seq, 2);
+        /* the node is the first network adapter's MAC address, as on Windows (stable across runs;
+         * programs use it as a hardware id). Bug: a random multicast node in every process.
+         * Without an adapter: random, multicast bit set, RPC_S_UUID_LOCAL_ONLY. */
+        struct ai_head { void *next; DWORD combo; char name[260]; char desc[132]; UINT addrlen; BYTE addr[8]; };
+        typedef ULONG (WINAPI *gai_t)(void *, ULONG *);
+        gai_t gai = (gai_t)tt_builtin_lookup("iphlpapi", "GetAdaptersInfo");
+        ULONG len = 0;
+        bool ok = false;
+        if (gai && gai(nullptr, &len) == 111 /* ERROR_BUFFER_OVERFLOW */ && len >= sizeof(ai_head)) {
+            std::vector<unsigned char> b(len);
+            if (!gai(b.data(), &len))
+                for (ai_head *a = (ai_head *)b.data(); a && !ok; a = (ai_head *)a->next)
+                    if (a->addrlen == 6) { memcpy(node, a->addr, 6); ok = true; }
+        }
+        if (!ok) { random_bytes(node, 6); node[0] |= 1; status = RPC_S_UUID_LOCAL_ONLY; }
+    }
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     /* 100 ns intervals since 1582-10-15 */
     uint64_t t = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100 + 0x01B21DD213814000ull;
@@ -71,7 +90,7 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
     u->d4[0] = (uint8_t)(((clock_seq >> 8) & 0x3F) | 0x80);
     u->d4[1] = (uint8_t)clock_seq;
     memcpy(u->d4 + 2, node, 6);
-    return RPC_S_UUID_LOCAL_ONLY;
+    return status;
 }
 static WINAPI LONG tt_UuidCreateNil(GUID *u) { if (u) *u = nil; return RPC_S_OK; }
 static WINAPI int tt_UuidIsNil(const GUID *u, LONG *st) { if (st) *st = RPC_S_OK; return !u || !memcmp(u, &nil, sizeof nil); }

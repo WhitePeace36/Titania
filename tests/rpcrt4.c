@@ -1,8 +1,11 @@
 /* rpcrt4 UUID functions, and GetProcAddress's kernel32/kernelbase split (Windows exports WaitOnAddress
  * from kernelbase and the synch API set only; VLC relies on the kernel32 probe failing). */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <winsock2.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <rpc.h>
 
 static int fails;
@@ -14,7 +17,18 @@ int main(void)
     CHECK(UuidCreate(&a) == RPC_S_OK && UuidCreate(&b) == RPC_S_OK && memcmp(&a, &b, sizeof a));
     CHECK((a.Data3 >> 12) == 4 && (a.Data4[0] & 0xC0) == 0x80);   /* version 4, RFC 4122 variant */
     RPC_STATUS st;
-    CHECK(UuidCreateSequential(&b) == RPC_S_UUID_LOCAL_ONLY && (b.Data3 >> 12) == 1);
+    /* UuidCreateSequential: version 1 with the first adapter's MAC address as node, RPC_S_OK; only
+     * without a network adapter a random multicast node and RPC_S_UUID_LOCAL_ONLY. Bug: a random
+     * node in every process (4Classic sends it as a hardware id). */
+    RPC_STATUS sq = UuidCreateSequential(&b);
+    CHECK((b.Data3 >> 12) == 1 && (b.Data4[0] & 0xC0) == 0x80);
+    ULONG alen = 0; IP_ADAPTER_INFO *ai = NULL;
+    if (GetAdaptersInfo(NULL, &alen) == ERROR_BUFFER_OVERFLOW && (ai = malloc(alen)) && GetAdaptersInfo(ai, &alen) == NO_ERROR && ai->AddressLength == 6) {
+        CHECK(sq == RPC_S_OK && !memcmp(b.Data4 + 2, ai->Address, 6) && !(b.Data4[2] & 1));
+        UUID c;
+        CHECK(UuidCreateSequential(&c) == RPC_S_OK && !memcmp(c.Data4 + 2, ai->Address, 6) && memcmp(&b, &c, sizeof b));
+    } else CHECK(sq == RPC_S_UUID_LOCAL_ONLY && (b.Data4[2] & 1));
+    free(ai);
     UuidCreateNil(&n);
     CHECK(UuidIsNil(&n, &st) && !UuidIsNil(&a, &st));
     CHECK(UuidCompare(&a, &a, &st) == 0 && UuidEqual(&a, &a, &st) && UuidCompare(&n, &a, &st) == -1);
