@@ -42,6 +42,8 @@ static int child(int argc, wchar_t **argv)
         HANDLE w = CreateThread(NULL, 0, chatter, NULL, 0, NULL);
         Sleep(50);
         (void)w;
+        BOOLEAN (WINAPI *sdip)(void) = (BOOLEAN (WINAPI *)(void))GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlDllShutdownInProgress");
+        out(sdip && !sdip() ? "[running 0]" : "[running ?]");
         ExitProcess(9);
     }
     if (!wcscmp(mode, L"detachjoin")) {   /* DLL_PROCESS_DETACH joins a thread ExitProcess stopped */
@@ -147,6 +149,10 @@ int wmain(int argc, wchar_t **argv)
         int during = 0;
         if (d && e) for (const char *p = d; p < e; p++) if (*p == 'W') during++;
         CHECK(during == 0);   /* the busy thread no longer runs */
+        /* bug: RtlDllShutdownInProgress was always FALSE, so DXVK's dxgi.dll (DxvkDevice's destructor)
+         * waited at process exit for its submission threads, which ExitProcess had stopped */
+        CHECK(strstr(o, "[running 0]") != NULL);
+        CHECK(d && strstr(d, "[shutdown 1]") != NULL);
         if (!(tls && d && e && dep) || during) printf("detach child said: %s\n", o);
     }
     /* bug (4Classic's TClient.exe kept running after its in-game quit): the threads ExitProcess stops

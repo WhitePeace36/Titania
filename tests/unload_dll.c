@@ -44,6 +44,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
     if (reason == DLL_PROCESS_DETACH) {
         SetEnvironmentVariableA("TT_UNLOAD_MAIN", "detached");
         report(reserved ? "[dll detach exit]" : "[dll detach free]");
+        {   /* ntdll's RtlDllShutdownInProgress: TRUE while ExitProcess detaches, FALSE for FreeLibrary
+             * (DXVK skips its waits on its own threads when it is TRUE) */
+            BOOLEAN (WINAPI *sdip)(void) = (BOOLEAN (WINAPI *)(void))GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlDllShutdownInProgress");
+            report(!sdip ? "[shutdown ?]" : sdip() ? "[shutdown 1]" : "[shutdown 0]");
+        }
         if (reserved && worker && GetEnvironmentVariableA("TT_UNLOAD_JOIN", NULL, 0)) {
             /* ExitProcess terminated the worker: joining it returns at once with the process exit code,
              * its mutex is abandoned (Windows) */

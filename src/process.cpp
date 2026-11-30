@@ -1106,6 +1106,7 @@ static pid_t shutdown_tid;
 /* an alarm, not a thread: an extra thread makes the kernel release the dying process's files (and
  * the flock holds of named objects) after its parent already saw it end */
 static UINT shutdown_code;
+static volatile int shutdown_in_progress;   /* RtlDllShutdownInProgress */
 static void shutdown_watchdog(int sig)
 {
     (void)sig;
@@ -1139,6 +1140,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     }
     TT_TRACE("process shutdown, exit code %u\n", code);
     shutdown_code = code;
+    __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
     shutdown_watchdog_arm();
     pthread_mutex_lock(&tt_loader_lock);
     {   /* stop the other threads; the list lock keeps them listed (and allocated) meanwhile */
@@ -1502,7 +1504,7 @@ TT_EXPORTS("kernel32", process,
     TT_X(GetCommandLineA), TT_X(GetCommandLineW), TT_X(GetStartupInfoA), TT_X(GetStartupInfoW))
 
 /* ntdll bits DXVK & CRTs look up with GetProcAddress */
-static volatile int shutdown_in_progress;
+/* TRUE from the start of ExitProcess's shutdown (Windows' LdrpShutdownInProgress) */
 static WINAPI BOOLEAN tt_RtlDllShutdownInProgress(void) { return shutdown_in_progress != 0; }
 /* timer resolution in 100ns units; Linux hrtimers give us ~0.5ms effective sleeps already */
 static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur) { *min = 156250; *max = 5000; *cur = 5000; return 0; }
