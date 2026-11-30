@@ -1370,24 +1370,40 @@ static void call_tls_callbacks(tt_module *m, DWORD reason)
 
 /* ------------------------------------------------------------------ init order */
 
-static void init_module(tt_module *m)
+/* false: its DllMain (or a dependency's) failed. As on Windows, a DllMain that returns FALSE from
+ * DLL_PROCESS_ATTACH gets DLL_PROCESS_DETACH at once; the module counts as not attached (no thread
+ * calls, no detach at unload) and LoadLibrary unloads it with ERROR_DLL_INIT_FAILED. */
+static bool init_module(tt_module *m)
 {
-    if (m->initialized || m->builtin) return;
+    if (m->init_failed) return false;
+    if (m->initialized || m->builtin) return true;
     m->initialized = true;
     /* dependencies first */
+    bool deps_ok = true;
     IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
     if (id->Size)
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
             tt_module *dep = tt_find_module_by_name(((const char*)rva(m, d->Name)));
-            if (dep) init_module(dep);
+            if (dep && !init_module(dep)) deps_ok = false;
         }
+    if (!deps_ok && m != tt_main_module) {
+        tt_log("%s: a dependency failed to initialise\n", m->name);
+        m->initialized = false; m->init_failed = true;
+        return false;
+    }
     list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
     if (m != tt_main_module && m->entry) {
         TT_TRACE("DllMain(%s, PROCESS_ATTACH)\n", m->name);
-        if (!((dllmain_t)m->entry)(m->base, DLL_PROCESS_ATTACH, NULL))
+        if (!((dllmain_t)m->entry)(m->base, DLL_PROCESS_ATTACH, NULL)) {
             tt_log("DllMain of %s returned FALSE\n", m->name);
+            call_tls_callbacks(m, DLL_PROCESS_DETACH);   /* the order unload_module uses */
+            ((dllmain_t)m->entry)(m->base, DLL_PROCESS_DETACH, NULL);
+            m->initialized = false; m->init_failed = true;
+            return false;
+        }
     }
+    return true;
 }
 
 /* PEB.LoaderLock points at an RTL_CRITICAL_SECTION. The real lock is tt_loader_lock; this mirror
@@ -1456,7 +1472,15 @@ static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name)
     DWORD err = 0;
     tt_module *m = tt_load_library(name, &err);
     if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); tt_set_last_error(err); return NULL; }
+    pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
     tt_process_attach_all();
+    if (m->init_failed) {   /* DllMain returned FALSE: unloaded again */
+        tt_free_library((HMODULE)m->base);
+        pthread_mutex_unlock(&tt_loader_lock);
+        tt_set_last_error(1114 /* ERROR_DLL_INIT_FAILED */);
+        return NULL;
+    }
+    pthread_mutex_unlock(&tt_loader_lock);
     return m->base;
 }
 static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = tt_LoadLibraryA(s); free(s); return h; }

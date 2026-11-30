@@ -69,6 +69,30 @@ int main(void)
     CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN, "unload_dll.dll", &h2) && h2 == h);
     CHECK(FreeLibrary(h) && FreeLibrary(h) && GetModuleHandleA("unload_dll.dll") == h && env_is("TT_UNLOAD_MAIN", "attached"));
 
+    /* bug: a DllMain returning FALSE from DLL_PROCESS_ATTACH was only logged; LoadLibrary returned the
+     * module. Windows calls DLL_PROCESS_DETACH, unloads it (and its dependency) and fails with
+     * ERROR_DLL_INIT_FAILED. (unload_dll.dll is pinned above: test with a second copy.) */
+    {
+        char exe[MAX_PATH], copy[MAX_PATH];
+        GetModuleFileNameA(NULL, exe, sizeof exe);
+        strcpy(strrchr(exe, '\\') + 1, "unload_dll.dll");
+        strcpy(copy, exe); strcpy(strrchr(copy, '\\') + 1, "unload_fail.dll");
+        CHECK(CopyFileA(exe, copy, FALSE));
+        reset_env();
+        SetEnvironmentVariableA("TT_UNLOAD_FAIL", "1");
+        SetLastError(0xdeadbeef);
+        HMODULE hf = LoadLibraryA("unload_fail.dll");
+        CHECK(hf == NULL && GetLastError() == ERROR_DLL_INIT_FAILED);
+        CHECK(env_is("TT_UNLOAD_MAIN", "detached") && env_is("TT_UNLOAD_TLS", "detached"));
+        CHECK(GetModuleHandleA("unload_fail.dll") == NULL);
+        SetEnvironmentVariableA("TT_UNLOAD_FAIL", NULL);
+        reset_env();
+        hf = LoadLibraryA("unload_fail.dll");   /* loads fresh and attaches once DllMain succeeds */
+        CHECK(hf != NULL && env_is("TT_UNLOAD_MAIN", "attached"));
+        CHECK(FreeLibrary(hf) && env_is("TT_UNLOAD_MAIN", "detached"));
+        DeleteFileA(copy);
+    }
+
     /* failures */
     SetLastError(0);
     CHECK(!FreeLibrary((HMODULE)(ULONG_PTR)0x12340000) && GetLastError() == ERROR_MOD_NOT_FOUND);

@@ -406,6 +406,7 @@ typedef struct tt_module {
     void *tls_dir;
     bool no_thread_calls;
     bool initialized;
+    bool init_failed;         /* DllMain(PROCESS_ATTACH) returned FALSE (or a dependency's did): detached, never attached again */
     bool pinned;              /* GetModuleHandleEx(PIN): never unloaded */
     int refcount;
     LDR_DATA_TABLE_ENTRY *ldr;
