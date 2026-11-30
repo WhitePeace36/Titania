@@ -460,6 +460,7 @@ static void run_queue(tt_sock *s, std::deque<sock_op *> &q, std::vector<done_op>
     }
 }
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32.cpp: safe on native threads */
+extern uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err);   /* hbroker.cpp */
 /* s->m held (so a later WSAAsyncSelect/closesocket sees no new messages): one message per network
  * event, in the order Windows posts them; a destroyed window just loses them, as PostMessage fails */
 static void post_select_messages(tt_sock *s, LONG f)
@@ -780,12 +781,15 @@ static_assert(sizeof(WSAPROTOCOL_INFOW_) == 628, "WSAPROTOCOL_INFOW layout");
 static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
     (void)g;
-    if (info && af == -1 && type == -1 && proto == -1 && info->dwProviderReserved) {   /* WSADuplicateSocket in this process */
-        tt_object *o = tt_handle_get((HANDLE)(uintptr_t)info->dwProviderReserved, TT_OBJ_FILE);
-        if (!o) { set_wsa(WSAEINVAL); return INVALID_SOCKET; }
-        HANDLE h = tt_handle_alloc(o);
-        if (!h) { tt_object_release(o); set_wsa(WSAEMFILE); return INVALID_SOCKET; }
-        return (SOCKET)h;
+    if (info && af == -1 && type == -1 && proto == -1 && info->dwProviderReserved) {
+        /* FROM_PROTOCOL_INFO: WSADuplicateSocket already made the handle in this process (it goes
+         * with this WSAPROTOCOL_INFO, which can be used once) */
+        SOCKET h = (SOCKET)info->dwProviderReserved;
+        sref r;
+        if (!r.get(h)) { set_wsa(WSAEINVAL); return INVALID_SOCKET; }
+        if (!(flags & WSA_FLAG_NO_HANDLE_INHERIT)) tt_handle_set_flags((HANDLE)h, 1, 1);
+        info->dwProviderReserved = 0;
+        return h;
     }
     if (info) { if (af == -1) af = info->iAddressFamily; if (type == -1) type = info->iSocketType; if (proto == -1) proto = info->iProtocol; }
     int family = family_from_win(af);
@@ -828,12 +832,15 @@ static void sock_teardown(tt_object *o)
  * operations and the reactor's registration kept the object, so its completions never came and
  * the connection stayed open. */
 void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
+/* closesocket frees this descriptor; the socket itself ends with its last handle (WSADuplicateSocket,
+ * DuplicateHandle, inheritance), as on Windows (bug: it tore the shared socket down for all) */
 static WINAPI int tt_closesocket(SOCKET h)
 {
-    sref r;
-    if (!r.get(h)) return SOCKET_ERROR;
-    sock_teardown(r.o.get());
-    tt_handle_close((HANDLE)h);
+    {
+        sref r;
+        if (!r.get(h)) return SOCKET_ERROR;
+    }
+    if (!tt_handle_close((HANDLE)h)) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     return 0;
 }
 static WINAPI int tt_shutdown(SOCKET h, int how) { sref r; if (!r.get(h)) return SOCKET_ERROR; return shutdown(r.fd, how) ? fail() : 0; }
@@ -1608,9 +1615,21 @@ static WINAPI int tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW_
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!info) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (pid != (DWORD)getpid()) { TT_FIXME("WSADuplicateSocket into another process\n"); set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    /* a new handle of the same socket in the target process (the handle broker for another one);
+     * WSASocket(FROM_PROTOCOL_INFO) there takes it over. The socket lives until its last handle closes. */
+    uint32_t v = 0;
+    if (pid == (DWORD)getpid()) {
+        __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL);
+        HANDLE d = tt_handle_alloc(r.o.get());
+        if (!d) { tt_object_release(r.o.get()); set_wsa(WSAEMFILE); return SOCKET_ERROR; }
+        v = (uint32_t)(uintptr_t)d;
+    } else {
+        DWORD err = 0;
+        v = tt_hbroker_put((pid_t)pid, (HANDLE)h, 0, false, &err);
+        if (!v) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no such (Titania) process */
+    }
     protocol_info(info, r.s->family, r.s->type, r.s->proto);
-    info->dwProviderReserved = (DWORD)(uintptr_t)h;
+    info->dwProviderReserved = v;
     return 0;
 }
 /* no name-space providers: NLA queries and service registration fail like on a machine without them */
