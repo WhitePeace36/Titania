@@ -443,6 +443,7 @@ static CDECL char *ucrt__mktemp(char *t) { return ucrt_mktemp(t); }
 static CDECL WCHAR *ucrt__wmktemp(WCHAR *t) { return ucrt_mktemp(t); }
 
 /* ================================================================== time */
+extern "C" void tt_crt_local_breakdown(int64_t t, void *out);   /* src/msvcrt.cpp */
 extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst);   /* src/msvcrt.cpp */
 struct timeb64_ { I64 time_; uint16_t millitm; int16_t timezone_, dstflag; };
 struct timeb32_ { int32_t time_; uint16_t millitm; int16_t timezone_, dstflag; };
@@ -465,9 +466,7 @@ static CDECL int tt__localtime64_s(ms_tm *out, const int64_t *t)
 {
     if (!out || !t) { if (out) memset(out, 0xFF, sizeof *out); return fail(EINVAL_); }
     if (*t < 0 || *t > 32535215999LL) { memset(out, 0xFF, sizeof *out); return fail(EINVAL_); }
-    struct tm lt; time_t s = (time_t)*t;
-    localtime_r(&s, &lt);
-    *out = { lt.tm_sec, lt.tm_min, lt.tm_hour, lt.tm_mday, lt.tm_mon, lt.tm_year, lt.tm_wday, lt.tm_yday, lt.tm_isdst > 0 };
+    tt_crt_local_breakdown(*t, out);   /* TZ and the CRT's rules as localtime (bug: the host's localtime_r ignored them) */
     return 0;
 }
 static CDECL int tt__localtime32_s(ms_tm *out, const int32_t *t) { if (!t) return tt__localtime64_s(out, nullptr); int64_t v = *t; return tt__localtime64_s(out, &v); }

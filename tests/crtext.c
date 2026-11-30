@@ -1308,6 +1308,21 @@ static unsigned long long call_ftol(void *fn, long double v, unsigned short *cw_
 }
 static void set_cw(unsigned short cw) { __asm__ volatile("fnclex\n\tfldcw %0" : : "m"(cw)); }
 static unsigned short get_sw(void) { unsigned short sw; __asm__ volatile("fnstsw %w0" : "=m"(sw)); return sw; }
+static volatile DWORD veh_code; static volatile uintptr_t veh_addr; static volatile LONG veh_count;
+static LONG CALLBACK fp_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if ((c < 0xC000008D || c > 0xC0000093) && c != 0xC00002B4 && c != 0xC00002B5) return EXCEPTION_CONTINUE_SEARCH;
+    veh_code = c; veh_count++;
+    veh_addr = (uintptr_t)ep->ContextRecord->Eip;
+    CONTEXT *x = ep->ContextRecord;
+    /* clear the pending exception and mask everything, in both the FSAVE and the FXSAVE image */
+    x->FloatSave.StatusWord &= ~0x80ffu; x->FloatSave.ControlWord |= 0x3f;
+    WORD *fx = (WORD *)x->ExtendedRegisters;
+    fx[1] &= ~0x80ff; fx[0] |= 0x3f;
+    DWORD mxcsr; memcpy(&mxcsr, x->ExtendedRegisters + 24, 4); mxcsr = (mxcsr | 0x1f80) & ~0x3fu; memcpy(x->ExtendedRegisters + 24, &mxcsr, 4);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
 static void test_ftol(void)
 {
     void *ftol = crt("_ftol"), *ftol2 = crt("_ftol2"), *sse = crt("_ftol2_sse"), *excpt = crt("_ftol2_sse_excpt");
@@ -1362,6 +1377,35 @@ static void test_ftol(void)
     unsigned short cw; int top = 99;
     CHECK(call_ftol(excpt, 3e9L, &cw, &top) == 3000000000ULL && cw == 0x27e && top == 0);   /* fits 64 bits: no fault */
     set_cw(cw0);
+    /* unmasked exceptions reach the program's handlers with the CRT's code as the faulting place (bug:
+     * SIGFPE inside the helpers counted as a crash in Titania and killed the process) */
+    {
+        PVOID h = AddVectoredExceptionHandler(1, fp_veh);
+        struct { void *fn; unsigned short cw; unsigned mx; long double v; DWORD code; long long expect; int check_result; } fc[] = {
+            { ftol, 0x27e, 0x1f80, 1e30L, 0xC0000090, 0, 0 },                 /* invalid operation unmasked: out of range */
+            { ftol, 0x25f, 0x1f80, 1.5L, 0xC000008F, 1, 1 },                  /* inexact unmasked: the value is stored, then the fault */
+            { ftol2, 0x27e, 0x1f80, __builtin_nanl(""), 0xC0000090, 0, 0 },
+            { excpt, 0x27e, 0x1f80, 1e30L, 0xC0000090, 0, 0 },                /* an unmasked x87 exception: the x87 path */
+            { sse, 0x27f, 0x1f00, 1e30L, 0xC00002B5, (int)0x80000000, 1 },    /* SSE invalid unmasked in MXCSR: #XM */
+        };
+        for (int i = 0; i < 5; i++) {
+            unsigned mx0; __asm__ volatile("stmxcsr %0" : "=m"(mx0));
+            unsigned mx = fc[i].mx;
+            veh_code = 0; veh_addr = 0; veh_count = 0;
+            set_cw(fc[i].cw);
+            __asm__ volatile("ldmxcsr %0" : : "m"(mx));
+            unsigned long long r = call_ftol(fc[i].fn, fc[i].v, NULL, NULL);
+            __asm__ volatile("ldmxcsr %0" : : "m"(mx0));
+            set_cw(cw0);
+            if (veh_code != fc[i].code || veh_count != 1 || veh_addr < (uintptr_t)ftol || veh_addr > (uintptr_t)excpt + 64 ||   /* all four sit together */
+                
+                (fc[i].check_result && (int)r != (int)fc[i].expect)) {
+                printf("FAIL ftol fault %d: code %#lx count %ld addr %#lx (fn %p) r %#llx\n", i, veh_code, veh_count, (unsigned long)veh_addr, fc[i].fn, r);
+                fails++;
+            }
+        }
+        RemoveVectoredExceptionHandler(h);
+    }
     /* ntdll exports the same functions */
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     CHECK(GetProcAddress(nt, "_ftol") != NULL);
@@ -1404,12 +1448,47 @@ static int test_tz_child(void)
         (size_t (__cdecl *)(char *, size_t, const char *, const TM9 *))GetProcAddress(LoadLibraryA("ucrtbase.dll"), "strftime");
     void (__cdecl *ft64)(struct __timeb64 *) = (void (__cdecl *)(struct __timeb64 *))crt("_ftime64");
     if (!tzp || !dl || !bias || !names || !tzs || !penv || !get_tz || !get_dst || !get_dl || !get_name || !mk64 || !sft || !usft || !ft64) return 1;
+    {   /* the first wide classification sets up its tables: errno stays as it was (bug: newlocale's ENOENT leaked) */
+        long (__cdecl *wtol_)(const wchar_t *, wchar_t **, int) = (long (__cdecl *)(const wchar_t *, wchar_t **, int))crt("wcstol");
+        errno = 0;
+        CHECK(wtol_ && wtol_(L"\x00a0 42", NULL, 10) == 42 && errno == 0);
+    }
+    int32_t *(__cdecl *p_dstbias)(void) = (int32_t *(__cdecl *)(void))crt("__p__dstbias");
+    CHECK(p_dstbias && p_dstbias() == (int32_t *)bias);          /* exported like __p__timezone (bug: missing) */
     /* before the first _tzset: the CRT's built-in Pacific defaults (msvcrt.dll and the UCRT) */
     CHECK(*tzp == 28800 && *dl == 1 && *bias == -3600 && !strcmp(names[0], "PST") && !strcmp(names[1], "PDT"));
     /* the host's TZ is not part of the Windows environment (bug: "Europe/Berlin" read as zone "Eur" at UTC+0) */
     char ev[64];
     SetLastError(0xdead);
     CHECK(!GetEnvironmentVariableA("TZ", ev, sizeof ev) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    /* an explicit _tzset does not count as the CRT's first-time setup: the first localtime reads TZ again
+     * (bug: _tzset set the flag, so the TZ changed after it was ignored) */
+    CHECK(penv("TZ=EST5EDT") == 0);
+    tzs();
+    CHECK(*tzp == 18000 && !strcmp(names[0], "EST"));
+    CHECK(penv("TZ=PST8PDT") == 0);
+    CHECK(lt_is(1705320000, 2024, 1, 15, 4, 0, 0, 0) && *tzp == 28800 && !strcmp(names[0], "PST"));
+    CHECK(lt_is(1705320000, 2024, 1, 15, 4, 0, 0, 0));          /* only the first conversion reads it */
+    {   /* localtime_s converts like localtime (bug: it asked the host's zone, ignoring TZ) */
+        int (__cdecl *lts64)(TM9 *, const long long *) = (int (__cdecl *)(TM9 *, const long long *))crt("_localtime64_s");
+        int (__cdecl *lts32)(TM9 *, const int *) = (int (__cdecl *)(TM9 *, const int *))crt("_localtime32_s");
+        int (__cdecl *ults64)(TM9 *, const long long *) =
+            (int (__cdecl *)(TM9 *, const long long *))GetProcAddress(LoadLibraryA("ucrtbase.dll"), "_localtime64_s");
+        TM9 a, b, c; long long t = 1719835200; int t32 = 1719835200;
+        CHECK(lts64 && lts32 && ults64);
+        if (lts64 && lts32 && ults64) {
+            CHECK(lts64(&a, &t) == 0 && a.tm_hour == 5 && a.tm_isdst == 1 && a.tm_mday == 1);
+            CHECK(lts32(&b, &t32) == 0 && !memcmp(&a, &b, sizeof a));
+            CHECK(ults64(&c, &t) == 0 && !memcmp(&a, &c, sizeof a));
+            CHECK(!memcmp(&a, lt64(t), sizeof a));
+            c.tm_isdst = -1;
+            CHECK(mk64(&c) == t);                                    /* mktime(localtime_s(t)) == t */
+            errno = 0; memset(&a, 0, sizeof a);
+            CHECK(lts64(&a, NULL) == EINVAL && errno == EINVAL && a.tm_hour == -1);
+            t = -1; CHECK(lts64(&a, &t) == EINVAL);
+        }
+    }
+    CHECK(penv("TZ=") == 0);
     /* no TZ: GetTimeZoneInformation's values and full names */
     tzs();
     CHECK(*tzp == -3600 && *dl == 1 && *bias == -3600);
@@ -1787,10 +1866,21 @@ static void test_wide_ints(void)
         int (__cdecl *isd)(wint_t) = (int (__cdecl *)(wint_t))crt("iswdigit"), (__cdecl *iss)(wint_t) = (int (__cdecl *)(wint_t))crt("iswspace");
         int (__cdecl *isa)(wint_t) = (int (__cdecl *)(wint_t))crt("iswalpha"), (__cdecl *isan)(wint_t) = (int (__cdecl *)(wint_t))crt("iswalnum");
         int (__cdecl *isb)(wint_t) = (int (__cdecl *)(wint_t))crt("iswblank");
-        CHECK(isd('0') == 4 && isd(0xff16) == 4 && isd(0x0660) == 4 && isd(0x0ce6) == 4 && isd(0x0e59) == 4 && !isd('a') && !isd(0x00b9) && !isd(0x4e00));
+        CHECK(isd('0') == 4 && isd(0xff16) == 4 && isd(0x0660) == 4 && isd(0x0ce6) == 4 && isd(0x0e59) == 4 && !isd('a') && isd(0x00b9) == 4 && isd(0x00b2) == 4 && !isd(0x4e00));   /* superscripts are digits (GetStringTypeW) */
         CHECK(!isa(0x0660) && !isa(0xff16) && isan(0x0660) && isa(0x0627));   /* ARABIC-INDIC DIGIT ZERO vs ARABIC LETTER ALEF */
         CHECK(iss(0x00a0) && iss(0x2007) && iss(0x202f) && iss(0x3000) && iss(0x2028) && !iss(0x200b) && !iss('x'));
         CHECK(isb(0x00a0) && isb(0x3000) && !isb(0x2028));
+        /* the CRT's mask is GetStringTypeW's C1 bits (bugs: no-break spaces were punctuation too, U+0085 no space,
+         * U+FF10 no hex digit) */
+        int (__cdecl *isct)(wint_t, int) = (int (__cdecl *)(wint_t, int))crt("iswctype");
+        CHECK(isct(0x00a0, 0x1ff) == 0x48 && isct(0x2007, 0x1ff) == 0x48 && isct(0x202f, 0x1ff) == 0x48);
+        CHECK(isct(0x0085, 0x1ff) == 0x28 && isct(0xff10, 0x80) == 0x80 && isct(0xff19, 0x84) == 0x84);
+        static const WCHAR probe[] = { 0x00a0, 0x2007, 0x202f, 0x0085, 0xff10, 0xff21, 0x00b2, 0x00b9, 0x0660, 0x0e59, 0x20ac, 0x2014,
+                                       0x3000, 0x2028, 0x00d7, 0x01c5, 0x0300, 0x4e00, 0xfeff, 0x00ad };
+        for (size_t i = 0; i < sizeof probe / sizeof *probe; i++) {
+            WORD t = 0; GetStringTypeW(CT_CTYPE1, &probe[i], 1, &t);
+            if (isct(probe[i], 0x1ff) != (t & 0x1ff)) { printf("FAIL iswctype(%04x) %#x, GetStringTypeW %#x\n", probe[i], isct(probe[i], 0x1ff), t); fails++; }
+        }
     }
     /* narrow atoi/atol: the same split */
     errno = 0; CHECK(atoi_("4294967296") == 0 && atol_("4294967297") == 1 && atoi_(" -12x") == -12 && errno == 0);

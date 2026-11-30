@@ -271,8 +271,12 @@ static struct sigaction prev_actions[32];
 /* entered with a fake return address on the faulting thread's stack (cdecl) */
 extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx); }
 
+extern "C" char tt_fpconv_begin[], tt_fpconv_end[];   /* src/msvcrt_math32.cpp: the _ftol family */
 static bool in_host_code(uintptr_t pc)
 {
+    /* the CRT's float-to-integer helpers run on the program's behalf: an unmasked x87/SSE exception there
+     * goes to the program's handlers (bug: SIGFPE in them killed the process as a crash in host code) */
+    if (pc >= (uintptr_t)tt_fpconv_begin && pc < (uintptr_t)tt_fpconv_end) return false;
     tt_module *m = tt_find_module_by_addr((void *)pc);
     if (m) return m->builtin;
     Dl_info di;

@@ -788,41 +788,26 @@ static CDECL WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { return ((W
 static CDECL WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) d[i] = c; return d; }
 static CDECL int tt_wmemcmp(const WCHAR *a, const WCHAR *b, size_t n) { for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1; return 0; }
 static CDECL WCHAR *tt_wmemchr(const WCHAR *s, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) if (s[i] == c) return (WCHAR *)s + i; return NULL; }
-/* Wide classification is Unicode on Windows regardless of the CRT locale, so it uses a
- * C.UTF-8 locale (glibc's "C" locale only classifies ASCII wide characters). The result is
- * a Windows ctype mask: _UPPER 1 _LOWER 2 _DIGIT 4 _SPACE 8 _PUNCT 0x10 _CONTROL 0x20
- * _BLANK 0x40 _HEX 0x80 _ALPHA 0x100 (the C1_* bits of GetStringTypeW). */
-static locale_t wide_locale(void) {
-    static locale_t loc;
-    locale_t l = __atomic_load_n(&loc, __ATOMIC_ACQUIRE);
-    if (l) return l;
-    l = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
-    if (!l) l = newlocale(LC_CTYPE_MASK, "C", (locale_t)0);
-    locale_t expected = 0;
-    if (!__atomic_compare_exchange_n(&loc, &expected, l, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { freelocale(l); l = expected; }
-    return l;
-}
+/* Wide classification is Unicode on Windows regardless of the CRT locale. The result is a Windows ctype
+ * mask: _UPPER 1 _LOWER 2 _DIGIT 4 _SPACE 8 _PUNCT 0x10 _CONTROL 0x20 _BLANK 0x40 _HEX 0x80 _ALPHA 0x100. */
+/* the C1_* bits of GetStringTypeW (src/nls.cpp, Windows-verified), as the Windows CRT takes them; a
+ * per-character cache keeps ICU out of loops over strings. (bugs: glibc's classification said
+ * iswdigit(0x0660) and iswspace(0x00a0) were 0, the no-break spaces punctuation, U+0085 no space, the
+ * fullwidth digits no hex digits, U+00B2 no digit) */
+static WORD wide_cache[65536];
 static WORD wide_mask(WCHAR c) {
     if (c < 0x80) return ctype_tab[c + 1];
-    locale_t l = wide_locale();
-    WORD r = 0;
-    if (iswupper_l(c, l)) r |= 0x1;
-    if (iswlower_l(c, l)) r |= 0x2;
-    if (iswdigit_l(c, l)) r |= 0x4;
-    if (iswspace_l(c, l)) r |= 0x8;
-    if (iswpunct_l(c, l)) r |= 0x10;
-    if (iswcntrl_l(c, l)) r |= 0x20;
-    if (iswblank_l(c, l)) r |= 0x40;
-    if (iswalpha_l(c, l)) r |= 0x100;
-    /* where glibc and Windows disagree: decimal digits of other scripts are C1_DIGIT on Windows (glibc
-     * calls them alphabetic), and the no-break spaces U+00A0, U+2007, U+202F are C1_SPACE|C1_BLANK
-     * (bugs: iswdigit(0x0660) and iswspace(0x00a0) were 0) */
-    static const WCHAR nd_zeros[] = { 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6,
-                                      0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50,
-                                      0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10 };
-    for (WCHAR z : nd_zeros) { if (c < z) break; if (c <= z + 9) { r = (WORD)((r & ~0x103) | 0x4); break; } }
-    if (c == 0xa0 || c == 0x2007 || c == 0x202f) r |= 0x48;
-    return r;
+    WORD v = __atomic_load_n(&wide_cache[c], __ATOMIC_RELAXED);
+    if (v) return v & 0x1ff;
+    typedef BOOL (WINAPI *gst_t)(DWORD, const WCHAR *, int, WORD *);
+    static gst_t gst;
+    if (!gst) gst = (gst_t)tt_builtin_lookup("kernel32", "GetStringTypeW");
+    WORD t = 0;
+    int saved = errno;   /* the first lookup loads ICU: errno stays the caller's (bug: wcstol(L"\xa0 42") left errno 2) */
+    gst(1 /* CT_CTYPE1 */, &c, 1, &t);
+    errno = saved;
+    __atomic_store_n(&wide_cache[c], (WORD)(t | 0x8000), __ATOMIC_RELAXED);
+    return t & 0x1ff;
 }
 static CDECL int tt_iswspace(WCHAR c) { return wide_mask(c) & 0x8; }
 static CDECL int tt_iswdigit(WCHAR c) { return wide_mask(c) & 0x4; }
@@ -1095,11 +1080,13 @@ static void tz_lazy(void)
     if (!crt_tz_ready) { tz_read_locked(); __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&crt_tz_lock);
 }
+/* an explicit _tzset reads the zone but leaves the CRT's "first time" flag alone: the first local conversion
+ * after it reads TZ again (bug: it set the flag, so a TZ changed between _tzset and the first localtime
+ * was ignored, unlike Windows; Wine's time.c test__tzset followed by test_mktime) */
 static CDECL void tt__tzset(void)
 {
     pthread_mutex_lock(&crt_tz_lock);
     tz_read_locked();
-    __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&crt_tz_lock);
 }
 /* The MSVC struct tm is the 9 int fields (36 bytes); glibc's adds tm_gmtoff and tm_zone, so every
@@ -1206,6 +1193,8 @@ static bool local_breakdown(int64_t t, ms_tm *o)
     o->tm_isdst = dst;
     return true;
 }
+/* localtime_s (src/msvcrt_extra.cpp): the same conversion as localtime */
+extern "C" void tt_crt_local_breakdown(int64_t t, void *out) { local_breakdown(t, (ms_tm *)out); }
 /* _ftime's zone fields: minutes west in standard time, and whether t is summer time */
 extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst)
 {
@@ -1679,13 +1668,14 @@ static CDECL int tt__fstat64i32(int fd, ms_stat64i32 *m)
 /* timezone data (above, with _tzset): _timezone is seconds west of UTC, _tzname the standard/daylight names */
 static CDECL int32_t *tt___p__timezone(void) { return &crt_timezone; }
 static CDECL int32_t *tt___p__daylight(void) { return &crt_daylight; }
+static CDECL int32_t *tt___p__dstbias(void) { return &crt_dstbias; }
 static CDECL char **tt___p__tzname(void) { return crt_tzname; }
 
 TT_EXPORTS("msvcrt", crt_games,
     TT_X(_wgetcwd), TT_X(_wchdir), TT_X(_fstat64i32),
     { "_timezone", (void *)&crt_timezone }, { "_daylight", (void *)&crt_daylight },
     { "_dstbias", (void *)&crt_dstbias }, { "_tzname", (void *)crt_tzname }, { "__p__timezone", (void *)tt___p__timezone },
-    { "__p__daylight", (void *)tt___p__daylight }, { "__p__tzname", (void *)tt___p__tzname })
+    { "__p__daylight", (void *)tt___p__daylight }, { "__p__tzname", (void *)tt___p__tzname }, { "__p__dstbias", (void *)tt___p__dstbias })
 
 /* ---- directory enumeration: _findfirst/_findnext/_findclose in all struct layouts ----
  * msvcrt's _findfirst/_wfindfirst use 64-bit times with a 32-bit size on x64 and 32-bit times on x86

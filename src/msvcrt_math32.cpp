@@ -8,6 +8,7 @@
 #ifndef __x86_64__
 #include "titania.h"
 #include <math.h>
+#include <stdlib.h>
 
 extern "C" {
 /* x87: pop the operands into a cdecl frame, call libm, the result is already in ST(0) */
@@ -37,30 +38,47 @@ __asm__(".text\n.globl tt__libm_sse2_sqrt_precise\ntt__libm_sse2_sqrt_precise:\n
 void tt__libm_sse2_pow_precise(void);
 __asm__(".text\n.globl tt__libm_sse2_pow_precise\ntt__libm_sse2_pow_precise:\n\t"
         "subl $28, %esp\n\tmovsd %xmm0, (%esp)\n\tmovsd %xmm1, 8(%esp)\n\tcall pow\n\tfstpl (%esp)\n\tmovsd (%esp), %xmm0\n\taddl $28, %esp\n\tret\n");
-/* _ftol, _ftol2: ST(0) truncated (rounding control "chop" for the one fistp, the caller's control
- * word put back) to a 64-bit integer in EDX:EAX; ST(0) is popped. Out of range and NaN give the
- * integer indefinite 0x8000000000000000 with the invalid-operation flag raised, as fistp does. The
- * extended-precision value is converted as is, not rounded to double first. (bug: none of the four
- * existed, so a 32-bit MSVC program's casts called address 0) */
-void tt__ftol(void);
-__asm__(".text\n.globl tt__ftol\ntt__ftol:\n\t"
+/* _ftol, _ftol2: ST(0) truncated to a 64-bit integer in EDX:EAX; ST(0) is popped. Out of range and NaN
+ * give the integer indefinite 0x8000000000000000 with the invalid-operation flag raised. The
+ * extended-precision value is converted as is, not rounded to double first. With SSE3, fisttp truncates
+ * whatever the rounding control (same result, indefinite and flags as fistp under "chop", no fldcw pair);
+ * the fwait after it raises a pending unmasked exception here, as the fldcw does on the other path. (bug:
+ * none of the four existed, so a 32-bit MSVC program's casts called address 0)
+ * _ftol2_sse: the 32-bit cast (int)x of compilers with SSE2 code: ST(0) stored as a double (rounded by the
+ * current rounding control), cvttsd2si into EAX, 0x80000000 out of range or for NaN. EDX is not written,
+ * as in msvcrt.dll: only the 32-bit result is defined.
+ * _ftol2_sse_excpt (/fp:except code): the SSE conversion only while all x87 exceptions are masked; with
+ * any unmasked the x87 path, so that the program's exception handler sees the fault.
+ * All four live between tt_fpconv_begin and tt_fpconv_end: src/seh32.cpp treats a floating-point fault
+ * there as the program's own (STATUS_FLOAT_* to its handlers), not as a crash in Titania. */
+unsigned char tt_fpconv_sse3;
+void tt__ftol(void); void tt__ftol2_sse(void); void tt__ftol2_sse_excpt(void);
+__asm__(".pushsection .text.tt_fpconv,\"ax\",@progbits\n"
+        ".globl tt_fpconv_begin\n.globl tt_fpconv_end\n.globl tt__ftol\n.globl tt__ftol2_sse\n.globl tt__ftol2_sse_excpt\n"
+        ".p2align 4\ntt_fpconv_begin:\n"
+        "tt__ftol:\n\t"
+        "testb $1, tt_fpconv_sse3\n\tjz 1f\n\t"
+        "subl $12, %esp\n\tfisttpll (%esp)\n\tfwait\n\t"
+        "movl (%esp), %eax\n\tmovl 4(%esp), %edx\n\taddl $12, %esp\n\tret\n"
+        "1:\n\t"
         "pushl %ebp\n\tmovl %esp, %ebp\n\tsubl $12, %esp\n\t"
-        "fnstcw (%esp)\n\tmovw (%esp), %ax\n\torw $0xc00, %ax\n\tmovw %ax, 2(%esp)\n\t"
+        "fnstcw (%esp)\n\tmovzwl (%esp), %eax\n\torl $0xc00, %eax\n\tmovw %ax, 2(%esp)\n\t"
         "fldcw 2(%esp)\n\tfistpq 4(%esp)\n\tfldcw (%esp)\n\t"
-        "movl 4(%esp), %eax\n\tmovl 8(%esp), %edx\n\tleave\n\tret\n");
-/* _ftol2_sse: the 32-bit cast (int)x of compilers with SSE2 code: ST(0) stored as a double (rounded
- * by the current rounding control), cvttsd2si into EAX, 0x80000000 out of range or for NaN. EDX is
- * not written, as in msvcrt.dll: only the 32-bit result is defined. */
-void tt__ftol2_sse(void);
-__asm__(".text\n.globl tt__ftol2_sse\ntt__ftol2_sse:\n\t"
+        "movl 4(%esp), %eax\n\tmovl 8(%esp), %edx\n\tleave\n\tret\n"
+        ".p2align 4\ntt__ftol2_sse:\n\t"
         "pushl %ebp\n\tmovl %esp, %ebp\n\tsubl $8, %esp\n\tandl $-8, %esp\n\t"
-        "fstpl (%esp)\n\tcvttsd2si (%esp), %eax\n\tleave\n\tret\n");
-/* _ftol2_sse_excpt (/fp:except code): the SSE conversion only while all x87 exceptions are masked;
- * with any unmasked the x87 path, so that the program's exception handler sees the fault */
-void tt__ftol2_sse_excpt(void);
-__asm__(".text\n.globl tt__ftol2_sse_excpt\ntt__ftol2_sse_excpt:\n\t"
-        "subl $4, %esp\n\tfnstcw (%esp)\n\tpopl %eax\n\tandl $0x3f, %eax\n\tcmpl $0x3f, %eax\n\t"
-        "jne tt__ftol\n\tjmp tt__ftol2_sse\n");
+        "fstpl (%esp)\n\tcvttsd2si (%esp), %eax\n\tleave\n\tret\n"
+        ".p2align 4\ntt__ftol2_sse_excpt:\n\t"
+        "subl $4, %esp\n\tfnstcw (%esp)\n\tmovzwl (%esp), %eax\n\taddl $4, %esp\n\tnotl %eax\n\ttestl $0x3f, %eax\n\t"
+        "jnz tt__ftol\n\tjmp tt__ftol2_sse\n"
+        "tt_fpconv_end:\n"
+        ".popsection\n");
+/* TITANIA_TEST_FPCONV_X87=1 (tests/run_tests.sh): the fistp path on SSE3 machines too */
+__attribute__((constructor)) static void fpconv_init(void)
+{
+    const char *x87 = getenv("TITANIA_TEST_FPCONV_X87");
+    tt_fpconv_sse3 = __builtin_cpu_supports("sse3") && !(x87 && *x87 == '1') ? 1 : 0;
+}
 }
 
 
