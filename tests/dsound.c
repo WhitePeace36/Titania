@@ -1324,9 +1324,20 @@ static void rec_pump(DWORD ms, int keep)   /* records `ms` of the endpoint's out
     } while (GetTickCount() - t0 < ms);
 }
 /* settle for 250 ms, record 300 ms; amplitude of frequency f on the left and right channels */
+/* settles until two 150 ms windows agree within 0.5 dB on both sides (the desktop's sink may run
+ * at a large quantum under load, so a change can take longer than a fixed 250 ms to reach the
+ * monitor: the test went flaky, the mixer was right), then records 300 ms */
 static void measure(double f, double *l, double *r)
 {
-    rec_pump(250, 0);
+    double pl = -1, pr = -1;
+    rec_pump(150, 0);
+    for (int i = 0; i < 12; i++) {
+        rec_pump(150, 1);
+        double cl = goertzel(rec.buf, rec.n, rec.ch, f, rec.rate), cr = goertzel(rec.buf + 1, rec.n, rec.ch, f, rec.rate);
+        double dl = 20 * log10((cl + 1e-4) / (pl + 1e-4)), dr = 20 * log10((cr + 1e-4) / (pr + 1e-4));
+        if (pl >= 0 && fabs(dl) < 0.5 && fabs(dr) < 0.5) break;
+        pl = cl; pr = cr;
+    }
     rec_pump(300, 1);
     *l = goertzel(rec.buf, rec.n, rec.ch, f, rec.rate);
     *r = goertzel(rec.buf + 1, rec.n, rec.ch, f, rec.rate);
