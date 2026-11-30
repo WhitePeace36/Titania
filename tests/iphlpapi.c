@@ -2,13 +2,20 @@
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windns.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
+#include <icmpapi.h>
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
+/* in the import library, missing from mingw's headers */
+DWORD WINAPI ConvertGuidToStringW(const GUID *, PWSTR, DWORD);
+DWORD WINAPI ConvertGuidToStringA(const GUID *, PSTR, DWORD);
+DWORD WINAPI ConvertStringToGuidW(PCWSTR, GUID *);
+typedef struct { LONG_PTR Status; ULONG_PTR Information; } TEST_IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
@@ -17,6 +24,269 @@ static void WINAPI on_change(PVOID ctx, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATI
 {
     (void)ctx;
     if (type == MibInitialNotification && !row) { initial_tid = GetCurrentThreadId(); InterlockedExchange(&initial_seen, 1); }
+}
+
+/* ------------------------------------------------------------------ MIB-I/MIB-II tables, statistics, conversions, ICMP
+ * (all of these were missing exports: unresolved imports returned 0) */
+
+static DWORD loopback_index(void)
+{
+    ULONG64 luid = 0; DWORD idx = 0;
+    if (ConvertInterfaceAliasToLuid(L"lo", (NET_LUID *)&luid) == NO_ERROR) ConvertInterfaceLuidToIndex((NET_LUID *)&luid, &idx);
+    return idx;
+}
+static void if_tables(void)
+{
+    DWORD lo = loopback_index();
+    CHECK(lo != 0);
+    ULONG size = 0;
+    CHECK(GetIfTable(NULL, &size, FALSE) == ERROR_INSUFFICIENT_BUFFER && size >= sizeof(DWORD) + sizeof(MIB_IFROW));
+    CHECK(GetIfTable(NULL, NULL, FALSE) == ERROR_INVALID_PARAMETER);
+    MIB_IFTABLE *t = (MIB_IFTABLE *)malloc(size);
+    CHECK(GetIfTable(t, &size, TRUE) == NO_ERROR);
+    int seen = 0;
+    for (DWORD i = 0; i < t->dwNumEntries; i++) {
+        if (i) CHECK(t->table[i - 1].dwIndex < t->table[i].dwIndex);   /* sorted */
+        if (t->table[i].dwIndex == lo) {
+            seen = 1;
+            CHECK(t->table[i].dwType == MIB_IF_TYPE_LOOPBACK && t->table[i].dwOperStatus == IF_OPER_STATUS_OPERATIONAL && t->table[i].dwAdminStatus == 1);
+            CHECK(!wcsncmp(t->table[i].wszName, L"\\DEVICE\\TCPIP_{", 15));
+            ULONG idx = 0;
+            CHECK(GetAdapterIndex(t->table[i].wszName, &idx) == NO_ERROR && idx == lo);
+        }
+    }
+    CHECK(seen);
+    free(t);
+    MIB_IFROW row = { 0 }; row.dwIndex = lo;
+    CHECK(GetIfEntry(&row) == NO_ERROR && row.dwType == MIB_IF_TYPE_LOOPBACK && row.dwMtu > 0 && row.dwDescrLen == 3 && !memcmp(row.bDescr, "lo", 3));
+    row.dwIndex = 0x7FFFFFF0;
+    CHECK(GetIfEntry(&row) == ERROR_INVALID_DATA);
+    CHECK(GetIfEntry(NULL) == ERROR_INVALID_PARAMETER);
+    ULONG idx = 7;
+    CHECK(GetAdapterIndex((LPWSTR)L"\\DEVICE\\TCPIP_{00000000-0000-0000-0000-000000000000}", &idx) == ERROR_INVALID_PARAMETER);
+    CHECK(GetFriendlyIfIndex(lo) == lo);
+    /* MIB-II tables */
+    MIB_UNICASTIPADDRESS_TABLE *ut = NULL;
+    CHECK(GetUnicastIpAddressTable(AF_UNSPEC, &ut) == NO_ERROR && ut);
+    int lo4 = 0;
+    for (ULONG i = 0; ut && i < ut->NumEntries; i++) {
+        MIB_UNICASTIPADDRESS_ROW *r = &ut->Table[i];
+        if (r->Address.si_family == AF_INET && r->Address.Ipv4.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+            lo4 = 1;
+            CHECK(r->InterfaceIndex == lo && r->OnLinkPrefixLength == 8 && r->DadState == IpDadStatePreferred && r->ValidLifetime == 0xFFFFFFFF);
+            MIB_UNICASTIPADDRESS_ROW q = { 0 }; q.Address = r->Address; q.InterfaceIndex = lo;
+            CHECK(GetUnicastIpAddressEntry(&q) == NO_ERROR && q.InterfaceLuid.Value == r->InterfaceLuid.Value && q.OnLinkPrefixLength == 8);
+            q.Address.Ipv4.sin_addr.s_addr = htonl(0x7F000063);   /* 127.0.0.99: not configured */
+            CHECK(GetUnicastIpAddressEntry(&q) == ERROR_NOT_FOUND);
+        }
+    }
+    CHECK(lo4);
+    FreeMibTable(ut);
+    CHECK(GetUnicastIpAddressTable(AF_INET, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(GetUnicastIpAddressTable(1234, (PMIB_UNICASTIPADDRESS_TABLE *)&ut) == ERROR_INVALID_PARAMETER);
+    MIB_ANYCASTIPADDRESS_TABLE *at = NULL;
+    CHECK(GetAnycastIpAddressTable(AF_UNSPEC, &at) == NO_ERROR && at);
+    FreeMibTable(at);
+    MIB_IPINTERFACE_TABLE *it = NULL;
+    CHECK(GetIpInterfaceTable(AF_INET, &it) == NO_ERROR && it);
+    seen = 0;
+    for (ULONG i = 0; it && i < it->NumEntries; i++)
+        if (it->Table[i].InterfaceIndex == lo) { seen = 1; CHECK(it->Table[i].Family == AF_INET && it->Table[i].Connected && it->Table[i].NlMtu > 0); }
+    CHECK(seen);
+    FreeMibTable(it);
+    MIB_IPINTERFACE_ROW ir = { 0 }; ir.Family = AF_INET; ir.InterfaceIndex = lo;
+    CHECK(GetIpInterfaceEntry(&ir) == NO_ERROR && ir.InterfaceLuid.Value != 0 && ir.Metric > 0);
+    ir.Family = 1234;
+    CHECK(GetIpInterfaceEntry(&ir) == ERROR_INVALID_PARAMETER);
+    ir.Family = AF_INET; ir.InterfaceLuid.Value = 0; ir.InterfaceIndex = 0x7FFFFFF0;
+    CHECK(GetIpInterfaceEntry(&ir) == ERROR_NOT_FOUND);
+}
+
+static void route_tables(void)
+{
+    DWORD lo = loopback_index();
+    /* GetBestRoute to the loopback address leaves through lo */
+    MIB_IPFORWARDROW br;
+    CHECK(GetBestRoute(htonl(INADDR_LOOPBACK), 0, &br) == NO_ERROR && br.dwForwardIfIndex == lo);
+    CHECK(GetBestRoute(htonl(INADDR_LOOPBACK), 0, NULL) == ERROR_INVALID_PARAMETER);
+    ULONG size = 0;
+    DWORD r = GetIpForwardTable(NULL, &size, FALSE);
+    CHECK(r == ERROR_INSUFFICIENT_BUFFER && size >= sizeof(DWORD));
+    MIB_IPFORWARDTABLE *ft = (MIB_IPFORWARDTABLE *)malloc(size + 1024); size += 1024;
+    CHECK(GetIpForwardTable(ft, &size, TRUE) == NO_ERROR);
+    for (DWORD i = 1; i < ft->dwNumEntries; i++) CHECK(ntohl(ft->table[i - 1].dwForwardDest) <= ntohl(ft->table[i].dwForwardDest));
+    free(ft);
+    CHECK(GetIpForwardTable(NULL, NULL, FALSE) == ERROR_INVALID_PARAMETER);
+    MIB_IPFORWARD_TABLE2 *f2 = NULL;
+    CHECK(GetIpForwardTable2(AF_INET, &f2) == NO_ERROR && f2);
+    int lo_route = 0;
+    for (ULONG i = 0; f2 && i < f2->NumEntries; i++)
+        if (f2->Table[i].InterfaceIndex == lo && f2->Table[i].DestinationPrefix.Prefix.si_family == AF_INET) lo_route = 1;
+    CHECK(lo_route);   /* the local table's 127.0.0.0/8 */
+    FreeMibTable(f2);
+    CHECK(GetIpForwardTable2(AF_INET, NULL) == ERROR_INVALID_PARAMETER);
+    MIB_IPNET_TABLE2 *n2 = NULL;
+    CHECK(GetIpNetTable2(AF_UNSPEC, &n2) == NO_ERROR && n2);
+    FreeMibTable(n2);
+    size = 0;
+    r = GetIpNetTable(NULL, &size, FALSE);
+    CHECK(r == ERROR_INSUFFICIENT_BUFFER || r == ERROR_NO_DATA);
+    /* AllocateAndGet*FromStack (not in the 32-bit import library) */
+    HMODULE ip = GetModuleHandleA("iphlpapi.dll");
+    DWORD (WINAPI *AllocateAndGetIfTableFromStack)(PMIB_IFTABLE *, BOOL, HANDLE, DWORD) = (void *)GetProcAddress(ip, "AllocateAndGetIfTableFromStack");
+    DWORD (WINAPI *AllocateAndGetTcpTableFromStack)(PMIB_TCPTABLE *, BOOL, HANDLE, DWORD) = (void *)GetProcAddress(ip, "AllocateAndGetTcpTableFromStack");
+    CHECK(AllocateAndGetIfTableFromStack && AllocateAndGetTcpTableFromStack);
+    if (!AllocateAndGetIfTableFromStack || !AllocateAndGetTcpTableFromStack) return;
+    MIB_IFTABLE *ht = NULL;
+    CHECK(AllocateAndGetIfTableFromStack(&ht, TRUE, GetProcessHeap(), 0) == NO_ERROR && ht && ht->dwNumEntries > 0);
+    if (ht) HeapFree(GetProcessHeap(), 0, ht);
+    MIB_TCPTABLE *tt = NULL;
+    CHECK(AllocateAndGetTcpTableFromStack(&tt, FALSE, GetProcessHeap(), 0) == NO_ERROR && tt);
+    if (tt) HeapFree(GetProcessHeap(), 0, tt);
+    CHECK(AllocateAndGetIfTableFromStack(NULL, TRUE, GetProcessHeap(), 0) == ERROR_INVALID_PARAMETER);
+}
+
+static void statistics(void)
+{
+    MIB_IPSTATS ip;
+    CHECK(GetIpStatistics(&ip) == NO_ERROR && ip.dwDefaultTTL > 0 && ip.dwNumIf > 0 && ip.dwNumAddr > 0 && ip.dwInReceives > 0);
+    CHECK(GetIpStatisticsEx(&ip, AF_INET6) == NO_ERROR && ip.dwNumIf > 0);
+    CHECK(GetIpStatistics(NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(GetIpStatisticsEx(&ip, 1234) == ERROR_INVALID_PARAMETER);
+    /* a connection shows up in the TCP counters */
+    MIB_TCPSTATS before, after;
+    CHECK(GetTcpStatistics(&before) == NO_ERROR);
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(l, (struct sockaddr *)&a, sizeof a); int al = sizeof a; getsockname(l, (struct sockaddr *)&a, &al); listen(l, 1);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, 0); connect(c, (struct sockaddr *)&a, sizeof a);
+    SOCKET s = accept(l, NULL, NULL);
+    CHECK(GetTcpStatisticsEx(&after, AF_INET) == NO_ERROR && after.dwActiveOpens > before.dwActiveOpens && after.dwCurrEstab >= 2 && after.dwNumConns >= 3);
+    CHECK(GetTcpStatisticsEx(NULL, AF_INET) == ERROR_INVALID_PARAMETER);
+    MIB_UDPSTATS us;
+    CHECK(GetUdpStatistics(&us) == NO_ERROR && GetUdpStatisticsEx(&us, AF_INET6) == NO_ERROR && GetUdpStatisticsEx(&us, 99) == ERROR_INVALID_PARAMETER);
+    MIB_ICMP icmp; MIB_ICMP_EX icmpx;
+    CHECK(GetIcmpStatistics(&icmp) == NO_ERROR && GetIcmpStatisticsEx(&icmpx, AF_INET) == NO_ERROR && GetIcmpStatisticsEx(&icmpx, AF_INET6) == NO_ERROR);
+    CHECK(GetIcmpStatistics(NULL) == ERROR_INVALID_PARAMETER);
+    /* connection tables of the other row kinds */
+    DWORD pid = GetCurrentProcessId(), sz = 0;
+    CHECK(GetTcpTable2(NULL, &sz, TRUE) == ERROR_INSUFFICIENT_BUFFER);
+    MIB_TCPTABLE2 *t2 = (MIB_TCPTABLE2 *)malloc(sz + 4096); sz += 4096;
+    CHECK(GetTcpTable2(t2, &sz, TRUE) == NO_ERROR);
+    int mine = 0;
+    for (DWORD i = 0; i < t2->dwNumEntries; i++) if (t2->table[i].dwLocalPort == (DWORD)a.sin_port && t2->table[i].dwOwningPid == pid) mine++;
+    CHECK(mine == 2);   /* the listener and the accepted connection */
+    /* the owner module of our listener: this executable */
+    MIB_TCPTABLE_OWNER_MODULE *om = NULL; sz = 0;
+    GetExtendedTcpTable(NULL, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_MODULE_LISTENER, 0);
+    om = (MIB_TCPTABLE_OWNER_MODULE *)malloc(sz + 4096); sz += 4096;
+    if (GetExtendedTcpTable(om, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_MODULE_LISTENER, 0) == NO_ERROR) {
+        for (DWORD i = 0; i < om->dwNumEntries; i++) if (om->table[i].dwLocalPort == (DWORD)a.sin_port) {
+            char buf[2048]; DWORD bl = sizeof buf;
+            CHECK(GetOwnerModuleFromTcpEntry(&om->table[i], TCPIP_OWNER_MODULE_INFO_BASIC, buf, &bl) == NO_ERROR);
+            TCPIP_OWNER_MODULE_BASIC_INFO *bi = (TCPIP_OWNER_MODULE_BASIC_INFO *)buf;
+            CHECK(bi->pModuleName && !_wcsicmp(bi->pModuleName, L"iphlpapi.exe"));
+            bl = 8;
+            CHECK(GetOwnerModuleFromTcpEntry(&om->table[i], TCPIP_OWNER_MODULE_INFO_BASIC, buf, &bl) == ERROR_INSUFFICIENT_BUFFER && bl > 8);
+        }
+    }
+    free(om);
+    sz = 0;
+    CHECK(GetTcp6Table(NULL, &sz, FALSE) == ERROR_INSUFFICIENT_BUFFER && GetTcp6Table2(NULL, &sz, FALSE) == ERROR_INSUFFICIENT_BUFFER && GetUdp6Table(NULL, &sz, FALSE) == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(GetTcp6Table(NULL, NULL, FALSE) == ERROR_INVALID_PARAMETER);
+    free(t2);
+    closesocket(s); closesocket(c); closesocket(l);
+}
+
+static void conversions(void)
+{
+    ULONG m = 0;
+    CHECK(ConvertLengthToIpv4Mask(24, &m) == NO_ERROR && m == htonl(0xFFFFFF00));
+    CHECK(ConvertLengthToIpv4Mask(0, &m) == NO_ERROR && m == 0);
+    CHECK(ConvertLengthToIpv4Mask(33, &m) == ERROR_INVALID_PARAMETER && m == INADDR_NONE);
+    NET_LUID luid;
+    CHECK(ConvertInterfaceAliasToLuid(L"lo", &luid) == NO_ERROR && luid.Info.IfType == IF_TYPE_SOFTWARE_LOOPBACK);
+    WCHAR alias[64];
+    CHECK(ConvertInterfaceLuidToAlias(&luid, alias, 64) == NO_ERROR && !wcscmp(alias, L"lo"));
+    CHECK(ConvertInterfaceLuidToAlias(&luid, alias, 2) == ERROR_NOT_ENOUGH_MEMORY);
+    CHECK(ConvertInterfaceAliasToLuid(L"no such interface", &luid) == ERROR_INVALID_PARAMETER);
+    GUID g = { 0x12345678, 0x9abc, 0xdef0, { 1, 2, 3, 4, 5, 6, 7, 8 } }, g2;
+    WCHAR gs[39]; char ga[39];
+    CHECK(ConvertGuidToStringW(&g, gs, 39) == NO_ERROR && !wcscmp(gs, L"{12345678-9ABC-DEF0-0102-030405060708}"));
+    CHECK(ConvertGuidToStringA(&g, ga, 39) == NO_ERROR && !strcmp(ga, "{12345678-9ABC-DEF0-0102-030405060708}"));
+    CHECK(ConvertGuidToStringW(&g, gs, 38) == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(ConvertStringToGuidW(gs, &g2) == NO_ERROR && IsEqualGUID(&g, &g2));
+    CHECK(ConvertStringToGuidW(L"{1234}", &g2) == ERROR_INVALID_PARAMETER);
+    /* ParseNetworkString */
+    NET_ADDRESS_INFO ni; USHORT port; BYTE prefix;
+    CHECK(ParseNetworkString(L"192.168.1.2:8080", NET_STRING_IPV4_SERVICE, &ni, &port, &prefix) == NO_ERROR && ni.Format == NET_ADDRESS_IPV4 && port == 8080 && ni.Ipv4Address.sin_port == htons(8080));
+    CHECK(ParseNetworkString(L"192.168.1.2:8080", NET_STRING_IPV4_ADDRESS, &ni, &port, &prefix) == ERROR_INVALID_PARAMETER);
+    CHECK(ParseNetworkString(L"10.0.0.0/8", NET_STRING_IPV4_NETWORK, &ni, &port, &prefix) == NO_ERROR && prefix == 8);
+    CHECK(ParseNetworkString(L"[fe80::1%2]:443", NET_STRING_IPV6_SERVICE, &ni, &port, &prefix) == NO_ERROR && ni.Format == NET_ADDRESS_IPV6 && port == 443 && ni.Ipv6Address.sin6_scope_id == 2);
+    CHECK(ParseNetworkString(L"[fe80::1%2]:443", NET_STRING_IPV6_SERVICE_NO_SCOPE, &ni, &port, &prefix) == ERROR_INVALID_PARAMETER);
+    CHECK(ParseNetworkString(L"example.com:80", NET_STRING_NAMED_SERVICE, &ni, &port, &prefix) == NO_ERROR && ni.Format == NET_ADDRESS_DNS_NAME && !wcscmp(ni.NamedAddress.Address, L"example.com") && !wcscmp(ni.NamedAddress.Port, L"80"));
+    CHECK(ParseNetworkString(L"not a host!", NET_STRING_ANY_ADDRESS, &ni, &port, &prefix) == ERROR_INVALID_PARAMETER);
+    CHECK(ParseNetworkString(NULL, NET_STRING_ANY_ADDRESS, &ni, &port, &prefix) == ERROR_INVALID_PARAMETER);
+    /* CreateSortedAddressPairs: ::1 gets ::1 as its source */
+    SOCKADDR_IN6 dst[1] = { { 0 } }; dst[0].sin6_family = AF_INET6; dst[0].sin6_addr = in6addr_loopback;
+    PSOCKADDR_IN6_PAIR pairs = NULL; ULONG n = 0;
+    if (CreateSortedAddressPairs(NULL, 0, dst, 1, 0, &pairs, &n) == NO_ERROR) {
+        CHECK(n == 1 && pairs[0].DestinationAddress->sin6_addr.s6_addr[15] == 1 && pairs[0].SourceAddress->sin6_addr.s6_addr[15] == 1);
+        FreeMibTable(pairs);
+    } else CHECK(!"CreateSortedAddressPairs");
+    CHECK(CreateSortedAddressPairs(NULL, 0, NULL, 1, 0, &pairs, &n) == ERROR_INVALID_PARAMETER);
+    /* adapters */
+    DWORD lo = loopback_index();
+    ULONG sz = 0;
+    CHECK(GetPerAdapterInfo(lo, NULL, &sz) == ERROR_NO_DATA);   /* loopback */
+    CHECK(GetPerAdapterInfo(0x7FFFFFF0, NULL, &sz) == ERROR_INVALID_PARAMETER);
+    IP_UNIDIRECTIONAL_ADAPTER_ADDRESS ua; sz = sizeof ua;
+    CHECK(GetUniDirectionalAdapterInfo(&ua, &sz) == NO_ERROR && ua.NumAdapters == 0);
+    CHECK(GetCurrentThreadCompartmentId() == 1 && SetCurrentThreadCompartmentId(1) == NO_ERROR && SetCurrentThreadCompartmentId(5) == ERROR_INVALID_PARAMETER);
+    /* configuration changes need administrator rights */
+    MIB_IPFORWARDROW fr = { 0 };
+    CHECK(CreateIpForwardEntry(&fr) == ERROR_ACCESS_DENIED && CreateIpForwardEntry(NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(SetIpTTL(64) == ERROR_ACCESS_DENIED);
+}
+
+/* ICMP echo over loopback */
+static int apc_calls;
+static void NTAPI on_echo(PVOID ctx, PIO_STATUS_BLOCK iosb, ULONG reserved) { (void)iosb; (void)reserved; if (ctx == (PVOID)0x1234) apc_calls++; }
+static void icmp(void)
+{
+    HANDLE h = IcmpCreateFile();
+    CHECK(h != INVALID_HANDLE_VALUE);
+    char req[] = "titania ping", reply[sizeof(ICMP_ECHO_REPLY) + sizeof req + 64];
+    DWORD n = IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 2000);
+    if (!n && GetLastError() == IP_GENERAL_FAILURE) printf("icmp: no ICMP sockets here (net.ipv4.ping_group_range), skipped\n");
+    else {
+        ICMP_ECHO_REPLY *r = (ICMP_ECHO_REPLY *)reply;
+        CHECK(n == 1 && r->Status == IP_SUCCESS && r->Address == htonl(INADDR_LOOPBACK) && r->DataSize == sizeof req && !memcmp(r->Data, req, sizeof req));
+        CHECK(r->Options.Ttl > 0);
+        CHECK(IcmpParseReplies(reply, sizeof reply) == 1);
+        /* asynchronous, with an event and with an APC */
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        memset(reply, 0, sizeof reply);
+        CHECK(IcmpSendEcho2(h, ev, NULL, NULL, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 2000) == 0 && GetLastError() == ERROR_IO_PENDING);
+        CHECK(WaitForSingleObject(ev, 3000) == WAIT_OBJECT_0 && ((ICMP_ECHO_REPLY *)reply)->Status == IP_SUCCESS);
+        CHECK(IcmpSendEcho2(h, NULL, (FARPROC)on_echo, (PVOID)0x1234, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 2000) == 0 && GetLastError() == ERROR_IO_PENDING);
+        CHECK(SleepEx(3000, TRUE) == WAIT_IO_COMPLETION && apc_calls == 1);
+        CloseHandle(ev);
+        /* IPv6 */
+        HANDLE h6 = Icmp6CreateFile();
+        SOCKADDR_IN6 src = { 0 }, dst = { 0 }; src.sin6_family = dst.sin6_family = AF_INET6; dst.sin6_addr = in6addr_loopback;
+        char r6[sizeof(ICMPV6_ECHO_REPLY) + sizeof req + 64];
+        n = Icmp6SendEcho2(h6, NULL, NULL, NULL, &src, &dst, req, sizeof req, NULL, r6, sizeof r6, 2000);
+        CHECK(n == 1 && ((ICMPV6_ECHO_REPLY *)r6)->Status == IP_SUCCESS && Icmp6ParseReplies(r6, sizeof r6) == 1);
+        CHECK(IcmpCloseHandle(h6));
+        ULONG hops = 0, rtt = 0;
+        CHECK(GetRTTAndHopCount(htonl(INADDR_LOOPBACK), &hops, 30, &rtt) && hops == 1);
+    }
+    /* failing cases */
+    CHECK(IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, 8, 1000) == 0 && GetLastError() == IP_BUF_TOO_SMALL);
+    CHECK(IcmpSendEcho(INVALID_HANDLE_VALUE, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 1000) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(IcmpCloseHandle(h));
+    CHECK(!IcmpCloseHandle(INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
 }
 
 int main(void)
@@ -218,6 +488,11 @@ int main(void)
         closesocket(l6); closesocket(as); closesocket(cs); closesocket(ls); closesocket(us);
     }
 
+    if_tables();
+    route_tables();
+    statistics();
+    conversions();
+    icmp();
     WSACleanup();
     if (!fails) printf("IPHLPAPI OK\n");
     return fails;
