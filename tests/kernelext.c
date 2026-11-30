@@ -428,6 +428,11 @@ static void test_nls(void)
         /* regression: non-ASCII letters had no C1_ALPHA/C1_LOWER (iswalpha in the C locale) and CT_CTYPE2/3 returned zeros */
         CHECK(GetStringTypeW(CT_CTYPE1, L"\x00e9\x00c9\x0661 \t", 5, ty) && ty[0] == (C1_LOWER | C1_ALPHA | C1_DEFINED) && ty[1] == (C1_UPPER | C1_ALPHA | C1_DEFINED)
               && (ty[2] & C1_DIGIT) && ty[3] == (C1_SPACE | C1_BLANK | C1_DEFINED) && ty[4] == (C1_CNTRL | C1_SPACE | C1_BLANK | C1_DEFINED));
+        /* bugs (Wine's locale test, Windows-verified): titlecase is upper and lower; format characters are
+         * controls; symbols outside Latin-1 are only defined; superscript digits are digits; Thai marks alpha */
+        CHECK(GetStringTypeW(CT_CTYPE1, L"\x01c5\x200d\x20ac\x00b2\x0e48\x2b0\x2071\x00d7", 8, ty) && ty[0] == (C1_UPPER | C1_LOWER | C1_ALPHA | C1_DEFINED)
+              && ty[1] == (C1_CNTRL | C1_DEFINED) && ty[2] == C1_DEFINED && (ty[3] & C1_DIGIT) && ty[4] == (C1_ALPHA | C1_DEFINED)
+              && ty[5] == (C1_ALPHA | C1_DEFINED) && (ty[6] & C1_LOWER) && (ty[7] & C1_PUNCT));
         CHECK(GetStringTypeW(CT_CTYPE2, L"a\x05d0" L"1 ", 4, ty) && ty[0] == C2_LEFTTORIGHT && ty[1] == C2_RIGHTTOLEFT && ty[2] == C2_EUROPENUMBER && ty[3] == C2_WHITESPACE);
         CHECK(GetStringTypeW(CT_CTYPE3, L"\x30a2\x3042\x0301\x4e00\xff21", 5, ty) && (ty[0] & C3_KATAKANA) && (ty[1] & C3_HIRAGANA) && (ty[2] & C3_NONSPACING)
               && (ty[3] & C3_IDEOGRAPH) && (ty[4] & C3_FULLWIDTH) && (ty[4] & C3_ALPHA));

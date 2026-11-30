@@ -1548,20 +1548,29 @@ static WINAPI BOOL tt_EnumSystemLocalesEx(LOCALE_ENUMPROCEX_ proc, DWORD flags, 
 
 /* GetStringType: CT_CTYPE1 (C1_*), CT_CTYPE2 (bidi classes), CT_CTYPE3 (C3_*) from the Unicode data,
  * independent of the locale as on Windows */
+/* CT_CTYPE1 as Windows (Wine's locale test, Windows-verified): titlecase letters are upper and lower,
+ * Lowercase-property modifiers (U+2071, U+207F) lower; format characters (Cf) are controls; symbols are
+ * punctuation only in Latin-1 (where every graphic non-alphanumeric is, U+00BE and U+00D7 too) -- elsewhere
+ * they and marks are just defined; the superscript digits are digits. (Bugs: Lt lacked C1_LOWER, Cf was not a
+ * control, every symbol was punctuation, superscripts were not digits.) */
 static WORD ctype1(UChar32 c)
 {
     WORD t = 0;
     int8_t cat = u_charType(c);
     if (u_isupper(c) || cat == U_TITLECASE_LETTER) t |= 0x001;
-    if (u_islower(c)) t |= 0x002;
-    if (u_isdigit(c)) t |= 0x004;
-    if (u_isspace(c) || (c >= 0x09 && c <= 0x0D)) t |= 0x008;
-    if ((cat >= U_DASH_PUNCTUATION && cat <= U_OTHER_SYMBOL) || cat == U_INITIAL_PUNCTUATION || cat == U_FINAL_PUNCTUATION || cat == U_CONNECTOR_PUNCTUATION) t |= 0x010;
-    if (cat == U_CONTROL_CHAR) t |= 0x020;
-    if (u_isblank(c)) t |= 0x040;
+    if (cat == U_LOWERCASE_LETTER || cat == U_TITLECASE_LETTER || (cat == U_MODIFIER_LETTER && c >= 0x2070 && c <= 0x209F && u_hasBinaryProperty(c, UCHAR_LOWERCASE))) t |= 0x002;
+    if (u_isdigit(c) || c == 0xB2 || c == 0xB3 || c == 0xB9) t |= 0x004;
+    if (u_isspace(c) || (c >= 0x09 && c <= 0x0D) || c == 0x85) t |= 0x008;
+    bool punct_cat = cat == U_DASH_PUNCTUATION || cat == U_START_PUNCTUATION || cat == U_END_PUNCTUATION || cat == U_OTHER_PUNCTUATION ||
+                     cat == U_INITIAL_PUNCTUATION || cat == U_FINAL_PUNCTUATION || cat == U_CONNECTOR_PUNCTUATION;
+    bool symbol = cat == U_MATH_SYMBOL || cat == U_CURRENCY_SYMBOL || cat == U_MODIFIER_SYMBOL || cat == U_OTHER_SYMBOL;
+    if (punct_cat || (c < 0x100 && (symbol || cat == U_OTHER_NUMBER || cat == U_FORMAT_CHAR) && !(t & 0x004))) t |= 0x010;
+    if (cat == U_CONTROL_CHAR || cat == U_FORMAT_CHAR) t |= 0x020;
+    if (u_isblank(c) || c == 0xFEFF) t |= 0x040;
     if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || (c >= 0xFF10 && c <= 0xFF19) || (c >= 0xFF21 && c <= 0xFF26) || (c >= 0xFF41 && c <= 0xFF46)) t |= 0x080;
-    if (u_hasBinaryProperty(c, UCHAR_ALPHABETIC) && !(t & 0x004)) t |= 0x100;
-    if (u_isdefined(c)) t |= 0x200;
+    bool mark = cat == U_COMBINING_SPACING_MARK || cat == U_ENCLOSING_MARK || cat == U_NON_SPACING_MARK;
+    if ((u_hasBinaryProperty(c, UCHAR_ALPHABETIC) && !(t & 0x004) && !mark) || (mark && ((c >= 0x0E00 && c <= 0x0E7F) || (c >= 0x1800 && c <= 0x18AF)))) t |= 0x100;
+    if (u_isdefined(c) && cat != U_UNASSIGNED && cat != U_PRIVATE_USE_CHAR && !(c >= 0xFFF8 && c <= 0xFFFF && c != 0xFFF9 && c != 0xFFFA && c != 0xFFFB && c != 0xFFFC && c != 0xFFFD)) t |= 0x200;
     return t;
 }
 static WORD ctype2(UChar32 c)
