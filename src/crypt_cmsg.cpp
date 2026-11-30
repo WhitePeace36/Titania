@@ -274,12 +274,14 @@ EVP_CIPHER_CTX *cipher_start(const content_cipher &c, const bytes &key, const by
 }
 bool cipher_run(EVP_CIPHER_CTX *x, const BYTE *d, size_t n, bytes &out)
 {
-    if (!n) return true;
-    size_t at = out.size();
-    out.resize(at + n + 32);
-    int l = 0;
-    if (EVP_CipherUpdate(x, out.data() + at, &l, d, (int)n) != 1) { out.resize(at); return false; }
-    out.resize(at + (size_t)l);
+    while (n) {   /* in pieces: EVP takes int lengths, and out grows by what each piece gives */
+        size_t k = std::min(n, (size_t)1 << 20), at = out.size();
+        out.resize(at + k + 32);
+        int l = 0;
+        if (EVP_CipherUpdate(x, out.data() + at, &l, d, (int)k) != 1) { out.resize(at); return false; }
+        out.resize(at + (size_t)l);
+        d += k; n -= k;
+    }
     return true;
 }
 bool cipher_end(EVP_CIPHER_CTX *x, bytes &out)
@@ -762,7 +764,8 @@ bool walk(msg_t *m, bool final)
         int h = ber_header(p, avail, &tag, &hl, &len, &indef, &err);
         if (h < 0) return fail(err);
         if (!h) break;
-        if (!f.indef && f.r != R_TOP && hl + len > f.left && !indef) return fail(E_ASN1_CORRUPT);
+        /* lengths up to 2^32 - 1: compared without adding (32-bit size_t) */
+        if (!f.indef && f.r != R_TOP && !indef && (hl > f.left || len > f.left - hl)) return fail(E_ASN1_CORRUPT);
         role r = R_TOP;
         char kind = child_kind(m, f.r, f.index, tag, &r);
         if (kind == 'x') {
@@ -774,7 +777,7 @@ bool walk(msg_t *m, bool final)
             if (indef) {
                 if (!der_read(p, avail, t, &err)) { if (err == E_ASN1_EOD) break; return fail(err); }
             } else {
-                if (hl + len > avail) break;
+                if (len > avail - hl) break;
                 t.start = p; t.tag = tag; t.v = p + hl; t.len = len; t.total = hl + len;
             }
             unsigned idx = f.index;
@@ -794,6 +797,7 @@ bool walk(msg_t *m, bool final)
         }
         if (r == R_ENCAP) m->encap_start = m->abs - hl;
         if (r == R_CI) m->had_ci = true;
+        if (m->stack.size() > 32) return fail(E_ASN1_CORRUPT);   /* chunks in chunks in chunks...: no unbounded nesting */
         m->stack.push_back(frame{ r, indef, len, 0 });
     }
     /* drop what was consumed (streamed messages need not stay in memory) */
@@ -1373,8 +1377,12 @@ static WINAPI BOOL tt_CryptMsgClose(void *h)
         if (ncrypt_is_key(p)) api<LONG (WINAPI *)(ULONG_PTR)>("ncrypt", "NCryptFreeObject")(p);
         else if (capi_is_prov(p)) api<rel_t>("advapi32", "CryptReleaseContext")(p, 0);
     };
-    release(m->release_prov);
-    for (ULONG_PTR p : m->release_provs) release(p);
+    /* each handle once (bug guard: signers sharing a provider would release it twice) */
+    std::vector<ULONG_PTR> rel(m->release_provs);
+    if (m->release_prov) rel.push_back(m->release_prov);
+    std::sort(rel.begin(), rel.end());
+    rel.erase(std::unique(rel.begin(), rel.end()), rel.end());
+    for (ULONG_PTR p : rel) release(p);
     m->magic = 0;
     delete m;
     return TRUE;
@@ -1735,9 +1743,18 @@ bool decrypt_with(msg_t *m, ULONG_PTR prov, DWORD spec, const algid_t &kalg, con
     m->cx = x; m->cc = cc;
     m->decrypted = true; m->recipient_index = index;
     m->content.clear();
-    bytes enc; enc.swap(m->encrypted);
-    if (!enc.empty() && !content_in(m, enc.data(), enc.size())) { m->decrypted = false; return FALSE; }
-    if (m->content_ended || (!m->streamed && m->done && !(m->flags & F_DETACHED))) { m->content_ended = false; if (!content_end(m)) { m->decrypted = false; return FALSE; } }
+    bool was_ended = m->content_ended, ended = was_ended || (!m->streamed && m->done && !(m->flags & F_DETACHED));
+    bool okc = m->encrypted.empty() || content_in(m, m->encrypted.data(), m->encrypted.size());
+    if (okc && ended) { m->content_ended = false; okc = content_end(m); }
+    if (!okc) {   /* a wrong key (bad padding): the message stays as it was, the right key can still come */
+        DWORD e = tt_get_last_error();
+        if (m->cx) { EVP_CIPHER_CTX_free(m->cx); m->cx = nullptr; }
+        OPENSSL_cleanse(m->content.data(), m->content.size()); m->content.clear();
+        m->decrypted = false; m->content_ended = was_ended;
+        tt_set_last_error(e);
+        return FALSE;
+    }
+    m->encrypted.clear();
     return TRUE;
 }
 /* CMSG_CTRL_ADD_SIGNER: a new signer over the decoded content */

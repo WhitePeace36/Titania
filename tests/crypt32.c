@@ -2346,6 +2346,24 @@ static void test_cmsg_enveloped(PCCERT_CONTEXT leaf)
     dp.cbSize = sizeof dp;
     CHECK(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp));   /* a failed attempt does not spoil the message */
     CryptMsgClose(h);
+    /* bug: a content key of the right size but wrong (another message's) failed the padding check and lost the
+     * ciphertext, so the right key could no longer decrypt */
+    static BYTE msg2[8192]; DWORD ml2 = sizeof msg2;
+    HCRYPTMSG h2 = envelope(szOID_NIST_AES128_CBC, NULL, 1, rec, (const BYTE *)"other content", 13, msg2, &ml2);
+    ml = sizeof msg;
+    h = envelope(szOID_NIST_AES128_CBC, NULL, 1, rec, (const BYTE *)"secret content", 14, msg, &ml);
+    l = sizeof buf;
+    CHECK(h && h2 && CryptMsgGetParam(h2, CMSG_CMS_RECIPIENT_INFO_PARAM, 0, buf, &l));
+    if (h && h2) {
+        CMSG_CTRL_KEY_TRANS_DECRYPT_PARA wk = { sizeof wk, kh, spec, ((CMSG_CMS_RECIPIENT_INFO *)buf)->pKeyTrans, 0 };
+        if (!CryptMsgControl(h, 0, CMSG_CTRL_KEY_TRANS_DECRYPT, &wk)) {   /* (garbage with valid padding: 1 in ~256, then nothing to check) */
+            CHECK(GetLastError() == NTE_BAD_DATA);
+            CHECK(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp));
+            static BYTE pt[64]; DWORD ptl = sizeof pt;
+            CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, pt, &ptl) && ptl == 14 && memeq(pt, "secret content", 14));
+        }
+    }
+    CryptMsgClose(h); CryptMsgClose(h2);
     CryptDestroyKey(ok_); CryptReleaseContext(other, 0);
     /* empty content: one block of padding */
     ml = sizeof msg;
@@ -2685,6 +2703,33 @@ static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     CHECKERR(CryptMsgUpdate(h, data_msg + 15, 3, TRUE), CRYPT_E_ASN1_BADTAG);
     CHECK(param_dword(h, CMSG_TYPE_PARAM) == CMSG_SIGNED);
     CryptMsgClose(h);
+    /* hostile input: nesting beyond reason, lengths near 2^32 (bug guards: quadratic walking, 32-bit size wrap) */
+    static BYTE nest[2 + 11 + 2 + 200];
+    memcpy(nest, "\x30\x80\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01\xa0\x80", 15);
+    for (int i = 15; i + 1 < (int)sizeof nest; i += 2) { nest[i] = 0x24; nest[i + 1] = 0x80; }
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+    CHECKERR(CryptMsgUpdate(h, nest, sizeof nest, TRUE), CRYPT_E_ASN1_CORRUPT);
+    CryptMsgClose(h);
+    static const BYTE huge[] = { 0x30, 0x84, 0xff, 0xff, 0xff, 0xfe, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+                                 0xa0, 0x84, 0xff, 0xff, 0xff, 0xf0, 0x30, 0x84, 0xff, 0xff, 0xff, 0xe0, 0x02, 0x84, 0xff, 0xff, 0xff, 0xff };
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!CryptMsgUpdate(h, huge, sizeof huge, TRUE) && (GetLastError() == CRYPT_E_ASN1_CORRUPT || GetLastError() == CRYPT_E_ASN1_EOD));
+    CryptMsgClose(h);
+    /* CMSG_CRYPT_RELEASE_CONTEXT_FLAG with two signers on one provider: released once (bug guard: twice) */
+    HCRYPTPROV rp = 0; HCRYPTKEY rk = 0;
+    CHECK(CryptAcquireContextW(&rp, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) && CryptGenKey(rp, AT_SIGNATURE, 1024 << 16, &rk));
+    CryptDestroyKey(rk);
+    CHECK(CryptContextAddRef(rp, NULL, 0));   /* our own reference besides the message's */
+    CMSG_SIGNER_ENCODE_INFO two[2]; memset(two, 0, sizeof two);
+    for (int i = 0; i < 2; i++) { two[i].cbSize = sizeof two[i]; two[i].pCertInfo = leaf->pCertInfo; two[i].hCryptProv = rp; two[i].dwKeySpec = AT_SIGNATURE; two[i].HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256; }
+    CMSG_SIGNED_ENCODE_INFO tsi; memset(&tsi, 0, sizeof tsi); tsi.cbSize = sizeof tsi; tsi.cSigners = 2; tsi.rgSigners = two;
+    h = CryptMsgOpenToEncode(ENC, CMSG_CRYPT_RELEASE_CONTEXT_FLAG, CMSG_SIGNED, &tsi, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"r", 1, TRUE));
+    CryptMsgClose(h);
+    BYTE pb[64]; DWORD pbl = sizeof pb;
+    CHECK(CryptGetProvParam(rp, PP_NAME, pb, &pbl, 0));   /* still alive: one reference left */
+    CHECK(CryptReleaseContext(rp, 0));
     /* CryptMsgClose: NULL succeeds; CryptMsgDuplicate keeps the message alive */
     CHECK(CryptMsgClose(NULL));
     CHECK(CryptMsgDuplicate(NULL) == NULL);
