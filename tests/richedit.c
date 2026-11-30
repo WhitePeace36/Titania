@@ -10,6 +10,7 @@
 #include <string.h>
 #include <windows.h>
 #include <richedit.h>
+#include <psapi.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -384,6 +385,52 @@ static void test_streamin(void)
     h = make_a(0);
     CHECK(stream_in(h, SF_TEXT, "line1\r\nline2", 12, 0, &err) == 12);
     CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 5 && !strcmp(buf, "line1"));
+    DestroyWindow(h);
+}
+
+/* ---- hostile RTF: deep nesting */
+typedef struct { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, a, b, c, d, PagefileUsage, PeakPagefileUsage; } pmc_t;
+static SIZE_T cur_ws(void)
+{
+    pmc_t m = { sizeof m };
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m) ? m.WorkingSetSize : 0;
+}
+/* the largest working set seen while a call runs on the main thread */
+static volatile LONG ws_stop; static volatile SIZE_T ws_max;
+static DWORD WINAPI ws_sampler(void *arg) { (void)arg; while (!ws_stop) { SIZE_T v = cur_ws(); if (v > ws_max) ws_max = v; Sleep(1); } return 0; }
+static void test_rtf_hostile(void)
+{
+    HWND h = make_a(ML);
+    char buf[256];
+    DWORD err;
+    /* 8 million '{': past the nesting limit the reader keeps no state per level. Bug: it pushed the full
+     * character and paragraph format for every '{' (about 220 bytes per input byte, gigabytes here) */
+    const LONG n = 8 * 1024 * 1024;
+    char *deep = (char *)malloc((size_t)n * 2 + 64);
+    LONG len = 0;
+    len += sprintf(deep, "{\\rtf1 A");
+    memset(deep + len, '{', (size_t)n); len += n;
+    deep[len++] = 'B';
+    memset(deep + len, '}', (size_t)n); len += n;
+    len += sprintf(deep + len, "C}");
+    SIZE_T before = cur_ws();
+    ws_stop = 0; ws_max = before;
+    HANDLE t = CreateThread(NULL, 0, ws_sampler, NULL, 0, NULL);
+    stream_in(h, SF_RTF, deep, len, 0, &err);
+    ws_stop = 1; WaitForSingleObject(t, 5000); CloseHandle(t);
+    if (ws_max - before >= 256u << 20) printf("deep RTF: working set grew by %lu MB\n", (unsigned long)((ws_max - before) >> 20));
+    CHECK(ws_max - before < 256u << 20);
+    /* the text outside the too-deep part is read */
+    CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 2 && !strcmp(buf, "AC"));
+    free(deep);
+    /* nesting that stays reasonable keeps its text */
+    char mid[2200]; int k = sprintf(mid, "{\\rtf1 A");
+    for (int i = 0; i < 1000; i++) mid[k++] = '{';
+    mid[k++] = 'B';
+    for (int i = 0; i < 1000; i++) mid[k++] = '}';
+    k += sprintf(mid + k, "C}");
+    stream_in(h, SF_RTF, mid, k, 0, &err);
+    CHECK(SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf) == 3 && !strcmp(buf, "ABC"));
     DestroyWindow(h);
 }
 
@@ -982,6 +1029,7 @@ int main(void)
     test_textrange();
     test_streamin();
     test_rtf_formats();
+    test_rtf_hostile();
     test_streamout();
     test_charformat();
     test_paraformat();

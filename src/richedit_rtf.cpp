@@ -337,15 +337,25 @@ struct reader {
         CF c = effective_cf();
         d->push(mark, d->cf_index(c), d->pf_index(f));
     }
+    /* Absurd nesting: past max_depth levels the contents are ignored, and the levels below are only
+     * counted (a few MB of '{' must not cost ~220 bytes of saved state each) */
+    static constexpr size_t max_depth = 4096;
+    size_t too_deep = 0;         /* open groups beyond max_depth */
     void group_open()
     {
         flush();
+        if (too_deep || stack.size() >= max_depth) {
+            if (!too_deep) { stack.push_back(st); st.dest = D_SKIP; }
+            too_deep++;
+            return;
+        }
         stack.push_back(st);
-        if (stack.size() > 4096) st.dest = D_SKIP;   /* absurd nesting: ignore the contents */
     }
     void group_close()
     {
         flush();
+        if (too_deep > 1) { too_deep--; return; }
+        if (too_deep) too_deep = 0;   /* the first group past the limit: its saved state comes back below */
         if (stack.empty()) return;
         dest_t was = st.dest;
         size_t depth = stack.size();
