@@ -1340,6 +1340,92 @@ static void test_malformed(void)
     }
 }
 
+/* ---- a real PNG declaring a huge image: 65536 x (2^31 - 1) RGBA, 512 TiB decoded, with data for its first
+ * two rows only. Bug: CopyPixels of a sub-rectangle decoded the whole frame into a cache; the build has no
+ * exceptions, so the failed std::vector allocation aborted the process. Now the rows asked for are
+ * decoded on their own (non-interlaced PNG), and a frame that can only be decoded whole fails with
+ * E_OUTOFMEMORY when its cache cannot be allocated. */
+static DWORD png_crc(const BYTE *p, size_t n)
+{
+    DWORD c = 0xffffffff;
+    for (size_t i = 0; i < n; i++) { c ^= p[i]; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1))); }
+    return ~c;
+}
+static void put_be32(BYTE *p, DWORD v) { p[0] = (BYTE)(v >> 24); p[1] = (BYTE)(v >> 16); p[2] = (BYTE)(v >> 8); p[3] = (BYTE)v; }
+static size_t png_chunk(BYTE *out, const char *type, const BYTE *d, DWORD len)
+{
+    put_be32(out, len); memcpy(out + 4, type, 4); if (len) memcpy(out + 8, d, len);
+    put_be32(out + 8 + len, png_crc(out + 4, len + 4));
+    return 12 + len;
+}
+static BYTE *huge_png(BOOL interlaced, size_t *n)
+{
+    const DWORD w = 65536, rows = 2, row = 1 + w * 4, raw = rows * row;
+    BYTE *z = malloc(raw + raw / 65535 * 5 + 64), *png = malloc(raw + raw / 65535 * 5 + 256);
+    size_t zl = 0;
+    z[zl++] = 0x78; z[zl++] = 0x01;
+    BYTE *data = malloc(raw);
+    for (DWORD y = 0; y < rows; y++) {
+        BYTE *r = data + (size_t)y * row; r[0] = 0;   /* filter none */
+        for (DWORD x = 0; x < w; x++) { r[1 + 4 * x] = 0x11; r[2 + 4 * x] = (BYTE)(0x22 + y); r[3 + 4 * x] = 0x33; r[4 + 4 * x] = 0x44; }
+    }
+    for (DWORD o = 0; o < raw;) {   /* stored deflate blocks, none final: the stream goes on past these rows */
+        DWORD k = raw - o < 65535 ? raw - o : 65535;
+        z[zl++] = 0; z[zl++] = (BYTE)k; z[zl++] = (BYTE)(k >> 8); z[zl++] = (BYTE)~k; z[zl++] = (BYTE)(~k >> 8);
+        memcpy(z + zl, data + o, k); zl += k; o += k;
+    }
+    free(data);
+    static const BYTE sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    BYTE ihdr[13];
+    put_be32(ihdr, w); put_be32(ihdr + 4, 0x7fffffff); ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = (BYTE)interlaced;
+    size_t pl = 0;
+    memcpy(png, sig, 8); pl = 8;
+    pl += png_chunk(png + pl, "IHDR", ihdr, 13);
+    pl += png_chunk(png + pl, "IDAT", z, (DWORD)zl);
+    pl += png_chunk(png + pl, "IEND", NULL, 0);
+    free(z);
+    *n = pl;
+    return png;
+}
+static void test_huge_png(void)
+{
+    size_t n; HRESULT hr;
+    BYTE *png = huge_png(FALSE, &n);
+    IWICBitmapDecoder *d = decode_bytes(png, n, &hr);
+    CHECKHR(hr, S_OK);
+    if (d) {
+        IWICBitmapFrameDecode *f = NULL;
+        CHECKHR(IWICBitmapDecoder_GetFrame(d, 0, &f), S_OK);
+        UINT w = 0, h = 0;
+        IWICBitmapFrameDecode_GetSize(f, &w, &h);
+        CHECK(w == 65536 && h == 0x7fffffff);
+        BYTE px[12] = { 0 };
+        WICRect rc = { 5, 1, 3, 1 };   /* in the second row */
+        CHECKHR(IWICBitmapFrameDecode_CopyPixels(f, &rc, 12, 12, px), S_OK);
+        CHECK(px[0] == 0x33 && px[1] == 0x23 && px[2] == 0x11 && px[3] == 0x44 && px[8] == 0x33 && px[11] == 0x44);
+        /* rows past the data: the PNG is truncated there */
+        WICRect deep = { 0, 1000, 1, 1 };
+        CHECKHR(IWICBitmapFrameDecode_CopyPixels(f, &deep, 4, 4, px), WINCODEC_ERR_BADIMAGE);
+        IWICBitmapFrameDecode_Release(f);
+        IWICBitmapDecoder_Release(d);
+    }
+    free(png);
+    /* interlaced: only whole frames decode, and 512 TiB cannot be allocated */
+    png = huge_png(TRUE, &n);
+    d = decode_bytes(png, n, &hr);
+    CHECKHR(hr, S_OK);
+    if (d) {
+        IWICBitmapFrameDecode *f = NULL;
+        CHECKHR(IWICBitmapDecoder_GetFrame(d, 0, &f), S_OK);
+        BYTE px[4];
+        WICRect rc = { 0, 0, 1, 1 };
+        CHECKHR(IWICBitmapFrameDecode_CopyPixels(f, &rc, 4, 4, px), E_OUTOFMEMORY);
+        IWICBitmapFrameDecode_Release(f);
+        IWICBitmapDecoder_Release(d);
+    }
+    free(png);
+}
+
 /* ---- component infos ---- */
 static void test_info(void)
 {
@@ -1466,6 +1552,7 @@ int main(int argc, char **argv)
     test_tiff();
     test_dds();
     test_malformed();
+    test_huge_png();
     test_info();
     IWICImagingFactory_Release(fac);
     if (!fails) printf("WIC OK\n");

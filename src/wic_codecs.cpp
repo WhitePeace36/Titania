@@ -167,7 +167,7 @@ class Decoder;
 class Frame final : public tt::Com<Frame, IWICBitmapFrameDecode_> {
 public:
     Decoder *dec; UINT index;
-    std::vector<BYTE> cache; UINT cstride = 0; bool cached = false;
+    BYTE *cache = nullptr; UINT cstride = 0; bool cached = false;   /* malloc'd: a failed allocation is E_OUTOFMEMORY, not an abort */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     Frame(Decoder *d, UINT i);
     ~Frame();
@@ -279,7 +279,7 @@ public:
 };
 
 Frame::Frame(Decoder *d, UINT i) : dec(d), index(i) { d->AddRef(); }
-Frame::~Frame() { dec->Release(); }
+Frame::~Frame() { free(cache); dec->Release(); }
 const wic_frame_info &Frame::fi() const { return dec->be->frames[index]; }
 
 HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf)
@@ -295,17 +295,35 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
             tt::ScopedLock dl(dec->lock);
             return dec->be->decode(index, buf, stride);   /* the caller's buffer, no cache */
         }
-        uint64_t cs = (((uint64_t)pf->bpp * f.w + 31) / 32) * 4;
-        if (cs > UINT32_MAX || cs * f.h > SIZE_MAX) return E_OUTOFMEMORY;   /* would wrap the cache size */
+        uint64_t cs = (((uint64_t)pf->bpp * f.w + 31) / 32) * 4, total = cs * f.h;
+        /* A large frame (a 64k x 64k PNG is 16 GiB): only the rows asked for, when the codec can decode
+         * them on their own. Smaller frames are cached whole: callers that read in bands decode once. */
+        if (cs <= UINT32_MAX && (total > (256u << 20) || total / cs != f.h) && cs * r.Height <= SIZE_MAX) {
+            BYTE *band = (BYTE *)calloc(1, (size_t)(cs * r.Height));
+            if (!band) return E_OUTOFMEMORY;
+            {
+                tt::ScopedLock dl(dec->lock);
+                hr = dec->be->decode_rows(index, r.Y, r.Height, band, (UINT)cs);
+            }
+            if (hr != E_NOTIMPL) {
+                WICRect br = { r.X, 0, r.Width, r.Height };
+                if (SUCCEEDED(hr)) hr = wic_copy_rect(band, (UINT)cs, f.w, r.Height, pf->bpp, &br, stride, size, buf);
+                free(band);
+                return hr;
+            }
+            free(band);
+        }
+        if (cs > UINT32_MAX || total / cs != f.h || total > SIZE_MAX) return E_OUTOFMEMORY;   /* would wrap the cache size */
         cstride = (UINT)cs;
-        cache.assign((size_t)cstride * f.h, 0);
+        cache = (BYTE *)calloc(1, (size_t)total);
+        if (!cache) return E_OUTOFMEMORY;
         {
             tt::ScopedLock dl(dec->lock);
-            if (FAILED(hr = dec->be->decode(index, cache.data(), cstride))) { cache.clear(); return hr; }
+            if (FAILED(hr = dec->be->decode(index, cache, cstride))) { free(cache); cache = nullptr; return hr; }
         }
         cached = true;
     }
-    return wic_copy_rect(cache.data(), cstride, f.w, f.h, pf->bpp, &r, stride, size, buf);
+    return wic_copy_rect(cache, cstride, f.w, f.h, pf->bpp, &r, stride, size, buf);
 }
 HRESULT WINAPI Frame::GetMetadataQueryReader(IWICMetadataQueryReader_ **r)
 {
@@ -461,17 +479,24 @@ public:
         frames.push_back(f);
         return S_OK;
     }
-    HRESULT decode(UINT, BYTE *dst, UINT stride) override
+    HRESULT decode(UINT, BYTE *dst, UINT stride) override { return read_rows(0, frames[0].h, dst, stride); }
+    HRESULT decode_rows(UINT, UINT y0, UINT rows, BYTE *dst, UINT stride) override { return read_rows(y0, rows, dst, stride); }
+    /* rows y0 .. y0 + rows - 1 row by row (no row pointer array: a tall image needs gigabytes of them);
+     * the rows above y0 are decoded into a scratch row. Interlaced images only whole (E_NOTIMPL). */
+    HRESULT read_rows(UINT y0, UINT rows, BYTE *dst, UINT stride)
     {
         const wic_frame_info &f = frames[0];
-        std::vector<png_bytep> rows(f.h);
-        for (UINT y = 0; y < f.h; y++) rows[y] = dst + (size_t)y * stride;
+        bool whole = !y0 && rows == f.h;
+        if (!whole && p_interlaced()) return E_NOTIMPL;
+        UINT scratch_size = y0 ? stride : 0;
+        BYTE *volatile scratch = y0 ? (BYTE *)malloc(scratch_size) : nullptr;   /* freed after a longjmp too */
+        if (y0 && !scratch) return E_OUTOFMEMORY;
         png_src src = { data->p, data->n, 0 };
         png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, png_err_cb, png_warn_cb);
-        if (!png) return E_OUTOFMEMORY;
+        if (!png) { free(scratch); return E_OUTOFMEMORY; }
         png_infop info = png_create_info_struct(png);
-        if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); return E_OUTOFMEMORY; }
-        if (setjmp(png_jmpbuf(png))) { png_destroy_read_struct(&png, &info, nullptr); return WINCODEC_ERR_BADIMAGE; }
+        if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); free(scratch); return E_OUTOFMEMORY; }
+        if (setjmp(png_jmpbuf(png))) { png_destroy_read_struct(&png, &info, nullptr); free(scratch); return WINCODEC_ERR_BADIMAGE; }
         png_set_read_fn(png, &src, png_read_mem);
         png_set_crc_action(png, PNG_CRC_QUIET_USE, PNG_CRC_QUIET_USE);
         png_set_user_limits(png, 0x7fffffff, 0x7fffffff);
@@ -488,13 +513,16 @@ public:
             png_set_swap(png);
         } else if (*f.fmt == GUID_WICPixelFormat24bppBGR) png_set_bgr(png);
         else if (depth == 16) png_set_swap(png);
-        png_set_interlace_handling(png);
+        int passes = png_set_interlace_handling(png);
         png_read_update_info(png, info);
-        if (png_get_rowbytes(png, info) > stride) { png_destroy_read_struct(&png, &info, nullptr); return WINCODEC_ERR_BADIMAGE; }
-        png_read_image(png, rows.data());
+        if (png_get_rowbytes(png, info) > stride) { png_destroy_read_struct(&png, &info, nullptr); free(scratch); return WINCODEC_ERR_BADIMAGE; }
+        for (int pass = 0; pass < passes; pass++)
+            for (UINT y = 0; y < y0 + rows; y++) png_read_row(png, y < y0 ? scratch : dst + (size_t)(y - y0) * stride, nullptr);
         png_destroy_read_struct(&png, &info, nullptr);
+        free(scratch);
         return S_OK;
     }
+    bool p_interlaced() const { return data->n > 28 && data->p[28] != 0; }   /* IHDR interlace method */
     bool frame_meta(UINT, std::vector<IWICMetadataReader_ *> &out) override
     {
         const BYTE *p = data->p; size_t n = data->n;

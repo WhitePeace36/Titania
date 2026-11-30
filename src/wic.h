@@ -426,6 +426,9 @@ public:
     std::vector<wic_frame_info> frames;
     virtual HRESULT parse() = 0;                                   /* fills frames */
     virtual HRESULT decode(UINT i, BYTE *dst, UINT stride) = 0;    /* the whole frame in its format */
+    /* rows y0 .. y0 + rows - 1 of a frame (row y0 at dst), for a sub-rectangle of a frame too big to
+     * cache whole; E_NOTIMPL: the codec can only decode whole frames */
+    virtual HRESULT decode_rows(UINT, UINT, UINT, BYTE *, UINT) { return E_NOTIMPL; }
     virtual bool frame_meta(UINT, std::vector<IWICMetadataReader_ *> &) { return false; }   /* false: no metadata support */
     virtual bool decoder_meta(std::vector<IWICMetadataReader_ *> &) { return false; }
     virtual bool global_palette(std::vector<WICColor> &) { return false; }
