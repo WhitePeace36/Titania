@@ -2875,6 +2875,137 @@ static void test_simple_messages(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     (void)vp2;
 }
 
+/* the length of the DER element at p (definite lengths), its header size in *hl */
+static DWORD der_len(const BYTE *p, DWORD *hl)
+{
+    if (p[1] < 0x80) { *hl = 2; return p[1]; }
+    DWORD n = p[1] & 0x7f, l = 0;
+    for (DWORD i = 0; i < n; i++) l = l << 8 | p[2 + i];
+    *hl = 2 + n;
+    return l;
+}
+/* PKCS #1 v1.5 SHA-256 signature (big-endian) with a CSP or NCrypt key */
+static DWORD sign_sha256(HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh, DWORD spec, const BYTE *data, DWORD n, BYTE *sig, DWORD max)
+{
+    BYTE hash[32]; DWORD hl = sizeof hash, sl = max;
+    if (!CryptHashCertificate(0, CALG_SHA_256, 0, data, n, hash, &hl)) return 0;
+    if (spec == CERT_NCRYPT_KEY_SPEC) {
+        BCRYPT_PKCS1_PADDING_INFO pad = { BCRYPT_SHA256_ALGORITHM };
+        return NCryptSignHash(kh, &pad, hash, 32, sig, max, &sl, BCRYPT_PAD_PKCS1) == 0 ? sl : 0;
+    }
+    HCRYPTHASH hh = 0; BOOL ok;
+    ok = CryptCreateHash(kh, CALG_SHA_256, 0, 0, &hh) && CryptSetHashParam(hh, HP_HASHVAL, hash, 0) && CryptSignHashW(hh, spec, NULL, 0, sig, &sl);
+    if (hh) CryptDestroyHash(hh);
+    if (!ok) return 0;
+    for (DWORD i = 0; i < sl / 2; i++) { BYTE t = sig[i]; sig[i] = sig[sl - 1 - i]; sig[sl - 1 - i] = t; }   /* CSP signatures are little-endian */
+    return sl;
+}
+/* regressions found by review and by fuzzing the CryptMsg decoder */
+static void test_cmsg_decode_regressions(PCCERT_CONTEXT leaf)
+{
+    const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    BYTE buf[512]; DWORD l;
+    /* bug: a DigestedData message with a hash OID OpenSSL does not know (1.2.3) hashed its content with a
+     * NULL digest context and crashed. The update succeeds; the hash is unavailable. */
+    static const BYTE dd_unknown[] = { 0x30,0x2C,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x05,0xA0,0x1F,0x30,0x1D,0x02,0x01,0x00,
+        0x30,0x04,0x06,0x02,0x2A,0x03,0x30,0x10,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x01,0xA0,0x03,0x04,0x01,0x41,0x04,0x00 };
+    static const BYTE dd_unknown_det[] = { 0x30,0x27,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x05,0xA0,0x1A,0x30,0x18,0x02,0x01,0x00,
+        0x30,0x04,0x06,0x02,0x2A,0x03,0x30,0x0B,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x01,0x04,0x00 };
+    HCRYPTMSG h = dec(dd_unknown, sizeof dd_unknown, 0);
+    CHECK(h && param_dword(h, CMSG_TYPE_PARAM) == CMSG_HASHED);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 1 && buf[0] == 'A');
+    l = sizeof buf; CHECKERR(CryptMsgGetParam(h, CMSG_COMPUTED_HASH_PARAM, 0, buf, &l), NTE_BAD_ALGID);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL), NTE_BAD_ALGID);
+    CryptMsgClose(h);
+    /* the same, streamed byte by byte */
+    struct acc *a = (struct acc *)calloc(1, sizeof *a);
+    CMSG_STREAM_INFO so = { 0, acc_out, a };
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &so);
+    BOOL ok = h != NULL;
+    for (DWORD i = 0; ok && i < sizeof dd_unknown; i++) ok = CryptMsgUpdate(h, dd_unknown + i, 1, i + 1 == sizeof dd_unknown);
+    CHECK(ok && a->n == 1 && a->buf[0] == 'A' && a->finals == 1);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL), NTE_BAD_ALGID);
+    CryptMsgClose(h);
+    free(a);
+    /* detached: the content comes after the message, whole and in pieces */
+    h = dec(dd_unknown_det, sizeof dd_unknown_det, CMSG_DETACHED_FLAG);
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"he", 2, FALSE) && CryptMsgUpdate(h, (const BYTE *)"llo", 3, TRUE));
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL), NTE_BAD_ALGID);
+    CryptMsgClose(h);
+    a = (struct acc *)calloc(1, sizeof *a); so.pvArg = a;
+    h = CryptMsgOpenToDecode(ENC, CMSG_DETACHED_FLAG, 0, 0, NULL, &so);
+    CHECK(h && CryptMsgUpdate(h, dd_unknown_det, 10, FALSE) && CryptMsgUpdate(h, dd_unknown_det + 10, sizeof dd_unknown_det - 10, TRUE) &&
+          CryptMsgUpdate(h, (const BYTE *)"hello", 5, TRUE));
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL), NTE_BAD_ALGID);
+    CryptMsgClose(h);
+    free(a);
+
+    /* bug: signatures were checked over the authenticated attributes re-encoded as DER (sorted), not over
+     * the bytes that were signed: a valid signer whose attributes are not in DER SET OF order failed with
+     * NTE_BAD_SIGNATURE. Here the encoder's (sorted) attributes are reversed in place and signed again. */
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh = 0; DWORD spec = 0; BOOL fr = FALSE;
+    CHECK(CryptAcquireCertificatePrivateKey(leaf, 0, NULL, &kh, &spec, &fr));
+    BYTE custom[] = { 0x04, 0x03, 'z', 'z', 'z' };
+    CRYPT_ATTR_BLOB cv = { sizeof custom, custom };
+    CRYPT_ATTRIBUTE ca = { (LPSTR)"1.2.3.4.5", 1, &cv };
+    CMSG_SIGNER_ENCODE_INFO se; memset(&se, 0, sizeof se);
+    se.cbSize = sizeof se; se.pCertInfo = leaf->pCertInfo; se.hCryptProv = kh; se.dwKeySpec = spec; se.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+    se.cAuthAttr = 1; se.rgAuthAttr = &ca;
+    CMSG_SIGNED_ENCODE_INFO sei; memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei; sei.cSigners = 1; sei.rgSigners = &se;
+    static BYTE msg[8192], attrs[1024], sig[1024], es[4096]; DWORD ml = sizeof msg;
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"abc", 3, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    CryptMsgClose(h);
+    /* find the signer's [0]: three SEQUENCEs filling it exactly, one of them the content type */
+    static const BYTE ct_oid[] = { 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03 };
+    DWORD at = 0, hl, al = 0;
+    for (DWORD i = 0; i + 16 < ml && !at; i++) {
+        if (msg[i] != 0xA0) continue;
+        DWORD ih, il = der_len(msg + i, &ih), n = 0, q = i + ih, eh;
+        if (il > 200 || i + ih + il > ml) continue;
+        while (q < i + ih + il && msg[q] == 0x30 && n < 4) { q += der_len(msg + q, &eh) + eh; n++; }
+        BOOL has_ct = FALSE;
+        for (DWORD k = i + ih; k + sizeof ct_oid <= i + ih + il; k++) if (!memcmp(msg + k, ct_oid, sizeof ct_oid)) has_ct = TRUE;
+        if (q == i + ih + il && n == 3 && has_ct) at = i;
+    }
+    CHECK(at != 0);
+    if (at) {
+        al = der_len(msg + at, &hl);
+        /* the attributes in reverse order: three of them (content type, message digest, 1.2.3.4.5) */
+        DWORD off[8], len[8], cnt = 0;
+        for (DWORD p = at + hl; p < at + hl + al && cnt < 8; cnt++) { DWORD eh; off[cnt] = p; len[cnt] = der_len(msg + p, &eh); len[cnt] += eh; p += len[cnt]; }
+        CHECK(cnt == 3);
+        DWORD w = 0;
+        for (DWORD k = cnt; k-- > 0;) { memcpy(attrs + w, msg + off[k], len[k]); w += len[k]; }
+        memcpy(msg + at + hl, attrs, w);
+        /* signed as SET OF (tag 0x31), the same length bytes */
+        memcpy(attrs, msg + at, hl + al); attrs[0] = 0x31;
+        DWORD sl = sign_sha256(kh, spec, attrs, hl + al, sig, sizeof sig);
+        CHECK(sl == 256);
+        /* the signature: after [0], the signature AlgorithmIdentifier, then OCTET STRING */
+        DWORD p = at + hl + al, eh;
+        p += der_len(msg + p, &eh) + eh;
+        DWORD ol = der_len(msg + p, &eh);
+        CHECK(msg[p] == 0x04 && ol == sl);
+        if (ol == sl) memcpy(msg + p + eh, sig, sl);
+        h = dec(msg, ml, 0);
+        CHECK(h != NULL);
+        CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo));
+        /* the decoded signer keeps the attributes as they came */
+        l = sizeof es; CHECK(CryptMsgGetParam(h, CMSG_ENCODED_SIGNER, 0, es, &l));
+        BOOL found = FALSE;
+        for (DWORD i = 0; i + hl + al <= l; i++) if (!memcmp(es + i, msg + at, hl + al)) found = TRUE;
+        CHECK(found);
+        CryptMsgClose(h);
+        /* a changed attribute still fails */
+        msg[at + hl + al - 1] ^= 1;
+        h = dec(msg, ml, 0);
+        CHECKERR(h && CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo), NTE_BAD_SIGNATURE);
+        if (h) CryptMsgClose(h);
+    }
+    if (fr) { if (spec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(kh); else CryptReleaseContext(kh, 0); }
+}
 static void test_messages(void)
 {
     CRYPT_DATA_BLOB pfx = { sizeof fx_leaf_pfx, (BYTE *)fx_leaf_pfx };
@@ -2977,6 +3108,7 @@ static void test_messages(void)
     test_cmsg_streaming(leaf);
     test_cmsg_controls(leaf, inter);
     test_simple_messages(leaf, inter);
+    test_cmsg_decode_regressions(leaf);
     CertFreeCertificateContext(inter); CertFreeCertificateContext(leaf);
     CertCloseStore(s, 0);
 }

@@ -184,18 +184,20 @@ struct hasher {
     {
         if (c) EVP_MD_CTX_free(c);
         md = m; done = false; value.clear(); c = EVP_MD_CTX_new();
-        return c && EVP_DigestInit_ex(c, md, NULL) == 1;
+        if (c && md && EVP_DigestInit_ex(c, md, NULL) == 1) return true;
+        EVP_MD_CTX_free(c); c = nullptr;   /* no context: update and final do nothing (an unknown hash in a decoded message) */
+        return false;
     }
-    void update(const BYTE *d, size_t n) { if (!done && n) EVP_DigestUpdate(c, d, n); }
+    void update(const BYTE *d, size_t n) { if (c && !done && n) EVP_DigestUpdate(c, d, n); }
     const bytes &final()
     {
-        if (!done) { BYTE h[EVP_MAX_MD_SIZE]; unsigned l = 0; EVP_DigestFinal_ex(c, h, &l); value.assign(h, h + l); done = true; }
+        if (!done && c) { BYTE h[EVP_MAX_MD_SIZE]; unsigned l = 0; if (EVP_DigestFinal_ex(c, h, &l) == 1) value.assign(h, h + l); }
+        done = true;
         return value;
     }
 };
-const EVP_MD *hash_md(const std::string &oid)
+const EVP_MD *hash_md(const std::string &oid)   /* MD5 and the SHA family: OpenSSL's default provider */
 {
-    pthread_once(&legacy_once, legacy_load);
     return oid.empty() ? nullptr : md_of_oid(oid.c_str());
 }
 /* the private key behind a CSP handle and key spec, or an NCrypt key handle (referenced) */
@@ -318,6 +320,7 @@ struct signer_t {
     bytes issuer, serial, keyid;        /* serial little-endian */
     algid_t hash, enc;
     std::vector<attr_t> auth, unauth;
+    bytes auth_raw;                     /* decoded: the [0] authenticatedAttributes element as it came (what was signed) */
     bytes sig;
     /* encoding */
     ULONG_PTR prov = 0; DWORD spec = 0;
@@ -329,7 +332,8 @@ bytes signer_der(const signer_t &s)
     if (s.id_choice == 2) der_put(v, 0x80, s.keyid);
     else { bytes is = s.issuer; append(is, int_le_der(s.serial.data(), s.serial.size())); der_put(v, 0x30, is); }
     append(v, algid_der(s.hash));
-    if (!s.auth.empty()) append(v, attrs_der(s.auth, 0xA0));
+    if (!s.auth_raw.empty()) append(v, s.auth_raw);   /* re-encoding a decoded signer: the signed bytes stay */
+    else if (!s.auth.empty()) append(v, attrs_der(s.auth, 0xA0));
     append(v, algid_der(s.enc));
     der_put(v, 0x04, s.sig);
     if (!s.unauth.empty()) append(v, attrs_der(s.unauth, 0xA1));
@@ -350,12 +354,25 @@ bool read_signer(const tlv &t, signer_t &s, DWORD *err)
     } else if (x.tag == 0x80) { s.id_choice = 2; s.keyid.assign(x.v, x.v + x.len); }
     else { *err = E_ASN1_BADTAG; return false; }
     if (!r.next(x) || !read_algid(x, s.hash, err)) { if (r.err) *err = r.err; return false; }
-    if (r.peek() == 0xA0) { if (!r.next(x) || !read_attrs(x, s.auth, err)) { if (r.err) *err = r.err; return false; } }
+    if (r.peek() == 0xA0) {
+        if (!r.next(x) || !read_attrs(x, s.auth, err)) { if (r.err) *err = r.err; return false; }
+        s.auth_raw.assign(x.start, x.start + x.total);
+    }
     if (!r.next(x) || !read_algid(x, s.enc, err)) { if (r.err) *err = r.err; return false; }
     if (!r.expect(0x04, x)) { *err = r.err; return false; }
     s.sig.assign(x.v, x.v + x.len);
     if (r.peek() == 0xA1) { if (!r.next(x) || !read_attrs(x, s.unauth, err)) { if (r.err) *err = r.err; return false; } }
     return true;
+}
+/* the hash of what a signer signed: its authenticated attributes as they came, the [0] tag replaced by
+ * SET OF (RFC 5652 5.4; Windows hashes the received bytes, it does not re-encode them) */
+bytes auth_attrs_hash(const signer_t &s, const EVP_MD *md)
+{
+    bytes a = s.auth_raw.empty() ? attrs_der(s.auth, 0x31) : s.auth_raw;
+    a[0] = 0x31;
+    BYTE h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    if (EVP_Digest(a.data(), a.size(), h, &hl, md, NULL) != 1) hl = 0;
+    return bytes(h, h + hl);
 }
 struct recipient_t { DWORD version = 0, id_choice = 1; bytes issuer, serial, keyid; algid_t alg; bytes key; };
 bytes recipient_der(const recipient_t &r)
@@ -1663,10 +1680,7 @@ DWORD verify_signer_key(msg_t *m, DWORD i, EVP_PKEY *key)
         tlv t; DWORD err;
         const bytes &v = md_attr->vals[0];
         if (!der_read(v.data(), v.size(), t, &err) || t.tag != 0x04 || t.len != dig->size() || memcmp(t.v, dig->data(), t.len)) return E_HASH_VALUE;
-        bytes a = attrs_der(s.auth, 0x31);
-        BYTE h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-        EVP_Digest(a.data(), a.size(), h, &hl, md, NULL);
-        tbs.assign(h, h + hl);
+        tbs = auth_attrs_hash(s, md);
     }
     return pkey_verify(key, md, tbs, s.sig) ? 0 : NTE_BAD_SIGNATURE_;
 }
@@ -2039,9 +2053,7 @@ static WINAPI BOOL tt_CryptMsgVerifyCountersignatureEncodedEx(ULONG_PTR prov, DW
         if (!a || a->vals.size() != 1) return fail(E_AUTH_ATTR_MISSING);
         tlv v;
         if (!der_read(a->vals[0].data(), a->vals[0].size(), v, &err) || v.tag != 0x04 || v.len != hl || memcmp(v.v, h, hl)) return fail(E_HASH_VALUE);
-        bytes ad = attrs_der(cs.auth, 0x31);
-        EVP_Digest(ad.data(), ad.size(), h, &hl, md, NULL);
-        tbs.assign(h, h + hl);
+        tbs = auth_attrs_hash(cs, md);
     }
     EVP_PKEY *k = pkey_from_spki(spki);
     if (!k) return fail(NTE_BAD_ALGID_);
