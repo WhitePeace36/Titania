@@ -1,9 +1,10 @@
 #!/bin/sh
 # Host processes Titania leaves running after the program ends are detached from the program's
-# terminal and pipes: the background VC++ redistributable install of a new prefix (src/vcredist.cpp).
-# Bug: it inherited stdout/stderr, so `titania app.exe | cat` lasted until it ended and its
+# terminal and pipes: the background VC++ redistributable install of a new prefix (src/vcredist.cpp)
+# and the desktop handler ShellExecute starts for URLs and documents (xdg-open, src/shell_ext.cpp).
+# Bug: both inherited stdout/stderr, so `titania app.exe | cat` lasted until they ended and their
 # output came after the shell prompt. The install uses tests/vcredist_fake.c (slow, then failing:
-# VCFAKE_SLEEP, VCFAKE_EXIT) signed by tests/authenticode_sign.py.
+# VCFAKE_SLEEP, VCFAKE_EXIT) signed by tests/authenticode_sign.py; xdg-open is a stand-in on PATH.
 # Run from the repository root: tests/detach.sh [build-dir]. Prints DETACH OK.
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
@@ -66,5 +67,28 @@ P3=$T/fg
 VCFAKE_EXIT=1603 "$R" --install-vcredist "$P3" >"$T/fgout" 2>&1; rc=$?
 ck "--install-vcredist prints in the foreground" '[ $rc -ne 0 ] && grep -q "x64: using the cached installer" "$T/fgout" &&
     grep -q "was not installed: x64 installer failed with exit code 1603.*retry: titania --install-vcredist $P3" "$T/fgout"'
+
+# ShellExecute on a URL: xdg-open (here a stand-in that takes 5 s and then prints) is detached too
+mkdir -p "$T/bin"
+cat >"$T/bin/xdg-open" <<EOF
+#!/bin/sh
+ls -l /proc/\$\$/fd >"$T/xdg.fds" 2>&1
+sed 's/.*) //' /proc/\$\$/stat >"$T/xdg.stat"
+printf '%s\n' "\$1" >"$T/xdg.arg"
+sleep 5
+echo XDG-LATE-OUT; echo XDG-LATE-ERR >&2
+: >"$T/xdg.done"
+EOF
+chmod +x "$T/bin/xdg-open"
+P4=$T/shell
+t0=$(now_ms)
+PATH=$T/bin:$PATH TITANIA_VCREDIST=0 TITANIA_PREFIX=$P4 "$R" "$B/tests/vcredist_fake.exe" /open https://example.invalid/x 2>&1 | cat >"$T/pipe2"
+el=$(($(now_ms) - t0))
+i=0; while [ $i -lt 100 ] && [ ! -e "$T/xdg.done" ]; do sleep 0.1; i=$((i+1)); done
+ck "ShellExecute ran xdg-open" 'grep -q "ShellExecute ok" "$T/pipe2" && grep -qx "https://example.invalid/x" "$T/xdg.arg"'
+ck "pipeline ends with the program, not with xdg-open (took $el ms; xdg-open takes 5 s)" '[ $el -lt 4000 ]'
+ck "xdg-open gets no pipe or terminal of ours, its own session" '! grep -q -e "pipe:" -e /dev/pts "$T/xdg.fds" && grep -q " 1 -> /dev/null" "$T/xdg.fds" &&
+    set -- $(cat "$T/xdg.stat") && [ "$4" != "$mysid" ] && [ "$5" = 0 ]'
+ck "nothing from xdg-open in the program's output" '! grep -q XDG-LATE "$T/pipe2"'
 
 [ $fails -eq 0 ] && echo "DETACH OK"

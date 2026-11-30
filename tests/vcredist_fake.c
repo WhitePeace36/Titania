@@ -2,14 +2,22 @@
  * signed by the test's own root, it leaves in the prefix what the real bundle leaves there: the
  * Runtimes\<arch> key and msvcp140/vcruntime140 in system32 (x64) or SysWOW64 (x86). The arch comes
  * from its file name. VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does). VCFAKE_SLEEP=<ms>: take
- * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt. */
+ * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt.
+ * `vcredist_fake.exe /open URL` instead: ShellExecute(URL) and exit (tests/detach.sh: the desktop handler it starts
+ * must not keep the program's pipes). */
 #include <windows.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "/open")) {
+        INT_PTR r = (INT_PTR)ShellExecuteA(NULL, "open", argv[2], NULL, NULL, SW_SHOWNORMAL);
+        printf("ShellExecute %s\n", r > 32 ? "ok" : "failed");
+        return r > 32 ? 0 : 1;
+    }
     char self[MAX_PATH], cl[1024] = "";
     GetModuleFileNameA(NULL, self, MAX_PATH);
     const char *base = strrchr(self, '\\') ? strrchr(self, '\\') + 1 : self;

@@ -7,6 +7,8 @@
  */
 #include "user.h"
 #include "com.h"
+#include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -31,12 +33,30 @@ TT_ASSERT64(sizeof(SEIW) == 112, "SHELLEXECUTEINFOW layout");
 #define SEE_MASK_NOCLOSEPROCESS 0x40
 
 static void *reap(void *p) { int st; waitpid((pid_t)(intptr_t)p, &st, 0); return nullptr; }
-/* a host program, detached: the desktop's handler for documents and URLs */
+/* a host program, detached: the desktop's handler for documents and URLs. It (and the browser or
+ * viewer it starts) outlives the program, so it gets its own session, /dev/null for stdin, stdout
+ * and stderr and no other descriptor (bug: it inherited the program's terminal and pipes, so
+ * `titania app.exe | tee log` lasted as long as the browser and its messages came after the
+ * shell prompt). */
 static bool xdg_open(const std::string &what)
 {
     const char *argv[] = { "xdg-open", what.c_str(), nullptr };
     pid_t pid;
-    if (posix_spawnp(&pid, "xdg-open", nullptr, nullptr, (char *const *)argv, environ)) return false;
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+    posix_spawnattr_t at; posix_spawnattr_init(&at);
+    sigset_t none, def; sigemptyset(&none); sigemptyset(&def); sigaddset(&def, SIGPIPE);
+    posix_spawnattr_setsigmask(&at, &none);
+    posix_spawnattr_setsigdefault(&at, &def);   /* Titania ignores SIGPIPE; host programs expect the default */
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    int r = posix_spawnp(&pid, "xdg-open", &fa, &at, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&at);
+    TT_TRACE("ShellExecute: xdg-open %s: %s\n", what.c_str(), r ? strerror(r) : "started (own session, detached)");
+    if (r) return false;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_create(&t, &a, reap, (void *)(intptr_t)pid);
     pthread_attr_destroy(&a);
