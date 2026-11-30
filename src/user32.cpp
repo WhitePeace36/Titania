@@ -16,6 +16,9 @@
 #include <ctype.h>
 #include <array>
 #include <sys/syscall.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <algorithm>
 #include <vector>
 
@@ -163,6 +166,37 @@ static struct tt_msgq *queue_of(tt_thread *t)
 static struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
 
 static DWORD msg_time(void) { return (DWORD)tt_tick_ms(); }   /* GetTickCount's clock */
+/* GetLastInputInfo: the tick count of the session's last keyboard or mouse input (Wayland events, SendInput),
+ * kept in a word every Titania process of the user maps (/dev/shm/titania-<uid>-input; this process's own word
+ * without it). Before any input it is when the word was made, as Windows reports the session start. The word is
+ * in CLOCK_BOOTTIME milliseconds without the test offsets of tt_tick_ms (TITANIA_TICK_START_MS, ...), which
+ * differ between processes; a reader adds its own. */
+static uint64_t input_clock_ms(void) { struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
+static volatile uint64_t input_local __attribute__((aligned(8)));
+static volatile uint64_t *input_word;            /* the shared word, or &input_local */
+static volatile uint64_t *last_input_word(void)
+{
+    volatile uint64_t *w = __atomic_load_n(&input_word, __ATOMIC_ACQUIRE);
+    if (w) return w;
+    char name[64]; snprintf(name, sizeof name, "/titania-%u-input", (unsigned)getuid());
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    void *p = MAP_FAILED;
+    struct stat st;
+    if (fd >= 0 && !fstat(fd, &st) && (st.st_size >= 4096 || !ftruncate(fd, 4096))) p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fd >= 0) close(fd);
+    w = p == MAP_FAILED ? &input_local : (volatile uint64_t *)p;
+    uint64_t zero = 0;
+    __atomic_compare_exchange_n(w, &zero, input_clock_ms(), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);   /* the first user */
+    volatile uint64_t *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&input_word, &expected, w, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && p != MAP_FAILED) munmap(p, 4096);
+    return __atomic_load_n(&input_word, __ATOMIC_ACQUIRE);
+}
+static void note_input(void)   /* raises the word to now (never back: processes race) */
+{
+    volatile uint64_t *w = last_input_word();
+    uint64_t now = input_clock_ms(), old = __atomic_load_n(w, __ATOMIC_RELAXED);
+    while (old < now && !__atomic_compare_exchange_n(w, &old, now, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
 static POINT cursor_pos;                   /* virtual cursor in screen coordinates */
 static double vcur_x, vcur_y;
 
@@ -2892,6 +2926,7 @@ static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, b
 }
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)
 {
+    note_input();
     (void)sym;
     key_input(w, evdev, down, utf32, repeat, 0);
 }
@@ -2951,6 +2986,7 @@ void tt_user_on_pointer_enter(tt_window *w, bool entered)
 static void surface_origin(tt_window *w, LONG *x, LONG *y) { RECT r; tt_window_surface_rect(w, &r); *x = r.left; *y = r.top; }
 void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
 {
+    note_input();
     pointer_window = w;
     LONG ox, oy; surface_origin(w, &ox, &oy);   /* surface coordinates: the menu bar and scroll bars are on the surface too */
     vcur_x = ox + sx; vcur_y = oy + sy;
@@ -2961,6 +2997,7 @@ void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
 }
 void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy)
 {
+    note_input();
     tt_dinput_mouse_move(udx, udy);                                    /* DirectInput reports unaccelerated motion */
     if (raw_mouse) {
         /* raw input is unaccelerated, integer counts; keep fractional remainders */
@@ -2983,6 +3020,7 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy)
 }
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
 {
+    note_input();
     UINT msg; uint8_t vk; WPARAM extra = 0; USHORT raw_flag;
     switch (button) {
     case 0x110: vk = 1; msg = down ? WM_LBUTTONDOWN : WM_LBUTTONUP; raw_flag = down ? 0x1 : 0x2; break;
@@ -2999,6 +3037,7 @@ void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
 }
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
 {
+    note_input();
     if (!horizontal) tt_dinput_mouse_wheel(value120);
     if (raw_mouse) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = horizontal ? 0x800 : 0x400; ri.d.mouse.usButtonData = (USHORT)(int16_t)value120; post_raw(&ri); }
     tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;
@@ -3706,6 +3745,7 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
 {
     if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!in) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    note_input();
     for (UINT i = 0; i < n; i++) {
         if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; inject_key(in[i].ki); }
         else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; inject_mouse(in[i].mi); }
@@ -4754,7 +4794,14 @@ TT_EXPORTS("user32", user32_winsta,
     TT_X(GetUserObjectSecurity), TT_X(SetUserObjectSecurity))
 static WINAPI BOOL tt_IsHungAppWindow(HWND h) { (void)h; return FALSE; }
 static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms) { (void)p; (void)ms; return 0; }
-static WINAPI BOOL tt_GetLastInputInfo(DWORD *li) { li[1] = (DWORD)tt_tick_ms(); return TRUE; }
+/* LASTINPUTINFO { cbSize, dwTime }; bug: dwTime was the time of the call. A NULL pointer fails here (Windows faults) */
+static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)
+{
+    if (!li || li[0] != 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint64_t last = __atomic_load_n(last_input_word(), __ATOMIC_RELAXED);   /* on GetTickCount's clock: */
+    li[1] = (DWORD)((last * 10000 + tt_tick_offset_100ns + (uint64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000) / 10000);
+    return TRUE;
+}
 static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; (void)f; return TRUE; }
 static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s) { (void)h; (void)m; (void)a; (void)s; return TRUE; }
 /* Window properties. A name is a string (compared case-insensitively, like the atom table) or an

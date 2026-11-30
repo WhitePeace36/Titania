@@ -74,9 +74,41 @@ static void test_async_send(void)
     CHECK(SendMessageCallbackW(an_wnd, WM_APP + 7, 4, 0, an_callback, 0x55) && an_count == 1 && an_cb_count == 1 && an_cb_result == 40);
     DestroyWindow(an_wnd);
 }
+/* ---- GetLastInputInfo: the time of the last input, not of the call (bug: dwTime was GetTickCount()) ---- */
+static void test_last_input(void)
+{
+    LASTINPUTINFO li = { sizeof li }, li2 = { sizeof li };
+    CHECK(GetLastInputInfo(&li) && li.dwTime <= GetTickCount());
+    int same = 0;   /* other processes of the session may inject input meanwhile: one quiet try is enough */
+    for (int i = 0; i < 5 && !same; i++) {
+        CHECK(GetLastInputInfo(&li));
+        Sleep(30);
+        CHECK(GetLastInputInfo(&li2));
+        same = li2.dwTime == li.dwTime;
+    }
+    CHECK(same);
+    INPUT in = { 0 };
+    in.type = INPUT_MOUSE; in.mi.dwFlags = MOUSEEVENTF_MOVE;                  /* a move by 0, 0 */
+    DWORD t0 = GetTickCount();
+    CHECK(SendInput(1, &in, sizeof in) == 1);
+    CHECK(GetLastInputInfo(&li));
+    DWORD t1 = GetTickCount();
+    CHECK(li.dwTime >= t0 && li.dwTime <= t1);
+    /* misuse: a wrong size, NULL */
+    LASTINPUTINFO bad = { 0, 0x1234 };
+    SetLastError(0);
+    CHECK(!GetLastInputInfo(&bad) && GetLastError() == ERROR_INVALID_PARAMETER && bad.dwTime == 0x1234);
+    bad.cbSize = sizeof bad + 4;
+    SetLastError(0);
+    CHECK(!GetLastInputInfo(&bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!GetLastInputInfo(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
 int main(void)
 {
     HINSTANCE inst = GetModuleHandleW(NULL);
+    test_last_input();
     /* strings */
     WCHAR buf[64];
     CHECK(LoadStringW(inst, 1, buf, 64) == 5 && !wcscmp(buf, L"Hello"));
