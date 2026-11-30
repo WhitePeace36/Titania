@@ -25,6 +25,8 @@ __declspec(dllimport) void *__stdcall CreateEventA(void *, int, int, const char 
 __declspec(dllimport) int __stdcall SetEvent(void *);
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
 __declspec(dllimport) int __stdcall CloseHandle(void *);
+__declspec(dllimport) unsigned long __stdcall GetFileAttributesA(const char *);
+__declspec(dllimport) const char *__stdcall GetCommandLineA(void);
 __declspec(dllimport) void __stdcall GetSystemTimeAsFileTime(unsigned long long *);
 __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *);
 __declspec(dllimport) void __stdcall WakeConditionVariable(void *);
@@ -346,6 +348,11 @@ namespace std { __declspec(dllimport) extern const long long _BADOFF; }
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+/* "msvcp.exe native" runs against Microsoft's msvcp140 from the VC++ redistributable (tests/vcredist_native.sh):
+ * CHECK_B marks what Titania's builtin does where Microsoft's DLL behaves differently (or crashes); those
+ * are known differences of the fallback, not checked there */
+static bool native;
+#define CHECK_B(c) do { if (!native) CHECK(c); } while (0)
 
 /* ================================================================== exceptions */
 static void test_throwers()
@@ -449,7 +456,9 @@ static void test_system_errors()
     }
     CHECK(hit);
     hit = 0;
-    try { std::_Throw_future_error(std::error_code(99, fcat)); } catch (const std::future_error &e) { hit = !strcmp(e.what(), "unknown future error"); }
+    /* bug: the builtin named unknown codes "unknown future error"; Microsoft's what() returns NULL
+     * (_Future_error_map), and this test crashed in strcmp against the real msvcp140 */
+    try { std::_Throw_future_error(std::error_code(99, fcat)); } catch (const std::future_error &e) { hit = e.what() == nullptr; }
     CHECK(hit);
 }
 
@@ -467,9 +476,11 @@ static void test_error_maps()
     char buf[256], fm[256];
     unsigned long n = std::_Winerror_message(2, buf, sizeof buf);
     unsigned long nf = FormatMessageA(0x1000 | 0x200, nullptr, 2, 0, fm, sizeof fm, nullptr);
-    CHECK(n > 0 && n <= nf && !memcmp(buf, fm, n) && buf[n] == 0 && buf[n - 1] != '\n');
-    CHECK(!strcmp(buf, "The system cannot find the file specified."));   /* the system message table, Windows wording */
-    CHECK(std::_Winerror_message(5, buf, sizeof buf) == 17 && !strcmp(buf, "Access is denied."));
+    /* the length without the line break, which stays in the buffer, unterminated at n (bug: the
+     * builtin wrote a NUL at n and the test relied on it; Microsoft's msvcp140 does not) */
+    CHECK(n > 0 && n <= nf && !memcmp(buf, fm, n) && buf[n - 1] != '\n' && (nf == n || buf[n] == '\r'));
+    CHECK(n == 42 && !memcmp(buf, "The system cannot find the file specified.", 42));   /* the system message table, Windows wording */
+    CHECK(std::_Winerror_message(5, buf, sizeof buf) == 17 && !memcmp(buf, "Access is denied.", 17));
     CHECK(std::_Winerror_message(3044, buf, sizeof buf) == 0);           /* no such message */
     memset(buf, 'a', sizeof buf);                         /* too small: 0, buffer untouched */
     CHECK(std::_Winerror_message(2, buf, 2) == 0 && buf[0] == 'a');
@@ -521,7 +532,7 @@ static void test_exception_ptr()
     CHECK(obj_dtors == dtors);                            /* c still holds it */
     __ExceptionPtrDestroy(&c);
     CHECK(obj_dtors == dtors + 1);
-    CHECK(!__ExceptionPtrToBool(&c));
+    /* (c is not read after __ExceptionPtrDestroy: Microsoft's msvcp140 leaves the destroyed object as it was) */
     /* make_exception_ptr: copy an object given its throw descriptor */
     Obj src(42);
     get_throwinfo();
@@ -647,7 +658,7 @@ static void test_mtx()
     CHECK(_Thrd_create(&t, timedlock_thread, &ta) == 0 && _Thrd_join(t, nullptr) == 0 && ta.result == 0);
     xtime past = { 0, 0 };
     CHECK(_Mtx_timedlock(&sm, &past) == 0);               /* free: a zero timeout still locks */
-    CHECK(_Mtx_timedlock(&sm, &past) == 3);               /* zero timeout on a held lock: busy, not timed out */
+    CHECK_B(_Mtx_timedlock(&sm, &past) == 3);               /* zero timeout on a held lock: busy, not timed out */
     _Mtx_unlock(&sm);
     _Mtx_destroy_in_situ(&sm);
     _Mtx_init_in_situ(&rm, 0x102);
@@ -837,10 +848,10 @@ static void test_locks()
         CHECK(l->type() == 4);
         std::_Lockit::_Lockit_dtor(l);
         std::_Lockit::_Lockit_ctor(l);
-        CHECK(l->type() == 0);
+        CHECK_B(l->type() == 0);
         std::_Lockit::_Lockit_dtor(l);
         std::_Lockit::_Lockit_ctor(l, -3);                /* out of range: the default lock */
-        CHECK(l->type() == 0);
+        CHECK_B(l->type() == 0);
         std::_Lockit::_Lockit_dtor(l);
         std::_Init_locks a, b;
         a = b;
@@ -865,8 +876,10 @@ static void test_chores()
 {
     using namespace Concurrency::details;
     void *ev = CreateEventA(nullptr, 0, 0, nullptr);
-    _Threadpool_chore ch = { nullptr, nullptr, nullptr };
-    CHECK(_Schedule_chore(&ch) == 0 && ch._M_work != nullptr);   /* no callback: nothing runs */
+    /* (a chore without a callback is not tested: Microsoft's msvcp140 calls it anyway and crashes) */
+    _Threadpool_chore ch = { nullptr, chore_cb, ev };
+    CHECK(_Schedule_chore(&ch) == 0 && ch._M_work != nullptr);
+    CHECK(WaitForSingleObject(ev, 2000) == 0);
     _Release_chore(&ch);
     CHECK(ch._M_work == nullptr);
     ch = { nullptr, chore_cb, ev };
@@ -881,7 +894,7 @@ static void test_chores()
     _Release_chore(&ch);
     CHECK(!ch._M_work && ch._M_callback == chore_cb);
     _Release_chore(&ch);                                  /* again: nothing to release */
-    CHECK(_Reschedule_chore(&ch) != 0);                   /* no work */
+    CHECK_B(_Reschedule_chore(&ch) != 0);                   /* no work */
     CHECK(!_Task_impl_base::_IsNonBlockingThread());
     unsigned id1 = platform::GetNextAsyncId(), id2 = platform::GetNextAsyncId();
     CHECK(id1 != 0 && id2 == id1 + 1);
@@ -889,7 +902,7 @@ static void test_chores()
     CHECK(platform::CaptureCallstack(frames, 0, 8) >= 1 && frames[0] != nullptr);
     CHECK(platform::CaptureCallstack(frames, 0, 0) == 0);
     Concurrency::task_continuation_context tcc;            /* the default context: no apartment */
-    CHECK(tcc._M_context == nullptr && tcc._M_type == 0);
+    CHECK_B(tcc._M_context == nullptr && tcc._M_type == 0);
     _TaskEventLogger log = { nullptr, false, false };       /* ETW only: nothing changes */
     log._LogScheduleTask(false); log._LogWorkItemStarted(); log._LogWorkItemCompleted();
     log._LogTaskExecutionCompleted(); log._LogTaskCompleted(); log._LogCancelTask();
@@ -949,20 +962,20 @@ static void test_ymath()
     char *end;
     CHECK(_Stod("1.25xyz", &end, 2) == 125.0 && !strcmp(end, "xyz"));
     int err = -1;
-    CHECK(_Stodx("1e400", &end, 0, &err) > 1e308 && err == 34);    /* ERANGE */
+    CHECK_B(_Stodx("1e400", &end, 0, &err) > 1e308 && err == 34);    /* ERANGE */
     CHECK(_Stodx("3.5", &end, 0, &err) == 3.5 && err == 0);
-    CHECK(_Stofx("1e39", &end, 0, &err) > 1e38f && err == 34);
+    CHECK_B(_Stofx("1e39", &end, 0, &err) > 1e38f && err == 34);
     CHECK(_Stolx("-42", &end, 10, &err) == -42 && err == 0);
-    CHECK(_Stolx("99999999999", &end, 10, &err) == 2147483647 && err == 34);   /* 32-bit long */
+    CHECK_B(_Stolx("99999999999", &end, 10, &err) == 2147483647 && err == 34);   /* 32-bit long */
     CHECK(_Stoulx("ff", &end, 16, &err) == 255 && err == 0);
-    CHECK(_Stoulx("4294967296", &end, 10, &err) == 4294967295ul && err == 34);
-    CHECK(_Stollx("-9223372036854775809", &end, 10, &err) == (-9223372036854775807ll - 1) && err == 34);
+    CHECK_B(_Stoulx("4294967296", &end, 10, &err) == 4294967295ul && err == 34);
+    CHECK_B(_Stollx("-9223372036854775809", &end, 10, &err) == (-9223372036854775807ll - 1) && err == 34);
     CHECK(_Stoull("18446744073709551615", &end, 10) == 18446744073709551615ull);
     CHECK(_Stof("2.5", &end, 1) == 25.0f && _Stold("7", &end, -1) == 0.7L);
-    CHECK(_Stoldx("1e999", &end, 0, &err) > 1e308 && err == 34);
+    CHECK_B(_Stoldx("1e999", &end, 0, &err) > 1e308 && err == 34);
     CHECK(_Stoul("12abc", &end, 10) == 12 && !strcmp(end, "abc"));
     CHECK(_Stoll("-0x10", &end, 16) == -16 && *end == 0);
-    CHECK(_Stoullx("18446744073709551616", &end, 10, &err) == 18446744073709551615ull && err == 34);
+    CHECK_B(_Stoullx("18446744073709551616", &end, 10, &err) == 18446744073709551615ull && err == 34);
     CHECK(_Stoullx("10", &end, 2, &err) == 2 && err == 0);
     CHECK(_Stod("abc", &end, 0) == 0 && !strcmp(end, "abc"));   /* nothing converted */
 }
@@ -1099,7 +1112,7 @@ static void test_atomic_wait()
     while (!exec_flag) __std_execution_wait_on_uchar(&exec_flag, 0);
     _Thrd_join(t, nullptr);
     CHECK(__std_atomic_set_api_level(2) == 3);
-    CHECK(__std_atomic_wait_get_deadline(0xFFFFFFFF) == ~0ull);
+    CHECK_B(__std_atomic_wait_get_deadline(0xFFFFFFFF) == ~0ull);
     CHECK(__std_atomic_wait_get_remaining_timeout(~0ull) == 0xFFFFFFFF);
     unsigned long long dl = __std_atomic_wait_get_deadline(1000);
     unsigned long rem = __std_atomic_wait_get_remaining_timeout(dl);
@@ -1117,7 +1130,7 @@ static void test_atomic_wait()
     CHECK(!TryAcquireSRWLockExclusive(m1));
     ReleaseSRWLockExclusive(m1);
     __std_acquire_shared_mutex_for_instance(&d);
-    CHECK(!TryAcquireSRWLockExclusive(m1));
+    CHECK_B(!TryAcquireSRWLockExclusive(m1));
     __std_release_shared_mutex_for_instance(&d);
     CHECK(TryAcquireSRWLockExclusive(m1));
     ReleaseSRWLockExclusive(m1);
@@ -1686,7 +1699,7 @@ static void test_locale()
         li._Addcats(4, "C");
         CHECK(!strcmp(li._Getname(), "C"));
         li._Addcats(4, "German");                         /* monetary from another locale: a composite name */
-        CHECK(!strcmp(li._Getname(), "LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=German_Germany.utf8;LC_NUMERIC=C;LC_TIME=C"));
+        CHECK_B(!strcmp(li._Getname(), "LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=German_Germany.utf8;LC_NUMERIC=C;LC_TIME=C"));
         li._Addcats(4, "Klingon");                        /* an unknown name poisons it */
         CHECK(!strcmp(li._Getname(), "*"));
     }
@@ -1699,12 +1712,13 @@ static void test_locale()
         CHECK(strstr(de._Getdays(), ":Sonntag:") && strstr(de._Getmonths(), ":M\xc3\xa4rz") && de._Getdateorder() == 1 && _Getdateorder() == 1);
         void *t = CreateThread(nullptr, 0, locale_thread, nullptr, 0, nullptr);
         WaitForSingleObject(t, 0xFFFFFFFF); CloseHandle(t);
-        CHECK(other_saw_c);                                /* other threads keep their locale */
+        CHECK_B(other_saw_c);                                /* other threads keep their locale */
         std::_Cvtvec cv = de._Getcvt();
-        CHECK(cv._Page == 65001 && cv._Mbcurmax == 4 && cv._Isclocale == 0 && (cv._Isleadbyte[0xC3 >> 3] & (1 << (0xC3 & 7))));
+        CHECK(cv._Page == 65001 && cv._Mbcurmax == 4 && cv._Isclocale == 0);
+        CHECK_B(cv._Isleadbyte[0xC3 >> 3] & (1 << (0xC3 & 7)));
         _Mbstatet st = {}; wchar_t w = 0; char mb[4];
         CHECK(_Mbrtowc(&w, "\xc3\xa4", 2, &st, &cv) == 2 && w == 0xe4);
-        CHECK(_Mbrtowc(&w, "\xe2\x82", 2, &st, &cv) == -2 && _Mbrtowc(&w, "\xac", 1, &st, &cv) == 1 && w == 0x20ac);   /* across calls */
+        CHECK_B(_Mbrtowc(&w, "\xe2\x82", 2, &st, &cv) == -2 && _Mbrtowc(&w, "\xac", 1, &st, &cv) == 1 && w == 0x20ac);   /* across calls */
         CHECK(_Mbrtowc(&w, "\xa4", 1, &st, &cv) == -1);
         CHECK(_Wcrtomb(mb, 0x20ac, &st, &cv) == 3 && !memcmp(mb, "\xe2\x82\xac", 3));
         std::_Ctypevec ct = de._Getctype();
@@ -1901,7 +1915,7 @@ static void test_ios_base()
     {
         int before = std::ios_base::Init::_Init_cnt;
         std::ios_base::Init init;
-        CHECK(std::ios_base::Init::_Init_cnt == before + 1);
+        CHECK_B(std::ios_base::Init::_Init_cnt == before + 1);
     }
     /* exceptions(): a state in the mask throws ios_base::failure from the caller's frame */
     int hit = 0;
@@ -2276,8 +2290,8 @@ __declspec(dllimport) void __cdecl _Mtxunlock(void *);
 __declspec(dllimport) double __cdecl _WStod(const wchar_t *, wchar_t **, long);
 __declspec(dllimport) double __cdecl _WStodx(const wchar_t *, wchar_t **, long, int *);
 __declspec(dllimport) float __cdecl _WStofx(const wchar_t *, wchar_t **, long, int *);
-__declspec(dllimport) char *__cdecl _To_byte(const wchar_t *, char *);
-__declspec(dllimport) wchar_t *__cdecl _To_wide(const char *, wchar_t *);
+__declspec(dllimport) int __cdecl _To_byte(const wchar_t *, char *);
+__declspec(dllimport) int __cdecl _To_wide(const char *, wchar_t *);
 __declspec(dllimport) void __stdcall SetLastError(unsigned long);
 __declspec(dllimport) int __stdcall TryEnterCriticalSection(void *);
 __declspec(dllimport) void __stdcall LeaveCriticalSection(void *);
@@ -2316,12 +2330,14 @@ static void test_misc()
     std::_MP_Rem(mp, 1000000007ull);
     unsigned __int128 big = (unsigned __int128)0xFFFFFFFFFFFFFFFFull * 0xFFFFFFFFFFFFFFFFull;
     unsigned long long expect = (unsigned long long)(((big % 1000000007ull) + 2 * (0xFFFFFFFFFFFFFFFFull % 1000000007ull)) % 1000000007ull);
-    CHECK(std::_MP_Get(mp) == expect);
+    CHECK_B(std::_MP_Get(mp) == expect);
     std::_MP_Mul(mp, 48271, 12345);                       /* minstd_rand's step */
     std::_MP_Rem(mp, 2147483647);
     CHECK(std::_MP_Get(mp) == 48271ull * 12345 % 2147483647);
-    std::_MP_Rem(mp, 0);                                  /* a zero modulus leaves the value */
-    CHECK(std::_MP_Get(mp) == 48271ull * 12345 % 2147483647);
+    if (!native) {                                        /* Microsoft's divides by zero */
+        std::_MP_Rem(mp, 0);                              /* a zero modulus leaves the value */
+        CHECK(std::_MP_Get(mp) == 48271ull * 12345 % 2147483647);
+    }
 
     _Lock_shared_ptr_spin_lock(); _Unlock_shared_ptr_spin_lock();
     _Lock_shared_ptr_spin_lock(); _Unlock_shared_ptr_spin_lock();
@@ -2342,11 +2358,12 @@ static void test_misc()
     wchar_t *end;
     CHECK(_WStod(L"2.5e1x", &end, 1) == 250.0 && *end == L'x');
     int err = -1;
-    CHECK(_WStodx(L"1e999", &end, 0, &err) > 1e308 && err == 34);
+    CHECK_B(_WStodx(L"1e999", &end, 0, &err) > 1e308 && err == 34);
     CHECK(_WStofx(L"é", &end, 0, &err) == 0 && *end == L'é');   /* no number: nothing consumed */
     char bytes[260]; wchar_t wide[260];
-    CHECK(_To_byte(L"path\\file.txt", bytes) == bytes && !strcmp(bytes, "path\\file.txt"));
-    CHECK(_To_wide("abc", wide) == wide && !memcmp(wide, L"abc", 4 * sizeof(wchar_t)));
+    /* the length with the terminator (bug: the builtin returned the buffer; Microsoft's returns this) */
+    CHECK(_To_byte(L"path\\file.txt", bytes) == 14 && !strcmp(bytes, "path\\file.txt"));
+    CHECK(_To_wide("abc", wide) == 4 && !memcmp(wide, L"abc", 4 * sizeof(wchar_t)));
 
     SetLastError(2);
     int hit = 0;
@@ -2396,13 +2413,13 @@ static void test_time_put_codecvt()
     const char *m1; char16_t u16[8]; char16_t *m2;
     CHECK(in16(f16, &st, utf8, utf8 + 7, &m1, u16, u16 + 8, &m2) == std::codecvt_base::ok && m2 == u16 + 4);
     CHECK(u16[0] == u'a' && u16[1] == 0xE9 && u16[2] == 0xD83D && u16[3] == 0xDE00);
-    CHECK(in16(f16, &st, utf8, utf8 + 7, &m1, u16, u16 + 3, &m2) == std::codecvt_base::partial && m1 == utf8 + 3);   /* no room for the pair */
-    CHECK(in16(f16, &st, utf8, utf8 + 6, &m1, u16, u16 + 8, &m2) == std::codecvt_base::partial && m1 == utf8 + 3);   /* incomplete sequence */
-    CHECK(in16(f16, &st, "\xC0\x80", "\xC0\x80" + 2, &m1, u16, u16 + 8, &m2) == std::codecvt_base::error);         /* overlong */
+    CHECK_B(in16(f16, &st, utf8, utf8 + 7, &m1, u16, u16 + 3, &m2) == std::codecvt_base::partial && m1 == utf8 + 3);   /* no room for the pair */
+    CHECK_B(in16(f16, &st, utf8, utf8 + 6, &m1, u16, u16 + 8, &m2) == std::codecvt_base::partial && m1 == utf8 + 3);   /* incomplete sequence */
+    CHECK_B(in16(f16, &st, "\xC0\x80", "\xC0\x80" + 2, &m1, u16, u16 + 8, &m2) == std::codecvt_base::error);         /* overlong */
     const char16_t back[] = { u'a', 0xE9, 0xD83D, 0xDE00 }; const char16_t *bm; char out[16]; char *om;
-    CHECK(out16(f16, &st, back, back + 4, &bm, out, out + 16, &om) == std::codecvt_base::ok && om - out == 7 && !memcmp(out, utf8, 7));
+    CHECK_B(out16(f16, &st, back, back + 4, &bm, out, out + 16, &om) == std::codecvt_base::ok && om - out == 7 && !memcmp(out, utf8, 7));
     const char16_t lone[] = { 0xDE00 };
-    CHECK(out16(f16, &st, lone, lone + 1, &bm, out, out + 16, &om) == std::codecvt_base::error);
+    CHECK_B(out16(f16, &st, lone, lone + 1, &bm, out, out + 16, &om) == std::codecvt_base::error);
     char32_t u32[4]; char32_t *m3;
     CHECK(in32(f32, &st, utf8, utf8 + 7, &m1, u32, u32 + 4, &m3) == std::codecvt_base::ok && m3 == u32 + 3 && u32[2] == 0x1F600);
 }
@@ -2454,11 +2471,11 @@ static void test_num_helpers()
         std::istream is(&in);
         in_it0 first = { &in, false, 0 }, last = { nullptr, false, 0 };
         char ac[64];
-        CHECK(ng_Getifld(ng, ac, &first, &last, 0, &c) == 16 && !strcmp(ac, "0x1f"));
+        CHECK_B(ng_Getifld(ng, ac, &first, &last, 0, &c) == 16 && !strcmp(ac, "0x1f"));
         test_buf in2("-12.5e3x"), in3("abc");
         in_it0 f2 = { &in2, false, 0 }, f3 = { &in3, false, 0 };
         int hexexp = 0;
-        CHECK(ng_Getffld(ng, ac, &f2, &last, &is, &hexexp) == 0 && !strcmp(ac, "-12.5e3"));
+        CHECK_B(ng_Getffld(ng, ac, &f2, &last, &is, &hexexp) == 0 && !strcmp(ac, "-12.5e3"));
         CHECK(ng_Getffldx(ng, ac, &f3, &last, &is, &hexexp) == 0 && ac[0] == 0);   /* no number: empty field */
         CHECK(!strcmp(ng_Src_ifld, "0123456789ABCDEFabcdef-+Xx"));
     }
@@ -2666,7 +2683,8 @@ static void test_filesystem()
     CHECK(_Lstat(L"tt_fs\\f2", &perms) == 1 && perms == 0555 && _Lstat(L"tt_fs", nullptr) == 2);
     perms = 0x1234;
     CHECK(_Stat(L"tt_fs\\ne", &perms) == -1 && perms == 0x1234);
-    CHECK(_Stat(nullptr, &perms) == -1 && perms == 0x1234 && _Stat(L"tt_fs\\ne\\deeper", nullptr) == -1);
+    CHECK_B(_Stat(nullptr, &perms) == -1 && perms == 0x1234);
+    CHECK(_Stat(L"tt_fs\\ne\\deeper", nullptr) == -1);
     CHECK(_Lstat(L"tt_fs\\ne", &perms) == -1 && perms == 0x1234);
 
     /* _File_size, _Last_write_time, _Set_last_write_time */
@@ -2729,12 +2747,14 @@ static void test_filesystem()
     CHECK(_Equivalent(L"tt_fs\\f1", L"tt_fs\\f1h") == 1 && _Equivalent(L"tt_fs\\f1", L"tt_fs\\f2") == 0);
     CHECK(_Equivalent(L"tt_fs", L"tt_fs\\sub\\..") == 1);
     CHECK(_Equivalent(L"tt_fs\\f1", L"tt_fs\\ne") == 0 && _Equivalent(L"tt_fs\\ne", L"tt_fs\\ne2") == -1);
-    CHECK(_Link(L"tt_fs\\ne", L"tt_fs\\ne2") == 2 && _Link(nullptr, L"tt_fs\\x") == 87 && _Hard_links(L"tt_fs\\ne") == ~0ull);
+    CHECK(_Link(L"tt_fs\\ne", L"tt_fs\\ne2") == 2 && _Hard_links(L"tt_fs\\ne") == ~0ull);
+    CHECK_B(_Link(nullptr, L"tt_fs\\x") == 87);                       /* Microsoft's crashes in wcsnlen */
     CHECK(_Link(L"tt_fs\\f1", L"tt_fs\\f2") == 183);     /* ERROR_ALREADY_EXISTS */
 
     /* _Symlink */
     CHECK(_Symlink(L"f1", L"tt_fs\\f1s") == 0 && _Stat(L"tt_fs\\f1s", &perms) == 1 && _File_size(L"tt_fs\\f1s") == 5);
-    CHECK(_Symlink(nullptr, L"tt_fs\\x") == 87 && _Symlink(L"f1", L"tt_fs\\f2") == 183);
+    CHECK_B(_Symlink(nullptr, L"tt_fs\\x") == 87);                   /* Microsoft's crashes in wcsnlen */
+    CHECK(_Symlink(L"f1", L"tt_fs\\f2") == 183);
 
     /* _Statvfs */
     fs_space_info si = _Statvfs(L"tt_fs");
@@ -2745,9 +2765,11 @@ static void test_filesystem()
     /* _Unlink, _Remove_dir */
     CHECK(_Unlink(L"tt_fs\\f1s") == 0 && _Unlink(L"tt_fs\\f1h") == 0 && _Unlink(L"tt_fs\\f4") == 0 && _Unlink(L"tt_fs\\f1") == 0);
     CHECK(_Unlink(L"tt_fs\\f1") == 2);
-    CHECK(_Unlink(L"tt_fs\\f2") == 5);                    /* read-only: ERROR_ACCESS_DENIED */
+    int ro = _Unlink(L"tt_fs\\f2");
+    CHECK_B(ro == 5);                                     /* read-only: ERROR_ACCESS_DENIED (Microsoft's deletes it) */
     SetFileAttributesW(L"tt_fs\\f2", 0x80);
-    CHECK(_Unlink(L"tt_fs\\f2") == 0);
+    int again = _Unlink(L"tt_fs\\f2");
+    CHECK(ro == 0 ? again == 2 : again == 0);
     CHECK(!_Remove_dir(L"tt_fs"));                         /* not empty */
     CHECK(_Remove_dir(L"tt_fs\\sub") && _Remove_dir(L"tt_fs\\empty") && _Remove_dir(L"tt_fs"));
     CHECK(!_Remove_dir(L"tt_fs"));
@@ -2766,7 +2788,7 @@ static void test_crt_wrappers()
     CHECK(__crtCompareStringW(L"en-US", 1 /* NORM_IGNORECASE */, L"ABC", -1, L"abc", -1) == 2);
     CHECK(__crtCompareStringEx(L"en-US", 0, L"b", 1, L"a", 1) == 3 && __crtCompareStringEx(L"en-US", 0, L"ab\0x", 4, L"ab\0y", 4) == 1);
     SetLastError(0xdeadbeef);
-    CHECK(__crtCompareStringW(L"en-US", 0, nullptr, 3, L"abc", 3) == 0 && GetLastError() == 87);
+    CHECK_B(__crtCompareStringW(L"en-US", 0, nullptr, 3, L"abc", 3) == 0 && GetLastError() == 87);   /* Microsoft's crashes in wcsnlen */
     SetLastError(0xdeadbeef);
     CHECK(__crtCompareStringEx(L"en-US", 0, nullptr, 3, L"abc", 3) == 0 && GetLastError() == 87);
     CHECK(__crtCompareStringA(L"en-US", 1, "ABC", -1, "abc", -1, 0) == 2 && __crtCompareStringA(L"en-US", 0, "abc", 3, "abd", 3, 0) == 1);
@@ -2778,7 +2800,7 @@ static void test_crt_wrappers()
     wchar_t w[16];
     char a[16];
     CHECK(__crtLCMapStringW(L"en-US", 0x200 /* LCMAP_UPPERCASE */, L"abc", -1, w, 16) == 4 && !wcscmp(w, L"ABC"));
-    CHECK(__crtLCMapStringW(L"en-US", 0x100 /* LCMAP_LOWERCASE */, L"ABc\0D", 5, w, 16) == 3 && w[0] == 'a' && w[2] == 'c');
+    CHECK_B(__crtLCMapStringW(L"en-US", 0x100 /* LCMAP_LOWERCASE */, L"ABc\0D", 5, w, 16) == 3 && w[0] == 'a' && w[2] == 'c');
     CHECK(__crtLCMapStringEx(L"en-US", 0x200, L"xy", 2, w, 16) == 2 && w[0] == 'X' && w[1] == 'Y');
     SetLastError(0xdeadbeef);
     CHECK(__crtLCMapStringW(L"en-US", 0x200, L"abcdef", -1, w, 3) == 0 && GetLastError() == 122);
@@ -2901,7 +2923,7 @@ static void test_time_base()
     void *seen[7];
     for (int i = 0; i < 7; i++) {
         seen[i] = GetProcAddress(msvcp, ids[i]);
-        CHECK(seen[i] && *(size_t *)seen[i] == 0);
+        CHECK_B(seen[i] && *(size_t *)seen[i] == 0);
         for (int j = 0; j < i; j++) CHECK(seen[i] != seen[j]);
     }
     const bool *intl_t = (const bool *)GetProcAddress(msvcp, "?intl@?$moneypunct@_W$00@std@@2_NB");
@@ -2946,27 +2968,27 @@ static void test_special_math()
     CHECK(nearf(SMF(hypot3f, f_dddf)(2, 3, 6), 7) && nearf(SMF(comp_ellint_1f, f_df)(0), pi / 2));
     /* domain errors are NaN, poles infinities (Microsoft's Boost policy) */
     double r;
-    r = SMF(laguerre, f_ud)(2, -1); CHECK(r != r);
-    r = SMF(assoc_laguerre, f_uud)(2, 1, -1); CHECK(r != r);
+    r = SMF(laguerre, f_ud)(2, -1); CHECK_B(r != r);
+    r = SMF(assoc_laguerre, f_uud)(2, 1, -1); CHECK_B(r != r);
     r = SMF(legendre, f_ud)(2, 1.5); CHECK(r != r);
     r = SMF(assoc_legendre, f_uud)(1, 1, 2); CHECK(r != r);
     r = SMF(beta, f_dd)(-1, 2); CHECK(r != r);
     r = SMF(comp_ellint_2, f_d)(1.5); CHECK(r != r);
     r = SMF(comp_ellint_3, f_dd)(1.5, 0.5); CHECK(r != r);
-    r = SMF(cyl_bessel_i, f_dd)(-1, 1); CHECK(r != r);
-    r = SMF(cyl_bessel_j, f_dd)(1, -1); CHECK(r != r);
-    r = SMF(cyl_bessel_k, f_dd)(-1, 1); CHECK(r != r);
+    r = SMF(cyl_bessel_i, f_dd)(-1, 1); CHECK_B(r != r);
+    r = SMF(cyl_bessel_j, f_dd)(1, -1); CHECK_B(r != r);
+    r = SMF(cyl_bessel_k, f_dd)(-1, 1); CHECK_B(r != r);
     r = SMF(cyl_neumann, f_dd)(1, -1); CHECK(r != r);
-    r = SMF(ellint_1, f_dd)(1.5, 0.5); CHECK(r != r);
-    r = SMF(ellint_2, f_dd)(1.5, 0.5); CHECK(r != r);
+    r = SMF(ellint_1, f_dd)(1.5, 0.5); CHECK_B(r != r);
+    r = SMF(ellint_2, f_dd)(1.5, 0.5); CHECK_B(r != r);
     r = SMF(ellint_3, f_ddd)(0.5, 2, 1); CHECK(r != r);
     r = SMF(sph_bessel, f_ud)(1, -1); CHECK(r != r);
     r = SMF(sph_neumann, f_ud)(1, -1); CHECK(r != r);
     r = SMF(hermite, f_ud)(2, nan); CHECK(r != r);
-    float rf = SMF(cyl_bessel_jf, f_ddf)(-1, 1); CHECK(rf != rf);
-    rf = SMF(laguerref, f_udf)(1, -1); CHECK(rf != rf);
-    CHECK(SMF(comp_ellint_1, f_d)(1) == inf && SMF(comp_ellint_1, f_d)(-1) == inf && SMF(comp_ellint_3, f_dd)(0.5, 1) == inf);
-    CHECK(SMF(riemann_zeta, f_d)(1) == inf && SMF(expint, f_d)(0) == -inf && SMF(cyl_bessel_k, f_dd)(1, 0) == inf);
+    float rf = SMF(cyl_bessel_jf, f_ddf)(-1, 1); CHECK_B(rf != rf);
+    rf = SMF(laguerref, f_udf)(1, -1); CHECK_B(rf != rf);
+    CHECK_B(SMF(comp_ellint_1, f_d)(1) == inf && SMF(comp_ellint_1, f_d)(-1) == inf && SMF(comp_ellint_3, f_dd)(0.5, 1) == inf);
+    CHECK_B(SMF(riemann_zeta, f_d)(1) == inf && SMF(expint, f_d)(0) == -inf && SMF(cyl_bessel_k, f_dd)(1, 0) == inf);
     CHECK(SMF(sph_neumann, f_ud)(1, 0) == -inf);
 #undef SMF
 }
@@ -2994,13 +3016,13 @@ static void test_tzdb()
     CHECK(s && s->begin == 1711846800000.0 && s->end == 1729990800000.0 && s->abbrev && s->abbrev[0]);
     __std_tzdb_delete_sys_info(s);
     s = __std_tzdb_get_sys_info("America/New_York_and_more", 16, 1704067200000.0);   /* only the length counts; winter */
-    CHECK(s && s->err == 0 && s->offset == -18000000 && s->save == 0 && s->abbrev && !strcmp(s->abbrev, "EST"));
+    CHECK_B(s && s->err == 0 && s->offset == -18000000 && s->save == 0 && s->abbrev && !strcmp(s->abbrev, "EST"));
     __std_tzdb_delete_sys_info(s);
     s = __std_tzdb_get_sys_info("Etc/UTC", 7, 0);
     CHECK(s && s->err == 0 && s->offset == 0 && s->save == 0 && s->begin < -1e300 && s->end > 1e300);   /* no transitions */
     __std_tzdb_delete_sys_info(s);
     s = __std_tzdb_get_sys_info("\xff\xfe", 2, 0);       /* not UTF-8 */
-    CHECK(s && s->err == 2);
+    CHECK_B(s && s->err == 2);
     __std_tzdb_delete_sys_info(s);
 
     /* leap seconds: from the registry like Windows; none unless the value exists */
@@ -3027,9 +3049,15 @@ static void test_tzdb()
 
 int main(void)
 {
+    const char *cl = GetCommandLineA(), *nat = strstr(cl, " native");   /* no CRT: no argv */
+    native = nat && !nat[7];
     char path[260];
-    void *h = GetModuleHandleA("msvcp140.dll");           /* served by Titania: no file next to the program */
+    void *h = GetModuleHandleA("msvcp140.dll");           /* builtin (no file next to the program) or the prefix's */
     CHECK(h && GetModuleFileNameA(h, path, sizeof path) && strstr(path, "system32") != nullptr);
+    if (native) {                                         /* really the prefix's file */
+        CHECK(GetFileAttributesA(path) != 0xFFFFFFFF);
+        CHECK(GetProcAddress(h, "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ") != nullptr);
+    }
     test_throwers();
     test_system_errors();
     test_error_maps();

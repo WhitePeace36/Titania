@@ -119,16 +119,15 @@ template <class T, class F> T wsto(F narrow_fn, const char16_t *s, char16_t **en
       return wsto<T>([f](const char *b, char **en, int32_t pt, int *) { return f(b, en, pt); }, s, e, p, nullptr); }
 WSTO(Stod, double) WSTO(Stof, float) WSTO(Stold, double)
 
-/* _To_byte/_To_wide: path conversions in the ANSI code page (MAX_PATH buffers) */
-static WINAPI char *tt_To_byte(const char16_t *src, char *dst)
+/* _To_byte/_To_wide: path conversions in the ANSI code page (MAX_PATH buffers); like Microsoft's they
+ * return the converted length with the terminator (bug: the builtin returned the buffer) */
+static WINAPI int tt_To_byte(const char16_t *src, char *dst)
 {
-    k32<int (WINAPI *)(UINT, DWORD, const char16_t *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte")(0, 0, src, -1, dst, 260, nullptr, nullptr);
-    return dst;
+    return k32<int (WINAPI *)(UINT, DWORD, const char16_t *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte")(0, 0, src, -1, dst, 260, nullptr, nullptr);
 }
-static WINAPI char16_t *tt_To_wide(const char *src, char16_t *dst)
+static WINAPI int tt_To_wide(const char *src, char16_t *dst)
 {
-    k32<int (WINAPI *)(UINT, DWORD, const char *, int, char16_t *, int)>("MultiByteToWideChar")(0, 0, src, -1, dst, 260);
-    return dst;
+    return k32<int (WINAPI *)(UINT, DWORD, const char *, int, char16_t *, int)>("MultiByteToWideChar")(0, 0, src, -1, dst, 260);
 }
 static WINAPI void *tt_Crt_new_delete_assign(void *self, const void *) { return self; }
 

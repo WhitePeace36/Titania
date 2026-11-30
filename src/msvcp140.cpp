@@ -205,7 +205,7 @@ const char *future_message(int code)
     case 3: return "promise already satisfied";
     case 4: return "no state";
     }
-    return "unknown future error";
+    return nullptr;   /* Microsoft's _Future_error_map: future_error::what() is NULL for other codes */
 }
 WINAPI const char *future_what(const system_error_obj *e) { return future_message(e->code.value); }
 } // namespace
@@ -301,14 +301,14 @@ static WINAPI int tt_Winerror_map(int err)
     }
     return 0;
 }
-/* the system message without its trailing line break; 0 when there is none */
+/* the system message's length without its trailing line break (which stays in the buffer: no NUL is
+ * written at that length, as in Microsoft's msvcp140); 0 when there is none */
 static WINAPI ULONG tt_Winerror_message(ULONG err, char *buf, ULONG size)
 {
     auto fmt = api<DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, char *, DWORD, void *)>("kernel32", "FormatMessageA");
     if (!buf || !size) return 0;
     DWORD n = fmt(0x1000 /* FROM_SYSTEM */ | 0x200 /* IGNORE_INSERTS */, nullptr, err, 0, buf, size, nullptr);
     while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) n--;
-    if (n) buf[n] = 0;
     return n;
 }
 
@@ -342,6 +342,7 @@ WINAPI basic_string<char> *cat_msg_iostream(const category *c, basic_string<char
 WINAPI basic_string<char> *cat_msg_future(const category *, basic_string<char> *ret, int ev)
 {
     const char *s = future_message(ev);
+    if (!s) return cat_msg_generic(nullptr, ret, ev);   /* _Future_error_map, else _Syserror_map */
     string_init(ret, s, strlen(s));
     return ret;
 }
