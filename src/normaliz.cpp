@@ -78,31 +78,70 @@ static const void *form_instance(int form)
 static bool ascii(const WCHAR *s, int n) { for (int i = 0; i < n; i++) if (s[i] >= 0x80) return false; return true; }
 static int str_len(const WCHAR *s, int n) { return n < 0 ? (int)tt_wcslen(s) : n; }
 
-/* the counts include the terminator when the source length is -1, as on Windows */
+/* the size a query returns: Windows does not normalize to find out, it estimates (three code units per
+ * source unit for C/D, eighteen for KC/KD; above 64, max(64, n + n/8)) -- programs allocate that much */
+static int estimate(int form, int n)
+{
+    int64_t e = (int64_t)n * (form == 1 || form == 2 ? 3 : 18);
+    if (e > 64) e = n + n / 8 > 64 ? n + n / 8 : 64;
+    return (int)e;
+}
+static bool valid_form(int form) { return form == 1 || form == 2 || form == 5 || form == 6 || form == 13; }
+/* normalize n units (terminator included when the caller gave -1); > dstlen: the length needed */
+static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, DWORD *err)
+{
+    *err = 0;
+    /* an unpaired surrogate: ERROR_NO_UNICODE_TRANSLATION, the result its position (after a lone high
+     * surrogate, at a lone low one) */
+    for (int i = 0; i < n; i++) {
+        if (src[i] >= 0xD800 && src[i] < 0xDC00) { if (i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] < 0xE000) { i++; continue; } *err = ERROR_NO_UNICODE_TRANSLATION_; return i + 1; }
+        if (src[i] >= 0xDC00 && src[i] < 0xE000) { *err = ERROR_NO_UNICODE_TRANSLATION_; return i; }
+    }
+    if (ascii(src, n)) { if (n <= dstlen) memmove(dst, src, (size_t)n * 2); return n; }
+    if (!icu_load()) { *err = ERROR_NOT_SUPPORTED_; return 0; }
+    UErrorCode e = 0;
+    int out = icu.normalize(form_instance(form == 13 ? 5 : form), src, n, dst, dstlen, &e);
+    if (e > 0 && e != 15 /* U_BUFFER_OVERFLOW_ERROR */) { *err = ERROR_NO_UNICODE_TRANSLATION_; return 0; }
+    return out;
+}
+/* NormalizeString: a query (no buffer) returns the estimate; a buffer too small fails with
+ * ERROR_INSUFFICIENT_BUFFER and minus the length needed; success sets ERROR_SUCCESS. The counts include
+ * the terminator when the source length is -1. (Bugs: a query returned the exact length and left
+ * GetLastError alone; srclen 0 was an error; NormalizationIDNA (13) was refused.) */
 static WINAPI int tt_NormalizeString(int form, const WCHAR *src, int srclen, WCHAR *dst, int dstlen)
 {
-    if (!src || srclen == 0 || srclen < -1 || dstlen < 0 || (form != 1 && form != 2 && form != 5 && form != 6)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-    int n = str_len(src, srclen), term = srclen < 0 ? 1 : 0, out;
-    if (ascii(src, n)) out = n;
-    else if (icu_load()) {
-        UErrorCode e = 0;
-        out = icu.normalize(form_instance(form), src, n, dstlen ? dst : nullptr, dstlen ? dstlen : 0, &e);
-        if (e > 0 && e != 15 /* U_BUFFER_OVERFLOW_ERROR */) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
-        if (!dstlen) return out + term;
-        if (out + term > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
-        if (term) dst[out] = 0;
-        tt_set_last_error(0);
-        return out + term;
-    } else { tt_set_last_error(ERROR_NOT_SUPPORTED_); return 0; }
-    if (!dstlen) return out + term;
-    if (out + term > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
-    memmove(dst, src, (size_t)(out + term) * 2);
+    if (!valid_form(form) || !src || srclen < -1 || dstlen < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    int n = srclen < 0 ? (int)tt_wcslen(src) + 1 : srclen;
+    if (!n) { tt_set_last_error(0); return 0; }
+    if (!dstlen) { tt_set_last_error(0); return estimate(form, n); }
+    if (!dst) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    DWORD err;
+    int out = normalize(form, src, n, dst, dstlen, &err);
+    if (err) { tt_set_last_error(err); return -out; }
+    if (out > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return -out; }
     tt_set_last_error(0);
-    return out + term;
+    return out;
+}
+/* ntdll's forms: NTSTATUS, *dstlen in and out */
+static WINAPI NTSTATUS tt_RtlNormalizeString(ULONG form, const WCHAR *src, int srclen, WCHAR *dst, int *dstlen)
+{
+    if (!form || !src || !dstlen || srclen < -1 || *dstlen < 0) return (NTSTATUS)0xC000000D;
+    if (!valid_form((int)form)) return (NTSTATUS)0xC0000034;   /* STATUS_OBJECT_NAME_NOT_FOUND: no such table */
+    int n = srclen < 0 ? (int)tt_wcslen(src) + 1 : srclen;
+    if (!n) { *dstlen = 0; return 0; }
+    if (!dst || !*dstlen) { *dstlen = estimate((int)form, n); return 0; }
+    DWORD err;
+    int out = normalize((int)form, src, n, dst, *dstlen, &err);
+    if (err == ERROR_NO_UNICODE_TRANSLATION_) { *dstlen = out; return (NTSTATUS)0xC0000512; }   /* STATUS_NO_UNICODE_TRANSLATION */
+    if (err) return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
+    if (out > *dstlen) { *dstlen = out; return (NTSTATUS)0xC0000023; }
+    *dstlen = out;
+    return 0;
 }
 static WINAPI BOOL tt_IsNormalizedString(int form, const WCHAR *src, int srclen)
 {
-    if (!src || srclen < -1 || (form != 1 && form != 2 && form != 5 && form != 6)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!src || srclen < -1 || !valid_form(form)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (form == 13) form = 5;
     int n = str_len(src, srclen);
     tt_set_last_error(0);
     if (ascii(src, n)) return TRUE;
@@ -111,6 +150,18 @@ static WINAPI BOOL tt_IsNormalizedString(int form, const WCHAR *src, int srclen)
     BOOL r = icu.is_normalized(form_instance(form), src, n, &e) != 0;
     if (e > 0) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return FALSE; }
     return r;
+}
+
+static WINAPI NTSTATUS tt_RtlIsNormalizedString(ULONG form, const WCHAR *src, int srclen, BOOLEAN *res)
+{
+    if (!res) return (NTSTATUS)0xC000000D;
+    DWORD old = tt_get_last_error();
+    BOOL r = tt_IsNormalizedString((int)form, src, srclen);
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(old);
+    if (!r && e) return (NTSTATUS)0xC000000D;
+    *res = r ? 1 : 0;
+    return 0;
 }
 
 /* IDN_ALLOW_UNASSIGNED 1, IDN_USE_STD3_ASCII_RULES 2, IDN_EMAIL_ADDRESS 4, IDN_RAW_PUNYCODE 8 */
@@ -147,7 +198,21 @@ copy:
 static WINAPI int tt_IdnToAscii(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn) { return idn(true, f, s, n, d, dn); }
 static WINAPI int tt_IdnToUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn) { return idn(false, f, s, n, d, dn); }
 /* nameprep (IDNA2003) maps to NFKC for the strings applications pass in practice */
-static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn) { (void)f; return tt_NormalizeString(5, s, n, d, dn); }
+static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn)
+{
+    (void)f;
+    if (!s || n == 0 || n < -1 || dn < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    int len = n < 0 ? (int)tt_wcslen(s) + 1 : n;
+    WCHAR tmp[512];
+    DWORD err;
+    int out = normalize(5, s, len, tmp, 512, &err);
+    if (err) { tt_set_last_error(err); return 0; }
+    if (out > 512) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
+    if (!dn) return out;
+    if (out > dn) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    memcpy(d, tmp, (size_t)out * 2);
+    return out;
+}
 
 /* FoldStringW: MAP_FOLDCZONE (compatibility-zone characters to their standard forms), MAP_PRECOMPOSED /
  * MAP_COMPOSITE (NFC / NFD), MAP_FOLDDIGITS (any decimal digit to ASCII), MAP_EXPAND_LIGATURES */
@@ -235,5 +300,5 @@ static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char 
 }
 
 TT_EXPORTS("kernel32", normaliz,
-    TT_X(NormalizeString), TT_X(IsNormalizedString), TT_X(IdnToAscii), TT_X(IdnToUnicode), TT_X(IdnToNameprepUnicode),
+    TT_X(NormalizeString), TT_X(IsNormalizedString), TT_X(RtlNormalizeString), TT_X(RtlIsNormalizedString), TT_X(IdnToAscii), TT_X(IdnToUnicode), TT_X(IdnToNameprepUnicode),
     TT_X(FoldStringW), TT_X(FoldStringA))

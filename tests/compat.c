@@ -186,6 +186,42 @@ static void test_normalize(void)
     CHECK(norm(NormalizationKC, L"\xFB01", 1, out, 64) == 2 && out[0] == 'f' && out[1] == 'i');
     CHECK(norm(NormalizationC, L"e\x0301", -1, NULL, 0) >= 2);
     CHECK(isnorm(NormalizationC, L"\x00E9", 1) && !isnorm(NormalizationD, L"\x00E9", 1));
+    /* bugs (Wine's locale test, Windows-verified): a size query returns Windows' estimate, not the exact
+     * length, and every success sets ERROR_SUCCESS; a buffer too small returns minus the length needed;
+     * an unpaired surrogate is ERROR_NO_UNICODE_TRANSLATION with its position; srclen 0 is no error */
+    SetLastError(0xdeadbeef);
+    CHECK(norm(NormalizationC, L"D\x0323\x0307", -1, NULL, 0) == 12 && GetLastError() == ERROR_SUCCESS);
+    CHECK(norm(NormalizationKD, L"D\x0323\x0307", -1, NULL, 0) == 64);
+    SetLastError(0xdeadbeef);
+    CHECK(norm(NormalizationC, L"D\x0323\x0307", -1, out, 64) == 3 && out[0] == 0x1e0c && out[1] == 0x307 && GetLastError() == ERROR_SUCCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(norm(NormalizationD, L"\x1e0a", -1, out, 1) == -3 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0xdeadbeef);
+    CHECK(norm(NormalizationC, L"AB\xd800Z", -1, out, 64) == -3 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+    CHECK(norm(NormalizationC, L"ABCD\xdc12Z", -1, out, 64) == -4 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+    SetLastError(0xdeadbeef);
+    CHECK(norm(NormalizationC, L"abc", 0, out, 64) == 0 && GetLastError() == ERROR_SUCCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(norm(3, L"abc", -1, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(norm(13 /* IDNA */, L"ABC", -1, NULL, 0) > 0);
+    {
+        typedef NTSTATUS (WINAPI *rtlnorm_t)(ULONG, const WCHAR *, int, WCHAR *, int *);
+        typedef NTSTATUS (WINAPI *rtlisnorm_t)(ULONG, const WCHAR *, int, BOOLEAN *);
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        rtlnorm_t rn = (rtlnorm_t)GetProcAddress(nt, "RtlNormalizeString");          /* were missing */
+        rtlisnorm_t rin = (rtlisnorm_t)GetProcAddress(nt, "RtlIsNormalizedString");
+        int len = 0; BOOLEAN b = FALSE;
+        CHECK(rn && rin);
+        if (rn && rin) {
+            CHECK(rn(NormalizationC, L"e\x0301", 2, NULL, &len) == 0 && len == 6);
+            len = 64; CHECK(rn(NormalizationC, L"e\x0301", 2, out, &len) == 0 && len == 1 && out[0] == 0xe9);
+            len = 0; CHECK(rn(NormalizationD, L"\x00e9", 1, out, &len) == 0 && len == 3);   /* a query */
+            len = 1; CHECK(rn(NormalizationD, L"\x00e9", 1, out, &len) == (NTSTATUS)0xC0000023 && len == 2);
+            len = 0; CHECK(rn(7, L"abc", 3, NULL, &len) == (NTSTATUS)0xC0000034);
+            CHECK(rin(NormalizationD, L"e\x0301", 2, &b) == 0 && b);
+            CHECK(rin(NormalizationC, L"e\x0301", 2, &b) == 0 && !b);
+        }
+    }
     CHECK(to_ascii(0, L"b\x00FC" L"cher.example", -1, out, 64) && !wcscmp(out, L"xn--bcher-kva.example"));
     CHECK(to_uni(0, L"xn--bcher-kva.example", -1, out, 64) && !wcscmp(out, L"b\x00FC" L"cher.example"));
 }
