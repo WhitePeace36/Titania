@@ -746,6 +746,38 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     return s;
 }
 store *collection_new() { store *s = new store(); s->kind = SK_COLLECTION; return s; }
+/* the physical stores behind system stores are shared by every open in the process, so a
+ * certificate one handle adds (or deletes) is seen through all others, chain engines included;
+ * read-only opens get no add-enabled sibling instead of a read-only copy */
+pthread_mutex_t phys_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<std::pair<std::string, store *>> *phys_cache;
+store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *err)
+{
+    char key[16]; snprintf(key, sizeof key, "%u|", (unsigned)loc);
+    std::string k = key + canon_name(name);
+    for (auto &c : k) c = (char)tolower((unsigned char)c);
+    tt::ScopedLock l(phys_lock);
+    if (!phys_cache) phys_cache = new std::vector<std::pair<std::string, store *>>();
+    for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); return e.second; }
+    /* writable when the key can be opened so; created unless only existing ones are wanted */
+    store *s = physical_store(loc, name, flags & ~OPEN_READONLY, err);
+    if (!s) return physical_store(loc, name, OPEN_READONLY | OPEN_EXISTING, err);   /* read-only access: not shared */
+    store_addref(s);   /* the cache's reference */
+    phys_cache->push_back({ k, s });
+    return s;
+}
+void physical_forget(DWORD loc, const std::string &name)
+{
+    char key[16]; snprintf(key, sizeof key, "%u|", (unsigned)loc);
+    std::string k = key + canon_name(name);
+    for (auto &c : k) c = (char)tolower((unsigned char)c);
+    store *drop = nullptr;
+    {
+        tt::ScopedLock l(phys_lock);
+        if (phys_cache) for (auto it = phys_cache->begin(); it != phys_cache->end(); ++it) if (it->first == k) { drop = it->second; phys_cache->erase(it); break; }
+    }
+    store_release(drop);
+}
 void coll_add(store *coll, store *sib, DWORD flags, DWORD prio)
 {
     tt::ScopedLock l(coll->lock);
@@ -766,6 +798,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
         LONG r = api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
         if (!r) api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(loc_root(loc), w.data());
         *err = r ? (DWORD)r : 0;
+        physical_forget(loc, name);
         return nullptr;
     }
     store *coll = collection_new();
@@ -773,8 +806,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
     bool any = false;
     DWORD e = 0;
     auto add = [&](DWORD l, bool primary) {
-        store *p = physical_store(l, name, primary ? flags : (flags | OPEN_EXISTING), &e);
-        if (!p && !primary) { DWORD e2; p = physical_store(l, name, OPEN_READONLY | OPEN_EXISTING, &e2); }
+        store *p = physical_shared(l, name, primary ? flags & ~OPEN_READONLY : (flags | OPEN_EXISTING), &e);
         if (p) { coll_add(coll, p, primary && !(flags & OPEN_READONLY) ? 1 : 0, 0); store_release(p); any = true; }
         return p != nullptr;
     };
@@ -784,7 +816,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
         store_release(coll); *err = ERROR_FILE_NOT_FOUND; return nullptr;
     }
     if (!primary_ok && !(flags & OPEN_READONLY)) {   /* the standard stores always exist: make the key */
-        DWORD e2; store *p = physical_store(loc, name, flags & ~OPEN_EXISTING, &e2);
+        DWORD e2; store *p = physical_shared(loc, name, flags & ~OPEN_EXISTING, &e2);
         if (p) { coll_add(coll, p, 1, 0); store_release(p); any = true; }
     }
     /* current-user stores include the machine's (Windows: the .LocalMachine physical store) */

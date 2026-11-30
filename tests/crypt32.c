@@ -780,6 +780,16 @@ static void test_system_and_registry_stores(void)
     my = CertOpenSystemStoreW(0, L"MY");
     CHECKERR(CertFindCertificateInStore(my, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL), CRYPT_E_NOT_FOUND);   /* the delete persisted */
     CertCloseStore(my, 0);
+    /* two opens of a system store see each other's changes (one registry store behind both) */
+    HCERTSTORE h1 = CertOpenSystemStoreW(0, L"CA"), h2 = CertOpenSystemStoreW(0, L"CA");
+    PCCERT_CONTEXT viah1 = NULL;
+    CHECK(CertAddEncodedCertificateToStore(h1, X509_ASN_ENCODING, fx_inter_der, sizeof fx_inter_der, CERT_STORE_ADD_REPLACE_EXISTING, &viah1));
+    PCCERT_CONTEXT seen = CertFindCertificateInStore(h2, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, viah1, NULL);
+    CHECK(seen != NULL);
+    CHECK(seen && CertDeleteCertificateFromStore(seen));
+    CHECKERR(CertFindCertificateInStore(h1, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, viah1, NULL), CRYPT_E_NOT_FOUND);
+    CertFreeCertificateContext(viah1);
+    CertCloseStore(h1, 0); CertCloseStore(h2, 0);
     /* ROOT has the host's CAs, read only */
     HCERTSTORE root = CertOpenStore(CERT_STORE_PROV_SYSTEM_A, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG, "Root");
     CHECK(root && count_certs(root) > 0);
@@ -1069,6 +1079,18 @@ static void test_chains(void)
     CHECK(ch && (ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT) && policy(CERT_CHAIN_POLICY_BASE, ch, 0, NULL, &el) == (DWORD)CERT_E_UNTRUSTEDROOT && el == 2);
     CHECK(policy(CERT_CHAIN_POLICY_BASE, ch, CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG, NULL, NULL) == 0);
     CertFreeCertificateChain(ch);
+    /* a root the user adds is trusted by the default engine from then on (it was built already) */
+    HCERTSTORE uroot = CertOpenSystemStoreW(0, L"Root");
+    PCCERT_CONTEXT ur = NULL;
+    CHECK(CertAddEncodedCertificateToStore(uroot, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_REPLACE_EXISTING, &ur));
+    ch = chain_of(NULL, fx_leaf_der, sizeof fx_leaf_der, extra, 0, NULL);
+    CHECK(ch && ch->TrustStatus.dwErrorStatus == 0 && ch->rgpChain[0]->cElement == 3);
+    CertFreeCertificateChain(ch);
+    CHECK(ur && CertDeleteCertificateFromStore(ur));
+    ch = chain_of(NULL, fx_leaf_der, sizeof fx_leaf_der, extra, 0, NULL);
+    CHECK(ch && (ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN));   /* gone again */
+    CertFreeCertificateChain(ch);
+    CertCloseStore(uroot, 0);
     /* revocation: the revoked leaf with its CRL at hand; the good leaf with the CRL; offline without */
     HCERTSTORE withcrl = pki_store();
     CertAddEncodedCRLToStore(withcrl, X509_ASN_ENCODING, fx_inter_crl, sizeof fx_inter_crl, CERT_STORE_ADD_NEW, NULL);
