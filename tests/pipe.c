@@ -226,6 +226,10 @@ int main(int argc, char **argv)
     CloseHandle(s); CloseHandle(port); CloseHandle(go);
     CHECK(CreateFileW(PIPE_A, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
     CHECK(!WaitNamedPipeW(PIPE_A, 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* a pipe that does not exist fails at once whatever the timeout (bug: it polled for the whole timeout) */
+    DWORD t0 = GetTickCount();
+    CHECK(!WaitNamedPipeW(PIPE_A, 3000) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(GetTickCount() - t0 < 1000);
 
     /* ---- synchronous byte pipe ---- */
     HANDLE b = CreateNamedPipeW(PIPE_B, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 0, 0, 0, NULL);

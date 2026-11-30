@@ -223,15 +223,12 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
     std::string path = name ? pipe_path(name) : std::string();
     free(u);
     if (path.empty()) { tt_set_last_error(123); return FALSE; }
-    /* an instance exists when the socket is alive; a listener with a backlog is always available */
-    DWORD waited = 0;
-    for (;;) {
-        struct stat st;
-        if (!stat(path.c_str(), &st) && S_ISSOCK(st.st_mode) && (alive(path, false) || alive(path, true))) return TRUE;
-        if (timeout == 0 || timeout == 1 /* NMPWAIT_NOWAIT */ || waited >= (timeout == 0xFFFFFFFF ? 0xFFFFFFFF : timeout)) break;
-        usleep(10000); waited += 10;
-        if (timeout != 0xFFFFFFFF && waited >= timeout) break;
-    }
+    /* an instance exists when the socket is alive; a listener with a backlog is always available.
+     * No pipe of that name fails at once whatever the timeout, as on Windows (the timeout is for
+     * busy instances). */
+    (void)timeout;
+    struct stat st;
+    if (!stat(path.c_str(), &st) && S_ISSOCK(st.st_mode) && (alive(path, false) || alive(path, true))) return TRUE;
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return FALSE;
 }
