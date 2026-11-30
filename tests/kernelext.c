@@ -24,7 +24,7 @@ static void CALLBACK wait_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_
 static DWORD WINAPI legacy_cb(void *ctx) { InterlockedIncrement(&legacy_count); SetEvent((HANDLE)ctx); return 0; }
 static void CALLBACK timerq_cb(void *ctx, BOOLEAN fired) { (void)ctx; if (fired) InterlockedIncrement(&timerq_count); }
 
-/* ---- national language support (src/nls.cpp; the runner sets TITANIA_LOCALE=en-US) ---- */
+/* ---- national language support (src/nls.cpp; any user locale, the runner sets TITANIA_LOCALE=en-US) ---- */
 /* closing a pool object from its own callback (bug: Close* waited for the object's callbacks to
  * finish, including the one calling it, and the worker deadlocked); the callbacks set an event after
  * the close returns */
@@ -189,22 +189,25 @@ static void test_nls(void)
     WCHAR b[128]; char a[128]; DWORD v; int r;
 
     /* defaults */
-    CHECK(GetUserDefaultLCID() == 0x409 && GetSystemDefaultLCID() == 0x409 && GetUserDefaultLangID() == 0x409);
-    CHECK(GetUserDefaultLocaleName(b, 128) == 6 && !wcscmp(b, L"en-US"));
+    /* bug: these expected an en-US user and failed from a shell with LANG/LC_TIME=de_*: the defaults
+     * follow the user's locale (nls_german_user checks a German one) */
+    LCID user = GetUserDefaultLCID();
+    CHECK(user && user != LOCALE_CUSTOM_UNSPECIFIED && GetUserDefaultLangID() == LANGIDFROMLCID(user));
+    CHECK(GetUserDefaultLocaleName(b, 128) > 1 && LocaleNameToLCID(b, 0) == user);
     SetLastError(0xdeadbeef);
     CHECK(GetUserDefaultLocaleName(b, 3) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    CHECK(GetThreadLocale() == 0x409);
+    CHECK(GetThreadLocale() == user);
     CHECK(SetThreadLocale(0x0407) && GetThreadLocale() == 0x0407);
     SetLastError(0xdeadbeef);
     CHECK(!SetThreadLocale(0x1000) && GetLastError() == ERROR_INVALID_PARAMETER && GetThreadLocale() == 0x0407);
-    CHECK(SetThreadLocale(LOCALE_USER_DEFAULT) && GetThreadLocale() == 0x409);
+    CHECK(SetThreadLocale(LOCALE_USER_DEFAULT) && GetThreadLocale() == user);
 
     /* names and LCIDs */
     CHECK(LocaleNameToLCID(L"de-DE", 0) == 0x0407 && LocaleNameToLCID(L"DE-de", 0) == 0x0407);
     CHECK(LocaleNameToLCID(L"de", 0) == 0x0407 && LocaleNameToLCID(L"de", LOCALE_ALLOW_NEUTRAL_NAMES) == 0x0007);
     CHECK(LocaleNameToLCID(L"zh-TW", 0) == 0x0404 && LocaleNameToLCID(L"de-DE_phoneb", 0) == 0x10407);
     CHECK(LocaleNameToLCID(L"en-DE", 0) == LOCALE_CUSTOM_UNSPECIFIED);       /* valid name without an LCID */
-    CHECK(LocaleNameToLCID(L"", 0) == LOCALE_INVARIANT && LocaleNameToLCID(NULL, 0) == 0x409);
+    CHECK(LocaleNameToLCID(L"", 0) == LOCALE_INVARIANT && LocaleNameToLCID(NULL, 0) == user);
     SetLastError(0xdeadbeef);
     CHECK(LocaleNameToLCID(L"xx-YY", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
@@ -227,7 +230,7 @@ static void test_nls(void)
     CHECK(IsValidLocaleName(L"fr-CA") && IsValidLocaleName(L"") && !IsValidLocaleName(L"xx-YY") && !IsValidLocaleName(NULL));
     CHECK(ResolveLocaleName(L"de", b, 128) && !wcscmp(b, L"de-DE"));
     CHECK(ResolveLocaleName(L"fr-FR", b, 128) && !wcscmp(b, L"fr-FR"));
-    CHECK(ConvertDefaultLocale(LOCALE_USER_DEFAULT) == 0x409 && ConvertDefaultLocale(0x0007) == 0x0407 && ConvertDefaultLocale(0x0c07) == 0x0c07);
+    CHECK(ConvertDefaultLocale(LOCALE_USER_DEFAULT) == user && ConvertDefaultLocale(0x0007) == 0x0407 && ConvertDefaultLocale(0x0c07) == 0x0c07);
 
     /* GetLocaleInfo: values from ICU, in Windows' format */
     static const struct { const WCHAR *loc; LCTYPE t; const WCHAR *want; } info[] = {
@@ -760,9 +763,34 @@ static void test_process_accounting(void)
         FreeLibrary(dlg);
     }
 }
+/* A German (Germany) user: what Windows reports for the user default locale. The user locale follows
+ * TITANIA_LOCALE, then LC_ALL, LC_TIME and LANG, as Windows' follows the Region settings. */
+static int nls_german_user(void)
+{
+    WCHAR b[128]; SYSTEMTIME st = { 2003, 1, 0, 2, 13, 5, 9, 0 };
+    CHECK(GetUserDefaultLCID() == 0x0407 && GetUserDefaultLangID() == 0x0407 && GetThreadLocale() == 0x0407);
+    CHECK(GetUserDefaultLocaleName(b, 128) == 6 && !wcscmp(b, L"de-DE"));
+    CHECK(LocaleNameToLCID(NULL, 0) == 0x0407 && LocaleNameToLCID(L"", 0) == LOCALE_INVARIANT);
+    CHECK(LocaleNameToLCID(LOCALE_NAME_SYSTEM_DEFAULT, 0) == GetSystemDefaultLCID());
+    CHECK(ConvertDefaultLocale(LOCALE_USER_DEFAULT) == 0x0407 && ConvertDefaultLocale(LOCALE_SYSTEM_DEFAULT) == GetSystemDefaultLCID());
+    CHECK(ConvertDefaultLocale(0) == 0x0407 && ConvertDefaultLocale(LANG_NEUTRAL) == 0x0407);
+    CHECK(ConvertDefaultLocale(LOCALE_INVARIANT) == LOCALE_INVARIANT && ConvertDefaultLocale(0x0009) == 0x0409);
+    CHECK(GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SDECIMAL, b, 128) == 2 && !wcscmp(b, L","));
+    CHECK(GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STHOUSAND, b, 128) == 2 && !wcscmp(b, L"."));
+    CHECK(GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, b, 128) && !wcscmp(b, L"02.01.2003"));
+    CHECK(GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &st, NULL, b, 128) && !wcscmp(b, L"Donnerstag, 2. Januar 2003"));
+    CHECK(GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &st, NULL, b, 128) && !wcscmp(b, L"13:05:09"));
+    CHECK(GetNumberFormatW(LOCALE_USER_DEFAULT, 0, L"1234.5", NULL, b, 128) && !wcscmp(b, L"1.234,50"));
+    if (fails) { printf("%d failures (German user)\n", fails); return 1; }
+    printf("NLS DE OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
+    /* tests/run_tests.sh: TITANIA_LOCALE=de-DE kernelext.exe nls-de */
+    if (argc > 1 && !strcmp(argv[1], "nls-de")) return nls_german_user();
     /* one process heap: CRT, HeapAlloc, LocalAlloc and CoTaskMemAlloc memory can be mixed */
     void *p = HeapAlloc(GetProcessHeap(), 0, 100); free(p);
     p = malloc(77); CHECK(HeapSize(GetProcessHeap(), 0, p) == 77 && _msize(p) == 77); CHECK(HeapFree(GetProcessHeap(), 0, p));
@@ -808,13 +836,13 @@ int main(int argc, char **argv)
 
     /* date and time formatting (en-US) */
     SYSTEMTIME st = { 2003, 1, 0, 2, 13, 5, 9, 0 }; WCHAR buf[128];
-    CHECK(GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, buf, 128) && !wcscmp(buf, L"1/2/2003"));
-    CHECK(GetDateFormatW(LOCALE_USER_DEFAULT, 0, &st, L"dddd', 'MMMM dd yyyy", buf, 128) && !wcscmp(buf, L"Thursday, January 02 2003"));
-    CHECK(GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &st, NULL, NULL, 0) == (int)wcslen(L"Thursday, January 2, 2003") + 1);
-    CHECK(GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &st, NULL, buf, 128) && !wcscmp(buf, L"1:05:09 PM"));
-    CHECK(GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_FORCE24HOURFORMAT | TIME_NOSECONDS, &st, NULL, buf, 128) && !wcscmp(buf, L"13:05"));
+    CHECK(GetDateFormatW(0x409, DATE_SHORTDATE, &st, NULL, buf, 128) && !wcscmp(buf, L"1/2/2003"));
+    CHECK(GetDateFormatW(0x409, 0, &st, L"dddd', 'MMMM dd yyyy", buf, 128) && !wcscmp(buf, L"Thursday, January 02 2003"));
+    CHECK(GetDateFormatW(0x409, DATE_LONGDATE, &st, NULL, NULL, 0) == (int)wcslen(L"Thursday, January 2, 2003") + 1);
+    CHECK(GetTimeFormatW(0x409, 0, &st, NULL, buf, 128) && !wcscmp(buf, L"1:05:09 PM"));
+    CHECK(GetTimeFormatW(0x409, TIME_FORCE24HOURFORMAT | TIME_NOSECONDS, &st, NULL, buf, 128) && !wcscmp(buf, L"13:05"));
     char abuf[64];
-    CHECK(GetDateFormatA(LOCALE_USER_DEFAULT, 0, &st, "yy-MM-dd", abuf, 64) && !strcmp(abuf, "03-01-02"));
+    CHECK(GetDateFormatA(0x409, 0, &st, "yy-MM-dd", abuf, 64) && !strcmp(abuf, "03-01-02"));
 
     /* time zones with an explicit rule: CET/CEST (last Sunday of March 2:00 .. last Sunday of October 3:00) */
     TIME_ZONE_INFORMATION cet = { 0 };

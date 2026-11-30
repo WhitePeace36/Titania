@@ -113,6 +113,9 @@ run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, ho
 run "atom (local/global atoms, Rtl atom tables, Nt*Atom, the session tables shared by processes, RegisterWindowMessage/RegisterClipboardFormat, dead lock owners)" "ATOM OK" env TITANIA_STRICT=1 ../titania atom.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 run "kernelext tz (GetTimeZoneInformation rules and names for Europe/Berlin)" "KERNELEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania kernelext.exe tz
+run "kernelext with a German user (TITANIA_LOCALE=de-DE: default LCIDs, ConvertDefaultLocale, formats)" "NLS DE OK" env TITANIA_STRICT=1 TITANIA_LOCALE=de-DE ../titania kernelext.exe nls-de
+run "kernelext with a German user from LC_ALL=de_DE.UTF-8" "NLS DE OK" env -u TITANIA_LOCALE LC_ALL=de_DE.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe nls-de
+run "kernelext from a shell with LANG/LC_TIME=de_AT (no TITANIA_LOCALE)" "KERNELEXT OK" env -u TITANIA_LOCALE -u LC_ALL LANG=de_AT.UTF-8 LC_TIME=de_AT.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
 run "security with TITANIA_UAC=1 (filtered administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
