@@ -835,6 +835,7 @@ public:
             if (started_) return AUDCLNT_E_NOT_STOPPED;
             if (event_mode_ && !event_) return AUDCLNT_E_EVENTHANDLE_NOT_SET;
             started_ = true;
+            if (capture_ && !was_started_) discont_ = true;   /* Windows flags the first packet a stream ever records */
             was_started_ = true;
             cork(false);
             pthread_cond_signal(&cond_);
@@ -1182,6 +1183,9 @@ private:
                  * than the period (PipeWire's graph may run at 1024 frames) must not overrun the endpoint
                  * buffer; the rest waits in the server stream, which drops data if the reader stalls */
                 UINT32 budget = bufsize_ - held_;
+                /* a full buffer is an overrun: the oldest period goes and the next packet says so
+                 * (bug: the data waited in the server stream, which dropped it unnoticed) */
+                if (!budget) budget = period_frames_;
                 staging2_.resize((size_t)period_frames_ * fmt_.block);
                 float pk[32] = {};
                 bool any = false;

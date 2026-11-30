@@ -354,6 +354,7 @@ static void test_sessions(IMMDevice *dev)
 
 /* ------------------------------------------------------------------ capture */
 /* reads the available packets the way the SDK samples do; appends float frames to out */
+static int pkt_n, pkt_discont_first, pkt_discont_later;   /* DATA_DISCONTINUITY on the first / a later packet read */
 static int read_packets(IAudioCaptureClient *cc, float *out, int max_frames, int ch, int check_api, UINT64 *expect)
 {
     int got = 0;
@@ -363,6 +364,8 @@ static int read_packets(IAudioCaptureClient *cc, float *out, int max_frames, int
         HRESULT hr = IAudioCaptureClient_GetBuffer(cc, &data, &frames, &flags, &pos, &qpc);
         if (hr != S_OK) { CHECK(0, "capture GetBuffer hr=%lx", hr); return got; }
         CHECK(frames == next, "GetBuffer frames %u != GetNextPacketSize %u", frames, next);
+        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) { if (pkt_n) pkt_discont_later = 1; else pkt_discont_first = 1; }
+        pkt_n++;
         if (*expect != (UINT64)-1 && !(flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))
             CHECK(pos == *expect, "device position %llu, expected %llu", (unsigned long long)pos, (unsigned long long)*expect);
         if (check_api) {
@@ -576,7 +579,23 @@ static void test_capture(IMMDeviceEnumerator *en)
     CHECK(timeouts == 0, "capture event timeouts %d", timeouts);
     CHECK(got > (int)mix->nSamplesPerSec * 8 / 10 && got < (int)mix->nSamplesPerSec * 13 / 10, "captured %d frames in 1 s", got);
     CHECK(ratio > 0.8 && level > 0.05, "capture has the 1 kHz tone (ratio %.2f, rms %.3f)", ratio, level);
+    /* the first packet a stream records is flagged (Wine's Windows-verified capture.c; bug: not flagged) */
+    CHECK(pkt_discont_first, "DATA_DISCONTINUITY on the first packet");
     CHECK(IAudioClient_Reset(ac) == S_OK && IAudioClient_GetCurrentPadding(ac, &pad) == S_OK && pad == 0, "capture Reset empties the buffer");
+    /* after Reset it is not; an overrun is (bug: the server stream dropped the data unnoticed) */
+    pkt_n = pkt_discont_first = pkt_discont_later = 0;
+    expect = (UINT64)-1;
+    IAudioClient_Start(ac);
+    WaitForSingleObject(ev, 500);
+    read_packets(cc, NULL, 0, ch, 0, &expect);
+    CHECK(!pkt_discont_first && !pkt_discont_later, "no discontinuity after Reset");
+    Sleep(400);   /* the endpoint buffer holds 30 ms */
+    IAudioClient_GetCurrentPadding(ac, &pad);
+    UINT32 bsz = 0; IAudioClient_GetBufferSize(ac, &bsz);
+    CHECK(pad == bsz, "a full buffer after an overrun: %u of %u", pad, bsz);
+    for (int i = 0; i < 20; i++) { WaitForSingleObject(ev, 100); read_packets(cc, NULL, 0, ch, 0, &expect); }
+    CHECK(pkt_discont_first || pkt_discont_later, "DATA_DISCONTINUITY after an overrun");
+    IAudioClient_Stop(ac);
     free(buf); CoTaskMemFree(mix);
     IAudioCaptureClient_Release(cc); IAudioClient_Release(ac); IMMDevice_Release(mic);
 }
