@@ -1,0 +1,625 @@
+/*
+ * WIC pixel formats and conversions (IWICFormatConverter, WICConvertBitmapSource, the encoders).
+ *
+ * Rules (Windows'):
+ *   - 8/16-bit integer formats are gamma (sRGB) encoded; float, half, fixed-point and RGBE formats are
+ *     linear (scRGB). Converting between the two applies the sRGB transfer function to colour, never alpha.
+ *   - straight -> premultiplied: c * a / 255 rounded; premultiplied -> straight: c * 255 / a rounded
+ *     (clamped), 0 for a == 0. Premultiplied -> a format without alpha drops alpha (the colour as
+ *     composited on black); premultiplied -> premultiplied keeps the values.
+ *   - colour -> gray: Y = 0.2126 R + 0.7152 G + 0.0722 B on the stored values, taken as linear, then
+ *     sRGB-encoded for integer gray formats (red 255 -> 127, green -> 220, blue -> 76).
+ *   - formats without alpha read as opaque; 32bppBGR/RGB are written with 0xFF in the unused byte.
+ *   - indexed destinations take the nearest palette entry; pixels at or below the alpha threshold
+ *     (percent) take the palette's first transparent entry.
+ *
+ * Fast paths cover the 8-bit formats games and GDI+ use (palette/gray lookups to 32 bpp, BGR(A)/RGB(A)
+ * swizzles, premultiply/unpremultiply with SSE2); everything else goes through a float RGBA row.
+ */
+#include "wic.h"
+#include <math.h>
+#include <emmintrin.h>
+#include <algorithm>
+
+#define PF(g, n, bpp, ch, num, fl, id) { &GUID_WICPixelFormat##g, n, bpp, ch, num, fl, id }
+static const wic_pf pfs[] = {
+    PF(DontCare, "Undefined", 0, 0, NUM_UNSPEC, 0, PFI_NONE),
+    PF(1bppIndexed, "1bpp Indexed", 1, 1, NUM_INDEXED, PF_INDEXED | PF_CONVERT, PFI_I1),
+    PF(2bppIndexed, "2bpp Indexed", 2, 1, NUM_INDEXED, PF_INDEXED | PF_CONVERT, PFI_I2),
+    PF(4bppIndexed, "4bpp Indexed", 4, 1, NUM_INDEXED, PF_INDEXED | PF_CONVERT, PFI_I4),
+    PF(8bppIndexed, "8bpp Indexed", 8, 1, NUM_INDEXED, PF_INDEXED | PF_CONVERT, PFI_I8),
+    PF(BlackWhite, "Black and White", 1, 1, NUM_UINT, PF_GRAY | PF_CONVERT, PFI_BW),
+    PF(2bppGray, "2bpp Gray", 2, 1, NUM_UINT, PF_GRAY | PF_CONVERT, PFI_G2),
+    PF(4bppGray, "4bpp Gray", 4, 1, NUM_UINT, PF_GRAY | PF_CONVERT, PFI_G4),
+    PF(8bppGray, "8bpp Gray", 8, 1, NUM_UINT, PF_GRAY | PF_CONVERT, PFI_G8),
+    PF(8bppAlpha, "8bpp Alpha", 8, 1, NUM_UINT, PF_ALPHA | PF_CONVERT, PFI_A8),
+    PF(16bppBGR555, "16bpp BGR555", 16, 3, NUM_UINT, PF_CONVERT, PFI_555),
+    PF(16bppBGR565, "16bpp BGR565", 16, 3, NUM_UINT, PF_CONVERT, PFI_565),
+    PF(16bppBGRA5551, "16bpp BGRA5551", 16, 4, NUM_UINT, PF_ALPHA | PF_CONVERT, PFI_5551),
+    PF(16bppGray, "16bpp Gray", 16, 1, NUM_UINT, PF_GRAY | PF_CONVERT, PFI_G16),
+    PF(24bppBGR, "24bpp BGR", 24, 3, NUM_UINT, PF_CONVERT, PFI_BGR24),
+    PF(24bppRGB, "24bpp RGB", 24, 3, NUM_UINT, PF_CONVERT, PFI_RGB24),
+    PF(32bppBGR, "32bpp BGR", 32, 3, NUM_UINT, PF_CONVERT, PFI_BGR32),
+    PF(32bppBGRA, "32bpp BGRA", 32, 4, NUM_UINT, PF_ALPHA | PF_CONVERT, PFI_BGRA),
+    PF(32bppPBGRA, "32bpp PBGRA", 32, 4, NUM_UINT, PF_ALPHA | PF_PREMUL | PF_CONVERT, PFI_PBGRA),
+    PF(32bppRGB, "32bpp RGB", 32, 3, NUM_UINT, PF_CONVERT, PFI_RGB32),
+    PF(32bppRGBA, "32bpp RGBA", 32, 4, NUM_UINT, PF_ALPHA | PF_CONVERT, PFI_RGBA),
+    PF(32bppPRGBA, "32bpp PRGBA", 32, 4, NUM_UINT, PF_ALPHA | PF_PREMUL | PF_CONVERT, PFI_PRGBA),
+    PF(32bppGrayFloat, "32bpp GrayFloat", 32, 1, NUM_FLOAT, PF_GRAY | PF_LINEAR | PF_CONVERT, PFI_GF32),
+    PF(48bppRGB, "48bpp RGB", 48, 3, NUM_UINT, PF_CONVERT, PFI_RGB48),
+    PF(48bppBGR, "48bpp BGR", 48, 3, NUM_UINT, PF_CONVERT, PFI_BGR48),
+    PF(64bppRGB, "64bpp RGB", 64, 3, NUM_UINT, PF_CONVERT, PFI_RGB64),
+    PF(64bppRGBA, "64bpp RGBA", 64, 4, NUM_UINT, PF_ALPHA | PF_CONVERT, PFI_RGBA64),
+    PF(64bppBGRA, "64bpp BGRA", 64, 4, NUM_UINT, PF_ALPHA | PF_CONVERT, PFI_BGRA64),
+    PF(64bppPRGBA, "64bpp PRGBA", 64, 4, NUM_UINT, PF_ALPHA | PF_PREMUL | PF_CONVERT, PFI_PRGBA64),
+    PF(64bppPBGRA, "64bpp PBGRA", 64, 4, NUM_UINT, PF_ALPHA | PF_PREMUL | PF_CONVERT, PFI_PBGRA64),
+    PF(16bppGrayFixedPoint, "16bpp GrayFixedPoint", 16, 1, NUM_FIXED, PF_GRAY | PF_LINEAR | PF_CONVERT, PFI_G16FIX),
+    PF(32bppBGR101010, "32bpp BGR101010", 32, 3, NUM_UINT, PF_CONVERT, PFI_BGR101010),
+    PF(48bppRGBFixedPoint, "48bpp RGBFixedPoint", 48, 3, NUM_FIXED, PF_LINEAR | PF_CONVERT, PFI_RGB48FIX),
+    PF(48bppBGRFixedPoint, "48bpp BGRFixedPoint", 48, 3, NUM_FIXED, PF_LINEAR | PF_CONVERT, PFI_BGR48FIX),
+    PF(96bppRGBFixedPoint, "96bpp RGBFixedPoint", 96, 3, NUM_FIXED, PF_LINEAR | PF_CONVERT, PFI_RGB96FIX),
+    PF(96bppRGBFloat, "96bpp RGBFloat", 96, 3, NUM_FLOAT, PF_LINEAR | PF_CONVERT, PFI_RGB96F),
+    PF(128bppRGBAFloat, "128bpp RGBAFloat", 128, 4, NUM_FLOAT, PF_ALPHA | PF_LINEAR | PF_CONVERT, PFI_RGBA128F),
+    PF(128bppPRGBAFloat, "128bpp PRGBAFloat", 128, 4, NUM_FLOAT, PF_ALPHA | PF_PREMUL | PF_LINEAR | PF_CONVERT, PFI_PRGBA128F),
+    PF(128bppRGBFloat, "128bpp RGBFloat", 128, 3, NUM_FLOAT, PF_LINEAR | PF_CONVERT, PFI_RGB128F),
+    PF(32bppCMYK, "32bpp CMYK", 32, 4, NUM_UINT, PF_CMYK | PF_CONVERT, PFI_CMYK32),
+    PF(64bppRGBAFixedPoint, "64bpp RGBAFixedPoint", 64, 4, NUM_FIXED, PF_ALPHA | PF_LINEAR | PF_CONVERT, PFI_RGBA64FIX),
+    PF(64bppBGRAFixedPoint, "64bpp BGRAFixedPoint", 64, 4, NUM_FIXED, PF_ALPHA | PF_LINEAR | PF_CONVERT, PFI_BGRA64FIX),
+    PF(64bppRGBFixedPoint, "64bpp RGBFixedPoint", 64, 3, NUM_FIXED, PF_LINEAR | PF_CONVERT, PFI_RGB64FIX),
+    PF(128bppRGBAFixedPoint, "128bpp RGBAFixedPoint", 128, 4, NUM_FIXED, PF_ALPHA | PF_LINEAR | PF_CONVERT, PFI_RGBA128FIX),
+    PF(128bppRGBFixedPoint, "128bpp RGBFixedPoint", 128, 3, NUM_FIXED, PF_LINEAR | PF_CONVERT, PFI_RGB128FIX),
+    PF(64bppRGBAHalf, "64bpp RGBAHalf", 64, 4, NUM_FLOAT, PF_ALPHA | PF_LINEAR | PF_CONVERT, PFI_RGBA64H),
+    PF(64bppPRGBAHalf, "64bpp PRGBAHalf", 64, 4, NUM_FLOAT, PF_ALPHA | PF_PREMUL | PF_LINEAR | PF_CONVERT, PFI_PRGBA64H),
+    PF(64bppRGBHalf, "64bpp RGBHalf", 64, 3, NUM_FLOAT, PF_LINEAR | PF_CONVERT, PFI_RGB64H),
+    PF(48bppRGBHalf, "48bpp RGBHalf", 48, 3, NUM_FLOAT, PF_LINEAR | PF_CONVERT, PFI_RGB48H),
+    PF(32bppRGBE, "32bpp RGBE", 32, 4, NUM_FLOAT, PF_LINEAR | PF_CONVERT, PFI_RGBE),
+    PF(16bppGrayHalf, "16bpp GrayHalf", 16, 1, NUM_FLOAT, PF_GRAY | PF_LINEAR | PF_CONVERT, PFI_G16H),
+    PF(32bppGrayFixedPoint, "32bpp GrayFixedPoint", 32, 1, NUM_FIXED, PF_GRAY | PF_LINEAR | PF_CONVERT, PFI_G32FIX),
+    PF(32bppRGBA1010102, "32bpp RGBA1010102", 32, 4, NUM_UINT, PF_ALPHA | PF_CONVERT, PFI_RGBA1010102),
+    PF(32bppRGBA1010102XR, "32bpp RGBA1010102XR", 32, 4, NUM_FIXED, PF_ALPHA | PF_LINEAR | PF_CONVERT, PFI_RGBA1010102XR),
+    PF(32bppR10G10B10A2, "32bpp R10G10B10A2", 32, 4, NUM_UINT, PF_ALPHA | PF_CONVERT, PFI_R10G10B10A2),
+    PF(32bppR10G10B10A2HDR10, "32bpp R10G10B10A2HDR10", 32, 4, NUM_UINT, PF_ALPHA, PFI_NONE),
+    PF(64bppCMYK, "64bpp CMYK", 64, 4, NUM_UINT, PF_CMYK | PF_CONVERT, PFI_CMYK64),
+    PF(24bpp3Channels, "24bpp 3Channels", 24, 3, NUM_UINT, 0, PFI_NONE),
+    PF(32bpp4Channels, "32bpp 4Channels", 32, 4, NUM_UINT, 0, PFI_NONE),
+    PF(40bpp5Channels, "40bpp 5Channels", 40, 5, NUM_UINT, 0, PFI_NONE),
+    PF(48bpp6Channels, "48bpp 6Channels", 48, 6, NUM_UINT, 0, PFI_NONE),
+    PF(56bpp7Channels, "56bpp 7Channels", 56, 7, NUM_UINT, 0, PFI_NONE),
+    PF(64bpp8Channels, "64bpp 8Channels", 64, 8, NUM_UINT, 0, PFI_NONE),
+    PF(48bpp3Channels, "48bpp 3Channels", 48, 3, NUM_UINT, 0, PFI_NONE),
+    PF(64bpp4Channels, "64bpp 4Channels", 64, 4, NUM_UINT, 0, PFI_NONE),
+    PF(40bppCMYKAlpha, "40bpp CMYKAlpha", 40, 5, NUM_UINT, PF_ALPHA, PFI_NONE),
+    PF(80bppCMYKAlpha, "80bpp CMYKAlpha", 80, 5, NUM_UINT, PF_ALPHA, PFI_NONE),
+    PF(8bppY, "8bpp Y", 8, 1, NUM_UINT, 0, PFI_NONE),
+    PF(8bppCb, "8bpp Cb", 8, 1, NUM_UINT, 0, PFI_NONE),
+    PF(8bppCr, "8bpp Cr", 8, 1, NUM_UINT, 0, PFI_NONE),
+    PF(16bppCbCr, "16bpp CbCr", 16, 2, NUM_UINT, 0, PFI_NONE),
+};
+#undef PF
+
+const wic_pf *wic_pf_find(const GUID &g)
+{
+    for (const wic_pf &p : pfs) if (*p.guid == g) return &p;
+    return nullptr;
+}
+const wic_pf *wic_pf_by_id(int id)
+{
+    for (const wic_pf &p : pfs) if (p.id == id && id) return &p;
+    return nullptr;
+}
+const wic_pf *wic_pf_list(size_t *n) { *n = sizeof pfs / sizeof pfs[0]; return pfs; }
+
+bool wic_can_convert(const wic_pf *s, const wic_pf *d)
+{
+    return s && d && (s->flags & PF_CONVERT) && (d->flags & PF_CONVERT);
+}
+
+/* ---- scalar helpers ---- */
+static inline float srgb_to_linear(float c)
+{
+    if (c <= 0.04045f) return c / 12.92f;
+    return powf((c + 0.055f) / 1.055f, 2.4f);
+}
+static inline float linear_to_srgb(float c)
+{
+    if (c <= 0.0031308f) return c * 12.92f;
+    return 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+}
+static inline float half_to_float(uint16_t h)
+{
+    uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, f;
+    if (!e) {
+        if (!m) f = s;
+        else { e = 127 - 15 + 1; while (!(m & 0x400)) { m <<= 1; e--; } m &= 0x3ff; f = s | (e << 23) | (m << 13); }
+    } else if (e == 31) f = s | 0x7f800000 | (m << 13);
+    else f = s | ((e + 127 - 15) << 23) | (m << 13);
+    float r; memcpy(&r, &f, 4); return r;
+}
+static inline uint16_t float_to_half(float v)
+{
+    uint32_t f; memcpy(&f, &v, 4);
+    uint32_t s = (f >> 16) & 0x8000; int e = (int)((f >> 23) & 0xff) - 127 + 15; uint32_t m = f & 0x7fffff;
+    if (((f >> 23) & 0xff) == 0xff) return (uint16_t)(s | 0x7c00 | (m ? 0x200 : 0));
+    if (e >= 31) return (uint16_t)(s | 0x7c00);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)s;
+        m |= 0x800000; int shift = 14 - e;
+        uint32_t r = m >> shift; if ((m >> (shift - 1)) & 1) r++;
+        return (uint16_t)(s | r);
+    }
+    uint32_t r = s | ((uint32_t)e << 10) | (m >> 13);
+    if (m & 0x1000) r++;   /* round half up */
+    return (uint16_t)r;
+}
+static inline BYTE u8(float v) { v = v * 255.0f + 0.5f; return v <= 0 ? 0 : v >= 255 ? 255 : (BYTE)v; }
+static inline uint16_t u16(float v) { v = v * 65535.0f + 0.5f; return v <= 0 ? 0 : v >= 65535 ? 65535 : (uint16_t)v; }
+static inline uint32_t un(float v, int bits) { float mx = (float)((1u << bits) - 1); v = v * mx + 0.5f; return v <= 0 ? 0 : v >= mx ? (uint32_t)mx : (uint32_t)v; }
+static inline int16_t fix13(float v) { v = v * 8192.0f; v += v < 0 ? -0.5f : 0.5f; return (int16_t)std::clamp(v, -32768.0f, 32767.0f); }
+static inline int32_t fix24(float v) { double d = (double)v * 16777216.0; d += d < 0 ? -0.5 : 0.5; return (int32_t)std::clamp(d, -2147483648.0, 2147483647.0); }
+static inline uint16_t rd16(const BYTE *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t rd32(const BYTE *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline float rdf(const BYTE *p) { float v; memcpy(&v, p, 4); return v; }
+static inline void wr16(BYTE *p, uint16_t v) { memcpy(p, &v, 2); }
+static inline void wr32(BYTE *p, uint32_t v) { memcpy(p, &v, 4); }
+static inline void wrf(BYTE *p, float v) { memcpy(p, &v, 4); }
+static inline unsigned div255(unsigned x) { x += 128; return (x + (x >> 8)) >> 8; }   /* round(x / 255) for x <= 65025 */
+
+/* unpremultiply table: unp[a][c] = round(c * 255 / a) clamped */
+static BYTE (*unp_table)[256];
+static const BYTE (*unpremul_table(void))[256]
+{
+    BYTE (*t)[256] = __atomic_load_n(&unp_table, __ATOMIC_ACQUIRE);
+    if (t) return t;
+    t = (BYTE (*)[256])malloc(256 * 256);
+    for (unsigned a = 0; a < 256; a++)
+        for (unsigned c = 0; c < 256; c++) t[a][c] = !a ? 0 : (BYTE)std::min(255u, (c * 255 + a / 2) / a);
+    BYTE (*exp)[256] = nullptr;
+    if (!__atomic_compare_exchange_n(&unp_table, &exp, t, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(t); t = exp; }
+    return t;
+}
+
+/* gray from colour: integer formats store sRGB(Y), Y in [0,1] -> 8-bit through a table */
+static BYTE *gray_lut;   /* 4097 entries over Y */
+static inline BYTE y_to_gray8(float y)
+{
+    BYTE *t = __atomic_load_n(&gray_lut, __ATOMIC_ACQUIRE);
+    if (!t) {
+        t = (BYTE *)malloc(4097);
+        for (int i = 0; i <= 4096; i++) t[i] = u8(linear_to_srgb(i / 4096.0f));
+        BYTE *exp = nullptr;
+        if (!__atomic_compare_exchange_n(&gray_lut, &exp, t, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(t); t = exp; }
+    }
+    if (y <= 0) return 0;
+    if (y >= 1) return 255;
+    float f = y * 4096.0f; int i = (int)f; float fr = f - i;
+    return fr < 0.5f || i == 4096 ? t[i] : t[i + 1];
+}
+
+/* ---- generic path: rows of float RGBA ---- */
+struct px { float r, g, b, a; };
+
+static inline unsigned sub_index(const BYTE *s, UINT x, UINT bpp)
+{
+    switch (bpp) {
+    case 1: return (s[x >> 3] >> (7 - (x & 7))) & 1;
+    case 2: return (s[x >> 2] >> (6 - 2 * (x & 3))) & 3;
+    case 4: return (s[x >> 1] >> (4 - 4 * (x & 1))) & 15;
+    default: return s[x];
+    }
+}
+static inline void put_index(BYTE *d, UINT x, UINT bpp, unsigned v)
+{
+    switch (bpp) {
+    case 1: { BYTE m = (BYTE)(0x80 >> (x & 7)); d[x >> 3] = (BYTE)((d[x >> 3] & ~m) | (v ? m : 0)); break; }
+    case 2: { int sh = 6 - 2 * (x & 3); d[x >> 2] = (BYTE)((d[x >> 2] & ~(3 << sh)) | ((v & 3) << sh)); break; }
+    case 4: { int sh = 4 - 4 * (x & 1); d[x >> 1] = (BYTE)((d[x >> 1] & ~(15 << sh)) | ((v & 15) << sh)); break; }
+    default: d[x] = (BYTE)v;
+    }
+}
+static inline px from_color(WICColor c) { return { ((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, (c & 255) / 255.0f, (c >> 24) / 255.0f }; }
+
+static void load_row(const wic_pf *f, const BYTE *s, UINT w, px *o, const WICColor *pal, UINT npal)
+{
+    const float k8 = 1 / 255.0f, k16 = 1 / 65535.0f;
+    switch (f->id) {
+    case PFI_I1: case PFI_I2: case PFI_I4: case PFI_I8:
+        for (UINT x = 0; x < w; x++) { unsigned i = sub_index(s, x, f->bpp); o[x] = i < npal ? from_color(pal[i]) : px{ 0, 0, 0, 1 }; }
+        break;
+    case PFI_BW: case PFI_G2: case PFI_G4: {
+        float mx = (float)((1u << f->bpp) - 1);
+        for (UINT x = 0; x < w; x++) { float g = sub_index(s, x, f->bpp) / mx; o[x] = { g, g, g, 1 }; }
+        break;
+    }
+    case PFI_G8: for (UINT x = 0; x < w; x++) { float g = s[x] * k8; o[x] = { g, g, g, 1 }; } break;
+    case PFI_G16: for (UINT x = 0; x < w; x++) { float g = rd16(s + 2 * x) * k16; o[x] = { g, g, g, 1 }; } break;
+    case PFI_A8: for (UINT x = 0; x < w; x++) o[x] = { 0, 0, 0, s[x] * k8 }; break;
+    case PFI_555: case PFI_5551:
+        for (UINT x = 0; x < w; x++) {
+            unsigned v = rd16(s + 2 * x), b = v & 31, g = (v >> 5) & 31, r = (v >> 10) & 31;
+            o[x] = { ((r << 3) | (r >> 2)) * k8, ((g << 3) | (g >> 2)) * k8, ((b << 3) | (b >> 2)) * k8, f->id == PFI_5551 ? (float)(v >> 15) : 1.0f };
+        }
+        break;
+    case PFI_565:
+        for (UINT x = 0; x < w; x++) {
+            unsigned v = rd16(s + 2 * x), b = v & 31, g = (v >> 5) & 63, r = v >> 11;
+            o[x] = { ((r << 3) | (r >> 2)) * k8, ((g << 2) | (g >> 4)) * k8, ((b << 3) | (b >> 2)) * k8, 1 };
+        }
+        break;
+    case PFI_BGR24: for (UINT x = 0; x < w; x++, s += 3) o[x] = { s[2] * k8, s[1] * k8, s[0] * k8, 1 }; break;
+    case PFI_RGB24: for (UINT x = 0; x < w; x++, s += 3) o[x] = { s[0] * k8, s[1] * k8, s[2] * k8, 1 }; break;
+    case PFI_BGR32: for (UINT x = 0; x < w; x++, s += 4) o[x] = { s[2] * k8, s[1] * k8, s[0] * k8, 1 }; break;
+    case PFI_RGB32: for (UINT x = 0; x < w; x++, s += 4) o[x] = { s[0] * k8, s[1] * k8, s[2] * k8, 1 }; break;
+    case PFI_BGRA: case PFI_PBGRA: for (UINT x = 0; x < w; x++, s += 4) o[x] = { s[2] * k8, s[1] * k8, s[0] * k8, s[3] * k8 }; break;
+    case PFI_RGBA: case PFI_PRGBA: for (UINT x = 0; x < w; x++, s += 4) o[x] = { s[0] * k8, s[1] * k8, s[2] * k8, s[3] * k8 }; break;
+    case PFI_GF32: for (UINT x = 0; x < w; x++) { float g = rdf(s + 4 * x); o[x] = { g, g, g, 1 }; } break;
+    case PFI_RGB48: for (UINT x = 0; x < w; x++, s += 6) o[x] = { rd16(s) * k16, rd16(s + 2) * k16, rd16(s + 4) * k16, 1 }; break;
+    case PFI_BGR48: for (UINT x = 0; x < w; x++, s += 6) o[x] = { rd16(s + 4) * k16, rd16(s + 2) * k16, rd16(s) * k16, 1 }; break;
+    case PFI_RGB64: for (UINT x = 0; x < w; x++, s += 8) o[x] = { rd16(s) * k16, rd16(s + 2) * k16, rd16(s + 4) * k16, 1 }; break;
+    case PFI_RGBA64: case PFI_PRGBA64: for (UINT x = 0; x < w; x++, s += 8) o[x] = { rd16(s) * k16, rd16(s + 2) * k16, rd16(s + 4) * k16, rd16(s + 6) * k16 }; break;
+    case PFI_BGRA64: case PFI_PBGRA64: for (UINT x = 0; x < w; x++, s += 8) o[x] = { rd16(s + 4) * k16, rd16(s + 2) * k16, rd16(s) * k16, rd16(s + 6) * k16 }; break;
+    case PFI_G16FIX: for (UINT x = 0; x < w; x++) { float g = (int16_t)rd16(s + 2 * x) / 8192.0f; o[x] = { g, g, g, 1 }; } break;
+    case PFI_BGR101010:
+        for (UINT x = 0; x < w; x++) { uint32_t v = rd32(s + 4 * x); o[x] = { ((v >> 20) & 1023) / 1023.0f, ((v >> 10) & 1023) / 1023.0f, (v & 1023) / 1023.0f, 1 }; }
+        break;
+    case PFI_RGB48FIX: for (UINT x = 0; x < w; x++, s += 6) o[x] = { (int16_t)rd16(s) / 8192.0f, (int16_t)rd16(s + 2) / 8192.0f, (int16_t)rd16(s + 4) / 8192.0f, 1 }; break;
+    case PFI_BGR48FIX: for (UINT x = 0; x < w; x++, s += 6) o[x] = { (int16_t)rd16(s + 4) / 8192.0f, (int16_t)rd16(s + 2) / 8192.0f, (int16_t)rd16(s) / 8192.0f, 1 }; break;
+    case PFI_RGB64FIX: for (UINT x = 0; x < w; x++, s += 8) o[x] = { (int16_t)rd16(s) / 8192.0f, (int16_t)rd16(s + 2) / 8192.0f, (int16_t)rd16(s + 4) / 8192.0f, 1 }; break;
+    case PFI_RGBA64FIX: for (UINT x = 0; x < w; x++, s += 8) o[x] = { (int16_t)rd16(s) / 8192.0f, (int16_t)rd16(s + 2) / 8192.0f, (int16_t)rd16(s + 4) / 8192.0f, (int16_t)rd16(s + 6) / 8192.0f }; break;
+    case PFI_BGRA64FIX: for (UINT x = 0; x < w; x++, s += 8) o[x] = { (int16_t)rd16(s + 4) / 8192.0f, (int16_t)rd16(s + 2) / 8192.0f, (int16_t)rd16(s) / 8192.0f, (int16_t)rd16(s + 6) / 8192.0f }; break;
+    case PFI_RGB96FIX: case PFI_RGB128FIX: {
+        UINT step = f->bpp / 8;
+        for (UINT x = 0; x < w; x++, s += step) o[x] = { (int32_t)rd32(s) / 16777216.0f, (int32_t)rd32(s + 4) / 16777216.0f, (int32_t)rd32(s + 8) / 16777216.0f, 1 };
+        break;
+    }
+    case PFI_RGBA128FIX: for (UINT x = 0; x < w; x++, s += 16) o[x] = { (int32_t)rd32(s) / 16777216.0f, (int32_t)rd32(s + 4) / 16777216.0f, (int32_t)rd32(s + 8) / 16777216.0f, (int32_t)rd32(s + 12) / 16777216.0f }; break;
+    case PFI_G32FIX: for (UINT x = 0; x < w; x++) { float g = (int32_t)rd32(s + 4 * x) / 16777216.0f; o[x] = { g, g, g, 1 }; } break;
+    case PFI_RGB96F: for (UINT x = 0; x < w; x++, s += 12) o[x] = { rdf(s), rdf(s + 4), rdf(s + 8), 1 }; break;
+    case PFI_RGB128F: for (UINT x = 0; x < w; x++, s += 16) o[x] = { rdf(s), rdf(s + 4), rdf(s + 8), 1 }; break;
+    case PFI_RGBA128F: case PFI_PRGBA128F: for (UINT x = 0; x < w; x++, s += 16) o[x] = { rdf(s), rdf(s + 4), rdf(s + 8), rdf(s + 12) }; break;
+    case PFI_RGBA64H: case PFI_PRGBA64H: for (UINT x = 0; x < w; x++, s += 8) o[x] = { half_to_float(rd16(s)), half_to_float(rd16(s + 2)), half_to_float(rd16(s + 4)), half_to_float(rd16(s + 6)) }; break;
+    case PFI_RGB64H: for (UINT x = 0; x < w; x++, s += 8) o[x] = { half_to_float(rd16(s)), half_to_float(rd16(s + 2)), half_to_float(rd16(s + 4)), 1 }; break;
+    case PFI_RGB48H: for (UINT x = 0; x < w; x++, s += 6) o[x] = { half_to_float(rd16(s)), half_to_float(rd16(s + 2)), half_to_float(rd16(s + 4)), 1 }; break;
+    case PFI_G16H: for (UINT x = 0; x < w; x++) { float g = half_to_float(rd16(s + 2 * x)); o[x] = { g, g, g, 1 }; } break;
+    case PFI_RGBE:
+        for (UINT x = 0; x < w; x++, s += 4) {
+            if (!s[3]) { o[x] = { 0, 0, 0, 1 }; continue; }
+            float k = ldexpf(1.0f, (int)s[3] - (128 + 8));
+            o[x] = { s[0] * k, s[1] * k, s[2] * k, 1 };
+        }
+        break;
+    case PFI_RGBA1010102: case PFI_R10G10B10A2:
+        for (UINT x = 0; x < w; x++) { uint32_t v = rd32(s + 4 * x); o[x] = { (v & 1023) / 1023.0f, ((v >> 10) & 1023) / 1023.0f, ((v >> 20) & 1023) / 1023.0f, (v >> 30) / 3.0f }; }
+        break;
+    case PFI_RGBA1010102XR:
+        for (UINT x = 0; x < w; x++) {
+            uint32_t v = rd32(s + 4 * x);
+            o[x] = { ((int)(v & 1023) - 384) / 510.0f, ((int)((v >> 10) & 1023) - 384) / 510.0f, ((int)((v >> 20) & 1023) - 384) / 510.0f, (v >> 30) / 3.0f };
+        }
+        break;
+    case PFI_CMYK32:
+        for (UINT x = 0; x < w; x++, s += 4) {
+            float kk = 1 - s[3] * k8;
+            o[x] = { (1 - s[0] * k8) * kk, (1 - s[1] * k8) * kk, (1 - s[2] * k8) * kk, 1 };
+        }
+        break;
+    case PFI_CMYK64:
+        for (UINT x = 0; x < w; x++, s += 8) {
+            float kk = 1 - rd16(s + 6) * k16;
+            o[x] = { (1 - rd16(s) * k16) * kk, (1 - rd16(s + 2) * k16) * kk, (1 - rd16(s + 4) * k16) * kk, 1 };
+        }
+        break;
+    default: for (UINT x = 0; x < w; x++) o[x] = { 0, 0, 0, 1 };
+    }
+}
+
+static unsigned nearest(const WICColor *pal, UINT n, const px &p, int transparent, float thr)
+{
+    if (transparent >= 0 && p.a <= thr) return (unsigned)transparent;
+    int r = u8(p.r), g = u8(p.g), b = u8(p.b);
+    unsigned best = 0; int bd = 1 << 30;
+    for (UINT i = 0; i < n; i++) {
+        if ((int)i == transparent && transparent >= 0 && (pal[i] >> 24) == 0) continue;
+        int dr = (int)((pal[i] >> 16) & 255) - r, dg = (int)((pal[i] >> 8) & 255) - g, db = (int)(pal[i] & 255) - b;
+        int d = dr * dr + dg * dg + db * db;
+        if (d < bd) { bd = d; best = i; if (!d) break; }
+    }
+    return best;
+}
+
+static void store_row(const wic_pf *f, const px *in, UINT w, BYTE *d, const WICColor *pal, UINT npal, double thr_pct)
+{
+    switch (f->id) {
+    case PFI_I1: case PFI_I2: case PFI_I4: case PFI_I8: {
+        int tr = -1;
+        for (UINT i = 0; i < npal; i++) if (!(pal[i] >> 24)) { tr = (int)i; break; }
+        float thr = (float)(thr_pct / 100.0);
+        unsigned last_i = 0; px last = { -1, -1, -1, -1 };
+        if (f->bpp < 8) memset(d, 0, wic_row_bytes(f->bpp, w));
+        for (UINT x = 0; x < w; x++) {
+            if (in[x].r != last.r || in[x].g != last.g || in[x].b != last.b || in[x].a != last.a)
+                { last = in[x]; last_i = npal ? nearest(pal, npal, in[x], tr, thr) : 0; }
+            put_index(d, x, f->bpp, last_i);
+        }
+        break;
+    }
+    case PFI_BW: case PFI_G2: case PFI_G4: {
+        unsigned mx = (1u << f->bpp) - 1;
+        memset(d, 0, wic_row_bytes(f->bpp, w));
+        for (UINT x = 0; x < w; x++) {
+            float g = std::clamp(in[x].r, 0.0f, 1.0f);
+            put_index(d, x, f->bpp, f->id == PFI_BW ? (g >= 0.5f ? 1u : 0u) : (unsigned)(g * mx + 0.5f));
+        }
+        break;
+    }
+    case PFI_G8: for (UINT x = 0; x < w; x++) d[x] = u8(in[x].r); break;
+    case PFI_G16: for (UINT x = 0; x < w; x++) wr16(d + 2 * x, u16(in[x].r)); break;
+    case PFI_A8: for (UINT x = 0; x < w; x++) d[x] = u8(in[x].a); break;
+    case PFI_555: case PFI_5551:
+        for (UINT x = 0; x < w; x++)
+            wr16(d + 2 * x, (uint16_t)((u8(in[x].b) >> 3) | ((u8(in[x].g) >> 3) << 5) | ((u8(in[x].r) >> 3) << 10) |
+                                       (f->id == PFI_5551 && in[x].a >= 0.5f ? 0x8000 : 0)));
+        break;
+    case PFI_565: for (UINT x = 0; x < w; x++) wr16(d + 2 * x, (uint16_t)((u8(in[x].b) >> 3) | ((u8(in[x].g) >> 2) << 5) | ((u8(in[x].r) >> 3) << 11))); break;
+    case PFI_BGR24: for (UINT x = 0; x < w; x++, d += 3) { d[0] = u8(in[x].b); d[1] = u8(in[x].g); d[2] = u8(in[x].r); } break;
+    case PFI_RGB24: for (UINT x = 0; x < w; x++, d += 3) { d[0] = u8(in[x].r); d[1] = u8(in[x].g); d[2] = u8(in[x].b); } break;
+    case PFI_BGR32: for (UINT x = 0; x < w; x++, d += 4) { d[0] = u8(in[x].b); d[1] = u8(in[x].g); d[2] = u8(in[x].r); d[3] = 255; } break;
+    case PFI_RGB32: for (UINT x = 0; x < w; x++, d += 4) { d[0] = u8(in[x].r); d[1] = u8(in[x].g); d[2] = u8(in[x].b); d[3] = 255; } break;
+    case PFI_BGRA: case PFI_PBGRA: for (UINT x = 0; x < w; x++, d += 4) { d[0] = u8(in[x].b); d[1] = u8(in[x].g); d[2] = u8(in[x].r); d[3] = u8(in[x].a); } break;
+    case PFI_RGBA: case PFI_PRGBA: for (UINT x = 0; x < w; x++, d += 4) { d[0] = u8(in[x].r); d[1] = u8(in[x].g); d[2] = u8(in[x].b); d[3] = u8(in[x].a); } break;
+    case PFI_GF32: for (UINT x = 0; x < w; x++) wrf(d + 4 * x, in[x].r); break;
+    case PFI_RGB48: for (UINT x = 0; x < w; x++, d += 6) { wr16(d, u16(in[x].r)); wr16(d + 2, u16(in[x].g)); wr16(d + 4, u16(in[x].b)); } break;
+    case PFI_BGR48: for (UINT x = 0; x < w; x++, d += 6) { wr16(d, u16(in[x].b)); wr16(d + 2, u16(in[x].g)); wr16(d + 4, u16(in[x].r)); } break;
+    case PFI_RGB64: for (UINT x = 0; x < w; x++, d += 8) { wr16(d, u16(in[x].r)); wr16(d + 2, u16(in[x].g)); wr16(d + 4, u16(in[x].b)); wr16(d + 6, 65535); } break;
+    case PFI_RGBA64: case PFI_PRGBA64: for (UINT x = 0; x < w; x++, d += 8) { wr16(d, u16(in[x].r)); wr16(d + 2, u16(in[x].g)); wr16(d + 4, u16(in[x].b)); wr16(d + 6, u16(in[x].a)); } break;
+    case PFI_BGRA64: case PFI_PBGRA64: for (UINT x = 0; x < w; x++, d += 8) { wr16(d, u16(in[x].b)); wr16(d + 2, u16(in[x].g)); wr16(d + 4, u16(in[x].r)); wr16(d + 6, u16(in[x].a)); } break;
+    case PFI_G16FIX: for (UINT x = 0; x < w; x++) wr16(d + 2 * x, (uint16_t)fix13(in[x].r)); break;
+    case PFI_BGR101010: for (UINT x = 0; x < w; x++) wr32(d + 4 * x, un(in[x].b, 10) | (un(in[x].g, 10) << 10) | (un(in[x].r, 10) << 20)); break;
+    case PFI_RGB48FIX: for (UINT x = 0; x < w; x++, d += 6) { wr16(d, (uint16_t)fix13(in[x].r)); wr16(d + 2, (uint16_t)fix13(in[x].g)); wr16(d + 4, (uint16_t)fix13(in[x].b)); } break;
+    case PFI_BGR48FIX: for (UINT x = 0; x < w; x++, d += 6) { wr16(d, (uint16_t)fix13(in[x].b)); wr16(d + 2, (uint16_t)fix13(in[x].g)); wr16(d + 4, (uint16_t)fix13(in[x].r)); } break;
+    case PFI_RGB64FIX: for (UINT x = 0; x < w; x++, d += 8) { wr16(d, (uint16_t)fix13(in[x].r)); wr16(d + 2, (uint16_t)fix13(in[x].g)); wr16(d + 4, (uint16_t)fix13(in[x].b)); wr16(d + 6, 8192); } break;
+    case PFI_RGBA64FIX: for (UINT x = 0; x < w; x++, d += 8) { wr16(d, (uint16_t)fix13(in[x].r)); wr16(d + 2, (uint16_t)fix13(in[x].g)); wr16(d + 4, (uint16_t)fix13(in[x].b)); wr16(d + 6, (uint16_t)fix13(in[x].a)); } break;
+    case PFI_BGRA64FIX: for (UINT x = 0; x < w; x++, d += 8) { wr16(d, (uint16_t)fix13(in[x].b)); wr16(d + 2, (uint16_t)fix13(in[x].g)); wr16(d + 4, (uint16_t)fix13(in[x].r)); wr16(d + 6, (uint16_t)fix13(in[x].a)); } break;
+    case PFI_RGB96FIX: for (UINT x = 0; x < w; x++, d += 12) { wr32(d, (uint32_t)fix24(in[x].r)); wr32(d + 4, (uint32_t)fix24(in[x].g)); wr32(d + 8, (uint32_t)fix24(in[x].b)); } break;
+    case PFI_RGB128FIX: for (UINT x = 0; x < w; x++, d += 16) { wr32(d, (uint32_t)fix24(in[x].r)); wr32(d + 4, (uint32_t)fix24(in[x].g)); wr32(d + 8, (uint32_t)fix24(in[x].b)); wr32(d + 12, 1u << 24); } break;
+    case PFI_RGBA128FIX: for (UINT x = 0; x < w; x++, d += 16) { wr32(d, (uint32_t)fix24(in[x].r)); wr32(d + 4, (uint32_t)fix24(in[x].g)); wr32(d + 8, (uint32_t)fix24(in[x].b)); wr32(d + 12, (uint32_t)fix24(in[x].a)); } break;
+    case PFI_G32FIX: for (UINT x = 0; x < w; x++) wr32(d + 4 * x, (uint32_t)fix24(in[x].r)); break;
+    case PFI_RGB96F: for (UINT x = 0; x < w; x++, d += 12) { wrf(d, in[x].r); wrf(d + 4, in[x].g); wrf(d + 8, in[x].b); } break;
+    case PFI_RGB128F: for (UINT x = 0; x < w; x++, d += 16) { wrf(d, in[x].r); wrf(d + 4, in[x].g); wrf(d + 8, in[x].b); wrf(d + 12, 1.0f); } break;
+    case PFI_RGBA128F: case PFI_PRGBA128F: for (UINT x = 0; x < w; x++, d += 16) { wrf(d, in[x].r); wrf(d + 4, in[x].g); wrf(d + 8, in[x].b); wrf(d + 12, in[x].a); } break;
+    case PFI_RGBA64H: case PFI_PRGBA64H: for (UINT x = 0; x < w; x++, d += 8) { wr16(d, float_to_half(in[x].r)); wr16(d + 2, float_to_half(in[x].g)); wr16(d + 4, float_to_half(in[x].b)); wr16(d + 6, float_to_half(in[x].a)); } break;
+    case PFI_RGB64H: for (UINT x = 0; x < w; x++, d += 8) { wr16(d, float_to_half(in[x].r)); wr16(d + 2, float_to_half(in[x].g)); wr16(d + 4, float_to_half(in[x].b)); wr16(d + 6, 0x3c00); } break;
+    case PFI_RGB48H: for (UINT x = 0; x < w; x++, d += 6) { wr16(d, float_to_half(in[x].r)); wr16(d + 2, float_to_half(in[x].g)); wr16(d + 4, float_to_half(in[x].b)); } break;
+    case PFI_G16H: for (UINT x = 0; x < w; x++) wr16(d + 2 * x, float_to_half(in[x].r)); break;
+    case PFI_RGBE:
+        for (UINT x = 0; x < w; x++, d += 4) {
+            float r = std::max(in[x].r, 0.0f), g = std::max(in[x].g, 0.0f), b = std::max(in[x].b, 0.0f), m = std::max(r, std::max(g, b));
+            if (m < 1e-32f) { wr32(d, 0); continue; }
+            int e; float mant = frexpf(m, &e), k = mant * 256.0f / m;
+            d[0] = (BYTE)std::min(255.0f, r * k); d[1] = (BYTE)std::min(255.0f, g * k); d[2] = (BYTE)std::min(255.0f, b * k); d[3] = (BYTE)(e + 128);
+        }
+        break;
+    case PFI_RGBA1010102: case PFI_R10G10B10A2:
+        for (UINT x = 0; x < w; x++) wr32(d + 4 * x, un(in[x].r, 10) | (un(in[x].g, 10) << 10) | (un(in[x].b, 10) << 20) | (un(in[x].a, 2) << 30));
+        break;
+    case PFI_RGBA1010102XR: {
+        auto xr = [](float v) { float t = v * 510.0f + 384.0f + 0.5f; return (uint32_t)std::clamp(t, 0.0f, 1023.0f); };
+        for (UINT x = 0; x < w; x++) wr32(d + 4 * x, xr(in[x].r) | (xr(in[x].g) << 10) | (xr(in[x].b) << 20) | (un(in[x].a, 2) << 30));
+        break;
+    }
+    case PFI_CMYK32: case PFI_CMYK64:
+        for (UINT x = 0; x < w; x++) {
+            float r = std::clamp(in[x].r, 0.0f, 1.0f), g = std::clamp(in[x].g, 0.0f, 1.0f), b = std::clamp(in[x].b, 0.0f, 1.0f);
+            float k = 1 - std::max(r, std::max(g, b)), c = 0, m = 0, y = 0;
+            if (k < 1) { c = (1 - r - k) / (1 - k); m = (1 - g - k) / (1 - k); y = (1 - b - k) / (1 - k); }
+            if (f->id == PFI_CMYK32) { d[4 * x] = u8(c); d[4 * x + 1] = u8(m); d[4 * x + 2] = u8(y); d[4 * x + 3] = u8(k); }
+            else { wr16(d + 8 * x, u16(c)); wr16(d + 8 * x + 2, u16(m)); wr16(d + 8 * x + 4, u16(y)); wr16(d + 8 * x + 6, u16(k)); }
+        }
+        break;
+    default: break;
+    }
+}
+
+/* the float pipeline between load and store (see the rules at the top) */
+static void transform_row(const wic_pf *s, const wic_pf *d, px *p, UINT w)
+{
+    bool s_lin = s->flags & PF_LINEAR, d_lin = d->flags & PF_LINEAR;
+    bool s_pm = s->flags & PF_PREMUL, d_pm = d->flags & PF_PREMUL, d_alpha = d->flags & PF_ALPHA;
+    bool s_gray = (s->flags & PF_GRAY) != 0, d_gray = (d->flags & PF_GRAY) != 0;
+    if (s->id == PFI_A8 || d->id == PFI_A8) {   /* alpha only */
+        if (d->id == PFI_A8 && s_pm) return;
+        if (s->id == PFI_A8 && d_pm) return;
+        return;
+    }
+    bool gray_conv = d_gray && !s_gray;
+    bool cur_lin = s_lin;
+    bool keep_pm = s_pm && ((d_pm && s_lin == d_lin && !gray_conv) || (!d_alpha && (s_lin == d_lin || gray_conv)));
+    bool straight = !s_pm || !keep_pm;
+    if (s_pm && !keep_pm)
+        for (UINT x = 0; x < w; x++) { float a = p[x].a; if (a > 0) { p[x].r /= a; p[x].g /= a; p[x].b /= a; } else p[x].r = p[x].g = p[x].b = 0; }
+    if (gray_conv) {
+        for (UINT x = 0; x < w; x++) { float y = 0.2126f * p[x].r + 0.7152f * p[x].g + 0.0722f * p[x].b; p[x].r = p[x].g = p[x].b = y; }
+        cur_lin = true;
+    }
+    if (cur_lin != d_lin) {
+        if (d_lin) for (UINT x = 0; x < w; x++) { p[x].r = srgb_to_linear(p[x].r); p[x].g = srgb_to_linear(p[x].g); p[x].b = srgb_to_linear(p[x].b); }
+        else if (gray_conv && d->id == PFI_G8) { /* stored through y_to_gray8 by the caller */ }
+        else for (UINT x = 0; x < w; x++) {
+            p[x].r = linear_to_srgb(std::clamp(p[x].r, 0.0f, 1.0f)); p[x].g = linear_to_srgb(std::clamp(p[x].g, 0.0f, 1.0f));
+            p[x].b = linear_to_srgb(std::clamp(p[x].b, 0.0f, 1.0f));
+        }
+    }
+    if (d_pm && straight)
+        for (UINT x = 0; x < w; x++) { float a = p[x].a; p[x].r *= a; p[x].g *= a; p[x].b *= a; }
+    if (!d_alpha) for (UINT x = 0; x < w; x++) p[x].a = 1;
+}
+
+/* ---- 8-bit fast paths ---- */
+static bool is32(int id) { return id == PFI_BGRA || id == PFI_PBGRA || id == PFI_BGR32 || id == PFI_RGBA || id == PFI_PRGBA || id == PFI_RGB32; }
+static bool rgb_order(int id) { return id == PFI_RGBA || id == PFI_PRGBA || id == PFI_RGB32 || id == PFI_RGB24; }
+static bool lut_src(int id) { return id == PFI_I1 || id == PFI_I2 || id == PFI_I4 || id == PFI_I8 || id == PFI_BW || id == PFI_G2 || id == PFI_G4 || id == PFI_G8; }
+
+/* a BGRA-layout pixel (straight or premultiplied) into a 32-bit destination layout */
+static inline uint32_t pack32(BYTE b, BYTE g, BYTE r, BYTE a, int did, bool src_pm)
+{
+    bool d_pm = did == PFI_PBGRA || did == PFI_PRGBA, d_alpha = d_pm || did == PFI_BGRA || did == PFI_RGBA;
+    if (!d_alpha) a = 255;
+    else if (d_pm && !src_pm) { b = (BYTE)div255(b * a); g = (BYTE)div255(g * a); r = (BYTE)div255(r * a); }
+    else if (!d_pm && src_pm) { const BYTE *u = unpremul_table()[a]; b = u[b]; g = u[g]; r = u[r]; }
+    if (rgb_order(did)) std::swap(b, r);
+    return (uint32_t)b | (uint32_t)g << 8 | (uint32_t)r << 16 | (uint32_t)a << 24;
+}
+
+static void lut_rows(const wic_pf *s, const BYTE *src, size_t ss, const wic_pf *d, BYTE *dst, size_t ds, UINT w, UINT h,
+                     const WICColor *pal, UINT npal)
+{
+    uint32_t lut[256];
+    unsigned n = 1u << s->bpp;
+    for (unsigned i = 0; i < n; i++) {
+        WICColor c;
+        if (s->flags & PF_INDEXED) c = i < npal ? pal[i] : 0xff000000;
+        else { unsigned g = s->id == PFI_BW ? i * 255 : s->id == PFI_G2 ? i * 85 : s->id == PFI_G4 ? i * 17 : i; c = 0xff000000 | g * 0x010101; }
+        lut[i] = pack32((BYTE)c, (BYTE)(c >> 8), (BYTE)(c >> 16), (BYTE)(c >> 24), d->id, false);
+    }
+    for (UINT y = 0; y < h; y++, src += ss, dst += ds) {
+        uint32_t *o = (uint32_t *)(void *)dst;
+        if (s->bpp == 8) for (UINT x = 0; x < w; x++) memcpy(o + x, &lut[src[x]], 4);
+        else for (UINT x = 0; x < w; x++) { uint32_t v = lut[sub_index(src, x, s->bpp)]; memcpy(o + x, &v, 4); }
+    }
+}
+
+/* 32 -> 32 bpp among BGRA/PBGRA/BGR/RGBA/PRGBA/RGB */
+static void swz32_rows(int sid, const BYTE *src, size_t ss, int did, BYTE *dst, size_t ds, UINT w, UINT h)
+{
+    bool swap = rgb_order(sid) != rgb_order(did);
+    bool s_pm = sid == PFI_PBGRA || sid == PFI_PRGBA, s_alpha = s_pm || sid == PFI_BGRA || sid == PFI_RGBA;
+    bool d_pm = did == PFI_PBGRA || did == PFI_PRGBA, d_alpha = d_pm || did == PFI_BGRA || did == PFI_RGBA;
+    bool premul = d_pm && !s_pm && s_alpha, unpremul = s_pm && d_alpha && !d_pm;
+    bool force_a = !d_alpha || !s_alpha;
+    for (UINT y = 0; y < h; y++, src += ss, dst += ds) {
+        const BYTE *s = src; BYTE *d = dst; UINT x = 0;
+        if (premul) {
+            /* SSE2: c * a / 255 rounded, 4 pixels at a time */
+            const __m128i zero = _mm_setzero_si128(), r128 = _mm_set1_epi16(128), amask = _mm_set1_epi32((int)0xff000000);
+            for (; x + 4 <= w; x += 4, s += 16, d += 16) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(const void *)s);
+                if (swap) {
+                    __m128i ag = _mm_and_si128(v, _mm_set1_epi32((int)0xff00ff00));
+                    __m128i rb = _mm_and_si128(v, _mm_set1_epi32(0x00ff00ff));
+                    rb = _mm_or_si128(_mm_slli_epi32(rb, 16), _mm_srli_epi32(rb, 16));
+                    v = _mm_or_si128(ag, _mm_and_si128(rb, _mm_set1_epi32(0x00ff00ff)));
+                }
+                __m128i lo = _mm_unpacklo_epi8(v, zero), hi = _mm_unpackhi_epi8(v, zero);
+                __m128i alo = _mm_shufflehi_epi16(_mm_shufflelo_epi16(lo, 0xff), 0xff);
+                __m128i ahi = _mm_shufflehi_epi16(_mm_shufflelo_epi16(hi, 0xff), 0xff);
+                __m128i ml = _mm_add_epi16(_mm_mullo_epi16(lo, alo), r128), mh = _mm_add_epi16(_mm_mullo_epi16(hi, ahi), r128);
+                ml = _mm_srli_epi16(_mm_add_epi16(ml, _mm_srli_epi16(ml, 8)), 8);
+                mh = _mm_srli_epi16(_mm_add_epi16(mh, _mm_srli_epi16(mh, 8)), 8);
+                __m128i r = _mm_packus_epi16(ml, mh);
+                r = _mm_or_si128(_mm_andnot_si128(amask, r), _mm_and_si128(v, amask));
+                _mm_storeu_si128((__m128i *)(void *)d, r);
+            }
+            for (; x < w; x++, s += 4, d += 4) {
+                BYTE a = s[3], c0 = s[swap ? 2 : 0], c2 = s[swap ? 0 : 2];
+                d[0] = (BYTE)div255(c0 * a); d[1] = (BYTE)div255(s[1] * a); d[2] = (BYTE)div255(c2 * a); d[3] = a;
+            }
+        } else if (unpremul) {
+            const BYTE (*u)[256] = unpremul_table();
+            for (; x < w; x++, s += 4, d += 4) {
+                BYTE a = s[3];
+                if (a == 255) { d[0] = s[swap ? 2 : 0]; d[1] = s[1]; d[2] = s[swap ? 0 : 2]; d[3] = 255; continue; }
+                d[0] = u[a][s[swap ? 2 : 0]]; d[1] = u[a][s[1]]; d[2] = u[a][s[swap ? 0 : 2]]; d[3] = a;
+            }
+        } else {
+            uint32_t or_a = force_a ? 0xff000000u : 0;
+            const uint32_t *si = (const uint32_t *)(const void *)s; uint32_t *di = (uint32_t *)(void *)d;
+            if (swap) for (; x < w; x++) { uint32_t v = si[x]; di[x] = ((v & 0xff00ff00u) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)) | or_a; }
+            else for (; x < w; x++) di[x] = si[x] | or_a;
+        }
+    }
+}
+
+void wic_convert(const wic_pf *s, const BYTE *src, size_t ss, const wic_pf *d, BYTE *dst, size_t ds, UINT w, UINT h,
+                 const WICColor *spal, UINT nspal, const WICColor *dpal, UINT ndpal, double thr)
+{
+    if (!w || !h) return;
+    if (s == d && !(s->flags & PF_INDEXED && dpal && (ndpal != nspal || memcmp(spal, dpal, nspal * 4)))) {
+        UINT rb = wic_row_bytes(s->bpp, w);
+        for (UINT y = 0; y < h; y++) memcpy(dst + y * ds, src + y * ss, rb);
+        return;
+    }
+    int sid = s->id, did = d->id;
+    if (lut_src(sid) && is32(did)) { lut_rows(s, src, ss, d, dst, ds, w, h, spal, nspal); return; }
+    if (is32(sid) && is32(did)) { swz32_rows(sid, src, ss, did, dst, ds, w, h); return; }
+    if ((sid == PFI_BGR24 || sid == PFI_RGB24) && is32(did)) {
+        bool swap = rgb_order(sid) != rgb_order(did);
+        for (UINT y = 0; y < h; y++) {
+            const BYTE *p = src + y * ss; BYTE *o = dst + y * ds;
+            for (UINT x = 0; x < w; x++, p += 3, o += 4) { o[0] = p[swap ? 2 : 0]; o[1] = p[1]; o[2] = p[swap ? 0 : 2]; o[3] = 255; }
+        }
+        return;
+    }
+    if (is32(sid) && (did == PFI_BGR24 || did == PFI_RGB24) && !(sid == PFI_PBGRA || sid == PFI_PRGBA ? false : false)) {
+        bool swap = rgb_order(sid) != rgb_order(did);
+        for (UINT y = 0; y < h; y++) {
+            const BYTE *p = src + y * ss; BYTE *o = dst + y * ds;
+            for (UINT x = 0; x < w; x++, p += 4, o += 3) { o[0] = p[swap ? 2 : 0]; o[1] = p[1]; o[2] = p[swap ? 0 : 2]; }
+        }
+        return;
+    }
+    if ((sid == PFI_BGR24 && did == PFI_RGB24) || (sid == PFI_RGB24 && did == PFI_BGR24)) {
+        for (UINT y = 0; y < h; y++) {
+            const BYTE *p = src + y * ss; BYTE *o = dst + y * ds;
+            for (UINT x = 0; x < w; x++, p += 3, o += 3) { o[0] = p[2]; o[1] = p[1]; o[2] = p[0]; }
+        }
+        return;
+    }
+    std::vector<px> row(w);
+    bool gray8_lut = did == PFI_G8 && !(s->flags & PF_GRAY) && !(s->id == PFI_A8);
+    std::vector<BYTE> g8;
+    for (UINT y = 0; y < h; y++) {
+        load_row(s, src + y * ss, w, row.data(), spal, nspal);
+        transform_row(s, d, row.data(), w);
+        if (gray8_lut) { BYTE *o = dst + y * ds; for (UINT x = 0; x < w; x++) o[x] = y_to_gray8(row[x].r); continue; }
+        store_row(d, row.data(), w, dst + y * ds, dpal, ndpal, thr);
+    }
+}
+
+/* ---- median cut ---- */
+namespace {
+struct box { std::vector<uint32_t> px; };
+}
+std::vector<WICColor> wic_median_cut(const BYTE *bgra, size_t stride, UINT w, UINT h, UINT count, bool transparent)
+{
+    std::vector<WICColor> out;
+    UINT want = transparent ? count - 1 : count;
+    std::vector<std::vector<uint32_t>> boxes(1);
+    for (UINT y = 0; y < h; y++)
+        for (UINT x = 0; x < w; x++) { uint32_t v; memcpy(&v, bgra + y * stride + 4 * x, 4); boxes[0].push_back(v | 0xff000000u); }
+    if (boxes[0].empty()) { out.assign(count, 0xff000000u); if (transparent) out[count - 1] = 0; return out; }
+    while (boxes.size() < want) {
+        /* split the box with the largest channel range */
+        int best = -1, bch = 0, brange = 0;
+        for (size_t i = 0; i < boxes.size(); i++) {
+            if (boxes[i].size() < 2) continue;
+            int mn[3] = { 255, 255, 255 }, mx[3] = { 0, 0, 0 };
+            for (uint32_t v : boxes[i]) for (int c = 0; c < 3; c++) { int k = (v >> (8 * c)) & 255; mn[c] = std::min(mn[c], k); mx[c] = std::max(mx[c], k); }
+            for (int c = 0; c < 3; c++) if (mx[c] - mn[c] > brange) { brange = mx[c] - mn[c]; bch = c; best = (int)i; }
+        }
+        if (best < 0) break;
+        std::vector<uint32_t> &b = boxes[best];
+        int sh = 8 * bch;
+        std::sort(b.begin(), b.end(), [sh](uint32_t a, uint32_t c) { return ((a >> sh) & 255) < ((c >> sh) & 255); });
+        std::vector<uint32_t> hi(b.begin() + b.size() / 2, b.end());
+        b.resize(b.size() / 2);
+        boxes.push_back(std::move(hi));
+    }
+    for (auto &b : boxes) {
+        uint64_t s[3] = { 0, 0, 0 };
+        for (uint32_t v : b) for (int c = 0; c < 3; c++) s[c] += (v >> (8 * c)) & 255;
+        size_t n = b.size();
+        out.push_back(0xff000000u | (uint32_t)((s[2] + n / 2) / n) << 16 | (uint32_t)((s[1] + n / 2) / n) << 8 | (uint32_t)((s[0] + n / 2) / n));
+    }
+    while (out.size() < want) out.push_back(0xff000000u);
+    if (transparent) out.push_back(0);
+    return out;
+}
