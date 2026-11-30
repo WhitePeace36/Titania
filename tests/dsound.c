@@ -268,6 +268,7 @@ static void test_private(void)
     dw.DeviceId = DSDEVID_DefaultPlayback;
     CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, &dw, sizeof dw, NULL), S_OK);
     CHECK(IsEqualGUID(&dw.DeviceId, &first_guid));
+    CHECK(dw.Description == desc_w);   /* the same string again, not another copy per call */
     GUID bogus = { 0xDEADBEEF, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
     dw.DeviceId = bogus;
     CHECK_HR(IKsPropertySet_Get(ps, &DSPROPSETID_DirectSoundDevice, DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_W, NULL, 0, &dw, sizeof dw, NULL), E_PROP_ID_UNSUPPORTED_);

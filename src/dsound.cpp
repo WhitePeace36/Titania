@@ -2493,6 +2493,14 @@ class PrivateProps final : public tt::Com<PrivateProps, IKsPropertySet> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::vector<WCHAR>> wkeep_;
     std::vector<std::vector<char>> akeep_;
+    /* a string the property set keeps: the same text is handed out once, so a program that asks
+     * again and again does not grow the set (lock_ held) */
+    template <class C> static C *keep(std::vector<std::vector<C>> &store, std::vector<C> &&v)
+    {
+        for (std::vector<C> &k : store) if (k == v) return k.data();
+        store.push_back(std::move(v));
+        return store.back().data();
+    }
     /* the device interface path Windows reports: \\?\SWD#MMDEVAPI#<endpoint id>#{render/capture interface class} */
     static std::vector<WCHAR> interface_path(const DsDevInfo &d)
     {
@@ -2522,24 +2530,24 @@ class PrivateProps final : public tt::Com<PrivateProps, IKsPropertySet> {
         for (DsDevInfo &e : ds_devices()) if (e.guid == g) { *out = e; return true; }
         return false;
     }
-    void fill_w(const DsDevInfo &d, DescW *w, bool keep)
+    void fill_w(const DsDevInfo &d, DescW *w, bool store)
     {
         std::vector<WCHAR> iface = interface_path(d);
         w->Type = DSDEV_TYPE_WDM; w->DataFlow = d.flow; w->DeviceId = d.guid; w->WaveDeviceId = d.wave_id;
-        if (keep) {
+        if (store) {
             tt::ScopedLock l(lock_);
-            wkeep_.push_back(d.name); w->Description = wkeep_.back().data();
-            wkeep_.push_back(d.id); w->Module = wkeep_.back().data();
-            wkeep_.push_back(iface); w->Interface = wkeep_.back().data();
+            w->Description = keep(wkeep_, std::vector<WCHAR>(d.name));
+            w->Module = keep(wkeep_, std::vector<WCHAR>(d.id));
+            w->Interface = keep(wkeep_, std::move(iface));
         }
     }
     void fill_a(const DsDevInfo &d, DescA *a)
     {
         a->Type = DSDEV_TYPE_WDM; a->DataFlow = d.flow; a->DeviceId = d.guid; a->WaveDeviceId = d.wave_id;
         tt::ScopedLock l(lock_);
-        akeep_.push_back(narrow(d.name)); a->Description = akeep_.back().data();
-        akeep_.push_back(narrow(d.id)); a->Module = akeep_.back().data();
-        akeep_.push_back(narrow(interface_path(d))); a->Interface = akeep_.back().data();
+        a->Description = keep(akeep_, narrow(d.name));
+        a->Module = keep(akeep_, narrow(d.id));
+        a->Interface = keep(akeep_, narrow(interface_path(d)));
     }
     static void fill_1(const DsDevInfo &d, Desc1 *o)
     {
