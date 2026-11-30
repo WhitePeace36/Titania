@@ -54,6 +54,20 @@ XWayland, no wineserver). Read `README.md`, `docs/ARCHITECTURE.md` (§17 is the 
     wrong (the input, state or sequence that triggered it), written so it fails without the fix.
     This holds for bugs found while working on something else, too. Name the bug in a comment
     next to the check so it is clear what it guards.
+  - **Think through how each function can be used wrongly, and test it.** For every function you
+    add or change, list the incorrect or unusual ways a program can call it, then write a unit
+    test for each one: NULL or dangling pointers, zero/too-small/huge sizes and counts, integer
+    overflow in size math, invalid or wrong-type handles, closed or already-freed objects,
+    contradictory or unknown flags, calls in the wrong order or state (before init, after close,
+    twice), A/W and 32/64-bit differences, reentrancy and calls from callbacks, concurrent calls
+    from several threads or processes, and partial failure halfway through. Each test checks what
+    Windows does (return value, `GetLastError()`/NTSTATUS/HRESULT, untouched outputs) — never
+    just "does not crash".
+- **Review your own changes before delivering.** Read your whole diff (`git diff <base>`) as a
+  reviewer would: correctness against Windows behaviour, error paths and cleanup, locking and
+  thread safety, resource leaks, performance of hot paths, and changed behaviour for existing
+  callers. Fix what you find (with a test), and say in your report what the review covered and
+  what is still unverified.
 - Real implementations, not fakes: when Titania (or Wine) only has a stub that returns success
   or canned data and a real implementation is possible on Linux, write the real one.
 - Direct3D goes through DXVK, VKD3D(-Proton) or Titania's own code; never wined3d.
