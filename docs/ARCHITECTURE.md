@@ -70,7 +70,8 @@ resolves imports, applies section protections, and handles:
 
 - **Static TLS** (`IMAGE_TLS_DIRECTORY`, `ThreadLocalStoragePointer`) including modules
   loaded after threads already exist, and TLS callbacks (mingw relies on them).
-- **Exports** with binary search, ordinals and forwarders (`NTDLL.RtlAllocateHeap`).
+- **Exports** with binary search, ordinals and forwarders (`NTDLL.RtlAllocateHeap`); a forwarder
+  target is loaded and initialised once as a dependency of the forwarding DLL and released with it.
 - **API sets** (`api-ms-win-core-*`, `api-ms-win-crt-*`) resolve to builtin groups.
 - **Builtin vs native.** System DLLs are always builtin. Others (`d3d11`, `dxgi`, `d3d12`,
   `msvcp140`, ...) are loaded as native PE files from the game directory, `TITANIA_DLL_PATH`

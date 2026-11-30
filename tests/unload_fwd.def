@@ -1,0 +1,3 @@
+EXPORTS
+fwd_own
+fwd_value = unload_dep.dep_value

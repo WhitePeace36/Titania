@@ -1032,12 +1032,26 @@ tt_module *tt_load_library(const char *name, DWORD *err)
 
 static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth);
 
-static void *resolve_forwarder(const char *fwd, int depth)
+/* "dll.name" / "dll.#ord" exported by m. As on Windows the target DLL becomes a dependency of m: loaded
+ * (one reference) the first time one of m's forwarders names it, released when m unloads. */
+static unsigned fwd_loads;   /* targets added by lookups: GetProcAddress then initialises them */
+static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
 {
     char dll[128]; const char *dot = strrchr(fwd, '.');
     if (!dot || depth > 8) return NULL;
     snprintf(dll, sizeof dll, "%.*s", (int)(dot - fwd), fwd);
-    tt_module *t = tt_load_library(dll, NULL);
+    tt_module *t;
+    {
+        tt::ScopedLock l(tt_loader_lock);
+        t = tt_find_module_by_name(dll);
+        bool have = t == m;
+        for (int i = 0; t && !have && i < m->nfwd_deps; i++) have = m->fwd_deps[i] == t;
+        if (!have && (t = tt_load_library(dll, NULL)) && t != m) {
+            tt_module **n = (tt_module **)realloc(m->fwd_deps, (size_t)(m->nfwd_deps + 1) * sizeof *n);
+            if (n) { m->fwd_deps = n; n[m->nfwd_deps++] = t; fwd_loads++; }
+            else tt_free_library((HMODULE)t->base);
+        }
+    }
     if (!t) return NULL;
     if (dot[1] == '#') return find_export(t, NULL, (WORD)atoi(dot + 2), depth + 1);
     return find_export(t, dot + 1, 0, depth + 1);
@@ -1260,7 +1274,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
     } else if (ordinal >= ed->Base && ordinal - ed->Base < ed->NumberOfFunctions) idx = ordinal - ed->Base;
     if (idx == (DWORD)-1 || idx >= ed->NumberOfFunctions || !funcs[idx]) return NULL;
     DWORD f = funcs[idx];
-    if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size) return resolve_forwarder(((const char*)rva(m, f)), depth);
+    if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size) return resolve_forwarder(m, ((const char*)rva(m, f)), depth);
     return rva(m, f);
 }
 
@@ -1401,8 +1415,9 @@ static bool init_module(tt_module *m)
     if (m->init_failed) return false;
     if (m->initialized || m->builtin) return true;
     m->initialized = true;
-    /* dependencies first */
+    /* dependencies first: forwarder targets, imported DLLs */
     bool deps_ok = true;
+    for (int i = 0; i < m->nfwd_deps; i++) if (!init_module(m->fwd_deps[i])) deps_ok = false;
     IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
     if (id->Size)
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
@@ -1600,6 +1615,8 @@ static void unload_module(tt_module *m)
             tt_module *dep = tt_find_module_by_name(import_dll_name(&c, (const char *)rva(&c, d->Name)));
             if (dep && dep != m) release_module(dep);
         }
+    for (int i = 0; i < c.nfwd_deps; i++) release_module(c.fwd_deps[i]);
+    free(c.fwd_deps);
     if (c.tls_index > 0 && tls_modules[c.tls_index] == m) {
         tls_modules[c.tls_index] = NULL;
         pthread_mutex_lock(&tt_threads_lock);
@@ -1708,7 +1725,9 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     bool by_name = (uintptr_t)name >> 16;
+    unsigned loads = __atomic_load_n(&fwd_loads, __ATOMIC_RELAXED);
     void *p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
+    if (__atomic_load_n(&fwd_loads, __ATOMIC_RELAXED) != loads) tt_process_attach_all();   /* a forwarder loaded its target: DllMain */
     if (m->builtin && (HMODULE)m->base == h) {
         gpa_last = m;
         pthread_mutex_lock(&gpa_lock);

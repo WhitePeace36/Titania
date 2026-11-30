@@ -410,6 +410,8 @@ typedef struct tt_module {
     bool pinned;              /* GetModuleHandleEx(PIN): never unloaded */
     int refcount;
     LDR_DATA_TABLE_ENTRY *ldr;
+    struct tt_module **fwd_deps;  /* targets of its forwarded exports: one reference each, released at unload */
+    int nfwd_deps;
     struct tt_module *next;
 } tt_module;
 

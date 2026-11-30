@@ -117,6 +117,35 @@ int main(void)
     CHECK(ldr_unload && ldr_unload(h) == 0 && env_is("TT_UNLOAD_MAIN", "detached"));
     CHECK(ldr_unload((HMODULE)(ULONG_PTR)0x12340000) == (LONG)0xC0000135);   /* STATUS_DLL_NOT_FOUND */
 
+    /* forwarded exports: the target DLL is loaded once, as a dependency of the forwarding DLL, and
+     * initialised; it goes when the forwarding DLL goes.
+     * bug: every lookup of a forwarded export took a new reference on the target that was never
+     * released, so the target could never unload (and its DllMain never ran) */
+    {
+        CHECK(GetModuleHandleA("unload_dep.dll") == NULL);
+        reset_env();
+        HMODULE hf = LoadLibraryA("unload_fwd.dll");
+        CHECK(hf != NULL && GetModuleHandleA("unload_dep.dll") == NULL);   /* forwarders resolve lazily */
+        fn_t own = (fn_t)GetProcAddress(hf, "fwd_own");
+        CHECK(own && own() == 5);
+        fn_t fv = NULL;
+        for (int i = 0; i < 3; i++) fv = (fn_t)GetProcAddress(hf, "fwd_value");
+        HMODULE dep = GetModuleHandleA("unload_dep.dll");
+        CHECK(fv && dep && fv == (fn_t)GetProcAddress(dep, "dep_value") && fv() == 7);
+        CHECK(env_is("TT_UNLOAD_DEP", "attached"));
+        SetLastError(0xdeadbeef);
+        CHECK(GetProcAddress(hf, "no_such_export") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
+        CHECK(FreeLibrary(hf));
+        CHECK(GetModuleHandleA("unload_fwd.dll") == NULL);
+        CHECK(GetModuleHandleA("unload_dep.dll") == NULL && env_is("TT_UNLOAD_DEP", "detached"));
+        /* a reference of the program's own on the target outlives the forwarding DLL */
+        hf = LoadLibraryA("unload_fwd.dll");
+        dep = LoadLibraryA("unload_dep.dll");
+        CHECK(hf && dep && GetProcAddress(hf, "fwd_value") == GetProcAddress(dep, "dep_value"));
+        CHECK(FreeLibrary(hf) && GetModuleHandleA("unload_dep.dll") == dep);
+        CHECK(FreeLibrary(dep) && GetModuleHandleA("unload_dep.dll") == NULL);
+    }
+
     /* PIN: FreeLibrary no longer unloads */
     reset_env();
     h = LoadLibraryA("unload_dll.dll");

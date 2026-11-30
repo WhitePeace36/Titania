@@ -220,13 +220,15 @@ $(BUILD)/tests/dllpath.exe: tests/dllpath.c $(BUILD)/tests/fakedll.dll | $(BUILD
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/fakedll.dll: tests/fakedll_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
-# DLL unloading: a DLL importing another one
-$(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll | $(BUILD)/tests
+# DLL unloading: a DLL importing another one, a DLL forwarding exports to it
+$(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/unload_dep.dll: tests/unload_dep.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $< -Wl,--out-implib,$(BUILD)/tests/libunload_dep.a
 $(BUILD)/tests/unload_dll.dll: tests/unload_dll.c $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lunload_dep
+$(BUILD)/tests/unload_fwd.dll: tests/unload_fwd.c tests/unload_fwd.def $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -o $@ tests/unload_fwd.c tests/unload_fwd.def
 $(BUILD)/tests/mfplat.exe: tests/mfplat.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lmfplat -lmfreadwrite -lmfuuid -lpropsys
 $(BUILD)/tests/mfsession.exe: tests/mfsession.c | $(BUILD)/tests
