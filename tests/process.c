@@ -25,6 +25,12 @@ static int child(int argc, wchar_t **argv)
     }
     if (!wcscmp(mode, L"touch")) { CloseHandle(CreateFileW(argv[3], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)); return 5; }
     if (!wcscmp(mode, L"sleep")) { Sleep(30000); return 1; }
+    if (!wcscmp(mode, L"stdio")) {
+        DWORD n;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), "E", 1, &n, NULL);
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "O", 1, &n, NULL);
+        return 3;
+    }
     if (!wcscmp(mode, L"envcheck")) { WCHAR v[64] = L""; GetEnvironmentVariableW(L"TT_SPAWN_TEST", v, 64); return !wcscmp(v, L"wide") ? 7 : 8; }
     return 99;
 }
@@ -138,6 +144,39 @@ int wmain(int argc, wchar_t **argv)
         CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT, (void *)wenv, NULL, &sia, &pia));
         CHECK(WaitForSingleObject(pia.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pia.hProcess, &code) && code == 7);
         CloseHandle(pia.hProcess); CloseHandle(pia.hThread);
+    }
+
+    /* standard handles of a child */
+    {
+        SECURITY_ATTRIBUTES sai = { sizeof sai, NULL, TRUE };
+        WCHAR cmd[1024]; swprintf(cmd, 1024, L"\"%ls\" child stdio", self);
+        char got[16]; DWORD n, code = 0;
+        PROCESS_INFORMATION pis;
+        /* bug: without STARTF_USESTDHANDLES the child always got the host's fds 0-2, not the parent's
+         * current (inheritable) std handles: the SetStdHandle redirection pattern lost the output */
+        HANDLE r, w, old_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        CHECK(CreatePipe(&r, &w, &sai, 0));
+        CHECK(SetStdHandle(STD_OUTPUT_HANDLE, w));
+        STARTUPINFOW s1 = { sizeof s1 };
+        CHECK(CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &s1, &pis));
+        SetStdHandle(STD_OUTPUT_HANDLE, old_out);
+        CloseHandle(w);
+        CHECK(WaitForSingleObject(pis.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pis.hProcess, &code) && code == 3);
+        memset(got, 0, sizeof got);
+        CHECK(ReadFile(r, got, sizeof got - 1, &n, NULL) && !strcmp(got, "O"));
+        CloseHandle(r); CloseHandle(pis.hProcess); CloseHandle(pis.hThread);
+        /* bug: the std dup2s ran in order, so hStdError = the parent's stdout (fd 1) read fd 1 after
+         * hStdOutput had replaced it: stderr went into the pipe too */
+        CHECK(CreatePipe(&r, &w, &sai, 0));
+        STARTUPINFOW s2 = { sizeof s2 };
+        s2.dwFlags = STARTF_USESTDHANDLES;
+        s2.hStdInput = GetStdHandle(STD_INPUT_HANDLE); s2.hStdOutput = w; s2.hStdError = old_out;
+        CHECK(CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &s2, &pis));
+        CloseHandle(w);
+        CHECK(WaitForSingleObject(pis.hProcess, 20000) == WAIT_OBJECT_0);
+        memset(got, 0, sizeof got);
+        CHECK(ReadFile(r, got, sizeof got - 1, &n, NULL) && !strcmp(got, "O"));
+        CloseHandle(r); CloseHandle(pis.hProcess); CloseHandle(pis.hThread);
     }
 
     /* ExpandEnvironmentStrings */

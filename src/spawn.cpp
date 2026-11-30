@@ -421,8 +421,18 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
 
     /* descriptors: 0-2, the shared page at 3, inherited objects at 4.., nothing else */
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
-    int std_fd[3] = { 0, 1, 2 };
+    int std_fd[3] = { 0, 1, 2 }, std_tmp[3] = { -1, -1, -1 };
     if (si && (si->dwFlags & 0x100 /* STARTF_USESTDHANDLES */)) { std_fd[0] = fd_of(si->hStdInput); std_fd[1] = fd_of(si->hStdOutput); std_fd[2] = fd_of(si->hStdError); }
+    else if (inherit)   /* the parent's current std handles (SetStdHandle), when the child inherits them */
+        for (int i = 0; i < 3; i++) {
+            HANDLE h = tt_std_handle(i);
+            int f = h && (tt_handle_flags(h) & 1 /* HANDLE_FLAG_INHERIT */) ? fd_of(h) : -1;
+            if (f >= 0) std_fd[i] = f;
+        }
+    /* the dup2s run in order: a source among 0-2 that an earlier one overwrites goes through a copy */
+    for (int i = 0; i < 3; i++)
+        if (std_fd[i] >= 0 && std_fd[i] < 3 && std_fd[i] != i && (std_tmp[i] = fcntl(std_fd[i], F_DUPFD_CLOEXEC, 3)) >= 0) std_fd[i] = std_tmp[i];
+    auto close_std_tmp = [&std_tmp]() { for (int f : std_tmp) if (f >= 0) close(f); };
     for (int i = 0; i < 3; i++) {
         if (std_fd[i] < 0) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", i ? O_WRONLY : O_RDONLY, 0);
         else if (std_fd[i] != i) posix_spawn_file_actions_adddup2(&fa, std_fd[i], i);
@@ -437,13 +447,14 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     char spawn_fd[] = "TITANIA_SPAWN_FD=3";
     envp.push_back(spawn_fd); envp.push_back(NULL);
     char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (sl <= 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); munmap(sh, size); close(mfd); return FALSE; }
+    if (sl <= 0) { close_std_tmp(); tt_set_last_error(ERROR_FILE_NOT_FOUND); munmap(sh, size); close(mfd); return FALSE; }
     self[sl] = 0;
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)exe.c_str(), NULL };
     pid_t pid;
     int r = posix_spawn(&pid, self, &fa, NULL, argv, envp.data());
     posix_spawn_file_actions_destroy(&fa);
+    close_std_tmp();
     close(mfd);
     for (int f : inh_fds) close(f);
     if (r) { munmap(sh, size); tt_set_last_error(r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED); return FALSE; }
