@@ -227,7 +227,11 @@ struct tt_sock {
     bool closed = false;
     uint32_t armed = 0;                        /* epoll mask; registered sockets hold an object reference */
     DWORD rcv_ms = 0, snd_ms = 0;
-    tt_object *ev = nullptr; LONG mask = 0, enabled = 0, recorded = 0; int errs[10] = {};   /* WSAEventSelect */
+    /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
+     * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
+     * not reported again until the call that consumes it (recv, accept, a blocked send) re-enables
+     * it. WSAEventSelect keeps both; WSAAsyncSelect starts over. */
+    tt_object *ev = nullptr; LONG mask = 0, enabled = 0x3FF, recorded = 0; int errs[10] = {};
     HWND hwnd = nullptr; UINT wmsg = 0; ULONG_PTR wparam = 0;   /* WSAAsyncSelect: window, message, the SOCKET it names (then ev is null; mask/enabled/errs are shared) */
     std::deque<sock_op *> rq, wq;
     time_t connected_at = 0;
@@ -333,8 +337,8 @@ static void update_interest(tt_sock *s)
     if (s->state == ST_LISTENING) { if (act & WS_FD_ACCEPT) want |= EPOLLIN; }
     else if (s->state == ST_CONNECTING) { if (selected(s)) want |= EPOLLOUT; }   /* completion changes what is watched, whatever the mask */
     else if ((s->type != SOCK_STREAM || s->state == ST_CONNECTED) && !s->dead) {
+        if (act & WS_FD_READ) want |= EPOLLIN;   /* also after the FIN: data may remain (an EOF alone quiets it) */
         if (!s->rd_eof) {
-            if (act & WS_FD_READ) want |= EPOLLIN;
             if (act & WS_FD_OOB) want |= EPOLLPRI;
             if ((act & WS_FD_CLOSE) && s->type == SOCK_STREAM) want |= EPOLLRDHUP;
         }
@@ -472,6 +476,26 @@ static void post_select_messages(tt_sock *s, LONG f)
         tt_post_native(s->hwnd, s->wmsg, (WPARAM)s->wparam, (LPARAM)(ULONG)((bit & 0xFFFF) | ((ULONG)(err & 0xFFFF) << 16)));
     }
 }
+/* s->m held: network events happened. Returns the ones that were new (not reported yet). */
+static LONG post_events(tt_sock *s, LONG fire)
+{
+    LONG f = fire & s->enabled;
+    if (!f) return 0;
+    s->enabled &= ~f;
+    if (s->hwnd) { if (f & s->mask) post_select_messages(s, f & s->mask); }
+    else {
+        s->recorded |= f;
+        if (s->ev && (f & s->mask)) signal_event(s->ev);
+    }
+    return f;
+}
+/* s->m held: the connection is up (FD_CONNECT and FD_WRITE, also for a socket nothing selects yet:
+ * WSAEventSelect reports them later, as on Windows) */
+static void post_connected(tt_sock *s)
+{
+    s->errs[4] = 0; s->errs[1] = 0;
+    post_events(s, WS_FD_CONNECT | WS_FD_WRITE);
+}
 /* s->m held: readiness from epoll */
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out)
 {
@@ -497,21 +521,24 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out)
         if (e & EPOLLPRI) fire |= WS_FD_OOB;
         if (e & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) {
             char c; ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            int err = r < 0 ? errno : 0;
             if (r > 0) fire |= WS_FD_READ;
-            else if (r == 0) { s->rd_eof = true; fire |= WS_FD_CLOSE; s->errs[5] = 0; }   /* FD_CLOSE once the data is read */
-            else if (errno != EAGAIN && errno != EINTR) {   /* a reset is FD_CLOSE with WSAECONNABORTED on Windows */
-                int e = errno;
-                s->dead = true; fire |= WS_FD_CLOSE; s->errs[5] = e == ECONNRESET || e == EPIPE ? WSAECONNABORTED : errno_to_wsa(e);
+            /* A reset is FD_CLOSE with WSAECONNABORTED on Windows (not the WSAECONNRESET the
+             * WSAAsyncSelect page suggests): Wine's test_close_events checks that against Windows. */
+            if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (e & EPOLLERR))) {
+                if (!s->dead) { s->dead = true; fire |= WS_FD_CLOSE; s->errs[5] = !err || err == ECONNRESET || err == EPIPE ? WSAECONNABORTED : errno_to_wsa(err); }
+            } else if (!s->rd_eof && (r == 0 || (e & (EPOLLRDHUP | EPOLLHUP)))) {
+                /* the FIN: FD_CLOSE at once, also while data is still unread (FD_READ comes first) */
+                s->rd_eof = true; fire |= WS_FD_CLOSE; s->errs[5] = 0;
             }
         }
         if ((e & EPOLLOUT) && !s->dead) fire |= WS_FD_WRITE;
     }
+    if (fire & WS_FD_WRITE) s->errs[1] = 0;
+    if (fire & WS_FD_READ) s->errs[0] = 0;
     if (selected(s)) {
-        LONG f = fire & s->mask & s->enabled;
         if (tt_debug > 1) TT_TRACE("socket fd %d: epoll %#x fire %#x mask %#x enabled %#x\n", fd, e, (unsigned)fire, (unsigned)s->mask, (unsigned)s->enabled);
-        if (f && s->ev) { s->recorded |= f; s->enabled &= ~f; signal_event(s->ev); }
-        else if (f) { s->enabled &= ~f; post_select_messages(s, f); }
-        else if (!(was_connecting && s->state != ST_CONNECTING)) {   /* readiness the app has not consumed yet (unread data, a hangup): stop listening until it acts */
+        if (!post_events(s, fire) && !(was_connecting && s->state != ST_CONNECTING)) {   /* readiness the app has not consumed yet (unread data, a hangup): stop listening until it acts */
             uint32_t ops = (s->rq.empty() ? 0u : (uint32_t)(EPOLLIN | EPOLLRDHUP)) | (s->wq.empty() ? 0u : (uint32_t)EPOLLOUT);
             if (e & ((s->armed & ~ops) | EPOLLERR | EPOLLHUP)) s->quiet = true;
         }
@@ -673,9 +700,10 @@ static SOCKET sock_handle(int fd, int family, int type, int proto, bool inherit,
 /* WSAEventSelect: these calls re-enable the network events they consume */
 static void reenable(tt_sock *s, LONG bits)
 {
-    if (!__atomic_load_n(&s->mask, __ATOMIC_RELAXED)) return;
+    if ((__atomic_load_n(&s->enabled, __ATOMIC_RELAXED) & bits) == bits && !__atomic_load_n(&s->mask, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&s->m);
-    if (selected(s)) { s->enabled |= bits; s->quiet = false; update_interest(s); }
+    s->enabled |= bits; s->recorded &= ~bits;   /* a recorded but unread event of these kinds is gone, too */
+    if (selected(s)) { s->quiet = false; update_interest(s); }
     pthread_mutex_unlock(&s->m);
 }
 static void set_state(tt_sock *s, int state)
@@ -683,6 +711,15 @@ static void set_state(tt_sock *s, int state)
     pthread_mutex_lock(&s->m);
     s->state = state;
     if (state == ST_CONNECTED) s->connected_at = time(nullptr);
+    update_interest(s);
+    pthread_mutex_unlock(&s->m);
+}
+/* a connect finished: the state, then FD_CONNECT and FD_WRITE */
+static void set_connected(tt_sock *s)
+{
+    pthread_mutex_lock(&s->m);
+    s->state = ST_CONNECTED; s->connected_at = time(nullptr);
+    post_connected(s);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
 }
@@ -900,7 +937,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     int rc;
     do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
-    if (!rc) { set_state(r.s, ST_CONNECTED); reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE); return 0; }
+    if (!rc) { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE); set_connected(r.s); return 0; }
     if (errno != EINPROGRESS) {
         if (tt_debug) { char b[64] = ""; int e = errno; if (ss.ss_family == AF_INET) inet_ntop(AF_INET, &((sockaddr_in *)&ss)->sin_addr, b, sizeof b); else if (ss.ss_family == AF_INET6) inet_ntop(AF_INET6, &((sockaddr_in6 *)&ss)->sin6_addr, b, sizeof b); TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e)); errno = e; }
         return fail();
@@ -911,8 +948,8 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     wait_fd(r.fd, POLLOUT, 0);
     int err = 0; socklen_t l = sizeof err; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &l);
-    set_state(r.s, err ? ST_FRESH : ST_CONNECTED);
-    if (err) { set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
+    if (err) { set_state(r.s, ST_FRESH); set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
+    set_connected(r.s);
     return 0;
 }
 static WINAPI int tt_WSAConnect(SOCKET h, const void *a, int len, void *caller, void *callee, void *sqos, void *gqos)
@@ -938,6 +975,7 @@ static int host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); } 
 static WINAPI int tt_recv(SOCKET h, char *b, int len, int flags)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }   /* bug: read 0 bytes and re-enabled FD_READ */
     size_t got = 0, want = len > 0 ? (size_t)len : 0;
     for (;;) {   /* MSG_WAITALL on a blocking stream: until full, closed or failed */
         iovec v = { b + got, want - got };
@@ -1191,7 +1229,7 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     };
     add(rs, 1, POLLIN); add(ws, 2, POLLOUT); add(es, 4, POLLPRI);
     if (bad) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-    if (pfd.empty() && !tv) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (pfd.empty()) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no sockets at all, also with a timeout (bug: it slept) */
     int ms = tv ? (int)(tv->tv_sec * 1000 + (tv->tv_usec + 999) / 1000) : -1;
     int n;
     do n = poll(pfd.data(), pfd.size(), ms); while (n < 0 && errno == EINTR);
@@ -1524,11 +1562,13 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
     tt_sock *s = r.s;
     pthread_mutex_lock(&s->m);
     tt_object *old = s->ev;
-    s->ev = e; s->mask = mask; s->enabled = 0x3FF; s->recorded = 0; s->quiet = false;
+    /* Reported events stay reported and recorded ones stay recorded (also across WSAEventSelect(s, 0, 0)):
+     * the event is set again for those the new mask has, the rest come when the app re-enables them */
+    s->ev = e; s->mask = mask; s->quiet = false;
     s->hwnd = nullptr; s->wmsg = 0;   /* cancels WSAAsyncSelect */
     if (tt_debug > 1) TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
-    memset(s->errs, 0, sizeof s->errs);
     s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
+    if (e && (s->recorded & mask)) signal_event(e);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     if (old) tt_object_release(old);
@@ -1549,9 +1589,15 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
     s->ev = nullptr;   /* cancels WSAEventSelect */
     s->hwnd = mask ? hwnd : nullptr; s->wmsg = msg; s->wparam = h;
     s->mask = mask; s->enabled = WS_FD_ALL_EVENTS; s->recorded = 0; s->quiet = false;
-    memset(s->errs, 0, sizeof s->errs);
     s->nonblock = true;
     if (tt_debug > 1) TT_TRACE("WSAAsyncSelect(%p fd %d, hwnd %p, msg %#x, mask %#x) state %d\n", (void *)h, r.fd, (void *)hwnd, msg, (unsigned)mask, s->state);
+    if (s->hwnd && s->type == SOCK_STREAM && s->state == ST_CONNECTED && (s->rd_eof || s->dead)) {
+        /* the connection ended before: FD_CLOSE again (after FD_READ for data still unread); epoll
+         * no longer reports the hang-up */
+        char c; LONG f = WS_FD_CLOSE;
+        if (recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) > 0) { f |= WS_FD_READ; s->errs[0] = 0; }
+        post_events(s, f);
+    } else memset(s->errs, 0, sizeof s->errs);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     if (old) tt_object_release(old);
@@ -1562,10 +1608,11 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!ne) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     pthread_mutex_lock(&r.s->m);
-    ne->lNetworkEvents = r.s->recorded;
-    if (tt_debug > 1 && r.s->recorded) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)r.s->recorded);
-    for (int i = 0; i < 10; i++) ne->iErrorCode[i] = (r.s->recorded >> i) & 1 ? r.s->errs[i] : 0;
-    r.s->recorded = 0;
+    LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
+    ne->lNetworkEvents = got;
+    if (tt_debug > 1 && got) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
+    for (int i = 0; i < 10; i++) ne->iErrorCode[i] = (got >> i) & 1 ? r.s->errs[i] : 0;
+    r.s->recorded &= ~got;
     if (ev) k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent")(ev);   /* under the lock: a new event cannot slip between */
     pthread_mutex_unlock(&r.s->m);
     return 0;
@@ -2355,7 +2402,7 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
     }
     freeaddrinfo(res);
     if (!ok) { set_wsa(err); return FALSE; }
-    set_state(r.s, ST_CONNECTED);
+    set_connected(r.s);
     if (laddr && llen) { sockaddr_storage ss; socklen_t sl = sizeof ss; getsockname(r.fd, (sockaddr *)&ss, &sl); int n = (int)*llen; addr_out(&ss, sl, laddr, &n); *llen = (DWORD)n; }
     return TRUE;
 }

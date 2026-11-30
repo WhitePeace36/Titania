@@ -325,6 +325,8 @@ int main(int argc, char **argv)
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
     duplicate_in_process();
     duplicate_to_child();
+    events();
+    select_args();
     WSACleanup();
     if (!fails) printf("SOCKEXT OK\n");
     return fails;
