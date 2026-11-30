@@ -12,6 +12,7 @@
  * than NULL are invalid handles. winmm's wave mapper decodes with the same code (winmm_wave.cpp).
  */
 #include "acm.h"
+#include <condition_variable>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -271,14 +272,47 @@ struct Stream {
     uint64_t out_pos = 0, in_pos = 0;
     int ima_pred[2] = {}, ima_idx[2] = {};
     std::vector<int16_t> tmp;
+    /* calls using the stream right now and conversions among them (under `lock`): acmStreamClose
+     * fails with ACMERR_BUSY while a conversion runs (documented), waits for the other (short)
+     * calls, and never frees the stream under one */
+    unsigned users = 0, converting = 0;
+    bool closing = false;   /* acmStreamClose is waiting: new calls see an invalid handle */
+    std::mutex convert_lock;   /* conversions on one stream from several threads take turns */
 };
 std::mutex lock;
+std::condition_variable idle;   /* a stream's last user left (acmStreamClose waits for it) */
 std::set<Stream *> streams;
-Stream *stream_of(HANDLE h)
+/* a stream handle in use: the stream stays alive until this goes out of scope
+ * (bug: a bare pointer lookup let a concurrent acmStreamClose free the stream mid-call) */
+class StreamUse {
+    Stream *st_ = nullptr;
+public:
+    explicit StreamUse(HANDLE h)
+    {
+        std::lock_guard<std::mutex> l(lock);
+        if (streams.count((Stream *)h) && !((Stream *)h)->closing) { st_ = (Stream *)h; st_->users++; }
+    }
+    ~StreamUse()
+    {
+        if (!st_) return;
+        std::lock_guard<std::mutex> l(lock);
+        if (!--st_->users && st_->closing) idle.notify_all();
+    }
+    StreamUse(const StreamUse &) = delete;
+    StreamUse &operator=(const StreamUse &) = delete;
+    Stream *get() const { return st_; }
+};
+bool stream_valid(HANDLE h)
 {
     std::lock_guard<std::mutex> l(lock);
-    return streams.count((Stream *)h) ? (Stream *)h : nullptr;
+    return streams.count((Stream *)h) != 0 && !((Stream *)h)->closing;
 }
+/* a conversion in progress, for acmStreamClose's ACMERR_BUSY */
+struct Converting {
+    Stream *st;
+    explicit Converting(Stream *s) : st(s) { std::lock_guard<std::mutex> l(lock); st->converting++; }
+    ~Converting() { std::lock_guard<std::mutex> l(lock); st->converting--; }
+};
 
 bool pcm16_or_8(const Format &f) { return f.tag == TAG_PCM && (f.bits == 8 || f.bits == 16) && f.channels <= 2; }
 /* which conversion the built-in drivers make between two formats; false: none */
@@ -500,10 +534,14 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
 {
     Stream *st;
     {
-        std::lock_guard<std::mutex> l(lock);
+        std::unique_lock<std::mutex> l(lock);
         st = streams.count((Stream *)has) ? (Stream *)has : nullptr;
-        if (!st) return MMSYSERR_INVALHANDLE;
+        if (!st || st->closing) return MMSYSERR_INVALHANDLE;
         if (flags) return MMSYSERR_INVALFLAG;
+        if (st->converting) return ACMERR_BUSY;   /* a conversion on another thread is in progress */
+        /* other calls (size, reset, prepare...) are short: wait for them (bug: ACMERR_BUSY for those too) */
+        st->closing = true;
+        idle.wait(l, [st] { return !st->users; });
         streams.erase(st);
     }
     delete st;
@@ -511,7 +549,8 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
 }
 static WINAPI MMRESULT tt_acmStreamSize(HANDLE has, DWORD in, DWORD *out, DWORD flags)
 {
-    Stream *st = stream_of(has);
+    StreamUse use(has);
+    Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (!out) return MMSYSERR_INVALPARAM;
     if (flags & ~1u) return MMSYSERR_INVALFLAG;
@@ -520,7 +559,8 @@ static WINAPI MMRESULT tt_acmStreamSize(HANDLE has, DWORD in, DWORD *out, DWORD 
 }
 static WINAPI MMRESULT tt_acmStreamReset(HANDLE has, DWORD flags)
 {
-    Stream *st = stream_of(has);
+    StreamUse use(has);
+    Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (flags) return MMSYSERR_INVALFLAG;
     return MMSYSERR_NOERROR;   /* synchronous: nothing is pending */
@@ -528,11 +568,12 @@ static WINAPI MMRESULT tt_acmStreamReset(HANDLE has, DWORD flags)
 static WINAPI MMRESULT tt_acmStreamMessage(HANDLE has, UINT msg, LPARAM a, LPARAM b)
 {
     (void)msg; (void)a; (void)b;
-    return stream_of(has) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+    return stream_valid(has) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
 }
 static WINAPI MMRESULT tt_acmStreamPrepareHeader(HANDLE has, ACMSTREAMHEADER_ *h, DWORD flags)
 {
-    Stream *st = stream_of(has);
+    StreamUse use(has);
+    Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
     if (flags) return MMSYSERR_INVALFLAG;
@@ -555,7 +596,8 @@ static WINAPI MMRESULT tt_acmStreamPrepareHeader(HANDLE has, ACMSTREAMHEADER_ *h
 }
 static WINAPI MMRESULT tt_acmStreamUnprepareHeader(HANDLE has, ACMSTREAMHEADER_ *h, DWORD flags)
 {
-    Stream *st = stream_of(has);
+    StreamUse use(has);
+    Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
     if (flags) return MMSYSERR_INVALFLAG;
@@ -566,13 +608,16 @@ static WINAPI MMRESULT tt_acmStreamUnprepareHeader(HANDLE has, ACMSTREAMHEADER_ 
 }
 static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWORD flags)
 {
-    Stream *st = stream_of(has);
+    StreamUse use(has);
+    Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
     if (flags & ~(CONVERT_BLOCKALIGN | CONVERT_START | CONVERT_END)) return MMSYSERR_INVALFLAG;
     if (!(h->fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
     if (h->fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
     if (h->cbSrcLength > h->dwReservedDriver[0] || h->cbDstLength > h->dwReservedDriver[1]) return MMSYSERR_INVALPARAM;   /* grown since prepared */
+    Converting busy(st);
+    std::lock_guard<std::mutex> cl(st->convert_lock);
     h->fdwStatus &= ~STATUS_DONE;
     convert(st, h, flags);
     h->fdwStatus |= STATUS_DONE;
@@ -615,7 +660,7 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
 static WINAPI MMRESULT tt_acmMetrics(HANDLE hao, UINT metric, void *out)
 {
     if (!out) return MMSYSERR_INVALPARAM;
-    if (hao && !stream_of(hao)) return MMSYSERR_INVALHANDLE;
+    if (hao && !stream_valid(hao)) return MMSYSERR_INVALHANDLE;
     DWORD v;
     switch (metric) {
     case 1: v = 4; break;                 /* ACM_METRIC_COUNT_DRIVERS: msadp32, imaadp32, msg711, the PCM converter */

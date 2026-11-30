@@ -427,6 +427,137 @@ static DWORD WINAPI worker(void *p)
     return 0;
 }
 
+/* acmStreamClose against conversions on other threads (bug: the stream lookup handed out a bare
+ * pointer, so closing a stream while acmStreamConvert ran on another thread freed it under the
+ * conversion). Windows documents ACMERR_BUSY for closing a stream with a conversion in progress. */
+struct big_job { HACMSTREAM s; ACMSTREAMHEADER h; volatile LONG started; MMRESULT r; };
+static DWORD WINAPI big_convert(void *p)
+{
+    struct big_job *j = p;
+    InterlockedExchange(&j->started, 1);
+    j->r = acmStreamConvert(j->s, &j->h, ACM_STREAMCONVERTF_START);
+    return 0;
+}
+struct shared_job { HACMSTREAM s; volatile LONG ok, done, bad; };   /* done: threads that finished */
+static DWORD WINAPI shared_convert(void *p)
+{
+    struct shared_job *j = p;
+    short in[441];
+    BYTE out[441];
+    for (int n = 0; n < 441; n++) in[n] = (short)(n * 70);
+    for (int k = 0; k < 300; k++) {   /* bounded: closing waits for a gap between calls */
+        ACMSTREAMHEADER h;
+        memset(&h, 0, sizeof h);
+        h.cbStruct = sizeof h; h.pbSrc = (BYTE *)in; h.cbSrcLength = sizeof in; h.pbDst = out; h.cbDstLength = sizeof out;
+        MMRESULT r = acmStreamPrepareHeader(j->s, &h, 0);
+        if (r == MMSYSERR_INVALHANDLE) break;
+        if (r) { InterlockedIncrement(&j->bad); break; }
+        r = acmStreamConvert(j->s, &h, 0);
+        if (r == MMSYSERR_NOERROR) {
+            if (h.cbDstLengthUsed != 441 || h.cbSrcLengthUsed != sizeof in || !(h.fdwStatus & ACMSTREAMHEADER_STATUSF_DONE)) InterlockedIncrement(&j->bad);
+            InterlockedIncrement(&j->ok);
+        } else if (r != MMSYSERR_INVALHANDLE) InterlockedIncrement(&j->bad);
+        r = acmStreamUnprepareHeader(j->s, &h, 0);
+        if (r == MMSYSERR_INVALHANDLE) break;
+        if (r) InterlockedIncrement(&j->bad);
+    }
+    InterlockedIncrement(&j->done);
+    return 0;
+}
+struct size_job { HACMSTREAM s; volatile LONG done, calls; };
+static DWORD WINAPI size_loop(void *p)
+{
+    struct size_job *j = p;
+    DWORD out;
+    while (acmStreamSize(j->s, 4410, &out, ACM_STREAMSIZEF_SOURCE) == MMSYSERR_NOERROR) InterlockedIncrement(&j->calls);
+    InterlockedExchange(&j->done, 1);   /* the handle went invalid */
+    return 0;
+}
+static void test_close_while_converting(void)
+{
+    /* one long conversion (2M frames resampled and upmixed: 16 MB written) and a close while it runs */
+    WAVEFORMATEX s = pcm(1, 22050, 16), d = pcm(2, 44100, 16);
+    DWORD frames = 2 * 1024 * 1024, src_len = frames * 2, dst_len = frames * 2 * 4;
+    BYTE *src = VirtualAlloc(NULL, src_len, MEM_COMMIT, PAGE_READWRITE), *dst = VirtualAlloc(NULL, dst_len, MEM_COMMIT, PAGE_READWRITE);
+    CHECK(src && dst);
+    if (!src || !dst) return;
+    int busy = 0, iter = 0;
+    for (; iter < 3 || (!busy && iter < 12); iter++) {   /* more tries when a loaded machine finished the conversion first */
+        struct big_job j;
+        memset(&j, 0, sizeof j);
+        CHECK(!acmStreamOpen(&j.s, NULL, &s, &d, NULL, 0, 0, 0));
+        j.h.cbStruct = sizeof j.h; j.h.pbSrc = src; j.h.cbSrcLength = src_len; j.h.pbDst = dst; j.h.cbDstLength = dst_len;
+        CHECK(!acmStreamPrepareHeader(j.s, &j.h, 0));
+        HANDLE t = CreateThread(NULL, 0, big_convert, &j, 0, NULL);
+        while (!j.started) Sleep(0);
+        MMRESULT r = acmStreamClose(j.s, 0);
+        CHECK(r == ACMERR_BUSY || r == MMSYSERR_NOERROR);   /* NOERROR only if the conversion already finished */
+        if (r == ACMERR_BUSY) busy++;
+        CHECK(WaitForSingleObject(t, 60000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        if (r == ACMERR_BUSY) {
+            /* the conversion finished intact, and the stream is still there to close */
+            CHECK(j.r == MMSYSERR_NOERROR);
+            CHECK(j.h.cbSrcLengthUsed == src_len && j.h.cbDstLengthUsed == dst_len);
+            CHECK(!acmStreamUnprepareHeader(j.s, &j.h, 0));
+            CHECK(!acmStreamClose(j.s, 0));
+        }
+        CHECK(acmStreamClose(j.s, 0) == MMSYSERR_INVALHANDLE);   /* gone now */
+    }
+    printf("close during a conversion: ACMERR_BUSY %d of %d\n", busy, iter);
+    CHECK(busy > 0);   /* fails without the fix: the close never saw the running conversion */
+    VirtualFree(src, 0, MEM_RELEASE);
+    VirtualFree(dst, 0, MEM_RELEASE);
+
+    /* stress: four threads prepare/convert/unprepare on one stream while it is closed under them;
+     * every call either works with full output or reports the handle invalid, nothing in between */
+    WAVEFORMATEX es = pcm(1, 44100, 16), ed = g711(WAVE_FORMAT_ALAW, 1, 44100);
+    for (int iter = 0; iter < 20; iter++) {
+        struct shared_job j;
+        memset(&j, 0, sizeof j);
+        CHECK(!acmStreamOpen(&j.s, NULL, &es, &ed, NULL, 0, 0, 0));
+        HANDLE t[4];
+        for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, shared_convert, &j, 0, NULL);
+        while (j.ok < 50 * (iter % 4 + 1) && !j.done) Sleep(0);
+        MMRESULT r;
+        while ((r = acmStreamClose(j.s, 0)) == ACMERR_BUSY) Sleep(1);
+        CHECK(r == MMSYSERR_NOERROR);
+        CHECK(WaitForMultipleObjects(4, t, TRUE, 30000) == WAIT_OBJECT_0);
+        for (int i = 0; i < 4; i++) CloseHandle(t[i]);
+        CHECK(j.bad == 0);
+        CHECK(acmStreamClose(j.s, 0) == MMSYSERR_INVALHANDLE);
+    }
+
+    /* closing while only short calls (acmStreamSize) run on another thread: it waits for them instead
+     * of failing (bug: ACMERR_BUSY for any call in flight; the documented case is a conversion) */
+    int busy_size = 0, ok_size = 0;
+    for (int iter = 0; iter < 50; iter++) {
+        struct size_job sj;
+        sj.s = NULL; sj.done = 0; sj.calls = 0;
+        CHECK(!acmStreamOpen(&sj.s, NULL, &es, &ed, NULL, 0, 0, 0));
+        HANDLE t = CreateThread(NULL, 0, size_loop, &sj, 0, NULL);
+        while (sj.calls < 20 && !sj.done) Sleep(0);
+        MMRESULT r = acmStreamClose(sj.s, 0);
+        if (r == ACMERR_BUSY) { busy_size++; while (acmStreamClose(sj.s, 0) == ACMERR_BUSY) Sleep(0); }
+        else if (r == MMSYSERR_NOERROR) ok_size++;
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        CHECK(sj.done && acmStreamClose(sj.s, 0) == MMSYSERR_INVALHANDLE);
+    }
+    CHECK(busy_size == 0 && ok_size == 50);
+
+    /* the other calls on a closed stream */
+    HACMSTREAM h;
+    CHECK(!acmStreamOpen(&h, NULL, &es, &ed, NULL, 0, 0, 0));
+    CHECK(!acmStreamClose(h, 0));
+    DWORD sz = 7;
+    CHECK(acmStreamSize(h, 100, &sz, ACM_STREAMSIZEF_SOURCE) == MMSYSERR_INVALHANDLE && sz == 7);
+    CHECK(acmStreamReset(h, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(acmStreamMessage(h, ACMDM_USER, 0, 0) == MMSYSERR_INVALHANDLE);
+    DWORD m;
+    CHECK(acmMetrics((HACMOBJ)h, ACM_METRIC_COUNT_DRIVERS, &m) == MMSYSERR_INVALHANDLE);
+}
+
 int main(void)
 {
     test_open();
@@ -437,6 +568,7 @@ int main(void)
     test_pcm();
     test_suggest();
     test_metrics_and_details();
+    test_close_while_converting();
     HANDLE t[4];
     for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     WaitForMultipleObjects(4, t, TRUE, 30000);
