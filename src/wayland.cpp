@@ -50,6 +50,7 @@
 #include "content-type-v1-client-protocol.h"
 #include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include "xdg-toplevel-icon-v1-client-protocol.h"
+#include "xdg-dialog-v1-client-protocol.h"
 #include <algorithm>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
@@ -101,6 +102,11 @@ struct tt_wl_window {
     std::vector<struct wl_buffer *> *icon_bufs;
     bool icon_on_top;
     int icon_requests;
+    /* owned windows: the owner's toplevel as xdg parent, xdg-dialog-v1 for dialogs and modal windows */
+    struct tt_wl_window *owner_ww;
+    struct xdg_toplevel *parent_sent;    /* the parent toplevel last set on this toplevel */
+    struct xdg_dialog_v1 *dialog;
+    bool want_dialog, want_modal, modal_sent;
     /* test hooks: every committed GDI frame's damage and the pixel at a probe point */
     int probe_x = -1, probe_y = 0, nframes = 0;
     uint32_t frame_px[64];
@@ -894,6 +900,55 @@ int tt_wl_test_icon(struct tt_wl_window *ww, int what)
     return r;
 }
 
+/* ------------------------------------------------------------------ owned windows: xdg parent, xdg-dialog-v1
+ *
+ * A toplevel with an owner (dialog boxes, message boxes, tool windows) is a child of the owner's
+ * toplevel (xdg_toplevel.set_parent: it stays above its owner and goes with it, as on Windows). A
+ * dialog (class #32770) or a window whose owner is disabled (DialogBox, MessageBox, any modal loop)
+ * also gets an xdg_dialog_v1, modal while the owner stays disabled, so the compositor treats it as a
+ * dialog. Without xdg_wm_dialog_v1 only the parent is set. */
+static struct { struct xdg_wm_dialog_v1 *mgr; } dlg;
+/* under the lock: the parent and dialog state on ww's current toplevel */
+static void apply_dialog(struct tt_wl_window *ww)
+{
+    if (!ww->top || ww->is_popup) return;
+    bool changed = false;
+    struct xdg_toplevel *parent = ww->owner_ww && ww->owner_ww != ww && ww->owner_ww->top && !ww->owner_ww->is_popup ? ww->owner_ww->top : NULL;
+    if (parent != ww->parent_sent) { xdg_toplevel_set_parent(ww->top, parent); ww->parent_sent = parent; changed = true; }
+    bool want = dlg.mgr && (ww->want_dialog || ww->want_modal) && parent;
+    if (want && !ww->dialog) { ww->dialog = xdg_wm_dialog_v1_get_xdg_dialog(dlg.mgr, ww->top); ww->modal_sent = false; changed = true; }
+    else if (!want && ww->dialog) { xdg_dialog_v1_destroy(ww->dialog); ww->dialog = NULL; ww->modal_sent = false; changed = true; }
+    if (ww->dialog && ww->want_modal != ww->modal_sent) {
+        if (ww->want_modal) xdg_dialog_v1_set_modal(ww->dialog); else xdg_dialog_v1_unset_modal(ww->dialog);
+        ww->modal_sent = ww->want_modal; changed = true;
+    }
+    if (changed && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+}
+/* under the lock: the toplevel goes (hidden, destroyed); the dialog object must go first */
+static void drop_dialog(struct tt_wl_window *ww)
+{
+    if (ww->dialog) { xdg_dialog_v1_destroy(ww->dialog); ww->dialog = NULL; }
+    ww->modal_sent = false; ww->parent_sent = NULL;
+}
+void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool dialog, bool modal)
+{
+    if (!ww || !wl.ok) return;
+    tt_wl_lock();
+    ww->owner_ww = owner; ww->want_dialog = dialog; ww->want_modal = modal;
+    apply_dialog(ww);
+    tt_wl_unlock();
+    flush();
+}
+/* test hooks: bit 0 a parent is set, bit 1 an xdg_dialog_v1 exists, bit 2 it is modal */
+int tt_wl_test_dialog(struct tt_wl_window *ww)
+{
+    if (!ww) return -1;
+    tt_wl_lock();
+    int r = (ww->parent_sent ? 1 : 0) | (ww->dialog ? 2 : 0) | (ww->dialog && ww->modal_sent ? 4 : 0);
+    tt_wl_unlock();
+    return r;
+}
+
 /* ------------------------------------------------------------------ xdg shell */
 
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { xdg_wm_base_pong(b, serial); }
@@ -1009,6 +1064,8 @@ static void create_roles(struct tt_wl_window *ww)
     }
     ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */
     apply_icon(ww);
+    ww->parent_sent = NULL; ww->dialog = NULL; ww->modal_sent = false;   /* and its parent and dialog state */
+    apply_dialog(ww);
 }
 
 struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
@@ -1281,6 +1338,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         ww->pace_hide_waiting = ww->pace_waiting;
         if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
         /* xdg requires re-creating the role objects to map again (destroying the toplevel unmaps) */
+        drop_dialog(ww);
         if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
         if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
         if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
@@ -1332,6 +1390,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->deco) zxdg_toplevel_decoration_v1_destroy(ww->deco);
     grab_remove(ww);
     if (ww->popup) xdg_popup_destroy(ww->popup);
+    drop_dialog(ww);
     if (ww->top) xdg_toplevel_destroy(ww->top);
     icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL; ww->icon_on_top = false;
     if (ww->xdg) xdg_surface_destroy(ww->xdg);
@@ -2549,6 +2608,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, wp_pointer_warp_v1_interface.name)) pw.mgr = BIND(wp_pointer_warp_v1_interface, 1);
     else if (!strcmp(iface, wp_content_type_manager_v1_interface.name)) ct.mgr = BIND(wp_content_type_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name)) ks.mgr = BIND(zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
+    else if (!strcmp(iface, xdg_wm_dialog_v1_interface.name)) dlg.mgr = BIND(xdg_wm_dialog_v1_interface, 1);
     else if (!strcmp(iface, xdg_toplevel_icon_manager_v1_interface.name)) { ti_icon.mgr = BIND(xdg_toplevel_icon_manager_v1_interface, 1); xdg_toplevel_icon_manager_v1_add_listener(ti_icon.mgr, &icon_manager_listener, NULL); }
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
 }
@@ -2616,9 +2676,9 @@ static void wl_init(void)
     wl.ok = true;
     /* Windows code assumes the primary monitor is the first one */
     for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }
-    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu)\n",
+    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu) dialog=%d\n",
              wl.nmonitors, wl.monitors[0].name, wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
-             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size());
+             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size(), !!dlg.mgr);
     pthread_create(&wl.thread, NULL, event_thread, NULL);
 }
 bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }

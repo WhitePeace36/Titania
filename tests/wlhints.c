@@ -414,6 +414,49 @@ static void test_icon_wayland(void)
     pump_for(100);
 }
 
+/* owned windows: the owner's toplevel is the xdg parent; dialogs and windows with a disabled owner get
+ * an xdg_dialog_v1, modal while the owner is disabled (DialogBox; Titania's MessageBox is still a stub
+ * that only logs, a real one built on DialogBox gets the same) */
+static HWND dlg_owner;
+static int dlg_seen = -1;
+static INT_PTR CALLBACK dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_INITDIALOG) { SetTimer(h, 1, 400, NULL); return TRUE; }
+    if (m == WM_TIMER) { KillTimer(h, 1); dlg_seen = hints(h, 4); EndDialog(h, 7); return TRUE; }
+    return FALSE;
+}
+static void test_dialog(void)
+{
+    HWND a = CreateWindowExW(0, L"WlHints", L"owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HWND b = CreateWindowExW(0, L"WlHints", L"owned", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 200, 120, a, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(300);
+    CHECK(hints(a, 4) == 0);                     /* no owner */
+    CHECK(hints(b, 4) == 1);                     /* parent only: not a dialog, owner enabled */
+    EnableWindow(a, FALSE);
+    CHECK(hints(b, 4) == 7);                     /* a disabled owner: a modal dialog */
+    ShowWindow(b, SW_HIDE); pump_for(100); ShowWindow(b, SW_SHOW); pump_for(200);
+    CHECK(hints(b, 4) == 7);                     /* every mapping carries it */
+    EnableWindow(a, TRUE);
+    CHECK(hints(b, 4) == 1);
+    EnableWindow(a, TRUE);                       /* no change: nothing */
+    CHECK(hints(b, 4) == 1);
+    DestroyWindow(b);
+    /* DialogBox: a #32770 dialog, its owner disabled while it runs */
+    struct { DLGTEMPLATE t; WORD menu, cls, title; } tpl = { { WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | DS_MODALFRAME, 0, 0, 10, 10, 120, 60 }, 0, 0, 0 };
+    dlg_owner = a;
+    CHECK(DialogBoxIndirectParamW(GetModuleHandleW(NULL), &tpl.t, a, dlg_proc, 0) == 7);
+    CHECK(dlg_seen == 7);
+    CHECK(IsWindowEnabled(a));
+    /* a modeless dialog: a dialog, not modal */
+    HWND md = CreateDialogIndirectParamW(GetModuleHandleW(NULL), &tpl.t, a, dlg_proc, 0);
+    KillTimer(md, 1);
+    pump_for(200);
+    CHECK(hints(md, 4) == 3);
+    DestroyWindow(md);
+    DestroyWindow(a);
+    pump_for(100);
+}
+
 /* no compositor (or no hooks): nothing is sent */
 static void test_no_backend(void)
 {
@@ -463,6 +506,7 @@ int main(int argc, char **argv)
         test_content_type();
         test_inhibit();
         test_icon_wayland();
+        test_dialog();
     } else {
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
         pump_for(100);

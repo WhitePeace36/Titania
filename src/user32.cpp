@@ -1089,7 +1089,7 @@ static WINAPI BOOL tt_EnableWindow(HWND h, BOOL e)
     if (was && !now) tt_SendMessageW(h, 0x001F /* WM_CANCELMODE */, 0, 0);
     if (!(w = tt_window_get(h))) return !was;
     w->enabled = now;
-    if (was != now) tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0);
+    if (was != now) { tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0); tt_wlhints_enabled_changed(tt_window_get(h)); }
     return !was;
 }
 static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.iconic; return w->minimized; }

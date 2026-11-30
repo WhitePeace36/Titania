@@ -129,11 +129,37 @@ void tt_wlhints_class_icon(tt_class *c)
     if (!c || !tt_wl_icon_supported()) return;
     u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(class_icon_cb, (LPARAM)c);
 }
+/* ------------------------------------------------------------------ owned windows
+ * The owner's toplevel becomes the xdg parent; a dialog (#32770) or a window whose owner is disabled
+ * (DialogBox, MessageBox, modal loops) is a dialog, modal while the owner is disabled. */
+static void update_owner(tt_window *w)
+{
+    if (!w || !w->wl || w->wl_popup || (w->style & 0x40000000 /* WS_CHILD */)) return;
+    tt_window *o = tt_window_get(w->owner);
+    while (o && (o->style & 0x40000000) && tt_window_get(o->parent)) o = tt_window_get(o->parent);   /* a child owner: its toplevel */
+    struct tt_wl_window *ow = o && o != w && o->wl && !o->wl_popup ? o->wl : nullptr;
+    static const char16_t dialog_class[] = u"#32770";
+    bool dialog = w->cls && !memcmp(w->cls->name, dialog_class, sizeof dialog_class);
+    tt_wl_set_owner(w->wl, ow, dialog, ow && !o->enabled);
+}
+static BOOL WINAPI owned_cb(HWND h, LPARAM lp)
+{
+    tt_window *w = tt_window_get(h);
+    if (w && w->owner == (HWND)lp && w->visible) update_owner(w);
+    return TRUE;
+}
+void tt_wlhints_enabled_changed(tt_window *w)
+{
+    if (!w || !tt_wl_available()) return;
+    u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(owned_cb, (LPARAM)w->hwnd);
+}
+
 /* ShowWindow is about to map w's toplevel: the first mapping takes the icons (later ones keep the
  * images made then: an icon the application destroyed after WM_SETICON still shows) */
 void tt_wlhints_before_show(tt_window *w)
 {
     if (w->wl && !tt_wl_icon_known(w->wl)) update_icon(w);
+    update_owner(w);
 }
 
 static bool hooks_on(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }
@@ -153,7 +179,7 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
 
 /* what a toplevel's Wayland surface carries: 0 its content-type-v1 type (0 none), 1 its shortcuts
  * inhibitor (0 none, 1 inactive, 2 active), 2 the images of its icon (0 the default icon), 3 its set_icon
- * requests, 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
+ * requests, 4 owned-window state (1 xdg parent, 2 xdg_dialog_v1, 4 modal), 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
  * for a window without a Wayland toplevel */
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
@@ -164,6 +190,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     case 1: return tt_wl_test_inhibit(w->wl);
     case 2: return tt_wl_test_icon(w->wl, 0);
     case 3: return tt_wl_test_icon(w->wl, 1);
+    case 4: return tt_wl_test_dialog(w->wl);
     }
     if (what >= 0x100) return tt_wl_test_icon(w->wl, what);
     return -1;
