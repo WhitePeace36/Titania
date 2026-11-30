@@ -16,6 +16,13 @@ count as gaps; imports of DLLs the program ships itself are not gaps.
 exports that ignore every argument (stubs or canned results; `gen/stub_scan.py`: a `tt_*`
 function whose body is only `(void)arg;` + `return const;`).
 
+**After round 36: 543 unresolved** (on a7ef7b4, with 27/28/31/33/34 in) (CRT sets 70 -> 20, ole32 43 -> 16, kernel32 38 -> 30, gdi32
+20 -> 4, oleaut32 12 -> 4), 295 argument-ignoring exports; the tables below are the census before
+the round, the "status" column says what this round did. Fakes replaced on the way: PlayEnhMetaFile
+/ CloseEnhMetaFile (nothing recorded or played),
+GetTimeZoneInformation (no DST rules), SHGetFileInfoW (returned 0), ExtractIcon
+(stock icon), GetKeyNameTextW ("Key N"), SendNotifyMessage (waited), IStream::Clone (copied).
+
 ## Unresolved imports per DLL (base layer)
 
 | DLL | missing | importing binaries | notes |
@@ -53,34 +60,51 @@ bluetoothapis, mantle32/64 (GameOverlayRenderer, delay-loaded).
 
 | # | family | functions | bins | apps | owner |
 |---:|---|---|---:|---|---|
-| 1 | kernel32 environment | GetEnvironmentStrings | 14 | GIMP, Steam | this round |
-| 2 | crypt32 chains/CRLs/keys | CertFindChainInStore, CertEnumCRLsInStore, CertFreeCRLContext, CryptAcquireCertificatePrivateKey, CryptVerifyCertificateSignatureEx, CertGetIssuerCertificateFromStore, CertAddCertificateLinkToStore, CertSaveStore, CryptHashPublicKeyInfo, CryptImportPublicKeyInfo(Ex2), CertNameToStrA, CertStrToNameA, CryptMemFree, CertFreeCTLContext | 10 | 4Classic, Battle.net, Chromium, GIMP, Unity Hub, Steam, Python, VLC | this round |
-| 3 | ole32 OLE clipboard | OleSetClipboard, OleGetClipboard, OleFlushClipboard, OleIsCurrentClipboard | 8 | 4Classic, Battle.net, VLC, Heaven | this round |
-| 4 | CRT | `_flushall`, atanhf/acoshf/asinhf/log1pf/ilogbf/nextafterf..., `_wcserror_s`, `_aligned_offset_malloc`, conio, `_o_*` | 10 | GIMP, Unity Hub, .NET, paint.net, Steam | this round (stdio/popen: 27) |
-| 5 | advapi32 legacy CryptoAPI | CryptSetProvParam, CryptSignHashA | 7 | GIMP, VLC | this round |
-| 6 | kernel32 serial ports | ClearCommError, EscapeCommFunction, GetCommModemStatus, GetCommState, PurgeComm, SetCommState, SetCommTimeouts | 7 | Chromium/CEF (Battle.net, Unity Hub, Steam) | this round |
+| 1 | kernel32 environment | GetEnvironmentStrings | 14 | GIMP, Steam | done |
+| 2 | crypt32 chains/CRLs/keys | CertFindChainInStore, CertEnumCRLsInStore, CertFreeCRLContext, CryptAcquireCertificatePrivateKey, CryptVerifyCertificateSignatureEx, CertGetIssuerCertificateFromStore, CertAddCertificateLinkToStore, CertSaveStore, CryptHashPublicKeyInfo, CryptImportPublicKeyInfo(Ex2), CertNameToStrA, CertStrToNameA, CryptMemFree, CertFreeCTLContext | 10 | 4Classic, Battle.net, Chromium, GIMP, Unity Hub, Steam, Python, VLC | next round |
+| 3 | ole32 OLE clipboard | OleSetClipboard, OleGetClipboard, OleFlushClipboard, OleIsCurrentClipboard | 8 | 4Classic, Battle.net, VLC, Heaven | done |
+| 4 | CRT | `_flushall`, atanhf/acoshf/asinhf/log1pf/ilogbf/nextafterf..., `_wcserror_s`, `_aligned_offset_malloc`, conio, `_o_*` | 10 | GIMP, Unity Hub, .NET, paint.net, Steam | done except `_flushall`, `_popen` (stdio/pipes: 27) |
+| 5 | advapi32 legacy CryptoAPI | CryptSetProvParam, CryptSignHashA | 7 | GIMP, VLC | next round |
+| 6 | kernel32 serial ports | ClearCommError, EscapeCommFunction, GetCommModemStatus, GetCommState, PurgeComm, SetCommState, SetCommTimeouts | 7 | Chromium/CEF (Battle.net, Unity Hub, Steam) | next round |
 | 7 | kernel32 debug API | DebugActiveProcess(Stop), WaitForDebugEvent, ContinueDebugEvent | 6 | .NET, paint.net, Unity Hub, Steam | open |
 | 8 | kernel32 console | GenerateConsoleCtrlEvent, GetConsoleDisplayMode, GetCurrentConsoleFont | 6 | GIMP, Python, CEF | open |
 | 9 | wininet cache | GetUrlCacheEntryInfoExW | 6 | CEF | open |
 | 10 | advapi32 ETW consumers | StartTrace, ControlTrace, OpenTrace, ProcessTrace, CloseTrace, EnableTrace, TraceMessage, TraceSetInformation | 5 | CEF, paint.net, Steam | open |
-| 11 | kernel32 misc | Beep, GetFirmwareType, IsValidLanguageGroup, EnumCalendarInfoW, GetTimeZoneInformationForYear, EnumResourceLanguagesA, GetProcessIoCounters, SetSystemPowerState | 5 | GIMP, Python, CEF, 4Classic, Heaven | this round |
-| 12 | gdi32 metafiles | CreateMetaFileA/W, CloseMetaFile, PlayMetaFile(Record), EnumMetaFile, CopyMetaFileA, DeleteMetaFile, Get/SetMetaFileBits(Ex), GetWinMetaFileBits, SetWinMetaFileBits, CopyEnhMetaFileW, GetEnhMetaFileDescriptionW, GetEnhMetaFilePaletteEntries, GetEnhMetaFileW, GetMetaFileW | 3 (+ gdiplus) | 4Classic, GIMP, VLC, Wine gdiplus | this round |
-| 13 | ole32 OLE in-place / registry | OleCreateMenuDescriptor, OleDestroyMenuDescriptor, OleSetMenuDescriptor, IsAccelerator, OleTranslateAccelerator, OleRegGetUserType, OleRegEnumVerbs, OleRegGetMiscStatus, CreateDataAdviseHolder, CreateOleAdviseHolder, OleRun, OleIsRunning, OleSetContainedObject, CoTreatAsClass, IsEqualGUID, StringFromIID | 3 | 4Classic (MFC), VLC, Notepad++ | this round |
-| 14 | oleaut32 ordinals | #94 #104 #113 #114 #197 #228 #232, #420 OleCreateFontIndirect, #323 GetRecordInfoFromTypeInfo, OleTranslateColor, OleCreatePictureIndirect | 3 | 4Classic, .NET, VLC | this round |
+| 11 | kernel32 misc | Beep, GetFirmwareType, IsValidLanguageGroup, EnumCalendarInfoW, GetTimeZoneInformationForYear, EnumResourceLanguagesA, GetProcessIoCounters, SetSystemPowerState | 5 | GIMP, Python, CEF, 4Classic, Heaven | done (EnumCalendarInfo etc.; SetSystemPowerState open) |
+| 12 | gdi32 metafiles | CreateMetaFileA/W, CloseMetaFile, PlayMetaFile(Record), EnumMetaFile, CopyMetaFileA, DeleteMetaFile, Get/SetMetaFileBits(Ex), GetWinMetaFileBits, SetWinMetaFileBits, CopyEnhMetaFileW, GetEnhMetaFileDescriptionW, GetEnhMetaFilePaletteEntries, GetEnhMetaFileW, GetMetaFileW | 3 (+ gdiplus) | 4Classic, GIMP, VLC, Wine gdiplus | done (text recording: owner 31) |
+| 13 | ole32 OLE in-place / registry | OleCreateMenuDescriptor, OleDestroyMenuDescriptor, OleSetMenuDescriptor, IsAccelerator, OleTranslateAccelerator, OleRegGetUserType, OleRegEnumVerbs, OleRegGetMiscStatus, CreateDataAdviseHolder, CreateOleAdviseHolder, OleRun, OleIsRunning, OleSetContainedObject, CoTreatAsClass, IsEqualGUID, StringFromIID | 3 | 4Classic (MFC), VLC, Notepad++ | done |
+| 14 | oleaut32 ordinals | #94 #104 #113 #114 #197 #228 #232, #420 OleCreateFontIndirect, #323 GetRecordInfoFromTypeInfo, OleTranslateColor, OleCreatePictureIndirect | 3 | 4Classic, .NET, VLC | done except #323, #420 OleCreateFontIndirect, OleCreatePictureIndirect |
 | 15 | ole32 structured storage + monikers | StgCreateDocfile, StgOpenStorage(OnILockBytes), StgIsStorageFile, ReadClassStg/WriteClassStg, Read/WriteFmtUserTypeStg, SetConvertStg, CreateILockBytesOnHGlobal (E_NOTIMPL today), CreateItemMoniker, CreateFileMoniker, CreateGenericComposite, OleCreate*, OleLoad, OleSave | 3 | 4Classic (MFC COleDocument) | open: needs a compound-file implementation |
 | 16 | setupapi drivers | SetupDiBuildDriverInfoList, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoW, ... | 3 | CEF, Steam | open |
-| 17 | user32 touch/gestures | GetGestureInfo, CloseGestureInfoHandle, SetGestureConfig, GetTouchInputInfo, IsTouchWindow, UnregisterTouchWindow, PhysicalToLogicalPoint(ForPerMonitorDPI) | 3 | 4Classic, Battle.net, GIMP, Godot | this round |
+| 17 | user32 touch/gestures | GetGestureInfo, CloseGestureInfoHandle, SetGestureConfig, GetTouchInputInfo, IsTouchWindow, UnregisterTouchWindow, PhysicalToLogicalPoint(ForPerMonitorDPI) | 3 | 4Classic, Battle.net, GIMP, Godot | open |
 | 18 | shell32 notify icon | Shell_NotifyIconGetRect, Shell_NotifyIconA | 3 | Battle.net, Godot, Unity Hub, Steam | open (needs StatusNotifierItem) |
 | 19 | winrt api sets | RoOriginateError, Ro(Un)RegisterActivationFactories, RoRegisterForApartmentShutdown, Get/SetRestrictedErrorInfo, WindowsStringHasEmbeddedNull | 4 | msvc runtime, Battle.net, Steam | open |
 | 20 | dbghelp legacy Sym* | 54 functions | 1-2 | GIMP (drmingw) | open |
+
+## Also done this round (not in the top table)
+
+SendNotifyMessage/SendMessageCallback (no waiting, FIFO sent-message queue), GetKeyNameTextW
+(Windows names per layout), StrFormatByteSize/KBSize families (exact digits, locale separators,
+StrFormatByteSizeA DWORD fix), OleTranslateColor, LineDDA, ResizePalette, SetMapperFlags.
+
+## Ranked list for the next rounds
+
+1. crypt32 chains/CRLs/private keys + advapi32 CryptSetProvParam/CryptSignHashA (rows 2, 5)
+2. kernel32 serial ports (row 6): termios on COM devices
+3. ole32 structured storage (compound files) + monikers + OleCreate*/OleLoad/OleSave (row 15): MFC containers
+4. advapi32 ETW consumers (row 10), kernel32 debug API (row 7), console bits (row 8)
+5. user32 touch/gestures (row 17), shell32 notify icon (row 18, StatusNotifierItem), SHGetImageList (IImageList)
+6. oleaut32 OleCreateFontIndirect (IFont/IFontDisp), OleCreatePictureIndirect, GetRecordInfoFromTypeInfo; oledlg OleUIBusyA (#8)
+7. winrt API sets (row 19), setupapi drivers (row 16), dbghelp legacy Sym* (row 20), wininet cache
+8. other DLLs: imm32 candidate lists, winspool/comdlg32 printing, ncrypt keys, wintrust catalogs, propsys, mfplat DXGI manager
 
 ## Gaps in areas owned by other tasks (not touched here)
 
 | owner | gaps |
 |---|---|
-| 27 files/pipes | SetFileValidData (5 bins), CopyFile2 (4), GetFinalPathNameByHandleA, ReOpenFile, FindFirstStreamW, DeleteVolumeMountPointW, NtCreateNamedPipeFile, Create/Start/Cancel/CloseThreadpoolIo, CRT `_popen`/`_pclose`/`_wcreat`/`_wfreopen`/`_wsopen_dispatch`/`_fflush_nolock` |
+| 27 files/pipes | `_flushall`; CreateFile ignores FILE_ATTRIBUTE_READONLY on creation; SetFileValidData (5 bins), CopyFile2 (4), GetFinalPathNameByHandleA, ReOpenFile, FindFirstStreamW, DeleteVolumeMountPointW, NtCreateNamedPipeFile, Create/Start/Cancel/CloseThreadpoolIo, CRT `_popen`/`_pclose`/`_wcreat`/`_wfreopen`/`_wsopen_dispatch`/`_fflush_nolock` |
 | 28 registry/shreg | RegLoadKeyW (5), RegSaveKeyW (4), RegConnectRegistryW (4), RegUnLoadKeyW, RegReplaceKeyW, RegRestoreKeyW, RegLoadMUIStringW, RegQueryMultipleValuesW, RegDisableReflectionKey, SHDeleteKeyA (5) |
-| 31 fonts | GetOutlineTextMetricsA, RemoveFontResourceA, GetCharacterPlacementA, TranslateCharsetInfo (Wine mlang), usp10 ScriptItemize/ScriptShape/ScriptFreeCache, fontsub |
+| 31 fonts | metafile text: TextOut/ExtTextOut on metafile DCs must call the recorder (src/metafile.cpp, tt_mf_*; EMR_EXTTEXTOUTW / META_EXTTEXTOUT); GetOutlineTextMetricsA, RemoveFontResourceA, GetCharacterPlacementA, TranslateCharsetInfo (Wine mlang), usp10 ScriptItemize/ScriptShape/ScriptFreeCache, fontsub |
 | 34 sockets | iphlpapi GetIfEntry/GetIpNetEntry2/ResolveIpNetEntry2/Get/SetCurrentThreadCompartmentId, dnsapi DnsQuery_W/DnsFree, sensapi IsNetworkAlive, netapi32 NetShareEnum |
 
 ## Stubs and canned results among resolved exports
@@ -92,7 +116,7 @@ CryptDeriveKey did (claim success, do nothing):
 |---|---|
 | src/crypto.cpp | CryptProtectMemory/CryptUnprotectMemory (no encryption), NCryptOpenStorageProvider/NCryptOpenKey (fail), CryptGetUserKey |
 | src/security.cpp | SetFileSecurityW, SetKernelObjectSecurity, ImpersonateSelf/LoggedOnUser/NamedPipeClient/AnonymousToken, SetThreadToken (TRUE) |
-| src/gdi.cpp | PlayEnhMetaFileRecord (TRUE), StartPage/EndPage/EndDoc/AbortDoc (-1), Escape, SetDeviceGammaRamp, SetColorAdjustment, GetSystemPaletteEntries |
+| src/gdi.cpp | StartPage/EndPage/EndDoc/AbortDoc (-1), Escape, SetDeviceGammaRamp, SetColorAdjustment, GetSystemPaletteEntries |
 | src/kernel32.cpp | HeapDestroy (keeps the heap), RegisterEventSourceW (handle 0x1234), IsDBCSLeadByte(Ex) (FALSE for every code page), SetConsoleCP/OutputCP, GetSystemFirmwareTable |
 | src/user32.cpp, user32_ext.cpp | SetLayeredWindowAttributes, BringWindowToTop, FlashWindow(Ex), WaitForInputIdle, GetWindowRgn/GetWindowRgnBox (0), Dde* client (fails), GetGuiResources |
 | src/misc.cpp | SetWindowRgn (returns 1, no region), DwmSetWindowAttribute/DwmExtendFrameIntoClientArea (S_OK) |
@@ -103,8 +127,7 @@ CryptDeriveKey did (claim success, do nothing):
 
 ## Other findings
 
-- Steam: the bootstrapper downloads every client package but never unpacks them:
-  `logs/bootstrap_log.txt` ends with `Error: Failed to save manifest` /
-  `Failed to save package manifest`, and `package/steam_client_win32` is left at 0 bytes (the
-  manifest write after the download fails, so the `.installed` manifest is never produced and
-  nothing is extracted). A file-write problem; follow-up task (files owner 27 or a Steam task).
+- Steam: on a base without the file-layer work (27) the bootstrapper downloaded every client
+  package and then failed with `Error: Failed to save manifest` (`package/steam_client_win32` left
+  at 0 bytes, nothing extracted). With 27 it saves the manifest and logs `Extracting package...`;
+  the client files are unpacked (re-checked on a7ef7b4).
