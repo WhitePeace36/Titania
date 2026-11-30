@@ -1126,14 +1126,17 @@ static void des_parity(capi_key *k)
     if (k->algid != CALG_DES_ && k->algid != CALG_3DES_ && k->algid != CALG_3DES_112_) return;
     for (auto &b : k->key) { unsigned char v = b & 0xFE; b = v | !(__builtin_popcount(v) & 1); }   /* odd parity */
 }
-static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DWORD flags)
+/* RC4 salt as rsaenh does it (Wine's tests against Windows): 16 - key bytes of salt with
+ * CRYPT_CREATE_SALT (random, or the hash bytes after the key when derived) or for a 40-bit key
+ * without CRYPT_NO_SALT (zeros); none otherwise, so 128-bit keys never have salt */
+static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DWORD flags, const unsigned char *salt_src = nullptr)
 {
     capi_key *k = new capi_key();
     k->algid = algid; k->flags = flags; k->key.assign(key, key + len);
     des_parity(k);
-    if (algid == CALG_RC4_ && len < 16 && !(flags & CRYPT_NO_SALT_)) {   /* 40..120-bit RC4: zero salt up to 16 bytes, as the MS providers */
+    if (algid == CALG_RC4_ && len < 16 && ((flags & CRYPT_CREATE_SALT_) || (len == 5 && !(flags & CRYPT_NO_SALT_)))) {
         k->salt.assign(16 - len, 0);
-        if (flags & CRYPT_CREATE_SALT_) RAND_bytes(k->salt.data(), (int)k->salt.size());
+        if (flags & CRYPT_CREATE_SALT_) { if (salt_src) memcpy(k->salt.data(), salt_src, k->salt.size()); else RAND_bytes(k->salt.data(), (int)k->salt.size()); }
     }
     return k;
 }
@@ -1241,14 +1244,16 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
         unsigned n = sym_keylen(a, f, pv->base), hl = h->h.vlen;
         unsigned char buf[2 * EVP_MAX_MD_SIZE];
         memcpy(buf, h->h.value, hl);
-        if (hl < n) {
+        /* AES-128 from a 16- or 20-byte hash takes the extension too (Windows, per Wine's tests) */
+        bool pad = hl < n || (a == CALG_AES_128_ && (hl == 16 || hl == 20));
+        if (pad) {
             unsigned char p1[64], p2[64];
             for (unsigned i = 0; i < 64; i++) { unsigned char v = i < hl ? h->h.value[i] : 0; p1[i] = v ^ 0x36; p2[i] = v ^ 0x5C; }
             unsigned l1 = 0, l2 = 0;
             EVP_Digest(p1, 64, buf, &l1, h->h.type, NULL);
             EVP_Digest(p2, 64, buf + l1, &l2, h->h.type, NULL);
         }
-        *k = (ULONG_PTR)sym_new(a, buf, n, f);
+        *k = (ULONG_PTR)sym_new(a, buf, n, f, !pad && hl >= 16 ? buf + n : nullptr);   /* CRYPT_CREATE_SALT: the rest of the hash */
         OPENSSL_cleanse(buf, sizeof buf);
         r = TRUE;
     }
@@ -1342,7 +1347,7 @@ static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD
     case 7: v = k->algid; break;                                                      /* KP_ALGID */
     case 8: v = sym_block(k->algid) * 8; break;                                       /* KP_BLOCKLEN */
     case 9: v = (DWORD)k->key.size() * 8; if (k->algid == CALG_DES_ || k->algid == CALG_3DES_ || k->algid == CALG_3DES_112_) v = v / 8 * 7; break;   /* KP_KEYLEN: without parity bits */
-    case 4: v = k->mode; if (!sym_block(k->algid)) return fail(NTE_BAD_TYPE); break; /* KP_MODE */
+    case 4: v = sym_block(k->algid) ? k->mode : 0; break;                              /* KP_MODE: 0 for RC4 */
     case 3: v = 1; break;                                                             /* KP_PADDING: PKCS5_PADDING */
     case 6: v = 0x3F | ((k->flags & CRYPT_EXPORTABLE_) ? 4 : 0); break;              /* KP_PERMISSIONS */
     case 1: { unsigned b = sym_block(k->algid); if (!b) return fail(NTE_BAD_TYPE); return put_param(k->iv, b, d, l); }   /* KP_IV */

@@ -322,12 +322,13 @@ static void test_capi_sym(void)
     buf[31] ^= 0x55; len = 32;
     CHECK(!CryptDecrypt(k, 0, TRUE, 0, buf, &len) && GetLastError() == (DWORD)NTE_BAD_DATA);   /* broken padding */
     CryptDestroyKey(k);
-    /* AES-128 from SHA-1 (the hash is long enough), ECB mode via KP_MODE */
+    /* AES-128 from SHA-1: the extension although the hash is long enough (as Windows; bug: the
+     * first 16 hash bytes were used), ECB mode via KP_MODE */
     CHECK((k = derive(aesp, CALG_SHA1, CALG_AES_128, 0)) != 0);
     dw = CRYPT_MODE_ECB;
     CHECK(CryptSetKeyParam(k, KP_MODE, (BYTE *)&dw, 0));
     memcpy(buf, capi_msg, 23); len = 23;
-    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &len, sizeof buf) && len == 32 && hexeq(buf, 32, "4a8b75d1ce27187485ee7816ecfcba7ad9b75bea0d06934cc4e43b112c57903e"));
+    CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &len, sizeof buf) && len == 32 && hexeq(buf, 32, "37a65a5f390ba0d1b3ff62040f42daf4e3170acf1ee6c69b57dfb1e77740b931"));
     len = 4;
     CHECK(CryptGetKeyParam(k, KP_BLOCKLEN, (BYTE *)&dw, &len, 0) && dw == 128);
     CryptDestroyKey(k);
@@ -345,6 +346,42 @@ static void test_capi_sym(void)
     memcpy(buf, capi_msg, 23); len = 23;
     CHECK(CryptEncrypt(k2, 0, TRUE, 0, buf, &len, sizeof buf) && memcmp(buf, capi_msg, 23) && CryptDecrypt(k2, 0, TRUE, 0, buf, &len) && !memcmp(buf, capi_msg, 23));
     CryptDestroyKey(k2);
+    /* Windows-observed CryptDeriveKey results (the table of Wine's rsaenh test_key_derivation, run
+     * against Windows): hash 512 bytes (j + index), derive with the defaults, encrypt 4 bytes */
+    static const struct { int idx; ALG_ID alg, hash; DWORD blocklen, mode; const char *enc; } kd[] = {
+    { 24, CALG_DES, CALG_MD5, 8, CRYPT_MODE_CBC, "\xF3\x75\xCC\x7C\x6C\x0B\xCF\x93" },
+    { 25, CALG_3DES_112, CALG_MD5, 8, CRYPT_MODE_CBC, "\x51\x70\xE0\xB7\x00\x0D\x3E\x21" },
+    { 26, CALG_3DES, CALG_MD5, 8, CRYPT_MODE_CBC, "\x58\x23\x75\x25\x3F\x88\x25\xEB" },
+    { 28, CALG_RC4, CALG_MD5, 4, 0, "\xC4\x4C\xD2\xF1" },
+    { 33, CALG_AES_128, CALG_MD5, 16, CRYPT_MODE_CBC, "\x97\x66\x92\x02\x6D\xEC\x33\xF8\x4E\x82\x11\x20\xC7\xE2\xE6\xE8" },
+    { 34, CALG_AES_192, CALG_MD5, 16, CRYPT_MODE_CBC, "\x9B\xDA\x73\xF4\xF3\x06\x93\x07\xC9\x32\xF1\xD8\xD4\x96\xD1\x7D" },
+    { 35, CALG_AES_256, CALG_MD5, 16, CRYPT_MODE_CBC, "\x2A\x0F\xE9\xA9\x6F\x53\x7C\x9E\x07\xE6\xC3\xC9\x15\x99\x7C\xA8" },
+    { 36, CALG_DES, CALG_SHA1, 8, CRYPT_MODE_CBC, "\xD4\xD8\xAA\x44\xAC\x5E\x0B\x8D" },
+    { 37, CALG_3DES_112, CALG_SHA1, 8, CRYPT_MODE_CBC, "\xD8\x1C\xBC\x6C\x92\xD3\x09\xBF" },
+    { 38, CALG_3DES, CALG_SHA1, 8, CRYPT_MODE_CBC, "\xBD\x58\x5A\x88\x98\xF8\x69\x9A" },
+    { 40, CALG_RC4, CALG_SHA1, 4, 0, "\x7A\x34\x3D\x3C" },
+    { 45, CALG_AES_128, CALG_SHA1, 16, CRYPT_MODE_CBC, "\x39\xCB\xAF\xD7\x8B\x75\x4A\x3B\xD2\x0E\x0D\xB1\x64\x57\x88\x58" },
+    { 46, CALG_AES_192, CALG_SHA1, 16, CRYPT_MODE_CBC, "\xA9\x13\x83\xCA\x21\xA2\xF0\xBE\x13\xBC\x55\x04\x38\x08\xA9\xC4" },
+    { 47, CALG_AES_256, CALG_SHA1, 16, CRYPT_MODE_CBC, "\xE1\x6C\xA8\x54\x0E\x24\x67\x6D\xCA\xA2\xFE\x84\xF0\x9B\x78\x66" },
+    { 48, CALG_DES, CALG_SHA_256, 8, CRYPT_MODE_CBC, "\x86\x0d\x8c\xf4\xc0\x22\x4a\xdd" },
+    { 49, CALG_3DES_112, CALG_SHA_256, 8, CRYPT_MODE_CBC, "\x2d\xe7\x63\xf6\x58\x4d\x9a\xa6" },
+    { 50, CALG_3DES, CALG_SHA_256, 8, CRYPT_MODE_CBC, "\x20\xaa\x66\xd0\xac\x83\x9d\x99" },
+    { 52, CALG_RC4, CALG_SHA_256, 4, 0, "\xfa\x54\x13\x9c" },
+    { 57, CALG_AES_128, CALG_SHA_256, 16, CRYPT_MODE_CBC, "\xf8\x75\xc6\x71\x8b\xb6\x54\xd3\xdc\xff\x0e\x84\x8a\x3f\x19\x46" },
+    { 58, CALG_AES_192, CALG_SHA_256, 16, CRYPT_MODE_CBC, "\x35\xf2\x20\xc7\x6c\xb2\x8e\x51\x3e\xc7\x6b\x3e\x64\xa5\x05\xdf" },
+    { 59, CALG_AES_256, CALG_SHA_256, 16, CRYPT_MODE_CBC, "\x8c\xeb\x1f\xd3\x78\x77\xf5\xbf\x7a\xde\x8d\x2c\xa5\x16\xcc\xe9" },
+    };
+    for (unsigned i = 0; i < sizeof kd / sizeof kd[0]; i++) {
+        BYTE dv[512]; HCRYPTHASH h;
+        for (int j = 0; j < 512; j++) dv[j] = (BYTE)(j + kd[i].idx);
+        k = 0;
+        CHECK(CryptCreateHash(aesp, kd[i].hash, 0, 0, &h) && CryptHashData(h, dv, 512, 0) && CryptDeriveKey(aesp, kd[i].alg, h, 0, &k));
+        len = 4; dw = 0xdeadbeef;
+        CHECK(CryptGetKeyParam(k, KP_MODE, (BYTE *)&dw, &len, 0) && dw == kd[i].mode);   /* bug: RC4 failed instead of 0 */
+        len = 4;
+        if (!(CryptEncrypt(k, 0, TRUE, 0, dv, &len, sizeof dv) && len == kd[i].blocklen && !memcmp(dv, kd[i].enc, len))) { printf("FAIL derive table %d\n", kd[i].idx); fails++; }
+        CryptDestroyKey(k); CryptDestroyHash(h);
+    }
     /* failures: a hash algorithm as cipher, a bad key length */
     CHECK(derive(full, CALG_MD5, CALG_MD5, 0) == 0 && GetLastError() == (DWORD)NTE_BAD_ALGID);
     CHECK(derive(full, CALG_MD5, CALG_RC4, (1024 << 16)) == 0 && GetLastError() == (DWORD)NTE_BAD_FLAGS);
