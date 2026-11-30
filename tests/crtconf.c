@@ -5,6 +5,10 @@
  * to their checks. */
 #include <direct.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <sys/utime.h>
 #include <mbctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +61,163 @@ static void test_time(void)
     CHECK(_localtime64_s(&tm, NULL) == EINVAL && errno == EINVAL);
     CHECK(_localtime64_s(NULL, &t0) == EINVAL);
     CHECK(_localtime64_s(&tm, &t0) == 0 && (tm.tm_year == 70 || tm.tm_year == 69));
+
+    /* bug: msvcrt.dll's time, localtime, gmtime, ctime, mktime and _mkgmtime were the 64-bit functions on
+     * x86, where they take 32-bit times: time(&t) wrote 8 bytes into a 4-byte time_t */
+    typedef int (__cdecl *time32_fn)(int *);
+    int buf[3] = { 0x11111111, 0x22222222, 0x33333333 };
+    int now = ((time32_fn)crt("time"))(&buf[0]);
+    CHECK(now > 1600000000 && buf[0] == now);
+    if (sizeof(void *) == 4) CHECK(buf[1] == 0x22222222);
+    else CHECK(buf[1] == 0);
+    __time64_t t64 = 0;
+    struct tm *(__cdecl *p_gmtime)(const void *) = (struct tm *(__cdecl *)(const void *))crt("gmtime");
+    struct tm *g = p_gmtime(&t64);   /* a zero 64-bit time is a zero 32-bit time too */
+    CHECK(g && g->tm_year == 70 && g->tm_mday == 1 && g->tm_wday == 4);
+    __time64_t t32 = 86400 * 2;           /* read as 4 bytes on x86, 8 on x64 */
+    struct tm *(__cdecl *p_localtime)(const void *) = (struct tm *(__cdecl *)(const void *))crt("localtime");
+    CHECK(p_localtime(&t32) != NULL);
+    if (sizeof(void *) == 4) {
+        __time32_t big = 0x7fffd280;      /* past _MAX__TIME32_T */
+        errno = 0;
+        CHECK(!p_gmtime(&big) && errno == EINVAL);
+        char *(__cdecl *p_ctime)(const __time32_t *) = (char *(__cdecl *)(const __time32_t *))crt("ctime");
+        __time32_t day = 86400 * 3 + 12 * 3600;
+        CHECK(p_ctime(&day) && !strncmp(p_ctime(&day), "Sun Jan 04 ", 11));
+        struct tm in = { 0, 0, 0, 1, 0, 100, 0, 0, 0 };
+        CHECK(((int (__cdecl *)(struct tm *))crt("_mkgmtime"))(&in) == 946684800 && in.tm_wday == 6);
+        struct tm late = { 0, 0, 0, 1, 0, 140, 0, 0, 0 };    /* 2040: no 32-bit time */
+        CHECK(((int (__cdecl *)(struct tm *))crt("mktime"))(&late) == -1);
+    }
+
+    /* bug: on x86 (a 32-bit host time_t) times past 2038 failed or wrapped; the calendar is computed */
+    __time64_t y2100 = 4102444800LL;         /* 2100-01-01 00:00:00 UTC, a Friday; 2100 is no leap year */
+    struct tm *u = _gmtime64(&y2100);
+    CHECK(u && u->tm_year == 200 && u->tm_mon == 0 && u->tm_mday == 1 && u->tm_wday == 5 && u->tm_yday == 0 && u->tm_hour == 0);
+    struct tm feb = { 0, 0, 12, 29, 1, 200, 0, 0, 0 };   /* Feb 29 2100 carries over to Mar 1 */
+    CHECK(_mkgmtime64(&feb) == y2100 + 59 * 86400 + 12 * 3600 && feb.tm_mon == 2 && feb.tm_mday == 1 && feb.tm_yday == 59);
+    CHECK(_localtime64(&y2100) != NULL);
+    struct tm lt = *_localtime64(&y2100);
+    CHECK(_mktime64(&lt) == y2100);
+    __time64_t over = 32535216000LL;       /* past _MAX__TIME64_T */
+    errno = 0;
+    CHECK(!_gmtime64(&over) && errno == EINVAL);
+    struct tm last = { 59, 59, 23, 31, 11, 1100, 0, 0, 0 };
+    CHECK(_mkgmtime64(&last) == 32535215999LL);
+    struct tm before = { 0, 0, 0, 1, 0, 69, 0, 0, -1 };   /* before 1970: -1 (Wine's mktime test) */
+    CHECK(_mktime64(&before) == -1);
+    struct tm norm = { 70, 59, 23, 31, 11, 99, 0, 0, 0 };  /* 1999-12-31 23:59:70 carries into 2000 */
+    CHECK(_mkgmtime64(&norm) == 946684810 && norm.tm_year == 100 && norm.tm_mon == 0 && norm.tm_mday == 1 && norm.tm_sec == 10);
+
+    /* asctime: Windows' fixed format and its checks (bug: glibc's strftime printed any field, and an
+     * invalid weekday or day of the month was not refused) */
+    struct tm a = { 41, 58, 2, 26, 10, 79, 1, 0, 0 };
+    CHECK(!strcmp(asctime(&a), "Mon Nov 26 02:58:41 1979\n"));
+    a.tm_wday = 3; a.tm_yday = 1300;
+    CHECK(!strcmp(asctime(&a), "Wed Nov 26 02:58:41 1979\n"));                /* tm_yday is ignored */
+    a.tm_mday = 28; a.tm_year = 8100;
+    CHECK(!strcmp(asctime(&a), "Wed Nov 28 02:58:41 :000\n"));                 /* year 10000 */
+    a.tm_year = 79; a.tm_wday = 7; errno = 0;
+    CHECK(!asctime(&a) && errno == EINVAL);
+    a.tm_wday = 3; a.tm_mon = 1; a.tm_mday = 30; errno = 0;
+    CHECK(!asctime(&a) && errno == EINVAL);                                     /* February 30th */
+    a.tm_mday = 28; a.tm_year = -1; errno = 0;
+    CHECK(!asctime(&a) && errno == EINVAL);
+    a.tm_year = 79;
+    char ab[26]; wchar_t wb[26];
+    CHECK(asctime_s(ab, sizeof ab, &a) == 0 && !strcmp(ab, "Wed Feb 28 02:58:41 1979\n"));
+    CHECK(asctime_s(ab, 25, &a) == ERANGE && !ab[0]);
+    CHECK(_wasctime_s(wb, 26, &a) == 0 && !wcscmp(wb, L"Wed Feb 28 02:58:41 1979\n"));
+    CHECK(!wcscmp(_wasctime(&a), L"Wed Feb 28 02:58:41 1979\n"));
+    CHECK(_ctime64_s(ab, sizeof ab, &y2100) == 0 && strlen(ab) == 25 && ab[24] == '\n');
+    CHECK(_ctime64_s(ab, sizeof ab, &over) == EINVAL && !ab[0]);
+    CHECK(_wctime64(&y2100) && wcslen(_wctime64(&y2100)) == 25);
+}
+
+/* ---- _stat and _fstat: Windows' modes, drive numbers and path rules; the x86 layouts ---- */
+static void test_stat(void)
+{
+    char tmp[MAX_PATH], dir[MAX_PATH], file[MAX_PATH], exe[MAX_PATH], slash[MAX_PATH];
+    struct _stat64 st; int fds[2];
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(dir, sizeof dir, "%scrtconf_st", tmp); CreateDirectoryA(dir, NULL);
+    snprintf(file, sizeof file, "%s\\f.txt", dir);
+    snprintf(exe, sizeof exe, "%s\\p.EXE", dir);
+    snprintf(slash, sizeof slash, "%s\\", dir);
+    FILE *f = fopen(file, "wb"); fputs("12345", f); fclose(f);
+    fclose(fopen(exe, "wb"));
+    /* bug: the host's permission bits came through (0644 files, 0755 directories) */
+    CHECK(_stat64(file, &st) == 0 && st.st_mode == (_S_IFREG | 0666) && st.st_size == 5 && st.st_nlink == 1);
+    CHECK(st.st_dev == 2 && st.st_rdev == 2 && st.st_mtime > 1600000000);
+    CHECK(_stat64(exe, &st) == 0 && st.st_mode == (_S_IFREG | 0777));
+    CHECK(_stat64(dir, &st) == 0 && st.st_mode == (_S_IFDIR | 0777) && st.st_size == 0);
+    SetFileAttributesA(file, FILE_ATTRIBUTE_READONLY);
+    CHECK(_stat64(file, &st) == 0 && st.st_mode == (_S_IFREG | 0444));
+    SetFileAttributesA(file, FILE_ATTRIBUTE_NORMAL);
+    char spaced[MAX_PATH]; snprintf(spaced, sizeof spaced, "%s   ", dir);
+    CHECK(_stat64(spaced, &st) == 0 && (st.st_mode & _S_IFDIR));           /* trailing spaces do not count */
+    errno = 0;
+    CHECK(_stat64("c:", &st) == -1 && errno == ENOENT);
+    CHECK(_stat64("c:/", &st) == 0 && st.st_dev == 2 && (st.st_mode & _S_IFDIR));
+    errno = 0;
+    CHECK(_stat64("c:\\no\\such\\file", &st) == -1 && errno == ENOENT);
+    /* a trailing slash: msvcrt.dll refuses it, the UCRT (these mingw imports) does not */
+    CHECK(_stat64(slash, &st) == 0 && (st.st_mode & _S_IFDIR));
+    int (__cdecl *ms_stat64)(const char *, struct _stat64 *) = (int (__cdecl *)(const char *, struct _stat64 *))crt("_stat64");
+    errno = 0;
+    CHECK(ms_stat64(slash, &st) == -1 && errno == ENOENT);
+    CHECK(ms_stat64(dir, &st) == 0);
+    /* _fstat: pipes are FIFOs with the descriptor as device */
+    CHECK(_pipe(fds, 256, _O_BINARY) == 0);
+    CHECK(_fstat64(fds[0], &st) == 0 && st.st_mode == _S_IFIFO && st.st_dev == (unsigned)fds[0] && st.st_rdev == (unsigned)fds[0]);
+    _close(fds[0]); _close(fds[1]);
+    int fd = _open(file, _O_RDONLY);
+    CHECK(_fstat64(fd, &st) == 0 && st.st_mode == (_S_IFREG | 0666) && st.st_size == 5);
+    errno = 0;
+    CHECK(_fstat64(-1, &st) == -1 && errno == EBADF);
+    /* msvcrt.dll's _fstat/_stat/_stati64 layouts: x64 _stat64i32/_stat64, x86 _stat32/_stat32i64 (bug:
+     * x86 _fstat used the x64 layout) */
+    int (__cdecl *ms_fstat)(int, void *) = (int (__cdecl *)(int, void *))crt("_fstat");
+    int (__cdecl *ms_stat)(const char *, void *) = (int (__cdecl *)(const char *, void *))crt("_stat");
+    int (__cdecl *ms_stati64)(const char *, void *) = (int (__cdecl *)(const char *, void *))crt("_stati64");
+    if (sizeof(void *) == 4) {
+        struct _stat32 s32; struct _stat32i64 s32i64;
+        CHECK(ms_fstat(fd, &s32) == 0 && s32.st_size == 5 && s32.st_mtime > 1600000000);
+        CHECK(ms_stat(file, &s32) == 0 && s32.st_size == 5 && s32.st_mtime > 1600000000);
+        CHECK(ms_stati64(file, &s32i64) == 0 && s32i64.st_size == 5 && s32i64.st_mtime > 1600000000);
+    } else {
+        struct _stat64i32 s; struct _stat64 s64;
+        CHECK(ms_fstat(fd, &s) == 0 && s.st_size == 5 && s.st_mtime > 1600000000);
+        CHECK(ms_stat(file, &s) == 0 && s.st_size == 5);
+        CHECK(ms_stati64(file, &s64) == 0 && s64.st_size == 5 && s64.st_mtime > 1600000000);
+    }
+    _close(fd);
+    /* _utime and _futime (bug: the 32-bit and descriptor variants were missing) */
+    struct __utimbuf32 u32 = { 1000000000, 1000000000 };
+    CHECK(_utime32(file, &u32) == 0 && _stat64(file, &st) == 0 && st.st_mtime == 1000000000);
+    fd = _open(file, _O_RDWR);
+    struct __utimbuf64 u64 = { 1100000000, 1100000000 };
+    CHECK(_futime64(fd, &u64) == 0 && _stat64(file, &st) == 0 && st.st_mtime == 1100000000);
+    CHECK(_futime32(fd, &u32) == 0 && _stat64(file, &st) == 0 && st.st_mtime == 1000000000);
+    _close(fd);
+    errno = 0;
+    CHECK(_futime64(-1, &u64) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(_utime32("c:\\no\\such\\file", &u32) == -1 && errno == ENOENT);
+    /* msvcrt.dll's _findfirst: _finddata32_t on x86, _finddata64i32_t on x64 */
+    char pat[MAX_PATH]; snprintf(pat, sizeof pat, "%s\\f.*", dir);
+    intptr_t (__cdecl *ms_findfirst)(const char *, void *) = (intptr_t (__cdecl *)(const char *, void *))crt("_findfirst");
+    int (__cdecl *ms_findclose)(intptr_t) = (int (__cdecl *)(intptr_t))crt("_findclose");
+    if (sizeof(void *) == 4) {
+        struct _finddata32_t fd32; intptr_t h = ms_findfirst(pat, &fd32);
+        CHECK(h != -1 && !strcmp(fd32.name, "f.txt") && fd32.size == 5 && fd32.time_write == 1000000000);
+        if (h != -1) ms_findclose(h);
+    } else {
+        struct _finddata64i32_t fd64; intptr_t h = ms_findfirst(pat, &fd64);
+        CHECK(h != -1 && !strcmp(fd64.name, "f.txt") && fd64.size == 5 && fd64.time_write == 1000000000);
+        if (h != -1) ms_findclose(h);
+    }
+    DeleteFileA(file); DeleteFileA(exe); RemoveDirectoryA(dir);
 }
 
 /* ---- paths and the environment: _makepath(_s), _searchenv(_s), _fullpath ---- */
@@ -133,10 +294,11 @@ static void test_misc(void)
 
 int main(void)
 {
-    test_paths();
-    test_misc();
     test_exports();
     test_time();
+    test_stat();
+    test_paths();
+    test_misc();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CRTCONF OK\n");
     return 0;

@@ -324,8 +324,12 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
     /* the DLL's own tables first, then its group host's: msvcp140_codecvt_ids and msvcp140 both export
      * codecvt<char16_t/char32_t, char>::id, each DLL its own object; which one msvcp140_codecvt_ids
      * got depended on constructor (link) order */
+    /* The UCRT (ucrtbase and its api-ms-win-crt-* sets) shares msvcrt's tables; where it behaves
+     * differently from msvcrt.dll and the msvcr* DLLs under the same name (strftime's C99 conversions,
+     * strtod's hex floats, _stat on "dir\"), a table named "ucrtbase" holds its version. */
+    const char *own = !strncmp(lname, "api-ms-win-crt-", 15) ? "ucrtbase" : lname;
     for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, lname)) continue;
+        if (strcmp(t->dll, own)) continue;
         for (size_t i = 0; i < t->count; i++)
             if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
     }

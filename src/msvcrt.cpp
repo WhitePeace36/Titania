@@ -26,6 +26,7 @@
 #include <malloc.h>
 #include <locale.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 
 /* ------------------------------------------------------------------ FILE emulation */
 
@@ -618,21 +619,82 @@ static CDECL int tt__commit(int fd) { return fsync(fd) && errno != EINVAL ? -1 :
 typedef int64_t ms_i64 __attribute__((aligned(8)));
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size, st_atime_, st_mtime_, st_ctime_; } ms_stat64;
 static_assert(sizeof(ms_stat64) == 56, "struct _stat64");
-static void conv_stat(const struct stat *s, ms_stat64 *m)
+/* Windows' st_mode: readable always, writable unless read-only, executable for directories and
+ * .exe/.com/.bat/.cmd files, the owner bits copied to group and other (bug: the host's permission
+ * bits came through, so a 0644 file was not writable for group/other and directories not 0777) */
+static uint16_t win_mode(uint16_t type, bool readonly, bool exec)
 {
-    memset(m, 0, sizeof *m);
-    m->st_dev = (uint32_t)s->st_dev; m->st_ino = (uint16_t)s->st_ino;
-    m->st_mode = (uint16_t)((S_ISDIR(s->st_mode) ? 0x4000 : S_ISCHR(s->st_mode) ? 0x2000 : 0x8000) | (s->st_mode & 0777));
-    m->st_nlink = (int16_t)s->st_nlink; m->st_size = s->st_size;
-    m->st_atime_ = s->st_atime; m->st_mtime_ = s->st_mtime; m->st_ctime_ = s->st_ctime;
+    uint16_t m = type | 0444;
+    if (!readonly) m |= 0222;
+    if (exec) m |= 0111;
+    return m;
 }
-static CDECL int tt__stat64(const char *p, ms_stat64 *m) { char *u = tt_win_to_unix(p); struct stat s; int r = stat(u, &s); free(u); if (!r) conv_stat(&s, m); return r; }
-static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { char *a = tt_w2u(p, -1); int r = tt__stat64(a, m); free(a); return r; }
-/* _fstati64: 32-bit times, 64-bit size */
+static bool exec_ext(const WCHAR *p, size_t n)
+{
+    if (n < 5 || p[n - 4] != '.') return false;
+    char e[4]; for (int i = 0; i < 3; i++) { WCHAR c = p[n - 3 + i]; e[i] = (char)(c < 0x80 ? tolower(c) : 0); } e[3] = 0;
+    return !strcmp(e, "exe") || !strcmp(e, "com") || !strcmp(e, "bat") || !strcmp(e, "cmd");
+}
+static int64_t ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; return v ? (int64_t)(v / 10000000ULL) - 11644473600LL : -1; }
+static CDECL unsigned tt__getdrive(void);
+/* _stat on a path, as Windows: GetFileAttributesEx's view of the file (read-only flag, Windows path
+ * rules: trailing spaces do not count), "X:" alone is not a file, and msvcrt.dll (not the UCRT) refuses
+ * a trailing slash except on a root ("C:\"). st_dev and st_rdev are the drive number (C: = 2). */
+extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
+{
+    if (!path || !m) { errno = EINVAL; return -1; }
+    size_t n = 0; while (path[n]) n++;
+    while (n && path[n - 1] == ' ') n--;
+    if (n == 2 && path[1] == ':') { errno = ENOENT; return -1; }
+    if (!ucrt && n >= 2 && path[n - 2] != ':' && (path[n - 1] == '\\' || path[n - 1] == '/')) { errno = ENOENT; return -1; }
+    WCHAR *p = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    memcpy(p, path, n * sizeof(WCHAR)); p[n] = 0;
+    struct { DWORD attrs; DWORD ftc[2], fta[2], ftw[2]; DWORD size_hi, size_lo; } fa;
+    typedef BOOL (WINAPI *gfaex_t)(const WCHAR *, int, void *);
+    static gfaex_t gfaex = (gfaex_t)tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+    BOOL ok = gfaex(p, 0 /* GetFileExInfoStandard */, &fa);
+    if (!ok) { free(p); errno = ENOENT; return -1; }
+    memset(m, 0, sizeof *m);
+    WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : p[0];
+    m->st_dev = m->st_rdev = (n >= 2 && p[1] == ':' && d >= 'A' && d <= 'Z') ? (uint32_t)(d - 'A') : tt__getdrive() - 1;
+    bool dir = fa.attrs & 0x10;
+    m->st_mode = win_mode(dir ? 0x4000 : 0x8000, fa.attrs & 0x01, dir || exec_ext(p, n));
+    m->st_nlink = 1;
+    m->st_size = dir ? 0 : (int64_t)(((uint64_t)fa.size_hi << 32) | fa.size_lo);
+    m->st_mtime_ = ft_to_time(fa.ftw);
+    m->st_atime_ = fa.fta[0] | fa.fta[1] ? ft_to_time(fa.fta) : m->st_mtime_;
+    m->st_ctime_ = fa.ftc[0] | fa.ftc[1] ? ft_to_time(fa.ftc) : m->st_mtime_;
+    free(p);
+    return 0;
+}
+/* _fstat on a descriptor: pipes are _S_IFIFO and character devices _S_IFCHR with the descriptor as
+ * st_dev/st_rdev and no permission bits; files have st_dev 0 */
+extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
+{
+    if (!m) { errno = EINVAL; return -1; }
+    struct stat s;
+    if (fd < 0 || fstat(fd, &s)) { errno = EBADF; return -1; }
+    memset(m, 0, sizeof *m);
+    m->st_nlink = 1;
+    if (S_ISFIFO(s.st_mode) || S_ISSOCK(s.st_mode) || S_ISCHR(s.st_mode)) {
+        m->st_mode = S_ISCHR(s.st_mode) ? 0x2000 : 0x1000;
+        m->st_dev = m->st_rdev = (uint32_t)fd;
+        if (!S_ISCHR(s.st_mode)) { int avail = 0; if (!ioctl(fd, FIONREAD, &avail)) m->st_size = avail; }
+        return 0;
+    }
+    bool dir = S_ISDIR(s.st_mode);
+    m->st_mode = win_mode(dir ? 0x4000 : 0x8000, !(s.st_mode & 0222), dir);
+    m->st_size = dir ? 0 : s.st_size;
+    m->st_atime_ = s.st_atime; m->st_mtime_ = s.st_mtime; m->st_ctime_ = s.st_ctime;
+    return 0;
+}
+static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }
+static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!p) { errno = EINVAL; return -1; } WCHAR *w = tt_u2w(p, -1); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
+static CDECL int tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
+/* _fstat32i64: 32-bit times, 64-bit size */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;
 static_assert(sizeof(ms_stati64) == 48, "struct _stat32i64");
-static CDECL int tt__fstat64(int fd, ms_stat64 *m) { struct stat s; int r = fstat(fd, &s); if (!r) conv_stat(&s, m); return r; }
-static CDECL int tt__fstati64(int fd, ms_stati64 *m)
+static CDECL int tt__fstat32i64(int fd, ms_stati64 *m)
 {
     ms_stat64 t; int r = tt__fstat64(fd, &t);
     if (r) return r;
@@ -1147,11 +1209,6 @@ static CDECL int32_t tt_clock(void) { struct timespec ts; clock_gettime(CLOCK_MO
  * function converts (writing the host struct into the caller's would overrun it). */
 struct ms_tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
 static_assert(sizeof(ms_tm) == 36, "MSVC struct tm");
-static void tm_to_ms(const struct tm *h, ms_tm *m)
-{
-    m->tm_sec = h->tm_sec; m->tm_min = h->tm_min; m->tm_hour = h->tm_hour; m->tm_mday = h->tm_mday; m->tm_mon = h->tm_mon;
-    m->tm_year = h->tm_year; m->tm_wday = h->tm_wday; m->tm_yday = h->tm_yday; m->tm_isdst = h->tm_isdst;
-}
 static void tm_from_ms(const ms_tm *m, struct tm *h, bool local)
 {
     memset(h, 0, sizeof *h);
@@ -1162,45 +1219,116 @@ static void tm_from_ms(const ms_tm *m, struct tm *h, bool local)
         struct tm z; if (localtime_r(&t, &z)) { h->tm_gmtoff = z.tm_gmtoff; h->tm_zone = z.tm_zone; }
     } else h->tm_zone = "UTC";
 }
-static __thread ms_tm tm_buf;
-static ms_tm *conv_time(time_t v, bool local, ms_tm *out)
+/* Times are __time64_t internally. 32-bit Linux has a 32-bit time_t here, so the calendar is
+ * computed directly (days from 1970-01-01, proleptic Gregorian) and the host only answers "what is
+ * the UTC offset and is it summer time" -- for times past 2038 at the same date and weekday in an
+ * equivalent year the host can represent. */
+#define CRT_EINVAL 22
+static const int64_t MAX_TIME64 = 32535215999LL;       /* _MAX__TIME64_T: 3000-12-31 23:59:59 UTC */
+static const int64_t MAX_TIME32 = 0x7fffd27fLL;         /* _MAX__TIME32_T: 2038-01-18 23:59:59 UTC */
+static int64_t days_from_civil(int64_t y, int m /* 1-12 */, int d)
 {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+static bool is_leap(int64_t y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+static void gm_breakdown(int64_t t, ms_tm *o)
+{
+    int64_t days = t / 86400, secs = t % 86400;
+    if (secs < 0) { secs += 86400; days--; }
+    o->tm_hour = (int)(secs / 3600); o->tm_min = (int)(secs / 60 % 60); o->tm_sec = (int)(secs % 60);
+    o->tm_wday = (int)(((days % 7) + 11) % 7);   /* 1970-01-01 was a Thursday */
+    int64_t z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    int d = (int)(doy - (153 * mp + 2) / 5 + 1), m = (int)(mp < 10 ? mp + 3 : mp - 9);
+    y += m <= 2;
+    o->tm_year = (int)(y - 1900); o->tm_mon = m - 1; o->tm_mday = d;
+    o->tm_yday = (int)(days - days_from_civil(y, 1, 1));
+    o->tm_isdst = 0;
+}
+/* the host's UTC offset (seconds east) and summer-time flag at UTC time t */
+static int host_offset(int64_t t, int *isdst)
+{
+    time_t ht = (time_t)t;
+    if ((int64_t)ht != t) {   /* past the host's time_t: the same moment of an equivalent year in range */
+        ms_tm u; gm_breakdown(t, &u);
+        int64_t y = u.tm_year + 1900;
+        int64_t jan1 = (days_from_civil(y, 1, 1) % 7 + 11) % 7;
+        int64_t ey = 2012;
+        for (int64_t c = 2009; c <= 2036; c++)
+            if (is_leap(c) == is_leap(y) && (days_from_civil(c, 1, 1) % 7 + 11) % 7 == jan1) ey = c;
+        ht = (time_t)(t + (days_from_civil(ey, 1, 1) - days_from_civil(y, 1, 1)) * 86400);
+    }
     struct tm h;
-    if (!(local ? localtime_r(&v, &h) : gmtime_r(&v, &h))) return NULL;
-    tm_to_ms(&h, out);
+    if (!localtime_r(&ht, &h)) { *isdst = 0; return 0; }
+    *isdst = h.tm_isdst > 0;
+    return (int)h.tm_gmtoff;
+}
+static bool local_breakdown(int64_t t, ms_tm *o)
+{
+    int dst, off = host_offset(t, &dst);
+    gm_breakdown(t + off, o);
+    o->tm_isdst = dst;
+    return true;
+}
+static __thread ms_tm tm_buf;
+static ms_tm *crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out)
+{
+    if (t < 0 || t > max) { errno = EINVAL; return NULL; }
+    if (local) local_breakdown(t, out); else gm_breakdown(t, out);
     return out;
 }
-#define CRT_EINVAL 22
-static CDECL ms_tm *tt__localtime64(const int64_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, true, &tm_buf); }
-static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, false, &tm_buf); }
-static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t)
+static int crt_time_conv_s(ms_tm *o, const int64_t *t, int64_t max, bool local)
 {
-    if (!o) return CRT_EINVAL;
-    if (!t || *t < 0) { memset(o, 0xFF, sizeof *o); return CRT_EINVAL; }
-    return conv_time((time_t)*t, false, o) ? 0 : CRT_EINVAL;
+    if (!o) { errno = EINVAL; return CRT_EINVAL; }
+    if (!t || *t < 0 || *t > max) { memset(o, 0xFF, sizeof *o); errno = EINVAL; return CRT_EINVAL; }
+    if (local) local_breakdown(*t, o); else gm_breakdown(*t, o);
+    return 0;
 }
-static CDECL ms_tm *tt__localtime32(const int32_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, true, &tm_buf); }
-static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, false, &tm_buf); }
-static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return tt__gmtime64_s(o, t ? &v : NULL); }
-/* mktime normalises the caller's struct in place */
-static CDECL int64_t tt__mktime64(ms_tm *t)
+static CDECL ms_tm *tt__localtime64(const int64_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
+static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME64, false, &tm_buf); }
+static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, MAX_TIME64, false); }
+static CDECL ms_tm *tt__localtime32(const int32_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME32, true, &tm_buf); }
+static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME32, false, &tm_buf); }
+static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return crt_time_conv_s(o, t ? &v : NULL, MAX_TIME32, false); }
+/* the fields as a count of seconds from 1970 (any out-of-range field carries over), normalised back */
+static int64_t fields_to_utc(const ms_tm *t)
+{
+    int64_t mon = t->tm_mon, y = (int64_t)t->tm_year + 1900 + mon / 12;
+    mon %= 12; if (mon < 0) { mon += 12; y--; }
+    return (days_from_civil(y, (int)mon + 1, 1) + t->tm_mday - 1) * 86400 + (int64_t)t->tm_hour * 3600 + (int64_t)t->tm_min * 60 + t->tm_sec;
+}
+/* mktime: local fields to a time, the caller's struct normalised in place. tm_isdst > 0 says the fields
+ * are summer time, 0 standard time, < 0 "find out". Results before 1970 or past max are -1. */
+static int64_t crt_mktime(ms_tm *t, int64_t max, bool local)
 {
     if (!t) { errno = EINVAL; return -1; }
-    struct tm h; tm_from_ms(t, &h, false); h.tm_zone = NULL;
-    time_t r = mktime(&h);
-    if (r != (time_t)-1) tm_to_ms(&h, t);
-    return (int64_t)r;
+    int64_t f = fields_to_utc(t), r = f;
+    if (local) {
+        int dst, off = host_offset(f, &dst);
+        r = f - off;
+        int dst2, off2 = host_offset(r, &dst2);   /* the offset at the result decides (DST edges) */
+        r = f - off2;
+        /* the caller's flag wins: summer-time fields in winter are an hour earlier, and the other way round */
+        if (t->tm_isdst == 0 && dst2) r += 3600;
+        else if (t->tm_isdst > 0 && !dst2) r -= 3600;
+        (void)dst;
+    }
+    if (r < 0 || r > max) return -1;
+    ms_tm n;
+    if (local) local_breakdown(r, &n); else gm_breakdown(r, &n);
+    *t = n;
+    return r;
 }
-static CDECL int32_t tt__mktime32(ms_tm *t) { int64_t r = tt__mktime64(t); return r > 0x7FFFFFFF ? -1 : (int32_t)r; }
-static CDECL int64_t tt__mkgmtime64(ms_tm *t)
-{
-    if (!t) { errno = EINVAL; return -1; }
-    struct tm h; tm_from_ms(t, &h, false);
-    time_t r = timegm(&h);
-    if (r != (time_t)-1) tm_to_ms(&h, t);
-    return (int64_t)r;
-}
-static CDECL int32_t tt__mkgmtime32(ms_tm *t) { int64_t r = tt__mkgmtime64(t); return r > 0x7FFFFFFF ? -1 : (int32_t)r; }
+static CDECL int64_t tt__mktime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, true); }
+static CDECL int32_t tt__mktime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, true); }
+static CDECL int64_t tt__mkgmtime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, false); }
+static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, false); }
 /* strftime with the LC_TIME names and pictures of td (NULL: the current locale's) */
 static size_t format_time(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td)
 {
@@ -1320,15 +1448,67 @@ static CDECL int tt_wcstombs_s(size_t *conv, char *d, size_t dn, const WCHAR *s,
     return 0;
 }
 
-static __thread char asc_buf[32];
-static CDECL char *tt_asctime(const ms_tm *t)
+/* asctime: "Thu Jan 01 00:00:00 1970\n" (26 bytes with the NUL). The fields are validated (tm_wday
+ * 0-6, a day that exists in the month, years from 1900); tm_yday is not looked at. Years past 9999
+ * print a ':' and on as their thousands digit, the way Windows computes it (bug: glibc's %Y and %a
+ * printed any year and weekday, and an invalid struct was not refused). */
+static bool asc_format(const ms_tm *t, char *b)
 {
-    if (!t) { errno = EINVAL; return NULL; }
-    struct tm h; tm_from_ms(t, &h, false);
-    strftime(asc_buf, sizeof asc_buf, "%a %b %d %H:%M:%S %Y\n", &h);
-    return asc_buf;
+    static const char days[] = "SunMonTueWedThuFriSat", mons[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (!t || t->tm_year < 0 || t->tm_mon < 0 || t->tm_mon > 11 || t->tm_hour < 0 || t->tm_hour > 23 || t->tm_min < 0 ||
+        t->tm_min > 59 || t->tm_sec < 0 || t->tm_sec > 59 || t->tm_wday < 0 || t->tm_wday > 6 || t->tm_mday < 1 ||
+        t->tm_mday > mdays[t->tm_mon] + (t->tm_mon == 1 && is_leap((int64_t)t->tm_year + 1900))) return false;
+    int y = t->tm_year + 1900;
+    memcpy(b, days + t->tm_wday * 3, 3); b[3] = ' ';
+    memcpy(b + 4, mons + t->tm_mon * 3, 3); b[7] = ' ';
+    b[8] = (char)('0' + t->tm_mday / 10); b[9] = (char)('0' + t->tm_mday % 10); b[10] = ' ';
+    b[11] = (char)('0' + t->tm_hour / 10); b[12] = (char)('0' + t->tm_hour % 10); b[13] = ':';
+    b[14] = (char)('0' + t->tm_min / 10); b[15] = (char)('0' + t->tm_min % 10); b[16] = ':';
+    b[17] = (char)('0' + t->tm_sec / 10); b[18] = (char)('0' + t->tm_sec % 10); b[19] = ' ';
+    b[20] = (char)('0' + y / 1000); b[21] = (char)('0' + y / 100 % 10); b[22] = (char)('0' + y / 10 % 10); b[23] = (char)('0' + y % 10);
+    b[24] = '\n'; b[25] = 0;
+    return true;
 }
+static __thread char asc_buf[26];
+static __thread WCHAR wasc_buf[26];
+static CDECL char *tt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf)) { errno = EINVAL; return NULL; } return asc_buf; }
+static CDECL WCHAR *tt__wasctime(const ms_tm *t)
+{
+    char b[26];
+    if (!asc_format(t, b)) { errno = EINVAL; return NULL; }
+    for (int i = 0; i < 26; i++) wasc_buf[i] = (unsigned char)b[i];
+    return wasc_buf;
+}
+template <class C> static int asctime_s_impl(C *buf, size_t n, const ms_tm *t)
+{
+    if (!buf || !n) { errno = EINVAL; return CRT_EINVAL; }
+    buf[0] = 0;
+    if (n < 26) { errno = 34 /* ERANGE */; return 34; }
+    char b[26];
+    if (!asc_format(t, b)) { errno = EINVAL; return CRT_EINVAL; }
+    for (int i = 0; i < 26; i++) buf[i] = (unsigned char)b[i];
+    return 0;
+}
+static CDECL int tt_asctime_s(char *b, size_t n, const ms_tm *t) { return asctime_s_impl(b, n, t); }
+static CDECL int tt__wasctime_s(WCHAR *b, size_t n, const ms_tm *t) { return asctime_s_impl(b, n, t); }
 static CDECL char *tt__ctime64(const int64_t *t) { ms_tm *m = tt__localtime64(t); return m ? tt_asctime(m) : NULL; }
+static CDECL char *tt__ctime32(const int32_t *t) { ms_tm *m = tt__localtime32(t); return m ? tt_asctime(m) : NULL; }
+static CDECL WCHAR *tt__wctime64(const int64_t *t) { ms_tm *m = tt__localtime64(t); return m ? tt__wasctime(m) : NULL; }
+static CDECL WCHAR *tt__wctime32(const int32_t *t) { ms_tm *m = tt__localtime32(t); return m ? tt__wasctime(m) : NULL; }
+template <class C> static int ctime_s_impl(C *buf, size_t n, const int64_t *t, int64_t max)
+{
+    if (!buf || !n) { errno = EINVAL; return CRT_EINVAL; }
+    buf[0] = 0;
+    if (n < 26) { errno = 34; return 34; }
+    ms_tm m;
+    if (!t || !crt_time_conv(*t, max, true, &m)) { errno = EINVAL; return CRT_EINVAL; }
+    return asctime_s_impl(buf, n, &m);
+}
+static CDECL int tt__ctime64_s(char *b, size_t n, const int64_t *t) { return ctime_s_impl(b, n, t, MAX_TIME64); }
+static CDECL int tt__ctime32_s(char *b, size_t n, const int32_t *t) { int64_t v = t ? *t : 0; return ctime_s_impl(b, n, t ? &v : NULL, MAX_TIME32); }
+static CDECL int tt__wctime64_s(WCHAR *b, size_t n, const int64_t *t) { return ctime_s_impl(b, n, t, MAX_TIME64); }
+static CDECL int tt__wctime32_s(WCHAR *b, size_t n, const int32_t *t) { int64_t v = t ? *t : 0; return ctime_s_impl(b, n, t ? &v : NULL, MAX_TIME32); }
 static CDECL void tt__tzset(void) { tzset(); }
 /* struct _timespec64 { __time64_t tv_sec; long tv_nsec; } (16 bytes on both architectures) */
 struct ms_timespec64 { int64_t tv_sec; int32_t tv_nsec; };
@@ -1443,7 +1623,7 @@ TT_EXPORTS("msvcrt", crt,
     { "_malloc_crt", (void *)tt_malloc }, TT_X(_calloc_crt), TT_X(_encoded_null), TT_X(__clean_type_info_names_internal),
     { TT_64 ? "?_type_info_dtor_internal_method@type_info@@QEAAXXZ" : "?_type_info_dtor_internal_method@type_info@@QAEXXZ", (void *)tt_type_info_dtor_internal },
     TT_X(__CppXcptFilter), TT_X(__crtUnhandledException), TT_X(__crtTerminateProcess), TT_X(__crtCaptureCurrentContext),
-    { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), { "_iob", (void *)iob }, { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstati64),
+    { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), { "_iob", (void *)iob }, { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 },
     TT_X(vfprintf), TT_X(fprintf), TT_X(vprintf), TT_X(printf), TT_X(vsprintf), TT_X(sprintf), TT_X(vsnprintf), TT_X(snprintf),
     TT_X(_vsnprintf), TT_X(_snprintf), TT_X(sprintf_s), TT_X(vsprintf_s), TT_X(_vscprintf), TT_X(_scprintf),
     TT_X(vfwprintf), TT_X(fwprintf), TT_X(wprintf), TT_X(_vsnwprintf), TT_X(_snwprintf), TT_X(vswprintf_s), TT_X(swprintf_s),
@@ -1497,11 +1677,17 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii }, TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(wcstod), TT_X(_wtoi), TT_X(_wtol), TT_X(_wtof),
     TT_X(wcstombs), TT_X(mbstowcs), TT_X(mbtowc), TT_X(_mbtowc_l), TT_X(_mblen_l), TT_X(_mbstowcs_l), TT_X(_wcstombs_l), TT_X(_wctomb_l), TT_X(wctomb), TT_X(mbrtowc), TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs),
     TT_X(wcsrtombs), TT_X(btowc), TT_X(wctob), TT_X(fputwc), TT_X(fputws), TT_X(_putws), TT_X(fgetwc), TT_X(fgetws),
-    TT_X(_time64), TT_X(_time32), { "time", (void *)tt__time64 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64),
-    TT_X(_gmtime64_s), TT_X(_localtime32), { "localtime", (void *)tt__localtime64 }, { "gmtime", (void *)tt__gmtime64 },
-    TT_X(_gmtime32), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_X(asctime),
-    TT_X(_ctime64), { "ctime", (void *)tt__ctime64 },
-    TT_X(_mktime64), { "mktime", (void *)tt__mktime64 }, TT_X(_mkgmtime64), TT_X(strftime), TT_X(_tzset), TT_X(_timespec64_get),
+    /* msvcrt.dll's names without a size take 32-bit times on x86 (bug: they were the 64-bit functions
+     * there, and time(&t32) wrote 8 bytes) */
+    TT_X(_time64), TT_X(_time32), { "time", TT_64 ? (void *)tt__time64 : (void *)tt__time32 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64),
+    TT_X(_gmtime64_s), TT_X(_localtime32), { "localtime", TT_64 ? (void *)tt__localtime64 : (void *)tt__localtime32 },
+    { "gmtime", TT_64 ? (void *)tt__gmtime64 : (void *)tt__gmtime32 }, { "gmtime_s", TT_64 ? (void *)tt__gmtime64_s : (void *)tt__gmtime32_s },
+    TT_X(_gmtime32), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_X(asctime), TT_X(asctime_s),
+    TT_X(_wasctime), TT_X(_wasctime_s), TT_X(_ctime64), TT_X(_ctime32), { "ctime", TT_64 ? (void *)tt__ctime64 : (void *)tt__ctime32 },
+    TT_X(_wctime64), TT_X(_wctime32), { "_wctime", TT_64 ? (void *)tt__wctime64 : (void *)tt__wctime32 }, TT_X(_ctime64_s), TT_X(_ctime32_s),
+    TT_X(_wctime64_s), TT_X(_wctime32_s), { "ctime_s", TT_64 ? (void *)tt__ctime64_s : (void *)tt__ctime32_s },
+    TT_X(_mktime64), { "mktime", TT_64 ? (void *)tt__mktime64 : (void *)tt__mktime32 }, TT_X(_mkgmtime64),
+    { "_mkgmtime", TT_64 ? (void *)tt__mkgmtime64 : (void *)tt__mkgmtime32 }, TT_X(strftime), TT_X(_tzset), TT_X(_timespec64_get),
     TT_M(sin), TT_M(cos), TT_M(tan), TT_M(asin), TT_M(acos), TT_M(atan), TT_M(sinh), TT_M(cosh), TT_M(tanh), TT_M(asinh), TT_M(acosh), TT_M(atanh),
     TT_M(exp), TT_M(exp2), TT_M(expm1), TT_M(log), TT_M(log10), TT_M(log2), TT_M(log1p), TT_M(sqrt), TT_M(cbrt), TT_M(floor), TT_M(ceil),
     TT_M(round), TT_M(trunc), TT_M(fabs), TT_M(rint), TT_M(nearbyint), TT_M(erf), TT_M(erfc), TT_M(tgamma), TT_M(lgamma), TT_M(logb),
@@ -1586,20 +1772,20 @@ static CDECL int *tt___p__daylight(void) { return &crt_daylight; }
 static CDECL char **tt___p__tzname(void) { return crt_tzname; }
 
 TT_EXPORTS("msvcrt", crt_games,
-    TT_X(_fsopen), TT_X(_wfsopen), TT_X(_wgetcwd), TT_X(_wchdir), { "_fstat", (void *)tt__fstat64i32 }, TT_X(_fstat64i32),
+    TT_X(_fsopen), TT_X(_wfsopen), TT_X(_wgetcwd), TT_X(_wchdir), TT_X(_fstat64i32),
     TT_X(perror), TT_X(_vsnprintf_s), TT_X(freopen_s), TT_X(_getmaxstdio), TT_X(_setmaxstdio),
     TT_X(_chsize), TT_X(_chsize_s), { "_timezone", (void *)&crt_timezone }, { "_daylight", (void *)&crt_daylight },
     { "_dstbias", (void *)&crt_dstbias }, { "_tzname", (void *)crt_tzname }, { "__p__timezone", (void *)tt___p__timezone },
     { "__p__daylight", (void *)tt___p__daylight }, { "__p__tzname", (void *)tt___p__tzname })
 
 /* ---- directory enumeration: _findfirst/_findnext/_findclose in all struct layouts ----
- * msvcrt's _findfirst/_wfindfirst use 64-bit times with a 32-bit size on x64; the UCRT exports
+ * msvcrt's _findfirst/_wfindfirst use 64-bit times with a 32-bit size on x64 and 32-bit times on x86
+ * (bug: x86 got the 64-bit times layout and programs read garbage times); the UCRT exports
  * every combination explicitly. All are built on FindFirstFileW. */
 typedef struct { DWORD dwFileAttributes; DWORD ftC[2], ftA[2], ftW[2]; DWORD nFileSizeHigh, nFileSizeLow, r0, r1; WCHAR cFileName[260]; WCHAR cAlternateFileName[14]; DWORD x[3]; } crt_wfd;
 typedef HANDLE (WINAPI *FindFirstFileW_fn)(const WCHAR *, crt_wfd *);
 typedef BOOL (WINAPI *FindNextFileW_fn)(HANDLE, crt_wfd *);
 typedef BOOL (WINAPI *FindClose_fn)(HANDLE);
-static int64_t ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; return v ? (int64_t)(v / 10000000ull) - 11644473600LL : -1; }
 enum find_layout { F32, F32I64, F64I32, F64 };
 struct find_fields { unsigned attrib; int64_t tc, ta, tw; uint64_t size; const WCHAR *name; };
 /* write one entry into the caller's struct; wide selects the name type */
@@ -1743,11 +1929,11 @@ TT_EXPORTS("msvcrt", crt_find,
     TT_X(_findfirst32), TT_X(_findnext32), TT_X(_wfindfirst32), TT_X(_wfindnext32), TT_X(_findfirst32i64), TT_X(_findnext32i64),
     TT_X(_wfindfirst32i64), TT_X(_wfindnext32i64), TT_X(_findfirst64i32), TT_X(_findnext64i32), TT_X(_wfindfirst64i32),
     TT_X(_wfindnext64i32), TT_X(_findfirst64), TT_X(_findnext64), TT_X(_wfindfirst64), TT_X(_wfindnext64), TT_X(_findclose),
-    /* msvcrt.dll names: _finddata_t = 64-bit times, 32-bit size; *i64 = 64-bit size */
-    { "_findfirst", (void *)tt__findfirst64i32 }, { "_findnext", (void *)tt__findnext64i32 },
-    { "_wfindfirst", (void *)tt__wfindfirst64i32 }, { "_wfindnext", (void *)tt__wfindnext64i32 },
-    { "_findfirsti64", (void *)tt__findfirst64 }, { "_findnexti64", (void *)tt__findnext64 },
-    { "_wfindfirsti64", (void *)tt__wfindfirst64 }, { "_wfindnexti64", (void *)tt__wfindnext64 },
+    /* msvcrt.dll names: _finddata_t = 64-bit times (x86: 32-bit), 32-bit size; *i64 = 64-bit size */
+    { "_findfirst", TT_64 ? (void *)tt__findfirst64i32 : (void *)tt__findfirst32 }, { "_findnext", TT_64 ? (void *)tt__findnext64i32 : (void *)tt__findnext32 },
+    { "_wfindfirst", TT_64 ? (void *)tt__wfindfirst64i32 : (void *)tt__wfindfirst32 }, { "_wfindnext", TT_64 ? (void *)tt__wfindnext64i32 : (void *)tt__wfindnext32 },
+    { "_findfirsti64", TT_64 ? (void *)tt__findfirst64 : (void *)tt__findfirst32i64 }, { "_findnexti64", TT_64 ? (void *)tt__findnext64 : (void *)tt__findnext32i64 },
+    { "_wfindfirsti64", TT_64 ? (void *)tt__wfindfirst64 : (void *)tt__wfindfirst32i64 }, { "_wfindnexti64", TT_64 ? (void *)tt__wfindnext64 : (void *)tt__wfindnext32i64 },
     TT_X(__dllonexit), TT_X(_wfullpath), TT_X(__lconv_init), TT_X(_lock_locales), TT_X(_unlock_locales),
     TT_X(_get_stream_buffer_pointers), TT_X(__sys_nerr), TT_X(__sys_errlist), { "_sys_nerr", (void *)&crt_sys_nerr },
     { "_sys_errlist", (void *)crt_sys_errlist }, TT_X(_get_wide_winmain_command_line), TT_X(_get_narrow_winmain_command_line),

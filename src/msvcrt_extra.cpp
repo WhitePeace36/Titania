@@ -76,40 +76,46 @@ struct ms_stat32i64 { uint32_t dev; uint16_t ino, mode; int16_t nlink, uid, gid;
 struct ms_stat64i32 { uint32_t dev; uint16_t ino, mode; int16_t nlink, uid, gid; uint32_t rdev; int32_t size; I64 atime_; I64 mtime_; I64 ctime_; };
 static_assert(sizeof(ms_stat64) == 56 && sizeof(ms_stat32) == 36 && sizeof(ms_stat32i64) == 48 && sizeof(ms_stat64i32) == 48, "stat layouts");
 template <class T> static void hdr(T *d, const ms_stat64 &s) { d->dev = s.dev; d->ino = s.ino; d->mode = s.mode; d->nlink = s.nlink; d->uid = s.uid; d->gid = s.gid; d->rdev = s.rdev; }
-static int stat_any(const char *p, const WCHAR *w, int fd, ms_stat64 *st)
-{
-    if (fd >= 0) { CRT(_fstat64, int (CDECL *)(int, ms_stat64 *)); return _fstat64_(fd, st); }
-    if (w) { CRT(_wstat64, int (CDECL *)(const WCHAR *, ms_stat64 *)); return _wstat64_(w, st); }
-    CRT(_stat64, int (CDECL *)(const char *, ms_stat64 *)); return _stat64_(p, st);
-}
-template <class T, bool big_size, bool big_time> static int stat_to(const char *p, const WCHAR *w, int fd, T *out)
+extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt);   /* msvcrt.cpp */
+extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m);
+/* one stat in every layout and for every name. msvcrt.dll refuses "dir\" (a trailing slash on anything
+ * but a root), the UCRT accepts it. */
+template <class T, bool big_size, bool big_time> static int stat_to(const char *p, const WCHAR *w, int fd, T *out, bool ucrt)
 {
     if ((!p && !w && fd < 0) || !out) return fail(EINVAL_), -1;
     ms_stat64 s;
-    if (stat_any(p, w, fd, &s)) return -1;
+    int r;
+    if (fd >= 0 || (!p && !w)) r = tt_crt_stat_fd(fd, &s);
+    else if (w) r = tt_crt_stat_path(w, &s, ucrt);
+    else { WCHAR *t = tt_u2w(p, -1); r = tt_crt_stat_path(t, &s, ucrt); free(t); }
+    if (r) return -1;
     if ((!big_size && s.size > 0x7FFFFFFF) || (!big_time && (s.mtime_ > 0x7FFFFFFF || s.atime_ > 0x7FFFFFFF || s.ctime_ > 0x7FFFFFFF)))
         return fail(132 /* EOVERFLOW */), -1;
+    memset(out, 0, sizeof *out);
     hdr(out, s);
     out->size = (decltype(out->size))s.size;
     out->atime_ = (decltype(out->atime_))s.atime_; out->mtime_ = (decltype(out->mtime_))s.mtime_; out->ctime_ = (decltype(out->ctime_))s.ctime_;
     return 0;
 }
-#ifdef __x86_64__
-static CDECL int tt__stat(const char *p, ms_stat64i32 *o) { return stat_to<ms_stat64i32, false, true>(p, nullptr, -1, o); }
-static CDECL int tt__wstat(const WCHAR *p, ms_stat64i32 *o) { return stat_to<ms_stat64i32, false, true>(nullptr, p, -1, o); }
-static CDECL int tt__stati64(const char *p, ms_stat64 *o) { return stat_to<ms_stat64, true, true>(p, nullptr, -1, o); }
-static CDECL int tt__wstati64(const WCHAR *p, ms_stat64 *o) { return stat_to<ms_stat64, true, true>(nullptr, p, -1, o); }
-#else
-static CDECL int tt__stat(const char *p, ms_stat32 *o) { return stat_to<ms_stat32, false, false>(p, nullptr, -1, o); }
-static CDECL int tt__wstat(const WCHAR *p, ms_stat32 *o) { return stat_to<ms_stat32, false, false>(nullptr, p, -1, o); }
-static CDECL int tt__stati64(const char *p, ms_stat32i64 *o) { return stat_to<ms_stat32i64, true, false>(p, nullptr, -1, o); }
-static CDECL int tt__wstati64(const WCHAR *p, ms_stat32i64 *o) { return stat_to<ms_stat32i64, true, false>(nullptr, p, -1, o); }
-#endif
-/* struct _stat64i32: 32-bit size, 64-bit times, on both architectures (bug: these were served by
- * _stat64, whose 64-bit st_size sits elsewhere, so mingw's _stat reported every file as empty) */
-static CDECL int tt__stat64i32(const char *p, ms_stat64i32 *o) { return stat_to<ms_stat64i32, false, true>(p, nullptr, -1, o); }
-static CDECL int tt__wstat64i32(const WCHAR *p, ms_stat64i32 *o) { return stat_to<ms_stat64i32, false, true>(nullptr, p, -1, o); }
-static CDECL int tt__fstat32(int fd, ms_stat32 *o) { if (fd < 0) return fail(EBADF_), -1; return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, o); }
+#define STAT_FAMILY(pre, ucrt)                                                                                                       \
+    static CDECL int pre##_stat32(const char *p, ms_stat32 *o) { return stat_to<ms_stat32, false, false>(p, nullptr, -1, o, ucrt); }       \
+    static CDECL int pre##_wstat32(const WCHAR *p, ms_stat32 *o) { return stat_to<ms_stat32, false, false>(nullptr, p, -1, o, ucrt); }    \
+    static CDECL int pre##_stat32i64(const char *p, ms_stat32i64 *o) { return stat_to<ms_stat32i64, true, false>(p, nullptr, -1, o, ucrt); } \
+    static CDECL int pre##_wstat32i64(const WCHAR *p, ms_stat32i64 *o) { return stat_to<ms_stat32i64, true, false>(nullptr, p, -1, o, ucrt); } \
+    static CDECL int pre##_stat64i32(const char *p, ms_stat64i32 *o) { return stat_to<ms_stat64i32, false, true>(p, nullptr, -1, o, ucrt); } \
+    static CDECL int pre##_wstat64i32(const WCHAR *p, ms_stat64i32 *o) { return stat_to<ms_stat64i32, false, true>(nullptr, p, -1, o, ucrt); } \
+    static CDECL int pre##_stat64(const char *p, ms_stat64 *o) { return stat_to<ms_stat64, true, true>(p, nullptr, -1, o, ucrt); }         \
+    static CDECL int pre##_wstat64(const WCHAR *p, ms_stat64 *o) { return stat_to<ms_stat64, true, true>(nullptr, p, -1, o, ucrt); }
+STAT_FAMILY(tt_, false)
+STAT_FAMILY(ucrt_, true)
+static CDECL int tt__fstat32(int fd, ms_stat32 *o) { if (fd < 0) return fail(EBADF_), -1; return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, o, false); }
+/* msvcrt.dll's _fstat: struct _stat64i32 on x64, struct _stat32 on x86 (bug: x86 got the x64 layout) */
+static CDECL int tt__fstat(int fd, void *o)
+{
+    if (fd < 0) return fail(EBADF_), -1;
+    if (TT_64) return stat_to<ms_stat64i32, false, true>(nullptr, nullptr, fd, (ms_stat64i32 *)o, false);
+    return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, (ms_stat32 *)o, false);
+}
 
 /* _locking: byte-range locks from the current position, through LockFile */
 static CDECL int tt__locking(int fd, int mode, long n)
@@ -145,6 +151,17 @@ static CDECL int tt__utime64(const char *p, const utimbuf64_ *t)
     return 0;
 }
 static CDECL int tt__wutime64(const WCHAR *p, const utimbuf64_ *t) { if (!p) return fail(EINVAL_), -1; return tt__utime64(u8(p).c_str(), t); }
+struct utimbuf32_ { int32_t actime, modtime; };
+static CDECL int tt__utime32(const char *p, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return tt__utime64(p, t ? &b : nullptr); }
+static CDECL int tt__wutime32(const WCHAR *p, const utimbuf32_ *t) { if (!p) return fail(EINVAL_), -1; return tt__utime32(u8(p).c_str(), t); }
+static CDECL int tt__futime64(int fd, const utimbuf64_ *t)
+{
+    struct timespec ts[2];
+    if (t) { ts[0] = { (time_t)t->actime, 0 }; ts[1] = { (time_t)t->modtime, 0 }; }
+    if (fd < 0 || futimens(fd, t ? ts : nullptr)) return fail(errno == EBADF || fd < 0 ? EBADF_ : EINVAL_), -1;
+    return 0;
+}
+static CDECL int tt__futime32(int fd, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return tt__futime64(fd, t ? &b : nullptr); }
 
 /* ================================================================== paths */
 template <class C> static int split_path(const C *path, C *drive, size_t dn, C *dir, size_t dirn, C *fname, size_t fn, C *ext, size_t en)
@@ -374,7 +391,6 @@ static CDECL int tt__localtime64_s(ms_tm *out, const int64_t *t)
     return 0;
 }
 static CDECL int tt__localtime32_s(ms_tm *out, const int32_t *t) { if (!t) return tt__localtime64_s(out, nullptr); int64_t v = *t; return tt__localtime64_s(out, &v); }
-static CDECL char *tt__ctime32(const int32_t *t) { if (!t) return fail(EINVAL_), nullptr; int64_t v = *t; CRT(_ctime64, char *(CDECL *)(const int64_t *)); return _ctime64_(&v); }
 static CDECL char *tt__strdate(char *b) { time_t s = time(nullptr); struct tm lt; localtime_r(&s, &lt); strftime(b, 9, "%m/%d/%y", &lt); return b; }
 static CDECL char *tt__strtime(char *b) { time_t s = time(nullptr); struct tm lt; localtime_r(&s, &lt); strftime(b, 9, "%H:%M:%S", &lt); return b; }
 static CDECL int tt__strdate_s(char *b, size_t n) { if (!b || !n) return fail(EINVAL_); if (n < 9) { b[0] = 0; return fail(ERANGE_); } tt__strdate(b); return 0; }
@@ -562,15 +578,26 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), TT_X(_isctype_l),
     TT_X(isctype), TT_X(_wcstold_l),
     TT_X(_sopen), TT_X(_wsopen), TT_X(_sopen_s), TT_X(_wsopen_s), TT_X(_creat), TT_X(_telli64), TT_X(_tell),
-    TT_X(_eof), TT_X(_wunlink), TT_X(_stat), TT_X(_wstat), TT_X(_stat64i32), TT_X(_wstat64i32), TT_X(_stati64), TT_X(_wstati64), TT_X(_fstat32), TT_X(_locking), TT_X(_utime64),
+    TT_X(_eof), TT_X(_wunlink), TT_X(_stat32), TT_X(_wstat32), TT_X(_stat32i64), TT_X(_wstat32i64), TT_X(_stat64i32), TT_X(_wstat64i32),
+    /* msvcrt.dll's names: x64 _stat = _stat64i32, _stati64 = _stat64; x86 _stat = _stat32, _stati64 = _stat32i64 */
+    { "_stat", TT_64 ? (void *)tt__stat64i32 : (void *)tt__stat32 }, { "_wstat", TT_64 ? (void *)tt__wstat64i32 : (void *)tt__wstat32 },
+    { "_stati64", TT_64 ? (void *)tt__stat64 : (void *)tt__stat32i64 }, { "_wstati64", TT_64 ? (void *)tt__wstat64 : (void *)tt__wstat32i64 },
+    TT_X(_fstat32), TT_X(_fstat), TT_X(_locking), TT_X(_utime64), TT_X(_utime32), TT_X(_wutime32), TT_X(_futime64), TT_X(_futime32),
+    { "_utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
+    { "_futime", TT_64 ? (void *)tt__futime64 : (void *)tt__futime32 },
     TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
     TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_getmbcp), TT_X(_setmbcp), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),
     { "_ftime", TT_64 ? (void *)tt__ftime64 : (void *)tt__ftime32 }, TT_X(_difftime64), TT_X(_difftime32),
     { "difftime", TT_64 ? (void *)tt__difftime64 : (void *)tt__difftime32 }, TT_X(_localtime64_s), TT_X(_localtime32_s),
-    { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_ctime32), TT_X(_strdate), TT_X(_strtime),
+    { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_strdate), TT_X(_strtime),
     TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_X(_wstrdate_s), TT_X(_wstrtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
     TT_X(_wcsrev), TT_X(_wcserror), TT_X(_wperror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen), TT_X(_mbslen),
     TT_X(_mbscmp), TT_X(_ismbblead), TT_X(isleadbyte), TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
     TT_X(_control87), { TT_64 ? "??1type_info@@UEAA@XZ" : "??1type_info@@UAE@XZ", (void *)tt_type_info_dtor },
     { "_adjust_fdiv", (void *)&adjust_fdiv })
+/* the UCRT's stat functions: a trailing slash on a directory is fine there */
+TT_EXPORTS("ucrtbase", ucrt_stat,
+    { "_stat32", (void *)ucrt__stat32 }, { "_wstat32", (void *)ucrt__wstat32 }, { "_stat32i64", (void *)ucrt__stat32i64 },
+    { "_wstat32i64", (void *)ucrt__wstat32i64 }, { "_stat64i32", (void *)ucrt__stat64i32 }, { "_wstat64i32", (void *)ucrt__wstat64i32 },
+    { "_stat64", (void *)ucrt__stat64 }, { "_wstat64", (void *)ucrt__wstat64 })
