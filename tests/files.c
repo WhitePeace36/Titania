@@ -124,6 +124,224 @@ static int sfails;
 #define SCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (err %lu)\n", __LINE__, #c, GetLastError()); sfails++; } } while (0)
 static BOOL exists(const char *p) { return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES; }
 static BOOL gone(const char *p) { return GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND; }
+/* LockFile/UnlockFile(Ex) edge cases: zero-length locks, a range ending at 2^64, shared locks over the
+ * handle's own exclusive ones, waiting, close and DuplicateHandle */
+static HANDLE lk_wait_h; static volatile LONG lk_wait_done; static BOOL lk_wait_ok;
+static DWORD WINAPI lk_waiter(void *p)
+{
+    OVERLAPPED o = { 0 }; (void)p;
+    o.Offset = 700;
+    lk_wait_ok = LockFileEx(lk_wait_h, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &o);   /* waits */
+    InterlockedExchange(&lk_wait_done, 1);
+    return 0;
+}
+static int test_lock_ranges(void)
+{
+    int before = rfails;
+    HANDLE a = CreateFileA("lockrange.bin", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE b = CreateFileA("lockrange.bin", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE);
+    OVERLAPPED o = { 0 };
+    /* zero-length unlock without a lock (bug: succeeded) */
+    SetLastError(0);
+    RCHECK(!UnlockFile(a, 0, 0, 0, 0) && GetLastError() == ERROR_NOT_LOCKED);
+    RCHECK(LockFile(a, 0, 0, 0, 0) && UnlockFile(a, 0, 0, 0, 0));
+    SetLastError(0);
+    RCHECK(!UnlockFile(a, 0, 0, 0, 0) && GetLastError() == ERROR_NOT_LOCKED);              /* only once */
+    /* a zero-length lock at 100 conflicts with ranges strictly around it (bug: conflicted with nothing) */
+    RCHECK(LockFile(a, 100, 0, 0, 0));
+    SetLastError(0);
+    RCHECK(!LockFile(a, 98, 0, 4, 0) && GetLastError() == ERROR_LOCK_VIOLATION);           /* same handle */
+    SetLastError(0);
+    RCHECK(!LockFile(b, 98, 0, 4, 0) && GetLastError() == ERROR_LOCK_VIOLATION);           /* another handle */
+    SetLastError(0);
+    RCHECK(!LockFile(b, 99, 0, 2, 0) && GetLastError() == ERROR_LOCK_VIOLATION);
+    o.Offset = 98;
+    SetLastError(0);
+    RCHECK(!LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 4, 0, &o) && GetLastError() == ERROR_LOCK_VIOLATION);   /* shared vs exclusive */
+    RCHECK(LockFile(b, 100, 0, 10, 0));                                                     /* starts at it */
+    RCHECK(LockFile(b, 90, 0, 10, 0));                                                      /* ends at it */
+    RCHECK(LockFile(b, 100, 0, 0, 0));                                                      /* zero-length beside zero-length */
+    RCHECK(LockFile(a, 100, 0, 0, 0));                                                      /* twice on one handle */
+    SetLastError(0);
+    RCHECK(!UnlockFile(a, 101, 0, 0, 0) && GetLastError() == ERROR_NOT_LOCKED);            /* another offset */
+    RCHECK(UnlockFile(a, 100, 0, 0, 0) && UnlockFile(a, 100, 0, 0, 0));
+    SetLastError(0);
+    RCHECK(!UnlockFile(a, 100, 0, 0, 0) && GetLastError() == ERROR_NOT_LOCKED);            /* b's is not a's */
+    RCHECK(UnlockFile(b, 100, 0, 0, 0) && UnlockFile(b, 100, 0, 10, 0) && UnlockFile(b, 90, 0, 10, 0));
+    RCHECK(LockFile(b, 98, 0, 4, 0) && UnlockFile(b, 98, 0, 4, 0));                        /* free again */
+    /* a zero-length lock inside another handle's range */
+    RCHECK(LockFile(a, 0, 0, 100, 0));
+    SetLastError(0);
+    RCHECK(!LockFile(b, 50, 0, 0, 0) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(LockFile(b, 0, 0, 0, 0) && LockFile(b, 100, 0, 0, 0));                           /* at its edges */
+    RCHECK(UnlockFile(b, 0, 0, 0, 0) && UnlockFile(b, 100, 0, 0, 0) && UnlockFile(a, 0, 0, 100, 0));
+    o.Offset = 0;
+    RCHECK(LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0, &o));                        /* shared range */
+    o.Offset = 50;
+    RCHECK(LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 0, 0, &o));                          /* shared zero-length in it */
+    SetLastError(0);
+    RCHECK(!LockFileEx(b, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 0, 0, &o) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFileEx(b, 0, 0, 0, &o));
+    o.Offset = 0;
+    RCHECK(UnlockFileEx(a, 0, 100, 0, &o));
+    /* a range ending exactly at 2^64 (bug: ERROR_INVALID_PARAMETER); one beyond wraps */
+    RCHECK(LockFile(a, ~0u, ~0u, 1, 0));
+    SetLastError(0);
+    RCHECK(!LockFile(b, ~0u, ~0u, 1, 0) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFile(a, ~0u, ~0u, 1, 0));
+    RCHECK(LockFile(a, 0, 0x10000000, 0, 0xf0000000));
+    SetLastError(0);
+    RCHECK(!LockFile(b, 0, 0x20000000, 20, 0) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFile(a, 0, 0x10000000, 0, 0xf0000000));
+    SetLastError(0);
+    RCHECK(!LockFile(a, 0, 0x10000000, 1, 0xf0000000) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    RCHECK(!LockFile(a, ~0u, ~0u, 2, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    RCHECK(LockFile(a, 0, 0, ~0u, ~0u) && UnlockFile(a, 0, 0, ~0u, ~0u));                   /* the whole space but the last byte */
+    /* a handle may stack a shared lock on its own exclusive one (bug: ERROR_LOCK_VIOLATION); the
+     * exclusive one is unlocked first */
+    o.Offset = 300;
+    RCHECK(LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0, &o));
+    SetLastError(0);
+    RCHECK(!LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0, &o) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0, &o));
+    SetLastError(0);
+    RCHECK(!LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0, &o) && GetLastError() == ERROR_LOCK_VIOLATION);   /* still exclusive */
+    SetLastError(0);
+    RCHECK(!LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0, &o) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFileEx(a, 0, 100, 0, &o));
+    RCHECK(LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0, &o));                        /* shared left: shared joins */
+    RCHECK(UnlockFileEx(b, 0, 100, 0, &o) && UnlockFileEx(a, 0, 100, 0, &o));
+    SetLastError(0);
+    RCHECK(!UnlockFileEx(a, 0, 100, 0, &o) && GetLastError() == ERROR_NOT_LOCKED);
+    /* LockFileEx without FAIL_IMMEDIATELY waits for another handle of the process to unlock */
+    RCHECK(LockFile(a, 700, 0, 10, 0));
+    lk_wait_h = b; lk_wait_done = 0; lk_wait_ok = FALSE;
+    HANDLE th = CreateThread(NULL, 0, lk_waiter, NULL, 0, NULL);
+    Sleep(150);
+    RCHECK(!lk_wait_done);
+    RCHECK(UnlockFile(a, 700, 0, 10, 0));
+    RCHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && lk_wait_ok);
+    CloseHandle(th);
+    SetLastError(0);
+    RCHECK(!LockFile(a, 700, 0, 10, 0) && GetLastError() == ERROR_LOCK_VIOLATION);         /* the waiter holds it now */
+    RCHECK(UnlockFile(b, 700, 0, 10, 0));
+    /* closing a handle releases its zero-length locks too */
+    HANDLE c = CreateFileA("lockrange.bin", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(c != INVALID_HANDLE_VALUE && LockFile(c, 500, 0, 0, 0) && LockFile(c, 600, 0, 10, 0));   /* exclusive on a read-only handle */
+    SetLastError(0);
+    RCHECK(!LockFile(b, 490, 0, 20, 0) && GetLastError() == ERROR_LOCK_VIOLATION);
+    CloseHandle(c);
+    RCHECK(LockFile(b, 490, 0, 20, 0) && LockFile(b, 600, 0, 10, 0));
+    RCHECK(UnlockFile(b, 490, 0, 20, 0) && UnlockFile(b, 600, 0, 10, 0));
+    /* a duplicated handle is the same file object: it owns the same locks */
+    HANDLE d;
+    RCHECK(DuplicateHandle(GetCurrentProcess(), a, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    RCHECK(LockFile(a, 800, 0, 0, 0) && UnlockFile(d, 800, 0, 0, 0));
+    CloseHandle(d);
+    /* LockFileEx that must wait on an overlapped handle pends and completes through the OVERLAPPED
+     * (bug: blocked the caller) */
+    HANDLE ovh = CreateFileA("lockrange.bin", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    OVERLAPPED po = { 0 }; DWORD pn = 0xdeadbeef;
+    po.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    po.Offset = 900;
+    RCHECK(LockFile(a, 900, 0, 10, 0));
+    SetLastError(0xdeadbeef);
+    RCHECK(!LockFileEx(ovh, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &po) && GetLastError() == ERROR_IO_PENDING);
+    RCHECK(po.Internal == 0x103 && WaitForSingleObject(po.hEvent, 100) == WAIT_TIMEOUT);
+    RCHECK(UnlockFile(a, 900, 0, 10, 0));
+    RCHECK(WaitForSingleObject(po.hEvent, 3000) == WAIT_OBJECT_0 && GetOverlappedResult(ovh, &po, &pn, FALSE) && pn == 0);
+    SetLastError(0);
+    RCHECK(!LockFile(b, 900, 0, 10, 0) && GetLastError() == ERROR_LOCK_VIOLATION);           /* granted to ovh */
+    RCHECK(UnlockFile(ovh, 900, 0, 10, 0));
+    /* CancelIoEx ends the wait: ERROR_OPERATION_ABORTED, nothing locked */
+    RCHECK(LockFile(a, 900, 0, 10, 0));
+    RCHECK(!LockFileEx(ovh, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &po) && GetLastError() == ERROR_IO_PENDING);
+    RCHECK(CancelIoEx(ovh, &po));
+    SetLastError(0xdeadbeef);
+    RCHECK(!GetOverlappedResult(ovh, &po, &pn, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+    RCHECK(UnlockFile(a, 900, 0, 10, 0));
+    SetLastError(0);
+    RCHECK(!UnlockFile(ovh, 900, 0, 10, 0) && GetLastError() == ERROR_NOT_LOCKED);
+    /* a completion port gets a packet for a lock granted at once and for one granted later */
+    HANDLE port = CreateIoCompletionPort(ovh, NULL, 55, 0);
+    DWORD qn; ULONG_PTR key; OVERLAPPED *qo;
+    RCHECK(port && LockFileEx(ovh, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &po));
+    RCHECK(GetQueuedCompletionStatus(port, &qn, &key, &qo, 1000) && key == 55 && qo == &po);
+    RCHECK(UnlockFile(ovh, 900, 0, 10, 0) && LockFile(a, 900, 0, 10, 0));
+    RCHECK(!LockFileEx(ovh, 0, 0, 10, 0, &po) && GetLastError() == ERROR_IO_PENDING);
+    RCHECK(!GetQueuedCompletionStatus(port, &qn, &key, &qo, 100) && GetLastError() == WAIT_TIMEOUT);
+    RCHECK(UnlockFile(a, 900, 0, 10, 0));
+    RCHECK(GetQueuedCompletionStatus(port, &qn, &key, &qo, 3000) && key == 55 && qo == &po);
+    RCHECK(UnlockFile(ovh, 900, 0, 10, 0));
+    /* closing the handle ends a waiting lock with STATUS_CANCELLED */
+    RCHECK(LockFile(a, 900, 0, 10, 0));
+    ResetEvent(po.hEvent);
+    RCHECK(!LockFileEx(ovh, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &po) && GetLastError() == ERROR_IO_PENDING);
+    CloseHandle(ovh);
+    RCHECK(WaitForSingleObject(po.hEvent, 3000) == WAIT_OBJECT_0 && po.Internal == 0xC0000120);
+    RCHECK(GetQueuedCompletionStatus(port, &qn, &key, &qo, 3000) == FALSE && qo == &po && GetLastError() == ERROR_OPERATION_ABORTED);
+    RCHECK(UnlockFile(a, 900, 0, 10, 0));
+    CloseHandle(port); CloseHandle(po.hEvent);
+    /* invalid handles */
+    SetLastError(0);
+    RCHECK(!UnlockFile((HANDLE)(ULONG_PTR)0xdead0, 0, 0, 0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    RCHECK(!LockFile((HANDLE)(ULONG_PTR)0xdead0, 0, 0, 0, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(a); CloseHandle(b);
+    DeleteFileA("lockrange.bin");
+    return rfails != before;
+}
+static DWORD run_child(const char *args);
+/* locks against another process (bug: a GENERIC_READ handle's exclusive lock was a shared one there, a range
+ * reaching past 2^63 stopped at 2^63 - 1, a shared lock stacked on the handle's exclusive one downgraded it) */
+static int test_lock_cross_process(void)
+{
+    int before = rfails;
+    char full[MAX_PATH], args[MAX_PATH + 96];
+    HANDLE w = CreateFileA("xlock.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    GetFullPathNameA("xlock.bin", MAX_PATH, full, NULL);
+    HANDLE r = CreateFileA("xlock.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(w != INVALID_HANDLE_VALUE && r != INVALID_HANDLE_VALUE);
+#define TRY(excl, off, len) (snprintf(args, sizeof args, "lock-try \"%s\" %d 0x%llx 0x%llx", full, excl, (unsigned long long)(off), (unsigned long long)(len)), run_child(args))
+    RCHECK(TRY(1, 100, 10) == 0);                                          /* nothing held */
+    RCHECK(LockFile(r, 100, 0, 10, 0));                                    /* exclusive on a read-only handle */
+    RCHECK(TRY(0, 105, 1) == ERROR_LOCK_VIOLATION);
+    RCHECK(TRY(1, 105, 1) == ERROR_LOCK_VIOLATION);
+    RCHECK(TRY(1, 110, 5) == 0);                                           /* beside it */
+    RCHECK(UnlockFile(r, 100, 0, 10, 0) && TRY(1, 105, 1) == 0);           /* released */
+    OVERLAPPED o = { 0 };
+    o.Offset = 200;
+    RCHECK(LockFileEx(w, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));          /* shared */
+    RCHECK(TRY(0, 200, 10) == 0 && TRY(1, 205, 1) == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFileEx(w, 0, 10, 0, &o));
+    o.Offset = 300;
+    RCHECK(LockFileEx(w, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));
+    RCHECK(LockFileEx(w, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));          /* shared on top of its own exclusive */
+    RCHECK(TRY(0, 300, 10) == ERROR_LOCK_VIOLATION);                       /* still exclusive */
+    RCHECK(UnlockFileEx(w, 0, 10, 0, &o));                                 /* the exclusive one goes first */
+    RCHECK(TRY(0, 300, 10) == 0 && TRY(1, 300, 10) == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFileEx(w, 0, 10, 0, &o) && TRY(1, 300, 10) == 0);
+    /* a range reaching past 2^63 holds to the end */
+    RCHECK(LockFile(w, 0xFFFFFFFE, 0x7FFFFFFF, 4, 0));
+    RCHECK(TRY(1, 0x7FFFFFFFFFFFFFFFull, 1) == ERROR_LOCK_VIOLATION);
+    RCHECK(TRY(0, 0x7FFFFFFFFFFFFFF0ull, 4) == 0);
+    RCHECK(UnlockFile(w, 0xFFFFFFFE, 0x7FFFFFFF, 4, 0) && TRY(1, 0x7FFFFFFFFFFFFFFFull, 1) == 0);
+    /* closing one handle releases its locks, not another handle's on an overlapping kernel range */
+    o.Offset = 400;
+    RCHECK(LockFileEx(r, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));          /* shared */
+    o.Offset = 405;
+    RCHECK(LockFileEx(w, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));          /* shared, overlapping r's */
+    RCHECK(TRY(1, 402, 1) == ERROR_LOCK_VIOLATION);
+    CloseHandle(r);
+    RCHECK(TRY(1, 400, 5) == 0 && TRY(1, 407, 1) == ERROR_LOCK_VIOLATION && TRY(0, 407, 1) == 0);
+    CloseHandle(w);
+    RCHECK(TRY(1, 400, 20) == 0);
+#undef TRY
+    DeleteFileA("xlock.bin");
+    return rfails != before;
+}
 static void make_file(const char *p) { HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w; WriteFile(h, "data", 4, &w, NULL); CloseHandle(h); }
 static BOOL delete_pending(HANDLE h) { FILE_STANDARD_INFO si; return GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.DeletePending; }
 /* Windows' rule (IoCheckShareAccess), as Wine's kernel32 tests state it */
@@ -204,6 +422,17 @@ static int share_child(int argc, char **argv)
     }
     if (!strcmp(argv[1], "share-delete") && argc >= 3) return DeleteFileA(argv[2]) ? 0 : (int)GetLastError();
     if (!strcmp(argv[1], "share-sleep")) { Sleep(60000); return 0; }
+    if (!strcmp(argv[1], "lock-try") && argc >= 6) {   /* lock-try <path> <excl> <offset> <len>: 0 or the error */
+        HANDLE h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 1000 + (int)GetLastError();
+        ULONGLONG off = _strtoui64(argv[4], NULL, 0), len = _strtoui64(argv[5], NULL, 0);
+        OVERLAPPED o = { 0 }; o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32);
+        BOOL ok = LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY | (atoi(argv[3]) ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, (DWORD)len, (DWORD)(len >> 32), &o);
+        DWORD e = ok ? 0 : GetLastError();
+        if (ok && !UnlockFileEx(h, 0, (DWORD)len, (DWORD)(len >> 32), &o)) e = 2000 + GetLastError();
+        CloseHandle(h);
+        return (int)e;
+    }
     if (!strcmp(argv[1], "share-hold") && argc >= 4) {
         HANDLE h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[3]);
@@ -644,7 +873,7 @@ static void test_running_image(void)
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && !strncmp(argv[1], "share-", 6)) return share_child(argc, argv);
+    if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try"))) return share_child(argc, argv);
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
     HANDLE h = CreateFileA("C:\\titania_test\\Data.TXT", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -715,6 +944,8 @@ int main(int argc, char **argv) {
     if (GetCompressedFileSizeW(L"no-such-file.txt", NULL) != INVALID_FILE_SIZE || GetLastError() != ERROR_FILE_NOT_FOUND) { printf("GetCompressedFileSizeW missing\n"); ok2 = 0; }
     DeleteFileA("csize.txt");
     int rf = test_locks_attrs_times();
+    rf |= test_lock_ranges();
+    rf |= test_lock_cross_process();
     rf |= test_sync_handle_overlapped_offset();
     rf |= test_set_file_pointer_errors();
     test_share_matrix();

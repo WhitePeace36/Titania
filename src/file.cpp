@@ -54,8 +54,8 @@ void tt_file_object_destroy(tt_object *o)
         extern void tt_share_close(tt_object *o);
         if (!o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm) tt_share_close(o);   /* delete on close; needs the fd */
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
-        extern void tt_flocks_free(struct tt_flocks *);
-        if (o->u.file.locks) tt_flocks_free(o->u.file.locks);
+        extern void tt_flocks_release(tt_object *);
+        if (o->u.file.locks) tt_flocks_release(o);
         free(o->u.file.path);
     } else if (o->type == TT_OBJ_FIND) {
         if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
@@ -541,70 +541,222 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
     int r = ftruncate(fd, lseek(fd, 0, SEEK_CUR));
     return r == 0;
 }
-/* ---- byte-range locks (LockFile/LockFileEx) on Linux open-file-description locks, with Windows'
- * rules kept per handle: overlapping locks of one handle conflict unless both are shared, an unlock must
- * name exactly a locked range (ERROR_NOT_LOCKED), zero-length locks are allowed and conflict with
- * nothing. Different handles (and processes) conflict through the kernel. Windows locks are mandatory,
- * Linux ones advisory: Windows programs only see the difference with non-Windows writers. */
+/* ---- byte-range locks (LockFile/LockFileEx) with Windows' rules, kept process-wide per file (device and
+ * inode) so they hold across every handle of the process:
+ *  - ranges [off, off+len) overlap unless one starts at or after the other's end. A zero-length lock
+ *    at X is a real lock: it conflicts with a range that strictly contains X (a < X < b), never with
+ *    another zero-length lock or with a range that starts or ends at X (Samba's brl_overlap, verified
+ *    against Windows by smbtorture; Wine's server does the same).
+ *  - a range may end exactly at 2^64 (LockFile(h, ~0, ~0, 1, 0)); beyond that it is ERROR_INVALID_PARAMETER.
+ *  - an exclusive request conflicts with any overlapping lock; a shared one only with another handle's
+ *    exclusive lock (a handle may stack a shared lock on its own exclusive one).
+ *  - an unlock must name exactly a range the handle locked (ERROR_NOT_LOCKED), zero-length ones too.
+ * Other processes: the process holds Linux open-file-description locks on a private descriptor per file,
+ * reopened read-write from the handle's (so a GENERIC_READ handle's exclusive lock is a write lock too),
+ * covering the union of the process's locks. What the kernel cannot hold is enforced in this process only:
+ *  - zero-length locks (l_len 0 means "to the end of the file");
+ *  - locks starting at or above 2^63 (beyond off_t; a lock that starts below and reaches past it is held to
+ *    the end of off_t's range and beyond), as Wine's server does;
+ *  - exclusive locks on files the process may not open for writing (held as shared: other processes can
+ *    still take shared locks there), and files on file systems without locks (ENOLCK, ...).
+ * Windows locks are also mandatory for ReadFile/WriteFile (ERROR_LOCK_VIOLATION); Titania does not
+ * enforce them on I/O yet, in this process or others. */
 #ifndef ERROR_LOCK_VIOLATION
 #define ERROR_LOCK_VIOLATION 33
 #endif
-struct tt_flock_rec { uint64_t off, len; bool excl; };
-struct tt_flocks { pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; std::vector<tt_flock_rec> r; };
-void tt_flocks_free(tt_flocks *l) { delete l; }
-static pthread_mutex_t flocks_create = PTHREAD_MUTEX_INITIALIZER;
+struct tt_flock_rec { tt_object *owner; uint64_t off, len; bool excl; };   /* off + len may be 2^64 */
+struct tt_flocks { dev_t dev; ino_t ino; int handles; int kfd; std::vector<tt_flock_rec> r; };   /* one per file */
+namespace {
+/* a LockFileEx that waits on an overlapped handle: a native thread grants it and completes the OVERLAPPED */
+struct lk_wait { tt_flocks *l; tt_object *o; OVERLAPPED *ov; uint64_t off, len; bool excl; tt_thread *issuer; bool cancelled; };
+}
+static pthread_mutex_t flocks_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t flocks_c = PTHREAD_COND_INITIALIZER;   /* a lock went away or a wait was cancelled */
+static std::vector<tt_flocks *> flocks_files;                  /* files with a handle that ever locked */
+static std::vector<lk_wait *> flocks_waits;
+static int flocks_nwaits;                                       /* flocks_waits.size(), read without the lock */
+/* s1 at or after the end of [s2, s2 + len2), without forming s2 + len2 (it may be 2^64) */
+static bool lk_after(uint64_t s1, uint64_t s2, uint64_t len2) { return s1 >= s2 && s1 - s2 >= len2; }
+static bool lk_overlap(uint64_t s1, uint64_t len1, uint64_t s2, uint64_t len2) { return !lk_after(s1, s2, len2) && !lk_after(s2, s1, len1); }
 static bool kernel_range(uint64_t off, uint64_t len, struct flock *fl)
 {
-    const uint64_t max = (uint64_t)INT64_MAX;
-    if (off >= max) return false;                          /* beyond off_t: only Titania's own records */
-    if (len > max - off) len = max - off;
-    fl->l_whence = SEEK_SET; fl->l_start = (off_t)off; fl->l_len = (off_t)len; fl->l_pid = 0;
-    return len != 0;
+    const uint64_t max = (uint64_t)INT64_MAX;              /* the last byte off_t can name */
+    if (!len || off > max) return false;
+    fl->l_whence = SEEK_SET; fl->l_start = (off_t)off; fl->l_pid = 0;
+    fl->l_len = len - 1 > max - off ? 0 /* to the end and beyond */ : (off_t)len;
+    return true;
 }
-static int ofd_lock(int fd, uint64_t off, uint64_t len, short type, bool wait)
+/* flocks_m held: 0, or EAGAIN when another process holds a conflicting lock */
+static int kset(tt_flocks *l, uint64_t off, uint64_t len, short type)
 {
     struct flock fl;
-    if (!kernel_range(off, len, &fl)) return 0;
+    if (l->kfd < 0 || !kernel_range(off, len, &fl)) return 0;
     fl.l_type = type;
-    if (!fcntl(fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &fl)) return 0;
-    if (errno == EBADF && type != F_UNLCK) {               /* a lock type the access mode cannot take: use the other */
-        fl.l_type = type == F_WRLCK ? F_RDLCK : F_WRLCK;
-        if (!fcntl(fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &fl)) return 0;
+    for (;;) {
+        if (!fcntl(l->kfd, F_OFD_SETLK, &fl)) return 0;
+        if (errno == EINTR) continue;
+        if (errno == EBADF && fl.l_type == F_WRLCK) { fl.l_type = F_RDLCK; continue; }   /* read-only private descriptor */
+        if (errno == EAGAIN || errno == EACCES) return EAGAIN;
+        return 0;                                           /* no locks on this file system: this process only */
     }
-    return errno;
 }
-static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wait)
+/* flocks_m held: the kernel locks over [off, off + len) as the process's records say (after an unlock: drop
+ * first; after a shared lock, which the kernel merges with and so downgrades exclusive ones: only those) */
+static void ksync(tt_flocks *l, uint64_t off, uint64_t len, bool drop_first)
+{
+    if (l->kfd < 0 || !len) return;
+    if (drop_first) kset(l, off, len, F_UNLCK);
+    for (int pass = drop_first ? 0 : 1; pass < 2; pass++)  /* shared first, exclusive on top */
+        for (auto &r : l->r) {
+            if (r.excl != (pass == 1) || !r.len || !lk_overlap(off, len, r.off, r.len)) continue;
+            uint64_t s = off > r.off ? off : r.off;
+            uint64_t a = len - (s - off), b = r.len - (s - r.off);   /* bytes from s to each end */
+            kset(l, s, a < b ? a : b, r.excl ? F_WRLCK : F_RDLCK);
+        }
+}
+/* flocks_m held: 0 granted, 1 held by a handle of this process, 2 held by another process */
+static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool excl)
+{
+    for (auto &r : l->r)
+        if (lk_overlap(off, len, r.off, r.len) && (excl || (r.excl && r.owner != o))) return 1;
+    if (kset(l, off, len, excl ? F_WRLCK : F_RDLCK)) return 2;
+    l->r.push_back({ o, off, len, excl });
+    if (!excl) ksync(l, off, len, false);
+    return 0;
+}
+/* the handle is done with locking (its object goes away): its records go, waiters retry */
+void tt_flocks_release(tt_object *o)
+{
+    tt::ScopedLock g(flocks_m);
+    tt_flocks *l = o->u.file.locks;
+    if (!l) return;
+    o->u.file.locks = nullptr;
+    std::vector<tt_flock_rec> gone;
+    for (size_t i = 0; i < l->r.size();) if (l->r[i].owner == o) { gone.push_back(l->r[i]); l->r.erase(l->r.begin() + (long)i); } else i++;
+    if (!--l->handles) {
+        for (size_t i = 0; i < flocks_files.size(); i++) if (flocks_files[i] == l) { flocks_files.erase(flocks_files.begin() + (long)i); break; }
+        if (l->kfd >= 0) close(l->kfd);                     /* drops its kernel locks */
+        delete l;
+    } else for (auto &r : gone) ksync(l, r.off, r.len, true);
+    pthread_cond_broadcast(&flocks_c);
+}
+/* CancelIo(Ex), the last CloseHandle (iocp.cpp): end matching waiting LockFileEx calls (STATUS_CANCELLED) */
+bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
+{
+    if (!__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE)) return false;   /* every CloseHandle comes here */
+    tt::ScopedLock g(flocks_m);
+    bool any = false;
+    for (lk_wait *w : flocks_waits)
+        if (w->o == o && !w->cancelled && (!ov || w->ov == ov) && (!only || w->issuer == only)) { w->cancelled = true; any = true; }
+    if (any) pthread_cond_broadcast(&flocks_c);
+    return any;
+}
+static void *lock_waiter(void *arg)
+{
+    lk_wait *w = (lk_wait *)arg;
+    DWORD st;
+    pthread_mutex_lock(&flocks_m);
+    for (;;) {
+        if (w->cancelled) { st = 0xC0000120; /* STATUS_CANCELLED */ break; }
+        int r = try_lock(w->l, w->o, w->off, w->len, w->excl);
+        if (!r) { st = 0; break; }
+        if (r == 1) pthread_cond_wait(&flocks_c, &flocks_m);
+        else { pthread_mutex_unlock(&flocks_m); usleep(5000); pthread_mutex_lock(&flocks_m); }   /* another process: poll */
+    }
+    for (size_t i = 0; i < flocks_waits.size(); i++) if (flocks_waits[i] == w) { flocks_waits.erase(flocks_waits.begin() + (long)i); break; }
+    __atomic_store_n(&flocks_nwaits, (int)flocks_waits.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&flocks_m);
+    tt_overlapped_complete(w->o, w->ov, st, 0, false);
+    tt_object_release(w->o);
+    delete w;
+    return NULL;
+}
+static tt::Ref lock_target(HANDLE h)
 {
     tt::Ref o = file_handle(h);
-    if (!o || o->u.file.fd < 0 || o->u.file.is_dir || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!len) return TRUE;
-    if (off + len < off) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    pthread_mutex_lock(&flocks_create);
-    if (!o->u.file.locks) o->u.file.locks = new tt_flocks();
+    if (!o || o->u.file.fd < 0 || o->u.file.is_dir || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return tt::Ref();
+    }
+    return o;
+}
+/* ov: LockFileEx's OVERLAPPED (completed on success; on an overlapped handle a wait pends through it) */
+static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wait, OVERLAPPED *ov)
+{
+    tt::Ref o = lock_target(h);
+    if (!o) return FALSE;
+    if (off && len > 0 - off) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* wraps around */
+    struct stat st;
+    if (fstat(o->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    pthread_mutex_lock(&flocks_m);
     tt_flocks *l = o->u.file.locks;
-    pthread_mutex_unlock(&flocks_create);
-    tt::ScopedLock g(l->m);
-    for (auto &r : l->r)
-        if (off < r.off + r.len && r.off < off + len && (excl || r.excl)) { tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
-    int e = ofd_lock(o->u.file.fd, off, len, excl ? F_WRLCK : F_RDLCK, wait);
-    if (e) { tt_set_last_error(e == EAGAIN || e == EACCES ? ERROR_LOCK_VIOLATION : tt_errno_to_win(e)); return FALSE; }
-    l->r.push_back({ off, len, excl });
+    if (!l) {
+        for (tt_flocks *f : flocks_files) if (f->dev == st.st_dev && f->ino == st.st_ino) { l = f; break; }
+        if (!l) {
+            char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
+            int kfd = open(p, O_RDWR | O_CLOEXEC | O_NOCTTY);
+            if (kfd < 0) kfd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+            l = new tt_flocks{ st.st_dev, st.st_ino, 0, kfd, {} };
+            flocks_files.push_back(l);
+        }
+        l->handles++;
+        o->u.file.locks = l;
+    }
+    for (;;) {
+        int r = try_lock(l, o.get(), off, len, excl);
+        if (!r) break;
+        if (!wait) { pthread_mutex_unlock(&flocks_m); tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
+        if (ov && o->u.file.overlapped) {                  /* pends: a native thread waits */
+            lk_wait *w = new lk_wait{ l, o.get(), ov, off, len, excl, tt_thread_has_teb() ? tt_current() : nullptr, false };
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            tt_overlapped_start(ov);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103 /* STATUS_PENDING */, __ATOMIC_RELEASE);
+            flocks_waits.push_back(w);
+            __atomic_store_n(&flocks_nwaits, (int)flocks_waits.size(), __ATOMIC_RELEASE);
+            pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
+            pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            int e = pthread_create(&th, &a, lock_waiter, w);
+            pthread_attr_destroy(&a);
+            if (e) {
+                flocks_waits.pop_back();
+                __atomic_store_n(&flocks_nwaits, (int)flocks_waits.size(), __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&flocks_m);
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_RELEASE);
+                tt_object_release(o.get()); delete w;
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            pthread_mutex_unlock(&flocks_m);
+            tt_set_last_error(ERROR_IO_PENDING);
+            return FALSE;
+        }
+        if (r == 1) pthread_cond_wait(&flocks_c, &flocks_m);   /* a handle of this process holds it */
+        else {                                                  /* another process: no wakeup, poll */
+            pthread_mutex_unlock(&flocks_m);
+            usleep(5000);
+            pthread_mutex_lock(&flocks_m);
+        }
+    }
+    pthread_mutex_unlock(&flocks_m);
+    if (ov) { tt_overlapped_start(ov); tt_overlapped_complete(o.get(), ov, 0, 0, true); }   /* event, completion port */
     return TRUE;
 }
 static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len)
 {
-    tt::Ref o = file_handle(h);
-    if (!o || o->u.file.fd < 0 || o->u.file.is_dir || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::Ref o = lock_target(h);
+    if (!o) return FALSE;
+    tt::ScopedLock g(flocks_m);
     tt_flocks *l = o->u.file.locks;
-    if (!len) return TRUE;
-    if (!l) { tt_set_last_error(158 /* ERROR_NOT_LOCKED */); return FALSE; }
-    tt::ScopedLock g(l->m);
-    for (size_t i = 0; i < l->r.size(); i++) {
-        if (l->r[i].off != off || l->r[i].len != len) continue;
-        l->r.erase(l->r.begin() + (long)i);
-        ofd_lock(o->u.file.fd, off, len, F_UNLCK, false);
-        for (auto &r : l->r)                               /* the kernel merged ranges of this handle: restore the others */
-            if (off < r.off + r.len && r.off < off + len) ofd_lock(o->u.file.fd, r.off, r.len, r.excl ? F_WRLCK : F_RDLCK, false);
+    long hit = -1;   /* an exclusive lock goes before a shared one on the same range (Windows) */
+    for (size_t i = 0; l && i < l->r.size(); i++) {
+        tt_flock_rec &r = l->r[i];
+        if (r.owner == o.get() && r.off == off && r.len == len && (hit < 0 || r.excl)) { hit = (long)i; if (r.excl) break; }
+    }
+    if (hit >= 0) {
+        l->r.erase(l->r.begin() + hit);
+        ksync(l, off, len, true);
+        pthread_cond_broadcast(&flocks_c);
         return TRUE;
     }
     tt_set_last_error(158 /* ERROR_NOT_LOCKED */);
@@ -612,7 +764,7 @@ static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len)
 }
 static uint64_t u64(DWORD lo, DWORD hi) { return (uint64_t)hi << 32 | lo; }
 /* LockFile: exclusive, fails at once */
-static WINAPI BOOL tt_LockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) { return lock_range(h, u64(lo, hi), u64(nlo, nhi), true, false); }
+static WINAPI BOOL tt_LockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) { return lock_range(h, u64(lo, hi), u64(nlo, nhi), true, false, nullptr); }
 static WINAPI BOOL tt_UnlockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) { return unlock_range(h, u64(lo, hi), u64(nlo, nhi)); }
 static void overlapped_done(OVERLAPPED *o)
 {
@@ -622,9 +774,7 @@ static void overlapped_done(OVERLAPPED *o)
 static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {
     if (!o || reserved || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BOOL ok = lock_range(h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi), flags & 2 /* LOCKFILE_EXCLUSIVE_LOCK */, !(flags & 1 /* FAIL_IMMEDIATELY */));
-    if (ok) overlapped_done(o);
-    return ok;
+    return lock_range(h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi), flags & 2 /* LOCKFILE_EXCLUSIVE_LOCK */, !(flags & 1 /* FAIL_IMMEDIATELY */), o);
 }
 static WINAPI BOOL tt_UnlockFileEx(HANDLE h, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {

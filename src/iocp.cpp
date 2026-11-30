@@ -543,6 +543,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
 extern "C++" void tt_async_cancel_all(HANDLE h, tt_object *o);
 
 extern bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only);   /* comm.cpp */
+extern bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only);   /* file.cpp: waiting LockFileEx */
 /* the object's pending operations: all, the one with this OVERLAPPED, or those a thread issued */
 static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
@@ -564,6 +565,7 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (o->u.file.watch && tt_dirwatch_cancel(o, ov, only)) any = true;
     if (o->u.file.hid && tt_hid_cancel(o, ov, only)) any = true;
     if (o->u.file.comm && tt_comm_cancel(o, ov, only)) any = true;
+    if (tt_flocks_cancel(o, ov, only)) any = true;
     return any;
 }
 void tt_async_cancel_all(HANDLE h, tt_object *o) { (void)h; cancel_matching(o, NULL, NULL); tt_uring_cancel(NULL, o, NULL, NULL); }
@@ -583,6 +585,7 @@ void tt_io_last_close(tt_object *o)
     if (o->u.file.watch) tt_dirwatch_cancel(o, NULL);
     if (o->u.file.hid) tt_hid_cancel(o, NULL);
     if (o->u.file.comm) tt_comm_cancel(o, NULL, NULL);
+    tt_flocks_cancel(o, NULL, NULL);
 }
 /* CancelIoEx: every thread's operations on the object (ov NULL) or the one with ov */
 static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
