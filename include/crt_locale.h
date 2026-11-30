@@ -29,4 +29,4 @@ double crt_strtod(const char *s, char **end, void *locale);
 float crt_strtof(const char *s, char **end, void *locale);
 /* a strftime conversion with the names and pictures of td (NULL: the current LC_TIME); *h is a
  * host struct tm; returns the UTF-8 length, 0 (errno EINVAL/ERANGE) when it does not fit */
-size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *h, const crt_lc_time_data *td);
+size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99);

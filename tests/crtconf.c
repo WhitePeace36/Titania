@@ -163,6 +163,29 @@ static void test_time(void)
     CHECK(_wctime64(&y2100) && wcslen(_wctime64(&y2100)) == 25);
 }
 
+/* ---- strftime: msvcrt.dll refuses C99 conversions, the UCRT has them (Wine's msvcrt time test) ---- */
+static void test_strftime(void)
+{
+    size_t (__cdecl *ms)(char *, size_t, const char *, const struct tm *) = (void *)crt("strftime");
+    size_t (__cdecl *u)(char *, size_t, const char *, const struct tm *) = (void *)GetProcAddress(LoadLibraryA("ucrtbase.dll"), "strftime");
+    struct tm t = { 5, 4, 3, 2, 0, 103, 4, 1, 0 };   /* Thu 2003-01-02 03:04:05 */
+    char b[64];
+    static const char *const c99[] = { "%C", "%D", "%e", "%F", "%h", "%n", "%R", "%t", "%T", "%u" };
+    for (int i = 0; i < 10; i++) {   /* bug: msvcrt.dll accepted them */
+        errno = 0; b[0] = 'x';
+        CHECK(ms(b, sizeof b, c99[i], &t) == 0 && errno == EINVAL && !b[0]);
+    }
+    CHECK(u && u(b, sizeof b, "%F %T %e", &t) == 22 && !strcmp(b, "2003-01-02 03:04:05  2"));
+    CHECK(ms(b, sizeof b, "copy", NULL) == 4 && !strcmp(b, "copy"));   /* no struct needed (bug: EINVAL) */
+    errno = 0;
+    CHECK(ms(b, sizeof b, "%d", NULL) == 0 && errno == EINVAL);
+    errno = 0;
+    CHECK(ms(b, 2, "copy", &t) == 0 && errno == ERANGE && !b[0]);
+    errno = 0;
+    CHECK(ms(NULL, 0, "copy", &t) == 0 && errno == EINVAL);
+    CHECK(ms(b, sizeof b, "%#d|%x|%X", &t) && !strcmp(b, "2|01/02/03|03:04:05"));
+}
+
 /* ---- _stat and _fstat: Windows' modes, drive numbers and path rules; the x86 layouts ---- */
 static void test_stat(void)
 {
@@ -528,6 +551,7 @@ int main(void)
     test_printf();
     test_fenv();
     test_scanf();
+    test_strftime();
     test_stat();
     test_paths();
     test_misc();

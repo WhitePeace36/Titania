@@ -583,9 +583,12 @@ static void picture(std::string &o, const char *p, const struct tm *h, const crt
         p += run;
     }
 }
-size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *h, const crt_lc_time_data *td)
+/* c99: the UCRT's conversions (%C %D %e %F %g %G %h %n %r %R %t %T %u %V); msvcrt.dll refuses them with
+ * EINVAL (Wine's msvcrt time test, Windows-verified). The struct is only needed by conversions that read it
+ * ("copy" formats without one). */
+size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99)
 {
-    if (!out || !fmt || !h || !cap) { errno = EINVAL; return 0; }
+    if (!out || !fmt || !cap) { errno = EINVAL; return 0; }
     if (!td) td = crt_time_data(nullptr);
     std::string o;
     for (const char *p = fmt; *p; p++) {
@@ -593,6 +596,8 @@ size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *
         bool alt = p[1] == '#';
         if (alt) p++;
         char c = *++p;
+        if (!c99 && c && strchr("CDeFgGhnrRtTuV", c)) { errno = EINVAL; out[0] = 0; return 0; }
+        if (!h && c != '%' && c != 'n' && c != 't') { errno = EINVAL; out[0] = 0; return 0; }
         switch (c) {
         case 'a': o += td->wday_abbr[h->tm_wday % 7]; break;
         case 'A': o += td->wday[h->tm_wday % 7]; break;

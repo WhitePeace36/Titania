@@ -1100,18 +1100,18 @@ static CDECL int64_t tt__mktime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, t
 static CDECL int32_t tt__mktime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, true); }
 static CDECL int64_t tt__mkgmtime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, false); }
 static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, false); }
-/* strftime with the LC_TIME names and pictures of td (NULL: the current locale's) */
-static size_t format_time(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td)
+/* strftime with the LC_TIME names and pictures of td (NULL: the current locale's); c99: the UCRT */
+static size_t format_time(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99)
 {
-    if (!b || !f || !t || !n) { errno = EINVAL; return 0; }
-    struct tm h; tm_from_ms(t, &h, true);
-    return crt_format_time(b, n, f, &h, td);
+    if (!b || !f || !n) { errno = EINVAL; return 0; }
+    struct tm h; if (t) tm_from_ms(t, &h, true);
+    return crt_format_time(b, n, f, t ? &h : nullptr, td, c99);
 }
-static size_t wformat_time(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, const crt_lc_time_data *td)
+static size_t wformat_time(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, const crt_lc_time_data *td, bool c99)
 {
-    if (!b || !f || !t || !n) { errno = EINVAL; return 0; }
-    char *fa = tt_w2u(f, -1), out[2048];
-    size_t r = format_time(out, sizeof out, fa, t, td);
+    if (!b || !f || !n) { errno = EINVAL; return 0; }
+    char *fa = tt_w2u(f, -1), out[4096];
+    size_t r = format_time(out, sizeof out, fa, t, td, c99);
     free(fa);
     if (!r) { b[0] = 0; return 0; }
     int w = tt_utf8_to_utf16(out, (int)r, NULL, 0);
@@ -1120,15 +1120,22 @@ static size_t wformat_time(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, c
     b[w] = 0;
     return (size_t)w;
 }
-static CDECL size_t tt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time(b, n, f, t, nullptr); }
-static CDECL size_t tt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr); }
-static CDECL size_t tt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time(b, n, f, t, crt_time_data(l)); }
-static CDECL size_t tt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l)); }
+static CDECL size_t tt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time(b, n, f, t, nullptr, false); }
+static CDECL size_t tt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, false); }
+static CDECL size_t tt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time(b, n, f, t, crt_time_data(l), false); }
+static CDECL size_t tt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l), false); }
+/* the UCRT's: C99 conversions (table "ucrtbase") */
+static CDECL size_t ucrt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time(b, n, f, t, nullptr, true); }
+static CDECL size_t ucrt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, true); }
+static CDECL size_t ucrt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time(b, n, f, t, crt_time_data(l), true); }
+static CDECL size_t ucrt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l), true); }
+TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
+    { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l })
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);
 
 /* the C++ library passes the time names it got from _Gettnames */
-static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc) { return format_time(b, n, f, t, (const crt_lc_time_data *)lc); }
-static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc); }
+static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc) { return format_time(b, n, f, t, (const crt_lc_time_data *)lc, true); }
+static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true); }
 
 /* ---- smaller CRT functions ---- */
 typedef int (CDECL *new_handler_t)(size_t);
