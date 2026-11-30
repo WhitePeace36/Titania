@@ -216,12 +216,14 @@ static DWORD WINAPI sibling(void *p) { (void)p; while (!sib_stop) sib_spins++; r
 typedef LONG (WINAPI *NtYield_t)(void);
 typedef LONG (WINAPI *NtSetRes_t)(ULONG, BOOLEAN, ULONG *);
 typedef LONG (WINAPI *NtQueryRes_t)(ULONG *, ULONG *, ULONG *);
-/* the smallest GetTickCount step seen in ~100 ms: the clock period */
+/* the smallest step of KUSER_SHARED_DATA's TickCount seen in ~100 ms: the clock period. The page,
+ * not GetTickCount: that reads the clock itself and has 1 ms steps whatever the period is. */
+static DWORD page_tick(void) { return *(const volatile DWORD *)(ULONG_PTR)0x7FFE0320; }
 static DWORD tick_step(void)
 {
-    DWORD best = 1000, last = GetTickCount(), t0 = last;
+    DWORD best = 1000, last = page_tick(), t0 = GetTickCount();
     while (GetTickCount() - t0 < 100) {
-        DWORD t = GetTickCount();
+        DWORD t = page_tick();
         if (t != last) { if (t - last < best) best = t - last; last = t; }
     }
     return best;
@@ -282,7 +284,9 @@ static int yield_tests(void)
     SetThreadAffinityMask(GetCurrentThread(), old);
 
     /* NtSetTimerResolution drives the clock period like timeBeginPeriod (winmm calls it on Windows).
-     * bug: it only echoed the value; GetTickCount kept ticking at 15.6 ms. */
+     * bug: it only echoed the value; the tick count in KUSER_SHARED_DATA kept ticking at 15.6 ms.
+     * run_tests.sh runs this with TITANIA_TICK_MS=15.625 (the default period is 1 ms;
+     * tests/kernelext.c covers that). */
     ULONG mn = 0, mx = 0, cur = 0;
     Y(pNtQueryTimerResolution(&mn, &mx, &cur) == 0 && mn == 156250 && mx <= 10000 && cur >= mx && cur <= mn);
     Y(pNtSetTimerResolution(10000, FALSE, &cur) == (LONG)0xC0000245);   /* STATUS_TIMER_RESOLUTION_NOT_SET */

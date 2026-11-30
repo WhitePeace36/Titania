@@ -740,12 +740,7 @@ static WINAPI UINT tt_timeEndPeriod(UINT p)
 }
 /* TIMECAPS {wPeriodMin, wPeriodMax}; NULL or a short size is TIMERR_NOCANDO (Windows, Wine's timer.c; bug: NULL crashed) */
 static WINAPI UINT tt_timeGetDevCaps(UINT *c, UINT n) { if (!c || n < 8) return 97 /* TIMERR_NOCANDO */; c[0] = 1; c[1] = 1000000; return 0; }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_monotonic_100ns(void) { return tt_monotonic_100ns(); }
-static WINAPI DWORD tt_winmm_timeGetTime(void)   /* as kernel32's timeGetTime */
-{
-    if (__builtin_expect(tt_kuser_mapped && tt_kuser_period_us <= 1000, 1)) return (DWORD)(tt_kuser_interrupt_time() / 10000);
-    return (DWORD)(ms_monotonic_100ns() / 10000);
-}
+static WINAPI DWORD tt_winmm_timeGetTime(void) { return (DWORD)tt_tick_ms(); }   /* as kernel32's timeGetTime and GetTickCount */
 static WINAPI UINT tt_midiOutGetNumDevs(void) { return 0; }
 static WINAPI UINT tt_timeSetEvent(UINT d, UINT r, void *cb, DWORD_PTR u, UINT f) { (void)d; (void)r; (void)cb; (void)u; (void)f; TT_FIXME("timeSetEvent\n"); return 1; }
 static WINAPI UINT tt_timeKillEvent(UINT id) { (void)id; return 0; }

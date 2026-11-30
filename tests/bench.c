@@ -46,6 +46,8 @@ int main(void) {
     t = now_ns(); for (int i = 0; i < N / 64; i++) { for (int j = 0; j < 64; j++) ptrs[j] = malloc(64 + j * 16); for (int j = 0; j < 64; j++) free(ptrs[j]); } printf("malloc+free (64-1KB)          %7.1f ns\n", (now_ns() - t) / N);
     t = now_ns(); for (int i = 0; i < N / 100; i++) { void *v = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); VirtualFree(v, 0, MEM_RELEASE); } printf("VirtualAlloc+Free 64K         %7.1f ns\n", (now_ns() - t) / (N / 100));
     t = now_ns(); for (int i = 0; i < N; i++) GetTickCount64(); printf("GetTickCount64                %7.1f ns\n", (now_ns() - t) / N);
+    t = now_ns(); for (int i = 0; i < N; i++) GetTickCount(); printf("GetTickCount                  %7.1f ns\n", (now_ns() - t) / N);
+    t = now_ns(); for (int i = 0; i < N; i++) timeGetTime(); printf("timeGetTime                   %7.1f ns\n", (now_ns() - t) / N);
     MSG msg; t = now_ns(); for (int i = 0; i < N / 10; i++) PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE); printf("PeekMessage (empty queue)     %7.1f ns\n", (now_ns() - t) / (N / 10));
     t = now_ns(); for (int i = 0; i < N / 10; i++) { SetEvent(e); ResetEvent(e); } printf("SetEvent+ResetEvent           %7.1f ns\n", (now_ns() - t) / (N / 10));
     HANDLE mtx = CreateMutexA(NULL, FALSE, NULL); t = now_ns(); for (int i = 0; i < N / 10; i++) { WaitForSingleObject(mtx, INFINITE); ReleaseMutex(mtx); } printf("Mutex wait+release            %7.1f ns\n", (now_ns() - t) / (N / 10));

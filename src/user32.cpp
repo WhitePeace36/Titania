@@ -156,7 +156,7 @@ static struct tt_msgq *queue_of(tt_thread *t)
 }
 static struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
 
-static DWORD msg_time(void) { return (DWORD)(tt_monotonic_100ns() / 10000); }
+static DWORD msg_time(void) { return (DWORD)tt_tick_ms(); }   /* GetTickCount's clock */
 static POINT cursor_pos;                   /* virtual cursor in screen coordinates */
 static double vcur_x, vcur_y;
 
@@ -3932,7 +3932,7 @@ TT_EXPORTS("user32", user32_winsta,
     TT_X(GetUserObjectSecurity), TT_X(SetUserObjectSecurity))
 static WINAPI BOOL tt_IsHungAppWindow(HWND h) { (void)h; return FALSE; }
 static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms) { (void)p; (void)ms; return 0; }
-static WINAPI BOOL tt_GetLastInputInfo(DWORD *li) { li[1] = (DWORD)(tt_monotonic_100ns() / 10000); return TRUE; }
+static WINAPI BOOL tt_GetLastInputInfo(DWORD *li) { li[1] = (DWORD)tt_tick_ms(); return TRUE; }
 static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; (void)f; return TRUE; }
 static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s) { (void)h; (void)m; (void)a; (void)s; return TRUE; }
 /* Window properties. A name is a string (compared case-insensitively, like the atom table) or an

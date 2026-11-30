@@ -163,6 +163,7 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |
 | `TITANIA_ALLOW_TEARING` | request async presentation (`tearing-control-v1`) for OpenGL and other processes' frames; Vulkan (DXVK, VKD3D-Proton) tears with vsync off by itself |
 | `TITANIA_AUDIO` | `null` = never connect to a sound server (silent real-time endpoint) |
+| `TITANIA_TICK_MS` | period at which the clocks in `KUSER_SHARED_DATA` (`TickCount`, `InterruptTime`, `SystemTime`) tick, in ms: `1` (default, finer than Windows on purpose: smoother for games that read the page) to `15.625` (Windows' tick); `timeBeginPeriod` can only make it finer. `GetTickCount`, `GetTickCount64` and `timeGetTime` always read the clock itself (1 ms) |
 | `TITANIA_XINPUT` | `0` = disable gamepads |
 | `TITANIA_INPUT_DIR` | directory scanned for gamepads (default `/dev/input`; tests point it at FIFOs) |
 

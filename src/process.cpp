@@ -963,6 +963,7 @@ static void apply_thread(tt_thread *t)
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (!tid) return;                                                         /* applied when it starts (thread_trampoline) */
     setpriority(PRIO_PROCESS, (id_t)tid, thread_nice(t));
+    tt_kuser_follow_nice(tid);                                                /* the KUSER updater must not fall behind it */
     DWORD_PTR m = t->affinity ? t->affinity & process_mask() : (proc_affinity ? proc_affinity : 0);
     if (m) {
         cpu_set_t set; CPU_ZERO(&set);
@@ -1609,7 +1610,9 @@ TT_EXPORTS("kernel32", process,
 /* ntdll bits DXVK & CRTs look up with GetProcAddress */
 /* TRUE from the start of ExitProcess's shutdown (Windows' LdrpShutdownInProgress) */
 static WINAPI BOOLEAN tt_RtlDllShutdownInProgress(void) { return shutdown_in_progress != 0; }
-/* timer resolution in 100ns units; Linux hrtimers give us ~0.5ms effective sleeps already */
+/* timer resolution in 100ns units; Linux hrtimers give us ~0.5ms effective sleeps already. The value
+ * reported is what waits deliver, not the period of the clocks in KUSER_SHARED_DATA (kuser.cpp: 1 ms
+ * by default, never finer) */
 static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur)
 {
     if (!min || !max || !cur) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION, nothing written */

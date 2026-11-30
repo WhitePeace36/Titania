@@ -7,6 +7,30 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-11-30: GetTickCount and timeGetTime read the clock, the page ticks at 1 ms
+
+Same VM (kvm-clock; 14 vCPUs, other agents building), nice 5 (no renice this time), `tests/bench.c`
+before/after alternated, range of 3-5 runs.
+
+| | before (page load) | after (vDSO clock) | QueryPerformanceCounter | native `clock_gettime` |
+|---|---|---|---|---|
+| GetTickCount64 / GetTickCount / timeGetTime, x86-64 | 2.0-2.4 ns | 24.3-24.9 ns | 23.6-24.3 ns | 21.4 ns |
+| the same, i386 | not re-measured (a load) | 35.7-38.9 ns | 33.6-33.8 ns | |
+
+- The 22 ns buy independence from a thread: the functions used to return the tick count of
+  `KUSER_SHARED_DATA`, which the updater thread refreshes. With twice as many busy threads as CPUs
+  (5 s, sampled in a loop) GetTickCount64 was up to 4-5 ms behind QPC (more than 1 ms behind in
+  0.4-0.7% of the samples); now it is QPC's millisecond, always. A game that moves its camera by
+  tick deltas (4Classic) sees that as stutter.
+- Code that reads the page itself still depends on the updater. It now asks for the shortest EEVDF
+  slice and follows the most favourable nice of the process's threads: in the same run the page was
+  at most 1-3 ms behind (before: 4-5 ms), more than 2 ms behind in 0-0.04% of the samples (0.2-0.3%).
+- The updater ticks every 1 ms instead of 15.625 ms: 23.4 ms of CPU per 5 s on an idle process
+  (0.47% of one core, ~4.7 us per tick) both before and after the scheduling change; at 15.625 ms
+  it was 0.04%.
+- Item 2 of the list below (the xmm spill around the vDSO call, ~3 ns here) now applies to
+  GetTickCount as well.
+
 ## 2026-11-29 (evening): program start-up
 
 Wall time from launch to exit of short, real runs (no compositor), Titania before (the stacked
@@ -261,9 +285,9 @@ What changed:
 ## Possible improvements, by expected value
 
 1. ~~`KUSER_SHARED_DATA`~~: mapped since 2026-11-28 (`src/kuser.cpp`), refreshed at the timer
-   resolution (1 ms under `timeBeginPeriod(1)`).
+   resolution (1 ms by default since 2026-11-30).
 2. **ms_abi spill around clock reads.** QPC pays a xmm6-15 spill to call the SysV vDSO
-   (GetTickCount reads KUSER_SHARED_DATA since 2026-11-29). Calling `__vdso_clock_gettime` (built without SSE) through inline asm that only
+   (GetTickCount and timeGetTime read the vDSO clock too since 2026-11-30). Calling `__vdso_clock_gettime` (built without SSE) through inline asm that only
    clobbers the SysV caller-saved GPRs would remove it (~5 ns per call; QPC is called often).
    A TSC-based QPC needs `constant_tsc`/`nonstop_tsc`, which this VM's vCPU does not report.
 3. **Single-device Vulkan dispatch.** Device commands go thunk -> loader trampoline -> driver.

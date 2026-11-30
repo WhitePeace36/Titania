@@ -532,12 +532,453 @@ static void test_binary_type(void)
 }
 
 static volatile LONG kuser_stop;
+/* ---- GetTickCount(64), timeGetTime, QueryInterruptTime and the clocks in KUSER_SHARED_DATA ----
+ * GetTickCount, GetTickCount64 and timeGetTime are one millisecond counter read from the monotonic
+ * clock itself (src/kernel32.cpp): the clock QueryPerformanceCounter reads, so they cannot fall
+ * behind when the thread that refreshes the page is late. The page at 0x7FFE0000 (src/kuser.cpp:
+ * TickCount, InterruptTime, SystemTime) and QueryInterruptTime tick at the timer period and trail
+ * the functions by at most that. The period is 1 ms by default, on purpose finer than Windows,
+ * whose TickCount steps ~15.6 ms even under timeBeginPeriod(1) (only InterruptTime and timeGetTime
+ * get 1 ms there) and than Wine (16 ms plus every server wake-up).
+ * "kernelext.exe tick-coarse" runs under TITANIA_TICK_MS=15.625 (the page at Windows' period),
+ * "kernelext.exe tick-wrap" under TITANIA_TICK_START_MS: the tick count passes 2^32 ms in the test. */
+enum { TICK_DEFAULT, TICK_COARSE, TICK_WRAP };
+static UINT toggle_period = 1;
 static DWORD WINAPI period_toggler(void *p)   /* timeBeginPeriod/timeEndPeriod as fast as possible */
 {
     (void)p;
-    for (int i = 0; i < 20000 && !kuser_stop; i++) { timeBeginPeriod(1); timeEndPeriod(1); }
+    for (int i = 0; i < 20000 && !kuser_stop; i++) { timeBeginPeriod(toggle_period); timeEndPeriod(toggle_period); }
     kuser_stop = 1;
     return 0;
+}
+/* the page read as native code reads it: x64 loads LowPart and High1Time at once, x86 retries on High2Time */
+static ULONGLONG page_ksystem_time(unsigned off)
+{
+    const volatile BYTE *k = (const volatile BYTE *)0x7FFE0000;
+#ifdef _WIN64
+    return *(const volatile ULONGLONG *)(k + off);
+#else
+    const volatile ULONG *p = (const volatile ULONG *)(k + off); ULONG hi, lo;
+    do { hi = p[1]; lo = p[0]; } while (hi != p[2]);
+    return (ULONGLONG)hi << 32 | lo;
+#endif
+}
+static ULONGLONG page_tick(void) { return page_ksystem_time(0x320); }
+static ULONGLONG page_it(void) { return page_ksystem_time(0x008); }
+static ULONGLONG gtc64(void) { return GetTickCount64(); }
+static ULONGLONG gtc32(void) { return GetTickCount(); }
+static ULONGLONG tgt32(void) { return timeGetTime(); }
+static ULONGLONG qit_ms(void)
+{
+    static void (WINAPI *qit)(ULONGLONG *);
+    if (!qit) { HMODULE kb = GetModuleHandleA("kernelbase.dll"); if (!kb) kb = GetModuleHandleA("kernel32.dll"); qit = (void *)GetProcAddress(kb, "QueryInterruptTime"); }
+    ULONGLONG t; qit(&t); return t / 10000;
+}
+/* the largest step of a clock over n steps (each step: the first change after the previous one) */
+static ULONGLONG max_step(ULONGLONG (*clk)(void), int n, ULONGLONG *min_out)
+{
+    ULONGLONG t0 = clk(), t1, mx = 0, mn = ~0ull;
+    while ((t1 = clk()) == t0) {}   /* start on a step */
+    for (int i = 0; i < n; i++) {
+        t0 = t1;
+        while ((t1 = clk()) == t0) {}
+        ULONGLONG d = (DWORD)(t1 - t0);   /* DWORD: GetTickCount's wrap-around is one step, too */
+        if (d > mx) mx = d;
+        if (d < mn) mn = d;
+    }
+    if (min_out) *min_out = mn;
+    return mx;
+}
+/* A clock with fine steps: at least 45 of 50 consecutive steps are at most lim, in one of 10 tries.
+ * Long steps are this thread (or the updater) not running on a loaded machine; a clock with
+ * coarse steps has no short ones at all and fails every try. */
+static int steps_at_most(ULONGLONG (*clk)(void), ULONGLONG lim)
+{
+    for (int tries = 0; tries < 10; tries++) {
+        int longer = 0; ULONGLONG t0 = clk(), t1;
+        while ((t1 = clk()) == t0) {}   /* start on a step */
+        for (int i = 0; i < 50; i++) {
+            t0 = t1;
+            while ((t1 = clk()) == t0) {}
+            if ((DWORD)(t1 - t0) > lim) longer++;
+        }
+        if (longer <= 5) return 1;
+    }
+    return 0;
+}
+/* how far the page's TickCount is behind GetTickCount64, sampled for 60 ms: the largest lag, and
+ * whether the page was ever ahead (it never is: it holds an earlier reading of the same clock).
+ * The lag is measured against a GetTickCount64 read before the page read, so a preemption of this
+ * thread between the two cannot look like a late page. */
+static ULONGLONG page_lag(int *ahead)
+{
+    ULONGLONG start = GetTickCount64(), before = start, now, mx = 0;
+    do {
+        ULONGLONG p = page_tick(); now = GetTickCount64();
+        if (p > now) *ahead = 1;
+        if (before > p && before - p > mx) mx = before - p;
+        before = now;
+    } while (now - start < 60);
+    return mx;
+}
+static int file_text(const char *path, char *buf, int size)
+{
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    DWORD got, total = 0;
+    while (total < (DWORD)size - 1 && ReadFile(f, buf + total, size - 1 - total, &got, NULL) && got) total += got;
+    CloseHandle(f);
+    buf[total] = 0;
+    return (int)total;
+}
+/* nice (99: unknown), policy and EEVDF slice in ns (-1: the kernel does not show it) of a Linux thread */
+struct lsched { int nice, policy; long long slice; };
+static struct lsched linux_sched(DWORD tid)
+{
+    struct lsched s = { 99, -1, -1 };
+    char path[64], buf[8192];
+    snprintf(path, sizeof path, "/proc/self/task/%lu/stat", tid);
+    if (file_text(path, buf, sizeof buf) <= 0) return s;
+    char *p = strrchr(buf, ')');
+    if (!p) return s;
+    int field = 2;   /* fields from 3 (state) on; nice is 19, policy 41 */
+    for (char *t = strtok(p + 1, " "); t; t = strtok(NULL, " ")) {
+        field++;
+        if (field == 19) s.nice = atoi(t);
+        if (field == 41) { s.policy = atoi(t); break; }
+    }
+    snprintf(path, sizeof path, "/proc/self/task/%lu/sched", tid);
+    if (file_text(path, buf, sizeof buf) > 0 && (p = strstr(buf, "se.slice")) && (p = strchr(p, ':'))) s.slice = atoll(p + 1);
+    return s;
+}
+static DWORD kuser_updater_tid(void)   /* the thread named "tt-kuser" (0: none, ~0: several) */
+{
+    WIN32_FIND_DATAA fd; DWORD tid = 0;
+    HANDLE h = FindFirstFileA("/proc/self/task/*", &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        char path[64], comm[64];
+        if (fd.cFileName[0] < '0' || fd.cFileName[0] > '9') continue;
+        snprintf(path, sizeof path, "/proc/self/task/%s/comm", fd.cFileName);
+        if (file_text(path, comm, sizeof comm) > 0 && !strcmp(comm, "tt-kuser\n")) tid = tid ? ~0u : strtoul(fd.cFileName, NULL, 10);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return tid;
+}
+static DWORD WINAPI prio_thread(void *p)   /* a thread at THREAD_PRIORITY_IDLE (nice 19), then at HIGHEST; reports its nice values */
+{
+    int *out = p;
+    CHECK(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE));
+    out[0] = linux_sched(GetCurrentThreadId()).nice; out[1] = linux_sched(kuser_updater_tid()).nice;
+    CHECK(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
+    out[2] = linux_sched(GetCurrentThreadId()).nice; out[3] = linux_sched(kuser_updater_tid()).nice;
+    return 0;
+}
+/* the thread that refreshes the page must not wait behind the program's threads (src/kuser.cpp) */
+static void test_kuser_updater_sched(void)
+{
+    char buf[256]; int maj = 0, min = 0;
+    DWORD up = kuser_updater_tid();
+    CHECK(up && up != ~0u);
+    if (!up || up == ~0u) return;
+    struct lsched me = linux_sched(GetCurrentThreadId()), u = linux_sched(up);
+    CHECK(u.nice != 99 && u.nice <= me.nice);
+    /* bug: it ran with the default slice (~3 ms), so a waking updater queued behind busy threads. The
+     * shortest slice (0.1 ms) needs Linux 6.12 and the kernel's own fair scheduler (not sched_ext) */
+    int ext = file_text("/sys/kernel/sched_ext/state", buf, sizeof buf) > 0 && strncmp(buf, "disabled", 8);
+    if (file_text("/proc/sys/kernel/osrelease", buf, sizeof buf) > 0) sscanf(buf, "%d.%d", &maj, &min);
+    if (u.slice >= 0 && !ext && (maj > 6 || (maj == 6 && min >= 12)) && (u.policy == 0 || u.policy == 3 || u.policy == 5)) CHECK(u.slice == 100000);
+    else printf("note: updater slice not checked (kernel %d.%d, sched_ext %d, policy %d, slice %lld)\n", maj, min, ext, u.policy, u.slice);
+    /* it follows the most favourable nice a thread gets and never a less favourable one. Lowering
+     * nice needs RLIMIT_NICE: where the thread's own nice does not drop, the updater's need not */
+    int n[4] = { 99, 99, 99, 99 };
+    HANDLE t = CreateThread(NULL, 0, prio_thread, n, 0, NULL);
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); CloseHandle(t);
+    CHECK(n[0] == 19);                       /* raising nice always works */
+    CHECK(n[1] == u.nice);                   /* misuse of a kind: an idle thread does not drag the updater down */
+    CHECK(n[2] != 99 && n[3] <= n[2] && n[3] <= u.nice);
+    if (n[2] >= u.nice) printf("note: no permission to lower nice (thread %d, updater %d): following a favoured thread is not exercised\n", n[2], n[3]);
+    DWORD cls = GetPriorityClass(GetCurrentProcess());
+    CHECK(SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS));
+    struct lsched me2 = linux_sched(GetCurrentThreadId()), u2 = linux_sched(up);
+    CHECK(u2.nice <= me2.nice && u2.nice <= n[3]);
+    CHECK(SetPriorityClass(GetCurrentProcess(), cls));
+    struct lsched u3 = linux_sched(up);
+    CHECK(u3.nice == u2.nice);               /* not raised again */
+    CHECK(u3.slice == u.slice);              /* renicing keeps the slice */
+    CHECK(steps_at_most(page_tick, 2));      /* and it still ticks */
+}
+static void test_tick_count(int mode)
+{
+    const volatile BYTE *k = (const volatile BYTE *)0x7FFE0000;
+    int coarse = mode == TICK_COARSE;
+    HMODULE kb = GetModuleHandleA("kernelbase.dll"); if (!kb) kb = GetModuleHandleA("kernel32.dll");
+    void (WINAPI *QueryInterruptTime)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryInterruptTime");
+    void (WINAPI *QueryInterruptTimePrecise)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryInterruptTimePrecise");
+    DWORD (WINAPI *k32_timeGetTime)(void) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "timeGetTime");
+    CHECK(QueryInterruptTime && QueryInterruptTimePrecise);
+    if (!QueryInterruptTime || !QueryInterruptTimePrecise) return;
+    LARGE_INTEGER f, c0, c1; QueryPerformanceFrequency(&f);
+    CHECK(f.QuadPart == 10000000);
+
+    /* ---- GetTickCount, GetTickCount64, timeGetTime: one counter, never backwards ---- */
+    {
+        int mono = 1; ULONGLONG prev = GetTickCount64(), it_prev = 0, pt_prev = 0, pi_prev = 0; DWORD p32 = GetTickCount(), pg = timeGetTime();
+        for (int i = 0; i < 200000; i++) {
+            ULONGLONG t = GetTickCount64(), it; QueryInterruptTime(&it);
+            DWORD t32 = GetTickCount(), g = timeGetTime();
+            ULONGLONG pt = page_tick(), pi = page_it();
+            if (t < prev || it < it_prev || (LONG)(t32 - p32) < 0 || (LONG)(g - pg) < 0 || pt < pt_prev || pi < pi_prev) mono = 0;
+            prev = t; it_prev = it; p32 = t32; pg = g; pt_prev = pt; pi_prev = pi;
+        }
+        CHECK(mono);
+    }
+    /* GetTickCount is the low half of GetTickCount64 (it wraps every 49.7 days exactly when the low
+     * dword does) and timeGetTime is the same value: read between two 64-bit reads, each lies
+     * between their low halves, in call order. kernel32's timeGetTime export is winmm's. */
+    {
+        int between = 1;
+        for (int i = 0; i < 100000; i++) {
+            ULONGLONG a = GetTickCount64(); DWORD b = GetTickCount(), g = timeGetTime(), g2 = k32_timeGetTime ? k32_timeGetTime() : g; ULONGLONG c = GetTickCount64();
+            DWORD span = (DWORD)(c - a), db = b - (DWORD)a, dg = g - (DWORD)a, dg2 = g2 - (DWORD)a;
+            if (db > dg || dg > dg2 || dg2 > span) between = 0;
+        }
+        CHECK(between);
+    }
+    /* bug: GetTickCount(64) and timeGetTime returned the page's last tick, up to a period (and any
+     * delay of the updater thread) behind QueryPerformanceCounter. They read the same clock: a read
+     * between two QPC reads lies between them, to the millisecond. (Under TITANIA_TICK_START_MS the
+     * two differ by a constant.) */
+    {
+        int bracket = 1, have = 0; LONGLONG dmin = 0, dmax = 0;
+        for (int i = 0; i < 100000; i++) {
+            QueryPerformanceCounter(&c0); ULONGLONG t = GetTickCount64(); DWORD g = timeGetTime(); QueryPerformanceCounter(&c1);
+            LONGLONG lo = c0.QuadPart / 10000, hi = c1.QuadPart / 10000;
+            if (mode != TICK_WRAP) { if ((LONGLONG)t < lo || (LONGLONG)t > hi || (DWORD)(g - (DWORD)t) > (DWORD)(hi - (LONGLONG)t)) bracket = 0; }
+            else {   /* t - lo is D or D + 1 (the offset need not be whole milliseconds) */
+                LONGLONG d = (LONGLONG)t - lo;
+                if (hi == lo) { if (!have || d < dmin) dmin = d; if (!have || d > dmax) dmax = d; have = 1; }
+            }
+        }
+        if (mode == TICK_WRAP) bracket = have && dmax - dmin <= 1;
+        CHECK(bracket);
+    }
+    /* 1 ms steps whatever the timer period is (also under TITANIA_TICK_MS=15.625).
+     * bug: 15.6 ms steps without timeBeginPeriod: 4Classic TClient moves its camera by GetTickCount
+     * deltas and panned in 64 Hz steps at 200 fps */
+    CHECK(steps_at_most(gtc64, 2));
+    CHECK(steps_at_most(gtc32, 2));
+    CHECK(steps_at_most(tgt32, 2));
+    /* a 100 ms sleep moves the tick count by the same time as QPC */
+    QueryPerformanceCounter(&c0); ULONGLONG a = GetTickCount64();
+    Sleep(100);
+    ULONGLONG b = GetTickCount64(); QueryPerformanceCounter(&c1);
+    LONGLONG qms = (c1.QuadPart - c0.QuadPart) / 10000;
+    CHECK((LONGLONG)(b - a) >= 99 && (LONGLONG)(b - a) <= qms + 1);
+    /* message times are on the same clock (GetMessageTime, MSG.time) */
+    {
+        MSG m; memset(&m, 0, sizeof m);
+        PeekMessageA(&m, NULL, WM_USER, WM_USER, PM_NOREMOVE);   /* make the queue */
+        DWORD t0 = GetTickCount();
+        CHECK(PostThreadMessageA(GetCurrentThreadId(), WM_USER + 77, 1, 2));
+        DWORD t1 = GetTickCount();
+        CHECK(PeekMessageA(&m, NULL, WM_USER + 77, WM_USER + 77, PM_REMOVE) && m.message == WM_USER + 77);
+        CHECK(m.time - t0 <= t1 - t0);
+        CHECK((DWORD)GetMessageTime() == m.time);
+    }
+
+    /* ---- the page: an earlier reading of the same clock ---- */
+    /* never ahead of the functions; behind by at most the period (retries: a late updater under load) */
+    {
+        int ahead = 0, ok = 0; ULONGLONG lag = 0, best = ~0ull;
+        for (int tries = 0; tries < 10 && !ok; tries++) { lag = page_lag(&ahead); if (lag < best) best = lag; ok = lag <= (coarse ? 40u : 2u); }
+        if (!ok) printf("page TickCount lags GetTickCount64 by %llu ms at best\n", best);
+        CHECK(ok && !ahead);
+        if (coarse) CHECK(lag >= 10);   /* TITANIA_TICK_MS=15.625 is the page's period only */
+    }
+    /* TickCount.High1Time/High2Time and TickCountLowDeprecated (0x000) hold the same count */
+    {
+        int high_ok = 1, low_ok = 1;
+        for (int i = 0; i < 100000; i++) {
+            ULONGLONG p0 = page_tick(); ULONG hi = *(const volatile ULONG *)(k + 0x324), low = *(const volatile ULONG *)k; ULONGLONG d = GetTickCount64();
+            if ((p0 >> 32) > hi || hi > (d >> 32)) high_ok = 0;
+            if ((LONG)(low - (DWORD)p0) < -1 || (DWORD)d - low > (DWORD)(d - p0) + 1) low_ok = 0;
+        }
+        CHECK(high_ok && low_ok);
+    }
+    /* QueryInterruptTime and QueryUnbiasedInterruptTime return the page's InterruptTime, which is
+     * the tick count's clock in 100 ns: behind the precise clock by at most a period */
+    {
+        ULONGLONG p0 = page_it(), it, ub = 0; QueryInterruptTime(&it); ULONGLONG p1 = page_it();
+        CHECK(p0 <= it && it <= p1);
+        CHECK(QueryUnbiasedInterruptTime(&ub) && ub >= it && ub - it < 400000);
+        SetLastError(0xdeadbeef);
+        CHECK(!QueryUnbiasedInterruptTime(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        int ok = 0;
+        for (int tries = 0; tries < 10 && !ok; tries++) {
+            ULONGLONG pt = page_tick(), pi = page_it(), pt2 = page_tick();
+            ok = pi / 10000 >= pt && pi / 10000 <= pt2;   /* one update writes both */
+            if (!ok) Sleep(1);
+        }
+        CHECK(ok);
+        if (mode != TICK_WRAP) {
+            ok = 0;
+            for (int tries = 0; tries < 10 && !ok; tries++) {
+                QueryInterruptTime(&it); QueryPerformanceCounter(&c1);
+                ok = it <= (ULONGLONG)c1.QuadPart && (ULONGLONG)c1.QuadPart - it < (coarse ? 400000u : 30000u);
+                if (!ok) Sleep(1);
+            }
+            CHECK(ok);
+            ULONGLONG itp; QueryInterruptTimePrecise(&itp); QueryInterruptTime(&it);
+            CHECK(it <= itp + 10000);
+        }
+        /* SystemTime (0x014): the wall clock at the last tick */
+        ok = 0;
+        for (int tries = 0; tries < 10 && !ok; tries++) {
+            FILETIME ft; ULONGLONG ps = page_ksystem_time(0x014); GetSystemTimeAsFileTime(&ft);
+            ULONGLONG now = (ULONGLONG)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
+            ok = ps <= now && now - ps < (coarse ? 400000u : 30000u);
+            if (!ok) Sleep(1);
+        }
+        CHECK(ok);
+    }
+    /* bug: a KSYSTEM_TIME was written LowPart first, High1Time second: x64 code that loads both at
+     * once could see the new LowPart with the old High1Time. The three fields agree whenever no
+     * write is under way, and a single 64-bit load never goes backwards (the loop above; the carry
+     * out of LowPart itself is reached in the tick-wrap run). */
+    {
+        int settled = 0;
+        for (int i = 0; i < 100000; i++) {
+            const volatile ULONG *p = (const volatile ULONG *)(k + 0x008), *q = (const volatile ULONG *)(k + 0x320), *r = (const volatile ULONG *)(k + 0x014);
+            if (p[1] == p[2] && q[1] == q[2] && r[1] == r[2]) settled++;
+        }
+        CHECK(settled > 90000);
+    }
+
+    /* ---- the timer period drives the page ---- */
+    if (!coarse) {
+        CHECK(steps_at_most(page_tick, 2));
+        CHECK(steps_at_most(qit_ms, 2));
+        /* a coarser request than the default changes nothing: timeBeginPeriod(15) and
+         * NtSetTimerResolution(15.625 ms) keep 1 ms steps */
+        CHECK(timeBeginPeriod(15) == TIMERR_NOERROR);
+        CHECK(steps_at_most(page_tick, 2));
+        CHECK(timeEndPeriod(15) == TIMERR_NOERROR);
+        LONG (WINAPI *NtSetTimerResolution)(ULONG, BOOLEAN, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetTimerResolution");
+        ULONG cur = 0;
+        CHECK(NtSetTimerResolution && NtSetTimerResolution(156250, TRUE, &cur) == 0);
+        CHECK(steps_at_most(page_tick, 2));
+        CHECK(NtSetTimerResolution && NtSetTimerResolution(0, FALSE, &cur) == 0);
+        /* dropping a request that was never made fails and keeps the default */
+        CHECK(timeEndPeriod(1) == TIMERR_NOCANDO && timeEndPeriod(0) == TIMERR_NOCANDO && timeBeginPeriod(0) == TIMERR_NOCANDO);
+        CHECK(steps_at_most(page_tick, 2));
+    } else {
+        /* TITANIA_TICK_MS=15.625: Windows' period while nobody holds timeBeginPeriod */
+        ULONGLONG mn = 0, mx = max_step(page_tick, 10, &mn);
+        CHECK(mn >= 10 && mx <= 40);
+        mx = max_step(qit_ms, 10, &mn);
+        CHECK(mn >= 10 && mx <= 40);
+    }
+    /* timeBeginPeriod(1): 1 ms steps in the page */
+    CHECK(timeBeginPeriod(1) == TIMERR_NOERROR);
+    Sleep(5);
+    CHECK(steps_at_most(page_tick, 3));
+    CHECK(steps_at_most(qit_ms, 3));
+    CHECK(steps_at_most(gtc64, 2));
+    CHECK(timeEndPeriod(1) == TIMERR_NOERROR);
+    if (coarse) {   /* timeEndPeriod brings the coarse tick back; the functions keep 1 ms */
+        Sleep(40);
+        ULONGLONG mn = 0; max_step(page_tick, 5, &mn);
+        CHECK(mn >= 10);
+        CHECK(steps_at_most(gtc64, 2));
+        CHECK(steps_at_most(tgt32, 2));
+    }
+    /* bug: timeBeginPeriod/timeEndPeriod refreshed the page from the calling thread while the
+     * updater thread (woken by the change) refreshed it too: the two writers interleaved, so the
+     * interrupt time and tick count could step backwards. Period toggles racing the readers must
+     * not coarsen the page's steps either (timeBeginPeriod(15): coarser than the default,
+     * timeBeginPeriod(1): the default); a few long steps are the scheduler under load, a coarsened
+     * page has them all the time. */
+    for (int round = 0; round < 2; round++) {
+        toggle_period = round ? 15 : 1;
+        kuser_stop = 0;
+        HANDLE toggler = CreateThread(NULL, 0, period_toggler, NULL, 0, NULL);
+        int back = 0, ahead = 0, steps = 0, big = 0; ULONGLONG pit = 0, ptc = 0, step = 0, last_change = 0, papi = 0;
+        for (int i = 0; i < 3000000 && !kuser_stop; i++) {
+            ULONGLONG it2; QueryInterruptTime(&it2); ULONGLONG tc2 = page_tick(); ULONGLONG api = GetTickCount64();
+            if (it2 < pit || tc2 < ptc || api < papi) back++;
+            if (tc2 > api) ahead++;
+            if (ptc && tc2 != ptc) {
+                if (last_change) { ULONGLONG d = tc2 - last_change; steps++; if (d > (coarse ? 40u : 8u)) big++; if (d > step) step = d; }
+                last_change = tc2;
+            }
+            pit = it2; ptc = tc2; papi = api;
+        }
+        kuser_stop = 1;
+        WaitForSingleObject(toggler, 10000); CloseHandle(toggler);
+        if (back || ahead) printf("kuser clocks stepped back %d times, ahead of GetTickCount64 %d times (period %u)\n", back, ahead, toggle_period);
+        CHECK(back == 0 && ahead == 0);
+        if (big) printf("note: %d of %d page steps were long (longest %llu ms) while toggling timeBeginPeriod(%u)\n", big, steps, step, toggle_period);
+        CHECK(big <= 3 + steps / 20);
+    }
+    if (mode == TICK_DEFAULT) test_kuser_updater_sched();
+}
+/* tests/run_tests.sh: "kernelext.exe tick-child <lo> <hi>" checks that GetTickCount64 is in [lo, hi]
+ * (hi 0: equal to QPC in ms, no TITANIA_TICK_START_MS in effect); exit code 0 if so. The runner
+ * starts it with valid and invalid values of the knob. */
+static int tick_child(const char *lo_s, const char *hi_s)
+{
+    ULONGLONG lo = _strtoui64(lo_s, NULL, 10), hi = _strtoui64(hi_s, NULL, 10);
+    LARGE_INTEGER c0, c1; QueryPerformanceCounter(&c0); ULONGLONG t = GetTickCount64(); QueryPerformanceCounter(&c1);
+    if (!hi) return (LONGLONG)t >= c0.QuadPart / 10000 && (LONGLONG)t <= c1.QuadPart / 10000 ? 0 : 3;
+    return t >= lo && t <= hi ? 0 : 4;
+}
+/* TITANIA_TICK_START_MS = 2^32 - 5000: GetTickCount and timeGetTime wrap to 0 five seconds into the
+ * process while GetTickCount64 carries into its high half; the page's TickCount and InterruptTime
+ * (10000 * 2^32 at that instant: the carry out of its LowPart) follow */
+static void test_tick_wrap(void)
+{
+    const volatile BYTE *k = (const volatile BYTE *)0x7FFE0000;
+    const ULONGLONG wrap = 1ull << 32;
+    ULONGLONG t = GetTickCount64();
+    CHECK(t >= wrap - 5000 && t < wrap);   /* the knob works and the process started less than 5 s ago */
+    if (t < wrap - 5000 || t >= wrap) return;
+    CHECK(GetTickCount() >= 0xFFFFEC78u && timeGetTime() >= 0xFFFFEC78u);
+    CHECK(*(const volatile ULONG *)(k + 0x324) == 0 && *(const volatile ULONG *)(k + 0x328) == 0);
+    CHECK(page_it() < 10000 * wrap && page_it() >= 10000 * (wrap - 5000));
+    DWORD start32 = GetTickCount(), startg = timeGetTime(); ULONGLONG start64 = GetTickCount64();
+    MSG m; PeekMessageA(&m, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+    CHECK(PostThreadMessageA(GetCurrentThreadId(), WM_USER + 78, 0, 0));   /* posted before the wrap, read after it */
+    /* across the wrap: every clock keeps moving forwards (DWORD arithmetic for the 32-bit ones), the
+     * 32-bit values stay the low half, the page never leads and its single-load readers see no
+     * torn value (a torn InterruptTime or TickCount would be 2^32 too small) */
+    int ok32 = 1, okpage = 1, sleeps = 0;
+    ULONGLONG prev = t, ppt = page_tick(), ppi = page_it(); DWORD p32 = GetTickCount(), pg = timeGetTime();
+    while (prev < wrap + 300) {
+        ULONGLONG a = GetTickCount64(); DWORD b = GetTickCount(), g = timeGetTime(); ULONGLONG c = GetTickCount64();
+        ULONGLONG pt = page_tick(), pi = page_it(); ULONGLONG d = GetTickCount64();
+        if (a < prev || (DWORD)(b - (DWORD)a) > (DWORD)(c - a) || (DWORD)(g - (DWORD)a) > (DWORD)(c - a) || (LONG)(b - p32) < 0 || (LONG)(g - pg) < 0) ok32 = 0;
+        if (pt < ppt || pi < ppi || pt > d || pi / 10000 > d || d - pt > 1000) okpage = 0;
+        prev = a; p32 = b; pg = g; ppt = pt; ppi = pi;
+        if (a < wrap - 50 || a > wrap + 50) { Sleep(1); sleeps++; }   /* spin through the wrap itself */
+    }
+    CHECK(ok32 && okpage);
+    CHECK(GetTickCount64() >> 32 == 1 && GetTickCount() < 60000 && timeGetTime() < 60000);
+    /* elapsed time by unsigned subtraction, as programs compute it, is right across the wrap */
+    { DWORD e32 = GetTickCount() - start32, eg = timeGetTime() - startg; ULONGLONG e64 = GetTickCount64() - start64;
+      CHECK(e32 <= e64 && e64 - e32 <= 1 && eg <= e64 && e64 - eg <= 1 && e64 < 60000); }
+    int ok = 0;
+    for (int tries = 0; tries < 10 && !ok; tries++) {
+        ok = *(const volatile ULONG *)(k + 0x324) == 1 && *(const volatile ULONG *)(k + 0x328) == 1 && *(const volatile ULONG *)k < 60000
+          && *(const volatile ULONG *)(k + 0x00C) == 10000 && *(const volatile ULONG *)(k + 0x010) == 10000;   /* InterruptTime.High1Time/High2Time */
+        if (!ok) Sleep(1);
+    }
+    CHECK(ok);
+    CHECK(page_tick() >= wrap && page_it() >= 10000 * wrap);
+    CHECK(PeekMessageA(&m, NULL, WM_USER + 78, WM_USER + 78, PM_REMOVE) && m.time >= 0xFFFFEC78u);
+    CHECK(PostThreadMessageA(GetCurrentThreadId(), WM_USER + 79, 0, 0));
+    CHECK(PeekMessageA(&m, NULL, WM_USER + 79, WM_USER + 79, PM_REMOVE) && m.time < 60000 && GetTickCount() - m.time < 1000);
+    test_tick_count(TICK_WRAP);   /* everything else holds with the high half in use */
 }
 
 
@@ -799,6 +1240,11 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_LOCALE=de-DE kernelext.exe nls-de */
     if (argc > 1 && !strcmp(argv[1], "nls-de")) return nls_german_user();
+    /* tests/run_tests.sh: TITANIA_TICK_MS=15.625 kernelext.exe tick-coarse */
+    if (argc > 1 && !strcmp(argv[1], "tick-coarse")) { test_tick_count(TICK_COARSE); if (!fails) printf("KERNELEXT TICK COARSE OK\n"); return fails; }
+    /* tests/run_tests.sh: TITANIA_TICK_START_MS=4294962296 kernelext.exe tick-wrap; first, before 5 s have passed */
+    if (argc > 1 && !strcmp(argv[1], "tick-wrap")) { test_tick_wrap(); if (!fails) printf("KERNELEXT TICK WRAP OK\n"); return fails; }
+    if (argc > 3 && !strcmp(argv[1], "tick-child")) return tick_child(argv[2], argv[3]);
     /* one process heap: CRT, HeapAlloc, LocalAlloc and CoTaskMemAlloc memory can be mixed */
     void *p = HeapAlloc(GetProcessHeap(), 0, 100); free(p);
     p = malloc(77); CHECK(HeapSize(GetProcessHeap(), 0, p) == 77 && _msize(p) == 77); CHECK(HeapFree(GetProcessHeap(), 0, p));
@@ -1065,74 +1511,7 @@ int main(int argc, char **argv)
         CHECK(timeEndPeriod(1) == TIMERR_NOERROR && timeEndPeriod(1) == TIMERR_NOCANDO);
     }
 
-    /* tick count and interrupt time come from KUSER_SHARED_DATA, as on Windows: the page's value,
-     * monotonic, at most one timer period (15.625 ms, 1 ms under timeBeginPeriod(1)) behind */
-    {
-        const volatile BYTE *k = (const volatile BYTE *)0x7FFE0000;
-        HMODULE kb = GetModuleHandleA("kernelbase.dll"); if (!kb) kb = GetModuleHandleA("kernel32.dll");
-        void (WINAPI *QueryInterruptTime)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryInterruptTime");
-        void (WINAPI *QueryInterruptTimePrecise)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryInterruptTimePrecise");
-        CHECK(QueryInterruptTime && QueryInterruptTimePrecise);
-        LARGE_INTEGER f, c0, c1; QueryPerformanceFrequency(&f);
-        ULONGLONG tc = GetTickCount64(), tq = *(const volatile ULONGLONG *)(k + 0x320);
-        CHECK(tc == tq || tc == tq - 1 || tc == tq + 1);                         /* the page itself */
-        CHECK((DWORD)tc == GetTickCount() || (DWORD)tc + 1 == GetTickCount() || (DWORD)tc + 16 >= GetTickCount());
-        int mono = 1; ULONGLONG prev = GetTickCount64(), it_prev = 0;
-        for (int i = 0; i < 200000; i++) {
-            ULONGLONG t = GetTickCount64(), it; QueryInterruptTime(&it);
-            if (t < prev || it < it_prev) mono = 0;
-            prev = t; it_prev = it;
-        }
-        CHECK(mono);
-        /* behind the precise clock by at most a period (plus scheduling slack) */
-        ULONGLONG itp; QueryInterruptTimePrecise(&itp);
-        ULONGLONG it; QueryInterruptTime(&it);
-        CHECK(it <= itp + 10000 && itp - it < 200000 + 160000);
-        ULONGLONG ub = 0;
-        CHECK(QueryUnbiasedInterruptTime(&ub) && ub >= it && ub - it < 400000);
-        SetLastError(0xdeadbeef);
-        CHECK(!QueryUnbiasedInterruptTime(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
-        /* a 100 ms sleep moves the tick count by 100 ms give or take one period */
-        QueryPerformanceCounter(&c0); ULONGLONG a = GetTickCount64();
-        Sleep(100);
-        QueryPerformanceCounter(&c1); ULONGLONG b = GetTickCount64();
-        LONGLONG qms = (c1.QuadPart - c0.QuadPart) * 1000 / f.QuadPart;
-        CHECK((LONGLONG)(b - a) > qms - 20 && (LONGLONG)(b - a) < qms + 20);
-        /* timeBeginPeriod(1): 1 ms steps for GetTickCount and timeGetTime, both close to QPC */
-        CHECK(timeBeginPeriod(1) == TIMERR_NOERROR);
-        Sleep(5);
-        int steps_ok = 1, close_ok = 1;
-        for (int i = 0; i < 20; i++) {
-            ULONGLONG t0 = GetTickCount64(), t1;
-            while ((t1 = GetTickCount64()) == t0) {}
-            if (t1 - t0 > 3) steps_ok = 0;
-            LARGE_INTEGER q; QueryPerformanceCounter(&q);
-            LONGLONG qms2 = q.QuadPart * 1000 / f.QuadPart;   /* QPC and the tick count share a time base */
-            DWORD tg = timeGetTime();
-            if (qms2 - (LONGLONG)t1 > 3 || (LONGLONG)t1 - qms2 > 1 || (LONG)((DWORD)qms2 - tg) > 3 || (LONG)(tg - (DWORD)qms2) > 1) close_ok = 0;
-        }
-        CHECK(steps_ok && close_ok);
-        CHECK(timeEndPeriod(1) == TIMERR_NOERROR);
-        /* without it timeGetTime stays precise (1 ms) */
-        DWORD g0 = timeGetTime(), g1;
-        while ((g1 = timeGetTime()) == g0) {}
-        CHECK(g1 - g0 <= 2);
-        /* bug: timeBeginPeriod/timeEndPeriod refreshed the page from the calling thread while the
-         * updater thread (woken by the change) refreshed it too: the two writers interleaved, so the
-         * interrupt time and tick count could step backwards */
-        kuser_stop = 0;
-        HANDLE toggler = CreateThread(NULL, 0, period_toggler, NULL, 0, NULL);
-        int back = 0; ULONGLONG pit = 0, ptc = 0;
-        for (int i = 0; i < 3000000 && !kuser_stop; i++) {
-            ULONGLONG it2; QueryInterruptTime(&it2); ULONGLONG tc2 = GetTickCount64();
-            if (it2 < pit || tc2 < ptc) back++;
-            pit = it2; ptc = tc2;
-        }
-        kuser_stop = 1;
-        WaitForSingleObject(toggler, 10000); CloseHandle(toggler);
-        if (back) printf("kuser clocks stepped back %d times\n", back);
-        CHECK(back == 0);
-    }
+    test_tick_count(TICK_DEFAULT);
 
     /* invalid frees fail instead of killing the process (Unity frees CommandLineToArgvW's argv + 1) */
     {

@@ -621,26 +621,17 @@ static uint64_t now_filetime(void)
 }
 static WINAPI BOOL tt_QueryPerformanceCounter(LONGLONG *c) { *c = (LONGLONG)tt_monotonic_100ns(); return TRUE; }
 static WINAPI BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; return TRUE; }
-/* GetTickCount advances at the clock tick on Windows too (15.6 ms, 1 ms with timeBeginPeriod), so
- * the coarse clock is the honest source: a vDSO read of the last tick, ~4x cheaper than a
- * clocksource read. timeGetTime keeps the precise clock (1 ms even on HZ=250 kernels). */
-static uint64_t tick_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
-/* Like Windows, GetTickCount reads KUSER_SHARED_DATA, which the updater thread refreshes at the
- * timer resolution (kuser.cpp): one load, no call. The coarse clock is the fallback when the page
- * could not be mapped. */
-static __attribute__((noinline, cold)) uint64_t tick_ms_slow(void) { return tick_ms(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_ms_slow(void) { return tick_ms_slow(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_monotonic_100ns(void) { return tt_monotonic_100ns(); }
-static inline uint64_t tick64(void) { return __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_tick_ms() : ms_tick_ms_slow(); }
-static WINAPI DWORD tt_GetTickCount(void) { return (DWORD)tick64(); }
-static WINAPI ULONGLONG tt_GetTickCount64(void) { return tick64(); }
-/* timeGetTime: the precise clock, except while timeBeginPeriod(1) has the page ticking every ms
- * (then the page holds the same millisecond, minus at most the wake-up latency) */
-static WINAPI DWORD tt_timeGetTime(void)
-{
-    if (__builtin_expect(tt_kuser_mapped && tt_kuser_period_us <= 1000, 1)) return (DWORD)(tt_kuser_interrupt_time() / 10000);
-    return (DWORD)(ms_monotonic_100ns() / 10000);
-}
+/* GetTickCount, GetTickCount64 and timeGetTime read the monotonic clock through the vDSO (tt_tick_ms:
+ * the precise clock, not CLOCK_MONOTONIC_COARSE, which steps at the kernel's HZ). Windows reads
+ * KUSER_SHARED_DATA here; our page (kuser.cpp) is filled from the same clock by a thread, and a busy
+ * game can delay a thread: a frame loop that moves its camera by GetTickCount deltas must not stutter
+ * because the updater was late. The page serves code that reads 0x7FFE0000 itself; it trails these
+ * functions by at most its period (1 ms) plus the updater's wake-up latency. All three are the same
+ * millisecond counter, so GetTickCount() == (DWORD)GetTickCount64() == timeGetTime() at one instant. */
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_monotonic_100ns(void) { return tt_tick_100ns(); }
+static WINAPI DWORD tt_GetTickCount(void) { return (DWORD)tt_tick_ms(); }
+static WINAPI ULONGLONG tt_GetTickCount64(void) { return tt_tick_ms(); }
+static WINAPI DWORD tt_timeGetTime(void) { return (DWORD)tt_tick_ms(); }
 static WINAPI void tt_GetSystemTimeAsFileTime(FILETIME *ft) { uint64_t t = now_filetime(); ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32); }
 static WINAPI void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft) { tt_GetSystemTimeAsFileTime(ft); }
 /* the interrupt time at the clock tick, as on Windows (the *Precise variants read the clock) */

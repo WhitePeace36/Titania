@@ -9,13 +9,28 @@
  *  - A memfd is mapped twice: read-only at 0x7FFE0000 for the application, read-write for
  *    the updater, so a stray write faults as on Windows.
  *  - A native updater thread refreshes the clocks at the timer resolution, as the Windows
- *    clock interrupt does: 15.625 ms by default, down to 1 ms while timeBeginPeriod(1) is
- *    active. It sleeps until absolute deadlines on the period grid (no drift from wake-up
- *    latency) with 1 us timer slack. GetTickCount(64), QueryInterruptTime and
- *    QueryUnbiasedInterruptTime read the page, like Windows (a load instead of a vDSO call
- *    through an ms_abi -> SysV transition); timeGetTime does too while the period is 1 ms.
- *  - KSYSTEM_TIME values are written in Windows' order (High2Time, LowPart, High1Time);
- *    readers retry until High1Time == High2Time.
+ *    clock interrupt does. The default is 1 ms, deliberately finer than Windows: there the page's
+ *    TickCount (and so GetTickCount) steps by ~15.6 ms even under timeBeginPeriod(1), which only
+ *    makes InterruptTime and timeGetTime 1 ms; Wine's wineserver refreshes TickCount on a 16 ms
+ *    timeout and at every server wake-up. A game that moves objects by tick deltas then pans in
+ *    64 Hz steps at 200 fps. No program can depend on the tick being coarse (Windows only bounds
+ *    the resolution from above), so the finer tick is harmless and smoother.
+ *    TITANIA_TICK_MS=15.625 (1..15.625) sets the period Windows has;
+ *    timeBeginPeriod/NtSetTimerResolution can only make it finer than the default. Cost at 1 ms:
+ *    ~4 us of CPU per wake-up, 0.4% of one core per process. The thread sleeps until absolute
+ *    deadlines on the period grid (no drift from wake-up latency) with 1 us timer slack.
+ *  - The page serves code that reads 0x7FFE0000 itself, and QueryInterruptTime and
+ *    QueryUnbiasedInterruptTime. GetTickCount(64) and timeGetTime do not depend on the updater
+ *    being scheduled: they read CLOCK_MONOTONIC through the vDSO (tt_tick_ms), the clock the
+ *    page is filled from, so the page trails them by at most one period plus the updater's
+ *    wake-up latency and never leads them.
+ *  - The updater must not starve behind the game's threads: it asks for the shortest EEVDF slice
+ *    (0.1 ms: an early deadline at each wake-up, it runs for microseconds) and follows the most
+ *    favourable nice value SetPriorityClass/SetThreadPriority gave any thread
+ *    (tt_kuser_follow_nice). Both are best effort and need no privilege.
+ *  - KSYSTEM_TIME values are written High2Time first, then LowPart and High1Time (one 64-bit
+ *    store); readers retry until High1Time == High2Time, and a native 64-bit load of the first
+ *    two fields is never torn.
  *  - TickCountMultiplier is 1 << 24, so TickCountQuad is in milliseconds (as Wine does).
  *  - QPC bypass is off: QPC callers go through QueryPerformanceCounter (10 MHz).
  */
@@ -24,26 +39,34 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
+#include <sys/resource.h>
 #include <linux/futex.h>
+#include <errno.h>
 #include <time.h>
 #include <unistd.h>
 
 static const uintptr_t KUSER = 0x7FFE0000;
 static uint8_t *rw;                              /* writable alias of the page */
 bool tt_kuser_mapped;                            /* the page is at 0x7FFE0000 and kept current */
-volatile uint32_t tt_kuser_period_us = 15625;   /* timer resolution */
-#define period_us tt_kuser_period_us
+static volatile uint32_t period_us = 15625;     /* timer resolution */
+/* TITANIA_TICK_START_MS (tests only): what the tick count is at process start, to reach the 2^32 ms
+ * wrap-around without 49.7 days of uptime. Shifts GetTickCount(64), timeGetTime, message times and
+ * the page's TickCount and InterruptTime together; QueryPerformanceCounter is not shifted. */
+uint64_t tt_tick_offset_100ns;
+static uint32_t default_us = 1000;              /* the period while nobody asks for a finer one */
 static uint32_t period_wake;                    /* futex: the period changed */
 
 template <typename T> static void put(size_t off, T v) { memcpy(rw + off, &v, sizeof v); }
-static void ks_write(size_t off, uint64_t v)    /* KSYSTEM_TIME { LowPart, High1Time, High2Time } */
+/* KSYSTEM_TIME { LowPart, High1Time, High2Time }: High2Time, then LowPart and High1Time in one 64-bit
+ * store. A reader using the retry protocol sees High1Time != High2Time while a write is under way; a
+ * native reader that loads the first eight bytes at once (x64 code does, for InterruptTime, SystemTime
+ * and TickCountQuad) gets the old or the new value, never the new LowPart with the old High1Time, which
+ * at the carry out of LowPart would be 2^32 too small. */
+static void ks_write(size_t off, uint64_t v)
 {
     volatile uint32_t *k = (volatile uint32_t *)(rw + off);
     k[2] = (uint32_t)(v >> 32);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    k[0] = (uint32_t)v;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    k[1] = (uint32_t)(v >> 32);
+    __atomic_store_n((uint64_t *)(rw + off), v, __ATOMIC_RELEASE);
 }
 
 static uint64_t filetime_now(void)
@@ -54,29 +77,68 @@ static uint64_t filetime_now(void)
 /* two writers (the updater, a timeBeginPeriod caller): the clocks are read and written under one lock,
  * so the page never steps backwards and a KSYSTEM_TIME is never a mix of two writes */
 static pthread_mutex_t update_lock = PTHREAD_MUTEX_INITIALIZER;
-static void update_clocks(bool tz)
+static uint64_t tz_updated;                     /* InterruptTime of the last TimeZoneBias refresh */
+static void update_clocks(void)
 {
     tt::ScopedLock l(update_lock);
-    uint64_t it = tt_monotonic_100ns();
+    uint64_t it = tt_tick_100ns();
+    bool tz = !tz_updated || it - tz_updated >= 10000000;   /* once a second, whatever the period */
     ks_write(0x008, it);                            /* InterruptTime */
     ks_write(0x014, filetime_now());                /* SystemTime */
     uint64_t ms = it / 10000;
     put<uint32_t>(0x000, (uint32_t)ms);             /* TickCountLowDeprecated */
-    volatile uint32_t *tc = (volatile uint32_t *)(rw + 0x320);   /* TickCount / TickCountQuad */
-    tc[2] = (uint32_t)(ms >> 32);
-    __atomic_store_n((uint64_t *)(rw + 0x320), ms, __ATOMIC_RELEASE);
-    (void)tc;
+    ks_write(0x320, ms);                            /* TickCount / TickCountQuad */
     if (tz) {
         time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
         ks_write(0x020, (uint64_t)(-(int64_t)lt.tm_gmtoff * 10000000));   /* TimeZoneBias: UTC - local */
+        tz_updated = it;
     }
+}
+
+/* ---- the updater's scheduling. It is a plain SCHED_OTHER thread that runs for microseconds per tick.
+ * Two things keep it from waiting behind the program's busy threads, both without privileges:
+ *  - the shortest slice EEVDF accepts (sched_setattr's sched_runtime, Linux 6.12+): a waking thread
+ *    with a short slice gets an early virtual deadline and preempts longer-slice threads. Older
+ *    kernels and sched_ext schedulers ignore the field.
+ *  - a nice value never less favourable than the most favourable one a Windows thread was given.
+ *    Lowering nice needs RLIMIT_NICE or CAP_SYS_NICE; a thread of this process that got the value
+ *    proves the updater may have it too. It is not raised again: the thread costs next to nothing. */
+struct sched_attr_ { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t runtime, deadline, period; };
+static pthread_mutex_t sched_lock = PTHREAD_MUTEX_INITIALIZER;
+static pid_t updater_tid;                       /* under sched_lock */
+static int updater_nice = 20;                   /* the most favourable nice seen (20: none yet), under sched_lock */
+static void updater_sched_locked(void)
+{
+    if (!updater_tid) return;
+    sched_attr_ a = {};
+    if (syscall(SYS_sched_getattr, updater_tid, &a, sizeof a, 0)) return;
+    if (a.policy != 0 /* SCHED_OTHER */ && a.policy != 3 /* SCHED_BATCH */ && a.policy != 5 /* SCHED_IDLE */) return;   /* inherited realtime: nothing to gain */
+    int cur = a.nice, want = updater_nice < cur ? updater_nice : cur;
+    a.size = sizeof a; a.nice = want; a.runtime = 100000;   /* 0.1 ms, the shortest slice; the policy stays (leaving SCHED_IDLE needs privileges) */
+    if (syscall(SYS_sched_setattr, updater_tid, &a, 0) && want < cur) {
+        a.nice = cur;                                        /* that nice came from a broker: we may not take it, keep the slice */
+        syscall(SYS_sched_setattr, updater_tid, &a, 0);
+    }
+}
+/* a thread of this process now runs at the nice value its Windows priority maps to (process.cpp) */
+void tt_kuser_follow_nice(pid_t tid)
+{
+    if (!rw) return;
+    errno = 0;
+    int n = getpriority(PRIO_PROCESS, (id_t)tid);
+    if (n == -1 && errno) return;
+    if (n >= __atomic_load_n(&updater_nice, __ATOMIC_RELAXED)) return;   /* the common case: no lock, no change */
+    tt::ScopedLock l(sched_lock);
+    if (n >= updater_nice) return;
+    __atomic_store_n(&updater_nice, n, __ATOMIC_RELAXED);
+    updater_sched_locked();
 }
 
 static void *updater(void *)
 {
     pthread_setname_np(pthread_self(), "tt-kuser");
     prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
-    unsigned n = 0;
+    { tt::ScopedLock l(sched_lock); updater_tid = (pid_t)syscall(SYS_gettid); updater_sched_locked(); }
     for (;;) {
         uint32_t seen = __atomic_load_n(&period_wake, __ATOMIC_ACQUIRE);
         /* the next point on the period grid of CLOCK_MONOTONIC: late wake-ups do not accumulate */
@@ -84,18 +146,20 @@ static void *updater(void *)
         uint64_t next = (now / per + 1) * per;
         struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
         syscall(SYS_futex, &period_wake, FUTEX_WAIT_BITSET_PRIVATE, seen, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
-        update_clocks(++n % 64 == 0);
+        update_clocks();
     }
     return nullptr;
 }
 
-/* winmm timeBeginPeriod/timeEndPeriod: the clocks in the page tick at the finest period asked for */
+/* winmm timeBeginPeriod/timeEndPeriod: the clocks in the page tick at the finest period asked for
+ * (0: none), never coarser than the default */
 void tt_kuser_set_period(UINT ms)
 {
     uint32_t us = ms ? (ms >= 15 ? 15625 : ms * 1000) : 15625;
+    if (us > default_us) us = default_us;
     if (us == period_us) return;
     period_us = us;
-    if (rw) update_clocks(false);   /* a finer period starts now, not at the next coarse tick */
+    if (rw) update_clocks();   /* a finer period starts now, not at the next coarse tick */
     __atomic_add_fetch(&period_wake, 1, __ATOMIC_RELEASE);
     syscall(SYS_futex, &period_wake, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
@@ -105,6 +169,10 @@ extern BOOL tt_processor_feature(DWORD f);
 /* process start, before the image is loaded */
 void tt_kuser_init(void)
 {
+    if (const char *e = getenv("TITANIA_TICK_START_MS")) {   /* tests: the tick count now, in ms (digits only) */
+        char *end; errno = 0; unsigned long long v = strtoull(e, &end, 10);
+        if (*e >= '0' && *e <= '9' && !*end && !errno && v <= UINT64_MAX / 10000 / 2) tt_tick_offset_100ns = v * 10000 - tt_monotonic_100ns();
+    }
     int fd = memfd_create("titania-kuser", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, 4096)) { if (fd >= 0) close(fd); return; }
     void *ro = mmap((void *)KUSER, 4096, PROT_READ, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
@@ -117,6 +185,11 @@ void tt_kuser_init(void)
         rw = nullptr;
         return;
     }
+    if (const char *e = getenv("TITANIA_TICK_MS")) {   /* the default period in ms, 1..15.625 */
+        char *end; double v = strtod(e, &end);
+        if (end != e && v >= 1 && v <= 1000) default_us = v >= 15 ? 15625 : (uint32_t)(v * 1000 + 0.5);
+    }
+    period_us = default_us;   /* no timeBeginPeriod can have run yet */
     put<uint32_t>(0x004, 1u << 24);                 /* TickCountMultiplier: TickCountQuad is in ms */
     put<uint16_t>(0x02C, 0x8664); put<uint16_t>(0x02E, 0x8664);   /* ImageNumberLow/High */
     static const char16_t root[] = u"C:\\Windows";
@@ -142,10 +215,12 @@ void tt_kuser_init(void)
     put<uint16_t>(0x36A, (uint16_t)cpus);           /* UnparkedProcessorCount */
     put<uint32_t>(0x3C0, (uint32_t)cpus);           /* ActiveProcessorCount */
     put<uint8_t>(0x3C4, 1);                         /* ActiveGroupCount */
-    update_clocks(true);
-    tt_kuser_mapped = true;
+    update_clocks();
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
-    pthread_create(&t, &a, updater, nullptr);
+    /* without the updater the page keeps its constants (version, features) but its clocks stand still:
+     * the API then reads the clock itself (tt_kuser_mapped stays false) */
+    if (!pthread_create(&t, &a, updater, nullptr)) tt_kuser_mapped = true;
+    else TT_TRACE("KUSER_SHARED_DATA: no updater thread, the clocks in the page are not kept current\n");
     pthread_attr_destroy(&a);
 }

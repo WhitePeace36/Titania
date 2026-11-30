@@ -687,20 +687,16 @@ void tt_milestone(int kind, const char *what);
 #define TT_TRACE(...) do { if (tt_debug) tt_log(__VA_ARGS__); } while (0)
 #define TT_FIXME(...) do { static int once_; if (!once_++) tt_log("fixme: " __VA_ARGS__); } while (0)
 uint64_t tt_monotonic_100ns(void);
+/* The tick clock: CLOCK_MONOTONIC in 100 ns, read through the vDSO (not CLOCK_MONOTONIC_COARSE, which
+ * steps at the kernel's HZ). GetTickCount(64), timeGetTime, message times and the clocks in
+ * KUSER_SHARED_DATA all come from it, so they agree with each other and with QueryPerformanceCounter.
+ * tt_tick_offset_100ns is 0 except under TITANIA_TICK_START_MS (tests, kuser.cpp). */
+extern uint64_t tt_tick_offset_100ns;
+static inline uint64_t tt_tick_100ns(void) { return tt_monotonic_100ns() + tt_tick_offset_100ns; }
+static inline uint64_t tt_tick_ms(void) { return tt_tick_100ns() / 10000; }
 /* KUSER_SHARED_DATA clocks (kuser.cpp): refreshed at the timer resolution, read without a call */
 extern bool tt_kuser_mapped;
-extern volatile uint32_t tt_kuser_period_us;
-static inline uint64_t tt_kuser_tick_ms(void)       /* TickCountQuad (TickCountMultiplier 1 << 24: ms) */
-{
-#ifdef __x86_64__
-    return __atomic_load_n((const volatile uint64_t *)(uintptr_t)0x7FFE0320, __ATOMIC_ACQUIRE);
-#else
-    const volatile uint32_t *k = (const volatile uint32_t *)(uintptr_t)0x7FFE0320;
-    uint32_t hi, lo;
-    do { hi = k[1]; lo = k[0]; } while (hi != k[2]);
-    return (uint64_t)hi << 32 | lo;
-#endif
-}
+void tt_kuser_follow_nice(pid_t tid);
 static inline uint64_t tt_kuser_interrupt_time(void)   /* KSYSTEM_TIME InterruptTime, 100 ns */
 {
     const volatile uint32_t *k = (const volatile uint32_t *)(uintptr_t)0x7FFE0008;

@@ -115,6 +115,12 @@ run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, ho
 run "atom (local/global atoms, Rtl atom tables, Nt*Atom, the session tables shared by processes, RegisterWindowMessage/RegisterClipboardFormat, dead lock owners)" "ATOM OK" env TITANIA_STRICT=1 ../titania atom.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 run "kernelext tz (GetTimeZoneInformation rules and names for Europe/Berlin)" "KERNELEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania kernelext.exe tz
+run "kernelext tick-coarse (TITANIA_TICK_MS=15.625: KUSER_SHARED_DATA at Windows' 15.6 ms tick, timeBeginPeriod; GetTickCount stays 1 ms)" "KERNELEXT TICK COARSE OK" env TITANIA_TICK_MS=15.625 TITANIA_STRICT=1 ../titania kernelext.exe tick-coarse
+run "kernelext tick-wrap (TITANIA_TICK_START_MS: GetTickCount/timeGetTime wrap at 2^32 ms, the page's carries)" "KERNELEXT TICK WRAP OK" env TITANIA_TICK_START_MS=4294962296 TITANIA_STRICT=1 ../titania kernelext.exe tick-wrap
+# the test knob itself: a plain decimal number of ms is where the tick count starts, anything else is ignored (tick-child 0 0: the tick count is QPC's)
+run "kernelext TITANIA_TICK_START_MS (valid values shift the tick count, invalid ones are ignored)" "TICK START OK" sh -c 'for v in "" abc -5 +5 " 5" 12x 1e3 0x10 99999999999999999999999 922337203685478; do TITANIA_TICK_START_MS="$v" ../titania kernelext.exe tick-child 0 0 || { echo "not ignored: $v"; exit 1; }; done
+    TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 1000000 1060000 && TITANIA_TICK_START_MS=0 ../titania kernelext.exe tick-child 0 60000 &&
+    TITANIA_TICK_START_MS=922337203685477 ../titania kernelext.exe tick-child 922337203685477 922337203745477 && ! TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 0 0 && echo TICK START OK'
 run "kernelext with a German user (TITANIA_LOCALE=de-DE: default LCIDs, ConvertDefaultLocale, formats)" "NLS DE OK" env TITANIA_STRICT=1 TITANIA_LOCALE=de-DE ../titania kernelext.exe nls-de
 run "kernelext with a German user from LC_ALL=de_DE.UTF-8" "NLS DE OK" env -u TITANIA_LOCALE LC_ALL=de_DE.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe nls-de
 run "kernelext from a shell with LANG/LC_TIME=de_AT (no TITANIA_LOCALE)" "KERNELEXT OK" env -u TITANIA_LOCALE -u LC_ALL LANG=de_AT.UTF-8 LC_TIME=de_AT.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe
@@ -141,7 +147,8 @@ run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, s
 run "gdifont (face cache: matching, sizes, quality, threads, fallback; glyph metrics; font resources; enumeration; kerning; charsets)" "GDIFONT OK" env TITANIA_STRICT=1 ../titania gdifont.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs, metafiles)" "GDI OK" ../titania gdi.exe
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
-run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" ../titania threads.exe
+# TITANIA_TICK_MS=15.625: the NtSetTimerResolution checks need a coarse default to see requests change the page's tick
+run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
 run "cxx (C++ exceptions, std::thread)"             "CXX OK"     ../titania cxx.exe
 run "registry (A/W, enum, RegGetValue, defaults; running processes share changes and notifications, volatile keys, compaction, path rules)" "REGISTRY OK" ../titania registry.exe
