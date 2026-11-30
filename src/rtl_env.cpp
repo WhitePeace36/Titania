@@ -1,0 +1,218 @@
+/*
+ * ntdll's environment blocks (tests/rtl.c test_env): a block is "NAME=value\0...\0\0" in memory
+ * from NtAllocateVirtualMemory (RtlDestroyEnvironment frees it with NtFreeVirtualMemory, as on
+ * Windows). A NULL block means the process environment (kernel32's: Get/SetEnvironmentVariableW).
+ *
+ *   RtlCreateEnvironment, RtlDestroyEnvironment, RtlSetCurrentEnvironment,
+ *   RtlQueryEnvironmentVariable(_U), RtlSetEnvironmentVariable,
+ *   RtlExpandEnvironmentStrings(_U)
+ * Names compare without case (Unicode case mapping); a name may start with '=' ("=C:").
+ */
+#include "titania.h"
+#include "nls.h"
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr NTSTATUS ST_SUCCESS = 0, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D,
+    ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_VARIABLE_NOT_FOUND = (NTSTATUS)0xC0000100;
+constexpr size_t MAX_USTR_CHARS = 32767;   /* UNICODE_STRING_MAX_CHARS */
+
+template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+
+typedef std::u16string ustring;
+WCHAR up(WCHAR c)
+{
+    if (c < 0x80) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
+    if (c >= 0xD800 && c <= 0xDFFF) return c;
+    WCHAR r = c;
+    tt_nls_case(nullptr, true, &c, 1, &r, 1);
+    return r;
+}
+bool name_eq(const char16_t *a, const char16_t *b, size_t n) { for (size_t i = 0; i < n; i++) if (up((WCHAR)a[i]) != up((WCHAR)b[i])) return false; return true; }
+size_t blen(const char16_t *s) { size_t n = 0; while (s[n]) n++; return n; }
+
+/* the entries of a block (or of the process environment) */
+std::vector<ustring> entries(const WCHAR *env)
+{
+    std::vector<ustring> out;
+    const char16_t *p;
+    WCHAR *snap = NULL;
+    API(ges, "kernel32", GetEnvironmentStringsW, WCHAR *(WINAPI *GetEnvironmentStringsW_t)(void));
+    API(fes, "kernel32", FreeEnvironmentStringsW, BOOL (WINAPI *FreeEnvironmentStringsW_t)(WCHAR *));
+    if (!env) { KeepLastError keep; snap = ges(); p = (const char16_t *)snap; }
+    else p = (const char16_t *)env;
+    for (; p && *p; p += blen(p) + 1) out.emplace_back(p);
+    if (snap) { KeepLastError keep; fes(snap); }
+    return out;
+}
+/* the value of name in a block, or false */
+bool find(const WCHAR *env, const char16_t *name, size_t n, ustring &value)
+{
+    for (const ustring &e : entries(env))
+        if (e.size() > n && e[n] == u'=' && name_eq(e.data(), name, n)) { value = e.substr(n + 1); return true; }
+    return false;
+}
+/* a block in fresh virtual memory: NULL when out of memory */
+WCHAR *alloc_block(const std::vector<ustring> &es)
+{
+    size_t chars = 1;
+    for (const ustring &e : es) chars += e.size() + 1;
+    if (es.empty()) chars = 2;
+    API(alloc, "ntdll", NtAllocateVirtualMemory, NTSTATUS (WINAPI *NtAllocateVirtualMemory_t)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG));
+    void *base = NULL; SIZE_T size = chars * 2;
+    if (alloc((HANDLE)(LONG_PTR)-1, &base, 0, &size, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 4 /* PAGE_READWRITE */)) return NULL;
+    char16_t *p = (char16_t *)base;
+    for (const ustring &e : es) { memcpy(p, e.data(), e.size() * 2); p += e.size(); *p++ = 0; }
+    *p++ = 0;
+    if (es.empty()) *p = 0;
+    return (WCHAR *)base;
+}
+NTSTATUS free_block(WCHAR *env)
+{
+    API(vfree, "ntdll", NtFreeVirtualMemory, NTSTATUS (WINAPI *NtFreeVirtualMemory_t)(HANDLE, void **, SIZE_T *, ULONG));
+    void *base = env; SIZE_T size = 0;
+    return vfree((HANDLE)(LONG_PTR)-1, &base, &size, 0x8000 /* MEM_RELEASE */);
+}
+/* %NAME% replaced by its value; unknown names and an unfinished % stay as they are */
+ustring expand(const WCHAR *env, const char16_t *s, size_t n)
+{
+    ustring out, v;
+    for (size_t i = 0; i < n; ) {
+        if (s[i] != u'%') { out += s[i++]; continue; }
+        size_t j = i + 1;
+        while (j < n && s[j] != u'%') j++;
+        if (j >= n) { out.append(s + i, n - i); break; }
+        if (j > i + 1 && find(env, s + i + 1, j - i - 1, v)) { out += v; i = j + 1; }
+        else { out.append(s + i, j - i); i = j; }   /* keep "%name"; the closing % may open the next one */
+    }
+    return out;
+}
+
+} // namespace
+
+static WINAPI NTSTATUS tt_RtlCreateEnvironment(BOOLEAN inherit, WCHAR **env)
+{
+    if (!env) return ST_ACCESS_VIOLATION;
+    WCHAR *b = alloc_block(inherit ? entries(NULL) : std::vector<ustring>());
+    if (!b) return ST_NO_MEMORY;
+    *env = b;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_RtlDestroyEnvironment(WCHAR *env) { return free_block(env); }
+
+/* the process environment becomes a copy of env (which is freed: the process owns it now);
+ * old: a block with the previous environment, for the caller to destroy */
+static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
+{
+    if (!env) return ST_INVALID_PARAMETER;
+    std::vector<ustring> prev = entries(NULL), next = entries(env);
+    if (old && !(*old = alloc_block(prev))) return ST_NO_MEMORY;
+    API(sev, "kernel32", SetEnvironmentVariableW, BOOL (WINAPI *SetEnvironmentVariableW_t)(const WCHAR *, const WCHAR *));
+    KeepLastError keep;
+    for (const ustring &e : prev) {
+        size_t eq = e.find(u'=', 1);
+        if (eq != ustring::npos) sev((const WCHAR *)e.substr(0, eq).c_str(), NULL);
+    }
+    for (const ustring &e : next) {
+        size_t eq = e.find(u'=', 1);
+        if (eq != ustring::npos) sev((const WCHAR *)e.substr(0, eq).c_str(), (const WCHAR *)e.substr(eq + 1).c_str());
+    }
+    free_block(env);
+    return ST_SUCCESS;
+}
+
+/* value too small: Length is the size needed (no NUL), STATUS_BUFFER_TOO_SMALL */
+static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable_U(const WCHAR *env, const UNICODE_STRING *name, UNICODE_STRING *value)
+{
+    if (!name || !value) return ST_ACCESS_VIOLATION;
+    ustring v;
+    if (!name->Length || !find(env, (const char16_t *)name->Buffer, name->Length / 2, v)) return ST_VARIABLE_NOT_FOUND;
+    if (v.size() * 2 > 0xFFFF) return ST_BUFFER_TOO_SMALL;
+    value->Length = (USHORT)(v.size() * 2);
+    if (value->Length > value->MaximumLength) return ST_BUFFER_TOO_SMALL;
+    memcpy(value->Buffer, v.data(), v.size() * 2);
+    if (value->Length < value->MaximumLength) value->Buffer[v.size()] = 0;
+    return ST_SUCCESS;
+}
+/* lengths in characters; too small: *ret is the size needed with the NUL */
+static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable(const WCHAR *env, const WCHAR *name, SIZE_T name_len, WCHAR *value, SIZE_T value_len, SIZE_T *ret)
+{
+    if (!ret || (name_len && !name)) return ST_ACCESS_VIOLATION;
+    ustring v;
+    if (!name_len || !find(env, (const char16_t *)name, name_len, v)) return ST_VARIABLE_NOT_FOUND;
+    *ret = v.size();
+    if (v.size() >= value_len || !value) { *ret = v.size() + 1; return ST_BUFFER_TOO_SMALL; }
+    memcpy(value, v.data(), v.size() * 2);
+    value[v.size()] = 0;
+    return ST_SUCCESS;
+}
+/* env NULL or *env NULL: the process environment; else the block, replaced by a new one (the old
+ * one is freed). value NULL removes the variable. A '=' past the name's first character is invalid. */
+static WINAPI NTSTATUS tt_RtlSetEnvironmentVariable(WCHAR **env, const UNICODE_STRING *name, const UNICODE_STRING *value)
+{
+    if (!name || !name->Buffer || !name->Length) return ST_INVALID_PARAMETER;
+    ustring n((const char16_t *)name->Buffer, name->Length / 2);
+    if (n.find(u'=', 1) != ustring::npos) return ST_INVALID_PARAMETER;
+    if (value && value->Length && !value->Buffer) return ST_INVALID_PARAMETER;
+    ustring v = value && value->Buffer ? ustring((const char16_t *)value->Buffer, value->Length / 2) : ustring();
+    if (!env || !*env) {
+        API(sev, "kernel32", SetEnvironmentVariableW, BOOL (WINAPI *SetEnvironmentVariableW_t)(const WCHAR *, const WCHAR *));
+        KeepLastError keep;
+        if (sev((const WCHAR *)n.c_str(), value ? (const WCHAR *)v.c_str() : NULL) || !value) return ST_SUCCESS;   /* removing a missing one is fine */
+        return ST_NO_MEMORY;
+    }
+    std::vector<ustring> es = entries(*env), out;
+    bool found = false;
+    for (const ustring &e : es) {
+        if (e.size() > n.size() && e[n.size()] == u'=' && name_eq(e.data(), n.data(), n.size())) {
+            found = true;
+            if (value) out.push_back(e.substr(0, n.size() + 1) + v);   /* keeps the name's spelling */
+        } else out.push_back(e);
+    }
+    if (!found && !value) return ST_SUCCESS;   /* nothing to remove (as Windows) */
+    if (!found) out.push_back(n + u"=" + v);
+    WCHAR *b = alloc_block(out);
+    if (!b) return ST_NO_MEMORY;
+    free_block(*env);
+    *env = b;
+    return ST_SUCCESS;
+}
+
+/* count, *len: characters with the NUL; too small: as much as fits, NUL-terminated, BUFFER_TOO_SMALL */
+static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings(const WCHAR *env, const WCHAR *src, SIZE_T src_len, WCHAR *dst, SIZE_T count, SIZE_T *len)
+{
+    if (src_len && !src) return ST_ACCESS_VIOLATION;
+    ustring r = expand(env, (const char16_t *)src, src_len);
+    if (len) *len = r.size() + 1;
+    if (dst && count) {
+        size_t n = r.size() < count ? r.size() : count - 1;
+        memcpy(dst, r.data(), n * 2);
+        dst[n] = 0;
+    }
+    return r.size() + 1 <= count ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
+}
+/* *len: bytes with the NUL; dst->Length without it */
+static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings_U(const WCHAR *env, const UNICODE_STRING *src, UNICODE_STRING *dst, ULONG *len)
+{
+    if (!src || !dst) return ST_ACCESS_VIOLATION;
+    ustring r = expand(env, (const char16_t *)src->Buffer, src->Length / 2);
+    if (len) *len = (ULONG)((r.size() + 1) * 2);
+    if (r.size() + 1 > MAX_USTR_CHARS) return ST_BUFFER_TOO_SMALL;
+    size_t cap = dst->MaximumLength / 2;
+    if (dst->Buffer && cap) {
+        size_t n = r.size() < cap ? r.size() : cap - 1;
+        memcpy(dst->Buffer, r.data(), n * 2);
+        dst->Buffer[n] = 0;
+    }
+    if (r.size() + 1 > cap) return ST_BUFFER_TOO_SMALL;
+    dst->Length = (USHORT)(r.size() * 2);
+    return ST_SUCCESS;
+}
+
+TT_EXPORTS("ntdll", rtl_env,
+    TT_X(RtlCreateEnvironment), TT_X(RtlDestroyEnvironment), TT_X(RtlSetCurrentEnvironment), TT_X(RtlQueryEnvironmentVariable_U),
+    TT_X(RtlQueryEnvironmentVariable), TT_X(RtlSetEnvironmentVariable), TT_X(RtlExpandEnvironmentStrings), TT_X(RtlExpandEnvironmentStrings_U))

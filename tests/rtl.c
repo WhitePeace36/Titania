@@ -771,6 +771,89 @@ static void test_ldr(void)
     RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\ttifeo.exe");
 }
 
+/* ---- environment blocks (src/rtl_env.cpp) ---- */
+static void test_env(void)
+{
+    NTFN(NTSTATUS, RtlCreateEnvironment, BOOLEAN, WCHAR **);
+    NTFN(NTSTATUS, RtlDestroyEnvironment, WCHAR *);
+    NTFN(NTSTATUS, RtlSetCurrentEnvironment, WCHAR *, WCHAR **);
+    NTFN(NTSTATUS, RtlQueryEnvironmentVariable_U, WCHAR *, const USTR *, USTR *);
+    NTFN(NTSTATUS, RtlQueryEnvironmentVariable, WCHAR *, const WCHAR *, SIZE_T, WCHAR *, SIZE_T, SIZE_T *);
+    NTFN(NTSTATUS, RtlSetEnvironmentVariable, WCHAR **, const USTR *, const USTR *);
+    NTFN(NTSTATUS, RtlExpandEnvironmentStrings, WCHAR *, const WCHAR *, SIZE_T, WCHAR *, SIZE_T, SIZE_T *);
+    NTFN(NTSTATUS, RtlExpandEnvironmentStrings_U, WCHAR *, const USTR *, USTR *, ULONG *);
+    if (fails) return;
+    const NTSTATUS NOT_FOUND = (NTSTATUS)0xC0000100, TOO_SMALL = (NTSTATUS)0xC0000023;
+    WCHAR *env = NULL, buf[64]; USTR n, v, out = { 0, sizeof buf, buf };
+
+    /* an empty block, variables set, replaced, removed; the block moves on every change */
+    CHECK(pRtlCreateEnvironment(FALSE, &env) == 0 && env && env[0] == 0 && env[1] == 0);
+    us(&n, L"Alpha"); us(&v, L"one");
+    WCHAR *before = env;
+    CHECK(pRtlSetEnvironmentVariable(&env, &n, &v) == 0 && env != before && !wcscmp(env, L"Alpha=one"));
+    us(&n, L"=C:"); us(&v, L"C:\\dir");                                                       /* a name may start with '=' */
+    CHECK(pRtlSetEnvironmentVariable(&env, &n, &v) == 0);
+    us(&n, L"ALPHA"); us(&v, L"two");                                                         /* names ignore case; the old spelling stays */
+    CHECK(pRtlSetEnvironmentVariable(&env, &n, &v) == 0 && !wcscmp(env, L"Alpha=two"));
+    CHECK(pRtlQueryEnvironmentVariable_U(env, &n, &out) == 0 && out.Length == 6 && !wcscmp(buf, L"two"));
+    us(&n, L"=c:");
+    CHECK(pRtlQueryEnvironmentVariable_U(env, &n, &out) == 0 && !wcscmp(buf, L"C:\\dir"));
+    WCHAR tiny[2]; USTR ts = { 0, sizeof tiny, tiny };
+    CHECK(pRtlQueryEnvironmentVariable_U(env, &n, &ts) == TOO_SMALL && ts.Length == 12);
+    us(&n, L"Missing");
+    CHECK(pRtlQueryEnvironmentVariable_U(env, &n, &out) == NOT_FOUND);
+    CHECK(pRtlSetEnvironmentVariable(&env, &n, NULL) == 0);                                   /* removing a missing one */
+    us(&n, L"Al=pha");
+    CHECK(pRtlSetEnvironmentVariable(&env, &n, &v) == ST_INVALID);
+    us(&n, L"");
+    CHECK(pRtlSetEnvironmentVariable(&env, &n, &v) == ST_INVALID && pRtlSetEnvironmentVariable(&env, NULL, &v) == ST_INVALID);
+    SIZE_T rl = 0;
+    CHECK(pRtlQueryEnvironmentVariable(env, L"alpha", 5, buf, 64, &rl) == 0 && rl == 3 && !wcscmp(buf, L"two"));
+    CHECK(pRtlQueryEnvironmentVariable(env, L"alpha", 5, buf, 3, &rl) == TOO_SMALL && rl == 4);   /* no room for the NUL */
+    CHECK(pRtlQueryEnvironmentVariable(env, L"alp", 3, buf, 64, &rl) == NOT_FOUND);           /* a prefix is not the name */
+    CHECK(pRtlQueryEnvironmentVariable(env, L"alpha", 0, buf, 64, &rl) == NOT_FOUND);
+    us(&n, L"Alpha");
+    CHECK(pRtlSetEnvironmentVariable(&env, &n, NULL) == 0 && env[0] == '=');                  /* removed: "=C:" is left */
+
+    /* expansion against the block */
+    us(&n, L"Beta"); us(&v, L"bee");
+    CHECK(pRtlSetEnvironmentVariable(&env, &n, &v) == 0);
+    const WCHAR *src = L"x%BETA%y%nope%z%%%beta";
+    SIZE_T need = 0; WCHAR eb[64];
+    CHECK(pRtlExpandEnvironmentStrings(env, src, wcslen(src), eb, 64, &need) == 0 && !wcscmp(eb, L"xbeey%nope%z%%%beta") && need == wcslen(eb) + 1);
+    CHECK(pRtlExpandEnvironmentStrings(env, src, wcslen(src), eb, 4, &need) == TOO_SMALL && need == 20 && wcslen(eb) < 4);
+    CHECK(pRtlExpandEnvironmentStrings(env, src, wcslen(src), NULL, 0, &need) == TOO_SMALL && need == 20);
+    USTR s2, d2 = { 0, sizeof eb, eb }; ULONG bl = 0;
+    us(&s2, L"[%Beta%]");
+    CHECK(pRtlExpandEnvironmentStrings_U(env, &s2, &d2, &bl) == 0 && d2.Length == 10 && bl == 12 && !wcscmp(eb, L"[bee]"));
+    USTR d3 = { 0, 6, eb };
+    CHECK(pRtlExpandEnvironmentStrings_U(env, &s2, &d3, &bl) == TOO_SMALL && bl == 12);
+    CHECK(pRtlDestroyEnvironment(env) == 0);
+
+    /* the process environment: NULL blocks, a copy of it, replacing it */
+    SetEnvironmentVariableW(L"TT_ENV_PROC", L"proc");
+    us(&n, L"tt_env_proc");
+    CHECK(pRtlQueryEnvironmentVariable_U(NULL, &n, &out) == 0 && !wcscmp(buf, L"proc"));
+    us(&s2, L"%TT_ENV_PROC%!"); d2.MaximumLength = sizeof eb;
+    CHECK(pRtlExpandEnvironmentStrings_U(NULL, &s2, &d2, NULL) == 0 && !wcscmp(eb, L"proc!"));
+    WCHAR *copy = NULL, *old = NULL;
+    CHECK(pRtlCreateEnvironment(TRUE, &copy) == 0 && pRtlQueryEnvironmentVariable_U(copy, &n, &out) == 0 && !wcscmp(buf, L"proc"));
+    us(&n, L"TT_ENV_NEW"); us(&v, L"new");
+    CHECK(pRtlSetEnvironmentVariable(&copy, &n, &v) == 0);
+    us(&n, L"TT_ENV_PROC");
+    CHECK(pRtlSetEnvironmentVariable(&copy, &n, NULL) == 0);
+    CHECK(pRtlSetCurrentEnvironment(copy, &old) == 0 && old);
+    WCHAR gv[16];
+    CHECK(GetEnvironmentVariableW(L"TT_ENV_NEW", gv, 16) == 3 && !GetEnvironmentVariableW(L"TT_ENV_PROC", gv, 16));
+    CHECK(pRtlSetCurrentEnvironment(old, NULL) == 0);                                         /* back */
+    CHECK(GetEnvironmentVariableW(L"TT_ENV_PROC", gv, 16) == 4 && !GetEnvironmentVariableW(L"TT_ENV_NEW", gv, 16));
+    CHECK(GetEnvironmentVariableW(L"PATH", NULL, 0) > 0);
+    CHECK(pRtlSetCurrentEnvironment(NULL, NULL) == ST_INVALID);
+    CHECK(pRtlCreateEnvironment(FALSE, NULL) == (NTSTATUS)0xC0000005);
+    CHECK(pRtlDestroyEnvironment((WCHAR *)((char *)GetModuleHandleA(NULL) + 0x1001)) != 0);   /* no block of its own */
+    SetEnvironmentVariableW(L"TT_ENV_PROC", NULL);
+}
+
 int main(void)
 {
     nt = GetModuleHandleA("ntdll.dll");
@@ -1158,6 +1241,7 @@ int main(void)
     test_bitmap_runs();
     test_trees();
     test_ldr();
+    test_env();
 
     if (!fails) printf("RTL OK\n");
     return fails;

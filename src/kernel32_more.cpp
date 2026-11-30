@@ -6,7 +6,7 @@
  *  - GetProcessIdOfThread, GetSystemWow64Directory2, SetSystemTime/SetLocalTime (the host clock is
  *    not the program's to change: ERROR_PRIVILEGE_NOT_HELD, as for a standard user);
  *  - ntdll: RtlInitString, Rtl(Get|Set)LastWin32Error, RtlGetLastNtStatus, RtlUnicodeToMultiByteSize,
- *    RtlSetEnvironmentVariable, LdrDisableThreadCalloutsForDll, LdrGetDllFullName, DbgPrintEx,
+ *    LdrDisableThreadCalloutsForDll, LdrGetDllFullName, DbgPrintEx,
  *    DbgBreakPoint.
  */
 #include "titania.h"
@@ -228,16 +228,6 @@ static WINAPI LONG tt_RtlUnicodeToMultiByteSize(ULONG *bytes, const WCHAR *src, 
     *bytes = len ? (ULONG)api<w2m_t>("kernel32", "WideCharToMultiByte")(0, 0, src, (int)(len / 2), nullptr, 0, nullptr, nullptr) : 0;
     return 0;
 }
-static WINAPI LONG tt_RtlSetEnvironmentVariable(void **env, const USTRING_ *name, const USTRING_ *value)
-{
-    if (env && *env) return (LONG)0xC00000BB;                         /* STATUS_NOT_SUPPORTED: only the process environment */
-    if (!name || !name->Length || !name->Buffer) return (LONG)0xC000000D;
-    std::vector<WCHAR> n(name->Buffer, name->Buffer + name->Length / 2); n.push_back(0);
-    typedef BOOL (WINAPI *sev_t)(const WCHAR *, const WCHAR *);
-    if (!value || !value->Buffer) return api<sev_t>("kernel32", "SetEnvironmentVariableW")(n.data(), nullptr) ? 0 : (LONG)0xC0000100;
-    std::vector<WCHAR> v(value->Buffer, value->Buffer + value->Length / 2); v.push_back(0);
-    return api<sev_t>("kernel32", "SetEnvironmentVariableW")(n.data(), v.data()) ? 0 : (LONG)0xC000009A;
-}
 static WINAPI LONG tt_LdrDisableThreadCalloutsForDll(HMODULE m)
 {
     if (!tt_find_module_by_addr(m)) return (LONG)0xC0000135;          /* STATUS_DLL_NOT_FOUND */
@@ -277,5 +267,5 @@ TT_EXPORTS("kernel32", kernel32_more,
     TT_X(SetSystemTime), TT_X(SetLocalTime))
 TT_EXPORTS("ntdll", ntdll_more,
     TT_X(RtlInitString), TT_X(RtlSetLastWin32Error), { "RtlSetLastWin32ErrorAndNtStatusFromNtStatus", (void *)tt_RtlSetLastWin32Error },
-    TT_X(RtlGetLastWin32Error), TT_X(RtlGetLastNtStatus), TT_X(RtlUnicodeToMultiByteSize), TT_X(RtlSetEnvironmentVariable),
+    TT_X(RtlGetLastWin32Error), TT_X(RtlGetLastNtStatus), TT_X(RtlUnicodeToMultiByteSize),
     TT_X(LdrDisableThreadCalloutsForDll), TT_X(LdrGetDllFullName), TT_X(DbgPrintEx), TT_X(DbgBreakPoint))
