@@ -311,7 +311,27 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
         break;
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;
-    case SIGFPE: rec->ExceptionCode = si->si_code == FPE_INTDIV ? 0xC0000094u : 0xC000008Eu; break;
+    case SIGFPE:
+        if (g[REG_TRAPNO] == 19) {   /* #XM, SSE: what WOW64 reports, with { 0, MXCSR } */
+            rec->ExceptionCode = si->si_code == FPE_FLTOVF || si->si_code == FPE_FLTUND || si->si_code == FPE_FLTRES
+                                 ? 0xC00002B4u /* STATUS_FLOAT_MULTIPLE_FAULTS */ : 0xC00002B5u /* STATUS_FLOAT_MULTIPLE_TRAPS */;
+            rec->NumberParameters = 2;
+            rec->ExceptionInformation[0] = 0;
+            DWORD mxcsr; memcpy(&mxcsr, ff->ctx.ExtendedRegisters + 24, 4);   /* FXSAVE image: MXCSR at 24 */
+            rec->ExceptionInformation[1] = mxcsr;
+        } else if (g[REG_TRAPNO] == 16) {   /* #MF, x87: the cause is in the status word; the address is the
+                                             * faulting x87 instruction, not the fwait that reported it */
+            DWORD sw = ff->ctx.FloatSave.StatusWord & ~(ff->ctx.FloatSave.ControlWord & 0x3f);
+            rec->ExceptionCode = (sw & 0x01) ? ((sw & 0x40) ? 0xC0000092u /* STACK_CHECK */ : 0xC0000090u /* INVALID_OPERATION */)
+                               : (sw & 0x02) ? 0xC000008Du   /* STATUS_FLOAT_DENORMAL_OPERAND */
+                               : (sw & 0x04) ? 0xC000008Eu   /* STATUS_FLOAT_DIVIDE_BY_ZERO */
+                               : (sw & 0x08) ? 0xC0000091u   /* STATUS_FLOAT_OVERFLOW */
+                               : (sw & 0x10) ? 0xC0000093u   /* STATUS_FLOAT_UNDERFLOW */
+                               : (sw & 0x20) ? 0xC000008Fu   /* STATUS_FLOAT_INEXACT_RESULT */
+                               : 0xC0000090u;
+            if (ff->ctx.FloatSave.ErrorOffset) rec->ExceptionAddress = (void *)(uintptr_t)ff->ctx.FloatSave.ErrorOffset;
+        } else rec->ExceptionCode = si->si_code == FPE_INTOVF ? 0xC0000095u /* STATUS_INTEGER_OVERFLOW (into) */ : 0xC0000094u;
+        break;
     case SIGTRAP:
         rec->ExceptionCode = 0x80000003u;
         ff->ctx.Eip--; rec->ExceptionAddress = (void *)(uintptr_t)ff->ctx.Eip;

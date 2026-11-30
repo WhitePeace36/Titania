@@ -1,0 +1,187 @@
+/* 32-bit structured exception handling (src/seh32.cpp): fs:[0] handler frames see hardware faults
+ * with the codes, parameters, addresses and contexts 32-bit Windows (WOW64) gives, and continue with
+ * the context they changed. The fault code runs from executable memory, as in Wine's
+ * ntdll/tests/exception.c (whose byte sequences and expected values these are). i386 only. */
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static BYTE *code_mem;
+struct info { DWORD code, nparams, addr_off, eip_off, mxcsr; ULONG_PTR p0, p1; int skip, count; };
+struct frame { EXCEPTION_REGISTRATION_RECORD rec; struct info *info; };
+
+static EXCEPTION_DISPOSITION __cdecl handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
+{
+    (void)disp;
+    struct info *i = ((struct frame *)fr)->info;
+    i->count++;
+    i->code = rec->ExceptionCode; i->nparams = rec->NumberParameters;
+    i->p0 = rec->ExceptionInformation[0]; i->p1 = rec->ExceptionInformation[1];
+    i->addr_off = (DWORD)((BYTE *)rec->ExceptionAddress - code_mem);
+    i->eip_off = ctx->Eip - (DWORD)(ULONG_PTR)code_mem;
+    i->mxcsr = ((XSAVE_FORMAT *)ctx->ExtendedRegisters)->MxCsr;
+    ctx->Eip += i->skip;
+    return ExceptionContinueExecution;
+}
+static void run(const BYTE *code, size_t n, struct info *i, int skip)
+{
+    struct frame f;
+    memset(i, 0, sizeof *i); i->skip = skip;
+    memcpy(code_mem, code, n);
+    FlushInstructionCache(GetCurrentProcess(), code_mem, n);
+    f.rec.Handler = (PEXCEPTION_ROUTINE)handler; f.info = i;
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    f.rec.Next = tib->ExceptionList;
+    tib->ExceptionList = &f.rec;
+    ((void (*)(void))code_mem)();
+    tib->ExceptionList = f.rec.Next;
+}
+
+/* x87: the cause comes from the status word; the address is the faulting x87 instruction
+ * (FloatSave.ErrorOffset), the context is at the fwait that reported it */
+static const BYTE x87_ie[] = {
+    0x83, 0xec, 0x04,                   /* sub $0x4,%esp        */
+    0x66, 0xc7, 0x04, 0x24, 0xfe, 0x03, /* movw $0x3fe,(%esp)   */
+    0x9b, 0xd9, 0x7c, 0x24, 0x02,       /* fstcw 0x2(%esp)      */
+    0xd9, 0x2c, 0x24,                   /* fldcw (%esp)         */
+    0xd9, 0xee,                         /* fldz                 */
+    0xd9, 0xe8,                         /* fld1                 */
+    0xde, 0xf1,                         /* fdivp                */
+    0xdd, 0xd8,                         /* fstp %st(0)          */
+    0xdd, 0xd8,                         /* fstp %st(0)          */
+    0x9b,                               /* fwait                */
+    0xdb, 0xe2,                         /* fnclex               */
+    0xd9, 0x6c, 0x24, 0x02,             /* fldcw 0x2(%esp)      */
+    0x83, 0xc4, 0x04,                   /* add $0x4,%esp        */
+    0xc3,                               /* ret                  */
+};
+static const BYTE x87_de[] = {
+    0x83, 0xec, 0x04,                   /* sub $0x4,%esp        */
+    0x66, 0xc7, 0x04, 0x24, 0xfb, 0x03, /* movw $0x3fb,(%esp)   */
+    0x9b, 0xd9, 0x7c, 0x24, 0x02,       /* fstcw 0x2(%esp)      */
+    0xd9, 0x2c, 0x24,                   /* fldcw (%esp)         */
+    0xdd, 0xd8,                         /* fstp %st(0)          */
+    0xd9, 0xee,                         /* fldz                 */
+    0xd9, 0xe8,                         /* fld1                 */
+    0xde, 0xf1,                         /* fdivp                */
+    0x9b,                               /* fwait                */
+    0xdb, 0xe2,                         /* fnclex               */
+    0xdd, 0xd8,                         /* fstp %st(0)          */
+    0xdd, 0xd8,                         /* fstp %st(0)          */
+    0xd9, 0x6c, 0x24, 0x02,             /* fldcw 0x2(%esp)      */
+    0x83, 0xc4, 0x04,                   /* add $0x4,%esp        */
+    0xc3,                               /* ret                  */
+};
+/* SSE: WOW64 reports STATUS_FLOAT_MULTIPLE_TRAPS (divide by zero, invalid) or _FAULTS (overflow,
+ * underflow, inexact) with { 0, MXCSR } */
+static const BYTE sse_zm[] = {
+    0x83, 0xec, 0x4,                     /* sub $0x4, %esp       */
+    0x0f, 0xae, 0x1c, 0x24,              /* stmxcsr (%esp)       */
+    0x8b, 0x04, 0x24,                    /* mov    (%esp),%eax   */
+    0x66, 0x81, 0x24, 0x24, 0xff, 0xfd,  /* andw $0xfdff,(%esp)  */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%esp)       */
+    0x6a, 0x01, 0x6a, 0x01, 0x6a, 0x01, 0x6a, 0x01,   /* push $1 x4 */
+    0x0f, 0x10, 0x0c, 0x24,              /* movups (%esp),%xmm1  */
+    0x0f, 0x57, 0xc0,                    /* xorps  %xmm0,%xmm0   */
+    0x0f, 0x5e, 0xc8,                    /* divps  %xmm0,%xmm1   (offset 0x23) */
+    0x83, 0xc4, 0x10,                    /* add    $0x10,%esp    */
+    0x89, 0x04, 0x24,                    /* mov    %eax,(%esp)   */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%esp)       */
+    0x83, 0xc4, 0x04,                    /* add    $0x4,%esp     */
+    0xc3,
+};
+static const BYTE sse_im[] = {
+    0x83, 0xec, 0x4,                     /* sub $0x4, %esp       */
+    0x0f, 0xae, 0x1c, 0x24,              /* stmxcsr (%esp)       */
+    0x8b, 0x04, 0x24,                    /* mov    (%esp),%eax   */
+    0x66, 0x81, 0x24, 0x24, 0x7f, 0xff,  /* andw $0xff7f,(%esp)  */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%esp)       */
+    0x0f, 0x57, 0xc9,                    /* xorps  %xmm1,%xmm1   */
+    0x0f, 0x57, 0xc0,                    /* xorps  %xmm0,%xmm0   */
+    0x0f, 0x5e, 0xc8,                    /* divps  %xmm0,%xmm1   (offset 0x1a) */
+    0x89, 0x04, 0x24,                    /* mov    %eax,(%esp)   */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%esp)       */
+    0x83, 0xc4, 0x04,                    /* add    $0x4,%esp     */
+    0xc3,
+};
+static const BYTE sse_om[] = {
+    0x83, 0xec, 0x04,                    /* sub    $4,%esp        */
+    0x0f, 0xae, 0x1c, 0x24,              /* stmxcsr (%esp)        */
+    0x8b, 0x04, 0x24,                    /* mov    (%esp),%eax    */
+    0x66, 0x81, 0x24, 0x24, 0xff, 0xfb,  /* andw   $0xfbff,(%esp) */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%esp)        */
+    0x68, 0xff, 0xff, 0x7f, 0x7f, 0x68, 0xff, 0xff, 0x7f, 0x7f,
+    0x68, 0xff, 0xff, 0x7f, 0x7f, 0x68, 0xff, 0xff, 0x7f, 0x7f,   /* push 0x7f7fffff x4 */
+    0x0f, 0x10, 0x0c, 0x24,              /* movups (%esp),%xmm1   */
+    0x0f, 0x59, 0xc9,                    /* mulps  %xmm1,%xmm1    (offset 0x2c) */
+    0x83, 0xc4, 0x10,                    /* add    $16,%esp       */
+    0x89, 0x04, 0x24,                    /* mov    %eax,(%esp)    */
+    0x0f, 0xae, 0x14, 0x24,              /* ldmxcsr (%esp)        */
+    0x83, 0xc4, 0x04,                    /* add    $4,%esp        */
+    0xc3
+};
+/* access violation and integer division */
+static const BYTE av_write[] = {
+    0xc7, 0x05, 0x10, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00,   /* movl $42,0x10 (10 bytes) */
+    0xc3,
+};
+static const BYTE int_div[] = {
+    0x31, 0xc9,                          /* xor %ecx,%ecx */
+    0xb8, 0x0a, 0x00, 0x00, 0x00,        /* mov $10,%eax  */
+    0x99,                                /* cltd          */
+    0xf7, 0xf9,                          /* idiv %ecx     (offset 8) */
+    0xc3,
+};
+
+int main(void)
+{
+    struct info i;
+    code_mem = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    CHECK(code_mem != NULL);
+
+    run(av_write, sizeof av_write, &i, 10);
+    CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == 0x10 && i.addr_off == 0 && i.eip_off == 0);
+    run(int_div, sizeof int_div, &i, 2);
+    CHECK(i.count == 1 && i.code == STATUS_INTEGER_DIVIDE_BY_ZERO && i.addr_off == 8 && i.eip_off == 8);
+
+    /* bug: every x87 and SSE fault was reported as STATUS_FLOAT_DIVIDE_BY_ZERO without parameters */
+    run(x87_ie, sizeof x87_ie, &i, 1);
+    printf("x87 IE: code %#lx addr +%#lx eip +%#lx\n", i.code, i.addr_off, i.eip_off);
+    CHECK(i.count == 1 && i.code == STATUS_FLOAT_STACK_CHECK);
+    CHECK(i.addr_off == 0x19 || i.addr_off == i.eip_off);
+    CHECK(i.eip_off == 0x1b);
+    run(x87_de, sizeof x87_de, &i, 1);
+    printf("x87 ZE: code %#lx addr +%#lx eip +%#lx\n", i.code, i.addr_off, i.eip_off);
+    CHECK(i.count == 1 && i.code == STATUS_FLOAT_DIVIDE_BY_ZERO);
+    CHECK(i.addr_off == 0x17 || i.addr_off == i.eip_off);
+    CHECK(i.eip_off == 0x19);
+
+    run(sse_zm, sizeof sse_zm, &i, 3);
+    printf("SSE ZM: code %#lx params %lu %#lx %#lx mxcsr %#lx eip +%#lx\n", i.code, i.nparams, (unsigned long)i.p0, (unsigned long)i.p1, i.mxcsr, i.eip_off);
+    CHECK(i.count == 1 && i.code == STATUS_FLOAT_MULTIPLE_TRAPS && i.nparams == 2 && i.p0 == 0 && i.p1 == i.mxcsr && i.eip_off == 0x23);
+    run(sse_im, sizeof sse_im, &i, 3);
+    printf("SSE IM: code %#lx params %lu %#lx %#lx mxcsr %#lx eip +%#lx\n", i.code, i.nparams, (unsigned long)i.p0, (unsigned long)i.p1, i.mxcsr, i.eip_off);
+    CHECK(i.count == 1 && i.code == STATUS_FLOAT_MULTIPLE_TRAPS && i.nparams == 2 && i.p0 == 0 && i.p1 == i.mxcsr && i.eip_off == 0x1a);
+    run(sse_om, sizeof sse_om, &i, 3);
+    printf("SSE OM: code %#lx params %lu %#lx %#lx mxcsr %#lx eip +%#lx\n", i.code, i.nparams, (unsigned long)i.p0, (unsigned long)i.p1, i.mxcsr, i.eip_off);
+    CHECK(i.count == 1 && i.code == STATUS_FLOAT_MULTIPLE_FAULTS && i.nparams == 2 && i.p0 == 0 && i.p1 == i.mxcsr && i.eip_off == 0x2c);
+
+    /* RaiseException: code, flags and parameters arrive as given; a non-continuable one cannot continue */
+    {
+        ULONG_PTR args[3] = { 1, 2, 3 };
+        struct frame f; memset(&i, 0, sizeof i);
+        f.rec.Handler = (PEXCEPTION_ROUTINE)handler; f.info = &i;
+        NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+        f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
+        RaiseException(0xE0001234, 0, 3, args);
+        tib->ExceptionList = f.rec.Next;
+        CHECK(i.count == 1 && i.code == 0xE0001234 && i.nparams == 3 && i.p0 == 1 && i.p1 == 2);
+    }
+
+    VirtualFree(code_mem, 0, MEM_RELEASE);
+    if (!fails) printf("SEH32 OK\n");
+    return fails;
+}

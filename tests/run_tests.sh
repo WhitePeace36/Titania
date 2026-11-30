@@ -190,7 +190,8 @@ if [ -w /dev/uinput ]; then
     run "xinput on a uinput kernel pad (hotplug, ioctls, rumble)" "XINPUT UINPUT OK" sh -c "python3 -I ../../tests/uinput_pad.py 20 >../uinput-pad.log 2>&1 & ../titania xinput.exe uinput; wait"
     run "uinput pad received the rumble (strong=40000 weak=20000)" "UINPUT RUMBLE play strong=40000 weak=20000" cat ../uinput-pad.log
 else skip "xinput on a uinput kernel pad" "/dev/uinput not writable"; fi
-if [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults)" "SEH OK" ../titania seh.exe; else skip seh "no clang"; fi
+if [ "$B" = build32 ]; then run "seh32 (fs:[0] frames: access violations, integer, x87 and SSE faults, RaiseException)" "SEH32 OK" ../titania seh32.exe
+elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dynamic function tables)" "SEH OK" ../titania seh.exe; else skip seh "no clang"; fi
 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
