@@ -20,6 +20,7 @@
 
 static const GUID SUBTYPE_FLOAT = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static int ok = 1;
+#define NULL_REF HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER)
 #define CHECK(c, ...) do { if (!(c)) { ok = 0; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 static double phase;
 
@@ -269,7 +270,8 @@ static void test_sessions(IMMDevice *dev)
     CHECK(ISimpleAudioVolume_GetMasterVolume(sv_stream, &v) == S_OK && v == 0.25f, "stream sees the session volume: %f", v);
     CHECK(ISimpleAudioVolume_GetMasterVolume(sv_other, &v) == S_OK && v == 1.0f, "another session is independent: %f", v);
     CHECK(ISimpleAudioVolume_SetMasterVolume(sv_stream, 1.1f, NULL) == E_INVALIDARG, "SetMasterVolume(1.1)");
-    CHECK(ISimpleAudioVolume_GetMasterVolume(sv_stream, NULL) == E_POINTER, "GetMasterVolume(NULL)");
+    /* the session interfaces answer NULL pointers like the RPC proxies they are on Windows (Wine's render.c) */
+    CHECK(ISimpleAudioVolume_GetMasterVolume(sv_stream, NULL) == NULL_REF, "GetMasterVolume(NULL)");
 
     IAudioSessionControl *sc = NULL; IAudioSessionControl2 *sc2 = NULL;
     CHECK(IAudioSessionManager2_GetAudioSessionControl(sm, NULL, 0, NULL) == E_POINTER, "GetAudioSessionControl(NULL out)");
@@ -286,7 +288,7 @@ static void test_sessions(IMMDevice *dev)
     CoTaskMemFree(sid); CoTaskMemFree(iid);
     AudioSessionState st = 9;
     CHECK(IAudioSessionControl_GetState(sc, &st) == S_OK && st == AudioSessionStateInactive, "session inactive before Start: %d", st);
-    CHECK(IAudioSessionControl_GetState(sc, NULL) == E_POINTER, "GetState(NULL)");
+    CHECK(IAudioSessionControl_GetState(sc, NULL) == NULL_REF, "GetState(NULL)");
 
     static SessCb scb;
     scb.iface.lpVtbl = &scb_vtbl; scb.refs = 1;
@@ -303,11 +305,11 @@ static void test_sessions(IMMDevice *dev)
     LPWSTR name = NULL;
     CHECK(IAudioSessionControl_GetDisplayName(sc, &name) == S_OK && name && !wcscmp(name, L"Titania test"), "GetDisplayName");
     CoTaskMemFree(name);
-    CHECK(IAudioSessionControl_SetDisplayName(sc, NULL, NULL) == E_POINTER, "SetDisplayName(NULL)");
+    CHECK(IAudioSessionControl_SetDisplayName(sc, NULL, NULL) == NULL_REF, "SetDisplayName(NULL)");
     GUID gp_in = test_ctx, gp_out = { 0 };
     CHECK(IAudioSessionControl_SetGroupingParam(sc, &gp_in, NULL) == S_OK && IAudioSessionControl_GetGroupingParam(sc, &gp_out) == S_OK && IsEqualGUID(&gp_in, &gp_out),
           "Set/GetGroupingParam");
-    CHECK(IAudioSessionControl_GetGroupingParam(sc, NULL) == E_POINTER, "GetGroupingParam(NULL)");
+    CHECK(IAudioSessionControl_GetGroupingParam(sc, NULL) == NULL_REF, "GetGroupingParam(NULL)");
 
     IChannelAudioVolume *cv = NULL; UINT32 n = 0;
     CHECK(IAudioClient_GetService(ac, &IID_IChannelAudioVolume, (void **)&cv) == S_OK, "GetService(IChannelAudioVolume)");
@@ -653,6 +655,182 @@ static void test_loopback(IMMDevice *dev, int real)
     IAudioClient_Release(rac); IAudioClient_Release(lac);
 }
 
+/* ------------------------------------------------------------------ IAudioClient conformance
+ * Bugs found with Wine's Windows-verified mmdevapi/tests/render.c; each check names its bug. */
+static IAudioClient *new_client(IMMDevice *dev) { IAudioClient *ac = NULL; IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac); return ac; }
+static void test_conformance(IMMDevice *dev)
+{
+    IAudioClient *ac = new_client(dev);
+    WAVEFORMATEX *mix = NULL, *closest;
+    HRESULT hr;
+    if (!ac) { CHECK(0, "Activate"); return; }
+    IAudioClient_GetMixFormat(ac, &mix);
+
+    /* IsFormatSupported: the closest-match pointer is cleared on every path; an unknown share mode
+     * is E_INVALIDARG (bug: *closest untouched on E_POINTER) */
+    closest = (void *)0xdeadf00d;
+    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, NULL, &closest) == E_POINTER && !closest, "IsFormatSupported(NULL) clears closest");
+    CHECK(IAudioClient_IsFormatSupported(ac, 0xffffffff, mix, NULL) == E_INVALIDARG, "IsFormatSupported(bad mode)");
+    /* malformed headers are E_INVALIDARG (bug: accepted) */
+    WAVEFORMATEX w = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 4 + 1, 4, 16, 0 };
+    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &w, &closest) == E_INVALIDARG, "nAvgBytesPerSec off by one");
+    w.nAvgBytesPerSec = 48000 * 12; w.nChannels = 6; w.nBlockAlign = 12;
+    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &w, &closest) == E_INVALIDARG, "6 channels without WAVE_FORMAT_EXTENSIBLE");
+    WAVEFORMATEXTENSIBLE x = { { WAVE_FORMAT_EXTENSIBLE, 2, 48000, 48000 * 4, 4, 16, 22 }, { 8 }, 3, { 1, 0, 0x10, { 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71 } } };
+    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &x.Format, &closest) == AUDCLNT_E_UNSUPPORTED_FORMAT, "8 valid bits in 16");
+    x.Samples.wValidBitsPerSample = 16;
+    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &x.Format, &closest) == S_OK, "extensible PCM16");
+
+    /* IAudioClient2 */
+    IAudioClient2 *ac2 = NULL;
+    BOOL cap = TRUE;
+    CHECK(IAudioClient_QueryInterface(ac, &IID_IAudioClient2, (void **)&ac2) == S_OK, "IAudioClient2");
+    if (ac2) {
+        CHECK(IAudioClient2_IsOffloadCapable(ac2, AudioCategory_GameEffects, NULL) == E_INVALIDARG, "IsOffloadCapable(NULL) (bug: E_POINTER)");
+        CHECK(IAudioClient2_IsOffloadCapable(ac2, AudioCategory_GameEffects, &cap) == S_OK && !cap, "IsOffloadCapable");
+        AudioClientProperties props = { 0, FALSE, AudioCategory_GameEffects, 0 };
+        /* bug: SetClientProperties accepted anything */
+        CHECK(IAudioClient2_SetClientProperties(ac2, NULL) == E_POINTER, "SetClientProperties(NULL)");
+        CHECK(IAudioClient2_SetClientProperties(ac2, &props) == E_INVALIDARG, "SetClientProperties(cbSize 0)");
+        props.cbSize = sizeof props - sizeof props.Options; props.bIsOffload = TRUE;
+        CHECK(IAudioClient2_SetClientProperties(ac2, &props) == AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE, "SetClientProperties(offload)");
+        props.bIsOffload = FALSE;
+        CHECK(IAudioClient2_SetClientProperties(ac2, &props) == S_OK, "SetClientProperties(Windows 8 size)");
+        props.cbSize = sizeof props;
+        CHECK(IAudioClient2_SetClientProperties(ac2, &props) == S_OK, "SetClientProperties");
+        IAudioClient2_Release(ac2);
+    }
+
+    /* Initialize: bad share mode and unknown flags (bug: both initialized the stream) */
+    CHECK(IAudioClient_Initialize(ac, 3, 0, 5000000, 0, mix, NULL) == E_INVALIDARG, "Initialize(mode 3)");
+    CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0xffffffff, 5000000, 0, mix, NULL) == E_INVALIDARG, "Initialize(bad flags)");
+    CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 5000000, 5000000, mix, NULL) == E_INVALIDARG,
+          "AUTOCONVERTPCM in exclusive mode");
+    CHECK(IAudioClient_SetEventHandle(ac, NULL) == E_INVALIDARG, "SetEventHandle(NULL) first");
+    CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 5000000, 0, mix, NULL) == S_OK, "Initialize");
+
+    /* event handle: one only, never NULL (bug: replaced; NULL gave NOT_EXPECTED-style errors) */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), ev2 = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(IAudioClient_SetEventHandle(ac, NULL) == E_INVALIDARG, "SetEventHandle(NULL)");
+    CHECK(IAudioClient_SetEventHandle(ac, ev) == S_OK, "SetEventHandle");
+    hr = IAudioClient_SetEventHandle(ac, ev2);
+    CHECK(hr == E_UNEXPECTED || hr == HRESULT_FROM_WIN32(ERROR_INVALID_NAME), "second SetEventHandle %lx", hr);
+    REFERENCE_TIME lat1 = 0, lat2 = 1;
+    IAudioClient_GetStreamLatency(ac, &lat1);
+    CHECK(WaitForSingleObject(ev, 40) == WAIT_TIMEOUT, "no event before Start");
+    CHECK(IAudioClient_Start(ac) == S_OK, "Start");
+    CHECK(WaitForSingleObject(ev, 100) == WAIT_OBJECT_0, "event after Start");
+    Sleep(100);
+    IAudioClient_GetStreamLatency(ac, &lat2);
+    CHECK(lat1 == lat2, "GetStreamLatency constant (bug: changed once the stream ran) %ld vs %ld", (long)lat1, (long)lat2);
+    /* bug: the event went quiet after Stop and Reset; the Windows engine keeps signalling */
+    CHECK(IAudioClient_Stop(ac) == S_OK, "Stop");
+    ResetEvent(ev);
+    CHECK(WaitForSingleObject(ev, 100) == WAIT_OBJECT_0, "event after Stop");
+    CHECK(IAudioClient_Reset(ac) == S_OK, "Reset");
+    ResetEvent(ev);
+    CHECK(WaitForSingleObject(ev, 150) == WAIT_OBJECT_0, "event after Reset");
+
+    /* ReleaseBuffer with too many frames keeps the buffer (bug: it was dropped) */
+    IAudioRenderClient *rc = NULL;
+    BYTE *data;
+    IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc);
+    if (rc) {
+        CHECK(IAudioRenderClient_GetBuffer(rc, 480, &data) == S_OK, "GetBuffer");
+        CHECK(IAudioRenderClient_ReleaseBuffer(rc, 481, AUDCLNT_BUFFERFLAGS_SILENT) == AUDCLNT_E_INVALID_SIZE, "ReleaseBuffer too large");
+        CHECK(IAudioRenderClient_ReleaseBuffer(rc, 240, AUDCLNT_BUFFERFLAGS_SILENT) == S_OK, "ReleaseBuffer after the error");
+        UINT32 pad = 0;
+        CHECK(IAudioClient_GetCurrentPadding(ac, &pad) == S_OK && pad == 240, "padding %u", pad);
+        IAudioRenderClient_Release(rc);
+    }
+
+    /* GetService: one session control per client, which answers for the session volumes, and only
+     * IAudioSessionControl (bug: a new object each time, IAudioSessionControl2 accepted, QI failed) */
+    IAudioSessionControl *c1 = NULL, *c2 = NULL;
+    IAudioSessionControl2 *cx = (void *)1;
+    ISimpleAudioVolume *sv = NULL;
+    IChannelAudioVolume *cv = NULL;
+    CHECK(IAudioClient_GetService(ac, &IID_IAudioSessionControl2, (void **)&cx) == E_NOINTERFACE, "GetService(IAudioSessionControl2)");
+    CHECK(IAudioClient_GetService(ac, &IID_IAudioSessionControl, (void **)&c1) == S_OK && IAudioClient_GetService(ac, &IID_IAudioSessionControl, (void **)&c2) == S_OK
+          && c1 == c2, "the same session control");
+    if (c2) CHECK(IAudioSessionControl_Release(c2) != 0, "session control still alive");
+    if (c1) {
+        CHECK(IAudioSessionControl_QueryInterface(c1, &IID_ISimpleAudioVolume, (void **)&sv) == S_OK, "session control -> ISimpleAudioVolume");
+        CHECK(IAudioSessionControl_QueryInterface(c1, &IID_IChannelAudioVolume, (void **)&cv) == S_OK, "session control -> IChannelAudioVolume");
+        if (sv) ISimpleAudioVolume_Release(sv);
+        if (cv) IChannelAudioVolume_Release(cv);
+        IAudioSessionControl2 *sc2 = NULL;
+        GUID gp = { 0 }, zero = { 0 };
+        LPWSTR id = NULL, inst = NULL;
+        WCHAR exe[MAX_PATH], tail[32];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        IAudioSessionControl_QueryInterface(c1, &IID_IAudioSessionControl2, (void **)&sc2);
+        /* bug: GUID_NULL; Windows starts every session in a grouping of its own */
+        CHECK(IAudioSessionControl_GetGroupingParam(c1, &gp) == S_OK && !IsEqualGUID(&gp, &zero), "grouping parameter set");
+        /* "{device}|{exe path}%b{session}", the instance "...|1%b{pid}" (bug: the base name; no "1") */
+        if (sc2 && IAudioSessionControl2_GetSessionIdentifier(sc2, &id) == S_OK && IAudioSessionControl2_GetSessionInstanceIdentifier(sc2, &inst) == S_OK) {
+            CHECK(wcsstr(id, exe) != NULL, "session identifier has the program path: %ls", id);
+            swprintf(tail, 32, L"|1%%b%lu", GetCurrentProcessId());
+            CHECK(!wcsncmp(inst, id, wcslen(id)) && !wcscmp(inst + wcslen(id), tail), "instance identifier %ls", inst);
+        }
+        CoTaskMemFree(id); CoTaskMemFree(inst);
+        if (sc2) IAudioSessionControl2_Release(sc2);
+    }
+    /* every service keeps its client alive (bug: ISimpleAudioVolume did not) */
+    IAudioClient_GetService(ac, &IID_ISimpleAudioVolume, (void **)&sv);
+    if (c1) IAudioSessionControl_Release(c1);
+    CHECK(IAudioClient_Release(ac) != 0, "ISimpleAudioVolume holds the client");
+    if (sv) CHECK(ISimpleAudioVolume_Release(sv) == 0, "the last reference");
+
+    /* IAudioClockAdjustment: an interface of the client; GetService only with RATEADJUST (bug: E_NOINTERFACE everywhere) */
+    IAudioClockAdjustment *adj = NULL;
+    ac = new_client(dev);
+    CHECK(IAudioClient_QueryInterface(ac, &IID_IAudioClockAdjustment, (void **)&adj) == S_OK, "QI IAudioClockAdjustment");
+    if (adj) {
+        CHECK(IAudioClockAdjustment_SetSampleRate(adj, 48000.0f) == AUDCLNT_E_NOT_INITIALIZED, "SetSampleRate before Initialize");
+        CHECK(IAudioClockAdjustment_Release(adj) == 1, "one reference count with the client");
+    }
+    IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 5000000, 0, mix, NULL);
+    adj = (void *)1;
+    CHECK(IAudioClient_GetService(ac, &IID_IAudioClockAdjustment, (void **)&adj) == E_INVALIDARG, "GetService(IAudioClockAdjustment) without RATEADJUST");
+    IAudioClient_Release(ac);
+    ac = new_client(dev);
+    adj = NULL;
+    CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_RATEADJUST, 5000000, 0, mix, NULL) == S_OK, "Initialize(RATEADJUST)");
+    CHECK(IAudioClient_GetService(ac, &IID_IAudioClockAdjustment, (void **)&adj) == S_OK, "GetService(IAudioClockAdjustment)");
+    if (adj) {
+        CHECK(IAudioClockAdjustment_SetSampleRate(adj, 0.0f) == E_INVALIDARG, "SetSampleRate(0)");
+        /* twice the rate: a second of the application's frames plays in half a second */
+        CHECK(IAudioClockAdjustment_SetSampleRate(adj, mix->nSamplesPerSec * 2.0f) == S_OK, "SetSampleRate(2x)");
+        UINT32 bs = 0, n = mix->nSamplesPerSec / 4, fed = 0, pad = 0;
+        IAudioClient_GetBufferSize(ac, &bs);
+        rc = NULL;
+        IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc);
+        if (rc && n <= bs && IAudioRenderClient_GetBuffer(rc, n, &data) == S_OK) {
+            IAudioRenderClient_ReleaseBuffer(rc, n, AUDCLNT_BUFFERFLAGS_SILENT);
+            fed = n;
+            IAudioClient_Start(ac);
+            Sleep(80);
+            IAudioClient_GetCurrentPadding(ac, &pad);
+            IAudioClient_Stop(ac);
+            /* 80 ms at twice the rate take 160 ms of frames (minus the server's start-up) */
+            CHECK(fed - pad > mix->nSamplesPerSec * 100 / 1000, "consumed %u frames in 80 ms at 2x", fed - pad);
+            UINT64 pos = 0, f = 0; IAudioClock *clk = NULL;
+            IAudioClient_GetService(ac, &IID_IAudioClock, (void **)&clk);
+            if (clk) {
+                IAudioClock_GetFrequency(clk, &f); IAudioClock_GetPosition(clk, &pos, NULL);
+                CHECK(pos * mix->nSamplesPerSec == (UINT64)(fed - pad) * f, "position after Stop = written - padding (%llu)", (unsigned long long)pos);
+                IAudioClock_Release(clk);
+            }
+        }
+        if (rc) IAudioRenderClient_Release(rc);
+        IAudioClockAdjustment_Release(adj);
+    }
+    IAudioClient_Release(ac);
+    CloseHandle(ev); CloseHandle(ev2);
+    CoTaskMemFree(mix);
+}
+
 int main(int argc, char **argv) {
     double secs = argc > 1 ? atof(argv[1]) : 1.0;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -791,7 +969,7 @@ int main(int argc, char **argv) {
     WAVEFORMATEX *closest = (void *)1;
     CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &wf, &closest) == S_OK && !closest, "IsFormatSupported PCM16");
     WAVEFORMATEX bad = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 3, 3, 12, 0 };
-    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &bad, &closest) == AUDCLNT_E_UNSUPPORTED_FORMAT, "12-bit rejected");
+    CHECK(IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &bad, &closest) == E_INVALIDARG, "12-bit rejected");   /* Windows: E_INVALIDARG for a sample size PCM cannot have */
     CHECK(IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &wf, NULL) == S_OK, "Initialize PCM16 200ms");
     IAudioClient_GetBufferSize(ac, &bufsize);
     CHECK(bufsize == 9600, "200 ms buffer = %u frames", bufsize);
@@ -877,6 +1055,7 @@ int main(int argc, char **argv) {
     if (tmic) test_endpoint_volume(tmic, 1);
     else if (null_mode) test_endpoint_volume(dev, 0);
     test_sessions(dev);
+    test_conformance(dev);
     test_loopback(dev, !null_mode);
     test_capture(en);
     test_meter(dev, tmic);

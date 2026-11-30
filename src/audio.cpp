@@ -37,6 +37,7 @@
 #include "com.h"
 #include "audio_be.h"
 #include <initializer_list>
+#include <sys/random.h>
 #include <math.h>
 #include <string>
 #include <vector>
@@ -86,6 +87,7 @@ TT_GUID(IID_IAudioClient3, 0x7ED4EE07, 0x8E67, 0x4CD4, 0x8C, 0x1A, 0x2B, 0x7A, 0
 TT_GUID(IID_IAudioRenderClient, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
 TT_GUID(IID_IAudioCaptureClient, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
 TT_GUID(IID_IAudioClock, 0xCD63314F, 0x3FBA, 0x4A1B, 0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7);
+TT_GUID(IID_IAudioClockAdjustment, 0xF6E4C0A0, 0x46D9, 0x4FB8, 0xBE, 0x21, 0x57, 0xA3, 0xEF, 0x2B, 0x62, 0x6C);
 TT_GUID(IID_IAudioClock2, 0x6F49FF73, 0x6727, 0x49AC, 0xA0, 0x08, 0xD9, 0x8C, 0xF5, 0xE7, 0x00, 0x48);
 TT_GUID(IID_ISimpleAudioVolume, 0x87CE5498, 0x68D6, 0x44E5, 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8);
 TT_GUID(IID_IAudioStreamVolume, 0x93014887, 0x242D, 0x4068, 0x8A, 0x15, 0xCF, 0x5E, 0x93, 0xB9, 0x0F, 0xE3);
@@ -131,11 +133,20 @@ const PROPERTYKEY *const prop_keys[] = { &PKEY_Device_FriendlyName, &PKEY_Device
 #define AUDCLNT_E_BUFFER_SIZE_ERROR ((HRESULT)0x88890016)
 #define AUDCLNT_E_INVALID_DEVICE_PERIOD ((HRESULT)0x88890020)
 #define AUDCLNT_S_BUFFER_EMPTY ((HRESULT)0x08890001)
+#define AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE ((HRESULT)0x88890022)
 #define STG_E_ACCESSDENIED ((HRESULT)0x80030005)
+#define E_UNEXPECTED_ ((HRESULT)0x8000FFFF)
+/* HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER): what the session interfaces return for a NULL pointer
+ * on Windows (they are RPC proxies there); IAudioStreamVolume and the Get*Name/IconPath strings say E_POINTER */
+#define NULL_REF_ ((HRESULT)0x800706F4)
 
 #define AUDCLNT_SHAREMODE_SHARED 0
 #define AUDCLNT_STREAMFLAGS_LOOPBACK 0x00020000
 #define AUDCLNT_STREAMFLAGS_EVENTCALLBACK 0x00040000
+#define AUDCLNT_STREAMFLAGS_RATEADJUST 0x00100000
+/* every stream and session flag Windows knows: others fail Initialize with E_INVALIDARG */
+#define AUDCLNT_FLAGS_KNOWN 0xF81F0000u   /* CROSSPROCESS LOOPBACK EVENTCALLBACK NOPERSIST RATEADJUST, SRC_DEFAULT_QUALITY,
+                                             EXPIREWHENUNOWNED DISPLAY_HIDE DISPLAY_HIDEWHENEXPIRED, AUTOCONVERTPCM */
 #define AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY 0x1
 #define AUDCLNT_BUFFERFLAGS_SILENT 0x2
 #define DEF_PERIOD 100000   /* 10 ms in 100 ns units */
@@ -202,6 +213,36 @@ bool parse_format(const WAVEFORMATEX *wf, Format *f)
     if ((unsigned)__builtin_popcount(mask) != ch) mask = default_mask(ch);
     f->mask = mask;   /* 0 (more than 8 channels, no mask): the WAVEFORMATEXTENSIBLE order */
     return true;
+}
+
+/* the shared engine's verdict on a format before anything else, as Windows gives it (Wine's
+ * Windows-verified validate_fmt, mmdevapi/tests/render.c): malformed headers fail with E_INVALIDARG,
+ * well-formed but unusable sample types with AUDCLNT_E_UNSUPPORTED_FORMAT. A valid format the
+ * device does not run at (rate, channels) is still accepted: the server converts. */
+HRESULT validate_format(const WAVEFORMATEX *wf)
+{
+    WORD tag = wf->wFormatTag, bits = wf->wBitsPerSample, valid = bits;
+    if (tag == 0xFFFE) {
+        if (wf->cbSize < 22) return E_INVALIDARG;
+        auto *x = (const WAVEFORMATEXTENSIBLE *)wf;
+        tag = x->SubFormat == KSDATAFORMAT_SUBTYPE_PCM ? 1 : x->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT ? 3 : 0;
+        valid = x->wValidBitsPerSample;
+    } else if (tag != 1 && tag != 3) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    else if (wf->nChannels > 2) return E_INVALIDARG;   /* more than stereo needs WAVE_FORMAT_EXTENSIBLE */
+    if (!wf->nChannels || !wf->nSamplesPerSec) return E_INVALIDARG;
+    if (wf->nBlockAlign != wf->nChannels * bits / 8) return E_INVALIDARG;
+    if (wf->nAvgBytesPerSec != (DWORD)wf->nBlockAlign * wf->nSamplesPerSec) return E_INVALIDARG;
+    if (!valid || valid > bits) return E_INVALIDARG;
+    if (tag == 1) {
+        if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return E_INVALIDARG;
+        if (bits == 32 && valid == 24) return S_OK;
+        return valid == bits ? S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+    if (tag == 3) {
+        if (bits != 32 && bits != 64) return E_INVALIDARG;
+        return bits == 32 && valid == 32 ? S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+    return AUDCLNT_E_UNSUPPORTED_FORMAT;
 }
 
 /* float32 WAVEFORMATEXTENSIBLE, CoTaskMemAlloc'd */
@@ -546,6 +587,9 @@ struct IAudioClock : tt::IUnknown {
     virtual HRESULT WINAPI GetPosition(UINT64 *pos, UINT64 *qpc) = 0;
     virtual HRESULT WINAPI GetCharacteristics(DWORD *c) = 0;
 };
+struct IAudioClockAdjustment : tt::IUnknown {
+    virtual HRESULT WINAPI SetSampleRate(float rate) = 0;
+};
 struct IAudioClock2 : tt::IUnknown {
     virtual HRESULT WINAPI GetDevicePosition(UINT64 *pos, UINT64 *qpc) = 0;
 };
@@ -664,6 +708,9 @@ Session *session_get(Device *d, const GUID *g)
     for (Session *s : sessions) if (s->dev == d && s->guid == guid) return s;
     Session *s = new Session();
     s->dev = d; s->guid = guid;
+    /* a session starts in a grouping of its own (Windows: a random GUID, never GUID_NULL) */
+    if (getrandom(&s->grouping, sizeof s->grouping, 0) != (ssize_t)sizeof s->grouping) s->grouping.d1 = (DWORD)getpid() ^ (DWORD)(uintptr_t)s;
+    s->grouping.d3 = (WORD)((s->grouping.d3 & 0x0FFF) | 0x4000);   /* version 4 */
     sessions.push_back(s);
     return s;
 }
@@ -714,8 +761,21 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
+    /* IAudioClockAdjustment is an interface of the client itself on Windows (one reference count) */
+    class ClockAdjust final : public IAudioClockAdjustment {
+    public:
+        AudioClient *c_;
+        explicit ClockAdjust(AudioClient *c) : c_(c) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return c_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return c_->AddRef(); }
+        ULONG WINAPI Release() override { return c_->Release(); }
+        HRESULT WINAPI SetSampleRate(float rate) override { return c_->set_sample_rate(rate); }
+    } adjust_{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    { return qi(iid, out, { &IID_IAudioClient, &IID_IAudioClient2, &IID_IAudioClient3 }); }
+    {
+        if (out && iid == IID_IAudioClockAdjustment) { AddRef(); *out = static_cast<IAudioClockAdjustment *>(&adjust_); return S_OK; }
+        return qi(iid, out, { &IID_IAudioClient, &IID_IAudioClient2, &IID_IAudioClient3 });
+    }
 
     HRESULT WINAPI Initialize(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period, const WAVEFORMATEX *wf, const GUID *session) override
     { return init(mode, flags, dur, period, wf, session); }
@@ -733,8 +793,7 @@ public:
         if (!lat) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-        UINT64 frames = capture_ ? period_frames_ : stream_ ? stream_->buffered_frames(period_frames_) : 3 * period_frames_;
-        *lat = (REFERENCE_TIME)((frames + device_latency_frames()) * 10000000 / fmt_.rate);
+        *lat = latency_;   /* bug: recomputed on every call, it changed once the stream ran; Windows reports one value */
         return S_OK;
     }
     HRESULT WINAPI GetCurrentPadding(UINT32 *frames) override
@@ -747,8 +806,10 @@ public:
     }
     HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *wf, WAVEFORMATEX **closest) override
     {
+        if (closest) *closest = nullptr;   /* bug: left untouched on E_POINTER */
         if (!wf || (mode == AUDCLNT_SHAREMODE_SHARED && !closest)) return E_POINTER;
-        if (closest) *closest = nullptr;
+        if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return E_INVALIDARG;
+        if (HRESULT hr = validate_format(wf)) return hr;   /* bug: malformed formats were accepted */
         Format f;
         /* the server resamples and remaps, so every well-formed PCM/float format is accepted */
         return parse_format(wf, &f) ? S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT;
@@ -774,6 +835,7 @@ public:
             if (started_) return AUDCLNT_E_NOT_STOPPED;
             if (event_mode_ && !event_) return AUDCLNT_E_EVENTHANDLE_NOT_SET;
             started_ = true;
+            was_started_ = true;
             cork(false);
             pthread_cond_signal(&cond_);
         }
@@ -801,6 +863,7 @@ public:
         if (started_) return AUDCLNT_E_NOT_STOPPED;
         if (getbuf_pending_) return AUDCLNT_E_BUFFER_OPERATION_PENDING;
         held_ = 0; consumed_ = 0; last_pos_ = 0; read_pos_ = 0; captured_ = 0; carry_n_ = 0; discont_ = false; pkt_valid_ = false;
+        seg_in_ = 0; seg_out_ = 0; phase_ = 0;
         if (stream_) {   /* drop what is queued; the next data starts at position 0 */
             stream_->flush();
             if (!capture_) {
@@ -812,19 +875,29 @@ public:
     }
     HRESULT WINAPI SetEventHandle(HANDLE h) override
     {
+        if (!h) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
         if (!event_mode_) return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
+        if (event_) return E_UNEXPECTED_;   /* a second handle: Windows 10 refuses it (older versions ERROR_INVALID_NAME) */
         tt_object *o = tt_handle_get(h, TT_OBJ_EVENT);
         if (!o) return E_INVALIDARG;
-        if (event_) tt_object_release(event_);
         event_ = o;
         return S_OK;
     }
     HRESULT WINAPI GetService(const GUID &iid, void **out) override;
 
-    HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override { if (!capable) return E_POINTER; *capable = FALSE; return S_OK; }
-    HRESULT WINAPI SetClientProperties(const void *) override { return S_OK; }
+    HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override { if (!capable) return E_INVALIDARG; *capable = FALSE; return S_OK; }
+    /* AudioClientProperties: cbSize 12 (Windows 8) or 16 (8.1: Options); no offload endpoints */
+    HRESULT WINAPI SetClientProperties(const void *props) override
+    {
+        if (!props) return E_POINTER;
+        struct ACP { UINT32 cbSize; BOOL bIsOffload; int eCategory; int Options; };
+        const ACP *p = (const ACP *)props;
+        if (p->cbSize != 12 && p->cbSize != sizeof(ACP)) return E_INVALIDARG;
+        if (p->bIsOffload) return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
+        return S_OK;
+    }
     HRESULT WINAPI GetBufferSizeLimits(const WAVEFORMATEX *, BOOL, REFERENCE_TIME *min, REFERENCE_TIME *max) override
     {
         if (!min || !max) return E_POINTER;
@@ -874,8 +947,8 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (!getbuf_pending_) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
+        if (n > getbuf_frames_) return AUDCLNT_E_INVALID_SIZE;   /* bug: dropped the buffer; Windows keeps it for the next release */
         getbuf_pending_ = false;
-        if (n > getbuf_frames_) return AUDCLNT_E_INVALID_SIZE;
         if (!n) return S_OK;
         if (flags & AUDCLNT_BUFFERFLAGS_SILENT) memset(getbuf_ptr_, silence(), (size_t)n * fmt_.block);
         if (getbuf_ptr_ == staging_.data()) {
@@ -947,9 +1020,16 @@ public:
         if (capture_) p = captured_;
         else {
             p = consumed_;
-            if (stream_) {   /* audible position: what has left the speakers, sink latency included */
+            /* audible position: what has left the speakers, sink latency included. A stopped stream
+             * reports everything the engine took (Windows: written - padding after Stop; bug: the
+             * frames still queued in the server were missing) */
+            if (stream_ && started_) {
                 UINT64 pl = played_frames();
                 p = pl > pos_base_ ? pl - pos_base_ : 0;
+                if (ratio_ != 1.0 || seg_out_) {   /* SetSampleRate: output frames -> the application's frames */
+                    if (p >= seg_out_) p = seg_in_ + (UINT64)((double)(p - seg_out_) * ratio_);
+                    else p = (UINT64)((double)p * seg_in_ / seg_out_);
+                }
                 if (p > consumed_) p = consumed_;
             }
         }
@@ -970,6 +1050,10 @@ private:
     HRESULT init(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period, const WAVEFORMATEX *wf, const GUID *session, bool explicit_period = false)
     {
         if (!wf) return E_POINTER;
+        if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return E_INVALIDARG;   /* bug: initialized as exclusive */
+        if (flags & ~AUDCLNT_FLAGS_KNOWN) return E_INVALIDARG;
+        if (mode != AUDCLNT_SHAREMODE_SHARED && (flags & 0x80000000u /* AUTOCONVERTPCM */)) return E_INVALIDARG;
+        if (HRESULT hr = validate_format(wf)) return hr;   /* bug: malformed formats were accepted */
         tt::ScopedLock l(lock_);
         if (initialized_) return AUDCLNT_E_ALREADY_INITIALIZED;
         if (dev_->state != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
@@ -979,6 +1063,7 @@ private:
         if (!parse_format(wf, &fmt_)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         shared_ = mode == AUDCLNT_SHAREMODE_SHARED;
         event_mode_ = flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        rate_adjust_ = (flags & AUDCLNT_STREAMFLAGS_RATEADJUST) && shared_ && !capture_;
         if (shared_) {
             if (!explicit_period) period = DEF_PERIOD;
             if (dur < 3 * period) dur = 3 * period;
@@ -1000,6 +1085,10 @@ private:
             session_->clients.push_back(this);
         }
         if (be.impl && !dev_->name.empty()) open_stream();
+        {   /* GetStreamLatency: fixed for the stream's life, like Windows */
+            UINT64 frames = capture_ ? period_frames_ : stream_ ? stream_->buffered_frames(period_frames_) : 3 * period_frames_;
+            latency_ = (REFERENCE_TIME)((frames + device_latency_frames()) * 10000000 / fmt_.rate);
+        }
         initialized_ = true;
         thread_started_ = !pthread_create(&thread_, nullptr, [](void *p) -> void * { ((AudioClient *)p)->run(); return nullptr; }, this);
         TT_TRACE("audio: Initialize %s %s %u Hz %u ch fmt %d, buffer %u frames, period %u frames%s\n", shared_ ? "shared" : "exclusive",
@@ -1108,6 +1197,7 @@ private:
             if (event_mode_ && event_ && held_ >= period_frames_) signal_event();
             return;
         }
+        if (ratio_ != 1.0) { tick_resampled(); return; }
         UINT32 n = period_frames_;
         if (stream_) {
             n = stream_->writable();   /* the server's demand paces us to the device clock */
@@ -1144,6 +1234,86 @@ private:
         consumed_ += n;
         if (event_mode_ && event_) signal_event();
     }
+    /* one sample as float, and back (the stream's format) */
+    float sample_get(const BYTE *f, unsigned c) const
+    {
+        switch (fmt_.fmt) {
+        case tt_audio_be::FMT_F32: return ((const float *)f)[c];
+        case tt_audio_be::FMT_S16: return ((const int16_t *)f)[c] / 32768.0f;
+        case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: return (float)((const int32_t *)f)[c] / 2147483648.0f;
+        case tt_audio_be::FMT_U8: return (f[c] - 128) / 128.0f;
+        default: { const BYTE *b = f + c * 3; return (float)(int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) / 2147483648.0f; }
+        }
+    }
+    void sample_put(BYTE *f, unsigned c, float v) const
+    {
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        switch (fmt_.fmt) {
+        case tt_audio_be::FMT_F32: ((float *)f)[c] = v; break;
+        case tt_audio_be::FMT_S16: ((int16_t *)f)[c] = (int16_t)lrintf(v * 32767.0f); break;
+        case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: {
+            int32_t x = (int32_t)lrint((double)v * 2147483647.0);
+            if (fmt_.fmt == tt_audio_be::FMT_S24_32) x &= ~0xFF;
+            ((int32_t *)f)[c] = x; break;
+        }
+        case tt_audio_be::FMT_U8: f[c] = (BYTE)(128 + lrintf(v * 127.0f)); break;
+        default: { int32_t x = (int32_t)lrint((double)v * 2147483647.0); BYTE *b = f + c * 3; b[0] = (BYTE)(x >> 8); b[1] = (BYTE)(x >> 16); b[2] = (BYTE)(x >> 24); break; }
+        }
+    }
+    /* a render period with IAudioClockAdjustment's rate: the application's frames are consumed at
+     * ratio_ per output frame, linearly interpolated, so the device plays them faster or slower */
+    void tick_resampled()
+    {
+        UINT32 want = stream_ ? stream_->writable() : period_frames_, n = 0;
+        if (held_ >= 2) {   /* output frame i reads input frames floor(phase + i * ratio) and the next one */
+            double fit = ((double)held_ - 2 - phase_) / ratio_;
+            UINT32 most = fit < 0 ? 0 : (UINT32)fit + 1;
+            n = want < most ? want : most;
+        }
+        float pk[32] = {};
+        if (n) {
+            staging2_.resize((size_t)n * fmt_.block);
+            UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
+            for (UINT32 i = 0; i < n; i++) {
+                double x = phase_ + i * ratio_;
+                UINT32 k = (UINT32)x;
+                float fr = (float)(x - k);
+                const BYTE *a = ring_.data() + (size_t)((rpos + k) % bufsize_) * fmt_.block;
+                const BYTE *b = ring_.data() + (size_t)((rpos + k + 1) % bufsize_) * fmt_.block;
+                BYTE *o = staging2_.data() + (size_t)i * fmt_.block;
+                for (unsigned c = 0; c < fmt_.channels; c++) { float va = sample_get(a, c); sample_put(o, c, va + (sample_get(b, c) - va) * fr); }
+            }
+            apply_volume(staging2_.data(), n);
+            measure_peaks(staging2_.data(), n, pk);
+            if (stream_) { stream_->write(staging2_.data(), n); written_ += n; }
+            double end = phase_ + n * ratio_;
+            UINT32 adv = (UINT32)end;
+            phase_ = end - adv;
+            held_ -= adv;
+            consumed_ += adv;
+        }
+        if (n || !stream_) store_peaks(pk);
+        if (event_mode_ && event_) signal_event();
+    }
+public:
+    HRESULT set_sample_rate(float rate)
+    {
+        tt::ScopedLock l(lock_);
+        if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+        if (!rate_adjust_) return E_INVALIDARG;   /* only streams initialized with AUDCLNT_STREAMFLAGS_RATEADJUST */
+        double r = (double)rate / fmt_.rate;
+        if (!(r >= 0.25 && r <= 4.0)) return E_INVALIDARG;
+        seg_in_ = consumed_;
+        seg_out_ = stream_ ? written_ - pos_base_ : consumed_;
+        ratio_ = r;
+        TT_TRACE("audio: SetSampleRate %.1f Hz (stream %u Hz)\n", (double)rate, fmt_.rate);
+        return S_OK;
+    }
+    bool rate_adjust() const { return rate_adjust_; }
+    IAudioClockAdjustment *clock_adjust() { AddRef(); return &adjust_; }
+    tt::IUnknown *session_ctl_ = nullptr;   /* GetService(IAudioSessionControl): one object per client (lock_) */
+private:
     /* per-channel peaks of frames that went to (or came from) the device: IAudioMeterInformation */
     void measure_peaks(const BYTE *p, UINT32 frames, float *pk)
     {
@@ -1193,11 +1363,15 @@ private:
         pthread_mutex_lock(&lock_);
         while (!quit_) {
             if (!started_) {
-                pthread_cond_wait(&cond_, &lock_);
-                clock_gettime(CLOCK_MONOTONIC, &next);
-                continue;
-            }
-            tick();
+                /* an event-driven stream that ran once keeps signalling its event every period while
+                 * stopped (also after Reset), like the Windows engine (bug: the event went quiet) */
+                if (!(was_started_ && event_mode_ && event_)) {
+                    pthread_cond_wait(&cond_, &lock_);
+                    clock_gettime(CLOCK_MONOTONIC, &next);
+                    continue;
+                }
+                signal_event();
+            } else tick();
             next.tv_nsec += period_ns;
             while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
             struct timespec now;
@@ -1215,7 +1389,12 @@ private:
     pthread_cond_t cond_;
     pthread_t thread_;
     bool thread_started_ = false, initialized_ = false, started_ = false, quit_ = false, event_mode_ = false, shared_ = true;
-    bool capture_ = false, loopback_ = false, discont_ = false, pkt_valid_ = false;
+    bool capture_ = false, loopback_ = false, discont_ = false, pkt_valid_ = false, was_started_ = false, rate_adjust_ = false;
+    REFERENCE_TIME latency_ = 0;
+    /* IAudioClockAdjustment: the application's frames per output frame, the interpolation phase, and
+     * where the ratio last changed (output frames since pos_base_, application frames) */
+    double ratio_ = 1.0, phase_ = 0.0;
+    UINT64 seg_out_ = 0, seg_in_ = 0;
     DWORD pkt_flags_ = 0;
     UINT64 pkt_qpc_ = 0;
     Format fmt_ = {};
@@ -1289,8 +1468,10 @@ public:
 /* session volume: from IAudioClient::GetService and IAudioSessionManager::GetSimpleAudioVolume */
 class SimpleVolume final : public tt::Com<SimpleVolume, ISimpleAudioVolume> {
     Session *s_;
+    AudioClient *owner_;   /* from IAudioClient::GetService: keeps the client alive, like every service */
 public:
-    explicit SimpleVolume(Session *s) : s_(s) {}
+    explicit SimpleVolume(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { if (owner_) owner_->AddRef(); }
+    ~SimpleVolume() { if (owner_) owner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISimpleAudioVolume }); }
     HRESULT WINAPI SetMasterVolume(float v, const GUID *ctx) override
     {
@@ -1299,14 +1480,14 @@ public:
         session_volume_changed(s_, ctx);
         return S_OK;
     }
-    HRESULT WINAPI GetMasterVolume(float *v) override { if (!v) return E_POINTER; tt::ScopedLock l(sess_lock); *v = s_->master; return S_OK; }
+    HRESULT WINAPI GetMasterVolume(float *v) override { if (!v) return NULL_REF_; tt::ScopedLock l(sess_lock); *v = s_->master; return S_OK; }
     HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override
     {
         { tt::ScopedLock l(sess_lock); s_->mute = m; }
         session_volume_changed(s_, ctx);
         return S_OK;
     }
-    HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return E_POINTER; tt::ScopedLock l(sess_lock); *m = s_->mute; return S_OK; }
+    HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return NULL_REF_; tt::ScopedLock l(sess_lock); *m = s_->mute; return S_OK; }
 };
 
 class ChannelVolume final : public Service<ChannelVolume, IChannelAudioVolume> {
@@ -1322,7 +1503,7 @@ class ChannelVolume final : public Service<ChannelVolume, IChannelAudioVolume> {
 public:
     using Service::Service;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IChannelAudioVolume }); }
-    HRESULT WINAPI GetChannelCount(UINT32 *n) override { if (!n) return E_POINTER; *n = c_->channels(); return S_OK; }
+    HRESULT WINAPI GetChannelCount(UINT32 *n) override { if (!n) return NULL_REF_; *n = c_->channels(); return S_OK; }
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v, const GUID *ctx) override
     {
         if (i >= c_->channels() || !vol_ok(v)) return E_INVALIDARG;
@@ -1332,13 +1513,13 @@ public:
     }
     HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) override
     {
-        if (!v) return E_POINTER;
+        if (!v) return NULL_REF_;
         if (i >= c_->channels()) return E_INVALIDARG;
         tt::ScopedLock l(sess_lock); *v = s()->chvol[i]; return S_OK;
     }
     HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v, const GUID *ctx) override
     {
-        if (!v) return E_POINTER;
+        if (!v) return NULL_REF_;
         if (n != c_->channels()) return E_INVALIDARG;
         for (UINT32 i = 0; i < n; i++) if (!vol_ok(v[i])) return E_INVALIDARG;
         { tt::ScopedLock l(sess_lock); memcpy(s()->chvol, v, n * sizeof(float)); }
@@ -1347,7 +1528,7 @@ public:
     }
     HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) override
     {
-        if (!v) return E_POINTER;
+        if (!v) return NULL_REF_;
         if (n != c_->channels()) return E_INVALIDARG;
         tt::ScopedLock l(sess_lock); memcpy(v, s()->chvol, n * sizeof(float)); return S_OK;
     }
@@ -1450,18 +1631,42 @@ public:
 
 class SessionControl final : public tt::Com<SessionControl, IAudioSessionControl2> {
     Session *s_;
+    AudioClient *owner_;   /* from IAudioClient::GetService: the client's one session control, which keeps it alive */
+    LONG refs_ = 1;
 public:
-    explicit SessionControl(Session *s) : s_(s) {}
+    explicit SessionControl(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { if (owner_) owner_->AddRef(); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        if (!owner_) {
+            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (!r) delete this;
+            return (ULONG)r;
+        }
+        AudioClient *o = owner_;
+        LONG r;
+        {   /* the client hands this object out again under its lock: drop it from there first */
+            tt::ScopedLock l(o->lock_);
+            r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (!r && o->session_ctl_ == this) o->session_ctl_ = nullptr;
+        }
+        if (!r) { delete this; o->Release(); }
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IAudioMeterInformation) { *out = static_cast<IAudioMeterInformation *>(new Meter(s_->dev, s_)); return S_OK; }
+        if (!out) return E_POINTER;
+        if (iid == IID_IAudioMeterInformation) { *out = static_cast<IAudioMeterInformation *>(new Meter(s_->dev, s_)); return S_OK; }
+        /* Windows' session control from GetService also answers for the session volumes */
+        if (iid == IID_ISimpleAudioVolume) { *out = static_cast<ISimpleAudioVolume *>(new SimpleVolume(s_, owner_)); return S_OK; }
+        if (iid == IID_IChannelAudioVolume && owner_) { *out = static_cast<IChannelAudioVolume *>(new ChannelVolume(owner_)); return S_OK; }
         return qi(iid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
     }
-    HRESULT WINAPI GetState(int *st) override { if (!st) return E_POINTER; tt::ScopedLock l(sess_lock); *st = s_->state; return S_OK; }
+    HRESULT WINAPI GetState(int *st) override { if (!st) return NULL_REF_; tt::ScopedLock l(sess_lock); *st = s_->state; return S_OK; }
     HRESULT WINAPI GetDisplayName(LPWSTR *n) override { if (!n) return E_POINTER; tt::ScopedLock l(sess_lock); *n = co_u16dup(s_->display); return S_OK; }
     HRESULT WINAPI SetDisplayName(LPCWSTR n, const GUID *ctx) override
     {
-        if (!n) return E_POINTER;
+        if (!n) return NULL_REF_;
         std::u16string v((const char16_t *)n);
         { tt::ScopedLock l(sess_lock); s_->display = v; }
         GUID g = ctx ? *ctx : GUID_NULL_;
@@ -1471,17 +1676,17 @@ public:
     HRESULT WINAPI GetIconPath(LPWSTR *p) override { if (!p) return E_POINTER; tt::ScopedLock l(sess_lock); *p = co_u16dup(s_->icon); return S_OK; }
     HRESULT WINAPI SetIconPath(LPCWSTR p, const GUID *ctx) override
     {
-        if (!p) return E_POINTER;
+        if (!p) return NULL_REF_;
         std::u16string v((const char16_t *)p);
         { tt::ScopedLock l(sess_lock); s_->icon = v; }
         GUID g = ctx ? *ctx : GUID_NULL_;
         session_notify(s_, [v, g](IAudioSessionEvents *c) { c->OnIconPathChanged((LPCWSTR)v.c_str(), &g); });
         return S_OK;
     }
-    HRESULT WINAPI GetGroupingParam(GUID *g) override { if (!g) return E_POINTER; tt::ScopedLock l(sess_lock); *g = s_->grouping; return S_OK; }
+    HRESULT WINAPI GetGroupingParam(GUID *g) override { if (!g) return NULL_REF_; tt::ScopedLock l(sess_lock); *g = s_->grouping; return S_OK; }
     HRESULT WINAPI SetGroupingParam(const GUID *gp, const GUID *ctx) override
     {
-        if (!gp) return E_POINTER;
+        if (!gp) return NULL_REF_;
         GUID v = *gp, g = ctx ? *ctx : GUID_NULL_;
         { tt::ScopedLock l(sess_lock); s_->grouping = v; }
         session_notify(s_, [v, g](IAudioSessionEvents *c) { c->OnGroupingParamChanged(&v, &g); });
@@ -1519,11 +1724,14 @@ private:
     HRESULT identifier(LPWSTR *out, bool instance)
     {
         if (!out) return E_POINTER;
-        char b[512], g[40];
+        char b[1600], g[40];
         snprintf(g, sizeof g, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", s_->guid.d1, s_->guid.d2, s_->guid.d3, s_->guid.d4[0], s_->guid.d4[1],
                  s_->guid.d4[2], s_->guid.d4[3], s_->guid.d4[4], s_->guid.d4[5], s_->guid.d4[6], s_->guid.d4[7]);
-        if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|%u", s_->dev->id.c_str(), app_name(), g, (unsigned)getpid());
-        else snprintf(b, sizeof b, "%s|%s%%b%s", s_->dev->id.c_str(), app_name(), g);
+        /* the program's full path, and for the instance "|1%b<pid>" (Wine's Windows-verified render.c) */
+        char *exe = tt_main_module && tt_main_module->win_path ? tt_w2u(tt_main_module->win_path, -1) : nullptr;
+        if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|1%%b%u", s_->dev->id.c_str(), exe ? exe : app_name(), g, (unsigned)getpid());
+        else snprintf(b, sizeof b, "%s|%s%%b%s", s_->dev->id.c_str(), exe ? exe : app_name(), g);
+        free(exe);
         *out = tt_u2w(b, -1);
         return S_OK;
     }
@@ -1541,10 +1749,21 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     if (iid == IID_IAudioRenderClient) { if (capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new RenderClient(this); }
     else if (iid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new CaptureClient(this); }
     else if (iid == IID_IAudioClock) s = new Clock(this);
-    else if (iid == IID_ISimpleAudioVolume) s = new SimpleVolume(session_);
+    else if (iid == IID_ISimpleAudioVolume) s = new SimpleVolume(session_, this);
     else if (iid == IID_IChannelAudioVolume) s = new ChannelVolume(this);
+    else if (iid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
+        if (!rate_adjust_) return E_INVALIDARG;
+        *out = clock_adjust();
+        return S_OK;
+    }
     else if (iid == IID_IAudioStreamVolume) s = new StreamVolume(this);
-    else if (iid == IID_IAudioSessionControl || iid == IID_IAudioSessionControl2) s = new SessionControl(session_);
+    else if (iid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
+        tt::ScopedLock l(lock_);
+        if (session_ctl_) session_ctl_->AddRef();
+        else session_ctl_ = new SessionControl(session_, this);
+        *out = session_ctl_;
+        return S_OK;
+    }
     else {
         TT_TRACE("audio: GetService({%08x-%04x-...}) not supported\n", iid.d1, iid.d2);
         return E_NOINTERFACE;
