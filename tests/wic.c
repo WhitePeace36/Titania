@@ -1121,9 +1121,25 @@ static void test_dds(void)
 }
 
 /* ---- malformed files: sizes and lengths taken from the file must never reach memory unchecked ---- */
+/* decodes from memory that ends right before a PAGE_NOACCESS page, so any over-read faults */
+static IWICBitmapDecoder *decode_guarded(const void *data, size_t n, HRESULT *phr, BYTE **base)
+{
+    size_t span = (n + 4095) & ~(size_t)4095;
+    BYTE *m = VirtualAlloc(NULL, span + 4096, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualAlloc(m, span, MEM_COMMIT, PAGE_READWRITE);
+    BYTE *p = m + span - n;
+    memcpy(p, data, n);
+    IWICStream *s = NULL; IWICBitmapDecoder *d = NULL;
+    IWICImagingFactory_CreateStream(fac, &s);
+    IWICStream_InitializeFromMemory(s, p, (DWORD)n);
+    *phr = IWICImagingFactory_CreateDecoderFromStream(fac, (IStream *)s, NULL, WICDecodeMetadataCacheOnDemand, &d);
+    IWICStream_Release(s);
+    *base = m;
+    return d;
+}
 static void test_malformed(void)
 {
-    HRESULT hr; IWICBitmapDecoder *d; IWICBitmapFrameDecode *fr;
+    HRESULT hr; IWICBitmapDecoder *d; IWICBitmapFrameDecode *fr; BYTE *base;
     /* BMP RLE8, width 0x40000001: the 32bppBGR row is 0x100000004 bytes. Bug: CopyPixels truncated the
      * row size to 32 bits (4), accepted stride 4 and the decoder cleared 16 GiB of the caller's buffer. */
     BYTE bmp[14 + 40 + 4 + 2]; memset(bmp, 0, sizeof bmp);
@@ -1137,6 +1153,28 @@ static void test_malformed(void)
         BYTE px[4];
         fr = NULL; IWICBitmapDecoder_GetFrame(d, 0, &fr);
         if (fr) { CHECKHR(IWICBitmapFrameDecode_CopyPixels(fr, NULL, 4, 4, px), E_INVALIDARG); IWICBitmapFrameDecode_Release(fr); }
+        IWICBitmapDecoder_Release(d);
+    }
+    /* BMP with biSize 0xfffffff8. Bug: on i386 the header size check wrapped and the decoder read the
+     * 40-byte header fields past the end of a 26-byte file. */
+    BYTE bmp2[26]; memset(bmp2, 0, sizeof bmp2);
+    bmp2[0] = 'B'; bmp2[1] = 'M'; put32(bmp2 + 14, 0xfffffff8);
+    d = decode_guarded(bmp2, sizeof bmp2, &hr, &base);
+    CHECKHR(hr, WINCODEC_ERR_BADHEADER);
+    if (d) IWICBitmapDecoder_Release(d);
+    VirtualFree(base, 0, MEM_RELEASE);
+    /* 8bpp 32x1 BMP whose pixel data offset is 0xfffffff0. Bug: on i386 offset + row size wrapped, passed
+     * the "row inside the file" check and the row was copied from 16 bytes before the file. */
+    BYTE bmp3[14 + 40 + 4]; memset(bmp3, 0, sizeof bmp3);
+    bmp3[0] = 'B'; bmp3[1] = 'M'; put32(bmp3 + 10, 0xfffffff0);
+    put32(bmp3 + 14, 40); put32(bmp3 + 18, 32); put32(bmp3 + 22, 1); put16(bmp3 + 26, 1); put16(bmp3 + 28, 8); put32(bmp3 + 46, 1);
+    d = decode_bytes(bmp3, sizeof bmp3, &hr);
+    CHECKHR(hr, S_OK);
+    if (d) {
+        BYTE px[32]; memset(px, 0xcc, sizeof px);
+        fr = NULL; IWICBitmapDecoder_GetFrame(d, 0, &fr);
+        if (fr) { CHECKHR(IWICBitmapFrameDecode_CopyPixels(fr, NULL, 32, 32, px), S_OK); IWICBitmapFrameDecode_Release(fr); }
+        CHECK(px[0] == 0 && px[31] == 0);   /* a row outside the file reads as zeros */
         IWICBitmapDecoder_Release(d);
     }
 }

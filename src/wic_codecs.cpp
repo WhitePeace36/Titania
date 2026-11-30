@@ -599,7 +599,7 @@ public:
         if (hsize == 12) {   /* BITMAPCOREHEADER */
             width = le16(p + o + 4); height = (int16_t)le16(p + o + 6); bpp = le16(p + o + 10); comp = 0; palent = 3;
         } else {
-            if (hsize < 40 || n < o + hsize) return WINCODEC_ERR_BADHEADER;
+            if (hsize < 40 || hsize > n - o) return WINCODEC_ERR_BADHEADER;   /* not o + hsize: wraps in 32 bits */
             width = (LONG)le32(p + o + 4); height = (LONG)le32(p + o + 8); bpp = le16(p + o + 14); comp = (int)le32(p + o + 16);
             LONG xppm = (LONG)le32(p + o + 24), yppm = (LONG)le32(p + o + 28);
             if (xppm > 0 && yppm > 0) { f.dx = xppm * 0.0254; f.dy = yppm * 0.0254; }
@@ -657,7 +657,7 @@ public:
             for (UINT y = 0; y < f.h; y++) {
                 size_t so = bits + (size_t)y * sstride;
                 BYTE *d = row(y);
-                if (so + rb <= n) memcpy(d, p + so, rb);
+                if (so <= n && rb <= n - so) memcpy(d, p + so, rb);   /* not so + rb: wraps in 32 bits */
                 else { memset(d, 0, rb); if (so < n) memcpy(d, p + so, n - so); }
             }
             return S_OK;
@@ -667,7 +667,7 @@ public:
                 BYTE *d = row(y);
                 for (UINT x = 0; x < f.w; x++) {
                     size_t so = bits + (size_t)y * sstride + (size_t)x * (bpp / 8);
-                    uint32_t v = so + bpp / 8 <= n ? (bpp == 16 ? le16(p + so) : le32(p + so)) : 0;
+                    uint32_t v = so <= n && (size_t)bpp / 8 <= n - so ? (bpp == 16 ? le16(p + so) : le32(p + so)) : 0;
                     d[4 * x] = mask_val(v, masks[2]); d[4 * x + 1] = mask_val(v, masks[1]); d[4 * x + 2] = mask_val(v, masks[0]);
                     d[4 * x + 3] = masks[3] ? mask_val(v, masks[3]) : 255;
                 }
