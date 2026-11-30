@@ -193,6 +193,7 @@ static int thread_description_tests(void)
         DWORD id = GetThreadId(s), code = 0;
         HANDLE o = OpenThread(THREAD_QUERY_INFORMATION, FALSE, id);
         T(id != 0 && o != NULL);
+        T(GetThreadId((HANDLE)(ULONG_PTR)0xdead0) == 0 && GetThreadId(GetCurrentThread()) == GetCurrentThreadId());
         if (o) { T(GetThreadId(o) == id); CloseHandle(o); }
         ResumeThread(s);
         T(WaitForSingleObject(s, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(s, &code) && code == id);

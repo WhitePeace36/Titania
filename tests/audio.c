@@ -711,6 +711,9 @@ static void test_conformance(IMMDevice *dev)
         /* bug: SetClientProperties accepted anything */
         CHECK(IAudioClient2_SetClientProperties(ac2, NULL) == E_POINTER, "SetClientProperties(NULL)");
         CHECK(IAudioClient2_SetClientProperties(ac2, &props) == E_INVALIDARG, "SetClientProperties(cbSize 0)");
+        props.cbSize = 32;
+        CHECK(IAudioClient2_SetClientProperties(ac2, &props) == E_INVALIDARG, "SetClientProperties(cbSize 32)");
+        props.cbSize = 0;
         props.cbSize = sizeof props - sizeof props.Options; props.bIsOffload = TRUE;
         CHECK(IAudioClient2_SetClientProperties(ac2, &props) == AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE, "SetClientProperties(offload)");
         props.bIsOffload = FALSE;
@@ -819,6 +822,8 @@ static void test_conformance(IMMDevice *dev)
     CHECK(IAudioClient_GetService(ac, &IID_IAudioClockAdjustment, (void **)&adj) == S_OK, "GetService(IAudioClockAdjustment)");
     if (adj) {
         CHECK(IAudioClockAdjustment_SetSampleRate(adj, 0.0f) == E_INVALIDARG, "SetSampleRate(0)");
+        CHECK(IAudioClockAdjustment_SetSampleRate(adj, -48000.0f) == E_INVALIDARG && IAudioClockAdjustment_SetSampleRate(adj, NAN) == E_INVALIDARG &&
+              IAudioClockAdjustment_SetSampleRate(adj, mix->nSamplesPerSec * 8.0f) == E_INVALIDARG, "SetSampleRate(negative, NaN, 8x)");
         /* twice the rate: a second of the application's frames plays in half a second */
         CHECK(IAudioClockAdjustment_SetSampleRate(adj, mix->nSamplesPerSec * 2.0f) == S_OK, "SetSampleRate(2x)");
         UINT32 bs = 0, n = mix->nSamplesPerSec / 4, fed = 0, pad = 0;

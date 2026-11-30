@@ -110,6 +110,7 @@ static void test_wavein(void)
     CHECK(r > 0.8);
     t.wType = TIME_MS;
     CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.wType == TIME_BYTES && t.u.cb >= 6400);   /* TIME_MS comes back in bytes */
+    CHECK(waveInGetPosition(h, &t, sizeof t - 1) == MMSYSERR_ERROR && waveInGetPosition(h, NULL, sizeof t) == MMSYSERR_INVALPARAM);
     t.wType = TIME_SAMPLES;
     CHECK(waveInGetPosition(h, &t, sizeof t) == MMSYSERR_NOERROR && t.u.sample >= 3200);
     /* stop: the buffer being filled comes back with what it has, the empty one stays queued */
@@ -424,6 +425,7 @@ int main(void)
     TIMECAPS tc = { 0 };
     CHECK(timeGetDevCaps(&tc, sizeof tc) == MMSYSERR_NOERROR && tc.wPeriodMin == 1 && tc.wPeriodMax >= 1000);
     CHECK(timeGetDevCaps(&tc, 0) == TIMERR_NOCANDO);
+    CHECK(timeGetDevCaps(&tc, sizeof tc - 1) == TIMERR_NOCANDO);
     CHECK(timeGetDevCaps(NULL, sizeof tc) == TIMERR_NOCANDO);
     if (!fails) printf("WINMM OK\n");
     return fails;
