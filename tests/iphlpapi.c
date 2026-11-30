@@ -144,6 +144,21 @@ static void route_tables(void)
     CHECK(AllocateAndGetTcpTableFromStack(&tt, FALSE, GetProcessHeap(), 0) == NO_ERROR && tt);
     if (tt) HeapFree(GetProcessHeap(), 0, tt);
     CHECK(AllocateAndGetIfTableFromStack(NULL, TRUE, GetProcessHeap(), 0) == ERROR_INVALID_PARAMETER);
+    /* basic TCP/UDP rows have no pid: nothing is written past an exactly sized table (bug: the pid of
+     * the last row went 4 bytes beyond it and corrupted the heap) */
+    SOCKET g = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in ga = { 0 }; ga.sin_family = AF_INET; ga.sin_addr.s_addr = htonl(INADDR_LOOPBACK); bind(g, (struct sockaddr *)&ga, sizeof ga);
+    for (int kind = 0; kind < 2; kind++) {
+        DWORD need = 0;
+        if (kind) GetUdpTable(NULL, &need, FALSE); else GetTcpTable(NULL, &need, FALSE);
+        BYTE *b = (BYTE *)malloc(need + 16);
+        memset(b, 0xAB, need + 16);
+        DWORD have = need;
+        DWORD rr = kind ? GetUdpTable((PMIB_UDPTABLE)b, &have, FALSE) : GetTcpTable((PMIB_TCPTABLE)b, &have, FALSE);
+        if (rr == NO_ERROR) { int clean = 1; for (DWORD k = have; k < need + 16; k++) if (b[k] != 0xAB) clean = 0; CHECK(clean); }
+        free(b);
+    }
+    closesocket(g);
 }
 
 static void statistics(void)
@@ -195,6 +210,16 @@ static void statistics(void)
     CHECK(GetTcp6Table(NULL, &sz, FALSE) == ERROR_INSUFFICIENT_BUFFER && GetTcp6Table2(NULL, &sz, FALSE) == ERROR_INSUFFICIENT_BUFFER && GetUdp6Table(NULL, &sz, FALSE) == ERROR_INSUFFICIENT_BUFFER);
     CHECK(GetTcp6Table(NULL, NULL, FALSE) == ERROR_INVALID_PARAMETER);
     free(t2);
+    /* extended statistics: collection is off (it needs administrator rights) */
+    struct sockaddr_in cl; int cll = sizeof cl; getsockname(c, (struct sockaddr *)&cl, &cll);
+    MIB_TCPROW row = { 0 };
+    row.dwState = MIB_TCP_STATE_ESTAB; row.dwLocalAddr = cl.sin_addr.s_addr; row.dwLocalPort = cl.sin_port; row.dwRemoteAddr = a.sin_addr.s_addr; row.dwRemotePort = a.sin_port;
+    TCP_ESTATS_DATA_RW_v0 rw; memset(&rw, 0xcc, sizeof rw);
+    CHECK(GetPerTcpConnectionEStats(&row, TcpConnectionEstatsData, (PUCHAR)&rw, 0, sizeof rw, NULL, 0, 0, NULL, 0, 0) == NO_ERROR && !rw.EnableCollection);
+    CHECK(SetPerTcpConnectionEStats(&row, TcpConnectionEstatsData, (PUCHAR)&rw, 0, sizeof rw, 0) == ERROR_ACCESS_DENIED);
+    row.dwRemotePort = htons(1);
+    CHECK(GetPerTcpConnectionEStats(&row, TcpConnectionEstatsData, (PUCHAR)&rw, 0, sizeof rw, NULL, 0, 0, NULL, 0, 0) == ERROR_NOT_FOUND);
+    CHECK(GetPerTcpConnectionEStats(NULL, TcpConnectionEstatsData, (PUCHAR)&rw, 0, sizeof rw, NULL, 0, 0, NULL, 0, 0) == ERROR_INVALID_PARAMETER);
     closesocket(s); closesocket(c); closesocket(l);
 }
 

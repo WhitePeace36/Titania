@@ -1015,10 +1015,13 @@ DWORD put_table(void *buf, DWORD *size, const std::vector<conn> &rows, size_t ro
 }
 void put32(BYTE *p, size_t off, uint32_t v) { memcpy(p + off, &v, 4); }
 /* MIB_TCPROW(_OWNER_PID/_OWNER_MODULE): state, local addr, local port, remote addr, remote port, pid */
-void tcp4_row(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 4); put32(p, 8, c.lport); memcpy(p + 12, c.raddr, 4); put32(p, 16, c.rport); put32(p, 20, c.pid); }
+/* (the basic rows end before the pid: bug: it was written past them, 4 bytes beyond an exactly sized table) */
+void tcp4_basic(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 4); put32(p, 8, c.lport); memcpy(p + 12, c.raddr, 4); put32(p, 16, c.rport); }
+void tcp4_row(const conn &c, BYTE *p) { tcp4_basic(c, p); put32(p, 20, c.pid); }
 /* MIB_TCP6ROW_OWNER_PID: local addr, scope, port, remote addr, scope, port, state, pid */
 void tcp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, c.pid); }
-void udp4_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 4); put32(p, 4, c.lport); put32(p, 8, c.pid); }
+void udp4_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 4); put32(p, 4, c.lport); }
+void udp4_row(const conn &c, BYTE *p) { udp4_basic(c, p); put32(p, 8, c.pid); }
 void udp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); put32(p, 24, c.pid); }
 } // namespace
 
@@ -1033,7 +1036,7 @@ static WINAPI DWORD tt_GetExtendedTcpTable(void *buf, DWORD *size, BOOL order, U
     for (const conn &c : all) if (kind == 2 || (kind == 0) == (c.state == 2 /* LISTEN */)) rows.push_back(c);
     if (order) std::sort(rows.begin(), rows.end(), by_local);
     bool module = cls >= 6;   /* OWNER_MODULE rows: + creation time and 16 module words */
-    if (!v6) return put_table(buf, size, rows, cls < 3 ? 20 : module ? 160 : 24, module ? 8 : 4, tcp4_row);
+    if (!v6) return put_table(buf, size, rows, cls < 3 ? 20 : module ? 160 : 24, module ? 8 : 4, cls < 3 ? tcp4_basic : tcp4_row);
     return put_table(buf, size, rows, module ? 192 : 56, module ? 8 : 4, tcp6_row);
 }
 static WINAPI DWORD tt_GetExtendedUdpTable(void *buf, DWORD *size, BOOL order, ULONG af, int cls, ULONG reserved)
@@ -1044,7 +1047,7 @@ static WINAPI DWORD tt_GetExtendedUdpTable(void *buf, DWORD *size, BOOL order, U
     std::vector<conn> rows = connections(false, v6, cls >= 1);
     if (order) std::sort(rows.begin(), rows.end(), by_local);
     bool module = cls == 2;
-    if (!v6) return put_table(buf, size, rows, cls == 0 ? 8 : module ? 160 : 12, module ? 8 : 4, udp4_row);
+    if (!v6) return put_table(buf, size, rows, cls == 0 ? 8 : module ? 160 : 12, module ? 8 : 4, cls == 0 ? udp4_basic : udp4_row);
     return put_table(buf, size, rows, module ? 176 : 28, module ? 8 : 4, udp6_row);
 }
 static WINAPI DWORD tt_GetTcpTable(void *buf, DWORD *size, BOOL order) { return tt_GetExtendedTcpTable(buf, size, order, AF_INET, 2 /* TCP_TABLE_BASIC_ALL */, 0); }
@@ -2124,6 +2127,46 @@ static WINAPI BOOL tt_GetRTTAndHopCount(DWORD dst, ULONG *hops, ULONG max_hops, 
     return TRUE;
 }
 
+
+/* TCP extended statistics: collection is off and cannot be switched on (that needs administrator
+ * rights): a connection that exists reports zeroed read/write state, as on Windows before
+ * SetPerTcpConnectionEStats */
+static bool tcp_conn_exists(const BYTE *row, bool v6)
+{
+    if (!row) return false;
+    std::vector<conn> all = connections(true, v6, false);
+    for (const conn &c : all) {
+        uint32_t lp, rp;
+        if (v6) { memcpy(&lp, row + 24, 4); memcpy(&rp, row + 48, 4); }   /* MIB_TCP6ROW: state, local addr, scope, port, remote addr, scope, port */
+        else { memcpy(&lp, row + 8, 4); memcpy(&rp, row + 16, 4); }
+        bool same = v6 ? !memcmp(c.laddr, row + 4, 16) && c.lport == lp && !memcmp(c.raddr, row + 28, 16) && c.rport == rp
+                       : !memcmp(c.laddr, row + 4, 4) && c.lport == lp && !memcmp(c.raddr, row + 12, 4) && c.rport == rp;
+        if (same) return true;
+    }
+    return false;
+}
+static DWORD estats_get(const BYTE *row, bool v6, int type, BYTE *rw, ULONG rwv, ULONG rws, BYTE *ros, ULONG rosv, ULONG ross, BYTE *rod, ULONG rodv, ULONG rods)
+{
+    if (!row || type < 0 || type > 8) return ERR_INVALID_PARAMETER;
+    if ((rw && rwv) || (ros && rosv) || (rod && rodv)) return ERR_INVALID_PARAMETER;   /* the version must be 0 */
+    if (!tcp_conn_exists(row, v6)) return ERR_NOT_FOUND;
+    if (rw) memset(rw, 0, rws);
+    if (ros) memset(ros, 0, ross);
+    if (rod) memset(rod, 0, rods);
+    return NO_ERROR_;
+}
+static WINAPI DWORD tt_GetPerTcpConnectionEStats(const BYTE *row, int type, BYTE *rw, ULONG rwv, ULONG rws, BYTE *ros, ULONG rosv, ULONG ross, BYTE *rod, ULONG rodv, ULONG rods)
+{ return estats_get(row, false, type, rw, rwv, rws, ros, rosv, ross, rod, rodv, rods); }
+static WINAPI DWORD tt_GetPerTcp6ConnectionEStats(const BYTE *row, int type, BYTE *rw, ULONG rwv, ULONG rws, BYTE *ros, ULONG rosv, ULONG ross, BYTE *rod, ULONG rodv, ULONG rods)
+{ return estats_get(row, true, type, rw, rwv, rws, ros, rosv, ross, rod, rodv, rods); }
+static WINAPI DWORD tt_SetPerTcpConnectionEStats(const BYTE *row, int type, BYTE *rw, ULONG v, ULONG size, ULONG off) { (void)type; (void)v; (void)size; (void)off; return row && rw ? ERR_ACCESS_DENIED : ERR_INVALID_PARAMETER; }
+static WINAPI DWORD tt_SetPerTcp6ConnectionEStats(const BYTE *row, int type, BYTE *rw, ULONG v, ULONG size, ULONG off) { (void)type; (void)v; (void)size; (void)off; return row && rw ? ERR_ACCESS_DENIED : ERR_INVALID_PARAMETER; }
+/* the Windows 2000 packet filter API: filtering the host's traffic needs administrator rights */
+static WINAPI DWORD tt_PfCreateInterface(DWORD name, int in, int out, BOOL tmp, BOOL lan, HANDLE *h) { (void)name; (void)in; (void)out; (void)tmp; (void)lan; if (!h) return ERR_INVALID_PARAMETER; *h = nullptr; return ERR_ACCESS_DENIED; }
+static WINAPI DWORD tt_PfDeleteInterface(HANDLE h) { (void)h; return 6; /* ERROR_INVALID_HANDLE: none was created */ }
+static WINAPI DWORD tt_PfBindInterfaceToIPAddress(HANDLE h, int type, BYTE *addr) { (void)h; (void)type; (void)addr; return 6; }
+static WINAPI DWORD tt_PfUnBindInterface(HANDLE h) { (void)h; return 6; }
+
 TT_EXPORTS("iphlpapi", iphlpapi,
     TT_X(SendARP), TT_X(GetExtendedTcpTable), TT_X(GetExtendedUdpTable), TT_X(GetTcpTable), TT_X(GetUdpTable),
     TT_X(GetAdaptersAddresses), TT_X(GetAdaptersInfo), TT_X(GetIfTable2), TT_X(GetIfTable2Ex), TT_X(FreeMibTable), TT_X(GetIfEntry2),
@@ -2133,4 +2176,7 @@ TT_EXPORTS("iphlpapi", iphlpapi,
     TT_X(ConvertInterfaceLuidToGuid), TT_X(ConvertInterfaceGuidToLuid), TT_X(GetBestInterface), TT_X(GetBestInterfaceEx), TT_X(GetBestRoute2),
     TT_X(IpReleaseAddress), TT_X(IpRenewAddress), TT_X(NotifyAddrChange), TT_X(NotifyRouteChange), TT_X(CancelIPChangeNotify),
     TT_X(NotifyIpInterfaceChange), TT_X(NotifyUnicastIpAddressChange), TT_X(NotifyRouteChange2), TT_X(CancelMibChangeNotify2),
-    TT_X(GetIfTable), TT_X(GetIfEntry), TT_X(GetAdapterIndex), TT_X(GetFriendlyIfIndex), TT_X(GetIpForwardTable), TT_X(GetBestRoute), TT_X(GetIpForwardTable2), TT_X(GetIpNetTable), TT_X(GetIpNetTable2), TT_X(GetUnicastIpAddressTable), TT_X(GetUnicastIpAddressEntry), TT_X(GetAnycastIpAddressTable), TT_X(GetIpInterfaceTable), TT_X(GetIpInterfaceEntry), TT_X(GetIpStatistics), TT_X(GetIpStatisticsEx), TT_X(GetTcpStatistics), TT_X(GetTcpStatisticsEx), TT_X(GetUdpStatistics), TT_X(GetUdpStatisticsEx), TT_X(GetIcmpStatistics), TT_X(GetIcmpStatisticsEx), TT_X(GetTcp6Table), TT_X(GetTcp6Table2), TT_X(GetTcpTable2), TT_X(GetUdp6Table), TT_X(GetOwnerModuleFromTcpEntry), TT_X(GetOwnerModuleFromTcp6Entry), TT_X(GetOwnerModuleFromUdpEntry), TT_X(GetOwnerModuleFromUdp6Entry), TT_X(AllocateAndGetIfTableFromStack), TT_X(AllocateAndGetIpAddrTableFromStack), TT_X(AllocateAndGetIpForwardTableFromStack), TT_X(AllocateAndGetIpNetTableFromStack), TT_X(AllocateAndGetTcpTableFromStack), TT_X(AllocateAndGetUdpTableFromStack), TT_X(AllocateAndGetTcpExTableFromStack), TT_X(ConvertLengthToIpv4Mask), TT_X(ConvertInterfaceAliasToLuid), TT_X(ConvertInterfaceLuidToAlias), TT_X(ConvertGuidToStringA), TT_X(ConvertGuidToStringW), TT_X(ConvertStringToGuidW), TT_X(ParseNetworkString), TT_X(CreateSortedAddressPairs), TT_X(GetPerAdapterInfo), TT_X(GetUniDirectionalAdapterInfo), TT_X(GetCurrentThreadCompartmentId), TT_X(SetCurrentThreadCompartmentId), TT_X(AddIPAddress), TT_X(DeleteIPAddress), TT_X(CreateIpForwardEntry), TT_X(DeleteIpForwardEntry), TT_X(SetIpForwardEntry), TT_X(CreateIpNetEntry), TT_X(DeleteIpNetEntry), TT_X(SetIpNetEntry), TT_X(FlushIpNetTable), TT_X(CreateProxyArpEntry), TT_X(DeleteProxyArpEntry), TT_X(SetIfEntry), TT_X(SetIpStatistics), TT_X(SetIpTTL), TT_X(SetTcpEntry), TT_X(EnableRouter), TT_X(UnenableRouter), TT_X(IcmpCreateFile), TT_X(Icmp6CreateFile), TT_X(IcmpCloseHandle), TT_X(IcmpSendEcho), TT_X(IcmpSendEcho2), TT_X(IcmpSendEcho2Ex), TT_X(Icmp6SendEcho2), TT_X(IcmpParseReplies), TT_X(Icmp6ParseReplies), TT_X(GetRTTAndHopCount))
+    TT_X(GetIfTable), TT_X(GetIfEntry), TT_X(GetAdapterIndex), TT_X(GetFriendlyIfIndex), TT_X(GetIpForwardTable), TT_X(GetBestRoute), TT_X(GetIpForwardTable2), TT_X(GetIpNetTable), TT_X(GetIpNetTable2), TT_X(GetUnicastIpAddressTable), TT_X(GetUnicastIpAddressEntry), TT_X(GetAnycastIpAddressTable), TT_X(GetIpInterfaceTable), TT_X(GetIpInterfaceEntry), TT_X(GetIpStatistics), TT_X(GetIpStatisticsEx), TT_X(GetTcpStatistics), TT_X(GetTcpStatisticsEx), TT_X(GetUdpStatistics), TT_X(GetUdpStatisticsEx), TT_X(GetIcmpStatistics), TT_X(GetIcmpStatisticsEx), TT_X(GetTcp6Table), TT_X(GetTcp6Table2), TT_X(GetTcpTable2), TT_X(GetUdp6Table), TT_X(GetOwnerModuleFromTcpEntry), TT_X(GetOwnerModuleFromTcp6Entry), TT_X(GetOwnerModuleFromUdpEntry), TT_X(GetOwnerModuleFromUdp6Entry), TT_X(AllocateAndGetIfTableFromStack), TT_X(AllocateAndGetIpAddrTableFromStack), TT_X(AllocateAndGetIpForwardTableFromStack), TT_X(AllocateAndGetIpNetTableFromStack), TT_X(AllocateAndGetTcpTableFromStack), TT_X(AllocateAndGetUdpTableFromStack), TT_X(AllocateAndGetTcpExTableFromStack), TT_X(ConvertLengthToIpv4Mask), TT_X(ConvertInterfaceAliasToLuid), TT_X(ConvertInterfaceLuidToAlias), TT_X(ConvertGuidToStringA), TT_X(ConvertGuidToStringW), TT_X(ConvertStringToGuidW), TT_X(ParseNetworkString), TT_X(CreateSortedAddressPairs), TT_X(GetPerAdapterInfo), TT_X(GetUniDirectionalAdapterInfo), TT_X(GetCurrentThreadCompartmentId), TT_X(SetCurrentThreadCompartmentId), TT_X(AddIPAddress), TT_X(DeleteIPAddress), TT_X(CreateIpForwardEntry), TT_X(DeleteIpForwardEntry), TT_X(SetIpForwardEntry), TT_X(CreateIpNetEntry), TT_X(DeleteIpNetEntry), TT_X(SetIpNetEntry), TT_X(FlushIpNetTable), TT_X(CreateProxyArpEntry), TT_X(DeleteProxyArpEntry), TT_X(SetIfEntry), TT_X(SetIpStatistics), TT_X(SetIpTTL), TT_X(SetTcpEntry), TT_X(EnableRouter), TT_X(UnenableRouter), TT_X(IcmpCreateFile), TT_X(Icmp6CreateFile), TT_X(IcmpCloseHandle), TT_X(IcmpSendEcho), TT_X(IcmpSendEcho2), TT_X(IcmpSendEcho2Ex), TT_X(Icmp6SendEcho2), TT_X(IcmpParseReplies), TT_X(Icmp6ParseReplies), TT_X(GetRTTAndHopCount),
+    TT_X(GetPerTcpConnectionEStats), TT_X(GetPerTcp6ConnectionEStats), TT_X(SetPerTcpConnectionEStats), TT_X(SetPerTcp6ConnectionEStats),
+    { "_PfCreateInterface@24", (void *)tt_PfCreateInterface }, { "_PfDeleteInterface@4", (void *)tt_PfDeleteInterface },
+    { "_PfBindInterfaceToIPAddress@12", (void *)tt_PfBindInterfaceToIPAddress }, { "_PfUnBindInterface@4", (void *)tt_PfUnBindInterface })
