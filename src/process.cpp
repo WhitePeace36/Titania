@@ -747,15 +747,38 @@ static void drop_live(tt_thread *t, DWORD code)
     if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0)
         tt_process_shutdown(code);   /* the last thread */
 }
+/* A CreateThread thread's way to its start routine, in tt_thread.resume_futex: created suspended, released
+ * to start, in its start routine, or terminated before it got there. TerminateThread ends a thread that has
+ * not reached its start routine by taking it to START_KILLED instead of stopping it where it is: on its way
+ * there it holds Titania's own locks (the loader lock around DLL_THREAD_ATTACH, the heap's), and a thread
+ * parked for good inside one blocked every later thread start. Bug: terminating a thread right after
+ * CreateThread did that now and then (tests/process.c does it 50 times; under load the next thread hung). */
+enum { START_SUSPENDED = 0, START_GO = 1, START_RUNNING = 2, START_KILLED = 3 };
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
     thread_bind(t);
-    while (__atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == 0) tt_futex_wait(&t->resume_futex, 0, NULL);
-    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) for (;;) pause();   /* ExitProcess came before it ran */
-    tt_tls_alloc_for_thread(t);
-    apply_pending(t);   /* priority/affinity set before it ran */
-    tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
+    uint32_t st;
+    while ((st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE)) == START_SUSPENDED) tt_futex_wait(&t->resume_futex, START_SUSPENDED, NULL);
+    if (st != START_KILLED) {
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) for (;;) pause();   /* ExitProcess came before it ran */
+        tt_tls_alloc_for_thread(t);
+        apply_pending(t);   /* priority/affinity set before it ran */
+        tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
+        st = START_GO;
+        __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    if (st == START_KILLED) {
+        /* to the program it ended when TerminateThread returned (handle signalled with the exit code, no
+         * DLL_THREAD_DETACH); holding no lock, the host thread really ends: a mutex its DllMain code took is
+         * abandoned here, and its memory is freed */
+        thread_list_remove(t);
+        sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
+        pthread_sigmask(SIG_BLOCK, &m, NULL);
+        tt_thread_finished(t);
+        reap_threads(t);
+        return NULL;
+    }
     sigjmp_buf jb;
     t->exit_jmp = &jb;
     DWORD code;
@@ -791,7 +814,7 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
     t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
-    t->resume_futex = t->suspended ? 0 : 1;
+    t->resume_futex = t->suspended ? START_SUSPENDED : START_GO;
     tt_object *o = tt_thread_object_new(t);
     t->handle_obj = o;
     HANDLE h = tt_handle_alloc(o);          /* handle holds a reference */
@@ -900,7 +923,12 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
         pthread_mutex_unlock(&suspend_lock);
     }
     DWORD prev = t->suspended ? 1 : 0;
-    if (t->suspended) { t->suspended = 0; __atomic_store_n(&t->resume_futex, 1, __ATOMIC_RELEASE); tt_futex_wake(&t->resume_futex, 1); }
+    if (t->suspended) {
+        t->suspended = 0;
+        uint32_t st = START_SUSPENDED;   /* not over a concurrent TerminateThread's START_KILLED */
+        __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        tt_futex_wake(&t->resume_futex, 1);
+    }
     return prev;
 }
 static DWORD suspend_thread(tt_thread *t, bool locked);
@@ -1366,9 +1394,25 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
     if (t == tt_current()) tt_ExitThread(code);
     pthread_mutex_lock(&suspend_lock);
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return TRUE; }
-    if (t->suspended) {   /* never ran: the trampoline parks once it sees it finished */
-        tt_thread_terminated_at_exit(t, code);
-        __atomic_store_n(&t->resume_futex, 1, __ATOMIC_RELEASE); tt_futex_wake(&t->resume_futex, 1);
+    bool killed = false;
+    if (t->start) {   /* a CreateThread thread that has not reached its start routine ends without being stopped (thread_trampoline) */
+        uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
+        while (st != START_RUNNING && !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
+    }
+    if (killed) {
+        /* it still runs (up to the check before its start routine), so its wait and mutex lists are its own:
+         * only the handle is signalled here */
+        tt_object *o = t->handle_obj;
+        tt_obj_lock(o);
+        t->exit_code = code;
+        __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+        tt_obj_wake_locked(o);
+        tt_obj_unlock(o);
+        tt_futex_wake(&t->resume_futex, 1);
+        if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) {   /* SuspendThread had stopped it on its way: let it get to its end */
+            __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+            futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);
+        }
     } else {
         suspend_thread(t, true);
         /* it may have ended by itself meanwhile (its exit code stays) */

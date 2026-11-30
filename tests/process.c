@@ -267,6 +267,59 @@ static void test_nt_threads(void)
 
 /* ---- job objects: kernel32 and ntdll (src/spawn.cpp) ---- */
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR_;
+/* Bug: TerminateThread on a thread that had not reached its start routine parked it where it was, on its way
+ * through Titania's thread start: inside the loader lock (DLL_THREAD_ATTACH and TLS callbacks run under it)
+ * every later thread start then blocked for good. The TLS callback holds a new thread there for the test. */
+static volatile LONG tls_hold, tls_attach_seen, tls_start_ran;
+static HANDLE tls_in_attach;
+static void NTAPI tls_callback(void *module, DWORD reason, void *reserved)
+{
+    (void)module; (void)reserved;
+    if (reason == DLL_THREAD_ATTACH && tls_hold) { InterlockedIncrement(&tls_attach_seen); SetEvent(tls_in_attach); Sleep(400); }
+}
+#ifdef __GNUC__
+static PIMAGE_TLS_CALLBACK tls_callback_entry __attribute__((section(".CRT$XLB"), used)) = (PIMAGE_TLS_CALLBACK)tls_callback;
+#endif
+static __thread int tls_force_directory;   /* makes sure the image has a TLS directory */
+static DWORD WINAPI tls_start_fn(void *p) { tls_force_directory++; InterlockedIncrement(&tls_start_ran); return (DWORD)(ULONG_PTR)p; }
+static void test_terminate_starting_thread(void)
+{
+    DWORD code = 0;
+    tls_in_attach = CreateEventW(NULL, FALSE, FALSE, NULL);
+    tls_hold = 1;
+    HANDLE th = CreateThread(NULL, 0, tls_start_fn, (void *)5, 0, NULL);
+    DWORD w = WaitForSingleObject(tls_in_attach, 5000);
+    tls_hold = 0;
+    CHECK(w == WAIT_OBJECT_0 && tls_attach_seen == 1);   /* else the callback is not delivered and the test tests nothing */
+    CHECK(TerminateThread(th, 0x4321));
+    CHECK(WaitForSingleObject(th, 0) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 0x4321);   /* ended as soon as TerminateThread returns */
+    CHECK(TerminateThread(th, 1) && GetExitCodeThread(th, &code) && code == 0x4321);
+    CHECK(ResumeThread(th) == 0);
+    SetLastError(0xdeadbeef); CHECK(SuspendThread(th) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(th);
+    /* the next thread starts and ends (it blocked in the loader lock), and the loader lock is free */
+    HANDLE next = CreateThread(NULL, 0, tls_start_fn, (void *)6, 0, NULL);
+    w = WaitForSingleObject(next, 10000);
+    if (w != WAIT_OBJECT_0) { printf("FAIL line %d: a thread terminated during its start blocks every later thread\nPROCESS FAIL\n", __LINE__); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
+    CHECK(GetExitCodeThread(next, &code) && code == 6 && tls_start_ran == 1);   /* the terminated thread's start routine never ran */
+    CloseHandle(next);
+    HMODULE m = LoadLibraryA("version.dll");
+    CHECK(m != NULL); if (m) FreeLibrary(m);
+    /* suspended while starting, then terminated: it must not stay parked inside the loader lock either */
+    tls_hold = 1;
+    th = CreateThread(NULL, 0, tls_start_fn, (void *)7, 0, NULL);
+    w = WaitForSingleObject(tls_in_attach, 5000);
+    tls_hold = 0;
+    CHECK(w == WAIT_OBJECT_0 && SuspendThread(th) == 0 && TerminateThread(th, 9));
+    CHECK(WaitForSingleObject(th, 0) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 9);
+    CloseHandle(th);
+    next = CreateThread(NULL, 0, tls_start_fn, (void *)8, 0, NULL);
+    w = WaitForSingleObject(next, 10000);
+    if (w != WAIT_OBJECT_0) { printf("FAIL line %d: a thread suspended and terminated during its start blocks every later thread\nPROCESS FAIL\n", __LINE__); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
+    CHECK(GetExitCodeThread(next, &code) && code == 8 && tls_start_ran == 2);
+    CloseHandle(next); CloseHandle(tls_in_attach);
+}
+
 /* Thread memory. Bug: a thread's TEB, signal stack and TLS arrays (~90 KB) were never freed, and the
  * allocations were unchecked: a 32-bit process crashed once ~50000 threads had come and gone. Bug: a
  * CreateThread that failed (no stack) leaked the TEB and the thread object. */
@@ -874,6 +927,7 @@ int wmain(int argc, wchar_t **argv)
     }
 
     test_nt_threads();
+    test_terminate_starting_thread();
     test_thread_memory();
     test_jobs();
 
