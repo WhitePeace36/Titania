@@ -132,6 +132,27 @@ int wmain(int argc, wchar_t **argv)
         CHECK(wrong == 0);
     }
 
+    /* bug: a job kept counting (and holding) members that had exited: ActiveProcesses and the process
+     * id list included them. Windows (Wine's server): ActiveProcesses drops, TotalProcesses stays, the
+     * id list skips ended processes, IsProcessInJob still names the job */
+    {
+        HANDLE job = CreateJobObjectW(NULL, NULL);
+        CHECK(spawn(L"envcheck", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
+        CHECK(AssignProcessToJobObject(job, pi.hProcess));
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acc; DWORD rl = 0;
+        CHECK(QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &acc, sizeof acc, &rl) && acc.TotalProcesses == 1 && acc.ActiveProcesses == 1);
+        struct { DWORD n, listed; ULONG_PTR pid[4]; } ids;
+        CHECK(QueryInformationJobObject(job, JobObjectBasicProcessIdList, &ids, sizeof ids, &rl) && ids.n == 1 && ids.listed == 1 && ids.pid[0] == pi.dwProcessId);
+        ResumeThread(pi.hThread);
+        CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+        Sleep(100);   /* the exit is reported to the job right after the process is signalled */
+        CHECK(QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &acc, sizeof acc, &rl) && acc.TotalProcesses == 1 && acc.ActiveProcesses == 0);
+        CHECK(QueryInformationJobObject(job, JobObjectBasicProcessIdList, &ids, sizeof ids, &rl) && ids.n == 0 && ids.listed == 0);
+        BOOL in = FALSE; CHECK(IsProcessInJob(pi.hProcess, job, &in) && in);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CloseHandle(job);
+    }
+
     /* a kill-on-close job ends its members when the last handle closes */
     {
         HANDLE job = CreateJobObjectW(NULL, NULL);

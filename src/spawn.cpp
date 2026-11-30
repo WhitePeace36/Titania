@@ -551,8 +551,11 @@ HANDLE tt_spawn_open(DWORD pid)
 /* ================================================================== job objects */
 
 namespace {
-struct job { std::vector<tt_object *> procs; bool has_self = false; DWORD limit_flags = 0; tt_object *port = NULL; ULONG_PTR key = 0; };
+/* procs: the running members (one reference each); a member that ends leaves the list but keeps the
+ * job's id, so IsProcessInJob still names the job (Windows: the process object points at its job) */
+struct job { std::vector<tt_object *> procs; bool has_self = false; DWORD limit_flags = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0; DWORD total = 0; };
 std::vector<job *> all_jobs;   /* under job_lock */
+uint32_t job_serial;           /* under job_lock */
 pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 enum { JOB_MSG_ACTIVE_PROCESS_ZERO = 4, JOB_MSG_NEW_PROCESS = 6, JOB_MSG_EXIT_PROCESS = 7, JOB_MSG_ABNORMAL_EXIT_PROCESS = 8 };
 void job_post(job *j, DWORD msg, ULONG_PTR pid) { if (j->port) tt_iocp_post(j->port, j->key, (void *)pid, 0, msg); }
@@ -580,7 +583,9 @@ static void jobs_process_exited(tt_object *o, DWORD code)
     tt::ScopedLock l(job_lock);
     for (job *j : all_jobs) {
         bool member = false; int alive = 0;
-        for (tt_object *m : j->procs) { if (m == o) member = true; else if (!m->u.process.exited) alive++; }
+        for (size_t i = 0; i < j->procs.size(); )
+            if (j->procs[i] == o) { member = true; j->procs[i] = j->procs.back(); j->procs.pop_back(); tt_object_release(o); }   /* the monitor holds another */
+            else { if (!j->procs[i]->u.process.exited) alive++; i++; }
         if (!member) continue;
         job_post(j, code >= 0xC0000000 ? JOB_MSG_ABNORMAL_EXIT_PROCESS : JOB_MSG_EXIT_PROCESS, (ULONG_PTR)o->u.process.pid);
         if (!alive && !j->has_self) job_post(j, JOB_MSG_ACTIVE_PROCESS_ZERO, 0);
@@ -592,7 +597,7 @@ static WINAPI HANDLE tt_CreateJobObjectW(void *sa, const WCHAR *name)
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     job *j = new job();
     o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
-    { tt::ScopedLock l(job_lock); all_jobs.push_back(j); }
+    { tt::ScopedLock l(job_lock); j->id = ++job_serial; all_jobs.push_back(j); }
     return tt_handle_alloc(o);
 }
 static WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name) { (void)name; return tt_CreateJobObjectW(sa, NULL); }
@@ -603,14 +608,21 @@ static WINAPI BOOL tt_AssignProcessToJobObject(HANDLE jh, HANDLE ph)
     if (!j) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock l(job_lock);
     if (ph == (HANDLE)(LONG_PTR)-1) { j->has_self = true; return TRUE; }
-    tt_object *o = tt_handle_get(ph, TT_OBJ_PROCESS);   /* the job keeps this reference */
+    tt_object *o = tt_handle_get(ph, TT_OBJ_PROCESS);   /* the job keeps this reference while it runs */
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    j->procs.push_back(o);
+    if (o->u.process.job_id == j->id) { tt_object_release(o); return TRUE; }   /* already a member */
+    o->u.process.job_id = j->id;
+    j->total++;
     job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
-    if (o->u.process.exited) {   /* already gone: report it like the monitor would */
+    tt_obj_lock(o);   /* the monitor sets exited under the object lock, then reports to the jobs */
+    bool gone = o->u.process.exited;
+    if (!gone) j->procs.push_back(o);
+    tt_obj_unlock(o);
+    if (gone) {   /* already gone: report it like the monitor would */
         job_post(j, JOB_MSG_EXIT_PROCESS, (ULONG_PTR)o->u.process.pid);
         bool alive = false; for (tt_object *m : j->procs) if (!m->u.process.exited) alive = true;
         if (!alive && !j->has_self) job_post(j, JOB_MSG_ACTIVE_PROCESS_ZERO, 0);
+        tt_object_release(o);
     }
     return TRUE;
 }
@@ -624,7 +636,7 @@ static WINAPI BOOL tt_IsProcessInJob(HANDLE ph, HANDLE jh, BOOL *result)
     tt::ScopedLock l(job_lock);
     if (ph == (HANDLE)(LONG_PTR)-1) { *result = j->has_self; return TRUE; }
     tt::Ref p = tt::handle(ph, TT_OBJ_PROCESS);
-    for (tt_object *o : j->procs) if (p && o == p.get()) *result = TRUE;
+    if (p && p->u.process.job_id == j->id) *result = TRUE;   /* also once it has ended */
     return TRUE;
 }
 /* JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags is at offset 16 in both the basic (2) and extended (9) classes */
@@ -657,7 +669,10 @@ static WINAPI BOOL tt_QueryInformationJobObject(HANDLE jh, int cls, void *info, 
     auto need = [&](DWORD n) { if (ret) *ret = n; if (!b || len < n) { tt_set_last_error(ERROR_BAD_LENGTH); return false; } memset(b, 0, n); return true; };
     tt::ScopedLock l(job_lock);
     switch (cls) {
-    case 1: if (!need(48)) return FALSE; if (j) { *(DWORD *)(b + 36) = (DWORD)j->procs.size() + j->has_self; *(DWORD *)(b + 40) = *(DWORD *)(b + 36); } return TRUE;   /* basic accounting */
+    case 1:   /* basic accounting: TotalProcesses, ActiveProcesses */
+        if (!need(48)) return FALSE;
+        if (j) { *(DWORD *)(b + 36) = j->total + j->has_self; *(DWORD *)(b + 40) = (DWORD)j->procs.size() + j->has_self; }
+        return TRUE;
     case 2: if (!need(JOB_BASIC_LIMIT)) return FALSE; if (j) *(DWORD *)(b + 16) = j->limit_flags; return TRUE;
     case 9: if (!need(JOB_EXT_LIMIT)) return FALSE; if (j) *(DWORD *)(b + 16) = j->limit_flags; return TRUE;
     case 3: {   /* JOBOBJECT_BASIC_PROCESS_ID_LIST */

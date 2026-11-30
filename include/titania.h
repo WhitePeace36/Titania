@@ -503,7 +503,7 @@ typedef struct tt_object {
         struct { tt_thread *t; } thread;
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
-        struct { int pidfd; pid_t pid; DWORD status; bool exited; struct tt_spawn_shared *shared; } process;   /* spawn.cpp */
+        struct { int pidfd; pid_t pid; DWORD status; bool exited; struct tt_spawn_shared *shared; uint32_t job_id; } process;   /* spawn.cpp */
         struct { void *node; } key;           /* registry key (registry.cpp) */
         struct { void *data; void (*destroy)(void *); int kind; } custom;
         struct { void *port; } iocp;          /* iocp.cpp */
