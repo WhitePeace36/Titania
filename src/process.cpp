@@ -618,6 +618,7 @@ static void *thread_trampoline(void *p)
     tt_thread *t = ((tt_thread*)p);
     thread_bind(t);
     while (__atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == 0) tt_futex_wait(&t->resume_futex, 0, NULL);
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) for (;;) pause();   /* ExitProcess came before it ran */
     tt_tls_alloc_for_thread(t);
     apply_pending(t);   /* priority/affinity set before it ran */
     tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
@@ -728,6 +729,7 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
         tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1;
     }
     tt_thread *t = o->u.thread.t;
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;   /* ended (or terminated by ExitProcess: it stays stopped) */
     {   /* SuspendThread on a running thread */
         pthread_mutex_lock(&suspend_lock);
         int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
@@ -1124,6 +1126,11 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next)
             if (t != self && !t->finished && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) suspend_thread(t, true);
+        /* the stopped threads are terminated as far as the program can tell: their handles are
+         * signalled with the exit code, their mutexes abandoned (DXVK's and VKD3D-Proton's detach
+         * code joins threads; on Windows those waits return at once) */
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (t != self && !t->finished) tt_thread_terminated_at_exit(t, code);
         pthread_mutex_unlock(&tt_threads_lock);
         pthread_mutex_unlock(&suspend_lock);
         tt_fls_thread_exit(self);

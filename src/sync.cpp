@@ -1226,6 +1226,21 @@ void tt_thread_finished(tt_thread *t)
     ounlock(o);
     tt_object_release(o);
 }
+/* ExitProcess stopped t for good (Windows terminates the other threads there): it ends with the
+ * process exit code, its mutexes are abandoned and its handle is signalled, so a DLL_PROCESS_DETACH
+ * that joins a thread or reads its exit code sees what Windows shows. The stopped thread keeps its
+ * own reference (it never runs again). */
+void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
+{
+    abandon_mutexes(t);
+    tt_object *o = t->handle_obj;
+    if (!o) { t->exit_code = code; t->finished = 1; return; }
+    olock(o);
+    t->exit_code = code;
+    __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+    if (o->wait_head) wake_locked(o);
+    ounlock(o);
+}
 
 /* ------------------------------------------------------------------ events / mutexes / semaphores */
 

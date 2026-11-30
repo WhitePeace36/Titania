@@ -54,7 +54,8 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
   ends with the last program thread (threads whose start routine lies in a PE module; Titania's
   own service threads do not count) as `ExitProcess` with its exit code. `ExitProcess` (and a
   return from the entry point) takes the loader lock, stops the other threads (SuspendThread's
-  mechanism), runs the caller's FLS callbacks and then TLS callbacks and
+  mechanism; for the program they are terminated: their handles are signalled with the process
+  exit code and their mutexes abandoned, so detach code that joins a thread returns), runs the caller's FLS callbacks and then TLS callbacks and
   `DllMain(DLL_PROCESS_DETACH, lpReserved != NULL)` in reverse initialisation order; a 5 s alarm
   ends the process if that blocks. `TerminateProcess` on the own process ends it at once.
 

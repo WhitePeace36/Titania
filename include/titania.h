@@ -599,6 +599,7 @@ DWORD tt_wait_single(HANDLE h, DWORD timeout_ms, bool alertable);   /* NtWaitFor
 void tt_thread_wake(tt_thread *t);
 int tt_wait_spin_budget(void);   /* pause iterations a waiter spins before it sleeps (TITANIA_WAIT_SPIN_US) */
 void tt_thread_finished(tt_thread *t);
+void tt_thread_terminated_at_exit(tt_thread *t, DWORD code);   /* ExitProcess stopped it for good */
 
 /* ---- child processes (spawn.cpp) ----
  * CreateProcess starts another titania. Parent and child share one page (a memfd at fd 3 in the

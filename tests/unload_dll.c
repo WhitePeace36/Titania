@@ -16,6 +16,15 @@ static void report(const char *s)
     DWORD n;
     if (GetEnvironmentVariableA("TT_UNLOAD_REPORT", NULL, 0)) WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, lstrlenA(s), &n, NULL);
 }
+/* tests/process.c "detachjoin"/"detachhang" children: a worker that owns a mutex and never ends */
+static HANDLE worker, worker_mutex;
+static DWORD WINAPI worker_main(void *p) { (void)p; WaitForSingleObject(worker_mutex, INFINITE); for (;;) Sleep(1); }
+__declspec(dllexport) void start_worker(void)
+{
+    worker_mutex = CreateMutexA(NULL, FALSE, NULL);
+    worker = CreateThread(NULL, 0, worker_main, NULL, 0, NULL);
+    while (WaitForSingleObject(worker_mutex, 0) != WAIT_TIMEOUT) { ReleaseMutex(worker_mutex); Sleep(1); }   /* until the worker owns it */
+}
 static void NTAPI tls_callback(void *h, DWORD reason, void *reserved)
 {
     (void)h; (void)reserved;
@@ -35,6 +44,20 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
     if (reason == DLL_PROCESS_DETACH) {
         SetEnvironmentVariableA("TT_UNLOAD_MAIN", "detached");
         report(reserved ? "[dll detach exit]" : "[dll detach free]");
+        if (reserved && worker && GetEnvironmentVariableA("TT_UNLOAD_JOIN", NULL, 0)) {
+            /* ExitProcess terminated the worker: joining it returns at once with the process exit code,
+             * its mutex is abandoned (Windows) */
+            char b[96]; DWORD c = 0;
+            DWORD w = WaitForSingleObject(worker, 10000);
+            GetExitCodeThread(worker, &c);
+            DWORD m = WaitForSingleObject(worker_mutex, 0);
+            wsprintfA(b, "[join %lu code %lu mutex %#lx]", w, c, m);
+            report(b);
+        }
+        if (reserved && GetEnvironmentVariableA("TT_UNLOAD_HANG", NULL, 0)) {   /* a detach that never returns */
+            report("[dll detach hang]");
+            WaitForSingleObject(CreateEventA(NULL, TRUE, FALSE, NULL), INFINITE);
+        }
         if (reserved) { Sleep(100); report("[dll detach end]"); }   /* the other threads stay stopped meanwhile */
     }
     return TRUE;

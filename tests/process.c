@@ -43,6 +43,14 @@ static int child(int argc, wchar_t **argv)
         (void)w;
         ExitProcess(9);
     }
+    if (!wcscmp(mode, L"detachjoin")) {   /* DLL_PROCESS_DETACH joins a thread ExitProcess stopped */
+        SetEnvironmentVariableA("TT_UNLOAD_REPORT", "1");
+        SetEnvironmentVariableA("TT_UNLOAD_JOIN", "1");
+        HMODULE m = LoadLibraryA("unload_dll.dll");
+        if (!m) return 98;
+        ((void (*)(void))GetProcAddress(m, "start_worker"))();
+        ExitProcess(10);
+    }
     if (!wcscmp(mode, L"mainexit")) {   /* ExitThread on the main thread while another thread runs */
         CreateThread(NULL, 0, late_worker, NULL, 0, NULL);
         ExitThread(5);
@@ -131,6 +139,18 @@ int wmain(int argc, wchar_t **argv)
         if (d && e) for (const char *p = d; p < e; p++) if (*p == 'W') during++;
         CHECK(during == 0);   /* the busy thread no longer runs */
         if (!(tls && d && e && dep) || during) printf("detach child said: %s\n", o);
+    }
+    /* bug (4Classic's TClient.exe kept running after its in-game quit): the threads ExitProcess stops
+     * never ended for the program, so a DLL_PROCESS_DETACH that joins one (DXVK, VKD3D-Proton) blocked.
+     * Windows terminates them: the wait returns at once, the exit code is the process's, mutexes they
+     * owned are abandoned */
+    {
+        char o[512]; DWORD c = 0, t0 = GetTickCount();
+        CHECK(run_child(L"detachjoin", o, sizeof o, &c) && c == 10);
+        DWORD took = GetTickCount() - t0;
+        CHECK(strstr(o, "[join 0 code 10 mutex 0x80]") != NULL);
+        CHECK(took < 4000);   /* not the 5 s watchdog */
+        if (!strstr(o, "[join 0 code 10 mutex 0x80]") || took >= 4000) printf("detachjoin child (%lu ms, code %lu) said: %s\n", took, c, o);
     }
     /* bug: ExitThread on the main thread ended the process. Windows: the process lives on until its
      * last thread ends and takes that thread's exit code */
