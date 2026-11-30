@@ -1,4 +1,10 @@
 # Titania - Wayland-native Windows compatibility runtime (x86-64 Linux)
+# Use every CPU core unless the caller chose: an explicit -jN / -j / -l (also inherited by
+# sub-makes through the jobserver) wins. JOBS=N overrides the core count.
+JOBS    ?= $(shell nproc 2>/dev/null || echo 1)
+ifeq ($(filter -j% -l% --jobserver%,$(MAKEFLAGS)),)
+MAKEFLAGS += -j$(JOBS)
+endif
 CC      ?= gcc
 CXX     ?= g++
 # ARCH=i386 builds the 32-bit runtime (build32/titania) for 32-bit PE programs; the 64-bit
@@ -64,6 +70,13 @@ OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
 all: $(BUILD)/titania $(BUILD)/ntdll.so
 all32:
 	$(MAKE) ARCH=i386 all
+
+# everything in one go: 64- and 32-bit runtimes, both test suites' programs, and deps/
+# (Titania's own DXVK + VKD3D-Proton; skipped when already up to date)
+everything:
+	$(MAKE) ARCH=x86_64 all test-bins
+	$(MAKE) ARCH=i386 all test-bins
+	$(MAKE) deps
 
 $(BUILD)/titania: $(OBJS) src/unixlib.dynlist
 	$(CXX) -o $@.tmp $(OBJS) -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
@@ -306,4 +319,4 @@ uninstall:
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: all clean check test-bins install uninstall deps
+.PHONY: all all32 everything clean check check32 test-bins install uninstall deps

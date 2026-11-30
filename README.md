@@ -67,7 +67,10 @@ from them), and a Vulkan loader + driver at runtime. OpenGL needs `libEGL.so.1`,
 `libOpenGL.so.0` and `libwayland-egl.so.1` at runtime (loaded on first use). Vulkan headers
 are vendored. Audio goes through PipeWire (pipewire-pulse) or PulseAudio.
 
+`make` uses every CPU core by default (`-j$(nproc)`); an explicit `-jN` or `JOBS=N` overrides it.
+
 ```sh
+make everything           # all of it: 64- and 32-bit runtimes, both test suites' programs, deps/
 make                      # -> build/titania
 make deps                 # -> deps/: Titania's own DXVK (patched, built from source) and VKD3D-Proton
 make all32                # -> build32/titania, the 32-bit runtime (needs lib32-libpulse, lib32-pixman,
@@ -90,7 +93,7 @@ TITANIA_TEST_KWIN=1 ...                      # the Wayland tests on a private kw
 ## Install
 
 ```sh
-make && make all32 && make deps       # the 32-bit runtime and deps/ are installed when built
+make everything                       # the 32-bit runtime and deps/ are installed when built
 sudo make install                     # PREFIX=/usr/local; also DESTDIR, BINDIR, LIBDIR, DATADIR
 sudo make uninstall                   # same PREFIX/LIBDIR: removes exactly what install listed
 titania --clean-cache                 # delete your caches (images, downloaded VC++ installers)
