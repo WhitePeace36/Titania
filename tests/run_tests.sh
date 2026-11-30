@@ -332,7 +332,7 @@ run "dpi manifest <dpiAwareness> list (PerMonitorV2 wins over dpiAware; set befo
 run "dpi manifest <dpiAware> only (system aware)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_sys.exe sys
 run "msgqueue (GetQueueStatus, PM_QS_* and hWnd filters, posted/input/paint/timer order, MsgWaitForMultipleObjectsEx, WaitMessage)" "MSGQUEUE OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania msgqueue.exe
 run "msgqueue send stress (cross-thread SendMessage vs PeekMessage + MsgWaitForMultipleObjects on one CPU: no stall)" "MSGQUEUE OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 taskset -c 0 ../titania msgqueue.exe sendstress
-run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected)" "XWINDOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania xwindow.exe
+run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected; dmabuf feedback tranches, modifier choice)" "XWINDOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe
 run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_SETCURSOR/WM_MOUSEACTIVATE/WM_PARENTNOTIFY, double clicks, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
 
@@ -378,6 +378,7 @@ remote_tests() {
     remote_test "remote swapchain: a presenter with wrong explicit-sync messages; DRM syncobj helpers" misuse $rs
     remote_test "remote swapchain: the presenter dies with frames in flight, a second one presents" crash $rs
     remote_test "remote swapchain: the owner has a Vulkan surface on the window (implicit sync), then not any more" local $rs
+    remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out tranche)" fullscreen $rs
     remote_test "remote swapchain: the window is destroyed (VK_ERROR_SURFACE_LOST_KHR)" lost $rs
     remote_test "remote swapchain: the owning process dies (VK_ERROR_SURFACE_LOST_KHR)" kill $rs
     if [ $rs = sync ]; then

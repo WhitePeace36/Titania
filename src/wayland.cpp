@@ -72,6 +72,7 @@ struct tt_wl_window {
     struct wp_tearing_control_v1 *tearing;
     struct wp_linux_drm_syncobj_surface_v1 *syncobj = NULL;   /* explicit sync for other processes' frames on vk_surface */
     int local_presenters = 0;   /* Vulkan surfaces and GL on vk_surface: they own its syncobj object */
+    struct dmabuf_fb *content_fb = NULL;   /* linux-dmabuf feedback for vk_surface (frames of other processes) */
     struct wl_buffer *bg;
     int app_w, app_h;       /* client size as the application sees it */
     int surf_w, surf_h;     /* logical size of the surface on screen */
@@ -171,6 +172,8 @@ static struct {
     bool allow_tearing;     /* TITANIA_ALLOW_TEARING set (not empty, not "0") and the manager bound */
     struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
     struct wp_linux_drm_syncobj_manager_v1 *syncobj_mgr;   /* their explicit synchronisation */
+    uint32_t dmabuf_version;                 /* 4: feedback objects instead of modifier events */
+    bool test_scanout;                       /* test hook: surface feedback tranches count as scan-out */
     struct xdg_activation_v1 *activation;
     struct zwp_text_input_manager_v3 *ti_mgr;
     struct zwp_text_input_v3 *text_input;     /* the input method (imm.cpp) */
@@ -215,6 +218,7 @@ static struct {
 } wl;
 
 void tt_wl_lock(void) { pthread_mutex_lock(&wl.lock); }
+static void dmabuf_fb_end(struct dmabuf_fb *f);
 void tt_wl_unlock(void) { pthread_mutex_unlock(&wl.lock); }
 bool tt_wl_available(void);
 static void flush(void) { if (wl.display) wl_display_flush(wl.display); }
@@ -1488,6 +1492,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->ksi) { zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi); ww->ksi = NULL; }
     if (ww->syncobj) wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj);
     ww->syncobj = NULL;
+    dmabuf_fb_end(ww->content_fb);
     if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
     if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);
     /* vk_surface belongs to the Vulkan swapchain's lifetime; destroyed with the window */
@@ -1757,7 +1762,7 @@ bool tt_wl_has_tearing_control(void) { return wl.tearing_mgr != NULL; }
 
 /* ------------------------------------------------------------------ dmabufs from other processes */
 
-static std::vector<std::pair<uint32_t, uint64_t>> dmabuf_mods;   /* (DRM format, modifier) the compositor takes */
+static std::vector<std::pair<uint32_t, uint64_t>> dmabuf_mods;   /* (DRM format, modifier) the compositor takes: v3 modifier events */
 static void dmabuf_format(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f) { (void)d; (void)z; (void)f; }   /* v3 sends modifier events */
 static void dmabuf_modifier(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f, uint32_t hi, uint32_t lo)
 {
@@ -1765,12 +1770,134 @@ static void dmabuf_modifier(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f, 
     tt_wl_lock(); dmabuf_mods.push_back({ f, ((uint64_t)hi << 32) | lo }); tt_wl_unlock();
 }
 static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = { dmabuf_format, dmabuf_modifier };
-bool tt_wl_dmabuf_formats(std::vector<std::pair<uint32_t, uint64_t>> *out)
+
+/* linux-dmabuf v4: feedback objects (the default one, and one per content surface that gets
+ * frames of another process). A feedback is a format table (an fd to map: 16-byte entries of
+ * format, padding, modifier) and tranches of indices into it, best first, each with flags; `done`
+ * makes the tranches received since the last one current. State under the lock; the structs are
+ * never freed (an event may be on its way to the listener). */
+struct dmabuf_fb {
+    struct zwp_linux_dmabuf_feedback_v1 *obj;
+    void *table; size_t table_size;
+    std::vector<tt_dmabuf_fmt> tranche, pending, current;
+    uint32_t tranche_flags;
+    bool done;
+};
+static dmabuf_fb dmabuf_default;
+static void dfb_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *o)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    tt_wl_lock();
+    f->current.swap(f->pending); f->pending.clear(); f->tranche.clear(); f->tranche_flags = 0;
+    f->done = true;
+    tt_wl_unlock();
+}
+static void dfb_table(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, int32_t fd, uint32_t size)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    void *m = size ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    close(fd);
+    tt_wl_lock();
+    if (f->table) munmap(f->table, f->table_size);
+    f->table = m == MAP_FAILED ? NULL : m; f->table_size = f->table ? size : 0;
+    tt_wl_unlock();
+}
+static void dfb_device(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, struct wl_array *dev) { (void)d; (void)o; (void)dev; }
+static void dfb_tranche_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *o)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    tt_wl_lock();
+    for (tt_dmabuf_fmt e : f->tranche) {   /* a pair keeps the place (and flags) of the first, best tranche that has it */
+        bool have = false;
+        for (const tt_dmabuf_fmt &p : f->pending) if (p.format == e.format && p.modifier == e.modifier) { have = true; break; }
+        e.flags = (f->tranche_flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT) ? XPF_SCANOUT : 0;
+        if (!have) f->pending.push_back(e);
+    }
+    f->tranche.clear(); f->tranche_flags = 0;
+    tt_wl_unlock();
+}
+static void dfb_tranche_formats(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, struct wl_array *idx)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    tt_wl_lock();
+    for (size_t i = 0; i + 2 <= idx->size; i += 2) {
+        uint16_t k; memcpy(&k, (const char *)idx->data + i, 2);
+        if (((size_t)k + 1) * 16 > f->table_size) continue;   /* beyond the table (or no table): not a format */
+        tt_dmabuf_fmt e = {};
+        memcpy(&e.format, (const char *)f->table + (size_t)k * 16, 4);
+        memcpy(&e.modifier, (const char *)f->table + (size_t)k * 16 + 8, 8);
+        f->tranche.push_back(e);
+    }
+    tt_wl_unlock();
+}
+static void dfb_tranche_flags(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, uint32_t flags)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    tt_wl_lock(); f->tranche_flags = flags; tt_wl_unlock();
+}
+static const struct zwp_linux_dmabuf_feedback_v1_listener dfb_listener = { dfb_done, dfb_table, dfb_device, dfb_tranche_done, dfb_device, dfb_tranche_formats, dfb_tranche_flags };
+/* the feedback's surface goes; under the lock */
+static void dmabuf_fb_end(struct dmabuf_fb *f)
+{
+    if (!f) return;
+    if (f->obj) zwp_linux_dmabuf_feedback_v1_destroy(f->obj);
+    f->obj = NULL;
+    if (f->table) munmap(f->table, f->table_size);
+    f->table = NULL; f->table_size = 0;
+    f->tranche.clear(); f->pending.clear(); f->current.clear(); f->done = false;
+}
+uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *out, bool wait)
 {
     out->clear();
-    if (!tt_wl_available() || !wl.dmabuf) return false;
-    tt_wl_lock(); *out = dmabuf_mods; tt_wl_unlock();
-    return true;
+    if (!tt_wl_available() || !wl.dmabuf) return 0;
+    tt_wl_lock();
+    struct tt_wl_window *ww = (w && !w->destroyed && w->wl && w->wl->surface) ? w->wl : NULL;
+    dmabuf_fb *sf = NULL;
+    if (ww && wl.dmabuf_version >= 4) {
+        if (!ww->content_fb && wait) {
+            ensure_vk_surface(ww);
+            ww->content_fb = new dmabuf_fb{};
+            ww->content_fb->obj = zwp_linux_dmabuf_v1_get_surface_feedback(wl.dmabuf, ww->vk_surface);
+            zwp_linux_dmabuf_feedback_v1_add_listener(ww->content_fb->obj, &dfb_listener, ww->content_fb);
+            flush();
+        }
+        sf = ww->content_fb;
+        /* the first feedback comes with the compositor's next events: a moment, not on the event thread */
+        for (int i = 0; wait && sf && sf->obj && !sf->done && i < 100; i++) { tt_wl_unlock(); usleep(5000); tt_wl_lock(); }
+        if (sf && (ww->win != w || !sf->done)) sf = NULL;   /* the window went meanwhile, or no answer: the default list */
+    }
+    if (sf) *out = sf->current;
+    else if (wl.dmabuf_version >= 4) *out = dmabuf_default.current;
+    else for (auto &p : dmabuf_mods) out->push_back({ p.first, 0, p.second });
+    /* scan-out only means something while the window covers its output */
+    bool fs = sf && ww->fullscreen;
+    uint64_t key = 0xcbf29ce484222325ull;
+    for (tt_dmabuf_fmt &e : *out) {
+        if (fs && wl.test_scanout) e.flags = XPF_SCANOUT;
+        if (!fs) e.flags = 0;
+        key = (key ^ e.format) * 0x100000001b3ull; key = (key ^ e.flags) * 0x100000001b3ull; key = (key ^ e.modifier) * 0x100000001b3ull;
+    }
+    tt_wl_unlock();
+    return key ? key : 1;
+}
+void tt_wl_test_dmabuf_scanout(bool on) { tt_wl_lock(); wl.test_scanout = on; tt_wl_unlock(); }
+int tt_wl_test_dmabuf_feedback(const void *table, uint32_t size, const void *scan, uint32_t nscan, const void *rest, uint32_t nrest, tt_dmabuf_fmt *out, int max)
+{
+    static dmabuf_fb f;   /* one test at a time */
+    int fd = memfd_create("titania-dmabuf-test", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (size && write(fd, table, size) != (ssize_t)size) { close(fd); return -1; }
+    dfb_table(&f, NULL, fd, size);
+    struct wl_array a = { nscan, nscan, (void *)scan }, b = { nrest, nrest, (void *)rest };
+    dfb_tranche_formats(&f, NULL, &a); dfb_tranche_flags(&f, NULL, ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT); dfb_tranche_done(&f, NULL);
+    dfb_tranche_formats(&f, NULL, &b); dfb_tranche_done(&f, NULL);
+    dfb_done(&f, NULL);
+    tt_wl_lock();
+    int n = 0;
+    for (const tt_dmabuf_fmt &e : f.current) if (n < max) out[n++] = e;
+    dmabuf_fb_end(&f);
+    tt_wl_unlock();
+    return n;
 }
 struct dmabuf_rel { void (*cb)(void *); void *data; };
 static void dmabuf_release(void *d, struct wl_buffer *b) { (void)b; dmabuf_rel *r = (dmabuf_rel *)d; r->cb(r->data); }
@@ -2804,7 +2931,14 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) wl.idle_mgr = BIND(zwp_idle_inhibit_manager_v1_interface, 1);
     else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);
-    else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && version >= 3) { wl.dmabuf = BIND(zwp_linux_dmabuf_v1_interface, 3); zwp_linux_dmabuf_v1_add_listener(wl.dmabuf, &dmabuf_listener, NULL); }
+    else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && version >= 3 && !wl.dmabuf) {
+        wl.dmabuf = BIND(zwp_linux_dmabuf_v1_interface, 4); wl.dmabuf_version = version < 4 ? version : 4;
+        zwp_linux_dmabuf_v1_add_listener(wl.dmabuf, &dmabuf_listener, NULL);
+        if (wl.dmabuf_version >= 4) {   /* v4: no modifier events; the default feedback has the formats */
+            dmabuf_default.obj = zwp_linux_dmabuf_v1_get_default_feedback(wl.dmabuf);
+            zwp_linux_dmabuf_feedback_v1_add_listener(dmabuf_default.obj, &dfb_listener, &dmabuf_default);
+        }
+    }
     else if (!strcmp(iface, wp_linux_drm_syncobj_manager_v1_interface.name)) wl.syncobj_mgr = BIND(wp_linux_drm_syncobj_manager_v1_interface, 1);
     else if (!strcmp(iface, xdg_activation_v1_interface.name)) wl.activation = BIND(xdg_activation_v1_interface, 1);
     else if (!strcmp(iface, wl_output_interface.name)) add_output(BIND(wl_output_interface, 4));

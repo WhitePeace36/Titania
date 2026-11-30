@@ -76,6 +76,69 @@ static int gone(HWND h)
     return fails ? 1 : 0;
 }
 
+/* linux-dmabuf v4 feedback and the choice of modifiers for swapchains on another process's window,
+ * through the runtime's test hook (TITANIA_TEST_HOOKS=1): no compositor needed */
+struct fmt { UINT format, flags; unsigned long long modifier; };
+#define XR24 0x34325258u
+#define AR24 0x34325241u
+#define XB24 0x34324258u
+static void test_dmabuf(void)
+{
+    int WINAPI (*hook)(int, const void *, UINT, const void *, UINT, const void *, UINT, void *, int) =
+        (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaDmabufTest");
+    CHECK(hook != NULL);
+    if (!hook) return;
+    /* the format table: 16-byte entries (format, padding, modifier); the padding is not ours to read */
+    struct fmt table[4] = { { XR24, 0xdeadbeef, 0xA }, { XR24, 0xdeadbeef, 0xB }, { AR24, 0xdeadbeef, 0xA }, { XB24, 0xdeadbeef, 0 } };
+    struct fmt out[8];
+    /* two tranches, the scan-out one first: a pair in both keeps the first place and the flag */
+    unsigned short scan[] = { 1 }, rest[] = { 0, 1, 2, 3 };
+    memset(out, 0xEE, sizeof out);
+    CHECK(hook(0, table, sizeof table, scan, sizeof scan, rest, sizeof rest, out, 8) == 4);
+    CHECK(out[0].format == XR24 && out[0].modifier == 0xB && out[0].flags == 1);
+    CHECK(out[1].format == XR24 && out[1].modifier == 0xA && out[1].flags == 0);
+    CHECK(out[2].format == AR24 && out[2].modifier == 0xA && out[2].flags == 0);
+    CHECK(out[3].format == XB24 && out[3].modifier == 0 && out[3].flags == 0);
+    CHECK(out[4].format == 0xEEEEEEEE);
+    /* indices beyond the table are no formats */
+    unsigned short far1[] = { 7 }, far2[] = { 3, 4, 0xFFFF };
+    CHECK(hook(0, table, sizeof table, far1, sizeof far1, far2, sizeof far2, out, 8) == 1 && out[0].format == XB24 && out[0].flags == 0);
+    /* a table that ends in the middle of an entry: that entry does not exist */
+    unsigned short three[] = { 0, 1, 2 };
+    CHECK(hook(0, table, 40, NULL, 0, three, sizeof three, out, 8) == 2 && out[1].modifier == 0xB);
+    /* no table at all (size 0, cannot be mapped) */
+    CHECK(hook(0, table, 0, scan, sizeof scan, rest, sizeof rest, out, 8) == 0);
+    /* an index array with an odd byte count: the half index is dropped */
+    CHECK(hook(0, table, sizeof table, NULL, 0, three, 3, out, 8) == 1 && out[0].modifier == 0xA);
+    /* empty tranches; fewer entries wanted than there are (the rest of out stays) */
+    CHECK(hook(0, table, sizeof table, NULL, 0, NULL, 0, out, 8) == 0);
+    memset(out, 0xEE, sizeof out);
+    CHECK(hook(0, table, sizeof table, scan, sizeof scan, rest, sizeof rest, out, 2) == 2 && out[1].modifier == 0xA && out[2].format == 0xEEEEEEEE);
+    CHECK(hook(0, table, sizeof table, scan, sizeof scan, rest, sizeof rest, out, 0) == 0);
+
+    /* the presenter's modifiers: the device's that the compositor takes, in the compositor's order;
+     * only the scan-out ones when the device has any of them */
+    struct fmt list[] = { { XR24, 0, 0xC }, { XR24, 1, 0xB }, { XR24, 0, 0xA }, { AR24, 0, 0xD }, { XR24, 0, 0xA }, { XR24, 1, 0xF } };
+    unsigned long long ours[] = { 0xA, 0xB, 0xE, 0xC }, got[8];
+    memset(got, 0xEE, sizeof got);
+    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (1 | 0x40000000) && got[0] == 0xB);   /* 0xF is scan-out too, but not the device's */
+    list[1].flags = 0; list[5].flags = 0;
+    memset(got, 0xEE, sizeof got);
+    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == 3 && got[0] == 0xC && got[1] == 0xB && got[2] == 0xA && got[3] == 0xEEEEEEEEEEEEEEEEull);   /* no duplicate, not 0xE */
+    list[2].flags = 1;   /* scan-out after others: still alone */
+    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (1 | 0x40000000) && got[0] == 0xA);
+    list[1].flags = 1;   /* two: in the compositor's order */
+    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (2 | 0x40000000) && got[0] == 0xB && got[1] == 0xA);
+    CHECK(hook(1, list, 6, ours, 4, NULL, AR24, got, 8) == 0);     /* the compositor's 0xD is not the device's */
+    CHECK(hook(1, list, 6, ours, 4, NULL, XB24, got, 8) == 0);     /* a format the compositor does not list */
+    CHECK(hook(1, list, 6, ours, 0, NULL, XR24, got, 8) == 0);     /* a device without modifiers */
+    memset(got, 0xEE, sizeof got);
+    CHECK(hook(1, list, 0, ours, 4, NULL, XR24, got, 8) == 4 && got[0] == 0xA && got[3] == 0xC);   /* no dmabuf list at all: the device's choice */
+    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 3) == -1);    /* no room for the device's modifiers */
+    CHECK(hook(1, list, 513, ours, 4, NULL, XR24, got, 8) == -1);  /* more entries than a list holds */
+    CHECK(hook(3, list, 6, ours, 4, NULL, XR24, got, 8) == -1);    /* no such hook */
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child(argc, argv);
@@ -109,6 +172,8 @@ int main(int argc, char **argv)
     rc = run(args);
     CHECK(rc == 0);
     if (rc) printf("gone: exit code %d\n", rc);
+
+    test_dmabuf();
 
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("XWINDOW OK\n");

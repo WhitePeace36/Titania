@@ -25,6 +25,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
  *   local     the owner has a Vulkan surface of its own on the window: its WSI owns the content
  *             surface's explicit-sync object, so the other process's frames are implicitly
  *             synchronised (and still shown); once that surface is destroyed, explicit sync again
+ *   fullscreen  the window goes fullscreen under the presenter: the compositor's formats for it
+ *             change (a scan-out tranche; the test hook makes every tranche one), the swapchain
+ *             reports VK_SUBOPTIMAL_KHR, and a new one does not
  *   lost      the window is destroyed while the presenter runs: it must see VK_ERROR_SURFACE_LOST_KHR
  *   kill      the owning process dies instead */
 static DWORD remote_child(int frames, HWND hwnd, const char *mode, int wait_ms, HANDLE *process)
@@ -60,6 +63,26 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         }
         code = 99; GetExitCodeProcess(child, &code);
         printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        return code ? 1 : 0;
+    }
+    if (!strcmp(mode, "fullscreen")) {
+        int WINAPI (*hook)(int, const void *, UINT, const void *, UINT, const void *, UINT, void *, int) =
+            (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaDmabufTest");
+        if (!hook || hook(2, NULL, 1, NULL, 0, NULL, 0, NULL, 0) != 0) { printf("VKCLEAR REMOTE FAIL (no TitaniaDmabufTest: TITANIA_TEST_HOOKS=1?)\n"); return 1; }
+        HANDLE child = NULL;
+        code = remote_child(1000000, hwnd, mode, 1000, &child);
+        if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
+        SetWindowLongW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(hwnd, NULL, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), SWP_NOZORDER | SWP_FRAMECHANGED);
+        printf("the window is fullscreen\n"); fflush(stdout);
+        for (;;) {
+            DWORD w = MsgWaitForMultipleObjects(1, &child, FALSE, 30000, QS_ALLINPUT);
+            if (w != WAIT_OBJECT_0 + 1) break;
+            MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        }
+        code = 99; GetExitCodeProcess(child, &code);
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
         return code ? 1 : 0;
     }
     if (!strcmp(mode, "local")) {
@@ -123,6 +146,9 @@ int main(int argc, char **argv)
     const char *rmode = foreign && argc > 4 ? argv[4] : "";
     int hold = !strcmp(rmode, "hold"), recreate = !strcmp(rmode, "recreate"), crash = !strcmp(rmode, "crash");
     int want_lost = !strcmp(rmode, "lost") || !strcmp(rmode, "kill");
+    /* "fullscreen": runs until the swapchain is suboptimal, makes a new one, then frames_after more
+     * frames that must all be VK_SUCCESS */
+    int want_sub = !strcmp(rmode, "fullscreen"), subs = 0, frames_after = -1, sub_late = 0;
     if (!strcmp(rmode, "nooffer")) {   /* the owner presents itself: it must not offer explicit sync */
         int WINAPI (*xp)(HWND, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXpTest");
         int chan = xp ? xp(foreign, 0) : -2;
@@ -247,6 +273,7 @@ int main(int argc, char **argv)
         if (frames < nheld) { idx = held[frames]; as = held_sem[frames]; }
         else ar = vkAcquireNextImageKHR(dev, chain, UINT64_MAX, acq, VK_NULL_HANDLE, &idx);
         if (ar < 0) { printf("acquire failed %d\n", ar); lost = ar; break; }
+        if (want_sub && ar == VK_SUBOPTIMAL_KHR) { if (frames_after < 0) subs++; else sub_late++; }
         if (recreate && frames == frames_wanted / 3) {   /* the old swapchain still has this image to present */
             sw.oldSwapchain = chain;
             CHECK(vkCreateSwapchainKHR(dev, &sw, NULL, &next_chain));
@@ -270,6 +297,16 @@ int main(int argc, char **argv)
         VkResult pr = vkQueuePresentKHR(q, &pi);
         if (pr < 0) { printf("present failed %d\n", pr); lost = pr; break; }
         frames++;
+        if (want_sub) {
+            if (pr == VK_SUBOPTIMAL_KHR) { if (frames_after < 0) subs++; else sub_late++; }
+            if (frames_after < 0 && GetTickCount() - started > 20000) break;
+            if (frames_after < 0 && subs) {   /* as an application does: a new swapchain */
+                printf("suboptimal after %d frames (acquire %d, present %d): a new swapchain\n", frames, ar, pr);
+                sw.oldSwapchain = chain;
+                CHECK(vkCreateSwapchainKHR(dev, &sw, NULL, &next_chain));
+                frames_after = 0;
+            } else if (frames_after >= 0 && ++frames_after >= 60) break;
+        }
         if (next_chain) {   /* the retired swapchain presented its last image: on with the new one */
             vkDeviceWaitIdle(dev); vkDestroySwapchainKHR(dev, chain, NULL);
             chain = next_chain; next_chain = VK_NULL_HANDLE;
@@ -278,6 +315,12 @@ int main(int argc, char **argv)
         }
     }
     if (crash) { printf("the presenting process dies after %d frames\n", frames); fflush(stdout); TerminateProcess(GetCurrentProcess(), 77); }
+    if (want_sub) {
+        int ok = subs > 0 && frames_after >= 60 && !sub_late && !lost;
+        printf("%s (suboptimal %d times, then %d frames, %d of them suboptimal, result %d)\n", ok ? "VKCLEAR OK" : "VKCLEAR FAIL", subs, frames_after, sub_late, lost);
+        vkDeviceWaitIdle(dev); vkDestroySwapchainKHR(dev, chain, NULL);
+        return ok ? 0 : 1;
+    }
     if (want_lost) {   /* the window (or its process) went away under the swapchain */
         printf("%s (result %d after %d frames)\n", lost == VK_ERROR_SURFACE_LOST_KHR ? "VKCLEAR LOST OK" : "VKCLEAR LOST FAIL", lost, frames);
         return lost == VK_ERROR_SURFACE_LOST_KHR ? 0 : 1;

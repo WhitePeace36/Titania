@@ -173,6 +173,25 @@ ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms)
     return r > 0 ? r : -1;
 }
 
+uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t *out, bool *scanout)
+{
+    uint32_t count = f->count < TT_XP_MAX_FORMATS ? f->count : TT_XP_MAX_FORMATS, k = 0, ks = 0;
+    if (scanout) *scanout = false;
+    if (!count) { for (uint32_t i = 0; i < n; i++) out[i] = ours[i]; return n; }   /* no dmabuf list: the device's choice */
+    /* in the owner's order of preference; the scan-out ones are gathered at the front */
+    for (uint32_t i = 0; i < count; i++) {
+        if (f->f[i].format != format) continue;
+        bool mine = false, dup = false;
+        for (uint32_t j = 0; j < n && !mine; j++) mine = ours[j] == f->f[i].modifier;
+        for (uint32_t j = 0; j < k && !dup; j++) dup = out[j] == f->f[i].modifier;
+        if (!mine || dup || k >= n) continue;
+        if (f->f[i].flags & XPF_SCANOUT) { for (uint32_t j = k; j > ks; j--) out[j] = out[j - 1]; out[ks++] = f->f[i].modifier; k++; }
+        else out[k++] = f->f[i].modifier;
+    }
+    if (ks) { if (scanout) *scanout = true; return ks; }
+    return k;
+}
+
 bool tt_xp_explicit_sync(void)
 {
     static int state;   /* 0 not read, 1 on, 2 off */
@@ -211,6 +230,8 @@ struct channel {
     bool in_flight, closed;
     uint64_t flight_since, generation;
     struct wp_linux_drm_syncobj_timeline_v1 *acquire;   /* explicit sync: the presenter's rendering */
+    uint64_t formats_key, formats_checked;   /* the list XP_FORMATS had; when it was last compared (ms) */
+    bool suboptimal;                         /* XP_SUBOPTIMAL was said */
 };
 uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
@@ -286,16 +307,29 @@ void *channel_thread(void *arg)
     static pthread_mutex_t fl = PTHREAD_MUTEX_INITIALIZER;
     {
         tt::ScopedLock l(fl);
-        std::vector<std::pair<uint32_t, uint64_t>> v;
-        tt_wl_dmabuf_formats(&v);
+        std::vector<tt_dmabuf_fmt> v;
+        c->formats_key = tt_wl_dmabuf_window_formats(tt_window_get(c->hwnd), &v, true);
+        c->formats_checked = now_ms();
         memset(&f, 0, sizeof f);
         f.op = XP_FORMATS;
         if (tt_xp_explicit_sync() && tt_wl_syncobj_usable(tt_window_get(c->hwnd))) f.flags |= XPF_SYNCOBJ;
-        for (auto &p : v) if (f.count < TT_XP_MAX_FORMATS) { f.f[f.count].format = p.first; f.f[f.count].modifier = p.second; f.count++; }
+        for (auto &p : v) if (f.count < TT_XP_MAX_FORMATS) f.f[f.count++] = p;
         tt_xp_send(c->sock, &f, offsetof(tt_xp_formats, f) + f.count * sizeof f.f[0], -1);
     }
     TT_TRACE("window %p: another process presents into it\n", c->hwnd);
     for (;;) {
+        /* another list of formats now (fullscreen, another output): a new swapchain would do better */
+        if (!c->suboptimal && now_ms() - c->formats_checked >= 250) {
+            std::vector<tt_dmabuf_fmt> v;
+            c->formats_checked = now_ms();
+            uint64_t key = tt_wl_dmabuf_window_formats(tt_window_get(c->hwnd), &v, false);
+            if (key && key != c->formats_key) {
+                tt_xp_msg m = {}; m.op = XP_SUBOPTIMAL;
+                send(c->sock, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL);
+                c->suboptimal = true;
+                TT_TRACE("window %p: the dmabuf formats for another process's frames changed\n", c->hwnd);
+            }
+        }
         tt_xp_msg m; int fd;
         ssize_t n = tt_xp_recv(c->sock, &m, sizeof m, &fd, 50);
         if (n == 0) {   /* a frame callback that does not come (window hidden): move on after 100 ms */
@@ -355,7 +389,7 @@ void *channel_thread(void *arg)
 
 bool tt_xwin_serve_present(int sock, uint32_t hwnd)
 {
-    channel *c = new channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0, NULL };
+    channel *c = new channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0, NULL, 0, 0, false };
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
     bool ok = pthread_create(&t, &at, channel_thread, c) == 0;

@@ -488,6 +488,7 @@ struct rswap {
     VkFence fence;
     uint32_t next;
     bool lost;
+    bool suboptimal;   /* the owner's formats changed (XP_SUBOPTIMAL): a new swapchain would be allocated differently */
     VkPresentModeKHR mode;
     /* explicit sync: the acquire timeline, a syncobj to carry sync files into it, the last point */
     bool sync;
@@ -706,6 +707,7 @@ bool drain(rswap *r, int timeout_ms)
         if (fd >= 0) close(fd);
         if (n == 0) return true;
         if (n < 0) { r->lost = true; return false; }
+        if (n == (ssize_t)sizeof m && m.op == XP_SUBOPTIMAL) r->suboptimal = true;
         if (n == (ssize_t)sizeof m && m.op == XP_RELEASE && m.id < r->images.size()) {
             rimage &i = r->images[m.id];
             /* explicit sync: only the present it names (a late answer for an earlier present of the
@@ -769,26 +771,25 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     tt_xwin_info info;
     int sock = tt_xwin_channel(hwnd, &info);
     if (sock < 0) return VK_ERROR_SURFACE_LOST_KHR;
-    rswap *r = new rswap{ VK_NULL_HANDLE, d, sock, hwnd, ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, {}, VK_NULL_HANDLE, 0, false, ci->presentMode,
+    rswap *r = new rswap{ VK_NULL_HANDLE, d, sock, hwnd, ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, {}, VK_NULL_HANDLE, 0, false, false, ci->presentMode,
                           false, 0, 0, 0, -1 };
     /* the owner's compositor formats come first */
     static tt_xp_formats f;
     static pthread_mutex_t fl = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint64_t> theirs;
-    bool have_dmabuf, owner_sync;
+    std::vector<uint64_t> ours = device_modifiers(d->pd, ci->imageFormat), mods(ours.size());
+    bool owner_sync, scanout = false;
     {
         tt::ScopedLock l(fl);
         int fd;
         ssize_t n = tt_xp_recv(sock, &f, sizeof f, &fd, 5000);
         if (fd >= 0) close(fd);
         if (n < (ssize_t)offsetof(tt_xp_formats, f) || f.op != XP_FORMATS) { rswap_free(r, dev); return VK_ERROR_SURFACE_LOST_KHR; }
-        for (uint32_t i = 0; i < f.count && i < TT_XP_MAX_FORMATS; i++) if (f.f[i].format == drm) theirs.push_back(f.f[i].modifier);
-        have_dmabuf = f.count > 0;
+        if (f.count > (n - offsetof(tt_xp_formats, f)) / sizeof f.f[0]) f.count = (uint32_t)((n - offsetof(tt_xp_formats, f)) / sizeof f.f[0]);
+        mods.resize(tt_xp_pick_modifiers(&f, drm, ours.data(), (uint32_t)ours.size(), mods.data(), &scanout));
         owner_sync = (f.flags & XPF_SYNCOBJ) != 0;
     }
-    std::vector<uint64_t> mods, ours = device_modifiers(d->pd, ci->imageFormat);
-    for (uint64_t m : ours) if (!have_dmabuf || std::find(theirs.begin(), theirs.end(), m) != theirs.end()) mods.push_back(m);
     if (mods.empty()) { tt_log("vulkan: no dmabuf modifier for format %d that both the GPU and the compositor take\n", ci->imageFormat); rswap_free(r, dev); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
+    if (scanout) TT_TRACE("remote swapchain: %zu modifiers of the compositor's scan-out tranche (fullscreen window)\n", mods.size());
     uint32_t count = ci->minImageCount < 3 ? 3 : ci->minImageCount;
     bool ok = make_images(r, dev, ci, mods, drm, count);
     if (!ok && (mods.size() > 1 || mods[0] != 0) && std::find(mods.begin(), mods.end(), (uint64_t)0) != mods.end()) {   /* retry linear */
@@ -852,7 +853,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
             if (sem) { VkImportSemaphoreFdInfoKHR si = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, NULL, sem, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, -1 }; VkResult ir = r->d->import_semaphore_fd(dev, &si); if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, semaphore import %d\n", i, ir); }
             if (fence) { VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, fence, VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 }; VkResult ir = r->d->import_fence_fd(dev, &fi); if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, fence import %d\n", i, ir); }
             *idx = i;
-            return VK_SUCCESS;
+            return r->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
         }
         if (!timeout) return VK_NOT_READY;
         uint64_t spent = (tt_monotonic_100ns() * 100) - start;
@@ -924,6 +925,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
             }
             if (tt_debug > 1) TT_TRACE("remote swapchain: present image %u, point %llu\n", m.id, (unsigned long long)m.point);
             if (r->lost || !tt_xp_send(r->sock, &m, sizeof m, -1)) { r->lost = true; one = VK_ERROR_SURFACE_LOST_KHR; }
+            else if (r->suboptimal) one = VK_SUBOPTIMAL_KHR;
             if (pf && i < pf->swapchainCount && pf->pFences[i]) {
                 VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, pf->pFences[i], VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 };
                 r->d->import_fence_fd(dev, &fi);
@@ -934,7 +936,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
             continue;
         }
         if (pi->pResults) pi->pResults[i] = one;
-        if (one < 0 && worst >= 0) worst = one;
+        if ((one < 0 && worst >= 0) || (one > 0 && worst == VK_SUCCESS)) worst = one;
     }
     if (sync_file >= 0) close(sync_file);
     if (!local_sc.empty()) {   /* the semaphores were waited for above */
