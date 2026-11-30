@@ -422,7 +422,7 @@ GIDIR=$(mktemp -d)
 run "gameinput (Windows.Gaming.Input gamepad/raw controller/racing wheel/flight stick, events, vibration; winmm joysticks and capture)" "GAMEINPUT OK" \
     sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py $GIDIR & env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_INPUT_DIR=$GIDIR TITANIA_SYSFS=$GIDIR ../titania gameinput.exe; R=\$?; wait; exit \$R"
 rm -rf "$GIDIR"
-run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile)" "CLIPBOARD OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania clipboard.exe
+run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile; the OLE clipboard)" "CLIPBOARD OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania clipboard.exe
 run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
 run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
 run "repaint (invalidation of children, hidden pages, WM_SETREDRAW, keys to the focus window)" "REPAINT OK" env -u WAYLAND_DISPLAY TITANIA_TEST_HOOKS=1 ../titania repaint.exe

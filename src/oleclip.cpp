@@ -1,0 +1,430 @@
+/*
+ * ole32: the OLE clipboard on top of user32's (src/clipboard.cpp).
+ *
+ *  - OleSetClipboard(data) makes a hidden window of the calling thread the clipboard owner and puts
+ *    every format the data object enumerates (DATADIR_GET) on the clipboard for delayed rendering,
+ *    plus "Ole Private Data" (the FORMATETCs) as Windows does. WM_RENDERFORMAT asks the data object
+ *    for that format and hands the clipboard a copy; WM_RENDERALLFORMATS renders everything. The data
+ *    object is held until the clipboard changes hands, OleSetClipboard(NULL) or OleFlushClipboard.
+ *  - OleFlushClipboard renders every format and lets go of the data object: the data stays.
+ *  - OleIsCurrentClipboard: whether the object is the one we still provide.
+ *  - OleGetClipboard returns a data object over the clipboard's contents (anyone's): GetData copies
+ *    the clipboard data into a new HGLOBAL / stream / bitmap; EnumFormatEtc lists the clipboard
+ *    formats.
+ * The window belongs to the thread that called OleSetClipboard, which (as on Windows) must pump
+ * messages for other threads' and processes' requests to be rendered.
+ */
+#include "user.h"
+#include "com.h"
+#include <vector>
+#include <string.h>
+
+template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define U32(name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>("user32", #name)
+#define K32(name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>("kernel32", #name)
+
+#define CLIPBRD_E_CANT_OPEN ((HRESULT)0x800401D0)
+#define CLIPBRD_E_CANT_EMPTY ((HRESULT)0x800401D1)
+#define CLIPBRD_E_CANT_SET ((HRESULT)0x800401D2)
+#define CLIPBRD_E_BAD_DATA ((HRESULT)0x800401D3)
+#define CLIPBRD_E_CANT_CLOSE ((HRESULT)0x800401D4)
+#define DV_E_FORMATETC ((HRESULT)0x80040064)
+#define DV_E_TYMED ((HRESULT)0x80040069)
+#define DV_E_DVASPECT ((HRESULT)0x8004006B)
+#define DV_E_LINDEX ((HRESULT)0x80040068)
+#define OLE_E_ADVISENOTSUPPORTED ((HRESULT)0x80040003)
+#define DATA_S_SAMEFORMATETC ((HRESULT)0x00040130)
+#define STG_E_MEDIUMFULL ((HRESULT)0x80030070)
+#define TYMED_HGLOBAL_ 1
+#define TYMED_ISTREAM_ 4
+#define TYMED_GDI_ 16
+#define TYMED_MFPICT_ 32
+#define TYMED_ENHMF_ 64
+
+/* interfaces we call on the program's objects: outside an anonymous namespace (see CLAUDE.md) */
+namespace tt_oleclip {
+struct FORMATETC_ { WORD cfFormat; void *ptd; DWORD dwAspect; LONG lindex; DWORD tymed; };
+struct STGMEDIUM_ { DWORD tymed; HANDLE h; tt::IUnknown *pUnkForRelease; };
+struct IEnumFORMATETC_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, FORMATETC_ *out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumFORMATETC_ **out) = 0;
+};
+struct IDataObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) = 0;
+    virtual HRESULT WINAPI GetDataHere(FORMATETC_ *f, STGMEDIUM_ *m) = 0;
+    virtual HRESULT WINAPI QueryGetData(FORMATETC_ *f) = 0;
+    virtual HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) = 0;
+    virtual HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL release) = 0;
+    virtual HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) = 0;
+    virtual HRESULT WINAPI DAdvise(FORMATETC_ *f, DWORD flags, void *sink, DWORD *conn) = 0;
+    virtual HRESULT WINAPI DUnadvise(DWORD conn) = 0;
+    virtual HRESULT WINAPI EnumDAdvise(void **out) = 0;
+};
+struct IStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *buf, ULONG n, ULONG *read) = 0;
+    virtual HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) = 0;
+    virtual HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *pos) = 0;
+};
+TT_GUID(IID_IDataObject_, 0x0000010E, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_IEnumFORMATETC_, 0x00000103, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+}
+using namespace tt_oleclip;
+
+namespace {
+enum { CF_BITMAP_ = 2, CF_METAFILEPICT_ = 3, CF_PALETTE_ = 9, CF_ENHMETAFILE_ = 14 };
+
+pthread_mutex_t clip_lock = PTHREAD_MUTEX_INITIALIZER;
+IDataObject_ *clip_src;            /* the object OleSetClipboard put on the clipboard (a reference) */
+std::vector<FORMATETC_> clip_fmts; /* its formats, as enumerated */
+HWND clip_wnd;                     /* the owner window (thread of the last OleSetClipboard) */
+DWORD clip_wnd_thread;
+UINT cf_ole_private;
+
+UINT ole_private_format()
+{
+    if (!cf_ole_private) {
+        static const WCHAR n[] = { 'O', 'l', 'e', ' ', 'P', 'r', 'i', 'v', 'a', 't', 'e', ' ', 'D', 'a', 't', 'a', 0 };
+        U32(RegisterClipboardFormatW, UINT (WINAPI *)(const WCHAR *));
+        cf_ole_private = RegisterClipboardFormatW_(n);
+    }
+    return cf_ole_private;
+}
+DWORD tymed_for(UINT cf)
+{
+    switch (cf) {
+    case CF_BITMAP_: case CF_PALETTE_: return TYMED_GDI_;
+    case CF_METAFILEPICT_: return TYMED_MFPICT_;
+    case CF_ENHMETAFILE_: return TYMED_ENHMF_;
+    default: return TYMED_HGLOBAL_;
+    }
+}
+HANDLE copy_global(HANDLE h)
+{
+    K32(GlobalSize, SIZE_T (WINAPI *)(HANDLE));
+    K32(GlobalLock, void *(WINAPI *)(HANDLE));
+    K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+    K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
+    SIZE_T n = GlobalSize_(h);
+    HANDLE r = GlobalAlloc_(0x0042 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n ? n : 1);
+    if (!r) return nullptr;
+    void *s = GlobalLock_(h), *d = GlobalLock_(r);
+    if (s && d) memcpy(d, s, n);
+    if (s) GlobalUnlock_(h);
+    if (d) GlobalUnlock_(r);
+    return r;
+}
+/* a medium from the data object -> a handle the clipboard can own */
+HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
+{
+    HANDLE h = nullptr;
+    switch (m.tymed) {
+    case TYMED_HGLOBAL_: h = copy_global(m.h); break;
+    case TYMED_ISTREAM_: {
+        IStream_ *s = (IStream_ *)m.h;
+        std::vector<uint8_t> buf; uint8_t tmp[4096]; ULONG got = 0;
+        s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        while (s->Read(tmp, sizeof tmp, &got) >= 0 && got) buf.insert(buf.end(), tmp, tmp + got);
+        K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
+        K32(GlobalLock, void *(WINAPI *)(HANDLE));
+        K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+        h = GlobalAlloc_(0x0042, buf.size() ? buf.size() : 1);
+        if (h) { void *d = GlobalLock_(h); if (d && buf.size()) memcpy(d, buf.data(), buf.size()); GlobalUnlock_(h); }
+        break;
+    }
+    case TYMED_GDI_:
+        if (cf == CF_BITMAP_) h = api<HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)>("user32", "CopyImage")(m.h, 0 /* IMAGE_BITMAP */, 0, 0, 0);
+        break;
+    case TYMED_MFPICT_: h = copy_global(m.h); break;
+    case TYMED_ENHMF_: {
+        auto cemf = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *)>("gdi32", "CopyEnhMetaFileW");
+        h = cemf ? cemf(m.h, nullptr) : nullptr;
+        break;
+    }
+    }
+    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+    return h;
+}
+/* asks src for one format and gives it to the open clipboard */
+bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
+{
+    FORMATETC_ f = f0;
+    f.tymed &= TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_;
+    STGMEDIUM_ m = {};
+    HRESULT hr = src->GetData(&f, &m);
+    if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { f.tymed = TYMED_HGLOBAL_; hr = src->GetData(&f, &m); }
+    if (hr < 0) return false;
+    HANDLE h = medium_to_clip(f.cfFormat, m);
+    if (!h) return false;
+    U32(SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
+    return SetClipboardData_(f.cfFormat, h) != nullptr;
+}
+void release_src_locked(IDataObject_ **out) { *out = clip_src; clip_src = nullptr; clip_fmts.clear(); }
+
+LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case 0x0305: {                                   /* WM_RENDERFORMAT */
+        pthread_mutex_lock(&clip_lock);
+        IDataObject_ *src = clip_src; if (src) src->AddRef();
+        FORMATETC_ f = { (WORD)wp, nullptr, 1, -1, tymed_for((UINT)wp) };
+        for (const auto &e : clip_fmts) if (e.cfFormat == (WORD)wp) { f = e; break; }
+        pthread_mutex_unlock(&clip_lock);
+        if (src) { render_one(src, f); src->Release(); }
+        return 0;
+    }
+    case 0x0306: {                                   /* WM_RENDERALLFORMATS */
+        pthread_mutex_lock(&clip_lock);
+        IDataObject_ *src = clip_src; if (src) src->AddRef();
+        std::vector<FORMATETC_> fmts = clip_fmts;
+        pthread_mutex_unlock(&clip_lock);
+        if (!src) return 0;
+        U32(OpenClipboard, BOOL (WINAPI *)(HWND));
+        U32(CloseClipboard, BOOL (WINAPI *)(void));
+        if (OpenClipboard_(h)) { for (const auto &f : fmts) render_one(src, f); CloseClipboard_(); }
+        src->Release();
+        return 0;
+    }
+    case 0x0307: {                                   /* WM_DESTROYCLIPBOARD: someone else owns it now */
+        IDataObject_ *old;
+        pthread_mutex_lock(&clip_lock); release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
+        if (old) old->Release();
+        return 0;
+    }
+    }
+    return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW")(h, msg, wp, lp);
+}
+HWND owner_window()
+{
+    K32(GetCurrentThreadId, DWORD (WINAPI *)(void));
+    DWORD tid = GetCurrentThreadId_();
+    U32(IsWindow, BOOL (WINAPI *)(HWND));
+    if (clip_wnd && clip_wnd_thread == tid && IsWindow_(clip_wnd)) return clip_wnd;
+    static const WCHAR cls[] = { 'C', 'L', 'I', 'P', 'B', 'R', 'D', 'W', 'N', 'D', 'C', 'L', 'A', 'S', 'S', 0 };
+    struct WNDCLASSW_ { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
+    static bool registered;
+    if (!registered) {
+        WNDCLASSW_ wc = {}; wc.proc = (void *)clip_wndproc; wc.name = cls;
+        api<WORD (WINAPI *)(const WNDCLASSW_ *)>("user32", "RegisterClassW")(&wc);
+        registered = true;
+    }
+    HWND w = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *)>(
+        "user32", "CreateWindowExW")(0, cls, cls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
+    if (w) { clip_wnd = w; clip_wnd_thread = tid; }
+    return w;
+}
+
+/* ---- the data object OleGetClipboard returns: the clipboard's current contents ---- */
+class FormatList final : public tt::Com<FormatList, IEnumFORMATETC_> {
+    std::vector<FORMATETC_> f_; size_t pos_ = 0;
+public:
+    explicit FormatList(std::vector<FORMATETC_> f) : f_(std::move(f)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFORMATETC_ }); }
+    HRESULT WINAPI Next(ULONG n, FORMATETC_ *out, ULONG *fetched) override
+    {
+        if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        ULONG k = 0;
+        for (; k < n && pos_ < f_.size(); k++, pos_++) out[k] = f_[pos_];
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > f_.size()) { pos_ = f_.size(); return S_FALSE; } return S_OK; }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_INVALIDARG; FormatList *e = new FormatList(f_); e->pos_ = pos_; *out = e; return S_OK; }
+};
+bool open_clipboard()
+{
+    U32(OpenClipboard, BOOL (WINAPI *)(HWND));
+    for (int i = 0; i < 20; i++) { if (OpenClipboard_(nullptr)) return true; api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(5); }
+    return false;
+}
+class ClipData final : public tt::Com<ClipData, IDataObject_> {
+    HRESULT check(const FORMATETC_ *f, DWORD *tymed)
+    {
+        if (!f) return E_INVALIDARG;
+        if (f->dwAspect != 1 /* DVASPECT_CONTENT */) return DV_E_DVASPECT;
+        if (f->lindex != -1) return DV_E_LINDEX;
+        U32(IsClipboardFormatAvailable, BOOL (WINAPI *)(UINT));
+        if (!IsClipboardFormatAvailable_(f->cfFormat)) return DV_E_FORMATETC;
+        DWORD want = tymed_for(f->cfFormat);
+        if (want == TYMED_HGLOBAL_) want |= TYMED_ISTREAM_;
+        if (!(f->tymed & want)) return DV_E_TYMED;
+        *tymed = f->tymed & want;
+        if (*tymed & TYMED_HGLOBAL_) *tymed = TYMED_HGLOBAL_;
+        return S_OK;
+    }
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataObject_ }); }
+    HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) override
+    {
+        if (!m) return E_INVALIDARG;
+        DWORD ty; HRESULT hr = check(f, &ty);
+        if (hr < 0) return hr;
+        if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;
+        U32(GetClipboardData, HANDLE (WINAPI *)(UINT));
+        U32(CloseClipboard, BOOL (WINAPI *)(void));
+        HANDLE h = GetClipboardData_(f->cfFormat), r = nullptr;
+        if (h) {
+            if (ty == TYMED_GDI_) r = api<HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)>("user32", "CopyImage")(h, 0, 0, 0, 0);
+            else if (ty == TYMED_ENHMF_) { auto c = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *)>("gdi32", "CopyEnhMetaFileW"); r = c ? c(h, nullptr) : nullptr; }
+            else r = copy_global(h);
+        }
+        CloseClipboard_();
+        if (!r) return DV_E_FORMATETC;
+        m->pUnkForRelease = nullptr;
+        if (ty == TYMED_ISTREAM_) {
+            void *s = nullptr;
+            hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal")(r, TRUE, &s);
+            if (hr < 0) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(r); return hr; }
+            m->tymed = TYMED_ISTREAM_; m->h = (HANDLE)s;
+            return S_OK;
+        }
+        m->tymed = ty; m->h = r;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDataHere(FORMATETC_ *f, STGMEDIUM_ *m) override
+    {
+        if (!f || !m) return E_INVALIDARG;
+        if (m->tymed != TYMED_HGLOBAL_ && m->tymed != TYMED_ISTREAM_) return DV_E_TYMED;
+        FORMATETC_ g = *f; g.tymed = TYMED_HGLOBAL_;
+        STGMEDIUM_ tmp = {};
+        HRESULT hr = GetData(&g, &tmp);
+        if (hr < 0) return hr;
+        K32(GlobalSize, SIZE_T (WINAPI *)(HANDLE));
+        K32(GlobalLock, void *(WINAPI *)(HANDLE));
+        K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+        SIZE_T n = GlobalSize_(tmp.h);
+        void *s = GlobalLock_(tmp.h);
+        if (m->tymed == TYMED_HGLOBAL_) {
+            if (GlobalSize_(m->h) < n) hr = STG_E_MEDIUMFULL;
+            else { void *d = GlobalLock_(m->h); memcpy(d, s, n); GlobalUnlock_(m->h); }
+        } else {
+            ULONG w = 0; hr = ((IStream_ *)m->h)->Write(s, (ULONG)n, &w);
+        }
+        GlobalUnlock_(tmp.h);
+        api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(tmp.h);
+        return hr < 0 ? hr : S_OK;
+    }
+    HRESULT WINAPI QueryGetData(FORMATETC_ *f) override { DWORD ty; return check(f, &ty); }
+    HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) override
+    {
+        if (!in || !out) return E_INVALIDARG;
+        *out = *in; out->ptd = nullptr;
+        return DATA_S_SAMEFORMATETC;
+    }
+    HRESULT WINAPI SetData(FORMATETC_ *, STGMEDIUM_ *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (dir != 1 /* DATADIR_GET */) return E_NOTIMPL;
+        if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;
+        U32(EnumClipboardFormats, UINT (WINAPI *)(UINT));
+        U32(CloseClipboard, BOOL (WINAPI *)(void));
+        std::vector<FORMATETC_> v;
+        for (UINT cf = EnumClipboardFormats_(0); cf; cf = EnumClipboardFormats_(cf))
+            if (cf != ole_private_format()) v.push_back({ (WORD)cf, nullptr, 1, -1, tymed_for(cf) });
+        CloseClipboard_();
+        *out = new FormatList(std::move(v));
+        return S_OK;
+    }
+    HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, void *, DWORD *) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT WINAPI DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return OLE_E_ADVISENOTSUPPORTED; }
+};
+}   // namespace
+
+static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
+{
+    HWND w = owner_window();
+    if (!w) return CLIPBRD_E_CANT_OPEN;
+    U32(OpenClipboard, BOOL (WINAPI *)(HWND));
+    U32(EmptyClipboard, BOOL (WINAPI *)(void));
+    U32(CloseClipboard, BOOL (WINAPI *)(void));
+    U32(GetClipboardOwner, HWND (WINAPI *)(void));
+    U32(SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
+    if (!OpenClipboard_(w)) return CLIPBRD_E_CANT_OPEN;
+    /* NULL: only empty the clipboard if we own it */
+    if (!data) {
+        HRESULT hr = S_OK;
+        if (GetClipboardOwner_() == w && !EmptyClipboard_()) hr = CLIPBRD_E_CANT_EMPTY;
+        IDataObject_ *old;
+        pthread_mutex_lock(&clip_lock); release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
+        if (old) old->Release();
+        return CloseClipboard_() ? hr : CLIPBRD_E_CANT_CLOSE;
+    }
+    if (!EmptyClipboard_()) { CloseClipboard_(); return CLIPBRD_E_CANT_EMPTY; }   /* our old object goes in WM_DESTROYCLIPBOARD */
+    std::vector<FORMATETC_> fmts;
+    IEnumFORMATETC_ *e = nullptr;
+    HRESULT hr = data->EnumFormatEtc(1 /* DATADIR_GET */, &e);
+    if (hr < 0 || !e) { CloseClipboard_(); return hr < 0 ? hr : E_FAIL; }
+    FORMATETC_ f;
+    for (ULONG got = 0; e->Next(1, &f, &got) == S_OK && got == 1; ) {
+        if (f.ptd) { api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(f.ptd); f.ptd = nullptr; }
+        if (!(f.tymed & (TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_))) continue;
+        bool dup = false;
+        for (const auto &x : fmts) if (x.cfFormat == f.cfFormat) dup = true;
+        if (dup) continue;
+        fmts.push_back(f);
+        SetClipboardData_(f.cfFormat, nullptr);          /* delayed: WM_RENDERFORMAT */
+    }
+    e->Release();
+    /* "Ole Private Data": the FORMATETCs, so OLE knows how the formats were offered */
+    K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
+    K32(GlobalLock, void *(WINAPI *)(HANDLE));
+    K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+    HANDLE priv = GlobalAlloc_(0x0042, 8 + fmts.size() * 16);
+    if (priv) {
+        uint32_t *p = (uint32_t *)GlobalLock_(priv);
+        p[0] = (uint32_t)fmts.size(); p[1] = 0;
+        for (size_t i = 0; i < fmts.size(); i++) { p[2 + i * 4] = fmts[i].cfFormat; p[3 + i * 4] = fmts[i].dwAspect; p[4 + i * 4] = (uint32_t)fmts[i].lindex; p[5 + i * 4] = fmts[i].tymed; }
+        GlobalUnlock_(priv);
+        SetClipboardData_(ole_private_format(), priv);
+    }
+    data->AddRef();
+    pthread_mutex_lock(&clip_lock);
+    IDataObject_ *old = clip_src;
+    clip_src = data; clip_fmts = fmts;
+    pthread_mutex_unlock(&clip_lock);
+    if (old) old->Release();
+    return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
+}
+static WINAPI HRESULT tt_OleFlushClipboard(void)
+{
+    pthread_mutex_lock(&clip_lock);
+    IDataObject_ *src = clip_src; if (src) src->AddRef();
+    std::vector<FORMATETC_> fmts = clip_fmts;
+    HWND w = clip_wnd;
+    pthread_mutex_unlock(&clip_lock);
+    if (!src) return S_OK;
+    U32(OpenClipboard, BOOL (WINAPI *)(HWND));
+    U32(CloseClipboard, BOOL (WINAPI *)(void));
+    if (!OpenClipboard_(w)) { src->Release(); return CLIPBRD_E_CANT_OPEN; }
+    for (const auto &f : fmts) render_one(src, f);
+    IDataObject_ *old;
+    pthread_mutex_lock(&clip_lock);
+    if (clip_src == src) release_src_locked(&old); else old = nullptr;
+    pthread_mutex_unlock(&clip_lock);
+    if (old) old->Release();
+    src->Release();
+    return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
+}
+static WINAPI HRESULT tt_OleIsCurrentClipboard(IDataObject_ *data)
+{
+    if (!data) return S_FALSE;
+    pthread_mutex_lock(&clip_lock);
+    bool cur = clip_src == data;
+    HWND w = clip_wnd;
+    pthread_mutex_unlock(&clip_lock);
+    U32(GetClipboardOwner, HWND (WINAPI *)(void));
+    return cur && GetClipboardOwner_() == w ? S_OK : S_FALSE;
+}
+static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = new ClipData();
+    return S_OK;
+}
+
+TT_EXPORTS("ole32", ole32_clipboard, TT_X(OleSetClipboard), TT_X(OleGetClipboard), TT_X(OleFlushClipboard), TT_X(OleIsCurrentClipboard))

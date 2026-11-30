@@ -7,6 +7,7 @@
 #include <string.h>
 #include <windows.h>
 #include <shlobj.h>
+#include <ole2.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -285,12 +286,147 @@ static int read_other(void)
     return fails;
 }
 
+
+/* ---- the OLE clipboard (src/oleclip.cpp) ---- */
+typedef struct { IDataObject iface; LONG ref; int getdata_calls; UINT fmt2; } test_do;
+typedef struct { IEnumFORMATETC iface; LONG ref; int pos; UINT fmt2; } test_enum;
+static HRESULT WINAPI te_qi(IEnumFORMATETC *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IEnumFORMATETC)) { *out = t; t->lpVtbl->AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI te_addref(IEnumFORMATETC *t) { return InterlockedIncrement(&((test_enum *)t)->ref); }
+static ULONG WINAPI te_release(IEnumFORMATETC *t) { LONG r = InterlockedDecrement(&((test_enum *)t)->ref); if (!r) free(t); return r; }
+static HRESULT WINAPI te_next(IEnumFORMATETC *t, ULONG n, FORMATETC *f, ULONG *got)
+{
+    test_enum *e = (test_enum *)t; ULONG k = 0;
+    for (; k < n && e->pos < 2; k++, e->pos++) {
+        FORMATETC x = { e->pos == 0 ? CF_UNICODETEXT : (CLIPFORMAT)e->fmt2, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        f[k] = x;
+    }
+    if (got) *got = k;
+    return k == n ? S_OK : S_FALSE;
+}
+static HRESULT WINAPI te_skip(IEnumFORMATETC *t, ULONG n) { ((test_enum *)t)->pos += n; return S_OK; }
+static HRESULT WINAPI te_reset(IEnumFORMATETC *t) { ((test_enum *)t)->pos = 0; return S_OK; }
+static HRESULT WINAPI te_clone(IEnumFORMATETC *t, IEnumFORMATETC **out) { (void)t; *out = NULL; return E_NOTIMPL; }
+static IEnumFORMATETCVtbl te_vtbl = { te_qi, te_addref, te_release, te_next, te_skip, te_reset, te_clone };
+
+static HRESULT WINAPI td_qi(IDataObject *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IDataObject)) { *out = t; t->lpVtbl->AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI td_addref(IDataObject *t) { return InterlockedIncrement(&((test_do *)t)->ref); }
+static ULONG WINAPI td_release(IDataObject *t) { return InterlockedDecrement(&((test_do *)t)->ref); }   /* static object */
+static HRESULT WINAPI td_getdata(IDataObject *t, FORMATETC *f, STGMEDIUM *m)
+{
+    test_do *d = (test_do *)t;
+    d->getdata_calls++;
+    if (!(f->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
+    const void *src; SIZE_T n;
+    static const WCHAR text[] = L"ole clip";
+    static const char blob[] = "private-bytes";
+    if (f->cfFormat == CF_UNICODETEXT) { src = text; n = sizeof text; }
+    else if (f->cfFormat == d->fmt2) { src = blob; n = sizeof blob; }
+    else return DV_E_FORMATETC;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n); memcpy(GlobalLock(g), src, n); GlobalUnlock(g);
+    m->tymed = TYMED_HGLOBAL; m->hGlobal = g; m->pUnkForRelease = NULL;
+    return S_OK;
+}
+static HRESULT WINAPI td_getdatahere(IDataObject *t, FORMATETC *f, STGMEDIUM *m) { (void)t; (void)f; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI td_querygetdata(IDataObject *t, FORMATETC *f) { return f->cfFormat == CF_UNICODETEXT || f->cfFormat == ((test_do *)t)->fmt2 ? S_OK : DV_E_FORMATETC; }
+static HRESULT WINAPI td_canon(IDataObject *t, FORMATETC *a, FORMATETC *b) { (void)t; (void)a; (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI td_setdata(IDataObject *t, FORMATETC *f, STGMEDIUM *m, BOOL r) { (void)t; (void)f; (void)m; (void)r; return E_NOTIMPL; }
+static HRESULT WINAPI td_enum(IDataObject *t, DWORD dir, IEnumFORMATETC **out)
+{
+    if (dir != DATADIR_GET) return E_NOTIMPL;
+    test_enum *e = calloc(1, sizeof *e); e->iface.lpVtbl = &te_vtbl; e->ref = 1; e->fmt2 = ((test_do *)t)->fmt2;
+    *out = &e->iface; return S_OK;
+}
+static HRESULT WINAPI td_dadvise(IDataObject *t, FORMATETC *f, DWORD a, IAdviseSink *s, DWORD *c) { (void)t; (void)f; (void)a; (void)s; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
+static HRESULT WINAPI td_dunadvise(IDataObject *t, DWORD c) { (void)t; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
+static HRESULT WINAPI td_enumdadvise(IDataObject *t, IEnumSTATDATA **e) { (void)t; (void)e; return OLE_E_ADVISENOTSUPPORTED; }
+static IDataObjectVtbl td_vtbl = { td_qi, td_addref, td_release, td_getdata, td_getdatahere, td_querygetdata, td_canon, td_setdata, td_enum,
+                                    td_dadvise, td_dunadvise, td_enumdadvise };
+static void test_ole_clipboard(void)
+{
+    CHECK(SUCCEEDED(OleInitialize(NULL)));
+    test_do obj = { { &td_vtbl }, 1, 0, RegisterClipboardFormatW(L"Titania OLE test format") };
+    IDataObject *d = &obj.iface;
+    CHECK(OleIsCurrentClipboard(NULL) == S_FALSE && OleIsCurrentClipboard(d) == S_FALSE);
+    CHECK(OleSetClipboard(d) == S_OK);
+    CHECK(obj.ref == 2);                                              /* the clipboard holds a reference */
+    CHECK(OleIsCurrentClipboard(d) == S_OK);
+    CHECK(obj.getdata_calls == 0);                                    /* delayed rendering */
+    CHECK(IsClipboardFormatAvailable(CF_UNICODETEXT) && IsClipboardFormatAvailable(obj.fmt2));
+    CHECK(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"Ole Private Data")));
+    /* user32 readers get the data through WM_RENDERFORMAT */
+    CHECK(OpenClipboard(NULL));
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    CHECK(h && !wcscmp((const WCHAR *)GlobalLock(h), L"ole clip"));
+    if (h) GlobalUnlock(h);
+    CloseClipboard();
+    CHECK(obj.getdata_calls == 1);
+    /* OleGetClipboard: a data object over the clipboard */
+    IDataObject *g = NULL;
+    CHECK(OleGetClipboard(&g) == S_OK && g != NULL);
+    if (g) {
+        FORMATETC f = { (CLIPFORMAT)obj.fmt2, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM m;
+        CHECK(g->lpVtbl->QueryGetData(g, &f) == S_OK);
+        CHECK(g->lpVtbl->GetData(g, &f, &m) == S_OK && m.tymed == TYMED_HGLOBAL && !strcmp((const char *)GlobalLock(m.hGlobal), "private-bytes"));
+        GlobalUnlock(m.hGlobal); ReleaseStgMedium(&m);
+        f.tymed = TYMED_ISTREAM;
+        CHECK(g->lpVtbl->GetData(g, &f, &m) == S_OK && m.tymed == TYMED_ISTREAM);
+        if (m.tymed == TYMED_ISTREAM) { char b[32] = ""; ULONG got = 0; m.pstm->lpVtbl->Read(m.pstm, b, sizeof b, &got); CHECK(got == 14 && !strcmp(b, "private-bytes")); ReleaseStgMedium(&m); }
+        FORMATETC bad = { CF_BITMAP, NULL, DVASPECT_CONTENT, -1, TYMED_GDI };
+        CHECK(g->lpVtbl->QueryGetData(g, &bad) == DV_E_FORMATETC);
+        bad.cfFormat = CF_UNICODETEXT; bad.tymed = TYMED_GDI;
+        CHECK(g->lpVtbl->QueryGetData(g, &bad) == DV_E_TYMED);
+        bad.tymed = TYMED_HGLOBAL; bad.dwAspect = DVASPECT_ICON;
+        CHECK(g->lpVtbl->GetData(g, &bad, &m) == DV_E_DVASPECT);
+        IEnumFORMATETC *e = NULL;
+        CHECK(g->lpVtbl->EnumFormatEtc(g, DATADIR_GET, &e) == S_OK && e);
+        if (e) {
+            FORMATETC x; ULONG got; int text = 0, priv = 0, n = 0;
+            while (e->lpVtbl->Next(e, 1, &x, &got) == S_OK) { n++; if (x.cfFormat == CF_UNICODETEXT) text = 1; if (x.cfFormat == obj.fmt2) priv = 1; }
+            CHECK(text && priv && n >= 2);
+            e->lpVtbl->Release(e);
+        }
+        CHECK(g->lpVtbl->EnumFormatEtc(g, DATADIR_SET, &e) == E_NOTIMPL);
+        g->lpVtbl->Release(g);
+    }
+    CHECK(OleGetClipboard(NULL) == E_INVALIDARG);
+    /* OleFlushClipboard renders everything and lets go of the object; the data stays */
+    obj.getdata_calls = 0;
+    CHECK(OleFlushClipboard() == S_OK);
+    CHECK(obj.getdata_calls == 2 && obj.ref == 1);
+    CHECK(OleIsCurrentClipboard(d) == S_FALSE);
+    CHECK(OpenClipboard(NULL));
+    h = GetClipboardData(obj.fmt2);
+    CHECK(h && !strcmp((const char *)GlobalLock(h), "private-bytes"));
+    if (h) GlobalUnlock(h);
+    CloseClipboard();
+    CHECK(obj.getdata_calls == 2);
+    CHECK(OleFlushClipboard() == S_OK);                               /* nothing of ours: nothing to do */
+    /* another owner takes over: our object is released */
+    CHECK(OleSetClipboard(d) == S_OK && obj.ref == 2);
+    CHECK(OpenClipboard(NULL) && EmptyClipboard());
+    CloseClipboard();
+    CHECK(obj.ref == 1 && OleIsCurrentClipboard(d) == S_FALSE);
+    /* OleSetClipboard(NULL) empties the clipboard we own */
+    CHECK(OleSetClipboard(d) == S_OK && OleSetClipboard(NULL) == S_OK);
+    CHECK(obj.ref == 1 && !IsClipboardFormatAvailable(CF_UNICODETEXT));
+    OleUninitialize();
+}
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "serve")) return serve(atoi(argv[2]));
     if (argc > 1 && !strcmp(argv[1], "read")) return read_other();
     test_local();
     test_drop();
+    test_ole_clipboard();
     if (!fails) printf("CLIPBOARD OK\n");
     return fails;
 }
