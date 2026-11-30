@@ -169,6 +169,7 @@ DWORD tt_errno_to_win(int e)
     case EISDIR: return ERROR_ACCESS_DENIED;
     case EINVAL: return ERROR_INVALID_PARAMETER;
     case EBUSY: return 32;    /* ERROR_SHARING_VIOLATION */
+    case EFAULT: return 998;  /* ERROR_NOACCESS: a bad buffer (STATUS_ACCESS_VIOLATION) */
     default: return 31;       /* ERROR_GEN_FAILURE */
     }
 }

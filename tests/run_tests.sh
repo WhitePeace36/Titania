@@ -455,6 +455,14 @@ else skip "xaudio2 xWMA" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)
 run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env TITANIA_STRICT=1 ../titania sync.exe 3
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
+# the same programs with the working directory on tmpfs, wherever the build lives (bug: tmpfs has no
+# RWF_NOWAIT for reads and every overlapped read pended; iocp.exe tmpfs checks /dev/shm itself)
+if [ -d /dev/shm ] && SHM=$(mktemp -d /dev/shm/titania-iocp.XXXXXX); then
+    run "iocp on tmpfs (working directory in /dev/shm: overlapped file I/O completes at once, as on disk)" "IOCP OK" sh -c 'cd "$1" && exec env TITANIA_STRICT=1 "$2/../titania" "$2/iocp.exe"' sh "$SHM" "$PWD/$T"
+    run "iocp async files on tmpfs (TITANIA_IO_URING=always)" "IOCP ASYNC OK" sh -c 'cd "$1" && exec env TITANIA_STRICT=1 TITANIA_IO_URING=always "$2/../titania" "$2/iocp.exe" async' sh "$SHM" "$PWD/$T"
+    run "iocp tmpfs without io_uring (TITANIA_IO_URING=0)" "IOCP TMPFS OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe tmpfs
+    rm -rf "$SHM"
+else skip "iocp on tmpfs" "no /dev/shm"; fi
 GIDIR=$(mktemp -d)
 run "gameinput (Windows.Gaming.Input gamepad/raw controller/racing wheel/flight stick, events, vibration; winmm joysticks and capture)" "GAMEINPUT OK" \
     sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py $GIDIR & env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_INPUT_DIR=$GIDIR TITANIA_SYSFS=$GIDIR ../titania gameinput.exe; R=\$?; wait; exit \$R"

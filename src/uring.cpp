@@ -8,6 +8,8 @@
  * calling thread never stalls on the disk and many requests run in parallel, as on Windows. The
  * old path did the blocking pread on the caller: queue depth 1 whatever the program asked for.
  *
+ *  - file systems without RWF_NOWAIT for reads (tmpfs, ramfs, FUSE, NFS): memory file systems
+ *    read at once; elsewhere a range wholly in the page cache (cachestat) reads at once, else the ring
  *  - TITANIA_IO_URING=0 turns it off, =always skips the RWF_NOWAIT attempt (tests)
  *  - one ring per process, set up on first use with raw syscalls (no liburing dependency, the
  *    32-bit runtime has none); io_uring_setup failing (ENOSYS, EPERM, io_uring_disabled) leaves
@@ -23,7 +25,10 @@
 #include <errno.h>
 #include <linux/futex.h>
 #include <linux/io_uring.h>
+#include <linux/magic.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -88,6 +93,36 @@ int setup_locked(void)
     pthread_attr_destroy(&a);
     state = 1;
     return state;
+}
+
+#ifndef __NR_cachestat
+#define __NR_cachestat 451   /* the same number on x86-64 and i386 (Linux 6.5) */
+#endif
+struct cs_range { uint64_t off, len; };
+struct cs_stat { uint64_t nr_cache, nr_dirty, nr_writeback, nr_evicted, nr_recently_evicted; };
+bool no_cachestat;   /* the kernel has no cachestat (ENOSYS): memory file systems only */
+
+/* A file system without RWF_NOWAIT for reads (tmpfs, ramfs, FUSE, NFS, ...): can [off, off + n)
+ * be read without waiting for a disk? A memory file system always can; elsewhere cachestat says
+ * whether every page of the range (clipped at the end of the file) is in the page cache. Bug: the
+ * read went to the ring whatever the answer, so on tmpfs an overlapped ReadFile of data just
+ * written returned ERROR_IO_PENDING where btrfs/ext4 (and Windows, from its cache) complete at once. */
+bool readable_now(int fd, uint64_t off, DWORD n)
+{
+    struct statfs sf;
+    if (!fstatfs(fd, &sf) && ((uint32_t)sf.f_type == TMPFS_MAGIC || (uint32_t)sf.f_type == RAMFS_MAGIC)) return true;   /* f_type: int on i386 */
+    struct stat st;
+    if (fstat(fd, &st) < 0) return false;
+    if (!n || off >= (uint64_t)st.st_size) return true;   /* nothing to read: the end of the file at once */
+    uint64_t end = off + n < (uint64_t)st.st_size ? off + n : (uint64_t)st.st_size;
+    if (__atomic_load_n(&no_cachestat, __ATOMIC_RELAXED)) return false;
+    cs_range cr = { off, end - off }; cs_stat cs = {};
+    if (syscall(__NR_cachestat, fd, &cr, &cs, 0) < 0) {
+        if (errno == ENOSYS) __atomic_store_n(&no_cachestat, true, __ATOMIC_RELAXED);
+        return false;
+    }
+    uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE);
+    return cs.nr_cache >= (end + pg - 1) / pg - off / pg;
 }
 
 /* lock held: queue one SQE and submit it */
@@ -222,7 +257,11 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
      * so) takes tens; the RWF_NOWAIT attempt only saves the second syscall. Reads that would block
      * on the disk go to the ring. */
     if (r < 0 && write && !always && (errno == EAGAIN || errno == EOPNOTSUPP)) { do r = pwrite(fd, buf, n, (off_t)off); while (r < 0 && errno == EINTR); }
-    if (r < 0 && errno == EOPNOTSUPP) errno = EAGAIN;   /* no RWF_NOWAIT for reads on this file system: async */
+    if (r < 0 && !write && !always && errno == EOPNOTSUPP) {   /* no RWF_NOWAIT for reads on this file system */
+        if (readable_now(fd, off, n)) do r = pread(fd, buf, n, (off_t)off); while (r < 0 && errno == EINTR);
+        else errno = EAGAIN;   /* would wait for the disk (or cannot tell): async */
+    }
+    if (r < 0 && errno == EOPNOTSUPP) errno = EAGAIN;
     if (r >= 0) {
         DWORD status = (r == 0 && n && !write) ? ST_END_OF_FILE : 0;
         if (done) *done = (DWORD)r;

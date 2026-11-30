@@ -288,10 +288,88 @@ static void test_lifo(void)
     CloseHandle(a); CloseHandle(b); CloseHandle(lifo_port);
 }
 
+/* ---- overlapped file I/O on tmpfs (/dev/shm), whatever file system the build lives on ----
+ * Bug: tmpfs has no RWF_NOWAIT for reads (EOPNOTSUPP), and io_uring's file path then sent every
+ * read to the ring: an overlapped ReadFile of data just written returned ERROR_IO_PENDING on tmpfs
+ * while btrfs/ext4 completed it at once (main's check below failed when the tests ran on tmpfs). */
+static void test_tmpfs_files(void)
+{
+    if (GetFileAttributesA("Z:\\dev\\shm") == INVALID_FILE_ATTRIBUTES) { printf("no /dev/shm: tmpfs checks skipped\n"); return; }
+    char path[MAX_PATH]; snprintf(path, sizeof path, "Z:\\dev\\shm\\titania-iocp-%lu.bin", GetCurrentProcessId());
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f == INVALID_HANDLE_VALUE) return;
+    HANDLE p = CreateIoCompletionPort(f, NULL, 0x7F5, 0);
+    CHECK(p != NULL);
+    DWORD done, b; ULONG_PTR k; OVERLAPPED *o;
+    /* the sequence that failed: a write at offset 10, then a read of it */
+    OVERLAPPED wo = { 0 }; wo.Offset = 10;
+    CHECK(WriteFile(f, "completion", 10, &done, &wo) && done == 10);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && k == 0x7F5 && o == &wo && b == 10);
+    char buf[128] = { 0 }; OVERLAPPED ro = { 0 }; ro.Offset = 10; done = 0;
+    SetLastError(0xdeadbeef);
+    BOOL r = ReadFile(f, buf, 10, &done, &ro);
+    if (!r) printf("tmpfs ReadFile: FALSE, error %lu\n", GetLastError());
+    CHECK(r && done == 10 && !memcmp(buf, "completion", 10));   /* the tmpfs bug: FALSE, ERROR_IO_PENDING */
+    CHECK(ro.Internal == 0 && ro.InternalHigh == 10);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &ro && b == 10);
+    /* across the end: short, at once; NULL byte count is allowed with an OVERLAPPED */
+    memset(&ro, 0, sizeof ro); ro.Offset = 15; memset(buf, 0, sizeof buf);
+    CHECK(ReadFile(f, buf, sizeof buf, NULL, &ro) && !memcmp(buf, "etion", 5) && ro.InternalHigh == 5);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &ro && b == 5);
+    /* at the end: pending, the packet carries ERROR_HANDLE_EOF (as on every file system) */
+    OVERLAPPED eo = { 0 }; eo.Offset = 20; done = 7;
+    CHECK(!ReadFile(f, buf, 4, &done, &eo) && GetLastError() == ERROR_IO_PENDING && done == 0);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &eo && GetLastError() == ERROR_HANDLE_EOF);
+    eo.Offset = 0; eo.OffsetHigh = 1;   /* far past the end (4 GiB) */
+    CHECK(!ReadFile(f, buf, 4, &done, &eo) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &eo && GetLastError() == ERROR_HANDLE_EOF);
+    /* zero bytes: TRUE at once and a packet */
+    memset(&ro, 0, sizeof ro); done = 7;
+    CHECK(ReadFile(f, buf, 0, &done, &ro) && done == 0);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &ro && b == 0);
+    /* a bad buffer fails at once with ERROR_NOACCESS and queues nothing */
+    memset(&ro, 0, sizeof ro); ro.Offset = 10;
+    SetLastError(0xdeadbeef);
+    CHECK(!ReadFile(f, (void *)(ULONG_PTR)16, 10, &done, &ro) && GetLastError() == ERROR_NOACCESS);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 50) && GetLastError() == WAIT_TIMEOUT && o == NULL);
+    memset(&wo, 0, sizeof wo); wo.Offset = 10;
+    SetLastError(0xdeadbeef);
+    CHECK(!WriteFile(f, (const void *)(ULONG_PTR)16, 10, &done, &wo) && GetLastError() == ERROR_NOACCESS);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 50) && GetLastError() == WAIT_TIMEOUT && o == NULL);
+    /* a hole (never written) reads as zeros, at once */
+    OVERLAPPED ho = { 0 }; ho.Offset = 1 << 20;
+    CHECK(WriteFile(f, "z", 1, &done, &ho) && done == 1);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &ho);
+    static char big[1 << 20], big2[1 << 20];
+    memset(big, 0x55, 4096); memset(&ro, 0, sizeof ro); ro.Offset = 65536;
+    CHECK(ReadFile(f, big, 4096, &done, &ro) && done == 4096 && big[0] == 0 && big[4095] == 0);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &ro && b == 4096);
+    /* 1 MiB written and read back in one call each: both complete at once */
+    for (int i = 0; i < (int)sizeof big; i++) big[i] = (char)(i * 13 + (i >> 11));
+    memset(&wo, 0, sizeof wo); wo.Offset = 4096;
+    CHECK(WriteFile(f, big, sizeof big, &done, &wo) && done == sizeof big);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &wo && b == sizeof big);
+    memset(&ro, 0, sizeof ro); ro.Offset = 4096;
+    CHECK(ReadFile(f, big2, sizeof big2, &done, &ro) && done == sizeof big2 && !memcmp(big, big2, sizeof big));
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 1000) && o == &ro && b == sizeof big2);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 0) && GetLastError() == WAIT_TIMEOUT);   /* one packet each */
+    /* ReadFileEx: the routine runs in an alertable wait with the data */
+    OVERLAPPED xo = { 0 }; xo.Offset = 10; memset(buf, 0, sizeof buf); ex_calls = 0;
+    CHECK(ReadFileEx(f, buf, 10, &xo, ex_done));
+    CHECK(ex_calls == 0);
+    while (ex_calls == 0 && SleepEx(5000, TRUE) == WAIT_IO_COMPLETION) {}
+    CHECK(ex_calls == 1 && ex_err == 0 && ex_bytes == 10 && ex_ov == &xo && !memcmp(buf, "completion", 10));
+    CloseHandle(f);
+    CloseHandle(p);
+    CHECK(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);   /* FILE_FLAG_DELETE_ON_CLOSE */
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
     if (argc > 1 && !strcmp(argv[1], "async")) { test_async_files(); if (!fails) printf("IOCP ASYNC OK\n"); return fails != 0; }
+    if (argc > 1 && !strcmp(argv[1], "tmpfs")) { test_tmpfs_files(); if (!fails) printf("IOCP TMPFS OK\n"); return fails != 0; }
     DWORD bytes; ULONG_PTR key; OVERLAPPED *ov;
 
     /* posting and waiting */
@@ -369,6 +447,7 @@ int main(int argc, char **argv)
     test_nt_remove();
     test_lifo();
     test_async_files();
+    test_tmpfs_files();
     if (!fails) printf("IOCP OK\n");
     return fails;
 }
