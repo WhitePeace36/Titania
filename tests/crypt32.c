@@ -1599,6 +1599,34 @@ static void test_messages(void)
     CertCloseStore(s, 0);
 }
 
+static int my_encoder_calls;
+static BOOL WINAPI my_encoder(DWORD enc, LPCSTR type, const void *info, DWORD flags, PCRYPT_ENCODE_PARA para, void *out, DWORD *len)
+{
+    (void)enc; (void)type; (void)info; (void)flags; (void)para;
+    my_encoder_calls++;
+    if (out) *(BYTE *)out = 0x42;
+    *len = 1;
+    return TRUE;
+}
+static void test_oid_functions(void)
+{
+    HCRYPTOIDFUNCSET set = CryptInitOIDFunctionSet(CRYPT_OID_ENCODE_OBJECT_EX_FUNC, 0);
+    CHECK(set != NULL && CryptInitOIDFunctionSet(CRYPT_OID_ENCODE_OBJECT_EX_FUNC, 0) == set);
+    CHECKERR(CryptInitOIDFunctionSet(NULL, 0), E_INVALIDARG);
+    void *fn = (void *)1; HCRYPTOIDFUNCADDR hf = (HCRYPTOIDFUNCADDR)1;
+    CHECKERR(CryptGetOIDFunctionAddress(set, X509_ASN_ENCODING, "1.2.3.4.5.6.7", 0, &fn, &hf), ERROR_FILE_NOT_FOUND);
+    CHECK(!fn && !hf);
+    CRYPT_OID_FUNC_ENTRY e = { "1.2.3.4.5.6.7", (void *)my_encoder };
+    CHECK(CryptInstallOIDFunctionAddress(NULL, X509_ASN_ENCODING, CRYPT_OID_ENCODE_OBJECT_EX_FUNC, 1, &e, 0));
+    CHECK(CryptGetOIDFunctionAddress(set, X509_ASN_ENCODING, "1.2.3.4.5.6.7", 0, &fn, &hf) && fn == (void *)my_encoder && hf);
+    CHECK(CryptFreeOIDFunctionAddress(hf, 0));
+    /* CryptEncodeObjectEx uses an installed encoder for a type it does not know */
+    BYTE b[4]; DWORD n = sizeof b; int x = 0;
+    CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, "1.2.3.4.5.6.7", &x, 0, NULL, b, &n) && n == 1 && b[0] == 0x42 && my_encoder_calls == 1);
+    CHECKERR(CryptInstallOIDFunctionAddress(NULL, X509_ASN_ENCODING, NULL, 1, &e, 0), E_INVALIDARG);
+    CHECKERR(CryptGetOIDFunctionAddress(NULL, X509_ASN_ENCODING, "1.2", 0, &fn, &hf), E_INVALIDARG);
+}
+
 int main(void)
 {
     test_integers();
@@ -1622,6 +1650,7 @@ int main(void)
     test_pfx();
     test_protect_memory();
     test_messages();
+    test_oid_functions();
     printf("%d checks, %d failures\n", checks, fails);
     if (!fails) printf("CRYPT32 OK\n");
     return fails != 0;

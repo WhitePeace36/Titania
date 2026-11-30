@@ -169,6 +169,7 @@ bool encode(const char *type, const void *info, std::vector<BYTE> &out, DWORD *e
 /* decodes into a fresh LocalAlloc block (CRYPT_DECODE_ALLOC_FLAG); nullptr and *err on failure */
 void *decode_alloc(const char *type, const BYTE *d, size_t n, DWORD *err, DWORD *size = nullptr);
 const char *x509_type(int id);   /* (LPCSTR)id */
+void *installed_coder(const char *set, DWORD enc, const char *type);   /* CryptInstallOIDFunctionAddress */
 
 /* OID info */
 const char *oid_from_algid(DWORD algid);

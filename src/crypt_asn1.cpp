@@ -1656,6 +1656,8 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
     if (flags & 0x8000 /* CRYPT_ENCODE_ALLOC_FLAG */) { if (!out) return fail(ERROR_INVALID_PARAMETER); *(BYTE **)out = nullptr; }
     const coder *cd = valid_encoding(enc) ? find_coder(type) : nullptr;
     if (!cd || !cd->enc) {
+        typedef BOOL (WINAPI *encex_t)(DWORD, const char *, const void *, DWORD, ENCODE_PARA *, void *, DWORD *);
+        if (void *f = installed_coder("CryptDllEncodeObjectEx", enc, type)) return ((encex_t)f)(enc, type, info, flags, para, out, len);
         if (tt_debug) TT_TRACE("CryptEncodeObjectEx: no encoder for %s\n", (uintptr_t)type >> 16 ? type : "(id)");
         return fail(ERROR_FILE_NOT_FOUND);
     }
@@ -1682,6 +1684,8 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
     if (!out && !len) return fail(ERROR_INVALID_PARAMETER);
     const coder *cd = valid_encoding(enc) ? find_coder(type) : nullptr;
     if (!cd || !cd->dec) {
+        typedef BOOL (WINAPI *decex_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, ENCODE_PARA *, void *, DWORD *);
+        if (void *f = installed_coder("CryptDllDecodeObjectEx", enc, type)) return ((decex_t)f)(enc, type, d, n, flags, para, out, len);
         if (tt_debug) TT_TRACE("CryptDecodeObjectEx: no decoder for %s\n", (uintptr_t)type >> 16 ? type : "(id)");
         return fail(ERROR_FILE_NOT_FOUND);
     }
@@ -2114,6 +2118,92 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
     return put_bytes(s.data(), s.size() * 2, out, len);
 }
 
+
+/* ================================================================== OID functions */
+/* CryptInitOIDFunctionSet / CryptInstallOIDFunctionAddress / CryptGetOIDFunctionAddress: functions a
+ * program installs for OIDs (or LOWORD structure types), per function set name and encoding; the
+ * encoders and decoders below fall back to installed CryptDllEncodeObject(Ex)/DecodeObject(Ex) */
+namespace {
+struct oid_func { DWORD enc; std::string oid; uintptr_t id; void *fn; };
+struct oid_set { DWORD magic = 0x5344494F; std::string name; std::vector<oid_func> funcs; };
+pthread_mutex_t oid_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<oid_set *> *oid_sets;
+oid_set *find_set(const char *name, bool create)
+{
+    tt::ScopedLock l(oid_lock);
+    if (!oid_sets) oid_sets = new std::vector<oid_set *>();
+    for (oid_set *s : *oid_sets) if (s->name == name) return s;
+    if (!create) return nullptr;
+    oid_set *s = new oid_set(); s->name = name;
+    oid_sets->push_back(s);
+    return s;
+}
+oid_set *as_oidset(void *h) { oid_set *s = (oid_set *)h; return s && s->magic == 0x5344494F ? s : nullptr; }
+void *lookup_oid_func(oid_set *s, DWORD enc, const char *oid)
+{
+    if (!s) return nullptr;
+    tt::ScopedLock l(oid_lock);
+    uintptr_t id = (uintptr_t)oid;
+    for (auto &f : s->funcs) {
+        if (f.enc && (f.enc & 0xFFFF) != (enc & 0xFFFF) && (f.enc & 0xFFFF0000) != (enc & 0xFFFF0000)) continue;
+        if (id >> 16 ? (!f.id && f.oid == oid) : f.id == id) return f.fn;
+    }
+    return nullptr;
+}
+}
+struct OID_FUNC_ENTRY_ { const char *pszOID; void *pvFuncAddr; };
+static WINAPI void *tt_CryptInitOIDFunctionSet(const char *name, DWORD flags)
+{
+    (void)flags;
+    if (!name) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    return find_set(name, true);
+}
+static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, const char *name, DWORD n, const OID_FUNC_ENTRY_ *entries, DWORD flags)
+{
+    (void)mod;
+    if (!name || (n && !entries)) return fail(E_INVALIDARG_);
+    oid_set *s = find_set(name, true);
+    tt::ScopedLock l(oid_lock);
+    for (DWORD i = 0; i < n; i++) {
+        oid_func f; f.enc = enc; f.fn = entries[i].pvFuncAddr; f.id = 0;
+        if ((uintptr_t)entries[i].pszOID >> 16) f.oid = entries[i].pszOID; else f.id = (uintptr_t)entries[i].pszOID;
+        if (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) s->funcs.insert(s->funcs.begin(), f); else s->funcs.push_back(f);
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const char *oid, DWORD flags, void **fn, void **hfunc)
+{
+    (void)flags;
+    if (fn) *fn = nullptr;
+    if (hfunc) *hfunc = nullptr;
+    oid_set *s = as_oidset(set);
+    if (!s || !oid || !fn) return fail(E_INVALIDARG_);
+    void *f = lookup_oid_func(s, enc, oid);
+    if (!f) return fail(ERROR_FILE_NOT_FOUND);
+    *fn = f;
+    if (hfunc) *hfunc = s;   /* nothing to unload: the program owns its functions */
+    return TRUE;
+}
+static WINAPI BOOL tt_CryptFreeOIDFunctionAddress(void *hfunc, DWORD flags) { (void)hfunc; (void)flags; return TRUE; }
+static WINAPI BOOL tt_CryptGetDefaultOIDDllList(void *set, DWORD enc, WCHAR *list, DWORD *len)
+{
+    (void)enc;
+    if (!as_oidset(set) || !len) return fail(E_INVALIDARG_);
+    if (!list) { *len = 1; return TRUE; }
+    if (*len < 1) { *len = 1; return fail(ERROR_MORE_DATA); }
+    list[0] = 0; *len = 1;   /* an empty multi-string: no registered DLLs */
+    return TRUE;
+}
+/* registration in the registry is for DLL-based functions, which builtin crypt32 never loads */
+static WINAPI BOOL tt_CryptRegisterOIDFunction(DWORD enc, const char *name, const char *oid, const WCHAR *dll, const char *fn)
+{ (void)enc; (void)dll; (void)fn; if (!name || !oid) return fail(E_INVALIDARG_); return TRUE; }
+static WINAPI BOOL tt_CryptUnregisterOIDFunction(DWORD enc, const char *name, const char *oid)
+{ (void)enc; if (!name || !oid) return fail(E_INVALIDARG_); return TRUE; }
+namespace cr {
+/* an encoder/decoder a program installed (CryptDllEncodeObjectEx etc.) */
+void *installed_coder(const char *set, DWORD enc, const char *type) { return lookup_oid_func(find_set(set, false), enc, type); }
+}
+
 /* ---- CryptMem* ---- */
 static WINAPI void *tt_CryptMemAlloc(ULONG n) { return tt_local_alloc(n ? n : 1, false); }
 static WINAPI void *tt_CryptMemRealloc(void *p, ULONG n)
@@ -2129,4 +2219,6 @@ static WINAPI void tt_CryptMemFree(void *p) { if (p) tt_heap_free(p); }
 TT_EXPORTS("crypt32", crypt32_asn1,
     TT_X(CryptEncodeObjectEx), TT_X(CryptEncodeObject), TT_X(CryptDecodeObjectEx), TT_X(CryptDecodeObject), TT_X(CryptFindOIDInfo),
     TT_X(CertAlgIdToOID), TT_X(CertOIDToAlgId), TT_X(CertNameToStrW), TT_X(CertNameToStrA), TT_X(CertRDNValueToStrW), TT_X(CertRDNValueToStrA),
-    TT_X(CertStrToNameW), TT_X(CertStrToNameA), TT_X(CryptFormatObject), TT_X(CryptMemAlloc), TT_X(CryptMemRealloc), TT_X(CryptMemFree))
+    TT_X(CertStrToNameW), TT_X(CertStrToNameA), TT_X(CryptFormatObject), TT_X(CryptMemAlloc), TT_X(CryptMemRealloc), TT_X(CryptMemFree),
+    TT_X(CryptInitOIDFunctionSet), TT_X(CryptInstallOIDFunctionAddress), TT_X(CryptGetOIDFunctionAddress), TT_X(CryptFreeOIDFunctionAddress),
+    TT_X(CryptGetDefaultOIDDllList), TT_X(CryptRegisterOIDFunction), TT_X(CryptUnregisterOIDFunction))
