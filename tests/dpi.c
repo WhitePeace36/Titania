@@ -3,11 +3,22 @@
  * dpiAwareness, per-DPI metrics and frames, monitor DPI, logical <-> physical points.
  *   dpi.exe              no manifest: unaware until the program says otherwise
  *   dpi_pm.exe pm        manifest: <dpiAwareness>bogus, PerMonitorV2</dpiAwareness> (+ <dpiAware>true)
- *   dpi_sys.exe sys      manifest: <dpiAware>True</dpiAware> only */
+ *   dpi_sys.exe sys      manifest: <dpiAware>True</dpiAware> only
+ *   dpi.exe wl SCALE [unaware|api|unawareapi|thread], dpi_pm.exe wl SCALE manifest
+ *                        on a Weston output with that scale (2560x1440 at scale 2): the coordinate
+ *                        space and the DPI values, per how the awareness was chosen
+ * Titania's rule until DPI coordinate virtualisation exists: geometry and DPI values follow the
+ * awareness only once the program asked for it (SetProcessDpiAwareness*, SetProcessDPIAware); an
+ * awareness declared only by the manifest is reported but works like an unaware process (96 DPI,
+ * logical units). Headless (and at scale 1) the system DPI is 96 either way. */
 #define _WIN32_WINNT 0x0A00
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <stdbool.h>
 #include <windows.h>
+#define GET_X_LPARAM_(l) ((int)(short)LOWORD(l))
+#define GET_Y_LPARAM_(l) ((int)(short)HIWORD(l))
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -24,7 +35,7 @@ static UINT (WINAPI *pGetSystemDpiForProcess)(HANDLE);
 static BOOL (WINAPI *pLogicalToPhysicalPointForPerMonitorDPI)(HWND, POINT *);
 static BOOL (WINAPI *pPhysicalToLogicalPointForPerMonitorDPI)(HWND, POINT *);
 
-static UINT real_dpi;   /* the system DPI */
+static UINT real_dpi;   /* the system DPI the process sees (96 until it is aware by API) */
 
 static void load(void)
 {
@@ -129,8 +140,10 @@ static void test_SetThreadDpiAwarenessContext(void)
     CHECK(!SetThreadDpiAwarenessContext(CTX(0x11 | ((real_dpi + 1) << 8))));   /* only the system DPI */
     CHECK(SetThreadDpiAwarenessContext(CTX(0x11 | (real_dpi << 8))) == CTX(0x6010));
     CHECK(GetThreadDpiAwarenessContext() == CTX(0x11 | (real_dpi << 8)));
-    CHECK(IsProcessDPIAware());                                                 /* asks the thread */
-    CHECK(GetDpiForSystem() == real_dpi);
+    /* the thread asks, but the process is not aware by API: it works in logical units and is told
+     * so (Windows: TRUE; Titania until DPI virtualisation) */
+    CHECK(!IsProcessDPIAware());
+    CHECK(GetDpiForSystem() == real_dpi && real_dpi == 96);
     CHECK(SetThreadDpiAwarenessContext(CTX(0x40006010)) == CTX(0x11 | (real_dpi << 8)));
     CHECK(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE) == CTX(0x40006010));
     CHECK(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) == CTX(0x11 | (real_dpi << 8)));
@@ -365,6 +378,7 @@ static void test_process_context(void)
     CHECK(GetThreadDpiAwarenessContext() == CTX(0x6010));                       /* still unset: setting works */
     SetLastError(0xdeadbeef);
     CHECK(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) && GetLastError() == 0xdeadbeef);
+    real_dpi = GetDpiFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);   /* the output's now */
     CHECK(GetThreadDpiAwarenessContext() == CTX(0x22) && IsProcessDPIAware() && GetDpiForSystem() == real_dpi);
     static const DPI_AWARENESS_CONTEXT again[] = { CTX(0x6010), CTX(0x40006010), DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, CTX(0x12), CTX(0x22) };
     for (unsigned k = 0; k < 5; k++) {
@@ -396,9 +410,15 @@ static void test_process_context(void)
 static void test_manifest(const char *mode)
 {
     WCHAR buf[64]; SIZE_T n;
-    DPI_AWARENESS_CONTEXT want = !strcmp(mode, "pm") ? CTX(0x22) : CTX(0x11 | (real_dpi << 8));
-    CHECK(GetThreadDpiAwarenessContext() == want);
-    CHECK(IsProcessDPIAware() && GetDpiForSystem() == real_dpi);
+    /* reported as declared; a system aware context carries 96: the process works in logical units
+     * (bug: the manifest alone switched geometry and DPI values to physical pixels, which needs DPI
+     * virtualisation Titania does not have yet) */
+    DPI_AWARENESS_CONTEXT want = !strcmp(mode, "pm") ? CTX(0x22) : CTX(0x11 | (96 << 8));
+    CHECK(GetThreadDpiAwarenessContext() == want && real_dpi == 96);
+    CHECK(!IsProcessDPIAware() && GetDpiForSystem() == 96);
+    DPI_AWARENESS a = DPI_AWARENESS_INVALID;
+    CHECK(pGetProcessDpiAwarenessInternal(NULL, &a) && a == (!strcmp(mode, "pm") ? DPI_AWARENESS_PER_MONITOR_AWARE : DPI_AWARENESS_SYSTEM_AWARE));
+    CHECK(pGetDpiAwarenessContextForProcess(NULL) == want && pGetSystemDpiForProcess(NULL) == 96);
     SetLastError(0xdeadbeef);
     CHECK(!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) && GetLastError() == ERROR_ACCESS_DENIED);
     CHECK(pSetProcessDpiAwareness(2) == E_ACCESSDENIED);
@@ -416,11 +436,83 @@ static void test_manifest(const char *mode)
     test_thread_isolation(want);
 }
 
+/* ---- on a scaled Weston output: what the coordinate space and the DPI values follow */
+static void test_wayland(UINT scale, const char *how)
+{
+    UINT out = 96 * scale;
+    bool aware = !strcmp(how, "api");
+    DPI_AWARENESS_CONTEXT early = NULL;
+    if (aware) {
+        /* a system aware context a thread took before the process became aware (it carries 96)
+         * stays valid to restore (bug: refused once the system DPI changed) */
+        DPI_AWARENESS_CONTEXT prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        early = GetThreadDpiAwarenessContext();
+        CHECK(early == CTX(0x6011));
+        SetThreadDpiAwarenessContext(prev);
+        CHECK(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+        prev = SetThreadDpiAwarenessContext(early);
+        CHECK(prev == CTX(0x80000022) && GetThreadDpiAwarenessContext() == early);
+        CHECK(GetDpiForSystem() == 96);   /* its own DPI (bug: the output's, while the context said 96) */
+        SetThreadDpiAwarenessContext(prev);
+        CHECK(GetThreadDpiAwarenessContext() == CTX(0x22));
+    }
+    if (!strcmp(how, "unawareapi")) {
+        /* unaware by API: everything stays at 96, with or without a thread override (bug: "set by
+         * API" counted as aware, the DPI values were the output's while the geometry stayed logical) */
+        CHECK(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE));
+        CHECK(GetDpiForWindow(GetDesktopWindow()) == 96 && GetDpiForSystem() == 96 && !IsProcessDPIAware());
+        CHECK(pGetSystemDpiForProcess(NULL) == 96);
+        CHECK(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE) != NULL);
+        CHECK(GetThreadDpiAwarenessContext() == CTX(0x6011) && GetDpiForSystem() == 96 && !IsProcessDPIAware());
+        CHECK(GetDpiForWindow(GetDesktopWindow()) == 96);
+    }
+    if (!strcmp(how, "thread") || !strcmp(how, "unawareapi")) CHECK(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != NULL);
+    if (!strcmp(how, "manifest")) CHECK(GetThreadDpiAwarenessContext() == CTX(0x22));   /* declared, and reported */
+    UINT d = aware ? out : 96;   /* the DPI every query answers */
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    printf("dpi wl %s: screen %dx%d, system dpi %u\n", how, sw, sh, GetDpiForSystem());
+    CHECK(sw == (aware ? 2560 : (int)(2560 / scale)) && sh == (aware ? 1440 : (int)(1440 / scale)));
+    HMONITOR mon = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = { sizeof mi };
+    CHECK(GetMonitorInfoW(mon, &mi) && mi.rcMonitor.right == sw && mi.rcMonitor.bottom == sh);
+    UINT x = 0, y = 0;
+    CHECK(pGetDpiForMonitor(mon, 0, &x, &y) == S_OK && x == d && y == d);
+    CHECK(GetDpiForSystem() == d && IsProcessDPIAware() == aware);
+    CHECK(GetDpiFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE) == d);
+    int sf = 0;
+    HRESULT (WINAPI *pGetScaleFactorForMonitor)(HMONITOR, int *) = (void *)GetProcAddress(LoadLibraryA("shcore.dll"), "GetScaleFactorForMonitor");
+    CHECK(pGetScaleFactorForMonitor && pGetScaleFactorForMonitor(mon, &sf) == S_OK && sf == (int)(d * 100 / 96));
+    /* a window: the size asked for, its DPI the same as the monitor's */
+    HWND h = CreateWindowW(L"DpiTest", L"wl", WS_POPUP | WS_VISIBLE, 40, 30, 300, 200, 0, 0, GetModuleHandleW(NULL), NULL);
+    MSG m; DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < 300) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
+    RECT wr; GetWindowRect(h, &wr);
+    CHECK(wr.right - wr.left == 300 && wr.bottom - wr.top == 200);
+    CHECK(GetDpiForWindow(h) == d);
+    POINT pt = { wr.left + 10, wr.top + 10 };
+    CHECK(pLogicalToPhysicalPointForPerMonitorDPI(h, &pt) && pt.x == (aware ? wr.left + 10 : (LONG)((wr.left + 10) * scale)));
+    /* the pointer, as the compositor hands it to Titania (window coordinates): the cursor and the
+     * message agree with the window rectangle */
+    typedef BOOL (WINAPI *ptr_t)(HWND, int, int, UINT, BOOL, UINT);
+    ptr_t inject = (ptr_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPointer");
+    if (inject && inject(h, 50, 40, 0, FALSE, 0)) {
+        POINT c; GetCursorPos(&c);
+        CHECK(c.x == wr.left + 50 && c.y == wr.top + 40);
+        CHECK(PeekMessageW(&m, h, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) && GET_X_LPARAM_(m.lParam) == 50 && GET_Y_LPARAM_(m.lParam) == 40);
+    } else printf("dpi wl: no pointer hook (TITANIA_TEST_HOOKS=1)\n");
+    DestroyWindow(h);
+}
+
 int main(int argc, char **argv)
 {
     load();
     WNDCLASSW wc = { 0, dpi_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"DpiTest" };
     RegisterClassW(&wc);
+    if (argc > 3 && !strcmp(argv[1], "wl")) {
+        test_wayland((UINT)atoi(argv[2]), argv[3]);
+        printf(fails ? "DPI WAYLAND FAILED (%d)\n" : "DPI WAYLAND OK\n", fails);
+        return fails != 0;
+    }
     if (argc > 1) {
         test_manifest(argv[1]);
         printf(fails ? "DPI MANIFEST FAILED (%d)\n" : "DPI MANIFEST OK\n", fails);

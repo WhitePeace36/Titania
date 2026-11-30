@@ -239,7 +239,10 @@ suspend for the tests; `TITANIA_TICK_START_MS` shifts the interrupt time (tick w
   This is Proton's "fshack" built from a standard protocol.
 - **DPI.** DPI-unaware apps get logical sizes and the compositor scales them. DPI-aware apps
   (`SetProcessDpiAware*`) get physical sizes; the same viewport mechanism downsamples a
-  physical-resolution swapchain to the logical surface, so they render sharp.
+  physical-resolution swapchain to the logical surface, so they render sharp. Only the API
+  decides this: an awareness declared only in the manifest is reported (awareness contexts) but
+  the process keeps logical units and 96 DPI, until per-context DPI coordinate virtualisation
+  exists.
 - **Input.** xkbcommon keymaps (`src/kbdlayout.cpp`): each group of the compositor's keymap
   is a Windows layout (HKL/KLID from the xkb layout code, `de` -> `04070407`/`"00000407"`),
   virtual keys follow the Windows layout (letters from the keysym, the OEM keys of KBDGR/KBDSG/

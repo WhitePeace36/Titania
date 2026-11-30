@@ -3984,16 +3984,25 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
  * result). The pseudo handles DPI_AWARENESS_CONTEXT_* (-1 .. -5) map to these. The process context is
  * set once (API or manifest); a thread may override it, a window keeps the context it was created
  * with, and its window procedure runs in that context.
- * Titania's coordinate space follows the process awareness (proc_dpi_aware): a thread whose context
- * differs gets the right DPI values, but no per-thread coordinate virtualisation. */
+ * Titania's coordinate space follows the process awareness (proc_dpi_aware), and only once a program
+ * asked for it (SetProcessDpiAwareness*, SetProcessDPIAware): an awareness declared only by the
+ * manifest is reported (contexts, GetAwarenessFromDpiAwarenessContext) but geometry and every DPI
+ * value stay those of an unaware process (96, logical units; system aware contexts carry DPI 96),
+ * until DPI coordinate virtualisation exists. A thread whose context differs from the process's gets
+ * that context's DPI values (96 throughout while the process is not aware by API), but no per-thread
+ * coordinate virtualisation. */
 #define DPI_CTX_UNAWARE 0x6010u
 #define DPI_CTX_GDISCALED_FLAG 0x40000000u
 #define DPI_CTX_PROCESS_FLAG 0x80000000u
 #define DPI_CTX_PMV1 0x12u
 #define DPI_CTX_PMV2 0x22u
 static int proc_dpi_manifest;                 /* 0 not read, 1 reading, 2 done */
-static UINT system_dpi(void) { UINT d = (UINT)lround(96 * tt_wl_monitor(0)->scale); return d ? d : 96; }
-static uint32_t ctx_system(void) { return 0x11u | (system_dpi() << 8); }
+static bool proc_dpi_api;                     /* the program made the process aware by API (not the manifest, not unaware) */
+static UINT real_system_dpi(void) { UINT d = (UINT)lround(96 * tt_wl_monitor(0)->scale); return d ? d : 96; }
+/* the system DPI the process sees: the output's only once it is aware by API (see above) */
+static UINT system_dpi(void) { return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? real_system_dpi() : 96; }
+static uint32_t ctx_system_at(UINT dpi) { return 0x11u | (dpi << 8); }
+static uint32_t ctx_system(void) { return ctx_system_at(system_dpi()); }
 static uint32_t dpi_ctx_value(HANDLE h)
 {
     switch ((intptr_t)h) {
@@ -4074,19 +4083,30 @@ static uint32_t process_dpi_ctx(void)
     uint32_t c = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE);
     return c ? c : DPI_CTX_UNAWARE;
 }
-static int proc_dpi_aware(void) { return (int)(process_dpi_ctx() & 0xf); }
+static int proc_dpi_aware(void) { return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? (int)(process_dpi_ctx() & 0xf) : 0; }
 static uint32_t current_dpi_ctx(void) { return thread_dpi_ctx ? thread_dpi_ctx : process_dpi_ctx(); }
+/* the program's own choice: from here on geometry and DPI values follow it (system aware contexts
+ * carry the output's DPI) */
 static BOOL set_process_dpi_ctx(uint32_t c)
 {
-    if (!dpi_ctx_valid(c, system_dpi()) || (c & DPI_CTX_PROCESS_FLAG)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dpi_ctx_valid(c, real_system_dpi()) || (c & DPI_CTX_PROCESS_FLAG)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     dpi_init();
     uint32_t z = 0;
     if (!__atomic_compare_exchange_n(&proc_dpi_ctx, &z, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    /* aware by API: an unaware context set by API keeps 96 and logical units (bug: any context
+     * set by API switched the DPI values to the output's while the geometry stayed logical) */
+    if (c & 0xf) __atomic_store_n(&proc_dpi_api, true, __ATOMIC_RELEASE);
     return TRUE;
 }
+/* the pseudo handle DPI_AWARENESS_CONTEXT_SYSTEM_AWARE as the process sets it: the output's DPI */
+static uint32_t dpi_ctx_value_for_process(HANDLE h) { return (intptr_t)h == -2 ? ctx_system_at(real_system_dpi()) : dpi_ctx_value(h); }
 /* the DPI a context sees: 96 unaware, the system DPI system aware, 0 per monitor (no fixed DPI) */
 static UINT ctx_dpi(uint32_t c) { return (c >> 8) & 0x1ff; }
-static UINT monitor_dpi(int i) { tt_monitor *m = tt_wl_monitor(i < 0 ? 0 : i); UINT d = (UINT)lround(96 * m->scale); return d ? d : 96; }
+static UINT monitor_dpi(int i)
+{
+    if (!__atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE)) return 96;   /* logical units: see above */
+    tt_monitor *m = tt_wl_monitor(i < 0 ? 0 : i); UINT d = (UINT)lround(96 * m->scale); return d ? d : 96;
+}
 
 /* a window procedure runs in its window's DPI context, and the caller's is back afterwards, whatever
  * the procedure set meanwhile. The process context is known here: creating the window decided it. */
@@ -4099,15 +4119,19 @@ static LRESULT call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM 
     return r;
 }
 
-static WINAPI BOOL tt_SetProcessDpiAwarenessContext(HANDLE c) { return set_process_dpi_ctx(dpi_ctx_value(c)); }
+static WINAPI BOOL tt_SetProcessDpiAwarenessContext(HANDLE c) { return set_process_dpi_ctx(dpi_ctx_value_for_process(c)); }
 /* never fails: a process that is aware already stays as it is */
-static WINAPI BOOL tt_SetProcessDPIAware(void) { set_process_dpi_ctx(ctx_system()); return TRUE; }
-static WINAPI BOOL tt_IsProcessDPIAware(void) { return (current_dpi_ctx() & 0xf) != 0; }
+static WINAPI BOOL tt_SetProcessDPIAware(void) { set_process_dpi_ctx(ctx_system_at(real_system_dpi())); return TRUE; }
+/* the calling thread's awareness, as on Windows, but only where it applies: a process aware by its
+ * manifest alone works in logical units and is told so (programs scale their drawing by this) */
+static WINAPI BOOL tt_IsProcessDPIAware(void) { return (current_dpi_ctx() & 0xf) != 0 && __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE); }
 static WINAPI HANDLE tt_GetThreadDpiAwarenessContext(void) { return (HANDLE)(uintptr_t)current_dpi_ctx(); }
 static WINAPI HANDLE tt_SetThreadDpiAwarenessContext(HANDLE h)
 {
     uint32_t c = dpi_ctx_value(h);
-    if (!dpi_ctx_valid(c, system_dpi())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    /* a system aware context with 96 stays valid: one a thread took before the process became aware
+     * by API can be restored (bug: SetThreadDpiAwarenessContext(saved 0x6011) failed afterwards) */
+    if (!dpi_ctx_valid(c, system_dpi()) && !dpi_ctx_valid(c, 96)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     uint32_t prev = thread_dpi_ctx ? thread_dpi_ctx : (process_dpi_ctx() | DPI_CTX_PROCESS_FLAG);
     thread_dpi_ctx = (c & DPI_CTX_PROCESS_FLAG) ? 0 : c;   /* 0x80000000 | a valid context: back to the process context */
     return (HANDLE)(uintptr_t)prev;
@@ -4139,7 +4163,7 @@ static WINAPI BOOL tt_SetProcessDpiAwarenessInternal(int awareness)
 {
     static const uint32_t ctxs[] = { DPI_CTX_UNAWARE, 0, DPI_CTX_PMV1 };
     if (awareness < 0 || awareness > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return set_process_dpi_ctx(awareness == 1 ? ctx_system() : ctxs[awareness]);
+    return set_process_dpi_ctx(awareness == 1 ? ctx_system_at(real_system_dpi()) : ctxs[awareness]);
 }
 /* another process's context is not shared: that process counts as unaware */
 static bool own_process(HANDLE p, bool *valid)
@@ -4203,7 +4227,13 @@ static WINAPI UINT tt_GetDpiForWindow(HWND h)
     if ((w->dpi_ctx & 0xf) != 2) return ctx_dpi(w->dpi_ctx);
     return monitor_dpi(w->fullscreen ? w->fs_monitor : monitor_from_rect(&w->rect));
 }
-static WINAPI UINT tt_GetDpiForSystem(void) { return (current_dpi_ctx() & 0xf) ? system_dpi() : 96; }
+/* a system aware context answers its own DPI (one with 96 taken before the process became aware stays
+ * at 96), per monitor ones the system DPI */
+static WINAPI UINT tt_GetDpiForSystem(void)
+{
+    uint32_t c = current_dpi_ctx();
+    return (c & 0xf) == 1 ? ctx_dpi(c) : (c & 0xf) ? system_dpi() : 96;
+}
 /* MDT_EFFECTIVE_DPI / MDT_ANGULAR_DPI / MDT_RAW_DPI, as the calling thread's context sees them */
 static WINAPI BOOL tt_GetDpiForMonitorInternal(HMONITOR h, UINT type, UINT *x, UINT *y)
 {

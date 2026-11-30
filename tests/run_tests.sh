@@ -518,6 +518,20 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else skip "dwm on Weston at 144 Hz" "weston failed to start"; fi
 fi
+# DPI on a scaled output: a private headless Weston at scale 2 (2560x1440 pixels, 1280x720 logical);
+# geometry and DPI values follow the awareness a program chose by API, not the manifest's
+if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
+    WR=${TITANIA_WESTON_RENDERER:-gl}; WR=${WR%% *}
+    weston --backend=headless --renderer=$WR --width=1280 --height=720 --scale=2 --socket=titania-westonx2-$$ --idle-time=0 >/dev/null 2>&1 &
+    WPID=$!; sleep 2
+    if kill -0 $WPID 2>/dev/null; then
+        for how in unaware api unawareapi thread; do
+            run "dpi on Weston at scale 2 ($how)" "DPI WAYLAND OK" env WAYLAND_DISPLAY=titania-westonx2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dpi.exe wl 2 $how
+        done
+        run "dpi on Weston at scale 2 (manifest PerMonitorV2 only: logical units, 96 DPI)" "DPI WAYLAND OK" env WAYLAND_DISPLAY=titania-westonx2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dpi_pm.exe wl 2 manifest
+        kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
+    else skip "dpi on Weston at scale 2" "weston failed to start"; fi
+fi
 if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
     KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
     KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
