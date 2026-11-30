@@ -128,7 +128,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
     /* XML */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" },
-    { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" }, { "normaliz", "kernel32" },
+    { "lz32", "kernel32" }, { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" }, { "normaliz", "kernel32" },
     /* graphics bridge */
     { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" },
 };

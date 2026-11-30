@@ -1,0 +1,409 @@
+/*
+ * OpenFile and the LZ expansion calls (kernel32; lz32.dll is the same table, loader.cpp).
+ *
+ * OpenFile is the 16-bit-era open: an OFSTRUCT carries the full path (128 characters at most), the file's DOS
+ * date and time (Reserved1/2, compared under OF_VERIFY | OF_REOPEN) and the error (nErrCode). A bare name is
+ * searched like SearchPath (the program's directory, the current one, the system directories, PATH);
+ * OF_PARSE only fills the structure, OF_EXIST and OF_DELETE return 1, OF_CREATE truncates. OF_PROMPT shows
+ * no dialog (there is no "insert disk" to ask for).
+ *
+ * LZ: files packed by COMPRESS.EXE (SZDD): "SZDD\x88\xf0\x27\x33", 'A', the last character of the original
+ * name (packed names end in '_'), the expanded length (32-bit little endian), then LZSS data: a flag byte whose
+ * bits (lowest first) say literal byte (1) or a two-byte reference (0) into a 4096-byte window that starts
+ * filled with spaces at 0xFF0: position b1 | (b2 & 0xF0) << 4, length (b2 & 0x0F) + 3.
+ *  - LZInit takes over a plain handle of a packed file and returns an LZ handle (0x400 + slot, 16 slots, as
+ *    on Windows); a handle of a file that is not packed comes back unchanged, rewound.
+ *  - LZRead expands from the current LZ position (a seek backwards restarts the expansion); at the end of the
+ *    data a read that returns nothing is LZERROR_READ. LZSeek moves only the expanded position (SEEK_END
+ *    counts from the expanded length, a position outside [0, length] is LZERROR_BADVALUE).
+ *  - LZCopy/CopyLZFile expand (or copy) a whole file and give the target the source's write time; a plain
+ *    source handle stays the caller's (only an LZ state LZCopy made for it is freed).
+ *  - LZOpenFile opens with OpenFile, then the packed name (the last character of the extension replaced by
+ *    '_', "._" appended to a name without one) and calls LZInit for OF_READ.
+ *  - GetExpandedName names the expanded file: the '_' at the end of a packed file's extension becomes the
+ *    stored last character, in the case of the name's last letter.
+ * Handles of other processes' LZ files are not shared (the state lives in the process, as on Windows).
+ */
+#include "titania.h"
+#include <ctype.h>
+#include <string.h>
+#include <string>
+
+namespace {
+constexpr int HFILE_ERROR_ = -1;
+constexpr int LZERROR_BADINHANDLE = -1, LZERROR_BADOUTHANDLE = -2, LZERROR_READ = -3, LZERROR_WRITE = -4,
+              LZERROR_GLOBALLOC = -5, LZERROR_BADVALUE = -7, LZERROR_UNKNOWNALG = -8;
+constexpr UINT OF_READ = 0, OF_WRITE = 1, OF_READWRITE = 2, OF_SHARE_MASK = 0x70, OF_PARSE = 0x100, OF_DELETE = 0x200,
+               OF_VERIFY = 0x400, OF_CREATE = 0x1000, OF_EXIST = 0x4000, OF_REOPEN = 0x8000;
+constexpr DWORD ERROR_FILE_NOT_FOUND_ = 2, ERROR_FILENAME_EXCED_RANGE_ = 206, ERROR_INVALID_PARAMETER_ = 87;
+struct OFSTRUCT_ { BYTE cBytes, fFixedDisk; WORD nErrCode, Reserved1, Reserved2; char szPathName[128]; };
+static_assert(sizeof(OFSTRUCT_) == 136, "OFSTRUCT");
+typedef struct { DWORD lo, hi; } FT;
+template <class F> F api(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+HANDLE H(int f) { return (HANDLE)(LONG_PTR)f; }
+
+HANDLE create(const char *path, DWORD access, DWORD share, DWORD disp)
+{
+    typedef HANDLE (WINAPI *cf_t)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    return api<cf_t>("CreateFileA")(path, access, share, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+}
+DWORD share_of(UINT mode)
+{
+    switch (mode & OF_SHARE_MASK) {
+    case 0x10: return 0;          /* OF_SHARE_EXCLUSIVE */
+    case 0x20: return 1;          /* OF_SHARE_DENY_WRITE */
+    case 0x30: return 2;          /* OF_SHARE_DENY_READ */
+    default: return 3;            /* compatibility, OF_SHARE_DENY_NONE */
+    }
+}
+bool read_all(HANDLE h, void *buf, DWORD n, DWORD *got)
+{
+    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
+    return api<rf_t>("ReadFile")(h, buf, n, got, nullptr) != 0;
+}
+LONG seek(HANDLE h, LONG off, DWORD origin)
+{
+    typedef DWORD (WINAPI *sfp_t)(HANDLE, LONG, LONG *, DWORD);
+    return (LONG)api<sfp_t>("SetFilePointer")(h, off, nullptr, origin);
+}
+
+/* ---- the expander */
+const BYTE magic[8] = { 'S', 'Z', 'D', 'D', 0x88, 0xF0, 0x27, 0x33 };
+constexpr int HEADER = 14, SLOTS = 16, LZ_BASE = 0x400;
+struct lzstate {
+    int fd;                       /* the packed file's handle (owned unless borrowed) */
+    char lastchar;
+    DWORD length;                 /* the expanded length */
+    DWORD at, want;               /* expanded position reached / asked for */
+    BYTE window[4096]; unsigned wpos;
+    unsigned flags;               /* the flag byte's remaining bits, 0x100 marks the end */
+    unsigned refpos, reflen;      /* a reference being copied */
+    BYTE in[2048]; DWORD inpos, inlen;
+    bool eof;
+};
+lzstate *slots[SLOTS];
+pthread_mutex_t slots_lock = PTHREAD_MUTEX_INITIALIZER;
+
+lzstate *state(int h)
+{
+    if (h < LZ_BASE || h >= LZ_BASE + SLOTS) return nullptr;
+    tt::ScopedLock l(slots_lock);
+    return slots[h - LZ_BASE];
+}
+void restart(lzstate *s)
+{
+    memset(s->window, ' ', sizeof s->window);
+    s->wpos = 0xFF0; s->flags = 0; s->reflen = 0; s->at = 0; s->inpos = s->inlen = 0; s->eof = false;
+    seek(H(s->fd), HEADER, 0);
+}
+/* the next packed byte; false at the end of the file (or an error) */
+bool next_in(lzstate *s, BYTE *b)
+{
+    if (s->inpos == s->inlen) {
+        DWORD got = 0;
+        if (s->eof || !read_all(H(s->fd), s->in, sizeof s->in, &got) || !got) { s->eof = true; return false; }
+        s->inpos = 0; s->inlen = got;
+    }
+    *b = s->in[s->inpos++];
+    return true;
+}
+/* one expanded byte; false at the end of the data */
+bool expand_one(lzstate *s, BYTE *out)
+{
+    if (s->at >= s->length) return false;
+    BYTE b;
+    if (s->reflen) {
+        b = s->window[s->refpos]; s->refpos = (s->refpos + 1) & 0xFFF; s->reflen--;
+    } else {
+        if (!(s->flags & 0x100)) { BYTE f; if (!next_in(s, &f)) return false; s->flags = f | 0xFF00; }
+        bool literal = s->flags & 1;
+        s->flags >>= 1;
+        if (literal) { if (!next_in(s, &b)) return false; }
+        else {
+            BYTE b1, b2;
+            if (!next_in(s, &b1) || !next_in(s, &b2)) return false;
+            s->refpos = b1 | ((unsigned)(b2 & 0xF0) << 4);
+            s->reflen = (b2 & 0x0F) + 3;
+            b = s->window[s->refpos]; s->refpos = (s->refpos + 1) & 0xFFF; s->reflen--;
+        }
+    }
+    s->window[s->wpos] = b; s->wpos = (s->wpos + 1) & 0xFFF;
+    s->at++;
+    *out = b;
+    return true;
+}
+/* the header: 1 packed, 0 not packed, or an LZERROR */
+int read_header(int fd, char *lastchar, DWORD *length)
+{
+    BYTE h[HEADER]; DWORD got = 0;
+    if (seek(H(fd), 0, 0) == -1) return LZERROR_BADINHANDLE;
+    if (!read_all(H(fd), h, HEADER, &got)) return LZERROR_BADINHANDLE;
+    if (got != HEADER || memcmp(h, magic, 8)) return 0;
+    if (h[8] != 'A') return LZERROR_UNKNOWNALG;
+    *lastchar = (char)h[9];
+    *length = (DWORD)h[10] | (DWORD)h[11] << 8 | (DWORD)h[12] << 16 | (DWORD)h[13] << 24;
+    return 1;
+}
+int lz_read(int fd, char *buf, int n)
+{
+    lzstate *s = state(fd);
+    if (!s) {
+        DWORD got = 0;
+        return read_all(H(fd), buf, n < 0 ? 0 : (DWORD)n, &got) ? (int)got : LZERROR_READ;
+    }
+    if (n < 0) return LZERROR_BADVALUE;
+    if (s->at > s->want) restart(s);   /* backwards: from the start */
+    BYTE b;
+    while (s->at < s->want) if (!expand_one(s, &b)) break;
+    if (s->at != s->want) return n ? LZERROR_READ : 0;
+    int done = 0;
+    while (done < n && expand_one(s, &b)) { buf[done++] = (char)b; s->want++; }
+    return done || !n ? done : LZERROR_READ;
+}
+std::string full_path(const char *name)
+{
+    typedef DWORD (WINAPI *gfp_t)(const char *, DWORD, char *, char **);
+    char b[1024];
+    DWORD n = api<gfp_t>("GetFullPathNameA")(name, sizeof b, b, nullptr);
+    return n && n < sizeof b ? std::string(b) : std::string();
+}
+/* fills ofs->szPathName; false (error set) when the path does not fit */
+bool set_path(OFSTRUCT_ *ofs, const std::string &p)
+{
+    if (p.empty() || p.size() >= sizeof ofs->szPathName) { tt_set_last_error(p.empty() ? ERROR_FILE_NOT_FOUND_ : ERROR_FILENAME_EXCED_RANGE_); return false; }
+    memcpy(ofs->szPathName, p.c_str(), p.size() + 1);
+    return true;
+}
+void dos_time(HANDLE h, WORD *date, WORD *time)
+{
+    typedef BOOL (WINAPI *gft_t)(HANDLE, FT *, FT *, FT *);
+    typedef BOOL (WINAPI *ft2dos_t)(const FT *, WORD *, WORD *);
+    FT ft = {};
+    *date = *time = 0;
+    if (api<gft_t>("GetFileTime")(h, nullptr, nullptr, &ft)) api<ft2dos_t>("FileTimeToDosDateTime")(&ft, date, time);
+}
+}
+
+/* ------------------------------------------------------------------ OpenFile */
+static WINAPI int tt_OpenFile(const char *name, OFSTRUCT_ *ofs, UINT mode)
+{
+    if (!ofs) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return HFILE_ERROR_; }
+    std::string want = mode & OF_REOPEN ? std::string(ofs->szPathName, strnlen(ofs->szPathName, sizeof ofs->szPathName)) : name ? name : "";
+    WORD date0 = ofs->Reserved1, time0 = ofs->Reserved2;
+    ofs->cBytes = sizeof *ofs;
+    ofs->nErrCode = 0;
+    ofs->fFixedDisk = 1;                                    /* Titania's drives are fixed disks */
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (want.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); goto fail; }
+    if (!set_path(ofs, full_path(want.c_str()))) goto fail;
+    if (mode & OF_PARSE) return 0;
+    if (mode & OF_CREATE) {
+        h = create(ofs->szPathName, 0xC0000000, share_of(mode), 2 /* CREATE_ALWAYS */);
+        if (h == INVALID_HANDLE_VALUE) goto fail;
+    } else {
+        typedef DWORD (WINAPI *sp_t)(const char *, const char *, const char *, DWORD, char *, char **);
+        char found[1024];
+        DWORD n = api<sp_t>("SearchPathA")(nullptr, want.c_str(), nullptr, sizeof found, found, nullptr);
+        if (!n || n >= sizeof found) { if (n) tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); goto fail; }
+        if (!set_path(ofs, found)) goto fail;
+        if (mode & OF_DELETE) {
+            typedef BOOL (WINAPI *df_t)(const char *);
+            if (!api<df_t>("DeleteFileA")(ofs->szPathName)) goto fail;
+            return 1;
+        }
+        static const DWORD access[] = { 0x80000000 /* GENERIC_READ */, 0x40000000 /* GENERIC_WRITE */, 0xC0000000 };
+        h = create(ofs->szPathName, access[(mode & 3) < 3 ? (mode & 3) : 0], share_of(mode), 3 /* OPEN_EXISTING */);
+        if (h == INVALID_HANDLE_VALUE) goto fail;
+    }
+    {
+        WORD date, time;
+        dos_time(h, &date, &time);
+        if ((mode & (OF_VERIFY | OF_REOPEN)) == (OF_VERIFY | OF_REOPEN) && !(mode & OF_CREATE) && (date != date0 || time != time0)) {
+            api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+            tt_set_last_error(ERROR_FILE_NOT_FOUND_);          /* changed since the first open */
+            goto fail;
+        }
+        ofs->Reserved1 = date; ofs->Reserved2 = time;
+    }
+    if (mode & OF_EXIST) { api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h); return 1; }
+    return (int)(LONG_PTR)h;
+fail:
+    ofs->nErrCode = (WORD)tt_get_last_error();
+    return HFILE_ERROR_;
+}
+
+/* ------------------------------------------------------------------ LZ */
+static WINAPI int tt_LZStart(void) { return 1; }
+static WINAPI void tt_LZDone(void) {}
+static WINAPI int tt_LZInit(int fd)
+{
+    if (state(fd)) return LZERROR_BADINHANDLE;              /* already an LZ handle */
+    char last = 0; DWORD len = 0;
+    int r = read_header(fd, &last, &len);
+    if (r <= 0) {
+        if (r == 0) { seek(H(fd), 0, 0); return fd; }        /* not packed: the handle itself */
+        return r;
+    }
+    lzstate *s = (lzstate *)calloc(1, sizeof *s);
+    if (!s) return LZERROR_GLOBALLOC;
+    s->fd = fd; s->lastchar = last; s->length = len;
+    tt::ScopedLock l(slots_lock);
+    for (int i = 0; i < SLOTS; i++)
+        if (!slots[i]) {
+            slots[i] = s;
+            memset(s->window, ' ', sizeof s->window);
+            s->wpos = 0xFF0;                                 /* the reader is right after the header */
+            return LZ_BASE + i;
+        }
+    free(s);
+    return LZERROR_GLOBALLOC;
+}
+/* frees the LZ state; close: the packed file's handle too */
+static void lz_free(int h, bool close)
+{
+    lzstate *s;
+    {
+        tt::ScopedLock l(slots_lock);
+        s = slots[h - LZ_BASE];
+        slots[h - LZ_BASE] = nullptr;
+    }
+    if (close) api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(s->fd));
+    free(s);
+}
+static WINAPI void tt_LZClose(int h)
+{
+    if (state(h)) lz_free(h, true);
+    else api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(h));
+}
+static WINAPI int tt_LZRead(int h, char *buf, int n) { return lz_read(h, buf, n); }
+static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
+{
+    lzstate *s = state(h);
+    if (!s) {
+        if (origin < 0 || origin > 2) return LZERROR_BADVALUE;
+        LONG r = seek(H(h), off, (DWORD)origin);
+        return r == -1 ? LZERROR_BADINHANDLE : r;
+    }
+    int64_t base;
+    switch (origin) {
+    case 0: base = 0; break;
+    case 1: base = s->want; break;
+    case 2: base = s->length; break;
+    default: return LZERROR_BADVALUE;
+    }
+    int64_t to = base + off;
+    if (to < 0 || to > (int64_t)s->length) return LZERROR_BADVALUE;
+    s->want = (DWORD)to;
+    return (LONG)to;
+}
+static WINAPI LONG tt_LZCopy(int src, int dst)
+{
+    bool made = false;
+    if (!state(src)) {
+        int r = tt_LZInit(src);
+        if (r < 0) return r;
+        made = r != src;
+        src = r;
+    }
+    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+    char buf[4096];
+    LONG total = 0;
+    lzstate *ls = state(src);
+    for (;;) {
+        int n;
+        if (ls) { n = lz_read(src, buf, sizeof buf); if (n == LZERROR_READ && (ls->at >= ls->length || ls->eof)) n = 0; }   /* the end */
+        else { DWORD got = 0; n = read_all(H(src), buf, sizeof buf, &got) ? (int)got : LZERROR_READ; }
+        if (n < 0) { total = LZERROR_READ; break; }
+        if (!n) break;
+        DWORD put = 0;
+        if (!api<wf_t>("WriteFile")(H(dst), buf, (DWORD)n, &put, nullptr)) { total = tt_get_last_error() == 6 ? LZERROR_BADOUTHANDLE : LZERROR_WRITE; break; }
+        if (put != (DWORD)n) { total = LZERROR_WRITE; break; }
+        total += n;
+    }
+    if (total >= 0) {                                       /* the target gets the source's write time */
+        lzstate *s = ls;
+        typedef BOOL (WINAPI *gft_t)(HANDLE, FT *, FT *, FT *);
+        typedef BOOL (WINAPI *sft_t)(HANDLE, const FT *, const FT *, const FT *);
+        FT ft;
+        if (api<gft_t>("GetFileTime")(H(s ? s->fd : src), nullptr, nullptr, &ft)) api<sft_t>("SetFileTime")(H(dst), nullptr, nullptr, &ft);
+    }
+    if (made) lz_free(src, false);                          /* the caller's plain handle stays open */
+    return total;
+}
+/* the packed name: the extension's last character becomes '_' ("x.tx" -> "x.tx_" below 3 characters), "._"
+ * goes on a name without one */
+static std::string packed_name(const char *fn)
+{
+    std::string m = fn;
+    size_t base = m.find_last_of("\\/:");
+    base = base == std::string::npos ? 0 : base + 1;
+    size_t dot = m.find('.', base);
+    if (dot == std::string::npos) m += "._";
+    else if (m.size() - dot - 1 < 3) m += '_';
+    else m.back() = '_';
+    return m;
+}
+static WINAPI int tt_LZOpenFileA(const char *fn, OFSTRUCT_ *ofs, WORD mode)
+{
+    if (!fn || !ofs) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
+    BYTE cbytes = ofs->cBytes;
+    int fd = tt_OpenFile(fn, ofs, mode);
+    if (fd == HFILE_ERROR_) fd = tt_OpenFile(packed_name(fn).c_str(), ofs, mode);
+    if (fd == HFILE_ERROR_) { ofs->cBytes = cbytes; return LZERROR_BADINHANDLE; }
+    if ((mode & ~OF_SHARE_MASK) != OF_READ) return fd;
+    int lz = tt_LZInit(fd);
+    return lz < 0 ? fd : lz;
+}
+static WINAPI int tt_LZOpenFileW(const WCHAR *fn, OFSTRUCT_ *ofs, WORD mode)
+{
+    if (!fn) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    int n = api<w2m_t>("WideCharToMultiByte")(0 /* CP_ACP */, 0, fn, -1, nullptr, 0, nullptr, nullptr);
+    std::string a(n > 0 ? (size_t)n : 1, '\0');
+    api<w2m_t>("WideCharToMultiByte")(0, 0, fn, -1, &a[0], n, nullptr, nullptr);
+    return tt_LZOpenFileA(a.c_str(), ofs, mode);
+}
+static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
+{
+    if (!in || !out) return LZERROR_BADVALUE;
+    OFSTRUCT_ ofs = {};
+    int fd = tt_OpenFile(in, &ofs, OF_READ);
+    if (fd == HFILE_ERROR_) return LZERROR_BADINHANDLE;
+    char last = 0; DWORD len = 0;
+    int r = read_header(fd, &last, &len);
+    api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(fd));
+    std::string name = in;
+    if (r > 0) {
+        size_t base = name.find_last_of("\\/:");
+        base = base == std::string::npos ? 0 : base + 1;
+        bool lower = true;                                  /* the case of the name's last letter */
+        for (size_t i = name.size(); i > base; i--) if (isalpha((unsigned char)name[i - 1])) { lower = islower((unsigned char)name[i - 1]); break; }
+        if (isalpha((unsigned char)last)) last = (char)(lower ? tolower((unsigned char)last) : toupper((unsigned char)last));
+        size_t dot = name.find('.', base);
+        if (dot != std::string::npos) {
+            if (dot + 1 == name.size()) name.erase(dot);
+            else if (name.back() == '_') {
+                if (last) name.back() = last;
+                else name.erase(dot + 2 == name.size() ? dot : name.size() - 1);   /* "x._" -> "x" */
+            }
+        }
+    }
+    memcpy(out, name.c_str(), name.size() + 1);
+    return 1;
+}
+static WINAPI int tt_GetExpandedNameW(const WCHAR *in, WCHAR *out)
+{
+    if (!in || !out) return LZERROR_BADVALUE;
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    int n = api<w2m_t>("WideCharToMultiByte")(0, 0, in, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return LZERROR_BADVALUE;
+    std::string a((size_t)n, '\0'), o((size_t)n + 1, '\0');
+    api<w2m_t>("WideCharToMultiByte")(0, 0, in, -1, &a[0], n, nullptr, nullptr);
+    int r = tt_GetExpandedNameA(a.c_str(), &o[0]);
+    if (r > 0) api<m2w_t>("MultiByteToWideChar")(0, 0, o.c_str(), -1, out, n + 1);
+    return r;
+}
+TT_EXPORTS("kernel32", lzexpand, TT_X(OpenFile), TT_X(LZStart), TT_X(LZDone), TT_X(LZInit), TT_X(LZClose), TT_X(LZRead),
+    TT_X(LZSeek), TT_X(LZCopy), { "CopyLZFile", (void *)tt_LZCopy }, TT_X(LZOpenFileA), TT_X(LZOpenFileW),
+    TT_X(GetExpandedNameA), TT_X(GetExpandedNameW))

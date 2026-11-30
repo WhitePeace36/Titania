@@ -2,7 +2,7 @@
  * Smaller kernel32/ntdll pieces programs import:
  *  - volume enumeration (FindFirst/NextVolume, GetVolumePathNamesForVolumeName) and QueryDosDevice
  *    for Titania's drives (C: is the prefix, Z: the host root);
- *  - the 16-bit-era file calls (_lopen, _lcreat, _lread, _lwrite, _llseek, _lclose, LZClose);
+ *  - the 16-bit-era file calls (_lopen, _lcreat, _lread, _lwrite, _llseek, _lclose; LZ: lzexpand.cpp);
  *  - GetProcessIdOfThread, GetSystemWow64Directory2, SetSystemTime/SetLocalTime (the host clock is
  *    not the program's to change: ERROR_PRIVILEGE_NOT_HELD, as for a standard user);
  *  - ntdll: RtlInitString, Rtl(Get|Set)LastWin32Error, RtlGetLastNtStatus, RtlUnicodeToMultiByteSize,
@@ -179,7 +179,6 @@ static WINAPI int tt__lclose(int f)
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     return api<ch_t>("kernel32", "CloseHandle")((HANDLE)(LONG_PTR)f) ? 0 : HFILE_ERROR_;
 }
-static WINAPI void tt_LZClose(int f) { tt__lclose(f); }            /* no LZ-compressed handles: plain files */
 
 /* ------------------------------------------------------------------ processes, time */
 static WINAPI DWORD tt_GetProcessIdOfThread(HANDLE h)
@@ -263,7 +262,7 @@ TT_EXPORTS("kernel32", kernel32_more,
     TT_X(FindFirstVolumeW), TT_X(FindNextVolumeW), TT_X(FindVolumeClose), TT_X(FindFirstVolumeA), TT_X(FindNextVolumeA),
     TT_X(GetVolumePathNamesForVolumeNameW), TT_X(GetVolumePathNamesForVolumeNameA), TT_X(QueryDosDeviceW), TT_X(QueryDosDeviceA),
     TT_X(_lopen), TT_X(_lcreat), TT_X(_lread), { "_hread", (void *)tt__lread }, TT_X(_lwrite), { "_hwrite", (void *)tt__lwrite },
-    TT_X(_llseek), TT_X(_lclose), TT_X(LZClose), TT_X(GetProcessIdOfThread), TT_X(GetSystemWow64Directory2W), TT_X(GetSystemWow64Directory2A),
+    TT_X(_llseek), TT_X(_lclose), TT_X(GetProcessIdOfThread), TT_X(GetSystemWow64Directory2W), TT_X(GetSystemWow64Directory2A),
     TT_X(SetSystemTime), TT_X(SetLocalTime))
 TT_EXPORTS("ntdll", ntdll_more,
     TT_X(RtlInitString), TT_X(RtlSetLastWin32Error), { "RtlSetLastWin32ErrorAndNtStatusFromNtStatus", (void *)tt_RtlSetLastWin32Error },

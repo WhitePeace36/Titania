@@ -4,6 +4,7 @@
 #include <string.h>
 #include <windows.h>
 #include <io.h>
+#include <lzexpand.h>
 #include <fcntl.h>
 
 /* byte-range locks, attributes, file times: at least one successful and one failing case each */
@@ -655,6 +656,145 @@ static int test_lock_io_cross_process(void)
 }
 
 
+/* OpenFile and the LZ calls (bug: not implemented; LZClose closed plain handles only). The packed sample is
+ * "This is a test file." through COMPRESS.EXE (Windows Server 2003 Resource Kit), as in Wine's lz32 tests, with
+ * the expanded length in the header set to 20 (the sample has 0x1475 there; reads end with the data either way). */
+static const unsigned char lz_sample[] = {
+    0x53, 0x5A, 0x44, 0x44, 0x88, 0xF0, 0x27, 0x33, 0x41, 0x74, 0x14, 0x00, 0x00, 0x00, 0xDF, 0x54, 0x68, 0x69,
+    0x73, 0x20, 0xF2, 0xF0, 0x61, 0x20, 0xFF, 0x74, 0x65, 0x73, 0x74, 0x20, 0x66, 0x69, 0x6C, 0x03, 0x65, 0x2E };
+static void lz_write(const char *name, const void *p, DWORD n)
+{
+    HANDLE h = CreateFileA(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
+    WriteFile(h, p, n, &w, NULL); CloseHandle(h);
+}
+static int test_lz(void)
+{
+    int before = rfails;
+    char buf[64], full[MAX_PATH], exp[MAX_PATH];
+    OFSTRUCT ofs;
+    const char *text = "This is a test file.";
+    lz_write("lzfile.tx_", lz_sample, sizeof lz_sample);
+    GetFullPathNameA("lzfile.tx_", MAX_PATH, full, NULL);
+    RCHECK(LZStart() == 1);
+    /* LZOpenFileA on the packed file: an LZ handle */
+    memset(&ofs, 0xA5, sizeof ofs);
+    INT h = LZOpenFileA("lzfile.tx_", &ofs, OF_READ);
+    RCHECK(h >= 0x400 && h < 0x410 && ofs.cBytes == sizeof ofs && ofs.nErrCode == 0 && !lstrcmpiA(ofs.szPathName, full));
+    RCHECK(LZRead(h, buf, 20) == 20 && !memcmp(buf, text, 20));
+    RCHECK(LZRead(h, buf, 20) == LZERROR_READ);                                 /* at the end */
+    RCHECK(LZRead(h, buf, 0) == 0);
+    RCHECK(LZSeek(h, 5, 0) == 5 && LZRead(h, buf, 4) == 4 && !memcmp(buf, "is a", 4));   /* backwards: restarts */
+    RCHECK(LZSeek(h, -3, 2) == 17 && LZRead(h, buf, 10) == 3 && !memcmp(buf, "le.", 3));  /* from the end */
+    RCHECK(LZSeek(h, 0, 1) == 20 && LZSeek(h, -10, 1) == 10 && LZRead(h, buf, 4) == 4 && !memcmp(buf, "test", 4));
+    RCHECK(LZSeek(h, 21, 0) == LZERROR_BADVALUE && LZSeek(h, -1, 0) == LZERROR_BADVALUE && LZSeek(h, 0, 3) == LZERROR_BADVALUE);
+    RCHECK(LZSeek(h, 0, 1) == 14);                                              /* a failed seek moves nothing */
+    RCHECK(LZRead(h, buf, -1) == LZERROR_BADVALUE);
+    LZClose(h);
+    /* a header length beyond the data (the original sample): reads end with the data */
+    unsigned char longer[sizeof lz_sample]; memcpy(longer, lz_sample, sizeof longer); longer[10] = 0x75; longer[11] = 0x14;
+    lz_write("lzlong.tx_", longer, sizeof longer);
+    h = LZOpenFileA("lzlong.tx_", &ofs, OF_READ);
+    RCHECK(h >= 0x400 && LZRead(h, buf, 64) == 20 && !memcmp(buf, text, 20) && LZRead(h, buf, 64) == LZERROR_READ);
+    LZClose(h);
+    DeleteFileA("lzlong.tx_");
+    /* the expanded name finds the packed file ("._" / '_' mangling) */
+    memset(&ofs, 0xA5, sizeof ofs);
+    h = LZOpenFileA("lzfile.txt", &ofs, OF_READ);
+    RCHECK(h >= 0x400 && ofs.nErrCode == 0 && !lstrcmpiA(ofs.szPathName, full));
+    RCHECK(LZRead(h, buf, 64) == 20 && !memcmp(buf, text, 20));
+    LZClose(h);
+    memset(&ofs, 0xA5, sizeof ofs);
+    SetLastError(0);
+    RCHECK(LZOpenFileA("lzmissing.txt", &ofs, OF_READ) == LZERROR_BADINHANDLE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    RCHECK(ofs.cBytes == 0xA5 && ofs.nErrCode == ERROR_FILE_NOT_FOUND);         /* cBytes stays */
+    WCHAR wbuf[MAX_PATH];
+    h = LZOpenFileW(L"lzfile.tx_", &ofs, OF_READ);
+    RCHECK(h >= 0x400 && LZRead(h, buf, 64) == 20);
+    LZClose(h);
+    /* GetExpandedName: the stored last character in the name's case */
+    RCHECK(GetExpandedNameA((LPSTR)"lzfile.tx_", buf) == 1 && !strcmp(buf, "lzfile.txt"));
+    RCHECK(GetExpandedNameA((LPSTR)"LZFILE.TX_", buf) == 1 && !strcmp(buf, "LZFILE.TXT"));
+    RCHECK(GetExpandedNameW((LPWSTR)L"lzfile.tx_", wbuf) == 1 && !wcscmp(wbuf, L"lzfile.txt"));
+    lz_write("lzplain.tx_", "plain", 5);
+    RCHECK(GetExpandedNameA((LPSTR)"lzplain.tx_", buf) == 1 && !strcmp(buf, "lzplain.tx_"));   /* not packed */
+    RCHECK(GetExpandedNameA((LPSTR)"lzmissing.tx_", buf) == LZERROR_BADINHANDLE);
+    /* LZCopy: expands into the target, which gets the source's write time */
+    FILETIME old = { 0x12345678, 0x01D00000 };
+    HANDLE t = CreateFileA("lzfile.tx_", FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(SetFileTime(t, NULL, NULL, &old)); CloseHandle(t);
+    INT src = LZOpenFileA("lzfile.tx_", &ofs, OF_READ), dst = LZOpenFileA("lzout.txt", &ofs, OF_CREATE);
+    RCHECK(src >= 0x400 && dst > 0 && dst != HFILE_ERROR);
+    RCHECK(LZCopy(src, dst) == 20);
+    FILETIME got = { 0 };
+    RCHECK(GetFileTime((HANDLE)(LONG_PTR)dst, NULL, NULL, &got) && got.dwLowDateTime == old.dwLowDateTime && got.dwHighDateTime == old.dwHighDateTime);
+    LZClose(src); LZClose(dst);
+    HANDLE r = CreateFileA("lzout.txt", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL); DWORD n = 0;
+    RCHECK(ReadFile(r, buf, 64, &n, NULL) && n == 20 && !memcmp(buf, text, 20)); CloseHandle(r);
+    /* from a plain handle of a packed file: expanded, and the handle stays the caller's */
+    INT ps = OpenFile("lzfile.tx_", &ofs, OF_READ);
+    dst = OpenFile("lzout.txt", &ofs, OF_CREATE);
+    RCHECK(ps != HFILE_ERROR && ps < 0x400 && CopyLZFile(ps, dst) == 20);
+    RCHECK(CloseHandle((HANDLE)(LONG_PTR)ps) && CloseHandle((HANDLE)(LONG_PTR)dst));
+    /* a file that is not packed is copied as it is */
+    src = LZOpenFileA("lzplain.tx_", &ofs, OF_READ); dst = LZOpenFileA("lzout.txt", &ofs, OF_CREATE);
+    RCHECK(src > 0 && src < 0x400 && LZCopy(src, dst) == 5);
+    LZClose(src); LZClose(dst);
+    RCHECK(LZCopy(src, LZOpenFileA("lzout.txt", &ofs, OF_CREATE)) < 0);           /* closed source */
+    /* LZInit: unpacked handles come back rewound; bad handles, unknown methods and the 16 slots */
+    ps = OpenFile("lzplain.tx_", &ofs, OF_READ);
+    RCHECK(LZInit(ps) == ps && SetFilePointer((HANDLE)(LONG_PTR)ps, 0, NULL, FILE_CURRENT) == 0);
+    _lclose(ps);
+    RCHECK(LZInit(0xdead0) == LZERROR_BADINHANDLE);
+    unsigned char bad[sizeof lz_sample]; memcpy(bad, lz_sample, sizeof bad); bad[8] = 'B';
+    lz_write("lzbad.tx_", bad, sizeof bad);
+    ps = OpenFile("lzbad.tx_", &ofs, OF_READ);
+    RCHECK(LZInit(ps) == LZERROR_UNKNOWNALG);
+    _lclose(ps);
+    INT many[17]; int opened = 0;
+    for (int i = 0; i < 17; i++) { many[i] = LZOpenFileA("lzfile.tx_", &ofs, OF_READ); if (many[i] >= 0x400) opened++; }
+    RCHECK(opened == 16 && many[16] > 0 && many[16] < 0x400);                    /* no slot left: the plain handle */
+    ps = OpenFile("lzfile.tx_", &ofs, OF_READ);
+    RCHECK(LZInit(ps) == LZERROR_GLOBALLOC);
+    _lclose(ps);
+    for (int i = 0; i < 17; i++) LZClose(many[i]);
+    RCHECK(GetProcAddress(LoadLibraryA("lz32.dll"), "LZOpenFileA") != NULL);
+    /* OpenFile */
+    memset(&ofs, 0xA5, sizeof ofs);
+    GetFullPathNameA("lznew.bin", MAX_PATH, exp, NULL);
+    RCHECK(OpenFile("lznew.bin", &ofs, OF_PARSE) == 0 && ofs.cBytes == sizeof ofs && !lstrcmpiA(ofs.szPathName, exp) && ofs.fFixedDisk);
+    RCHECK(GetFileAttributesA("lznew.bin") == INVALID_FILE_ATTRIBUTES);           /* only parsed */
+    memset(&ofs, 0xA5, sizeof ofs);
+    SetLastError(0);
+    RCHECK(OpenFile("lznew.bin", &ofs, OF_EXIST) == HFILE_ERROR && GetLastError() == ERROR_FILE_NOT_FOUND && ofs.nErrCode == ERROR_FILE_NOT_FOUND);
+    INT f = OpenFile("lznew.bin", &ofs, OF_CREATE | OF_READWRITE);
+    RCHECK(f != HFILE_ERROR && ofs.nErrCode == 0 && _lwrite(f, "abc", 3) == 3);
+    _lclose(f);
+    RCHECK(OpenFile("lznew.bin", &ofs, OF_EXIST) == 1);
+    f = OpenFile("lznew.bin", &ofs, OF_READ);
+    RCHECK(f != HFILE_ERROR && _lread(f, buf, 10) == 3);
+    SetLastError(0);
+    RCHECK(_lwrite(f, "x", 1) == (UINT)HFILE_ERROR);                              /* read-only */
+    _lclose(f);
+    OFSTRUCT keep = ofs;                                                         /* OF_REOPEN | OF_VERIFY: unchanged */
+    f = OpenFile(NULL, &keep, OF_REOPEN | OF_VERIFY | OF_READ);
+    RCHECK(f != HFILE_ERROR); _lclose(f);
+    t = CreateFileA("lznew.bin", FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(SetFileTime(t, NULL, NULL, &old)); CloseHandle(t);
+    keep = ofs;
+    RCHECK(OpenFile(NULL, &keep, OF_REOPEN | OF_VERIFY | OF_READ) == HFILE_ERROR);     /* changed since */
+    f = OpenFile("lznew.bin", &ofs, OF_SHARE_EXCLUSIVE | OF_READ);
+    SetLastError(0);
+    RCHECK(f != HFILE_ERROR && OpenFile("lznew.bin", &keep, OF_READ) == HFILE_ERROR && GetLastError() == ERROR_SHARING_VIOLATION && keep.nErrCode == ERROR_SHARING_VIOLATION);
+    _lclose(f);
+    RCHECK(OpenFile("lznew.bin", &ofs, OF_DELETE) == 1 && GetFileAttributesA("lznew.bin") == INVALID_FILE_ATTRIBUTES);
+    SetLastError(0);
+    RCHECK(OpenFile("lznew.bin", &ofs, OF_DELETE) == HFILE_ERROR && GetLastError() == ERROR_FILE_NOT_FOUND);
+    char longname[200]; memset(longname, 'a', 150); longname[150] = 0;
+    RCHECK(OpenFile(longname, &ofs, OF_PARSE) == HFILE_ERROR);                    /* beyond OFS_MAXPATHNAME */
+    DeleteFileA("lzfile.tx_"); DeleteFileA("lzplain.tx_"); DeleteFileA("lzout.txt"); DeleteFileA("lzbad.tx_");
+    return rfails != before;
+}
+
 static void make_file(const char *p) { HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w; WriteFile(h, "data", 4, &w, NULL); CloseHandle(h); }
 static BOOL delete_pending(HANDLE h) { FILE_STANDARD_INFO si; return GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.DeletePending; }
 /* Windows' rule (IoCheckShareAccess), as Wine's kernel32 tests state it */
@@ -1291,6 +1431,7 @@ int main(int argc, char **argv) {
     rf |= test_lock_io();
     rf |= test_nt_lock_file();
     rf |= test_lock_io_cross_process();
+    rf |= test_lz();
     rf |= test_sync_handle_overlapped_offset();
     rf |= test_set_file_pointer_errors();
     test_share_matrix();

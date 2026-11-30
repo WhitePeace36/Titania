@@ -141,7 +141,7 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
    interpreted stubs) and **RPC servers/bindings** (`RpcServerUseProtseqEp`, `RpcServerRegisterIf`,
    `RpcBindingFromStringBinding`; ncalrpc on Unix sockets). Proxy DLL loading, stub buffers and the
    wire marshallers are done.
-3. **kernel32/kernelbase**: `VerFindFile*`, `EnumDynamicTimeZoneInformation`, `_lclose`/LZ*; pseudo
+3. **kernel32/kernelbase**: `VerFindFile*`, `EnumDynamicTimeZoneInformation` (LZ* and OpenFile: done); pseudo
    consoles (`CreatePseudoConsole`), console fonts.
 4. **setupapi beyond HID and displays**: audio endpoints (MMDevices as devnodes), installer functions
    (`SetupDiCallClassInstaller`, INF queues); `SetDisplayConfig`; the adapter's Video registry key
