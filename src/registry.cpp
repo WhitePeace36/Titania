@@ -927,9 +927,16 @@ HANDLE predefined(HANDLE h)
     return (HANDLE)v;
 }
 
+/* RegOverridePredefKey: a predefined key of this process standing for another key */
+Key *overrides[6];
 Key *root_key(HANDLE h)
 {
     h = predefined(h);
+    ULONG_PTR v = (ULONG_PTR)h;
+    if (v >= 0x80000000u && v <= 0x80000005u && overrides[v - 0x80000000u]) {
+        Key *o = overrides[v - 0x80000000u];
+        if (!o->deleted) return o;
+    }
     if (h == HKEY_LOCAL_MACHINE) return &reg.machine;
     if (h == HKEY_CURRENT_USER) return reg.current_user;
     if (h == HKEY_USERS) return &reg.users;
@@ -1601,7 +1608,25 @@ static WINAPI LONG tt_RegFlushKey(HANDLE k)
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { (void)sam; *out = HKEY_CURRENT_USER; return ERROR_SUCCESS; }
-static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n) { (void)k; (void)n; return ERROR_SUCCESS; }
+/* map a predefined key (HKCR, HKCU, HKLM, HKU, HKCC) to another open key for this process; NULL
+ * restores it. Installers use it to capture what a DLL's self-registration writes. */
+static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
+{
+    ULONG_PTR v = (ULONG_PTR)predefined(k);
+    if (v < 0x80000000u || v > 0x80000005u || v == 0x80000004u /* HKEY_PERFORMANCE_DATA */) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock l(reg.lock);
+    ensure_loaded();
+    Key *to = nullptr;
+    if (n) {
+        Key *saved = overrides[v - 0x80000000u];
+        overrides[v - 0x80000000u] = nullptr;   /* the new key may be given relative to the overridden one */
+        to = key_of(n);
+        overrides[v - 0x80000000u] = saved;
+        if (!to) return ERROR_INVALID_HANDLE;
+    }
+    overrides[v - 0x80000000u] = to;
+    return ERROR_SUCCESS;
+}
 static WINAPI LONG tt_RegDisablePredefinedCache(void) { return ERROR_SUCCESS; }
 
 static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { (void)res; return query_value(k, (const char16_t *)n, t, d, l, false); }

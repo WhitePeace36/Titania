@@ -676,6 +676,16 @@ static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
     return (UINT)len;
 }
 
+/* shlwapi's wrappers (#489, #132, #133) */
+static WINAPI ATOM_ tt_GlobalAddAtomWrapW(const WCHAR *s) { return tt_GlobalAddAtomW(s); }
+static WINAPI UINT tt_RegisterClipboardFormatWrapW(const WCHAR *s)
+{
+    if (!s || ((uintptr_t)s >= 0x10000 && !*s)) { tt_set_last_error(87); return 0; }
+    return tt_user_atom_add(s);
+}
+static WINAPI UINT tt_RegisterWindowMessageWrapW(const WCHAR *s) { return tt_RegisterClipboardFormatWrapW(s); }
+TT_EXPORTS("shlwapi", atom_shlwapi, TT_X(GlobalAddAtomWrapW), TT_X(RegisterClipboardFormatWrapW), TT_X(RegisterWindowMessageWrapW))
+
 TT_EXPORTS("kernel32", atom,
     TT_X(AddAtomW), TT_X(AddAtomA), TT_X(FindAtomW), TT_X(FindAtomA), TT_X(DeleteAtom), TT_X(GetAtomNameW), TT_X(GetAtomNameA),
     TT_X(GlobalAddAtomW), TT_X(GlobalAddAtomA), TT_X(GlobalAddAtomExW), TT_X(GlobalAddAtomExA), TT_X(GlobalFindAtomW),

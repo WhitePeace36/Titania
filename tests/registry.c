@@ -652,6 +652,24 @@ static void test_trees(void)
     RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaTrees"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTrees");
 }
 
+/* RegOverridePredefKey redirects a predefined key of this process (it was a stub that did nothing) */
+static void test_override(void)
+{
+    HKEY k, h; DWORD v = 5;
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaOverride"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaOverride");
+    CHECK(RegCreateKeyA(HKEY_CURRENT_USER, "Software\\TitaniaOverride", &k) == 0, "override target");
+    CHECK(RegOverridePredefKey(HKEY_LOCAL_MACHINE, k) == 0, "RegOverridePredefKey");
+    CHECK(RegSetKeyValueA(HKEY_LOCAL_MACHINE, "Software\\Captured", "V", REG_DWORD, &v, 4) == 0, "write through the override");
+    CHECK(RegOverridePredefKey(HKEY_LOCAL_MACHINE, NULL) == 0, "restore");
+    CHECK(get_dword(k, "Software\\Captured", "V") == 5, "the write landed below the override key");
+    CHECK(RegOpenKeyA(HKEY_LOCAL_MACHINE, "Software\\Captured", &h) == ERROR_FILE_NOT_FOUND, "not in the real HKLM");
+    CHECK(RegOpenKeyA(HKEY_LOCAL_MACHINE, "Software\\Microsoft", &h) == 0, "HKLM is back"); RegCloseKey(h);
+    CHECK(RegOverridePredefKey((HKEY)0x1234, k) == ERROR_INVALID_HANDLE, "override a non-predefined key");
+    CHECK(RegOverridePredefKey(HKEY_CURRENT_USER, (HKEY)0x1234) == ERROR_INVALID_HANDLE, "override with a bad key");
+    RegCloseKey(k);
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaOverride"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaOverride");
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -749,6 +767,7 @@ int main(int argc, char **argv) {
     test_volatile();
     test_rules();
     test_trees();
+    test_override();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

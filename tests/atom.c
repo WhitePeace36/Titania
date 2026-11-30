@@ -252,6 +252,16 @@ static void test_user(void)
     SetLastError(0xdeadbeef);
     CHECK(GetClipboardFormatNameA(0xC000 + 0x3FFF, buf, sizeof buf) == 0);
     CHECK(GetClipboardFormatNameA(CF_TEXT, buf, sizeof buf) == 0);
+    /* shlwapi's wrappers (ordinals 489, 132, 133) */
+    HMODULE sh = LoadLibraryA("shlwapi.dll");
+    ATOM (WINAPI *add)(LPCWSTR) = (void *)GetProcAddress(sh, (LPCSTR)489);
+    UINT (WINAPI *fmt)(LPCWSTR) = (void *)GetProcAddress(sh, (LPCSTR)132), (WINAPI *msg)(LPCWSTR) = (void *)GetProcAddress(sh, (LPCSTR)133);
+    WCHAR wn[64]; MultiByteToWideChar(CP_ACP, 0, name, -1, wn, 64);
+    CHECK(add && fmt && msg && fmt(wn) == m && msg(wn) == m);
+    ATOM ga = add ? add(wn) : 0;
+    CHECK(ga >= 0xC000 && GlobalFindAtomW(wn) == ga && GlobalDeleteAtom(ga) == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(msg && msg(L"") == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
 /* ---- several processes ---- */
