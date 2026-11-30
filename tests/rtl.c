@@ -231,6 +231,60 @@ static void test_strings_ext(void)
     }
 }
 
+/* ---- bitmap runs (src/rtl_ext.cpp) ---- */
+typedef struct { ULONG StartingIndex, NumberOfBits; } BMRUN;
+static void test_bitmap_runs(void)
+{
+    NTFN(void, RtlInitializeBitMap, BITMAP_ *, ULONG *, ULONG);
+    NTFN(void, RtlSetBits, BITMAP_ *, ULONG, ULONG);
+    NTFN(ULONG, RtlFindSetRuns, const BITMAP_ *, BMRUN *, ULONG, BOOLEAN);
+    NTFN(ULONG, RtlFindClearRuns, const BITMAP_ *, BMRUN *, ULONG, BOOLEAN);
+    NTFN(ULONG, RtlFindNextForwardRunSet, const BITMAP_ *, ULONG, ULONG *);
+    NTFN(ULONG, RtlFindNextForwardRunClear, const BITMAP_ *, ULONG, ULONG *);
+    NTFN(ULONG, RtlFindLastBackwardRunSet, const BITMAP_ *, ULONG, ULONG *);
+    NTFN(ULONG, RtlFindLastBackwardRunClear, const BITMAP_ *, ULONG, ULONG *);
+    NTFN(ULONG, RtlFindLongestRunSet, const BITMAP_ *, ULONG *);
+    NTFN(ULONG, RtlFindLongestRunClear, const BITMAP_ *, ULONG *);
+    if (fails) return;
+
+    /* 100 bits, set: [3,5) [10,40) [64,68) [98,100); the bits past 100 are garbage and must be ignored */
+    ULONG buf[4] = { 0, 0, 0, 0xFFFFFFF0 }; BITMAP_ bm; BMRUN r[8]; ULONG start = 77;
+    pRtlInitializeBitMap(&bm, buf, 100);
+    pRtlSetBits(&bm, 3, 2); pRtlSetBits(&bm, 10, 30); pRtlSetBits(&bm, 64, 4); pRtlSetBits(&bm, 98, 2);
+    memset(r, 0xcc, sizeof r);
+    CHECK(pRtlFindSetRuns(&bm, r, 8, FALSE) == 4);
+    CHECK(r[0].StartingIndex == 3 && r[0].NumberOfBits == 2 && r[1].StartingIndex == 10 && r[1].NumberOfBits == 30 &&
+          r[2].StartingIndex == 64 && r[2].NumberOfBits == 4 && r[3].StartingIndex == 98 && r[3].NumberOfBits == 2);
+    CHECK(pRtlFindSetRuns(&bm, r, 2, FALSE) == 2 && r[1].StartingIndex == 10);               /* the first two */
+    CHECK(pRtlFindSetRuns(&bm, r, 2, TRUE) == 2 && r[0].StartingIndex == 10 && r[0].NumberOfBits == 30 &&
+          r[1].StartingIndex == 64 && r[1].NumberOfBits == 4);                               /* the two longest, longest first */
+    CHECK(pRtlFindClearRuns(&bm, r, 8, FALSE) == 4 && r[0].StartingIndex == 0 && r[0].NumberOfBits == 3 &&
+          r[3].StartingIndex == 68 && r[3].NumberOfBits == 30);
+    CHECK(pRtlFindClearRuns(&bm, r, 1, TRUE) == 1 && r[0].StartingIndex == 68 && r[0].NumberOfBits == 30);
+    CHECK(pRtlFindSetRuns(&bm, r, 0, FALSE) == 0 && pRtlFindSetRuns(&bm, NULL, 4, FALSE) == 0);
+
+    CHECK(pRtlFindNextForwardRunSet(&bm, 5, &start) == 30 && start == 10);
+    CHECK(pRtlFindNextForwardRunSet(&bm, 20, &start) == 20 && start == 20);                  /* from inside a run */
+    CHECK(pRtlFindNextForwardRunClear(&bm, 10, &start) == 24 && start == 40);
+    start = 77; CHECK(pRtlFindNextForwardRunClear(&bm, 98, &start) == 0 && start == ~0u);    /* none: ~0 */
+    start = 77; CHECK(pRtlFindNextForwardRunSet(&bm, 100, &start) == 0 && start == 77);      /* out of range: untouched */
+    CHECK(pRtlFindLastBackwardRunSet(&bm, 50, &start) == 30 && start == 10);
+    CHECK(pRtlFindLastBackwardRunSet(&bm, 20, &start) == 11 && start == 10);                 /* the run ends at the start bit */
+    CHECK(pRtlFindLastBackwardRunClear(&bm, 9, &start) == 5 && start == 5);
+    start = 77; CHECK(pRtlFindLastBackwardRunSet(&bm, 2, &start) == 0 && start == 77);
+    CHECK(pRtlFindLastBackwardRunSet(&bm, 100, &start) == 0);
+    CHECK(pRtlFindLongestRunSet(&bm, &start) == 30 && start == 10);
+    CHECK(pRtlFindLongestRunClear(&bm, &start) == 30 && start == 68);
+    /* an empty and a full bitmap */
+    ULONG zero = 0, full = ~0u; BITMAP_ z, f;
+    pRtlInitializeBitMap(&z, &zero, 32); pRtlInitializeBitMap(&f, &full, 32);
+    start = 77; CHECK(pRtlFindLongestRunSet(&z, &start) == 0 && start == 77);
+    CHECK(pRtlFindLongestRunClear(&z, &start) == 32 && start == 0);
+    CHECK(pRtlFindClearRuns(&f, r, 4, TRUE) == 0 && pRtlFindSetRuns(&f, r, 4, TRUE) == 1 && r[0].NumberOfBits == 32);
+    pRtlInitializeBitMap(&z, &zero, 0);
+    CHECK(pRtlFindClearRuns(&z, r, 4, FALSE) == 0 && pRtlFindLongestRunClear(&z, &start) == 0);
+}
+
 int main(void)
 {
     nt = GetModuleHandleA("ntdll.dll");
@@ -615,6 +669,7 @@ int main(void)
     }
 
     test_strings_ext();
+    test_bitmap_runs();
 
     if (!fails) printf("RTL OK\n");
     return fails;

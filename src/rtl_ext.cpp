@@ -6,6 +6,7 @@
  *              compare/equal/prefix/copy/append/upper, integer <-> text, character search,
  *              duplicate/erase, the *Ex initialisers, case mapping of single characters
  *   memory     RtlCompareMemoryUlong, RtlFillMemoryUlong
+ *   bitmaps    runs of set/clear bits: first or longest runs, next forward, last backward
  */
 #include "titania.h"
 #include "nls.h"
@@ -315,3 +316,93 @@ TT_EXPORTS("ntdll", rtl_ext,
     TT_X(RtlPrefixUnicodeString), TT_X(RtlInitUnicodeStringEx), TT_X(RtlDuplicateUnicodeString), TT_X(RtlEraseUnicodeString),
     TT_X(RtlFindCharInUnicodeString), TT_X(RtlEqualComputerName), { "RtlEqualDomainName", (void *)tt_RtlEqualComputerName },
     TT_X(RtlCompareMemoryUlong), TT_X(RtlFillMemoryUlong))
+
+/* ================================================================== bitmap runs */
+
+namespace {
+struct RTL_BITMAP_ { ULONG SizeOfBitMap; TT_PAD64(pad) ULONG *Buffer; };
+struct RTL_BITMAP_RUN_ { ULONG StartingIndex, NumberOfBits; };
+
+inline bool bm_bit(const RTL_BITMAP_ *b, ULONG i) { return b->Buffer[i >> 5] >> (i & 31) & 1; }
+/* the first run of bits equal to on at or after from: its start (~0u if none) and length */
+ULONG bm_next_run(const RTL_BITMAP_ *b, ULONG from, bool on, ULONG *len)
+{
+    ULONG size = b->SizeOfBitMap, i = from;
+    ULONG skip = on ? 0u : ~0u;   /* a whole word of these holds no start */
+    while (i < size) {
+        if (!(i & 31) && i + 32 <= size && b->Buffer[i >> 5] == skip) { i += 32; continue; }
+        if (bm_bit(b, i) == on) break;
+        i++;
+    }
+    if (i >= size) { *len = 0; return ~0u; }
+    ULONG start = i, full = on ? ~0u : 0u;
+    while (i < size) {
+        if (!(i & 31) && i + 32 <= size && b->Buffer[i >> 5] == full) { i += 32; continue; }
+        if (bm_bit(b, i) != on) break;
+        i++;
+    }
+    *len = i - start;
+    return start;
+}
+/* RtlFindSetRuns/RtlFindClearRuns: the first count runs, or the count longest (longest first) */
+ULONG bm_runs(const RTL_BITMAP_ *b, RTL_BITMAP_RUN_ *runs, ULONG count, bool longest, bool on)
+{
+    if (!b || !runs || !count) return 0;
+    ULONG n = 0, pos = 0, len;
+    while (pos < b->SizeOfBitMap) {
+        ULONG at = bm_next_run(b, pos, on, &len);
+        if (at == ~0u) break;
+        pos = at + len;
+        if (n < count) {
+            ULONG k = n++;
+            if (longest) while (k && runs[k - 1].NumberOfBits < len) { runs[k] = runs[k - 1]; k--; }   /* keep it sorted, stable */
+            runs[k].StartingIndex = at; runs[k].NumberOfBits = len;
+            if (!longest && n == count) break;
+        } else if (len > runs[count - 1].NumberOfBits) {
+            ULONG k = count - 1;
+            while (k && runs[k - 1].NumberOfBits < len) { runs[k] = runs[k - 1]; k--; }
+            runs[k].StartingIndex = at; runs[k].NumberOfBits = len;
+        }
+    }
+    return n;
+}
+ULONG bm_next_forward(const RTL_BITMAP_ *b, ULONG from, ULONG *start, bool on)
+{
+    ULONG len = 0;
+    if (b && start && from < b->SizeOfBitMap) *start = bm_next_run(b, from, on, &len);
+    return len;
+}
+/* the run of bits equal to on that ends at or before from, scanning backwards */
+ULONG bm_last_backward(const RTL_BITMAP_ *b, ULONG from, ULONG *start, bool on)
+{
+    if (!b || !start || from >= b->SizeOfBitMap) return 0;
+    LONG i = (LONG)from;
+    while (i >= 0 && bm_bit(b, (ULONG)i) != on) i--;
+    if (i < 0) return 0;
+    ULONG end = (ULONG)i;
+    while (i >= 0 && bm_bit(b, (ULONG)i) == on) i--;
+    *start = (ULONG)(i + 1);
+    return end - (ULONG)i;
+}
+ULONG bm_longest(const RTL_BITMAP_ *b, ULONG *start, bool on)
+{
+    RTL_BITMAP_RUN_ r;
+    if (!b || !start) return 0;
+    if (bm_runs(b, &r, 1, true, on) != 1) return 0;
+    *start = r.StartingIndex;
+    return r.NumberOfBits;
+}
+} // namespace
+
+static WINAPI ULONG tt_RtlFindSetRuns(const RTL_BITMAP_ *b, RTL_BITMAP_RUN_ *runs, ULONG count, BOOLEAN longest) { return bm_runs(b, runs, count, longest, true); }
+static WINAPI ULONG tt_RtlFindClearRuns(const RTL_BITMAP_ *b, RTL_BITMAP_RUN_ *runs, ULONG count, BOOLEAN longest) { return bm_runs(b, runs, count, longest, false); }
+static WINAPI ULONG tt_RtlFindNextForwardRunSet(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_next_forward(b, from, start, true); }
+static WINAPI ULONG tt_RtlFindNextForwardRunClear(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_next_forward(b, from, start, false); }
+static WINAPI ULONG tt_RtlFindLastBackwardRunSet(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_last_backward(b, from, start, true); }
+static WINAPI ULONG tt_RtlFindLastBackwardRunClear(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_last_backward(b, from, start, false); }
+static WINAPI ULONG tt_RtlFindLongestRunSet(const RTL_BITMAP_ *b, ULONG *start) { return bm_longest(b, start, true); }
+static WINAPI ULONG tt_RtlFindLongestRunClear(const RTL_BITMAP_ *b, ULONG *start) { return bm_longest(b, start, false); }
+
+TT_EXPORTS("ntdll", rtl_bitmap_runs,
+    TT_X(RtlFindSetRuns), TT_X(RtlFindClearRuns), TT_X(RtlFindNextForwardRunSet), TT_X(RtlFindNextForwardRunClear),
+    TT_X(RtlFindLastBackwardRunSet), TT_X(RtlFindLastBackwardRunClear), TT_X(RtlFindLongestRunSet), TT_X(RtlFindLongestRunClear))
