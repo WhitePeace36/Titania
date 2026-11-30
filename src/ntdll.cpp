@@ -890,7 +890,7 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
         std::u16string s;
         if (cls == 2) s = wide(object_type_name(o->type));
         else if (o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 && w[1] == u':' ? u"\\Device\\HarddiskVolume1" + w.substr(2) : w; }
-        else if (o->name) s = u"\\BaseNamedObjects\\" + wide(o->name);
+        else if (o->name) { s = u"\\BaseNamedObjects\\" + wide(o->name); for (char16_t &c : s) if (c == 0xFFFF) c = 0; }   /* a NUL in the name (ntdll_obj.cpp object_name) */
         ULONG head = cls == 2 ? 104 : 16, total = head + (ULONG)(s.size() + 1) * 2;
         if (ret) *ret = total;
         if (len < total || !b) return ST_INFO_LENGTH_MISMATCH;

@@ -97,6 +97,10 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name)
     for (size_t i = 0; i < rn; i++) if (rest[i] == '\\') return ST_OBJECT_PATH_NOT_FOUND;
     if (!rn) return ST_OBJECT_NAME_INVALID;
     out.assign((const char16_t *)s, n);
+    /* A NUL is a character like any other in an NT object name: "name" and "name\0" (a Length that counts the
+     * terminator) are two objects, "wine\0test" is a valid name. The namespace below keeps C strings, so a NUL
+     * travels as U+FFFF (not a character; NtQueryObject turns it back). Bug: the name ended at the first NUL. */
+    for (char16_t &c : out) if (!c) c = 0xFFFF;
     return ST_SUCCESS;
 }
 /* a kernel32 Create* result: name exists -> OBJECT_NAME_EXISTS with OBJ_OPENIF, else a collision */

@@ -737,6 +737,57 @@ static void test_sync_objects(void)
     us(&name, L"\\NoSuchDirectory"); CHECK(pNtOpenDirectoryObject(&d2, 0xF000F, &oa) == ST_NAME_NOT_FOUND);
     CloseHandle(h);
 
+    /* ---- a NUL inside an object name is a character like any other (Wine ntdll/tests/om.c test_null_in_object_name).
+     * Bug: names ended at the first NUL: "name" and "name\0" were one object, "na\0me" was "na". ---- */
+    {
+        static const WCHAR base[] = L"\\BaseNamedObjects\\tt_nul_name";
+        WCHAR mid[64]; memcpy(mid, base, sizeof base); mid[22] = 0;            /* ...\tt_n\0l_name */
+        USTR plain, term, inner;
+        us(&plain, base);
+        term = plain; term.Length += 2;                                         /* the terminator counted in */
+        inner = plain; inner.Buffer = mid;
+        OA oplain = { sizeof oplain, NULL, &plain, 0 }, oterm = { sizeof oterm, NULL, &term, 0 }, oinner = { sizeof oinner, NULL, &inner, 0 };
+        NTSTATUS (WINAPI *pQueryObject)(HANDLE, int, void *, ULONG, ULONG *) = ntfn("NtQueryObject");
+        for (int kind = 0; kind < 4; kind++) {   /* event, mutant, semaphore, keyed event */
+            HANDLE hp = NULL, ht = NULL, hi = NULL, ho = NULL;
+            OA *oas[3] = { &oplain, &oterm, &oinner }; HANDLE *hs3[3] = { &hp, &ht, &hi };
+            for (int i = 0; i < 3; i++) {   /* three names, three objects, all alive at once */
+                st = kind == 0 ? pNtCreateEvent(hs3[i], EVENT_ALL_ACCESS, oas[i], 0, FALSE) : kind == 1 ? pNtCreateMutant(hs3[i], MUTANT_ALL_ACCESS, oas[i], FALSE)
+                   : kind == 2 ? pNtCreateSemaphore(hs3[i], SEMAPHORE_ALL_ACCESS, oas[i], 1, 2) : pNtCreateKeyedEvent(hs3[i], 0xF0003, oas[i], 0);
+                CHECK(st == 0 && *hs3[i]);
+            }
+            for (int i = 0; i < 3; i++) {   /* each name opens its own object */
+                st = kind == 0 ? pNtOpenEvent(&ho, EVENT_ALL_ACCESS, oas[i]) : kind == 1 ? pNtOpenMutant(&ho, MUTANT_ALL_ACCESS, oas[i])
+                   : kind == 2 ? pNtOpenSemaphore(&ho, SEMAPHORE_ALL_ACCESS, oas[i]) : pNtOpenKeyedEvent(&ho, 0xF0003, oas[i]);
+                CHECK(st == 0);
+                if (st == 0 && kind == 0) {   /* the same object: a signal through one handle shows in the other, and in no other name's */
+                    CHECK(pNtSetEvent(ho, NULL) == 0);
+                    for (int k = 0; k < 3; k++) CHECK(WaitForSingleObject(*hs3[k], 0) == (k == i ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
+                    CHECK(ResetEvent(ho));
+                }
+                if (st == 0) {   /* NtQueryObject reports the name with its NULs */
+                    struct { USTR u; WCHAR text[128]; } ni; ULONG got = 0;
+                    memset(&ni, 0, sizeof ni);
+                    CHECK(pQueryObject(ho, 1 /* ObjectNameInformation */, &ni, sizeof ni, &got) == 0);
+                    USHORT want = (USHORT)(oas[i]->ObjectName->Length - sizeof L"\\BaseNamedObjects" + 2);   /* from the last component on */
+                    CHECK(ni.u.Length >= want && !memcmp((char *)ni.u.Buffer + ni.u.Length - want, (char *)oas[i]->ObjectName->Buffer + oas[i]->ObjectName->Length - want, want));
+                    CloseHandle(ho);
+                }
+            }
+            CloseHandle(ht);   /* with "name\0" gone, "name" does not stand in for it */
+            st = kind == 0 ? pNtOpenEvent(&ho, EVENT_ALL_ACCESS, &oterm) : kind == 1 ? pNtOpenMutant(&ho, MUTANT_ALL_ACCESS, &oterm)
+               : kind == 2 ? pNtOpenSemaphore(&ho, SEMAPHORE_ALL_ACCESS, &oterm) : pNtOpenKeyedEvent(&ho, 0xF0003, &oterm);
+            CHECK(st == ST_NAME_NOT_FOUND);
+            if (kind == 0) {   /* kernel32 names are C strings: it finds the plain one only */
+                HANDLE k32 = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"tt_nul_name");
+                CHECK(k32 != NULL && SetEvent(k32) && WaitForSingleObject(hp, 0) == WAIT_OBJECT_0 && WaitForSingleObject(hi, 0) == WAIT_TIMEOUT);
+                if (k32) CloseHandle(k32);
+                CHECK(!OpenEventW(EVENT_ALL_ACCESS, FALSE, L"tt_n") && GetLastError() == ERROR_FILE_NOT_FOUND);   /* "tt_n\0l_name" is not "tt_n" */
+            }
+            CloseHandle(hp); CloseHandle(hi);
+        }
+    }
+
     /* ---- mutants ---- */
     struct { LONG count; BOOLEAN mine, abandoned; } mi;
     us(&name, L"\\BaseNamedObjects\\tt_nt_mutant");
