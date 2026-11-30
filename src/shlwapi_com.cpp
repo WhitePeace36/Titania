@@ -55,8 +55,9 @@ template <class... A> HRESULT qi_call(IUnknown *u, const GUID &iid, int slot, A.
 }
 
 struct CONNECTDATA_ { IUnknown *unk; DWORD cookie; };
-/* every sink of a connection point (IEnumConnections), queried for iid and handed to f */
-template <class F> HRESULT for_each_sink(void *point, const GUID &iid, F f)
+/* every sink of a connection point (IEnumConnections), queried for iid (then for fallback, when
+ * given) and handed to f */
+template <class F> HRESULT for_each_sink(void *point, const GUID *iid, const GUID *fallback, F f)
 {
     void *en = nullptr;
     HRESULT hr = call<HRESULT>(point, 7 /* EnumConnections */, &en);
@@ -64,16 +65,22 @@ template <class F> HRESULT for_each_sink(void *point, const GUID &iid, F f)
     CONNECTDATA_ cd; ULONG got;
     while (call<HRESULT>(en, 3 /* Next */, (ULONG)1, &cd, &got) == S_OK && got == 1) {
         void *sink = nullptr;
-        if (cd.unk && cd.unk->QueryInterface(iid, &sink) == S_OK && sink) { f(sink); ((IUnknown *)sink)->Release(); }
+        if (cd.unk && ((iid && cd.unk->QueryInterface(*iid, &sink) >= 0 && sink) ||
+                       (fallback && (sink = nullptr, cd.unk->QueryInterface(*fallback, &sink) >= 0) && sink))) {
+            f(sink);
+            ((IUnknown *)sink)->Release();
+        }
         if (cd.unk) cd.unk->Release();
     }
     ((IUnknown *)en)->Release();
     return S_OK;
 }
-HRESULT simple_invoke(void *point, DISPID id, DISPPARAMS *params)
+/* IDispatch::Invoke on every sink; a sink is asked for the connection point's own interface (a
+ * dispinterface) first, then for IDispatch (Windows; Wine's SHLWAPI_InvokeByIID) */
+HRESULT simple_invoke(void *point, const GUID *iid, DISPID id, DISPPARAMS *params)
 {
     DISPPARAMS empty = { nullptr, nullptr, 0, 0 };
-    return for_each_sink(point, IID_IDispatch_, [&](void *d) {
+    return for_each_sink(point, iid, &IID_IDispatch_, [&](void *d) {
         ((IDispatch *)d)->Invoke(id, IID_NULL_, 0, 1 /* DISPATCH_METHOD */, params ? params : &empty, nullptr, nullptr, nullptr);
     });
 }
@@ -157,11 +164,12 @@ static WINAPI HRESULT tt_IUnknown_QueryServiceExec(IUnknown *obj, const GUID *si
 /* IUnknown_ProfferService: offer a service provider (or revoke the cookie's when it is NULL) */
 static WINAPI HRESULT tt_IUnknown_ProfferService(IUnknown *obj, const GUID *sid, IUnknown *provider, DWORD *cookie)
 {
-    if (!cookie) return E_INVALIDARG;
     void *ps = nullptr;
+    /* no object: E_FAIL from the service query, whatever the other arguments (Wine's ordinal.c) */
     HRESULT hr = tt_IUnknown_QueryService(obj, &IID_IProfferService_, &IID_IProfferService_, &ps);
     if (failed(hr) || !ps) return failed(hr) ? hr : E_FAIL;
     if (provider) hr = call<HRESULT>(ps, 3 /* ProfferService */, sid, provider, cookie);
+    else if (!cookie) hr = E_INVALIDARG;   /* nothing to revoke */
     else { hr = call<HRESULT>(ps, 4 /* RevokeService */, *cookie); *cookie = 0; }
     ((IUnknown *)ps)->Release();
     return hr;
@@ -302,12 +310,14 @@ static WINAPI HRESULT tt_ConnectToConnectionPoint(IUnknown *sink, const GUID *ii
 static WINAPI HRESULT tt_IConnectionPoint_SimpleInvoke(void *point, DISPID id, DISPPARAMS *params)
 {
     if (!point) return E_INVALIDARG;
-    return simple_invoke(point, id, params);
+    GUID iid;
+    bool have = call<HRESULT>(point, 3 /* GetConnectionInterface */, &iid) >= 0;
+    return simple_invoke(point, have ? &iid : nullptr, id, params);
 }
 static WINAPI HRESULT tt_IConnectionPoint_OnChanged(void *point, DISPID id)
 {
     if (!point) return E_INVALIDARG;
-    return for_each_sink(point, IID_IPropertyNotifySink_, [&](void *s) { call<HRESULT>(s, 3 /* OnChanged */, id); });
+    return for_each_sink(point, &IID_IPropertyNotifySink_, nullptr, [&](void *s) { call<HRESULT>(s, 3 /* OnChanged */, id); });
 }
 static WINAPI HRESULT tt_IUnknown_CPContainerOnChanged(IUnknown *container, DISPID id)
 {
@@ -337,7 +347,7 @@ static CDECL HRESULT tt_IUnknown_CPContainerInvokeParam(IUnknown *container, con
     void *point = nullptr;
     hr = find_point(container, *iid, &point);
     if (failed(hr) || !point) return failed(hr) ? hr : E_FAIL;
-    hr = simple_invoke(point, id, &params);
+    hr = simple_invoke(point, iid, id, &params);
     ((IUnknown *)point)->Release();
     return hr;
 }

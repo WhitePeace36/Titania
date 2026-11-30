@@ -13,6 +13,8 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define WEQ(a, b) (!wcscmp((a), (b)))
+/* a check that needs a fix from another topic: reported, not counted as a failure */
+#define TODO(c, why) do { if (!(c)) printf("TODO line %d (%s): %s\n", __LINE__, why, #c); } while (0)
 
 /* SHReg*US*: one handle for a path below HKCU and HKLM (all missing before: imports returned 0) */
 static void test_us_keys(void)
@@ -218,6 +220,10 @@ static void test_path_strings(void)
     CHECK(PathCommonPrefixA("c:\\x", "c:\\y", a) == 3 && AEQ(a, "c:\\"));
     CHECK(PathCommonPrefixA("one\\.two", "one\\.three", NULL) == 3);
     CHECK(PathCommonPrefixA("\\\\s\\a", "c:\\s", a) == 0 && PathCommonPrefixW(L"\\\\s\\a\\x", L"\\\\s\\a\\y", w) == 5 && WEQ(w, L"\\\\s\\a"));
+    /* any common prefix of length 2 is reported as 3, not only "C:" (Windows; Wine's "Feature/Bug compatible") */
+    strcpy(a, "zz"); CHECK(PathCommonPrefixA("ab\\x", "ab\\y", a) == 3 && AEQ(a, "ab\\"));
+    CHECK(PathCommonPrefixW(L"ab", L"AB", w) == 3 && WEQ(w, L"ab") && PathCommonPrefixA("a\\x", "a\\y", a) == 1 && AEQ(a, "a"));
+    CHECK(!PathIsPrefixA("ab", "ab\\c") && PathIsPrefixA("abc", "abc\\d"));   /* follows from the quirk, as in Wine */
     CHECK(PathIsPrefixA("c:\\a", "c:\\a\\b") && !PathIsPrefixA("c:\\a\\b", "c:\\a") && !PathIsPrefixA("c:\\ab", "c:\\a\\b") && !PathIsPrefixW(NULL, L"c:\\"));
     CHECK(PathIsSameRootA("c:\\a", "C:\\b") && !PathIsSameRootA("c:\\a", "d:\\a") && !PathIsSameRootA("a", "a"));
     CHECK(PathIsSameRootW(L"\\\\s\\sh\\a", L"\\\\s\\sh\\b") && !PathIsSameRootW(L"\\\\s\\sh\\a", L"\\\\s\\x\\b") && !PathIsSameRootW(NULL, L"c:\\"));
@@ -264,6 +270,9 @@ static void test_path_strings(void)
     /* PathRelativePathTo */
     CHECK(PathRelativePathToA(a, "c:\\a\\b\\c", FILE_ATTRIBUTE_DIRECTORY, "c:\\a\\d\\e", FILE_ATTRIBUTE_DIRECTORY) && AEQ(a, "..\\..\\d\\e"));
     CHECK(PathRelativePathToA(a, "c:\\a\\f.txt", 0, "c:\\a\\g.txt", 0) && AEQ(a, ".\\g.txt"));
+    /* a common prefix of 2 counts 3: "ab" as 'from' must not be read past its end */
+    CHECK(PathRelativePathToA(a, "ab", FILE_ATTRIBUTE_DIRECTORY, "ab\\c", FILE_ATTRIBUTE_DIRECTORY) && AEQ(a, ".\\c"));
+    CHECK(PathRelativePathToA(a, "ab\\x", FILE_ATTRIBUTE_DIRECTORY, "ab\\y", FILE_ATTRIBUTE_DIRECTORY) && AEQ(a, "..\\y"));
     CHECK(PathRelativePathToA(a, "c:\\a", FILE_ATTRIBUTE_DIRECTORY, "c:\\a", FILE_ATTRIBUTE_DIRECTORY) && AEQ(a, "."));
     strcpy(a, "keep"); CHECK(!PathRelativePathToA(a, "c:\\a", FILE_ATTRIBUTE_DIRECTORY, "d:\\a", 0) && AEQ(a, ""));
     wcscpy(w, L"keep"); CHECK(!PathRelativePathToA(NULL, "c:\\", 0, "c:\\", 0) && !PathRelativePathToW(w, NULL, 0, L"c:\\", 0) && WEQ(w, L"keep"));
@@ -271,6 +280,10 @@ static void test_path_strings(void)
     /* PathMatchSpec(Ex): against the whole path */
     pa = "c:\\foo\\bar\\filename.ext";
     CHECK(PathMatchSpecA(pa, "*.ext") && PathMatchSpecA(pa, "  *.ext") && !PathMatchSpecA(pa, "*.ext ") && !PathMatchSpecA(pa, ".ext"));
+    /* bug: a space inside a mask failed the match; Windows drops one unmatched space (Wine's path.c) */
+    CHECK(PathMatchSpecA(pa, "* .ext") && PathMatchSpecA(pa, "*. ext") && !PathMatchSpecA(pa, "* . ext") && PathMatchSpecW(L"a b.txt", L"a b.txt"));
+    CHECK(PathMatchSpecExA("ab", "a b", PMSF_NORMAL | PMSF_DONT_STRIP_SPACES) == S_FALSE && PathMatchSpecExA("ab", "a b", PMSF_NORMAL) == S_OK);
+    CHECK(PathMatchSpecA("ab", "a b") && !PathMatchSpecA("ab", "a  b") && !PathMatchSpecA("ab", "ab ") && PathMatchSpecA("x.c", "*.h; * .c"));
     CHECK(PathMatchSpecA(pa, "*.e?t") && !PathMatchSpecA(pa, "filename.ext") && PathMatchSpecA(pa, "*bar\\filename.ext"));
     CHECK(PathMatchSpecA(pa, " foo; *.ext") && PathMatchSpecA("noext", "*.*") && PathMatchSpecW(L"A.TXT", L"*.txt") && !PathMatchSpecA(NULL, "*"));
     CHECK(PathMatchSpecExA("a.c", "*.h;*.c", PMSF_NORMAL) == S_FALSE && PathMatchSpecExA("a.c", "*.h;*.c", PMSF_MULTIPLE) == S_OK);
@@ -476,7 +489,16 @@ static void test_str_family(void)
     CHECK(!ChrCmpIA('a', 'A') && ChrCmpIA('a', 'b') && !ChrCmpIW(0xe4, 0xc4) && ChrCmpIW('x', 'y'));
 
     /* searches */
-    CHECK(StrChrA(s, 'o') == s + 4 && StrChrA(s, 'z') == NULL && StrChrA(s, 0) == NULL && StrChrA(NULL, 'a') == NULL && StrChrA(s, 0x16f) == NULL);
+    CHECK(StrChrA(s, 'o') == s + 4 && StrChrA(s, 'z') == NULL && StrChrA(s, 0) == NULL && StrChrA(NULL, 'a') == NULL);
+    /* bug: the WORD's high byte counted; outside a DBCS lead byte only the low byte does, so a
+     * sign-extended char ((char)0xE9 -> 0xFFE9) matches and 0x16f is 'o' */
+    {
+        char hi[] = "caf\xe9 \xe9t";
+        WORD sx = (WORD)(char)0xe9;
+        CHECK(sx == 0xffe9 && StrChrA(hi, sx) == hi + 3 && StrChrIA(hi, sx) == hi + 3 && StrRChrA(hi, NULL, sx) == hi + 5 && StrRChrIA(hi, NULL, sx) == hi + 5);
+        CHECK(StrChrA(s, 0x16f) == s + 4 && StrChrA(s, 0x100) == NULL && StrRChrA(s, NULL, 0x26f) == s + 7 && StrChrIA(s, 0x157) == s + 6);
+        CHECK(!ChrCmpIA(0xffe9, 0xe9) && !ChrCmpIA(0x141, 'a') && ChrCmpIA(0x142, 'a') && ChrCmpIA(0x100, 'a'));
+    }
     CHECK(StrChrIA(s, 'W') == s + 6 && StrChrIA(s, 'w') == s + 6 && StrChrIW(sw, 'L') == sw + 2 && StrChrW(sw, 'W') == sw + 6);
     CHECK(StrChrNW(sw, 'W', 6) == NULL && StrChrNW(sw, 'W', 7) == sw + 6 && StrChrNW(NULL, 'a', 9) == NULL);
     CHECK(StrRChrA(s, NULL, 'o') == s + 7 && StrRChrA(s, s + 7, 'o') == s + 4 && StrRChrA(s, NULL, 'z') == NULL && StrRChrA(NULL, NULL, 'a') == NULL);
@@ -522,6 +544,9 @@ static void test_str_family(void)
     CHECK(StrToIntExA("0x1f", 0, &iv) && iv == 0);
     iv = 7; CHECK(!StrToIntExA("\v4", 0, &iv) && !StrToIntExA("- 5", 0, &iv) && !StrToIntExA("x", 0, &iv) && iv == 7 && !StrToIntExA("1", 0, NULL));
     CHECK(StrToInt64ExA("4294967319", 0, &ll) && ll == 0x100000017LL && StrToIntExA("4294967319", 0, &iv) && iv == 23);
+    /* bug: "0x" without a hex digit was read as the number 0 */
+    iv = 7; CHECK(!StrToIntExA("0x", STIF_SUPPORT_HEX, &iv) && !StrToIntExW(L"0xg1", STIF_SUPPORT_HEX, &iv) && !StrToIntExA(" -0X", STIF_SUPPORT_HEX, &iv) && iv == 7);
+    ll = 7; CHECK(!StrToInt64ExW(L"0x", STIF_SUPPORT_HEX, &ll) && ll == 7 && StrToInt64ExA("0x", 0, &ll) && ll == 0 && StrToIntExA("0x0", STIF_SUPPORT_HEX, &iv) && iv == 0);
     CHECK(StrToInt64ExW(L"0x2bdc546291f4b1", STIF_SUPPORT_HEX, &ll) && ll == 0x2bdc546291f4b1LL && !StrToInt64ExW(NULL, 0, &ll));
 
     /* StrFromTimeInterval: significant digits over hours, minutes, seconds */
@@ -665,7 +690,8 @@ static void test_reg_helpers(void)
 
     /* SHEnumKeyEx / SHEnumValue / SHQueryInfoKey */
     n = sizeof a; CHECK(SHEnumKeyExA(k, 0, a, &n) == 0 && !strcmp(a, "New") && n == 3);
-    n = 2; CHECK(SHEnumKeyExA(k, 0, a, &n) == ERROR_MORE_DATA);
+    n = 2; CHECK(SHEnumKeyExA(k, 0, a, &n) == ERROR_MORE_DATA && n == 2);   /* bug: *len was set to the size needed */
+    n = 3; CHECK(SHEnumKeyExA(k, 0, a, &n) == ERROR_MORE_DATA && n == 3 && SHEnumKeyExA(k, 0, NULL, &n) == ERROR_INVALID_PARAMETER);
     n = 64; CHECK(SHEnumKeyExW(k, 1, w, &n) == ERROR_NO_MORE_ITEMS);
     {
         char nm[32], d[64]; DWORD nl = 32, dl = 64;
@@ -828,9 +854,12 @@ static void test_url_family(void)
 typedef struct Mock {
     IObjectWithSite ows; IServiceProvider sp; IOleWindow ow; IPersist ps; IOleCommandTarget ct; IPropertyBag pb;
     IConnectionPointContainer cpc; IConnectionPoint cp; IEnumConnections en; IDispatch disp;
-    LONG ref; DWORD ifaces; IUnknown *site; IUnknown *sink; int calls, last_id, last_args, en_pos; VARTYPE bag_vt;
+    LONG ref; DWORD ifaces; IUnknown *site; IUnknown *sink; int calls, last_id, last_args, en_pos, diid_qis; VARTYPE bag_vt;
+    const IID *cp_iid;   /* what the connection point's GetConnectionInterface reports (NULL: E_NOTIMPL) */
 } Mock;
-enum { M_OWS = 1, M_SP = 2, M_OW = 4, M_PS = 8, M_CT = 16, M_PB = 32, M_CPC = 64, M_DISP = 128 };
+enum { M_OWS = 1, M_SP = 2, M_OW = 4, M_PS = 8, M_CT = 16, M_PB = 32, M_CPC = 64, M_DISP = 128, M_DIID = 256 };
+/* a dispinterface the mock sinks may implement (its IDispatch answers it) */
+static const IID DIID_mock = { 0x7a5c0de1, 0x1234, 0x4321, { 1, 2, 3, 4, 5, 6, 7, 8 } };
 #define MOCK(p, f) ((Mock *)((char *)(p) - offsetof(Mock, f)))
 static HRESULT mock_qi(Mock *m, REFIID iid, void **out)
 {
@@ -844,6 +873,7 @@ static HRESULT mock_qi(Mock *m, REFIID iid, void **out)
     else if (IsEqualIID(iid, &IID_IPropertyBag) && (m->ifaces & M_PB)) *out = &m->pb;
     else if (IsEqualIID(iid, &IID_IConnectionPointContainer) && (m->ifaces & M_CPC)) *out = &m->cpc;
     else if (IsEqualIID(iid, &IID_IDispatch) && (m->ifaces & M_DISP)) *out = &m->disp;
+    else if (IsEqualIID(iid, &DIID_mock) && (m->ifaces & M_DIID)) { *out = &m->disp; m->diid_qis++; }
     if (!*out) return E_NOINTERFACE;
     m->ref++;
     return S_OK;
@@ -890,7 +920,7 @@ static HRESULT WINAPI cpc_Find(IConnectionPointContainer *p, REFIID iid, IConnec
     return S_OK;
 }
 static IConnectionPointContainerVtbl cpc_vtbl = { (void *)cpc_qi, (void *)cpc_addref, (void *)cpc_release, cpc_Enum, cpc_Find };
-static HRESULT WINAPI cp_GetIface(IConnectionPoint *p, IID *iid) { (void)p; (void)iid; return E_NOTIMPL; }
+static HRESULT WINAPI cp_GetIface(IConnectionPoint *p, IID *iid) { Mock *m = MOCK(p, cp); if (!m->cp_iid) return E_NOTIMPL; *iid = *m->cp_iid; return S_OK; }
 static HRESULT WINAPI cp_GetCPC(IConnectionPoint *p, IConnectionPointContainer **c) { (void)p; *c = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI cp_Advise(IConnectionPoint *p, IUnknown *s, DWORD *cookie) { Mock *m = MOCK(p, cp); m->sink = s; IUnknown_AddRef(s); *cookie = 42; return S_OK; }
 static HRESULT WINAPI cp_Unadvise(IConnectionPoint *p, DWORD cookie) { Mock *m = MOCK(p, cp); if (cookie != 42 || !m->sink) return CONNECT_E_NOCONNECTION; IUnknown_Release(m->sink); m->sink = NULL; return S_OK; }
@@ -928,6 +958,30 @@ static void mock_init(Mock *m, DWORD ifaces)
     m->ref = 1; m->ifaces = ifaces; m->bag_vt = VT_I4;
 }
 
+/* an IStream without Stat (E_NOTIMPL) over a memory stream, counting reads and seeks */
+typedef struct NoStat { IStream iface; IStream *inner; int reads, seeks, fail_read; } NoStat;
+#define NS(p) ((NoStat *)(p))
+static HRESULT WINAPI ns_qi(IStream *p, REFIID iid, void **out) { (void)iid; *out = p; return S_OK; }
+static ULONG WINAPI ns_addref(IStream *p) { (void)p; return 2; }
+static ULONG WINAPI ns_release(IStream *p) { (void)p; return 1; }
+static HRESULT WINAPI ns_read(IStream *p, void *b, ULONG n, ULONG *got) { NS(p)->reads++; if (NS(p)->fail_read) return E_FAIL; return IStream_Read(NS(p)->inner, b, n, got); }
+static HRESULT WINAPI ns_write(IStream *p, const void *b, ULONG n, ULONG *put) { return IStream_Write(NS(p)->inner, b, n, put); }
+static HRESULT WINAPI ns_seek(IStream *p, LARGE_INTEGER o, DWORD w, ULARGE_INTEGER *np) { NS(p)->seeks++; return IStream_Seek(NS(p)->inner, o, w, np); }
+static HRESULT WINAPI ns_setsize(IStream *p, ULARGE_INTEGER n) { (void)p; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI ns_copyto(IStream *p, IStream *d, ULARGE_INTEGER n, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)p; (void)d; (void)n; (void)r; (void)w; return E_NOTIMPL; }
+static HRESULT WINAPI ns_commit(IStream *p, DWORD f) { (void)p; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI ns_revert(IStream *p) { (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI ns_lock(IStream *p, ULARGE_INTEGER o, ULARGE_INTEGER n, DWORD t) { (void)p; (void)o; (void)n; (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI ns_stat(IStream *p, STATSTG *st, DWORD f) { (void)p; (void)st; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI ns_clone(IStream *p, IStream **c) { (void)p; *c = NULL; return E_NOTIMPL; }
+static IStreamVtbl ns_vtbl = { ns_qi, ns_addref, ns_release, ns_read, ns_write, ns_seek, ns_setsize, ns_copyto, ns_commit, ns_revert, ns_lock, ns_lock, ns_stat, ns_clone };
+static void nostat_init(NoStat *ns, const char *data, UINT n)
+{
+    memset(ns, 0, sizeof *ns);
+    ns->iface.lpVtbl = &ns_vtbl;
+    ns->inner = SHCreateMemStream((const BYTE *)data, n);
+}
+
 static void test_streams_and_com(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll");
@@ -953,6 +1007,8 @@ static void test_streams_and_com(void)
     ORD(pPack, 282, HRESULT (WINAPIV *)(DISPPARAMS *, VARIANTARG *, UINT, ...));
     ORD(pBagReadLONG, 496, HRESULT (WINAPI *)(IPropertyBag *, LPCWSTR, LONG *));
     ORD(pGetSite, 256, HRESULT (WINAPI *)(IUnknown *, REFIID, void **));
+    ORD(pCPInvoke, 286, HRESULT (WINAPIV *)(IUnknown *, REFIID, DISPID, VARIANTARG *, DWORD, ...));
+    ORD(pProffer, 514, HRESULT (WINAPI *)(IUnknown *, REFGUID, IServiceProvider *, DWORD *));
     IStream *st = NULL, *st2; char buf[16]; ULONG n; ULARGE_INTEGER sz; STATSTG ss; LARGE_INTEGER zero = { 0 };
 
     /* SHCreateStreamOnFile(Ex): Windows' dispositions, sharing and method results */
@@ -979,10 +1035,64 @@ static void test_streams_and_com(void)
     CHECK(SHCreateStreamOnFileEx(L"shl_fs.bin", STGM_CREATE | STGM_WRITE, 0, FALSE, NULL, &st) == S_OK && pIsEmpty(st));   /* truncated */
     IStream_Release(st);
     DeleteFileA("shl_fs.bin");
+
+    /* STGM_DELETEONRELEASE: the file goes at the final Release (bug: it was ignored), only Ex takes it */
+    st = (IStream *)1;
+    CHECK(SHCreateStreamOnFileW(L"shl_del.bin", STGM_CREATE | STGM_READWRITE | STGM_DELETEONRELEASE, &st) == E_INVALIDARG && st == NULL);
+    CHECK(GetFileAttributesA("shl_del.bin") == INVALID_FILE_ATTRIBUTES);
+    CHECK(SHCreateStreamOnFileEx(L"shl_del.bin", STGM_CREATE | STGM_READWRITE | STGM_DELETEONRELEASE, 0, FALSE, NULL, &st) == S_OK && st);
+    CHECK(pWrite(st, "data", 4) == S_OK && GetFileAttributesA("shl_del.bin") != INVALID_FILE_ATTRIBUTES);
+    IStream_AddRef(st);
+    CHECK(IStream_Release(st) == 1 && GetFileAttributesA("shl_del.bin") != INVALID_FILE_ATTRIBUTES);   /* not the last reference */
+    CHECK(IStream_Stat(st, &ss, STATFLAG_NONAME) == S_OK && (ss.grfMode & STGM_DELETEONRELEASE) && ss.cbSize.QuadPart == 4);
+    CHECK(IStream_Release(st) == 0 && GetFileAttributesA("shl_del.bin") == INVALID_FILE_ATTRIBUTES);
+    /* without the flag the file stays */
+    CHECK(SHCreateStreamOnFileEx(L"shl_del.bin", STGM_CREATE | STGM_READWRITE, 0, FALSE, NULL, &st) == S_OK);
+    CHECK(IStream_Release(st) == 0 && GetFileAttributesA("shl_del.bin") != INVALID_FILE_ATTRIBUTES && DeleteFileA("shl_del.bin"));
+
+    /* LockRegion / UnlockRegion: byte-range locks on the file through LockFileEx (bug: the lock type was
+     * ignored); LOCK_WRITE is shared, LOCK_EXCLUSIVE / LOCK_ONLYONCE exclusive; conflicts are STG_E_LOCKVIOLATION */
+    {
+        ULARGE_INTEGER o0, o4, n0, n4; o0.QuadPart = 0; o4.QuadPart = 4; n0.QuadPart = 0; n4.QuadPart = 4;
+        CHECK(SHCreateStreamOnFileEx(L"shl_lock.bin", STGM_CREATE | STGM_READWRITE | STGM_SHARE_DENY_NONE, 0, FALSE, NULL, &st) == S_OK);
+        CHECK(SHCreateStreamOnFileEx(L"shl_lock.bin", STGM_READWRITE | STGM_SHARE_DENY_NONE, 0, FALSE, NULL, &st2) == S_OK);
+        CHECK(pWrite(st, "01234567", 8) == S_OK);
+        CHECK(IStream_LockRegion(st, o0, n4, LOCK_EXCLUSIVE) == S_OK);
+        CHECK(IStream_LockRegion(st2, o0, n4, LOCK_EXCLUSIVE) == STG_E_LOCKVIOLATION && IStream_LockRegion(st2, o0, n4, LOCK_WRITE) == STG_E_LOCKVIOLATION);
+        CHECK(IStream_LockRegion(st2, o4, n4, LOCK_ONLYONCE) == S_OK && IStream_LockRegion(st, o4, n4, LOCK_WRITE) == STG_E_LOCKVIOLATION);
+        CHECK(IStream_UnlockRegion(st2, o0, n4, LOCK_EXCLUSIVE) == STG_E_LOCKVIOLATION);   /* not st2's lock */
+        CHECK(IStream_UnlockRegion(st, o0, n4, LOCK_EXCLUSIVE) == S_OK && IStream_UnlockRegion(st, o0, n4, LOCK_EXCLUSIVE) == STG_E_LOCKVIOLATION);
+        CHECK(IStream_UnlockRegion(st2, o4, n4, LOCK_ONLYONCE) == S_OK);
+        /* LOCK_WRITE: shared, both may hold it; an exclusive lock then conflicts */
+        CHECK(IStream_LockRegion(st, o0, n4, LOCK_WRITE) == S_OK && IStream_LockRegion(st2, o0, n4, LOCK_WRITE) == S_OK);
+        CHECK(IStream_LockRegion(st2, o0, n4, LOCK_EXCLUSIVE) == STG_E_LOCKVIOLATION);
+        CHECK(IStream_UnlockRegion(st, o0, n4, LOCK_WRITE) == S_OK && IStream_UnlockRegion(st2, o0, n4, LOCK_WRITE) == S_OK);
+        /* zero-length ranges (Wine's istream.c): lock and unlock work, a second unlock is STG_E_LOCKVIOLATION */
+        CHECK(IStream_LockRegion(st, o0, n0, 0) == S_OK && IStream_UnlockRegion(st, o0, n0, 0) == S_OK);
+        CHECK(IStream_UnlockRegion(st, o0, n0, 0) == STG_E_LOCKVIOLATION);
+        IStream_Release(st2); IStream_Release(st);
+        DeleteFileA("shl_lock.bin");
+    }
     st = SHCreateMemStream((const BYTE *)"xyz", 3);
     CHECK(st && pSize(st, &sz) == S_OK && sz.QuadPart == 3 && !pIsEmpty(st) && pRead(st, buf, 3) == S_OK && !memcmp(buf, "xyz", 3));
     IStream_Release(st);
     st = SHCreateMemStream(NULL, 0); CHECK(st && pIsEmpty(st) && !pIsEmpty(NULL)); IStream_Release(st);
+    /* SHIsEmptyStream on a stream without Stat: reads a DWORD and then rewinds to 0 (bug: it stepped
+     * back one byte from where it was; Wine's clist.c) */
+    {
+        NoStat ns; ULARGE_INTEGER pos; LARGE_INTEGER off;
+        nostat_init(&ns, "0123456789", 10);
+        off.QuadPart = 5; IStream_Seek(ns.inner, off, STREAM_SEEK_SET, NULL);
+        CHECK(!pIsEmpty(&ns.iface) && ns.reads == 1 && ns.seeks == 1);
+        off.QuadPart = 0; CHECK(IStream_Seek(ns.inner, off, STREAM_SEEK_CUR, &pos) == S_OK && pos.QuadPart == 0);
+        off.QuadPart = 7; IStream_Seek(ns.inner, off, STREAM_SEEK_SET, NULL);
+        ns.reads = ns.seeks = 0;
+        CHECK(pIsEmpty(&ns.iface) && ns.reads == 1 && ns.seeks == 0);   /* 3 bytes left: no DWORD, no seek */
+        off.QuadPart = 0; CHECK(IStream_Seek(ns.inner, off, STREAM_SEEK_CUR, &pos) == S_OK && pos.QuadPart == 10);
+        ns.fail_read = 1; ns.reads = 0; off.QuadPart = 0; IStream_Seek(ns.inner, off, STREAM_SEEK_SET, NULL);
+        CHECK(pIsEmpty(&ns.iface) && ns.reads == 1 && ns.seeks == 0);   /* a failing Read: empty */
+        IStream_Release(ns.inner);
+    }
 
     /* IUnknown_AtomicRelease / IUnknown_Set / SHIsSameObject / SHWeakQueryInterface */
     {
@@ -1045,6 +1155,31 @@ static void test_streams_and_com(void)
         CHECK(pSimpleInvoke(NULL, 1, NULL) == E_INVALIDARG);
         CHECK(c.ref == 1 && s.ref == 1);
     }
+    /* bug: sinks were only asked for IDispatch; Windows asks for the connection point's own
+     * interface (GetConnectionInterface) first, then IDispatch */
+    {
+        Mock c, s; DWORD cookie = 0; IConnectionPoint *cp = NULL;
+        mock_init(&c, M_CPC); mock_init(&s, M_DIID); c.cp_iid = &DIID_mock;
+        CHECK(pConnect((IUnknown *)&s.disp, &DIID_mock, TRUE, (IUnknown *)&c.ows, &cookie, &cp) == S_OK);
+        CHECK(pSimpleInvoke(cp, 0xb0, NULL) == S_OK && s.calls == 1 && s.last_id == 0xb0 && s.diid_qis == 1);   /* only the dispinterface */
+        CHECK(pCPInvoke((IUnknown *)&c.ows, &DIID_mock, 0xb1, NULL, 0) == S_OK && s.calls == 2 && s.last_id == 0xb1 && s.diid_qis == 2);
+        s.ifaces = M_DIID | M_DISP;
+        CHECK(pSimpleInvoke(cp, 0xb2, NULL) == S_OK && s.calls == 3 && s.diid_qis == 3);   /* the IID wins over IDispatch */
+        c.cp_iid = NULL;   /* no interface to ask for: IDispatch only */
+        CHECK(pSimpleInvoke(cp, 0xb3, NULL) == S_OK && s.calls == 4 && s.diid_qis == 3);
+        s.ifaces = M_DIID;
+        CHECK(pSimpleInvoke(cp, 0xb4, NULL) == S_OK && s.calls == 4);   /* neither: the sink is skipped */
+        CHECK(pCPInvoke(NULL, &DIID_mock, 1, NULL, 0) == E_NOINTERFACE);
+        IConnectionPoint_Release(cp);
+        CHECK(pConnect(NULL, &DIID_mock, FALSE, (IUnknown *)&c.ows, &cookie, NULL) == S_OK);
+        CHECK(c.ref == 1 && s.ref == 1);
+    }
+    /* IUnknown_ProfferService: no object is E_FAIL whatever else is passed (Wine's ordinal.c; it was E_INVALIDARG) */
+    {
+        Mock b; DWORD cookie = 5; mock_init(&b, 0);
+        CHECK(pProffer(NULL, &IID_NULL, NULL, NULL) == E_FAIL && pProffer(NULL, &IID_NULL, NULL, &cookie) == E_FAIL && cookie == 5);
+        CHECK(pProffer((IUnknown *)&b.ows, &IID_NULL, NULL, &cookie) == E_NOINTERFACE && cookie == 5 && b.ref == 1);
+    }
 }
 
 /* the ...Wrap aliases, shared memory, counters, threads, FDSA and the small system helpers */
@@ -1052,6 +1187,29 @@ static LONG thread_order;
 static DWORD WINAPI sync_cb(void *p) { InterlockedCompareExchange(&thread_order, 1, 0); *(int *)p += 1; return 0; }
 static DWORD WINAPI thread_proc(void *p) { Sleep(20); InterlockedCompareExchange(&thread_order, 2, 1); *(int *)p += 10; return 0; }
 static DWORD WINAPI work_item(void *p) { SetEvent((HANDLE)p); return 0; }
+/* CTF_COINIT / CTF_THREAD_REF / CTF_PROCESS_REF: what the callback and the procedure see */
+static HRESULT (WINAPI *pGetThreadRef)(IUnknown **);
+static struct { HRESULT cb_co, proc_co, proc_tref; LONG *tcount, *pcount; LONG t_in, p_in; HANDLE done; } ct;
+static DWORD WINAPI coinit_cb(void *p)
+{
+    (void)p;
+    ct.cb_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);   /* S_FALSE: already in an STA */
+    if (SUCCEEDED(ct.cb_co)) CoUninitialize();
+    return 0;
+}
+static DWORD WINAPI coinit_proc(void *p)
+{
+    (void)p;
+    IUnknown *u = (IUnknown *)1;
+    ct.proc_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);     /* RPC_E_CHANGED_MODE in the STA */
+    if (SUCCEEDED(ct.proc_co)) CoUninitialize();
+    ct.proc_tref = pGetThreadRef(&u);                             /* thread references are per thread */
+    if (SUCCEEDED(ct.proc_tref)) IUnknown_Release(u);
+    ct.t_in = ct.tcount ? *ct.tcount : -1;
+    ct.p_in = ct.pcount ? *ct.pcount : -1;
+    SetEvent(ct.done);
+    return 0;
+}
 static void test_misc_helpers(void)
 {
     HMODULE shl = GetModuleHandleA("shlwapi.dll"), k32 = GetModuleHandleA("kernel32.dll"), u32 = GetModuleHandleA("user32.dll");
@@ -1118,6 +1276,10 @@ static void test_misc_helpers(void)
         CHECK(SHCreateStreamOnFileEx(L"shl_rev.bin", STGM_CREATE | STGM_READWRITE, 0, FALSE, NULL, &fs) == S_OK);
         CHECK(GetHGlobalFromStream(fs, &hg) == E_INVALIDARG);
         IStream_Release(fs);
+        /* SHCreateMemStream is not an HGLOBAL stream either */
+        fs = SHCreateMemStream((const BYTE *)"m", 1); hg = (HGLOBAL)1;
+        CHECK(fs && GetHGlobalFromStream(fs, &hg) == E_INVALIDARG && GetHGlobalFromStream(fs, NULL) == E_INVALIDARG); IStream_Release(fs);
+
         /* bug: undefined mode bits were accepted */
         CHECK(SHCreateStreamOnFileEx(L"shl_rev.bin", 3, 0, FALSE, NULL, &fs) == E_INVALIDARG && SHCreateStreamOnFileEx(L"shl_rev.bin", 0x70, 0, FALSE, NULL, &fs) == E_INVALIDARG);
         CHECK(SHCreateStreamOnFileEx(L"shl_rev.bin", 0x2000, 0, FALSE, NULL, &fs) == E_INVALIDARG);
@@ -1161,6 +1323,56 @@ static void test_misc_helpers(void)
         CHECK(pCreateThread(thread_proc, &v, 0, sync_cb) && v >= 1 && thread_order >= 1);
         for (int i = 0; i < 200 && v != 11; i++) Sleep(5);
         CHECK(v == 11 && thread_order == 2);
+        /* bug: CTF_COINIT, CTF_THREAD_REF and CTF_PROCESS_REF were ignored */
+        HRESULT (WINAPI *pCreateRef)(LONG *, IUnknown **) = (void *)GetProcAddress(shl, "SHCreateThreadRef");
+        HRESULT (WINAPI *pSetRef)(IUnknown *) = (void *)GetProcAddress(shl, "SHSetThreadRef");
+        HRESULT (WINAPI *pReleaseRef)(void) = (void *)GetProcAddress(shl, "SHReleaseThreadRef");
+        HMODULE shc = LoadLibraryA("shcore.dll");
+        void (WINAPI *pSetProc)(IUnknown *) = shc ? (void *)GetProcAddress(shc, "SetProcessReference") : NULL;
+        HRESULT (WINAPI *pGetProc)(IUnknown **) = shc ? (void *)GetProcAddress(shc, "GetProcessReference") : NULL;
+        pGetThreadRef = (void *)GetProcAddress(shl, "SHGetThreadRef");
+        CHECK(pCreateRef && pSetRef && pReleaseRef && pGetThreadRef && pSetProc && pGetProc);
+        CHECK(GetProcAddress(shc, "SHCreateThreadRef") == (FARPROC)pCreateRef && GetProcAddress(shl, "_SHGetInstanceExplorer") == (FARPROC)pGetProc);
+        CHECK(GetProcAddress(GetModuleHandleA("shell32.dll") ? GetModuleHandleA("shell32.dll") : LoadLibraryA("shell32.dll"), "SHGetInstanceExplorer") == (FARPROC)pGetProc);
+        if (pCreateRef && pSetRef && pReleaseRef && pGetThreadRef && pSetProc && pGetProc) {
+            LONG tc = 0xdead, pc = 0xdead; IUnknown *tobj = NULL, *pobj = NULL, *u;
+            /* SHCreateThreadRef / SHGetThreadRef / SHSetThreadRef / SHReleaseThreadRef (Wine's thread.c) */
+            CHECK(pSetRef(NULL) == S_OK);
+            u = (IUnknown *)1; CHECK(pGetThreadRef(&u) == E_NOINTERFACE && u == NULL);
+            CHECK(pCreateRef(&tc, &tobj) == S_OK && tobj && tc == 1);
+            u = (IUnknown *)1; CHECK(pGetThreadRef(&u) == E_NOINTERFACE && u == NULL);   /* not set by creating it */
+            CHECK(pSetRef(tobj) == S_OK && tc == 1);                                      /* no AddRef */
+            CHECK(pGetThreadRef(&u) == S_OK && u == tobj && tc == 2 && IUnknown_Release(u) == 1);
+            CHECK(IUnknown_QueryInterface(tobj, &IID_IUnknown, (void **)&u) == S_OK && u == tobj && tc == 2 && IUnknown_Release(u) == 1);
+            u = (IUnknown *)1; CHECK(IUnknown_QueryInterface(tobj, &IID_IDispatch, (void **)&u) == E_NOINTERFACE && u == NULL);
+            pc = 7; u = (IUnknown *)1;
+            CHECK(pCreateRef(NULL, &u) == E_INVALIDARG && pCreateRef(&pc, NULL) == E_INVALIDARG && pc == 7);
+            CHECK(pCreateRef(&pc, &pobj) == S_OK && pc == 1);
+            pSetProc(NULL); u = (IUnknown *)1; CHECK(pGetProc(&u) == E_FAIL && u == NULL);
+            pSetProc(pobj); CHECK(pc == 1 && pGetProc(&u) == S_OK && u == pobj && pc == 2 && IUnknown_Release(u) == 1);
+
+            /* the new thread: STA from CTF_COINIT for the callback and the procedure; the references
+             * held while the procedure runs and released when it returns */
+            ct.done = CreateEventA(NULL, TRUE, FALSE, NULL); ct.tcount = &tc; ct.pcount = &pc;
+            CHECK(pCreateThread(coinit_proc, NULL, CTF_COINIT | CTF_THREAD_REF | CTF_PROCESS_REF, coinit_cb));
+            CHECK(WaitForSingleObject(ct.done, 5000) == WAIT_OBJECT_0);
+            CHECK(ct.cb_co == S_FALSE && ct.proc_co == RPC_E_CHANGED_MODE && ct.proc_tref == E_NOINTERFACE && ct.t_in == 2 && ct.p_in == 2);
+            for (int i = 0; i < 200 && (tc != 1 || pc != 1); i++) Sleep(5);
+            CHECK(tc == 1 && pc == 1);
+            /* without the flags: no COM, no references */
+            ResetEvent(ct.done);
+            CHECK(pCreateThread(coinit_proc, NULL, 0, coinit_cb) && WaitForSingleObject(ct.done, 5000) == WAIT_OBJECT_0);
+            CHECK(ct.cb_co == S_OK && ct.proc_co == S_OK && ct.t_in == 1 && ct.p_in == 1);
+            /* CTF_THREAD_REF without a thread reference set: nothing to hold */
+            pSetRef(NULL); ResetEvent(ct.done);
+            CHECK(pCreateThread(coinit_proc, NULL, CTF_THREAD_REF, NULL) && WaitForSingleObject(ct.done, 5000) == WAIT_OBJECT_0 && ct.t_in == 1);
+            CloseHandle(ct.done);
+            /* SHReleaseThreadRef: releases and clears this thread's reference */
+            pSetRef(tobj); IUnknown_AddRef(tobj);
+            CHECK(tc == 2 && pReleaseRef() == S_OK && tc == 1 && pGetThreadRef(&u) == E_NOINTERFACE && pReleaseRef() == S_OK && tc == 1);
+            pSetProc(NULL);
+            CHECK(IUnknown_Release(tobj) == 0 && tc == 0 && IUnknown_Release(pobj) == 0 && pc == 0);
+        }
         HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL); DWORD_PTR id = 7;
         CHECK(pQueueWork(work_item, e, 0, 0, &id, NULL, 0) && id == 0 && WaitForSingleObject(e, 5000) == WAIT_OBJECT_0);
         CloseHandle(e);
@@ -1174,9 +1386,31 @@ static void test_misc_helpers(void)
         CHECK(pExpandA("a%TT_SHL_X%b", a, MAX_PATH) == 6 && !strcmp(a, "avalb"));
         CHECK(pExpandUserW(NULL, L"%TT_SHL_X%", w, MAX_PATH) == 4 && WEQ(w, L"val"));
         SetLastError(0xdeadbeef); CHECK(pExpandUserW((HANDLE)0x44, L"%TT_SHL_X%", w, MAX_PATH) == 0 && GetLastError() == ERROR_NOT_SUPPORTED);
-        n = MAX_PATH; CHECK(pAcceptA(a, &n) == S_OK && n == strlen(a) && n > 0);
-        n = 1; CHECK(pAcceptA(a, &n) == HRESULT_FROM_WIN32(ERROR_MORE_DATA) && n == 1 && !a[0]);
-        n = 9; CHECK(pAcceptA(NULL, &n) == E_INVALIDARG && n == 0 && pAcceptA(a, NULL) == E_INVALIDARG);
+        {
+            /* GetAcceptLanguages as Windows 8 and later (Wine's ordinal.c) */
+            ORD(pAcceptW, 15, HRESULT (WINAPI *)(WCHAR *, DWORD *));
+            const char *ie = "Software\\Microsoft\\Internet Explorer\\International";
+            HKEY k; char orig[256]; DWORD on = sizeof orig, ot = 0;
+            RegCreateKeyA(HKEY_CURRENT_USER, ie, &k);
+            LONG had = RegQueryValueExA(k, "AcceptLanguage", NULL, &ot, (BYTE *)orig, &on);
+            RegSetValueExA(k, "AcceptLanguage", 0, REG_SZ, (const BYTE *)"de-DE,en", 9);
+            n = MAX_PATH; CHECK(pAcceptA(a, &n) == S_OK && n == 8 && !strcmp(a, "de-DE,en"));
+            n = MAX_PATH; CHECK(pAcceptW(w, &n) == S_OK && n == 8 && WEQ(w, L"de-DE,en"));
+            /* bug: a NULL buffer was E_INVALIDARG; it asks for the size, with the NUL */
+            n = 3; CHECK(pAcceptA(NULL, &n) == S_OK && n == 9);
+            n = 0; CHECK(pAcceptW(NULL, &n) == S_OK && n == 9);
+            n = 8; CHECK(pAcceptA(a, &n) == HRESULT_FROM_WIN32(ERROR_MORE_DATA) && n == 8);   /* the registry value: the length stays */
+            n = 0; CHECK(pAcceptA(a, &n) == E_INVALIDARG && pAcceptA(a, NULL) == E_INVALIDARG && pAcceptW(NULL, NULL) == E_INVALIDARG);
+            RegDeleteValueA(k, "AcceptLanguage");
+            n = MAX_PATH; CHECK(pAcceptA(a, &n) == S_OK && n == strlen(a) && n > 0);   /* the locale name */
+            DWORD need = n;
+            n = 1; CHECK(pAcceptA(NULL, &n) == S_OK && n == need + 1);
+            /* bug: too small for the locale name was ERROR_MORE_DATA; Windows 8+ say ERROR_CANNOT_COPY with 0 */
+            n = 1; CHECK(pAcceptA(a, &n) == HRESULT_FROM_WIN32(ERROR_CANNOT_COPY) && n == 0);
+            n = need; CHECK(pAcceptW(w, &n) == HRESULT_FROM_WIN32(ERROR_CANNOT_COPY) && n == 0);
+            if (!had) RegSetValueExA(k, "AcceptLanguage", 0, ot, (const BYTE *)orig, on);
+            RegCloseKey(k);
+        }
         CHECK(!pESC());
     }
 

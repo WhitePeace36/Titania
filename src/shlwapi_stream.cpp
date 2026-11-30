@@ -108,16 +108,27 @@ struct FileStream final : IStream_ {
     }
     HRESULT WINAPI Commit(DWORD) override { K32(FlushFileBuffers, BOOL, HANDLE)(h); return S_OK; }
     HRESULT WINAPI Revert() override { return E_NOTIMPL; }
-    HRESULT WINAPI LockRegion(uint64_t off, uint64_t n, DWORD) override
+    /* byte-range locks through LockFileEx/UnlockFileEx, failing at once: LOCK_WRITE alone (others
+     * may still read) is a shared lock, LOCK_EXCLUSIVE and LOCK_ONLYONCE an exclusive one. A range
+     * someone else holds, or an unlock of a range that is not locked, is STG_E_LOCKVIOLATION
+     * (Windows' SHCreateStreamOnFile stream; Wine's istream.c) */
+    static HRESULT lock_error()
     {
-        if (!K32(LockFile, BOOL, HANDLE, DWORD, DWORD, DWORD, DWORD)(h, (DWORD)off, (DWORD)(off >> 32), (DWORD)n, (DWORD)(n >> 32)))
-            return STG_E_LOCKVIOLATION_;
+        DWORD e = K32(GetLastError, DWORD, void)();
+        return e == 33 /* ERROR_LOCK_VIOLATION */ || e == 158 /* ERROR_NOT_LOCKED */ ? STG_E_LOCKVIOLATION_ : hr_last();
+    }
+    struct OVL_ { ULONG_PTR internal, internal_high; DWORD off_lo, off_hi; HANDLE event; };
+    HRESULT WINAPI LockRegion(uint64_t off, uint64_t n, DWORD type) override
+    {
+        OVL_ o = { 0, 0, (DWORD)off, (DWORD)(off >> 32), nullptr };
+        DWORD flags = 1 /* LOCKFILE_FAIL_IMMEDIATELY */ | (type == 1 /* LOCK_WRITE */ ? 0 : 2 /* LOCKFILE_EXCLUSIVE_LOCK */);
+        if (!K32(LockFileEx, BOOL, HANDLE, DWORD, DWORD, DWORD, DWORD, OVL_ *)(h, flags, 0, (DWORD)n, (DWORD)(n >> 32), &o)) return lock_error();
         return S_OK;
     }
     HRESULT WINAPI UnlockRegion(uint64_t off, uint64_t n, DWORD) override
     {
-        if (!K32(UnlockFile, BOOL, HANDLE, DWORD, DWORD, DWORD, DWORD)(h, (DWORD)off, (DWORD)(off >> 32), (DWORD)n, (DWORD)(n >> 32)))
-            return STG_E_LOCKVIOLATION_;
+        OVL_ o = { 0, 0, (DWORD)off, (DWORD)(off >> 32), nullptr };
+        if (!K32(UnlockFileEx, BOOL, HANDLE, DWORD, DWORD, DWORD, OVL_ *)(h, 0, (DWORD)n, (DWORD)(n >> 32), &o)) return lock_error();
         return S_OK;
     }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD flags) override
@@ -159,8 +170,11 @@ HRESULT create_on_file(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, 
     default: share = 3; break;
     }
     DWORD disp = mode & STGM_CREATE_ ? 2 /* CREATE_ALWAYS */ : create ? 1 /* CREATE_NEW */ : 3 /* OPEN_EXISTING */;
+    DWORD fl = attrs ? attrs : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
+    /* STGM_DELETEONRELEASE: the file goes away with the stream's handle, at the final Release */
+    if (mode & STGM_DELETEONRELEASE_) fl |= 0x04000000 /* FILE_FLAG_DELETE_ON_CLOSE */;
     HANDLE h = K32(CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)(
-        file, access, share, nullptr, disp, attrs ? attrs : 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        file, access, share, nullptr, disp, fl, nullptr);
     if (h == INVALID_HANDLE_VALUE) return hr_last();
     *out = new FileStream(h, mode, file);
     return S_OK;
@@ -209,15 +223,16 @@ static WINAPI HRESULT tt_IStream_Size(IStream_ *s, uint64_t *size)
     if (SUCCEEDED(hr) && size) *size = st.cbSize;
     return hr;
 }
-/* SHIsEmptyStream: TRUE for a zero-sized stream, or one that cannot say and has nothing to read */
+/* SHIsEmptyStream: TRUE for a zero-sized stream, or one that cannot say and has no DWORD to read;
+ * after a successful read the stream is rewound to its start (Windows; Wine's clist.c) */
 static WINAPI BOOL tt_SHIsEmptyStream(IStream_ *s)
 {
     if (!s) return FALSE;
     STATSTG_ st;
     if (SUCCEEDED(s->Stat(&st, 1))) return st.cbSize == 0;
-    BYTE b; ULONG got = 0;
-    if (FAILED(s->Read(&b, 1, &got)) || !got) return TRUE;
-    s->Seek(-1, 1, nullptr);
+    DWORD d; ULONG got = 0;
+    if (FAILED(s->Read(&d, sizeof d, &got)) || got != sizeof d) return TRUE;
+    s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
     return FALSE;
 }
 

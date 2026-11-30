@@ -154,6 +154,9 @@ template <class C> static C *remove_backslash(C *p)
     if (*last == '\\' && !is_root(p)) *last = 0;
     return last;
 }
+/* PathAddExtension: NULL or an empty extension adds ".exe" (the documentation: "If pszExtension
+ * points to a NULL string, an .exe extension will be added", where a "NULL string" is an empty one,
+ * as for pszPath in the same paragraph; Wine fails NULL and appends nothing for "") */
 template <class C> static BOOL add_extension(C *p, const C *ext)
 {
     if (!p || *find_extension(p)) return FALSE;
@@ -240,7 +243,8 @@ template <class C> static C *build_root(C *p, int drive)
     if (p && drive >= 0 && drive < 26) { p[0] = (C)('A' + drive); p[1] = ':'; p[2] = '\\'; p[3] = 0; }
     return p;
 }
-/* PathCommonPrefix: the length of the leading components both paths share; "C:" counts with its '\' */
+/* PathCommonPrefix: the length of the leading components both paths share; a length of 2 is
+ * reported as 3, so "C:" counts with its '\' (and "ab\x"/"ab\y" give "ab\") */
 template <class C> static int common_prefix(const C *a, const C *b, C *out)
 {
     if (!a || !b) return 0;
@@ -253,7 +257,7 @@ template <class C> static int common_prefix(const C *a, const C *b, C *out)
         if ((!*x || *x == '\\') && (!*y || *y == '\\')) len = (int)(x - a);   /* a component boundary in both */
         if (!*x || upc(*x) != upc(*y)) break;
     }
-    if (len == 2 && a[1] == ':') len = 3;
+    if (len == 2) len = 3;   /* any two-character prefix counts with the next character, "C:" with its '\' (Windows; Wine) */
     if (len && out) put(out, a, (size_t)len, (size_t)len + 1);
     return len;
 }
@@ -365,7 +369,7 @@ template <class C> static BOOL relative_path_to(C *out, const C *from, DWORD fat
     int common = common_prefix(f, t, (C *)nullptr);
     if (!common) return FALSE;
     std::basic_string<C> r;
-    const C *rest = f + common;
+    const C *rest = f + ((size_t)common <= slen(f) ? (size_t)common : slen(f));   /* a common "ab" counts 3 */
     if (*rest == '\\') rest++;
     while (rest && *rest) {
         if (!r.empty()) r += (C)'\\';
@@ -380,25 +384,33 @@ template <class C> static BOOL relative_path_to(C *out, const C *from, DWORD fat
     put(out, r.c_str(), r.size(), MAXP);
     return TRUE;
 }
-/* PathMatchSpec: '*' and '?' wildcards against the whole path, case-insensitive */
-template <class C> static bool match_one(const C *name, const C *mask, const C *mend)
+/* PathMatchSpec: '*' and '?' wildcards against the whole path, case-insensitive. One space in a
+ * mask that does not match may be left out: Windows matches "* .ext" and "*. ext" against
+ * "x.ext", but neither "* . ext" nor "*.ext " (Wine's path.c records these results). Spaces count
+ * as written with PMSF_DONT_STRIP_SPACES. */
+template <class C> static bool match_one(const C *name, const C *mask, const C *mend, bool skip_space = true)
 {
     while (*name && mask < mend) {
         if (*mask == '*') {
-            for (const C *n = name;; n++) { if (match_one(n, mask + 1, mend)) return true; if (!*n) return false; }
+            for (const C *n = name;; n++) { if (match_one(n, mask + 1, mend, skip_space)) return true; if (!*n) return false; }
         }
-        if (*mask != '?' && upc(*mask) != upc(*name)) return false;
+        if (*mask != '?' && upc(*mask) != upc(*name)) {
+            if (*mask != ' ' || !skip_space) return false;
+            skip_space = false;
+            mask++;
+            continue;
+        }
         name++; mask++;
     }
     if (*name) return false;
     while (mask < mend && *mask == '*') mask++;
     return mask == mend;
 }
-template <class C> static bool match_mask(const C *name, const C *mask, const C *mend)
+template <class C> static bool match_mask(const C *name, const C *mask, const C *mend, bool spaces)
 {
     static const char all[] = "*.*";
     if (mend - mask == 3 && mask[0] == all[0] && mask[1] == all[1] && mask[2] == all[2]) return true;
-    return match_one(name, mask, mend);
+    return match_one(name, mask, mend, spaces);
 }
 enum { PMSF_MULTIPLE = 1, PMSF_DONT_STRIP_SPACES = 0x10000 };
 template <class C> static HRESULT match_spec_ex(const C *name, const C *spec, DWORD flags)
@@ -406,12 +418,12 @@ template <class C> static HRESULT match_spec_ex(const C *name, const C *spec, DW
     if (!name || !spec) return E_INVALIDARG;
     if (!(flags & PMSF_MULTIPLE)) {
         if (!(flags & PMSF_DONT_STRIP_SPACES)) while (*spec == ' ') spec++;
-        return match_mask(name, spec, spec + slen(spec)) ? S_OK : S_FALSE;
+        return match_mask(name, spec, spec + slen(spec), !(flags & PMSF_DONT_STRIP_SPACES)) ? S_OK : S_FALSE;
     }
     for (const C *m = spec; *m;) {
         if (!(flags & PMSF_DONT_STRIP_SPACES)) while (*m == ' ') m++;
         const C *e = m; while (*e && *e != ';') e++;
-        if (match_mask(name, m, e)) return S_OK;
+        if (match_mask(name, m, e, !(flags & PMSF_DONT_STRIP_SPACES))) return S_OK;
         m = *e ? e + 1 : e;
     }
     return S_FALSE;

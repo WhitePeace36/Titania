@@ -6,6 +6,7 @@
 #include "shlwapi_int.h"
 
 using namespace shl;
+using tt::IUnknown;
 
 namespace {
 #define K32(name, ret, ...) SHL_API("kernel32", name, ret, __VA_ARGS__)
@@ -28,13 +29,45 @@ HANDLE map_handle(HANDLE h, DWORD from, DWORD to, DWORD access, DWORD options)
 /* shared blocks start with their size */
 struct SharedHeader { DWORD size; DWORD pad; };
 
-struct ThreadStart { DWORD (WINAPI *proc)(void *); DWORD (WINAPI *sync)(void *); void *data; HANDLE ready; };
+/* the thread reference (SHSetThreadRef) of each thread and the process reference (SetProcessReference) */
+__thread IUnknown *thread_ref;
+IUnknown *process_ref;
+constexpr DWORD CTF_INSIST_ = 0x1, CTF_THREAD_REF_ = 0x2, CTF_PROCESS_REF_ = 0x4, CTF_COINIT_ = 0x8;
+
+HRESULT get_thread_ref(IUnknown **out)
+{
+    *out = thread_ref;
+    if (!*out) return E_NOINTERFACE;
+    (*out)->AddRef();
+    return S_OK;
+}
+HRESULT get_process_ref(IUnknown **out)
+{
+    *out = __atomic_load_n(&process_ref, __ATOMIC_ACQUIRE);
+    if (!*out) return E_FAIL;
+    (*out)->AddRef();
+    return S_OK;
+}
+
+struct ThreadStart { DWORD (WINAPI *proc)(void *); DWORD (WINAPI *sync)(void *); void *data; HANDLE ready; DWORD flags; IUnknown *tref, *pref; };
 DWORD WINAPI thread_main(void *p)
 {
     ThreadStart t = *(ThreadStart *)p;
+    /* CTF_COINIT: an STA (MTA when that fails) for the callback and the procedure, left afterwards */
+    HRESULT co = E_FAIL;
+    if (t.flags & CTF_COINIT_) {
+        auto coinit = SHL_API("ole32", CoInitializeEx, HRESULT, void *, DWORD);
+        co = coinit(nullptr, 2 /* COINIT_APARTMENTTHREADED */ | 4 /* COINIT_DISABLE_OLE1DDE */);
+        if (co < 0) co = coinit(nullptr, 4 /* COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE */);
+    }
     if (t.sync) t.sync(t.data);
     K32(SetEvent, BOOL, HANDLE)(t.ready);   /* p is gone after this */
-    return t.proc ? t.proc(t.data) : 0;
+    DWORD r = t.proc ? t.proc(t.data) : 0;
+    /* the references are held for the duration of the procedure */
+    if (t.tref) t.tref->Release();
+    if (t.pref) t.pref->Release();
+    if (co >= 0) SHL_API("ole32", CoUninitialize, void, void)();
+    return r;
 }
 } // namespace
 
@@ -179,11 +212,16 @@ static WINAPI LONG tt_SHGlobalCounterDecrement(HANDLE h)
     return tt_SHGlobalCounterGetValue(h);
 }
 
-/* SHCreateThread: the optional sync callback runs on the new thread before this returns; with
- * CTF_INSIST (1) the procedure runs synchronously when no thread can be created */
+/* SHCreateThread: the optional sync callback runs on the new thread before this returns. With
+ * CTF_THREAD_REF / CTF_PROCESS_REF the thread holds the caller's thread reference (SHSetThreadRef)
+ * and the process reference (SetProcessReference) until the procedure returns; CTF_COINIT
+ * initialises COM on the thread. With CTF_INSIST the callback and the procedure run synchronously
+ * when no thread can be created. */
 static WINAPI BOOL tt_SHCreateThread(DWORD (WINAPI *proc)(void *), void *data, DWORD flags, DWORD (WINAPI *sync)(void *))
 {
-    ThreadStart t = { proc, sync, data, K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr) };
+    ThreadStart t = { proc, sync, data, K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr), flags, nullptr, nullptr };
+    if (flags & CTF_THREAD_REF_) get_thread_ref(&t.tref);
+    if (flags & CTF_PROCESS_REF_) get_process_ref(&t.pref);
     HANDLE th = t.ready ? K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(nullptr, 0, thread_main, &t, 0, nullptr) : nullptr;
     if (th) {
         K32(WaitForSingleObject, DWORD, HANDLE, DWORD)(t.ready, 0xFFFFFFFF);
@@ -192,10 +230,71 @@ static WINAPI BOOL tt_SHCreateThread(DWORD (WINAPI *proc)(void *), void *data, D
         return TRUE;
     }
     if (t.ready) K32(CloseHandle, BOOL, HANDLE)(t.ready);
-    if (!(flags & 1 /* CTF_INSIST */) || !proc) return FALSE;
+    /* no thread: the references are not needed (the synchronous fallback runs on the caller's thread) */
+    if (t.tref) t.tref->Release();
+    if (t.pref) t.pref->Release();
+    if (!(flags & CTF_INSIST_) || !proc) return FALSE;
     if (sync) sync(data);
     proc(data);
     return TRUE;
+}
+/* thread references: an object whose reference count lives in the caller's LONG */
+namespace {
+struct ThreadRef final : IUnknown {
+    LONG *count;
+    explicit ThreadRef(LONG *c) : count(c) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(count, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(count, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+};
+} // namespace
+static WINAPI HRESULT tt_SHCreateThreadRef(LONG *count, IUnknown **out)
+{
+    if (!count || !out) return E_INVALIDARG;
+    *out = nullptr;
+    ThreadRef *r = new ThreadRef(count);
+    *count = 1;
+    *out = r;
+    return S_OK;
+}
+/* SHGetThreadRef: the calling thread's reference, AddRef'd */
+static WINAPI HRESULT tt_SHGetThreadRef(IUnknown **out)
+{
+    if (!out) return E_INVALIDARG;
+    return get_thread_ref(out);
+}
+/* SHSetThreadRef: stored without AddRef (Windows; Wine's thread.c), NULL clears it */
+static WINAPI HRESULT tt_SHSetThreadRef(IUnknown *obj)
+{
+    thread_ref = obj;
+    return S_OK;
+}
+/* SHReleaseThreadRef: let go of the thread reference before the thread procedure returns */
+static WINAPI HRESULT tt_SHReleaseThreadRef(void)
+{
+    IUnknown *r = thread_ref;
+    thread_ref = nullptr;
+    if (r) r->Release();
+    return S_OK;
+}
+/* the process reference (shell32's SHSetInstanceExplorer/SHGetInstanceExplorer, shcore's
+ * Set/GetProcessReference): stored without AddRef, handed out AddRef'd; E_FAIL when there is none */
+static WINAPI void tt_SetProcessReference(IUnknown *obj) { __atomic_store_n(&process_ref, obj, __ATOMIC_RELEASE); }
+static WINAPI HRESULT tt_GetProcessReference(IUnknown **out)
+{
+    if (!out) return E_INVALIDARG;
+    return get_process_ref(out);
 }
 static WINAPI BOOL tt_SHQueueUserWorkItem(DWORD (WINAPI *proc)(void *), void *ctx, LONG prio, DWORD_PTR tag, DWORD_PTR *id, const char *module, DWORD flags)
 {
@@ -222,39 +321,51 @@ static WINAPI DWORD tt_SHExpandEnvironmentStringsForUserA(HANDLE token, const ch
     return tt_SHExpandEnvironmentStringsA(s, d, n);
 }
 
-/* GetAcceptLanguages: Internet Explorer's AcceptLanguage setting, else the user's locale name */
-static HRESULT accept_languages(wstr &out)
+/* GetAcceptLanguages: Internet Explorer's AcceptLanguage setting, else the user's locale name
+ * ('from_reg' says which). Windows 8 and later (Wine's ordinal.c): a NULL buffer asks for the
+ * size (S_OK, the length with its NUL); a buffer too small for the registry value is
+ * ERROR_MORE_DATA with the length untouched, too small for the locale name ERROR_CANNOT_COPY
+ * with a length of 0. */
+static HRESULT accept_languages(wstr &out, bool &from_reg)
 {
     WCHAR v[256]; DWORD n = sizeof v - 2;
+    from_reg = true;
     if (!SHL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(
             (HANDLE)(ULONG_PTR)0x80000001, (const WCHAR *)u"Software\\Microsoft\\Internet Explorer\\International", (const WCHAR *)u"AcceptLanguage",
             2 /* RRF_RT_REG_SZ */, nullptr, v, &n)) { out = v; return S_OK; }
+    from_reg = false;
     if (K32(GetLocaleInfoW, int, DWORD, DWORD, WCHAR *, int)(0x400, 0x5C /* LOCALE_SNAME */, v, 85) <= 1) return E_FAIL;
     out = v;
+    return S_OK;
+}
+template <class C> static HRESULT put_accept_languages(const std::basic_string<C> &l, bool from_reg, C *buf, DWORD *len)
+{
+    if (!buf) { *len = (DWORD)l.size() + 1; return S_OK; }
+    if (l.size() >= *len) {
+        put(buf, l.c_str(), l.size(), *len);
+        if (from_reg) return (HRESULT)0x800700EA;   /* HRESULT_FROM_WIN32(ERROR_MORE_DATA) */
+        *len = 0;
+        return (HRESULT)0x8007010A;                 /* HRESULT_FROM_WIN32(ERROR_CANNOT_COPY) */
+    }
+    put(buf, l.c_str(), l.size(), *len);
+    *len = (DWORD)l.size();
     return S_OK;
 }
 static WINAPI HRESULT tt_GetAcceptLanguagesW(WCHAR *buf, DWORD *len)
 {
     if (!len) return E_INVALIDARG;
-    if (!buf || !*len) { *len = 0; return E_INVALIDARG; }
-    wstr l;
-    if (accept_languages(l)) return E_FAIL;
-    put(buf, l.c_str(), l.size(), *len);
-    if (l.size() >= *len) return (HRESULT)0x800700EA;   /* HRESULT_FROM_WIN32(ERROR_MORE_DATA) */
-    *len = (DWORD)l.size();
-    return S_OK;
+    if (buf && !*len) return E_INVALIDARG;
+    wstr l; bool reg;
+    if (accept_languages(l, reg)) return E_FAIL;
+    return put_accept_languages(l, reg, buf, len);
 }
 static WINAPI HRESULT tt_GetAcceptLanguagesA(char *buf, DWORD *len)
 {
     if (!len) return E_INVALIDARG;
-    if (!buf || !*len) { *len = 0; return E_INVALIDARG; }
-    wstr l;
-    if (accept_languages(l)) return E_FAIL;
-    std::string a = to_a(l.c_str());
-    put(buf, a.c_str(), a.size(), *len);
-    if (a.size() >= *len) return (HRESULT)0x800700EA;
-    *len = (DWORD)a.size();
-    return S_OK;
+    if (buf && !*len) return E_INVALIDARG;
+    wstr l; bool reg;
+    if (accept_languages(l, reg)) return E_FAIL;
+    return put_accept_languages(to_a(l.c_str()), reg, buf, len);
 }
 /* SHSetWindowBits: replace the 'mask' bits of a window long with those of 'flags'; the old value */
 static WINAPI LONG tt_SHSetWindowBits(HWND h, int index, DWORD mask, DWORD flags)
@@ -273,4 +384,8 @@ TT_EXPORTS("shlwapi", shlwapi_misc,
     TT_X(SHGlobalCounterIncrement), TT_X(SHGlobalCounterDecrement), TT_X(SHCreateThread), TT_X(SHQueueUserWorkItem),
     TT_X(SHGetSystemWindowsDirectoryA), TT_X(SHGetSystemWindowsDirectoryW), TT_X(SHExpandEnvironmentStringsA), TT_X(SHExpandEnvironmentStringsW),
     TT_X(SHExpandEnvironmentStringsForUserA), TT_X(SHExpandEnvironmentStringsForUserW), TT_X(GetAcceptLanguagesA), TT_X(GetAcceptLanguagesW),
-    TT_X(IsInternetESCEnabled), TT_X(FDSA_Initialize), TT_X(FDSA_Destroy), TT_X(FDSA_InsertItem), TT_X(FDSA_DeleteItem), TT_X(SHSetWindowBits))
+    TT_X(IsInternetESCEnabled), TT_X(FDSA_Initialize), TT_X(FDSA_Destroy), TT_X(FDSA_InsertItem), TT_X(FDSA_DeleteItem), TT_X(SHSetWindowBits),
+    TT_X(SHCreateThreadRef), TT_X(SHGetThreadRef), TT_X(SHSetThreadRef), TT_X(SHReleaseThreadRef),
+    { "_SHGetInstanceExplorer", (void *)tt_GetProcessReference })
+TT_EXPORTS("shcore", shcore_refs, TT_X(GetProcessReference), TT_X(SetProcessReference))
+TT_EXPORTS("shell32", shell32_refs, { "SHGetInstanceExplorer", (void *)tt_GetProcessReference }, { "SHSetInstanceExplorer", (void *)tt_SetProcessReference })

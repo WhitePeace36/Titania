@@ -47,18 +47,22 @@ template <class C> int ordinal_cmp(const C *a, const C *b, int n, bool ci)
     return 0;
 }
 template <class C> bool ceq(C a, C b, bool ci) { return ci ? upc(a) == upc(b) : a == b; }
-/* StrChrA takes a WORD: a double-byte character in DBCS code pages; with UTF-8 only one byte */
+/* StrChrA & co. take a WORD: a double-byte character when its low byte is a DBCS lead byte,
+ * otherwise only the low byte counts (Windows compares through CompareStringA on the LOBYTE).
+ * The ANSI code page is UTF-8, which has no lead bytes, so it is always the low byte: a char
+ * that was sign-extended on the way ((char)0xE9 -> 0xFFE9) still matches. */
+inline unsigned ansi_char(unsigned c) { return c & 0xFF; }
 template <class C> C *chr(const C *s, unsigned c, bool ci, size_t max = (size_t)-1)
 {
     if (!s || bad_ptr(s)) return nullptr;
-    if (sizeof(C) == 1 && c > 0xFF) return nullptr;
+    if (sizeof(C) == 1) c = ansi_char(c);
     for (size_t i = 0; i < max && s[i]; i++) if (ceq(s[i], (C)c, ci)) return (C *)s + i;
     return nullptr;
 }
 template <class C> C *rchr(const C *s, const C *end, unsigned c, bool ci)
 {
     if (!s || bad_ptr(s)) return nullptr;
-    if (sizeof(C) == 1 && c > 0xFF) return nullptr;
+    if (sizeof(C) == 1) c = ansi_char(c);
     if (!end) end = s + slen(s);
     C *r = nullptr;
     for (; s < end && *s; s++) if (ceq(*s, (C)c, ci)) r = (C *)s;
@@ -154,12 +158,11 @@ template <class C> BOOL to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
     if (*s == '-' || *s == '+') { neg = *s == '-'; s++; }
     if (flags & 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
         auto hex = [](C c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
-        if (hex(s[2]) >= 0) {
-            ULONGLONG v = 0;
-            for (s += 2; hex(*s) >= 0; s++) v = v << 4 | (ULONGLONG)hex(*s);
-            *out = (LONGLONG)v;
-            return TRUE;
-        }
+        if (hex(s[2]) < 0) return FALSE;   /* "0x" without a hex digit (not "0" and a stray 'x') */
+        ULONGLONG v = 0;
+        for (s += 2; hex(*s) >= 0; s++) v = v << 4 | (ULONGLONG)hex(*s);
+        *out = (LONGLONG)v;
+        return TRUE;
     }
     if (*s < '0' || *s > '9') return FALSE;
     ULONGLONG v = 0;
@@ -308,7 +311,7 @@ static WINAPI int tt_StrCmpNICW(const WCHAR *a, const WCHAR *b, int n) { return 
 static WINAPI BOOL tt_StrIsIntlEqualA(BOOL cs, const char *a, const char *b, int n) { return a && b && !locale_cmp(a, b, n, !cs); }
 static WINAPI BOOL tt_StrIsIntlEqualW(BOOL cs, const WCHAR *a, const WCHAR *b, int n) { return a && b && !locale_cmp(a, b, n, !cs); }
 /* ChrCmpI: FALSE when the characters match */
-static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) { return upc((char)a) != upc((char)b) || (a >> 8) != (b >> 8); }
+static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) { return upc((char)ansi_char(a)) != upc((char)ansi_char(b)); }   /* low bytes (see ansi_char) */
 static WINAPI BOOL tt_ChrCmpIW(WCHAR a, WCHAR b) { return upc(a) != upc(b); }
 
 static WINAPI char *tt_StrChrA(const char *s, WORD c) { return chr(s, c, false); }

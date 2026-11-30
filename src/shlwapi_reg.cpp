@@ -285,14 +285,8 @@ static WINAPI LONG tt_SHEnumKeyExW(HANDLE k, DWORD i, WCHAR *name, DWORD *len) {
 static WINAPI LONG tt_SHEnumKeyExA(HANDLE k, DWORD i, char *name, DWORD *len)
 {
     if (!name || !len) return ERROR_INVALID_PARAMETER_;
-    WCHAR w[256]; DWORD n = 256;
-    LONG r = reg_enum_key(k, i, w, &n);
-    if (r) return r;
-    std::string a = to_a(w);
-    if (a.size() >= *len) { *len = (DWORD)a.size() + 1; return ERROR_MORE_DATA_; }
-    put(name, a.c_str(), a.size(), *len);
-    *len = (DWORD)a.size();
-    return ERROR_SUCCESS;
+    /* RegEnumKeyExA's results: a buffer too small is ERROR_MORE_DATA with *len unchanged */
+    return ADV(RegEnumKeyExA, LONG, HANDLE, DWORD, char *, DWORD *, DWORD *, char *, DWORD *, void *)(k, i, name, len, nullptr, nullptr, nullptr, nullptr);
 }
 static WINAPI LONG tt_SHEnumValueW(HANDLE k, DWORD i, WCHAR *name, DWORD *nlen, DWORD *t, void *d, DWORD *dlen)
 {
