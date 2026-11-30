@@ -110,6 +110,7 @@ run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mou
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 run "atom (local/global atoms, Rtl atom tables, Nt*Atom, the session tables shared by processes, RegisterWindowMessage/RegisterClipboardFormat, dead lock owners)" "ATOM OK" env TITANIA_STRICT=1 ../titania atom.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
+run "kernelext tz (GetTimeZoneInformation rules and names for Europe/Berlin)" "KERNELEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania kernelext.exe tz
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
 run "security with TITANIA_UAC=1 (filtered administrator token)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe

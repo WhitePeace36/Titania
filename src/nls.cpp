@@ -1653,3 +1653,282 @@ TT_EXPORTS("kernel32", nls,
     TT_X(lstrcmpiW), TT_X(FindNLSString), TT_X(FindNLSStringEx), TT_X(GetNLSVersion), TT_X(GetNLSVersionEx), TT_X(IsValidNLSVersion),
     TT_X(IsNLSDefinedString), TT_X(EnumSystemLocalesW), TT_X(EnumSystemLocalesA), TT_X(EnumSystemLocalesEx), TT_X(GetStringTypeA),
     TT_X(GetStringTypeExA), TT_X(GetStringTypeW), TT_X(GetStringTypeExW))
+
+/* ------------------------------------------------------------------ calendars, date/time format
+ * enumeration, language groups. Every locale's calendar is Gregorian (CAL_GREGORIAN 1); the
+ * English-names variant CAL_GREGORIAN_US (2) answers with en-US data. The per-calendar strings are
+ * the locale's GetLocaleInfo day/month names and date patterns. */
+namespace {
+constexpr DWORD CAL_GREGORIAN = 1, CAL_GREGORIAN_US = 2, ENUM_ALL_CALENDARS = 0xFFFFFFFF;
+
+ustr era_string(const tt_nls_locale *L, bool abbrev)
+{
+    char lang[16]; UErrorCode e = U_ZERO_ERROR;
+    uloc_getLanguage(L->icu, lang, sizeof lang, &e);
+    if (L->invariant || !strcmp(lang, "en")) return abbrev ? u"AD" : u"A.D.";     /* Windows' English era names */
+    e = U_ZERO_ERROR;
+    UDateFormat *f = udat_open(UDAT_DEFAULT, UDAT_DEFAULT, L->icu, nullptr, 0, nullptr, 0, &e);
+    if (U_FAILURE(e)) return u"AD";
+    UChar b[64]; int32_t n = udat_getSymbols(f, UDAT_ERAS, 1, b, 64, &e);
+    udat_close(f);
+    return U_FAILURE(e) || n <= 0 ? ustr(u"AD") : ustr((const char16_t *)b, (size_t)std::min(n, 63));
+}
+ustr calendar_name(const tt_nls_locale *L)
+{
+    UChar b[128]; UErrorCode e = U_ZERO_ERROR;
+    int32_t n = uloc_getDisplayKeywordValue("und@calendar=gregorian", "calendar", L->invariant ? "en" : L->icu, b, 128, &e);
+    if (U_FAILURE(e) || n <= 0) return u"Gregorian Calendar";
+    return ustr((const char16_t *)b, (size_t)std::min(n, 127));
+}
+/* the value of a CALTYPE (without flags); *num set for the numeric ones. false: unknown type */
+bool cal_value(const tt_nls_locale *L, DWORD calid, DWORD t, bool genitive, ustr *out, DWORD *num, bool *numeric)
+{
+    if (calid == CAL_GREGORIAN_US) L = tt_nls_from_name((const WCHAR *)u"en-US");
+    *numeric = false;
+    auto info = [&](DWORD lt) { const WCHAR *v = info_value(L, lt, genitive); *out = v ? ustr((const char16_t *)v) : ustr(); return v != nullptr; };
+    switch (t) {
+    case 0x01: *numeric = true; *num = calid; *out = calid == 1 ? u"1" : u"2"; return true;     /* CAL_ICALINTVALUE */
+    case 0x02: *out = calid == CAL_GREGORIAN_US ? ustr(u"Gregorian Calendar") : calendar_name(L); return true;  /* CAL_SCALNAME */
+    case 0x03: *numeric = true; *num = 0; *out = u"0"; return true;                             /* CAL_IYEAROFFSETRANGE */
+    case 0x04: *out = era_string(L, false); return true;                                         /* CAL_SERASTRING */
+    case 0x05: return info(0x1F);                                                                /* CAL_SSHORTDATE */
+    case 0x06: return info(0x20);                                                                /* CAL_SLONGDATE */
+    case 0x2F: return info(0x1006);                                                              /* CAL_SYEARMONTH */
+    case 0x30: *numeric = true; *num = 2049; *out = u"2049"; return true;                       /* CAL_ITWODIGITYEARMAX */
+    case 0x38: return info(0x78);                                                                /* CAL_SMONTHDAY */
+    case 0x39: *out = era_string(L, true); return true;                                          /* CAL_SABBREVERASTRING */
+    case 0x3B: *out = u"A.D."; return true;                                                      /* CAL_SENGLISHERANAME */
+    case 0x3C: *out = u"AD"; return true;                                                        /* CAL_SENGLISHABBREVERANAME */
+    }
+    if (t >= 0x07 && t <= 0x0D) return info(0x2A + (t - 0x07));            /* CAL_SDAYNAME1..7 */
+    if (t >= 0x0E && t <= 0x14) return info(0x31 + (t - 0x0E));            /* CAL_SABBREVDAYNAME1..7 */
+    if (t >= 0x15 && t <= 0x20) return info(0x38 + (t - 0x15));            /* CAL_SMONTHNAME1..12 */
+    if (t == 0x21) return info(0x100E);                                    /* CAL_SMONTHNAME13 */
+    if (t >= 0x22 && t <= 0x2D) return info(0x44 + (t - 0x22));            /* CAL_SABBREVMONTHNAME1..12 */
+    if (t == 0x2E) return info(0x100F);                                    /* CAL_SABBREVMONTHNAME13 */
+    if (t >= 0x31 && t <= 0x37) return info(0x60 + (t - 0x31));            /* CAL_SSHORTESTDAYNAME1..7 */
+    return false;
+}
+bool valid_calid(DWORD c) { return c == CAL_GREGORIAN || c == CAL_GREGORIAN_US; }
+
+/* GetCalendarInfo core: the string in buf (len WCHARs) or, with CAL_RETURN_NUMBER, the number in *value */
+int calendar_info(const tt_nls_locale *L, DWORD calid, DWORD type, WCHAR *buf, int len, DWORD *value)
+{
+    if (!L) return 0;
+    if (!valid_calid(calid) || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    ustr v; DWORD num = 0; bool numeric;
+    if (!cal_value(L, calid, type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if (type & RETURN_NUMBER) {
+        if (!numeric) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+        if (buf || len || !value) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        *value = num;
+        return (int)(sizeof(DWORD) / sizeof(WCHAR));
+    }
+    if (!len) return (int)v.size() + 1;
+    if ((size_t)len < v.size() + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    memcpy(buf, v.data(), v.size() * sizeof(WCHAR)); buf[v.size()] = 0;
+    return (int)v.size() + 1;
+}
+int calendar_info_a(const tt_nls_locale *L, DWORD calid, DWORD type, char *buf, int len, DWORD *value)
+{
+    if (!L) return 0;
+    if (type & RETURN_NUMBER) return calendar_info(L, calid, type, (WCHAR *)buf, len, value) ? (int)sizeof(DWORD) : 0;
+    if (len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    WCHAR w[256];
+    int wn = calendar_info(L, calid, type, w, 256, nullptr);
+    if (!wn) return 0;
+    char tmp[1024];
+    int an = tt_utf16_to_utf8(w, wn, tmp, sizeof tmp);
+    if (an <= 0) return 0;
+    if (!len) return an;
+    if (len < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    memcpy(buf, tmp, (size_t)an);
+    return an;
+}
+/* the calendars a locale offers (LOCALE_IOPTIONALCALENDAR): Gregorian; en-US also Gregorian US English */
+int locale_calendars(const tt_nls_locale *L, DWORD *ids)
+{
+    int n = 0;
+    ids[n++] = CAL_GREGORIAN;
+    if (!L->invariant && ieq(L->name, (const WCHAR *)u"en-US")) ids[n++] = CAL_GREGORIAN_US;
+    return n;
+}
+/* walks (value, calendar) pairs; fn returns false to stop */
+template <class F> BOOL enum_calendar(const tt_nls_locale *L, DWORD calid, DWORD type, F fn)
+{
+    if (!L) return FALSE;
+    DWORD ids[4]; int n;
+    if (calid == ENUM_ALL_CALENDARS) n = locale_calendars(L, ids);
+    else if (valid_calid(calid)) { ids[0] = calid; n = 1; }
+    else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    for (int i = 0; i < n; i++) {
+        ustr v; DWORD num = 0; bool numeric;
+        if (!cal_value(L, ids[i], type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+        if (type & RETURN_NUMBER) {
+            if (!numeric) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+            WCHAR w[sizeof(DWORD) / sizeof(WCHAR) + 1] = {}; memcpy(w, &num, sizeof num);
+            if (!fn(w, ids[i])) break;
+            continue;
+        }
+        std::vector<WCHAR> w(v.size() + 1);
+        memcpy(w.data(), v.data(), v.size() * sizeof(WCHAR)); w[v.size()] = 0;
+        if (!fn(w.data(), ids[i])) break;
+    }
+    return TRUE;
+}
+/* the formats EnumDateFormats/EnumTimeFormats list: the locale's own */
+constexpr DWORD DATE_SHORTDATE = 1, DATE_LONGDATE = 2, DATE_YEARMONTH = 8, DATE_MONTHDAY = 0x80, DATE_AUTOLAYOUT = 0x40,
+                DATE_LTRREADING = 0x10, DATE_RTLREADING = 0x20, TIME_NOSECONDS = 2;
+bool date_format_type(DWORD flags, DWORD *lt)
+{
+    switch (flags & ~(DATE_LTRREADING | DATE_RTLREADING | DATE_AUTOLAYOUT | USE_CP_ACP)) {
+    case 0: case DATE_SHORTDATE: *lt = 0x1F; return true;
+    case DATE_LONGDATE: *lt = 0x20; return true;
+    case DATE_YEARMONTH: *lt = 0x1006; return true;
+    case DATE_MONTHDAY: *lt = 0x78; return true;
+    }
+    return false;
+}
+template <class F> BOOL enum_formats(const tt_nls_locale *L, bool proc, bool time, DWORD flags, F fn)
+{
+    if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!L) return FALSE;
+    DWORD lt;
+    if (time) {
+        if (flags & ~(TIME_NOSECONDS | USE_CP_ACP)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+        lt = (flags & TIME_NOSECONDS) ? 0x79 : 0x1003;
+    } else if (!date_format_type(flags, &lt)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    const WCHAR *v = info_value(L, lt, false);
+    if (!v) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    size_t n = tt_wcslen(v);
+    std::vector<WCHAR> w(n + 1);
+    memcpy(w.data(), v, (n + 1) * sizeof(WCHAR));
+    fn(w.data());
+    return TRUE;
+}
+struct a_buf { char s[512]; explicit a_buf(const WCHAR *w) { tt_utf16_to_utf8(w, -1, s, sizeof s); } };
+
+/* language groups (LGRPID_*): current Windows has all of them installed */
+const char *const lgrp_names[] = { nullptr, "Western Europe and United States", "Central Europe", "Baltic", "Greek", "Cyrillic",
+    "Turkic", "Japanese", "Korean", "Traditional Chinese", "Simplified Chinese", "Thai", "Hebrew", "Arabic", "Vietnamese",
+    "Indic", "Georgian", "Armenian" };
+constexpr DWORD LGRPID_INSTALLED = 1, LGRPID_SUPPORTED = 2;
+} // namespace
+
+typedef BOOL (WINAPI *CALINFO_ENUMPROCW_)(WCHAR *);
+typedef BOOL (WINAPI *CALINFO_ENUMPROCA_)(char *);
+typedef BOOL (WINAPI *CALINFO_ENUMPROCEXW_)(WCHAR *, DWORD);
+typedef BOOL (WINAPI *CALINFO_ENUMPROCEXA_)(char *, DWORD);
+typedef BOOL (WINAPI *CALINFO_ENUMPROCEXEX_)(WCHAR *, DWORD, WCHAR *, LPARAM);
+static WINAPI int tt_GetCalendarInfoW(DWORD lcid, DWORD calid, DWORD type, WCHAR *buf, int len, DWORD *value)
+{ return calendar_info(lcid_or_fail(lcid), calid, type, buf, len, value); }
+static WINAPI int tt_GetCalendarInfoEx(const WCHAR *loc, DWORD calid, const WCHAR *reserved, DWORD type, WCHAR *buf, int len, DWORD *value)
+{ (void)reserved; return calendar_info(name_or_fail(loc), calid, type, buf, len, value); }
+static WINAPI int tt_GetCalendarInfoA(DWORD lcid, DWORD calid, DWORD type, char *buf, int len, DWORD *value)
+{ return calendar_info_a(lcid_or_fail(lcid), calid, type, buf, len, value); }
+static WINAPI BOOL tt_EnumCalendarInfoW(CALINFO_ENUMPROCW_ p, DWORD lcid, DWORD calid, DWORD type)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD) { return p(s) != 0; });
+}
+static WINAPI BOOL tt_EnumCalendarInfoA(CALINFO_ENUMPROCA_ p, DWORD lcid, DWORD calid, DWORD type)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD) {
+        if (type & RETURN_NUMBER) return p((char *)s) != 0;
+        a_buf a(s); return p(a.s) != 0;
+    });
+}
+static WINAPI BOOL tt_EnumCalendarInfoExW(CALINFO_ENUMPROCEXW_ p, DWORD lcid, DWORD calid, DWORD type)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD c) { return p(s, c) != 0; });
+}
+static WINAPI BOOL tt_EnumCalendarInfoExA(CALINFO_ENUMPROCEXA_ p, DWORD lcid, DWORD calid, DWORD type)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD c) {
+        if (type & RETURN_NUMBER) return p((char *)s, c) != 0;
+        a_buf a(s); return p(a.s, c) != 0;
+    });
+}
+static WINAPI BOOL tt_EnumCalendarInfoExEx(CALINFO_ENUMPROCEXEX_ p, const WCHAR *loc, DWORD calid, const WCHAR *reserved, DWORD type, LPARAM lp)
+{
+    (void)reserved;
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_calendar(name_or_fail(loc), calid, type, [&](WCHAR *s, DWORD c) { return p(s, c, nullptr, lp) != 0; });
+}
+
+typedef BOOL (WINAPI *DATEFMT_ENUMPROCW_)(WCHAR *);
+typedef BOOL (WINAPI *DATEFMT_ENUMPROCA_)(char *);
+typedef BOOL (WINAPI *DATEFMT_ENUMPROCEXW_)(WCHAR *, DWORD);
+typedef BOOL (WINAPI *DATEFMT_ENUMPROCEXA_)(char *, DWORD);
+typedef BOOL (WINAPI *DATEFMT_ENUMPROCEXEX_)(WCHAR *, DWORD, LPARAM);
+typedef BOOL (WINAPI *TIMEFMT_ENUMPROCEX_)(WCHAR *, LPARAM);
+static WINAPI BOOL tt_EnumDateFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
+{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { p(s); }); }
+static WINAPI BOOL tt_EnumDateFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD flags)
+{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { a_buf a(s); p(a.s); }); }
+static WINAPI BOOL tt_EnumDateFormatsExW(DATEFMT_ENUMPROCEXW_ p, DWORD lcid, DWORD flags)
+{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { p(s, CAL_GREGORIAN); }); }
+static WINAPI BOOL tt_EnumDateFormatsExA(DATEFMT_ENUMPROCEXA_ p, DWORD lcid, DWORD flags)
+{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, false, flags, [&](WCHAR *s) { a_buf a(s); p(a.s, CAL_GREGORIAN); }); }
+static WINAPI BOOL tt_EnumDateFormatsExEx(DATEFMT_ENUMPROCEXEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
+{ return enum_formats(p ? name_or_fail(loc) : nullptr, p, false, flags, [&](WCHAR *s) { p(s, CAL_GREGORIAN, lp); }); }
+static WINAPI BOOL tt_EnumTimeFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
+{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, true, flags, [&](WCHAR *s) { p(s); }); }
+static WINAPI BOOL tt_EnumTimeFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD flags)
+{ return enum_formats(p ? lcid_or_fail(lcid) : nullptr, p, true, flags, [&](WCHAR *s) { a_buf a(s); p(a.s); }); }
+static WINAPI BOOL tt_EnumTimeFormatsEx(TIMEFMT_ENUMPROCEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
+{ return enum_formats(p ? name_or_fail(loc) : nullptr, p, true, flags, [&](WCHAR *s) { p(s, lp); }); }
+
+static WINAPI BOOL tt_IsValidLanguageGroup(DWORD id, DWORD flags)
+{
+    if (flags != LGRPID_INSTALLED && flags != LGRPID_SUPPORTED) return FALSE;
+    return id >= 1 && id <= 17;
+}
+typedef BOOL (WINAPI *LANGUAGEGROUP_ENUMPROCW_)(DWORD, WCHAR *, WCHAR *, DWORD, LONG_PTR);
+typedef BOOL (WINAPI *LANGUAGEGROUP_ENUMPROCA_)(DWORD, char *, char *, DWORD, LONG_PTR);
+template <class F> static BOOL enum_lgrps(bool proc, DWORD flags, F fn)
+{
+    if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags && flags != LGRPID_INSTALLED && flags != LGRPID_SUPPORTED) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    for (DWORD i = 1; i <= 17; i++) {
+        char id[8]; snprintf(id, sizeof id, "%u", (unsigned)i);
+        if (!fn(i, id, lgrp_names[i])) break;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumSystemLanguageGroupsW(LANGUAGEGROUP_ENUMPROCW_ p, DWORD flags, LONG_PTR lp)
+{
+    return enum_lgrps(p, flags, [&](DWORD i, const char *id, const char *name) {
+        WCHAR wid[8], wn[64]; widen(id, wid, 8); widen(name, wn, 64);
+        return p(i, wid, wn, LGRPID_INSTALLED, lp) != 0;
+    });
+}
+static WINAPI BOOL tt_EnumSystemLanguageGroupsA(LANGUAGEGROUP_ENUMPROCA_ p, DWORD flags, LONG_PTR lp)
+{
+    return enum_lgrps(p, flags, [&](DWORD i, const char *id, const char *name) {
+        char aid[8], an[64]; snprintf(aid, sizeof aid, "%s", id); snprintf(an, sizeof an, "%s", name);
+        return p(i, aid, an, LGRPID_INSTALLED, lp) != 0;
+    });
+}
+
+TT_EXPORTS("kernel32", nls_calendar,
+    TT_X(GetCalendarInfoW), TT_X(GetCalendarInfoA), TT_X(GetCalendarInfoEx), TT_X(EnumCalendarInfoW), TT_X(EnumCalendarInfoA),
+    TT_X(EnumCalendarInfoExW), TT_X(EnumCalendarInfoExA), TT_X(EnumCalendarInfoExEx), TT_X(EnumDateFormatsW), TT_X(EnumDateFormatsA),
+    TT_X(EnumDateFormatsExW), TT_X(EnumDateFormatsExA), TT_X(EnumDateFormatsExEx), TT_X(EnumTimeFormatsW), TT_X(EnumTimeFormatsA),
+    TT_X(EnumTimeFormatsEx), TT_X(IsValidLanguageGroup), TT_X(EnumSystemLanguageGroupsW), TT_X(EnumSystemLanguageGroupsA))
+
+/* the Windows time zone key ("W. Europe Standard Time") of the host's zone, from ICU's
+ * IANA-to-Windows map; 0 when the zone has none */
+int tt_nls_tz_key(WCHAR *buf, int n)
+{
+    UChar iana[128], win[128]; UErrorCode e = U_ZERO_ERROR;
+    int32_t il = ucal_getDefaultTimeZone(iana, 128, &e);
+    if (U_FAILURE(e) || il <= 0) return 0;
+    int32_t wl = ucal_getWindowsTimeZoneID(iana, il, win, 128, &e);
+    if (U_FAILURE(e) || wl <= 0 || wl >= n) return 0;
+    memcpy(buf, win, (size_t)wl * sizeof(WCHAR)); buf[wl] = 0;
+    return wl;
+}

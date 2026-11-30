@@ -9,6 +9,7 @@
 #include <termios.h>
 #include <sys/mman.h>
 #include <sys/sysinfo.h>
+#include <sys/resource.h>
 #include <sys/utsname.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -19,7 +20,6 @@
 #include <ctype.h>
 #include <strings.h>
 #include <malloc.h>
-#include <sys/resource.h>
 #include <sys/time.h>
 
 /* ------------------------------------------------------------------ last error */
@@ -654,17 +654,138 @@ static WINAPI LONG tt_CompareFileTime(const FILETIME *a, const FILETIME *b)
     return x < y ? -1 : x > y;
 }
 typedef struct { LONG Bias; WCHAR StandardName[32]; SYSTEMTIME StandardDate; LONG StandardBias; WCHAR DaylightName[32]; SYSTEMTIME DaylightDate; LONG DaylightBias; } TIME_ZONE_INFORMATION;
+typedef struct { TIME_ZONE_INFORMATION tz; WCHAR TimeZoneKeyName[128]; BOOLEAN DynamicDaylightTimeDisabled; } DYNAMIC_TIME_ZONE_INFORMATION;
+/* The host's zone (libc's tz database) as Windows describes it: Bias is the standard offset (UTC =
+ * local + bias, minutes), StandardDate/DaylightDate the year's transitions as "n-th weekday of the
+ * month" rules (wYear 0, wDay 1-5 with 5 = last) in the local time in effect before each one, and
+ * the names are the Windows zone's ("W. Europe Standard Time", from ICU's IANA-to-Windows map). */
+int tt_nls_tz_key(WCHAR *buf, int n);
+static bool wcs_eq(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static long gmtoff_at(time_t t) { struct tm tm; localtime_r(&t, &tm); return tm.tm_gmtoff; }
+/* the first second in (a, b] whose offset differs from a's */
+static time_t offset_change(time_t a, time_t b)
+{
+    long o = gmtoff_at(a);
+    while (b - a > 1) { time_t m = a + (b - a) / 2; if (gmtoff_at(m) == o) a = m; else b = m; }
+    return b;
+}
+static void rule_date(time_t utc, long off_before, SYSTEMTIME *st)
+{
+    time_t l = utc + off_before; struct tm tm; gmtime_r(&l, &tm);
+    static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int y = tm.tm_year + 1900, dim = mdays[tm.tm_mon] + (tm.tm_mon == 1 && ((y % 4 == 0 && y % 100) || y % 400 == 0));
+    memset(st, 0, sizeof *st);
+    st->wMonth = (WORD)(tm.tm_mon + 1); st->wDayOfWeek = (WORD)tm.tm_wday;
+    st->wDay = (WORD)(tm.tm_mday + 7 > dim ? 5 : (tm.tm_mday - 1) / 7 + 1);
+    st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec;
+}
+static void copy_name(WCHAR *dst, const WCHAR *src) { size_t n = tt_wcslen(src); if (n > 31) n = 31; memcpy(dst, src, n * 2); dst[n] = 0; }
+/* fills tz for a year; returns TIME_ZONE_ID_STANDARD (1) / DAYLIGHT (2) for now, TIME_ZONE_ID_UNKNOWN (0) without DST */
+static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
+{
+    tzset();
+    memset(tz, 0, sizeof *tz);
+    struct tm jan = {}; jan.tm_year = year - 1900; jan.tm_mday = 1;
+    time_t start = timegm(&jan) - 86400, end;
+    struct tm dec = jan; dec.tm_year++; end = timegm(&dec) + 86400;
+    long std_off = gmtoff_at(start), dst_off = std_off;
+    time_t on = 0, off = 0;
+    for (time_t t = start; t < end; ) {       /* day steps; DST periods are never shorter than a day */
+        time_t n = t + 86400 < end ? t + 86400 : end;
+        if (gmtoff_at(n) != gmtoff_at(t)) {
+            time_t c = offset_change(t, n);
+            long before = gmtoff_at(c - 1), after = gmtoff_at(c);
+            if (after > before) { if (!on) { on = c; dst_off = after; std_off = before; } }
+            else if (!off) { off = c; std_off = after; dst_off = before; }
+        }
+        t = n;
+    }
+    tz->Bias = (LONG)(-std_off / 60);
+    WCHAR k[128] = {};
+    if (!tt_nls_tz_key(k, 128)) { WCHAR *n = tt_u2w(tzname[0], -1); copy_name(k, n); free(n); }
+    if (key) memcpy(key, k, sizeof k);
+    copy_name(tz->StandardName, k);
+    WCHAR d[128]; memcpy(d, k, sizeof d);
+    size_t kl = tt_wcslen(d);
+    static const WCHAR std_w[] = { ' ', 'S', 't', 'a', 'n', 'd', 'a', 'r', 'd', ' ', 'T', 'i', 'm', 'e' };
+    if (kl >= 14 && !memcmp(d + kl - 14, std_w, sizeof std_w)) {        /* "X Standard Time" -> "X Daylight Time" */
+        static const WCHAR day_w[] = { 'D', 'a', 'y', 'l', 'i', 'g', 'h', 't' };
+        memcpy(d + kl - 13, day_w, sizeof day_w);
+    }
+    copy_name(tz->DaylightName, d);
+    if (!on || !off) return 0;                                         /* no DST this year */
+    tz->DaylightBias = (LONG)(-(dst_off - std_off) / 60);
+    rule_date(on, std_off, &tz->DaylightDate);
+    rule_date(off, dst_off, &tz->StandardDate);
+    time_t now = time(NULL);
+    return gmtoff_at(now) == dst_off && dst_off != std_off ? 2 : 1;
+}
+/* the year's rules take a scan of the year (~370 localtime calls + ICU): programs that ask per log line
+ * get the answer of the last minute for the same year and TZ; whether DST is on now is worked out each time */
+struct zone_cache { int year; time_t at; DWORD id; TIME_ZONE_INFORMATION tz; WCHAR key[128]; char tzenv[128]; };
+static zone_cache zcache[2];
+static pthread_mutex_t zcache_lock = PTHREAD_MUTEX_INITIALIZER;
+static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
+{
+    time_t now = time(NULL);
+    const char *e = getenv("TZ"); char env[128]; snprintf(env, sizeof env, "%s", e ? e : "");
+    pthread_mutex_lock(&zcache_lock);
+    for (zone_cache &c : zcache)
+        if (c.at && c.year == year && now - c.at < 60 && now >= c.at && !strcmp(c.tzenv, env)) {
+            *tz = c.tz; if (key) memcpy(key, c.key, sizeof c.key);
+            DWORD id = c.id;
+            pthread_mutex_unlock(&zcache_lock);
+            if (id) id = gmtoff_at(now) == -(long)(tz->Bias + tz->DaylightBias) * 60 && tz->DaylightBias ? 2 : 1;
+            return id;
+        }
+    pthread_mutex_unlock(&zcache_lock);
+    zone_cache c = {}; c.year = year; c.at = now; snprintf(c.tzenv, sizeof c.tzenv, "%s", env);
+    c.id = zone_for_year_uncached(year, &c.tz, c.key);
+    *tz = c.tz; if (key) memcpy(key, c.key, sizeof c.key);
+    pthread_mutex_lock(&zcache_lock);
+    zcache[1] = zcache[0]; zcache[0] = c;
+    pthread_mutex_unlock(&zcache_lock);
+    return c.id;
+}
 static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
 {
-    memset(tz, 0, sizeof *tz);
+    if (!tz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-    tz->Bias = (LONG)(-tm.tm_gmtoff / 60) + (tm.tm_isdst > 0 ? 60 : 0);
-    tz->DaylightBias = -60;
-    WCHAR *n = tt_u2w(tzname[0], -1); memcpy(tz->StandardName, n, (tt_wcslen(n) < 31 ? tt_wcslen(n) : 31) * 2); free(n);
-    n = tt_u2w(tzname[1], -1); memcpy(tz->DaylightName, n, (tt_wcslen(n) < 31 ? tt_wcslen(n) : 31) * 2); free(n);
-    return tm.tm_isdst > 0 ? 2 : 1;
+    return zone_for_year(tm.tm_year + 1900, tz, nullptr);
 }
-static WINAPI DWORD tt_GetDynamicTimeZoneInformation(void *dtz) { memset(dtz, 0, 432); return tt_GetTimeZoneInformation(((TIME_ZONE_INFORMATION*)dtz)); }
+static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATION *dtz)
+{
+    if (!dtz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    memset(dtz, 0, sizeof *dtz);
+    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    return zone_for_year(tm.tm_year + 1900, &dtz->tz, dtz->TimeZoneKeyName);
+}
+/* the rules for one year: the host zone's (dtz NULL, or its key name); another zone given by value
+ * keeps its own static rules */
+static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZONE_INFORMATION *dtz, TIME_ZONE_INFORMATION *out)
+{
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WCHAR key[128] = {};
+    TIME_ZONE_INFORMATION tz;
+    zone_for_year(year, &tz, key);
+    if (dtz && dtz->TimeZoneKeyName[0] && !wcs_eq(dtz->TimeZoneKeyName, key)) {
+        if (dtz->DynamicDaylightTimeDisabled || !dtz->tz.StandardName[0]) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        *out = dtz->tz;
+        return TRUE;
+    }
+    *out = tz;
+    return TRUE;
+}
+static WINAPI DWORD tt_GetDynamicTimeZoneInformationEffectiveYears(const DYNAMIC_TIME_ZONE_INFORMATION *dtz, DWORD *first, DWORD *last)
+{
+    if (!dtz || !first || !last) return ERROR_INVALID_PARAMETER;
+    WCHAR key[128] = {}; TIME_ZONE_INFORMATION tz;
+    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    zone_for_year(tm.tm_year + 1900, &tz, key);
+    if (!wcs_eq(dtz->TimeZoneKeyName, key)) return ERROR_FILE_NOT_FOUND;
+    *first = 1970; *last = 2037;                      /* the span the host's tz database describes per year */
+    return ERROR_SUCCESS;
+}
 
 /* ------------------------------------------------------------------ system information */
 
@@ -1090,6 +1211,37 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
     put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
 }
+typedef struct { ULONGLONG ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; } IO_COUNTERS;
+/* /proc/<pid>/io: read/write system calls and bytes (rchar/wchar count every read and write, as
+ * Windows' counters do, not only the ones that reached the disk) */
+static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
+{
+    typedef DWORD (WINAPI *gpi_t)(HANDLE);
+    static gpi_t gpi; if (!gpi) gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : gpi(h);
+    if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!io) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    char p[48]; snprintf(p, sizeof p, "/proc/%u/io", (unsigned)pid);
+    FILE *f = fopen(p, "re");
+    if (!f) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    memset(io, 0, sizeof *io);
+    char line[128]; unsigned long long v;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "rchar: %llu", &v) == 1) io->ReadTransferCount = v;
+        else if (sscanf(line, "wchar: %llu", &v) == 1) io->WriteTransferCount = v;
+        else if (sscanf(line, "syscr: %llu", &v) == 1) io->ReadOperationCount = v;
+        else if (sscanf(line, "syscw: %llu", &v) == 1) io->WriteOperationCount = v;
+    }
+    fclose(f);
+    return TRUE;
+}
+/* FIRMWARE_TYPE: FirmwareTypeBios 1, FirmwareTypeUefi 2 */
+static WINAPI BOOL tt_GetFirmwareType(DWORD *type)
+{
+    if (!type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *type = access("/sys/firmware/efi", F_OK) == 0 ? 2 : 1;
+    return TRUE;
+}
 static WINAPI BOOL tt_SetThreadExecutionState(DWORD s) { extern void tt_wl_idle_inhibit(bool on); tt_wl_idle_inhibit((s & 0x3) != 0 && (s & 0x80000000)); return TRUE; }
 
 /* ------------------------------------------------------------------ NLS / strings */
@@ -1373,12 +1525,13 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetSystemTimeAsFileTime), TT_X(GetSystemTimePreciseAsFileTime), TT_X(QueryInterruptTime), TT_X(QueryUnbiasedInterruptTime),
     TT_X(NtQuerySystemTime), TT_X(NtQueryPerformanceCounter), TT_X(GetSystemTime), TT_X(GetLocalTime),
     TT_X(FileTimeToSystemTime), TT_X(SystemTimeToFileTime), TT_X(FileTimeToLocalFileTime), TT_X(CompareFileTime),
-    TT_X(GetTimeZoneInformation), TT_X(GetDynamicTimeZoneInformation),
+    TT_X(GetTimeZoneInformation), TT_X(GetDynamicTimeZoneInformation), TT_X(GetTimeZoneInformationForYear),
+    TT_X(GetDynamicTimeZoneInformationEffectiveYears),
     TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment), TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW),
     TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers),
     TT_X(GetComputerNameA), TT_X(GetComputerNameW), TT_X(GetComputerNameExW), TT_X(GetUserNameA), TT_X(GetUserNameW),
     TT_X(GetLogicalProcessorInformation), TT_X(GetLogicalProcessorInformationEx), TT_X(GetSystemTimes), TT_X(GetProcessTimes),
-    TT_X(GetThreadTimes), TT_X(SetThreadExecutionState),
+    TT_X(GetThreadTimes), TT_X(SetThreadExecutionState), TT_X(GetProcessIoCounters), TT_X(GetFirmwareType),
     TT_X(GetACP), TT_X(GetOEMCP), TT_X(GetConsoleCP), TT_X(GetConsoleOutputCP), TT_X(SetConsoleCP), TT_X(SetConsoleOutputCP),
     TT_X(IsValidCodePage), TT_X(GetCPInfo), TT_X(IsDBCSLeadByte), TT_X(IsDBCSLeadByteEx),
     TT_X(MultiByteToWideChar), TT_X(WideCharToMultiByte),

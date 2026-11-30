@@ -532,9 +532,237 @@ static DWORD WINAPI period_toggler(void *p)   /* timeBeginPeriod/timeEndPeriod a
     return 0;
 }
 
+
+/* ---- calendars, format enumeration, language groups (src/nls.cpp) ---- */
+static int cal_calls; static WCHAR cal_seen[4][64]; static CALID cal_ids[4];
+static BOOL CALLBACK cal_proc(LPWSTR s) { if (cal_calls < 4) lstrcpynW(cal_seen[cal_calls], s, 64); cal_calls++; return TRUE; }
+static BOOL CALLBACK cal_proc_ex(LPWSTR s, CALID id) { if (cal_calls < 4) { lstrcpynW(cal_seen[cal_calls], s, 64); cal_ids[cal_calls] = id; } cal_calls++; return TRUE; }
+static BOOL CALLBACK cal_proc_exex(LPWSTR s, CALID id, LPWSTR r, LPARAM lp) { (void)r; if (lp == 77) return cal_proc_ex(s, id); return FALSE; }
+static char cal_seen_a[64];
+static BOOL CALLBACK cal_proc_a(LPSTR s) { lstrcpynA(cal_seen_a, s, 64); cal_calls++; return TRUE; }
+static int fmt_calls; static WCHAR fmt_seen[64]; static char fmt_seen_a[64];
+static BOOL CALLBACK fmt_proc(LPWSTR s) { if (!fmt_calls) lstrcpynW(fmt_seen, s, 64); fmt_calls++; return TRUE; }
+static BOOL CALLBACK fmt_proc_a(LPSTR s) { if (!fmt_calls) lstrcpynA(fmt_seen_a, s, 64); fmt_calls++; return TRUE; }
+static BOOL CALLBACK fmt_proc_exex(LPWSTR s, CALID id, LPARAM lp) { if (lp == 5 && id == CAL_GREGORIAN && !fmt_calls) lstrcpynW(fmt_seen, s, 64); fmt_calls++; return TRUE; }
+static BOOL CALLBACK tfmt_proc_ex(LPWSTR s, LPARAM lp) { if (lp == 6 && !fmt_calls) lstrcpynW(fmt_seen, s, 64); fmt_calls++; return TRUE; }
+static int lgrp_calls; static WCHAR lgrp_first[64];
+static BOOL CALLBACK lgrp_proc(LGRPID id, LPWSTR num, LPWSTR name, DWORD flags, LONG_PTR lp)
+{
+    if (id == 1 && !wcscmp(num, L"1") && flags == LGRPID_INSTALLED && lp == 9) lstrcpynW(lgrp_first, name, 64);
+    return ++lgrp_calls < 100;
+}
+static void test_calendars(void)
+{
+    WCHAR b[128]; char a[128]; DWORD v = 0;
+    /* GetCalendarInfoW */
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SDAYNAME1, b, 128, NULL) == 7 && !wcscmp(b, L"Monday"));
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SDAYNAME7, b, 128, NULL) && !wcscmp(b, L"Sunday"));
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SABBREVMONTHNAME12, b, 128, NULL) && !wcscmp(b, L"Dec"));
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SMONTHNAME1, b, 128, NULL) && !wcscmp(b, L"January"));
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SMONTHNAME13, b, 128, NULL) == 1 && !b[0]);
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SCALNAME, b, 128, NULL) && !wcscmp(b, L"Gregorian Calendar"));
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SERASTRING, b, 128, NULL) && !wcscmp(b, L"A.D."));
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SABBREVERASTRING, b, 128, NULL) && !wcscmp(b, L"AD"));
+    WCHAR sd[64]; GetLocaleInfoW(0x409, LOCALE_SSHORTDATE, sd, 64);
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SSHORTDATE, b, 128, NULL) && !wcscmp(b, sd));
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_ICALINTVALUE, b, 128, NULL) == 2 && !wcscmp(b, L"1"));
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_ICALINTVALUE | CAL_RETURN_NUMBER, NULL, 0, &v) == 2 && v == 1);
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_ITWODIGITYEARMAX | CAL_RETURN_NUMBER, NULL, 0, &v) == 2 && v == 2049);
+    CHECK(GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SDAYNAME1, NULL, 0, NULL) == 7);       /* size query */
+    CHECK(GetCalendarInfoW(0x407, CAL_GREGORIAN, CAL_SDAYNAME1, b, 128, NULL) && !wcscmp(b, L"Montag"));
+    CHECK(GetCalendarInfoW(0x407, CAL_GREGORIAN_US, CAL_SDAYNAME1, b, 128, NULL) && !wcscmp(b, L"Monday"));   /* English names */
+    SetLastError(0xdead);
+    CHECK(!GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SDAYNAME1, b, 3, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0xdead);
+    CHECK(!GetCalendarInfoW(0x409, 99, CAL_SDAYNAME1, b, 128, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!GetCalendarInfoW(0x409, CAL_GREGORIAN, 0x7F, b, 128, NULL) && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdead);
+    CHECK(!GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_SDAYNAME1 | CAL_RETURN_NUMBER, NULL, 0, &v) && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdead);
+    CHECK(!GetCalendarInfoW(0x409, CAL_GREGORIAN, CAL_ICALINTVALUE | CAL_RETURN_NUMBER, b, 128, &v) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!GetCalendarInfoW(0xFFFF, CAL_GREGORIAN, CAL_SDAYNAME1, b, 128, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* GetCalendarInfoA / Ex */
+    CHECK(GetCalendarInfoA(0x409, CAL_GREGORIAN, CAL_SDAYNAME2, a, 128, NULL) == 8 && !strcmp(a, "Tuesday"));
+    CHECK(GetCalendarInfoA(0x409, CAL_GREGORIAN, CAL_ITWODIGITYEARMAX | CAL_RETURN_NUMBER, NULL, 0, &v) == 4 && v == 2049);
+    SetLastError(0xdead);
+    CHECK(!GetCalendarInfoA(0x409, CAL_GREGORIAN, CAL_SDAYNAME2, a, 4, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(GetCalendarInfoEx(L"en-US", CAL_GREGORIAN, NULL, CAL_SMONTHNAME2, b, 128, NULL) && !wcscmp(b, L"February"));
+    CHECK(GetCalendarInfoEx(LOCALE_NAME_USER_DEFAULT, CAL_GREGORIAN, NULL, CAL_SMONTHNAME3, b, 128, NULL) && !wcscmp(b, L"March"));
+    SetLastError(0xdead);
+    CHECK(!GetCalendarInfoEx(L"xx-INVALID", CAL_GREGORIAN, NULL, CAL_SMONTHNAME2, b, 128, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* EnumCalendarInfo*: en-US offers Gregorian and Gregorian US English */
+    cal_calls = 0;
+    CHECK(EnumCalendarInfoW(cal_proc, 0x409, ENUM_ALL_CALENDARS, CAL_ICALINTVALUE) && cal_calls == 2 && !wcscmp(cal_seen[0], L"1") && !wcscmp(cal_seen[1], L"2"));
+    cal_calls = 0;
+    CHECK(EnumCalendarInfoW(cal_proc, 0x407, ENUM_ALL_CALENDARS, CAL_SDAYNAME1) && cal_calls == 1 && !wcscmp(cal_seen[0], L"Montag"));
+    cal_calls = 0;
+    CHECK(EnumCalendarInfoExW(cal_proc_ex, 0x409, CAL_GREGORIAN, CAL_SMONTHNAME4) && cal_calls == 1 && cal_ids[0] == CAL_GREGORIAN && !wcscmp(cal_seen[0], L"April"));
+    cal_calls = 0;
+    CHECK(EnumCalendarInfoExEx(cal_proc_exex, L"en-US", ENUM_ALL_CALENDARS, NULL, CAL_SCALNAME, 77) && cal_calls == 2 && cal_ids[1] == CAL_GREGORIAN_US);
+    cal_calls = 0;
+    CHECK(EnumCalendarInfoA(cal_proc_a, 0x409, CAL_GREGORIAN, CAL_SDAYNAME3) && cal_calls == 1 && !strcmp(cal_seen_a, "Wednesday"));
+    SetLastError(0xdead);
+    CHECK(!EnumCalendarInfoW(NULL, 0x409, CAL_GREGORIAN, CAL_SDAYNAME1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!EnumCalendarInfoW(cal_proc, 0x409, 42, CAL_SDAYNAME1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!EnumCalendarInfoW(cal_proc, 0x409, CAL_GREGORIAN, 0x7F) && GetLastError() == ERROR_INVALID_FLAGS);
+
+    /* EnumDateFormats* / EnumTimeFormats*: the locale's own format comes first */
+    fmt_calls = 0;
+    CHECK(EnumDateFormatsW(fmt_proc, 0x409, DATE_SHORTDATE) && fmt_calls >= 1 && !wcscmp(fmt_seen, sd));
+    WCHAR ld[64]; GetLocaleInfoW(0x409, LOCALE_SLONGDATE, ld, 64);
+    fmt_calls = 0;
+    CHECK(EnumDateFormatsExEx(fmt_proc_exex, L"en-US", DATE_LONGDATE, 5) && fmt_calls >= 1 && !wcscmp(fmt_seen, ld));
+    fmt_calls = 0;
+    CHECK(EnumDateFormatsA(fmt_proc_a, 0x409, DATE_YEARMONTH) && fmt_calls >= 1 && !strcmp(fmt_seen_a, "MMMM yyyy"));
+    SetLastError(0xdead);
+    CHECK(!EnumDateFormatsW(fmt_proc, 0x409, 4) && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdead);
+    CHECK(!EnumDateFormatsW(NULL, 0x409, DATE_SHORTDATE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    WCHAR st[64]; GetLocaleInfoW(0x409, LOCALE_SSHORTTIME, st, 64);
+    fmt_calls = 0;
+    CHECK(EnumTimeFormatsW(fmt_proc, 0x409, TIME_NOSECONDS) && fmt_calls >= 1 && !wcscmp(fmt_seen, st));
+    WCHAR lt[64]; GetLocaleInfoW(0x409, LOCALE_STIMEFORMAT, lt, 64);
+    fmt_calls = 0;
+    CHECK(EnumTimeFormatsEx(tfmt_proc_ex, L"en-US", 0, 6) && fmt_calls >= 1 && !wcscmp(fmt_seen, lt));
+    SetLastError(0xdead);
+    CHECK(!EnumTimeFormatsW(fmt_proc, 0x409, 1) && GetLastError() == ERROR_INVALID_FLAGS);
+    SetLastError(0xdead);
+    CHECK(!EnumTimeFormatsEx(tfmt_proc_ex, L"xx-INVALID", 0, 6) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* language groups */
+    CHECK(IsValidLanguageGroup(LGRPID_WESTERN_EUROPE, LGRPID_INSTALLED) && IsValidLanguageGroup(LGRPID_ARMENIAN, LGRPID_SUPPORTED));
+    CHECK(!IsValidLanguageGroup(18, LGRPID_INSTALLED) && !IsValidLanguageGroup(0, LGRPID_INSTALLED) && !IsValidLanguageGroup(1, 0));
+    lgrp_calls = 0;
+    CHECK(EnumSystemLanguageGroupsW(lgrp_proc, LGRPID_INSTALLED, 9) && lgrp_calls == 17 && !wcscmp(lgrp_first, L"Western Europe and United States"));
+    SetLastError(0xdead);
+    CHECK(!EnumSystemLanguageGroupsW(NULL, LGRPID_INSTALLED, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!EnumSystemLanguageGroupsW(lgrp_proc, 7, 0) && GetLastError() == ERROR_INVALID_FLAGS);
+}
+
+/* ---- time zones: runs as "kernelext.exe tz" with TZ=Europe/Berlin ---- */
+static volatile LONG tz_bad;
+static DWORD WINAPI tz_thread(void *p)
+{
+    (void)p;
+    for (int i = 0; i < 200; i++) {
+        TIME_ZONE_INFORMATION a, b;
+        if (!GetTimeZoneInformationForYear((USHORT)(2000 + i % 3), NULL, &a) || a.Bias != -60) InterlockedIncrement(&tz_bad);
+        GetTimeZoneInformation(&b);
+        if (b.Bias != -60 || b.DaylightDate.wMonth != 3) InterlockedIncrement(&tz_bad);
+    }
+    return 0;
+}
+static void test_time_zone_berlin(void)
+{
+    {   /* the rules are cached per year: alternating years and threads see the same answers */
+        HANDLE th[4];
+        for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, tz_thread, NULL, 0, NULL);
+        WaitForMultipleObjects(4, th, TRUE, 20000);
+        for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+        CHECK(tz_bad == 0);
+        TIME_ZONE_INFORMATION a, b;
+        CHECK(GetTimeZoneInformationForYear(1975, NULL, &a) && a.DaylightDate.wMonth == 0);
+        CHECK(GetTimeZoneInformationForYear(2024, NULL, &b) && b.DaylightDate.wMonth == 3);
+        CHECK(GetTimeZoneInformationForYear(1975, NULL, &a) && a.DaylightDate.wMonth == 0);
+    }
+    TIME_ZONE_INFORMATION tz;
+    DWORD r = GetTimeZoneInformation(&tz);
+    CHECK(r == TIME_ZONE_ID_STANDARD || r == TIME_ZONE_ID_DAYLIGHT);
+    CHECK(tz.Bias == -60 && tz.StandardBias == 0 && tz.DaylightBias == -60);
+    CHECK(!wcscmp(tz.StandardName, L"W. Europe Standard Time") && !wcscmp(tz.DaylightName, L"W. Europe Daylight Time"));
+    /* last Sunday of March 02:00 -> last Sunday of October 03:00 */
+    CHECK(tz.DaylightDate.wYear == 0 && tz.DaylightDate.wMonth == 3 && tz.DaylightDate.wDay == 5 && tz.DaylightDate.wDayOfWeek == 0 && tz.DaylightDate.wHour == 2);
+    CHECK(tz.StandardDate.wYear == 0 && tz.StandardDate.wMonth == 10 && tz.StandardDate.wDay == 5 && tz.StandardDate.wDayOfWeek == 0 && tz.StandardDate.wHour == 3);
+    DYNAMIC_TIME_ZONE_INFORMATION dtz;
+    CHECK(GetDynamicTimeZoneInformation(&dtz) == r && !wcscmp(dtz.TimeZoneKeyName, L"W. Europe Standard Time") && dtz.Bias == -60);
+    TIME_ZONE_INFORMATION y;
+    CHECK(GetTimeZoneInformationForYear(2024, NULL, &y) && y.Bias == -60 && y.DaylightDate.wMonth == 3 && y.StandardDate.wMonth == 10);
+    CHECK(GetTimeZoneInformationForYear(2024, &dtz, &y) && !wcscmp(y.StandardName, L"W. Europe Standard Time"));
+    CHECK(GetTimeZoneInformationForYear(1975, NULL, &y) && y.DaylightDate.wMonth == 0 && y.Bias == -60);    /* no DST in West Germany yet */
+    SetLastError(0xdead);
+    CHECK(!GetTimeZoneInformationForYear(2024, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    DWORD first = 0, last = 0;
+    CHECK(GetDynamicTimeZoneInformationEffectiveYears(&dtz, &first, &last) == ERROR_SUCCESS && first <= 2024 && last >= 2024);
+    lstrcpyW(dtz.TimeZoneKeyName, L"No Such Standard Time");
+    CHECK(GetDynamicTimeZoneInformationEffectiveYears(&dtz, &first, &last) == ERROR_FILE_NOT_FOUND);
+    /* bug: GetTimeZoneInformation had no transition dates, so a NULL zone meant "standard time all
+     * year" and summer conversions were an hour off */
+    SYSTEMTIME utc = { 2024, 7, 1, 1, 12, 0, 0, 0 }, loc;
+    CHECK(SystemTimeToTzSpecificLocalTime(NULL, &utc, &loc) && loc.wHour == 14);
+    SYSTEMTIME win = { 2024, 1, 1, 15, 12, 0, 0, 0 };
+    CHECK(SystemTimeToTzSpecificLocalTime(NULL, &win, &loc) && loc.wHour == 13);
+}
+
+/* ---- process/thread accounting, firmware, Beep, environment, resource languages ---- */
+static BOOL CALLBACK reslang_proc(HMODULE m, LPCSTR t, LPCSTR n, WORD l, LONG_PTR p)
+{
+    (void)m; (void)t;
+    if (n == MAKEINTRESOURCEA(100)) { ((WORD *)p)[0] = l; ((WORD *)p)[1]++; }
+    return TRUE;
+}
+static BOOL CALLBACK reslang_proc_w(HMODULE m, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR p) { (void)m; (void)t; (void)n; (void)l; ((WORD *)p)[1]++; return TRUE; }
+static void test_process_accounting(void)
+{
+    /* GetProcessTimes/GetThreadTimes: tests/process.c */
+    IO_COUNTERS io;
+    CHECK(GetProcessIoCounters(GetCurrentProcess(), &io) && io.ReadOperationCount > 0 && io.ReadTransferCount > 0);
+    SetLastError(0xdead);
+    CHECK(!GetProcessIoCounters((HANDLE)0x1234, &io) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    FIRMWARE_TYPE ft = FirmwareTypeUnknown;
+    CHECK(GetFirmwareType(&ft) && (ft == FirmwareTypeBios || ft == FirmwareTypeUefi));
+    SetLastError(0xdead);
+    CHECK(!GetFirmwareType(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* Beep: synchronous, 37..32767 Hz */
+    DWORD t0 = GetTickCount();
+    CHECK(Beep(440, 60));
+    CHECK(GetTickCount() - t0 >= 50);
+    SetLastError(0xdead);
+    CHECK(!Beep(36, 10) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!Beep(32768, 10) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* GetEnvironmentStrings: the undecorated export is the ANSI block (GIMP and Steam import it) */
+    char *(WINAPI *ges)(void) = (char *(WINAPI *)(void))GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetEnvironmentStrings");
+    CHECK(ges != NULL);
+    if (ges) {
+        SetEnvironmentVariableA("TT_SWEEP_ENV", "value1");
+        char *env = ges(); int found = 0;
+        for (char *s = env; *s; s += strlen(s) + 1) if (!strcmp(s, "TT_SWEEP_ENV=value1")) found = 1;
+        CHECK(found);
+        CHECK(FreeEnvironmentStringsA(env));
+    }
+
+    /* EnumResourceLanguagesA / ExA / ExW on a module loaded as a data file */
+    HMODULE dlg = LoadLibraryExA("dialog.exe", NULL, LOAD_LIBRARY_AS_DATAFILE);
+    CHECK(dlg != NULL);
+    if (dlg) {
+        WORD st[2] = { 0, 0 };
+        CHECK(EnumResourceLanguagesA(dlg, (LPCSTR)RT_DIALOG, MAKEINTRESOURCEA(100), reslang_proc, (LONG_PTR)st) && st[1] == 1);
+        WORD lang = st[0]; st[1] = 0;
+        CHECK(EnumResourceLanguagesExA(dlg, (LPCSTR)RT_DIALOG, MAKEINTRESOURCEA(100), reslang_proc, (LONG_PTR)st, RESOURCE_ENUM_LN, lang) && st[1] == 1);
+        st[1] = 0;
+        CHECK(EnumResourceLanguagesExA(dlg, (LPCSTR)RT_DIALOG, MAKEINTRESOURCEA(100), reslang_proc, (LONG_PTR)st, RESOURCE_ENUM_LN, (WORD)(lang ^ 0x400)) && st[1] == 0);
+        st[1] = 0;
+        CHECK(EnumResourceLanguagesExW(dlg, (LPCWSTR)RT_DIALOG, MAKEINTRESOURCEW(100), reslang_proc_w, (LONG_PTR)st, RESOURCE_ENUM_MUI, 0) && st[1] == 0);
+        CHECK(EnumResourceLanguagesExW(dlg, (LPCWSTR)RT_DIALOG, MAKEINTRESOURCEW(100), reslang_proc_w, (LONG_PTR)st, 0, 0) && st[1] == 1);
+        SetLastError(0xdead);
+        CHECK(!EnumResourceLanguagesExW(dlg, (LPCWSTR)RT_DIALOG, MAKEINTRESOURCEW(100), reslang_proc_w, (LONG_PTR)st, 0x100, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdead);
+        CHECK(!EnumResourceLanguagesA(dlg, (LPCSTR)RT_DIALOG, MAKEINTRESOURCEA(555), reslang_proc, (LONG_PTR)st) && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND);
+        FreeLibrary(dlg);
+    }
+}
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
     /* one process heap: CRT, HeapAlloc, LocalAlloc and CoTaskMemAlloc memory can be mixed */
     void *p = HeapAlloc(GetProcessHeap(), 0, 100); free(p);
     p = malloc(77); CHECK(HeapSize(GetProcessHeap(), 0, p) == 77 && _msize(p) == 77); CHECK(HeapFree(GetProcessHeap(), 0, p));
@@ -1085,6 +1313,8 @@ int main(int argc, char **argv)
     CHECK(SetHandleCount(20) == 20 && SetHandleCount(255) == 255);
     test_nls();
     test_binary_type();
+    test_calendars();
+    test_process_accounting();
 
     if (!fails) printf("KERNELEXT OK\n");
     return fails;

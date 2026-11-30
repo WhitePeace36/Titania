@@ -1550,7 +1550,7 @@ TT_EXPORTS("kernel32", process,
     TT_X(SwitchToThread), TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process),
     TT_X(ExitProcess), TT_X(TerminateProcess), TT_X(TerminateThread),
     TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA), TT_X(SetEnvironmentVariableW),
-    TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW), TT_X(FreeEnvironmentStringsA), TT_X(FreeEnvironmentStringsW),
+    TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW), { "GetEnvironmentStrings", (void *)tt_GetEnvironmentStringsA }, TT_X(FreeEnvironmentStringsA), TT_X(FreeEnvironmentStringsW),
     TT_X(ExpandEnvironmentStringsA), TT_X(ExpandEnvironmentStringsW),
     TT_X(GetCommandLineA), TT_X(GetCommandLineW), TT_X(GetStartupInfoA), TT_X(GetStartupInfoW))
 

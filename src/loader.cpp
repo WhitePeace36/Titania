@@ -2146,6 +2146,36 @@ static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s
 static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p) { enum_a_ctx c = { fn, p }; return tt_EnumResourceTypesW(h, types_a_thunk, (LONG_PTR)&c); }
 static WINAPI BOOL tt_EnumResourceNamesA(HMODULE h, LPCSTR type, void *fn, LONG_PTR p)
 { enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type); BOOL r = tt_EnumResourceNamesW(h, t, names_a_thunk, (LONG_PTR)&c); res_id_w_free(type, t); return r; }
+/* the Ex variants: flags RESOURCE_ENUM_LN (1) / RESOURCE_ENUM_MUI (2) / RESOURCE_ENUM_VALIDATE (8),
+ * a language filter (0 = every language); builtin modules have no MUI satellites, so a MUI-only
+ * enumeration finds nothing */
+static bool res_enum_ln(DWORD flags) { return !flags || (flags & 1); }
+static WINAPI BOOL tt_EnumResourceLanguagesExW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p, DWORD flags, WORD lang)
+{
+    if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!res_enum_ln(flags)) return TRUE;
+    if (!lang) return tt_EnumResourceLanguagesW(h, type, name, fn, p);
+    struct C { enum_langs_w fn; LONG_PTR p; WORD lang; } c = { fn, p, lang };
+    return tt_EnumResourceLanguagesW(h, type, name, fn ? (enum_langs_w)[](HMODULE m, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR x) WINAPI -> BOOL {
+        C *c = (C *)x; return l == c->lang ? c->fn(m, t, n, l, c->p) : TRUE; } : nullptr, (LONG_PTR)&c);
+}
+static WINAPI BOOL langs_a_thunk(HMODULE h, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR p)
+{
+    enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t), *na = res_id_a(n);
+    BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, WORD, LONG_PTR))c->fn)(h, ta, na, l, c->p);
+    res_id_a_free(t, ta); res_id_a_free(n, na); return r;
+}
+static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p, DWORD flags, WORD lang)
+{
+    enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type), *n = res_id_w(name);
+    BOOL r = tt_EnumResourceLanguagesExW(h, t, n, fn ? langs_a_thunk : nullptr, (LONG_PTR)&c, flags, lang);
+    DWORD e = tt_get_last_error();
+    res_id_w_free(type, t); res_id_w_free(name, n);
+    tt_set_last_error(e);
+    return r;
+}
+static WINAPI BOOL tt_EnumResourceLanguagesA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p)
+{ return tt_EnumResourceLanguagesExA(h, type, name, fn, p, 0, 0); }
 static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
 static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res) { (void)h; return res ? ((RES_DATA *)res)->Size : 0; }
 static WINAPI BOOL tt_FreeResource(HANDLE h) { (void)h; return FALSE; }
@@ -2157,7 +2187,7 @@ TT_EXPORTS("kernel32", loader,
     TT_X(GetProcAddress), TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA), TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls),
     TT_X(RtlPcToFileHeader), TT_X(RtlImageNtHeader),
     TT_X(FindResourceA), TT_X(FindResourceW), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource),
-    TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA), TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW),
+    TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA), TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW), TT_X(EnumResourceLanguagesExA),
     TT_X(SizeofResource), TT_X(FreeResource))
 
 TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll))

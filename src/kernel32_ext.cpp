@@ -1657,3 +1657,50 @@ static WINAPI BOOL tt_GetBinaryTypeA(const char *name, DWORD *type)
     return r;
 }
 TT_EXPORTS("kernel32", kernel32_binarytype, TT_X(GetBinaryTypeW), TT_X(GetBinaryTypeA), { "GetBinaryType", (void *)tt_GetBinaryTypeA })
+
+/* Beep: a square-ish sine tone of freq Hz through the default wave output, synchronous like the
+ * Windows beep device (the call returns after duration ms); without an audio device it only waits.
+ * Frequencies outside 37..32767 Hz fail with ERROR_INVALID_PARAMETER. */
+namespace {
+struct WAVEFORMATEX_ { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
+struct WAVEHDR_ { char *lpData; DWORD dwBufferLength, dwBytesRecorded; DWORD_PTR dwUser; DWORD dwFlags, dwLoops; WAVEHDR_ *lpNext; DWORD_PTR reserved; };
+}
+static WINAPI BOOL tt_Beep(DWORD freq, DWORD duration)
+{
+    if (freq < 0x25 || freq > 0x7FFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    typedef UINT (WINAPI *open_t)(HANDLE *, UINT, const WAVEFORMATEX_ *, DWORD_PTR, DWORD_PTR, DWORD);
+    typedef UINT (WINAPI *hdr_t)(HANDLE, WAVEHDR_ *, UINT);
+    typedef UINT (WINAPI *h_t)(HANDLE);
+    open_t wopen = (open_t)tt_builtin_lookup("winmm", "waveOutOpen");
+    hdr_t prep = (hdr_t)tt_builtin_lookup("winmm", "waveOutPrepareHeader"), write = (hdr_t)tt_builtin_lookup("winmm", "waveOutWrite"),
+          unprep = (hdr_t)tt_builtin_lookup("winmm", "waveOutUnprepareHeader");
+    h_t reset = (h_t)tt_builtin_lookup("winmm", "waveOutReset"), wclose = (h_t)tt_builtin_lookup("winmm", "waveOutClose");
+    const DWORD rate = 44100;
+    uint64_t frames = (uint64_t)rate * duration / 1000;
+    HANDLE wo = nullptr;
+    WAVEFORMATEX_ fmt = { 1, 1, rate, rate * 2, 2, 16, 0 };
+    std::vector<int16_t> pcm;
+    WAVEHDR_ hdr = {};
+    bool playing = false;
+    if (frames && frames < (uint64_t)rate * 60 && wopen && wopen(&wo, 0xFFFFFFFF /* WAVE_MAPPER */, &fmt, 0, 0, 0) == 0) {
+        pcm.resize(frames);
+        double ph = 0, step = 2 * 3.14159265358979 * freq / rate;
+        for (uint64_t i = 0; i < frames; i++, ph += step) {
+            double v = __builtin_sin(ph);
+            uint64_t edge = frames - i < 220 ? frames - i : i < 220 ? i : 220;      /* 5 ms ramps: no clicks */
+            pcm[i] = (int16_t)(v * 9000 * (double)edge / 220);
+        }
+        hdr.lpData = (char *)pcm.data(); hdr.dwBufferLength = (DWORD)(frames * 2);
+        playing = prep(wo, &hdr, sizeof hdr) == 0 && write(wo, &hdr, sizeof hdr) == 0;
+    }
+    struct timespec ts = { (time_t)(duration / 1000), (long)(duration % 1000) * 1000000 };
+    while (nanosleep(&ts, &ts) && errno == EINTR) {}
+    if (wo) {
+        if (playing) { for (int i = 0; i < 50 && !(hdr.dwFlags & 1 /* WHDR_DONE */); i++) { struct timespec s = { 0, 2000000 }; nanosleep(&s, nullptr); } }
+        reset(wo);
+        if (playing) unprep(wo, &hdr, sizeof hdr);
+        wclose(wo);
+    }
+    return TRUE;
+}
+TT_EXPORTS("kernel32", kernel32_beep, TT_X(Beep))
