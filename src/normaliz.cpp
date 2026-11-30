@@ -217,16 +217,33 @@ static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR 
 /* FoldStringW: MAP_FOLDCZONE (compatibility-zone characters to their standard forms), MAP_PRECOMPOSED /
  * MAP_COMPOSITE (NFC / NFD), MAP_FOLDDIGITS (any decimal digit to ASCII), MAP_EXPAND_LIGATURES */
 #define ERROR_INVALID_FLAGS_ 1004
-static int digit_value(WCHAR c)
+/* MAP_FOLDDIGITS: the characters Windows folds to an ASCII digit -- decimal digits of every script,
+ * superscripts and subscripts, circled, parenthesized and full-stop digits, some numerals -- and no
+ * others (not Roman numerals or ideographic annotation marks). Ranges: first code point, first and last
+ * digit value (as Windows 10/11 report them). Bug: a short list of scripts, BMP only. */
+static const struct { uint32_t ch; uint8_t first, last; } fold_digits[] = {
+    { 0x0030, 0, 9 }, { 0x00b2, 2, 3 }, { 0x00b9, 1, 1 }, { 0x0660, 0, 9 }, { 0x06f0, 0, 9 }, { 0x07c0, 0, 9 },
+    { 0x0966, 0, 9 }, { 0x09e6, 0, 9 }, { 0x0a66, 0, 9 }, { 0x0ae6, 0, 9 }, { 0x0b66, 0, 9 }, { 0x0be6, 0, 9 },
+    { 0x0c66, 0, 9 }, { 0x0c78, 0, 3 }, { 0x0c7c, 1, 3 }, { 0x0ce6, 0, 9 }, { 0x0d66, 0, 9 }, { 0x0de6, 0, 9 },
+    { 0x0e50, 0, 9 }, { 0x0ed0, 0, 9 }, { 0x0f20, 0, 9 }, { 0x1040, 0, 9 }, { 0x1090, 0, 9 }, { 0x1369, 1, 9 },
+    { 0x17e0, 0, 9 }, { 0x1810, 0, 9 }, { 0x1946, 0, 9 }, { 0x19d0, 0, 9 }, { 0x19da, 1, 1 }, { 0x1a80, 0, 9 },
+    { 0x1a90, 0, 9 }, { 0x1b50, 0, 9 }, { 0x1bb0, 0, 9 }, { 0x1c40, 0, 9 }, { 0x1c50, 0, 9 }, { 0x2070, 0, 0 },
+    { 0x2074, 4, 9 }, { 0x2080, 0, 9 }, { 0x2460, 1, 9 }, { 0x2474, 1, 9 }, { 0x2488, 1, 9 }, { 0x24ea, 0, 0 },
+    { 0x24f5, 1, 9 }, { 0x24ff, 0, 0 }, { 0x2776, 1, 9 }, { 0x2780, 1, 9 }, { 0x278a, 1, 9 }, { 0x3007, 0, 0 },
+    { 0x3021, 1, 9 }, { 0xa620, 0, 9 }, { 0xa8d0, 0, 9 }, { 0xa8e0, 0, 9 }, { 0xa900, 0, 9 }, { 0xa9d0, 0, 9 },
+    { 0xa9f0, 0, 9 }, { 0xaa50, 0, 9 }, { 0xabf0, 0, 9 }, { 0xff10, 0, 9 }, { 0x10107, 1, 9 }, { 0x10320, 1, 1 },
+    { 0x10321, 5, 5 }, { 0x104a0, 0, 9 }, { 0x10a40, 1, 4 }, { 0x10d30, 0, 9 }, { 0x10d40, 0, 9 }, { 0x10e60, 1, 9 },
+    { 0x11052, 1, 9 }, { 0x11066, 0, 9 }, { 0x110f0, 0, 9 }, { 0x11136, 0, 9 }, { 0x111d0, 0, 9 }, { 0x112f0, 0, 9 },
+    { 0x11450, 0, 9 }, { 0x114d0, 0, 9 }, { 0x11650, 0, 9 }, { 0x116c0, 0, 9 }, { 0x116d0, 0, 9 }, { 0x116da, 0, 9 },
+    { 0x11730, 0, 9 }, { 0x118e0, 0, 9 }, { 0x11950, 0, 9 }, { 0x11bf0, 0, 9 }, { 0x11c50, 0, 9 }, { 0x11d50, 0, 9 },
+    { 0x11da0, 0, 9 }, { 0x11de0, 0, 9 }, { 0x11f50, 0, 9 }, { 0x16130, 0, 9 }, { 0x16a60, 0, 9 }, { 0x16ac0, 0, 9 },
+    { 0x16b50, 0, 9 }, { 0x16d70, 0, 9 }, { 0x1ccf0, 0, 9 }, { 0x1d7ce, 0, 9 }, { 0x1d7d8, 0, 9 }, { 0x1d7e2, 0, 9 },
+    { 0x1d7ec, 0, 9 }, { 0x1d7f6, 0, 9 }, { 0x1e140, 0, 9 }, { 0x1e2f0, 0, 9 }, { 0x1e4f0, 0, 9 }, { 0x1e5f1, 0, 9 },
+    { 0x1e950, 0, 9 }, { 0x1f100, 0, 0 }, { 0x1f101, 0, 9 }, { 0x1fbf0, 0, 9 }
+};
+static int digit_value(uint32_t c)
 {
-    static const WCHAR zeros[] = { 0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0DE6,
-                                   0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0xA620, 0xA8D0, 0xA900, 0xAA50, 0xFF10 };
-    for (WCHAR z : zeros) if (c >= z && c <= z + 9) return c - z;
-    if (c == 0x00B9) return 1;                                      /* superscripts and subscripts */
-    if (c == 0x00B2 || c == 0x00B3) return c - 0x00B0;
-    if (c >= 0x2070 && c <= 0x2079 && c != 0x2071 && c != 0x2072 && c != 0x2073) return c - 0x2070;
-    if (c >= 0x2080 && c <= 0x2089) return c - 0x2080;
-    if (c >= 0x2460 && c <= 0x2468) return c - 0x2460 + 1;          /* circled 1-9 */
+    for (const auto &r : fold_digits) if (c >= r.ch && c <= r.ch + (uint32_t)(r.last - r.first)) return r.first + (int)(c - r.ch);
     return -1;
 }
 static bool normalize_into(int form, const std::u16string &in, std::u16string &out)
@@ -257,20 +274,35 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
         }
         s.swap(t);
     }
-    if (flags & 0x2000) {                                           /* ligatures */
+    if (flags & 0x2000) {                                           /* ligatures: Windows' table (bug: a few, and th, DZ, AE-macron, Hebrew missing) */
+        static const struct { char16_t c; const char16_t *to; } lig[] = {
+            { 0x00C6, u"AE" }, { 0x00DE, u"TH" }, { 0x00DF, u"ss" }, { 0x00E6, u"ae" }, { 0x00FE, u"th" }, { 0x0132, u"IJ" },
+            { 0x0133, u"ij" }, { 0x0152, u"OE" }, { 0x0153, u"oe" }, { 0x01C4, u"D\u017D" }, { 0x01C5, u"D\u017E" }, { 0x01C6, u"d\u017E" },
+            { 0x01C7, u"LJ" }, { 0x01C8, u"Lj" }, { 0x01C9, u"lj" }, { 0x01CA, u"NJ" }, { 0x01CB, u"Nj" }, { 0x01CC, u"nj" },
+            { 0x01E2, u"\u0100\u0112" }, { 0x01E3, u"\u0101\u0113" }, { 0x01F1, u"DZ" }, { 0x01F2, u"Dz" }, { 0x01F3, u"dz" },
+            { 0x01FC, u"\u00C1\u00C9" }, { 0x01FD, u"\u00E1\u00E9" }, { 0x05F0, u"\u05D5\u05D5" }, { 0x05F1, u"\u05D5\u05D9" },
+            { 0x05F2, u"\u05D9\u05D9" }, { 0xFB00, u"ff" }, { 0xFB01, u"fi" }, { 0xFB02, u"fl" }, { 0xFB03, u"ffi" }, { 0xFB04, u"ffl" },
+            { 0xFB05, u"\u017Ft" }, { 0xFB06, u"st" },
+        };
         t.clear();
         for (char16_t c : s) {
-            switch (c) {
-            case 0x00C6: t += u"AE"; break; case 0x00E6: t += u"ae"; break; case 0x0152: t += u"OE"; break; case 0x0153: t += u"oe"; break;
-            case 0x0132: t += u"IJ"; break; case 0x0133: t += u"ij"; break; case 0x00DF: t += u"ss"; break;
-            default:
-                if (c >= 0xFB00 && c <= 0xFB06) { std::u16string one(1, c), r; if (normalize_into(6, one, r)) t += r; else t += c; }
-                else t += c;
-            }
+            const char16_t *to = nullptr;
+            for (const auto &l : lig) if (l.c == c) { to = l.to; break; }
+            if (to) t += to; else t += c;
         }
         s.swap(t);
     }
-    if (flags & 0x80) for (char16_t &c : s) { int d = digit_value(c); if (d >= 0) c = (char16_t)('0' + d); }
+    if (flags & 0x80) {                                             /* by code point: supplementary digits too */
+        t.clear();
+        for (size_t i = 0; i < s.size(); i++) {
+            uint32_t c = s[i]; size_t units = 1;
+            if (c >= 0xD800 && c < 0xDC00 && i + 1 < s.size() && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (s[i + 1] - 0xDC00); units = 2; }
+            int d = digit_value(c);
+            if (d >= 0) t += (char16_t)('0' + d); else t.append(s, i, units);
+            i += units - 1;
+        }
+        s.swap(t);
+    }
     if (flags & (0x20 | 0x40)) {
         if (!normalize_into((flags & 0x20) ? 1 : 2, s, t)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
         s.swap(t);

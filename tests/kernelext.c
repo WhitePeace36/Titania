@@ -1213,6 +1213,12 @@ int main(int argc, char **argv)
         CHECK(FoldStringW(MAP_FOLDDIGITS, L"\x0663\x0664x\xFF15", -1, fo, 16) == 5 && !wcscmp(fo, L"34x5"));
         CHECK(FoldStringW(MAP_FOLDCZONE, L"\xFF21\xFF42", 2, fo, 16) == 2 && fo[0] == 'A' && fo[1] == 'b');   /* fullwidth forms */
         CHECK(FoldStringW(MAP_EXPAND_LIGATURES, L"\xFB01x\x00C6", -1, fo, 16) == 6 && !wcscmp(fo, L"fixAE"));
+        /* bugs (Wine's locale test, Windows-verified): Windows' whole digit set, by code point (Ethiopic,
+         * circled, Hangzhou, mathematical digits in surrogate pairs), but not Roman numerals; its ligature
+         * table (thorn, DZ with caron, Hebrew yiddish pairs) */
+        CHECK(FoldStringW(MAP_FOLDDIGITS, L"\x1369\x2474\x3021\xD835\xDFCE\x2160", -1, fo, 16) == 6 && !wcscmp(fo, L"1110\x2160"));
+        CHECK(FoldStringW(MAP_FOLDDIGITS, L"\xD835\xDFCF", 2, fo, 16) == 1 && fo[0] == '1');
+        CHECK(FoldStringW(MAP_EXPAND_LIGATURES, L"\x00FE\x01C4\x05F2", -1, fo, 16) == 7 && !wcscmp(fo, L"thD\x017D\x05D9\x05D9"));
         CHECK(FoldStringW(MAP_COMPOSITE, L"\x00E9", 1, fo, 16) == 2 && fo[0] == 'e' && fo[1] == 0x0301);
         CHECK(FoldStringW(MAP_PRECOMPOSED, L"e\x0301", 2, fo, 16) == 1 && fo[0] == 0x00E9);
         CHECK(FoldStringW(MAP_FOLDDIGITS, L"\x0663", -1, NULL, 0) == 2);           /* size query */
