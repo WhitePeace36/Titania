@@ -509,26 +509,18 @@ static CDECL void *tt_memmove(void *d, const void *s, size_t n) { return memmove
 static CDECL void *tt_memset(void *d, int c, size_t n) { return memset(d, c, n); }
 static CDECL int tt_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static CDECL void *tt_memchr(const void *s, int c, size_t n) { return ((void*)memchr(s, c, n)); }
-static CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n) { if (n > dn) { if (d) memset(d, 0, dn); return 34; } memcpy(d, s, n); return 0; }
-static CDECL int tt_memmove_s(void *d, size_t dn, const void *s, size_t n) { if (n > dn) return 34; memmove(d, s, n); return 0; }
 static CDECL int tt__memicmp(const void *a, const void *b, size_t n) { const unsigned char *x = ((const unsigned char*)a), *y = ((const unsigned char*)b); for (size_t i = 0; i < n; i++) { int c = tolower(x[i]) - tolower(y[i]); if (c) return c; } return 0; }
 
 /* ------------------------------------------------------------------ narrow strings */
 
 static CDECL size_t tt_strlen(const char *s) { return strlen(s); }
 static CDECL size_t tt_strnlen(const char *s, size_t n) { return strnlen(s, n); }
-static CDECL int tt_strcmp(const char *a, const char *b) { return strcmp(a, b); }
-static CDECL int tt_strncmp(const char *a, const char *b, size_t n) { return strncmp(a, b, n); }
 static CDECL int tt__stricmp(const char *a, const char *b) { return strcasecmp(a, b); }
 static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { return strncasecmp(a, b, n); }
 static CDECL char *tt_strcpy(char *d, const char *s) { return strcpy(d, s); }
 static CDECL char *tt_strncpy(char *d, const char *s, size_t n) { return strncpy(d, s, n); }
 static CDECL char *tt_strcat(char *d, const char *s) { return strcat(d, s); }
 static CDECL char *tt_strncat(char *d, const char *s, size_t n) { return strncat(d, s, n); }
-static CDECL int tt_strcpy_s(char *d, size_t n, const char *s) { size_t l = strlen(s); if (!d || l >= n) { if (d && n) d[0] = 0; return 34; } memcpy(d, s, l + 1); return 0; }
-static CDECL int tt_strcat_s(char *d, size_t n, const char *s) { size_t a = strlen(d), l = strlen(s); if (a + l >= n) { d[0] = 0; return 34; } memcpy(d + a, s, l + 1); return 0; }
-static CDECL int tt_strncpy_s(char *d, size_t n, const char *s, size_t c) { size_t l = strnlen(s, c); if (c == (size_t)-1) l = strlen(s); if (l >= n) { if (n) d[0] = 0; return 34; } memcpy(d, s, l); d[l] = 0; return 0; }
-static CDECL int tt_strncat_s(char *d, size_t n, const char *s, size_t c) { size_t a = strlen(d), l = strnlen(s, c); if (a + l >= n) { d[0] = 0; return 34; } memcpy(d + a, s, l); d[a + l] = 0; return 0; }
 static CDECL char *tt_strchr(const char *s, int c) { return ((char*)strchr(s, c)); }
 static CDECL char *tt_strrchr(const char *s, int c) { return ((char*)strrchr(s, c)); }
 static CDECL char *tt_strstr(const char *s, const char *n) { return ((char*)strstr(s, n)); }
@@ -659,6 +651,93 @@ static CDECL void *tt_bsearch(const void *k, const void *b, size_t n, size_t sz,
 static size_t tt_wcslen_impl(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
 static CDECL size_t tt_crt_wcslen(const WCHAR *s) { return tt_wcslen_impl(s); }
 static CDECL size_t tt_wcsnlen(const WCHAR *s, size_t m) { size_t n = 0; while (n < m && s[n]) n++; return n; }
+/* the bounds-checked copies, as msvcrt.dll checks them: no destination or no room is an invalid
+ * parameter (EINVAL, nothing written), no source empties the destination (EINVAL), too long empties it
+ * (ERANGE), _TRUNCATE cuts and says STRUNCATE (bug: NULL pointers were dereferenced and a size of 0
+ * was ERANGE) */
+template <class C> static int sec_fail(C *d, int e) { if (d) d[0] = 0; tt_crt_invalid_parameter(); errno = e; return e; }
+template <class C> static int sec_cpy(C *d, size_t n, const C *s)
+{
+    if (!d || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!s) return sec_fail(d, EINVAL);
+    for (size_t i = 0; i < n; i++) if (!(d[i] = s[i])) return 0;
+    return sec_fail(d, ERANGE);
+}
+template <class C> static int sec_cat(C *d, size_t n, const C *s)
+{
+    if (!d || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!s) return sec_fail(d, EINVAL);
+    size_t i = 0;
+    while (i < n && d[i]) i++;
+    if (i == n) return sec_fail(d, EINVAL);   /* not terminated */
+    for (size_t j = 0; i + j < n; j++) if (!(d[i + j] = s[j])) return 0;
+    return sec_fail(d, ERANGE);
+}
+template <class C> static int sec_ncpy(C *d, size_t n, const C *s, size_t count)
+{
+    if (!count) { if (d && n) *d = 0; return 0; }
+    if (!d || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!s) return sec_fail(d, EINVAL);
+    bool trunc = count == (size_t)-1;
+    C *p = d;
+    while (n && count && *s) { *p++ = *s++; n--; count--; }
+    if (!n && trunc) { p[-1] = 0; return 80; /* STRUNCATE */ }
+    if (!n) return sec_fail(d, ERANGE);
+    *p = 0;
+    return 0;
+}
+template <class C> static int sec_ncat(C *d, size_t n, const C *s, size_t count)
+{
+    if (!d || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!count) return 0;
+    if (!s) return sec_fail(d, EINVAL);
+    size_t i = 0;
+    while (i < n && d[i]) i++;
+    if (i == n) return sec_fail(d, EINVAL);
+    for (size_t j = 0; i + j < n; j++) {
+        if (count == (size_t)-1 && i + j == n - 1) { d[i + j] = 0; return 80; }
+        if (j == count || !(d[i + j] = s[j])) { d[i + j] = 0; return 0; }
+    }
+    return sec_fail(d, ERANGE);
+}
+static CDECL int tt_strcpy_s(char *d, size_t n, const char *s) { return sec_cpy(d, n, s); }
+static CDECL int tt_strcat_s(char *d, size_t n, const char *s) { return sec_cat(d, n, s); }
+static CDECL int tt_strncpy_s(char *d, size_t n, const char *s, size_t c) { return sec_ncpy(d, n, s, c); }
+static CDECL int tt_strncat_s(char *d, size_t n, const char *s, size_t c) { return sec_ncat(d, n, s, c); }
+static CDECL int tt_wcscpy_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cpy(d, n, s); }
+static CDECL int tt_wcscat_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cat(d, n, s); }
+static CDECL int tt_wcsncpy_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncpy(d, n, s, c); }
+static CDECL int tt_wcsncat_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncat(d, n, s, c); }
+/* memcpy_s clears the destination when it refuses; memmove_s leaves it */
+static CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n)
+{
+    if (!n) return 0;
+    if (!d) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!s || n > dn) { memset(d, 0, dn); tt_crt_invalid_parameter(); errno = s ? ERANGE : EINVAL; return errno; }
+    memmove(d, s, n);
+    return 0;
+}
+static CDECL int tt_memmove_s(void *d, size_t dn, const void *s, size_t n)
+{
+    if (!n) return 0;
+    if (!d || !s) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (n > dn) { tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
+    memmove(d, s, n);
+    return 0;
+}
+/* strcmp says -1/0/1; strncmp too on x64, the byte difference in 32-bit msvcrt.dll */
+static CDECL int tt_strcmp(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
+}
+static CDECL int tt_strncmp(const char *a, const char *b, size_t n)
+{
+    if (!n) return 0;
+    while (--n && *a && *a == *b) { a++; b++; }
+    if (!TT_64) return (unsigned char)*a - (unsigned char)*b;
+    return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
+}
 static CDECL int tt_wcscmp(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return (*a > *b) - (*a < *b); }
 static CDECL int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n) { for (size_t i = 0; i < n; i++) { if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1; if (!a[i]) return 0; } return 0; }
 static CDECL int tt__wcsicmp(const WCHAR *a, const WCHAR *b) { for (;; a++, b++) { WCHAR x = (WCHAR)towlower(*a), y = (WCHAR)towlower(*b); if (x != y) return x < y ? -1 : 1; if (!x) return 0; } }
@@ -667,16 +746,14 @@ static CDECL WCHAR *tt_wcscpy(WCHAR *d, const WCHAR *s) { WCHAR *r = d; while ((
 static CDECL WCHAR *tt_wcsncpy(WCHAR *d, const WCHAR *s, size_t n) { size_t i = 0; for (; i < n && s[i]; i++) d[i] = s[i]; for (; i < n; i++) d[i] = 0; return d; }
 static CDECL WCHAR *tt_wcscat(WCHAR *d, const WCHAR *s) { tt_wcscpy(d + tt_wcslen_impl(d), s); return d; }
 static CDECL WCHAR *tt_wcsncat(WCHAR *d, const WCHAR *s, size_t n) { WCHAR *e = d + tt_wcslen_impl(d); size_t i = 0; for (; i < n && s[i]; i++) e[i] = s[i]; e[i] = 0; return d; }
-static CDECL int tt_wcscpy_s(WCHAR *d, size_t n, const WCHAR *s) { size_t l = tt_wcslen_impl(s); if (l >= n) { if (n) d[0] = 0; return 34; } memcpy(d, s, (l + 1) * 2); return 0; }
-static CDECL int tt_wcscat_s(WCHAR *d, size_t n, const WCHAR *s) { size_t a = tt_wcslen_impl(d), l = tt_wcslen_impl(s); if (a + l >= n) { d[0] = 0; return 34; } memcpy(d + a, s, (l + 1) * 2); return 0; }
-static CDECL int tt_wcsncpy_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { size_t l = tt_wcsnlen(s, c); if (l >= n) { if (n) d[0] = 0; return 34; } memcpy(d, s, l * 2); d[l] = 0; return 0; }
 static CDECL WCHAR *tt_wcschr(const WCHAR *s, WCHAR c) { for (;; s++) { if (*s == c) return (WCHAR *)s; if (!*s) return NULL; } }
 static CDECL WCHAR *tt_wcsrchr(const WCHAR *s, WCHAR c) { const WCHAR *r = NULL; for (;; s++) { if (*s == c) r = s; if (!*s) return (WCHAR *)r; } }
 static CDECL WCHAR *tt_wcsstr(const WCHAR *s, const WCHAR *n) { size_t l = tt_wcslen_impl(n); if (!l) return (WCHAR *)s; for (; *s; s++) if (!memcmp(s, n, l * 2)) return (WCHAR *)s; return NULL; }
 static CDECL WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { for (; *s; s++) for (const WCHAR *p = a; *p; p++) if (*s == *p) return (WCHAR *)s; return NULL; }
 static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; s[n]; n++) { const WCHAR *p = a; while (*p && *p != s[n]) p++; if (!*p) break; } return n; }
 static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; s[n]; n++) for (const WCHAR *p = a; *p; p++) if (*p == s[n]) return n; return n; }
-static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { size_t l = (tt_wcslen_impl(s) + 1) * 2; WCHAR *d = ((WCHAR*)malloc(l)); memcpy(d, s, l); return d; }
+/* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
+static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = (tt_wcslen_impl(s) + 1) * 2; WCHAR *d = ((WCHAR*)malloc(l)); if (d) memcpy(d, s, l); return d; }
 static CDECL WCHAR *tt_wcstok(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 {
     static __thread WCHAR *save;
@@ -960,8 +1037,15 @@ static CDECL size_t ucrt_strftime(char *b, size_t n, const char *f, const ms_tm 
 static CDECL size_t ucrt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, true); }
 static CDECL size_t ucrt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time(b, n, f, t, crt_time_data(l), true); }
 static CDECL size_t ucrt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l), true); }
+/* the UCRT's strncmp says -1/0/1 on x86 too */
+static CDECL int ucrt_strncmp(const char *a, const char *b, size_t n)
+{
+    if (!n) return 0;
+    while (--n && *a && *a == *b) { a++; b++; }
+    return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
+}
 TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
-    { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l })
+    { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp })
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);
 
 /* the C++ library passes the time names it got from _Gettnames */
@@ -1007,23 +1091,6 @@ static CDECL void tt___crtCaptureCurrentContext(void *ctx) { ((void (WINAPI *)(v
 static CDECL void tt___crt_debugger_hook(int reserved) { (void)reserved; }
 static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
 static CDECL int tt__wrmdir(const WCHAR *p) { char *a = tt_w2u(p, -1); char *u = a ? tt_win_to_unix(a) : nullptr; int r = u ? rmdir(u) : -1; if (!u) errno = ENOENT; free(a); free(u); return r; }
-static CDECL int tt_wcsncat_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
-{
-    if (!d || !dn || (!s && n)) return EINVAL;
-    size_t dl = 0; while (dl < dn && d[dl]) dl++;
-    if (dl == dn) { d[0] = 0; return EINVAL; }
-    bool trunc = n == (size_t)-1;   /* _TRUNCATE: as much as fits */
-    size_t i = 0;
-    while (s && s[i] && (trunc || i < n)) {
-        if (dl + i + 1 >= dn) {
-            if (trunc) { d[dl + i] = 0; return 80; /* STRUNCATE */ }
-            d[0] = 0; return ERANGE;
-        }
-        d[dl + i] = s[i]; i++;
-    }
-    d[dl + i] = 0;
-    return 0;
-}
 static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
 {
     if (!n) return 0;

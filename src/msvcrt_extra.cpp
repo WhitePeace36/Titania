@@ -445,30 +445,8 @@ static CDECL size_t tt__mbstrlen(const char *s)
     }
     return n;
 }
-static CDECL size_t tt__mbslen(const unsigned char *s) { size_t r = tt__mbstrlen((const char *)s); return r == (size_t)-1 ? strlen((const char *)s) : r; }
-static CDECL int tt__mbscmp(const unsigned char *a, const unsigned char *b) { if (!a || !b) return fail(EINVAL_), 0x7FFFFFFF; return strcmp((const char *)a, (const char *)b); }
-static CDECL int tt__ismbblead(unsigned c) { (void)c; return 0; }
-/* the multibyte code page of the _mbs* functions: 0 (_MB_CP_SBCS) until _setmbcp; the special values
- * pick the ANSI (-3), OEM (-2) or LC_CTYPE (-4) page. Titania's _mbs* functions work on UTF-8 and
- * ASCII whatever the page; programs read it back. */
-static int mb_codepage;
-static CDECL int tt__getmbcp(void) { return __atomic_load_n(&mb_codepage, __ATOMIC_RELAXED); }
-static CDECL int tt__setmbcp(int cp)
-{
-    auto acp = k32<UINT (WINAPI *)(void)>("GetACP");
-    switch (cp) {
-    case -3: case -4: cp = (int)acp(); break;                                     /* _MB_CP_ANSI, _MB_CP_LOCALE */
-    case -2: cp = (int)k32<UINT (WINAPI *)(void)>("GetOEMCP")(); break;           /* _MB_CP_OEM */
-    case 0: break;
-    default:
-        if (!k32<BOOL (WINAPI *)(UINT)>("IsValidCodePage")((UINT)cp)) return fail(EINVAL_), -1;
-    }
-    __atomic_store_n(&mb_codepage, cp, __ATOMIC_RELAXED);
-    return 0;
-}
 /* the CRT heap is the process heap (malloc, HeapAlloc and LocalAlloc memory mix) */
 static CDECL intptr_t tt__get_heap_handle(void) { return (intptr_t)k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")(); }
-static CDECL int tt_isleadbyte(int c) { (void)c; return 0; }
 static CDECL void *tt__lfind(const void *key, const void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *))
 {
     if (!key || !num || !cmp || (*num && !base) || !width) return fail(EINVAL_), nullptr;
@@ -522,14 +500,14 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     { "_utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
     { "_futime", TT_64 ? (void *)tt__futime64 : (void *)tt__futime32 },
     TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
-    TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_getmbcp), TT_X(_setmbcp), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
+    TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),
     { "_ftime", TT_64 ? (void *)tt__ftime64 : (void *)tt__ftime32 }, TT_X(_difftime64), TT_X(_difftime32),
     { "difftime", TT_64 ? (void *)tt__difftime64 : (void *)tt__difftime32 }, TT_X(_localtime64_s), TT_X(_localtime32_s),
     { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_strdate), TT_X(_strtime),
     TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_X(_wstrdate_s), TT_X(_wstrtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
-    TT_X(_wcsrev), TT_X(_wcserror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen), TT_X(_mbslen),
-    TT_X(_mbscmp), TT_X(_ismbblead), TT_X(isleadbyte), TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
+    TT_X(_wcsrev), TT_X(_wcserror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen),
+    TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
    
     { "_adjust_fdiv", (void *)&adjust_fdiv })
 /* the UCRT's stat functions: a trailing slash on a directory is fine there */

@@ -915,6 +915,227 @@ static void test_crt_data(void)
           (*pwctype)[0x85] == _CONTROL && (*pwctype)[0xA0] == _SPACE && (*pwctype)['a'] == (*p_pctype())['a']);
 }
 
+/* ---- the multibyte code page and the _mbs/_mbc/_ismb functions (src/msvcrt_mbcs.cpp) ---- */
+static int ip_calls;
+static void __cdecl count_ip(const wchar_t *e, const wchar_t *f, const wchar_t *fl, unsigned l, uintptr_t r) { (void)e; (void)f; (void)fl; (void)l; (void)r; ip_calls++; }
+#define MBF(ret, name, args) ret (__cdecl *name) args = (ret (__cdecl *) args)crt(#name)
+typedef unsigned char uc;
+static void test_mbcs(void)
+{
+    MBF(int, _setmbcp, (int)); MBF(int, _getmbcp, (void)); MBF(uc *, __p__mbctype, (void));
+    MBF(int, _ismbblead, (unsigned)); MBF(int, _ismbbtrail, (unsigned)); MBF(int, _ismbbkana, (unsigned));
+    MBF(int, _ismbslead, (const uc *, const uc *)); MBF(int, _ismbstrail, (const uc *, const uc *));
+    MBF(int, _mbbtype, (uc, int)); MBF(int, _mbsbtype, (const uc *, size_t));
+    MBF(uc *, _mbsinc, (const uc *)); MBF(uc *, _mbsninc, (const uc *, size_t)); MBF(uc *, _mbsdec, (const uc *, const uc *));
+    MBF(unsigned, _mbsnextc, (const uc *)); MBF(size_t, _mbclen, (const uc *)); MBF(int, _mbccpy_s, (uc *, size_t, int *, const uc *));
+    MBF(size_t, _mbslen, (const uc *)); MBF(size_t, _mbsnlen, (const uc *, size_t)); MBF(size_t, _mbsnbcnt, (const uc *, size_t));
+    MBF(size_t, _mbsnccnt, (const uc *, size_t)); MBF(int, _mbscmp, (const uc *, const uc *)); MBF(int, _mbsicmp, (const uc *, const uc *));
+    MBF(int, _mbsncmp, (const uc *, const uc *, size_t)); MBF(int, _mbsnbcmp, (const uc *, const uc *, size_t)); MBF(int, _mbsnbicmp, (const uc *, const uc *, size_t));
+    MBF(uc *, _mbschr, (const uc *, unsigned)); MBF(uc *, _mbsrchr, (const uc *, unsigned)); MBF(uc *, _mbsstr, (const uc *, const uc *));
+    MBF(size_t, _mbsspn, (const uc *, const uc *)); MBF(size_t, _mbscspn, (const uc *, const uc *)); MBF(uc *, _mbspbrk, (const uc *, const uc *));
+    MBF(uc *, _mbstok, (uc *, const uc *)); MBF(uc *, _mbstok_s, (uc *, const uc *, uc **));
+    MBF(int, _mbscpy_s, (uc *, size_t, const uc *)); MBF(int, _mbscat_s, (uc *, size_t, const uc *)); MBF(int, _mbsnbcpy_s, (uc *, size_t, const uc *, size_t));
+    MBF(uc *, _mbsnbcpy, (uc *, const uc *, size_t)); MBF(uc *, _mbsncpy, (uc *, const uc *, size_t)); MBF(uc *, _mbsnbcat, (uc *, const uc *, size_t));
+    MBF(uc *, _mbsdup, (const uc *)); MBF(uc *, _mbsupr, (uc *)); MBF(uc *, _mbslwr, (uc *)); MBF(int, _mbsupr_s, (uc *, size_t));
+    MBF(uc *, _mbsrev, (uc *)); MBF(uc *, _mbsnbset, (uc *, unsigned, size_t)); MBF(uc *, _mbsset, (uc *, unsigned));
+    MBF(unsigned, _mbctoupper, (unsigned)); MBF(unsigned, _mbctolower, (unsigned));
+    MBF(unsigned, _mbcjistojms, (unsigned)); MBF(unsigned, _mbcjmstojis, (unsigned)); MBF(unsigned, _mbctohira, (unsigned)); MBF(unsigned, _mbctokata, (unsigned));
+    MBF(unsigned, _mbbtombc, (unsigned)); MBF(unsigned, _mbctombb, (unsigned));
+    MBF(int, _ismbchira, (unsigned)); MBF(int, _ismbckata, (unsigned)); MBF(int, _ismbcalpha, (unsigned)); MBF(int, _ismbcdigit, (unsigned)); MBF(int, _ismbclegal, (unsigned));
+    MBF(int, _ismbcl1, (unsigned)); MBF(int, isleadbyte, (int));
+    MBF(void *, _set_invalid_parameter_handler, (void *)); MBF(void, free, (void *));
+    uc *mbctype = (uc *)crt("_mbctype");
+    if (!_setmbcp || !_getmbcp || !__p__mbctype || !_ismbblead || !_ismbbtrail || !_ismbbkana || !_ismbslead || !_ismbstrail || !_mbbtype || !_mbsbtype ||
+        !_mbsinc || !_mbsninc || !_mbsdec || !_mbsnextc || !_mbclen || !_mbccpy_s || !_mbslen || !_mbsnlen || !_mbsnbcnt || !_mbsnccnt || !_mbscmp ||
+        !_mbsicmp || !_mbsncmp || !_mbsnbcmp || !_mbsnbicmp || !_mbschr || !_mbsrchr || !_mbsstr || !_mbsspn || !_mbscspn || !_mbspbrk || !_mbstok ||
+        !_mbstok_s || !_mbscpy_s || !_mbscat_s || !_mbsnbcpy_s || !_mbsnbcpy || !_mbsncpy || !_mbsnbcat || !_mbsdup || !_mbsupr || !_mbslwr || !_mbsupr_s ||
+        !_mbsrev || !_mbsnbset || !_mbsset || !_mbctoupper || !_mbctolower || !_mbcjistojms || !_mbcjmstojis || !_mbctohira || !_mbctokata ||
+        !_mbbtombc || !_mbctombb || !_ismbchira || !_ismbckata || !_ismbcalpha || !_ismbcdigit || !_ismbclegal || !_ismbcl1 || !isleadbyte ||
+        !_set_invalid_parameter_handler || !free || !mbctype) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    int prev = _getmbcp();
+    uc b[16];
+
+    /* the page: the ANSI page at startup (UTF-8, no lead bytes); a DBCS page fills _mbctype */
+    CHECK(prev == (int)GetACP() && __p__mbctype() == mbctype && !_ismbblead(0x82) && !(mbctype[0x83] & 0x04));
+    CHECK(_setmbcp(932) == 0 && _getmbcp() == 932 && (mbctype[0x83] & 0x04) && (mbctype[0x41] & 0x08) && !(mbctype[0x81] & 0x04));
+    CHECK(_ismbblead(0x82) && _ismbblead(0xfc) && !_ismbblead(0xa0) && _ismbbtrail(0x40) && !_ismbbtrail(0x7f) && _ismbbkana(0xb1) && !_ismbbkana(0x41));
+    errno = 0; ip_calls = 0;
+    CHECK(_setmbcp(12345) == -1 && errno == EINVAL && _getmbcp() == 932 && ip_calls == 0);   /* unknown page: unchanged */
+    CHECK(_setmbcp(-1) == -1 && _getmbcp() == 932);
+    /* isleadbyte follows LC_CTYPE, not _setmbcp */
+    CHECK(!isleadbyte(0x82));
+
+    /* stepping: "a" + U+3042 (0x82a0) + "b", and a lead byte cut by the terminator */
+    const uc s[] = "a\x82\xa0" "b", cut[] = "a\x82";
+    CHECK(_mbsinc(s) == s + 1 && _mbsinc(s + 1) == s + 3 && _mbsinc(cut + 1) == cut + 2);
+    CHECK(_mbsninc(s, 2) == s + 3 && _mbsninc(s, 9) == s + 4 && _mbsninc(cut, 2) == cut + 1);
+    CHECK(_mbsdec(s, s + 3) == s + 1 && _mbsdec(s, s + 1) == s && _mbsdec(s, s) == NULL);
+    CHECK(_mbsnextc(s + 1) == 0x82a0 && _mbclen(s + 1) == 2 && _mbclen(cut + 1) == 1 && _mbclen(s) == 1);
+    CHECK(_mbslen(s) == 3 && _mbslen(cut) == 1 && /* a lead byte without its trail does not count */ _mbsnlen(s, 2) == 2 && _mbsnlen(s, 10) == 3);
+    CHECK(_mbsnbcnt(s, 2) == 3 && _mbsnbcnt(s, 0) == 0 && _mbsnccnt(s, 2) == 1 && _mbsnccnt(s, 3) == 2 && _mbsnccnt(cut, 5) == 1);
+    CHECK(_ismbslead(s, s + 1) == -1 && _ismbslead(s, s + 2) == 0 && _ismbstrail(s, s + 2) == -1 && _ismbstrail(s, s + 1) == 0);
+    CHECK(_mbbtype(0x82, 0) == 1 && _mbbtype(0xa0, 1) == 2 && _mbbtype('a', 0) == 0 && _mbbtype(0x7f, 1) == -1);
+    CHECK(_mbsbtype(s, 1) == 1 && _mbsbtype(s, 2) == 2 && _mbsbtype(s, 0) == 0 && _mbsbtype(s, 9) == -1);   /* past the end: illegal */
+    int copied = 9;
+    CHECK(_mbccpy_s(b, 2, &copied, s + 1) == 0 && copied == 2 && b[0] == 0x82 && b[1] == 0xa0);
+    errno = 0;
+    CHECK(_mbccpy_s(b, 1, &copied, s + 1) == ERANGE && copied == 0 && b[0] == 0 && errno == ERANGE);   /* no room for both bytes */
+    CHECK(_mbccpy_s(NULL, 2, &copied, s) == EINVAL);
+
+    /* NULL pointers: the handler, EINVAL, and the documented result */
+    ip_calls = 0; errno = 0;
+    CHECK(_mbsinc(NULL) == NULL && errno == EINVAL && ip_calls == 1);
+    CHECK(_mbslen(NULL) == (size_t)-1 && _mbscmp(NULL, s) == 0x7fffffff && _mbsicmp(s, NULL) == 0x7fffffff && _mbschr(NULL, 'a') == NULL);
+    CHECK(_mbsdec(NULL, s) == NULL && _mbsstr(s, NULL) == NULL && _mbsupr(NULL) == NULL && ip_calls == 8);
+
+    /* comparing and searching by whole characters */
+    CHECK(_mbscmp(s, s) == 0 && _mbscmp((const uc *)"\x82\xa0", (const uc *)"\x82\xa1") < 0 && _mbscmp((const uc *)"b", (const uc *)"\x82\xa0") < 0);
+    CHECK(_mbsicmp((const uc *)"ABC\x82\x60", (const uc *)"abc\x82\x81") == 0);   /* full-width A and a */
+    CHECK(_mbsncmp(s, (const uc *)"a\x82\xa0z", 2) == 0 && _mbsncmp(s, (const uc *)"a\x82\xa0z", 3) < 0);
+    CHECK(_mbsnbcmp(s, (const uc *)"a\x82\xa1", 2) == 0 && _mbsnbcmp(s, (const uc *)"a\x82\xa1", 3) < 0 && _mbsnbicmp((const uc *)"AB", (const uc *)"ab", 2) == 0);
+    const uc hay[] = "x\x82\x61y\x61\x82\x61";
+    CHECK(_mbschr(hay, 0x61) == hay + 4 && _mbschr(hay, 0x8261) == hay + 1 && _mbschr(hay, 0) == hay + 7 && _mbschr(hay, 'q') == NULL);
+    CHECK(_mbsrchr(hay, 0x8261) == hay + 5 && _mbsrchr(hay, 0x61) == hay + 4);   /* the trail byte 0x61 is no 'a' */
+    CHECK(_mbsstr(hay, (const uc *)"\x61\x82") == hay + 4 && _mbsstr(hay, (const uc *)"") == hay && _mbsstr(hay, (const uc *)"zz") == NULL);
+    CHECK(_mbsspn((const uc *)"aab", (const uc *)"a") == 2 && _mbscspn((const uc *)"ab\x82\xa0", (const uc *)"\x82\xa0") == 2 && _mbspbrk(hay, (const uc *)"y") == hay + 3);
+    uc tok[] = "a\x81\x40" "b\x81\x40\x81\x40" "c", *ctx = NULL;
+    CHECK(!strcmp((char *)_mbstok_s(tok, (const uc *)"\x81\x40", &ctx), "a") && !strcmp((char *)_mbstok_s(NULL, (const uc *)"\x81\x40", &ctx), "b") &&
+          !strcmp((char *)_mbstok_s(NULL, (const uc *)"\x81\x40", &ctx), "c") && _mbstok_s(NULL, (const uc *)"\x81\x40", &ctx) == NULL);
+    errno = 0; ctx = NULL;
+    CHECK(_mbstok_s(NULL, (const uc *)",", &ctx) == NULL && errno == EINVAL);   /* nothing to continue */
+
+    /* copies: the bug was an ERANGE one byte early, and _mbscpy_s not copying before emptying d */
+    memset(b, 'X', sizeof b);
+    CHECK(_mbsnbcpy_s(b, 6, (const uc *)"atoolongstring", 6) == ERANGE && b[0] == 0 && !memcmp(b + 1, "toolo", 5) && b[6] == 'X');
+    memset(b, 'X', sizeof b);
+    CHECK(_mbsnbcpy_s(b, 8, (const uc *)"small", 6) == 0 && !strcmp((char *)b, "small") && b[6] == 'X');
+    CHECK(_mbsnbcpy_s(b, 8, (const uc *)"ab\x82\xa0", 3) == 0 && !strcmp((char *)b, "ab"));   /* the count cuts the character: it goes */
+    CHECK(_mbsnbcpy_s(b, 4, (const uc *)"abcdef", _TRUNCATE) == STRUNCATE && !strcmp((char *)b, "abc"));
+    CHECK(_mbsnbcpy_s(b, 4, (const uc *)"abcd", 4) == ERANGE && b[0] == 0);   /* no room for the terminator */
+    CHECK(_mbsnbcpy_s(NULL, 0, NULL, 0) == 0 && _mbsnbcpy_s(b, 4, NULL, 1) == EINVAL && b[0] == 0);
+    memset(b, 'X', sizeof b);
+    CHECK(_mbscpy_s(b, 4, (const uc *)"hello") == ERANGE && b[0] == 0 && b[1] == 'e' && b[3] == 'l');
+    CHECK(_mbscpy_s(b, sizeof b, (const uc *)"hi") == 0 && !strcmp((char *)b, "hi") && _mbscpy_s(b, sizeof b, NULL) == EINVAL && b[0] == 0);
+    strcpy((char *)b, "a\x81");
+    errno = 0;
+    CHECK(_mbscat_s(b, sizeof b, (const uc *)"R") == EILSEQ && !strcmp((char *)b, "aR") && errno == EILSEQ);   /* d ends in a lone lead byte */
+    CHECK(_mbscat_s(b, sizeof b, (const uc *)"b\x81") == EILSEQ && !strcmp((char *)b, "aRb"));             /* s does */
+    CHECK(_mbscat_s(b, 4, (const uc *)"c") == ERANGE && b[0] == 0);
+    memset(b, 'X', sizeof b);
+    CHECK(_mbscat_s(b, 4, (const uc *)"c") == EINVAL && b[0] == 0);   /* d not terminated */
+    memset(b, 'X', sizeof b);
+    CHECK(_mbsnbcpy(b, (const uc *)"ab\x82\xa0", 3) == b && !memcmp(b, "ab\0X", 4));   /* the cut lead byte becomes NUL */
+    memset(b, 'X', sizeof b);
+    CHECK(_mbsncpy(b, (const uc *)"\x82\xa0z", 4) == b && !memcmp(b, "\x82\xa0z\0\0X", 6));
+    strcpy((char *)b, "a\x82");
+    CHECK(_mbsnbcat(b, (const uc *)"xyz", 2) == b && !strcmp((char *)b, "axy"));   /* the dangling lead byte of d is overwritten */
+    uc *dup = _mbsdup(s);
+    CHECK(dup && dup != s && !strcmp((char *)dup, (char *)s) && _mbsdup(NULL) == NULL);
+    free(dup);
+
+    /* case, reversal, filling */
+    strcpy((char *)b, "ab\x82\x81z");
+    CHECK(_mbsupr(b) == b && !strcmp((char *)b, "AB\x82\x60Z") && !strcmp((char *)_mbslwr(b), "ab\x82\x81z"));
+    CHECK(_mbctoupper(0x8281) == 0x8260 && _mbctolower(0x8260) == 0x8281 && _mbctoupper('q') == 'Q' && _mbctoupper(0x82a0) == 0x82a0);
+    memset(b, 'X', 4);
+    CHECK(_mbsupr_s(b, 4) == EINVAL && b[0] == 0 && _mbsupr_s(NULL, 0) == 0);   /* not terminated */
+    strcpy((char *)b, "ab\x82\xa0" "c");
+    CHECK(!strcmp((char *)_mbsrev(b), "c\x82\xa0" "ba"));   /* the double-byte character keeps its byte order */
+    strcpy((char *)b, "abcde");
+    CHECK(!strcmp((char *)_mbsnbset(b, 0x82a0, 3), "\x82\xa0 de"));   /* the second character does not fit: a space */
+    strcpy((char *)b, "abc");
+    CHECK(!strcmp((char *)_mbsset(b, 0x82a0), "\x82\xa0 "));
+
+    /* the 932 conversions and classes */
+    CHECK(_mbcjistojms(0x2121) == 0x8140 && _mbcjistojms(0x2422) == 0x82a0 && _mbcjmstojis(0x82a0) == 0x2422 && _mbcjmstojis(0x8140) == 0x2121);
+    CHECK(_mbcjistojms(0x2120) == 0 && _mbcjmstojis(0x8120) == 0);
+    CHECK(_mbcjmstojis(0xf040) == 0);   /* bug: user-defined rows converted to a code outside JIS */
+    CHECK(_mbctohira(0x8340) == 0x829f && _mbctohira(0x8341) == 0x82a0 && _mbctokata(0x829f) == 0x8340 && _mbctohira('a') == 'a');
+    CHECK(_mbbtombc('A') == 0x8260 && _mbbtombc(' ') == 0x8140 && _mbbtombc('^') == 0x814f && _mbbtombc(0x7f) == 0x7f);
+    CHECK(_mbbtombc('~') == 0x8150);    /* bug: was 0x8160 (the wave dash), msvcrt.dll gives the overline */
+    CHECK(_mbbtombc(0xa7) == 0x8340 && _mbbtombc(0xb0) == 0x815b && _mbbtombc(0xd1) == 0x8380);   /* bug: half-width kana stayed single-byte */
+    CHECK(_mbctombb(0x829f) == 0xa7 && _mbctombb(0x8396) == 0xb9 && _mbctombb(0x837f) == 0x837f && _mbctombb(0x8140) == ' ' && _mbctombb(0x814c) == 0x814c);
+    CHECK(_mbctombb(0x8260) == 'A' && _mbctombb(0x8281) == 'a' && _mbctombb(0x8258) == '9');
+    CHECK(_ismbchira(0x82a0) && !_ismbchira(0x8340) && _ismbckata(0x8340) && !_ismbckata(0x837f) && _ismbcalpha(0x8260) && _ismbcdigit(0x824f));
+    CHECK(_ismbclegal(0x82a0) && !_ismbclegal(0x82ff) && !_ismbclegal('a') && _ismbcl1(0x889f) && !_ismbcl1(0x8140));
+
+    /* other pages: Latin-1 case in 1252, no conversions outside 932 */
+    CHECK(_setmbcp(1252) == 0 && !_ismbblead(0x82) && _mbctoupper(0xe9) == 0xc9 && _mbctolower(0x8a) == 0x9a && _mbbtombc('A') == 'A' && _mbcjmstojis(0x82a0) == 0x82a0);
+    strcpy((char *)b, "\xe9t\xe9");
+    const uc two[] = "\x82\xa0";
+    CHECK(!strcmp((char *)_mbsupr(b), "\xc9T\xc9") && _mbslen(b) == 3 && _mbsinc(two) == two + 1 && _mbslen(two) == 2);
+    CHECK(_setmbcp(936) == 0 && _ismbblead(0xfe) && !_ismbblead(0x80) && _ismbbtrail(0x40) && !_ismbbkana(0xb1));
+    CHECK(_setmbcp(0) == 0 && _getmbcp() == 0 && !_ismbblead(0x82) && _mbctoupper(0xe9) == 0xe9);   /* _MB_CP_SBCS: ASCII only */
+    CHECK(_setmbcp(prev) == 0 && _getmbcp() == prev);
+    _set_invalid_parameter_handler(old_ip);
+}
+
+/* the bounds-checked copies (src/msvcrt.cpp): bugs were NULL pointers dereferenced, a size of 0 or no
+ * source reported as ERANGE, memcpy_s ignoring a NULL source; and strcmp's -1/0/1, _wcsdup(NULL) */
+static void test_secure_copy(void)
+{
+    MBF(int, strcpy_s, (char *, size_t, const char *)); MBF(int, strcat_s, (char *, size_t, const char *));
+    MBF(int, strncpy_s, (char *, size_t, const char *, size_t)); MBF(int, strncat_s, (char *, size_t, const char *, size_t));
+    MBF(int, wcscpy_s, (wchar_t *, size_t, const wchar_t *)); MBF(int, wcscat_s, (wchar_t *, size_t, const wchar_t *));
+    MBF(int, wcsncpy_s, (wchar_t *, size_t, const wchar_t *, size_t)); MBF(int, wcsncat_s, (wchar_t *, size_t, const wchar_t *, size_t));
+    MBF(int, memcpy_s, (void *, size_t, const void *, size_t)); MBF(int, memmove_s, (void *, size_t, const void *, size_t));
+    MBF(int, strcmp, (const char *, const char *)); MBF(int, strncmp, (const char *, const char *, size_t)); MBF(wchar_t *, _wcsdup, (const wchar_t *));
+    MBF(void *, _set_invalid_parameter_handler, (void *));
+    if (!strcpy_s || !strcat_s || !strncpy_s || !strncat_s || !wcscpy_s || !wcscat_s || !wcsncpy_s || !wcsncat_s || !memcpy_s || !memmove_s ||
+        !strcmp || !strncmp || !_wcsdup || !_set_invalid_parameter_handler) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    char d[8]; wchar_t w[8];
+    ip_calls = 0; errno = 0;
+    CHECK(strcpy_s(NULL, 8, "a") == EINVAL && errno == EINVAL && ip_calls == 1);
+    strcpy(d, "zz"); errno = 0;
+    CHECK(strcpy_s(d, 0, "a") == EINVAL && d[0] == 'z' && errno == EINVAL);     /* size 0: nothing written */
+    CHECK(strcpy_s(d, 8, NULL) == EINVAL && d[0] == 0);                       /* no source: emptied */
+    errno = 0;
+    CHECK(strcpy_s(d, 3, "abc") == ERANGE && d[0] == 0 && errno == ERANGE && ip_calls == 4);
+    CHECK(strcpy_s(d, 4, "abc") == 0 && !strcmp(d, "abc"));
+    CHECK(strcat_s(d, 6, "de") == 0 && !strcmp(d, "abcde") && strcat_s(d, 6, "f") == ERANGE && d[0] == 0);
+    memset(d, 'x', sizeof d);
+    CHECK(strcat_s(d, 8, "a") == EINVAL && d[0] == 0);                        /* not terminated */
+    CHECK(strcat_s(d, 8, NULL) == EINVAL && strcat_s(NULL, 8, "a") == EINVAL);
+    CHECK(strncpy_s(d, 8, "abcdef", 3) == 0 && !strcmp(d, "abc"));
+    CHECK(strncpy_s(d, 4, "abcdef", _TRUNCATE) == STRUNCATE && !strcmp(d, "abc"));
+    CHECK(strncpy_s(d, 4, "abcdef", 5) == ERANGE && d[0] == 0);
+    strcpy(d, "q");
+    CHECK(strncpy_s(d, 8, "abc", 0) == 0 && d[0] == 0 && strncpy_s(NULL, 0, NULL, 0) == 0);   /* count 0: emptied, no error */
+    CHECK(strncpy_s(d, 8, NULL, 1) == EINVAL && d[0] == 0 && strncpy_s(NULL, 8, "a", 1) == EINVAL);
+    strcpy(d, "ab");
+    CHECK(strncat_s(d, 8, "cdef", 2) == 0 && !strcmp(d, "abcd") && strncat_s(d, 6, "xyz", _TRUNCATE) == STRUNCATE && !strcmp(d, "abcdx"));
+    CHECK(strncat_s(d, 6, "xyz", 2) == ERANGE && d[0] == 0 && strncat_s(d, 6, NULL, 0) == 0 && strncat_s(d, 0, "a", 1) == EINVAL);
+    CHECK(wcscpy_s(w, 8, L"abc") == 0 && !wcscmp(w, L"abc") && wcscpy_s(w, 3, L"abc") == ERANGE && w[0] == 0 && wcscpy_s(NULL, 3, L"a") == EINVAL);
+    CHECK(wcscpy_s(w, 8, NULL) == EINVAL && w[0] == 0 && wcscpy_s(w, 0, L"a") == EINVAL);
+    CHECK(wcscpy_s(w, 8, L"ab") == 0 && wcscat_s(w, 4, L"c") == 0 && !wcscmp(w, L"abc") && wcscat_s(w, 4, L"d") == ERANGE && w[0] == 0);
+    CHECK(wcsncpy_s(w, 4, L"abcdef", _TRUNCATE) == STRUNCATE && !wcscmp(w, L"abc") && wcsncpy_s(w, 8, L"abcdef", 2) == 0 && !wcscmp(w, L"ab"));
+    CHECK(wcsncat_s(w, 8, L"cdef", 1) == 0 && !wcscmp(w, L"abc") && wcsncat_s(w, 4, L"z", 1) == ERANGE && w[0] == 0 && wcsncat_s(NULL, 4, L"z", 1) == EINVAL);
+    memset(d, 'x', sizeof d);
+    CHECK(memcpy_s(d, 8, "abc", 3) == 0 && !memcmp(d, "abcxx", 5));
+    CHECK(memcpy_s(d, 2, "abc", 3) == ERANGE && d[0] == 0 && d[1] == 0 && d[2] == 'c');   /* the destination is cleared */
+    memset(d, 'x', sizeof d);
+    CHECK(memcpy_s(d, 8, NULL, 3) == EINVAL && d[0] == 0 && d[7] == 0);                   /* bug: a NULL source was copied from */
+    CHECK(memcpy_s(NULL, 8, "a", 1) == EINVAL && memcpy_s(NULL, 0, NULL, 0) == 0);
+    memset(d, 'x', sizeof d);
+    CHECK(memmove_s(d, 2, "abc", 3) == ERANGE && d[0] == 'x' && memmove_s(d, 8, NULL, 1) == EINVAL && d[0] == 'x');   /* memmove_s leaves it */
+    strcpy(d, "abcdef");
+    CHECK(memmove_s(d + 1, 7, d, 4) == 0 && !strcmp(d, "aabcdf") && memmove_s(d, 8, NULL, 0) == 0);
+    CHECK(strcmp("abc", "abd") == -1 && strcmp("b", "a") == 1 && strcmp("x", "x") == 0 && strcmp("\xe9", "a") == 1);   /* unsigned bytes, -1/0/1 */
+#ifdef _WIN64
+    CHECK(strncmp("abc", "abz", 3) == -1 && strncmp("abc", "abz", 2) == 0 && strncmp("z", "a", 0) == 0);
+#else
+    CHECK(strncmp("abc", "abz", 3) == 'c' - 'z' && strncmp("abc", "abz", 2) == 0 && strncmp("z", "a", 0) == 0);   /* 32-bit: the difference */
+#endif
+    errno = 0;
+    CHECK(_wcsdup(NULL) == NULL && errno == 0);                                             /* bug: read through the null pointer */
+    wchar_t *wd = _wcsdup(L"hi");
+    CHECK(wd && !wcscmp(wd, L"hi"));
+    free(wd);
+    _set_invalid_parameter_handler(old_ip);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -1170,6 +1391,8 @@ int main(int argc, char **argv)
     test_inherit(argv[0]);
     test_io_review(argv[0]);
     test_crt_data();
+    test_mbcs();
+    test_secure_copy();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }
