@@ -1770,36 +1770,72 @@ static WINAPI void tt_WakeByAddressAll(void *addr)
 static WINAPI void tt_WakeByAddressSingle(void *addr) { tt_WakeByAddressAll(addr); /* same bucket may hold other addresses */ }
 
 /* ------------------------------------------------------------------ InitOnce */
-/* state: 0 = uninit, 1 = in progress, 2 = done (context in upper bits) */
+/* state: 0 = uninit, 1 = in progress, 2 = done (context in upper bits), 3 = in progress (async:
+ * several threads may race to initialise, the first InitOnceComplete wins). Flags:
+ * INIT_ONCE_CHECK_ONLY 1, INIT_ONCE_ASYNC 2, INIT_ONCE_INIT_FAILED 4. */
 typedef union { void *Ptr; } INIT_ONCE;
 
 static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx)
 {
     uintptr_t *p = (uintptr_t *)&once->Ptr;
+    if (flags & 1 /* CHECK_ONLY: never begins an initialisation */) {
+        uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if (flags & 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if ((v & 3) != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL */); return FALSE; }
+        *pending = FALSE;
+        if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
+        return TRUE;
+    }
     for (;;) {
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-        if ((v & 3) == 2) { *pending = FALSE; if (ctx) *ctx = (void *)(v & ~3ul); return TRUE; }
-        if (flags & 2 /* CHECK_ONLY */) { *pending = TRUE; return TRUE; }
-        if ((v & 3) == 0) { if (__atomic_compare_exchange_n(p, &v, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { *pending = TRUE; return TRUE; } continue; }
-        tt_WaitOnAddress(p, &v, sizeof v, INFINITE);
+        switch (v & 3) {
+        case 0:
+            if (__atomic_compare_exchange_n(p, &v, (flags & 2) ? 3 : 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { *pending = TRUE; return TRUE; }
+            continue;
+        case 1:   /* a synchronous initialisation in progress: wait for it */
+            if (flags & 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            tt_WaitOnAddress(p, &v, sizeof v, INFINITE);
+            continue;
+        case 2:
+            *pending = FALSE;
+            if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
+            return TRUE;
+        default:  /* an asynchronous one: only async callers may join */
+            if (!(flags & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            *pending = TRUE;
+            return TRUE;
+        }
     }
 }
 static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
 {
-    uintptr_t *p = (uintptr_t *)&once->Ptr;
-    __atomic_store_n(p, (flags & 4 /* INIT_FAILED */) ? 0 : (((uintptr_t)ctx & ~3ul) | 2), __ATOMIC_RELEASE);
-    tt_WakeByAddressAll(p);
-    return TRUE;
+    uintptr_t *p = (uintptr_t *)&once->Ptr, nv;
+    if ((uintptr_t)ctx & 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & 4 /* INIT_FAILED */) {
+        if (ctx || (flags & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        nv = 0;
+    } else nv = (uintptr_t)ctx | 2;
+    for (;;) {
+        uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 1 || (v & 3) == 3) {
+            if ((v & 3) == 3 && !(flags & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!__atomic_compare_exchange_n(p, &v, nv, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) continue;
+            tt_WakeByAddressAll(p);
+            return TRUE;
+        }
+        tt_set_last_error(31 /* ERROR_GEN_FAILURE: nothing in progress */);
+        return FALSE;
+    }
 }
 typedef BOOL (WINAPI *init_once_fn)(INIT_ONCE *, void *, void **);
 static WINAPI BOOL tt_InitOnceExecuteOnce(INIT_ONCE *once, init_once_fn fn, void *param, void **ctx)
 {
     BOOL pending;
-    tt_InitOnceBeginInitialize(once, 0, &pending, ctx);
+    if (!tt_InitOnceBeginInitialize(once, 0, &pending, ctx)) return FALSE;
     if (!pending) return TRUE;
     void *c = NULL;
     BOOL ok = fn(once, param, &c);
-    tt_InitOnceComplete(once, ok ? 0 : 4, c);
+    tt_InitOnceComplete(once, ok ? 0 : 4, ok ? c : NULL);
     if (ctx) *ctx = c;
     return ok;
 }

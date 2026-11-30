@@ -808,6 +808,78 @@ static void stress_thread_objects(void)
     for (int i = 0; i < 16; i++) CloseHandle(ts[i]);
 }
 
+/* ------------------------------------------------------------------ InitOnce (Wine's kernel32/tests/sync.c values) */
+
+static volatile LONG io_calls;
+static BOOL WINAPI io_cb(INIT_ONCE *once, void *param, void **ctx) { (void)once; InterlockedIncrement(&io_calls); *ctx = param; return TRUE; }
+static BOOL WINAPI io_fail_cb(INIT_ONCE *once, void *param, void **ctx) { (void)once; (void)param; (void)ctx; return FALSE; }
+
+static void test_init_once(void)
+{
+    INIT_ONCE once; BOOL pending; void *ctx;
+    /* InitOnceExecuteOnce: the callback runs once, the context comes back */
+    InitOnceInitialize(&once); io_calls = 0; ctx = NULL;
+    CHECK(InitOnceExecuteOnce(&once, io_cb, (void *)0xdeadbee0, &ctx) && ctx == (void *)0xdeadbee0 && io_calls == 1);
+    ctx = NULL;
+    CHECK(InitOnceExecuteOnce(&once, io_cb, (void *)0x1230, &ctx) && ctx == (void *)0xdeadbee0 && io_calls == 1);
+    CHECK(once.Ptr == (void *)0xdeadbee2);
+    /* a failing callback leaves the once uninitialised */
+    InitOnceInitialize(&once);
+    CHECK(!InitOnceExecuteOnce(&once, io_fail_cb, NULL, &ctx) && once.Ptr == NULL);
+
+    /* bug: INIT_ONCE_CHECK_ONLY (1) was taken for INIT_ONCE_ASYNC (2), so a check-only call on a
+     * fresh once began the initialisation (and the next real begin blocked for good) */
+    InitOnceInitialize(&once);
+    pending = 0xf; SetLastError(0xdeadbeef);
+    CHECK(!InitOnceBeginInitialize(&once, INIT_ONCE_CHECK_ONLY, &pending, &ctx) && GetLastError() == ERROR_GEN_FAILURE);
+    CHECK(pending == 0xf && once.Ptr == NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceBeginInitialize(&once, INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC, &pending, &ctx) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* synchronous begin, check-only while in progress, completion */
+    CHECK(InitOnceBeginInitialize(&once, 0, &pending, &ctx) && pending && once.Ptr == (void *)1);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceBeginInitialize(&once, INIT_ONCE_CHECK_ONLY, &pending, &ctx) && GetLastError() == ERROR_GEN_FAILURE);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceBeginInitialize(&once, INIT_ONCE_ASYNC, &pending, &ctx) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceComplete(&once, INIT_ONCE_INIT_FAILED, (void *)0xdeadbee0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceComplete(&once, INIT_ONCE_INIT_FAILED | INIT_ONCE_ASYNC, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceComplete(&once, 0, (void *)0xdeadbeef) && GetLastError() == ERROR_INVALID_PARAMETER);   /* low bits set */
+    CHECK(once.Ptr == (void *)1);
+    CHECK(InitOnceComplete(&once, 0, (void *)0xdeadbee0) && once.Ptr == (void *)0xdeadbee2);
+    ctx = NULL;
+    CHECK(InitOnceBeginInitialize(&once, INIT_ONCE_CHECK_ONLY, &pending, &ctx) && !pending && ctx == (void *)0xdeadbee0);
+    /* nothing in progress: ERROR_GEN_FAILURE */
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceComplete(&once, 0, NULL) && GetLastError() == ERROR_GEN_FAILURE);
+    InitOnceInitialize(&once);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceComplete(&once, INIT_ONCE_INIT_FAILED, NULL) && GetLastError() == ERROR_GEN_FAILURE && once.Ptr == NULL);
+    /* a failed synchronous initialisation goes back to the start */
+    CHECK(InitOnceBeginInitialize(&once, 0, &pending, &ctx) && pending);
+    CHECK(InitOnceComplete(&once, INIT_ONCE_INIT_FAILED, NULL) && once.Ptr == NULL);
+
+    /* asynchronous: several callers may begin, the first completion wins */
+    InitOnceInitialize(&once);
+    CHECK(InitOnceBeginInitialize(&once, INIT_ONCE_ASYNC, &pending, &ctx) && pending && once.Ptr == (void *)3);
+    CHECK(InitOnceBeginInitialize(&once, INIT_ONCE_ASYNC, &pending, &ctx) && pending && once.Ptr == (void *)3);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceBeginInitialize(&once, 0, &pending, &ctx) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceBeginInitialize(&once, INIT_ONCE_CHECK_ONLY, &pending, &ctx) && GetLastError() == ERROR_GEN_FAILURE);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceComplete(&once, INIT_ONCE_INIT_FAILED, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceComplete(&once, 0, (void *)0xdeadbee0) && GetLastError() == ERROR_INVALID_PARAMETER);   /* not async */
+    CHECK(once.Ptr == (void *)3);
+    CHECK(InitOnceComplete(&once, INIT_ONCE_ASYNC, (void *)0xdeadbee0) && once.Ptr == (void *)0xdeadbee2);
+    SetLastError(0xdeadbeef);
+    CHECK(!InitOnceComplete(&once, INIT_ONCE_ASYNC, (void *)0x5550) && GetLastError() == ERROR_GEN_FAILURE);   /* the loser */
+    CHECK(InitOnceBeginInitialize(&once, INIT_ONCE_CHECK_ONLY, &pending, &ctx) && !pending && ctx == (void *)0xdeadbee0);
+}
+
 int main(int argc, char **argv)
 {
     int stress_reps = argc > 1 ? atoi(argv[1]) : 1;
@@ -821,6 +893,7 @@ int main(int argc, char **argv)
     test_apcs();
     test_timers();
     test_condvars();
+    test_init_once();
     for (int i = 0; i < stress_reps; i++) {
         stress_wait_all();
         stress_handoff();
