@@ -48,6 +48,265 @@ typedef void (WINAPI *freeus_t)(USTR *); static freeus_t RtlFreeUnicodeString;
 
 static void us(USTR *u, const WCHAR *s) { u->Buffer = (WCHAR *)s; u->Length = (USHORT)(wcslen(s) * 2); u->MaximumLength = u->Length + 2; }
 static void nt_path(WCHAR *out, const WCHAR *name) { WCHAR cwd[MAX_PATH]; GetCurrentDirectoryW(MAX_PATH, cwd); swprintf(out, 600, L"\\??\\%ls\\%ls", cwd, name); }
+static void *ntfn(const char *n) { void *p = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), n); if (!p) { printf("FAIL missing ntdll!%s\n", n); fails++; } return p; }
+#define NTF(ret, name, ...) typedef ret (WINAPI *name##_t2)(__VA_ARGS__); name##_t2 p##name = (name##_t2)ntfn(#name)
+
+/* ---- synchronisation objects (src/ntdll_obj.cpp) ---- */
+#define ST_OBJECT_NAME_EXISTS ((NTSTATUS)0x40000000)
+#define ST_INVALID_INFO_CLASS ((NTSTATUS)0xC0000003)
+#define ST_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004)
+#define ST_INVALID_HANDLE ((NTSTATUS)0xC0000008)
+#define ST_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
+#define ST_ACCESS_DENIED ((NTSTATUS)0xC0000022)
+#define ST_TYPE_MISMATCH ((NTSTATUS)0xC0000024)
+#define ST_NAME_NOT_FOUND ((NTSTATUS)0xC0000034)
+#define ST_NAME_COLLISION ((NTSTATUS)0xC0000035)
+#define ST_PATH_NOT_FOUND ((NTSTATUS)0xC000003A)
+#define ST_PATH_SYNTAX_BAD ((NTSTATUS)0xC000003B)
+typedef NTSTATUS (WINAPI *keyed_t)(HANDLE, void *, BOOLEAN, LARGE_INTEGER *);
+static keyed_t pWaitKeyed, pReleaseKeyed;
+static volatile LONG keyed_progress;
+static DWORD WINAPI keyed_thread(void *arg)
+{
+    HANDLE h = arg;
+    for (ULONG_PTR i = 0; i < 10; i++) {
+        NTSTATUS st = (i & 1) ? pWaitKeyed(h, (void *)(i * 2), FALSE, NULL) : pReleaseKeyed(h, (void *)(i * 2), FALSE, NULL);
+        if (st != 0) { printf("FAIL keyed thread %u: %lx\n", (unsigned)i, (unsigned long)st); fails++; }
+        InterlockedIncrement(&keyed_progress);
+    }
+    return 0;
+}
+typedef NTSTATUS (WINAPI *alert_t)(HANDLE);
+typedef NTSTATUS (WINAPI *waitalert_t)(void *, LARGE_INTEGER *);
+static alert_t pAlert; static waitalert_t pWaitAlert; static volatile LONG alert_result = -1;
+static DWORD WINAPI alert_thread(void *arg)
+{
+    (void)arg;
+    alert_result = pWaitAlert(NULL, NULL);   /* until the main thread alerts it */
+    return 0;
+}
+static void test_sync_objects(void)
+{
+    NTF(NTSTATUS, NtCreateEvent, HANDLE *, ACCESS_MASK, OA *, int, BOOLEAN);
+    NTF(NTSTATUS, NtOpenEvent, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtSetEvent, HANDLE, LONG *);
+    NTF(NTSTATUS, NtResetEvent, HANDLE, LONG *);
+    NTF(NTSTATUS, NtClearEvent, HANDLE);
+    NTF(NTSTATUS, NtPulseEvent, HANDLE, LONG *);
+    NTF(NTSTATUS, NtSetEventBoostPriority, HANDLE);
+    NTF(NTSTATUS, NtQueryEvent, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtCreateMutant, HANDLE *, ACCESS_MASK, OA *, BOOLEAN);
+    NTF(NTSTATUS, NtOpenMutant, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtReleaseMutant, HANDLE, LONG *);
+    NTF(NTSTATUS, NtQueryMutant, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtCreateSemaphore, HANDLE *, ACCESS_MASK, OA *, LONG, LONG);
+    NTF(NTSTATUS, NtOpenSemaphore, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtReleaseSemaphore, HANDLE, LONG, LONG *);
+    NTF(NTSTATUS, NtQuerySemaphore, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtCreateTimer, HANDLE *, ACCESS_MASK, OA *, int);
+    NTF(NTSTATUS, NtOpenTimer, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtSetTimer, HANDLE, LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *);
+    NTF(NTSTATUS, NtCancelTimer, HANDLE, BOOLEAN *);
+    NTF(NTSTATUS, NtQueryTimer, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtSignalAndWaitForSingleObject, HANDLE, HANDLE, BOOLEAN, LARGE_INTEGER *);
+    NTF(NTSTATUS, NtCreateKeyedEvent, HANDLE *, ACCESS_MASK, OA *, ULONG);
+    NTF(NTSTATUS, NtOpenKeyedEvent, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtWaitForKeyedEvent, HANDLE, void *, BOOLEAN, LARGE_INTEGER *);
+    NTF(NTSTATUS, NtReleaseKeyedEvent, HANDLE, void *, BOOLEAN, LARGE_INTEGER *);
+    NTF(NTSTATUS, NtAlertThreadByThreadId, HANDLE);
+    NTF(NTSTATUS, NtWaitForAlertByThreadId, void *, LARGE_INTEGER *);
+    NTF(NTSTATUS, NtOpenDirectoryObject, HANDLE *, ACCESS_MASK, OA *);
+    typedef NTSTATUS (WINAPI *bgnod_t)(HANDLE *); bgnod_t pBaseGetNamedObjectDirectory = (bgnod_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "BaseGetNamedObjectDirectory");
+    typedef HANDLE (WINAPI *owt_t)(DWORD, BOOL, const WCHAR *); owt_t pOpenWaitableTimerW = (owt_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "OpenWaitableTimerW");
+    CHECK(pBaseGetNamedObjectDirectory && pOpenWaitableTimerW);
+    if (fails) return;
+
+    USTR name; OA oa = { sizeof oa, NULL, &name, 0 }; HANDLE h = NULL, h2 = NULL; LONG prev = 77; NTSTATUS st;
+    struct { int type; LONG state; } ei;
+    /* ---- events ---- */
+    us(&name, L"\\BaseNamedObjects\\tt_nt_event");
+    CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 2, FALSE) == ST_INVALID_PARAMETER);       /* no such EVENT_TYPE */
+    CHECK(pNtCreateEvent(NULL, EVENT_ALL_ACCESS, &oa, 0, FALSE) == (NTSTATUS)0xC0000005);
+    SetLastError(0xdead);
+    CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 1 /* SynchronizationEvent */, FALSE) == 0 && h);
+    CHECK(GetLastError() == 0xdead);                                                            /* the last error stays */
+    CHECK(pNtCreateEvent(&h2, EVENT_ALL_ACCESS, &oa, 1, FALSE) == ST_NAME_COLLISION);           /* exists, no OBJ_OPENIF */
+    oa.Attributes = 0x80;   /* OBJ_OPENIF */
+    CHECK(pNtCreateEvent(&h2, EVENT_ALL_ACCESS, &oa, 1, FALSE) == ST_OBJECT_NAME_EXISTS && h2 && h2 != h);
+    CloseHandle(h2); h2 = NULL; oa.Attributes = 0;
+    CHECK(pNtOpenEvent(&h2, EVENT_ALL_ACCESS, &oa) == 0 && h2);
+    HANDLE k32 = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"tt_nt_event");                          /* the same object for kernel32 */
+    CHECK(k32 != NULL); CloseHandle(k32);
+    memset(&ei, 0xcc, sizeof ei);
+    CHECK(pNtQueryEvent(h, 0, &ei, sizeof ei, NULL) == 0 && ei.type == 1 && ei.state == 0);
+    CHECK(pNtSetEvent(h2, &prev) == 0 && prev == 0);
+    CHECK(pNtQueryEvent(h, 0, &ei, sizeof ei, NULL) == 0 && ei.state == 1);
+    CHECK(pNtSetEvent(h, &prev) == 0 && prev == 1);
+    CHECK(pNtResetEvent(h, &prev) == 0 && prev == 1);
+    CHECK(pNtResetEvent(h, &prev) == 0 && prev == 0);
+    CHECK(pNtPulseEvent(h, &prev) == 0 && prev == 0 && WaitForSingleObject(h, 0) == WAIT_TIMEOUT);   /* nobody waited: stays reset */
+    CHECK(pNtSetEvent(h, NULL) == 0 && pNtPulseEvent(h, &prev) == 0 && prev == 1);
+    CHECK(pNtSetEventBoostPriority(h) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0);       /* auto-reset: the wait consumed it */
+    CHECK(pNtSetEvent(h, NULL) == 0 && pNtClearEvent(h) == 0 && WaitForSingleObject(h, 0) == WAIT_TIMEOUT);
+    ULONG ret = 0;
+    CHECK(pNtQueryEvent(h, 0, &ei, 4, &ret) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(pNtQueryEvent(h, 1, &ei, sizeof ei, &ret) == ST_INVALID_INFO_CLASS);
+    CHECK(pNtQueryEvent((HANDLE)0xdead0, 0, &ei, sizeof ei, &ret) == ST_INVALID_HANDLE);
+    CHECK(pNtSetEvent((HANDLE)0xdead0, NULL) == ST_INVALID_HANDLE);
+    CloseHandle(h2); CloseHandle(h);
+    CHECK(pNtOpenEvent(&h, EVENT_ALL_ACCESS, &oa) == ST_NAME_NOT_FOUND);                         /* gone with its last handle */
+    CHECK(pNtOpenEvent(&h, EVENT_ALL_ACCESS, NULL) == ST_PATH_SYNTAX_BAD);
+    us(&name, L"tt_nt_event"); CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_PATH_SYNTAX_BAD);   /* not absolute */
+    us(&name, L"\\Foo\\tt_nt_event"); CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_PATH_NOT_FOUND);
+    us(&name, L"\\BaseNamedObjects\\a\\b"); CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_PATH_NOT_FOUND);
+    /* unnamed (no attributes, or an empty name) */
+    CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, NULL, 0, TRUE) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0);
+    CHECK(pNtQueryEvent(h, 0, &ei, sizeof ei, &ret) == 0 && ei.type == 0 && ei.state == 1 && ret == 8);
+    CloseHandle(h);
+    /* sessions and directory handles name the same objects */
+    us(&name, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_ev2");
+    CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE) == 0);
+    HANDLE dir = NULL;
+    CHECK(pBaseGetNamedObjectDirectory(&dir) == 0 && dir);
+    OA rel = { sizeof rel, dir, &name, 0 }; us(&name, L"tt_nt_ev2");
+    CHECK(pNtOpenEvent(&h2, EVENT_ALL_ACCESS, &rel) == 0);
+    CHECK(pNtSetEvent(h2, NULL) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0);
+    CloseHandle(h2);
+    us(&name, L"\\tt_nt_ev2"); CHECK(pNtOpenEvent(&h2, EVENT_ALL_ACCESS, &rel) == ST_PATH_SYNTAX_BAD);   /* absolute under a root */
+    rel.RootDirectory = h; us(&name, L"tt_nt_ev2"); CHECK(pNtOpenEvent(&h2, EVENT_ALL_ACCESS, &rel) == ST_TYPE_MISMATCH);   /* not a directory */
+    us(&name, L"\\BaseNamedObjects"); HANDLE d2;
+    CHECK(pNtOpenDirectoryObject(&d2, 0xF000F, &oa) == 0); CloseHandle(d2);
+    us(&name, L"\\NoSuchDirectory"); CHECK(pNtOpenDirectoryObject(&d2, 0xF000F, &oa) == ST_NAME_NOT_FOUND);
+    CloseHandle(h);
+
+    /* ---- mutants ---- */
+    struct { LONG count; BOOLEAN mine, abandoned; } mi;
+    us(&name, L"\\BaseNamedObjects\\tt_nt_mutant");
+    CHECK(pNtCreateMutant(&h, MUTANT_ALL_ACCESS, &oa, TRUE) == 0);
+    CHECK(pNtQueryMutant(h, 0, &mi, sizeof mi, &ret) == 0 && mi.count == 0 && mi.mine && !mi.abandoned && ret == 8);
+    CHECK(WaitForSingleObject(h, 0) == WAIT_OBJECT_0);
+    CHECK(pNtQueryMutant(h, 0, &mi, sizeof mi, NULL) == 0 && mi.count == -1);
+    CHECK(pNtReleaseMutant(h, &prev) == 0 && prev == -1);
+    CHECK(pNtReleaseMutant(h, &prev) == 0 && prev == 0);
+    prev = 77; CHECK(pNtReleaseMutant(h, &prev) == (NTSTATUS)0xC0000046 && prev == 77);   /* STATUS_MUTANT_NOT_OWNED */
+    CHECK(pNtQueryMutant(h, 0, &mi, sizeof mi, NULL) == 0 && mi.count == 1 && !mi.mine);
+    CHECK(pNtQueryMutant(h, 0, &mi, 0, NULL) == ST_INFO_LENGTH_MISMATCH && pNtQueryMutant(h, 0x42, &mi, sizeof mi, NULL) == ST_INVALID_INFO_CLASS);
+    CHECK(pNtOpenMutant(&h2, MUTANT_ALL_ACCESS, &oa) == 0); CloseHandle(h2);
+    CHECK(pNtOpenEvent(&h2, EVENT_ALL_ACCESS, &oa) == ST_TYPE_MISMATCH);                       /* a mutant, not an event */
+    CHECK(pNtCreateEvent(&h2, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_TYPE_MISMATCH);
+    CHECK(pNtSetEvent(h, NULL) == ST_TYPE_MISMATCH && pNtQueryEvent(h, 0, &ei, sizeof ei, NULL) == ST_TYPE_MISMATCH);
+    CloseHandle(h);
+
+    /* ---- semaphores ---- */
+    LONG si[2];
+    us(&name, L"\\BaseNamedObjects\\tt_nt_sem");
+    CHECK(pNtCreateSemaphore(&h, SEMAPHORE_ALL_ACCESS, &oa, 3, 2) == ST_INVALID_PARAMETER);
+    CHECK(pNtCreateSemaphore(&h, SEMAPHORE_ALL_ACCESS, &oa, 0, 0) == ST_INVALID_PARAMETER);
+    CHECK(pNtCreateSemaphore(&h, SEMAPHORE_ALL_ACCESS, &oa, -1, 2) == ST_INVALID_PARAMETER);
+    CHECK(pNtCreateSemaphore(&h, SEMAPHORE_ALL_ACCESS, &oa, 1, 3) == 0);
+    CHECK(pNtQuerySemaphore(h, 0, si, sizeof si, &ret) == 0 && si[0] == 1 && si[1] == 3);
+    CHECK(pNtReleaseSemaphore(h, 2, &prev) == 0 && prev == 1);
+    prev = 77; CHECK(pNtReleaseSemaphore(h, 1, &prev) == (NTSTATUS)0xC0000047 && prev == 77);   /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */
+    CHECK(pNtReleaseSemaphore(h, 0, &prev) == ST_INVALID_PARAMETER);
+    CHECK(pNtOpenSemaphore(&h2, SEMAPHORE_ALL_ACCESS, &oa) == 0);
+    CHECK(WaitForSingleObject(h2, 0) == WAIT_OBJECT_0 && pNtQuerySemaphore(h, 0, si, sizeof si, NULL) == 0 && si[0] == 2);
+    CHECK(pNtQuerySemaphore(h, 0, si, 4, NULL) == ST_INFO_LENGTH_MISMATCH);
+    CloseHandle(h2); CloseHandle(h);
+
+    /* ---- timers ---- */
+    struct { LARGE_INTEGER left; BOOLEAN state; } ti;
+    BOOLEAN bprev = 9;
+    us(&name, L"\\BaseNamedObjects\\tt_nt_timer");
+    CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 2) == ST_INVALID_PARAMETER);
+    CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 0 /* NotificationTimer */) == 0);
+    CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, &ret) == 0 && ti.left.QuadPart == 0 && !ti.state && ret == 16);
+    LARGE_INTEGER due; due.QuadPart = -50 * 10000;   /* 50 ms */
+    CHECK(pNtSetTimer(h, &due, NULL, NULL, FALSE, 0, &bprev) == 0 && bprev == FALSE);
+    CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, NULL) == 0 && ti.left.QuadPart > 0 && ti.left.QuadPart <= 50 * 10000 && !ti.state);
+    CHECK(pNtOpenTimer(&h2, TIMER_ALL_ACCESS, &oa) == 0);
+    HANDLE k32t = pOpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, L"tt_nt_timer");
+    CHECK(k32t != NULL);
+    CHECK(WaitForSingleObject(k32t, 2000) == WAIT_OBJECT_0);
+    CHECK(pNtQueryTimer(h2, 0, &ti, sizeof ti, NULL) == 0 && ti.state && ti.left.QuadPart == 0);
+    CHECK(pNtSetTimer(h, &due, NULL, NULL, FALSE, 0, &bprev) == 0 && bprev == TRUE);   /* set resets it */
+    CHECK(pNtCancelTimer(h, &bprev) == 0 && bprev == FALSE);
+    CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, NULL) == 0 && ti.left.QuadPart == 0);
+    CHECK(pNtSetTimer(h, &due, NULL, NULL, FALSE, -1, NULL) == ST_INVALID_PARAMETER);
+    CHECK(pNtSetTimer(h, &due, NULL, NULL, TRUE, 0, NULL) == (NTSTATUS)0x40000025);     /* STATUS_TIMER_RESUME_IGNORED */
+    CHECK(pNtQueryTimer(h, 0, &ti, 8, NULL) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(pNtSetTimer((HANDLE)0xdead0, &due, NULL, NULL, FALSE, 0, NULL) == ST_INVALID_HANDLE);
+    CHECK(pNtCancelTimer(GetCurrentThread(), NULL) == ST_TYPE_MISMATCH);
+    /* kernel32 names: the timer's name belongs to a timer */
+    SetLastError(0);
+    CHECK(CreateEventW(NULL, FALSE, FALSE, L"tt_nt_timer") == NULL && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE t2 = CreateWaitableTimerW(NULL, FALSE, L"tt_nt_timer");
+    CHECK(t2 && GetLastError() == ERROR_ALREADY_EXISTS); CloseHandle(t2);
+    CHECK(pOpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, L"tt_no_such_timer") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(pOpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, L"tt_nt_evname");
+    CHECK(pOpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, L"tt_nt_evname") == NULL && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(CreateWaitableTimerW(NULL, FALSE, L"tt_nt_evname") == NULL && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ev);
+    CloseHandle(k32t); CloseHandle(h2); CloseHandle(h);
+    CHECK(pOpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, L"tt_nt_timer") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    /* ---- NtSignalAndWaitForSingleObject ---- */
+    HANDLE e1 = CreateEventW(NULL, FALSE, FALSE, NULL), e2 = CreateEventW(NULL, TRUE, TRUE, NULL);
+    LARGE_INTEGER zero; zero.QuadPart = 0;
+    CHECK(pNtSignalAndWaitForSingleObject(e1, e2, FALSE, &zero) == 0 && WaitForSingleObject(e1, 0) == WAIT_OBJECT_0);
+    ResetEvent(e2);
+    CHECK(pNtSignalAndWaitForSingleObject(e1, e2, FALSE, &zero) == 0x102 /* STATUS_TIMEOUT */);
+    HANDLE m = CreateMutexW(NULL, FALSE, NULL);
+    CHECK(pNtSignalAndWaitForSingleObject(m, e2, FALSE, &zero) == (NTSTATUS)0xC0000046);       /* not owned */
+    CHECK(pNtSignalAndWaitForSingleObject((HANDLE)0xdead0, e2, FALSE, &zero) == ST_INVALID_HANDLE);
+    CloseHandle(m); CloseHandle(e1); CloseHandle(e2);
+
+    /* ---- keyed events ---- */
+    LARGE_INTEGER tmo; tmo.QuadPart = -100000;   /* 10 ms */
+    us(&name, L"\\BaseNamedObjects\\tt_nt_keyed");
+    CHECK(pNtCreateKeyedEvent(&h, 0xF0003, &oa, 1) == ST_INVALID_PARAMETER);
+    CHECK(pNtCreateKeyedEvent(&h, 0xF0003 /* KEYEDEVENT_ALL_ACCESS */, &oa, 0) == 0);
+    CHECK(pNtCreateKeyedEvent(&h2, 0xF0003, &oa, 0) == ST_NAME_COLLISION);
+    CHECK(pNtWaitForKeyedEvent(h, (void *)255, FALSE, &tmo) == (NTSTATUS)0xC00000EF);          /* odd key: STATUS_INVALID_PARAMETER_1 */
+    CHECK(pNtReleaseKeyedEvent(h, (void *)255, FALSE, &tmo) == (NTSTATUS)0xC00000EF);
+    CHECK(pNtWaitForKeyedEvent(h, (void *)254, FALSE, &tmo) == 0x102 && pNtReleaseKeyedEvent(h, (void *)254, FALSE, &tmo) == 0x102);
+    CHECK(pNtWaitForKeyedEvent(NULL, (void *)8, FALSE, &tmo) == 0x102);                          /* the process's own keyed event */
+    CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)8, FALSE, &tmo) == ST_INVALID_HANDLE);
+    pWaitKeyed = pNtWaitForKeyedEvent; pReleaseKeyed = pNtReleaseKeyedEvent;
+    CHECK(pNtOpenKeyedEvent(&h2, 0xF0003, &oa) == 0);
+    HANDLE th = CreateThread(NULL, 0, keyed_thread, h2, 0, NULL);
+    for (ULONG_PTR i = 0; i < 10; i++) {   /* the thread releases what this one waits for, and the other way round */
+        st = (i & 1) ? pNtReleaseKeyedEvent(h, (void *)(i * 2), FALSE, NULL) : pNtWaitForKeyedEvent(h, (void *)(i * 2), FALSE, NULL);
+        CHECK(st == 0);
+    }
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && keyed_progress == 10);
+    CloseHandle(th); CloseHandle(h2); CloseHandle(h);
+    CHECK(pNtCreateKeyedEvent(&h, 1 /* KEYEDEVENT_WAIT */, &oa, 0) == 0);
+    CHECK(pNtWaitForKeyedEvent(h, (void *)8, FALSE, &tmo) == 0x102 && pNtReleaseKeyedEvent(h, (void *)8, FALSE, &tmo) == ST_ACCESS_DENIED);
+    CloseHandle(h);
+    CHECK(pNtCreateKeyedEvent(&h, GENERIC_WRITE, &oa, 0) == 0);                                   /* GENERIC_WRITE: wake */
+    CHECK(pNtWaitForKeyedEvent(h, (void *)8, FALSE, &tmo) == ST_ACCESS_DENIED && pNtReleaseKeyedEvent(h, (void *)8, FALSE, &tmo) == 0x102);
+    CHECK(pNtCreateEvent(&h2, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_TYPE_MISMATCH);              /* the name is a keyed event's */
+    CloseHandle(h);
+    HANDLE plain = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(pNtWaitForKeyedEvent(plain, (void *)8, FALSE, &tmo) == ST_TYPE_MISMATCH);
+    CHECK(pNtOpenKeyedEvent(&h2, 0xF0003, &oa) == ST_NAME_NOT_FOUND);
+    CloseHandle(plain);
+
+    /* ---- alert by thread id ---- */
+    pAlert = pNtAlertThreadByThreadId; pWaitAlert = pNtWaitForAlertByThreadId;
+    CHECK(pNtWaitForAlertByThreadId(NULL, &tmo) == 0x102);
+    CHECK(pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)GetCurrentThreadId()) == 0);
+    CHECK(pNtWaitForAlertByThreadId(NULL, &tmo) == 0x101 /* STATUS_ALERTED: the earlier alert */);
+    CHECK(pNtWaitForAlertByThreadId(NULL, &tmo) == 0x102);   /* consumed */
+    DWORD tid = 0;
+    th = CreateThread(NULL, 0, alert_thread, NULL, 0, &tid);
+    Sleep(30);
+    CHECK(pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)tid) == 0);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && alert_result == 0x101);
+    CloseHandle(th);
+    CHECK(pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)0x7FFFFFF0) == (NTSTATUS)0xC000000B);    /* STATUS_INVALID_CID */
+}
 
 int main(void)
 {
@@ -296,6 +555,8 @@ int main(void)
             CHECK(nocallouts(GetModuleHandleA(NULL)) == 0 && nocallouts((HMODULE)0x7654) == (LONG)0xC0000135);
         }
     }
+
+    test_sync_objects();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

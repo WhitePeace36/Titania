@@ -6,7 +6,7 @@
  *   files      NtCreateFile/NtOpenFile (\??\ paths, RootDirectory-relative names), Query/Set
  *              InformationFile, QueryVolumeInformationFile, QueryDirectoryFile, NtClose
  *   system     NtQuerySystemInformation, NtQueryInformationProcess/Thread, NtSetInformationThread
- *   objects    NtQueryObject, NtDuplicateObject, NtWait*, events, mutants, semaphores
+ *   objects    NtQueryObject, NtDuplicateObject, NtWait* (events, mutants, ...: ntdll_obj.cpp)
  *   memory     Nt{Allocate,Free,Protect,Query}VirtualMemory
  *   registry   NtOpenKey/NtCreateKey/NtQueryValueKey/..., \Registry\Machine and \Registry\User\<sid>
  *   Rtl        string and path helpers
@@ -917,38 +917,7 @@ static WINAPI NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, co
     DWORD r = tt_wait_single(h, timeout_ms(t), alertable);
     return r == 0xFFFFFFFF ? ST_INVALID_HANDLE : (NTSTATUS_)r;
 }
-static WINAPI NTSTATUS_ tt_NtCreateEvent(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, int type, BOOLEAN initial)
-{
-    (void)access;
-    FN(ce, "kernel32", CreateEventW, HANDLE (WINAPI *CreateEventW_t)(void *, BOOL, BOOL, const WCHAR *));
-    std::u16string name = oa && oa->ObjectName ? ustr(oa->ObjectName) : u"";
-    size_t bs = name.rfind(u'\\'); if (bs != std::u16string::npos) name = name.substr(bs + 1);
-    HANDLE h = ce(NULL, type == 0 /* NotificationEvent = manual */, initial, name.empty() ? NULL : (const WCHAR *)name.c_str());
-    if (!h) return ST_NO_MEMORY;
-    *out = h;
-    return ST_SUCCESS;
-}
-static WINAPI NTSTATUS_ tt_NtSetEvent(HANDLE h, LONG *prev) { FN(se, "kernel32", SetEvent, BOOL (WINAPI *SetEvent_t)(HANDLE)); if (prev) *prev = 0; return se(h) ? ST_SUCCESS : ST_INVALID_HANDLE; }
-static WINAPI NTSTATUS_ tt_NtResetEvent(HANDLE h, LONG *prev) { FN(re, "kernel32", ResetEvent, BOOL (WINAPI *ResetEvent_t)(HANDLE)); if (prev) *prev = 0; return re(h) ? ST_SUCCESS : ST_INVALID_HANDLE; }
-static WINAPI NTSTATUS_ tt_NtClearEvent(HANDLE h) { return tt_NtResetEvent(h, NULL); }
-static WINAPI NTSTATUS_ tt_NtCreateMutant(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, BOOLEAN owner)
-{
-    (void)access; (void)oa;
-    FN(cm, "kernel32", CreateMutexW, HANDLE (WINAPI *CreateMutexW_t)(void *, BOOL, const WCHAR *));
-    HANDLE h = cm(NULL, owner, NULL);
-    if (!h) return ST_NO_MEMORY;
-    *out = h; return ST_SUCCESS;
-}
-static WINAPI NTSTATUS_ tt_NtReleaseMutant(HANDLE h, LONG *prev) { FN(rm, "kernel32", ReleaseMutex, BOOL (WINAPI *ReleaseMutex_t)(HANDLE)); if (prev) *prev = 0; return rm(h) ? ST_SUCCESS : (NTSTATUS_)0xC0000046 /* STATUS_MUTANT_NOT_OWNED */; }
-static WINAPI NTSTATUS_ tt_NtCreateSemaphore(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, LONG init, LONG max)
-{
-    (void)access; (void)oa;
-    FN(cs, "kernel32", CreateSemaphoreW, HANDLE (WINAPI *CreateSemaphoreW_t)(void *, LONG, LONG, const WCHAR *));
-    HANDLE h = cs(NULL, init, max, NULL);
-    if (!h) return ST_INVALID_PARAMETER;
-    *out = h; return ST_SUCCESS;
-}
-static WINAPI NTSTATUS_ tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev) { FN(rs, "kernel32", ReleaseSemaphore, BOOL (WINAPI *ReleaseSemaphore_t)(HANDLE, LONG, LONG *)); return rs(h, n, prev) ? ST_SUCCESS : (NTSTATUS_)0xC0000047 /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */; }
+/* events, mutants, semaphores, timers, keyed events: src/ntdll_obj.cpp */
 
 /* ================================================================== virtual memory */
 
@@ -1471,9 +1440,7 @@ TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile), TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile), TT_X(NtCreateNamedPipeFile),
     TT_X(NtFlushBuffersFile), TT_X(NtQuerySystemInformation), TT_X(NtQueryInformationProcess), TT_X(NtSetInformationProcess),
     TT_X(NtQueryInformationThread), TT_X(NtSetInformationThread), TT_X(NtYieldExecution), TT_X(NtQueryObject),
-    TT_X(NtDuplicateObject), TT_X(NtWaitForMultipleObjects), TT_X(NtWaitForSingleObject), TT_X(NtCreateEvent), TT_X(NtSetEvent),
-    TT_X(NtResetEvent), TT_X(NtClearEvent), TT_X(NtCreateMutant), TT_X(NtReleaseMutant), TT_X(NtCreateSemaphore),
-    TT_X(NtReleaseSemaphore), TT_X(NtAllocateVirtualMemory), TT_X(NtFreeVirtualMemory), TT_X(NtProtectVirtualMemory),
+    TT_X(NtDuplicateObject), TT_X(NtWaitForMultipleObjects), TT_X(NtWaitForSingleObject), TT_X(NtAllocateVirtualMemory), TT_X(NtFreeVirtualMemory), TT_X(NtProtectVirtualMemory),
     TT_X(NtQueryVirtualMemory), TT_X(NtFlushInstructionCache), TT_X(NtCreateKey), TT_X(NtOpenKey), TT_X(NtOpenKeyEx),
     TT_X(NtDeleteKey), TT_X(NtFlushKey), TT_X(NtSetValueKey), TT_X(NtDeleteValueKey), TT_X(NtQueryValueKey),
     TT_X(NtEnumerateValueKey), TT_X(NtEnumerateKey), TT_X(NtQueryKey), TT_X(RtlFormatCurrentUserKeyPath), TT_X(RtlOpenCurrentUser),

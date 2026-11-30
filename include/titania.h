@@ -359,6 +359,7 @@ typedef struct tt_thread {
     int in_alertable;
     void *stack_base, *stack_limit;
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
+    uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
     struct tt_thread *next;
 } tt_thread;
 
@@ -555,6 +556,7 @@ void tt_obj_unlock(tt_object *o);
 void tt_obj_wake_locked(tt_object *o);
 void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
+bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/2): the state before */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
 /* no-suspend regions: SuspendThread does not stop a thread while it holds Titania locks a
  * suspender may need (the memory table: a sampling profiler calls VirtualQuery while its target
@@ -581,6 +583,7 @@ DWORD tt_handle_access(HANDLE h);
 void tt_dirwatch_destroy(tt_object *o);           /* dirwatch.cpp: ReadDirectoryChangesW state */
 bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
 void tt_named_register(tt_object *o);           /* sync.cpp: index a named object for lookups by name */
+tt_object *tt_named_lookup(const char *name);  /* sync.cpp: this process's object of that name (+ a reference) or NULL */
 DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rights */
 DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
 

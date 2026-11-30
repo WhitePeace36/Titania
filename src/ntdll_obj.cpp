@@ -1,0 +1,622 @@
+/*
+ * ntdll's synchronisation objects as programs call them directly (tests/ntdll.c):
+ *
+ *   names        OBJECT_ATTRIBUTES names in the object namespace: \BaseNamedObjects\x,
+ *                \Sessions\<n>\BaseNamedObjects\x, or relative to a directory handle from
+ *                NtOpenDirectoryObject/BaseGetNamedObjectDirectory; OBJ_OPENIF, OBJ_INHERIT;
+ *                all map onto the kernel32 namespace (one session)
+ *   events       NtCreate/Open/Set/Reset/Clear/Pulse/QueryEvent, NtSetEventBoostPriority (with
+ *                the previous state)
+ *   mutants      NtCreate/Open/Release/QueryMutant; semaphores NtCreate/Open/Release/QuerySemaphore
+ *   timers       NtCreate/Open/Set/Cancel/QueryTimer
+ *   waits        NtSignalAndWaitForSingleObject
+ *   keyed events NtCreate/OpenKeyedEvent, NtWaitForKeyedEvent/NtReleaseKeyedEvent (a release
+ *                waits for its waiter and the other way round; process-local)
+ *   alerts       NtAlertThreadByThreadId/NtWaitForAlertByThreadId
+ */
+#include "titania.h"
+#include <errno.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <time.h>
+#include <unistd.h>
+#include <string>
+
+typedef DWORD ACCESS_MASK;
+
+namespace {
+
+constexpr NTSTATUS ST_SUCCESS = 0, ST_ALERTED = 0x101, ST_TIMEOUT = 0x102, ST_USER_APC = 0xC0,
+    ST_OBJECT_NAME_EXISTS = 0x40000000, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004,
+    ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_CID = (NTSTATUS)0xC000000B,
+    ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_ACCESS_DENIED = (NTSTATUS)0xC0000022,
+    ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_OBJECT_NAME_INVALID = (NTSTATUS)0xC0000033,
+    ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034, ST_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035,
+    ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A, ST_OBJECT_PATH_SYNTAX_BAD = (NTSTATUS)0xC000003B,
+    ST_MUTANT_NOT_OWNED = (NTSTATUS)0xC0000046, ST_SEMAPHORE_LIMIT_EXCEEDED = (NTSTATUS)0xC0000047,
+    ST_INVALID_PARAMETER_1 = (NTSTATUS)0xC00000EF;
+constexpr ULONG OBJ_INHERIT = 0x2, OBJ_OPENIF = 0x80;
+constexpr int DIR_KIND = 0x4E544449, KEYED_KIND = 0x4E544B45;   /* custom object kinds */
+
+struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
+struct SA { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
+
+template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+
+bool ieq_prefix(const WCHAR *s, size_t n, const char *p, size_t *used)
+{
+    size_t i = 0;
+    for (; p[i]; i++) {
+        if (i >= n) return false;
+        WCHAR c = s[i]; if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + 32);
+        char d = p[i]; if (d >= 'A' && d <= 'Z') d = (char)(d + 32);
+        if (c != (WCHAR)(unsigned char)d) return false;
+    }
+    *used = i;
+    return true;
+}
+/* "\BaseNamedObjects" or "\Sessions\<n>\BaseNamedObjects" (whole string, any case): its length */
+size_t bno_prefix(const WCHAR *s, size_t n)
+{
+    size_t u;
+    if (ieq_prefix(s, n, "\\BaseNamedObjects", &u)) return u;
+    if (!ieq_prefix(s, n, "\\Sessions\\", &u)) return 0;
+    size_t i = u;
+    while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    if (i == u) return 0;
+    size_t v;
+    if (!ieq_prefix(s + i, n - i, "\\BaseNamedObjects", &v)) return 0;
+    return i + v;
+}
+/* the kernel32 name (UTF-16, may be empty: unnamed) of an object's OBJECT_ATTRIBUTES */
+NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name)
+{
+    out.clear();
+    if (!oa || !oa->ObjectName || (!oa->ObjectName->Length && !oa->RootDirectory)) return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_SUCCESS;
+    const WCHAR *s = oa->ObjectName->Buffer;
+    size_t n = oa->ObjectName->Length / 2;
+    if (oa->RootDirectory) {
+        tt::Ref r = tt::handle(oa->RootDirectory, 0);
+        if (!r) return ST_INVALID_HANDLE;
+        if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        if (n && s[0] == '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+    } else {
+        if (!n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+        size_t p = bno_prefix(s, n);
+        if (!p) return ST_OBJECT_PATH_NOT_FOUND;
+        if (p == n) return ST_OBJECT_TYPE_MISMATCH;   /* the directory itself */
+        if (s[p] != '\\') return ST_OBJECT_PATH_NOT_FOUND;
+        s += p + 1; n -= p + 1;
+    }
+    if (!n) return ST_OBJECT_NAME_INVALID;
+    /* Global\, Local\ and Session\ are the namespace's own links; other '\' would be subdirectories */
+    size_t u;
+    const WCHAR *rest = s; size_t rn = n;
+    if (ieq_prefix(s, n, "Global\\", &u) || ieq_prefix(s, n, "Local\\", &u)) { rest = s + u; rn = n - u; }
+    for (size_t i = 0; i < rn; i++) if (rest[i] == '\\') return ST_OBJECT_PATH_NOT_FOUND;
+    if (!rn) return ST_OBJECT_NAME_INVALID;
+    out.assign((const char16_t *)s, n);
+    return ST_SUCCESS;
+}
+/* a kernel32 Create* result: name exists -> OBJECT_NAME_EXISTS with OBJ_OPENIF, else a collision */
+NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out)
+{
+    if (!h) {
+        switch (tt_get_last_error()) {
+        case ERROR_INVALID_HANDLE: return ST_OBJECT_TYPE_MISMATCH;   /* the name belongs to another type */
+        case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
+        case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
+        default: return ST_NO_MEMORY;
+        }
+    }
+    if (tt_get_last_error() == ERROR_ALREADY_EXISTS) {
+        if (!(oa && (oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return ST_OBJECT_NAME_COLLISION; }
+        *out = h;
+        return ST_OBJECT_NAME_EXISTS;
+    }
+    *out = h;
+    return ST_SUCCESS;
+}
+NTSTATUS opened(HANDLE h, HANDLE *out)
+{
+    if (h) { *out = h; return ST_SUCCESS; }
+    switch (tt_get_last_error()) {
+    case ERROR_INVALID_HANDLE: return ST_OBJECT_TYPE_MISMATCH;
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: return ST_OBJECT_NAME_NOT_FOUND;
+    case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
+    default: return ST_INVALID_PARAMETER;
+    }
+}
+SA sa_of(const OA *oa) { SA sa = { sizeof(SA), oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & OBJ_INHERIT) }; return sa; }
+const WCHAR *wname(const std::u16string &n) { return n.empty() ? NULL : (const WCHAR *)n.c_str(); }
+/* a reference of the given type: INVALID_HANDLE / OBJECT_TYPE_MISMATCH otherwise */
+NTSTATUS typed(HANDLE h, int type, tt::Ref &r)
+{
+    r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    return r->type == type ? ST_SUCCESS : ST_OBJECT_TYPE_MISMATCH;
+}
+uint64_t realtime_100ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
+int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+/* NT timeout (NULL infinite, negative relative 100 ns, positive absolute FILETIME) -> ms for kernel32 */
+DWORD timeout_ms(const LONGLONG *t)
+{
+    if (!t) return INFINITE;
+    LONGLONG v = *t, d = v < 0 ? -v : v - (LONGLONG)realtime_100ns();
+    if (d <= 0) return 0;
+    LONGLONG ms = (d + 9999) / 10000;
+    return ms >= INFINITE ? INFINITE - 1 : (DWORD)ms;
+}
+/* ... -> an absolute CLOCK_MONOTONIC deadline in ns (-1: none) */
+int64_t deadline_ns(const LONGLONG *t)
+{
+    if (!t) return -1;
+    LONGLONG v = *t, d = v < 0 ? -v : v - (LONGLONG)realtime_100ns();
+    return mono_ns() + (d > 0 ? d * 100 : 0);
+}
+/* futex wait on *word while it equals val, up to an absolute monotonic deadline; false: timed out */
+bool futex_wait_until(uint32_t *word, uint32_t val, int64_t deadline)
+{
+    if (deadline < 0) { syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0); return true; }
+    if (mono_ns() >= deadline) return false;
+    struct timespec abs = { (time_t)(deadline / 1000000000), (long)(deadline % 1000000000) };
+    long r = syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, val, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
+    return !(r < 0 && errno == ETIMEDOUT);
+}
+void futex_wake(uint32_t *word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0); }
+/* Nt calls leave the thread's last error alone; the kernel32 calls underneath set it */
+struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+
+} // namespace
+
+/* ================================================================== directories */
+
+static void dir_destroy(void *) {}
+/* the object directories named objects live in; only the BaseNamedObjects directories exist */
+static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    (void)access;
+    if (!out) return ST_ACCESS_VIOLATION;
+    if (!oa || !oa->ObjectName) return ST_OBJECT_PATH_SYNTAX_BAD;
+    const WCHAR *s = oa->ObjectName->Buffer; size_t n = oa->ObjectName->Length / 2;
+    if (oa->RootDirectory || !n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+    while (n > 1 && s[n - 1] == '\\') n--;
+    if (bno_prefix(s, n) != n) return ST_OBJECT_NAME_NOT_FOUND;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.kind = DIR_KIND; o->u.custom.data = NULL; o->u.custom.destroy = dir_destroy;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (oa->Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+    *out = h;
+    return ST_SUCCESS;
+}
+/* kernel32: the session's \Sessions\<n>\BaseNamedObjects directory */
+static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
+{
+    static HANDLE dir;   /* opened once and kept, as kernel32 does */
+    HANDLE d = __atomic_load_n(&dir, __ATOMIC_ACQUIRE);
+    if (!d) {
+        static const char16_t name[] = u"\\Sessions\\1\\BaseNamedObjects";
+        UNICODE_STRING us = {};
+        us.Length = sizeof name - 2; us.MaximumLength = sizeof name; us.Buffer = (WCHAR *)name;
+        OA oa = { sizeof oa, NULL, &us, 0, NULL, NULL };
+        NTSTATUS st = tt_NtOpenDirectoryObject(&d, 0xF000F, &oa);
+        if (st) return st;
+        HANDLE expected = NULL;
+        if (!__atomic_compare_exchange_n(&dir, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close(d); d = expected; }
+        else tt_handle_set_flags(d, 2, 2);   /* HANDLE_FLAG_PROTECT_FROM_CLOSE: the program cannot close it */
+    }
+    *out = d;
+    return ST_SUCCESS;
+}
+
+/* ================================================================== events */
+
+static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
+{
+    KeepLastError keep;
+    if (!out) return ST_ACCESS_VIOLATION;
+    if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationEvent, SynchronizationEvent */
+    std::u16string n; NTSTATUS st = object_name(oa, n, false);
+    if (st) return st;
+    API(ce, "kernel32", CreateEventExW, HANDLE (WINAPI *CreateEventExW_t)(void *, const WCHAR *, DWORD, DWORD));
+    SA sa = sa_of(oa);
+    return created(ce(&sa, wname(n), (type == 0 ? 1u : 0u) | (initial ? 2u : 0u), access), oa, out);
+}
+static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    KeepLastError keep;
+    if (!out) return ST_ACCESS_VIOLATION;
+    std::u16string n; NTSTATUS st = object_name(oa, n, true);
+    if (st) return st;
+    API(oe, "kernel32", OpenEventW, HANDLE (WINAPI *OpenEventW_t)(DWORD, BOOL, const WCHAR *));
+    return opened(oe(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
+}
+static NTSTATUS event_op(HANDLE h, int op, LONG *prev)
+{
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
+    if (st) return st;
+    bool was = tt_event_op_prev(r.get(), op);
+    if (prev) *prev = was;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtSetEvent(HANDLE h, LONG *prev) { return event_op(h, 0, prev); }
+static WINAPI NTSTATUS tt_NtResetEvent(HANDLE h, LONG *prev) { return event_op(h, 1, prev); }
+static WINAPI NTSTATUS tt_NtClearEvent(HANDLE h) { return event_op(h, 1, NULL); }
+static WINAPI NTSTATUS tt_NtPulseEvent(HANDLE h, LONG *prev) { return event_op(h, 2, prev); }
+static WINAPI NTSTATUS tt_NtSetEventBoostPriority(HANDLE h) { return event_op(h, 0, NULL); }
+/* EventBasicInformation: { EVENT_TYPE EventType; LONG EventState; } */
+static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+{
+    if (cls != 0) return ST_INVALID_INFO_CLASS;
+    if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
+    if (st) return st;
+    tt_obj_lock(r.get()); tt_shobj_lock(r.get());
+    LONG type = tt_evs(r)->manual ? 0 : 1, state = tt_evs(r)->signaled;
+    tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
+    ((LONG *)buf)[0] = type; ((LONG *)buf)[1] = state;
+    if (ret) *ret = 8;
+    return ST_SUCCESS;
+}
+
+/* ================================================================== mutants */
+
+static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
+{
+    KeepLastError keep;
+    if (!out) return ST_ACCESS_VIOLATION;
+    std::u16string n; NTSTATUS st = object_name(oa, n, false);
+    if (st) return st;
+    API(cm, "kernel32", CreateMutexExW, HANDLE (WINAPI *CreateMutexExW_t)(void *, const WCHAR *, DWORD, DWORD));
+    SA sa = sa_of(oa);
+    return created(cm(&sa, wname(n), owner ? 1 : 0, access), oa, out);
+}
+static WINAPI NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    KeepLastError keep;
+    if (!out) return ST_ACCESS_VIOLATION;
+    std::u16string n; NTSTATUS st = object_name(oa, n, true);
+    if (st) return st;
+    API(om, "kernel32", OpenMutexW, HANDLE (WINAPI *OpenMutexW_t)(DWORD, BOOL, const WCHAR *));
+    return opened(om(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
+}
+/* MUTANT_BASIC_INFORMATION.CurrentCount: 1 free, 0 owned once, -(n-1) owned n times */
+static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
+{
+    tt_obj_lock(o); tt_shobj_lock(o);
+    tt_mutex_state *m = tt_mxs(o);
+    *count = m->owner ? 1 - (LONG)m->recursion : 1;
+    *mine = m->owner && m->owner == tt_current()->tid;
+    *abandoned = m->abandoned;
+    tt_shobj_unlock(o); tt_obj_unlock(o);
+}
+static WINAPI NTSTATUS tt_NtReleaseMutant(HANDLE h, LONG *prev)
+{
+    KeepLastError keep;
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
+    if (st) return st;
+    LONG count; bool mine, ab;
+    mutant_state(r.get(), &count, &mine, &ab);   /* only the owner changes the count of an owned mutex */
+    if (!mine) return ST_MUTANT_NOT_OWNED;
+    API(rm, "kernel32", ReleaseMutex, BOOL (WINAPI *ReleaseMutex_t)(HANDLE));
+    if (!rm(h)) return ST_MUTANT_NOT_OWNED;
+    if (prev) *prev = count;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+{
+    if (cls != 0) return ST_INVALID_INFO_CLASS;
+    if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
+    if (st) return st;
+    LONG count; bool mine, ab;
+    mutant_state(r.get(), &count, &mine, &ab);
+    struct { LONG CurrentCount; BOOLEAN OwnedByCaller, AbandonedState; } *mi = (decltype(mi))buf;
+    mi->CurrentCount = count; mi->OwnedByCaller = mine; mi->AbandonedState = ab;
+    if (ret) *ret = 8;
+    return ST_SUCCESS;
+}
+
+/* ================================================================== semaphores */
+
+static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
+{
+    KeepLastError keep;
+    if (!out) return ST_ACCESS_VIOLATION;
+    if (max <= 0 || init < 0 || init > max) return ST_INVALID_PARAMETER;
+    std::u16string n; NTSTATUS st = object_name(oa, n, false);
+    if (st) return st;
+    API(cs, "kernel32", CreateSemaphoreExW, HANDLE (WINAPI *CreateSemaphoreExW_t)(void *, LONG, LONG, const WCHAR *, DWORD, DWORD));
+    SA sa = sa_of(oa);
+    return created(cs(&sa, init, max, wname(n), 0, access), oa, out);
+}
+static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    KeepLastError keep;
+    if (!out) return ST_ACCESS_VIOLATION;
+    std::u16string n; NTSTATUS st = object_name(oa, n, true);
+    if (st) return st;
+    API(os, "kernel32", OpenSemaphoreW, HANDLE (WINAPI *OpenSemaphoreW_t)(DWORD, BOOL, const WCHAR *));
+    return opened(os(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
+}
+static WINAPI NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
+{
+    KeepLastError keep;
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
+    if (st) return st;
+    if (n <= 0) return ST_INVALID_PARAMETER;
+    API(rs, "kernel32", ReleaseSemaphore, BOOL (WINAPI *ReleaseSemaphore_t)(HANDLE, LONG, LONG *));
+    LONG p = 0;
+    if (!rs(h, n, &p)) return ST_SEMAPHORE_LIMIT_EXCEEDED;
+    if (prev) *prev = p;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+{
+    if (cls != 0) return ST_INVALID_INFO_CLASS;
+    if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
+    if (st) return st;
+    tt_obj_lock(r.get()); tt_shobj_lock(r.get());
+    LONG c = tt_sms(r)->count, m = tt_sms(r)->max;
+    tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
+    ((LONG *)buf)[0] = c; ((LONG *)buf)[1] = m;
+    if (ret) *ret = 8;
+    return ST_SUCCESS;
+}
+
+/* ================================================================== timers */
+
+static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
+{
+    KeepLastError keep;
+    if (!out) return ST_ACCESS_VIOLATION;
+    if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationTimer, SynchronizationTimer */
+    std::u16string n; NTSTATUS st = object_name(oa, n, false);
+    if (st) return st;
+    API(ct, "kernel32", CreateWaitableTimerExW, HANDLE (WINAPI *CreateWaitableTimerExW_t)(void *, const WCHAR *, DWORD, DWORD));
+    SA sa = sa_of(oa);
+    return created(ct(&sa, wname(n), type == 0 ? 1 : 0, access), oa, out);
+}
+static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    KeepLastError keep;
+    if (!out) return ST_ACCESS_VIOLATION;
+    std::u16string n; NTSTATUS st = object_name(oa, n, true);
+    if (st) return st;
+    API(ot, "kernel32", OpenWaitableTimerW, HANDLE (WINAPI *OpenWaitableTimerW_t)(DWORD, BOOL, const WCHAR *));
+    return opened(ot(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
+}
+static bool timer_signaled(tt_object *o) { tt_obj_lock(o); bool s = o->u.timer.signaled; tt_obj_unlock(o); return s; }
+/* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
+static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
+{
+    KeepLastError keep;
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
+    if (st) return st;
+    if (!due) return ST_ACCESS_VIOLATION;
+    if (period < 0) return ST_INVALID_PARAMETER;
+    bool was = timer_signaled(r.get());
+    API(swt, "kernel32", SetWaitableTimer, BOOL (WINAPI *SetWaitableTimer_t)(HANDLE, const LONGLONG *, LONG, void *, void *, BOOL));
+    if (!swt(h, due, period, apc, ctx, FALSE)) return ST_INVALID_PARAMETER;
+    if (prev) *prev = was;
+    return resume ? (NTSTATUS)0x40000025 /* STATUS_TIMER_RESUME_IGNORED: no wake from suspend */ : ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
+{
+    KeepLastError keep;
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
+    if (st) return st;
+    API(cwt, "kernel32", CancelWaitableTimer, BOOL (WINAPI *CancelWaitableTimer_t)(HANDLE));
+    cwt(h);
+    if (state) *state = timer_signaled(r.get());
+    return ST_SUCCESS;
+}
+/* TimerBasicInformation: { LARGE_INTEGER RemainingTime; BOOLEAN TimerState; } (16 bytes) */
+static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+{
+    if (cls != 0) return ST_INVALID_INFO_CLASS;
+    if (len != 16) return ST_INFO_LENGTH_MISMATCH;
+    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
+    if (st) return st;
+    tt_obj_lock(r.get());
+    bool armed = r->u.timer.armed, sig = r->u.timer.signaled;
+    int64_t due = r->u.timer.due;
+    tt_obj_unlock(r.get());
+    int64_t left = armed ? (due - mono_ns()) / 100 : 0;
+    memset(buf, 0, 16);
+    *(LONGLONG *)buf = left > 0 ? left : 0;
+    ((BOOLEAN *)buf)[8] = sig;
+    if (ret) *ret = 16;
+    return ST_SUCCESS;
+}
+
+/* ================================================================== waits */
+
+static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait, BOOLEAN alertable, const LONGLONG *timeout)
+{
+    KeepLastError keep;
+    API(soaw, "kernel32", SignalObjectAndWait, DWORD (WINAPI *SignalObjectAndWait_t)(HANDLE, HANDLE, DWORD, BOOL));
+    DWORD r = soaw(sig, wait, timeout_ms(timeout), alertable);
+    if (r != WAIT_FAILED) return (NTSTATUS)r;   /* 0, 0x80 abandoned, 0xC0 user APC, 0x102 timeout */
+    switch (tt_get_last_error()) {
+    case ERROR_NOT_OWNER: return ST_MUTANT_NOT_OWNED;
+    case ERROR_TOO_MANY_POSTS: return ST_SEMAPHORE_LIMIT_EXCEEDED;
+    case ERROR_INVALID_PARAMETER: return ST_OBJECT_TYPE_MISMATCH;   /* not a signalable object */
+    default: return ST_INVALID_HANDLE;
+    }
+}
+
+/* ================================================================== keyed events */
+
+namespace {
+/* a thread blocked in a keyed event: a waiter (wake == false) or a releaser */
+struct keyed_entry { keyed_entry *next; const void *key; bool releaser; uint32_t done; };
+struct keyed_event { pthread_mutex_t lock; keyed_entry *head; };
+keyed_event global_keyed = { PTHREAD_MUTEX_INITIALIZER, NULL };   /* the NULL handle's keyed event */
+void keyed_destroy(void *p) { keyed_event *k = (keyed_event *)p; pthread_mutex_destroy(&k->lock); delete k; }
+constexpr ACCESS_MASK KEYEDEVENT_WAIT = 1, KEYEDEVENT_WAKE = 2, GENERIC_READ_ = 0x80000000, GENERIC_WRITE_ = 0x40000000,
+    GENERIC_ALL_ = 0x10000000;
+/* the granted rights kept with the handle (never 0: tt_handle_access reads 0 as unrestricted, as
+ * for a duplicated handle) */
+ACCESS_MASK keyed_rights(ACCESS_MASK a)
+{
+    if (a & GENERIC_ALL_) a |= 3;
+    if (a & GENERIC_READ_) a |= KEYEDEVENT_WAIT;
+    if (a & GENERIC_WRITE_) a |= KEYEDEVENT_WAKE;
+    return (a & 0x1F0003) | 0x100000 /* SYNCHRONIZE */;
+}
+/* meet a thread of the other kind waiting on key, or wait for one */
+NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool release)
+{
+    if ((ULONG_PTR)key & 1) return ST_INVALID_PARAMETER_1;
+    tt::Ref ref;
+    keyed_event *k = &global_keyed;
+    if (h) {
+        NTSTATUS st = typed(h, TT_OBJ_CUSTOM, ref);
+        if (st == ST_SUCCESS && ref->u.custom.kind != KEYED_KIND) st = ST_OBJECT_TYPE_MISMATCH;
+        if (st) return st;
+        DWORD rights = tt_handle_access(h);
+        if (rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT))) return ST_ACCESS_DENIED;
+        k = (keyed_event *)ref->u.custom.data;
+    }
+    int64_t deadline = deadline_ns(timeout);
+    pthread_mutex_lock(&k->lock);
+    for (keyed_entry **pp = &k->head; *pp; pp = &(*pp)->next) {
+        keyed_entry *e = *pp;
+        if (e->key == key && e->releaser != release) {
+            *pp = e->next;
+            __atomic_store_n(&e->done, 1, __ATOMIC_RELEASE);
+            futex_wake(&e->done);
+            pthread_mutex_unlock(&k->lock);
+            return ST_SUCCESS;
+        }
+    }
+    keyed_entry me = { NULL, key, release, 0 };
+    keyed_entry **tail = &k->head;
+    while (*tail) tail = &(*tail)->next;
+    *tail = &me;   /* first come, first served */
+    pthread_mutex_unlock(&k->lock);
+    while (!__atomic_load_n(&me.done, __ATOMIC_ACQUIRE)) {
+        if (!futex_wait_until(&me.done, 0, deadline)) {
+            pthread_mutex_lock(&k->lock);
+            bool matched = __atomic_load_n(&me.done, __ATOMIC_ACQUIRE);
+            if (!matched) for (keyed_entry **pp = &k->head; *pp; pp = &(*pp)->next) if (*pp == &me) { *pp = me.next; break; }
+            pthread_mutex_unlock(&k->lock);
+            return matched ? ST_SUCCESS : ST_TIMEOUT;
+        }
+    }
+    return ST_SUCCESS;
+}
+} // namespace
+
+static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, ULONG flags)
+{
+    if (!out) return ST_ACCESS_VIOLATION;
+    if (flags) return ST_INVALID_PARAMETER;
+    std::u16string n; NTSTATUS st = object_name(oa, n, false);
+    if (st) return st;
+    /* named keyed events share this process's namespace index with the other named objects */
+    tt::U8 name(wname(n));
+    if (name) {
+        if (tt_object *ex = tt_named_lookup(name)) {
+            bool keyed = ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KEYED_KIND;
+            if (!keyed) { tt_object_release(ex); return ST_OBJECT_TYPE_MISMATCH; }
+            if (!(oa->Attributes & OBJ_OPENIF)) { tt_object_release(ex); return ST_OBJECT_NAME_COLLISION; }
+            HANDLE h = tt_handle_alloc(ex);
+            if (!h) { tt_object_release(ex); return ST_NO_MEMORY; }
+            tt_handle_set_access(h, keyed_rights(access));
+            if (oa->Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+            *out = h;
+            return ST_OBJECT_NAME_EXISTS;
+        }
+    }
+    keyed_event *k = new keyed_event;
+    pthread_mutex_init(&k->lock, NULL); k->head = NULL;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.kind = KEYED_KIND; o->u.custom.data = k; o->u.custom.destroy = keyed_destroy;
+    if (name) { o->name = strdup(name); tt_named_register(o); }
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    tt_handle_set_access(h, keyed_rights(access));
+    if (oa && (oa->Attributes & OBJ_INHERIT)) tt_handle_set_flags(h, 1, 1);
+    *out = h;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    if (!out) return ST_ACCESS_VIOLATION;
+    std::u16string n; NTSTATUS st = object_name(oa, n, true);
+    if (st) return st;
+    tt::U8 name(wname(n));
+    tt_object *o = tt_named_lookup(name);
+    if (!o) return ST_OBJECT_NAME_NOT_FOUND;
+    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KEYED_KIND) { tt_object_release(o); return ST_OBJECT_TYPE_MISMATCH; }
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    tt_handle_set_access(h, keyed_rights(access));
+    if (oa->Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+    *out = h;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtWaitForKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
+{
+    (void)alertable;
+    return keyed_op(h, key, timeout, false);
+}
+static WINAPI NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
+{
+    (void)alertable;
+    return keyed_op(h, key, timeout, true);
+}
+
+/* ================================================================== alert by thread id */
+
+static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
+{
+    pid_t want = (pid_t)(ULONG_PTR)tid;
+    pthread_mutex_lock(&tt_threads_lock);   /* keeps the thread allocated */
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (t->tid == want && !t->finished) {
+            __atomic_store_n(&t->alert_word, 1, __ATOMIC_RELEASE);
+            futex_wake(&t->alert_word);
+            pthread_mutex_unlock(&tt_threads_lock);
+            return ST_SUCCESS;
+        }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return ST_INVALID_CID;
+}
+/* returns STATUS_ALERTED once per alert (an alert that came first is consumed at once) */
+static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LONGLONG *timeout)
+{
+    (void)address;
+    tt_thread *me = tt_current();
+    int64_t deadline = deadline_ns(timeout);
+    for (;;) {
+        if (__atomic_exchange_n(&me->alert_word, 0, __ATOMIC_ACQ_REL)) return ST_ALERTED;
+        if (!futex_wait_until(&me->alert_word, 0, deadline))
+            return __atomic_exchange_n(&me->alert_word, 0, __ATOMIC_ACQ_REL) ? ST_ALERTED : ST_TIMEOUT;
+    }
+}
+
+TT_EXPORTS("ntdll", ntdll_obj,
+    TT_X(NtOpenDirectoryObject), TT_X(NtCreateEvent), TT_X(NtOpenEvent), TT_X(NtSetEvent), TT_X(NtResetEvent), TT_X(NtClearEvent),
+    TT_X(NtPulseEvent), TT_X(NtSetEventBoostPriority), TT_X(NtQueryEvent), TT_X(NtCreateMutant), TT_X(NtOpenMutant), TT_X(NtReleaseMutant),
+    TT_X(NtQueryMutant), TT_X(NtCreateSemaphore), TT_X(NtOpenSemaphore), TT_X(NtReleaseSemaphore), TT_X(NtQuerySemaphore),
+    TT_X(NtCreateTimer), TT_X(NtOpenTimer), TT_X(NtSetTimer), TT_X(NtCancelTimer), TT_X(NtQueryTimer), TT_X(NtSignalAndWaitForSingleObject),
+    TT_X(NtCreateKeyedEvent), TT_X(NtOpenKeyedEvent), TT_X(NtWaitForKeyedEvent), TT_X(NtReleaseKeyedEvent),
+    TT_X(NtAlertThreadByThreadId), TT_X(NtWaitForAlertByThreadId),
+    { "ZwOpenDirectoryObject", (void *)tt_NtOpenDirectoryObject }, { "ZwCreateEvent", (void *)tt_NtCreateEvent },
+    { "ZwOpenEvent", (void *)tt_NtOpenEvent }, { "ZwSetEvent", (void *)tt_NtSetEvent }, { "ZwResetEvent", (void *)tt_NtResetEvent },
+    { "ZwClearEvent", (void *)tt_NtClearEvent }, { "ZwPulseEvent", (void *)tt_NtPulseEvent }, { "ZwQueryEvent", (void *)tt_NtQueryEvent },
+    { "ZwCreateMutant", (void *)tt_NtCreateMutant }, { "ZwOpenMutant", (void *)tt_NtOpenMutant }, { "ZwReleaseMutant", (void *)tt_NtReleaseMutant },
+    { "ZwQueryMutant", (void *)tt_NtQueryMutant }, { "ZwCreateSemaphore", (void *)tt_NtCreateSemaphore },
+    { "ZwOpenSemaphore", (void *)tt_NtOpenSemaphore }, { "ZwReleaseSemaphore", (void *)tt_NtReleaseSemaphore },
+    { "ZwQuerySemaphore", (void *)tt_NtQuerySemaphore }, { "ZwCreateTimer", (void *)tt_NtCreateTimer }, { "ZwOpenTimer", (void *)tt_NtOpenTimer },
+    { "ZwSetTimer", (void *)tt_NtSetTimer }, { "ZwCancelTimer", (void *)tt_NtCancelTimer }, { "ZwQueryTimer", (void *)tt_NtQueryTimer },
+    { "ZwSignalAndWaitForSingleObject", (void *)tt_NtSignalAndWaitForSingleObject }, { "ZwCreateKeyedEvent", (void *)tt_NtCreateKeyedEvent },
+    { "ZwOpenKeyedEvent", (void *)tt_NtOpenKeyedEvent }, { "ZwWaitForKeyedEvent", (void *)tt_NtWaitForKeyedEvent },
+    { "ZwReleaseKeyedEvent", (void *)tt_NtReleaseKeyedEvent })
+TT_EXPORTS("kernel32", ntdll_obj_k32, TT_X(BaseGetNamedObjectDirectory))

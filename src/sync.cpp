@@ -375,6 +375,7 @@ static tt_object *named_find(const char *name, int type)
     pthread_mutex_unlock(&named_lock);
     return r;
 }
+tt_object *tt_named_lookup(const char *name) { return named_find(name, 0); }
 
 /* Small helpers are always inlined: an outlined part of a SysV helper (GCC's partial inlining)
  * would be a SysV call from the ms_abi hot paths and bring back the xmm6-15 spills */
@@ -724,6 +725,19 @@ static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int o
     ounlock(o);
 }
 void tt_event_set(tt_object *o) { if (o->sh) event_op_shared(o, 0); else event_set_local(o); }
+/* NtSetEvent/NtResetEvent/NtPulseEvent: op 0 set, 1 reset, 2 pulse; the state before */
+bool tt_event_op_prev(tt_object *o, int op)
+{
+    olock(o); plock(o);
+    bool prev = tt_evs(o)->signaled;
+    tt_evs(o)->signaled = op != 1;
+    if (op != 1 && o->wait_head) wake_locked(o);
+    if (op == 2) tt_evs(o)->signaled = false;
+    punlock(o);
+    if (o->sh && op != 1) ms_page_notify(o);
+    ounlock(o);
+    return prev;
+}
 void tt_event_reset(tt_object *o)
 {
     if (o->sh) { event_op_shared(o, 1); return; }
@@ -1490,16 +1504,50 @@ static void *timer_main(void *)
     return NULL;
 }
 
+/* Named timers live in this process's namespace index (not shared with other processes yet);
+ * a name another type holds fails with ERROR_INVALID_HANDLE, an existing timer is opened with
+ * ERROR_ALREADY_EXISTS */
 static WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name)
 {
-    (void)name;   /* named timers are not shared yet */
+    tt::U8 n(name && *name ? name : NULL);
+    if (n) {
+        tt_object *ex = named_find(n, 0);
+        if (!ex) {
+            bool existed; DWORD err;
+            for (int type : { TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE })   /* the shared namespace: other types */
+                if ((ex = tt_shobj_named(type, n, NULL, false, &existed, &err))) break;
+        }
+        if (ex && ex->type != TT_OBJ_TIMER) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        if (ex) { HANDLE h = tt_handle_alloc_sa(ex, sa); if (!h) { tt_object_release(ex); return NULL; } tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
+    }
     tt_object *o = tt_object_new(TT_OBJ_TIMER);
     o->u.timer.manual = manual;
+    if (n) { o->name = strdup(n); tt_named_register(o); }
     HANDLE h = tt_handle_alloc_sa(o, sa);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_set_last_error(0);
     return h;
 }
+static WINAPI HANDLE tt_OpenWaitableTimerW(DWORD access, BOOL inherit, LPCWSTR name)
+{
+    (void)access;
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    tt::U8 n(name);
+    tt_object *o = *n.c_str() ? named_find(n, 0) : NULL;
+    if (!o) {
+        bool existed; DWORD err;
+        for (int type : { TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE })
+            if (*n.c_str() && (o = tt_shobj_named(type, n, NULL, false, &existed, &err))) break;
+    }
+    if (!o) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+    if (o->type != TT_OBJ_TIMER) { tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return NULL; }
+    if (inherit) tt_handle_set_flags(h, 1, 1);
+    return h;
+}
+static WINAPI HANDLE tt_OpenWaitableTimerA(DWORD access, BOOL inherit, LPCSTR name)
+{ WCHAR *w = name ? tt_u2w(name, -1) : NULL; HANDLE h = tt_OpenWaitableTimerW(access, inherit, w); free(w); return h; }
 /* CREATE_WAITABLE_TIMER_MANUAL_RESET 1, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 2 (every timer
  * here is high resolution) */
 static WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
@@ -2111,7 +2159,7 @@ TT_EXPORTS("kernel32", sync,
     TT_X(SetEvent), TT_X(ResetEvent), TT_X(PulseEvent),
     TT_X(CreateMutexA), TT_X(CreateMutexW), TT_X(CreateMutexExW), TT_X(OpenMutexW), TT_X(OpenMutexA), TT_X(OpenSemaphoreA), TT_X(OpenSemaphoreW), TT_X(ReleaseMutex),
     TT_X(CreateSemaphoreA), TT_X(CreateSemaphoreW), TT_X(CreateSemaphoreExW), TT_X(ReleaseSemaphore),
-    TT_X(CreateWaitableTimerW), TT_X(CreateWaitableTimerExW), TT_X(CreateWaitableTimerA), TT_X(CreateWaitableTimerExA), TT_X(SetWaitableTimer), TT_X(SetWaitableTimerEx), TT_X(CancelWaitableTimer),
+    TT_X(CreateWaitableTimerW), TT_X(OpenWaitableTimerW), TT_X(OpenWaitableTimerA), TT_X(CreateWaitableTimerExW), TT_X(CreateWaitableTimerA), TT_X(CreateWaitableTimerExA), TT_X(SetWaitableTimer), TT_X(SetWaitableTimerEx), TT_X(CancelWaitableTimer),
     TT_X(InitializeCriticalSection), TT_X(InitializeCriticalSectionAndSpinCount), TT_X(InitializeCriticalSectionEx),
     TT_X(DeleteCriticalSection), TT_X(EnterCriticalSection), TT_X(LeaveCriticalSection), TT_X(TryEnterCriticalSection),
     TT_X(SetCriticalSectionSpinCount),
