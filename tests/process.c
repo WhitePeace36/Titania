@@ -267,6 +267,84 @@ static void test_nt_threads(void)
 
 /* ---- job objects: kernel32 and ntdll (src/spawn.cpp) ---- */
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR_;
+/* Thread memory. Bug: a thread's TEB, signal stack and TLS arrays (~90 KB) were never freed, and the
+ * allocations were unchecked: a 32-bit process crashed once ~50000 threads had come and gone. Bug: a
+ * CreateThread that failed (no stack) leaked the TEB and the thread object. */
+static DWORD tm_tls[2];
+static DWORD WINAPI tm_fn(void *p)
+{
+    /* a new thread starts with empty TLS slots and last error 0, also on recycled memory */
+    DWORD ok = GetLastError() == 0 && !TlsGetValue(tm_tls[0]) && !TlsGetValue(tm_tls[1]);
+    TlsSetValue(tm_tls[0], &ok); TlsSetValue(tm_tls[1], &ok); SetLastError(0x1234);
+    return ok ? 0x77 + (DWORD)(ULONG_PTR)p : 1;
+}
+static DWORD WINAPI tm_creator(void *p)
+{
+    DWORD bad = 0;
+    for (int i = 0; i < 400; i++) {
+        HANDLE h[4]; DWORD code;
+        for (int k = 0; k < 4; k++) h[k] = CreateThread(NULL, 0, tm_fn, (void *)(ULONG_PTR)k, k & 1 ? CREATE_SUSPENDED : 0, NULL);
+        for (int k = 0; k < 4; k++) {
+            if (!h[k]) { bad++; continue; }
+            if (k & 1) ResumeThread(h[k]);
+            if (WaitForSingleObject(h[k], 20000) != WAIT_OBJECT_0 || !GetExitCodeThread(h[k], &code) || code != 0x77u + k) bad++;
+            CloseHandle(h[k]);
+        }
+    }
+    (void)p;
+    return bad;
+}
+static SIZE_T private_bytes(void)
+{
+    struct { DWORD cb, faults; SIZE_T v[9]; } pm;   /* PROCESS_MEMORY_COUNTERS_EX: v[8] PrivateUsage */
+    BOOL (WINAPI *gpmi)(HANDLE, void *, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "K32GetProcessMemoryInfo");
+    memset(&pm, 0, sizeof pm);
+    CHECK(gpmi && gpmi(GetCurrentProcess(), &pm, sizeof pm));
+    return pm.v[8];
+}
+static void test_thread_memory(void)
+{
+    DWORD idx[80], code;
+    for (int i = 0; i < 80; i++) idx[i] = TlsAlloc();   /* one of the first 64 slots and one expansion slot */
+    tm_tls[0] = idx[0]; tm_tls[1] = idx[79];
+    CHECK(tm_tls[1] != TLS_OUT_OF_INDEXES && tm_tls[1] >= 64);
+    int n = sizeof(void *) == 4 ? 20000 : 8000, made = 0, good = 0;   /* 32-bit: 50000 unfreed threads were the whole address space */
+    for (int i = 0; i < 64; i++) { HANDLE h = CreateThread(NULL, 0, tm_fn, NULL, 0, NULL); WaitForSingleObject(h, INFINITE); CloseHandle(h); }
+    SIZE_T before = private_bytes();
+    for (int i = 0; i < n; i++) {
+        HANDLE h = CreateThread(NULL, 0, tm_fn, NULL, 0, NULL);
+        if (!h) break;
+        made++;
+        if (WaitForSingleObject(h, 20000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == 0x77) good++;
+        CloseHandle(h);
+    }
+    SIZE_T after = private_bytes();
+    CHECK(made == n && good == n);
+    /* what stays per ended thread is far below the 8 KiB of a TEB */
+    if (after > before + (SIZE_T)n * 2048) { printf("FAIL: %d threads left %lu KiB behind\n", n, (unsigned long)((after - before) / 1024)); fails++; }
+
+    /* threads starting and ending on several threads at once */
+    HANDLE cr[6];
+    for (int i = 0; i < 6; i++) cr[i] = CreateThread(NULL, 0, tm_creator, NULL, 0, NULL);
+    for (int i = 0; i < 6; i++) { CHECK(WaitForSingleObject(cr[i], 120000) == WAIT_OBJECT_0 && GetExitCodeThread(cr[i], &code) && code == 0); CloseHandle(cr[i]); }
+
+    /* a stack that cannot be reserved: a clean failure, nothing left behind, later threads still start */
+    SIZE_T huge = sizeof(void *) == 4 ? 0x7FFF0000u : (SIZE_T)1 << (sizeof(void *) * 8 - 17);
+    before = private_bytes();
+    for (int i = 0; i < 3000; i++) {
+        DWORD tid = 0xdeadbeef;
+        SetLastError(0xdeadbeef);
+        HANDLE h = CreateThread(NULL, huge, tm_fn, NULL, i & 1 ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, &tid);
+        if (h || GetLastError() != ERROR_NOT_ENOUGH_MEMORY || tid != 0xdeadbeef) { CHECK(!h); CHECK(GetLastError() == ERROR_NOT_ENOUGH_MEMORY); CHECK(tid == 0xdeadbeef); if (h) { TerminateThread(h, 0); CloseHandle(h); } break; }
+    }
+    after = private_bytes();
+    if (after > before + 3000 * 2048) { printf("FAIL: 3000 failed CreateThread calls left %lu KiB behind\n", (unsigned long)((after - before) / 1024)); fails++; }
+    HANDLE h = CreateThread(NULL, 0x10000, tm_fn, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    CHECK(h && WaitForSingleObject(h, 20000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == 0x77);
+    CloseHandle(h);
+    for (int i = 0; i < 80; i++) TlsFree(idx[i]);
+}
+
 static void test_jobs(void)
 {
     PROCESS_INFORMATION pi, pi2; DWORD code = 0, rl = 0;
@@ -796,6 +874,7 @@ int wmain(int argc, wchar_t **argv)
     }
 
     test_nt_threads();
+    test_thread_memory();
     test_jobs();
 
     if (!fails) printf("PROCESS OK\n");

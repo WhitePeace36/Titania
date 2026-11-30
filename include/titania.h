@@ -364,6 +364,7 @@ typedef struct tt_thread {
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
     uint32_t imp_token;             /* impersonation token kind (security.cpp): 0 none, else (TokenImpersonation << 8) | level */
     void *wait_q;                   /* the wait block of the kernel-object wait it is in (sync.cpp): TerminateThread cancels it */
+    struct tt_thread *reap_next;    /* ended CreateThread threads whose TEB block is still to be freed (process.cpp) */
     struct tt_thread *next;
 } tt_thread;
 
