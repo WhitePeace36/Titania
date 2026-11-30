@@ -880,3 +880,160 @@ HRESULT create_locator(const GUID &iid, void **out)
 }
 TT_COM_CLASS(WbemLocator, CLSID_WbemLocator_, create_locator)
 TT_COM_CLASS(WbemAdministrativeLocator, CLSID_WbemAdministrativeLocator_, create_locator)
+
+/* ------------------------------------------------------------------ SMBIOS (GetSystemFirmwareTable 'RSMB') */
+
+/* The raw table is readable only by root (/sys/firmware/dmi/tables/DMI), so the structures are built
+ * from /sys/class/dmi/id like the WMI classes above (same serials and UUID): BIOS (0), system (1),
+ * baseboard (2), chassis (3), processor (4), end (127), SMBIOS 3.0, behind the RawSMBIOSData header.
+ * Bug: GetSystemFirmwareTable was a stub returning 0, so programs that build a hardware id from
+ * SMBIOS (4Classic's TClient sends the system UUID at login) got an empty value. */
+namespace {
+struct smbios_builder {
+    std::vector<unsigned char> d;
+    WORD handle = 0;
+    /* a structure: its formatted part (type, length, handle are filled in) and its strings */
+    WORD add(std::vector<unsigned char> f, const std::vector<std::string> &strs)
+    {
+        WORD h = handle++;
+        f[1] = (unsigned char)f.size(); f[2] = (unsigned char)h; f[3] = (unsigned char)(h >> 8);
+        d.insert(d.end(), f.begin(), f.end());
+        bool any = false;
+        for (const std::string &s : strs) if (!s.empty()) { d.insert(d.end(), s.begin(), s.end()); d.push_back(0); any = true; }
+        if (!any) d.push_back(0);
+        d.push_back(0);
+        return h;
+    }
+};
+/* string number of `s` in `strs` (1-based; 0 when empty), appending it */
+unsigned char str_ref(std::vector<std::string> &strs, const std::string &s)
+{
+    if (s.empty()) return 0;
+    strs.push_back(s);
+    unsigned char n = 0;
+    for (const std::string &x : strs) if (!x.empty()) n++;
+    return n;
+}
+void put16(std::vector<unsigned char> &f, size_t o, unsigned v) { f[o] = (unsigned char)v; f[o + 1] = (unsigned char)(v >> 8); }
+std::vector<unsigned char> smbios_table()
+{
+    smbios_builder b;
+    {   /* type 0: BIOS */
+        std::vector<unsigned char> f(0x18, 0); std::vector<std::string> s;
+        f[0] = 0;
+        f[4] = str_ref(s, dmi("bios_vendor"));
+        f[5] = str_ref(s, dmi("bios_version"));
+        put16(f, 6, 0xE800);
+        f[8] = str_ref(s, dmi("bios_date"));
+        f[9] = 0xFF;   /* 16 MiB or more */
+        f[0x0A] = 0x80; f[0x0B] = 0x98; f[0x0C] = 0x0B;   /* characteristics: PCI, BIOS upgradeable, shadowing, boot from CD, EDD */
+        f[0x12] = 0x03; f[0x13] = 0x0D;                     /* ext: ACPI, USB legacy; BIOS boot spec, UEFI */
+        std::string rel = dmi("bios_release");
+        unsigned maj = 0xFF, min = 0xFF;
+        if (sscanf(rel.c_str(), "%u.%u", &maj, &min) != 2) maj = min = 0xFF;
+        f[0x14] = (unsigned char)maj; f[0x15] = (unsigned char)min;
+        f[0x16] = 0xFF; f[0x17] = 0xFF;                     /* no embedded controller firmware */
+        b.add(f, s);
+    }
+    {   /* type 1: system; the UUID's first three fields little-endian (SMBIOS 2.6+) */
+        std::vector<unsigned char> f(0x1B, 0); std::vector<std::string> s;
+        f[0] = 1;
+        f[4] = str_ref(s, dmi("sys_vendor"));
+        f[5] = str_ref(s, dmi("product_name"));
+        f[6] = str_ref(s, dmi("product_version"));
+        f[7] = str_ref(s, serial_or("product_serial", "product"));
+        std::string u = machine_uuid();
+        unsigned char raw[16] = {};
+        for (int i = 0, k = 0; i < (int)u.size() && k < 16; i++) {
+            if (u[i] == '-') continue;
+            unsigned v; sscanf(u.c_str() + i, "%2x", &v); raw[k++] = (unsigned char)v; i++;
+        }
+        unsigned char le[16] = { raw[3], raw[2], raw[1], raw[0], raw[5], raw[4], raw[7], raw[6] };
+        memcpy(le + 8, raw + 8, 8);
+        memcpy(&f[8], le, 16);
+        f[0x18] = 6;   /* wake-up: power switch */
+        f[0x19] = str_ref(s, dmi("product_sku"));
+        f[0x1A] = str_ref(s, dmi("product_family"));
+        b.add(f, s);
+    }
+    WORD chassis;
+    {   /* type 3: chassis (added before the board, which refers to it) */
+        std::vector<unsigned char> f(0x15, 0); std::vector<std::string> s;
+        f[0] = 3;
+        f[4] = str_ref(s, dmi("chassis_vendor"));
+        int t = atoi(dmi("chassis_type").c_str());
+        f[5] = (unsigned char)(t > 0 && t < 0x80 ? t : 2);
+        f[6] = str_ref(s, dmi("chassis_version"));
+        f[7] = str_ref(s, serial_or("chassis_serial", "chassis"));
+        f[8] = str_ref(s, dmi("chassis_asset_tag"));
+        f[9] = f[0x0A] = f[0x0B] = 3;   /* boot-up, power supply, thermal state: safe */
+        f[0x0C] = 3;                     /* security: none */
+        f[0x14] = 3;                     /* contained element record length */
+        chassis = b.add(f, s);
+    }
+    {   /* type 2: baseboard */
+        std::vector<unsigned char> f(0x0F, 0); std::vector<std::string> s;
+        f[0] = 2;
+        f[4] = str_ref(s, dmi("board_vendor"));
+        f[5] = str_ref(s, dmi("board_name"));
+        f[6] = str_ref(s, dmi("board_version"));
+        f[7] = str_ref(s, serial_or("board_serial", "board"));
+        f[8] = str_ref(s, dmi("board_asset_tag"));
+        f[9] = 0x09;   /* hosting board, replaceable */
+        put16(f, 0x0B, chassis);
+        f[0x0D] = 0x0A;   /* motherboard */
+        b.add(f, s);
+    }
+    {   /* type 4: processor */
+        std::vector<unsigned char> f(0x30, 0); std::vector<std::string> s;
+        unsigned a = 0, bx = 0, c = 0, dx = 0;
+        __get_cpuid(1, &a, &bx, &c, &dx);
+        f[0] = 4;
+        f[4] = str_ref(s, "CPU0");
+        f[5] = 3;   /* central processor */
+        f[6] = 0xFE; put16(f, 0x28, cpu_vendor() == "AuthenticAMD" ? 0x6B : 0xC6);   /* family via family2: Zen / Core */
+        f[7] = str_ref(s, cpu_vendor() == "AuthenticAMD" ? "Advanced Micro Devices, Inc." : cpu_vendor() == "GenuineIntel" ? "Intel(R) Corporation" : cpu_vendor());
+        memcpy(&f[8], &a, 4); memcpy(&f[0x0C], &dx, 4);   /* processor id: CPUID 1 EAX, EDX */
+        f[0x10] = str_ref(s, cpu_brand());
+        std::string mhz = read_line("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
+        unsigned speed = mhz.empty() ? 0 : (unsigned)(atoll(mhz.c_str()) / 1000);
+        put16(f, 0x14, speed); put16(f, 0x16, speed); put16(f, 0x12, 100);
+        f[0x18] = 0x41;   /* socket populated, enabled */
+        f[0x19] = 2;      /* upgrade: unknown */
+        put16(f, 0x1A, 0xFFFF); put16(f, 0x1C, 0xFFFF); put16(f, 0x1E, 0xFFFF);
+        unsigned nc = cores(), nt = (unsigned)tt_ncpus();
+        f[0x23] = (unsigned char)(nc > 255 ? 255 : nc); f[0x24] = f[0x23]; f[0x25] = (unsigned char)(nt > 255 ? 255 : nt);
+        unsigned ch = 0x4 | (nc > 1 ? 0x8 : 0) | (nt > nc ? 0x10 : 0);
+        put16(f, 0x26, ch);
+        put16(f, 0x2A, nc); put16(f, 0x2C, nc); put16(f, 0x2E, nt);
+        b.add(f, s);
+    }
+    {   /* type 127: end of table */
+        std::vector<unsigned char> f(4, 0); f[0] = 127;
+        b.add(f, {});
+    }
+    std::vector<unsigned char> out(8, 0);
+    out[1] = 3; out[2] = 0;   /* SMBIOS 3.0 */
+    uint32_t len = (uint32_t)b.d.size(); memcpy(&out[4], &len, 4);
+    out.insert(out.end(), b.d.begin(), b.d.end());
+    return out;
+}
+}
+#define FW_RSMB 0x52534D42u   /* 'RSMB' */
+static WINAPI UINT tt_GetSystemFirmwareTable(DWORD provider, DWORD id, void *buf, DWORD size)
+{
+    (void)id;   /* RSMB has one table */
+    if (provider != FW_RSMB) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return 0; }
+    std::vector<unsigned char> t = smbios_table();
+    if (!buf || size < t.size()) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return (UINT)t.size(); }
+    memcpy(buf, t.data(), t.size());
+    return (UINT)t.size();
+}
+static WINAPI UINT tt_EnumSystemFirmwareTables(DWORD provider, void *buf, DWORD size)
+{
+    if (provider != FW_RSMB) { tt_set_last_error(1); return 0; }
+    if (buf && size >= 4) memset(buf, 0, 4);   /* one table, id 0 */
+    else tt_set_last_error(122);
+    return 4;
+}
+TT_EXPORTS("kernel32", smbios, TT_X(GetSystemFirmwareTable), TT_X(EnumSystemFirmwareTables))

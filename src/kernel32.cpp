@@ -1331,7 +1331,6 @@ static WINAPI SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n)
 static WINAPI void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s) { u->Buffer = (WCHAR *)s; u->Length = (USHORT)(tt_wcslen(s) * 2); u->MaximumLength = s ? u->Length + 2 : 0; }
 static WINAPI BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { (void)h; *c = __builtin_ia32_rdtsc(); return TRUE; }
 static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { (void)h; *c = __builtin_ia32_rdtsc(); return TRUE; }
-static WINAPI UINT tt_GetSystemFirmwareTable(DWORD p, DWORD id, void *b, DWORD s) { (void)p; (void)id; (void)b; (void)s; return 0; }
 static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb) { struct sysinfo si; sysinfo(&si); *kb = (ULONGLONG)si.totalram * si.mem_unit / 1024; return TRUE; }
 /* not booted from a VHD; Wine's version reports failure instead */
 static WINAPI BOOL tt_IsNativeVhdBoot(BOOL *native)
@@ -1394,7 +1393,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetConsoleSelectionInfo),
     TT_X(EncodePointer), TT_X(DecodePointer), TT_X(EncodeSystemPointer), TT_X(DecodeSystemPointer), TT_X(RtlEncodePointer), TT_X(RtlDecodePointer),
     TT_X(RtlCaptureStackBackTrace), TT_X(RtlZeroMemory), TT_X(RtlFillMemory), TT_X(RtlMoveMemory), TT_X(RtlCopyMemory), TT_X(RtlCompareMemory),
-    TT_X(RtlInitUnicodeString), TT_X(QueryThreadCycleTime), TT_X(QueryProcessCycleTime), TT_X(GetSystemFirmwareTable),
+    TT_X(RtlInitUnicodeString), TT_X(QueryThreadCycleTime), TT_X(QueryProcessCycleTime),
     TT_X(GetPhysicallyInstalledSystemMemory), TT_X(IsNativeVhdBoot), TT_X(SetProcessDEPPolicy),
     TT_X(SetProcessWorkingSetSize), TT_X(SetProcessPriorityBoost),
     TT_X(RegisterEventSourceW), TT_X(DeregisterEventSource), TT_X(ReportEventW), TT_X(EventRegister), TT_X(EventUnregister),

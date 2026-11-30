@@ -6,6 +6,8 @@
 #define COBJMACROS
 #define _WIN32_DCOM
 #include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
 #include <string.h>
 #include <windows.h>
 #include <mmsystem.h>
@@ -458,6 +460,61 @@ static void test_appusermodelid(void)
     CoTaskMemFree(id);
 }
 
+/* GetSystemFirmwareTable('RSMB'): an SMBIOS table with BIOS, system, baseboard, chassis and processor
+ * structures, the system UUID the same as Win32_ComputerSystemProduct's. Bug: a stub returning 0
+ * (4Classic sends the SMBIOS system UUID as a hardware id at login; it was empty). */
+static void test_smbios(void)
+{
+    const DWORD rsmb = 0x52534D42;   /* 'RSMB' */
+    UINT need = GetSystemFirmwareTable(rsmb, 0, NULL, 0);
+    CHECK(need > 8);
+    if (need <= 8) return;
+    BYTE *t = malloc(need + 16);
+    SetLastError(0);
+    CHECK(GetSystemFirmwareTable(rsmb, 0, t, 4) == need && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(GetSystemFirmwareTable(rsmb, 0, t, need) == need);
+    DWORD len; memcpy(&len, t + 4, 4);
+    CHECK(t[1] >= 2 && len == need - 8);   /* RawSMBIOSData: major version, table length */
+    int seen[128] = { 0 }; BYTE uuid[16] = { 0 };
+    for (BYTE *p = t + 8, *end = t + 8 + len; p + 4 <= end; ) {
+        BYTE type = p[0], flen = p[1];
+        CHECK(flen >= 4 && p + flen <= end);
+        if (flen < 4 || p + flen > end) break;
+        if (type < 128) seen[type]++;
+        if (type == 1 && flen >= 0x19) memcpy(uuid, p + 8, 16);
+        if (type == 0 && flen >= 0x12) CHECK(p[4] && p[5] && p[8]);   /* vendor, version, date strings */
+        if (type == 127) break;
+        BYTE *q = p + flen;   /* the string set ends with two NULs */
+        while (q + 1 < end && (q[0] || q[1])) q++;
+        p = q + 2;
+    }
+    CHECK(seen[0] == 1 && seen[1] == 1 && seen[2] == 1 && seen[3] == 1 && seen[4] >= 1 && seen[127] == 1);
+    /* the UUID as Windows shows it (first three fields little-endian in the table) */
+    WCHAR us[40];
+    swprintf(us, 40, L"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", uuid[3], uuid[2], uuid[1], uuid[0], uuid[5], uuid[4], uuid[7], uuid[6],
+             uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
+    IWbemLocator *loc = NULL; IWbemServices *svc = NULL; IEnumWbemClassObject *en = NULL; IWbemClassObject *o = NULL; ULONG got = 0;
+    BSTR ns = SysAllocString(L"ROOT\\CIMV2"), lang = SysAllocString(L"WQL"), q = SysAllocString(L"SELECT UUID FROM Win32_ComputerSystemProduct");
+    if (SUCCEEDED(CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (void **)&loc)) &&
+        SUCCEEDED(IWbemLocator_ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &svc)) &&
+        SUCCEEDED(IWbemServices_ExecQuery(svc, lang, q, WBEM_FLAG_FORWARD_ONLY, NULL, &en)) &&
+        IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &got) == S_OK && got) {
+        VARIANT v; VariantInit(&v);
+        CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"UUID", 0, &v, NULL, NULL)) && V_VT(&v) == VT_BSTR && !wcscmp(V_BSTR(&v), us));
+        VariantClear(&v); IWbemClassObject_Release(o);
+    } else CHECK(!"WMI query");
+    if (en) IEnumWbemClassObject_Release(en);
+    if (svc) IWbemServices_Release(svc);
+    if (loc) IWbemLocator_Release(loc);
+    SysFreeString(ns); SysFreeString(lang); SysFreeString(q);
+    free(t);
+    /* EnumSystemFirmwareTables: RSMB has the one table id 0; unknown providers fail */
+    DWORD ids[4] = { 0xFFFFFFFF };
+    CHECK(EnumSystemFirmwareTables(rsmb, ids, sizeof ids) == 4 && ids[0] == 0);
+    SetLastError(0);
+    CHECK(GetSystemFirmwareTable(0x58585858 /* 'XXXX' */, 0, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FUNCTION);
+}
+
 int main(void)
 {
     test_atoms();
@@ -467,6 +524,7 @@ int main(void)
     test_normalize();
     test_topology();
     test_wmi();
+    test_smbios();
     test_windows();
     test_misc();
     test_appusermodelid();
