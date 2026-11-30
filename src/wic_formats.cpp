@@ -395,7 +395,10 @@ public:
         const Ifd &d = ifds[i];
         if (d.tiled || d.planar != 1) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         const BYTE *p = data->p; size_t n = data->n;
-        UINT srb = (UINT)(((uint64_t)f.w * d.bps * d.spp + 7) / 8);
+        uint64_t srb64 = ((uint64_t)f.w * d.bps * d.spp + 7) / 8;
+        /* a sample row past 4 GiB (or an image past the address space) cannot be decoded */
+        if (srb64 > UINT32_MAX || srb64 * f.h > SIZE_MAX) return WINCODEC_ERR_BADIMAGE;
+        UINT srb = (UINT)srb64;
         size_t want = (size_t)srb * f.h;
         std::vector<BYTE> raw; raw.reserve(want);
         UINT rps = std::min<UINT>(d.rps ? d.rps : f.h, f.h);

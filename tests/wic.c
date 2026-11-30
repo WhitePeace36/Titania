@@ -1208,6 +1208,24 @@ static void test_malformed(void)
         IWICBitmapDecoder_Release(d);
     }
     VirtualFree(base, 0, MEM_RELEASE);
+    /* TIFF RGB, 4096 x 1, SamplesPerPixel 0x100000, predictor 2. Bug: the 2^32-byte sample row wrapped to
+     * 0 in 32 bits and the predictor wrote 4 GiB into an empty strip buffer. */
+    BYTE t[256]; memset(t, 0, sizeof t);
+    t[0] = 'I'; t[1] = 'I'; put16(t + 2, 42); put32(t + 4, 8);
+    size_t o = 8; put16(t + o, 9); o += 2;
+    o += tiff_entry(t + o, 256, 3, 1, 4096); o += tiff_entry(t + o, 257, 3, 1, 1); o += tiff_entry(t + o, 258, 3, 1, 8);
+    o += tiff_entry(t + o, 259, 3, 1, 1); o += tiff_entry(t + o, 262, 3, 1, 2); o += tiff_entry(t + o, 273, 4, 1, 200);
+    o += tiff_entry(t + o, 277, 4, 1, 0x100000); o += tiff_entry(t + o, 279, 4, 1, 16); o += tiff_entry(t + o, 317, 3, 1, 2);
+    put32(t + o, 0);
+    d = decode_bytes(t, sizeof t, &hr);
+    CHECKHR(hr, S_OK);
+    if (d) {
+        BYTE *px = malloc(4096 * 4);
+        fr = NULL; IWICBitmapDecoder_GetFrame(d, 0, &fr);
+        if (fr) { CHECKHR(IWICBitmapFrameDecode_CopyPixels(fr, NULL, 4096 * 4, 4096 * 4, px), WINCODEC_ERR_BADIMAGE); IWICBitmapFrameDecode_Release(fr); }
+        free(px);
+        IWICBitmapDecoder_Release(d);
+    }
 }
 
 /* ---- component infos ---- */
