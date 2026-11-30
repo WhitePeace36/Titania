@@ -59,6 +59,7 @@ typedef struct tt_window {
     pixman_region32_t *update;
     bool erase_pending;        /* WM_ERASEBKGND is due before the next WM_PAINT (BeginPaint sends it) */
     bool internal_paint;       /* RDW_INTERNALPAINT: a WM_PAINT without an update region */
+    HICON icon_big, icon_small, icon_small2;   /* WM_SETICON; icon_small2: the small icon made from the big one */
 } tt_window;
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
@@ -148,7 +149,20 @@ bool  tt_wl_warp_pointer(struct tt_wl_window *ww, double sx, double sy);   /* Se
 int   tt_wl_test_warps(int *hints, int *pending);   /* test hooks: warps and lock hints sent, warps in flight */
 bool  tt_wl_test_fake_pointer(int op, double x, double y);
 int   tt_wl_test_content_type(struct tt_wl_window *ww);
-int   tt_wl_test_inhibit(struct tt_wl_window *ww);        /* test hooks: 0 no shortcuts inhibitor, 1 inactive, 2 active */   /* test hooks: the content-type-v1 type sent (0 none) */   /* test hooks: pointer input through the compositor (KWin fake input) */
+int   tt_wl_test_inhibit(struct tt_wl_window *ww);        /* test hooks: 0 no shortcuts inhibitor, 1 inactive, 2 active */
+/* the window icon (xdg-toplevel-icon-v1): square premultiplied ARGB images, none = the default icon */
+struct tt_wl_icon_image { int size; std::vector<uint32_t> px; };
+bool  tt_wl_icon_supported(void);
+std::vector<int> tt_wl_icon_sizes(void);                  /* the sizes the compositor prefers (may be empty) */
+void  tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image> &images);
+bool  tt_wl_icon_known(struct tt_wl_window *ww);         /* images were handed over (they stay for every mapping) */
+int   tt_wl_test_icon(struct tt_wl_window *ww, int what);  /* test hooks: 0 images, 1 set_icon requests, 0x100+size: centre pixel */
+/* user32 <-> wlhints.cpp: WM_SETICON/WM_GETICON, the window's hints before it is mapped, class icons */
+LRESULT tt_wlhints_set_icon(tt_window *w, WPARAM type, HICON icon);
+LRESULT tt_wlhints_get_icon(tt_window *w, WPARAM type);
+void  tt_wlhints_before_show(tt_window *w);
+void  tt_wlhints_class_icon(tt_class *c);
+bool  tt_cursoricon_pixels(HICON icon, std::vector<uint32_t> &premul, int *w, int *h);   /* cursoricon.cpp */   /* test hooks: the content-type-v1 type sent (0 none) */   /* test hooks: pointer input through the compositor (KWin fake input) */
 void  tt_wl_activate(struct tt_wl_window *ww);
 void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
 void  tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y);   /* the client area's place in the surface */

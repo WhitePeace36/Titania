@@ -3,6 +3,138 @@
  * test hooks (TITANIA_TEST_HOOKS=1) for the pointer warp and the hints a toplevel carries.
  */
 #include "user.h"
+#include <algorithm>
+#include <math.h>
+
+template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
+
+/* ------------------------------------------------------------------ the window icon
+ *
+ * WM_SETICON/WM_GETICON as DefWindowProc keeps them (Wine's win32u semantics: ICON_SMALL2 is the
+ * small icon, or one made from the big icon when there is no small one), and the Wayland toplevel's
+ * icon from them: the big icon (else the class hIcon) and the small one (else the class hIconSm), each
+ * at its own size, plus every size the compositor prefers, scaled from the closest larger image. */
+struct src_image { int w, h; std::vector<uint32_t> px; };
+/* a square copy, the image centred on transparency */
+static tt_wl_icon_image squared(const src_image &s)
+{
+    int n = std::max(s.w, s.h), ox = (n - s.w) / 2, oy = (n - s.h) / 2;
+    tt_wl_icon_image r{ n, std::vector<uint32_t>((size_t)n * n, 0) };
+    for (int y = 0; y < s.h; y++) std::copy(s.px.begin() + (size_t)y * s.w, s.px.begin() + (size_t)(y + 1) * s.w, r.px.begin() + (size_t)(y + oy) * n + ox);
+    return r;
+}
+/* area-averaged scaling of a square premultiplied image */
+static tt_wl_icon_image scaled(const tt_wl_icon_image &s, int d)
+{
+    tt_wl_icon_image r{ d, std::vector<uint32_t>((size_t)d * d) };
+    double k = (double)s.size / d;
+    for (int dy = 0; dy < d; dy++) for (int dx = 0; dx < d; dx++) {
+        double y0 = dy * k, y1 = (dy + 1) * k, x0 = dx * k, x1 = (dx + 1) * k, acc[4] = { 0, 0, 0, 0 }, wsum = 0;
+        for (int sy = (int)y0; sy < s.size && sy < y1; sy++) {
+            double wy = std::min(y1, sy + 1.0) - std::max(y0, (double)sy);
+            for (int sx = (int)x0; sx < s.size && sx < x1; sx++) {
+                double wgt = wy * (std::min(x1, sx + 1.0) - std::max(x0, (double)sx));
+                uint32_t p = s.px[(size_t)sy * s.size + sx];
+                for (int c = 0; c < 4; c++) acc[c] += wgt * (double)((p >> (8 * c)) & 255);
+                wsum += wgt;
+            }
+        }
+        uint32_t o = 0;
+        for (int c = 0; c < 4; c++) o |= (uint32_t)std::min(255L, lround(wsum > 0 ? acc[c] / wsum : 0)) << (8 * c);
+        r.px[(size_t)dy * d + dx] = o;
+    }
+    return r;
+}
+/* the images for the toplevel from its icons (none: the default icon) */
+static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
+{
+    HICON big = w->icon_big ? w->icon_big : w->cls ? w->cls->icon : nullptr;
+    HICON small = w->icon_small2 ? w->icon_small2 : w->icon_small;
+    if (!small && w->cls) small = w->cls->icon_sm;
+    std::vector<tt_wl_icon_image> out;
+    for (HICON h : { big, small }) {
+        src_image s;
+        if (h && tt_cursoricon_pixels(h, s.px, &s.w, &s.h) && s.w <= 1024 && s.h <= 1024) {
+            tt_wl_icon_image q = squared(s);
+            bool dup = false;
+            for (const tt_wl_icon_image &o : out) dup |= o.size == q.size;
+            if (!dup) out.push_back(std::move(q));
+        }
+    }
+    if (out.empty()) return out;
+    std::sort(out.begin(), out.end(), [](const tt_wl_icon_image &a, const tt_wl_icon_image &b) { return a.size < b.size; });
+    size_t native = out.size();
+    for (int want : tt_wl_icon_sizes()) {
+        bool have = false;
+        for (const tt_wl_icon_image &o : out) have |= o.size == want;
+        if (have) continue;
+        size_t from = native - 1;   /* the smallest image at least as large, else the largest */
+        for (size_t i = 0; i < native; i++) if (out[i].size >= want) { from = i; break; }
+        out.push_back(scaled(out[from], want));
+    }
+    return out;
+}
+static void update_icon(tt_window *w)
+{
+    if (!w || !w->wl || !tt_wl_icon_supported()) return;
+    tt_wl_set_icon(w->wl, icon_images(w));
+}
+static HICON small_from_big(HICON big)
+{
+    typedef HANDLE (WINAPI *ci_t)(HANDLE, UINT, int, int, UINT);
+    typedef int (WINAPI *gsm_t)(int);
+    gsm_t gsm = u32<gsm_t>("GetSystemMetrics");
+    return (HICON)u32<ci_t>("CopyImage")(big, 1 /* IMAGE_ICON */, gsm(49 /* SM_CXSMICON */), gsm(50 /* SM_CYSMICON */), 0);
+}
+static void destroy_icon(HICON h) { if (h) u32<BOOL (WINAPI *)(HICON)>("DestroyIcon")(h); }
+LRESULT tt_wlhints_set_icon(tt_window *w, WPARAM type, HICON icon)
+{
+    HICON ret;
+    switch (type) {
+    case 0:   /* ICON_SMALL */
+        ret = w->icon_small;
+        if (ret && !icon && w->icon_big) w->icon_small2 = small_from_big(w->icon_big);   /* the small one goes: made from the big one */
+        else if (icon && w->icon_small2) { destroy_icon(w->icon_small2); w->icon_small2 = nullptr; }
+        w->icon_small = icon;
+        break;
+    case 1:   /* ICON_BIG */
+        ret = w->icon_big;
+        if (w->icon_small2) { destroy_icon(w->icon_small2); w->icon_small2 = nullptr; }
+        if (icon && !w->icon_small) w->icon_small2 = small_from_big(icon);
+        w->icon_big = icon;
+        break;
+    default: return 0;   /* ICON_SMALL2 and others set nothing */
+    }
+    update_icon(w);
+    return (LRESULT)ret;
+}
+LRESULT tt_wlhints_get_icon(tt_window *w, WPARAM type)
+{
+    switch (type) {
+    case 0: return (LRESULT)w->icon_small;
+    case 1: return (LRESULT)w->icon_big;
+    case 2: return (LRESULT)(w->icon_small ? w->icon_small : w->icon_small2);   /* ICON_SMALL2 */
+    }
+    return 0;
+}
+/* a class icon changed: its windows' toplevels follow */
+static BOOL WINAPI class_icon_cb(HWND h, LPARAM lp)
+{
+    tt_window *w = tt_window_get(h);
+    if (w && w->cls == (tt_class *)lp) update_icon(w);
+    return TRUE;
+}
+void tt_wlhints_class_icon(tt_class *c)
+{
+    if (!c || !tt_wl_icon_supported()) return;
+    u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(class_icon_cb, (LPARAM)c);
+}
+/* ShowWindow is about to map w's toplevel: the first mapping takes the icons (later ones keep the
+ * images made then: an icon the application destroyed after WM_SETICON still shows) */
+void tt_wlhints_before_show(tt_window *w)
+{
+    if (w->wl && !tt_wl_icon_known(w->wl)) update_icon(w);
+}
 
 static bool hooks_on(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }
 
@@ -20,7 +152,8 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
 }
 
 /* what a toplevel's Wayland surface carries: 0 its content-type-v1 type (0 none), 1 its shortcuts
- * inhibitor (0 none, 1 inactive, 2 active); -1 without hooks or
+ * inhibitor (0 none, 1 inactive, 2 active), 2 the images of its icon (0 the default icon), 3 its set_icon
+ * requests, 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
  * for a window without a Wayland toplevel */
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
@@ -29,7 +162,10 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     switch (what) {
     case 0: return tt_wl_test_content_type(w->wl);
     case 1: return tt_wl_test_inhibit(w->wl);
+    case 2: return tt_wl_test_icon(w->wl, 0);
+    case 3: return tt_wl_test_icon(w->wl, 1);
     }
+    if (what >= 0x100) return tt_wl_test_icon(w->wl, what);
     return -1;
 }
 

@@ -63,6 +63,7 @@ PROTOCOLS := \
   staging/pointer-warp/pointer-warp-v1.xml \
   staging/content-type/content-type-v1.xml \
   unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml \
+  staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml \
   kde-output-order-v1.xml
 
 PROTO_NAMES := $(basename $(notdir $(PROTOCOLS)))

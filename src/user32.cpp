@@ -421,8 +421,8 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size)
     if (idx >= 0) { memcpy(c->extra + idx, &v, size); return o; }
     switch (idx) {
     case -12: c->cursor = (HCURSOR)v; break;
-    case -14: c->icon = (HICON)v; break;
-    case -34: c->icon_sm = (HICON)v; break;
+    case -14: c->icon = (HICON)v; tt_wlhints_class_icon(c); break;
+    case -34: c->icon_sm = (HICON)v; tt_wlhints_class_icon(c); break;
     case -10: c->background = (HBRUSH)v; break;
     case -26: c->style = (UINT)v; break;
     case -24: c->proc = (WNDPROC)v; break;
@@ -1056,7 +1056,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         else { w->minimized = true; tt_wl_set_minimized(w->wl); }
     } else if (cmd == SW_RESTORE) { w->minimized = false; if (w->maximized) { w->maximized = false; tt_wl_set_maximized(w->wl, false); } }
     if (w->wl) {
-        if (show) sync_backend(w);
+        if (show) { sync_backend(w); tt_wlhints_before_show(w); }
         tt_wl_show(w->wl, show);
     }
     if (show && !was) redraw_tree(w);                                      /* it and its children */
@@ -2150,6 +2150,8 @@ static LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_GETTEXT: return title_text_w(h, (LPWSTR)lp, (int)wp);
     case WM_GETTEXTLENGTH: return title_len_w(h);
+    case 0x0080 /* WM_SETICON */: return w ? tt_wlhints_set_icon(w, wp, (HICON)lp) : 0;
+    case 0x007F /* WM_GETICON */: return w ? tt_wlhints_get_icon(w, wp) : 0;
     case WM_SETTEXT: if (w) set_title(w, (LPCWSTR)lp); return w != NULL;
     case WM_SYSCOMMAND:
         switch (wp & 0xFFF0) {

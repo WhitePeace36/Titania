@@ -731,6 +731,22 @@ void *animate(void *p)
     return nullptr;
 }
 }
+/* an icon's pixels (the window icon, wlhints.cpp): premultiplied ARGB, top-down; copied under the
+ * table lock, so a DestroyIcon meanwhile cannot free them under us */
+bool tt_cursoricon_pixels(HICON h, std::vector<uint32_t> &premul, int *w, int *hh)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v < ICON_BASE || (v - ICON_BASE) % 4) return false;
+    size_t i = (v - ICON_BASE) / 4;
+    bool ok = false;
+    pthread_mutex_lock(&icons_lock);
+    icon_obj *o = i < icons.size() ? icons[i] : nullptr;
+    if (o && o->w > 0 && o->h > 0 && o->argb.size() == (size_t)o->w * o->h && o->and_mask.size() >= o->argb.size()) {
+        premul = premultiplied(o); *w = o->w; *hh = o->h; ok = true;
+    }
+    pthread_mutex_unlock(&icons_lock);
+    return ok;
+}
 /* SetCursor with a custom cursor: hand its image to the compositor (animated ones step on a timer
  * thread); false for system cursors */
 bool tt_cursoricon_show(HCURSOR c)

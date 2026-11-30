@@ -49,6 +49,7 @@
 #include "pointer-warp-v1-client-protocol.h"
 #include "content-type-v1-client-protocol.h"
 #include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
+#include "xdg-toplevel-icon-v1-client-protocol.h"
 #include <algorithm>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
@@ -93,6 +94,13 @@ struct tt_wl_window {
     int ctype_value;
     struct zwp_keyboard_shortcuts_inhibitor_v1 *ksi;   /* compositor shortcuts inhibited while fullscreen and focused */
     bool ksi_active;                                   /* the compositor's last word: active or inactive */
+    /* xdg-toplevel-icon-v1: the images user32 made (kept for every mapping), the icon object and its
+     * buffers (alive until the next icon replaces them), whether this toplevel carries one */
+    std::vector<tt_wl_icon_image> *icon_images;
+    struct xdg_toplevel_icon_v1 *icon;
+    std::vector<struct wl_buffer *> *icon_bufs;
+    bool icon_on_top;
+    int icon_requests;
     /* test hooks: every committed GDI frame's damage and the pixel at a probe point */
     int probe_x = -1, probe_y = 0, nframes = 0;
     uint32_t frame_px[64];
@@ -806,6 +814,86 @@ static void update_inhibit(struct tt_wl_window *ww)
 /* test hooks: 0 no inhibitor, 1 inhibitor the compositor has not (or no longer) activated, 2 active */
 int tt_wl_test_inhibit(struct tt_wl_window *ww) { return !ww || !ww->ksi ? 0 : ww->ksi_active ? 2 : 1; }
 
+/* ------------------------------------------------------------------ xdg-toplevel-icon-v1
+ *
+ * The window's icon (WM_SETICON, else the class icon) as the compositor shows it in its task bar and
+ * window switcher. user32 hands over square premultiplied images, at their own sizes and the sizes
+ * the compositor prefers (icon_size events); they are kept, and every mapping of the toplevel (its
+ * role objects are made again) carries them again. Without the global the default icon stays. */
+static struct { struct xdg_toplevel_icon_manager_v1 *mgr; std::vector<int> sizes, pending; } ti_icon;
+static void icon_size(void *d, struct xdg_toplevel_icon_manager_v1 *m, int32_t size) { (void)d; (void)m; if (size > 0 && size <= 1024) ti_icon.pending.push_back(size); }
+static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m) { (void)d; (void)m; tt_wl_lock(); ti_icon.sizes = ti_icon.pending; ti_icon.pending.clear(); tt_wl_unlock(); }
+static const struct xdg_toplevel_icon_manager_v1_listener icon_manager_listener = { icon_size, icon_done };
+bool tt_wl_icon_supported(void) { return tt_wl_available() && ti_icon.mgr; }
+std::vector<int> tt_wl_icon_sizes(void) { tt_wl_lock(); std::vector<int> v = ti_icon.sizes; tt_wl_unlock(); return v; }
+static void icon_release(struct xdg_toplevel_icon_v1 *icon, std::vector<struct wl_buffer *> *bufs)
+{
+    if (icon) xdg_toplevel_icon_v1_destroy(icon);   /* first: the buffers must outlive it */
+    if (bufs) { for (struct wl_buffer *b : *bufs) wl_buffer_destroy(b); delete bufs; }
+}
+/* under the lock: put the kept images on ww's current toplevel (none: back to the default icon) */
+static void apply_icon(struct tt_wl_window *ww)
+{
+    if (!ti_icon.mgr || !ww->top || !wl.shm) return;
+    std::vector<tt_wl_icon_image> *imgs = ww->icon_images;
+    if (!imgs || imgs->empty()) {
+        if (ww->icon_on_top) { xdg_toplevel_icon_manager_v1_set_icon(ti_icon.mgr, ww->top, NULL); ww->icon_requests++; }
+        ww->icon_on_top = false;
+        icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL;
+    } else {
+        size_t total = 0;
+        for (const tt_wl_icon_image &i : *imgs) total += (size_t)i.size * i.size * 4;
+        int fd = memfd_create("titania-icon", MFD_CLOEXEC);
+        void *map = fd >= 0 && total <= INT32_MAX && ftruncate(fd, (off_t)total) == 0 ? mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (map == MAP_FAILED) { if (fd >= 0) close(fd); return; }
+        struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)total);
+        struct xdg_toplevel_icon_v1 *icon = xdg_toplevel_icon_manager_v1_create_icon(ti_icon.mgr);
+        std::vector<struct wl_buffer *> *bufs = new std::vector<struct wl_buffer *>;
+        size_t off = 0;
+        for (const tt_wl_icon_image &i : *imgs) {
+            size_t n = (size_t)i.size * i.size;
+            memcpy((char *)map + off, i.px.data(), n * 4);
+            struct wl_buffer *b = wl_shm_pool_create_buffer(pool, (int32_t)off, i.size, i.size, i.size * 4, WL_SHM_FORMAT_ARGB8888);
+            xdg_toplevel_icon_v1_add_buffer(icon, b, 1);
+            bufs->push_back(b);
+            off += n * 4;
+        }
+        wl_shm_pool_destroy(pool);
+        munmap(map, total);
+        close(fd);
+        xdg_toplevel_icon_manager_v1_set_icon(ti_icon.mgr, ww->top, icon);
+        ww->icon_requests++;
+        icon_release(ww->icon, ww->icon_bufs);   /* the old icon's turn is over */
+        ww->icon = icon; ww->icon_bufs = bufs; ww->icon_on_top = true;
+    }
+    if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* double-buffered */
+}
+bool tt_wl_icon_known(struct tt_wl_window *ww) { return ww && ww->icon_images; }
+void tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image> &images)
+{
+    if (!ww || !wl.ok) return;
+    tt_wl_lock();
+    if (!ww->icon_images) ww->icon_images = new std::vector<tt_wl_icon_image>;
+    *ww->icon_images = images;
+    apply_icon(ww);
+    tt_wl_unlock();
+    flush();
+}
+/* test hooks: 0 images on the toplevel now, 1 set_icon requests so far, 0x100 + size: the centre
+ * pixel of the image of that size (0 none) */
+int tt_wl_test_icon(struct tt_wl_window *ww, int what)
+{
+    if (!ww) return -1;
+    tt_wl_lock();
+    int r = 0;
+    if (what == 0) r = ww->icon_on_top && ww->icon_images ? (int)ww->icon_images->size() : 0;
+    else if (what == 1) r = ww->icon_requests;
+    else if (what >= 0x100 && ww->icon_on_top && ww->icon_images)
+        for (const tt_wl_icon_image &i : *ww->icon_images) if (i.size == what - 0x100) r = (int)i.px[(size_t)(i.size / 2) * i.size + i.size / 2];
+    tt_wl_unlock();
+    return r;
+}
+
 /* ------------------------------------------------------------------ xdg shell */
 
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { xdg_wm_base_pong(b, serial); }
@@ -919,6 +1007,8 @@ static void create_roles(struct tt_wl_window *ww)
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
         xdg_toplevel_set_fullscreen(ww->top, ((wl_output*)m->output));
     }
+    ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */
+    apply_icon(ww);
 }
 
 struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
@@ -1243,6 +1333,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     grab_remove(ww);
     if (ww->popup) xdg_popup_destroy(ww->popup);
     if (ww->top) xdg_toplevel_destroy(ww->top);
+    icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL; ww->icon_on_top = false;
     if (ww->xdg) xdg_surface_destroy(ww->xdg);
     if (ww->fscale) wp_fractional_scale_v1_destroy(ww->fscale);
     if (ww->viewport) wp_viewport_destroy(ww->viewport);
@@ -2458,6 +2549,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, wp_pointer_warp_v1_interface.name)) pw.mgr = BIND(wp_pointer_warp_v1_interface, 1);
     else if (!strcmp(iface, wp_content_type_manager_v1_interface.name)) ct.mgr = BIND(wp_content_type_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name)) ks.mgr = BIND(zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
+    else if (!strcmp(iface, xdg_toplevel_icon_manager_v1_interface.name)) { ti_icon.mgr = BIND(xdg_toplevel_icon_manager_v1_interface, 1); xdg_toplevel_icon_manager_v1_add_listener(ti_icon.mgr, &icon_manager_listener, NULL); }
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {}
@@ -2524,9 +2616,9 @@ static void wl_init(void)
     wl.ok = true;
     /* Windows code assumes the primary monitor is the first one */
     for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }
-    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d\n",
+    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu)\n",
              wl.nmonitors, wl.monitors[0].name, wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
-             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr);
+             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size());
     pthread_create(&wl.thread, NULL, event_thread, NULL);
 }
 bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }

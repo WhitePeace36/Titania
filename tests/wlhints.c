@@ -321,6 +321,99 @@ static void test_inhibit(void)
     CHECK(wait_hint(win, 1, 2, 3000));
 }
 
+/* a size x size icon of one ARGB colour (straight alpha) */
+static HICON make_icon(int size, DWORD argb)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB } };
+    void *bits = NULL;
+    HBITMAP color = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    for (int i = 0; i < size * size; i++) ((DWORD *)bits)[i] = argb;
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, NULL);
+    ICONINFO ii = { TRUE, 0, 0, mask, color };
+    HICON h = CreateIconIndirect(&ii);
+    DeleteObject(color); DeleteObject(mask);
+    return h;
+}
+#define GETICON(h, t) ((HICON)SendMessageW(h, WM_GETICON, t, 0))
+#define SETICON(h, t, i) ((HICON)SendMessageW(h, WM_SETICON, t, (LPARAM)(i)))
+/* WM_SETICON/WM_GETICON as DefWindowProc keeps them (they were not handled: always 0) */
+static void test_icon_messages(void)
+{
+    HWND h = CreateWindowExW(0, L"WlHints", L"icons", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HICON big = make_icon(32, 0xFFFF0000), small = make_icon(16, 0xFF00FF00);
+    CHECK(big && small);
+    CHECK(!GETICON(h, ICON_BIG) && !GETICON(h, ICON_SMALL) && !GETICON(h, ICON_SMALL2));
+    CHECK(SETICON(h, ICON_BIG, big) == NULL);
+    CHECK(GETICON(h, ICON_BIG) == big && GETICON(h, ICON_SMALL) == NULL);
+    HICON made = GETICON(h, ICON_SMALL2);                  /* a small icon made from the big one */
+    ICONINFO ii; BITMAP bm;
+    CHECK(made && made != big && GetIconInfo(made, &ii));
+    if (made && GetIconInfo(made, &ii)) {
+        CHECK(GetObjectW(ii.hbmColor ? ii.hbmColor : ii.hbmMask, sizeof bm, &bm) && bm.bmWidth == GetSystemMetrics(SM_CXSMICON));
+        DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    }
+    CHECK(SETICON(h, ICON_SMALL, small) == NULL);
+    CHECK(GETICON(h, ICON_SMALL) == small && GETICON(h, ICON_SMALL2) == small);
+    CHECK(SETICON(h, ICON_SMALL, NULL) == small);          /* gone: made again from the big one */
+    CHECK(GETICON(h, ICON_SMALL) == NULL && GETICON(h, ICON_SMALL2) != NULL && GETICON(h, ICON_SMALL2) != small);
+    /* ICON_SMALL2 and unknown types set nothing; unknown types get nothing */
+    CHECK(SETICON(h, ICON_SMALL2, small) == NULL && GETICON(h, ICON_SMALL) == NULL);
+    CHECK(SETICON(h, 5, small) == NULL && GETICON(h, ICON_BIG) == big);
+    CHECK(GETICON(h, 7) == NULL);
+    CHECK((HICON)SendMessageA(h, WM_GETICON, ICON_BIG, 0) == big);   /* A and W alike */
+    CHECK(SETICON(h, ICON_BIG, NULL) == big);
+    CHECK(GETICON(h, ICON_BIG) == NULL && GETICON(h, ICON_SMALL2) == NULL);
+    CHECK(SendMessageW((HWND)0x7654, WM_SETICON, ICON_BIG, (LPARAM)big) == 0);
+    DestroyWindow(h);
+    DestroyIcon(big); DestroyIcon(small);
+}
+/* xdg-toplevel-icon: the window icon (else the class icons) on the toplevel, at its own sizes and the
+ * compositor's; updated on WM_SETICON, a class icon change and every mapping */
+static void test_icon_wayland(void)
+{
+    WNDCLASSEXW wc = { sizeof wc };
+    wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"WlHintsIcon";
+    wc.hIcon = make_icon(32, 0xFFFF0000); wc.hIconSm = make_icon(16, 0xFF00FF00);
+    CHECK(RegisterClassExW(&wc));
+    HWND h = CreateWindowExW(0, L"WlHintsIcon", L"icon", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 200, 120, NULL, NULL, wc.hInstance, NULL);
+    pump_for(300);
+    int n = hints(h, 2), req = hints(h, 3);
+    printf("toplevel icon: %d images\n", n);
+    CHECK(n >= 2 && req >= 1);
+    CHECK((DWORD)hints(h, 0x120) == 0xFFFF0000 && (DWORD)hints(h, 0x110) == 0xFF00FF00);
+    /* WM_SETICON: a half-transparent blue 48x48 (premultiplied on the wire); the small one is made from it */
+    HICON blue = make_icon(48, 0x800000FF);
+    SETICON(h, ICON_BIG, blue);
+    CHECK(hints(h, 3) == req + 1);
+    CHECK((DWORD)hints(h, 0x130) == 0x80000080);
+    CHECK(((DWORD)hints(h, 0x110) & 0xFF0000FF) == 0x80000080);   /* the small one made from the big one */
+    CHECK(hints(h, 0x120) == 0 || ((DWORD)hints(h, 0x120) & 0xFF000000) == 0x80000000);   /* red is gone */
+    DestroyIcon(blue);                                       /* the toplevel keeps its pixels */
+    /* hidden and shown again: the new toplevel carries it again */
+    req = hints(h, 3);
+    ShowWindow(h, SW_HIDE); pump_for(100); ShowWindow(h, SW_SHOW); pump_for(300);
+    CHECK(hints(h, 3) > req && (DWORD)hints(h, 0x130) == 0x80000080);
+    /* the window's icon goes: back to the class icons; a class icon change follows */
+    SETICON(h, ICON_BIG, NULL);
+    CHECK((DWORD)hints(h, 0x120) == 0xFFFF0000 && hints(h, 0x130) == 0);
+    HICON yellow = make_icon(32, 0xFFFFFF00);
+    SetClassLongPtrW(h, GCLP_HICON, (LONG_PTR)yellow);
+    CHECK((DWORD)hints(h, 0x120) == 0xFFFFFF00);
+    /* no icons at all: nothing is sent, the compositor's default icon stays */
+    HWND plain = CreateWindowExW(0, L"WlHints", L"plain", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60, 60, 200, 120, NULL, NULL, wc.hInstance, NULL);
+    pump_for(300);
+    CHECK(hints(plain, 2) == 0 && hints(plain, 3) == 0);
+    HICON one = make_icon(24, 0xFF102030);
+    SETICON(plain, ICON_SMALL, one);
+    CHECK(hints(plain, 2) >= 1 && (DWORD)hints(plain, 0x118) == 0xFF102030);
+    SETICON(plain, ICON_SMALL, NULL);                        /* back to the default icon: one more request */
+    CHECK(hints(plain, 2) == 0 && hints(plain, 3) == 2);
+    DestroyWindow(plain); DestroyWindow(h);
+    CHECK(hints(h, 2) == -1);
+    DestroyIcon(one);
+    pump_for(100);
+}
+
 /* no compositor (or no hooks): nothing is sent */
 static void test_no_backend(void)
 {
@@ -340,6 +433,7 @@ int main(int argc, char **argv)
     wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"WlHints"; wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassW(&wc);
     test_cursor_api();
+    test_icon_messages();
     if (content) {   /* only the content type (run with each TITANIA_CONTENT_TYPE) */
         if (!hints || hints(NULL, 0) != -1) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);
@@ -368,6 +462,7 @@ int main(int argc, char **argv)
         test_warp();
         test_content_type();
         test_inhibit();
+        test_icon_wayland();
     } else {
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
         pump_for(100);
