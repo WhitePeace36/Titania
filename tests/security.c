@@ -11,6 +11,7 @@
 #include <bcrypt.h>
 #include <dpapi.h>
 #include <shlobj.h>
+#include <iads.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -388,6 +389,265 @@ static void test_capi_sym(void)
     CryptReleaseContext(aesp, 0); CryptReleaseContext(base, 0); CryptReleaseContext(full, 0);
 }
 
+/* ---- SDDL: ConvertStringSidToSid, ConvertStringSecurityDescriptorToSecurityDescriptor and back.
+ * Expectations from Windows (Wine's advapi32/tests/security.c records them) and the SDDL docs.
+ * Bug: ConvertStringSecurityDescriptorToSecurityDescriptor ignored the string and always returned
+ * "owner = user, NULL DACL"; the reverse direction did not exist. */
+static PSECURITY_DESCRIPTOR sddl_sd(const char *s)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(s, SDDL_REVISION_1, &sd, NULL)) { printf("  sddl '%s' failed: %lu\n", s, GetLastError()); return NULL; }
+    return sd;
+}
+/* the descriptor -> string -> the same string (canonical strings round-trip exactly) */
+static int sddl_roundtrip(const char *s)
+{
+    PSECURITY_DESCRIPTOR sd = sddl_sd(s);
+    char *out = NULL; ULONG len = 0;
+    int ok = sd && ConvertSecurityDescriptorToStringSecurityDescriptorA(sd, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                                                        DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION, &out, &len);
+    if (ok && (strcmp(out, s) || len != strlen(s) + 1)) { printf("  round trip '%s' -> '%s' (len %lu)\n", s, out, len); ok = 0; }
+    LocalFree(out); LocalFree(sd);
+    return ok;
+}
+static char *sid_str(PSID sid) { static char b[256]; char *s = NULL; b[0] = 0; if (ConvertSidToStringSidA(sid, &s)) { strcpy(b, s); LocalFree(s); } return b; }
+static void test_sddl(void)
+{
+    PSID sid = NULL; PSECURITY_DESCRIPTOR sd; ULONG len; BOOL present, def; PACL acl; ACCESS_ALLOWED_ACE *ace;
+    SECURITY_INFORMATION all = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION;
+    char *str; WCHAR *wstr;
+
+    /* ConvertStringSidToSid: bad arguments (bug: NULL gave ERROR_INVALID_SID) */
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidA(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidA("S-1-1-0", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidA(NULL, &sid) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidW(L"S-1-1-0", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* malformed strings (bug: "S-1-5" without sub-authority was accepted) */
+    static const char *const bad[] = { "S-1-5", "WDandmorecharacters", "WD)", "", "S-2-5-18", "S-1-5-18-", "S-1-5--18", "S-1", "XX", "W",
+                                       "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16", " S-1-1-0x", "S-1-+5-18", "S-1-5-18 " };
+    for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
+        SetLastError(0xdeadbeef);
+        BOOL r = ConvertStringSidToSidA(bad[i], &sid);
+        if (r || GetLastError() != ERROR_INVALID_SID) printf("  bad sid '%s': %d %lu\n", bad[i], r, GetLastError());
+        CHECK(!r && GetLastError() == ERROR_INVALID_SID);
+    }
+    /* aliases in any case, hex numbers (bug: "S-0x1-0XC-0x1a" was rejected), 15 sub-authorities */
+    static const struct { const char *in, *out; } good[] = {
+        { "WD", "S-1-1-0" }, { "wD", "S-1-1-0" }, { "OW", "S-1-3-4" }, { "NU", "S-1-5-2" }, { "SU", "S-1-5-6" }, { "AN", "S-1-5-7" },
+        { "PS", "S-1-5-10" }, { "RC", "S-1-5-12" }, { "SY", "S-1-5-18" }, { "BO", "S-1-5-32-551" }, { "RU", "S-1-5-32-554" },
+        { "NO", "S-1-5-32-556" }, { "ER", "S-1-5-32-573" }, { "RM", "S-1-5-32-580" }, { "AC", "S-1-15-2-1" }, { "MP", "S-1-16-8448" },
+        { "SS", "S-1-18-2" }, { "s-1-12-1", "S-1-12-1" }, { "S-0x1-0XC-0x1a", "S-1-12-26" }, { "S-1-5-21-93476-23408-4576", "S-1-5-21-93476-23408-4576" },
+        { "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15", "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15" }, { "S-1-010-1", "S-1-8-1" },
+    };
+    for (int i = 0; i < (int)(sizeof good / sizeof *good); i++) {
+        sid = NULL;
+        BOOL r = ConvertStringSidToSidA(good[i].in, &sid);
+        if (!r || strcmp(sid_str(sid), good[i].out)) printf("  sid '%s' -> %d '%s'\n", good[i].in, r, r ? sid_str(sid) : "");
+        CHECK(r && !strcmp(sid_str(sid), good[i].out));
+        LocalFree(sid);
+    }
+    /* LA/LG and the domain aliases are relative to the computer's account domain: the user's SID minus its RID */
+    {
+        HANDLE tok; BYTE buf[256]; DWORD l;
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && GetTokenInformation(tok, TokenUser, buf, sizeof buf, &l));
+        CloseHandle(tok);
+        char dom[128]; strcpy(dom, sid_str(((TOKEN_USER *)buf)->User.Sid)); *strrchr(dom, '-') = 0;
+        char want[160]; sprintf(want, "%s-500", dom);
+        CHECK(ConvertStringSidToSidW(L"LA", &sid) && !strcmp(sid_str(sid), want));
+        /* CreateWellKnownSid of an account SID takes the domain (bug: it failed for every account type) */
+        BYTE wk[SECURITY_MAX_SID_SIZE]; DWORD wl = sizeof wk;
+        PSID domsid = NULL; CHECK(ConvertStringSidToSidA(dom, &domsid));
+        CHECK(CreateWellKnownSid(WinAccountAdministratorSid, domsid, wk, &wl) && EqualSid(wk, sid) && wl == GetLengthSid(sid));
+        wl = sizeof wk; SetLastError(0xdeadbeef);
+        CHECK(!CreateWellKnownSid(WinAccountAdministratorSid, NULL, wk, &wl) && GetLastError() == ERROR_INVALID_PARAMETER);
+        wl = 4; SetLastError(0xdeadbeef);
+        CHECK(!CreateWellKnownSid(WinAccountDomainUsersSid, domsid, wk, &wl) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && wl == GetLengthSid(domsid) + 4);
+        LocalFree(sid); LocalFree(domsid);
+    }
+    {
+        /* bug: WinCapabilityInternetClientSid (85) had no entry and 86 gave S-1-15-3-1 */
+        BYTE wk[SECURITY_MAX_SID_SIZE]; DWORD wl = sizeof wk;
+        CHECK(CreateWellKnownSid(WinCapabilityInternetClientSid, NULL, wk, &wl) && !strcmp(sid_str(wk), "S-1-15-3-1"));
+        wl = sizeof wk; CHECK(CreateWellKnownSid(WinCapabilityInternetClientServerSid, NULL, wk, &wl) && !strcmp(sid_str(wk), "S-1-15-3-2"));
+        wl = sizeof wk; CHECK(CreateWellKnownSid(WinNetworkSid, NULL, wk, &wl) && !strcmp(sid_str(wk), "S-1-5-2") && IsWellKnownSid(wk, WinNetworkSid));
+        WCHAR name[64], domn[64]; DWORD nl = 64, dl = 64; SID_NAME_USE use;
+        CHECK(LookupAccountSidW(NULL, wk, name, &nl, domn, &dl, &use) && !wcscmp(name, L"NETWORK") && !wcscmp(domn, L"NT AUTHORITY") && use == SidTypeWellKnownGroup);
+        wl = sizeof wk; SetLastError(0xdeadbeef); CHECK(!CreateWellKnownSid((WELL_KNOWN_SID_TYPE)1000, NULL, wk, &wl) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* ConvertSidToStringSid: NULL output is a parameter error, a bad SID ERROR_INVALID_SID */
+    {
+        BYTE badsid[12] = { 2, 1, 0, 0, 0, 0, 0, 5 };
+        SetLastError(0xdeadbeef); CHECK(!ConvertSidToStringSidA(badsid, &str) && GetLastError() == ERROR_INVALID_SID);
+        SetLastError(0xdeadbeef); CHECK(!ConvertSidToStringSidW(badsid, &wstr) && GetLastError() == ERROR_INVALID_SID);
+        BYTE ok[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18 };
+        SetLastError(0xdeadbeef); CHECK(!ConvertSidToStringSidA(ok, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    /* ---- string -> descriptor: Windows' accept/reject table */
+    static const struct { const char *s; DWORD rev; BOOL ret; DWORD err; DWORD mask; } cssd[] = {
+        { "D:(A;;GA;;;WD)", 0xdeadbeef, FALSE, ERROR_UNKNOWN_REVISION },
+        { "D:(A;;GA;;;WD)", 1, TRUE }, { "D:(D;;GA;;;WD)", 1, TRUE },
+        { "ERROR:(D;;GA;;;WD)", 1, FALSE, ERROR_INVALID_PARAMETER },
+        { " D:(D;;GA;;;WD)", 1, TRUE }, { "D: (D;;GA;;;WD)", 1, TRUE }, { "D:( D;;GA;;;WD)", 1, TRUE },
+        { "D:(D ;;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL }, { "D:(D; ;GA;;;WD)", 1, TRUE }, { "D:(D;; GA;;;WD)", 1, TRUE },
+        { "D:(D;;GA ;;;WD)", 1, FALSE, ERROR_INVALID_ACL }, { "D:(D;;GA; ;;WD)", 1, TRUE }, { "D:(D;;GA;; ;WD)", 1, TRUE },
+        { "D:(D;;GA;;; WD)", 1, TRUE }, { "D:(D;;GA;;;WD )", 1, TRUE },
+        { "D:(A;;GA;;;WD)", 1, TRUE, 0, GENERIC_ALL }, { "D:(A;;1;;;WD)", 1, TRUE, 0, 1 },
+        { "D:(A;;020000000000;;;WD)", 1, TRUE, 0, GENERIC_READ }, { "D:(A;;0X40000000;;;WD)", 1, TRUE, 0, GENERIC_WRITE },
+        { "D:(A;;GRGWGX;;;WD)", 1, TRUE, 0, GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE },
+        { "D:(A;;RCSDWDWO;;;WD)", 1, TRUE, 0, READ_CONTROL | DELETE | WRITE_DAC | WRITE_OWNER },
+        { "D:(A;;RPWPCCDCLCSWLODTCR;;;WD)", 1, TRUE, 0, 0x1FF }, { "D:(A;;FAFRFWFX;;;WD)", 1, TRUE, 0, FILE_ALL_ACCESS },
+        { "D:(A;;KAKRKWKX;;;WD)", 1, TRUE, 0, KEY_ALL_ACCESS }, { "D:(A;;0xFFFFFFFF;;;WD)", 1, TRUE, 0, 0xFFFFFFFF },
+        { "S:(AU;;0xDeAdBeEf;;;WD)", 1, TRUE }, { "S:(AU;;GR0xFFFFFFFF;;;WD)", 1, TRUE }, { "S:(AU;;0xFFFFFGR;;;WD)", 1, TRUE },
+        { "D:(A;;ROB;;;WD)", 1, FALSE, ERROR_INVALID_ACL }, { "", 1, TRUE },
+        { "D:(D;;GA;;;S-1-0-0)", 1, TRUE }, { "D:(D;;GA;;;WDANDSUCH)", 1, FALSE, ERROR_INVALID_ACL },
+        { "D:(D;;GA;;;Nonexistent account)", 1, FALSE, ERROR_INVALID_ACL },
+        /* more misuse */
+        { "D:(A;XX;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL }, { "D:(Q;;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL },
+        { "D:(A;;GA;;;WD", 1, FALSE, ERROR_INVALID_ACL }, { "D:(A;;GA;;WD)", 1, FALSE, ERROR_INVALID_ACL },
+        { "D:(A;;GA;ab721a53-1e2f-11d0-9819-00aa0040529b;;WD)", 1, FALSE, ERROR_INVALID_ACL },
+        { "D:(OA;;CR;ab721a53-1e2f-11d0-9819-00aa0040529;;WD)", 1, FALSE, ERROR_INVALID_ACL },
+        { "D:(A;;GA;;;WD)junk", 1, FALSE, ERROR_INVALID_ACL }, { "D:NO_ACCESS_CONTROL(A;;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL },
+        { "D:Q(A;;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL },
+        { "O:SYO:BA", 1, FALSE, ERROR_INVALID_PARAMETER }, { "O:XX", 1, FALSE, ERROR_INVALID_SID }, { "O:WDX", 1, FALSE, ERROR_INVALID_SID },
+        { "O:", 1, FALSE, ERROR_INVALID_SID }, { "X", 1, FALSE, ERROR_INVALID_PARAMETER }, { "o:SY", 1, FALSE, ERROR_INVALID_PARAMETER },
+        { "O:SY G:BA", 1, TRUE },
+    };
+    for (int i = 0; i < (int)(sizeof cssd / sizeof *cssd); i++) {
+        sd = NULL;
+        SetLastError(0xdeadbeef);
+        BOOL r = ConvertStringSecurityDescriptorToSecurityDescriptorA(cssd[i].s, cssd[i].rev, &sd, NULL);
+        DWORD e = GetLastError();
+        if (r != cssd[i].ret || (!r && e != cssd[i].err)) printf("  sddl %d '%s': %d %lu\n", i, cssd[i].s, r, e);
+        CHECK(r == cssd[i].ret && (r || e == cssd[i].err));
+        if (r && cssd[i].mask) {
+            acl = (PACL)((BYTE *)sd + sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+            ace = (ACCESS_ALLOWED_ACE *)(acl + 1);
+            CHECK(acl->AclRevision == ACL_REVISION && acl->AceCount == 1 && ace->Mask == cssd[i].mask);
+        }
+        if (r) LocalFree(sd);
+    }
+    /* NULL arguments */
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA(NULL, 1, &sd, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorW(NULL, 0xdeadbeef, &sd, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;ROB;;;WD)", 1, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* the empty string: just the header */
+    len = 0; CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"", 1, &sd, &len) && len == sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+    {
+        SECURITY_DESCRIPTOR_RELATIVE *r = sd; CHECK(r->Revision == 1 && r->Control == SE_SELF_RELATIVE && !r->Owner && !r->Group && !r->Sacl && !r->Dacl);
+        LocalFree(sd);
+    }
+    /* empty DACL and SACL */
+    len = 0; CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:", 1, &sd, &len) && len == sizeof(SECURITY_DESCRIPTOR_RELATIVE) + sizeof(ACL));
+    acl = (PACL)((BYTE *)sd + sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+    CHECK(acl->AclRevision == ACL_REVISION && !acl->Sbz1 && acl->AclSize == sizeof(ACL) && !acl->AceCount && !acl->Sbz2);
+    CHECK(GetSecurityDescriptorDacl(sd, &present, &acl, &def) && present && acl && !acl->AceCount);
+    LocalFree(sd);
+    len = 0; CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("S:", 1, &sd, &len) && len == sizeof(SECURITY_DESCRIPTOR_RELATIVE) + sizeof(ACL));
+    CHECK(GetSecurityDescriptorSacl(sd, &present, &acl, &def) && present && acl && !acl->AceCount);
+    LocalFree(sd);
+    /* NO_ACCESS_CONTROL: present, but a NULL DACL (everyone may do anything) */
+    CHECK((sd = sddl_sd("D:NO_ACCESS_CONTROL")) && GetSecurityDescriptorDacl(sd, &present, &acl, &def) && present && !acl);
+    LocalFree(sd);
+    /* a real descriptor: the deny ACE is there (bug: the fake returned a NULL DACL that grants everything) */
+    CHECK((sd = sddl_sd("O:BAG:SYD:PAI(D;OICI;GA;;;WD)(A;;0x1200a9;;;BU)S:AI(AU;SA;KA;;;WD)")) != NULL);
+    if (sd) {
+        PSID owner, group; SECURITY_DESCRIPTOR_CONTROL ctl; DWORD rev;
+        CHECK(GetSecurityDescriptorOwner(sd, &owner, &def) && !strcmp(sid_str(owner), "S-1-5-32-544"));
+        CHECK(GetSecurityDescriptorGroup(sd, &group, &def) && !strcmp(sid_str(group), "S-1-5-18"));
+        CHECK(GetSecurityDescriptorControl(sd, &ctl, &rev) && rev == 1);
+        /* the S: flags go to the SACL bits (Wine sets the DACL bits for them) */
+        CHECK(ctl == (SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_SACL_PRESENT | SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_SACL_AUTO_INHERITED));
+        CHECK(GetSecurityDescriptorDacl(sd, &present, &acl, &def) && present && acl && acl->AceCount == 2);
+        CHECK(GetAce(acl, 0, (void **)&ace) && ace->Header.AceType == ACCESS_DENIED_ACE_TYPE && ace->Header.AceFlags == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) &&
+              ace->Mask == GENERIC_ALL && !strcmp(sid_str(&ace->SidStart), "S-1-1-0") && ace->Header.AceSize == 8 + 12);
+        CHECK(GetAce(acl, 1, (void **)&ace) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && ace->Mask == 0x1200a9 && !strcmp(sid_str(&ace->SidStart), "S-1-5-32-545"));
+        CHECK(GetSecurityDescriptorSacl(sd, &present, &acl, &def) && present && acl && acl->AceCount == 1);
+        CHECK(GetAce(acl, 0, (void **)&ace) && ace->Header.AceType == SYSTEM_AUDIT_ACE_TYPE && ace->Header.AceFlags == SUCCESSFUL_ACCESS_ACE_FLAG && ace->Mask == KEY_ALL_ACCESS);
+        CHECK(IsValidSecurityDescriptor(sd) && GetSecurityDescriptorLength(sd) == 20 + 16 + 12 + 8 + 20 + 24 + 8 + 20);
+        LocalFree(sd);
+    }
+    /* object ACEs carry their GUIDs and need ACL_REVISION_DS */
+    CHECK((sd = sddl_sd("D:(OA;CI;CR;ab721a53-1e2f-11d0-9819-00aa0040529b;;WD)")) != NULL);
+    if (sd) {
+        CHECK(GetSecurityDescriptorDacl(sd, &present, &acl, &def) && acl && acl->AclRevision == ACL_REVISION_DS && acl->AceCount == 1);
+        ACCESS_ALLOWED_OBJECT_ACE *oa = NULL;
+        static const GUID want = { 0xab721a53, 0x1e2f, 0x11d0, { 0x98, 0x19, 0x00, 0xaa, 0x00, 0x40, 0x52, 0x9b } };
+        CHECK(GetAce(acl, 0, (void **)&oa) && oa->Header.AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE && oa->Flags == ACE_OBJECT_TYPE_PRESENT &&
+              !memcmp(&oa->ObjectType, &want, 16) && oa->Mask == ADS_RIGHT_DS_CONTROL_ACCESS && oa->Header.AceSize == 8 + 4 + 16 + 12);
+        CHECK(!strcmp(sid_str((BYTE *)oa + 28), "S-1-1-0"));
+        LocalFree(sd);
+    }
+    /* mandatory label */
+    CHECK((sd = sddl_sd("S:(ML;;NW;;;LW)")) && GetSecurityDescriptorSacl(sd, &present, &acl, &def) && acl &&
+          GetAce(acl, 0, (void **)&ace) && ace->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE && ace->Mask == SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
+    LocalFree(sd);
+
+    /* ---- descriptor -> string: canonical strings come back unchanged */
+    static const char *const canon[] = {
+        "O:BAG:SYD:PAI(D;OICI;GA;;;WD)(A;;0x1200a9;;;BU)S:AI(AU;SA;KA;;;WD)", "D:", "S:", "D:NO_ACCESS_CONTROL", "D:PNO_ACCESS_CONTROL",
+        "O:S-1-5-21-93476-23408-4576G:S-1-5-21-93476-23408-513", "D:(A;;FA;;;SY)(A;;FR;;;BU)(A;;FX;;;BG)(A;;FW;;;IU)(A;;KR;;;AU)(A;;KW;;;OW)",
+        "D:(A;NP;GAGXGWGR;;;SU)(A;IOID;CCDC;;;SU)(D;OICI;0xffffffff;;;S-1-5-21-93476-23408-4576)",
+        "S:(AU;OICINPIOIDSAFA;CCDCLCSWRPRC;;;SU)(AU;NPSA;0x12019f;;;SU)", "S:P(AU;FA;GA;;;WD)", "S:ARAI", "D:AR",
+        "D:(OA;CI;CR;ab721a53-1e2f-11d0-9819-00aa0040529b;;WD)(OD;;RPWP;;bf967aba-0de6-11d0-a285-00aa003049e2;PS)",
+        "D:(OU;SA;WP;ab721a53-1e2f-11d0-9819-00aa0040529b;bf967aba-0de6-11d0-a285-00aa003049e2;AN)", "S:(ML;;NW;;;LW)", "S:(ML;;NRNWNX;;;HI)",
+        "D:(A;;0x100000;;;S-1-0x123456789ABC-1)", "D:(A;;;;;WD)",
+    };
+    for (int i = 0; i < (int)(sizeof canon / sizeof *canon); i++) CHECK(sddl_roundtrip(canon[i]));
+    /* from an absolute descriptor (Windows' own sequence) */
+    {
+        SECURITY_DESCRIPTOR desc; BYTE sb[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sb; BYTE aclbuf[512]; PSID psid, psid2;
+        CHECK(InitializeSecurityDescriptor(&desc, SECURITY_DESCRIPTOR_REVISION));
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, all, &str, &len) && !strcmp(str, "") && len == 1); LocalFree(str);
+        CHECK(CreateWellKnownSid(WinLocalSid, NULL, sb, &sl)); SetSecurityDescriptorOwner(&desc, sb, FALSE);
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, all, &str, &len) && !strcmp(str, "O:S-1-2-0")); LocalFree(str);
+        sl = sizeof sb; CHECK(CreateWellKnownSid(WinLocalSystemSid, NULL, sb, &sl)); SetSecurityDescriptorOwner(&desc, sb, TRUE);
+        CHECK(ConvertStringSidToSidA("S-1-5-21-93476-23408-4576", &psid)); SetSecurityDescriptorGroup(&desc, psid, TRUE);
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, all, &str, &len) && !strcmp(str, "O:SYG:S-1-5-21-93476-23408-4576")); LocalFree(str);
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, GROUP_SECURITY_INFORMATION, &str, &len) && !strcmp(str, "G:S-1-5-21-93476-23408-4576")); LocalFree(str);
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, 0, &str, &len) && !strcmp(str, "") && len == 1); LocalFree(str);
+        acl = (PACL)aclbuf; CHECK(InitializeAcl(acl, sizeof aclbuf, ACL_REVISION)); SetSecurityDescriptorDacl(&desc, TRUE, acl, TRUE);
+        CHECK(ConvertStringSidToSidA("S-1-5-6", &psid2));
+        CHECK(AddAccessAllowedAceEx(acl, ACL_REVISION, NO_PROPAGATE_INHERIT_ACE, 0xf0000000, psid2));
+        CHECK(AddAccessDeniedAceEx(acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, 0xffffffff, psid));
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, all, &str, &len) &&
+              !strcmp(str, "O:SYG:S-1-5-21-93476-23408-4576D:(A;NP;GAGXGWGR;;;SU)(D;OICI;0xffffffff;;;S-1-5-21-93476-23408-4576)") && len == strlen(str) + 1);
+        LocalFree(str);
+        /* W: the length counts WCHARs and the terminator */
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorW(&desc, 1, OWNER_SECURITY_INFORMATION, &wstr, &len) && !wcscmp(wstr, L"O:SY") && len == 5); LocalFree(wstr);
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorW(&desc, 1, OWNER_SECURITY_INFORMATION, &wstr, NULL) && !wcscmp(wstr, L"O:SY")); LocalFree(wstr);
+        /* a present NULL DACL */
+        SetSecurityDescriptorDacl(&desc, TRUE, NULL, FALSE);
+        BYTE sacl[256]; PACL sa = (PACL)sacl; CHECK(InitializeAcl(sa, sizeof sacl, ACL_REVISION)); SetSecurityDescriptorSacl(&desc, TRUE, sa, FALSE);
+        CHECK(AddAuditAccessAceEx(sa, ACL_REVISION, VALID_INHERIT_FLAGS, KEY_READ | KEY_WRITE, psid2, TRUE, TRUE));
+        CHECK(AddAuditAccessAce(sa, ACL_REVISION, FILE_GENERIC_READ | FILE_GENERIC_WRITE, psid2, TRUE, FALSE));
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, all, &str, &len) &&
+              !strcmp(str, "O:SYG:S-1-5-21-93476-23408-4576D:NO_ACCESS_CONTROLS:(AU;OICINPIOIDSAFA;CCDCLCSWRPRC;;;SU)(AU;SA;0x12019f;;;SU)"));
+        LocalFree(str);
+        /* misuse: bad revisions, NULL pointers, a corrupt ACL */
+        SetLastError(0xdeadbeef); CHECK(!ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 2, all, &str, &len) && GetLastError() == ERROR_UNKNOWN_REVISION);
+        SetLastError(0xdeadbeef); CHECK(!ConvertSecurityDescriptorToStringSecurityDescriptorA(NULL, 1, all, &str, &len) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!ConvertSecurityDescriptorToStringSecurityDescriptorW(&desc, 1, all, NULL, &len) && GetLastError() == ERROR_INVALID_PARAMETER);
+        sa->AceCount = 3;   /* claims an ACE more than it has */
+        str = (char *)0x1234; SetLastError(0xdeadbeef);
+        CHECK(!ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, all, &str, &len) && GetLastError() == ERROR_INVALID_ACL && str == (char *)0x1234);
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, OWNER_SECURITY_INFORMATION, &str, &len) && !strcmp(str, "O:SY")); LocalFree(str);
+        desc.Revision = 0; SetLastError(0xdeadbeef);
+        CHECK(!ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, all, &str, &len) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        LocalFree(psid); LocalFree(psid2);
+    }
+    /* the ACE helpers: a full ACL refuses another ACE */
+    {
+        BYTE small[8 + 8 + 12]; PACL a = (PACL)small; PSID wd; CHECK(ConvertStringSidToSidA("WD", &wd));
+        CHECK(InitializeAcl(a, sizeof small, ACL_REVISION) && AddAuditAccessAce(a, ACL_REVISION, GENERIC_READ, wd, FALSE, TRUE));
+        CHECK(GetAce(a, 0, (void **)&ace) && ace->Header.AceType == SYSTEM_AUDIT_ACE_TYPE && ace->Header.AceFlags == FAILED_ACCESS_ACE_FLAG);
+        SetLastError(0xdeadbeef); CHECK(!AddAccessDeniedAceEx(a, ACL_REVISION, 0, GENERIC_READ, wd) && GetLastError() == ERROR_ALLOTTED_SPACE_EXCEEDED);
+        SetLastError(0xdeadbeef); CHECK(!AddAuditAccessAceEx(a, ACL_REVISION, 0, GENERIC_READ, wd, TRUE, FALSE) && GetLastError() == ERROR_ALLOTTED_SPACE_EXCEEDED);
+        CHECK(a->AceCount == 1);
+        LocalFree(wd);
+    }
+}
+
 int main(void)
 {
     /* ---- token ---- */
@@ -486,6 +746,7 @@ int main(void)
     BCryptDestroyKey(k); BCryptCloseAlgorithmProvider(alg, 0);
     test_bcrypt_asym();
     test_capi_sym();
+    test_sddl();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
