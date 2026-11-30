@@ -58,6 +58,7 @@ PROTOCOLS := \
   staging/commit-timing/commit-timing-v1.xml \
   staging/ext-idle-notify/ext-idle-notify-v1.xml \
   unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml \
+  staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml \
   staging/xdg-activation/xdg-activation-v1.xml \
   unstable/text-input/text-input-unstable-v3.xml \
   unstable/tablet/tablet-unstable-v2.xml \

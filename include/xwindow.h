@@ -27,11 +27,24 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *info);   /* user32.cpp: answers fo
  * owner (tt_xwin_channel); the owner first sends XP_FORMATS (the dmabuf formats and modifiers its
  * compositor takes), then the presenter registers dmabufs (XP_BUFFER + fd) and presents them
  * (XP_PRESENT); the owner attaches them to the window's content subsurface and answers XP_RELEASE
- * when the compositor gives a buffer back (at once when the window is not on screen). */
-enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5 };
-struct tt_xp_msg { uint32_t op, id, w, h, format, offset, stride, flags; uint64_t modifier; };   /* XP_PRESENT flags: the VkPresentModeKHR */
+ * when the compositor gives a buffer back (at once when the window is not on screen).
+ *
+ * Explicit synchronisation (linux-drm-syncobj-v1), when the owner's XP_FORMATS says its compositor
+ * has it (XPF_SYNCOBJ) and the presenter's device can do it: the presenter owns DRM syncobj
+ * timelines and passes them over (XP_TIMELINE + fd): one per swapchain for the points its
+ * rendering reaches (id XP_TIMELINE_ACQUIRE), one per image for the points the compositor signals
+ * when it is done with that image. Each XP_PRESENT then carries the frame's point (never 0), valid
+ * on both timelines: the presenter does not wait for the GPU, and gets the image back by watching
+ * the release point. A frame the owner never commits (window hidden, a newer MAILBOX frame, a
+ * malformed request) still comes back as XP_RELEASE, with that frame's point. */
+enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5, XP_TIMELINE = 6 };
+#define XP_TIMELINE_ACQUIRE 0xFFFFFFFFu
+/* XP_PRESENT: flags = the VkPresentModeKHR, point = the frame's timeline point (0: implicit sync);
+ * XP_RELEASE: point = the released frame's (0: whatever was presented last) */
+struct tt_xp_msg { uint32_t op, id, w, h, format, offset, stride, flags; uint64_t modifier, point; };
 #define TT_XP_MAX_FORMATS 512
-struct tt_xp_formats { uint32_t op, count; struct { uint32_t format, pad; uint64_t modifier; } f[TT_XP_MAX_FORMATS]; };
+enum { XPF_SYNCOBJ = 1 };   /* tt_xp_formats.flags */
+struct tt_xp_formats { uint32_t op, count, flags, pad; struct { uint32_t format, pad; uint64_t modifier; } f[TT_XP_MAX_FORMATS]; };
 int  tt_xwin_channel(HWND h, tt_xwin_info *info);   /* connected socket, or -1 */
 bool tt_xp_send(int sock, const void *msg, size_t n, int fd);
 ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms);   /* -1 error/EOF, 0 timeout */
@@ -41,5 +54,20 @@ bool tt_wl_dmabuf_formats(std::vector<std::pair<uint32_t, uint64_t>> *out);
 struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uint64_t modifier, uint32_t offset, uint32_t stride,
                                       void (*release)(void *), void *data);
 void tt_wl_buffer_destroy(struct wl_buffer *b);
-/* false: not on screen; frame_done (Wayland event thread, under tt_wl_lock) when the compositor wants the next frame */
-bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data);
+/* linux-drm-syncobj-v1: is it there and may frames of other processes use it on this window (no
+ * presenter of our own on its content surface, which would own the surface's one syncobj object) */
+bool tt_wl_syncobj_usable(tt_window *w);
+struct wp_linux_drm_syncobj_timeline_v1;
+struct wp_linux_drm_syncobj_timeline_v1 *tt_wl_syncobj_import(int fd);   /* NULL: no protocol, or fd is no DRM syncobj */
+void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t);
+/* what goes with one commit of another process's frame (more per-commit state, such as a target
+ * time for wp_commit_timer_v1, belongs here) */
+struct tt_wl_frame {
+    struct wp_linux_drm_syncobj_timeline_v1 *acquire, *release;   /* explicit sync: the timelines of `point` */
+    uint64_t point;                                               /* 0: an implicitly synchronised frame */
+};
+/* false: not on screen (or its points cannot be used: the buffer was not committed); frame_done
+ * (Wayland event thread, under tt_wl_lock) when the compositor wants the next frame */
+bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f = NULL);
+bool tt_xp_explicit_sync(void);   /* TITANIA_EXPLICIT_SYNC=0 turns it off (either side of a channel) */
+int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */

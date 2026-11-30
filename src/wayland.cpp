@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <deque>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
+#include "linux-drm-syncobj-v1-client-protocol.h"
 #include "xwindow.h"
 
 struct tt_wl_window {
@@ -69,6 +70,8 @@ struct tt_wl_window {
     struct wl_subsurface *vk_sub;
     struct wp_viewport *vk_viewport;
     struct wp_tearing_control_v1 *tearing;
+    struct wp_linux_drm_syncobj_surface_v1 *syncobj = NULL;   /* explicit sync for other processes' frames on vk_surface */
+    int local_presenters = 0;   /* Vulkan surfaces and GL on vk_surface: they own its syncobj object */
     struct wl_buffer *bg;
     int app_w, app_h;       /* client size as the application sees it */
     int surf_w, surf_h;     /* logical size of the surface on screen */
@@ -167,6 +170,7 @@ static struct {
     struct wp_tearing_control_manager_v1 *tearing_mgr;
     bool allow_tearing;     /* TITANIA_ALLOW_TEARING set (not empty, not "0") and the manager bound */
     struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
+    struct wp_linux_drm_syncobj_manager_v1 *syncobj_mgr;   /* their explicit synchronisation */
     struct xdg_activation_v1 *activation;
     struct zwp_text_input_manager_v3 *ti_mgr;
     struct zwp_text_input_v3 *text_input;     /* the input method (imm.cpp) */
@@ -1482,6 +1486,8 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; }
     if (ww->ksi) { zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi); ww->ksi = NULL; }
+    if (ww->syncobj) wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj);
+    ww->syncobj = NULL;
     if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
     if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);
     /* vk_surface belongs to the Vulkan swapchain's lifetime; destroyed with the window */
@@ -1699,6 +1705,11 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
     ensure_vk_surface(ww);
     own_tearing(ww, !wsi);
     content_type_swapchain(ww);
+    /* a presenter of our own on the content surface: the surface's one syncobj object is its to
+     * create (Mesa's WSI does), and a commit of its buffer without points while ours exists would be
+     * a protocol error. GL surfaces are never given back, so they count for good. */
+    ww->local_presenters++;
+    if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
     tt_wl_unlock();
@@ -1707,6 +1718,14 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 }
 void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, true); }
 void *tt_wl_content_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, false); }
+/* the Vulkan surface made with tt_wl_vulkan_surface is destroyed */
+void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    if (ww->local_presenters > 0) ww->local_presenters--;
+    tt_wl_unlock();
+}
 
 /* OpenGL frame pacing: a frame callback on the content subsurface, requested before the commit
  * eglSwapBuffers makes. *flag becomes 1 (futex-woken) when the compositor wants the next frame.
@@ -1787,15 +1806,58 @@ static void remote_frame_done(void *d, struct wl_callback *cb, uint32_t t)
     delete f;
 }
 static const struct wl_callback_listener remote_frame_listener = { remote_frame_done };
-bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data)
+/* linux-drm-syncobj-v1 for those frames */
+bool tt_wl_syncobj_usable(tt_window *w)
 {
-    if (!wl.ok) return false;
+    if (!tt_wl_available() || !wl.syncobj_mgr || !wl.dmabuf || !w) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;
+    bool ok = ww && ww->local_presenters == 0;
+    tt_wl_unlock();
+    return ok;
+}
+struct wp_linux_drm_syncobj_timeline_v1 *tt_wl_syncobj_import(int fd)
+{
+    if (!tt_wl_available() || !wl.syncobj_mgr || fd < 0) return NULL;
+    /* importing anything but a DRM syncobj is a protocol error (invalid_timeline) that ends the
+     * connection: another process's mistake must not cost this one its windows */
+    char path[40], link[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, link, sizeof link - 1);
+    if (n <= 0) return NULL;
+    link[n] = 0;
+    if (strcmp(link, "anon_inode:syncobj_file")) return NULL;
+    tt_wl_lock();
+    struct wp_linux_drm_syncobj_timeline_v1 *t = wp_linux_drm_syncobj_manager_v1_import_timeline(wl.syncobj_mgr, fd);
+    tt_wl_unlock();
+    flush();
+    return t;
+}
+void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t)
+{
+    if (!t) return;
+    tt_wl_lock(); wp_linux_drm_syncobj_timeline_v1_destroy(t); tt_wl_unlock();
+    flush();
+}
+bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
+{
+    if (!wl.ok || !b) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;   /* DestroyWindow marks the window before taking this lock */
     bool on = ww && ww->configured && ww->shown;
+    bool sync = f && f->point;
+    /* points need the surface's syncobj object, which a presenter of our own would own */
+    if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release || ww->local_presenters > 0)) on = false;
     if (on) {
         ensure_vk_surface(ww);
         own_tearing(ww, true);
+        if (sync) {
+            if (!ww->syncobj) ww->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, ww->vk_surface);
+            wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+            wp_linux_drm_syncobj_surface_v1_set_release_point(ww->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+        } else if (ww->syncobj) {   /* an implicitly synchronised frame (a second swapchain without it): no points, so no object */
+            wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
+        }
         wl_surface_attach(ww->vk_surface, b, 0, 0);
         wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
         if (frame_done) wl_callback_add_listener(wl_surface_frame(ww->vk_surface), &remote_frame_listener, new remote_frame{ frame_done, data });
@@ -2743,6 +2805,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && version >= 3) { wl.dmabuf = BIND(zwp_linux_dmabuf_v1_interface, 3); zwp_linux_dmabuf_v1_add_listener(wl.dmabuf, &dmabuf_listener, NULL); }
+    else if (!strcmp(iface, wp_linux_drm_syncobj_manager_v1_interface.name)) wl.syncobj_mgr = BIND(wp_linux_drm_syncobj_manager_v1_interface, 1);
     else if (!strcmp(iface, xdg_activation_v1_interface.name)) wl.activation = BIND(xdg_activation_v1_interface, 1);
     else if (!strcmp(iface, wl_output_interface.name)) add_output(BIND(wl_output_interface, 4));
     else if (!strcmp(iface, wp_presentation_interface.name)) { wl.presentation = BIND(wp_presentation_interface, 1); wp_presentation_add_listener(wl.presentation, &pres_listener, NULL); }

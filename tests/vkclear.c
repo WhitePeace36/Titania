@@ -13,20 +13,77 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 #define CHECK(x) do { VkResult r_ = (x); if (r_ < 0) { printf("%s failed: %d\n", #x, r_); return 1; } } while (0)
 
-/* "vkclear.exe N remote": this process owns the window, a second one ("N child <hwnd>") presents
- * into it, as Chromium's GPU process does into the browser's window */
-static int remote_parent(int frames, HWND hwnd)
+/* "vkclear.exe N remote [mode]": this process owns the window, a second one ("N child <hwnd>
+ * [mode]") presents into it, as Chromium's GPU process does into the browser's window. Modes:
+ *   mailbox, immediate  the present mode (frames the owner drops come back unshown)
+ *   hold      every image acquired at once: no image twice, NOT_READY / TIMEOUT for one more
+ *   recreate  a new swapchain with oldSwapchain while an image of the old one is still to be
+ *             presented, later one after the old one is destroyed
+ *   misuse    first a presenter that gets the explicit-sync messages wrong (TitaniaXpTest), and the
+ *             DRM syncobj helpers on their own; then frames as usual
+ *   crash     the presenter dies with frames in flight; a second one then presents into the window
+ *   local     the owner has a Vulkan surface of its own on the window: its WSI owns the content
+ *             surface's explicit-sync object, so the other process's frames are implicitly
+ *             synchronised (and still shown); once that surface is destroyed, explicit sync again
+ *   lost      the window is destroyed while the presenter runs: it must see VK_ERROR_SURFACE_LOST_KHR
+ *   kill      the owning process dies instead */
+static DWORD remote_child(int frames, HWND hwnd, const char *mode, int wait_ms, HANDLE *process)
 {
-    char cmd[MAX_PATH + 64]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
-    sprintf(cmd + strlen(cmd), " %d child %p", frames, (void *)hwnd);
+    char cmd[MAX_PATH + 96]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    sprintf(cmd + strlen(cmd), " %d child %p %s", frames, (void *)hwnd, mode);
     STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { printf("CreateProcess failed\n"); return 1; }
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { printf("CreateProcess failed\n"); return 99; }
+    DWORD end = GetTickCount() + (DWORD)wait_ms;
     for (;;) {   /* keep the window responsive while the other process presents */
-        DWORD w = MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 60000, QS_ALLINPUT);
+        DWORD left = wait_ms < 0 ? 60000 : (DWORD)((int)(end - GetTickCount()) > 0 ? end - GetTickCount() : 0);
+        DWORD w = MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, left, QS_ALLINPUT);
         if (w != WAIT_OBJECT_0 + 1) break;
         MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     }
+    if (process) { *process = pi.hProcess; return 0; }   /* still running */
     GetExitCodeProcess(pi.hProcess, &code);
+    return code;
+}
+static int remote_parent(int frames, HWND hwnd, const char *mode)
+{
+    DWORD code;
+    if (!strcmp(mode, "lost") || !strcmp(mode, "kill")) {
+        HANDLE child = NULL;
+        code = remote_child(1000000, hwnd, mode, 1500, &child);
+        if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
+        if (!strcmp(mode, "kill")) { printf("the owning process dies\n"); fflush(stdout); TerminateProcess(GetCurrentProcess(), 0); }
+        DestroyWindow(hwnd);
+        for (;;) {
+            DWORD w = MsgWaitForMultipleObjects(1, &child, FALSE, 30000, QS_ALLINPUT);
+            if (w != WAIT_OBJECT_0 + 1) break;
+            MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        }
+        code = 99; GetExitCodeProcess(child, &code);
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        return code ? 1 : 0;
+    }
+    if (!strcmp(mode, "local")) {
+        LOAD(NULL, vkCreateInstance);
+        const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
+        VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkclear", 1, "titania-test", 1, VK_API_VERSION_1_1 };
+        VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, iexts };
+        VkInstance inst; CHECK(vkCreateInstance(&ici, NULL, &inst));
+        LOAD(inst, vkCreateWin32SurfaceKHR); LOAD(inst, vkDestroySurfaceKHR); LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+        VkWin32SurfaceCreateInfoKHR sci = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0, GetModuleHandleW(NULL), hwnd };
+        VkSurfaceKHR surf; CHECK(vkCreateWin32SurfaceKHR(inst, &sci, NULL, &surf));
+        uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(inst, &n, &pd);
+        VkSurfaceCapabilitiesKHR caps; vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps);   /* the WSI sets its surface up */
+        code = remote_child(frames, hwnd, "nooffer", -1, NULL);
+        if (code) { printf("VKCLEAR REMOTE FAIL (with a Vulkan surface of the owner: presenting process exit code %lu)\n", code); return 1; }
+        vkDestroySurfaceKHR(inst, surf, NULL);
+        mode = "";
+    }
+    code = remote_child(frames, hwnd, mode, -1, NULL);
+    if (!strcmp(mode, "crash")) {
+        if (code != 77) { printf("VKCLEAR REMOTE FAIL (the crashing presenter ended with %lu)\n", code); return 1; }
+        MSG m; for (int i = 0; i < 30; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
+        code = remote_child(frames, hwnd, "", -1, NULL);
+    }
     printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
     DestroyWindow(hwnd);
     return code ? 1 : 0;
@@ -62,7 +119,24 @@ int main(int argc, char **argv)
         hwnd = CreateWindowExW(0, L"VkClear", L"Titania Vulkan clear", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, wc.hInstance, NULL);
     }
     { MSG m; for (int i = 0; i < 20; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); } }
-    if (argc > 2 && !strcmp(argv[2], "remote")) return remote_parent(frames_wanted, hwnd);
+    if (argc > 2 && !strcmp(argv[2], "remote")) return remote_parent(frames_wanted, hwnd, argc > 3 ? argv[3] : "");
+    const char *rmode = foreign && argc > 4 ? argv[4] : "";
+    int hold = !strcmp(rmode, "hold"), recreate = !strcmp(rmode, "recreate"), crash = !strcmp(rmode, "crash");
+    int want_lost = !strcmp(rmode, "lost") || !strcmp(rmode, "kill");
+    if (!strcmp(rmode, "nooffer")) {   /* the owner presents itself: it must not offer explicit sync */
+        int WINAPI (*xp)(HWND, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXpTest");
+        int chan = xp ? xp(foreign, 0) : -2;
+        if (chan < 0 || (chan & 1)) { printf("VKCLEAR FAIL (the owner has a Vulkan surface on the window and offers explicit sync: %#x)\n", chan); return 1; }
+    }
+    if (!strcmp(rmode, "misuse")) {
+        int WINAPI (*xp)(HWND, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXpTest");
+        int chan = xp ? xp(foreign, 0) : -2, so = xp ? xp(NULL, 1) : -2;
+        /* bit 0 of the channel result says whether the owner offers explicit sync; the rest must hold either way */
+        printf("TitaniaXpTest: channel %#x, syncobj helpers %#x\n", chan, so);
+        if (chan < 0 || (chan | 1) != 0x3F) { printf("VKCLEAR FAIL (a wrong presenter: owner answers %#x, expected 0x3f)\n", chan); return 1; }
+        if (so != -1 && so != 0xFFF) { printf("VKCLEAR FAIL (DRM syncobj helpers %#x, expected 0xfff)\n", so); return 1; }
+        if (xp(NULL, 0) != -1 || xp((HWND)(ULONG_PTR)0x7FFF0004, 0) != -1 || xp(GetDesktopWindow(), 0) != -1) { printf("VKCLEAR FAIL (a channel to no window)\n"); return 1; }
+    }
 
     LOAD(NULL, vkCreateInstance);
     const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
@@ -111,6 +185,8 @@ int main(int argc, char **argv)
         caps.currentExtent, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
         caps.currentTransform, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, VK_NULL_HANDLE };
     if (caps.maxImageCount && sw.minImageCount > caps.maxImageCount) sw.minImageCount = caps.maxImageCount;
+    if (!strcmp(rmode, "mailbox")) sw.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+    if (!strcmp(rmode, "immediate")) sw.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
     if (immediate) {
         uint32_t nm = 8; VkPresentModeKHR modes[8]; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &nm, modes);
         for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR && sw.presentMode == VK_PRESENT_MODE_FIFO_KHR) sw.presentMode = modes[i];
@@ -129,6 +205,29 @@ int main(int argc, char **argv)
     VkFence fence; vkCreateFence(dev, &fci, NULL, &fence);
     VkSemaphoreCreateInfo semi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
     VkSemaphore acq, done; vkCreateSemaphore(dev, &semi, NULL, &acq); vkCreateSemaphore(dev, &semi, NULL, &done);
+    /* "hold": all images at once. None comes twice, and one more is VK_NOT_READY at once or
+     * VK_TIMEOUT after the time given, with the index untouched; the frames below present them. */
+    uint32_t held[8]; VkSemaphore held_sem[8]; int nheld = 0, bad = 0;
+    if (hold) {
+        for (uint32_t i = 0; i < ni; i++) {
+            vkCreateSemaphore(dev, &semi, NULL, &held_sem[i]);
+            VkResult r = vkAcquireNextImageKHR(dev, chain, 2000000000ull, held_sem[i], VK_NULL_HANDLE, &held[i]);
+            if (r != VK_SUCCESS || held[i] >= ni) { printf("hold: acquire %u -> %d, image %u\n", i, r, held[i]); bad = 1; break; }
+            for (uint32_t j = 0; j < i; j++) if (held[j] == held[i]) { printf("hold: image %u acquired twice\n", held[i]); bad = 1; }
+            nheld++;
+        }
+        uint32_t x = 99;
+        VkResult r = vkAcquireNextImageKHR(dev, chain, 0, acq, VK_NULL_HANDLE, &x);
+        if (r != VK_NOT_READY || x != 99) { printf("hold: one image too many, timeout 0 -> %d, index %u (expected VK_NOT_READY, 99)\n", r, x); bad = 1; }
+        DWORD w0 = GetTickCount();
+        r = vkAcquireNextImageKHR(dev, chain, 40000000ull, acq, VK_NULL_HANDLE, &x);
+        DWORD waited = GetTickCount() - w0;
+        if (r != VK_TIMEOUT || x != 99 || waited < 30 || waited > 2000) { printf("hold: one image too many, timeout 40 ms -> %d after %lu ms, index %u (expected VK_TIMEOUT)\n", r, waited, x); bad = 1; }
+        printf("hold: %d images held, one more is not ready\n", nheld);
+    }
+    VkSwapchainKHR next_chain = VK_NULL_HANDLE;
+    DWORD started = GetTickCount();
+    VkResult lost = VK_SUCCESS;
 
     LARGE_INTEGER f0, t0, t1; QueryPerformanceFrequency(&f0); QueryPerformanceCounter(&t0);
     int frames = 0;
@@ -136,8 +235,22 @@ int main(int argc, char **argv)
         MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         if (!running) break;
         vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX); vkResetFences(dev, 1, &fence);
-        uint32_t idx; VkResult ar = vkAcquireNextImageKHR(dev, chain, UINT64_MAX, acq, VK_NULL_HANDLE, &idx);
-        if (ar < 0) { printf("acquire failed %d\n", ar); break; }
+        if (want_lost && GetTickCount() - started > 30000) break;
+        if (recreate && frames == 2 * frames_wanted / 3) {   /* a new swapchain after the old one is gone */
+            vkDeviceWaitIdle(dev); vkDestroySwapchainKHR(dev, chain, NULL);
+            sw.oldSwapchain = VK_NULL_HANDLE;
+            CHECK(vkCreateSwapchainKHR(dev, &sw, NULL, &chain));
+            ni = 8; vkGetSwapchainImagesKHR(dev, chain, &ni, imgs);
+            printf("recreate: a new swapchain after the old one, %u images\n", ni);
+        }
+        uint32_t idx; VkSemaphore as = acq; VkResult ar = VK_SUCCESS;
+        if (frames < nheld) { idx = held[frames]; as = held_sem[frames]; }
+        else ar = vkAcquireNextImageKHR(dev, chain, UINT64_MAX, acq, VK_NULL_HANDLE, &idx);
+        if (ar < 0) { printf("acquire failed %d\n", ar); lost = ar; break; }
+        if (recreate && frames == frames_wanted / 3) {   /* the old swapchain still has this image to present */
+            sw.oldSwapchain = chain;
+            CHECK(vkCreateSwapchainKHR(dev, &sw, NULL, &next_chain));
+        }
         vkResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
         vkBeginCommandBuffer(cmd, &bi);
@@ -151,19 +264,30 @@ int main(int argc, char **argv)
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b2);
         vkEndCommandBuffer(cmd);
         VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 1, &acq, &ws, 1, &cmd, 1, &done };
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 1, &as, &ws, 1, &cmd, 1, &done };
         vkQueueSubmit(q, 1, &si, fence);
         VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &done, 1, &chain, &idx, NULL };
         VkResult pr = vkQueuePresentKHR(q, &pi);
-        if (pr < 0) { printf("present failed %d\n", pr); break; }
+        if (pr < 0) { printf("present failed %d\n", pr); lost = pr; break; }
         frames++;
+        if (next_chain) {   /* the retired swapchain presented its last image: on with the new one */
+            vkDeviceWaitIdle(dev); vkDestroySwapchainKHR(dev, chain, NULL);
+            chain = next_chain; next_chain = VK_NULL_HANDLE;
+            ni = 8; vkGetSwapchainImagesKHR(dev, chain, &ni, imgs);
+            printf("recreate: a new swapchain with oldSwapchain, %u images\n", ni);
+        }
+    }
+    if (crash) { printf("the presenting process dies after %d frames\n", frames); fflush(stdout); TerminateProcess(GetCurrentProcess(), 77); }
+    if (want_lost) {   /* the window (or its process) went away under the swapchain */
+        printf("%s (result %d after %d frames)\n", lost == VK_ERROR_SURFACE_LOST_KHR ? "VKCLEAR LOST OK" : "VKCLEAR LOST FAIL", lost, frames);
+        return lost == VK_ERROR_SURFACE_LOST_KHR ? 0 : 1;
     }
     vkDeviceWaitIdle(dev);
     QueryPerformanceCounter(&t1);
     double secs = (double)(t1.QuadPart - t0.QuadPart) / f0.QuadPart;
     printf("presented %d frames in %.2fs (%.1f fps)\n", frames, secs, frames / secs);
     vkDestroySwapchainKHR(dev, chain, NULL);
-    int ok = frames == frames_wanted;
+    int ok = frames == frames_wanted && !bad;
     if (unpaced) {
         HDC dc = GetDC(NULL); int hz = GetDeviceCaps(dc, VREFRESH); ReleaseDC(NULL, dc);
         printf("refresh %d Hz\n", hz);

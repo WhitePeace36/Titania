@@ -351,6 +351,43 @@ run_dxvk() {  # name marker command...
         grep -h '^err' "$DXLOG"/*.log | sort | uniq -c | head -5 | sed 's/^/        /'
     fi
 }
+# vkclear into another process's window (dmabufs to the owner). $1 label, $2 mode, $3 sync|nosync|any:
+# whether the frames must (not) be explicitly synchronised (linux-drm-syncobj-v1), rest: environment
+remote_test() {
+    rt_label=$1; rt_mode=$2; rt_want=$3; shift 3
+    rt_ok="VKCLEAR REMOTE OK"; case "$rt_mode" in lost|kill) rt_ok="VKCLEAR LOST OK" ;; esac
+    rt_sync=true
+    [ "$rt_want" = sync ] && rt_sync="printf '%s\n' \"\$out\" | grep -q 'milestone: frame (another process, explicit sync)'"
+    [ "$rt_want" = nosync ] && rt_sync="! printf '%s\n' \"\$out\" | grep -q 'explicit sync)'"
+    run "$rt_label" "REMOTE FRAMES OK" env TITANIA_TEST_HOOKS=1 TITANIA_MILESTONES=1 "$@" \
+        sh -c "out=\$(../titania vkclear.exe 120 remote $rt_mode 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q '$rt_ok' && printf '%s\n' \"\$out\" | grep -q 'milestone: frame (another process)' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && $rt_sync && echo REMOTE FRAMES OK"
+}
+# with the compositor's wp_linux_drm_syncobj_manager_v1 (KWin) the frames carry acquire and release
+# points and nothing waits for the GPU on the CPU; without it (headless Weston), or with
+# TITANIA_EXPLICIT_SYNC=0, they are implicitly synchronised as before
+remote_tests() {
+    rs=any; rn="unknown"
+    if command -v wayland-info >/dev/null; then
+        if wayland-info 2>/dev/null | grep -q wp_linux_drm_syncobj_manager_v1; then rs=sync; rn="explicit sync"; else rs=nosync; rn="no linux-drm-syncobj: implicit sync"; fi
+    fi
+    remote_test "vkclear into another process's window (dmabufs to the owner, frame-callback FIFO; $rn)" "" $rs
+    remote_test "remote swapchain: every image acquired at once, one more is NOT_READY / TIMEOUT" hold $rs
+    remote_test "remote swapchain: recreated with oldSwapchain and after destroying the old one" recreate $rs
+    remote_test "remote swapchain: MAILBOX (frames the owner drops come back)" mailbox $rs
+    remote_test "remote swapchain: IMMEDIATE" immediate $rs
+    remote_test "remote swapchain: a presenter with wrong explicit-sync messages; DRM syncobj helpers" misuse $rs
+    remote_test "remote swapchain: the presenter dies with frames in flight, a second one presents" crash $rs
+    remote_test "remote swapchain: the owner has a Vulkan surface on the window (implicit sync), then not any more" local $rs
+    remote_test "remote swapchain: the window is destroyed (VK_ERROR_SURFACE_LOST_KHR)" lost $rs
+    remote_test "remote swapchain: the owning process dies (VK_ERROR_SURFACE_LOST_KHR)" kill $rs
+    if [ $rs = sync ]; then
+        remote_test "remote swapchain: TITANIA_EXPLICIT_SYNC=0 keeps implicit sync" "" nosync TITANIA_EXPLICIT_SYNC=0
+        remote_test "remote swapchain: TITANIA_EXPLICIT_SYNC=0, MAILBOX" mailbox nosync TITANIA_EXPLICIT_SYNC=0
+        remote_test "remote swapchain: explicit sync with timed waits (no syncobj eventfd, before Linux 6.6)" "" sync TITANIA_EXPLICIT_SYNC=poll
+        remote_test "remote swapchain: explicit sync with timed waits, MAILBOX" mailbox sync TITANIA_EXPLICIT_SYNC=poll
+        remote_test "remote swapchain: explicit sync with timed waits, all images held" hold sync TITANIA_EXPLICIT_SYNC=poll
+    fi
+}
 wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
@@ -439,8 +476,7 @@ wayland_tests() {  # compositor-label
     run "vkclear vsync off with TITANIA_ALLOW_TEARING=1 (the WSI owns tearing-control)" "TEARING OK" \
         sh -c "out=\$(TITANIA_ALLOW_TEARING=1 ../titania vkclear.exe 120 immediate 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKCLEAR OK' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost\|tearing controller' && echo TEARING OK"
     # Chromium's GPU process presents into the browser's window: swapchains on another process's HWND (64-bit)
-    [ "$B" = build ] && run "vkclear into another process's window (dmabufs to the owner, frame-callback FIFO)" "REMOTE FRAMES OK" \
-        sh -c "out=\$(TITANIA_MILESTONES=1 ../titania vkclear.exe 120 remote 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKCLEAR REMOTE OK' && printf '%s\n' \"\$out\" | grep -q 'milestone: frame (another process)' && echo REMOTE FRAMES OK"
+    [ "$B" = build ] && remote_tests
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
         run_dxvk "d3d11clear vsync off (sync interval 0)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 300 0 ${WL_UNPACED:+unpaced}
@@ -561,6 +597,23 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     else skip "dwm on KWin with two outputs" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "dwm on KWin with two outputs" "kwin_wayland not installed"
+fi
+# swapchains on another process's window with explicit sync: KWin has linux-drm-syncobj-v1 (headless
+# Weston, above, does not), on its virtual backend and a private D-Bus
+if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = build ] && command -v kwin_wayland >/dev/null; then
+    KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
+    KPID=
+    if [ -n "$KBUS_ADDR" ]; then
+        DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --socket titania-kwin-sync-$$ --width 1280 --height 720 >/dev/null 2>&1 &
+        KPID=$!; sleep 4
+    fi
+    if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
+        echo "== Remote swapchains (KWin virtual)"
+        WAYLAND_DISPLAY=titania-kwin-sync-$$ remote_tests
+        kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
+    else skip "remote swapchains on KWin (explicit sync)" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
+    [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
 fi
 # the same with the compositor's keymap: KWin (headless Weston has no seat) with a German layout in
 # its private config; keys go through Titania's xkb state as wl_keyboard delivers them. The optional

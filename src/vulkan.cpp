@@ -18,6 +18,15 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
+#ifdef __x86_64__   /* swapchains on another process's window: DRM syncobjs */
+#include <drm/drm.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#endif
 #include "vulkan32.h"      /* 32-bit: struct conversion declarations */
 #include "vk_thunks.inc"
 #define VK32_IMPLEMENTATION
@@ -132,6 +141,7 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     if (r == VK_SUCCESS) surface_map(*out, info->hwnd, wls != NULL);
+    else if (wls) tt_wl_vulkan_surface_gone(w->wl);
     TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", info->hwnd, wls ? "wayland" : "headless", r);
     return r;
 }
@@ -189,8 +199,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilities2
 }
 static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a)
 {
-    (void)a; surface_unmap(s);
+    (void)a;
+    bool wayland = s && surface_is_wayland(s);
+    tt_window *w = wayland ? tt_window_get(surface_hwnd(s)) : NULL;
+    surface_unmap(s);
     tt_real_vkDestroySurfaceKHR(i, s, NULL);
+    if (w && w->wl) tt_wl_vulkan_surface_gone(w->wl);   /* the content surface has no presenter of ours any more */
 }
 
 /* ------------------------------------------------------------------ debug callbacks (ms_abi -> host) */
@@ -444,6 +458,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsEXT(VkDevice d
  *            already-signalled sync file (VK_KHR_external_semaphore_fd / _fence_fd);
  *   present  waits for the present's semaphores on the GPU (an empty submission with a fence),
  *            then hands the image to the owner.
+ * With explicit synchronisation (linux-drm-syncobj-v1 in the owner's compositor, sync-file export
+ * and DRM syncobj timelines here) nothing waits for the GPU on the CPU:
+ *   present  turns that submission's fence into a sync file and that into the frame's point on the
+ *            swapchain's acquire timeline; the compositor waits for it;
+ *   acquire  takes an image whose release point the compositor has signalled (each image has its
+ *            own release timeline), or that the owner sent back uncommitted.
+ * The timelines are this process's DRM syncobjs; the owner only passes their fds on.
  * 64-bit only: the 32-bit thunks would need the swapchain structures converted.
  */
 #ifdef __x86_64__
@@ -454,8 +475,12 @@ struct dev_rec {
     PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
     PFN_vkImportFenceFdKHR import_fence_fd;
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_modifier;
+    bool sync_fd;   /* a fence's payload can leave as a sync file */
 };
-struct rimage { VkImage image; VkDeviceMemory mem; bool free_; };
+/* explicit sync: `release` is the image's release timeline (a DRM syncobj handle), `point` the
+ * present the owner has it for (0: not presented since it was acquired), `watched` the point the
+ * swapchain's eventfd is registered for */
+struct rimage { VkImage image; VkDeviceMemory mem; bool free_; uint32_t release; uint64_t point, watched; };
 struct rswap {
     VkSwapchainKHR shadow; dev_rec *d; int sock; HWND hwnd;
     uint32_t w, h; VkFormat format;
@@ -464,6 +489,11 @@ struct rswap {
     uint32_t next;
     bool lost;
     VkPresentModeKHR mode;
+    /* explicit sync: the acquire timeline, a syncobj to carry sync files into it, the last point */
+    bool sync;
+    uint32_t acquire, carrier;
+    uint64_t serial;
+    int evfd;   /* signalled with a watched release point; -1: this kernel cannot, timed waits instead */
 };
 std::vector<dev_rec *> devs;
 std::vector<rswap *> rswaps;
@@ -506,8 +536,115 @@ std::vector<uint64_t> device_modifiers(VkPhysicalDevice pd, VkFormat f)
         if (p[i].drmFormatModifierPlaneCount == 1 && (p[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) r.push_back(p[i].drmFormatModifier);
     return r;
 }
+/* ---- DRM syncobjs. They are kernel objects independent of the driver, so any render node that
+ * has timelines will do; the handles live in this one fd. */
+int sync_drm_fd = -2;   /* -2 not looked for, -1 none */
+int xioctl(int fd, unsigned long req, void *arg)
+{
+    int r;
+    do r = ioctl(fd, req, arg); while (r < 0 && (errno == EINTR || errno == EAGAIN));
+    return r;
+}
+int sync_drm(void)
+{
+    int fd = __atomic_load_n(&sync_drm_fd, __ATOMIC_ACQUIRE);
+    if (fd != -2) return fd;
+    tt::ScopedLock l(vk_lock);
+    if (sync_drm_fd != -2) return sync_drm_fd;
+    fd = -1;
+    for (int n = 128; n < 144 && fd < 0; n++) {
+        char path[32]; snprintf(path, sizeof path, "/dev/dri/renderD%d", n);
+        int f = open(path, O_RDWR | O_CLOEXEC);
+        if (f < 0) continue;
+        struct drm_get_cap cap = { DRM_CAP_SYNCOBJ_TIMELINE, 0 };
+        if (xioctl(f, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value) fd = f; else close(f);
+    }
+    if (fd < 0) TT_TRACE("remote swapchain: no DRM render node with syncobj timelines, implicit sync\n");
+    __atomic_store_n(&sync_drm_fd, fd, __ATOMIC_RELEASE);
+    return fd;
+}
+uint32_t so_create(int drm) { struct drm_syncobj_create c = {}; return xioctl(drm, DRM_IOCTL_SYNCOBJ_CREATE, &c) == 0 ? c.handle : 0; }
+void so_destroy(int drm, uint32_t h) { if (!h || drm < 0) return; struct drm_syncobj_destroy d = { h, 0 }; xioctl(drm, DRM_IOCTL_SYNCOBJ_DESTROY, &d); }
+int so_export(int drm, uint32_t h) { struct drm_syncobj_handle a = {}; a.handle = h; a.fd = -1; return xioctl(drm, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &a) == 0 ? a.fd : -1; }
+bool so_signal(int drm, uint32_t timeline, uint64_t point)
+{
+    struct drm_syncobj_timeline_array a = {}; a.handles = (uintptr_t)&timeline; a.points = (uintptr_t)&point; a.count_handles = 1;
+    return xioctl(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &a) == 0;
+}
+/* `point` of `timeline` becomes the fence in `sync_file` (< 0: it is signalled now). If the kernel
+ * refuses the fence, the point is signalled once the fence is: a wait, but never a point that stays
+ * unsignalled (the compositor would wait for it for good). */
+bool so_set_point(int drm, uint32_t carrier, uint32_t timeline, uint64_t point, int sync_file)
+{
+    if (!timeline || !point) return false;
+    if (sync_file >= 0) {
+        struct drm_syncobj_handle in = {}; in.handle = carrier; in.flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE; in.fd = sync_file;
+        struct drm_syncobj_transfer t = {}; t.src_handle = carrier; t.dst_handle = timeline; t.dst_point = point;
+        if (carrier && xioctl(drm, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &in) == 0 && xioctl(drm, DRM_IOCTL_SYNCOBJ_TRANSFER, &t) == 0) return true;
+        pollfd p = { sync_file, POLLIN, 0 };
+        int k; do k = poll(&p, 1, 10000); while (k < 0 && errno == EINTR);
+    }
+    return so_signal(drm, timeline, point);
+}
+/* the first of n (handle, point) pairs that is signalled within timeout_ms, or -1 */
+int so_wait(int drm, const uint32_t *handles, const uint64_t *points, uint32_t n, int timeout_ms)
+{
+    if (!n) return -1;
+    struct drm_syncobj_timeline_wait w = {};
+    w.handles = (uintptr_t)handles; w.points = (uintptr_t)points; w.count_handles = n;
+    w.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;   /* a point the compositor has not signalled has no fence yet */
+    if (timeout_ms > 0) { timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); w.timeout_nsec = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + (int64_t)timeout_ms * 1000000; }
+    if (xioctl(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w) != 0 || w.first_signaled >= n) return -1;
+    return (int)w.first_signaled;
+}
+bool so_eventfd(int drm, uint32_t handle, uint64_t point, int evfd)
+{
+#ifdef DRM_IOCTL_SYNCOBJ_EVENTFD
+    struct drm_syncobj_eventfd e = {}; e.handle = handle; e.point = point; e.fd = evfd;
+    return xioctl(drm, DRM_IOCTL_SYNCOBJ_EVENTFD, &e) == 0;   /* Linux 6.6 */
+#else
+    (void)drm; (void)handle; (void)point; (void)evfd;
+    return false;
+#endif
+}
+void sync_teardown(rswap *r)
+{
+    int drm = sync_drm();
+    for (rimage &i : r->images) { so_destroy(drm, i.release); i.release = 0; }
+    so_destroy(drm, r->acquire); so_destroy(drm, r->carrier);
+    r->acquire = r->carrier = 0;
+    if (r->evfd >= 0) close(r->evfd);
+    r->evfd = -1; r->sync = false;
+}
+/* the timelines of a swapchain whose images the owner already has; false: implicit sync (nothing
+ * was sent), or the channel broke (r->lost) */
+bool sync_setup(rswap *r)
+{
+    int drm = sync_drm();
+    if (drm < 0) return false;
+    std::vector<int> fds;
+    bool ok = (r->acquire = so_create(drm)) && (r->carrier = so_create(drm));
+    if (ok) { fds.push_back(so_export(drm, r->acquire)); ok = fds.back() >= 0; }
+    for (size_t i = 0; ok && i < r->images.size(); i++) {
+        ok = (r->images[i].release = so_create(drm)) != 0;
+        if (ok) { fds.push_back(so_export(drm, r->images[i].release)); ok = fds.back() >= 0; }
+    }
+    if (ok) {
+        const char *e = getenv("TITANIA_EXPLICIT_SYNC");
+        r->evfd = e && !strcmp(e, "poll") ? -1 : eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        r->sync = true;
+        for (size_t i = 0; i < fds.size(); i++) {
+            tt_xp_msg m = {}; m.op = XP_TIMELINE; m.id = i ? (uint32_t)(i - 1) : XP_TIMELINE_ACQUIRE;
+            if (!tt_xp_send(r->sock, &m, sizeof m, fds[i])) { r->lost = true; ok = false; break; }
+        }
+    } else TT_TRACE("remote swapchain: DRM syncobjs failed (%s), implicit sync\n", strerror(errno));
+    for (int fd : fds) if (fd >= 0) close(fd);
+    if (!ok) sync_teardown(r);
+    return ok;
+}
 void rswap_free(rswap *r, VkDevice dev)
 {
+    sync_teardown(r);
     if (r->sock >= 0) close(r->sock);   /* the owner drops the buffers */
     for (rimage &i : r->images) { if (i.image) tt_real_vkDestroyImage(dev, i.image, NULL); if (i.mem) tt_real_vkFreeMemory(dev, i.mem, NULL); }
     if (r->fence) tt_real_vkDestroyFence(dev, r->fence, NULL);
@@ -531,7 +668,7 @@ bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, con
         ic.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT; ic.usage = ci->imageUsage;
         ic.sharingMode = ci->imageSharingMode; ic.queueFamilyIndexCount = ci->queueFamilyIndexCount; ic.pQueueFamilyIndices = ci->pQueueFamilyIndices;
         ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        rimage im = { VK_NULL_HANDLE, VK_NULL_HANDLE, true };
+        rimage im = { VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 };
         VkResult res = tt_real_vkCreateImage(dev, &ic, NULL, &im.image);
         if (res != VK_SUCCESS) { TT_TRACE("remote swapchain: vkCreateImage(format %d, %zu modifiers) -> %d\n", ci->imageFormat, mods.size(), res); return false; }
         r->images.push_back(im);
@@ -569,9 +706,51 @@ bool drain(rswap *r, int timeout_ms)
         if (fd >= 0) close(fd);
         if (n == 0) return true;
         if (n < 0) { r->lost = true; return false; }
-        if (n == (ssize_t)sizeof m && m.op == XP_RELEASE && m.id < r->images.size()) r->images[m.id].free_ = true;
+        if (n == (ssize_t)sizeof m && m.op == XP_RELEASE && m.id < r->images.size()) {
+            rimage &i = r->images[m.id];
+            /* explicit sync: only the present it names (a late answer for an earlier present of the
+             * image must not free the one the compositor has now) */
+            if (!r->sync) i.free_ = true;
+            else if (m.point && m.point == i.point) { i.free_ = true; i.point = 0; }
+        }
         timeout_ms = 0;
     }
+}
+/* explicit sync: the images whose release point the compositor has signalled are free again */
+void sync_collect(rswap *r)
+{
+    int drm = sync_drm();
+    for (;;) {
+        uint32_t handles[64]; uint64_t points[64]; uint32_t which[64], n = 0;
+        for (uint32_t i = 0; i < r->images.size() && n < 64; i++)
+            if (!r->images[i].free_ && r->images[i].point) { handles[n] = r->images[i].release; points[n] = r->images[i].point; which[n++] = i; }
+        int k = so_wait(drm, handles, points, n, 0);
+        if (k < 0) return;
+        r->images[which[k]].free_ = true; r->images[which[k]].point = 0;
+    }
+}
+/* explicit sync: until a presented image's release point is signalled, the owner says something, or
+ * timeout_ms pass; false when the channel is gone */
+bool sync_wait(rswap *r, int timeout_ms)
+{
+    int drm = sync_drm();
+    uint32_t handles[64]; uint64_t points[64]; uint32_t n = 0;
+    for (rimage &i : r->images) {
+        if (i.free_ || !i.point) continue;
+        if (n < 64) { handles[n] = i.release; points[n++] = i.point; }
+        if (r->evfd >= 0 && i.watched != i.point) {
+            if (so_eventfd(drm, i.release, i.point, r->evfd)) i.watched = i.point;
+            else { close(r->evfd); r->evfd = -1; }   /* before Linux 6.6 */
+        }
+    }
+    if (!n) return drain(r, timeout_ms);   /* every image is with the application or the owner's queue */
+    if (r->evfd >= 0) {
+        pollfd p[2] = { { r->sock, POLLIN, 0 }, { r->evfd, POLLIN, 0 } };
+        int k; do k = poll(p, 2, timeout_ms); while (k < 0 && errno == EINTR);
+        uint64_t v;
+        if (k > 0 && p[1].revents && read(r->evfd, &v, sizeof v) < 0) { /* drained by an earlier wake */ }
+    } else so_wait(drm, handles, points, n, timeout_ms < 0 || timeout_ms > 2 ? 2 : timeout_ms);   /* short, so the owner is heard too */
+    return drain(r, 0);
 }
 }
 
@@ -590,12 +769,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     tt_xwin_info info;
     int sock = tt_xwin_channel(hwnd, &info);
     if (sock < 0) return VK_ERROR_SURFACE_LOST_KHR;
-    rswap *r = new rswap{ VK_NULL_HANDLE, d, sock, hwnd, ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, {}, VK_NULL_HANDLE, 0, false, ci->presentMode };
+    rswap *r = new rswap{ VK_NULL_HANDLE, d, sock, hwnd, ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, {}, VK_NULL_HANDLE, 0, false, ci->presentMode,
+                          false, 0, 0, 0, -1 };
     /* the owner's compositor formats come first */
     static tt_xp_formats f;
     static pthread_mutex_t fl = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint64_t> theirs;
-    bool have_dmabuf;
+    bool have_dmabuf, owner_sync;
     {
         tt::ScopedLock l(fl);
         int fd;
@@ -604,6 +784,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
         if (n < (ssize_t)offsetof(tt_xp_formats, f) || f.op != XP_FORMATS) { rswap_free(r, dev); return VK_ERROR_SURFACE_LOST_KHR; }
         for (uint32_t i = 0; i < f.count && i < TT_XP_MAX_FORMATS; i++) if (f.f[i].format == drm) theirs.push_back(f.f[i].modifier);
         have_dmabuf = f.count > 0;
+        owner_sync = (f.flags & XPF_SYNCOBJ) != 0;
     }
     std::vector<uint64_t> mods, ours = device_modifiers(d->pd, ci->imageFormat);
     for (uint64_t m : ours) if (!have_dmabuf || std::find(theirs.begin(), theirs.end(), m) != theirs.end()) mods.push_back(m);
@@ -617,8 +798,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
         for (uint32_t i = 0; i < count; i++) { m.id = i; tt_xp_send(sock, &m, sizeof m, -1); }
         ok = make_images(r, dev, ci, std::vector<uint64_t>{ 0 }, drm, count);
     }
-    VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    if (ok) ok = tt_real_vkCreateFence(dev, &fc, NULL, &r->fence) == VK_SUCCESS;
+    /* explicit sync when the owner's compositor and this device can; its fence leaves as a sync file */
+    if (ok && owner_sync && d->sync_fd && tt_xp_explicit_sync()) sync_setup(r);
+    VkExportFenceCreateInfo fe = { VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, NULL, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+    VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, r->sync ? &fe : NULL };
+    if (ok) ok = !r->lost && tt_real_vkCreateFence(dev, &fc, NULL, &r->fence) == VK_SUCCESS;
     /* the shadow: a minimal host swapchain on the headless surface */
     VkSwapchainCreateInfoKHR sc = *ci;
     sc.imageExtent = { 1, 1 };
@@ -626,7 +810,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     if (ok) ok = tt_real_vkCreateSwapchainKHR(dev, &sc, NULL, &r->shadow) == VK_SUCCESS;
     if (!ok) { rswap_free(r, dev); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
     { tt::ScopedLock l(vk_lock); rswaps.push_back(r); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
-    TT_TRACE("vkCreateSwapchainKHR: %ux%u, %u images into window %p of another process\n", r->w, r->h, count, hwnd);
+    TT_TRACE("vkCreateSwapchainKHR: %ux%u, %u images into window %p of another process, %s\n", r->w, r->h, count, hwnd,
+             r->sync ? r->evfd >= 0 ? "explicit sync (DRM syncobj timelines)" : "explicit sync (DRM syncobj timelines, timed waits)" : "implicit sync");
     *out = r->shadow;
     return VK_SUCCESS;
 }
@@ -658,11 +843,12 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
     if (r->lost || !drain(r, 0)) return VK_ERROR_SURFACE_LOST_KHR;
     uint64_t start = (tt_monotonic_100ns() * 100);
     for (;;) {
+        if (r->sync) sync_collect(r);
         uint32_t k = (uint32_t)r->images.size();
         for (uint32_t j = 0; j < k; j++) {
             uint32_t i = (r->next + j) % k;
             if (!r->images[i].free_) continue;
-            r->images[i].free_ = false; r->next = (i + 1) % k;
+            r->images[i].free_ = false; r->images[i].point = 0; r->next = (i + 1) % k;
             if (sem) { VkImportSemaphoreFdInfoKHR si = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, NULL, sem, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, -1 }; VkResult ir = r->d->import_semaphore_fd(dev, &si); if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, semaphore import %d\n", i, ir); }
             if (fence) { VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, fence, VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 }; VkResult ir = r->d->import_fence_fd(dev, &fi); if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, fence import %d\n", i, ir); }
             *idx = i;
@@ -674,7 +860,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         int ms = timeout == UINT64_MAX ? 1000 : (int)((timeout - spent + 999999) / 1000000);
         if (ms > 1000) ms = 1000;
         if (tt_debug > 1) TT_TRACE("remote swapchain: acquire waits for a released image (%zu images)\n", r->images.size());
-        if (!drain(r, ms)) return VK_ERROR_SURFACE_LOST_KHR;
+        if (!(r->sync ? sync_wait(r, ms) : drain(r, ms))) return VK_ERROR_SURFACE_LOST_KHR;
         if (!tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) { r->lost = true; return VK_ERROR_SURFACE_LOST_KHR; }
     }
 }
@@ -696,14 +882,26 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
     rswap *first = NULL;
     for (uint32_t i = 0; i < pi->swapchainCount && !first; i++) first = rswap_of(pi->pSwapchains[i]);
     if (!first) return tt_real_vkQueuePresentKHR(q, pi);
-    /* the rendering this present waits for: done on the GPU before the owner gets the images */
+    /* the rendering this present waits for: an empty submission with a fence. Implicit sync (and
+     * swapchains of this process's own windows in the same call, presented without semaphores below)
+     * waits for it here; with explicit sync on every swapchain the fence leaves as a sync file and
+     * becomes each frame's acquire point, which the compositor waits for. */
     VkDevice dev = first->d->dev;
+    bool cpu_wait = false;
+    for (uint32_t i = 0; i < pi->swapchainCount && !cpu_wait; i++) { rswap *r = rswap_of(pi->pSwapchains[i]); cpu_wait = !r || !r->sync; }
     std::vector<VkPipelineStageFlags> stages(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, stages.data() };
     VkResult res = tt_real_vkQueueSubmit(q, 1, &si, first->fence);
     if (res != VK_SUCCESS) return res;
-    tt_real_vkWaitForFences(dev, 1, &first->fence, VK_TRUE, 10000000000ull);
-    tt_real_vkResetFences(dev, 1, &first->fence);
+    int sync_file = -1;   /* -1: the rendering is done */
+    if (!cpu_wait) {   /* the export resets the fence (copy transference) */
+        VkFenceGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, NULL, first->fence, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        if (tt_real_vkGetFenceFdKHR(dev, &gi, &sync_file) != VK_SUCCESS) { sync_file = -1; cpu_wait = true; }
+    }
+    if (cpu_wait) {
+        tt_real_vkWaitForFences(dev, 1, &first->fence, VK_TRUE, 10000000000ull);
+        tt_real_vkResetFences(dev, 1, &first->fence);
+    }
     VkResult worst = VK_SUCCESS;
     /* VK_KHR_swapchain_maintenance1 present fences: the presents' resources are free again once the
      * GPU work is done and the owner has the images (DXVK waits for them before reusing a frame) */
@@ -718,7 +916,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         VkResult one = VK_SUCCESS;
         if (r) {
             tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = pi->pImageIndices[i]; m.flags = (pm && i < pm->swapchainCount) ? (uint32_t)pm->pPresentModes[i] : (uint32_t)r->mode;
-            if (tt_debug > 1) TT_TRACE("remote swapchain: present image %u\n", m.id);
+            if (r->sync && !r->lost) {
+                m.point = ++r->serial;
+                /* a point that cannot be made would hold the owner's surface up for good: nothing is sent */
+                if (!so_set_point(sync_drm(), r->carrier, r->acquire, m.point, sync_file)) r->lost = true;
+                else if (m.id < r->images.size()) r->images[m.id].point = m.point;
+            }
+            if (tt_debug > 1) TT_TRACE("remote swapchain: present image %u, point %llu\n", m.id, (unsigned long long)m.point);
             if (r->lost || !tt_xp_send(r->sock, &m, sizeof m, -1)) { r->lost = true; one = VK_ERROR_SURFACE_LOST_KHR; }
             if (pf && i < pf->swapchainCount && pf->pFences[i]) {
                 VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, pf->pFences[i], VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 };
@@ -732,6 +936,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         if (pi->pResults) pi->pResults[i] = one;
         if (one < 0 && worst >= 0) worst = one;
     }
+    if (sync_file >= 0) close(sync_file);
     if (!local_sc.empty()) {   /* the semaphores were waited for above */
         std::vector<VkResult> lr(local_sc.size());
         VkSwapchainPresentFenceInfoKHR lpf = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, NULL, (uint32_t)local_fences.size(), local_fences.data() };
@@ -747,7 +952,7 @@ static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoK
 {
     rswap *r = rswap_of(ri->swapchain);
     if (!r) return real(dev, ri);
-    for (uint32_t i = 0; i < ri->imageIndexCount; i++) if (ri->pImageIndices[i] < r->images.size()) r->images[ri->pImageIndices[i]].free_ = true;
+    for (uint32_t i = 0; i < ri->imageIndexCount; i++) if (ri->pImageIndices[i] < r->images.size()) { r->images[ri->pImageIndices[i]].free_ = true; r->images[ri->pImageIndices[i]].point = 0; }
     return VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkReleaseSwapchainImagesKHR(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri) { return remote_release(dev, ri, tt_real_vkReleaseSwapchainImagesKHR); }
@@ -782,7 +987,7 @@ static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateIn
 }
 static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::vector<const char *> &exts)
 {
-    dev_rec *d = new dev_rec{ dev, pd, false, NULL, NULL, NULL, NULL };
+    dev_rec *d = new dev_rec{ dev, pd, false, NULL, NULL, NULL, NULL, false };
     bool all = true;   /* VK_KHR_image_format_list is core in 1.2: not needed by name */
     for (const char *want : remote_exts) {
         if (!strcmp(want, "VK_KHR_image_format_list")) continue;
@@ -795,6 +1000,14 @@ static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::
     d->import_fence_fd = (PFN_vkImportFenceFdKHR)tt_real_vkGetDeviceProcAddr(dev, "vkImportFenceFdKHR");
     d->get_modifier = (PFN_vkGetImageDrmFormatModifierPropertiesEXT)tt_real_vkGetDeviceProcAddr(dev, "vkGetImageDrmFormatModifierPropertiesEXT");
     d->ok = all && d->get_memory_fd && d->import_semaphore_fd && d->import_fence_fd && d->get_modifier;
+    /* explicit sync: the present fence must be exportable as a sync file */
+    auto fence_props = tt_real_vkGetPhysicalDeviceExternalFenceProperties ? tt_real_vkGetPhysicalDeviceExternalFenceProperties : tt_real_vkGetPhysicalDeviceExternalFencePropertiesKHR;
+    if (d->ok && fence_props && tt_real_vkGetFenceFdKHR) {
+        VkPhysicalDeviceExternalFenceInfo fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, NULL, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+        VkExternalFenceProperties fp = { VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES };
+        fence_props(pd, &fi, &fp);
+        d->sync_fd = (fp.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT) != 0;
+    }
     tt::ScopedLock l(vk_lock);
     devs.push_back(d);
 }
@@ -809,6 +1022,93 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAlloc
     remote_device_destroyed(dev);
     tt_real_vkDestroyDevice(dev, NULL);
 }
+/* Test hook (TITANIA_TEST_HOOKS=1, user32's TitaniaXpTest); a bit per check that held, -1 when it
+ * cannot run.
+ *   what 0: a presenter that gets the explicit-sync messages of a channel to `hwnd` wrong. The owner
+ *           must answer every frame it cannot show and keep its compositor connection.
+ *   what 1: the DRM syncobj helpers on their own, misuse included. */
+int tt_xp_test(HWND hwnd, int what)
+{
+    int drm = sync_drm(), r = 0;
+    if (what == 1) {
+        if (drm < 0) return -1;
+        uint32_t tl = so_create(drm), carrier = so_create(drm);
+        uint64_t p1 = 1, p2 = 2;
+        if (tl && carrier && tl != carrier) r |= 1;
+        if (so_wait(drm, &tl, &p1, 0, 0) == -1 && so_wait(drm, &tl, &p1, 1, 0) == -1) r |= 2;   /* nothing to wait for; a point nobody made */
+        if (!so_set_point(drm, carrier, 0, 1, -1) && !so_set_point(drm, carrier, tl, 0, -1) && so_wait(drm, &tl, &p1, 1, 0) == -1) r |= 4;   /* no timeline, point 0 */
+        uint64_t t0 = tt_monotonic_100ns();
+        int k = so_wait(drm, &tl, &p1, 1, 30);
+        uint64_t waited = (tt_monotonic_100ns() - t0) / 10000;
+        if (k == -1 && waited >= 25 && waited < 2000) r |= 8;   /* a timed wait ends without a signal */
+        int ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        uint64_t v = 0;
+        bool watched = so_eventfd(drm, tl, 1, ev);
+        if (!so_eventfd(drm, 0, 1, ev) && !so_eventfd(drm, tl, 1, -1) && (!watched || (read(ev, &v, sizeof v) < 0 && errno == EAGAIN))) r |= 16;   /* no handle, no eventfd; quiet before the signal */
+        if (so_set_point(drm, carrier, tl, 1, -1) && so_wait(drm, &tl, &p1, 1, 0) == 0 && so_wait(drm, &tl, &p2, 1, 0) == -1) r |= 32;   /* signalled now; the next point is not */
+        pollfd pe = { ev, POLLIN, 0 };
+        if (!watched || (poll(&pe, 1, 1000) == 1 && read(ev, &v, sizeof v) == (ssize_t)sizeof v)) r |= 64;   /* the eventfd saw it */
+        /* a sync file that is none (the kernel refuses it): the point is still signalled, never left pending */
+        int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (so_set_point(drm, carrier, tl, 2, nul) && so_wait(drm, &tl, &p2, 1, 0) == 0) r |= 128;
+        close(nul);
+        /* a real fence: a point exported as a sync file and carried into the next one */
+        struct drm_syncobj_transfer tr = {}; tr.src_handle = tl; tr.src_point = 2; tr.dst_handle = carrier;
+        struct drm_syncobj_handle ex = {}; ex.handle = carrier; ex.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE; ex.fd = -1;
+        uint64_t p3 = 3;
+        if (xioctl(drm, DRM_IOCTL_SYNCOBJ_TRANSFER, &tr) == 0 && xioctl(drm, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &ex) == 0 && ex.fd >= 0
+            && so_set_point(drm, carrier, tl, 3, ex.fd) && so_wait(drm, &tl, &p3, 1, 0) == 0) r |= 256;
+        if (ex.fd >= 0) close(ex.fd);
+        uint32_t other = so_create(drm), two[2] = { other, tl }; uint64_t pts[2] = { 9, 3 };
+        if (other && so_wait(drm, two, pts, 2, 0) == 1) r |= 512;   /* the first signalled of several */
+        so_destroy(drm, other);
+        int fd = so_export(drm, tl);
+        if (fd >= 0 && so_export(drm, 0) == -1 && so_export(drm, 0x7FFFFFF0) == -1) r |= 1024;
+        if (fd >= 0) close(fd);
+        so_destroy(drm, 0); so_destroy(drm, tl); so_destroy(drm, carrier);
+        if (so_wait(drm, &tl, &p1, 1, 0) == -1 && !so_signal(drm, tl, 1)) r |= 2048;   /* destroyed handles */
+        close(ev);
+        return r;
+    }
+    int sock = tt_xwin_channel(hwnd, NULL);
+    if (sock < 0) return -1;
+    static tt_xp_formats f;
+    int fd;
+    ssize_t n = tt_xp_recv(sock, &f, sizeof f, &fd, 5000);
+    if (fd >= 0) close(fd);
+    if (n < (ssize_t)offsetof(tt_xp_formats, f) || f.op != XP_FORMATS) { close(sock); return -1; }
+    if (f.flags & XPF_SYNCOBJ) r |= 1;
+    /* a frame the owner cannot show comes back, naming the present */
+    auto bounced = [&](uint32_t id, uint64_t point) {
+        tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = id; m.flags = 2; m.point = point;
+        if (!tt_xp_send(sock, &m, sizeof m, -1)) return false;
+        tt_xp_msg a = {}; int afd;
+        ssize_t k = tt_xp_recv(sock, &a, sizeof a, &afd, 3000);
+        if (afd >= 0) close(afd);
+        return k == (ssize_t)sizeof a && a.op == XP_RELEASE && a.id == id && a.point == point;
+    };
+    auto timeline = [&](uint32_t id, int tfd) { tt_xp_msg m = {}; m.op = XP_TIMELINE; m.id = id; return tt_xp_send(sock, &m, sizeof m, tfd); };
+    if (bounced(7, 41)) r |= 2;   /* a point for an image that was never registered */
+    int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    bool sent = timeline(XP_TIMELINE_ACQUIRE, nul) && timeline(3, nul);   /* no syncobj: importing it would be a protocol error */
+    close(nul);
+    sent = sent && timeline(XP_TIMELINE_ACQUIRE, -1) && timeline(3, -1);   /* no fd at all */
+    uint32_t tl = drm >= 0 ? so_create(drm) : 0;
+    int tfd = tl ? so_export(drm, tl) : -1;
+    if (tfd >= 0) {   /* real ones: for an image that does not exist, and the acquire timeline twice (the second replaces the first) */
+        sent = sent && timeline(5, tfd) && timeline(XP_TIMELINE_ACQUIRE, tfd) && timeline(XP_TIMELINE_ACQUIRE, tfd);
+        close(tfd);
+    }
+    if (sent) r |= 4;
+    if (bounced(5, 42)) r |= 8;    /* the owner still answers; an acquire timeline alone shows nothing */
+    if (bounced(6, 0)) r |= 16;    /* an implicitly synchronised frame of an unknown image, as before */
+    if (bounced(XP_TIMELINE_ACQUIRE, ~0ull)) r |= 32;
+    so_destroy(drm, tl);
+    close(sock);
+    return r;
+}
+#else
+int tt_xp_test(HWND hwnd, int what) { (void)hwnd; (void)what; return -1; }
 #endif
 
 /* ------------------------------------------------------------------ proc addr */
