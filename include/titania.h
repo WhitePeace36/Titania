@@ -416,7 +416,34 @@ typedef struct tt_module {
 extern tt_module *tt_modules;
 extern tt_module *tt_main_module;
 extern pthread_mutex_t tt_loader_lock;
+/* Module list readers (Windows: LdrpModuleDatatableLock, not the loader lock, so lookups never wait
+ * for a DllMain on another thread). Linking and unlinking happen under tt_loader_lock with atomic
+ * stores; FreeLibrary frees a module struct only after every read section that may have seen it has
+ * ended (tt_modlist_synchronize: two reader counters, flipped by an epoch). A read section never
+ * blocks, nests and is async-signal-safe, and costs two atomic increments: no SysV call (no ms_abi
+ * xmm spills). Walk tt_modules and use the modules found inside one; do not run code that may raise
+ * an exception or block on the loader lock there (copy what is needed and leave first). */
+extern unsigned tt_modlist_epoch, tt_modlist_readers[2];
+static inline unsigned tt_modlist_read_begin(void)
+{
+    for (;;) {
+        unsigned e = __atomic_load_n(&tt_modlist_epoch, __ATOMIC_SEQ_CST) & 1;
+        __atomic_fetch_add(&tt_modlist_readers[e], 1, __ATOMIC_SEQ_CST);
+        if ((__atomic_load_n(&tt_modlist_epoch, __ATOMIC_SEQ_CST) & 1) == e) return e;
+        __atomic_fetch_sub(&tt_modlist_readers[e], 1, __ATOMIC_RELEASE);   /* a writer flipped: retry */
+    }
+}
+static inline void tt_modlist_read_end(unsigned e) { __atomic_fetch_sub(&tt_modlist_readers[e], 1, __ATOMIC_RELEASE); }
+static inline tt_module *tt_modlist_first(void) { return __atomic_load_n(&tt_modules, __ATOMIC_ACQUIRE); }
+static inline tt_module *tt_modlist_next(const tt_module *m) { return __atomic_load_n(&m->next, __ATOMIC_ACQUIRE); }
+#define TT_FOR_EACH_MODULE(m) for (tt_module *m = tt_modlist_first(); m; m = tt_modlist_next(m))
+#ifdef __cplusplus
+namespace tt { struct ModListRead { unsigned e; ModListRead() : e(tt_modlist_read_begin()) {} ~ModListRead() { tt_modlist_read_end(e); }
+                                    ModListRead(const ModListRead &) = delete; ModListRead &operator=(const ModListRead &) = delete; }; }
+#endif
 tt_module *tt_load_library(const char *name, DWORD *err);  /* name: win or unix path or bare name */
+/* lookups take a read section of their own; the module stays valid only while it cannot be
+ * unloaded (the caller holds a reference or the loader lock, or is inside a read section) */
 tt_module *tt_find_module_by_name(const char *name);
 tt_module *tt_find_module_by_addr(const void *addr);
 tt_module *tt_load_exe(const char *unix_path);

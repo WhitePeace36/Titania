@@ -86,6 +86,12 @@ resolves imports, applies section protections, and handles:
   the page cache, relocations and writes copy only the pages they touch, and processes share
   the clean pages (Windows also pages images in lazily). Entries are keyed by path, inode, size
   and mtime and trimmed to 4 GiB; `TITANIA_IMAGE_CACHE=0` copies sections as before.
+- **Module list locking.** Loading, unloading and DllMain run under the (recursive) loader lock.
+  Lookups (`GetModuleHandle`, `GetModuleFileName`, `RtlPcToFileHeader`, the SEH unwinder) walk the
+  list without it, in read sections that never block (two epoch-flipped reader counters,
+  `include/titania.h`), as Windows' lookups take LdrpModuleDatatableLock rather than the loader
+  lock; FreeLibrary frees a module struct only after the read sections that might see it end.
+  `TITANIA_LOADER_POISON=1` poisons freed structs instead (tests/unload.c).
 - **Builtin lookups** (GetProcAddress, import binding) go through a lock-free memo of the final
   answer per `dll!name`; ordinals only resolve in their own DLL's tables.
 

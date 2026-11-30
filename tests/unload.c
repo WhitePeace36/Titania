@@ -21,9 +21,63 @@ static void reset_env(void)
     for (int i = 0; i < 4; i++) SetEnvironmentVariableA(names[i], NULL);
 }
 
+/* bug: the module list was walked without a lock (GetModuleHandle, GetModuleFileName, GetModuleHandleEx
+ * FROM_ADDRESS, DisableThreadLibraryCalls, ...) while FreeLibrary unlinked and freed module structs on
+ * another thread: lookups read freed memory and could follow a stale next pointer. With
+ * TITANIA_LOADER_POISON=1 the loader overwrites freed module structs with a poison pattern, so a
+ * reader that touches one crashes instead of reading what malloc left there. */
+static volatile LONG race_stop;
+static char race_path[MAX_PATH];
+static DWORD WINAPI race_loader(void *arg)
+{
+    (void)arg;
+    while (!race_stop) {
+        HMODULE h = LoadLibraryA(race_path);
+        if (!h) { InterlockedExchange(&race_stop, 2); break; }
+        FreeLibrary(h);
+    }
+    return 0;
+}
+static DWORD WINAPI race_reader(void *arg)
+{
+    HMODULE self = (HMODULE)arg, out;
+    char buf[MAX_PATH];
+    while (!race_stop) {
+        /* full walks of the list: names and address ranges of every module, the racing one included */
+        if (GetModuleHandleA("no_such_module.dll")) return 1;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(ULONG_PTR)0x10, &out)) return 1;
+        HMODULE r = GetModuleHandleA("unload_race.dll");   /* found or not, never garbage */
+        if (r) { GetModuleFileNameA(r, buf, sizeof buf); DisableThreadLibraryCalls(r); }
+        if (GetModuleFileNameA(self, buf, sizeof buf) == 0) return 1;
+    }
+    return 0;
+}
+static void module_list_race(void)
+{
+    char exe[MAX_PATH];
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    strcpy(strrchr(exe, '\\') + 1, "unload_dep.dll");
+    strcpy(race_path, exe); strcpy(strrchr(race_path, '\\') + 1, "unload_race.dll");
+    CHECK(CopyFileA(exe, race_path, FALSE));
+    HANDLE th[8];
+    race_stop = 0;
+    for (int i = 0; i < 8; i++) th[i] = CreateThread(NULL, 0, i < 3 ? race_loader : race_reader, GetModuleHandleA(NULL), 0, NULL);
+    Sleep(1500);
+    InterlockedCompareExchange(&race_stop, 1, 0);
+    for (int i = 0; i < 8; i++) {
+        DWORD code = 99;
+        CHECK(WaitForSingleObject(th[i], 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th[i], &code) && code == 0);
+        CloseHandle(th[i]);
+    }
+    CHECK(race_stop == 1);   /* every LoadLibrary succeeded */
+    CHECK(GetModuleHandleA("unload_race.dll") == NULL);
+    DeleteFileA(race_path);
+}
+
 int main(void)
 {
     typedef int (*fn_t)(void);
+    module_list_race();
     reset_env();
     /* LoadLibrary attaches the DLL and its dependency */
     HMODULE h = LoadLibraryA("unload_dll.dll");

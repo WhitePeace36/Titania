@@ -75,6 +75,7 @@ typedef BOOL (WINAPI *dllmain_t)(HINSTANCE, DWORD, LPVOID);
 typedef void (WINAPI *tls_cb_t)(PVOID, DWORD, PVOID);
 
 tt_module *tt_modules, *tt_main_module;
+unsigned tt_modlist_epoch, tt_modlist_readers[2];
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static tt_export_table *export_tables;
 static tt_module *tls_modules[64];
@@ -402,7 +403,7 @@ static void module_link(tt_module *m)
     m->next = NULL;
     tt_module **pp = &tt_modules;
     while (*pp) pp = &(*pp)->next;
-    *pp = m;
+    __atomic_store_n(pp, m, __ATOMIC_RELEASE);   /* readers walk without the loader lock */
     ldr_init();
     LDR_DATA_TABLE_ENTRY *e = ((LDR_DATA_TABLE_ENTRY*)calloc(1, sizeof *e));
     e->DllBase = m->base; e->EntryPoint = m->entry; e->SizeOfImage = (ULONG)m->size;
@@ -416,22 +417,32 @@ static void module_link(tt_module *m)
     m->ldr = e;
 }
 
-/* a module whose imports could not be resolved: never found again, never attached (its mapping stays) */
+/* waits until every module list read section that began before the call has ended: a module
+ * unlinked before it can be freed after it (include/titania.h; loader lock held) */
+static void modlist_synchronize(void)
+{
+    unsigned e = __atomic_fetch_add(&tt_modlist_epoch, 1, __ATOMIC_SEQ_CST) & 1;
+    for (int spins = 0; __atomic_load_n(&tt_modlist_readers[e], __ATOMIC_SEQ_CST); spins++)
+        if (spins > 100) sched_yield(); else __builtin_ia32_pause();
+}
+
+/* takes a module out of the lists (also a module whose imports could not be resolved: never found
+ * again, never attached, its mapping stays). Its next pointer stays, so a reader on it walks on. */
 static void module_unlink(tt_module *m)
 {
-    for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { *pp = m->next; break; }
+    for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { __atomic_store_n(pp, m->next, __ATOMIC_RELEASE); break; }
     if (m->ldr) {
         LIST_ENTRY *ls[3] = { &m->ldr->InLoadOrderLinks, &m->ldr->InMemoryOrderLinks, &m->ldr->InInitializationOrderLinks };
         for (LIST_ENTRY *e : ls) if (e->Flink && e->Blink) { e->Blink->Flink = e->Flink; e->Flink->Blink = e->Blink; e->Flink = e->Blink = nullptr; }
     }
-    m->next = nullptr;
 }
 
 tt_module *tt_find_module_by_name(const char *name)
 {
     char want[64], have[64];
-    base_name_lower(name, want, sizeof want, true);
-    for (tt_module *m = tt_modules; m; m = m->next) {
+    base_name_lower(name, want, sizeof want, true);   /* the caller's string: read outside the section */
+    tt::ModListRead rd;
+    TT_FOR_EACH_MODULE(m) {
         base_name_lower(m->name, have, sizeof have, true);
         if (!strcmp(want, have)) return m;
     }
@@ -441,7 +452,8 @@ tt_module *tt_find_module_by_name(const char *name)
 tt_module *tt_find_module_by_addr(const void *addr)
 {
     const uint8_t *a = ((const uint8_t*)addr);
-    for (tt_module *m = tt_modules; m; m = m->next)
+    tt::ModListRead rd;
+    TT_FOR_EACH_MODULE(m)
         if (a >= m->base && a < m->base + m->size) return m;
     return NULL;
 }
@@ -1504,8 +1516,11 @@ static datafile *datafiles;
 static pthread_mutex_t datafile_lock = PTHREAD_MUTEX_INITIALIZER;
 static HMODULE load_datafile(LPCSTR name, DWORD flags)
 {
-    tt_module *loaded = tt_find_module_by_name(name);
-    if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
+    {
+        tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
+        tt_module *loaded = tt_find_module_by_name(name);
+        if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
+    }
     char *path = tt_win_to_unix(name);
     if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1570,25 +1585,33 @@ static void unload_module(tt_module *m)
         loader_mirror_leave();
     }
     module_unlink(m);
-    IMAGE_DATA_DIRECTORY *id = &nt_headers(m->base)->OptionalHeader.DataDirectory[DIR_IMPORT];
+    modlist_synchronize();   /* no lookup can still see m */
+    /* the struct goes now; the rest works on a copy. TITANIA_LOADER_POISON=1 (tests/unload.c)
+     * overwrites it with a poison pattern and keeps it, so a lookup that still touched a freed module
+     * would crash instead of reading what malloc left there */
+    tt_module c = *m;
+    static int poison = -1;
+    if (poison < 0) poison = getenv("TITANIA_LOADER_POISON") ? 1 : 0;
+    if (poison) memset((void *)m, 0xA5, sizeof *m);
+    else free(m);
+    IMAGE_DATA_DIRECTORY *id = &nt_headers(c.base)->OptionalHeader.DataDirectory[DIR_IMPORT];
     if (id->Size)
-        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name; d++) {
-            tt_module *dep = tt_find_module_by_name(import_dll_name(m, (const char *)rva(m, d->Name)));
+        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(&c, id->VirtualAddress)); d->Name; d++) {
+            tt_module *dep = tt_find_module_by_name(import_dll_name(&c, (const char *)rva(&c, d->Name)));
             if (dep && dep != m) release_module(dep);
         }
-    if (m->tls_index > 0 && tls_modules[m->tls_index] == m) {
-        tls_modules[m->tls_index] = NULL;
+    if (c.tls_index > 0 && tls_modules[c.tls_index] == m) {
+        tls_modules[c.tls_index] = NULL;
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next)
-            if (t->tls_blocks && m->tls_index < 64) { free(t->tls_blocks[m->tls_index]); t->tls_blocks[m->tls_index] = NULL; }
+            if (t->tls_blocks && c.tls_index < 64) { free(t->tls_blocks[c.tls_index]); t->tls_blocks[c.tls_index] = NULL; }
         pthread_mutex_unlock(&tt_threads_lock);
     }
-    tt_memory_unregister(m->base);
-    munmap(m->base, m->size);
-    free(m->ldr);
-    free(m->unix_path);
-    free(m->win_path);
-    free(m);
+    tt_memory_unregister(c.base);
+    munmap(c.base, c.size);
+    free(c.ldr);
+    free(c.unix_path);
+    free(c.win_path);
 }
 static void release_module(tt_module *m)
 {
@@ -1612,15 +1635,24 @@ static WINAPI BOOL tt_FreeLibrary(HMODULE h) { if (free_datafile(h)) return TRUE
 static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name)
 {
     if (!name) return tt_main_module->base;
-    tt_module *m = tt_find_module_by_name(name);
-    if (!m) {
+    HMODULE h = NULL;
+    char bname[64];
+    base_name_lower(name, bname, sizeof bname, false);   /* the caller's string is read outside the section */
+    {
+        unsigned rd = tt_modlist_read_begin();   /* m may be freed by FreeLibrary once the section ends */
+        tt_module *m = tt_find_module_by_name(bname);
+        if (m) h = (HMODULE)m->base;
+        tt_modlist_read_end(rd);
+    }
+    if (!h) {
         /* builtin DLLs count as always present (like Windows' known DLLs) */
         char lname[64]; base_name_lower(name, lname, sizeof lname, true);
         const char *g = builtin_group(lname);
-        if (g && (!strcmp(g, "kernel32") || !strcmp(g, "msvcrt"))) m = tt_load_library(name, NULL);
+        tt_module *m = g && (!strcmp(g, "kernel32") || !strcmp(g, "msvcrt")) ? tt_load_library(name, NULL) : NULL;
+        if (m) h = (HMODULE)m->base;   /* builtin modules are never freed */
     }
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return NULL; }
-    return m->base;
+    if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    return h;
 }
 static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = tt_GetModuleHandleA(s); free(s); return h; }
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
@@ -1630,7 +1662,13 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     if (!out || (flags & ~7u) || (flags & 3) == 3) { if (out) *out = NULL; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = NULL;
     HMODULE h;
-    if (flags & 4 /* FROM_ADDRESS */) { tt_module *m = tt_find_module_by_addr(name); h = m ? (HMODULE)m->base : NULL; if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND); }
+    if (flags & 4 /* FROM_ADDRESS */) {
+        unsigned rd = tt_modlist_read_begin();
+        tt_module *m = tt_find_module_by_addr(name);
+        h = m ? (HMODULE)m->base : NULL;
+        tt_modlist_read_end(rd);
+        if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    }
     else h = wide ? tt_GetModuleHandleW((const WCHAR *)name) : tt_GetModuleHandleA((const char *)name);
     if (!h) return FALSE;
     pthread_mutex_lock(&tt_loader_lock);
@@ -1776,13 +1814,25 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
 
 static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {
-    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
-    size_t n = tt_wcslen(m->win_path);
-    if (!size) return 0;
-    if (n >= size) { memcpy(buf, m->win_path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return size; }
-    memcpy(buf, m->win_path, (n + 1) * 2);
-    return (DWORD)n;
+    /* the path is copied inside a module list read section (FreeLibrary on another thread frees it),
+     * the caller's buffer is written outside it (a fault there raises an exception) */
+    WCHAR *path = NULL;
+    {
+        tt::ModListRead rd;
+        tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
+        if (m) {
+            size_t l = (tt_wcslen(m->win_path) + 1) * sizeof(WCHAR);
+            if ((path = (WCHAR *)malloc(l))) memcpy(path, m->win_path, l);
+        }
+    }
+    if (!path) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
+    size_t n = tt_wcslen(path);
+    DWORD r = (DWORD)n;
+    if (!size) r = 0;
+    else if (n >= size) { memcpy(buf, path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = size; }
+    else memcpy(buf, path, (n + 1) * 2);
+    free(path);
+    return r;
 }
 /* There is only one process; *size is in characters, without the terminator. PROCESS_NAME_NATIVE
  * would want an NT device path, the Win32 path is returned for it too. */
@@ -1835,10 +1885,24 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
     memcpy(buf, s, l + 1); free(s);
     return (DWORD)l;
 }
-static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h) { tt_module *m = tt_find_module_by_addr(h); if (m) m->no_thread_calls = true; return TRUE; }
+static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
+{
+    tt::ModListRead rd;
+    tt_module *m = tt_find_module_by_addr(h);
+    if (m) m->no_thread_calls = true;
+    return TRUE;
+}
 
 /* RtlPcToFileHeader / RtlImageNtHeader */
-static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base) { tt_module *m = tt_find_module_by_addr(pc); *base = m ? m->base : NULL; return *base; }
+static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
+{
+    unsigned rd = tt_modlist_read_begin();
+    tt_module *m = tt_find_module_by_addr(pc);
+    void *b = m ? m->base : NULL;
+    tt_modlist_read_end(rd);
+    *base = b;
+    return b;
+}
 static WINAPI PVOID tt_RtlImageNtHeader(HMODULE h) { return h ? nt_headers(((uint8_t*)h)) : NULL; }
 
 /* Resource APIs: PE resources are parsed directly from the image. */
