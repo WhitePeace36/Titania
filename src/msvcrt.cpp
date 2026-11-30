@@ -296,9 +296,11 @@ static void build_env(void)
     crt_initenv = crt_environ; crt_winitenv = crt_wenviron;
 }
 extern "C" void tt_crt_io_init(void);   /* msvcrt_io.cpp: the standard descriptors and streams before main */
+static void build_pgmptr(void);
 static void build_args(void)
 {
     tt_crt_io_init();
+    build_pgmptr();
     if (crt_argv) return;
     crt_argc = tt_argc;
     crt_argv = ((char**)calloc(tt_argc + 1, sizeof(char *)));
@@ -335,6 +337,43 @@ static CDECL char **tt__get_initial_narrow_environment(void) { build_env(); retu
 static CDECL WCHAR **tt__get_initial_wide_environment(void) { build_env(); return crt_wenviron; }
 static CDECL int tt__set_new_mode(int m) { (void)m; return 0; }
 static int mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
+/* the program's path (GetModuleFileName of the exe) and the Windows version Titania reports
+ * (kernel32's GetVersionEx: 10.0.19045): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
+ * _winminor, _osver, _osplatform and their i386 __p__ accessors */
+extern "C" void tt_crt_invalid_parameter(void);
+static char *crt_pgmptr; static WCHAR *crt_wpgmptr;
+static unsigned crt_winmajor = 10, crt_winminor = 0, crt_winver = 10 << 8, crt_osver = 19045, crt_osplatform = 2;
+static void build_pgmptr(void)
+{
+    if (__atomic_load_n(&crt_wpgmptr, __ATOMIC_ACQUIRE)) return;
+    typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
+    WCHAR *w = (WCHAR *)calloc(32768, sizeof(WCHAR));
+    if (!w) return;
+    DWORD n = ((gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(NULL, w, 32768);
+    w[n < 32768 ? n : 32767] = 0;
+    char *a = tt_w2u(w, -1);
+    WCHAR *expected = NULL;
+    if (__atomic_compare_exchange_n(&crt_wpgmptr, &expected, w, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) __atomic_store_n(&crt_pgmptr, a, __ATOMIC_RELEASE);
+    else { free(w); free(a); }
+}
+static CDECL char **tt___p__pgmptr(void) { build_pgmptr(); return &crt_pgmptr; }
+static CDECL WCHAR **tt___p__wpgmptr(void) { build_pgmptr(); return &crt_wpgmptr; }
+static CDECL int tt__get_pgmptr(char **p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_pgmptr(); *p = crt_pgmptr; return 0; }
+static CDECL int tt__get_wpgmptr(WCHAR **p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_pgmptr(); *p = crt_wpgmptr; return 0; }
+static CDECL unsigned *tt___p__winver(void) { return &crt_winver; }
+static CDECL unsigned *tt___p__winmajor(void) { return &crt_winmajor; }
+static CDECL unsigned *tt___p__winminor(void) { return &crt_winminor; }
+static CDECL unsigned *tt___p__osver(void) { return &crt_osver; }
+#define CRT_GETTER(name, var) static CDECL int tt_##name(unsigned *v) { if (!v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } *v = var; return 0; }
+CRT_GETTER(_get_winver, crt_winver) CRT_GETTER(_get_winmajor, crt_winmajor) CRT_GETTER(_get_winminor, crt_winminor)
+CRT_GETTER(_get_osver, crt_osver) CRT_GETTER(_get_osplatform, crt_osplatform)
+#undef CRT_GETTER
+static CDECL char ***tt___p___initenv(void) { build_env(); return &crt_initenv; }
+static CDECL WCHAR ***tt___p___winitenv(void) { build_env(); return &crt_winitenv; }
+static CDECL int *tt___p___mb_cur_max(void) { return &mb_cur_max_var; }
+/* _get_environ/_get_wenviron: the current environment block pointer */
+static CDECL int tt__get_environ(char ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_env(); *p = crt_environ; return 0; }
+static CDECL int tt__get_wenviron(WCHAR ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_env(); *p = crt_wenviron; return 0; }
 static CDECL int tt_mbtowc(WCHAR *d, const char *s, size_t n);
 static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n);
 static CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n);
@@ -526,6 +565,24 @@ static CDECL int tt__isctype(int c, int m) { int r = 0; if (isupper(c)) r |= 1; 
 static WORD ctype_tab[257];
 __attribute__((constructor)) static void ctype_init(void) { for (int c = 0; c < 256; c++) ctype_tab[c + 1] = (WORD)tt__isctype(c, 0x1FF); }
 static WORD *ctype_ptr = ctype_tab + 1;
+/* _pwctype: the wide classes of U+0000..U+00FF (Unicode, as msvcrt.dll's table) */
+static WORD wctype_tab[257];
+__attribute__((constructor)) static void wctype_init(void)
+{
+    for (int c = 0; c < 256; c++) {
+        WORD v;
+        if (c < 0x80) v = ctype_tab[c + 1];
+        else if (c < 0xA0) v = 0x20;                                       /* C1 controls */
+        else if (c == 0xA0) v = 0x08;                                      /* no-break space */
+        else if (c < 0xC0 || c == 0xD7 || c == 0xF7) v = 0x10;             /* symbols and punctuation */
+        else if (c < 0xDF) v = 0x101;                                      /* upper-case letters */
+        else v = 0x102;                                                    /* lower-case letters, ß..ÿ */
+        wctype_tab[c + 1] = v;
+    }
+}
+static WORD *pwctype_ptr = wctype_tab + 1;
+static CDECL WORD **tt___p__pctype(void) { return &ctype_ptr; }
+static CDECL WORD **tt___p__pwctype(void) { return &pwctype_ptr; }
 const WORD *tt_crt_pctype(void) { return ctype_tab + 1; }
 
 /* numbers: LLP64 semantics (long = 32-bit) */
@@ -1182,6 +1239,12 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(__getmainargs), TT_X(__wgetmainargs), TT_X(__set_app_type), TT_X(_set_app_type), TT_X(__setusermatherr), TT_X(_setusermatherr),
     TT_X(_initterm), TT_X(_initterm_e), TT_X(_amsg_exit), TT_X(__p__environ), TT_X(__p__wenviron),
     TT_X(__p___argc), TT_X(__p___argv), TT_X(__p___wargv), TT_X(__p__acmdln), TT_X(__p__wcmdln),
+    TT_X(__p__pgmptr), TT_X(__p__wpgmptr), TT_X(_get_pgmptr), TT_X(_get_wpgmptr), TT_X(__p__winver), TT_X(__p__winmajor),
+    TT_X(__p__winminor), TT_X(__p__osver), TT_X(_get_winver), TT_X(_get_winmajor), TT_X(_get_winminor), TT_X(_get_osver),
+    TT_X(_get_osplatform), TT_X(__p___initenv), TT_X(__p___winitenv), TT_X(__p___mb_cur_max), TT_X(__p__pctype), TT_X(__p__pwctype),
+    TT_X(_get_environ), TT_X(_get_wenviron), { "_pwctype", (void *)&pwctype_ptr },
+    { "_winver", (void *)&crt_winver }, { "_winmajor", (void *)&crt_winmajor }, { "_winminor", (void *)&crt_winminor },
+    { "_osver", (void *)&crt_osver }, { "_osplatform", (void *)&crt_osplatform }, { "_pgmptr", (void *)&crt_pgmptr }, { "_wpgmptr", (void *)&crt_wpgmptr },
     TT_X(_configure_narrow_argv), TT_X(_configure_wide_argv), TT_X(_initialize_narrow_environment), TT_X(_initialize_wide_environment),
     TT_X(_get_initial_narrow_environment), TT_X(_get_initial_wide_environment), TT_X(_set_new_mode),
     TT_X(_set_error_mode), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp), TT_X(_wspawnvpe), TT_X(_spawnv),

@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <conio.h>
+#include <ctype.h>
 #include <process.h>
 
 #ifdef _WIN64
@@ -876,6 +877,44 @@ static void test_textmode(void)
     remove("tm.txt");
 }
 
+/* msvcrt.dll's data and the i386 __p__ accessors: program path, Windows version, classification tables */
+static void test_crt_data(void)
+{
+    char **(*p_pgmptr)(void) = crt("__p__pgmptr");
+    wchar_t **(*p_wpgmptr)(void) = crt("__p__wpgmptr");
+    int (*get_pgmptr)(char **) = crt("_get_pgmptr");
+    int (*get_wpgmptr)(wchar_t **) = crt("_get_wpgmptr");
+    unsigned *winver = crt("_winver"), *winmajor = crt("_winmajor"), *osver = crt("_osver");
+    unsigned *(*p_winver)(void) = crt("__p__winver");
+    int (*get_winver)(unsigned *) = crt("_get_winver");
+    int (*get_osplatform)(unsigned *) = crt("_get_osplatform");
+    char ***(*p_initenv)(void) = crt("__p___initenv");
+    wchar_t ***(*p_winitenv)(void) = crt("__p___winitenv");
+    int *(*p_mb_cur_max)(void) = crt("__p___mb_cur_max");
+    unsigned short **(*p_pctype)(void) = crt("__p__pctype");
+    unsigned short **pwctype = crt("_pwctype");
+    if (!p_pgmptr || !p_wpgmptr || !get_pgmptr || !get_wpgmptr || !winver || !winmajor || !osver || !p_winver || !get_winver ||
+        !get_osplatform || !p_initenv || !p_winitenv || !p_mb_cur_max || !p_pctype || !pwctype) return;
+    char *pg = NULL; wchar_t *wpg = NULL; unsigned v = 0;
+    CHECK(get_pgmptr(&pg) == 0 && pg && pg == *p_pgmptr() && strlen(pg) > 10 && !_stricmp(pg + strlen(pg) - 10, "crtext.exe") && pg[1] == ':');
+    CHECK(get_wpgmptr(&wpg) == 0 && wpg && wpg == *p_wpgmptr() && !_wcsicmp(wpg + wcslen(wpg) - 10, L"crtext.exe"));
+    errno = 0;
+    CHECK(get_pgmptr(NULL) == EINVAL && errno == EINVAL);
+    errno = 0;
+    CHECK(get_wpgmptr(NULL) == EINVAL && errno == EINVAL);
+    OSVERSIONINFOW ov = { sizeof ov };
+    GetVersionExW(&ov);
+    CHECK(*winmajor == ov.dwMajorVersion && *winver == (ov.dwMajorVersion << 8 | ov.dwMinorVersion) && *osver == ov.dwBuildNumber);
+    CHECK(p_winver() == winver && get_winver(&v) == 0 && v == *winver && get_osplatform(&v) == 0 && v == 2);
+    errno = 0;
+    CHECK(get_winver(NULL) == EINVAL && errno == EINVAL);
+    CHECK(*p_initenv() && (*p_initenv())[0] && *p_winitenv() && (*p_winitenv())[0]);
+    CHECK(*p_mb_cur_max() == 1);
+    CHECK(((*p_pctype())['A'] & _UPPER) && ((*p_pctype())['z'] & _LOWER) && ((*p_pctype())['5'] & _DIGIT) && !(*p_pctype())[0xE9]);
+    CHECK((*pwctype)[0xE9] == 0x102 && (*pwctype)[0xC9] == 0x101 && (*pwctype)[0xD7] == _PUNCT &&
+          (*pwctype)[0x85] == _CONTROL && (*pwctype)[0xA0] == _SPACE && (*pwctype)['a'] == (*p_pctype())['a']);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -1130,6 +1169,7 @@ int main(int argc, char **argv)
     test_textmode();
     test_inherit(argv[0]);
     test_io_review(argv[0]);
+    test_crt_data();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }
