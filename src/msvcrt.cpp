@@ -338,7 +338,9 @@ static CDECL void *tt_fopen(const char *path, const char *mode)
 {
     char *up = tt_win_to_unix(path);
     char m[8]; size_t k = 0;
-    for (const char *c = mode; *c && k < 6; c++) if (strchr("rwa+b", *c)) m[k++] = *c;   /* drop t, c, n, S, R, D, ccs= */
+    const char *ccs = strstr(mode, ",ccs=");
+    for (const char *c = mode; *c && k < 6 && (!ccs || c < ccs); c++)
+        if (strchr("rwa+b", *c) || (*c == 'x' && mode[0] == 'w')) m[k++] = *c;   /* drop t, c, n, S, R, D, ccs=; x: exclusive ("wx") */
     m[k] = 0;
     FILE *h = fopen(up, m);
     if (!h) TT_TRACE("fopen(%s -> %s, %s) failed: %s\n", path, up, mode, strerror(errno));

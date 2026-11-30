@@ -204,6 +204,26 @@ int main(int argc, char **argv) {
             CHECK(ldsign(-one) == 0x8000 && ldsign(one) == 0);
         }
     }
+    /* fopen "x": exclusive create. Bug: the mode letter was dropped, so "wx" replaced an existing file
+     * (msvcp140's _Fiopen with ios_base::_Noreplace relies on it) */
+    {
+        HMODULE u = LoadLibraryA("ucrtbase.dll");
+        FILE *(__cdecl *uf)(const char *, const char *) = (void *)GetProcAddress(u, "fopen");
+        FILE *(__cdecl *uwf)(const wchar_t *, const wchar_t *, int) = (void *)GetProcAddress(u, "_wfsopen");
+        int (__cdecl *ufc)(FILE *) = (void *)GetProcAddress(u, "fclose");
+        int *(__cdecl *uerr)(void) = (void *)GetProcAddress(u, "_errno");
+        DeleteFileA("crt_excl.tmp");
+        FILE *f = uf("crt_excl.tmp", "wx");
+        CHECK(f != NULL);                                   /* new file: created */
+        if (f) ufc(f);
+        *uerr() = 0;
+        CHECK(uf("crt_excl.tmp", "wx") == NULL && *uerr() == 17 /* EEXIST */);
+        CHECK(uwf(L"crt_excl.tmp", L"w+xb", 0x40) == NULL);
+        f = uf("crt_excl.tmp", "w");                        /* without x: truncated as before */
+        CHECK(f != NULL);
+        if (f) ufc(f);
+        DeleteFileA("crt_excl.tmp");
+    }
     if (!fails) printf("CRT OK\n");
     return fails;
 }
