@@ -314,6 +314,9 @@ elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dyna
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
 run "wlhints (GetCursorPos/SetCursorPos/ClipCursor: clamping, WM_MOUSEMOVE, no raw input; WM_SETICON/WM_GETICON)" "WLHINTS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
+run "dpi (awareness contexts: process/thread/window, SetParent mixing, per-DPI metrics and frames, monitor DPI, points)" "DPI OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi.exe
+run "dpi manifest <dpiAwareness> list (PerMonitorV2 wins over dpiAware; set before the program runs)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_pm.exe pm
+run "dpi manifest <dpiAware> only (system aware)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_sys.exe sys
 run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected)" "XWINDOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania xwindow.exe
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe
 run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_SETCURSOR/WM_MOUSEACTIVATE/WM_PARENTNOTIFY, double clicks, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
