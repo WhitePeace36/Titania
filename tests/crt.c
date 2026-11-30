@@ -73,13 +73,16 @@ int main(int argc, char **argv) {
         FILE *(__cdecl *ms_fopen)(const char *, const char *) = (FILE *(__cdecl *)(const char *, const char *))GetProcAddress(ms, "fopen");
         int (__cdecl *ms_fclose)(FILE *) = (int (__cdecl *)(FILE *))GetProcAddress(ms, "fclose");
         void (__cdecl *ms_rewind)(FILE *) = (void (__cdecl *)(FILE *))GetProcAddress(ms, "rewind");
-        CHECK(flsbuf && filbuf && ms_fopen && ms_fclose && ms_rewind);
+        int (__cdecl *ms_fgetc)(FILE *) = (int (__cdecl *)(FILE *))GetProcAddress(ms, "fgetc");
+        CHECK(flsbuf && filbuf && ms_fopen && ms_fclose && ms_rewind && ms_fgetc);
         FILE *f = ms_fopen ? ms_fopen("flsbuf.tmp", "w+b") : NULL;
         CHECK(f != NULL);
         if (f) {
             CHECK(flsbuf('Q', f) == 'Q' && flsbuf(0x1A5, f) == 0xA5);   /* the character is stored as unsigned char */
             ms_rewind(f);
-            CHECK(filbuf(f) == 'Q' && filbuf(f) == 0xA5 && filbuf(f) == EOF);
+            /* _filbuf fills the buffer and returns its first byte; the rest is buffered (fgetc), and a
+             * _filbuf at the end of the file reads nothing */
+            CHECK(filbuf(f) == 'Q' && ms_fgetc(f) == 0xA5 && filbuf(f) == EOF);
             ms_fclose(f);
         }
         DeleteFileA("flsbuf.tmp");

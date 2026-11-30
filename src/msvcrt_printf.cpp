@@ -25,7 +25,8 @@
 #include <string>
 #include <vector>
 
-extern "C" int tt_crt_write_file(void *f, const char *s, size_t n);            /* msvcrt.cpp */
+extern "C" int tt_crt_write_file(void *f, const char *s, size_t n);            /* msvcrt_io.cpp */
+extern "C" int tt_crt_write_file_w(void *f, const WCHAR *s, size_t n);        /* as fputwc writes them */
 extern "C" void tt_crt_invalid_parameter(void);                                /* msvcrt.cpp: calls the handler */
 
 namespace {
@@ -629,8 +630,7 @@ static int to_file(void *f, const std::string &s)
 static int to_file(void *f, const std::basic_string<WCHAR> &w)
 {
     if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; }
-    std::string a = from_wide<char>(w.data(), w.size());
-    return tt_crt_write_file(f, a.data(), a.size()) < 0 ? -1 : (int)w.size();
+    return tt_crt_write_file_w(f, w.data(), w.size()) < 0 ? -1 : (int)w.size();
 }
 static void *stdout_file(void) { static void *(CDECL *f)(unsigned); if (!f) f = (void *(CDECL *)(unsigned))tt_builtin_lookup("msvcrt", "__acrt_iob_func"); return f(1); }
 /* console output for _cprintf: CONOUT$ through the kernel32 console */

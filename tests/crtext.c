@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <conio.h>
+#include <process.h>
 
 #ifdef _WIN64
 typedef struct _stat64 STATI64;      /* msvcrt.dll's _stati64 on x64 */
@@ -279,8 +280,610 @@ static void test_c99(void)
     if (o_malloc && o_free) { void *p = o_malloc(10); CHECK(p != NULL); free(p); p = malloc(5); o_free(p); }
     CHECK(GetProcAddress(GetModuleHandleA("ucrtbase.dll"), "_o_no_such_function") == NULL);
 }
-int main(void)
+/* ---- text mode and the stream layer (src/msvcrt_io.cpp) ---- */
+typedef struct { char *_ptr; int _cnt; char *_base; int _flag; int _file; int _charbuf; int _bufsiz; char *_tmpfname; } MSFILE;   /* msvcrt.dll's FILE */
+typedef struct { HANDLE handle; unsigned char wxflag; char lookahead[3]; int exflag; CRITICAL_SECTION crit; } MSIOINFO;      /* msvcrt.dll's ioinfo */
+static size_t file_bytes(const char *name, unsigned char *buf, size_t n)
 {
+    HANDLE h = CreateFileA(name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD got = 0;
+    if (h == INVALID_HANDLE_VALUE) return (size_t)-1;
+    ReadFile(h, buf, (DWORD)n, &got, NULL);
+    CloseHandle(h);
+    return got;
+}
+static void put_bytes(const char *name, const void *p, DWORD n)
+{
+    HANDLE h = CreateFileA(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done = 0;
+    WriteFile(h, p, n, &done, NULL);
+    CloseHandle(h);
+}
+static volatile LONG stream_ready;
+static FILE *shared_stream;
+static DWORD WINAPI stream_writer(void *p)
+{
+    int c = (int)(INT_PTR)p;
+    InterlockedIncrement(&stream_ready);
+    while (stream_ready < 2) Sleep(0);
+    for (int i = 0; i < 20000; i++) fputc(c, shared_stream);
+    return 0;
+}
+/* ---- review fixes of the descriptor/stream layer (src/msvcrt_io.cpp) ---- */
+static int late_fd;
+static const char *late_bytes;
+static int late_len;
+static HANDLE late_thread;
+static DWORD WINAPI late_writer(void *p) { (void)p; Sleep(300); _write(late_fd, late_bytes, late_len); _close(late_fd); return 0; }
+/* write the second half of a pipe's input after the reader has blocked on the first, then close the pipe */
+static void pipe_split(int fds[2], const char *first, int n1, const char *second, int n2)
+{
+    _write(fds[1], first, n1);
+    late_fd = fds[1]; late_bytes = second; late_len = n2;
+    late_thread = CreateThread(NULL, 0, late_writer, NULL, 0, NULL);
+}
+static void pipe_done(int fd) { WaitForSingleObject(late_thread, INFINITE); CloseHandle(late_thread); _close(fd); }
+static int read_all(int fd, void *buf, int cap)
+{
+    int tot = 0;
+    for (int i = 0; i < 8 && tot < cap; i++) { int r = _read(fd, (char *)buf + tot, (unsigned)(cap - tot)); if (r <= 0) break; tot += r; }
+    return tot;
+}
+static DWORD WINAPI flushall_thread(void *p) { (void)p; _flushall(); return 0; }
+/* the child of the lock-order test: holding stdout's lock, its descriptor's lock is created while
+ * another thread holds the files lock and waits for stdout */
+static int lockorder_child(void)
+{
+    _lock_file(stdout);
+    HANDLE t = CreateThread(NULL, 0, flushall_thread, NULL, 0, NULL);
+    Sleep(300);                                  /* _flushall now holds the files lock, waiting for stdout */
+    fputs("x", stdout);
+    fflush(stdout);                              /* the first use of descriptor 1 in this process */
+    _unlock_file(stdout);
+    return WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 ? 0 : 3;
+}
+static void test_io_review(const char *self)
+{
+    char line[64];
+    wchar_t wl[64];
+    unsigned char b[64];
+
+    /* bug: clearerr left the descriptor's end-of-file flag set, so a reader that followed a growing
+     * file read nothing new until it seeked */
+    FILE *w = fopen("grow.txt", "wb");
+    CHECK(w && fputs("one\n", w) >= 0 && fflush(w) == 0);
+    FILE *r = fopen("grow.txt", "r");
+    CHECK(r && fgets(line, sizeof line, r) && !strcmp(line, "one\n"));
+    CHECK(!fgets(line, sizeof line, r) && feof(r));
+    CHECK(fputs("two\n", w) >= 0 && fflush(w) == 0);
+    clearerr(r);
+    CHECK(!feof(r) && fgets(line, sizeof line, r) && !strcmp(line, "two\n"));
+    CHECK(!fgets(line, sizeof line, r) && feof(r));                                      /* nothing new: EOF again */
+    CHECK(fputs("three\n", w) >= 0 && fflush(w) == 0);
+    CHECK(clearerr_s(r) == 0 && !feof(r) && fgets(line, sizeof line, r) && !strcmp(line, "three\n"));
+    fclose(r); fclose(w);
+    remove("grow.txt");
+    /* the same after Ctrl-Z on a text pipe (stdin after Ctrl-Z) */
+    int fds[2];
+    CHECK(_pipe(fds, 256, _O_TEXT) == 0);
+    FILE *in = _fdopen(fds[0], "r");
+    CHECK(in && _write(fds[1], "a\x1a", 2) == 2);
+    CHECK(fgetc(in) == 'a' && fgetc(in) == EOF && feof(in));
+    CHECK(_write(fds[1], "b", 1) == 1);
+    clearerr(in);
+    CHECK(fgetc(in) == 'b');
+    fclose(in); _close(fds[1]);
+    errno = 0;
+    CHECK(clearerr_s(NULL) == EINVAL && errno == EINVAL);
+    errno = 0;
+    clearerr(NULL);
+    CHECK(errno == EINVAL);
+
+    /* bug: ftell in ccs=UTF-8 counted the UTF-16 buffer as bytes (5 instead of 11) */
+    put_bytes("u8.txt", "\xef\xbb\xbfh\xc3\xa9llo\r\n\xf0\x9f\x98\x80x\r\n\xff\r\r\nend", 3 + 8 + 7 + 1 + 3 + 3);
+    FILE *f = _wfopen(L"u8.txt", L"r,ccs=UTF-8");
+    CHECK(f && fgetws(wl, 64, f) && !wcscmp(wl, L"h\x00e9llo\n") && ftell(f) == 11);
+    CHECK(fgetws(wl, 64, f) && !wcscmp(wl, L"\xd83d\xde00x\n") && ftell(f) == 18);       /* outside the BMP: 4 bytes */
+    CHECK(fgetwc(f) == 0xfffd && ftell(f) == 19);                                        /* an invalid byte is one character */
+    CHECK(fgetwc(f) == '\r' && ftell(f) == 20 && fgetwc(f) == '\n' && ftell(f) == 22);   /* "\r\r\n": a lone CR, then CRLF */
+    CHECK(fseek(f, 11, SEEK_SET) == 0 && fgetws(wl, 64, f) && !wcscmp(wl, L"\xd83d\xde00x\n"));
+    CHECK(fgetws(wl, 64, f) && ftell(f) == 22 && fgetws(wl, 64, f) && !wcscmp(wl, L"end") && ftell(f) == 25);
+    fclose(f);
+    /* over several buffers, with two-byte characters across the read boundaries */
+    {
+        static char big[3 + 2 * (1500 * 2 + 2)];
+        size_t n = 3;
+        memcpy(big, "\xef\xbb\xbf", 3);
+        for (int line_no = 0; line_no < 2; line_no++) {
+            for (int k = 0; k < 1500; k++) { big[n++] = (char)0xc3; big[n++] = (char)0xa9; }
+            big[n++] = '\r'; big[n++] = '\n';
+        }
+        put_bytes("u8.txt", big, (DWORD)n);
+        f = _wfopen(L"u8.txt", L"r,ccs=UTF-8");
+        int ok = f != NULL;
+        for (int k = 1; ok && k <= 3002; k++) {
+            wint_t c = fgetwc(f);
+            ok = c == (k % 1501 == 0 ? L'\n' : 0xe9);
+            long want = 3 + 2L * k;   /* "\xc3\xa9" and "\r\n" are two bytes each */
+            if (ok && (k % 97 == 0 || k == 1024 || k == 1025 || k == 1501 || k == 2048 || k == 3002)) ok = ftell(f) == want;
+            if (!ok) printf("ccs=UTF-8 big file: character %d\n", k);
+        }
+        CHECK(ok);
+        CHECK(f && fseek(f, 3 + 2 * 1000, SEEK_SET) == 0 && fgetwc(f) == 0xe9 && ftell(f) == 3 + 2 * 1001);
+        if (f) fclose(f);
+    }
+    /* writing: the UTF-16 buffer counted as the UTF-8 bytes it becomes */
+    f = _wfopen(L"u8.txt", L"w,ccs=UTF-8");
+    CHECK(f && fputws(L"\x00e9\n\xd83d\xde00", f) >= 0 && ftell(f) == 3 + 2 + 2 + 4);
+    fclose(f);
+    CHECK(file_bytes("u8.txt", b, sizeof b) == 11);
+    remove("u8.txt");
+    /* bug: ccs=UTF-16LE counted '\n' bytes, not characters (odd offsets; U+010A counted as a newline) */
+    f = _wfopen(L"u16.txt", L"w,ccs=UTF-16LE");
+    CHECK(f && fputws(L"a\nb\n", f) >= 0 && ftell(f) == 14);
+    CHECK(fputwc(0x010a, f) == 0x010a && ftell(f) == 16);
+    fclose(f);
+    CHECK(file_bytes("u16.txt", b, sizeof b) == 16);
+    f = _wfopen(L"u16.txt", L"w,ccs=UTF-16LE");
+    CHECK(f && fputws(L"h\x00e9llo\nworld\n", f) >= 0);
+    fclose(f);
+    f = _wfopen(L"u16.txt", L"r,ccs=UTF-16LE");
+    long pos = -1;
+    CHECK(f && fgetws(wl, 64, f) && (pos = ftell(f)) == 16);
+    CHECK(fseek(f, pos, SEEK_SET) == 0 && fgetws(wl, 64, f) && !wcscmp(wl, L"world\n"));
+    fclose(f);
+    remove("u16.txt");
+    errno = 0;
+    CHECK(ftell(NULL) == -1 && errno == EINVAL);
+
+    /* bug: __pioinfo[0] was a static array, so _msize(__pioinfo[0]) (how Python 2.7/3.3/3.4 size an
+     * ioinfo) was 0 and every descriptor looked bad */
+    {
+        const char *dlls[] = { "msvcrt.dll", "msvcr90.dll", "msvcr100.dll" };
+        int dups[40], nd = 0;
+        while (nd < 40 && (dups[nd] = _dup(0)) >= 0 && dups[nd] < 33) nd++;           /* reach the second block */
+        if (nd < 40 && dups[nd] >= 0) nd++;
+        for (int k = 0; k < 3; k++) {
+            HMODULE m = LoadLibraryA(dlls[k]);
+            MSIOINFO **pi = m ? (MSIOINFO **)GetProcAddress(m, "__pioinfo") : NULL;
+            size_t (__cdecl *msize)(void *) = m ? (size_t (__cdecl *)(void *))GetProcAddress(m, "_msize") : NULL;
+            CHECK(pi && msize);
+            if (!pi || !msize) continue;
+            CHECK(msize(pi[0]) == 32 * sizeof(MSIOINFO));
+            CHECK(pi[1] && msize(pi[1]) == 32 * sizeof(MSIOINFO));
+            CHECK((intptr_t)pi[0][0].handle == _get_osfhandle(0));
+        }
+        while (nd > 0) _close(dups[--nd]);
+    }
+
+    /* bug: _O_U8TEXT on a pipe lost a "\r\n" split over two reads ('\n' in lookahead[0] means empty) */
+    CHECK(_pipe(fds, 4096, _O_BINARY) == 0);
+    pipe_split(fds, "a\r", 2, "\nb", 2);
+    CHECK(_setmode(fds[0], _O_U8TEXT) == _O_BINARY);
+    memset(wl, 0, sizeof wl);
+    CHECK(read_all(fds[0], wl, 64) == 6 && !memcmp(wl, L"a\nb", 6));
+    pipe_done(fds[0]);
+    CHECK(_pipe(fds, 4096, _O_BINARY) == 0);
+    pipe_split(fds, "a\r", 2, "xb", 2);                                                   /* a lone CR stays */
+    CHECK(_setmode(fds[0], _O_U8TEXT) == _O_BINARY);
+    CHECK(read_all(fds[0], wl, 64) == 8 && !memcmp(wl, L"a\rxb", 8));
+    pipe_done(fds[0]);
+    /* the same lookahead in _O_U16TEXT: U+010A starts with the byte 0x0a */
+    CHECK(_pipe(fds, 4096, _O_BINARY) == 0);
+    pipe_split(fds, "a\0\r\0", 4, "\x0a\x01" "b\0", 4);
+    CHECK(_setmode(fds[0], _O_U16TEXT) == _O_BINARY);
+    CHECK(read_all(fds[0], wl, 64) == 8 && wl[0] == 'a' && wl[1] == '\r' && wl[2] == 0x010a && wl[3] == 'b');
+    pipe_done(fds[0]);
+
+    /* bug: _O_U8TEXT _read with room for one UTF-16 unit consumed a character outside the BMP and
+     * returned 0 (end of file); now the high surrogate comes first, then the low one */
+    put_bytes("u8s.txt", "\xf0\x9f\x98\x80X\xf0\x9f\x98\x80", 9);
+    int fd = _open("u8s.txt", _O_RDONLY | _O_U8TEXT);
+    wchar_t wc[4] = { 0 };
+    CHECK(fd >= 0 && _read(fd, wc, 2) == 2 && wc[0] == 0xd83d);
+    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xde00);
+    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 'X');
+    CHECK(_read(fd, wc, 4) == 4 && wc[0] == 0xd83d && wc[1] == 0xde00);                  /* room for both: one read */
+    CHECK(_read(fd, wc, 2) == 0 && _eof(fd) == 1);
+    errno = 0;
+    CHECK(_lseek(fd, 0, SEEK_SET) == 0 && _read(fd, wc, 1) == -1 && errno == EINVAL);    /* half a UTF-16 unit */
+    CHECK(_read(fd, wc, 0) == 0);
+    /* a pending low surrogate is dropped by a seek */
+    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xd83d && _lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xd83d && _tell(fd) == 4);                     /* _tell keeps it */
+    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xde00 && _lseek(fd, 0, SEEK_SET) == 0);
+    /* a pending low surrogate is and with the mode */
+    CHECK(_read(fd, wc, 2) == 2 && wc[0] == 0xd83d && _setmode(fd, _O_BINARY) == _O_WTEXT);
+    CHECK(_read(fd, b, 4) == 4 && !memcmp(b, "X\xf0\x9f\x98", 4));
+    _close(fd);
+    remove("u8s.txt");
+
+    /* append: ftell counts from the end before and after the buffer is written (the seek before a
+     * flush is _write's alone now) */
+    put_bytes("app.txt", "123", 3);
+    f = fopen("app.txt", "ab");
+    CHECK(f && fputc('x', f) == 'x' && ftell(f) == 4);
+    for (int k = 0; k < 5000; k++) fputc('y', f);
+    CHECK(ftell(f) == 5004);
+    fclose(f);
+    {
+        static unsigned char app[6000];
+        CHECK(file_bytes("app.txt", app, sizeof app) == 5004 && !memcmp(app, "123x", 4) && app[5003] == 'y');
+    }
+    remove("app.txt");
+
+    /* bug (lock order): a descriptor's lock was created under the files lock while its stream's lock
+     * was held; _flushall takes them the other way round. The child deadlocked. */
+    {
+        int saved = _dup(1), out = _open("lock.txt", _O_CREAT | _O_TRUNC | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+        fflush(stdout);
+        CHECK(saved >= 0 && out >= 0 && _dup2(out, 1) == 0);
+        intptr_t h = _spawnl(_P_NOWAIT, self, self, "lockorder", NULL);
+        _dup2(saved, 1); _close(saved); _close(out);
+        CHECK(h != -1);
+        if (h != -1) {
+            DWORD code = 99;
+            if (WaitForSingleObject((HANDLE)h, 20000) != WAIT_OBJECT_0) { printf("lock-order child hangs\n"); TerminateProcess((HANDLE)h, 1); }
+            CHECK(GetExitCodeProcess((HANDLE)h, &code) && code == 0);
+            CloseHandle((HANDLE)h);
+        }
+        CHECK(file_bytes("lock.txt", b, sizeof b) == 1 && b[0] == 'x');
+        remove("lock.txt");
+    }
+}
+/* descriptors a child inherits (STARTUPINFO.lpReserved2): at the same numbers, sharing the file pointer;
+ * _O_NOINHERIT ones stay behind (bug: the child crashed setting them up before its first thread was
+ * a Windows thread) */
+static void test_inherit(const char *self)
+{
+    char num[16];
+    int fd = _open("inh.txt", _O_CREAT | _O_TRUNC | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+    int no = _open("inh2.txt", _O_CREAT | _O_TRUNC | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+    CHECK(fd >= 3 && no > fd);
+    sprintf(num, "%d", fd);
+    CHECK(_spawnl(_P_WAIT, self, self, "inherit", num, NULL) == 0);
+    CHECK(_tell(fd) == 7);
+    sprintf(num, "%d", no);
+    CHECK(_spawnl(_P_WAIT, self, self, "inherit", num, NULL) == 9);                     /* EBADF in the child */
+    CHECK(_tell(no) == 0);
+    _close(fd); _close(no);
+    remove("inh.txt"); remove("inh2.txt");
+}
+static void test_textmode(void)
+{
+    unsigned char b[64];
+    char line[64];
+    wchar_t wl[32];
+
+    /* fopen's default is text: "\n" goes out as "\r\n", ftell counts the file's bytes */
+    FILE *f = fopen("tm.txt", "w");
+    CHECK(f != NULL);
+    CHECK(fputs("a\nbc\n", f) >= 0 && ftell(f) == 7);
+    CHECK(fprintf(f, "%d\n", 7) == 2);
+    fclose(f);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 10 && !memcmp(b, "a\r\nbc\r\n7\r\n", 10));
+    /* reading in text mode: CRLF -> LF, positions in file bytes, seek back and read again */
+    f = fopen("tm.txt", "r");
+    CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "a\n") && ftell(f) == 3);
+    long pos = ftell(f);
+    CHECK(fgetc(f) == 'b' && ungetc('B', f) == 'B' && fgetc(f) == 'B' && fgetc(f) == 'c' && fgetc(f) == '\n');
+    CHECK(fseek(f, pos, SEEK_SET) == 0 && fgets(line, sizeof line, f) && !strcmp(line, "bc\n") && ftell(f) == 7);
+    fpos_t fp;
+    CHECK(fgetpos(f, &fp) == 0 && fp == 7 && fgets(line, sizeof line, f) && !strcmp(line, "7\n"));
+    CHECK(fgetc(f) == EOF && feof(f) && !ferror(f));
+    CHECK(fsetpos(f, &fp) == 0 && !feof(f) && fgetc(f) == '7');
+    fclose(f);
+    /* binary mode keeps the bytes */
+    f = fopen("tm.txt", "rb");
+    CHECK(f && fread(line, 1, sizeof line, f) == 10 && !memcmp(line, "a\r\nbc\r\n7\r\n", 10));
+    fclose(f);
+    /* Ctrl-Z ends text input; a lone CR stays; CR CR LF is CR LF */
+    put_bytes("tm.txt", "x\ry\r\r\nz\x1a" "after", 13);
+    f = fopen("tm.txt", "rt");
+    CHECK(f && fread(line, 1, sizeof line, f) == 6 && !memcmp(line, "x\ry\r\nz", 6) && feof(f));
+    fclose(f);
+    f = fopen("tm.txt", "rb");
+    CHECK(f && fread(line, 1, sizeof line, f) == 13);
+    fclose(f);
+    /* the descriptor functions: _O_TEXT translates in _write and _read, _setmode switches */
+    int fd = _open("tm.txt", _O_CREAT | _O_TRUNC | _O_RDWR | _O_TEXT, _S_IREAD | _S_IWRITE);
+    CHECK(fd >= 0 && _write(fd, "1\n2\n", 4) == 4 && _tell(fd) == 6);
+    CHECK(_lseek(fd, 0, SEEK_SET) == 0 && _read(fd, line, sizeof line) == 4 && !memcmp(line, "1\n2\n", 4));
+    CHECK(_setmode(fd, _O_BINARY) == _O_TEXT && _lseek(fd, 0, SEEK_SET) == 0 && _read(fd, line, sizeof line) == 6 && !memcmp(line, "1\r\n2\r\n", 6));
+    CHECK(_setmode(fd, _O_TEXT) == _O_BINARY && _setmode(fd, _O_U16TEXT) == _O_TEXT && _setmode(fd, _O_TEXT) == _O_WTEXT);
+    errno = 0;
+    CHECK(_setmode(fd, 0x1234) == -1 && errno == EINVAL);                                  /* not a mode */
+    errno = 0;
+    CHECK(_setmode(fd, _O_TEXT | _O_BINARY) == -1 && errno == EINVAL);
+    CHECK(_setmode(fd, _O_U16TEXT) == _O_TEXT);
+    errno = 0;
+    CHECK(_write(fd, "abc", 3) == -1 && errno == EINVAL);                                  /* UTF-16 text needs whole characters */
+    errno = 0;
+    CHECK(_read(fd, line, 3) == -1 && errno == EINVAL);
+    _close(fd);
+    errno = 0;
+    CHECK(_setmode(fd, _O_TEXT) == -1 && errno == EBADF);                                  /* closed */
+    errno = 0;
+    CHECK(_setmode(-1, _O_TEXT) == -1 && errno == EBADF);
+    /* a "\r\n" split by the read size is still one "\n" */
+    put_bytes("tm.txt", "ab\r\ncd", 6);
+    fd = _open("tm.txt", _O_RDONLY | _O_TEXT);
+    CHECK(fd >= 0 && _read(fd, line, 3) == 2 && !memcmp(line, "ab", 2) && _read(fd, line, 3) == 3 && !memcmp(line, "\ncd", 3));
+    CHECK(_read(fd, line, 3) == 0 && _eof(fd) == 1);
+    _close(fd);
+
+    /* _fmode: the default mode of new descriptors and streams */
+    int mode = -1;
+    CHECK(_get_fmode(&mode) == 0 && mode == 0);
+    CHECK(_set_fmode(_O_BINARY) == 0 && _get_fmode(&mode) == 0 && mode == _O_BINARY);
+    f = fopen("tm.txt", "w");
+    CHECK(f && fputs("q\n", f) >= 0);
+    fclose(f);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 2 && !memcmp(b, "q\n", 2));
+    CHECK(_set_fmode(_O_TEXT) == 0);
+    errno = 0;
+    CHECK(_set_fmode(0x1234) == EINVAL && errno == EINVAL && _get_fmode(&mode) == 0 && mode == _O_TEXT);
+    CHECK(_get_fmode(NULL) == EINVAL);
+
+    /* ccs=UTF-8: a BOM, UTF-16 in the program, UTF-8 + CRLF in the file */
+    f = fopen("tm.txt", "w, ccs=UTF-8");
+    CHECK(f && fputws(L"\x00e9t\x00e9\n", f) >= 0 && fputwc(0x20ac, f) == 0x20ac);
+    fclose(f);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 13 && !memcmp(b, "\xef\xbb\xbf\xc3\xa9t\xc3\xa9\r\n\xe2\x82\xac", 13));
+    f = fopen("tm.txt", "r, ccs=UTF-8");
+    CHECK(f && fgetws(wl, 32, f) && !wcscmp(wl, L"\x00e9t\x00e9\n") && fgetwc(f) == 0x20ac && fgetwc(f) == WEOF);
+    fclose(f);
+    /* ccs=UNICODE reads the BOM: this file is UTF-8 */
+    f = fopen("tm.txt", "r, ccs=UNICODE");
+    CHECK(f && fgetwc(f) == 0xe9);
+    fclose(f);
+    /* ccs=UTF-16LE: BOM FF FE, CRLF as UTF-16 */
+    f = fopen("tm.txt", "w, ccs=UTF-16LE");
+    CHECK(f && fwprintf(f, L"%ls\n", L"h\x20ac") == 3);
+    fclose(f);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 10 && !memcmp(b, "\xff\xfeh\0\xac\x20\r\0\n\0", 10));
+    f = fopen("tm.txt", "r, ccs=UNICODE");
+    CHECK(f && fgetws(wl, 32, f) && !wcscmp(wl, L"h\x20ac\n"));
+    fclose(f);
+    /* appending to an existing UTF-16 file writes no second BOM */
+    f = fopen("tm.txt", "a, ccs=UTF-16LE");
+    CHECK(f && fputwc('!', f) == '!');
+    fclose(f);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 12 && !memcmp(b + 10, "!\0", 2));
+    errno = 0;
+    CHECK(fopen("tm.txt", "r, ccs=latin1") == NULL && errno == EINVAL);                    /* unknown encoding */
+    errno = 0;
+    CHECK(fopen("tm.txt", "r, xyz=UTF-8") == NULL && errno == EINVAL);
+    errno = 0;
+    CHECK(fopen("tm.txt", "q") == NULL && errno == EINVAL);                                 /* no r/w/a */
+    errno = 0;
+    CHECK(fopen("tm.txt", NULL) == NULL && errno == EINVAL);
+    errno = 0;
+    CHECK(fopen(NULL, "r") == NULL && errno == EINVAL);
+
+    /* wide output to a binary stream is raw UTF-16, to an ANSI text stream multibyte (UTF-8 here) */
+    f = fopen("tm.txt", "wb");
+    CHECK(f && fputws(L"A\n", f) >= 0);
+    fclose(f);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 4 && !memcmp(b, "A\0\n\0", 4));
+    f = fopen("tm.txt", "wt");
+    CHECK(f && fwprintf(f, L"\x00fc\n") == 2);
+    fclose(f);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 4 && !memcmp(b, "\xc3\xbc\r\n", 4));
+
+    /* _O_APPEND: every write goes to the end */
+    put_bytes("tm.txt", "12", 2);
+    fd = _open("tm.txt", _O_WRONLY | _O_APPEND | _O_BINARY);
+    CHECK(fd >= 0 && _lseek(fd, 0, SEEK_SET) == 0 && _write(fd, "3", 1) == 1 && _tell(fd) == 3);
+    _close(fd);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 3 && !memcmp(b, "123", 3));
+    f = fopen("tm.txt", "a+");
+    CHECK(f && fgetc(f) == '1' && fseek(f, 0, SEEK_CUR) == 0 && fputs("\n", f) >= 0 && fflush(f) == 0);   /* reading to writing needs a seek */
+    fclose(f);
+    CHECK(file_bytes("tm.txt", b, sizeof b) == 5 && !memcmp(b, "123\r\n", 5));
+
+    /* printf on a text descriptor (the standard streams are text) */
+    int fds[2], saved = _dup(1);
+    CHECK(_pipe(fds, 256, _O_BINARY) == 0 && saved >= 0);
+    fflush(stdout);
+    CHECK(_dup2(fds[1], 1) == 0 && _setmode(1, _O_TEXT) == _O_BINARY);
+    printf("hi\n");
+    fflush(stdout);
+    CHECK(_dup2(saved, 1) == 0);
+    _close(saved); _close(fds[1]);
+    CHECK(_read(fds[0], line, sizeof line) == 4 && !memcmp(line, "hi\r\n", 4));
+    CHECK(_read(fds[0], line, sizeof line) == 0);                                           /* writer closed: EOF */
+    _close(fds[0]);
+    /* a text-mode pipe: "\r" at the end of one read looks at the next byte, which a pipe keeps for later */
+    CHECK(_pipe(fds, 256, _O_TEXT) == 0);
+    CHECK(_write(fds[1], "x\n", 2) == 2);
+    CHECK(_read(fds[0], line, 8) == 2 && !memcmp(line, "x\n", 2));
+    {
+        HANDLE w = (HANDLE)_get_osfhandle(fds[1]);
+        DWORD done;
+        CHECK(WriteFile(w, "a\rbc\r\nd", 7, &done, NULL) && done == 7);
+    }
+    CHECK(_read(fds[0], line, 2) == 2 && !memcmp(line, "a\r", 2));                       /* "b" waits in the lookahead */
+    CHECK(_read(fds[0], line, 3) == 3 && !memcmp(line, "bc\n", 3));                      /* "\r" + "\n" across the boundary */
+    CHECK(_read(fds[0], line, 8) == 1 && line[0] == 'd');
+    _close(fds[0]); _close(fds[1]);
+    errno = 0;
+    CHECK(_pipe(NULL, 256, _O_BINARY) == -1 && errno == EINVAL);
+
+    /* misuse of the descriptor functions */
+    char c;
+    errno = 0;
+    CHECK(_read(-1, &c, 1) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(_write(12345, "x", 1) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(_close(-5) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(_lseek(-1, 0, SEEK_SET) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(_get_osfhandle(-3) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(_dup2(0, -1) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(_dup(-1) == -1 && errno == EBADF);
+    fd = _open("tm.txt", _O_RDONLY | _O_BINARY);
+    errno = 0;
+    CHECK(fd >= 0 && _lseek(fd, 0, 7) == -1 && errno == EINVAL);                            /* not a whence */
+    errno = 0;
+    CHECK(_write(fd, "x", 1) == -1 && errno == EBADF);                                     /* opened for reading */
+    errno = 0;
+    CHECK(_read(fd, NULL, 4) == -1 && errno == EINVAL);
+    CHECK(_read(fd, line, 0) == 0);
+    errno = 0;
+    CHECK(_read(fd, line, 0x80000000u) == -1 && errno == EINVAL);                         /* more than INT_MAX */
+    CHECK(_dup2(fd, fd) == 0 && _tell(fd) == 0);                                           /* onto itself: nothing happens */
+    errno = 0;
+    CHECK(_chsize_s(fd, -1) == EINVAL);
+    CHECK(_close(fd) == 0);
+    errno = 0;
+    CHECK(_close(fd) == -1 && errno == EBADF);                                              /* twice */
+    int fd2 = 77;
+    errno = 0;
+    CHECK(_sopen_s(&fd2, "tm.txt", _O_RDONLY, 0x1234, 0) == EINVAL && fd2 == -1);           /* not a share mode */
+    CHECK(_sopen_s(NULL, "tm.txt", _O_RDONLY, _SH_DENYNO, 0) == EINVAL);
+    errno = 0;
+    CHECK(_sopen_s(&fd2, "tm.txt", _O_CREAT | _O_RDWR, _SH_DENYNO, 0x7777) == EINVAL);       /* the secure form checks the permissions */
+    errno = 0;
+    CHECK(_open("no_such_dir\\x", _O_RDONLY) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(_open("tm.txt", _O_CREAT | _O_EXCL | _O_RDWR, _S_IREAD | _S_IWRITE) == -1 && errno == EEXIST);
+    /* _open_osfhandle takes the handle; _close closes it */
+    HANDLE h = CreateFileA("tm.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    fd = _open_osfhandle((intptr_t)h, _O_RDONLY);
+    CHECK(fd >= 0 && (HANDLE)_get_osfhandle(fd) == h && _close(fd) == 0);
+    DWORD hflags;
+    CHECK(!GetHandleInformation(h, &hflags));
+    errno = 0;
+    CHECK(_open_osfhandle((intptr_t)h, _O_RDONLY) == -1 && errno == EBADF);                 /* closed handle */
+    /* the lowest free number is reused */
+    int a1 = _open("tm.txt", _O_RDONLY), a2 = _open("tm.txt", _O_RDONLY);
+    CHECK(a1 >= 3 && a2 == a1 + 1 && _close(a1) == 0 && _open("tm.txt", _O_RDONLY) == a1);
+    _close(a1); _close(a2);
+    /* __pioinfo is msvcrt.dll's table: handle and text flag of each descriptor */
+    MSIOINFO **pio = (MSIOINFO **)crt("__pioinfo");
+    fd = _open("tm.txt", _O_RDONLY | _O_TEXT);
+    if (pio && fd >= 0) {
+        MSIOINFO *io = &pio[fd / 32][fd % 32];
+        CHECK(io->handle == (HANDLE)_get_osfhandle(fd) && io->wxflag == 0x81);
+        _setmode(fd, _O_BINARY);
+        CHECK(io->wxflag == 0x01);
+        _close(fd);
+        CHECK(io->handle == INVALID_HANDLE_VALUE && io->wxflag == 0);
+    }
+
+    /* the old msvcrt getc/putc macros: _cnt/_ptr with _filbuf/_flsbuf */
+    MSFILE *iob = (MSFILE *)crt("_iob");
+    MSFILE *(*ms_fopen)(const char *, const char *) = crt("fopen");
+    int (*ms_fclose)(MSFILE *) = crt("fclose");
+    int (*ms_filbuf)(MSFILE *) = crt("_filbuf");
+    int (*ms_flsbuf)(int, MSFILE *) = crt("_flsbuf");
+    MSFILE *(*iob_func)(void) = crt("__iob_func");
+    if (iob && ms_fopen && ms_fclose && ms_filbuf && ms_flsbuf && iob_func) {
+        CHECK(iob_func() == iob && iob[1]._file == 1 && (iob[1]._flag & 2 /* _IOWRT */) && (iob[0]._flag & 1 /* _IOREAD */));
+        MSFILE *m = ms_fopen("tm.txt", "w");
+        CHECK(m && m->_file >= 3 && (m->_flag & 2));
+        const char *s = "ab\n";
+        for (; *s; s++) { if (--m->_cnt >= 0) *m->_ptr++ = *s; else ms_flsbuf(*s, m); }   /* putc as the old header expands it */
+        CHECK(m->_base && m->_ptr - m->_base == 3 && m->_bufsiz == 4096);
+        CHECK(ms_fclose(m) == 0 && m->_flag == 0);
+        CHECK(ms_fclose(m) == EOF);                                                         /* closed: the slot is still memory */
+        m = ms_fopen("tm.txt", "r");
+        int got[4], k = 0, ch;
+        while (k < 4 && (ch = (--m->_cnt >= 0 ? 0xff & *m->_ptr++ : ms_filbuf(m))) != EOF) got[k++] = ch;
+        CHECK(k == 3 && got[0] == 'a' && got[1] == 'b' && got[2] == '\n' && (m->_flag & 0x10 /* _IOEOF */));
+        ms_fclose(m);
+        /* msvcrt.dll ignores "x"; the UCRT's fopen refuses an existing file */
+        MSFILE *mx = ms_fopen("tm.txt", "wx");
+        CHECK(mx != NULL);
+        if (mx) ms_fclose(mx);
+        errno = 0;
+        CHECK(fopen("tm.txt", "wx") == NULL && errno == EEXIST);
+        errno = 0;
+        CHECK(fopen("tm.txt", "ax") == NULL && errno == EINVAL);                            /* "x" needs "w" */
+    }
+
+    /* misuse of the stream functions */
+    errno = 0;
+    CHECK(fgetc(NULL) == EOF && errno == EINVAL);
+    errno = 0;
+    CHECK(fputc('a', NULL) == EOF && errno == EINVAL);
+    errno = 0;
+    CHECK(fwrite("a", 1, 1, NULL) == 0 && errno == EINVAL);
+    errno = 0;
+    CHECK(fread(line, 1, 1, NULL) == 0 && errno == EINVAL);
+    errno = 0;
+    CHECK(fclose(NULL) == EOF && errno == EINVAL);
+    errno = 0;
+    CHECK(ftell(NULL) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(fseek(NULL, 0, SEEK_SET) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(_fileno(NULL) == -1 && errno == EINVAL);
+    f = fopen("tm.txt", "r+");
+    errno = 0;
+    CHECK(f && fseek(f, 0, 9) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(setvbuf(f, NULL, 0x1234, 512) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(setvbuf(f, NULL, _IOFBF, 1) == -1 && errno == EINVAL);                            /* too small */
+    errno = 0;
+    CHECK(fgets(line, 0, f) == NULL && errno == EINVAL);
+    CHECK(fwrite("x", 0, 5, f) == 0 && fread(line, 5, 0, f) == 0);                          /* nothing to do */
+    CHECK(ungetc(EOF, f) == EOF);
+    char small[4];
+    fclose(f);
+    put_bytes("tm.txt", "0123456789", 10);
+    f = fopen("tm.txt", "rb");
+    errno = 0;
+    CHECK(fread_s(small, sizeof small, 1, 10, f) == 0 && errno == ERANGE);                  /* the destination is too small */
+    fclose(f);
+    errno = 0;
+    CHECK(_fdopen(-1, "r") == NULL && errno == EBADF);
+    /* tmpfile: binary update, gone after fclose */
+    f = tmpfile();
+    CHECK(f && fputs("t\n", f) >= 0 && fseek(f, 0, SEEK_SET) == 0 && fread(line, 1, 8, f) == 2 && !memcmp(line, "t\n", 2));
+    if (f) fclose(f);
+    CHECK(_rmtmp() == 0);
+    /* _getw/_putw: an int's bytes */
+    f = fopen("tm.txt", "w+b");
+    CHECK(f && _putw(0x12345678, f) == 0x12345678 && fseek(f, 0, SEEK_SET) == 0 && _getw(f) == 0x12345678 && _getw(f) == EOF && feof(f));
+    fclose(f);
+    /* two threads on one stream: the stream lock keeps every character */
+    shared_stream = fopen("tm.txt", "wb");
+    HANDLE t1 = CreateThread(NULL, 0, stream_writer, (void *)(INT_PTR)'x', 0, NULL);
+    HANDLE t2 = CreateThread(NULL, 0, stream_writer, (void *)(INT_PTR)'y', 0, NULL);
+    WaitForSingleObject(t1, INFINITE); WaitForSingleObject(t2, INFINITE);
+    CloseHandle(t1); CloseHandle(t2);
+    CHECK(ftell(shared_stream) == 40000);
+    fclose(shared_stream);
+    struct _stat64 st;
+    CHECK(_stat64("tm.txt", &st) == 0 && st.st_size == 40000);
+    /* _fstat on a pipe and a file */
+    CHECK(_pipe(fds, 256, _O_BINARY) == 0 && _write(fds[1], "abc", 3) == 3);
+    CHECK(_fstat64(fds[0], &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFIFO && st.st_size == 3);
+    _close(fds[0]); _close(fds[1]);
+    fd = _open("tm.txt", _O_RDONLY);
+    CHECK(_fstat64(fd, &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFREG && st.st_size == 40000);
+    CHECK(_filelengthi64(fd) == 40000 && _filelength(fd) == 40000 && _tell(fd) == 0);
+    _close(fd);
+    errno = 0;
+    CHECK(_fstat64(fd, &st) == -1 && errno == EBADF);
+    remove("tm.txt");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
+        errno = 0;
+        int r = _write(atoi(argv[2]), "Success", 7);
+        return r == 7 ? 0 : errno;
+    }
+    if (argc == 2 && !strcmp(argv[1], "lockorder")) return lockorder_child();
     /* ---- sscanf / swscanf / fscanf (UCRT __stdio_common_*) ---- */
     {
         int a = 0, b = 0, c = 0, n = -1; double d = 0; char s[16] = "", set[16] = "", ch[4] = "";
@@ -524,6 +1127,9 @@ int main(void)
     test_locale();
 
     test_c99();
+    test_textmode();
+    test_inherit(argv[0]);
+    test_io_review(argv[0]);
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }

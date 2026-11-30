@@ -824,19 +824,13 @@ static CDECL uintptr_t tt__beginthread(void (WINAPI *fn)(void *), unsigned stack
 static CDECL void tt__endthread(void) { tt__endthreadex(0); }
 static CDECL void tt__assert(const char *m, const char *f, unsigned l) { tt_log("assertion failed: %s (%s:%u)\n", m, f, l); tt_exit_process(3); }
 static CDECL void tt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { char *a = tt_w2u(m, -1), *b = tt_w2u(f, -1); tt__assert(a, b, l); }
-static CDECL int64_t tt__filelengthi64(int fd) { struct stat st; return fstat(fd, &st) ? -1 : st.st_size; }
-static CDECL LONG tt__filelength(int fd) { return (LONG)tt__filelengthi64(fd); }
 extern void *tt_builtin_lookup(const char *, const char *);
-static CDECL WCHAR tt_getwc(void *f) { WCHAR (CDECL *g)(void *) = ((WCHAR (CDECL *)(void*))tt_builtin_lookup("msvcrt", "fgetwc")); return g(f); }
-static CDECL WCHAR tt_putwc(WCHAR c, void *f) { int (CDECL *p)(WCHAR, void *) = ((int (CDECL *)(WCHAR, void*))tt_builtin_lookup("msvcrt", "fputwc")); return (WCHAR)p(c, f); }
-static CDECL WCHAR tt_ungetwc(WCHAR c, void *f) { int (CDECL *u)(int, void *) = ((int (CDECL *)(int, void*))tt_builtin_lookup("msvcrt", "ungetc")); return u(c, f) < 0 ? 0xFFFF : c; }
 
 TT_EXPORTS("kernel32", k32extra,
     TT_X(DeviceIoControl), TT_X(GetThreadContext), TT_X(SetThreadContext), TT_X(OpenProcess), TT_X(ProcessIdToSessionId),
     TT_X(AllocateLocallyUniqueId))
 TT_EXPORTS("msvcrt", crtextra,
-    TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread), TT_X(_assert), TT_X(_wassert), TT_X(_filelengthi64),
-    TT_X(_filelength), TT_X(getwc), TT_X(putwc), TT_X(ungetwc))
+    TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread), TT_X(_assert), TT_X(_wassert))
 
 /* ---- ProgIDs: HKCR\<ProgID>\CLSID first (native COM servers), then the builtin classes ---- */
 struct progid_entry { const char *progid; const GUID *clsid; progid_entry *next; };

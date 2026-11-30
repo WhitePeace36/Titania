@@ -1,10 +1,10 @@
 /*
  * C runtime functions real programs import that Titania's msvcrt group lacked (gen/import_census.py):
- * the _l locale variants (Titania's CRT locale is "C"), _sopen/_wsopen(_s), _creat/_tell/_eof,
+ * the _l locale variants (Titania's CRT locale is "C"),
  * _stat/_wstat/_stati64/_fstat32 in MSVC's exact layouts per architecture, _ftime*, difftime,
  * localtime_s, _ctime32, _strdate/_strtime, _tempnam/tmpnam, _wsplitpath/_wmakepath_s, wide integer
  * formatting, wcrtomb_s/mbstowcs_s, _mbstrlen and the MBCS queries (the ANSI code page is UTF-8, which
- * is not a DBCS page), _locking (byte-range locks through LockFile), _kbhit/_getch on the terminal,
+ * is not a DBCS page), _kbhit/_getch on the terminal,
  * _lfind/_lsearch, _swab, _wutime64/_utime64, _XcptFilter (the CRT's signal() table for exceptions),
  * type_info's destructor and _adjust_fdiv.
  */
@@ -40,32 +40,6 @@ static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, 
 static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *loc) { CRT(_wcstod_l, double (CDECL *)(const WCHAR *, WCHAR **, void *)); return _wcstod_l_(s, e, loc); }   /* long double is double */
 
 /* ================================================================== files */
-static CDECL int tt__sopen(const char *p, int oflag, int share, int pmode) { (void)share; CRT(_open, int (CDECL *)(const char *, int, int)); return _open_(p, oflag, pmode); }
-static CDECL int tt__wsopen(const WCHAR *p, int oflag, int share, int pmode) { (void)share; CRT(_wopen, int (CDECL *)(const WCHAR *, int, int)); return _wopen_(p, oflag, pmode); }
-static CDECL int tt__sopen_s(int *fh, const char *p, int oflag, int share, int pmode)
-{
-    if (!fh || !p) return fail(EINVAL_);
-    *fh = tt__sopen(p, oflag, share, pmode);
-    return *fh < 0 ? *crt_errno() : 0;
-}
-static CDECL int tt__wsopen_s(int *fh, const WCHAR *p, int oflag, int share, int pmode)
-{
-    if (!fh || !p) return fail(EINVAL_);
-    *fh = tt__wsopen(p, oflag, share, pmode);
-    return *fh < 0 ? *crt_errno() : 0;
-}
-static CDECL int tt__creat(const char *p, int pmode) { return tt__sopen(p, 0x0100 /* _O_CREAT */ | 0x0200 /* _O_TRUNC */ | 0x0001 /* _O_WRONLY */, 0, pmode); }
-static CDECL int64_t tt__telli64(int fd) { CRT(_lseeki64, int64_t (CDECL *)(int, int64_t, int)); return _lseeki64_(fd, 0, 1); }
-static CDECL long tt__tell(int fd) { int64_t p = tt__telli64(fd); return p > 0x7FFFFFFF ? (fail(EINVAL_), -1L) : (long)p; }
-static CDECL int tt__eof(int fd)
-{
-    CRT(_lseeki64, int64_t (CDECL *)(int, int64_t, int));
-    int64_t cur = _lseeki64_(fd, 0, 1);
-    if (cur < 0) return -1;
-    int64_t end = _lseeki64_(fd, 0, 2);
-    _lseeki64_(fd, cur, 0);
-    return end < 0 ? -1 : cur >= end;
-}
 static CDECL int tt__wunlink(const WCHAR *p) { if (!p) return fail(EINVAL_), -1; CRT(_unlink, int (CDECL *)(const char *)); return _unlink_(u8(p).c_str()); }
 
 /* MSVC's stat layouts (64-bit fields 8-aligned on both architectures) */
@@ -117,26 +91,6 @@ static CDECL int tt__fstat(int fd, void *o)
     return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, (ms_stat32 *)o, false);
 }
 
-/* _locking: byte-range locks from the current position, through LockFile */
-static CDECL int tt__locking(int fd, int mode, long n)
-{
-    CRT(_get_osfhandle, intptr_t (CDECL *)(int));
-    intptr_t h = _get_osfhandle_(fd);
-    if (h == -1 || n < 0) return fail(h == -1 ? EBADF_ : EINVAL_), -1;
-    int64_t pos = tt__telli64(fd);
-    if (pos < 0) return -1;
-    DWORD lo = (DWORD)pos, hi = (DWORD)((uint64_t)pos >> 32);
-    auto lock = k32<BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, DWORD)>("LockFile");
-    auto unlock = k32<BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, DWORD)>("UnlockFile");
-    switch (mode) {
-    case 0: return unlock((HANDLE)h, lo, hi, (DWORD)n, 0) ? 0 : (fail(EACCES_), -1);                 /* _LK_UNLCK */
-    case 2: case 4: return lock((HANDLE)h, lo, hi, (DWORD)n, 0) ? 0 : (fail(EACCES_), -1);           /* _LK_NBLCK, _LK_NBRLCK */
-    case 1: case 3:                                                                                   /* _LK_LOCK, _LK_RLCK: 10 tries a second apart */
-        for (int i = 0; i < 10; i++) { if (lock((HANDLE)h, lo, hi, (DWORD)n, 0)) return 0; if (i < 9) sleep(1); }
-        return fail(EDEADLOCK_), -1;
-    }
-    return fail(EINVAL_), -1;
-}
 struct utimbuf64_ { I64 actime; I64 modtime; };
 static CDECL int tt__utime64(const char *p, const utimbuf64_ *t)
 {
@@ -154,13 +108,8 @@ static CDECL int tt__wutime64(const WCHAR *p, const utimbuf64_ *t) { if (!p) ret
 struct utimbuf32_ { int32_t actime, modtime; };
 static CDECL int tt__utime32(const char *p, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return tt__utime64(p, t ? &b : nullptr); }
 static CDECL int tt__wutime32(const WCHAR *p, const utimbuf32_ *t) { if (!p) return fail(EINVAL_), -1; return tt__utime32(u8(p).c_str(), t); }
-static CDECL int tt__futime64(int fd, const utimbuf64_ *t)
-{
-    struct timespec ts[2];
-    if (t) { ts[0] = { (time_t)t->actime, 0 }; ts[1] = { (time_t)t->modtime, 0 }; }
-    if (fd < 0 || futimens(fd, t ? ts : nullptr)) return fail(errno == EBADF || fd < 0 ? EBADF_ : EINVAL_), -1;
-    return 0;
-}
+extern "C" int tt_crt_futime(int fd, int64_t atime, int64_t mtime, bool now);   /* msvcrt_io.cpp */
+static CDECL int tt__futime64(int fd, const utimbuf64_ *t) { return tt_crt_futime(fd, t ? t->actime : 0, t ? t->modtime : 0, !t); }
 static CDECL int tt__futime32(int fd, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return tt__futime64(fd, t ? &b : nullptr); }
 
 /* ================================================================== paths */
@@ -435,11 +384,6 @@ static CDECL WCHAR *tt__wcserror(int e)
     buf[127] = 0;
     return buf;
 }
-static CDECL void tt__wperror(const WCHAR *msg)
-{
-    CRT(perror, void (CDECL *)(const char *));
-    perror_(msg ? u8(msg).c_str() : nullptr);
-}
 static CDECL void tt__swab(const char *src, char *dst, int n)
 {
     if (!src || !dst || n < 0) { fail(EINVAL_); return; }
@@ -570,12 +514,11 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswalpha_l), TT_X(_iswcntrl_l), TT_X(_iswdigit_l), TT_X(_iswlower_l), TT_X(_iswprint_l), TT_X(_iswpunct_l), TT_X(_iswspace_l),
     TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), TT_X(_isctype_l),
     TT_X(isctype), TT_X(_wcstold_l),
-    TT_X(_sopen), TT_X(_wsopen), TT_X(_sopen_s), TT_X(_wsopen_s), TT_X(_creat), TT_X(_telli64), TT_X(_tell),
-    TT_X(_eof), TT_X(_wunlink), TT_X(_stat32), TT_X(_wstat32), TT_X(_stat32i64), TT_X(_wstat32i64), TT_X(_stat64i32), TT_X(_wstat64i32),
+    TT_X(_wunlink), TT_X(_stat32), TT_X(_wstat32), TT_X(_stat32i64), TT_X(_wstat32i64), TT_X(_stat64i32), TT_X(_wstat64i32),
     /* msvcrt.dll's names: x64 _stat = _stat64i32, _stati64 = _stat64; x86 _stat = _stat32, _stati64 = _stat32i64 */
     { "_stat", TT_64 ? (void *)tt__stat64i32 : (void *)tt__stat32 }, { "_wstat", TT_64 ? (void *)tt__wstat64i32 : (void *)tt__wstat32 },
     { "_stati64", TT_64 ? (void *)tt__stat64 : (void *)tt__stat32i64 }, { "_wstati64", TT_64 ? (void *)tt__wstat64 : (void *)tt__wstat32i64 },
-    TT_X(_fstat32), TT_X(_fstat), TT_X(_locking), TT_X(_utime64), TT_X(_utime32), TT_X(_wutime32), TT_X(_futime64), TT_X(_futime32),
+    TT_X(_fstat32), TT_X(_fstat), TT_X(_utime64), TT_X(_utime32), TT_X(_wutime32), TT_X(_futime64), TT_X(_futime32),
     { "_utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
     { "_futime", TT_64 ? (void *)tt__futime64 : (void *)tt__futime32 },
     TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
@@ -585,7 +528,7 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     { "difftime", TT_64 ? (void *)tt__difftime64 : (void *)tt__difftime32 }, TT_X(_localtime64_s), TT_X(_localtime32_s),
     { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_strdate), TT_X(_strtime),
     TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_X(_wstrdate_s), TT_X(_wstrtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
-    TT_X(_wcsrev), TT_X(_wcserror), TT_X(_wperror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen), TT_X(_mbslen),
+    TT_X(_wcsrev), TT_X(_wcserror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen), TT_X(_mbslen),
     TT_X(_mbscmp), TT_X(_ismbblead), TT_X(isleadbyte), TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
    
     { "_adjust_fdiv", (void *)&adjust_fdiv })

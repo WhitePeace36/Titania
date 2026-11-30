@@ -1,0 +1,2166 @@
+/*
+ * The C runtime's low-level I/O and its streams, as msvcrt.dll and the UCRT implement them.
+ *
+ *  - A descriptor indexes __pioinfo (msvcrt.dll's ioinfo layout, which old programs and runtimes read
+ *    directly) and owns a Windows handle; all I/O goes through ReadFile/WriteFile, so descriptors work
+ *    on files, pipes, consoles and anything _open_osfhandle is given, and numbers are the lowest free.
+ *  - Text mode (the default, _fmode) turns "\r\n" into "\n" on reading and "\n" into "\r\n" on writing,
+ *    and a Ctrl-Z ends the input. _O_U16TEXT/_O_U8TEXT/_O_WTEXT (fopen ",ccs=") read and write UTF-16
+ *    in the program, UTF-16LE or UTF-8 in the file, and write or skip the byte order mark.
+ *  - FILE is msvcrt's struct with the CRT's own buffer, so the old getc/putc macros (_cnt, _ptr,
+ *    _filbuf, _flsbuf) and programs that look at _flag/_file work as on Windows; streams past the 20 in
+ *    _iob are followed by a CRITICAL_SECTION (msvcrt's _FILEX, which mingw's _lock_file enters).
+ * errno is the host's thread-local errno (see msvcrt.cpp): kernel32 calls here keep it, and only the
+ * CRT's own Windows error numbers are stored.
+ */
+#include "titania.h"
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <string.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include <vector>
+
+/* ------------------------------------------------------------------ constants */
+namespace {
+constexpr int O_WRONLY_ = 1, O_RDWR_ = 2, O_APPEND_ = 0x8, O_RANDOM_ = 0x10, O_SEQUENTIAL_ = 0x20, O_TEMPORARY_ = 0x40,
+              O_NOINHERIT_ = 0x80, O_CREAT_ = 0x100, O_TRUNC_ = 0x200, O_EXCL_ = 0x400, O_SHORT_LIVED_ = 0x1000,
+              O_TEXT_ = 0x4000, O_BINARY_ = 0x8000, O_WTEXT_ = 0x10000, O_U16TEXT_ = 0x20000, O_U8TEXT_ = 0x40000;
+constexpr int SH_DENYRW_ = 0x10, SH_DENYWR_ = 0x20, SH_DENYRD_ = 0x30, SH_DENYNO_ = 0x40, SH_SECURE_ = 0x80;
+constexpr int S_IREAD_ = 0x100, S_IWRITE_ = 0x80;
+/* Windows errno values (some differ from Linux) */
+constexpr int ENOENT_ = 2, EIO_ = 5, E2BIG_ = 7, ENOEXEC_ = 8, EBADF_ = 9, ECHILD_ = 10, EAGAIN_ = 11, ENOMEM_ = 12, EACCES_ = 13,
+              EBUSY_ = 16, EEXIST_ = 17, EXDEV_ = 18, EINVAL_ = 22, ENFILE_ = 23, EMFILE_ = 24, ENOSPC_ = 28, EPIPE_ = 32,
+              ERANGE_ = 34, EDEADLOCK_ = 36, ENOTEMPTY_ = 41;
+/* ioinfo.wxflag */
+constexpr uint8_t WX_OPEN = 0x01, WX_ATEOF = 0x02, WX_READNL = 0x04, WX_PIPE = 0x08, WX_DONTINHERIT = 0x10, WX_APPEND = 0x20,
+                  WX_TTY = 0x40, WX_TEXT = 0x80;
+/* ioinfo.exflag (msvcrt.dll keeps the Unicode text mode here) */
+constexpr int EF_UTF8 = 0x01, EF_UTF16 = 0x02, EF_CRIT_INIT = 0x04, EF_UNK_UNICODE = 0x08;
+/* Titania's own: lookahead[0..1] hold a UTF-16 character (which may begin with the '\n' that otherwise
+ * means "empty"), or the low surrogate of a character _read returned the first half of */
+constexpr int EF_LA_U16 = 0x10, EF_LOW_SURR = 0x20;
+/* FILE._flag */
+constexpr int IOREAD = 0x1, IOWRT = 0x2, IONBF = 0x4, IOMYBUF = 0x8, IOEOF = 0x10, IOERR = 0x20, IOSTRG = 0x40, IORW = 0x80,
+              IOUSERBUF = 0x100, IOCOMMIT = 0x4000;
+constexpr int EOF_ = -1;
+constexpr unsigned short WEOF_ = 0xFFFF;
+constexpr int INTERNAL_BUFSIZ = 4096, STD_BUFSIZ = 512;
+constexpr int IOB_ENTRIES = 20, STREAM_LOCKS = 16, IOB_SCAN_LOCK = 1;
+constexpr int FD_BLOCK = 32, MAX_FILES = 8192, MAX_STREAMS = 8192;
+const HANDLE INVALID_H = (HANDLE)(intptr_t)-1, NO_CONSOLE_H = (HANDLE)(intptr_t)-2;
+constexpr int NO_CONSOLE_FD = -2;
+enum textmode { TM_ANSI, TM_UTF8, TM_UTF16 };
+
+struct cs_t { void *dbg; LONG lock_count, recursion; HANDLE owner, sem; ULONG_PTR spin; };
+struct ioinfo { HANDLE handle; uint8_t wxflag; char lookahead[3]; int exflag; cs_t crit; };
+TT_ASSERT64(sizeof(ioinfo) == 56, "msvcrt.dll ioinfo (x64)");
+static_assert(TT_64 || sizeof(ioinfo) == 36, "msvcrt.dll ioinfo (x86)");
+struct FILEm { char *_ptr; int _cnt; char *_base; int _flag; int _file; int _charbuf; int _bufsiz; char *_tmpfname; };
+TT_ASSERT64(sizeof(FILEm) == 48, "FILE (x64)");
+static_assert(TT_64 || sizeof(FILEm) == 32, "FILE (x86)");
+struct file_crit { FILEm f; cs_t crit; };   /* msvcrt's _FILEX */
+
+/* ------------------------------------------------------------------ kernel32, keeping errno */
+struct SA { DWORD n; void *sd; BOOL inherit; };
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+#define K32(name, ret, args) using name##_t = ret (WINAPI *) args; name##_t name##_p() { static name##_t f; if (!f) f = k32<name##_t>(#name); return f; }
+K32(ReadFile, BOOL, (HANDLE, void *, DWORD, DWORD *, void *))
+K32(WriteFile, BOOL, (HANDLE, const void *, DWORD, DWORD *, void *))
+K32(SetFilePointerEx, BOOL, (HANDLE, int64_t, int64_t *, DWORD))
+K32(GetFileType, DWORD, (HANDLE))
+K32(CloseHandle, BOOL, (HANDLE))
+K32(DuplicateHandle, BOOL, (HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))
+K32(CreateFileW, HANDLE, (const WCHAR *, DWORD, DWORD, SA *, DWORD, DWORD, HANDLE))
+K32(GetLastError, DWORD, (void))
+K32(SetLastError, void, (DWORD))
+K32(FlushFileBuffers, BOOL, (HANDLE))
+K32(SetEndOfFile, BOOL, (HANDLE))
+K32(GetFileSizeEx, BOOL, (HANDLE, int64_t *))
+K32(LockFile, BOOL, (HANDLE, DWORD, DWORD, DWORD, DWORD))
+K32(UnlockFile, BOOL, (HANDLE, DWORD, DWORD, DWORD, DWORD))
+K32(CreatePipe, BOOL, (HANDLE *, HANDLE *, SA *, DWORD))
+K32(GetStdHandle, HANDLE, (DWORD))
+K32(SetStdHandle, BOOL, (DWORD, HANDLE))
+K32(GetConsoleMode, BOOL, (HANDLE, DWORD *))
+K32(WriteConsoleW, BOOL, (HANDLE, const WCHAR *, DWORD, DWORD *, void *))
+K32(GetHandleInformation, BOOL, (HANDLE, DWORD *))
+K32(InitializeCriticalSection, void, (cs_t *))
+K32(EnterCriticalSection, void, (cs_t *))
+K32(LeaveCriticalSection, void, (cs_t *))
+K32(TryEnterCriticalSection, BOOL, (cs_t *))
+K32(SetFileTime, BOOL, (HANDLE, const uint64_t *, const uint64_t *, const uint64_t *))
+K32(PeekNamedPipe, BOOL, (HANDLE, void *, DWORD, DWORD *, DWORD *, DWORD *))
+K32(Sleep, void, (DWORD))
+#undef K32
+struct KeepErrno { int e = errno; ~KeepErrno() { errno = e; } };
+#define KCALL(name, ...) ([&]() { KeepErrno k_; return name##_p()(__VA_ARGS__); }())
+HANDLE cur_process() { return (HANDLE)(intptr_t)-1; }
+
+int crt_lock_n(int n);
+void crt_unlock_n(int n);
+}
+
+extern "C" unsigned long *tt_crt_doserrno(void);   /* msvcrt.cpp */
+extern "C" void tt_crt_invalid_parameter(void);
+extern "C" void tt_crt_lock(int n);
+extern "C" void tt_crt_unlock(int n);
+
+namespace {
+int crt_lock_n(int n) { tt_crt_lock(n); return 0; }
+void crt_unlock_n(int n) { tt_crt_unlock(n); }
+
+/* the CRT's mapping of Windows errors to errno (_dosmaperr) */
+int dos_to_errno(DWORD e)
+{
+    switch (e) {
+    case 2: case 3: case 15: case 18: case 53: case 67: case 161: case 206: return ENOENT_;
+    case 4: return EMFILE_;
+    case 5: case 16: case 33: case 65: case 82: case 83: case 108: case 132: case 158: case 167: return EACCES_;
+    case 6: case 114: case 130: return EBADF_;
+    case 7: case 8: case 9: case 1816: return ENOMEM_;
+    case 10: return E2BIG_;
+    case 11: return ENOEXEC_;
+    case 17: return EXDEV_;
+    case 80: case 183: return EEXIST_;
+    case 89: case 164: case 215: return EAGAIN_;
+    case 109: return EPIPE_;
+    case 112: return ENOSPC_;
+    case 128: case 129: return ECHILD_;
+    case 145: return ENOTEMPTY_;
+    }
+    if (e >= 19 && e <= 36) return EACCES_;
+    if (e >= 188 && e <= 202) return ENOEXEC_;
+    return EINVAL_;
+}
+void set_errno_dos(DWORD e) { *tt_crt_doserrno() = e; errno = dos_to_errno(e); }
+void set_errno_last(void) { set_errno_dos(GetLastError_p()()); }
+int fail(int e) { errno = e; return -1; }
+int fail_pmt(int e) { tt_crt_invalid_parameter(); errno = e; return -1; }
+
+/* ------------------------------------------------------------------ descriptor table */
+ioinfo *block0;   /* descriptors 0-31: on the CRT heap like every block (see ioinfo_static_init) */
+ioinfo badioinfo = { INVALID_H, WX_TEXT, { 0 }, 0, {} };
+pthread_once_t io_once = PTHREAD_ONCE_INIT;
+int crt_fmode_ = 0, crt_commode_ = 0, crt_umask_ = 0;
+int max_streams = 512;
+bool io_ready;
+FILEm iob[IOB_ENTRIES];
+bool ucrt_streams;   /* a UCRT module asked for a standard stream: the UCRT's buffering rules */
+}
+extern "C" { ioinfo *tt_crt_pioinfo[MAX_FILES / FD_BLOCK]; }
+namespace {
+
+ioinfo *new_block(void)
+{
+    ioinfo *b = (ioinfo *)tt_heap_alloc(FD_BLOCK * sizeof(ioinfo), true);
+    if (b) for (int k = 0; k < FD_BLOCK; k++) { b[k].handle = INVALID_H; b[k].lookahead[0] = b[k].lookahead[1] = b[k].lookahead[2] = '\n'; }
+    return b;
+}
+/* Block 0 comes from the CRT heap, as in msvcrt.dll and the UCRT: Python 2.7/3.3/3.4 take the size of
+ * an ioinfo from _msize(__pioinfo[0]) / 32. It exists before tt_crt_inherit_fds runs. */
+__attribute__((constructor)) void ioinfo_static_init(void)
+{
+    block0 = new_block();
+    if (!block0) abort();
+    tt_crt_pioinfo[0] = block0;
+}
+
+textmode get_textmode(const ioinfo *i) { return i->exflag & EF_UTF8 ? TM_UTF8 : i->exflag & EF_UTF16 ? TM_UTF16 : TM_ANSI; }
+void set_textmode(ioinfo *i, textmode m)
+{
+    if (i->exflag & (EF_LA_U16 | EF_LOW_SURR)) i->lookahead[0] = i->lookahead[1] = '\n';   /* a UTF-16 lookahead means nothing in another mode */
+    i->exflag = (i->exflag & (EF_CRIT_INIT | EF_UNK_UNICODE)) | (m == TM_UTF8 ? EF_UTF8 : m == TM_UTF16 ? EF_UTF16 : 0);
+}
+void set_unicode(ioinfo *i, bool u) { if (u) i->exflag |= EF_UNK_UNICODE; else i->exflag &= ~EF_UNK_UNICODE; }
+
+void io_init(void);
+void ensure_init(void) { pthread_once(&io_once, io_init); }
+
+ioinfo *get_ioinfo_nolock(int fd)
+{
+    ensure_init();
+    ioinfo *b = fd >= 0 && fd < MAX_FILES ? __atomic_load_n(&tt_crt_pioinfo[fd / FD_BLOCK], __ATOMIC_ACQUIRE) : nullptr;
+    return b ? b + fd % FD_BLOCK : &badioinfo;
+}
+/* A descriptor's lock is created when it is first used. The mutex guarding that is a leaf lock (nothing is
+ * taken while it is held): with the files lock (IOB_SCAN_LOCK) here, a thread holding a stream lock and
+ * initialising its descriptor would wait for flush_all/_fcloseall, which hold the files lock and wait
+ * for that stream. */
+pthread_mutex_t cs_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+void init_cs(ioinfo *i)
+{
+    if (__atomic_load_n(&i->exflag, __ATOMIC_ACQUIRE) & EF_CRIT_INIT) return;
+    pthread_mutex_lock(&cs_init_mutex);
+    if (!(i->exflag & EF_CRIT_INIT)) { InitializeCriticalSection_p()(&i->crit); __atomic_or_fetch(&i->exflag, EF_CRIT_INIT, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&cs_init_mutex);
+}
+ioinfo *get_ioinfo(int fd)
+{
+    ioinfo *i = get_ioinfo_nolock(fd);
+    if (i == &badioinfo) return i;
+    init_cs(i);
+    EnterCriticalSection_p()(&i->crit);
+    return i;
+}
+void release_ioinfo(ioinfo *i) { if (i != &badioinfo && (i->exflag & EF_CRIT_INIT)) LeaveCriticalSection_p()(&i->crit); }
+struct IoLock {
+    ioinfo *i;
+    explicit IoLock(int fd) : i(get_ioinfo(fd)) {}
+    ~IoLock() { release_ioinfo(i); }
+    IoLock(const IoLock &) = delete;
+    IoLock &operator=(const IoLock &) = delete;
+};
+
+bool alloc_block(int fd)
+{
+    if (fd < 0 || fd >= MAX_FILES) { errno = ENFILE_; return false; }
+    ioinfo *b = new_block();
+    if (!b) { errno = ENOMEM_; return false; }
+    ioinfo *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&tt_crt_pioinfo[fd / FD_BLOCK], &expected, b, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) tt_heap_free(b);
+    return true;
+}
+ioinfo *get_ioinfo_alloc_fd(int fd)
+{
+    ioinfo *i = get_ioinfo(fd);
+    if (i != &badioinfo) return i;
+    if (!alloc_block(fd)) return &badioinfo;
+    return get_ioinfo(fd);
+}
+/* the lowest free descriptor, locked */
+ioinfo *get_ioinfo_alloc(int *fd)
+{
+    *fd = -1;
+    for (int k = 0; k < MAX_FILES; k++) {
+        ioinfo *i = get_ioinfo_nolock(k);
+        if (i == &badioinfo) {
+            if (!alloc_block(k)) return &badioinfo;
+            i = get_ioinfo_nolock(k);
+        }
+        init_cs(i);
+        if (TryEnterCriticalSection_p()(&i->crit)) {
+            if (i->handle == INVALID_H) { *fd = k; return i; }
+            LeaveCriticalSection_p()(&i->crit);
+        }
+    }
+    errno = EMFILE_;
+    return &badioinfo;
+}
+int fd_of(const ioinfo *i)
+{
+    for (int b = 0; b < MAX_FILES / FD_BLOCK; b++) {
+        ioinfo *blk = __atomic_load_n(&tt_crt_pioinfo[b], __ATOMIC_ACQUIRE);
+        if (blk && i >= blk && i < blk + FD_BLOCK) return b * FD_BLOCK + (int)(i - blk);
+    }
+    return -1;
+}
+DWORD std_id(int fd) { return (DWORD)(-10 - fd); }   /* STD_INPUT_HANDLE ... STD_ERROR_HANDLE */
+void set_fdinfo(ioinfo *i, HANDLE h, int flag)
+{
+    i->handle = h;
+    i->wxflag = (uint8_t)(WX_OPEN | flag);
+    i->lookahead[0] = i->lookahead[1] = i->lookahead[2] = '\n';
+    set_unicode(i, false);
+    set_textmode(i, TM_ANSI);
+}
+void set_fd(ioinfo *i, HANDLE h, int flag)
+{
+    set_fdinfo(i, h, flag & ~(WX_ATEOF | WX_READNL));
+    int fd = fd_of(i);
+    if (fd >= 0 && fd < 3 && h != NO_CONSOLE_H) KCALL(SetStdHandle, std_id(fd), h);
+}
+void free_fd(ioinfo *i)
+{
+    int fd = fd_of(i);
+    if (i != &badioinfo) { i->handle = INVALID_H; i->wxflag = 0; }
+    if (fd >= 0 && fd < 3) KCALL(SetStdHandle, std_id(fd), (HANDLE)nullptr);
+}
+int alloc_fd(HANDLE h, int flag)
+{
+    int fd;
+    ioinfo *i = get_ioinfo_alloc(&fd);
+    if (i == &badioinfo) return -1;
+    set_fd(i, h, flag);
+    release_ioinfo(i);
+    return fd;
+}
+int type_flags(HANDLE h)
+{
+    DWORD t = KCALL(GetFileType, h) & 0xf;
+    return t == 2 ? WX_TTY : t == 3 ? WX_PIPE : 0;
+}
+
+void init_std_streams(void)
+{
+    for (int k = 0; k < 3; k++) {
+        FILEm *f = &iob[k];
+        f->_file = block0[k].handle == NO_CONSOLE_H ? NO_CONSOLE_FD : k;
+        f->_tmpfname = nullptr;
+        f->_flag = k == 0 ? IOREAD : IOWRT;
+    }
+}
+
+/* the standard descriptors: inherited ones (tt_crt_inherit_fds ran first) stay, the rest come from
+ * GetStdHandle; all three start in text mode. A descriptor's lock is set up when it is first used
+ * (EF_CRIT_INIT), as msvcrt.dll does. */
+void io_init(void)
+{
+    for (int fd = 0; fd < 3; fd++) {
+        ioinfo *i = &block0[fd];
+        if ((i->wxflag & WX_OPEN) && i->handle != INVALID_H) continue;
+        HANDLE h = KCALL(GetStdHandle, std_id(fd));
+        int flags = WX_TEXT;
+        DWORD t = h && h != INVALID_H ? KCALL(GetFileType, h) & 0xf : 0;
+        if (!t) { h = NO_CONSOLE_H; flags |= WX_TTY; }
+        else if (t == 2) flags |= WX_TTY;
+        else if (t == 3) flags |= WX_PIPE;
+        set_fdinfo(i, h, flags);
+    }
+    init_std_streams();
+    __atomic_store_n(&io_ready, true, __ATOMIC_RELEASE);
+}
+
+/* ------------------------------------------------------------------ open */
+int split_oflags(int oflags)
+{
+    int wx = 0;
+    if (oflags & O_APPEND_) wx |= WX_APPEND;
+    if (oflags & O_BINARY_) {}
+    else if (oflags & (O_TEXT_ | O_WTEXT_ | O_U16TEXT_ | O_U8TEXT_)) wx |= WX_TEXT;
+    else if (!(crt_fmode_ & O_BINARY_)) wx |= WX_TEXT;
+    if (oflags & O_NOINHERIT_) wx |= WX_DONTINHERIT;
+    return wx;
+}
+const unsigned char utf8_bom[3] = { 0xef, 0xbb, 0xbf }, utf16_bom[2] = { 0xff, 0xfe };
+int check_bom(HANDLE h, int oflags, bool seek)
+{
+    unsigned char bom[3];
+    DWORD r = 0;
+    if (!KCALL(ReadFile, h, bom, 3, &r, nullptr)) return oflags;
+    if (r == 3 && !memcmp(bom, utf8_bom, 3)) oflags = (oflags & ~(O_WTEXT_ | O_U16TEXT_)) | O_U8TEXT_;
+    else if (r >= 2 && !memcmp(bom, utf16_bom, 2)) {
+        if (seek && r > 2) { int64_t np; KCALL(SetFilePointerEx, h, (int64_t)2, &np, 0); }
+        oflags = (oflags & ~(O_WTEXT_ | O_U8TEXT_)) | O_U16TEXT_;
+    } else if (seek) { int64_t np; KCALL(SetFilePointerEx, h, (int64_t)0, &np, 0); }
+    return oflags;
+}
+bool write_all(HANDLE h, const void *p, DWORD n)
+{
+    DWORD done = 0, w;
+    while (done < n && KCALL(WriteFile, h, (const char *)p + done, n - done, &w, nullptr) && w) done += w;
+    return done == n;
+}
+}
+
+/* _wsopen_dispatch: everything the open functions do. Returns 0 or the errno value; *fd is -1 on failure. */
+extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmode, int *fd, int secure)
+{
+    if (!fd) { fail_pmt(EINVAL_); return EINVAL_; }
+    *fd = -1;
+    if (!path) { fail_pmt(EINVAL_); return EINVAL_; }
+    int wx = split_oflags(oflags);
+    DWORD access = 0, creation, attrib, sharing;
+    switch (oflags & 3) {
+    case 0: access = 0x80000000; break;               /* GENERIC_READ */
+    case O_WRONLY_: access = 0x40000000; break;       /* GENERIC_WRITE */
+    case O_RDWR_: access = 0xC0000000; break;
+    default: fail_pmt(EINVAL_); return EINVAL_;
+    }
+    if (oflags & O_CREAT_) {
+        if (secure && (pmode & ~(S_IREAD_ | S_IWRITE_))) { fail_pmt(EINVAL_); return EINVAL_; }
+        creation = (oflags & O_EXCL_) ? 1 /* CREATE_NEW */ : (oflags & O_TRUNC_) ? 2 /* CREATE_ALWAYS */ : 4 /* OPEN_ALWAYS */;
+    } else creation = (oflags & O_TRUNC_) ? 5 /* TRUNCATE_EXISTING */ : 3 /* OPEN_EXISTING */;
+    switch (shflags) {
+    case SH_DENYRW_: sharing = 0; break;
+    case SH_DENYWR_: sharing = 1; break;
+    case SH_DENYRD_: sharing = 2; break;
+    case SH_DENYNO_: sharing = 3; break;
+    case SH_SECURE_: sharing = access == 0x80000000 ? 1 : 0; break;
+    default: fail_pmt(EINVAL_); return EINVAL_;
+    }
+    attrib = ((oflags & O_CREAT_) && !(pmode & ~crt_umask_ & S_IWRITE_)) ? 0x1 /* READONLY */ : 0x80 /* NORMAL */;
+    if (oflags & O_TEMPORARY_) { attrib |= 0x04000000; access |= 0x10000 /* DELETE */; sharing |= 4; }
+    if (oflags & O_RANDOM_) attrib |= 0x10000000;
+    if (oflags & O_SEQUENTIAL_) attrib |= 0x08000000;
+    if (oflags & O_SHORT_LIVED_) attrib |= 0x100;
+    SA sa = { sizeof(SA), nullptr, !(oflags & O_NOINHERIT_) };
+    bool unicode = !(oflags & O_BINARY_) && (oflags & (O_WTEXT_ | O_U16TEXT_ | O_U8TEXT_));
+    /* a Unicode file opened for writing only: its BOM decides the encoding */
+    if (unicode && (creation == 4 || creation == 3) && !(access & 0x80000000)) {
+        HANDLE r = KCALL(CreateFileW, path, 0x80000000, 3, &sa, 3, 0x80, (HANDLE)nullptr);
+        if (r != INVALID_H) { oflags = check_bom(r, oflags, false); KCALL(CloseHandle, r); }
+    }
+    HANDLE h = KCALL(CreateFileW, path, access, sharing, &sa, creation, attrib, (HANDLE)nullptr);
+    if (h == INVALID_H) { set_errno_last(); return errno; }
+    if (unicode) {
+        int64_t size = 0;
+        if ((access & 0x40000000) && (creation == 3 || creation == 4)) KCALL(GetFileSizeEx, h, &size);
+        if ((access & 0x40000000) && (creation == 1 || creation == 2 || creation == 5 || ((creation == 3 || creation == 4) && !size))) {
+            bool u8 = oflags & O_U8TEXT_;
+            if (!write_all(h, u8 ? (const void *)utf8_bom : (const void *)utf16_bom, u8 ? 3 : 2)) {
+                set_errno_last();
+                int e = errno;
+                KCALL(CloseHandle, h);
+                errno = e;
+                return e;
+            }
+            if (!u8) oflags |= O_U16TEXT_;
+        } else if (access & 0x80000000) oflags = check_bom(h, oflags, true);
+    }
+    wx |= type_flags(h);
+    *fd = alloc_fd(h, wx);
+    if (*fd == -1) { int e = errno; KCALL(CloseHandle, h); errno = e; return e; }
+    if (!(oflags & O_BINARY_)) {
+        ioinfo *i = get_ioinfo_nolock(*fd);
+        if (oflags & O_WTEXT_) set_unicode(i, true);
+        if (oflags & O_U16TEXT_) set_textmode(i, TM_UTF16);
+        else if (oflags & O_U8TEXT_) set_textmode(i, TM_UTF8);
+    }
+    return 0;
+}
+namespace {
+int sopen_a(const char *path, int oflags, int sh, int pmode, int *fd, int secure)
+{
+    if (!fd) { fail_pmt(EINVAL_); return EINVAL_; }
+    *fd = -1;
+    if (!path) { fail_pmt(EINVAL_); return EINVAL_; }
+    WCHAR *w = tt_u2w(path, -1);
+    int r = tt_crt_wsopen(w, oflags, sh, pmode, fd, secure);
+    free(w);
+    return r;
+}
+}
+
+static CDECL int tt__wsopen_dispatch(const WCHAR *p, int of, int sh, int pm, int *fd, int secure) { return tt_crt_wsopen(p, of, sh, pm, fd, secure); }
+static CDECL int tt__sopen_dispatch(const char *p, int of, int sh, int pm, int *fd, int secure) { return sopen_a(p, of, sh, pm, fd, secure); }
+static CDECL int tt__wsopen_s(int *fd, const WCHAR *p, int of, int sh, int pm) { return tt_crt_wsopen(p, of, sh, pm, fd, 1); }
+static CDECL int tt__sopen_s(int *fd, const char *p, int of, int sh, int pm) { return sopen_a(p, of, sh, pm, fd, 1); }
+static CDECL int tt__sopen_s_nolock(int *fd, const char *p, int of, int sh, int pm) { return sopen_a(p, of, sh, pm, fd, 1); }
+static CDECL int tt__wsopen_s_nolock(int *fd, const WCHAR *p, int of, int sh, int pm) { return tt_crt_wsopen(p, of, sh, pm, fd, 1); }
+/* the variadic forms read the permission argument only with _O_CREAT */
+static CDECL int tt__wsopen(const WCHAR *p, int of, int sh, ...)
+{
+    int pm = 0;
+    if (of & O_CREAT_) { tt_va_list ap; tt_va_start(ap, sh); pm = __builtin_va_arg(ap, int); tt_va_end(ap); }
+    int fd;
+    return tt_crt_wsopen(p, of, sh, pm, &fd, 0) ? -1 : fd;
+}
+static CDECL int tt__sopen(const char *p, int of, int sh, ...)
+{
+    int pm = 0;
+    if (of & O_CREAT_) { tt_va_list ap; tt_va_start(ap, sh); pm = __builtin_va_arg(ap, int); tt_va_end(ap); }
+    int fd;
+    return sopen_a(p, of, sh, pm, &fd, 0) ? -1 : fd;
+}
+static CDECL int tt__wopen(const WCHAR *p, int of, ...)
+{
+    int pm = 0;
+    if (of & O_CREAT_) { tt_va_list ap; tt_va_start(ap, of); pm = __builtin_va_arg(ap, int); tt_va_end(ap); }
+    int fd;
+    return tt_crt_wsopen(p, of, SH_DENYNO_, pm, &fd, 0) ? -1 : fd;
+}
+static CDECL int tt__open(const char *p, int of, ...)
+{
+    int pm = 0;
+    if (of & O_CREAT_) { tt_va_list ap; tt_va_start(ap, of); pm = __builtin_va_arg(ap, int); tt_va_end(ap); }
+    int fd;
+    return sopen_a(p, of, SH_DENYNO_, pm, &fd, 0) ? -1 : fd;
+}
+static CDECL int tt__creat(const char *p, int pm) { int fd; return sopen_a(p, O_CREAT_ | O_TRUNC_ | O_RDWR_, SH_DENYNO_, pm, &fd, 0) ? -1 : fd; }
+static CDECL int tt__wcreat(const WCHAR *p, int pm) { int fd; return tt_crt_wsopen(p, O_CREAT_ | O_TRUNC_ | O_RDWR_, SH_DENYNO_, pm, &fd, 0) ? -1 : fd; }
+
+/* _open_osfhandle: the descriptor takes the handle over (_close closes it). Without a mode the
+ * descriptor is binary (MFC's CStdioFile passes _O_TEXT only when it wants text). */
+static CDECL int tt__open_osfhandle(intptr_t h, int oflags)
+{
+    if (!(oflags & (O_BINARY_ | O_TEXT_))) oflags |= O_BINARY_;
+    DWORD t;
+    {
+        KeepErrno k;
+        SetLastError_p()(0);
+        t = GetFileType_p()((HANDLE)h);
+        DWORD e = GetLastError_p()();
+        if (!t && e) { k.e = dos_to_errno(e); *tt_crt_doserrno() = e; return -1; }
+    }
+    int flags = (t & 0xf) == 2 ? WX_TTY : (t & 0xf) == 3 ? WX_PIPE : 0;
+    return alloc_fd((HANDLE)h, flags | split_oflags(oflags));
+}
+static CDECL intptr_t tt__get_osfhandle(int fd)
+{
+    HANDLE h = get_ioinfo_nolock(fd)->handle;
+    if (h == INVALID_H) errno = EBADF_;
+    return (intptr_t)h;
+}
+
+static CDECL int tt__close(int fd)
+{
+    IoLock l(fd);
+    ioinfo *i = l.i;
+    if (fd == NO_CONSOLE_FD) return fail(EBADF_);
+    if (!(i->wxflag & WX_OPEN)) return fail_pmt(EBADF_);
+    /* stdout and stderr sharing one handle: the last one closes it */
+    if ((fd == 1 && i->handle == get_ioinfo_nolock(2)->handle) || (fd == 2 && i->handle == get_ioinfo_nolock(1)->handle)) {
+        free_fd(i);
+        return 0;
+    }
+    HANDLE h = i->handle;
+    free_fd(i);
+    if (h == NO_CONSOLE_H) return 0;
+    KeepErrno k;
+    if (!CloseHandle_p()(h)) { DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e); return -1; }
+    return 0;
+}
+
+/* _dup2: the copy is inheritable and keeps the mode; returns 0 (not nd) */
+static CDECL int tt__dup2(int od, int nd)
+{
+    if (od == nd) {   /* onto itself: nothing to do for an open descriptor */
+        IoLock l(od);
+        return l.i != &badioinfo && (l.i->wxflag & WX_OPEN) ? 0 : fail(EBADF_);
+    }
+    ioinfo *io, *in;
+    if (od < nd) { io = get_ioinfo(od); in = get_ioinfo_alloc_fd(nd); }
+    else { in = get_ioinfo_alloc_fd(nd); io = get_ioinfo(od); }
+    int ret;
+    if (in == &badioinfo) ret = fail(EBADF_);
+    else if (io->wxflag & WX_OPEN) {
+        HANDLE h;
+        KeepErrno k;
+        if (DuplicateHandle_p()(cur_process(), io->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+            int wx = io->wxflag & ~WX_DONTINHERIT;
+            int em = io->exflag & (EF_UTF8 | EF_UTF16 | EF_UNK_UNICODE);
+            if (in->wxflag & WX_OPEN) {
+                HANDLE old = in->handle;
+                bool shared = (nd == 1 && old == get_ioinfo_nolock(2)->handle) || (nd == 2 && old == get_ioinfo_nolock(1)->handle);
+                free_fd(in);
+                if (!shared && old != NO_CONSOLE_H) CloseHandle_p()(old);
+            }
+            set_fd(in, h, wx);
+            in->exflag = (in->exflag & EF_CRIT_INIT) | em;
+            ret = 0;
+        } else { DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e); ret = -1; }
+    } else ret = fail(EBADF_);
+    release_ioinfo(io);
+    release_ioinfo(in);
+    return ret;
+}
+static CDECL int tt__dup(int od)
+{
+    int fd;
+    ioinfo *i = get_ioinfo_alloc(&fd);
+    if (i == &badioinfo) return -1;
+    /* keep the slot reserved while _dup2 fills it (the critical section is recursive) */
+    int r = tt__dup2(od, fd) == 0 ? fd : -1;
+    release_ioinfo(i);
+    return r;
+}
+
+namespace {
+int64_t lseek_locked(ioinfo *i, int64_t off, int whence)
+{
+    if (i->handle == INVALID_H || i == &badioinfo) return fail(EBADF_);
+    if (whence < 0 || whence > 2) return fail(EINVAL_);
+    int64_t np = 0;
+    KeepErrno k;
+    if (!SetFilePointerEx_p()(i->handle, off, &np, (DWORD)whence)) {
+        DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e);
+        return -1;
+    }
+    i->wxflag &= ~(WX_ATEOF | WX_READNL);
+    /* half a character from before the seek (_tell keeps it) */
+    if ((i->exflag & EF_LOW_SURR) && (off || whence != 1)) { i->exflag &= ~EF_LOW_SURR; i->lookahead[0] = i->lookahead[1] = '\n'; }
+    return np;
+}
+}
+static CDECL int64_t tt__lseeki64(int fd, int64_t off, int whence) { IoLock l(fd); return lseek_locked(l.i, off, whence); }
+static CDECL LONG tt__lseek(int fd, LONG off, int whence)
+{
+    IoLock l(fd);
+    int64_t cur = lseek_locked(l.i, 0, 1);
+    if (cur < 0) return -1;
+    int64_t r = lseek_locked(l.i, off, whence);
+    if (r > 0x7FFFFFFF) {   /* the position does not fit a long: the file pointer goes back */
+        lseek_locked(l.i, cur, 0);
+        errno = EINVAL_;
+        return -1;
+    }
+    return (LONG)r;
+}
+static CDECL int64_t tt__telli64(int fd) { return tt__lseeki64(fd, 0, 1); }
+static CDECL LONG tt__tell(int fd) { return tt__lseek(fd, 0, 1); }
+static CDECL int tt__isatty(int fd) { return get_ioinfo_nolock(fd)->wxflag & WX_TTY; }
+static CDECL int tt__eof(int fd)
+{
+    IoLock l(fd);
+    ioinfo *i = l.i;
+    if (i->handle == INVALID_H) return fail(EBADF_);
+    if (i->wxflag & WX_ATEOF) return 1;
+    int64_t cur, end;
+    if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &cur, (DWORD)1)) return fail(EBADF_);
+    if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &end, (DWORD)2)) return fail(EBADF_);
+    if (cur == end) return 1;
+    KCALL(SetFilePointerEx, i->handle, cur, (int64_t *)nullptr, (DWORD)0);
+    return 0;
+}
+static CDECL int tt__setmode(int fd, int mode)
+{
+    if (mode != O_TEXT_ && mode != O_BINARY_ && mode != O_WTEXT_ && mode != O_U16TEXT_ && mode != O_U8TEXT_) return fail_pmt(EINVAL_);
+    IoLock l(fd);
+    ioinfo *i = l.i;
+    if (i == &badioinfo || !(i->wxflag & WX_OPEN)) return fail_pmt(EBADF_);
+    int ret = (i->wxflag & WX_TEXT) ? (get_textmode(i) != TM_ANSI ? O_WTEXT_ : O_TEXT_) : O_BINARY_;
+    if (mode == O_BINARY_) { i->wxflag &= ~WX_TEXT; set_textmode(i, TM_ANSI); }
+    else {
+        i->wxflag |= WX_TEXT;
+        set_textmode(i, mode == O_TEXT_ ? TM_ANSI : mode == O_U8TEXT_ ? TM_UTF8 : TM_UTF16);
+    }
+    return ret;
+}
+
+/* ------------------------------------------------------------------ _read */
+namespace {
+int read_fail(ioinfo *i)
+{
+    DWORD e = GetLastError_p()();
+    if (e == 109 /* ERROR_BROKEN_PIPE */) { i->wxflag |= WX_ATEOF; return 0; }
+    set_errno_dos(e);
+    if (e == 5 /* ERROR_ACCESS_DENIED: not opened for reading */) errno = EBADF_;
+    return -1;
+}
+bool rf(HANDLE h, void *b, DWORD n, DWORD *got) { KeepErrno k; *got = 0; return ReadFile_p()(h, b, n, got, nullptr); }
+void seek_back(ioinfo *i, int n) { int64_t np; KCALL(SetFilePointerEx, i->handle, (int64_t)-n, &np, 1); }
+int utf8_len(unsigned char c) { return (c & 0xf8) == 0xf0 ? 4 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xe0) == 0xc0 ? 2 : 1; }
+/* one UTF-8 character: its length in bytes and code point; an invalid or cut sequence is one byte of U+FFFD */
+int u8_decode(const char *s, int n, uint32_t *out)
+{
+    unsigned char c = (unsigned char)s[0];
+    int len = utf8_len(c);
+    if (c < 0x80) { *out = c; return 1; }
+    if ((c & 0xc0) == 0x80 || c >= 0xf8 || len > n) { *out = 0xFFFD; return 1; }
+    uint32_t cp = c & (0x7f >> len);
+    for (int t = 1; t < len; t++) {
+        unsigned char d = (unsigned char)s[t];
+        if ((d & 0xc0) != 0x80) { *out = 0xFFFD; return 1; }
+        cp = cp << 6 | (d & 0x3f);
+    }
+    if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp < 0xE000)) { *out = 0xFFFD; return 1; }
+    *out = cp;
+    return len;
+}
+/* UTF-8 bytes to UTF-16; invalid sequences become U+FFFD */
+int u8_to_u16(const char *s, int n, WCHAR *out, int cap)
+{
+    int k = 0;
+    for (int p = 0; p < n && k < cap;) {
+        uint32_t cp;
+        int len = u8_decode(s + p, n - p, &cp);
+        if (cp >= 0x10000) { if (k + 2 > cap) break; out[k++] = (WCHAR)(0xD800 + ((cp - 0x10000) >> 10)); out[k++] = (WCHAR)(0xDC00 + ((cp - 0x10000) & 0x3ff)); }
+        else out[k++] = (WCHAR)cp;
+        p += len;
+    }
+    return k;
+}
+/* The file bytes the last _O_U8TEXT read of each descriptor consumed (ftell maps the stream's UTF-16
+ * buffer back to them, as the UCRT does with its startpos). */
+int u8_raw[MAX_FILES];
+void set_u8_raw(ioinfo *i, int64_t n)
+{
+    if (i->wxflag & (WX_PIPE | WX_TTY)) return;
+    int fd = fd_of(i);
+    if (fd >= 0) u8_raw[fd] = (int)n;
+}
+/* _O_U8TEXT: UTF-8 in the file, UTF-16 out, CRLF -> LF; count is in bytes. A character whose two
+ * UTF-16 halves do not fit is returned half by half (EF_LOW_SURR keeps the second). */
+int read_utf8(ioinfo *i, WCHAR *buf, unsigned count)
+{
+    HANDLE h = i->handle;
+    bool pipe = i->wxflag & (WX_PIPE | WX_TTY);
+    if (i->exflag & EF_LOW_SURR) {
+        memcpy(buf, i->lookahead, 2);
+        i->exflag &= ~EF_LOW_SURR;
+        i->lookahead[0] = i->lookahead[1] = '\n';
+        set_u8_raw(i, 0);
+        return 2;
+    }
+    count /= 2;
+    unsigned size = count < 4 ? 4 : count;
+    char small[512];
+    char *heap = size > sizeof small ? (char *)malloc(size) : nullptr;
+    if (size > sizeof small && !heap) size = sizeof small;   /* out of memory: read less */
+    struct Free { char *p; ~Free() { free(p); } } free_heap{heap};
+    char *b = heap ? heap : small;
+    if (count > size) count = size;
+    DWORD pos = 0, got = 0;
+    int64_t moved = 0;   /* how far this read moves the file pointer */
+    for (int k = 0; k < 3 && i->lookahead[k] != '\n'; k++) { b[pos++] = i->lookahead[k]; i->lookahead[k] = '\n'; }
+    if (count < 4) {   /* room for one character: read it alone */
+        if (!pos) {
+            if (!rf(h, b, 1, &got)) return read_fail(i);
+            if (!got) { i->wxflag |= WX_ATEOF; return 0; }
+            pos = 1; moved = 1;
+        }
+        DWORD need = (DWORD)utf8_len((unsigned char)b[0]);
+        if (need > pos && rf(h, b + pos, need - pos, &got)) { pos += got; moved += got; }
+        if (b[0] == '\n') i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
+        if (b[0] == 0x1a) { i->wxflag |= WX_ATEOF; return 0; }
+        if (b[0] == '\r') {
+            char la;
+            if (!rf(h, &la, 1, &got) || got != 1) buf[0] = '\r';
+            else if (la == '\n') { buf[0] = '\n'; moved++; }
+            else {
+                buf[0] = '\r';
+                if (pipe) i->lookahead[0] = la; else seek_back(i, 1);
+            }
+            set_u8_raw(i, moved);
+            return 2;
+        }
+        WCHAR w[4];
+        int n = u8_to_u16(b, (int)pos, w, 4);
+        if (n == 2 && count == 1 && w[0] >= 0xD800 && w[0] < 0xDC00) {   /* outside the BMP: the high surrogate now */
+            memcpy(i->lookahead, &w[1], 2);
+            i->exflag |= EF_LOW_SURR;
+        }
+        if (n > (int)count) n = (int)count;
+        memcpy(buf, w, (size_t)n * 2);
+        set_u8_raw(i, moved);
+        return n * 2;
+    }
+    if (!rf(h, b + pos, size - pos, &got)) {
+        if (!pos) return read_fail(i);
+        got = 0;
+    } else if (!pos && !got) { i->wxflag |= WX_ATEOF; return 0; }
+    pos += got;
+    moved = got;
+    if (b[0] == '\n') i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
+    /* an incomplete last character waits for the next read */
+    DWORD k = pos - 1;
+    while (k > 0 && k > pos - 4 && ((unsigned char)b[k] & 0xc0) == 0x80) k--;
+    if (k + (DWORD)utf8_len((unsigned char)b[k]) <= pos) k += (DWORD)utf8_len((unsigned char)b[k]);
+    if (pipe) { for (DWORD t = 0; t < 3 && k + t < pos; t++) i->lookahead[t] = b[k + t]; }
+    else if (k < pos) { seek_back(i, (int)(pos - k)); moved -= pos - k; }
+    pos = k;
+    DWORD j = 0;
+    for (DWORD t = 0; t < pos; t++) {
+        if (b[t] == 0x1a) { i->wxflag |= WX_ATEOF; break; }
+        if (b[t] == '\r' && t + 1 == pos) {
+            /* "\r" last: look at the next byte. A '\n' is never kept in lookahead[0] ('\n' there means
+             * empty): on a pipe it goes out now, from a file it is read again. */
+            char la;
+            if (i->lookahead[0] != '\n' || !rf(h, &la, 1, &got) || !got) b[j++] = '\r';
+            else if (la == '\n' && (j == 0 || pipe)) { b[j++] = '\n'; moved++; }
+            else {
+                if (la != '\n') b[j++] = '\r';
+                if (pipe) i->lookahead[0] = la; else seek_back(i, 1);
+            }
+        } else if (b[t] != '\r' || b[t + 1] != '\n') b[j++] = b[t];
+    }
+    set_u8_raw(i, moved);
+    int n = u8_to_u16(b, (int)j, buf, (int)count);
+    return n * 2;
+}
+int read_i(ioinfo *i, void *vbuf, unsigned count)
+{
+    char *buf = (char *)vbuf;
+    if (!count) return 0;
+    if (i->wxflag & WX_ATEOF) return 0;
+    if (i->handle == INVALID_H || i->handle == NO_CONSOLE_H || !(i->wxflag & WX_OPEN)) return fail(EBADF_);
+    if (!buf || count > INT_MAX) return fail_pmt(EINVAL_);
+    textmode tm = get_textmode(i);
+    int u16 = tm == TM_UTF16;
+    if (tm != TM_ANSI && (count & 1)) return fail_pmt(EINVAL_);
+    if ((i->wxflag & WX_TEXT) && tm == TM_UTF8) return read_utf8(i, (WCHAR *)vbuf, count);
+    DWORD n = 0;
+    if (i->lookahead[0] != '\n' || (i->exflag & EF_LA_U16)) {
+        buf[0] = i->lookahead[0]; i->lookahead[0] = '\n';
+        if (u16) { buf[1] = i->lookahead[1]; i->lookahead[1] = '\n'; }
+        i->exflag &= ~EF_LA_U16;
+        DWORD more;
+        if (count > (unsigned)(1 + u16) && rf(i->handle, buf + 1 + u16, count - 1 - u16, &more)) n = more + 1 + u16;
+        else n = 1 + u16;
+    } else if (!rf(i->handle, buf, count, &n)) return read_fail(i);
+    if (u16 && (n & 1)) n--;   /* msvcrt drops an odd trailing byte */
+    if (!n) { i->wxflag |= WX_ATEOF; return 0; }
+    if (!(i->wxflag & WX_TEXT)) return (int)n;
+    auto is = [&](DWORD p, char c) { return buf[p] == c && (!u16 || buf[p + 1] == 0); };
+    if (is(0, '\n')) i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
+    DWORD j = 0, step = 1 + u16;
+    auto put = [&](char c) { buf[j++] = c; if (u16) buf[j++] = 0; };
+    for (DWORD p = 0; p < n; p += step) {
+        if (is(p, 0x1a)) { i->wxflag |= WX_ATEOF; break; }   /* Ctrl-Z ends text input */
+        if (is(p, '\r') && p + step == n) {
+            /* "\r" last: look at the next character */
+            char la[2] = { 0, '\n' };
+            DWORD len;
+            if (rf(i->handle, la, step, &len) && len) {
+                bool lf = la[0] == '\n' && (!u16 || la[1] == 0);
+                if (lf && j == 0) put('\n');
+                else {
+                    if (!lf) put('\r');
+                    if (i->wxflag & (WX_PIPE | WX_TTY)) {
+                        if (lf) put('\n');
+                        else {   /* a UTF-16 character may start with 0x0a (U+xx0A): mark it */
+                            i->lookahead[0] = la[0]; i->lookahead[1] = la[1];
+                            if (u16) i->exflag |= EF_LA_U16;
+                        }
+                    } else seek_back(i, (int)step);
+                }
+            } else put('\r');
+        } else if (!is(p, '\r') || !is(p + step, '\n')) {
+            buf[j++] = buf[p];
+            if (u16) buf[j++] = buf[p + 1];
+        }
+    }
+    return (int)j;
+}
+}
+static CDECL int tt__read(int fd, void *buf, unsigned count)
+{
+    if (fd == NO_CONSOLE_FD) return fail(EBADF_);
+    IoLock l(fd);
+    if (l.i == &badioinfo || !(l.i->wxflag & WX_OPEN)) return fail_pmt(EBADF_);
+    return read_i(l.i, buf, count);
+}
+
+/* ------------------------------------------------------------------ _write */
+namespace {
+bool is_console(ioinfo *i) { DWORD m; return (i->wxflag & WX_TTY) && KCALL(GetConsoleMode, i->handle, &m); }
+int write_fail(void)
+{
+    DWORD e = GetLastError_p()();
+    set_errno_dos(e);
+    if (e == 5) errno = EBADF_;
+    return -1;
+}
+bool out_bytes(ioinfo *i, const void *p, DWORD n, bool console)
+{
+    DWORD w = 0;
+    KeepErrno k;
+    if (console) return WriteConsoleW_p()(i->handle, (const WCHAR *)p, n / 2, &w, nullptr) && w == n / 2;
+    return WriteFile_p()(i->handle, p, n, &w, nullptr) && w == n;
+}
+int write_i(int fd, ioinfo *i, const void *vbuf, unsigned count)
+{
+    const char *s = (const char *)vbuf;
+    if (i->handle == INVALID_H || i->handle == NO_CONSOLE_H || fd == NO_CONSOLE_FD || !(i->wxflag & WX_OPEN)) return fail(EBADF_);
+    if (!count) return 0;
+    if (!s || count > INT_MAX) return fail_pmt(EINVAL_);
+    textmode tm = get_textmode(i);
+    if (tm != TM_ANSI && (count & 1)) return fail_pmt(EINVAL_);
+    if (i->wxflag & WX_APPEND) lseek_locked(i, 0, 2);
+    if (!(i->wxflag & WX_TEXT)) {
+        DWORD w = 0;
+        KeepErrno k;
+        if (!WriteFile_p()(i->handle, s, count, &w, nullptr)) { int r = write_fail(); k.e = errno; return r; }
+        if (!w && count) { *tt_crt_doserrno() = 0; k.e = ENOSPC_; return -1; }
+        return (int)w;
+    }
+    bool console = tm != TM_ANSI && is_console(i);
+    char lf[2048];
+    for (unsigned p = 0; p < count;) {
+        DWORD j = 0;
+        if (tm == TM_ANSI) {
+            for (; p < count && j < sizeof lf - 1; p++, j++) {
+                if (s[p] == '\n') lf[j++] = '\r';
+                lf[j] = s[p];
+            }
+        } else if (tm == TM_UTF16 || console) {
+            for (; p < count && j < sizeof lf - 3; p += 2, j += 2) {
+                if (s[p] == '\n' && !s[p + 1]) { lf[j++] = '\r'; lf[j++] = 0; }
+                lf[j] = s[p]; lf[j + 1] = s[p + 1];
+            }
+        } else {   /* _O_U8TEXT: UTF-16 in, UTF-8 out */
+            WCHAR conv[sizeof lf / 4];
+            DWORD c = 0;
+            for (; p < count && c < sizeof conv / 2 - 2; p += 2) {
+                WCHAR ch; memcpy(&ch, s + p, 2);
+                if (ch == '\n') conv[c++] = '\r';
+                conv[c++] = ch;
+            }
+            /* keep a surrogate pair together */
+            if (c && conv[c - 1] >= 0xD800 && conv[c - 1] < 0xDC00 && p < count) { WCHAR ch; memcpy(&ch, s + p, 2); conv[c++] = ch; p += 2; }
+            j = (DWORD)tt_utf16_to_utf8(conv, (int)c, lf, (int)sizeof lf);
+        }
+        if (!out_bytes(i, lf, j, console)) return write_fail();
+    }
+    return (int)count;
+}
+}
+static CDECL int tt__write(int fd, const void *buf, unsigned count)
+{
+    IoLock l(fd);
+    if (l.i == &badioinfo) return fail(EBADF_);
+    return write_i(fd, l.i, buf, count);
+}
+
+/* ------------------------------------------------------------------ the rest of the descriptor functions */
+static CDECL int tt__commit(int fd)
+{
+    IoLock l(fd);
+    if (l.i->handle == INVALID_H || !(l.i->wxflag & WX_OPEN)) return fail(EBADF_);
+    KeepErrno k;
+    if (!FlushFileBuffers_p()(l.i->handle)) {
+        DWORD e = GetLastError_p()();
+        if (e == 6) return 0;   /* consoles cannot be flushed */
+        *tt_crt_doserrno() = e; k.e = dos_to_errno(e);
+        return -1;
+    }
+    return 0;
+}
+static CDECL int tt__chsize_s(int fd, int64_t size)
+{
+    if (size < 0) { fail_pmt(EINVAL_); return EINVAL_; }
+    IoLock l(fd);
+    ioinfo *i = l.i;
+    if (i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) { fail_pmt(EBADF_); return EBADF_; }
+    int64_t cur = lseek_locked(i, 0, 1);
+    if (cur < 0) return errno;
+    int ret = 0;
+    if (lseek_locked(i, size, 0) < 0) ret = errno;
+    else {
+        KeepErrno k;
+        if (!SetEndOfFile_p()(i->handle)) {
+            DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e;
+            ret = k.e = (e == 5 ? EACCES_ : dos_to_errno(e));
+        }
+    }
+    int e = errno;
+    lseek_locked(i, cur, 0);
+    errno = e;
+    return ret;
+}
+static CDECL int tt__chsize(int fd, LONG size) { int r = tt__chsize_s(fd, size); if (r) { errno = r; return -1; } return 0; }
+static CDECL LONG tt__filelength(int fd)
+{
+    IoLock l(fd);
+    int64_t cur = lseek_locked(l.i, 0, 1);
+    if (cur < 0) return -1;
+    int64_t end = lseek_locked(l.i, 0, 2);
+    if (end < 0) return -1;
+    if (end != cur) lseek_locked(l.i, cur, 0);
+    if (end > 0x7FFFFFFF) { errno = EINVAL_; return -1; }
+    return (LONG)end;
+}
+static CDECL int64_t tt__filelengthi64(int fd)
+{
+    IoLock l(fd);
+    int64_t cur = lseek_locked(l.i, 0, 1);
+    if (cur < 0) return -1;
+    int64_t end = lseek_locked(l.i, 0, 2);
+    if (end < 0) return -1;
+    if (end != cur) lseek_locked(l.i, cur, 0);
+    return end;
+}
+/* _locking: byte-range locks from the current position; the blocking modes try 10 times a second apart */
+static CDECL int tt__locking(int fd, int mode, LONG n)
+{
+    IoLock l(fd);
+    ioinfo *i = l.i;
+    if (i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) return fail(EBADF_);
+    if (mode < 0 || mode > 4 || n < 0) return fail_pmt(EINVAL_);
+    int64_t pos = lseek_locked(i, 0, 1);
+    if (pos < 0) return fail(EINVAL_);
+    DWORD lo = (DWORD)pos, hi = (DWORD)((uint64_t)pos >> 32);
+    BOOL ok;
+    if (mode == 1 || mode == 3) {   /* _LK_LOCK, _LK_RLCK */
+        ok = FALSE;
+        for (int t = 0; t < 10 && !(ok = KCALL(LockFile, i->handle, lo, hi, (DWORD)n, (DWORD)0)); t++) if (t < 9) Sleep_p()(1000);
+        if (!ok) return fail(EDEADLOCK_);
+        return 0;
+    }
+    ok = mode == 0 ? KCALL(UnlockFile, i->handle, lo, hi, (DWORD)n, (DWORD)0) : KCALL(LockFile, i->handle, lo, hi, (DWORD)n, (DWORD)0);
+    return ok ? 0 : fail(EACCES_);
+}
+
+/* _pipe: two descriptors on an anonymous pipe; inheritable unless _O_NOINHERIT */
+static CDECL int tt__pipe(int *fds, unsigned size, int mode)
+{
+    if (!fds) return fail_pmt(EINVAL_);
+    if (mode & ~(O_BINARY_ | O_TEXT_ | O_NOINHERIT_ | O_WTEXT_ | O_U16TEXT_ | O_U8TEXT_)) return fail_pmt(EINVAL_);
+    SA sa = { sizeof(SA), nullptr, !(mode & O_NOINHERIT_) };
+    HANDLE r, w;
+    {
+        KeepErrno k;
+        if (!CreatePipe_p()(&r, &w, &sa, size)) { DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e); return -1; }
+    }
+    int wx = split_oflags(mode) | WX_PIPE;
+    int a = alloc_fd(r, wx);
+    if (a < 0) { KCALL(CloseHandle, r); KCALL(CloseHandle, w); return fail(EMFILE_); }
+    int b = alloc_fd(w, wx);
+    if (b < 0) { tt__close(a); KCALL(CloseHandle, w); return fail(EMFILE_); }
+    if (!(mode & O_BINARY_)) {
+        textmode tm = (mode & O_U16TEXT_) || (mode & O_WTEXT_) ? TM_UTF16 : (mode & O_U8TEXT_) ? TM_UTF8 : TM_ANSI;
+        set_textmode(get_ioinfo_nolock(a), tm); set_textmode(get_ioinfo_nolock(b), tm);
+    }
+    fds[0] = a; fds[1] = b;
+    return 0;
+}
+
+/* _fstat: the host file behind the handle (pipes and devices by type) */
+extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, int *kind, int64_t *avail)
+{
+    ioinfo *i = get_ioinfo_nolock(fd);
+    if (i == &badioinfo || i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) { errno = EBADF_; return -1; }
+    if (i->handle == NO_CONSOLE_H) { *kind = 2; *avail = 0; return 0; }
+    DWORD t = KCALL(GetFileType, i->handle) & 0xf;
+    *avail = 0;
+    if (t == 3) {
+        DWORD a = 0;
+        if (KCALL(PeekNamedPipe, i->handle, (void *)nullptr, (DWORD)0, (DWORD *)nullptr, &a, (DWORD *)nullptr)) *avail = a;
+        *kind = 3; return 0;
+    }
+    if (t == 2) { *kind = 2; return 0; }
+    tt_object *o = tt_handle_get(i->handle, TT_OBJ_FILE);
+    if (!o) { errno = EBADF_; return -1; }
+    int r;
+    { KeepErrno k; r = o->u.file.fd >= 0 ? fstat(o->u.file.fd, st) : -1; }
+    tt_object_release(o);
+    if (r) { errno = EBADF_; return -1; }
+    *kind = 1;
+    return 0;
+}
+/* _futime: SetFileTime on the handle (NULL: now) */
+extern "C" int tt_crt_futime(int fd, int64_t atime, int64_t mtime, bool now)
+{
+    ioinfo *i = get_ioinfo_nolock(fd);
+    if (i == &badioinfo || i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) { errno = EBADF_; return -1; }
+    if (now) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); atime = mtime = ts.tv_sec; }
+    if (atime < 0 || mtime < 0) { errno = EINVAL_; return -1; }
+    uint64_t a = (uint64_t)(atime + 11644473600LL) * 10000000ULL, m = (uint64_t)(mtime + 11644473600LL) * 10000000ULL;
+    KeepErrno k;
+    if (!SetFileTime_p()(i->handle, nullptr, &a, &m)) { DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e); return -1; }
+    return 0;
+}
+
+/* The descriptor table a CRT child inherits (STARTUPINFO.lpReserved2): int count, count wxflag bytes,
+ * count handles. Open descriptors without _O_NOINHERIT whose handle is inheritable go in. */
+std::vector<BYTE> tt_crt_fd_table(void)
+{
+    ensure_init();
+    int last = 0;
+    for (int fd = 0; fd < MAX_FILES; fd++) {
+        ioinfo *i = get_ioinfo_nolock(fd);
+        if (i == &badioinfo) { fd = (fd / FD_BLOCK + 1) * FD_BLOCK - 1; continue; }
+        if (i->handle != INVALID_H) last = fd + 1;
+    }
+    if (last < 3) last = 3;
+    std::vector<BYTE> t(sizeof(int) + (size_t)last * (1 + sizeof(HANDLE)), 0);
+    memcpy(t.data(), &last, sizeof last);
+    BYTE *flags = t.data() + sizeof(int);
+    BYTE *hs = flags + last;
+    for (int fd = 0; fd < last; fd++) {
+        ioinfo *i = get_ioinfo_nolock(fd);
+        HANDLE h = INVALID_H;
+        DWORD info = 0;
+        if ((i->wxflag & (WX_OPEN | WX_DONTINHERIT)) == WX_OPEN && i->handle != NO_CONSOLE_H &&
+            (fd < 3 || (KCALL(GetHandleInformation, i->handle, &info) && (info & 1)))) {
+            flags[fd] = i->wxflag;
+            h = i->handle;
+        }
+        memcpy(hs + (size_t)fd * sizeof(HANDLE), &h, sizeof h);
+    }
+    return t;
+}
+extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size)
+{
+    if (!blob || size < sizeof(int)) return;
+    unsigned count; memcpy(&count, blob, sizeof count);
+    /* the handles follow all count flag bytes; only the entries the size covers are used */
+    const BYTE *flags = blob + sizeof(int), *hs = flags + count;
+    size_t fit = (size - sizeof(int)) / (1 + sizeof(HANDLE));
+    unsigned n = count < fit ? count : (unsigned)fit;
+    if (n > (unsigned)MAX_FILES) n = MAX_FILES;
+    for (unsigned fd = 0; fd < n; fd++) {
+        if ((size_t)(hs - blob) + (fd + 1) * sizeof(HANDLE) > size) break;
+        HANDLE h; memcpy(&h, hs + (size_t)fd * sizeof(HANDLE), sizeof h);
+        if (!(flags[fd] & WX_OPEN) || h == INVALID_H || !h) continue;
+        tt_object *o = tt_handle_get(h, 0);   /* a handle the child has (inherited) */
+        if (!o) continue;
+        tt_object_release(o);
+        /* this runs before the process's first thread is a Windows thread: no critical sections yet */
+        if (!tt_crt_pioinfo[fd / FD_BLOCK] && !alloc_block((int)fd)) continue;
+        /* the standard descriptors are text whatever the parent had */
+        set_fdinfo(&tt_crt_pioinfo[fd / FD_BLOCK][fd % FD_BLOCK], h, (flags[fd] & ~WX_OPEN) | (fd < 3 ? WX_TEXT : 0));
+    }
+}
+
+/* ------------------------------------------------------------------ _fmode, _commode, _umask */
+static CDECL int *tt___p__fmode(void) { return &crt_fmode_; }
+static CDECL int *tt___p__commode(void) { return &crt_commode_; }
+static CDECL int tt__set_fmode(int m)
+{
+    if (m != O_TEXT_ && m != O_BINARY_ && m != O_WTEXT_ && m != O_U16TEXT_ && m != O_U8TEXT_) { fail_pmt(EINVAL_); return EINVAL_; }
+    crt_fmode_ = m;
+    return 0;
+}
+static CDECL int tt__get_fmode(int *m) { if (!m) { fail_pmt(EINVAL_); return EINVAL_; } *m = crt_fmode_; return 0; }
+static CDECL int tt__umask(int m) { int o = crt_umask_; crt_umask_ = m & (S_IREAD_ | S_IWRITE_); return o; }
+static CDECL int tt__umask_s(int m, int *old)
+{
+    if (!old || (m & ~(S_IREAD_ | S_IWRITE_))) { fail_pmt(EINVAL_); return EINVAL_; }
+    *old = crt_umask_; crt_umask_ = m;
+    return 0;
+}
+
+/* ================================================================== streams */
+namespace {
+file_crit *fstreams;       /* slots IOB_ENTRIES.. (never freed: a closed FILE stays valid memory, as on Windows) */
+int stream_idx = 3;        /* slots below this have their critical section */
+
+FILEm *get_file(int i)
+{
+    if (i >= max_streams) return nullptr;
+    if (i < IOB_ENTRIES) return &iob[i];
+    if (!fstreams) {
+        file_crit *f = (file_crit *)calloc(MAX_STREAMS - IOB_ENTRIES, sizeof(file_crit));
+        if (!f) return nullptr;
+        file_crit *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&fstreams, &expected, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(f);
+    }
+    return &fstreams[i - IOB_ENTRIES].f;
+}
+int iob_index(const void *f) { const FILEm *p = (const FILEm *)f; return p >= iob && p < iob + IOB_ENTRIES ? (int)(p - iob) : -1; }
+file_crit *ext_of(const void *f)
+{
+    file_crit *fs = __atomic_load_n(&fstreams, __ATOMIC_ACQUIRE);
+    if (!fs) return nullptr;
+    uintptr_t a = (uintptr_t)f, b = (uintptr_t)fs;
+    if (a < b || a >= b + (MAX_STREAMS - IOB_ENTRIES) * sizeof(file_crit) || (a - b) % sizeof(file_crit)) return nullptr;
+    return (file_crit *)f;
+}
+}
+
+static CDECL void tt__lock_file(void *f)
+{
+    int k = iob_index(f);
+    if (k >= 0) { crt_lock_n(STREAM_LOCKS + k); return; }
+    if (file_crit *e = ext_of(f)) EnterCriticalSection_p()(&e->crit);
+}
+static CDECL void tt__unlock_file(void *f)
+{
+    int k = iob_index(f);
+    if (k >= 0) { crt_unlock_n(STREAM_LOCKS + k); return; }
+    if (file_crit *e = ext_of(f)) LeaveCriticalSection_p()(&e->crit);
+}
+namespace {
+struct FLock {
+    void *f;
+    explicit FLock(void *p) : f(p) { ensure_init(); tt__lock_file(f); }
+    ~FLock() { tt__unlock_file(f); }
+    FLock(const FLock &) = delete;
+    FLock &operator=(const FLock &) = delete;
+};
+struct FilesLock { FilesLock() { crt_lock_n(IOB_SCAN_LOCK); } ~FilesLock() { crt_unlock_n(IOB_SCAN_LOCK); } };
+
+/* a free stream; the files lock is held */
+FILEm *alloc_fp(void)
+{
+    ensure_init();
+    for (int k = ucrt_streams ? 3 : 0; k < max_streams; k++) {
+        FILEm *f = get_file(k);
+        if (!f) return nullptr;
+        if (!f->_flag) {
+            if (k >= stream_idx) {
+                for (int t = stream_idx > IOB_ENTRIES ? stream_idx : IOB_ENTRIES; t <= k; t++)
+                    InitializeCriticalSection_p()(&fstreams[t - IOB_ENTRIES].crit);
+                stream_idx = k + 1;
+            }
+            return f;
+        }
+    }
+    return nullptr;
+}
+int init_fp(FILEm *f, int fd, int flags)
+{
+    if (!(get_ioinfo_nolock(fd)->wxflag & WX_OPEN)) { *tt_crt_doserrno() = 0; return fail(EBADF_); }
+    f->_ptr = f->_base = nullptr;
+    f->_cnt = 0;
+    f->_file = fd;
+    f->_flag = flags;
+    f->_tmpfname = nullptr;
+    return 0;
+}
+ioinfo *fdinfo(const FILEm *f) { return get_ioinfo_nolock(f->_file); }
+bool is_text(const FILEm *f) { return fdinfo(f)->wxflag & WX_TEXT; }
+
+int flush_buffer(FILEm *f)
+{
+    int ret = 0;
+    if ((f->_flag & (IOREAD | IOWRT)) == IOWRT && (f->_flag & (IOMYBUF | IOUSERBUF))) {
+        int n = (int)(f->_ptr - f->_base);
+        if (n > 0 && tt__write(f->_file, f->_base, (unsigned)n) != n) { f->_flag |= IOERR; ret = EOF_; }
+        else if (f->_flag & IORW) f->_flag &= ~IOWRT;
+    }
+    f->_ptr = f->_base;
+    f->_cnt = 0;
+    return ret;
+}
+/* a buffer for the stream; stdout on a terminal stays unbuffered, as stderr does on a terminal
+ * (msvcrt.dll) or always (the UCRT) */
+bool alloc_buffer(FILEm *f)
+{
+    if ((f->_file == 1 || f->_file == 2) && tt__isatty(f->_file)) return false;
+    if (f->_file == 2 && ucrt_streams) return false;
+    f->_base = (char *)calloc(1, INTERNAL_BUFSIZ);
+    if (f->_base) { f->_bufsiz = INTERNAL_BUFSIZ; f->_flag |= IOMYBUF; }
+    else { f->_base = (char *)&f->_charbuf; f->_bufsiz = 2; f->_flag |= IONBF; }
+    f->_ptr = f->_base;
+    f->_cnt = 0;
+    return true;
+}
+/* printf and friends on an unbuffered terminal stdout/stderr write once, through a temporary buffer */
+char std_buffers[2][STD_BUFSIZ];
+bool add_std_buffer(FILEm *f)
+{
+    if ((f->_file != 1 && f->_file != 2) || (f->_flag & (IONBF | IOMYBUF | IOUSERBUF)) || !tt__isatty(f->_file)) return false;
+    f->_ptr = f->_base = std_buffers[f->_file - 1];
+    f->_bufsiz = f->_cnt = STD_BUFSIZ;
+    f->_flag |= IOUSERBUF;
+    return true;
+}
+void remove_std_buffer(FILEm *f)
+{
+    flush_buffer(f);
+    f->_ptr = f->_base = nullptr;
+    f->_bufsiz = f->_cnt = 0;
+    f->_flag &= ~IOUSERBUF;
+}
+bool buffered(const FILEm *f) { return f->_flag & (IONBF | IOMYBUF | IOUSERBUF); }
+}
+
+static CDECL int tt__flsbuf(int c, void *fp);
+static CDECL int tt__filbuf(void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    ensure_init();
+    if (f->_flag & IOSTRG) return EOF_;
+    if (!buffered(f)) alloc_buffer(f);
+    if (!(f->_flag & IOREAD)) {
+        if (f->_flag & IORW) f->_flag |= IOREAD;
+        else return EOF_;
+    }
+    if (!buffered(f)) {
+        unsigned char c;
+        int r = tt__read(f->_file, &c, 1);
+        if (r != 1) { f->_flag |= r == 0 ? IOEOF : IOERR; return EOF_; }
+        return c;
+    }
+    f->_cnt = tt__read(f->_file, f->_base, (unsigned)f->_bufsiz);
+    if (f->_cnt <= 0) { f->_flag |= f->_cnt == 0 ? IOEOF : IOERR; f->_cnt = 0; return EOF_; }
+    f->_cnt--;
+    f->_ptr = f->_base + 1;
+    return *(unsigned char *)f->_base;
+}
+static CDECL int tt__flsbuf(int c, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    ensure_init();
+    if (!buffered(f)) alloc_buffer(f);
+    if (!(f->_flag & IOWRT)) {
+        if (!(f->_flag & IORW)) { f->_flag |= IOERR; return fail(EBADF_); }
+        f->_flag |= IOWRT;
+    }
+    if (f->_flag & IOREAD) {
+        if (!(f->_flag & IOEOF)) { f->_flag |= IOERR; return EOF_; }
+        f->_cnt = 0;
+        f->_ptr = f->_base;
+        f->_flag &= ~(IOREAD | IOEOF);
+    }
+    if (f->_flag & (IOMYBUF | IOUSERBUF)) {
+        if (f->_cnt <= 0) {
+            /* append: _write seeks to the end before writing a full buffer; an empty one needs the seek
+             * here, so that ftell counts from the end */
+            if (!f->_cnt && f->_ptr == f->_base && (fdinfo(f)->wxflag & WX_APPEND)) tt__lseeki64(f->_file, 0, 2);
+            int r = flush_buffer(f);
+            if (r) return r;
+            f->_flag |= IOWRT;
+            f->_cnt = f->_bufsiz;
+        }
+        *f->_ptr++ = (char)c;
+        f->_cnt--;
+        return c & 0xff;
+    }
+    unsigned char cc = (unsigned char)c;
+    f->_cnt = 0;
+    if (tt__write(f->_file, &cc, 1) == 1) return c & 0xff;
+    f->_flag |= IOERR;
+    return EOF_;
+}
+
+/* ---- character and block I/O (the _nolock forms do the work) */
+static CDECL int tt__fgetc_nolock(void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    if (f->_cnt > 0) { f->_cnt--; return *(unsigned char *)f->_ptr++; }
+    return tt__filbuf(f);
+}
+static CDECL int tt__fputc_nolock(int c, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    if (f->_cnt > 0) { *f->_ptr++ = (char)c; f->_cnt--; return c & 0xff; }
+    return tt__flsbuf(c, f);
+}
+static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!size || !n) return 0;
+    if (!f || !p) { fail_pmt(EINVAL_); return 0; }
+    if (n > SIZE_MAX / size) { fail_pmt(EINVAL_); return 0; }
+    size_t left = size * n, done = 0;
+    int bufsize = 1;
+    if (buffered(f) || alloc_buffer(f)) bufsize = f->_bufsiz;
+    const char *s = (const char *)p;
+    while (left) {
+        if (f->_cnt < 0) { f->_flag |= IOERR; break; }
+        if (f->_cnt) {
+            size_t k = (size_t)f->_cnt > left ? left : (size_t)f->_cnt;
+            memcpy(f->_ptr, s, k);
+            f->_cnt -= (int)k; f->_ptr += k;
+            done += k; left -= k; s += k;
+        } else if (left >= (size_t)bufsize) {
+            size_t k = left / (size_t)bufsize * (size_t)bufsize;
+            if (k > 0x7FFFFFFF / (size_t)bufsize * (size_t)bufsize) k = 0x7FFFFFFF / (size_t)bufsize * (size_t)bufsize;
+            if (flush_buffer(f) == EOF_) break;
+            if (tt__write(f->_file, s, (unsigned)k) <= 0) { f->_flag |= IOERR; break; }
+            done += k; left -= k; s += k;
+        } else {
+            if (tt__flsbuf((unsigned char)*s, f) == EOF_) break;
+            done++; left--; s++;
+        }
+    }
+    return done / size;
+}
+static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!size || !n) return 0;
+    if (!f || !p) { fail_pmt(EINVAL_); return 0; }
+    if (n > SIZE_MAX / size) { fail_pmt(EINVAL_); return 0; }
+    size_t left = size * n, got = 0, pread = 0;
+    char *d = (char *)p;
+    if (f->_cnt > 0) {
+        size_t k = left > (size_t)f->_cnt ? (size_t)f->_cnt : left;
+        memcpy(d, f->_ptr, k);
+        f->_cnt -= (int)k; f->_ptr += k;
+        got += k; left -= k; d += k;
+    } else if (!(f->_flag & IOREAD)) {
+        if (f->_flag & IORW) f->_flag |= IOREAD;
+        else return 0;
+    }
+    if (left && !buffered(f)) alloc_buffer(f);
+    while (left) {
+        int r;
+        int bs = f->_bufsiz ? f->_bufsiz : INTERNAL_BUFSIZ;
+        if (!f->_cnt && left < (size_t)f->_bufsiz && (f->_flag & (IOMYBUF | IOUSERBUF))) {
+            r = tt__read(f->_file, f->_base, (unsigned)f->_bufsiz);
+            f->_ptr = f->_base;
+            if (r != -1) { f->_cnt = r; if ((size_t)r > left) r = (int)left; }
+            /* the buffer reached the end but this read did not: not at EOF yet */
+            if (r > 0 && r < f->_cnt) { fdinfo(f)->wxflag &= ~WX_ATEOF; f->_flag &= ~IOEOF; }
+            if (r > 0) { memcpy(d, f->_ptr, (size_t)r); f->_cnt -= r; f->_ptr += r; }
+        } else if (left > INT_MAX) r = tt__read(f->_file, d, INT_MAX);
+        else if (left < (size_t)bs) r = tt__read(f->_file, d, (unsigned)left);
+        else r = tt__read(f->_file, d, (unsigned)(left - left % (size_t)bs));
+        if (r > 0) { pread += (size_t)r; left -= (size_t)r; d += r; }
+        if (fdinfo(f)->wxflag & WX_ATEOF) f->_flag |= IOEOF;
+        else if (r == -1) { f->_flag |= IOERR; pread = 0; left = 0; }
+        if (r < 1) break;
+    }
+    got += pread;
+    return got / size;
+}
+static CDECL int tt__ungetc_nolock(int c, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    if (c == EOF_ || !((f->_flag & IOREAD) || ((f->_flag & IORW) && !(f->_flag & IOWRT)))) return EOF_;
+    if ((!buffered(f) && alloc_buffer(f)) || (!f->_cnt && f->_ptr == f->_base)) f->_ptr++;
+    if (f->_ptr > f->_base) {
+        f->_ptr--;
+        if (f->_flag & IOSTRG) { if (*f->_ptr != (char)c) { f->_ptr++; return EOF_; } }
+        else *f->_ptr = (char)c;
+        f->_cnt++;
+        f->_flag &= ~(IOERR | IOEOF);
+        f->_flag |= IOREAD;
+        return c & 0xff;
+    }
+    return EOF_;
+}
+namespace {
+/* the stream's descriptor converts wide characters itself (binary or a Unicode text mode) */
+bool wide_raw(const FILEm *f) { ioinfo *i = fdinfo(f); return get_textmode(i) != TM_ANSI || !(i->wxflag & WX_TEXT); }
+}
+/* fgetwc: two bytes in binary and Unicode modes, a multibyte character (UTF-8: the ANSI code page) in text mode */
+static CDECL unsigned short tt__fgetwc_nolock(void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) { fail_pmt(EINVAL_); return WEOF_; }
+    if (wide_raw(f)) {
+        unsigned char b[2];
+        for (int k = 0; k < 2; k++) { int c = tt__fgetc_nolock(f); if (c == EOF_) return WEOF_; b[k] = (unsigned char)c; }
+        return (unsigned short)(b[0] | b[1] << 8);
+    }
+    int c = tt__fgetc_nolock(f);
+    if (c == EOF_) return WEOF_;
+    int len = utf8_len((unsigned char)c);
+    if (c < 0xc2 || c > 0xf4 || len == 1) return (unsigned short)c;   /* not a lead byte: the byte itself */
+    char mb[4] = { (char)c };
+    for (int k = 1; k < len; k++) {
+        int d = tt__fgetc_nolock(f);
+        if (d == EOF_) return WEOF_;
+        if ((d & 0xc0) != 0x80) { tt__ungetc_nolock(d, f); errno = 42 /* EILSEQ */; return WEOF_; }
+        mb[k] = (char)d;
+    }
+    WCHAR w[2];
+    if (u8_to_u16(mb, len, w, 2) < 1) { errno = 42; return WEOF_; }
+    return w[0];   /* a character outside the BMP: its first surrogate (wint_t has 16 bits) */
+}
+static CDECL unsigned short tt__fputwc_nolock(unsigned short wc, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) { fail_pmt(EINVAL_); return WEOF_; }
+    if (!wide_raw(f)) {
+        char mb[4];
+        WCHAR w = wc;
+        if (w >= 0xD800 && w < 0xE000) { errno = 42; return WEOF_; }
+        int n = tt_utf16_to_utf8(&w, 1, mb, 4);
+        if (n <= 0 || tt__fwrite_nolock(mb, (size_t)n, 1, f) != 1) return WEOF_;
+        return wc;
+    }
+    return tt__fwrite_nolock(&wc, 2, 1, f) == 1 ? wc : WEOF_;
+}
+static CDECL unsigned short tt__ungetwc_nolock(unsigned short wc, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) { fail_pmt(EINVAL_); return WEOF_; }
+    if (wc == WEOF_) return WEOF_;
+    unsigned char b[4];
+    int n;
+    if (wide_raw(f)) { b[0] = (unsigned char)wc; b[1] = (unsigned char)(wc >> 8); n = 2; }
+    else { WCHAR w = wc; n = tt_utf16_to_utf8(&w, 1, (char *)b, 4); if (n <= 0) return WEOF_; }
+    for (int k = n - 1; k >= 0; k--) if (tt__ungetc_nolock(b[k], f) != b[k]) return WEOF_;
+    return wc;
+}
+
+static CDECL int tt_fgetc(void *f) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__fgetc_nolock(f); }
+static CDECL int tt_fputc(int c, void *f) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__fputc_nolock(c, f); }
+static CDECL int tt_ungetc(int c, void *f) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__ungetc_nolock(c, f); }
+static CDECL unsigned short tt_fgetwc(void *f) { if (!f) { fail_pmt(EINVAL_); return WEOF_; } FLock l(f); return tt__fgetwc_nolock(f); }
+static CDECL unsigned short tt_fputwc(unsigned short c, void *f) { if (!f) { fail_pmt(EINVAL_); return WEOF_; } FLock l(f); return tt__fputwc_nolock(c, f); }
+static CDECL unsigned short tt_ungetwc(unsigned short c, void *f) { if (!f) { fail_pmt(EINVAL_); return WEOF_; } FLock l(f); return tt__ungetwc_nolock(c, f); }
+static CDECL size_t tt_fwrite(const void *p, size_t s, size_t n, void *f) { if (!f) { if (s && n) fail_pmt(EINVAL_); return 0; } FLock l(f); return tt__fwrite_nolock(p, s, n, f); }
+static CDECL size_t tt_fread(void *p, size_t s, size_t n, void *f) { if (!f) { if (s && n) fail_pmt(EINVAL_); return 0; } FLock l(f); return tt__fread_nolock(p, s, n, f); }
+static CDECL int tt_getchar(void) { return tt_fgetc(&iob[0]); }
+static CDECL int tt_putchar(int c) { return tt_fputc(c, &iob[1]); }
+static CDECL int tt__getchar_nolock(void) { return tt__fgetc_nolock(&iob[0]); }
+static CDECL int tt__putchar_nolock(int c) { return tt__fputc_nolock(c, &iob[1]); }
+static CDECL unsigned short tt_getwchar(void) { return tt_fgetwc(&iob[0]); }
+static CDECL unsigned short tt_putwchar(unsigned short c) { return tt_fputwc(c, &iob[1]); }
+static CDECL unsigned short tt__getwchar_nolock(void) { return tt__fgetwc_nolock(&iob[0]); }
+static CDECL unsigned short tt__putwchar_nolock(unsigned short c) { return tt__fputwc_nolock(c, &iob[1]); }
+
+/* fread_s: the destination size is checked before anything lands past it */
+static CDECL size_t tt__fread_nolock_s(void *buf, size_t bufsize, size_t elsize, size_t count, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) { if (buf && bufsize) memset(buf, 0, bufsize); fail_pmt(EINVAL_); return 0; }
+    if (!elsize || !count) return 0;
+    if (!buf) { fail_pmt(EINVAL_); return 0; }
+    if (SIZE_MAX / count < elsize) { fail_pmt(EINVAL_); return 0; }
+    size_t left = elsize * count, pos = 0;
+    while (left) {
+        if (f->_cnt > 0) {
+            size_t k = left < (size_t)f->_cnt ? left : (size_t)f->_cnt;
+            if (k > bufsize - pos) { memset(buf, 0, bufsize); fail_pmt(ERANGE_); return 0; }
+            tt__fread_nolock((char *)buf + pos, 1, k, f);
+            pos += k; left -= k;
+        } else {
+            int c = tt__filbuf(f);
+            if (c == EOF_) break;
+            if (pos == bufsize) { memset(buf, 0, bufsize); fail_pmt(ERANGE_); return 0; }
+            ((char *)buf)[pos++] = (char)c;
+            left--;
+        }
+    }
+    return pos / elsize;
+}
+static CDECL size_t tt_fread_s(void *buf, size_t bufsize, size_t elsize, size_t count, void *f)
+{
+    if (!f) { if (buf && bufsize) memset(buf, 0, bufsize); fail_pmt(EINVAL_); return 0; }
+    if (!elsize || !count) return 0;
+    FLock l(f);
+    return tt__fread_nolock_s(buf, bufsize, elsize, count, f);
+}
+
+/* ---- strings */
+static CDECL char *tt_fgets(char *s, int size, void *f)
+{
+    if (!f || !s || size <= 0) { fail_pmt(EINVAL_); return nullptr; }
+    FLock l(f);
+    char *start = s;
+    int c = EOF_;
+    while (size > 1 && (c = tt__fgetc_nolock(f)) != EOF_ && c != '\n') { *s++ = (char)c; size--; }
+    if (c == EOF_ && s == start) return nullptr;
+    if (c != EOF_ && size > 1) *s++ = (char)c;
+    *s = 0;
+    return start;
+}
+static CDECL WCHAR *tt_fgetws(WCHAR *s, int size, void *f)
+{
+    if (!f || !s || size <= 0) { fail_pmt(EINVAL_); return nullptr; }
+    FLock l(f);
+    WCHAR *start = s;
+    unsigned short c = WEOF_;
+    while (size > 1 && (c = tt__fgetwc_nolock(f)) != WEOF_ && c != '\n') { *s++ = c; size--; }
+    if (c == WEOF_ && s == start) return nullptr;
+    if (c != WEOF_ && size > 1) *s++ = c;
+    *s = 0;
+    return start;
+}
+static CDECL int tt_fputs(const char *s, void *fp)
+{
+    if (!s || !fp) return fail_pmt(EINVAL_);
+    FILEm *f = (FILEm *)fp;
+    FLock l(f);
+    size_t n = strlen(s);
+    bool tmp = add_std_buffer(f);
+    int r = tt__fwrite_nolock(s, 1, n, f) == n ? 0 : EOF_;
+    if (tmp) remove_std_buffer(f);
+    return r;
+}
+static CDECL int tt_fputws(const WCHAR *s, void *fp)
+{
+    if (!s || !fp) return fail_pmt(EINVAL_);
+    FILEm *f = (FILEm *)fp;
+    FLock l(f);
+    size_t n = tt_wcslen(s);
+    if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, f) == n ? 0 : EOF_;
+    bool tmp = add_std_buffer(f);
+    bool ok = true;
+    for (size_t k = 0; k < n && ok; k++) ok = tt__fputwc_nolock(s[k], f) != WEOF_;
+    if (tmp) remove_std_buffer(f);
+    return ok ? 0 : (int)WEOF_;
+}
+static CDECL int tt_puts(const char *s)
+{
+    if (!s) return fail_pmt(EINVAL_);
+    FILEm *f = &iob[1];
+    FLock l(f);
+    size_t n = strlen(s);
+    bool tmp = add_std_buffer(f);
+    int r = tt__fwrite_nolock(s, 1, n, f) == n && tt__fwrite_nolock("\n", 1, 1, f) == 1 ? 0 : EOF_;
+    if (tmp) remove_std_buffer(f);
+    return r;
+}
+static CDECL int tt__putws(const WCHAR *s)
+{
+    if (!s) return fail_pmt(EINVAL_);
+    FILEm *f = &iob[1];
+    FLock l(f);
+    if (tt_fputws(s, f) || tt__fputwc_nolock('\n', f) == WEOF_) return (int)WEOF_;
+    return 0;
+}
+/* gets_s: a line from stdin without the newline (and without CRs); too long is an invalid parameter */
+static CDECL char *tt_gets_s(char *buf, size_t len)
+{
+    if (!buf || !len) { fail_pmt(EINVAL_); return nullptr; }
+    char *start = buf;
+    int c;
+    {
+        FLock l(&iob[0]);
+        for (c = tt__fgetc_nolock(&iob[0]); len && c != EOF_ && c != '\n'; c = tt__fgetc_nolock(&iob[0]))
+            if (c != '\r') { *buf++ = (char)c; len--; }
+    }
+    if (!len) { *start = 0; tt_crt_invalid_parameter(); errno = ERANGE_; return nullptr; }
+    if (c == EOF_ && buf == start) return nullptr;
+    *buf = 0;
+    return start;
+}
+static CDECL char *tt_gets(char *buf) { return tt_gets_s(buf, (size_t)-1); }
+static CDECL WCHAR *tt__getws_s(WCHAR *buf, size_t len)
+{
+    if (!buf || !len) { fail_pmt(EINVAL_); return nullptr; }
+    WCHAR *start = buf;
+    unsigned short c;
+    {
+        FLock l(&iob[0]);
+        for (c = tt__fgetwc_nolock(&iob[0]); len && c != WEOF_ && c != '\n'; c = tt__fgetwc_nolock(&iob[0]))
+            if (c != '\r') { *buf++ = c; len--; }
+    }
+    if (!len) { *start = 0; tt_crt_invalid_parameter(); errno = ERANGE_; return nullptr; }
+    if (c == WEOF_ && buf == start) return nullptr;
+    *buf = 0;
+    return start;
+}
+static CDECL WCHAR *tt__getws(WCHAR *buf) { return tt__getws_s(buf, (size_t)-1); }
+/* _getw/_putw: an int's bytes */
+static CDECL int tt__getw(void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    FLock l(f);
+    int v; unsigned char *b = (unsigned char *)&v;
+    for (size_t k = 0; k < sizeof v; k++) {
+        int c = tt__fgetc_nolock(f);
+        if (c == EOF_) { f->_flag |= IOEOF; return EOF_; }
+        b[k] = (unsigned char)c;
+    }
+    return v;
+}
+static CDECL int tt__putw(int v, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    FLock l(f);
+    if (tt__fwrite_nolock(&v, sizeof v, 1, f) == 1) return v;
+    f->_flag |= IOERR;
+    return EOF_;
+}
+
+/* printf's output (msvcrt_printf.cpp): narrow bytes, or wide characters converted as fputwc does */
+extern "C" int tt_crt_write_file(void *fp, const char *s, size_t n)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    FLock l(f);
+    bool tmp = add_std_buffer(f);
+    int r = tt__fwrite_nolock(s, 1, n, f) == n ? (int)n : -1;
+    if (tmp) remove_std_buffer(f);
+    return r;
+}
+extern "C" int tt_crt_write_file_w(void *fp, const WCHAR *s, size_t n)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    FLock l(f);
+    if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, f) == n ? (int)n : -1;
+    bool tmp = add_std_buffer(f);
+    int r = (int)n;
+    for (size_t k = 0; k < n; k++) if (tt__fputwc_nolock(s[k], f) == WEOF_) { r = -1; break; }
+    if (tmp) remove_std_buffer(f);
+    return r;
+}
+
+/* ---- position */
+namespace {
+/* the file bytes the UTF-16 characters of a Unicode text stream's write buffer become */
+int64_t wide_out_bytes(const char *p, size_t n, textmode tm)
+{
+    int64_t r = 0;
+    for (size_t k = 0; k + 1 < n; k += 2) {
+        WCHAR c; memcpy(&c, p + k, 2);
+        if (tm == TM_UTF16) r += c == '\n' ? 4 : 2;
+        else if (c == '\n') r += 2;
+        else if (c < 0x80) r += 1;
+        else if (c < 0x800) r += 2;
+        else if (c >= 0xD800 && c < 0xDC00 && k + 3 < n) {
+            WCHAR d; memcpy(&d, p + k + 2, 2);
+            if (d >= 0xDC00 && d < 0xE000) { r += 4; k += 2; } else r += 3;
+        } else r += 3;
+    }
+    return r;
+}
+/* ccs=UTF-8 reading: the last read turned the file bytes before lowio into the buffer; read them again
+ * and step over the UTF-8 characters (CRLF as one) the program has consumed, as the UCRT does */
+int64_t utf8_read_pos(FILEm *f, int64_t lowio)
+{
+    IoLock l(f->_file);
+    ioinfo *i = l.i;
+    if (i == &badioinfo) return fail(EBADF_);
+    int64_t start = lowio - u8_raw[f->_file];
+    size_t consumed = (size_t)(f->_ptr - f->_base) / 2;
+    if (!consumed || start >= lowio) return start;
+    DWORD n = (DWORD)(lowio - start), got = 0;
+    char small[2048];
+    char *heap = n > sizeof small ? (char *)malloc(n) : nullptr;
+    if (n > sizeof small && !heap) return fail(ENOMEM_);
+    struct Free { char *p; ~Free() { free(p); } } free_heap{heap};
+    char *b = heap ? heap : small;
+    bool ok = KCALL(SetFilePointerEx, i->handle, start, (int64_t *)nullptr, (DWORD)0) && rf(i->handle, b, n, &got);
+    KCALL(SetFilePointerEx, i->handle, lowio, (int64_t *)nullptr, (DWORD)0);
+    if (!ok) { set_errno_last(); return -1; }
+    size_t w = 0;
+    DWORD p = 0;
+    while (w < consumed && p < got && b[p] != 0x1a) {
+        if (b[p] == '\r' && p + 1 < got && b[p + 1] == '\n') { p += 2; w++; continue; }
+        uint32_t cp;
+        int len = u8_decode(b + p, (int)(got - p), &cp);
+        size_t units = cp >= 0x10000 ? 2 : 1;
+        if (w + units > consumed) break;   /* half a surrogate pair consumed: the character's start */
+        w += units;
+        p += (DWORD)len;
+    }
+    return start + p;
+}
+}
+static CDECL int64_t tt__ftelli64_nolock(void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    int64_t pos = tt__telli64(f->_file);
+    if (pos == -1) return -1;
+    if (!(f->_flag & (IOMYBUF | IOUSERBUF))) return pos;
+    ioinfo *fi = fdinfo(f);
+    bool text = fi->wxflag & WX_TEXT;
+    textmode tm = text ? get_textmode(fi) : TM_ANSI;
+    /* ANSI text: every '\n' was "\r\n" in the file; UTF-16 text the same in two-byte units */
+    int step = tm == TM_UTF16 ? 2 : 1;
+    auto is_nl = [&](const char *p) { return p[0] == '\n' && (step == 1 || p[1] == 0); };
+    if (f->_flag & IOWRT) {
+        if (tm != TM_ANSI) return pos + wide_out_bytes(f->_base, (size_t)(f->_ptr - f->_base), tm);
+        pos += f->_ptr - f->_base;
+        if (text) for (char *p = f->_base; p < f->_ptr; p++) if (*p == '\n') pos++;
+    } else if (!f->_cnt) {
+    } else if (tm == TM_UTF8) {
+        return utf8_read_pos(f, pos);
+    } else if (tt__lseeki64(f->_file, 0, 2) == pos) {
+        pos -= f->_cnt;
+        if (text) for (int k = 0; k + step <= f->_cnt; k += step) if (is_nl(f->_ptr + k)) pos -= step;
+    } else {
+        if (tt__lseeki64(f->_file, pos, 0) != pos) return -1;
+        pos -= f->_bufsiz;
+        pos += f->_ptr - f->_base;
+        if (text) {
+            if (fdinfo(f)->wxflag & WX_READNL) pos -= step;
+            for (char *p = f->_base; p + step <= f->_ptr; p += step) if (is_nl(p)) pos += step;
+        }
+    }
+    return pos;
+}
+static CDECL int64_t tt__ftelli64(void *f) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__ftelli64_nolock(f); }
+static CDECL LONG tt__ftell_nolock(void *f)
+{
+    int64_t p = tt__ftelli64_nolock(f);
+    if (p > 0x7FFFFFFF) { errno = EINVAL_; return -1; }
+    return (LONG)p;
+}
+static CDECL LONG tt_ftell(void *f) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__ftell_nolock(f); }
+static CDECL int tt__fseeki64_nolock(void *fp, int64_t off, int whence)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f || whence < 0 || whence > 2) return fail_pmt(EINVAL_);
+    if (whence == 1 && (f->_flag & IOREAD)) {
+        int64_t cur = tt__ftelli64_nolock(f);
+        if (cur < 0) return -1;
+        whence = 0;
+        off += cur;
+    }
+    flush_buffer(f);
+    if (f->_flag & IORW) f->_flag &= ~(IOREAD | IOWRT);
+    f->_flag &= ~IOEOF;
+    return tt__lseeki64(f->_file, off, whence) == -1 ? -1 : 0;
+}
+static CDECL int tt__fseeki64(void *f, int64_t off, int whence) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__fseeki64_nolock(f, off, whence); }
+static CDECL int tt__fseek_nolock(void *f, LONG off, int whence) { return tt__fseeki64_nolock(f, off, whence); }
+static CDECL int tt_fseek(void *f, LONG off, int whence) { return tt__fseeki64(f, off, whence); }
+static CDECL void tt_rewind(void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) { fail_pmt(EINVAL_); return; }
+    FLock l(f);
+    tt__fseeki64_nolock(f, 0, 0);
+    f->_flag &= ~(IOERR | IOEOF);
+}
+static CDECL int tt_fgetpos(void *f, int64_t *pos)
+{
+    if (!f || !pos) return fail_pmt(EINVAL_);
+    *pos = tt__ftelli64(f);
+    return *pos == -1 ? -1 : 0;
+}
+static CDECL int tt_fsetpos(void *f, const int64_t *pos) { if (!f || !pos) return fail_pmt(EINVAL_); return tt__fseeki64(f, *pos, 0); }
+
+/* ---- state */
+static CDECL int tt_feof(void *f) { if (!f) return fail_pmt(EINVAL_), 0; return ((FILEm *)f)->_flag & IOEOF; }
+static CDECL int tt_ferror(void *f) { if (!f) return fail_pmt(EINVAL_), 0; return ((FILEm *)f)->_flag & IOERR; }
+namespace {
+/* clearerr also forgets the descriptor's end of file (FEOFLAG), as the CRT does: a program following a
+ * growing file, or reading the console after Ctrl-Z, reads on */
+void clear_err_eof(FILEm *f)
+{
+    f->_flag &= ~(IOERR | IOEOF);
+    if (f->_file < 0) return;
+    IoLock l(f->_file);
+    if (l.i != &badioinfo) l.i->wxflag &= ~WX_ATEOF;
+}
+}
+static CDECL void tt_clearerr(void *f) { if (!f) { fail_pmt(EINVAL_); return; } FLock l(f); clear_err_eof((FILEm *)f); }
+static CDECL int tt_clearerr_s(void *f) { if (!f) { fail_pmt(EINVAL_); return EINVAL_; } FLock l(f); clear_err_eof((FILEm *)f); return 0; }
+static CDECL int tt__fileno(void *f) { if (!f) return fail_pmt(EINVAL_); return ((FILEm *)f)->_file; }
+static CDECL int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    if (mode != 4 && mode != 0 && mode != 0x40) return fail_pmt(EINVAL_);   /* _IONBF, _IOFBF, _IOLBF */
+    if (mode != 4 && (size < 2 || size > INT_MAX)) return fail_pmt(EINVAL_);
+    FLock l(f);
+    flush_buffer(f);
+    if (f->_flag & IOMYBUF) free(f->_base);
+    f->_flag &= ~(IONBF | IOMYBUF | IOUSERBUF);
+    f->_cnt = 0;
+    if (mode == 4) { f->_flag |= IONBF; f->_base = f->_ptr = (char *)&f->_charbuf; f->_bufsiz = 2; }
+    else if (buf) { f->_base = f->_ptr = buf; f->_flag |= IOUSERBUF; f->_bufsiz = (int)size; }
+    else {
+        f->_base = f->_ptr = (char *)malloc(size);
+        if (!f->_base) { f->_bufsiz = 0; return -1; }
+        f->_flag |= IOMYBUF;
+        f->_bufsiz = (int)size;
+    }
+    return 0;
+}
+static CDECL void tt_setbuf(void *f, char *buf) { tt_setvbuf(f, buf, buf ? 0 : 4, 512); }
+static CDECL int tt__get_stream_buffer_pointers(void *fp, char ***base, char ***ptr, int **count)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) { fail_pmt(EINVAL_); return EINVAL_; }
+    if (base) *base = &f->_base;
+    if (ptr) *ptr = &f->_ptr;
+    if (count) *count = &f->_cnt;
+    return 0;
+}
+
+/* ---- flushing */
+static CDECL int tt__fflush_nolock(void *fp);
+namespace {
+int flush_all(int mask)
+{
+    int n = 0;
+    FilesLock fl;
+    for (int k = 0; k < stream_idx && k < max_streams; k++) {
+        FILEm *f = get_file(k);
+        if (f && (f->_flag & mask)) { FLock l(f); tt__fflush_nolock(f); n++; }
+    }
+    return n;
+}
+}
+static CDECL int tt__fflush_nolock(void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) { flush_all(IOWRT); return 0; }
+    int r = flush_buffer(f);
+    if (!r && (f->_flag & IOCOMMIT)) r = tt__commit(f->_file) ? EOF_ : 0;
+    return r;
+}
+static CDECL int tt_fflush(void *f) { if (!f) { flush_all(IOWRT); return 0; } FLock l(f); return tt__fflush_nolock(f); }
+static CDECL int tt__flushall(void) { return flush_all(IOWRT | IOREAD); }
+void tt_crt_flush_all(void) { if (__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) flush_all(IOWRT); }
+
+/* ---- open and close */
+namespace {
+/* fopen's mode string; -1 (EINVAL) when it is not one */
+int parse_mode(const WCHAR *mode, int *oflags, int *sflags, bool ucrt)
+{
+    if (!mode) return fail_pmt(EINVAL_);
+    bool plus = false;
+    for (const WCHAR *m = mode; *m && *m != ','; m++) if (*m == '+') plus = true;
+    while (*mode == ' ') mode++;
+    switch (*mode++) {
+    case 'R': case 'r': *oflags = plus ? O_RDWR_ : 0; *sflags = plus ? IORW : IOREAD; break;
+    case 'W': case 'w': *oflags = O_CREAT_ | O_TRUNC_ | (plus ? O_RDWR_ : O_WRONLY_); *sflags = plus ? IORW : IOWRT; break;
+    case 'A': case 'a': *oflags = O_CREAT_ | O_APPEND_ | (plus ? O_RDWR_ : O_WRONLY_); *sflags = plus ? IORW : IOWRT; break;
+    default: return fail_pmt(EINVAL_);
+    }
+    *sflags |= crt_commode_;
+    while (*mode && *mode != ',') {
+        switch (*mode++) {
+        case 'B': case 'b': *oflags = (*oflags | O_BINARY_) & ~O_TEXT_; break;
+        case 't': *oflags = (*oflags | O_TEXT_) & ~O_BINARY_; break;
+        case 'x':   /* the UCRT's exclusive create ("wx"); msvcrt.dll ignores it */
+            if (!ucrt) break;
+            if ((*oflags & (O_CREAT_ | O_APPEND_)) != O_CREAT_) return fail_pmt(EINVAL_);
+            *oflags |= O_EXCL_;
+            break;
+        case 'D': *oflags |= O_TEMPORARY_; break;
+        case 'T': *oflags |= O_SHORT_LIVED_; break;
+        case 'c': *sflags |= IOCOMMIT; break;
+        case 'n': *sflags &= ~IOCOMMIT; break;
+        case 'N': *oflags |= O_NOINHERIT_; break;
+        case 'S': if (!(*oflags & O_RANDOM_)) *oflags |= O_SEQUENTIAL_; break;
+        case 'R': if (!(*oflags & O_SEQUENTIAL_)) *oflags |= O_RANDOM_; break;
+        default: break;
+        }
+    }
+    if (*mode == ',') {
+        mode++;
+        while (*mode == ' ') mode++;
+        if (mode[0] != 'c' || mode[1] != 'c' || mode[2] != 's') return fail_pmt(EINVAL_);
+        mode += 3;
+        while (*mode == ' ') mode++;
+        if (*mode != '=') return fail_pmt(EINVAL_);
+        mode++;
+        while (*mode == ' ') mode++;
+        auto prefix = [&](const char *p) { size_t k = 0; for (; p[k]; k++) { WCHAR c = mode[k]; if (c >= 'A' && c <= 'Z') c += 32; if (c != (WCHAR)p[k]) return (size_t)0; } return k; };
+        size_t k;
+        if ((k = prefix("utf-8"))) *oflags |= O_U8TEXT_;
+        else if ((k = prefix("utf-16le"))) *oflags |= O_U16TEXT_;
+        else if ((k = prefix("unicode"))) *oflags |= O_WTEXT_;
+        else return fail_pmt(EINVAL_);
+        mode += k;
+        while (*mode == ' ') mode++;
+    }
+    if (*mode) return fail_pmt(EINVAL_);
+    return 0;
+}
+FILEm *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
+{
+    int of, sf;
+    if (!path || !mode) { fail_pmt(EINVAL_); return nullptr; }
+    if (parse_mode(mode, &of, &sf, ucrt) < 0) return nullptr;
+    FilesLock fl;
+    int fd;
+    if (tt_crt_wsopen(path, of, share, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
+    FILEm *f = alloc_fp();
+    if (!f) { tt__close(fd); errno = EMFILE_; return nullptr; }
+    if (init_fp(f, fd, sf) < 0) { f->_flag = 0; tt__close(fd); return nullptr; }
+    return f;
+}
+FILEm *fsopen_a(const char *path, const char *mode, int share, bool ucrt)
+{
+    if (!path || !mode) { fail_pmt(EINVAL_); return nullptr; }
+    WCHAR *p = tt_u2w(path, -1), *m = tt_u2w(mode, -1);
+    FILEm *f = wfsopen(p, m, share, ucrt);
+    free(p); free(m);
+    return f;
+}
+}
+static CDECL void *tt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return wfsopen(p, m, sh, false); }
+static CDECL void *tt__fsopen(const char *p, const char *m, int sh) { return fsopen_a(p, m, sh, false); }
+static CDECL void *tt_fopen(const char *p, const char *m) { return fsopen_a(p, m, SH_DENYNO_, false); }
+static CDECL void *tt__wfopen(const WCHAR *p, const WCHAR *m) { return wfsopen(p, m, SH_DENYNO_, false); }
+static CDECL int tt_fopen_s(void **out, const char *p, const char *m)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = fsopen_a(p, m, SH_SECURE_, false);
+    return *out ? 0 : errno;
+}
+static CDECL int tt__wfopen_s(void **out, const WCHAR *p, const WCHAR *m)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = wfsopen(p, m, SH_SECURE_, false);
+    return *out ? 0 : errno;
+}
+/* the UCRT's versions know "x" */
+static CDECL void *ucrt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return wfsopen(p, m, sh, true); }
+static CDECL void *ucrt__fsopen(const char *p, const char *m, int sh) { return fsopen_a(p, m, sh, true); }
+static CDECL void *ucrt_fopen(const char *p, const char *m) { return fsopen_a(p, m, SH_DENYNO_, true); }
+static CDECL void *ucrt__wfopen(const WCHAR *p, const WCHAR *m) { return wfsopen(p, m, SH_DENYNO_, true); }
+static CDECL int ucrt_fopen_s(void **out, const char *p, const char *m)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = fsopen_a(p, m, SH_SECURE_, true);
+    return *out ? 0 : errno;
+}
+static CDECL int ucrt__wfopen_s(void **out, const WCHAR *p, const WCHAR *m)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = wfsopen(p, m, SH_SECURE_, true);
+    return *out ? 0 : errno;
+}
+static CDECL void *tt__wfdopen(int fd, const WCHAR *mode)
+{
+    int of, sf;
+    if (parse_mode(mode, &of, &sf, true) < 0) return nullptr;
+    FilesLock fl;
+    FILEm *f = alloc_fp();
+    if (!f) { errno = EMFILE_; return nullptr; }
+    if (init_fp(f, fd, sf) < 0) { f->_flag = 0; return nullptr; }
+    return f;
+}
+static CDECL void *tt__fdopen(int fd, const char *mode)
+{
+    if (!mode) { fail_pmt(EINVAL_); return nullptr; }
+    WCHAR *m = tt_u2w(mode, -1);
+    void *f = tt__wfdopen(fd, m);
+    free(m);
+    return f;
+}
+static CDECL int tt__fclose_nolock(void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f) return fail_pmt(EINVAL_);
+    if (!(f->_flag & (IOREAD | IOWRT | IORW))) { f->_flag = 0; return EOF_; }
+    int flag = f->_flag;
+    char *tmpname = f->_tmpfname;
+    f->_tmpfname = nullptr;
+    if (f->_flag & IOWRT) tt__fflush_nolock(f);
+    if (f->_flag & IOMYBUF) free(f->_base);
+    int r = tt__close(f->_file);
+    f->_ptr = f->_base = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */
+    f->_cnt = 0;
+    f->_flag = 0;
+    free(tmpname);   /* tmpfile: _O_TEMPORARY deleted it with the handle */
+    return r == -1 || (flag & IOERR) ? EOF_ : 0;
+}
+static CDECL int tt_fclose(void *f)
+{
+    if (!f) return fail_pmt(EINVAL_);
+    FLock l(f);
+    return tt__fclose_nolock(f);
+}
+static CDECL int tt__fcloseall(void)
+{
+    int n = 0;
+    FilesLock fl;
+    for (int k = 3; k < stream_idx && k < max_streams; k++) {
+        FILEm *f = get_file(k);
+        if (f && f->_flag && !tt_fclose(f)) n++;
+    }
+    return n;
+}
+static CDECL int tt__rmtmp(void)
+{
+    int n = 0;
+    FilesLock fl;
+    for (int k = 3; k < stream_idx && k < max_streams; k++) {
+        FILEm *f = get_file(k);
+        if (f && f->_tmpfname) { tt_fclose(f); n++; }
+    }
+    return n;
+}
+static CDECL void *tt__wfreopen(const WCHAR *path, const WCHAR *mode, void *fp)
+{
+    FILEm *f = (FILEm *)fp;
+    if (!f || !mode) { fail_pmt(EINVAL_); return nullptr; }
+    if (!path) { fail_pmt(EINVAL_); return nullptr; }   /* changing only the mode is not supported on Windows either */
+    FilesLock fl;
+    tt_fclose(f);
+    int of, sf, fd;
+    if (parse_mode(mode, &of, &sf, true) < 0) return nullptr;
+    if (tt_crt_wsopen(path, of, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
+    if (init_fp(f, fd, sf) < 0) { f->_flag = 0; tt__close(fd); return nullptr; }
+    return f;
+}
+static CDECL void *tt_freopen(const char *path, const char *mode, void *f)
+{
+    if (!path || !mode || !f) { fail_pmt(EINVAL_); return nullptr; }
+    WCHAR *p = tt_u2w(path, -1), *m = tt_u2w(mode, -1);
+    void *r = tt__wfreopen(p, m, f);
+    free(p); free(m);
+    return r;
+}
+static CDECL int tt_freopen_s(void **out, const char *p, const char *m, void *f)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = tt_freopen(p, m, f);
+    return *out ? 0 : errno;
+}
+static CDECL int tt__wfreopen_s(void **out, const WCHAR *p, const WCHAR *m, void *f)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = tt__wfreopen(p, m, f);
+    return *out ? 0 : errno;
+}
+static CDECL int tt__getmaxstdio(void) { return max_streams; }
+/* msvcrt.dll allows 2048 streams, the UCRT 8192 */
+static int setmaxstdio(int n, int limit)
+{
+    FilesLock fl;
+    if (n < IOB_ENTRIES || n > limit || n < stream_idx) return fail(EINVAL_);
+    return max_streams = n;
+}
+static CDECL int tt__setmaxstdio(int n) { return setmaxstdio(n, 2048); }
+static CDECL int ucrt__setmaxstdio(int n) { return setmaxstdio(n, MAX_STREAMS); }
+
+/* tmpfile: a new binary update stream on a file in the temporary directory that goes away with its
+ * handle (_O_TEMPORARY); the name is kept in _tmpfname for _rmtmp */
+static CDECL void *tt_tmpfile(void)
+{
+    typedef DWORD (WINAPI *gtp_t)(DWORD, WCHAR *);
+    static gtp_t gtp;
+    if (!gtp) gtp = k32<gtp_t>("GetTempPathW");
+    WCHAR dir[260];
+    DWORD n;
+    { KeepErrno k; n = gtp(260, dir); }
+    if (!n || n >= 240) { errno = ENOENT_; return nullptr; }
+    static unsigned counter;
+    FilesLock fl;
+    for (int tries = 0; tries < 1000; tries++) {
+        char name[48];
+        snprintf(name, sizeof name, "t%x.%x", (unsigned)getpid(), __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED));
+        WCHAR path[300];
+        memcpy(path, dir, n * sizeof(WCHAR));
+        size_t k = n;
+        for (const char *c = name; *c; c++) path[k++] = (WCHAR)*c;
+        path[k] = 0;
+        int fd;
+        int r = tt_crt_wsopen(path, O_CREAT_ | O_EXCL_ | O_BINARY_ | O_RDWR_ | O_TEMPORARY_, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0);
+        if (r == EEXIST_) continue;
+        if (r) return nullptr;
+        FILEm *f = alloc_fp();
+        if (!f) { tt__close(fd); errno = EMFILE_; return nullptr; }
+        if (init_fp(f, fd, IORW) < 0) { f->_flag = 0; tt__close(fd); return nullptr; }
+        f->_tmpfname = tt_w2u(path, -1);
+        return f;
+    }
+    errno = EEXIST_;
+    return nullptr;
+}
+static CDECL int tt_tmpfile_s(void **out)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = tt_tmpfile();
+    return *out ? 0 : errno;
+}
+
+/* ---- the standard streams */
+static CDECL void *tt___iob_func(void) { ensure_init(); return iob; }
+static CDECL void *tt___acrt_iob_func(unsigned i) { ensure_init(); return i < 3 ? &iob[i] : nullptr; }
+static CDECL void *ucrt___acrt_iob_func(unsigned i) { ucrt_streams = true; return tt___acrt_iob_func(i); }
+extern "C" void tt_crt_io_init(void) { ensure_init(); }
+
+/* perror: "s: message\n" straight to descriptor 2, after stderr's buffer */
+static CDECL void tt_perror(const char *s)
+{
+    int e = errno;
+    static char *(CDECL *se)(int);
+    if (!se) se = (char *(CDECL *)(int))tt_builtin_lookup("msvcrt", "strerror");
+    const char *msg = se ? se(e) : "Unknown error";
+    FLock l(&iob[2]);
+    tt__fflush_nolock(&iob[2]);
+    if (s && *s) { tt__write(2, s, (unsigned)strlen(s)); tt__write(2, ": ", 2); }
+    tt__write(2, msg, (unsigned)strlen(msg));
+    tt__write(2, "\n", 1);
+    errno = e;
+}
+static CDECL void tt__wperror(const WCHAR *s) { char *a = s ? tt_w2u(s, -1) : nullptr; tt_perror(a); free(a); }
+
+TT_EXPORTS("msvcrt", crt_io,
+    { "__pioinfo", (void *)tt_crt_pioinfo }, { "__badioinfo", (void *)&badioinfo }, { "_iob", (void *)iob },
+    { "_fmode", (void *)&crt_fmode_ }, { "_commode", (void *)&crt_commode_ },
+    TT_X(_open), TT_X(_wopen), TT_X(_sopen), TT_X(_wsopen), TT_X(_sopen_s), TT_X(_wsopen_s), TT_X(_sopen_s_nolock), TT_X(_wsopen_s_nolock),
+    TT_X(_sopen_dispatch), TT_X(_wsopen_dispatch), TT_X(_creat), TT_X(_wcreat), TT_X(_open_osfhandle), TT_X(_get_osfhandle), TT_X(_close),
+    TT_X(_dup), TT_X(_dup2), TT_X(_lseek), TT_X(_lseeki64), TT_X(_tell), TT_X(_telli64), TT_X(_isatty), TT_X(_eof), TT_X(_setmode),
+    TT_X(_read), TT_X(_write), TT_X(_commit), TT_X(_chsize), TT_X(_chsize_s), TT_X(_filelength), TT_X(_filelengthi64), TT_X(_locking),
+    TT_X(_pipe), TT_X(__p__fmode), TT_X(__p__commode), TT_X(_set_fmode), TT_X(_get_fmode), TT_X(_umask), TT_X(_umask_s),
+    { "_close_nolock", (void *)tt__close }, { "_read_nolock", (void *)tt__read }, { "_write_nolock", (void *)tt__write },
+    { "_lseek_nolock", (void *)tt__lseek }, { "_lseeki64_nolock", (void *)tt__lseeki64 }, { "_commit_nolock", (void *)tt__commit },
+    TT_X(_lock_file), TT_X(_unlock_file), TT_X(_filbuf), TT_X(_flsbuf), TT_X(__iob_func), { "__p__iob", (void *)tt___iob_func }, TT_X(__acrt_iob_func),
+    TT_X(fgetc), TT_X(fputc), TT_X(ungetc), { "getc", (void *)tt_fgetc }, { "putc", (void *)tt_fputc }, TT_X(getchar), TT_X(putchar),
+    { "_fgetchar", (void *)tt_getchar }, { "_fputchar", (void *)tt_putchar },
+    TT_X(_fgetc_nolock), TT_X(_fputc_nolock), TT_X(_ungetc_nolock), { "_getc_nolock", (void *)tt__fgetc_nolock }, { "_putc_nolock", (void *)tt__fputc_nolock },
+    TT_X(_getchar_nolock), TT_X(_putchar_nolock),
+    TT_X(fgetwc), TT_X(fputwc), TT_X(ungetwc), { "getwc", (void *)tt_fgetwc }, { "putwc", (void *)tt_fputwc }, TT_X(getwchar), TT_X(putwchar),
+    { "_fgetwchar", (void *)tt_getwchar }, { "_fputwchar", (void *)tt_putwchar }, TT_X(_fgetwc_nolock), TT_X(_fputwc_nolock), TT_X(_ungetwc_nolock),
+    { "_getwc_nolock", (void *)tt__fgetwc_nolock }, { "_putwc_nolock", (void *)tt__fputwc_nolock }, TT_X(_getwchar_nolock), TT_X(_putwchar_nolock),
+    TT_X(fread), TT_X(fwrite), TT_X(_fread_nolock), TT_X(_fwrite_nolock), TT_X(fread_s), TT_X(_fread_nolock_s),
+    TT_X(fgets), TT_X(fgetws), TT_X(fputs), TT_X(fputws), TT_X(puts), TT_X(_putws), TT_X(gets), TT_X(gets_s), TT_X(_getws), TT_X(_getws_s),
+    TT_X(_getw), TT_X(_putw),
+    TT_X(ftell), TT_X(_ftelli64), TT_X(_ftell_nolock), TT_X(_ftelli64_nolock), TT_X(fseek), TT_X(_fseeki64), TT_X(_fseek_nolock),
+    TT_X(_fseeki64_nolock), TT_X(rewind), TT_X(fgetpos), TT_X(fsetpos),
+    TT_X(feof), TT_X(ferror), TT_X(clearerr), TT_X(clearerr_s), TT_X(_fileno), TT_X(setvbuf), TT_X(setbuf), TT_X(_get_stream_buffer_pointers),
+    TT_X(fflush), TT_X(_fflush_nolock), TT_X(_flushall),
+    TT_X(fopen), TT_X(_wfopen), TT_X(fopen_s), TT_X(_wfopen_s), TT_X(_fsopen), TT_X(_wfsopen), TT_X(_fdopen), TT_X(_wfdopen),
+    TT_X(fclose), TT_X(_fclose_nolock), TT_X(_fcloseall), TT_X(_rmtmp), TT_X(freopen), TT_X(_wfreopen), TT_X(freopen_s), TT_X(_wfreopen_s),
+    TT_X(_getmaxstdio), TT_X(_setmaxstdio), TT_X(perror), TT_X(_wperror), TT_X(tmpfile), TT_X(tmpfile_s))
+TT_EXPORTS("ucrtbase", ucrt_io,
+    { "__acrt_iob_func", (void *)ucrt___acrt_iob_func }, { "fopen", (void *)ucrt_fopen }, { "_wfopen", (void *)ucrt__wfopen },
+    { "fopen_s", (void *)ucrt_fopen_s }, { "_wfopen_s", (void *)ucrt__wfopen_s }, { "_fsopen", (void *)ucrt__fsopen }, { "_wfsopen", (void *)ucrt__wfsopen },
+    { "_setmaxstdio", (void *)ucrt__setmaxstdio })
