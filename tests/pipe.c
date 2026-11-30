@@ -260,6 +260,39 @@ static void test_close_cancels(void)
     CloseHandle(o.hEvent);
 }
 
+/* CancelIoEx matches operations by object, not by handle value (bug: a closed handle's pending
+ * operation stayed matched by its old value, so CancelIoEx on an unrelated object that later got the
+ * same handle value cancelled it) */
+static void test_cancel_reused_handle(void)
+{
+    HANDLE a, ac, a2, b, bc;
+    make_pair("reuse_a", &a, &ac);
+    make_pair("reuse_b", &b, &bc);
+    OVERLAPPED o = { 0 }; char buf[8]; DWORD n;
+    o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!ReadFile(a, buf, sizeof buf, &n, &o) && GetLastError() == ERROR_IO_PENDING);
+    HANDLE old = a;
+    CHECK(DuplicateHandle(GetCurrentProcess(), a, GetCurrentProcess(), &a2, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CHECK(CloseHandle(a));   /* a2 keeps the object and its read */
+    /* duplicates of b until one gets the old value of a */
+    HANDLE hb = NULL;
+    for (int i = 0; i < 70000 && !hb; i++) {
+        HANDLE d;
+        if (!DuplicateHandle(GetCurrentProcess(), b, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS)) break;
+        if (d == old) hb = d; else CloseHandle(d);
+    }
+    CHECK(hb == old);
+    if (hb) {
+        SetLastError(0xdeadbeef);
+        CHECK(!CancelIoEx(hb, NULL) && GetLastError() == ERROR_NOT_FOUND);   /* nothing pending on b */
+        CHECK(WaitForSingleObject(o.hEvent, 100) == WAIT_TIMEOUT && o.Internal == STATUS_PENDING);
+        CloseHandle(hb);
+    }
+    CHECK(WriteFile(ac, "abc", 3, &n, NULL));
+    CHECK(GetOverlappedResult(a2, &o, &n, TRUE) && n == 3 && !memcmp(buf, "abc", 3));
+    CloseHandle(a2); CloseHandle(ac); CloseHandle(b); CloseHandle(bc); CloseHandle(o.hEvent);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -374,6 +407,7 @@ int main(int argc, char **argv)
     test_peek_anonymous();
     test_connect_gone_client();
     test_close_cancels();
+    test_cancel_reused_handle();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

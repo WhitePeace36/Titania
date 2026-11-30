@@ -285,7 +285,7 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov)
     bool any = false;
     tt::ScopedLock l(lock);
     for (op *x : pending)
-        if ((x->o == o || x->h == h) && (!ov || x->ov == ov)) {
+        if (x->o == o && (!ov || x->ov == ov)) {
             submit_locked(IORING_OP_ASYNC_CANCEL, -1, (void *)x, 0, 0, 0);
             any = true;
         }

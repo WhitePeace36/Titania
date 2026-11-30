@@ -361,7 +361,7 @@ static bool cancel_matching(HANDLE h, tt_object *o, OVERLAPPED_ *ov)
     bool any = false;
     tt::ScopedLock l(pend_lock);
     for (pending *p : pend)
-        if ((p->o == o || p->h == h) && (!ov || p->ov == ov)) { uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true; }
+        if (p->o == o && (!ov || p->ov == ov)) { uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true; }
     return any;
 }
 void tt_async_cancel_all(HANDLE h, tt_object *o) { cancel_matching(h, o, NULL); tt_uring_cancel(h, o, NULL); }
