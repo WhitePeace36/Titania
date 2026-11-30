@@ -1034,7 +1034,7 @@ void tt_exit_process(int code)
     fflush(stdout); fflush(stderr);
     extern void tt_crt_flush_all(void);
     tt_crt_flush_all();
-    if (tt_spawn_info) { tt_spawn_info->exit_code = (uint32_t)code; __atomic_store_n(&tt_spawn_info->exited, 1, __ATOMIC_RELEASE); }
+    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* a TerminateProcess may have come first */
     _exit(code);
 }
 static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_exit_process((int)code); }

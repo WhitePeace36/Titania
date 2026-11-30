@@ -108,6 +108,29 @@ int wmain(int argc, wchar_t **argv)
         if (again) CloseHandle(again);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
+    /* bug: TerminateProcess on a child that had just ended by itself (its pipes closed, its end not yet
+     * noticed) overwrote the exit code the child had published: the first end must win */
+    {
+        int wrong = 0;
+        for (int i = 0; i < 10; i++) {
+            SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+            HANDLE rd, wr; CHECK(CreatePipe(&rd, &wr, &sa, 0));
+            SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+            STARTUPINFOW si = { sizeof si }; si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = wr; si.hStdError = wr;
+            CHECK(spawn(L"stdio", 0, NULL, NULL, &si, &pi));
+            CloseHandle(wr);
+            char b[8]; DWORD n;
+            while (ReadFile(rd, b, sizeof b, &n, NULL) && n) {}   /* EOF: the child has exited */
+            CloseHandle(rd);
+            TerminateProcess(pi.hProcess, 77);
+            CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+            if (!GetExitCodeProcess(pi.hProcess, &code) || code != 3) wrong++;
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+        if (wrong) printf("TerminateProcess after the child's own exit: %d of 10 exit codes overwritten\n", wrong);
+        CHECK(wrong == 0);
+    }
 
     /* a kill-on-close job ends its members when the last handle closes */
     {

@@ -187,7 +187,11 @@ static pthread_mutex_t monitor_lock = PTHREAD_MUTEX_INITIALIZER;
 static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si)
 {
     tt_spawn_shared *sh = o->u.process.shared;
-    if (sh && __atomic_load_n(&sh->exited, __ATOMIC_ACQUIRE)) return sh->exit_code;
+    if (sh) {
+        uint32_t e;
+        while ((e = __atomic_load_n(&sh->exited, __ATOMIC_ACQUIRE)) == 2) sched_yield();   /* a claimed end is publishing its code */
+        if (e) return sh->exit_code;
+    }
     if (!have_si) return 0;   /* not our child: Windows would know, Linux does not tell */
     if (si->si_code == CLD_EXITED) return (DWORD)si->si_status;
     switch (si->si_status) {
@@ -515,7 +519,7 @@ bool tt_spawn_terminate(HANDLE h, UINT code)
     if (o->u.process.pid == getpid()) tt_exit_process((int)code);   /* a handle to ourselves */
     TT_TRACE("TerminateProcess: pid %d refs %d shared %p exited %d\n", (int)o->u.process.pid, o->refs, (void *)o->u.process.shared, (int)o->u.process.exited);
     if (o->u.process.exited) return true;
-    if (o->u.process.shared) { o->u.process.shared->exit_code = code; __atomic_store_n(&o->u.process.shared->exited, 1, __ATOMIC_RELEASE); }
+    if (o->u.process.shared && !tt_spawn_claim_exit(o->u.process.shared, code)) return true;   /* it ended first: its code stays */
     if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL); else kill(o->u.process.pid, SIGKILL);
     return true;
 }
@@ -558,10 +562,8 @@ void job_destroy(void *p)
     { tt::ScopedLock l(job_lock); for (size_t i = 0; i < all_jobs.size(); i++) if (all_jobs[i] == j) { all_jobs[i] = all_jobs.back(); all_jobs.pop_back(); break; } }
     if (j->port) tt_object_release(j->port);
     for (tt_object *o : j->procs) {
-        if ((j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !o->u.process.exited) {
-            if (o->u.process.shared) { o->u.process.shared->exit_code = 0; __atomic_store_n(&o->u.process.shared->exited, 1, __ATOMIC_RELEASE); }
-            if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
-        }
+        if ((j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !o->u.process.exited)
+            if ((!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, 0)) && o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
         tt_object_release(o);
     }
     delete j;
@@ -681,7 +683,7 @@ static WINAPI BOOL tt_TerminateJobObject(HANDLE jh, UINT code)
     { tt::ScopedLock l(job_lock); procs = j->procs; }
     for (tt_object *o : procs) {
         if (o->u.process.exited) continue;
-        if (o->u.process.shared) { o->u.process.shared->exit_code = code; __atomic_store_n(&o->u.process.shared->exited, 1, __ATOMIC_RELEASE); }
+        if (o->u.process.shared && !tt_spawn_claim_exit(o->u.process.shared, code)) continue;   /* it ended first */
         if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
     }
     if (j->has_self) tt_exit_process((int)code);

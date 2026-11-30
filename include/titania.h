@@ -606,6 +606,16 @@ struct tt_spawn_shared {
     uint32_t reserved2_off, reserved2_size;   /* STARTUPINFO.lpReserved2: the C runtime's inherited descriptor table */
 };
 #define TT_SPAWN_ELEVATED 1
+/* the first end of a child (its own exit, TerminateProcess, a job) publishes the exit code; later ones
+ * leave it (exited: 0 running, 2 being written, 1 written). False: another end came first. */
+static inline bool tt_spawn_claim_exit(struct tt_spawn_shared *sh, uint32_t code)
+{
+    uint32_t z = 0;
+    if (!__atomic_compare_exchange_n(&sh->exited, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
+    sh->exit_code = code;
+    __atomic_store_n(&sh->exited, 1, __ATOMIC_RELEASE);
+    return true;
+}
 /* UAC emulation (security.cpp): processes started with ShellExecute's "runas" verb, and the children of
  * elevated processes, get an elevated token that includes BUILTIN\Administrators */
 extern bool tt_elevated;
