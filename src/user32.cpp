@@ -137,6 +137,7 @@ struct tt_msgq {
     MSG ring[QMAX];
     uint8_t hw[QMAX];          /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
     uint16_t qs[QMAX];         /* the entry's QS_* class: posted (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) or input */
+    uint64_t xc[QMAX];         /* a key-down's characters for TranslateMessage (key_chars_pack), 0: none */
     int head, tail;
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
     uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
@@ -168,7 +169,7 @@ enum { QS_KEY_ = 0x1, QS_MOUSEMOVE_ = 0x2, QS_MOUSEBUTTON_ = 0x4, QS_POSTMESSAGE
        QS_SENDMESSAGE_ = 0x40, QS_HOTKEY_ = 0x80, QS_ALLPOSTMESSAGE_ = 0x100, QS_RAWINPUT_ = 0x400, QS_TOUCH_ = 0x800,
        QS_POINTER_ = 0x1000, QS_INPUT_ = 0x1C07, QS_POSTED_ = QS_POSTMESSAGE_ | QS_ALLPOSTMESSAGE_,
        QS_INTERNAL_ = 0x2000 /* Titania's own TT_WM_* messages: no QS class of Windows' */ };
-static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0)
+static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0)
 {
     struct tt_msgq *q = queue_of(t);
     if (!qs) qs = m == TT_WM_CONFIGURE || m == TT_WM_CALL ? QS_INTERNAL_ : QS_POSTED_;
@@ -197,6 +198,7 @@ static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw
     q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos };
     q->hw[q->tail] = hw;
     q->qs[q->tail] = qs;
+    q->xc[q->tail] = xc;
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, (uint32_t)qs, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);
@@ -205,11 +207,11 @@ static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw
 }
 
 /* hardware input: its QS class by message (a program's PostMessage of the same message is a posted one) */
-static bool queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false)
+static bool queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint64_t xc = 0)
 {
     uint16_t qs = m == 0x00FF /* WM_INPUT */ ? QS_RAWINPUT_ : (m >= 0x0100 && m <= 0x0109) ? QS_KEY_ :
                   (m == WM_MOUSEMOVE || m == 0x00A0 /* WM_NCMOUSEMOVE */) ? QS_MOUSEMOVE_ : QS_MOUSEBUTTON_;
-    return queue_post(t, h, m, w, l, hw, qs);
+    return queue_post(t, h, m, w, l, hw, qs, xc);
 }
 
 /* ------------------------------------------------------------------ window table */
@@ -1828,6 +1830,35 @@ static WINAPI void tt_PostQuitMessage(int code)
 
 static uint64_t now_ms(void) { return tt_monotonic_100ns() / 10000; }
 
+/* A key-down's characters travel with it (Titania works them out from the layout when the key comes,
+ * dead keys included) and are posted by TranslateMessage, as on Windows: a program that does not
+ * translate gets no WM_CHAR. Packed: c0 | c1 << 16 | c2 << 32, dead << 48, sys << 49, count << 50,
+ * 1 << 52 (worked out, maybe no characters at all). */
+static uint64_t key_chars_pack(const WCHAR *c, int n, bool dead, bool sys)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < n && i < 3; i++) v |= (uint64_t)c[i] << (16 * i);
+    return v | ((uint64_t)dead << 48) | ((uint64_t)sys << 49) | ((uint64_t)(n > 3 ? 3 : n) << 50) | (1ull << 52);
+}
+/* the thread's recently retrieved key-downs with characters (a program may translate a copy later) */
+struct key_stash { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; DWORD time; uint64_t xc; };
+static __thread key_stash key_stashes[8];
+static __thread unsigned key_stash_next;
+static void key_chars_stash(const MSG *m, uint64_t xc)
+{
+    for (key_stash &k : key_stashes)   /* the same message seen again (PM_NOREMOVE, then PM_REMOVE) */
+        if (k.xc && k.hwnd == m->hwnd && k.msg == m->message && k.wp == m->wParam && k.lp == m->lParam && k.time == m->time) { k.xc = xc; return; }
+    key_stashes[key_stash_next++ % 8] = { m->hwnd, m->message, m->wParam, m->lParam, m->time, xc };
+}
+static uint64_t key_chars_take(const MSG *m)
+{
+    for (key_stash &k : key_stashes)
+        if (k.xc && k.hwnd == m->hwnd && k.msg == m->message && k.wp == m->wParam && k.lp == m->lParam && k.time == m->time) {
+            uint64_t v = k.xc; k.xc = 0; return v;
+        }
+    return 0;
+}
+
 /* PeekMessage's hWnd: NULL any, -1 only thread messages (no window), else the window or one of its children */
 static bool hwnd_matches(HWND filter, HWND h)
 {
@@ -1841,7 +1872,7 @@ static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax
 static void remove_entry(struct tt_msgq *q, int i)
 {
     /* remove entry i, keeping order */
-    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; j = p; }
+    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; j = p; }
     q->head = (q->head + 1) % QMAX;
 }
 /* fetch the next message; returns false if nothing available. Windows' order: posted messages, the
@@ -1877,6 +1908,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             }
             *out = *m;
             if (hw) *hw = q->hw[i];
+            if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
             if (remove) remove_entry(q, i);
             pthread_mutex_unlock(&q->lock);
             return true;
@@ -2166,7 +2198,36 @@ static WINAPI DWORD tt_GetQueueStatus(UINT f)
 /* keyboard or mouse-button input waiting */
 static WINAPI BOOL tt_GetInputState(void) { return (queue_wake_bits(my_queue()) & (QS_KEY_ | QS_MOUSEBUTTON_)) != 0; }
 
-static WINAPI BOOL tt_TranslateMessage(const MSG *m) { (void)m; return FALSE; /* WM_CHAR is generated directly from xkb */ }
+static WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l);
+/* posts the characters of a key-down: those Titania worked out when the key came, or for a key
+ * message the program made itself, what the layout gives for its virtual key now. Nonzero for every
+ * key message, translated or not (Windows); zero for anything else. */
+static WINAPI BOOL tt_TranslateMessage(const MSG *m)
+{
+    if (!m) return FALSE;
+    switch (m->message) {
+    case WM_KEYUP: case 0x0105 /* WM_SYSKEYUP */: return TRUE;
+    case WM_KEYDOWN: case 0x0104 /* WM_SYSKEYDOWN */: break;
+    default: return FALSE;
+    }
+    bool sys = m->message == 0x0104;
+    WCHAR c[3]; int n = 0; bool dead = false;
+    if (uint64_t xc = key_chars_take(m)) {
+        n = (int)((xc >> 50) & 3); dead = (xc >> 48) & 1;
+        for (int i = 0; i < n; i++) c[i] = (WCHAR)(xc >> (16 * i));
+    } else if ((m->wParam & 0xFFFF) == 0xE7 /* VK_PACKET */) {
+        if ((m->wParam >> 16) & 0xFFFF) { c[0] = (WCHAR)(m->wParam >> 16); n = 1; }   /* a program's VK_PACKET: the character in the high word */
+    } else {
+        BYTE st[256]; memcpy(st, key_state, sizeof st);
+        WCHAR b[4];
+        int r = tt_ToUnicodeEx((UINT)(m->wParam & 0xFF), (UINT)((m->lParam >> 16) & 0xFF), st, b, 4, 0, NULL);
+        if (r < 0) { c[0] = b[0]; n = 1; dead = true; }
+        else for (int i = 0; i < r && i < 3; i++) c[n++] = b[i];
+    }
+    UINT msg = dead ? (sys ? 0x0107 /* WM_SYSDEADCHAR */ : 0x0103 /* WM_DEADCHAR */) : (sys ? WM_SYSCHAR : WM_CHAR);
+    for (int i = 0; i < n; i++) tt_PostMessageW(m->hwnd, msg, c[i], m->lParam & ~((LPARAM)1 << 31));
+    return TRUE;
+}
 static WINAPI LRESULT tt_DispatchMessageW(const MSG *m)
 {
     if (m->message == WM_TIMER && m->lParam) { ((void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam)(m->hwnd, WM_TIMER, m->wParam, msg_time()); return 0; }
@@ -2615,7 +2676,7 @@ static void set_key_state(uint8_t vk, bool down)
  * comes up as WM_SYSKEYUP only when no other key was handled meanwhile; Ctrl comes up as
  * WM_SYSKEYUP while Alt is held; other keys are SYS with Alt and without Ctrl, F10 always.
  * KF_ALTDOWN is set whenever Alt is down. Returns whether it was a SYS message. */
-static bool post_key(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was)
+static bool key_is_sys(uint8_t vk, bool down)
 {
     uint8_t g = generic_vk(vk);
     bool alt = key_state[0x12] & 0x80, ctrl = key_state[0x11] & 0x80, sys;
@@ -2629,9 +2690,19 @@ static bool post_key(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down
         sys = (alt && !ctrl) || g == 0x79 /* F10 */;
         if (sys) alt_alone = false;
     }
-    if (!w) return sys;
+    return sys;
+}
+static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was, bool sys, uint64_t xc)
+{
+    if (!w) return;
+    bool alt = key_state[0x12] & 0x80;
     LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
-    queue_input(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), g, lp);
+    queue_input(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), generic_vk(vk), lp, false, xc);
+}
+static bool post_key(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was)
+{
+    bool sys = key_is_sys(vk, down);
+    post_key_msg(w, vk, scan, ext, down, was, sys, 0);
     return sys;
 }
 static void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down)
@@ -2640,9 +2711,34 @@ static void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down)
     ri.d.kb.MakeCode = scan; ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0); ri.d.kb.VKey = vk; ri.d.kb.Message = down ? WM_KEYDOWN : WM_KEYUP;
     post_raw(&ri);
 }
-/* characters come with their key (Titania makes them from xkb, not TranslateMessage): they are input,
- * so they keep their place behind the WM_KEYDOWN (posted messages would overtake queued input) */
-static void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp) { for (int i = 0; i < n; i++) queue_input(w->thread, w->hwnd, msg, c[i], lp); }
+/* the characters a key-down makes (TranslateMessage posts them): WM_CHAR, or WM_SYSCHAR for Alt+key;
+ * a dead key makes WM_DEADCHAR and combines with the next character (or both are sent) */
+static uint64_t key_chars(uint32_t evdev, uint8_t vk, uint32_t utf32, bool sys)
+{
+    WCHAR c[2]; bool dead = false;
+    int n = tt_kbd_key_chars(NULL, evdev, vk, key_state, c, &dead);
+    if (n < 0) {   /* no keymap at all: the compositor's character */
+        n = 0;
+        if (utf32 && utf32 != 0x7F && !((key_state[0x11] & 0x80) && utf32 >= 0x20)) {
+            if (utf32 >= 0x10000) { c[0] = (WCHAR)(0xD800 + ((utf32 - 0x10000) >> 10)); c[1] = (WCHAR)(0xDC00 + ((utf32 - 0x10000) & 0x3FF)); n = 2; }
+            else { c[0] = (WCHAR)utf32; n = 1; }
+        }
+    }
+    if (n <= 0) return key_chars_pack(c, 0, false, sys);   /* none: TranslateMessage posts nothing */
+    if (dead) {
+        if (input_dead) { WCHAR both[2] = { input_dead, c[0] }; input_dead = 0; return key_chars_pack(both, 2, false, sys); }
+        input_dead = c[0];
+        return key_chars_pack(c, 1, true, sys);
+    }
+    if (input_dead) {
+        WCHAR d = input_dead, comp = n == 1 ? tt_kbd_compose(d, c[0]) : 0;
+        input_dead = 0;
+        if (comp) return key_chars_pack(&comp, 1, false, sys);
+        WCHAR all[3] = { d, c[0], n > 1 ? c[1] : (WCHAR)0 };
+        return key_chars_pack(all, n + 1, false, sys);
+    }
+    return key_chars_pack(c, n, false, sys);
+}
 /* a key from the compositor (or SendInput): virtual key and characters from the active layout.
  * force_vk: SendInput's own virtual key (VK_NUMPAD5 stays VK_NUMPAD5 without Num Lock) */
 static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, bool repeat, uint8_t force_vk)
@@ -2672,35 +2768,8 @@ static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, b
     set_key_state(vk, down);
     if (raw_keyboard) post_raw_key(scan, ext, generic_vk(vk), down);
     if (!w) return;
-    bool sys = post_key(w, vk, scan, ext, down, was);
-    if (!down) return;
-    /* the characters (TranslateMessage on Windows): WM_CHAR, or WM_SYSCHAR for Alt+key; a dead key
-     * sends WM_DEADCHAR and combines with the next character (or both are sent) */
-    bool alt = key_state[0x12] & 0x80;
-    LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30);
-    UINT chm = sys ? WM_SYSCHAR : WM_CHAR, deadm = sys ? 0x0107 /* WM_SYSDEADCHAR */ : 0x0103 /* WM_DEADCHAR */;
-    WCHAR c[2]; bool dead = false;
-    int n = tt_kbd_key_chars(NULL, evdev, vk, key_state, c, &dead);
-    if (n < 0) {   /* no keymap at all: the compositor's character */
-        n = 0;
-        if (utf32 && utf32 != 0x7F && !((key_state[0x11] & 0x80) && utf32 >= 0x20)) {
-            if (utf32 >= 0x10000) { c[0] = (WCHAR)(0xD800 + ((utf32 - 0x10000) >> 10)); c[1] = (WCHAR)(0xDC00 + ((utf32 - 0x10000) & 0x3FF)); n = 2; }
-            else { c[0] = (WCHAR)utf32; n = 1; }
-        }
-    }
-    if (n <= 0) return;
-    if (dead) {
-        if (input_dead) { WCHAR both[2] = { input_dead, c[0] }; input_dead = 0; post_chars(w, chm, both, 2, lp); }
-        else { input_dead = c[0]; post_chars(w, deadm, c, 1, lp); }
-        return;
-    }
-    if (input_dead) {
-        WCHAR d = input_dead, comp = n == 1 ? tt_kbd_compose(d, c[0]) : 0;
-        input_dead = 0;
-        if (comp) { post_chars(w, chm, &comp, 1, lp); return; }
-        post_chars(w, chm, &d, 1, lp);
-    }
-    post_chars(w, chm, c, n, lp);
+    bool sys = key_is_sys(vk, down);
+    post_key_msg(w, vk, scan, ext, down, was, sys, down ? key_chars(evdev, vk, utf32, sys) : 0);
 }
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)
 {
@@ -3448,8 +3517,8 @@ static void inject_key(const KEYBDINPUT_ &k)
     if (k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) {       /* VK_PACKET carrying a UTF-16 unit */
         if (!w) return;
         LPARAM lp = 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0);
-        queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, 0xE7, lp);
-        if (!up) queue_input(w->thread, w->hwnd, WM_CHAR, k.wScan, lp);
+        WCHAR ch = (WCHAR)k.wScan;
+        queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, 0xE7, lp, false, up ? 0 : key_chars_pack(&ch, 1, false, false));
         return;
     }
     int evdev = -1;

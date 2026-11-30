@@ -3,7 +3,8 @@
  * (posted, quit, input, paint, timer), MsgWaitForMultipleObjectsEx (new messages only unless
  * MWMO_INPUTAVAILABLE, objects first, messages before APCs, timers), WaitMessage.
  * The expected values follow Wine's user32 msg.c tests (test_PeekMessage,
- * test_MsgWaitForMultipleObjects), which record what Windows returns. */
+ * test_MsgWaitForMultipleObjects), which record what Windows returns. TranslateMessage posts the
+ * characters of a key-down. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <windows.h>
@@ -57,7 +58,7 @@ static void test_GetQueueStatus(void)
     CHECK(user_msgs == 1);
     CHECKQ(QS_ALL, 0);
 
-    key(VK_F5, FALSE); key(VK_F5, TRUE);   /* a key without a character (Titania makes WM_CHAR with the key, not in TranslateMessage) */
+    key('N', FALSE); key('N', TRUE);   /* no WM_CHAR without TranslateMessage */
     DWORD st = GetQueueStatus(QS_ALL);
     if (getenv("MQ_DEBUG")) { MSG d; while (PeekMessageW(&d, NULL, 0, 0, PM_NOREMOVE | PM_QS_INPUT)) { printf("in %04x %llx\n", d.message, (unsigned long long)d.wParam); PeekMessageW(&d, NULL, 0, 0, PM_REMOVE | PM_QS_INPUT); } }
     CHECK(st == MAKELONG(QS_KEY, QS_KEY));
@@ -92,9 +93,9 @@ static void test_GetQueueStatus(void)
     PostMessageW(g_hwnd, WM_USER + 7, 0, 0);
     CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE) && msg.message == WM_USER + 7);
     /* PM_QS_INPUT: the keys, in order */
-    CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_INPUT) && msg.message == WM_KEYDOWN && msg.wParam == VK_F5);
+    CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_INPUT) && msg.message == WM_KEYDOWN && msg.wParam == 'N');
     CHECKQ(QS_ALL, MAKELONG(0, QS_KEY));                       /* the key-up is still there */
-    CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_INPUT) && msg.message == WM_KEYUP && msg.wParam == VK_F5);
+    CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_INPUT) && msg.message == WM_KEYUP && msg.wParam == 'N');
     CHECKQ(QS_ALL, 0);
     CHECK(!GetInputState());
     /* PostMessage of an input message is a posted message */
@@ -260,6 +261,67 @@ static void test_MsgWaitForMultipleObjects(void)
     flush();
 }
 
+/* WM_CHAR comes from TranslateMessage, posted for the key-down translated */
+static int next_msg(MSG *m) { return PeekMessageW(m, NULL, 0, 0, PM_REMOVE); }
+static void test_TranslateMessage(void)
+{
+    MSG msg, kd;
+    flush();
+    key('A', FALSE); key('A', TRUE);
+    CHECK(next_msg(&msg) && msg.message == WM_KEYDOWN && msg.wParam == 'A');
+    CHECK(next_msg(&msg) && msg.message == WM_KEYUP && msg.wParam == 'A');
+    CHECK(!next_msg(&msg));                                                     /* not translated: no WM_CHAR */
+    key('A', FALSE); key('A', TRUE);
+    CHECK(next_msg(&kd) && kd.message == WM_KEYDOWN);
+    CHECK(TranslateMessage(&kd));
+    CHECK(GetQueueStatus(QS_POSTMESSAGE) == MAKELONG(QS_POSTMESSAGE, QS_POSTMESSAGE));   /* a posted message */
+    CHECK(next_msg(&msg) && msg.message == WM_CHAR && msg.wParam == 'a' && msg.hwnd == kd.hwnd && msg.lParam == kd.lParam);   /* before the queued key-up */
+    CHECK(next_msg(&msg) && msg.message == WM_KEYUP);
+    CHECK(TranslateMessage(&msg));                                              /* key-ups: nonzero, nothing posted */
+    CHECK(!next_msg(&msg));
+    CHECK(TranslateMessage(&kd));                                               /* translated again: again */
+    CHECK(next_msg(&msg) && msg.message == WM_CHAR && msg.wParam == 'a');
+    /* Shift */
+    key(VK_SHIFT, FALSE); key('A', FALSE); key('A', TRUE); key(VK_SHIFT, TRUE);
+    int chars = 0, upper = 0;
+    while (next_msg(&msg)) { if (msg.message == WM_KEYDOWN) TranslateMessage(&msg); if (msg.message == WM_CHAR) { chars++; upper += msg.wParam == 'A'; } }
+    CHECK(chars == 1 && upper == 1);
+    /* Alt: WM_SYSCHAR */
+    key(VK_MENU, FALSE); key('A', FALSE); key('A', TRUE); key(VK_MENU, TRUE);
+    chars = 0; int sys = 0;
+    while (next_msg(&msg)) { if (msg.message == WM_SYSKEYDOWN && msg.wParam == 'A') TranslateMessage(&msg); if (msg.message == WM_SYSCHAR) { sys++; chars += msg.wParam == 'a'; } if (msg.message == WM_CHAR) sys += 100; }
+    CHECK(sys == 1 && chars == 1);
+    /* a key without a character */
+    key(VK_F5, FALSE); key(VK_F5, TRUE);
+    CHECK(next_msg(&kd) && kd.message == WM_KEYDOWN && kd.wParam == VK_F5);
+    CHECK(TranslateMessage(&kd));
+    CHECK(next_msg(&msg) && msg.message == WM_KEYUP);
+    CHECK(!next_msg(&msg));
+    /* KEYEVENTF_UNICODE: VK_PACKET, the character with TranslateMessage */
+    INPUT in = { INPUT_KEYBOARD }; in.ki.wScan = 0x20AC; in.ki.dwFlags = KEYEVENTF_UNICODE;
+    SendInput(1, &in, sizeof in);
+    CHECK(next_msg(&kd) && kd.message == WM_KEYDOWN && kd.wParam == VK_PACKET);
+    CHECK(!PeekMessageW(&msg, NULL, WM_CHAR, WM_CHAR, PM_NOREMOVE));
+    CHECK(TranslateMessage(&kd));
+    CHECK(next_msg(&msg) && msg.message == WM_CHAR && msg.wParam == 0x20AC);
+    /* a program's own VK_PACKET carries its character in the high word of wParam (as Wine reads it) */
+    PostMessageW(g_hwnd, WM_KEYDOWN, MAKEWPARAM(VK_PACKET, 0x263A), 1);
+    CHECK(next_msg(&kd) && TranslateMessage(&kd));
+    CHECK(next_msg(&msg) && msg.message == WM_CHAR && msg.wParam == 0x263A);
+    PostMessageW(g_hwnd, WM_KEYDOWN, VK_PACKET, 1);
+    CHECK(next_msg(&kd) && TranslateMessage(&kd) && !next_msg(&msg));            /* none: nothing */
+    /* a key message the program posted: the layout's character for its virtual key */
+    PostMessageW(g_hwnd, WM_KEYDOWN, 'B', 1 | (0x30 << 16));
+    CHECK(next_msg(&kd) && kd.message == WM_KEYDOWN);
+    CHECK(TranslateMessage(&kd));
+    CHECK(next_msg(&msg) && msg.message == WM_CHAR && msg.wParam == 'b' && msg.lParam == (1 | (0x30 << 16)));
+    /* anything else: zero */
+    msg.message = WM_USER; CHECK(!TranslateMessage(&msg));
+    msg.message = WM_CHAR; CHECK(!TranslateMessage(&msg));
+    CHECK(!next_msg(&msg));
+    flush();
+}
+
 /* a message posted while PeekMessage looks is never lost to a following MsgWaitForMultipleObjects
  * (bug: the "new" bit was set before the message was in, so a PeekMessage in between cleared it
  * without finding the message, and the wait slept through it). One message at a time, posted
@@ -307,6 +369,7 @@ int main(void)
     test_hwnd_filter();
     test_MsgWaitForMultipleObjects();
     test_post_race();
+    test_TranslateMessage();
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);
     return fails != 0;

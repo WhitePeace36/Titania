@@ -130,10 +130,10 @@ void composition_changed(HWND h, imc *c, bool had_result)
     else if (c->composing && !had_result) send(h, WM_IME_COMPOSITION, 0, 0);   /* the composition went away */
     if (c->composing && c->comp.empty()) { c->composing = false; send(h, WM_IME_ENDCOMPOSITION, 0, 0); }
 }
-void key_press(HWND h, WPARAM vk, WCHAR ch)
+/* a key the input method presses (Backspace, Delete): its character comes from TranslateMessage */
+void key_press(HWND h, WPARAM vk)
 {
     post(h, 0x0100 /* WM_KEYDOWN */, vk, 1);
-    if (ch) post(h, 0x0102 /* WM_CHAR */, ch, 1);
     post(h, 0x0101 /* WM_KEYUP */, vk, (LPARAM)0xC0000001);
 }
 
@@ -144,8 +144,8 @@ void apply(void *p)
     ime_event *e = (ime_event *)p;
     HWND h = e->target;
     if (h && tt_window_get(h)) {
-        for (unsigned i = 0; i < e->del_before; i++) key_press(h, 0x08 /* VK_BACK */, 0x08);
-        for (unsigned i = 0; i < e->del_after; i++) key_press(h, 0x2E /* VK_DELETE */, 0);
+        for (unsigned i = 0; i < e->del_before; i++) key_press(h, 0x08 /* VK_BACK */);
+        for (unsigned i = 0; i < e->del_after; i++) key_press(h, 0x2E /* VK_DELETE */);
         imc *c = thread_disabled(current_tid()) ? nullptr : window_ctx(h);
         if (!c || !c->open) {   /* no IME here: committed text arrives as characters */
             for (char16_t ch : e->commit) post(h, 0x0102 /* WM_CHAR */, ch, 1);
