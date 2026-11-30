@@ -417,6 +417,15 @@ static void test_binary_type(void)
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) DeleteFileA(files[i]);
 }
 
+static volatile LONG kuser_stop;
+static DWORD WINAPI period_toggler(void *p)   /* timeBeginPeriod/timeEndPeriod as fast as possible */
+{
+    (void)p;
+    for (int i = 0; i < 20000 && !kuser_stop; i++) { timeBeginPeriod(1); timeEndPeriod(1); }
+    kuser_stop = 1;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -708,6 +717,21 @@ int main(int argc, char **argv)
         DWORD g0 = timeGetTime(), g1;
         while ((g1 = timeGetTime()) == g0) {}
         CHECK(g1 - g0 <= 2);
+        /* bug: timeBeginPeriod/timeEndPeriod refreshed the page from the calling thread while the
+         * updater thread (woken by the change) refreshed it too: the two writers interleaved, so the
+         * interrupt time and tick count could step backwards */
+        kuser_stop = 0;
+        HANDLE toggler = CreateThread(NULL, 0, period_toggler, NULL, 0, NULL);
+        int back = 0; ULONGLONG pit = 0, ptc = 0;
+        for (int i = 0; i < 3000000 && !kuser_stop; i++) {
+            ULONGLONG it2; QueryInterruptTime(&it2); ULONGLONG tc2 = GetTickCount64();
+            if (it2 < pit || tc2 < ptc) back++;
+            pit = it2; ptc = tc2;
+        }
+        kuser_stop = 1;
+        WaitForSingleObject(toggler, 10000); CloseHandle(toggler);
+        if (back) printf("kuser clocks stepped back %d times\n", back);
+        CHECK(back == 0);
     }
 
     /* invalid frees fail instead of killing the process (Unity frees CommandLineToArgvW's argv + 1) */

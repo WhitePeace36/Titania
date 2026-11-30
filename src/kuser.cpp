@@ -51,8 +51,12 @@ static uint64_t filetime_now(void)
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + 116444736000000000ull;
 }
+/* two writers (the updater, a timeBeginPeriod caller): the clocks are read and written under one lock,
+ * so the page never steps backwards and a KSYSTEM_TIME is never a mix of two writes */
+static pthread_mutex_t update_lock = PTHREAD_MUTEX_INITIALIZER;
 static void update_clocks(bool tz)
 {
+    tt::ScopedLock l(update_lock);
     uint64_t it = tt_monotonic_100ns();
     ks_write(0x008, it);                            /* InterruptTime */
     ks_write(0x014, filetime_now());                /* SystemTime */
