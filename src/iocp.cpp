@@ -12,6 +12,8 @@
  *     thread waits for readiness (poll on the fd and a per-operation cancel eventfd), transfers,
  *     and completes the OVERLAPPED: Internal/InternalHigh, its event, the port
  *   - CancelIo/CancelIoEx end pending operations with STATUS_CANCELLED
+ *   - CloseHandle of an object's last handle (tt_object.handles) cancels its pending operations
+ *     as well; the last close of a port wakes its waiters with ERROR_ABANDONED_WAIT_0
  */
 #include "titania.h"
 #include "hid.h"
@@ -36,6 +38,7 @@ struct port {
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t c;
     std::deque<packet> q;
+    bool closed = false;   /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
     port() { pthread_condattr_t a; pthread_condattr_init(&a); pthread_condattr_setclock(&a, CLOCK_MONOTONIC); pthread_cond_init(&c, &a); pthread_condattr_destroy(&a); }
     ~port() { pthread_cond_destroy(&c); }
 };
@@ -46,13 +49,15 @@ DWORD status_to_error(DWORD st)
     static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
     return conv ? conv((LONG)st) : 31;
 }
-/* wait for one packet; false on timeout */
-bool pop(port *p, DWORD ms, packet *out, size_t max, size_t *got)
+/* wait for one packet; false on timeout (*abandoned: the port was closed meanwhile) */
+bool pop(port *p, DWORD ms, packet *out, size_t max, size_t *got, bool *abandoned)
 {
+    *abandoned = false;
     struct timespec dl;
     if (ms != 0xFFFFFFFF) { clock_gettime(CLOCK_MONOTONIC, &dl); dl.tv_sec += ms / 1000; dl.tv_nsec += (long)(ms % 1000) * 1000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
     pthread_mutex_lock(&p->m);
     while (p->q.empty()) {
+        if (p->closed) { *abandoned = true; break; }
         if (ms == 0) break;
         int r = ms == 0xFFFFFFFF ? pthread_cond_wait(&p->c, &p->m) : pthread_cond_timedwait(&p->c, &p->m, &dl);
         if (r == ETIMEDOUT) break;
@@ -75,6 +80,16 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
     pthread_mutex_unlock(&p->m);
 }
 void tt_iocp_destroy(tt_object *o) { delete port_of(o); o->u.iocp.port = NULL; }
+/* sync.cpp: the last handle of the port was closed: threads waiting on it return */
+void tt_iocp_last_close(tt_object *o)
+{
+    port *p = port_of(o);
+    if (!p) return;
+    pthread_mutex_lock(&p->m);
+    p->closed = true;
+    pthread_cond_broadcast(&p->c);
+    pthread_mutex_unlock(&p->m);
+}
 
 void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR bytes, bool sync_success)
 {
@@ -132,8 +147,8 @@ static WINAPI BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, ULONG_PT
 {
     tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
     if (!o || !bytes || !key || !ov) { tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE); return FALSE; }
-    packet pk; size_t n;
-    if (!pop(port_of(o.get()), ms, &pk, 1, &n)) { *ov = NULL; tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
+    packet pk; size_t n; bool ab;
+    if (!pop(port_of(o.get()), ms, &pk, 1, &n, &ab)) { *ov = NULL; tt_set_last_error(ab ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT); return FALSE; }
     *bytes = (DWORD)pk.bytes; *key = pk.key; *ov = (OVERLAPPED_ *)pk.ov;
     if (pk.status && pk.status != ST_PENDING) { tt_set_last_error(status_to_error(pk.status)); return FALSE; }
     return TRUE;
@@ -144,8 +159,8 @@ static WINAPI BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_ENTRY_ *e
     (void)alertable;
     tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
     if (!o || !e || !count || !removed) { tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE); return FALSE; }
-    std::vector<packet> pk(count); size_t n;
-    if (!pop(port_of(o.get()), ms, pk.data(), count, &n)) { *removed = 0; tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
+    std::vector<packet> pk(count); size_t n; bool ab;
+    if (!pop(port_of(o.get()), ms, pk.data(), count, &n, &ab)) { *removed = 0; tt_set_last_error(ab ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT); return FALSE; }
     for (size_t i = 0; i < n; i++) { e[i].lpCompletionKey = pk[i].key; e[i].lpOverlapped = (OVERLAPPED_ *)pk[i].ov; e[i].Internal = pk[i].status; e[i].dwNumberOfBytesTransferred = (DWORD)pk[i].bytes; }
     *removed = (ULONG)n;
     return TRUE;
@@ -350,6 +365,19 @@ static bool cancel_matching(HANDLE h, tt_object *o, OVERLAPPED_ *ov)
     return any;
 }
 void tt_async_cancel_all(HANDLE h, tt_object *o) { cancel_matching(h, o, NULL); tt_uring_cancel(h, o, NULL); }
+extern void tt_sock_last_close(tt_object *o);
+/* the last handle of the object was closed (sync.cpp): every pending operation ends with
+ * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP). The operations keep
+ * their references until they complete, so the object goes away after the last completion. */
+void tt_io_last_close(tt_object *o)
+{
+    cancel_matching(NULL, o, NULL);
+    tt_uring_cancel(NULL, o, NULL);
+    if (o->type != TT_OBJ_FILE) return;
+    if (o->u.file.sock) tt_sock_last_close(o);
+    if (o->u.file.watch) tt_dirwatch_cancel(o, NULL);   /* not a synchronous request: Windows' CloseHandle waits for those */
+    if (o->u.file.hid) tt_hid_cancel(o, NULL);
+}
 static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
 {
     tt::Ref o = tt::handle(h, 0);
@@ -424,8 +452,8 @@ static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx,
     if (!o) return (LONG)0xC0000008;
     DWORD ms = 0xFFFFFFFF;
     if (timeout) { LONGLONG t = *timeout; ms = t < 0 ? (DWORD)((-t + 9999) / 10000) : 0; }
-    packet pk; size_t n;
-    if (!pop(port_of(o.get()), ms, &pk, 1, &n)) return 0x102;   /* STATUS_TIMEOUT */
+    packet pk; size_t n; bool ab;
+    if (!pop(port_of(o.get()), ms, &pk, 1, &n, &ab)) return ab ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
     if (key) *key = pk.key;
     if (ctx) *ctx = pk.ov;
     if (io) { io->Status = (LONG)pk.status; io->Information = pk.bytes; }

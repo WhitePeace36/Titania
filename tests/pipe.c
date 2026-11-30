@@ -4,6 +4,9 @@
 #include <string.h>
 #include <windows.h>
 
+#ifndef STATUS_CANCELLED
+#define STATUS_CANCELLED ((DWORD)0xC0000120L)
+#endif
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
@@ -201,6 +204,62 @@ static void test_connect_gone_client(void)
     CloseHandle(cli); CloseHandle(o.hEvent); CloseHandle(srv);
 }
 
+/* CloseHandle of the last handle cancels the object's pending operations: STATUS_CANCELLED to the
+ * OVERLAPPED, its event, the port and a ReadFileEx routine, and nothing lands in the buffers later
+ * (bug: the pending operations kept the object alive and never completed, so an IOCP server that
+ * closes a connection and waits for the aborted packet hung, and late data could be written into
+ * buffers the program had freed). Closing one of two handles cancels nothing. */
+static void test_close_cancels(void)
+{
+    HANDLE srv, cli, dup;
+    make_pair("closecancel", &srv, &cli);
+    HANDLE port = CreateIoCompletionPort(srv, NULL, 0x77, 0);
+    CHECK(port != NULL);
+    OVERLAPPED o = { 0 }; char buf[8]; DWORD n = 1234, bytes; ULONG_PTR key; OVERLAPPED *got;
+    o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    memset(buf, 0x55, sizeof buf);
+    CHECK(!ReadFile(srv, buf, sizeof buf, &n, &o) && GetLastError() == ERROR_IO_PENDING);
+    /* another handle of the same object: closing the first one cancels nothing */
+    CHECK(DuplicateHandle(GetCurrentProcess(), srv, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CHECK(CloseHandle(srv));
+    got = NULL;
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 100) && GetLastError() == WAIT_TIMEOUT && got == NULL);
+    CHECK(o.Internal == STATUS_PENDING && WaitForSingleObject(o.hEvent, 0) == WAIT_TIMEOUT);
+    /* the last one: the read ends with ERROR_OPERATION_ABORTED on the port, the event, the OVERLAPPED */
+    CHECK(CloseHandle(dup));
+    bytes = 99; key = 0; got = NULL;
+    SetLastError(0);
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(got == &o && key == 0x77 && bytes == 0);
+    CHECK(o.Internal == (ULONG_PTR)STATUS_CANCELLED && o.InternalHigh == 0);
+    CHECK(WaitForSingleObject(o.hEvent, 0) == WAIT_OBJECT_0);
+    /* the client writes now: nothing reaches the cancelled read's buffer */
+    WriteFile(cli, "late", 4, &n, NULL);
+    Sleep(50);
+    CHECK(buf[0] == 0x55 && buf[3] == 0x55);
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 50) && GetLastError() == WAIT_TIMEOUT);
+    CloseHandle(cli); CloseHandle(o.hEvent); CloseHandle(port);
+
+    /* ReadFileEx: the routine gets ERROR_OPERATION_ABORTED in the next alertable wait */
+    make_pair("closecancel_ex", &srv, &cli);
+    memset(&o, 0, sizeof o);
+    ex_calls = 0;
+    CHECK(ReadFileEx(srv, buf, sizeof buf, &o, ex_done));
+    CHECK(CloseHandle(srv));
+    for (int i = 0; i < 100 && !ex_calls; i++) SleepEx(20, TRUE);
+    CHECK(ex_calls == 1 && ex_err == ERROR_OPERATION_ABORTED && ex_bytes == 0);
+    CloseHandle(cli);
+
+    /* a pending ConnectNamedPipe ends the same way */
+    WCHAR name[96]; wsprintfW(name, L"\\\\.\\pipe\\titania_closeconn_%lu", GetCurrentProcessId());
+    srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    memset(&o, 0, sizeof o); o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!ConnectNamedPipe(srv, &o) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(CloseHandle(srv));
+    CHECK(WaitForSingleObject(o.hEvent, 2000) == WAIT_OBJECT_0 && o.Internal == (ULONG_PTR)STATUS_CANCELLED);
+    CloseHandle(o.hEvent);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -314,6 +373,7 @@ int main(int argc, char **argv)
     test_event_reset();
     test_peek_anonymous();
     test_connect_gone_client();
+    test_close_cancels();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

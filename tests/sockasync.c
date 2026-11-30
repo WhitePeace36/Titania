@@ -10,6 +10,9 @@
 
 INT WSAAPI GetAddrInfoExOverlappedResult(LPOVERLAPPED);   /* in the import library, missing from mingw headers */
 
+#ifndef STATUS_CANCELLED
+#define STATUS_CANCELLED ((DWORD)0xC0000120L)
+#endif
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (wsa %d, err %lu)\n", __LINE__, #c, WSAGetLastError(), GetLastError()); fails++; } } while (0)
 
@@ -271,6 +274,30 @@ static void event_select_switch(void)
     closesocket(c); closesocket(l); WSACloseEvent(ce);
 }
 
+/* CloseHandle on the last handle of a socket cancels its pending operations and closes the
+ * connection, as closesocket does (bug: the pending WSARecv and the reactor's registration kept the
+ * socket alive, so the aborted packet never came and the peer never saw the connection end) */
+static void close_handle_cancels(void)
+{
+    SOCKET c, s; pair(&c, &s);
+    HANDLE port = CreateIoCompletionPort((HANDLE)s, NULL, 0x5A, 0);
+    CHECK(port != NULL);
+    char buf[16]; memset(buf, 0x55, sizeof buf);
+    WSABUF wb = { sizeof buf, buf }; DWORD flags = 0, got = 7; WSAOVERLAPPED ov = { 0 };
+    CHECK(WSARecv(s, &wb, 1, &got, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(CloseHandle((HANDLE)s));
+    DWORD bytes = 99; ULONG_PTR key = 0; OVERLAPPED *o = NULL;
+    SetLastError(0);
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &o, 2000) && GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(o == (OVERLAPPED *)&ov && key == 0x5A && bytes == 0 && ov.Internal == (ULONG_PTR)STATUS_CANCELLED);
+    /* the peer sees the end of the connection; its data reaches no buffer */
+    send(c, "late", 4, 0);
+    char r[4]; DWORD to = 2000; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&to, sizeof to);
+    CHECK(recv(c, r, sizeof r, 0) <= 0);
+    CHECK(buf[0] == 0x55);
+    closesocket(c); CloseHandle(port);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -280,6 +307,7 @@ int main(void)
     extensions();
     routines_and_udp();
     misc();
+    close_handle_cancels();
     WSACleanup();
     if (!fails) printf("SOCKASYNC OK\n");
     return fails;

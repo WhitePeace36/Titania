@@ -46,6 +46,7 @@ tt_object *tt_object_new(int type)
         /* refs stays 0 until the rest is clear: a racing tt_handle_get never revives it early */
         memset((char *)o + offsetof(tt_object, name), 0, sizeof *o - offsetof(tt_object, name));
         o->type = type;
+        o->handles = 0;
         __atomic_store_n(&o->refs, 1, __ATOMIC_RELEASE);
         return o;
     }
@@ -94,6 +95,7 @@ HANDLE tt_handle_alloc(tt_object *o)
         if (i == 0 || handles[i]) continue;
         handle_flags[i] = 0;
         handle_access[i] = 0;
+        __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
         handle_hint = i + 1;
         pthread_mutex_unlock(&handle_lock);
@@ -136,6 +138,12 @@ bool tt_handle_close(HANDLE h)
     else __atomic_store_n(&handles[v / 4], (tt_object *)NULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&handle_lock);
     if (!o) return false;
+    /* the last handle: Windows cleans the object up (pending I/O ends cancelled; threads waiting
+     * on a completion port return), even while references (pending operations) keep it alive */
+    if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET) tt_io_last_close(o);
+        else if (o->type == TT_OBJ_IOCP) tt_iocp_last_close(o);
+    }
     tt_object_release(o);
     return true;
 }
@@ -175,7 +183,7 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
     if (v & 3 || v / 4 >= MAX_HANDLES || !v) return false;
     pthread_mutex_lock(&handle_lock);
     bool ok = !handles[v / 4];
-    if (ok) { handle_flags[v / 4] = flags; __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); if ((int)(v / 4) >= handle_hint) handle_hint = (int)(v / 4) + 1; }
+    if (ok) { handle_flags[v / 4] = flags; __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); if ((int)(v / 4) >= handle_hint) handle_hint = (int)(v / 4) + 1; }
     pthread_mutex_unlock(&handle_lock);
     return ok;
 }

@@ -130,6 +130,42 @@ static void test_async_files(void)
     CloseHandle(f);
 }
 
+/* closing the last handle of a port wakes the threads waiting on it with ERROR_ABANDONED_WAIT_0
+ * (bug: they slept for ever, the port object kept alive by their own references) */
+static HANDLE close_port; static volatile LONG close_ready;
+static DWORD WINAPI port_waiter(void *arg)
+{
+    DWORD b; ULONG_PTR k; OVERLAPPED *o = (OVERLAPPED *)1;
+    InterlockedIncrement(&close_ready);
+    SetLastError(0);
+    BOOL r = arg ? FALSE : GetQueuedCompletionStatus(close_port, &b, &k, &o, 5000);
+    if (arg) { OVERLAPPED_ENTRY e[2]; ULONG n = 9; r = GetQueuedCompletionStatusEx(close_port, e, 2, &n, 5000, FALSE); if (n) return 98; o = NULL; }
+    return !r && GetLastError() == ERROR_ABANDONED_WAIT_0 && o == NULL ? 0 : 99;
+}
+static void test_close_port(void)
+{
+    for (int ex = 0; ex < 2; ex++) {
+        close_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        close_ready = 0;
+        HANDLE th = CreateThread(NULL, 0, port_waiter, (void *)(ULONG_PTR)ex, 0, NULL);
+        while (!close_ready) Sleep(1);
+        Sleep(50);
+        CHECK(CloseHandle(close_port));
+        CHECK(WaitForSingleObject(th, 3000) == WAIT_OBJECT_0);
+        DWORD code = 1; GetExitCodeThread(th, &code);
+        CHECK(code == 0);
+        CloseHandle(th);
+    }
+    /* one of two handles: the waiter keeps waiting */
+    close_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    HANDLE dup; CHECK(DuplicateHandle(GetCurrentProcess(), close_port, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CloseHandle(close_port);
+    DWORD b; ULONG_PTR k; OVERLAPPED *o;
+    CHECK(!GetQueuedCompletionStatus(dup, &b, &k, &o, 20) && GetLastError() == WAIT_TIMEOUT);
+    CHECK(PostQueuedCompletionStatus(dup, 1, 2, NULL) && GetQueuedCompletionStatus(dup, &b, &k, &o, 0) && k == 2);
+    CloseHandle(dup);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
@@ -206,6 +242,7 @@ int main(int argc, char **argv)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job);
     CloseHandle(port);
 
+    test_close_port();
     test_async_files();
     if (!fails) printf("IOCP OK\n");
     return fails;

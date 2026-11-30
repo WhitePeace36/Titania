@@ -489,6 +489,7 @@ struct tt_sem_state { LONG count, max; };
 typedef struct tt_object {
     int type;
     int refs;
+    int handles;                              /* handle-table entries naming it (refs counts those too): the last close cancels I/O */
     char *name;
     /* per-object lock: guards the waitable state and the waiter list (tt_obj_lock; sync.cpp) */
     uint32_t lock;
@@ -585,6 +586,11 @@ tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a referenc
 void tt_object_release(tt_object *o);
 tt_object *tt_object_new(int type);
 bool tt_handle_close(HANDLE h);
+/* the last handle of a file, pipe, socket or device was closed (iocp.cpp): its pending I/O is
+ * cancelled (STATUS_CANCELLED to the event, APC and port), as Windows' IRP_MJ_CLEANUP does */
+void tt_io_last_close(tt_object *o);
+/* the last handle of a completion port was closed: waiting threads return ERROR_ABANDONED_WAIT_0 */
+void tt_iocp_last_close(tt_object *port);
 HANDLE tt_std_handle(int fd);
 DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable);
 DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));

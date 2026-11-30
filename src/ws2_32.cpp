@@ -768,24 +768,35 @@ static WINAPI SOCKET tt_WSASocketA(int af, int type, int proto, WSAPROTOCOL_INFO
     return tt_WSASocketW(af, type, proto, info && af == -1 ? info : nullptr, g, flags);
 }
 static WINAPI SOCKET tt_socket(int af, int type, int proto) { return tt_WSASocketW(af, type, proto, nullptr, 0, WSA_FLAG_OVERLAPPED); }
-static WINAPI int tt_closesocket(SOCKET h)
+/* the socket goes away: pending operations end cancelled, the reactor lets go, the fd closes */
+static void sock_teardown(tt_object *o)
 {
-    sref r;
-    if (!r.get(h)) return SOCKET_ERROR;
-    tt_sock *s = r.s;
+    tt_sock *s = o->u.file.sock;
     std::vector<sock_op *> c;
     pthread_mutex_lock(&s->m);
+    if (s->closed) { pthread_mutex_unlock(&s->m); return; }
     s->closed = true;
     for (sock_op *op : s->rq) c.push_back(op);
     for (sock_op *op : s->wq) c.push_back(op);
     s->rq.clear(); s->wq.clear();
-    if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, r.fd, &e); s->armed = 0; defer_release(r.o.get()); }
+    int fd = o->u.file.fd;
+    if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->armed = 0; defer_release(o); }
     tt_object *ev = s->ev; s->ev = nullptr; s->mask = 0;
-    r.o->u.file.fd = -1;
-    close(r.fd);
+    o->u.file.fd = -1;
+    if (fd >= 0) close(fd);
     pthread_mutex_unlock(&s->m);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);
     if (ev) tt_object_release(ev);
+}
+/* CloseHandle of the last handle of a socket (iocp.cpp): what closesocket does. Before, pending
+ * operations and the reactor's registration kept the object, so its completions never came and
+ * the connection stayed open. */
+void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
+static WINAPI int tt_closesocket(SOCKET h)
+{
+    sref r;
+    if (!r.get(h)) return SOCKET_ERROR;
+    sock_teardown(r.o.get());
     tt_handle_close((HANDLE)h);
     return 0;
 }
