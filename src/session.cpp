@@ -197,9 +197,11 @@ static WINAPI BOOL tt_CompareObjectHandles(HANDLE a, HANDLE b)
     tt::Ref x = tt::handle(a), y = tt::handle(b);
     return x && y && x.get() == y.get();
 }
-static ULONGLONG ticks(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (ULONGLONG)t.tv_sec * 10000000 + (ULONGLONG)t.tv_nsec / 100; }
-static WINAPI void tt_QueryInterruptTimePrecise(ULONGLONG *t) { *t = ticks(CLOCK_BOOTTIME); }          /* includes suspend */
-static WINAPI BOOL tt_QueryUnbiasedInterruptTimePrecise(ULONGLONG *t) { if (!t) return FALSE; *t = ticks(CLOCK_MONOTONIC); return TRUE; }
+/* the interrupt time now (QueryInterruptTime reads it at the page's last tick): with the time spent suspended,
+ * GetTickCount's clock; the unbiased one without it, QPC's clock (include/titania.h). Both void on Windows; a
+ * NULL pointer is ignored here (Windows faults). Bug: neither followed TITANIA_TICK_START_MS like the rest. */
+static WINAPI void tt_QueryInterruptTimePrecise(ULONGLONG *t) { if (t) *t = tt_tick_100ns(); }
+static WINAPI void tt_QueryUnbiasedInterruptTimePrecise(ULONGLONG *t) { if (t) *t = tt_unbiased_100ns(); }
 
 /* ------------------------------------------------------------------ HSTRING
  * A string is { flags, length, buffer, refs } followed by its characters; a reference string

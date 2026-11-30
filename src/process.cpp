@@ -84,6 +84,12 @@ uint64_t tt_monotonic_100ns(void)
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100;
 }
+uint32_t tt_suspend_test_ms;   /* kuser.cpp: TITANIA_TEST_SUSPEND_OFFSET_MS; written once, by one thread */
+uint64_t tt_boottime_100ns(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts);
+    return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + (uint64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000;
+}
 
 /* ------------------------------------------------------------------ unicode */
 

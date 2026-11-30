@@ -7,6 +7,30 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-11-30 (later): the tick count and interrupt time on CLOCK_BOOTTIME
+
+GetTickCount(64), timeGetTime and QueryInterruptTimePrecise moved from CLOCK_MONOTONIC to
+CLOCK_BOOTTIME (they count host suspend, §5 "Clocks" in ARCHITECTURE.md). Both clocks are served
+by the vDSO on this VM (kvm-clock; strace shows no `clock_gettime` syscalls; native 25.1 ns vs
+26.3 ns x86-64, 41.5 vs 41.8 ns i386). A bench of best-of-21 x 1M calls per function, pinned to
+one CPU, nice 5, load 13-18 on 14 vCPUs (other agents building), base and new alternated
+(x86-64 2 rounds, i386 3 rounds; the i386 range leaves out the first round's 50-54 ns outliers,
+which hit both binaries).
+
+| ns/call | x86-64 before | x86-64 after | i386 before | i386 after |
+|---|---|---|---|---|
+| GetTickCount | 25.8-26.7 | 26.8-27.0 | 36.4 | 36.2-37.3 |
+| GetTickCount64 | 26.1 | 26.3-26.4 | 37.0-37.6 | 36.4-38.3 |
+| timeGetTime | 26.2-26.6 | 26.4-26.5 | 36.5-37.8 | 36.9-37.4 |
+| QueryPerformanceCounter (unchanged) | 25.4-25.5 | 25.0-25.5 | 34.4-34.6 | 34.9-35.2 |
+| QueryInterruptTime (page) | 2.2 | 2.2 | 2.7 | 2.9-3.0 |
+| QueryInterruptTimePrecise | 24.3-25.4 | 25.6-26.0 | 37.7 | 35.2-35.6 |
+| QueryUnbiasedInterruptTime (page) | 2.2-2.3 | 2.2 | 2.9-3.0 | 2.7 |
+| QueryUnbiasedInterruptTimePrecise | 24.8-25.9 | 25.1-25.5 | 37.1-38.0 | 34.8-35.4 |
+
+Within noise (at most ~+0.5 ns). The page updater now also reads CLOCK_MONOTONIC each tick for
+the unbiased time and InterruptTimeBias (two more vDSO reads per 1 ms tick, ~50 ns).
+
 ## 2026-11-30: GetTickCount and timeGetTime read the clock, the page ticks at 1 ms
 
 Same VM (kvm-clock; 14 vCPUs, other agents building), nice 5 (no renice this time), `tests/bench.c`

@@ -317,8 +317,7 @@ static WINAPI LONGLONG tt_RtlGetSystemTimePrecise(void) { return (LONGLONG)realt
 static WINAPI BOOLEAN tt_RtlQueryUnbiasedInterruptTime(ULONGLONG *t)
 {
     if (!t) return FALSE;
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);   /* does not advance in suspend, like the unbiased time */
-    *t = (ULONGLONG)ts.tv_sec * 10000000 + (ULONGLONG)ts.tv_nsec / 100;
+    *t = tt_kuser_mapped ? tt_kuser_unbiased_time() : tt_unbiased_100ns();   /* kernel32's QueryUnbiasedInterruptTime */
     return TRUE;
 }
 

@@ -188,6 +188,31 @@ to step host frames with their DWARF CFI (roadmap).
   ioctl per call (a syscall where Titania now needs none), so it only pays for cross-process
   objects; the per-object locks above already remove the global lock it was meant to remove.
 
+### Clocks
+
+Which host clock serves which Windows clock (`include/titania.h`, `src/kuser.cpp`):
+
+| Windows clock | Host clock | Counts host suspend |
+|---|---|---|
+| GetTickCount(64), timeGetTime (kernel32 and winmm), timeGetSystemTime, message times (`GetMessageTime`, `MSG.time`), DirectInput time stamps | CLOCK_BOOTTIME (vDSO), 1 ms | yes, as on Windows |
+| QueryInterruptTime(Precise), `KUSER_SHARED_DATA` InterruptTime/TickCount | CLOCK_BOOTTIME (page: as of the updater's last tick) | yes, as on Windows |
+| QueryUnbiasedInterruptTime(Precise), RtlQueryUnbiasedInterruptTime | CLOCK_MONOTONIC | no, as on Windows |
+| `KUSER_SHARED_DATA` InterruptTimeBias | CLOCK_BOOTTIME - CLOCK_MONOTONIC | it *is* the suspended time |
+| QueryPerformanceCounter | CLOCK_MONOTONIC | **no** (Windows: yes) |
+| relative waits, `Sleep`, relative waitable timers, `timeSetEvent` periods | CLOCK_MONOTONIC | no, as Windows 8+ timeouts |
+| GetSystemTime*, absolute waitable timers | CLOCK_REALTIME | wall clock |
+
+After a suspend of N seconds, GetTickCount has advanced by N s more than QPC, and
+`InterruptTime - InterruptTimeBias` equals the unbiased interrupt time again. QPC is the one
+deliberate deviation: it is the time domain Titania shares with the Vulkan drivers
+(`VK_KHR_calibrated_timestamps`, `VK_EXT_present_timing`), the compositor (`wp_presentation`
+feedback) and the vblank grid (§8), and those are all CLOCK_MONOTONIC. Programs that convert
+present or GPU timestamps with QPC stay exact; a frame loop that spans a suspend sees one long
+frame from GetTickCount but not from QPC (on Windows both jump). Wine reads CLOCK_MONOTONIC(_RAW)
+for all of them and leaves InterruptTimeBias at 0.
+`TITANIA_TEST_SUSPEND_OFFSET_MS=N` (or `N@T`: the gap appears T ms after the start) simulates a
+suspend for the tests; `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).
+
 ## 6. Window manager on Wayland (`src/user32.cpp`, `src/wayland.cpp`)
 
 - **Threading.** One Wayland connection with a dedicated event thread. Listeners translate
@@ -831,9 +856,9 @@ Design choices that matter more than microbenchmarks:
 - **Fast-path hygiene** for the MS ABI (§2) and in-place futex primitives.
 - **Coalesced mouse moves** and per-thread wake words (no polling loops).
 
-- **A 1 ms tick count**: GetTickCount(64) and timeGetTime read CLOCK_MONOTONIC through the vDSO
-  (the clock behind QueryPerformanceCounter; ~25 ns), so a frame loop that moves things by tick
-  deltas gets a new value every millisecond however busy the process is. On Windows GetTickCount
+- **A 1 ms tick count**: GetTickCount(64) and timeGetTime read CLOCK_BOOTTIME through the vDSO
+  (QueryPerformanceCounter's clock plus host suspend, §5 "Clocks"; ~25 ns), so a frame loop
+  that moves things by tick deltas gets a new value every millisecond however busy the process is. On Windows GetTickCount
   steps by ~15.6 ms even under `timeBeginPeriod(1)` (only timeGetTime and InterruptTime get
   1 ms), and Wine's wineserver refreshes the tick count on a 16 ms timeout and at every server
   wake-up; the finer tick is deliberate and harmless to programs, which can only rely on an

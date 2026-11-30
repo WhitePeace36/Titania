@@ -992,25 +992,30 @@ static uint64_t now_filetime(void)
 }
 static WINAPI BOOL tt_QueryPerformanceCounter(LONGLONG *c) { *c = (LONGLONG)tt_monotonic_100ns(); return TRUE; }
 static WINAPI BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; return TRUE; }
-/* GetTickCount, GetTickCount64 and timeGetTime read the monotonic clock through the vDSO (tt_tick_ms:
- * the precise clock, not CLOCK_MONOTONIC_COARSE, which steps at the kernel's HZ). Windows reads
- * KUSER_SHARED_DATA here; our page (kuser.cpp) is filled from the same clock by a thread, and a busy
- * game can delay a thread: a frame loop that moves its camera by GetTickCount deltas must not stutter
- * because the updater was late. The page serves code that reads 0x7FFE0000 itself; it trails these
- * functions by at most its period (1 ms) plus the updater's wake-up latency. All three are the same
- * millisecond counter, so GetTickCount() == (DWORD)GetTickCount64() == timeGetTime() at one instant. */
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_monotonic_100ns(void) { return tt_tick_100ns(); }
+/* GetTickCount, GetTickCount64 and timeGetTime read the interrupt-time clock through the vDSO (tt_tick_ms:
+ * CLOCK_BOOTTIME, precise, not a _COARSE clock, which steps at the kernel's HZ). Like Windows' they count the
+ * time the machine spent in sleep or hibernation (bug: they read CLOCK_MONOTONIC, which stops while the host
+ * is suspended; Wine has the same bug). Windows reads KUSER_SHARED_DATA here; our page (kuser.cpp) is filled
+ * from the same clock by a thread, and a busy game can delay a thread: a frame loop that moves its camera by
+ * GetTickCount deltas must not stutter because the updater was late. The page serves code that reads
+ * 0x7FFE0000 itself; it trails these functions by at most its period (1 ms) plus the updater's wake-up
+ * latency. All three are the same millisecond counter, so GetTickCount() == (DWORD)GetTickCount64() ==
+ * timeGetTime() at one instant. QPC stays on CLOCK_MONOTONIC (include/titania.h): the two differ by the
+ * suspended time, which is the page's InterruptTimeBias. */
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { return tt_tick_100ns(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_100ns(); }
 static WINAPI DWORD tt_GetTickCount(void) { return (DWORD)tt_tick_ms(); }
 static WINAPI ULONGLONG tt_GetTickCount64(void) { return tt_tick_ms(); }
 static WINAPI DWORD tt_timeGetTime(void) { return (DWORD)tt_tick_ms(); }
 static WINAPI void tt_GetSystemTimeAsFileTime(FILETIME *ft) { uint64_t t = now_filetime(); ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32); }
 static WINAPI void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft) { tt_GetSystemTimeAsFileTime(ft); }
-/* the interrupt time at the clock tick, as on Windows (the *Precise variants read the clock) */
-static WINAPI void tt_QueryInterruptTime(ULONGLONG *t) { *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_monotonic_100ns(); }
+/* the interrupt time at the clock tick, as on Windows (the *Precise variants read the clock): with the
+ * suspended time; the unbiased one without it (InterruptTime - InterruptTimeBias), on QPC's clock */
+static WINAPI void tt_QueryInterruptTime(ULONGLONG *t) { *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_tick_100ns(); }
 static WINAPI BOOL tt_QueryUnbiasedInterruptTime(ULONGLONG *t)
 {
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_monotonic_100ns();   /* InterruptTimeBias is 0: no suspend accounting */
+    *t = tt_kuser_mapped ? tt_kuser_unbiased_time() : ms_unbiased_100ns();
     return TRUE;
 }
 static WINAPI NTSTATUS tt_NtQuerySystemTime(LONGLONG *t) { *t = (LONGLONG)now_filetime(); return 0; }

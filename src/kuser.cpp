@@ -21,9 +21,15 @@
  *    deadlines on the period grid (no drift from wake-up latency) with 1 us timer slack.
  *  - The page serves code that reads 0x7FFE0000 itself, and QueryInterruptTime and
  *    QueryUnbiasedInterruptTime. GetTickCount(64) and timeGetTime do not depend on the updater
- *    being scheduled: they read CLOCK_MONOTONIC through the vDSO (tt_tick_ms), the clock the
+ *    being scheduled: they read CLOCK_BOOTTIME through the vDSO (tt_tick_ms), the clock the
  *    page is filled from, so the page trails them by at most one period plus the updater's
  *    wake-up latency and never leads them.
+ *  - Suspend: InterruptTime and TickCount count the time the host spent suspended, as Windows'
+ *    count sleep and hibernation (CLOCK_BOOTTIME). InterruptTimeBias holds that time
+ *    (CLOCK_BOOTTIME - CLOCK_MONOTONIC, measured at each tick, changed only when it moved by more
+ *    than 200 ns), so InterruptTime - InterruptTimeBias is the unbiased interrupt time on
+ *    CLOCK_MONOTONIC. TITANIA_TEST_SUSPEND_OFFSET_MS=N simulates N ms of suspend before the
+ *    process started, N@T one that ends T ms after the start (tests only).
  *  - The updater must not starve behind the game's threads: it asks for the shortest EEVDF slice
  *    (0.1 ms: an early deadline at each wake-up, it runs for microseconds) and follows the most
  *    favourable nice value SetPriorityClass/SetThreadPriority gave any thread
@@ -53,6 +59,8 @@ static volatile uint32_t period_us = 15625;     /* timer resolution */
  * wrap-around without 49.7 days of uptime. Shifts GetTickCount(64), timeGetTime, message times and
  * the page's TickCount and InterruptTime together; QueryPerformanceCounter is not shifted. */
 uint64_t tt_tick_offset_100ns;
+volatile uint32_t tt_kuser_unbiased[3];         /* the unbiased interrupt time at the last tick, a KSYSTEM_TIME */
+static uint64_t bias_100ns, unbiased_last;      /* under update_lock */
 static uint32_t default_us = 1000;              /* the period while nobody asks for a finer one */
 static uint32_t period_wake;                    /* futex: the period changed */
 
@@ -62,11 +70,30 @@ template <typename T> static void put(size_t off, T v) { memcpy(rw + off, &v, si
  * native reader that loads the first eight bytes at once (x64 code does, for InterruptTime, SystemTime
  * and TickCountQuad) gets the old or the new value, never the new LowPart with the old High1Time, which
  * at the carry out of LowPart would be 2^32 too small. */
-static void ks_write(size_t off, uint64_t v)
+static void ks_store(volatile uint32_t *k, uint64_t v)
 {
-    volatile uint32_t *k = (volatile uint32_t *)(rw + off);
     k[2] = (uint32_t)(v >> 32);
-    __atomic_store_n((uint64_t *)(rw + off), v, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)k, v, __ATOMIC_RELEASE);
+}
+static void ks_write(size_t off, uint64_t v) { ks_store((volatile uint32_t *)(rw + off), v); }
+/* CLOCK_BOOTTIME - CLOCK_MONOTONIC in 100 ns (the time spent suspended), from a BOOTTIME read between two
+ * MONOTONIC reads less than 200 ns apart (the error is at most half that). If this thread kept being
+ * interrupted between the reads: false, or with force the reading of the closest pair. */
+static bool measure_bias(uint64_t *out, int tries, bool force)
+{
+    int64_t best_spread = INT64_MAX, best_gap = 0;
+    for (int i = 0; i < tries; i++) {
+        struct timespec m1, b, m2;
+        clock_gettime(CLOCK_MONOTONIC, &m1); clock_gettime(CLOCK_BOOTTIME, &b); clock_gettime(CLOCK_MONOTONIC, &m2);
+        int64_t n1 = (int64_t)m1.tv_sec * 1000000000 + m1.tv_nsec, n2 = (int64_t)m2.tv_sec * 1000000000 + m2.tv_nsec;
+        int64_t nb = (int64_t)b.tv_sec * 1000000000 + b.tv_nsec + (int64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 1000000;
+        int64_t spread = n2 - n1, gap = nb - n1 - spread / 2;
+        if (spread < best_spread) { best_spread = spread; best_gap = gap; }
+        if (spread <= 200) break;
+    }
+    if (best_spread > 200 && !force) return false;
+    *out = best_gap <= 0 ? 0 : (uint64_t)(best_gap + 50) / 100;
+    return true;
 }
 
 static uint64_t filetime_now(void)
@@ -81,9 +108,25 @@ static uint64_t tz_updated;                     /* InterruptTime of the last Tim
 static void update_clocks(void)
 {
     tt::ScopedLock l(update_lock);
-    uint64_t it = tt_tick_100ns();
+    /* the bias of this tick's InterruptTime: measured before and after reading it, so a resume in between
+     * is noticed (then once more) */
+    uint64_t gap = 0, gap2 = 0, it = 0, ub = 0;
+    bool ok = false;
+    for (int i = 0; i < 3 && !ok; i++) {
+        bool m1 = measure_bias(&gap, 8, false);
+        it = tt_tick_100ns(); ub = tt_unbiased_100ns();
+        ok = m1 && measure_bias(&gap2, 8, false) && gap <= gap2 + 2 && gap2 <= gap + 2;
+    }
+    if (ok && (gap > bias_100ns + 2 || gap + 2 < bias_100ns)) {   /* resumed */
+        bias_100ns = gap;
+        __atomic_store_n((uint64_t *)(rw + 0x3B0), gap, __ATOMIC_RELEASE);   /* InterruptTimeBias, right before InterruptTime */
+    }
     bool tz = !tz_updated || it - tz_updated >= 10000000;   /* once a second, whatever the period */
     ks_write(0x008, it);                            /* InterruptTime */
+    /* the unbiased time is read, not computed from the bias: it is right even in a tick whose bias was not */
+    if (ub < unbiased_last) ub = unbiased_last;
+    unbiased_last = ub;
+    ks_store(tt_kuser_unbiased, ub);
     ks_write(0x014, filetime_now());                /* SystemTime */
     uint64_t ms = it / 10000;
     put<uint32_t>(0x000, (uint32_t)ms);             /* TickCountLowDeprecated */
@@ -166,12 +209,46 @@ void tt_kuser_set_period(UINT ms)
 
 extern BOOL tt_processor_feature(DWORD f);
 
+/* TITANIA_TEST_SUSPEND_OFFSET_MS=N@T: the simulated suspend ends T ms after the start (a native thread) */
+static uint32_t suspend_n, suspend_at;
+static void *suspend_test(void *)
+{
+    struct timespec d = { (time_t)(suspend_at / 1000), (long)(suspend_at % 1000) * 1000000 };
+    while (clock_nanosleep(CLOCK_MONOTONIC, 0, &d, &d) == EINTR) {}
+    __atomic_store_n(&tt_suspend_test_ms, suspend_n, __ATOMIC_RELAXED);
+    return nullptr;
+}
+static bool parse_ms(const char *s, const char *end, uint32_t *out)   /* digits only, below 2^32 */
+{
+    if (s == end || end - s > 10) return false;
+    uint64_t v = 0;
+    for (; s < end; s++) { if (*s < '0' || *s > '9') return false; v = v * 10 + (uint64_t)(*s - '0'); }
+    if (v > UINT32_MAX) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+static void suspend_test_init(void)
+{
+    const char *e = getenv("TITANIA_TEST_SUSPEND_OFFSET_MS");
+    if (!e) return;
+    const char *at = strchr(e, '@'), *end = e + strlen(e);
+    uint32_t n, t = 0;
+    if (!parse_ms(e, at ? at : end, &n) || (at && !parse_ms(at + 1, end, &t))) { tt_log("TITANIA_TEST_SUSPEND_OFFSET_MS=%s ignored (N or N@T, in ms)\n", e); return; }
+    if (!at) { tt_suspend_test_ms = n; return; }
+    suspend_n = n; suspend_at = t;
+    pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
+    if (pthread_create(&th, &a, suspend_test, nullptr)) tt_log("TITANIA_TEST_SUSPEND_OFFSET_MS: no thread\n");
+    pthread_attr_destroy(&a);
+}
+
 /* process start, before the image is loaded */
 void tt_kuser_init(void)
 {
+    suspend_test_init();
     if (const char *e = getenv("TITANIA_TICK_START_MS")) {   /* tests: the tick count now, in ms (digits only) */
         char *end; errno = 0; unsigned long long v = strtoull(e, &end, 10);
-        if (*e >= '0' && *e <= '9' && !*end && !errno && v <= UINT64_MAX / 10000 / 2) tt_tick_offset_100ns = v * 10000 - tt_monotonic_100ns();
+        if (*e >= '0' && *e <= '9' && !*end && !errno && v <= UINT64_MAX / 10000 / 2) tt_tick_offset_100ns = v * 10000 - tt_boottime_100ns();
     }
     int fd = memfd_create("titania-kuser", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, 4096)) { if (fd >= 0) close(fd); return; }
@@ -190,6 +267,8 @@ void tt_kuser_init(void)
         if (end != e && v >= 1 && v <= 1000) default_us = v >= 15 ? 15625 : (uint32_t)(v * 1000 + 0.5);
     }
     period_us = default_us;   /* no timeBeginPeriod can have run yet */
+    measure_bias(&bias_100ns, 1000, true);          /* a suspend before the start */
+    __atomic_store_n((uint64_t *)(rw + 0x3B0), bias_100ns, __ATOMIC_RELEASE);   /* InterruptTimeBias */
     put<uint32_t>(0x004, 1u << 24);                 /* TickCountMultiplier: TickCountQuad is in ms */
     put<uint16_t>(0x02C, 0x8664); put<uint16_t>(0x02E, 0x8664);   /* ImageNumberLow/High */
     static const char16_t root[] = u"C:\\Windows";

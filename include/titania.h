@@ -709,24 +709,43 @@ enum { TT_MS_WINDOW, TT_MS_FRAME_GDI, TT_MS_FRAME_GL, TT_MS_FRAME_REMOTE, TT_MS_
 void tt_milestone(int kind, const char *what);
 #define TT_TRACE(...) do { if (tt_debug) tt_log(__VA_ARGS__); } while (0)
 #define TT_FIXME(...) do { static int once_; if (!once_++) tt_log("fixme: " __VA_ARGS__); } while (0)
+/* QueryPerformanceCounter's clock: CLOCK_MONOTONIC in 100 ns. It stops while the host is suspended; Windows'
+ * QPC does not (see docs/ARCHITECTURE.md, "Clocks"), but it stays on CLOCK_MONOTONIC because it is the time
+ * domain Titania shares with Vulkan drivers and the compositor (calibrated timestamps, present timing,
+ * presentation feedback, the vblank grid). */
 uint64_t tt_monotonic_100ns(void);
-/* The tick clock: CLOCK_MONOTONIC in 100 ns, read through the vDSO (not CLOCK_MONOTONIC_COARSE, which
- * steps at the kernel's HZ). GetTickCount(64), timeGetTime, message times and the clocks in
- * KUSER_SHARED_DATA all come from it, so they agree with each other and with QueryPerformanceCounter.
- * tt_tick_offset_100ns is 0 except under TITANIA_TICK_START_MS (tests, kuser.cpp). */
+/* CLOCK_BOOTTIME in 100 ns: CLOCK_MONOTONIC plus the time the host spent suspended, plus
+ * tt_suspend_test_ms (TITANIA_TEST_SUSPEND_OFFSET_MS, tests only: a simulated suspend, kuser.cpp). */
+uint64_t tt_boottime_100ns(void);
+extern uint32_t tt_suspend_test_ms;
+/* The interrupt time (Windows' InterruptTime: time since boot, including sleep and hibernation), read through
+ * the vDSO (not a _COARSE clock, which steps at the kernel's HZ): GetTickCount(64), timeGetTime, message
+ * times, DirectInput time stamps, QueryInterruptTime(Precise) and the page's InterruptTime and TickCount.
+ * The unbiased interrupt time leaves the suspended time out (QueryUnbiasedInterruptTime(Precise)): it is
+ * QPC's clock. tt_tick_offset_100ns is 0 except under TITANIA_TICK_START_MS (tests, kuser.cpp); it shifts
+ * both, so their difference stays the suspended time (the page's InterruptTimeBias). */
 extern uint64_t tt_tick_offset_100ns;
-static inline uint64_t tt_tick_100ns(void) { return tt_monotonic_100ns() + tt_tick_offset_100ns; }
+static inline uint64_t tt_tick_100ns(void) { return tt_boottime_100ns() + tt_tick_offset_100ns; }
 static inline uint64_t tt_tick_ms(void) { return tt_tick_100ns() / 10000; }
+static inline uint64_t tt_unbiased_100ns(void) { return tt_monotonic_100ns() + tt_tick_offset_100ns; }
 /* KUSER_SHARED_DATA clocks (kuser.cpp): refreshed at the timer resolution, read without a call */
 extern bool tt_kuser_mapped;
 void tt_kuser_follow_nice(pid_t tid);
-static inline uint64_t tt_kuser_interrupt_time(void)   /* KSYSTEM_TIME InterruptTime, 100 ns */
+static inline uint64_t tt_ksystem_time(const volatile uint32_t *k)   /* KSYSTEM_TIME { LowPart, High1Time, High2Time } */
 {
-    const volatile uint32_t *k = (const volatile uint32_t *)(uintptr_t)0x7FFE0008;
     uint32_t hi, lo;
     do { hi = k[1]; lo = k[0]; } while (hi != k[2]);
     return (uint64_t)hi << 32 | lo;
 }
+static inline uint64_t tt_kuser_interrupt_time(void)   /* InterruptTime, 100 ns */
+{
+    return tt_ksystem_time((const volatile uint32_t *)(uintptr_t)0x7FFE0008);
+}
+/* the unbiased interrupt time at the page's last tick (InterruptTime - InterruptTimeBias), kept by the updater
+ * in process memory as a KSYSTEM_TIME: a reader of the two page fields can pair a new InterruptTime with an old
+ * bias at the moment the bias changes (after a resume); this value never steps back */
+extern volatile uint32_t tt_kuser_unbiased[3];
+static inline uint64_t tt_kuser_unbiased_time(void) { return tt_ksystem_time(tt_kuser_unbiased); }
 void tt_init_environment(int argc, char **argv, const char *exe_unix);
 extern char  *tt_cmdline_a;
 extern WCHAR *tt_cmdline_w;
