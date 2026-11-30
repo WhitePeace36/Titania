@@ -191,7 +191,7 @@ template <class C> static BOOL quote_spaces(C *p)
 {
     if (!p || !schr(p, ' ')) return FALSE;
     size_t n = slen(p);
-    if (n + 2 >= MAXP) return FALSE;
+    if (n + 3 >= MAXP) return FALSE;
     for (size_t i = n; i > 0; i--) p[i] = p[i - 1];
     p[0] = '"'; p[n + 1] = '"'; p[n + 2] = 0;
     return TRUE;
@@ -373,7 +373,7 @@ template <class C> static BOOL relative_path_to(C *out, const C *from, DWORD fat
         rest = find_next_component(rest);
     }
     if (r.empty()) r = L<C>(".");
-    const C *tail = to + common;
+    const C *tail = to + ((size_t)common <= slen(to) ? (size_t)common : slen(to));   /* "C:" counts 3 */
     if (*tail == '\\') tail++;
     if (*tail) { r += (C)'\\'; r += tail; }
     if (r.size() >= MAXP) return FALSE;

@@ -1254,7 +1254,7 @@ static void full_path(const char *in, char *out, size_t n)
     else if (in[0] == '\\' || in[0] == '/') {
         /* root-relative: the current directory's drive (bug: always C:, so "\\foo" with the current
          * directory on Z: became C:\foo) */
-        tt_GetCurrentDirectoryA(sizeof cwd, cwd);
+        if (!tt_GetCurrentDirectoryA(sizeof cwd, cwd)) cwd[0] = 0;
         snprintf(out, n, "%c:%s", cwd[0] && cwd[1] == ':' ? cwd[0] : 'C', in);
     }
     else { tt_GetCurrentDirectoryA(sizeof cwd, cwd); snprintf(out, n, "%s\\%s", cwd, in); }

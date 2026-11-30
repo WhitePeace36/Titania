@@ -194,10 +194,10 @@ HANDLE shell_key(DWORD flags, const WCHAR *sub, BOOL create)
 {
     static const char *const keys[] = { "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer", "Software\\Microsoft\\Windows\\Shell",
                                         "Software\\Microsoft\\Windows\\ShellNoRoam", "Software\\Classes" };
-    static const char *const subs[] = { "", "\\Handlers", "\\Associations", "\\Volatile", "\\MUICache", "\\FileExts" };
+    static const char *const subs[] = { "", "\\LocalizedResourceName", "\\Handlers", "\\Associations", "\\Volatile", "\\MUICache", "\\FileExts" };
     HANDLE root = (flags & 0xF) == 1 ? HKCU_ : (flags & 0xF) == 2 ? HKLM_ : nullptr;
     DWORD ki = (flags >> 4) & 0xF, si = (flags >> 12) & 0xF;
-    if (!root || ki > 3 || si > 5) return nullptr;
+    if (!root || ki > 3 || si > 6) return nullptr;
     wstr path;
     for (const char *c = keys[ki]; *c; c++) path += (WCHAR)*c;
     for (const char *c = subs[si]; *c; c++) path += (WCHAR)*c;
@@ -245,6 +245,12 @@ static WINAPI LONG tt_SHSetValueW(HANDLE k, const WCHAR *sub, const WCHAR *v, DW
 static WINAPI LONG tt_SHSetValueA(HANDLE k, const char *sub, const char *v, DWORD t, const void *d, DWORD n)
 {
     wstr s = to_w(sub), vv = to_w(v), data;
+    if (t == REG_MULTI_SZ_ && d) {   /* every string converted: RegSetValueExA does it */
+        Key key;
+        LONG r = sub && *sub ? reg_create(k, s.c_str(), &key.h) : reg_open(k, nullptr, KEY_ALL_, &key.h);
+        if (r) return r;
+        return ADV(RegSetValueExA, LONG, HANDLE, const char *, DWORD, DWORD, const void *, DWORD)(key.h, v, 0, t, d, n);
+    }
     if ((t == REG_SZ_ || t == REG_EXPAND_SZ_) && d) {   /* an ANSI string: stored as UTF-16 */
         std::string a((const char *)d, strnlen((const char *)d, n));
         data = to_w(a.c_str());

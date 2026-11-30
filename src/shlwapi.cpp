@@ -21,8 +21,6 @@ constexpr size_t MAXP = 260;
 typedef std::u16string ws;
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 void put(WCHAR *dst, const ws &s, size_t cap = MAXP) { size_t n = s.size() < cap ? s.size() : cap - 1; memcpy(dst, s.data(), n * 2); dst[n] = 0; }
-const WCHAR *file_name_of(const WCHAR *p) { const WCHAR *r = p; for (; *p; p++) if ((*p == '\\' || *p == '/' || *p == ':') && p[1]) r = p + 1; return r; }
-char *unix_of(const WCHAR *p) { char *u = tt_w2u(p, -1); char *x = tt_win_to_unix(u); free(u); return x; }
 } // namespace
 
 /* ------------------------------------------------------------------ Path* */
@@ -341,7 +339,8 @@ struct Stream final : IStream_ {
     /* the memory (and the HGLOBAL of CreateStreamOnHGlobal, which GetHGlobalFromStream returns) is shared
      * by the stream and its clones, as on Windows: what a clone writes, the original reads */
     struct membuf { LONG refs = 1; std::vector<BYTE> data; void *hg = NULL; bool hg_delete = false; };
-    LONG refs = 1; membuf *mb = new membuf(); uint64_t pos = 0; std::u16string name;
+    static constexpr uint32_t MAGIC = 0x4D535452;   /* 'MSTR': GetHGlobalFromStream recognises its own streams */
+    uint32_t magic = MAGIC; LONG refs = 1; membuf *mb = new membuf(); uint64_t pos = 0; std::u16string name;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (iid == IID_IUnknown_ || iid == IID_ISequentialStream_ || iid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
@@ -432,6 +431,11 @@ static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
 static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
 {
     if (!st || !out) return E_INVALIDARG;
+    /* only memory streams (bug: a file stream or an application's IStream was taken for one) */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+    if (!tt_mem_readable((const char *)st + offsetof(Stream, magic), 4) || static_cast<Stream *>(st)->magic != Stream::MAGIC) return E_INVALIDARG;
+#pragma GCC diagnostic pop
     Stream *s = static_cast<Stream *>(st);
     size_t n = s->mb->data.size();
     if (!s->mb->hg || tt_heap_size(s->mb->hg) < n) {

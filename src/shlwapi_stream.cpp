@@ -150,7 +150,7 @@ HRESULT create_on_file(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, 
     if (!file || tmpl) return E_INVALIDARG;
     /* reads work on a STGM_WRITE stream too (Windows opens it for reading as well) */
     DWORD access = (mode & 3) == STGM_WRITE_ || (mode & 3) == STGM_READWRITE_ ? GENERIC_READ_ | GENERIC_WRITE_ : GENERIC_READ_;
-    if ((mode & 3) == 3) return E_INVALIDARG;
+    if ((mode & 0xF) > 2 || (mode & 0xF0) > STGM_SHARE_DENY_NONE_ || (mode & 0xF000 & ~STGM_CREATE_)) return E_INVALIDARG;
     DWORD share;
     switch (mode & 0x70) {
     case STGM_SHARE_EXCLUSIVE_: share = 0; break;

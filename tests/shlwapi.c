@@ -1111,6 +1111,35 @@ static void test_misc_helpers(void)
         h = pAlloc(NULL, 10, pid); CHECK(h && (p = pLock(h, pid)) != NULL && pUnlock(p) && pFree(h, pid));
     }
 
+    /* review regressions */
+    {
+        IStream *fs = NULL; HGLOBAL hg = (HGLOBAL)1; char a2[MAX_PATH]; HKEY k; DWORD t, n2;
+        /* bug: GetHGlobalFromStream took any stream for a memory stream */
+        CHECK(SHCreateStreamOnFileEx(L"shl_rev.bin", STGM_CREATE | STGM_READWRITE, 0, FALSE, NULL, &fs) == S_OK);
+        CHECK(GetHGlobalFromStream(fs, &hg) == E_INVALIDARG);
+        IStream_Release(fs);
+        /* bug: undefined mode bits were accepted */
+        CHECK(SHCreateStreamOnFileEx(L"shl_rev.bin", 3, 0, FALSE, NULL, &fs) == E_INVALIDARG && SHCreateStreamOnFileEx(L"shl_rev.bin", 0x70, 0, FALSE, NULL, &fs) == E_INVALIDARG);
+        CHECK(SHCreateStreamOnFileEx(L"shl_rev.bin", 0x2000, 0, FALSE, NULL, &fs) == E_INVALIDARG);
+        DeleteFileA("shl_rev.bin");
+        /* bug: "C:" as the target read past its NUL (the prefix counts "C:\") */
+        strcpy(a2, "keep"); CHECK(PathRelativePathToA(a2, "C:\\x", FILE_ATTRIBUTE_DIRECTORY, "C:", FILE_ATTRIBUTE_DIRECTORY) && !strcmp(a2, ".."));
+        /* PathQuoteSpaces needs room for the quotes and a NUL below MAX_PATH */
+        memset(a2, 'x', 257); a2[3] = ' '; a2[257] = 0; CHECK(!PathQuoteSpacesA(a2) && a2[0] == 'x');
+        /* bug: SHSetValueA stored REG_MULTI_SZ as ANSI bytes */
+        CHECK(SHSetValueA(HKEY_CURRENT_USER, "Software\\TitaniaRev", "m", REG_MULTI_SZ, "ab\0cd\0", 7) == 0);
+        { WCHAR mw[16]; n2 = sizeof mw; CHECK(SHGetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaRev", L"m", &t, mw, &n2) == 0 && t == REG_MULTI_SZ && !memcmp(mw, L"ab\0cd\0", 14)); }
+        SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaRev");
+        /* bug: SHGetShellKey's subkeys were one off (SHKEY_Subkey_ResourceName 0x1000 was missing) */
+        {
+            HKEY (WINAPI *pShellKey)(DWORD, const WCHAR *, BOOL) = (void *)GetProcAddress(shl, (LPCSTR)491);
+            HKEY sk = pShellKey ? pShellKey(1 | 0x2000, L"TitaniaRevSK", TRUE) : NULL;   /* SHKEY_Subkey_Handlers */
+            CHECK(sk != NULL); if (sk) RegCloseKey(sk);
+            CHECK(!RegOpenKeyA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Handlers\\TitaniaRevSK", &k)); RegCloseKey(k);
+            SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Handlers\\TitaniaRevSK");
+        }
+    }
+
     /* SHInterlockedCompareExchange */
     {
         void *x = (void *)1;

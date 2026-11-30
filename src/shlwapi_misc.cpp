@@ -41,6 +41,7 @@ DWORD WINAPI thread_main(void *p)
 /* SHAllocShared: a block of memory (optionally initialised) another process can map with SHLockShared */
 static WINAPI HANDLE tt_SHAllocShared(const void *data, DWORD size, DWORD pid)
 {
+    if (size > 0xFFFFFFFFu - sizeof(SharedHeader)) return nullptr;
     HANDLE m = K32(CreateFileMappingW, HANDLE, HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *)(
         INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE_, 0, size + (DWORD)sizeof(SharedHeader), nullptr);
     if (!m) return nullptr;
@@ -49,7 +50,8 @@ static WINAPI HANDLE tt_SHAllocShared(const void *data, DWORD size, DWORD pid)
     h->size = size;
     if (data) memcpy(h + 1, data, size);
     K32(UnmapViewOfFile, BOOL, const void *)(h);
-    HANDLE r = map_handle(m, cur_pid(), pid, FILE_MAP_ALL_ACCESS_, DUPLICATE_SAME_ACCESS_ | DUPLICATE_CLOSE_SOURCE_);
+    HANDLE r = map_handle(m, cur_pid(), pid, FILE_MAP_ALL_ACCESS_, DUPLICATE_SAME_ACCESS_);
+    K32(CloseHandle, BOOL, HANDLE)(m);   /* bug: closed only through DUPLICATE_CLOSE_SOURCE, so a bad pid leaked it */
     return r;
 }
 static WINAPI void *tt_SHLockShared(HANDLE m, DWORD pid)
@@ -199,7 +201,9 @@ static WINAPI BOOL tt_SHQueueUserWorkItem(DWORD (WINAPI *proc)(void *), void *ct
 {
     (void)prio; (void)tag; (void)module;
     if (id) *id = 0;
-    return K32(QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG)(proc, ctx, flags);
+    /* TPS_EXECUTEIO 0x20 -> WT_EXECUTEINIOTHREAD 0x1, TPS_LONGEXECTIME 0x8 -> WT_EXECUTELONGFUNCTION 0x10 */
+    ULONG wt = (flags & 0x20 ? 0x1u : 0) | (flags & 0x8 ? 0x10u : 0);
+    return K32(QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG)(proc, ctx, wt);
 }
 
 static WINAPI UINT tt_SHGetSystemWindowsDirectoryW(WCHAR *buf, UINT n) { return K32(GetSystemWindowsDirectoryW, UINT, WCHAR *, UINT)(buf, n); }
