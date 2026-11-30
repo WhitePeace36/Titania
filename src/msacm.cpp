@@ -210,10 +210,12 @@ DWORD msadpcm_decode(const Format &f, const BYTE *src, DWORD bytes, int16_t *out
         unsigned c = i % ch;
         int nib = i & 1 ? p[i / 2] & 0x0F : p[i / 2] >> 4;
         int sn = nib & 8 ? nib - 16 : nib;
-        int pred = clamp16((s1[c] * c1[c] + s2[c] * c2[c]) / 256 + sn * delta[c]);
+        /* 64-bit, delta bounded: crafted data must not overflow (it grows by 3x per step on nibble 8) */
+        int64_t p64 = ((int64_t)s1[c] * c1[c] + (int64_t)s2[c] * c2[c]) / 256 + (int64_t)sn * delta[c];
+        int pred = p64 < -32768 ? -32768 : p64 > 32767 ? 32767 : (int)p64;
         s2[c] = s1[c]; s1[c] = pred;
-        delta[c] = ms_adapt[nib] * delta[c] / 256;
-        if (delta[c] < 16) delta[c] = 16;
+        int64_t nd = (int64_t)ms_adapt[nib] * delta[c] / 256;
+        delta[c] = nd < 16 ? 16 : nd > 0x00FFFFFF ? 0x00FFFFFF : (int)nd;
         out[k++] = (int16_t)pred;
     }
     return k / ch;
@@ -330,7 +332,8 @@ MMRESULT stream_size(const Stream *st, DWORD in, DWORD *out, bool from_source)
         const Format &a = from_source ? s : d, &b = from_source ? d : s;
         bool a_block = a.tag == TAG_IMA || a.tag == TAG_MSADPCM, b_block = b.tag == TAG_IMA || b.tag == TAG_MSADPCM;
         if (in < a.align) return ACMERR_NOTPOSSIBLE;
-        uint64_t frames = a_block ? (uint64_t)(in + a.align - 1) / a.align * a.spb : in / a.align;
+        /* 64-bit before the rounding add (bug: 0xFFFFFFFF wrapped to a size of 0) */
+        uint64_t frames = a_block ? ((uint64_t)in + a.align - 1) / a.align * a.spb : in / a.align;
         if (b_block) { frames /= b.spb; if (!frames) return ACMERR_NOTPOSSIBLE; r = frames * b.align; }
         else r = frames * b.align;
         break;
@@ -366,7 +369,9 @@ void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
         bool block = s.tag == TAG_IMA || s.tag == TAG_MSADPCM;
         DWORD unit = block ? s.align : s.align * 4096;
         st->tmp.resize((size_t)(block ? s.spb : 4096) * s.channels);
-        while (used < src_len && made < dst_len) {
+        /* while a whole frame fits (bug: a destination length that is not a multiple of the frame size
+         * kept decoding, one sample per block, and reported all of the source used) */
+        while (used < src_len && dst_len - made >= d.align) {
             DWORD n = src_len - used < unit ? src_len - used : unit;
             if (!block && n / s.align > (dst_len - made) / d.align) n = (dst_len - made) / d.align * s.align;   /* G.711: what fits */
             if (block && n < s.align && ((flags & CONVERT_BLOCKALIGN) || n < min_unit(s))) break;   /* a partial block */
@@ -591,6 +596,8 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     WORD ch = flags & F_CH ? d.ch : s.ch;
     DWORD rate = flags & F_RATE ? d.rate : s.rate;
     WORD bits = flags & F_BITS ? d.bits : tag == TAG_PCM ? (s.tag == TAG_PCM ? s.bits : 16) : 0;
+    /* no channels or more than two: nothing converts to that (bug: a division by zero in make_format) */
+    if (!ch || ch > 2) return ACMERR_NOTPOSSIBLE;
     BYTE out[64];
     make_format(tag, ch, rate, bits, out);
     /* the suggestion must be something a driver converts to (a PCM source keeps odd rates: Windows) */

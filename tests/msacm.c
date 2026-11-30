@@ -126,6 +126,9 @@ static void test_size_and_headers(void)
     CHECK(!acmStreamSize(s, 512, &out, ACM_STREAMSIZEF_SOURCE) && out == 1017 * 2);
     CHECK(!acmStreamSize(s, 513, &out, ACM_STREAMSIZEF_SOURCE) && out == 2 * 1017 * 2);   /* room for the partial block */
     CHECK(acmStreamSize(s, 511, &out, ACM_STREAMSIZEF_SOURCE) == ACMERR_NOTPOSSIBLE);
+    /* more than a DWORD of output (bug: the rounding wrapped, NOERROR with a size of 0) */
+    out = 77;
+    CHECK(acmStreamSize(s, 0xFFFFFFFF, &out, ACM_STREAMSIZEF_SOURCE) == ACMERR_NOTPOSSIBLE && out == 0);
     CHECK(!acmStreamSize(s, 1017 * 2 * 3, &out, ACM_STREAMSIZEF_DESTINATION) && out == 512 * 3);
     CHECK(acmStreamSize(s, 100, &out, ACM_STREAMSIZEF_DESTINATION) == ACMERR_NOTPOSSIBLE);
     CHECK(acmStreamSize(s, 512, NULL, 0) == MMSYSERR_INVALPARAM);
@@ -235,6 +238,10 @@ static void test_ima(void)
     short l[505 * 2], r[505 * 2], dl[505 * 2], dr[505 * 2];
     for (int n = 0; n < 505 * 2; n++) { l[n] = st[2 * n]; r[n] = st[2 * n + 1]; dl[n] = std_[2 * n]; dr[n] = std_[2 * n + 1]; }
     CHECK(snr_db(l, dl, 505 * 2) > 20 && snr_db(r, dr, 505 * 2) > 20);
+    /* a destination that is not a whole number of frames: the frames that fit, and only the block they
+     * came from is used (bug: decoding went on one sample per block and used all the source) */
+    DWORD sused = 0;
+    CHECK(convert(&is.wfx, &p16s, senc, 1024, (BYTE *)std_, 1026, 0, &sused) == 1024 && sused == 512);
     /* a step index beyond the table in a header is clamped, never read out of bounds */
     BYTE wild[256] = { 0, 0, 200, 0, 0x7F };
     /* index 88 (step 32767): 0xF takes everything away (clamped), 7 adds it back */
@@ -262,6 +269,14 @@ static void test_msadpcm(void)
     /* a predictor index beyond the coefficients falls back to the first pair */
     BYTE odd[256] = { 9, 16, 0, 100, 0, 50, 0, 0x10 };
     CHECK(convert(&m.f.wfx, &p16, odd, 256, (BYTE *)out, sizeof out, 0, NULL) == 500 * 2 && out[2] == 116);
+    /* crafted: nibble 8 (-8) over and over, delta x3 each step: saturates at -32768 (bug: int overflow) */
+    BYTE wild[256];
+    memset(wild, 0x88, sizeof wild);
+    wild[0] = 0; wild[1] = 0xFF; wild[2] = 0x7F; wild[3] = 0; wild[4] = 0; wild[5] = 0; wild[6] = 0;   /* delta 32767 */
+    CHECK(convert(&m.f.wfx, &p16, wild, 256, (BYTE *)out, sizeof out, 0, NULL) == 500 * 2);
+    int sat = 1;
+    for (int n = 2; n < 500; n++) sat &= out[n] == -32768;
+    CHECK(sat);
 }
 
 static void test_pcm(void)
@@ -328,6 +343,13 @@ static void test_suggest(void)
     CHECK(!acmFormatSuggest(NULL, &s, &d, sizeof d, ACM_FORMATSUGGESTF_NCHANNELS | ACM_FORMATSUGGESTF_NSAMPLESPERSEC) && d.nChannels == 2 && d.nSamplesPerSec == 44100 && d.nAvgBytesPerSec == 44100 * 4);
     /* misuse */
     CHECK(acmFormatSuggest(NULL, &s, &d, sizeof d, 0x1000) == MMSYSERR_INVALFLAG);
+    /* no channels (bug: a division by zero, SIGFPE) */
+    WAVEFORMATEX z = pcm(1, 22050, 16);
+    z.nChannels = 0;
+    im->wfx.wFormatTag = WAVE_FORMAT_IMA_ADPCM;
+    CHECK(acmFormatSuggest(NULL, &z, &im->wfx, sizeof *im, ACM_FORMATSUGGESTF_WFORMATTAG) == ACMERR_NOTPOSSIBLE);
+    d.wFormatTag = WAVE_FORMAT_MULAW; d.nChannels = 0;
+    CHECK(acmFormatSuggest(NULL, &s, &d, sizeof d, ACM_FORMATSUGGESTF_WFORMATTAG | ACM_FORMATSUGGESTF_NCHANNELS) == ACMERR_NOTPOSSIBLE);
     CHECK(acmFormatSuggest(NULL, NULL, &d, sizeof d, 0) == MMSYSERR_INVALPARAM);
     CHECK(acmFormatSuggest(NULL, &s, NULL, sizeof d, 0) == MMSYSERR_INVALPARAM);
     CHECK(acmFormatSuggest((HACMDRIVER)0x1234, &s, &d, sizeof d, 0) == MMSYSERR_INVALHANDLE);
