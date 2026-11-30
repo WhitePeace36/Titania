@@ -3,10 +3,18 @@
  * consumes audio in real time, or on the server's default sink. waveIn: without a server there are
  * no capture devices; with TITANIA_TEST_DEVICES=1 (tests/audio_devices.sh --mic-only) it records the
  * runner's TitaniaTestMic source, which plays a 1 kHz tone. */
+#define COBJMACROS
 #include <stdio.h>
 #include <string.h>
+#include <initguid.h>
 #include <windows.h>
 #include <mmsystem.h>
+#include <mmreg.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
+#include <audioclient.h>
 #include <math.h>
 
 static int fails;
@@ -132,6 +140,65 @@ static void test_wavein(void)
     waveInUnprepareHeader(h, &one, sizeof one);
     CHECK(waveInClose(h) == MMSYSERR_NOERROR && WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);   /* WIM_CLOSE */
     CloseHandle(ev);
+}
+
+/* IAudioMeterInformation: only forward-declared in mingw-w64's endpointvolume.h (SDK vtable order) */
+DEFINE_GUID(IID_IAudioMeterInformation, 0xc02216f6, 0x8c67, 0x4b5b, 0x9d, 0x00, 0xd0, 0x08, 0xe7, 0x3e, 0x00, 0x64);
+typedef struct IAudioMeterInformationVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IAudioMeterInformation *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IAudioMeterInformation *);
+    ULONG (STDMETHODCALLTYPE *Release)(IAudioMeterInformation *);
+    HRESULT (STDMETHODCALLTYPE *GetPeakValue)(IAudioMeterInformation *, float *);
+    HRESULT (STDMETHODCALLTYPE *GetMeteringChannelCount)(IAudioMeterInformation *, UINT *);
+    HRESULT (STDMETHODCALLTYPE *GetChannelsPeakValues)(IAudioMeterInformation *, UINT32, float *);
+    HRESULT (STDMETHODCALLTYPE *QueryHardwareSupport)(IAudioMeterInformation *, DWORD *);
+} IAudioMeterInformationVtbl;
+interface IAudioMeterInformation { const IAudioMeterInformationVtbl *lpVtbl; };
+#define IAudioMeterInformation_Release(p) (p)->lpVtbl->Release(p)
+#define IAudioMeterInformation_GetPeakValue(p, a) (p)->lpVtbl->GetPeakValue(p, a)
+/* WAVE_FORMAT_EXTENSIBLE and multichannel formats reach WASAPI intact: a constant 0.5 in 32-bit float
+ * extensible must peak at 0.5 on the endpoint meter. Bug: extensible formats were cut to a plain PCM
+ * header, so float samples played as 32-bit integers (peak ~0.24), and 6-channel PCM failed. */
+static float play_peak(const WAVEFORMATEX *wf, const void *data, DWORD bytes)
+{
+    IMMDeviceEnumerator *en = NULL; IMMDevice *dev = NULL; IAudioMeterInformation *m = NULL;
+    float peak = -1;
+    HWAVEOUT h = NULL;
+    WAVEHDR hdr = { (LPSTR)data, bytes };
+    if (CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) != S_OK) return -1;
+    IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev);
+    if (dev) IMMDevice_Activate(dev, &IID_IAudioMeterInformation, CLSCTX_ALL, NULL, (void **)&m);
+    if (m && waveOutOpen(&h, WAVE_MAPPER, wf, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
+        waveOutSetVolume(h, 0xFFFFFFFF);   /* earlier tests turned the session down */
+        waveOutPrepareHeader(h, &hdr, sizeof hdr);
+        waveOutWrite(h, &hdr, sizeof hdr);
+        Sleep(250);
+        IAudioMeterInformation_GetPeakValue(m, &peak);
+        waveOutReset(h);
+        waveOutUnprepareHeader(h, &hdr, sizeof hdr);
+        waveOutClose(h);
+    }
+    if (m) IAudioMeterInformation_Release(m);
+    if (dev) IMMDevice_Release(dev);
+    IMMDeviceEnumerator_Release(en);
+    return peak;
+}
+static void test_extensible(void)
+{
+    static float f[48000 * 2];
+    static short s6[48000 * 6];
+    for (int i = 0; i < 48000 * 2; i++) f[i] = 0.5f;
+    for (int i = 0; i < 48000 * 6; i++) s6[i] = 16384;
+    WAVEFORMATEXTENSIBLE x = { { WAVE_FORMAT_EXTENSIBLE, 2, 48000, 48000 * 8, 8, 32, 22 }, { 32 }, SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT };
+    static const GUID sub_float = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    x.SubFormat = sub_float;
+    float p = play_peak(&x.Format, f, sizeof f);
+    printf("winmm: float extensible peak %.3f\n", p);
+    CHECK(fabsf(p - 0.5f) < 0.02f);
+    WAVEFORMATEX w6 = { WAVE_FORMAT_PCM, 6, 48000, 48000 * 12, 12, 16, 0 };   /* plain PCM, 5.1 */
+    p = play_peak(&w6, s6, sizeof s6);
+    printf("winmm: 6-channel PCM peak %.3f\n", p);
+    CHECK(fabsf(p - 0.5f) < 0.02f);
 }
 
 int main(void)
@@ -325,6 +392,8 @@ int main(void)
         CHECK(midiOutGetErrorTextA(MMSYSERR_BADDEVICEID, (char *)&mc, 64) == MMSYSERR_NOERROR);
     }
 
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    test_extensible();
     if (!fails) printf("WINMM OK\n");
     return fails;
 }

@@ -31,6 +31,10 @@
 
 namespace tt_wmm {
 struct WAVEFORMATEX_ { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
+#pragma pack(push, 1)
+struct WFX_EXT { WORD tag, ch; DWORD rate, avg; WORD align, bits, cb, valid; DWORD mask; GUID sub; };   /* WAVEFORMATEXTENSIBLE */
+#pragma pack(pop)
+static_assert(sizeof(WFX_EXT) == 40);
 /* the slices of the WASAPI interfaces used here (vtable order as in the SDK). Outside the anonymous
  * namespace: Titania calls them on objects it did not define here (CLAUDE.md, "Known gotchas"). */
 struct IUnk { virtual HRESULT WINAPI QueryInterface(const GUID &, void **) = 0; virtual ULONG WINAPI AddRef() = 0; virtual ULONG WINAPI Release() = 0; };
@@ -190,6 +194,7 @@ struct wave_out {
     uint32_t magic = 0x574F5554;   /* 'WOUT' */
     UINT dev = 0;                  /* device ID as opened (WAVE_MAPPER: the default endpoint) */
     WAVEFORMATEX_ fmt{};
+    WFX_EXT wfx{};
     DWORD cb_type = 0;
     DWORD_PTR cb = 0, inst = 0;
     std::mutex lock;
@@ -233,6 +238,30 @@ void callback(wave_out *w, UINT msg, DWORD_PTR p1)
     case CALLBACK_WINDOW: api<BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")((HANDLE)w->cb, msg, (WPARAM)w, (LPARAM)p1); break;
     case CALLBACK_THREAD: api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")((DWORD)w->cb, msg, (WPARAM)w, (LPARAM)p1); break;
     case CALLBACK_EVENT: api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")((HANDLE)w->cb); break;
+    }
+}
+
+/* the format handed to WASAPI: the application's, completed the way Windows' wave mapper does it
+ * (nBlockAlign/nAvgBytesPerSec from the sample layout, more than two channels as
+ * WAVE_FORMAT_EXTENSIBLE). Bug: extensible formats were cut to a plain PCM header, so 32-bit float
+ * extensible played as integer noise and 5.1/7.1 lost its channel mask. */
+void wasapi_format(const WAVEFORMATEX_ *f, WFX_EXT *x)
+{
+    static const GUID pcm = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+    static const GUID flt = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+    static const DWORD masks[9] = { 0, 0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x13F, 0x63F };
+    memset(x, 0, sizeof *x);
+    x->tag = f->wFormatTag; x->ch = f->nChannels; x->rate = f->nSamplesPerSec; x->bits = f->wBitsPerSample;
+    x->align = (WORD)(f->nChannels * f->wBitsPerSample / 8);
+    x->avg = x->align * f->nSamplesPerSec;
+    if (f->wFormatTag == 0xFFFE) {
+        memcpy(&x->valid, (const BYTE *)f + 18, 22);
+        x->cb = 22;
+        if (!x->valid) x->valid = x->bits;
+        if ((unsigned)__builtin_popcount(x->mask) != x->ch) x->mask = x->ch <= 8 ? masks[x->ch] : 0;
+    } else if (f->nChannels > 2) {
+        x->tag = 0xFFFE; x->cb = 22; x->valid = x->bits; x->mask = masks[x->ch <= 8 ? x->ch : 0];
+        x->sub = f->wFormatTag == 3 ? flt : pcm;
     }
 }
 
@@ -303,7 +332,7 @@ DWORD WINAPI worker(void *arg)
     api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     IMMDevice_ *dev = get_dev(eRender_, w->dev);
     HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
-    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x40000 /* EVENTCALLBACK */, 1000000 /* 100 ms */, 0, &w->fmt, nullptr);
+    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x40000 /* EVENTCALLBACK */, 1000000 /* 100 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
     if (hr == S_OK) hr = w->client->SetEventHandle(w->event);
     if (hr == S_OK) hr = w->client->GetBufferSize(&w->bufsize);
     if (hr == S_OK) hr = w->client->GetService(IID_IAudioRenderClient_, (void **)&w->render);
@@ -418,8 +447,9 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     wave_out *w = new wave_out();
     w->dev = id;
-    w->fmt = *fmt;
-    if (fmt->wFormatTag == 0xFFFE) w->fmt.cbSize = 0, w->fmt.wFormatTag = 1;          /* keep the plain header; PCM is what extensible PCM plays as */
+    memcpy(&w->fmt, fmt, 18);
+    w->fmt.cbSize = 0;   /* the plain header for the byte arithmetic; WASAPI gets the full format */
+    wasapi_format(fmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
     w->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, worker, w, 0, &w->tid);
@@ -604,6 +634,7 @@ struct wave_in {
     uint32_t magic = 0x5749494E;   /* 'WIIN' */
     UINT dev = 0;
     WAVEFORMATEX_ fmt{};
+    WFX_EXT wfx{};
     DWORD cb_type = 0;
     DWORD_PTR cb = 0, inst = 0;
     std::mutex lock;
@@ -670,7 +701,7 @@ DWORD WINAPI in_worker(void *arg)
     api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     IMMDevice_ *dev = get_dev(eCapture_, w->dev);
     HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
-    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x40000 /* EVENTCALLBACK */, 2000000 /* 200 ms */, 0, &w->fmt, nullptr);
+    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x40000 /* EVENTCALLBACK */, 2000000 /* 200 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
     if (hr == S_OK) hr = w->client->SetEventHandle(w->event);
     if (hr == S_OK) hr = w->client->GetService(IID_IAudioCaptureClient_, (void **)&w->capture);
     if (dev) dev->Release();
@@ -752,8 +783,9 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     wave_in *w = new wave_in();
     w->dev = id;
-    w->fmt = *fmt;
-    if (fmt->wFormatTag == 0xFFFE) w->fmt.cbSize = 0, w->fmt.wFormatTag = 1;
+    memcpy(&w->fmt, fmt, 18);
+    w->fmt.cbSize = 0;
+    wasapi_format(fmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
     w->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, in_worker, w, 0, nullptr);
