@@ -931,7 +931,8 @@ public:
     void mix(float *acc, UINT32 frames);
     HRESULT alloc_primary(const Fmt &nf)   /* the primary buffer's memory: 100 ms of its format, silent */
     {
-        DWORD n = nf.rate / 10 * nf.block;
+        /* its size stays what it was first, whatever SetFormat sets later (Windows; Wine's ds3d.c) */
+        DWORD n = data && data->len ? data->len : nf.rate / 10 * nf.block;
         BYTE *mem = (BYTE *)calloc(1, n ? n : nf.block);
         if (!mem) return DSERR_OUTOFMEMORY;
         if (nf.kind == K_U8) memset(mem, 0x80, n);
@@ -1306,11 +1307,10 @@ HRESULT WINAPI Buffer::GetStatus(DWORD *s)
  * stopping at the first pointer that starts no locked piece. Bug: any Lock/Unlock went through. */
 HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD lflags)
 {
-    if (p1) *p1 = nullptr;   /* outputs given are cleared on every error, also when their partner is missing */
-    if (n1) *n1 = 0;
+    if (!p1 || !n1) { if (p1) *p1 = nullptr; return DSERR_INVALIDPARAM; }   /* only the first pointer is cleared then */
+    *p1 = nullptr; *n1 = 0;   /* every output given is cleared on the other errors */
     if (p2) *p2 = nullptr;
     if (n2) *n2 = 0;
-    if (!p1 || !n1) return DSERR_INVALIDPARAM;
     tt::ScopedLock l(dev->lock);
     if (primary && dev->level != DSSCL_WRITEPRIMARY) return DSERR_PRIOLEVELNEEDED;
     if (lost) return DSERR_BUFFERLOST;
@@ -2871,7 +2871,13 @@ static WINAPI HRESULT tt_ds_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_ds_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     typedef HRESULT (WINAPI *gco_t)(const GUID *, DWORD, void *, const GUID *, void **);
-    return ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
+    if (!out) return E_INVALIDARG;   /* DSERR_INVALIDPARAM (Wine's propset.c) */
+    *out = nullptr;
+    HRESULT hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
+    /* a class dsound.dll does not serve: CLASS_E_CLASSNOTAVAILABLE, like every DllGetClassObject
+     * (bug: REGDB_E_CLASSNOTREG from the registry lookup) */
+    if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */) hr = (HRESULT)0x80040111;
+    return hr;
 }
 static WINAPI HRESULT tt_ds_DllRegisterServer(void) { return S_OK; }
 

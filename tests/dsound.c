@@ -146,6 +146,23 @@ static void test_enumerate(void)
     else CHECK_HR(GetDeviceID(&DSDEVID_DefaultCapture, &g), DS_OK);
 }
 
+/* dsound.dll's DllGetClassObject: NULL out is DSERR_INVALIDPARAM, a class it does not serve
+ * CLASS_E_CLASSNOTAVAILABLE with the pointer cleared (Wine's propset.c; bug: REGDB_E_CLASSNOTREG and a
+ * stale pointer, which crashed callers that check only for CLASS_E_CLASSNOTAVAILABLE) */
+static void test_dllgetclassobject(void)
+{
+    HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) = (void *)GetProcAddress(GetModuleHandleA("dsound.dll"), "DllGetClassObject");
+    static const GUID bogus = { 0x12345678, 0x9abc, 0xdef0, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    IClassFactory *cf = (void *)1;
+    CHECK(gco != NULL);
+    if (!gco) return;
+    CHECK_HR(gco(&CLSID_DirectSound, &IID_IClassFactory, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(gco(&bogus, &IID_IClassFactory, (void **)&cf), CLASS_E_CLASSNOTAVAILABLE);
+    CHECK(cf == NULL);
+    CHECK_HR(gco(&CLSID_DirectSound8, &IID_IClassFactory, (void **)&cf), S_OK);
+    if (cf) IClassFactory_Release(cf);
+}
+
 static void test_create(void)
 {
     IDirectSound *ds7 = (IDirectSound *)1;
@@ -578,8 +595,9 @@ static void test_lock(IDirectSound8 *ds)
     CHECK(!q1 && !m1 && !q2 && !m2);
     CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, 0, NULL, 0), DS_OK);
     q1 = (void *)1;
-    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 100, &q1, NULL, NULL, NULL, 0), DSERR_INVALIDPARAM);   /* size missing: pointer cleared */
-    CHECK(!q1);
+    q2 = (void *)1; m2 = 7;
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 100, &q1, NULL, &q2, &m2, 0), DSERR_INVALIDPARAM);   /* size missing: only that pointer is cleared */
+    CHECK(!q1 && q2 == (void *)1 && m2 == 7);
     CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 0, &p1, &n1, NULL, NULL, 0), DSERR_INVALIDPARAM);   /* nothing to lock */
     /* separate pieces lock independently; an invalid pointer stops Unlock after the valid ones before it */
     CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 1000, &p1, &n1, NULL, NULL, 0), DS_OK);
@@ -815,6 +833,12 @@ static void test_writeprimary(IDirectSound8 *ds)
     CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 4, &p1, &n1, NULL, NULL, 0), DSERR_BUFFERLOST);
     CHECK_HR(IDirectSoundBuffer_Restore(b), DSERR_BUFFERLOST);
     /* the primary buffer: written by the application, in its format */
+    DSBCAPS c0 = { sizeof c0 }, c1 = { sizeof c1 };
+    CHECK_HR(IDirectSoundBuffer_GetCaps(p, &c0), DS_OK);
+    make_wfx(&w, WAVE_FORMAT_PCM, 11025, 8, 1);
+    CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetCaps(p, &c1), DS_OK);
+    CHECK(c1.dwBufferBytes == c0.dwBufferBytes);   /* the primary buffer keeps its size (Wine's ds3d.c; bug: resized) */
     make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
     CHECK_HR(IDirectSoundBuffer_SetFormat(p, &w), DS_OK);
     make_wfx(&w, WAVE_FORMAT_ALAW, 44100, 8, 2);
@@ -822,7 +846,7 @@ static void test_writeprimary(IDirectSound8 *ds)
     make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 2);
     DSBCAPS c = { sizeof c };
     CHECK_HR(IDirectSoundBuffer_GetCaps(p, &c), DS_OK);
-    CHECK(c.dwBufferBytes >= 4096 && c.dwBufferBytes % 4 == 0);
+    CHECK(c.dwBufferBytes == c0.dwBufferBytes && c.dwBufferBytes >= 4096);
     CHECK_HR(IDirectSoundBuffer_Lock(p, c.dwBufferBytes - 8, 16, &p1, &n1, &p2, &n2, 0), DS_OK);
     CHECK(n1 == 8 && n2 == 8 && p2 != NULL);
     CHECK_HR(IDirectSoundBuffer_Unlock(p, p1, n1, p2, n2), DS_OK);
@@ -1669,6 +1693,7 @@ int main(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     hwnd = GetDesktopWindow();
     test_enumerate();
+    test_dllgetclassobject();
     test_create();
     IDirectSound8 *ds = NULL;
     IDirectSound *ds7 = NULL;
