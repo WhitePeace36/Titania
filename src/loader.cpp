@@ -321,11 +321,20 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * SysAllocStringLen, resolved to xapofx's #1 CreateFX through the user32 group, and 7-Zip and
      * Python's extension modules crashed) */
     bool ord = func[0] == '#';
+    /* the DLL's own tables first, then its group host's: msvcp140_codecvt_ids and msvcp140 both export
+     * codecvt<char16_t/char32_t, char>::id, each DLL its own object; which one msvcp140_codecvt_ids
+     * got depended on constructor (link) order */
     for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, lname) && (ord || !(group && !strcmp(t->dll, group)))) continue;
+        if (strcmp(t->dll, lname)) continue;
         for (size_t i = 0; i < t->count; i++)
             if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
     }
+    if (group && !ord && strcmp(group, lname))
+        for (tt_export_table *t = export_tables; t; t = t->next) {
+            if (strcmp(t->dll, group)) continue;
+            for (size_t i = 0; i < t->count; i++)
+                if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
+        }
     /* group fallback: search every table of the group (kernel32 functions living in ntdll etc.) */
     if (group && !ord)
         for (tt_export_table *t = export_tables; t; t = t->next) {
@@ -335,6 +344,28 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
                 if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
         }
     return NULL;
+}
+
+/* `titania --check-exports` (make check): a name two builtin tables export for the same DLL with
+ * different functions resolves by constructor order, i.e. by link order (bug: msvcrt _difftime64 and
+ * _localtime{32,64}_s in msvcrt.cpp and msvcrt_extra.cpp). A DLL's own tables are searched before
+ * its group host's, so the same name in a member DLL and its host is an override, not a duplicate. */
+int tt_check_exports(void)
+{
+    std::unordered_map<std::string, std::vector<std::pair<const char *, void *>>> by_name;
+    for (tt_export_table *t = export_tables; t; t = t->next)
+        for (size_t i = 0; i < t->count; i++) by_name[t->exports[i].name].push_back({ t->dll, t->exports[i].fn });
+    int dups = 0;
+    for (auto &[name, v] : by_name)
+        for (size_t i = 0; i < v.size(); i++)
+            for (size_t j = i + 1; j < v.size(); j++) {
+                const char *a = v[i].first, *b = v[j].first;
+                if (v[i].second == v[j].second || strcmp(a, b)) continue;
+                printf("duplicate export %s: %s!%s and %s!%s\n", name.c_str(), a, name.c_str(), b, name.c_str());
+                dups++;
+            }
+    if (!dups) printf("no duplicate exports\n");
+    return dups ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ unimplemented-import stubs */

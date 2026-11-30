@@ -1455,6 +1455,10 @@ int main(int argc, char **argv)
             extern int tt_shortcuts_main(int argc, char **argv, int ai);
             return tt_shortcuts_main(argc, argv, ai);
         }
+        else if (!strcmp(argv[ai], "--check-exports")) {
+            extern int tt_check_exports(void);
+            return tt_check_exports();
+        }
         else if (!strcmp(argv[ai], "--resolve")) {
             /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */
             char line[512];
@@ -1476,6 +1480,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"
                         "       titania --resolve < names       (print the dll!name lines no builtin resolves)\n"
+                        "       titania --check-exports         (list names two builtin tables export for one DLL)\n"
                         "       titania --clean-cache           (delete the image cache and cached installers, ~/.cache/titania)\n"
                         "       titania --install-vcredist [PFX] (install Microsoft's Visual C++ runtime into PFX)\n"
                         "       titania --open FILE             (run a .exe/.lnk from the desktop; the prefix is the one FILE is in)\n"

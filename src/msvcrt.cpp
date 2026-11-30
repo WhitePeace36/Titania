@@ -1173,12 +1173,6 @@ static ms_tm *conv_time(time_t v, bool local, ms_tm *out)
 #define CRT_EINVAL 22
 static CDECL ms_tm *tt__localtime64(const int64_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, true, &tm_buf); }
 static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, false, &tm_buf); }
-static CDECL int tt__localtime64_s(ms_tm *o, const int64_t *t)
-{
-    if (!o) return CRT_EINVAL;
-    if (!t || *t < 0) { memset(o, 0xFF, sizeof *o); return CRT_EINVAL; }
-    return conv_time((time_t)*t, true, o) ? 0 : CRT_EINVAL;
-}
 static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t)
 {
     if (!o) return CRT_EINVAL;
@@ -1187,7 +1181,6 @@ static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t)
 }
 static CDECL ms_tm *tt__localtime32(const int32_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, true, &tm_buf); }
 static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t || *t < 0) { errno = EINVAL; return NULL; } return conv_time((time_t)*t, false, &tm_buf); }
-static CDECL int tt__localtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return tt__localtime64_s(o, t ? &v : NULL); }
 static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return tt__gmtime64_s(o, t ? &v : NULL); }
 /* mktime normalises the caller's struct in place */
 static CDECL int64_t tt__mktime64(ms_tm *t)
@@ -1336,7 +1329,6 @@ static CDECL char *tt_asctime(const ms_tm *t)
     return asc_buf;
 }
 static CDECL char *tt__ctime64(const int64_t *t) { ms_tm *m = tt__localtime64(t); return m ? tt_asctime(m) : NULL; }
-static CDECL double tt__difftime64(int64_t a, int64_t b) { return (double)(a - b); }
 static CDECL void tt__tzset(void) { tzset(); }
 /* struct _timespec64 { __time64_t tv_sec; long tv_nsec; } (16 bytes on both architectures) */
 struct ms_timespec64 { int64_t tv_sec; int32_t tv_nsec; };
@@ -1491,11 +1483,11 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii }, TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(wcstod), TT_X(_wtoi), TT_X(_wtol), TT_X(_wtof),
     TT_X(wcstombs), TT_X(mbstowcs), TT_X(mbtowc), TT_X(_mbtowc_l), TT_X(_mblen_l), TT_X(_mbstowcs_l), TT_X(_wcstombs_l), TT_X(_wctomb_l), TT_X(wctomb), TT_X(mbrtowc), TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs),
     TT_X(wcsrtombs), TT_X(btowc), TT_X(wctob), TT_X(fputwc), TT_X(fputws), TT_X(_putws), TT_X(fgetwc), TT_X(fgetws),
-    TT_X(_time64), TT_X(_time32), { "time", (void *)tt__time64 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64), TT_X(_localtime64_s),
+    TT_X(_time64), TT_X(_time32), { "time", (void *)tt__time64 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64),
     TT_X(_gmtime64_s), TT_X(_localtime32), { "localtime", (void *)tt__localtime64 }, { "gmtime", (void *)tt__gmtime64 },
-    TT_X(_gmtime32), TT_X(_localtime32_s), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_X(asctime),
+    TT_X(_gmtime32), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_X(asctime),
     TT_X(_ctime64), { "ctime", (void *)tt__ctime64 },
-    TT_X(_mktime64), { "mktime", (void *)tt__mktime64 }, TT_X(_mkgmtime64), TT_X(strftime), TT_X(_difftime64), TT_X(_tzset), TT_X(_timespec64_get),
+    TT_X(_mktime64), { "mktime", (void *)tt__mktime64 }, TT_X(_mkgmtime64), TT_X(strftime), TT_X(_tzset), TT_X(_timespec64_get),
     TT_M(sin), TT_M(cos), TT_M(tan), TT_M(asin), TT_M(acos), TT_M(atan), TT_M(sinh), TT_M(cosh), TT_M(tanh), TT_M(asinh), TT_M(acosh), TT_M(atanh),
     TT_M(exp), TT_M(exp2), TT_M(expm1), TT_M(log), TT_M(log10), TT_M(log2), TT_M(log1p), TT_M(sqrt), TT_M(cbrt), TT_M(floor), TT_M(ceil),
     TT_M(round), TT_M(trunc), TT_M(fabs), TT_M(rint), TT_M(nearbyint), TT_M(erf), TT_M(erfc), TT_M(tgamma), TT_M(lgamma), TT_M(logb),

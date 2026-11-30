@@ -442,9 +442,6 @@ static WINAPI BOOL tt_sndPlaySoundA(LPCSTR name, UINT flags) { return tt_PlaySou
 
 /* ------------------------------------------------------------------ GetClassLong(Ptr) A/W */
 
-typedef ULONG_PTR (WINAPI *gclp_t)(HWND, int);
-static gclp_t gclpw(void) { static gclp_t f; if (!f) f = (gclp_t)tt_builtin_lookup("user32", "GetClassLongPtrW"); return f; }
-static WINAPI ULONG_PTR tt_GetClassLongPtrA(HWND h, int i) { return gclpw() ? gclpw()(h, i) : 0; }
 static WINAPI DWORD tt_GetClassLongA(HWND h, int i) { typedef DWORD (WINAPI *f_t)(HWND, int); f_t f = (f_t)tt_builtin_lookup("user32", "GetClassLongW"); return f ? f(h, i) : 0; }
 
 TT_EXPORTS("winmm", mmio,
@@ -453,4 +450,5 @@ TT_EXPORTS("winmm", mmio,
     TT_X(mmioCreateChunk), TT_X(mmioStringToFOURCCA), TT_X(mmioStringToFOURCCW), TT_X(mmioInstallIOProcA),
     TT_X(mmioInstallIOProcW), TT_X(mmioSendMessage), TT_X(mmioRenameA), TT_X(mmioRenameW), TT_X(PlaySoundA),
     TT_X(sndPlaySoundW), TT_X(sndPlaySoundA))
-TT_EXPORTS("user32", classlong, TT_X(GetClassLongPtrA), TT_X(GetClassLongA))
+/* GetClassLongPtrA is user32.cpp's (GetClassLongPtrW) */
+TT_EXPORTS("user32", classlong, TT_X(GetClassLongA))

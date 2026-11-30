@@ -36,6 +36,8 @@ run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hel
 [ "$B" = build ] && run "install (make install/uninstall into a DESTDIR: manifest, layout, 32-bit hand-over, --clean-cache, image cache kept)" "INSTALL OK" sh ../../tests/install.sh "$PWD/$B"
 [ "$B" = build ] && run "shortcuts (.lnk -> menu entries with icons, removed with the .lnk/prefix/runtime, titania --open, sweep)" "SHORTCUTS OK" sh ../../tests/shortcuts.sh "$PWD/$B"
 run "crt (setjmp/longjmp, Unicode wide ctype, strict imports)" "CRT OK" env TITANIA_STRICT=1 ../titania crt.exe
+run "builtin export tables (no name exported twice for one DLL)" "no duplicate exports" ../titania --check-exports
+run "crtconf (C runtime against Windows-verified values: printf, time, paths, locale, math, heap, exits)" "CRTCONF OK" env TITANIA_STRICT=1 ../titania crtconf.exe
 run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail
 run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRICT=1 ../titania oleaut32.exe
 [ -f "$T/msvceh64.exe" ] && run "msvceh64 (MSVC x64 C++ EH and RTTI via the builtin vcruntime140)" "MSVCEH64 OK" env TITANIA_STRICT=1 ../titania msvceh64.exe
