@@ -17,10 +17,10 @@ url='https://github.com/WhitePeace36/Titania'
 # Titania is GPL-2.0-only; the bundled DXVK is Zlib, the bundled VKD3D-Proton LGPL-2.1-or-later
 license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later')
 depends=(
-  glibc gcc-libs wayland libxkbcommon libpulse openssl libxml2 icu freetype2 fontconfig pixman libpng
+  glibc gcc-libs wayland libxkbcommon libpulse openssl libxml2 icu freetype2 fontconfig pixman libpng zlib libjpeg-turbo
   vulkan-icd-loader
   lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpulse lib32-openssl lib32-libxml2
-  lib32-icu lib32-freetype2 lib32-fontconfig lib32-pixman lib32-libpng lib32-vulkan-icd-loader
+  lib32-icu lib32-freetype2 lib32-fontconfig lib32-pixman lib32-libpng lib32-zlib lib32-libjpeg-turbo lib32-vulkan-icd-loader
 )
 makedepends=(git meson ninja glslang mingw-w64-gcc wayland-protocols pipewire ffmpeg lib32-pipewire)
 optdepends=(

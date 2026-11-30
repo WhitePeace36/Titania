@@ -1,0 +1,1690 @@
+/*
+ * Windows Imaging Component (windowscodecs.dll): the imaging factory, streams, bitmaps and locks,
+ * palettes, format converter, scaler, clipper, flip/rotator, colour contexts and the exports
+ * (WICCreateImagingFactory_Proxy, WICConvertBitmapSource, the IWIC*_Proxy wrappers, ...).
+ *
+ * Codecs live in src/wic_codecs.cpp, metadata in src/wic_meta.cpp, pixel conversion in
+ * src/wic_convert.cpp. Wine's windowscodecs needs Wine's Unix side for its codecs, so this is
+ * Titania's own: libpng, libjpeg-turbo (dlopen) and Titania's GIF/BMP/ICO/TIFF/DDS code.
+ */
+#include "wic.h"
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <algorithm>
+
+TT_GUID(IID_TitaniaWicStream, 0x7c1e5a02, 0x7f3b, 0x4d6e, 0x9b, 0x1a, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+
+HRESULT wic_copy_string(const WCHAR *s, UINT cch, WCHAR *out, UINT *actual)
+{
+    UINT len = (UINT)tt_wcslen(s) + 1;
+    if (!actual) return E_INVALIDARG;
+    if (cch && !out) return E_INVALIDARG;
+    *actual = len;
+    if (!out) return S_OK;
+    if (cch < len) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+    memcpy(out, s, len * sizeof(WCHAR));
+    return S_OK;
+}
+
+HRESULT wic_check_rect(const WICRect *rc, UINT w, UINT h, UINT bpp, UINT stride, UINT size, const BYTE *buf, WICRect *out)
+{
+    WICRect full = { 0, 0, (INT)w, (INT)h };
+    if (!rc) rc = &full;
+    if (rc->X < 0 || rc->Y < 0 || rc->Width < 0 || rc->Height < 0 || (uint64_t)rc->X + rc->Width > w || (uint64_t)rc->Y + rc->Height > h)
+        return E_INVALIDARG;
+    *out = *rc;
+    if (!rc->Width || !rc->Height) return S_OK;
+    UINT rb = wic_row_bytes(bpp, rc->Width);
+    if (stride < rb) return E_INVALIDARG;
+    if (!buf) return E_INVALIDARG;
+    if ((uint64_t)stride * (rc->Height - 1) + rb > size) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+    return S_OK;
+}
+
+HRESULT wic_copy_rect(const BYTE *src, UINT sstride, UINT w, UINT h, UINT bpp, const WICRect *rc, UINT stride, UINT size, BYTE *dst)
+{
+    WICRect r;
+    HRESULT hr = wic_check_rect(rc, w, h, bpp, stride, size, dst, &r);
+    if (hr != S_OK || !r.Width || !r.Height) return hr;
+    UINT rb = wic_row_bytes(bpp, r.Width);
+    uint64_t bit0 = (uint64_t)r.X * bpp;
+    if (!(bit0 & 7)) {
+        const BYTE *s = src + (size_t)r.Y * sstride + bit0 / 8;
+        if (stride == sstride && stride == rb) memcpy(dst, s, (size_t)rb * r.Height);
+        else for (INT y = 0; y < r.Height; y++) memcpy(dst + (size_t)y * stride, s + (size_t)y * sstride, rb);
+        return S_OK;
+    }
+    /* sub-byte formats with an unaligned X: shift bits so the rect starts at bit 7 of the first byte */
+    unsigned sh = bit0 & 7;
+    for (INT y = 0; y < r.Height; y++) {
+        const BYTE *s = src + (size_t)(r.Y + y) * sstride + bit0 / 8;
+        BYTE *d = dst + (size_t)y * stride;
+        size_t sbytes = wic_row_bytes(1, sstride * 8) - bit0 / 8;
+        for (UINT i = 0; i < rb; i++) {
+            unsigned hi = s[i], lo = i + 1 < sbytes ? s[i + 1] : 0;
+            d[i] = (BYTE)((hi << sh) | (lo >> (8 - sh)));
+        }
+    }
+    return S_OK;
+}
+
+/* ===================================================================== streams */
+typedef LONG (WINAPI *shcsof_fn)(const WCHAR *, DWORD, DWORD, BOOL, IStream_ *, IStream_ **);
+
+namespace {
+class WicStream final : public tt::Com<WicStream, IWICStream_> {
+public:
+    enum Kind { NONE, MEM, FILEMAP, INNER, REGION } kind = NONE;
+    BYTE *mem = nullptr; size_t size = 0, pos = 0;
+    IStream_ *inner = nullptr; uint64_t off = 0, max = 0, rpos = 0;
+    std::vector<BYTE> owned;   /* CreateDecoderFromFileHandle: the file's content */
+    ~WicStream()
+    {
+        if (kind == FILEMAP && mem) munmap(mem, size);
+        if (inner) inner->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_TitaniaWicStream) { AddRef(); *out = this; return S_OK; }
+        return qi(iid, out, { &IID_IWICStream, &IID_IStream_, &IID_ISequentialStream_ });
+    }
+    HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
+    {
+        switch (kind) {
+        case NONE: return WINCODEC_ERR_NOTINITIALIZED;
+        case MEM: case FILEMAP: {
+            if (!buf) return E_INVALIDARG;   /* STG_E_INVALIDPOINTER on Windows */
+            size_t k = pos < size ? std::min<size_t>(n, size - pos) : 0;
+            memcpy(buf, mem + pos, k); pos += k;
+            if (got) *got = (ULONG)k;
+            return S_OK;
+        }
+        case INNER: return inner->Read(buf, n, got);
+        case REGION: {
+            uint64_t k = rpos < max ? std::min<uint64_t>(n, max - rpos) : 0;
+            uint64_t np; HRESULT hr = inner->Seek((int64_t)(off + rpos), 0, &np);
+            if (FAILED(hr)) return hr;
+            ULONG g = 0; hr = inner->Read(buf, (ULONG)k, &g);
+            rpos += g; if (got) *got = g;
+            return hr;
+        }
+        }
+        return E_FAIL;
+    }
+    HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *done) override
+    {
+        switch (kind) {
+        case NONE: return WINCODEC_ERR_NOTINITIALIZED;
+        case FILEMAP: return E_ACCESSDENIED_;   /* STG_E_ACCESSDENIED for a read-only file */
+        case MEM:
+            if (!buf) return E_INVALIDARG;
+            if (pos + n > size) return STG_E_MEDIUMFULL_;
+            memcpy(mem + pos, buf, n); pos += n;
+            if (done) *done = n;
+            return S_OK;
+        case INNER: return inner->Write(buf, n, done);
+        case REGION: {
+            if (rpos + n > max) return STG_E_MEDIUMFULL_;
+            uint64_t np; HRESULT hr = inner->Seek((int64_t)(off + rpos), 0, &np);
+            if (FAILED(hr)) return hr;
+            ULONG w = 0; hr = inner->Write(buf, n, &w);
+            rpos += w; if (done) *done = w;
+            return hr;
+        }
+        }
+        return E_FAIL;
+    }
+    HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->Seek(move, origin, newpos);
+        uint64_t cur = kind == REGION ? rpos : pos, end = kind == REGION ? max : size;
+        int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)cur : origin == 2 ? (int64_t)end : -1;
+        if (base < 0 && origin > 2) return E_INVALIDARG;   /* STG_E_INVALIDFUNCTION */
+        int64_t np = base + move;
+        if (np < 0 || (uint64_t)np > end) return WIC_E_OVERFLOW;
+        if (kind == REGION) rpos = (uint64_t)np; else pos = (size_t)np;
+        if (newpos) *newpos = (uint64_t)np;
+        return S_OK;
+    }
+    HRESULT WINAPI SetSize(uint64_t n) override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->SetSize(n);
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->CopyTo(dst, n, rd, wr);
+        uint64_t r = 0, w = 0; BYTE tmp[16384];
+        while (n) {
+            ULONG got = 0; HRESULT hr = Read(tmp, (ULONG)std::min<uint64_t>(n, sizeof tmp), &got);
+            if (FAILED(hr)) return hr;
+            if (!got) break;
+            r += got; n -= got;
+            ULONG put = 0; hr = dst->Write(tmp, got, &put); w += put;
+            if (FAILED(hr)) return hr;
+        }
+        if (rd) *rd = r;
+        if (wr) *wr = w;
+        return S_OK;
+    }
+    HRESULT WINAPI Commit(DWORD f) override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->Commit(f);
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Revert() override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->Revert();
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI LockRegion(uint64_t a, uint64_t b, DWORD t) override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->LockRegion(a, b, t);
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI UnlockRegion(uint64_t a, uint64_t b, DWORD t) override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->UnlockRegion(a, b, t);
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD flag) override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->Stat(st, flag);
+        if (!st) return E_INVALIDARG;
+        memset(st, 0, sizeof *st);
+        st->type = 2;   /* STGTY_STREAM */
+        st->cbSize = kind == REGION ? max : size;
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IStream_ **out) override
+    {
+        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
+        if (kind == INNER) return inner->Clone(out);
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI InitializeFromIStream(IStream_ *s) override
+    {
+        if (!s) return E_INVALIDARG;
+        if (kind != NONE) return WINCODEC_ERR_WRONGSTATE;
+        s->AddRef(); inner = s; kind = INNER;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeFromFilename(const WCHAR *name, DWORD access) override
+    {
+        if (!name) return E_INVALIDARG;
+        if (kind != NONE) return WINCODEC_ERR_WRONGSTATE;
+        if (access & 0x40000000 /* GENERIC_WRITE */) {
+            static shcsof_fn sh = (shcsof_fn)tt_builtin_lookup("shlwapi", "SHCreateStreamOnFileEx");
+            IStream_ *s = nullptr;
+            /* STGM_CREATE | STGM_WRITE | STGM_SHARE_DENY_WRITE (as Windows' own file streams) */
+            DWORD mode = 0x1000 | ((access & 0x80000000) ? 2 : 1) | 0x20;
+            HRESULT hr = sh ? sh(name, mode, 0x80, TRUE, nullptr, &s) : E_NOTIMPL;
+            if (FAILED(hr)) return hr;
+            inner = s; kind = INNER;
+            return S_OK;
+        }
+        char *u8 = tt_w2u(name, -1);
+        char *path = tt_win_to_unix(u8);
+        free(u8);
+        if (!path) return WIC_HR_WIN32(3);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        int e = errno;
+        if (fd < 0 && e == ENOENT) {   /* a missing directory is ERROR_PATH_NOT_FOUND, a missing file ERROR_FILE_NOT_FOUND */
+            char *sl = strrchr(path, '/');
+            struct stat ds;
+            if (sl && sl != path) { *sl = 0; if (stat(path, &ds) || !S_ISDIR(ds.st_mode)) e = ENOTDIR; }
+        }
+        free(path);
+        if (fd < 0) return WIC_HR_WIN32(e == ENOENT ? 2 : e == ENOTDIR ? 3 : tt_errno_to_win(e));
+        struct stat st;
+        if (fstat(fd, &st) || S_ISDIR(st.st_mode)) { close(fd); return WIC_HR_WIN32(5); }
+        size = (size_t)st.st_size; pos = 0;
+        if (size) {
+            void *p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (p == MAP_FAILED) { close(fd); return E_OUTOFMEMORY; }
+            mem = (BYTE *)p;
+        }
+        close(fd);
+        kind = FILEMAP;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeFromMemory(BYTE *buf, DWORD n) override
+    {
+        if (!buf) return E_INVALIDARG;
+        if (kind != NONE) return WINCODEC_ERR_WRONGSTATE;
+        mem = buf; size = n; pos = 0; kind = MEM;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeFromIStreamRegion(IStream_ *s, uint64_t o, uint64_t m) override
+    {
+        if (!s) return E_INVALIDARG;
+        if (kind != NONE) return WINCODEC_ERR_WRONGSTATE;
+        s->AddRef(); inner = s; off = o; max = m; rpos = 0; kind = REGION;
+        return S_OK;
+    }
+};
+}
+
+HRESULT wic_create_stream(IWICStream_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = new WicStream();
+    return S_OK;
+}
+
+static IWICStream_ *stream_from_vector(std::vector<BYTE> &&v)
+{
+    WicStream *s = new WicStream();
+    s->owned = std::move(v);
+    s->mem = s->owned.data(); s->size = s->owned.size(); s->kind = WicStream::MEM;
+    return s;
+}
+
+HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
+{
+    if (!s) return E_INVALIDARG;
+    auto b = std::make_shared<wic_bytes>();
+    WicStream *ws = nullptr;
+    if (s->QueryInterface(IID_TitaniaWicStream, (void **)&ws) == S_OK) {
+        if (ws->kind == WicStream::MEM || ws->kind == WicStream::FILEMAP) {
+            b->p = ws->mem; b->n = ws->size; b->keep = (tt::IUnknown *)(IWICStream_ *)ws;   /* keeps the reference */
+            out = b;
+            return S_OK;
+        }
+        ws->Release();
+    }
+    uint64_t np;
+    s->Seek(0, 0, &np);
+    STATSTG_ st; memset(&st, 0, sizeof st);
+    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) == S_OK && st.cbSize && st.cbSize < ((uint64_t)1 << 32)) b->own.reserve((size_t)st.cbSize);
+    BYTE tmp[65536];
+    for (;;) {
+        ULONG got = 0;
+        HRESULT hr = s->Read(tmp, sizeof tmp, &got);
+        if (FAILED(hr)) return hr;
+        if (!got) break;
+        b->own.insert(b->own.end(), tmp, tmp + got);
+        if (hr == S_FALSE) break;
+    }
+    b->p = b->own.data(); b->n = b->own.size();
+    out = b;
+    return S_OK;
+}
+
+HRESULT wic_stream_write(IStream_ *s, const void *p, size_t n)
+{
+    const BYTE *b = (const BYTE *)p;
+    while (n) {
+        ULONG chunk = (ULONG)std::min<size_t>(n, 1u << 30), done = 0;
+        HRESULT hr = s->Write(b, chunk, &done);
+        if (FAILED(hr)) return hr;
+        if (!done) return WINCODEC_ERR_STREAMWRITE;
+        b += done; n -= done;
+    }
+    return S_OK;
+}
+
+/* ===================================================================== palette */
+std::vector<WICColor> wic_predefined_palette(DWORD type, bool transparent, bool *ok)
+{
+    static const DWORD halftone[8] = { 0xc0c0c0, 0x808080, 0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080 };
+    std::vector<WICColor> c;
+    *ok = true;
+    auto cube = [&](const BYTE *r, int nr, const BYTE *g, int ng, const BYTE *b, int nb) {
+        for (int i = 0; i < nr * ng * nb; i++)
+            c.push_back(0xff000000u | (WICColor)r[i / (nb * ng)] << 16 | (WICColor)g[(i / nb) % ng] << 8 | b[i % nb]);
+    };
+    switch (type) {
+    case WICBitmapPaletteTypeFixedBW: c = { 0xff000000u, 0xffffffffu }; break;
+    case WICBitmapPaletteTypeFixedHalftone8:
+        for (int i = 0; i < 8; i++) c.push_back(0xff000000u | (i & 1 ? 0xff : 0) | (i & 2 ? 0xff00 : 0) | (i & 4 ? 0xff0000 : 0));
+        for (int i = 0; i < 8; i++) c.push_back(0xff000000u | halftone[i]);
+        break;
+    case WICBitmapPaletteTypeFixedHalftone27: { static const BYTE v[] = { 0, 0x80, 0xff }; cube(v, 3, v, 3, v, 3); break; }
+    case WICBitmapPaletteTypeFixedHalftone64: {
+        static const BYTE v[] = { 0, 0x55, 0xaa, 0xff }; cube(v, 4, v, 4, v, 4);
+        for (int i = 0; i < 8; i++) c.push_back(0xff000000u | halftone[i]);
+        break;
+    }
+    case WICBitmapPaletteTypeFixedHalftone125: { static const BYTE v[] = { 0, 0x40, 0x80, 0xbf, 0xff }; cube(v, 5, v, 5, v, 5); c.push_back(0xffc0c0c0u); break; }
+    case WICBitmapPaletteTypeFixedHalftone216: {
+        static const BYTE v[] = { 0, 0x33, 0x66, 0x99, 0xcc, 0xff }; cube(v, 6, v, 6, v, 6);
+        for (int i = 0; i < 8; i++) c.push_back(0xff000000u | halftone[i]);
+        break;
+    }
+    case WICBitmapPaletteTypeFixedHalftone252: {
+        static const BYTE rb[] = { 0, 0x33, 0x66, 0x99, 0xcc, 0xff }, g[] = { 0, 0x2a, 0x55, 0x80, 0xaa, 0xd4, 0xff };
+        cube(rb, 6, g, 7, rb, 6);
+        break;
+    }
+    case WICBitmapPaletteTypeFixedHalftone256: {
+        static const BYTE rg[] = { 0, 0x24, 0x49, 0x6d, 0x92, 0xb6, 0xdb, 0xff }, b[] = { 0, 0x55, 0xaa, 0xff };
+        cube(rg, 8, rg, 8, b, 4);
+        break;
+    }
+    case WICBitmapPaletteTypeFixedGray4: for (int i = 0; i < 4; i++) c.push_back(0xff000000u | 0x555555u * i); break;
+    case WICBitmapPaletteTypeFixedGray16: for (int i = 0; i < 16; i++) c.push_back(0xff000000u | 0x111111u * i); break;
+    case WICBitmapPaletteTypeFixedGray256: for (int i = 0; i < 256; i++) c.push_back(0xff000000u | 0x010101u * i); break;
+    default: *ok = false; return c;
+    }
+    if (transparent) { if (c.size() < 256) c.push_back(0); else c[255] = 0; }
+    return c;
+}
+
+namespace {
+class Palette final : public tt::Com<Palette, IWICPalette_> {
+public:
+    std::vector<WICColor> colors;
+    DWORD type = WICBitmapPaletteTypeCustom;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICPalette }); }
+    HRESULT WINAPI InitializePredefined(DWORD t, BOOL transparent) override
+    {
+        bool ok;
+        std::vector<WICColor> c = wic_predefined_palette(t, transparent, &ok);
+        if (!ok) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        colors = std::move(c); type = t;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeCustom(const WICColor *c, UINT n) override
+    {
+        if (!c && n) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        colors.assign(c, c + n); type = WICBitmapPaletteTypeCustom;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeFromBitmap(IWICBitmapSource_ *src, UINT n, BOOL transparent) override
+    {
+        if (!src || n < 2 || n > 256) return E_INVALIDARG;
+        std::vector<BYTE> px; UINT w, h, stride;
+        HRESULT hr = wic_read_source(src, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, stride);
+        if (FAILED(hr)) return hr;
+        std::vector<WICColor> c = wic_median_cut(px.data(), stride, w, h, n, transparent);
+        tt::ScopedLock l(lock);
+        colors = std::move(c); type = WICBitmapPaletteTypeCustom;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeFromPalette(IWICPalette_ *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        DWORD t; std::vector<WICColor> c = wic_palette_get(p, &t);
+        tt::ScopedLock l(lock);
+        colors = std::move(c); type = t;
+        return S_OK;
+    }
+    HRESULT WINAPI GetType(DWORD *t) override { if (!t) return E_INVALIDARG; *t = type; return S_OK; }
+    HRESULT WINAPI GetColorCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = (UINT)colors.size(); return S_OK; }
+    HRESULT WINAPI GetColors(UINT n, WICColor *c, UINT *actual) override
+    {
+        if (!c || !actual) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        if (n < colors.size()) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+        memcpy(c, colors.data(), colors.size() * 4);
+        *actual = (UINT)colors.size();
+        return S_OK;
+    }
+    HRESULT WINAPI IsBlackWhite(BOOL *r) override { if (!r) return E_INVALIDARG; *r = type == WICBitmapPaletteTypeFixedBW; return S_OK; }
+    HRESULT WINAPI IsGrayscale(BOOL *r) override
+    {
+        if (!r) return E_INVALIDARG;
+        *r = type == WICBitmapPaletteTypeFixedBW || type == WICBitmapPaletteTypeFixedGray4 || type == WICBitmapPaletteTypeFixedGray16 ||
+             type == WICBitmapPaletteTypeFixedGray256;
+        return S_OK;
+    }
+    HRESULT WINAPI HasAlpha(BOOL *r) override
+    {
+        if (!r) return E_INVALIDARG;
+        *r = FALSE;
+        for (WICColor c : colors) if ((c >> 24) != 0xff) { *r = TRUE; break; }
+        return S_OK;
+    }
+};
+}
+
+HRESULT wic_create_palette(IWICPalette_ **out) { if (!out) return E_INVALIDARG; *out = new Palette(); return S_OK; }
+HRESULT wic_palette_set(IWICPalette_ *p, const WICColor *c, UINT n, DWORD type)
+{
+    HRESULT hr = p->InitializeCustom(c, n);
+    if (SUCCEEDED(hr) && type != WICBitmapPaletteTypeCustom) {
+        bool ok; std::vector<WICColor> pre = wic_predefined_palette(type, false, &ok);
+        if (ok && pre.size() == n && !memcmp(pre.data(), c, n * 4)) p->InitializePredefined(type, FALSE);
+    }
+    return hr;
+}
+std::vector<WICColor> wic_palette_get(IWICPalette_ *p, DWORD *type)
+{
+    std::vector<WICColor> c;
+    UINT n = 0;
+    if (type) { *type = WICBitmapPaletteTypeCustom; p->GetType(type); }
+    if (p->GetColorCount(&n) != S_OK || !n) return c;
+    c.resize(n);
+    UINT got = 0;
+    if (p->GetColors(n, c.data(), &got) != S_OK) c.clear();
+    else c.resize(got);
+    return c;
+}
+
+/* ===================================================================== bitmaps */
+HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, std::vector<BYTE> &out, UINT &w, UINT &h, UINT &stride,
+                        std::vector<WICColor> *pal, const WICRect *rc)
+{
+    GUID g; UINT sw, sh;
+    HRESULT hr = src->GetSize(&sw, &sh);
+    if (FAILED(hr)) return hr;
+    if (FAILED(hr = src->GetPixelFormat(&g))) return hr;
+    WICRect r = rc ? *rc : WICRect{ 0, 0, (INT)sw, (INT)sh };
+    w = r.Width; h = r.Height;
+    const wic_pf *spf = wic_pf_find(g);
+    if (!spf || !spf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    std::vector<WICColor> spal;
+    if (spf->flags & PF_INDEXED) {
+        IWICPalette_ *p; wic_create_palette(&p);
+        if (src->CopyPalette(p) == S_OK) spal = wic_palette_get(p);
+        p->Release();
+    }
+    if (!want) want = spf;
+    UINT sstride = wic_default_stride(spf->bpp, w);
+    if ((uint64_t)sstride * h > 0x7fffffff) return E_OUTOFMEMORY;
+    if (want == spf) {
+        stride = sstride;
+        out.resize((size_t)stride * h);
+        if (w && h && FAILED(hr = src->CopyPixels(&r, stride, (UINT)out.size(), out.data()))) return hr;
+        if (pal) *pal = spal;
+        return S_OK;
+    }
+    if (!wic_can_convert(spf, want)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    std::vector<BYTE> tmp((size_t)sstride * h);
+    if (w && h && FAILED(hr = src->CopyPixels(&r, sstride, (UINT)tmp.size(), tmp.data()))) return hr;
+    stride = wic_default_stride(want->bpp, w);
+    out.resize((size_t)stride * h);
+    wic_convert(spf, tmp.data(), sstride, want, out.data(), stride, w, h, spal.data(), (UINT)spal.size(), nullptr, 0, 0);
+    if (pal) pal->clear();
+    return S_OK;
+}
+
+namespace {
+class Bitmap;
+class BitmapLock final : public tt::Com<BitmapLock, IWICBitmapLock_> {
+public:
+    Bitmap *bmp; WICRect rc; bool write;
+    BitmapLock(Bitmap *b, const WICRect &r, bool w);
+    ~BitmapLock();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICBitmapLock }); }
+    HRESULT WINAPI GetSize(UINT *w, UINT *h) override;
+    HRESULT WINAPI GetStride(UINT *s) override;
+    HRESULT WINAPI GetDataPointer(UINT *size, BYTE **data) override;
+    HRESULT WINAPI GetPixelFormat(GUID *f) override;
+};
+
+class Bitmap final : public tt::Com<Bitmap, IWICBitmap_> {
+public:
+    UINT w = 0, h = 0, stride = 0;
+    const wic_pf *pf = nullptr;
+    GUID fmt;
+    BYTE *data = nullptr;
+    void *view = nullptr;       /* WICCreateBitmapFromSection: the mapped view */
+    std::vector<WICColor> pal;
+    bool has_pal = false;
+    DWORD pal_type = WICBitmapPaletteTypeCustom;
+    double dx = 0, dy = 0;
+    int readers = 0; bool writer = false;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    ~Bitmap()
+    {
+        if (view) { typedef BOOL (WINAPI *unmap_fn)(void *); static unmap_fn um = (unmap_fn)tt_builtin_lookup("kernel32", "UnmapViewOfFile"); if (um) um(view); }
+        else free(data);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICBitmap, &IID_IWICBitmapSource }); }
+    HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!pw || !ph) return E_INVALIDARG; *pw = w; *ph = h; return S_OK; }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; *f = fmt; return S_OK; }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; *x = dx; *y = dy; return S_OK; }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        if (!has_pal) return WINCODEC_ERR_PALETTEUNAVAILABLE;
+        return wic_palette_set(p, pal.data(), (UINT)pal.size(), pal_type);
+    }
+    HRESULT WINAPI CopyPixels(const WICRect *rc, UINT st, UINT size, BYTE *buf) override
+    {
+        return wic_copy_rect(data, stride, w, h, pf->bpp, rc, st, size, buf);
+    }
+    HRESULT WINAPI Lock(const WICRect *rc, DWORD flags, IWICBitmapLock_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!(flags & (WICBitmapLockRead | WICBitmapLockWrite)) || (flags & ~3u)) return E_INVALIDARG;
+        WICRect r = rc ? *rc : WICRect{ 0, 0, (INT)w, (INT)h };
+        if (r.X < 0 || r.Y < 0 || r.Width <= 0 || r.Height <= 0 || (uint64_t)r.X + r.Width > w || (uint64_t)r.Y + r.Height > h)
+            return E_INVALIDARG;
+        bool wr = flags & WICBitmapLockWrite;
+        {
+            tt::ScopedLock l(lock);
+            if (writer || (wr && readers)) return WINCODEC_ERR_ALREADYLOCKED;
+            if (wr) writer = true; else readers++;
+        }
+        *out = new BitmapLock(this, r, wr);
+        return S_OK;
+    }
+    HRESULT WINAPI SetPalette(IWICPalette_ *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        DWORD t; std::vector<WICColor> c = wic_palette_get(p, &t);
+        tt::ScopedLock l(lock);
+        pal = std::move(c); pal_type = t; has_pal = true;
+        return S_OK;
+    }
+    HRESULT WINAPI SetResolution(double x, double y) override { dx = x; dy = y; return S_OK; }
+};
+
+BitmapLock::BitmapLock(Bitmap *b, const WICRect &r, bool w) : bmp(b), rc(r), write(w) { b->AddRef(); }
+BitmapLock::~BitmapLock()
+{
+    { tt::ScopedLock l(bmp->lock); if (write) bmp->writer = false; else bmp->readers--; }
+    bmp->Release();
+}
+HRESULT WINAPI BitmapLock::GetSize(UINT *w, UINT *h) { if (!w || !h) return E_INVALIDARG; *w = rc.Width; *h = rc.Height; return S_OK; }
+HRESULT WINAPI BitmapLock::GetStride(UINT *s) { if (!s) return E_INVALIDARG; *s = bmp->stride; return S_OK; }
+HRESULT WINAPI BitmapLock::GetDataPointer(UINT *size, BYTE **data)
+{
+    if (!size || !data) return E_INVALIDARG;
+    *size = bmp->stride * (rc.Height - 1) + wic_row_bytes(bmp->pf->bpp, rc.Width);
+    *data = bmp->data + (size_t)bmp->stride * rc.Y + (size_t)rc.X * bmp->pf->bpp / 8;
+    return S_OK;
+}
+HRESULT WINAPI BitmapLock::GetPixelFormat(GUID *f) { if (!f) return E_INVALIDARG; *f = bmp->fmt; return S_OK; }
+
+HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
+{
+    const wic_pf *pf = wic_pf_find(fmt);
+    if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    if (!w || !h) return E_INVALIDARG;
+    uint64_t stride = wic_default_stride(pf->bpp, w), size = stride * h;
+    if (stride > 0xffffffffull || size / h != stride || size > 0x7fffffffull) return WIC_E_OVERFLOW;
+    BYTE *d = (BYTE *)calloc(1, (size_t)size);
+    if (!d) return E_OUTOFMEMORY;
+    Bitmap *b = new Bitmap();
+    b->w = w; b->h = h; b->stride = (UINT)stride; b->pf = pf; b->fmt = fmt; b->data = d;
+    *out = b;
+    return S_OK;
+}
+}
+
+HRESULT wic_create_bitmap_mem(UINT w, UINT h, const GUID &fmt, UINT stride, const BYTE *data, size_t size, IWICBitmap_ **out)
+{
+    Bitmap *b;
+    HRESULT hr = new_bitmap(w, h, fmt, &b);
+    if (FAILED(hr)) return hr;
+    if (data) for (UINT y = 0; y < h; y++) memcpy(b->data + (size_t)y * b->stride, data + (size_t)y * stride, std::min<size_t>(wic_row_bytes(b->pf->bpp, w), size - (size_t)y * stride));
+    *out = b;
+    return S_OK;
+}
+
+/* ===================================================================== converter */
+namespace {
+class Converter final : public tt::Com<Converter, IWICFormatConverter_> {
+public:
+    IWICBitmapSource_ *src = nullptr;
+    const wic_pf *spf = nullptr, *dpf = nullptr;
+    std::vector<WICColor> spal, dpal;
+    DWORD dpal_type = WICBitmapPaletteTypeCustom;
+    double thr = 0;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    ~Converter() { if (src) src->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICFormatConverter, &IID_IWICBitmapSource }); }
+    HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; return src->GetSize(w, h); }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override
+    {
+        if (!f) return E_INVALIDARG;
+        if (!src) { *f = GUID_WICPixelFormatDontCare; return WINCODEC_ERR_NOTINITIALIZED; }
+        *f = *dpf->guid;
+        return S_OK;
+    }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; return src->GetResolution(x, y); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        if (!(dpf->flags & PF_INDEXED)) return spf->flags & PF_INDEXED ? src->CopyPalette(p) : WINCODEC_ERR_WRONGSTATE;
+        return wic_palette_set(p, dpal.data(), (UINT)dpal.size(), dpal_type);
+    }
+    HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
+    {
+        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        UINT w, h;
+        HRESULT hr = src->GetSize(&w, &h);
+        if (FAILED(hr)) return hr;
+        WICRect r;
+        if ((hr = wic_check_rect(rc, w, h, dpf->bpp, stride, size, buf, &r)) != S_OK || !r.Width || !r.Height) return hr;
+        if (spf == dpf && !(dpf->flags & PF_INDEXED)) return src->CopyPixels(&r, stride, size, buf);
+        UINT sstride = wic_default_stride(spf->bpp, r.Width);
+        UINT band = (UINT)std::max<uint64_t>(1, std::min<uint64_t>(r.Height, (1u << 20) / std::max(1u, sstride)));
+        std::vector<BYTE> tmp((size_t)sstride * band);
+        for (INT y = 0; y < r.Height; y += band) {
+            UINT n = std::min<UINT>(band, r.Height - y);
+            WICRect sr = { r.X, r.Y + y, r.Width, (INT)n };
+            if (FAILED(hr = src->CopyPixels(&sr, sstride, sstride * n, tmp.data()))) return hr;
+            wic_convert(spf, tmp.data(), sstride, dpf, buf + (size_t)y * stride, stride, r.Width, n, spal.data(), (UINT)spal.size(),
+                        dpal.data(), (UINT)dpal.size(), thr);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Initialize(IWICBitmapSource_ *s, const GUID &dst, DWORD dither, IWICPalette_ *pal, double threshold, DWORD pal_type) override
+    {
+        (void)dither;
+        if (!s) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        if (src) return WINCODEC_ERR_WRONGSTATE;
+        GUID g;
+        HRESULT hr = s->GetPixelFormat(&g);
+        if (FAILED(hr)) return hr;
+        const wic_pf *a = wic_pf_find(g), *b = wic_pf_find(dst);
+        if (!a || !b) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        if (a != b && !wic_can_convert(a, b)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        if (a->flags & PF_INDEXED) {
+            IWICPalette_ *p; wic_create_palette(&p);
+            hr = s->CopyPalette(p);
+            if (SUCCEEDED(hr)) spal = wic_palette_get(p);
+            p->Release();
+            if (FAILED(hr) && a != b) return hr;
+        }
+        if (b->flags & PF_INDEXED) {
+            if (pal) dpal = wic_palette_get(pal, &dpal_type);
+            else if (pal_type == WICBitmapPaletteTypeCustom) {
+                if (!(a->flags & PF_INDEXED)) return E_INVALIDARG;
+                dpal = spal;
+            } else if (pal_type == WICBitmapPaletteTypeMedianCut) {
+                std::vector<BYTE> px; UINT w, h, st;
+                if (FAILED(hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, st))) return hr;
+                dpal = wic_median_cut(px.data(), st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
+            } else {
+                bool ok; dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
+                if (!ok) return E_INVALIDARG;
+                dpal_type = pal_type;
+            }
+            if (dpal.size() > (1u << b->bpp)) dpal.resize(1u << b->bpp);
+        }
+        s->AddRef();
+        src = s; spf = a; dpf = b; thr = threshold;
+        return S_OK;
+    }
+    HRESULT WINAPI CanConvert(const GUID &s, const GUID &d, BOOL *can) override
+    {
+        if (!can) return E_INVALIDARG;
+        const wic_pf *a = wic_pf_find(s), *b = wic_pf_find(d);
+        *can = a && b && (a == b || wic_can_convert(a, b));
+        return S_OK;
+    }
+};
+}
+
+HRESULT wic_create_converter(IWICFormatConverter_ **out) { if (!out) return E_INVALIDARG; *out = new Converter(); return S_OK; }
+
+/* ===================================================================== source caching helper */
+namespace {
+/* the full source in its own format, fetched on first use */
+struct SourceCache {
+    std::vector<BYTE> px; UINT w = 0, h = 0, stride = 0; bool done = false;
+    HRESULT get(IWICBitmapSource_ *src, const wic_pf *pf)
+    {
+        if (done) return S_OK;
+        HRESULT hr = wic_read_source(src, pf, px, w, h, stride);
+        if (SUCCEEDED(hr)) done = true;
+        return hr;
+    }
+};
+static inline void copy_bits(const BYTE *s, UINT sx, BYTE *d, UINT dx, UINT bpp)
+{
+    if (bpp >= 8) { memcpy(d + (size_t)dx * (bpp / 8), s + (size_t)sx * (bpp / 8), bpp / 8); return; }
+    unsigned per = 8 / bpp, mask = (1u << bpp) - 1;
+    unsigned v = (s[sx / per] >> (8 - bpp - bpp * (sx % per))) & mask;
+    int sh = 8 - bpp - bpp * (dx % per);
+    d[dx / per] = (BYTE)((d[dx / per] & ~(mask << sh)) | (v << sh));
+}
+}
+
+/* ===================================================================== scaler */
+namespace {
+struct Taps { std::vector<int> start, count; std::vector<float> w; };
+static float cubic(float x)
+{
+    x = fabsf(x);
+    if (x < 1) return 1.5f * x * x * x - 2.5f * x * x + 1;
+    if (x < 2) return -0.5f * x * x * x + 2.5f * x * x - 4 * x + 2;
+    return 0;
+}
+static Taps make_taps(UINT sn, UINT dn, DWORD mode)
+{
+    Taps t;
+    double scale = (double)sn / dn;
+    std::vector<float> tmp;
+    for (UINT i = 0; i < dn; i++) {
+        double c = (i + 0.5) * scale - 0.5;
+        int lo, hi;
+        tmp.clear();
+        if (mode == WICBitmapInterpolationModeFant) {
+            double a = i * scale, b = (i + 1) * scale;
+            lo = (int)floor(a); hi = (int)ceil(b) - 1;
+            if (hi < lo) hi = lo;
+            for (int k = lo; k <= hi; k++) tmp.push_back((float)(std::min<double>(b, k + 1) - std::max<double>(a, k)));
+        } else if (mode == WICBitmapInterpolationModeLinear) {
+            lo = (int)floor(c); hi = lo + 1;
+            float f = (float)(c - lo);
+            tmp.push_back(1 - f); tmp.push_back(f);
+        } else {
+            double support = mode == WICBitmapInterpolationModeHighQualityCubic ? std::max(1.0, scale) : 1.0;
+            lo = (int)floor(c - 2 * support) + 1; hi = (int)floor(c + 2 * support);
+            for (int k = lo; k <= hi; k++) tmp.push_back(cubic((float)((k - c) / support)));
+        }
+        /* clamp taps to the edges, folding weights onto the border pixels */
+        std::vector<float> wv; int s0 = std::max(0, std::min(lo, (int)sn - 1)), s1 = std::max(0, std::min(hi, (int)sn - 1));
+        wv.assign(s1 - s0 + 1, 0.0f);
+        for (int k = lo; k <= hi; k++) wv[std::max(0, std::min(k, (int)sn - 1)) - s0] += tmp[k - lo];
+        float sum = 0; for (float v : wv) sum += v;
+        if (sum != 0) for (float &v : wv) v /= sum;
+        t.start.push_back(s0); t.count.push_back((int)wv.size());
+        t.w.insert(t.w.end(), wv.begin(), wv.end());
+    }
+    return t;
+}
+
+class Scaler final : public tt::Com<Scaler, IWICBitmapScaler_> {
+public:
+    IWICBitmapSource_ *src = nullptr;
+    UINT w = 0, h = 0; DWORD mode = 0;
+    const wic_pf *pf = nullptr;
+    SourceCache cache;
+    std::vector<BYTE> out; bool scaled = false; UINT ostride = 0;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    ~Scaler() { if (src) src->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapScaler, &IID_IWICBitmapSource }); }
+    HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!pw || !ph) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; *pw = w; *ph = h; return S_OK; }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override
+    {
+        if (!f) return E_INVALIDARG;
+        if (!src) { *f = GUID_WICPixelFormatDontCare; return WINCODEC_ERR_NOTINITIALIZED; }
+        *f = *pf->guid; return S_OK;
+    }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; return src->GetResolution(x, y); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!p) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; return src->CopyPalette(p); }
+    /* channel layout of the formats that are filtered (others use nearest neighbour) */
+    static bool layout(int id, int &elem, int &ch, int &alpha)
+    {
+        alpha = -1;
+        switch (id) {
+        case PFI_G8: elem = 1; ch = 1; return true;
+        case PFI_BGR24: case PFI_RGB24: elem = 1; ch = 3; return true;
+        case PFI_BGR32: case PFI_RGB32: case PFI_PBGRA: case PFI_PRGBA: case PFI_CMYK32: elem = 1; ch = 4; return true;
+        case PFI_BGRA: case PFI_RGBA: elem = 1; ch = 4; alpha = 3; return true;
+        case PFI_G16: elem = 2; ch = 1; return true;
+        case PFI_RGB48: case PFI_BGR48: elem = 2; ch = 3; return true;
+        case PFI_RGB64: case PFI_PRGBA64: case PFI_PBGRA64: elem = 2; ch = 4; return true;
+        case PFI_RGBA64: case PFI_BGRA64: elem = 2; ch = 4; alpha = 3; return true;
+        case PFI_GF32: elem = 4; ch = 1; return true;
+        case PFI_RGB96F: elem = 4; ch = 3; return true;
+        case PFI_RGB128F: case PFI_PRGBA128F: elem = 4; ch = 4; return true;
+        case PFI_RGBA128F: elem = 4; ch = 4; alpha = 3; return true;
+        }
+        return false;
+    }
+    HRESULT scale()
+    {
+        if (scaled) return S_OK;
+        HRESULT hr = cache.get(src, pf);
+        if (FAILED(hr)) return hr;
+        ostride = wic_default_stride(pf->bpp, w);
+        out.assign((size_t)ostride * h, 0);
+        int elem, ch, alpha;
+        if (mode == WICBitmapInterpolationModeNearestNeighbor || !layout(pf->id, elem, ch, alpha)) {
+            std::vector<UINT> xs(w);
+            for (UINT x = 0; x < w; x++) xs[x] = std::min<UINT>(cache.w - 1, (UINT)(((uint64_t)x * 2 + 1) * cache.w / (2ull * w)));
+            for (UINT y = 0; y < h; y++) {
+                UINT sy = std::min<UINT>(cache.h - 1, (UINT)(((uint64_t)y * 2 + 1) * cache.h / (2ull * h)));
+                const BYTE *s = cache.px.data() + (size_t)sy * cache.stride; BYTE *d = out.data() + (size_t)y * ostride;
+                if (pf->bpp == 32) for (UINT x = 0; x < w; x++) memcpy(d + 4 * x, s + 4 * xs[x], 4);
+                else for (UINT x = 0; x < w; x++) copy_bits(s, xs[x], d, x, pf->bpp);
+            }
+            scaled = true;
+            return S_OK;
+        }
+        Taps tx = make_taps(cache.w, w, mode), ty = make_taps(cache.h, h, mode);
+        std::vector<int> xoff(w); { int o = 0; for (UINT x = 0; x < w; x++) { xoff[x] = o; o += tx.count[x]; } }
+        auto rd = [&](const BYTE *p, int i) -> float {
+            return elem == 1 ? p[i] : elem == 2 ? (float)((const uint16_t *)(const void *)p)[i] : ((const float *)(const void *)p)[i];
+        };
+        /* horizontal pass for every source row into floats (alpha-weighted for straight alpha) */
+        std::vector<float> hrow((size_t)cache.h * w * ch);
+        std::vector<float> srow((size_t)cache.w * ch);
+        for (UINT y = 0; y < cache.h; y++) {
+            const BYTE *s = cache.px.data() + (size_t)y * cache.stride;
+            for (UINT x = 0; x < cache.w; x++) {
+                float a = alpha >= 0 ? rd(s, x * ch + alpha) : 1;
+                for (int c = 0; c < ch; c++) { float v = rd(s, x * ch + c); srow[x * ch + c] = (alpha >= 0 && c != alpha) ? v * a : v; }
+            }
+            float *o = &hrow[(size_t)y * w * ch];
+            for (UINT x = 0; x < w; x++) {
+                const float *wt = &tx.w[xoff[x]]; int s0 = tx.start[x], n = tx.count[x];
+                for (int c = 0; c < ch; c++) { float acc = 0; for (int k = 0; k < n; k++) acc += wt[k] * srow[(s0 + k) * ch + c]; o[x * ch + c] = acc; }
+            }
+        }
+        float mx = elem == 1 ? 255.0f : elem == 2 ? 65535.0f : 0;
+        std::vector<float> acc((size_t)w * ch);
+        int yo = 0;
+        for (UINT y = 0; y < h; y++) {
+            int s0 = ty.start[y], n = ty.count[y]; const float *wt = &ty.w[yo]; yo += n;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (int k = 0; k < n; k++) { const float *r = &hrow[(size_t)(s0 + k) * w * ch]; for (size_t i = 0; i < acc.size(); i++) acc[i] += wt[k] * r[i]; }
+            BYTE *d = out.data() + (size_t)y * ostride;
+            for (UINT x = 0; x < w; x++) {
+                float a = alpha >= 0 ? acc[x * ch + alpha] : 1;
+                for (int c = 0; c < ch; c++) {
+                    float v = acc[x * ch + c];
+                    if (alpha >= 0 && c != alpha) v = a > 0 ? v / a : 0;
+                    if (elem == 4) ((float *)(void *)d)[x * ch + c] = v;
+                    else {
+                        v = std::clamp(v + 0.5f, 0.0f, mx);
+                        if (elem == 1) d[x * ch + c] = (BYTE)v; else ((uint16_t *)(void *)d)[x * ch + c] = (uint16_t)v;
+                    }
+                }
+            }
+        }
+        scaled = true;
+        return S_OK;
+    }
+    HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
+    {
+        if (!src) return WINCODEC_ERR_NOTINITIALIZED;
+        WICRect r;
+        HRESULT hr = wic_check_rect(rc, w, h, pf->bpp, stride, size, buf, &r);
+        if (hr != S_OK || !r.Width || !r.Height) return hr;
+        tt::ScopedLock l(lock);
+        if (FAILED(hr = scale())) return hr;
+        return wic_copy_rect(out.data(), ostride, w, h, pf->bpp, &r, stride, size, buf);
+    }
+    HRESULT WINAPI Initialize(IWICBitmapSource_ *s, UINT nw, UINT nh, DWORD m) override
+    {
+        if (!s || !nw || !nh || m > WICBitmapInterpolationModeHighQualityCubic) return E_INVALIDARG;
+        if (src) return WINCODEC_ERR_WRONGSTATE;
+        GUID g; HRESULT hr = s->GetPixelFormat(&g);
+        if (FAILED(hr)) return hr;
+        const wic_pf *p = wic_pf_find(g);
+        if (!p || !p->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        s->AddRef(); src = s; w = nw; h = nh; mode = m; pf = p;
+        return S_OK;
+    }
+};
+
+/* ===================================================================== clipper */
+class Clipper final : public tt::Com<Clipper, IWICBitmapClipper_> {
+public:
+    IWICBitmapSource_ *src = nullptr; WICRect clip = {};
+    ~Clipper() { if (src) src->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapClipper, &IID_IWICBitmapSource }); }
+    HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; *w = clip.Width; *h = clip.Height; return S_OK; }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; return src->GetPixelFormat(f); }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; return src->GetResolution(x, y); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!p) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; return src->CopyPalette(p); }
+    HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
+    {
+        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        WICRect r = rc ? *rc : WICRect{ 0, 0, clip.Width, clip.Height };
+        if (r.X < 0 || r.Y < 0 || r.Width < 0 || r.Height < 0 || r.X + r.Width > clip.Width || r.Y + r.Height > clip.Height) return E_INVALIDARG;
+        r.X += clip.X; r.Y += clip.Y;
+        return src->CopyPixels(&r, stride, size, buf);
+    }
+    HRESULT WINAPI Initialize(IWICBitmapSource_ *s, const WICRect *rc) override
+    {
+        if (!s || !rc) return E_INVALIDARG;
+        if (src) return WINCODEC_ERR_WRONGSTATE;
+        UINT w, h; HRESULT hr = s->GetSize(&w, &h);
+        if (FAILED(hr)) return hr;
+        if (rc->X < 0 || rc->Y < 0 || rc->Width <= 0 || rc->Height <= 0 || (uint64_t)rc->X + rc->Width > w || (uint64_t)rc->Y + rc->Height > h) return E_INVALIDARG;
+        s->AddRef(); src = s; clip = *rc;
+        return S_OK;
+    }
+};
+
+/* ===================================================================== flip/rotator */
+enum { WICBitmapTransformRotate90 = 1, WICBitmapTransformRotate180 = 2, WICBitmapTransformRotate270 = 3,
+       WICBitmapTransformFlipHorizontal = 8, WICBitmapTransformFlipVertical = 0x10 };
+class FlipRotator final : public tt::Com<FlipRotator, IWICBitmapFlipRotator_> {
+public:
+    IWICBitmapSource_ *src = nullptr; DWORD opt = 0;
+    const wic_pf *pf = nullptr; SourceCache cache;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    ~FlipRotator() { if (src) src->Release(); }
+    bool swapped() const { return (opt & 3) == 1 || (opt & 3) == 3; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapFlipRotator, &IID_IWICBitmapSource }); }
+    HRESULT WINAPI GetSize(UINT *w, UINT *h) override
+    {
+        if (!w || !h) return E_INVALIDARG;
+        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        HRESULT hr = src->GetSize(w, h);
+        if (SUCCEEDED(hr) && swapped()) std::swap(*w, *h);
+        return hr;
+    }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; return src->GetPixelFormat(f); }
+    HRESULT WINAPI GetResolution(double *x, double *y) override
+    {
+        if (!x || !y) return E_INVALIDARG;
+        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        HRESULT hr = src->GetResolution(x, y);
+        if (SUCCEEDED(hr) && swapped()) std::swap(*x, *y);
+        return hr;
+    }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!p) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; return src->CopyPalette(p); }
+    HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
+    {
+        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        UINT ow, oh; HRESULT hr = GetSize(&ow, &oh);
+        if (FAILED(hr)) return hr;
+        WICRect r;
+        if ((hr = wic_check_rect(rc, ow, oh, pf->bpp, stride, size, buf, &r)) != S_OK || !r.Width || !r.Height) return hr;
+        tt::ScopedLock l(lock);
+        if (FAILED(hr = cache.get(src, pf))) return hr;
+        int rot = opt & 3; bool fh = opt & WICBitmapTransformFlipHorizontal, fv = opt & WICBitmapTransformFlipVertical;
+        UINT sw = cache.w, sh = cache.h;
+        for (INT y = 0; y < r.Height; y++) {
+            BYTE *d = buf + (size_t)y * stride;
+            if (pf->bpp < 8) memset(d, 0, wic_row_bytes(pf->bpp, r.Width));
+            for (INT x = 0; x < r.Width; x++) {
+                int ox = r.X + x, oy = r.Y + y;
+                /* flips apply after the rotation, as Windows composes them */
+                if (fh) ox = (int)ow - 1 - ox;
+                if (fv) oy = (int)oh - 1 - oy;
+                int sx, sy;
+                switch (rot) {
+                case 1: sx = oy; sy = (int)sh - 1 - ox; break;
+                case 2: sx = (int)sw - 1 - ox; sy = (int)sh - 1 - oy; break;
+                case 3: sx = (int)sw - 1 - oy; sy = ox; break;
+                default: sx = ox; sy = oy;
+                }
+                copy_bits(cache.px.data() + (size_t)sy * cache.stride, (UINT)sx, d, (UINT)x, pf->bpp);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Initialize(IWICBitmapSource_ *s, DWORD o) override
+    {
+        if (!s) return E_INVALIDARG;
+        if (src) return WINCODEC_ERR_WRONGSTATE;
+        GUID g; HRESULT hr = s->GetPixelFormat(&g);
+        if (FAILED(hr)) return hr;
+        const wic_pf *p = wic_pf_find(g);
+        if (!p || !p->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        s->AddRef(); src = s; opt = o; pf = p;
+        return S_OK;
+    }
+};
+
+/* ===================================================================== colour context / transform */
+class ColorContext final : public tt::Com<ColorContext, IWICColorContext_> {
+public:
+    DWORD type = 0; std::vector<BYTE> profile; UINT exif = 0;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICColorContext }); }
+    HRESULT WINAPI InitializeFromFilename(const WCHAR *name) override
+    {
+        if (!name) return E_INVALIDARG;
+        if (type) return WINCODEC_ERR_WRONGSTATE;
+        IWICStream_ *s; wic_create_stream(&s);
+        HRESULT hr = s->InitializeFromFilename(name, 0x80000000);
+        std::shared_ptr<wic_bytes> b;
+        if (SUCCEEDED(hr)) hr = wic_stream_bytes(s, b);
+        s->Release();
+        if (FAILED(hr)) return hr;
+        profile.assign(b->p, b->p + b->n); type = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeFromMemory(const BYTE *d, UINT n) override
+    {
+        if (!d) return E_INVALIDARG;
+        if (type) return WINCODEC_ERR_WRONGSTATE;
+        profile.assign(d, d + n); type = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeFromExifColorSpace(UINT v) override
+    {
+        if (type) return WINCODEC_ERR_WRONGSTATE;
+        exif = v; type = 2;
+        return S_OK;
+    }
+    HRESULT WINAPI GetType(DWORD *t) override { if (!t) return E_INVALIDARG; *t = type; return S_OK; }
+    HRESULT WINAPI GetProfileBytes(UINT n, BYTE *buf, UINT *actual) override
+    {
+        if (!actual) return E_INVALIDARG;
+        if (type != 1) return WINCODEC_ERR_NOTINITIALIZED;
+        *actual = (UINT)profile.size();
+        if (buf) { if (n < profile.size()) return E_INVALIDARG; memcpy(buf, profile.data(), profile.size()); }
+        return S_OK;
+    }
+    HRESULT WINAPI GetExifColorSpace(UINT *v) override { if (!v) return E_INVALIDARG; *v = type == 2 ? exif : 0xffffffffu; return S_OK; }
+};
+
+class ColorTransform final : public tt::Com<ColorTransform, IWICColorTransform_> {
+public:
+    IWICFormatConverter_ *conv = nullptr;
+    ~ColorTransform() { if (conv) conv->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICColorTransform, &IID_IWICBitmapSource }); }
+    HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!conv) return WINCODEC_ERR_NOTINITIALIZED; return conv->GetSize(w, h); }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!conv) return WINCODEC_ERR_NOTINITIALIZED; return conv->GetPixelFormat(f); }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!conv) return WINCODEC_ERR_NOTINITIALIZED; return conv->GetResolution(x, y); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!conv) return WINCODEC_ERR_NOTINITIALIZED; return conv->CopyPalette(p); }
+    HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
+    {
+        if (!conv) return WINCODEC_ERR_NOTINITIALIZED;
+        return conv->CopyPixels(rc, stride, size, buf);
+    }
+    /* no colour management: the profiles are accepted and the pixels converted to the requested format */
+    HRESULT WINAPI Initialize(IWICBitmapSource_ *s, IWICColorContext_ *from, IWICColorContext_ *to, const GUID &fmt) override
+    {
+        if (!s || !from || !to) return E_INVALIDARG;
+        if (conv) return WINCODEC_ERR_WRONGSTATE;
+        IWICFormatConverter_ *c; wic_create_converter(&c);
+        HRESULT hr = c->Initialize(s, fmt, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
+        if (FAILED(hr)) { c->Release(); return hr; }
+        conv = c;
+        return S_OK;
+    }
+};
+
+class EnumUnknown final : public tt::Com<EnumUnknown, IEnumUnknown_> {
+public:
+    std::vector<tt::IUnknown *> items; size_t pos = 0;
+    ~EnumUnknown() { for (auto *u : items) u->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumUnknown_ }); }
+    HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) override
+    {
+        if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        ULONG k = 0;
+        for (; k < n && pos < items.size(); k++, pos++) { items[pos]->AddRef(); out[k] = items[pos]; }
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { size_t np = pos + n; pos = std::min(np, items.size()); return np <= items.size() ? S_OK : S_FALSE; }
+    HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumUnknown_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        EnumUnknown *e = new EnumUnknown();
+        for (auto *u : items) { u->AddRef(); e->items.push_back(u); }
+        e->pos = pos; *out = e;
+        return S_OK;
+    }
+};
+}
+
+HRESULT wic_create_color_context(IWICColorContext_ **out) { if (!out) return E_INVALIDARG; *out = new ColorContext(); return S_OK; }
+HRESULT wic_create_enum_unknown(std::vector<tt::IUnknown *> items, IEnumUnknown_ **out)
+{
+    EnumUnknown *e = new EnumUnknown();
+    e->items = std::move(items);
+    *out = e;
+    return S_OK;
+}
+
+/* ===================================================================== GDI interop */
+namespace {
+struct BITMAP_ { LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bmBitsPixel; void *bmBits; };
+struct BMIH_ { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPelsPerMeter, biYPelsPerMeter; DWORD biClrUsed, biClrImportant; };
+struct BMI_ { BMIH_ h; DWORD colors[256]; };
+struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColor; };
+typedef int (WINAPI *getobject_fn)(HANDLE, int, void *);
+typedef int (WINAPI *getdibits_fn)(HDC, HANDLE, UINT, UINT, void *, BMI_ *, UINT);
+typedef HDC (WINAPI *ccdc_fn)(HDC);
+typedef BOOL (WINAPI *deldc_fn)(HDC);
+typedef BOOL (WINAPI *geticoninfo_fn)(HICON, ICONINFO_ *);
+typedef BOOL (WINAPI *delobj_fn)(HANDLE);
+template <class F> F gdi(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+
+/* the pixels of an HBITMAP top-down at `bpp` (with its colour table for <= 8 bpp) */
+bool hbitmap_bits(HANDLE hbm, int bpp, std::vector<BYTE> &px, UINT &w, UINT &h, std::vector<WICColor> *pal)
+{
+    BITMAP_ bm;
+    if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return false;
+    w = (UINT)bm.bmWidth; h = (UINT)std::abs(bm.bmHeight);
+    if (!w || !h) return false;
+    BMI_ bi; memset(&bi, 0, sizeof bi);
+    bi.h.biSize = sizeof(BMIH_); bi.h.biWidth = (LONG)w; bi.h.biHeight = -(LONG)h; bi.h.biPlanes = 1; bi.h.biBitCount = (WORD)bpp;
+    UINT stride = wic_default_stride(bpp, w);
+    px.assign((size_t)stride * h, 0);
+    HDC dc = gdi<ccdc_fn>("gdi32", "CreateCompatibleDC")(nullptr);
+    int lines = gdi<getdibits_fn>("gdi32", "GetDIBits")(dc, hbm, 0, h, px.data(), &bi, 0 /* DIB_RGB_COLORS */);
+    gdi<deldc_fn>("gdi32", "DeleteDC")(dc);
+    if (lines <= 0) return false;
+    if (pal && bpp <= 8) {
+        pal->clear();
+        UINT n = bi.h.biClrUsed ? bi.h.biClrUsed : 1u << bpp;
+        for (UINT i = 0; i < n && i < 256; i++) pal->push_back(bi.colors[i] | 0xff000000u);
+    }
+    return true;
+}
+}
+
+
+/* ===================================================================== factory */
+struct IWICImagingFactory2_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *name, const GUID *vendor, DWORD access, DWORD opt, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateDecoderFromStream(IStream_ *s, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR h, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateComponentInfo(const GUID &clsid, IWICComponentInfo_ **info) = 0;
+    virtual HRESULT WINAPI CreateDecoder(const GUID &container, const GUID *vendor, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateEncoder(const GUID &container, const GUID *vendor, IWICBitmapEncoder_ **e) = 0;
+    virtual HRESULT WINAPI CreatePalette(IWICPalette_ **p) = 0;
+    virtual HRESULT WINAPI CreateFormatConverter(IWICFormatConverter_ **c) = 0;
+    virtual HRESULT WINAPI CreateBitmapScaler(IWICBitmapScaler_ **s) = 0;
+    virtual HRESULT WINAPI CreateBitmapClipper(IWICBitmapClipper_ **c) = 0;
+    virtual HRESULT WINAPI CreateBitmapFlipRotator(IWICBitmapFlipRotator_ **f) = 0;
+    virtual HRESULT WINAPI CreateStream(IWICStream_ **s) = 0;
+    virtual HRESULT WINAPI CreateColorContext(IWICColorContext_ **c) = 0;
+    virtual HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **t) = 0;
+    virtual HRESULT WINAPI CreateBitmap(UINT w, UINT h, const GUID &fmt, DWORD opt, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *s, DWORD opt, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *s, UINT x, UINT y, UINT w, UINT h, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromMemory(UINT w, UINT h, const GUID &fmt, UINT stride, UINT size, BYTE *buf, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromHICON(HICON icon, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateComponentEnumerator(DWORD types, DWORD opt, IEnumUnknown_ **e) = 0;
+    virtual HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, tt::IUnknown **e) = 0;
+    virtual HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, tt::IUnknown **e) = 0;
+    virtual HRESULT WINAPI CreateQueryWriter(const GUID &fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
+    virtual HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
+    virtual HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) = 0;
+};
+
+namespace {
+typedef BOOL (WINAPI *readfile_fn)(HANDLE, void *, DWORD, DWORD *, void *);
+typedef BOOL (WINAPI *setfp_fn)(HANDLE, int64_t, int64_t *, DWORD);
+typedef BOOL (WINAPI *getfs_fn)(HANDLE, int64_t *);
+
+class Factory final : public tt::Com<Factory, IWICImagingFactory2_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICImagingFactory, &IID_IWICImagingFactory2 }); }
+    HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *name, const GUID *vendor, DWORD access, DWORD opt, IWICBitmapDecoder_ **d) override
+    {
+        if (!name || !d) return E_INVALIDARG;
+        *d = nullptr;
+        IWICStream_ *s; wic_create_stream(&s);
+        HRESULT hr = s->InitializeFromFilename(name, access ? access : 0x80000000);
+        if (SUCCEEDED(hr)) hr = CreateDecoderFromStream(s, vendor, opt, d);
+        s->Release();
+        return hr;
+    }
+    HRESULT WINAPI CreateDecoderFromStream(IStream_ *s, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) override
+    {
+        (void)vendor;
+        if (!s || !d) return E_INVALIDARG;
+        *d = nullptr;
+        BYTE head[128]; ULONG got = 0; uint64_t np;
+        HRESULT hr = s->Seek(0, 0, &np);
+        if (FAILED(hr)) return hr;
+        hr = s->Read(head, sizeof head, &got);
+        s->Seek(0, 0, &np);
+        if (FAILED(hr)) return hr;
+        size_t n;
+        const wic_codec *list = wic_codecs(&n);
+        for (size_t i = 0; i < n; i++) {
+            const wic_codec *c = &list[i];
+            if (c->encoder || (c->available && !c->available()) || !wic_codec_matches(c, head, got)) continue;
+            IWICBitmapDecoder_ *dec = nullptr;
+            if (FAILED(c->create((void **)&dec))) continue;
+            hr = dec->Initialize(s, opt);
+            if (SUCCEEDED(hr)) { *d = dec; return S_OK; }
+            dec->Release();
+            s->Seek(0, 0, &np);
+            return hr;
+        }
+        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    }
+    HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR h, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) override
+    {
+        if (!d) return E_INVALIDARG;
+        *d = nullptr;
+        static readfile_fn rf = (readfile_fn)tt_builtin_lookup("kernel32", "ReadFile");
+        static setfp_fn sfp = (setfp_fn)tt_builtin_lookup("kernel32", "SetFilePointerEx");
+        static getfs_fn gfs = (getfs_fn)tt_builtin_lookup("kernel32", "GetFileSizeEx");
+        int64_t size = 0, pos;
+        if (!gfs((HANDLE)h, &size) || !sfp((HANDLE)h, 0, &pos, 0)) return WIC_HR_WIN32(tt_get_last_error());
+        std::vector<BYTE> v((size_t)size);
+        DWORD got = 0;
+        if (size && (!rf((HANDLE)h, v.data(), (DWORD)size, &got, nullptr))) return WIC_HR_WIN32(tt_get_last_error());
+        v.resize(got);
+        IWICStream_ *s = stream_from_vector(std::move(v));
+        HRESULT hr = CreateDecoderFromStream(s, vendor, opt, d);
+        s->Release();
+        return hr;
+    }
+    HRESULT WINAPI CreateComponentInfo(const GUID &clsid, IWICComponentInfo_ **info) override { return wic_create_component_info(clsid, info); }
+    HRESULT WINAPI CreateDecoder(const GUID &container, const GUID *vendor, IWICBitmapDecoder_ **d) override
+    {
+        (void)vendor;
+        if (!d) return E_INVALIDARG;
+        *d = nullptr;
+        const wic_codec *c = wic_find_codec(container, false);
+        if (!c || (c->available && !c->available())) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        return c->create((void **)d);
+    }
+    HRESULT WINAPI CreateEncoder(const GUID &container, const GUID *vendor, IWICBitmapEncoder_ **e) override
+    {
+        (void)vendor;
+        if (!e) return E_INVALIDARG;
+        *e = nullptr;
+        const wic_codec *c = wic_find_codec(container, true);
+        if (!c || (c->available && !c->available())) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        return c->create((void **)e);
+    }
+    HRESULT WINAPI CreatePalette(IWICPalette_ **p) override { return wic_create_palette(p); }
+    HRESULT WINAPI CreateFormatConverter(IWICFormatConverter_ **c) override { return wic_create_converter(c); }
+    HRESULT WINAPI CreateBitmapScaler(IWICBitmapScaler_ **s) override { if (!s) return E_INVALIDARG; *s = new Scaler(); return S_OK; }
+    HRESULT WINAPI CreateBitmapClipper(IWICBitmapClipper_ **c) override { if (!c) return E_INVALIDARG; *c = new Clipper(); return S_OK; }
+    HRESULT WINAPI CreateBitmapFlipRotator(IWICBitmapFlipRotator_ **f) override { if (!f) return E_INVALIDARG; *f = new FlipRotator(); return S_OK; }
+    HRESULT WINAPI CreateStream(IWICStream_ **s) override { return wic_create_stream(s); }
+    HRESULT WINAPI CreateColorContext(IWICColorContext_ **c) override { return wic_create_color_context(c); }
+    HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **t) override { if (!t) return E_INVALIDARG; *t = new ColorTransform(); return S_OK; }
+    HRESULT WINAPI CreateBitmap(UINT w, UINT h, const GUID &fmt, DWORD opt, IWICBitmap_ **b) override
+    {
+        if (!b) return E_INVALIDARG;
+        *b = nullptr;
+        if (opt > WICBitmapCacheOnLoad) return E_INVALIDARG;
+        Bitmap *bm;
+        HRESULT hr = new_bitmap(w, h, fmt, &bm);
+        if (SUCCEEDED(hr)) *b = bm;
+        return hr;
+    }
+    HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *s, DWORD opt, IWICBitmap_ **b) override
+    {
+        if (!s || !b) return E_INVALIDARG;
+        UINT w, h; HRESULT hr = s->GetSize(&w, &h);
+        if (FAILED(hr)) return hr;
+        (void)opt;
+        return CreateBitmapFromSourceRect(s, 0, 0, w, h, b);
+    }
+    HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *s, UINT x, UINT y, UINT w, UINT h, IWICBitmap_ **b) override
+    {
+        if (!s || !b) return E_INVALIDARG;
+        *b = nullptr;
+        UINT sw, sh; GUID g;
+        HRESULT hr = s->GetSize(&sw, &sh);
+        if (FAILED(hr)) return hr;
+        if (FAILED(hr = s->GetPixelFormat(&g))) return hr;
+        if (x >= sw || y >= sh) return E_INVALIDARG;
+        w = std::min(w, sw - x); h = std::min(h, sh - y);
+        Bitmap *bm;
+        if (FAILED(hr = new_bitmap(w, h, g, &bm))) return hr;
+        WICRect r = { (INT)x, (INT)y, (INT)w, (INT)h };
+        if (FAILED(hr = s->CopyPixels(&r, bm->stride, bm->stride * h, bm->data))) { bm->Release(); return hr; }
+        IWICPalette_ *p; wic_create_palette(&p);
+        if (s->CopyPalette(p) == S_OK) bm->SetPalette(p);
+        p->Release();
+        double dx, dy;
+        if (s->GetResolution(&dx, &dy) == S_OK) { bm->dx = dx; bm->dy = dy; }
+        *b = bm;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateBitmapFromMemory(UINT w, UINT h, const GUID &fmt, UINT stride, UINT size, BYTE *buf, IWICBitmap_ **b) override
+    {
+        if (!buf || !b) return E_INVALIDARG;
+        *b = nullptr;
+        const wic_pf *pf = wic_pf_find(fmt);
+        if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        if (!w || !h) return E_INVALIDARG;
+        if (stride < wic_row_bytes(pf->bpp, w)) return E_INVALIDARG;
+        if ((uint64_t)stride * (h - 1) + wic_row_bytes(pf->bpp, w) > size) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+        return wic_create_bitmap_mem(w, h, fmt, stride, buf, size, b);
+    }
+    HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) override
+    {
+        (void)hpal;
+        if (!hbm || !b) return E_INVALIDARG;
+        *b = nullptr;
+        BITMAP_ bm;
+        if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return E_INVALIDARG;
+        int bpp = bm.bmBitsPixel;
+        const GUID *fmt;
+        std::vector<WICColor> pal;
+        if (bpp == 32) fmt = opt == 0 ? &GUID_WICPixelFormat32bppBGRA : opt == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGR;
+        else if (bpp == 24) fmt = &GUID_WICPixelFormat24bppBGR;
+        else if (bpp == 16) fmt = &GUID_WICPixelFormat16bppBGR555;
+        else if (bpp == 8) fmt = &GUID_WICPixelFormat8bppIndexed;
+        else if (bpp == 4) fmt = &GUID_WICPixelFormat4bppIndexed;
+        else if (bpp == 1) fmt = &GUID_WICPixelFormat1bppIndexed;
+        else { bpp = 32; fmt = &GUID_WICPixelFormat32bppBGR; }
+        std::vector<BYTE> px; UINT w, h;
+        if (!hbitmap_bits(hbm, bpp, px, w, h, &pal)) return E_INVALIDARG;
+        IWICBitmap_ *out;
+        HRESULT hr = wic_create_bitmap_mem(w, h, *fmt, wic_default_stride(bpp, w), px.data(), px.size(), &out);
+        if (FAILED(hr)) return hr;
+        if (!pal.empty()) { IWICPalette_ *p; wic_create_palette(&p); p->InitializeCustom(pal.data(), (UINT)pal.size()); out->SetPalette(p); p->Release(); }
+        *b = out;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateBitmapFromHICON(HICON icon, IWICBitmap_ **b) override
+    {
+        if (!icon || !b) return E_INVALIDARG;
+        *b = nullptr;
+        ICONINFO_ ii;
+        if (!gdi<geticoninfo_fn>("user32", "GetIconInfo")(icon, &ii)) return WIC_HR_WIN32(tt_get_last_error() ? tt_get_last_error() : 1402);
+        std::vector<BYTE> color, mask; UINT w = 0, h = 0, mw = 0, mh = 0;
+        bool ok = true;
+        if (ii.hbmColor) ok = hbitmap_bits(ii.hbmColor, 32, color, w, h, nullptr);
+        if (ok && ii.hbmMask) ok = hbitmap_bits(ii.hbmMask, 32, mask, mw, mh, nullptr);
+        delobj_fn del = gdi<delobj_fn>("gdi32", "DeleteObject");
+        if (ii.hbmColor) del(ii.hbmColor);
+        if (ii.hbmMask) del(ii.hbmMask);
+        if (!ok) return E_FAIL;
+        std::vector<BYTE> out;
+        if (ii.hbmColor) {
+            out = color;
+            bool has_alpha = false;
+            for (size_t i = 3; i < out.size(); i += 4) if (out[i]) { has_alpha = true; break; }
+            if (!has_alpha)
+                for (UINT y = 0; y < h; y++)
+                    for (UINT x = 0; x < w; x++)
+                        out[(size_t)(y * w + x) * 4 + 3] = (y < mh && x < mw && mask[(size_t)(y * mw + x) * 4]) ? 0 : 255;
+        } else {
+            /* monochrome icon: the mask bitmap holds the AND mask above the XOR mask */
+            w = mw; h = mh / 2;
+            out.assign((size_t)w * h * 4, 0);
+            for (UINT y = 0; y < h; y++)
+                for (UINT x = 0; x < w; x++) {
+                    bool andb = mask[(size_t)(y * w + x) * 4] != 0, xorb = mask[(size_t)((y + h) * w + x) * 4] != 0;
+                    BYTE *p = &out[(size_t)(y * w + x) * 4];
+                    if (!andb) { p[0] = p[1] = p[2] = xorb ? 255 : 0; p[3] = 255; }
+                    else if (xorb) p[3] = 255;   /* inverted pixels show as black */
+                }
+        }
+        return wic_create_bitmap_mem(w, h, GUID_WICPixelFormat32bppBGRA, w * 4, out.data(), out.size(), b);
+    }
+    HRESULT WINAPI CreateComponentEnumerator(DWORD types, DWORD opt, IEnumUnknown_ **e) override
+    {
+        (void)opt;
+        if (!e) return E_INVALIDARG;
+        std::vector<tt::IUnknown *> items;
+        size_t n;
+        const wic_codec *list = wic_codecs(&n);
+        for (size_t i = 0; i < n; i++) {
+            const wic_codec *c = &list[i];
+            if (!(types & (c->encoder ? WICEncoder : WICDecoder)) || (c->available && !c->available())) continue;
+            IWICComponentInfo_ *info;
+            if (wic_create_component_info(*c->clsid, &info) == S_OK) items.push_back(info);
+        }
+        if (types & WICPixelFormatConverter) {
+            IWICComponentInfo_ *info;
+            if (wic_create_component_info(CLSID_WICDefaultFormatConverter, &info) == S_OK) items.push_back(info);
+        }
+        if (types & WICPixelFormat) {
+            const wic_pf *pfs = wic_pf_list(&n);
+            for (size_t i = 1; i < n; i++) {
+                IWICComponentInfo_ *info;
+                if (wic_create_component_info(*pfs[i].guid, &info) == S_OK) items.push_back(info);
+            }
+        }
+        return wic_create_enum_unknown(std::move(items), e);
+    }
+    HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, tt::IUnknown **e) override
+    {
+        if (!d || !e) return E_INVALIDARG;
+        *e = nullptr;
+        return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    }
+    HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, tt::IUnknown **e) override
+    {
+        if (!f || !e) return E_INVALIDARG;
+        *e = nullptr;
+        return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    }
+    HRESULT WINAPI CreateQueryWriter(const GUID &fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) override
+    {
+        (void)vendor;
+        if (!w) return E_INVALIDARG;
+        *w = wic_query_writer(fmt);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w) override
+    {
+        (void)vendor;
+        if (!r || !w) return E_INVALIDARG;
+        GUID fmt; HRESULT hr = r->GetContainerFormat(&fmt);
+        if (FAILED(hr)) return hr;
+        IWICMetadataQueryWriter_ *qw = wic_query_writer(fmt);
+        IEnumString_ *en = nullptr;
+        if (r->GetEnumerator(&en) == S_OK) {
+            WCHAR *name; ULONG got;
+            while (en->Next(1, &name, &got) == S_OK && got) {
+                PROPVARIANT v; memset(&v, 0, sizeof v);
+                if (r->GetMetadataByName(name, &v) == S_OK) { qw->SetMetadataByName(name, &v); wic_pv_clear(&v); }
+                tt_heap_free(name);
+            }
+            en->Release();
+        }
+        *w = qw;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) override
+    {
+        if (!device || !e) return E_INVALIDARG;
+        *e = nullptr;
+        return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* needs Direct2D */
+    }
+};
+
+HRESULT create_factory(const GUID &iid, void **out)
+{
+    Factory *f = new Factory();
+    HRESULT hr = f->QueryInterface(iid, out);
+    f->Release();
+    return hr;
+}
+HRESULT create_converter_class(const GUID &iid, void **out)
+{
+    Converter *c = new Converter();
+    HRESULT hr = c->QueryInterface(iid, out);
+    c->Release();
+    return hr;
+}
+}
+
+TT_COM_CLASS(wic_factory, CLSID_WICImagingFactory, create_factory)
+TT_COM_CLASS(wic_factory2, CLSID_WICImagingFactory2, create_factory)
+TT_COM_CLASS(wic_converter, CLSID_WICDefaultFormatConverter, create_converter_class)
+TT_COM_CLASS(wic_converter_hc, CLSID_WICFormatConverterHighColor, create_converter_class)
+
+/* ===================================================================== exports */
+static WINAPI HRESULT tt_WICCreateImagingFactory_Proxy(UINT sdk, IWICImagingFactory2_ **out)
+{
+    (void)sdk;
+    if (!out) return E_INVALIDARG;
+    *out = new Factory();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WICConvertBitmapSource(const GUID &dst, IWICBitmapSource_ *src, IWICBitmapSource_ **out)
+{
+    if (!src || !out) return E_INVALIDARG;
+    *out = nullptr;
+    GUID g; HRESULT hr = src->GetPixelFormat(&g);
+    if (FAILED(hr)) return hr;
+    if (g == dst) { src->AddRef(); *out = src; return S_OK; }
+    IWICFormatConverter_ *c; wic_create_converter(&c);
+    hr = c->Initialize(src, dst, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
+    if (FAILED(hr)) { c->Release(); return hr == WINCODEC_ERR_UNSUPPORTEDOPERATION ? WINCODEC_ERR_COMPONENTNOTFOUND : hr; }
+    *out = c;
+    return S_OK;
+}
+
+typedef void *(WINAPI *mapview_fn)(HANDLE, DWORD, DWORD, DWORD, size_t);
+static WINAPI HRESULT tt_WICCreateBitmapFromSectionEx(UINT w, UINT h, const GUID &fmt, HANDLE section, UINT stride, UINT offset,
+                                                      DWORD access, IWICBitmap_ **out)
+{
+    if (!out || !section) return E_INVALIDARG;
+    *out = nullptr;
+    const wic_pf *pf = wic_pf_find(fmt);
+    if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    if (!w || !h || stride < wic_row_bytes(pf->bpp, w)) return E_INVALIDARG;
+    static mapview_fn mv = (mapview_fn)tt_builtin_lookup("kernel32", "MapViewOfFile");
+    /* map from the allocation-granularity boundary below offset */
+    UINT base = offset & ~0xffffu, delta = offset - base;
+    size_t len = (size_t)stride * (h - 1) + wic_row_bytes(pf->bpp, w) + delta;
+    DWORD acc = access == 1 /* WICSectionAccessLevelRead */ ? 4 /* FILE_MAP_READ */ : 6 /* FILE_MAP_READ|WRITE */;
+    BYTE *view = (BYTE *)mv(section, acc, 0, base, len);
+    if (!view) return WIC_HR_WIN32(tt_get_last_error());
+    Bitmap *b = new Bitmap();
+    b->w = w; b->h = h; b->stride = stride; b->pf = pf; b->fmt = fmt; b->data = view + delta; b->view = view;
+    *out = b;
+    return S_OK;
+}
+static WINAPI HRESULT tt_WICCreateBitmapFromSection(UINT w, UINT h, const GUID &fmt, HANDLE section, UINT stride, UINT offset, IWICBitmap_ **out)
+{
+    return tt_WICCreateBitmapFromSectionEx(w, h, fmt, section, stride, offset, 3 /* read/write */, out);
+}
+
+static WINAPI HRESULT tt_WICMapGuidToShortName(const GUID *g, UINT cch, WCHAR *name, UINT *actual)
+{
+    if (!g || !actual || (!name && cch)) return E_INVALIDARG;
+    return wic_guid_to_short_name(*g, cch, name, actual);
+}
+static WINAPI HRESULT tt_WICMapShortNameToGuid(const WCHAR *name, GUID *g)
+{
+    if (!name || !g) return E_INVALIDARG;
+    return wic_short_name_to_guid(name, tt_wcslen(name), g) ? S_OK : WINCODEC_ERR_PROPERTYNOTFOUND;
+}
+static WINAPI HRESULT tt_WICMapSchemaToName(const GUID *fmt, const WCHAR *schema, UINT cch, WCHAR *name, UINT *actual)
+{
+    static const struct { const char *uri, *name; } xmp[] = {
+        { "http://ns.adobe.com/xap/1.0/", "xmp" }, { "http://ns.adobe.com/xap/1.0/rights/", "xmpRights" },
+        { "http://ns.adobe.com/xap/1.0/mm/", "xmpMM" }, { "http://ns.adobe.com/xap/1.0/sType/ResourceRef#", "stRef" },
+        { "http://purl.org/dc/elements/1.1/", "dc" }, { "http://ns.adobe.com/tiff/1.0/", "tiff" },
+        { "http://ns.adobe.com/exif/1.0/", "exif" }, { "http://ns.adobe.com/photoshop/1.0/", "photoshop" },
+        { "http://ns.adobe.com/camera-raw-settings/1.0/", "crs" }, { "http://ns.microsoft.com/photo/1.0/", "MicrosoftPhoto" },
+        { "http://ns.adobe.com/pdf/1.3/", "pdf" }, { "http://ns.adobe.com/exif/1.0/aux/", "aux" },
+    };
+    if (!fmt || !schema || !actual || (!name && cch)) return E_INVALIDARG;
+    if (!(*fmt == GUID_MetadataFormatXMP || *fmt == GUID_MetadataFormatXMPStruct)) return WINCODEC_ERR_PROPERTYNOTFOUND;
+    char *u = tt_w2u(schema, -1);
+    HRESULT hr = WINCODEC_ERR_PROPERTYNOTFOUND;
+    for (auto &x : xmp)
+        if (!strcmp(u, x.uri)) {
+            WCHAR w[32]; int i = 0; for (; x.name[i]; i++) w[i] = (WCHAR)x.name[i];
+            w[i] = 0;
+            hr = wic_copy_string(w, cch, name, actual);
+            if (hr == WINCODEC_ERR_INSUFFICIENTBUFFER) hr = WIC_HR_WIN32(122);
+            break;
+        }
+    free(u);
+    return hr;
+}
+static WINAPI HRESULT tt_WICGetMetadataContentSize(const GUID *fmt, tt::IUnknown *w, uint64_t *size)
+{
+    if (!fmt || !w || !size) return E_INVALIDARG;
+    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+}
+static WINAPI HRESULT tt_WICMatchMetadataContent(const GUID *fmt, const GUID *vendor, IStream_ *s, GUID *out)
+{
+    (void)vendor;
+    if (!fmt || !s || !out) return E_INVALIDARG;
+    return WINCODEC_ERR_COMPONENTNOTFOUND;
+}
+static WINAPI HRESULT tt_WICSerializeMetadataContent(const GUID *fmt, tt::IUnknown *w, DWORD opt, IStream_ *s)
+{
+    (void)opt;
+    if (!fmt || !w || !s) return E_INVALIDARG;
+    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+}
+static WINAPI HRESULT tt_WICSetEncoderFormat_Proxy(IWICBitmapSource_ *src, IWICPalette_ *pal, IWICBitmapFrameEncode_ *frame, IWICBitmapSource_ **out)
+{
+    if (!src || !frame || !out) return E_INVALIDARG;
+    *out = nullptr;
+    GUID g; HRESULT hr = src->GetPixelFormat(&g);
+    if (FAILED(hr)) return hr;
+    GUID want = g;
+    if (FAILED(hr = frame->SetPixelFormat(&want))) return hr;
+    if (pal) frame->SetPalette(pal);
+    return tt_WICConvertBitmapSource(want, src, out);
+}
+
+typedef HRESULT (WINAPI *cgco_fn)(const GUID *, DWORD, void *, const GUID *, void **);
+static WINAPI HRESULT tt_wic_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    static cgco_fn gco = (cgco_fn)tt_builtin_lookup("ole32", "CoGetClassObject");
+    return gco ? gco(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_wic_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_wic_DllRegisterServer(void) { return S_OK; }
+
+/* IWIC*_Proxy: the MIDL wrappers windowscodecs exports are plain calls through one vtable slot, so a
+ * thunk per slot serves them all (the arguments stay where the caller put them) */
+template <int N> __attribute__((naked)) static void wic_slot()
+{
+#ifdef __x86_64__
+    __asm__ volatile("movq (%%rcx), %%rax\n\tjmp *%c0(%%rax)" :: "i"(N * 8));
+#else
+    __asm__ volatile("movl 4(%%esp), %%eax\n\tmovl (%%eax), %%eax\n\tjmp *%c0(%%eax)" :: "i"(N * 4));
+#endif
+}
+#define P(name, slot) { #name "_Proxy", (void *)wic_slot<slot> }
+TT_EXPORTS("windowscodecs", windowscodecs,
+    TT_X(WICCreateImagingFactory_Proxy), TT_X(WICConvertBitmapSource), TT_X(WICCreateBitmapFromSection), TT_X(WICCreateBitmapFromSectionEx),
+    TT_X(WICMapGuidToShortName), TT_X(WICMapShortNameToGuid), TT_X(WICMapSchemaToName), TT_X(WICGetMetadataContentSize),
+    TT_X(WICMatchMetadataContent), TT_X(WICSerializeMetadataContent), TT_X(WICSetEncoderFormat_Proxy),
+    { "DllGetClassObject", (void *)tt_wic_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_wic_DllCanUnloadNow },
+    { "DllRegisterServer", (void *)tt_wic_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_wic_DllRegisterServer },
+    { "WICCreateColorContext_Proxy", (void *)wic_slot<15> },
+    { "IEnumString_Next_WIC_Proxy", (void *)wic_slot<3> }, { "IEnumString_Reset_WIC_Proxy", (void *)wic_slot<5> },
+    P(IPropertyBag2_Write, 4), P(IWICBitmapClipper_Initialize, 8),
+    P(IWICBitmapCodecInfo_DoesSupportAnimation, 18), P(IWICBitmapCodecInfo_DoesSupportLossless, 20),
+    P(IWICBitmapCodecInfo_DoesSupportMultiframe, 21), P(IWICBitmapCodecInfo_GetContainerFormat, 11),
+    P(IWICBitmapCodecInfo_GetDeviceManufacturer, 14), P(IWICBitmapCodecInfo_GetDeviceModels, 15),
+    P(IWICBitmapCodecInfo_GetFileExtensions, 17), P(IWICBitmapCodecInfo_GetMimeTypes, 16),
+    P(IWICBitmapDecoder_CopyPalette, 7), P(IWICBitmapDecoder_GetColorContexts, 10), P(IWICBitmapDecoder_GetDecoderInfo, 6),
+    P(IWICBitmapDecoder_GetFrameCount, 12), P(IWICBitmapDecoder_GetFrame, 13), P(IWICBitmapDecoder_GetMetadataQueryReader, 8),
+    P(IWICBitmapDecoder_GetPreview, 9), P(IWICBitmapDecoder_GetThumbnail, 11),
+    P(IWICBitmapEncoder_Commit, 11), P(IWICBitmapEncoder_CreateNewFrame, 10), P(IWICBitmapEncoder_GetEncoderInfo, 5),
+    P(IWICBitmapEncoder_GetMetadataQueryWriter, 12), P(IWICBitmapEncoder_Initialize, 3), P(IWICBitmapEncoder_SetPalette, 7),
+    P(IWICBitmapEncoder_SetThumbnail, 8), P(IWICBitmapFlipRotator_Initialize, 8),
+    P(IWICBitmapFrameDecode_GetColorContexts, 9), P(IWICBitmapFrameDecode_GetMetadataQueryReader, 8), P(IWICBitmapFrameDecode_GetThumbnail, 10),
+    P(IWICBitmapFrameEncode_Commit, 12), P(IWICBitmapFrameEncode_GetMetadataQueryWriter, 13), P(IWICBitmapFrameEncode_Initialize, 3),
+    P(IWICBitmapFrameEncode_SetColorContexts, 7), P(IWICBitmapFrameEncode_SetResolution, 5), P(IWICBitmapFrameEncode_SetSize, 4),
+    P(IWICBitmapFrameEncode_SetThumbnail, 9), P(IWICBitmapFrameEncode_WriteSource, 11),
+    P(IWICBitmapLock_GetDataPointer_STA, 5), P(IWICBitmapLock_GetStride, 4), P(IWICBitmapScaler_Initialize, 8),
+    P(IWICBitmapSource_CopyPalette, 6), P(IWICBitmapSource_CopyPixels, 7), P(IWICBitmapSource_GetPixelFormat, 4),
+    P(IWICBitmapSource_GetResolution, 5), P(IWICBitmapSource_GetSize, 3),
+    P(IWICBitmap_Lock, 8), P(IWICBitmap_SetPalette, 9), P(IWICBitmap_SetResolution, 10),
+    P(IWICColorContext_InitializeFromMemory, 4),
+    P(IWICComponentFactory_CreateMetadataWriterFromReader, 31), P(IWICComponentFactory_CreateQueryWriterFromBlockWriter, 33),
+    P(IWICComponentInfo_GetAuthor, 6), P(IWICComponentInfo_GetCLSID, 4), P(IWICComponentInfo_GetFriendlyName, 10),
+    P(IWICComponentInfo_GetSpecVersion, 9), P(IWICComponentInfo_GetVersion, 8),
+    P(IWICFastMetadataEncoder_Commit, 3), P(IWICFastMetadataEncoder_GetMetadataQueryWriter, 4),
+    P(IWICFormatConverter_Initialize, 8),
+    P(IWICImagingFactory_CreateBitmapClipper, 12), P(IWICImagingFactory_CreateBitmapFlipRotator, 13),
+    P(IWICImagingFactory_CreateBitmapFromHBITMAP, 21), P(IWICImagingFactory_CreateBitmapFromHICON, 22),
+    P(IWICImagingFactory_CreateBitmapFromMemory, 20), P(IWICImagingFactory_CreateBitmapFromSource, 18),
+    P(IWICImagingFactory_CreateBitmapScaler, 11), P(IWICImagingFactory_CreateBitmap, 17),
+    P(IWICImagingFactory_CreateComponentInfo, 6), P(IWICImagingFactory_CreateDecoderFromFileHandle, 5),
+    P(IWICImagingFactory_CreateDecoderFromFilename, 3), P(IWICImagingFactory_CreateDecoderFromStream, 4),
+    P(IWICImagingFactory_CreateEncoder, 8), P(IWICImagingFactory_CreateFastMetadataEncoderFromDecoder, 24),
+    P(IWICImagingFactory_CreateFastMetadataEncoderFromFrameDecode, 25), P(IWICImagingFactory_CreateFormatConverter, 10),
+    P(IWICImagingFactory_CreatePalette, 9), P(IWICImagingFactory_CreateQueryWriterFromReader, 27),
+    P(IWICImagingFactory_CreateQueryWriter, 26), P(IWICImagingFactory_CreateStream, 14),
+    P(IWICMetadataBlockReader_GetCount, 4), P(IWICMetadataBlockReader_GetReaderByIndex, 5),
+    P(IWICMetadataQueryReader_GetContainerFormat, 3), P(IWICMetadataQueryReader_GetEnumerator, 6),
+    P(IWICMetadataQueryReader_GetLocation, 4), P(IWICMetadataQueryReader_GetMetadataByName, 5),
+    P(IWICMetadataQueryWriter_RemoveMetadataByName, 8), P(IWICMetadataQueryWriter_SetMetadataByName, 7),
+    P(IWICPalette_GetColorCount, 8), P(IWICPalette_GetColors, 9), P(IWICPalette_GetType, 7), P(IWICPalette_HasAlpha, 12),
+    P(IWICPalette_InitializeCustom, 4), P(IWICPalette_InitializeFromBitmap, 5), P(IWICPalette_InitializeFromPalette, 6),
+    P(IWICPalette_InitializePredefined, 3),
+    P(IWICPixelFormatInfo_GetBitsPerPixel, 13), P(IWICPixelFormatInfo_GetChannelCount, 14), P(IWICPixelFormatInfo_GetChannelMask, 15),
+    P(IWICStream_InitializeFromIStream, 14), P(IWICStream_InitializeFromMemory, 16))
+#undef P
