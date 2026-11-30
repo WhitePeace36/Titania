@@ -4,7 +4,9 @@
 usage: gen/import_census.py DIR [...] > census.txt     lines "count<TAB>dll!function", most used first
 Combine with gen/wine_gap.py --names to rank missing functions by real-world use. Ordinal-only
 imports are listed as "dll!#N". API-set names are kept as imported (the loader maps them).
-Files that import __wine_*/wine_* functions (Wine's builtin DLLs in prefixes) are skipped.
+Wine's own DLLs in Wine prefixes (system32/syswow64) are skipped: builtin and placeholder DLLs say
+"Wine builtin DLL" / "Wine placeholder DLL" in their DOS stub, and many of them import __wine_* /
+wine_* functions; counting them made Wine's internal imports look like what programs use.
 """
 import os
 import struct
@@ -25,10 +27,15 @@ def cstr(d, off):
     return d[off:e].decode('latin-1') if e > off else None
 
 
+def is_wine_dll(d):
+    stub = d[0x40:0x80]
+    return b'Wine builtin DLL' in stub or b'Wine placeholder DLL' in stub
+
+
 def imports(path):
     with open(path, 'rb') as f:
         d = f.read()
-    if len(d) < 0x40 or d[:2] != b'MZ':
+    if len(d) < 0x40 or d[:2] != b'MZ' or is_wine_dll(d):
         return
     pe = struct.unpack_from('<I', d, 0x3C)[0]
     if pe + 0x18 > len(d) or d[pe:pe + 4] != b'PE\0\0':
@@ -91,6 +98,7 @@ def imports(path):
 def main():
     count = {}
     seen = set()
+    counted = 0
     for root in sys.argv[1:]:
         for dp, _, files in os.walk(root):
             for fn in files:
@@ -104,13 +112,14 @@ def main():
                         continue
                     seen.add(key)
                     imps = set(imports(p))
-                    if any('!__wine_' in i or '!wine_' in i for i in imps):
-                        continue                          # Wine's own builtin PE DLLs (prefixes)
+                    if not imps or any('!__wine_' in i or '!wine_' in i for i in imps):
+                        continue                          # not PE, no imports, or Wine's own DLLs (prefixes)
+                    counted += 1
                     for imp in imps:
                         count[imp] = count.get(imp, 0) + 1
                 except (OSError, struct.error):
                     continue
-    print('# %d PE files' % len(seen), file=sys.stderr)
+    print('# %d PE files with imports (%d files looked at)' % (counted, len(seen)), file=sys.stderr)
     for k, v in sorted(count.items(), key=lambda kv: (-kv[1], kv[0])):
         print('%d\t%s' % (v, k))
 
