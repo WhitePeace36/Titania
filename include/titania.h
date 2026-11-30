@@ -334,6 +334,8 @@ typedef struct tt_thread {
     bool background;                /* THREAD_MODE_BACKGROUND_BEGIN */
     bool counted;                   /* keeps the process alive (process.cpp live_threads): program threads, not Titania's own */
     DWORD_PTR affinity;             /* SetThreadAffinityMask, 0: the process mask */
+    uint64_t cpu_sets;              /* SetThreadSelectedCpuSets as logical CPU indexes, 0: the process default (soft) */
+    bool affinity_applied;          /* Titania set its Linux affinity (process.cpp apply_thread); else it is left alone */
     struct tt_object *handle_obj;   /* thread object (waitable) */
     DWORD (WINAPI *start)(void *);
     void *arg;
@@ -644,6 +646,9 @@ struct tt_inherit_entry {
     uint64_t a __attribute__((aligned(8))), b;   /* mapping: size, protection; process: pid (8-aligned: 32- and 64-bit processes share it) */
     uint32_t path_off, pad;                   /* file: UTF-8 unix path (0: none); pad: granted access (0: unrestricted) */
 };
+int tt_topo_cpu_id(int index);   /* logical CPU index (Windows view) -> Linux CPU id, -1: none */
+extern uint64_t tt_proc_cpu_sets;   /* SetProcessDefaultCpuSets as logical indexes, 0: none (process.cpp) */
+void tt_thread_apply_affinity(tt_thread *t);   /* priority + hard affinity narrowed by the CPU sets */
 int tt_ncpus(void);   /* CPUs the process may run on (affinity mask; PROTON_CPU_TOPOLOGY narrows it) */
 extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */
 void tt_spawn_child_init(void);         /* main(): pick up the shared page */

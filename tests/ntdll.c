@@ -86,6 +86,80 @@ static DWORD WINAPI alert_thread(void *arg)
     alert_result = pWaitAlert(NULL, NULL);   /* until the main thread alerts it */
     return 0;
 }
+/* ---- the Linux affinity Titania leaves alone (src/process.cpp apply_thread) ----
+ * raw Linux syscalls from the program (Titania does not intercept them): what taskset/gamemode would do */
+typedef struct { unsigned long long w[16]; } linux_cpus;   /* 1024 CPUs */
+static long long raw_sys3(long long n, long long a, long long b, long long c)
+{
+    long long r;
+#ifdef _WIN64
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+#else
+    long r32;
+    __asm__ volatile("int $0x80" : "=a"(r32) : "a"((long)n), "b"((long)a), "c"((long)b), "d"((long)c) : "memory");
+    r = r32;
+#endif
+    return r;
+}
+static int linux_getaff(linux_cpus *s) { memset(s, 0, sizeof *s); return raw_sys3(sizeof(void *) == 8 ? 204 : 242, 0, sizeof *s, (long long)(ULONG_PTR)s) > 0; }
+static int linux_setaff(const linux_cpus *s) { return raw_sys3(sizeof(void *) == 8 ? 203 : 241, 0, sizeof *s, (long long)(ULONG_PTR)s) == 0; }
+static int linux_nth_cpu(const linux_cpus *s, int n) { for (int c = 0; c < 1024; c++) if (s->w[c / 64] >> (c % 64) & 1 && n-- == 0) return c; return -1; }
+static int linux_count(const linux_cpus *s) { int n = 0; for (int i = 0; i < 16; i++) n += __builtin_popcountll(s->w[i]); return n; }
+static linux_cpus aff_init;
+static DWORD aff_nproc;
+static BOOL (WINAPI *aff_set_sets)(HANDLE, const ULONG *, ULONG);
+static DWORD WINAPI aff_child(void *p)
+{
+    linux_cpus c; *(int *)p = linux_getaff(&c) && !memcmp(&c, &aff_init, sizeof c);
+    return 0;
+}
+static DWORD WINAPI aff_thread(void *p)
+{
+    (void)p;
+    linux_cpus c, one; memset(&one, 0, sizeof one);
+    CHECK(linux_getaff(&c) && !memcmp(&c, &aff_init, sizeof c));
+    int x = linux_nth_cpu(&aff_init, 1), y = linux_nth_cpu(&aff_init, 2);
+    /* bug: every SetThreadPriority reset an affinity set from outside (taskset -p, gamemode) to all CPUs */
+    one.w[x / 64] = 1ull << (x % 64);
+    CHECK(linux_setaff(&one));
+    CHECK(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL));
+    CHECK(linux_getaff(&c) && !memcmp(&c, &one, sizeof c));
+    /* a Windows mask pins it (logical processor 2 = the third CPU of the process) */
+    CHECK(SetThreadAffinityMask(GetCurrentThread(), 4) != 0);
+    memset(&one, 0, sizeof one); one.w[y / 64] = 1ull << (y % 64);
+    CHECK(linux_getaff(&c) && !memcmp(&c, &one, sizeof c));
+    /* bug: the system count followed the calling thread's affinity: a pinned thread saw 1 processor and could not
+     * select the CPU sets of the others */
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    CHECK(si.dwNumberOfProcessors == aff_nproc);
+    ULONG last = 0x100 + aff_nproc - 1;
+    CHECK(aff_set_sets(GetCurrentThread(), &last, 1));
+    CHECK(linux_getaff(&c) && !memcmp(&c, &one, sizeof c));   /* disjoint from the hard mask: ignored */
+    CHECK(aff_set_sets(GetCurrentThread(), NULL, 0));
+    /* bug: a thread created by a pinned thread stayed on its creator's CPUs */
+    int child_ok = 0; HANDLE ch = CreateThread(NULL, 0, aff_child, &child_ok, 0, NULL);
+    CHECK(ch && WaitForSingleObject(ch, 5000) == WAIT_OBJECT_0 && child_ok); CloseHandle(ch);
+    /* back to the process mask: the whole startup set again */
+    DWORD_PTR pm, sm; CHECK(GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm));
+    CHECK(SetThreadAffinityMask(GetCurrentThread(), pm) == 4);
+    CHECK(linux_getaff(&c) && !memcmp(&c, &aff_init, sizeof c));
+    /* and then it is the outside's again */
+    memset(&one, 0, sizeof one); one.w[x / 64] = 1ull << (x % 64);
+    CHECK(linux_setaff(&one));
+    CHECK(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST));
+    CHECK(linux_getaff(&c) && !memcmp(&c, &one, sizeof c));
+    return 0;
+}
+static void test_external_affinity(void)
+{
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    aff_set_sets = (void *)GetProcAddress(k, "SetThreadSelectedCpuSets");
+    SYSTEM_INFO si; GetSystemInfo(&si); aff_nproc = si.dwNumberOfProcessors;
+    if (!linux_getaff(&aff_init) || linux_count(&aff_init) < 3 || aff_nproc < 3 || !aff_set_sets) { printf("external affinity: skipped (needs 3 CPUs)\n"); return; }
+    HANDLE t = CreateThread(NULL, 0, aff_thread, NULL, 0, NULL);
+    CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); CloseHandle(t);
+}
+
 /* ---- system information classes, CPU sets (src/ntdll_sysinfo.cpp) ---- */
 static void test_sysinfo(void)
 {
@@ -249,6 +323,28 @@ static void test_sysinfo(void)
     CHECK(pSetProcessDefaultCpuSets(GetCurrentProcess(), NULL, 0));
     CHECK(pGetProcessDefaultCpuSets(GetCurrentProcess(), ids, 4, &req) && req == 0);
     CHECK(!pSetProcessDefaultCpuSets(GetCurrentProcess(), NULL, 2) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* bug: CPU sets replaced the thread's hard affinity (SetThreadAffinityMask) and could move it to CPUs
+     * outside it; they only narrow it, and a selection disjoint from it is ignored */
+    if (si.dwNumberOfProcessors >= 3) {
+        DWORD_PTR hard = 6, prev;   /* CPUs 1 and 2 */
+        ULONG sel[2] = { 0x100, 0x101 }, cpu0 = 0x100;
+        prev = SetThreadAffinityMask(GetCurrentThread(), hard);
+        CHECK(prev != 0);
+        CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), sel, 2));   /* {0,1} & {1,2} = {1} */
+        for (int i = 0; i < 20; i++) { Sleep(1); CHECK(GetCurrentProcessorNumber() == 1); }
+        CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), &cpu0, 1));   /* {0}: disjoint, the hard mask wins */
+        for (int i = 0; i < 20; i++) { Sleep(1); DWORD c = GetCurrentProcessorNumber(); CHECK(c == 1 || c == 2); }
+        CHECK(pSetProcessDefaultCpuSets(GetCurrentProcess(), &cpu0, 1));   /* the process default does not widen it either */
+        CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), NULL, 0));
+        for (int i = 0; i < 20; i++) { Sleep(1); DWORD c = GetCurrentProcessorNumber(); CHECK(c == 1 || c == 2); }
+        CHECK(pSetProcessDefaultCpuSets(GetCurrentProcess(), NULL, 0));
+        CHECK(SetThreadAffinityMask(GetCurrentThread(), prev) == hard);   /* the hard mask was kept as set */
+        /* without a hard mask a selection applies */
+        CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), &cpu0, 1));
+        for (int i = 0; i < 10; i++) { Sleep(1); CHECK(GetCurrentProcessorNumber() == 0); }
+        CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), NULL, 0));
+    }
 
     /* NtPowerInformation (= CallNtPowerInformation): ProcessorInformation per CPU */
     CHECK(pNtPowerInformation(11, NULL, 0, buf, 4) == (NTSTATUS)0xC0000023);
@@ -877,6 +973,7 @@ int main(void)
 
     test_sync_objects();
     test_sysinfo();
+    test_external_affinity();
     test_sections();
 
     if (!fails) printf("NTDLL OK\n");

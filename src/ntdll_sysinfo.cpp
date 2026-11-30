@@ -31,7 +31,6 @@
 
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out);
-int tt_topo_cpu_id(int index);
 
 namespace {
 
@@ -378,15 +377,6 @@ bool sets_mask(const ULONG *ids, ULONG n, uint64_t *mask)
     }
     return true;
 }
-/* a thread runs where its selection (or else the process default) allows; no selection: everywhere */
-void apply_sets(pid_t tid, uint64_t mask)
-{
-    cpu_set_t cs; CPU_ZERO(&cs);
-    int cpus = tt_ncpus();
-    for (int i = 0; i < cpus && i < 64; i++)
-        if (!mask || (mask >> i & 1)) { int c = tt_topo_cpu_id(i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs); }
-    sched_setaffinity(tid, sizeof cs, &cs);
-}
 tt_thread *thread_of_handle(HANDLE h, tt::Ref &ref)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
@@ -424,9 +414,10 @@ static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids,
     if (!sets_mask(ids, count, &mask)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(cpuset_lock);
     process_sets.assign(ids, ids + count);
+    __atomic_store_n(&tt_proc_cpu_sets, mask, __ATOMIC_RELAXED);
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
-        if (!t->finished && t->tid && !thread_sets.count(t->tid)) apply_sets(t->tid, mask);
+        if (!t->finished && !t->cpu_sets) tt_thread_apply_affinity(t);
     pthread_mutex_unlock(&tt_threads_lock);
     return TRUE;
 }
@@ -449,11 +440,9 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
     tt::ScopedLock l(cpuset_lock);
     if (t->finished) return TRUE;
     if (count) thread_sets[t->tid].assign(ids, ids + count);
-    else {   /* back to the process default */
-        thread_sets.erase(t->tid);
-        sets_mask(process_sets.data(), (ULONG)process_sets.size(), &mask);
-    }
-    apply_sets(t->tid, mask);
+    else thread_sets.erase(t->tid);   /* back to the process default */
+    __atomic_store_n(&t->cpu_sets, mask, __ATOMIC_RELAXED);
+    tt_thread_apply_affinity(t);
     return TRUE;
 }
 static WINAPI BOOL tt_GetThreadSelectedCpuSets(HANDLE thread, ULONG *ids, ULONG count, ULONG *required)

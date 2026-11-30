@@ -820,12 +820,10 @@ typedef struct {
     WORD wProcessorArchitecture, wReserved; DWORD dwPageSize; void *lpMinimumApplicationAddress, *lpMaximumApplicationAddress;
     DWORD_PTR dwActiveProcessorMask; DWORD dwNumberOfProcessors, dwProcessorType, dwAllocationGranularity; WORD wProcessorLevel, wProcessorRevision;
 } SYSTEM_INFO;
-int tt_ncpus(void)
-{
-    cpu_set_t s;
-    if (!sched_getaffinity(0, sizeof s, &s)) { int n = CPU_COUNT(&s); if (n > 0) return n; }
-    return get_nprocs();
-}
+/* the logical processors Windows reports: the topology fixed at process start (tt_affinity_snapshot), never
+ * the calling thread's current affinity (SetThreadAffinityMask and CPU sets narrow that) */
+static int topo_count(void);
+int tt_ncpus(void) { return topo_count(); }
 /* highest user address: x64 0x7FFFFFFEFFFF; x86 as under WOW64: 0xFFFEFFFF for large-address-aware
  * executables, else 0x7FFEFFFF */
 uintptr_t tt_max_app_address(void)
@@ -1024,16 +1022,39 @@ static std::vector<int> parse_cpulist(const char *s)
     }
     return r;
 }
+/* the process' affinity when it started (after PROTON_CPU_TOPOLOGY): what a thread without a Windows
+ * affinity runs on, all of it (also CPUs past the 64 (32-bit: 32) a Windows processor group shows) */
+static cpu_set_t startup_aff;
+static int startup_aff_ok;
+static topo *topo_cur;
+static topo *topo_build(void);
+void tt_affinity_snapshot(void)   /* main(), single-threaded, once the process affinity is final */
+{
+    if (sched_getaffinity(0, sizeof startup_aff, &startup_aff) || !CPU_COUNT(&startup_aff)) return;
+    __atomic_store_n(&startup_aff_ok, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&topo_cur, topo_build(), __ATOMIC_RELEASE);   /* a topology from before (environment setup) is left alone */
+}
+const cpu_set_t *tt_startup_affinity(void) { return __atomic_load_n(&startup_aff_ok, __ATOMIC_ACQUIRE) ? &startup_aff : nullptr; }
 static const topo &get_topo(void)
 {
-    static topo *t;
-    if (__atomic_load_n(&t, __ATOMIC_ACQUIRE)) return *t;
+    if (topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return *t;
+    topo *nt = topo_build(), *expected = NULL;
+    if (!__atomic_compare_exchange_n(&topo_cur, &expected, nt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nt; return *expected; }
+    return *nt;
+}
+static int topo_count(void) { return get_topo().n; }
+static topo *topo_build(void)
+{
     topo *nt = new topo();
     char buf[1024];
     std::vector<int> ids;
     if (read_str_file("/sys/devices/system/cpu/online", buf, sizeof buf)) ids = parse_cpulist(buf);
     if (ids.empty()) for (int i = 0; i < get_nprocs(); i++) ids.push_back(i);
-    { cpu_set_t aff; if (!sched_getaffinity(0, sizeof aff, &aff)) { std::vector<int> k; for (int c : ids) if (c < CPU_SETSIZE && CPU_ISSET(c, &aff)) k.push_back(c); if (!k.empty()) ids.swap(k); } }
+    {
+        cpu_set_t aff; const cpu_set_t *a = tt_startup_affinity();
+        if (!a && !sched_getaffinity(0, sizeof aff, &aff)) a = &aff;
+        if (a) { std::vector<int> k; for (int c : ids) if (c < CPU_SETSIZE && CPU_ISSET(c, a)) k.push_back(c); if (!k.empty()) ids.swap(k); }
+    }
     if (ids.size() > 8 * sizeof(ULONG_PTR)) ids.resize(8 * sizeof(ULONG_PTR));
     nt->n = (int)ids.size();
     nt->ids = ids;
@@ -1092,9 +1113,7 @@ static const topo &get_topo(void)
     }
     uint64_t all = nt->n >= 64 ? ~0ull : bit(nt->n) - 1;
     if (nt->nodes.empty()) nt->nodes.push_back(all);
-    topo *expected = NULL;
-    if (!__atomic_compare_exchange_n(&t, &expected, nt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) delete nt;
-    return *t;
+    return nt;
 }
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: { ULONG_PTR mask; DWORD relationship; union (16 bytes, 8-aligned) } */
 static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)

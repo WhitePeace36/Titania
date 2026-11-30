@@ -713,6 +713,8 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     (void)sa;
     tt_thread *t = thread_alloc();
     t->start = start; t->arg = arg;
+    /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
+    if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
     t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
     t->resume_futex = t->suspended ? 0 : 1;
     tt_object *o = tt_thread_object_new(t);
@@ -960,19 +962,36 @@ static int thread_nice(const tt_thread *t)
     int n = class_nice(prio_class) - 2 * t->priority;
     return n < -20 ? -20 : n > 19 ? 19 : n;
 }
+/* CPU sets (SetProcessDefaultCpuSets as logical indexes, 0: none; ntdll_sysinfo.cpp) are soft: they narrow the
+ * hard affinity (thread mask within the process mask) but never widen it, and when they share no CPU with it
+ * the hard affinity wins, as on Windows */
+uint64_t tt_proc_cpu_sets;
 static void apply_thread(tt_thread *t)
 {
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (!tid) return;                                                         /* applied when it starts (thread_trampoline) */
     setpriority(PRIO_PROCESS, (id_t)tid, thread_nice(t));
     tt_kuser_follow_nice(tid);                                                /* the KUSER updater must not fall behind it */
-    DWORD_PTR m = t->affinity ? t->affinity & process_mask() : (proc_affinity ? proc_affinity : 0);
-    if (m) {
+    /* the Linux affinity is Titania's only while a Windows mask or CPU set narrows the thread: otherwise it is
+     * left alone (taskset, gamemode pinning), and a thread Titania pinned goes back to the whole startup set
+     * (including CPUs beyond the 64 / 32 a processor group shows), not to the CPUs the mask can name */
+    uint64_t sys = system_mask();
+    uint64_t m = t->affinity ? t->affinity & process_mask() : process_mask();
+    uint64_t soft = __atomic_load_n(&t->cpu_sets, __ATOMIC_RELAXED);
+    if (!soft) soft = __atomic_load_n(&tt_proc_cpu_sets, __ATOMIC_RELAXED);
+    if (m & soft) m &= soft;
+    if (m && m != sys) {
         cpu_set_t set; CPU_ZERO(&set);
-        for (unsigned i = 0; i < 8 * sizeof m; i++) if (m >> i & 1) CPU_SET(i, &set);
-        sched_setaffinity(tid, sizeof set, &set);
+        for (unsigned i = 0; i < 64; i++)
+            if (m >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set); }
+        if (CPU_COUNT(&set) && !sched_setaffinity(tid, sizeof set, &set)) __atomic_store_n(&t->affinity_applied, true, __ATOMIC_RELAXED);
+    } else if (__atomic_load_n(&t->affinity_applied, __ATOMIC_RELAXED)) {
+        extern const cpu_set_t *tt_startup_affinity(void);
+        if (const cpu_set_t *all = tt_startup_affinity()) sched_setaffinity(tid, sizeof *all, all);
+        __atomic_store_n(&t->affinity_applied, false, __ATOMIC_RELAXED);
     }
 }
+void tt_thread_apply_affinity(tt_thread *t) { apply_thread(t); }
 static tt_thread *thread_of(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
@@ -985,7 +1004,7 @@ static bool is_current_process(HANDLE h)
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     return o && ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h) == (DWORD)getpid();
 }
-static void apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->background || prio_class != 0x20 || proc_affinity || proc_background) apply_thread(t); }
+static void apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->cpu_sets || t->affinity_applied || t->background || prio_class != 0x20 || proc_affinity || proc_background || tt_proc_cpu_sets) apply_thread(t); }
 static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 {
     tt_thread *t = thread_of(h);
@@ -1589,6 +1608,11 @@ int main(int argc, char **argv)
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     tt_init_environment(argc - ai, argv + ai, exe_path);
     { extern void tt_proton_process_init(void); tt_proton_process_init(); }
+    {   /* the process affinity is final now (PROTON_CPU_TOPOLOGY): the CPUs Windows reports, what an unpinned thread runs on */
+        extern void tt_affinity_snapshot(void); tt_affinity_snapshot();
+        char n[16]; snprintf(n, sizeof n, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", n);
+        *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
+    }
     pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 16u << 20);
     pthread_t th;
