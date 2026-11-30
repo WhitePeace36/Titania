@@ -433,8 +433,12 @@ static WINAPI BOOL tt_PlaySoundA(LPCSTR name, HMODULE mod, DWORD flags)
     free(w);
     return r;
 }
-static WINAPI BOOL tt_sndPlaySoundW(LPCWSTR name, UINT flags) { return playsound_w() ? playsound_w()(name, nullptr, flags & 0xFF) : FALSE; }
-static WINAPI BOOL tt_sndPlaySoundA(LPCSTR name, UINT flags) { return tt_PlaySoundA(name, nullptr, flags & 0xFF); }
+/* the PlaySound flags sndPlaySound passes on (Wine's winmm): SND_ALIAS_ID, SND_FILENAME and SND_RESOURCE
+ * too. Bug: "& 0xFF" dropped SND_ALIAS_ID, so sndPlaySound(SND_ALIAS_SYSTEMASTERISK, SND_ALIAS_ID)
+ * read the integer id as a string and crashed */
+#define SND_KEEP_ (0x00040004u /* RESOURCE */ | 0x00110000u /* ALIAS_ID */ | 0x00020000u /* FILENAME */ | 0x1u | 0x8u | 0x4u | 0x2u | 0x10u)
+static WINAPI BOOL tt_sndPlaySoundW(LPCWSTR name, UINT flags) { return playsound_w() ? playsound_w()(name, nullptr, flags & SND_KEEP_) : FALSE; }
+static WINAPI BOOL tt_sndPlaySoundA(LPCSTR name, UINT flags) { return tt_PlaySoundA(name, nullptr, flags & SND_KEEP_); }
 
 /* ------------------------------------------------------------------ GetClassLong(Ptr) A/W */
 

@@ -1076,6 +1076,7 @@ bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, std::vector<BYTE> &
         }
         return false;
     }
+    if ((ULONG_PTR)name < 0x10000) return false;   /* an id without SND_ALIAS_ID/SND_RESOURCE names nothing (it crashed) */
     if (flags & SND_ALIAS) return read_alias(name, out);
     if (flags & SND_FILENAME) return read_file(name, out);
     return read_alias(name, out) || read_file(name, out);   /* neither: an alias, else a file name */

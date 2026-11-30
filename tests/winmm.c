@@ -172,8 +172,11 @@ static float play_peak(const WAVEFORMATEX *wf, const void *data, DWORD bytes)
         waveOutSetVolume(h, 0xFFFFFFFF);   /* earlier tests turned the session down */
         waveOutPrepareHeader(h, &hdr, sizeof hdr);
         waveOutWrite(h, &hdr, sizeof hdr);
-        Sleep(250);
-        IAudioMeterInformation_GetPeakValue(m, &peak);
+        for (int i = 0; i < 30; i++) {   /* the highest peak over 600 ms (a loaded machine may meter a gap) */
+            float v = 0;
+            Sleep(20);
+            if (IAudioMeterInformation_GetPeakValue(m, &v) == S_OK && v > peak) peak = v;
+        }
         waveOutReset(h);
         waveOutUnprepareHeader(h, &hdr, sizeof hdr);
         waveOutClose(h);
@@ -351,6 +354,10 @@ int main(void)
         CHECK(PlaySoundA("TONE", GetModuleHandleW(NULL), SND_RESOURCE | SND_SYNC | SND_NODEFAULT) && GetTickCount() - t0 >= 200);
         t0 = GetTickCount();
         CHECK(sndPlaySoundW(L"winmm_tone.wav", SND_SYNC | SND_NODEFAULT) && GetTickCount() - t0 >= 200);
+        /* bug: sndPlaySound dropped SND_ALIAS_ID and read the id as a string (a crash; Wine's wave.c) */
+        CHECK(!sndPlaySoundA((LPCSTR)SND_ALIAS_SYSTEMASTERISK, SND_ALIAS_ID | SND_SYNC | SND_NODEFAULT));
+        CHECK(!sndPlaySoundW((LPCWSTR)SND_ALIAS_SYSTEMASTERISK, SND_ALIAS_ID | SND_SYNC | SND_NODEFAULT));
+        CHECK(!PlaySoundW((LPCWSTR)(ULONG_PTR)0x1234, NULL, SND_ALIAS | SND_NODEFAULT));   /* an id without SND_ALIAS_ID */
 
         static BYTE wav[8192]; DWORD got = 0;
         HANDLE f = CreateFileW(L"winmm_tone.wav", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
