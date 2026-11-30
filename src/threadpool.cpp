@@ -301,35 +301,37 @@ static WINAPI void tt_WaitForThreadpoolWorkCallbacks(item_owner *w, BOOL cancel)
 /* asynchronous, as on Windows (bug: it waited for the outstanding callbacks): queued callbacks still
  * run, the object goes after the last one */
 static WINAPI void tt_CloseThreadpoolWork(item_owner *w) { if (w) close_async(w); }
+/* TrySubmitThreadpoolCallback and QueueUserWorkItem share one owner each; the callback travels with
+ * the job. Set up before main (bug: a lazy init stored the "initialised" flag before the run pointer,
+ * so a second thread's first call could queue a job whose worker called a null pointer) */
+struct simple_pair { void *fn; void *ctx; };
+typedef DWORD (WINAPI *LPTHREAD_START)(void *);
+static void run_simple(item_owner *, instance *in, void *arg)
+{
+    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; free(q); f(in, c);
+}
+static void run_legacy(item_owner *, instance *, void *arg)
+{
+    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx; free(q); f(c);
+}
+static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; return o; }
+static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = make_simple_owner(run_legacy);
 static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     (void)env;
-    /* one shared owner for all simple callbacks; the callback pointer travels with the job */
-    struct pair { TP_SIMPLE_CALLBACK cb; void *ctx; };
-    pair *p = (pair *)malloc(sizeof *p); p->cb = cb; p->ctx = ctx;
-    static item_owner trampoline_owner;
-    static bool tinit;
-    if (!tinit) {
-        tinit = true; trampoline_owner.kind = 'S';
-        trampoline_owner.run = [](item_owner *, instance *in, void *arg) { pair *q = (pair *)arg; TP_SIMPLE_CALLBACK f = q->cb; void *c = q->ctx; free(q); f(in, c); };
-    }
-    submit(&trampoline_owner, p);
+    simple_pair *p = (simple_pair *)malloc(sizeof *p); p->fn = (void *)cb; p->ctx = ctx;
+    submit(&simple_owner, p);
     return TRUE;
 }
 
 /* legacy QueueUserWorkItem: DWORD WINAPI fn(void *) */
-typedef DWORD (WINAPI *LPTHREAD_START)(void *);
 static WINAPI BOOL tt_QueueUserWorkItem(LPTHREAD_START fn, void *ctx, ULONG flags)
 {
     (void)flags;
     if (!fn) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    struct pair { LPTHREAD_START fn; void *ctx; };
-    pair *p = (pair *)malloc(sizeof *p); p->fn = fn; p->ctx = ctx;
-    static item_owner owner;
-    static bool init;
-    if (!init) { init = true; owner.kind = 'S'; owner.run = [](item_owner *, instance *, void *arg) { pair *q = (pair *)arg; LPTHREAD_START f = q->fn; void *c = q->ctx; free(q); f(c); }; }
-    submit(&owner, p);
+    simple_pair *p = (simple_pair *)malloc(sizeof *p); p->fn = (void *)fn; p->ctx = ctx;
+    submit(&legacy_owner, p);
     return TRUE;
 }
 
