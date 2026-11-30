@@ -177,6 +177,33 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+    /* UCRT floating-point classification. Bug: _ldclass was missing, and Microsoft's msvcp140 divided
+     * by zero after the unimplemented-import stub returned 0 (MSVC's long double is a double) */
+    {
+        HMODULE u = LoadLibraryA("ucrtbase.dll");
+        short (__cdecl *dclass)(double) = (void *)GetProcAddress(u, "_dclass");
+        short (__cdecl *ldclass)(double) = (void *)GetProcAddress(u, "_ldclass");
+        short (__cdecl *fdclass)(float) = (void *)GetProcAddress(u, "_fdclass");
+        short (__cdecl *dtest)(const double *) = (void *)GetProcAddress(u, "_dtest");
+        short (__cdecl *ldtest)(const double *) = (void *)GetProcAddress(u, "_ldtest");
+        short (__cdecl *fdtest)(const float *) = (void *)GetProcAddress(u, "_fdtest");
+        int (__cdecl *dpcomp)(double, double) = (void *)GetProcAddress(u, "_dpcomp");
+        int (__cdecl *ldpcomp)(double, double) = (void *)GetProcAddress(u, "_ldpcomp");
+        int (__cdecl *fdpcomp)(float, float) = (void *)GetProcAddress(u, "_fdpcomp");
+        int (__cdecl *ldsign)(double) = (void *)GetProcAddress(u, "_ldsign");
+        CHECK(dclass && ldclass && fdclass && dtest && ldtest && fdtest && dpcomp && ldpcomp && fdpcomp && ldsign);
+        if (ldclass && dtest && ldtest && fdtest && dpcomp && ldpcomp && fdpcomp && ldsign) {
+            volatile double zero = 0.0, nan = zero / zero, inf = 1.0 / zero, one = 1.0, tiny = 1e-310;
+            double v[5] = { one, zero, inf, nan, tiny };
+            short want[5] = { -1 /* FP_NORMAL */, 0 /* FP_ZERO */, 1 /* FP_INFINITE */, 2 /* FP_NAN */, -2 /* FP_SUBNORMAL */ };
+            for (int i = 0; i < 5; i++) CHECK(ldclass(v[i]) == want[i] && dtest(&v[i]) == want[i] && ldtest(&v[i]) == want[i]);
+            float ff = 1e-40f, fn = (float)nan;
+            CHECK(fdtest(&ff) == -2 && fdtest(&fn) == 2 && fdclass(3.0f) == -1);
+            CHECK(dpcomp(1, 2) == 1 && dpcomp(2, 2) == 2 && dpcomp(3, 2) == 4 && ldpcomp(-inf, inf) == 1);
+            CHECK(dpcomp(nan, 1) == 0 && ldpcomp(1, nan) == 0 && fdpcomp(1.0f, 0.5f) == 4);   /* unordered */
+            CHECK(ldsign(-one) == 0x8000 && ldsign(one) == 0);
+        }
+    }
     if (!fails) printf("CRT OK\n");
     return fails;
 }
