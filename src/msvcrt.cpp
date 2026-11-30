@@ -363,7 +363,19 @@ static CDECL int tt_fclose(void *f)
     return r;
 }
 static CDECL void *tt_tmpfile(void) { return wrap_host(tmpfile()); }
-static CDECL int tt_remove(const char *p) { char *u = tt_win_to_unix(p); int r = remove(u); free(u); return r; }
+/* remove/_unlink delete files only (DeleteFile's rules): a directory or a read-only file is EACCES
+ * (bug: Linux's remove() deleted read-only files and empty directories) */
+static CDECL int tt_remove(const char *p)
+{
+    if (!p) { errno = EINVAL; return -1; }
+    char *u = tt_win_to_unix(p);
+    struct stat st;
+    int r;
+    if (u && !lstat(u, &st) && (S_ISDIR(st.st_mode) || (!S_ISLNK(st.st_mode) && !(st.st_mode & S_IWUSR)))) { errno = EACCES; r = -1; }
+    else r = unlink(u);
+    free(u);
+    return r;
+}
 static CDECL int tt__wremove(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = tt_remove(a); free(a); return r; }
 static CDECL int tt__unlink(const char *p) { return tt_remove(p); }
 static CDECL int tt_rename(const char *a, const char *b) { char *x = tt_win_to_unix(a), *y = tt_win_to_unix(b); int r = rename(x, y); free(x); free(y); return r; }

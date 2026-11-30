@@ -224,6 +224,29 @@ int main(int argc, char **argv) {
         if (f) ufc(f);
         DeleteFileA("crt_excl.tmp");
     }
+    /* remove/_wremove/_unlink follow DeleteFile: read-only files and directories are EACCES. Bug: Linux's
+     * remove() deleted a read-only file (Microsoft's msvcp140 _Unlink then reported success) */
+    {
+        HMODULE u = LoadLibraryA("ucrtbase.dll");
+        int (__cdecl *urem)(const char *) = (void *)GetProcAddress(u, "remove");
+        int (__cdecl *uwrem)(const wchar_t *) = (void *)GetProcAddress(u, "_wremove");
+        int (__cdecl *uwunl)(const wchar_t *) = (void *)GetProcAddress(u, "_wunlink");
+        int *(__cdecl *uerr)(void) = (void *)GetProcAddress(u, "_errno");
+        CloseHandle(CreateFileA("crt_ro.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+        SetFileAttributesA("crt_ro.tmp", FILE_ATTRIBUTE_READONLY);
+        *uerr() = 0;
+        CHECK(uwrem(L"crt_ro.tmp") == -1 && *uerr() == 13 /* EACCES */ && GetFileAttributesA("crt_ro.tmp") != INVALID_FILE_ATTRIBUTES);
+        *uerr() = 0;
+        CHECK(uwunl(L"crt_ro.tmp") == -1 && *uerr() == 13);
+        SetFileAttributesA("crt_ro.tmp", FILE_ATTRIBUTE_NORMAL);
+        CHECK(urem("crt_ro.tmp") == 0 && GetFileAttributesA("crt_ro.tmp") == INVALID_FILE_ATTRIBUTES);
+        *uerr() = 0;
+        CHECK(urem("crt_ro.tmp") == -1 && *uerr() == 2 /* ENOENT */);
+        CreateDirectoryA("crt_rmdir.tmp", NULL);
+        *uerr() = 0;
+        CHECK(urem("crt_rmdir.tmp") == -1 && *uerr() == 13 && GetFileAttributesA("crt_rmdir.tmp") != INVALID_FILE_ATTRIBUTES);
+        RemoveDirectoryA("crt_rmdir.tmp");
+    }
     if (!fails) printf("CRT OK\n");
     return fails;
 }
