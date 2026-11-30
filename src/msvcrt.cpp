@@ -582,11 +582,6 @@ extern "C" void tt_crt_invalid_parameter(void) { tt__invalid_parameter(NULL, NUL
 static CDECL void tt__invalid_parameter_noinfo_noreturn(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); tt_log("CRT invalid parameter (noreturn)\n"); tt_exit_process(0xC0000409); }
 static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r) { (void)a; (void)b; (void)c; (void)l; (void)r; tt_exit_process(0xC0000409); }
 static CDECL int tt__crt_debugger_hook(int x) { return x; }
-static CDECL unsigned tt__controlfp(unsigned n, unsigned m) { (void)n; (void)m; return 0x9001F; }
-static CDECL int tt__controlfp_s(unsigned *c, unsigned n, unsigned m) { (void)n; (void)m; if (c) *c = 0x9001F; return 0; }
-static CDECL void tt__fpreset(void) {}
-static CDECL unsigned tt__clearfp(void) { return 0; }
-static CDECL unsigned tt__statusfp(void) { return 0; }
 static CDECL int tt__fpclass(double x) { switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return signbit(x) ? 4 : 0x200; case FP_ZERO: return signbit(x) ? 0x20 : 0x40; case FP_SUBNORMAL: return signbit(x) ? 0x10 : 0x80; default: return signbit(x) ? 8 : 0x100; } }
 static CDECL int tt__isnan(double x) { return isnan(x); }
 static CDECL int tt__finite(double x) { return isfinite(x); }
@@ -1416,7 +1411,7 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(_get_initial_narrow_environment), TT_X(_get_initial_wide_environment), TT_X(_set_fmode), TT_X(_get_fmode), TT_X(_set_new_mode),
     TT_X(_set_error_mode), TT_X(_set_abort_behavior), TT_X(_pipe), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp), TT_X(_wspawnvpe), TT_X(_spawnv),
     TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnlp), TT_X(_cwait), TT_X(_commit), TT_X(_chmod), TT_X(_wchmod), TT_X(_umask), TT_X(_set_invalid_parameter_handler), TT_X(_get_invalid_parameter_handler), TT_X(_invalid_parameter), TT_X(_invalid_parameter_noinfo), TT_X(_invalid_parameter_noinfo_noreturn),
-    TT_X(_invoke_watson), TT_X(_crt_debugger_hook), TT_X(_controlfp), TT_X(_controlfp_s), TT_X(_fpreset), TT_X(_clearfp), TT_X(_statusfp),
+    TT_X(_invoke_watson), TT_X(_crt_debugger_hook),
     TT_X(_fpclass), TT_X(_isnan), TT_X(_finite),
     TT_X(_onexit), TT_X(atexit), TT_X(_crt_atexit), TT_X(_crt_at_quick_exit), TT_X(_cexit), TT_X(_c_exit), TT_X(exit), TT_X(_exit),
     TT_X(quick_exit), TT_X(abort), TT_X(terminate), TT_X(_initialize_onexit_table), TT_X(_register_onexit_function),

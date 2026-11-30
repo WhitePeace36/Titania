@@ -599,7 +599,12 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
         g[REG_R8] = (greg_t)c->R8; g[REG_R9] = (greg_t)c->R9; g[REG_R10] = (greg_t)c->R10; g[REG_R11] = (greg_t)c->R11;
         g[REG_R12] = (greg_t)c->R12; g[REG_R13] = (greg_t)c->R13; g[REG_R14] = (greg_t)c->R14; g[REG_R15] = (greg_t)c->R15;
     }
-    if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT && uc->uc_mcontext.fpregs) memcpy(uc->uc_mcontext.fpregs, &c->FltSave, 512);
+    if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT && uc->uc_mcontext.fpregs) {
+        memcpy(uc->uc_mcontext.fpregs, &c->FltSave, 512);
+        /* CONTEXT::MxCsr is the one Windows loads (bug: a handler that changed it to mask the SSE exception
+         * it was handling resumed with the old MXCSR and trapped forever) */
+        uc->uc_mcontext.fpregs->mxcsr = c->MxCsr;
+    }
 }
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
 {

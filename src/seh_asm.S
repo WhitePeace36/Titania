@@ -75,8 +75,10 @@ tt_RtlCaptureContext:
     .globl tt_restore_context_asm
     .type tt_restore_context_asm, @function
 tt_restore_context_asm:
-    ldmxcsr 0x34(%rcx)
+    /* FltSave first: CONTEXT::MxCsr is the MXCSR that counts (an exception handler that masks the
+     * exception it handles changes that one; fxrstor afterwards undid it and the fault repeated forever) */
     fxrstor 0x100(%rcx)
+    ldmxcsr 0x34(%rcx)
     movq 0x98(%rcx), %r11
     subq $16, %r11
     movq 0x80(%rcx), %rax

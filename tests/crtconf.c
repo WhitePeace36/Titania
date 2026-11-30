@@ -5,6 +5,8 @@
  * to their checks. */
 #include <direct.h>
 #include <errno.h>
+#include <fenv.h>
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <winternl.h>
@@ -320,6 +322,99 @@ static void test_printf(void)
     set_of(0);
 }
 
+/* ---- the floating-point environment (bug: _controlfp/_statusfp/_clearfp/_fpreset were fakes that changed
+ * nothing and reported 0x9001F and a clear status; <fenv.h> was missing) ---- */
+static volatile double vzero = 0.0, vone = 1.0, vthree = 3.0;
+static int fpe_caught;
+static LONG CALLBACK on_fpe(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (c != STATUS_FLOAT_DIVIDE_BY_ZERO && c != STATUS_FLOAT_MULTIPLE_TRAPS) return EXCEPTION_CONTINUE_SEARCH;
+    fpe_caught = 1;
+    _clearfp();
+    _controlfp(_MCW_EM, _MCW_EM);
+#ifdef _WIN64
+    ep->ContextRecord->MxCsr = (ep->ContextRecord->MxCsr | 0x1f80) & ~0x3fu;   /* the one Windows loads */
+#else
+    /* the x87 state of the resumed code: mask and clear (FSAVE part and FXSAVE image) */
+    ep->ContextRecord->FloatSave.ControlWord |= 0x3f; ep->ContextRecord->FloatSave.StatusWord &= ~0xbfu;
+    *(WORD *)&ep->ContextRecord->ExtendedRegisters[0] |= 0x3f; *(WORD *)&ep->ContextRecord->ExtendedRegisters[2] &= ~0xbfu;
+    *(DWORD *)&ep->ContextRecord->ExtendedRegisters[24] = (*(DWORD *)&ep->ContextRecord->ExtendedRegisters[24] | 0x1f80) & ~0x3fu;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_fenv(void)
+{
+    /* the UCRT's <fenv.h> by name: mingw's header has its own inline versions */
+    HMODULE u = LoadLibraryA("ucrtbase.dll");
+    int (__cdecl *p_fegetround)(void) = (void *)GetProcAddress(u, "fegetround");
+    int (__cdecl *p_fesetround)(int) = (void *)GetProcAddress(u, "fesetround");
+    int (__cdecl *p_fetestexcept)(int) = (void *)GetProcAddress(u, "fetestexcept");
+    int (__cdecl *p_feclearexcept)(int) = (void *)GetProcAddress(u, "feclearexcept");
+    int (__cdecl *p_feraiseexcept)(int) = (void *)GetProcAddress(u, "feraiseexcept");
+    int (__cdecl *p_fegetenv)(void *) = (void *)GetProcAddress(u, "fegetenv");
+    int (__cdecl *p_fesetenv)(const void *) = (void *)GetProcAddress(u, "fesetenv");
+    void (__cdecl *p_fpreset)(void) = (void (__cdecl *)(void))crt("_fpreset");
+    CHECK(p_fegetround && p_fesetround && p_fetestexcept && p_feclearexcept && p_feraiseexcept && p_fegetenv && p_fesetenv);
+    enum { UFE_UPWARD = 0x200, UFE_DOWNWARD = 0x100, UFE_TOWARDZERO = 0x300, UFE_DIVBYZERO = 0x8, UFE_INVALID = 0x10 };
+    unsigned cw = _controlfp(0, 0), cur;
+    CHECK((cw & _MCW_EM) == (_MCW_EM & ~_EM_DENORMAL) || (cw & _MCW_EM) == _MCW_EM);
+    CHECK((cw & _MCW_RC) == _RC_NEAR);
+    /* rounding mode: really applied (0.1 rounds up to the nearest double, down when chopped) */
+    volatile double ten = 10.0, r = vone / ten, nearest = r;
+    CHECK((_controlfp(_RC_CHOP, _MCW_RC) & _MCW_RC) == _RC_CHOP && (_controlfp(0, 0) & _MCW_RC) == _RC_CHOP);
+    CHECK(p_fegetround() == UFE_TOWARDZERO);
+    r = vone / ten; CHECK(r < nearest);
+    CHECK(p_fesetround(UFE_DOWNWARD) == 0 && (_controlfp(0, 0) & _MCW_RC) == _RC_DOWN);
+    r = vone / ten; CHECK(r < nearest);
+    CHECK(p_fesetround(UFE_UPWARD) == 0); r = vone / ten; CHECK(r == nearest);
+    CHECK(p_fesetround(12345) != 0);
+    _controlfp(_RC_NEAR, _MCW_RC);
+    /* status flags */
+    _clearfp();
+    CHECK(_statusfp() == 0);
+    r = vone / vzero;
+    CHECK(_statusfp() & _SW_ZERODIVIDE);
+    CHECK(p_fetestexcept(UFE_DIVBYZERO) == UFE_DIVBYZERO);
+    CHECK(_clearfp() & _SW_ZERODIVIDE);
+    CHECK(_statusfp() == 0 && !p_fetestexcept(0x1f));
+    CHECK(p_feraiseexcept(UFE_INVALID) == 0 && p_fetestexcept(UFE_INVALID));
+    CHECK(p_feclearexcept(UFE_INVALID) == 0 && !p_fetestexcept(UFE_INVALID));
+    unsigned long env[2]; CHECK(p_fegetenv(env) == 0);
+    p_fesetround(UFE_DOWNWARD);
+    CHECK(p_fesetenv(env) == 0 && p_fegetround() == 0);
+    /* an unmasked exception traps as a STATUS_FLOAT_* exception; the handler masks it and resumes
+     * (bug: CONTEXT::MxCsr was overwritten by FltSave's on resume, so the fault repeated forever) */
+    void *h = AddVectoredExceptionHandler(1, on_fpe);
+    _clearfp();
+    _controlfp(_MCW_EM & ~_EM_ZERODIVIDE, _MCW_EM);
+    r = vone / vzero;
+    _controlfp(_MCW_EM, _MCW_EM);
+    RemoveVectoredExceptionHandler(h);
+    CHECK(fpe_caught);
+    _clearfp();
+    /* _controlfp_s: invalid mask bits */
+    errno = 0;
+    CHECK(_controlfp_s(&cur, 0, 0xf0000000) == EINVAL && errno == EINVAL);
+    CHECK(_controlfp_s(&cur, _RC_DOWN, _MCW_RC) == 0 && (cur & _MCW_RC) == _RC_DOWN);
+    CHECK(_controlfp_s(NULL, _RC_UP, _MCW_RC) == 0 && (_controlfp(0, 0) & _MCW_RC) == _RC_UP);   /* the word pointer is optional */
+    CHECK(_controlfp_s(&cur, 0, 0) == 0 && (cur & _MCW_RC) == _RC_UP);                          /* mask 0 only reads */
+    CHECK((_controlfp(_EM_DENORMAL, _EM_DENORMAL) & _EM_DENORMAL) == (_controlfp(0, 0) & _EM_DENORMAL));   /* _controlfp leaves it */
+    p_fpreset();
+    CHECK((_controlfp(0, 0) & _MCW_RC) == _RC_NEAR);
+#ifndef _WIN64
+    CHECK((_controlfp(0, 0) & _MCW_PC) == _PC_53);       /* a Windows thread's x87 precision */
+    _controlfp(_PC_24, _MCW_PC);
+    CHECK((_controlfp(0, 0) & _MCW_PC) == _PC_24);
+    unsigned short fcw; __asm__ __volatile__("fnstcw %0" : "=m"(fcw)); CHECK(((fcw >> 8) & 3) == 0);
+    _controlfp(_PC_53, _MCW_PC);
+    unsigned x87, sse;
+    CHECK(__control87_2(0, 0, &x87, &sse) && (x87 & _MCW_PC) == _PC_53 && (sse & _MCW_RC) == _RC_NEAR);
+#else
+    CHECK(_controlfp_s(&cur, _PC_24, _MCW_PC) == EINVAL);   /* no precision control on x64 */
+#endif
+}
+
 /* ---- paths and the environment: _makepath(_s), _searchenv(_s), _fullpath ---- */
 static void test_paths(void)
 {
@@ -397,6 +492,7 @@ int main(void)
     test_exports();
     test_time();
     test_printf();
+    test_fenv();
     test_stat();
     test_paths();
     test_misc();
