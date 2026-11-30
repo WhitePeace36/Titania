@@ -855,6 +855,14 @@ bool tt_window_take_update(tt_window *w, pixman_region32_t *out, bool *erase)
     pthread_mutex_unlock(&upd_lock);
     return pixman_region32_not_empty(out);
 }
+/* the update region may change (another thread invalidating) or go away (DestroyWindow) at any time:
+ * readers outside user32 get a copy made under upd_lock */
+void tt_window_copy_update(tt_window *w, pixman_region32_t *out)
+{
+    pthread_mutex_lock(&upd_lock);
+    if (w->update) pixman_region32_copy(out, w->update); else pixman_region32_clear(out);
+    pthread_mutex_unlock(&upd_lock);
+}
 static void client_origin(tt_window *w, LONG *x, LONG *y);
 /* screen rectangles of a window and of its client area */
 static RECT screen_window_rect(tt_window *w)

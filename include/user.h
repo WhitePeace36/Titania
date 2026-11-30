@@ -63,6 +63,7 @@ typedef struct tt_window {
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
 bool tt_window_take_update(tt_window *w, pixman_region32_t *client_rgn, bool *erase);   /* BeginPaint: the update region, now validated */
+void tt_window_copy_update(tt_window *w, pixman_region32_t *client_rgn);   /* GetDCEx(DCX_INTERSECTUPDATE): a copy, taken under the update lock */
 void tt_window_visible_region(tt_window *w, bool whole, bool clip_children, bool clip_siblings, pixman_region32_t *out);   /* surface pixels */
 /* gdi32 helpers for user32: a region handle's contents (device units); presentation batches */
 bool tt_gdi_region_get(HANDLE rgn, pixman_region32_t *out);

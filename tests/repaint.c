@@ -326,6 +326,56 @@ static void test_update_region(void)
     DestroyWindow(top);
 }
 
+/* ---- the update region read by another thread: GetDCEx(DCX_INTERSECTUPDATE) on one thread while the
+ * window's own thread invalidates, validates and destroys it. Bug: the DC clip copied the window's update
+ * region without user32's lock, racing with InvalidateRect growing it (pixman reallocates the rectangles)
+ * and with DestroyWindow freeing it: a use after free that crashed or clipped to garbage. */
+static volatile HWND race_win;
+static volatile LONG race_stop, race_bad, race_dcs;
+static DWORD WINAPI update_reader(void *arg)
+{
+    (void)arg;
+    while (!race_stop) {
+        HWND h = race_win;
+        if (!h) continue;
+        HDC dc = GetDCEx(h, NULL, DCX_INTERSECTUPDATE | DCX_CACHE);
+        if (!dc) continue;
+        RECT b;
+        int k = GetClipBox(dc, &b);
+        /* the clip is the update region inside the 300x200 client area, or empty */
+        if (k == ERROR || (k != NULLREGION && (b.left < 0 || b.top < 0 || b.right > 300 || b.bottom > 200))) InterlockedIncrement(&race_bad);
+        ReleaseDC(h, dc);
+        InterlockedIncrement(&race_dcs);
+    }
+    return 0;
+}
+static void test_update_region_race(void)
+{
+    race_stop = race_bad = race_dcs = 0; race_win = NULL;
+    HANDLE t[2];
+    for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, update_reader, NULL, 0, NULL);
+    DWORD end = GetTickCount() + 1500;
+    int rounds = 0;
+    while ((LONG)(GetTickCount() - end) < 0) {
+        HWND h = region_win(WS_POPUP, NULL, RGB(0, 0, 0xFF), 0, 0, 300, 200);
+        race_win = h;
+        for (int k = 0; k < 4; k++) {
+            /* many disjoint rectangles: the region's rectangle array grows (and moves) on every union */
+            for (int y = 0; y < 200; y += 4) for (int x = (y / 4) & 1; x < 300; x += 12) { RECT r = { x, y, x + 3, y + 2 }; InvalidateRect(h, &r, FALSE); }
+            ValidateRect(h, NULL);
+        }
+        for (int y = 0; y < 200; y += 4) { RECT r = { y, y, y + 2, y + 3 }; InvalidateRect(h, &r, FALSE); }
+        DestroyWindow(h);   /* frees the update region while the readers may be copying it */
+        rounds++;
+    }
+    race_win = NULL; race_stop = 1;
+    WaitForMultipleObjects(2, t, TRUE, 5000);
+    CloseHandle(t[0]); CloseHandle(t[1]);
+    CHECK(race_bad == 0);
+    if (rounds < 5 || race_dcs < 20) printf("race: %d rounds, %ld DCs\n", rounds, (long)race_dcs);
+    CHECK(rounds >= 5 && race_dcs >= 20);   /* the race was run (Wayland windows are slower to make) */
+}
+
 /* ---- presentation: only finished frames reach the screen. The launcher's pattern: a dialog without
  * WS_CLIPCHILDREN whose WM_ERASEBKGND paints red, a child painted green over it, and on every
  * progress step RedrawWindow(dialog, rect over the child, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN
@@ -505,6 +555,7 @@ int main(int argc, char **argv)
     test_key_focus();
     test_held_buffers();
     test_update_region();
+    test_update_region_race();
     test_finished_frames();
     test_move();
     if (!fails) printf("REPAINT OK\n");

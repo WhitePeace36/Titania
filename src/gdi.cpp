@@ -1727,7 +1727,7 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     } else tt_window_visible_region(w, dc->whole_window, flags & DCX_CLIPCHILDREN_, flags & DCX_CLIPSIBLINGS_, dc->visrgn);
     if ((flags & DCX_INTERSECTUPDATE_) && !dc->whole_window) {   /* the update region (client coordinates) */
         pixman_region32_t u; pixman_region32_init(&u);
-        if (w->update) pixman_region32_copy(&u, w->update);
+        tt_window_copy_update(w, &u);   /* not w->update itself: user32 changes and frees it under its lock */
         pixman_region32_translate(&u, dc->origin.x, dc->origin.y);
         pixman_region32_intersect(dc->visrgn, dc->visrgn, &u);
         pixman_region32_fini(&u);
