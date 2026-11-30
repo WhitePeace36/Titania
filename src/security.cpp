@@ -10,6 +10,7 @@
 #include "titania.h"
 #include <string>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <vector>
 #include "com.h"
 #include <ctype.h>
@@ -927,8 +928,6 @@ static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWOR
     return TRUE;
 }
 static WINAPI BOOL tt_IsValidAcl(const ACL_ *acl) { return acl && (acl->AclRevision == 2 || acl->AclRevision == 4); }
-/* Get/SetSecurityInfo on files and kernel objects: the owner is the user, access is not restricted */
-static void *sid_copy_local(const sid_buf &s) { DWORD l = sid_len(s.b); void *p = tt_local_alloc(l, false); memcpy(p, s.b, l); return p; }
 /* the security of a registry key as Windows reports it for HKLM\SOFTWARE: owned by Administrators,
  * group SYSTEM, a DACL with SYSTEM and Administrators full control and Users read access. Keys are
  * not access-controlled here; installers check these (MicrosoftEdgeUpdate.exe rolled its install
@@ -958,56 +957,315 @@ std::vector<BYTE> tt_key_security(DWORD what)
     if (what & 4) put(3, acl.data(), acl.size());
     return sd;
 }
-static WINAPI DWORD tt_GetSecurityInfo(HANDLE h, int type, DWORD what, void **owner, void **group, void **dacl, void **sacl, void **sd)
+/* ---- the security of files and kernel objects
+ * Files keep the descriptor programs set (SetFileSecurity, SetNamedSecurityInfo, SetSecurityInfo,
+ * SetKernelObjectSecurity) in the "user.wine.sd" extended attribute, in Wine's format (a version
+ * byte 1, then the self-relative descriptor), so prefixes moved between Wine and Titania keep it.
+ * Parts never set read as the defaults: the user owns everything, the group is the user's
+ * primary group, and a NULL DACL (no restriction; Titania does not enforce file ACLs). Reading or
+ * writing the SACL needs SeSecurityPrivilege enabled, as on Windows. Other kernel objects report
+ * the defaults. */
+#ifndef ERROR_INVALID_OWNER
+#define ERROR_INVALID_OWNER 1307
+#endif
+#ifndef ERROR_INVALID_PRIMARY_GROUP
+#define ERROR_INVALID_PRIMARY_GROUP 1308
+#endif
+#ifndef ERROR_PRIVILEGE_NOT_HELD
+#define ERROR_PRIVILEGE_NOT_HELD 1314
+#endif
+#ifndef ERROR_INVALID_SECURITY_DESCR
+#define ERROR_INVALID_SECURITY_DESCR 1338
+#endif
+static void sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, void **dacl);
+static const char SD_XATTR[] = "user.wine.sd";
+static bool priv_enabled(DWORD luid)
 {
-    (void)h;
-    if (type == 4 /* SE_REGISTRY_KEY */ || type == 12 /* SE_REGISTRY_WOW64_32KEY */ || type == 13 /* SE_REGISTRY_WOW64_64KEY */) {
-        std::vector<BYTE> k = tt_key_security(what & 7);
-        BYTE *b = (BYTE *)tt_local_alloc(k.size(), false);
-        memcpy(b, k.data(), k.size());
-        const DWORD *off = (const DWORD *)(b + 4);
-        if ((what & 1) && owner) *owner = off[0] ? b + off[0] : NULL;
-        if ((what & 2) && group) *group = off[1] ? b + off[1] : NULL;
-        if ((what & 4) && dacl) *dacl = off[3] ? b + off[3] : NULL;
-        if ((what & 8) && sacl) *sacl = NULL;
-        if (sd) *sd = b;   /* without sd the owner/DACL still point into b: native leaks it too */
-        return 0;
+    tt::ScopedLock l(priv_lock);
+    for (priv &p : held_privs()) if (p.luid == luid) return (p.attrs & 2 /* SE_PRIVILEGE_ENABLED */) != 0;
+    return false;
+}
+/* an ACL whose ACEs fit in it */
+static bool acl_ok(const ACL_ *acl)
+{
+    if (acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_)) return false;
+    const BYTE *p = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + acl->AclSize;
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        if (end - p < 4) return false;
+        WORD l = *(const WORD *)(p + 2);
+        if (l < 4 || l > end - p) return false;
+        p += l;
     }
-    SD_ *d = (SD_ *)tt_local_alloc(sizeof(SD_) + 160, true);
-    d->Revision = 1; d->Control = 0x8004 & ~0x8000;   /* absolute, DACL present (NULL = everyone) */
-    if ((what & 1) && owner) *owner = d->Owner = sid_copy_local(user_sid());
-    if ((what & 2) && group) *group = d->Group = sid_copy_local(none_group_sid());
-    if ((what & 4) && dacl) *dacl = NULL;
-    if ((what & 8) && sacl) *sacl = NULL;
-    if (sd) *sd = d; else tt_heap_free(d);
+    return true;
+}
+/* the parts of a descriptor; a self-relative blob of `len` bytes is checked to stay inside it */
+struct sd_view { const BYTE *part[4]; WORD ctrl; };   /* owner, group, SACL, DACL */
+static bool view_sd(const SD_ *sd, size_t len, sd_view &v)
+{
+    if (!sd || sd->Revision != 1) return false;
+    if ((sd->Control & 0x8000) && len != (size_t)-1) {
+        if (len < 20) return false;
+        const DWORD *off = (const DWORD *)((const BYTE *)sd + 4);
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (off[i] < 20 || off[i] + 8 > len) return false;
+            const BYTE *q = (const BYTE *)sd + off[i];
+            size_t l = i < 2 ? (sid_valid(q) ? sid_len(q) : (size_t)-1) : ((const ACL_ *)q)->AclSize;
+            if (l == (size_t)-1 || off[i] + l > len) return false;
+        }
+    }
+    void *p[4]; sd_parts(sd, &p[0], &p[1], &p[2], &p[3]);
+    for (int i = 0; i < 4; i++) v.part[i] = (const BYTE *)p[i];
+    v.ctrl = sd->Control;
+    if (!(v.ctrl & 0x4)) v.part[3] = NULL;
+    if (!(v.ctrl & 0x10)) v.part[2] = NULL;
+    for (int i = 0; i < 2; i++) if (v.part[i] && !sid_valid(v.part[i])) return false;
+    for (int i = 2; i < 4; i++) if (v.part[i] && !acl_ok((const ACL_ *)v.part[i])) return false;
+    return true;
+}
+/* control bits that belong to each part */
+/* the SECURITY_INFORMATION bit of each part (owner, group, SACL, DACL) */
+static DWORD info_bit(int i) { static const DWORD b[4] = { 1, 2, 8, 4 }; return b[i]; }
+static const WORD part_ctrl[4] = { 0x0001, 0x0002, 0x0010 | 0x0020 | 0x0200 | 0x0800 | 0x2000, 0x0004 | 0x0008 | 0x0100 | 0x0400 | 0x1000 };
+/* self-relative: header, owner, group, SACL, DACL; only the parts in `what` */
+static std::vector<BYTE> build_sd(const sd_view &v, DWORD what)
+{
+    std::vector<BYTE> sd(20, 0);
+    sd[0] = 1;
+    WORD ctrl = 0x8000;
+    for (int i = 0; i < 4; i++) {
+        if (!(what & info_bit(i))) continue;
+        ctrl |= v.ctrl & part_ctrl[i];
+        const BYTE *p = v.part[i];
+        if (!p) continue;
+        size_t l = i < 2 ? sid_len(p) : ((const ACL_ *)p)->AclSize;
+        *(DWORD *)&sd[4 + 4 * i] = (DWORD)sd.size();
+        sd.insert(sd.end(), p, p + l);
+    }
+    *(WORD *)&sd[2] = ctrl;
+    return sd;
+}
+/* what a file has stored (empty: nothing) */
+static std::vector<BYTE> stored_sd(int fd, const char *upath)
+{
+    std::vector<BYTE> b(4096);
+    ssize_t n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b.data(), b.size()) : getxattr(upath, SD_XATTR, b.data(), b.size());
+    if (n < 0 && errno == ERANGE) {
+        n = fd >= 0 ? fgetxattr(fd, SD_XATTR, NULL, 0) : getxattr(upath, SD_XATTR, NULL, 0);
+        if (n > 0) { b.resize((size_t)n); n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b.data(), b.size()) : getxattr(upath, SD_XATTR, b.data(), b.size()); }
+    }
+    if (n < 21 || b[0] != 1) return {};
+    b.erase(b.begin());
+    b.resize((size_t)n - 1);
+    sd_view v;
+    if (!view_sd((const SD_ *)b.data(), b.size(), v) || !(((const SD_ *)b.data())->Control & 0x8000)) return {};
+    return b;
+}
+/* the descriptor of an object: stored parts (files) over the defaults, the parts in `what` */
+static std::vector<BYTE> object_sd(int fd, const char *upath, DWORD what)
+{
+    sid_buf owner = user_sid(), group = none_group_sid();
+    sd_view v = { { owner.b, group.b, NULL, NULL }, 0x4 /* DACL present, NULL */ };
+    std::vector<BYTE> st = (fd >= 0 || upath) ? stored_sd(fd, upath) : std::vector<BYTE>();
+    if (!st.empty()) {
+        sd_view s; view_sd((const SD_ *)st.data(), st.size(), s);
+        WORD sc = ((const SD_ *)st.data())->Control;
+        for (int i = 0; i < 4; i++) {
+            bool has = i == 2 ? (sc & 0x10) : i == 3 ? (sc & 0x4) : s.part[i] != NULL;
+            if (has) { v.part[i] = s.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sc & part_ctrl[i])); }
+        }
+    }
+    return build_sd(v, what);
+}
+/* checks a descriptor a program sets; 0 or the error */
+static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_view &v)
+{
+    if (!sd || !view_sd(sd, (size_t)-1, v)) return ERROR_INVALID_SECURITY_DESCR;
+    if ((what & 1) && !v.part[0]) return ERROR_INVALID_OWNER;
+    if ((what & 2) && !v.part[1]) return ERROR_INVALID_PRIMARY_GROUP;
+    if ((what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
     return 0;
 }
-static WINAPI DWORD tt_GetNamedSecurityInfoW(const WCHAR *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd) { (void)n; return tt_GetSecurityInfo(NULL, type, what, o, g, d, s, sd); }
-static WINAPI DWORD tt_GetNamedSecurityInfoA(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd) { (void)n; return tt_GetSecurityInfo(NULL, type, what, o, g, d, s, sd); }
-static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, void *g, void *d, void *s) { (void)h; (void)type; (void)what; (void)o; (void)g; (void)d; (void)s; return 0; }
-static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, void *o, void *g, void *d, void *s) { (void)n; return tt_SetSecurityInfo(NULL, type, what, o, g, d, s); }
-static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, void *sd) { (void)h; (void)what; (void)sd; return TRUE; }
-static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, void *sd) { (void)f; (void)what; (void)sd; return TRUE; }
-/* GetFileSecurity: what GetSecurityInfo reports (the user owns it, a NULL DACL), self-relative */
+/* merges the parts in `what` into what the file has stored */
+static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd)
+{
+    sd_view in;
+    what &= 0xF;
+    if (DWORD e = check_set_sd(sd, what, in)) return e;
+    if (!what) return 0;
+    std::vector<BYTE> st = stored_sd(fd, upath);
+    sd_view v = { { NULL, NULL, NULL, NULL }, 0 };
+    if (!st.empty()) view_sd((const SD_ *)st.data(), st.size(), v), v.ctrl = ((const SD_ *)st.data())->Control;
+    for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = in.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (in.ctrl & part_ctrl[i])); }
+    std::vector<BYTE> out = build_sd(v, 0xF);
+    out.insert(out.begin(), 1);   /* Wine's format version */
+    int r = fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0);
+    if (r && errno != ENOTSUP) return tt_errno_to_win(errno);
+    return 0;   /* a file system without user xattrs keeps nothing, like FAT */
+}
+/* a Windows path's file: the Unix path, or the error */
+static DWORD file_path(const char *path, char **u)
+{
+    *u = nullptr;
+    if (!path) return ERROR_INVALID_PARAMETER;
+    if (!*path) return 3 /* ERROR_PATH_NOT_FOUND */;
+    char *p = tt_win_to_unix(path);
+    struct stat st;
+    if (!p || stat(p, &st)) {
+        DWORD e = !p || errno == ENOTDIR ? 3 : errno == ENOENT ? 2 /* ERROR_FILE_NOT_FOUND */ : tt_errno_to_win(errno);
+        if (p && e == 2) {   /* a missing directory on the way: ERROR_PATH_NOT_FOUND */
+            char *slash = strrchr(p, '/');
+            if (slash && slash != p) { *slash = 0; if (stat(p, &st)) e = 3; }
+        }
+        free(p);
+        return e;
+    }
+    *u = p;
+    return 0;
+}
+static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *err);
+/* a handle security calls accept: kernel objects, the pseudo-handles, window stations and desktops */
+static bool known_handle(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 || is_token(h)) return true;
+    if ((uintptr_t)h - 0x4E00 < 64) return true;   /* user32.cpp's window stations and desktops: 0x4E00 + index */
+    return (bool)tt::handle(h);
+}
+/* GetSecurityInfo/GetNamedSecurityInfo: one LocalAlloc block, the part pointers point into it */
+static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, void **group, void **dacl, void **sacl, void **sd)
+{
+    if (!sd && (((what & 1) && !owner) || ((what & 2) && !group) || ((what & 4) && !dacl) || ((what & 8) && !sacl))) return ERROR_INVALID_PARAMETER;
+    BYTE *b = (BYTE *)tt_local_alloc(k.size(), false);
+    if (!b) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(b, k.data(), k.size());
+    const DWORD *off = (const DWORD *)(b + 4);
+    if ((what & 1) && owner) *owner = off[0] ? b + off[0] : NULL;
+    if ((what & 2) && group) *group = off[1] ? b + off[1] : NULL;
+    if ((what & 4) && dacl) *dacl = off[3] ? b + off[3] : NULL;
+    if ((what & 8) && sacl) *sacl = off[2] ? b + off[2] : NULL;
+    if (sd) *sd = b;   /* without sd the parts still point into b: native leaks it too */
+    return 0;
+}
+static bool is_registry_type(int type) { return type == 4 /* SE_REGISTRY_KEY */ || type == 12 /* SE_REGISTRY_WOW64_32KEY */ || type == 13 /* SE_REGISTRY_WOW64_64KEY */; }
+static WINAPI DWORD tt_GetSecurityInfo(HANDLE h, int type, DWORD what, void **owner, void **group, void **dacl, void **sacl, void **sd)
+{
+    if (is_registry_type(type)) return return_sd(tt_key_security(what & 7), what, owner, group, dacl, sacl, sd);
+    if ((what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
+    DWORD err = 0;
+    std::vector<BYTE> k = sd_for_handle(h, type, what & 0xF, &err);
+    if (err) return err;
+    return return_sd(k, what, owner, group, dacl, sacl, sd);
+}
+static DWORD named_security(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
+{
+    if (!n) return ERROR_INVALID_PARAMETER;
+    if (is_registry_type(type)) return return_sd(tt_key_security(what & 7), what, o, g, d, s, sd);
+    if ((what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
+    char *u = nullptr;
+    if (type == 1 /* SE_FILE_OBJECT */) { if (DWORD e = file_path(n, &u)) return e; }
+    std::vector<BYTE> k = object_sd(-1, u, what & 0xF);
+    free(u);
+    return return_sd(k, what, o, g, d, s, sd);
+}
+static WINAPI DWORD tt_GetNamedSecurityInfoW(const WCHAR *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
+{ char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = named_security(a, type, what, o, g, d, s, sd); free(a); return r; }
+static WINAPI DWORD tt_GetNamedSecurityInfoA(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd) { return named_security(n, type, what, o, g, d, s, sd); }
+/* the parts given separately, as an absolute descriptor; the PROTECTED/UNPROTECTED flags of the
+ * SECURITY_INFORMATION set the P control bit */
+static SD_ sd_from_parts(DWORD what, void *o, void *g, void *d, void *s)
+{
+    SD_ sd = {}; sd.Revision = 1;
+    sd.Owner = o; sd.Group = g; sd.Dacl = d; sd.Sacl = s;
+    if (what & 4) sd.Control |= 0x4;
+    if (what & 8) sd.Control |= 0x10;
+    if (what & 0x80000000) sd.Control |= 0x1000;   /* PROTECTED_DACL_SECURITY_INFORMATION */
+    if (what & 0x40000000) sd.Control |= 0x2000;   /* PROTECTED_SACL_SECURITY_INFORMATION */
+    return sd;
+}
+static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, void *g, void *d, void *s)
+{
+    if (is_registry_type(type)) { (void)h; return 0; }   /* keys are not access-controlled */
+    SD_ sd = sd_from_parts(what, o, g, d, s);
+    tt::Ref r = tt::handle(h);
+    if (!r && !known_handle(h)) return ERROR_INVALID_HANDLE;
+    if (r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock) return store_sd(r->u.file.fd, NULL, what, &sd);
+    sd_view v;
+    return check_set_sd(&sd, what & 0xF, v);
+}
+static DWORD set_named_security(const char *n, int type, DWORD what, void *o, void *g, void *d, void *s)
+{
+    if (!n) return ERROR_INVALID_PARAMETER;
+    if (is_registry_type(type)) return 0;
+    SD_ sd = sd_from_parts(what, o, g, d, s);
+    if (type != 1) { sd_view v; return check_set_sd(&sd, what & 0xF, v); }
+    char *u;
+    if (DWORD e = file_path(n, &u)) return e;
+    DWORD e = store_sd(-1, u, what, &sd);
+    free(u);
+    return e;
+}
+static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, void *o, void *g, void *d, void *s)
+{ char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = set_named_security(a, type, what, o, g, d, s); free(a); return r; }
+static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s) { return set_named_security(n, type, what, o, g, d, s); }
+/* SetFileSecurity/SetKernelObjectSecurity: BOOL with the error in GetLastError */
+static BOOL set_file_security(const char *f, DWORD what, const SD_ *sd)
+{
+    char *u;
+    DWORD e = file_path(f, &u);
+    if (!e) { e = store_sd(-1, u, what, sd); free(u); }
+    if (e) { tt_set_last_error(e); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd) { return set_file_security(f, what, sd); }
+static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd) { char *a = f ? tt_w2u(f, -1) : nullptr; BOOL r = set_file_security(a, what, sd); free(a); return r; }
+static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
+{
+    tt::Ref r = tt::handle(h);
+    DWORD e;
+    if (!r && !known_handle(h)) e = ERROR_INVALID_HANDLE;
+    else if (r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock) e = store_sd(r->u.file.fd, NULL, what, sd);
+    else { sd_view v; e = check_set_sd(sd, what & 0xF, v); }
+    if (e) { tt_set_last_error(e); return FALSE; }
+    return TRUE;
+}
+/* the descriptor of a handle's object */
+static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *err)
+{
+    (void)type;
+    tt::Ref r = tt::handle(h);
+    if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock) return object_sd(r->u.file.fd, NULL, what);
+    return object_sd(-1, NULL, what);
+}
+/* GetFileSecurity/GetKernelObjectSecurity: copy into the caller's buffer, *need the size */
+static BOOL copy_sd(const std::vector<BYTE> &k, BYTE *sd, DWORD len, DWORD *need)
+{
+    if (!need) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    *need = (DWORD)k.size();
+    if (!sd || len < k.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(sd, k.data(), k.size());
+    return TRUE;
+}
 static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
-    (void)what;
-    char *u = path ? tt_win_to_unix(path) : nullptr;
-    struct stat st;
-    bool ok = u && !stat(u, &st);
+    char *u;
+    if (DWORD e = file_path(path, &u)) { tt_set_last_error(e); return FALSE; }
+    if ((what & 8) && !priv_enabled(8)) { free(u); tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
+    std::vector<BYTE> k = object_sd(-1, u, what & 0xF);
     free(u);
-    if (!ok) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return FALSE; }
-    sid_buf us = user_sid(); DWORD ul = sid_len(us.b), total = 20 + ul;
-    if (need) *need = total;
-    if (!sd || len < total) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
-    memset(sd, 0, total);
-    sd[0] = 1; *(WORD *)(sd + 2) = 0x8000 | 0x4;   /* SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL) */
-    *(DWORD *)(sd + 4) = 20; memcpy(sd + 20, us.b, ul);
-    return TRUE;
+    return copy_sd(k, sd, len, need);
 }
 static WINAPI BOOL tt_GetFileSecurityW(const WCHAR *f, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 { char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = file_security(p, what, sd, len, need); free(p); return r; }
 static WINAPI BOOL tt_GetFileSecurityA(const char *f, DWORD what, BYTE *sd, DWORD len, DWORD *need) { return file_security(f, what, sd, len, need); }
+static WINAPI BOOL tt_GetKernelObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DWORD len, DWORD *need)
+{
+    if ((what & 8) && !priv_enabled(8)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
+    DWORD err = 0;
+    std::vector<BYTE> k = sd_for_handle(h, 6, what & 0xF, &err);
+    if (err) { tt_set_last_error(err); return FALSE; }
+    return copy_sd(k, sd, len, need);
+}
 /* EFS: Titania's drives are Linux directories without the Encrypting File System, so no file is ever
  * encrypted. DecryptFile on a file or directory that exists succeeds with nothing to do, as on an
  * unencrypted NTFS file (WiX Burn calls it on every file it caches); FileEncryptionStatus reports
@@ -1289,6 +1547,14 @@ static WINAPI void tt_BuildExplicitAccessWithNameW(EXPLICIT_ACCESS_W_ *e, WCHAR 
 }
 static WINAPI int tt_GetTrusteeFormW(TRUSTEE_W_ *t) { return t ? t->TrusteeForm : 2 /* TRUSTEE_BAD_FORM */; }
 static WINAPI WCHAR *tt_GetTrusteeNameW(TRUSTEE_W_ *t) { return t ? t->ptstrName : NULL; }
+/* the A forms: TRUSTEE_A has the same layout with a char * name */
+static WINAPI void tt_BuildTrusteeWithSidA(TRUSTEE_W_ *t, void *sid) { tt_BuildTrusteeWithSidW(t, sid); }
+static WINAPI void tt_BuildTrusteeWithNameA(TRUSTEE_W_ *t, char *name) { tt_BuildTrusteeWithNameW(t, (WCHAR *)name); }
+static WINAPI void tt_BuildExplicitAccessWithNameA(EXPLICIT_ACCESS_W_ *e, char *name, DWORD perms, int mode, DWORD inherit) { tt_BuildExplicitAccessWithNameW(e, (WCHAR *)name, perms, mode, inherit); }
+static WINAPI int tt_GetTrusteeFormA(TRUSTEE_W_ *t) { return tt_GetTrusteeFormW(t); }
+static WINAPI char *tt_GetTrusteeNameA(TRUSTEE_W_ *t) { return (char *)tt_GetTrusteeNameW(t); }
+static WINAPI int tt_GetTrusteeTypeW(TRUSTEE_W_ *t) { return t ? t->TrusteeType : 0 /* TRUSTEE_IS_UNKNOWN */; }
+static WINAPI int tt_GetTrusteeTypeA(TRUSTEE_W_ *t) { return tt_GetTrusteeTypeW(t); }
 /* the SID a trustee names: a SID, "CURRENT_USER", or an account name */
 static bool trustee_sid(const TRUSTEE_W_ *t, sid_buf &out)
 {
@@ -1401,6 +1667,81 @@ static WINAPI DWORD tt_BuildSecurityDescriptorW(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
     if (!b) return ERROR_NOT_ENOUGH_MEMORY;
     *out = b; *size = n;
     return 0;
+}
+
+/* the A forms: names converted, SIDs passed through (TRUSTEE_A has the same layout) */
+static WINAPI DWORD tt_SetEntriesInAclA(ULONG n, EXPLICIT_ACCESS_W_ *entries, ACL_ *old, ACL_ **out)
+{
+    if (!out || (n && !entries)) return ERROR_INVALID_PARAMETER;
+    std::vector<EXPLICIT_ACCESS_W_> w(entries, entries + n);
+    std::vector<WCHAR *> names;
+    for (EXPLICIT_ACCESS_W_ &e : w)
+        if (e.Trustee.TrusteeForm == TRUSTEE_IS_NAME && e.Trustee.ptstrName) {
+            e.Trustee.ptstrName = tt_u2w((const char *)e.Trustee.ptstrName, -1);
+            names.push_back(e.Trustee.ptstrName);
+        }
+    DWORD r = tt_SetEntriesInAclW(n, w.data(), old, out);
+    for (WCHAR *x : names) free(x);
+    return r;
+}
+/* GetEffectiveRightsFromAcl: the rights the ACL grants a trustee, ACEs in order (a right denied
+ * before it is granted stays denied). The trustee's groups count: Everyone always, the token's
+ * groups for the current user. A NULL ACL grants everything. */
+static WINAPI DWORD tt_GetEffectiveRightsFromAclW(ACL_ *acl, TRUSTEE_W_ *t, DWORD *mask)
+{
+    if (!t || !mask) return ERROR_INVALID_PARAMETER;
+    sid_buf who;
+    if (!trustee_sid(t, who)) return 1332;   /* ERROR_NONE_MAPPED */
+    if (!acl) { *mask = 0x1FFFFF; return 0; }   /* STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL */
+    if (!acl_ok(acl)) return ERROR_INVALID_ACL;
+    std::vector<sid_buf> allow_sids{ who, make_sid(1, { 0 }) }, deny_sids{ who, make_sid(1, { 0 }) };
+    sid_buf me = user_sid();
+    if (sid_eq(who.b, me.b)) {
+        group_def g[16]; int ng = token_groups(g);
+        for (int i = 0; i < ng; i++) {
+            if (g[i].attrs & 0x20) continue;   /* the integrity label is no group */
+            if (g[i].attrs & 4) allow_sids.push_back(g[i].sid);   /* SE_GROUP_ENABLED */
+            if (g[i].attrs & 0x14) deny_sids.push_back(g[i].sid); /* enabled or deny-only */
+        }
+    }
+    auto in = [](const std::vector<sid_buf> &v, const void *sid) { for (const sid_buf &x : v) if (sid_eq(x.b, sid)) return true; return false; };
+    DWORD allowed = 0, denied = 0;
+    const BYTE *p = (const BYTE *)(acl + 1);
+    for (WORD i = 0; i < acl->AceCount; i++, p += *(const WORD *)(p + 2)) {
+        if (p[1] & 0x08) continue;   /* INHERIT_ONLY_ACE: applies to children only */
+        if (p[0] > 1 || *(const WORD *)(p + 2) < 16) continue;
+        DWORD m; memcpy(&m, p + 4, 4);
+        const BYTE *sid = p + 8;
+        if (!sid_valid(sid)) continue;
+        if (p[0] == 0 && in(allow_sids, sid)) allowed |= m & ~denied;
+        else if (p[0] == 1 && in(deny_sids, sid)) denied |= m & ~allowed;
+    }
+    *mask = allowed;
+    return 0;
+}
+static WINAPI DWORD tt_GetEffectiveRightsFromAclA(ACL_ *acl, TRUSTEE_W_ *t, DWORD *mask)
+{
+    if (!t || !mask) return ERROR_INVALID_PARAMETER;
+    TRUSTEE_W_ w = *t;
+    WCHAR *n = nullptr;
+    if (w.TrusteeForm == TRUSTEE_IS_NAME && w.ptstrName) w.ptstrName = n = tt_u2w((const char *)t->ptstrName, -1);
+    DWORD r = tt_GetEffectiveRightsFromAclW(acl, &w, mask);
+    free(n);
+    return r;
+}
+/* GetWindowsAccountDomainSid: S-1-5-21-a-b-c of an account SID */
+static WINAPI BOOL tt_GetWindowsAccountDomainSid(const void *sid, void *dom, DWORD *size)
+{
+    if (!sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const BYTE *b = (const BYTE *)sid;
+    static const BYTE nt[6] = { 0, 0, 0, 0, 0, 5 };
+    DWORD first; memcpy(&first, b + 8, 4);
+    if (b[1] < 4 || memcmp(b + 2, nt, 6) || first != 21) { tt_set_last_error(1257 /* ERROR_NON_ACCOUNT_SID */); return FALSE; }
+    if (!dom || *size < 24) { *size = 24; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(dom, b, 24); ((BYTE *)dom)[1] = 4;
+    *size = 24;
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ access checks */
@@ -1523,6 +1864,76 @@ static WINAPI ULONG tt_LsaNtStatusToWinError(LONG st)
     static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
     return conv ? conv(st) : (st ? 317 /* ERROR_MR_MID_NOT_FOUND */ : 0);
 }
+
+/* ------------------------------------------------------------------ hardware profile, shutdown */
+
+/* GetCurrentHwProfile: the profile Windows keeps under IDConfigDB (a prefix made by Wine has one);
+ * otherwise a GUID derived from the machine id, stable across runs and prefixes like the real one */
+struct HW_PROFILE_INFOW_ { DWORD dwDockInfo; WCHAR szHwProfileGuid[39]; WCHAR szHwProfileName[80]; };
+struct HW_PROFILE_INFOA_ { DWORD dwDockInfo; char szHwProfileGuid[39]; char szHwProfileName[80]; };
+static void hw_profile(HW_PROFILE_INFOW_ *info)
+{
+    typedef LONG (WINAPI *get_t)(HANDLE, const char16_t *, const char16_t *, DWORD, DWORD *, void *, DWORD *);
+    get_t get = (get_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    static const char16_t key[] = u"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001";
+    HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
+    memset(info, 0, sizeof *info);
+    info->dwDockInfo = 2;   /* DOCKINFO_DOCKED: a desktop */
+    DWORD l = sizeof info->szHwProfileGuid;
+    if (!get || get(hklm, key, u"HwProfileGuid", 2 /* RRF_RT_REG_SZ */, NULL, info->szHwProfileGuid, &l) || info->szHwProfileGuid[0] != '{') {
+        char g[40];
+        snprintf(g, sizeof g, "{%08x-%04x-%04x-%04x-%04x%08x}", machine_part(0), machine_part(1) >> 16, (machine_part(1) & 0x0fff) | 0x4000,
+                 (machine_part(2) >> 16 & 0x3fff) | 0x8000, machine_part(2) & 0xffff, machine_part(0) ^ machine_part(1) ^ machine_part(2));
+        for (int i = 0; i < 39; i++) info->szHwProfileGuid[i] = (WCHAR)g[i];
+    }
+    l = sizeof info->szHwProfileName;
+    if (!get || get(hklm, key, u"FriendlyName", 2, NULL, info->szHwProfileName, &l) || !info->szHwProfileName[0]) {
+        static const char n[] = "Profile 1";
+        for (size_t i = 0; i < sizeof n; i++) info->szHwProfileName[i] = (WCHAR)n[i];
+    }
+}
+static WINAPI BOOL tt_GetCurrentHwProfileW(HW_PROFILE_INFOW_ *info)
+{
+    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    hw_profile(info);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetCurrentHwProfileA(HW_PROFILE_INFOA_ *info)
+{
+    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    HW_PROFILE_INFOW_ w; hw_profile(&w);
+    memset(info, 0, sizeof *info);
+    info->dwDockInfo = w.dwDockInfo;
+    for (int i = 0; i < 38 && w.szHwProfileGuid[i]; i++) info->szHwProfileGuid[i] = (char)w.szHwProfileGuid[i];
+    char *n = tt_w2u(w.szHwProfileName, -1);
+    snprintf(info->szHwProfileName, sizeof info->szHwProfileName, "%s", n ? n : "");
+    free(n);
+    return TRUE;
+}
+/* InitiateSystemShutdown(Ex)/InitiateShutdown: like ExitWindowsEx, a Windows program cannot shut the
+ * Linux host down. Without SeShutdownPrivilege enabled Windows refuses with ERROR_PRIVILEGE_NOT_HELD;
+ * with it the request is refused as not supported. Another machine is not reachable. */
+static DWORD shutdown_request(bool remote)
+{
+    if (remote) return 53;   /* ERROR_BAD_NETPATH */
+    if (!priv_enabled(19 /* SeShutdownPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
+    return ERROR_NOT_SUPPORTED;
+}
+static bool remote_w(const WCHAR *m) { return m && m[0]; }
+static bool remote_a(const char *m) { return m && m[0]; }
+static WINAPI BOOL tt_InitiateSystemShutdownExW(WCHAR *m, WCHAR *msg, DWORD timeout, BOOL force, BOOL reboot, DWORD reason)
+{ (void)msg; (void)timeout; (void)force; (void)reboot; (void)reason; tt_set_last_error(shutdown_request(remote_w(m))); return FALSE; }
+static WINAPI BOOL tt_InitiateSystemShutdownExA(char *m, char *msg, DWORD timeout, BOOL force, BOOL reboot, DWORD reason)
+{ (void)msg; (void)timeout; (void)force; (void)reboot; (void)reason; tt_set_last_error(shutdown_request(remote_a(m))); return FALSE; }
+static WINAPI BOOL tt_InitiateSystemShutdownW(WCHAR *m, WCHAR *msg, DWORD timeout, BOOL force, BOOL reboot) { return tt_InitiateSystemShutdownExW(m, msg, timeout, force, reboot, 0); }
+static WINAPI BOOL tt_InitiateSystemShutdownA(char *m, char *msg, DWORD timeout, BOOL force, BOOL reboot) { return tt_InitiateSystemShutdownExA(m, msg, timeout, force, reboot, 0); }
+static WINAPI DWORD tt_InitiateShutdownW(WCHAR *m, WCHAR *msg, DWORD grace, DWORD flags, DWORD reason) { (void)msg; (void)grace; (void)flags; (void)reason; return shutdown_request(remote_w(m)); }
+static WINAPI DWORD tt_InitiateShutdownA(char *m, char *msg, DWORD grace, DWORD flags, DWORD reason) { (void)msg; (void)grace; (void)flags; (void)reason; return shutdown_request(remote_a(m)); }
+static WINAPI BOOL tt_AbortSystemShutdownW(WCHAR *m) { tt_set_last_error(remote_w(m) ? 53 : 1116 /* ERROR_NO_SHUTDOWN_IN_PROGRESS */); return FALSE; }
+static WINAPI BOOL tt_AbortSystemShutdownA(char *m) { tt_set_last_error(remote_a(m) ? 53 : 1116); return FALSE; }
+TT_EXPORTS("advapi32", hwprofile_shutdown, TT_X(GetCurrentHwProfileW), TT_X(GetCurrentHwProfileA), TT_X(InitiateSystemShutdownExW),
+    TT_X(InitiateSystemShutdownExA), TT_X(InitiateSystemShutdownW), TT_X(InitiateSystemShutdownA), TT_X(InitiateShutdownW),
+    TT_X(InitiateShutdownA), TT_X(AbortSystemShutdownW), TT_X(AbortSystemShutdownA))
 
 /* ------------------------------------------------------------------ event log (A variants; messages go to the debug log) */
 
@@ -1684,7 +2095,7 @@ TT_EXPORTS("advapi32", etw_control,
     TT_X(TraceQueryInformation), TT_X(TraceMessage), TT_X(TraceMessageVa))
 
 TT_EXPORTS("advapi32", security,
-    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
+    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA), TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW), TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
     TT_X(OpenProcessToken), TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf),
     TT_X(RevertToSelf), TT_X(SetThreadToken), TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation),
     TT_X(CheckTokenMembership), TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW),
@@ -1698,11 +2109,11 @@ TT_EXPORTS("advapi32", security,
     TT_X(SetSecurityDescriptorGroup), TT_X(SetSecurityDescriptorSacl), TT_X(InitializeAcl), TT_X(AddAccessAllowedAce),
     TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddAccessDeniedAceEx), TT_X(AddAuditAccessAce), TT_X(AddAuditAccessAceEx), TT_X(AddMandatoryAce), TT_X(AddAce), TT_X(GetAce), TT_X(GetAclInformation), TT_X(MakeAbsoluteSD), TT_X(IsValidAcl),
     TT_X(GetSecurityInfo), TT_X(GetNamedSecurityInfoW), TT_X(GetNamedSecurityInfoA), TT_X(SetSecurityInfo),
-    TT_X(SetNamedSecurityInfoW), TT_X(SetKernelObjectSecurity), TT_X(GetExplicitEntriesFromAclW), TT_X(SetFileSecurityW), TT_X(GetFileSecurityW), TT_X(GetFileSecurityA),
+    TT_X(SetNamedSecurityInfoW), TT_X(SetNamedSecurityInfoA), TT_X(SetKernelObjectSecurity), TT_X(GetKernelObjectSecurity), TT_X(SetFileSecurityA), TT_X(GetExplicitEntriesFromAclW), TT_X(SetFileSecurityW), TT_X(GetFileSecurityW), TT_X(GetFileSecurityA),
     TT_X(DecryptFileA), TT_X(DecryptFileW), TT_X(FileEncryptionStatusA), TT_X(FileEncryptionStatusW),
     TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorW), TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorA),
     TT_X(ConvertSecurityDescriptorToStringSecurityDescriptorW), TT_X(ConvertSecurityDescriptorToStringSecurityDescriptorA),
-    TT_X(SetEntriesInAclW), TT_X(EventWrite), TT_X(EventWriteEx), TT_X(EventWriteString), TT_X(EventActivityIdControl),
+    TT_X(SetEntriesInAclW), TT_X(SetEntriesInAclA), TT_X(GetEffectiveRightsFromAclW), TT_X(GetEffectiveRightsFromAclA), TT_X(GetWindowsAccountDomainSid), TT_X(EventWrite), TT_X(EventWriteEx), TT_X(EventWriteString), TT_X(EventActivityIdControl),
     TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),
     TT_X(GetTraceLoggerHandle), TT_X(GetTraceEnableFlags), TT_X(GetTraceEnableLevel))
 /* the pseudo-handle versions in kernelbase */

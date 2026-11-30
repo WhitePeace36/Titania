@@ -732,6 +732,252 @@ static void test_etw(void)
     CHECK(GetTraceLoggerHandle(NULL) == (TRACEHANDLE)INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
 }
 
+/* ---- file and kernel-object security, effective rights, account domains, hardware profile, shutdown */
+static BOOL set_priv(const WCHAR *name, BOOL on)
+{
+    HANDLE tok; TOKEN_PRIVILEGES tp = { 1 };
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return FALSE;
+    LookupPrivilegeValueW(NULL, name, &tp.Privileges[0].Luid);
+    tp.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0;
+    BOOL r = AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS;
+    CloseHandle(tok);
+    return r;
+}
+/* the SDDL of a self-relative descriptor's parts */
+static const char *sd_str(PSECURITY_DESCRIPTOR sd, SECURITY_INFORMATION what)
+{
+    static char b[512]; char *s = NULL; b[0] = 0;
+    if (ConvertSecurityDescriptorToStringSecurityDescriptorA(sd, 1, what, &s, NULL)) { snprintf(b, sizeof b, "%s", s); LocalFree(s); }
+    else snprintf(b, sizeof b, "<error %lu>", GetLastError());
+    return b;
+}
+static const char *file_sd_str(const char *path, SECURITY_INFORMATION what)
+{
+    static char b[512]; BYTE buf[1024]; DWORD need = 0;
+    if (!GetFileSecurityA(path, what, buf, sizeof buf, &need)) { snprintf(b, sizeof b, "<error %lu>", GetLastError()); return b; }
+    snprintf(b, sizeof b, "%s", sd_str(buf, what));
+    return b;
+}
+static void test_object_security(void)
+{
+    char dir[MAX_PATH], path[MAX_PATH], me[128], want[256];
+    PSECURITY_DESCRIPTOR sd; BYTE buf[1024]; DWORD need;
+    char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && strcmp(uacv, "0");
+    {
+        HANDLE tok; BYTE tu[256]; DWORD l;
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && GetTokenInformation(tok, TokenUser, tu, sizeof tu, &l));
+        CloseHandle(tok);
+        strcpy(me, sid_str(((TOKEN_USER *)tu)->User.Sid));
+    }
+    GetTempPathA(MAX_PATH, dir);
+    sprintf(path, "%stitania_sd_%lu.txt", dir, GetCurrentProcessId());
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    CloseHandle(f);
+
+    /* defaults: the user owns it, a NULL DACL; only the parts asked for (bug: the owner and the DACL
+     * came back whatever was asked) */
+    sprintf(want, "O:%sD:NO_ACCESS_CONTROL", me);
+    CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), want));
+    CHECK(!strcmp(file_sd_str(path, 0), ""));
+    CHECK(GetFileSecurityA(path, 0, buf, sizeof buf, &need) && need == sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+    sprintf(want, "%s", me); *strrchr(want, '-') = 0; strcat(want, "-513");
+    CHECK(!strncmp(file_sd_str(path, GROUP_SECURITY_INFORMATION), "G:", 2) && !strcmp(file_sd_str(path, GROUP_SECURITY_INFORMATION) + 2, want));
+    /* SetFileSecurity keeps the DACL (bug: it was accepted and dropped) */
+    CHECK((sd = sddl_sd("O:BAD:P(A;OICI;FA;;;SY)(D;;FW;;;WD)")) != NULL);
+    CHECK(SetFileSecurityA(path, DACL_SECURITY_INFORMATION, sd));
+    CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:P(A;OICI;FA;;;SY)(D;;FW;;;WD)"));
+    sprintf(want, "O:%sD:P(A;OICI;FA;;;SY)(D;;FW;;;WD)", me);   /* the owner was not part of the call */
+    CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), want));
+    CHECK(SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd));
+    CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), "O:BAD:P(A;OICI;FA;;;SY)(D;;FW;;;WD)"));
+    LocalFree(sd);
+    /* GetNamedSecurityInfo, and a handle's GetSecurityInfo/GetKernelObjectSecurity, see the same descriptor */
+    {
+        PSID owner = NULL; PACL dacl = NULL; PSECURITY_DESCRIPTOR nsd = NULL;
+        CHECK(GetNamedSecurityInfoA(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &dacl, NULL, &nsd) == ERROR_SUCCESS);
+        CHECK(owner && !strcmp(sid_str(owner), "S-1-5-32-544") && dacl && dacl->AceCount == 2);
+        LocalFree(nsd);
+        f = CreateFileA(path, GENERIC_READ | WRITE_DAC | WRITE_OWNER | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        nsd = NULL; dacl = NULL;
+        CHECK(GetSecurityInfo(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &nsd) == ERROR_SUCCESS && dacl && dacl->AceCount == 2);
+        LocalFree(nsd);
+        CHECK(GetKernelObjectSecurity(f, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && !strcmp(sd_str(buf, DACL_SECURITY_INFORMATION), "D:P(A;OICI;FA;;;SY)(D;;FW;;;WD)"));
+        /* SetSecurityInfo on the handle: the group, and an unprotected DACL from parts */
+        PSID ba = NULL; CHECK(ConvertStringSidToSidA("BA", &ba));
+        CHECK(SetSecurityInfo(f, SE_FILE_OBJECT, GROUP_SECURITY_INFORMATION, NULL, ba, NULL, NULL) == ERROR_SUCCESS);
+        CHECK(!strcmp(file_sd_str(path, GROUP_SECURITY_INFORMATION), "G:BA"));
+        CHECK(SetSecurityInfo(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+        CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:NO_ACCESS_CONTROL"));
+        CHECK((sd = sddl_sd("D:(A;;FR;;;WD)")) != NULL);
+        PACL d2 = NULL; BOOL pr, df; GetSecurityDescriptorDacl(sd, &pr, &d2, &df);
+        CHECK(SetSecurityInfo(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, d2, NULL) == ERROR_SUCCESS);
+        CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:P(A;;FR;;;WD)"));
+        /* SetKernelObjectSecurity on the file handle */
+        LocalFree(sd); CHECK((sd = sddl_sd("D:(A;;FA;;;BU)")) != NULL);
+        CHECK(SetKernelObjectSecurity(f, DACL_SECURITY_INFORMATION, sd));
+        CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:(A;;FA;;;BU)"));
+        LocalFree(sd); LocalFree(ba);
+        CloseHandle(f);
+    }
+    /* misuse */
+    CHECK((sd = sddl_sd("D:(A;;FA;;;WD)")) != NULL);
+    char missing[MAX_PATH]; sprintf(missing, "%sno_such_titania_file", dir);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(missing, DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    sprintf(missing, "%sno_such_titania_dir\\file", dir);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(missing, DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!GetFileSecurityA(missing, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityW(L"C:\\no\\such\\file", DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_OWNER);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, GROUP_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_PRIMARY_GROUP);
+    {
+        SECURITY_DESCRIPTOR bad; InitializeSecurityDescriptor(&bad, 1); bad.Revision = 7;
+        SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &bad) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        BYTE aclb[64]; PACL a = (PACL)aclb; InitializeAcl(a, sizeof aclb, ACL_REVISION); a->AceCount = 1;   /* an ACE that is not there */
+        InitializeSecurityDescriptor(&bad, 1); SetSecurityDescriptorDacl(&bad, TRUE, a, FALSE);
+        SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &bad) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+    }
+    CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:(A;;FA;;;BU)"));   /* the failures changed nothing */
+    /* the SACL needs SeSecurityPrivilege enabled (held only when elevated) */
+    LocalFree(sd); CHECK((sd = sddl_sd("S:(AU;FA;FW;;;WD)")) != NULL);
+    set_priv(L"SeSecurityPrivilege", FALSE);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, SACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+    SetLastError(0xdeadbeef); CHECK(!GetFileSecurityA(path, SACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+    CHECK(GetNamedSecurityInfoA(path, SE_FILE_OBJECT, SACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd) == ERROR_PRIVILEGE_NOT_HELD || uac == 2);
+    if (!uac) {
+        CHECK(set_priv(L"SeSecurityPrivilege", TRUE));
+        PSECURITY_DESCRIPTOR s2 = sddl_sd("S:(AU;FA;FW;;;WD)");
+        CHECK(SetFileSecurityA(path, SACL_SECURITY_INFORMATION, s2));
+        CHECK(!strcmp(file_sd_str(path, SACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), "D:(A;;FA;;;BU)S:(AU;FA;FW;;;WD)"));
+        LocalFree(s2);
+        set_priv(L"SeSecurityPrivilege", FALSE);
+    }
+    else CHECK(!set_priv(L"SeSecurityPrivilege", TRUE));
+    LocalFree(sd);
+    /* buffer sizes */
+    need = 0; SetLastError(0xdeadbeef);
+    CHECK(!GetFileSecurityA(path, DACL_SECURITY_INFORMATION, buf, 10, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 20 + 8 + 8 + 16);
+    CHECK(GetFileSecurityA(path, DACL_SECURITY_INFORMATION, buf, need, &need) && need == 52);
+    /* GetNamedSecurityInfo looks at the name (bug: a missing file gave the defaults) */
+    sprintf(missing, "%sno_such_titania_file", dir);
+    CHECK(GetNamedSecurityInfoA(missing, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd) == ERROR_FILE_NOT_FOUND);
+    CHECK(GetNamedSecurityInfoW(NULL, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd) == ERROR_INVALID_PARAMETER);
+    CHECK(SetNamedSecurityInfoA(missing, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+    CHECK(SetNamedSecurityInfoA(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+    CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:NO_ACCESS_CONTROL"));
+    CHECK(DeleteFileA(path));
+
+    /* kernel objects: the defaults; invalid handles fail (bug: SetKernelObjectSecurity said TRUE for anything) */
+    {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(GetKernelObjectSecurity(ev, OWNER_SECURITY_INFORMATION, buf, sizeof buf, &need));
+        sprintf(want, "O:%s", me); CHECK(!strcmp(sd_str(buf, OWNER_SECURITY_INFORMATION), want));
+        need = 0; SetLastError(0xdeadbeef);
+        CHECK(!GetKernelObjectSecurity(ev, OWNER_SECURITY_INFORMATION, buf, 8, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 20 + 28);
+        SetLastError(0xdeadbeef); CHECK(!GetKernelObjectSecurity((HANDLE)0xdead0, OWNER_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_INVALID_HANDLE);
+        CHECK(GetKernelObjectSecurity(GetCurrentProcess(), OWNER_SECURITY_INFORMATION, buf, sizeof buf, &need));
+        sd = sddl_sd("D:(A;;GA;;;WD)");
+        CHECK(SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, sd));
+        SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity((HANDLE)0xdead0, DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        CloseHandle(ev);
+        SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
+        LocalFree(sd);
+        CHECK(GetSecurityInfo(NULL, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd) == ERROR_INVALID_HANDLE);
+        /* window stations and desktops are user32 handles; Chromium's sandbox asks for their security */
+        CHECK(GetKernelObjectSecurity(GetThreadDesktop(GetCurrentThreadId()), DACL_SECURITY_INFORMATION, buf, sizeof buf, &need));
+        sd = NULL; CHECK(GetSecurityInfo(GetProcessWindowStation(), SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd) == ERROR_SUCCESS && sd);
+        LocalFree(sd);
+    }
+
+    /* SetEntriesInAclA: names converted */
+    {
+        EXPLICIT_ACCESS_A ea; PACL out = NULL;
+        BuildExplicitAccessWithNameA(&ea, (char *)"CURRENT_USER", GENERIC_READ, GRANT_ACCESS, NO_INHERITANCE);
+        CHECK(SetEntriesInAclA(1, &ea, NULL, &out) == ERROR_SUCCESS && out && out->AceCount == 1);
+        ACCESS_ALLOWED_ACE *ace = NULL;
+        CHECK(GetAce(out, 0, (void **)&ace) && ace->Mask == GENERIC_READ && !strcmp(sid_str(&ace->SidStart), me));
+        LocalFree(out); out = NULL;
+        BuildExplicitAccessWithNameA(&ea, (char *)"Administrators", GENERIC_ALL, DENY_ACCESS, NO_INHERITANCE);
+        CHECK(SetEntriesInAclA(1, &ea, NULL, &out) == ERROR_SUCCESS && out && GetAce(out, 0, (void **)&ace) && ace->Header.AceType == ACCESS_DENIED_ACE_TYPE &&
+              !strcmp(sid_str(&ace->SidStart), "S-1-5-32-544"));
+        LocalFree(out); out = NULL;
+        BuildExplicitAccessWithNameA(&ea, (char *)"NoSuchTitaniaAccount", GENERIC_ALL, GRANT_ACCESS, NO_INHERITANCE);
+        CHECK(SetEntriesInAclA(1, &ea, NULL, &out) == ERROR_NONE_MAPPED && !out);
+        CHECK(SetEntriesInAclA(1, NULL, NULL, &out) == ERROR_INVALID_PARAMETER);
+        CHECK(SetEntriesInAclA(0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    }
+    /* GetEffectiveRightsFromAcl */
+    {
+        TRUSTEE_W cu; BuildTrusteeWithNameW(&cu, (WCHAR *)L"CURRENT_USER");
+        ACCESS_MASK m = 0xdeadbeef; BOOL pr, df; PACL a;
+        sd = sddl_sd("D:(D;;FW;;;WD)(A;;FA;;;WD)"); GetSecurityDescriptorDacl(sd, &pr, &a, &df);
+        CHECK(GetEffectiveRightsFromAclW(a, &cu, &m) == ERROR_SUCCESS && m == (FILE_ALL_ACCESS & ~FILE_GENERIC_WRITE));
+        LocalFree(sd);
+        /* allowed before denied stays allowed; inherit-only ACEs do not count; groups of the token count */
+        sd = sddl_sd("D:(A;;FR;;;BU)(D;;FA;;;BU)(A;IO;FA;;;WD)"); GetSecurityDescriptorDacl(sd, &pr, &a, &df);
+        CHECK(GetEffectiveRightsFromAclW(a, &cu, &m) == ERROR_SUCCESS && m == FILE_GENERIC_READ);
+        /* another SID: only its own ACEs and Everyone's */
+        PSID other = NULL; CHECK(ConvertStringSidToSidA("S-1-5-21-1-2-3-1234", &other));
+        TRUSTEE_W ot; BuildTrusteeWithSidW(&ot, other);
+        CHECK(GetEffectiveRightsFromAclW(a, &ot, &m) == ERROR_SUCCESS && m == 0);
+        LocalFree(sd);
+        sd = sddl_sd("D:(A;;FX;;;WD)(A;;0x10;;;S-1-5-21-1-2-3-1234)"); GetSecurityDescriptorDacl(sd, &pr, &a, &df);
+        CHECK(GetEffectiveRightsFromAclW(a, &ot, &m) == ERROR_SUCCESS && m == (FILE_GENERIC_EXECUTE | 0x10));
+        /* the A form */
+        TRUSTEE_A cua; BuildTrusteeWithNameA(&cua, (char *)"CURRENT_USER");
+        CHECK(GetEffectiveRightsFromAclA(a, &cua, &m) == ERROR_SUCCESS && m == FILE_GENERIC_EXECUTE);
+        /* a NULL DACL grants everything; misuse */
+        CHECK(GetEffectiveRightsFromAclW(NULL, &cu, &m) == ERROR_SUCCESS && (m & FILE_ALL_ACCESS) == FILE_ALL_ACCESS);
+        CHECK(GetEffectiveRightsFromAclW(a, &cu, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(GetEffectiveRightsFromAclW(a, NULL, &m) == ERROR_INVALID_PARAMETER);
+        TRUSTEE_W nm; BuildTrusteeWithNameW(&nm, (WCHAR *)L"NoSuchTitaniaAccount");
+        CHECK(GetEffectiveRightsFromAclW(a, &nm, &m) == ERROR_NONE_MAPPED);
+        BYTE badacl[16]; PACL ba = (PACL)badacl; InitializeAcl(ba, sizeof badacl, ACL_REVISION); ba->AceCount = 2;
+        CHECK(GetEffectiveRightsFromAclW(ba, &cu, &m) == ERROR_INVALID_ACL);
+        LocalFree(sd); LocalFree(other);
+    }
+    /* GetWindowsAccountDomainSid */
+    {
+        PSID u = NULL, sy = NULL; BYTE d[SECURITY_MAX_SID_SIZE]; DWORD dl = 0;
+        CHECK(ConvertStringSidToSidA(me, &u) && ConvertStringSidToSidA("SY", &sy));
+        SetLastError(0xdeadbeef);
+        CHECK(!GetWindowsAccountDomainSid(u, NULL, &dl) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && dl == 24);
+        sprintf(want, "%s", me); *strrchr(want, '-') = 0;
+        CHECK(GetWindowsAccountDomainSid(u, d, &dl) && dl == 24 && !strcmp(sid_str(d), want));
+        dl = sizeof d; SetLastError(0xdeadbeef); CHECK(!GetWindowsAccountDomainSid(sy, d, &dl) && GetLastError() == ERROR_NON_ACCOUNT_SID);
+        SetLastError(0xdeadbeef); CHECK(!GetWindowsAccountDomainSid(u, d, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        BYTE bad[12] = { 3, 1 }; dl = sizeof d;
+        SetLastError(0xdeadbeef); CHECK(!GetWindowsAccountDomainSid(bad, d, &dl) && GetLastError() == ERROR_INVALID_SID);
+        LocalFree(u); LocalFree(sy);
+    }
+    /* GetCurrentHwProfile: a stable GUID and a name */
+    {
+        HW_PROFILE_INFOW w, w2; HW_PROFILE_INFOA a;
+        CHECK(GetCurrentHwProfileW(&w) && GetCurrentHwProfileW(&w2) && !memcmp(&w, &w2, sizeof w));
+        CHECK(wcslen(w.szHwProfileGuid) == 38 && w.szHwProfileGuid[0] == '{' && w.szHwProfileGuid[37] == '}' && w.szHwProfileGuid[9] == '-' &&
+              w.szHwProfileGuid[14] == '-' && w.szHwProfileGuid[19] == '-' && w.szHwProfileGuid[24] == '-' && w.szHwProfileName[0]);
+        CHECK(w.dwDockInfo == DOCKINFO_DOCKED);
+        CHECK(GetCurrentHwProfileA(&a) && a.dwDockInfo == w.dwDockInfo && strlen(a.szHwProfileGuid) == 38);
+        for (int i = 0; i < 38; i++) CHECK(a.szHwProfileGuid[i] == (char)w.szHwProfileGuid[i]);
+        SetLastError(0xdeadbeef); CHECK(!GetCurrentHwProfileW(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!GetCurrentHwProfileA(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* shutdown: refused without the privilege, not supported with it */
+    {
+        CHECK(set_priv(L"SeShutdownPrivilege", FALSE));
+        SetLastError(0xdeadbeef); CHECK(!InitiateSystemShutdownExW(NULL, NULL, 0, FALSE, TRUE, SHTDN_REASON_MAJOR_APPLICATION) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+        CHECK(InitiateShutdownW(NULL, NULL, 0, SHUTDOWN_RESTART, 0) == ERROR_PRIVILEGE_NOT_HELD);
+        CHECK(set_priv(L"SeShutdownPrivilege", TRUE));
+        SetLastError(0xdeadbeef); CHECK(!InitiateSystemShutdownExW(NULL, NULL, 0, FALSE, TRUE, 0) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0xdeadbeef); CHECK(!InitiateSystemShutdownA(NULL, NULL, 30, TRUE, FALSE) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0xdeadbeef); CHECK(!InitiateSystemShutdownExW((WCHAR *)L"\\\\otherpc", NULL, 0, FALSE, TRUE, 0) && GetLastError() == ERROR_BAD_NETPATH);
+        SetLastError(0xdeadbeef); CHECK(!AbortSystemShutdownW(NULL) && GetLastError() == ERROR_NO_SHUTDOWN_IN_PROGRESS);
+    }
+}
+
 int main(void)
 {
     /* ---- token ---- */
@@ -832,6 +1078,7 @@ int main(void)
     test_capi_sym();
     test_sddl();
     test_etw();
+    test_object_security();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
@@ -1016,7 +1263,8 @@ int main(void)
         PSID fowner = NULL; BOOL fdef = FALSE;
         CHECK(GetSecurityDescriptorOwner(fsd, &fowner, &fdef) && fowner && IsValidSid(fowner));
         free(fsd);
-        CHECK(!GetFileSecurityW(L"C:\\no\\such\\file", OWNER_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        /* a missing directory on the way is ERROR_PATH_NOT_FOUND on Windows (it said ERROR_FILE_NOT_FOUND) */
+        CHECK(!GetFileSecurityW(L"C:\\no\\such\\file", OWNER_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_PATH_NOT_FOUND);
     }
     /* DecryptFile / FileEncryptionStatus: nothing is EFS-encrypted. Bug: DecryptFileW was an unimplemented
      * stub, which WiX Burn (the VC++ redistributable) calls on every file it caches */
