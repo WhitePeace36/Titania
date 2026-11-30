@@ -5,7 +5,8 @@
  * characters, two NUL bytes after). VARIANT conversions follow the Automation rules: banker's
  * rounding to integers, DISP_E_OVERFLOW on range errors, VT_NULL converts to nothing but itself.
  * SAFEARRAY descriptors store their bounds last dimension first; the leftmost index varies
- * fastest in memory. Type libraries and IDispatch helpers report "not available".
+ * fastest in memory. Type libraries and IDispatch helpers report "not available". DECIMAL, CY and
+ * date text convert exactly in src/oleaut32_num.cpp.
  */
 #include "oleauto.h"
 #include <math.h>
@@ -291,9 +292,17 @@ extern "C" WINAPI HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src,
 {
     return tt_VariantChangeTypeEx(dst, src, 0x409, flags, vt);
 }
+/* exact DECIMAL/CY/DATE text paths (src/oleaut32_num.cpp) */
+HRESULT tt_ole_dec_from_str(const WCHAR *s, LCID l, DECIMAL_ *o);
+HRESULT tt_ole_cy_from_str(const WCHAR *s, LCID l, CY_ *o);
+HRESULT tt_ole_date_from_str(const WCHAR *s, LCID l, DATE *o);
+HRESULT tt_ole_bstr_from_date(DATE v, LCID l, BSTR *o);
+HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o);
+HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o);
+HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o);
+HRESULT tt_ole_dec_from_i8(LONGLONG v, DECIMAL_ *o);
 extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt)
 {
-    (void)lcid;
     if (!dst || !src) return E_INVALIDARG;
     VARIANT s; tt_VariantInit(&s);
     HRESULT hr = tt_VariantCopyInd(&s, src);                     /* also makes dst == src safe */
@@ -321,22 +330,29 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         }
         break;
     case VT_R4: if ((hr = to_num(&s, &n)) >= 0) { if (fabs(n.d) > 3.402823466e38) hr = DISP_E_OVERFLOW; else r.fltVal = (float)n.d; } break;
-    case VT_R8: case VT_DATE: if ((hr = to_num(&s, &n)) >= 0) r.dblVal = n.d; break;
-    case VT_CY: if ((hr = to_num(&s, &n)) >= 0) { double c = nearbyint(n.d * 10000.0); if (fabs(c) > 9.2e18) hr = DISP_E_OVERFLOW; else r.cyVal.int64 = (LONGLONG)c; } break;
+    case VT_DATE: if (s.vt == VT_BSTR) { hr = tt_ole_date_from_str(s.bstrVal, lcid, &r.date); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; break; }
+        if ((hr = to_num(&s, &n)) >= 0) r.dblVal = n.d; break;
+    case VT_R8: if ((hr = to_num(&s, &n)) >= 0) r.dblVal = n.d; break;
+    case VT_DECIMAL:
+        if (s.vt == VT_BSTR) { hr = tt_ole_dec_from_str(s.bstrVal, lcid, &r.decVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; }
+        else if (s.vt == VT_CY) { BSTR t = nullptr; if ((hr = tt_ole_bstr_from_cy(s.cyVal, 0x409, &t)) >= 0) { hr = tt_ole_dec_from_str(t, 0x409, &r.decVal); tt_SysFreeString(t); } }
+        else if ((hr = to_num(&s, &n)) >= 0) hr = n.is_int ? tt_ole_dec_from_i8(n.i, &r.decVal) : tt_ole_dec_from_r8(n.d, &r.decVal);
+        r.vt = VT_DECIMAL;
+        break;
+    case VT_CY:
+        if (s.vt == VT_BSTR) { hr = tt_ole_cy_from_str(s.bstrVal, lcid, &r.cyVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; break; }
+        if (s.vt == VT_DECIMAL) { BSTR t = nullptr; if ((hr = tt_ole_bstr_from_dec(&s.decVal, 0x409, &t)) >= 0) { hr = tt_ole_cy_from_str(t, 0x409, &r.cyVal); tt_SysFreeString(t); } break; }
+        if ((hr = to_num(&s, &n)) >= 0) { double c = nearbyint(n.d * 10000.0); if (fabs(c) > 9.2e18) hr = DISP_E_OVERFLOW; else r.cyVal.int64 = (LONGLONG)c; } break;
     case VT_BOOL: if ((hr = to_num(&s, &n)) >= 0) r.boolVal = (n.is_int ? n.i != 0 : n.d != 0) ? VARIANT_TRUE : VARIANT_FALSE; break;
     case VT_ERROR: if (s.vt == VT_I4 || s.vt == VT_UI4) r.scode = s.lVal; else hr = DISP_E_TYPEMISMATCH; break;
     case VT_BSTR:
         if (s.vt == VT_EMPTY) r.bstrVal = tt_SysAllocStringLen(NULL, 0), r.bstrVal[0] = 0;
         else if (s.vt == VT_BOOL)
             r.bstrVal = bstr_from_utf8((flags & VARIANT_ALPHABOOL) ? (s.boolVal ? "True" : "False") : (s.boolVal ? "-1" : "0"));
-        else if (s.vt == VT_DATE) {
-            SYSTEMTIME_ st; char buf[64];
-            if (!tt_VariantTimeToSystemTime(s.date, &st)) { hr = DISP_E_OVERFLOW; break; }
-            int h12 = st.wHour % 12 ? st.wHour % 12 : 12;
-            if (!st.wHour && !st.wMinute && !st.wSecond) snprintf(buf, sizeof buf, "%u/%u/%u", st.wMonth, st.wDay, st.wYear);
-            else snprintf(buf, sizeof buf, "%u/%u/%u %d:%02u:%02u %s", st.wMonth, st.wDay, st.wYear, h12, st.wMinute, st.wSecond, st.wHour < 12 ? "AM" : "PM");
-            r.bstrVal = bstr_from_utf8(buf);
-        } else if ((hr = to_num(&s, &n)) >= 0) r.bstrVal = num_to_bstr(n, s.vt);
+        else if (s.vt == VT_DATE) { if (tt_ole_bstr_from_date(s.date, lcid, &r.bstrVal) < 0) { hr = DISP_E_OVERFLOW; break; } }
+        else if (s.vt == VT_CY) hr = tt_ole_bstr_from_cy(s.cyVal, lcid, &r.bstrVal);
+        else if (s.vt == VT_DECIMAL) hr = tt_ole_bstr_from_dec(&s.decVal, lcid, &r.bstrVal);
+        else if ((hr = to_num(&s, &n)) >= 0) r.bstrVal = num_to_bstr(n, s.vt);
         if (hr >= 0 && !r.bstrVal) hr = E_OUTOFMEMORY;
         break;
     case VT_UNKNOWN: case VT_DISPATCH:

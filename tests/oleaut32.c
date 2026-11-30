@@ -6,6 +6,8 @@
 #include <windows.h>
 #include <oleauto.h>
 #include <objidl.h>
+#include <olectl.h>
+#include <math.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -87,6 +89,95 @@ static int apartment_tests(void)
     return apt_fails;
 }
 
+
+/* ---- DECIMAL, CURRENCY and date text (src/oleaut32_num.cpp) ---- */
+static int dec_is(const DECIMAL *d, BYTE scale, BYTE sign, ULONG hi, ULONGLONG lo) { return d->scale == scale && d->sign == sign && d->Hi32 == hi && d->Lo64 == lo; }
+static int bstr_is(BSTR b, const WCHAR *s) { int ok = b && !wcscmp(b, s); SysFreeString(b); return ok; }
+static DATE ymd(WORD y, WORD m, WORD d, WORD h, WORD mi, WORD s) { SYSTEMTIME st = { y, m, 0, d, h, mi, s, 0 }; DATE v = 0; SystemTimeToVariantTime(&st, &v); return v; }
+static void test_numeric_text(void)
+{
+    DECIMAL d; CY cy; BSTR b; DATE dt;
+    /* VarDecFromStr */
+    CHECK(VarDecFromStr(L"123.4500", 0x409, 0, &d) == S_OK && dec_is(&d, 4, 0, 0, 1234500));
+    CHECK(VarDecFromStr(L"  -1,234.5 ", 0x409, 0, &d) == S_OK && dec_is(&d, 1, DECIMAL_NEG, 0, 12345));
+    CHECK(VarDecFromStr(L"79228162514264337593543950335", 0x409, 0, &d) == S_OK && d.Hi32 == 0xFFFFFFFF && d.Lo64 == ~0ULL && d.scale == 0);
+    CHECK(VarDecFromStr(L"0.0000000000000000000000000001", 0x409, 0, &d) == S_OK && dec_is(&d, 28, 0, 0, 1));
+    CHECK(VarDecFromStr(L"1.5e3", 0x409, 0, &d) == S_OK && dec_is(&d, 0, 0, 0, 1500));
+    CHECK(VarDecFromStr(L"1.234,5", 0x407, 0, &d) == S_OK && dec_is(&d, 1, 0, 0, 12345));      /* de-DE separators */
+    CHECK(VarDecFromStr(L"79228162514264337593543950336", 0x409, 0, &d) == DISP_E_OVERFLOW);
+    CHECK(VarDecFromStr(L"12abc", 0x409, 0, &d) == DISP_E_TYPEMISMATCH);
+    CHECK(VarDecFromStr(L"", 0x409, 0, &d) == DISP_E_TYPEMISMATCH);
+    /* VarBstrFromDec: trailing zeros are not printed, the locale's decimal separator */
+    CHECK(VarDecFromStr(L"123.4500", 0x409, 0, &d) == S_OK && VarBstrFromDec(&d, 0x409, 0, &b) == S_OK && bstr_is(b, L"123.45"));
+    CHECK(VarDecFromStr(L"-0.05", 0x409, 0, &d) == S_OK && VarBstrFromDec(&d, 0x409, 0, &b) == S_OK && bstr_is(b, L"-0.05"));
+    CHECK(VarDecFromStr(L"1234.5", 0x409, 0, &d) == S_OK && VarBstrFromDec(&d, 0x407, 0, &b) == S_OK && bstr_is(b, L"1234,5"));
+    d.scale = 29;
+    CHECK(VarBstrFromDec(&d, 0x409, 0, &b) == E_INVALIDARG);
+    /* currency: exact, half to even */
+    CHECK(VarCyFromStr(L"1234.5678", 0x409, 0, &cy) == S_OK && cy.int64 == 12345678);
+    CHECK(VarCyFromStr(L"1.00005", 0x409, 0, &cy) == S_OK && cy.int64 == 10000);
+    CHECK(VarCyFromStr(L"1.00015", 0x409, 0, &cy) == S_OK && cy.int64 == 10002);
+    CHECK(VarCyFromStr(L"922337203685477.5807", 0x409, 0, &cy) == S_OK && cy.int64 == 0x7FFFFFFFFFFFFFFFLL);   /* exact at the limit */
+    CHECK(VarCyFromStr(L"922337203685477.5808", 0x409, 0, &cy) == DISP_E_OVERFLOW);
+    CHECK(VarCyFromStr(L"x", 0x409, 0, &cy) == DISP_E_TYPEMISMATCH);
+    cy.int64 = 12345678; CHECK(VarBstrFromCy(cy, 0x409, 0, &b) == S_OK && bstr_is(b, L"1234.5678"));
+    cy.int64 = 10000; CHECK(VarBstrFromCy(cy, 0x409, 0, &b) == S_OK && bstr_is(b, L"1"));
+    cy.int64 = -5000; CHECK(VarBstrFromCy(cy, 0x409, 0, &b) == S_OK && bstr_is(b, L"-0.5"));
+    CHECK(VarDecFromStr(L"12.34565", 0x409, 0, &d) == S_OK && VarCyFromDec(&d, &cy) == S_OK && cy.int64 == 123456);
+    CHECK(VarDecFromStr(L"100000000000000000000", 0x409, 0, &d) == S_OK && VarCyFromDec(&d, &cy) == DISP_E_OVERFLOW);
+    /* the ordinal-only imports resolve to these (4Classic's MFC imports #114, #113, #232, #94...) */
+    HMODULE oa = GetModuleHandleA("oleaut32.dll");
+    CHECK(GetProcAddress(oa, (LPCSTR)114) == GetProcAddress(oa, "VarBstrFromDate") && GetProcAddress(oa, (LPCSTR)114) != NULL);
+    CHECK(GetProcAddress(oa, (LPCSTR)197) == GetProcAddress(oa, "VarDecFromStr") && GetProcAddress(oa, (LPCSTR)228) != NULL);
+
+    /* VarDateFromStr: the locale's date order, month names, AM/PM */
+    CHECK(VarDateFromStr(L"1/2/2024", 0x409, 0, &dt) == S_OK && dt == ymd(2024, 1, 2, 0, 0, 0));
+    CHECK(VarDateFromStr(L"2024-01-02 13:30:15", 0x409, 0, &dt) == S_OK && fabs(dt - ymd(2024, 1, 2, 13, 30, 15)) < 1e-9);
+    CHECK(VarDateFromStr(L"January 5, 2024 3:04:05 PM", 0x409, 0, &dt) == S_OK && fabs(dt - ymd(2024, 1, 5, 15, 4, 5)) < 1e-9);
+    CHECK(VarDateFromStr(L"5 Jan 99", 0x409, 0, &dt) == S_OK && dt == ymd(1999, 1, 5, 0, 0, 0));
+    CHECK(VarDateFromStr(L"3:04 PM", 0x409, 0, &dt) == S_OK && fabs(dt - (15 * 60 + 4) / 1440.0) < 1e-9);      /* time only: day 0 */
+    CHECK(VarDateFromStr(L"2.1.2024", 0x407, 0, &dt) == S_OK && dt == ymd(2024, 1, 2, 0, 0, 0));             /* de-DE: d.m.y */
+    CHECK(VarDateFromStr(L"1/2/2024 6:00", 0x409, VAR_DATEVALUEONLY, &dt) == S_OK && dt == ymd(2024, 1, 2, 0, 0, 0));
+    CHECK(VarDateFromStr(L"13/13/2024", 0x409, 0, &dt) == DISP_E_TYPEMISMATCH);
+    CHECK(VarDateFromStr(L"2/30/2024", 0x409, 0, &dt) == DISP_E_TYPEMISMATCH);
+    CHECK(VarDateFromStr(L"hello", 0x409, 0, &dt) == DISP_E_TYPEMISMATCH);
+    CHECK(VarDateFromStr(L"25:00", 0x409, 0, &dt) == DISP_E_TYPEMISMATCH);
+    /* VarBstrFromDate: short date + long time, the zero part left out */
+    CHECK(VarBstrFromDate(ymd(2024, 1, 2, 15, 4, 5), 0x409, 0, &b) == S_OK && bstr_is(b, L"1/2/2024 3:04:05 PM"));
+    CHECK(VarBstrFromDate(ymd(2024, 1, 2, 0, 0, 0), 0x409, 0, &b) == S_OK && bstr_is(b, L"1/2/2024"));
+    CHECK(VarBstrFromDate(0.5, 0x409, 0, &b) == S_OK && bstr_is(b, L"12:00:00 PM"));
+    CHECK(VarBstrFromDate(ymd(2024, 1, 2, 15, 4, 5), 0x407, 0, &b) == S_OK && bstr_is(b, L"02.01.2024 15:04:05"));
+    CHECK(VarBstrFromDate(1e9, 0x409, 0, &b) == E_INVALIDARG);
+    /* VariantChangeType uses the same paths; bug: a date string never converted to VT_DATE, and a
+     * time-only date printed as "12/30/1899 ..." */
+    VARIANT s, r; VariantInit(&s); VariantInit(&r);
+    s.vt = VT_BSTR; s.bstrVal = SysAllocString(L"1/2/2024");
+    CHECK(VariantChangeType(&r, &s, 0, VT_DATE) == S_OK && r.vt == VT_DATE && r.date == ymd(2024, 1, 2, 0, 0, 0));
+    CHECK(VariantChangeType(&r, &s, 0, VT_DECIMAL) == DISP_E_TYPEMISMATCH);
+    VariantClear(&s);
+    s.vt = VT_BSTR; s.bstrVal = SysAllocString(L"0.1");
+    CHECK(VariantChangeType(&r, &s, 0, VT_DECIMAL) == S_OK && r.vt == VT_DECIMAL && dec_is(&r.decVal, 1, 0, 0, 1));
+    VARIANT t; VariantInit(&t);
+    CHECK(VariantChangeType(&t, &r, 0, VT_BSTR) == S_OK && t.vt == VT_BSTR && !wcscmp(t.bstrVal, L"0.1"));
+    VariantClear(&t); VariantClear(&s);
+    s.vt = VT_DATE; s.date = 0.25;
+    CHECK(VariantChangeType(&t, &s, 0, VT_BSTR) == S_OK && !wcscmp(t.bstrVal, L"6:00:00 AM"));
+    VariantClear(&t);
+    s.vt = VT_R8; s.dblVal = 0.1;
+    CHECK(VariantChangeType(&r, &s, 0, VT_DECIMAL) == S_OK && dec_is(&r.decVal, 1, 0, 0, 1));   /* 15 significant digits, not the binary value */
+    s.vt = VT_CY; s.cyVal.int64 = 25000;
+    CHECK(VariantChangeType(&t, &s, 0, VT_BSTR) == S_OK && !wcscmp(t.bstrVal, L"2.5"));
+    VariantClear(&t);
+
+    /* OleTranslateColor */
+    COLORREF c = 0;
+    CHECK(OleTranslateColor(0x80000000 | COLOR_WINDOW, NULL, &c) == S_OK && c == GetSysColor(COLOR_WINDOW));
+    CHECK(OleTranslateColor(0x00123456, NULL, &c) == S_OK && c == 0x00123456);
+    CHECK(OleTranslateColor(0x00123456, NULL, NULL) == S_OK);
+    CHECK(OleTranslateColor(0x80000100, NULL, &c) == E_INVALIDARG);
+    CHECK(OleTranslateColor(0x01000000, NULL, &c) == E_INVALIDARG);
+    CHECK(OleTranslateColor(0x03000000, NULL, &c) == E_INVALIDARG);
+}
 int main(void)
 {
     /* import by ordinal (7-Zip, Python extensions): bug: every oleaut32 ordinal resolved through
@@ -196,6 +287,7 @@ int main(void)
     CHECK(VariantTimeToSystemTime(0.0, &st) && st.wYear == 1899 && st.wMonth == 12 && st.wDay == 30 && st.wDayOfWeek == 6);
 
     fails += apartment_tests();
+    test_numeric_text();
     if (!fails) printf("OLEAUT32 OK\n");
     return fails;
 }
