@@ -124,6 +124,7 @@ run "dwrite (system collection, names, matching, faces, tables, loaders, outline
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
 run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards, label editing, insert marks, SysLink, DPA/DSA)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
 run "user32 resources, menus, accelerators, clipboard" "USER32EXT OK" ../titania user32ext.exe
+run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, DDE lParams, ...)" "ANSICOMPAT OK" ../titania ansicompat.exe
 run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 ../titania opengl.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs)" "GDI OK" ../titania gdi.exe
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe

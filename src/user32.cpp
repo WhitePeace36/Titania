@@ -360,17 +360,64 @@ static WINAPI int tt_GetClassNameW(HWND h, LPWSTR buf, int n)
 { tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1; memcpy(buf, w->cls->name, l * 2); buf[l] = 0; return l; }
 static WINAPI int tt_GetClassNameA(HWND h, LPSTR buf, int n)
 { tt_window *w = tt_window_get(h); if (!w || n <= 0) return 0; int l = tt_utf16_to_utf8(w->cls->name, -1, NULL, 0) - 1; char *s = tt_w2u(w->cls->name, -1); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
-static WINAPI ULONG_PTR tt_GetClassLongPtrW(HWND h, int idx)
+/* Get/SetClassLong(Ptr): the GCL_/GCLP_ fields and the class extra bytes (bug: the extra bytes and
+ * several fields read 0 and writes were dropped; bad handles did not set an error). `size` is
+ * 4 for the Long forms, pointer-sized for the Ptr forms. */
+static bool class_field(HWND h, int idx, int size, tt_window **out)
 {
-    tt_window *w = tt_window_get(h); if (!w) return 0;
-    switch (idx) { case -12: return (ULONG_PTR)w->cls->cursor; case -14: return (ULONG_PTR)w->cls->icon; case -10: return (ULONG_PTR)w->cls->background; case -26: return w->cls->style; case -24: return (ULONG_PTR)w->cls->proc; default: return 0; }
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    if (idx >= 0 && idx + size > w->cls->cls_extra) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return false; }
+    *out = w;
+    return true;
 }
-static WINAPI ULONG_PTR tt_SetClassLongPtrW(HWND h, int idx, LONG_PTR v)
+static ULONG_PTR get_class_long(HWND h, int idx, int size)
 {
-    tt_window *w = tt_window_get(h); if (!w) return 0; ULONG_PTR o = tt_GetClassLongPtrW(h, idx);
-    switch (idx) { case -12: w->cls->cursor = (HCURSOR)v; break; case -14: w->cls->icon = (HICON)v; break; case -10: w->cls->background = (HBRUSH)v; break; case -26: w->cls->style = (UINT)v; break; }
+    tt_window *w;
+    if (!class_field(h, idx, size, &w)) return 0;
+    tt_class *c = w->cls;
+    if (idx >= 0) { ULONG_PTR v = 0; memcpy(&v, c->extra + idx, size); return v; }
+    switch (idx) {
+    case -12: return (ULONG_PTR)c->cursor;       /* GCLP_HCURSOR */
+    case -14: return (ULONG_PTR)c->icon;         /* GCLP_HICON */
+    case -34: return (ULONG_PTR)c->icon_sm;      /* GCLP_HICONSM */
+    case -10: return (ULONG_PTR)c->background;   /* GCLP_HBRBACKGROUND */
+    case -26: return c->style;                   /* GCL_STYLE */
+    case -24: return (ULONG_PTR)c->proc;         /* GCLP_WNDPROC */
+    case -16: return (ULONG_PTR)c->inst;         /* GCLP_HMODULE */
+    case -18: return (ULONG_PTR)c->wnd_extra;    /* GCL_CBWNDEXTRA */
+    case -20: return (ULONG_PTR)c->cls_extra;    /* GCL_CBCLSEXTRA */
+    case -32: return c->atom;                    /* GCW_ATOM */
+    case -8: return 0;                           /* GCLP_MENUNAME: not kept */
+    default: tt_set_last_error(1413); return 0;
+    }
+}
+static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size)
+{
+    tt_window *w;
+    if (!class_field(h, idx, size, &w)) return 0;
+    ULONG_PTR o = get_class_long(h, idx, size);
+    tt_class *c = w->cls;
+    if (idx >= 0) { memcpy(c->extra + idx, &v, size); return o; }
+    switch (idx) {
+    case -12: c->cursor = (HCURSOR)v; break;
+    case -14: c->icon = (HICON)v; break;
+    case -34: c->icon_sm = (HICON)v; break;
+    case -10: c->background = (HBRUSH)v; break;
+    case -26: c->style = (UINT)v; break;
+    case -24: c->proc = (WNDPROC)v; break;
+    case -16: c->inst = (HINSTANCE)v; break;
+    case -8: break;
+    default: tt_set_last_error(1413); return 0;   /* GCL_CBWNDEXTRA etc. cannot be set */
+    }
     return o;
 }
+static WINAPI ULONG_PTR tt_GetClassLongPtrW(HWND h, int idx) { return get_class_long(h, idx, sizeof(ULONG_PTR)); }
+static WINAPI ULONG_PTR tt_SetClassLongPtrW(HWND h, int idx, LONG_PTR v) { return set_class_long(h, idx, v, sizeof(ULONG_PTR)); }
+static WINAPI DWORD tt_GetClassLongW(HWND h, int idx) { return (DWORD)get_class_long(h, idx, 4); }
+static WINAPI DWORD tt_SetClassLongW(HWND h, int idx, LONG v) { return (DWORD)set_class_long(h, idx, v, 4); }
+static WINAPI WORD tt_GetClassWord(HWND h, int idx) { return (WORD)get_class_long(h, idx, 2); }
+static WINAPI WORD tt_SetClassWord(HWND h, int idx, WORD v) { if (idx < 0) { tt_set_last_error(1413); return 0; } return (WORD)set_class_long(h, idx, v, 2); }
 
 /* ------------------------------------------------------------------ monitors */
 
@@ -1610,7 +1657,13 @@ static WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l)
     return send_message(h, m, w, l);
 }
 static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { (void)f; (void)t; LRESULT x = send_message(h, m, w, l); if (r) *r = (DWORD_PTR)x; return 1; }
-static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { send_message(h, m, w, l); return TRUE; }
+static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if ((uintptr_t)h == 0xFFFF) return TRUE;   /* HWND_BROADCAST: not delivered */
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
+    send_message(h, m, w, l);
+    return TRUE;
+}
 static WINAPI BOOL tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
@@ -4065,7 +4118,7 @@ TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaWlTes
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),
     TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA), TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW),
-    { "GetClassLongW", (void *)tt_GetClassLongPtrW }, { "SetClassLongW", (void *)tt_SetClassLongPtrW }, { "GetClassLongPtrA", (void *)tt_GetClassLongPtrW },
+    TT_X(GetClassLongW), TT_X(SetClassLongW), TT_X(GetClassWord), TT_X(SetClassWord), { "GetClassLongPtrA", (void *)tt_GetClassLongPtrW },
     TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(GetClassInfoA), TT_X(LoadBitmapW), TT_X(LoadBitmapA),
     TT_X(DrawIcon), TT_X(CopyImage), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync), TT_X(IsWindow),
     TT_X(IsWindowVisible), TT_X(IsWindowEnabled), TT_X(EnableWindow), TT_X(IsIconic), TT_X(IsZoomed), TT_X(IsWindowUnicode), TT_X(IsChild),
