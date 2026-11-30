@@ -141,6 +141,7 @@ struct tt_msgq {
     int head, tail;
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
     uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
+    uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */
     bool quit; int quit_code;
     tt_timer *timers;
     tt_sent *sent;
@@ -154,6 +155,7 @@ static struct tt_msgq *queue_of(tt_thread *t)
         struct tt_msgq *q = ((tt_msgq*)calloc(1, sizeof *q));
         pthread_mutex_init(&q->lock, NULL);
         q->owner = t;
+        q->earliest_due = ~0ull;
         if (!__sync_bool_compare_and_swap(&t->msgq, NULL, q)) free(q);
     }
     return t->msgq;
@@ -168,7 +170,24 @@ static double vcur_x, vcur_y;
 enum { QS_KEY_ = 0x1, QS_MOUSEMOVE_ = 0x2, QS_MOUSEBUTTON_ = 0x4, QS_POSTMESSAGE_ = 0x8, QS_TIMER_ = 0x10, QS_PAINT_ = 0x20,
        QS_SENDMESSAGE_ = 0x40, QS_HOTKEY_ = 0x80, QS_ALLPOSTMESSAGE_ = 0x100, QS_RAWINPUT_ = 0x400, QS_TOUCH_ = 0x800,
        QS_POINTER_ = 0x1000, QS_INPUT_ = 0x1C07, QS_POSTED_ = QS_POSTMESSAGE_ | QS_ALLPOSTMESSAGE_,
-       QS_INTERNAL_ = 0x2000 /* Titania's own TT_WM_* messages: no QS class of Windows' */ };
+       QS_INTERNAL_ = 0x2000 /* Titania's own TT_WM_* messages: no QS class of Windows' (| QS_KEY_: in the order of input) */ };
+/* what an entry counts as for GetQueueStatus / GetInputState and the "new" bits: Titania's internal
+ * messages are reported as the class they are retrieved with (input-ordered ones as keys, the others
+ * as posted messages), so a loop gated on those functions retrieves them with PeekMessage, where
+ * they run. QS_INTERNAL_ stays set: MsgWaitForMultipleObjects runs them itself. */
+static uint32_t qs_report(uint16_t qs)
+{
+    if (!(qs & QS_INTERNAL_)) return qs;
+    return QS_INTERNAL_ | ((qs & QS_KEY_) ? (uint32_t)QS_KEY_ : (uint32_t)QS_POSTED_);
+}
+/* key input an input-ordered internal message must not overtake: queued key input, and the key
+ * messages posted for the input method (tt_post_ime_key) */
+static bool key_class(uint16_t qs, UINT msg)
+{
+    if (qs & QS_INTERNAL_) return false;
+    if (qs & QS_POSTED_) return msg >= 0x0100 && msg <= 0x0109;   /* WM_KEYFIRST..WM_KEYLAST */
+    return (qs & QS_KEY_) != 0;
+}
 static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0)
 {
     struct tt_msgq *q = queue_of(t);
@@ -200,7 +219,7 @@ static bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw
     q->qs[q->tail] = qs;
     q->xc[q->tail] = xc;
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
-    __atomic_or_fetch(&q->changed, (uint32_t)qs, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);
     tt_thread_wake(t);
     return true;
@@ -1830,6 +1849,12 @@ static WINAPI void tt_PostQuitMessage(int code)
 
 static uint64_t now_ms(void) { return tt_monotonic_100ns() / 10000; }
 
+static void timers_changed_locked(struct tt_msgq *q)
+{
+    uint64_t e = ~0ull;
+    for (tt_timer *t = q->timers; t; t = t->next) if (t->due < e) e = t->due;
+    __atomic_store_n(&q->earliest_due, e, __ATOMIC_RELAXED);
+}
 /* A key-down's characters travel with it (Titania works them out from the layout when the key comes,
  * dead keys included) and are posted by TranslateMessage, as on Windows: a program that does not
  * translate gets no WM_CHAR. Packed: c0 | c1 << 16 | c2 << 32, dead << 48, sys << 49, count << 50,
@@ -1875,6 +1900,17 @@ static void remove_entry(struct tt_msgq *q, int i)
     for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; j = p; }
     q->head = (q->head + 1) % QMAX;
 }
+/* an internal entry left the queue (under q->lock): the class it was reported as is no longer "new"
+ * unless another entry of that class is still there (bug: the bit outlived the entry, and a wait whose
+ * peeks never covered that class returned at once for ever: MsgWait + PeekMessage(PM_QS_POSTMESSAGE)
+ * after one IME commit spun) */
+static void internal_left_locked(struct tt_msgq *q, uint16_t qs)
+{
+    uint32_t rem = q->quit ? (uint32_t)QS_POSTED_ : 0;
+    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) rem |= qs_report(q->qs[i]);
+    uint32_t drop = qs_report(qs) & ~rem;
+    if (drop) __atomic_and_fetch(&q->changed, ~drop, __ATOMIC_ACQ_REL);
+}
 /* fetch the next message; returns false if nothing available. Windows' order: posted messages, the
  * quit flag, hardware input, WM_PAINT, WM_TIMER (sent messages are handled before any of them).
  * qsmask (PeekMessage's PM_QS_* high word, 0: all) picks the classes; Titania's internal messages
@@ -1883,33 +1919,49 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
 {
     if (hw) *hw = false;
     struct tt_msgq *q = my_queue();
-    process_sent(q);
     uint32_t mask = qsmask ? qsmask : 0xFFFF;
     if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
+    /* the "new" bits go before the sent messages are handled: one sent meanwhile keeps its
+     * QS_SENDMESSAGE (bug: cleared after, a message sent in between was neither handled nor new, and
+     * MsgWaitForMultipleObjects slept while the sender waited) */
     if (__atomic_load_n(&q->changed, __ATOMIC_RELAXED) & mask) __atomic_and_fetch(&q->changed, ~(mask & 0xFFFF), __ATOMIC_ACQ_REL);
-    if ((mask & QS_TIMER_) && __atomic_load_n(&q->timers, __ATOMIC_RELAXED)) {   /* timers due now were looked at */
-        pthread_mutex_lock(&q->lock); q->timers_seen = now_ms() + 1; pthread_mutex_unlock(&q->lock);
-    }
-    /* Empty-queue fast path (games poll PeekMessage every frame): nothing posted, no quit, no
-     * timers -> skip the lock. A message posted concurrently is seen on the next call; waiters
-     * read their wake sequence before peeking, so no wakeup is lost. */
+    process_sent(q);
+    /* a timer is due: the lock is taken only then (games poll PeekMessage every frame, often with
+     * a timer set that is not due) */
+    uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_ms() : 0;
+    bool timer_due = due != ~0ull && tnow >= due;
+    if ((mask & QS_TIMER_) && timer_due) { pthread_mutex_lock(&q->lock); q->timers_seen = tnow + 1; pthread_mutex_unlock(&q->lock); }   /* timers due now were looked at */
+    int key_skipped;   /* ring position (from head) of the first key the filter skipped (below) */
+    /* Empty-queue fast path: nothing posted, no quit -> skip the lock. A message posted
+     * concurrently is seen on the next call; waiters read their wake sequence before peeking, so no
+     * wakeup is lost. */
     if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) && !__atomic_load_n(&q->timers, __ATOMIC_ACQUIRE))
+        !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE))
         goto paint;
     pthread_mutex_lock(&q->lock);
+    /* an input-ordered internal message passes any filter, but never a key the filter left in the
+     * queue before it (bug: PeekMessage(WM_MOUSEFIRST..WM_MOUSELAST) skipped a queued key and ran the
+     * input method's commit behind it: the text came before the key's character) */
+    key_skipped = QMAX;
     for (int pass = 0; pass < 2; pass++) {   /* 0: posted (and internal), 1: hardware input */
         for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
             MSG *m = &q->ring[i];
             uint16_t c = q->qs[i];
-            if (c == QS_INTERNAL_) { if (pass) continue; }
-            else {
+            int pos = (i - q->head + QMAX) % QMAX;
+            if (c & QS_INTERNAL_) {
+                if (pass != ((c & QS_KEY_) ? 1 : 0)) continue;   /* any filter; input-ordered ones with the input */
+                if ((c & QS_KEY_) && key_skipped < pos) continue;
+            } else {
                 if (pass == 0 ? !(c & QS_POSTED_) : (c & QS_POSTED_)) continue;
-                if (!(c & mask) || !hwnd_matches(filter, m->hwnd) || !range_matches(fmin, fmax, m->message)) continue;
+                if (!(c & mask) || !hwnd_matches(filter, m->hwnd) || !range_matches(fmin, fmax, m->message)) {
+                    if (key_class(c, m->message) && pos < key_skipped) key_skipped = pos;
+                    continue;
+                }
             }
             *out = *m;
             if (hw) *hw = q->hw[i];
             if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
-            if (remove) remove_entry(q, i);
+            if (remove) { remove_entry(q, i); if (c & QS_INTERNAL_) internal_left_locked(q, c); }
             pthread_mutex_unlock(&q->lock);
             return true;
         }
@@ -1941,13 +1993,13 @@ paint:
         if (hit) __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
     }
     /* timers last */
-    if ((mask & QS_TIMER_) && range_matches(fmin, fmax, WM_TIMER) && __atomic_load_n(&q->timers, __ATOMIC_ACQUIRE)) {
+    if ((mask & QS_TIMER_) && timer_due && range_matches(fmin, fmax, WM_TIMER)) {
         pthread_mutex_lock(&q->lock);
         uint64_t now = now_ms();
         for (tt_timer *t = q->timers; t; t = t->next) {
             if (t->due > now || !hwnd_matches(filter, t->hwnd)) continue;
             *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos };
-            if (remove) t->due = now + (t->ms ? t->ms : 1);
+            if (remove) { t->due = now + (t->ms ? t->ms : 1); timers_changed_locked(q); }
             pthread_mutex_unlock(&q->lock);
             return true;
         }
@@ -1996,7 +2048,14 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
 {
     uint32_t b = 0;
     pthread_mutex_lock(&q->lock);
-    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) b |= q->qs[i];
+    bool key_before = false;
+    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+        uint32_t r = qs_report(q->qs[i]);
+        /* an input-ordered internal message behind a key cannot run yet: not one for MsgWait to run */
+        if ((q->qs[i] & QS_INTERNAL_) && (q->qs[i] & QS_KEY_) && key_before) r &= ~(uint32_t)QS_INTERNAL_;
+        if (key_class(q->qs[i], q->ring[i].message)) key_before = true;
+        b |= r;
+    }
     if (q->quit) b |= QS_POSTED_;
     if (q->sent) b |= QS_SENDMESSAGE_;
     if (q->timers) {
@@ -2042,6 +2101,11 @@ static WINAPI BOOL tt_TitaniaInjectKey(UINT evdev, BOOL down, UINT utf32)
 /* test hooks: the compositor holds all of a toplevel's buffers (hold) or releases them; the frame
  * last committed to its surface */
 static bool test_hooks_on(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }
+/* test hook: one of Titania's plain internal messages (a thread call, queued like a configure) for
+ * the calling thread; it does nothing when run */
+bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
+static void test_noop_call(void *) {}
+static WINAPI BOOL tt_TitaniaTestPostCall(void) { return test_hooks_on() && tt_post_thread_call(tt_ensure_thread(), test_noop_call, nullptr); }
 static WINAPI BOOL tt_TitaniaWlTestHold(HWND h, BOOL hold)
 {
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
@@ -2124,7 +2188,7 @@ static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
         int64_t t = next_timer_ms();
-        struct timespec ts = { t / 1000, (t % 1000) * 1000000L };
+        struct timespec ts = { (time_t)(t / 1000), (long)(t % 1000) * 1000000L };
         tt_futex_wait(&me->wake_seq, seq, t >= 0 ? &ts : NULL);
     }
 }
@@ -2143,13 +2207,20 @@ static bool msgwait_ready_ex(bool internal)
 }
 static bool msgwait_ready(void) { return msgwait_ready_ex(true); }
 static void handle_internal(MSG *m);
+/* runs Titania's internal messages (MsgWaitForMultipleObjects), but not input-ordered ones behind a
+ * queued key: they wait for the program to retrieve it (bug: run at once, the input method's commit
+ * overtook a key already queued; then, behind any input, a mouse move held them back too) */
 static void drain_internal(struct tt_msgq *q)
 {
     for (;;) {
-        MSG m; bool found = false;
+        MSG m; bool found = false, key_before = false;
         pthread_mutex_lock(&q->lock);
-        for (int i = q->head; i != q->tail; i = (i + 1) % QMAX)
-            if (q->qs[i] == QS_INTERNAL_) { m = q->ring[i]; remove_entry(q, i); found = true; break; }
+        for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+            uint16_t c = q->qs[i];
+            if (!(c & QS_INTERNAL_)) { if (key_class(c, q->ring[i].message)) key_before = true; continue; }
+            if ((c & QS_KEY_) && key_before) continue;
+            m = q->ring[i]; remove_entry(q, i); internal_left_locked(q, c); found = true; break;
+        }
         pthread_mutex_unlock(&q->lock);
         if (!found) return;
         if (m.message == TT_WM_CONFIGURE) handle_internal(&m);
@@ -2191,11 +2262,15 @@ static WINAPI DWORD tt_GetQueueStatus(UINT f)
 {
     if (f & ~(0x1CFFu /* QS_ALLINPUT */ | QS_ALLPOSTMESSAGE_ | 0x8000 /* QS_SMRESULT */)) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return 0; }
     struct tt_msgq *q = my_queue();
+    /* nothing runs here (Windows calls no window procedure from it); Titania's internal messages
+     * show as the class PeekMessage retrieves them with, so a loop gated on this opens and its
+     * PeekMessage runs them (bug: never reported, the gate stayed shut and the input method's text
+     * never came) */
     uint32_t wake = queue_wake_bits(q) & f;
     uint32_t ch = __atomic_fetch_and(&q->changed, ~(uint32_t)f, __ATOMIC_ACQ_REL) & f;
     return (wake << 16) | ch;   /* high word: in the queue; low word: new since the last look */
 }
-/* keyboard or mouse-button input waiting */
+/* keyboard or mouse-button input waiting (the input method's events count as keys; nothing runs here) */
 static WINAPI BOOL tt_GetInputState(void) { return (queue_wake_bits(my_queue()) & (QS_KEY_ | QS_MOUSEBUTTON_)) != 0; }
 
 static WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l);
@@ -2248,6 +2323,7 @@ static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
     for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id) break;
     if (!t) { t = ((tt_timer*)calloc(1, sizeof *t)); t->next = q->timers; q->timers = t; if (!h) { static UINT_PTR next = 0x7000; id = ++next; } }
     t->hwnd = h; t->id = id; t->ms = ms < 10 ? 10 : ms; t->due = now_ms() + t->ms; t->proc = proc;
+    timers_changed_locked(q);
     pthread_mutex_unlock(&q->lock);
     tt_thread_wake(q->owner);
     return id ? id : 1;
@@ -2257,6 +2333,7 @@ static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
     struct tt_msgq *q = my_queue();
     pthread_mutex_lock(&q->lock);
     for (tt_timer **pp = &q->timers; *pp; pp = &(*pp)->next) if ((*pp)->hwnd == h && (*pp)->id == id) { tt_timer *t = *pp; *pp = t->next; free(t); break; }
+    timers_changed_locked(q);
     pthread_mutex_unlock(&q->lock);
     return TRUE;
 }
@@ -4952,7 +5029,7 @@ static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }
 static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return iswupper(c); }
 static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return iswlower(c); }
 
-TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
+TT_EXPORTS("user32", user32_testhooks, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
     TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace))
 TT_EXPORTS("user32", user32,
     TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW), TT_X(UnregisterClassA),

@@ -7,6 +7,7 @@
  * characters of a key-down. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <windows.h>
 
 static int fails;
@@ -15,10 +16,13 @@ static int fails;
 #define CHECKQ(f, want) do { DWORD got_ = GetQueueStatus(f), want_ = (want); if (got_ != want_) { printf("FAIL line %d: GetQueueStatus(%s) = %08lx, want %08lx\n", __LINE__, #f, (unsigned long)got_, (unsigned long)want_); fails++; } } while (0)
 
 static HWND g_hwnd;
-static int user_msgs, paints;
+static int user_msgs, paints, chars_seen, ime_seen;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_USER) { user_msgs++; return 0; }
+    if (m == WM_USER + 31) return 31;
+    if (m == WM_CHAR) chars_seen++;
+    if (m == WM_IME_COMPOSITION) ime_seen++;
     if (m == WM_PAINT) { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); paints++; return 0; }
     return DefWindowProcW(h, m, w, l);
 }
@@ -355,8 +359,167 @@ static void test_post_race(void)
     flush();
 }
 
-int main(void)
+/* timers come due on time whatever was set before them: PeekMessage looks at timers only from the
+ * soonest due time on, which SetTimer, KillTimer and each firing keep current (a 600 s timer set
+ * first must not hide a 30 ms one; killing the soonest must not hide the next) */
+static int wait_timer(UINT_PTR id, DWORD within, int *others)
 {
+    MSG msg; DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < within) {
+        while (PeekMessageW(&msg, g_hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) {
+            if (msg.wParam == id) return (int)(GetTickCount() - t0);
+            if (others) (*others)++;
+        }
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_TIMER);
+    }
+    return -1;
+}
+static void test_timer_due(void)
+{
+    flush();
+    int others = 0;
+    SetTimer(g_hwnd, 101, 600000, NULL);
+    SetTimer(g_hwnd, 102, 30, NULL);
+    int t = wait_timer(102, 1000, &others);
+    CHECK(t >= 0 && t < 400 && others == 0);
+    int n = 0;   /* it fires again and again (re-armed on each retrieval) */
+    for (int i = 0; i < 3; i++) if (wait_timer(102, 400, NULL) >= 0) n++;
+    CHECK(n == 3);
+    KillTimer(g_hwnd, 102);
+    SetTimer(g_hwnd, 103, 40, NULL);
+    SetTimer(g_hwnd, 104, 120, NULL);
+    KillTimer(g_hwnd, 103);   /* the soonest goes: the next still fires */
+    others = 0;
+    t = wait_timer(104, 1000, &others);
+    CHECK(t >= 0 && t < 600 && others == 0);
+    KillTimer(g_hwnd, 104);
+    KillTimer(g_hwnd, 101);
+    MSG msg;
+    CHECK(!PeekMessageW(&msg, g_hwnd, WM_TIMER, WM_TIMER, PM_REMOVE));
+    flush();
+}
+
+/* cross-thread SendMessage against a UI loop of PeekMessage + MsgWaitForMultipleObjects(QS_ALLINPUT):
+ * the UI thread never sleeps with a sent message pending (bug: PeekMessage cleared QS_SENDMESSAGE
+ * after handling the sent messages, so one sent in between was neither handled nor new). A watchdog
+ * counts every half second without progress and frees the UI thread with a post. The window is
+ * narrow: run_tests.sh runs this alone ("sendstress") on one CPU (taskset -c 0), where preemption
+ * lands in it (without the fix: 10 stalls in 40 s; spread over all CPUs 5 in 16M sends).
+ * Seconds: MQ_SEND_SECS (default 20: without the fix ~5 stalls expected, a pass is < 1%). */
+static volatile LONG st_stop, st_done, st_stalls;
+static DWORD WINAPI st_sender(void *p) { while (!st_stop) { SendMessageW(g_hwnd, WM_USER + 31, 0, 0); InterlockedIncrement(&st_done); } return 0; }
+static DWORD WINAPI st_watchdog(void *p)
+{
+    LONG last = -1;
+    while (!st_stop) {
+        Sleep(500);
+        if (st_stop) break;
+        if (st_done == last) { InterlockedIncrement(&st_stalls); PostMessageW(g_hwnd, WM_NULL, 0, 0); }
+        last = st_done;
+    }
+    return 0;
+}
+static void test_send_stress(void)
+{
+    MSG msg;
+    flush();
+    const char *e = getenv("MQ_SEND_SECS");
+    DWORD secs = e ? (DWORD)atoi(e) : 20;
+    st_stop = st_done = st_stalls = 0;
+    HANDLE t[5];
+    for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, st_sender, NULL, 0, NULL);
+    t[4] = CreateThread(NULL, 0, st_watchdog, NULL, 0, NULL);
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < secs * 1000) {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        MsgWaitForMultipleObjects(0, NULL, FALSE, INFINITE, QS_ALLINPUT);
+    }
+    st_stop = 1;
+    while (MsgWaitForMultipleObjects(5, t, TRUE, 10, QS_ALLINPUT) != WAIT_OBJECT_0) while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    for (int i = 0; i < 5; i++) CloseHandle(t[i]);
+    if (st_stalls) printf("send stress: %ld sends, %ld stalls\n", st_done, st_stalls);
+    CHECK(st_stalls == 0 && st_done > 1000);
+    flush();
+}
+
+/* a loop that looks only when GetQueueStatus / GetInputState say so still gets the input method's
+ * text: Titania's internal messages (here the commit) count as keys there, the gate opens and the
+ * loop's PeekMessage runs them (bug: never reported, the gate stayed shut). Neither function calls a
+ * window procedure (Windows does not; bug: they ran the internal messages, and WM_IME_* / WM_CHAR
+ * arrived re-entrantly from inside the poll). With a mouse move queued first the GetInputState gate
+ * still opens (bug: the commit waited behind any input, also the mouse move that gate ignores). */
+typedef BOOL (WINAPI *inject_ime_t)(const WCHAR *, int, int, const WCHAR *, unsigned, unsigned);
+static inject_ime_t inject_ime;
+static DWORD WINAPI late_commit(void *p) { Sleep(100); inject_ime(L"", -1, -1, L"x", 0, 0); return 0; }
+static void test_gated_internal(void)
+{
+    MSG msg;
+    inject_ime = (inject_ime_t)GetProcAddress(LoadLibraryW(L"imm32.dll"), "TitaniaInjectIme");
+    CHECK(inject_ime != NULL && inject_ime(L"", -1, -1, L"", 0, 0));   /* TITANIA_TEST_HOOKS=1 */
+    if (!inject_ime) return;
+    for (int mode = 0; mode < 4; mode++) {
+        flush();
+        ime_seen = chars_seen = 0;
+        if (mode >= 2) {   /* a mouse move waits in the queue */
+            INPUT in = { INPUT_MOUSE }; in.mi.dx = 3; in.mi.dy = 3; in.mi.dwFlags = MOUSEEVENTF_MOVE;
+            CHECK(SendInput(1, &in, sizeof in) == 1);
+            CHECK(HIWORD(GetQueueStatus(QS_MOUSEMOVE)) & QS_MOUSEMOVE);
+        }
+        CloseHandle(CreateThread(NULL, 0, late_commit, NULL, 0, NULL));
+        DWORD t0 = GetTickCount();
+        int reentered = 0;
+        while (!ime_seen && !chars_seen && GetTickCount() - t0 < 2000) {
+            int before = ime_seen + chars_seen;
+            BOOL open = (mode & 1) ? GetInputState() : (HIWORD(GetQueueStatus(QS_KEY | QS_MOUSEBUTTON | QS_POSTMESSAGE)) != 0);
+            if (ime_seen + chars_seen != before) reentered++;
+            if (open) while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+            Sleep(5);
+        }
+        if (!(ime_seen || chars_seen) || reentered) printf("gated mode %d: ime %d chars %d reentered %d\n", mode, ime_seen, chars_seen, reentered);
+        CHECK(ime_seen > 0 || chars_seen > 0);
+        CHECK(reentered == 0);
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    flush();
+}
+
+/* a wait whose peeks never cover the class an internal message was reported as does not spin once
+ * that message ran (bug: its "new" bit outlived it; MsgWait(QS_ALLINPUT) + PeekMessage(PM_QS_POSTMESSAGE)
+ * after one IME commit woke ~400000 times in 300 ms). The same for a plain internal message (like a
+ * configure, reported as posted) under a PM_QS_INPUT peek. */
+static int spin_wakes(UINT peekflags)
+{
+    MSG m; int wakes = 0;
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < 300) {
+        if (MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT) == WAIT_OBJECT_0) wakes++;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE | peekflags)) { TranslateMessage(&m); DispatchMessageW(&m); }
+    }
+    return wakes;
+}
+static void test_no_spin(void)
+{
+    flush();
+    if (!inject_ime) return;
+    inject_ime(L"", -1, -1, L"x", 0, 0);
+    int w = spin_wakes(PM_QS_POSTMESSAGE | PM_QS_PAINT | PM_QS_SENDMESSAGE);
+    if (w > 3) printf("no spin (IME): %d wakes\n", w);
+    CHECK(w <= 3);
+    CHECK(GetQueueStatus(QS_ALLINPUT) == 0);
+    BOOL (WINAPI *post_call)(void) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaTestPostCall");
+    CHECK(post_call && post_call());
+    if (post_call) {
+        w = spin_wakes(PM_QS_INPUT);
+        if (w > 3) printf("no spin (internal call): %d wakes\n", w);
+        CHECK(w <= 3);
+        CHECK(GetQueueStatus(QS_ALLINPUT) == 0);
+    }
+    flush();
+}
+
+int main(int argc, char **argv)
+{
+    int stress = argc > 1 && !strcmp(argv[1], "sendstress");
     WNDCLASSW wc = { 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"QTest" };
     RegisterClassW(&wc);
     g_hwnd = CreateWindowW(L"QTest", L"q", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, NULL, NULL);
@@ -364,12 +527,18 @@ int main(void)
     flush();
     ev_send = CreateEventW(NULL, FALSE, FALSE, NULL); ev_ack = CreateEventW(NULL, FALSE, FALSE, NULL); ev_stop = CreateEventW(NULL, FALSE, FALSE, NULL);
     HANDLE th = CreateThread(NULL, 0, sender, NULL, 0, NULL);
-    test_GetQueueStatus();
-    test_order();
-    test_hwnd_filter();
-    test_MsgWaitForMultipleObjects();
-    test_post_race();
-    test_TranslateMessage();
+    if (stress) test_send_stress();
+    else {
+        test_GetQueueStatus();
+        test_order();
+        test_hwnd_filter();
+        test_MsgWaitForMultipleObjects();
+        test_post_race();
+        test_TranslateMessage();
+        test_timer_due();
+        test_gated_internal();
+        test_no_spin();
+    }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);
     return fails != 0;

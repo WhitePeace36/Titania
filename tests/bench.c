@@ -49,6 +49,9 @@ int main(void) {
     t = now_ns(); for (int i = 0; i < N; i++) GetTickCount(); printf("GetTickCount                  %7.1f ns\n", (now_ns() - t) / N);
     t = now_ns(); for (int i = 0; i < N; i++) timeGetTime(); printf("timeGetTime                   %7.1f ns\n", (now_ns() - t) / N);
     MSG msg; t = now_ns(); for (int i = 0; i < N / 10; i++) PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE); printf("PeekMessage (empty queue)     %7.1f ns\n", (now_ns() - t) / (N / 10));
+    UINT_PTR tid = SetTimer(NULL, 0, 600000, NULL);   /* a timer that is not due: no lock per call */
+    t = now_ns(); for (int i = 0; i < N / 10; i++) PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE); printf("PeekMessage (timer not due)   %7.1f ns\n", (now_ns() - t) / (N / 10));
+    KillTimer(NULL, tid);
     t = now_ns(); for (int i = 0; i < N / 10; i++) { SetEvent(e); ResetEvent(e); } printf("SetEvent+ResetEvent           %7.1f ns\n", (now_ns() - t) / (N / 10));
     HANDLE mtx = CreateMutexA(NULL, FALSE, NULL); t = now_ns(); for (int i = 0; i < N / 10; i++) { WaitForSingleObject(mtx, INFINITE); ReleaseMutex(mtx); } printf("Mutex wait+release            %7.1f ns\n", (now_ns() - t) / (N / 10));
 
