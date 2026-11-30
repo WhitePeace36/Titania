@@ -107,6 +107,9 @@ static void test_us_keys(void)
 #ifndef SHKEY_Root_HKCU
 enum { SHKEY_Root_HKCU = 1, SHKEY_Root_HKLM = 2, SHKEY_Key_Explorer = 0 };
 #endif
+#ifndef URL_E_INVALID_SYNTAX
+#define URL_E_INVALID_SYNTAX ((HRESULT)0x80041001)
+#endif
 #define AEQ(a, b) (!strcmp((a), (b)))
 static void test_path_strings(void)
 {
@@ -715,6 +718,107 @@ static void test_reg_helpers(void)
     SHDeleteKeyA(HKEY_CURRENT_USER, base);
 }
 
+/* ParseURL, UrlIs, UrlGetPart, UrlApplyScheme, UrlGetLocation, UrlCompare, UrlCreateFromPath,
+ * PathCreateFromUrl(Alloc), PathIsURL */
+static void test_url_family(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    HRESULT (WINAPI *pFromUrlAlloc)(const WCHAR *, WCHAR **, DWORD) = (void *)GetProcAddress(shl, "PathCreateFromUrlAlloc");
+    CHECK(pFromUrlAlloc != NULL);
+    char a[256]; WCHAR w[256]; DWORD n; const char *u;
+
+    /* ParseURL: two or more scheme characters before ':' */
+    {
+        PARSEDURLA pa; PARSEDURLW pw;
+        memset(&pa, 0xd0, sizeof pa); pa.cbSize = sizeof pa; u = "HTTP://host/x";
+        CHECK(ParseURLA(u, &pa) == S_OK && pa.pszProtocol == u && pa.cchProtocol == 4 && pa.pszSuffix == u + 5 && pa.cchSuffix == 8 && pa.nScheme == URL_SCHEME_HTTP);
+        pa.cbSize = sizeof pa; CHECK(ParseURLA("a+-.://x", &pa) == S_OK && pa.nScheme == URL_SCHEME_UNKNOWN && pa.cchProtocol == 4);
+        memset(&pa, 0xd0, sizeof pa); pa.cbSize = sizeof pa;
+        CHECK(ParseURLA("c:\\x", &pa) == URL_E_INVALID_SYNTAX && pa.pszProtocol == NULL && pa.nScheme == 0xd0d0d0d0);
+        pa.cbSize = sizeof pa; CHECK(ParseURLA(" http://x", &pa) == URL_E_INVALID_SYNTAX && ParseURLA("xx$://x", &pa) == URL_E_INVALID_SYNTAX);
+        pa.cbSize = 4; CHECK(ParseURLA("http://x", &pa) == E_INVALIDARG && ParseURLA(NULL, &pa) == E_INVALIDARG);
+        pw.cbSize = sizeof pw; CHECK(ParseURLW(L"mailto:a@b", &pw) == S_OK && pw.nScheme == URL_SCHEME_MAILTO && WEQ(pw.pszSuffix, L"a@b"));
+        pw.cbSize = sizeof pw; CHECK(ParseURLW(L"file:x", &pw) == S_OK && pw.nScheme == URL_SCHEME_FILE && ParseURLW(L"x", NULL) == E_INVALIDARG);
+    }
+
+    /* PathIsURL / UrlIs */
+    CHECK(PathIsURLA("bogusscheme:") && PathIsURLW(L"http:partial") && !PathIsURLA("www.winehq.org") && !PathIsURLA("") && !PathIsURLA(NULL));
+    CHECK(UrlIsA("about:blank", URLIS_OPAQUE) && !UrlIsA("http://x", URLIS_OPAQUE) && UrlIsW(L"mailto://x/y", URLIS_OPAQUE) && !UrlIsW(L"news:", URLIS_OPAQUE));
+    CHECK(UrlIsA("File:partial", URLIS_FILEURL) && !UrlIsA("http://x", URLIS_FILEURL) && UrlIsA("http://x/", URLIS_DIRECTORY) && !UrlIsA("http://x", URLIS_DIRECTORY));
+    CHECK(UrlIsA("http://x?q", URLIS_HASQUERY) && !UrlIsW(L"http://x", URLIS_HASQUERY) && UrlIsA("http://x", URLIS_URL) && !UrlIsA("x", URLIS_URL));
+    CHECK(UrlIsA("javascript:x", URLIS_NOHISTORY) && !UrlIsA("http://x", URLIS_NOHISTORY) && UrlIsA("www.x.org", URLIS_APPLIABLE) && !UrlIsW(NULL, URLIS_URL));
+    CHECK(UrlIsOpaqueA("vbscript:x") && !UrlIsOpaqueW(L"ftp://x") && UrlIsNoHistoryW(L"about:blank") && !UrlIsNoHistoryA(NULL));
+
+    /* UrlGetPart */
+    u = "http://foo:bar@localhost:21/internal.php?query=x&return=y";
+    n = sizeof a; CHECK(UrlGetPartA(u, a, &n, URL_PART_USERNAME, 0) == S_OK && !strcmp(a, "foo") && n == 3);
+    n = sizeof a; CHECK(UrlGetPartA(u, a, &n, URL_PART_PASSWORD, URL_PARTFLAG_KEEPSCHEME) == S_OK && !strcmp(a, "http:bar"));
+    n = sizeof a; CHECK(UrlGetPartA(u, a, &n, URL_PART_PORT, 0) == S_OK && !strcmp(a, "21"));
+    n = sizeof a; CHECK(UrlGetPartA(u, a, &n, URL_PART_QUERY, URL_PARTFLAG_KEEPSCHEME) == S_OK && !strcmp(a, "query=x&return=y"));
+    n = 1; strcpy(a, "x"); CHECK(UrlGetPartA(u, a, &n, URL_PART_HOSTNAME, 0) == E_POINTER && n == 10 && !strcmp(a, "x"));
+    n = sizeof a; CHECK(UrlGetPartA("sChEmE-.+:", a, &n, URL_PART_SCHEME, 0) == S_OK && !strcmp(a, "scheme-.+"));
+    n = 1; strcpy(a, "x"); CHECK(UrlGetPartA("hi", a, &n, URL_PART_SCHEME, 0) == S_FALSE && n == 0 && !a[0]);    /* empty: S_FALSE (A) */
+    n = 1; wcscpy(w, L"x"); CHECK(UrlGetPartW(L"hi", w, &n, URL_PART_SCHEME, 0) == S_OK && n == 0 && !w[0]);    /* ... S_OK (W) */
+    n = sizeof a; strcpy(a, "x"); CHECK(UrlGetPartA("hi", a, &n, URL_PART_HOSTNAME, 0) == E_FAIL && n == sizeof a && !strcmp(a, "x"));
+    n = sizeof a; CHECK(UrlGetPartA("http://localhost/", a, &n, URL_PART_USERNAME, 0) == E_INVALIDARG && UrlGetPartA("http://localhost/", a, &n, URL_PART_PORT, 0) == E_INVALIDARG);
+    n = sizeof a; CHECK(UrlGetPartA("http://user@host@q", a, &n, URL_PART_HOSTNAME, 0) == S_OK && !strcmp(a, "host@q"));
+    n = sizeof a; CHECK(UrlGetPartA("http:/\\localhost/x", a, &n, URL_PART_HOSTNAME, 0) == S_OK && !strcmp(a, "localhost"));
+    n = sizeof a; CHECK(UrlGetPartA("http:localhost/x", a, &n, URL_PART_HOSTNAME, 0) == E_FAIL && UrlGetPartA("about://h/", a, &n, URL_PART_HOSTNAME, 0) == E_FAIL);
+    n = sizeof a; CHECK(UrlGetPartA("file://foo:bar@localhost:21/f?q=x", a, &n, URL_PART_HOSTNAME, URL_PARTFLAG_KEEPSCHEME) == S_OK && !strcmp(a, "foo:bar@localhost:21"));
+    n = sizeof a; CHECK(UrlGetPartA("file://foo:bar@h/f", a, &n, URL_PART_USERNAME, 0) == E_FAIL && UrlGetPartA("file://c:\\x", a, &n, URL_PART_HOSTNAME, 0) == S_FALSE);
+    n = sizeof a; CHECK(UrlGetPartA("http:///index.html", a, &n, URL_PART_HOSTNAME, URL_PARTFLAG_KEEPSCHEME) == S_OK && !strcmp(a, "http:"));
+    n = sizeof a; CHECK(UrlGetPartA("http://host#a?b", a, &n, URL_PART_QUERY, 0) == S_FALSE);
+    n = 0; strcpy(a, "x"); CHECK(UrlGetPartA("hi", a, &n, URL_PART_SCHEME, 0) == E_INVALIDARG && !strcmp(a, "x") && n == 0);
+    n = sizeof a; CHECK(UrlGetPartA(NULL, a, &n, URL_PART_SCHEME, 0) == E_INVALIDARG && UrlGetPartA(u, NULL, &n, URL_PART_SCHEME, 0) == E_INVALIDARG);
+    n = sizeof a; CHECK(UrlGetPartA(u, a, &n, 99, 0) == E_INVALIDARG && UrlGetPartW(L"x:", w, NULL, URL_PART_SCHEME, 0) == E_INVALIDARG);
+
+    /* UrlApplyScheme */
+    n = sizeof a; CHECK(UrlApplySchemeA("www.winehq.org", a, &n, URL_APPLY_GUESSSCHEME) == S_OK && !strcmp(a, "http://www.winehq.org") && n == 21);
+    n = sizeof a; CHECK(UrlApplySchemeA("ftp.winehq.org", a, &n, URL_APPLY_GUESSSCHEME) == S_OK && !strcmp(a, "ftp://ftp.winehq.org"));
+    n = sizeof a; strcpy(a, "untouched"); CHECK(UrlApplySchemeA("winehq.org", a, &n, URL_APPLY_GUESSSCHEME) == S_FALSE && !strcmp(a, "untouched") && n == sizeof a);
+    n = sizeof a; CHECK(UrlApplySchemeA("winehq.org", a, &n, URL_APPLY_DEFAULT) == S_OK && !strcmp(a, "http://winehq.org"));
+    n = sizeof a; CHECK(UrlApplySchemeA("http://x", a, &n, URL_APPLY_DEFAULT) == S_FALSE);
+    n = sizeof a; CHECK(UrlApplySchemeA("http://x", a, &n, URL_APPLY_DEFAULT | URL_APPLY_FORCEAPPLY) == S_OK && !strcmp(a, "http://http://x"));
+    n = sizeof a; CHECK(UrlApplySchemeA("u:\\windows", a, &n, URL_APPLY_GUESSFILE) == S_OK && !strcmp(a, "file:///u:/windows"));
+    n = sizeof w; CHECK(UrlApplySchemeW(L"\\\\server\\share", w, &n, URL_APPLY_GUESSFILE) == S_OK && WEQ(w, L"file://server/share"));
+    n = sizeof a; CHECK(UrlApplySchemeA("aa:\\windows", a, &n, URL_APPLY_GUESSFILE) == S_FALSE && UrlApplySchemeA("", a, &n, URL_APPLY_DEFAULT) == S_OK && !strcmp(a, "http://"));
+    n = 5; strcpy(a, "untouched"); CHECK(UrlApplySchemeA("www.x.org", a, &n, URL_APPLY_GUESSSCHEME) == E_POINTER && n == 17 && !strcmp(a, "untouched"));
+    n = sizeof a; CHECK(UrlApplySchemeA(NULL, a, &n, 1) == E_INVALIDARG && UrlApplySchemeA("x", NULL, &n, 1) == E_INVALIDARG && UrlApplySchemeW(L"x", w, NULL, 1) == E_INVALIDARG);
+
+    /* UrlGetLocation / UrlCompare */
+    u = "http://x/y#frag"; CHECK(UrlGetLocationA(u) == u + 10 && UrlGetLocationA("file:///c:/x#y") == NULL && UrlGetLocationA("x#y") == NULL && UrlGetLocationW(L"http://x") == NULL);
+    CHECK(UrlCompareA("http://x/", "http://x", TRUE) == 0 && UrlCompareA("http://x/", "http://x", FALSE) > 0 && UrlCompareW(L"http://A", L"http://a", FALSE) < 0);
+
+    /* UrlCreateFromPath */
+    n = sizeof a; CHECK(UrlCreateFromPathA("c:\\foo/b a%r", a, &n, 0) == S_OK && !strcmp(a, "file:///c:/foo/b%20a%25r") && n == strlen(a));
+    n = sizeof a; CHECK(UrlCreateFromPathA("foo\\bar", a, &n, 0) == S_OK && !strcmp(a, "file:foo/bar"));
+    n = sizeof a; CHECK(UrlCreateFromPathA("\\foo\\bar", a, &n, 0) == S_OK && !strcmp(a, "file:///foo/bar"));
+    n = sizeof w; CHECK(UrlCreateFromPathW(L"\\\\srv\\share\\f", w, &n, 0) == S_OK && WEQ(w, L"file://srv/share/f"));
+    n = sizeof a; CHECK(UrlCreateFromPathA("xx:c:\\foo", a, &n, 0) == S_FALSE && !strcmp(a, "xx:c:\\foo"));
+    n = 4; CHECK(UrlCreateFromPathA("c:\\x", a, &n, 0) == E_POINTER && n == 13 && UrlCreateFromPathA(NULL, a, &n, 0) == E_INVALIDARG);
+
+    /* PathCreateFromUrl: slashes after "file:" decide; escapes decoded except after 2 or 4 before a drive */
+    {
+        static const struct { const char *url, *path; } t[] = {
+            { "file:c|/foo/bar", "c:\\foo\\bar" }, { "file:cx|/foo/bar", "cx|\\foo\\bar" }, { "file:/foo%20ba%2fr", "\\foo ba/r" },
+            { "file://c:/foo%20ba%2fr", "c:\\foo%20ba%2fr" }, { "file://c|/d|/x", "c:\\d|\\x" }, { "file://localhost/c:/foo/bar", "c:\\foo\\bar" },
+            { "file://host/c:/foo", "\\\\hostc:\\foo" }, { "file://host/foo/bar", "\\\\host\\foo\\bar" }, { "file://c%3a/x/../y", "\\\\c:\\x\\..\\y" },
+            { "file:///c:/foo%20ba%2fr", "c:\\foo ba/r" }, { "file:///localhost/c:/x", "\\localhost\\c:\\x" }, { "file:////foo%20x", "\\\\foo%20x" },
+            { "file://///c:/foo%20x", "\\\\c:\\foo x" }, { "File:///c:/x", "c:\\x" }, { "file:%5C%5Chost%5Cc:/x", "\\\\host\\c:\\x" },
+        };
+        for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+            n = sizeof a; HRESULT hr = PathCreateFromUrlA(t[i].url, a, &n, 0);
+            if (hr != S_OK || strcmp(a, t[i].path) || n != strlen(a)) { printf("PathCreateFromUrlA(%s) %lx '%s'\n", t[i].url, hr, a); fails++; }
+        }
+        n = 2; CHECK(PathCreateFromUrlW(L"file:///c:/x", w, &n, 0) == E_POINTER && n == 5);
+        n = 0xdeca; CHECK(PathCreateFromUrlA("file://foo", NULL, &n, 0) == E_INVALIDARG && n == 0xdeca);
+        n = sizeof a; CHECK(PathCreateFromUrlA("http://foo/bar", a, &n, 0) == E_INVALIDARG && PathCreateFromUrlA("c:\\foo", a, &n, 0) == E_INVALIDARG);
+        WCHAR *p = NULL;
+        CHECK(pFromUrlAlloc && pFromUrlAlloc(L"file:///c:/a%20b", &p, 0) == S_OK && WEQ(p, L"c:\\a b") && LocalSize(p) >= 14); LocalFree(p);
+        p = (WCHAR *)1; CHECK(pFromUrlAlloc && pFromUrlAlloc(L"http://x", &p, 0) == E_INVALIDARG && p == NULL && pFromUrlAlloc(L"file:x", NULL, 0) == E_INVALIDARG);
+    }
+}
+
 int main(void)
 {
     WCHAR buf[MAX_PATH];
@@ -890,6 +994,7 @@ int main(void)
     test_path_files();
     test_str_family();
     test_reg_helpers();
+    test_url_family();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }

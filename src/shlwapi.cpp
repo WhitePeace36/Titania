@@ -27,7 +27,6 @@ char *unix_of(const WCHAR *p) { char *u = tt_w2u(p, -1); char *x = tt_win_to_uni
 
 /* ------------------------------------------------------------------ Path* */
 
-static WINAPI BOOL tt_PathIsURLW(const WCHAR *p) { if (!p) return FALSE; const WCHAR *c = p; while (*c && (iswalnum(*c) || *c == '+' || *c == '-' || *c == '.')) c++; return c - p > 1 && *c == ':' && c[1] != 0; }
 /* UrlEscape: percent-encode unsafe characters; the query/fragment stays as is unless
  * URL_ESCAPE_SEGMENT_ONLY (0x2000); URL_ESCAPE_PERCENT (0x1000) also encodes '%',
  * URL_ESCAPE_SPACES_ONLY (0x4000000) encodes only spaces */
@@ -111,37 +110,6 @@ template <typename C> static LONG url_unescape(C *url, C *out, DWORD *len, DWORD
 static WINAPI LONG tt_UrlUnescapeW(WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
 { return url_unescape<char16_t>((char16_t *)url, (char16_t *)out, len, flags, flags & 0x40000); }
 static WINAPI LONG tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags) { return url_unescape<char>(url, out, len, flags, false); }
-static WINAPI LONG tt_PathCreateFromUrlW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD r)
-{
-    (void)r;
-    if (!url || !out || !len) return E_INVALIDARG;
-    ws u = W(url);
-    if (u.compare(0, 7, u"file://") && u.compare(0, 7, u"FILE://")) return E_INVALIDARG;
-    u = u.substr(u.compare(0, 8, u"file:///") == 0 ? 8 : 7);
-    ws res;
-    for (size_t i = 0; i < u.size(); i++) {
-        if (u[i] == u'%' && i + 2 < u.size() && iswxdigit(u[i + 1]) && iswxdigit(u[i + 2])) { char h[3] = { (char)u[i + 1], (char)u[i + 2], 0 }; res += (char16_t)strtol(h, NULL, 16); i += 2; }
-        else res += u[i] == u'/' ? u'\\' : u[i];
-    }
-    if (*len < res.size() + 1) { *len = (DWORD)res.size() + 1; return E_POINTER; }
-    put(out, res, *len); *len = (DWORD)res.size();
-    return S_OK;
-}
-static WINAPI LONG tt_UrlCreateFromPathW(const WCHAR *path, WCHAR *out, DWORD *len, DWORD r)
-{
-    (void)r;
-    if (!path || !out || !len) return E_INVALIDARG;
-    if (tt_PathIsURLW(path)) { size_t n = tt_wcslen(path); if (*len < n + 1) { *len = (DWORD)n + 1; return E_POINTER; } memcpy(out, path, (n + 1) * 2); *len = (DWORD)n; return S_FALSE; }
-    ws res = u"file:///";
-    for (const WCHAR *p = path; *p; p++) {
-        if (*p == '\\') res += u'/';
-        else if (*p == ' ' || *p == '%' || *p == '#') { char b[4]; snprintf(b, sizeof b, "%%%02X", (unsigned)*p); for (char *c = b; *c; c++) res += (char16_t)*c; }
-        else res += (char16_t)*p;
-    }
-    if (*len < res.size() + 1) { *len = (DWORD)res.size() + 1; return E_POINTER; }
-    put(out, res, *len); *len = (DWORD)res.size();
-    return S_OK;
-}
 
 /* ------------------------------------------------------------------ Str* */
 
@@ -501,9 +469,7 @@ static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
 TT_EXPORTS("ole32", ole32_streams, TT_X(CreateStreamOnHGlobal), TT_X(GetHGlobalFromStream))
 
 TT_EXPORTS("shlwapi", shlwapi,
-    TT_X(PathIsURLW), TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(UrlUnescapeW), TT_X(UrlUnescapeA), TT_X(PathCreateFromUrlW),
-    TT_X(UrlCreateFromPathW),
-    TT_X(StrCmpLogicalW),
+    TT_X(UrlEscapeW), TT_X(UrlEscapeA), TT_X(UrlUnescapeW), TT_X(UrlUnescapeA), TT_X(StrCmpLogicalW),
     TT_X(StrFormatByteSizeW), TT_X(StrFormatByteSizeEx), TT_X(StrFormatByteSize64A), TT_X(StrFormatByteSizeA),
     TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA), { "wvsprintfWrapW", (void *)tt_wvsprintfW },
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),
