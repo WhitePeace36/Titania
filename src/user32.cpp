@@ -1029,6 +1029,7 @@ static WINAPI BOOL tt_DestroyWindow(HWND h)
     { extern void tt_gl_window_destroyed(HWND); tt_gl_window_destroyed(w->hwnd); }   /* its EGL surface, before the Wayland one goes */
     { extern void tt_gdi_window_destroyed(tt_window *); tt_gdi_window_destroyed(w); }   /* its surface and own DC */
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
+    tt_wlhints_destroyed(w);
     if (focus_hwnd == h) focus_hwnd = NULL;
     if (active_hwnd == h) active_hwnd = NULL;
     if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */

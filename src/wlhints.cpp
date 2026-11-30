@@ -76,7 +76,7 @@ static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
 }
 static void update_icon(tt_window *w)
 {
-    if (!w || !w->wl || !tt_wl_icon_supported()) return;
+    if (!w || !w->wl || w->wl_popup || !tt_wl_icon_supported()) return;   /* xdg_popups carry no icon */
     tt_wl_set_icon(w->wl, icon_images(w));
 }
 static HICON small_from_big(HICON big)
@@ -107,6 +107,11 @@ LRESULT tt_wlhints_set_icon(tt_window *w, WPARAM type, HICON icon)
     }
     update_icon(w);
     return (LRESULT)ret;
+}
+/* DestroyWindow: the small icon made from the big one is the window's own (it outlived the window) */
+void tt_wlhints_destroyed(tt_window *w)
+{
+    if (w && w->icon_small2) { destroy_icon(w->icon_small2); w->icon_small2 = nullptr; }
 }
 LRESULT tt_wlhints_get_icon(tt_window *w, WPARAM type)
 {
@@ -180,10 +185,12 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
 /* what a toplevel's Wayland surface carries: 0 its content-type-v1 type (0 none), 1 its shortcuts
  * inhibitor (0 none, 1 inactive, 2 active, 3 none: the user deactivated it; 0x10: the compositor
  * deactivates it now, as its escape shortcut would, then the state), 2 the images of its icon (0 the default icon), 3 its set_icon
- * requests, 4 owned-window state (1 xdg parent, 2 xdg_dialog_v1, 4 modal), 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
+ * requests, 4 owned-window state (1 xdg parent, 2 xdg_dialog_v1, 4 modal), 0x20 (any h): the icon
+ * image sets alive in the process, 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
  * for a window without a Wayland toplevel */
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
+    if (what == 0x20) return hooks_on() ? tt_wl_test_icon(nullptr, 2) : -1;
     tt_window *w = hooks_on() ? tt_window_get(h) : nullptr;
     if (!w || !w->wl) return -1;
     switch (what) {

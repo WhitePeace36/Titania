@@ -865,9 +865,11 @@ static void apply_icon(struct tt_wl_window *ww)
     if (!ti_icon.mgr || !ww->top || !wl.shm) return;
     std::vector<tt_wl_icon_image> *imgs = ww->icon_images;
     if (!imgs || imgs->empty()) {
-        if (ww->icon_on_top) { xdg_toplevel_icon_manager_v1_set_icon(ti_icon.mgr, ww->top, NULL); ww->icon_requests++; }
+        bool sent = ww->icon_on_top;
+        if (sent) { xdg_toplevel_icon_manager_v1_set_icon(ti_icon.mgr, ww->top, NULL); ww->icon_requests++; }
         ww->icon_on_top = false;
         icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL;
+        if (!sent) return;   /* nothing changed on the toplevel: no commit */
     } else {
         size_t total = 0;
         for (const tt_wl_icon_image &i : *imgs) total += (size_t)i.size * i.size * 4;
@@ -897,20 +899,22 @@ static void apply_icon(struct tt_wl_window *ww)
     if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* double-buffered */
 }
 bool tt_wl_icon_known(struct tt_wl_window *ww) { return ww && ww->icon_images; }
+static int icon_sets;   /* image sets alive (test hook: freed with their window) */
 void tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image> &images)
 {
     if (!ww || !wl.ok) return;
     tt_wl_lock();
-    if (!ww->icon_images) ww->icon_images = new std::vector<tt_wl_icon_image>;
+    if (!ww->icon_images) { ww->icon_images = new std::vector<tt_wl_icon_image>; icon_sets++; }
     *ww->icon_images = images;
     apply_icon(ww);
     tt_wl_unlock();
     flush();
 }
-/* test hooks: 0 images on the toplevel now, 1 set_icon requests so far, 0x100 + size: the centre
- * pixel of the image of that size (0 none) */
+/* test hooks: 0 images on the toplevel now, 1 set_icon requests so far, 2 image sets alive in the
+ * process (ww may be NULL), 0x100 + size: the centre pixel of the image of that size (0 none) */
 int tt_wl_test_icon(struct tt_wl_window *ww, int what)
 {
+    if (what == 2) { tt_wl_lock(); int n = icon_sets; tt_wl_unlock(); return n; }
     if (!ww) return -1;
     tt_wl_lock();
     int r = 0;
@@ -1415,6 +1419,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     drop_dialog(ww);
     if (ww->top) xdg_toplevel_destroy(ww->top);
     icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL; ww->icon_on_top = false;
+    if (ww->icon_images) { delete ww->icon_images; ww->icon_images = NULL; icon_sets--; }   /* the struct is kept, its pixels not */
     if (ww->xdg) xdg_surface_destroy(ww->xdg);
     if (ww->fscale) wp_fractional_scale_v1_destroy(ww->fscale);
     if (ww->viewport) wp_viewport_destroy(ww->viewport);

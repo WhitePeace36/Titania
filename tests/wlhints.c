@@ -419,7 +419,15 @@ static void test_icon_messages(void)
     CHECK(SETICON(h, ICON_BIG, NULL) == big);
     CHECK(GETICON(h, ICON_BIG) == NULL && GETICON(h, ICON_SMALL2) == NULL);
     CHECK(SendMessageW((HWND)0x7654, WM_SETICON, ICON_BIG, (LPARAM)big) == 0);
+    /* the small icon made from the big one goes with the window (it was never destroyed) */
+    CHECK(SETICON(h, ICON_BIG, big) == NULL);
+    made = GETICON(h, ICON_SMALL2);
+    CHECK(made && made != big && GetIconInfo(made, &ii));
+    if (made && GetIconInfo(made, &ii)) { DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask); }
     DestroyWindow(h);
+    CHECK(!GetIconInfo(made, &ii));
+    CHECK(GetIconInfo(big, &ii));                          /* the application's own icon stays its own */
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
     DestroyIcon(big); DestroyIcon(small);
 }
 /* xdg-toplevel-icon: the window icon (else the class icons) on the toplevel, at its own sizes and the
@@ -430,8 +438,17 @@ static void test_icon_wayland(void)
     wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"WlHintsIcon";
     wc.hIcon = make_icon(32, 0xFFFF0000); wc.hIconSm = make_icon(16, 0xFF00FF00);
     CHECK(RegisterClassExW(&wc));
+    int sets = hints(NULL, 0x20);                            /* icon image sets alive */
     HWND h = CreateWindowExW(0, L"WlHintsIcon", L"icon", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 200, 120, NULL, NULL, wc.hInstance, NULL);
     pump_for(300);
+    CHECK(hints(NULL, 0x20) == sets + 1);
+    /* a menu (an xdg_popup of h's surface) carries no icon: none is made for it */
+    HWND menu = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 50, 50, 60, 40, h, NULL, wc.hInstance, NULL);
+    CHECK(menu != NULL);
+    ShowWindow(menu, SW_SHOWNA);
+    pump_for(200);
+    CHECK(hints(NULL, 0x20) == sets + 1);
+    DestroyWindow(menu);
     int n = hints(h, 2), req = hints(h, 3);
     printf("toplevel icon: %d images\n", n);
     CHECK(n >= 2 && req >= 1);
@@ -465,6 +482,7 @@ static void test_icon_wayland(void)
     CHECK(hints(plain, 2) == 0 && hints(plain, 3) == 2);
     DestroyWindow(plain); DestroyWindow(h);
     CHECK(hints(h, 2) == -1);
+    CHECK(hints(NULL, 0x20) == sets);                        /* the images went with their windows */
     DestroyIcon(one);
     pump_for(100);
 }
