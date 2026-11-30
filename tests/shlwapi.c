@@ -1,9 +1,14 @@
 /* shlwapi Path*, Str*, SH*, color and stream functions; user32 wsprintf. Expected values follow
  * Microsoft's documentation examples and Wine's shlwapi tests. */
+#define COBJMACROS
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <windows.h>
 #include <shlwapi.h>
+#include <ocidl.h>
+#include <docobj.h>
+#include <olectl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -819,6 +824,228 @@ static void test_url_family(void)
     }
 }
 
+/* file streams (SHCreateStreamOnFile*), IStream_* helpers, IUnknown_* helpers, connection points */
+typedef struct Mock {
+    IObjectWithSite ows; IServiceProvider sp; IOleWindow ow; IPersist ps; IOleCommandTarget ct; IPropertyBag pb;
+    IConnectionPointContainer cpc; IConnectionPoint cp; IEnumConnections en; IDispatch disp;
+    LONG ref; DWORD ifaces; IUnknown *site; IUnknown *sink; int calls, last_id, last_args, en_pos; VARTYPE bag_vt;
+} Mock;
+enum { M_OWS = 1, M_SP = 2, M_OW = 4, M_PS = 8, M_CT = 16, M_PB = 32, M_CPC = 64, M_DISP = 128 };
+#define MOCK(p, f) ((Mock *)((char *)(p) - offsetof(Mock, f)))
+static HRESULT mock_qi(Mock *m, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (IsEqualIID(iid, &IID_IUnknown)) *out = &m->ows;
+    else if (IsEqualIID(iid, &IID_IObjectWithSite) && (m->ifaces & M_OWS)) *out = &m->ows;
+    else if (IsEqualIID(iid, &IID_IServiceProvider) && (m->ifaces & M_SP)) *out = &m->sp;
+    else if (IsEqualIID(iid, &IID_IOleWindow) && (m->ifaces & M_OW)) *out = &m->ow;
+    else if (IsEqualIID(iid, &IID_IPersist) && (m->ifaces & M_PS)) *out = &m->ps;
+    else if (IsEqualIID(iid, &IID_IOleCommandTarget) && (m->ifaces & M_CT)) *out = &m->ct;
+    else if (IsEqualIID(iid, &IID_IPropertyBag) && (m->ifaces & M_PB)) *out = &m->pb;
+    else if (IsEqualIID(iid, &IID_IConnectionPointContainer) && (m->ifaces & M_CPC)) *out = &m->cpc;
+    else if (IsEqualIID(iid, &IID_IDispatch) && (m->ifaces & M_DISP)) *out = &m->disp;
+    if (!*out) return E_NOINTERFACE;
+    m->ref++;
+    return S_OK;
+}
+#define MOCK_IUNK(pfx, field) \
+    static HRESULT WINAPI pfx##_qi(void *p, REFIID iid, void **out) { return mock_qi(MOCK(p, field), iid, out); } \
+    static ULONG WINAPI pfx##_addref(void *p) { return ++MOCK(p, field)->ref; } \
+    static ULONG WINAPI pfx##_release(void *p) { return --MOCK(p, field)->ref; }
+MOCK_IUNK(ows, ows) MOCK_IUNK(sp, sp) MOCK_IUNK(ow, ow) MOCK_IUNK(ps, ps) MOCK_IUNK(ct, ct) MOCK_IUNK(pb, pb) MOCK_IUNK(cpc, cpc)
+MOCK_IUNK(cp, cp) MOCK_IUNK(disp, disp)
+static HRESULT WINAPI ows_SetSite(IObjectWithSite *p, IUnknown *s) { Mock *m = MOCK(p, ows); m->site = s; m->calls++; return S_OK; }
+static HRESULT WINAPI ows_GetSite(IObjectWithSite *p, REFIID iid, void **out) { Mock *m = MOCK(p, ows); m->calls++; if (!m->site) { *out = NULL; return E_FAIL; } return IUnknown_QueryInterface(m->site, iid, out); }
+static IObjectWithSiteVtbl ows_vtbl = { (void *)ows_qi, (void *)ows_addref, (void *)ows_release, ows_SetSite, ows_GetSite };
+static HRESULT WINAPI sp_QueryService(IServiceProvider *p, REFGUID sid, REFIID iid, void **out)
+{
+    Mock *m = MOCK(p, sp); m->calls++;
+    if (!IsEqualGUID(sid, &IID_IOleCommandTarget)) { *out = NULL; return E_NOINTERFACE; }
+    return mock_qi(m, iid, out);
+}
+static IServiceProviderVtbl sp_vtbl = { (void *)sp_qi, (void *)sp_addref, (void *)sp_release, sp_QueryService };
+static HRESULT WINAPI ow_GetWindow(IOleWindow *p, HWND *h) { MOCK(p, ow)->calls++; *h = (HWND)0x1234; return S_OK; }
+static HRESULT WINAPI ow_CSH(IOleWindow *p, BOOL b) { (void)p; (void)b; return E_NOTIMPL; }
+static IOleWindowVtbl ow_vtbl = { (void *)ow_qi, (void *)ow_addref, (void *)ow_release, ow_GetWindow, ow_CSH };
+static const GUID mock_clsid = { 0x12345678, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+static HRESULT WINAPI ps_GetClassID(IPersist *p, CLSID *c) { MOCK(p, ps)->calls++; *c = mock_clsid; return 0x8fff2222; }
+static IPersistVtbl ps_vtbl = { (void *)ps_qi, (void *)ps_addref, (void *)ps_release, ps_GetClassID };
+static HRESULT WINAPI ct_QueryStatus(IOleCommandTarget *p, const GUID *g, ULONG n, OLECMD *c, OLECMDTEXT *t) { (void)g; (void)c; (void)t; Mock *m = MOCK(p, ct); m->calls++; m->last_args = (int)n; return S_OK; }
+static HRESULT WINAPI ct_Exec(IOleCommandTarget *p, const GUID *g, DWORD id, DWORD opt, VARIANT *in, VARIANT *out) { (void)g; (void)opt; (void)in; (void)out; Mock *m = MOCK(p, ct); m->calls++; m->last_id = (int)id; return 0x7ff0; }
+static IOleCommandTargetVtbl ct_vtbl = { (void *)ct_qi, (void *)ct_addref, (void *)ct_release, ct_QueryStatus, ct_Exec };
+static HRESULT WINAPI pb_Read(IPropertyBag *p, LPCOLESTR name, VARIANT *v, IErrorLog *log)
+{
+    (void)log; Mock *m = MOCK(p, pb); m->calls++;
+    if (wcscmp(name, L"val")) return E_FAIL;
+    V_VT(v) = m->bag_vt; V_I4(v) = 0x55;
+    return S_OK;
+}
+static HRESULT WINAPI pb_Write(IPropertyBag *p, LPCOLESTR n, VARIANT *v) { (void)p; (void)n; (void)v; return E_NOTIMPL; }
+static IPropertyBagVtbl pb_vtbl = { (void *)pb_qi, (void *)pb_addref, (void *)pb_release, pb_Read, pb_Write };
+static HRESULT WINAPI cpc_Enum(IConnectionPointContainer *p, IEnumConnectionPoints **e) { (void)p; *e = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI cpc_Find(IConnectionPointContainer *p, REFIID iid, IConnectionPoint **out)
+{
+    Mock *m = MOCK(p, cpc); (void)iid;
+    *out = &m->cp; m->ref++;
+    return S_OK;
+}
+static IConnectionPointContainerVtbl cpc_vtbl = { (void *)cpc_qi, (void *)cpc_addref, (void *)cpc_release, cpc_Enum, cpc_Find };
+static HRESULT WINAPI cp_GetIface(IConnectionPoint *p, IID *iid) { (void)p; (void)iid; return E_NOTIMPL; }
+static HRESULT WINAPI cp_GetCPC(IConnectionPoint *p, IConnectionPointContainer **c) { (void)p; *c = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI cp_Advise(IConnectionPoint *p, IUnknown *s, DWORD *cookie) { Mock *m = MOCK(p, cp); m->sink = s; IUnknown_AddRef(s); *cookie = 42; return S_OK; }
+static HRESULT WINAPI cp_Unadvise(IConnectionPoint *p, DWORD cookie) { Mock *m = MOCK(p, cp); if (cookie != 42 || !m->sink) return CONNECT_E_NOCONNECTION; IUnknown_Release(m->sink); m->sink = NULL; return S_OK; }
+static HRESULT WINAPI en_qi(IEnumConnections *p, REFIID iid, void **out) { (void)p; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI en_addref(IEnumConnections *p) { return ++MOCK(p, en)->ref; }
+static ULONG WINAPI en_release(IEnumConnections *p) { return --MOCK(p, en)->ref; }
+static HRESULT WINAPI en_Next(IEnumConnections *p, ULONG n, CONNECTDATA *cd, ULONG *got)
+{
+    Mock *m = MOCK(p, en); (void)n;
+    if (m->en_pos++ || !m->sink) { *got = 0; return S_FALSE; }
+    cd->pUnk = m->sink; IUnknown_AddRef(m->sink); cd->dwCookie = 42; *got = 1;
+    return S_OK;
+}
+static HRESULT WINAPI en_Skip(IEnumConnections *p, ULONG n) { (void)p; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI en_Reset(IEnumConnections *p) { MOCK(p, en)->en_pos = 0; return S_OK; }
+static HRESULT WINAPI en_Clone(IEnumConnections *p, IEnumConnections **c) { (void)p; *c = NULL; return E_NOTIMPL; }
+static IEnumConnectionsVtbl en_vtbl = { en_qi, en_addref, en_release, en_Next, en_Skip, en_Reset, en_Clone };
+static HRESULT WINAPI cp_Enum(IConnectionPoint *p, IEnumConnections **e) { Mock *m = MOCK(p, cp); m->en_pos = 0; *e = &m->en; m->ref++; return S_OK; }
+static IConnectionPointVtbl cp_vtbl = { (void *)cp_qi, (void *)cp_addref, (void *)cp_release, cp_GetIface, cp_GetCPC, cp_Advise, cp_Unadvise, cp_Enum };
+static HRESULT WINAPI disp_count(IDispatch *p, UINT *n) { (void)p; *n = 0; return S_OK; }
+static HRESULT WINAPI disp_ti(IDispatch *p, UINT i, LCID l, ITypeInfo **t) { (void)p; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI disp_ids(IDispatch *p, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)p; (void)r; (void)n; (void)c; (void)l; (void)d; return E_NOTIMPL; }
+static HRESULT WINAPI disp_invoke(IDispatch *p, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *e, UINT *a)
+{
+    (void)r; (void)l; (void)res; (void)e; (void)a; Mock *m = MOCK(p, disp);
+    m->calls++; m->last_id = id; m->last_args = dp ? (int)dp->cArgs : -1;
+    return f == DISPATCH_METHOD ? S_OK : E_FAIL;
+}
+static IDispatchVtbl disp_vtbl = { (void *)disp_qi, (void *)disp_addref, (void *)disp_release, disp_count, disp_ti, disp_ids, disp_invoke };
+static void mock_init(Mock *m, DWORD ifaces)
+{
+    memset(m, 0, sizeof *m);
+    m->ows.lpVtbl = &ows_vtbl; m->sp.lpVtbl = &sp_vtbl; m->ow.lpVtbl = &ow_vtbl; m->ps.lpVtbl = &ps_vtbl; m->ct.lpVtbl = &ct_vtbl;
+    m->pb.lpVtbl = &pb_vtbl; m->cpc.lpVtbl = &cpc_vtbl; m->cp.lpVtbl = &cp_vtbl; m->en.lpVtbl = &en_vtbl; m->disp.lpVtbl = &disp_vtbl;
+    m->ref = 1; m->ifaces = ifaces; m->bag_vt = VT_I4;
+}
+
+static void test_streams_and_com(void)
+{
+    HMODULE shl = GetModuleHandleA("shlwapi.dll");
+    ORD(pRead, 184, HRESULT (WINAPI *)(IStream *, void *, ULONG));
+    ORD(pWrite, 212, HRESULT (WINAPI *)(IStream *, const void *, ULONG));
+    ORD(pReset, 213, HRESULT (WINAPI *)(IStream *));
+    ORD(pSize, 214, HRESULT (WINAPI *)(IStream *, ULARGE_INTEGER *));
+    ORD(pIsEmpty, 166, BOOL (WINAPI *)(IStream *));
+    ORD(pAtomicRelease, 169, void (WINAPI *)(IUnknown **));
+    ORD(pSet, 199, void (WINAPI *)(IUnknown **, IUnknown *));
+    ORD(pGetWindow, 172, HRESULT (WINAPI *)(IUnknown *, HWND *));
+    ORD(pSetSite, 174, HRESULT (WINAPI *)(IUnknown *, IUnknown *));
+    ORD(pQS, 176, HRESULT (WINAPI *)(IUnknown *, REFGUID, REFIID, void **));
+    ORD(pGetClassID, 175, HRESULT (WINAPI *)(IUnknown *, CLSID *));
+    ORD(pExec, 164, HRESULT (WINAPI *)(IUnknown *, REFGUID, DWORD, DWORD, VARIANT *, VARIANT *));
+    ORD(pQueryStatus, 163, HRESULT (WINAPI *)(IUnknown *, REFGUID, ULONG, OLECMD *, OLECMDTEXT *));
+    ORD(pQSExec, 484, HRESULT (WINAPI *)(IUnknown *, REFIID, const GUID *, DWORD, DWORD, VARIANT *, VARIANT *));
+    ORD(pSameObject, 171, BOOL (WINAPI *)(IUnknown *, IUnknown *));
+    ORD(pWeakQI, 267, HRESULT (WINAPI *)(IUnknown *, IUnknown *, REFIID, void **));
+    ORD(pWeakRelease, 268, void (WINAPI *)(IUnknown *, IUnknown **));
+    ORD(pConnect, 168, HRESULT (WINAPI *)(IUnknown *, REFIID, BOOL, IUnknown *, DWORD *, IConnectionPoint **));
+    ORD(pSimpleInvoke, 284, HRESULT (WINAPI *)(IConnectionPoint *, DISPID, DISPPARAMS *));
+    ORD(pPack, 282, HRESULT (WINAPIV *)(DISPPARAMS *, VARIANTARG *, UINT, ...));
+    ORD(pBagReadLONG, 496, HRESULT (WINAPI *)(IPropertyBag *, LPCWSTR, LONG *));
+    ORD(pGetSite, 256, HRESULT (WINAPI *)(IUnknown *, REFIID, void **));
+    IStream *st = NULL, *st2; char buf[16]; ULONG n; ULARGE_INTEGER sz; STATSTG ss; LARGE_INTEGER zero = { 0 };
+
+    /* SHCreateStreamOnFile(Ex): Windows' dispositions, sharing and method results */
+    DeleteFileA("shl_fs.bin");
+    CHECK(SHCreateStreamOnFileEx(L"shl_fs.bin", STGM_READWRITE, 0, FALSE, NULL, &st) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !st);
+    CHECK(SHCreateStreamOnFileEx(L"shl_fs.bin", STGM_READWRITE | STGM_SHARE_DENY_WRITE, 0, TRUE, NULL, &st) == S_OK && st);
+    CHECK(SHCreateStreamOnFileEx(L"shl_fs.bin", STGM_READWRITE, 0, TRUE, NULL, &st2) == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) && !st2);
+    CHECK(SHCreateStreamOnFileW(L"shl_fs.bin", STGM_READWRITE, &st2) == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) && !st2);   /* deny-write held */
+    CHECK(pWrite(st, "abcdef", 6) == S_OK && pSize(st, &sz) == S_OK && sz.QuadPart == 6);
+    CHECK(pReset(st) == S_OK && pRead(st, buf, 4) == S_OK && !memcmp(buf, "abcd", 4) && pRead(st, buf, 4) == E_FAIL);   /* short read: E_FAIL */
+    CHECK(IStream_Seek(st, zero, 20, NULL) == E_INVALIDARG && IStream_Revert(st) == E_NOTIMPL && IStream_Stat(st, NULL, 0) == STG_E_INVALIDPOINTER);
+    st2 = (IStream *)1; CHECK(IStream_Clone(st, &st2) == E_NOTIMPL && st2 == NULL);
+    CHECK(IStream_Stat(st, &ss, STATFLAG_DEFAULT) == S_OK && ss.cbSize.QuadPart == 6 && ss.type == STGTY_STREAM && ss.pwcsName && wcsstr(ss.pwcsName, L"shl_fs.bin")); CoTaskMemFree(ss.pwcsName);
+    { ULARGE_INTEGER s4; s4.QuadPart = 4; CHECK(IStream_SetSize(st, s4) == S_OK && pSize(st, &sz) == S_OK && sz.QuadPart == 4); }
+    CHECK(!pIsEmpty(st) && IStream_Release(st) == 0);
+    CHECK(SHCreateStreamOnFileA("shl_fs.bin", STGM_READ, &st) == S_OK);
+    n = 0xdeadbeef; CHECK(st->lpVtbl->Write(st, "x", 1, &n) == STG_E_ACCESSDENIED && n == 0xdeadbeef);   /* read-only */
+    CHECK(st->lpVtbl->Read(st, buf, 16, &n) == S_FALSE && n == 4 && IStream_Release(st) == 0);
+    CHECK(SHCreateStreamOnFileW(L"shl_fs.bin", STGM_WRITE, &st) == S_OK && st->lpVtbl->Read(st, buf, 2, &n) == S_OK && n == 2);   /* reads work too */
+    IStream_Release(st);
+    CHECK(SHCreateStreamOnFileW(L"shl_fs.bin", STGM_READ | STGM_TRANSACTED, &st) == E_INVALIDARG && st == NULL);
+    CHECK(SHCreateStreamOnFileEx(L"shl_fs.bin", STGM_READ | STGM_TRANSACTED, 0, FALSE, NULL, &st) == S_OK); IStream_Release(st);
+    CHECK(SHCreateStreamOnFileW(L"shl_fs.bin", STGM_READ, NULL) == E_INVALIDARG && SHCreateStreamOnFileW(NULL, STGM_READ, &st) == E_INVALIDARG);
+    CHECK(SHCreateStreamOnFileEx(L"shl_fs.bin", STGM_CREATE | STGM_WRITE, 0, FALSE, NULL, &st) == S_OK && pIsEmpty(st));   /* truncated */
+    IStream_Release(st);
+    DeleteFileA("shl_fs.bin");
+    st = SHCreateMemStream((const BYTE *)"xyz", 3);
+    CHECK(st && pSize(st, &sz) == S_OK && sz.QuadPart == 3 && !pIsEmpty(st) && pRead(st, buf, 3) == S_OK && !memcmp(buf, "xyz", 3));
+    IStream_Release(st);
+    st = SHCreateMemStream(NULL, 0); CHECK(st && pIsEmpty(st) && !pIsEmpty(NULL)); IStream_Release(st);
+
+    /* IUnknown_AtomicRelease / IUnknown_Set / SHIsSameObject / SHWeakQueryInterface */
+    {
+        Mock a, b; IUnknown *p, *q;
+        mock_init(&a, M_OWS | M_SP | M_OW | M_PS | M_CT | M_PB); mock_init(&b, 0);
+        p = (IUnknown *)&a.ows; a.ref = 2; pAtomicRelease(&p); CHECK(p == NULL && a.ref == 1);
+        pAtomicRelease(&p); pAtomicRelease(NULL);
+        q = NULL; pSet(&q, (IUnknown *)&a.ows); CHECK(q == (IUnknown *)&a.ows && a.ref == 2);
+        pSet(&q, (IUnknown *)&b.ows); CHECK(q == (IUnknown *)&b.ows && a.ref == 1 && b.ref == 2);
+        pSet(&q, NULL); CHECK(q == NULL && b.ref == 1);
+        CHECK(pSameObject((IUnknown *)&a.ow, (IUnknown *)&a.ps) && !pSameObject((IUnknown *)&a.ows, (IUnknown *)&b.ows) && !pSameObject(NULL, (IUnknown *)&a.ows));
+        CHECK(a.ref == 1);
+
+        /* sites, services, windows, class ids, command targets */
+        CHECK(pSetSite((IUnknown *)&a.ows, (IUnknown *)&b.ows) == S_OK && a.site == (IUnknown *)&b.ows);
+        CHECK(pGetSite((IUnknown *)&a.ows, &IID_IUnknown, (void **)&p) == S_OK && p == (IUnknown *)&b.ows); IUnknown_Release(p);
+        p = (IUnknown *)1; CHECK(pGetSite((IUnknown *)&b.ows, &IID_IUnknown, (void **)&p) == E_NOINTERFACE && p == NULL);
+        CHECK(pSetSite(NULL, NULL) == E_INVALIDARG && pGetSite(NULL, &IID_IUnknown, (void **)&p) == E_INVALIDARG);
+        p = (IUnknown *)1; CHECK(pQS((IUnknown *)&a.ows, &IID_IOleCommandTarget, &IID_IOleCommandTarget, (void **)&p) == S_OK && p == (IUnknown *)&a.ct); IUnknown_Release(p);
+        p = (IUnknown *)1; CHECK(pQS((IUnknown *)&b.ows, &IID_IOleCommandTarget, &IID_IUnknown, (void **)&p) == E_NOINTERFACE && p == NULL);
+        CHECK(pQS(NULL, &IID_IUnknown, &IID_IUnknown, (void **)&p) == E_FAIL && p == NULL);
+        CHECK(pQSExec((IUnknown *)&a.ows, &IID_IOleCommandTarget, NULL, 7, 0, NULL, NULL) == 0x7ff0 && a.last_id == 7);
+        { HWND h = (HWND)1; CHECK(pGetWindow((IUnknown *)&a.ows, &h) == S_OK && h == (HWND)0x1234 && pGetWindow((IUnknown *)&b.ows, &h) == E_FAIL && h == NULL); }
+        { CLSID c; CHECK(pGetClassID((IUnknown *)&a.ows, &c) == 0x8fff2222 && IsEqualGUID(&c, &mock_clsid));
+          memset(&c, 1, sizeof c); CHECK(pGetClassID(NULL, &c) == E_FAIL && IsEqualGUID(&c, &GUID_NULL) && pGetClassID((IUnknown *)&b.ows, &c) == E_FAIL); }
+        CHECK(pExec((IUnknown *)&a.ows, NULL, 9, 0, NULL, NULL) == 0x7ff0 && a.last_id == 9 && pExec((IUnknown *)&b.ows, NULL, 9, 0, NULL, NULL) == E_NOINTERFACE);
+        CHECK(pQueryStatus((IUnknown *)&a.ows, NULL, 3, NULL, NULL) == S_OK && a.last_args == 3 && pQueryStatus(NULL, NULL, 1, NULL, NULL) == E_FAIL);
+        CHECK(a.ref == 1 && b.ref == 1);   /* every interface queried was released */
+
+        /* SHWeakQueryInterface: the outer object gives up the reference the inner QI took */
+        a.ref = 2; p = NULL;
+        CHECK(pWeakQI((IUnknown *)&a.ows, (IUnknown *)&a.ows, &IID_IOleWindow, (void **)&p) == S_OK && p == (IUnknown *)&a.ow && a.ref == 2);
+        pWeakRelease((IUnknown *)&a.ows, &p); CHECK(p == NULL && a.ref == 2);
+        p = (IUnknown *)1; CHECK(pWeakQI((IUnknown *)&a.ows, (IUnknown *)&b.ows, &IID_IOleWindow, (void **)&p) == E_NOINTERFACE && p == NULL);
+        CHECK(pWeakQI(NULL, (IUnknown *)&a.ows, &IID_IUnknown, (void **)&p) == E_INVALIDARG);
+
+        /* SHPropertyBag_ReadLONG */
+        { LONG v = 0xfeedface;
+          CHECK(pBagReadLONG(&a.pb, L"val", &v) == S_OK && v == 0x55);
+          a.bag_vt = VT_BSTR - VT_BSTR + VT_I2; v = 0xfeedface; CHECK(pBagReadLONG(&a.pb, L"val", &v) == DISP_E_BADVARTYPE && v == (LONG)0xfeedface);
+          CHECK(pBagReadLONG(NULL, L"val", &v) == E_INVALIDARG && pBagReadLONG(&a.pb, NULL, &v) == E_INVALIDARG && pBagReadLONG(&a.pb, L"val", NULL) == E_INVALIDARG);
+          CHECK(pBagReadLONG(&a.pb, L"other", &v) == E_FAIL); }
+    }
+
+    /* connection points: connect, invoke the sinks with packed parameters, disconnect */
+    {
+        Mock c, s; DWORD cookie = 0; IConnectionPoint *cp = NULL; DISPPARAMS dp; VARIANTARG vars[2];
+        mock_init(&c, M_CPC); mock_init(&s, M_DISP);
+        CHECK(pConnect((IUnknown *)&s.disp, &IID_NULL, TRUE, (IUnknown *)&c.ows, &cookie, &cp) == S_OK && cookie == 42 && cp == &c.cp && c.sink);
+        CHECK(pSimpleInvoke(cp, 0xa0, NULL) == S_OK && s.calls == 1 && s.last_id == 0xa0 && s.last_args == 0);
+        CHECK(pPack(&dp, vars, 2, VT_I4, 0xdeadbeef, VT_BSTR, (BSTR)0xdeadcafe) == S_OK && dp.cArgs == 2 && dp.rgvarg == vars && !dp.cNamedArgs);
+        CHECK(V_VT(&vars[1]) == VT_I4 && V_I4(&vars[1]) == (LONG)0xdeadbeef && V_VT(&vars[0]) == VT_BSTR && V_BSTR(&vars[0]) == (BSTR)0xdeadcafe);   /* reversed */
+        CHECK(pSimpleInvoke(cp, 0xa1, &dp) == S_OK && s.calls == 2 && s.last_args == 2);
+        CHECK(pPack(&dp, NULL, 0) == S_OK && dp.cArgs == 0 && dp.rgvarg == NULL);
+        IConnectionPoint_Release(cp);
+        CHECK(pConnect(NULL, &IID_NULL, FALSE, (IUnknown *)&c.ows, &cookie, NULL) == S_OK && cookie == 0 && !c.sink);
+        CHECK(pConnect((IUnknown *)&s.disp, &IID_NULL, TRUE, NULL, &cookie, &cp) == E_FAIL && cp == NULL);
+        CHECK(pConnect((IUnknown *)&s.disp, &IID_NULL, TRUE, (IUnknown *)&s.disp, &cookie, &cp) == E_NOINTERFACE);
+        CHECK(pSimpleInvoke(NULL, 1, NULL) == E_INVALIDARG);
+        CHECK(c.ref == 1 && s.ref == 1);
+    }
+}
+
 int main(void)
 {
     WCHAR buf[MAX_PATH];
@@ -995,6 +1222,7 @@ int main(void)
     test_str_family();
     test_reg_helpers();
     test_url_family();
+    test_streams_and_com();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }

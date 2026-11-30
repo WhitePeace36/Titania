@@ -336,12 +336,12 @@ static WINAPI LONG tt_AssocQueryStringA(DWORD f, int str, const char *assoc, con
 namespace {
 const GUID IID_IUnknown_ = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 const GUID IID_ISequentialStream_ = { 0x0c733a30, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
-/* one class for both: a file descriptor or a growable memory buffer */
+/* a growable memory buffer (file streams: src/shlwapi_stream.cpp) */
 struct Stream final : IStream_ {
     /* the memory (and the HGLOBAL of CreateStreamOnHGlobal, which GetHGlobalFromStream returns) is shared
      * by the stream and its clones, as on Windows: what a clone writes, the original reads */
     struct membuf { LONG refs = 1; std::vector<BYTE> data; void *hg = NULL; bool hg_delete = false; };
-    LONG refs = 1; int fd = -1; membuf *mb = new membuf(); uint64_t pos = 0; std::u16string name;
+    LONG refs = 1; membuf *mb = new membuf(); uint64_t pos = 0; std::u16string name;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (iid == IID_IUnknown_ || iid == IID_ISequentialStream_ || iid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
@@ -352,7 +352,6 @@ struct Stream final : IStream_ {
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            if (fd >= 0) close(fd);
             if (!__atomic_sub_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL)) { if (mb->hg && mb->hg_delete) tt_heap_free(mb->hg); delete mb; }
             delete this;
         }
@@ -361,19 +360,17 @@ struct Stream final : IStream_ {
     HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
     {
         ULONG r = 0;
-        if (fd >= 0) { ssize_t x = pread(fd, b, n, (off_t)pos); r = x > 0 ? (ULONG)x : 0; }
-        else if (pos < mb->data.size()) { r = (ULONG)(mb->data.size() - pos < n ? mb->data.size() - pos : n); memcpy(b, mb->data.data() + pos, r); }
+        if (pos < mb->data.size()) { r = (ULONG)(mb->data.size() - pos < n ? mb->data.size() - pos : n); memcpy(b, mb->data.data() + pos, r); }
         pos += r; if (got) *got = r;
         return r < n ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Write(const void *b, ULONG n, ULONG *put_) override
     {
-        if (fd >= 0) { ssize_t x = pwrite(fd, b, n, (off_t)pos); if (x < 0) return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */ pos += (uint64_t)x; if (put_) *put_ = (ULONG)x; return S_OK; }
         if (pos + n > mb->data.size()) mb->data.resize(pos + n);
         memcpy(mb->data.data() + pos, b, n); pos += n; if (put_) *put_ = n;
         return S_OK;
     }
-    uint64_t size() { if (fd >= 0) { struct stat st; return fstat(fd, &st) ? 0 : (uint64_t)st.st_size; } return mb->data.size(); }
+    uint64_t size() { return mb->data.size(); }
     HRESULT WINAPI Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
         int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)pos : origin == 2 ? (int64_t)size() : -1;
@@ -381,7 +378,7 @@ struct Stream final : IStream_ {
         pos = (uint64_t)(base + off); if (newpos) *newpos = pos;
         return S_OK;
     }
-    HRESULT WINAPI SetSize(uint64_t n) override { if (fd >= 0) return ftruncate(fd, (off_t)n) ? (HRESULT)0x80030070 : S_OK; mb->data.resize(n); return S_OK; }
+    HRESULT WINAPI SetSize(uint64_t n) override { mb->data.resize(n); return S_OK; }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
         uint64_t total = 0; BYTE buf[65536];
@@ -389,7 +386,7 @@ struct Stream final : IStream_ {
         if (rd) *rd = total; if (wr) *wr = total;
         return S_OK;
     }
-    HRESULT WINAPI Commit(DWORD) override { if (fd >= 0) fsync(fd); return S_OK; }
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI Revert() override { return S_OK; }
     HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; /* STG_E_INVALIDFUNCTION-ish */ }
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; }
@@ -405,8 +402,7 @@ struct Stream final : IStream_ {
     {
         if (!out) return E_INVALIDARG;
         Stream *c = new Stream(); c->pos = pos; c->name = name;
-        if (fd >= 0) c->fd = dup(fd);
-        else { delete c->mb; c->mb = mb; __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL); }
+        delete c->mb; c->mb = mb; __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL);
         *out = c;
         return S_OK;
     }
@@ -415,24 +411,6 @@ struct Stream final : IStream_ {
 /* grfMode: STGM_READ 0, STGM_WRITE 1, STGM_READWRITE 2, STGM_CREATE 0x1000 */
 IStream_ *tt_create_memory_stream(void) { return new Stream(); }
 
-static WINAPI LONG tt_SHCreateStreamOnFileEx(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, IStream_ *tmpl, IStream_ **out)
-{
-    (void)attrs; (void)tmpl;
-    if (!file || !out) return E_INVALIDARG;
-    *out = NULL;
-    char *u = unix_of(file);
-    if (!u) return (LONG)0x80070003;
-    int acc = (mode & 3) == 0 ? O_RDONLY : (mode & 3) == 1 ? O_WRONLY : O_RDWR;
-    int flags = acc | O_CLOEXEC | ((mode & 0x1000) || create ? O_CREAT : 0) | ((mode & 0x1000) ? O_TRUNC : 0);
-    int fd = open(u, flags, 0644);
-    int e = errno; free(u);
-    if (fd < 0) return e == ENOENT ? (LONG)0x80070002 : e == EACCES ? (LONG)0x80070005 : (LONG)0x80004005;
-    Stream *s = new Stream(); s->fd = fd; s->name = W(file_name_of(file));
-    *out = s;
-    return S_OK;
-}
-static WINAPI LONG tt_SHCreateStreamOnFileW(const WCHAR *file, DWORD mode, IStream_ **out) { return tt_SHCreateStreamOnFileEx(file, mode, 0x80, FALSE, NULL, out); }
-static WINAPI LONG tt_SHCreateStreamOnFileA(const char *file, DWORD mode, IStream_ **out) { if (!file) return E_INVALIDARG; WCHAR *w = tt_u2w(file, -1); LONG r = tt_SHCreateStreamOnFileW(w, mode, out); free(w); return r; }
 static WINAPI IStream_ *tt_SHCreateMemStream(const BYTE *init, UINT n)
 {
     Stream *s = new Stream();
@@ -455,7 +433,6 @@ static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
 {
     if (!st || !out) return E_INVALIDARG;
     Stream *s = static_cast<Stream *>(st);
-    if (s->fd >= 0) return E_INVALIDARG;
     size_t n = s->mb->data.size();
     if (!s->mb->hg || tt_heap_size(s->mb->hg) < n) {
         void *nh = tt_heap_alloc(n ? n : 1, true);
@@ -474,6 +451,6 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(StrFormatKBSizeW), TT_X(wvnsprintfW), TT_X(wvnsprintfA), TT_X(wnsprintfW), TT_X(wnsprintfA), { "wvsprintfWrapW", (void *)tt_wvsprintfW },
     TT_X(ColorHLSToRGB), TT_X(ColorRGBToHLS), TT_X(ColorAdjustLuma), TT_X(IsOS), TT_X(SHStrDupW), TT_X(SHStrDupA), TT_X(QISearch),
     TT_X(SHLoadIndirectString), TT_X(SHAutoComplete), TT_X(AssocQueryStringW), TT_X(AssocQueryStringA),
-    TT_X(SHCreateStreamOnFileEx), TT_X(SHCreateStreamOnFileW), TT_X(SHCreateStreamOnFileA), TT_X(SHCreateMemStream))
+    TT_X(SHCreateMemStream))
 /* user32 the wsprintf family */
 TT_EXPORTS("user32", user32_wsprintf, TT_X(wsprintfW), TT_X(wsprintfA), TT_X(wvsprintfW), TT_X(wvsprintfA))
