@@ -93,6 +93,29 @@ int main(void)
         DeleteFileA(copy);
     }
 
+    /* bug: section and header bounds were not checked, so a section placed beyond SizeOfImage was
+     * copied past the end of the mapping (a crash, or other memory overwritten) instead of
+     * failing with ERROR_BAD_EXE_FORMAT */
+    {
+        char exe[MAX_PATH], bad[MAX_PATH];
+        GetModuleFileNameA(NULL, exe, sizeof exe);
+        strcpy(strrchr(exe, '\\') + 1, "unload_dep.dll");
+        strcpy(bad, exe); strcpy(strrchr(bad, '\\') + 1, "unload_badsec.dll");
+        CHECK(CopyFileA(exe, bad, FALSE));
+        HANDLE f = CreateFileA(bad, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        BYTE hdr[4096]; DWORD n = 0;
+        CHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, hdr, sizeof hdr, &n, NULL) && n == sizeof hdr);
+        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(hdr + ((IMAGE_DOS_HEADER *)hdr)->e_lfanew);
+        IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+        sec[0].VirtualAddress = 0x40000000;   /* far beyond SizeOfImage */
+        SetFilePointer(f, 0, NULL, FILE_BEGIN);
+        CHECK(WriteFile(f, hdr, sizeof hdr, &n, NULL) && n == sizeof hdr);
+        CloseHandle(f);
+        SetLastError(0xdeadbeef);
+        CHECK(LoadLibraryA("unload_badsec.dll") == NULL && GetLastError() == ERROR_BAD_EXE_FORMAT);
+        DeleteFileA(bad);
+    }
+
     /* failures */
     SetLastError(0);
     CHECK(!FreeLibrary((HMODULE)(ULONG_PTR)0x12340000) && GetLastError() == ERROR_MOD_NOT_FOUND);

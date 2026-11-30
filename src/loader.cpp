@@ -865,6 +865,7 @@ static tt_module *map_pe(const char *path, DWORD *err)
     auto bad = [err]() -> tt_module * { *err = 193; /* ERROR_BAD_EXE_FORMAT */ return NULL; };
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)file;
     if (st.st_size < 0x200 || dos->e_magic != 0x5A4D) return bad();
+    if (dos->e_lfanew < 0 || (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS_N) > (size_t)st.st_size) return bad();
     IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(file + dos->e_lfanew));
     if (nt->Signature != 0x4550) return bad();
 #ifdef __x86_64__
@@ -881,6 +882,16 @@ static tt_module *map_pe(const char *path, DWORD *err)
     }
     IMAGE_OPTIONAL_HEADER_N *oh = &nt->OptionalHeader;
     size_t size = (oh->SizeOfImage + 0xFFF) & ~0xFFFul;
+    {   /* the headers and every section must lie inside the image (STATUS_INVALID_IMAGE_FORMAT) */
+        size_t fsize = (size_t)st.st_size, sec_off = (size_t)dos->e_lfanew + 24 + nt->FileHeader.SizeOfOptionalHeader;
+        if (!size || oh->SizeOfHeaders > size || oh->SizeOfHeaders > fsize || sec_off + (size_t)nt->FileHeader.NumberOfSections * 40 > fsize)
+            return bad();
+        const IMAGE_SECTION_HEADER *s = (const IMAGE_SECTION_HEADER *)(file + sec_off);
+        for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+            size_t vs = s[i].VirtualSize ? s[i].VirtualSize : s[i].SizeOfRawData;
+            if ((size_t)s[i].VirtualAddress + vs > size) { tt_log("%s: section %d lies outside the image\n", path, i); return bad(); }
+        }
+    }
     uint8_t *base = ((uint8_t*)mmap((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0));
     if (base == MAP_FAILED || base != (void *)oh->ImageBase) {
         if (base != MAP_FAILED) munmap(base, size);
