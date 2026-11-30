@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
+#include <unordered_set>
 
 #define ERROR_SXS_KEY_NOT_FOUND 14007
 #define ERROR_SXS_SECTION_NOT_FOUND 14001
@@ -29,17 +30,49 @@ static __thread act_frame act_stack[64];
 static __thread int act_depth;
 static ULONG_PTR next_cookie = 0x1000;
 
-/* a garbage handle is ERROR_INVALID_PARAMETER on Windows, never a crash (bug: it was dereferenced) */
-static actctx *ctx_of(HANDLE h)
+/* the live contexts: a handle is looked up, never dereferenced first (a probe of the memory cost
+ * ~500 ns per Activate/Deactivate pair, and a readable block holding the magic passed) */
+static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const actctx *> &live()
+{
+    static std::unordered_set<const actctx *> *s = new std::unordered_set<const actctx *>;
+    return *s;
+}
+/* a garbage handle is ERROR_INVALID_PARAMETER on Windows, never a crash (bug: it was dereferenced).
+ * Looking up and taking a reference are one step under the lock, and the count reaches zero only
+ * under it: a handle released on another thread meanwhile is either still alive with our reference
+ * or not found (bug: found, then freed by the releasing thread, then released again: a double free) */
+static actctx *ctx_ref(HANDLE h)
 {
     actctx *c = (actctx *)h;
     if (!c || c == (actctx *)INVALID_HANDLE_VALUE) return nullptr;
-    if (((uintptr_t)c & 7) || !tt_mem_readable(c, sizeof *c) || c->magic != ACTCTX_MAGIC) return nullptr;
-    return c;
+    pthread_mutex_lock(&live_lock);
+    bool ok = live().count(c) != 0;
+    if (ok) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&live_lock);
+    return ok ? c : nullptr;
 }
 static void ctx_release(actctx *c)
 {
-    if (c && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { c->magic = 0; free(c->source); free(c->manifest); free(c); }
+    if (!c) return;
+    for (LONG r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE); r > 1; )   /* not the last: no lock */
+        if (__atomic_compare_exchange_n(&c->refs, &r, r - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&live_lock);
+    bool last = !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+    if (last) live().erase(c);
+    pthread_mutex_unlock(&live_lock);
+    if (last) { c->magic = 0; free(c->source); free(c->manifest); free(c); }
+}
+/* ReleaseActCtx on a handle: the lookup and the release are one step too */
+static void ctx_release_handle(HANDLE h)
+{
+    actctx *c = (actctx *)h;
+    if (!c || c == (actctx *)INVALID_HANDLE_VALUE) return;
+    pthread_mutex_lock(&live_lock);
+    bool last = false;
+    if (live().count(c) && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { last = true; live().erase(c); }
+    pthread_mutex_unlock(&live_lock);
+    if (last) { c->magic = 0; free(c->source); free(c->manifest); free(c); }
 }
 
 /* ---- manifest text: an RT_MANIFEST resource of a module, or a manifest file */
@@ -184,6 +217,9 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     size_t n = tt_wcslen(source);
     c->source = (WCHAR *)malloc((n + 1) * 2);
     memcpy(c->source, source, (n + 1) * 2);
+    pthread_mutex_lock(&live_lock);
+    live().insert(c);
+    pthread_mutex_unlock(&live_lock);
     return (HANDLE)c;
 }
 static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
@@ -205,16 +241,22 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
     free(src);
     return h;
 }
-static WINAPI void tt_AddRefActCtx(HANDLE h) { if (actctx *c = ctx_of(h)) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL); }
-static WINAPI void tt_ReleaseActCtx(HANDLE h) { ctx_release(ctx_of(h)); }
-static WINAPI BOOL tt_ZombifyActCtx(HANDLE h) { actctx *c = ctx_of(h); if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } c->zombie = true; return TRUE; }
+static WINAPI void tt_AddRefActCtx(HANDLE h) { ctx_ref(h); }
+static WINAPI void tt_ReleaseActCtx(HANDLE h) { ctx_release_handle(h); }
+static WINAPI BOOL tt_ZombifyActCtx(HANDLE h)
+{
+    actctx *c = ctx_ref(h);
+    if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    c->zombie = true;
+    ctx_release(c);
+    return TRUE;
+}
 static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
 {
     if (!cookie) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    actctx *c = ctx_of(h);   /* NULL activates the process default (no context) */
+    actctx *c = ctx_ref(h);   /* NULL activates the process default (no context); the frame's reference */
     if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (act_depth >= 64) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+    if (act_depth >= 64) { ctx_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ULONG_PTR k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
     act_stack[act_depth++] = { c, k };
     *cookie = k;
@@ -244,30 +286,32 @@ static WINAPI BOOL tt_GetCurrentActCtx(HANDLE *h)
 static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, void *buf, SIZE_T size, SIZE_T *written)
 {
     (void)sub;
-    actctx *c = nullptr;
-    if (flags & QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX) c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
-    else if (!(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS))) {
-        c = ctx_of(h);
+    actctx *c = nullptr;   /* a reference of ours, handed to the caller by class 1 */
+    if (flags & QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX) {
+        c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
+        if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe */
+    } else if (!(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS))) {
+        c = ctx_ref(h);
         if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    SIZE_T need;
+    SIZE_T need = 0;
     switch (cls) {
     case 1: need = 2 * sizeof(void *); break;
     case 2: need = 9 * sizeof(DWORD) + 3 * sizeof(void *) + (TT_64 ? 4 : 0); break;
     case 5: need = 3 * sizeof(DWORD); break;
     case 6: need = sizeof(DWORD); break;
-    case 3: case 4: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;   /* no assemblies */
-    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    default: ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;   /* 3, 4: no assemblies */
     }
     if (written) *written = need;
-    if (!buf || size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memset(buf, 0, need);
     switch (cls) {
-    case 1: ((HANDLE *)buf)[0] = (HANDLE)c; if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL); break;   /* the caller releases it */
+    case 1: ((HANDLE *)buf)[0] = (HANDLE)c; c = nullptr; break;   /* the caller releases it */
     case 2: ((DWORD *)buf)[1] = 1; break;          /* ulFormatVersion; no assemblies, no paths */
     case 5: ((DWORD *)buf)[1] = 1; break;          /* ACTCTX_RUN_LEVEL_AS_INVOKER */
     case 6: break;                                 /* no compatibility elements */
     }
+    ctx_release(c);
     return TRUE;
 }
 /* <windowsSettings> values (dpiAware, dpiAwareness, longPathAware, ...): NULL is the process default
@@ -287,14 +331,16 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
         if (!nsu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     const char *xml; size_t len = 0;
+    actctx *held = nullptr;
     if (!h) xml = default_manifest(&len);
     else {
-        actctx *c = ctx_of(h);
-        if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        xml = c->manifest; len = c->manifest_len;
+        held = ctx_ref(h);   /* kept while the manifest is read */
+        if (!held) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        xml = held->manifest; len = held->manifest_len;
     }
     tt::U8 name8(name);
     char *v = manifest_setting(xml, len, nsu, name8.c_str());
+    ctx_release(held);
     if (!v) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
     WCHAR *w = tt_u2w(v, -1);
     free(v);

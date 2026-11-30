@@ -77,6 +77,54 @@ static void test_ini(void)
     DeleteFileA(path);
 }
 
+/* contexts made, used and released on several threads at once: the live set stays consistent */
+static volatile LONG actctx_bad;
+static DWORD WINAPI actctx_churn(void *p)
+{
+    ACTCTXW ac = { sizeof ac };
+    ac.lpSource = (const WCHAR *)p;
+    for (int i = 0; i < 300; i++) {
+        HANDLE h = CreateActCtxW(&ac);
+        ULONG_PTR c = 0;
+        if (h == INVALID_HANDLE_VALUE || !ActivateActCtx(h, &c) || !DeactivateActCtx(0, c)) InterlockedIncrement(&actctx_bad);
+        AddRefActCtx(h); ReleaseActCtx(h); ReleaseActCtx(h);
+    }
+    return 0;
+}
+/* one handle shared: three threads activate it while another creates, publishes and releases it
+ * (bug: lookup and reference were two steps; a handle released between them was freed under the
+ * activating thread, whose DeactivateActCtx then freed it again: free(): invalid pointer) */
+static HANDLE volatile actctx_shared;
+static volatile LONG actctx_stop, actctx_ok, actctx_badrc;
+static DWORD WINAPI actctx_user(void *p)
+{
+    (void)p;
+    while (!actctx_stop) {
+        HANDLE h = actctx_shared; ULONG_PTR c = 0;
+        if (!h) continue;
+        SetLastError(0xdeadbeef);
+        if (ActivateActCtx(h, &c)) { InterlockedIncrement(&actctx_ok); if (!DeactivateActCtx(0, c)) InterlockedIncrement(&actctx_badrc); }
+        else if (GetLastError() != ERROR_INVALID_PARAMETER) InterlockedIncrement(&actctx_badrc);
+        ZombifyActCtx(h);   /* stale: ERROR_INVALID_PARAMETER, never a write to freed memory */
+        /* (no AddRef/Release here: a stale handle whose address a new context reuses would release
+         * the creator's reference, a program bug Windows does not survive either) */
+    }
+    return 0;
+}
+static void test_actctx_shared(const WCHAR *exe)
+{
+    ACTCTXW ac = { sizeof ac };
+    ac.lpSource = exe;
+    HANDLE t[3];
+    for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, actctx_user, NULL, 0, NULL);
+    DWORD t0 = GetTickCount();
+    int n = 0;
+    while (GetTickCount() - t0 < 1500) { HANDLE h = CreateActCtxW(&ac); actctx_shared = h; ReleaseActCtx(h); n++; }
+    actctx_stop = 1;
+    WaitForMultipleObjects(3, t, TRUE, INFINITE);
+    for (int i = 0; i < 3; i++) CloseHandle(t[i]);
+    CHECK(actctx_badrc == 0 && n > 100);
+}
 static void test_actctx(void)
 {
     WCHAR exe[MAX_PATH]; GetModuleFileNameW(NULL, exe, MAX_PATH);
@@ -99,6 +147,37 @@ static void test_actctx(void)
     ReleaseActCtx(h);
     ac.lpSource = L"C:\\does\\not\\exist.manifest";
     CHECK(CreateActCtxW(&ac) == INVALID_HANDLE_VALUE);
+    /* handles are checked against the live contexts: memory that merely looks like one (its magic)
+     * and a released context are ERROR_INVALID_PARAMETER (bug: a readable block with the magic
+     * passed as a context) */
+    static DWORD __attribute__((aligned(16))) fake[16] = { 0x58544341u, 5 };
+    ULONG_PTR c3 = 0;
+    SetLastError(0xdeadbeef);
+    CHECK(!ActivateActCtx((HANDLE)fake, &c3) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!ZombifyActCtx((HANDLE)fake) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ReleaseActCtx((HANDLE)fake); AddRefActCtx((HANDLE)fake);   /* ignored */
+    CHECK(fake[1] == 5);
+    ac.lpSource = exe;
+    h = CreateActCtxW(&ac);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    ReleaseActCtx(h);
+    SetLastError(0xdeadbeef);
+    CHECK(!ActivateActCtx(h, &c3) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* cost of the handle check (MFC activates around every window message): Activate + Deactivate */
+    h = CreateActCtxW(&ac);
+    LARGE_INTEGER f0, t0, t1; QueryPerformanceFrequency(&f0);
+    QueryPerformanceCounter(&t0);
+    for (int i = 0; i < 200000; i++) { ActivateActCtx(h, &c3); DeactivateActCtx(0, c3); }
+    QueryPerformanceCounter(&t1);
+    printf("actctx: Activate+Deactivate %.0f ns\n", (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f0.QuadPart / 200000);
+    ReleaseActCtx(h);
+    HANDLE th[4];
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, actctx_churn, exe, 0, NULL);
+    WaitForMultipleObjects(4, th, TRUE, INFINITE);
+    for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+    CHECK(actctx_bad == 0);
+    test_actctx_shared(exe);
 }
 
 /* QueryActCtxSettingsW: <windowsSettings> of a context's manifest (cases from Wine's kernel32 actctx
