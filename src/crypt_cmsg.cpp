@@ -310,14 +310,58 @@ bool cipher_end(EVP_CIPHER_CTX *x, bytes &out)
     out.resize(at + (ok ? (size_t)l : 0));
     return ok;
 }
-/* key transport: RSA PKCS #1 v1.5 (rsaEncryption) or OAEP */
+/* RSAES-OAEP-params (RFC 4055): hashAlgorithm [0] (SHA-1), maskGenAlgorithm [1] (MGF1 with SHA-1),
+ * pSourceAlgorithm [2] (pSpecified, empty label); absent or NULL parameters are all defaults */
+bool oaep_params(const bytes &par, const EVP_MD **md, const EVP_MD **mgf, bytes &label, DWORD *err)
+{
+    *md = *mgf = EVP_sha1(); label.clear();
+    if (par.empty()) return true;
+    tlv t;
+    if (!der_read(par.data(), par.size(), t, err)) return false;
+    if (t.tag == 0x05 && !t.len) return true;
+    if (t.tag != 0x30) { *err = E_ASN1_BADTAG; return false; }
+    der_reader r(t.v, t.len); tlv x, a;
+    int last = -1;
+    while (r.more()) {
+        if (!r.next(x)) { *err = r.err; return false; }
+        int n = x.tag - 0xA0;
+        if (n < 0 || n > 2 || n <= last) { *err = E_ASN1_BADTAG; return false; }
+        last = n;
+        algid_t al;
+        if (!der_read(x.v, x.len, a, err) || !read_algid(a, al, err)) return false;
+        if (n == 0) { if (!(*md = hash_md(al.oid))) { *err = NTE_BAD_ALGID_; return false; } continue; }
+        if (n == 1) {   /* id-mgf1, its hash as the parameter */
+            algid_t h; tlv ht;
+            if (al.oid != "1.2.840.113549.1.1.8" || !der_read(al.par.data(), al.par.size(), ht, err) || !read_algid(ht, h, err) || !(*mgf = hash_md(h.oid))) {
+                if (!*err || al.oid != "1.2.840.113549.1.1.8") *err = NTE_BAD_ALGID_;
+                return false;
+            }
+            continue;
+        }
+        tlv lt;   /* id-pSpecified, the label as an OCTET STRING */
+        if (al.oid != "1.2.840.113549.1.1.9" || !der_read(al.par.data(), al.par.size(), lt, err) || lt.tag != 0x04) { *err = NTE_BAD_ALGID_; return false; }
+        label.assign(lt.v, lt.v + lt.len);
+    }
+    return true;
+}
+/* key transport: RSA PKCS #1 v1.5 (rsaEncryption) or OAEP with the algorithm's parameters */
 bool key_transport(EVP_PKEY *k, const algid_t &alg, bool enc, const bytes &in, bytes &out, DWORD *err)
 {
-    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(k, NULL);
     bool oaep = alg.oid == OID_RSA_OAEP;
+    const EVP_MD *omd = nullptr, *mgf = nullptr; bytes label;
+    if (oaep && !oaep_params(alg.par, &omd, &mgf, label, err)) return false;
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(k, NULL);
     size_t l = 0;
     bool ok = c && (enc ? EVP_PKEY_encrypt_init(c) : EVP_PKEY_decrypt_init(c)) == 1 &&
               EVP_PKEY_CTX_set_rsa_padding(c, oaep ? RSA_PKCS1_OAEP_PADDING : RSA_PKCS1_PADDING) == 1;
+    if (ok && oaep) {
+        ok = EVP_PKEY_CTX_set_rsa_oaep_md(c, omd) == 1 && EVP_PKEY_CTX_set_rsa_mgf1_md(c, mgf) == 1;
+        if (ok && !label.empty()) {   /* the context takes the label over */
+            void *lb = OPENSSL_memdup(label.data(), label.size());
+            ok = lb && EVP_PKEY_CTX_set0_rsa_oaep_label(c, lb, (int)label.size()) == 1;
+            if (!ok) OPENSSL_free(lb);
+        }
+    }
     if (ok) ok = (enc ? EVP_PKEY_encrypt(c, NULL, &l, in.data(), in.size()) : EVP_PKEY_decrypt(c, NULL, &l, in.data(), in.size())) == 1;
     if (ok) {
         out.resize(l);
@@ -1248,8 +1292,10 @@ static WINAPI void *tt_CryptMsgOpenToEncode(DWORD enc, DWORD flags, DWORD type, 
                 pub = kt->RecipientPublicKey;
                 if (kt->RecipientId.dwIdChoice == 1) {
                     const BLOB &is = kt->RecipientId.IssuerSerialNumber.Issuer, &sn = kt->RecipientId.IssuerSerialNumber.SerialNumber;
+                    if (!is.cbData || !is.pbData || !sn.cbData || !sn.pbData) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                     r.issuer.assign(is.pbData, is.pbData + is.cbData); r.serial.assign(sn.pbData, sn.pbData + sn.cbData);
                 } else if (kt->RecipientId.dwIdChoice == 2) {
+                    if (!kt->RecipientId.KeyId.cbData || !kt->RecipientId.KeyId.pbData) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                     r.id_choice = 2; r.version = 2; r.keyid.assign(kt->RecipientId.KeyId.pbData, kt->RecipientId.KeyId.pbData + kt->RecipientId.KeyId.cbData);
                 } else { tt_set_last_error(E_INVALIDARG_); return nullptr; }
             } else {
@@ -1273,13 +1319,24 @@ static WINAPI void *tt_CryptMsgOpenToEncode(DWORD enc, DWORD flags, DWORD type, 
             m->recipients.push_back(std::move(r));
         }
         if (cms) {
-            for (DWORD i = 0; i < ei->cCertEncoded; i++) m->certs.emplace_back(ei->rgCertEncoded[i].pbData, ei->rgCertEncoded[i].pbData + ei->rgCertEncoded[i].cbData);
-            for (DWORD i = 0; i < ei->cCrlEncoded; i++) m->crls.emplace_back(ei->rgCrlEncoded[i].pbData, ei->rgCrlEncoded[i].pbData + ei->rgCrlEncoded[i].cbData);
+            /* each certificate / CRL / attribute value one DER element, as for signed messages */
+            auto one = [](const BLOB &b) { tlv t; DWORD e; return b.pbData && der_read(b.pbData, b.cbData, t, &e) && t.total == b.cbData; };
+            for (DWORD i = 0; i < ei->cCertEncoded; i++) {
+                if (!one(ei->rgCertEncoded[i])) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+                m->certs.emplace_back(ei->rgCertEncoded[i].pbData, ei->rgCertEncoded[i].pbData + ei->rgCertEncoded[i].cbData);
+            }
+            for (DWORD i = 0; i < ei->cCrlEncoded; i++) {
+                if (!one(ei->rgCrlEncoded[i])) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+                m->crls.emplace_back(ei->rgCrlEncoded[i].pbData, ei->rgCrlEncoded[i].pbData + ei->rgCrlEncoded[i].cbData);
+            }
             for (DWORD i = 0; i < ei->cUnprotectedAttr; i++) {
                 const ATTR &a = ei->rgUnprotectedAttr[i];
-                if (!a.pszObjId || (a.cValue && !a.rgValue)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                if (!a.pszObjId || !oid_ok(a.pszObjId) || (a.cValue && !a.rgValue)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 attr_t at; at.oid = a.pszObjId;
-                for (DWORD j = 0; j < a.cValue; j++) at.vals.emplace_back(a.rgValue[j].pbData, a.rgValue[j].pbData + a.rgValue[j].cbData);
+                for (DWORD j = 0; j < a.cValue; j++) {
+                    if (!one(a.rgValue[j])) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                    at.vals.emplace_back(a.rgValue[j].pbData, a.rgValue[j].pbData + a.rgValue[j].cbData);
+                }
                 m->unprotected.push_back(std::move(at));
             }
         }
@@ -1891,6 +1948,8 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
         if (!d->hCryptProv) return fail(ERROR_INVALID_PARAMETER);
         algid_t ka; ka.oid = d->pKeyTrans->KeyEncryptionAlgorithm.pszObjId ? d->pKeyTrans->KeyEncryptionAlgorithm.pszObjId : "";
+        const BLOB &kp = d->pKeyTrans->KeyEncryptionAlgorithm.Parameters;   /* the OAEP parameters */
+        if (kp.cbData && kp.pbData) ka.par.assign(kp.pbData, kp.pbData + kp.cbData);
         bytes ek(d->pKeyTrans->EncryptedKey.pbData, d->pKeyTrans->EncryptedKey.pbData + d->pKeyTrans->EncryptedKey.cbData);
         if (!decrypt_with(m, d->hCryptProv, d->dwKeySpec, ka, ek, d->dwRecipientIndex)) return FALSE;
         if (flags & F_RELEASE) m->release_provs.push_back(d->hCryptProv);
