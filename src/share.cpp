@@ -44,11 +44,13 @@ constexpr NTSTATUS ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_CANNOT_DELETE = (
                    ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
 constexpr DWORD ERROR_SHARING_VIOLATION_ = 32, ERROR_DIRECTORY_ = 267;
 
-struct entry { dev_t dev; ino_t ino; int fd; int cnt[NB]; };
+struct entry { dev_t dev; ino_t ino; int fd; int cnt[NB]; bool idle; };
+constexpr size_t IDLE_MAX = 32;   /* entries kept after their last open: reopening a file stays cheap */
 struct content { uint32_t magic; uint8_t delete_pending; uint8_t pad[3]; };
 constexpr uint32_t MAGIC = 0x54534831;   /* "TSH1" */
 pthread_mutex_t share_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<entry *> entries;
+std::vector<entry *> idle;   /* oldest first */
 char lock_dir[PATH_MAX];
 
 const char *dir_path(void)
@@ -100,9 +102,24 @@ void set_pending(entry *e, bool on) { content c = { MAGIC, (uint8_t)on, {} }; if
  * made (no runtime directory): then nothing is enforced, as before */
 entry *attach(dev_t dev, ino_t ino)
 {
-    for (entry *e : entries)
-        if (e->dev == dev && e->ino == ino) { guard(e->fd); return e; }
     std::string p = lock_path(dev, ino);
+    for (size_t i = 0; i < entries.size(); i++) {
+        entry *e = entries[i];
+        if (e->dev != dev || e->ino != ino) continue;
+        guard(e->fd);
+        if (!e->idle) return e;
+        for (size_t k = 0; k < idle.size(); k++) if (idle[k] == e) { idle.erase(idle.begin() + (long)k); break; }
+        e->idle = false;
+        struct stat a, b;   /* nobody held it: another process may have removed the lock file */
+        if (!fstat(e->fd, &a) && !stat(p.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) {
+            if (!others(e->fd, B_OPEN) && pending(e)) set_pending(e, false);
+            return e;
+        }
+        close(e->fd);
+        entries[i] = entries.back(); entries.pop_back();
+        delete e;
+        break;
+    }
     int fd;
     for (int tries = 0;; tries++) {
         fd = open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -113,19 +130,28 @@ entry *attach(dev_t dev, ino_t ino)
         close(fd);   /* the last user removed it meanwhile: take the new one */
         if (tries > 100) return NULL;
     }
-    entry *e = new entry{ dev, ino, fd, {} };
+    entry *e = new entry{ dev, ino, fd, {}, false };
     if (!others(fd, B_OPEN) && pending(e)) set_pending(e, false);   /* left by a process that died */
     entries.push_back(e);
     return e;
 }
 /* drop the guard; an entry the process no longer uses goes, with the lock file if nobody else uses it */
-void release(entry *e)
+void drop(entry *e)   /* guard held */
 {
-    if (e->cnt[B_OPEN]) { unguard(e->fd); return; }
     if (!others(e->fd, B_OPEN)) unlink(lock_path(e->dev, e->ino).c_str());
     close(e->fd);   /* releases the guard */
     for (size_t i = 0; i < entries.size(); i++) if (entries[i] == e) { entries[i] = entries.back(); entries.pop_back(); break; }
     delete e;
+}
+void release(entry *e)
+{
+    if (e->cnt[B_OPEN]) { unguard(e->fd); return; }
+    if (idle.size() < IDLE_MAX) { e->idle = true; idle.push_back(e); unguard(e->fd); return; }
+    entry *old = idle.front();   /* the cache is full: the oldest goes for good */
+    idle.erase(idle.begin());
+    guard(old->fd);
+    drop(old);
+    drop(e);
 }
 /* the access an open counts with: read (FILE_READ_DATA, FILE_EXECUTE), write (FILE_WRITE_DATA,
  * FILE_APPEND_DATA), delete; the share mode bits have the same order */
@@ -408,4 +434,17 @@ void tt_share_image_remove(const void *key)
         release(e);
         return;
     }
+}
+
+/* process exit: the cached lock files nobody else uses go (never waits: a stopped thread may hold
+ * the lock, another process the guard) */
+void tt_share_exit(void)
+{
+    if (pthread_mutex_trylock(&share_lock)) return;
+    for (entry *e : idle) {
+        if (lk(e->fd, F_OFD_SETLK, F_WRLCK, B_GUARD) && !others(e->fd, B_OPEN)) unlink(lock_path(e->dev, e->ino).c_str());
+        close(e->fd);
+    }
+    idle.clear();
+    pthread_mutex_unlock(&share_lock);
 }

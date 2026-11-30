@@ -1134,6 +1134,7 @@ void tt_exit_process(int code)
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
+    { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
     fflush(stdout); fflush(stderr);
     extern void tt_crt_flush_all(void);
     tt_crt_flush_all();
