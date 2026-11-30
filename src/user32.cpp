@@ -1891,10 +1891,11 @@ static WINAPI int tt_TitaniaWlTestPace(HWND h, int op, LONGLONG *out, int max, v
     if (!test_hooks_on()) return -1;
     if (!h) {
         tt_pace *p = (tt_pace *)state;
-        if (!p || !in || !out || max < 6 || (op != 0 && op != 1)) return -1;
+        if (!p || !in || !out || max < 6 || op < 0 || op > 2) return -1;
         tt_pace_plan plan = {};
         if (op == 0) tt_pace_commit(p, in[0], in[1], in[2], in[3] != 0, (unsigned)in[4], &plan);
-        else tt_pace_resolved(p, (uint32_t)in[0], in[1] != 0);
+        else if (op == 1) tt_pace_resolved(p, (uint32_t)in[0], in[1] != 0);
+        else tt_pace_restart(p);
         out[0] = plan.wait; out[1] = plan.target_ns; out[2] = op == 0 ? plan.epoch : p->epoch; out[3] = p->outstanding; out[4] = (LONGLONG)p->commits; out[5] = (LONGLONG)p->waits;
         return 6;
     }

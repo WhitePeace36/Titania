@@ -122,6 +122,7 @@ typedef struct {
 } tt_pace_plan;
 void    tt_pace_commit(tt_pace *p, int64_t now_ns, int64_t period_ns, int64_t next_vblank_ns, bool anchored, unsigned modes, tt_pace_plan *out);
 void    tt_pace_resolved(tt_pace *p, uint32_t epoch, bool presented);   /* that commit's wp_presentation feedback came */
+void    tt_pace_restart(tt_pace *p);                                  /* start over: earlier commits no longer count */
 
 /* backend (wayland.c) */
 bool  tt_wl_available(void);

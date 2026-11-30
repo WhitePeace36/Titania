@@ -449,7 +449,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
         # commit pacing of GDI frames (TITANIA_COMMIT_PACING): off by default, fifo-v1 barriers, commit-timing-v1
         # timestamps, both, and only the bookkeeping; each uses what the compositor has (Weston 15: both protocols)
         run "pace off by default on Weston at 144 Hz (no protocol objects, no bookkeeping)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe wayland 144 off
-        run "pace with TITANIA_COMMIT_PACING=fifo (GDI frames queue behind each other; hide/resize/destroy with a queued frame)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=fifo ../titania pace.exe wayland 144 fifo
+        run "pace with TITANIA_COMMIT_PACING=fifo (GDI frames queue behind each other; hide/resize/destroy with a queued frame, hide while minimised, concurrent show/hide)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=fifo ../titania pace.exe wayland 144 fifo
         run "pace with TITANIA_COMMIT_PACING=time" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=time ../titania pace.exe wayland 144 time
         run "pace with TITANIA_COMMIT_PACING=both" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=both ../titania pace.exe wayland 144 both
         run "pace with TITANIA_COMMIT_PACING=track (nothing asked of the compositor)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=track ../titania pace.exe wayland 144 none
@@ -466,7 +466,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "dwm on KWin with two outputs (a vblank grid per VidPn source)" "DWM MULTI OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe multi
-        run "pace on KWin with TITANIA_COMMIT_PACING=both (fifo-v1; no commit-timing-v1 on the virtual backend)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=both ../titania pace.exe wayland 60 both
+        run "pace on KWin with TITANIA_COMMIT_PACING=both (fifo-v1; no commit-timing-v1 on the virtual backend; a minimised window holds its frames: hide must not wait)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=both ../titania pace.exe wayland 60 both
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "dwm on KWin with two outputs" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null

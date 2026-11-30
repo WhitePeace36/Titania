@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <windows.h>
 #include <dwmapi.h>
+#include <GL/gl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -188,6 +189,33 @@ static void test_logic(void)
     CHECK(waits == 39);
 }
 
+/* tt_pace_restart: the surface the commits were made on is gone (hide with a queued frame):
+ * nothing is outstanding any more, their late feedback is counted but holds nobody up */
+static void test_restart(void)
+{
+    LONGLONG st[8], out[6], t0 = 1000 * P, in[1] = { 0 };
+    memset(st, 0, sizeof st);
+    commit(st, t0 + 1000000, P, t0 + P, 1, FIFO, out);
+    CHECK(commit(st, t0 + 7000000, P, t0 + P, 1, FIFO, out) == 1 && out[3] == 2);
+    LONGLONG old_epoch = out[2];
+    CHECK(p_pace(NULL, 2, out, 6, st, in) == 6);
+    CHECK(out[2] == old_epoch + 1 && out[3] == 0 && out[4] == 2);
+    /* the old commits' feedback: no underflow, no effect on the new epoch */
+    resolve(st, old_epoch, 1, out);
+    CHECK(out[3] == 0);
+    /* the next frame 0.6 periods on finds nothing outstanding: not queued */
+    CHECK(commit(st, t0 + 13000000, P, t0 + 2 * P, 1, FIFO, out) == 0 && out[2] == old_epoch + 1 && out[3] == 1);
+    resolve(st, old_epoch, 0, out);
+    CHECK(out[3] == 1);
+    /* restart twice in a row, and on a fresh state */
+    CHECK(p_pace(NULL, 2, out, 6, st, in) == 6 && p_pace(NULL, 2, out, 6, st, in) == 6 && out[2] == old_epoch + 3 && out[3] == 0);
+    memset(st, 0, sizeof st);
+    CHECK(p_pace(NULL, 2, out, 6, st, in) == 6 && out[2] == 1 && out[3] == 0 && out[4] == 0);
+    /* misuse: no state, a short output */
+    CHECK(p_pace(NULL, 2, out, 6, NULL, in) == -1);
+    CHECK(p_pace(NULL, 2, out, 5, st, in) == -1);
+}
+
 static void test_hook_misuse(void)
 {
     LONGLONG st[8] = { 0 }, out[8] = { 0 }, in[5] = { 1, P, 2, 1, 3 };
@@ -197,7 +225,7 @@ static void test_hook_misuse(void)
     CHECK(p_pace(NULL, 0, NULL, 6, st, in) == -1);
     CHECK(p_pace(NULL, 0, out, 5, st, in) == -1);
     CHECK(p_pace(NULL, 0, out, -1, st, in) == -1);
-    CHECK(p_pace(NULL, 2, out, 6, st, in) == -1);
+    CHECK(p_pace(NULL, 3, out, 6, st, in) == -1);
     CHECK(p_pace(NULL, -1, out, 6, st, in) == -1);
     for (int i = 0; i < 8; i++) CHECK(st[i] == 0 && out[i] == 0);   /* nothing touched */
     /* the window hook: no window, a destroyed one */
@@ -343,6 +371,10 @@ static void run_jitter(HWND h, LONGLONG p100, int frames)
     settle(h);
 }
 
+static void test_hide_minimised(UINT hz, int modes);
+static LONGLONG wl_replaced(HWND h);
+static void test_show_hide_race(UINT hz, int modes);
+static void test_hide_with_content(UINT hz, int modes);
 static void test_wayland(UINT hz, const char *want)
 {
     int modes = !strcmp(want, "fifo") ? FIFO : !strcmp(want, "time") ? TIME : !strcmp(want, "both") ? FIFO | TIME : 0;
@@ -356,9 +388,18 @@ static void test_wayland(UINT hz, const char *want)
     CHECK(c8[0] == (modes & c8[7]));
     modes = (int)c8[0];
     counters(h, c);
-    /* off (the default): no protocol object, no feedback per commit, nothing counted */
-    if (off) CHECK(c[0] == 0 && c[1] == 0 && c[4] == 0 && c[5] == 0);
-    else if (c8[7]) CHECK(c[1] > 0);
+    /* off (the default): no protocol object (not even the managers), no feedback per commit,
+     * nothing counted */
+    LONGLONG st[11] = { 0 };
+    CHECK(p_pace(h, 0, st, 11, NULL, NULL) == 11);
+    printf("managers bound %lld, state %lld\n", st[8], st[10]);
+    CHECK(st[10] == 7);
+    if (off) CHECK(c[0] == 0 && c[1] == 0 && c[4] == 0 && c[5] == 0 && st[8] == 0);
+    /* only the managers asked for are bound ("none": both, for the bookkeeping); with one of them
+     * the frames are counted */
+    LONGLONG bound = off ? 0 : !strcmp(want, "none") ? c8[7] : c8[0];
+    CHECK(st[8] == bound);
+    if (bound) CHECK(c[1] > 0);
     /* every frame is one commit, and each is presented or discarded in the end */
     draw(h); settle(h);
     counters(h, c2);
@@ -406,7 +447,9 @@ static void test_wayland(UINT hz, const char *want)
     if (modes) { CHECK(s.frames >= 100 && s.frames <= 150 && s.dropped >= 10 && s.lat_avg < 4.0); }
 
     /* hide, show, resize and move while a frame waits in the compositor: the queued commit must
-     * not meet new role objects it was not made for (a protocol error ends the process) */
+     * not meet new role objects it was not made for (a protocol error ends the process). The
+     * hides come right after a queued frame: the window gets a fresh surface instead of waiting */
+    LONGLONG rep0 = wl_replaced(h);
     for (int k = 0; k < 12; k++) {
         draw(h); spin_until(qpc() + p100 * 6 / 10); draw(h);
         if (k % 3 == 0) { ShowWindow(h, SW_HIDE); pump_for(k % 2 ? 0 : 30); ShowWindow(h, SW_SHOW); }
@@ -416,6 +459,10 @@ static void test_wayland(UINT hz, const char *want)
         draw(h);
     }
     pump_for(200);
+    printf("hide with a queued frame: %lld of 4 surfaces replaced\n", wl_replaced(h) - rep0);
+    /* (how many hides still find their frame queued depends on the compositor's timing: printed;
+     * the minimised test below has frames that stay queued) */
+    if (!modes) CHECK(wl_replaced(h) == rep0);
     /* still alive and presenting */
     counters(h, c);
     for (int k = 0; k < 10; k++) { draw(h); pump_for(30); }
@@ -458,6 +505,121 @@ static void test_wayland(UINT hz, const char *want)
     if (modes) CHECK(c2[1] > c[1] + 10 && (c2[4] - c[4]) + (c2[5] - c[5]) >= c2[1] - c[1] - 5);
     DestroyWindow(a);
     pump_for(100);
+    test_hide_minimised(hz, modes);
+    test_show_hide_race(hz, modes);
+    test_hide_with_content(hz, modes);
+}
+
+/* the window state the hook reports: 1 shown, 2 configured, 4 role objects */
+static LONGLONG wl_state(HWND h) { LONGLONG v[11] = { 0 }; CHECK(p_pace(h, 0, v, 11, NULL, NULL) == 11); return v[10]; }
+static LONGLONG wl_replaced(HWND h) { LONGLONG v[11] = { 0 }; CHECK(p_pace(h, 0, v, 11, NULL, NULL) == 11); return v[9]; }
+/* shown and configured within a second, and presenting again (a toplevel under an opaque content
+ * subsurface has its frames discarded: then only that they are committed and answered) */
+static void check_mapped_ex(HWND h, int modes, int covered)
+{
+    LONGLONG st = 0, c[7], c2[7];
+    for (int i = 0; i < 100 && (st = wl_state(h)) != 7; i++) pump_for(10);
+    CHECK(st == 7);
+    counters(h, c);
+    for (int k = 0; k < 10; k++) { draw(h); pump_for(30); }
+    settle(h);
+    counters(h, c2);
+    /* (KWin holds buffers longer: a frame that finds all three busy goes out with a later one) */
+    int ok = c2[1] >= c[1] + 5 && (covered ? c2[4] + c2[5] > c[4] + c[5] : c2[4] > c[4]);
+    if (modes && !ok) printf("check_mapped: commits %lld -> %lld, presented %lld -> %lld, discarded %lld -> %lld\n", c[1], c2[1], c[4], c2[4], c[5], c2[5]);
+    if (modes) CHECK(ok);
+}
+static void check_mapped(HWND h, int modes) { check_mapped_ex(h, modes, 0); }
+/* a minimised window that keeps animating and is then hidden (minimise to tray): its frames may
+ * wait in the compositor for a refresh that never takes them (KWin keeps a minimised window on its
+ * output and lifts its barriers at its own slow pace). The hide must neither wait for them (it
+ * took 100-125 ms, the drain's timeout, on KWin) nor give the queued commit new role objects on
+ * the same surface (a protocol error on Weston: "xdg_surface must not have a buffer at creation").
+ * This is also the hide whose queue never drains in time. */
+static void test_hide_minimised(UINT hz, int modes)
+{
+    HWND h = make_window();
+    LONGLONG p100 = period_100ns();
+    double worst = 0;
+    LONGLONG rep0 = wl_replaced(h);
+    for (int it = 0; it < 8; it++) {
+        ShowWindow(h, SW_MINIMIZE);
+        pump_for(100);
+        for (int k = 0; k < 3; k++) { draw(h); spin_until(qpc() + p100 * 6 / 10); }
+        LONGLONG t = qpc();
+        ShowWindow(h, SW_HIDE);
+        double ms = (double)(qpc() - t) / 10000;
+        if (ms > worst) worst = ms;
+        CHECK(wl_state(h) == 4);   /* hidden, waiting for a show, role objects ready */
+        pump_for(it % 2 ? 0 : 40);
+        ShowWindow(h, SW_SHOWNORMAL);
+        check_mapped(h, modes);
+    }
+    printf("hide while minimised: worst %.1f ms, %lld surfaces replaced\n", worst, wl_replaced(h) - rep0);
+    CHECK(worst < 30);
+    DestroyWindow(h);
+    pump_for(50);
+}
+/* ShowWindow from two threads at once: one hides, one shows. Whatever the order, the window ends
+ * up shown and gets its configure (a show that slipped into a hide in progress was left without
+ * an initial commit on the new role objects: shown, never configured, invisible) */
+struct race { HWND h; int delay_ms; int cmd; };
+static DWORD WINAPI race_thread(void *p)
+{
+    struct race *r = p;
+    Sleep(r->delay_ms);
+    ShowWindow(r->h, r->cmd);
+    return 0;
+}
+static void test_show_hide_race(UINT hz, int modes)
+{
+    HWND h = make_window();
+    LONGLONG p100 = period_100ns();
+    for (int it = 0; it < 6; it++) {
+        ShowWindow(h, SW_MINIMIZE);
+        pump_for(100);
+        for (int k = 0; k < 3; k++) { draw(h); spin_until(qpc() + p100 * 6 / 10); }
+        struct race r = { h, 2 + it * 5, SW_SHOWNORMAL };
+        HANDLE t = CreateThread(NULL, 0, race_thread, &r, 0, NULL);
+        CHECK(t != NULL);
+        ShowWindow(h, SW_HIDE);
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+        pump_for(50);
+        if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNORMAL);   /* the show came first: show it now */
+        check_mapped(h, modes);
+    }
+    DestroyWindow(h);
+    pump_for(50);
+}
+
+/* the same with a content subsurface (OpenGL): a replaced toplevel surface takes the content
+ * subsurface along, which keeps presenting after the show */
+static void test_hide_with_content(UINT hz, int modes)
+{
+    HWND h = make_window();
+    HDC dc = GetDC(h);
+    PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+    int pf = ChoosePixelFormat(dc, &pfd);
+    HGLRC rc = pf && SetPixelFormat(dc, pf, &pfd) ? wglCreateContext(dc) : NULL;
+    if (!rc || !wglMakeCurrent(dc, rc)) { printf("hide with content: no OpenGL here, skipped\n"); if (rc) wglDeleteContext(rc); ReleaseDC(h, dc); DestroyWindow(h); return; }
+    LONGLONG p100 = period_100ns(), rep0 = wl_replaced(h);
+    for (int it = 0; it < 6; it++) {
+        for (int k = 0; k < 5; k++) { glClearColor(k / 5.0f, 0, it / 6.0f, 1); glClear(GL_COLOR_BUFFER_BIT); CHECK(SwapBuffers(dc)); pump(); }
+        draw(h); spin_until(qpc() + p100 * 6 / 10); draw(h);
+        ShowWindow(h, SW_HIDE);
+        pump_for(it % 2 ? 0 : 30);
+        ShowWindow(h, SW_SHOWNORMAL);
+        check_mapped_ex(h, modes, 1);
+        for (int k = 0; k < 5; k++) { glClear(GL_COLOR_BUFFER_BIT); CHECK(SwapBuffers(dc)); pump(); }
+    }
+    printf("hide with content: %lld of 6 surfaces replaced\n", wl_replaced(h) - rep0);
+    if (!modes) CHECK(wl_replaced(h) == rep0);
+    wglMakeCurrent(NULL, NULL);
+    wglDeleteContext(rc);
+    ReleaseDC(h, dc);
+    DestroyWindow(h);
+    pump_for(50);
 }
 
 static void test_measure(UINT hz)
@@ -491,6 +653,7 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "measure")) { test_measure(hz); return fails; }
     test_logic();
+    test_restart();
     test_hook_misuse();
     test_headless_window();
     if (!fails) printf("PACE OK\n");

@@ -36,7 +36,7 @@ void tt_pace_commit(tt_pace *p, int64_t now_ns, int64_t period_ns, int64_t next_
     int64_t gap = now_ns - p->last_commit_ns;
     /* the first commit, a long pause, a clock that went back, no usable grid: start over */
     if (!p->commits || !grid || gap < 0 || gap >= 4 * period_ns) {
-        p->epoch++; p->outstanding = 0; p->last_target_ns = 0;
+        tt_pace_restart(p);
         gap = -1;
     }
     out->epoch = p->epoch;
@@ -64,6 +64,13 @@ void tt_pace_commit(tt_pace *p, int64_t now_ns, int64_t period_ns, int64_t next_
     p->last_commit_ns = now_ns;
     p->outstanding++;
     p->commits++;
+}
+
+/* the commits so far no longer count (their surface is gone, or they are too old to be queued):
+ * their feedback, when it comes, is counted but holds nobody up */
+void tt_pace_restart(tt_pace *p)
+{
+    p->epoch++; p->outstanding = 0; p->last_target_ns = 0;
 }
 
 void tt_pace_resolved(tt_pace *p, uint32_t epoch, bool presented)

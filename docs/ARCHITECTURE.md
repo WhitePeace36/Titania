@@ -465,9 +465,18 @@ or two commits not presented yet) queue behind its predecessor instead of replac
 `wait_barrier`, and/or a timestamp half a period before the vblank after the predecessor's on
 `src/vblank.cpp`'s grid (only once feedback anchored it; converted to the compositor's clock).
 Flushes in quick succession, a third frame behind a queue, a window on no output and four periods
-of silence stay unconstrained. Each paced commit has its own `wp_presentation` feedback. Hiding
-the window first waits for queued commits (the unmapping commit queues behind them, and a new
-`xdg_surface` on a surface that still has a buffer is a protocol error).
+of silence stay unconstrained. Each paced commit has its own `wp_presentation` feedback. Without
+the knob neither manager is bound and no window carries pacing state beyond a few counters.
+
+Hiding a window while a paced commit may still wait in the compositor gives the window a fresh
+`wl_surface` (`replace_surface`): the unmapping commit would queue behind the waiting frame, and a
+new `xdg_surface` on a surface that still has a buffer is a protocol error on Weston. Waiting for
+the queue instead cost 100-125 ms per hide on KWin for a minimised window that kept animating (its
+barrier is lifted only at KWin's own slow pace) and, since the wait had to let go of the Wayland
+lock, let a concurrent `ShowWindow` slip in and leave the window shown but never configured. The
+old surface goes with its fifo/timer objects once a `wl_display.sync` confirms that the unmap's
+leave events are through; the content subsurface, a pointer lock or confinement and an idle
+inhibitor move to the new one.
 
 It is **off by default** because the measurements do not justify it: a 144 Hz GDI animation with
 a timer that is up to 0.4 periods early or late, last 256 of 600 frames, four alternated runs on a
