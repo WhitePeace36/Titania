@@ -477,6 +477,53 @@ static void test_connect_then_read(void)
     CloseHandle(srv);
 }
 
+/* The last CloseHandle of a server end removes its instance at once, also right after a pending
+ * operation completed (bug: the operation's worker still held the object for a moment after the
+ * completion, the instance lived on, and a CreateFile right after the CloseHandle failed with
+ * ERROR_PIPE_BUSY instead of ERROR_FILE_NOT_FOUND) */
+static void test_close_after_completion(void)
+{
+    WCHAR name[96]; wsprintfW(name, L"\\\\.\\pipe\\titania_closedone_%lu", GetCurrentProcessId());
+    int bad = 0, i; DWORD err = 0;
+    for (i = 0; i < 200 && !bad; i++) {
+        HANDLE srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+        HANDLE cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (srv == INVALID_HANDLE_VALUE || cli == INVALID_HANDLE_VALUE) { bad = 3; break; }
+        OVERLAPPED o = { 0 }; char c; DWORD n;
+        o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (ReadFile(srv, &c, 1, &n, &o) || GetLastError() != ERROR_IO_PENDING) bad = 3;
+        CloseHandle(cli);   /* the read ends with ERROR_BROKEN_PIPE */
+        if (!bad && (GetOverlappedResult(srv, &o, &n, TRUE) || GetLastError() != ERROR_BROKEN_PIPE)) bad = 2;
+        CloseHandle(srv); CloseHandle(o.hEvent);
+        HANDLE again = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        err = GetLastError();
+        if (again != INVALID_HANDLE_VALUE) { CloseHandle(again); bad = 1; }
+        else if (err != ERROR_FILE_NOT_FOUND) bad = 1;
+    }
+    if (bad) printf("close after completion (round %d): %s (error %lu)\n", i, bad == 1 ? "the closed instance could still be opened or was busy" :
+                    bad == 2 ? "the read did not end with ERROR_BROKEN_PIPE" : "setup failed", err);
+    CHECK(!bad);
+
+    /* a new pipe of the name while a client end of the closed one is still open (bug: the new
+     * CreateNamedPipe reused the removed namespace and failed with ERROR_NO_SYSTEM_RESOURCES) */
+    HANDLE srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    HANDLE old = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE && old != INVALID_HANDLE_VALUE);
+    CloseHandle(srv);
+    SetLastError(0xdeadbeef);
+    srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE && GetLastError() == 0);
+    HANDLE cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(cli != INVALID_HANDLE_VALUE);
+    DWORD n; char c = 0;
+    CHECK(WriteFile(cli, "n", 1, &n, NULL) && ReadFile(srv, &c, 1, &n, NULL) && n == 1 && c == 'n');   /* the new pipe works */
+    SetLastError(0xdeadbeef);
+    CHECK(!ReadFile(old, &c, 1, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE);   /* the old client is not part of it */
+    CloseHandle(cli); CloseHandle(srv); CloseHandle(old);
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFileW(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
 /* ---- the Windows pipe model (src/pipe.cpp) ---- */
 static void pname(WCHAR *out, const WCHAR *tag) { wsprintfW(out, L"\\\\.\\pipe\\titania_%s_%lu", tag, GetCurrentProcessId()); }
 static HANDLE client_of(const WCHAR *name) { return CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL); }
@@ -1095,6 +1142,7 @@ int main(int argc, char **argv)
     test_cancel_ready_race();
     printf("disconnect_reuse\n"); test_disconnect_reuse();
     printf("connect_then_read\n"); test_connect_then_read();
+    printf("close_after_completion\n"); test_close_after_completion();
     printf("message_reads\n"); test_message_reads();
     printf("instances\n"); test_instances();
     printf("states\n"); test_states();

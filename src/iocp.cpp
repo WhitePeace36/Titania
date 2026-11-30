@@ -561,6 +561,7 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 }
 void tt_async_cancel_all(HANDLE h, tt_object *o) { (void)h; cancel_matching(o, NULL, NULL); tt_uring_cancel(NULL, o, NULL, NULL); }
 extern void tt_sock_last_close(tt_object *o);
+extern void tt_pipe_last_close(tt_object *o);
 /* the last handle of the object was closed (sync.cpp): every pending operation ends with
  * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP). The operations keep
  * their references until they complete, so the object goes away after the last completion.
@@ -571,6 +572,7 @@ void tt_io_last_close(tt_object *o)
     tt_uring_cancel(NULL, o, NULL, NULL);
     if (o->type != TT_OBJ_FILE) return;
     if (o->u.file.sock) tt_sock_last_close(o);
+    if (o->u.file.pipe) tt_pipe_last_close(o);
     if (o->u.file.watch) tt_dirwatch_cancel(o, NULL);
     if (o->u.file.hid) tt_hid_cancel(o, NULL);
 }

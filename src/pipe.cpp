@@ -119,8 +119,20 @@ int live_count(ns *n) { int c = 0; for (int i = 0, e = slot_end(n); i < e; i++) 
 ns *ns_open(const std::string &base, bool create)
 {
     tt::ScopedLock l(ns_lock);
-    for (ns *n : nss) if (n->base == base) { n->refs++; return n; }
     std::string path = base + ".ns";
+    for (size_t i = 0; i < nss.size(); i++) {
+        ns *n = nss[i];
+        if (n->base != base) continue;
+        /* the last instance removed the file (under the guard, so under ns_lock too) while ends of
+         * the pipe still hold the mapping: a new pipe of the name gets a new file (bug: it got the
+         * old mapping and failed to open its file: CreateNamedPipe after the last instance closed
+         * failed with ERROR_NO_SYSTEM_RESOURCES while a client end, or an operation completing on
+         * the closed server end, still held the name) */
+        struct stat a, b;
+        if (!fstat(n->fd, &a) && !stat(path.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) { n->refs++; return n; }
+        nss[i] = nss.back(); nss.pop_back();   /* its holders keep it; ns_release frees it */
+        break;
+    }
     for (int tries = 0; tries < 100; tries++) {
         int fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
         if (fd < 0) return NULL;
@@ -180,6 +192,7 @@ struct tt_pipe {
     pthread_mutex_t rl = PTHREAD_MUTEX_INITIALIZER;   /* reads and the leftover */
     std::vector<char> left; size_t loff = 0;          /* the unread rest of a message */
     size_t left_size() const { return left.size() - loff; }
+    bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
 };
 
@@ -359,23 +372,38 @@ bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, D
     return true;
 }
 
+/* a server end gives up its instance: the slot (unless an inheriting process still holds it) and
+ * the socket name, so no client can open it any more */
+static void release_instance(tt_pipe *p)
+{
+    if (!p->server || !p->n || p->released) return;
+    p->released = true;
+    guard(p->n);
+    if (p->inst_fd >= 0) { close(p->inst_fd); p->inst_fd = -1; }   /* drops this process' hold on the slot */
+    if (p->listen_fd >= 0 && p->slot >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
+    if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
+        ns_slot *s = &p->n->pg->slots[p->slot];
+        s->state = S_FREE; s->disc_gen = 0;
+        if (!live_count(p->n)) unlink((p->n->base + ".ns").c_str());
+        bump(p->n);
+    }
+    unguard(p->n);
+}
+/* the last handle of a pipe end was closed (iocp.cpp's tt_io_last_close): the instance goes away now,
+ * as on Windows, although an operation that is completing may still hold the object (bug: the
+ * instance lived until that operation dropped its reference, so a CreateFile right after the
+ * server's CloseHandle found it and failed with ERROR_PIPE_BUSY instead of ERROR_FILE_NOT_FOUND).
+ * The listening socket stays open until then: a pending ConnectNamedPipe still polls it. */
+void tt_pipe_last_close(tt_object *o)
+{
+    if (o->u.file.pipe) release_instance(o->u.file.pipe);
+}
 void tt_pipe_release(tt_object *o)
 {
     tt_pipe *p = o->u.file.pipe;
     o->u.file.pipe = NULL;
     if (!p) return;
-    if (p->server && p->n) {
-        guard(p->n);
-        if (p->inst_fd >= 0) close(p->inst_fd);   /* drops this process' hold on the slot */
-        if (p->listen_fd >= 0 && p->slot >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
-        if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
-            ns_slot *s = &p->n->pg->slots[p->slot];
-            s->state = S_FREE; s->disc_gen = 0;
-            if (!live_count(p->n)) unlink((p->n->base + ".ns").c_str());
-            bump(p->n);
-        }
-        unguard(p->n);
-    }
+    release_instance(p);
     if (p->listen_fd >= 0) close(p->listen_fd);
     if (p->n) ns_release(p->n);
     delete p;
