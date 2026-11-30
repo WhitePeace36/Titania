@@ -248,6 +248,31 @@ static void test_wait_single(void)
         CHECK(pNtWaitForSingleObject(sig, FALSE, &zero) == STATUS_WAIT_0);
         CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)STD_OUTPUT_HANDLE, FALSE, &zero) == (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */);
     }
+    /* bug: a handle value with its low two bits set was invalid. They are tag bits Windows ignores in every
+     * handle call (Wine kernel32/tests/sync.c test_WaitForSingleObject) */
+    for (ULONG_PTR tag = 1; tag <= 3; tag++) {
+        HANDLE ts = (HANDLE)((ULONG_PTR)sig | tag), tn = (HANDLE)((ULONG_PTR)non | tag);
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject((HANDLE)(0xdeadbee0 | tag), 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject((HANDLE)tag, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);   /* NULL with tag bits */
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(tn, 0) == WAIT_TIMEOUT && GetLastError() == 0xdeadbeef);
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(ts, 0) == WAIT_OBJECT_0 && GetLastError() == 0xdeadbeef);
+        HANDLE both[2] = { tn, ts };
+        CHECK(WaitForMultipleObjects(2, both, FALSE, 0) == WAIT_OBJECT_0 + 1);
+        CHECK(WaitForMultipleObjects(2, both, TRUE, 0) == WAIT_TIMEOUT);
+        HANDLE twice[2] = { sig, ts };   /* the same object twice in a wait-all */
+        SetLastError(0xdeadbeef); CHECK(WaitForMultipleObjects(2, twice, TRUE, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_PARAMETER);
+        if (pNtWaitForSingleObject) { LARGE_INTEGER zero; zero.QuadPart = 0; CHECK(pNtWaitForSingleObject(ts, FALSE, &zero) == STATUS_WAIT_0 && pNtWaitForSingleObject(tn, FALSE, &zero) == STATUS_TIMEOUT); }
+        /* signalling, handle information, duplication and closing take them too */
+        CHECK(SetEvent(tn) && WaitForSingleObject(non, 0) == WAIT_OBJECT_0 && ResetEvent(tn) && WaitForSingleObject(non, 0) == WAIT_TIMEOUT);
+        DWORD fl = 0xdead; HANDLE dup = NULL;
+        CHECK(SetHandleInformation(tn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) && GetHandleInformation(non, &fl) && fl == HANDLE_FLAG_INHERIT);
+        CHECK(SetHandleInformation(non, HANDLE_FLAG_INHERIT, 0) && GetHandleInformation(tn, &fl) && fl == 0);
+        CHECK(DuplicateHandle(GetCurrentProcess(), ts, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) && dup && !((ULONG_PTR)dup & 3));
+        CHECK(WaitForSingleObject(dup, 0) == WAIT_OBJECT_0);
+        CHECK(CloseHandle((HANDLE)((ULONG_PTR)dup | tag)));
+        SetLastError(0xdeadbeef); CHECK(WaitForSingleObject(dup, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);   /* it is closed */
+        SetLastError(0xdeadbeef); CHECK(!CloseHandle((HANDLE)tag) && GetLastError() == ERROR_INVALID_HANDLE);
+    }
     CloseHandle(sig); CloseHandle(non);
 }
 

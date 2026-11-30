@@ -125,7 +125,10 @@ tt_object *tt_handle_get(HANDLE h, int type)
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         return o;
     }
-    if (v & 3 || v / 4 >= MAX_HANDLES) return NULL;
+    /* The low two bits of a handle value are tag bits the kernel ignores: h, h|1, h|2 and h|3 name the same
+     * handle in every call (programs keep flags there, as GetQueuedCompletionStatus documents for hEvent).
+     * Bug: a handle with a tag bit set was invalid. The pseudo handles (-1, -2, ...) index far outside the table. */
+    if (v / 4 >= MAX_HANDLES) return NULL;
     /* lock-free: every wait, signal and I/O call looks a handle up, from every thread */
     for (;;) {
         tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
@@ -142,7 +145,7 @@ tt_object *tt_handle_get(HANDLE h, int type)
 bool tt_handle_close(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v & 3 || v / 4 >= MAX_HANDLES || !v) return false;
+    if (v / 4 >= MAX_HANDLES || v < 4) return false;
     pthread_mutex_lock(&handle_lock);
     tt_object *o = handles[v / 4];
     if (handle_flags[v / 4] & 2) o = NULL;   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
@@ -163,7 +166,7 @@ bool tt_handle_close(HANDLE h)
 void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v & 3 || v / 4 >= MAX_HANDLES || !v) return;
+    if (v / 4 >= MAX_HANDLES || v < 4) return;
     pthread_mutex_lock(&handle_lock);
     if (handles[v / 4]) handle_flags[v / 4] = (uint8_t)((handle_flags[v / 4] & ~mask) | (value & mask));
     pthread_mutex_unlock(&handle_lock);
@@ -171,7 +174,7 @@ void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 uint8_t tt_handle_flags(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v & 3 || v / 4 >= MAX_HANDLES || !v) return 0;
+    if (v / 4 >= MAX_HANDLES || v < 4) return 0;
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) : 0;
 }
 /* SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } */
@@ -219,7 +222,7 @@ static WINAPI BOOL tt_CloseHandle(HANDLE h)
 void tt_handle_set_access(HANDLE h, DWORD access)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v % 4 || v / 4 >= MAX_HANDLES) return;
+    if (v / 4 >= MAX_HANDLES) return;
     pthread_mutex_lock(&handle_lock);
     if (handles[v / 4]) handle_access[v / 4] = access;
     pthread_mutex_unlock(&handle_lock);
@@ -227,7 +230,7 @@ void tt_handle_set_access(HANDLE h, DWORD access)
 DWORD tt_handle_access(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v % 4 || v / 4 >= MAX_HANDLES) return 0;
+    if (v / 4 >= MAX_HANDLES) return 0;
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED) : 0;   /* WriteFile checks it */
 }
 /* section rights: generic rights mapped, SECTION_ALL_ACCESS for "everything" */
@@ -721,7 +724,7 @@ static TT_AI tt_object *href(HANDLE h, int type)
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         return o;
     }
-    if (v & 3 || v / 4 >= MAX_HANDLES) return NULL;
+    if (v / 4 >= MAX_HANDLES) return NULL;   /* tag bits ignored, as in tt_handle_get */
     for (;;) {
         tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
         if (!o) return NULL;
