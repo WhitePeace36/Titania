@@ -31,7 +31,8 @@
  * system32 (x64) and SysWOW64 (x86) and HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\<arch>
  * with Installed=1. State: <prefix>/vcredist.state (state=pending|installed|failed, time, attempts,
  * version, reason), serialised by flock on <prefix>/vcredist.lock; the log is <prefix>/vcredist.log,
- * the installers' own logs are C:\windows\temp\vcredist_<arch>.log.
+ * the installers' own logs are C:\windows\temp\vcredist_<arch>.log. The background job is detached
+ * from the program's terminal and pipes (spawn_job): everything it says goes to vcredist.log.
  */
 #include "titania.h"
 #include <openssl/evp.h>
@@ -652,9 +653,9 @@ int install_prefix(std::string prefix, bool fg)
         st.state = "failed"; st.reason = why;
         save_state(prefix, st);
         out.say("failed: %s", why.c_str());
-        /* one line, also from the background job */
-        fprintf(stderr, "titania: the Microsoft Visual C++ runtime was not installed: %s. Programs use Titania's builtin C++ runtime "
-                        "(retry: titania --install-vcredist%s%s)\n", why.c_str(), fg ? " " : "", fg ? prefix.c_str() : "");
+        /* the background job's stderr is the log, which has the line above */
+        if (fg) fprintf(stderr, "titania: the Microsoft Visual C++ runtime was not installed: %s. Programs use Titania's builtin C++ runtime "
+                                "(retry: titania --install-vcredist %s)\n", why.c_str(), prefix.c_str());
     }
     if (out.log) fclose(out.log);
     close(lk);
@@ -670,28 +671,54 @@ bool job_running(const std::string &prefix)
     return busy;
 }
 
-/* `titania --vcredist-job PREFIX` in its own session, detached from this process (double fork) */
+/* `titania --vcredist-job PREFIX`, detached from this process and from whatever it runs in: it
+ * outlives the program, so it must not hold the program's terminal or pipes (bug: it inherited
+ * stdout/stderr, so its output came after the shell prompt and `titania app.exe | tee log` did not
+ * end before the install did). A double fork with its own session (no controlling terminal, no
+ * SIGHUP or job control from the caller's shell), stdin from /dev/null, stdout and stderr appended
+ * to <prefix>/vcredist.log, no other descriptor; the intermediate child exits at once, so nothing
+ * waits for the job. */
 void spawn_job(const std::string &prefix, const char *notice)
 {
     std::string self = self_exe();
     if (self.empty()) return;
+    std::string logp = prefix + "/vcredist.log";
+    int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nullfd < 0) return;
+    int logfd = open(logp.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (logfd < 0) logfd = nullfd;   /* an unwritable prefix: the job fails there anyway */
     const char *argv[] = { self.c_str(), "--vcredist-job", prefix.c_str(), nullptr };
     fprintf(stderr, "titania: %s\n", notice);
+    int pfd[2];   /* the job's pid, for the trace */
+    if (pipe2(pfd, O_CLOEXEC)) pfd[0] = pfd[1] = -1;
     pid_t pid = fork();
-    if (pid < 0) return;
     if (pid == 0) {   /* async-signal-safe calls only: the parent has threads */
         setsid();
-        if (fork() == 0) {
+        pid_t job = fork();
+        if (job == 0) {
             sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, nullptr);
-            int fd = open("/dev/null", O_RDONLY);
-            if (fd >= 0) { dup2(fd, 0); if (fd > 0) close(fd); }
+            dup2(nullfd, 0);
+            dup2(logfd, 1);
+            dup2(logfd, 2);
             syscall(SYS_close_range, 3u, ~0u, 0u);
             execv(argv[0], (char *const *)argv);
+            _exit(127);
         }
+        if (pfd[1] >= 0 && write(pfd[1], &job, sizeof job) < 0) {}
         _exit(0);
     }
-    int st;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (pfd[1] >= 0) close(pfd[1]);
+    if (logfd != nullfd) close(logfd);
+    close(nullfd);
+    pid_t job = -1;
+    if (pid > 0) {
+        if (pfd[0] >= 0 && read(pfd[0], &job, sizeof job) != (ssize_t)sizeof job) job = -1;
+        int st;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    if (pfd[0] >= 0) close(pfd[0]);
+    if (job > 0) TT_TRACE("vcredist: background install started (pid %d, own session, detached), log: %s\n", (int)job, logp.c_str());
+    else TT_TRACE("vcredist: the background install could not be started\n");
 }
 
 } // namespace

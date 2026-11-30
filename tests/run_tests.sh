@@ -49,6 +49,7 @@ run "TITANIA_DLLOVERRIDES does not affect system DLLs" "LOADED" env TITANIA_DLLO
 # installers (cached in ~/.cache/titania/redist) and MSVC-ABI C++ on Microsoft's msvcp140/vcruntime140
 if [ "$B" = build ]; then
     run "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
+    run "detach (the background vcredist install holds no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
     VN=$(sh tests/vcredist_native.sh "$B" 2>&1)
     case "$VN" in
     *"VCREDIST NATIVE SKIP"*) skip "vcredist native" "$(printf '%s' "$VN" | sed -n 's/.*VCREDIST NATIVE SKIP: //p')" ;;

@@ -1,8 +1,8 @@
 /* A stand-in for Microsoft's vc_redist.<arch>.exe in tests/vcredist.sh (no network in unit tests):
  * signed by the test's own root, it leaves in the prefix what the real bundle leaves there: the
  * Runtimes\<arch> key and msvcp140/vcruntime140 in system32 (x64) or SysWOW64 (x86). The arch comes
- * from its file name. VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does). Its command line is appended
- * to C:\vcfake_<arch>.txt. */
+ * from its file name. VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does). VCFAKE_SLEEP=<ms>: take
+ * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +23,7 @@ int main(int argc, char **argv)
     FILE *f = fopen(logp, "a");
     if (f) { fprintf(f, "%s\n", cl); fclose(f); }
     char ev[16];
+    if (GetEnvironmentVariableA("VCFAKE_SLEEP", ev, sizeof ev)) Sleep((DWORD)atoi(ev));
     if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) {
         /* Burn's log line with the whole exit code (a Linux exit status keeps 8 bits) */
         for (int i = 1; i + 1 < argc; i++)
