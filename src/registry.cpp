@@ -618,11 +618,11 @@ void reload(int hive)
     destroy_children(&fresh);
 }
 /* apply what other processes logged since we last looked (hive lock held) */
-void catch_up(int hive)
+void catch_up(int hive, bool force = false)
 {
     Registry::Hive &h = reg.hv[hive];
     /* nobody logged anything since we last caught up (every append and compaction bumps the counter) */
-    if (reg.gen && h.log_fd >= 0 && __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) == h.seen_gen) return;
+    if (!force && reg.gen && h.log_fd >= 0 && __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) == h.seen_gen) return;
     struct stat st;
     if (stat(log_path(hive).c_str(), &st)) { if (h.log_fd >= 0) reload(hive); return; }
     if (h.log_fd < 0 || st.st_ino != h.log_ino || st.st_dev != h.log_dev || st.st_size < h.log_off) { reload(hive); return; }
@@ -702,8 +702,17 @@ void flush_pending(int hive)
     if (h.pending.empty()) return;
     std::string recs; recs.swap(h.pending);
     if (!ensure_log(hive)) return;
+    struct stat st;
+    if (fstat(h.log_fd, &st)) return;
+    if (st.st_size != h.log_off) {
+        /* a writer died between appending and bumping the counter: take its records; one that died
+         * in the middle of a record left it unterminated, end it so ours start on a line of their own */
+        catch_up(hive, true);
+        if (h.log_fd < 0 || fstat(h.log_fd, &st)) return;
+        if (st.st_size != h.log_off) recs.insert(0, "\n");
+    }
     if (!write_all(h.log_fd, recs)) { tt_log("registry: cannot append to %s: %s\n", log_path(hive).c_str(), strerror(errno)); return; }
-    h.log_off += (off_t)recs.size();
+    h.log_off = st.st_size + (off_t)recs.size();
     bump(hive);
     if (h.log_off >= COMPACT_AT) compact(hive);
 }

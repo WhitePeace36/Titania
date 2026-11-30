@@ -451,6 +451,31 @@ static void test_volatile(void)
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
 }
 
+/* A writer that died while appending to the log: a record cut short is ended before the next one,
+ * and complete records it wrote without telling the others (the counter) are not skipped (bug: the
+ * next record was glued to the cut one and lost) */
+static void append_log(const char *log, const char *text)
+{
+    HANDLE f = CreateFileA(log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD put = 0;
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, text, (DWORD)strlen(text), &put, NULL), "append to the log");
+    CloseHandle(f);
+}
+static void test_crashed_writer(void)
+{
+    char log[MAX_PATH];
+    if (!prefix_file("system.reg.log", log, sizeof log)) { CHECK(0, "TITANIA_PREFIX not set"); return; }
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+    set_shared(L"Before", 1);
+    append_log(log, "S 1 \"Software\\\\TitaniaShared\" \"Ghost\"=dword:00000007\n");   /* complete, no counter bump */
+    append_log(log, "S 1 \"Software\\\\TitaniaShared\" \"Cut\"=dwo");              /* cut short */
+    set_shared(L"After", 1);
+    CHECK(run_self("child-check Before After Ghost") == 0, "records around a dead writer's are kept");
+    CHECK(has_shared(L"Ghost"), "this process took the dead writer's complete record");
+    CHECK(run_self("child-check Cut") == 1, "the cut record is dropped");
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+}
+
 /* Windows' rules for paths and buffer sizes (Wine's registry tests) */
 static void test_rules(void)
 {
@@ -765,6 +790,7 @@ int main(int argc, char **argv) {
     test_sz_stored_as_given();
     test_live();
     test_volatile();
+    test_crashed_writer();
     test_rules();
     test_trees();
     test_override();
