@@ -567,8 +567,25 @@ static void test_lock(IDirectSound8 *ds)
     CHECK_HR(IDirectSoundBuffer_Lock(b, 3992, 16, &p1, &n1, &p2, &n2, 0), DS_OK);
     CHECK(p1 == base + 3992 && n1 == 8 && p2 == base && n2 == 8);
     CHECK_HR(IDirectSoundBuffer_Unlock(b, &p1, n1, p2, n2), DSERR_INVALIDPARAM);   /* apps that pass &ptr */
-    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1 + 1, p2, n2), DSERR_INVALIDPARAM);   /* past the end */
-    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, p2, n2), DS_OK);
+    /* Windows ignores the sizes and unlocks the pieces whose start pointers it gets (Wine's
+     * Windows-verified test_lock); bug: sizes were checked and nothing was tracked */
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1 + 1, p2, n2), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, n1, p2, n2), DSERR_INVALIDPARAM);   /* no longer locked */
+    /* a locked piece cannot be locked again; outputs are cleared on failure */
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 0, &p1, &n1, NULL, NULL, DSBLOCK_ENTIREBUFFER), DS_OK);
+    void *q1 = (void *)1, *q2 = (void *)1; DWORD m1 = 7, m2 = 7;
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 100, 10, &q1, &m1, &q2, &m2, 0), DSERR_INVALIDPARAM);
+    CHECK(!q1 && !m1 && !q2 && !m2);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, 0, NULL, 0), DS_OK);
+    q1 = (void *)1;
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 100, &q1, NULL, NULL, NULL, 0), DSERR_INVALIDPARAM);   /* size missing: pointer cleared */
+    CHECK(!q1);
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 0, &p1, &n1, NULL, NULL, 0), DSERR_INVALIDPARAM);   /* nothing to lock */
+    /* separate pieces lock independently; an invalid pointer stops Unlock after the valid ones before it */
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 0, 1000, &p1, &n1, NULL, NULL, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Lock(b, 1000, 1000, &p2, &n2, NULL, NULL, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p1, 0, base + 5, 0), DSERR_INVALIDPARAM);
+    CHECK_HR(IDirectSoundBuffer_Unlock(b, p2, 0, p1, 0), DSERR_INVALIDPARAM);   /* p2 freed, p1 was already */
     /* without a second pointer only the first region is returned */
     CHECK_HR(IDirectSoundBuffer_Lock(b, 3992, 16, &p1, &n1, NULL, NULL, 0), DS_OK);
     CHECK(n1 == 8);
@@ -894,6 +911,9 @@ static void test_3d(IDirectSound8 *ds)
     CHECK_HR(IDirectSound3DBuffer_SetMode(b3, DS3DMODE_HEADRELATIVE, DS3D_IMMEDIATE), DS_OK);
     CHECK_HR(IDirectSound3DBuffer_GetMode(b3, &mode), DS_OK);
     CHECK(mode == DS3DMODE_HEADRELATIVE);
+    CHECK_HR(IDirectSound3DBuffer_SetPosition(b3, NAN, NAN, NAN, DS3D_IMMEDIATE), DS_OK);   /* bug: DSERR_INVALIDPARAM */
+    CHECK_HR(IDirectSound3DBuffer_GetPosition(b3, &v), DS_OK);
+    CHECK(isnan(v.x) && isnan(v.y) && isnan(v.z));
     CHECK_HR(IDirectSound3DBuffer_SetPosition(b3, 1, 2, 3, DS3D_IMMEDIATE), DS_OK);
     CHECK_HR(IDirectSound3DBuffer_GetPosition(b3, &v), DS_OK);
     CHECK(v.x == 1 && v.y == 2 && v.z == 3);
@@ -945,6 +965,11 @@ static void test_3d(IDirectSound8 *ds)
         CHECK_HR(IDirectSound3DListener_GetOrientation(l, NULL, &v2), DSERR_INVALIDPARAM);
         CHECK_HR(IDirectSound3DListener_GetOrientation(l, &v, &v2), DS_OK);
         CHECK(v.x == 1 && v2.y == 1);
+        /* NaN positions are taken and read back (Wine's Windows-verified ds3d.c; bug: DSERR_INVALIDPARAM) */
+        CHECK_HR(IDirectSound3DListener_SetPosition(l, NAN, 0, NAN, DS3D_DEFERRED), DS_OK);
+        CHECK_HR(IDirectSound3DListener_GetPosition(l, &v), DS_OK);
+        CHECK(isnan(v.x) && v.y == 0 && isnan(v.z));
+        CHECK_HR(IDirectSound3DListener_SetOrientation(l, NAN, 0, 1, 0, 1, 0, DS3D_DEFERRED), DSERR_INVALIDPARAM);   /* orientation not */
         CHECK_HR(IDirectSound3DListener_SetPosition(l, 7, 8, 9, DS3D_DEFERRED), DS_OK);
         CHECK_HR(IDirectSound3DListener_GetPosition(l, &v), DS_OK);
         CHECK(v.x == 7 && v.y == 8 && v.z == 9);

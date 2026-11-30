@@ -579,6 +579,7 @@ struct Shared {   /* sound data shared by a buffer and its duplicates */
     BYTE *mem = nullptr;
     DWORD len = 0;
     LONG locked = 0;   /* bytes locked and not yet unlocked */
+    std::vector<std::pair<DWORD, DWORD>> regions;   /* locked pieces (offset, bytes): Lock/Unlock track them like Windows */
     ~Shared() { free(mem); }
 };
 struct FxSlot { GUID clsid; tt::IUnknown *obj; FxCore *core; };
@@ -1009,6 +1010,7 @@ void Buffer::recalc()
         float dist = len(rel);
         double mb = vol;
         bool mute = false;
+        if (!(dist <= 3.0e38f)) { mute = true; rel = V3{ 0, 0, 1 }; dist = 0; }   /* a NaN/infinite position (allowed) is silent */
         float mind = B.flMinDistance > 1e-9f ? B.flMinDistance : 1e-9f, d = dist;
         if (d > B.flMaxDistance) { if (flags & DSBCAPS_MUTE3DATMAXDISTANCE) mute = true; d = B.flMaxDistance; }
         if (d > mind) mb += 2000.0 * log10(mind / (mind + L.flRolloffFactor * (d - mind)));
@@ -1299,39 +1301,55 @@ HRESULT WINAPI Buffer::GetStatus(DWORD *s)
     return DS_OK_;
 }
 
+/* Windows tracks every locked piece (Wine's Windows-verified dsound.c test_lock): a piece cannot be
+ * locked twice, Unlock frees the pieces whose start pointers it is given (sizes ignored), in order,
+ * stopping at the first pointer that starts no locked piece. Bug: any Lock/Unlock went through. */
 HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD lflags)
 {
-    if (!p1 || !n1) return DSERR_INVALIDPARAM;
-    *p1 = nullptr; *n1 = 0;
+    if (p1) *p1 = nullptr;   /* outputs given are cleared on every error, also when their partner is missing */
+    if (n1) *n1 = 0;
     if (p2) *p2 = nullptr;
     if (n2) *n2 = 0;
+    if (!p1 || !n1) return DSERR_INVALIDPARAM;
     tt::ScopedLock l(dev->lock);
     if (primary && dev->level != DSSCL_WRITEPRIMARY) return DSERR_PRIOLEVELNEEDED;
     if (lost) return DSERR_BUFFERLOST;
     DWORD len = data->len;
-    if (lflags & DSBLOCK_FROMWRITECURSOR) offset = primary ? (DWORD)(pos >> 32) * fmt.block : (DWORD)(pos >> 32) * fmt.block;
+    if (lflags & DSBLOCK_FROMWRITECURSOR) offset = (DWORD)(pos >> 32) * fmt.block;
     if (lflags & DSBLOCK_ENTIREBUFFER) bytes = len;
-    if (offset >= len || bytes > len) return DSERR_INVALIDPARAM;
+    if (offset >= len || !bytes || bytes > len) return DSERR_INVALIDPARAM;
+    DWORD a = bytes, b = 0;
+    if (offset + bytes > len) { a = len - offset; b = bytes - a; }
+    auto overlaps = [&](DWORD o, DWORD n) {
+        for (auto &r : data->regions) if (o < r.first + r.second && r.first < o + n) return true;
+        return false;
+    };
+    if (overlaps(offset, a) || (b && overlaps(0, b))) return DSERR_INVALIDPARAM;   /* already locked */
+    data->regions.push_back({ offset, a });
     *p1 = data->mem + offset;
-    if (offset + bytes <= len) *n1 = bytes;
-    else {
-        *n1 = len - offset;
+    *n1 = a;
+    if (b) {
+        data->regions.push_back({ 0, b });
         if (p2) *p2 = data->mem;
-        if (n2) *n2 = bytes - *n1;
+        if (n2) *n2 = b;
     }
-    data->locked += (LONG)(*n1 + (n2 ? *n2 : 0));
+    data->locked += (LONG)bytes;
     return DS_OK_;
 }
 
 HRESULT WINAPI Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
 {
+    (void)n1; (void)n2;
     tt::ScopedLock l(dev->lock);
     if (primary && dev->level != DSSCL_WRITEPRIMARY) return DSERR_PRIOLEVELNEEDED;
-    if (!p2) n2 = 0;
-    BYTE *b = data->mem, *e = data->mem + data->len;
-    auto inside = [&](void *p, DWORD n) { return !p || ((BYTE *)p >= b && (BYTE *)p < e && (size_t)(e - (BYTE *)p) >= n); };
-    if (!inside(p1, n1) || !inside(p2, n2)) return DSERR_INVALIDPARAM;
-    data->locked -= (LONG)((p1 ? n1 : 0) + n2);
+    for (void *p : { p1, p2 }) {
+        if (!p) continue;
+        size_t i = 0;
+        while (i < data->regions.size() && data->mem + data->regions[i].first != (BYTE *)p) i++;
+        if (i == data->regions.size()) return DSERR_INVALIDPARAM;   /* starts no locked piece */
+        data->locked -= (LONG)data->regions[i].second;
+        data->regions.erase(data->regions.begin() + (long)i);
+    }
     if (data->locked < 0) data->locked = 0;
     return DS_OK_;
 }
@@ -1603,9 +1621,9 @@ HRESULT WINAPI Buffer3D::SetMode(DWORD m, DWORD apply)
     if (m > DS3DMODE_DISABLE) return DSERR_INVALIDPARAM;
     return set(apply, [&](DS3DBUFFER &b) { b.dwMode = m; });
 }
+/* positions may be NaN (Windows takes and returns them, Wine's ds3d.c; bug: DSERR_INVALIDPARAM) */
 HRESULT WINAPI Buffer3D::SetPosition(float x, float y, float z, DWORD apply)
 {
-    if (!vec_ok(x, y, z)) return DSERR_INVALIDPARAM;
     return set(apply, [&](DS3DBUFFER &b) { b.vPosition = { x, y, z }; });
 }
 HRESULT WINAPI Buffer3D::SetVelocity(float x, float y, float z, DWORD apply)
@@ -1680,7 +1698,6 @@ HRESULT WINAPI Listener3D::SetOrientation(float xf, float yf, float zf, float xt
 }
 HRESULT WINAPI Listener3D::SetPosition(float x, float y, float z, DWORD apply)
 {
-    if (!vec_ok(x, y, z)) return DSERR_INVALIDPARAM;
     return set(apply, [&](DS3DLISTENER &l) { l.vPosition = { x, y, z }; });
 }
 HRESULT WINAPI Listener3D::SetRolloffFactor(float f, DWORD apply)
