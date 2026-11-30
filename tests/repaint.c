@@ -545,6 +545,35 @@ static void test_move(void)
     CHECK(ups == 1 && !(GetKeyState(VK_LBUTTON) & 0x8000));
     ReleaseCapture();
     DestroyWindow(drag_win);
+    /* a window destroyed while the compositor moves it: the move ends with it. Bug: the Wayland layer
+     * kept the dead window as the grab's owner, its end never reached user32, and the next window
+     * an application dragged by hand never started a compositor move again */
+    drag_win = CreateWindowExW(0, L"RepaintDrag", L"drag", WS_POPUP | WS_VISIBLE, 100, 100, 200, 100, NULL, NULL, NULL, NULL);
+    wait_ms(300);
+    move_mode = 1; move_n = 0;
+    inject_ptr(drag_win, 60, 60, 0x110, TRUE, 4500);
+    wait_ms(50);
+    inject_ptr(drag_win, 70, 65, 0, FALSE, 0);
+    wait_ms(50);
+    CHECK(grab(&serial, NULL) == g0 + 5 && serial == 4500);
+    DestroyWindow(drag_win);   /* mid-move */
+    CHECK(GetCapture() == NULL);
+    drag_win = CreateWindowExW(0, L"RepaintDrag", L"drag", WS_POPUP | WS_VISIBLE, 100, 100, 200, 100, NULL, NULL, NULL, NULL);
+    wait_ms(300);
+    inject_ptr(drag_win, 60, 60, 0x110, FALSE, 4501);   /* the release (it went to the compositor) */
+    pump(); move_n = 0;
+    inject_ptr(drag_win, 60, 60, 0x110, TRUE, 4502);
+    wait_ms(50);
+    inject_ptr(drag_win, 70, 65, 0, FALSE, 0);
+    wait_ms(50);
+    CHECK(grab(&serial, NULL) == g0 + 6 && serial == 4502);
+    t = CreateThread(NULL, 0, release_later, NULL, 0, NULL);
+    wait_ms(400);
+    WaitForSingleObject(t, 2000); CloseHandle(t);
+    ups = 0; for (int i = 0; i < move_n; i++) if (move_log[i] == WM_LBUTTONUP) ups++;
+    CHECK(ups == 1 && !(GetKeyState(VK_LBUTTON) & 0x8000));
+    ReleaseCapture();
+    DestroyWindow(drag_win);
 }
 
 int main(int argc, char **argv)

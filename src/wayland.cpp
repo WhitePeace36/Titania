@@ -758,6 +758,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     tt_wl_lock();
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
+    /* a compositor move/resize of this window ends with it: later pointer events must not take the dead
+     * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */
+    tt_window *grab_win = wl.grab_ww == ww ? ww->win : NULL;
+    if (wl.grab_ww == ww) wl.grab_ww = NULL;
     ww->win = NULL;
     for (int i = 0; i < 3; i++) { gdi_buf_free(&ww->gdi[i]); ww->gdi[i].owner = NULL; }
     free(ww->pend); ww->pend = NULL;
@@ -779,6 +783,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
     ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->bg = NULL; ww->shown = false;
     tt_wl_unlock();
+    if (grab_win) tt_user_on_grab_end(grab_win);
     flush();
     /* listeners may still reference ww for in-flight events; leak the small struct */
 }
