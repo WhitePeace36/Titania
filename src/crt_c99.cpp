@@ -115,18 +115,6 @@ static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b)
 }
 static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return crt<long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoi64")(s, e, b); }
 static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return crt<unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoui64")(s, e, b); }
-/* _ui64toa_s: radix 2..36; EINVAL for a NULL buffer, size 0 or a bad radix, ERANGE when it does not fit */
-static CDECL int tt__ui64toa_s(uint64_t v, char *buf, size_t n, int radix)
-{
-    if (!buf || !n) return fail(EINVAL_);
-    if (radix < 2 || radix > 36) { buf[0] = 0; return fail(EINVAL_); }
-    char tmp[66]; int i = 0;
-    do { int d = (int)(v % (unsigned)radix); tmp[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v /= (unsigned)radix; } while (v);
-    if ((size_t)i + 1 > n) { buf[0] = 0; return fail(ERANGE_); }
-    for (int k = 0; k < i; k++) buf[k] = tmp[i - 1 - k];
-    buf[i] = 0;
-    return 0;
-}
 static CDECL int tt_wmemcpy_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
 {
     if (!n) return 0;
@@ -296,7 +284,7 @@ TT_EXPORTS("msvcrt", crt_c99,
     TT_X(_isnanf), TT_X(_finitef), TT_X(_copysignf), TT_X(_nextafterf), TT_X(_logbf), TT_X(_chgsignf), TT_X(_chgsignl),
     TT_X(_copysignl),
     TT_X(lldiv), TT_X(imaxdiv), TT_X(imaxabs), TT_X(strtoimax), TT_X(strtoumax), TT_X(wcstoimax), TT_X(wcstoumax),
-    TT_X(_ui64toa_s), TT_X(wmemcpy_s),
+    TT_X(wmemcpy_s),
     TT_X(_wcserror_s), TT_X(__wcserror_s),
     TT_X(_timespec32_get),
     TT_X(_aligned_offset_malloc), TT_X(_aligned_offset_realloc), TT_X(_aligned_offset_recalloc), TT_X(_heapmin),

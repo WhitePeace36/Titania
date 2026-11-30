@@ -1136,6 +1136,112 @@ static void test_secure_copy(void)
     _set_invalid_parameter_handler(old_ip);
 }
 
+/* strtod and friends (src/crt_locale.cpp): msvcrt.dll reads decimal numbers with e/E/d/D exponents and no
+ * INF/NAN/hex; the UCRT reads C99. Bugs: msvcrt.dll's forms took glibc's C99 syntax, a NULL string was
+ * read through, denormals said ERANGE, _atodbl said _OVERFLOW for underflows; _atoflt/_atoldbl missing */
+static void test_strtod_split(void)
+{
+    MBF(double, strtod, (const char *, char **)); MBF(double, _strtod_l, (const char *, char **, _locale_t)); MBF(double, atof, (const char *));
+    MBF(float, strtof, (const char *, char **)); MBF(double, wcstod, (const wchar_t *, wchar_t **)); MBF(double, _wtof, (const wchar_t *));
+    MBF(double, _wtof_l, (const wchar_t *, _locale_t)); MBF(float, _wcstof_l, (const wchar_t *, wchar_t **, _locale_t)); MBF(double, _wcstold_l, (const wchar_t *, wchar_t **, _locale_t));
+    MBF(int, _atodbl, (double *, char *)); MBF(int, _atoflt, (float *, char *)); MBF(int, _atoldbl, (void *, char *)); MBF(int, _atoflt_l, (float *, char *, _locale_t));
+    MBF(void *, _set_invalid_parameter_handler, (void *));
+    double (__cdecl *u_strtod)(const char *, char **) = (double (__cdecl *)(const char *, char **))ucrt("strtod");
+    double (__cdecl *u_wcstod)(const wchar_t *, wchar_t **) = (double (__cdecl *)(const wchar_t *, wchar_t **))ucrt("wcstod");
+    double (__cdecl *u_strtold)(const char *, char **) = (double (__cdecl *)(const char *, char **))ucrt("strtold");   /* long double is double there */
+    if (!strtod || !_strtod_l || !atof || !strtof || !wcstod || !_wtof || !_wtof_l || !_wcstof_l || !_wcstold_l || !_atodbl || !_atoflt || !_atoldbl ||
+        !_atoflt_l || !_set_invalid_parameter_handler || !u_strtod || !u_wcstod || !u_strtold) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    static const struct { const char *s; int len; double v; int err; } ms[] = {
+        { "12.1", 4, 12.1 }, { "  -13.5x", 7, -13.5 }, { "INF", 0, 0 }, { "NAN", 0, 0 }, { "12.1d2", 6, 1210 }, { "1D+2", 4, 100 },
+        { "  d10", 0, 0 }, { "0x1p3", 1, 0 }, { ".5", 2, 0.5 }, { "5.", 2, 5 }, { ".", 0, 0 }, { "-", 0, 0 }, { "1e", 1, 1 }, { "1e+", 1, 1 },
+        { "0.1D-4736", 9, 0, ERANGE }, { "1.7976931348623159e+308", 23, HUGE_VAL, ERANGE }, { "-1d309", 6, -HUGE_VAL, ERANGE },
+        { "1d9999999999999999999", 21, HUGE_VAL, ERANGE }, { "4.9406564584124654e-324", 23, 4.9406564584124654e-324 },   /* denormal: no error */
+        { "2.47e-324", 9, 0, ERANGE },
+    };
+    for (unsigned i = 0; i < sizeof ms / sizeof *ms; i++) {
+        char *e = NULL; errno = 0xdead;
+        double d = strtod(ms[i].s, &e);
+        if (!(d == ms[i].v && e == ms[i].s + ms[i].len && errno == (ms[i].err ? ms[i].err : 0xdead))) {
+            printf("FAIL strtod case %u (%s): %g len %d errno %d\n", i, ms[i].s, d, (int)(e - ms[i].s), errno); fails++;
+        }
+    }
+    /* the UCRT: C99 */
+    char *e;
+    CHECK(u_strtod("INF", &e) == HUGE_VAL && *e == 0 && isnan(u_strtod("nan", &e)) && *e == 0);
+    CHECK(u_strtod("0x1p3", &e) == 8 && *e == 0 && u_strtod("12.1d2", &e) == 12.1 && *e == 'd');
+    errno = 0xdead;
+    CHECK(u_strtod("4.9406564584124654e-324", &e) == 4.9406564584124654e-324 && errno == 0xdead && u_strtod("1e-400", &e) == 0 && errno == ERANGE);
+    CHECK(u_strtold("2.5", &e) == 2.5 && *e == 0);
+    wchar_t *we;
+    CHECK(u_wcstod(L"infinity", &we) == HUGE_VAL && *we == 0 && wcstod(L"infinity", &we) == 0 && we && *we == 'i');
+    CHECK(wcstod(L" 2.5d1z", &we) == 25 && *we == 'z' && _wtof(L"7e1") == 70 && _wtof_l(L"-3", NULL) == -3);
+    CHECK(_wcstof_l(L"1.5", &we, NULL) == 1.5f && *we == 0 && _wcstold_l(L"1d1", &we, NULL) == 10);
+    CHECK(strtof("1.5d1x", &e) == 15.0f && *e == 'x' && atof("3.25") == 3.25 && atof("inf") == 0);
+    /* NULL: the handler, EINVAL, 0 and a NULL end */
+    ip_calls = 0; errno = 0; e = (char *)1;
+    CHECK(strtod(NULL, &e) == 0 && errno == EINVAL && e == NULL && ip_calls == 1);
+    errno = 0;
+    CHECK(_strtod_l(NULL, NULL, NULL) == 0 && errno == EINVAL && u_strtod(NULL, NULL) == 0 && wcstod(NULL, NULL) == 0 && ip_calls == 4);
+    /* the decimal point of the locale */
+    _locale_t de = _create_locale(LC_NUMERIC, "German");
+    if (de) {
+        CHECK(_strtod_l("2,5", &e, de) == 2.5 && *e == 0 && _strtod_l("2.5", &e, de) == 2 && *e == '.');
+        CHECK(_wtof_l(L"1,25", de) == 1.25);
+        _free_locale(de);
+    }
+    /* _atodbl and co.: _OVERFLOW 3, _UNDERFLOW 4 for denormals and values lost to zero */
+    double d; float f; unsigned char ld[10];
+    errno = 0xdead;
+    CHECK(_atodbl(&d, (char *)"1.5d1") == 0 && d == 15 && errno == 0xdead);
+    CHECK(_atodbl(&d, (char *)"1e309") == 3 && _atodbl(&d, (char *)"1e-309") == 4 && d > 0 && _atodbl(&d, (char *)"1e-400") == 4 && d == 0);
+    CHECK(_atodbl(&d, (char *)"junk") == 0 && d == 0 && errno == 0xdead);
+    CHECK(_atoflt(&f, (char *)"2.5") == 0 && f == 2.5f && _atoflt(&f, (char *)"1e39") == 3 && _atoflt(&f, (char *)"1e-39") == 4 && _atoflt_l(&f, (char *)"1", NULL) == 0);
+    long double x = 0;
+    CHECK(_atoldbl(ld, (char *)"0.1") == 0 && (memcpy(&x, ld, 10), x == 0.1L));   /* the 80-bit value, not 0.1 rounded to double */
+    CHECK(_atoldbl(ld, (char *)"1e5000") == 3);
+    ip_calls = 0;
+    CHECK(_atodbl(NULL, (char *)"1") == EINVAL && _atoflt(&f, NULL) == EINVAL && f == 0 && ip_calls == 2);
+    _set_invalid_parameter_handler(old_ip);
+}
+
+/* the _itoa/_itow families (src/msvcrt_extra.cpp): bugs were _ultoa/_i64toa printing decimal for radix 2,
+ * 8 and 36, _itoa_s ignoring its size and radix, and the ERANGE buffer contents */
+static void test_itoa(void)
+{
+    MBF(char *, _itoa, (int, char *, int)); MBF(int, _itoa_s, (int, char *, size_t, int)); MBF(char *, _ultoa, (unsigned long, char *, int));
+    MBF(int, _ultoa_s, (unsigned long, char *, size_t, int)); MBF(char *, _i64toa, (long long, char *, int)); MBF(int, _i64toa_s, (long long, char *, size_t, int));
+    MBF(char *, _ui64toa, (unsigned long long, char *, int)); MBF(int, _ltoa_s, (long, char *, size_t, int)); MBF(char *, _ltoa, (long, char *, int));
+    MBF(wchar_t *, _ultow, (unsigned long, wchar_t *, int)); MBF(int, _i64tow_s, (long long, wchar_t *, size_t, int)); MBF(wchar_t *, _i64tow, (long long, wchar_t *, int));
+    MBF(int, _ultow_s, (unsigned long, wchar_t *, size_t, int)); MBF(int, _itow_s, (int, wchar_t *, size_t, int));
+    MBF(void *, _set_invalid_parameter_handler, (void *));
+    if (!_itoa || !_itoa_s || !_ultoa || !_ultoa_s || !_i64toa || !_i64toa_s || !_ui64toa || !_ltoa_s || !_ltoa || !_ultow || !_i64tow_s || !_i64tow ||
+        !_ultow_s || !_itow_s || !_set_invalid_parameter_handler) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    char b[70]; wchar_t w[70];
+    CHECK(!strcmp(_itoa(-255, b, 10), "-255") && !strcmp(_itoa(-1, b, 16), "ffffffff") && !strcmp(_itoa(1092009, b, 36), "nell"));
+    CHECK(!strcmp(_itoa(100, b, 100), "10"));                       /* no radix check in the non-_s forms */
+    CHECK(!strcmp(_ultoa(5, b, 2), "101") && !strcmp(_ultoa(4294967295u, b, 8), "37777777777"));   /* bug: decimal */
+    CHECK(!strcmp(_i64toa(-9000000000LL, b, 10), "-9000000000") && !strcmp(_i64toa(-1, b, 2), "1111111111111111111111111111111111111111111111111111111111111111"));
+    CHECK(!strcmp(_ui64toa(35, b, 36), "z") && !strcmp(_ltoa(-8, b, 8), "37777777770"));
+    CHECK(_itoa(1, NULL, 10) == NULL);
+    errno = 0; ip_calls = 0;
+    CHECK(_itoa_s(0, NULL, 0, 10) == EINVAL && errno == EINVAL && ip_calls == 1);
+    memset(b, 'X', sizeof b);
+    CHECK(_itoa_s(0, b, 0, 10) == EINVAL && b[0] == 'X');
+    CHECK(_itoa_s(0, b, sizeof b, 1) == EINVAL && b[0] == 0 && _itoa_s(0, b, sizeof b, 37) == EINVAL);
+    memset(b, 'X', sizeof b); errno = 0;
+    CHECK(_itoa_s(12345678, b, 4, 10) == ERANGE && errno == ERANGE && !memcmp(b, "\0" "765", 4) && b[4] == 'X');   /* what fitted stays */
+    memset(b, 'X', sizeof b);
+    CHECK(_itoa_s(-12345678, b, 9, 10) == ERANGE && !memcmp(b, "\0" "87654321", 9));
+    CHECK(_itoa_s(-12345678, b, 10, 10) == 0 && !strcmp(b, "-12345678") && _itoa_s(43690, b, sizeof b, 2) == 0 && !strcmp(b, "1010101010101010"));
+    CHECK(_ltoa_s(-5, b, sizeof b, 10) == 0 && !strcmp(b, "-5") && _ultoa_s(255, b, 3, 16) == 0 && !strcmp(b, "ff") && _ultoa_s(256, b, 3, 16) == ERANGE);
+    CHECK(_i64toa_s(-1, b, sizeof b, 16) == 0 && !strcmp(b, "ffffffffffffffff") && _i64toa_s(1, b, sizeof b, 0) == EINVAL && b[0] == 0);
+    CHECK(!wcscmp(_ultow(255, w, 16), L"ff") && !wcscmp(_i64tow(-42, w, 10), L"-42") && _i64tow_s(-42, w, 3, 10) == ERANGE && w[0] == 0);
+    CHECK(_ultow_s(7, w, sizeof w / 2, 2) == 0 && !wcscmp(w, L"111") && _ultow_s(7, NULL, 4, 2) == EINVAL && _itow_s(-1, w, 70, 2) == 0 && wcslen(w) == 32);
+    _set_invalid_parameter_handler(old_ip);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -1393,6 +1499,8 @@ int main(int argc, char **argv)
     test_crt_data();
     test_mbcs();
     test_secure_copy();
+    test_strtod_split();
+    test_itoa();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }

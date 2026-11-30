@@ -14,6 +14,7 @@
 #include "nls.h"
 #include <string>
 #include <vector>
+#include <type_traits>
 #include <atomic>
 #include <errno.h>
 #include <time.h>
@@ -517,13 +518,165 @@ template <class F> static auto with_decimal(const char *s, char **end, void *loc
     if (end) *end = (char *)s + map[te - t];
     return r;
 }
-double crt_strtod(const char *s, char **end, void *loc) { return with_decimal(s, end, loc, [](const char *x, char **e) { return strtod(x, e); }); }
-float crt_strtof(const char *s, char **end, void *loc) { return with_decimal(s, end, loc, [](const char *x, char **e) { return strtof(x, e); }); }
-static CDECL double tt__strtod_l(const char *s, char **e, void *l) { return crt_strtod(s, e, l); }
-static CDECL double tt__strtold_l(const char *s, char **e, void *l) { return crt_strtod(s, e, l); }    /* long double is double */
-static CDECL float tt__strtof_l(const char *s, char **e, void *l) { return crt_strtof(s, e, l); }
-static CDECL double tt__atof_l(const char *s, void *l) { return crt_strtod(s, nullptr, l); }
-static CDECL int tt__atodbl_l(double *v, char *s, void *l) { char *e; *v = crt_strtod(s, &e, l); return errno == ERANGE ? 3 : 0; }
+extern "C" void tt_crt_invalid_parameter(void);
+namespace {
+/* a result's errno as the CRT reports it: ERANGE for an overflow (+-HUGE_VAL) and for a value that
+ * underflows to zero; a denormal result is no error (the host parser says ERANGE for it) */
+template <class T> void range_errno(T r, int saved)
+{
+    if (errno == ERANGE && r != 0 && !__builtin_isinf(r)) errno = saved;
+    else if (!errno) errno = saved;
+}
+/* msvcrt.dll's number syntax (strtod, atof, wcstod, _atodbl and their _l forms in msvcrt.dll and the
+ * msvcr* DLLs): blanks, a sign, decimal digits around the locale's decimal point, an exponent after
+ * e, E, d or D. No INF/NAN and no hex: those read as no number ("0x1p3" reads "0"). Writes the
+ * number for the host parser to out, returns the characters read (0: no number). */
+template <class C> size_t ms_number(const C *s, void *loc, std::string &out)
+{
+    const char *dp = crt_decimal_point(loc);
+    size_t dl = strlen(dp);
+    WCHAR wdp = (WCHAR)(unsigned char)dp[0];
+    if (sizeof(C) == 2 && (unsigned char)dp[0] >= 0x80) { WCHAR w[2]; if (tt_utf8_to_utf16(dp, (int)dl, w, 2) >= 1) wdp = w[0]; }
+    auto point = [&](const C *p) -> size_t {
+        if constexpr (sizeof(C) == 1) return dl && !strncmp(p, dp, dl) ? dl : 0;
+        else return wdp && *p == wdp ? 1 : 0;
+    };
+    auto digit = [](C c) { return c >= '0' && c <= '9'; };
+    const C *p = s;
+    while (*p == ' ' || (*p >= 9 && *p <= 13)) p++;
+    if (*p == '-' || *p == '+') out += (char)*p++;
+    bool any = false;
+    while (digit(*p)) { out += (char)*p++; any = true; }
+    if (size_t l = point(p)) { out += '.'; p += l; while (digit(*p)) { out += (char)*p++; any = true; } }
+    if (!any) return 0;
+    if (*p == 'e' || *p == 'E' || *p == 'd' || *p == 'D') {
+        const C *q = p + 1;
+        char sign = (*q == '-' || *q == '+') ? (char)*q++ : 0;
+        if (digit(*q)) {   /* an exponent without digits is not part of the number */
+            out += 'e';
+            if (sign) out += sign;
+            while (digit(*q)) out += (char)*q++;
+            p = q;
+        }
+    }
+    return (size_t)(p - s);
+}
+template <class T, class C> T ms_strto(const C *s, std::type_identity_t<C> **end, void *loc)
+{
+    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
+    std::string t;
+    size_t n = ms_number(s, loc, t);
+    if (end) *end = (C *)s + n;
+    if (!n) return 0;
+    int saved = errno;
+    errno = 0;
+    T r;
+    if constexpr (sizeof(T) == 4) r = strtof(t.c_str(), nullptr);
+    else if constexpr (sizeof(T) == 8) r = strtod(t.c_str(), nullptr);
+    else r = strtold(t.c_str(), nullptr);
+    range_errno(r, saved);
+    return r;
+}
+/* the UCRT's: C99 (INF, NAN, hex floats; no 'd' exponent), the host parser with the locale's decimal point */
+template <class T> T c99_strto(const char *s, char **end, void *loc)
+{
+    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
+    int saved = errno;
+    errno = 0;
+    T r = with_decimal(s, end, loc, [](const char *x, char **e) -> T { return sizeof(T) == 4 ? strtof(x, e) : strtod(x, e); });
+    range_errno(r, saved);
+    return r;
+}
+template <class T> T c99_wcsto(const WCHAR *s, WCHAR **end, void *loc)
+{
+    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
+    /* ASCII (and the decimal point) narrowed for the host parser; a '.' that is not the decimal point
+     * becomes a character the parser stops at */
+    const char *dp = crt_decimal_point(loc); WCHAR wdp = (WCHAR)(unsigned char)dp[0];
+    if ((unsigned char)dp[0] >= 0x80) { WCHAR w[2]; if (tt_utf8_to_utf16(dp, (int)strlen(dp), w, 2) >= 1) wdp = w[0]; }
+    size_t n = 0; while (s[n] && (s[n] < 0x80 || s[n] == wdp) && n < 4096) n++;
+    std::string a(n, 0);
+    for (size_t i = 0; i < n; i++) a[i] = s[i] == wdp ? '.' : s[i] == '.' ? '\x01' : (char)s[i];
+    char *ae;
+    int saved = errno;
+    errno = 0;
+    T r = sizeof(T) == 4 ? strtof(a.c_str(), &ae) : strtod(a.c_str(), &ae);
+    range_errno(r, saved);
+    if (end) *end = (WCHAR *)s + (ae - a.c_str());
+    return r;
+}
+/* _atodbl/_atoflt/_atoldbl: msvcrt.dll's syntax, _OVERFLOW (3) or _UNDERFLOW (4, a denormal or a value
+ * lost to zero) instead of errno */
+template <class T> int ato_status(T v, T min, int err) { return __builtin_isinf(v) ? 3 : ((v != 0 || err == ERANGE) && v > -min && v < min) ? 4 : 0; }
+}
+double crt_strtod(const char *s, char **end, void *loc) { return ms_strto<double>(s, end, loc); }
+float crt_strtof(const char *s, char **end, void *loc) { return ms_strto<float>(s, end, loc); }
+
+/* msvcrt.dll's */
+static CDECL double tt_strtod(const char *s, char **e) { return ms_strto<double>(s, e, nullptr); }
+static CDECL double tt__strtod_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }
+static CDECL float tt_strtof(const char *s, char **e) { return ms_strto<float>(s, e, nullptr); }
+static CDECL float tt__strtof_l(const char *s, char **e, void *l) { return ms_strto<float>(s, e, l); }
+static CDECL double tt__strtold_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }    /* long double is double */
+static CDECL double tt_atof(const char *s) { return ms_strto<double>(s, nullptr, nullptr); }
+static CDECL double tt__atof_l(const char *s, void *l) { return ms_strto<double>(s, nullptr, l); }
+static CDECL double tt_wcstod(const WCHAR *s, WCHAR **e) { return ms_strto<double>(s, e, nullptr); }
+static CDECL double tt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
+static CDECL float tt_wcstof(const WCHAR *s, WCHAR **e) { return ms_strto<float>(s, e, nullptr); }
+static CDECL float tt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<float>(s, e, l); }
+static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
+static CDECL double tt__wtof(const WCHAR *s) { return ms_strto<double>(s, nullptr, nullptr); }
+static CDECL double tt__wtof_l(const WCHAR *s, void *l) { return ms_strto<double>(s, nullptr, l); }
+/* the bug: _atodbl_l said _OVERFLOW for every ERANGE and nothing for denormals */
+static CDECL int tt__atodbl_l(double *v, char *s, void *l)
+{
+    if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) *v = 0; return EINVAL; }
+    int saved = errno; errno = 0;
+    *v = ms_strto<double>(s, nullptr, l);
+    int err = errno; errno = saved;
+    return ato_status(*v, 2.2250738585072014e-308, err);
+}
+static CDECL int tt__atodbl(double *v, char *s) { return tt__atodbl_l(v, s, nullptr); }
+static CDECL int tt__atoflt_l(float *v, char *s, void *l)
+{
+    if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) *v = 0; return EINVAL; }
+    int saved = errno; errno = 0;
+    double d = ms_strto<double>(s, nullptr, l);
+    int err = errno; errno = saved;
+    *v = (float)d;
+    return __builtin_isinf(*v) ? 3 : ((d != 0 || err == ERANGE) && *v > -1.17549435e-38f && *v < 1.17549435e-38f) ? 4 : 0;
+}
+static CDECL int tt__atoflt(float *v, char *s) { return tt__atoflt_l(v, s, nullptr); }
+/* _atoldbl: the 80-bit x87 value msvcrt.dll's _LDOUBLE holds */
+static CDECL int tt__atoldbl_l(void *v, char *s, void *l)
+{
+    if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) memset(v, 0, 10); return EINVAL; }
+    int saved = errno; errno = 0;
+    long double x = ms_strto<long double>(s, nullptr, l);
+    int err = errno; errno = saved;
+    memcpy(v, &x, 10);
+    return ato_status(x, 3.36210314311209350626e-4932L, err);
+}
+static CDECL int tt__atoldbl(void *v, char *s) { return tt__atoldbl_l(v, s, nullptr); }
+
+/* the UCRT's */
+static CDECL double ucrt_strtod(const char *s, char **e) { return c99_strto<double>(s, e, nullptr); }
+static CDECL double ucrt__strtod_l(const char *s, char **e, void *l) { return c99_strto<double>(s, e, l); }
+static CDECL float ucrt_strtof(const char *s, char **e) { return c99_strto<float>(s, e, nullptr); }
+static CDECL float ucrt__strtof_l(const char *s, char **e, void *l) { return c99_strto<float>(s, e, l); }
+static CDECL double ucrt_atof(const char *s) { return c99_strto<double>(s, nullptr, nullptr); }
+static CDECL double ucrt__atof_l(const char *s, void *l) { return c99_strto<double>(s, nullptr, l); }
+static CDECL double ucrt_wcstod(const WCHAR *s, WCHAR **e) { return c99_wcsto<double>(s, e, nullptr); }
+static CDECL double ucrt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return c99_wcsto<double>(s, e, l); }
+static CDECL float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_wcsto<float>(s, e, nullptr); }
+static CDECL float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_wcsto<float>(s, e, l); }
+static CDECL double ucrt__wtof(const WCHAR *s) { return c99_wcsto<double>(s, nullptr, nullptr); }
+static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_wcsto<double>(s, nullptr, l); }
+TT_EXPORTS("ucrtbase", ucrt_strtod,
+    { "strtod", (void *)ucrt_strtod }, { "_strtod_l", (void *)ucrt__strtod_l }, { "strtof", (void *)ucrt_strtof }, { "_strtof_l", (void *)ucrt__strtof_l },
+    { "strtold", (void *)ucrt_strtod }, { "_strtold_l", (void *)ucrt__strtod_l }, { "atof", (void *)ucrt_atof }, { "_atof_l", (void *)ucrt__atof_l },
+    { "wcstod", (void *)ucrt_wcstod }, { "_wcstod_l", (void *)ucrt__wcstod_l }, { "wcstof", (void *)ucrt_wcstof }, { "_wcstof_l", (void *)ucrt__wcstof_l },
+    { "wcstold", (void *)ucrt_wcstod }, { "_wcstold_l", (void *)ucrt__wcstod_l }, { "_wtof", (void *)ucrt__wtof }, { "_wtof_l", (void *)ucrt__wtof_l })
 
 /* ================================================================== LC_TIME */
 
@@ -638,5 +791,7 @@ TT_EXPORTS("msvcrt", crt_locale,
     TT_X(strxfrm), TT_X(_strxfrm_l), TT_X(wcsxfrm), TT_X(_wcsxfrm_l),
     TT_X(towupper), TT_X(towlower), TT_X(_towupper_l), TT_X(_towlower_l), TT_X(_wcsupr), TT_X(_wcslwr), TT_X(_wcsupr_l), TT_X(_wcslwr_l),
     TT_X(_wcsupr_s), TT_X(_wcslwr_s), TT_X(_wcsupr_s_l), TT_X(_wcslwr_s_l),
-    TT_X(_strtod_l), TT_X(_strtold_l), TT_X(_strtof_l), TT_X(_atof_l), TT_X(_atodbl_l),
+    TT_X(strtod), TT_X(_strtod_l), TT_X(strtof), TT_X(_strtof_l), TT_X(_strtold_l), TT_X(atof), TT_X(_atof_l), TT_X(wcstod), TT_X(_wcstod_l),
+    TT_X(wcstof), TT_X(_wcstof_l), TT_X(_wcstold_l), TT_X(_wtof), TT_X(_wtof_l), TT_X(_atodbl), TT_X(_atodbl_l), TT_X(_atoflt), TT_X(_atoflt_l),
+    TT_X(_atoldbl), TT_X(_atoldbl_l),
     TT_X(_Getdays), TT_X(_Getmonths), TT_X(_W_Getdays), TT_X(_W_Getmonths), TT_X(_Gettnames), TT_X(_W_Gettnames))

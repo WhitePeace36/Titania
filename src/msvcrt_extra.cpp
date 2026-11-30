@@ -37,7 +37,6 @@ L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _tolower_l
 L1(int, _toupper_l, toupper, int (CDECL *)(int), int)
 static CDECL int tt__isctype_l(int c, int mask, void *loc) { (void)loc; CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
-static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *loc) { CRT(_wcstod_l, double (CDECL *)(const WCHAR *, WCHAR **, void *)); return _wcstod_l_(s, e, loc); }   /* long double is double */
 
 /* ================================================================== files */
 static CDECL int tt__wunlink(const WCHAR *p) { if (!p) return fail(EINVAL_), -1; CRT(_unlink, int (CDECL *)(const char *)); return _unlink_(u8(p).c_str()); }
@@ -350,25 +349,61 @@ static CDECL int tt__wstrdate_s(WCHAR *b, size_t n) { if (!b || !n) return fail(
 static CDECL int tt__wstrtime_s(WCHAR *b, size_t n) { if (!b || !n) return fail(EINVAL_); if (n < 9) { b[0] = 0; return fail(ERANGE_); } tt__wstrtime(b); return 0; }
 
 /* ================================================================== numbers and strings */
-template <class C> static int int_to_str(uint64_t v, bool neg, C *buf, size_t n, int radix)
+/* the _itoa/_itow families as msvcrt.dll writes them: a '-' (radix 10 only, otherwise the value's
+ * unsigned bits), then the digits from the least significant one, reversed at the end; no room for
+ * the terminator empties the buffer after writing what fitted (ERANGE). The non-_s forms write as
+ * much as the number needs and take any radix from 2 up (itoa(100, b, 100) is "10"; digits past 'z'
+ * go on through the character set); below 2, where msvcrt.dll divides by zero or never ends, "".
+ * (bugs: _ultoa and _i64toa printed decimal for every radix but 16, and _itoa_s checked neither the
+ * buffer nor the radix) */
+extern "C" void tt_crt_invalid_parameter(void);
+template <class C> static int int_to_str(uint64_t v, bool neg, C *buf, size_t n, int radix, bool checked = true)
 {
-    if (!buf || !n) return EINVAL_;
-    if (radix < 2 || radix > 36) { buf[0] = 0; return EINVAL_; }
-    C tmp[72]; int i = 0;
-    do { int d = (int)(v % (unsigned)radix); tmp[i++] = (C)(d < 10 ? '0' + d : 'a' + d - 10); v /= (unsigned)radix; } while (v);
-    if (neg) tmp[i++] = '-';
-    if ((size_t)i + 1 > n) { buf[0] = 0; return ERANGE_; }
-    for (int k = 0; k < i; k++) buf[k] = tmp[i - 1 - k];
-    buf[i] = 0;
-    return 0;
+    int e = 0;
+    if (!buf || !n) e = EINVAL_;
+    else if (!checked && radix < 2) { buf[0] = 0; return 0; }
+    else if (checked && (radix < 2 || radix > 36)) { buf[0] = 0; e = EINVAL_; }
+    else {
+        size_t i = 0;
+        if (neg) buf[i++] = '-';
+        size_t first = i;
+        do {
+            if (i >= n) { e = ERANGE_; break; }
+            int d = (int)(v % (unsigned)radix);
+            buf[i++] = (C)(d < 10 ? '0' + d : 'a' + d - 10);
+            v /= (unsigned)radix;
+        } while (v);
+        if (!e && i >= n) e = ERANGE_;
+        if (e) buf[0] = 0;
+        else {
+            buf[i] = 0;
+            for (size_t l = first, r = i - 1; l < r; l++, r--) { C t = buf[l]; buf[l] = buf[r]; buf[r] = t; }
+        }
+    }
+    if (e) { tt_crt_invalid_parameter(); fail(e); }
+    return e;
 }
-static bool signed10(int radix, int64_t v) { return radix == 10 && v < 0; }
-static CDECL WCHAR *tt__itow(int v, WCHAR *b, int radix) { int_to_str<WCHAR>(signed10(radix, v) ? (uint64_t)(-(int64_t)v) : (uint32_t)v, signed10(radix, v), b, 34, radix); return b; }
-static CDECL int tt__itow_s(int v, WCHAR *b, size_t n, int radix) { int r = int_to_str<WCHAR>(signed10(radix, v) ? (uint64_t)(-(int64_t)v) : (uint32_t)v, signed10(radix, v), b, n, radix); return r ? fail(r) : 0; }
-static CDECL WCHAR *tt__ltow(long v, WCHAR *b, int radix) { return tt__itow((int)v, b, radix); }   /* long is 32-bit */
-static CDECL int tt__ltow_s(long v, WCHAR *b, size_t n, int radix) { return tt__itow_s((int)v, b, n, radix); }
-static CDECL WCHAR *tt__ui64tow(uint64_t v, WCHAR *b, int radix) { int_to_str<WCHAR>(v, false, b, 66, radix); return b; }
-static CDECL int tt__ui64tow_s(uint64_t v, WCHAR *b, size_t n, int radix) { int r = int_to_str<WCHAR>(v, false, b, n, radix); return r ? fail(r) : 0; }
+template <class C> static int sig_to_str(int64_t v, C *buf, size_t n, int radix, uint64_t mask, bool checked = true)
+{
+    bool neg = radix == 10 && v < 0;
+    return int_to_str<C>(neg ? (uint64_t)0 - (uint64_t)v : (uint64_t)v & mask, neg, buf, n, radix, checked);
+}
+#define INT_TO_STR(C, sfx, name, T, sig, mask)                                                                             \
+    static CDECL C *tt_##name(T v, C *b, int radix) { if (!b) { tt_crt_invalid_parameter(); fail(EINVAL_); return nullptr; }  \
+        if (sig) sig_to_str<C>((int64_t)v, b, 66, radix, mask, false); else int_to_str<C>((uint64_t)v, false, b, 66, radix, false); return b; } \
+    static CDECL int tt_##name##_s(T v, C *b, size_t n, int radix)                                                           \
+    { return sig ? sig_to_str<C>((int64_t)v, b, n, radix, mask) : int_to_str<C>((uint64_t)v, false, b, n, radix); }
+INT_TO_STR(char, a, _itoa, int, true, 0xffffffffull)
+INT_TO_STR(char, a, _ltoa, int32_t, true, 0xffffffffull)    /* long is 32-bit */
+INT_TO_STR(char, a, _ultoa, uint32_t, false, 0)
+INT_TO_STR(char, a, _i64toa, int64_t, true, ~0ull)
+INT_TO_STR(char, a, _ui64toa, uint64_t, false, 0)
+INT_TO_STR(WCHAR, w, _itow, int, true, 0xffffffffull)
+INT_TO_STR(WCHAR, w, _ltow, int32_t, true, 0xffffffffull)
+INT_TO_STR(WCHAR, w, _ultow, uint32_t, false, 0)
+INT_TO_STR(WCHAR, w, _i64tow, int64_t, true, ~0ull)
+INT_TO_STR(WCHAR, w, _ui64tow, uint64_t, false, 0)
+#undef INT_TO_STR
 static CDECL WCHAR *tt__wcsrev(WCHAR *s)
 {
     if (!s) return s;
@@ -491,7 +526,7 @@ static int adjust_fdiv;                                                 /* no Pe
 TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswalpha_l), TT_X(_iswcntrl_l), TT_X(_iswdigit_l), TT_X(_iswlower_l), TT_X(_iswprint_l), TT_X(_iswpunct_l), TT_X(_iswspace_l),
     TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), TT_X(_isctype_l),
-    TT_X(isctype), TT_X(_wcstold_l),
+    TT_X(isctype),
     TT_X(_wunlink), TT_X(_stat32), TT_X(_wstat32), TT_X(_stat32i64), TT_X(_wstat32i64), TT_X(_stat64i32), TT_X(_wstat64i32),
     /* msvcrt.dll's names: x64 _stat = _stat64i32, _stati64 = _stat64; x86 _stat = _stat32, _stati64 = _stat32i64 */
     { "_stat", TT_64 ? (void *)tt__stat64i32 : (void *)tt__stat32 }, { "_wstat", TT_64 ? (void *)tt__wstat64i32 : (void *)tt__wstat32 },
@@ -506,6 +541,8 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     { "difftime", TT_64 ? (void *)tt__difftime64 : (void *)tt__difftime32 }, TT_X(_localtime64_s), TT_X(_localtime32_s),
     { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_strdate), TT_X(_strtime),
     TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_X(_wstrdate_s), TT_X(_wstrtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
+    TT_X(_ultow), TT_X(_ultow_s), TT_X(_i64tow), TT_X(_i64tow_s), TT_X(_itoa), TT_X(_itoa_s), TT_X(_ltoa), TT_X(_ltoa_s), TT_X(_ultoa), TT_X(_ultoa_s),
+    TT_X(_i64toa), TT_X(_i64toa_s), TT_X(_ui64toa), TT_X(_ui64toa_s),
     TT_X(_wcsrev), TT_X(_wcserror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen),
     TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
    

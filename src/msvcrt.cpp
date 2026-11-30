@@ -598,19 +598,10 @@ static CDECL int64_t tt__strtoi64(const char *s, char **e, int b) { return strto
 static CDECL uint64_t tt__strtoui64(const char *s, char **e, int b) { return strtoull(s, e, b); }
 static CDECL long long tt_strtoll(const char *s, char **e, int b) { return strtoll(s, e, b); }
 static CDECL unsigned long long tt_strtoull(const char *s, char **e, int b) { return strtoull(s, e, b); }
-static CDECL double tt_strtod(const char *s, char **e) { return crt_strtod(s, e, nullptr); }
-static CDECL float tt_strtof(const char *s, char **e) { return crt_strtof(s, e, nullptr); }
-static CDECL double tt_atof(const char *s) { return crt_strtod(s, nullptr, nullptr); }
 static CDECL int tt_atoi(const char *s) { return (int)strtol(s, NULL, 10); }
 static CDECL LONG tt_atol(const char *s) { return (LONG)strtol(s, NULL, 10); }
 static CDECL long long tt_atoll(const char *s) { return atoll(s); }
 static CDECL int64_t tt__atoi64(const char *s) { return atoll(s); }
-static CDECL char *tt__itoa(int v, char *b, int r) { if (r == 10) sprintf(b, "%d", v); else if (r == 16) sprintf(b, "%x", v); else if (r == 8) sprintf(b, "%o", v); else { unsigned u = (unsigned)v; char t[40]; int i = 0; do { t[i++] = "0123456789abcdefghijklmnopqrstuvwxyz"[u % r]; u /= r; } while (u); int k = 0; while (i) b[k++] = t[--i]; b[k] = 0; } return b; }
-static CDECL char *tt__ltoa(LONG v, char *b, int r) { return tt__itoa(v, b, r); }
-static CDECL char *tt__ultoa(ULONG v, char *b, int r) { if (r == 16) sprintf(b, "%x", v); else sprintf(b, "%u", v); return b; }
-static CDECL char *tt__i64toa(int64_t v, char *b, int r) { if (r == 16) sprintf(b, "%llx", (long long)v); else sprintf(b, "%lld", (long long)v); return b; }
-static CDECL char *tt__ui64toa(uint64_t v, char *b, int r) { if (r == 16) sprintf(b, "%llx", (unsigned long long)v); else sprintf(b, "%llu", (unsigned long long)v); return b; }
-static CDECL int tt__itoa_s(int v, char *b, size_t n, int r) { (void)n; tt__itoa(v, b, r); return 0; }
 static CDECL int tt_abs(int x) { return abs(x); }
 static CDECL LONG tt_labs(LONG x) { return x < 0 ? -x : x; }
 static CDECL long long tt_llabs(long long x) { return llabs(x); }
@@ -841,25 +832,8 @@ static char *ascii_prefix(const WCHAR *s, char *small, size_t cap)
 WIDE_CONV(tt_wcstol, LONG, tt_strtol)
 WIDE_CONV(tt_wcstoul, ULONG, tt_strtoul)
 WIDE_CONV(tt__wcstoi64, int64_t, strtoll)
-static double wcstod_l(const WCHAR *s, WCHAR **e, void *loc)
-{
-    /* the locale's decimal point may be any character: it becomes '.' for the host parser, and a
-     * '.' that is not the decimal point a character the parser stops at */
-    const char *dp = crt_decimal_point(loc); WCHAR wdp = (WCHAR)(unsigned char)dp[0];
-    if ((unsigned char)dp[0] >= 0x80) { WCHAR w[2]; if (tt_utf8_to_utf16(dp, (int)strlen(dp), w, 2) >= 1) wdp = w[0]; }
-    size_t n = 0; while (s[n] && (s[n] < 0x80 || s[n] == wdp) && n < 4096) n++;
-    char sm[128], *a = n < sizeof sm ? sm : (char *)malloc(n + 1);
-    for (size_t i = 0; i < n; i++) a[i] = s[i] == wdp ? '.' : s[i] == '.' ? '\x01' : (char)s[i];
-    a[n] = 0;
-    char *ae; double r = strtod(a, &ae);
-    if (e) *e = (WCHAR *)s + (ae - a);
-    if (a != sm) free(a);
-    return r;
-}
-static CDECL double tt_wcstod(const WCHAR *s, WCHAR **e) { return wcstod_l(s, e, nullptr); }
 static CDECL int tt__wtoi(const WCHAR *s) { return (int)tt_wcstol(s, NULL, 10); }
 static CDECL LONG tt__wtol(const WCHAR *s) { return tt_wcstol(s, NULL, 10); }
-static CDECL double tt__wtof(const WCHAR *s) { return tt_wcstod(s, NULL); }
 static CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n) { int l = tt_utf16_to_utf8(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; char *t = tt_w2u(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c); free(t); return (size_t)l < n ? (size_t)l : n; }
 static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n) { int l = tt_utf8_to_utf16(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; WCHAR *t = tt_u2w(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c * 2); free(t); return (size_t)l < n ? (size_t)l : n; }
 static CDECL int tt_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) *d = 0; return 0; } WCHAR w[2]; int k = 1; unsigned char c = (unsigned char)*s; if (c >= 0xC0) k = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2; if ((size_t)k > n) return -1; tt_utf8_to_utf16(s, k, w, 2); if (d) *d = w[0]; return k; }
@@ -1334,8 +1308,8 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(tolower), TT_X(toupper), TT_X(_tolower), TT_X(_toupper), TT_X(isalpha), TT_X(isdigit), TT_X(isalnum), TT_X(isspace), TT_X(isupper),
     TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank), TT_X(_isctype),
     { "_pctype", (void *)&ctype_ptr },
-    TT_X(strtol), TT_X(strtoul), TT_X(_strtoi64), TT_X(_strtoui64), TT_X(strtoll), TT_X(strtoull), TT_X(strtod), TT_X(strtof), TT_X(atof),
-    TT_X(atoi), TT_X(atol), TT_X(atoll), TT_X(_atoi64), TT_X(_itoa), TT_X(_ltoa), TT_X(_ultoa), TT_X(_i64toa), TT_X(_ui64toa), TT_X(_itoa_s),
+    TT_X(strtol), TT_X(strtoul), TT_X(_strtoi64), TT_X(_strtoui64), TT_X(strtoll), TT_X(strtoull),
+    TT_X(atoi), TT_X(atol), TT_X(atoll), TT_X(_atoi64),
     TT_X(abs), TT_X(labs), TT_X(llabs), TT_X(_abs64), TT_X(div), TT_X(ldiv), TT_X(srand), TT_X(rand), TT_X(rand_s),
     TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv), TT_X(_putenv), TT_X(_putenv_s),
     TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
@@ -1344,7 +1318,7 @@ TT_EXPORTS("msvcrt", crt,
     TT_X(_wcsdup), TT_X(wcstok), TT_X(wcstok_s),
     TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp), TT_X(wmemchr),
     TT_X(iswspace), TT_X(iswdigit), TT_X(iswalpha), TT_X(iswalnum), TT_X(iswupper), TT_X(iswlower), TT_X(iswxdigit), TT_X(iswpunct),
-    TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii }, TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(wcstod), TT_X(_wtoi), TT_X(_wtol), TT_X(_wtof),
+    TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii }, TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(_wtoi), TT_X(_wtol),
     TT_X(wcstombs), TT_X(mbstowcs), TT_X(mbtowc), TT_X(_mbtowc_l), TT_X(_mblen_l), TT_X(_mbstowcs_l), TT_X(_wcstombs_l), TT_X(_wctomb_l), TT_X(wctomb), TT_X(mbrtowc), TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs),
     TT_X(wcsrtombs), TT_X(btowc), TT_X(wctob),
     /* msvcrt.dll's names without a size take 32-bit times on x86 (bug: they were the 64-bit functions
@@ -1609,17 +1583,15 @@ TT_EXPORTS("msvcrt", crt_tz_ucrt,
  * forms (its decimal point) */
 WIDE_CONV(tt__wcstoui64, uint64_t, strtoull)
 static CDECL int64_t tt__wtoi64(const WCHAR *s) { return tt__wcstoi64(s, NULL, 10); }
-static CDECL float tt_wcstof(const WCHAR *s, WCHAR **e) { return (float)tt_wcstod(s, e); }
 static CDECL int64_t tt__wcstoi64_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt__wcstoi64(s, e, b); }
 static CDECL uint64_t tt__wcstoui64_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt__wcstoui64(s, e, b); }
 static CDECL LONG tt__wcstol_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt_wcstol(s, e, b); }
 static CDECL ULONG tt__wcstoul_l(const WCHAR *s, WCHAR **e, int b, void *l) { (void)l; return tt_wcstoul(s, e, b); }
-static CDECL double tt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return wcstod_l(s, e, l); }
 static CDECL int64_t tt__strtoi64_l(const char *s, char **e, int b, void *l) { (void)l; return strtoll(s, e, b); }
 static CDECL uint64_t tt__strtoui64_l(const char *s, char **e, int b, void *l) { (void)l; return strtoull(s, e, b); }
 static CDECL LONG tt__strtol_l(const char *s, char **e, int b, void *l) { (void)l; return tt_strtol(s, e, b); }
 static CDECL ULONG tt__strtoul_l(const char *s, char **e, int b, void *l) { (void)l; return tt_strtoul(s, e, b); }
 TT_EXPORTS("msvcrt", crt_conv_more,
-    TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64), TT_X(wcstof),
-    TT_X(_wcstoi64_l), TT_X(_wcstoui64_l), TT_X(_wcstol_l), TT_X(_wcstoul_l), TT_X(_wcstod_l), TT_X(_strtoi64_l), TT_X(_strtoui64_l),
+    TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
+    TT_X(_wcstoi64_l), TT_X(_wcstoui64_l), TT_X(_wcstol_l), TT_X(_wcstoul_l), TT_X(_strtoi64_l), TT_X(_strtoui64_l),
     TT_X(_strtol_l), TT_X(_strtoul_l))
