@@ -270,9 +270,11 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (!nb) fcntl(pf.fd, F_SETFL, fl);
         if (fin) {
             if (done) *done = bytes;
-            if (apc) { if (status) { tt_set_last_error(status_to_error(status)); return 0; } complete_pending(&probe, 0, bytes); return 1; }
-            tt_overlapped_complete(o, ov, status, bytes, status == 0);
-            if (status) { tt_set_last_error(status_to_error(status)); return 0; }
+            /* a failure at once completes nothing (no event, no packet: the caller handles it);
+             * writing to a pipe whose reader is gone is ERROR_NO_DATA */
+            if (status) { tt_set_last_error(write && status == ST_PIPE_BROKEN ? 232 /* ERROR_NO_DATA */ : status_to_error(status)); return 0; }
+            if (apc) complete_pending(&probe, 0, bytes);
+            else tt_overlapped_complete(o, ov, 0, bytes, true);
             return 1;
         }
     }

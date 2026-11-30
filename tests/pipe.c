@@ -98,6 +98,42 @@ static void test_many_pending(void)
     for (int i = 0; i < NP; i++) { CloseHandle(srv[i]); if (cli[i]) CloseHandle(cli[i]); CloseHandle(ev[i]); }
 }
 
+/* a connected overlapped byte pipe: server end on *srv, synchronous client on *cli */
+static void make_pair(const char *tag, HANDLE *srv, HANDLE *cli)
+{
+    WCHAR name[96]; wsprintfW(name, L"\\\\.\\pipe\\titania_%hs_%lu", tag, GetCurrentProcessId());
+    *srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    *cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(*srv != INVALID_HANDLE_VALUE && *cli != INVALID_HANDLE_VALUE);
+    OVERLAPPED co = { 0 };
+    CHECK(!ConnectNamedPipe(*srv, &co) && GetLastError() == ERROR_PIPE_CONNECTED);
+}
+
+/* an overlapped ReadFile/WriteFile that fails at once queues no completion packet (bug: the failure
+ * was also posted to the port, so an IOCP server that cleans up after the failed call got the same
+ * OVERLAPPED again from the port); a write to a pipe whose other end is gone fails with
+ * ERROR_NO_DATA (bug: ERROR_BROKEN_PIPE) */
+static void test_immediate_failure(void)
+{
+    HANDLE srv, cli;
+    make_pair("immfail", &srv, &cli);
+    HANDLE port = CreateIoCompletionPort(srv, NULL, 7, 0);
+    CHECK(port != NULL);
+    CloseHandle(cli);
+    OVERLAPPED o = { 0 }; char buf[8]; DWORD n = 1234, bytes; ULONG_PTR key; OVERLAPPED *got = &o;
+    o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    CHECK(!ReadFile(srv, buf, sizeof buf, &n, &o) && GetLastError() == ERROR_BROKEN_PIPE);
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 0) && GetLastError() == WAIT_TIMEOUT && got == NULL);
+    CHECK(WaitForSingleObject(o.hEvent, 0) == WAIT_TIMEOUT);
+    memset(&o.Internal, 0, sizeof o - sizeof o.hEvent);
+    SetLastError(0);
+    CHECK(!WriteFile(srv, "x", 1, &n, &o) && GetLastError() == ERROR_NO_DATA);
+    got = &o;
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 0) && GetLastError() == WAIT_TIMEOUT && got == NULL);
+    CloseHandle(o.hEvent); CloseHandle(srv); CloseHandle(port);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -203,6 +239,7 @@ int main(int argc, char **argv)
     CloseHandle(b);
 
     test_many_pending();
+    test_immediate_failure();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }
