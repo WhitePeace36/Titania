@@ -200,6 +200,31 @@ static WINAPI UINT tt_SetPaletteEntries(HGDIOBJ h, UINT start, UINT n, const DWO
     for (; c < n && start + c < p->entries.size(); c++) p->entries[start + c] = in[c];
     return c;
 }
+/* ResizePalette: new entries are black (PC flags 0); 1..1024 entries, stock palettes refuse */
+static WINAPI BOOL tt_ResizePalette(HGDIOBJ h, UINT n)
+{
+    gdi_guard g;
+    gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
+    if (!p || p->stock || !n || n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    p->entries.resize(n, 0);
+    return TRUE;
+}
+/* LineDDA: the points a line from (x1,y1) to (x2,y2) passes through, end point excluded, as
+ * Windows' DDA steps them (Bresenham, the major axis one pixel at a time) */
+typedef void (WINAPI *LINEDDAPROC_)(int, int, LPARAM);
+static WINAPI BOOL tt_LineDDA(int x1, int y1, int x2, int y2, LINEDDAPROC_ cb, LPARAM lp)
+{
+    if (!cb) return FALSE;
+    int dx = abs(x2 - x1), dy = abs(y2 - y1), sx = x1 < x2 ? 1 : -1, sy = y1 < y2 ? 1 : -1;
+    if (dx >= dy) {
+        int err = 2 * dy - dx;
+        for (int i = 0; i < dx; i++) { cb(x1, y1, lp); if (err > 0 || (err == 0 && sx > 0)) { y1 += sy; err -= 2 * dx; } err += 2 * dy; x1 += sx; }
+    } else {
+        int err = 2 * dx - dy;
+        for (int i = 0; i < dy; i++) { cb(x1, y1, lp); if (err > 0 || (err == 0 && sy > 0)) { x1 += sx; err -= 2 * dy; } err += 2 * dx; y1 += sy; }
+    }
+    return TRUE;
+}
 static WINAPI UINT tt_GetNearestPaletteIndex(HGDIOBJ h, COLORREF c)
 {
     gdi_guard g;
@@ -2723,7 +2748,7 @@ static WINAPI BOOL tt_SetSysColors(int n, const INT *idx, const COLORREF *c)
 TT_EXPORTS("gdi32", gdi32_core,
     TT_X(GetStockObject), TT_X(CreatePen), TT_X(CreatePenIndirect), TT_X(ExtCreatePen), TT_X(CreateSolidBrush), TT_X(CreateHatchBrush),
     TT_X(CreatePatternBrush), TT_X(CreateBrushIndirect), TT_X(CreateDIBPatternBrushPt), TT_X(CreatePalette), TT_X(CreateHalftonePalette),
-    TT_X(GetPaletteEntries), TT_X(SetPaletteEntries), TT_X(GetNearestPaletteIndex), TT_X(CreateBitmap), TT_X(CreateBitmapIndirect),
+    TT_X(GetPaletteEntries), TT_X(SetPaletteEntries), TT_X(ResizePalette), TT_X(LineDDA), TT_X(GetNearestPaletteIndex), TT_X(CreateBitmap), TT_X(CreateBitmapIndirect),
     TT_X(CreateCompatibleBitmap), TT_X(CreateDiscardableBitmap), TT_X(GetBitmapBits), TT_X(SetBitmapBits), TT_X(GetBitmapDimensionEx),
     TT_X(SetBitmapDimensionEx), TT_X(CreateDIBSection), TT_X(CreateDIBitmap), TT_X(GetDIBits), TT_X(SetDIBits), TT_X(GetDIBColorTable),
     TT_X(SetDIBColorTable), TT_X(GetObjectW), TT_X(GetObjectA), TT_X(GetObjectType), TT_X(DeleteObject), TT_X(UnrealizeObject),

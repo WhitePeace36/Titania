@@ -281,6 +281,30 @@ static void test_metafile_edges(void)
     DeleteDC(dc);
 }
 
+/* ---- LineDDA, ResizePalette ---- */
+static int dda_n; static POINT dda_pts[16];
+static void CALLBACK dda_cb(int x, int y, LPARAM lp) { if (lp == 7 && dda_n < 16) { dda_pts[dda_n].x = x; dda_pts[dda_n].y = y; } dda_n++; }
+static void test_linedda_palette(void)
+{
+    dda_n = 0;
+    CHECK(LineDDA(0, 0, 3, 0, dda_cb, 7) && dda_n == 3 && dda_pts[2].x == 2 && dda_pts[2].y == 0);   /* end point excluded */
+    dda_n = 0;
+    CHECK(LineDDA(0, 0, 3, 3, dda_cb, 7) && dda_n == 3 && dda_pts[1].x == 1 && dda_pts[1].y == 1);
+    dda_n = 0;
+    CHECK(LineDDA(5, 2, 0, 0, dda_cb, 7) && dda_n == 5 && dda_pts[0].x == 5 && dda_pts[4].x == 1);
+    dda_n = 0;
+    CHECK(LineDDA(1, 1, 1, 1, dda_cb, 7) && dda_n == 0);
+    struct { WORD ver, n; PALETTEENTRY e[2]; } lp = { 0x300, 2, { { 1, 2, 3, 0 }, { 4, 5, 6, 0 } } };
+    HPALETTE pal = CreatePalette((LOGPALETTE *)&lp);
+    CHECK(ResizePalette(pal, 4) && GetPaletteEntries(pal, 0, 0, NULL) == 4);
+    PALETTEENTRY e[4];
+    CHECK(GetPaletteEntries(pal, 0, 4, e) == 4 && e[1].peRed == 4 && e[3].peRed == 0);
+    CHECK(ResizePalette(pal, 1) && GetPaletteEntries(pal, 0, 0, NULL) == 1);
+    SetLastError(0xdeadbeef);
+    CHECK(!ResizePalette(pal, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ResizePalette(GetStockObject(DEFAULT_PALETTE), 8));
+    DeleteObject(pal);
+}
 int main(void)
 {
     /* stock objects */
@@ -564,6 +588,7 @@ int main(void)
     test_frame_control();
     test_metafiles();
     test_metafile_edges();
+    test_linedda_palette();
     if (!fails) printf("GDI OK\n");
     return fails;
 }
