@@ -557,7 +557,10 @@ seeded with what games and launchers probe: Windows 10 22H2 `CurrentVersion` (bu
 `HARDWARE\DESCRIPTION\System\CentralProcessor` from `/proc/cpuinfo` (volatile, rebuilt
 every start), `DirectX\Version`, `Cryptography\MachineGuid`, and Control Panel defaults.
 The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering and
-`RegNotifyChangeKeyValue` (one-shot, filters and subtrees, changes of any process).
+`RegNotifyChangeKeyValue` (one-shot, filters and subtrees, changes of any process). Hive files of
+their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegReplaceKey`, and
+`NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive is written back to its file
+after each change and at unload.
 
 ### Windows Installer (`src/msi_*.cpp`, `src/cab.cpp`, `src/cabinet.cpp`)
 

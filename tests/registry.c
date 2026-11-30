@@ -60,6 +60,7 @@ static void test_notify(void)
 }
 /* ---- several processes on one registry ---- */
 #define SHARED L"Software\\TitaniaShared"
+static DWORD get_dword(HKEY k, const char *sub, const char *name);
 static HANDLE spawn_self(const char *args)
 {
     WCHAR self[MAX_PATH], cmd[MAX_PATH + 2048];
@@ -131,6 +132,11 @@ static int child_mode(int argc, char **argv)
         return (r == 0) == (argv[2][0] == '1') ? 0 : 1;
     }
     if (!strcmp(argv[1], "child-delkey")) { swprintf(name, 64, SHARED L"\\%hs", argv[2]); return RegDeleteKeyW(HKEY_LOCAL_MACHINE, name) ? 1 : 0; }
+    if (!strcmp(argv[1], "child-loaded")) {   /* a loaded hive is part of every process's registry */
+        DWORD d = 0, l = 4;
+        return RegGetValueW(HKEY_LOCAL_MACHINE, L"TitaniaLoaded\\Sub", L"Inner", RRF_RT_REG_DWORD, NULL, &d, &l) || d != 7;
+    }
+    if (!strcmp(argv[1], "child-renamed")) return get_dword(HKEY_CURRENT_USER, "Software\\TitaniaTrees\\dst2\\Renamed", "value") != 4;
     if (!strcmp(argv[1], "child-check")) {   /* every name given must be there, in a fresh process */
         for (int i = 2; i < argc; i++) { swprintf(name, 64, L"%hs", argv[i]); if (!has_shared(name)) { printf("child-check: %s missing\n", argv[i]); return 1; } }
         return 0;
@@ -487,6 +493,165 @@ static void test_rules(void)
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaRules");
 }
 
+static DWORD get_dword(HKEY k, const char *sub, const char *name)
+{
+    DWORD d = 0, l = 4;
+    return RegGetValueA(k, sub, name, RRF_RT_REG_DWORD, NULL, &d, &l) ? 0xFFFFFFFF : d;
+}
+static void put_dword(HKEY k, const char *sub, const char *name, DWORD v) { RegSetKeyValueA(k, sub, name, REG_DWORD, &v, 4); }
+
+/* RegCopyTree, RegRenameKey, RegSaveKey(Ex)/RegRestoreKey, RegLoadKey/RegUnLoadKey, RegLoadAppKey,
+ * RegReplaceKey, RegQueryMultipleValues, RegLoadMUIString, RegConnectRegistry, RegOpenUserClassesRoot,
+ * the reflection calls, RegSetValueA (all missing before) */
+static void test_trees(void)
+{
+    HKEY root, src, dst, k, h; LONG r; char buf[64]; DWORD size, type;
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaTrees"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTrees");
+    CHECK(RegCreateKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTrees", &root) == 0, "trees root");
+    RegCreateKeyA(root, "src", &src); RegCreateKeyA(root, "dst", &dst);
+    /* RegSetValueA: the default value of a subkey */
+    CHECK(RegSetValueA(src, NULL, REG_SZ, "data", 4) == 0, "RegSetValueA");
+    CHECK(RegSetValueA(src, "subkey2", REG_SZ, "data3", 5) == 0, "RegSetValueA subkey");
+    CHECK(RegSetValueA(src, NULL, REG_DWORD, "data", 4) == ERROR_INVALID_PARAMETER, "RegSetValueA wants REG_SZ");
+    size = sizeof buf;
+    CHECK(RegQueryValueA(src, "subkey2", buf, (LONG *)&size) == 0 && !strcmp(buf, "data3"), "RegSetValueA wrote '%s'", buf);
+    RegSetValueExA(src, "value", 0, REG_SZ, (const BYTE *)"data2", 6);
+    put_dword(src, "subkey2", "value", 4);
+    RegCreateKeyA(src, "subkey3", &k); RegCloseKey(k);
+    /* RegCopyTree */
+    CHECK(RegCopyTreeA(src, "nonexistent", dst) == ERROR_FILE_NOT_FOUND, "RegCopyTree missing subkey");
+    CHECK(RegCopyTreeA((HKEY)0x1234, NULL, dst) == ERROR_INVALID_HANDLE, "RegCopyTree bad source");
+    CHECK(RegCopyTreeA(src, "subkey2", dst) == 0, "RegCopyTree subkey");
+    size = sizeof buf;
+    CHECK(RegQueryValueA(dst, NULL, buf, (LONG *)&size) == 0 && !strcmp(buf, "data3") && get_dword(dst, NULL, "value") == 4, "copied subkey '%s'", buf);
+    CHECK(RegCopyTreeW(src, NULL, dst) == 0, "RegCopyTree all");
+    size = sizeof buf;
+    CHECK(RegQueryValueA(dst, NULL, buf, (LONG *)&size) == 0 && !strcmp(buf, "data") && get_dword(dst, "subkey2", "value") == 4, "copied tree");
+    CHECK(RegOpenKeyA(dst, "subkey3", &k) == 0, "copied empty subkey"); RegCloseKey(k);
+    CHECK(RegCopyTreeA(src, NULL, src) == 0, "copy into itself");
+    /* RegRenameKey */
+    CHECK(RegRenameKey(NULL, NULL, NULL) == ERROR_INVALID_PARAMETER && RegRenameKey(NULL, L"a", L"b") == ERROR_INVALID_HANDLE, "RegRenameKey arguments");
+    CHECK(RegRenameKey(dst, L"unknown", L"x") == ERROR_FILE_NOT_FOUND, "RegRenameKey missing");
+    CHECK(RegRenameKey(dst, NULL, NULL) == ERROR_INVALID_PARAMETER, "RegRenameKey no name");
+    CHECK(RegRenameKey(dst, L"subkey2", L"subkey3") == ERROR_ACCESS_DENIED, "RegRenameKey onto an existing key");
+    CHECK(RegRenameKey(dst, L"subkey2", L"Renamed") == 0 && get_dword(dst, "Renamed", "value") == 4 && get_dword(dst, "subkey2", "value") == 0xFFFFFFFF, "RegRenameKey subkey");
+    CHECK(RegRenameKey(dst, NULL, L"dst2") == 0 && get_dword(root, "dst2\\Renamed", "value") == 4, "RegRenameKey itself");
+    put_dword(dst, NULL, "AfterRename", 5);   /* the handle follows the key */
+    CHECK(get_dword(root, "dst2", "AfterRename") == 5, "handle after rename");
+    CHECK(run_self("child-renamed x") == 0, "another process sees the rename");
+    /* RegQueryMultipleValues */
+    VALENTA v[2] = { { (char *)"value" }, { (char *)"" } };
+    char mbuf[64]; DWORD total = sizeof mbuf;
+    r = RegQueryMultipleValuesA(src, v, 2, mbuf, &total);
+    CHECK(r == 0 && total == 11 && v[0].ve_valuelen == 6 && v[0].ve_type == REG_SZ && !strcmp((char *)v[0].ve_valueptr, "data2") &&
+          v[1].ve_valuelen == 5 && !strcmp((char *)v[1].ve_valueptr, "data"), "RegQueryMultipleValuesA r=%ld total=%lu", r, total);
+    total = 4;
+    CHECK(RegQueryMultipleValuesA(src, v, 2, mbuf, &total) == ERROR_MORE_DATA && total == 11, "RegQueryMultipleValues small buffer total=%lu", total);
+    VALENTW vw[1] = { { (WCHAR *)L"missing" } };
+    WCHAR wbuf[32]; total = sizeof wbuf;
+    CHECK(RegQueryMultipleValuesW(src, vw, 1, wbuf, &total) == ERROR_FILE_NOT_FOUND, "RegQueryMultipleValues missing value");
+    vw[0].ve_valuename = (WCHAR *)L"value"; total = sizeof wbuf;
+    CHECK(RegQueryMultipleValuesW(src, vw, 1, wbuf, &total) == 0 && total == 12 && !wcscmp((WCHAR *)vw[0].ve_valueptr, L"data2"), "RegQueryMultipleValuesW");
+    /* RegSaveKey / RegRestoreKey */
+    char file[MAX_PATH], tmp[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(file, sizeof file, "%stitania_hive.dat", tmp);
+    DeleteFileA(file);
+    CHECK(RegSaveKeyA(src, file, NULL) == 0, "RegSaveKey");
+    CHECK(RegSaveKeyA(src, file, NULL) == ERROR_ALREADY_EXISTS, "RegSaveKey onto an existing file");
+    CHECK(RegSaveKeyExA(src, file, NULL, 3) == ERROR_INVALID_PARAMETER, "RegSaveKeyEx flags");
+    CHECK(RegSaveKeyA((HKEY)0x1234, "x.dat", NULL) == ERROR_INVALID_HANDLE, "RegSaveKey bad key");
+    RegCreateKeyA(root, "restored", &k);
+    put_dword(k, NULL, "Old", 1);
+    RegCreateKeyA(k, "OldSub", &h); RegCloseKey(h);
+    CHECK(RegRestoreKeyA(k, file, 0) == 0, "RegRestoreKey");
+    size = sizeof buf;
+    CHECK(get_dword(k, NULL, "Old") == 0xFFFFFFFF && RegOpenKeyA(k, "OldSub", &h) == ERROR_FILE_NOT_FOUND && get_dword(k, "subkey2", "value") == 4 &&
+          RegQueryValueA(k, NULL, buf, (LONG *)&size) == 0 && !strcmp(buf, "data"), "restored contents replace the key's");
+    CHECK(RegRestoreKeyA(k, "Z:\\nonexistent\\hive.dat", 0) == ERROR_FILE_NOT_FOUND, "RegRestoreKey missing file");
+    RegCloseKey(k);
+    /* RegLoadKey / RegUnLoadKey: a hive file below HKLM, changes written back */
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "TitaniaLoaded"); RegDeleteKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded");
+    CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", "") == ERROR_INVALID_PARAMETER, "RegLoadKey without file");
+    CHECK(RegLoadKeyA(root, "TitaniaLoaded", file) == ERROR_INVALID_PARAMETER, "RegLoadKey below another key");
+    CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", file) == 0, "RegLoadKey");
+    CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", file) == ERROR_ALREADY_EXISTS, "RegLoadKey twice");
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, "TitaniaLoaded\\subkey2", "value") == 4, "loaded hive contents");
+    CHECK(RegCreateKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded\\Sub", &k) == 0, "non-volatile key in a loaded hive");
+    put_dword(k, NULL, "Inner", 7);
+    RegCloseKey(k);
+    CHECK(run_self("child-loaded x") == 0, "other processes see the loaded hive");
+    CHECK(RegUnLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded") == 0, "RegUnLoadKey");
+    CHECK(RegOpenKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", &k) == ERROR_FILE_NOT_FOUND, "unloaded");
+    CHECK(RegUnLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded") == ERROR_FILE_NOT_FOUND, "unload twice");
+    CHECK(RegUnLoadKeyA(HKEY_USERS, ".Default") == ERROR_ACCESS_DENIED, "unload a system hive");
+    CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", file) == 0 && get_dword(HKEY_LOCAL_MACHINE, "TitaniaLoaded\\Sub", "Inner") == 7, "changes were saved to the file");
+    RegUnLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded");
+    /* RegReplaceKey: a loaded hive's file is swapped */
+    char newf[MAX_PATH], oldf[MAX_PATH];
+    snprintf(newf, sizeof newf, "%stitania_hive_new.dat", tmp); snprintf(oldf, sizeof oldf, "%stitania_hive_old.dat", tmp);
+    DeleteFileA(newf); DeleteFileA(oldf);
+    CHECK(RegSaveKeyA(root, newf, NULL) == 0, "save for replace");
+    CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", file) == 0, "load for replace");
+    CHECK(RegReplaceKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", newf, oldf) == 0, "RegReplaceKey");
+    CHECK(RegReplaceKeyA(root, NULL, newf, oldf) == ERROR_INVALID_PARAMETER || RegReplaceKeyA(root, NULL, newf, oldf) == ERROR_FILE_NOT_FOUND, "RegReplaceKey on a key without its own file");
+    RegUnLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded");
+    CHECK(GetFileAttributesA(oldf) != INVALID_FILE_ATTRIBUTES, "the old file was kept");
+    /* RegLoadAppKey: a private hive; a new file is created */
+    char app[MAX_PATH];
+    snprintf(app, sizeof app, "%stitania_app.dat", tmp);
+    DeleteFileA(app);
+    CHECK(RegLoadAppKeyA(app, &k, KEY_ALL_ACCESS, 0, 0) == 0, "RegLoadAppKey new file");
+    CHECK(RegSetValueExA(k, "testkey", 0, REG_BINARY, (const BYTE *)"Hello", 6) == 0, "app key write");
+    CHECK(RegCreateKeyA(k, "AppSub", &h) == 0, "app key subkey"); RegCloseKey(h);
+    RegCloseKey(k);
+    CHECK(RegLoadAppKeyA(app, &k, KEY_READ, 0, 0) == 0, "RegLoadAppKey again");
+    size = sizeof buf;
+    CHECK(RegGetValueA(k, NULL, "testkey", RRF_RT_REG_BINARY, NULL, buf, &size) == 0 && size == 6 && !strcmp(buf, "Hello"), "app key value kept");
+    RegCloseKey(k);
+    CHECK(RegLoadAppKeyA(app, &k, KEY_READ, 0, 1) == ERROR_INVALID_PARAMETER, "RegLoadAppKey reserved");
+    CHECK(RegLoadAppKeyA(app, NULL, KEY_READ, 0, 0) == ERROR_INVALID_PARAMETER, "RegLoadAppKey no result");
+    CHECK(RegOpenKeyA(HKEY_LOCAL_MACHINE, "AppKey", &h) == ERROR_FILE_NOT_FOUND, "an app key is not in the registry");
+    /* RegLoadMUIString: "@file,-id" strings from user32ext.exe's string table (tests/user32ext.rc) */
+    WCHAR dir[MAX_PATH], text[64]; GetCurrentDirectoryW(MAX_PATH, dir);
+    RegSetValueExW(root, L"Mui", 0, REG_SZ, (const BYTE *)L"@user32ext.exe,-2", sizeof L"@user32ext.exe,-2");
+    size = 0xdeadbeef;
+    CHECK(RegLoadMUIStringW(root, L"Mui", NULL, 0, &size, 0, dir) == ERROR_MORE_DATA && size == 26, "RegLoadMUIString size %lu", size);
+    size = 0;
+    CHECK(RegLoadMUIStringW(root, L"Mui", text, sizeof text, &size, 0, dir) == 0 && size == 26 && !wcscmp(text, L"World string"), "RegLoadMUIString");
+    CHECK(RegLoadMUIStringW(root, L"Mui", text, 4, &size, 0, dir) == ERROR_MORE_DATA, "RegLoadMUIString small buffer");
+    CHECK(RegLoadMUIStringW(root, L"Mui", text, 8, NULL, 1 /* REG_MUI_STRING_TRUNCATE */, dir) == 0 && !wcscmp(text, L"Wor"), "RegLoadMUIString truncated");
+    CHECK(RegLoadMUIStringW(root, L"Mui", text, 3, &size, 0, dir) == ERROR_INVALID_PARAMETER, "RegLoadMUIString odd size");
+    CHECK(RegLoadMUIStringW(root, L"Mui", text, 8, &size, 1, dir) == ERROR_INVALID_PARAMETER, "RegLoadMUIString truncate with size");
+    CHECK(RegLoadMUIStringA(root, "Mui", buf, sizeof buf, &size, 0, NULL) == ERROR_CALL_NOT_IMPLEMENTED, "RegLoadMUIStringA");
+    RegSetValueExW(root, L"Mui", 0, REG_SZ, (const BYTE *)L"not a MUI string", sizeof L"not a MUI string");
+    CHECK(RegLoadMUIStringW(root, L"Mui", text, sizeof text, &size, 0, dir) == ERROR_INVALID_DATA, "RegLoadMUIString plain string");
+    RegSetValueExW(root, L"Mui", 0, REG_SZ, (const BYTE *)L"@nothere.dll,-2", sizeof L"@nothere.dll,-2");
+    CHECK(RegLoadMUIStringW(root, L"Mui", text, sizeof text, &size, 0, dir) == ERROR_FILE_NOT_FOUND, "RegLoadMUIString missing file");
+    RegSetValueExW(root, L"Mui", 0, REG_SZ, (const BYTE *)L"@user32ext.exe,-99", sizeof L"@user32ext.exe,-99");
+    CHECK(RegLoadMUIStringW(root, L"Mui", text, sizeof text, &size, 0, dir) == ERROR_RESOURCE_NAME_NOT_FOUND, "RegLoadMUIString missing string");
+    CHECK(RegLoadMUIStringW(root, L"NoValue", text, sizeof text, &size, 0, dir) == ERROR_FILE_NOT_FOUND, "RegLoadMUIString missing value");
+    /* RegConnectRegistry: the local machine only */
+    char comp[64]; DWORD cl = sizeof comp; GetComputerNameA(comp, &cl);
+    char unc[80]; snprintf(unc, sizeof unc, "\\\\%s", comp);
+    CHECK(RegConnectRegistryA(NULL, HKEY_LOCAL_MACHINE, &h) == 0 && h == HKEY_LOCAL_MACHINE, "RegConnectRegistry local");
+    CHECK(RegConnectRegistryA(comp, HKEY_LOCAL_MACHINE, &h) == 0 && RegConnectRegistryA(unc, HKEY_USERS, &h) == 0, "RegConnectRegistry by name");
+    CHECK(RegConnectRegistryA("\\\\no-such-machine", HKEY_LOCAL_MACHINE, &h) == ERROR_BAD_NETPATH, "RegConnectRegistry remote");
+    /* RegOpenUserClassesRoot: HKCU\Software\Classes */
+    CHECK(RegOpenUserClassesRoot(NULL, 0, KEY_READ, &h) == 0, "RegOpenUserClassesRoot");
+    put_dword(h, NULL, "TitaniaUcr", 3);
+    CHECK(get_dword(HKEY_CURRENT_USER, "Software\\Classes", "TitaniaUcr") == 3, "user classes root is HKCU\\Software\\Classes");
+    RegDeleteValueA(h, "TitaniaUcr"); RegCloseKey(h);
+    CHECK(RegOpenUserClassesRoot(NULL, 1, KEY_READ, &h) == ERROR_INVALID_PARAMETER, "RegOpenUserClassesRoot options");
+    /* reflection: none (one registry view) */
+    BOOL dis = FALSE;
+    CHECK(RegDisableReflectionKey(root) == 0 && RegEnableReflectionKey(root) == 0 && RegQueryReflectionKey(root, &dis) == 0 && dis, "reflection calls");
+    CHECK(RegQueryReflectionKey((HKEY)0x1234, &dis) == ERROR_INVALID_HANDLE, "reflection bad key");
+    DeleteFileA(file); DeleteFileA(newf); DeleteFileA(oldf); DeleteFileA(app);
+    RegCloseKey(src); RegCloseKey(dst); RegCloseKey(root);
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaTrees"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTrees");
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -583,6 +748,7 @@ int main(int argc, char **argv) {
     test_live();
     test_volatile();
     test_rules();
+    test_trees();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

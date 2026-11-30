@@ -179,7 +179,25 @@ NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &s
     if (take("\\Registry\\User")) { *root = (HANDLE)(ULONG_PTR)0x80000003; return ST_SUCCESS; }
     return ST_OBJECT_PATH_NOT_FOUND;
 }
-NTSTATUS_ reg_status(LONG e) { return e == 0 ? ST_SUCCESS : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : e == 5 ? ST_ACCESS_DENIED : e == 6 ? ST_INVALID_HANDLE : e == 234 ? ST_BUFFER_OVERFLOW : e == 259 ? ST_NO_MORE_ENTRIES : ST_UNSUCCESSFUL; }
+NTSTATUS_ reg_status(LONG e)
+{
+    switch (e) {
+    case 0: return ST_SUCCESS;
+    case 2: return ST_OBJECT_NAME_NOT_FOUND;
+    case 3: return ST_OBJECT_PATH_NOT_FOUND;
+    case 5: return ST_ACCESS_DENIED;
+    case 6: return ST_INVALID_HANDLE;
+    case 87: return ST_INVALID_PARAMETER;
+    case 161: return (NTSTATUS_)0xC000003B;    /* ERROR_BAD_PATHNAME: STATUS_OBJECT_PATH_SYNTAX_BAD */
+    case 183: return ST_OBJECT_NAME_COLLISION;
+    case 234: return ST_BUFFER_OVERFLOW;
+    case 259: return ST_NO_MORE_ENTRIES;
+    case 1009: return (NTSTATUS_)0xC000014C;   /* ERROR_BADDB: STATUS_REGISTRY_CORRUPT */
+    case 1018: return (NTSTATUS_)0xC000017C;   /* ERROR_KEY_DELETED */
+    case 1021: return (NTSTATUS_)0xC0000181;   /* ERROR_CHILD_MUST_BE_VOLATILE */
+    default: return ST_UNSUCCESSFUL;
+    }
+}
 
 } // namespace
 
@@ -870,6 +888,10 @@ static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBU
     NTSTATUS_ st = reg_path(oa, &root, sub);
     if (st) return st;
     FN(rok, "advapi32", RegOpenKeyExW, LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *));
+    if (sub.empty()) {   /* a handle of its own, also for a root key (RegOpenKeyEx gives back the predefined key) */
+        FN(rck, "advapi32", RegCreateKeyExW, LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *));
+        return reg_status(rck(root, (const WCHAR *)sub.c_str(), 0, NULL, 0, access, NULL, out, NULL));
+    }
     return reg_status(rok(root, (const WCHAR *)sub.c_str(), 0, access, out));
 }
 static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa) { return tt_NtOpenKeyEx(out, access, oa, 0); }
@@ -987,6 +1009,164 @@ static WINAPI NTSTATUS_ tt_NtQueryKey(HANDLE k, int cls, void *buf, ULONG len, U
     if (cls == 3) name = u"\\REGISTRY";   /* full path names are not tracked per handle */
     return key_info(k, cls, name, buf, len, ret);
 }
+/* transactions are not atomic here (ktm.cpp): the transacted calls are the plain ones */
+static WINAPI NTSTATUS_ tt_NtCreateKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, HANDLE tx, ULONG *disp)
+{ (void)tx; return tt_NtCreateKey(out, access, oa, title, cls, opts, disp); }
+static WINAPI NTSTATUS_ tt_NtOpenKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, HANDLE tx) { (void)tx; return tt_NtOpenKeyEx(out, access, oa, 0); }
+static WINAPI NTSTATUS_ tt_NtOpenKeyTransactedEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts, HANDLE tx) { (void)tx; return tt_NtOpenKeyEx(out, access, oa, opts); }
+static WINAPI NTSTATUS_ tt_NtRenameKey(HANDLE k, UNICODE_STRING *name)
+{
+    if (!name) return ST_INVALID_PARAMETER;
+    FN(rrk, "advapi32", RegRenameKey, LONG (WINAPI *RegRenameKey_t)(HANDLE, const WCHAR *, const WCHAR *));
+    std::u16string n = ustr(name);
+    return reg_status(rrk(k, NULL, (const WCHAR *)n.c_str()));
+}
+/* one-shot change notification; asynchronous calls return STATUS_PENDING and signal the event */
+static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJECT_ATTRIBUTES_ *subs, HANDLE event, void *apc, void *ctx, IOSB *io,
+                                                      ULONG filter, BOOLEAN subtree, void *buf, ULONG len, BOOLEAN async)
+{
+    (void)apc; (void)ctx; (void)buf; (void)len;
+    FN(rn, "advapi32", RegNotifyChangeKeyValue, LONG (WINAPI *RegNotifyChangeKeyValue_t)(HANDLE, BOOL, DWORD, HANDLE, BOOL));
+    if (async && !event) return ST_INVALID_PARAMETER;
+    std::vector<HANDLE> others;
+    for (ULONG i = 0; i < count; i++) {   /* the subordinate keys signal the same event */
+        HANDLE h = NULL;
+        NTSTATUS_ st = subs ? tt_NtOpenKeyEx(&h, 0x10 /* KEY_NOTIFY */, &subs[i], 0) : ST_INVALID_PARAMETER;
+        if (st) { for (HANDLE o : others) tt_handle_close(o); return st; }
+        others.push_back(h);
+    }
+    if (!async && count) return ST_NOT_SUPPORTED;
+    for (HANDLE o : others) { LONG e = rn(o, subtree, filter, event, TRUE); tt_handle_close(o); if (e) return reg_status(e); }
+    LONG e = rn(k, subtree, filter, async ? event : NULL, async);
+    if (e) return reg_status(e);
+    if (io) io->Status = async ? (NTSTATUS_)0x103 : ST_SUCCESS;
+    return async ? (NTSTATUS_)0x103 /* STATUS_PENDING */ : ST_SUCCESS;
+}
+static WINAPI NTSTATUS_ tt_NtNotifyChangeKey(HANDLE k, HANDLE event, void *apc, void *ctx, IOSB *io, ULONG filter, BOOLEAN subtree, void *buf, ULONG len, BOOLEAN async)
+{ return tt_NtNotifyChangeMultipleKeys(k, 0, NULL, event, apc, ctx, io, filter, subtree, buf, len, async); }
+/* KEY_VALUE_ENTRY: the data of several values one after the other in the buffer */
+struct KEY_VALUE_ENTRY_ { UNICODE_STRING *ValueName; ULONG DataLength, DataOffset, Type; };
+static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *list, ULONG count, void *buf, ULONG *len, ULONG *ret)
+{
+    if (!list || !len) return ST_INVALID_PARAMETER;
+    FN(rqv, "advapi32", RegQueryValueExW, LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
+    ULONG total = 0, room = *len;
+    for (ULONG i = 0; i < count; i++) {
+        std::u16string n = ustr(list[i].ValueName);
+        DWORD type = 0, size = 0;
+        LONG e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, NULL, &size);
+        if (e) return reg_status(e);
+        list[i].Type = type; list[i].DataLength = size; list[i].DataOffset = total;
+        if (buf && total + size <= room && size) {
+            DWORD got = size;
+            if ((e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, (BYTE *)buf + total, &got))) return reg_status(e);
+        }
+        total += size;
+    }
+    if (ret) *ret = total;
+    *len = total;
+    return total > room || (!buf && total) ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
+}
+/* hive files: NtLoadKey links one below \Registry\Machine or \Registry\User, NtUnloadKey removes it */
+static NTSTATUS_ hive_target(OBJECT_ATTRIBUTES_ *key, HANDLE *root, std::u16string &sub)
+{
+    NTSTATUS_ st = reg_path(key, root, sub);
+    if (st) return st;
+    if (key->RootDirectory || sub.empty()) return ST_INVALID_PARAMETER;
+    if (*root == (HANDLE)(ULONG_PTR)0x80000001) { *root = (HANDLE)(ULONG_PTR)0x80000003; sub = wide(user_sid_string()) + u"\\" + sub; }
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS_ tt_NtLoadKey2(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file, ULONG flags)
+{
+    (void)flags;
+    HANDLE root; std::u16string sub, path;
+    NTSTATUS_ st = hive_target(key, &root, sub);
+    if (st || (st = nt_to_win32(file, path))) return st;
+    FN(rlk, "advapi32", RegLoadKeyW, LONG (WINAPI *RegLoadKeyW_t)(HANDLE, const WCHAR *, const WCHAR *));
+    return reg_status(rlk(root, (const WCHAR *)sub.c_str(), (const WCHAR *)path.c_str()));
+}
+static WINAPI NTSTATUS_ tt_NtLoadKey(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file) { return tt_NtLoadKey2(key, file, 0); }
+static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file, ULONG flags, HANDLE trust, HANDLE event, DWORD access, HANDLE *out, IOSB *io)
+{
+    (void)trust; (void)event; (void)io;
+    if (out) *out = NULL;
+    NTSTATUS_ st = tt_NtLoadKey2(key, file, flags);
+    if (!st && out) st = tt_NtOpenKeyEx(out, access, key, 0);
+    return st;
+}
+static WINAPI NTSTATUS_ tt_NtUnloadKey(OBJECT_ATTRIBUTES_ *key)
+{
+    HANDLE root; std::u16string sub;
+    NTSTATUS_ st = hive_target(key, &root, sub);
+    if (st) return st;
+    FN(ruk, "advapi32", RegUnLoadKeyW, LONG (WINAPI *RegUnLoadKeyW_t)(HANDLE, const WCHAR *));
+    return reg_status(ruk(root, (const WCHAR *)sub.c_str()));
+}
+static WINAPI NTSTATUS_ tt_NtUnloadKey2(OBJECT_ATTRIBUTES_ *key, ULONG flags) { (void)flags; return tt_NtUnloadKey(key); }
+static WINAPI NTSTATUS_ tt_NtUnloadKeyEx(OBJECT_ATTRIBUTES_ *key, HANDLE event) { (void)event; return tt_NtUnloadKey(key); }
+static WINAPI NTSTATUS_ tt_NtReplaceKey(OBJECT_ATTRIBUTES_ *newfile, HANDLE k, OBJECT_ATTRIBUTES_ *oldfile)
+{
+    std::u16string np, op;
+    NTSTATUS_ st = nt_to_win32(newfile, np);
+    if (st || (st = nt_to_win32(oldfile, op))) return st;
+    FN(rrk, "advapi32", RegReplaceKeyW, LONG (WINAPI *RegReplaceKeyW_t)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *));
+    return reg_status(rrk(k, NULL, (const WCHAR *)np.c_str(), (const WCHAR *)op.c_str()));
+}
+/* NtSaveKey/NtRestoreKey work on an open file: through a temporary hive file */
+static std::u16string temp_hive(void)
+{
+    FN(gtp, "kernel32", GetTempPathW, DWORD (WINAPI *GetTempPathW_t)(DWORD, WCHAR *));
+    FN(gtf, "kernel32", GetTempFileNameW, UINT (WINAPI *GetTempFileNameW_t)(const WCHAR *, const WCHAR *, UINT, WCHAR *));
+    WCHAR dir[260], name[260];
+    if (!gtp(260, dir) || !gtf(dir, (const WCHAR *)u"reg", 0, name)) return std::u16string();
+    return std::u16string((const char16_t *)name);
+}
+static NTSTATUS_ copy_file_data(HANDLE from, HANDLE to)
+{
+    FN(rf, "kernel32", ReadFile, BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *));
+    FN(wf, "kernel32", WriteFile, BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *));
+    char b[65536]; DWORD got, put;
+    while (rf(from, b, sizeof b, &got, NULL) && got) if (!wf(to, b, got, &put, NULL) || put != got) return win32_to_status(tt_get_last_error());
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file)
+{
+    FN(rsk, "advapi32", RegSaveKeyW, LONG (WINAPI *RegSaveKeyW_t)(HANDLE, const WCHAR *, void *));
+    FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    FN(df, "kernel32", DeleteFileW, BOOL (WINAPI *DeleteFileW_t)(const WCHAR *));
+    if (!tt::handle(file, TT_OBJ_FILE)) return ST_INVALID_HANDLE;
+    std::u16string tmp = temp_hive();
+    if (tmp.empty()) return ST_UNSUCCESSFUL;
+    df((const WCHAR *)tmp.c_str());
+    NTSTATUS_ st = reg_status(rsk(k, (const WCHAR *)tmp.c_str(), NULL));
+    if (!st) {
+        HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x80000000 /* GENERIC_READ */, 1, NULL, 3 /* OPEN_EXISTING */, 0, NULL);
+        if (h == (HANDLE)(LONG_PTR)-1) st = ST_UNSUCCESSFUL;
+        else { st = copy_file_data(h, file); tt_handle_close(h); }
+    }
+    df((const WCHAR *)tmp.c_str());
+    return st;
+}
+static WINAPI NTSTATUS_ tt_NtSaveKeyEx(HANDLE k, HANDLE file, ULONG format) { if (format < 1 || format > 4 || format == 3) return ST_INVALID_PARAMETER; return tt_NtSaveKey(k, file); }
+static WINAPI NTSTATUS_ tt_NtRestoreKey(HANDLE k, HANDLE file, ULONG flags)
+{
+    FN(rrk, "advapi32", RegRestoreKeyW, LONG (WINAPI *RegRestoreKeyW_t)(HANDLE, const WCHAR *, DWORD));
+    FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    FN(df, "kernel32", DeleteFileW, BOOL (WINAPI *DeleteFileW_t)(const WCHAR *));
+    FN(sfp, "kernel32", SetFilePointer, DWORD (WINAPI *SetFilePointer_t)(HANDLE, LONG, LONG *, DWORD));
+    if (!tt::handle(file, TT_OBJ_FILE)) return ST_INVALID_HANDLE;
+    std::u16string tmp = temp_hive();
+    if (tmp.empty()) return ST_UNSUCCESSFUL;
+    HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x40000000 /* GENERIC_WRITE */, 0, NULL, 2 /* CREATE_ALWAYS */, 0, NULL);
+    if (h == (HANDLE)(LONG_PTR)-1) return ST_UNSUCCESSFUL;
+    sfp(file, 0, NULL, 0 /* FILE_BEGIN */);
+    NTSTATUS_ st = copy_file_data(file, h);
+    tt_handle_close(h);
+    if (!st) st = reg_status(rrk(k, (const WCHAR *)tmp.c_str(), flags));
+    df((const WCHAR *)tmp.c_str());
+    return st;
+}
+
 static WINAPI NTSTATUS_ tt_RtlFormatCurrentUserKeyPath(UNICODE_STRING *out)
 {
     if (!out) return ST_INVALID_PARAMETER;
@@ -1171,6 +1351,16 @@ TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(NtQueryVirtualMemory), TT_X(NtFlushInstructionCache), TT_X(NtCreateKey), TT_X(NtOpenKey), TT_X(NtOpenKeyEx),
     TT_X(NtDeleteKey), TT_X(NtFlushKey), TT_X(NtSetValueKey), TT_X(NtDeleteValueKey), TT_X(NtQueryValueKey),
     TT_X(NtEnumerateValueKey), TT_X(NtEnumerateKey), TT_X(NtQueryKey), TT_X(RtlFormatCurrentUserKeyPath), TT_X(RtlOpenCurrentUser),
+    TT_X(NtCreateKeyTransacted), TT_X(NtOpenKeyTransacted), TT_X(NtOpenKeyTransactedEx), TT_X(NtRenameKey), TT_X(NtNotifyChangeKey),
+    TT_X(NtNotifyChangeMultipleKeys), TT_X(NtQueryMultipleValueKey), TT_X(NtLoadKey), TT_X(NtLoadKey2), TT_X(NtLoadKeyEx),
+    TT_X(NtUnloadKey), TT_X(NtUnloadKey2), TT_X(NtUnloadKeyEx), TT_X(NtReplaceKey), TT_X(NtSaveKey), TT_X(NtSaveKeyEx), TT_X(NtRestoreKey),
+    { "ZwCreateKeyTransacted", (void *)tt_NtCreateKeyTransacted }, { "ZwOpenKeyTransacted", (void *)tt_NtOpenKeyTransacted },
+    { "ZwOpenKeyTransactedEx", (void *)tt_NtOpenKeyTransactedEx }, { "ZwRenameKey", (void *)tt_NtRenameKey },
+    { "ZwNotifyChangeKey", (void *)tt_NtNotifyChangeKey }, { "ZwNotifyChangeMultipleKeys", (void *)tt_NtNotifyChangeMultipleKeys },
+    { "ZwQueryMultipleValueKey", (void *)tt_NtQueryMultipleValueKey }, { "ZwLoadKey", (void *)tt_NtLoadKey }, { "ZwLoadKey2", (void *)tt_NtLoadKey2 },
+    { "ZwLoadKeyEx", (void *)tt_NtLoadKeyEx }, { "ZwUnloadKey", (void *)tt_NtUnloadKey }, { "ZwUnloadKey2", (void *)tt_NtUnloadKey2 },
+    { "ZwUnloadKeyEx", (void *)tt_NtUnloadKeyEx }, { "ZwReplaceKey", (void *)tt_NtReplaceKey }, { "ZwSaveKey", (void *)tt_NtSaveKey },
+    { "ZwSaveKeyEx", (void *)tt_NtSaveKeyEx }, { "ZwRestoreKey", (void *)tt_NtRestoreKey },
     TT_X(RtlFreeUnicodeString), TT_X(RtlFreeAnsiString), TT_X(RtlInitAnsiString), TT_X(RtlCreateUnicodeString),
     TT_X(RtlAnsiStringToUnicodeString), TT_X(RtlUnicodeStringToAnsiString), TT_X(RtlCompareUnicodeString),
     TT_X(RtlEqualUnicodeString), TT_X(RtlCopyUnicodeString), TT_X(RtlAppendUnicodeToString), TT_X(RtlAppendUnicodeStringToString),

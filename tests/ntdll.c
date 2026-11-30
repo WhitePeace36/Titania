@@ -34,6 +34,15 @@ NT(NtWaitForSingleObject, HANDLE, BOOLEAN, LARGE_INTEGER *);
 NT(NtAllocateVirtualMemory, HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
 NT(NtFreeVirtualMemory, HANDLE, void **, SIZE_T *, ULONG);
 NT(NtQueryObject, HANDLE, int, void *, ULONG, ULONG *);
+NT(NtRenameKey, HANDLE, USTR *);
+NT(NtNotifyChangeKey, HANDLE, HANDLE, void *, void *, IOSB *, ULONG, BOOLEAN, void *, ULONG, BOOLEAN);
+NT(NtQueryMultipleValueKey, HANDLE, void *, ULONG, void *, ULONG *, ULONG *);
+NT(NtOpenKeyTransacted, HANDLE *, ACCESS_MASK, OA *, HANDLE);
+NT(NtCreateKeyTransacted, HANDLE *, ACCESS_MASK, OA *, ULONG, USTR *, ULONG, HANDLE, ULONG *);
+NT(NtSaveKey, HANDLE, HANDLE);
+NT(NtRestoreKey, HANDLE, HANDLE, ULONG);
+NT(NtLoadKey, OA *, OA *);
+NT(NtUnloadKey, OA *);
 typedef BOOLEAN (WINAPI *dos2nt_t)(const WCHAR *, USTR *, WCHAR **, void *); static dos2nt_t RtlDosPathNameToNtPathName_U;
 typedef void (WINAPI *freeus_t)(USTR *); static freeus_t RtlFreeUnicodeString;
 
@@ -49,6 +58,8 @@ int main(void)
     LOAD(NtSetInformationThread) LOAD(NtOpenKey) LOAD(NtQueryValueKey) LOAD(NtEnumerateValueKey) LOAD(NtEnumerateKey)
     LOAD(RtlFormatCurrentUserKeyPath) LOAD(NtCreateEvent) LOAD(NtSetEvent) LOAD(NtWaitForSingleObject) LOAD(NtAllocateVirtualMemory)
     LOAD(NtFreeVirtualMemory) LOAD(NtQueryObject)
+    LOAD(NtRenameKey) LOAD(NtNotifyChangeKey) LOAD(NtQueryMultipleValueKey) LOAD(NtOpenKeyTransacted) LOAD(NtCreateKeyTransacted)
+    LOAD(NtSaveKey) LOAD(NtRestoreKey) LOAD(NtLoadKey) LOAD(NtUnloadKey)
     RtlDosPathNameToNtPathName_U = (dos2nt_t)GetProcAddress(nt, "RtlDosPathNameToNtPathName_U");
     RtlFreeUnicodeString = (freeus_t)GetProcAddress(nt, "RtlFreeUnicodeString");
     if (fails) { printf("NTDLL FAIL\n"); return 1; }
@@ -113,7 +124,7 @@ int main(void)
     CHECK(NtSetInformationThread(GetCurrentThread(), 17 /* ThreadHideFromDebugger */, NULL, 0) == 0);
 
     /* ---- registry through \Registry\User\<sid> ---- */
-    HKEY hk; DWORD val = 0x12345678;
+    HKEY hk, h2; DWORD val = 0x12345678;
     CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL) == 0);
     CHECK(RegSetValueExW(hk, L"Answer", 0, REG_DWORD, (BYTE *)&val, 4) == 0);
     RegCloseKey(hk);
@@ -132,6 +143,61 @@ int main(void)
     us(&vn, L"Nope");
     CHECK(NtQueryValueKey(nk, &vn, 2, vb, sizeof vb, &rl) == (NTSTATUS)0xC0000034);
     NtClose(nk);
+    /* the Nt key calls that were missing: rename, notify, multiple values, transacted opens, save/restore
+     * through file handles, load/unload of hive files */
+    if (NtRenameKey && NtNotifyChangeKey && NtQueryMultipleValueKey && NtOpenKeyTransacted && NtCreateKeyTransacted && NtSaveKey && NtRestoreKey && NtLoadKey && NtUnloadKey) {
+        USTR sub; us(&sub, L"Sub"); HANDLE sk = NULL; ULONG disp = 0;
+        CHECK(NtOpenKeyTransacted(&nk, KEY_ALL_ACCESS, &koa, NULL) == 0 && nk);
+        OA soa = { sizeof soa, nk, &sub, 0x40 };
+        CHECK(NtCreateKeyTransacted(&sk, KEY_ALL_ACCESS, &soa, 0, NULL, 0, NULL, &disp) == 0 && disp == REG_CREATED_NEW_KEY);
+        USTR to; us(&to, L"Renamed");
+        CHECK(NtRenameKey(sk, &to) == 0);
+        CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest\\Renamed", 0, KEY_READ, &hk) == 0); RegCloseKey(hk);
+        CHECK(NtRenameKey(sk, NULL) == (NTSTATUS)0xC000000D);
+        NtClose(sk);
+        /* NtNotifyChangeKey: asynchronous, STATUS_PENDING, then the event */
+        HANDLE nev = CreateEventW(NULL, TRUE, FALSE, NULL); IOSB nio;
+        CHECK(NtNotifyChangeKey(nk, nev, NULL, NULL, &nio, REG_NOTIFY_CHANGE_LAST_SET, FALSE, NULL, 0, TRUE) == 0x103);
+        DWORD two = 2; RegSetValueExW(nk, L"Second", 0, REG_DWORD, (BYTE *)&two, 4);
+        CHECK(WaitForSingleObject(nev, 2000) == WAIT_OBJECT_0);
+        CHECK(NtNotifyChangeKey(nk, NULL, NULL, NULL, &nio, REG_NOTIFY_CHANGE_LAST_SET, FALSE, NULL, 0, TRUE) == (NTSTATUS)0xC000000D);
+        CloseHandle(nev);
+        /* NtQueryMultipleValueKey */
+        struct { USTR *name; ULONG len, off, type; } ent[2]; USTR n1, n2; us(&n1, L"Answer"); us(&n2, L"Second");
+        ent[0].name = &n1; ent[1].name = &n2;
+        BYTE mv[16]; ULONG ml = sizeof mv, mr = 0;
+        CHECK(NtQueryMultipleValueKey(nk, ent, 2, mv, &ml, &mr) == 0 && mr == 8 && ent[1].off == 4 && ent[1].type == REG_DWORD &&
+              *(DWORD *)mv == 0x12345678 && *(DWORD *)(mv + 4) == 2);
+        ml = 4;
+        CHECK(NtQueryMultipleValueKey(nk, ent, 2, mv, &ml, &mr) == (NTSTATUS)0xC0000023 && mr == 8);
+        /* NtSaveKey / NtRestoreKey through a file handle */
+        WCHAR tmpd[MAX_PATH], hf[MAX_PATH]; GetTempPathW(MAX_PATH, tmpd); GetTempFileNameW(tmpd, L"hiv", 0, hf);
+        HANDLE f = CreateFileW(hf, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(NtSaveKey(nk, f) == 0 && GetFileSize(f, NULL) > 20);
+        CHECK(NtSaveKey(nk, (HANDLE)0x1234) == (NTSTATUS)0xC0000008);
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest2", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL) == 0);
+        CHECK(NtRestoreKey(hk, f, 0) == 0);
+        DWORD got = 0, gl = 4;
+        CHECK(RegGetValueW(hk, NULL, L"Second", RRF_RT_REG_DWORD, NULL, &got, &gl) == 0 && got == 2);
+        CHECK(RegOpenKeyExW(hk, L"Renamed", 0, KEY_READ, &h2) == 0); RegCloseKey(h2);
+        RegCloseKey(hk);
+        CloseHandle(f);
+        /* NtLoadKey / NtUnloadKey: \Registry\Machine\<name> from a file */
+        WCHAR np[MAX_PATH + 8]; swprintf(np, MAX_PATH + 8, L"\\??\\%ls", hf);
+        USTR hn, fnu; us(&hn, L"\\Registry\\Machine\\TitaniaNtHive"); us(&fnu, np);
+        OA hoa = { sizeof hoa, NULL, &hn, 0x40 }, foa = { sizeof foa, NULL, &fnu, 0x40 };
+        CHECK(NtLoadKey(&hoa, &foa) == 0);
+        got = 0; gl = 4;
+        CHECK(RegGetValueW(HKEY_LOCAL_MACHINE, L"TitaniaNtHive", L"Second", RRF_RT_REG_DWORD, NULL, &got, &gl) == 0 && got == 2);
+        CHECK(NtLoadKey(&hoa, &foa) == (NTSTATUS)0xC0000035);   /* STATUS_OBJECT_NAME_COLLISION */
+        CHECK(NtUnloadKey(&hoa) == 0 && NtUnloadKey(&hoa) == (NTSTATUS)0xC0000034);
+        USTR dn; us(&dn, L"\\Registry\\User\\.Default"); OA doa = { sizeof doa, NULL, &dn, 0x40 };
+        CHECK(NtUnloadKey(&doa) == (NTSTATUS)0xC0000022);   /* STATUS_ACCESS_DENIED */
+        DeleteFileW(hf);
+        NtClose(nk);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest2"); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest2");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest");
+    }
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest");
     RtlFreeUnicodeString(&cu);
 
