@@ -244,6 +244,12 @@ tt_object *tt_shobj_attach(int fd)
     if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC) { munmap(p, PAGE_SIZE_); return NULL; }
     return wrap(fd, p, NULL);
 }
+/* the last handle closed (sync.cpp): give up the name's hold; the page stays mapped for the references left */
+void tt_shobj_unname(tt_object *o)
+{
+    tt_shobj *s = o->sh;
+    if (char *path = __atomic_exchange_n(&s->path, (char *)NULL, __ATOMIC_ACQ_REL)) { ns_release(s->fd, path); free(path); }
+}
 void tt_shobj_destroy(tt_object *o)
 {
     tt_shobj *s = o->sh;

@@ -494,6 +494,7 @@ typedef struct tt_object {
     int type;
     int refs;
     int handles;                              /* handle-table entries naming it (refs counts those too): the last close cancels I/O */
+    bool name_released;                       /* the last handle closed: the name is gone though references remain (sync.cpp) */
     char *name;
     /* per-object lock: guards the waitable state and the waiter list (tt_obj_lock; sync.cpp) */
     uint32_t lock;
@@ -545,6 +546,7 @@ void tt_shobj_notify(tt_object *o);           /* bump the shared futex: other pr
 bool tt_shobj_promote(tt_object *o);          /* under tt_obj_lock(o): move the state into a memfd page */
 tt_object *tt_shobj_attach(int fd);           /* an inherited object: map its page */
 void tt_shobj_destroy(tt_object *o);
+void tt_shobj_unname(tt_object *o);     /* the last handle closed: the name hold goes (the page stays) */
 /* named events/mutexes/semaphores: init holds the initial state; *existed tells ERROR_ALREADY_EXISTS */
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err);
 /* named pagefile-backed sections: returns an fd (size from the creator) or -1 with *err */

@@ -62,7 +62,7 @@ void tt_file_object_destroy(tt_object *o)
         free(o->u.find.dirpath); free(o->u.find.pattern);
     } else if (o->type == TT_OBJ_MAPPING) {
         extern void tt_named_section_release(int fd, const char *name);
-        if (o->u.mapping.fd >= 0 && o->name) tt_named_section_release(o->u.mapping.fd, o->name);   /* named sections only carry a name */
+        if (o->u.mapping.fd >= 0 && o->name && !o->name_released) tt_named_section_release(o->u.mapping.fd, o->name);   /* named sections only carry a name */
         if (o->u.mapping.fd >= 0) close(o->u.mapping.fd);
     }
 }

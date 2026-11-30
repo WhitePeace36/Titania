@@ -343,6 +343,52 @@ static void test_wait_all_close_race(void)
     }
 }
 
+/* bug: a name stayed in the namespace while references outlived the handles (a waiting thread, the timer
+ * thread firing it): Windows removes it when the last handle closes - OpenX fails with ERROR_FILE_NOT_FOUND
+ * and CreateX makes a new object */
+static DWORD WINAPI wait_half_second(void *p) { return WaitForSingleObject((HANDLE)p, 600); }
+static void test_name_ends_with_last_handle(void)
+{
+    for (int kind = 0; kind < 2; kind++) {
+        const WCHAR *nm = kind ? L"tt_lastclose_event" : L"tt_lastclose_timer";
+        HANDLE h = kind ? CreateEventW(NULL, TRUE, FALSE, nm) : CreateWaitableTimerW(NULL, TRUE, nm);
+        CHECK(h && GetLastError() == 0);
+        HANDLE w = CreateThread(NULL, 0, wait_half_second, h, 0, NULL);
+        Sleep(100);   /* it waits on the object now */
+        CHECK(CloseHandle(h));
+        SetLastError(0xdeadbeef);
+        HANDLE o = kind ? OpenEventW(EVENT_ALL_ACCESS, FALSE, nm) : OpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, nm);
+        CHECK(!o && GetLastError() == ERROR_FILE_NOT_FOUND);
+        if (o) CloseHandle(o);
+        HANDLE n = kind ? CreateEventW(NULL, TRUE, FALSE, nm) : CreateWaitableTimerW(NULL, TRUE, nm);
+        CHECK(n && GetLastError() == 0);   /* a new object, not the one the thread waits on */
+        if (kind) SetEvent(n);
+        else { LARGE_INTEGER due; due.QuadPart = -1; SetWaitableTimer(n, &due, 0, NULL, NULL, FALSE); }
+        CHECK(WaitForSingleObject(n, 1000) == WAIT_OBJECT_0);
+        DWORD r = 0;
+        CHECK(WaitForSingleObject(w, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(w, &r) && r == WAIT_TIMEOUT);
+        CloseHandle(w); CloseHandle(n);
+        o = kind ? OpenEventW(EVENT_ALL_ACCESS, FALSE, nm) : OpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, nm);
+        CHECK(!o && GetLastError() == ERROR_FILE_NOT_FOUND);
+    }
+    /* a named section whose view outlives the handle (it held no reference before either) */
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"tt_lastclose_map");
+    char *v = m ? MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(v != NULL);
+    HANDLE m2 = OpenFileMappingW(FILE_MAP_READ, FALSE, L"tt_lastclose_map");   /* two handles: still named after one closes */
+    CHECK(m2 != NULL);
+    CloseHandle(m);
+    HANDLE m3 = OpenFileMappingW(FILE_MAP_READ, FALSE, L"tt_lastclose_map");
+    CHECK(m3 != NULL); if (m3) CloseHandle(m3);
+    CloseHandle(m2);
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"tt_lastclose_map") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    if (v) { v[0] = 'x'; CHECK(v[0] == 'x'); UnmapViewOfFile(v); }
+    m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"tt_lastclose_map");
+    CHECK(m && GetLastError() == 0);
+    if (m) { char *v2 = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0); CHECK(v2 && v2[0] == 0); if (v2) UnmapViewOfFile(v2); CloseHandle(m); }
+}
+
 /* ------------------------------------------------------------------ SignalObjectAndWait */
 
 static HANDLE g_ready, g_pulse;
@@ -1139,6 +1185,7 @@ int main(int argc, char **argv)
     test_wait_multiple();
     test_wait_all_dup_semaphore();
     test_wait_all_close_race();
+    test_name_ends_with_last_handle();
     test_signal_and_wait();
     test_apcs();
     test_timers();

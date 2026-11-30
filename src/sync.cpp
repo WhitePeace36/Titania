@@ -47,7 +47,7 @@ tt_object *tt_object_new(int type)
         /* refs stays 0 until the rest is clear: a racing tt_handle_get never revives it early */
         memset((char *)o + offsetof(tt_object, name), 0, sizeof *o - offsetof(tt_object, name));
         o->type = type;
-        o->handles = 0;
+        o->handles = 0; o->name_released = false;
         __atomic_store_n(&o->refs, 1, __ATOMIC_RELEASE);
         return o;
     }
@@ -68,6 +68,16 @@ static void object_recycle(tt_object *o)
 }
 
 static void named_unregister(tt_object *o);
+/* Windows takes a name out of the namespace when the object's last handle closes, though references (a
+ * thread waiting on it, a mapped view, a timer firing) keep the object: OpenX then fails and CreateX makes
+ * a new object. Also the shared namespace hold (shobj.cpp) and a named section's hold. */
+static void name_last_close(tt_object *o)
+{
+    if (__atomic_exchange_n(&o->name_released, true, __ATOMIC_ACQ_REL)) return;
+    named_unregister(o);
+    if (o->sh) tt_shobj_unname(o);
+    if (o->type == TT_OBJ_MAPPING && o->u.mapping.fd >= 0) { extern void tt_named_section_release(int fd, const char *name); tt_named_section_release(o->u.mapping.fd, o->name); }
+}
 static void object_destroy(tt_object *o)
 {
     if (o->name) named_unregister(o);
@@ -144,6 +154,7 @@ bool tt_handle_close(HANDLE h)
     if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0) {
         if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET) tt_io_last_close(o);
         else if (o->type == TT_OBJ_IOCP) tt_iocp_last_close(o);
+        if (o->name) name_last_close(o);
     }
     tt_object_release(o);
     return true;
