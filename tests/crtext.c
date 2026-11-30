@@ -1242,6 +1242,57 @@ static void test_itoa(void)
     _set_invalid_parameter_handler(old_ip);
 }
 
+/* conversions and case (src/msvcrt.cpp, src/msvcrt_mbcs.cpp): bugs were NULL sources read through in
+ * mbstowcs/wcstombs/mbsrtowcs/wcsrtombs, *src always NULL after mbsrtowcs/wcsrtombs, wcstombs_s cutting a
+ * UTF-8 character, _strlwr writing to unchanged bytes (string literals), _strlwr_s ignoring its size,
+ * _mbbtype calling unprintable bytes single characters */
+static void test_conv_case(void)
+{
+    MBF(size_t, mbstowcs, (wchar_t *, const char *, size_t)); MBF(size_t, wcstombs, (char *, const wchar_t *, size_t));
+    MBF(size_t, mbsrtowcs, (wchar_t *, const char **, size_t, mbstate_t *)); MBF(size_t, wcsrtombs, (char *, const wchar_t **, size_t, mbstate_t *));
+    MBF(int, wcstombs_s, (size_t *, char *, size_t, const wchar_t *, size_t)); MBF(int, _wcstombs_s_l, (size_t *, char *, size_t, const wchar_t *, size_t, _locale_t));
+    MBF(int, _mbstowcs_s_l, (size_t *, wchar_t *, size_t, const char *, size_t, _locale_t));
+    MBF(char *, _strlwr, (char *)); MBF(char *, _strupr, (char *)); MBF(int, _strlwr_s, (char *, size_t)); MBF(int, _strupr_s, (char *, size_t));
+    MBF(int, _strupr_s_l, (char *, size_t, _locale_t)); MBF(char *, _strlwr_l, (char *, _locale_t)); MBF(int, _mbbtype, (unsigned char, int));
+    MBF(void *, _set_invalid_parameter_handler, (void *));
+    if (!mbstowcs || !wcstombs || !mbsrtowcs || !wcsrtombs || !wcstombs_s || !_wcstombs_s_l || !_mbstowcs_s_l || !_strlwr || !_strupr || !_strlwr_s ||
+        !_strupr_s || !_strupr_s_l || !_strlwr_l || !_mbbtype || !_set_invalid_parameter_handler) return;
+    void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
+    wchar_t w[8]; char a[16]; size_t r = 0;
+    ip_calls = 0; errno = 0;
+    CHECK(mbstowcs(w, NULL, 4) == (size_t)-1 && errno == EINVAL && ip_calls == 1);
+    errno = 0;
+    CHECK(wcstombs(a, NULL, 4) == (size_t)-1 && errno == EINVAL && mbsrtowcs(w, NULL, 4, NULL) == (size_t)-1 && wcsrtombs(a, NULL, 4, NULL) == (size_t)-1 && ip_calls == 4);
+    const char *src = "h\xC3\xA9llo", *p = src;
+    CHECK(mbsrtowcs(NULL, &p, 0, NULL) == 5 && p == src);
+    CHECK(mbsrtowcs(w, &p, 2, NULL) == 2 && w[0] == 'h' && w[1] == 0xE9 && p == src + 3);   /* stopped: *src past what was converted */
+    CHECK(mbsrtowcs(w, &p, 8, NULL) == 3 && p == NULL && !wcscmp(w, L"llo"));               /* finished: NULL */
+    const wchar_t *ws = L"\x20AC" L"ab", *wp = ws;
+    CHECK(wcsrtombs(a, &wp, 2, NULL) == 0 && wp == ws);                                    /* the euro's 3 bytes do not fit */
+    CHECK(wcsrtombs(a, &wp, 4, NULL) == 4 && wp == ws + 2 && !memcmp(a, "\xE2\x82\xAC" "a", 4));
+    CHECK(wcsrtombs(a, &wp, 16, NULL) == 1 && wp == NULL && !strcmp(a, "b"));
+    wp = ws;
+    CHECK(wcsrtombs(NULL, &wp, 0, NULL) == 5 && wp == ws);
+    CHECK(wcstombs_s(&r, a, 3, L"\x20AC", _TRUNCATE) == STRUNCATE && r == 1 && a[0] == 0);  /* bug: half a character */
+    CHECK(wcstombs_s(&r, a, sizeof a, L"a\x20AC", 2) == 0 && r == 2 && !strcmp(a, "a"));    /* count cuts the euro: it goes */
+    CHECK(_wcstombs_s_l(&r, a, sizeof a, L"xy", _TRUNCATE, NULL) == 0 && r == 3 && !strcmp(a, "xy"));
+    CHECK(_mbstowcs_s_l(&r, w, 8, "xy", _TRUNCATE, NULL) == 0 && r == 3 && !wcscmp(w, L"xy") && _mbstowcs_s_l(&r, w, 8, NULL, 1, NULL) == EINVAL);
+    /* case: only the bytes that change are written (a literal passes), ASCII only */
+    CHECK(!strcmp(_strlwr((char *)"already lower"), "already lower") && !strcmp(_strupr((char *)"ALREADY UPPER 1"), "ALREADY UPPER 1"));
+    strcpy(a, "MiXed\xC3\x89");
+    CHECK(!strcmp(_strlwr(a), "mixed\xC3\x89") && !strcmp(_strupr(a), "MIXED\xC3\x89") && _strlwr(NULL) == NULL);
+    errno = 0;
+    CHECK(_strlwr_s(NULL, 4) == EINVAL && errno == EINVAL && _strlwr_s(a, 0) == EINVAL && a[0] == 'M');
+    strcpy(a, "GoRrIsTeR");
+    CHECK(_strlwr_s(a, 5) == EINVAL && !memcmp(a, "\0oRrIsTeR", 10));                     /* unterminated within the size: emptied */
+    strcpy(a, "GoRrIsTeR");
+    CHECK(_strlwr_s(a, 10) == 0 && !strcmp(a, "gorrister") && _strupr_s(a, 10) == 0 && !strcmp(a, "GORRISTER") && _strupr_s_l(a, 10, NULL) == 0);
+    CHECK(!strcmp(_strlwr_l(a, NULL), "gorrister"));
+    /* _mbbtype on the UTF-8 page: bytes the locale does not print are illegal */
+    CHECK(_mbbtype('a', 0) == 0 && _mbbtype(0xE9, 0) == -1 && _mbbtype(0x1F, 0) == -1 && _mbbtype('a', 1) == -1);
+    _set_invalid_parameter_handler(old_ip);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -1501,6 +1552,7 @@ int main(int argc, char **argv)
     test_secure_copy();
     test_strtod_split();
     test_itoa();
+    test_conv_case();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }

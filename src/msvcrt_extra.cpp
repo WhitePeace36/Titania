@@ -466,6 +466,7 @@ static CDECL int tt_mbstowcs_s(size_t *ret, WCHAR *dst, size_t n, const char *sr
     if (ret) *ret = out + 1;
     return out < (size_t)need ? STRUNCATE_ : 0;
 }
+static CDECL int tt__mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count, void *loc) { (void)loc; return tt_mbstowcs_s(ret, dst, n, src, count); }
 /* multibyte strings: UTF-8 characters (not a DBCS code page) */
 static CDECL size_t tt__mbstrlen(const char *s)
 {
@@ -543,7 +544,7 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_X(_wstrdate_s), TT_X(_wstrtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
     TT_X(_ultow), TT_X(_ultow_s), TT_X(_i64tow), TT_X(_i64tow_s), TT_X(_itoa), TT_X(_itoa_s), TT_X(_ltoa), TT_X(_ltoa_s), TT_X(_ultoa), TT_X(_ultoa_s),
     TT_X(_i64toa), TT_X(_i64toa_s), TT_X(_ui64toa), TT_X(_ui64toa_s),
-    TT_X(_wcsrev), TT_X(_wcserror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen),
+    TT_X(_wcsrev), TT_X(_wcserror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstowcs_s_l), TT_X(_mbstrlen),
     TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
    
     { "_adjust_fdiv", (void *)&adjust_fdiv })

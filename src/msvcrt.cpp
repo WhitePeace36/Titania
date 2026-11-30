@@ -530,9 +530,32 @@ static CDECL size_t tt_strcspn(const char *s, const char *a) { return strcspn(s,
 static CDECL char *tt_strtok(char *s, const char *d) { static __thread char *save; return strtok_r(s, d, &save); }
 static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { return strtok_r(s, d, ctx); }
 static CDECL char *tt__strdup(const char *s) { return s ? strdup(s) : NULL; }
-static CDECL char *tt__strlwr(char *s) { for (char *p = s; *p; p++) *p = (char)tolower((unsigned char)*p); return s; }
-static CDECL char *tt__strupr(char *s) { for (char *p = s; *p; p++) *p = (char)toupper((unsigned char)*p); return s; }
-static CDECL int tt__strlwr_s(char *s, size_t n) { (void)n; tt__strlwr(s); return 0; }
+/* _strlwr/_strupr: ASCII letters (the "C" locale; Titania's narrow strings are UTF-8, whose other bytes
+ * keep their case), and only the bytes that change are written: a string literal that is already in
+ * the case passes. The _s forms refuse a missing or unterminated buffer (EINVAL; unterminated empties
+ * it). (bugs: every byte was written, and _strlwr_s read through NULL and ignored the size) */
+static void ascii_case(char *s, size_t n, bool upper)
+{
+    for (size_t i = 0; i < n && s[i]; i++) {
+        char c = s[i];
+        if (upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) s[i] = (char)(c ^ 0x20);
+    }
+}
+static CDECL char *tt__strlwr(char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } ascii_case(s, (size_t)-1, false); return s; }
+static CDECL char *tt__strupr(char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } ascii_case(s, (size_t)-1, true); return s; }
+static int str_case_s(char *s, size_t n, bool upper)
+{
+    if (!s || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (strnlen(s, n) == n) { s[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    ascii_case(s, n, upper);
+    return 0;
+}
+static CDECL int tt__strlwr_s(char *s, size_t n) { return str_case_s(s, n, false); }
+static CDECL int tt__strupr_s(char *s, size_t n) { return str_case_s(s, n, true); }
+static CDECL int tt__strlwr_s_l(char *s, size_t n, void *l) { (void)l; return str_case_s(s, n, false); }
+static CDECL int tt__strupr_s_l(char *s, size_t n, void *l) { (void)l; return str_case_s(s, n, true); }
+static CDECL char *tt__strlwr_l(char *s, void *l) { (void)l; return tt__strlwr(s); }
+static CDECL char *tt__strupr_l(char *s, void *l) { (void)l; return tt__strupr(s); }
 static CDECL char *tt__strrev(char *s) { size_t n = strlen(s); for (size_t i = 0; i < n / 2; i++) { char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t; } return s; }
 static CDECL char *tt_strerror(int e) { return strerror(e); }
 static CDECL int tt_strerror_s(char *b, size_t n, int e) { snprintf(b, n, "%s", strerror(e)); return 0; }
@@ -834,8 +857,9 @@ WIDE_CONV(tt_wcstoul, ULONG, tt_strtoul)
 WIDE_CONV(tt__wcstoi64, int64_t, strtoll)
 static CDECL int tt__wtoi(const WCHAR *s) { return (int)tt_wcstol(s, NULL, 10); }
 static CDECL LONG tt__wtol(const WCHAR *s) { return tt_wcstol(s, NULL, 10); }
-static CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n) { int l = tt_utf16_to_utf8(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; char *t = tt_w2u(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c); free(t); return (size_t)l < n ? (size_t)l : n; }
-static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n) { int l = tt_utf8_to_utf16(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; WCHAR *t = tt_u2w(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c * 2); free(t); return (size_t)l < n ? (size_t)l : n; }
+/* no source: the invalid-parameter handler, EINVAL, -1 (bug: it was read through) */
+static CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; } int l = tt_utf16_to_utf8(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; char *t = tt_w2u(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c); free(t); return (size_t)l < n ? (size_t)l : n; }
+static CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; } int l = tt_utf8_to_utf16(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; WCHAR *t = tt_u2w(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c * 2); free(t); return (size_t)l < n ? (size_t)l : n; }
 static CDECL int tt_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) *d = 0; return 0; } WCHAR w[2]; int k = 1; unsigned char c = (unsigned char)*s; if (c >= 0xC0) k = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2; if ((size_t)k > n) return -1; tt_utf8_to_utf16(s, k, w, 2); if (d) *d = w[0]; return k; }
 static CDECL int tt_wctomb(char *d, WCHAR c) { if (!d) return 0; return tt_utf16_to_utf8(&c, 1, d, 4); }
 static CDECL size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { (void)st; int r = tt_mbtowc(d, s, n); return r < 0 ? (size_t)-2 : (size_t)r; }
@@ -848,8 +872,57 @@ static CDECL int tt__mblen_l(const char *s, size_t n, void *loc) { (void)loc; re
 static CDECL size_t tt__mbstowcs_l(WCHAR *d, const char *s, size_t n, void *loc) { (void)loc; return tt_mbstowcs(d, s, n); }
 static CDECL size_t tt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { (void)loc; return tt_wcstombs(d, s, n); }
 static CDECL int tt__wctomb_l(char *d, WCHAR c, void *loc) { (void)loc; return tt_wctomb(d, c); }
-static CDECL size_t tt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { (void)st; size_t r = tt_mbstowcs(d, *s, n); if (d) *s = NULL; return r; }
-static CDECL size_t tt_wcsrtombs(char *d, const WCHAR **s, size_t n, void *st) { (void)st; size_t r = tt_wcstombs(d, *s, n); if (d) *s = NULL; return r; }
+/* mbsrtowcs/wcsrtombs (UTF-8): with a destination, as many whole characters as fit; *s then points
+ * at the first one not converted, or is NULL once the terminator was stored. No source is an invalid
+ * parameter (EINVAL, -1). (bug: *s was always set to NULL, and a NULL s was dereferenced) */
+static size_t utf8_seq_len(const char *p)
+{
+    unsigned char c = (unsigned char)*p;
+    size_t l = c < 0x80 ? 1 : c >= 0xF0 && c < 0xF8 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 1;
+    for (size_t i = 1; i < l; i++) if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;   /* cut short: one byte */
+    return l;
+}
+static CDECL size_t tt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st)
+{
+    (void)st;
+    if (!s || !*s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    if (!d) return tt_mbstowcs(nullptr, *s, 0);
+    const char *p = *s;
+    size_t k = 0;
+    while (k < n) {
+        if (!*p) { d[k] = 0; *s = nullptr; return k; }
+        size_t l = utf8_seq_len(p);
+        WCHAR w[2];
+        int m = tt_utf8_to_utf16(p, (int)l, w, 2);
+        if (m <= 0) m = 1, w[0] = 0xFFFD;
+        if (k + (size_t)m > n) break;
+        for (int i = 0; i < m; i++) d[k++] = w[i];
+        p += l;
+    }
+    *s = p;
+    return k;
+}
+static CDECL size_t tt_wcsrtombs(char *d, const WCHAR **s, size_t n, void *st)
+{
+    (void)st;
+    if (!s || !*s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    if (!d) return tt_wcstombs(nullptr, *s, 0);
+    const WCHAR *p = *s;
+    size_t k = 0;
+    while (k < n) {
+        if (!*p) { d[k] = 0; *s = nullptr; return k; }
+        int l = (p[0] >= 0xD800 && p[0] < 0xDC00 && p[1] >= 0xDC00 && p[1] < 0xE000) ? 2 : 1;
+        char b[8];
+        int m = tt_utf16_to_utf8(p, l, b, sizeof b);
+        if (m <= 0) break;
+        if (k + (size_t)m > n) break;
+        memcpy(d + k, b, (size_t)m);
+        k += (size_t)m;
+        p += l;
+    }
+    *s = p;
+    return k;
+}
 static CDECL WCHAR tt_btowc(int c) { return (WCHAR)(c & 0x7F) == c ? (WCHAR)c : 0xFFFF; }
 static CDECL int tt_wctob(WCHAR c) { return c < 0x80 ? c : -1; }
 
@@ -1090,13 +1163,19 @@ static CDECL int tt_wcstombs_s(size_t *conv, char *d, size_t dn, const WCHAR *s,
 {
     if (!s) { if (conv) *conv = 0; return d && dn ? (d[0] = 0, EINVAL) : EINVAL; }
     std::string u; { char *t = tt_w2u(s, -1); u = t ? t : ""; free(t); }
-    if (n != (size_t)-1 && u.size() > n) u.resize(n);   /* _TRUNCATE-like: at most n bytes */
+    /* at most n bytes, whole characters only (bug: a UTF-8 sequence could be cut in half) */
+    auto whole = [&](size_t k) { while (k && k < u.size() && ((unsigned char)u[k] & 0xC0) == 0x80) k--; return k; };
+    if (n != (size_t)-1 && u.size() > n) u.resize(whole(n));
     if (!d) { if (conv) *conv = u.size() + 1; return 0; }
-    if (u.size() + 1 > dn) { if (n == (size_t)-1) { memcpy(d, u.data(), dn - 1); d[dn - 1] = 0; if (conv) *conv = dn; return 80 /* STRUNCATE */; } d[0] = 0; return ERANGE; }
+    if (u.size() + 1 > dn) {
+        if (n == (size_t)-1) { size_t k = whole(dn - 1); memcpy(d, u.data(), k); d[k] = 0; if (conv) *conv = k + 1; return 80 /* STRUNCATE */; }
+        d[0] = 0; return ERANGE;
+    }
     memcpy(d, u.c_str(), u.size() + 1);
     if (conv) *conv = u.size() + 1;
     return 0;
 }
+static CDECL int tt__wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t n, void *loc) { (void)loc; return tt_wcstombs_s(conv, d, dn, s, n); }
 
 /* asctime: "Thu Jan 01 00:00:00 1970\n" (26 bytes with the NUL). The fields are validated (tm_wday
  * 0-6, a day that exists in the month, years from 1900); tm_yday is not looked at. Years past 9999
@@ -1273,7 +1352,7 @@ TT_EXPORTS("msvcrt", crt,
     { "_malloc_crt", (void *)tt_malloc }, TT_X(_calloc_crt), TT_X(_encoded_null), TT_X(__clean_type_info_names_internal),
     { TT_64 ? "?_type_info_dtor_internal_method@type_info@@QEAAXXZ" : "?_type_info_dtor_internal_method@type_info@@QAEXXZ", (void *)tt_type_info_dtor_internal },
     TT_X(__CppXcptFilter), TT_X(__crtUnhandledException), TT_X(__crtTerminateProcess), TT_X(__crtCaptureCurrentContext),
-    { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 },
+    { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook), TT_X(__strncnt), TT_X(_wrmdir), TT_X(wcsncat_s), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), TT_X(_wcstombs_s_l), { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 },
     TT_X(remove), TT_X(_wremove), TT_X(_unlink), TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_chdir), TT_X(_getcwd),
     TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64),
     TT_X(_errno), TT_X(_get_errno), TT_X(_set_errno), TT_X(__doserrno), TT_X(_lock), TT_X(_unlock),
@@ -1304,7 +1383,7 @@ TT_EXPORTS("msvcrt", crt,
     { "stricmp", (void *)tt__stricmp }, { "strcasecmp", (void *)tt__stricmp }, { "strncasecmp", (void *)tt__strnicmp },
     TT_X(strcpy), TT_X(strncpy), TT_X(strcat), TT_X(strncat), TT_X(strcpy_s), TT_X(strcat_s), TT_X(strncpy_s), TT_X(strncat_s),
     TT_X(strchr), TT_X(strrchr), TT_X(strstr), TT_X(strpbrk), TT_X(strspn), TT_X(strcspn), TT_X(strtok), TT_X(strtok_s), TT_X(_strdup),
-    { "strdup", (void *)tt__strdup }, TT_X(_strlwr), TT_X(_strupr), TT_X(_strlwr_s), TT_X(_strrev), TT_X(strerror), TT_X(strerror_s),
+    { "strdup", (void *)tt__strdup }, TT_X(_strlwr), TT_X(_strupr), TT_X(_strlwr_s), TT_X(_strupr_s), TT_X(_strlwr_s_l), TT_X(_strupr_s_l), TT_X(_strlwr_l), TT_X(_strupr_l), TT_X(_strrev), TT_X(strerror), TT_X(strerror_s),
     TT_X(tolower), TT_X(toupper), TT_X(_tolower), TT_X(_toupper), TT_X(isalpha), TT_X(isdigit), TT_X(isalnum), TT_X(isspace), TT_X(isupper),
     TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank), TT_X(_isctype),
     { "_pctype", (void *)&ctype_ptr },

@@ -127,10 +127,16 @@ static CDECL int tt__ismbstrail(const unsigned char *str, const unsigned char *c
 }
 static CDECL int tt__ismbslead_l(const unsigned char *s, const unsigned char *c, void *) { return tt__ismbslead(s, c); }
 static CDECL int tt__ismbstrail_l(const unsigned char *s, const unsigned char *c, void *) { return tt__ismbstrail(s, c); }
+/* _mbbtype: after a lead byte (type 1) a trail byte or illegal; else a lead byte, a single character
+ * when the locale's isprint says printable, or illegal (bug: every byte from 0x20 but 0x7f was a
+ * single character, also the ones the locale does not print) */
 static CDECL int tt__mbbtype(unsigned char c, int type)
 {
     if (type == 1) return trail(c) ? MBC_TRAIL : MBC_ILLEGAL;
-    return lead(c) ? MBC_LEAD : (c >= 0x20 && c != 0x7f) ? MBC_SINGLE : MBC_ILLEGAL;
+    if (lead(c)) return MBC_LEAD;
+    static int (CDECL *crt_isprint)(int);
+    if (!crt_isprint) crt_isprint = (int (CDECL *)(int))tt_builtin_lookup("msvcrt", "isprint");
+    return crt_isprint(c) ? MBC_SINGLE : MBC_ILLEGAL;
 }
 static CDECL int tt__mbbtype_l(unsigned char c, int type, void *) { return tt__mbbtype(c, type); }
 /* _mbsbtype: the type of the byte at str[n], scanning from the start */
