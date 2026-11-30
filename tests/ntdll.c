@@ -143,6 +143,20 @@ int main(void)
     BYTE oti[256];
     CHECK(NtQueryObject(ev, 2 /* ObjectTypeInformation */, oti, sizeof oti, NULL) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Event", 5));
     NtClose(ev);
+    /* bug: looking up the GetCurrentThread() pseudo handle as another object type (a file here) took a
+     * reference on the thread object and returned NULL without dropping it: every such failing call
+     * leaked a reference (ObjectBasicInformation.PointerCount grew), so the thread object was never freed */
+    {
+        HANDLE th = NULL; ULONG obi0[14], obi1[14];
+        CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &th, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CHECK(NtQueryObject(th, 0, obi0, sizeof obi0, NULL) == 0);
+        for (int i = 0; i < 50; i++) {
+            SetLastError(0);
+            CHECK(GetFileType(GetCurrentThread()) == FILE_TYPE_UNKNOWN && GetLastError() == ERROR_INVALID_HANDLE);
+        }
+        CHECK(NtQueryObject(th, 0, obi1, sizeof obi1, NULL) == 0 && obi1[3] == obi0[3]);
+        CloseHandle(th);
+    }
     /* granted access of file handles: what they were opened for (ObjectBasicInformation.GrantedAccess) */
     {
         WCHAR tmp[MAX_PATH], fn[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"acc", 0, fn);

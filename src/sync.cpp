@@ -108,8 +108,9 @@ tt_object *tt_handle_get(HANDLE h, int type)
     uintptr_t v = (uintptr_t)h;
     if (h == (HANDLE)(LONG_PTR)-2) {   /* current thread pseudo handle */
         tt_object *o = tt_current()->handle_obj;
-        if (o) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-        return (!type || type == TT_OBJ_THREAD) ? o : NULL;
+        if (!o || (type && type != TT_OBJ_THREAD)) return NULL;   /* no reference taken for a mismatch */
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        return o;
     }
     if (v & 3 || v / 4 >= MAX_HANDLES) return NULL;
     /* lock-free: every wait, signal and I/O call looks a handle up, from every thread */
