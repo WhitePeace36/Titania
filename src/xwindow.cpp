@@ -173,10 +173,10 @@ ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms)
     return r > 0 ? r : -1;
 }
 
-uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t *out, bool *scanout)
+uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t *out, uint32_t *nscan)
 {
     uint32_t count = f->count < TT_XP_MAX_FORMATS ? f->count : TT_XP_MAX_FORMATS, k = 0, ks = 0;
-    if (scanout) *scanout = false;
+    if (nscan) *nscan = 0;
     if (!count) { for (uint32_t i = 0; i < n; i++) out[i] = ours[i]; return n; }   /* no dmabuf list: the device's choice */
     /* in the owner's order of preference; the scan-out ones are gathered at the front */
     for (uint32_t i = 0; i < count; i++) {
@@ -188,8 +188,20 @@ uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uin
         if (f->f[i].flags & XPF_SCANOUT) { for (uint32_t j = k; j > ks; j--) out[j] = out[j - 1]; out[ks++] = f->f[i].modifier; k++; }
         else out[k++] = f->f[i].modifier;
     }
-    if (ks) { if (scanout) *scanout = true; return ks; }
+    if (nscan) *nscan = ks;
     return k;
+}
+
+bool tt_xp_suboptimal(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t modifier, bool scanout_refused)
+{
+    if (!f->count || !n) return false;
+    std::vector<uint64_t> m(n);
+    uint32_t ks = 0, k = tt_xp_pick_modifiers(f, format, ours, n, m.data(), &ks);
+    if (!k) return false;   /* nothing a new swapchain could be made with: this one is the best there is */
+    bool listed = false, scan = false;
+    for (uint32_t i = 0; i < k && !listed; i++) if (m[i] == modifier) { listed = true; scan = i < ks; }
+    if (!listed) return true;                    /* the compositor does not take this modifier any more */
+    return ks && !scan && !scanout_refused;      /* it could scan out other modifiers the device has */
 }
 
 bool tt_xp_explicit_sync(void)
@@ -242,8 +254,14 @@ struct channel {
     struct wp_linux_drm_syncobj_timeline_v1 *acquire;   /* explicit sync: the presenter's rendering */
     uint64_t formats_key, formats_checked;   /* the list XP_FORMATS had; when it was last compared (ms) */
     latency to_commit, to_screen; uint64_t discarded, sync_frames;
-    bool suboptimal;                         /* XP_SUBOPTIMAL was said */
+    bool offered;                            /* XP_FORMATS offered explicit sync */
+    uint64_t modifier; uint32_t resent;      /* the images' modifier; how often the list was sent again */
+    /* a frame that cannot be committed while a presenter of this process has the content surface:
+     * it goes back when a frame's time has passed, so its presenter is still paced */
+    frame parked; bool has_parked;
 };
+/* every channel there ever was (they are never freed); under tt_wl_lock */
+std::vector<channel *> channels;
 uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
 /* the compositor gave a buffer back (Wayland event thread) */
@@ -271,35 +289,52 @@ void frame_shown(void *data, int64_t ns)
     tt_wl_unlock();
     delete s;
 }
-/* under tt_wl_lock */
-void show(channel *c, const frame &f)
+void unpark(channel *c) { if (c->has_parked) { c->has_parked = false; release_now(c->sock, c->parked); } }
+/* under tt_wl_lock; true: the frame is in flight (committed, or parked for a frame's time) */
+bool show(channel *c, const frame &f)
 {
-    if (c->closed) return;
+    if (c->closed) return false;
     tt_window *w = tt_window_get(c->hwnd);
     remote_buf *b = find(c, f.id);
+    unpark(c);
     c->in_flight = false;
-    if (!w || !b || !b->buf) { release_now(c->sock, f); return; }
+    if (!w || !b || !b->buf) { release_now(c->sock, f); return false; }
+    /* A presenter of this process (Vulkan WSI, EGL) has the content surface and, with
+     * linux-drm-syncobj-v1, the surface's one syncobj object: a commit of ours without points would be
+     * the protocol error no_acquire_point and cost this process its compositor connection, and with
+     * points we would need that object. Nothing of another process is committed meanwhile. Sending
+     * such frames back at once (as happened to explicitly synchronised ones when a presenter appeared
+     * under a running swapchain) left their presenter spinning; they are held for a frame's time. */
+    if (tt_wl_remote_blocked(w)) {
+        c->parked = f; c->has_parked = true;
+        c->in_flight = true; c->flight_since = now_ms();
+        return true;
+    }
     /* a point goes with the timelines and the timelines with a point: anything else is a presenter's
      * mistake, and committing it would be a protocol error (or a frame shown before it is rendered) */
     bool sync = f.point != 0;
-    if (sync != (b->release != NULL) || (sync && !c->acquire)) { release_now(c->sock, f); return; }
+    if (sync != (b->release != NULL) || (sync && !c->acquire)) { release_now(c->sock, f); return false; }
     tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
     bool timed = f.stamp != 0;   /* TITANIA_XP_STATS in the presenter */
     shown_frame *sf = timed ? new shown_frame{ c, f.stamp } : NULL;   /* frame_shown's, once the buffer is committed */
     if (timed) { wf.shown = frame_shown; wf.shown_data = sf; }
     c->generation++;
-    if (!tt_wl_present_buffer(w, b->buf, b->w, b->h, frame_done, (void *)c, &wf)) { delete sf; release_now(c->sock, f); return; }   /* not on screen */
+    if (!tt_wl_present_buffer(w, b->buf, b->w, b->h, frame_done, (void *)c, &wf)) { delete sf; release_now(c->sock, f); return false; }   /* not on screen */
     if (timed) { uint64_t t = now_ns(); if (t >= f.stamp) c->to_commit.add(t - f.stamp); if (sync) c->sync_frames++; }
     c->in_flight = true; c->flight_since = now_ms();
     tt_milestone(TT_MS_FRAME_REMOTE, "frame (another process)");
     if (sync) tt_milestone(TT_MS_FRAME_REMOTE_SYNC, "frame (another process, explicit sync)");
+    return true;
 }
 void advance(channel *c)
 {
+    unpark(c);
     c->in_flight = false;
-    if (c->closed || c->queue.empty()) return;
-    frame f = c->queue.front(); c->queue.pop_front();
-    show(c, f);
+    /* a frame that goes straight back does not leave the ones queued behind it waiting */
+    while (!c->closed && !c->queue.empty()) {
+        frame f = c->queue.front(); c->queue.pop_front();
+        if (show(c, f)) break;
+    }
 }
 /* the compositor wants the next frame (Wayland event thread, under tt_wl_lock); the channel
  * struct is never freed, so a late callback is harmless */
@@ -331,37 +366,46 @@ void *channel_thread(void *arg)
     pthread_setname_np(pthread_self(), "tt-xpresent");
     static tt_xp_formats f;   /* only filled here, under the lock */
     static pthread_mutex_t fl = PTHREAD_MUTEX_INITIALIZER;
-    {
+    auto send_formats = [&](const std::vector<tt_dmabuf_fmt> &v, bool sync) {
         tt::ScopedLock l(fl);
-        std::vector<tt_dmabuf_fmt> v;
-        c->formats_key = tt_wl_dmabuf_window_formats(tt_window_get(c->hwnd), &v, true);
-        c->formats_checked = now_ms();
         memset(&f, 0, sizeof f);
         f.op = XP_FORMATS;
-        if (tt_xp_explicit_sync() && tt_wl_syncobj_usable(tt_window_get(c->hwnd))) f.flags |= XPF_SYNCOBJ;
+        if (sync) f.flags |= XPF_SYNCOBJ;
         for (auto &p : v) if (f.count < TT_XP_MAX_FORMATS) f.f[f.count++] = p;
         tt_xp_send(c->sock, &f, offsetof(tt_xp_formats, f) + f.count * sizeof f.f[0], -1);
+    };
+    {
+        std::vector<tt_dmabuf_fmt> v;   /* the compositor's first answer may take a moment: not under the lock all channels share */
+        c->formats_key = tt_wl_dmabuf_window_formats(tt_window_get(c->hwnd), &v, true);
+        c->formats_checked = now_ms();
+        tt_wl_lock();   /* with the registration: a presenter of our own that appears from now on tells this channel */
+        c->offered = tt_xp_explicit_sync() && tt_wl_syncobj_usable(tt_window_get(c->hwnd));
+        channels.push_back(c);
+        tt_wl_unlock();
+        send_formats(v, c->offered);
     }
     TT_TRACE("window %p: another process presents into it\n", c->hwnd);
     for (;;) {
-        /* another list of formats now (fullscreen, another output): a new swapchain would do better */
-        if (!c->suboptimal && now_ms() - c->formats_checked >= 250) {
+        /* another list of formats now (fullscreen, another output, a tranche more or less): the
+         * presenter gets it and knows whether a new swapchain would be allocated better */
+        if (now_ms() - c->formats_checked >= 250) {
             std::vector<tt_dmabuf_fmt> v;
             c->formats_checked = now_ms();
             uint64_t key = tt_wl_dmabuf_window_formats(tt_window_get(c->hwnd), &v, false);
             if (key && key != c->formats_key) {
-                tt_xp_msg m = {}; m.op = XP_SUBOPTIMAL;
-                send(c->sock, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL);
-                c->suboptimal = true;
+                c->formats_key = key;
+                send_formats(v, c->offered);
+                tt_wl_lock(); c->resent++; tt_wl_unlock();
                 TT_TRACE("window %p: the dmabuf formats for another process's frames changed\n", c->hwnd);
             }
         }
+        /* a frame callback that does not come (window hidden), or a parked frame: move on after 100 ms */
+        tt_wl_lock();
+        if (c->in_flight && now_ms() - c->flight_since > 100) advance(c);
+        tt_wl_unlock();
         tt_xp_msg m; int fd;
         ssize_t n = tt_xp_recv(c->sock, &m, sizeof m, &fd, 50);
-        if (n == 0) {   /* a frame callback that does not come (window hidden): move on after 100 ms */
-            tt_wl_lock();
-            if (c->in_flight && now_ms() - c->flight_since > 100) advance(c);
-            tt_wl_unlock();
+        if (n == 0) {
             if (!tt_window_get(c->hwnd)) break;
             continue;
         }
@@ -372,7 +416,7 @@ void *channel_thread(void *arg)
             remote_buf *b = new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c->sock, true, NULL };
             if (fd >= 0) b->buf = tt_wl_dmabuf_create(fd, (int)m.w, (int)m.h, m.format, m.modifier, m.offset, m.stride, buffer_released, b);
             if (fd >= 0) close(fd);
-            tt_wl_lock(); c->bufs.push_back(b); tt_wl_unlock();
+            tt_wl_lock(); c->bufs.push_back(b); c->modifier = m.modifier; tt_wl_unlock();
             break;
         }
         case XP_TIMELINE: {   /* a DRM syncobj: the swapchain's acquire timeline or one image's release timeline */
@@ -408,7 +452,7 @@ void *channel_thread(void *arg)
                (unsigned long long)c->to_commit.n, (unsigned long long)c->sync_frames, c->to_commit.sum / 1e6 / c->to_commit.n, c->to_commit.min / 1e6, c->to_commit.max / 1e6,
                (unsigned long long)c->to_screen.n, c->to_screen.n ? c->to_screen.sum / 1e6 / c->to_screen.n : 0.0, c->to_screen.min / 1e6, c->to_screen.max / 1e6,
                (unsigned long long)c->discarded);
-    c->closed = true; c->queue.clear();
+    c->closed = true; c->queue.clear(); c->has_parked = false;
     for (remote_buf *b : c->bufs) if (b->alive) drop(b);
     tt_wl_syncobj_timeline_destroy(c->acquire);
     c->acquire = NULL;
@@ -419,9 +463,32 @@ void *channel_thread(void *arg)
 }
 }
 
+/* wayland.cpp, under tt_wl_lock: a presenter of this process (Vulkan surface, EGL) took the window's
+ * content surface (`there`), or the last one left it. The swapchains of other processes that this
+ * changes something for are told to be made anew: those with explicit sync now have frames that can
+ * never be committed (the new swapchain is not offered it), and those that were not offered it
+ * because of the presenter could have it now. */
+void tt_xwin_local_presenter(HWND hwnd, bool there)
+{
+    for (channel *c : channels) {
+        if (c->closed || c->hwnd != hwnd) continue;
+        if (there ? !c->offered : (c->offered || !tt_xp_explicit_sync())) continue;
+        tt_xp_msg m = {}; m.op = XP_SUBOPTIMAL;
+        send(c->sock, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
+}
+bool tt_xp_owner_info(HWND hwnd, uint64_t out[3])
+{
+    bool found = false;
+    tt_wl_lock();
+    for (channel *c : channels) if (c->hwnd == hwnd) { out[0] = c->modifier; out[1] = c->resent; out[2] = c->acquire ? 1 : 0; found = true; }   /* the newest */
+    tt_wl_unlock();
+    return found;
+}
+
 bool tt_xwin_serve_present(int sock, uint32_t hwnd)
 {
-    channel *c = new channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false };
+    channel *c = new channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false };
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
     bool ok = pthread_create(&t, &at, channel_thread, c) == 0;

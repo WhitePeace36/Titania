@@ -368,8 +368,8 @@ remote_test() {
 remote_tests() {
     rs=any; rn="unknown"
     if command -v wayland-info >/dev/null; then
-        if wayland-info 2>/dev/null | grep -q wp_linux_drm_syncobj_manager_v1; then rs=sync; rn="explicit sync"; else rs=nosync; rn="no linux-drm-syncobj: implicit sync"; fi
-    fi
+        if wayland-info 2>/dev/null | grep -q wp_linux_drm_syncobj_manager_v1; then rs=sync; rn="explicit sync"; sync_tested=1; else rs=nosync; rn="no linux-drm-syncobj: implicit sync"; fi
+    else skip "remote swapchains: whether the frames are explicitly synchronised is NOT checked" "no wayland-info(1) to ask the compositor for linux-drm-syncobj-v1"; fi
     remote_test "vkclear into another process's window (dmabufs to the owner, frame-callback FIFO; $rn)" "" $rs
     remote_test "remote swapchain: every image acquired at once, one more is NOT_READY / TIMEOUT" hold $rs
     remote_test "remote swapchain: recreated with oldSwapchain and after destroying the old one" recreate $rs
@@ -377,17 +377,22 @@ remote_tests() {
     remote_test "remote swapchain: IMMEDIATE" immediate $rs
     remote_test "remote swapchain: a presenter with wrong explicit-sync messages; DRM syncobj helpers" misuse $rs
     remote_test "remote swapchain: the presenter dies with frames in flight, a second one presents" crash $rs
-    remote_test "remote swapchain: the owner has a Vulkan surface on the window (implicit sync), then not any more" local $rs
-    remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out tranche)" fullscreen $rs
+    remote_test "remote swapchain: the owner presents into the window itself (frames come back, the connection stays), then not any more" local $rs
+    remote_test "remote swapchain: the owner starts presenting into the window itself: VK_SUBOPTIMAL_KHR with explicit sync, the new swapchain works" appear any
+    remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out modifiers that are not the swapchain's)" fullscreen $rs
+    remote_test "remote swapchain: a changed list of formats that a new swapchain gains nothing from is not VK_SUBOPTIMAL_KHR" samechoice $rs
+    remote_test "remote swapchain: the driver refuses the scan-out modifiers (the others are tried), or all of them" fallback $rs
+    remote_test "remote swapchain: present fences are not signalled before the frame is rendered" pfence $rs VKCLEAR_LOAD=12
     remote_test "remote swapchain: one present for it and a window of the presenter's own: the present id reaches the own swapchain" mixed any
+    remote_test "remote swapchain: the same with the own swapchain first, present fences and present modes" mixed2 any
     remote_test "remote swapchain: the window is destroyed (VK_ERROR_SURFACE_LOST_KHR)" lost $rs
     remote_test "remote swapchain: the owning process dies (VK_ERROR_SURFACE_LOST_KHR)" kill $rs
     # TITANIA_XP_STATS=1: both sides say what the frames cost. With a GPU load of several ms per frame
-    # (VKCLEAR_LOAD blits) an explicitly synchronised present does not wait for it: well under 3 ms on
-    # average, where the implicit path takes the frame's GPU time
-    xs_limit=1000000; [ $rs = sync ] && xs_limit=3000
-    run "remote swapchain: TITANIA_XP_STATS (time in vkQueuePresentKHR, present-to-commit/-display${rs:+; $rn})" "XP STATS OK" env TITANIA_XP_STATS=1 VKCLEAR_LOAD=12 \
-        sh -c "out=\$(../titania vkclear.exe 120 remote 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKCLEAR REMOTE OK' && printf '%s\n' \"\$out\" | grep -q 'xp stats (owner.* frames committed' && printf '%s\n' \"\$out\" | sed -n 's/.*xp stats (presenter, [a-z]* sync): 120 presents, vkQueuePresentKHR wall avg \([0-9.]*\) us.*/\1/p' | awk -v lim=$xs_limit 'NF { n++; if (\$1 + 0 >= lim) bad = 1 } END { exit !(n == 1 && !bad) }' && echo XP STATS OK"
+    # (VKCLEAR_LOAD blits) no explicitly synchronised present waits for it on the CPU (the presenter
+    # counts them), frames are handed over while they still render, and a present is cheaper than the
+    # same one with TITANIA_EXPLICIT_SYNC=0; without explicit sync every present waits
+    run "remote swapchain: TITANIA_XP_STATS (presents that wait for the GPU, time in vkQueuePresentKHR, present-to-commit/-display; $rn)" "XP STATS OK" \
+        sh ../../tests/xp_stats.sh $rs ../titania vkclear.exe
     if [ $rs = sync ]; then
         remote_test "remote swapchain: TITANIA_EXPLICIT_SYNC=0 keeps implicit sync" "" nosync TITANIA_EXPLICIT_SYNC=0
         remote_test "remote swapchain: TITANIA_EXPLICIT_SYNC=0, MAILBOX" mailbox nosync TITANIA_EXPLICIT_SYNC=0
@@ -614,7 +619,10 @@ if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = buil
     KPID=
     if [ -n "$KBUS_ADDR" ]; then
         DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --socket titania-kwin-sync-$$ --width 1280 --height 720 >/dev/null 2>&1 &
-        KPID=$!; sleep 4
+        KPID=$!
+        # until its socket is there (a fixed sleep was too short under load), then a moment for its globals
+        ki=0; while [ $ki -lt 100 ] && kill -0 $KPID 2>/dev/null && [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/titania-kwin-sync-$$" ]; do sleep 0.1; ki=$((ki+1)); done
+        sleep 1
     fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         echo "== Remote swapchains (KWin virtual)"
@@ -622,6 +630,13 @@ if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = buil
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "remote swapchains on KWin (explicit sync)" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
+fi
+# Explicit sync is only covered where a compositor with linux-drm-syncobj-v1 ran the remote tests.
+# A run that was meant to cover the Wayland paths says so when it did not, instead of passing
+# silently; TITANIA_REQUIRE_SYNC=1 makes that a failure.
+if [ -n "$ran_wayland" ] && [ "$B" = build ] && [ -z "$sync_tested" ]; then
+    if [ -n "$TITANIA_REQUIRE_SYNC" ]; then fail=$((fail+1)); printf '  FAIL  explicit sync (linux-drm-syncobj-v1) was not tested: no compositor with it ran the remote swapchain tests (TITANIA_REQUIRE_SYNC)\n'
+    else skip "EXPLICIT SYNC NOT TESTED (linux-drm-syncobj-v1)" "no compositor with it ran the remote swapchain tests: kwin_wayland and wayland-info are needed; TITANIA_REQUIRE_SYNC=1 makes this a failure"; fi
 fi
 # the same with the compositor's keymap: KWin (headless Weston has no seat) with a German layout in
 # its private config; keys go through Titania's xkb state as wl_keyboard delivers them. The optional

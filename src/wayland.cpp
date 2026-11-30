@@ -173,7 +173,7 @@ static struct {
     struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
     struct wp_linux_drm_syncobj_manager_v1 *syncobj_mgr;   /* their explicit synchronisation */
     uint32_t dmabuf_version;                 /* 4: feedback objects instead of modifier events */
-    bool test_scanout;                       /* test hook: surface feedback tranches count as scan-out */
+    int test_scanout; uint64_t test_scanout_mod;   /* test hook (tt_wl_test_dmabuf_scanout): what counts as scan-out, the list's order */
     struct xdg_activation_v1 *activation;
     struct zwp_text_input_manager_v3 *ti_mgr;
     struct zwp_text_input_v3 *text_input;     /* the input method (imm.cpp) */
@@ -1713,7 +1713,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
     /* a presenter of our own on the content surface: the surface's one syncobj object is its to
      * create (Mesa's WSI does), and a commit of its buffer without points while ours exists would be
      * a protocol error. GL surfaces are never given back, so they count for good. */
-    ww->local_presenters++;
+    if (ww->local_presenters++ == 0 && wl.syncobj_mgr && ww->win) tt_xwin_local_presenter(ww->win->hwnd, true);
     if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
@@ -1728,7 +1728,7 @@ void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww)
 {
     if (!ww) return;
     tt_wl_lock();
-    if (ww->local_presenters > 0) ww->local_presenters--;
+    if (ww->local_presenters > 0 && --ww->local_presenters == 0 && wl.syncobj_mgr && ww->win) tt_xwin_local_presenter(ww->win->hwnd, false);
     tt_wl_unlock();
 }
 
@@ -1872,15 +1872,17 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
     /* scan-out only means something while the window covers its output */
     bool fs = sf && ww->fullscreen;
     uint64_t key = 0xcbf29ce484222325ull;
+    if (wl.test_scanout & 4) std::reverse(out->begin(), out->end());
     for (tt_dmabuf_fmt &e : *out) {
-        if (fs && wl.test_scanout) e.flags = XPF_SCANOUT;
+        if (fs && (wl.test_scanout & 3) == 1) e.flags = XPF_SCANOUT;
+        if (fs && (wl.test_scanout & 3) == 2) e.flags = e.modifier != wl.test_scanout_mod ? XPF_SCANOUT : 0;
         if (!fs) e.flags = 0;
         key = (key ^ e.format) * 0x100000001b3ull; key = (key ^ e.flags) * 0x100000001b3ull; key = (key ^ e.modifier) * 0x100000001b3ull;
     }
     tt_wl_unlock();
     return key ? key : 1;
 }
-void tt_wl_test_dmabuf_scanout(bool on) { tt_wl_lock(); wl.test_scanout = on; tt_wl_unlock(); }
+void tt_wl_test_dmabuf_scanout(int mode, uint64_t modifier) { tt_wl_lock(); wl.test_scanout = mode; wl.test_scanout_mod = modifier; tt_wl_unlock(); }
 int tt_wl_test_dmabuf_feedback(const void *table, uint32_t size, const void *scan, uint32_t nscan, const void *rest, uint32_t nrest, tt_dmabuf_fmt *out, int max)
 {
     static dmabuf_fb f;   /* one test at a time */
@@ -1943,6 +1945,15 @@ bool tt_wl_syncobj_usable(tt_window *w)
     tt_wl_unlock();
     return ok;
 }
+bool tt_wl_remote_blocked(tt_window *w)
+{
+    if (!tt_wl_available() || !wl.syncobj_mgr || !w) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;
+    bool blocked = ww && ww->local_presenters > 0;
+    tt_wl_unlock();
+    return blocked;
+}
 struct wp_linux_drm_syncobj_timeline_v1 *tt_wl_syncobj_import(int fd)
 {
     if (!tt_wl_available() || !wl.syncobj_mgr || fd < 0) return NULL;
@@ -1999,8 +2010,11 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
     struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;   /* DestroyWindow marks the window before taking this lock */
     bool on = ww && ww->configured && ww->shown;
     bool sync = f && f->point;
-    /* points need the surface's syncobj object, which a presenter of our own would own */
-    if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release || ww->local_presenters > 0)) on = false;
+    /* points need the timelines and the protocol; and with the protocol, a presenter of our own owns the
+     * surface's one syncobj object (Mesa's WSI makes it with its swapchain): a commit of ours without
+     * points would then be the protocol error no_acquire_point, with points we would need the object */
+    if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
+    if (on && wl.syncobj_mgr && ww->local_presenters > 0) on = false;
     if (on) {
         ensure_vk_surface(ww);
         own_tearing(ww, true);

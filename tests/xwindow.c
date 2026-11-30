@@ -116,19 +116,21 @@ static void test_dmabuf(void)
     CHECK(hook(0, table, sizeof table, scan, sizeof scan, rest, sizeof rest, out, 2) == 2 && out[1].modifier == 0xA && out[2].format == 0xEEEEEEEE);
     CHECK(hook(0, table, sizeof table, scan, sizeof scan, rest, sizeof rest, out, 0) == 0);
 
-    /* the presenter's modifiers: the device's that the compositor takes, in the compositor's order;
-     * only the scan-out ones when the device has any of them */
+    /* the presenter's modifiers: the device's that the compositor takes, in the compositor's order,
+     * the scan-out ones first (their number << 16). The others stay in the list: they used to be
+     * dropped, and a driver that refused the scan-out ones had nothing left to make the images with. */
+#define SCAN(n) ((n) << 16)
     struct fmt list[] = { { XR24, 0, 0xC }, { XR24, 1, 0xB }, { XR24, 0, 0xA }, { AR24, 0, 0xD }, { XR24, 0, 0xA }, { XR24, 1, 0xF } };
     unsigned long long ours[] = { 0xA, 0xB, 0xE, 0xC }, got[8];
     memset(got, 0xEE, sizeof got);
-    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (1 | 0x40000000) && got[0] == 0xB);   /* 0xF is scan-out too, but not the device's */
+    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (3 | SCAN(1)) && got[0] == 0xB && got[1] == 0xC && got[2] == 0xA && got[3] == 0xEEEEEEEEEEEEEEEEull);   /* 0xF is scan-out too, but not the device's */
     list[1].flags = 0; list[5].flags = 0;
     memset(got, 0xEE, sizeof got);
     CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == 3 && got[0] == 0xC && got[1] == 0xB && got[2] == 0xA && got[3] == 0xEEEEEEEEEEEEEEEEull);   /* no duplicate, not 0xE */
-    list[2].flags = 1;   /* scan-out after others: still alone */
-    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (1 | 0x40000000) && got[0] == 0xA);
+    list[2].flags = 1;   /* scan-out after others: still first */
+    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (3 | SCAN(1)) && got[0] == 0xA && got[1] == 0xC && got[2] == 0xB);
     list[1].flags = 1;   /* two: in the compositor's order */
-    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (2 | 0x40000000) && got[0] == 0xB && got[1] == 0xA);
+    CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 8) == (3 | SCAN(2)) && got[0] == 0xB && got[1] == 0xA && got[2] == 0xC);
     CHECK(hook(1, list, 6, ours, 4, NULL, AR24, got, 8) == 0);     /* the compositor's 0xD is not the device's */
     CHECK(hook(1, list, 6, ours, 4, NULL, XB24, got, 8) == 0);     /* a format the compositor does not list */
     CHECK(hook(1, list, 6, ours, 0, NULL, XR24, got, 8) == 0);     /* a device without modifiers */
@@ -136,7 +138,38 @@ static void test_dmabuf(void)
     CHECK(hook(1, list, 0, ours, 4, NULL, XR24, got, 8) == 4 && got[0] == 0xA && got[3] == 0xC);   /* no dmabuf list at all: the device's choice */
     CHECK(hook(1, list, 6, ours, 4, NULL, XR24, got, 3) == -1);    /* no room for the device's modifiers */
     CHECK(hook(1, list, 513, ours, 4, NULL, XR24, got, 8) == -1);  /* more entries than a list holds */
-    CHECK(hook(3, list, 6, ours, 4, NULL, XR24, got, 8) == -1);    /* no such hook */
+    CHECK(hook(9, list, 6, ours, 4, NULL, XR24, got, 8) == -1);    /* no such hook */
+
+    /* Is a swapchain with this modifier worse than a new one would be (VK_SUBOPTIMAL_KHR) now that
+     * the compositor's list is this one? It used to be "the list changed"; a list that merely has
+     * another order or more tranches made every swapchain suboptimal once, again and again.
+     * The list: C, B (scan-out), A (scan-out), F (scan-out, not the device's). */
+    unsigned long long sw[2];
+#define SUBOPT(l, nl, no, f, m, refused) (sw[0] = (m), sw[1] = (refused), hook(3, l, nl, ours, no, sw, f, NULL, 0))
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xB, 0) == 0);     /* a scan-out modifier: the best there is */
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xA, 0) == 0);     /* whichever of them */
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xC, 0) == 1);     /* the compositor could scan out B or A */
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xC, 1) == 0);     /* ... which the driver refused for this swapchain: nothing to gain */
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xE, 0) == 1);     /* the compositor does not take the modifier (any more) */
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xE, 1) == 1);
+    CHECK(SUBOPT(list, 6, 4, XR24, 0x99, 0) == 1);    /* nor one nobody knows */
+    list[1].flags = 0; list[2].flags = 0;             /* no scan-out modifier of the device's left (F is not): leaving fullscreen */
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xC, 0) == 0);
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xA, 0) == 0);     /* the order says nothing */
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xE, 0) == 1);
+    list[5].flags = 0;
+    CHECK(SUBOPT(list, 6, 4, XR24, 0xB, 0) == 0);     /* no scan-out modifier at all */
+    CHECK(SUBOPT(list, 6, 4, AR24, 0xD, 0) == 0);     /* nothing a new swapchain could be made with: this one is the best */
+    CHECK(SUBOPT(list, 6, 4, XB24, 0xA, 0) == 0);
+    CHECK(SUBOPT(list, 0, 4, XR24, 0x99, 0) == 0);    /* no list at all */
+    CHECK(SUBOPT(list, 6, 0, XR24, 0xA, 0) == 0);     /* a device without modifiers */
+    CHECK(hook(3, list, 6, ours, 4, NULL, XR24, NULL, 0) == -1);   /* no swapchain to ask about */
+    CHECK(SUBOPT(list, 513, 4, XR24, 0xA, 0) == -1);  /* more entries than a list holds */
+    /* no channel to ask about: no window, a window nobody presents into */
+    unsigned long long info[3];
+    CHECK(hook(4, NULL, 0, NULL, 0, NULL, 0, info, 3) == -1);
+    CHECK(hook(4, NULL, 0x7FFF0004, NULL, 0, NULL, 0, info, 3) == -1);
+    CHECK(hook(4, NULL, 0, NULL, 0, NULL, 0, info, 2) == -1 && hook(4, NULL, 0, NULL, 0, NULL, 0, NULL, 3) == -1);
 }
 
 int main(int argc, char **argv)

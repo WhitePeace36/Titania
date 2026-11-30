@@ -22,14 +22,26 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
  *   misuse    first a presenter that gets the explicit-sync messages wrong (TitaniaXpTest), and the
  *             DRM syncobj helpers on their own; then frames as usual
  *   crash     the presenter dies with frames in flight; a second one then presents into the window
- *   local     the owner has a Vulkan surface of its own on the window: its WSI owns the content
- *             surface's explicit-sync object, so the other process's frames are implicitly
- *             synchronised (and still shown); once that surface is destroyed, explicit sync again
- *   fullscreen  the window goes fullscreen under the presenter: the compositor's formats for it
- *             change (a scan-out tranche; the test hook makes every tranche one), the swapchain
- *             reports VK_SUBOPTIMAL_KHR, and a new one does not
+ *   local     the owner presents into the window itself (a swapchain of its own, one frame): its
+ *             WSI owns the content surface and its explicit-sync object, so the other process is
+ *             not offered explicit sync and its frames come back uncommitted, a frame's time
+ *             later, without costing the owner its compositor connection; once the owner's
+ *             swapchain and surface are gone, frames with explicit sync again
+ *   appear    the owner starts presenting itself while the other process's swapchain runs: with
+ *             explicit sync that swapchain reports VK_SUBOPTIMAL_KHR, and the new one works
+ *   fullscreen  the window goes fullscreen under the presenter and the compositor offers scan-out
+ *             modifiers the swapchain's is not among (the test hook: every pair but its modifier):
+ *             the swapchain reports VK_SUBOPTIMAL_KHR, and a new one does not
+ *   samechoice  the compositor's list changes in ways a new swapchain would gain nothing from (its
+ *             order; fullscreen with the swapchain's modifier among the scan-out ones; back):
+ *             the list is sent again, the swapchain never reports VK_SUBOPTIMAL_KHR
+ *   fallback  the driver refuses the images: with every modifier (VK_ERROR_OUT_OF_DEVICE_MEMORY), and
+ *             with the scan-out ones only (the swapchain is made with the others)
+ *   pfence    VK_EXT_swapchain_maintenance1 present fences: none is signalled before its frame's
+ *             GPU work is done
  *   mixed     one vkQueuePresentKHR for the other process's window and a window of the presenter's
  *             own, with a VkPresentIdKHR: the own swapchain must get its id (vkWaitForPresentKHR)
+ *   mixed2    the same with the own swapchain first, present fences and present modes per swapchain
  *   lost      the window is destroyed while the presenter runs: it must see VK_ERROR_SURFACE_LOST_KHR
  *   kill      the owning process dies instead */
 static DWORD remote_child(int frames, HWND hwnd, const char *mode, int wait_ms, HANDLE *process)
@@ -49,9 +61,101 @@ static DWORD remote_child(int frames, HWND hwnd, const char *mode, int wait_ms, 
     GetExitCodeProcess(pi.hProcess, &code);
     return code;
 }
+static void pump(int ms)
+{
+    DWORD end = GetTickCount() + (DWORD)ms;
+    MSG m;
+    while ((int)(end - GetTickCount()) > 0) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
+}
+static DWORD wait_child(HANDLE child)
+{
+    for (;;) {
+        DWORD w = MsgWaitForMultipleObjects(1, &child, FALSE, 30000, QS_ALLINPUT);
+        if (w != WAIT_OBJECT_0 + 1) break;
+        MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    }
+    DWORD code = 99; GetExitCodeProcess(child, &code);
+    return code;
+}
+/* The owner presents into its window itself: a surface, a swapchain and one frame. The WSI's
+ * (Mesa's) swapchain is what makes the content surface's explicit-sync object. */
+struct owner_vk { VkInstance inst; VkDevice dev; VkSurfaceKHR surf; VkSwapchainKHR chain; };
+static int owner_present(HWND hwnd, struct owner_vk *o)
+{
+    LOAD(NULL, vkCreateInstance);
+    const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
+    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkclear", 1, "titania-test", 1, VK_API_VERSION_1_1 };
+    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, iexts };
+    CHECK(vkCreateInstance(&ici, NULL, &o->inst));
+    VkInstance inst = o->inst;
+    LOAD(inst, vkCreateWin32SurfaceKHR); LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceQueueFamilyProperties);
+    LOAD(inst, vkGetPhysicalDeviceSurfaceSupportKHR); LOAD(inst, vkGetPhysicalDeviceSurfaceCapabilitiesKHR); LOAD(inst, vkGetPhysicalDeviceSurfaceFormatsKHR);
+    LOAD(inst, vkCreateDevice); LOAD(inst, vkGetDeviceProcAddr);
+    VkWin32SurfaceCreateInfoKHR sci = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0, GetModuleHandleW(NULL), hwnd };
+    CHECK(vkCreateWin32SurfaceKHR(inst, &sci, NULL, &o->surf));
+    uint32_t n = 8, qi = 0; VkPhysicalDevice pds[8], pd = VK_NULL_HANDLE; vkEnumeratePhysicalDevices(inst, &n, pds);
+    for (uint32_t d = 0; d < n && !pd; d++) {
+        uint32_t nq = 8; VkQueueFamilyProperties qf[8]; vkGetPhysicalDeviceQueueFamilyProperties(pds[d], &nq, qf);
+        for (qi = 0; qi < nq; qi++) {
+            VkBool32 sup = 0; vkGetPhysicalDeviceSurfaceSupportKHR(pds[d], qi, o->surf, &sup);
+            if (sup && (qf[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { pd = pds[d]; break; }
+        }
+    }
+    if (!pd) { printf("owner: no device can present to its window\n"); return 1; }
+    float prio = 1;
+    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qi, 1, &prio };
+    const char *dexts[] = { "VK_KHR_swapchain" };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 1, dexts, NULL };
+    CHECK(vkCreateDevice(pd, &dci, NULL, &o->dev));
+#define OLOAD(f) PFN_##f f = (PFN_##f)vkGetDeviceProcAddr(o->dev, #f)
+    OLOAD(vkGetDeviceQueue); OLOAD(vkCreateSwapchainKHR); OLOAD(vkGetSwapchainImagesKHR); OLOAD(vkAcquireNextImageKHR); OLOAD(vkQueuePresentKHR);
+    OLOAD(vkCreateCommandPool); OLOAD(vkAllocateCommandBuffers); OLOAD(vkBeginCommandBuffer); OLOAD(vkEndCommandBuffer); OLOAD(vkCmdPipelineBarrier);
+    OLOAD(vkQueueSubmit); OLOAD(vkCreateSemaphore); OLOAD(vkDeviceWaitIdle);
+    VkQueue q; vkGetDeviceQueue(o->dev, qi, 0, &q);
+    VkSurfaceCapabilitiesKHR caps; vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, o->surf, &caps);
+    uint32_t nf = 16; VkSurfaceFormatKHR fmts[16]; vkGetPhysicalDeviceSurfaceFormatsKHR(pd, o->surf, &nf, fmts);
+    VkSwapchainCreateInfoKHR sw = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, o->surf, caps.minImageCount + 1, fmts[0].format, fmts[0].colorSpace,
+        caps.currentExtent, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
+        caps.currentTransform, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, VK_NULL_HANDLE };
+    if (caps.maxImageCount && sw.minImageCount > caps.maxImageCount) sw.minImageCount = caps.maxImageCount;
+    CHECK(vkCreateSwapchainKHR(o->dev, &sw, NULL, &o->chain));
+    uint32_t ni = 8; VkImage imgs[8]; vkGetSwapchainImagesKHR(o->dev, o->chain, &ni, imgs);
+    VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 0, qi };
+    VkCommandPool pool; CHECK(vkCreateCommandPool(o->dev, &pci, NULL, &pool));
+    VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+    VkCommandBuffer cmd; CHECK(vkAllocateCommandBuffers(o->dev, &cai, &cmd));
+    VkSemaphoreCreateInfo semi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
+    VkSemaphore acq, done; vkCreateSemaphore(o->dev, &semi, NULL, &acq); vkCreateSemaphore(o->dev, &semi, NULL, &done);
+    uint32_t idx = 0; CHECK(vkAcquireNextImageKHR(o->dev, o->chain, 5000000000ull, acq, VK_NULL_HANDLE, &idx));
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
+    vkBeginCommandBuffer(cmd, &bi);
+    VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, imgs[idx], range };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    vkEndCommandBuffer(cmd);
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 1, &acq, &ws, 1, &cmd, 1, &done };
+    CHECK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
+    VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &done, 1, &o->chain, &idx, NULL };
+    CHECK(vkQueuePresentKHR(q, &pi));
+    vkDeviceWaitIdle(o->dev);
+    printf("the owner presented a frame into its window itself (%u images)\n", ni); fflush(stdout);
+    return 0;
+}
+static void owner_done(struct owner_vk *o)
+{
+    LOAD(o->inst, vkGetDeviceProcAddr); LOAD(o->inst, vkDestroySurfaceKHR);
+    OLOAD(vkDestroySwapchainKHR); OLOAD(vkDeviceWaitIdle);
+    vkDeviceWaitIdle(o->dev);
+    vkDestroySwapchainKHR(o->dev, o->chain, NULL);
+    vkDestroySurfaceKHR(o->inst, o->surf, NULL);
+}
 static int remote_parent(int frames, HWND hwnd, const char *mode)
 {
     DWORD code;
+    int WINAPI (*hook)(int, const void *, UINT, const void *, UINT, const void *, UINT, void *, int) =
+        (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaDmabufTest");
+    unsigned long long info[3] = { 0, 0, 0 };
     if (!strcmp(mode, "lost") || !strcmp(mode, "kill")) {
         HANDLE child = NULL;
         code = remote_child(1000000, hwnd, mode, 1500, &child);
@@ -67,13 +171,52 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
         return code ? 1 : 0;
     }
-    if (!strcmp(mode, "fullscreen")) {
-        int WINAPI (*hook)(int, const void *, UINT, const void *, UINT, const void *, UINT, void *, int) =
-            (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaDmabufTest");
-        if (!hook || hook(2, NULL, 1, NULL, 0, NULL, 0, NULL, 0) != 0) { printf("VKCLEAR REMOTE FAIL (no TitaniaDmabufTest: TITANIA_TEST_HOOKS=1?)\n"); return 1; }
+    if (!strcmp(mode, "samechoice")) {
+        if (!hook) { printf("VKCLEAR REMOTE FAIL (no TitaniaDmabufTest: TITANIA_TEST_HOOKS=1?)\n"); return 1; }
         HANDLE child = NULL;
         code = remote_child(1000000, hwnd, mode, 1000, &child);
         if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
+        RECT wr; GetWindowRect(hwnd, &wr);
+        hook(2, NULL, 4, NULL, 0, NULL, 0, NULL, 0);   /* the same pairs in another order */
+        pump(700);
+        hook(2, NULL, 5, NULL, 0, NULL, 0, NULL, 0);   /* fullscreen: every pair is scan-out, the swapchain's too */
+        SetWindowLongW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(hwnd, NULL, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), SWP_NOZORDER | SWP_FRAMECHANGED);
+        pump(900);
+        SetWindowLongW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);   /* and back: scan-out modifiers stay good ones */
+        SetWindowPos(hwnd, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, SWP_NOZORDER | SWP_FRAMECHANGED);
+        pump(600);
+        code = wait_child(child);
+        int have = hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 3);
+        printf("the list of formats was sent again %llu times\n", info[1]);
+        /* without a new list the presenter had nothing to decide: the test would prove nothing */
+        if (have != 0 || info[1] < 2) { printf("VKCLEAR REMOTE FAIL (the owner did not send its changed list of formats: %d, %llu times)\n", have, info[1]); return 1; }
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
+    if (!strcmp(mode, "appear")) {
+        HANDLE child = NULL;
+        code = remote_child(1000000, hwnd, mode, 1000, &child);
+        if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
+        struct owner_vk o;
+        if (owner_present(hwnd, &o)) { printf("VKCLEAR REMOTE FAIL (the owner cannot present into its window)\n"); return 1; }
+        code = wait_child(child);
+        owner_done(&o);
+        printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
+        DestroyWindow(hwnd);
+        return code ? 1 : 0;
+    }
+    if (!strcmp(mode, "fullscreen")) {
+        if (!hook) { printf("VKCLEAR REMOTE FAIL (no TitaniaDmabufTest: TITANIA_TEST_HOOKS=1?)\n"); return 1; }
+        HANDLE child = NULL;
+        code = remote_child(1000000, hwnd, mode, 1000, &child);
+        if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
+        /* scan-out: every pair but those with the swapchain's modifier */
+        if (hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 3) != 0 || hook(2, NULL, 2, &info[0], sizeof info[0], NULL, 0, NULL, 0) != 0) {
+            printf("VKCLEAR REMOTE FAIL (no channel of the presenting process to the window)\n"); return 1;
+        }
+        printf("the swapchain's images have modifier %#llx\n", info[0]);
         SetWindowLongW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
         SetWindowPos(hwnd, NULL, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), SWP_NOZORDER | SWP_FRAMECHANGED);
         printf("the window is fullscreen\n"); fflush(stdout);
@@ -88,19 +231,12 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         return code ? 1 : 0;
     }
     if (!strcmp(mode, "local")) {
-        LOAD(NULL, vkCreateInstance);
-        const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
-        VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkclear", 1, "titania-test", 1, VK_API_VERSION_1_1 };
-        VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, iexts };
-        VkInstance inst; CHECK(vkCreateInstance(&ici, NULL, &inst));
-        LOAD(inst, vkCreateWin32SurfaceKHR); LOAD(inst, vkDestroySurfaceKHR); LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
-        VkWin32SurfaceCreateInfoKHR sci = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0, GetModuleHandleW(NULL), hwnd };
-        VkSurfaceKHR surf; CHECK(vkCreateWin32SurfaceKHR(inst, &sci, NULL, &surf));
-        uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(inst, &n, &pd);
-        VkSurfaceCapabilitiesKHR caps; vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps);   /* the WSI sets its surface up */
-        code = remote_child(frames, hwnd, "nooffer", -1, NULL);
-        if (code) { printf("VKCLEAR REMOTE FAIL (with a Vulkan surface of the owner: presenting process exit code %lu)\n", code); return 1; }
-        vkDestroySurfaceKHR(inst, surf, NULL);
+        struct owner_vk o;
+        if (owner_present(hwnd, &o)) { printf("VKCLEAR REMOTE FAIL (the owner cannot present into its window)\n"); return 1; }
+        /* few frames: where nothing of them may be committed, each takes a frame's time (100 ms) */
+        code = remote_child(frames < 24 ? frames : 24, hwnd, "nooffer", -1, NULL);
+        if (code) { printf("VKCLEAR REMOTE FAIL (with a swapchain of the owner: presenting process exit code %lu)\n", code); return 1; }
+        owner_done(&o);
         mode = "";
     }
     code = remote_child(frames, hwnd, mode, -1, NULL);
@@ -150,26 +286,47 @@ int main(int argc, char **argv)
     int want_lost = !strcmp(rmode, "lost") || !strcmp(rmode, "kill");
     /* "fullscreen": runs until the swapchain is suboptimal, makes a new one, then frames_after more
      * frames that must all be VK_SUCCESS */
-    int want_sub = !strcmp(rmode, "fullscreen"), subs = 0, frames_after = -1, sub_late = 0;
-    if (!strcmp(rmode, "nooffer")) {   /* the owner presents itself: it must not offer explicit sync */
-        int WINAPI (*xp)(HWND, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXpTest");
+    /* "samechoice" and (without explicit sync) "appear" run for quiet_ms and must never be suboptimal;
+     * "appear" with explicit sync is told by the owner, like "fullscreen" */
+    int samechoice = !strcmp(rmode, "samechoice"), appear = !strcmp(rmode, "appear"), fallback = !strcmp(rmode, "fallback");
+    int want_sub = !strcmp(rmode, "fullscreen") || samechoice || appear, subs = 0, frames_after = -1, sub_late = 0;
+    int expect_sub = !samechoice, after_target = appear ? 15 : 60; DWORD quiet_ms = samechoice ? 4500 : 3000;
+    int pfence = !strcmp(rmode, "pfence"), own_first = !strcmp(rmode, "mixed2"), m1 = 0;
+    int WINAPI (*xp)(HWND, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXpTest");
+    if (appear) {
         int chan = xp ? xp(foreign, 0) : -2;
-        if (chan < 0 || (chan & 1)) { printf("VKCLEAR FAIL (the owner has a Vulkan surface on the window and offers explicit sync: %#x)\n", chan); return 1; }
+        if (chan < 0) { printf("VKCLEAR FAIL (no TitaniaXpTest channel: %d)\n", chan); return 1; }
+        expect_sub = chan & 1;
+        printf("appear: the owner %s explicit sync\n", expect_sub ? "offers" : "does not offer");
+    }
+    if (!strcmp(rmode, "nooffer")) {   /* the owner presents itself: it must not offer explicit sync */
+        int chan = xp ? xp(foreign, 0) : -2;
+        if (chan < 0 || (chan & 1)) { printf("VKCLEAR FAIL (the owner presents into the window itself and offers explicit sync: %#x)\n", chan); return 1; }
     }
     if (!strcmp(rmode, "misuse")) {
-        int WINAPI (*xp)(HWND, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXpTest");
-        int chan = xp ? xp(foreign, 0) : -2, so = xp ? xp(NULL, 1) : -2;
+        int chan = xp ? xp(foreign, 0) : -2, so = xp ? xp(NULL, 1) : -2, dr = xp ? xp(NULL, 4) : -2;
         /* bit 0 of the channel result says whether the owner offers explicit sync; the rest must hold either way */
-        printf("TitaniaXpTest: channel %#x, syncobj helpers %#x\n", chan, so);
+        printf("TitaniaXpTest: channel %#x, syncobj helpers %#x, the owner's messages %#x\n", chan, so, dr);
         if (chan < 0 || (chan | 1) != 0x3F) { printf("VKCLEAR FAIL (a wrong presenter: owner answers %#x, expected 0x3f)\n", chan); return 1; }
         if (so != -1 && so != 0xFFF) { printf("VKCLEAR FAIL (DRM syncobj helpers %#x, expected 0xfff)\n", so); return 1; }
+        /* bit 0 and 4: a late XP_RELEASE for an earlier present of an image must not free it again */
+        if (dr != 0x1FF) { printf("VKCLEAR FAIL (the owner's messages, wrong and late ones: %#x, expected 0x1ff)\n", dr); return 1; }
         if (xp(NULL, 0) != -1 || xp((HWND)(ULONG_PTR)0x7FFF0004, 0) != -1 || xp(GetDesktopWindow(), 0) != -1) { printf("VKCLEAR FAIL (a channel to no window)\n"); return 1; }
+        if (xp(NULL, 5) != -1 || xp(NULL, -1) != -1) { printf("VKCLEAR FAIL (no such TitaniaXpTest)\n"); return 1; }
     }
 
-    LOAD(NULL, vkCreateInstance);
-    const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
+    LOAD(NULL, vkCreateInstance); LOAD(NULL, vkEnumerateInstanceExtensionProperties);
+    const char *iexts[4] = { "VK_KHR_surface", "VK_KHR_win32_surface" }; uint32_t niexts = 2;
+    if (pfence || own_first) {   /* VK_EXT_swapchain_maintenance1 needs these two */
+        uint32_t ne = 0; vkEnumerateInstanceExtensionProperties(NULL, &ne, NULL);
+        VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep); vkEnumerateInstanceExtensionProperties(NULL, &ne, ep);
+        for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, "VK_EXT_surface_maintenance1") || !strcmp(ep[i].extensionName, "VK_KHR_get_surface_capabilities2")) m1++;
+        free(ep);
+        m1 = m1 == 2;
+        if (m1) { iexts[niexts++] = "VK_KHR_get_surface_capabilities2"; iexts[niexts++] = "VK_EXT_surface_maintenance1"; }
+    }
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkclear", 1, "titania-test", 1, VK_API_VERSION_1_1 };
-    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, iexts };
+    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, niexts, iexts };
     VkInstance inst; CHECK(vkCreateInstance(&ici, NULL, &inst));
     LOAD(inst, vkCreateWin32SurfaceKHR); LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceQueueFamilyProperties);
     LOAD(inst, vkGetPhysicalDeviceSurfaceSupportKHR); LOAD(inst, vkGetPhysicalDeviceSurfaceCapabilitiesKHR); LOAD(inst, vkGetPhysicalDeviceSurfaceFormatsKHR);
@@ -195,27 +352,36 @@ int main(int argc, char **argv)
     printf("device: %s, present queue family %u, win32 presentation support %u\n", props.deviceName, qi, vkGetPhysicalDeviceWin32PresentationSupportKHR(pd, qi));
     float prio = 1;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qi, 1, &prio };
-    const char *dexts[] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
+    const char *dexts[4] = { "VK_KHR_swapchain" }; uint32_t ndexts = 1;
     VkPhysicalDevicePresentWaitFeaturesKHR fwait = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, NULL, VK_TRUE };
     VkPhysicalDevicePresentIdFeaturesKHR fid = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &fwait, VK_TRUE };
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT fm1 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT, NULL, VK_TRUE };
     /* "mixed" needs present ids and waits (not checked on a device without them) */
-    int mixed = foreign && argc > 4 && !strcmp(argv[4], "mixed");
-    if (mixed) {
+    int mixed = foreign && argc > 4 && (!strcmp(argv[4], "mixed") || own_first);
+    if (mixed || m1) {
         LOAD(inst, vkEnumerateDeviceExtensionProperties);
         uint32_t ne = 0; vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, NULL);
         VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep); vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, ep);
-        int have = 0;
-        for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, "VK_KHR_present_id") || !strcmp(ep[i].extensionName, "VK_KHR_present_wait")) have++;
+        int have = 0, have_m1 = 0;
+        for (uint32_t i = 0; i < ne; i++) {
+            if (!strcmp(ep[i].extensionName, "VK_KHR_present_id") || !strcmp(ep[i].extensionName, "VK_KHR_present_wait")) have++;
+            if (!strcmp(ep[i].extensionName, "VK_EXT_swapchain_maintenance1")) have_m1 = 1;
+        }
         free(ep);
-        if (have != 2) { printf("mixed: the device has no VK_KHR_present_id/present_wait, not checked\n"); mixed = 0; }
+        if (mixed && have != 2) { printf("mixed: the device has no VK_KHR_present_id/present_wait, not checked\n"); mixed = 0; own_first = 0; }
+        m1 = m1 && have_m1;
     }
-    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, mixed ? &fid : NULL, 0, 1, &qci, 0, NULL, mixed ? 3 : 1, dexts, NULL };
+    if ((pfence || own_first) && !m1) printf("the device has no VK_EXT_swapchain_maintenance1: present fences not checked\n");
+    const void *features = NULL;
+    if (mixed) { dexts[ndexts++] = "VK_KHR_present_id"; dexts[ndexts++] = "VK_KHR_present_wait"; features = &fid; }
+    if (m1) { dexts[ndexts++] = "VK_EXT_swapchain_maintenance1"; fm1.pNext = (void *)features; features = &fm1; }
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, features, 0, 1, &qci, 0, NULL, ndexts, dexts, NULL };
     VkDevice dev; CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
 #define DLOAD(f) PFN_##f f = (PFN_##f)vkGetDeviceProcAddr(dev, #f)
     DLOAD(vkGetDeviceQueue); DLOAD(vkCreateSwapchainKHR); DLOAD(vkGetSwapchainImagesKHR); DLOAD(vkAcquireNextImageKHR); DLOAD(vkQueuePresentKHR);
     DLOAD(vkCreateCommandPool); DLOAD(vkAllocateCommandBuffers); DLOAD(vkBeginCommandBuffer); DLOAD(vkEndCommandBuffer); DLOAD(vkCmdPipelineBarrier);
     DLOAD(vkCmdClearColorImage); DLOAD(vkQueueSubmit); DLOAD(vkCreateFence); DLOAD(vkWaitForFences); DLOAD(vkResetFences); DLOAD(vkCreateSemaphore);
-    DLOAD(vkResetCommandBuffer); DLOAD(vkDeviceWaitIdle); DLOAD(vkDestroySwapchainKHR);
+    DLOAD(vkResetCommandBuffer); DLOAD(vkDeviceWaitIdle); DLOAD(vkDestroySwapchainKHR); DLOAD(vkGetFenceStatus);
     VkQueue q; vkGetDeviceQueue(dev, qi, 0, &q);
     /* VKCLEAR_LOAD=n: n blits between two 2048x2048 images in every frame, so that a frame costs
      * GPU time (what a present must not wait for on the CPU) */
@@ -254,7 +420,35 @@ int main(int argc, char **argv)
         for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) sw.presentMode = modes[i];
         printf("present mode %d (%u modes offered)\n", sw.presentMode, nm);
     }
-    VkSwapchainKHR chain; CHECK(vkCreateSwapchainKHR(dev, &sw, NULL, &chain));
+    /* "mixed2": a present mode per present needs the swapchains made for it */
+    VkPresentModeKHR fifo[2] = { VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR };
+    VkSwapchainPresentModesCreateInfoEXT pmci = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT, NULL, 1, fifo };
+    if (m1 && own_first) sw.pNext = &pmci;
+    VkSwapchainKHR chain;
+    int fb_mods = 2;
+    if (fallback) {
+        /* the driver refuses every list of modifiers: no swapchain, and nothing left behind */
+        if (!xp || xp((HWND)(ULONG_PTR)0x103, 2) != 0) { printf("VKCLEAR FAIL (no TitaniaXpTest: TITANIA_TEST_HOOKS=1?)\n"); return 1; }
+        chain = VK_NULL_HANDLE;
+        VkResult fr = vkCreateSwapchainKHR(dev, &sw, NULL, &chain);
+        int last = xp(NULL, 3);
+        fb_mods = (last >> 8) & 0xFF;
+        printf("fallback: every allocation refused: %d after %d attempts (%d modifiers both sides take)\n", fr, last & 0xFF, fb_mods);
+        if (fr != VK_ERROR_OUT_OF_DEVICE_MEMORY || (last & (1 << 25)) || (last & 0xFF) < (fb_mods > 1 ? 2 : 1)) { printf("VKCLEAR FAIL (expected VK_ERROR_OUT_OF_DEVICE_MEMORY after every list was tried)\n"); return 1; }
+        /* only the scan-out modifiers (the hook: the first one both sides take) are refused */
+        xp((HWND)(ULONG_PTR)(fb_mods > 1 ? 0x101 : 0), 2);
+    }
+    CHECK(vkCreateSwapchainKHR(dev, &sw, NULL, &chain));
+    if (fallback) {
+        int last = xp(NULL, 3);
+        xp(NULL, 2);
+        if (fb_mods < 2) printf("fallback: one modifier only, the scan-out fallback is not checked\n");
+        else {
+            printf("fallback: scan-out modifiers refused: a swapchain after %d attempts (%d scan-out of %d modifiers)\n", last & 0xFF, (last >> 16) & 0xFF, (last >> 8) & 0xFF);
+            /* it used to end here with VK_ERROR_OUT_OF_DEVICE_MEMORY: only the scan-out modifiers were offered */
+            if ((last & 0xFF) != 2 || ((last >> 16) & 0xFF) != 1 || !(last & (1 << 24)) || !(last & (1 << 25)) || !(last & (1 << 26))) { printf("VKCLEAR FAIL (expected the second attempt, with every modifier, to work: %#x)\n", last); return 1; }
+        }
+    }
     uint32_t ni = 8; VkImage imgs[8]; vkGetSwapchainImagesKHR(dev, chain, &ni, imgs);
     printf("swapchain: %u images, format %d\n", ni, fmts[0].format);
 
@@ -266,6 +460,10 @@ int main(int argc, char **argv)
     VkFence fence; vkCreateFence(dev, &fci, NULL, &fence);
     VkSemaphoreCreateInfo semi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
     VkSemaphore acq, done; vkCreateSemaphore(dev, &semi, NULL, &acq); vkCreateSemaphore(dev, &semi, NULL, &done);
+    /* present fences (VK_EXT_swapchain_maintenance1): [0] the other process's window, [1] the own one */
+    VkFenceCreateInfo pfci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
+    VkFence pfences[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE }; int pf_n = 0, pf_early = 0, pf_pending = 0, pf_never = 0;
+    if (m1) { vkCreateFence(dev, &pfci, NULL, &pfences[0]); vkCreateFence(dev, &pfci, NULL, &pfences[1]); }
     /* "hold": all images at once. None comes twice, and one more is VK_NOT_READY at once or
      * VK_TIMEOUT after the time given, with the index untouched; the frames below present them. */
     uint32_t held[8]; VkSemaphore held_sem[8]; int nheld = 0, bad = 0;
@@ -367,30 +565,57 @@ int main(int argc, char **argv)
         VkSemaphore waits[2] = { as, acq2 };
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, mixed ? 2 : 1, waits, ws, 1, &cmd, 1, &done };
         vkQueueSubmit(q, 1, &si, fence);
-        /* the other process's window first: the own swapchain's entries are the second ones of the
-         * call's arrays, and the first of what its WSI gets */
-        VkSwapchainKHR both[2] = { chain, chain2 }; uint32_t both_idx[2] = { idx, idx2 }; VkResult both_res[2] = { 99, 99 };
-        uint64_t ids[2] = { 0, (uint64_t)frames + 1 };
+        /* "mixed": the other process's window first: the own swapchain's entries are the second ones
+         * of the call's arrays, and the first of what its WSI gets. "mixed2": the own one first. */
+        int ri = own_first ? 1 : 0, oi = !ri;
+        VkSwapchainKHR both[2]; uint32_t both_idx[2]; VkResult both_res[2] = { 99, 99 }; uint64_t ids[2]; VkFence pfs[2];
+        both[ri] = chain; both_idx[ri] = idx; ids[ri] = 0; pfs[ri] = pfences[0];
+        both[oi] = chain2; both_idx[oi] = idx2; ids[oi] = (uint64_t)frames + 1; pfs[oi] = pfences[1];
+        uint32_t nsc = mixed ? 2 : 1;
+        const void *pnext = NULL;
         VkPresentIdKHR pid = { VK_STRUCTURE_TYPE_PRESENT_ID_KHR, NULL, 2, ids };
-        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, mixed ? &pid : NULL, 1, &done, mixed ? 2 : 1, both, both_idx, mixed ? both_res : NULL };
+        VkSwapchainPresentFenceInfoEXT pfi = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, NULL, nsc, pfs };
+        VkSwapchainPresentModeInfoEXT pmi = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT, NULL, nsc, fifo };
+        if (mixed) pnext = &pid;
+        if (m1) { pfi.pNext = pnext; pnext = &pfi; }
+        if (m1 && own_first) { pmi.pNext = pnext; pnext = &pmi; }
+        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, pnext, 1, &done, nsc, both, both_idx, mixed ? both_res : NULL };
         VkResult pr = vkQueuePresentKHR(q, &pi);
+        if (m1 && pr >= 0) {
+            /* The present fence says the present's resources (the semaphore, the frame's work) are
+             * done with. It was signalled at once even when nothing had waited for the GPU (explicit
+             * sync): seen here as a signalled present fence while the frame's own fence is not. The
+             * present fence is read first, so a frame finishing in between cannot look like that. */
+            VkResult s1 = vkGetFenceStatus(dev, pfences[0]), s2 = vkGetFenceStatus(dev, fence);
+            pf_n++;
+            if (s1 == VK_NOT_READY) pf_pending++;
+            if (s1 == VK_SUCCESS && s2 != VK_SUCCESS) pf_early++;
+            if (vkWaitForFences(dev, 1, &pfences[0], VK_TRUE, 3000000000ull) != VK_SUCCESS) pf_never++;
+            else if (vkGetFenceStatus(dev, fence) != VK_SUCCESS) pf_early++;
+            vkResetFences(dev, 1, &pfences[0]);
+            if (mixed) {   /* the own swapchain's entry reached its WSI */
+                if (vkWaitForFences(dev, 1, &pfences[1], VK_TRUE, 3000000000ull) != VK_SUCCESS) pf_never++;
+                vkResetFences(dev, 1, &pfences[1]);
+            }
+            if (pf_never) { printf("frame %d: a present fence was never signalled\n", frames); bad = 1; break; }
+        }
         if (mixed && pr >= 0) {
-            VkResult wr = vkWaitForPresentKHR(dev, chain2, ids[1], 3000000000ull);
+            VkResult wr = vkWaitForPresentKHR(dev, chain2, ids[oi], 3000000000ull);
             if (wr == VK_SUCCESS && both_res[0] >= 0 && both_res[1] >= 0) ids_ok++;
-            else if (ids_ok == frames) printf("mixed: frame %d: results %d/%d, vkWaitForPresentKHR(own swapchain, id %llu) -> %d (the present id did not reach it)\n", frames, both_res[0], both_res[1], (unsigned long long)ids[1], wr);
+            else if (ids_ok == frames) printf("mixed: frame %d: results %d/%d, vkWaitForPresentKHR(own swapchain, id %llu) -> %d (the present id did not reach it)\n", frames, both_res[0], both_res[1], (unsigned long long)ids[oi], wr);
             if (wr != VK_SUCCESS && frames >= 2) { bad = 1; break; }   /* each miss waits 3 s */
         }
         if (pr < 0) { printf("present failed %d\n", pr); lost = pr; break; }
         frames++;
         if (want_sub) {
             if (pr == VK_SUBOPTIMAL_KHR) { if (frames_after < 0) subs++; else sub_late++; }
-            if (frames_after < 0 && GetTickCount() - started > 20000) break;
-            if (frames_after < 0 && subs) {   /* as an application does: a new swapchain */
+            if (frames_after < 0 && GetTickCount() - started > (expect_sub ? 20000 : quiet_ms)) break;
+            if (frames_after < 0 && subs && expect_sub) {   /* as an application does: a new swapchain */
                 printf("suboptimal after %d frames (acquire %d, present %d): a new swapchain\n", frames, ar, pr);
                 sw.oldSwapchain = chain;
                 CHECK(vkCreateSwapchainKHR(dev, &sw, NULL, &next_chain));
                 frames_after = 0;
-            } else if (frames_after >= 0 && ++frames_after >= 60) break;
+            } else if (frames_after >= 0 && ++frames_after >= after_target) break;
         }
         if (next_chain) {   /* the retired swapchain presented its last image: on with the new one */
             vkDeviceWaitIdle(dev); vkDestroySwapchainKHR(dev, chain, NULL);
@@ -401,8 +626,9 @@ int main(int argc, char **argv)
     }
     if (crash) { printf("the presenting process dies after %d frames\n", frames); fflush(stdout); TerminateProcess(GetCurrentProcess(), 77); }
     if (want_sub) {
-        int ok = subs > 0 && frames_after >= 60 && !sub_late && !lost;
-        printf("%s (suboptimal %d times, then %d frames, %d of them suboptimal, result %d)\n", ok ? "VKCLEAR OK" : "VKCLEAR FAIL", subs, frames_after, sub_late, lost);
+        int ok = expect_sub ? subs > 0 && frames_after >= after_target && !sub_late && !lost : !subs && frames > 0 && !lost;
+        if (expect_sub) printf("%s (suboptimal %d times, then %d frames, %d of them suboptimal, result %d)\n", ok ? "VKCLEAR OK" : "VKCLEAR FAIL", subs, frames_after, sub_late, lost);
+        else printf("%s (%d frames, %d of them suboptimal (expected none), result %d)\n", ok ? "VKCLEAR OK" : "VKCLEAR FAIL", frames, subs, lost);
         vkDeviceWaitIdle(dev); vkDestroySwapchainKHR(dev, chain, NULL);
         return ok ? 0 : 1;
     }
@@ -417,6 +643,10 @@ int main(int argc, char **argv)
     vkDestroySwapchainKHR(dev, chain, NULL);
     int ok = frames == frames_wanted && !bad;
     if (mixed) { printf("mixed: %d of %d present ids reached the own swapchain\n", ids_ok, frames); ok = ok && ids_ok == frames; vkDestroySwapchainKHR(dev, chain2, NULL); }
+    if (m1) {
+        printf("present fences: %d, %d not signalled yet when vkQueuePresentKHR returned, %d signalled before the frame was rendered\n", pf_n, pf_pending, pf_early);
+        ok = ok && pf_n == frames && !pf_early && !pf_never;
+    }
     if (unpaced) {
         HDC dc = GetDC(NULL); int hz = GetDeviceCaps(dc, VREFRESH); ReleaseDC(NULL, dc);
         printf("refresh %d Hz\n", hz);

@@ -88,6 +88,7 @@ TITANIA_TEST_WESTON=1 make check             # + Wayland tests on a private head
 TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64 make check   # + Direct3D 11 via DXVK
 TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64:/path/to/vkd3d-proton/x64 make check   # + Direct3D 12
 TITANIA_TEST_KWIN=1 ...                      # the Wayland tests on a private kwin_wayland --virtual
+TITANIA_REQUIRE_SYNC=1 ...                   # fail (not skip) when no compositor with linux-drm-syncobj-v1 ran the explicit-sync tests
 ```
 
 ## Install

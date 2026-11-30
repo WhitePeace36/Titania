@@ -2202,22 +2202,32 @@ static WINAPI int tt_TitaniaXpTest(HWND h, int what) { return test_hooks_on() ? 
  *   what 0: a feedback of two tranches (a: scan-out, b: the rest; indices, counts in bytes) over
  *           `table` (size bytes) -> the pairs in out (tt_dmabuf_fmt[max]), their number
  *   what 1: table = a tt_xp_formats' entries (size of them), a = the device's modifiers (na of them),
- *           nb = the DRM format -> the modifiers in out (uint64_t[max]); bit 30 of the result: scan-out
- *   what 2: every surface feedback tranche counts as scan-out from now on (size != 0) or not */
+ *           nb = the DRM format -> the modifiers in out (uint64_t[max]), the scan-out ones first;
+ *           their number, the number of scan-out ones << 16
+ *   what 2: what the lists of windows look like from now on: size 0 = as they are, 1 = every pair of
+ *           a fullscreen window's surface feedback is scan-out, 2 = every pair but those with the
+ *           modifier *a (uint64_t), | 4 = in reverse order
+ *   what 3: table, size, a, na, nb as for 1, b = uint64_t[2]: a swapchain's modifier and whether the
+ *           driver refused the scan-out ones for it -> 1 if a new swapchain would be allocated better
+ *           (VK_SUBOPTIMAL_KHR), else 0
+ *   what 4: the newest channel another process has to window (HWND)size -> out = uint64_t[3] (max >= 3):
+ *           its images' modifier, how often its list was sent again, 1 if explicitly synchronised */
 static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, const void *a, UINT na, const void *b, UINT nb, void *out, int max)
 {
     if (!test_hooks_on()) return -1;
     if (what == 0) return tt_wl_test_dmabuf_feedback(table, size, a, na, b, nb, (tt_dmabuf_fmt *)out, max);
-    if (what == 2) { tt_wl_test_dmabuf_scanout(size != 0); return 0; }
-    if (what != 1 || size > TT_XP_MAX_FORMATS || max < 0 || (UINT)max < na) return -1;
+    if (what == 2) { uint64_t m = 0; if (a && na >= sizeof m) memcpy(&m, a, sizeof m); tt_wl_test_dmabuf_scanout((int)size, m); return 0; }
+    if (what == 4) return out && max >= 3 && tt_xp_owner_info((HWND)(uintptr_t)size, (uint64_t *)out) ? 0 : -1;
+    if ((what != 1 && what != 3) || size > TT_XP_MAX_FORMATS || (what == 1 && (max < 0 || (UINT)max < na)) || (what == 3 && !b)) return -1;
     static tt_xp_formats f;
     static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
     tt::ScopedLock lock(l);
     f.count = size;
     if (size) memcpy(f.f, table, size * sizeof f.f[0]);
-    bool scanout = false;
-    uint32_t n = tt_xp_pick_modifiers(&f, nb, (const uint64_t *)a, na, (uint64_t *)out, &scanout);
-    return (int)(n | (scanout ? 0x40000000u : 0));
+    if (what == 3) { uint64_t sw[2]; memcpy(sw, b, sizeof sw); return tt_xp_suboptimal(&f, nb, (const uint64_t *)a, na, sw[0], sw[1] != 0); }
+    uint32_t nscan = 0;
+    uint32_t n = tt_xp_pick_modifiers(&f, nb, (const uint64_t *)a, na, (uint64_t *)out, &nscan);
+    return (int)(n | (nscan << 16));
 }
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
 static ULONG_PTR injected_extra;                      /* dwExtraInfo of the last SendInput event (GetMessageExtraInfo) */

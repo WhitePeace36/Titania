@@ -40,10 +40,18 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *info);   /* user32.cpp: answers fo
  *
  * Formats (linux-dmabuf v4 feedback): XP_FORMATS lists the pairs best first, as the feedback for
  * the window's content surface has them; while the window is fullscreen, those of a scan-out
- * tranche carry XPF_SCANOUT, and the presenter then allocates with these only, so the compositor
- * can put the images on a plane without composing. When that list changes (the window goes
- * fullscreen or leaves it, another output or GPU), the owner says XP_SUBOPTIMAL once: the
- * swapchain keeps working and reports VK_SUBOPTIMAL_KHR until the application makes a new one. */
+ * tranche carry XPF_SCANOUT, and the presenter then allocates with these first (so the compositor
+ * can put the images on a plane without composing), with every pair both sides take if the driver
+ * refuses them. When that list changes (the window goes fullscreen or leaves it, another output or
+ * GPU), the owner sends XP_FORMATS again and the presenter decides, as Mesa's WSI does, whether a
+ * new swapchain would be allocated better (tt_xp_suboptimal): only then does the swapchain report
+ * VK_SUBOPTIMAL_KHR until the application makes a new one; it keeps working either way.
+ *
+ * A presenter of the owner's own on the window (Vulkan WSI, EGL) owns the content surface while it
+ * is there: with linux-drm-syncobj-v1 in the compositor nothing of another process is committed
+ * meanwhile (frames go back after a frame's time), explicit sync is not offered to new swapchains,
+ * and XP_SUBOPTIMAL tells the running ones that a new swapchain would do better, when such a
+ * presenter appears (theirs have explicit sync) and when the last one goes (theirs have not). */
 enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5, XP_TIMELINE = 6, XP_SUBOPTIMAL = 7 };
 #define XP_TIMELINE_ACQUIRE 0xFFFFFFFFu
 /* XP_PRESENT: flags = the VkPresentModeKHR, point = the frame's timeline point (0: implicit sync),
@@ -56,9 +64,18 @@ enum { XPF_SCANOUT = 1 };   /* tt_xp_formats.f[].flags, tt_dmabuf_fmt.flags */
 struct tt_dmabuf_fmt { uint32_t format, flags; uint64_t modifier; };
 struct tt_xp_formats { uint32_t op, count, flags, pad; tt_dmabuf_fmt f[TT_XP_MAX_FORMATS]; };
 /* the modifiers to allocate `format` with: those in `ours` (the device's) the owner's compositor
- * takes, only the scan-out ones if there are any (*scanout); all of `ours` when the owner has no
- * dmabuf list at all. Returns how many were written to out (room for n). */
-uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t *out, bool *scanout);
+ * takes, in its order, the *nscan scan-out ones first; all of `ours` when the owner has no dmabuf
+ * list at all. Returns how many were written to out (room for n). */
+uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t *out, uint32_t *nscan);
+/* Is a swapchain whose images have `modifier` worse than a new one would be, now that the owner's
+ * list is `f`? Only if the compositor no longer takes that modifier while it takes another the
+ * device has, or if it offers scan-out modifiers the device has and this is none of them (and the
+ * driver did not refuse those when the swapchain was made: scanout_refused). */
+bool tt_xp_suboptimal(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t modifier, bool scanout_refused);
+/* the owner's side, for tests: the modifier of the images of the newest channel to hwnd, how often
+ * its list of formats was sent again, whether it has an acquire timeline; false: no channel */
+bool tt_xp_owner_info(HWND hwnd, uint64_t out[3]);
+void tt_xwin_local_presenter(HWND hwnd, bool there);   /* wayland.cpp tells xwindow.cpp, under tt_wl_lock */
 int  tt_xwin_channel(HWND h, tt_xwin_info *info);   /* connected socket, or -1 */
 bool tt_xp_send(int sock, const void *msg, size_t n, int fd);
 ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms);   /* -1 error/EOF, 0 timeout */
@@ -70,15 +87,19 @@ ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms);   /*
  * (0: no linux-dmabuf). `wait`: start the surface's feedback and give it a moment to arrive. */
 uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *out, bool wait);
 /* test hooks: a feedback of two tranches (the first scan-out) over a format table, through the
- * listeners (counts in bytes); every surface tranche counts as scan-out */
+ * listeners (counts in bytes); what the lists of windows look like from now on: mode 1 = every pair
+ * of a fullscreen window's surface feedback is scan-out, 2 = every pair but those with `modifier`,
+ * | 4 = the list in reverse order (fullscreen or not) */
 int  tt_wl_test_dmabuf_feedback(const void *table, uint32_t size, const void *scan, uint32_t nscan, const void *rest, uint32_t nrest, tt_dmabuf_fmt *out, int max);
-void tt_wl_test_dmabuf_scanout(bool on);
+void tt_wl_test_dmabuf_scanout(int mode, uint64_t modifier);
 struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uint64_t modifier, uint32_t offset, uint32_t stride,
                                       void (*release)(void *), void *data);
 void tt_wl_buffer_destroy(struct wl_buffer *b);
 /* linux-drm-syncobj-v1: is it there and may frames of other processes use it on this window (no
  * presenter of our own on its content surface, which would own the surface's one syncobj object) */
 bool tt_wl_syncobj_usable(tt_window *w);
+/* ... and with such a presenter there, nothing of another process may be committed at all */
+bool tt_wl_remote_blocked(tt_window *w);
 struct wp_linux_drm_syncobj_timeline_v1;
 struct wp_linux_drm_syncobj_timeline_v1 *tt_wl_syncobj_import(int fd);   /* NULL: no protocol, or fd is no DRM syncobj */
 void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t);
@@ -92,12 +113,16 @@ struct tt_wl_frame {
     void (*shown)(void *data, int64_t ns);
     void *shown_data;
 };
-/* false: not on screen (or its points cannot be used: the buffer was not committed); frame_done
+/* false: not on screen (or a presenter of our own has the surface: the buffer was not committed); frame_done
  * (Wayland event thread, under tt_wl_lock) when the compositor wants the next frame */
 bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f = NULL);
+/* TITANIA_EXPLICIT_SYNC=0 turns explicit sync off (either side of a channel). For tests,
+ * TITANIA_EXPLICIT_SYNC=poll keeps it and waits for release points with timed waits, as on kernels
+ * without DRM_IOCTL_SYNCOBJ_EVENTFD (before Linux 6.6). */
 bool tt_xp_explicit_sync(void);
 /* TITANIA_XP_STATS=1: both sides log what a swapchain on another process's window costs: the
- * presenter the time in vkQueuePresentKHR (wall and CPU), the owner the time from there to the
- * commit and to the screen (wp_presentation) */
-bool tt_xp_stats(void);   /* TITANIA_EXPLICIT_SYNC=0 turns it off (either side of a channel) */
+ * presenter the time in vkQueuePresentKHR (wall and CPU), how many presents waited for the GPU on
+ * the CPU and how many frames were handed over while still rendering; the owner the time from the
+ * present to the commit and to the screen (wp_presentation) */
+bool tt_xp_stats(void);
 int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */

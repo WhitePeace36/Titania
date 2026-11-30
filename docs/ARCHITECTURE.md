@@ -360,13 +360,22 @@ suspend for the tests; `TITANIA_TICK_START_MS` shifts the interrupt time (tick w
   presenter owns one acquire timeline per swapchain and one release timeline per image, passes
   their fds over the channel, turns each present's fence into the frame's acquire point, and takes
   an image back when the compositor signals its release point (or the owner returns the frame
-  uncommitted); the owner sets both points with each commit. A window the owner presents into
-  itself (Vulkan, GL) keeps implicit sync: the surface's one syncobj object is the WSI's.
-  `TITANIA_EXPLICIT_SYNC=0` turns it off. The formats offered come from the `linux-dmabuf` v4
-  feedback of the content surface; while the window is fullscreen the presenter allocates with the
-  scan-out tranche's modifiers, and a swapchain made before the list changed reports
-  `VK_SUBOPTIMAL_KHR`. `TITANIA_XP_STATS=1` logs the time in `vkQueuePresentKHR` (presenter) and
-  from there to the commit and the screen (owner, `wp_presentation`). This is how Chromium's GPU process (ANGLE on D3D11 over DXVK)
+  uncommitted); the owner sets both points with each commit, and a `VK_KHR_swapchain_maintenance1`
+  present fence carries the frame's own sync file. While the owner presents into the window
+  itself (Vulkan WSI, EGL), that presenter owns the content surface and its one syncobj object:
+  with `linux-drm-syncobj-v1` in the compositor nothing of another process is committed meanwhile
+  (a commit without points would be the protocol error `no_acquire_point`); its frames go back
+  after a frame's time, new swapchains are not offered explicit sync, and running ones report
+  `VK_SUBOPTIMAL_KHR` when such a presenter appears or the last one goes.
+  `TITANIA_EXPLICIT_SYNC=0` turns explicit sync off. The formats offered come from the
+  `linux-dmabuf` v4 feedback of the content surface; while the window is fullscreen the presenter
+  allocates with the scan-out tranche's modifiers first (all common ones if the driver refuses
+  those, then linear). When the list changes the owner sends it again and the presenter applies
+  Mesa's rule: the swapchain reports `VK_SUBOPTIMAL_KHR` only if its modifier is no longer taken,
+  or if the compositor now offers scan-out modifiers of the device's that it is not among; a list
+  that merely changed does not. `TITANIA_XP_STATS=1` logs the time in `vkQueuePresentKHR`, the
+  presents that waited for the GPU on the CPU and the frames handed over while still rendering
+  (presenter), and the time to the commit and the screen (owner, `wp_presentation`). This is how Chromium's GPU process (ANGLE on D3D11 over DXVK)
   renders into the browser's window. Not yet across processes: messages (`SendMessage`/
   `PostMessage`), `FindWindow`/`EnumWindows`, `SetParent` (Chromium's DirectComposition child
   windows would need it), GDI on another process's window.
