@@ -7,6 +7,8 @@
 #include "hid.h"
 #include "com.h"
 #include "istream.h"
+#include "gdi.h"
+#include "display.h"
 #include <initializer_list>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -54,11 +56,33 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromGdiDisplayName(void *p)
     d->hAdapter = kmt_adapter; d->AdapterLuid = kmt_luid; d->VidPnSourceId = (UINT)(idx - 1);
     return 0;
 }
+/* the monitor a window is on: the output the compositor shows its surface on (wl_surface.enter),
+ * else its fullscreen monitor, else the primary; child windows use their toplevel */
+static int window_monitor(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    for (int depth = 0; w && !w->wl && w->parent && depth < 64; depth++) w = tt_window_get(w->parent);
+    if (!w) return 0;
+    int i = w->wl ? tt_wl_window_monitor(w->wl) : -1;
+    if (i < 0 && w->fullscreen) i = w->fs_monitor;
+    return i >= 0 && i < tt_wl_monitor_count() ? i : 0;
+}
+/* D3DKMT_OPENADAPTERFROMHDC: the source of the monitor the DC belongs to (display DCs: theirs;
+ * window DCs: their window's; memory DCs: the primary). Not a DC: STATUS_INVALID_PARAMETER. */
 static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromHdc(void *p)
 {
     struct D { HDC hDc; UINT hAdapter; LUID_ AdapterLuid; UINT VidPnSourceId; } *d = (D *)p;
     if (!d) return (NTSTATUS)0xC000000D;
-    d->hAdapter = kmt_adapter; d->AdapterLuid = kmt_luid; d->VidPnSourceId = 0;
+    int kind = -1, mon = 0; HWND hwnd = nullptr;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(d->hDc);
+        if (dc) { kind = dc->kind; mon = dc->monitor; hwnd = dc->hwnd; }
+    }
+    if (kind < 0) return (NTSTATUS)0xC000000D;
+    if (kind == 1 && hwnd) mon = window_monitor(hwnd);
+    else if (kind != 2 || mon < 0 || mon >= tt_wl_monitor_count()) mon = 0;
+    d->hAdapter = kmt_adapter; d->AdapterLuid = kmt_luid; d->VidPnSourceId = (UINT)mon;
     return 0;
 }
 static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromLuid(void *p)
@@ -101,11 +125,90 @@ static WINAPI NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
     d->AvailableForReservation = d->Budget / 2;
     return 0;
 }
+/* the vertical timing of monitor mon's current mode, for the beam position: the EDID's preferred
+ * detailed timing when the monitor runs that mode, else a CVT reduced-blanking estimate (vblank
+ * >= 460 us, >= 13 lines; what most panels at non-native modes use). Cached per monitor: the
+ * EDID comes from sysfs, too slow for a scanline spin loop. Packed in one word (no torn reads):
+ * vactive 16 | vtotal 16 | mode refresh mHz 20 | name hash 12. */
+static uint64_t vtiming_cache[16];
+static void kmt_vtiming(int mon, UINT *vactive, UINT *vtotal)
+{
+    tt_monitor *m = tt_wl_monitor(mon);
+    int h = m->native_h > 0 ? m->native_h : 1080, mhz = m->refresh_mhz > 0 ? m->refresh_mhz : 60000;
+    uint32_t nh = 0;
+    for (const char *c = m->name; *c; c++) nh = nh * 31 + (uint8_t)*c;
+    uint64_t key = (uint64_t)(h & 0xffff) | (uint64_t)(mhz & 0xfffff) << 32 | (uint64_t)(nh & 0xfff) << 52;
+    const uint64_t key_mask = 0xffff | 0xfffffull << 32 | 0xfffull << 52;
+    uint64_t c = mon >= 0 && mon < 16 ? __atomic_load_n(&vtiming_cache[mon], __ATOMIC_RELAXED) : 0;
+    if (c && (c & key_mask) == key) { *vactive = (UINT)h; *vtotal = (UINT)(c >> 16 & 0xffff); return; }
+    tt_display_mon dm;
+    tt_display_monitor(mon, &dm);
+    uint64_t vt = 0;
+    if (dm.pref_w == m->native_w && dm.pref_h == h && dm.pref_pixel_rate && dm.pref_htotal > 0 && dm.pref_vtotal > h) {
+        /* only when the EDID timing gives the mode's refresh (within 0.5%) */
+        uint64_t r = dm.pref_pixel_rate * 1000 / ((uint64_t)dm.pref_htotal * dm.pref_vtotal);
+        if (r * 200 >= (uint64_t)mhz * 199 && r * 200 <= (uint64_t)mhz * 201) vt = (uint64_t)dm.pref_vtotal;
+    }
+    if (!vt) {
+        int64_t frame_ns = 1000000000000LL / mhz, active_ns = frame_ns - 460000;
+        vt = active_ns > frame_ns / 4 ? (uint64_t)((h * frame_ns + active_ns - 1) / active_ns) : (uint64_t)h * 4 / 3;
+        if (vt < (uint64_t)h + 13) vt = (uint64_t)h + 13;
+    }
+    if (vt > 0xffff) vt = 0xffff;
+    *vactive = (UINT)h; *vtotal = (UINT)vt;
+    if (mon >= 0 && mon < 16) __atomic_store_n(&vtiming_cache[mon], key | vt << 16, __ATOMIC_RELAXED);
+}
+/* D3DKMT_GETSCANLINE { hAdapter; VidPnSourceId; BOOLEAN InVerticalBlank; UINT ScanLine }: the beam
+ * position on the monitor's vblank grid (vblank.cpp, phase-locked to wp_presentation feedback).
+ * Line 0 starts at the vblank's end, as on Windows: lines [0, vactive) are scanout, [vactive,
+ * vtotal) the blanking interval that ends with the grid's vblank instant. */
 static WINAPI NTSTATUS tt_D3DKMTGetScanLine(void *p)
 {
-    /* { D3DKMT_HANDLE hAdapter; VIDPN_SOURCE_ID; BOOLEAN InVerticalBlank; UINT ScanLine; } */
-    uint8_t *b = ((uint8_t*)p); uint64_t t = tt_monotonic_100ns() % 166667;   /* ~60 Hz synthetic beam */
-    b[8] = t > 160000; *(UINT *)(b + 12) = (UINT)(t * 1125 / 166667);
+    struct D { UINT hAdapter; UINT VidPnSourceId; BOOLEAN InVerticalBlank; UINT ScanLine; } *d = (D *)p;
+    if (!d || d->hAdapter != kmt_adapter || d->VidPnSourceId >= (UINT)tt_wl_monitor_count()) return (NTSTATUS)0xC000000D;
+    int mon = (int)d->VidPnSourceId;
+    UINT vactive, vtotal;
+    kmt_vtiming(mon, &vactive, &vtotal);
+    tt_vblank_info v;
+    int64_t now = tt_vblank_now();
+    tt_vblank_query(mon, now, &v);
+    UINT line = (UINT)((uint64_t)(now - v.last_ns) * vtotal / (uint64_t)v.period_ns);
+    if (line >= vtotal) line = vtotal - 1;
+    d->InVerticalBlank = line >= vactive;
+    d->ScanLine = line;
+    return 0;
+}
+/* D3DKMT_WAITFORVERTICALBLANKEVENT { hAdapter; hDevice; VidPnSourceId }: sleeps until the
+ * monitor's next vblank. hDevice is optional (0 or a device of the adapter). */
+static NTSTATUS vblank_args(UINT adapter, UINT source)
+{
+    if (adapter != kmt_adapter || source >= (UINT)tt_wl_monitor_count()) return (NTSTATUS)0xC000000D;
+    return 0;
+}
+static WINAPI NTSTATUS tt_D3DKMTWaitForVerticalBlankEvent(void *p)
+{
+    struct D { UINT hAdapter, hDevice, VidPnSourceId; } *d = (D *)p;
+    if (!d) return (NTSTATUS)0xC000000D;
+    if (NTSTATUS st = vblank_args(d->hAdapter, d->VidPnSourceId)) return st;
+    tt_vblank_wait((int)d->VidPnSourceId, tt_vblank_now());
+    return 0;
+}
+/* D3DKMT_WAITFORVERTICALBLANKEVENT2 { hAdapter; hDevice; VidPnSourceId; NumObjects;
+ * HANDLE ObjectHandleArray[8] }: the vblank or the first of the objects to be signaled.
+ * The objects are waited on with millisecond timeouts, the rest of the interval on the grid. */
+static WINAPI NTSTATUS tt_D3DKMTWaitForVerticalBlankEvent2(void *p)
+{
+    struct D { UINT hAdapter, hDevice, VidPnSourceId, NumObjects; HANDLE ObjectHandleArray[8]; } *d = (D *)p;
+    if (!d || d->NumObjects > 8) return (NTSTATUS)0xC000000D;
+    if (NTSTATUS st = vblank_args(d->hAdapter, d->VidPnSourceId)) return st;
+    int mon = (int)d->VidPnSourceId;
+    int64_t now = tt_vblank_now(), next = tt_vblank_next(mon, now);
+    if (d->NumObjects) {
+        DWORD r = tt_wait(d->NumObjects, d->ObjectHandleArray, false, (DWORD)((next - now) / 1000000), false);
+        if (r == 0xFFFFFFFF) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
+        if (r != 0x102 /* WAIT_TIMEOUT */) return 0;
+    }
+    tt_vblank_wait(mon, now);
     return 0;
 }
 
@@ -117,7 +220,7 @@ TT_EXPORTS("gdi32", gdi32, TT_X(SetWindowRgn),
     TT_X(D3DKMTQueryResourceInfoFromNtHandle), TT_X(D3DKMTShareObjects), TT_X(D3DKMTOpenAdapterFromHdc), TT_X(D3DKMTOpenAdapterFromGdiDisplayName),
     TT_X(D3DKMTEnumAdapters2), TT_X(D3DKMTQueryAdapterInfo), TT_X(D3DKMTCheckVidPnExclusiveOwnership), TT_X(D3DKMTSetVidPnSourceOwner),
     TT_X(D3DKMTQueryVideoMemoryInfo), TT_X(D3DKMTOpenAdapterFromDeviceName), TT_X(D3DKMTAcquireKeyedMutex), TT_X(D3DKMTReleaseKeyedMutex),
-    TT_X(D3DKMTGetScanLine))
+    TT_X(D3DKMTGetScanLine), TT_X(D3DKMTWaitForVerticalBlankEvent), TT_X(D3DKMTWaitForVerticalBlankEvent2))
 
 /* ------------------------------------------------------------------ shell32: known folders */
 
@@ -746,7 +849,15 @@ static WINAPI UINT tt_timeSetEvent(UINT d, UINT r, void *cb, DWORD_PTR u, UINT f
 static WINAPI UINT tt_timeKillEvent(UINT id) { (void)id; return 0; }
 
 static WINAPI LONG tt_DwmIsCompositionEnabled(BOOL *e) { *e = TRUE; return S_OK; }
-static WINAPI LONG tt_DwmFlush(void) { struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL); return S_OK; }
+/* DwmFlush: returns at the next composition, i.e. the next vblank of the monitor this process's
+ * focus window is on (else the primary's), on the grid of wp_presentation feedback. Not alertable. */
+static WINAPI LONG tt_DwmFlush(void)
+{
+    int mon = tt_wl_focus_monitor();
+    if (mon < 0 || mon >= tt_wl_monitor_count()) mon = 0;
+    tt_vblank_wait(mon, tt_vblank_now());
+    return S_OK;
+}
 static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 {
     tt_window *w = tt_window_get(h);
@@ -757,14 +868,62 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n) { (void)h; (void)a; (void)v; (void)n; return S_OK; }
 static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m) { (void)h; (void)m; return S_OK; }
 static WINAPI LONG tt_DwmEnableMMCSS(BOOL e) { (void)e; return S_OK; }
+/* DWM_TIMING_INFO (pack 1, 292 bytes): the primary's vblank grid in QPC units (Titania's QPC is
+ * CLOCK_MONOTONIC in 100 ns). Since Windows 8.1 hwnd must be NULL. Integer rates are {Hz, 1} as
+ * Windows reports them, fractional ones {mHz, 1000}. The composition fields follow the refresh
+ * (the compositor composes once per vblank). */
+#pragma pack(push, 1)
+struct DWM_TIMING_INFO_ {
+    UINT32 cbSize; UINT32 rateRefresh[2]; ULONGLONG qpcRefreshPeriod; UINT32 rateCompose[2];
+    ULONGLONG qpcVBlank, cRefresh; UINT cDXRefresh; ULONGLONG qpcCompose, cFrame; UINT cDXPresent;
+    ULONGLONG cRefreshFrame, cFrameSubmitted; UINT cDXPresentSubmitted; ULONGLONG cFrameConfirmed;
+    UINT cDXPresentConfirmed; ULONGLONG cRefreshConfirmed; UINT cDXRefreshConfirmed; ULONGLONG cFramesLate;
+    UINT cFramesOutstanding; ULONGLONG cFrameDisplayed, qpcFrameDisplayed, cRefreshFrameDisplayed, cFrameComplete,
+        qpcFrameComplete, cFramePending, qpcFramePending, cFramesDisplayed, cFramesComplete, cFramesPending,
+        cFramesAvailable, cFramesDropped, cFramesMissed, cRefreshNextDisplayed, cRefreshNextPresented,
+        cRefreshesDisplayed, cRefreshesPresented, cRefreshStarted, cPixelsReceived, cPixelsDrawn, cBuffersEmpty;
+};
+#pragma pack(pop)
+static_assert(sizeof(DWM_TIMING_INFO_) == 292 && __builtin_offsetof(DWM_TIMING_INFO_, qpcVBlank) == 28
+              && __builtin_offsetof(DWM_TIMING_INFO_, qpcCompose) == 48 && __builtin_offsetof(DWM_TIMING_INFO_, cFrame) == 56, "dwmapi.h layout");
 static WINAPI LONG tt_DwmGetCompositionTimingInfo(HWND h, void *t)
 {
-    (void)h; uint8_t *b = ((uint8_t*)t); UINT sz = *(UINT *)b; memset(b + 4, 0, sz - 4);
-    tt_monitor *m = tt_wl_monitor(0);
-    *(UINT *)(b + 4) = (UINT)m->refresh_mhz; *(UINT *)(b + 8) = 1000;   /* rateRefresh */
-    *(ULONGLONG *)(b + 12) = (ULONGLONG)(10000000000LL / (m->refresh_mhz ? m->refresh_mhz : 60000));   /* qpcRefreshPeriod */
+    DWM_TIMING_INFO_ *ti = (DWM_TIMING_INFO_ *)t;
+    if (!ti) return E_INVALIDARG;
+    if (ti->cbSize != sizeof *ti) return (LONG)0x88980090;   /* MILERR_MISMATCHED_SIZE */
+    if (h) return E_INVALIDARG;
+    tt_vblank_info v;
+    tt_vblank_query(0, tt_vblank_now(), &v);
+    memset(ti, 0, sizeof *ti);
+    ti->cbSize = sizeof *ti;
+    UINT num = v.refresh_mhz % 1000 ? (UINT)v.refresh_mhz : (UINT)(v.refresh_mhz / 1000), den = v.refresh_mhz % 1000 ? 1000 : 1;
+    ti->rateRefresh[0] = ti->rateCompose[0] = num;
+    ti->rateRefresh[1] = ti->rateCompose[1] = den;
+    ti->qpcRefreshPeriod = (ULONGLONG)(v.period_ns / 100);
+    ti->qpcVBlank = (ULONGLONG)(v.last_ns / 100);
+    ti->cRefresh = v.count;
+    ti->qpcCompose = (ULONGLONG)((v.present_ns > 0 ? v.present_ns : v.last_ns) / 100);
+    ti->cFrame = v.presents;
     return S_OK;
 }
+/* the test hook (TITANIA_TEST_HOOKS=1): feedback for monitor mon as a wp_presentation event would
+ * give it (in: CLOCK_MONOTONIC ns, refresh ns, msc, vsync; NULL: none), then that monitor's state
+ * now (out: period ns, last vblank ns, count, presents, anchored, refresh mHz) */
+static WINAPI BOOL tt_TitaniaVblankTest(int mon, const LONGLONG *in, LONGLONG *out)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1' || mon < 0 || mon >= tt_wl_monitor_count()) return FALSE;
+    if (in) tt_vblank_feedback(tt_wl_monitor(mon)->output, in[0], in[1], (uint64_t)in[2], in[3] != 0);
+    if (out) {
+        tt_vblank_info v;
+        tt_vblank_query(mon, tt_vblank_now(), &v);
+        out[0] = v.period_ns; out[1] = v.last_ns; out[2] = (LONGLONG)v.count; out[3] = (LONGLONG)v.presents;
+        out[4] = v.anchored; out[5] = v.refresh_mhz;
+    }
+    return TRUE;
+}
+/* deprecated since Windows 8.1: always E_NOTIMPL there */
+static WINAPI LONG tt_DwmSetPresentParameters(HWND h, void *p) { (void)h; (void)p; return E_NOTIMPL; }
 static WINAPI LONG tt_DwmGetColorizationColor(DWORD *c, BOOL *o) { *c = 0xFF336699; *o = TRUE; return S_OK; }
 static WINAPI LONG tt_DwmEnableBlurBehindWindow(HWND h, const void *b) { (void)h; (void)b; return S_OK; }
 
@@ -775,7 +934,7 @@ TT_EXPORTS("winmm", winmm,
     TT_X(midiOutGetNumDevs), TT_X(timeSetEvent), TT_X(timeKillEvent))
 TT_EXPORTS("dwmapi", dwmapi,
     TT_X(DwmIsCompositionEnabled), TT_X(DwmFlush), TT_X(DwmGetWindowAttribute), TT_X(DwmSetWindowAttribute), TT_X(DwmExtendFrameIntoClientArea),
-    TT_X(DwmEnableMMCSS), TT_X(DwmGetCompositionTimingInfo), TT_X(DwmGetColorizationColor), TT_X(DwmEnableBlurBehindWindow))
+    TT_X(DwmEnableMMCSS), TT_X(DwmGetCompositionTimingInfo), TT_X(DwmSetPresentParameters), TT_X(TitaniaVblankTest), TT_X(DwmGetColorizationColor), TT_X(DwmEnableBlurBehindWindow))
 /* ------------------------------------------------------------------ kernel32/advapi32/msvcrt extras DXVK imports */
 
 static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)

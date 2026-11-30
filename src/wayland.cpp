@@ -43,6 +43,7 @@
 #include "tearing-control-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "kde-output-order-v1-client-protocol.h"   /* optional, KWin only */
+#include "presentation-time-client-protocol.h"
 #include <algorithm>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "xwindow.h"
@@ -86,6 +87,11 @@ struct tt_wl_window {
     int probe_x = -1, probe_y = 0, nframes = 0;
     uint32_t frame_px[64];
     RECT frame_damage[64];
+    /* vblank timing (vblank.cpp): one outstanding wp_presentation feedback per surface, and the
+     * outputs the toplevel surface is on (wl_surface.enter/leave) */
+    struct pres_req *fb_main, *fb_content;
+    struct wl_output *out_last;    /* the output entered last and not left since */
+    uint32_t out_mask;             /* bit i: on wl.monitors[i] */
 };
 
 static struct {
@@ -120,6 +126,8 @@ static struct {
     struct wl_data_device_manager *data_device_mgr;
     struct wl_data_device *data_device;      /* the clipboard (selection) */
     struct kde_output_order_v1 *kde_order;   /* KDE-specific: user's primary output */
+    struct wp_presentation *presentation;    /* vblank timing (vblank.cpp) */
+    clockid_t pres_clock = CLOCK_MONOTONIC;
     char order_first[64], order_pending[64];
     struct xkb_context *xkb;
     struct xkb_keymap *keymap;
@@ -212,6 +220,103 @@ tt_monitor *tt_wl_monitor(int i)
     return &wl.monitors[i];
 }
 
+/* ------------------------------------------------------------------ vblank timing (vblank.cpp) */
+
+/* wp_presentation feedback: one outstanding request per surface. The toplevel surface asks with
+ * each commit Titania makes; the content subsurface (committed by the Vulkan WSI, EGL or Titania)
+ * asks again whenever the previous request completes, so a presenting game keeps the vblank
+ * timing phase-locked. A request ends with presented or discarded (also when its surface goes):
+ * the listener frees it, the window struct is never freed (see tt_wl_destroy). */
+struct pres_req { struct tt_wl_window *ww; bool content; struct wl_output *out; };
+static void pres_request(struct tt_wl_window *ww, bool content);
+static void pres_clock_id(void *d, struct wp_presentation *p, uint32_t clk) { (void)d; (void)p; wl.pres_clock = (clockid_t)clk; }
+static const struct wp_presentation_listener pres_listener = { pres_clock_id };
+static void fb_sync_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)f; ((pres_req *)d)->out = o; }
+static void fb_finish(pres_req *r, struct wp_presentation_feedback *f)
+{
+    wp_presentation_feedback_destroy(f);
+    tt_wl_lock();
+    struct tt_wl_window *ww = r->ww;
+    if (r->content) {
+        if (ww->fb_content == r) ww->fb_content = NULL;
+        if (ww->vk_surface) pres_request(ww, true);
+    } else if (ww->fb_main == r) ww->fb_main = NULL;
+    tt_wl_unlock();
+    delete r;
+}
+static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
+                         uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    pres_req *r = (pres_req *)d;
+    int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
+    if (wl.pres_clock != CLOCK_MONOTONIC) {   /* another clock (CLOCK_MONOTONIC_RAW, ...): shift by the clocks' offset now */
+        struct timespec a, b;
+        clock_gettime(wl.pres_clock, &a); clock_gettime(CLOCK_MONOTONIC, &b);
+        ns += ((int64_t)b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+    }
+    tt_wl_lock();
+    struct wl_output *o = r->out ? r->out : r->ww->out_last;
+    if (!o && wl.nmonitors) o = (struct wl_output *)wl.monitors[0].output;
+    tt_wl_unlock();
+    if (o) tt_vblank_feedback(o, ns, refresh, ((uint64_t)seq_hi << 32) | seq_lo, flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
+    fb_finish(r, f);
+}
+static void fb_discarded(void *d, struct wp_presentation_feedback *f) { fb_finish((pres_req *)d, f); }
+static const struct wp_presentation_feedback_listener fb_listener = { fb_sync_output, fb_presented, fb_discarded };
+/* under the lock, before the commit it is for */
+static void pres_request(struct tt_wl_window *ww, bool content)
+{
+    struct wl_surface *s = content ? ww->vk_surface : ww->surface;
+    pres_req *&cur = content ? ww->fb_content : ww->fb_main;
+    if (!wl.presentation || !s || cur) return;
+    cur = new pres_req{ ww, content, NULL };
+    wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, s), &fb_listener, cur);
+}
+
+/* which outputs the toplevel surface is on */
+static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_wl_lock();
+    int i = output_index(o);
+    if (i >= 0) { ww->out_mask |= 1u << i; ww->out_last = o; }
+    tt_wl_unlock();
+}
+static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_wl_lock();
+    int i = output_index(o);
+    if (i >= 0) ww->out_mask &= ~(1u << i);
+    if (ww->out_last == o) {
+        ww->out_last = NULL;
+        for (int k = 0; k < wl.nmonitors; k++) if (ww->out_mask & (1u << k)) { ww->out_last = (struct wl_output *)wl.monitors[k].output; break; }
+    }
+    tt_wl_unlock();
+}
+static void surf_scale(void *d, struct wl_surface *s, int32_t f) {}
+static void surf_transform(void *d, struct wl_surface *s, uint32_t t) {}
+static const struct wl_surface_listener surface_listener = { surf_enter, surf_leave, surf_scale, surf_transform };
+
+int tt_wl_window_monitor(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return -1;
+    tt_wl_lock();
+    int i = ww->out_last ? output_index(ww->out_last) : -1;
+    tt_wl_unlock();
+    return i;
+}
+int tt_wl_focus_monitor(void)
+{
+    if (!tt_wl_available()) return -1;
+    tt_wl_lock();
+    struct tt_wl_window *ww = wl.keyboard_focus;
+    int i = ww && ww->out_last ? output_index(ww->out_last) : -1;
+    if (i < 0 && ww && ww->fullscreen && ww->win) i = ww->win->fs_monitor;
+    tt_wl_unlock();
+    return i;
+}
+
 /* ------------------------------------------------------------------ shm background buffer */
 
 static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
@@ -287,6 +392,7 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     if (damage && (ww->surf_w == g->w && ww->surf_h == g->h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
     else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+    pres_request(ww, false);
     wl_surface_commit(ww->surface);
     if (ww->probe_x >= 0) {
         int i = ww->nframes++;
@@ -506,6 +612,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     ww->app_w = report_w; ww->app_h = report_h;
     update_vk_viewport(ww);
     attach_background(ww);
+    pres_request(ww, false);
     wl_surface_commit(ww->surface);
     ww->configured = true;
     tt_window *w = ww->win;
@@ -525,7 +632,7 @@ static void create_surfaces(struct tt_wl_window *ww)
 {
     if (ww->surface || !wl.ok) return;
     ww->surface = wl_compositor_create_surface(wl.compositor);
-    wl_surface_set_user_data(ww->surface, ww);
+    wl_surface_add_listener(ww->surface, &surface_listener, ww);
     if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
     if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl.fscale_mgr, ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
@@ -914,6 +1021,7 @@ static void ensure_vk_surface(struct tt_wl_window *ww)
         if (wl.viewporter) ww->vk_viewport = wp_viewporter_get_viewport(wl.viewporter, ww->vk_surface);
         update_vk_viewport(ww);
         if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
+        pres_request(ww, true);
     }
 }
 /* TITANIA_ALLOW_TEARING: async presentation for what Titania presents itself on the content surface
@@ -1812,6 +1920,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && version >= 3) { wl.dmabuf = BIND(zwp_linux_dmabuf_v1_interface, 3); zwp_linux_dmabuf_v1_add_listener(wl.dmabuf, &dmabuf_listener, NULL); }
     else if (!strcmp(iface, xdg_activation_v1_interface.name)) wl.activation = BIND(xdg_activation_v1_interface, 1);
     else if (!strcmp(iface, wl_output_interface.name)) add_output(BIND(wl_output_interface, 4));
+    else if (!strcmp(iface, wp_presentation_interface.name)) { wl.presentation = BIND(wp_presentation_interface, 1); wp_presentation_add_listener(wl.presentation, &pres_listener, NULL); }
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {}

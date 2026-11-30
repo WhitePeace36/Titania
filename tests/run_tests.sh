@@ -243,6 +243,7 @@ run "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug 
 rm -rf "$HIDDIR"
 DRMDIR=$(mktemp -d)
 run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" sh -c "python3 -I ../../tests/fake_drm.py $DRMDIR >/dev/null && env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_DRM_ROOT=$DRMDIR ../titania display.exe"
+run "dwm (vblank timing headless: DwmFlush, DwmGetCompositionTimingInfo, D3DKMTGetScanLine/WaitForVerticalBlankEvent, injected feedback)" "DWM OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
 rm -rf "$DRMDIR"
 # a real kernel HID device through /dev/uhid (HIDIOC* feature/input/output reports); needs access to
 # /dev/uhid and to the hidraw node it makes (setup in tests/uhid_dev.py)
@@ -424,6 +425,31 @@ if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
         WAYLAND_DISPLAY=titania-kwin-$$ wayland_tests "KWin virtual"; ran_wayland=1
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else skip "Wayland tests on KWin" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
+    [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
+fi
+# vblank timing from real wp_presentation feedback: a private headless Weston at 144 Hz (DwmFlush
+# paces at 144 Hz, the grid follows the compositor), and KWin with two outputs (one grid per source)
+if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null; then
+    WR=${TITANIA_WESTON_RENDERER:-gl}; WR=${WR%% *}
+    weston --backend=headless --renderer=$WR --width=1280 --height=720 --refresh-rate=144000 --socket=titania-weston144-$$ --idle-time=0 >/dev/null 2>&1 &
+    WPID=$!; sleep 2
+    if kill -0 $WPID 2>/dev/null; then
+        run "dwm on Weston at 144 Hz (presentation feedback anchors the vblank grid)" "DWM WAYLAND OK" env WAYLAND_DISPLAY=titania-weston144-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe wayland 144
+        kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
+    else skip "dwm on Weston at 144 Hz" "weston failed to start"; fi
+fi
+if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
+    KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
+    KPID=
+    if [ -n "$KBUS_ADDR" ]; then
+        DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --output-count 2 --socket titania-kwin2-$$ --width 1280 --height 720 >/dev/null 2>&1 &
+        KPID=$!; sleep 4
+    fi
+    if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
+        run "dwm on KWin with two outputs (a vblank grid per VidPn source)" "DWM MULTI OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe multi
+        kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
+    else skip "dwm on KWin with two outputs" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
 fi
 # the same with the compositor's keymap: KWin (headless Weston has no seat) with a German layout in

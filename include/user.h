@@ -85,6 +85,25 @@ typedef struct {
     void *output;              /* struct wl_output* */
 } tt_monitor;
 
+/* vertical blank timing per monitor (src/vblank.cpp): wp_presentation feedback, else a grid of
+ * the mode's refresh on CLOCK_MONOTONIC phase-locked to the last feedback. Times in ns. */
+typedef struct {
+    int64_t period_ns;         /* refresh period */
+    int64_t last_ns;           /* the latest vblank at or before the queried time */
+    uint64_t count;            /* vblank counter at last_ns (only increases) */
+    int64_t present_ns;        /* the last compositor present seen on this output (0: none) */
+    uint64_t presents;         /* feedback events taken for this output */
+    int refresh_mhz;           /* the rate matching period_ns */
+    bool anchored;             /* the grid is phase-locked to real feedback */
+} tt_vblank_info;
+void    tt_vblank_feedback(void *wl_output, int64_t ns, int64_t refresh_ns, uint64_t msc, bool vsync);   /* any thread */
+void    tt_vblank_query(int mon, int64_t now_ns, tt_vblank_info *out);
+int64_t tt_vblank_next(int mon, int64_t after_ns);   /* the first vblank after after_ns */
+void    tt_vblank_wait(int mon, int64_t after_ns);   /* sleeps until then (futex; new feedback re-aims it) */
+int64_t tt_vblank_now(void);                         /* CLOCK_MONOTONIC */
+int     tt_wl_focus_monitor(void);                   /* the monitor of this process's focus window, -1 none */
+int     tt_wl_window_monitor(struct tt_wl_window *ww);   /* the output its surface is on, -1 unknown */
+
 /* backend (wayland.c) */
 bool  tt_wl_available(void);
 int   tt_wl_monitor_count(void);

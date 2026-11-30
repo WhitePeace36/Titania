@@ -1,0 +1,543 @@
+/* Vertical blank timing (src/vblank.cpp, src/misc.cpp): DwmFlush, DwmGetCompositionTimingInfo,
+ * D3DKMTGetScanLine, D3DKMTWaitForVerticalBlankEvent(2), D3DKMTOpenAdapterFromHdc,
+ * DwmSetPresentParameters.
+ *
+ *   dwm.exe              headless on the fake DRM tree (tests/fake_drm.py: 1920x1080, 1125 lines
+ *                        total, 60 Hz), the grid without feedback and with injected feedback
+ *                        (TITANIA_TEST_HOOKS=1)
+ *   dwm.exe wayland HZ   a painting window on a compositor whose output runs at HZ: real
+ *                        wp_presentation feedback anchors the grid, DwmFlush paces at HZ
+ *   dwm.exe multi        two outputs (kwin_wayland --virtual --output-count 2): each VidPn source
+ *                        has its own grid (injected 144 Hz on DISPLAY2 next to DISPLAY1's 60 Hz)
+ *
+ * Error values: Wine's dwmapi tests (run against Windows) and the documented D3DKMT behaviour. */
+#define _WIN32_WINNT 0x0A00
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <windows.h>
+#include <dwmapi.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+#ifndef MILERR_MISMATCHED_SIZE
+#define MILERR_MISMATCHED_SIZE ((HRESULT)0x88980090)
+#endif
+#define ST_INVALID_PARAMETER ((LONG)0xC000000D)
+#define ST_INVALID_HANDLE ((LONG)0xC0000008)
+
+/* d3dkmthk.h is not in mingw-w64 */
+typedef struct { HDC hDc; UINT hAdapter; LUID AdapterLuid; UINT VidPnSourceId; } KMT_OPENADAPTERFROMHDC;
+typedef struct { WCHAR DeviceName[32]; UINT hAdapter; LUID AdapterLuid; UINT VidPnSourceId; } KMT_OPENADAPTERFROMGDIDISPLAYNAME;
+typedef struct { UINT hAdapter; UINT VidPnSourceId; BOOLEAN InVerticalBlank; UINT ScanLine; } KMT_GETSCANLINE;
+typedef struct { UINT hAdapter, hDevice, VidPnSourceId; } KMT_WAITFORVBLANK;
+typedef struct { UINT hAdapter, hDevice, VidPnSourceId, NumObjects; HANDLE ObjectHandleArray[8]; } KMT_WAITFORVBLANK2;
+typedef LONG (WINAPI *kmt_fn)(void *);
+static kmt_fn p_open_hdc, p_open_name, p_scanline, p_wait, p_wait2, p_close;
+static HRESULT (WINAPI *p_set_present)(HWND, void *);
+static BOOL (WINAPI *p_hook)(int, const LONGLONG *, LONGLONG *);
+
+static LONGLONG qpc(void) { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }   /* 100 ns */
+static UINT adapter, source0;
+
+static void load(void)
+{
+    HMODULE g = LoadLibraryA("gdi32.dll"), d = LoadLibraryA("dwmapi.dll");
+    p_open_hdc = (kmt_fn)GetProcAddress(g, "D3DKMTOpenAdapterFromHdc");
+    p_open_name = (kmt_fn)GetProcAddress(g, "D3DKMTOpenAdapterFromGdiDisplayName");
+    p_scanline = (kmt_fn)GetProcAddress(g, "D3DKMTGetScanLine");
+    p_wait = (kmt_fn)GetProcAddress(g, "D3DKMTWaitForVerticalBlankEvent");
+    p_wait2 = (kmt_fn)GetProcAddress(g, "D3DKMTWaitForVerticalBlankEvent2");
+    p_close = (kmt_fn)GetProcAddress(g, "D3DKMTCloseAdapter");
+    p_set_present = (void *)GetProcAddress(d, "DwmSetPresentParameters");
+    p_hook = (void *)GetProcAddress(d, "TitaniaVblankTest");
+    CHECK(p_open_hdc && p_open_name && p_scanline && p_wait && p_wait2 && p_close && p_set_present);
+    KMT_OPENADAPTERFROMGDIDISPLAYNAME o = { L"\\\\.\\DISPLAY1" };
+    CHECK(p_open_name && p_open_name(&o) == 0);
+    adapter = o.hAdapter; source0 = o.VidPnSourceId;
+}
+
+static int timing(DWM_TIMING_INFO *t)
+{
+    memset(t, 0, sizeof *t);
+    t->cbSize = sizeof *t;
+    return DwmGetCompositionTimingInfo(NULL, t) == S_OK;
+}
+/* |a - b| within tol */
+static int close_to(LONGLONG a, LONGLONG b, LONGLONG tol) { return a - b <= tol && b - a <= tol; }
+/* v lies on the grid base + k * period (100 ns units): 1 tick rounding without a compositor; with
+ * one, its feedback re-anchors the grid with its timestamps' jitter (Weston headless: a timer) */
+static LONGLONG grid_tol = 2;
+static int on_grid(LONGLONG v, LONGLONG base, LONGLONG period)
+{
+    LONGLONG d = v - base, r = ((d % period) + period) % period;
+    return r <= grid_tol || period - r <= grid_tol;
+}
+
+/* ---------------------------------------------------------------- DwmGetCompositionTimingInfo */
+static void test_timing_info(UINT hz)
+{
+    DWM_TIMING_INFO t, t2;
+    CHECK(DwmGetCompositionTimingInfo(NULL, NULL) == E_INVALIDARG);
+    memset(&t, 0, sizeof t);
+    CHECK(DwmGetCompositionTimingInfo(NULL, &t) == MILERR_MISMATCHED_SIZE);   /* cbSize 0 */
+    memset(&t, 0xab, sizeof t); t.cbSize = sizeof t + 1;
+    CHECK(DwmGetCompositionTimingInfo(NULL, &t) == MILERR_MISMATCHED_SIZE && t.cbSize == sizeof t + 1 && t.qpcVBlank == 0xababababababababULL);   /* untouched */
+    t.cbSize = sizeof t - 4;
+    CHECK(DwmGetCompositionTimingInfo(NULL, &t) == MILERR_MISMATCHED_SIZE);
+    /* Windows 8.1+: hwnd must be NULL */
+    HWND w = CreateWindowA("static", "t", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    t.cbSize = sizeof t;
+    CHECK(DwmGetCompositionTimingInfo(w, &t) == E_INVALIDARG && t.qpcVBlank == 0xababababababababULL);
+    DestroyWindow(w);
+
+    LONGLONG before = qpc();
+    CHECK(timing(&t));
+    LONGLONG after = qpc();
+    CHECK(t.cbSize == sizeof t);
+    CHECK(t.rateRefresh.uiNumerator == hz && t.rateRefresh.uiDenominator == 1);
+    CHECK(t.rateCompose.uiNumerator == hz && t.rateCompose.uiDenominator == 1);
+    /* the period: the mode's (Wine's test: QPF / Hz), or the compositor's measured one within 0.1% */
+    CHECK(close_to((LONGLONG)t.qpcRefreshPeriod, 10000000 / hz, 10000000 / hz / 1000 + 1));
+    /* the last vblank: at or before now, less than a period ago */
+    CHECK((LONGLONG)t.qpcVBlank <= after && (LONGLONG)t.qpcVBlank > before - (LONGLONG)t.qpcRefreshPeriod - 1);
+    CHECK(t.cRefresh > 0);
+    CHECK(t.cbSize == sizeof t && t.cDXRefresh == 0 && t.cFramesDropped == 0);   /* zeroed beyond what is known */
+    /* later: a vblank on the same grid, the counter advanced by the vblanks in between */
+    Sleep(50);
+    CHECK(timing(&t2));
+    LONGLONG n = ((LONGLONG)(t2.qpcVBlank - t.qpcVBlank) + (LONGLONG)t.qpcRefreshPeriod / 2) / (LONGLONG)t.qpcRefreshPeriod;
+    CHECK(n >= 2);
+    CHECK(t2.cRefresh == t.cRefresh + (ULONGLONG)n);
+    CHECK(on_grid((LONGLONG)t2.qpcVBlank, (LONGLONG)t.qpcVBlank, (LONGLONG)t.qpcRefreshPeriod));
+}
+
+/* ---------------------------------------------------------------- DwmFlush */
+static void CALLBACK apc_func(ULONG_PTR p) { ++*(unsigned *)p; }
+static void test_flush(UINT hz)
+{
+    LONGLONG period = 10000000 / hz;
+    /* not alertable (Wine's test) */
+    unsigned apc = 0;
+    CHECK(QueueUserAPC(apc_func, GetCurrentThread(), (ULONG_PTR)&apc));
+    CHECK(DwmFlush() == S_OK);
+    CHECK(apc == 0);
+    SleepEx(0, TRUE);
+    CHECK(apc == 1);
+    /* returns at the next vblank: just after the grid's vblank, which is the newest one then.
+     * Bug: DwmFlush was a 1 ms sleep, so a DwmFlush loop ran at ~1000 "frames" per second. */
+    DWM_TIMING_INFO t0, t1;
+    DwmFlush();
+    CHECK(timing(&t0));
+    LONGLONG start = qpc();
+    const int N = 30;
+    int late = 0;
+    for (int i = 0; i < N; i++) {
+        CHECK(DwmFlush() == S_OK);
+        DWM_TIMING_INFO t;
+        LONGLONG now = qpc();
+        if (timing(&t) && now - (LONGLONG)t.qpcVBlank > period / 4) late++;   /* woke well after the vblank (load) */
+    }
+    LONGLONG el = qpc() - start;
+    CHECK(timing(&t1));
+    CHECK(el >= (N - 1) * period);
+    CHECK(el <= (N + N / 2) * period);   /* misses under load: generous */
+    CHECK(late <= N / 3);
+    CHECK(t1.cRefresh >= t0.cRefresh + N);
+    printf("DwmFlush: %d calls in %.2f ms (%.3f ms each, period %.3f ms), %d late\n", N, el / 1e4, el / 1e4 / N, period / 1e4, late);
+}
+
+/* ---------------------------------------------------------------- DwmSetPresentParameters */
+static void test_set_present(void)
+{
+    DWM_PRESENT_PARAMETERS pp = { sizeof pp };
+    if (!p_set_present) return;
+    CHECK(p_set_present(NULL, &pp) == E_NOTIMPL);   /* Windows 8.1+: always E_NOTIMPL */
+    CHECK(p_set_present(NULL, NULL) == E_NOTIMPL);
+    CHECK(p_set_present((HWND)0xdead, &pp) == E_NOTIMPL);
+}
+
+/* ---------------------------------------------------------------- D3DKMTOpenAdapterFromHdc */
+static void test_open_hdc(void)
+{
+    if (!p_open_hdc) return;
+    CHECK(p_open_hdc(NULL) == ST_INVALID_PARAMETER);
+    KMT_OPENADAPTERFROMHDC o;
+    memset(&o, 0xcc, sizeof o); o.hDc = NULL;
+    CHECK(p_open_hdc(&o) == ST_INVALID_PARAMETER && o.hAdapter == 0xcccccccc);   /* untouched */
+    o.hDc = (HDC)(ULONG_PTR)0x12345678;
+    CHECK(p_open_hdc(&o) == ST_INVALID_PARAMETER);
+    HBRUSH br = CreateSolidBrush(0);   /* a GDI object that is not a DC */
+    o.hDc = (HDC)br;
+    CHECK(p_open_hdc(&o) == ST_INVALID_PARAMETER);
+    DeleteObject(br);
+    HDC dc = CreateCompatibleDC(NULL);   /* deleted DC */
+    DeleteDC(dc);
+    o.hDc = dc;
+    CHECK(p_open_hdc(&o) == ST_INVALID_PARAMETER);
+
+    HDC s = GetDC(NULL);
+    memset(&o, 0, sizeof o); o.hDc = s;
+    CHECK(p_open_hdc(&o) == 0 && o.hAdapter == adapter && o.VidPnSourceId == source0 && o.AdapterLuid.LowPart == 0x54540001);
+    ReleaseDC(NULL, s);
+    HDC m = CreateCompatibleDC(NULL);
+    memset(&o, 0, sizeof o); o.hDc = m;
+    CHECK(p_open_hdc(&o) == 0 && o.hAdapter == adapter && o.VidPnSourceId == source0);
+    DeleteDC(m);
+    HDC d1 = CreateDCA("\\\\.\\DISPLAY1", NULL, NULL, NULL);
+    memset(&o, 0, sizeof o); o.hDc = d1;
+    CHECK(d1 && p_open_hdc(&o) == 0 && o.VidPnSourceId == 0);
+    DeleteDC(d1);
+    HWND w = CreateWindowA("static", "t", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    HDC wd = GetDC(w);
+    memset(&o, 0, sizeof o); o.hDc = wd;
+    CHECK(p_open_hdc(&o) == 0 && o.hAdapter == adapter && o.VidPnSourceId < (UINT)GetSystemMetrics(SM_CMONITORS));
+    ReleaseDC(w, wd);
+    DestroyWindow(w);
+}
+
+/* ---------------------------------------------------------------- D3DKMTGetScanLine */
+/* vtotal 0: unknown (a compositor's output without an EDID here), only bounded by vactive * 1.5 */
+static void test_scanline(UINT vactive, UINT vtotal)
+{
+    KMT_GETSCANLINE s;
+    int exact = vtotal != 0;
+    if (!exact) vtotal = vactive * 3 / 2;
+    if (!p_scanline) return;
+    CHECK(p_scanline(NULL) == ST_INVALID_PARAMETER);
+    memset(&s, 0xcc, sizeof s); s.hAdapter = 0; s.VidPnSourceId = 0;
+    CHECK(p_scanline(&s) == ST_INVALID_PARAMETER && s.ScanLine == 0xcccccccc);   /* untouched */
+    s.hAdapter = adapter + 1;
+    CHECK(p_scanline(&s) == ST_INVALID_PARAMETER);
+    s.hAdapter = adapter; s.VidPnSourceId = (UINT)GetSystemMetrics(SM_CMONITORS);
+    CHECK(p_scanline(&s) == ST_INVALID_PARAMETER && s.ScanLine == 0xcccccccc);
+    s.VidPnSourceId = 0xffffffff;
+    CHECK(p_scanline(&s) == ST_INVALID_PARAMETER);
+
+    /* the beam over 60 ms: always below vtotal, the blank flag exactly from vactive on, lines
+     * increasing within a frame and wrapping once per vblank, and the position where the vblank
+     * grid says it is. Bug: the scanline was a fake 60 Hz beam unrelated to the output. */
+    s.VidPnSourceId = source0;
+    UINT prev = 0, wraps = 0, blank = 0, samples = 0, maxline = 0, mismatch = 0;
+    DWM_TIMING_INFO t;
+    CHECK(timing(&t));
+    LONGLONG end = qpc() + 600000;
+    while (qpc() < end) {
+        LONGLONG a = qpc();
+        CHECK(p_scanline(&s) == 0);
+        LONGLONG b = qpc();
+        if (s.ScanLine >= vtotal) { CHECK(s.ScanLine < vtotal); break; }
+        if ((s.ScanLine >= vactive) != (s.InVerticalBlank != 0)) { CHECK(!"InVerticalBlank matches the line"); break; }
+        if (samples && s.ScanLine < prev) wraps++;
+        blank += s.InVerticalBlank != 0; samples++;
+        if (s.ScanLine > maxline) maxline = s.ScanLine;
+        /* expected from the grid (the timing info's vblank + k periods), +- the call's duration */
+        if (exact && b - a < 200) {
+            LONGLONG ph = ((a - (LONGLONG)t.qpcVBlank) % (LONGLONG)t.qpcRefreshPeriod + (LONGLONG)t.qpcRefreshPeriod) % (LONGLONG)t.qpcRefreshPeriod;
+            LONGLONG exp = ph * vtotal / (LONGLONG)t.qpcRefreshPeriod;
+            LONGLONG d = (LONGLONG)s.ScanLine - exp;
+            if (d < 0) d = -d;
+            if (d > vtotal / 2) d = vtotal - d;   /* across the wrap */
+            if (d > (LONGLONG)vtotal / 50 + 2) mismatch++;
+        }
+        prev = s.ScanLine;
+    }
+    UINT frames = (UINT)(60 * 10000000LL / (LONGLONG)t.qpcRefreshPeriod / 1000);   /* in 60 ms */
+    CHECK(samples > 100);
+    CHECK(wraps + 1 >= frames && wraps <= frames + 1);
+    CHECK(blank > 0 && blank < samples);
+    CHECK(maxline >= vactive && maxline < vtotal);
+    CHECK(!exact || maxline + vtotal / 50 + 2 >= vtotal - 1);   /* reaches the end of the blanking */
+    CHECK(mismatch <= samples / 20);
+    printf("scanline: %u samples, %u wraps, %u in vblank, max line %u (vactive %u vtotal %u), %u off-grid\n", samples, wraps, blank, maxline, vactive, vtotal, mismatch);
+}
+
+/* ---------------------------------------------------------------- D3DKMTWaitForVerticalBlankEvent(2) */
+static void test_wait(void)
+{
+    KMT_WAITFORVBLANK w = { adapter, 0, source0 };
+    if (!p_wait || !p_wait2) return;
+    CHECK(p_wait(NULL) == ST_INVALID_PARAMETER);
+    w.hAdapter = 0;
+    CHECK(p_wait(&w) == ST_INVALID_PARAMETER);
+    w.hAdapter = adapter; w.VidPnSourceId = (UINT)GetSystemMetrics(SM_CMONITORS);
+    CHECK(p_wait(&w) == ST_INVALID_PARAMETER);
+    w.VidPnSourceId = source0;
+    /* returns at the vblank: right after it the beam is at the start of the frame */
+    DWM_TIMING_INFO t0, t1;
+    CHECK(p_wait(&w) == 0);
+    CHECK(timing(&t0));
+    LONGLONG start = qpc();
+    int early = 0;
+    for (int i = 0; i < 10; i++) {
+        LONGLONG before = qpc();
+        CHECK(p_wait(&w) == 0);
+        DWM_TIMING_INFO t;
+        if (timing(&t) && (LONGLONG)t.qpcVBlank < before) early++;   /* returned before a new vblank */
+    }
+    LONGLONG el = qpc() - start;
+    CHECK(timing(&t1));
+    CHECK(early == 0);
+    CHECK(t1.cRefresh >= t0.cRefresh + 10);
+    CHECK(el >= 9 * (LONGLONG)t0.qpcRefreshPeriod);
+
+    KMT_WAITFORVBLANK2 w2;
+    memset(&w2, 0, sizeof w2);
+    w2.hAdapter = adapter; w2.VidPnSourceId = source0;
+    CHECK(p_wait2(NULL) == ST_INVALID_PARAMETER);
+    w2.NumObjects = 9;
+    CHECK(p_wait2(&w2) == ST_INVALID_PARAMETER);
+    w2.NumObjects = 0xffffffff;   /* huge count */
+    CHECK(p_wait2(&w2) == ST_INVALID_PARAMETER);
+    w2.NumObjects = 0; w2.hAdapter = 7;
+    CHECK(p_wait2(&w2) == ST_INVALID_PARAMETER);
+    w2.hAdapter = adapter; w2.VidPnSourceId = 99;
+    CHECK(p_wait2(&w2) == ST_INVALID_PARAMETER);
+    w2.VidPnSourceId = source0;
+    /* no objects: the vblank */
+    CHECK(timing(&t0));
+    CHECK(p_wait2(&w2) == 0);
+    CHECK(timing(&t1) && t1.cRefresh > t0.cRefresh);
+    /* an invalid or closed handle */
+    w2.NumObjects = 1; w2.ObjectHandleArray[0] = (HANDLE)(ULONG_PTR)0xdead0;
+    CHECK(p_wait2(&w2) == ST_INVALID_HANDLE);
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CloseHandle(ev);
+    w2.ObjectHandleArray[0] = ev;
+    CHECK(p_wait2(&w2) == ST_INVALID_HANDLE);
+    /* a signaled object ends the wait at once: 20 calls well within one 60 Hz-ish vblank wait each */
+    ev = CreateEventA(NULL, TRUE, TRUE, NULL);
+    HANDLE ev2 = CreateEventA(NULL, TRUE, FALSE, NULL);
+    w2.NumObjects = 2; w2.ObjectHandleArray[0] = ev2; w2.ObjectHandleArray[1] = ev;
+    start = qpc();
+    for (int i = 0; i < 20; i++) CHECK(p_wait2(&w2) == 0);
+    el = qpc() - start;
+    CHECK(el < 5 * (LONGLONG)t0.qpcRefreshPeriod);
+    /* unsignaled objects: the vblank ends it */
+    ResetEvent(ev);
+    CHECK(timing(&t0));
+    start = qpc();
+    for (int i = 0; i < 5; i++) CHECK(p_wait2(&w2) == 0);
+    el = qpc() - start;
+    CHECK(timing(&t1) && t1.cRefresh >= t0.cRefresh + 5);
+    CHECK(el >= 4 * (LONGLONG)t0.qpcRefreshPeriod);
+    CloseHandle(ev); CloseHandle(ev2);
+}
+
+/* a waiter on another thread: concurrent waits on the same grid each return at a vblank */
+static DWORD WINAPI wait_thread(void *p)
+{
+    KMT_WAITFORVBLANK w = { adapter, 0, source0 };
+    for (int i = 0; i < 5; i++) if (p_wait(&w) != 0) ++*(LONG *)p;
+    for (int i = 0; i < 5; i++) if (DwmFlush() != S_OK) ++*(LONG *)p;
+    return 0;
+}
+static void test_concurrent(void)
+{
+    LONG errs = 0;
+    HANDLE th[4];
+    DWM_TIMING_INFO t0, t1;
+    CHECK(timing(&t0));
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, wait_thread, &errs, 0, NULL);
+    CHECK(WaitForMultipleObjects(4, th, TRUE, 5000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+    CHECK(timing(&t1));
+    CHECK(errs == 0);
+    CHECK(t1.cRefresh >= t0.cRefresh + 10);
+}
+
+/* ---------------------------------------------------------------- injected feedback (test hook) */
+static void test_injected(int mon, UINT mode_hz)
+{
+    LONGLONG out[6], in[4];
+    if (!p_hook || !p_hook(mon, NULL, out)) { printf("skip: no TitaniaVblankTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    CHECK(!p_hook(-1, NULL, out) && !p_hook(GetSystemMetrics(SM_CMONITORS), NULL, out));
+    CHECK(out[4] == 0 && out[3] == 0);   /* nothing presented yet: the plain grid of the mode */
+    CHECK(close_to(out[0], 1000000000LL / mode_hz, 1));
+    LONGLONG mode_count = out[2];
+    KMT_GETSCANLINE s = { adapter, (UINT)mon };
+
+    /* a 144 Hz feedback (the output runs another rate than its advertised mode, e.g. VRR or a
+     * stale mode event): the period and the phase follow the feedback */
+    LONGLONG P = 6944444, now = qpc() * 100;
+    LONGLONG t0 = now - 40 * P - P / 2;   /* every injected vblank below lies in the past */
+    in[0] = t0; in[1] = P; in[2] = 1000; in[3] = 1;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[4] == 1 && out[3] == 1 && out[0] == P && out[5] == 144000);
+    CHECK(out[1] >= t0 && (out[1] - t0) % P == 0 && qpc() * 100 - out[1] < P + 2000000);
+    /* the counter continued from the mode's grid: never back */
+    CHECK(out[2] >= mode_count);
+    LONGLONG c0 = out[2] - (out[1] - t0) / P;   /* the count at t0 */
+    if (mon == 0) {
+        DWM_TIMING_INFO t;
+        CHECK(timing(&t) && t.rateRefresh.uiNumerator == 144 && t.rateRefresh.uiDenominator == 1 && t.qpcRefreshPeriod == (ULONGLONG)(P / 100));
+        CHECK(on_grid((LONGLONG)t.qpcVBlank, t0 / 100, P / 100) || close_to((LONGLONG)t.qpcVBlank * 100, out[1], 100));
+    }
+    /* the beam follows the 144 Hz grid: the wait on the source returns 144 times a second */
+    KMT_WAITFORVBLANK w = { adapter, 0, (UINT)mon };
+    p_wait(&w);
+    LONGLONG st = qpc();
+    for (int i = 0; i < 14; i++) CHECK(p_wait(&w) == 0);
+    LONGLONG el = qpc() - st;
+    CHECK(el >= 13 * P / 100 && el < 14 * 10000000LL / mode_hz);   /* faster than the mode's 14 periods */
+    CHECK(p_scanline(&s) == 0);
+
+    /* the compositor's counter: 10 vblanks later by msc */
+    in[0] = t0 + 10 * P; in[2] = 1010;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[2] - (out[1] - in[0]) / P == c0 + 10);
+    /* out of order (older than the anchor): counted as a present, the grid stays */
+    LONGLONG keep = out[1];
+    in[0] = t0 + 5 * P + 12345; in[2] = 1005;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[3] == 3 && out[1] == keep);
+    /* a tearing (non-vsync) present after vsync feedback: a present, not a vblank */
+    in[0] = t0 + 11 * P + P / 3; in[2] = 0; in[3] = 0;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[3] == 4 && (out[1] - (t0 + 10 * P)) % P == 0);
+    /* no msc: the elapsed periods count (rounded): 20 periods after the anchor, 100 us early (a
+     * later timestamp could put now one period back on the new grid; the counter then stays) */
+    in[0] = t0 + 30 * P - 100000; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[2] - (out[1] - in[0]) / P == c0 + 30);
+    /* msc going back (compositor restart) is not trusted: elapsed periods again */
+    in[0] = t0 + 31 * P; in[2] = 5;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[2] - (out[1] - in[0]) / P == c0 + 31);
+    /* a nonsense refresh (0: unknown, > 1 s): the last known period stays */
+    in[0] = t0 + 32 * P; in[1] = 0; in[2] = 0;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[0] == P);
+    in[0] = t0 + 33 * P; in[1] = 5000000000LL;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[0] == P && out[2] - (out[1] - in[0]) / P == c0 + 33);
+    /* a longer period (59.94 Hz after 144 Hz, anchored at a recent past vblank): the counter at now never goes back */
+    LONGLONG before[6];
+    CHECK(p_hook(mon, NULL, before));
+    LONGLONG P2 = 16683350;
+    in[0] = qpc() * 100 - P / 2; in[1] = P2; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[0] == P2 && out[2] >= before[2]);
+    /* bug: feedback just over half a period before the grid's vblank rounded to the previous
+     * vblank, so right after a vblank the counter went one back (cRefresh must only increase) */
+    p_wait(&w); p_wait(&w);
+    CHECK(p_hook(mon, NULL, before));
+    in[0] = before[1] - P2 / 2 - 1000000; in[1] = P2; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, out));
+    CHECK(out[2] >= before[2]);
+    /* restore a mode-rate grid for later tests */
+    in[0] = qpc() * 100 - 1000; in[1] = 1000000000LL / mode_hz; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, out));
+    CHECK(close_to(out[0], 1000000000LL / mode_hz, 1));
+}
+
+/* ---------------------------------------------------------------- real compositor feedback */
+static LRESULT CALLBACK paint_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    static int n;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        HBRUSH b = CreateSolidBrush(RGB(n * 7 & 255, 80, 160)); n++;
+        FillRect(dc, &ps.rcPaint, b);
+        DeleteObject(b);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcA(h, m, w, l);
+}
+static void test_wayland(UINT hz)
+{
+    WNDCLASSA wc = { 0 };
+    wc.lpfnWndProc = paint_proc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "dwmtest";
+    RegisterClassA(&wc);
+    HWND h = CreateWindowA("dwmtest", "dwm", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 320, 240, NULL, NULL, NULL, NULL);
+    CHECK(h != NULL);
+    /* repaint for 1 s: every GDI commit asks for presentation feedback */
+    LONGLONG end = qpc() + 10000000;
+    MSG msg;
+    while (qpc() < end) {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        InvalidateRect(h, NULL, FALSE);
+        UpdateWindow(h);
+        DwmFlush();
+    }
+    LONGLONG out[6];
+    if (p_hook && p_hook(0, NULL, out)) {
+        printf("feedback: %lld presents, anchored %lld, period %lld ns, %lld mHz\n", out[3], out[4], out[0], out[5]);
+        CHECK(out[3] > 10 && out[4] == 1);
+        CHECK(close_to(out[0], 1000000000LL / hz, 1000000000LL / hz / 200));
+        CHECK(close_to(out[5], hz * 1000, hz * 5));
+    }
+    /* the window's DC names the output the compositor shows it on */
+    KMT_OPENADAPTERFROMHDC o = { GetDC(h) };
+    CHECK(p_open_hdc(&o) == 0 && o.VidPnSourceId == 0);
+    ReleaseDC(h, o.hDc);
+    grid_tol = 10000000 / hz / 50;
+    test_timing_info(hz);
+    test_flush(hz);
+    DEVMODEW dm = { 0 }; dm.dmSize = sizeof dm;
+    CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm));
+    test_scanline(dm.dmPelsHeight, 0);
+    DestroyWindow(h);
+}
+
+int main(int argc, char **argv)
+{
+    load();
+    if (argc > 1 && !strcmp(argv[1], "wayland")) {
+        UINT hz = argc > 2 ? (UINT)atoi(argv[2]) : 60;
+        test_wayland(hz);
+        if (!fails) printf("DWM WAYLAND OK\n");
+        return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "multi")) {
+        int n = GetSystemMetrics(SM_CMONITORS);
+        CHECK(n >= 2);
+        if (n >= 2) {
+            KMT_OPENADAPTERFROMGDIDISPLAYNAME o = { L"\\\\.\\DISPLAY2" };
+            CHECK(p_open_name(&o) == 0 && o.VidPnSourceId == 1);
+            DEVMODEW dm = { 0 }; dm.dmSize = sizeof dm;
+            CHECK(EnumDisplaySettingsW(L"\\\\.\\DISPLAY2", ENUM_CURRENT_SETTINGS, &dm));
+            UINT hz1 = dm.dmDisplayFrequency ? dm.dmDisplayFrequency : 60;
+            CHECK(EnumDisplaySettingsW(L"\\\\.\\DISPLAY1", ENUM_CURRENT_SETTINGS, &dm));
+            UINT hz0 = dm.dmDisplayFrequency ? dm.dmDisplayFrequency : 60;
+            /* DISPLAY2 gets a 144 Hz grid; DISPLAY1 keeps its own */
+            test_injected(1, hz1);
+            LONGLONG a[6], b[6], in[4] = { qpc() * 100, 6944444, 0, 1 }   /* newer than test_injected's last anchor */;
+            if (p_hook && p_hook(1, in, b) && p_hook(0, NULL, a)) {
+                CHECK(b[0] == 6944444 && close_to(a[0], 1000000000LL / hz0, 1000000000LL / hz0 / 200));
+                KMT_WAITFORVBLANK w0 = { adapter, 0, 0 }, w1 = { adapter, 0, 1 };
+                p_wait(&w1);
+                LONGLONG st = qpc();
+                for (int i = 0; i < 12; i++) p_wait(&w1);
+                LONGLONG e1 = qpc() - st;
+                p_wait(&w0);
+                st = qpc();
+                for (int i = 0; i < 12; i++) p_wait(&w0);
+                LONGLONG e0 = qpc() - st;
+                printf("12 vblanks: DISPLAY1 %.2f ms, DISPLAY2 %.2f ms\n", e0 / 1e4, e1 / 1e4);
+                CHECK(e1 >= 11 * 69444 && e1 < 12 * 10000000LL / hz0 * 3 / 4);
+                CHECK(e0 >= 11 * 10000000LL / hz0);
+                /* the beam of each source on its own grid */
+                KMT_GETSCANLINE s1 = { adapter, 1 }, s0 = { adapter, 0 };
+                CHECK(p_scanline(&s1) == 0 && p_scanline(&s0) == 0);
+            }
+        }
+        if (!fails) printf("DWM MULTI OK\n");
+        return fails;
+    }
+    /* headless, fake DRM: 1920x1080 in 1125 lines at 60 Hz */
+    test_timing_info(60);
+    test_set_present();
+    test_open_hdc();
+    test_scanline(1080, 1125);
+    test_wait();
+    test_flush(60);
+    test_concurrent();
+    test_injected(0, 60);
+    test_flush(60);
+    if (!fails) printf("DWM OK\n");
+    return fails;
+}

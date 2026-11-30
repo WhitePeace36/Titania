@@ -355,7 +355,8 @@ to step host frames with their DWARF CFI (roadmap).
 | `tearing-control-v1` | async presentation: Mesa's Vulkan WSI for `VK_PRESENT_MODE_IMMEDIATE_KHR` (vsync off); `TITANIA_ALLOW_TEARING=1` for Titania's own presenters (OpenGL, other processes' frames), never on a surface a Vulkan WSI owns (a second tearing object is a protocol error) | no | vsync only (IMMEDIATE is not offered; vsync off is MAILBOX) |
 | `idle-inhibit-unstable-v1` | `SetThreadExecutionState` (no screen blanking in games) | no | screen may blank |
 | `xdg-activation-v1` | bound for focus requests (token plumbing on roadmap) | no | — |
-| `presentation-time`, `fifo-v1`, `commit-timing-v1`, `color-management-v1`, `linux-drm-syncobj-v1` | frame pacing, HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Titania passes the swapchain straight through and doesn't hide HDR extensions |
+| `presentation-time` | vblank timing per output (`src/vblank.cpp`): feedback on every commit Titania makes and chained on the content surface anchors a vblank grid that `DwmFlush`, `DwmGetCompositionTimingInfo`, `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` use; swapchain pacing itself is Mesa's | no | grid of the `wl_output` mode's refresh on CLOCK_MONOTONIC |
+| `fifo-v1`, `commit-timing-v1`, `color-management-v1`, `linux-drm-syncobj-v1` | frame pacing, HDR, explicit sync | no | **handled inside Mesa's Vulkan WSI**; Titania passes the swapchain straight through and doesn't hide HDR extensions |
 | `text-input-unstable-v3` | IME composition (imm32, `WM_IME_*`) | no | committed text only through the keyboard; no composition |
 | `kde_output_order_v1` | primary monitor (KDE only, see §14) | no | first advertised output is primary |
 
@@ -392,7 +393,9 @@ support matrix for KWin, Mutter and wlroots is part of the audit requested in
 - **DXVK requirements** (from its import table: 237 imports across kernel32, msvcrt, user32,
   gdi32, advapi32, setupapi and version) are all provided. D3DKMT entry points (shared
   resources via KMT handles, keyed mutexes) return `STATUS_NOT_SUPPORTED`, which DXVK treats
-  as "feature unavailable". `D3DKMTGetScanLine` is synthesized.
+  as "feature unavailable". `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` follow
+  the monitor's vblank grid from `wp_presentation` feedback (`src/vblank.cpp`; scan lines from the
+  EDID timing, else a CVT reduced-blanking estimate). DXGI's `WaitForVBlank` is DXVK's own.
 
 ### OpenGL (`src/opengl.cpp`, `gen/gen_opengl.py`)
 
