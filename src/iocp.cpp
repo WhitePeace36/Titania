@@ -322,11 +322,12 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 /* ================================================================== async transfers */
 
 extern bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, DWORD *status, DWORD *bytes);
+extern void tt_pipe_accept_done(tt_object *o, int fd);
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 /* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
  * a new client brings another; transfers on the object's current fd took the next client's data. */
-struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1;
+struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1; int accepted = -1;
                  completion_t apc = nullptr; tt_thread *thread = nullptr; tt_thread *issuer = nullptr; bool cancelled = false; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
@@ -370,7 +371,8 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
     if (!nb) fcntl(fd, F_SETFL, fl);
     return done;
 }
-/* ConnectNamedPipe: wait for a client on the (non-blocking) listening socket */
+/* ConnectNamedPipe: wait for a client on the (non-blocking) listening socket; the end gets its socket
+ * after the completion (tt_pipe_accept_done), so a transfer waiting for it finds the connect done */
 DWORD accept_client(pending *p)
 {
     for (;;) {
@@ -378,7 +380,7 @@ DWORD accept_client(pending *p)
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; return 0xC0000185; }
         if (pf[1].revents) return ST_CANCELLED;
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (c >= 0) { p->o->u.file.fd = c; return 0; }
+        if (c >= 0) { p->accepted = c; return 0; }
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) return 0xC0000185;
     }
 }
@@ -402,7 +404,7 @@ bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
     pending *p = (pending *)ctx;
     if (p->listen_fd >= 0) {
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (c >= 0) { p->o->u.file.fd = c; *status = 0; *bytes = 0; return true; }
+        if (c >= 0) { p->accepted = c; *status = 0; *bytes = 0; return true; }
         if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) return false;
         *status = 0xC0000185; return true;
     }
@@ -412,7 +414,13 @@ bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
     if (!done && (revents & (POLLERR | POLLHUP)) && !p->write) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
     return done;
 }
-void uring_done(void *ctx) { pending *p = (pending *)ctx; if (p->fd >= 0) close(p->fd); delete p; }
+void uring_done(void *ctx)
+{
+    pending *p = (pending *)ctx;
+    if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);   /* the reaper completed the ConnectNamedPipe */
+    if (p->fd >= 0) close(p->fd);
+    delete p;
+}
 void *worker(void *arg)
 {
     pending *p = (pending *)arg;
@@ -428,6 +436,7 @@ void *worker(void *arg)
     }
     { tt::ScopedLock l(pend_lock); for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; } }
     complete_pending(p, status, bytes);
+    if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);
     close(p->cancel);
     if (p->fd >= 0) close(p->fd);
     tt_object_release(p->o);

@@ -180,6 +180,7 @@ struct tt_pipe {
     pthread_mutex_t rl = PTHREAD_MUTEX_INITIALIZER;   /* reads and the leftover */
     std::vector<char> left; size_t loff = 0;          /* the unread rest of a message */
     size_t left_size() const { return left.size() - loff; }
+    uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
 };
 
 namespace {
@@ -196,11 +197,30 @@ bool client_dropped(tt_pipe *p)
     ns_slot *s = slot_of(p);
     return !p->server && s && p->gen && __atomic_load_n(&s->disc_gen, __ATOMIC_ACQUIRE) == p->gen;
 }
+/* until the pending overlapped ConnectNamedPipe operations of a server end have completed, or (o)
+ * one of them has completed with a client: the end has its socket (a second pending connect does
+ * not complete until DisconnectNamedPipe) */
+void wait_accepts(tt_pipe *p, tt_object *o)
+{
+    for (uint32_t v; (v = __atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) && !(o && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) >= 0);) {
+        struct timespec ts = { 0, 100000000 };
+        syscall(SYS_futex, &p->accepts, FUTEX_WAIT_PRIVATE, v, &ts, NULL, 0);
+    }
+}
 /* the server's connected socket; a client that connected before ConnectNamedPipe is accepted now */
 int server_fd(tt_object *o, tt_pipe *p)
 {
     if (o->u.file.fd >= 0 || p->listen_fd < 0) return o->u.file.fd;
     if (slot_state(p) != S_CONNECTED) return -1;
+    /* A pending overlapped ConnectNamedPipe takes the client and completes, as on Windows, where it
+     * completes when the client opens the pipe (bug: a ReadFile/WriteFile that came first accepted
+     * the client itself, so the connect stayed pending until DisconnectNamedPipe or CloseHandle
+     * cancelled it, and that late completion wrote into an OVERLAPPED the program had long since
+     * dropped: a stack frame of a function that had returned, a crash) */
+    if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) {
+        wait_accepts(p, o);
+        if (o->u.file.fd >= 0) return o->u.file.fd;   /* else it was cancelled: accept here */
+    }
     for (int i = 0; i < 1000; i++) {   /* the client connects before it marks the slot: it is queued */
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (c >= 0) {
@@ -316,6 +336,19 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
 }
 }
 
+/* iocp.cpp: an overlapped ConnectNamedPipe has completed (OVERLAPPED, event and port written), with
+ * the client's socket fd or -1 */
+void tt_pipe_accept_done(tt_object *o, int fd)
+{
+    if (fd >= 0) {
+        int expected = -1;
+        if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, fd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) close(fd);
+    }
+    tt_pipe *p = o->u.file.pipe;
+    if (!p) return;
+    __atomic_sub_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
+    syscall(SYS_futex, &p->accepts, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+}
 /* iocp.cpp: one non-blocking transfer for a pending operation on a pipe end; false: not ready */
 bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, DWORD *status, DWORD *bytes)
 {
@@ -448,7 +481,8 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     if (c >= 0) { ref->u.file.fd = c; return came_first(c); }
     if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return FALSE; }
     if (ref->u.file.overlapped && ov) {
-        if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
+        if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { tt_pipe_accept_done(ref.get(), -1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
     }
@@ -474,6 +508,15 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     ns_slot *s = slot_of(p);
     if (s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
     tt_async_cancel_all(h, ref.get());
+    if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) {
+        /* a pending ConnectNamedPipe has completed (cancelled, or with the client it took) when this
+         * returns, as on Windows. Not under the guard: the io_uring reaper that completes it may be
+         * releasing another pipe end, which takes the guard. */
+        unguard(p->n);
+        wait_accepts(p, NULL);
+        guard(p->n);
+        if (s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* another thread's DisconnectNamedPipe */
+    }
     int fd = __atomic_exchange_n(&ref->u.file.fd, -1, __ATOMIC_ACQ_REL);
     if (fd < 0 && s->state == S_CONNECTED && p->listen_fd >= 0) fd = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);   /* queued, never accepted */
     if (fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); }

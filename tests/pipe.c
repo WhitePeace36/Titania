@@ -410,6 +410,73 @@ static void test_disconnect_reuse(void)
     CloseHandle(srv);
 }
 
+/* A pending overlapped ConnectNamedPipe completes when the client opens the pipe, so it is done when
+ * a ReadFile on the server end that follows has returned (Windows completes it inside the client's
+ * CreateFile). Bug: with a worker thread per operation (TITANIA_IO_URING=0) the ReadFile often came
+ * first and accepted the client itself; the connect stayed pending until DisconnectNamedPipe
+ * cancelled it, asynchronously, and test_disconnect_reuse's last cancelled connect wrote
+ * STATUS_CANCELLED into its OVERLAPPED after the function had returned: into the stack frame of the
+ * next test, which crashed. */
+static void test_connect_then_read(void)
+{
+    WCHAR name[96]; wsprintfW(name, L"\\\\.\\pipe\\titania_connread_%lu", GetCurrentProcessId());
+    HANDLE srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE);
+    int bad = 0, i;
+    for (i = 0; i < 200 && !bad; i++) {
+        OVERLAPPED co = { 0 }, ro = { 0 }; char c = 0; DWORD n;
+        co.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); ro.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (ConnectNamedPipe(srv, &co) || GetLastError() != ERROR_IO_PENDING) bad = 4;
+        HANDLE cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (cli == INVALID_HANDLE_VALUE) bad = 5;
+        if (!bad && (ReadFile(srv, &c, 1, &n, &ro) || GetLastError() != ERROR_IO_PENDING)) bad = 6;
+        if (!bad && !HasOverlappedIoCompleted(&co)) bad = 1;
+        else if (!bad && (co.Internal != 0 || WaitForSingleObject(co.hEvent, 0) != WAIT_OBJECT_0)) bad = 2;
+        if (cli != INVALID_HANDLE_VALUE) WriteFile(cli, "q", 1, &n, NULL);
+        if (!bad && (!GetOverlappedResult(srv, &ro, &n, TRUE) || n != 1 || c != 'q')) bad = 3;
+        DisconnectNamedPipe(srv);
+        if (cli != INVALID_HANDLE_VALUE) CloseHandle(cli);
+        WaitForSingleObject(co.hEvent, 2000); WaitForSingleObject(ro.hEvent, 2000);   /* nothing pends on co/ro now */
+        CloseHandle(co.hEvent); CloseHandle(ro.hEvent);
+    }
+    if (bad) printf("connect then read (round %d): %s\n", i, bad == 1 ? "the connect was still pending after the read" :
+                    bad == 2 ? "the connect did not complete with success" : bad == 3 ? "the read got no data" : "setup failed");
+    CHECK(!bad);
+
+    /* two pending connects: the client completes one with success, a transfer then works at once
+     * (it must not wait for the other connect), and DisconnectNamedPipe ends the other one.
+     * (Wine's server completes every pending connect when a client comes; Titania only the first.) */
+    {
+        OVERLAPPED c1 = { 0 }, c2 = { 0 }, ro = { 0 }; DWORD n; char c = 0;
+        c1.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); c2.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ro.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(!ConnectNamedPipe(srv, &c1) && GetLastError() == ERROR_IO_PENDING);
+        CHECK(!ConnectNamedPipe(srv, &c2) && GetLastError() == ERROR_IO_PENDING);
+        HANDLE cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(cli != INVALID_HANDLE_VALUE);
+        CHECK(WriteFile(cli, "2", 1, &n, NULL));
+        BOOL r = ReadFile(srv, &c, 1, &n, &ro);
+        CHECK((r || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(srv, &ro, &n, TRUE) && n == 1 && c == '2');
+        CHECK((WaitForSingleObject(c1.hEvent, 0) == WAIT_OBJECT_0 && c1.Internal == 0) ||
+              (WaitForSingleObject(c2.hEvent, 0) == WAIT_OBJECT_0 && c2.Internal == 0));
+        CHECK(DisconnectNamedPipe(srv));
+        CHECK(c1.Internal != STATUS_PENDING && WaitForSingleObject(c1.hEvent, 0) == WAIT_OBJECT_0);
+        CHECK(c2.Internal != STATUS_PENDING && WaitForSingleObject(c2.hEvent, 0) == WAIT_OBJECT_0);
+        CloseHandle(cli); CloseHandle(c1.hEvent); CloseHandle(c2.hEvent); CloseHandle(ro.hEvent);
+    }
+
+    /* DisconnectNamedPipe ends a pending connect before it returns: OVERLAPPED and event are written.
+     * (Windows completes it with STATUS_PIPE_DISCONNECTED; Titania still says STATUS_CANCELLED.) */
+    OVERLAPPED co = { 0 }; co.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!ConnectNamedPipe(srv, &co) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(DisconnectNamedPipe(srv));
+    CHECK(co.Internal != STATUS_PENDING && co.Internal != 0 && WaitForSingleObject(co.hEvent, 0) == WAIT_OBJECT_0);
+    SetLastError(0xdeadbeef);
+    CHECK(!DisconnectNamedPipe(srv) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);   /* twice: nothing to end */
+    CloseHandle(co.hEvent);
+    CloseHandle(srv);
+}
+
 /* ---- the Windows pipe model (src/pipe.cpp) ---- */
 static void pname(WCHAR *out, const WCHAR *tag) { wsprintfW(out, L"\\\\.\\pipe\\titania_%s_%lu", tag, GetCurrentProcessId()); }
 static HANDLE client_of(const WCHAR *name) { return CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL); }
@@ -1027,6 +1094,7 @@ int main(int argc, char **argv)
     test_cancelio_thread();
     test_cancel_ready_race();
     printf("disconnect_reuse\n"); test_disconnect_reuse();
+    printf("connect_then_read\n"); test_connect_then_read();
     printf("message_reads\n"); test_message_reads();
     printf("instances\n"); test_instances();
     printf("states\n"); test_states();
