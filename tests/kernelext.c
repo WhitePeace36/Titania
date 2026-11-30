@@ -1255,6 +1255,39 @@ int main(int argc, char **argv)
         CHECK(CompareStringA(LOCALE_USER_DEFAULT, 0, "abc", 3, NULL, 3) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0xdeadbeef);
         CHECK(CompareStringOrdinal(NULL, -1, L"a", -1, FALSE) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* bug: ignore-case compared lower case; Windows compares RtlUpcaseUnicodeChar ('a' -> 'A' 0x41 < '_' 0x5F) */
+        CHECK(CompareStringOrdinal(L"_", 1, L"a", 1, TRUE) == CSTR_GREATER_THAN && CompareStringOrdinal(L"_", 1, L"a", 1, FALSE) == CSTR_LESS_THAN);
+        CHECK(CompareStringOrdinal(L"te\0st", 5, L"TE\0ST", 5, TRUE) == CSTR_EQUAL && CompareStringOrdinal(L"a\0a", 3, L"a\0b", 3, TRUE) == CSTR_LESS_THAN);
+        {
+            WCHAR (WINAPI *up)(WCHAR) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlUpcaseUnicodeChar");
+            WCHAR (WINAPI *down)(WCHAR) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlDowncaseUnicodeChar");
+            CHECK(up && down && up('a') == 'A' && up(0xe9) == 0xc9 && up('_') == '_' && down(0x416) == 0x436);   /* were missing */
+        }
+        /* UI languages: from the environment (TITANIA_UI_LANGUAGE, LC_ALL, LC_MESSAGES, LANG; bug: en-US always),
+         * the preferred lists in Windows' formats, the thread list kept (bug: a stub) */
+        {
+            WCHAR l[64]; ULONG n = 0, sz = 0;
+            LANGID ui = GetUserDefaultUILanguage();
+            CHECK(ui && GetSystemDefaultUILanguage() == ui && GetThreadUILanguage() == ui);
+            CHECK(GetUserPreferredUILanguages(MUI_LANGUAGE_ID, &n, NULL, &sz) && n == 1 && sz == 6);
+            CHECK(GetUserPreferredUILanguages(MUI_LANGUAGE_ID, &n, l, &sz) && wcstoul(l, NULL, 16) == ui && !l[5]);
+            SetLastError(0xdeadbeef); sz = 1;
+            CHECK(!GetUserPreferredUILanguages(MUI_LANGUAGE_ID, &n, NULL, &sz) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef); sz = 0;
+            CHECK(!GetSystemPreferredUILanguages(MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, &n, NULL, &sz) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef); sz = 2;
+            CHECK(!GetSystemPreferredUILanguages(MUI_LANGUAGE_NAME, &n, l, &sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz > 2);
+            CHECK(SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, L"fr-BE\0xx-YY\0en-US\0fr-BE\0", &n) && n == 2);
+            sz = 64;
+            CHECK(GetThreadPreferredUILanguages(MUI_LANGUAGE_NAME | MUI_THREAD_LANGUAGES, &n, l, &sz) && n == 2 && sz == 13 && !memcmp(l, L"fr-BE\0en-US\0", 13 * sizeof(WCHAR)));
+            CHECK(GetThreadUILanguage() == 0x080c);
+            SetLastError(0xdeadbeef);
+            CHECK(!SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, L"aa-BB\0", &n) && GetLastError() == ERROR_GEN_FAILURE);
+            CHECK(SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, NULL, &n));
+            sz = 64;
+            CHECK(GetThreadPreferredUILanguages(MUI_LANGUAGE_NAME | MUI_THREAD_LANGUAGES, &n, l, &sz) && n == 0 && sz == 2);
+            CHECK(SetThreadUILanguage(0x0813) == 0x0813 && SetThreadUILanguage(0) == 0x0813);   /* 0 only asks */
+        }
         SetLastError(0xdeadbeef);
         CHECK(LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_UPPERCASE, NULL, 3, out, 8) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0xdeadbeef);

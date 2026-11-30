@@ -895,29 +895,104 @@ static WINAPI BOOL tt_TzSpecificLocalTimeToSystemTime(const TIME_ZONE_INFORMATIO
     return TRUE;
 }
 
-/* ------------------------------------------------------------------ UI languages (en-US) */
-
+/* ------------------------------------------------------------------ UI languages
+ * The display language comes from the environment (tt_nls_ui: TITANIA_UI_LANGUAGE, LC_ALL, LC_MESSAGES,
+ * LANG); it was en-US always. The preferred-language lists hold it, as a MULTI_SZ of names (MUI_LANGUAGE_NAME,
+ * the default) or of four-digit hex LANGIDs (MUI_LANGUAGE_ID). */
 static thread_local WORD thread_ui_lang;
-static WINAPI WORD tt_GetThreadUILanguage(void) { return thread_ui_lang ? thread_ui_lang : 0x409; }
-static WINAPI WORD tt_SetThreadUILanguage(WORD lang) { thread_ui_lang = lang; return lang ? lang : 0x409; }
-/* a MULTI_SZ list with one language: MUI_LANGUAGE_NAME (8) "en-US", MUI_LANGUAGE_ID (4) "0409" */
-static BOOL preferred_ui_languages(DWORD flags, ULONG *num, WCHAR *buf, ULONG *size)
+static WORD ui_langid(void) { DWORD l = tt_nls_lcid(tt_nls_ui()); return l && l != 0x1000 ? (WORD)l : 0x409; }
+static WINAPI WORD tt_GetUserDefaultUILanguage(void) { return ui_langid(); }
+static WINAPI WORD tt_GetSystemDefaultUILanguage(void) { return ui_langid(); }
+static WINAPI WORD tt_GetThreadUILanguage(void) { return thread_ui_lang ? thread_ui_lang : ui_langid(); }
+/* 0 asks for the current one without changing it (bug: it reset the thread to the default) */
+static WINAPI WORD tt_SetThreadUILanguage(WORD lang) { if (lang) thread_ui_lang = lang; return tt_GetThreadUILanguage(); }
+enum : DWORD { MUI_RESET_FILTERS = 0x1, MUI_LANGUAGE_ID = 0x4, MUI_LANGUAGE_NAME = 0x8, MUI_MERGE_SYSTEM_FALLBACK = 0x10,
+               MUI_MERGE_USER_FALLBACK = 0x20, MUI_THREAD_LANGUAGES = 0x40, MUI_CONSOLE_FILTER = 0x100,
+               MUI_COMPLEX_SCRIPT_FILTER = 0x200, MUI_MACHINE_LANGUAGE_SETTINGS = 0x400 };
+/* a thread's preferred UI languages (SetThreadPreferredUILanguages): up to five LANGIDs */
+static thread_local WORD thread_langs[5];
+static thread_local int thread_nlangs;
+/* the list as MULTI_SZ of names or 4-digit LANGIDs. NTSTATUS-style: 0, STATUS_INVALID_PARAMETER or
+ * STATUS_BUFFER_TOO_SMALL (*size set to what is needed) */
+static NTSTATUS ui_languages(DWORD flags, DWORD valid, ULONG *num, WCHAR *buf, ULONG *size, const WORD *langs, int n)
 {
-    if (!num || !size) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    const char *v = (flags & 4) ? "0409" : "en-US";
-    ULONG n = (ULONG)strlen(v) + 2;   /* entry, its NUL, the list's NUL */
-    *num = 1;
-    if (!buf) { *size = n; return TRUE; }
-    if (*size < n) { *size = n; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    ULONG i = 0; for (; v[i]; i++) buf[i] = (WCHAR)v[i];
-    buf[i] = 0; buf[i + 1] = 0;
-    *size = n;
+    if ((flags & ~valid) || (flags & MUI_LANGUAGE_ID && flags & MUI_LANGUAGE_NAME) || !num || !size || (!buf && *size))
+        return (NTSTATUS)0xC000000D;
+    WCHAR list[5 * 86 + 1]; ULONG len = 0;
+    for (int k = 0; k < n; k++) {
+        if (flags & MUI_LANGUAGE_ID) { static const char hex[] = "0123456789ABCDEF"; for (int i = 0; i < 4; i++) list[len++] = (WCHAR)hex[(langs[k] >> (12 - 4 * i)) & 15]; }
+        else {
+            const tt_nls_locale *l = tt_nls_from_lcid(langs[k]);
+            const WCHAR *nm = tt_nls_name(l ? l : tt_nls_ui());
+            for (size_t i = 0; nm[i] && i < 84; i++) list[len++] = nm[i];
+        }
+        list[len++] = 0;
+    }
+    if (!n) list[len++] = 0;   /* an empty list is two NULs */
+    list[len++] = 0;
+    *num = (ULONG)n;
+    if (!buf) { *size = len; return 0; }
+    if (*size < len) { *size = len; return (NTSTATUS)0xC0000023; }
+    memcpy(buf, list, len * sizeof(WCHAR));
+    *size = len;
+    return 0;
+}
+static BOOL ui_result(NTSTATUS st) { if (!st) return TRUE; tt_set_last_error(st == (NTSTATUS)0xC0000023 ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_PARAMETER); return FALSE; }
+static const DWORD THREAD_FLAGS = MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MERGE_SYSTEM_FALLBACK | MUI_MERGE_USER_FALLBACK | MUI_THREAD_LANGUAGES;
+static NTSTATUS thread_languages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
+{
+    WORD ui = ui_langid();
+    if (f & MUI_THREAD_LANGUAGES) return ui_languages(f, THREAD_FLAGS, num, buf, size, thread_langs, thread_nlangs);
+    if (thread_nlangs) return ui_languages(f, THREAD_FLAGS, num, buf, size, thread_langs, thread_nlangs);
+    WORD l = tt_GetThreadUILanguage();
+    return ui_languages(f, THREAD_FLAGS, num, buf, size, l ? &l : &ui, 1);
+}
+static WINAPI BOOL tt_GetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
+{
+    if (buf && size && !*size) { NTSTATUS st = thread_languages(f, num, nullptr, size); return ui_result(st ? st : (NTSTATUS)0xC0000023); }
+    return ui_result(thread_languages(f, num, buf, size));
+}
+static WINAPI BOOL tt_GetSystemPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1)); }
+static WINAPI BOOL tt_GetUserPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1)); }
+static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1)); }
+static WINAPI NTSTATUS tt_RtlGetSystemPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1); }
+static WINAPI NTSTATUS tt_RtlGetUserPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1); }
+static WINAPI NTSTATUS tt_RtlGetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
+{
+    if (buf && size && !*size) { NTSTATUS st = thread_languages(f, num, nullptr, size); return st ? st : (NTSTATUS)0xC0000023; }
+    return thread_languages(f, num, buf, size);
+}
+/* SetThreadPreferredUILanguages: the known languages of the list (names or LANGIDs), duplicates once, at
+ * most five; the first becomes the thread's UI language. A list with none known fails
+ * (ERROR_GEN_FAILURE); NULL or an empty list clears it. (It was a stub that kept nothing.) */
+static WINAPI BOOL tt_SetThreadPreferredUILanguages(DWORD f, const WCHAR *list, ULONG *num)
+{
+    if (f & ~(MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_RESET_FILTERS | MUI_CONSOLE_FILTER | MUI_COMPLEX_SCRIPT_FILTER) || (f & MUI_LANGUAGE_ID && f & MUI_LANGUAGE_NAME))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!list || !*list) { thread_nlangs = 0; thread_ui_lang = 0; return TRUE; }
+    WORD langs[5]; int n = 0;
+    for (const WCHAR *p = list; *p && n < 5; ) {
+        size_t len = 0; while (p[len]) len++;
+        WORD id = 0;
+        if (f & MUI_LANGUAGE_ID) {
+            unsigned v = 0; bool ok = len == 4;
+            for (size_t i = 0; ok && i < 4; i++) { WCHAR c = p[i]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; if (d < 0) ok = false; else v = v * 16 + (unsigned)d; }
+            if (ok && tt_nls_from_lcid(v)) id = (WORD)v;
+        } else {
+            const tt_nls_locale *l = tt_nls_from_name(p);
+            DWORD lc = l ? tt_nls_lcid(l) : 0;
+            if (lc && lc != 0x1000 && lc != 0x7f) id = (WORD)lc;
+        }
+        bool dup = false; for (int k = 0; k < n; k++) if (langs[k] == id) dup = true;
+        if (id && !dup) langs[n++] = id;
+        p += len + 1;
+    }
+    if (!n) return set_error_ret(31 /* ERROR_GEN_FAILURE */, FALSE);
+    memcpy(thread_langs, langs, sizeof langs); thread_nlangs = n;
+    thread_ui_lang = langs[0];
+    if (num) *num = (ULONG)n;
     return TRUE;
 }
-static WINAPI BOOL tt_GetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { return preferred_ui_languages(f, num, buf, size); }
-static WINAPI BOOL tt_GetSystemPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { return preferred_ui_languages(f, num, buf, size); }
-static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { return preferred_ui_languages(f, num, buf, size); }
-static WINAPI BOOL tt_SetThreadPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num) { (void)f; (void)l; if (num) *num = 1; return TRUE; }
 static WINAPI BOOL tt_SetProcessPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num) { (void)f; (void)l; if (num) *num = 1; return TRUE; }
 
 /* ------------------------------------------------------------------ product and machine type */
@@ -1548,6 +1623,8 @@ TT_EXPORTS("kernel32", kernel32_machine, TT_X(GetProductInfo), TT_X(IsWow64Proce
     TT_X(GetMachineTypeAttributes))
 
 TT_EXPORTS("kernel32", kernel32_lang, TT_X(GetThreadUILanguage), TT_X(SetThreadUILanguage), TT_X(GetThreadPreferredUILanguages),
+    TT_X(GetUserDefaultUILanguage), TT_X(GetSystemDefaultUILanguage), TT_X(GetUserPreferredUILanguages), TT_X(RtlGetSystemPreferredUILanguages),
+    TT_X(RtlGetUserPreferredUILanguages), TT_X(RtlGetThreadPreferredUILanguages),
     TT_X(GetSystemPreferredUILanguages), TT_X(GetProcessPreferredUILanguages), TT_X(SetThreadPreferredUILanguages),
     TT_X(SetProcessPreferredUILanguages))
 

@@ -12,6 +12,7 @@ struct tt_nls_locale;
 
 /* resolution: NULL when the identifier is not a valid locale */
 const tt_nls_locale *tt_nls_user(void);                               /* the user default locale */
+const tt_nls_locale *tt_nls_ui(void);                                 /* the user's display (UI) language */
 const tt_nls_locale *tt_nls_invariant(void);                          /* LOCALE_INVARIANT / "" */
 const tt_nls_locale *tt_nls_from_lcid(DWORD lcid);                    /* default ids (0, 0x400, 0x800...) resolve */
 const tt_nls_locale *tt_nls_from_name(const WCHAR *name);             /* NULL = user default, "" = invariant */

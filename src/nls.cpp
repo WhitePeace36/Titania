@@ -16,6 +16,7 @@
  * locale report 65001 too: they say how the "A" functions convert text.
  */
 #include "nls.h"
+#include <initializer_list>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
 #include <unicode/ucal.h>
@@ -74,7 +75,7 @@ namespace {
 pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
 tt_nls_locale *locs[4096];
 std::atomic<int> nlocs;
-std::atomic<const tt_nls_locale *> user_loc, invariant_loc;
+std::atomic<const tt_nls_locale *> user_loc, invariant_loc, ui_loc;
 
 bool ieq(const WCHAR *a, const WCHAR *b)
 {
@@ -197,11 +198,11 @@ const tt_nls_locale *from_icu(const char *icu, DWORD lcid_hint)
     return add_locale(icu, name, lcid, !region[0], false);
 }
 
-/* the user's locale from the environment: TITANIA_LOCALE, then the POSIX variables */
-const tt_nls_locale *env_locale()
+/* a locale from the environment: the first variable set, as POSIX "de_DE.UTF-8" or a name "de-DE" */
+const tt_nls_locale *env_locale(std::initializer_list<const char *> vars)
 {
     const char *v = nullptr;
-    for (const char *var : { "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG" }) { v = getenv(var); if (v && *v) break; v = nullptr; }
+    for (const char *var : vars) { v = getenv(var); if (v && *v) break; v = nullptr; }
     char buf[86];
     if (!v || !strcmp(v, "C") || !strcmp(v, "POSIX") || !strncmp(v, "C.", 2)) v = "en-US";
     size_t n = 0;
@@ -220,7 +221,15 @@ __thread struct { DWORD lcid; const tt_nls_locale *l; } lcid_cache;
 const tt_nls_locale *tt_nls_user(void)
 {
     const tt_nls_locale *l = user_loc.load(std::memory_order_acquire);
-    if (!l) { l = env_locale(); user_loc.store(l, std::memory_order_release); }
+    if (!l) { l = env_locale({ "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG" }); user_loc.store(l, std::memory_order_release); }
+    return l;
+}
+/* the display (UI) language: TITANIA_UI_LANGUAGE, then LC_ALL, LC_MESSAGES and LANG, as a Linux desktop
+ * picks its message language (an English desktop with German formats: en-US UI, de-AT user locale) */
+const tt_nls_locale *tt_nls_ui(void)
+{
+    const tt_nls_locale *l = ui_loc.load(std::memory_order_acquire);
+    if (!l) { l = env_locale({ "TITANIA_UI_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG" }); ui_loc.store(l, std::memory_order_release); }
     return l;
 }
 const tt_nls_locale *tt_nls_invariant(void)

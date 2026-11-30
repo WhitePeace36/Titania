@@ -1294,15 +1294,6 @@ static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wl
     return n;
 }
 
-static WINAPI WORD tt_GetUserDefaultUILanguage(void) { return 0x409; }
-static WINAPI WORD tt_GetSystemDefaultUILanguage(void) { return 0x409; }
-static WINAPI BOOL tt_GetUserPreferredUILanguages(DWORD f, ULONG *num, LPWSTR buf, ULONG *len)
-{
-    (void)f; const char *s = "en-US"; *num = 1;
-    if (!buf || *len < 7) { *len = 7; if (buf) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; } return TRUE; }
-    for (int i = 0; i < 6; i++) buf[i] = (WCHAR)s[i]; buf[6] = 0; *len = 7;
-    return TRUE;
-}
 /* the locale functions live in nls.cpp */
 
 /* Unicode case mapping, independent of the process locale (which may be "C", where towupper only
@@ -1331,7 +1322,7 @@ static int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, bool ci)
     int n = la < lb ? la : lb;
     for (int i = 0; i < n; i++) {
         WCHAR x = a[i], y = b[i];
-        if (ci) { x = uni_case(x, false); y = uni_case(y, false); }
+        if (ci) { x = uni_case(x, true); y = uni_case(y, true); }   /* bug: lower case; Windows compares RtlUpcaseUnicodeChar ('_' < 'a') */
         if (x != y) return x < y ? -1 : 1;
     }
     return la < lb ? -1 : la > lb;
@@ -1343,6 +1334,9 @@ static WINAPI int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, 
     if (lb < 0) lb = (int)tt_wcslen(b);
     return wcsncmp_ci(a, la, b, lb, ci) + 2;
 }
+/* ntdll's single-character case mapping (CompareStringOrdinal's ignore-case is RtlUpcaseUnicodeChar) */
+static WINAPI WCHAR tt_RtlUpcaseUnicodeChar(WCHAR c) { return uni_case(c, true); }
+static WINAPI WCHAR tt_RtlDowncaseUnicodeChar(WCHAR c) { return uni_case(c, false); }
 static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, true); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, true); }
 static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, false); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, false); }
 static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { for (char *p = s; *p; p++) *p = (char)toupper((unsigned char)*p); return s; } return (LPSTR)(uintptr_t)toupper((int)(uintptr_t)s); }
@@ -1535,9 +1529,9 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetACP), TT_X(GetOEMCP), TT_X(GetConsoleCP), TT_X(GetConsoleOutputCP), TT_X(SetConsoleCP), TT_X(SetConsoleOutputCP),
     TT_X(IsValidCodePage), TT_X(GetCPInfo), TT_X(IsDBCSLeadByte), TT_X(IsDBCSLeadByteEx),
     TT_X(MultiByteToWideChar), TT_X(WideCharToMultiByte),
-    TT_X(GetUserDefaultUILanguage), TT_X(GetSystemDefaultUILanguage),
-    TT_X(GetUserPreferredUILanguages),
-    TT_X(CompareStringOrdinal),
+
+
+    TT_X(CompareStringOrdinal), TT_X(RtlUpcaseUnicodeChar), TT_X(RtlDowncaseUnicodeChar),
     TT_X(CharUpperW), TT_X(CharLowerW), TT_X(CharUpperA), TT_X(CharLowerA),
     TT_X(lstrlenA), TT_X(lstrlenW), TT_X(lstrcpyA), TT_X(lstrcpyW), TT_X(lstrcpynA), TT_X(lstrcpynW), TT_X(lstrcatA), TT_X(lstrcatW),
     TT_X(OutputDebugStringA), TT_X(OutputDebugStringW), TT_X(IsDebuggerPresent), TT_X(CheckRemoteDebuggerPresent), TT_X(DebugBreak),

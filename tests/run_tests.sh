@@ -21,6 +21,7 @@ export TITANIA_SHORTCUTS=0
 export TITANIA_VCREDIST=0
 # the locale tests expect an en-US user (the default locale otherwise follows LC_ALL/LC_TIME/LANG)
 export TITANIA_LOCALE="${TITANIA_TEST_LOCALE:-en-US}"
+export TITANIA_UI_LANGUAGE="${TITANIA_TEST_UI_LANGUAGE:-en-US}"   # the display language (else LC_MESSAGES/LANG)
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
 
 run() {  # name expected-marker command...
