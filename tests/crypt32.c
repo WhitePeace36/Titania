@@ -2940,6 +2940,28 @@ static void test_cmsg_decode_regressions(PCCERT_CONTEXT leaf)
     CryptMsgClose(h);
     free(a);
 
+    /* bug (fuzzer): messages missing elements their SEQUENCE requires were accepted: a signedData
+     * ContentInfo without content, a SignedData without encapContentInfo (whole and streamed) */
+    static const BYTE ci_no_content[] = { 0x30,0x80,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x02,0x00,0x00 };
+    static const BYTE sd_no_encap[] = { 0x30,0x80,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x02,0xA0,0x80,0x30,0x80,0x02,0x01,0x01,
+        0x31,0x0B,0x30,0x09,0x06,0x05,0x2B,0x0E,0x03,0x02,0x1A,0x05,0x00,0x00,0x00,0x00,0x00,0x00,0x00 };
+    static const BYTE dd_no_digest[] = { 0x30,0x23,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x05,0xA0,0x16,0x30,0x14,0x02,0x01,0x00,
+        0x30,0x04,0x06,0x02,0x2A,0x03,0x30,0x09,0x06,0x07,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01 };
+    static const BYTE ed_no_eci[] = { 0x30,0x12,0x06,0x09,0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x03,0xA0,0x05,0x30,0x03,0x02,0x01,0x00 };
+    CHECKERR(dec(ci_no_content, sizeof ci_no_content, 0), CRYPT_E_ASN1_EOD);
+    CHECKERR(dec(sd_no_encap, sizeof sd_no_encap, 0), CRYPT_E_ASN1_EOD);
+    CHECKERR(dec(dd_no_digest, sizeof dd_no_digest, 0), CRYPT_E_ASN1_EOD);
+    CHECKERR(dec(ed_no_eci, sizeof ed_no_eci, 0), CRYPT_E_ASN1_EOD);
+    a = (struct acc *)calloc(1, sizeof *a); so.pvArg = a;
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &so);
+    ok = h != NULL;
+    DWORD at = 0;
+    for (; ok && at < sizeof sd_no_encap; at++) ok = CryptMsgUpdate(h, sd_no_encap + at, 1, at + 1 == sizeof sd_no_encap);
+    CHECK(!ok && GetLastError() == CRYPT_E_ASN1_EOD && at == 35);   /* when the SignedData ends */
+    CHECK(a->finals == 0);
+    CryptMsgClose(h);
+    free(a);
+
     /* bug: signatures were checked over the authenticated attributes re-encoded as DER (sorted), not over
      * the bytes that were signed: a valid signer whose attributes are not in DER SET OF order failed with
      * NTE_BAD_SIGNATURE. Here the encoder's (sorted) attributes are reversed in place and signed again. */
@@ -2959,7 +2981,7 @@ static void test_cmsg_decode_regressions(PCCERT_CONTEXT leaf)
     CryptMsgClose(h);
     /* find the signer's [0]: three SEQUENCEs filling it exactly, one of them the content type */
     static const BYTE ct_oid[] = { 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03 };
-    DWORD at = 0, hl, al = 0;
+    DWORD hl, al = 0; at = 0;
     for (DWORD i = 0; i + 16 < ml && !at; i++) {
         if (msg[i] != 0xA0) continue;
         DWORD ih, il = der_len(msg + i, &ih), n = 0, q = i + ih, eh;

@@ -741,6 +741,17 @@ void consume(msg_t *m, size_t k)
 /* the end of an element (definite length reached or end-of-contents) */
 bool frame_end(msg_t *m, const frame &f)
 {
+    /* the elements a SEQUENCE cannot do without (f.index: how many children came) */
+    unsigned need = 0;
+    switch (f.r) {
+    case R_CI: case R_SD: need = f.r == R_CI ? 2 : 3; break;   /* contentType + content; version, digestAlgorithms, encapContentInfo */
+    case R_CI_X: case R_ENCAP_X: case R_DCI_X: case R_ENCAP: case R_DCI: need = 1; break;
+    case R_ECI: need = 2; break;
+    case R_DD: need = 4; break;
+    case R_ED: if (!m->have_recipients || !m->have_ce) return fail(E_ASN1_EOD); break;
+    default: break;
+    }
+    if (f.index < need) return fail(E_ASN1_EOD);
     switch (f.r) {
     case R_ENCAP:
         if (!m->streamed && m->abs <= m->raw.size()) m->encap.assign(m->raw.begin() + (long)m->encap_start, m->raw.begin() + (long)m->abs);
