@@ -421,6 +421,65 @@ static void test_enum(void)
     DeleteDC(dc);
 }
 
+/* ------------------------------------------------------------------ kerning, charsets */
+
+static int find_pair(const KERNINGPAIR *p, int n, WCHAR a, WCHAR b) { for (int i = 0; i < n; i++) if (p[i].wFirst == a && p[i].wSecond == b) return i; return -1; }
+/* GetKerningPairs from the 'kern' table (bug: a stub that returned 0 pairs), GetFontLanguageInfo's
+ * GCP_USEKERNING; Liberation Sans has a kern table */
+static void test_kerning(void)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = font(-20, FW_NORMAL, FALSE, L"Liberation Sans"), old = SelectObject(dc, f);
+    WCHAR fam[64]; otm_family(dc, fam, 64);
+    if (lstrcmpW(fam, L"Liberation Sans")) { printf("SKIP kerning: Liberation Sans is not installed\n"); SelectObject(dc, old); DeleteObject(f); DeleteDC(dc); return; }
+    static KERNINGPAIR kp[8192], kp2[8192];
+    DWORD total = GetKerningPairsW(dc, 0, NULL);
+    CHECK(total > 10 && total < 8192);
+    SetLastError(0xdeadbeef); CHECK(GetKerningPairsW(dc, 0, kp) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetKerningPairsW(dc, 100000, NULL) == total);
+    CHECK(GetKerningPairsW(dc, total / 2, kp) == total / 2);
+    CHECK(GetKerningPairsW(dc, total, kp) == total);
+    int av = find_pair(kp, (int)total, 'A', 'V');
+    CHECK(av >= 0 && kp[av].iKernAmount < 0 && kp[av].iKernAmount > -20);
+    CHECK(GetFontLanguageInfo(dc) & GCP_USEKERNING);
+    DWORD ta = GetKerningPairsA(dc, 0, NULL);
+    CHECK(ta > 0 && ta <= total && GetKerningPairsA(dc, ta, (KERNINGPAIR *)kp2) == ta);
+    /* a bigger font, bigger amounts */
+    HFONT big = font(-80, FW_NORMAL, FALSE, L"Liberation Sans"); SelectObject(dc, big);
+    CHECK(GetKerningPairsW(dc, 8192, kp2) == total);
+    int av2 = find_pair(kp2, (int)total, 'A', 'V');
+    CHECK(av >= 0 && av2 >= 0 && kp2[av2].iKernAmount < kp[av].iKernAmount * 3);
+    SelectObject(dc, old); DeleteObject(big); DeleteObject(f);
+    CHECK(GetKerningPairsW((HDC)(UINT_PTR)0x1234, 0, NULL) == 0);
+    CHECK(GetFontLanguageInfo((HDC)(UINT_PTR)0x1234) == GCP_ERROR);
+    DeleteDC(dc);
+}
+/* the realized charset: the requested one when the face has it, ANSI for DEFAULT_CHARSET; the font
+ * signature from the OS/2 table (bug: always ANSI_CHARSET and an empty signature) */
+static void test_charset(void)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = font(-16, FW_NORMAL, FALSE, L"Arial"), old = SelectObject(dc, f);
+    FONTSIGNATURE fs; TEXTMETRICW tm;
+    CHECK(GetTextCharsetInfo(dc, &fs, 0) == ANSI_CHARSET && (fs.fsCsb[0] & 1) && fs.fsUsb[0]);
+    CHECK(GetTextCharset(dc) == ANSI_CHARSET && GetTextMetricsW(dc, &tm) && tm.tmCharSet == ANSI_CHARSET);
+    SelectObject(dc, old); DeleteObject(f);
+    if (fs.fsCsb[0] & 4) {   /* Cyrillic */
+        f = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, RUSSIAN_CHARSET, 0, 0, 0, 0, L"Arial"); SelectObject(dc, f);
+        CHECK(GetTextCharsetInfo(dc, NULL, 0) == RUSSIAN_CHARSET && GetTextMetricsW(dc, &tm) && tm.tmCharSet == RUSSIAN_CHARSET);
+        SelectObject(dc, old); DeleteObject(f);
+    }
+    if (!(fs.fsCsb[0] & (1u << 17))) {   /* no Japanese: a SHIFTJIS request realizes a charset the face has */
+        f = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, SHIFTJIS_CHARSET, 0, 0, 0, 0, L"Arial"); SelectObject(dc, f);
+        int cs = GetTextCharset(dc);
+        CHECK(cs != SHIFTJIS_CHARSET && cs != DEFAULT_CHARSET);
+        SelectObject(dc, old); DeleteObject(f);
+    }
+    memset(&fs, 0x55, sizeof fs);
+    CHECK(GetTextCharsetInfo((HDC)(UINT_PTR)0x1234, &fs, 0) == DEFAULT_CHARSET && !fs.fsCsb[0] && !fs.fsUsb[0]);
+    DeleteDC(dc);
+}
+
 /* ------------------------------------------------------------------ benchmark */
 
 static double now_ns(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e9 / f.QuadPart; }
@@ -493,6 +552,8 @@ int main(int argc, char **argv)
     test_mem_resources();
     test_file_resources();
     test_enum();
+    test_kerning();
+    test_charset();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);
     return fails != 0;
 }

@@ -516,6 +516,7 @@ typedef struct {
     BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
 } TEXTMETRICW_;
 static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
+static BYTE realized_charset(gdi_face *f, BYTE requested);
 static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *tm)
 {
     memset(tm, 0, sizeof *tm);
@@ -534,7 +535,7 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     int family = font->lf.lfPitchAndFamily & 0xF0;
     if (!family) family = fixed ? 0x30 /* FF_MODERN */ : 0x20 /* FF_SWISS */;
     tm->tmPitchAndFamily = (BYTE)(family | (fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */) | 2 /* TMPF_VECTOR */ | 4 /* TMPF_TRUETYPE */);
-    tm->tmCharSet = font->lf.lfCharSet == 1 /* DEFAULT_CHARSET */ ? 0 : font->lf.lfCharSet;
+    tm->tmCharSet = realized_charset(f, font->lf.lfCharSet);
 }
 static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face)
 {
@@ -703,10 +704,91 @@ static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, 
     memcpy(out, all.data() + offset, c);
     return c;
 }
-static WINAPI DWORD tt_GetFontLanguageInfo(HDC h) { return gdi_get_dc(h) ? 0 : 0x80000000; }
-static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags) { (void)flags; if (sig) memset(sig, 0, 24); return gdi_get_dc(h) ? 0 /* ANSI_CHARSET */ : -1; }
+/* GetTextCharsetInfo: the realized charset and the face's FONTSIGNATURE (OS/2 Unicode and code page ranges) */
+static void font_signature(FT_Face face, DWORD sig[6]);
+static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags)
+{
+    (void)flags;
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (sig) memset(sig, 0, 24);
+    if (!dc_font(h, &dc, &font, &f)) return 1 /* DEFAULT_CHARSET */;
+    if (sig) { DWORD s[6]; font_signature(f->main.face, s); memcpy(sig, s, 24); }
+    return realized_charset(f, font->lf.lfCharSet);
+}
 static WINAPI int tt_GetTextCharset(HDC h) { return tt_GetTextCharsetInfo(h, nullptr, 0); }
-static WINAPI DWORD tt_GetKerningPairsW(HDC h, DWORD n, void *pairs) { (void)n; (void)pairs; return gdi_get_dc(h) ? 0 : 0; }
+/* GetKerningPairs: the format 0 subtables of the 'kern' table (GDI ignores GPOS kerning), glyphs mapped
+ * back to characters, amounts scaled to the font size as Windows rounds them */
+typedef struct { WORD wFirst, wSecond; int iKernAmount; } KERNINGPAIR_;
+static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
+{
+    out.clear();
+    FT_ULong len = 0;
+    if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, nullptr, &len) || len < 4) return;
+    std::vector<uint8_t> t(len);
+    if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, t.data(), &len)) return;
+    auto be16 = [&](size_t o) { return o + 2 <= t.size() ? (unsigned)(t[o] << 8 | t[o + 1]) : 0u; };
+    std::vector<uint16_t> to_char(65536, 0);
+    FT_UInt gi; FT_ULong c = FT_Get_First_Char(m.face, &gi);
+    while (gi) { if (c <= 0xFFFF && gi <= 0xFFFF && !to_char[gi]) to_char[gi] = (uint16_t)c; c = FT_Get_Next_Char(m.face, c, &gi); }
+    long upem = m.face->units_per_EM ? m.face->units_per_EM : 2048, ppem = m.em;
+    unsigned ntables = be16(2);
+    size_t at = 4;
+    for (unsigned i = 0; i < ntables && at + 6 <= t.size(); i++) {
+        unsigned sublen = be16(at + 2), coverage = be16(at + 4);
+        if ((coverage >> 8) == 0 && (coverage & 1) /* horizontal */ && !(coverage & 4) /* not cross-stream */) {
+            unsigned n = be16(at + 6);
+            for (unsigned k = 0; k < n; k++) {
+                size_t r = at + 14 + (size_t)k * 6;
+                if (r + 6 > t.size()) break;
+                long v = (short)be16(r + 4) * ppem;   /* Windows' rounding (as Wine found it) */
+                if (v < 0) v -= upem / 2 + ppem; else if (v > 0) v += upem / 2 + ppem;
+                out.push_back({ to_char[be16(r)], to_char[be16(r + 2)], (int)(v / upem) });
+            }
+        }
+        if (sublen < 6) break;
+        at += sublen;
+    }
+}
+static WINAPI DWORD tt_GetKerningPairsW(HDC h, DWORD n, void *pairs)
+{
+    if (!n && pairs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return 0;
+    std::vector<KERNINGPAIR_> all;
+    kerning_pairs(f->main, all);
+    if (!pairs) return (DWORD)all.size();
+    DWORD c = std::min<DWORD>(n, (DWORD)all.size());
+    for (DWORD i = 0; i < c; i++) { all[i].iKernAmount = dev_to_log_x(dc, all[i].iKernAmount); memcpy((uint8_t *)pairs + i * 8, &all[i], 8); }
+    return c;
+}
+/* GetKerningPairsA: the pairs whose characters the ANSI code page (UTF-8 here) has as single bytes */
+static WINAPI DWORD tt_GetKerningPairsA(HDC h, DWORD n, void *pairs)
+{
+    if (!n && pairs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    DWORD total = tt_GetKerningPairsW(h, 0, nullptr);
+    if (!total) return 0;
+    std::vector<KERNINGPAIR_> w(total);
+    tt_GetKerningPairsW(h, total, w.data());
+    DWORD c = 0;
+    for (const KERNINGPAIR_ &k : w) {
+        if (k.wFirst >= 0x80 || k.wSecond >= 0x80) continue;
+        if (pairs) { if (c >= n) break; memcpy((uint8_t *)pairs + c * 8, &k, 8); }
+        c++;
+    }
+    return c;
+}
+/* GCP_* flags of the selected font (as Wine derives them): DBCS code pages, Arabic shaping, kerning pairs */
+static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)
+{
+    if (!gdi_get_dc(h)) return 0x8000;   /* GCP_ERROR */
+    DWORD sig[6];
+    tt_GetTextCharsetInfo(h, sig, 0);
+    DWORD r = 0;
+    if (sig[4] & 0x003F0000) r |= 0x0001;   /* GCP_DBCS */
+    if (sig[4] & 0x00000040) r |= 0x0010;   /* GCP_GLYPHSHAPE (Arabic) */
+    if (tt_GetKerningPairsW(h, 0, nullptr)) r |= 0x0008;   /* GCP_USEKERNING */
+    return r;
+}
 static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
@@ -1228,6 +1310,24 @@ bool valid_charset_filter(int cs)
     return false;
 }
 }
+/* the charset a font is realized with: the requested one when the face has it, DEFAULT_CHARSET: ANSI
+ * when the face has it, else the face's first charset (OEM when it has none) */
+static BYTE realized_charset(gdi_face *f, BYTE requested)
+{
+    DWORD csb = codepage_bits(f->main.face);
+    if (!csb) return 255;
+    if (requested != 1) for (const charset_bit &c : charset_bits) if (c.charset == requested && (csb & (1u << c.bit))) return requested;
+    for (const charset_bit &c : charset_bits) if (csb & (1u << c.bit)) return c.charset;
+    return requested == 1 ? 0 : requested;
+}
+static void font_signature(FT_Face face, DWORD sig[6])
+{
+    memset(sig, 0, 24);
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+    if (os2) { sig[0] = (DWORD)os2->ulUnicodeRange1; sig[1] = (DWORD)os2->ulUnicodeRange2; sig[2] = (DWORD)os2->ulUnicodeRange3; sig[3] = (DWORD)os2->ulUnicodeRange4; }
+    sig[4] = codepage_bits(face);
+    if (os2 && os2->version >= 1) sig[5] = (DWORD)os2->ulCodePageRange2;
+}
 
 /* a family GDI would report under its own name: installed (fontconfig), added by the program, or a core Windows font */
 static bool known_family(const WCHAR *face)
@@ -1656,7 +1756,7 @@ TT_EXPORTS("gdi32", gdi_text,
     TT_X(GetCharWidth32W), { "GetCharWidthW", (void *)tt_GetCharWidth32W }, { "GetCharWidth32A", (void *)tt_GetCharWidth32W }, { "GetCharWidthA", (void *)tt_GetCharWidth32W },
     TT_X(GetCharWidthI), TT_X(GetCharWidthFloatW), TT_X(GetCharABCWidthsW), { "GetCharABCWidthsA", (void *)tt_GetCharABCWidthsW }, TT_X(GetCharABCWidthsI),
     TT_X(GetCharABCWidthsFloatW), TT_X(GetGlyphIndicesW), TT_X(GetGlyphIndicesA), TT_X(GetFontData), TT_X(GetFontLanguageInfo),
-    TT_X(GetTextCharsetInfo), TT_X(GetTextCharset), TT_X(GetKerningPairsW), { "GetKerningPairs", (void *)tt_GetKerningPairsW }, TT_X(GetFontUnicodeRanges),
+    TT_X(GetTextCharsetInfo), TT_X(GetTextCharset), TT_X(GetKerningPairsW), TT_X(GetKerningPairsA), { "GetKerningPairs", (void *)tt_GetKerningPairsA }, TT_X(GetFontUnicodeRanges),
     TT_X(GetRasterizerCaps), TT_X(GetOutlineTextMetricsW), TT_X(GetGlyphOutlineW), TT_X(GetGlyphOutlineA),
     TT_X(ExtTextOutW), TT_X(ExtTextOutA), TT_X(TextOutW), TT_X(TextOutA), TT_X(PolyTextOutW), TT_X(GetCharacterPlacementW),
     TT_X(EnumFontFamiliesExW), TT_X(EnumFontFamiliesExA), TT_X(EnumFontFamiliesW), TT_X(EnumFontFamiliesA), TT_X(EnumFontsW), TT_X(EnumFontsA),

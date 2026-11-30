@@ -129,7 +129,7 @@ run "user32 resources, menus, accelerators, clipboard" "USER32EXT OK" ../titania
 run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, DDE lParams, ...)" "ANSICOMPAT OK" ../titania ansicompat.exe
 run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 ../titania opengl.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs)" "GDI OK" ../titania gdi.exe
-run "gdifont (face cache: matching, sizes, quality, threads, fallback; glyph metrics; font resources; enumeration)" "GDIFONT OK" env TITANIA_STRICT=1 ../titania gdifont.exe
+run "gdifont (face cache: matching, sizes, quality, threads, fallback; glyph metrics; font resources; enumeration; kerning; charsets)" "GDIFONT OK" env TITANIA_STRICT=1 ../titania gdifont.exe
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
 run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" ../titania threads.exe
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
