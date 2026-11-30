@@ -4,6 +4,7 @@
  * error HRESULTs. Uses the SDK headers. `wic.exe bench [n]` times decoding a large PNG/JPEG. */
 #define COBJMACROS
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <windows.h>
@@ -486,6 +487,65 @@ static void test_converter(void)
     if (conv) { CHECKHR(IWICBitmapSource_CopyPixels(conv, NULL, 8, 8, out), S_OK); CHECK(out[0] == 100); IWICBitmapSource_Release(conv); }
     CHECKHR(WICConvertBitmapSource(&GUID_WICPixelFormat24bpp3Channels, (IWICBitmapSource *)b, &conv), WINCODEC_ERR_COMPONENTNOTFOUND);
     IWICBitmap_Release(b);
+    IWICPalette_Release(p);
+}
+
+/* ---- an application's own IWICBitmapSource: 128bppRGBAFloat, every pixel white, of any size. Counts the
+ * CopyPixels calls whose stride is too small for the rectangle (a 32-bit overflow in the caller). */
+typedef struct { IWICBitmapSource iface; UINT w, h; LONG calls, bad; } wide_src;
+static HRESULT WINAPI ws_qi(IWICBitmapSource *s, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IWICBitmapSource)) { *out = s; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ws_addref(IWICBitmapSource *s) { (void)s; return 2; }
+static ULONG WINAPI ws_release(IWICBitmapSource *s) { (void)s; return 1; }
+static HRESULT WINAPI ws_size(IWICBitmapSource *s, UINT *w, UINT *h) { wide_src *t = (wide_src *)s; *w = t->w; *h = t->h; return S_OK; }
+static HRESULT WINAPI ws_format(IWICBitmapSource *s, WICPixelFormatGUID *f) { (void)s; *f = GUID_WICPixelFormat128bppRGBAFloat; return S_OK; }
+static HRESULT WINAPI ws_res(IWICBitmapSource *s, double *x, double *y) { (void)s; *x = *y = 96; return S_OK; }
+static HRESULT WINAPI ws_pal(IWICBitmapSource *s, IWICPalette *p) { (void)s; (void)p; return WINCODEC_ERR_PALETTEUNAVAILABLE; }
+static HRESULT WINAPI ws_copy(IWICBitmapSource *s, const WICRect *rc, UINT stride, UINT size, BYTE *buf)
+{
+    wide_src *t = (wide_src *)s;
+    t->calls++;
+    WICRect r = rc ? *rc : (WICRect){ 0, 0, (INT)t->w, (INT)t->h };
+    unsigned long long rb = (unsigned long long)r.Width * 16;
+    if (rb > stride || (unsigned long long)stride * (r.Height - 1) + rb > size) { t->bad++; return E_INVALIDARG; }
+    for (INT y = 0; y < r.Height; y++) { float *f = (float *)(buf + (size_t)y * stride); for (INT x = 0; x < r.Width * 4; x++) f[x] = 1.0f; }
+    return S_OK;
+}
+static IWICBitmapSourceVtbl ws_vtbl = { ws_qi, ws_addref, ws_release, ws_size, ws_format, ws_res, ws_pal, ws_copy };
+/* Bug: the converter and the source reader computed the source stride in 32 bits: a 128 bpp source
+ * 2^28 + 1 pixels wide (a 4 GiB + 16 byte row) was asked for its pixels with a 16-byte stride */
+static void test_wide_source(void)
+{
+    wide_src s = { { &ws_vtbl }, (1u << 28) + 1, 1, 0, 0 };
+    /* the converter: 1 bpp black and white out (32 MiB), the source read in tiles */
+    UINT ostride = (((1u << 28) + 1 + 31) / 32) * 4;
+    BYTE *out = malloc(ostride);
+    IWICFormatConverter *c = NULL;
+    IWICImagingFactory_CreateFormatConverter(fac, &c);
+    CHECKHR(IWICFormatConverter_Initialize(c, &s.iface, &GUID_WICPixelFormatBlackWhite, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom), S_OK);
+    if (out) {
+        memset(out, 0, ostride);
+        CHECKHR(IWICFormatConverter_CopyPixels(c, NULL, ostride, ostride, out), S_OK);
+        CHECK(s.bad == 0 && s.calls > 1);
+        int white = out[0] == 0xFF && out[ostride / 2] == 0xFF && out[(1u << 28) / 8 - 1] == 0xFF && (out[(1u << 28) / 8] & 0x80);
+        CHECK(white);
+        /* a sub-rectangle off the tile grid */
+        WICRect rc = { 3, 0, 70001, 1 };
+        memset(out, 0, 8800);
+        CHECKHR(IWICFormatConverter_CopyPixels(c, &rc, 8800, 8800, out), S_OK);
+        CHECK(out[0] == 0xFF && out[8749] == 0xFF && out[8750] == 0x80 && s.bad == 0);
+        free(out);
+    }
+    IWICFormatConverter_Release(c);
+    /* reading the whole source (here for a palette): too big, a clean E_OUTOFMEMORY and no short stride */
+    IWICPalette *p = NULL;
+    IWICImagingFactory_CreatePalette(fac, &p);
+    s.calls = s.bad = 0;
+    CHECKHR(IWICPalette_InitializeFromBitmap(p, &s.iface, 16, FALSE), E_OUTOFMEMORY);
+    CHECK(s.bad == 0);
     IWICPalette_Release(p);
 }
 
@@ -1396,6 +1456,7 @@ int main(int argc, char **argv)
     test_bitmap();
     test_gdi();
     test_converter();
+    test_wide_source();
     test_transforms();
     test_roundtrip();
     test_encoder_errors();

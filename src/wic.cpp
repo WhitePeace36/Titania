@@ -497,8 +497,9 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, std::vector<
         p->Release();
     }
     if (!want) want = spf;
-    UINT sstride = wic_default_stride(spf->bpp, w);
-    if ((uint64_t)sstride * h > 0x7fffffff) return E_OUTOFMEMORY;
+    uint64_t sstride64 = (((uint64_t)spf->bpp * w + 31) / 32) * 4;   /* 64-bit: a 128 bpp row of 2^28 pixels is 4 GiB */
+    if (sstride64 * h > 0x7fffffff) return E_OUTOFMEMORY;
+    UINT sstride = (UINT)sstride64;
     if (want == spf) {
         stride = sstride;
         out.resize((size_t)stride * h);
@@ -507,6 +508,7 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, std::vector<
         return S_OK;
     }
     if (!wic_can_convert(spf, want)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+    if ((((uint64_t)want->bpp * w + 31) / 32) * 4 * h > 0x7fffffff) return E_OUTOFMEMORY;   /* the converted copy too */
     std::vector<BYTE> tmp((size_t)sstride * h);
     if (w && h && FAILED(hr = src->CopyPixels(&r, sstride, (UINT)tmp.size(), tmp.data()))) return hr;
     stride = wic_default_stride(want->bpp, w);
@@ -671,15 +673,23 @@ public:
         WICRect r;
         if ((hr = wic_check_rect(rc, w, h, dpf->bpp, stride, size, buf, &r)) != S_OK || !r.Width || !r.Height) return hr;
         if (spf == dpf && !(dpf->flags & PF_INDEXED)) return src->CopyPixels(&r, stride, size, buf);
-        UINT sstride = wic_default_stride(spf->bpp, r.Width);
-        UINT band = (UINT)std::max<uint64_t>(1, std::min<uint64_t>(r.Height, (1u << 20) / std::max(1u, sstride)));
+        /* tiles of at most 64Ki pixels and 1 MiB of source per row, bands of rows up to 1 MiB: a wide
+         * source (2^28 pixels of 128 bpp is a 4 GiB row) never needs a 32-bit stride it cannot have
+         * or a giant buffer. Tile widths are multiples of 8 pixels: each starts on a destination byte. */
+        const uint64_t max_bytes = 1u << 20;
+        UINT tw = (UINT)std::min<uint64_t>({ (uint64_t)r.Width, 1u << 16, std::max<uint64_t>(8, (max_bytes * 8 / spf->bpp) & ~7ull) });
+        UINT sstride = wic_default_stride(spf->bpp, tw);
+        UINT band = (UINT)std::max<uint64_t>(1, std::min<uint64_t>(r.Height, max_bytes / std::max(1u, sstride)));
         std::vector<BYTE> tmp((size_t)sstride * band);
-        for (INT y = 0; y < r.Height; y += band) {
-            UINT n = std::min<UINT>(band, r.Height - y);
-            WICRect sr = { r.X, r.Y + y, r.Width, (INT)n };
-            if (FAILED(hr = src->CopyPixels(&sr, sstride, sstride * n, tmp.data()))) return hr;
-            wic_convert(spf, tmp.data(), sstride, dpf, buf + (size_t)y * stride, stride, r.Width, n, spal.data(), (UINT)spal.size(),
-                        dpal.data(), (UINT)dpal.size(), thr);
+        for (UINT x = 0; x < (UINT)r.Width; x += tw) {
+            UINT n = std::min<UINT>(tw, (UINT)r.Width - x);
+            for (INT y = 0; y < r.Height; y += band) {
+                UINT rows = std::min<UINT>(band, r.Height - y);
+                WICRect sr = { r.X + (INT)x, r.Y + y, (INT)n, (INT)rows };
+                if (FAILED(hr = src->CopyPixels(&sr, sstride, sstride * rows, tmp.data()))) return hr;
+                wic_convert(spf, tmp.data(), sstride, dpf, buf + (size_t)y * stride + (uint64_t)x * dpf->bpp / 8, stride, n, rows,
+                            spal.data(), (UINT)spal.size(), dpal.data(), (UINT)dpal.size(), thr);
+            }
         }
         return S_OK;
     }
