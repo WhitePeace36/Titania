@@ -538,19 +538,26 @@ modelled on Microsoft's headers, so decorated names, vtable order and layouts co
 ## 10. Registry (`src/registry.cpp`)
 
 Two hives, `$PREFIX/system.reg` (HKLM, HKU) and `$PREFIX/user.reg` (HKCU), in a small text
-format (`TITANIA REGISTRY 1`; `[escaped\\path] filetime` key lines, `"name"=sz:/expand:/
-dword:/hex(type):` value lines). The tree lives in memory, keyed by lowercase UTF-16, and is
-written atomically (temp file + rename) on `RegFlushKey`, before `CreateProcess` (a child
-reads what its parent wrote) and at process exit; processes share the hives (a journal of their
-own changes replayed onto the file under a lock; other processes' saves merge in when a key is
-opened).
+format (`TITANIA REGISTRY 1 <epoch>`; `[escaped\\path] filetime` key lines, `"name"=sz:/expand:/
+dword:/hex(type):` value lines). The tree lives in memory, keyed by lowercase UTF-16. The files are
+snapshots: every change goes at once into a change log next to them (`system.reg.log`, one text
+record per change, appended under `flock("<hive>.lock")`), and the other processes of the prefix
+apply the log's new records on their next registry call. A counter per hive in the mmapped
+`registry.gen` tells them that the log grew, so a read that finds nothing new costs one atomic
+load; a writer applies the others' records before appending its own, so all processes see one
+order and no update is lost. RegNotifyChangeKeyValue sees other processes' changes through a
+native thread waiting on a futex word in the same page. A log over 1 MiB, and the changes left at
+process exit, are folded into a new snapshot (temp file + rename) with the next epoch; a log whose
+epoch is older than its snapshot (a crash between the two renames) is ignored. Volatile keys
+(`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which
+records the boot it belongs to, so they are gone after a reboot.
 `HKCR` is `HKLM\Software\Classes`, `HKCU` is `HKU\.Default`; sign-extended predefined
 handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised. The hive is
 seeded with what games and launchers probe: Windows 10 22H2 `CurrentVersion` (build 19045),
 `HARDWARE\DESCRIPTION\System\CentralProcessor` from `/proc/cpuinfo` (volatile, rebuilt
 every start), `DirectX\Version`, `Cryptography\MachineGuid`, and Control Panel defaults.
 The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering and
-`RegNotifyChangeKeyValue` (accepted; notifications are not delivered yet).
+`RegNotifyChangeKeyValue` (one-shot, filters and subtrees, changes of any process).
 
 ### Windows Installer (`src/msi_*.cpp`, `src/cab.cpp`, `src/cabinet.cpp`)
 

@@ -114,6 +114,23 @@ static int child_mode(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "child-wait")) {   /* a running process sees another one's change, without either exiting */
+        swprintf(name, 64, L"%hs", argv[2]);
+        for (int i = 0; i < 200; i++) { if (has_shared(name)) return 0; Sleep(50); }
+        printf("child-wait: %s never appeared\n", argv[2]);
+        return 1;
+    }
+    if (!strcmp(argv[1], "child-live")) {   /* writes, then keeps running until the go file appears */
+        swprintf(name, 64, L"%hs", argv[2]); set_shared(name, 1);
+        for (int i = 0; i < 600 && GetFileAttributesW(L"registry_go2.flag") == INVALID_FILE_ATTRIBUTES; i++) Sleep(50);
+        return 0;
+    }
+    if (!strcmp(argv[1], "child-vol")) {   /* the volatile key: there (1) or not (0) */
+        HKEY k; LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHARED L"\\Vol", 0, KEY_READ, &k);
+        if (!r) RegCloseKey(k);
+        return (r == 0) == (argv[2][0] == '1') ? 0 : 1;
+    }
+    if (!strcmp(argv[1], "child-delkey")) { swprintf(name, 64, SHARED L"\\%hs", argv[2]); return RegDeleteKeyW(HKEY_LOCAL_MACHINE, name) ? 1 : 0; }
     if (!strcmp(argv[1], "child-check")) {   /* every name given must be there, in a fresh process */
         for (int i = 2; i < argc; i++) { swprintf(name, 64, L"%hs", argv[i]); if (!has_shared(name)) { printf("child-check: %s missing\n", argv[i]); return 1; } }
         return 0;
@@ -312,6 +329,164 @@ static void test_sz_stored_as_given(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaSzAsGiven");
 }
 
+/* Processes see each other's changes while they run, and RegNotifyChangeKeyValue reports changes of
+ * other processes (bug: a process wrote its changes only at RegFlushKey, CreateProcess or exit, so a
+ * launcher never saw what a running child wrote, and notifications came only from the own process) */
+static BOOL child_running(HANDLE p) { DWORD c = 0; return GetExitCodeProcess(p, &c) && c == STILL_ACTIVE; }
+static void test_live(void)
+{
+    HKEY k;
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+    DeleteFileW(L"registry_go2.flag");
+    CHECK(RegCreateKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "live key");
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(RegNotifyChangeKeyValue(k, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == 0, "notify for another process's change");
+    HANDLE w = spawn_self("child-live L1");
+    CHECK(w != NULL, "spawn child-live");
+    CHECK(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "a running process's change signals a watcher in this one");
+    BOOL seen = FALSE;
+    for (int i = 0; i < 100 && !(seen = has_shared(L"L1")); i++) Sleep(50);
+    CHECK(seen, "a running process's change is seen at once");
+    CHECK(w && child_running(w), "(the writer is still running)");
+    /* and the other way round: a running reader sees this process's change */
+    HANDLE r = spawn_self("child-wait L2");
+    Sleep(300);
+    set_shared(L"L2", 2);
+    DWORD code = 99;
+    if (r) { WaitForSingleObject(r, 30000); GetExitCodeProcess(r, &code); CloseHandle(r); }
+    CHECK(code == 0, "a running reader sees this process's change (%lu)", code);
+    /* a subtree watch on a parent */
+    CHECK(RegNotifyChangeKeyValue(HKEY_LOCAL_MACHINE, TRUE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == 0, "notify subtree of HKLM");
+    CHECK(run_self("child-write L3") == 0, "child-write L3");
+    CHECK(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "subtree watch sees another process's change");
+    CloseHandle(CreateFileW(L"registry_go2.flag", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+    if (w) { WaitForSingleObject(w, 30000); CloseHandle(w); }
+    DeleteFileW(L"registry_go2.flag");
+    CloseHandle(ev);
+    RegCloseKey(k);
+    /* a key another process deletes is gone for this process's handle too */
+    CHECK(RegCreateKeyExW(HKEY_LOCAL_MACHINE, SHARED L"\\Doomed", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "doomed key");
+    CHECK(run_self("child-delkey Doomed") == 0, "child-delkey");
+    DWORD v = 1;
+    LONG e = RegSetValueExW(k, L"x", 0, REG_DWORD, (BYTE *)&v, 4);
+    CHECK(e == ERROR_KEY_DELETED || e == ERROR_INVALID_HANDLE, "write to a key another process deleted: %ld", e);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+}
+
+/* the prefix's files, through Z: */
+static BOOL prefix_file(const char *name, char *out, size_t n)
+{
+    char p[MAX_PATH];
+    if (!GetEnvironmentVariableA("TITANIA_PREFIX", p, sizeof p)) return FALSE;
+    snprintf(out, n, "Z:%s/%s", p, name);
+    for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+    return TRUE;
+}
+static LONGLONG file_size(const char *path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    return GetFileAttributesExA(path, GetFileExInfoStandard, &a) ? ((LONGLONG)a.nFileSizeHigh << 32 | a.nFileSizeLow) : -1;
+}
+static BOOL file_has(const char *path, const char *text)
+{
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    static char buf[4 << 20]; DWORD got = 0;
+    ReadFile(f, buf, sizeof buf - 1, &got, NULL); CloseHandle(f);
+    buf[got] = 0;
+    return strstr(buf, text) != NULL;
+}
+
+/* REG_OPTION_VOLATILE: shared with other processes, never in the hive file, gone after a reboot;
+ * only volatile keys below a volatile one (bug: the option was ignored and volatile keys were saved) */
+static void test_volatile(void)
+{
+    HKEY k, v, c; DWORD disp;
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+    CHECK(RegCreateKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "vol parent");
+    CHECK(RegCreateKeyExW(k, L"Vol", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &v, &disp) == 0 && disp == REG_CREATED_NEW_KEY, "volatile key");
+    CHECK(RegSetValueExW(v, L"TitaniaVolatileValue", 0, REG_SZ, (const BYTE *)L"v", 4) == 0, "volatile value");
+    CHECK(RegCreateKeyExW(v, L"Sub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &c, NULL) == ERROR_CHILD_MUST_BE_VOLATILE, "non-volatile below volatile");
+    CHECK(RegCreateKeyExW(v, L"Sub\\Deeper", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &c, NULL) == ERROR_CHILD_MUST_BE_VOLATILE, "non-volatile path below volatile");
+    CHECK(RegCreateKeyExW(v, L"Sub", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &c, NULL) == 0, "volatile below volatile");
+    RegCloseKey(c);
+    CHECK(RegCreateKeyExW(v, L"Sub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &c, &disp) == 0 && disp == REG_OPENED_EXISTING_KEY, "existing volatile key opens without the option");
+    RegCloseKey(c);
+    CHECK(RegCreateKeyExW(k, L"Vol", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &c, &disp) == 0 && disp == REG_OPENED_EXISTING_KEY, "reopen volatile key");
+    RegCloseKey(c);
+    DWORD one = 1; RegSetValueExW(k, L"TitaniaStableValue", 0, REG_DWORD, (BYTE *)&one, 4);
+    CHECK(run_self("child-vol 1") == 0, "another process sees the volatile key");
+    /* compaction writes the hive file: the volatile key stays out of it, and stays */
+    char hive[MAX_PATH], log[MAX_PATH];
+    if (prefix_file("system.reg", hive, sizeof hive) && prefix_file("system.reg.log", log, sizeof log)) {
+        static BYTE big[300 << 10];
+        for (int i = 0; i < 4; i++) { big[0] = (BYTE)i; RegSetValueExW(k, L"Big", 0, REG_BINARY, big, sizeof big); }   /* the log passes 1 MiB */
+        RegDeleteValueW(k, L"Big");
+        CHECK(file_size(log) >= 0 && file_size(log) < (512 << 10), "the log was compacted (%lld bytes)", file_size(log));
+        CHECK(file_has(hive, "TitaniaStableValue") && !file_has(hive, "TitaniaVolatileValue"), "volatile key not in the hive file");
+        CHECK(run_self("child-vol 1") == 0, "volatile key survives compaction");
+        /* a reboot: the log's boot id no longer matches */
+        HANDLE f = CreateFileA(log, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        char head[128] = ""; DWORD got = 0;
+        CHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, head, sizeof head - 1, &got, NULL) && !strncmp(head, "TITANIA REGLOG 1 ", 17), "log header");
+        char *boot = strchr(head + 17, ' ');
+        if (f != INVALID_HANDLE_VALUE && boot) {
+            boot++;
+            for (char *b = boot; *b && *b != '\n'; b++) if (*b != '-') *b = '0';
+            SetFilePointer(f, 0, NULL, FILE_BEGIN); DWORD put; WriteFile(f, head, got, &put, NULL);
+        }
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        CHECK(run_self("child-vol 0") == 0, "volatile key gone after a reboot");
+        CHECK(run_self("child-check TitaniaStableValue") == 0, "the rest of that log is kept");
+    } else CHECK(0, "TITANIA_PREFIX not set");
+    RegCloseKey(v);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+}
+
+/* Windows' rules for paths and buffer sizes (Wine's registry tests) */
+static void test_rules(void)
+{
+    HKEY k, h; char name[32]; WCHAR wname[32]; DWORD nl;
+    /* a subkey with a leading backslash: ERROR_BAD_PATHNAME, except below HKCR (bug: it was ignored) */
+    h = (HKEY)0x1234;
+    CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"\\Software", 0, KEY_READ, &h) == ERROR_BAD_PATHNAME && h == NULL, "open with leading backslash");
+    CHECK(RegOpenKeyA(HKEY_CURRENT_USER, "\\Software", &h) == ERROR_BAD_PATHNAME, "RegOpenKey with leading backslash");
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaRules", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "rules key");
+    CHECK(RegCreateKeyExW(k, L"\\Sub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &h, NULL) == ERROR_BAD_PATHNAME, "create with leading backslash");
+    CHECK(RegCreateKeyExW(k, L"Trailing\\\\", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &h, NULL) == 0, "trailing backslashes are fine");
+    RegCloseKey(h);
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "\\", 0, KEY_READ, &h) == 0 && h != HKEY_CLASSES_ROOT, "HKCR skips a leading backslash");
+    RegCloseKey(h);
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "", 0, KEY_READ, &h) == 0 && h == HKEY_CLASSES_ROOT, "predefined key without subkey: itself");
+    CHECK(RegOpenKeyA(k, NULL, &h) == 0 && h == k, "RegOpenKey without subkey: the key passed");
+    CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, NULL) == ERROR_INVALID_PARAMETER, "no result pointer");
+    /* RegEnumKeyEx overflow: ERROR_MORE_DATA, the length stays as passed (bug: it was set to the needed size) */
+    nl = 3;
+    CHECK(RegEnumKeyExA(k, 0, name, &nl, NULL, NULL, NULL, NULL) == ERROR_MORE_DATA && nl == 3, "enum key overflow A: nl=%lu", nl);
+    nl = 8;   /* "Trailing" needs 9 */
+    CHECK(RegEnumKeyExW(k, 0, wname, &nl, NULL, NULL, NULL, NULL) == ERROR_MORE_DATA && nl == 8, "enum key overflow W: nl=%lu", nl);
+    CHECK(RegEnumKeyW(k, 0, wname, 2) == ERROR_MORE_DATA, "RegEnumKey overflow");
+    nl = 9; FILETIME ft = { 0, 0 };
+    CHECK(RegEnumKeyExW(k, 0, wname, &nl, NULL, NULL, NULL, &ft) == 0 && nl == 8 && !wcscmp(wname, L"Trailing") && ft.dwHighDateTime, "enum key: nl=%lu", nl);
+    CHECK(RegEnumKeyExW(k, 1, wname, &nl, NULL, NULL, NULL, NULL) == ERROR_NO_MORE_ITEMS, "enum key end");
+    /* RegGetValueA expands REG_EXPAND_SZ like the W version (bug: it returned the raw string) */
+    SetEnvironmentVariableA("TITANIA_REG_A", "ansi");
+    CHECK(RegSetValueExA(k, "Exp", 0, REG_EXPAND_SZ, (const BYTE *)"x%TITANIA_REG_A%y", 18) == 0, "set expand A");
+    char buf[64]; DWORD type = 0, len = sizeof buf;
+    LONG r = RegGetValueA(k, NULL, "Exp", RRF_RT_REG_SZ, &type, buf, &len);
+    CHECK(r == 0 && type == REG_SZ && !strcmp(buf, "xansiy") && len == 7, "RegGetValueA expands: r=%ld '%s' len=%lu", r, buf, len);
+    len = sizeof buf;
+    r = RegGetValueA(k, NULL, "Exp", RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, &type, buf, &len);
+    CHECK(r == 0 && type == REG_EXPAND_SZ && !strcmp(buf, "x%TITANIA_REG_A%y"), "RegGetValueA RRF_NOEXPAND: r=%ld '%s'", r, buf);
+    len = 3;
+    CHECK(RegGetValueA(k, NULL, "Exp", RRF_RT_REG_SZ, &type, buf, &len) == ERROR_MORE_DATA && len >= 7, "RegGetValueA expansion, small buffer: len=%lu", len);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaRules");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaRules");
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -405,6 +580,9 @@ int main(int argc, char **argv) {
     test_getvalue_long_expand();
     test_enum_value_overflow();
     test_sz_stored_as_given();
+    test_live();
+    test_volatile();
+    test_rules();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }
