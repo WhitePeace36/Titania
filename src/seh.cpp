@@ -671,7 +671,24 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
         break;
     case SIGILL: rec->ExceptionCode = (DWORD)STATUS_ILLEGAL_INSTRUCTION; break;
-    case SIGFPE: rec->ExceptionCode = si->si_code == FPE_INTDIV ? (DWORD)STATUS_INTEGER_DIVIDE_BY_ZERO : (DWORD)STATUS_FLOAT_DIVIDE_BY_ZERO; break;
+    case SIGFPE:   /* the cause decides the code; SIMD faults (#XM) carry the MXCSR (as on Windows x64) */
+        switch (si->si_code) {
+        case FPE_INTDIV: rec->ExceptionCode = 0xC0000094; break;   /* STATUS_INTEGER_DIVIDE_BY_ZERO */
+        case FPE_INTOVF: rec->ExceptionCode = 0xC0000095; break;   /* STATUS_INTEGER_OVERFLOW */
+        case FPE_FLTSUB: rec->ExceptionCode = 0xC000008C; break;   /* STATUS_ARRAY_BOUNDS_EXCEEDED */
+        case FPE_FLTDIV: rec->ExceptionCode = 0xC000008E; break;   /* STATUS_FLOAT_DIVIDE_BY_ZERO */
+        case FPE_FLTOVF: rec->ExceptionCode = 0xC0000091; break;   /* STATUS_FLOAT_OVERFLOW */
+        case FPE_FLTUND: rec->ExceptionCode = 0xC0000093; break;   /* STATUS_FLOAT_UNDERFLOW */
+        case FPE_FLTRES: rec->ExceptionCode = 0xC000008F; break;   /* STATUS_FLOAT_INEXACT_RESULT */
+        default:   /* FPE_FLTINV: an x87 stack fault (SF) is STATUS_FLOAT_STACK_CHECK */
+            rec->ExceptionCode = (ff->ctx.FltSave.StatusWord & 0x40) ? 0xC0000092 : 0xC0000090; break;
+        }
+        if (uc->uc_mcontext.gregs[REG_TRAPNO] == 19 /* #XM */) {
+            rec->NumberParameters = 2;
+            rec->ExceptionInformation[0] = 0;
+            rec->ExceptionInformation[1] = ff->ctx.MxCsr;
+        }
+        break;
     case SIGTRAP:
         rec->ExceptionCode = (DWORD)STATUS_BREAKPOINT;
         ff->ctx.Rip--; rec->ExceptionAddress = (void *)ff->ctx.Rip;
