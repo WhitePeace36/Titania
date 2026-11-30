@@ -89,13 +89,16 @@ bool serve(int c)
     }
     case HB_GET: {
         std::string path;
+        /* pseudo handles never come here (DuplicateHandle resolves them in the caller): this native thread
+         * has no TEB to resolve "current thread" against */
+        if (m.handle >= 0xFFFFFFFAu) { r.status = ERROR_INVALID_HANDLE; break; }
         if (!tt_object_export((HANDLE)(uintptr_t)m.handle, &r.e, &out_fd, &path)) { r.status = ERROR_INVALID_HANDLE; break; }
         snprintf(r.path, sizeof r.path, "%s", path.c_str());
         if (m.flags & 2) tt_handle_close((HANDLE)(uintptr_t)m.handle);
         break;
     }
     case HB_CLOSE:
-        r.status = tt_handle_close((HANDLE)(uintptr_t)m.handle) ? 0 : ERROR_INVALID_HANDLE;
+        r.status = m.handle >= 0xFFFFFFFAu ? ERROR_INVALID_HANDLE : tt_handle_close((HANDLE)(uintptr_t)m.handle) ? 0 : ERROR_INVALID_HANDLE;
         break;
     case HB_WININFO:   /* one of our windows, for another process (xwindow.cpp) */
         r.status = tt_xwin_serve_info(m.handle, r.path, sizeof r.path) ? 0 : 1400 /* ERROR_INVALID_WINDOW_HANDLE */;

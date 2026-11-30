@@ -261,6 +261,9 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
     if (!spid || (!tpid && dst)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!dst && !(opts & 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dst) *dst = NULL;
+    /* pseudo handles (current process/thread/tokens: -1 ... -6) name the caller's own objects, whatever
+     * the source process is (Windows; Wine's server resolves them against the calling thread) */
+    if ((uintptr_t)src >= (uintptr_t)(LONG_PTR)-6) spid = me;
     bool close_src = opts & 1;
     DWORD err = 0;
 

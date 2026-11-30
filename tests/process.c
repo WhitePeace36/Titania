@@ -153,6 +153,26 @@ int wmain(int argc, wchar_t **argv)
         CloseHandle(job);
     }
 
+    /* bug: pulling a pseudo handle (GetCurrentThread(), GetCurrentProcess()) out of another process
+     * made that process's handle broker look it up on its own native listener thread, which has no
+     * TEB: the 32-bit child crashed (the 64-bit one saw a plain invalid value). Pseudo handles name the
+     * caller's own thread and process whatever the source process is (Windows, Wine's server) */
+    {
+        CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+        HANDLE h = NULL;
+        CHECK(DuplicateHandle(pi.hProcess, (HANDLE)(LONG_PTR)-2, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CHECK(h && GetThreadId(h) == GetCurrentThreadId());
+        if (h) CloseHandle(h);
+        h = NULL;
+        CHECK(DuplicateHandle(pi.hProcess, (HANDLE)(LONG_PTR)-1, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CHECK(h && GetProcessId(h) == GetCurrentProcessId());
+        if (h) CloseHandle(h);
+        CHECK(WaitForSingleObject(pi.hProcess, 300) == WAIT_TIMEOUT);   /* still running */
+        CHECK(TerminateProcess(pi.hProcess, 1));
+        WaitForSingleObject(pi.hProcess, 20000);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+
     /* a kill-on-close job ends its members when the last handle closes */
     {
         HANDLE job = CreateJobObjectW(NULL, NULL);
