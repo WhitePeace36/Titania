@@ -399,6 +399,127 @@ static DWORD WINAPI pulser(void *p)
     return 0;
 }
 
+/* bug: TerminateThread left the terminated thread's wait entries on the objects' wait lists, so the
+ * dead thread kept consuming SetEvent/ReleaseSemaphore signals and was handed mutexes (which then were
+ * never abandoned). Windows takes a terminated thread out of its wait. */
+struct multi_arg { HANDLE h[3]; DWORD n; BOOL all; HANDLE sig; };
+static DWORD WINAPI multi_wait_thread(void *p)
+{
+    struct multi_arg *a = p;
+    if (a->sig) return SignalObjectAndWait(a->sig, a->h[0], INFINITE, FALSE);
+    return WaitForMultipleObjects(a->n, a->h, a->all, INFINITE);
+}
+static DWORD WINAPI own_and_block_thread(void *p)
+{
+    HANDLE *h = p;   /* h[0] mutex, h[1] ready event */
+    WaitForSingleObject(h[0], INFINITE);
+    SetEvent(h[1]);
+    Sleep(INFINITE);
+    return 0;
+}
+static void kill_thread(HANDLE t, DWORD code)
+{
+    DWORD ec = 0;
+    CHECK(TerminateThread(t, code));
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &ec) && ec == code);
+    CloseHandle(t);
+}
+static void test_terminated_waiter(void)
+{
+    volatile LONG woken = 0;
+    struct waiter_arg a, live;
+    HANDLE t, lt;
+
+    /* auto-reset event: the signal stays for the next waiter */
+    HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
+    start_waiters(e, 1, INFINITE, &woken, &a, &t);
+    kill_thread(t, 7);
+    CHECK(SetEvent(e));
+    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(e, 0) == WAIT_TIMEOUT);
+    /* a live waiter queued behind the dead one gets it */
+    start_waiters(e, 1, INFINITE, &woken, &a, &t);
+    start_waiters(e, 1, 5000, &woken, &live, &lt);
+    kill_thread(t, 8);
+    CHECK(SetEvent(e));
+    join(lt);
+    CHECK(live.result == WAIT_OBJECT_0 && woken == 1);
+    CHECK(WaitForSingleObject(e, 0) == WAIT_TIMEOUT);
+    /* PulseEvent reaches nobody, and leaves the event unsignaled */
+    start_waiters(e, 1, INFINITE, &woken, &a, &t);
+    kill_thread(t, 9);
+    CHECK(PulseEvent(e) && WaitForSingleObject(e, 0) == WAIT_TIMEOUT);
+
+    /* semaphore: the unit is not taken */
+    HANDLE s = CreateSemaphoreA(NULL, 0, 4, NULL);
+    LONG prev = -1;
+    start_waiters(s, 1, INFINITE, &woken, &a, &t);
+    kill_thread(t, 1);
+    CHECK(ReleaseSemaphore(s, 1, &prev) && prev == 0);
+    CHECK(ReleaseSemaphore(s, 1, &prev) && prev == 1);            /* still there */
+    CHECK(WaitForSingleObject(s, 0) == WAIT_OBJECT_0 && WaitForSingleObject(s, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(s, 0) == WAIT_TIMEOUT);
+
+    /* mutex: a terminated waiter is not handed the mutex */
+    HANDLE m = CreateMutexA(NULL, TRUE, NULL);
+    start_waiters(m, 1, INFINITE, &woken, &a, &t);
+    kill_thread(t, 2);
+    CHECK(ReleaseMutex(m));
+    start_waiters(m, 1, 2000, &woken, &live, &lt);                  /* another thread: free, and not abandoned */
+    join(lt);
+    CHECK(live.result == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(m, 0) == WAIT_ABANDONED_0 && ReleaseMutex(m));   /* ...and that thread ended owning it */
+
+    /* a mutex owned by a terminated thread is abandoned: the next waiter gets WAIT_ABANDONED once */
+    HANDLE ob[2] = { m, CreateEventA(NULL, FALSE, FALSE, NULL) };
+    t = thread(own_and_block_thread, ob);
+    CHECK(WaitForSingleObject(ob[1], 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(m, 0) == WAIT_TIMEOUT);
+    start_waiters(m, 1, 5000, &woken, &live, &lt);                  /* a waiter blocked on it is woken by the termination */
+    kill_thread(t, 3);
+    CHECK(WaitForSingleObject(lt, 5000) == WAIT_OBJECT_0 && live.result == WAIT_ABANDONED_0);
+    CloseHandle(lt);
+    CHECK(WaitForSingleObject(m, 1000) == WAIT_ABANDONED_0);        /* the waiter thread ended owning it: abandoned again */
+    CHECK(ReleaseMutex(m));
+    CHECK(WaitForSingleObject(m, 0) == WAIT_OBJECT_0 && ReleaseMutex(m));   /* a clean release clears it */
+    SetLastError(0xdeadbeef); CHECK(!ReleaseMutex(m) && GetLastError() == ERROR_NOT_OWNER);
+
+    /* wait-all and wait-any over several objects, and SignalObjectAndWait */
+    HANDLE e2 = CreateEventA(NULL, FALSE, FALSE, NULL);
+    struct multi_arg ma = { { e, e2, s }, 3, TRUE, NULL };
+    t = thread(multi_wait_thread, &ma); Sleep(150);
+    kill_thread(t, 4);
+    CHECK(SetEvent(e) && SetEvent(e2) && ReleaseSemaphore(s, 1, NULL));
+    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0 && WaitForSingleObject(e2, 0) == WAIT_OBJECT_0 && WaitForSingleObject(s, 0) == WAIT_OBJECT_0);
+    ma.all = FALSE;
+    t = thread(multi_wait_thread, &ma); Sleep(150);
+    kill_thread(t, 5);
+    CHECK(ReleaseSemaphore(s, 1, NULL) && SetEvent(e2) && SetEvent(e));
+    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0 && WaitForSingleObject(e2, 0) == WAIT_OBJECT_0 && WaitForSingleObject(s, 0) == WAIT_OBJECT_0);
+    ma.sig = e2; ma.h[0] = e;
+    t = thread(multi_wait_thread, &ma); Sleep(150);
+    kill_thread(t, 6);
+    CHECK(WaitForSingleObject(e2, 0) == WAIT_OBJECT_0);             /* its signal happened */
+    CHECK(SetEvent(e) && WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
+
+    /* many terminated waiters in front of one live waiter */
+    HANDLE ts[8]; struct waiter_arg as[8];
+    start_waiters(s, 8, INFINITE, &woken, as, ts);
+    woken = 0;
+    start_waiters(s, 1, 5000, &woken, &live, &lt);
+    for (int i = 0; i < 8; i++) kill_thread(ts[i], 100 + i);
+    CHECK(ReleaseSemaphore(s, 1, &prev) && prev == 0);
+    join(lt);
+    CHECK(live.result == WAIT_OBJECT_0 && woken == 1 && WaitForSingleObject(s, 0) == WAIT_TIMEOUT);
+
+    /* a thread terminated before it ever ran (CREATE_SUSPENDED), and one that ended by itself: no effect on waits */
+    t = CreateThread(NULL, 0, wait_thread, &a, CREATE_SUSPENDED, NULL);
+    kill_thread(t, 11);
+    CHECK(SetEvent(e) && WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
+    SetLastError(0xdeadbeef); CHECK(!TerminateThread(e, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(e); CloseHandle(e2); CloseHandle(s); CloseHandle(m); CloseHandle(ob[1]);
+}
+
 static void test_signal_and_wait(void)
 {
     SetLastError(0xdeadbeef); CHECK(SignalObjectAndWait(NULL, NULL, 0, FALSE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
@@ -1186,6 +1307,7 @@ int main(int argc, char **argv)
     test_wait_all_dup_semaphore();
     test_wait_all_close_race();
     test_name_ends_with_last_handle();
+    test_terminated_waiter();
     test_signal_and_wait();
     test_apcs();
     test_timers();

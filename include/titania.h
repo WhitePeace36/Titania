@@ -363,6 +363,7 @@ typedef struct tt_thread {
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
     uint32_t imp_token;             /* impersonation token kind (security.cpp): 0 none, else (TokenImpersonation << 8) | level */
+    void *wait_q;                   /* the wait block of the kernel-object wait it is in (sync.cpp): TerminateThread cancels it */
     struct tt_thread *next;
 } tt_thread;
 
