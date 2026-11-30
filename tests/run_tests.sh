@@ -17,6 +17,8 @@ export TITANIA_PROTON=0
 export TITANIA_BUNDLED=0
 # no menu entries from the shortcuts tests save (tests/shortcuts.sh turns it on in its own XDG dirs)
 export TITANIA_SHORTCUTS=0
+# no automatic VC++ redistributable install into the test prefixes (tests/vcredist.sh tests it)
+export TITANIA_VCREDIST=0
 # the locale tests expect an en-US user (the default locale otherwise follows LC_ALL/LC_TIME/LANG)
 export TITANIA_LOCALE="${TITANIA_TEST_LOCALE:-en-US}"
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
@@ -43,6 +45,16 @@ run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRIC
 [ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES: names with .dll, any case, trailing *" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 "TITANIA_DLLOVERRIDES=d3d11=n;MSVCP140*.DLL,vcruntime140=B" ../titania msvcp_native/msvcp_native.exe builtin
 run "TITANIA_DLLOVERRIDES=...=n: no builtin fallback" "FAILED 126" env TITANIA_DLLOVERRIDES=d3dcompiler_47=n ../titania dllpath.exe d3dcompiler_47.dll
 run "TITANIA_DLLOVERRIDES does not affect system DLLs" "LOADED" env TITANIA_DLLOVERRIDES=kernel32=n ../titania dllpath.exe kernel32.dll
+# Microsoft's VC++ redistributable: the download/verify/cache/install logic on signed fixtures, then the real
+# installers (cached in ~/.cache/titania/redist) and MSVC-ABI C++ on Microsoft's msvcp140/vcruntime140
+if [ "$B" = build ]; then
+    run "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
+    VN=$(sh tests/vcredist_native.sh "$B" 2>&1)
+    case "$VN" in
+    *"VCREDIST NATIVE SKIP"*) skip "vcredist native" "$(printf '%s' "$VN" | sed -n 's/.*VCREDIST NATIVE SKIP: //p')" ;;
+    *) run "vcredist native (silent install of Microsoft's x64+x86 runtime; detection keys, uninstall entries, SysWOW64; msvcp/msvceh64 on Microsoft's DLLs)" "VCREDIST NATIVE OK" printf '%s\n' "$VN" ;;
+    esac
+fi
 # WOW64: 32-bit processes load native DLLs from SysWOW64 (by name and by a system32 path), 64-bit ones from system32
 W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64"
 if [ "$B" = build32 ]; then WOWD=SysWOW64 WOWO=system32; else WOWD=system32 WOWO=SysWOW64; fi

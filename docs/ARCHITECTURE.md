@@ -82,7 +82,11 @@ resolves imports, applies section protections, and handles:
 - **API sets** (`api-ms-win-core-*`, `api-ms-win-crt-*`) resolve to builtin groups.
 - **Builtin vs native.** System DLLs are always builtin. Others (`d3d11`, `dxgi`, `d3d12`,
   `msvcp140`, ...) are loaded as native PE files from the game directory, `TITANIA_DLL_PATH`
-  or the prefix's `system32` when present. This is how DXVK and VKD3D-Proton plug in.
+  or the prefix's `system32` when present. This is how DXVK and VKD3D-Proton plug in. 32-bit
+  processes search the prefix's `SysWOW64` instead and get `SysWOW64\x.dll` for
+  `C:\windows\system32\x.dll` (WOW64's redirection; Microsoft's x86 runtime lives there).
+  `TITANIA_DLLOVERRIDES` (WINEDLLOVERRIDES syntax, `msvcp140*,vcruntime140=b;d3d11=n`) forces the
+  builtin (`b`) over any native copy or allows only the native one (`n`); system DLLs stay builtin.
 - **Unimplemented imports** resolve to generated per-symbol stubs that log once and return 0
   with `ERROR_CALL_NOT_IMPLEMENTED`, so a missing API never crashes the loader.
   `TITANIA_STRICT=1` aborts instead, and `GetProcAddress` returns NULL for unknown names
@@ -482,6 +486,32 @@ and 20-entry `_iob` (mingw's `_lock_file` depends on both), startup and exit tab
 16-bit `wchar_t` string functions, and `ms_abi` libm wrappers (libm clobbers xmm6–15).
 MSVC-built games usually also need `vcruntime140`/`msvcp140`. Both are fallback builtins: a copy
 shipped with the program (or in `TITANIA_DLL_PATH`, the prefix) still loads as an ordinary PE module.
+`ucrtbase` stays builtin: the base layer (ntdll, kernel32, ucrtbase, SEH) is what Microsoft's C++
+runtime runs on.
+
+**Microsoft's redistributable** (`src/vcredist.cpp`). Titania installs the real VC++ 2015-2022 runtime
+into prefixes and never ships it: once per new prefix (no registry hive yet) `prefix_init` starts a
+detached job (`titania --vcredist-job`, double fork, its own session; the program does not wait), and
+`titania --install-vcredist [prefix]` runs the same in the foreground. The job fetches
+`aka.ms/vs/17/release/vc_redist.{x64,x86}.exe` with the host's `curl` (https only, generic User-Agent)
+into `$XDG_CACHE_HOME/titania/redist`, and nothing runs before `tt_authenticode_check_file`
+(`src/crypto.cpp`: WinVerifyTrust's image-hash and signer checks plus a chain that must end at the
+compiled-in Microsoft Root Certificate Authority 2011, code-signing usage, signer Microsoft
+Corporation; validity periods are not checked because the signatures are timestamped) accepts the
+file. Cached installers are reused across prefixes, re-verified before every run, compared with
+Microsoft's link after a week (its redirect names the file's SHA-256, so a HEAD request tells whether a
+newer one exists) and used as they are when offline. The installers then run in the prefix as on
+Windows: `vc_redist.<arch>.exe /install /quiet /norestart /log C:\windows\temp\vcredist_<arch>.log`, a
+WiX Burn bundle (32-bit, so the 32-bit runtime is needed) that caches itself in `C:\ProgramData\Package
+Cache`, registers the bundle and runs its Windows Installer packages through Titania's `msi.dll`. The
+result is checked the way installers check it: the exit code (Burn's log has all 32 bits; a Linux
+exit status keeps 8), `HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{x64,x86}` with
+`Installed`=1 and the DLLs in `system32` and `SysWOW64`. `<prefix>/vcredist.state` records
+pending/installed/failed with the reason (flock on `vcredist.lock` keeps one job per prefix); a failed
+automatic install prints one line and is retried at a later start (after a day, five attempts at most);
+`TITANIA_VCREDIST=0` turns the automatic install off. Without it (offline, no curl, refused signature)
+programs keep using the builtins. The registry has a single view (no `WOW6432Node` redirection), so the
+x86 and x64 keys and both bundles' uninstall entries sit side by side in it.
 
 The builtin msvcp140 (x86-64; `src/msvcp*.cpp`, with msvcp140_1, msvcp140_atomic_wait and
 msvcp140_codecvt_ids) covers the STL's exception throwers, `exception_ptr`, error categories, the C
@@ -799,7 +829,8 @@ the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel checks
 - XInput with hotplug and rumble.
 - Win32 windows and message loops, Wayland toplevels. user32 draws the non-client area (frames,
   scroll bars, menu bars) and popup menus; comctl32 has the list view, header and tree view.
-- Builtin `msvcp140` (x86-64; 1310 of 1515 exports) as a fallback when a program ships none.
+- Microsoft's VC++ redistributable installed into new prefixes (verified download, silent install, §9);
+  builtin `msvcp140` (x86-64; 1310 of 1515 exports) as the fallback.
 - Child processes (`spawn.cpp`): `CreateProcess` starts another titania with posix_spawn.
   A shared memfd page carries the exact command line, the environment block, the
   `CREATE_SUSPENDED` gate and the 32-bit exit code. A native epoll thread on pidfds signals

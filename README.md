@@ -55,7 +55,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
 | **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through Wine's wined3d on Titania's OpenGL; Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
 | **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode | ✅ (64-bit; media session, sink writer, MFTs: roadmap) |
-| MSVC C++ runtime: builtin `msvcp140` (x86-64, STL exceptions, threads, locales, iostreams) when a program ships none | ✅ (`time_get`, named locales, 32-bit: roadmap) |
+| MSVC C++ runtime: Microsoft's redistributable installed into new prefixes (verified download, silent install); builtin `msvcp140` (x86-64, STL exceptions, threads, locales, iostreams) as the fallback | ✅ (builtin: `time_get`, named locales, 32-bit: roadmap) |
 | IME, Wayland clipboard | ❌ roadmap |
 
 ## Build
@@ -93,7 +93,7 @@ TITANIA_TEST_KWIN=1 ...                      # the Wayland tests on a private kw
 make && make all32 && make deps       # the 32-bit runtime and deps/ are installed when built
 sudo make install                     # PREFIX=/usr/local; also DESTDIR, BINDIR, LIBDIR, DATADIR
 sudo make uninstall                   # same PREFIX/LIBDIR: removes exactly what install listed
-titania --clean-cache                 # delete your image cache (~/.cache/titania/images)
+titania --clean-cache                 # delete your caches (images, downloaded VC++ installers)
 ```
 
 `make install` puts the runtimes under `$LIBDIR/titania/{x86_64,i386}/` (each with its
@@ -111,6 +111,21 @@ exits; they go away when the `.lnk` is deleted or renamed, with `titania --remov
 [prefix]`, and, through a small per-user sweep run at login (`~/.local/share/titania/
 shortcut-sweep.sh`), when the prefix is deleted or Titania is uninstalled. `titania
 --sync-shortcuts [prefix]` rebuilds them; `TITANIA_SHORTCUTS=0` turns the automatic sync off.
+
+Microsoft's C++ runtime: MSVC-built programs run on Microsoft's own `msvcp140`/`vcruntime140`/`concrt140`
+when the prefix has them; Titania's builtin C++ runtime is the fallback. Titania does not ship
+Microsoft's files. When a new prefix is created, Titania downloads the official VC++ 2015-2022
+redistributable (`https://aka.ms/vs/17/release/vc_redist.{x64,x86}.exe`, with the host's `curl`),
+checks its Authenticode signature against Microsoft's code-signing root and runs `vc_redist.<arch>.exe
+/install /quiet /norestart` in the prefix, x64 and x86, in the background: the program starts at once
+(on the builtins until the install is done) and one line says that it happens. A failed or offline
+attempt prints one line, leaves the builtins in use and is retried at a later start (a day later, at
+most five times). `titania --install-vcredist [prefix]` does it in the foreground with progress (also
+for prefixes from before this feature); `TITANIA_VCREDIST=0` turns the automatic install off. The
+verified installers are cached in `~/.cache/titania/redist` for all prefixes (re-checked against
+Microsoft's link weekly, used as they are when offline); state and log are `vcredist.state` and
+`vcredist.log` in the prefix. The installers are 32-bit programs, so this needs the 32-bit runtime.
+`TITANIA_DLLOVERRIDES=msvcp140*,vcruntime140*=b` forces the builtins over installed or shipped copies.
 
 Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source with
 the patch, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that
@@ -138,6 +153,8 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables); before Titania's own DXVK/VKD3D-Proton |
 | `TITANIA_BUNDLED` | `0` = do not use Titania's own DXVK/VKD3D-Proton |
 | `TITANIA_SHORTCUTS` | `0` = do not turn Windows shortcuts into menu entries when a program exits |
+| `TITANIA_VCREDIST` | `0` = do not install Microsoft's VC++ runtime into new prefixes (`titania --install-vcredist` still does) |
+| `TITANIA_DLLOVERRIDES` | `name[,name...]=b\|n` groups separated by `;` (a trailing `*` matches a prefix): `b` = always Titania's builtin, `n` = native only; system DLLs stay builtin |
 | `TITANIA_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
 | `TITANIA_STRICT` | abort on the first call to an unimplemented import |
 | `TITANIA_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |

@@ -129,7 +129,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink credman xwindow msi builtinprog wic richedit keyboard
+TESTS   := hello appmodel rtl dialog winmm d3dcompiler proton unixcall steamclient crtext console comrt dinput cursoricon winhier dbghelp compat dirwatch crt pathcch oleaut32 kernelext security msxml ntdll rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdiwl opengl threads files cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync iphlpapi wininet winhttp schannel authenticode services audio xinput hid display combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink credman xwindow msi builtinprog wic richedit keyboard vcredist_fake vcredist_check
 TEST_LIBS := -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -220,6 +220,10 @@ $(BUILD)/tests/dllpath.exe: tests/dllpath.c $(BUILD)/tests/fakedll.dll | $(BUILD
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/fakedll.dll: tests/fakedll_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
+# the VC++ redistributable stand-in (tests/vcredist.sh), with a version resource
+$(BUILD)/tests/vcredist_fake.exe: tests/vcredist_fake.c tests/vcredist_fake.rc | $(BUILD)/tests
+	$(WINDRES) -o $(BUILD)/tests/vcredist_fake_rc.o tests/vcredist_fake.rc
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/vcredist_fake_rc.o $(TEST_LIBS)
 # DLL unloading: a DLL importing another one, a DLL forwarding exports to it
 $(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)

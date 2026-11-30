@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Authenticode-sign a PE for tests/authenticode.c with a throwaway certificate (openssl CLI).
-usage: authenticode_sign.py IN.exe OUT.exe
+"""Authenticode-sign a PE for the tests with throwaway certificates (openssl CLI).
+usage: authenticode_sign.py IN.exe OUT.exe [--ca DIR] [--subject /CN=../O=..] [--eku codeSigning]
+Without --ca: a self-signed "Titania Test Signer" (tests/authenticode.c).
+With --ca DIR: a test root in DIR/root.pem (made on first use, reused after) issues a leaf with the
+given subject (default /C=US/O=Microsoft Corporation/CN=Microsoft Corporation, for the VC++
+redistributable tests in tests/vcredist.sh) and extended key usage (default codeSigning) that signs.
 The image hash covers the file without its checksum, its security directory entry and the
 certificate table; SpcIndirectDataContent carries it; `openssl cms` signs that content."""
+import argparse
 import hashlib
 import os
 import struct
 import subprocess
-import sys
 import tempfile
 
 
@@ -21,8 +25,41 @@ def der(tag, body):
     return bytes([tag]) + ln + body
 
 
+def ossl(*args):
+    subprocess.run(["openssl", *args], check=True, capture_output=True)
+
+
+def signer(d, ca, subject, eku):
+    """(certificate, key) paths in the temporary directory d"""
+    key, cert = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
+    if not ca:
+        ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Test Signer/O=Titania",
+             "-days", "2", "-keyout", key, "-out", cert)
+        return cert, key
+    os.makedirs(ca, exist_ok=True)
+    rkey, root = os.path.join(ca, "root.key"), os.path.join(ca, "root.pem")
+    if not os.path.exists(root):
+        ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Test Root/O=Titania", "-days", "2",
+             "-keyout", rkey, "-out", root, "-addext", "basicConstraints=critical,CA:TRUE",
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    csr, ext = os.path.join(d, "r.csr"), os.path.join(d, "ext.cnf")
+    with open(ext, "w") as f:
+        f.write("[v3]\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\n" % eku)
+    ossl("req", "-newkey", "rsa:2048", "-nodes", "-subj", subject, "-keyout", key, "-out", csr)
+    ossl("x509", "-req", "-in", csr, "-CA", root, "-CAkey", rkey, "-set_serial", str(int.from_bytes(os.urandom(8), "big")),
+         "-days", "2", "-extfile", ext, "-extensions", "v3", "-out", cert)
+    return cert, key
+
+
 def main():
-    data = bytearray(open(sys.argv[1], "rb").read())
+    ap = argparse.ArgumentParser()
+    ap.add_argument("inp")
+    ap.add_argument("out")
+    ap.add_argument("--ca")
+    ap.add_argument("--subject", default="/C=US/O=Microsoft Corporation/CN=Microsoft Corporation")
+    ap.add_argument("--eku", default="codeSigning")
+    a = ap.parse_args()
+    data = bytearray(open(a.inp, "rb").read())
     data += b"\0" * (-len(data) % 8)
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     magic = struct.unpack_from("<H", data, pe + 24)[0]
@@ -37,12 +74,11 @@ def main():
     indirect = der(0x30, der(0x30, oid_pe_image + pe_image_data) + der(0x30, der(0x30, oid_sha256 + b"\x05\x00") + der(0x04, h)))
     d = tempfile.mkdtemp()
     try:
-        key, cert, ind, sig = (os.path.join(d, n) for n in ("k.pem", "c.pem", "ind.der", "sig.der"))
+        ind, sig = os.path.join(d, "ind.der"), os.path.join(d, "sig.der")
         open(ind, "wb").write(indirect)
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Test Signer/O=Titania",
-                        "-days", "2", "-keyout", key, "-out", cert], check=True, capture_output=True)
-        subprocess.run(["openssl", "cms", "-sign", "-binary", "-nodetach", "-econtent_type", "1.3.6.1.4.1.311.2.1.4", "-md", "sha256",
-                        "-in", ind, "-signer", cert, "-inkey", key, "-outform", "DER", "-out", sig], check=True, capture_output=True)
+        cert, key = signer(d, a.ca, a.subject, a.eku)
+        ossl("cms", "-sign", "-binary", "-nodetach", "-econtent_type", "1.3.6.1.4.1.311.2.1.4", "-md", "sha256",
+             "-in", ind, "-signer", cert, "-inkey", key, "-outform", "DER", "-out", sig)
         s = open(sig, "rb").read()
     finally:
         for f in os.listdir(d):
@@ -51,7 +87,7 @@ def main():
     s += b"\0" * (-len(s) % 8)
     wincert = struct.pack("<IHH", 8 + len(s), 0x0200, 2) + s
     struct.pack_into("<II", data, secdir, off, len(wincert))
-    open(sys.argv[2], "wb").write(bytes(data) + wincert)
+    open(a.out, "wb").write(bytes(data) + wincert)
 
 
 if __name__ == "__main__":

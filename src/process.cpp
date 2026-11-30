@@ -273,6 +273,11 @@ static void prefix_init(void)
     if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
     mkdirs(p);
     tt_prefix = realpath(p, NULL);
+    bool fresh = true;   /* a new prefix: no registry and no VC++ runtime state yet (src/vcredist.cpp) */
+    for (const char *f : { "system.reg", "user.reg", "registry.gen", "vcredist.state" }) {
+        snprintf(buf, sizeof buf, "%s/%s", tt_prefix, f);
+        if (!access(buf, F_OK)) fresh = false;
+    }
     const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
                            "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
     for (int i = 0; dirs[i]; i++) { snprintf(buf, sizeof buf, "%s/%s", tt_prefix, dirs[i]); mkdirs(buf); }
@@ -282,6 +287,8 @@ static void prefix_init(void)
     tt_fonts_dir_sync();
     extern void tt_builtin_programs_install(const char *prefix);
     tt_builtin_programs_install(tt_prefix);
+    extern void tt_vcredist_prefix_hook(const char *prefix, bool fresh);   /* src/vcredist.cpp */
+    tt_vcredist_prefix_hook(tt_prefix, fresh);
 }
 
 /* ------------------------------------------------------------------ environment */
@@ -1354,7 +1361,15 @@ int main(int argc, char **argv)
         if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;
         else if (!strcmp(argv[ai], "--imports")) tt_list_imports = true;
         else if (!strcmp(argv[ai], "--version")) { printf("titania 0.1.0 (%s, Wayland-only)\n", TT_64 ? "x86-64" : "i386"); return 0; }
-        else if (!strcmp(argv[ai], "--clean-cache")) { extern int tt_image_cache_clean(void); return tt_image_cache_clean(); }
+        else if (!strcmp(argv[ai], "--clean-cache")) {
+            extern int tt_image_cache_clean(void); extern void tt_vcredist_cache_clean(void);
+            tt_vcredist_cache_clean();
+            return tt_image_cache_clean();
+        }
+        else if (!strcmp(argv[ai], "--install-vcredist") || !strcmp(argv[ai], "--vcredist-job")) {
+            extern int tt_vcredist_main(int argc, char **argv, int ai);
+            return tt_vcredist_main(argc, argv, ai);
+        }
         else if (!strcmp(argv[ai], "--open") || !strcmp(argv[ai], "--sync-shortcuts") || !strcmp(argv[ai], "--remove-shortcuts")) {
             extern int tt_shortcuts_main(int argc, char **argv, int ai);
             return tt_shortcuts_main(argc, argv, ai);
@@ -1380,7 +1395,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"
                         "       titania --resolve < names       (print the dll!name lines no builtin resolves)\n"
-                        "       titania --clean-cache           (delete the image cache, ~/.cache/titania/images)\n"
+                        "       titania --clean-cache           (delete the image cache and cached installers, ~/.cache/titania)\n"
+                        "       titania --install-vcredist [PFX] (install Microsoft's Visual C++ runtime into PFX)\n"
                         "       titania --open FILE             (run a .exe/.lnk from the desktop; the prefix is the one FILE is in)\n"
                         "       titania --sync-shortcuts [PFX]  (menu entries for the Windows shortcuts of a prefix)\n"
                         "       titania --remove-shortcuts [PFX] (remove the menu entries Titania made, for PFX or all)\n"

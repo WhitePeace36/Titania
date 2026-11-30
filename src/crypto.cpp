@@ -1414,6 +1414,67 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name)
     PKCS7_free(m->p7); delete m;
     return r;
 }
+} // namespace
+
+/* Authenticode check of a file Titania itself runs (the VC++ redistributable, src/vcredist.cpp): the
+ * WinVerifyTrust checks above, then the signer's chain built from the signature's certificates must
+ * end at one of the given roots (DER) and only there, and the signer must allow code signing. The
+ * host CA store plays no part. Validity periods are not checked: the signatures are timestamped and
+ * outlive their leaf certificates, as on Windows. Returns 0 or a TRUST_E_ and CERT_E_ code; the
+ * signer's subject ("/C=US/.../O=Microsoft Corporation/CN=...") goes to subject. */
+long tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
+                                char *subject, size_t subject_size)
+{
+    if (subject && subject_size) subject[0] = 0;
+    std::vector<unsigned char> f;
+    {
+        int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return 0x80092003;   /* CRYPT_E_FILE_ERROR */
+        struct stat st;
+        if (fstat(fd, &st) || st.st_size > (off_t)1 << 31) { close(fd); return 0x80092003; }
+        f.resize((size_t)st.st_size);
+        size_t got = 0;
+        while (got < f.size()) { ssize_t r = read(fd, f.data() + got, f.size() - got); if (r <= 0) break; got += (size_t)r; }
+        close(fd);
+        if (got != f.size()) return 0x80092003;
+    }
+    long r = verify_pe(f, unix_path);
+    if (r) return r;
+    size_t dir; uint32_t off, len; std::vector<unsigned char> sig;
+    pe_signature(f, &dir, &off, &len, &sig);
+    crypt_msg *m = msg_from_der(sig.data(), sig.size());
+    if (!m) return 0x80096010;
+    STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
+    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
+    X509 *signer = X509_find_by_issuer_and_serial(m->p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
+    X509_STORE *trust = X509_STORE_new();
+    for (int i = 0; i < nroots; i++) {
+        const unsigned char *p = roots[i];
+        if (X509 *x = d2i_X509(NULL, &p, (long)root_lens[i])) { X509_STORE_add_cert(trust, x); X509_free(x); }
+    }
+    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
+    X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert);
+    X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
+    X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_NO_CHECK_TIME);
+    int ok = X509_verify_cert(ctx);
+    if (ok != 1) {
+        int e = X509_STORE_CTX_get_error(ctx);
+        r = e == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY || e == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
+            e == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT || e == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT ? 0x800B0109 /* CERT_E_UNTRUSTEDROOT */
+                                                                                                  : 0x800B010A; /* CERT_E_CHAINING */
+        TT_TRACE("authenticode %s: chain: %s\n", unix_path, X509_verify_cert_error_string(e));
+    } else {
+        /* code signing: no extended key usage at all, or one that lists it */
+        uint32_t xku = X509_get_extended_key_usage(signer);
+        if (!(xku & XKU_CODE_SIGN)) r = 0x800B0110;   /* CERT_E_WRONG_USAGE */
+    }
+    if (subject && subject_size) X509_NAME_oneline(X509_get_subject_name(signer), subject, (int)subject_size);
+    X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
+    PKCS7_free(m->p7); delete m;
+    return r;
+}
+
+namespace {
 
 /* building CryptoAPI structures in the caller's buffer: a size pass (base NULL), then a fill pass */
 struct packer {
