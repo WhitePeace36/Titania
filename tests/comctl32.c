@@ -1083,6 +1083,15 @@ static void wait_pump(int ms)
     do { pump_msgs(); Sleep(5); QueryPerformanceCounter(&t); } while ((t.QuadPart - t0.QuadPart) * 1000 / f.QuadPart < ms);
     pump_msgs();
 }
+/* pumps until w is visible, up to max_ms: a tooltip shows after its initial delay (a timer), which
+ * a loaded machine can deliver late; one that never shows still fails */
+static BOOL pump_until_visible(HWND w, int max_ms)
+{
+    LARGE_INTEGER f, t0, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    do { pump_msgs(); if (IsWindowVisible(w)) return TRUE; Sleep(5); QueryPerformanceCounter(&t); } while ((t.QuadPart - t0.QuadPart) * 1000 / f.QuadPart < max_ms);
+    pump_msgs();
+    return IsWindowVisible(w);
+}
 
 static void test_tooltips(void)
 {
@@ -1179,7 +1188,7 @@ static void test_tooltips(void)
     MSG mm = { ccparent, WM_MOUSEMOVE, 0, MAKELPARAM(30, 20) };
     SendMessageW(tt, TTM_RELAYEVENT, 0, (LPARAM)&mm);
     CHECK(!IsWindowVisible(tt));
-    wait_pump(100);
+    CHECK(pump_until_visible(tt, 2000));   /* the initial delay is 10 ms; the automatic pop is 3 s away */
     CHECK(IsWindowVisible(tt) && count_cc(WM_NOTIFY, TTN_SHOW) == 1);
     TTTOOLINFOW cur = { sizeof cur }; cur.lpszText = buf;
     CHECK(SendMessageW(tt, TTM_GETCURRENTTOOLW, 0, (LPARAM)&cur) && cur.uId == 1);
@@ -1209,8 +1218,10 @@ static void test_tooltips(void)
     tip_place = 1;
     SendMessageW(tt, TTM_UPDATE, 0, 0);
     tip_place = 0;
-    wait_pump(150);   /* an xdg_popup: the compositor confirms the place (configure) */
+    /* an xdg_popup: the compositor confirms the place (configure), late on a loaded machine */
+    wait_pump(150);
     GetWindowRect(tt, &wr);
+    for (int i = 0; i < 40 && !(wr.left == tip_org.x + 5 && wr.top == tip_org.y + 6); i++) { wait_pump(50); GetWindowRect(tt, &wr); }
     CHECK(wr.left == tip_org.x + 5 && wr.top == tip_org.y + 6);
     SendMessageW(tt, TTM_TRACKACTIVATE, FALSE, (LPARAM)&tr);
     CHECK(!IsWindowVisible(tt));
@@ -1230,8 +1241,7 @@ static void test_tooltips(void)
     TTTOOLINFOW sw = { sizeof sw }; sw.uFlags = TTF_IDISHWND | TTF_SUBCLASS; sw.hwnd = ccparent; sw.uId = (UINT_PTR)btn; sw.lpszText = L"button tip";
     CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&sw));
     SendMessageW(btn, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5));
-    wait_pump(100);
-    CHECK(IsWindowVisible(tt));
+    CHECK(pump_until_visible(tt, 2000));
     SendMessageW(tt, TTM_POP, 0, 0);
     CHECK(!IsWindowVisible(tt));
     DestroyWindow(btn);

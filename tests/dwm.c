@@ -650,22 +650,34 @@ static void test_feedback_sanity(int mon)
     /* an output that never flags vsync, presenting faster than twice its refresh rate, without a
      * compositor counter (tearing from the start). Bug: each anchor was less than half a period
      * after the last, the rounded difference 0: the counter advanced 3 in a second instead of 144. */
-    CHECK(p_hook(HOOK_FORGET | mon, NULL, a) && a[4] == 0 && a[3] == 0 && a[0] == P && a[2] >= c[2]);
-    st = qpc();
-    int n = 0;
-    while (qpc() - st < 5000000) {
-        in[0] = qpc() * 100 - 100000; in[1] = P; in[2] = 0; in[3] = 0;
-        CHECK(p_hook(mon, in, b));
-        if (b[2] < a[2] || b[4] != 1) { CHECK(b[2] >= a[2] && b[4] == 1); break; }
-        n++;
-        LONGLONG until = qpc() + P / 100 / 5;   /* five presents per refresh */
-        while (qpc() < until) Sleep(0);
+    /* The loop paces itself with Sleep(0): on a loaded machine it may present less often than
+     * planned, so what counts is how much of the time it really presented less than half a
+     * period apart (where the bug lost every period), not the iteration count; up to three tries
+     * to get there. The counter must follow the elapsed periods on every try. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        CHECK(p_hook(HOOK_FORGET | mon, NULL, a) && a[4] == 0 && a[3] == 0 && a[0] == P && a[2] >= c[2]);
+        st = qpc();
+        int n = 0;
+        LONGLONG fast = 0, last = 0;   /* ns covered by presents under half a period apart */
+        while (qpc() - st < 5000000) {
+            in[0] = qpc() * 100 - 100000; in[1] = P; in[2] = 0; in[3] = 0;
+            CHECK(p_hook(mon, in, b));
+            if (b[2] < a[2] || b[4] != 1) { CHECK(b[2] >= a[2] && b[4] == 1); break; }
+            if (n && in[0] - last < P / 2) fast += in[0] - last;
+            last = in[0];
+            n++;
+            LONGLONG until = qpc() + P / 100 / 5;   /* five presents per refresh */
+            while (qpc() < until) Sleep(0);
+        }
+        CHECK(p_hook(mon, NULL, b));
+        LONGLONG want = (qpc() - st) * 100 / P;
+        printf("non-vsync feedback: %d presents (%lld periods under half a period apart), counter +%lld in %lld periods\n",
+               n, fast / P, b[2] - a[2], want);
+        CHECK(b[2] - a[2] >= want - 2 && b[2] - a[2] <= want + want / 4 + 3);
+        if (fast / P >= want / 2) break;
+        CHECK(attempt < 2);   /* never fast enough to show the bug */
+        c[2] = b[2];
     }
-    CHECK(p_hook(mon, NULL, b));
-    LONGLONG want = (qpc() - st) * 100 / P;
-    printf("non-vsync feedback: %d presents, counter +%lld in %lld periods\n", n, b[2] - a[2], want);
-    CHECK(n > want * 3);
-    CHECK(b[2] - a[2] >= want - 2 && b[2] - a[2] <= want + want / 4 + 3);
     /* vsync feedback ends that: tearing presents no longer move the grid */
     in[0] = qpc() * 100 - 1000; in[1] = P; in[2] = 0; in[3] = 1;
     CHECK(p_hook(mon, in, a) && a[2] >= b[2]);

@@ -766,14 +766,14 @@ static int cmp_ll(const void *a, const void *b) { LONGLONG x = *(const LONGLONG 
 /* high-resolution timers fire on time: frame limiters (4Classic's FpsLock) sleep on one per frame. Bug:
  * the timer thread kept the kernel's default 50 us timer slack, so expiries were ~70 us late (median; a
  * 280 Hz limiter reached 274 fps). Load (a parallel build) can delay a whole series, so the best median
- * of three series of 101 waits is checked. */
+ * of up to five series of 101 waits is checked (a bug adds its slack to every wait of every series). */
 static void test_timer_precision(void)
 {
     HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     CHECK(t != NULL);
     LARGE_INTEGER f, a, b, due; QueryPerformanceFrequency(&f);
     LONGLONG late[101], best = -1, early = 0;
-    for (int run = 0; run < 3 && (best < 0 || best >= 50); run++) {
+    for (int run = 0; run < 5 && (best < 0 || best >= 50); run++) {
         for (int i = 0; i < 101; i++) {
             due.QuadPart = -20000;   /* 2 ms */
             QueryPerformanceCounter(&a);

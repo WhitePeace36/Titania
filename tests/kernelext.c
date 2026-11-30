@@ -711,35 +711,76 @@ static ULONGLONG qit_ms(void)
     if (!qit) { HMODULE kb = GetModuleHandleA("kernelbase.dll"); if (!kb) kb = GetModuleHandleA("kernel32.dll"); qit = (void *)GetProcAddress(kb, "QueryInterruptTime"); }
     ULONGLONG t; qit(&t); return t / 10000;
 }
-/* the largest step of a clock over n steps (each step: the first change after the previous one) */
+/* Waits for the next step of a clock (from t0) while polling QPC: *ran is 0 when this thread was
+ * off the CPU for more than gap_us at once during the step (a loaded machine). With gap_us below
+ * the clock's real step no step can be skipped unseen, so a step this thread watched throughout
+ * is the clock's own; a clock with coarse steps has long steps while this thread runs. */
+static ULONGLONG next_step(ULONGLONG (*clk)(void), ULONGLONG t0, LONGLONG gap_us, int *ran)
+{
+    static LONGLONG freq;
+    if (!freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq = f.QuadPart; }
+    LONGLONG gap = freq * gap_us / 1000000;
+    LARGE_INTEGER p, q;
+    ULONGLONG t1;
+    *ran = 1;
+    QueryPerformanceCounter(&p);
+    while ((t1 = clk()) == t0) { QueryPerformanceCounter(&q); if (q.QuadPart - p.QuadPart > gap) *ran = 0; p = q; }
+    QueryPerformanceCounter(&q); if (q.QuadPart - p.QuadPart > gap) *ran = 0;
+    return t1;
+}
+/* the largest and smallest step of a coarse clock (10 ms or more) over n steps (each step: the
+ * first change after the previous one) that this thread watched throughout (never off the CPU for
+ * 9 ms, less than the 10 ms step, so no step goes unseen); at most 20 n steps are looked at */
 static ULONGLONG max_step(ULONGLONG (*clk)(void), int n, ULONGLONG *min_out)
 {
     ULONGLONG t0 = clk(), t1, mx = 0, mn = ~0ull;
+    int ran, got = 0;
     while ((t1 = clk()) == t0) {}   /* start on a step */
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; got < n && i < 20 * n; i++) {
         t0 = t1;
-        while ((t1 = clk()) == t0) {}
+        t1 = next_step(clk, t0, 9000, &ran);
         ULONGLONG d = (DWORD)(t1 - t0);   /* DWORD: GetTickCount's wrap-around is one step, too */
+        if (d < mn) mn = d;   /* a preemption only makes a step longer */
+        if (!ran) continue;
+        got++;
         if (d > mx) mx = d;
-        if (d < mn) mn = d;
     }
+    if (got < n) mx = ~0ull;   /* could not watch enough steps: no verdict is a failure */
     if (min_out) *min_out = mn;
     return mx;
 }
-/* A clock with fine steps: at least 45 of 50 consecutive steps are at most lim, in one of 10 tries.
- * Long steps are this thread (or the updater) not running on a loaded machine; a clock with
- * coarse steps has no short ones at all and fails every try. */
+/* A clock with Windows' 15.6 ms steps: 10 watched steps all 10..40 ms, in one of 5 tries. The page's
+ * updater thread running late on a loaded machine makes one step long and the next one short; a clock
+ * with fine steps (or none) fails every try. */
+static int coarse_steps(ULONGLONG (*clk)(void))
+{
+    ULONGLONG mn = 0, mx = 0;
+    for (int tries = 0; tries < 5; tries++) {
+        mx = max_step(clk, 10, &mn);
+        if (mn >= 10 && mx <= 40) return 1;
+    }
+    printf("coarse clock steps: %llu..%llu ms\n", mn, mx);
+    return 0;
+}
+/* A clock with fine steps: at least 45 of 50 consecutive steps during which this thread kept
+ * running are at most lim, in one of 10 tries. Steps with this thread off the CPU do not count
+ * (they are the scheduler, not the clock); the few long steps allowed are the clock's updater
+ * thread not running on a loaded machine. A clock with coarse steps has no short ones at all and
+ * fails every try. */
 static int steps_at_most(ULONGLONG (*clk)(void), ULONGLONG lim)
 {
     for (int tries = 0; tries < 10; tries++) {
-        int longer = 0; ULONGLONG t0 = clk(), t1;
+        int longer = 0, counted = 0, ran;
+        ULONGLONG t0 = clk(), t1;
         while ((t1 = clk()) == t0) {}   /* start on a step */
-        for (int i = 0; i < 50; i++) {
+        for (int i = 0; counted < 50 && i < 500; i++) {
             t0 = t1;
-            while ((t1 = clk()) == t0) {}
+            t1 = next_step(clk, t0, 500, &ran);   /* 1 ms steps: never off the CPU for 0.5 ms */
+            if (!ran) continue;
+            counted++;
             if ((DWORD)(t1 - t0) > lim) longer++;
         }
-        if (longer <= 5) return 1;
+        if (counted == 50 && longer <= 5) return 1;
     }
     return 0;
 }
@@ -1026,10 +1067,8 @@ static void test_tick_count(int mode)
         CHECK(steps_at_most(page_tick, 2));
     } else {
         /* TITANIA_TICK_MS=15.625: Windows' period while nobody holds timeBeginPeriod */
-        ULONGLONG mn = 0, mx = max_step(page_tick, 10, &mn);
-        CHECK(mn >= 10 && mx <= 40);
-        mx = max_step(qit_ms, 10, &mn);
-        CHECK(mn >= 10 && mx <= 40);
+        CHECK(coarse_steps(page_tick));
+        CHECK(coarse_steps(qit_ms));
     }
     /* timeBeginPeriod(1): 1 ms steps in the page */
     CHECK(timeBeginPeriod(1) == TIMERR_NOERROR);
@@ -1040,8 +1079,7 @@ static void test_tick_count(int mode)
     CHECK(timeEndPeriod(1) == TIMERR_NOERROR);
     if (coarse) {   /* timeEndPeriod brings the coarse tick back; the functions keep 1 ms */
         Sleep(40);
-        ULONGLONG mn = 0; max_step(page_tick, 5, &mn);
-        CHECK(mn >= 10);
+        CHECK(coarse_steps(page_tick));
         CHECK(steps_at_most(gtc64, 2));
         CHECK(steps_at_most(tgt32, 2));
     }
@@ -1055,14 +1093,18 @@ static void test_tick_count(int mode)
         toggle_period = round ? 15 : 1;
         kuser_stop = 0;
         HANDLE toggler = CreateThread(NULL, 0, period_toggler, NULL, 0, NULL);
-        int back = 0, ahead = 0, steps = 0, big = 0; ULONGLONG pit = 0, ptc = 0, step = 0, last_change = 0, papi = 0;
+        int back = 0, ahead = 0, steps = 0, big = 0, blind = 0; ULONGLONG pit = 0, ptc = 0, step = 0, last_change = 0, papi = 0;
+        LARGE_INTEGER qf, q, pq = { 0 }; QueryPerformanceFrequency(&qf);
         for (int i = 0; i < 3000000 && !kuser_stop; i++) {
             ULONGLONG it2; QueryInterruptTime(&it2); ULONGLONG tc2 = page_tick(); ULONGLONG api = GetTickCount64();
+            /* a step during which this thread was off the CPU (over 0.5 ms between two reads) says
+             * nothing about the page: it does not count (a loaded machine) */
+            QueryPerformanceCounter(&q); if (pq.QuadPart && q.QuadPart - pq.QuadPart > qf.QuadPart / 2000) blind = 1; pq = q;
             if (it2 < pit || tc2 < ptc || api < papi) back++;
             if (tc2 > api) ahead++;
             if (ptc && tc2 != ptc) {
-                if (last_change) { ULONGLONG d = tc2 - last_change; steps++; if (d > (coarse ? 40u : 8u)) big++; if (d > step) step = d; }
-                last_change = tc2;
+                if (last_change && !blind) { ULONGLONG d = tc2 - last_change; steps++; if (d > (coarse ? 40u : 8u)) big++; if (d > step) step = d; }
+                last_change = tc2; blind = 0;
             }
             pit = it2; ptc = tc2; papi = api;
         }

@@ -943,15 +943,24 @@ int wmain(int argc, wchar_t **argv)
      * login screen "13440522713044 ms after process start"), CPU time counts, bad handles fail */
     {
         FILETIME c, e, k, u, now; ULARGE_INTEGER cn, nn, kn, un;
-        volatile unsigned spin = 0; DWORD t0 = GetTickCount();
-        while (GetTickCount() - t0 < 120) spin++;
+        /* spin until this thread has run for 120 ms: QPC polls less than 0.5 ms apart are time on
+         * the CPU, longer gaps are a loaded machine running something else (a wall-clock spin got
+         * less than 50 ms of CPU time on an oversubscribed machine) */
+        LARGE_INTEGER qf, q0, q1, qs; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0); qs = q0;
+        LONGLONG ran = 0;
+        while (ran < qf.QuadPart * 120 / 1000 && q0.QuadPart - qs.QuadPart < qf.QuadPart * 20) {
+            QueryPerformanceCounter(&q1);
+            if (q1.QuadPart - q0.QuadPart < qf.QuadPart / 2000) ran += q1.QuadPart - q0.QuadPart;
+            q0 = q1;
+        }
+        CHECK(ran >= qf.QuadPart * 120 / 1000);
         GetSystemTimeAsFileTime(&now);
         CHECK(GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u));
         cn.LowPart = c.dwLowDateTime; cn.HighPart = c.dwHighDateTime; nn.LowPart = now.dwLowDateTime; nn.HighPart = now.dwHighDateTime;
         kn.LowPart = k.dwLowDateTime; kn.HighPart = k.dwHighDateTime; un.LowPart = u.dwLowDateTime; un.HighPart = u.dwHighDateTime;
         CHECK(cn.QuadPart <= nn.QuadPart + 10000000ull && nn.QuadPart - cn.QuadPart < 3600ull * 10000000ull);
         CHECK(!e.dwLowDateTime && !e.dwHighDateTime);
-        CHECK(kn.QuadPart + un.QuadPart >= 500000);   /* >= 50 ms of the 120 ms spin */
+        CHECK(kn.QuadPart + un.QuadPart >= 500000);   /* >= 50 ms of the 120 ms on the CPU */
         ULARGE_INTEGER pc = cn;
         CHECK(GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u));
         cn.LowPart = c.dwLowDateTime; cn.HighPart = c.dwHighDateTime; un.LowPart = u.dwLowDateTime; un.HighPart = u.dwHighDateTime;

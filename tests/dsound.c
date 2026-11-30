@@ -1029,7 +1029,10 @@ static void test_notify(IDirectSound8 *ds)
             CHECK(WaitForSingleObject(ev[0], 1000) == WAIT_OBJECT_0);
             CHECK_HR(IDirectSoundBuffer_GetStatus(b, &s), DS_OK);
             CHECK(s == 0);
-            CHECK(WaitForSingleObject(ev[2], 0) == WAIT_OBJECT_0);
+            /* DSBPN_OFFSETSTOP is queued with ev[0] in the same mixer pass (GetStatus above already
+             * says stopped), but the mixer signals the events one after the other: on a loaded
+             * machine this thread can run between the two SetEvent calls */
+            CHECK(WaitForSingleObject(ev[2], 500) == WAIT_OBJECT_0);
         }
         IDirectSoundNotify_Release(n);
     }
@@ -1981,13 +1984,15 @@ static void rec_pump(DWORD ms, int keep)   /* records `ms` of the endpoint's out
         Sleep(5);
     } while (GetTickCount() - t0 < ms);
 }
-/* settle for 250 ms, record 300 ms; amplitude of frequency f on the left and right channels */
 /* settles until two 150 ms windows agree within 0.5 dB on both sides (the desktop's sink may run
  * at a large quantum under load, so a change can take longer than a fixed 250 ms to reach the
- * monitor: the test went flaky, the mixer was right), then records 300 ms */
+ * monitor: the test went flaky, the mixer was right), then records three 150 ms windows and takes
+ * the median of each side: a dropout of the loaded sound server in one window (a stretch of
+ * silence, about -1.6 dB over a 300 ms window) does not move the level. rec.buf keeps the last. */
+static double median3(double a, double b, double c) { return a > b ? (b > c ? b : a > c ? c : a) : (a > c ? a : b > c ? c : b); }
 static void measure(double f, double *l, double *r)
 {
-    double pl = -1, pr = -1;
+    double pl = -1, pr = -1, wl[3], wr[3];
     rec_pump(150, 0);
     for (int i = 0; i < 12; i++) {
         rec_pump(150, 1);
@@ -1996,11 +2001,20 @@ static void measure(double f, double *l, double *r)
         if (pl >= 0 && fabs(dl) < 0.5 && fabs(dr) < 0.5) break;
         pl = cl; pr = cr;
     }
-    rec_pump(300, 1);
-    *l = goertzel(rec.buf, rec.n, rec.ch, f, rec.rate);
-    *r = goertzel(rec.buf + 1, rec.n, rec.ch, f, rec.rate);
-    if (getenv("DSDBG")) printf("measure %.0f Hz: L %.4f R %.4f (%u frames)\n", f, *l, *r, rec.n);
+    for (int i = 0; i < 3; i++) {
+        rec_pump(150, 1);
+        wl[i] = goertzel(rec.buf, rec.n, rec.ch, f, rec.rate);
+        wr[i] = goertzel(rec.buf + 1, rec.n, rec.ch, f, rec.rate);
+    }
+    *l = median3(wl[0], wl[1], wl[2]);
+    *r = median3(wr[0], wr[1], wr[2]);
+    if (getenv("DSDBG")) printf("measure %.0f Hz: L %.4f R %.4f (windows L %.4f %.4f %.4f)\n", f, *l, *r, wl[0], wl[1], wl[2]);
 }
+/* a level check on the live mix: measured again (up to three times) when it fails, since a loaded
+ * sound server can stall longer than one window; a wrong level fails every time */
+#define MEASURE_CHECK(f, pl, pr, c) do { \
+    for (int t_ = 0; t_ < 3; t_++) { measure(f, pl, pr); if (c) break; if (t_ < 2) printf("note: line %d measured again: %s\n", __LINE__, #c); } \
+    CHECK(c); } while (0)
 static double db(double a, double b) { return 20 * log10((a + 1e-9) / (b + 1e-9)); }
 
 static void test_mix_loopback(IDirectSound8 *ds)
@@ -2021,23 +2035,18 @@ static void test_mix_loopback(IDirectSound8 *ds)
     CHECK(l0 > 0.02 && fabs(db(l0, r0)) < 1.5);
     /* pan: full left silences the right side; half right attenuates the left by 25 dB */
     CHECK_HR(IDirectSoundBuffer_SetPan(b, DSBPAN_LEFT), DS_OK);
-    measure(1000, &l, &r);
-    CHECK(fabs(db(l, l0)) < 1.5 && db(r, l) < -40);
+    MEASURE_CHECK(1000, &l, &r, fabs(db(l, l0)) < 1.5 && db(r, l) < -40);
     CHECK_HR(IDirectSoundBuffer_SetPan(b, 2500), DS_OK);
-    measure(1000, &l, &r);
-    CHECK(fabs(db(r, r0)) < 1.5 && fabs(db(l, r) + 25) < 2);
+    MEASURE_CHECK(1000, &l, &r, fabs(db(r, r0)) < 1.5 && fabs(db(l, r) + 25) < 2);
     CHECK_HR(IDirectSoundBuffer_SetPan(b, 0), DS_OK);
     /* volume in hundredths of a dB */
     CHECK_HR(IDirectSoundBuffer_SetVolume(b, -2000), DS_OK);
-    measure(1000, &l, &r);
-    CHECK(fabs(db(l, l0) + 20) < 2 && fabs(db(r, r0) + 20) < 2);
+    MEASURE_CHECK(1000, &l, &r, fabs(db(l, l0) + 20) < 2 && fabs(db(r, r0) + 20) < 2);
     CHECK_HR(IDirectSoundBuffer_SetVolume(b, 0), DS_OK);
     /* frequency: 1 kHz data played at twice the rate is 2 kHz */
     CHECK_HR(IDirectSoundBuffer_SetFrequency(b, 88200), DS_OK);
-    measure(2000, &l, &r);
-    CHECK(fabs(db(l, l0)) < 1.5);
-    measure(1000, &l, &r);
-    CHECK(db(l, l0) < -30);
+    MEASURE_CHECK(2000, &l, &r, fabs(db(l, l0)) < 1.5);
+    MEASURE_CHECK(1000, &l, &r, db(l, l0) < -30);
     CHECK_HR(IDirectSoundBuffer_SetFrequency(b, DSBFREQUENCY_ORIGINAL), DS_OK);
     /* the primary buffer's volume scales the whole mix */
     DSBUFFERDESC pd = { sizeof pd, DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRLVOLUME | DSBCAPS_CTRL3D };
@@ -2046,8 +2055,7 @@ static void test_mix_loopback(IDirectSound8 *ds)
     CHECK_HR(IDirectSound8_CreateSoundBuffer(ds, &pd, &prim, NULL), DS_OK);
     if (prim) {
         CHECK_HR(IDirectSoundBuffer_SetVolume(prim, -1000), DS_OK);
-        measure(1000, &l, &r);
-        CHECK(fabs(db(l, l0) + 10) < 2);
+        MEASURE_CHECK(1000, &l, &r, fabs(db(l, l0) + 10) < 2);
         CHECK_HR(IDirectSoundBuffer_SetVolume(prim, 0), DS_OK);
         IDirectSoundBuffer_QueryInterface(prim, &IID_IDirectSound3DListener, (void **)&lis);
     }
@@ -2076,23 +2084,17 @@ static void test_mix_loopback(IDirectSound8 *ds)
         CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 0, 0, 1, DS3D_IMMEDIATE), DS_OK);
         CHECK_HR(IDirectSoundBuffer_Play(b3d, 0, 0, DSBPLAY_LOOPING), DS_OK);
         double fl, fr;
-        measure(1000, &fl, &fr);   /* ahead, at the minimum distance */
-        CHECK(fabs(db(fl, fr)) < 1.5 && fl > 0.01);
+        MEASURE_CHECK(1000, &fl, &fr, fabs(db(fl, fr)) < 1.5 && fl > 0.01);   /* ahead, at the minimum distance */
         CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 3, 0, 0, DS3D_IMMEDIATE), DS_OK);
-        measure(1000, &l, &r);
-        CHECK(db(r, l) > 20);
+        MEASURE_CHECK(1000, &l, &r, db(r, l) > 20);
         CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, -3, 0, 0, DS3D_DEFERRED), DS_OK);   /* deferred: nothing changes yet */
-        measure(1000, &l, &r);
-        CHECK(db(r, l) > 20);
+        MEASURE_CHECK(1000, &l, &r, db(r, l) > 20);
         CHECK_HR(IDirectSound3DListener_CommitDeferredSettings(lis), DS_OK);
-        measure(1000, &l, &r);
-        CHECK(db(l, r) > 20);
+        MEASURE_CHECK(1000, &l, &r, db(l, r) > 20);
         CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 0, 0, 10, DS3D_IMMEDIATE), DS_OK);
-        measure(1000, &l, &r);
-        CHECK(fabs(db(l, fl) + 20) < 2.5);
+        MEASURE_CHECK(1000, &l, &r, fabs(db(l, fl) + 20) < 2.5);
         CHECK_HR(IDirectSound3DListener_SetRolloffFactor(lis, 0, DS3D_IMMEDIATE), DS_OK);   /* no rolloff */
-        measure(1000, &l, &r);
-        CHECK(fabs(db(l, fl)) < 1.5);
+        MEASURE_CHECK(1000, &l, &r, fabs(db(l, fl)) < 1.5);
         CHECK_HR(IDirectSound3DListener_SetRolloffFactor(lis, 1, DS3D_IMMEDIATE), DS_OK);
         /* a source behind the listener's back when the listener turns around */
         CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 2, 0, 0, DS3D_IMMEDIATE), DS_OK);
@@ -2105,26 +2107,21 @@ static void test_mix_loopback(IDirectSound8 *ds)
         CHECK_HR(IDirectSound3DBuffer_SetConeOrientation(p3, 0, 0, 1, DS3D_IMMEDIATE), DS_OK);   /* pointing away */
         CHECK_HR(IDirectSound3DBuffer_SetConeAngles(p3, 30, 60, DS3D_IMMEDIATE), DS_OK);
         CHECK_HR(IDirectSound3DBuffer_SetConeOutsideVolume(p3, -1500, DS3D_IMMEDIATE), DS_OK);
-        measure(1000, &l, &r);
-        CHECK(fabs(db(l, fl) + 15) < 2);
+        MEASURE_CHECK(1000, &l, &r, fabs(db(l, fl) + 15) < 2);
         CHECK_HR(IDirectSound3DBuffer_SetConeOrientation(p3, 0, 0, -1, DS3D_IMMEDIATE), DS_OK);   /* towards the listener */
-        measure(1000, &l, &r);
-        CHECK(fabs(db(l, fl)) < 1.5);
+        MEASURE_CHECK(1000, &l, &r, fabs(db(l, fl)) < 1.5);
         /* Doppler: approaching at a tenth of the speed of sound raises the pitch by 1/0.9 */
         CHECK_HR(IDirectSound3DBuffer_SetConeAngles(p3, 360, 360, DS3D_IMMEDIATE), DS_OK);
         CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 0, 0, 1, DS3D_IMMEDIATE), DS_OK);
         CHECK_HR(IDirectSound3DBuffer_SetVelocity(p3, 0, 0, -34.33f, DS3D_IMMEDIATE), DS_OK);
-        measure(1000.0 / 0.9, &l, &r);
-        CHECK(fabs(db(l, fl)) < 2);
-        measure(1000, &l, &r);
-        CHECK(db(l, fl) < -20);
+        MEASURE_CHECK(1000.0 / 0.9, &l, &r, fabs(db(l, fl)) < 2);
+        MEASURE_CHECK(1000, &l, &r, db(l, fl) < -20);
         /* head-relative and disabled modes */
         CHECK_HR(IDirectSound3DBuffer_SetVelocity(p3, 0, 0, 0, DS3D_IMMEDIATE), DS_OK);
         CHECK_HR(IDirectSound3DListener_SetPosition(lis, 100, 0, 0, DS3D_IMMEDIATE), DS_OK);
         CHECK_HR(IDirectSound3DBuffer_SetMode(p3, DS3DMODE_HEADRELATIVE, DS3D_IMMEDIATE), DS_OK);
         CHECK_HR(IDirectSound3DBuffer_SetPosition(p3, 3, 0, 0, DS3D_IMMEDIATE), DS_OK);   /* right of the listener, wherever it is */
-        measure(1000, &l, &r);
-        CHECK(db(r, l) > 20 && r > fl * 0.2);
+        MEASURE_CHECK(1000, &l, &r, db(r, l) > 20 && r > fl * 0.2);
         CHECK_HR(IDirectSound3DBuffer_SetMode(p3, DS3DMODE_DISABLE, DS3D_IMMEDIATE), DS_OK);
         measure(1000, &l, &r);
         CHECK(fabs(db(l, r)) < 1.5 && fabs(db(l, l0)) < 1.5);   /* plain 2D playback */
@@ -2152,12 +2149,10 @@ static void test_mix_loopback(IDirectSound8 *ds)
             DSFXParamEq p = { 1000, 12, 12 };
             CHECK_HR(IDirectSoundFXParamEq_SetAllParameters(eq, &p), S_OK);
             CHECK_HR(IDirectSoundBuffer8_Play(f8, 0, 0, DSBPLAY_LOOPING), DS_OK);
-            measure(1000, &l, &r);
-            CHECK(fabs(db(l, base) - 12) < 1.5);
+            MEASURE_CHECK(1000, &l, &r, fabs(db(l, base) - 12) < 1.5);
             p.fGain = -12;   /* while playing */
             CHECK_HR(IDirectSoundFXParamEq_SetAllParameters(eq, &p), S_OK);
-            measure(1000, &l, &r);
-            CHECK(fabs(db(l, base) + 12) < 1.5);
+            MEASURE_CHECK(1000, &l, &r, fabs(db(l, base) + 12) < 1.5);
             IDirectSoundFXParamEq_Release(eq);
             IDirectSoundBuffer8_Stop(f8);
         }
@@ -2169,8 +2164,7 @@ static void test_mix_loopback(IDirectSound8 *ds)
             DSFXGargle p = { 50, DSFXGARGLE_WAVE_SQUARE };
             CHECK_HR(IDirectSoundFXGargle_SetAllParameters(ga, &p), S_OK);
             CHECK_HR(IDirectSoundBuffer8_Play(f8, 0, 0, DSBPLAY_LOOPING), DS_OK);
-            measure(1000, &l, &r);
-            CHECK(fabs(db(l, base) + 6) < 1.5);
+            MEASURE_CHECK(1000, &l, &r, fabs(db(l, base) + 6) < 1.5);
             IDirectSoundFXGargle_Release(ga);
             IDirectSoundBuffer8_Stop(f8);
         }
@@ -2182,8 +2176,7 @@ static void test_mix_loopback(IDirectSound8 *ds)
             DSFXCompressor p = { 0, 0.01f, 50, -20, 4, 0 };   /* -12 dBFS in: 8 dB over the threshold, 2 dB out */
             CHECK_HR(IDirectSoundFXCompressor_SetAllParameters(co, &p), S_OK);
             CHECK_HR(IDirectSoundBuffer8_Play(f8, 0, 0, DSBPLAY_LOOPING), DS_OK);
-            measure(1000, &l, &r);
-            CHECK(fabs(db(l, base) + 6) < 1.5);
+            MEASURE_CHECK(1000, &l, &r, fabs(db(l, base) + 6) < 1.5);
             IDirectSoundFXCompressor_Release(co);
             IDirectSoundBuffer8_Stop(f8);
         }
