@@ -242,11 +242,60 @@ static void test_display_config(void)
     CHECK(open_gdi && open_gdi(&kmt) == 0 && kmt.AdapterLuid.LowPart == tt_luid.LowPart && kmt.VidPnSourceId == pi[0].sourceInfo.id);
 }
 
+/* Every API reports the same refresh rate for a display: the compositor's output mode (wl_output
+ * refresh in mHz; 60 Hz headless), rounded to whole Hz where the API has no rational. */
+static BOOL CALLBACK refresh_mon(HMONITOR m, HDC dc, LPRECT r, LPARAM l)
+{
+    MONITORINFOEXW mi = { sizeof mi };
+    CHECK(GetMonitorInfoW(m, (MONITORINFO *)&mi));
+    DEVMODEW dm = { 0 }; dm.dmSize = sizeof dm;
+    CHECK(EnumDisplaySettingsExW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm, 0) && (dm.dmFields & DM_DISPLAYFREQUENCY));
+    /* bug: a DC for a named display reported the primary display's caps (75 Hz on a 144 Hz DISPLAY2) */
+    HDC d = CreateDCW(L"DISPLAY", mi.szDevice, NULL, NULL);
+    CHECK(d != NULL);
+    if (d) {
+        CHECK((DWORD)GetDeviceCaps(d, VREFRESH) == dm.dmDisplayFrequency);
+        CHECK(GetDeviceCaps(d, HORZRES) == mi.rcMonitor.right - mi.rcMonitor.left && GetDeviceCaps(d, VERTRES) == mi.rcMonitor.bottom - mi.rcMonitor.top);
+        DeleteDC(d);
+    }
+    d = CreateDCW(mi.szDevice, NULL, NULL, NULL);   /* the device name as the driver */
+    CHECK(d && (DWORD)GetDeviceCaps(d, VREFRESH) == dm.dmDisplayFrequency);
+    if (d) DeleteDC(d);
+    (*(int *)l)++;
+    return TRUE;
+}
+static void test_refresh_rates(void)
+{
+    int n = 0;
+    CHECK(EnumDisplayMonitors(NULL, NULL, refresh_mon, (LPARAM)&n) && n >= 1);
+    /* the primary display: GetDC(NULL), "DISPLAY", QueryDisplayConfig's exact rational */
+    DEVMODEW dm = { 0 }; dm.dmSize = sizeof dm;
+    CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm));
+    HDC s = GetDC(NULL);
+    CHECK((DWORD)GetDeviceCaps(s, VREFRESH) == dm.dmDisplayFrequency);
+    ReleaseDC(NULL, s);
+    HDC d = CreateDCA("DISPLAY", NULL, NULL, NULL);
+    CHECK(d && (DWORD)GetDeviceCaps(d, VREFRESH) == dm.dmDisplayFrequency);
+    if (d) DeleteDC(d);
+    UINT32 np = 4, nm = 8; DISPLAYCONFIG_PATH_INFO pi[4]; DISPLAYCONFIG_MODE_INFO mi[8];
+    CHECK(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, pi, &nm, mi, NULL) == ERROR_SUCCESS && np >= 1);
+    DISPLAYCONFIG_RATIONAL rr = pi[0].targetInfo.refreshRate;
+    CHECK(rr.Denominator && (rr.Numerator + rr.Denominator / 2) / rr.Denominator == dm.dmDisplayFrequency);
+    /* every mode of a display is listed at its refresh rate (the compositor gives one rate per output) */
+    for (DWORD i = 0; EnumDisplaySettingsW(NULL, i, &dm); i++) CHECK(dm.dmDisplayFrequency == (rr.Numerator + rr.Denominator / 2) / rr.Denominator);
+    /* misuse: a display that does not exist, a DC that is not a display */
+    SetLastError(0xdeadbeef);
+    CHECK(CreateDCW(L"DISPLAY", L"\\\\.\\DISPLAY9", NULL, NULL) == NULL);   /* bug: any DISPLAYn gave a primary DC */
+    CHECK(CreateDCA("\\\\.\\DISPLAY9", NULL, NULL, NULL) == NULL);
+    CHECK(GetDeviceCaps((HDC)(ULONG_PTR)0xdead0, VREFRESH) == 0);
+}
+
 int main(void)
 {
     test_enum_display_devices();
     test_setupapi();
     test_display_config();
+    test_refresh_rates();
     if (!fails) printf("DISPLAY OK\n");
     return fails;
 }

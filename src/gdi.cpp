@@ -728,10 +728,11 @@ static WINAPI HDC tt_CreateCompatibleDC(HDC ref)
     set_vis(dc);
     return (HDC)gdi_add(dc);
 }
-static HDC screen_dc(int kind)
+static HDC screen_dc(int kind, int monitor = 0)
 {
     gdi_guard g;
     gdi_dc *dc = new_dc(kind);
+    dc->monitor = monitor;
     dc->surface = get_screen_surface();
     dc->vis = { 0, 0, dc->surface->w, dc->surface->h };
     return (HDC)gdi_add(dc);
@@ -742,10 +743,27 @@ static bool display_name(LPCWSTR s)
     tt::U8 n(s);
     return !strcasecmp(n.c_str(), "DISPLAY") || !strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11);
 }
+/* "\\.\DISPLAYn": that monitor (-1 when there is no such display), anything else the primary */
+static int display_monitor(LPCWSTR s)
+{
+    if (!s) return 0;
+    tt::U8 n(s);
+    if (strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11)) return 0;
+    for (int i = 0; i < tt_wl_monitor_count(); i++) {
+        tt::U8 d(tt_wl_monitor(i)->device);
+        if (!strcasecmp(d.c_str(), n.c_str())) return i;
+    }
+    return -1;
+}
 static WINAPI HDC tt_CreateDCW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm)
 {
     (void)out; (void)dm;
-    if (display_name(driver) || (driver && display_name(device))) return screen_dc(2);
+    if (display_name(driver) || (driver && display_name(device))) {
+        /* a named display's DC reports that display's caps (resolution, VREFRESH) */
+        int mon = display_monitor(device && display_name(device) ? device : driver);
+        if (mon < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        return screen_dc(2, mon);
+    }
     tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */);   /* no printers */
     return nullptr;
 }
@@ -1080,7 +1098,7 @@ static WINAPI BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM
 /* ---- device capabilities */
 static int caps(gdi_dc *dc, int idx)
 {
-    tt_monitor *m = tt_wl_monitor(0);
+    tt_monitor *m = tt_wl_monitor(dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0);
     int w = m->emu_w ? m->emu_w : m->logical_w, h = m->emu_h ? m->emu_h : m->logical_h;
     switch (idx) {
     case 0: return 0x4000;                                 /* DRIVERVERSION */
@@ -1104,7 +1122,8 @@ static int caps(gdi_dc *dc, int idx)
     }
     return 0;
 }
-static WINAPI int tt_GetDeviceCaps(HDC h, int idx) { gdi_guard g; return caps(gdi_get_dc(h), idx); }
+/* an invalid or NULL DC answers 0, as on Windows */
+static WINAPI int tt_GetDeviceCaps(HDC h, int idx) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? caps(dc, idx) : 0; }
 
 /* ------------------------------------------------------------------ drawing views and the span painter */
 

@@ -100,6 +100,7 @@ struct gdi_dc : gdi_obj {
     int kind = 0;              /* 0 memory, 1 window, 2 screen, 3 information/printer, 4 enhanced metafile */
     HWND hwnd = nullptr; bool whole_window = false;
     bool desktop = false;      /* a screen DC from GetDC(NULL): WindowFromDC gives the desktop window */
+    int monitor = 0;           /* display DCs: the monitor whose caps they report (CreateDC("\\\\.\\DISPLAY2")) */
     gdi_bitmap *surface = nullptr;   /* where drawing lands */
     POINT origin = {};         /* device (0,0) inside the surface */
     RECT vis = {};             /* visible device area, relative to origin */
