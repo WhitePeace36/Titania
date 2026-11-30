@@ -3,6 +3,7 @@
  * in clipboard.cpp.
  */
 #include "user.h"
+#include "kbdlayout.h"
 #include <wctype.h>
 #include <string>
 #include <vector>
@@ -140,8 +141,15 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
 /* ------------------------------------------------------------------ smaller pieces */
 
 static WINAPI DWORD tt_GetGuiResources(HANDLE p, DWORD flags) { (void)p; (void)flags; return 0; }
-static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf) { if (!buf) return FALSE; memcpy(buf, u"00000409", 18); return TRUE; }
-static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf) { if (!buf) return FALSE; memcpy(buf, "00000409", 9); return TRUE; }
+/* the active layout's KLID ("00000407" for German), from the xkb keymap */
+static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf) { if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } return tt_kbd_name(NULL, buf); }
+static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
+{
+    if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    WCHAR w[9]; tt_kbd_name(NULL, w);
+    for (int i = 0; i < 9; i++) buf[i] = (char)w[i];
+    return TRUE;
+}
 static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha, DWORD *flags)
 {
     tt_window *w = tt_window_get(h);

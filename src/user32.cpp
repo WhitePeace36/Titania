@@ -7,6 +7,7 @@
 #include "xwindow.h"
 #include "joystick.h"
 #include "display.h"
+#include "kbdlayout.h"
 #include <unistd.h>
 #include <time.h>
 #include <math.h>
@@ -1734,7 +1735,7 @@ static WINAPI BOOL tt_TitaniaInjectKey(UINT evdev, BOOL down, UINT utf32)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return FALSE;
-    if (evdev) tt_user_on_key(tt_window_get(active_hwnd), evdev, down, 0, utf32, false);
+    if (evdev && !tt_wl_test_key(evdev, down)) tt_user_on_key(tt_window_get(active_hwnd), evdev, down, 0, utf32, false);
     return TRUE;
 }
 /* test hooks: the compositor holds all of a toplevel's buffers (hold) or releases them; the frame
@@ -2195,6 +2196,8 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
     }
     return true;
 }
+static WCHAR input_dead;     /* the dead key typed last, waiting for the next character */
+static bool altgr_ctrl;      /* the left Ctrl that AltGr pressed */
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;
@@ -2208,44 +2211,14 @@ void tt_user_on_focus(tt_window *w, bool focused)
         queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
     }
     else {
-        memset(key_state, 0, sizeof key_state);   /* avoid stuck keys (Alt+Tab) */
+        for (uint8_t &k : key_state) k &= 1;   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
+        input_dead = 0; altgr_ctrl = false;
         queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
         if (active_hwnd == w->hwnd) active_hwnd = NULL;
         if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
     }
 }
 
-/* evdev -> (VK, scancode, extended) for layout-independent keys */
-struct KeyDef { uint16_t evdev; uint8_t vk, scan, ext; };
-static constexpr KeyDef key_defs[] = {
-    { 1, 0x1B, 0x01, 0 }, { 2, '1', 2, 0 }, { 3, '2', 3, 0 }, { 4, '3', 4, 0 }, { 5, '4', 5, 0 }, { 6, '5', 6, 0 }, { 7, '6', 7, 0 },
-    { 8, '7', 8, 0 }, { 9, '8', 9, 0 }, { 10, '9', 10, 0 }, { 11, '0', 11, 0 }, { 12, 0xBD, 12, 0 }, { 13, 0xBB, 13, 0 }, { 14, 0x08, 14, 0 },
-    { 15, 0x09, 15, 0 }, { 16, 'Q', 16, 0 }, { 17, 'W', 17, 0 }, { 18, 'E', 18, 0 }, { 19, 'R', 19, 0 }, { 20, 'T', 20, 0 },
-    { 21, 'Y', 21, 0 }, { 22, 'U', 22, 0 }, { 23, 'I', 23, 0 }, { 24, 'O', 24, 0 }, { 25, 'P', 25, 0 }, { 26, 0xDB, 26, 0 },
-    { 27, 0xDD, 27, 0 }, { 28, 0x0D, 28, 0 }, { 29, 0xA2, 29, 0 }, { 30, 'A', 30, 0 }, { 31, 'S', 31, 0 }, { 32, 'D', 32, 0 },
-    { 33, 'F', 33, 0 }, { 34, 'G', 34, 0 }, { 35, 'H', 35, 0 }, { 36, 'J', 36, 0 }, { 37, 'K', 37, 0 }, { 38, 'L', 38, 0 },
-    { 39, 0xBA, 39, 0 }, { 40, 0xDE, 40, 0 }, { 41, 0xC0, 41, 0 }, { 42, 0xA0, 42, 0 }, { 43, 0xDC, 43, 0 }, { 44, 'Z', 44, 0 },
-    { 45, 'X', 45, 0 }, { 46, 'C', 46, 0 }, { 47, 'V', 47, 0 }, { 48, 'B', 48, 0 }, { 49, 'N', 49, 0 }, { 50, 'M', 50, 0 },
-    { 51, 0xBC, 51, 0 }, { 52, 0xBE, 52, 0 }, { 53, 0xBF, 53, 0 }, { 54, 0xA1, 54, 0 }, { 55, 0x6A, 55, 0 }, { 56, 0xA4, 56, 0 },
-    { 57, 0x20, 57, 0 }, { 58, 0x14, 58, 0 }, { 59, 0x70, 59, 0 }, { 60, 0x71, 60, 0 }, { 61, 0x72, 61, 0 }, { 62, 0x73, 62, 0 },
-    { 63, 0x74, 63, 0 }, { 64, 0x75, 64, 0 }, { 65, 0x76, 65, 0 }, { 66, 0x77, 66, 0 }, { 67, 0x78, 67, 0 }, { 68, 0x79, 68, 0 },
-    { 69, 0x90, 69, 0 }, { 70, 0x91, 70, 0 }, { 71, 0x67, 71, 0 }, { 72, 0x68, 72, 0 }, { 73, 0x69, 73, 0 }, { 74, 0x6D, 74, 0 },
-    { 75, 0x64, 75, 0 }, { 76, 0x65, 76, 0 }, { 77, 0x66, 77, 0 }, { 78, 0x6B, 78, 0 }, { 79, 0x61, 79, 0 }, { 80, 0x62, 80, 0 },
-    { 81, 0x63, 81, 0 }, { 82, 0x60, 82, 0 }, { 83, 0x6E, 83, 0 }, { 86, 0xE2, 86, 0 }, { 87, 0x7A, 87, 0 }, { 88, 0x7B, 88, 0 },
-    { 96, 0x0D, 0x1C, 1 }, { 97, 0xA3, 0x1D, 1 }, { 98, 0x6F, 0x35, 1 }, { 99, 0x2C, 0x37, 1 }, { 100, 0xA5, 0x38, 1 }, { 102, 0x24, 0x47, 1 },
-    { 103, 0x26, 0x48, 1 }, { 104, 0x21, 0x49, 1 }, { 105, 0x25, 0x4B, 1 }, { 106, 0x27, 0x4D, 1 }, { 107, 0x23, 0x4F, 1 },
-    { 108, 0x28, 0x50, 1 }, { 109, 0x22, 0x51, 1 }, { 110, 0x2D, 0x52, 1 }, { 111, 0x2E, 0x53, 1 }, { 113, 0xAD, 0x20, 1 },
-    { 114, 0xAE, 0x2E, 1 }, { 115, 0xAF, 0x30, 1 }, { 119, 0x13, 0x45, 0 }, { 125, 0x5B, 0x5B, 1 }, { 126, 0x5C, 0x5C, 1 },
-    { 127, 0x5D, 0x5D, 1 }, { 163, 0xB0, 0x19, 1 }, { 164, 0xB3, 0x22, 1 }, { 165, 0xB1, 0x10, 1 }, { 166, 0xB2, 0x24, 1 },
-};
-struct KeyEntry { uint8_t vk, scan, ext; };
-static constexpr std::array<KeyEntry, 256> make_keymap()
-{
-    std::array<KeyEntry, 256> t{};
-    for (const KeyDef &d : key_defs) t[d.evdev] = { d.vk, d.scan, d.ext };
-    return t;
-}
-static constexpr std::array<KeyEntry, 256> keymap_tab = make_keymap();
 
 /* raw input ring: HRAWINPUT = index into this ring (so GetRawInputData works from WM_INPUT) */
 typedef struct { DWORD dwType, dwSize; HANDLE hDevice; WPARAM wParam; union { struct { USHORT usFlags, pad; USHORT usButtonFlags, usButtonData; ULONG ulRawButtons; LONG lLastX, lLastY; ULONG ulExtraInformation; } mouse; struct { USHORT MakeCode, Flags, Reserved, VKey; UINT Message; ULONG ExtraInformation; } kb; } d; } RAWINPUT;
@@ -2277,45 +2250,106 @@ void tt_dinput_keyboard(unsigned dik, bool down);                     /* dinput.
 void tt_dinput_mouse_move(double dx, double dy);
 void tt_dinput_mouse_button(int b, bool down);
 void tt_dinput_mouse_wheel(int delta);
-void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)
+static uint8_t generic_vk(uint8_t vk) { return vk == 0xA0 || vk == 0xA1 ? 0x10 : vk == 0xA2 || vk == 0xA3 ? 0x11 : vk == 0xA4 || vk == 0xA5 ? 0x12 : vk; }
+static void set_key_state(uint8_t vk, bool down)
 {
-    if (evdev >= 256) return;
-    uint8_t vk = keymap_tab[evdev].vk, scan = keymap_tab[evdev].scan, ext = keymap_tab[evdev].ext;
-    if (scan && !repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
-    /* layout-aware VK for letters/digits from the keysym of level 0 (AZERTY etc.) */
-    if (sym >= 'a' && sym <= 'z') vk = (uint8_t)(sym - 'a' + 'A');
-    else if (sym >= '0' && sym <= '9' && evdev >= 2 && evdev <= 11) vk = (uint8_t)sym;
-    if (!vk) return;
     bool was = key_state[vk] & 0x80;
     if (down) { key_state[vk] |= 0x80; if (!was && (vk == 0x14 || vk == 0x90 || vk == 0x91)) key_state[vk] ^= 1; }
     else key_state[vk] &= ~0x80;
-    /* generic modifier VKs mirror L/R */
-    uint8_t generic = vk;
-    if (vk == 0xA0 || vk == 0xA1) generic = 0x10;
-    else if (vk == 0xA2 || vk == 0xA3) generic = 0x11;
-    else if (vk == 0xA4 || vk == 0xA5) generic = 0x12;
-    if (generic != vk) { if ((key_state[generic & 0xFE ? (generic == 0x10 ? 0xA0 : generic == 0x11 ? 0xA2 : 0xA4) : 0] | key_state[generic == 0x10 ? 0xA1 : generic == 0x11 ? 0xA3 : 0xA5]) & 0x80) key_state[generic] |= 0x80; else key_state[generic] &= ~0x80; }
+    uint8_t g = generic_vk(vk);
+    if (g != vk) {   /* the generic modifier VKs mirror L/R */
+        uint8_t l = g == 0x10 ? 0xA0 : g == 0x11 ? 0xA2 : 0xA4;
+        if ((key_state[l] | key_state[l + 1]) & 0x80) key_state[g] |= 0x80; else key_state[g] &= ~0x80;
+    }
+}
+/* WM_(SYS)KEYDOWN/UP for a key whose state is already updated: SYS while Alt is down without Ctrl
+ * (AltGr is Ctrl+Alt: no menu keys), and for F10; returns whether it was a SYS message */
+static bool post_key(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was)
+{
+    uint8_t g = generic_vk(vk);
+    bool alt = key_state[0x12] & 0x80, ctrl = key_state[0x11] & 0x80;
+    bool sys = ((alt || (g == 0x12 && !down)) && !ctrl) || g == 0x79 /* F10 */;
+    if (!w) return sys;
+    LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(sys && alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
+    queue_post(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), g, lp);
+    return sys;
+}
+static void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp) { for (int i = 0; i < n; i++) queue_post(w->thread, w->hwnd, msg, c[i], lp); }
+/* a key from the compositor (or SendInput): virtual key and characters from the active layout.
+ * force_vk: SendInput's own virtual key (VK_NUMPAD5 stays VK_NUMPAD5 without Num Lock) */
+static void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, bool repeat, uint8_t force_vk)
+{
+    uint8_t scan; bool ext;
+    if (!tt_kbd_scan(evdev, &scan, &ext)) return;
+    if (!repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
+    uint8_t vk = force_vk ? force_vk : tt_kbd_vk(NULL, evdev);
+    if (uint8_t nav = tt_kbd_numpad_nav(evdev)) if (!force_vk && !(key_state[0x90] & 1)) vk = nav;   /* the keypad without Num Lock */
+    if (!vk) return;
+    /* keyboard messages go to the focus window (a dialog's control, a combo box's field), the
+     * active window when nothing has the focus */
+    if (tt_window *f = tt_window_get(focus_hwnd)) w = f;
+    /* AltGr (right Alt on a layout with KLLF_ALTGR) is Ctrl+Alt on Windows: a left Ctrl goes down
+     * before it and up before it is released, so Ctrl and Alt are both down while it is held */
+    if (vk == 0xA5 && (down ? tt_kbd_altgr(NULL) : altgr_ctrl)) {
+        bool cwas = key_state[0xA2] & 0x80;
+        set_key_state(0xA2, down);
+        altgr_ctrl = down;
+        post_key(w, 0xA2, 0x1D, false, down, cwas);
+    }
+    bool was = key_state[vk] & 0x80;
+    set_key_state(vk, down);
+    uint8_t generic = generic_vk(vk);
     if (raw_keyboard) {
         RAWINPUT ri = { 1 /* RIM_TYPEKEYBOARD */, sizeof(RAWINPUT), (HANDLE)2, 0, { 0 } };
         ri.d.kb.MakeCode = scan; ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0); ri.d.kb.VKey = generic; ri.d.kb.Message = down ? WM_KEYDOWN : WM_KEYUP;
         post_raw(&ri);
     }
-    /* keyboard messages go to the focus window (a dialog's control, a combo box's field), the
-     * active window when nothing has the focus */
-    if (tt_window *f = tt_window_get(focus_hwnd)) w = f;
     if (!w) return;
+    bool sys = post_key(w, vk, scan, ext, down, was);
+    if (!down) return;
+    /* the characters (TranslateMessage on Windows): WM_CHAR, or WM_SYSCHAR for Alt+key; a dead key
+     * sends WM_DEADCHAR and combines with the next character (or both are sent) */
     bool alt = key_state[0x12] & 0x80;
-    bool sys = (alt && !(key_state[0x11] & 0x80)) || generic == 0x79 /* F10 */ || (generic == 0x12);
-    LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
-    UINT msg = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
-    queue_post(w->thread, w->hwnd, msg, generic, lp);
-    if (down && utf32 && utf32 != 0x7F && !(key_state[0x11] & 0x80 && utf32 >= 0x20)) {
-        WCHAR u[2]; int n = 1;
-        if (utf32 >= 0x10000) { u[0] = (WCHAR)(0xD800 + ((utf32 - 0x10000) >> 10)); u[1] = (WCHAR)(0xDC00 + ((utf32 - 0x10000) & 0x3FF)); n = 2; }
-        else u[0] = (WCHAR)utf32;
-        for (int i = 0; i < n; i++) queue_post(w->thread, w->hwnd, sys && alt ? WM_SYSCHAR : WM_CHAR, u[i], lp);
+    LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30);
+    UINT chm = sys ? WM_SYSCHAR : WM_CHAR, deadm = sys ? 0x0107 /* WM_SYSDEADCHAR */ : 0x0103 /* WM_DEADCHAR */;
+    WCHAR c[2]; bool dead = false;
+    int n = tt_kbd_key_chars(NULL, evdev, vk, key_state, c, &dead);
+    if (n < 0) {   /* no keymap at all: the compositor's character */
+        n = 0;
+        if (utf32 && utf32 != 0x7F && !((key_state[0x11] & 0x80) && utf32 >= 0x20)) {
+            if (utf32 >= 0x10000) { c[0] = (WCHAR)(0xD800 + ((utf32 - 0x10000) >> 10)); c[1] = (WCHAR)(0xDC00 + ((utf32 - 0x10000) & 0x3FF)); n = 2; }
+            else { c[0] = (WCHAR)utf32; n = 1; }
+        }
     }
-    (void)repeat;
+    if (n <= 0) return;
+    if (dead) {
+        if (input_dead) { WCHAR both[2] = { input_dead, c[0] }; input_dead = 0; post_chars(w, chm, both, 2, lp); }
+        else { input_dead = c[0]; post_chars(w, deadm, c, 1, lp); }
+        return;
+    }
+    if (input_dead) {
+        WCHAR d = input_dead, comp = n == 1 ? tt_kbd_compose(d, c[0]) : 0;
+        input_dead = 0;
+        if (comp) { post_chars(w, chm, &comp, 1, lp); return; }
+        post_chars(w, chm, &d, 1, lp);
+    }
+    post_chars(w, chm, c, n, lp);
+}
+void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint32_t utf32, bool repeat)
+{
+    (void)sym;
+    key_input(w, evdev, down, utf32, repeat, 0);
+}
+/* the compositor's lock state and layout group (wl_keyboard.modifiers) */
+void tt_user_on_kb_locks(uint32_t group, bool caps, bool num)
+{
+    key_state[0x14] = (uint8_t)((key_state[0x14] & ~1) | (caps ? 1 : 0));
+    key_state[0x90] = (uint8_t)((key_state[0x90] & ~1) | (num ? 1 : 0));
+    if (HANDLE hkl = tt_kbd_set_group(group)) {   /* the user switched layouts */
+        tt_window *f = tt_window_get(focus_hwnd);
+        if (!f) f = tt_window_get(active_hwnd);
+        if (f) queue_post(f->thread, f->hwnd, 0x0051 /* WM_INPUTLANGCHANGE */, 0, (LPARAM)hkl);
+    }
 }
 
 static WPARAM mouse_keys(void)
@@ -2437,23 +2471,23 @@ void tt_user_dinput_exclusive_mouse(bool on) { dinput_exclusive_mouse = on; upda
 
 static WINAPI SHORT tt_GetAsyncKeyState(int vk) { return (vk >= 0 && vk < 256 && (key_state[vk] & 0x80)) ? (SHORT)0x8000 : 0; }
 static WINAPI SHORT tt_GetKeyState(int vk) { if (vk < 0 || vk >= 256) return 0; return (SHORT)(((key_state[vk] & 0x80) ? 0xFF80 : 0) | (key_state[vk] & 1)); }
-static WINAPI BOOL tt_GetKeyboardState(BYTE *s) { memcpy(s, key_state, 256); return TRUE; }
-static WINAPI BOOL tt_SetKeyboardState(const BYTE *s) { memcpy(key_state, s, 256); return TRUE; }
-static WINAPI UINT tt_MapVirtualKeyW(UINT code, UINT type)
+static WINAPI BOOL tt_GetKeyboardState(BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } memcpy(s, key_state, 256); return TRUE; }
+static WINAPI BOOL tt_SetKeyboardState(const BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } memcpy(key_state, s, 256); return TRUE; }
+/* the layout functions work on the xkb keymap (kbdlayout.cpp) */
+static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return tt_kbd_map_vk(l, c, t); }
+static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_kbd_map_vk(NULL, c, t); }
+static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_kbd_map_vk(NULL, c, t); }
+static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
 {
-    switch (type) {
-    case 0: case 2: /* VK -> scan / char */
-        for (int i = 0; i < 256; i++) if (keymap_tab[i].vk == code || (code == 0x10 && keymap_tab[i].vk == 0xA0) || (code == 0x11 && keymap_tab[i].vk == 0xA2) || (code == 0x12 && keymap_tab[i].vk == 0xA4))
-            return type == 0 ? keymap_tab[i].scan : ((code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') ? code : 0);
-        return 0;
-    case 1: case 3: /* scan -> VK */
-        for (int i = 0; i < 256; i++) if (keymap_tab[i].scan == code && !keymap_tab[i].ext) { uint8_t v = keymap_tab[i].vk; if (type == 1) { if (v == 0xA0 || v == 0xA1) v = 0x10; else if (v == 0xA2 || v == 0xA3) v = 0x11; else if (v == 0xA4 || v == 0xA5) v = 0x12; } return v; }
-        return 0;
+    UINT r = tt_kbd_map_vk(l, c, t);
+    if (t == 2 && (r & 0xFFFF) >= 0x80) {   /* MAPVK_VK_TO_CHAR: the character in the ANSI code page */
+        WCHAR w = (WCHAR)r; char a[8]; BOOL lossy = FALSE;
+        typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+        int k = ((w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte"))(0 /* CP_ACP */, 0, &w, 1, a, sizeof a, NULL, &lossy);
+        r = (r & 0x80000000u) | (k == 1 && !lossy ? (BYTE)a[0] : 0u);
     }
-    return 0;
+    return r;
 }
-static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, void *l) { (void)l; return tt_MapVirtualKeyW(c, t); }
-static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_MapVirtualKeyW(c, t); }
 static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
 {
     UINT scan = (lp >> 16) & 0xFF; char name[32] = "";
@@ -2463,21 +2497,90 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     else switch (vk) { case 0x20: strcpy(name, "Space"); break; case 0x0D: strcpy(name, "Enter"); break; case 0x1B: strcpy(name, "Esc"); break; case 0x10: strcpy(name, "Shift"); break; case 0x11: strcpy(name, "Ctrl"); break; case 0x12: strcpy(name, "Alt"); break; case 0x09: strcpy(name, "Tab"); break; default: snprintf(name, sizeof name, "Key %u", scan); }
     return tt_utf8_to_utf16(name, -1, buf, n) - 1;
 }
-static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { if (c >= 'a' && c <= 'z') return (SHORT)(c - 'a' + 'A'); if (c >= 'A' && c <= 'Z') return (SHORT)(c | 0x100); if (c >= '0' && c <= '9') return (SHORT)c; if (c == ' ') return 0x20; return -1; }
-static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t) { (void)t; return (HANDLE)(uintptr_t)0x04090409; }
-static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l) { if (n > 0 && l) l[0] = (HANDLE)(uintptr_t)0x04090409; return 1; }
-static WINAPI HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f) { (void)f; return l; }
-static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f) { (void)n; (void)f; return (HANDLE)(uintptr_t)0x04090409; }
-static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f)
+static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l, c); }
+static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(NULL, c); }
+static SHORT vk_scan_a(char c, HANDLE l)
 {
-    (void)scan; (void)f;
-    if (n < 1) return 0;
-    if (vk >= 'A' && vk <= 'Z') { buf[0] = (WCHAR)((st && (st[0x10] & 0x80)) ? vk : vk + 32); return 1; }
-    if (vk >= '0' && vk <= '9') { buf[0] = (WCHAR)vk; return 1; }
-    if (vk == ' ') { buf[0] = ' '; return 1; }
-    return 0;
+    WCHAR w = 0;
+    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    if (((m2w_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
+    return tt_kbd_vk_scan(l, w);
 }
-static WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f, HANDLE l) { (void)l; return tt_ToUnicode(vk, scan, st, buf, n, f); }
+static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, NULL); }
+static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
+static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t) { (void)t; return tt_kbd_active(); }
+static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l) { return tt_kbd_list(n, l); }
+/* the focus window hears about a new layout (WM_INPUTLANGCHANGE: charset, HKL) */
+static void layout_changed(HANDLE hkl)
+{
+    tt_window *f = tt_window_get(focus_hwnd);
+    if (!f) f = tt_window_get(active_hwnd);
+    if (!f) return;
+    if (f->thread == tt_ensure_thread()) send_message(f->hwnd, 0x0051 /* WM_INPUTLANGCHANGE */, 0, (LPARAM)hkl);
+    else queue_post(f->thread, f->hwnd, 0x0051, 0, (LPARAM)hkl);
+}
+static WINAPI HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f)
+{
+    (void)f;
+    HANDLE prev = tt_kbd_activate(l);
+    if (!prev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    HANDLE now = tt_kbd_active();
+    if (now != prev) layout_changed(now);
+    return prev;
+}
+static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
+{
+    if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    HANDLE prev = tt_kbd_active();
+    HANDLE h = tt_kbd_load(n, f);
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (tt_kbd_active() != prev) layout_changed(h);
+    return h;
+}
+static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
+{
+    if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    WCHAR w[16]; int i = 0;
+    for (; n[i] && i < 15; i++) w[i] = (BYTE)n[i];
+    if (n[i]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    w[i] = 0;
+    return tt_LoadKeyboardLayoutW(w, f);
+}
+static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
+{
+    if (!tt_kbd_unload(l)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+/* ToUnicode keeps its own dead key state (Windows: the thread's, shared with TranslateMessage; here
+ * WM_CHAR comes from the input path, which has its own, so a program calling ToUnicode on WM_KEYDOWN
+ * sees the dead key exactly once). flags & 4: do not change that state. */
+static WCHAR tu_dead;
+static WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
+{
+    if (!st || !buf || n <= 0) return 0;
+    if (scan & 0x8000) return 0;   /* a key release */
+    WCHAR c[2], out[3]; bool dead = false;
+    int k = tt_kbd_vk_chars(l, vk, st, c, &dead), m = 0;
+    if (k <= 0) return 0;
+    bool keep = flags & 4;
+    if (dead && !tu_dead) {
+        buf[0] = c[0];
+        if (n > 1) buf[1] = 0;
+        if (!keep) tu_dead = c[0];
+        return -1;
+    }
+    if (tu_dead) {
+        WCHAR comp = !dead && k == 1 ? tt_kbd_compose(tu_dead, c[0]) : 0;
+        if (comp) out[m++] = comp;
+        else { out[m++] = tu_dead; for (int i = 0; i < k; i++) out[m++] = c[i]; }
+        if (!keep) tu_dead = 0;
+    } else for (int i = 0; i < k; i++) out[m++] = c[i];
+    int w = m < n ? m : n;
+    memcpy(buf, out, (size_t)w * sizeof(WCHAR));
+    if (w < n) buf[w] = 0;
+    return w;
+}
+static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 
 static WINAPI BOOL tt_GetCursorPos(POINT *p) { *p = cursor_pos; return TRUE; }
 static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p) { *p = cursor_pos; return TRUE; }
@@ -2874,35 +2977,26 @@ static void inject_key(const KEYBDINPUT_ &k)
         return;
     }
     int evdev = -1;
+    uint8_t force_vk = 0;
     if (k.dwFlags & 0x8 /* KEYEVENTF_SCANCODE */) {
         uint8_t sc = (uint8_t)k.wScan; bool e = ext || (k.wScan & 0xFF00) == 0xE000;
-        for (int i = 0; i < 256 && evdev < 0; i++) if (keymap_tab[i].scan == sc && !!keymap_tab[i].ext == e && keymap_tab[i].vk) evdev = i;
+        for (int i = 0; i < 256 && evdev < 0; i++) { uint8_t s; bool x; if (tt_kbd_scan((uint32_t)i, &s, &x) && s == sc && x == e && tt_kbd_vk(NULL, (uint32_t)i)) evdev = i; }
     } else {
         WORD vk = k.wVk;
         if (vk == 0x10) vk = 0xA0;                           /* generic modifiers: the left key, or the right one when extended */
         else if (vk == 0x11) vk = ext ? 0xA3 : 0xA2;
         else if (vk == 0x12) vk = ext ? 0xA5 : 0xA4;
-        for (int i = 0; i < 256 && evdev < 0; i++) if (keymap_tab[i].vk == vk && (!ext || keymap_tab[i].ext)) evdev = i;
-        for (int i = 0; i < 256 && evdev < 0; i++) if (keymap_tab[i].vk == vk) evdev = i;
+        if (vk && vk < 256) evdev = tt_kbd_evdev(NULL, vk, ext);
+        if (evdev >= 0 && tt_kbd_numpad_nav((uint32_t)evdev)) force_vk = (uint8_t)vk;   /* VK_NUMPADn or the navigation key, whatever Num Lock says */
     }
     if (evdev < 0) {                                         /* no physical key (VK_BROWSER_* and friends): messages only */
         if (k.wVk && k.wVk < 256) { if (up) key_state[k.wVk] &= ~0x80; else key_state[k.wVk] |= 0x80; }
         if (w && k.wVk) queue_post(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
         return;
     }
-    uint8_t vk = keymap_tab[evdev].vk;
-    uint32_t sym = 0, ch = 0;
-    bool shift = (key_state[0x10] & 0x80) != 0, caps = key_state[0x14] & 1;
-    if (vk >= 'A' && vk <= 'Z') { sym = (uint32_t)(vk - 'A' + 'a'); ch = (shift != caps) ? vk : sym; }
-    else if (vk >= '0' && vk <= '9') { sym = vk; ch = shift ? 0 : vk; }
-    else if (vk == 0x20) ch = ' ';
-    else if (vk == 0x0D) ch = '\r';
-    else if (vk == 0x09) ch = '\t';
-    else if (vk == 0x08) ch = 8;
-    else if (vk == 0x1B) ch = 0x1B;
-    else if (vk >= 0x60 && vk <= 0x69 && (key_state[0x90] & 1)) ch = (uint32_t)('0' + vk - 0x60);
+    uint8_t vk = force_vk ? force_vk : tt_kbd_vk(NULL, (uint32_t)evdev);
     bool was = key_state[vk] & 0x80;
-    tt_user_on_key(w, (uint32_t)evdev, !up, sym, ch, !up && was);
+    key_input(w, (uint32_t)evdev, !up, 0, !up && was, force_vk);
 }
 static void inject_mouse(const MOUSEINPUT_ &m)
 {
@@ -3982,8 +4076,9 @@ TT_EXPORTS("user32", user32,
     TT_X(TranslateMessage), TT_X(DispatchMessageW), { "DispatchMessageA", (void *)tt_DispatchMessageW }, TT_X(SetTimer), TT_X(KillTimer),
     TT_X(DefWindowProcW), TT_X(DefWindowProcA), TT_X(CallWindowProcW), { "CallWindowProcA", (void *)tt_CallWindowProcW },
     TT_X(GetAsyncKeyState), TT_X(GetKeyState), TT_X(GetKeyboardState), TT_X(SetKeyboardState), TT_X(MapVirtualKeyW), TT_X(MapVirtualKeyExW),
-    TT_X(MapVirtualKeyA), { "MapVirtualKeyExA", (void *)tt_MapVirtualKeyExW }, TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout),
-    TT_X(GetKeyboardLayoutList), TT_X(ActivateKeyboardLayout), TT_X(LoadKeyboardLayoutW), TT_X(ToUnicode), TT_X(ToUnicodeEx),
+    TT_X(MapVirtualKeyA), TT_X(MapVirtualKeyExA), TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout),
+    TT_X(GetKeyboardLayoutList), TT_X(ActivateKeyboardLayout), TT_X(LoadKeyboardLayoutW), TT_X(LoadKeyboardLayoutA), TT_X(UnloadKeyboardLayout), TT_X(VkKeyScanA), TT_X(VkKeyScanExA),
+    TT_X(VkKeyScanExW), TT_X(ToUnicode), TT_X(ToUnicodeEx),
     TT_X(GetCursorPos), TT_X(GetPhysicalCursorPos), TT_X(SetCursorPos), { "SetPhysicalCursorPos", (void *)tt_SetCursorPos }, TT_X(ClipCursor),
     TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor), TT_X(GetCursorInfo), TT_X(LoadImageW), TT_X(LoadImageA),
     TT_X(RegisterRawInputDevices), TT_X(GetRawInputData), TT_X(GetRawInputBuffer), TT_X(GetRawInputDeviceList), TT_X(GetRawInputDeviceInfoW),
@@ -4136,11 +4231,11 @@ static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n) { return (U
 /* ToAscii: the characters ToUnicode makes, in the ANSI code page (one byte each when they fit) */
 static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out, UINT flags, HANDLE layout)
 {
-    (void)layout;
     if (!out) return 0;
     WCHAR w[4];
-    int n = tt_ToUnicode(vk, scan, state, w, 4, flags);
-    if (n <= 0) return n;
+    int n = tt_ToUnicodeEx(vk, scan, state, w, 4, flags, layout);
+    if (n < 0) { *out = w[0] < 0x80 ? w[0] : 0; return n; }   /* a dead key */
+    if (n == 0) return 0;
     int got = 0; BYTE b[2] = { 0, 0 };
     for (int i = 0; i < n && got < 2; i++) {
         if (w[i] < 0x80) b[got++] = (BYTE)w[i];

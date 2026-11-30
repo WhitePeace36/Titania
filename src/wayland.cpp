@@ -20,6 +20,7 @@
 #include "user.h"
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+#include "kbdlayout.h"
 #include <sys/mman.h>
 #include <sys/timerfd.h>
 #include <poll.h>
@@ -1232,6 +1233,7 @@ static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, 
     if (wl.keymap) xkb_keymap_unref(wl.keymap);
     wl.keymap = km;
     wl.xkb_state = xkb_state_new(km);
+    tt_kbd_set_keymap(km);   /* the Windows layouts (HKL, virtual keys, characters) */
 }
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
@@ -1282,9 +1284,26 @@ static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, 
         timerfd_settime(wl.repeat_fd, 0, &its, NULL);
     } else if (!down && key == wl.repeat_key) stop_repeat();
 }
+static void sync_locks(void)
+{
+    if (!wl.xkb_state) return;
+    tt_user_on_kb_locks(xkb_state_serialize_layout(wl.xkb_state, XKB_STATE_LAYOUT_EFFECTIVE),
+                        xkb_state_mod_name_is_active(wl.xkb_state, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0,
+                        xkb_state_mod_name_is_active(wl.xkb_state, XKB_MOD_NAME_NUM, XKB_STATE_MODS_LOCKED) > 0);
+}
 static void kb_modifiers(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group)
 {
     if (wl.xkb_state) xkb_state_update_mask(wl.xkb_state, dep, lat, lock, 0, 0, group);
+    sync_locks();
+}
+/* test hook: a key as the compositor delivers it (the key event, then the modifiers it changes) */
+bool tt_wl_test_key(uint32_t evdev, bool down)
+{
+    if (!wl.keymap || !wl.xkb_state) return false;
+    key_event(evdev, down, false);
+    xkb_state_update_key(wl.xkb_state, evdev + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
+    sync_locks();
+    return true;
 }
 static void kb_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) { wl.repeat_rate = rate; wl.repeat_delay = delay; }
 static const struct wl_keyboard_listener keyboard_listener = { kb_keymap, kb_enter, kb_leave, kb_key, kb_modifiers, kb_repeat_info };

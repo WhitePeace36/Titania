@@ -194,10 +194,16 @@ to step host frames with their DWARF CFI (roadmap).
 - **DPI.** DPI-unaware apps get logical sizes and the compositor scales them. DPI-aware apps
   (`SetProcessDpiAware*`) get physical sizes; the same viewport mechanism downsamples a
   physical-resolution swapchain to the logical surface, so they render sharp.
-- **Input.** xkbcommon keymaps. Virtual-key codes are layout-aware for letters and digits
-  (AZERTY gives `VK_A` on the A key) and scancodes are exact. Generic and left/right
-  modifier states, `WM_SYSKEY*` for Alt, and key repeat from `wl_keyboard.repeat_info` via
-  a timerfd are all handled. The pointer uses `axis_value120` (1:1 with `WHEEL_DELTA`).
+- **Input.** xkbcommon keymaps (`src/kbdlayout.cpp`): each group of the compositor's keymap
+  is a Windows layout (HKL/KLID from the xkb layout code, `de` -> `04070407`/`"00000407"`),
+  virtual keys follow the Windows layout (letters from the keysym, the OEM keys of KBDGR/KBDSG/
+  KBDFR), and characters come from the keymap like a Windows layout table: AltGr is Ctrl+Alt
+  (a left Ctrl press before the right Alt, `WM_KEYDOWN`, not `WM_SYSKEYDOWN`), dead keys send
+  `WM_DEADCHAR` and compose with the next character. `ToUnicode(Ex)`, `ToAscii(Ex)`,
+  `MapVirtualKey(Ex)`, `VkKeyScan(Ex)` and `LoadKeyboardLayout` use the same tables; without a
+  compositor the keymap comes from `XKB_DEFAULT_*`. Scancodes are exact. Generic and left/right
+  modifier states, `WM_SYSKEY*` for Alt, Caps/Num Lock from the compositor's locked modifiers,
+  and key repeat from `wl_keyboard.repeat_info` via a timerfd are all handled. The pointer uses `axis_value120` (1:1 with `WHEEL_DELTA`).
   **Raw input** (`WM_INPUT`) comes from `zwp_relative_pointer` unaccelerated deltas.
   **Mouse-look:** Wayland clients can't warp the pointer, so when an app hides the cursor
   and clips or warps it, Titania takes a `zwp_locked_pointer` and runs a virtual cursor

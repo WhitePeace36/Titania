@@ -350,6 +350,25 @@ if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
     else skip "Wayland tests on KWin" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
 fi
+# the same with the compositor's keymap: KWin (headless Weston has no seat) with a German layout in
+# its private config; keys go through Titania's xkb state as wl_keyboard delivers them
+if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null; then
+    KCFG=$(mktemp -d); printf '[Layout]\nLayoutList=de\nUse=true\n' > "$KCFG/kxkbrc"
+    KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p)
+    KPID=
+    if [ -n "$KBUS_ADDR" ]; then
+        XDG_CONFIG_HOME=$KCFG DBUS_SESSION_BUS_ADDRESS=$KBUS_ADDR kwin_wayland --virtual --socket titania-kwin-de-$$ --width 1280 --height 720 >/dev/null 2>&1 &
+        KPID=$!; sleep 4
+    fi
+    if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
+        run "keyboard on KWin with a German keymap (the compositor's layout, keys through the xkb state)" "KEYBOARD OK" \
+            env -u XKB_DEFAULT_LAYOUT WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
+        kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
+    else skip "keyboard on KWin with a German keymap" "kwin_wayland (or a private dbus-daemon) failed to start"; fi
+    [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
+    rm -rf "$KCFG"
+fi
 run "xaudio2 (builtin XAudio2 2.9/2.7: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
 run "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
 # the same on the sound server: the mix is recorded through WASAPI loopback (volume, pan, frequency, 3D, effects), capture records a test source
@@ -376,6 +395,9 @@ run "clipboard (text and image synthesis, delayed rendering, owners, listeners, 
 run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
 run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
 run "repaint (invalidation of children, hidden pages, WM_SETREDRAW, keys to the focus window)" "REPAINT OK" env -u WAYLAND_DISPLAY TITANIA_TEST_HOOKS=1 ../titania repaint.exe
+# keyboard layouts on a German xkb keymap from the environment (no compositor)
+run "keyboard (German layout from XKB_DEFAULT_LAYOUT: HKL/KLID, MapVirtualKey, VkKeyScan, ToUnicode/ToAscii with AltGr and dead keys, AltGr as Ctrl+Alt messages, Load/ActivateKeyboardLayout)" "KEYBOARD OK" \
+    env -u WAYLAND_DISPLAY -u XKB_DEFAULT_RULES -u XKB_DEFAULT_MODEL -u XKB_DEFAULT_VARIANT -u XKB_DEFAULT_OPTIONS XKB_DEFAULT_LAYOUT=de TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
 run "imgcache (PE images mapped from the image cache: contents, relocation, copy-on-write, protections, invalidation)" "IMGCACHE OK" env TITANIA_STRICT=1 XDG_CACHE_HOME=$PWD/$B/test-cache ../titania imgcache.exe
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe
 run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe

@@ -117,6 +117,7 @@ bool  tt_wl_begin_grab(struct tt_wl_window *ww, int edges);   /* xdg_toplevel.mo
 bool  tt_wl_grab_active(struct tt_wl_window *ww);              /* that move or resize still runs */
 void  tt_wl_test_button(struct tt_wl_window *ww, uint32_t button, bool down, uint32_t serial);   /* test hooks */
 int   tt_wl_test_grab(uint32_t *serial, int *edges);
+bool  tt_wl_test_key(uint32_t evdev, bool down);   /* a key through the xkb state, as the compositor sends it */
 void  tt_wl_test_reenter(struct tt_wl_window *ww);
 void  tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing);
 int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
@@ -127,6 +128,7 @@ void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, 
 void tt_user_on_close(tt_window *w);
 void tt_user_on_focus(tt_window *w, bool focused);
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t keysym_lower, uint32_t utf32, bool repeat);
+void tt_user_on_kb_locks(uint32_t group, bool caps, bool num);   /* wl_keyboard.modifiers: Caps/Num Lock, layout group */
 void tt_user_on_pointer_motion(tt_window *w, double sx, double sy);
 void tt_user_on_pointer_relative(double dx, double dy, double dx_unaccel, double dy_unaccel);
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down);
