@@ -926,6 +926,178 @@ static void test_init_once(void)
     CHECK(InitOnceBeginInitialize(&once, INIT_ONCE_CHECK_ONLY, &pending, &ctx) && !pending && ctx == (void *)0xdeadbee0);
 }
 
+/* ------------------------------------------------------------------ ntdll names and NTSTATUS forms (src/rtl_sync.cpp) */
+
+typedef LONG NTSTATUS_;
+static void *nt(const char *n) { void *p = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), n); if (!p) { printf("FAIL missing ntdll!%s\n", n); fails++; } return p; }
+typedef struct { CRITICAL_SECTION cs; HANDLE shared_sem; UINT shared_waiters; HANDLE excl_sem; UINT excl_waiters; INT active; HANDLE owner; DWORD boost; void *debug; } RWL;
+static RWL rwl; static volatile LONG rwl_inside, rwl_writer_seen;
+static BOOLEAN (WINAPI *pAcqShared)(RWL *, BOOLEAN); static BOOLEAN (WINAPI *pAcqExcl)(RWL *, BOOLEAN); static void (WINAPI *pRelRes)(RWL *);
+static DWORD WINAPI rwl_reader(void *p)
+{
+    (void)p;
+    for (int i = 0; i < 200; i++) {
+        pAcqShared(&rwl, TRUE);
+        InterlockedIncrement(&rwl_inside);
+        if (rwl_writer_seen) { fails++; printf("FAIL reader inside with a writer\n"); }
+        InterlockedDecrement(&rwl_inside);
+        pRelRes(&rwl);
+    }
+    return 0;
+}
+static DWORD WINAPI rwl_writer(void *p)
+{
+    (void)p;
+    for (int i = 0; i < 100; i++) {
+        pAcqExcl(&rwl, TRUE);
+        rwl_writer_seen = 1;
+        if (rwl_inside) { fails++; printf("FAIL writer with readers inside\n"); }
+        rwl_writer_seen = 0;
+        pRelRes(&rwl);
+    }
+    return 0;
+}
+static SYNCHRONIZATION_BARRIER bar; static volatile LONG bar_phase_count[3], bar_last;
+static DWORD WINAPI barrier_thread(void *p)
+{
+    (void)p;
+    for (int ph = 0; ph < 3; ph++) {
+        InterlockedIncrement(&bar_phase_count[ph]);
+        if (EnterSynchronizationBarrier(&bar, 0)) InterlockedIncrement(&bar_last);
+        if (bar_phase_count[ph] != 4) { fails++; printf("FAIL barrier phase %d left early (%ld)\n", ph, bar_phase_count[ph]); }
+    }
+    return 0;
+}
+static BOOL WINAPI once_fn(INIT_ONCE *o, void *param, void **ctx) { (void)o; *ctx = param; return param != NULL; }
+static void test_rtl_sync(void)
+{
+    NTSTATUS_ (WINAPI *pBegin)(INIT_ONCE *, ULONG, void **) = nt("RtlRunOnceBeginInitialize");
+    NTSTATUS_ (WINAPI *pComplete)(INIT_ONCE *, ULONG, void *) = nt("RtlRunOnceComplete");
+    NTSTATUS_ (WINAPI *pExec)(INIT_ONCE *, void *, void *, void **) = nt("RtlRunOnceExecuteOnce");
+    void (WINAPI *pOnceInit)(INIT_ONCE *) = nt("RtlRunOnceInitialize");
+    NTSTATUS_ (WINAPI *pSleepSRW)(CONDITION_VARIABLE *, SRWLOCK *, LARGE_INTEGER *, ULONG) = nt("RtlSleepConditionVariableSRW");
+    NTSTATUS_ (WINAPI *pSleepCS)(CONDITION_VARIABLE *, CRITICAL_SECTION *, LARGE_INTEGER *) = nt("RtlSleepConditionVariableCS");
+    BOOLEAN (WINAPI *pTryExcl)(SRWLOCK *) = nt("RtlTryAcquireSRWLockExclusive");
+    BOOLEAN (WINAPI *pTryShared)(SRWLOCK *) = nt("RtlTryAcquireSRWLockShared");
+    NTSTATUS_ (WINAPI *pInitCSEx)(CRITICAL_SECTION *, ULONG, ULONG) = nt("RtlInitializeCriticalSectionEx");
+    NTSTATUS_ (WINAPI *pFlsAlloc)(void *, ULONG *) = nt("RtlFlsAlloc");
+    NTSTATUS_ (WINAPI *pFlsFree)(ULONG) = nt("RtlFlsFree");
+    NTSTATUS_ (WINAPI *pFlsGet)(ULONG, void **) = nt("RtlFlsGetValue");
+    NTSTATUS_ (WINAPI *pFlsSet)(ULONG, void *) = nt("RtlFlsSetValue");
+    void (WINAPI *pInitRes)(RWL *) = nt("RtlInitializeResource");
+    void (WINAPI *pDelRes)(RWL *) = nt("RtlDeleteResource");
+    void (WINAPI *pS2X)(RWL *) = nt("RtlConvertSharedToExclusive");
+    void (WINAPI *pX2S)(RWL *) = nt("RtlConvertExclusiveToShared");
+    NTSTATUS_ (WINAPI *pInitBarrier)(SYNCHRONIZATION_BARRIER *, LONG, LONG) = nt("RtlInitBarrier");
+    BOOLEAN (WINAPI *pBarrier)(SYNCHRONIZATION_BARRIER *, ULONG) = nt("RtlBarrier");
+    void (WINAPI *pDelBarrier)(SYNCHRONIZATION_BARRIER *) = nt("RtlDeleteBarrier");
+    BOOLEAN (WINAPI *pQpc)(LARGE_INTEGER *) = nt("RtlQueryPerformanceCounter");
+    BOOLEAN (WINAPI *pQpf)(LARGE_INTEGER *) = nt("RtlQueryPerformanceFrequency");
+    LONGLONG (WINAPI *pPrecise)(void) = nt("RtlGetSystemTimePrecise");
+    BOOLEAN (WINAPI *pUnbiased)(ULONGLONG *) = nt("RtlQueryUnbiasedInterruptTime");
+    USHORT (WINAPI *pDepth)(SLIST_HEADER *) = nt("RtlQueryDepthSList");
+    SLIST_ENTRY *(WINAPI *pFirst)(SLIST_HEADER *) = nt("RtlFirstEntrySList");
+    SLIST_ENTRY *(WINAPI *pPushListEx)(SLIST_HEADER *, SLIST_ENTRY *, SLIST_ENTRY *, ULONG) = nt("RtlInterlockedPushListSListEx");
+    pAcqShared = nt("RtlAcquireResourceShared"); pAcqExcl = nt("RtlAcquireResourceExclusive"); pRelRes = nt("RtlReleaseResource");
+    if (fails) return;
+
+    /* run once: STATUS_PENDING asks the caller to initialise */
+    INIT_ONCE once; void *ctx = NULL;
+    pOnceInit(&once);
+    CHECK(pBegin(&once, 1 /* CHECK_ONLY */, &ctx) == (NTSTATUS_)0xC0000001);
+    CHECK(pBegin(&once, 8, &ctx) == (NTSTATUS_)0xC000000D);
+    CHECK(pBegin(&once, 0, &ctx) == 0x103);
+    CHECK(pComplete(&once, 8, NULL) == (NTSTATUS_)0xC000000D);
+    CHECK(pComplete(&once, 0, (void *)0x1230) == 0);
+    CHECK(pBegin(&once, 0, &ctx) == 0 && ctx == (void *)0x1230);
+    CHECK(pComplete(&once, 0, NULL) != 0);                                              /* already done */
+    pOnceInit(&once); ctx = NULL;
+    CHECK(pExec(&once, once_fn, (void *)0x40, &ctx) == 0 && ctx == (void *)0x40);
+    pOnceInit(&once);
+    CHECK(pExec(&once, once_fn, NULL, &ctx) == (NTSTATUS_)0xC0000001);                  /* the callback failed */
+    CHECK(pBegin(&once, 0, &ctx) == 0x103);                                             /* and can be retried */
+    pComplete(&once, 0, NULL);
+
+    /* condition variables with NT timeouts */
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT; SRWLOCK l = SRWLOCK_INIT; CRITICAL_SECTION cs; LARGE_INTEGER to; to.QuadPart = -10 * 10000;
+    AcquireSRWLockExclusive(&l);
+    CHECK(pSleepSRW(&cv, &l, &to, 0) == 0x102);                                        /* STATUS_TIMEOUT, lock held again */
+    CHECK(!pTryExcl(&l) && !pTryShared(&l));
+    ReleaseSRWLockExclusive(&l);
+    CHECK(pTryShared(&l) && pTryShared(&l) && !pTryExcl(&l));
+    ReleaseSRWLockShared(&l); ReleaseSRWLockShared(&l);
+    CHECK(pTryExcl(&l)); ReleaseSRWLockExclusive(&l);
+    CHECK(pInitCSEx(&cs, 100, 0) == 0);
+    EnterCriticalSection(&cs);
+    CHECK(pSleepCS(&cv, &cs, &to) == 0x102 && cs.RecursionCount == 1);
+    LeaveCriticalSection(&cs); DeleteCriticalSection(&cs);
+
+    /* fiber local storage */
+    ULONG fi = 0; void *fv = (void *)1;
+    CHECK(pFlsAlloc(NULL, &fi) == 0);
+    CHECK(pFlsGet(fi, &fv) == 0 && fv == NULL);
+    CHECK(pFlsSet(fi, (void *)0x77) == 0 && pFlsGet(fi, &fv) == 0 && fv == (void *)0x77);
+    CHECK(pFlsFree(fi) == 0);
+    CHECK(pFlsFree(fi) == (NTSTATUS_)0xC000000D);                                     /* freed twice */
+    CHECK(pFlsGet(0, &fv) == (NTSTATUS_)0xC000000D && pFlsSet(0, NULL) == (NTSTATUS_)0xC000000D && pFlsGet(fi, NULL) == (NTSTATUS_)0xC000000D);
+    CHECK(pFlsAlloc(NULL, NULL) == (NTSTATUS_)0xC000000D);
+
+    /* RTL_RWLOCK */
+    pInitRes(&rwl);
+    CHECK(rwl.active == 0 && rwl.shared_sem && rwl.excl_sem);
+    CHECK(pAcqShared(&rwl, FALSE) && pAcqShared(&rwl, FALSE) && rwl.active == 2);
+    CHECK(!pAcqExcl(&rwl, FALSE));                                                      /* readers inside */
+    pRelRes(&rwl);
+    pS2X(&rwl);                                                                         /* the only reader converts */
+    CHECK(rwl.active == -1 && rwl.owner == (HANDLE)(ULONG_PTR)GetCurrentThreadId());
+    CHECK(pAcqExcl(&rwl, FALSE) && rwl.active == -2 && pAcqShared(&rwl, FALSE) && rwl.active == -3);   /* the owner re-enters both ways */
+    pRelRes(&rwl); pRelRes(&rwl);
+    pX2S(&rwl);
+    CHECK(rwl.active == 1 && rwl.owner == NULL);
+    pRelRes(&rwl);
+    CHECK(rwl.active == 0);
+    HANDLE ts[6];
+    for (int i = 0; i < 4; i++) ts[i] = thread(rwl_reader, NULL);
+    for (int i = 4; i < 6; i++) ts[i] = thread(rwl_writer, NULL);
+    for (int i = 0; i < 6; i++) join(ts[i]);
+    CHECK(rwl.active == 0 && rwl.shared_waiters == 0 && rwl.excl_waiters == 0);
+    pDelRes(&rwl);
+
+    /* barriers: four threads, three phases; exactly one "last" per phase */
+    CHECK(!InitializeSynchronizationBarrier(&bar, 0, -1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pInitBarrier(&bar, 1, -2) == (NTSTATUS_)0xC000000D);
+    CHECK(InitializeSynchronizationBarrier(&bar, 4, 100));
+    for (int i = 0; i < 4; i++) ts[i] = thread(barrier_thread, NULL);
+    for (int i = 0; i < 4; i++) join(ts[i]);
+    CHECK(bar_last == 3);
+    CHECK(DeleteSynchronizationBarrier(&bar));
+    CHECK(pInitBarrier(&bar, 1, 0) == 0 && pBarrier(&bar, 0) == TRUE && pBarrier(&bar, 2 /* BLOCK_ONLY */) == TRUE);   /* one thread: always last */
+    pDelBarrier(&bar);
+
+    /* clocks */
+    LARGE_INTEGER c1, c2, f;
+    CHECK(pQpf(&f) && f.QuadPart > 0 && pQpc(&c1) && QueryPerformanceCounter(&c2) && c2.QuadPart >= c1.QuadPart);
+    FILETIME ft; GetSystemTimePreciseAsFileTime(&ft);
+    LONGLONG pr = pPrecise(), k = (LONGLONG)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
+    CHECK(pr >= k && pr - k < 10000000);
+    ULONGLONG ub = 0, ub2 = 0;
+    CHECK(pUnbiased(&ub) && QueryUnbiasedInterruptTime(&ub2) && ub > 0 && (ub2 > ub ? ub2 - ub : ub - ub2) < 10000000);
+    CHECK(!pUnbiased(NULL));
+
+    /* SLIST extras: a whole chain at once */
+    SLIST_HEADER *h = _aligned_malloc(sizeof *h, 16); SLIST_ENTRY *e = _aligned_malloc(4 * sizeof *e, 16);
+    InitializeSListHead(h);
+    InterlockedPushEntrySList(h, &e[3]);
+    e[0].Next = &e[1]; e[1].Next = &e[2];
+    CHECK(pPushListEx(h, &e[0], &e[2], 3) == &e[3]);
+    CHECK(pDepth(h) == 4 && pFirst(h) == &e[0] && e[2].Next == &e[3] && QueryDepthSList(h) == 4);
+    CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "InterlockedPushListSListEx") != NULL);
+    CHECK(InterlockedPopEntrySList(h) == &e[0] && InterlockedPopEntrySList(h) == &e[1] && pFirst(h) == &e[2]);
+    InterlockedFlushSList(h);
+    CHECK(pFirst(h) == NULL && pDepth(h) == 0);
+    _aligned_free(e); _aligned_free(h);
+}
+
 int main(int argc, char **argv)
 {
     int stress_reps = argc > 1 ? atoi(argv[1]) : 1;
@@ -941,6 +1113,7 @@ int main(int argc, char **argv)
     test_timer_precision();
     test_condvars();
     test_init_once();
+    test_rtl_sync();
     for (int i = 0; i < stress_reps; i++) {
         stress_wait_all();
         stress_handoff();

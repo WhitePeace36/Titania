@@ -2150,6 +2150,22 @@ static WINAPI SLIST_ENTRY *tt_InterlockedFlushSList(SLIST_HEADER *h)
     return raw_first(o);
 }
 static WINAPI USHORT tt_QueryDepthSList(SLIST_HEADER *h) { return (USHORT)raw_depth(raw_load(h)); }
+/* a chain first..last of count entries pushed at once; the previous first entry */
+static WINAPI SLIST_ENTRY *tt_InterlockedPushListSListEx(SLIST_HEADER *h, SLIST_ENTRY *first, SLIST_ENTRY *last, ULONG count)
+{
+    slist_raw o = raw_load(h);
+    do last->Next = raw_first(o);
+    while (!raw_cas(h, &o, raw_make(first, raw_depth(o) + count, raw_seq(o) + 1)));
+    return raw_first(o);
+}
+#ifdef __x86_64__
+static WINAPI SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_HEADER *h, SLIST_ENTRY *first, SLIST_ENTRY *last, ULONG count)
+{ return tt_InterlockedPushListSListEx(h, first, last, count); }
+#else   /* __fastcall on x86: head in ecx, first in edx */
+static __attribute__((fastcall)) SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_HEADER *h, SLIST_ENTRY *first, SLIST_ENTRY *last, ULONG count)
+{ return tt_InterlockedPushListSListEx(h, first, last, count); }
+#endif
+static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { return raw_first(raw_load(h)); }
 
 TT_EXPORTS("kernel32", sync,
     TT_X(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
@@ -2172,7 +2188,7 @@ TT_EXPORTS("kernel32", sync,
     TT_X(TlsAlloc), TT_X(TlsFree), TT_X(TlsGetValue), TT_X(TlsSetValue),
     TT_X(FlsAlloc), TT_X(FlsFree), TT_X(FlsGetValue), TT_X(FlsSetValue),
     TT_X(InitializeSListHead), TT_X(InterlockedPushEntrySList), TT_X(InterlockedPopEntrySList),
-    TT_X(InterlockedFlushSList), TT_X(QueryDepthSList))
+    TT_X(InterlockedFlushSList), TT_X(QueryDepthSList), TT_X(InterlockedPushListSList), TT_X(InterlockedPushListSListEx))
 
 /* ntdll names for the same primitives (DXVK & MSVC CRT import some of these directly) */
 TT_EXPORTS("ntdll", sync_nt,
@@ -2195,4 +2211,9 @@ TT_EXPORTS("ntdll", sync_nt,
     { "RtlInitializeSListHead", (void *)tt_InitializeSListHead },
     { "RtlInterlockedPushEntrySList", (void *)tt_InterlockedPushEntrySList },
     { "RtlInterlockedPopEntrySList", (void *)tt_InterlockedPopEntrySList },
-    { "RtlInterlockedFlushSList", (void *)tt_InterlockedFlushSList })
+    { "RtlInterlockedFlushSList", (void *)tt_InterlockedFlushSList },
+    { "RtlQueryDepthSList", (void *)tt_QueryDepthSList }, TT_X(RtlFirstEntrySList),
+    { "RtlInterlockedPushListSList", (void *)tt_InterlockedPushListSList }, { "RtlInterlockedPushListSListEx", (void *)tt_InterlockedPushListSListEx },
+    { "RtlTryAcquireSRWLockExclusive", (void *)tt_TryAcquireSRWLockExclusive }, { "RtlTryAcquireSRWLockShared", (void *)tt_TryAcquireSRWLockShared },
+    { "RtlInitializeConditionVariable", (void *)tt_InitializeConditionVariable },
+    { "RtlSetCriticalSectionSpinCount", (void *)tt_SetCriticalSectionSpinCount }, { "RtlRunOnceInitialize", (void *)tt_InitOnceInitialize })
