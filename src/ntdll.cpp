@@ -831,6 +831,18 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
 static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, ULONG len)
 {
     if (!thread_of(h)) return ST_INVALID_HANDLE;
+    if (cls == 5) {   /* ThreadImpersonationToken: a token handle, NULL to stop impersonating */
+        if (len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return (NTSTATUS_)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+        FN(stt, "advapi32", SetThreadToken, BOOL (WINAPI *SetThreadToken_t)(HANDLE *, HANDLE));
+        DWORD saved = tt_get_last_error();
+        HANDLE th = h;
+        BOOL ok = stt(&th, *(HANDLE *)buf);
+        DWORD e = tt_get_last_error();
+        tt_set_last_error(saved);
+        if (ok) return ST_SUCCESS;
+        return e == 1349 /* ERROR_BAD_TOKEN_TYPE */ ? (NTSTATUS_)0xC00000A8 /* STATUS_BAD_TOKEN_TYPE */ : ST_INVALID_HANDLE;
+    }
     if (cls == 38 && buf && len >= sizeof(UNICODE_STRING)) {   /* ThreadNameInformation */
         FN(std_, "kernel32", SetThreadDescription, LONG (WINAPI *SetThreadDescription_t)(HANDLE, const WCHAR *));
         std::u16string n = ustr((UNICODE_STRING *)buf);

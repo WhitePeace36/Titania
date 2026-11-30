@@ -14,6 +14,7 @@
 #include <iads.h>
 #include <evntrace.h>
 #include <evntcons.h>
+#include <winternl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -439,7 +440,7 @@ static void test_sddl(void)
         { "PS", "S-1-5-10" }, { "RC", "S-1-5-12" }, { "SY", "S-1-5-18" }, { "BO", "S-1-5-32-551" }, { "RU", "S-1-5-32-554" },
         { "NO", "S-1-5-32-556" }, { "ER", "S-1-5-32-573" }, { "RM", "S-1-5-32-580" }, { "AC", "S-1-15-2-1" }, { "MP", "S-1-16-8448" },
         { "SS", "S-1-18-2" }, { "s-1-12-1", "S-1-12-1" }, { "S-0x1-0XC-0x1a", "S-1-12-26" }, { "S-1-5-21-93476-23408-4576", "S-1-5-21-93476-23408-4576" },
-        { "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15", "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15" }, { "S-1-010-1", "S-1-8-1" },
+        { "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15", "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15" }, { "S-1-010-1", "S-1-10-1" }, { "S-1-5-021-07", "S-1-5-21-7" },   /* SID parts with a leading 0 are decimal */
     };
     for (int i = 0; i < (int)(sizeof good / sizeof *good); i++) {
         sid = NULL;
@@ -1123,8 +1124,204 @@ static void test_impersonation(void)
     CloseHandle(imp); CloseHandle(imp2); CloseHandle(prim); CloseHandle(proc);
 }
 
-int main(void)
+/* ---- review fixes: Wine's xattr layout (security.exe --sdxattr DIR, driven by tests/sd_xattr.py),
+ * xattr write failures, CreateRestrictedToken, labels, the ntdll token calls, argument corner cases */
+static void test_sdxattr(const char *dir)
 {
+    char path[MAX_PATH], me[128], def[256];
+    HANDLE tok; BYTE tu[256]; DWORD l;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && GetTokenInformation(tok, TokenUser, tu, sizeof tu, &l));
+    CloseHandle(tok);
+    strcpy(me, sid_str(((TOKEN_USER *)tu)->User.Sid));
+    /* a descriptor Wine stored */
+    sprintf(path, "%s\\good.txt", dir);
+    CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), "O:BAG:SYD:(A;;FA;;;SY)(D;;FW;;;WD)"));
+    /* malformed attributes are ignored (bug class: offsets that wrap in 32 bits, SIDs past their ACE) */
+    static const char *const bad[] = { "bad_wrap.txt", "bad_len.txt", "short.txt", "bad_version.txt", "bad_sid.txt", "bad_ace.txt", "bad_aclsize.txt", "bad_acecount.txt" };
+    sprintf(def, "O:%sD:NO_ACCESS_CONTROL", me);
+    for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
+        sprintf(path, "%s\\%s", dir, bad[i]);
+        const char *got = file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
+        if (strcmp(got, def)) printf("  %s: %s\n", bad[i], got);
+        CHECK(!strcmp(got, def));
+    }
+    /* what Titania writes: sd_xattr.py check reads it in Wine's layout */
+    sprintf(path, "%s\\written.txt", dir);
+    PSECURITY_DESCRIPTOR sd = sddl_sd("O:BAD:P(A;;FA;;;BU)");
+    CHECK(SetFileSecurityA(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, sd));
+    CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), "O:BAD:P(A;;FA;;;BU)"));
+    LocalFree(sd);
+}
+static void test_review_fixes(void)
+{
+    char dir[MAX_PATH], path[MAX_PATH];
+    PSECURITY_DESCRIPTOR sd; HANDLE f, proc, t;
+    GetTempPathA(MAX_PATH, dir);
+    /* a read-only file still takes a DACL (bug: ERROR_ACCESS_DENIED; READONLY does not stop WRITE_DAC) */
+    sprintf(path, "%stitania_ro_%lu.txt", dir, GetCurrentProcessId());
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(f != INVALID_HANDLE_VALUE); CloseHandle(f);
+    CHECK(SetFileAttributesA(path, FILE_ATTRIBUTE_READONLY));
+    sd = sddl_sd("D:(A;;FR;;;WD)");
+    CHECK(SetFileSecurityA(path, DACL_SECURITY_INFORMATION, sd));
+    CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:(A;;FR;;;WD)"));
+    CHECK(SetNamedSecurityInfoA(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+    CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:NO_ACCESS_CONTROL"));
+    LocalFree(sd);
+    /* ... and stays read-only */
+    CHECK(GetFileAttributesA(path) & FILE_ATTRIBUTE_READONLY);
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    /* the same through a handle opened for reading only */
+    f = CreateFileA(path, GENERIC_READ | WRITE_DAC, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); CHECK(f != INVALID_HANDLE_VALUE);
+    sd = sddl_sd("D:(A;;FX;;;WD)");
+    CHECK(SetKernelObjectSecurity(f, DACL_SECURITY_INFORMATION, sd));
+    CloseHandle(f); LocalFree(sd);
+    CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:(A;;FX;;;WD)"));
+    CHECK(GetFileAttributesA(path) & FILE_ATTRIBUTE_READONLY);
+    CHECK(SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL) && DeleteFileA(path));
+    /* a legal 30 KB DACL: more than the file system's xattr limit; the call succeeds (bug: ERROR_DISK_FULL)
+     * and an older descriptor is not reported as current */
+    sprintf(path, "%stitania_big_%lu.txt", dir, GetCurrentProcessId());
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(f != INVALID_HANDLE_VALUE); CloseHandle(f);
+    sd = sddl_sd("D:(A;;FR;;;WD)"); CHECK(SetFileSecurityA(path, DACL_SECURITY_INFORMATION, sd)); LocalFree(sd);
+    {
+        DWORD n = 830, size = sizeof(ACL) + n * (8 + 28);
+        PACL big = malloc(size); CHECK(InitializeAcl(big, size, ACL_REVISION));
+        for (DWORD i = 0; i < n; i++) {
+            char s[64]; PSID ps; sprintf(s, "S-1-5-21-1-2-3-%lu", 1000 + i);
+            ConvertStringSidToSidA(s, &ps); CHECK(AddAccessAllowedAce(big, ACL_REVISION, FILE_GENERIC_READ, ps)); LocalFree(ps);
+        }
+        SECURITY_DESCRIPTOR abs; InitializeSecurityDescriptor(&abs, 1); SetSecurityDescriptorDacl(&abs, TRUE, big, FALSE);
+        CHECK(SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &abs));
+        BYTE *buf = malloc(65536); DWORD need = 0;
+        CHECK(GetFileSecurityA(path, DACL_SECURITY_INFORMATION, buf, 65536, &need));
+        PACL got = NULL; BOOL pr, df; GetSecurityDescriptorDacl(buf, &pr, &got, &df);
+        CHECK(pr && (!got || got->AceCount == n));   /* kept whole, or not at all: never the old one ACE */
+        free(buf); free(big);
+    }
+    CHECK(DeleteFileA(path));
+
+    /* CreateRestrictedToken keeps the source's type and level (bug: always primary; identification failed) */
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
+    {
+        HANDLE src, r;
+        CHECK(CreateRestrictedToken(proc, 0, 0, NULL, 0, NULL, 0, NULL, &r) && tok_dword(r, TokenType) == TokenPrimary); CloseHandle(r);
+        CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &src));
+        CHECK(CreateRestrictedToken(src, 0, 0, NULL, 0, NULL, 0, NULL, &r) && tok_dword(r, TokenType) == TokenImpersonation &&
+              tok_dword(r, TokenImpersonationLevel) == SecurityImpersonation); CloseHandle(r); CloseHandle(src);
+        CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityIdentification, TokenImpersonation, &src));
+        CHECK(CreateRestrictedToken(src, 0, 0, NULL, 0, NULL, 0, NULL, &r) && tok_dword(r, TokenType) == TokenImpersonation &&
+              tok_dword(r, TokenImpersonationLevel) == SecurityIdentification); CloseHandle(r); CloseHandle(src);
+        SetLastError(0xdeadbeef); CHECK(!CreateRestrictedToken((HANDLE)0xdead0, 0, 0, NULL, 0, NULL, 0, NULL, &r) && GetLastError() == ERROR_INVALID_HANDLE);
+    }
+    /* LABEL_SECURITY_INFORMATION: a token's label is its integrity level; a file without one has none */
+    {
+        BYTE buf[256]; DWORD need = 0;
+        char uacv[8] = ""; BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", uacv, sizeof uacv) && strcmp(uacv, "0");
+        SetLastError(0xdeadbeef);
+        CHECK(!GetKernelObjectSecurity(proc, LABEL_SECURITY_INFORMATION, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need);
+        CHECK(GetKernelObjectSecurity(proc, LABEL_SECURITY_INFORMATION, buf, sizeof buf, &need));
+        CHECK(!strcmp(sd_str(buf, LABEL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION), uac ? "S:(ML;;NW;;;ME)" : "S:(ML;;NW;;;HI)"));
+        SECURITY_DESCRIPTOR_CONTROL ctl; DWORD rev; PSID o = (PSID)1; BOOL df;
+        CHECK(GetSecurityDescriptorControl(buf, &ctl, &rev) && ctl == (SE_SELF_RELATIVE | SE_SACL_PRESENT));
+        CHECK(GetSecurityDescriptorOwner(buf, &o, &df) && !o);
+        sprintf(path, "%stitania_lbl_%lu.txt", dir, GetCurrentProcessId());
+        f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(f != INVALID_HANDLE_VALUE); CloseHandle(f);
+        PACL sacl = (PACL)0xdeadbeef; PSECURITY_DESCRIPTOR psd = NULL;
+        CHECK(GetNamedSecurityInfoA(path, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, &sacl, &psd) == ERROR_SUCCESS && sacl == NULL);   /* bug: left unwritten */
+        LocalFree(psd);
+        if (!uac) {   /* a stored SACL with a label and an audit ACE: LABEL returns only the label */
+            CHECK(set_priv(L"SeSecurityPrivilege", TRUE));
+            sd = sddl_sd("S:(AU;FA;FW;;;WD)(ML;;NW;;;LW)");
+            CHECK(SetFileSecurityA(path, SACL_SECURITY_INFORMATION, sd)); LocalFree(sd);
+            set_priv(L"SeSecurityPrivilege", FALSE);
+            CHECK(!strcmp(file_sd_str(path, LABEL_SECURITY_INFORMATION), "S:(ML;;NW;;;LW)"));
+        }
+        CHECK(DeleteFileA(path));
+    }
+    /* the ntdll token calls (bug: unresolved, so 0 = success with nothing done) */
+    {
+        typedef LONG (WINAPI *setinfo_t)(HANDLE, int, void *, ULONG);
+        typedef LONG (WINAPI *dup_t)(HANDLE, ACCESS_MASK, void *, BOOLEAN, TOKEN_TYPE, HANDLE *);
+        typedef LONG (WINAPI *adj_t)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *);
+        typedef LONG (WINAPI *adjtok_t)(HANDLE, BOOLEAN, TOKEN_PRIVILEGES *, ULONG, TOKEN_PRIVILEGES *, ULONG *);
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        setinfo_t setinfo = (setinfo_t)GetProcAddress(nt, "NtSetInformationThread");
+        dup_t dup = (dup_t)GetProcAddress(nt, "NtDuplicateToken");
+        adj_t adj = (adj_t)GetProcAddress(nt, "RtlAdjustPrivilege");
+        adjtok_t adjtok = (adjtok_t)GetProcAddress(nt, "NtAdjustPrivilegesToken");
+        CHECK(setinfo && dup && adj && adjtok);
+        if (setinfo && dup && adj && adjtok) {
+        SECURITY_QUALITY_OF_SERVICE qos = { sizeof qos, SecurityDelegation, 0, FALSE };
+        OBJECT_ATTRIBUTES oa = { sizeof oa }; oa.SecurityQualityOfService = &qos;
+        HANDLE imp = NULL;
+        CHECK(dup(proc, TOKEN_ALL_ACCESS, &oa, FALSE, TokenImpersonation, &imp) == 0 && tok_dword(imp, TokenImpersonationLevel) == SecurityDelegation);
+        CHECK(dup((HANDLE)0xdead0, TOKEN_ALL_ACCESS, &oa, FALSE, TokenImpersonation, &t) == (LONG)0xC0000008);
+        qos.ImpersonationLevel = 9; CHECK(dup(proc, TOKEN_ALL_ACCESS, &oa, FALSE, TokenImpersonation, &t) == (LONG)0xC00000A5);
+        HANDLE prim = NULL; CHECK(dup(proc, TOKEN_ALL_ACCESS, NULL, FALSE, TokenPrimary, &prim) == 0 && tok_dword(prim, TokenType) == TokenPrimary);
+        /* ThreadImpersonationToken sets the thread's token (bug: accepted and dropped) */
+        CHECK(setinfo(GetCurrentThread(), 5 /* ThreadImpersonationToken */, &imp, sizeof imp) == 0);
+        CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && tok_dword(t, TokenImpersonationLevel) == SecurityDelegation); CloseHandle(t);
+        CHECK(setinfo(GetCurrentThread(), 5, &prim, sizeof prim) == (LONG)0xC00000A8);   /* STATUS_BAD_TOKEN_TYPE */
+        CHECK(setinfo(GetCurrentThread(), 5, &imp, 2) == (LONG)0xC0000004);
+        HANDLE none = NULL; CHECK(setinfo(GetCurrentThread(), 5, &none, sizeof none) == 0);
+        SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN);
+        /* RtlAdjustPrivilege: 19 = SeShutdownPrivilege (held by everyone), 3 = SeAssignPrimaryToken (by no one here) */
+        BOOLEAN was = 2;
+        CHECK(adj(19, FALSE, FALSE, &was) == 0);
+        CHECK(adj(19, TRUE, FALSE, &was) == 0 && was == FALSE);
+        CHECK(adj(19, TRUE, FALSE, &was) == 0 && was == TRUE);
+        CHECK(adj(3, TRUE, FALSE, &was) == (LONG)0xC0000061);
+        CHECK(adj(19, TRUE, TRUE, &was) == (LONG)0xC000007C);   /* the thread has no token */
+        TOKEN_PRIVILEGES tp = { 1 }; tp.Privileges[0].Luid.LowPart = 3; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        CHECK(adjtok(proc, FALSE, &tp, 0, NULL, NULL) == 0x106);   /* STATUS_NOT_ALL_ASSIGNED */
+        tp.Privileges[0].Luid.LowPart = 19;
+        CHECK(adjtok(proc, FALSE, &tp, 0, NULL, NULL) == 0);
+        CHECK(adjtok((HANDLE)0xdead0, FALSE, &tp, 0, NULL, NULL) == (LONG)0xC0000008);
+        CloseHandle(imp); CloseHandle(prim);
+        }
+    }
+    /* argument corner cases */
+    {
+        PSID bu = NULL; BOOL member = TRUE; ConvertStringSidToSidA("BU", &bu);
+        SetLastError(0xdeadbeef); CHECK(!CheckTokenMembership(proc, bu, &member) && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN && !member);
+        LocalFree(bu);
+        BYTE d[SECURITY_MAX_SID_SIZE]; DWORD dl = sizeof d; PSID u = NULL; HANDLE tk; BYTE tu[256]; DWORD l;
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tk); GetTokenInformation(tk, TokenUser, tu, sizeof tu, &l); CloseHandle(tk);
+        u = ((TOKEN_USER *)tu)->User.Sid;
+        SetLastError(0xdeadbeef); CHECK(!GetWindowsAccountDomainSid(u, NULL, &dl) && GetLastError() == ERROR_INVALID_PARAMETER && dl == 24);
+        dl = sizeof d; SetLastError(0xdeadbeef);
+        CHECK(!CreateWellKnownSid(WinInteractiveSid, NULL, NULL, &dl) && GetLastError() == ERROR_INVALID_PARAMETER);
+        (void)d;
+        /* SetEntriesInAcl: nothing gives a NULL ACL; bad trustee forms */
+        PACL out = (PACL)0xdeadbeef;
+        CHECK(SetEntriesInAclW(0, NULL, NULL, &out) == ERROR_SUCCESS && out == NULL);
+        out = (PACL)0xdeadbeef; CHECK(SetEntriesInAclA(0, NULL, NULL, &out) == ERROR_SUCCESS && out == NULL);
+        EXPLICIT_ACCESS_W ea; memset(&ea, 0, sizeof ea);
+        ea.grfAccessPermissions = KEY_WRITE; ea.grfAccessMode = SET_ACCESS; ea.grfInheritance = NO_INHERITANCE;
+        PSID wd = NULL; ConvertStringSidToSidA("WD", &wd);
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID; ea.Trustee.ptstrName = wd;
+        ea.Trustee.MultipleTrusteeOperation = 0xDEADBEEF; ea.Trustee.pMultipleTrustee = (PVOID)0xDEADBEEF;   /* ignored for a SID */
+        CHECK(SetEntriesInAclW(1, &ea, NULL, &out) == ERROR_SUCCESS && out && out->AceCount == 1); LocalFree(out);
+        ea.Trustee.pMultipleTrustee = NULL; ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_NAME; ea.Trustee.ptstrName = (WCHAR *)L"Everyone";
+        CHECK(SetEntriesInAclW(1, &ea, NULL, &out) == ERROR_SUCCESS && out && out->AceCount == 1); LocalFree(out);
+        out = (PACL)0xdeadbeef; ea.Trustee.TrusteeForm = TRUSTEE_BAD_FORM;
+        CHECK(SetEntriesInAclW(1, &ea, NULL, &out) == ERROR_INVALID_PARAMETER && out == NULL);
+        out = (PACL)0xdeadbeef; ea.Trustee.TrusteeForm = TRUSTEE_IS_NAME; ea.Trustee.MultipleTrusteeOperation = TRUSTEE_IS_IMPERSONATE;
+        CHECK(SetEntriesInAclW(1, &ea, NULL, &out) == ERROR_INVALID_PARAMETER && out == NULL);
+        LocalFree(wd);
+    }
+    CloseHandle(proc);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 2 && !strcmp(argv[1], "--sdxattr")) {   /* tests/sd_xattr.py prepared argv[2] */
+        test_sdxattr(argv[2]);
+        printf(fails ? "SDXATTR FAILED (%d)\n" : "SDXATTR OK\n", fails);
+        return fails != 0;
+    }
     /* ---- token ---- */
     HANDLE tok; DWORD len;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok));
@@ -1225,6 +1422,7 @@ int main(void)
     test_etw();
     test_object_security();
     test_impersonation();
+    test_review_fixes();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
