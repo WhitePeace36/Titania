@@ -1732,8 +1732,11 @@ public:
     Device *dev = nullptr;
     bool ds8;
     explicit DSound(bool v8) : ds8(v8) {}
+    void *mta_cookie = nullptr;
     ~DSound()
     {
+        typedef HRESULT (WINAPI *dec_t)(void *);
+        if (mta_cookie) if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(mta_cookie);
         if (!dev) return;
         dev->shutdown();
         pthread_mutex_lock(&dev->lock);
@@ -1796,6 +1799,10 @@ HRESULT WINAPI DSound::Initialize(const GUID *guid)
     mm->Release();
     if (hr != DS_OK_) { d->shutdown(); d->release(); return hr; }
     dev = d;
+    /* an initialized DirectSound object keeps the multithreaded apartment alive, so uninitialized
+     * threads are in the implicit MTA meanwhile (Windows; Wine's dsound.c apartment checks) */
+    typedef HRESULT (WINAPI *inc_t)(void **);
+    if (auto inc = (inc_t)tt_builtin_lookup("ole32", "CoIncrementMTAUsage")) inc(&mta_cookie);
     return DS_OK_;
 }
 

@@ -149,6 +149,22 @@ static void test_enumerate(void)
 /* dsound.dll's DllGetClassObject: NULL out is DSERR_INVALIDPARAM, a class it does not serve
  * CLASS_E_CLASSNOTAVAILABLE with the pointer cleared (Wine's propset.c; bug: REGDB_E_CLASSNOTREG and a
  * stale pointer, which crashed callers that check only for CLASS_E_CLASSNOTAVAILABLE) */
+/* a DirectSound object keeps the MTA alive: a thread that never initialized COM is in the implicit
+ * MTA meanwhile (Wine's Windows-verified dsound.c; bug: CO_E_NOTINITIALIZED) */
+static APTTYPE apt_type; static APTTYPEQUALIFIER apt_qual; static HRESULT apt_hr;
+static DWORD WINAPI apt_thread(void *p) { (void)p; apt_hr = CoGetApartmentType(&apt_type, &apt_qual); return 0; }
+static void check_apt(void) { HANDLE t = CreateThread(NULL, 0, apt_thread, NULL, 0, NULL); WaitForSingleObject(t, 5000); CloseHandle(t); }
+static void test_implicit_mta(void)
+{
+    IDirectSound8 *ds = NULL;
+    check_apt();
+    int before = apt_hr == S_OK;   /* the test's main thread may hold an MTA itself */
+    CHECK_HR(DirectSoundCreate8(NULL, &ds, NULL), DS_OK);
+    check_apt();
+    CHECK(!before && apt_hr == S_OK && apt_type == APTTYPE_MTA && apt_qual == APTTYPEQUALIFIER_IMPLICIT_MTA);
+    if (ds) IDirectSound8_Release(ds);
+}
+
 static void test_dllgetclassobject(void)
 {
     HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) = (void *)GetProcAddress(GetModuleHandleA("dsound.dll"), "DllGetClassObject");
@@ -1690,9 +1706,11 @@ int main(void)
 {
     char envbuf[8];
     devices_mode = GetEnvironmentVariableA("TITANIA_TEST_DEVICES", envbuf, sizeof envbuf) > 0;
+    test_implicit_mta();   /* before this thread joins the MTA */
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     hwnd = GetDesktopWindow();
     test_enumerate();
+
     test_dllgetclassobject();
     test_create();
     IDirectSound8 *ds = NULL;
