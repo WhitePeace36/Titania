@@ -648,7 +648,16 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     const IMAGE_FILE_HEADER *fh = (const IMAGE_FILE_HEADER *)(ntp + 4);
     const OPT32 *oh = (const OPT32 *)(ntp + 24);
     if (fh->SizeOfOptionalHeader < sizeof(OPT32) || oh->NumberOfRvaAndSizes < 15) return NULL;
-    const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)((const uint8_t *)oh + fh->SizeOfOptionalHeader);
+    /* the checks map_pe makes: headers and every section inside the image, the section table inside the file */
+    size_t sec_off = (size_t)dos->e_lfanew + 24 + fh->SizeOfOptionalHeader;
+    if (!oh->SizeOfImage || oh->SizeOfHeaders > oh->SizeOfImage || oh->SizeOfHeaders > fsize || sec_off + (size_t)fh->NumberOfSections * 40 > fsize)
+        return NULL;
+    const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(file + sec_off);
+    for (int i = 0; i < fh->NumberOfSections; i++)
+        if ((size_t)sec[i].VirtualAddress + (sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData) > oh->SizeOfImage) {
+            tt_log("%s: section %d lies outside the image\n", path, i);
+            return NULL;
+        }
     auto rva_to_file = [&](DWORD rva) -> const uint8_t * {
         for (int i = 0; i < fh->NumberOfSections; i++)
             if (rva >= sec[i].VirtualAddress && rva < sec[i].VirtualAddress + (sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData)) {

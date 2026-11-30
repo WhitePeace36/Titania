@@ -199,6 +199,63 @@ int main(void)
         DeleteFileA(bad);
     }
 
+#ifdef _WIN64
+    /* an IL-only (AnyCPU .NET) PE32 DLL loads into a 64-bit process with PE32+ headers in memory.
+     * bug: its headers were not validated as other images' are: a section table past the end of the
+     * file, SizeOfImage 0, headers larger than the image or a section outside it crashed the loader
+     * (reads past the file mapping, copies past the image) instead of failing with ERROR_BAD_EXE_FORMAT */
+    {
+        static const struct { const char *name; WORD nsec; DWORD size_image, size_headers, sec_va; BOOL ok; } il[] = {
+            { "il_good.dll", 1, 0x2000, 0x200, 0x1000, TRUE },
+            { "il_bad_sections.dll", 0xFFFF, 0x400000, 0x300000, 0x1000, FALSE },
+            { "il_bad_noimage.dll", 1, 0, 0x200, 0x1000, FALSE },
+            { "il_bad_headers.dll", 1, 0x2000, 0x3000, 0x1000, FALSE },
+            { "il_bad_secva.dll", 2, 0x2000, 0x200, 0x40000000, FALSE },
+        };
+        for (int t = 0; t < (int)(sizeof il / sizeof il[0]); t++) {
+            BYTE img[0x400] = { 0 };
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)img;
+            dos->e_magic = IMAGE_DOS_SIGNATURE; dos->e_lfanew = 0x80;
+            memcpy(img + 0x80, "PE\0\0", 4);
+            IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER *)(img + 0x84);
+            fh->Machine = IMAGE_FILE_MACHINE_I386; fh->NumberOfSections = il[t].nsec;
+            fh->SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER32); fh->Characteristics = 0x2102;   /* DLL, 32BIT_MACHINE, EXECUTABLE */
+            IMAGE_OPTIONAL_HEADER32 *oh = (IMAGE_OPTIONAL_HEADER32 *)(fh + 1);
+            oh->Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC; oh->ImageBase = 0x10000000; oh->SectionAlignment = 0x1000; oh->FileAlignment = 0x200;
+            oh->MajorSubsystemVersion = 4; oh->Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
+            oh->SizeOfImage = il[t].size_image; oh->SizeOfHeaders = il[t].size_headers; oh->NumberOfRvaAndSizes = 16;
+            oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress = 0x1000;
+            oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].Size = 72;
+            IMAGE_SECTION_HEADER *s = (IMAGE_SECTION_HEADER *)(oh + 1);
+            for (int i = 0; i < (il[t].nsec < 2 ? il[t].nsec : 2); i++) {
+                memcpy(s[i].Name, i ? ".rsrc" : ".text", 5);
+                s[i].Misc.VirtualSize = 0x100; s[i].VirtualAddress = i ? il[t].sec_va : 0x1000;
+                s[i].SizeOfRawData = 0x200; s[i].PointerToRawData = 0x200; s[i].Characteristics = 0x60000020;
+            }
+            *(DWORD *)(img + 0x200) = 72; *(WORD *)(img + 0x204) = 2; *(WORD *)(img + 0x206) = 5;
+            *(DWORD *)(img + 0x210) = 1;   /* COMIMAGE_FLAGS_ILONLY */
+            char exe[MAX_PATH];
+            GetModuleFileNameA(NULL, exe, sizeof exe);
+            strcpy(strrchr(exe, '\\') + 1, il[t].name);
+            HANDLE f = CreateFileA(exe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            DWORD n = 0;
+            CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, img, sizeof img, &n, NULL) && n == sizeof img);
+            CloseHandle(f);
+            SetLastError(0xdeadbeef);
+            HMODULE hm = LoadLibraryA(il[t].name);
+            if (il[t].ok) {
+                IMAGE_NT_HEADERS64 *nt = hm ? (IMAGE_NT_HEADERS64 *)((BYTE *)hm + ((IMAGE_DOS_HEADER *)hm)->e_lfanew) : NULL;
+                CHECK(nt && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+                CHECK(hm && FreeLibrary(hm));
+            } else {
+                if (hm || GetLastError() != ERROR_BAD_EXE_FORMAT) printf("%s: %p %lu\n", il[t].name, (void *)hm, GetLastError());
+                CHECK(hm == NULL && GetLastError() == ERROR_BAD_EXE_FORMAT);
+            }
+            DeleteFileA(exe);
+        }
+    }
+#endif
+
     /* failures */
     SetLastError(0);
     CHECK(!FreeLibrary((HMODULE)(ULONG_PTR)0x12340000) && GetLastError() == ERROR_MOD_NOT_FOUND);
