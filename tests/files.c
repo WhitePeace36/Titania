@@ -504,6 +504,54 @@ static void test_rename(void)
     SCHECK(!MoveFileA("ren_missing.bin", "ren_x.bin") && GetLastError() == ERROR_FILE_NOT_FOUND);
 }
 
+/* CopyFile(Ex): share modes of other opens apply, the copy keeps the last-write time and the
+ * read-only attribute, the progress routine sees the chunks and can cancel (bug: a raw copy that
+ * ignored sharing, attributes and the progress routine) */
+static int progress_calls; static DWORD progress_answer;
+static DWORD WINAPI copy_progress(LARGE_INTEGER total, LARGE_INTEGER done, LARGE_INTEGER ss, LARGE_INTEGER sd, DWORD stream, DWORD reason, HANDLE a, HANDLE b, void *data)
+{
+    (void)ss; (void)sd; (void)stream; (void)a; (void)b;
+    if (data != (void *)0x1234) return PROGRESS_CANCEL;
+    progress_calls++;
+    if (reason == CALLBACK_CHUNK_FINISHED && done.QuadPart != total.QuadPart) return PROGRESS_CANCEL;
+    return progress_answer;
+}
+static void test_copy_file(void)
+{
+    make_file("cp_src.bin");
+    FILETIME old = { 0x12345000, 0x01d00000 };
+    HANDLE h = CreateFileA("cp_src.bin", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SetFileTime(h, NULL, NULL, &old);
+    SetLastError(0);
+    SCHECK(!CopyFileA("cp_src.bin", "cp_dst.bin", FALSE) && GetLastError() == ERROR_SHARING_VIOLATION && gone("cp_dst.bin"));   /* open for writing, not sharing read */
+    CloseHandle(h);
+    SetLastError(0);
+    SCHECK(!CopyFileA("cp_src.bin", "cp_src.bin", FALSE) && GetLastError() == ERROR_SHARING_VIOLATION);
+    SetFileAttributesA("cp_src.bin", FILE_ATTRIBUTE_READONLY);
+    SCHECK(CopyFileA("cp_src.bin", "cp_dst.bin", TRUE));
+    SCHECK(GetFileAttributesA("cp_dst.bin") & FILE_ATTRIBUTE_READONLY);
+    WIN32_FILE_ATTRIBUTE_DATA ad;
+    SCHECK(GetFileAttributesExA("cp_dst.bin", GetFileExInfoStandard, &ad) && ad.ftLastWriteTime.dwHighDateTime == old.dwHighDateTime && ad.nFileSizeLow == 4);
+    SetLastError(0);
+    SCHECK(!CopyFileA("cp_src.bin", "cp_dst.bin", TRUE) && GetLastError() == ERROR_FILE_EXISTS);
+    SetLastError(0);
+    SCHECK(!CopyFileA("cp_src.bin", "cp_dst.bin", FALSE) && GetLastError() == ERROR_ACCESS_DENIED);   /* a read-only target */
+    SetFileAttributesA("cp_dst.bin", FILE_ATTRIBUTE_NORMAL); DeleteFileA("cp_dst.bin");
+    SetFileAttributesA("cp_src.bin", FILE_ATTRIBUTE_NORMAL);
+    /* the progress routine: stream switch, then the chunk; PROGRESS_CANCEL removes the copy */
+    progress_calls = 0; progress_answer = PROGRESS_CONTINUE;
+    SCHECK(CopyFileExA("cp_src.bin", "cp_dst.bin", copy_progress, (void *)0x1234, NULL, 0) && progress_calls == 2 && exists("cp_dst.bin"));
+    progress_calls = 0; progress_answer = PROGRESS_CANCEL;
+    SetLastError(0);
+    SCHECK(!CopyFileExW(L"cp_src.bin", L"cp_dst2.bin", copy_progress, (void *)0x1234, NULL, 0) && GetLastError() == ERROR_REQUEST_ABORTED && gone("cp_dst2.bin"));
+    BOOL cancel = TRUE;
+    SetLastError(0);
+    SCHECK(!CopyFileExW(L"cp_src.bin", L"cp_dst2.bin", NULL, NULL, &cancel, 0) && GetLastError() == ERROR_REQUEST_ABORTED && gone("cp_dst2.bin"));
+    SetLastError(0);
+    SCHECK(!CopyFileA("cp_missing.bin", "cp_dst2.bin", FALSE) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    DeleteFileA("cp_src.bin"); DeleteFileA("cp_dst.bin");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strncmp(argv[1], "share-", 6)) return share_child(argc, argv);
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
@@ -584,6 +632,7 @@ int main(int argc, char **argv) {
     test_delete_on_close();
     test_disposition();
     test_rename();
+    test_copy_file();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;

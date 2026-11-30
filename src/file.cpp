@@ -38,6 +38,7 @@
 #define INVALID_FILE_ATTRIBUTES 0xFFFFFFFFu
 
 typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
+typedef union { struct { DWORD LowPart; LONG HighPart; }; LONGLONG QuadPart; } LARGE_INTEGER_;
 
 static HANDLE std_handles[3];
 
@@ -885,23 +886,89 @@ static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWST
     free(a); free(b); free(c);
     return r;
 }
-static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail)
+/* CopyFile(Ex): the source opened for reading sharing everything, the target for writing sharing
+ * read and write (so share modes of other opens apply: ERROR_SHARING_VIOLATION), the same file
+ * twice is ERROR_SHARING_VIOLATION. The copy keeps the last-write time and the attributes (a
+ * read-only source makes a read-only copy). CopyFileEx calls the progress routine per chunk:
+ * PROGRESS_CANCEL deletes the target, PROGRESS_STOP keeps it, both fail with ERROR_REQUEST_ABORTED,
+ * PROGRESS_QUIET stops the calls; *cancel set to TRUE cancels. */
+typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ done, LARGE_INTEGER_ stream_size, LARGE_INTEGER_ stream_done,
+                                        DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
+static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t progress, void *data, BOOL *cancel)
 {
-    char *ua = tt_win_to_unix(a), *ub = tt_win_to_unix(b);
-    int in = open(ua, O_RDONLY | O_CLOEXEC), out = -1; BOOL ok = FALSE;
-    if (in >= 0) out = open(ub, O_WRONLY | O_CREAT | O_CLOEXEC | (fail ? O_EXCL : O_TRUNC), 0644);
-    if (in >= 0 && out >= 0) {
-        char buf[65536]; ssize_t n; ok = TRUE;
-        while ((n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, n) != n) { ok = FALSE; break; }
-    } else tt_set_last_error(errno == EEXIST ? ERROR_FILE_EXISTS : tt_errno_to_win(errno));
-    if (in >= 0) close(in);
-    if (out >= 0) close(out);
-    if (ok) tt_shortcuts_changed_unix(ub);
-    free(ua); free(ub);
-    return ok;
+    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
+    if (h1 == INVALID_HANDLE_VALUE) return FALSE;
+    tt::Ref s = tt::handle(h1, TT_OBJ_FILE);
+    struct stat ss;
+    if (!s || s->u.file.fd < 0 || fstat(s->u.file.fd, &ss) || S_ISDIR(ss.st_mode)) { tt_handle_close(h1); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    char *ub = tt_win_to_unix(b);
+    struct stat ds;
+    bool same = ub && !stat(ub, &ds) && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
+    free(ub);
+    if (same) { tt_handle_close(h1); tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
+    HANDLE h2 = create_file(b, GENERIC_WRITE, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
+    if (h2 == INVALID_HANDLE_VALUE) { DWORD e = tt_get_last_error(); tt_handle_close(h1); tt_set_last_error(e); return FALSE; }
+    tt::Ref d = tt::handle(h2, TT_OBJ_FILE);
+    int in = s->u.file.fd, out = d->u.file.fd;
+    DWORD err = 0;
+    uint64_t total = (uint64_t)ss.st_size, done = 0;
+    auto report = [&](DWORD reason) -> bool {
+        if (cancel && *(volatile BOOL *)cancel) { err = 1235 /* ERROR_REQUEST_ABORTED */; return false; }
+        if (!progress) return true;
+        LARGE_INTEGER_ t, n; t.QuadPart = (LONGLONG)total; n.QuadPart = (LONGLONG)done;
+        DWORD r = progress(t, n, t, n, 1, reason, h1, h2, data);
+        if (r == 3 /* PROGRESS_QUIET */) progress = nullptr;
+        else if (r == 1 /* PROGRESS_CANCEL */ || r == 2 /* PROGRESS_STOP */) { err = r == 1 ? 1235 : 1235 | 0x80000000u; return false; }
+        return true;
+    };
+    lseek(in, 0, SEEK_SET);
+    if (report(1 /* CALLBACK_STREAM_SWITCH */)) {
+        char *buf = (char *)malloc(1 << 20);
+        for (;;) {
+            ssize_t n;
+            do n = read(in, buf, 1 << 20); while (n < 0 && errno == EINTR);
+            if (n < 0) { err = tt_errno_to_win(errno); break; }
+            if (!n) break;
+            for (ssize_t off = 0; off < n; ) {
+                ssize_t w = write(out, buf + off, (size_t)(n - off));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { err = w < 0 ? tt_errno_to_win(errno) : 112 /* ERROR_DISK_FULL */; break; }
+                off += w;
+            }
+            if (err) break;
+            done += (uint64_t)n;
+            if (!report(0 /* CALLBACK_CHUNK_FINISHED */)) break;
+        }
+        free(buf);
+    }
+    bool keep = !err || err == (1235 | 0x80000000u);
+    err &= 0x7FFFFFFF;
+    if (keep) {   /* the source's last-write time and attributes */
+        struct timespec ts[2] = { ss.st_atim, ss.st_mtim };
+        futimens(out, ts);
+        char v[32]; ssize_t xl = fgetxattr(in, "user.DOSATTRIB", v, sizeof v);
+        if (xl > 0) fsetxattr(out, "user.DOSATTRIB", v, (size_t)xl, 0);
+        if (!(ss.st_mode & S_IWUSR)) fchmod(out, ss.st_mode & 0555 & 07777);
+    } else d->u.file.delete_on_close = true;   /* PROGRESS_CANCEL / failure: the partial copy goes */
+    tt_handle_close(h1); tt_handle_close(h2);
+    if (err) { tt_set_last_error(err); return FALSE; }
+    char *u = tt_win_to_unix(b); tt_shortcuts_changed_unix(u); free(u);
+    tt_set_last_error(0);
+    return TRUE;
 }
-static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = tt_CopyFileA(x, y, f); free(x); free(y); return r; }
-static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, void *p, void *d, BOOL *c, DWORD f) { (void)p; (void)d; (void)c; return tt_CopyFileW(a, b, (f & 1) != 0); }
+static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, nullptr, nullptr, nullptr); }
+static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, nullptr, nullptr, nullptr); }
+static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { tt::U8 x(a), y(b); return copy_file(x, y, f, p, d, c); }
+static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { return copy_file(a, b, f, p, d, c); }
+/* CopyFile2: CopyFileEx with an HRESULT; the COPYFILE2 progress callback is not called (no chunks reported) */
+typedef struct { DWORD dwSize, dwCopyFlags; BOOL *pfCancel; void *pProgressRoutine, *pvCallbackContext; } COPYFILE2_EXTENDED_PARAMETERS_;
+static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMETERS_ *ep)
+{
+    tt::U8 x(a), y(b);
+    if (copy_file(x, y, ep ? ep->dwCopyFlags : 0, nullptr, nullptr, ep ? ep->pfCancel : nullptr)) return 0;
+    return (LONG)(0x80070000u | (tt_get_last_error() & 0xFFFF));   /* HRESULT_FROM_WIN32 */
+}
 
 /* ------------------------------------------------------------------ directories */
 
@@ -1268,7 +1335,7 @@ TT_EXPORTS("kernel32", file,
     TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(RemoveDirectoryA), TT_X(RemoveDirectoryW), TT_X(CreateDirectoryA), TT_X(CreateDirectoryW),
     TT_X(CreateDirectoryExW), TT_X(GetFileAttributesA), TT_X(GetFileAttributesW), TT_X(SetFileAttributesA), TT_X(SetFileAttributesW),
     TT_X(GetFileAttributesExA), TT_X(GetFileAttributesExW), TT_X(MoveFileExA), TT_X(MoveFileExW), TT_X(MoveFileA), TT_X(MoveFileW),
-    TT_X(ReplaceFileA), TT_X(ReplaceFileW), TT_X(CopyFileA), TT_X(CopyFileW), TT_X(CopyFileExW),
+    TT_X(ReplaceFileA), TT_X(ReplaceFileW), TT_X(CopyFileA), TT_X(CopyFileW), TT_X(CopyFileExW), TT_X(CopyFileExA), TT_X(CopyFile2),
     TT_X(GetCurrentDirectoryA), TT_X(GetCurrentDirectoryW), TT_X(SetCurrentDirectoryA), TT_X(SetCurrentDirectoryW),
     TT_X(GetTempPathA), TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW),
     TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW), TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW),
