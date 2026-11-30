@@ -2243,12 +2243,6 @@ static WINAPI int tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW_
     info->dwProviderReserved = v;
     return 0;
 }
-/* no name-space providers: NLA queries and service registration fail like on a machine without them */
-static WINAPI int tt_WSALookupServiceBeginW(void *q, DWORD flags, HANDLE *h) { (void)q; (void)flags; if (h) *h = nullptr; set_wsa(10108 /* WSASERVICE_NOT_FOUND */); return SOCKET_ERROR; }
-static WINAPI int tt_WSALookupServiceNextW(HANDLE h, DWORD flags, DWORD *len, void *res) { (void)h; (void)flags; (void)len; (void)res; set_wsa(10110 /* WSA_E_NO_MORE */); return SOCKET_ERROR; }
-static WINAPI int tt_WSALookupServiceEnd(HANDLE h) { (void)h; return 0; }
-static WINAPI int tt_WSAEnumNameSpaceProvidersW(DWORD *len, void *buf) { (void)buf; if (len) *len = 0; return 0; }
-static WINAPI int tt_WSASetServiceW(void *q, int op, DWORD flags) { (void)q; (void)op; (void)flags; set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
 
 /* ------------------------------------------------------------------ name resolution */
 
@@ -2921,10 +2915,6 @@ static WINAPI int tt_WSADuplicateSocketA(SOCKET h, DWORD pid, char *info)
     protocol_w_to_a(&w, info);
     return 0;
 }
-static WINAPI int tt_WSALookupServiceBeginA(void *q, DWORD flags, HANDLE *h) { return tt_WSALookupServiceBeginW(q, flags, h); }
-static WINAPI int tt_WSALookupServiceNextA(HANDLE h, DWORD flags, DWORD *len, void *res) { return tt_WSALookupServiceNextW(h, flags, len, res); }
-static WINAPI int tt_WSAEnumNameSpaceProvidersA(DWORD *len, void *buf) { return tt_WSAEnumNameSpaceProvidersW(len, buf); }
-static WINAPI int tt_WSASetServiceA(void *q, int op, DWORD flags) { return tt_WSASetServiceW(q, op, flags); }
 
 /* TCP and UDP carry no disconnect data: these are shutdown() */
 static WINAPI int tt_WSASendDisconnect(SOCKET h, WSABUF *data) { (void)data; sref r; if (!r.get(h)) return SOCKET_ERROR; return shutdown(r.fd, SHUT_WR) ? fail() : 0; }
@@ -3150,7 +3140,7 @@ static WINAPI int tt_GetAddressByNameW(DWORD ns, WS_GUID *type, WCHAR *name, int
     tt::U8 n(name ? name : (const WCHAR *)u"");
     return address_by_name(ns, type, name ? n.c_str() : nullptr, protos, res, async, buf, len, alias ? alias : nullptr, nullptr, alen);
 }
-/* no name-space providers to register with or query (as WSASetService/WSALookupService) */
+/* no services are registered (WSASetService has nowhere to store them) */
 static WINAPI int tt_GetServiceA(DWORD ns, WS_GUID *g, char *name, DWORD props, void *buf, DWORD *len, void *async)
 { (void)ns; (void)g; (void)name; (void)props; (void)buf; (void)len; (void)async; set_wsa(ERROR_SERVICE_NOT_FOUND_); return SOCKET_ERROR; }
 static WINAPI int tt_GetServiceW(DWORD ns, WS_GUID *g, WCHAR *name, DWORD props, void *buf, DWORD *len, void *async)
@@ -3160,6 +3150,393 @@ static WINAPI int tt_SetServiceA(DWORD ns, DWORD op, DWORD flags, void *info, vo
 static WINAPI int tt_SetServiceW(DWORD ns, DWORD op, DWORD flags, void *info, void *async, DWORD *status)
 { (void)ns; (void)op; (void)flags; (void)info; (void)async; if (status) *status = 0; set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
 static WINAPI int tt_NPLoadNameSpaces(DWORD *ver, LONG *buf, DWORD *len) { (void)ver; (void)buf; (void)len; return 0; }   /* no name spaces */
+/* ------------------------------------------------------------------ name-space providers (RNR)
+ *
+ * Two providers, as on Windows: the DNS one ("Tcpip", NS_DNS) resolves host names
+ * (SVCID_HOSTNAME, SVCID_INET_HOSTADDRBYNAME, SVCID_INET_HOSTADDRBYINETSTRING) and Network
+ * Location Awareness (NS_NLA) lists the networks the machine is connected to, one per interface
+ * with an address, with NLA_INTERFACE and NLA_CONNECTIVITY blobs. Results are WSAQUERYSETs
+ * laid out in the caller's buffer. */
+#define WSASERVICE_NOT_FOUND 10108
+#define WSA_E_NO_MORE 10110
+#define WSA_INVALID_HANDLE 6
+#define NS_ALL 0
+#define NS_DNS 12
+#define NS_NLA 15
+#define LUP_RETURN_NAME 0x0010
+#define LUP_RETURN_TYPE 0x0020
+#define LUP_RETURN_COMMENT 0x0080
+#define LUP_RETURN_ADDR 0x0100
+#define LUP_RETURN_BLOB 0x0200
+#define LUP_FLUSHPREVIOUS 0x1000
+static const WS_GUID svcid_hostname = { 0x0002a800, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+static const WS_GUID svcid_inet_hostaddrbyinetstring = { 0x0002a801, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+static const WS_GUID svcid_inet_hostaddrbyname = { 0x0002a803, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+static const WS_GUID nla_service_class = { 0x0037e515, 0xb5c9, 0x4a43, { 0xba, 0xda, 0x8b, 0x48, 0xa8, 0x7a, 0xd2, 0x39 } };
+static const WS_GUID ns_dns_provider = { 0x22059d40, 0x7e9e, 0x11cf, { 0xae, 0x5a, 0x00, 0xaa, 0x00, 0xa7, 0x11, 0x2b } };
+static const WS_GUID ns_nla_provider = { 0x6642243a, 0x3ba8, 0x4aa6, { 0xba, 0xa5, 0x2e, 0x0b, 0xd7, 0x1f, 0xdd, 0x83 } };
+static bool guid_eq(const WS_GUID *a, const WS_GUID &b) { return a && !memcmp(a, &b, sizeof b); }
+
+typedef struct { DWORD dwSize; void *lpszServiceInstanceName; WS_GUID *lpServiceClassId; void *lpVersion; void *lpszComment; DWORD dwNameSpace;
+                 WS_GUID *lpNSProviderId; void *lpszContext; DWORD dwNumberOfProtocols; void *lpafpProtocols; void *lpszQueryString;
+                 DWORD dwNumberOfCsAddrs; WS_CSADDR_INFO *lpcsaBuffer; DWORD dwOutputFlags; struct WS_BLOB *lpBlob; } WS_QUERYSET;
+TT_ASSERT64(sizeof(WS_QUERYSET) == 120, "WSAQUERYSET layout");
+struct WS_BLOB { ULONG cbSize; BYTE *pBlobData; };
+namespace {
+struct rnr_result { std::string name; WS_GUID cls; DWORD ns; std::vector<sockaddr_storage> addrs; std::vector<char> blob; };
+struct rnr_lookup { uint32_t magic = 0x524e5221; DWORD flags = 0; std::vector<rnr_result> results; size_t next = 0; };
+std::vector<rnr_lookup *> rnr_live;
+pthread_mutex_t rnr_lock = PTHREAD_MUTEX_INITIALIZER;
+}
+/* hostent with offsets from its start instead of pointers (what the DNS provider puts in lpBlob) */
+static std::vector<char> hostent_blob(const std::string &name, const std::vector<sockaddr_storage> &addrs)
+{
+    std::vector<std::string> v4;
+    for (auto &a : addrs) if (a.ss_family == AF_INET) v4.push_back(std::string((const char *)&((const sockaddr_in *)&a)->sin_addr, 4));
+    size_t hdr = sizeof(ws_hostent), al = hdr, ad = al + sizeof(char *), data = ad + (v4.size() + 1) * sizeof(char *);
+    std::vector<char> b(data + v4.size() * 4 + name.size() + 1, 0);
+    ws_hostent *h = (ws_hostent *)b.data();
+    h->h_addrtype = AF_INET; h->h_length = 4;
+    h->h_aliases = (char **)al; h->h_addr_list = (char **)ad;
+    for (size_t i = 0; i < v4.size(); i++) { ((uintptr_t *)(b.data() + ad))[i] = data + i * 4; memcpy(b.data() + data + i * 4, v4[i].data(), 4); }
+    size_t no = data + v4.size() * 4;
+    memcpy(b.data() + no, name.c_str(), name.size() + 1);
+    h->h_name = (char *)no;
+    return b;
+}
+static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags, HANDLE *out)
+{
+    if (!q || !out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (q->dwSize < sizeof(WS_QUERYSET)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    DWORD ns = q->dwNameSpace;
+    rnr_lookup *l = new rnr_lookup();
+    l->flags = flags;
+    const WS_GUID *cls = q->lpServiceClassId ? q->lpServiceClassId : &nla_service_class;   /* no class: the network list (Windows) */
+    if (guid_eq(cls, nla_service_class) && (ns == NS_ALL || ns == NS_NLA)) {
+        ifaddrs *ifs = nullptr;
+        if (!getifaddrs(&ifs)) {
+            std::vector<std::string> seen;
+            for (ifaddrs *i = ifs; i; i = i->ifa_next) {
+                if (!i->ifa_addr || (i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_UP) || (i->ifa_addr->sa_family != AF_INET && i->ifa_addr->sa_family != AF_INET6)) continue;
+                bool dup = false; for (auto &s : seen) if (s == i->ifa_name) dup = true;
+                if (dup) continue;
+                seen.push_back(i->ifa_name);
+                rnr_result r; r.name = i->ifa_name; r.cls = nla_service_class; r.ns = NS_NLA;
+                /* NLA_BLOB: { header { type, dwSize, nextOffset }, data } -- NLA_INTERFACE then NLA_CONNECTIVITY */
+                std::string an = i->ifa_name;
+                size_t s1 = 12 + 8 + an.size() + 1; s1 = (s1 + 7) & ~(size_t)7;
+                size_t s2 = 12 + 8;
+                r.blob.assign(s1 + s2, 0);
+                DWORD *h1 = (DWORD *)r.blob.data();
+                h1[0] = 1 /* NLA_INTERFACE */; h1[1] = (DWORD)s1; h1[2] = (DWORD)s1;
+                h1[3] = 6 /* dwType: ethernet */; h1[4] = 1000000; /* dwSpeed, kbit */
+                memcpy(r.blob.data() + 20, an.c_str(), an.size() + 1);
+                DWORD *h2 = (DWORD *)(r.blob.data() + s1);
+                h2[0] = 4 /* NLA_CONNECTIVITY */; h2[1] = (DWORD)s2; h2[2] = 0;
+                h2[3] = 2 /* NLA_NETWORK_UNMANAGED */; h2[4] = 0 /* NLA_INTERNET_UNKNOWN */;
+                l->results.push_back(r);
+            }
+            freeifaddrs(ifs);
+        }
+    } else if ((guid_eq(cls, svcid_hostname) || guid_eq(cls, svcid_inet_hostaddrbyname) || guid_eq(cls, svcid_inet_hostaddrbyinetstring)) && (ns == NS_ALL || ns == NS_DNS)) {
+        char host[256] = "";
+        std::string name = inst;
+        if (name.empty()) { gethostname(host, sizeof host); name = host; }
+        addrinfo h = {}, *res = nullptr;
+        h.ai_family = AF_UNSPEC; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
+        if (guid_eq(cls, svcid_inet_hostaddrbyinetstring)) h.ai_flags |= AI_NUMERICHOST;
+        int g = getaddrinfo(name.c_str(), nullptr, &h, &res);
+        if (g) { delete l; set_wsa(g == EAI_NONAME ? WSAHOST_NOT_FOUND : eai_to_wsa(g)); return SOCKET_ERROR; }
+        rnr_result r; r.cls = *cls; r.ns = NS_DNS;
+        r.name = res->ai_canonname ? res->ai_canonname : name;
+        for (int pass = 0; pass < 2; pass++)
+            for (addrinfo *a = res; a; a = a->ai_next) {
+                if ((a->ai_family == AF_INET) != !pass || (a->ai_family != AF_INET && a->ai_family != AF_INET6)) continue;
+                sockaddr_storage ss = {}; memcpy(&ss, a->ai_addr, a->ai_addrlen);
+                bool dup = false; for (auto &x : r.addrs) if (!memcmp(&x, &ss, sizeof ss)) dup = true;
+                if (!dup) r.addrs.push_back(ss);
+            }
+        freeaddrinfo(res);
+        r.blob = hostent_blob(r.name, r.addrs);
+        l->results.push_back(r);
+    } else { delete l; set_wsa(WSASERVICE_NOT_FOUND); return SOCKET_ERROR; }
+    { tt::ScopedLock lk(rnr_lock); rnr_live.push_back(l); }
+    *out = (HANDLE)l;
+    return 0;
+}
+static rnr_lookup *rnr_get(HANDLE h)
+{
+    for (rnr_lookup *l : rnr_live) if ((HANDLE)l == h) return l;
+    return nullptr;
+}
+/* lays one result out as WSAQUERYSETW (wide) or WSAQUERYSETA */
+static size_t rnr_layout(const rnr_result &r, DWORD flags, char *buf, bool wide)
+{
+    size_t off = sizeof(WS_QUERYSET);
+    auto take = [&](size_t n, size_t align) { off = (off + align - 1) & ~(align - 1); size_t at = off; off += n; return at; };
+    WS_QUERYSET *q = (WS_QUERYSET *)buf;
+    if (q) { memset(q, 0, sizeof *q); q->dwSize = sizeof *q; q->dwNameSpace = r.ns; }
+    size_t g = take(sizeof(WS_GUID), 4);
+    if (q) { memcpy(buf + g, &r.cls, sizeof r.cls); q->lpServiceClassId = (WS_GUID *)(buf + g); }
+    size_t pg = take(sizeof(WS_GUID), 4);
+    if (q) { memcpy(buf + pg, r.ns == NS_NLA ? &ns_nla_provider : &ns_dns_provider, sizeof(WS_GUID)); q->lpNSProviderId = (WS_GUID *)(buf + pg); }
+    if (flags & LUP_RETURN_NAME) {
+        size_t n = wide ? (r.name.size() + 1) * 2 : r.name.size() + 1;
+        size_t at = take(n, 2);
+        if (q) {
+            if (wide) tt_utf8_to_utf16(r.name.c_str(), -1, (WCHAR *)(buf + at), (int)r.name.size() + 1); else memcpy(buf + at, r.name.c_str(), n);
+            q->lpszServiceInstanceName = buf + at;
+        }
+    }
+    if ((flags & LUP_RETURN_ADDR) && !r.addrs.empty()) {
+        size_t ci = take(r.addrs.size() * sizeof(WS_CSADDR_INFO), sizeof(void *));
+        if (q) { q->dwNumberOfCsAddrs = (DWORD)r.addrs.size(); q->lpcsaBuffer = (WS_CSADDR_INFO *)(buf + ci); }
+        for (size_t i = 0; i < r.addrs.size(); i++) {
+            int l = r.addrs[i].ss_family == AF_INET6 ? 28 : 16;
+            size_t loc = take((size_t)l, 4), rem = take((size_t)l, 4);
+            if (!q) continue;
+            sockaddr_storage any = {}; any.ss_family = r.addrs[i].ss_family;
+            int ll = l, rl = l;
+            addr_out(&any, (socklen_t)l, buf + loc, &ll); addr_out(&r.addrs[i], (socklen_t)l, buf + rem, &rl);
+            q->lpcsaBuffer[i] = { { buf + loc, l }, { buf + rem, l }, SOCK_STREAM, IPPROTO_TCP };
+        }
+    }
+    if ((flags & LUP_RETURN_BLOB) && !r.blob.empty()) {
+        size_t b = take(sizeof(WS_BLOB), sizeof(void *)), d = take(r.blob.size(), 8);
+        if (q) { WS_BLOB *bl = (WS_BLOB *)(buf + b); bl->cbSize = (ULONG)r.blob.size(); bl->pBlobData = (BYTE *)(buf + d); memcpy(buf + d, r.blob.data(), r.blob.size()); q->lpBlob = bl; }
+    }
+    return off;
+}
+static int rnr_next(HANDLE h, DWORD flags, DWORD *len, void *res, bool wide)
+{
+    tt::ScopedLock lk(rnr_lock);
+    rnr_lookup *l = rnr_get(h);
+    if (!l) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; }
+    if (!len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (l->next >= l->results.size()) { set_wsa(WSA_E_NO_MORE); return SOCKET_ERROR; }
+    DWORD f = flags ? flags : l->flags;
+    const rnr_result &r = l->results[l->next];
+    size_t need = rnr_layout(r, f, nullptr, wide);
+    if (!res || *len < need) {
+        if (flags & LUP_FLUSHPREVIOUS) { l->next++; set_wsa(WSA_E_NO_MORE); return SOCKET_ERROR; }   /* the one that did not fit is skipped */
+        *len = (DWORD)need; set_wsa(WSAEFAULT); return SOCKET_ERROR;
+    }
+    memset(res, 0, need);
+    rnr_layout(r, f, (char *)res, wide);
+    l->next++;
+    return 0;
+}
+static WINAPI int tt_WSALookupServiceBeginW(WS_QUERYSET *q, DWORD flags, HANDLE *h)
+{
+    if (h) *h = nullptr;
+    std::string inst;
+    if (q && q->dwSize >= sizeof *q && q->lpszServiceInstanceName) { tt::U8 n((const WCHAR *)q->lpszServiceInstanceName); inst = n.c_str(); }
+    return rnr_begin(q, inst, flags, h);
+}
+static WINAPI int tt_WSALookupServiceBeginA(WS_QUERYSET *q, DWORD flags, HANDLE *h)
+{
+    if (h) *h = nullptr;
+    std::string inst;
+    if (q && q->dwSize >= sizeof *q && q->lpszServiceInstanceName) inst = (const char *)q->lpszServiceInstanceName;
+    return rnr_begin(q, inst, flags, h);
+}
+static WINAPI int tt_WSALookupServiceNextW(HANDLE h, DWORD flags, DWORD *len, void *res) { return rnr_next(h, flags, len, res, true); }
+static WINAPI int tt_WSALookupServiceNextA(HANDLE h, DWORD flags, DWORD *len, void *res) { return rnr_next(h, flags, len, res, false); }
+static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
+{
+    tt::ScopedLock lk(rnr_lock);
+    for (size_t i = 0; i < rnr_live.size(); i++)
+        if ((HANDLE)rnr_live[i] == h) { delete rnr_live[i]; rnr_live.erase(rnr_live.begin() + (long)i); return 0; }
+    set_wsa(WSA_INVALID_HANDLE);
+    return SOCKET_ERROR;
+}
+/* WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE): the lookup's results changed -- for NLA, an address change */
+typedef struct { int Type; union { struct { WSAOV *lpOverlapped; } Event; struct { WSAOV *lpOverlapped; void *lpfnCompletionProc; } Apc;
+                                  struct { WSAOV *lpOverlapped; HWND hWnd; UINT uMsg; WPARAM context; } WindowMessage; struct { WSAOV *lpOverlapped; HANDLE hPort; ULONG_PTR Key; } Port; } Parameters; } WS_COMPLETION;
+static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WS_COMPLETION *c)
+{
+    (void)in; (void)inl; (void)out; (void)outl;
+    { tt::ScopedLock lk(rnr_lock); if (!rnr_get(h)) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; } }
+    if (code != 0x88000019 /* SIO_NSP_NOTIFY_CHANGE */) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+    if (ret) *ret = 0;
+    auto notify = (DWORD (WINAPI *)(HANDLE *, WSAOV *))tt_builtin_lookup("iphlpapi", "NotifyAddrChange");
+    if (!c || c->Type == 0 /* NSP_NOTIFY_IMMEDIATELY */) {   /* blocks until a change */
+        DWORD r = notify(nullptr, nullptr);
+        if (r) { set_wsa((int)r); return SOCKET_ERROR; }
+        return 0;
+    }
+    if (c->Type != 2 /* NSP_NOTIFY_EVENT */ || !c->Parameters.Event.lpOverlapped) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+    HANDLE hh = nullptr;
+    DWORD r = notify(&hh, c->Parameters.Event.lpOverlapped);
+    if (r != WSA_IO_PENDING) { set_wsa((int)r); return SOCKET_ERROR; }
+    set_wsa(WSA_IO_PENDING);
+    return SOCKET_ERROR;
+}
+/* WSANAMESPACE_INFO(W/A): the two providers */
+typedef struct { WS_GUID NSProviderId; DWORD dwNameSpace; BOOL fActive; DWORD dwVersion; void *lpszIdentifier; } WS_NSINFO;
+static int enum_ns(DWORD *len, void *buf, bool wide)
+{
+    if (!len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    static const struct { const WS_GUID *id; DWORD ns; const char *name; } p[2] = { { &ns_dns_provider, NS_DNS, "Tcpip" }, { &ns_nla_provider, NS_NLA, "Network Location Awareness Legacy" } };
+    size_t need = 2 * sizeof(WS_NSINFO);
+    for (auto &x : p) need += (strlen(x.name) + 1) * (wide ? 2 : 1);
+    if (!buf || *len < need) { *len = (DWORD)need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    WS_NSINFO *n = (WS_NSINFO *)buf;
+    char *s = (char *)(n + 2);
+    for (int i = 0; i < 2; i++) {
+        n[i].NSProviderId = *p[i].id; n[i].dwNameSpace = p[i].ns; n[i].fActive = TRUE; n[i].dwVersion = 0x00020000; n[i].lpszIdentifier = s;
+        size_t l = strlen(p[i].name) + 1;
+        if (wide) { tt_utf8_to_utf16(p[i].name, -1, (WCHAR *)s, (int)l); s += l * 2; } else { memcpy(s, p[i].name, l); s += l; }
+    }
+    return 2;
+}
+static WINAPI int tt_WSAEnumNameSpaceProvidersW(DWORD *len, void *buf) { return enum_ns(len, buf, true); }
+static WINAPI int tt_WSAEnumNameSpaceProvidersA(DWORD *len, void *buf) { return enum_ns(len, buf, false); }
+/* registering services needs a provider that stores registrations; neither built-in one does */
+static WINAPI int tt_WSASetServiceW(void *q, int op, DWORD flags) { (void)op; (void)flags; set_wsa(q ? WSAEOPNOTSUPP : WSAEFAULT); return SOCKET_ERROR; }
+static WINAPI int tt_WSASetServiceA(void *q, int op, DWORD flags) { return tt_WSASetServiceW(q, op, flags); }
+
+/* ------------------------------------------------------------------ catalogue administration, service classes, the rest */
+
+/* Installing or reordering providers and name spaces changes the machine's Winsock catalogue:
+ * administrators only on Windows, and nothing a program can do here; Titania's catalogue is fixed. */
+static int wsc_denied(int *err) { if (err) *err = WSAEACCES; set_wsa(WSAEACCES); return SOCKET_ERROR; }
+static WINAPI int tt_WSCDeinstallProvider(WS_GUID *id, int *err) { if (!id) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; } return wsc_denied(err); }
+static WINAPI int tt_WSCInstallProvider(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err) { if (!id || !path || !info || !n) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; } return wsc_denied(err); }
+static WINAPI int tt_WSCInstallProvider64_32(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err) { return tt_WSCInstallProvider(id, path, info, n, err); }
+static WINAPI int tt_WSCInstallNameSpace(WCHAR *ident, WCHAR *path, DWORD ns, DWORD ver, WS_GUID *id) { (void)ns; (void)ver; if (!ident || !path || !id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
+static WINAPI int tt_WSCUnInstallNameSpace(WS_GUID *id) { if (!id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
+static WINAPI int tt_WSCEnableNSProvider(WS_GUID *id, BOOL enable) { (void)enable; if (!id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
+static WINAPI int tt_WSCWriteProviderOrder(DWORD *entries, DWORD n) { if (!entries || !n) return WSAEINVAL; return WSAEACCES; }
+static WINAPI int tt_WSCSetApplicationCategory(const WCHAR *path, DWORD pl, const WCHAR *extra, DWORD el, DWORD perm, DWORD *prev, int *err)
+{ (void)pl; (void)extra; (void)el; (void)perm; if (prev) *prev = 0; if (!path) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; } return wsc_denied(err); }
+/* no application has an LSP category: every program sees the base providers */
+static WINAPI int tt_WSCGetApplicationCategory(const WCHAR *path, DWORD pl, const WCHAR *extra, DWORD el, DWORD *cat, int *err)
+{
+    (void)pl; (void)extra; (void)el;
+    if (!path || !cat) { if (err) *err = WSAEINVAL; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    *cat = 0;
+    return 0;
+}
+static WINAPI int tt_WSCEnumProtocols32(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len, int *err) { return tt_WSCEnumProtocols(protos, buf, len, err); }
+/* WSCGetProviderInfo: ProviderInfoLspCategories (a DWORD, 0 for base providers) and ProviderInfoAudit */
+static WINAPI int tt_WSCGetProviderInfo(WS_GUID *id, int type, BYTE *info, size_t *size, DWORD flags, int *err)
+{
+    static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
+    if (!id || !size || flags) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
+    if (!guid_eq(id, msafd)) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
+    size_t need = type == 0 ? sizeof(DWORD) : type == 1 ? 8 + sizeof(void *) : 0;
+    if (!need) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
+    if (!info || *size < need) { *size = need; if (err) *err = WSAEFAULT; return SOCKET_ERROR; }
+    memset(info, 0, need);
+    *size = need;
+    return 0;
+}
+
+/* service classes: the SVCID_TCP/SVCID_UDP port classes come from the services database; installing
+ * new classes needs the (administrator) registry */
+static WINAPI int tt_WSAInstallServiceClassW(void *info) { if (!info) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } set_wsa(WSAEACCES); return SOCKET_ERROR; }
+static WINAPI int tt_WSAInstallServiceClassA(void *info) { return tt_WSAInstallServiceClassW(info); }
+static WINAPI int tt_WSARemoveServiceClass(WS_GUID *id) { if (!id) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } set_wsa(WSATYPE_NOT_FOUND); return SOCKET_ERROR; }
+static int class_name(const WS_GUID *id, DWORD *len, void *name, bool wide)
+{
+    if (!id || !len) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    std::string s;
+    if (guid_eq(id, svcid_hostname) || guid_eq(id, svcid_inet_hostaddrbyname)) s = "HostName";
+    else if (guid_eq(id, nla_service_class)) s = "NLA";
+    else { int k = svcid_kind(id); if ((k != 9 && k != 10) || name_by_type(id, s)) { set_wsa(WSATYPE_NOT_FOUND); return SOCKET_ERROR; } }
+    DWORD need = (DWORD)((s.size() + 1) * (wide ? 2 : 1));
+    if (!name || *len < need) { *len = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (wide) tt_utf8_to_utf16(s.c_str(), -1, (WCHAR *)name, (int)s.size() + 1); else memcpy(name, s.c_str(), s.size() + 1);
+    *len = need;
+    return 0;
+}
+static WINAPI int tt_WSAGetServiceClassNameByClassIdW(WS_GUID *id, WCHAR *name, DWORD *len) { return class_name(id, len, name, true); }
+static WINAPI int tt_WSAGetServiceClassNameByClassIdA(WS_GUID *id, char *name, DWORD *len) { return class_name(id, len, name, false); }
+/* WSASERVICECLASSINFO { GUID *lpServiceClassId; WCHAR *lpszServiceClassName; DWORD dwCount; WSANSCLASSINFO *lpClassInfos } */
+static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wide)
+{
+    if (!prov || !id || !len) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (!guid_eq(prov, ns_dns_provider) && !guid_eq(prov, ns_nla_provider)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    DWORD nl = 0;
+    if (class_name(id, &nl, nullptr, wide) && wsa_error != WSAEFAULT) return SOCKET_ERROR;
+    DWORD need = (DWORD)(2 * sizeof(void *) + 2 * sizeof(void *) + sizeof(WS_GUID)) + nl;
+    if (!buf || *len < need) { *len = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    memset(buf, 0, need);
+    struct { WS_GUID *cls; void *name; DWORD count; void *infos; } *ci = (decltype(ci))buf;
+    WS_GUID *g = (WS_GUID *)((char *)buf + 4 * sizeof(void *));
+    *g = *id;
+    char *n = (char *)(g + 1);
+    DWORD l = nl; class_name(id, &l, n, wide);
+    ci->cls = g; ci->name = n; ci->count = 0; ci->infos = nullptr;
+    *len = need;
+    return 0;
+}
+static WINAPI int tt_WSAGetServiceClassInfoW(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf) { return class_info(prov, id, len, buf, true); }
+static WINAPI int tt_WSAGetServiceClassInfoA(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf) { return class_info(prov, id, len, buf, false); }
+
+/* WSAProviderConfigChange: the catalogue never changes here; the first call makes the handle,
+ * later ones wait (overlapped: stay pending) for a change that does not come */
+static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
+{
+    (void)cb;
+    if (!h) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!*h) { *h = tt_WSACreateEvent(); return *h ? 0 : (set_wsa(WSAENOBUFS), SOCKET_ERROR); }
+    if (ov) { ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
+    k32<DWORD (WINAPI *)(HANDLE, DWORD, BOOL)>("WaitForSingleObjectEx")(*h, 0xFFFFFFFF, TRUE);   /* alertable: an APC ends it */
+    set_wsa(WSAEINTR);
+    return SOCKET_ERROR;
+}
+/* WPUCompleteOverlappedRequest: a layered provider completes an overlapped operation on a socket */
+static WINAPI int tt_WPUCompleteOverlappedRequest(SOCKET s, WSAOV *ov, DWORD err, DWORD bytes, int *perr)
+{
+    sref r;
+    if (!r.get(s)) { if (perr) *perr = WSAENOTSOCK; return SOCKET_ERROR; }
+    if (!ov) { if (perr) *perr = WSAEFAULT; return SOCKET_ERROR; }
+    DWORD st = 0;
+    switch (err) {
+    case 0: st = 0; break;
+    case WSA_OPERATION_ABORTED: st = S_CANCELLED; break;
+    case WSAECONNRESET: st = 0xC000020D; break;
+    case WSAECONNABORTED: st = 0xC0000241; break;
+    case WSAEMSGSIZE: st = S_BUFFER_OVERFLOW; break;
+    default: st = 0xC0000001; break;
+    }
+    tt_overlapped_complete(r.o.get(), ov, st, bytes, false);
+    return 0;
+}
+/* QOS templates (WSAGetQOSByName) are gone from current Windows: none known */
+static WINAPI BOOL tt_WSAGetQOSByName(SOCKET s, WSABUF *name, void *qos)
+{
+    sref r; if (!r.get(s)) return FALSE;
+    if (!name || !qos) { set_wsa(WSAEFAULT); return FALSE; }
+    set_wsa(WSAEINVAL);
+    return FALSE;
+}
+/* WSAJoinLeaf: multipoint for UDP is IP multicast membership (MSAFD's XP1_SUPPORT_MULTIPOINT);
+ * the socket itself is the leaf; senders address the group with sendto */
+#define JL_SENDER_ONLY 1
+#define JL_RECEIVER_ONLY 2
+static WINAPI SOCKET tt_WSAJoinLeaf(SOCKET h, const void *name, int len, void *caller, void *callee, void *sqos, void *gqos, DWORD flags)
+{
+    (void)caller; (void)callee; (void)sqos; (void)gqos;
+    sref r; if (!r.get(h)) return INVALID_SOCKET;
+    if (!name || len < 2) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
+    if (r.s->type != SOCK_DGRAM) { set_wsa(WSAEOPNOTSUPP); return INVALID_SOCKET; }
+    sockaddr_storage ss; socklen_t n = addr_in(name, len, &ss);
+    if (ss.ss_family == AF_INET) {
+        sockaddr_in *a = (sockaddr_in *)&ss;
+        if ((ntohl(a->sin_addr.s_addr) >> 28) != 0xE) { set_wsa(WSAEADDRNOTAVAIL); return INVALID_SOCKET; }
+        if (!(flags & JL_SENDER_ONLY)) { ip_mreqn m = {}; m.imr_multiaddr = a->sin_addr; if (setsockopt(r.fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) && errno != EADDRINUSE) { fail(); return INVALID_SOCKET; } }
+    } else if (ss.ss_family == AF_INET6) {
+        sockaddr_in6 *a = (sockaddr_in6 *)&ss;
+        if (a->sin6_addr.s6_addr[0] != 0xFF) { set_wsa(WSAEADDRNOTAVAIL); return INVALID_SOCKET; }
+        if (!(flags & JL_SENDER_ONLY)) { ipv6_mreq m = {}; m.ipv6mr_multiaddr = a->sin6_addr; m.ipv6mr_interface = a->sin6_scope_id; if (setsockopt(r.fd, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &m, sizeof m) && errno != EADDRINUSE) { fail(); return INVALID_SOCKET; } }
+    } else { set_wsa(WSAEAFNOSUPPORT); return INVALID_SOCKET; }
+    (void)n;
+    return h;
+}
+
 /* WsControl: the Windows 9x TCP/IP query interface (WSCNTL_TCPIP_QUERY_INFO with a TDIObjectID):
  * the entity list, entity types, interface MIB rows, IP/TCP/UDP statistics and the address, route,
  * ARP and TCP connection tables, all from IP Helper (as winipcfg, route and arp of Windows 9x ask) */
@@ -3334,11 +3711,12 @@ TT_EXPORTS("ws2_32", ws2_32,
     TT_X(WSAAddressToStringW), TT_X(WSAAddressToStringA), TT_X(WSAStringToAddressW), TT_X(WSAStringToAddressA),
     TT_X(WSAEnumProtocolsW), TT_X(WSCEnumProtocols), TT_X(WSCGetProviderPath),
     TT_X(WSADuplicateSocketW), TT_X(WSALookupServiceBeginW), TT_X(WSALookupServiceNextW), TT_X(WSALookupServiceEnd),
-    TT_X(WSAEnumNameSpaceProvidersW), TT_X(WSASetServiceW),
+    TT_X(WSAEnumNameSpaceProvidersW), TT_X(WSASetServiceW), TT_X(WSANSPIoctl),
     TT_X(WSASetBlockingHook), TT_X(WSAUnhookBlockingHook), TT_X(WSACancelBlockingCall), TT_X(WSAIsBlocking), TT_X(WSApSetPostRoutine), TT_X(WEP),
     TT_X(WSAHtonl), TT_X(WSANtohl), TT_X(GetNameInfoW), TT_X(WSAEnumProtocolsA), TT_X(WSADuplicateSocketA),
     TT_X(WSALookupServiceBeginA), TT_X(WSALookupServiceNextA), TT_X(WSAEnumNameSpaceProvidersA), TT_X(WSASetServiceA),
-    TT_X(WSASendDisconnect), TT_X(WSARecvDisconnect), TT_X(WSAConnectByNameA), TT_X(WSAConnectByNameW))
+    TT_X(WSASendDisconnect), TT_X(WSARecvDisconnect), TT_X(WSAConnectByNameA), TT_X(WSAConnectByNameW),
+    TT_X(WSCDeinstallProvider), TT_X(WSCInstallProvider), TT_X(WSCInstallProvider64_32), TT_X(WSCInstallNameSpace), TT_X(WSCUnInstallNameSpace), TT_X(WSCEnableNSProvider), TT_X(WSCWriteProviderOrder), TT_X(WSCSetApplicationCategory), TT_X(WSCGetApplicationCategory), TT_X(WSCEnumProtocols32), TT_X(WSCGetProviderInfo), TT_X(WSAInstallServiceClassW), TT_X(WSAInstallServiceClassA), TT_X(WSARemoveServiceClass), TT_X(WSAGetServiceClassNameByClassIdW), TT_X(WSAGetServiceClassNameByClassIdA), TT_X(WSAGetServiceClassInfoW), TT_X(WSAGetServiceClassInfoA), TT_X(WSAProviderConfigChange), TT_X(WPUCompleteOverlappedRequest), TT_X(WSAGetQOSByName), TT_X(WSAJoinLeaf))
 TT_EXPORTS("mswsock", mswsock, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx),
     TT_X(EnumProtocolsA), TT_X(EnumProtocolsW), TT_X(GetAddressByNameA), TT_X(GetAddressByNameW), TT_X(GetTypeByNameA), TT_X(GetTypeByNameW),
     TT_X(GetNameByTypeA), TT_X(GetNameByTypeW), TT_X(GetServiceA), TT_X(GetServiceW), TT_X(SetServiceA), TT_X(SetServiceW), TT_X(NPLoadNameSpaces),

@@ -8,6 +8,7 @@
 #include <mswsock.h>
 #include <nspapi.h>
 #include <svcguid.h>
+#include <ws2spi.h>
 #include <iphlpapi.h>
 #include <windows.h>
 #include <stdio.h>
@@ -742,6 +743,121 @@ static void address_by_name(void)
     CHECK(pGetAddressByNameA(NS_DEFAULT, &tcp443, "::1", NULL, 0, NULL, buf, &len, NULL, NULL) == SOCKET_ERROR && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == sizeof(CSADDR_INFO) + 2 * sizeof(struct sockaddr_in6));
 }
 
+/* ------------------------------------------------------------------ name-space providers and the remaining exports */
+
+/* WSALookupServiceBegin failed for every query (no providers) */
+static void lookup_service(void)
+{
+    DWORD len = 0;
+    CHECK(WSAEnumNameSpaceProvidersW(&len, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && len > 2 * sizeof(WSANAMESPACE_INFOW));
+    WSANAMESPACE_INFOW *ns = (WSANAMESPACE_INFOW *)malloc(len);
+    CHECK(WSAEnumNameSpaceProvidersW(&len, ns) == 2);
+    CHECK(ns[0].dwNameSpace == NS_DNS && ns[0].fActive && !wcscmp(ns[0].lpszIdentifier, L"Tcpip") && ns[1].dwNameSpace == NS_NLA);
+    free(ns);
+    /* a host name through NS_DNS: one result with the addresses and a hostent blob */
+    GUID host = SVCID_INET_HOSTADDRBYNAME;
+    WSAQUERYSETW q = { 0 }; q.dwSize = sizeof q; q.lpszServiceInstanceName = (LPWSTR)L"localhost"; q.lpServiceClassId = &host; q.dwNameSpace = NS_DNS;
+    HANDLE h = NULL;
+    CHECK(WSALookupServiceBeginW(&q, LUP_RETURN_NAME | LUP_RETURN_ADDR | LUP_RETURN_BLOB, &h) == 0 && h);
+    char buf[4096]; WSAQUERYSETW *r = (WSAQUERYSETW *)buf;
+    len = 8;
+    CHECK(WSALookupServiceNextW(h, 0, &len, r) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && len > sizeof q);
+    len = sizeof buf;
+    CHECK(WSALookupServiceNextW(h, 0, &len, r) == 0);
+    CHECK(r->dwNameSpace == NS_DNS && r->lpszServiceInstanceName && r->dwNumberOfCsAddrs >= 1 && r->lpcsaBuffer && r->lpBlob && r->lpBlob->cbSize > sizeof(struct hostent));
+    int lo = 0;
+    for (DWORD i = 0; i < r->dwNumberOfCsAddrs; i++) {
+        struct sockaddr *sa = r->lpcsaBuffer[i].RemoteAddr.lpSockaddr;
+        if (sa->sa_family == AF_INET && ((struct sockaddr_in *)sa)->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) lo = 1;
+    }
+    CHECK(lo);
+    struct hostent *he = (struct hostent *)r->lpBlob->pBlobData;   /* offsets, not pointers */
+    CHECK(he->h_addrtype == AF_INET && he->h_length == 4);
+    len = sizeof buf;
+    CHECK(WSALookupServiceNextW(h, 0, &len, r) == SOCKET_ERROR && WSAGetLastError() == WSA_E_NO_MORE);
+    CHECK(WSALookupServiceEnd(h) == 0);
+    CHECK(WSALookupServiceEnd(h) == SOCKET_ERROR && WSAGetLastError() == WSA_INVALID_HANDLE);
+    /* ANSI */
+    WSAQUERYSETA qa = { 0 }; qa.dwSize = sizeof qa; qa.lpszServiceInstanceName = (LPSTR)"127.0.0.1"; qa.lpServiceClassId = &host;
+    CHECK(WSALookupServiceBeginA(&qa, LUP_RETURN_NAME, &h) == 0);
+    len = sizeof buf;
+    CHECK(WSALookupServiceNextA(h, 0, &len, (WSAQUERYSETA *)buf) == 0 && ((WSAQUERYSETA *)buf)->lpszServiceInstanceName);
+    WSALookupServiceEnd(h);
+    /* NLA: the networks */
+    GUID nla = NLA_SERVICE_CLASS_GUID;
+    q.lpszServiceInstanceName = NULL; q.lpServiceClassId = &nla; q.dwNameSpace = NS_NLA;
+    CHECK(WSALookupServiceBeginW(&q, LUP_RETURN_ALL, &h) == 0);
+    int nets = 0;
+    for (;;) {
+        len = sizeof buf;
+        if (WSALookupServiceNextW(h, 0, &len, r)) { CHECK(WSAGetLastError() == WSA_E_NO_MORE); break; }
+        nets++;
+        CHECK(r->lpBlob && ((PNLA_BLOB)r->lpBlob->pBlobData)->header.type == NLA_INTERFACE);
+    }
+    WSALookupServiceEnd(h);
+    (void)nets;
+    /* failing cases */
+    GUID other = { 0x12345678 };
+    q.lpServiceClassId = &other;
+    CHECK(WSALookupServiceBeginW(&q, 0, &h) == SOCKET_ERROR && WSAGetLastError() == WSASERVICE_NOT_FOUND);
+    q.dwSize = 0;
+    CHECK(WSALookupServiceBeginW(&q, 0, &h) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    CHECK(WSALookupServiceBeginW(NULL, 0, &h) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    CHECK(WSALookupServiceEnd(NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_INVALID_HANDLE);
+    /* no class: the network list, as Windows answers it */
+    q.dwSize = sizeof q; q.lpServiceClassId = NULL; q.dwNameSpace = 0;
+    CHECK(WSALookupServiceBeginW(&q, LUP_RETURN_ALL | LUP_DEEP, &h) == 0);
+    WSALookupServiceEnd(h);
+    q.lpServiceClassId = &host; q.dwNameSpace = NS_DNS; q.lpszServiceInstanceName = (LPWSTR)L"no-such-host.invalid";
+    CHECK(WSALookupServiceBeginW(&q, 0, &h) == SOCKET_ERROR && WSAGetLastError() == WSAHOST_NOT_FOUND);
+    CHECK(WSALookupServiceNextW((HANDLE)0x1234, 0, &len, r) == SOCKET_ERROR && WSAGetLastError() == WSA_INVALID_HANDLE);
+}
+
+static void catalogue_admin(void)
+{
+    /* the catalogue is fixed: installing providers is refused like for a non-administrator */
+    GUID id = { 0x11111111 }; int err = 0;
+    WSAPROTOCOL_INFOW pi; memset(&pi, 0, sizeof pi);
+    CHECK(WSCInstallProvider(&id, L"x.dll", &pi, 1, &err) == SOCKET_ERROR && err == WSAEACCES);
+    CHECK(WSCDeinstallProvider(&id, &err) == SOCKET_ERROR && err == WSAEACCES);
+    DWORD cat = 99;
+    CHECK(WSCGetApplicationCategory(L"C:\\app.exe", 10, NULL, 0, &cat, &err) == 0 && cat == 0);
+    GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
+    DWORD lsp = 99; size_t sz = sizeof lsp;
+    CHECK(WSCGetProviderInfo(&msafd, ProviderInfoLspCategories, (PBYTE)&lsp, &sz, 0, &err) == 0 && lsp == 0);
+    CHECK(WSCGetProviderInfo(&id, ProviderInfoLspCategories, (PBYTE)&lsp, &sz, 0, &err) == SOCKET_ERROR && err == WSAEINVAL);
+    /* service classes */
+    GUID tcp80 = SVCID_TCP(80); WCHAR name[64]; DWORD nl = sizeof name;
+    CHECK(WSAGetServiceClassNameByClassIdW(&tcp80, name, &nl) == 0 && !wcscmp(name, L"http"));
+    nl = 2;
+    CHECK(WSAGetServiceClassNameByClassIdW(&tcp80, name, &nl) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && nl == 10);
+    CHECK(WSAGetServiceClassNameByClassIdW(&id, name, &nl) == SOCKET_ERROR && WSAGetLastError() == WSATYPE_NOT_FOUND);
+    /* WSAProviderConfigChange: a handle, then a change that stays pending */
+    HANDLE ch = NULL; WSAOVERLAPPED ov = { 0 };
+    CHECK(WSAProviderConfigChange(&ch, NULL, NULL) == 0 && ch);
+    CHECK(WSAProviderConfigChange(&ch, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CloseHandle(ch);
+    /* WPUCompleteOverlappedRequest completes an operation on a socket's port */
+    SOCKET c, s; tcp_pair(&c, &s);
+    HANDLE port = CreateIoCompletionPort((HANDLE)c, NULL, 77, 0);
+    WSAOVERLAPPED wov = { 0 };
+    CHECK(WPUCompleteOverlappedRequest(c, &wov, 0, 42, &err) == 0);
+    DWORD bytes = 0; ULONG_PTR key = 0; OVERLAPPED *got = NULL;
+    CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && got == (OVERLAPPED *)&wov && bytes == 42 && key == 77);
+    CHECK(WPUCompleteOverlappedRequest(INVALID_SOCKET, &wov, 0, 1, &err) == SOCKET_ERROR && err == WSAENOTSOCK);
+    CloseHandle(port);
+    /* WSAJoinLeaf: multicast membership on a UDP socket; TCP has no multipoint */
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in g = { 0 }; g.sin_family = AF_INET; g.sin_addr.s_addr = inet_addr("239.255.12.34"); g.sin_port = htons(5000);
+    struct sockaddr_in any = { 0 }; any.sin_family = AF_INET; any.sin_port = 0; bind(u, (struct sockaddr *)&any, sizeof any);
+    SOCKET leaf = WSAJoinLeaf(u, (struct sockaddr *)&g, sizeof g, NULL, NULL, NULL, NULL, JL_RECEIVER_ONLY);
+    CHECK(leaf == u || leaf == INVALID_SOCKET);   /* INVALID_SOCKET: no multicast route on the machine */
+    CHECK(WSAJoinLeaf(c, (struct sockaddr *)&g, sizeof g, NULL, NULL, NULL, NULL, JL_BOTH) == INVALID_SOCKET && WSAGetLastError() == WSAEOPNOTSUPP);
+    struct sockaddr_in uni = g; uni.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(WSAJoinLeaf(u, (struct sockaddr *)&uni, sizeof uni, NULL, NULL, NULL, NULL, JL_BOTH) == INVALID_SOCKET && WSAGetLastError() == WSAEADDRNOTAVAIL);
+    closesocket(u); closesocket(c); closesocket(s);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child_main();
@@ -758,6 +874,8 @@ int main(int argc, char **argv)
     blocking_hooks();
     ws_control();
     address_by_name();
+    lookup_service();
+    catalogue_admin();
     WSACleanup();
     if (!fails) printf("SOCKEXT OK\n");
     return fails;
