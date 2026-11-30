@@ -7,18 +7,24 @@
  * output (converted to CLOCK_MONOTONIC), the output's refresh period and its vblank counter; it
  * becomes that output's anchor. Between feedback events, and when there never was any (headless,
  * an idle window, a compositor without presentation-time), the vblanks are a grid on
- * CLOCK_MONOTONIC: anchor + k * period, the period from the feedback while the output's mode is
- * the one the feedback came with, else from the wl_output mode's refresh. Without any feedback
- * the grid's phase is CLOCK_MONOTONIC zero (as Wine's DwmFlush).
+ * CLOCK_MONOTONIC: anchor + k * period. The period is the last feedback's, or the wl_output
+ * mode's refresh from a mode change on (and before any feedback). Without any feedback the grid's
+ * phase is CLOCK_MONOTONIC zero (as Wine's DwmFlush).
  *
  * The vblank counter (DWM_TIMING_INFO.cRefresh) is Titania's own and only ever increases: it
  * starts at now / period and advances by the compositor's counter difference between two
- * feedback events when both carry one, else by the elapsed periods.
+ * feedback events when both carry one, else by the elapsed periods. Everything the counter is
+ * computed from (anchor, count at the anchor, period) lives in the output's slot, so a mode
+ * change rebases it: the count so far stays, the new period counts on from the last vblank.
  *
- * Writers (the Wayland event thread, test hooks) serialise on a mutex; readers use a seqlock,
- * so D3DKMTGetScanLine in a spin loop takes no lock. Waiters sleep on a futex until the grid's
- * vblank (absolute CLOCK_MONOTONIC deadline, 1 us timer slack as the timer thread uses) or until
- * new feedback moves the grid; they never spin.
+ * Feedback is not trusted blindly: a refresh period outside [500 us, 1 s] means "use the one in
+ * effect", a timestamp ahead of now is moved back by whole periods (the anchor never lies in the
+ * future), one more than a second ahead is no vblank of this clock at all.
+ *
+ * Writers (the Wayland event thread, a reader that finds the mode changed, test hooks) serialise
+ * on a mutex; readers use a seqlock, so D3DKMTGetScanLine in a spin loop takes no lock. Waiters
+ * sleep on a futex until the grid's vblank (absolute CLOCK_MONOTONIC deadline, 1 us timer slack
+ * as the timer thread uses) or until new feedback or a mode change moves the grid; they never spin.
  */
 #include "user.h"
 #include <linux/futex.h>
@@ -33,21 +39,27 @@ namespace {
 
 struct slot {
     void *output;                  /* struct wl_output*, NULL: the headless monitor */
+    bool used;                     /* claimed (never released: outputs are never removed) */
     uint32_t seq;                  /* seqlock: odd while a writer updates */
     bool anchored;                 /* a real feedback event set the anchor */
     bool vsync_seen;               /* this output has sent vsync-flagged feedback (others are tearing presents) */
-    int64_t anchor_ns;             /* CLOCK_MONOTONIC time of the last real vblank */
+    int64_t anchor_ns;             /* CLOCK_MONOTONIC time of a vblank of the grid, never in the future: the last
+                                    * real one, else phase zero or the vblank a mode change rebased the grid on */
     uint64_t anchor_count;         /* Titania's vblank counter at anchor_ns */
+    uint64_t floor_count;          /* the count every reader got before the grid last moved: none gets less after */
     uint64_t anchor_msc;           /* the compositor's counter at anchor_ns (0: none) */
-    int64_t fb_period_ns;          /* refresh period from the feedback (0: not reported) */
-    int fb_mode_mhz;               /* the output's mode refresh when that feedback came */
+    int64_t period_ns;             /* the refresh period in effect */
+    int mode_mhz;                  /* the output's mode refresh the grid was last set up for */
+    int64_t frac_ns;               /* time before anchor_ns not yet counted as a period (anchors without vsync) */
     int64_t present_ns;            /* the last compositor present seen */
     uint64_t presents;             /* feedback events taken */
 };
 
-slot slots[17];
+slot slots[17];                    /* 16 monitors (wayland.cpp) + the headless one */
 pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
-uint32_t wake_word;                /* bumped (and futex-woken) by every feedback event */
+uint32_t wake_word;                /* bumped (and futex-woken) by every feedback event and mode change */
+
+const int64_t min_period_ns = 500000, max_period_ns = 1000000000;   /* 2 kHz .. 1 Hz */
 
 int64_t mono_ns(void)
 {
@@ -57,104 +69,193 @@ int64_t mono_ns(void)
 }
 int64_t floor_div(int64_t a, int64_t b) { int64_t q = a / b; return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q; }
 
-slot *find_slot(void *output, bool create)
+/* a mode's refresh in mHz; unknown (0, virtual outputs) or outside 1 Hz .. 2 kHz: 60 Hz */
+int sane_mhz(int mhz) { return mhz >= 1000 && mhz <= 2000000 ? mhz : 60000; }
+int64_t mhz_period(int mhz) { return (1000000000000LL + mhz / 2) / mhz; }
+
+slot *find_slot(void *output)
+{
+    for (auto &s : slots)
+        if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) && s.output == output) return &s;
+    return nullptr;
+}
+/* under write_lock: a new slot is the mode's grid at phase zero, counting from CLOCK_MONOTONIC zero */
+slot *claim_slot(void *output, int mhz)
 {
     for (auto &s : slots) {
-        void *o = __atomic_load_n(&s.output, __ATOMIC_ACQUIRE);
-        if (o == output && (o || s.presents || s.anchored)) return &s;
+        if (s.used) continue;
+        s.output = output; s.period_ns = mhz_period(mhz); s.mode_mhz = mhz;
+        __atomic_store_n(&s.used, true, __ATOMIC_RELEASE);
+        return &s;
     }
-    if (!create) return nullptr;
-    for (auto &s : slots)   /* under write_lock: claim a free one */
-        if (!s.output && !s.presents && !s.anchored) { __atomic_store_n(&s.output, output, __ATOMIC_RELEASE); return &s; }
     return nullptr;
 }
 
-struct snapshot { bool anchored; int64_t anchor_ns; uint64_t anchor_count; int64_t fb_period_ns; int fb_mode_mhz; int64_t present_ns; uint64_t presents; };
+struct snapshot { bool anchored; int64_t anchor_ns; uint64_t anchor_count, floor_count; int64_t period_ns; int mode_mhz; int64_t present_ns; uint64_t presents; };
 void read_slot(slot *s, snapshot *o)
 {
-    if (!s) { *o = {}; return; }
     for (;;) {
         uint32_t a = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
         if (a & 1) { __builtin_ia32_pause(); continue; }
-        o->anchored = s->anchored; o->anchor_ns = s->anchor_ns; o->anchor_count = s->anchor_count;
-        o->fb_period_ns = s->fb_period_ns; o->fb_mode_mhz = s->fb_mode_mhz;
+        o->anchored = s->anchored; o->anchor_ns = s->anchor_ns; o->anchor_count = s->anchor_count; o->floor_count = s->floor_count;
+        o->period_ns = s->period_ns; o->mode_mhz = s->mode_mhz;
         o->present_ns = s->present_ns; o->presents = s->presents;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&s->seq, __ATOMIC_RELAXED) == a) return;
     }
 }
+void write_begin(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE); }
+void write_end(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE); }
+void wake_waiters(void)
+{
+    __atomic_add_fetch(&wake_word, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &wake_word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
 
-int mode_mhz(tt_monitor *m) { return m->refresh_mhz > 0 ? m->refresh_mhz : 60000; }
-int64_t mhz_period(int mhz) { return (1000000000000LL + mhz / 2) / mhz; }
+/* under write_lock: the output's mode changed. The vblanks counted so far stay counted: the grid
+ * continues from its last vblank at or before now with the new mode's period.
+ * Bug: readers divided the time since the (old) anchor by the new mode's period, so cRefresh
+ * dropped by uptime * (old rate - new rate) on a switch to a lower rate. */
+void rebase_mode(slot *s, int mhz, int64_t now)
+{
+    snapshot old; read_slot(s, &old);
+    int64_t k = floor_div(now - old.anchor_ns, old.period_ns);
+    if (k < 0) k = 0;
+    write_begin(s);
+    s->anchor_ns = old.anchor_ns + k * old.period_ns; s->anchor_count = s->floor_count = old.anchor_count + (uint64_t)k;
+    s->anchor_msc = 0; s->frac_ns = 0;   /* the compositor's counter belonged to the old anchor */
+    s->period_ns = mhz_period(mhz); s->mode_mhz = mhz;
+    write_end(s);
+}
 
-/* the period in effect: the feedback's while the mode is unchanged */
-int64_t period_of(const snapshot &s, int mhz) { return s.fb_period_ns > 0 && s.fb_mode_mhz == mhz ? s.fb_period_ns : mhz_period(mhz); }
+/* the slot of an output whose mode refresh is mhz: claimed on first use, rebased when the mode is
+ * another than the slot's (a reader may see the monitor's new mode before the event thread's
+ * tt_vblank_mode; whoever comes first rebases). Lock-free when nothing changed. NULL: no slot left. */
+slot *slot_for(void *output, int mhz)
+{
+    slot *s = find_slot(output);
+    if (s && __atomic_load_n(&s->mode_mhz, __ATOMIC_RELAXED) == mhz) return s;
+    bool rebased = false;
+    pthread_mutex_lock(&write_lock);
+    s = find_slot(output);
+    if (!s) s = claim_slot(output, mhz);
+    if (s && s->mode_mhz != mhz) { rebase_mode(s, mhz, mono_ns()); rebased = true; }
+    pthread_mutex_unlock(&write_lock);
+    if (rebased) wake_waiters();
+    return s;
+}
 
 }   /* namespace */
+
+/* wayland.cpp: an output appeared (its slot starts counting) or its current mode changed */
+void tt_vblank_mode(void *output, int refresh_mhz) { slot_for(output, sane_mhz(refresh_mhz)); }
+
+/* test hook: forget the output's feedback (unanchored, no vsync seen, no presents); the grid and
+ * its counter go on as they are */
+void tt_vblank_test_forget(void *output)
+{
+    pthread_mutex_lock(&write_lock);
+    if (slot *s = find_slot(output)) {
+        write_begin(s);
+        s->anchored = s->vsync_seen = false; s->anchor_msc = 0; s->frac_ns = 0; s->present_ns = 0; s->presents = 0;
+        write_end(s);
+    }
+    pthread_mutex_unlock(&write_lock);
+}
 
 void tt_vblank_feedback(void *output, int64_t ns, int64_t refresh_ns, uint64_t msc, bool vsync)
 {
     int mhz = 60000;
-    for (int i = 0; i < tt_wl_monitor_count(); i++) if (tt_wl_monitor(i)->output == output) { mhz = mode_mhz(tt_wl_monitor(i)); break; }
-    if (refresh_ns < 0 || refresh_ns > 1000000000) refresh_ns = 0;   /* nonsense: use the mode */
+    for (int i = 0; i < tt_wl_monitor_count(); i++) if (tt_wl_monitor(i)->output == output) { mhz = sane_mhz(tt_wl_monitor(i)->refresh_mhz); break; }
+    /* nonsense (0: not constant, e.g. VRR; a compositor bug): the period in effect stays.
+     * Bug: a refresh of 1 ns was taken, DwmFlush returned at once (a busy loop) and the rate
+     * overflowed an int. */
+    if (refresh_ns < min_period_ns || refresh_ns > max_period_ns) refresh_ns = 0;
     pthread_mutex_lock(&write_lock);
-    slot *s = find_slot(output, true);
+    int64_t now = mono_ns();
+    slot *s = find_slot(output);
+    if (!s) s = claim_slot(output, mhz);
     if (!s) { pthread_mutex_unlock(&write_lock); return; }
+    if (s->mode_mhz != mhz) rebase_mode(s, mhz, now);
+    snapshot old; read_slot(s, &old);
+    int64_t op = old.period_ns, np = refresh_ns > 0 ? refresh_ns : op;
     /* once an output sent vsync-aligned feedback, presents without the flag are tearing (async)
      * flips at arbitrary times: they count as presents but do not move the grid */
     bool anchor = vsync || !s->vsync_seen;
-    snapshot old; read_slot(s, &old);
+    if (ns > now + max_period_ns) anchor = false;                       /* not this clock's time: no vblank of ours */
     if (anchor && old.anchored && ns < old.anchor_ns) anchor = false;   /* out of order: keep the newer anchor */
-    __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    if (vsync) s->vsync_seen = true;
+    int64_t pres = ns > now ? now : ns;
+    uint64_t count = 0, new_msc = msc, seen_floor = old.floor_count; int64_t frac = 0;
     if (anchor) {
-        uint64_t count;
-        if (old.anchored) {
-            int64_t p = period_of(old, mhz);
-            if (msc && s->anchor_msc && msc >= s->anchor_msc && msc - s->anchor_msc < (1ull << 40)) count = old.anchor_count + (msc - s->anchor_msc);
-            else count = old.anchor_count + (uint64_t)((ns - old.anchor_ns + p / 2) / p);
-        } else {
-            /* continue the counter readers saw on the unanchored grid (ns / the mode's period), so
-             * cRefresh never goes back even when the feedback's period is longer than the mode's */
-            int64_t p = period_of(old, mhz);
-            count = (uint64_t)(ns > 0 ? ns / p : 0);
+        int64_t d = ns - old.anchor_ns;
+        if (!old.anchored) {
+            /* continue the counter readers saw on the unanchored grid */
+            int64_t c = (int64_t)old.anchor_count + floor_div(d, op);
+            count = c > 0 ? (uint64_t)c : 0;
+        } else if (msc && s->anchor_msc && msc >= s->anchor_msc && msc - s->anchor_msc < (1ull << 40)) count = old.anchor_count + (msc - s->anchor_msc);
+        else if (vsync) count = old.anchor_count + (uint64_t)((d + op / 2) / op);   /* vblanks: whole periods apart, with jitter */
+        else {
+            /* presents at arbitrary times (an output that never flags vsync): whole periods count,
+             * the rest is carried to the next anchor.
+             * Bug: the rounded difference was 0 for anchors less than half a period apart, so
+             * with feedback faster than twice the refresh rate the counter stood still. */
+            int64_t t = d + s->frac_ns;
+            count = old.anchor_count + (uint64_t)(t / op); frac = t % op;
+        }
+        /* a timestamp ahead of now (a predicted present): the same grid, anchored at its last
+         * vblank at or before now.
+         * Bug: with the anchor in the future, readers got the count at the anchor minus the
+         * periods until then, less than they had seen before. */
+        if (ns > now) {
+            uint64_t j = (uint64_t)((ns - now + np - 1) / np);
+            ns -= (int64_t)j * np;
+            count = count > j ? count - j : 0;
+            new_msc = msc > j ? msc - j : 0;
         }
         /* readers may already have seen the old grid's count for now; the new grid (another phase,
          * another period) must not report less at now */
-        int64_t now = mono_ns(), op = period_of(old, mhz);
-        int64_t np = refresh_ns > 0 ? refresh_ns : op;
-        uint64_t seen = old.anchored ? old.anchor_count + (uint64_t)floor_div(now - old.anchor_ns, op) : (uint64_t)floor_div(now, op);
-        int64_t k_now = floor_div(now - ns, np);
-        if (k_now >= 0 && count + (uint64_t)k_now < seen) count = seen - (uint64_t)k_now;
-        s->anchored = true; s->anchor_ns = ns; s->anchor_count = count; s->anchor_msc = msc;
-        if (refresh_ns > 0) { s->fb_period_ns = refresh_ns; s->fb_mode_mhz = mhz; }
+        uint64_t seen = old.anchor_count + (uint64_t)floor_div(now - old.anchor_ns, op);   /* anchors are never ahead of now */
+        if (seen < old.floor_count) seen = old.floor_count;
+        uint64_t k_now = (uint64_t)floor_div(now - ns, np);
+        if (count + k_now < seen) { count = seen - k_now; frac = 0; }
+        seen_floor = seen;
     }
-    if (ns > s->present_ns) s->present_ns = ns;
+    write_begin(s);
+    if (vsync) s->vsync_seen = true;
+    if (anchor) {
+        s->anchored = true; s->anchor_ns = ns; s->anchor_count = count; s->anchor_msc = new_msc; s->frac_ns = frac;
+        s->period_ns = np; s->floor_count = seen_floor;
+    }
+    if (pres > s->present_ns) s->present_ns = pres;
     s->presents++;
-    __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE);
+    write_end(s);
     pthread_mutex_unlock(&write_lock);
-    __atomic_add_fetch(&wake_word, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &wake_word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    wake_waiters();
 }
 
 void tt_vblank_query(int mon, int64_t now_ns, tt_vblank_info *out)
 {
     tt_monitor *m = tt_wl_monitor(mon);
-    int mhz = mode_mhz(m);
-    snapshot s; read_slot(find_slot(m->output, false), &s);
-    int64_t p = period_of(s, mhz);
-    int64_t base = s.anchored ? s.anchor_ns : 0;
-    int64_t k = floor_div(now_ns - base, p);
+    int mhz = sane_mhz(m->refresh_mhz);
+    /* the count comes from the slot alone (its period, its base), never from the monitor's mode */
+    snapshot s = {};
+    if (slot *sl = slot_for(m->output, mhz)) read_slot(sl, &s);
+    else { s.period_ns = mhz_period(mhz); s.mode_mhz = mhz; }   /* no slot left: the mode's grid at phase zero */
+    int64_t p = s.period_ns;
+    int64_t k = floor_div(now_ns - s.anchor_ns, p);
     out->period_ns = p;
-    out->last_ns = base + k * p;
-    out->count = s.anchored ? s.anchor_count + (uint64_t)k : (uint64_t)k;
+    out->last_ns = s.anchor_ns + k * p;
+    /* a reader that took its time before the grid moved (a re-anchor, a mode change) and reads it
+     * after may land before the new anchor: it gets what the old grid had counted, not less */
+    int64_t c = (int64_t)s.anchor_count + k;
+    out->count = c > 0 && (uint64_t)c > s.floor_count ? (uint64_t)c : s.floor_count;
     out->present_ns = s.present_ns;
     out->presents = s.presents;
     out->anchored = s.anchored;
-    /* the rate: the mode's when it agrees with the period (within 0.1%), else the period's */
-    int64_t mp = mhz_period(mhz);
-    out->refresh_mhz = (p > mp ? p - mp : mp - p) * 1000 <= mp ? mhz : (int)((1000000000000LL + p / 2) / p);
+    /* the rate: the mode's when it agrees with the period (within 0.1%), else the period's
+     * (at most 2 kHz: the period is at least min_period_ns) */
+    int64_t mp = mhz_period(s.mode_mhz);
+    out->refresh_mhz = (p > mp ? p - mp : mp - p) * 1000 <= mp ? s.mode_mhz : (int)((1000000000000LL + p / 2) / p);
 }
 
 int64_t tt_vblank_next(int mon, int64_t after_ns)

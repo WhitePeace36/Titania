@@ -10,6 +10,10 @@
  *   dwm.exe multi        two outputs (kwin_wayland --virtual --output-count 2): each VidPn source
  *                        has its own grid (injected 144 Hz on DISPLAY2 next to DISPLAY1's 60 Hz)
  *
+ * Headless and multi also change the output's mode under the running counter and inject feedback
+ * no vblank can have (future timestamps, absurd periods, non-vsync presents only): cRefresh never
+ * decreases. multi: DwmFlush and DwmGetCompositionTimingInfo follow the focus window's output.
+ *
  * Error values: Wine's dwmapi tests (run against Windows) and the documented D3DKMT behaviour. */
 #define _WIN32_WINNT 0x0A00
 #include <stdio.h>
@@ -432,6 +436,243 @@ static void test_injected(int mon, UINT mode_hz)
     CHECK(close_to(out[0], 1000000000LL / mode_hz, 1));
 }
 
+/* ---------------------------------------------------------------- mode changes, feedback sanity */
+#define HOOK_MODE 0x10000        /* in[0]: the output's new mode refresh (mHz), -1: the original */
+#define HOOK_MODE_LAZY 0x20000   /* the same, noticed by a reader first */
+#define HOOK_DWM_MONITOR 0x40000
+#define HOOK_FORGET 0x80000
+static int set_mode(int mon, LONGLONG mhz, int lazy, LONGLONG *out)
+{
+    LONGLONG in[4] = { mhz, 0, 0, 0 };
+    return p_hook((lazy ? HOOK_MODE_LAZY : HOOK_MODE) | mon, in, out);
+}
+static volatile LONG mode_stop, mode_back, mode_reads;
+static int mode_mon;
+static DWORD WINAPI mode_reader(void *p)
+{
+    LONGLONG out[6], last = 0;
+    DWM_TIMING_INFO t;
+    ULONGLONG lastc = 0;
+    (void)p;
+    while (!mode_stop) {
+        if (!p_hook(mode_mon, NULL, out) || out[2] < last) InterlockedIncrement(&mode_back);
+        last = out[2];
+        if (mode_mon == 0) {   /* the same counter as a program sees it */
+            if (!timing(&t) || t.cRefresh < lastc) InterlockedIncrement(&mode_back);
+            lastc = t.cRefresh;
+        }
+        InterlockedIncrement(&mode_reads);
+    }
+    return 0;
+}
+static DWORD WINAPI mode_waiter(void *p)
+{
+    KMT_WAITFORVBLANK w = { adapter, 0, (UINT)mode_mon };
+    LONGLONG st = qpc();
+    p_wait(&w);
+    *(LONGLONG *)p = qpc() - st;
+    return 0;
+}
+/* the output's mode changes under a running counter. Bug: the count was the time since the
+ * anchor (CLOCK_MONOTONIC zero without feedback) divided by the *current* mode's period, so a
+ * switch from 144 Hz to 60 Hz took cRefresh back by uptime * 84 (unsigned deltas of a program
+ * explode); with feedback it stayed below the old value after the first new feedback, too. */
+static void test_mode_change(int mon, UINT mode_hz)
+{
+    LONGLONG a[6], b[6], c[6], in[4];
+    if (!p_hook || !p_hook(mon, NULL, a)) { printf("skip: no TitaniaVblankTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    mode_mon = mon;
+    /* misuse of the hook's mode call: no data, unknown operation */
+    CHECK(!p_hook(HOOK_MODE | mon, NULL, b) && !p_hook(0x100000 | mon, NULL, b) && !p_hook(HOOK_DWM_MONITOR, NULL, NULL));
+    CHECK(p_hook(HOOK_FORGET | mon, NULL, a) && a[4] == 0 && a[3] == 0);
+
+    /* unanchored: up to 144 Hz, the counter continues (no jump back, none ahead) */
+    CHECK(set_mode(mon, 144000, 0, b));
+    CHECK(b[0] == 6944444 && b[5] == 144000 && b[4] == 0);
+    CHECK(b[2] >= a[2] && b[2] <= a[2] + 3);
+    if (mon == 0) {
+        DWM_TIMING_INFO t;
+        CHECK(timing(&t) && t.rateRefresh.uiNumerator == 144 && t.rateRefresh.uiDenominator == 1 && t.qpcRefreshPeriod == 69444);
+        CHECK(t.cRefresh >= (ULONGLONG)b[2] && t.cRefresh <= (ULONGLONG)b[2] + 3);
+    }
+    /* it now counts 144 per second, on one grid */
+    Sleep(100);
+    CHECK(p_hook(mon, NULL, c));
+    CHECK(c[2] - b[2] >= 13 && c[2] - b[2] <= 40 && c[2] - b[2] == (c[1] - b[1]) / 6944444 && (c[1] - b[1]) % 6944444 == 0);
+    /* down to 60 Hz: the bug case */
+    CHECK(set_mode(mon, 60000, 0, b));
+    CHECK(b[0] == 16666667 && b[5] == 60000 && b[2] >= c[2] && b[2] <= c[2] + 3);
+    /* a reader sees the new mode before the event thread reported it: the same rebase */
+    CHECK(set_mode(mon, 30000, 1, c));
+    CHECK(c[0] == 33333333 && c[5] == 30000 && c[2] >= b[2] && c[2] <= b[2] + 3);
+    /* the same mode again: nothing moves */
+    CHECK(set_mode(mon, 30000, 0, b));
+    CHECK(b[0] == c[0] && (b[1] - c[1]) % 33333333 == 0 && b[2] - c[2] == (b[1] - c[1]) / 33333333);
+    /* modes without a usable refresh (0: unknown, as virtual outputs send; negative; absurd): 60 Hz */
+    CHECK(set_mode(mon, 0, 0, c) && c[0] == 16666667 && c[5] == 60000 && c[2] >= b[2]);
+    CHECK(set_mode(mon, 240000, 0, b) && b[0] == 4166667 && b[2] >= c[2]);
+    CHECK(set_mode(mon, -5, 0, c) && c[0] == 16666667 && c[2] >= b[2]);
+    CHECK(set_mode(mon, 2000000000, 1, b) && b[0] == 16666667 && b[5] == 60000 && b[2] >= c[2]);
+    CHECK(set_mode(mon, 999, 0, c) && c[0] == 16666667 && c[2] >= b[2]);
+    CHECK(set_mode(mon, 1000, 0, b) && b[0] == 1000000000 && b[5] == 1000 && b[2] >= c[2]);   /* 1 Hz: the slowest taken */
+
+    /* a waiter sleeping towards the 1 Hz grid's vblank (>= 0.9 s away: the grid continues from
+     * the 60 Hz grid's last vblank) is re-aimed by the mode change */
+    LONGLONG waited = 0;
+    HANDLE th = CreateThread(NULL, 0, mode_waiter, &waited, 0, NULL);
+    Sleep(50);
+    CHECK(WaitForSingleObject(th, 0) == WAIT_TIMEOUT);
+    CHECK(set_mode(mon, 144000, 0, c) && c[2] >= b[2]);
+    CHECK(WaitForSingleObject(th, 500) == WAIT_OBJECT_0);
+    CHECK(waited >= 450000 && waited < 5000000);
+    CloseHandle(th);
+
+    /* anchored and idle for a while (the review's case: feedback 200 ms ago at 144 Hz), then
+     * 60 Hz: the periods counted at 144 Hz stay counted, also after the first 60 Hz feedback */
+    LONGLONG P = 6944444, P60 = 16666667;
+    in[0] = qpc() * 100 - 1000; in[1] = P; in[2] = 7000; in[3] = 1;
+    CHECK(p_hook(mon, in, a) && a[4] == 1 && a[0] == P);
+    Sleep(200);
+    CHECK(p_hook(mon, NULL, a));
+    CHECK(set_mode(mon, 60000, 0, b));
+    CHECK(b[0] == P60 && b[5] == 60000 && b[4] == 1 && b[2] >= a[2] && b[2] <= a[2] + 3);
+    in[0] = qpc() * 100 - 1000; in[1] = P60; in[2] = 7001; in[3] = 1;   /* the compositor's counter is not diffed across the change */
+    CHECK(p_hook(mon, in, c));
+    CHECK(c[0] == P60 && c[2] >= b[2] && c[2] <= b[2] + 3);
+    /* feedback still on its way from before the change (the old period, older than the rebased
+     * grid's vblank or not): never back */
+    in[0] = qpc() * 100 - 500; in[1] = P; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, a) && a[2] >= c[2]);
+    /* VRR feedback (refresh 0) after a mode change: the new mode's period, not the old feedback's */
+    CHECK(set_mode(mon, 120000, 0, b) && b[0] == 8333333 && b[2] >= a[2]);
+    in[0] = qpc() * 100 - 500; in[1] = 0; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, c) && c[0] == 8333333 && c[2] >= b[2]);
+
+    /* modes flipping while two threads read: no reader ever sees the counter go back */
+    mode_stop = 0; mode_back = 0; mode_reads = 0;
+    HANDLE rd[2];
+    for (int i = 0; i < 2; i++) rd[i] = CreateThread(NULL, 0, mode_reader, NULL, 0, NULL);
+    static const LONGLONG modes[] = { 240000, 24000, 144000, 59940, 1000, 360000, 60000, 0 };
+    LONGLONG last = c[2];
+    for (int i = 0; i < 400; i++) {
+        CHECK(set_mode(mon, modes[i % 8], i & 1, a));
+        if (a[2] < last) { CHECK(a[2] >= last); break; }
+        last = a[2];
+        if (i % 50 == 0) Sleep(1);
+    }
+    mode_stop = 1;
+    CHECK(WaitForMultipleObjects(2, rd, TRUE, 5000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 2; i++) CloseHandle(rd[i]);
+    CHECK(mode_back == 0 && mode_reads > 100);
+
+    /* back to the monitor's own mode */
+    CHECK(set_mode(mon, -1, 0, b) && b[2] >= last);
+    CHECK(close_to(b[0], 1000000000LL / mode_hz, 1) || b[0] == 16666667 /* a compositor's output without a refresh */);
+    in[0] = qpc() * 100 - 1000; in[1] = b[0]; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, c) && c[0] == b[0] && c[2] >= b[2]);
+}
+
+/* what a compositor may send that is no usable vblank */
+static void test_feedback_sanity(int mon)
+{
+    LONGLONG a[6], b[6], c[6], in[4];
+    if (!p_hook || !p_hook(mon, NULL, a)) return;
+    LONGLONG P = a[0];
+    KMT_WAITFORVBLANK w = { adapter, 0, (UINT)mon };
+
+    /* a timestamp ahead of now (a predicted present). Bug: the anchor went into the future and
+     * the counter back by the periods until then (336710 -> 336708 in the review). */
+    in[0] = qpc() * 100 - 1000; in[1] = P; in[2] = 100; in[3] = 1;
+    CHECK(p_hook(mon, in, a) && a[4] == 1);
+    LONGLONG fut = qpc() * 100 + 3 * P + P / 3;
+    in[0] = fut; in[2] = 104;
+    CHECK(p_hook(mon, in, b));
+    LONGLONG now = qpc() * 100;
+    CHECK(b[2] >= a[2] && b[2] <= a[2] + 2);
+    CHECK(b[1] <= now + 100 && (fut - b[1]) % P == 0);   /* the last vblank is not ahead; the phase is the feedback's */
+    if (mon == 0) {
+        DWM_TIMING_INFO t;
+        CHECK(timing(&t) && (LONGLONG)t.qpcCompose <= qpc() && (LONGLONG)t.qpcVBlank <= qpc());   /* nor is the last present */
+    }
+    /* the counter reaches the compositor's count for that vblank when it comes: 104 - 100 after a */
+    p_wait(&w); p_wait(&w); p_wait(&w); p_wait(&w); p_wait(&w);
+    CHECK(p_hook(mon, NULL, c));
+    CHECK(c[2] > b[2] && (c[1] - b[1]) % P == 0 && c[2] - b[2] == (c[1] - b[1]) / P);
+    LONGLONG at_fut = c[2] - (c[1] - fut) / P;   /* the count at the predicted vblank */
+    CHECK(at_fut - a[2] >= 3 && at_fut - a[2] <= 5);
+    /* the real feedback for that vblank: the compositor's counter leads to the same count */
+    in[0] = fut; in[2] = 104;
+    CHECK(p_hook(mon, in, b));
+    CHECK(b[2] - (b[1] - fut) / P == at_fut && (b[1] - fut) % P == 0);
+    /* more than a second ahead: another clock's time, a present but no vblank of this grid */
+    CHECK(p_hook(mon, NULL, a));
+    in[0] = qpc() * 100 + 10000000000LL; in[1] = P; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, b));
+    CHECK(b[3] == a[3] + 1 && (b[1] - a[1]) % P == 0 && b[2] - a[2] == (b[1] - a[1]) / P && b[1] <= qpc() * 100 + 100);
+    if (mon == 0) {
+        DWM_TIMING_INFO t;
+        CHECK(timing(&t) && (LONGLONG)t.qpcCompose <= qpc());
+    }
+    in[0] = 0x7fffffffffffff00LL;   /* no overflow in the comparison either */
+    CHECK(p_hook(mon, in, c) && c[3] == b[3] + 1 && (c[1] - b[1]) % P == 0 && c[2] >= b[2]);
+    /* far in the past / negative: out of order, the grid stays */
+    in[0] = -5000000000LL;
+    CHECK(p_hook(mon, in, b) && b[3] == c[3] + 1 && (b[1] - c[1]) % P == 0 && b[2] >= c[2]);
+
+    /* a refresh period below 500 us. Bug: 1 ns was taken as the period: the rate overflowed an
+     * int (-727379968 mHz) and every wait returned at once (2.5 million DwmFlush per second). */
+    static const LONGLONG tiny[] = { 1, 1000, 499999, -1, -6944444 };
+    for (int i = 0; i < 5; i++) {
+        in[0] = qpc() * 100 - 1000; in[1] = tiny[i]; in[2] = 0; in[3] = 1;
+        CHECK(p_hook(mon, in, b));
+        CHECK(b[0] == P && b[5] > 0 && close_to(b[5], 1000000000000LL / P, 2) && b[2] >= c[2]);
+    }
+    LONGLONG st = qpc();
+    for (int i = 0; i < 4; i++) CHECK(p_wait(&w) == 0);
+    CHECK(qpc() - st >= 3 * P / 100);
+    if (mon == 0) {
+        st = qpc();
+        for (int i = 0; i < 4; i++) CHECK(DwmFlush() == S_OK);
+        CHECK(qpc() - st >= 3 * P / 100);
+        DWM_TIMING_INFO t;
+        CHECK(timing(&t) && t.qpcRefreshPeriod == (ULONGLONG)(P / 100) && t.rateRefresh.uiNumerator > 0 && t.rateRefresh.uiNumerator < 0x7fffffff);
+    }
+    /* the bounds themselves are taken: 2 kHz and 1 Hz */
+    in[0] = qpc() * 100 - 1000; in[1] = 500000;
+    CHECK(p_hook(mon, in, b) && b[0] == 500000 && b[5] == 2000000);
+    in[0] = qpc() * 100 - 1000; in[1] = 1000000000;
+    CHECK(p_hook(mon, in, c) && c[0] == 1000000000 && c[5] == 1000 && c[2] >= b[2]);
+    in[0] = qpc() * 100 - 1000; in[1] = 1000000001;
+    CHECK(p_hook(mon, in, b) && b[0] == 1000000000 && b[2] >= c[2]);
+    in[0] = qpc() * 100 - 1000; in[1] = P;
+    CHECK(p_hook(mon, in, c) && c[0] == P && c[2] >= b[2]);
+
+    /* an output that never flags vsync, presenting faster than twice its refresh rate, without a
+     * compositor counter (tearing from the start). Bug: each anchor was less than half a period
+     * after the last, the rounded difference 0: the counter advanced 3 in a second instead of 144. */
+    CHECK(p_hook(HOOK_FORGET | mon, NULL, a) && a[4] == 0 && a[3] == 0 && a[0] == P && a[2] >= c[2]);
+    st = qpc();
+    int n = 0;
+    while (qpc() - st < 5000000) {
+        in[0] = qpc() * 100 - 100000; in[1] = P; in[2] = 0; in[3] = 0;
+        CHECK(p_hook(mon, in, b));
+        if (b[2] < a[2] || b[4] != 1) { CHECK(b[2] >= a[2] && b[4] == 1); break; }
+        n++;
+        LONGLONG until = qpc() + P / 100 / 5;   /* five presents per refresh */
+        while (qpc() < until) Sleep(0);
+    }
+    CHECK(p_hook(mon, NULL, b));
+    LONGLONG want = (qpc() - st) * 100 / P;
+    printf("non-vsync feedback: %d presents, counter +%lld in %lld periods\n", n, b[2] - a[2], want);
+    CHECK(n > want * 3);
+    CHECK(b[2] - a[2] >= want - 2 && b[2] - a[2] <= want + want / 4 + 3);
+    /* vsync feedback ends that: tearing presents no longer move the grid */
+    in[0] = qpc() * 100 - 1000; in[1] = P; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, a) && a[2] >= b[2]);
+    in[0] = qpc() * 100 - 100; in[3] = 0;
+    CHECK(p_hook(mon, in, b) && (b[1] - a[1]) % P == 0 && b[2] >= a[2]);
+}
+
 /* ---------------------------------------------------------------- real compositor feedback */
 static LRESULT CALLBACK paint_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -483,6 +724,67 @@ static void test_wayland(UINT hz)
     DestroyWindow(h);
 }
 
+/* DwmFlush and DwmGetCompositionTimingInfo describe one monitor: the focus window's.
+ * Bug: the timing info was always monitor 0's while DwmFlush waited on the focus window's
+ * monitor: with focus on the other output, qpcVBlank + qpcRefreshPeriod predicted another grid
+ * than the one DwmFlush returned on. */
+static void test_dwm_monitor_multi(void)
+{
+    LONGLONG out[6], in[4];
+    DWM_TIMING_INFO t;
+    if (!p_hook || !p_hook(HOOK_DWM_MONITOR, NULL, out)) return;
+    CHECK(out[0] == 0);   /* no window: the primary */
+    in[0] = qpc() * 100 - 1000; in[1] = 10000000; in[2] = 0; in[3] = 1;   /* DISPLAY1 at 100 Hz, DISPLAY2 at 144 Hz */
+    CHECK(p_hook(0, in, out) && out[0] == 10000000);
+    in[0] = qpc() * 100 - 1000; in[1] = 6944444;
+    CHECK(p_hook(1, in, out) && out[0] == 6944444);
+    CHECK(timing(&t) && t.qpcRefreshPeriod == 100000 && t.rateRefresh.uiNumerator == 100);
+    /* a window filling DISPLAY2 (fullscreen there) with the keyboard focus */
+    DEVMODEW dm = { 0 }; dm.dmSize = sizeof dm;
+    CHECK(EnumDisplaySettingsW(L"\\\\.\\DISPLAY2", ENUM_CURRENT_SETTINGS, &dm));
+    WNDCLASSA wc = { 0 };
+    wc.lpfnWndProc = paint_proc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "dwmtest";
+    RegisterClassA(&wc);
+    HWND h = CreateWindowA("dwmtest", "dwm", WS_POPUP | WS_VISIBLE, dm.dmPosition.x, dm.dmPosition.y, (int)dm.dmPelsWidth, (int)dm.dmPelsHeight, NULL, NULL, NULL, NULL);
+    CHECK(h != NULL);
+    SetForegroundWindow(h); SetFocus(h);
+    LONGLONG end = qpc() + 20000000;
+    MSG msg;
+    out[0] = 0;
+    while (qpc() < end && out[0] != 1) {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        InvalidateRect(h, NULL, FALSE);
+        UpdateWindow(h);
+        Sleep(10);
+        p_hook(HOOK_DWM_MONITOR, NULL, out);
+    }
+    KMT_OPENADAPTERFROMHDC o = { GetDC(h) };
+    CHECK(p_open_hdc(&o) == 0);
+    ReleaseDC(h, o.hDc);
+    printf("window on source %u, composition monitor %lld\n", o.VidPnSourceId, out[0]);
+    if (out[0] != 1) printf("skip: the compositor did not give the window on DISPLAY2 the keyboard focus\n");
+    else {
+        CHECK(o.VidPnSourceId == 1);
+        Sleep(300);   /* the compositor's feedback for the paints above has come */
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        in[0] = qpc() * 100 - 1000; in[1] = 10000000; in[2] = 0; in[3] = 1;
+        CHECK(p_hook(0, in, out) && out[0] == 10000000);
+        in[0] = qpc() * 100 - 1000; in[1] = 6944444;
+        CHECK(p_hook(1, in, out) && out[0] == 6944444);
+        CHECK(timing(&t) && t.qpcRefreshPeriod == 69444 && t.rateRefresh.uiNumerator == 144);
+        CHECK(on_grid((LONGLONG)t.qpcVBlank, out[1] / 100, 69444));
+        DwmFlush();
+        LONGLONG st = qpc();
+        for (int i = 0; i < 12; i++) CHECK(DwmFlush() == S_OK);
+        LONGLONG el = qpc() - st;
+        printf("12 DwmFlush with focus on DISPLAY2: %.2f ms\n", el / 1e4);
+        CHECK(el >= 11 * 69444 && el < 12 * 100000 * 3 / 4);
+    }
+    DestroyWindow(h);
+    /* the focus window gone: the primary again */
+    CHECK(p_hook(HOOK_DWM_MONITOR, NULL, out) && out[0] == 0);
+}
+
 int main(int argc, char **argv)
 {
     load();
@@ -524,6 +826,10 @@ int main(int argc, char **argv)
                 KMT_GETSCANLINE s1 = { adapter, 1 }, s0 = { adapter, 0 };
                 CHECK(p_scanline(&s1) == 0 && p_scanline(&s0) == 0);
             }
+            test_mode_change(1, hz1);
+            test_feedback_sanity(1);
+            grid_tol = 4;
+            test_dwm_monitor_multi();
         }
         if (!fails) printf("DWM MULTI OK\n");
         return fails;
@@ -538,6 +844,10 @@ int main(int argc, char **argv)
     test_concurrent();
     test_injected(0, 60);
     test_flush(60);
+    test_mode_change(0, 60);
+    test_feedback_sanity(0);
+    test_flush(60);
+    test_timing_info(60);
     if (!fails) printf("DWM OK\n");
     return fails;
 }

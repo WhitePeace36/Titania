@@ -849,13 +849,19 @@ static WINAPI UINT tt_timeSetEvent(UINT d, UINT r, void *cb, DWORD_PTR u, UINT f
 static WINAPI UINT tt_timeKillEvent(UINT id) { (void)id; return 0; }
 
 static WINAPI LONG tt_DwmIsCompositionEnabled(BOOL *e) { *e = TRUE; return S_OK; }
-/* DwmFlush: returns at the next composition, i.e. the next vblank of the monitor this process's
- * focus window is on (else the primary's), on the grid of wp_presentation feedback. Not alertable. */
-static WINAPI LONG tt_DwmFlush(void)
+/* the monitor whose vblanks are "the composition" for this process: the one its focus window is
+ * on, else the primary. DwmFlush and DwmGetCompositionTimingInfo agree on it: a program that
+ * predicts the next DwmFlush from qpcVBlank + qpcRefreshPeriod gets the grid it then waits on. */
+static int dwm_monitor(void)
 {
     int mon = tt_wl_focus_monitor();
-    if (mon < 0 || mon >= tt_wl_monitor_count()) mon = 0;
-    tt_vblank_wait(mon, tt_vblank_now());
+    return mon < 0 || mon >= tt_wl_monitor_count() ? 0 : mon;
+}
+/* DwmFlush: returns at the next composition, i.e. the next vblank of dwm_monitor(), on the grid
+ * of wp_presentation feedback. Not alertable. */
+static WINAPI LONG tt_DwmFlush(void)
+{
+    tt_vblank_wait(dwm_monitor(), tt_vblank_now());
     return S_OK;
 }
 static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
@@ -868,8 +874,8 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n) { (void)h; (void)a; (void)v; (void)n; return S_OK; }
 static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m) { (void)h; (void)m; return S_OK; }
 static WINAPI LONG tt_DwmEnableMMCSS(BOOL e) { (void)e; return S_OK; }
-/* DWM_TIMING_INFO (pack 1, 292 bytes): the primary's vblank grid in QPC units (Titania's QPC is
- * CLOCK_MONOTONIC in 100 ns). Since Windows 8.1 hwnd must be NULL. Integer rates are {Hz, 1} as
+/* DWM_TIMING_INFO (pack 1, 292 bytes): the vblank grid DwmFlush waits on (dwm_monitor) in QPC
+ * units (Titania's QPC is CLOCK_MONOTONIC in 100 ns). Since Windows 8.1 hwnd must be NULL. Integer rates are {Hz, 1} as
  * Windows reports them, fractional ones {mHz, 1000}. The composition fields follow the refresh
  * (the compositor composes once per vblank). */
 #pragma pack(push, 1)
@@ -893,7 +899,7 @@ static WINAPI LONG tt_DwmGetCompositionTimingInfo(HWND h, void *t)
     if (ti->cbSize != sizeof *ti) return (LONG)0x88980090;   /* MILERR_MISMATCHED_SIZE */
     if (h) return E_INVALIDARG;
     tt_vblank_info v;
-    tt_vblank_query(0, tt_vblank_now(), &v);
+    tt_vblank_query(dwm_monitor(), tt_vblank_now(), &v);
     memset(ti, 0, sizeof *ti);
     ti->cbSize = sizeof *ti;
     UINT num = v.refresh_mhz % 1000 ? (UINT)v.refresh_mhz : (UINT)(v.refresh_mhz / 1000), den = v.refresh_mhz % 1000 ? 1000 : 1;
@@ -908,12 +914,28 @@ static WINAPI LONG tt_DwmGetCompositionTimingInfo(HWND h, void *t)
 }
 /* the test hook (TITANIA_TEST_HOOKS=1): feedback for monitor mon as a wp_presentation event would
  * give it (in: CLOCK_MONOTONIC ns, refresh ns, msc, vsync; NULL: none), then that monitor's state
- * now (out: period ns, last vblank ns, count, presents, anchored, refresh mHz) */
+ * now (out: period ns, last vblank ns, count, presents, anchored, refresh mHz).
+ * mon | 0x10000: a mode change instead, in[0] the new refresh in mHz as wl_output.mode gives it
+ * (-1 restores the mode the monitor had at the first such call); mon | 0x20000: the same, seen
+ * by a reader before the event thread told vblank.cpp. mon | 0x40000: out[0] is the monitor
+ * DwmFlush and DwmGetCompositionTimingInfo use (mon ignored). mon | 0x80000: the feedback so far
+ * is forgotten first (unanchored, no vsync seen, no presents). */
 static WINAPI BOOL tt_TitaniaVblankTest(int mon, const LONGLONG *in, LONGLONG *out)
 {
+    static int saved_mhz[16], saved[16];
     const char *e = getenv("TITANIA_TEST_HOOKS");
-    if (!e || e[0] != '1' || mon < 0 || mon >= tt_wl_monitor_count()) return FALSE;
-    if (in) tt_vblank_feedback(tt_wl_monitor(mon)->output, in[0], in[1], (uint64_t)in[2], in[3] != 0);
+    int op = mon & ~0xffff;
+    mon &= 0xffff;
+    if (!e || e[0] != '1' || mon >= tt_wl_monitor_count() || (op && op != 0x10000 && op != 0x20000 && op != 0x40000 && op != 0x80000)) return FALSE;
+    if (op == 0x40000) { if (!out) return FALSE; out[0] = dwm_monitor(); return TRUE; }
+    tt_monitor *m = tt_wl_monitor(mon);
+    if (op == 0x80000) tt_vblank_test_forget(m->output);
+    else if (op) {
+        if (!in || mon >= 16) return FALSE;
+        if (!saved[mon]) { saved[mon] = 1; saved_mhz[mon] = m->refresh_mhz; }
+        m->refresh_mhz = in[0] == -1 ? saved_mhz[mon] : (int)in[0];
+        if (op == 0x10000) tt_vblank_mode(m->output, m->refresh_mhz);
+    } else if (in) tt_vblank_feedback(m->output, in[0], in[1], (uint64_t)in[2], in[3] != 0);
     if (out) {
         tt_vblank_info v;
         tt_vblank_query(mon, tt_vblank_now(), &v);

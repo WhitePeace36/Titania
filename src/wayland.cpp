@@ -173,6 +173,7 @@ static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, in
     int i = output_index(o);
     if (i < 0 || !(flags & WL_OUTPUT_MODE_CURRENT)) return;
     wl.monitors[i].native_w = w; wl.monitors[i].native_h = h; wl.monitors[i].refresh_mhz = refresh;
+    tt_vblank_mode(o, refresh);   /* the vblank counter continues over the mode change */
     if (!wl.monitors[i].logical_w) { wl.monitors[i].logical_w = w; wl.monitors[i].logical_h = h; }
 }
 static void out_done(void *d, struct wl_output *o) { tt_user_on_monitors_changed(); }
@@ -208,6 +209,7 @@ static void add_output(struct wl_output *o)
         zxdg_output_v1_add_listener(wl.xdg_outputs[wl.nmonitors], &xdg_output_listener, m);
     }
     wl.nmonitors++;
+    tt_vblank_mode(o, 0);   /* its vblank counter starts now; the mode event sets the rate */
 }
 
 int tt_wl_monitor_count(void) { tt_wl_available(); return wl.nmonitors ? wl.nmonitors : 1; }
@@ -255,7 +257,9 @@ static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t s
         ns += ((int64_t)b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
     }
     tt_wl_lock();
-    struct wl_output *o = r->out ? r->out : r->ww->out_last;
+    /* the output the frame was shown on, when it is one of ours (not one beyond the 16 monitors
+     * kept, nor another library's wl_output binding): else the output the window is on */
+    struct wl_output *o = r->out && output_index(r->out) >= 0 ? r->out : r->ww->out_last;
     if (!o && wl.nmonitors) o = (struct wl_output *)wl.monitors[0].output;
     tt_wl_unlock();
     if (o) tt_vblank_feedback(o, ns, refresh, ((uint64_t)seq_hi << 32) | seq_lo, flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC);

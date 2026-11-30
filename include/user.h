@@ -97,6 +97,8 @@ typedef struct {
     bool anchored;             /* the grid is phase-locked to real feedback */
 } tt_vblank_info;
 void    tt_vblank_feedback(void *wl_output, int64_t ns, int64_t refresh_ns, uint64_t msc, bool vsync);   /* any thread */
+void    tt_vblank_mode(void *wl_output, int refresh_mhz);   /* the output is new or its mode changed: the counter goes on */
+void    tt_vblank_test_forget(void *wl_output);            /* test hook: as if no feedback had come */
 void    tt_vblank_query(int mon, int64_t now_ns, tt_vblank_info *out);
 int64_t tt_vblank_next(int mon, int64_t after_ns);   /* the first vblank after after_ns */
 void    tt_vblank_wait(int mon, int64_t after_ns);   /* sleeps until then (futex; new feedback re-aims it) */
