@@ -1578,3 +1578,80 @@ TT_EXPORTS("psapi", psapi,
     { "GetModuleInformation", (void *)tt_K32GetModuleInformation }, { "EnumProcesses", (void *)tt_K32EnumProcesses },
     { "GetProcessMemoryInfo", (void *)tt_K32GetProcessMemoryInfo }, { "GetPerformanceInfo", (void *)tt_K32GetPerformanceInfo },
     { "EmptyWorkingSet", (void *)tt_K32EmptyWorkingSet }, { "InitializeProcessForWsWatch", (void *)tt_K32InitializeProcessForWsWatch })
+
+/* ---- GetBinaryType: kernelbase's logic on top of what NtCreateSection(SEC_IMAGE) decides ---- */
+enum { SCS_32BIT_BINARY = 0, SCS_DOS_BINARY = 1, SCS_WOW_BINARY = 2, SCS_PIF_BINARY = 3, SCS_POSIX_BINARY = 4, SCS_OS216_BINARY = 5, SCS_64BIT_BINARY = 6 };
+typedef HANDLE (WINAPI *gbt_createfile_fn)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+typedef BOOL (WINAPI *gbt_readfile_fn)(HANDLE, void *, DWORD, DWORD *, void *);
+typedef BOOL (WINAPI *gbt_setfp_fn)(HANDLE, int64_t, int64_t *, DWORD);
+typedef BOOL (WINAPI *gbt_getsize_fn)(HANDLE, int64_t *);
+typedef BOOL (WINAPI *gbt_close_fn)(HANDLE);
+static bool gbt_read(HANDLE h, uint64_t off, void *buf, DWORD n)
+{
+    static gbt_readfile_fn rf = (gbt_readfile_fn)tt_builtin_lookup("kernel32", "ReadFile");
+    static gbt_setfp_fn sfp = (gbt_setfp_fn)tt_builtin_lookup("kernel32", "SetFilePointerEx");
+    int64_t np; DWORD got = 0;
+    return sfp(h, (int64_t)off, &np, 0) && rf(h, buf, n, &got, nullptr) && got == n;
+}
+static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
+{
+    if (!name || !type) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
+    static gbt_createfile_fn cf = (gbt_createfile_fn)tt_builtin_lookup("kernel32", "CreateFileW");
+    static gbt_getsize_fn gs = (gbt_getsize_fn)tt_builtin_lookup("kernel32", "GetFileSizeEx");
+    static gbt_close_fn cl = (gbt_close_fn)tt_builtin_lookup("kernel32", "CloseHandle");
+    HANDLE h = cf(name, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* share all */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (h == (HANDLE)(intptr_t)-1) return FALSE;   /* CreateFile's error */
+    int64_t size = 0;
+    gs(h, &size);
+    /* what the image section would report */
+    enum { IMG_OK32, IMG_OK64, IMG_DLL, IMG_WIN16, IMG_NE_OS2, IMG_DOS, IMG_NOT_MZ, IMG_EMPTY, IMG_OTHER } kind = IMG_NOT_MZ;
+    BYTE mz[64];
+    if (!size) kind = IMG_EMPTY;
+    else if (size >= 64 && gbt_read(h, 0, mz, 64) && mz[0] == 'M' && mz[1] == 'Z') {
+        uint32_t lfanew = mz[0x3c] | mz[0x3d] << 8 | mz[0x3e] << 16 | (uint32_t)mz[0x3f] << 24;
+        BYTE nh[0x60];
+        kind = IMG_DOS;
+        if (lfanew >= 0x40 && (uint64_t)lfanew + sizeof nh <= (uint64_t)size && gbt_read(h, lfanew, nh, sizeof nh)) {
+            if (!memcmp(nh, "PE\0\0", 4)) {
+                uint16_t machine = nh[4] | nh[5] << 8, chars = nh[22] | nh[23] << 8, magic = nh[24] | nh[25] << 8;
+                if (chars & 0x2000 /* IMAGE_FILE_DLL */) kind = IMG_DLL;
+                else if (machine == 0x14c || machine == 0x1c4) kind = IMG_OK32;            /* i386, ARMNT */
+                else if (machine == 0x8664 || machine == 0xaa64) kind = IMG_OK64;          /* AMD64, ARM64 */
+                else if (magic == 0x10b) kind = IMG_OK32;                                   /* STATUS_INVALID_IMAGE_WIN_32 */
+                else if (magic == 0x20b) kind = IMG_OK64;                                   /* STATUS_INVALID_IMAGE_WIN_64 */
+                else kind = IMG_OTHER;
+            } else if (nh[0] == 'N' && nh[1] == 'E') kind = nh[0x36] == 1 ? IMG_NE_OS2 : IMG_WIN16;   /* ne_exetyp 1: OS/2 */
+            else if (nh[0] == 'L' && (nh[1] == 'E' || nh[1] == 'X')) kind = IMG_OTHER;
+        }
+    }
+    cl(h);
+    switch (kind) {
+    case IMG_OK32: *type = SCS_32BIT_BINARY; return TRUE;
+    case IMG_OK64: *type = SCS_64BIT_BINARY; return TRUE;
+    case IMG_WIN16: *type = SCS_WOW_BINARY; return TRUE;
+    case IMG_NE_OS2: *type = SCS_OS216_BINARY; return TRUE;
+    case IMG_DOS: *type = SCS_DOS_BINARY; return TRUE;
+    case IMG_NOT_MZ: {
+        const WCHAR *dot = nullptr;
+        for (const WCHAR *p = name; *p; p++) if (*p == '.') dot = p; else if (*p == '\\' || *p == '/') dot = nullptr;
+        auto is = [&](const char *ext) { if (!dot) return false; for (int i = 0; i < 4; i++) if (towlower(dot[i]) != (wint_t)ext[i]) return false; return !dot[4]; };
+        if (is(".com")) { *type = SCS_DOS_BINARY; return TRUE; }
+        if (is(".pif")) { *type = SCS_PIF_BINARY; return TRUE; }
+        tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */);
+        return FALSE;
+    }
+    case IMG_EMPTY: tt_set_last_error(1006 /* ERROR_FILE_INVALID: STATUS_MAPPED_FILE_SIZE_ZERO */); return FALSE;
+    default: tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE;
+    }
+}
+static WINAPI BOOL tt_GetBinaryTypeA(const char *name, DWORD *type)
+{
+    if (!name || !type) { tt_set_last_error(87); return FALSE; }
+    WCHAR *w = tt_u2w(name, -1);
+    BOOL r = tt_GetBinaryTypeW(w, type);
+    DWORD e = tt_get_last_error();
+    free(w);
+    tt_set_last_error(e);
+    return r;
+}
+TT_EXPORTS("kernel32", kernel32_binarytype, TT_X(GetBinaryTypeW), TT_X(GetBinaryTypeA), { "GetBinaryType", (void *)tt_GetBinaryTypeA })

@@ -316,6 +316,67 @@ static void test_nls(void)
     }
 }
 
+
+/* ---- GetBinaryType ---- */
+static void write_file(const char *name, const void *data, DWORD n)
+{
+    HANDLE h = CreateFileA(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w; WriteFile(h, data, n, &w, NULL); CloseHandle(h);
+}
+static void make_image(const char *name, const char *sig, WORD machine, WORD chars, WORD magic, BYTE ne_os)
+{
+    BYTE b[0x200] = { 'M', 'Z' };
+    b[0x3c] = 0x40;
+    memcpy(b + 0x40, sig, strlen(sig));
+    if (sig[0] == 'P') { memcpy(b + 0x44, &machine, 2); memcpy(b + 0x56, &chars, 2); memcpy(b + 0x58, &magic, 2); }
+    else b[0x40 + 0x36] = ne_os;
+    write_file(name, b, sizeof b);
+}
+static void test_binary_type(void)
+{
+    DWORD t = 99; char self[MAX_PATH];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    CHECK(GetBinaryTypeA(self, &t) && t == (sizeof(void *) == 8 ? SCS_64BIT_BINARY : SCS_32BIT_BINARY));
+    make_image("gbt_x64.exe", "PE\0\0", 0x8664, 0x0022, 0x20b, 0);
+    make_image("gbt_x86.exe", "PE\0\0", 0x014c, 0x0102, 0x10b, 0);
+    make_image("gbt_arm64.exe", "PE\0\0", 0xaa64, 0x0022, 0x20b, 0);
+    make_image("gbt_dll.dll", "PE\0\0", 0x8664, 0x2022, 0x20b, 0);
+    make_image("gbt_win16.exe", "NE", 0, 0, 0, 2);
+    make_image("gbt_os2.exe", "NE", 0, 0, 0, 1);
+    BYTE dos[0x80] = { 'M', 'Z' };   /* no new-style header */
+    write_file("gbt_dos.exe", dos, sizeof dos);
+    write_file("gbt_text.com", "echo", 4);
+    write_file("gbt_text.pif", "echo", 4);
+    write_file("gbt_text.bat", "@echo off", 9);
+    write_file("gbt_empty.exe", "", 0);
+    t = 99; CHECK(GetBinaryTypeW(L"gbt_x64.exe", &t) && t == SCS_64BIT_BINARY);
+    t = 99; CHECK(GetBinaryTypeA("gbt_x86.exe", &t) && t == SCS_32BIT_BINARY);
+    t = 99; CHECK(GetBinaryTypeW(L"gbt_arm64.exe", &t) && t == SCS_64BIT_BINARY);
+    t = 99; CHECK(GetBinaryTypeW(L"gbt_win16.exe", &t) && t == SCS_WOW_BINARY);
+    t = 99; CHECK(GetBinaryTypeW(L"gbt_os2.exe", &t) && t == SCS_OS216_BINARY);
+    t = 99; CHECK(GetBinaryTypeW(L"gbt_dos.exe", &t) && t == SCS_DOS_BINARY);
+    t = 99; CHECK(GetBinaryTypeW(L"gbt_text.com", &t) && t == SCS_DOS_BINARY);   /* not MZ: by extension */
+    t = 99; CHECK(GetBinaryTypeA("GBT_TEXT.PIF", &t) && t == SCS_PIF_BINARY);
+    /* failures: DLLs, scripts and data are not executables */
+    SetLastError(0xdeadbeef); t = 99;
+    CHECK(!GetBinaryTypeW(L"gbt_dll.dll", &t) && GetLastError() == ERROR_BAD_EXE_FORMAT && t == 99);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetBinaryTypeW(L"gbt_text.bat", &t) && GetLastError() == ERROR_BAD_EXE_FORMAT);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetBinaryTypeA("gbt_empty.exe", &t) && GetLastError() == ERROR_FILE_INVALID);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetBinaryTypeW(L"gbt_no_such_file.exe", &t) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetBinaryTypeA("gbt_no_such_dir\\x.exe", &t) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetBinaryTypeW(L"gbt_x64.exe", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetBinaryTypeA(NULL, &t) && GetLastError() == ERROR_INVALID_PARAMETER);
+    static const char *const files[] = { "gbt_x64.exe", "gbt_x86.exe", "gbt_arm64.exe", "gbt_dll.dll", "gbt_win16.exe", "gbt_os2.exe",
+                                         "gbt_dos.exe", "gbt_text.com", "gbt_text.pif", "gbt_text.bat", "gbt_empty.exe" };
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) DeleteFileA(files[i]);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -832,6 +893,7 @@ int main(int argc, char **argv)
     /* SetHandleCount: Win32 has no limit (Unigine Heaven calls it) */
     CHECK(SetHandleCount(20) == 20 && SetHandleCount(255) == 255);
     test_nls();
+    test_binary_type();
 
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
