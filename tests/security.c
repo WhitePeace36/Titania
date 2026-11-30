@@ -12,6 +12,8 @@
 #include <dpapi.h>
 #include <shlobj.h>
 #include <iads.h>
+#include <evntrace.h>
+#include <evntcons.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -648,6 +650,88 @@ static void test_sddl(void)
     }
 }
 
+/* ---- ETW controllers and consumers: Titania has no trace sessions. Bug: StartTrace, ControlTrace,
+ * OpenTrace, ProcessTrace, ... (imported by CEF's libcef.dll and Chrome's elevated tracing service)
+ * were unresolved imports that returned 0 = ERROR_SUCCESS without filling the session handle. */
+static void test_etw(void)
+{
+    struct { EVENT_TRACE_PROPERTIES p; WCHAR name[64]; } props;
+    EVENT_TRACE_PROPERTIES *pp = &props.p, *arr[2] = { &props.p, &props.p };
+    TRACEHANDLE h = 0x1234;
+    ULONG n = 77;
+    static const GUID prov = { 0x12345678, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    CHECK(sizeof(EVENT_TRACE_PROPERTIES) == 120);
+    memset(&props, 0, sizeof props);
+    props.p.Wnode.BufferSize = sizeof props; props.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    props.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE; props.p.LoggerNameOffset = sizeof props.p;
+    /* StartTrace: argument checks, then "not supported"; the handle is cleared */
+    CHECK(StartTraceW(NULL, L"TitaniaTest", pp) == ERROR_INVALID_PARAMETER);
+    CHECK(StartTraceW(&h, NULL, pp) == ERROR_INVALID_PARAMETER && h == 0x1234);
+    CHECK(StartTraceW(&h, L"", pp) == ERROR_INVALID_PARAMETER);
+    CHECK(StartTraceW(&h, L"TitaniaTest", NULL) == ERROR_INVALID_PARAMETER);
+    props.p.Wnode.BufferSize = sizeof props.p - 1;
+    CHECK(StartTraceW(&h, L"TitaniaTest", pp) == ERROR_BAD_LENGTH && h == 0x1234);
+    props.p.Wnode.BufferSize = sizeof props;
+    CHECK(StartTraceW(&h, L"TitaniaTest", pp) == ERROR_NOT_SUPPORTED && h == 0);
+    h = 5; CHECK(StartTraceA(&h, "TitaniaTest", pp) == ERROR_NOT_SUPPORTED && h == 0);
+    /* controlling a session: none exists under any name or handle */
+    CHECK(ControlTraceW(0, L"NT Kernel Logger", pp, EVENT_TRACE_CONTROL_QUERY) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(ControlTraceA(0, "TitaniaTest", pp, EVENT_TRACE_CONTROL_STOP) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(ControlTraceW(42, NULL, pp, EVENT_TRACE_CONTROL_FLUSH) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(ControlTraceW(0, NULL, pp, EVENT_TRACE_CONTROL_QUERY) == ERROR_INVALID_PARAMETER);
+    CHECK(ControlTraceW(0, L"TitaniaTest", pp, 99) == ERROR_INVALID_PARAMETER);
+    CHECK(ControlTraceW(0, L"TitaniaTest", NULL, EVENT_TRACE_CONTROL_QUERY) == ERROR_INVALID_PARAMETER);
+    props.p.Wnode.BufferSize = 16;
+    CHECK(ControlTraceW(0, L"TitaniaTest", pp, EVENT_TRACE_CONTROL_QUERY) == ERROR_BAD_LENGTH);
+    props.p.Wnode.BufferSize = sizeof props;
+    CHECK(QueryTraceW(0, L"TitaniaTest", pp) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(StopTraceW(0, L"TitaniaTest", pp) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(StopTraceA(0, "TitaniaTest", pp) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(FlushTraceW(0, L"TitaniaTest", pp) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(UpdateTraceW(0, L"TitaniaTest", pp) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    /* QueryAllTraces lists no session */
+    CHECK(QueryAllTracesW(arr, 2, &n) == ERROR_SUCCESS && n == 0);
+    n = 77; CHECK(QueryAllTracesA(arr, 1, &n) == ERROR_SUCCESS && n == 0);
+    CHECK(QueryAllTracesW(arr, 0, &n) == ERROR_INVALID_PARAMETER);
+    CHECK(QueryAllTracesW(NULL, 2, &n) == ERROR_INVALID_PARAMETER);
+    CHECK(QueryAllTracesW(arr, 2, NULL) == ERROR_INVALID_PARAMETER);
+    arr[1] = NULL; CHECK(QueryAllTracesW(arr, 2, &n) == ERROR_INVALID_PARAMETER);
+    /* enabling a provider into a session that cannot exist */
+    CHECK(EnableTraceEx2(1, &prov, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION, 0, 0, 0, NULL) == ERROR_INVALID_HANDLE);
+    CHECK(EnableTraceEx2(0, &prov, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION, 0, 0, 0, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(EnableTraceEx2(1, NULL, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION, 0, 0, 0, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(EnableTraceEx2(1, &prov, 9, TRACE_LEVEL_INFORMATION, 0, 0, 0, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(EnableTrace(TRUE, 0, TRACE_LEVEL_VERBOSE, &prov, 1) == ERROR_INVALID_HANDLE);
+    CHECK(EnableTrace(5, 0, TRACE_LEVEL_VERBOSE, &prov, 1) == ERROR_INVALID_PARAMETER);
+    CHECK(EnableTraceEx(&prov, NULL, 1, 1, TRACE_LEVEL_VERBOSE, 0, 0, 0, NULL) == ERROR_INVALID_HANDLE);
+    /* consumers: a real-time session that does not exist, a log file that does not exist */
+    EVENT_TRACE_LOGFILEW lf; memset(&lf, 0, sizeof lf);
+    lf.LoggerName = (WCHAR *)L"TitaniaTest"; lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    SetLastError(0xdeadbeef);
+    CHECK(OpenTraceW(&lf) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_WMI_INSTANCE_NOT_FOUND);
+    memset(&lf, 0, sizeof lf); lf.LogFileName = (WCHAR *)L"C:\\no\\such\\trace.etl";
+    SetLastError(0xdeadbeef);
+    CHECK(OpenTraceW(&lf) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    memset(&lf, 0, sizeof lf);
+    SetLastError(0xdeadbeef); CHECK(OpenTraceW(&lf) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(OpenTraceW(NULL) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_INVALID_PARAMETER);
+    EVENT_TRACE_LOGFILEA lfa; memset(&lfa, 0, sizeof lfa); lfa.LogFileName = (char *)"C:\\no\\such\\trace.etl";
+    SetLastError(0xdeadbeef); CHECK(OpenTraceA(&lfa) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    h = 1;
+    CHECK(ProcessTrace(&h, 1, NULL, NULL) == ERROR_INVALID_HANDLE);
+    CHECK(ProcessTrace(NULL, 1, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(ProcessTrace(&h, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(CloseTrace(1) == ERROR_INVALID_HANDLE);
+    CHECK(CloseTrace(INVALID_PROCESSTRACE_HANDLE) == ERROR_INVALID_HANDLE);
+    ULONG v = 0;
+    CHECK(TraceSetInformation(1, TraceGuidQueryList, &v, sizeof v) == ERROR_INVALID_HANDLE);
+    CHECK(TraceSetInformation(1, TraceGuidQueryList, NULL, 4) == ERROR_INVALID_PARAMETER);
+    CHECK(TraceQueryInformation(1, TraceGuidQueryList, &v, sizeof v, &n) == ERROR_INVALID_HANDLE);
+    /* WPP: no logger handle is ever enabled */
+    CHECK(TraceMessage(1, TRACE_MESSAGE_SEQUENCE, &prov, 1, NULL) == ERROR_INVALID_HANDLE);
+    CHECK(GetTraceLoggerHandle(NULL) == (TRACEHANDLE)INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
+}
+
 int main(void)
 {
     /* ---- token ---- */
@@ -747,6 +831,7 @@ int main(void)
     test_bcrypt_asym();
     test_capi_sym();
     test_sddl();
+    test_etw();
 
     /* ---- crypt32: system ROOT store, properties, names, chains ---- */
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
