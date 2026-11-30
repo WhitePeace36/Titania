@@ -877,8 +877,20 @@ the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel checks
   `GetQueuedCompletionStatusEx`; waiters spin briefly before sleeping like kernel-object waits.
   The last `CloseHandle` of an object cancels its pending operations (objects count handles apart
   from references); `CancelIo` cancels only the calling thread's operations. Named pipes
-  (`pipe.cpp`) are Unix-domain sockets (SEQPACKET for message pipes) under
-  `$XDG_RUNTIME_DIR/titania-pipes`.
+  (`pipe.cpp`) are Unix-domain sockets (SEQPACKET for message pipes), one listening socket per
+  instance, under `$XDG_RUNTIME_DIR/titania-pipes`; a shared namespace page per pipe name holds
+  the instances' states (listening, connected, disconnected) for all processes, each slot kept
+  alive by an OFD lock of its server, so `ERROR_PIPE_BUSY`, `nMaxInstances`, `WaitNamedPipe`
+  and `DisconnectNamedPipe` behave as on Windows across processes. Partial message reads keep the
+  rest per pipe end (`ERROR_MORE_DATA`). ntdll has the NT side (`NtCreateNamedPipeFile`,
+  `\Device\NamedPipe\`, `FSCTL_PIPE_*`, synchronous).
+- Share modes and delete semantics (`share.cpp`): per inode a lock file in
+  `$XDG_RUNTIME_DIR/titania-share` whose OFD locks record, per process, opens that read, write
+  or delete, opens that deny them, any open, and running images; byte 0 guards
+  check-and-register. A crashed process's locks vanish with it. `DeleteFile`/`RemoveDirectory`
+  use POSIX semantics (Windows 10 1809+); dispositions and `DELETE_ON_CLOSE` make the file
+  delete-pending until its last open anywhere closes. The C runtime's `fopen`/`_open` still open
+  files directly (no share check).
 - `SuspendThread`: a real-time signal stops the thread in a handler that saves its CONTEXT
   (`GetThreadContext`/`SetThreadContext` work on it) until `ResumeThread`.
 - ntdll system calls (`ntdll.cpp`), MSXML (`msxml.cpp`), OLE Automation, security, CNG,

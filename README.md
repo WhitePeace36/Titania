@@ -24,7 +24,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | TEB/PEB on `%gs`, threads, TLS/FLS | ✅ |
 | Sync: events, mutexes, semaphores, timers, `WaitForMultipleObjects` (any/all), APCs, CRITICAL_SECTION, SRW, condition variables, WaitOnAddress, InitOnce | ✅ |
 | x64 SEH: C++ exceptions, `__try/__except/__finally`, hardware faults → exceptions | ✅ |
-| Files: drive mapping, case-insensitive paths, find, mappings, CRT stdio | ✅ |
+| Files: drive mapping, case-insensitive paths, Win32 path normalisation, find, mappings, CRT stdio; share modes, delete/rename semantics and running images across processes | ✅ |
 | msvcrt/UCRT subset (mingw and MSVC startup, printf/scanf engine, wide strings, math) | ✅ |
 | Win32 windows → `xdg_toplevel`, message queues, timers, cross-thread `SendMessage` | ✅ |
 | Input: xkbcommon keyboard (layout-aware VKs), mouse, wheel (value120), raw input, pointer lock for mouse-look | ✅ (untested on real seats here) |
@@ -214,6 +214,7 @@ src/process.cpp   TEB/PEB, threads, environment, command line, paths, entry poin
 src/sync.cpp      handles, kernel objects, waits, futex-based user-mode primitives
 src/kernel32.cpp  memory, heap, time, system info, NLS, console
 src/file.cpp      files, directories, find, mappings, std handles
+src/share.cpp     CreateFile share modes, delete dispositions, running images (all processes)
 src/seh.cpp       x64 unwinding, exception dispatch, signals -> SEH   (+ seh_asm.S)
 src/msvcrt.cpp    C runtime
 src/registry.cpp  advapi32 registry, persistent hives
