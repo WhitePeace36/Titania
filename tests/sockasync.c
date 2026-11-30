@@ -298,6 +298,34 @@ static void close_handle_cancels(void)
     closesocket(c); CloseHandle(port);
 }
 
+/* CancelIo cancels only the calling thread's operations (bug: every thread's) */
+static SOCKET ci_s; static WSAOVERLAPPED ci_ov; static char ci_buf[8]; static HANDLE ci_ready, ci_go;
+static DWORD WINAPI ci_thread(void *p)
+{
+    WSABUF wb = { sizeof ci_buf, ci_buf }; DWORD flags = 0, got;
+    if (WSARecv(ci_s, &wb, 1, &got, &flags, &ci_ov, NULL) != SOCKET_ERROR || WSAGetLastError() != WSA_IO_PENDING) return 1;
+    SetEvent(ci_ready);
+    WaitForSingleObject(ci_go, 5000);
+    if (!CancelIo((HANDLE)ci_s)) return 2;
+    SetEvent(ci_ready);
+    return 0;
+}
+static void cancelio_thread(void)
+{
+    SOCKET c; pair(&c, &ci_s);
+    ci_ready = CreateEventW(NULL, FALSE, FALSE, NULL); ci_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    memset(&ci_ov, 0, sizeof ci_ov); ci_ov.hEvent = WSACreateEvent();
+    HANDLE th = CreateThread(NULL, 0, ci_thread, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(ci_ready, 5000) == WAIT_OBJECT_0);
+    CHECK(CancelIo((HANDLE)ci_s));
+    CHECK(WaitForSingleObject(ci_ov.hEvent, 100) == WAIT_TIMEOUT && ci_ov.Internal == STATUS_PENDING);
+    SetEvent(ci_go);
+    CHECK(WaitForSingleObject(ci_ready, 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(ci_ov.hEvent, 2000) == WAIT_OBJECT_0 && ci_ov.Internal == (ULONG_PTR)STATUS_CANCELLED);
+    WaitForSingleObject(th, 5000); CloseHandle(th);
+    WSACloseEvent(ci_ov.hEvent); closesocket(c); closesocket(ci_s); CloseHandle(ci_ready); CloseHandle(ci_go);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -308,6 +336,7 @@ int main(void)
     routines_and_udp();
     misc();
     close_handle_cancels();
+    cancelio_thread();
     WSACleanup();
     if (!fails) printf("SOCKASYNC OK\n");
     return fails;

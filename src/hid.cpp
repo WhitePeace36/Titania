@@ -1039,7 +1039,7 @@ struct tt_hidh {
     pthread_cond_t c;
     uint8_t *ring;                   /* nbuf reports of len[0] bytes */
     uint32_t nbuf, head, count;
-    struct pend { void *ov; uint8_t *buf; };
+    struct pend { void *ov; uint8_t *buf; tt_thread *issuer; };
     std::vector<pend> pending;
     bool dead, stop;
     int stop_fd;
@@ -1183,7 +1183,7 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     if (!h->count && !h->dead && ov && o->u.file.overlapped) {
         ov->InternalHigh = 0;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-        h->pending.push_back({ ov, (uint8_t *)buf });
+        h->pending.push_back({ ov, (uint8_t *)buf, tt_thread_has_teb() ? tt_current() : nullptr });
         pthread_mutex_unlock(&h->m);
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
@@ -1204,13 +1204,13 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     return TRUE;
 }
 
-bool tt_hid_cancel(tt_object *o, void *ov)
+bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     tt_hidh *h = o->u.file.hid;
     std::vector<tt_hidh::pend> hit;
     pthread_mutex_lock(&h->m);
     for (size_t i = 0; i < h->pending.size(); )
-        if (!ov || h->pending[i].ov == ov) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
+        if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
         else i++;
     pthread_mutex_unlock(&h->m);
     for (auto &p : hit) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);

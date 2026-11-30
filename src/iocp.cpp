@@ -185,7 +185,7 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1;
-                 completion_t apc = nullptr; tt_thread *thread = nullptr; };
+                 completion_t apc = nullptr; tt_thread *thread = nullptr; tt_thread *issuer = nullptr; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
 
@@ -277,13 +277,13 @@ void *worker(void *arg)
  * Returns 1 (completed now), 0 (failed now: error set), -1 (pending: ERROR_IO_PENDING set). */
 extern bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
                           bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx);
-extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov);
+extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only);
 /* apc: ReadFileEx/WriteFileEx's completion routine (queued to this thread instead of the event/port) */
 extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     pending probe = { o, ov, buf, n, write, -1, h };
-    probe.apc = apc; probe.thread = apc ? tt_current() : nullptr;
+    probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = tt_thread_has_teb() ? tt_current() : nullptr;
     struct pollfd pf = { o->u.file.fd, (short)(write ? POLLOUT : POLLIN), 0 };
     if (poll(&pf, 1, 0) == 1) {
         int fl = fcntl(pf.fd, F_GETFL); bool nb = fl & O_NONBLOCK;
@@ -338,10 +338,12 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     {
         pending *u = new pending{ o, ov, NULL, 0, false, -1, h, listen_fd };
+        u->issuer = tt_thread_has_teb() ? tt_current() : nullptr;
         if (tt_uring_poll(h, o, ov, listen_fd, POLLIN, nullptr, uring_ready, uring_done, u)) return true;
         delete u;
     }
     pending *p = new pending{ o, ov, NULL, 0, false, eventfd(0, EFD_CLOEXEC), h, listen_fd };
+    p->issuer = tt_thread_has_teb() ? tt_current() : nullptr;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
@@ -356,50 +358,55 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
 /* DisconnectNamedPipe: end the operations still waiting on a handle */
 extern "C++" void tt_async_cancel_all(HANDLE h, tt_object *o);
 
-static bool cancel_matching(HANDLE h, tt_object *o, OVERLAPPED_ *ov)
+/* the object's pending operations: all, the one with this OVERLAPPED, or those a thread issued */
+static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
     bool any = false;
     tt::ScopedLock l(pend_lock);
     for (pending *p : pend)
-        if (p->o == o && (!ov || p->ov == ov)) { uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true; }
+        if (p->o == o && (!ov || p->ov == ov) && (!only || p->issuer == only)) { uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true; }
     return any;
 }
-void tt_async_cancel_all(HANDLE h, tt_object *o) { cancel_matching(h, o, NULL); tt_uring_cancel(h, o, NULL); }
+static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
+{
+    bool any = cancel_matching(o, ov, only);
+    if (tt_uring_cancel(NULL, o, ov, only)) any = true;
+    if (o->type != TT_OBJ_FILE) return any;
+    if (o->u.file.sock && tt_sock_cancel(o, ov, only)) any = true;
+    if (o->u.file.watch && tt_dirwatch_cancel(o, ov, only)) any = true;
+    if (o->u.file.hid && tt_hid_cancel(o, ov, only)) any = true;
+    return any;
+}
+void tt_async_cancel_all(HANDLE h, tt_object *o) { (void)h; cancel_matching(o, NULL, NULL); tt_uring_cancel(NULL, o, NULL, NULL); }
 extern void tt_sock_last_close(tt_object *o);
 /* the last handle of the object was closed (sync.cpp): every pending operation ends with
  * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP). The operations keep
- * their references until they complete, so the object goes away after the last completion. */
+ * their references until they complete, so the object goes away after the last completion.
+ * Not a synchronous ReadDirectoryChangesW: Windows' CloseHandle waits for those. */
 void tt_io_last_close(tt_object *o)
 {
-    cancel_matching(NULL, o, NULL);
-    tt_uring_cancel(NULL, o, NULL);
+    cancel_matching(o, NULL, NULL);
+    tt_uring_cancel(NULL, o, NULL, NULL);
     if (o->type != TT_OBJ_FILE) return;
     if (o->u.file.sock) tt_sock_last_close(o);
-    if (o->u.file.watch) tt_dirwatch_cancel(o, NULL);   /* not a synchronous request: Windows' CloseHandle waits for those */
+    if (o->u.file.watch) tt_dirwatch_cancel(o, NULL);
     if (o->u.file.hid) tt_hid_cancel(o, NULL);
 }
+/* CancelIoEx: every thread's operations on the object (ov NULL) or the one with ov */
 static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
 {
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    bool sock = o->type == TT_OBJ_FILE && o->u.file.sock && tt_sock_cancel(o.get(), ov);
-    if (o->type == TT_OBJ_FILE && o->u.file.watch && tt_dirwatch_cancel(o.get(), ov)) sock = true;
-    if (o->type == TT_OBJ_FILE && o->u.file.hid && tt_hid_cancel(o.get(), ov)) sock = true;
-    extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov);
-    if (tt_uring_cancel(h, o.get(), ov)) sock = true;
-    if (!cancel_matching(h, o.get(), ov) && !sock) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
+    if (!cancel_all_kinds(o.get(), ov, NULL)) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
+/* CancelIo: only the operations the calling thread issued on the object (bug: it cancelled every
+ * thread's, so one thread's CancelIo aborted the reads of the others sharing the handle) */
 static WINAPI BOOL tt_CancelIo(HANDLE h)
 {
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    cancel_matching(h, o.get(), NULL);
-    extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov);
-    tt_uring_cancel(h, o.get(), NULL);
-    if (o->type == TT_OBJ_FILE && o->u.file.sock) tt_sock_cancel(o.get(), NULL);
-    if (o->type == TT_OBJ_FILE && o->u.file.watch) tt_dirwatch_cancel(o.get(), NULL);
-    if (o->type == TT_OBJ_FILE && o->u.file.hid) tt_hid_cancel(o.get(), NULL);
+    cancel_all_kinds(o.get(), NULL, tt_current());
     return TRUE;
 }
 static WINAPI BOOL tt_CancelSynchronousIo(HANDLE t) { (void)t; tt_set_last_error(1168); return FALSE; }

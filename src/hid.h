@@ -48,6 +48,6 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags);           /* NU
 BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov);
 BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov);
 BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov);
-bool tt_hid_cancel(tt_object *o, void *ov);                                /* false when nothing matched */
+bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);                                /* false when nothing matched */
 void tt_hid_release(tt_object *o);
 int tt_hid_handle_dev(tt_object *o);                                       /* device index of a HID handle */

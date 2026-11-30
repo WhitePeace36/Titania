@@ -39,6 +39,7 @@ static void WINAPI routine(DWORD err, DWORD bytes, OVERLAPPED *ov)
 
 static DWORD WINAPI make_later(void *p) { Sleep(100); touch((const WCHAR *)p, "x"); return 0; }
 
+static DWORD WINAPI cancel_io_thread(void *d) { return !CancelIo((HANDLE)d); }
 int main(void)
 {
     WCHAR tmp[MAX_PATH], p[MAX_PATH], q[MAX_PATH];
@@ -91,6 +92,16 @@ int main(void)
     ResetEvent(ov.hEvent);
     CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, all, NULL, &ov, NULL));
     CHECK(CancelIoEx(d, &ov));
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+    CHECK(!GetOverlappedResult(d, &ov, &n, FALSE) && GetLastError() == ERROR_OPERATION_ABORTED);
+    /* CancelIo from another thread leaves this thread's request alone; this thread's CancelIo
+     * ends it (bug: CancelIo cancelled every thread's request) */
+    ResetEvent(ov.hEvent);
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, all, NULL, &ov, NULL));
+    HANDLE ct = CreateThread(NULL, 0, cancel_io_thread, d, 0, NULL);
+    CHECK(WaitForSingleObject(ct, 5000) == WAIT_OBJECT_0); CloseHandle(ct);
+    CHECK(WaitForSingleObject(ov.hEvent, 100) == WAIT_TIMEOUT);
+    CHECK(CancelIo(d));
     CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
     CHECK(!GetOverlappedResult(d, &ov, &n, FALSE) && GetLastError() == ERROR_OPERATION_ABORTED);
     CloseHandle(d);

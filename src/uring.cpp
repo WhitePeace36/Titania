@@ -38,7 +38,7 @@ void *tt_uring_reaper(void *);
 namespace {
 struct op {
     tt_object *o; OVERLAPPED_ *ov; HANDLE h; DWORD n; bool write;
-    completion_t apc; tt_thread *thread;
+    completion_t apc; tt_thread *thread;   /* the issuing thread: the ReadFileEx APC goes there, CancelIo matches it */
     /* readiness requests (pipes, devices: tt_uring_poll): poll, then ready() transfers */
     int fd = -1; short events = 0;
     bool (*ready)(void *ctx, int revents, DWORD *status, DWORD *bytes) = nullptr;
@@ -278,14 +278,15 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     return true;
 }
 
-/* CancelIo/CancelIoEx: true if a pending request of the handle (or object) matched */
-bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov)
+/* CancelIo/CancelIoEx: true if a pending request of the object matched (only: issued by that thread) */
+bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only)
 {
+    (void)h;
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) return false;
     bool any = false;
     tt::ScopedLock l(lock);
     for (op *x : pending)
-        if (x->o == o && (!ov || x->ov == ov)) {
+        if (x->o == o && (!ov || x->ov == ov) && (!only || x->thread == only)) {
             submit_locked(IORING_OP_ASYNC_CANCEL, -1, (void *)x, 0, 0, 0);
             any = true;
         }

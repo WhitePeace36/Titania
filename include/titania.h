@@ -564,7 +564,8 @@ static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ
 /* sockets (ws2_32.cpp): SOCKET values are handles of TT_OBJ_FILE objects with u.file.sock set */
 void tt_sock_destroy(tt_object *o);
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */
-bool tt_sock_cancel(tt_object *o, void *ov);  /* CancelIo(Ex): true if an operation was cancelled */
+/* CancelIo(Ex): true if an operation was cancelled; only: just those that thread issued (CancelIo) */
+bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
 
 /* per-handle flags: HANDLE_FLAG_INHERIT (1), HANDLE_FLAG_PROTECT_FROM_CLOSE (2) */
 void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value);
@@ -576,7 +577,7 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only);
 void tt_handle_set_access(HANDLE h, DWORD access);   /* granted access of a section handle (0: unrestricted) */
 DWORD tt_handle_access(HANDLE h);
 void tt_dirwatch_destroy(tt_object *o);           /* dirwatch.cpp: ReadDirectoryChangesW state */
-bool tt_dirwatch_cancel(tt_object *o, void *ov);
+bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
 void tt_named_register(tt_object *o);           /* sync.cpp: index a named object for lookups by name */
 DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rights */
 DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
