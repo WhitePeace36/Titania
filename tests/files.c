@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
 
 /* byte-range locks, attributes, file times: at least one successful and one failing case each */
 static int rfails;
@@ -342,6 +344,317 @@ static int test_lock_cross_process(void)
     DeleteFileA("xlock.bin");
     return rfails != before;
 }
+/* byte-range locks are mandatory for transfers (bug: ReadFile/WriteFile ignored every lock, in this process and
+ * others): a read may not enter another owner's exclusive lock, a write may not enter another owner's exclusive
+ * lock nor any shared lock (its own too); nothing moves, the file pointer stays, nothing completes */
+static int io_apc_calls;
+static VOID CALLBACK io_apc(DWORD e, DWORD n, OVERLAPPED *o) { (void)e; (void)n; (void)o; io_apc_calls++; }
+static BOOL rd(HANDLE h, DWORD off, DWORD n, DWORD *got)
+{
+    static char buf[4096]; OVERLAPPED o = { 0 }; o.Offset = off;
+    *got = 0xdead;
+    return ReadFile(h, buf, n, got, &o);
+}
+static BOOL wr(HANDLE h, DWORD off, DWORD n, DWORD *put)
+{
+    static char buf[4096]; OVERLAPPED o = { 0 }; o.Offset = off;
+    *put = 0xdead;
+    return WriteFile(h, buf, n, put, &o);
+}
+static int test_lock_io(void)
+{
+    int before = rfails;
+    DWORD n;
+    char buf[1000] = { 0 };
+    HANDLE a = CreateFileA("lockio.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE b = CreateFileA("lockio.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE);
+    RCHECK(WriteFile(a, buf, sizeof buf, &n, NULL) && n == sizeof buf);
+    /* exclusive: the owner reads and writes, another handle neither */
+    RCHECK(LockFile(a, 100, 0, 50, 0));
+    SetLastError(0);
+    RCHECK(!rd(b, 120, 10, &n) && GetLastError() == ERROR_LOCK_VIOLATION && n == 0);
+    SetLastError(0);
+    RCHECK(!rd(b, 50, 60, &n) && GetLastError() == ERROR_LOCK_VIOLATION && n == 0);    /* overlaps its start */
+    SetLastError(0);
+    RCHECK(!rd(b, 149, 2, &n) && GetLastError() == ERROR_LOCK_VIOLATION);              /* its last byte */
+    RCHECK(rd(b, 0, 100, &n) && n == 100);                                              /* ends where it starts */
+    RCHECK(rd(b, 150, 10, &n) && n == 10);                                              /* starts at its end */
+    RCHECK(rd(b, 120, 0, &n) && n == 0);                                                /* zero bytes: not checked */
+    RCHECK(wr(b, 120, 0, &n) && n == 0);
+    SetLastError(0);
+    RCHECK(!wr(b, 120, 10, &n) && GetLastError() == ERROR_LOCK_VIOLATION && n == 0);
+    RCHECK(rd(a, 120, 10, &n) && n == 10 && wr(a, 120, 10, &n) && n == 10);
+    HANDLE dup = NULL;                                                                  /* a duplicate is the owner too */
+    RCHECK(DuplicateHandle(GetCurrentProcess(), a, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    RCHECK(rd(dup, 120, 10, &n) && n == 10 && wr(dup, 120, 10, &n));
+    CloseHandle(dup);
+    /* at the file pointer: it stays where it was */
+    RCHECK(SetFilePointer(b, 140, NULL, FILE_BEGIN) == 140);
+    SetLastError(0);
+    RCHECK(!ReadFile(b, buf, 20, &n, NULL) && GetLastError() == ERROR_LOCK_VIOLATION && n == 0);
+    SetLastError(0);
+    RCHECK(!WriteFile(b, buf, 20, &n, NULL) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(SetFilePointer(b, 0, NULL, FILE_CURRENT) == 140);
+    RCHECK(SetFilePointer(b, 150, NULL, FILE_BEGIN) == 150 && ReadFile(b, buf, 20, &n, NULL) && n == 20);
+    /* the C runtime goes through ReadFile */
+    {
+        int fd = _open_osfhandle((intptr_t)b, _O_BINARY);
+        RCHECK(fd >= 0 && _lseek(fd, 130, SEEK_SET) == 130);
+        RCHECK(_read(fd, buf, 10) == -1);
+        RCHECK(_lseek(fd, 0, SEEK_CUR) == 130);
+        _lseek(fd, 0, SEEK_SET);   /* fd owns b now: closed below with _close */
+        RCHECK(UnlockFile(a, 100, 0, 50, 0));
+        RCHECK(_lseek(fd, 130, SEEK_SET) == 130 && _read(fd, buf, 10) == 10);
+        _close(fd);
+    }
+    b = CreateFileA("lockio.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(rd(b, 120, 10, &n) && n == 10 && wr(b, 120, 10, &n) && n == 10);            /* unlocked */
+    /* shared: everybody reads, nobody writes, the holder neither */
+    OVERLAPPED o = { 0 };
+    o.Offset = 300;
+    RCHECK(LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));
+    RCHECK(rd(a, 300, 10, &n) && rd(b, 305, 10, &n));
+    SetLastError(0);
+    RCHECK(!wr(a, 305, 1, &n) && GetLastError() == ERROR_LOCK_VIOLATION);
+    SetLastError(0);
+    RCHECK(!wr(b, 295, 10, &n) && GetLastError() == ERROR_LOCK_VIOLATION);
+    /* a shared lock on top of the holder's exclusive one: still no writes, reads by the holder only */
+    RCHECK(LockFile(a, 400, 0, 10, 0));
+    o.Offset = 400;
+    RCHECK(LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));
+    RCHECK(rd(a, 400, 10, &n));
+    SetLastError(0);
+    RCHECK(!rd(b, 400, 10, &n) && GetLastError() == ERROR_LOCK_VIOLATION);
+    SetLastError(0);
+    RCHECK(!wr(a, 400, 10, &n) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFile(a, 400, 0, 10, 0));                                               /* the exclusive one goes */
+    RCHECK(rd(b, 400, 10, &n));
+    RCHECK(UnlockFileEx(a, 0, 10, 0, &o) && wr(b, 400, 10, &n));
+    o.Offset = 300;
+    RCHECK(UnlockFileEx(a, 0, 10, 0, &o) && wr(a, 305, 1, &n) && wr(b, 300, 10, &n));
+    /* zero-length: a transfer strictly containing its offset conflicts */
+    RCHECK(LockFile(a, 500, 0, 0, 0));
+    SetLastError(0);
+    RCHECK(!wr(b, 495, 10, &n) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(wr(b, 500, 10, &n) && wr(b, 490, 10, &n));
+    RCHECK(UnlockFile(a, 500, 0, 0, 0) && wr(b, 495, 10, &n));
+    /* an overlapped handle: fails at once, no event, no completion packet, no routine */
+    HANDLE c = CreateFileA("lockio.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    HANDLE port = CreateIoCompletionPort(c, NULL, 7, 0);
+    RCHECK(c != INVALID_HANDLE_VALUE && port);
+    RCHECK(LockFile(a, 600, 0, 10, 0));
+    OVERLAPPED co = { 0 };
+    co.Offset = 600; co.hEvent = CreateEventA(NULL, TRUE, TRUE, NULL);
+    SetLastError(0);
+    RCHECK(!ReadFile(c, buf, 10, &n, &co) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(WaitForSingleObject(co.hEvent, 0) == WAIT_TIMEOUT);
+    SetLastError(0);
+    RCHECK(!WriteFile(c, buf, 10, &n, &co) && GetLastError() == ERROR_LOCK_VIOLATION);
+    DWORD pn; ULONG_PTR key; OVERLAPPED *po;
+    RCHECK(!GetQueuedCompletionStatus(port, &pn, &key, &po, 0) && !po && GetLastError() == WAIT_TIMEOUT);
+    io_apc_calls = 0;
+    SetLastError(0);
+    RCHECK(!ReadFileEx(c, buf, 10, &co, io_apc) && GetLastError() == ERROR_LOCK_VIOLATION);
+    SetLastError(0);
+    RCHECK(!WriteFileEx(c, buf, 10, &co, io_apc) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(SleepEx(0, TRUE) == 0 && io_apc_calls == 0);
+    RCHECK(UnlockFile(a, 600, 0, 10, 0));
+    RCHECK(ReadFile(c, buf, 10, &n, &co) || GetLastError() == ERROR_IO_PENDING);
+    RCHECK(GetOverlappedResult(c, &co, &n, TRUE) && n == 10);
+    RCHECK(GetQueuedCompletionStatus(port, &pn, &key, &po, 1000) && po == &co && key == 7);
+    CloseHandle(co.hEvent); CloseHandle(port); CloseHandle(c);
+    /* append-only: the transfer is at the end of the file */
+    HANDLE ap = CreateFileA("lockio.bin", FILE_APPEND_DATA, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(ap != INVALID_HANDLE_VALUE);
+    RCHECK(LockFile(a, 1000, 0, 100, 0));
+    SetLastError(0);
+    RCHECK(!WriteFile(ap, buf, 10, &n, NULL) && GetLastError() == ERROR_LOCK_VIOLATION && GetFileSize(a, NULL) == 1000);
+    RCHECK(UnlockFile(a, 1000, 0, 100, 0) && WriteFile(ap, buf, 10, &n, NULL) && GetFileSize(a, NULL) == 1010);
+    CloseHandle(ap);
+    /* NtReadFile/NtWriteFile: STATUS_FILE_LOCK_CONFLICT */
+    typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB;
+    typedef LONG (WINAPI *nt_io_fn)(HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    nt_io_fn nt_read = (nt_io_fn)GetProcAddress(ntdll, "NtReadFile"), nt_write = (nt_io_fn)GetProcAddress(ntdll, "NtWriteFile");
+    RCHECK(LockFile(a, 700, 0, 10, 0));
+    IOSB io; LARGE_INTEGER off; off.QuadPart = 700;
+    io.Status = 0x1234; io.Information = 77;
+    RCHECK(nt_read(b, NULL, NULL, NULL, &io, buf, 10, &off, NULL) == (LONG)0xC0000054);
+    RCHECK(nt_write(b, NULL, NULL, NULL, &io, buf, 10, &off, NULL) == (LONG)0xC0000054);
+    RCHECK(nt_read(a, NULL, NULL, NULL, &io, buf, 10, &off, NULL) == 0 && io.Information == 10);
+    /* closing the owner releases its locks for the transfers of others */
+    CloseHandle(a);
+    RCHECK(rd(b, 700, 10, &n) && wr(b, 700, 10, &n));
+    CloseHandle(b);
+    DeleteFileA("lockio.bin");
+    return rfails != before;
+}
+
+/* NtLockFile/NtUnlockFile (bug: not exported) */
+typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } NT_IOSB;
+typedef LONG (WINAPI *nt_lock_fn)(HANDLE, HANDLE, void *, void *, NT_IOSB *, LARGE_INTEGER *, LARGE_INTEGER *, ULONG, BOOLEAN, BOOLEAN);
+typedef LONG (WINAPI *nt_unlock_fn)(HANDLE, NT_IOSB *, LARGE_INTEGER *, LARGE_INTEGER *, ULONG);
+static void *nt_apc_ctx; static NT_IOSB *nt_apc_io; static int nt_apc_calls;
+static VOID WINAPI nt_lock_apc(void *ctx, NT_IOSB *io, ULONG r) { (void)r; nt_apc_ctx = ctx; nt_apc_io = io; nt_apc_calls++; }
+static int test_nt_lock_file(void)
+{
+    int before = rfails;
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    nt_lock_fn lock = (nt_lock_fn)GetProcAddress(ntdll, "NtLockFile");
+    nt_unlock_fn unlock = (nt_unlock_fn)GetProcAddress(ntdll, "NtUnlockFile");
+    RCHECK(lock && unlock && GetProcAddress(ntdll, "ZwLockFile") && GetProcAddress(ntdll, "ZwUnlockFile"));
+    if (!lock || !unlock) return 1;
+    HANDLE a = CreateFileA("ntlock.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE b = CreateFileA("ntlock.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    char buf[64] = { 0 }; DWORD n;
+    RCHECK(WriteFile(a, buf, sizeof buf, &n, NULL));
+    NT_IOSB io; LARGE_INTEGER off, len;
+    off.QuadPart = 10; len.QuadPart = 10;
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    /* success: the IO_STATUS_BLOCK and the event */
+    io.Status = 0x1234; io.Information = 77;
+    RCHECK(lock(a, ev, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == 0 && io.Status == 0 && io.Information == 0);
+    RCHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+    /* a conflict: STATUS_LOCK_NOT_GRANTED, the event reset, the IO_STATUS_BLOCK untouched, no last error */
+    io.Status = 0x1234; io.Information = 77;
+    SetLastError(0xbeef);
+    RCHECK(lock(b, ev, NULL, NULL, &io, &off, &len, 0, TRUE, FALSE) == (LONG)0xC0000055 && io.Status == 0x1234 && io.Information == 77);
+    RCHECK(GetLastError() == 0xbeef && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+    SetLastError(0);
+    RCHECK(!LockFile(b, 15, 0, 1, 0) && GetLastError() == ERROR_LOCK_VIOLATION);       /* the same locks as LockFile */
+    /* unlock: exactly the range, STATUS_RANGE_NOT_LOCKED otherwise (IO_STATUS_BLOCK untouched) */
+    len.QuadPart = 5;
+    io.Status = 0x1234;
+    RCHECK(unlock(a, &io, &off, &len, 0) == (LONG)0xC000007E && io.Status == 0x1234);
+    RCHECK(unlock(b, &io, &off, &len, 0) == (LONG)0xC000007E);
+    len.QuadPart = 10; io.Information = 77;
+    RCHECK(unlock(b, &io, &off, &len, 0) == (LONG)0xC000007E);                           /* another handle's */
+    RCHECK(unlock(a, &io, &off, &len, 0) == 0 && io.Status == 0 && io.Information == 0);
+    RCHECK(unlock(a, &io, &off, &len, 0) == (LONG)0xC000007E);                           /* twice */
+    /* a key: unlock needs it, and only transfers with that key may enter the range (FsRtl's rule) */
+    off.QuadPart = 30;
+    RCHECK(lock(a, NULL, NULL, NULL, &io, &off, &len, 7, TRUE, TRUE) == 0);
+    SetLastError(0);
+    RCHECK(!rd(a, 30, 5, &n) && GetLastError() == ERROR_LOCK_VIOLATION);                 /* ReadFile: key 0 */
+    typedef LONG (WINAPI *nt_io_fn)(HANDLE, HANDLE, void *, void *, NT_IOSB *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+    nt_io_fn nt_read = (nt_io_fn)GetProcAddress(ntdll, "NtReadFile");
+    ULONG k7 = 7, k8 = 8;
+    RCHECK(nt_read(a, NULL, NULL, NULL, &io, buf, 5, &off, &k7) == 0 && io.Information == 5);
+    RCHECK(nt_read(a, NULL, NULL, NULL, &io, buf, 5, &off, &k8) == (LONG)0xC0000054);
+    RCHECK(nt_read(b, NULL, NULL, NULL, &io, buf, 5, &off, &k7) == (LONG)0xC0000054);   /* another handle */
+    RCHECK(lock(a, NULL, NULL, NULL, &io, &off, &len, 8, TRUE, FALSE) == (LONG)0xC0000055);   /* shared over another key's */
+    RCHECK(lock(a, NULL, NULL, NULL, &io, &off, &len, 7, TRUE, FALSE) == 0);              /* shared over its own */
+    RCHECK(unlock(a, &io, &off, &len, 0) == (LONG)0xC000007E);
+    RCHECK(unlock(a, &io, &off, &len, 7) == 0 && unlock(a, &io, &off, &len, 7) == 0 && unlock(a, &io, &off, &len, 7) == (LONG)0xC000007E);
+    RCHECK(rd(a, 30, 5, &n));
+    /* misuse */
+    RCHECK(lock((HANDLE)(ULONG_PTR)0xdead0, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC0000008);
+    RCHECK(lock(ev, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC0000024);   /* not a file */
+    RCHECK(unlock(ev, &io, &off, &len, 0) == (LONG)0xC0000024);
+    RCHECK(lock(a, NULL, NULL, NULL, NULL, &off, &len, 0, TRUE, TRUE) == (LONG)0xC0000005);
+    RCHECK(lock(a, NULL, NULL, NULL, &io, NULL, &len, 0, TRUE, TRUE) == (LONG)0xC0000005);
+    RCHECK(unlock(a, NULL, &off, &len, 0) == (LONG)0xC0000005);
+    RCHECK(lock(a, a, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC0000024);    /* the event is a file */
+    off.QuadPart = 0x7FFFFFFFFFFFFFFFll; len.QuadPart = 0x7FFFFFFFFFFFFFFFll;
+    RCHECK(lock(a, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == 0 && unlock(a, &io, &off, &len, 0) == 0);   /* ends below 2^64 */
+    off.QuadPart = -1; len.QuadPart = 2;
+    RCHECK(lock(a, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC000000D);   /* wraps around */
+    HANDLE attr = CreateFileA("ntlock.bin", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    off.QuadPart = 50; len.QuadPart = 1;
+    RCHECK(attr != INVALID_HANDLE_VALUE && lock(attr, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC0000022);
+    SetLastError(0);
+    RCHECK(!LockFile(attr, 50, 0, 1, 0) && GetLastError() == ERROR_ACCESS_DENIED);       /* no data access */
+    SetLastError(0);
+    RCHECK(!UnlockFile(attr, 50, 0, 1, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(attr);
+    /* an APC on success, with its context and the IO_STATUS_BLOCK */
+    nt_apc_calls = 0;
+    RCHECK(lock(a, NULL, nt_lock_apc, (void *)0x55, &io, &off, &len, 0, TRUE, TRUE) == 0);
+    RCHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION && nt_apc_calls == 1 && nt_apc_ctx == (void *)0x55 && nt_apc_io == &io);
+    RCHECK(unlock(a, &io, &off, &len, 0) == 0);
+    /* an overlapped handle that must wait: STATUS_PENDING, completes through the event when the range is free */
+    HANDLE c = CreateFileA("ntlock.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    off.QuadPart = 40; len.QuadPart = 4;
+    RCHECK(LockFile(a, 40, 0, 4, 0));
+    io.Status = 0x1234;
+    SetEvent(ev);
+    RCHECK(lock(c, ev, NULL, NULL, &io, &off, &len, 0, FALSE, TRUE) == 0x103);
+    RCHECK(WaitForSingleObject(ev, 100) == WAIT_TIMEOUT && io.Status == 0x1234);
+    RCHECK(UnlockFile(a, 40, 0, 4, 0));
+    RCHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0 && io.Status == 0 && io.Information == 0);
+    SetLastError(0);
+    RCHECK(!LockFile(a, 41, 0, 1, 0) && GetLastError() == ERROR_LOCK_VIOLATION);        /* c holds it now */
+    /* a pending one through a completion port (the APC context is the packet's OVERLAPPED), then cancelled */
+    HANDLE port = CreateIoCompletionPort(c, NULL, 9, 0);
+    RCHECK(unlock(c, &io, &off, &len, 0) == 0 && LockFile(a, 40, 0, 4, 0));
+    RCHECK(lock(c, NULL, NULL, (void *)0x66, &io, &off, &len, 0, FALSE, TRUE) == 0x103);
+    RCHECK(UnlockFile(a, 40, 0, 4, 0));
+    DWORD pn; ULONG_PTR key; OVERLAPPED *po;
+    RCHECK(GetQueuedCompletionStatus(port, &pn, &key, &po, 5000) && key == 9 && po == (OVERLAPPED *)0x66 && io.Status == 0);
+    RCHECK(unlock(c, &io, &off, &len, 0) == 0 && LockFile(a, 40, 0, 4, 0));
+    NT_IOSB io2; io2.Status = 0x1234;
+    RCHECK(lock(c, NULL, NULL, (void *)0x77, &io2, &off, &len, 0, FALSE, TRUE) == 0x103);
+    RCHECK(CancelIoEx(c, (OVERLAPPED *)&io2));
+    RCHECK(GetQueuedCompletionStatus(port, &pn, &key, &po, 5000) == FALSE && po == (OVERLAPPED *)0x77 && io2.Status == (LONG)0xC0000120);
+    RCHECK(UnlockFile(a, 40, 0, 4, 0));
+    CloseHandle(port); CloseHandle(c); CloseHandle(ev);
+    CloseHandle(a); CloseHandle(b);
+    DeleteFileA("ntlock.bin");
+    return rfails != before;
+}
+
+/* transfers against another process's locks, and a process that dies holding locks (bug: not enforced) */
+static int test_lock_io_cross_process(void)
+{
+    int before = rfails;
+    char full[MAX_PATH], args[MAX_PATH + 96], buf[1000] = { 0 };
+    DWORD n;
+    HANDLE w = CreateFileA("xlockio.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(w != INVALID_HANDLE_VALUE && WriteFile(w, buf, sizeof buf, &n, NULL));
+    GetFullPathNameA("xlockio.bin", MAX_PATH, full, NULL);
+#define IOTRY(write, off, len) (snprintf(args, sizeof args, "io-try \"%s\" %d %u %u", full, write, (unsigned)(off), (unsigned)(len)), run_child(args))
+    RCHECK(IOTRY(0, 100, 10) == 0 && IOTRY(1, 100, 10) == 0);                 /* nothing held */
+    RCHECK(LockFile(w, 100, 0, 10, 0));
+    RCHECK(IOTRY(0, 105, 1) == ERROR_LOCK_VIOLATION && IOTRY(1, 95, 10) == ERROR_LOCK_VIOLATION);
+    RCHECK(IOTRY(0, 110, 5) == 0 && IOTRY(1, 90, 10) == 0);                   /* beside it */
+    RCHECK(UnlockFile(w, 100, 0, 10, 0) && IOTRY(1, 105, 1) == 0);
+    OVERLAPPED o = { 0 };
+    o.Offset = 200;
+    RCHECK(LockFileEx(w, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o));            /* shared: reads only */
+    RCHECK(IOTRY(0, 200, 10) == 0 && IOTRY(1, 205, 1) == ERROR_LOCK_VIOLATION);
+    RCHECK(UnlockFileEx(w, 0, 10, 0, &o) && IOTRY(1, 205, 1) == 0);
+    HANDLE r = CreateFileA("xlockio.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(LockFile(r, 300, 0, 10, 0));                                      /* exclusive on a read-only handle */
+    RCHECK(IOTRY(0, 300, 1) == ERROR_LOCK_VIOLATION && IOTRY(1, 309, 1) == ERROR_LOCK_VIOLATION);
+    CloseHandle(r);
+    RCHECK(IOTRY(0, 300, 10) == 0);                                            /* closed: gone */
+    /* the other process holds the lock, then dies */
+    char self[MAX_PATH], cmd[2 * MAX_PATH + 64]; GetModuleFileNameA(NULL, self, MAX_PATH);
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, "titania_lock_hold");
+    snprintf(cmd, sizeof cmd, "\"%s\" lock-hold \"%s\" titania_lock_hold", self, full);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    RCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    RCHECK(WaitForSingleObject(ev, 20000) == WAIT_OBJECT_0);
+    SetLastError(0);
+    RCHECK(!rd(w, 505, 10, &n) && GetLastError() == ERROR_LOCK_VIOLATION && n == 0);
+    SetLastError(0);
+    RCHECK(!wr(w, 500, 1, &n) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(rd(w, 510, 10, &n) && n == 10 && wr(w, 490, 10, &n));
+    RCHECK(SetFilePointer(w, 506, NULL, FILE_BEGIN) == 506);
+    SetLastError(0);
+    RCHECK(!ReadFile(w, buf, 1, &n, NULL) && GetLastError() == ERROR_LOCK_VIOLATION && SetFilePointer(w, 0, NULL, FILE_CURRENT) == 506);
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(ev);
+    RCHECK(rd(w, 505, 10, &n) && n == 10 && wr(w, 500, 10, &n) && n == 10);
+#undef IOTRY
+    CloseHandle(w);
+    DeleteFileA("xlockio.bin");
+    return rfails != before;
+}
+
+
 static void make_file(const char *p) { HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w; WriteFile(h, "data", 4, &w, NULL); CloseHandle(h); }
 static BOOL delete_pending(HANDLE h) { FILE_STANDARD_INFO si; return GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.DeletePending; }
 /* Windows' rule (IoCheckShareAccess), as Wine's kernel32 tests state it */
@@ -432,6 +745,25 @@ static int share_child(int argc, char **argv)
         if (ok && !UnlockFileEx(h, 0, (DWORD)len, (DWORD)(len >> 32), &o)) e = 2000 + GetLastError();
         CloseHandle(h);
         return (int)e;
+    }
+    if (!strcmp(argv[1], "io-try") && argc >= 6) {   /* io-try <path> <write> <offset> <len>: 0 or the error */
+        HANDLE h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 1000 + (int)GetLastError();
+        static char b[4096]; OVERLAPPED o = { 0 }; DWORD n;
+        o.Offset = strtoul(argv[4], NULL, 0);
+        DWORD len = strtoul(argv[5], NULL, 0);
+        BOOL ok = atoi(argv[3]) ? WriteFile(h, b, len, &n, &o) : ReadFile(h, b, len, &n, &o);
+        DWORD e = ok ? (n == len ? 0 : 3000 + n) : GetLastError();
+        CloseHandle(h);
+        return (int)e;
+    }
+    if (!strcmp(argv[1], "lock-hold") && argc >= 4) {   /* lock-hold <path> <event>: locks [500, 510), signals, waits to be killed */
+        HANDLE h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[3]);
+        if (h == INVALID_HANDLE_VALUE || !ev || !LockFile(h, 500, 0, 10, 0)) return 1;
+        SetEvent(ev);
+        Sleep(60000);
+        return 0;
     }
     if (!strcmp(argv[1], "share-hold") && argc >= 4) {
         HANDLE h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
@@ -873,7 +1205,7 @@ static void test_running_image(void)
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try"))) return share_child(argc, argv);
+    if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold"))) return share_child(argc, argv);
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
     HANDLE h = CreateFileA("C:\\titania_test\\Data.TXT", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -956,6 +1288,9 @@ int main(int argc, char **argv) {
     int rf = test_locks_attrs_times();
     rf |= test_lock_ranges();
     rf |= test_lock_cross_process();
+    rf |= test_lock_io();
+    rf |= test_nt_lock_file();
+    rf |= test_lock_io_cross_process();
     rf |= test_sync_handle_overlapped_offset();
     rf |= test_set_file_pointer_errors();
     test_share_matrix();

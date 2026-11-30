@@ -32,6 +32,24 @@ alternated, 3 runs each, ranges; i386 one run before (same load) and two after, 
 - Once per frame this is noise; a game that recentres in every WM_MOUSEMOVE pays it per mouse report
   (1000 Hz: ~1% of its message thread, was ~2.6%).
 
+## 2026-12-01: byte-range locks are mandatory for ReadFile/WriteFile
+
+`ReadFile`/`WriteFile` now test the transfer against LockFile regions (this process's and, through
+F_OFD_GETLK, other processes'). While no process of the session holds a lock the test is two loads (a
+per-process count and the total of the shared hint page). Small cached transfers (16 bytes, a 4 KiB file,
+best of 15 x 200k, pinned, nice 5, load 8-20, alternated before/after):
+
+| ns/call | x86-64 before | x86-64 after | i386 before | i386 after |
+|---|---|---|---|---|
+| SetFilePointer + ReadFile | 232-270 | 232 | 1594-1673 | 1615-1623 |
+| ReadFile, positioned | 359-366 | 357-363 | 1801-1862 | 1833-1879 |
+| SetFilePointer + WriteFile | 718-765 | 741-760 | 2233-2326 | 2292-2381 |
+| WriteFile, positioned | 848-868 | 858-859 | 2422-3672 | 2515-2608 |
+
+Within noise. With a lock held anywhere in the process (another handle, an unrelated range) a transfer takes
+the slow path: x86-64 +330-360 ns (fstat, the file pointer, the process's lock list; plus one F_OFD_GETLK
+when another process may hold locks on a file with the same hint counter).
+
 ## 2026-11-30 (later): the tick count and interrupt time on CLOCK_BOOTTIME
 
 GetTickCount(64), timeGetTime and QueryInterruptTimePrecise moved from CLOCK_MONOTONIC to
