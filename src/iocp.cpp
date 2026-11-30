@@ -1,8 +1,10 @@
 /*
  * I/O completion ports and asynchronous I/O on pipes, sockets and character devices.
  *
- * A port is a packet queue (mutex + condition variable): native threads (the child-process
- * monitor, async I/O workers) post to it without touching a TEB.
+ * A port is a packet queue with a stack of waiting threads: a post hands its packet to the most
+ * recent waiter (LIFO, as Windows) and wakes it through its wake word, the futex alertable waits
+ * sleep on, so an APC ends an alertable GetQueuedCompletionStatusEx. Native threads (the
+ * child-process monitor, async I/O workers) post without touching a TEB.
  *
  * Overlapped I/O:
  *   - seekable files complete at once (pread/pwrite) and still queue a packet, as on Windows,
@@ -26,7 +28,6 @@
 #include <linux/futex.h>
 #include <time.h>
 #include <unistd.h>
-#include <deque>
 #include <vector>
 
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
@@ -34,13 +35,18 @@ constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_PIPE_BROKEN = 
 
 namespace {
 struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; };
+/* A thread blocked on a port: an entry on the port's waiter stack (on its own stack). A post hands
+ * the packet to the most recent waiter (Windows releases port waiters LIFO) and bumps that thread's
+ * wake word, the one alertable waits sleep on, so an APC queued to it (tt_queue_apc bumps the same
+ * word) ends the wait as well. */
+enum { W_WAITING, W_PACKET, W_ABANDONED, W_GONE };
+struct waiter { tt_thread *t; packet pk; uint32_t state; waiter *next; };
 struct port {
-    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t c;
-    std::deque<packet> q;
-    bool closed = false;   /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
-    port() { pthread_condattr_t a; pthread_condattr_init(&a); pthread_condattr_setclock(&a, CLOCK_MONOTONIC); pthread_cond_init(&c, &a); pthread_condattr_destroy(&a); }
-    ~port() { pthread_cond_destroy(&c); }
+    uint32_t lock = 0;                   /* 0 free, 1 locked, 2 locked with sleepers */
+    packet *ring = nullptr; uint32_t cap = 0, head = 0, count = 0;
+    waiter *waiters = nullptr;           /* most recent first */
+    bool closed = false;                 /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
+    ~port() { free(ring); }
 };
 port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
 DWORD status_to_error(DWORD st)
@@ -49,35 +55,146 @@ DWORD status_to_error(DWORD st)
     static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
     return conv ? conv((LONG)st) : 31;
 }
-/* wait for one packet; false on timeout (*abandoned: the port was closed meanwhile) */
-bool pop(port *p, DWORD ms, packet *out, size_t max, size_t *got, bool *abandoned)
+__attribute__((noinline)) void port_lock_slow(port *p)
 {
-    *abandoned = false;
-    struct timespec dl;
-    if (ms != 0xFFFFFFFF) { clock_gettime(CLOCK_MONOTONIC, &dl); dl.tv_sec += ms / 1000; dl.tv_nsec += (long)(ms % 1000) * 1000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
-    pthread_mutex_lock(&p->m);
-    while (p->q.empty()) {
-        if (p->closed) { *abandoned = true; break; }
-        if (ms == 0) break;
-        int r = ms == 0xFFFFFFFF ? pthread_cond_wait(&p->c, &p->m) : pthread_cond_timedwait(&p->c, &p->m, &dl);
-        if (r == ETIMEDOUT) break;
+    for (int i = 0; i < 100; i++) {
+        __builtin_ia32_pause();
+        uint32_t z = 0;
+        if (__atomic_load_n(&p->lock, __ATOMIC_RELAXED) == 0 && __atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
-    size_t n = 0;
-    while (n < max && !p->q.empty()) { out[n++] = p->q.front(); p->q.pop_front(); }
-    pthread_mutex_unlock(&p->m);
-    *got = n;
-    return n > 0;
+    while (__atomic_exchange_n(&p->lock, 2, __ATOMIC_ACQUIRE)) tt_futex_wait(&p->lock, 2, NULL);
 }
+inline void port_lock(port *p) { uint32_t z = 0; if (!__atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) port_lock_slow(p); }
+inline void port_unlock(port *p) { if (__atomic_exchange_n(&p->lock, 0, __ATOMIC_RELEASE) == 2) tt_futex_wake(&p->lock, 1); }
+/* lock held */
+__attribute__((noinline)) void ring_grow(port *p)
+{
+    uint32_t nc = p->cap ? p->cap * 2 : 64;
+    packet *n = (packet *)malloc(nc * sizeof *n);
+    for (uint32_t i = 0; i < p->count; i++) n[i] = p->ring[(p->head + i) & (p->cap - 1)];
+    free(p->ring);
+    p->ring = n; p->cap = nc; p->head = 0;
+}
+inline void ring_push(port *p, const packet &pk) { if (p->count == p->cap) ring_grow(p); p->ring[(p->head + p->count++) & (p->cap - 1)] = pk; }
+inline size_t ring_take(port *p, packet *out, size_t max)
+{
+    size_t n = 0;
+    for (; n < max && p->count; n++) { out[n] = p->ring[p->head]; p->head = (p->head + 1) & (p->cap - 1); p->count--; }
+    return n;
+}
+/* the waiting thread's wake word (the wake_sleeping protocol of sync.cpp: no syscall while it is awake) */
+inline void wake_thread(tt_thread *t)
+{
+    __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST)) tt_futex_wake(&t->wake_seq, 1);
+}
+/* lock held: take w off the stack (false: a post or the close already did) */
+bool unlink_waiter(port *p, waiter *w)
+{
+    for (waiter **pp = &p->waiters; *pp; pp = &(*pp)->next)
+        if (*pp == w) { *pp = w->next; return true; }
+    return false;
+}
+/* Spinning before sleeping, as wait_core does for kernel objects (sync.cpp): a packet that comes
+ * within a few microseconds (ping-pong between threads, a busy server) costs no context switch.
+ * Adaptive per thread, so idle IOCP workers do not burn CPU. */
+int spin_iters = -1;
+__thread unsigned spin_misses, spin_skips;
+
+enum { PR_OK, PR_TIMEOUT, PR_ABANDONED, PR_ALERTED };
+/* GetQueuedCompletionStatus(Ex), NtRemoveIoCompletion(Ex): up to max packets, waiting up to ms */
+int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool alertable)
+{
+    *got = 0;
+    tt_thread *me = tt_current();
+    port_lock(p);
+    if (p->count) { *got = ring_take(p, out, max); port_unlock(p); return PR_OK; }
+    if (p->closed) { port_unlock(p); return PR_ABANDONED; }
+    if (alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) { port_unlock(p); return PR_ALERTED; }
+    if (ms == 0) { port_unlock(p); return PR_TIMEOUT; }
+    waiter w = { me, {}, W_WAITING, p->waiters };
+    p->waiters = &w;
+    port_unlock(p);
+
+    struct timespec deadline;
+    if (ms != INFINITE) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += ms / 1000; deadline.tv_nsec += (long)(ms % 1000) * 1000000;
+        if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+    }
+    bool spun = false;
+    int r = PR_OK;
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) != W_WAITING) break;
+        bool alerted = alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE);
+        struct timespec rel, *prel = NULL;
+        bool expired = false;
+        if (!alerted && ms != INFINITE) {
+            struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+            rel.tv_sec = deadline.tv_sec - now.tv_sec; rel.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+            if (rel.tv_nsec < 0) { rel.tv_sec--; rel.tv_nsec += 1000000000; }
+            expired = rel.tv_sec < 0;
+            prel = &rel;
+        }
+        if (alerted || expired) {
+            port_lock(p);
+            bool mine = __atomic_load_n(&w.state, __ATOMIC_RELAXED) == W_WAITING && unlink_waiter(p, &w);
+            if (mine) w.state = W_GONE;
+            port_unlock(p);
+            if (mine) { r = alerted ? PR_ALERTED : PR_TIMEOUT; break; }
+            continue;   /* a packet (or the close) came first */
+        }
+        if (!spun) {
+            spun = true;
+            int n = __atomic_load_n(&spin_iters, __ATOMIC_RELAXED);
+            if (n < 0) { n = tt_wait_spin_budget(); __atomic_store_n(&spin_iters, n, __ATOMIC_RELAXED); }
+            if (spin_misses >= 4 && ++spin_skips < 16) n = 0;
+            if (n) {
+                spin_skips = 0;
+                int i = 0;
+                for (; i < n; i++) {
+                    if (__atomic_load_n(&w.state, __ATOMIC_RELAXED) != W_WAITING || __atomic_load_n(&me->wake_seq, __ATOMIC_RELAXED) != seq) break;
+                    __builtin_ia32_pause();
+                }
+                if (i < n) { spin_misses = 0; continue; }
+                if (spin_misses < 8) spin_misses++;
+            }
+        }
+        __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) == W_WAITING) tt_futex_wait(&me->wake_seq, seq, prel);
+        __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+    }
+    uint32_t st = __atomic_load_n(&w.state, __ATOMIC_ACQUIRE);
+    if (st == W_ABANDONED) return PR_ABANDONED;
+    if (st != W_PACKET) return r;
+    out[0] = w.pk;
+    *got = 1;
+    if (max > 1) {   /* GetQueuedCompletionStatusEx: whatever else is queued */
+        port_lock(p);
+        *got += ring_take(p, out + 1, max - 1);
+        port_unlock(p);
+    }
+    return PR_OK;
+}
+/* an APC ended an alertable wait: run the queued APCs (sync.cpp's alertable no-wait does) */
+void run_apcs_now(void) { tt_wait_single((HANDLE)(LONG_PTR)-1, 0, true); }
 }
 
 void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
 {
     port *p = port_of(o);
     if (!p) return;
-    pthread_mutex_lock(&p->m);
-    p->q.push_back({ key, ov, status, bytes });
-    pthread_cond_signal(&p->c);
-    pthread_mutex_unlock(&p->m);
+    packet pk = { key, ov, status, bytes };
+    port_lock(p);
+    waiter *w = p->waiters;
+    if (!w) { ring_push(p, pk); port_unlock(p); return; }
+    p->waiters = w->next;
+    tt_thread *t = w->t;   /* w lives on the waiter's stack: gone once it sees the state */
+    w->pk = pk;
+    __atomic_store_n(&w->state, (uint32_t)W_PACKET, __ATOMIC_RELEASE);
+    port_unlock(p);
+    wake_thread(t);
 }
 void tt_iocp_destroy(tt_object *o) { delete port_of(o); o->u.iocp.port = NULL; }
 /* sync.cpp: the last handle of the port was closed: threads waiting on it return */
@@ -85,10 +202,22 @@ void tt_iocp_last_close(tt_object *o)
 {
     port *p = port_of(o);
     if (!p) return;
-    pthread_mutex_lock(&p->m);
-    p->closed = true;
-    pthread_cond_broadcast(&p->c);
-    pthread_mutex_unlock(&p->m);
+    tt_thread *wake[64]; int n = 0;
+    for (;;) {
+        port_lock(p);
+        p->closed = true;
+        while (p->waiters && n < 64) {
+            waiter *w = p->waiters;
+            p->waiters = w->next;
+            wake[n++] = w->t;
+            __atomic_store_n(&w->state, (uint32_t)W_ABANDONED, __ATOMIC_RELEASE);
+        }
+        bool more = p->waiters != nullptr;
+        port_unlock(p);
+        for (int i = 0; i < n; i++) wake_thread(wake[i]);
+        n = 0;
+        if (!more) break;
+    }
 }
 
 void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR bytes, bool sync_success)
@@ -147,20 +276,29 @@ static WINAPI BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, ULONG_PT
 {
     tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
     if (!o || !bytes || !key || !ov) { tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE); return FALSE; }
-    packet pk; size_t n; bool ab;
-    if (!pop(port_of(o.get()), ms, &pk, 1, &n, &ab)) { *ov = NULL; tt_set_last_error(ab ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT); return FALSE; }
+    packet pk; size_t n;
+    int r = port_remove(port_of(o.get()), &pk, 1, &n, ms, false);
+    if (r != PR_OK) { *ov = NULL; tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT); return FALSE; }
     *bytes = (DWORD)pk.bytes; *key = pk.key; *ov = (OVERLAPPED_ *)pk.ov;
     if (pk.status && pk.status != ST_PENDING) { tt_set_last_error(status_to_error(pk.status)); return FALSE; }
     return TRUE;
 }
 struct OVERLAPPED_ENTRY_ { ULONG_PTR lpCompletionKey; OVERLAPPED_ *lpOverlapped; ULONG_PTR Internal; DWORD dwNumberOfBytesTransferred; };
+/* alertable: no packet but an APC: the APCs run and it fails with WAIT_IO_COMPLETION; queued packets
+ * come first (bug: the port waited on a condition variable, so APCs never ran and
+ * WAIT_IO_COMPLETION never came) */
 static WINAPI BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_ENTRY_ *e, ULONG count, ULONG *removed, DWORD ms, BOOL alertable)
 {
-    (void)alertable;
     tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
     if (!o || !e || !count || !removed) { tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE); return FALSE; }
-    std::vector<packet> pk(count); size_t n; bool ab;
-    if (!pop(port_of(o.get()), ms, pk.data(), count, &n, &ab)) { *removed = 0; tt_set_last_error(ab ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT); return FALSE; }
+    packet pk[64]; size_t n;
+    int r = port_remove(port_of(o.get()), pk, count > 64 ? 64 : count, &n, ms, alertable);
+    if (r != PR_OK) {
+        *removed = 0;
+        if (r == PR_ALERTED) run_apcs_now();
+        tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : r == PR_ALERTED ? WAIT_IO_COMPLETION : WAIT_TIMEOUT);
+        return FALSE;
+    }
     for (size_t i = 0; i < n; i++) { e[i].lpCompletionKey = pk[i].key; e[i].lpOverlapped = (OVERLAPPED_ *)pk[i].ov; e[i].Internal = pk[i].status; e[i].dwNumberOfBytesTransferred = (DWORD)pk[i].bytes; }
     *removed = (ULONG)n;
     return TRUE;
@@ -453,17 +591,39 @@ static WINAPI LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG
     tt_iocp_post(o.get(), key, ctx, (DWORD)status, info);
     return 0;
 }
+static DWORD nt_timeout_ms(const LONGLONG *timeout)
+{
+    if (!timeout) return INFINITE;
+    LONGLONG t = *timeout;
+    if (t >= 0) return 0;   /* absolute times: not used with ports in practice */
+    LONGLONG ms = (-t + 9999) / 10000;
+    return ms >= (LONGLONG)INFINITE ? INFINITE - 1 : (DWORD)ms;
+}
 static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
     if (!o) return (LONG)0xC0000008;
-    DWORD ms = 0xFFFFFFFF;
-    if (timeout) { LONGLONG t = *timeout; ms = t < 0 ? (DWORD)((-t + 9999) / 10000) : 0; }
-    packet pk; size_t n; bool ab;
-    if (!pop(port_of(o.get()), ms, &pk, 1, &n, &ab)) return ab ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
+    packet pk; size_t n;
+    int r = port_remove(port_of(o.get()), &pk, 1, &n, nt_timeout_ms(timeout), false);
+    if (r != PR_OK) return r == PR_ABANDONED ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
     if (key) *key = pk.key;
     if (ctx) *ctx = pk.ov;
     if (io) { io->Status = (LONG)pk.status; io->Information = pk.bytes; }
+    return 0;
+}
+/* FILE_IO_COMPLETION_INFORMATION */
+struct FIOCI_ { ULONG_PTR CompletionKey; ULONG_PTR CompletionValue; IOSB_ IoStatusBlock; };
+static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count, ULONG *written, LONGLONG *timeout, BOOLEAN alertable)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
+    if (!o) return (LONG)0xC0000008;
+    if (!info || !count || !written) return (LONG)0xC000000D;
+    packet pk[64]; size_t n;
+    int r = port_remove(port_of(o.get()), pk, count > 64 ? 64 : count, &n, nt_timeout_ms(timeout), alertable);
+    *written = (ULONG)n;
+    if (r == PR_ALERTED) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
+    if (r != PR_OK) return r == PR_ABANDONED ? 0x80 : 0x102;
+    for (size_t i = 0; i < n; i++) { info[i].CompletionKey = pk[i].key; info[i].CompletionValue = (ULONG_PTR)pk[i].ov; info[i].IoStatusBlock.Status = (LONG)pk[i].status; info[i].IoStatusBlock.Information = pk[i].bytes; }
     return 0;
 }
 
@@ -471,4 +631,4 @@ TT_EXPORTS("kernel32", iocp,
     TT_X(CreateIoCompletionPort), TT_X(GetQueuedCompletionStatus), TT_X(GetQueuedCompletionStatusEx), TT_X(PostQueuedCompletionStatus),
     TT_X(SetFileCompletionNotificationModes), TT_X(CancelIoEx), TT_X(CancelIo), TT_X(CancelSynchronousIo),
     TT_X(GetOverlappedResult), TT_X(GetOverlappedResultEx))
-TT_EXPORTS("ntdll", iocp_nt, TT_X(NtCreateIoCompletion), TT_X(NtSetIoCompletion), TT_X(NtRemoveIoCompletion))
+TT_EXPORTS("ntdll", iocp_nt, TT_X(NtCreateIoCompletion), TT_X(NtSetIoCompletion), TT_X(NtRemoveIoCompletion), TT_X(NtRemoveIoCompletionEx))

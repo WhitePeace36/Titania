@@ -817,6 +817,13 @@ static WINAPI __attribute__((noinline, cold)) int ms_wait_spin_init(void)
     return v;
 }
 
+/* the spin budget in pause iterations (iocp.cpp spins the same way before a port wait sleeps) */
+int tt_wait_spin_budget(void)
+{
+    int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+    return n < 0 ? ms_wait_spin_init() : n;
+}
+
 /* lock all objects of a wait-all in address order, then their shared pages in inode order */
 struct all_locks { tt_object *sorted[64]; tt_object *pages[64]; int n, npages; };
 static WINAPI __attribute__((noinline)) void all_lock(all_locks *l)

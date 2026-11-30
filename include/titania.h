@@ -597,6 +597,7 @@ DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_m
 DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));
 DWORD tt_wait_single(HANDLE h, DWORD timeout_ms, bool alertable);   /* NtWaitForSingleObject: pseudo handles too */
 void tt_thread_wake(tt_thread *t);
+int tt_wait_spin_budget(void);   /* pause iterations a waiter spins before it sleeps (TITANIA_WAIT_SPIN_US) */
 void tt_thread_finished(tt_thread *t);
 
 /* ---- child processes (spawn.cpp) ----

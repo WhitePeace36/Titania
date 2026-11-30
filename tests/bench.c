@@ -7,6 +7,9 @@ static DWORD WINAPI pong(void *p) { for (;;) { WaitForSingleObject(ev_a, INFINIT
 static SRWLOCK srw; static CONDITION_VARIABLE cv; static volatile int turn;
 static DWORD WINAPI cvpong(void *p) { AcquireSRWLockExclusive(&srw); for (;;) { while (turn != 1) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); if (stop) break; turn = 0; WakeAllConditionVariable(&cv); } ReleaseSRWLockExclusive(&srw); return 0; }
 static DWORD WINAPI nop(void *p) { return 0; }
+static HANDLE port_a, port_b;
+static DWORD WINAPI iocp_pong(void *p) { DWORD b; ULONG_PTR k; OVERLAPPED *o; for (;;) { GetQueuedCompletionStatus(port_a, &b, &k, &o, INFINITE); if (!k) return 0; PostQueuedCompletionStatus(port_b, 0, 1, NULL); } }
+static DWORD WINAPI iocp_pong_ex(void *p) { OVERLAPPED_ENTRY e; ULONG n; for (;;) { GetQueuedCompletionStatusEx(port_a, &e, 1, &n, INFINITE, TRUE); if (!e.lpCompletionKey) return 0; PostQueuedCompletionStatus(port_b, 0, 1, NULL); } }
 int main(void) {
     const int N = 2000000; double t;
     CRITICAL_SECTION cs; InitializeCriticalSection(&cs);
@@ -19,6 +22,18 @@ int main(void) {
     HANDLE th = CreateThread(NULL, 0, pong, NULL, 0, NULL); int R = 20000;
     t = now_ns(); for (int i = 0; i < R; i++) { SetEvent(ev_a); WaitForSingleObject(ev_b, INFINITE); } printf("event ping-pong round trip    %7.1f us\n", (now_ns() - t) / R / 1000);
     stop = 1; SetEvent(ev_a); WaitForSingleObject(th, INFINITE); stop = 0;
+    /* completion ports: a queued packet (no wait) and a blocking ping-pong between two threads */
+    port_a = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0); port_b = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    { DWORD b; ULONG_PTR key; OVERLAPPED *o; OVERLAPPED_ENTRY en; ULONG got;
+      t = now_ns(); for (int i = 0; i < N / 10; i++) { PostQueuedCompletionStatus(port_a, 1, 2, NULL); GetQueuedCompletionStatus(port_a, &b, &key, &o, INFINITE); } printf("Post+GetQueuedCompletionStatus %6.1f ns\n", (now_ns() - t) / (N / 10));
+      t = now_ns(); for (int i = 0; i < N / 10; i++) { PostQueuedCompletionStatus(port_a, 1, 2, NULL); GetQueuedCompletionStatusEx(port_a, &en, 1, &got, INFINITE, FALSE); } printf("Post+GQCSEx                   %7.1f ns\n", (now_ns() - t) / (N / 10));
+      t = now_ns(); for (int i = 0; i < N / 10; i++) { PostQueuedCompletionStatus(port_a, 1, 2, NULL); GetQueuedCompletionStatusEx(port_a, &en, 1, &got, INFINITE, TRUE); } printf("Post+GQCSEx (alertable)       %7.1f ns\n", (now_ns() - t) / (N / 10));
+      th = CreateThread(NULL, 0, iocp_pong, NULL, 0, NULL);
+      t = now_ns(); for (int i = 0; i < R; i++) { PostQueuedCompletionStatus(port_a, 0, 1, NULL); GetQueuedCompletionStatus(port_b, &b, &key, &o, INFINITE); } printf("IOCP ping-pong round trip     %7.1f us\n", (now_ns() - t) / R / 1000);
+      PostQueuedCompletionStatus(port_a, 0, 0, NULL); WaitForSingleObject(th, INFINITE); CloseHandle(th);
+      th = CreateThread(NULL, 0, iocp_pong_ex, NULL, 0, NULL);
+      t = now_ns(); for (int i = 0; i < R; i++) { PostQueuedCompletionStatus(port_a, 0, 1, NULL); GetQueuedCompletionStatusEx(port_b, &en, 1, &got, INFINITE, TRUE); } printf("IOCP ping-pong (alertable Ex) %7.1f us\n", (now_ns() - t) / R / 1000);
+      PostQueuedCompletionStatus(port_a, 0, 0, NULL); WaitForSingleObject(th, INFINITE); CloseHandle(th); }
     th = CreateThread(NULL, 0, cvpong, NULL, 0, NULL);
     t = now_ns(); AcquireSRWLockExclusive(&srw); for (int i = 0; i < R; i++) { turn = 1; WakeAllConditionVariable(&cv); while (turn != 0) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); } stop = 1; turn = 1; WakeAllConditionVariable(&cv); ReleaseSRWLockExclusive(&srw);
     printf("SRW+CONDVAR ping-pong         %7.1f us\n", (now_ns() - t) / R / 1000);

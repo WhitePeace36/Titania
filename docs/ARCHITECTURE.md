@@ -806,8 +806,13 @@ the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel checks
   process objects and job completion ports. Only the three standard handles are inherited.
 - I/O completion ports and overlapped I/O (`iocp.cpp`): seekable files complete at once and
   still queue packets; pipes of overlapped handles pend on a worker (poll on the fd and a
-  cancel eventfd). Named pipes (`pipe.cpp`) are Unix-domain sockets (SEQPACKET for message
-  pipes) under `$XDG_RUNTIME_DIR/titania-pipes`.
+  cancel eventfd). A port hands each packet to its most recent waiter (LIFO) through the
+  thread's wake word, the futex alertable waits sleep on, so APCs end an alertable
+  `GetQueuedCompletionStatusEx`; waiters spin briefly before sleeping like kernel-object waits.
+  The last `CloseHandle` of an object cancels its pending operations (objects count handles apart
+  from references); `CancelIo` cancels only the calling thread's operations. Named pipes
+  (`pipe.cpp`) are Unix-domain sockets (SEQPACKET for message pipes) under
+  `$XDG_RUNTIME_DIR/titania-pipes`.
 - `SuspendThread`: a real-time signal stops the thread in a handler that saves its CONTEXT
   (`GetThreadContext`/`SetThreadContext` work on it) until `ResumeThread`.
 - ntdll system calls (`ntdll.cpp`), MSXML (`msxml.cpp`), OLE Automation, security, CNG,

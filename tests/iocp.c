@@ -2,6 +2,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+#include <winternl.h>
+#ifndef STATUS_USER_APC
+#define STATUS_USER_APC ((LONG)0xC0)
+#endif
+#ifndef STATUS_INVALID_HANDLE
+#define STATUS_INVALID_HANDLE ((LONG)0xC0000008)
+#endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER ((LONG)0xC000000D)
+#endif
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -166,6 +176,118 @@ static void test_close_port(void)
     CloseHandle(dup);
 }
 
+/* Alertable GetQueuedCompletionStatusEx: queued packets come first; with none, queued APCs run and
+ * it fails with WAIT_IO_COMPLETION, also when the APC comes while it sleeps; non-alertable waits
+ * leave APCs queued (bug: the port waited on a condition variable, so APCs never ran and an
+ * alertable wait never returned WAIT_IO_COMPLETION) */
+static volatile LONG apc_runs;
+static void CALLBACK count_apc(ULONG_PTR p) { (void)p; InterlockedIncrement(&apc_runs); }
+static HANDLE apc_target;
+static DWORD WINAPI apc_later(void *p) { (void)p; Sleep(100); QueueUserAPC(count_apc, apc_target, 0); return 0; }
+static void test_alertable(void)
+{
+    HANDLE p = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    OVERLAPPED_ENTRY e[4]; ULONG n; OVERLAPPED ov;
+    apc_runs = 0;
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
+    /* not alertable: the APC stays queued */
+    n = 9; SetLastError(0);
+    CHECK(!GetQueuedCompletionStatusEx(p, e, 4, &n, 0, FALSE) && GetLastError() == WAIT_TIMEOUT && n == 0 && apc_runs == 0);
+    n = 9; SetLastError(0);
+    CHECK(!GetQueuedCompletionStatusEx(p, e, 4, &n, 20, FALSE) && GetLastError() == WAIT_TIMEOUT && n == 0 && apc_runs == 0);
+    /* a packet is there: it comes first, the APC still waits */
+    CHECK(PostQueuedCompletionStatus(p, 5, 6, &ov));
+    n = 0;
+    CHECK(GetQueuedCompletionStatusEx(p, e, 4, &n, 0, TRUE) && n == 1 && e[0].lpCompletionKey == 6 && e[0].lpOverlapped == &ov && e[0].dwNumberOfBytesTransferred == 5 && apc_runs == 0);
+    /* nothing queued: the APC runs, WAIT_IO_COMPLETION (timeout 0 and INFINITE alike) */
+    n = 9; SetLastError(0);
+    CHECK(!GetQueuedCompletionStatusEx(p, e, 4, &n, 0, TRUE) && GetLastError() == WAIT_IO_COMPLETION && n == 0 && apc_runs == 1);
+    CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
+    n = 9; SetLastError(0);
+    CHECK(!GetQueuedCompletionStatusEx(p, e, 4, &n, INFINITE, TRUE) && GetLastError() == WAIT_IO_COMPLETION && n == 0 && apc_runs == 2);
+    /* an APC queued by another thread while this one sleeps on the port */
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &apc_target, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    HANDLE th = CreateThread(NULL, 0, apc_later, NULL, 0, NULL);
+    n = 9; SetLastError(0);
+    DWORD t0 = GetTickCount();
+    CHECK(!GetQueuedCompletionStatusEx(p, e, 4, &n, 5000, TRUE) && GetLastError() == WAIT_IO_COMPLETION && n == 0 && apc_runs == 3);
+    CHECK(GetTickCount() - t0 < 4000);
+    WaitForSingleObject(th, INFINITE); CloseHandle(th);
+    /* non-alertable sleep: the APC does not end it; it runs at the next alertable wait */
+    th = CreateThread(NULL, 0, apc_later, NULL, 0, NULL);
+    n = 9; SetLastError(0);
+    CHECK(!GetQueuedCompletionStatusEx(p, e, 4, &n, 300, FALSE) && GetLastError() == WAIT_TIMEOUT && apc_runs == 3);
+    WaitForSingleObject(th, INFINITE); CloseHandle(th);
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_runs == 4);
+    CloseHandle(apc_target);
+    /* several packets in one call */
+    for (int i = 0; i < 3; i++) PostQueuedCompletionStatus(p, i, 10 + i, NULL);
+    n = 0;
+    CHECK(GetQueuedCompletionStatusEx(p, e, 2, &n, 0, TRUE) && n == 2 && e[0].lpCompletionKey == 10 && e[1].lpCompletionKey == 11);
+    CHECK(GetQueuedCompletionStatusEx(p, e, 4, &n, 0, TRUE) && n == 1 && e[0].lpCompletionKey == 12);
+    /* failures */
+    SetLastError(0); CHECK(!GetQueuedCompletionStatusEx(p, e, 0, &n, 0, TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!GetQueuedCompletionStatusEx((HANDLE)0xdeadbee0, e, 1, &n, 0, TRUE) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(p);
+}
+
+/* NtRemoveIoCompletion(Ex): packets, STATUS_TIMEOUT, STATUS_USER_APC for an alertable wait with an APC */
+typedef struct { ULONG_PTR CompletionKey, CompletionValue; IO_STATUS_BLOCK IoStatusBlock; } FIOCI;
+static void test_nt_remove(void)
+{
+    LONG (WINAPI *pNtRemoveIoCompletion)(HANDLE, ULONG_PTR *, void **, IO_STATUS_BLOCK *, LARGE_INTEGER *) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtRemoveIoCompletion");
+    LONG (WINAPI *pNtRemoveIoCompletionEx)(HANDLE, FIOCI *, ULONG, ULONG *, LARGE_INTEGER *, BOOLEAN) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtRemoveIoCompletionEx");
+    CHECK(pNtRemoveIoCompletion && pNtRemoveIoCompletionEx);
+    if (!pNtRemoveIoCompletion || !pNtRemoveIoCompletionEx) return;
+    HANDLE p = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    LARGE_INTEGER zero = { 0 }, short_to; short_to.QuadPart = -200000;   /* 20 ms */
+    ULONG_PTR key; void *ctx; IO_STATUS_BLOCK io; FIOCI fi[4]; ULONG n;
+    CHECK(pNtRemoveIoCompletion(p, &key, &ctx, &io, &zero) == STATUS_TIMEOUT);
+    CHECK(pNtRemoveIoCompletion(p, &key, &ctx, &io, &short_to) == STATUS_TIMEOUT);
+    PostQueuedCompletionStatus(p, 33, 44, (OVERLAPPED *)0x55);
+    CHECK(pNtRemoveIoCompletion(p, &key, &ctx, &io, &zero) == 0 && key == 44 && ctx == (void *)0x55 && io.Information == 33 && io.Status == 0);
+    PostQueuedCompletionStatus(p, 1, 2, NULL); PostQueuedCompletionStatus(p, 3, 4, NULL);
+    n = 0;
+    CHECK(pNtRemoveIoCompletionEx(p, fi, 4, &n, &zero, FALSE) == 0 && n == 2 && fi[0].CompletionKey == 2 && fi[1].CompletionKey == 4 && fi[1].IoStatusBlock.Information == 3);
+    CHECK(pNtRemoveIoCompletionEx(p, fi, 4, &n, &zero, FALSE) == STATUS_TIMEOUT && n == 0);
+    apc_runs = 0;
+    QueueUserAPC(count_apc, GetCurrentThread(), 0);
+    CHECK(pNtRemoveIoCompletionEx(p, fi, 4, &n, &short_to, FALSE) == STATUS_TIMEOUT && apc_runs == 0);
+    CHECK(pNtRemoveIoCompletionEx(p, fi, 4, &n, NULL, TRUE) == STATUS_USER_APC && n == 0 && apc_runs == 1);
+    CHECK(pNtRemoveIoCompletionEx((HANDLE)0xdeadbee0, fi, 4, &n, &zero, FALSE) == STATUS_INVALID_HANDLE);
+    CHECK(pNtRemoveIoCompletionEx(p, fi, 0, &n, &zero, FALSE) == STATUS_INVALID_PARAMETER);
+    CHECK(pNtRemoveIoCompletion((HANDLE)0xdeadbee0, &key, &ctx, &io, &zero) == STATUS_INVALID_HANDLE);
+    CloseHandle(p);
+}
+
+/* two threads waiting on a port: the one that started waiting last gets the first packet (LIFO, as
+ * Windows: the hot thread keeps running) */
+static HANDLE lifo_port; static volatile LONG lifo_order[2], lifo_n;
+static DWORD WINAPI lifo_waiter(void *arg)
+{
+    DWORD b; ULONG_PTR k; OVERLAPPED *o;
+    if (!GetQueuedCompletionStatus(lifo_port, &b, &k, &o, 5000)) return 1;
+    lifo_order[InterlockedIncrement(&lifo_n) - 1] = (LONG)(ULONG_PTR)arg * 10 + (LONG)k;
+    return 0;
+}
+static void test_lifo(void)
+{
+    lifo_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    lifo_n = 0;
+    HANDLE a = CreateThread(NULL, 0, lifo_waiter, (void *)1, 0, NULL);
+    Sleep(100);
+    HANDLE b = CreateThread(NULL, 0, lifo_waiter, (void *)2, 0, NULL);
+    Sleep(100);
+    PostQueuedCompletionStatus(lifo_port, 0, 1, NULL);
+    Sleep(100);
+    PostQueuedCompletionStatus(lifo_port, 0, 2, NULL);
+    WaitForSingleObject(a, 5000); WaitForSingleObject(b, 5000);
+    CHECK(lifo_n == 2 && lifo_order[0] == 21 && lifo_order[1] == 12);   /* thread 2 took packet 1 */
+    CloseHandle(a); CloseHandle(b); CloseHandle(lifo_port);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
@@ -243,6 +365,9 @@ int main(int argc, char **argv)
     CloseHandle(port);
 
     test_close_port();
+    test_alertable();
+    test_nt_remove();
+    test_lifo();
     test_async_files();
     if (!fails) printf("IOCP OK\n");
     return fails;
