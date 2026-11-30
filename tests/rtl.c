@@ -2,6 +2,7 @@
  * an error case and a success case. Expected values are Windows' (CRC32 check value, RtlUniform's
  * documented generator, the IPv4 forms Windows accepts, en-US number formats). */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
@@ -29,6 +30,206 @@ static void *get(const char *dll, const char *n)
 #define K32FN(ret, name, ...) typedef ret (WINAPI *name##_t)(__VA_ARGS__); name##_t p##name = (name##_t)get("kernel32.dll", #name)
 
 static void us(USTR *u, const WCHAR *s) { u->Buffer = (WCHAR *)s; u->Length = (USHORT)(wcslen(s) * 2); u->MaximumLength = u->Length + 2; }
+
+/* ---- counted string helpers (src/rtl_ext.cpp) ---- */
+static void as(ASTR *a, char *s, USHORT max) { a->Buffer = s; a->Length = (USHORT)strlen(s); a->MaximumLength = max ? max : a->Length + 1; }
+static void test_strings_ext(void)
+{
+    NTFN(char, RtlUpperChar, char);
+    NTFN(LONG, RtlCompareString, const ASTR *, const ASTR *, BOOLEAN);
+    NTFN(BOOLEAN, RtlEqualString, const ASTR *, const ASTR *, BOOLEAN);
+    NTFN(BOOLEAN, RtlPrefixString, const ASTR *, const ASTR *, BOOLEAN);
+    NTFN(void, RtlCopyString, ASTR *, const ASTR *);
+    NTFN(void, RtlUpperString, ASTR *, const ASTR *);
+    NTFN(NTSTATUS, RtlAppendStringToString, ASTR *, const ASTR *);
+    NTFN(NTSTATUS, RtlAppendAsciizToString, ASTR *, const char *);
+    NTFN(NTSTATUS, RtlInitAnsiStringEx, ASTR *, const char *);
+    NTFN(NTSTATUS, RtlCharToInteger, const char *, ULONG, ULONG *);
+    NTFN(NTSTATUS, RtlUnicodeStringToInteger, const USTR *, ULONG, ULONG *);
+    NTFN(NTSTATUS, RtlIntegerToChar, ULONG, ULONG, ULONG, char *);
+    NTFN(NTSTATUS, RtlLargeIntegerToChar, const ULONGLONG *, ULONG, ULONG, char *);
+    NTFN(NTSTATUS, RtlIntegerToUnicodeString, ULONG, ULONG, USTR *);
+    NTFN(NTSTATUS, RtlInt64ToUnicodeString, ULONGLONG, ULONG, USTR *);
+    NTFN(WCHAR, RtlUpcaseUnicodeChar, WCHAR);
+    NTFN(WCHAR, RtlDowncaseUnicodeChar, WCHAR);
+    NTFN(NTSTATUS, RtlDowncaseUnicodeString, USTR *, const USTR *, BOOLEAN);
+    NTFN(LONG, RtlCompareUnicodeStrings, const WCHAR *, SIZE_T, const WCHAR *, SIZE_T, BOOLEAN);
+    NTFN(BOOLEAN, RtlPrefixUnicodeString, const USTR *, const USTR *, BOOLEAN);
+    NTFN(NTSTATUS, RtlInitUnicodeStringEx, USTR *, const WCHAR *);
+    NTFN(NTSTATUS, RtlDuplicateUnicodeString, ULONG, const USTR *, USTR *);
+    NTFN(void, RtlEraseUnicodeString, USTR *);
+    NTFN(NTSTATUS, RtlFindCharInUnicodeString, ULONG, const USTR *, const USTR *, USHORT *);
+    NTFN(BOOLEAN, RtlEqualComputerName, const USTR *, const USTR *);
+    NTFN(BOOLEAN, RtlEqualDomainName, const USTR *, const USTR *);
+    NTFN(SIZE_T, RtlCompareMemoryUlong, const void *, SIZE_T, ULONG);
+    NTFN(void, RtlFillMemoryUlong, void *, SIZE_T, ULONG);
+    NTFN(void, RtlFreeUnicodeString, USTR *);
+    if (fails) return;
+
+    /* RtlUpperChar: only ASCII a-z, in every code page */
+    for (int c = 0; c < 256; c++) {
+        char e = (char)(c >= 'a' && c <= 'z' ? c - 32 : c);
+        if (pRtlUpperChar((char)c) != e) { CHECK(!"RtlUpperChar"); break; }
+    }
+    {
+        char b1[16] = "abc", b2[16] = "ABD", b3[16] = "ab", b4[8] = "\xe4";
+        ASTR a, b, c, d;
+        as(&a, b1, 0); as(&b, b2, 0); as(&c, b3, 0); as(&d, b4, 0);
+        CHECK(pRtlCompareString(&a, &b, FALSE) > 0);        /* 'a' > 'A' */
+        CHECK(pRtlCompareString(&a, &b, TRUE) < 0);         /* "ABC" < "ABD" */
+        CHECK(pRtlCompareString(&c, &a, FALSE) < 0 && pRtlCompareString(&a, &c, FALSE) > 0);   /* shorter first */
+        CHECK(pRtlCompareString(&d, &a, FALSE) > 0);        /* bytes compare unsigned */
+        CHECK(!pRtlEqualString(&a, &b, TRUE) && !pRtlEqualString(&a, &c, FALSE));
+        b2[2] = 'C'; CHECK(pRtlEqualString(&a, &b, TRUE) && !pRtlEqualString(&a, &b, FALSE));
+        CHECK(pRtlPrefixString(&c, &a, FALSE) && !pRtlPrefixString(&a, &c, FALSE));
+        CHECK(pRtlPrefixString(&c, &b, TRUE) && !pRtlPrefixString(&c, &b, FALSE));
+        /* empty strings: equal, and a prefix of everything */
+        ASTR e = { 0, 0, NULL };
+        CHECK(pRtlEqualString(&e, &e, FALSE) && pRtlPrefixString(&e, &a, FALSE) && pRtlCompareString(&e, &a, FALSE) < 0);
+
+        char out[4] = "zzz"; ASTR o = { 0, 2, out };
+        pRtlCopyString(&o, &a);                             /* truncated, no terminator */
+        CHECK(o.Length == 2 && !memcmp(out, "abz", 3));
+        pRtlCopyString(&o, NULL); CHECK(o.Length == 0);
+        pRtlUpperString(&o, &a); CHECK(o.Length == 2 && !memcmp(out, "ABz", 3));
+
+        char ap[8] = "ab"; ASTR t = { 2, 5, ap };
+        CHECK(pRtlAppendStringToString(&t, &c) == ST_OK && t.Length == 4 && !memcmp(ap, "abab", 4));
+        CHECK(pRtlAppendStringToString(&t, &c) == (NTSTATUS)0xC0000023 && t.Length == 4);   /* STATUS_BUFFER_TOO_SMALL, unchanged */
+        CHECK(pRtlAppendStringToString(&t, &e) == ST_OK && t.Length == 4);                  /* empty source: nothing to do */
+        CHECK(pRtlAppendAsciizToString(&t, "x") == ST_OK && t.Length == 5 && ap[4] == 'x');
+        CHECK(pRtlAppendAsciizToString(&t, "y") == (NTSTATUS)0xC0000023 && t.Length == 5);
+        CHECK(pRtlAppendAsciizToString(&t, NULL) == ST_OK && t.Length == 5);
+
+        ASTR in = { 9, 9, (char *)1 };
+        CHECK(pRtlInitAnsiStringEx(&in, "hello") == ST_OK && in.Length == 5 && in.MaximumLength == 6);
+        CHECK(pRtlInitAnsiStringEx(&in, NULL) == ST_OK && in.Length == 0 && in.MaximumLength == 0 && !in.Buffer);
+        char *big = malloc(0x10000); memset(big, 'a', 0xFFFF); big[0xFFFF] = 0;
+        CHECK(pRtlInitAnsiStringEx(&in, big) == (NTSTATUS)0xC0000106);                     /* STATUS_NAME_TOO_LONG */
+        big[0xFFFE] = 0; CHECK(pRtlInitAnsiStringEx(&in, big) == ST_OK && in.Length == 0xFFFE && in.MaximumLength == 0xFFFF);
+        free(big);
+    }
+    /* RtlCharToInteger / RtlUnicodeStringToInteger */
+    {
+        ULONG v = 7;
+        CHECK(pRtlCharToInteger("  -123xyz", 0, &v) == ST_OK && v == (ULONG)-123);
+        CHECK(pRtlCharToInteger("0x1F", 0, &v) == ST_OK && v == 31);
+        CHECK(pRtlCharToInteger("0b101", 0, &v) == ST_OK && v == 5);
+        CHECK(pRtlCharToInteger("0o17", 0, &v) == ST_OK && v == 15);
+        CHECK(pRtlCharToInteger("1F", 16, &v) == ST_OK && v == 31);
+        CHECK(pRtlCharToInteger("0x1F", 16, &v) == ST_OK && v == 0);       /* no prefix with an explicit base: stops at 'x' */
+        CHECK(pRtlCharToInteger("129", 8, &v) == ST_OK && v == 10);         /* stops at the first digit too big */
+        CHECK(pRtlCharToInteger("", 10, &v) == ST_OK && v == 0);
+        CHECK(pRtlCharToInteger("4294967297", 10, &v) == ST_OK && v == 1);  /* wraps */
+        v = 7; CHECK(pRtlCharToInteger("12", 7, &v) == ST_INVALID && v == 7);
+        CHECK(pRtlCharToInteger("12", 10, NULL) == (NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
+        CHECK(pRtlCharToInteger("12", 3, NULL) == ST_INVALID);              /* the base is checked first */
+        USTR u; WCHAR w[] = L" +42 9"; us(&u, w);
+        CHECK(pRtlUnicodeStringToInteger(&u, 0, &v) == ST_OK && v == 42);
+        u.Length = 4;                                                        /* " +": counted, no digits */
+        CHECK(pRtlUnicodeStringToInteger(&u, 10, &v) == ST_OK && v == 0);
+        WCHAR w2[] = L"1234"; us(&u, w2); u.Length = 4;                       /* only "12" counts */
+        CHECK(pRtlUnicodeStringToInteger(&u, 10, &v) == ST_OK && v == 12);
+        CHECK(pRtlUnicodeStringToInteger(&u, 5, &v) == ST_INVALID);
+        CHECK(pRtlUnicodeStringToInteger(&u, 10, NULL) == (NTSTATUS)0xC0000005);
+    }
+    /* RtlIntegerToChar / RtlLargeIntegerToChar / RtlIntegerToUnicodeString / RtlInt64ToUnicodeString */
+    {
+        char b[20]; ULONGLONG big = 0x123456789ABCull;
+        memset(b, 'x', sizeof b);
+        CHECK(pRtlIntegerToChar(255, 16, 16, b) == ST_OK && !strcmp(b, "FF"));
+        CHECK(pRtlIntegerToChar((ULONG)-1, 0, 16, b) == ST_OK && !strcmp(b, "4294967295"));   /* base 0 is 10, unsigned */
+        memset(b, 'x', sizeof b);
+        CHECK(pRtlIntegerToChar(5, 2, 3, b) == ST_OK && !memcmp(b, "101x", 4));               /* exactly fits: no NUL */
+        CHECK(pRtlIntegerToChar(5, 2, 2, b) == ST_OVERFLOW);
+        CHECK(pRtlIntegerToChar(5, 3, 16, b) == ST_INVALID);
+        CHECK(pRtlIntegerToChar(5, 10, 16, NULL) == (NTSTATUS)0xC0000005);
+        CHECK(pRtlLargeIntegerToChar(&big, 16, 20, b) == ST_OK && !strcmp(b, "123456789ABC"));
+        CHECK(pRtlLargeIntegerToChar(&big, 8, 20, b) == ST_OK && !strcmp(b, "443212636115274"));
+        CHECK(pRtlLargeIntegerToChar(&big, 10, 4, b) == ST_OVERFLOW);
+        WCHAR wb[8]; USTR u = { 0, sizeof wb, wb };
+        CHECK(pRtlIntegerToUnicodeString(1234, 10, &u) == ST_OK && u.Length == 8 && !wcscmp(wb, L"1234"));
+        CHECK(pRtlIntegerToUnicodeString(0, 2, &u) == ST_OK && u.Length == 2 && !wcscmp(wb, L"0"));
+        u.MaximumLength = 8;                                                  /* 4 characters, no room for the NUL */
+        CHECK(pRtlIntegerToUnicodeString(1234, 10, &u) == ST_OVERFLOW && u.Length == 8);
+        CHECK(pRtlIntegerToUnicodeString(1, 9, &u) == ST_INVALID);
+        u.MaximumLength = sizeof wb;
+        CHECK(pRtlInt64ToUnicodeString(0xFFFFFFFFFull, 16, &u) == ST_OVERFLOW && u.Length == 18);
+        CHECK(pRtlInt64ToUnicodeString(0xABCDEFull, 16, &u) == ST_OK && !wcscmp(wb, L"ABCDEF"));
+    }
+    /* case mapping, comparisons, prefixes */
+    {
+        CHECK(pRtlUpcaseUnicodeChar(L'a') == L'A' && pRtlUpcaseUnicodeChar(0xE4) == 0xC4 && pRtlUpcaseUnicodeChar(0x3B1) == 0x391);
+        CHECK(pRtlUpcaseUnicodeChar(L'1') == L'1' && pRtlUpcaseUnicodeChar(0xD800) == 0xD800);
+        CHECK(pRtlDowncaseUnicodeChar(L'Z') == L'z' && pRtlDowncaseUnicodeChar(0x416) == 0x436 && pRtlDowncaseUnicodeChar(L'z') == L'z');
+        USTR s, d = { 0 }; WCHAR small[2]; us(&s, L"HeLLo \x0416");
+        d.Buffer = small; d.MaximumLength = sizeof small;
+        CHECK(pRtlDowncaseUnicodeString(&d, &s, FALSE) == ST_OVERFLOW);
+        CHECK(pRtlDowncaseUnicodeString(&d, &s, TRUE) == ST_OK && d.Length == s.Length && !wcsncmp(d.Buffer, L"hello \x0436", 7));
+        pRtlFreeUnicodeString(&d);
+        CHECK(pRtlDowncaseUnicodeString(NULL, &s, TRUE) == ST_INVALID);
+        CHECK(pRtlCompareUnicodeStrings(L"abc", 3, L"ABC", 3, TRUE) == 0);
+        CHECK(pRtlCompareUnicodeStrings(L"abc", 3, L"ABC", 3, FALSE) == 'a' - 'A');
+        CHECK(pRtlCompareUnicodeStrings(L"ab", 2, L"abcd", 4, FALSE) == -2);    /* length difference */
+        CHECK(pRtlCompareUnicodeStrings(L"abX", 2, L"abY", 2, FALSE) == 0);     /* counted: X/Y not looked at */
+        USTR p, q; us(&p, L"FOO"); us(&q, L"foobar");
+        CHECK(pRtlPrefixUnicodeString(&p, &q, TRUE) && !pRtlPrefixUnicodeString(&p, &q, FALSE) && !pRtlPrefixUnicodeString(&q, &p, TRUE));
+        USTR u = { 1, 1, (WCHAR *)1 };
+        CHECK(pRtlInitUnicodeStringEx(&u, L"abc") == ST_OK && u.Length == 6 && u.MaximumLength == 8);
+        CHECK(pRtlInitUnicodeStringEx(&u, NULL) == ST_OK && !u.Length && !u.MaximumLength && !u.Buffer);
+        WCHAR *big = malloc(0x10004); for (int i = 0; i < 0x7FFF; i++) big[i] = 'a'; big[0x7FFE] = 0;
+        CHECK(pRtlInitUnicodeStringEx(&u, big) == ST_OK && u.Length == 0xFFFC);
+        big[0x7FFE] = 'a'; big[0x7FFF] = 0;
+        CHECK(pRtlInitUnicodeStringEx(&u, big) == (NTSTATUS)0xC0000106);
+        free(big);
+        USTR c1, c2; us(&c1, L"MyPc"); us(&c2, L"MYPC");
+        CHECK(pRtlEqualComputerName(&c1, &c2) && pRtlEqualDomainName(&c1, &c2));
+        us(&c2, L"MYPC2"); CHECK(!pRtlEqualComputerName(&c1, &c2));
+    }
+    /* RtlDuplicateUnicodeString */
+    {
+        USTR s, d; us(&s, L"dup");
+        CHECK(pRtlDuplicateUnicodeString(0, &s, &d) == ST_OK && d.Length == 6 && d.MaximumLength == 6 && !memcmp(d.Buffer, L"dup", 6));
+        pRtlFreeUnicodeString(&d);
+        CHECK(pRtlDuplicateUnicodeString(1, &s, &d) == ST_OK && d.Length == 6 && d.MaximumLength == 8 && !wcscmp(d.Buffer, L"dup"));
+        pRtlFreeUnicodeString(&d);
+        CHECK(pRtlDuplicateUnicodeString(2, &s, &d) == ST_INVALID);       /* ALLOCATE_NULL_STRING without NULL_TERMINATE */
+        CHECK(pRtlDuplicateUnicodeString(4, &s, &d) == ST_INVALID);
+        CHECK(pRtlDuplicateUnicodeString(0, NULL, &d) == ST_INVALID && pRtlDuplicateUnicodeString(0, &s, NULL) == ST_INVALID);
+        USTR bad = { 8, 4, L"x" };                                          /* Length > MaximumLength */
+        CHECK(pRtlDuplicateUnicodeString(0, &bad, &d) == ST_INVALID);
+        USTR e = { 0, 0, NULL };
+        d.Buffer = (WCHAR *)1;
+        CHECK(pRtlDuplicateUnicodeString(1, &e, &d) == ST_OK && !d.Buffer && !d.Length && !d.MaximumLength);   /* empty: no buffer */
+        CHECK(pRtlDuplicateUnicodeString(3, &e, &d) == ST_OK && d.Buffer && !d.Length && d.MaximumLength == 2 && !d.Buffer[0]);
+        pRtlFreeUnicodeString(&d);
+        WCHAR er[] = L"secret"; USTR es; us(&es, er);
+        pRtlEraseUnicodeString(&es);
+        CHECK(es.Length == 0 && es.MaximumLength == 14 && !er[0] && !er[5] && !er[6]);
+        pRtlEraseUnicodeString(NULL);                                      /* tolerated */
+    }
+    /* RtlFindCharInUnicodeString */
+    {
+        USTR m, set; USHORT pos = 99; us(&m, L"a\\b\\c"); us(&set, L"\\/");
+        CHECK(pRtlFindCharInUnicodeString(0, &m, &set, &pos) == ST_OK && pos == 4);    /* just past the first '\' */
+        CHECK(pRtlFindCharInUnicodeString(1, &m, &set, &pos) == ST_OK && pos == 6);    /* at the last '\' */
+        CHECK(pRtlFindCharInUnicodeString(2, &m, &set, &pos) == ST_OK && pos == 2);    /* past 'a' */
+        CHECK(pRtlFindCharInUnicodeString(3, &m, &set, &pos) == ST_OK && pos == 8);    /* at 'c' */
+        us(&set, L"z");
+        CHECK(pRtlFindCharInUnicodeString(0, &m, &set, &pos) == (NTSTATUS)0xC0000225 && pos == 0);   /* STATUS_NOT_FOUND */
+        CHECK(pRtlFindCharInUnicodeString(4, &m, &set, &pos) == ST_INVALID);
+    }
+    /* RtlCompareMemoryUlong / RtlFillMemoryUlong */
+    {
+        ULONG buf[4] = { 0 };
+        pRtlFillMemoryUlong(buf, 11, 0xDEADBEEF);                        /* whole ULONGs only: 2 */
+        CHECK(buf[0] == 0xDEADBEEF && buf[1] == 0xDEADBEEF && buf[2] == 0);
+        CHECK(pRtlCompareMemoryUlong(buf, 16, 0xDEADBEEF) == 8);
+        CHECK(pRtlCompareMemoryUlong(buf, 7, 0xDEADBEEF) == 4);           /* a partial ULONG at the end is not compared */
+        CHECK(pRtlCompareMemoryUlong(buf, 16, 1) == 0);
+        CHECK(pRtlCompareMemoryUlong(buf, 0, 0xDEADBEEF) == 0);
+    }
+}
 
 int main(void)
 {
@@ -412,6 +613,8 @@ int main(void)
         EXPECT_STR(pGetCurrencyFormatEx(L"de-DE", 0, L"-1234.5", NULL, b, 64), L"-1.234,50 \x20ac");   /* INEGCURR 8 */
         EXPECT_STR(pGetCurrencyFormatEx(L"ja-JP", 0, L"-1234.5", NULL, b, 64), L"-\xffe5" L"1,235");        /* no fraction digits */
     }
+
+    test_strings_ext();
 
     if (!fails) printf("RTL OK\n");
     return fails;
