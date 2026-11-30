@@ -9,6 +9,98 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define WEQ(a, b) (!wcscmp((a), (b)))
 
+/* SHReg*US*: one handle for a path below HKCU and HKLM (all missing before: imports returned 0) */
+static void test_us_keys(void)
+{
+    const WCHAR *path = L"Software\\TitaniaUS";
+    HUSKEY h = NULL, h2 = NULL; DWORD v, n, t; WCHAR name[64]; char an[64];
+    RegDeleteTreeW(HKEY_CURRENT_USER, path); RegDeleteKeyW(HKEY_CURRENT_USER, path);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, path); RegDeleteKeyW(HKEY_LOCAL_MACHINE, path);
+    CHECK(SHRegOpenUSKeyW(path, KEY_READ, NULL, &h, FALSE) == ERROR_FILE_NOT_FOUND && h == NULL);
+    /* create below HKCU only; write to HKCU and HKLM */
+    CHECK(SHRegCreateUSKeyW(path, KEY_ALL_ACCESS, NULL, &h, SHREGSET_FORCE_HKCU) == ERROR_SUCCESS && h);
+    CHECK(SHRegCreateUSKeyW(path, KEY_ALL_ACCESS, NULL, NULL, SHREGSET_FORCE_HKCU) == ERROR_INVALID_PARAMETER);
+    v = 1; CHECK(SHRegWriteUSValueW(h, L"Both", REG_DWORD, &v, 4, SHREGSET_FORCE_HKCU) == 0);
+    v = 2; CHECK(SHRegWriteUSValueW(h, L"Both", REG_DWORD, &v, 4, SHREGSET_FORCE_HKLM) == 0);   /* creates the HKLM key */
+    v = 3; CHECK(SHRegWriteUSValueW(h, L"MachineOnly", REG_DWORD, &v, 4, SHREGSET_FORCE_HKLM) == 0);
+    v = 9; CHECK(SHRegWriteUSValueW(h, L"Both", REG_DWORD, &v, 4, SHREGSET_HKCU) == 0);   /* not forced: kept */
+    CHECK(SHRegWriteUSValueW(h, L"Both", REG_DWORD, &v, 4, 0) == ERROR_INVALID_PARAMETER);
+    CHECK(SHRegCloseUSKey(h) == 0);
+    CHECK(SHRegCloseUSKey(NULL) == ERROR_INVALID_PARAMETER);
+    /* reads prefer HKCU unless told otherwise; then HKLM; then the default */
+    CHECK(SHRegOpenUSKeyW(path, KEY_READ, NULL, &h, FALSE) == 0);
+    n = 4; CHECK(SHRegQueryUSValueW(h, L"Both", &t, &v, &n, FALSE, NULL, 0) == 0 && v == 1 && t == REG_DWORD);
+    n = 4; CHECK(SHRegQueryUSValueW(h, L"Both", &t, &v, &n, TRUE, NULL, 0) == 0 && v == 2);
+    n = 4; CHECK(SHRegQueryUSValueW(h, L"MachineOnly", &t, &v, &n, FALSE, NULL, 0) == 0 && v == 3);
+    DWORD def = 77; n = 4;
+    CHECK(SHRegQueryUSValueW(h, L"Missing", &t, &v, &n, FALSE, &def, 4) == 0 && v == 77);
+    n = 4; CHECK(SHRegQueryUSValueW(h, L"Missing", &t, &v, &n, FALSE, NULL, 0) == ERROR_FILE_NOT_FOUND);
+    n = 4; CHECK(SHRegGetUSValueA("Software\\TitaniaUS", "Both", &t, &v, &n, FALSE, NULL, 0) == 0 && v == 1);
+    /* enumeration: the user's side by default, the union for SHREGENUM_BOTH */
+    n = 64; CHECK(SHRegEnumUSValueW(h, 0, name, &n, &t, NULL, NULL, SHREGENUM_DEFAULT) == 0 && !wcscmp(name, L"Both"));
+    n = 64; CHECK(SHRegEnumUSValueW(h, 1, name, &n, &t, NULL, NULL, SHREGENUM_HKCU) == ERROR_NO_MORE_ITEMS);
+    n = 64; CHECK(SHRegEnumUSValueW(h, 1, name, &n, &t, NULL, NULL, SHREGENUM_HKLM) == 0 && !wcscmp(name, L"MachineOnly"));
+    DWORD d = 0, dl = 4;
+    n = 64; CHECK(SHRegEnumUSValueW(h, 1, name, &n, &t, &d, &dl, SHREGENUM_BOTH) == 0 && !wcscmp(name, L"MachineOnly") && d == 3);
+    n = 64; CHECK(SHRegEnumUSValueW(h, 2, name, &n, &t, NULL, NULL, SHREGENUM_BOTH) == ERROR_NO_MORE_ITEMS);
+    n = 64; CHECK(SHRegEnumUSValueA(h, 0, an, &n, &t, NULL, NULL, SHREGENUM_DEFAULT) == 0 && !strcmp(an, "Both") && n == 4);
+    DWORD subs = 9, vals = 0, maxv = 0;
+    CHECK(SHRegQueryInfoUSKeyW(h, &subs, NULL, &vals, &maxv, SHREGENUM_BOTH) == 0 && subs == 0 && vals == 2 && maxv == 11);
+    CHECK(SHRegQueryInfoUSKeyW(h, &subs, NULL, &vals, NULL, SHREGENUM_HKCU) == 0 && vals == 1);
+    SHRegCloseUSKey(h);
+    /* subkeys, relative keys, deleting empty keys */
+    CHECK(SHRegCreateUSKeyW(path, KEY_ALL_ACCESS, NULL, &h, SHREGSET_FORCE_HKCU | SHREGSET_FORCE_HKLM) == 0);
+    CHECK(SHRegCreateUSKeyW(L"Child", KEY_ALL_ACCESS, h, &h2, SHREGSET_FORCE_HKLM) == 0);
+    v = 5; CHECK(SHRegWriteUSValueW(h2, L"InChild", REG_DWORD, &v, 4, SHREGSET_FORCE_HKLM) == 0);
+    SHRegCloseUSKey(h2);
+    n = 64; CHECK(SHRegEnumUSKeyW(h, 0, name, &n, SHREGENUM_HKLM) == 0 && !wcscmp(name, L"Child"));
+    n = 64; CHECK(SHRegEnumUSKeyW(h, 0, name, &n, SHREGENUM_BOTH) == 0 && !wcscmp(name, L"Child"));
+    n = 64; CHECK(SHRegEnumUSKeyA(h, 0, an, &n, SHREGENUM_HKCU) == ERROR_NO_MORE_ITEMS);
+    CHECK(SHRegDeleteEmptyUSKeyW(h, L"Child", SHREGDEL_HKLM) == ERROR_KEY_HAS_CHILDREN);
+    CHECK(SHRegOpenUSKeyW(L"Child", KEY_ALL_ACCESS, h, &h2, FALSE) == 0);
+    CHECK(SHRegDeleteUSValueW(h2, L"InChild", SHREGDEL_HKLM) == 0);
+    CHECK(SHRegDeleteUSValueW(h2, L"InChild", SHREGDEL_HKLM) == ERROR_FILE_NOT_FOUND);
+    SHRegCloseUSKey(h2);
+    CHECK(SHRegDeleteEmptyUSKeyW(h, L"Child", SHREGDEL_HKLM) == 0);
+    CHECK(SHRegDeleteUSValueW(h, L"Both", SHREGDEL_BOTH) == 0);
+    n = 4; CHECK(SHRegQueryUSValueW(h, L"Both", &t, &v, &n, FALSE, NULL, 0) == ERROR_FILE_NOT_FOUND);
+    SHRegCloseUSKey(h);
+    /* SHRegSetUSValue / SHRegGetBoolUSValue */
+    CHECK(SHRegSetUSValueA("Software\\TitaniaUS", "Flag", REG_SZ, "yes", 4, SHREGSET_FORCE_HKCU) == 0);
+    CHECK(SHRegGetBoolUSValueW(path, L"Flag", FALSE, FALSE) == TRUE);
+    CHECK(SHRegSetUSValueW(path, L"Flag", REG_SZ, L"false", 12, SHREGSET_FORCE_HKCU) == 0 && SHRegGetBoolUSValueA("Software\\TitaniaUS", "Flag", FALSE, TRUE) == FALSE);
+    v = 7; SHRegSetUSValueW(path, L"Num", REG_DWORD, &v, 4, SHREGSET_FORCE_HKCU);
+    CHECK(SHRegGetBoolUSValueW(path, L"Num", FALSE, FALSE) == TRUE && SHRegGetBoolUSValueW(path, L"Absent", FALSE, TRUE) == TRUE);
+    /* SHRegGetPath / SHRegSetPath, SHRegGetIntW, SHRegGetValueA, SHRegDuplicateHKey */
+    HKEY k; RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_ALL_ACCESS, &k);
+    WCHAR p[MAX_PATH];
+    CHECK(SHRegSetPathW(HKEY_CURRENT_USER, path, L"Dir", L"C:\\Titania", 0) == 0 && SHRegGetPathW(HKEY_CURRENT_USER, path, L"Dir", p, 0) == 0 && !wcscmp(p, L"C:\\Titania"));
+    SetEnvironmentVariableW(L"TITANIA_SHREG", L"X");
+    RegSetValueExW(k, L"ExpDir", 0, REG_EXPAND_SZ, (const BYTE *)L"%TITANIA_SHREG%\\y", sizeof L"%TITANIA_SHREG%\\y");
+    CHECK(SHRegGetPathW(HKEY_CURRENT_USER, path, L"ExpDir", p, 0) == 0 && !wcscmp(p, L"X\\y"));
+    CHECK(SHRegGetPathW(HKEY_CURRENT_USER, path, L"Nope", p, 0) == ERROR_FILE_NOT_FOUND);
+    RegSetValueExW(k, L"IntStr", 0, REG_SZ, (const BYTE *)L"42", 6);
+    int (WINAPI *pSHRegGetIntW)(HKEY, const WCHAR *, int) = (void *)GetProcAddress(GetModuleHandleA("shlwapi.dll"), (LPCSTR)280);
+    CHECK(pSHRegGetIntW && pSHRegGetIntW(k, L"IntStr", 5) == 42 && pSHRegGetIntW(k, L"Nope", 5) == 5 && pSHRegGetIntW(k, L"Flag", 5) == 5);
+    char ab[16]; DWORD al = sizeof ab;
+    CHECK(SHRegGetValueA(HKEY_CURRENT_USER, "Software\\TitaniaUS", "Flag", SRRF_RT_REG_SZ, &t, ab, &al) == 0 && !strcmp(ab, "false"));
+    HKEY dupk = SHRegDuplicateHKey(k);
+    CHECK(dupk && dupk != k && RegQueryValueExW(dupk, L"IntStr", NULL, NULL, NULL, &n) == 0);
+    RegCloseKey(dupk); RegCloseKey(k);
+    /* SHRegGetCLSIDKey: Explorer\CLSID\{...} below HKCU or HKLM */
+    static const GUID g = { 0x12345678, 0x1234, 0x5678, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    LONG (WINAPI *pGetClsidKeyW)(const GUID *, const WCHAR *, BOOL, BOOL, HKEY *) = (void *)GetProcAddress(GetModuleHandleA("shlwapi.dll"), (LPCSTR)344);
+    CHECK(pGetClsidKeyW && pGetClsidKeyW(&g, L"Sub", TRUE, FALSE, &k) == ERROR_FILE_NOT_FOUND);
+    CHECK(pGetClsidKeyW && pGetClsidKeyW(&g, L"Sub", TRUE, TRUE, &k) == 0);
+    RegCloseKey(k);
+    CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\{12345678-1234-5678-0102-030405060708}\\Sub", 0, KEY_READ, &k) == 0);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\{12345678-1234-5678-0102-030405060708}");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\{12345678-1234-5678-0102-030405060708}");
+    RegDeleteTreeW(HKEY_CURRENT_USER, path); RegDeleteKeyW(HKEY_CURRENT_USER, path);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, path); RegDeleteKeyW(HKEY_LOCAL_MACHINE, path);
+}
+
 int main(void)
 {
     WCHAR buf[MAX_PATH];
@@ -159,6 +251,7 @@ int main(void)
         CHECK(UrlUnescapeW(NULL, w, &n, 0) == E_INVALIDARG);
     }
 
+    test_us_keys();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }

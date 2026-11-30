@@ -115,7 +115,7 @@ run "services (CreateService, a real service process, controls, DeleteService)" 
 run "msxml (DOMDocument60 on libxml2: parse, XPath, edit, save, errors)" "MSXML OK" env TITANIA_STRICT=1 ../titania msxml.exe
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 ../titania ntdll.exe
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
-run "shlwapi (Path*, Str*, SH* registry, colors, streams, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
+run "shlwapi (Path*, Str*, SH* registry and user-specific keys, colors, streams, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
 run "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs)" "PROCESS OK" env TITANIA_STRICT=1 ../titania process.exe
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
