@@ -157,6 +157,27 @@ static void test_event_reset(void)
     CloseHandle(o.hEvent); CloseHandle(cli); CloseHandle(srv);
 }
 
+/* PeekNamedPipe on an anonymous pipe copies the data without consuming it (bug: it reported the
+ * bytes available but copied none) */
+static void test_peek_anonymous(void)
+{
+    HANDLE r, w; char buf[16] = { 0 }; DWORD got = 99, avail = 0, left = 99, n;
+    CHECK(CreatePipe(&r, &w, NULL, 0));
+    CHECK(WriteFile(w, "peekaboo", 8, &n, NULL) && n == 8);
+    CHECK(PeekNamedPipe(r, buf, 4, &got, &avail, &left) && got == 4 && avail == 8 && left == 0 && !memcmp(buf, "peek", 4));
+    memset(buf, 0, sizeof buf);
+    CHECK(PeekNamedPipe(r, buf, sizeof buf, &got, &avail, NULL) && got == 8 && avail == 8 && !memcmp(buf, "peekaboo", 8));
+    memset(buf, 0, sizeof buf);
+    CHECK(ReadFile(r, buf, sizeof buf, &n, NULL) && n == 8 && !memcmp(buf, "peekaboo", 8));   /* still all there */
+    /* failing cases: a bad handle; the writer gone and the pipe drained */
+    SetLastError(0);
+    CHECK(!PeekNamedPipe((HANDLE)(ULONG_PTR)0xdead0, buf, 4, &got, &avail, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(w);
+    SetLastError(0);
+    CHECK(!PeekNamedPipe(r, buf, 4, &got, &avail, NULL) && GetLastError() == ERROR_BROKEN_PIPE);
+    CloseHandle(r);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) {   /* the other process: say hello with our pid */
@@ -268,6 +289,7 @@ int main(int argc, char **argv)
     test_many_pending();
     test_immediate_failure();
     test_event_reset();
+    test_peek_anonymous();
     if (!fails) printf("PIPE OK\n");
     return fails;
 }

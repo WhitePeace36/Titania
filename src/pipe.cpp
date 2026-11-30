@@ -300,6 +300,16 @@ static WINAPI BOOL tt_PeekNamedPipe(HANDLE h, void *buf, DWORD n, DWORD *read, D
         if (poll(&pf, 1, 0) == 1 && (pf.revents & POLLHUP)) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
     }
     DWORD got = 0, msg_left = 0;
+    if (buf && n && a && !sock && S_ISFIFO(st.st_mode)) {   /* an anonymous pipe: tee() copies without consuming */
+        int t[2];
+        if (!pipe2(t, O_CLOEXEC | O_NONBLOCK)) {
+            DWORD want = n < (DWORD)a ? n : (DWORD)a;
+            fcntl(t[1], F_SETPIPE_SZ, (int)(want < (1u << 20) ? want : (1u << 20)));   /* best effort: room for all of it */
+            ssize_t c = tee(fd, t[1], want, SPLICE_F_NONBLOCK);
+            if (c > 0) { ssize_t k = ::read(t[0], buf, (size_t)c); got = k > 0 ? (DWORD)k : 0; }
+            close(t[0]); close(t[1]);
+        }
+    }
     if (buf && n && a && sock) {
         ssize_t r = recv(fd, buf, n, MSG_PEEK | MSG_DONTWAIT);
         got = r > 0 ? (DWORD)r : 0;
