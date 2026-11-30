@@ -727,10 +727,11 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         if (t == REG_EXPAND_SZ && !(flags & 0x10000000) && data && r == ERROR_SUCCESS && !ansi) {
             /* expand %VAR% (RRF_NOEXPAND not set) */
             DWORD (WINAPI *exp)(LPCWSTR, LPWSTR, DWORD) = (DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD))tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
-            WCHAR tmp[4096];
-            DWORD need = exp((LPCWSTR)data, tmp, 4096);
-            if (need * 2 > *len) { *len = need * 2; return ERROR_MORE_DATA; }
-            memcpy(data, tmp, need * 2); n = need * 2; t = REG_SZ;
+            DWORD need = exp((LPCWSTR)data, nullptr, 0);
+            std::vector<WCHAR> tmp(need ? need : 1);
+            need = exp((LPCWSTR)data, tmp.data(), (DWORD)tmp.size());
+            if (need > tmp.size() || need * 2 > *len) { *len = need * 2; return ERROR_MORE_DATA; }
+            memcpy(data, tmp.data(), need * 2); n = need * 2; t = REG_SZ;
         }
     }
     if (type) *type = t;

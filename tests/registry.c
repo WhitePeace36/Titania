@@ -222,6 +222,31 @@ static void test_embedded_nul(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaNul");
 }
 
+/* RegGetValue expands REG_EXPAND_SZ data longer than 4096 characters (bug: the expansion went
+ * through a 4096-character stack buffer and the rest was copied from past its end) */
+static void test_getvalue_long_expand(void)
+{
+    enum { N = 5000 };
+    static WCHAR src[N + 16], out[N + 64];
+    HKEY k; DWORD type = 0, len; LONG r;
+    wcscpy(src, L"%TITANIA_REG_X%");
+    for (int i = 15; i < N; i++) src[i] = (WCHAR)('a' + i % 26);
+    src[N] = 0;
+    SetEnvironmentVariableW(L"TITANIA_REG_X", L"XY");
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaLongExpand", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "long expand key");
+    CHECK(RegSetValueExW(k, L"Long", 0, REG_EXPAND_SZ, (const BYTE *)src, (N + 1) * sizeof(WCHAR)) == 0, "set long expand");
+    len = sizeof out;
+    r = RegGetValueW(k, NULL, L"Long", RRF_RT_REG_SZ, &type, out, &len);
+    BOOL same = r == 0 && out[0] == 'X' && out[1] == 'Y' && !wcscmp(out + 2, src + 15);
+    CHECK(same && type == REG_SZ && len == (N - 15 + 2 + 1) * sizeof(WCHAR), "long expansion r=%ld len=%lu", r, len);
+    /* failing case: a buffer too small for the expansion */
+    len = 100 * sizeof(WCHAR);
+    r = RegGetValueW(k, NULL, L"Long", RRF_RT_REG_SZ, &type, out, &len);
+    CHECK(r == ERROR_MORE_DATA && len >= (N - 15 + 2 + 1) * sizeof(WCHAR), "long expansion, small buffer r=%ld len=%lu", r, len);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaLongExpand");
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -312,6 +337,7 @@ int main(int argc, char **argv) {
     test_notify();
     test_shared();
     test_embedded_nul();
+    test_getvalue_long_expand();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }
