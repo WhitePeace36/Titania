@@ -385,6 +385,11 @@ int main(void)
         EXPECT_STR(pGetNumberFormatW(us_, 0, L"0.25", &nf, b, 64), L",3");                        /* no leading zero */
         nf.Grouping = 320; nf.NegativeOrder = 0;
         EXPECT_STR(pGetNumberFormatW(us_, 0, L"-12345678", &nf, b, 64), L"(123.45.678,0)");       /* 3, 2, then none */
+        /* bug: a 0 between sizes stopped the grouping; it is an empty group (Wine's locale test, Windows-verified) */
+        nf.lpThousandSep = L","; nf.lpDecimalSep = L".";
+        nf.Grouping = 203; EXPECT_STR(pGetNumberFormatW(us_, 0, L"123456789", &nf, b, 64), L"1,234,567,,89.0");
+        nf.Grouping = 2003; EXPECT_STR(pGetNumberFormatW(us_, 0, L"123456789", &nf, b, 64), L"1,234,567,,,89.0");
+        nf.Grouping = 1200; EXPECT_STR(pGetNumberFormatW(us_, 0, L"123456789", &nf, b, 64), L"123456,,78,9.0");
 
         EXPECT_ERR(pGetCurrencyFormatW(us_, 0, L"0..", NULL, b, 64), ERROR_INVALID_PARAMETER);
         EXPECT_STR(pGetCurrencyFormatW(us_, LOCALE_NOUSEROVERRIDE, L"2353", NULL, b, 64), L"$2,353.00");

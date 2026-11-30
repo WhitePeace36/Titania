@@ -177,25 +177,30 @@ void round_to(std::string &ip, std::string &fp, UINT n)
     ip = all.substr(0, all.size() - n);
     fp = all.substr(all.size() - n);
 }
-/* NUMBERFMT.Grouping: group sizes as digits from the decimal point outward (32 = 3, then 2s); the last
- * size repeats unless the value ends in 0 (320 = one group of 3, one of 2, then none) */
+/* NUMBERFMT.Grouping: group sizes as decimal digits, most significant first, applied from the decimal
+ * point outward (23 = 2, then 3s); the last size repeats unless the value ends in 0 (230 = 2, 3, then
+ * none). A 0 between sizes is an empty group: another separator at the same place (203 = "1,234,567,,89").
+ * (Bug: a 0 in the middle stopped the grouping.) */
 std::u16string group(const std::string &ip, UINT grouping, const std::u16string &sep)
 {
     std::vector<int> sizes;
     for (UINT v = grouping; v; v /= 10) sizes.insert(sizes.begin(), (int)(v % 10));
     bool repeat = true;
     if (!sizes.empty() && sizes.back() == 0) { sizes.pop_back(); repeat = false; }
-    std::vector<bool> cut(ip.size() + 1, false);
+    std::vector<int> cuts(ip.size() + 1, 0);
     int at = (int)ip.size();
-    for (size_t i = 0; !sizes.empty(); ) {
+    bool any = false;
+    for (int s : sizes) if (s) any = true;
+    for (size_t i = 0; any && !sizes.empty(); ) {
         int sz = sizes[i];
-        if (!sz || (at -= sz) <= 0) break;
-        cut[at] = true;
+        if (sz && at - sz <= 0) break;
+        at -= sz;
+        cuts[at]++;
         if (i + 1 < sizes.size()) i++;
         else if (!repeat) break;
     }
     std::u16string out;
-    for (size_t i = 0; i < ip.size(); i++) { if (cut[i]) out += sep; out += (char16_t)ip[i]; }
+    for (size_t i = 0; i < ip.size(); i++) { for (int k = 0; k < cuts[i]; k++) out += sep; out += (char16_t)ip[i]; }
     return out;
 }
 std::u16string body(const numfmt &f, std::string ip, std::string fp)
