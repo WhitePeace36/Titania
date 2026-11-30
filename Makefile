@@ -66,7 +66,13 @@ all32:
 	$(MAKE) ARCH=i386 all
 
 $(BUILD)/titania: $(OBJS) src/unixlib.dynlist
-	$(CXX) -o $@ $(OBJS) -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
+	$(CXX) -o $@.tmp $(OBJS) -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
+	@# glibc carves static TLS out of every thread stack: native threads with 64 KiB stacks
+	@# (spawn.cpp's exit monitor, kuser, iocp) fail to start once it grows too far (a 16 KiB
+	@# thread_local table, the GIF decoder's LZW codes, made every wait on a child process hang)
+	@tls=$$(( $$(LC_ALL=C readelf -lW $@.tmp | awk '$$1 == "TLS" { print $$6 }') + 0 )); \
+	if [ "$$tls" -gt 49152 ]; then echo "$@: static TLS is $$tls bytes (limit 48 KiB): avoid big thread_local objects" >&2; exit 1; fi
+	mv -f $@.tmp $@
 
 # Wine/Proton unix libraries need "ntdll.so": an empty library with that soname (src/unixlib.cpp)
 $(BUILD)/ntdll.so: | $(BUILD)
