@@ -41,6 +41,21 @@ static void test_strings(void)
     CHECK(fmt(S, "%1!4x!|%1!4X!|%2!-4X!", 0, 0, out, sizeof out, 11, 0x1ab) == 14 && IS("   b|   B|1AB "));
     CHECK(fmt(S, "%1!I64u!", 0, 0, out, sizeof out, 12345678901234ull) == 14 && IS("12345678901234"));
     CHECK(fmt(S, "%1!d!", 0, 0, out, sizeof out, -5) == 2 && IS("-5"));
+    /* 64-bit inserts (bug: i386 printed only the low DWORD); on x86 the value takes two slots */
+    CHECK(fmt(S, "%1!I64d!", 0, 0, out, sizeof out, -12345678901234ll) == 15 && IS("-12345678901234"));
+    CHECK(fmt(S, "%1!I64x!", 0, 0, out, sizeof out, 0x123456789abcull) == 12 && IS("123456789abc"));
+    CHECK(fmt(S, "%1!I64X!", 0, 0, out, sizeof out, 0xffffffff00000001ull) == 16 && IS("FFFFFFFF00000001"));
+    CHECK(fmt(S, "%1!20I64u!|", 0, 0, out, sizeof out, 12345678901234ull) == 21 && IS("      12345678901234|"));
+#ifdef _WIN64
+    CHECK(fmt(S, "%1!I64u! %2!d!", 0, 0, out, sizeof out, 12345678901234ull, 7) == 16 && IS("12345678901234 7"));
+    { ULONG_PTR a64[] = { 12345678901234ull, 7 };
+      CHECK(FormatMessageA(S | FORMAT_MESSAGE_ARGUMENT_ARRAY, "%1!I64u! %2!d!", 0, 0, out, sizeof out, (va_list *)a64) == 16 && IS("12345678901234 7")); }
+#else
+    CHECK(fmt(S, "%1!I64u! %3!d!", 0, 0, out, sizeof out, 12345678901234ull, 7) == 16 && IS("12345678901234 7"));
+    { ULONG_PTR a32[] = { 0x73ce2ff2, 0xb3a, 7 };   /* 12345678901234 = 0xb3a'73ce2ff2 */
+      CHECK(FormatMessageA(S | FORMAT_MESSAGE_ARGUMENT_ARRAY, "%1!I64u! %3!d!", 0, 0, out, sizeof out, (va_list *)a32) == 16 && IS("12345678901234 7"));
+      CHECK(FormatMessageA(S | FORMAT_MESSAGE_ARGUMENT_ARRAY, "%2!d! %1!I64u!", 0, 0, out, sizeof out, (va_list *)a32) == 19 && IS("2874 12345678901234")); }
+#endif
     CHECK(fmt(S, "%1!3s!|%1!.2s!|", 0, 0, out, sizeof out, "tst") == 7 && IS("tst|ts|"));
     CHECK(fmt(S, "%1!*s!", 0, 0, out, sizeof out, 4, "t") == 4 && IS("   t"));
     CHECK(fmt(S, "%1!4.2u!", 0, 0, out, sizeof out, 3) == 4 && IS("  03"));

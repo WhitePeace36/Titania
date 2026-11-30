@@ -11,7 +11,8 @@
  * %t a tab, %x any other character x; a regular line break in the message becomes CRLF, or a space
  * when a width is given (the low byte of the flags), and width 1..254 wraps lines.
  * IGNORE_INSERTS keeps inserts (and everything but %0 %n %r %t) literally. Arguments come from a
- * DWORD_PTR array (ARGUMENT_ARRAY) or from the caller's va_list, one pointer-sized slot each.
+ * DWORD_PTR array (ARGUMENT_ARRAY) or from the caller's va_list, one pointer-sized slot each
+ * (a 64-bit I64 insert takes two slots on x86, low half first).
  * ALLOCATE_BUFFER allocates with LocalAlloc (tt_local_alloc): the caller frees with LocalFree.
  */
 #include "titania.h"
@@ -91,7 +92,7 @@ struct args_t {
     const ULONG_PTR *slots;   /* argument i (1-based) is slots[i - 1] */
 };
 
-void put_num(std::u16string *o, const char *fmt_flags, int width, int prec, bool have_w, bool have_p, const char *len, char conv, ULONG_PTR v)
+void put_num(std::u16string *o, const char *fmt_flags, int width, int prec, bool have_w, bool have_p, const char *len, char conv, unsigned long long v)
 {
     char f[32], buf[128];
     snprintf(f, sizeof f, "%%%s%s%s%s%c", fmt_flags, have_w ? "*" : "", have_p ? ".*" : "", len, conv);
@@ -156,6 +157,13 @@ bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *la
     if (star_w) { width = (int)next(first); first = false; if (width < 0) { fl += '-'; width = -width; } }
     if (star_p) { prec = (int)next(first); first = false; }
     ULONG_PTR v = next(first);
+    unsigned long long v64 = v;
+    if (len == "ll" && sizeof(ULONG_PTR) == 4) {
+        /* x86: a 64-bit insert takes two DWORD_PTR slots (low, then high) from the va_list or the array */
+        ULONG_PTR hi = a.slots[idx];
+        if (idx + 1 > *last) *last = idx + 1;
+        v64 = (unsigned long long)hi << 32 | v;
+    }
     bool left = fl.find('-') != std::string::npos;
     switch (conv) {
     case 's': case 'S': {
@@ -179,8 +187,7 @@ bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *la
     }
     case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': {
         const char *l = len == "ll" ? "ll" : len == "h" ? "h" : "";
-        if (!strcmp(l, "") && (conv == 'd' || conv == 'i')) v = (ULONG_PTR)(unsigned int)v;
-        put_num(o, fl.c_str(), width, prec, have_w, have_p, l, conv, v);
+        put_num(o, fl.c_str(), width, prec, have_w, have_p, l, conv, !strcmp(l, "ll") ? v64 : (unsigned long long)v);
         break;
     }
     case 'p': {
