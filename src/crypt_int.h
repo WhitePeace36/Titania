@@ -4,7 +4,9 @@
  *   crypt_asn1.cpp  DER, CryptEncodeObject(Ex)/CryptDecodeObject(Ex), OID info, X.500 name strings
  *   crypt32.cpp     certificate/CRL/CTL contexts, stores, chains, revocation, keys of certificates,
  *                   PFX, DPAPI, CryptProtectMemory
- *   crypt_msg.cpp   PKCS#7 messages (CryptMsg*), CryptQueryObject, Authenticode, wintrust
+ *   crypt_cmsg.cpp  PKCS#7 / CMS messages (CryptMsg*)
+ *   crypt_message.cpp  the simplified message functions (CryptSignMessage, CryptEncryptMessage, ...)
+ *   crypt_msg.cpp   CryptQueryObject, Authenticode, wintrust, base64, DPAPI
  *   ncrypt.cpp      the CNG key storage provider (NCrypt*) and persisted keys
  * The CryptoAPI structures below mirror wincrypt.h (natural alignment, both architectures).
  */
@@ -221,6 +223,11 @@ std::string key_dir(const char *kind, bool machine);            /* $PREFIX/crypt
 std::string hex_name(const std::string &s);
 bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out);
 bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out);
+
+/* ---- messages (crypt_cmsg.cpp) ---- */
+void *msg_decode(const BYTE *d, size_t n, bool want_signed, DWORD *err);   /* a decoded HCRYPTMSG, nullptr and *err on failure */
+BOOL msg_get_param(void *h, DWORD type, DWORD index, void *buf, DWORD *len);
+void msg_close(void *h);
 
 /* ---- hashes ---- */
 const EVP_MD *md_of_oid(const char *oid);                       /* hash or signature algorithm OID -> digest */

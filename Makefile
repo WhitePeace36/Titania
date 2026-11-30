@@ -98,7 +98,7 @@ $(BUILD)/loader.o: src/ordinals.inc
 $(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o: src/msi.h src/cab.h
 $(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h
 $(BUILD)/crypto.o: src/crypto_capi_rsa.inc src/crypto_ncrypt.inc
-$(BUILD)/crypto.o $(BUILD)/crypt32.o $(BUILD)/crypt_asn1.o $(BUILD)/crypt_cert.o $(BUILD)/crypt_chain.o $(BUILD)/crypt_keys.o $(BUILD)/crypt_msg.o: src/crypt_int.h
+$(BUILD)/crypto.o $(BUILD)/crypt32.o $(BUILD)/crypt_asn1.o $(BUILD)/crypt_cert.o $(BUILD)/crypt_chain.o $(BUILD)/crypt_keys.o $(BUILD)/crypt_msg.o $(BUILD)/crypt_cmsg.o $(BUILD)/crypt_message.o: src/crypt_int.h
 $(BUILD)/wic.o $(BUILD)/wic_codecs.o $(BUILD)/wic_convert.o $(BUILD)/wic_formats.o $(BUILD)/wic_meta.o: src/wic.h src/wic_guids.h
 # -MMD -MP: the compiler lists every header an object includes (src/*.h, src/*.inc, generated
 # thunks) in $(BUILD)/<obj>.d; a missing .d rebuilds the object once, so objects built before

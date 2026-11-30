@@ -9,6 +9,9 @@
 #include <stddef.h>
 #define CRYPT_OID_INFO_HAS_EXTRA_FIELDS
 #define CERT_CHAIN_FIND_BY_ISSUER_PARA_HAS_EXTRA_FIELDS
+#define CMSG_SIGNER_ENCODE_INFO_HAS_CMS_FIELDS
+#define CMSG_SIGNED_ENCODE_INFO_HAS_CMS_FIELDS
+#define CMSG_ENVELOPED_ENCODE_INFO_HAS_CMS_FIELDS
 #include <windows.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
@@ -1825,10 +1828,15 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     /* decoding a detached signature: the content follows the message's final update */
     h = CryptMsgOpenToDecode(ENC, CMSG_DETACHED_FLAG, 0, 0, NULL, NULL);
     CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE));
-    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo), CRYPT_E_MSG_ERROR);   /* no content yet */
-    CHECK(CryptMsgUpdate(h, two[0], two_l[0], FALSE) && CryptMsgUpdate(h, two[1], two_l[1], TRUE));
+    CHECK(CryptMsgUpdate(h, two[0], two_l[0], FALSE) && CryptMsgUpdate(h, two[1], two_l[1], TRUE));   /* the content in pieces */
     CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo));
     CHECKERR(CryptMsgUpdate(h, two[1], two_l[1], TRUE), CRYPT_E_MSG_ERROR);
+    CryptMsgClose(h);
+    /* Windows: verifying before the content came finishes the hash over nothing; the content can no longer come */
+    h = CryptMsgOpenToDecode(ENC, CMSG_DETACHED_FLAG, 0, 0, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE));
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo), NTE_BAD_SIGNATURE);
+    CHECKERR(CryptMsgUpdate(h, one[0], 5, TRUE), CRYPT_E_MSG_ERROR);
     CryptMsgClose(h);
     h = CryptMsgOpenToDecode(ENC, CMSG_DETACHED_FLAG, 0, 0, NULL, NULL);
     CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE) && CryptMsgUpdate(h, one[0], 4, TRUE));
@@ -1837,7 +1845,7 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);   /* without the flag no content can come */
     CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE));
     CHECKERR(CryptMsgUpdate(h, one[0], 5, TRUE), CRYPT_E_MSG_ERROR);
-    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo), CRYPT_E_MSG_ERROR);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo), NTE_BAD_SIGNATURE);   /* over no content */
     CryptMsgClose(h);
     CHECK(CryptMsgOpenToDecode(X509_ASN_ENCODING, 0, 0, 0, NULL, NULL) == NULL && GetLastError() == E_INVALIDARG);
 
@@ -1889,7 +1897,7 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     CHECK(CryptMsgGetAndVerifySigner(h, 0, NULL, CMSG_SIGNER_ONLY_FLAG, NULL, NULL));   /* finds the signer without checking */
     CryptMsgClose(h);
     h = CryptMsgOpenToEncode(ENC, 0, CMSG_DATA, NULL, NULL, NULL);
-    CHECKERR(CryptMsgGetAndVerifySigner(h, 0, NULL, 0, NULL, NULL), CRYPT_E_INVALID_MSG_TYPE);
+    CHECKERR(CryptMsgGetAndVerifySigner(h, 0, NULL, 0, NULL, NULL), CRYPT_E_NO_TRUSTED_SIGNER);   /* no signer (as Windows) */
     CryptMsgClose(h);
 
     /* CMSG_CTRL_VERIFY_SIGNATURE_EX with a public key and with a chain */
@@ -1905,7 +1913,7 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     ve.dwSignerType = CMSG_VERIFY_SIGNER_CHAIN; ve.pvSigner = (void *)chain;
     CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ve));
     ve.dwSignerIndex = 1;
-    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ve), CRYPT_E_INVALID_INDEX);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ve), CRYPT_E_SIGNER_NOT_FOUND);
     ve.dwSignerIndex = 0;
     CertFreeCertificateChain(chain);
     ve.dwSignerType = CMSG_VERIFY_SIGNER_NULL;
@@ -1929,11 +1937,16 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     /* bug: the signer was the first certificate with the signer's issuer (here a different one, same CA) */
     h = CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL);
     CHECK(h && CryptMsgUpdate(h, (const BYTE *)"abc", 3, TRUE));
-    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo));   /* the encoded message, without decoding it */
-    vl = sizeof v; CHECK(CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &v, &vl) && v == 2);
-    vl = sizeof v; CHECK(CryptMsgGetParam(h, CMSG_CRL_COUNT_PARAM, 0, &v, &vl) && v == 1);
+    /* Windows: an encoded message takes no controls and has no certificate parameters */
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo), E_INVALIDARG);
+    vl = sizeof v; CHECKERR(CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &v, &vl), CRYPT_E_INVALID_MSG_TYPE);
     ml = sizeof msg;
     CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    CryptMsgClose(h);
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE));
+    vl = sizeof v; CHECK(CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &v, &vl) && v == 2);
+    vl = sizeof v; CHECK(CryptMsgGetParam(h, CMSG_CRL_COUNT_PARAM, 0, &v, &vl) && v == 1);
     CryptMsgClose(h);
     DWORD calc = CryptMsgCalculateEncodedLength(ENC, 0, CMSG_SIGNED, &sei, NULL, 3);
     CHECK(calc == ml);
@@ -1946,8 +1959,6 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     sei.cCertEncoded = 0; sei.cCrlEncoded = 0;
     h = CryptMsgOpenToEncode(ENC, CMSG_DETACHED_FLAG, CMSG_SIGNED, &sei, NULL, NULL);
     CHECK(h && CryptMsgUpdate(h, (const BYTE *)"hel", 3, FALSE) && CryptMsgUpdate(h, (const BYTE *)"lo", 2, TRUE));
-    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo));
-    vl = sizeof v; CHECK(CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &v, &vl) && v == 0);
     ml = sizeof msg;
     CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
     CHECKERR(CryptMsgUpdate(h, (const BYTE *)"x", 1, TRUE), CRYPT_E_MSG_ERROR);
@@ -1970,13 +1981,10 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     se.cAuthAttr = 0; se.rgAuthAttr = NULL;
     /* errors */
     se.HashAlgorithm.pszObjId = (LPSTR)"1.2.3";
-    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), NTE_BAD_ALGID);
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), CRYPT_E_UNKNOWN_ALGO);
     se.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256; se.hCryptProv = 0;
-    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), NTE_NO_KEY);
-    se.hCryptProv = kh;
-    sei.cSigners = 2;
     CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), E_INVALIDARG);
-    sei.cSigners = 1;
+    se.hCryptProv = kh;
     CERT_BLOB junk = { 3, (BYTE *)"\x04\x01x" };
     sei.cCertEncoded = 1; sei.rgCertEncoded = &junk;
     CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), CRYPT_E_ASN1_BADTAG);
@@ -1985,7 +1993,11 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     /* a certificates-only message (no signer) */
     sei.cSigners = 0; sei.cCertEncoded = 1; sei.rgCertEncoded = &certs[1];
     h = CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL);
-    CHECK(h && CryptMsgUpdate(h, NULL, 0, TRUE));
+    ml = sizeof msg;
+    CHECK(h && CryptMsgUpdate(h, NULL, 0, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    CryptMsgClose(h);
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, msg, ml, TRUE));
     vl = sizeof v; CHECK(CryptMsgGetParam(h, CMSG_SIGNER_COUNT_PARAM, 0, &v, &vl) && v == 0);
     vl = sizeof v; CHECK(CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &v, &vl) && v == 1);
     CryptMsgClose(h);
@@ -2018,7 +2030,7 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     CHECK(s1->EncryptedHash.cbData < ml && !memcmp(msg + ml - s1->EncryptedHash.cbData, s1->EncryptedHash.pbData, s1->EncryptedHash.cbData));
     free(s1); free(s2);
     CryptMsgClose(h);
-    /* bug: CMSG_ENCODED_MESSAGE on a signed encode handle returned success with 0 bytes */
+    /* bug: CMSG_ENCODED_MESSAGE on a signed encode handle returned success with 0 bytes; Windows has no such parameter there */
     HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh2 = 0; DWORD spec2 = 0; BOOL fr2 = FALSE;
     CHECK(CryptAcquireCertificatePrivateKey(leaf, 0, NULL, &kh2, &spec2, &fr2));
     se.hCryptProv = kh2; se.dwKeySpec = spec2;
@@ -2026,7 +2038,8 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     h = CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL);
     CHECK(h && CryptMsgUpdate(h, (const BYTE *)"abc", 3, TRUE));
     ml = sizeof msg; ml2 = sizeof msg2;
-    CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml) && CryptMsgGetParam(h, CMSG_ENCODED_MESSAGE, 0, msg2, &ml2) && ml2 == ml && !memcmp(msg, msg2, ml));
+    CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    CHECKERR(CryptMsgGetParam(h, CMSG_ENCODED_MESSAGE, 0, msg2, &ml2), CRYPT_E_INVALID_MSG_TYPE);
     CryptMsgClose(h);
     if (fr2) CryptReleaseContext(kh2, 0);
 
@@ -2045,6 +2058,568 @@ static void test_messages_more(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     BYTE fh[20]; DWORD fhl = sizeof fh;
     CHECK(CryptCATAdminCalcHashFromFileHandle(f, &fhl, fh, 0) && fhl == 20);
     CloseHandle(f); DeleteFileA(pp);
+}
+
+
+/* ================================================================== CryptMsg: digested, enveloped, streaming, controls */
+/* a key pair and an RC4 envelope made by Windows (from Wine's msg tests, which pass on Windows) */
+static const BYTE win_keypair[] = {
+0x07,0x02,0x00,0x00,0x00,0xa4,0x00,0x00,0x52,0x53,0x41,0x32,0x00,0x04,0x00,
+0x00,0x01,0x00,0x01,0x00,0x21,0x65,0x5d,0x97,0x19,0x3f,0xd0,0xd0,0x76,0x5b,
+0xb1,0x10,0x4e,0xcc,0x14,0xb5,0x92,0x0f,0x60,0xad,0xb6,0x74,0x8d,0x94,0x50,
+0xfd,0x14,0x5e,0xbc,0xf1,0x93,0xbf,0x24,0x21,0x64,0x9d,0xc7,0x77,0x04,0x54,
+0xd1,0xbd,0x3e,0xd8,0x3b,0x2a,0x8b,0x95,0x70,0xdf,0x19,0x20,0xed,0x76,0x39,
+0xfa,0x64,0x04,0xc6,0xf7,0x33,0x7b,0xaa,0x94,0x67,0x74,0xbc,0x6b,0xd5,0xa7,
+0x69,0x99,0x99,0x47,0x88,0xc0,0x7e,0x36,0xf1,0xc5,0x7d,0xa8,0xd8,0x07,0x48,
+0xe6,0x05,0x4f,0xf4,0x1f,0x37,0xd7,0xc7,0xa7,0x00,0x20,0xb3,0xe5,0x40,0x17,
+0x86,0x43,0x77,0xe0,0x32,0x39,0x11,0x9c,0xd9,0xd8,0x53,0x9b,0x45,0x42,0x54,
+0x65,0xca,0x15,0xbe,0xb2,0x44,0xf1,0xd0,0xf3,0xb6,0x4a,0x19,0xc8,0x3d,0x33,
+0x63,0x93,0x4f,0x7c,0x67,0xc6,0x58,0x6d,0xf6,0xb7,0x20,0xd8,0x30,0xcc,0x52,
+0xaa,0x68,0x66,0xf6,0x86,0xf8,0xe0,0x3a,0x73,0x0e,0x9d,0xc5,0x03,0x60,0x9e,
+0x08,0xe9,0x5e,0xd4,0x5e,0xcc,0xbb,0xc1,0x48,0xad,0x9d,0xbb,0xfb,0x26,0x61,
+0xa8,0x0e,0x9c,0xba,0xf1,0xd0,0x0b,0x5f,0x87,0xd4,0xb5,0xd2,0xdf,0x41,0xcb,
+0x7a,0xec,0xb5,0x87,0x59,0x6a,0x9d,0xb3,0x6c,0x06,0xee,0x1f,0xc5,0xae,0x02,
+0xa8,0x7f,0x33,0x6e,0x30,0x50,0x6d,0x65,0xd0,0x1f,0x00,0x47,0x43,0x25,0x90,
+0x4a,0xa8,0x74,0x8c,0x23,0x8b,0x15,0x8a,0x74,0xd2,0x03,0xa6,0x1c,0xc1,0x7e,
+0xbb,0xb1,0xa6,0x80,0x05,0x2b,0x62,0xfb,0x89,0xe5,0xba,0xc6,0xcc,0x12,0xce,
+0xa8,0xe9,0xc4,0xb5,0x9d,0xd8,0x11,0xdd,0x95,0x90,0x71,0xb0,0xfe,0xaa,0x14,
+0xce,0xd5,0xd0,0x5a,0x88,0x47,0xda,0x31,0xda,0x26,0x11,0x66,0xd1,0xd5,0xc5,
+0x1b,0x08,0xbe,0xc6,0xf3,0x15,0xbf,0x80,0x78,0xcf,0x55,0xe0,0x61,0xee,0xf5,
+0x71,0x1e,0x2f,0x0e,0xb3,0x67,0xf7,0xa1,0x86,0x04,0xcf,0x4b,0xc1,0x2f,0x94,
+0x73,0xd1,0x5d,0x0c,0xee,0x10,0x58,0xbb,0x74,0x0c,0x61,0x02,0x15,0x69,0x68,
+0xe0,0x21,0x3e,0xa6,0x27,0x22,0x8c,0xc8,0x61,0xbc,0xba,0xa9,0x4b,0x2e,0x71,
+0x77,0x74,0xdc,0x63,0x05,0x32,0x7a,0x93,0x4f,0xbf,0xc7,0xa5,0x3a,0xe3,0x25,
+0x4d,0x67,0xcf,0x78,0x1b,0x85,0x22,0x6c,0xfe,0x5c,0x34,0x0e,0x27,0x12,0xbc,
+0xd5,0x33,0x1a,0x75,0x8a,0x9c,0x40,0x39,0xe8,0xa0,0xc9,0xae,0xf8,0xaf,0x9a,
+0xc6,0x62,0x47,0xf3,0x5b,0xdf,0x5e,0xcd,0xc6,0xc0,0x5c,0xd7,0x0e,0x04,0x64,
+0x3d,0xdd,0x57,0xef,0xf6,0xcd,0xdf,0xd2,0x7e,0x17,0x6c,0x0a,0x47,0x5e,0x77,
+0x4b,0x02,0x49,0x78,0xc0,0xf7,0x09,0x6e,0xdf,0x96,0x04,0x51,0x74,0x3d,0x68,
+0x99,0x43,0x8e,0x03,0x16,0x46,0xa4,0x04,0x84,0x01,0x6e,0xd4,0xca,0x5c,0xab,
+0xb0,0xd3,0x82,0xf1,0xb9,0xba,0x51,0x99,0x03,0xe9,0x7f,0xdf,0x30,0x3b,0xf9,
+0x18,0xbb,0x80,0x7f,0xf0,0x89,0xbb,0x6d,0x98,0x95,0xb7,0xfd,0xd8,0xdf,0xed,
+0xf3,0x16,0x6f,0x96,0x4f,0xfd,0x54,0x66,0x6d,0x90,0xba,0xf5,0xcc,0xce,0x01,
+0x34,0x34,0x51,0x07,0x66,0x20,0xfb,0x4a,0x3c,0x7e,0x19,0xf8,0x8e,0x35,0x0e,
+0x07,0x48,0x74,0x38,0xd2,0x18,0xaa,0x2e,0x90,0x5e,0x0e,0xcc,0x50,0x6e,0x71,
+0x6f,0x54,0xdb,0xbf,0x7b,0xb4,0xf4,0x79,0x6a,0x21,0xa3,0x6d,0xdf,0x61,0xc0,
+0x8f,0xb3,0xb6,0xe1,0x8a,0x65,0x21,0x6e,0xf6,0x5b,0x80,0xf0,0xfb,0x28,0x87,
+0x13,0x06,0xd6,0xbc,0x28,0x5c,0xda,0xc5,0x13,0x13,0x44,0x8d,0xf4,0xa8,0x7b,
+0x5c,0x2a,0x7f,0x11,0x16,0x4e,0x52,0x41,0xe9,0xe7,0x8e };
+static const BYTE win_enveloped_rc4[] = {
+0x30,0x81,0xf2,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x07,0x03,0xa0,
+0x81,0xe4,0x30,0x81,0xe1,0x02,0x01,0x00,0x31,0x81,0xba,0x30,0x81,0xb7,0x02,
+0x01,0x00,0x30,0x20,0x30,0x0c,0x31,0x0a,0x30,0x08,0x06,0x03,0x55,0x04,0x03,
+0x13,0x01,0x4e,0x02,0x10,0x63,0x75,0x75,0x7a,0x53,0x36,0xa9,0xba,0x41,0xa5,
+0xcc,0x01,0x7f,0x76,0x4c,0xd9,0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,
+0x0d,0x01,0x01,0x01,0x05,0x00,0x04,0x81,0x80,0xc2,0x0d,0x59,0x87,0xb3,0x65,
+0xd2,0x64,0xcd,0xba,0xe3,0xaf,0x1e,0xa1,0xd3,0xdd,0xb3,0x53,0xfc,0x2f,0xae,
+0xdc,0x6d,0x2a,0x81,0x84,0x38,0x6f,0xdf,0x81,0xb1,0x65,0xba,0xac,0x59,0xb1,
+0x19,0x12,0x3f,0xde,0x12,0xce,0x77,0x42,0x71,0x67,0xa9,0x78,0x38,0x95,0x51,
+0xbb,0x66,0x78,0xbf,0xaf,0x0a,0x98,0x4b,0xba,0xa5,0xf0,0x8b,0x9f,0xef,0xcf,
+0x40,0x05,0xa1,0xd6,0x10,0xae,0xbf,0xb9,0xbd,0x4d,0x22,0x39,0x33,0x63,0x2b,
+0x0b,0xd3,0x0c,0xb5,0x4b,0xe8,0xfe,0x15,0xa8,0xa5,0x2c,0x86,0x33,0x80,0x6e,
+0x4c,0x7a,0x99,0x3c,0x6b,0x4b,0x60,0xfd,0x8e,0xb2,0xf3,0x82,0x2f,0x3e,0x1e,
+0xba,0xb9,0x78,0x24,0x32,0xab,0xa4,0x10,0x1a,0x38,0x94,0x10,0x8d,0xf8,0x70,
+0x3e,0x4e,0x30,0x1f,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x07,0x01,
+0x30,0x0c,0x06,0x08,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x03,0x04,0x05,0x00,0x80,
+0x04,0x5f,0x80,0xf2,0x17 };
+
+struct acc { BYTE buf[16384]; DWORD n; int calls, finals, fail_at; };
+static BOOL WINAPI acc_out(const void *arg, BYTE *pb, DWORD cb, BOOL final)
+{
+    struct acc *a = (struct acc *)arg;
+    a->calls++;
+    if (a->fail_at && a->calls == a->fail_at) { SetLastError(ERROR_CANCELLED); return FALSE; }
+    if (final) a->finals++;
+    if (cb && a->n + cb <= sizeof a->buf) { memcpy(a->buf + a->n, pb, cb); a->n += cb; }
+    return TRUE;
+}
+static BYTE big_content[3000];
+/* decodes a whole message, returns the handle (NULL on failure) */
+static HCRYPTMSG dec(const BYTE *m, DWORD n, DWORD flags)
+{
+    HCRYPTMSG h = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, flags, 0, 0, NULL, NULL);
+    if (h && !CryptMsgUpdate(h, m, n, TRUE)) { DWORD e = GetLastError(); CryptMsgClose(h); SetLastError(e); return NULL; }
+    return h;
+}
+static DWORD param_dword(HCRYPTMSG h, DWORD p)
+{
+    DWORD v = 0xdeadbeef, l = sizeof v;
+    if (!CryptMsgGetParam(h, p, 0, &v, &l)) return 0xdeadbeef;
+    return v;
+}
+static void test_cmsg_hashed(void)
+{
+    const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    CMSG_HASHED_ENCODE_INFO hi = { sizeof hi, 0, { (LPSTR)szOID_NIST_sha256, { 0, NULL } }, NULL };
+    BYTE msg[512], buf[512], want[32]; DWORD ml = sizeof msg, l, wl = sizeof want;
+    CHECK(CryptHashCertificate(0, CALG_SHA_256, 0, (const BYTE *)"hello", 5, want, &wl) && wl == 32);
+    HCRYPTMSG h = CryptMsgOpenToEncode(ENC, 0, CMSG_HASHED, &hi, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"hello", 5, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    CHECK(param_dword(h, CMSG_VERSION_PARAM) == 0);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_COMPUTED_HASH_PARAM, 0, buf, &l) && l == 32 && memeq(buf, want, 32));
+    CHECKERR(CryptMsgGetParam(h, CMSG_TYPE_PARAM, 0, buf, &l), CRYPT_E_INVALID_MSG_TYPE);   /* encoded messages have no type parameter */
+    CHECKERR(CryptMsgGetParam(h, CMSG_HASH_DATA_PARAM, 0, buf, &l), CRYPT_E_INVALID_MSG_TYPE);
+    CHECKERR(CryptMsgUpdate(h, (const BYTE *)"x", 1, TRUE), CRYPT_E_MSG_ERROR);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL), E_INVALIDARG);
+    CryptMsgClose(h);
+    h = dec(msg, ml, 0);
+    CHECK(h && param_dword(h, CMSG_TYPE_PARAM) == CMSG_HASHED && param_dword(h, CMSG_VERSION_PARAM) == 0);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 5 && memeq(buf, "hello", 5));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_HASH_DATA_PARAM, 0, buf, &l) && l == 32 && memeq(buf, want, 32));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_HASH_ALGORITHM_PARAM, 0, buf, &l) && !strcmp(((CRYPT_ALGORITHM_IDENTIFIER *)buf)->pszObjId, szOID_NIST_sha256) &&
+                          ((CRYPT_ALGORITHM_IDENTIFIER *)buf)->Parameters.cbData == 0);   /* NULL parameters are left out */
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_INNER_CONTENT_TYPE_PARAM, 0, buf, &l) && !strcmp((char *)buf, szOID_RSA_data));
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL));
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE, buf), CRYPT_E_INVALID_MSG_TYPE);
+    CHECKERR(CryptMsgGetParam(h, CMSG_SIGNER_COUNT_PARAM, 0, buf, &l), CRYPT_E_INVALID_MSG_TYPE);
+    CryptMsgClose(h);
+    /* a changed content no longer matches its digest */
+    BYTE bad[512]; memcpy(bad, msg, ml);
+    for (DWORD i = 0; i + 5 <= ml; i++) if (memeq(bad + i, "hello", 5)) { bad[i] = 'j'; break; }
+    h = dec(bad, ml, 0);
+    CHECK(h != NULL);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL), CRYPT_E_HASH_VALUE);
+    CryptMsgClose(h);
+    /* detached: the content follows the message */
+    h = CryptMsgOpenToEncode(ENC, CMSG_DETACHED_FLAG, CMSG_HASHED, &hi, NULL, NULL);
+    ml = sizeof msg;
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"hel", 3, FALSE) && CryptMsgUpdate(h, (const BYTE *)"lo", 2, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    CryptMsgClose(h);
+    h = dec(msg, ml, CMSG_DETACHED_FLAG);
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"he", 2, FALSE) && CryptMsgUpdate(h, (const BYTE *)"llo", 3, TRUE));
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL));
+    CHECKERR(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l), CRYPT_E_INVALID_MSG_TYPE);   /* detached: no content in it */
+    CryptMsgClose(h);
+    h = dec(msg, ml, CMSG_DETACHED_FLAG);
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"hellO", 5, TRUE));
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL), CRYPT_E_HASH_VALUE);
+    CryptMsgClose(h);
+    /* misuse */
+    hi.HashAlgorithm.pszObjId = (LPSTR)"1.2.3.4";
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_HASHED, &hi, NULL, NULL), CRYPT_E_UNKNOWN_ALGO);
+    hi.HashAlgorithm.pszObjId = NULL;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_HASHED, &hi, NULL, NULL), CRYPT_E_UNKNOWN_ALGO);
+    hi.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256; hi.cbSize = 4;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_HASHED, &hi, NULL, NULL), E_INVALIDARG);
+    hi.cbSize = sizeof hi;
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_HASHED, &hi, NULL, NULL);
+    CHECKERR(CryptMsgGetParam(h, CMSG_VERSION_PARAM, 0, buf, &l), CRYPT_E_MSG_ERROR);   /* before the final update */
+    CHECKERR(CryptMsgUpdate(h, (const BYTE *)"a", 1, FALSE), CRYPT_E_MSG_ERROR);       /* not detached: final updates only */
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_COMPUTED_HASH_PARAM, 0, buf, &l));  /* this ends the hash ... */
+    CHECKERR(CryptMsgUpdate(h, (const BYTE *)"a", 1, TRUE), CRYPT_E_MSG_ERROR);        /* ... so updates fail, but the message is final */
+    CHECK(param_dword(h, CMSG_VERSION_PARAM) == 0);
+    CryptMsgClose(h);
+    h = CryptMsgOpenToDecode(ENC, 0, CMSG_HASHED, 0, NULL, NULL);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_HASH, NULL), STATUS_ACCESS_VIOLATION);   /* Windows faults on an empty message */
+    CryptMsgClose(h);
+}
+/* encrypts content for recipients, decodes the result */
+static HCRYPTMSG envelope(const char *alg, void *aux, DWORD n, PCERT_INFO *rec, const BYTE *data, DWORD dl, BYTE *out, DWORD *ol)
+{
+    CMSG_ENVELOPED_ENCODE_INFO ei; memset(&ei, 0, sizeof ei);
+    ei.cbSize = sizeof ei; ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)alg; ei.pvEncryptionAuxInfo = aux; ei.cRecipients = n; ei.rgpRecipients = rec;
+    HCRYPTMSG h = CryptMsgOpenToEncode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CMSG_ENVELOPED, &ei, NULL, NULL);
+    if (!h) return NULL;
+    BOOL ok = CryptMsgUpdate(h, data, dl, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, out, ol);
+    CryptMsgClose(h);
+    return ok ? dec(out, *ol, 0) : NULL;
+}
+static void test_cmsg_enveloped(PCCERT_CONTEXT leaf)
+{
+    const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh = 0; DWORD spec = 0; BOOL fr = FALSE;
+    CHECK(CryptAcquireCertificatePrivateKey(leaf, 0, NULL, &kh, &spec, &fr));
+    PCCERT_CONTEXT rev = CertCreateCertificateContext(X509_ASN_ENCODING, fx_rev_der, sizeof fx_rev_der);
+    PCERT_INFO rec[2] = { leaf->pCertInfo, rev->pCertInfo };
+    static const struct { const char *oid; DWORD bits, block; } algs[] = {
+        { szOID_RSA_RC2CBC, 0, 8 }, { szOID_RSA_RC2CBC, 40, 8 }, { szOID_RSA_RC4, 0, 0 }, { szOID_OIWSEC_desCBC, 0, 8 },
+        { szOID_RSA_DES_EDE3_CBC, 0, 8 }, { szOID_NIST_AES128_CBC, 0, 16 }, { szOID_NIST_AES256_CBC, 0, 16 },
+    };
+    static BYTE msg[8192], buf[8192]; DWORD ml, l;
+    for (int i = 0; i < (int)(sizeof algs / sizeof algs[0]); i++) {
+        CMSG_RC2_AUX_INFO aux = { sizeof aux, algs[i].bits };
+        ml = sizeof msg;
+        HCRYPTMSG h = envelope(algs[i].oid, algs[i].bits ? &aux : NULL, 2, rec, (const BYTE *)"secret content", 14, msg, &ml);
+        CHECK(h != NULL);
+        if (!h) continue;
+        CHECK(param_dword(h, CMSG_TYPE_PARAM) == CMSG_ENVELOPED && param_dword(h, CMSG_RECIPIENT_COUNT_PARAM) == 2 && param_dword(h, CMSG_VERSION_PARAM) == 0);
+        l = sizeof buf;
+        CHECK(CryptMsgGetParam(h, CMSG_ENVELOPE_ALGORITHM_PARAM, 0, buf, &l) && !strcmp(((CRYPT_ALGORITHM_IDENTIFIER *)buf)->pszObjId, algs[i].oid));
+        l = sizeof buf;
+        CHECK(CryptMsgGetParam(h, CMSG_RECIPIENT_INFO_PARAM, 1, buf, &l) && CertCompareCertificate(X509_ASN_ENCODING, (PCERT_INFO)buf, rev->pCertInfo));
+        CHECKERR(CryptMsgGetParam(h, CMSG_RECIPIENT_INFO_PARAM, 2, buf, &l), CRYPT_E_INVALID_INDEX);
+        CHECKERR(CryptMsgGetParam(h, CMSG_RECIPIENT_INDEX_PARAM, 0, buf, &l), CRYPT_E_NOT_DECRYPTED);
+        l = sizeof buf;   /* before decrypting: the ciphertext (as Windows) */
+        CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && (algs[i].block ? l == 16 : l == 14) && !memeq(buf, "secret content", 14));
+        CMSG_CTRL_DECRYPT_PARA dp = { sizeof dp, kh, spec, 0 };
+        CHECK(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp));
+        l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 14 && memeq(buf, "secret content", 14));
+        CHECK(param_dword(h, CMSG_RECIPIENT_INDEX_PARAM) == 0);
+        CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp), CRYPT_E_ALREADY_DECRYPTED);
+        CryptMsgClose(h);
+    }
+    /* the wrong recipient's key: the content key decrypts to garbage and the padding check fails */
+    HCRYPTPROV other = 0; HCRYPTKEY ok_ = 0;
+    CHECK(CryptAcquireContextW(&other, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) && CryptGenKey(other, AT_KEYEXCHANGE, 2048 << 16, &ok_));
+    ml = sizeof msg;
+    HCRYPTMSG h = envelope(szOID_NIST_AES128_CBC, NULL, 1, rec, (const BYTE *)"secret content", 14, msg, &ml);
+    CMSG_CTRL_DECRYPT_PARA dp = { sizeof dp, other, AT_KEYEXCHANGE, 0 };
+    SetLastError(0xdeadbeef);
+    CHECK(h && !CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp));
+    dp.hCryptProv = kh; dp.dwKeySpec = spec; dp.dwRecipientIndex = 1;
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp), CRYPT_E_INVALID_INDEX);
+    dp.dwRecipientIndex = 0; dp.hCryptProv = 0;
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp), ERROR_INVALID_PARAMETER);
+    dp.hCryptProv = kh; dp.cbSize = 4;
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp), E_INVALIDARG);
+    dp.cbSize = sizeof dp;
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp));   /* a failed attempt does not spoil the message */
+    CryptMsgClose(h);
+    CryptDestroyKey(ok_); CryptReleaseContext(other, 0);
+    /* empty content: one block of padding */
+    ml = sizeof msg;
+    h = envelope(szOID_NIST_AES256_CBC, NULL, 1, rec, NULL, 0, msg, &ml);
+    l = sizeof buf; CHECK(h && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 16);
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 0);
+    CryptMsgClose(h);
+    /* CMS recipients: key identifier (version 2), RSA-OAEP; CMSG_CTRL_KEY_TRANS_DECRYPT */
+    CMSG_KEY_TRANS_RECIPIENT_ENCODE_INFO kt[2]; memset(kt, 0, sizeof kt);
+    BYTE kid[] = { 1, 2, 3, 4, 5 };
+    for (int i = 0; i < 2; i++) { kt[i].cbSize = sizeof kt[i]; kt[i].RecipientPublicKey = leaf->pCertInfo->SubjectPublicKeyInfo.PublicKey; }
+    kt[0].KeyEncryptionAlgorithm.pszObjId = (LPSTR)szOID_RSA_RSA; kt[0].RecipientId.dwIdChoice = CERT_ID_KEY_IDENTIFIER; kt[0].RecipientId.KeyId.cbData = 5; kt[0].RecipientId.KeyId.pbData = kid;
+    kt[1].KeyEncryptionAlgorithm.pszObjId = (LPSTR)szOID_RSAES_OAEP; kt[1].RecipientId.dwIdChoice = CERT_ID_ISSUER_SERIAL_NUMBER;
+    kt[1].RecipientId.IssuerSerialNumber.Issuer = leaf->pCertInfo->Issuer; kt[1].RecipientId.IssuerSerialNumber.SerialNumber = leaf->pCertInfo->SerialNumber;
+    CMSG_RECIPIENT_ENCODE_INFO re[2] = { { CMSG_KEY_TRANS_RECIPIENT, { &kt[0] } }, { CMSG_KEY_TRANS_RECIPIENT, { &kt[1] } } };
+    BYTE av[] = { 0x04, 0x01, 0x07 }; CRYPT_ATTR_BLOB ab = { 3, av }; CRYPT_ATTRIBUTE ua = { (LPSTR)"1.2.3.4", 1, &ab };
+    CERT_BLOB oc = { leaf->cbCertEncoded, leaf->pbCertEncoded };
+    CMSG_ENVELOPED_ENCODE_INFO ei; memset(&ei, 0, sizeof ei);
+    ei.cbSize = sizeof ei; ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC; ei.cRecipients = 2; ei.rgCmsRecipients = re;
+    ei.cUnprotectedAttr = 1; ei.rgUnprotectedAttr = &ua; ei.cCertEncoded = 1; ei.rgCertEncoded = &oc;
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL);
+    ml = sizeof msg;
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"cms", 3, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    CryptMsgClose(h);
+    h = dec(msg, ml, 0);
+    CHECK(h && param_dword(h, CMSG_VERSION_PARAM) == 2 && param_dword(h, CMSG_CMS_RECIPIENT_COUNT_PARAM) == 2 && param_dword(h, CMSG_CERT_COUNT_PARAM) == 1);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_UNPROTECTED_ATTR_PARAM, 0, buf, &l) && ((CRYPT_ATTRIBUTES *)buf)->cAttr == 1);
+    l = sizeof buf;
+    CHECK(CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 0, buf, &l));
+    CMSG_CMS_RECIPIENT_INFO *ri = (CMSG_CMS_RECIPIENT_INFO *)buf;
+    CHECK(ri->dwRecipientChoice == CMSG_KEY_TRANS_RECIPIENT && ri->pKeyTrans->dwVersion == 2 && ri->pKeyTrans->RecipientId.dwIdChoice == CERT_ID_KEY_IDENTIFIER &&
+          ri->pKeyTrans->RecipientId.KeyId.cbData == 5 && memeq(ri->pKeyTrans->RecipientId.KeyId.pbData, kid, 5));
+    static BYTE buf2[4096]; DWORD l2 = sizeof buf2;
+    CHECK(CryptMsgGetParam(h, CMSG_CMS_RECIPIENT_INFO_PARAM, 1, buf2, &l2));
+    CMSG_CMS_RECIPIENT_INFO *ri2 = (CMSG_CMS_RECIPIENT_INFO *)buf2;
+    CHECK(!strcmp(ri2->pKeyTrans->KeyEncryptionAlgorithm.pszObjId, szOID_RSAES_OAEP));
+    CMSG_CTRL_KEY_TRANS_DECRYPT_PARA kd = { sizeof kd, kh, spec, ri2->pKeyTrans, 1 };
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_KEY_TRANS_DECRYPT, &kd));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 3 && memeq(buf, "cms", 3));
+    CHECK(param_dword(h, CMSG_CMS_RECIPIENT_INDEX_PARAM) == 1);
+    CryptMsgClose(h);
+    /* an envelope made by Windows (RC4 key transported to a 512-bit key) */
+    HCRYPTPROV wp = 0; HCRYPTKEY wk = 0;
+    CHECK(CryptAcquireContextW(&wp, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT) && CryptImportKey(wp, win_keypair, sizeof win_keypair, 0, 0, &wk));
+    h = dec(win_enveloped_rc4, sizeof win_enveloped_rc4, 0);
+    CMSG_CTRL_DECRYPT_PARA wd = { sizeof wd, wp, 0, 0 };
+    CHECK(h && CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &wd));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 4 && memeq(buf, "\x01\x02\x03\x04", 4));
+    CryptMsgClose(h);
+    CryptDestroyKey(wk); CryptReleaseContext(wp, 0);
+    /* misuse of CryptMsgOpenToEncode */
+    memset(&ei, 0, sizeof ei); ei.cbSize = sizeof ei;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL), CRYPT_E_UNKNOWN_ALGO);
+    ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)"1.2.3";
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL), CRYPT_E_UNKNOWN_ALGO);
+    ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC; ei.cRecipients = 1;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL), E_INVALIDARG);   /* recipients without the array */
+    ei.cbSize = 8;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL), E_INVALIDARG);
+    CMSG_RC2_AUX_INFO bad_aux = { sizeof bad_aux, 41 };
+    ei.cbSize = sizeof ei; ei.cRecipients = 0; ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_RSA_RC2CBC; ei.pvEncryptionAuxInfo = &bad_aux;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, NULL), E_INVALIDARG);   /* not a whole number of bytes */
+    /* a decoded message of another type */
+    h = CryptMsgOpenToDecode(ENC, 0, CMSG_SIGNED, 0, NULL, NULL);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DECRYPT, &dp), CRYPT_E_INVALID_MSG_TYPE);
+    CryptMsgClose(h);
+    CertFreeCertificateContext(rev);
+    if (fr) CryptReleaseContext(kh, 0);
+}
+static void test_cmsg_streaming(PCCERT_CONTEXT leaf)
+{
+    const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    static struct acc a, b;
+    for (int i = 0; i < (int)sizeof big_content; i++) big_content[i] = (BYTE)(i * 7 + 3);
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh = 0; DWORD spec = 0; BOOL fr = FALSE;
+    CHECK(CryptAcquireCertificatePrivateKey(leaf, 0, NULL, &kh, &spec, &fr));
+    CMSG_SIGNER_ENCODE_INFO se; memset(&se, 0, sizeof se);
+    se.cbSize = sizeof se; se.pCertInfo = leaf->pCertInfo; se.hCryptProv = kh; se.dwKeySpec = spec; se.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+    CERT_BLOB cert = { leaf->cbCertEncoded, leaf->pbCertEncoded };
+    CMSG_SIGNED_ENCODE_INFO sei; memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei; sei.cSigners = 1; sei.rgSigners = &se; sei.cCertEncoded = 1; sei.rgCertEncoded = &cert;
+    static BYTE buf[16384]; DWORD l;
+    /* signed, streamed out (indefinite lengths around the content, definite and indefinite content) */
+    for (int mode = 0; mode < 4; mode++) {
+        DWORD flags = mode == 2 ? CMSG_DETACHED_FLAG : mode == 3 ? CMSG_BARE_CONTENT_FLAG : 0;
+        memset(&a, 0, sizeof a);
+        CMSG_STREAM_INFO si = { mode == 1 ? (DWORD)sizeof big_content : CMSG_INDEFINITE_LENGTH, acc_out, &a };
+        HCRYPTMSG h = CryptMsgOpenToEncode(ENC, flags, CMSG_SIGNED, &sei, NULL, &si);
+        CHECK(h && CryptMsgUpdate(h, big_content, 1000, FALSE) && CryptMsgUpdate(h, big_content + 1000, 0, FALSE) && CryptMsgUpdate(h, big_content + 1000, 2000, TRUE));
+        CHECKERR(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l), E_INVALIDARG);   /* streamed: nothing to get */
+        CHECKERR(CryptMsgUpdate(h, big_content, 1, TRUE), CRYPT_E_MSG_ERROR);
+        CryptMsgClose(h);
+        CHECK(a.finals == 1 && (mode == 2 ? a.n < sizeof big_content : a.n > sizeof big_content));
+        HCRYPTMSG d = CryptMsgOpenToDecode(ENC, flags & CMSG_DETACHED_FLAG, mode == 3 ? CMSG_SIGNED : 0, 0, NULL, NULL);
+        CHECK(d && CryptMsgUpdate(d, a.buf, a.n, TRUE));
+        if (mode == 2) CHECK(CryptMsgUpdate(d, big_content, sizeof big_content, TRUE));
+        else { l = sizeof buf; CHECK(CryptMsgGetParam(d, CMSG_CONTENT_PARAM, 0, buf, &l) && l == sizeof big_content && memeq(buf, big_content, l)); }
+        CHECK(CryptMsgControl(d, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo));
+        CryptMsgClose(d);
+        if (mode != 0) continue;
+        /* decoded streamed, byte by byte: the content comes through the callback */
+        memset(&b, 0, sizeof b);
+        CMSG_STREAM_INFO so = { 0, acc_out, &b };
+        d = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &so);
+        BOOL ok = d != NULL;
+        for (DWORD i = 0; ok && i < a.n; i++) ok = CryptMsgUpdate(d, a.buf + i, 1, FALSE);
+        CHECK(ok && CryptMsgUpdate(d, NULL, 0, TRUE));
+        CHECK(b.n == sizeof big_content && memeq(b.buf, big_content, b.n) && b.finals == 1);
+        CHECK(param_dword(d, CMSG_SIGNER_COUNT_PARAM) == 1);
+        CHECK(CryptMsgControl(d, 0, CMSG_CTRL_VERIFY_SIGNATURE, leaf->pCertInfo));
+        CryptMsgClose(d);
+        /* a truncated message: the final update finds too little */
+        d = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &so);
+        CHECK(d && CryptMsgUpdate(d, a.buf, a.n - 3, FALSE));
+        CHECKERR(CryptMsgUpdate(d, NULL, 0, TRUE), CRYPT_E_STREAM_INSUFFICIENT_DATA);
+        CryptMsgClose(d);
+        /* non-streamed decoding of a truncated BER message */
+        d = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+        CHECKERR(CryptMsgUpdate(d, a.buf, a.n - 3, TRUE), CRYPT_E_ASN1_EOD);
+        CryptMsgClose(d);
+        /* the callback failing stops the decoding */
+        memset(&b, 0, sizeof b); b.fail_at = 1;
+        d = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &so);
+        CHECKERR(CryptMsgUpdate(d, a.buf, a.n, TRUE), ERROR_CANCELLED);
+        CryptMsgClose(d);
+    }
+    /* the encoder's callback failing */
+    memset(&a, 0, sizeof a); a.fail_at = 2;
+    CMSG_STREAM_INFO sf = { CMSG_INDEFINITE_LENGTH, acc_out, &a };
+    HCRYPTMSG h = CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, &sf);
+    CHECKERR(CryptMsgUpdate(h, big_content, 10, FALSE), ERROR_CANCELLED);
+    CryptMsgClose(h);
+    /* no callback at all: Windows faults on it (STATUS_ACCESS_VIOLATION) */
+    CMSG_STREAM_INFO sn = { CMSG_INDEFINITE_LENGTH, NULL, NULL };
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_DATA, NULL, NULL, &sn);
+    CHECKERR(CryptMsgUpdate(h, big_content, 10, FALSE), STATUS_ACCESS_VIOLATION);
+    CryptMsgClose(h);
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &sn);
+    CHECKERR(CryptMsgUpdate(h, big_content, 10, FALSE), STATUS_ACCESS_VIOLATION);
+    CryptMsgClose(h);
+    /* enveloped, streamed out and decoded streamed; decryption once the recipients are known */
+    PCERT_INFO rec = leaf->pCertInfo;
+    CMSG_ENVELOPED_ENCODE_INFO ei; memset(&ei, 0, sizeof ei);
+    ei.cbSize = sizeof ei; ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES256_CBC; ei.cRecipients = 1; ei.rgpRecipients = &rec;
+    memset(&a, 0, sizeof a);
+    CMSG_STREAM_INFO se2 = { CMSG_INDEFINITE_LENGTH, acc_out, &a };
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_ENVELOPED, &ei, NULL, &se2);
+    CHECK(h && CryptMsgUpdate(h, big_content, 1001, FALSE) && CryptMsgUpdate(h, big_content + 1001, 1999, TRUE));
+    CryptMsgClose(h);
+    CHECK(a.finals == 1);
+    HCRYPTMSG d = dec(a.buf, a.n, 0);
+    CMSG_CTRL_DECRYPT_PARA dp = { sizeof dp, kh, spec, 0 };
+    CHECK(d && CryptMsgControl(d, 0, CMSG_CTRL_DECRYPT, &dp));
+    l = sizeof buf; CHECK(CryptMsgGetParam(d, CMSG_CONTENT_PARAM, 0, buf, &l) && l == sizeof big_content && memeq(buf, big_content, l));
+    CryptMsgClose(d);
+    memset(&b, 0, sizeof b);
+    CMSG_STREAM_INFO so = { 0, acc_out, &b };
+    d = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &so);
+    DWORD at = 16;
+    CHECK(d && CryptMsgUpdate(d, a.buf, 16, FALSE));
+    CHECKERR(CryptMsgControl(d, 0, CMSG_CTRL_DECRYPT, &dp), CRYPT_E_STREAM_MSG_NOT_READY);   /* the recipients have not come */
+    CHECKERR(CryptMsgGetParam(d, CMSG_RECIPIENT_COUNT_PARAM, 0, buf, &l), CRYPT_E_STREAM_MSG_NOT_READY);
+    while (at < a.n && param_dword(d, CMSG_RECIPIENT_COUNT_PARAM) == 0xdeadbeef) { CHECK(CryptMsgUpdate(d, a.buf + at, 16, FALSE)); at += 16; }
+    CHECK(param_dword(d, CMSG_RECIPIENT_COUNT_PARAM) == 0xdeadbeef ? 0 : 1);
+    CHECK(CryptMsgControl(d, 0, CMSG_CTRL_DECRYPT, &dp));
+    CHECK(CryptMsgUpdate(d, a.buf + at, a.n - at, TRUE));
+    CHECK(b.n == sizeof big_content && memeq(b.buf, big_content, b.n) && b.finals == 1);
+    CryptMsgClose(d);
+    /* data, streamed both ways */
+    memset(&a, 0, sizeof a);
+    CMSG_STREAM_INFO sd = { CMSG_INDEFINITE_LENGTH, acc_out, &a };
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_DATA, NULL, NULL, &sd);
+    CHECK(h && CryptMsgUpdate(h, big_content, 100, FALSE) && CryptMsgUpdate(h, big_content + 100, 50, TRUE));
+    CryptMsgClose(h);
+    memset(&b, 0, sizeof b);
+    d = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &so);
+    CHECK(d && CryptMsgUpdate(d, a.buf, 7, FALSE) && CryptMsgUpdate(d, a.buf + 7, a.n - 7, TRUE));
+    CHECK(b.n == 150 && memeq(b.buf, big_content, 150) && b.finals == 1 && param_dword(d, CMSG_TYPE_PARAM) == CMSG_DATA);
+    CryptMsgClose(d);
+    if (fr) CryptReleaseContext(kh, 0);
+}
+static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
+{
+    const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh = 0; DWORD spec = 0; BOOL fr = FALSE;
+    CHECK(CryptAcquireCertificatePrivateKey(leaf, 0, NULL, &kh, &spec, &fr));
+    CMSG_SIGNER_ENCODE_INFO se[2]; memset(se, 0, sizeof se);
+    for (int i = 0; i < 2; i++) { se[i].cbSize = i ? offsetof(CMSG_SIGNER_ENCODE_INFO, SignerId) : sizeof(CMSG_SIGNER_ENCODE_INFO);   /* with and without the CMS fields */ se[i].pCertInfo = leaf->pCertInfo; se[i].hCryptProv = kh; se[i].dwKeySpec = spec; }
+    se[0].HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256; se[1].HashAlgorithm.pszObjId = (LPSTR)szOID_OIWSEC_sha1;
+    CMSG_SIGNED_ENCODE_INFO sei; memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei; sei.cSigners = 2; sei.rgSigners = se;
+    static BYTE msg[16384], msg2[16384], buf[8192]; DWORD ml = sizeof msg, ml2, l;
+    /* two signers */
+    HCRYPTMSG h = CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL);
+    CHECK(h && CryptMsgUpdate(h, (const BYTE *)"two", 3, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_ENCODED_SIGNER, 1, buf, &l));
+    CHECKERR(CryptMsgGetParam(h, CMSG_ENCODED_SIGNER, 2, buf, &l), CRYPT_E_INVALID_INDEX);
+    CHECKERR(CryptMsgGetParam(h, CMSG_COMPUTED_HASH_PARAM, 2, buf, &l), CRYPT_E_INVALID_INDEX);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_COMPUTED_HASH_PARAM, 1, buf, &l) && l == 20);
+    CryptMsgClose(h);
+    h = dec(msg, ml, 0);
+    CHECK(h && param_dword(h, CMSG_SIGNER_COUNT_PARAM) == 2);
+    CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA ve = { sizeof ve, 0, 1, CMSG_VERIFY_SIGNER_CERT, (void *)leaf };
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ve));
+    ve.dwSignerIndex = 0; CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ve));
+    /* the signers come sorted (DER SET OF, as on Windows): find the SHA-1 one */
+    DWORD sha1_at = 2;
+    for (DWORD i = 0; i < 2; i++) { l = sizeof buf; if (CryptMsgGetParam(h, CMSG_SIGNER_HASH_ALGORITHM_PARAM, i, buf, &l) && !strcmp(((CRYPT_ALGORITHM_IDENTIFIER *)buf)->pszObjId, szOID_OIWSEC_sha1)) sha1_at = i; }
+    CHECK(sha1_at < 2);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_COMPUTED_HASH_PARAM, sha1_at, buf, &l) && l == 20);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_COMPUTED_HASH_PARAM, !sha1_at, buf, &l) && l == 32);
+    CHECKERR(CryptMsgGetParam(h, CMSG_SIGNER_AUTH_ATTR_PARAM, 0, buf, &l), CRYPT_E_ATTRIBUTES_MISSING);
+    /* certificates and CRLs in and out */
+    CERT_BLOB cb = { inter->cbCertEncoded, inter->pbCertEncoded };
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_ADD_CERT, &cb) && param_dword(h, CMSG_CERT_COUNT_PARAM) == 1);
+    CRL_BLOB crl = { sizeof fx_inter_crl, (BYTE *)fx_inter_crl };
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_ADD_CRL, &crl) && param_dword(h, CMSG_CRL_COUNT_PARAM) == 1);
+    CERT_BLOB junk = { 3, (BYTE *)"\x04\x01x" };
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_ADD_CERT, &junk), CRYPT_E_ASN1_BADTAG);
+    DWORD idx = 5;
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DEL_CERT, &idx), CRYPT_E_INVALID_INDEX);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DEL_CRL, &idx), CRYPT_E_INVALID_INDEX);
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_DEL_SIGNER, &idx), CRYPT_E_INVALID_INDEX);
+    /* an unauthenticated attribute, then the re-encoded message keeps all that and still verifies */
+    BYTE attr[] = { 0x30, 0x0a, 0x06, 0x03, 0x2a, 0x03, 0x04, 0x31, 0x03, 0x04, 0x01, 0x05 };   /* 1.2.3.4 = { OCTET STRING 05 } */
+    CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR_PARA ua = { sizeof ua, 1, { sizeof attr, attr } };
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR, &ua));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_SIGNER_UNAUTH_ATTR_PARAM, 1, buf, &l) && ((CRYPT_ATTRIBUTES *)buf)->cAttr == 1 &&
+                          !strcmp(((CRYPT_ATTRIBUTES *)buf)->rgAttr[0].pszObjId, "1.2.3.4"));
+    ua.dwSignerIndex = 2;
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR, &ua), CRYPT_E_INVALID_INDEX);
+    ua.dwSignerIndex = 1; ua.cbSize = 4;
+    CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR, &ua), E_INVALIDARG);
+    ml2 = sizeof msg2;
+    CHECK(CryptMsgGetParam(h, CMSG_ENCODED_MESSAGE, 0, msg2, &ml2) && (ml2 != ml || memcmp(msg, msg2, ml)));
+    HCRYPTMSG h2 = dec(msg2, ml2, 0);
+    CHECK(h2 && param_dword(h2, CMSG_CERT_COUNT_PARAM) == 1 && param_dword(h2, CMSG_CRL_COUNT_PARAM) == 1 && param_dword(h2, CMSG_SIGNER_COUNT_PARAM) == 2);
+    ve.dwSignerIndex = 1;
+    CHECK(CryptMsgControl(h2, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ve));   /* unauthenticated attributes are not signed */
+    CMSG_CTRL_DEL_SIGNER_UNAUTH_ATTR_PARA du = { sizeof du, 1, 1 };
+    CHECKERR(CryptMsgControl(h2, 0, CMSG_CTRL_DEL_SIGNER_UNAUTH_ATTR, &du), CRYPT_E_INVALID_INDEX);
+    du.dwUnauthAttrIndex = 0;
+    CHECK(CryptMsgControl(h2, 0, CMSG_CTRL_DEL_SIGNER_UNAUTH_ATTR, &du));
+    CHECKERR(CryptMsgGetParam(h2, CMSG_SIGNER_UNAUTH_ATTR_PARAM, 1, buf, &l), CRYPT_E_ATTRIBUTES_MISSING);
+    idx = 0;
+    CHECK(CryptMsgControl(h2, 0, CMSG_CTRL_DEL_CERT, &idx) && param_dword(h2, CMSG_CERT_COUNT_PARAM) == 0);
+    CHECK(CryptMsgControl(h2, 0, CMSG_CTRL_DEL_CRL, &idx) && param_dword(h2, CMSG_CRL_COUNT_PARAM) == 0);
+    CHECK(CryptMsgControl(h2, 0, CMSG_CTRL_DEL_SIGNER, &idx) && param_dword(h2, CMSG_SIGNER_COUNT_PARAM) == 1);
+    /* a new signer over the decoded content */
+    CHECK(CryptMsgControl(h2, 0, CMSG_CTRL_ADD_SIGNER, &se[0]) && param_dword(h2, CMSG_SIGNER_COUNT_PARAM) == 2);
+    ve.dwSignerIndex = 1;
+    CHECK(CryptMsgControl(h2, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ve));
+    /* countersigning signer 0 (CryptMsgCountersign) and checking it (CryptMsgVerifyCountersignatureEncoded) */
+    CHECK(CryptMsgCountersign(h2, 0, 1, &se[0]));
+    CHECKERR(CryptMsgCountersign(h2, 5, 1, &se[0]), CRYPT_E_INVALID_INDEX);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h2, CMSG_SIGNER_UNAUTH_ATTR_PARAM, 0, buf, &l));
+    CRYPT_ATTRIBUTES *cs = (CRYPT_ATTRIBUTES *)buf;
+    CHECK(cs->cAttr == 1 && !strcmp(cs->rgAttr[0].pszObjId, szOID_RSA_counterSign) && cs->rgAttr[0].cValue == 1);
+    static BYTE sig0[4096]; DWORD s0l = sizeof sig0;
+    CHECK(CryptMsgGetParam(h2, CMSG_ENCODED_SIGNER, 0, sig0, &s0l));
+    CHECK(CryptMsgVerifyCountersignatureEncoded(0, ENC, sig0, s0l, cs->rgAttr[0].rgValue[0].pbData, cs->rgAttr[0].rgValue[0].cbData, leaf->pCertInfo));
+    CHECKERR(CryptMsgVerifyCountersignatureEncoded(0, ENC, sig0, s0l, cs->rgAttr[0].rgValue[0].pbData, cs->rgAttr[0].rgValue[0].cbData, inter->pCertInfo), CRYPT_E_SIGNER_NOT_FOUND);
+    static BYTE ed[1024]; DWORD edl = sizeof ed; BYTE *edp = NULL;
+    CHECK(CryptMsgGetParam(h2, CMSG_ENCRYPTED_DIGEST, 0, ed, &edl));
+    for (DWORD i = 0; i + edl <= s0l; i++) if (memeq(sig0 + i, ed, edl)) { edp = sig0 + i; break; }
+    CHECK(edp != NULL);
+    if (edp) {
+        edp[5] ^= 1;   /* the countersigned signature changed */
+        CHECKERR(CryptMsgVerifyCountersignatureEncoded(0, ENC, sig0, s0l, cs->rgAttr[0].rgValue[0].pbData, cs->rgAttr[0].rgValue[0].cbData, leaf->pCertInfo), CRYPT_E_HASH_VALUE);
+        edp[5] ^= 1;
+    }
+    static BYTE csig[4096]; DWORD csl = sizeof csig;
+    CHECK(CryptMsgCountersignEncoded(ENC, sig0, s0l, 1, &se[1], csig, &csl));
+    CHECK(CryptMsgVerifyCountersignatureEncodedEx(0, ENC, sig0, s0l, csig, csl, CMSG_VERIFY_SIGNER_CERT, (void *)leaf, 0, NULL));
+    CHECKERR(CryptMsgVerifyCountersignatureEncodedEx(0, ENC, sig0, s0l, csig, csl, CMSG_VERIFY_SIGNER_CERT, (void *)inter, 0, NULL), NTE_BAD_SIGNATURE);
+    CHECKERR(CryptMsgVerifyCountersignatureEncodedEx(0, ENC, sig0, s0l, csig, csl, 99, (void *)leaf, 0, NULL), E_INVALIDARG);
+    CHECKERR(CryptMsgCountersignEncoded(ENC, sig0, s0l, 0, &se[1], csig, &csl), E_INVALIDARG);
+    CryptMsgClose(h2);
+    CryptMsgClose(h);
+    /* a key identifier signer: CMS version 3, shown as a szOID_KEYID_RDN issuer in CMSG_SIGNER_CERT_INFO_PARAM */
+    CMSG_SIGNER_ENCODE_INFO ks; memset(&ks, 0, sizeof ks);
+    BYTE kid[] = { 9, 8, 7 };
+    ks.cbSize = sizeof ks; ks.pCertInfo = leaf->pCertInfo; ks.hCryptProv = kh; ks.dwKeySpec = spec; ks.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+    ks.SignerId.dwIdChoice = CERT_ID_KEY_IDENTIFIER; ks.SignerId.KeyId.cbData = 3; ks.SignerId.KeyId.pbData = kid;
+    sei.cSigners = 1; sei.rgSigners = &ks;
+    h = CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL);
+    ml = sizeof msg;
+    CHECK(h && param_dword(h, CMSG_VERSION_PARAM) == 3 && CryptMsgUpdate(h, (const BYTE *)"k", 1, TRUE) && CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, msg, &ml));
+    CryptMsgClose(h);
+    h = dec(msg, ml, 0);
+    CHECK(h && param_dword(h, CMSG_VERSION_PARAM) == 3);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_SIGNER_CERT_INFO_PARAM, 0, buf, &l) && ((CERT_INFO *)buf)->SerialNumber.cbData == 1 && ((CERT_INFO *)buf)->SerialNumber.pbData[0] == 0);
+    char name[128]; CertNameToStrA(X509_ASN_ENCODING, &((CERT_INFO *)buf)->Issuer, CERT_OID_NAME_STR, name, sizeof name);
+    CHECK(!strncmp(name, "1.3.6.1.4.1.311.10.7.1=", 23));
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_SIGNER_CERT_ID_PARAM, 0, buf, &l) && ((CERT_ID *)buf)->dwIdChoice == CERT_ID_KEY_IDENTIFIER && ((CERT_ID *)buf)->KeyId.cbData == 3);
+    ve.dwSignerIndex = 0;
+    CHECK(CryptMsgControl(h, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ve));
+    CryptMsgClose(h);
+    /* a signed CTL (CryptMsgSignCTL): the inner content type is szOID_CTL and CertCreateCTLContext takes it */
+    CTL_USAGE use = { 0, NULL };
+    CTL_INFO ci; memset(&ci, 0, sizeof ci);
+    ci.dwVersion = CTL_V1; ci.SubjectUsage = use; ci.SubjectAlgorithm.pszObjId = (LPSTR)szOID_OIWSEC_sha1;
+    GetSystemTimeAsFileTime(&ci.ThisUpdate);
+    se[0].cbSize = sizeof(CMSG_SIGNER_ENCODE_INFO); sei.rgSigners = se; sei.cSigners = 1;
+    ml = sizeof msg;
+    CHECK(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, 0, msg, &ml));
+    PCCTL_CONTEXT ctl = CertCreateCTLContext(ENC, msg, ml);
+    CHECK(ctl != NULL);
+    if (ctl) CertFreeCTLContext(ctl);
+    CHECKERR(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, 0x100, msg, &ml), E_INVALIDARG);
+    /* the encode side of CMSG_SIGNER_ENCODE_INFO checks */
+    se[0].pCertInfo = NULL;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), E_INVALIDARG);
+    se[0].pCertInfo = leaf->pCertInfo; se[0].cbSize = 12;
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), E_INVALIDARG);
+    se[0].cbSize = sizeof(CMSG_SIGNER_ENCODE_INFO); se[0].hCryptProv = (HCRYPTPROV)&ci;   /* not a provider or key handle */
+    CHECKERR(CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &sei, NULL, NULL), ERROR_INVALID_PARAMETER);
+    se[0].hCryptProv = kh;
+    /* a failed final update leaves the message as it was opened: a later one can succeed */
+    static const BYTE bogus_oid[] = { 0x30, 0x0f, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x07, 0xa0, 0x02, 0x04, 0x00 };
+    static const BYTE data_msg[] = { 0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0xa0, 0x03, 0x04, 0x01, 0x41 };
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+    CHECKERR(CryptMsgUpdate(h, bogus_oid, sizeof bogus_oid, TRUE), CRYPT_E_INVALID_MSG_TYPE);
+    CHECK(param_dword(h, CMSG_TYPE_PARAM) == 0);
+    CHECK(CryptMsgUpdate(h, data_msg, sizeof data_msg, TRUE) && param_dword(h, CMSG_TYPE_PARAM) == CMSG_DATA);
+    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, buf, &l) && l == 1 && buf[0] == 'A');
+    CryptMsgClose(h);
+    static const BYTE bad_signed[] = { 0x30, 0x0f, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0, 0x02, 0x04, 0x00 };
+    h = CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, NULL);
+    CHECKERR(CryptMsgUpdate(h, bad_signed, sizeof bad_signed, TRUE), CRYPT_E_ASN1_BADTAG);   /* signed, but no SignedData in it */
+    /* bug: the reset kept the type the failed update had read, so the next message was taken as bare signed content */
+    CHECK(param_dword(h, CMSG_TYPE_PARAM) == 0);
+    CHECK(CryptMsgUpdate(h, data_msg, sizeof data_msg, TRUE) && param_dword(h, CMSG_TYPE_PARAM) == CMSG_DATA);
+    CryptMsgClose(h);
+    h = CryptMsgOpenToDecode(ENC, 0, CMSG_SIGNED, 0, NULL, NULL);
+    CHECKERR(CryptMsgUpdate(h, data_msg + 15, 3, TRUE), CRYPT_E_ASN1_BADTAG);
+    CHECK(param_dword(h, CMSG_TYPE_PARAM) == CMSG_SIGNED);
+    CryptMsgClose(h);
+    /* CryptMsgClose: NULL succeeds; CryptMsgDuplicate keeps the message alive */
+    CHECK(CryptMsgClose(NULL));
+    CHECK(CryptMsgDuplicate(NULL) == NULL);
+    CHECKERR(CryptMsgUpdate(NULL, data_msg, 1, TRUE), E_INVALIDARG);
+    CHECKERR(CryptMsgControl(NULL, 0, CMSG_CTRL_VERIFY_HASH, NULL), E_INVALIDARG);
+    if (fr) CryptReleaseContext(kh, 0);
 }
 
 static void test_messages(void)
@@ -2087,7 +2662,7 @@ static void test_messages(void)
     /* decoding: parameters and CryptMsgControl */
     HCRYPTMSG h = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL);
     DWORD v = 0, vl = sizeof v;
-    CHECKERR(CryptMsgGetParam(h, CMSG_TYPE_PARAM, 0, &v, &vl), CRYPT_E_INVALID_MSG_TYPE);   /* bug: crashed before the data came */
+    CHECK(CryptMsgGetParam(h, CMSG_TYPE_PARAM, 0, &v, &vl) && v == 0);   /* bug: crashed before the data came; the type is always there */
     CHECK(CryptMsgUpdate(h, msg, ml, TRUE));
     CHECKERR(CryptMsgUpdate(h, msg, ml, TRUE), CRYPT_E_MSG_ERROR);
     vl = sizeof v; CHECK(CryptMsgGetParam(h, CMSG_TYPE_PARAM, 0, &v, &vl) && v == CMSG_SIGNED);
@@ -2114,7 +2689,7 @@ static void test_messages(void)
     h = CryptMsgOpenToEncode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CMSG_DATA, NULL, NULL, NULL);
     CHECK(h != NULL);
     cl = sizeof cb;
-    CHECKERR(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, cb, &cl), CRYPT_E_STREAM_MSG_NOT_READY);
+    CHECK(CryptMsgGetParam(h, CMSG_CONTENT_PARAM, 0, cb, &cl) && cl == 17 && cb[15] == 0x04 && cb[16] == 0);   /* before the update: empty content */
     CHECK(CryptMsgUpdate(h, (const BYTE *)"abc", 3, TRUE));
     cl = sizeof cb;
     CHECK(CryptMsgGetParam(h, CMSG_BARE_CONTENT_PARAM, 0, cb, &cl) && cl == 5 && !memcmp(cb, "\x04\x03" "abc", 5));
@@ -2144,6 +2719,10 @@ static void test_messages(void)
     CHECKERR(CryptMsgOpenToEncode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 9, NULL, NULL, NULL), CRYPT_E_INVALID_MSG_TYPE);
     CHECKERR(CryptMsgOpenToEncode(X509_ASN_ENCODING, 0, CMSG_DATA, NULL, NULL, NULL), E_INVALIDARG);
     test_messages_more(leaf, inter);
+    test_cmsg_hashed();
+    test_cmsg_enveloped(leaf);
+    test_cmsg_streaming(leaf);
+    test_cmsg_controls(leaf, inter);
     CertFreeCertificateContext(inter); CertFreeCertificateContext(leaf);
     CertCloseStore(s, 0);
 }
