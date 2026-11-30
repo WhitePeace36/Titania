@@ -19,6 +19,8 @@
 #include <ctype.h>
 #include <strings.h>
 #include <malloc.h>
+#include <sys/resource.h>
+#include <sys/time.h>
 
 /* ------------------------------------------------------------------ last error */
 
@@ -1009,20 +1011,83 @@ static WINAPI BOOL tt_GetSystemTimes(FILETIME *idle, FILETIME *kern, FILETIME *u
     if (user) { user->dwLowDateTime = (DWORD)U; user->dwHighDateTime = (DWORD)(U >> 32); }
     return TRUE;
 }
+/* GetProcessTimes/GetThreadTimes: creation time (FILETIME, UTC) from the task's start in /proc, kernel and
+ * user time in 100 ns units (getrusage for the calling process/thread, /proc ticks for others). They
+ * reported creation time 0 (1601) and all CPU time as user time: 4Classic logs "login screen up
+ * 13440522713044 ms after process start". */
+static void put_ft(FILETIME *f, uint64_t v) { f->dwLowDateTime = (DWORD)v; f->dwHighDateTime = (DWORD)(v >> 32); }
+static uint64_t tv_100ns(const struct timeval &t) { return (uint64_t)t.tv_sec * 10000000ull + (uint64_t)t.tv_usec * 10; }
+/* fields 14 (utime), 15 (stime), 22 (starttime) of a /proc stat file; false when the task is gone */
+static bool proc_stat_times(const char *path, uint64_t *utime, uint64_t *stime, uint64_t *start)
+{
+    char buf[1024];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    const char *p = strrchr(buf, ')');   /* the command name may hold spaces */
+    if (!p) return false;
+    /* after ")": field 3 (state), 4 (ppid), ... 14 (utime), 15 (stime), ... 22 (starttime) */
+    unsigned long long v[23] = {};
+    p += 2;
+    while (*p == ' ') p++;
+    if (*p) p++;   /* the state letter */
+    for (int f = 4; f <= 22; f++) {
+        char *end;
+        v[f] = strtoull(p, &end, 10);
+        if (end == p) return false;
+        p = end;
+    }
+    long hz = sysconf(_SC_CLK_TCK);
+    *utime = v[14] * 10000000ull / (uint64_t)hz; *stime = v[15] * 10000000ull / (uint64_t)hz;
+    *start = v[22] * 10000000ull / (uint64_t)hz;
+    return true;
+}
+/* a start time in ticks since boot as a FILETIME */
+static uint64_t boot_to_filetime(uint64_t since_boot)
+{
+    struct timespec now, boot;
+    clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &boot);
+    uint64_t real = (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
+    uint64_t up = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100;
+    return real - up + since_boot;
+}
 static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
 {
-    (void)h; struct timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
-    uint64_t t = (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100;
-    memset(c, 0, sizeof *c); memset(e, 0, sizeof *e); memset(k, 0, sizeof *k);
-    u->dwLowDateTime = (DWORD)t; u->dwHighDateTime = (DWORD)(t >> 32);
+    if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD pid;
+    if (h == (HANDLE)(LONG_PTR)-1) pid = (DWORD)getpid();
+    else if (!(pid = ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    char path[64]; snprintf(path, sizeof path, "/proc/%u/stat", pid);
+    uint64_t ut = 0, kt = 0, start = 0;
+    bool alive = proc_stat_times(path, &ut, &kt, &start);
+    if (pid == (DWORD)getpid()) { struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
+    put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
 }
 static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
 {
-    (void)h; struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-    uint64_t t = (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100;
-    memset(c, 0, sizeof *c); memset(e, 0, sizeof *e); memset(k, 0, sizeof *k);
-    u->dwLowDateTime = (DWORD)t; u->dwHighDateTime = (DWORD)(t >> 32);
+    if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD tid;
+    bool self = h == (HANDLE)(LONG_PTR)-2;
+    if (self) tid = (DWORD)syscall(SYS_gettid);
+    else {
+        tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        tid = (DWORD)__atomic_load_n(&o->u.thread.t->tid, __ATOMIC_ACQUIRE);
+        if (tid == (DWORD)syscall(SYS_gettid)) self = true;
+    }
+    uint64_t ut = 0, kt = 0, start = 0;
+    bool alive = false;
+    if (tid) { char path[80]; snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid); alive = proc_stat_times(path, &ut, &kt, &start); }
+    else {   /* created, not running yet: created now */
+        struct timespec b; clock_gettime(CLOCK_BOOTTIME, &b);
+        start = (uint64_t)b.tv_sec * 10000000ull + (uint64_t)b.tv_nsec / 100; alive = true;
+    }
+    if (self) { struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
+    put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
 }
 static WINAPI BOOL tt_SetThreadExecutionState(DWORD s) { extern void tt_wl_idle_inhibit(bool on); tt_wl_idle_inhibit((s & 0x3) != 0 && (s & 0x80000000)); return TRUE; }

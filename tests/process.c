@@ -451,6 +451,33 @@ int wmain(int argc, wchar_t **argv)
     CHECK(!CreateProcessW(NULL, bad, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) && GetLastError() == ERROR_FILE_NOT_FOUND);
     CHECK(OpenProcess(SYNCHRONIZE, FALSE, 0x7FFFFFF0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
 
+    /* GetProcessTimes/GetThreadTimes: creation times are real (bug: 0, i.e. 1601, so 4Classic logged its
+     * login screen "13440522713044 ms after process start"), CPU time counts, bad handles fail */
+    {
+        FILETIME c, e, k, u, now; ULARGE_INTEGER cn, nn, kn, un;
+        volatile unsigned spin = 0; DWORD t0 = GetTickCount();
+        while (GetTickCount() - t0 < 120) spin++;
+        GetSystemTimeAsFileTime(&now);
+        CHECK(GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u));
+        cn.LowPart = c.dwLowDateTime; cn.HighPart = c.dwHighDateTime; nn.LowPart = now.dwLowDateTime; nn.HighPart = now.dwHighDateTime;
+        kn.LowPart = k.dwLowDateTime; kn.HighPart = k.dwHighDateTime; un.LowPart = u.dwLowDateTime; un.HighPart = u.dwHighDateTime;
+        CHECK(cn.QuadPart <= nn.QuadPart + 10000000ull && nn.QuadPart - cn.QuadPart < 3600ull * 10000000ull);
+        CHECK(!e.dwLowDateTime && !e.dwHighDateTime);
+        CHECK(kn.QuadPart + un.QuadPart >= 500000);   /* >= 50 ms of the 120 ms spin */
+        ULARGE_INTEGER pc = cn;
+        CHECK(GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u));
+        cn.LowPart = c.dwLowDateTime; cn.HighPart = c.dwHighDateTime; un.LowPart = u.dwLowDateTime; un.HighPart = u.dwHighDateTime;
+        kn.LowPart = k.dwLowDateTime; kn.HighPart = k.dwHighDateTime;
+        CHECK(cn.QuadPart + 10000000ull >= pc.QuadPart && cn.QuadPart <= nn.QuadPart + 10000000ull && kn.QuadPart + un.QuadPart >= 500000);
+        HANDLE th = CreateThread(NULL, 0, late_worker, NULL, 0, NULL);
+        CHECK(GetThreadTimes(th, &c, &e, &k, &u));
+        ULARGE_INTEGER tc; tc.LowPart = c.dwLowDateTime; tc.HighPart = c.dwHighDateTime;
+        CHECK(tc.QuadPart + 10000000ull >= nn.QuadPart && tc.QuadPart <= nn.QuadPart + 600000000ull);   /* created after "now" */
+        WaitForSingleObject(th, INFINITE); CloseHandle(th);
+        SetLastError(0xdeadbeef); CHECK(!GetProcessTimes((HANDLE)(UINT_PTR)0x1234, &c, &e, &k, &u) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0xdeadbeef); CHECK(!GetThreadTimes((HANDLE)(UINT_PTR)0x1234, &c, &e, &k, &u) && GetLastError() == ERROR_INVALID_HANDLE);
+    }
+
     if (!fails) printf("PROCESS OK\n");
     return fails;
 }
