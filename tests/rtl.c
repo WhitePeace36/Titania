@@ -285,6 +285,270 @@ static void test_bitmap_runs(void)
     CHECK(pRtlFindClearRuns(&z, r, 4, FALSE) == 0 && pRtlFindLongestRunClear(&z, &start) == 0);
 }
 
+/* ---- splay links, generic tables, AVL tables, red-black trees (src/rtl_tree.cpp) ---- */
+typedef struct SPL { struct SPL *Parent, *Left, *Right; } SPL;
+typedef struct GTAB {
+    SPL *TableRoot; LIST_ENTRY InsertOrderList; LIST_ENTRY *OrderedPointer; ULONG WhichOrderedElement, NumberGenericTableElements;
+    void *CompareRoutine, *AllocateRoutine, *FreeRoutine, *TableContext;
+} GTAB;
+typedef struct BLK { struct BLK *Parent, *Left, *Right; signed char Balance; UCHAR Reserved[3]; } BLK;
+typedef struct ATAB {
+    BLK BalancedRoot; void *OrderedPointer; ULONG WhichOrderedElement, NumberGenericTableElements, DepthOfTree;
+    BLK *RestartKey; ULONG DeleteCount; void *CompareRoutine, *AllocateRoutine, *FreeRoutine, *TableContext;
+} ATAB;
+typedef struct BND { struct BND *Children[2]; ULONG_PTR ParentValue; } BND;
+typedef struct { BND *Root, *Min; } RBT;
+static int tree_allocs, tree_compares;
+static ULONG last_alloc_size;
+static int WINAPI int_compare(void *table, void *a, void *b)
+{
+    (void)table; tree_compares++;
+    int x = *(int *)a, y = *(int *)b;
+    return x < y ? 0 /* GenericLessThan */ : x > y ? 1 /* GenericGreaterThan */ : 2 /* GenericEqual */;
+}
+/* compares only the low byte: several elements match a key (LookupFirstMatching) */
+static int WINAPI byte_compare(void *table, void *a, void *b) { int x = *(int *)a & 0xff, y = *(int *)b & 0xff; (void)table; return x < y ? 0 : x > y ? 1 : 2; }
+static int fail_next_alloc;
+static void *WINAPI tree_alloc(void *table, ULONG n) { (void)table; if (fail_next_alloc) { fail_next_alloc = 0; return NULL; } tree_allocs++; last_alloc_size = n; return malloc(n); }
+static void WINAPI tree_free(void *table, void *p) { (void)table; tree_allocs--; free(p); }
+/* AVL invariants: order, parents, balance = height(right) - height(left); returns the height */
+static int avl_check(ATAB *t, BLK *n, BLK *parent, int *ok, int *count, int lo, int hi)
+{
+    if (!n) return 0;
+    int v = *(int *)((char *)n + sizeof(BLK)); (*count)++;
+    if (n->Parent != parent || v < lo || v > hi) *ok = 0;
+    int l = avl_check(t, n->Left, n, ok, count, lo, v - 1), r = avl_check(t, n->Right, n, ok, count, v + 1, hi);
+    if (n->Balance != r - l || r - l > 1 || l - r > 1) *ok = 0;
+    return 1 + (l > r ? l : r);
+}
+static BND *rb_par(BND *n) { return (BND *)(n->ParentValue & ~(ULONG_PTR)3); }
+static int rb_check(BND *n, BND *parent, int *ok, int *count)   /* black height */
+{
+    if (!n) return 1;
+    (*count)++;
+    if (rb_par(n) != parent) *ok = 0;
+    if ((n->ParentValue & 1) && ((n->Children[0] && (n->Children[0]->ParentValue & 1)) || (n->Children[1] && (n->Children[1]->ParentValue & 1)))) *ok = 0;
+    if (n->Children[0] && *(int *)(n->Children[0] + 1) >= *(int *)(n + 1)) *ok = 0;
+    if (n->Children[1] && *(int *)(n->Children[1] + 1) <= *(int *)(n + 1)) *ok = 0;
+    int l = rb_check(n->Children[0], n, ok, count), r = rb_check(n->Children[1], n, ok, count);
+    if (l != r) *ok = 0;
+    return l + !(n->ParentValue & 1);
+}
+static void test_trees(void)
+{
+    NTFN(SPL *, RtlSplay, SPL *);
+    NTFN(SPL *, RtlDelete, SPL *);
+    NTFN(void, RtlDeleteNoSplay, SPL *, SPL **);
+    NTFN(SPL *, RtlSubtreeSuccessor, SPL *);
+    NTFN(SPL *, RtlSubtreePredecessor, SPL *);
+    NTFN(SPL *, RtlRealSuccessor, SPL *);
+    NTFN(SPL *, RtlRealPredecessor, SPL *);
+    NTFN(void, RtlInitializeGenericTable, GTAB *, void *, void *, void *, void *);
+    NTFN(BOOLEAN, RtlIsGenericTableEmpty, GTAB *);
+    NTFN(ULONG, RtlNumberGenericTableElements, GTAB *);
+    NTFN(void *, RtlInsertElementGenericTable, GTAB *, void *, ULONG, BOOLEAN *);
+    NTFN(void *, RtlLookupElementGenericTable, GTAB *, void *);
+    NTFN(BOOLEAN, RtlDeleteElementGenericTable, GTAB *, void *);
+    NTFN(void *, RtlEnumerateGenericTable, GTAB *, BOOLEAN);
+    NTFN(void *, RtlEnumerateGenericTableWithoutSplaying, GTAB *, void **);
+    NTFN(void *, RtlGetElementGenericTable, GTAB *, ULONG);
+    NTFN(void *, RtlLookupElementGenericTableFull, GTAB *, void *, void **, int *);
+    NTFN(void *, RtlInsertElementGenericTableFull, GTAB *, void *, ULONG, BOOLEAN *, void *, int);
+    NTFN(void, RtlInitializeGenericTableAvl, ATAB *, void *, void *, void *, void *);
+    NTFN(BOOLEAN, RtlIsGenericTableEmptyAvl, ATAB *);
+    NTFN(ULONG, RtlNumberGenericTableElementsAvl, ATAB *);
+    NTFN(void *, RtlInsertElementGenericTableAvl, ATAB *, void *, ULONG, BOOLEAN *);
+    NTFN(void *, RtlInsertElementGenericTableFullAvl, ATAB *, void *, ULONG, BOOLEAN *, void *, int);
+    NTFN(void *, RtlLookupElementGenericTableAvl, ATAB *, void *);
+    NTFN(void *, RtlLookupElementGenericTableFullAvl, ATAB *, void *, void **, int *);
+    NTFN(void *, RtlLookupFirstMatchingElementGenericTableAvl, ATAB *, void *, void **);
+    NTFN(BOOLEAN, RtlDeleteElementGenericTableAvl, ATAB *, void *);
+    NTFN(void, RtlDeleteElementGenericTableAvlEx, ATAB *, void *);
+    NTFN(void *, RtlEnumerateGenericTableAvl, ATAB *, BOOLEAN);
+    NTFN(void *, RtlEnumerateGenericTableWithoutSplayingAvl, ATAB *, void **);
+    NTFN(void *, RtlGetElementGenericTableAvl, ATAB *, ULONG);
+    NTFN(void, RtlRbInsertNodeEx, RBT *, BND *, BOOLEAN, BND *);
+    NTFN(void, RtlRbRemoveNode, RBT *, BND *);
+    if (fails) return;
+
+    /* splay links:      b
+     *                 a   d
+     *                    c  e      (a root's Parent is itself) */
+    {
+        SPL n[5]; SPL *a = &n[0], *b = &n[1], *c = &n[2], *d = &n[3], *e = &n[4];
+        memset(n, 0, sizeof n);
+        b->Parent = b; b->Left = a; b->Right = d; a->Parent = b; d->Parent = b; d->Left = c; d->Right = e; c->Parent = d; e->Parent = d;
+        CHECK(pRtlSubtreeSuccessor(b) == c && pRtlSubtreePredecessor(b) == a && pRtlSubtreeSuccessor(a) == NULL && pRtlSubtreePredecessor(c) == NULL);
+        CHECK(pRtlRealSuccessor(a) == b && pRtlRealSuccessor(c) == d && pRtlRealSuccessor(e) == NULL);
+        CHECK(pRtlRealPredecessor(c) == b && pRtlRealPredecessor(e) == d && pRtlRealPredecessor(a) == NULL);
+        /* splaying c (zig-zag) makes it the root with b on its left and d on its right */
+        CHECK(pRtlSplay(c) == c && c->Parent == c && c->Left == b && c->Right == d && b->Parent == c && d->Parent == c);
+        CHECK(b->Left == a && b->Right == NULL && d->Left == NULL && d->Right == e && a->Parent == b && e->Parent == d);
+        CHECK(pRtlSplay(c) == c);                                         /* the root splays to itself */
+        /* delete the root (two children): the predecessor b takes its place */
+        SPL *root = pRtlDelete(c);
+        CHECK(root == b && b->Parent == b && b->Left == a && b->Right == d && d->Parent == b);
+        /* delete a leaf without splaying: the root stays */
+        root = b; pRtlDeleteNoSplay(e, &root);
+        CHECK(root == b && d->Right == NULL);
+        root = b; pRtlDeleteNoSplay(b, &root);                           /* root with two children */
+        CHECK(root == a && a->Parent == a && a->Right == d && d->Parent == a);
+        CHECK(pRtlDelete(d) == a && a->Right == NULL);                   /* the parent is splayed: a */
+        CHECK(pRtlDelete(a) == NULL);                                    /* the last node */
+    }
+
+    /* generic (splay) tables */
+    {
+        GTAB t; BOOLEAN isnew = 7; int k, *p;
+        pRtlInitializeGenericTable(&t, int_compare, tree_alloc, tree_free, (void *)0x1234);
+        CHECK(t.TableRoot == NULL && t.InsertOrderList.Flink == &t.InsertOrderList && t.OrderedPointer == &t.InsertOrderList &&
+              t.NumberGenericTableElements == 0 && t.TableContext == (void *)0x1234);
+        CHECK(pRtlIsGenericTableEmpty(&t) && pRtlEnumerateGenericTable(&t, TRUE) == NULL && pRtlGetElementGenericTable(&t, 0) == NULL);
+        int order[] = { 50, 20, 80, 10, 30, 70, 90 };
+        for (int i = 0; i < 7; i++) {
+            p = pRtlInsertElementGenericTable(&t, &order[i], sizeof(int), &isnew);
+            CHECK(p && *p == order[i] && isnew == TRUE && (char *)t.TableRoot + (sizeof(void *) == 8 ? 40 : 24) == (char *)p);   /* the new element is the root */
+        }
+        CHECK(last_alloc_size == (sizeof(void *) == 8 ? 44 : 28));        /* header + the caller's size */
+        k = 30; isnew = 7;
+        int *dup = pRtlInsertElementGenericTable(&t, &k, sizeof(int), &isnew);
+        CHECK(dup && *dup == 30 && isnew == FALSE && pRtlNumberGenericTableElements(&t) == 7 && tree_allocs == 7);
+        k = 31; CHECK(pRtlLookupElementGenericTable(&t, &k) == NULL);
+        k = 70; p = pRtlLookupElementGenericTable(&t, &k); CHECK(p && *p == 70);
+        /* insertion order by index; out of range: NULL */
+        for (int i = 0; i < 7; i++) { p = pRtlGetElementGenericTable(&t, i); CHECK(p && *p == order[i]); }
+        p = pRtlGetElementGenericTable(&t, 2); CHECK(p && *p == 80 && t.WhichOrderedElement == 3);
+        p = pRtlGetElementGenericTable(&t, 5); CHECK(p && *p == 70);
+        CHECK(pRtlGetElementGenericTable(&t, 7) == NULL && pRtlGetElementGenericTable(&t, ~0u) == NULL);
+        /* sorted enumeration both ways */
+        int prev = -1, n = 0;
+        for (p = pRtlEnumerateGenericTable(&t, TRUE); p; p = pRtlEnumerateGenericTable(&t, FALSE)) { CHECK(*p > prev); prev = *p; n++; }
+        CHECK(n == 7);
+        void *key = NULL; prev = -1; n = 0;
+        while ((p = pRtlEnumerateGenericTableWithoutSplaying(&t, &key))) { CHECK(*p > prev); prev = *p; n++; }
+        CHECK(n == 7);
+        /* Full variants: where a missing key would go */
+        void *where = NULL; int res = -1;
+        k = 85; CHECK(pRtlLookupElementGenericTableFull(&t, &k, &where, &res) == NULL && where && (res == 2 || res == 3));
+        p = pRtlInsertElementGenericTableFull(&t, &k, sizeof(int), &isnew, where, res);
+        CHECK(p && *p == 85 && isnew == TRUE && pRtlNumberGenericTableElements(&t) == 8);
+        k = 85; CHECK(pRtlLookupElementGenericTableFull(&t, &k, &where, &res) == p && res == 1 /* TableFoundNode */);
+        /* deletes */
+        k = 31; CHECK(!pRtlDeleteElementGenericTable(&t, &k) && pRtlNumberGenericTableElements(&t) == 8);
+        k = 50; CHECK(pRtlDeleteElementGenericTable(&t, &k) && pRtlNumberGenericTableElements(&t) == 7 && t.WhichOrderedElement == 0);
+        p = pRtlGetElementGenericTable(&t, 0); CHECK(p && *p == 20);    /* the insertion list lost 50 */
+        p = pRtlGetElementGenericTable(&t, 6); CHECK(p && *p == 85);
+        k = 50; CHECK(pRtlLookupElementGenericTable(&t, &k) == NULL);
+        /* an allocation failure inserts nothing */
+        fail_next_alloc = 1; k = 1; isnew = 7;
+        CHECK(pRtlInsertElementGenericTable(&t, &k, sizeof(int), &isnew) == NULL && isnew == FALSE && pRtlNumberGenericTableElements(&t) == 7);
+        int all[] = { 20, 80, 10, 30, 70, 90, 85 };
+        for (int i = 0; i < 7; i++) CHECK(pRtlDeleteElementGenericTable(&t, &all[i]));
+        CHECK(pRtlIsGenericTableEmpty(&t) && tree_allocs == 0 && t.InsertOrderList.Flink == &t.InsertOrderList);
+    }
+
+    /* AVL tables: random inserts and deletes keep the invariants */
+    {
+        ATAB t; BOOLEAN isnew; int k, *p, ok = 1, count;
+        pRtlInitializeGenericTableAvl(&t, int_compare, tree_alloc, tree_free, (void *)0x55);
+        CHECK(t.BalancedRoot.Parent == &t.BalancedRoot && !t.BalancedRoot.Right && !t.NumberGenericTableElements && t.TableContext == (void *)0x55);
+        CHECK(pRtlIsGenericTableEmptyAvl(&t) && pRtlEnumerateGenericTableAvl(&t, TRUE) == NULL && pRtlGetElementGenericTableAvl(&t, 0) == NULL);
+        k = 5; CHECK(pRtlLookupElementGenericTableAvl(&t, &k) == NULL && !pRtlDeleteElementGenericTableAvl(&t, &k));
+        char present[512] = { 0 }; int npresent = 0; unsigned seed = 12345;
+        for (int i = 0; i < 3000; i++) {
+            seed = seed * 1103515245 + 12345; k = (seed >> 8) % 512;
+            if ((seed >> 20) & 1) {
+                p = pRtlInsertElementGenericTableAvl(&t, &k, sizeof(int), &isnew);
+                if (!p || *p != k || isnew != !present[k]) { ok = 0; break; }
+                if (isnew) { present[k] = 1; npresent++; }
+            } else {
+                BOOLEAN r = pRtlDeleteElementGenericTableAvl(&t, &k);
+                if (r != present[k]) { ok = 0; break; }
+                if (r) { present[k] = 0; npresent--; }
+            }
+            if (i % 50 == 0) { count = 0; avl_check(&t, t.BalancedRoot.Right, &t.BalancedRoot, &ok, &count, -1, 1000); if (count != npresent) ok = 0; }
+        }
+        count = 0; int h = avl_check(&t, t.BalancedRoot.Right, &t.BalancedRoot, &ok, &count, -1, 1000);
+        CHECK(ok && count == npresent && pRtlNumberGenericTableElementsAvl(&t) == (ULONG)npresent && tree_allocs == npresent);
+        CHECK(t.DepthOfTree == (ULONG)h && t.DeleteCount > 0);
+        CHECK(last_alloc_size == (sizeof(void *) == 8 ? 36 : 20));
+        /* sorted order: enumeration and indexes agree */
+        int prev = -1, n = 0;
+        for (p = pRtlEnumerateGenericTableAvl(&t, TRUE); p; p = pRtlEnumerateGenericTableAvl(&t, FALSE), n++) {
+            CHECK(*p > prev && present[*p]); prev = *p;
+            int *q = pRtlGetElementGenericTableAvl(&t, n); CHECK(q == p);
+        }
+        CHECK(n == npresent && pRtlGetElementGenericTableAvl(&t, n) == NULL);
+        int *mid = pRtlGetElementGenericTableAvl(&t, n / 2), *mid1 = pRtlGetElementGenericTableAvl(&t, n / 2 - 1);
+        CHECK(mid && mid1 && *mid1 < *mid);                                /* backwards from the cached position */
+        void *rk = NULL; n = 0;
+        while ((p = pRtlEnumerateGenericTableWithoutSplayingAvl(&t, &rk))) n++;
+        CHECK(n == npresent);
+        /* deleting the element an enumeration stands on: it goes on with the next one */
+        int *first = pRtlEnumerateGenericTableAvl(&t, TRUE), *second = pRtlEnumerateGenericTableAvl(&t, FALSE);
+        int sv = *second, after;
+        p = pRtlEnumerateGenericTableAvl(&t, TRUE); p = pRtlEnumerateGenericTableAvl(&t, FALSE);   /* stands on second */
+        CHECK(pRtlDeleteElementGenericTableAvl(&t, &sv));
+        p = pRtlEnumerateGenericTableAvl(&t, FALSE);
+        CHECK(p && *p > sv && *p != *first); after = p ? *p : -1; (void)after;
+        present[sv] = 0; npresent--;
+        /* Full variants */
+        void *where; int res;
+        k = 1000; CHECK(pRtlLookupElementGenericTableFullAvl(&t, &k, &where, &res) == NULL && res == 3 /* TableInsertAsRight */);
+        p = pRtlInsertElementGenericTableFullAvl(&t, &k, sizeof(int), &isnew, where, res);
+        CHECK(p && *p == 1000 && isnew && pRtlLookupElementGenericTableFullAvl(&t, &k, &where, &res) == p && res == 1);
+        pRtlDeleteElementGenericTableAvlEx(&t, (char *)p - (sizeof(void *) == 8 ? 32 : 16));
+        CHECK(pRtlLookupElementGenericTableAvl(&t, &k) == NULL && pRtlNumberGenericTableElementsAvl(&t) == (ULONG)npresent);
+        fail_next_alloc = 1; k = 999; isnew = 7;
+        CHECK(pRtlInsertElementGenericTableAvl(&t, &k, sizeof(int), &isnew) == NULL && isnew == FALSE);
+        /* empty it */
+        for (k = 0; k < 512; k++) if (present[k]) CHECK(pRtlDeleteElementGenericTableAvl(&t, &k));
+        CHECK(pRtlIsGenericTableEmptyAvl(&t) && tree_allocs == 0 && t.DepthOfTree == 0);
+        /* empty tree: the first insert reports TableEmptyTree */
+        k = 3; CHECK(pRtlLookupElementGenericTableFullAvl(&t, &k, &where, &res) == NULL && res == 0 && where == NULL);
+        /* LookupFirstMatching: the first of several equal elements in sort order */
+        pRtlInitializeGenericTableAvl(&t, byte_compare, tree_alloc, tree_free, NULL);
+        int vals[] = { 0x105, 0x007, 0x203 };
+        for (int i = 0; i < 3; i++) pRtlInsertElementGenericTableAvl(&t, &vals[i], sizeof(int), &isnew);
+        k = 0x305; rk = NULL;
+        p = pRtlLookupFirstMatchingElementGenericTableAvl(&t, &k, &rk);
+        CHECK(p && *p == 0x105 && rk);
+        k = 0x404; CHECK(pRtlLookupFirstMatchingElementGenericTableAvl(&t, &k, &rk) == NULL);
+        for (int i = 0; i < 3; i++) pRtlDeleteElementGenericTableAvl(&t, &vals[i]);
+        CHECK(tree_allocs == 0);
+    }
+
+    /* red-black trees: nodes are the caller's, the key follows the node */
+    {
+        typedef struct { BND node; int key; } RBN;
+        RBN *nodes = calloc(400, sizeof(RBN)); RBT t = { NULL, NULL }; int ok = 1, count; char in[400] = { 0 }; int nin = 0;
+        unsigned seed = 777;
+        for (int i = 0; i < 4000; i++) {
+            seed = seed * 1103515245 + 12345; int k = (seed >> 8) % 400;
+            RBN *n = &nodes[k];
+            if (!in[k]) {
+                /* find the parent slot like a caller would */
+                BND *parent = NULL, *cur = t.Root; BOOLEAN right = FALSE;
+                while (cur) { parent = cur; right = k > *(int *)(cur + 1); cur = cur->Children[right]; }
+                n->key = k;
+                pRtlRbInsertNodeEx(&t, parent, right, &n->node);
+                in[k] = 1; nin++;
+            } else { pRtlRbRemoveNode(&t, &n->node); in[k] = 0; nin--; }
+            if (i % 40 == 0 || i == 3999) {
+                count = 0;
+                if (t.Root && (t.Root->ParentValue & 1)) ok = 0;    /* a black root */
+                rb_check(t.Root, NULL, &ok, &count);
+                int mn = -1; for (int j = 0; j < 400; j++) if (in[j]) { mn = j; break; }
+                if (count != nin || (mn < 0 ? t.Min != NULL : t.Min != &nodes[mn].node)) ok = 0;
+            }
+        }
+        CHECK(ok);
+        for (int k = 0; k < 400; k++) if (in[k]) pRtlRbRemoveNode(&t, &nodes[k].node);
+        CHECK(t.Root == NULL && t.Min == NULL);
+        free(nodes);
+    }
+}
+
 int main(void)
 {
     nt = GetModuleHandleA("ntdll.dll");
@@ -670,6 +934,7 @@ int main(void)
 
     test_strings_ext();
     test_bitmap_runs();
+    test_trees();
 
     if (!fails) printf("RTL OK\n");
     return fails;
