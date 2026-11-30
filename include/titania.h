@@ -332,6 +332,7 @@ typedef struct tt_thread {
     pid_t tid;
     int priority;                   /* SetThreadPriority value (THREAD_PRIORITY_*) */
     bool background;                /* THREAD_MODE_BACKGROUND_BEGIN */
+    bool counted;                   /* keeps the process alive (process.cpp live_threads): program threads, not Titania's own */
     DWORD_PTR affinity;             /* SetThreadAffinityMask, 0: the process mask */
     struct tt_object *handle_obj;   /* thread object (waitable) */
     DWORD (WINAPI *start)(void *);

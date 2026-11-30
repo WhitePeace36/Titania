@@ -1493,6 +1493,31 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     pthread_mutex_unlock(&tt_loader_lock);
 }
 
+/* ExitProcess (LdrShutdownProcess): every attached module, in reverse initialisation order, gets its TLS
+ * callbacks and then DllMain with DLL_PROCESS_DETACH and lpReserved != NULL (the process is ending).
+ * The caller holds the loader lock and has stopped the other threads. The scan restarts after each
+ * call, as DllMain may load or unload libraries (Wine's process_detach). */
+void tt_loader_process_detach(void)
+{
+    if (!ldr_data) return;
+    loader_mirror_enter();
+    LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
+    for (;;) {
+        tt_module *found = NULL;
+        for (LIST_ENTRY *e = head->Blink; e != head && !found; e = e->Blink) {
+            LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
+            tt_module *m = tt_find_module_by_addr(le->DllBase);
+            if (m && m->initialized && !m->builtin && m->base == (uint8_t *)le->DllBase) found = m;
+        }
+        if (!found) break;
+        found->initialized = false;   /* detached once */
+        TT_TRACE("DllMain(%s, PROCESS_DETACH, process exit)\n", found->name);
+        call_tls_callbacks(found, DLL_PROCESS_DETACH);
+        if (found != tt_main_module && found->entry) ((dllmain_t)found->entry)(found->base, DLL_PROCESS_DETACH, (void *)1);
+    }
+    loader_mirror_leave();
+}
+
 tt_module *tt_load_exe(const char *unix_path)
 {
     DWORD err = 0;

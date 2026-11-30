@@ -259,7 +259,7 @@ $(BUILD)/tests/user32ext.exe: tests/user32ext.c tests/user32ext.rc | $(BUILD)/te
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/user32ext_rc.o $(TEST_LIBS)
 $(BUILD)/tests/d3dbench.exe: tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c tests/d3dbench.h tests/d3dbench_shaders.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Itests -o $@ tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c -ldxguid -luuid
-$(BUILD)/tests/process.exe: tests/process.c | $(BUILD)/tests
+$(BUILD)/tests/process.exe: tests/process.c $(BUILD)/tests/unload_dll.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -municode -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/cxx.exe: tests/cxx.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $<

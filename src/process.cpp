@@ -601,6 +601,11 @@ typedef struct tt_fls_cb { void (WINAPI *cb)(void *); } tt_fls_cb;
 extern void tt_fls_thread_exit(tt_thread *t);
 
 static void apply_pending(tt_thread *t);
+/* Windows threads alive (CreateThread threads and the main thread): the process ends with the last
+ * one, as ExitProcess with that thread's exit code (RtlExitUserThread) */
+static int live_threads = 1;
+static tt_thread *main_thread;
+void __attribute__((noreturn)) tt_process_shutdown(UINT code);
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
@@ -615,6 +620,7 @@ static void *thread_trampoline(void *p)
     if (!sigsetjmp(jb, 0)) code = t->start(t->arg);
     else code = t->exit_code;
     t->exit_code = code;
+    if (t->counted && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) tt_process_shutdown(code);   /* the last thread */
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
     thread_list_remove(t);
@@ -635,6 +641,13 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     t->handle_obj = o;
     HANDLE h = tt_handle_alloc(o);          /* handle holds a reference */
     tt_thread_list_add(t);
+    /* threads of the program count, Titania's own service threads (start in host code) do not, like
+     * Windows' system worker threads */
+    {
+        tt_module *sm = tt_find_module_by_addr((void *)start);
+        t->counted = sm && !sm->builtin;
+    }
+    if (t->counted) __atomic_add_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
     pthread_attr_t a; pthread_attr_init(&a);
     /* Host code (Vulkan drivers, shader compilers) runs on these stacks too: be generous. */
     size_t ss = stack > (8u << 20) ? stack : (8u << 20);
@@ -642,7 +655,7 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     int r = pthread_create(&t->pthread, &a, thread_trampoline, t);
     pthread_attr_destroy(&a);
-    if (r) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); tt_handle_close(h); return NULL; }
+    if (r) { if (t->counted) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL); thread_list_remove(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); tt_handle_close(h); return NULL; }
     if (tid) {  /* tid is only known once the thread runs; spin briefly */
         while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) sched_yield();
         *tid = (DWORD)t->tid;
@@ -726,14 +739,20 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
     if (t->suspended) { t->suspended = 0; __atomic_store_n(&t->resume_futex, 1, __ATOMIC_RELEASE); tt_futex_wake(&t->resume_futex, 1); }
     return prev;
 }
+static DWORD suspend_thread(tt_thread *t, bool locked);
 static WINAPI DWORD tt_SuspendThread(HANDLE h)
 {
     tt_thread *t = thread_from_handle(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
     if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
-    pthread_mutex_lock(&suspend_lock);
+    return suspend_thread(t, false);
+}
+/* locked: the caller holds suspend_lock (process shutdown: never the calling thread) */
+static DWORD suspend_thread(tt_thread *t, bool locked)
+{
+    if (!locked) pthread_mutex_lock(&suspend_lock);
     DWORD prev = (DWORD)t->susp_count + (t->suspended ? 1 : 0);
-    if (prev >= 127) { pthread_mutex_unlock(&suspend_lock); tt_set_last_error(156 /* ERROR_SIGNAL_REFUSED */); return (DWORD)-1; }   /* MAXIMUM_SUSPEND_COUNT */
+    if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); tt_set_last_error(156 /* ERROR_SIGNAL_REFUSED */); return (DWORD)-1; }   /* MAXIMUM_SUSPEND_COUNT */
     bool stop = __atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0 && !t->suspended;
     if (stop) {
         if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
@@ -747,7 +766,7 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
                 futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
         }
     }
-    pthread_mutex_unlock(&suspend_lock);
+    if (!locked) pthread_mutex_unlock(&suspend_lock);
     return prev;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
@@ -781,12 +800,24 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     return TRUE;
 }
 
+/* The main thread may end before the others (Windows): it detaches like any thread and stays parked;
+ * the process ends with the last thread */
+static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
+{
+    if (__atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) tt_process_shutdown(code);
+    tt_fls_thread_exit(t);
+    tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    thread_list_remove(t);
+    tt_thread_finished(t);
+    for (;;) pause();   /* main() joins this pthread: it never returns */
+}
 static WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code)
 {
     tt_thread *t = tt_current();
     t->exit_code = code;
     if (t->exit_jmp) siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
-    tt_exit_process((int)code);   /* main thread */
+    if (t == main_thread) main_thread_exit(t, code);
+    tt_exit_process((int)code);   /* a host thread that was given a TEB */
 }
 /* Worker threads of a DLL end with this (VKD3D-Proton does): it must never return */
 static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE h, DWORD code)
@@ -1050,7 +1081,51 @@ void tt_exit_process(int code)
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* a TerminateProcess may have come first */
     _exit(code);
 }
-static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_exit_process((int)code); }
+/* ExitProcess (RtlExitUserProcess, LdrShutdownProcess): with the loader lock held, the other threads are
+ * stopped (Windows terminates them), the calling thread's FLS callbacks run, then every attached module
+ * gets DLL_PROCESS_DETACH (lpReserved != NULL) in reverse initialisation order. A second thread calling
+ * it meanwhile ends with the process; ExitProcess from a DLL_PROCESS_DETACH ends it at once. A
+ * watchdog ends the process if the shutdown blocks (on a lock a stopped thread holds: Windows then
+ * terminates the process as well). */
+static pid_t shutdown_tid;
+/* an alarm, not a thread: an extra thread makes the kernel release the dying process's files (and
+ * the flock holds of named objects) after its parent already saw it end */
+static UINT shutdown_code;
+static void shutdown_watchdog(int sig)
+{
+    (void)sig;
+    static const char msg[] = "titania: ExitProcess: DLL_PROCESS_DETACH did not finish within 5 s, ending the process\n";
+    if (write(2, msg, sizeof msg - 1) < 0) { /* nothing to do */ }
+    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, shutdown_code);
+    _exit((int)shutdown_code);
+}
+void __attribute__((noreturn)) tt_process_shutdown(UINT code)
+{
+    pid_t me = (pid_t)syscall(SYS_gettid), prev = 0;
+    if (!__atomic_compare_exchange_n(&shutdown_tid, &prev, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (prev == me) tt_exit_process((int)code);   /* from a DLL_PROCESS_DETACH */
+        for (;;) pause();                             /* another thread is ending the process */
+    }
+    TT_TRACE("process shutdown, exit code %u\n", code);
+    shutdown_code = code;
+    signal(SIGALRM, shutdown_watchdog);
+    alarm(5);
+    pthread_mutex_lock(&tt_loader_lock);
+    {   /* stop the other threads; the list lock keeps them listed (and allocated) meanwhile */
+        tt_thread *self = tt_current();
+        pthread_mutex_lock(&suspend_lock);
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (t != self && !t->finished && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) suspend_thread(t, true);
+        pthread_mutex_unlock(&tt_threads_lock);
+        pthread_mutex_unlock(&suspend_lock);
+        tt_fls_thread_exit(self);
+    }
+    extern void tt_loader_process_detach(void);
+    tt_loader_process_detach();
+    tt_exit_process((int)code);
+}
+static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_process_shutdown(code); }
 static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
 {
     TT_TRACE("TerminateProcess(%p, %u)\n", h, code);
@@ -1200,6 +1275,7 @@ static void *win_main_thread(void *p)
     tt_thread *t = tt_thread_setup(NULL, NULL);
     t->handle_obj = tt_thread_object_new(t);
     t->resume_futex = 1;
+    main_thread = t;
     tt_spawn_child_wait_resume();   /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread */
     tt_seh_init();
     process_params_fill();
@@ -1223,7 +1299,7 @@ static void *win_main_thread(void *p)
     TT_TRACE("calling entry point %p\n", m->entry);
     int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))m->entry);
     int code = entry(tt_peb);
-    tt_exit_process(code);
+    tt_process_shutdown((UINT)code);   /* returning from the entry point: ExitProcess, as the CRT's exit() does */
 }
 
 /* A program of the other architecture runs in the other runtime: the 64-bit titania hands 32-bit

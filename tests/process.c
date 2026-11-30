@@ -9,6 +9,10 @@ static int fails;
 
 static WCHAR self[MAX_PATH];
 
+static void out(const char *s) { DWORD n; WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, lstrlenA(s), &n, NULL); }
+static DWORD WINAPI chatter(void *p) { (void)p; for (;;) { out("W"); Sleep(2); } }
+static DWORD WINAPI late_worker(void *p) { (void)p; Sleep(300); out("[worker done]"); return 42; }
+
 static int child(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argv[2];
@@ -31,6 +35,18 @@ static int child(int argc, wchar_t **argv)
         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "O", 1, &n, NULL);
         return 3;
     }
+    if (!wcscmp(mode, L"detach")) {   /* ExitProcess with a DLL loaded and a busy second thread */
+        SetEnvironmentVariableA("TT_UNLOAD_REPORT", "1");
+        if (!LoadLibraryA("unload_dll.dll")) return 98;
+        HANDLE w = CreateThread(NULL, 0, chatter, NULL, 0, NULL);
+        Sleep(50);
+        (void)w;
+        ExitProcess(9);
+    }
+    if (!wcscmp(mode, L"mainexit")) {   /* ExitThread on the main thread while another thread runs */
+        CreateThread(NULL, 0, late_worker, NULL, 0, NULL);
+        ExitThread(5);
+    }
     if (!wcscmp(mode, L"envcheck")) { WCHAR v[64] = L""; GetEnvironmentVariableW(L"TT_SPAWN_TEST", v, 64); return !wcscmp(v, L"wide") ? 7 : 8; }
     return 99;
 }
@@ -40,6 +56,27 @@ static BOOL spawn(const WCHAR *args, DWORD flags, void *env, const WCHAR *dir, S
     WCHAR cmd[1024]; swprintf(cmd, 1024, L"\"%ls\" child %ls", self, args);
     STARTUPINFOW def = { sizeof def };
     return CreateProcessW(NULL, cmd, NULL, NULL, si != NULL, flags, env, dir, si ? si : &def, pi);
+}
+
+/* runs a child mode with stdout and stderr in a pipe: its output and exit code */
+static BOOL run_child(const WCHAR *args, char *buf, DWORD n, DWORD *code)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd, wr; PROCESS_INFORMATION pi;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return FALSE;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = { sizeof si }; si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = wr; si.hStdError = wr;
+    BOOL ok = spawn(args, 0, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    DWORD got = 0, r;
+    while (ok && got < n - 1 && ReadFile(rd, buf + got, n - 1 - got, &r, NULL) && r) got += r;
+    buf[got] = 0;
+    CloseHandle(rd);
+    if (!ok) return FALSE;
+    ok = WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return ok;
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -80,6 +117,27 @@ int wmain(int argc, wchar_t **argv)
         }
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         RemoveDirectoryW(L"spawn_dir");
+    }
+
+    /* bug: ExitProcess ended the process on the spot. Windows stops the other threads, then every
+     * attached DLL gets its TLS callbacks and DllMain(DLL_PROCESS_DETACH, lpReserved != NULL), in
+     * reverse initialisation order (the DLL before the DLL it imports) */
+    {
+        char o[8192]; DWORD c = 0;
+        CHECK(run_child(L"detach", o, sizeof o, &c) && c == 9);
+        const char *tls = strstr(o, "[tls detach]"), *d = strstr(o, "[dll detach exit]"), *e = strstr(o, "[dll detach end]"), *dep = strstr(o, "[dep detach exit]");
+        CHECK(tls && d && e && dep && tls < d && d < e && e < dep);
+        int during = 0;
+        if (d && e) for (const char *p = d; p < e; p++) if (*p == 'W') during++;
+        CHECK(during == 0);   /* the busy thread no longer runs */
+        if (!(tls && d && e && dep) || during) printf("detach child said: %s\n", o);
+    }
+    /* bug: ExitThread on the main thread ended the process. Windows: the process lives on until its
+     * last thread ends and takes that thread's exit code */
+    {
+        char o[256]; DWORD c = 0;
+        CHECK(run_child(L"mainexit", o, sizeof o, &c) && c == 42 && strstr(o, "[worker done]"));
+        if (c != 42) printf("mainexit child: exit code %lu, said: %s\n", c, o);
     }
 
     /* CREATE_SUSPENDED: nothing runs before ResumeThread */

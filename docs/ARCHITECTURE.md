@@ -50,6 +50,13 @@ reasoning is in [LANGUAGE.md](LANGUAGE.md).
 - **Threads** are pthreads with a TEB, an alternate signal stack and generous stacks (8 MiB
   minimum). Host code like shader compilers in Vulkan drivers runs on these stacks too.
   Host threads that call into PE code (driver debug callbacks) get a TEB on demand.
+- **Process end** as on Windows: the main thread may `ExitThread` while others run; the process
+  ends with the last program thread (threads whose start routine lies in a PE module; Titania's
+  own service threads do not count) as `ExitProcess` with its exit code. `ExitProcess` (and a
+  return from the entry point) takes the loader lock, stops the other threads (SuspendThread's
+  mechanism), runs the caller's FLS callbacks and then TLS callbacks and
+  `DllMain(DLL_PROCESS_DETACH, lpReserved != NULL)` in reverse initialisation order; a 5 s alarm
+  ends the process if that blocks. `TerminateProcess` on the own process ends it at once.
 
 ### Calling-convention bridging
 
