@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
-T=$(mktemp -d) || exit 1
+T=$(mktemp -d "$(cd "$B" && pwd)/detach-test.XXXXXX") || exit 1   # scratch prefixes under the build directory, never the test prefix
 cleanup() {   # a job still running from a failed check: only titania processes working on $T
     for p in $(pgrep -f -- "--vcredist-job $T/" 2>/dev/null); do
         [ "$(cat /proc/$p/comm 2>/dev/null)" = titania ] && tr '\0' ' ' </proc/$p/cmdline | grep -q -- "--vcredist-job $T/" && kill "$p"

@@ -32,6 +32,34 @@ run() {  # name expected-marker command...
 }
 skip() { skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
 
+# The shared test prefix runs the builtin C++ runtime. A titania started outside this runner (no
+# TITANIA_VCREDIST=0) on a fresh test prefix installs Microsoft's msvcp140/vcruntime140 into it in
+# the background (src/vcredist.cpp), and every later run tested those instead: crtext, crtconf and
+# msvcp failed on Microsoft's DLLs. A test prefix under the build directory is thrown away then
+# (after the background install, if one is still running, has finished); any other prefix is
+# only reported. The vcredist tests use prefixes of their own.
+vc_dirty() {
+    [ -e "$1/vcredist.state" ] && return 0
+    for _f in "$1"/drive_c/windows/system32/msvcp140*.dll "$1"/drive_c/windows/system32/vcruntime140*.dll \
+              "$1"/drive_c/windows/SysWOW64/msvcp140*.dll "$1"/drive_c/windows/SysWOW64/vcruntime140*.dll; do [ -e "$_f" ] && return 0; done
+    return 1
+}
+vc_job() {  # a background install still working on prefix $1 (only titania processes with exactly that job)
+    for _p in $(pgrep -f -- "--vcredist-job" 2>/dev/null); do
+        [ "$(cat /proc/$_p/comm 2>/dev/null)" = titania ] && [ "$(realpath -m "$(tr '\0' '\n' </proc/$_p/cmdline 2>/dev/null | sed -n 3p)")" = "$(realpath -m "$1")" ] && return 0
+    done; return 1
+}
+if vc_dirty "$TITANIA_PREFIX"; then
+    case "$(realpath -m "$TITANIA_PREFIX")/" in
+    "$(realpath -m "$B")"/*)
+        _i=0; while vc_job "$TITANIA_PREFIX" && [ $_i -lt 600 ]; do sleep 0.2; _i=$((_i+1)); done
+        if vc_job "$TITANIA_PREFIX"; then echo "ERROR: a VC++ runtime install into $TITANIA_PREFIX is still running"; exit 1; fi
+        rm -rf "${TITANIA_PREFIX:?}"
+        echo "NOTE: removed $TITANIA_PREFIX: it had Microsoft's VC++ runtime (a run outside the test runner without TITANIA_VCREDIST=0)" ;;
+    *) echo "WARNING: $TITANIA_PREFIX has Microsoft's VC++ runtime: the C++ runtime tests run on Microsoft's DLLs, not the builtins" ;;
+    esac
+fi
+
 echo "== core runtime"
 run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hello.exe a "b c"
 [ "$B" = build ] && run "install (make install/uninstall into a DESTDIR: manifest, layout, 32-bit hand-over, --clean-cache, image cache kept)" "INSTALL OK" sh ../../tests/install.sh "$PWD/$B"
@@ -59,6 +87,9 @@ if [ "$B" = build ]; then
     *) run "vcredist native (silent install of Microsoft's x64+x86 runtime; detection keys, uninstall entries, SysWOW64; msvcp/msvceh64 on Microsoft's DLLs)" "VCREDIST NATIVE OK" printf '%s\n' "$VN" ;;
     esac
 fi
+# the C++ runtime tests below run on the builtins: nothing above put Microsoft's runtime into the shared prefix
+if vc_dirty "$TITANIA_PREFIX"; then fail=$((fail+1)); echo "  FAIL  the shared test prefix has no Microsoft VC++ runtime ($TITANIA_PREFIX has one)"
+else pass=$((pass+1)); echo "  PASS  the shared test prefix has no Microsoft VC++ runtime (the vcredist tests use prefixes of their own)"; fi
 # WOW64: 32-bit processes load native DLLs from SysWOW64 (by name and by a system32 path), 64-bit ones from system32
 W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64"
 if [ "$B" = build32 ]; then WOWD=SysWOW64 WOWO=system32; else WOWD=system32 WOWO=SysWOW64; fi

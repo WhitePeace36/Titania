@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
-T=$(mktemp -d) || exit 1
+T=$(mktemp -d "$(cd "$B" && pwd)/vcredist-test.XXXXXX") || exit 1   # scratch prefixes under the build directory, never the test prefix
 trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
