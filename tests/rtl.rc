@@ -1,0 +1,7 @@
+/* resources for the Ldr resource calls (tests/rtl.c test_ldr) */
+LANGUAGE 0x09, 0x01   /* en-US */
+100 RCDATA { "en-us data\0" }
+LANGUAGE 0x07, 0x01   /* de-DE */
+100 RCDATA { "de-de data\0" }
+LANGUAGE 0x00, 0x00   /* neutral */
+NAMEDRES RCDATA { "named\0" }

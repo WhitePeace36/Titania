@@ -68,7 +68,7 @@ run "a system32 path loads from this architecture's system directory ($WOWD)" "L
 rm -f "${W:?}/system32/ttwowtest.dll" "${W:?}/SysWOW64/ttwowtest.dll"
 [ -f "$T/msvceh32.exe" ] && run "msvceh32 (MSVC x86 SEH and C++ EH via msvcrt helpers)" "MSVCEH32 OK" env TITANIA_STRICT=1 ../titania msvceh32.exe
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
-run "rtl (Ldr, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
+run "rtl (Ldr (resources, loader lock, DLL notifications, directories, relocations, IFEO), Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
 run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format suggest/details)" "MSACM OK" env TITANIA_STRICT=1 ../titania msacm.exe
 run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; waveIn/MIDI without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe

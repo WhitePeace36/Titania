@@ -361,7 +361,13 @@ static WINAPI void *tt_AddDllDirectory(const WCHAR *dir)
     return c;
 }
 static WINAPI BOOL tt_RemoveDllDirectory(void *cookie) { return tt_dll_dir_remove(cookie) ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
-static WINAPI BOOL tt_SetDefaultDllDirectories(DWORD flags) { (void)flags; return TRUE; }
+/* LOAD_LIBRARY_SEARCH_APPLICATION_DIR | USER_DIRS | SYSTEM32 | DEFAULT_DIRS, at least one (bug: any
+ * value was accepted). The search order itself stays Titania's (application dir, added dirs, system). */
+static WINAPI BOOL tt_SetDefaultDllDirectories(DWORD flags)
+{
+    if (!flags || (flags & ~0x1E00u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    return TRUE;
+}
 static void *set_dll_dir_cookie;
 static WCHAR set_dll_dir[1024];
 static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)

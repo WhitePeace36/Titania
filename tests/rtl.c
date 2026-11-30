@@ -549,6 +549,228 @@ static void test_trees(void)
     }
 }
 
+/* ---- Ldr calls (src/ntdll_ldr.cpp, src/loader.cpp) ---- */
+typedef struct { ULONG_PTR Type, Name; ULONG Language; } LDR_RES_INFO;
+typedef struct { DWORD OffsetToData, Size, CodePage, Reserved; } RES_DATA_;
+typedef struct { LIST_ENTRY InLoadOrderLinks, InMemoryOrderLinks, InInitializationOrderLinks; void *DllBase, *EntryPoint; ULONG SizeOfImage;
+                 USTR FullDllName, BaseDllName; } LDR_ENTRY_;
+typedef struct { ULONG Flags; const USTR *FullDllName, *BaseDllName; void *DllBase; ULONG SizeOfImage; } DLL_NOTIF_DATA;
+static int notif_load, notif_unload; static void *notif_base; static WCHAR notif_name[64]; static void *notif_ctx;
+static ULONG_PTR notif_lock_cookie; static NTSTATUS notif_lock_status = -1;
+static void WINAPI notif_cb(ULONG reason, const DLL_NOTIF_DATA *d, void *ctx)
+{
+    if (reason == 1) notif_load++; else if (reason == 2) notif_unload++;
+    notif_base = d->DllBase; notif_ctx = ctx;
+    size_t n = d->BaseDllName->Length / 2; if (n > 63) n = 63;
+    memcpy(notif_name, d->BaseDllName->Buffer, n * 2); notif_name[n] = 0;
+    /* the loader lock is held: a try-lock from this thread succeeds (recursive) */
+    NTSTATUS (WINAPI *lk)(ULONG, ULONG *, ULONG_PTR *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrLockLoaderLock");
+    NTSTATUS (WINAPI *ul)(ULONG, ULONG_PTR) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrUnlockLoaderLock");
+    ULONG disp = 0;
+    notif_lock_status = lk(2, &disp, &notif_lock_cookie);
+    if (!notif_lock_status && disp == 1) ul(0, notif_lock_cookie);
+}
+static int enum_count; static BOOL enum_saw_self;
+static void WINAPI enum_cb(LDR_ENTRY_ *e, void *ctx, BOOLEAN *stop)
+{
+    enum_count++;
+    if (e->DllBase == GetModuleHandleA(NULL)) enum_saw_self = TRUE;
+    if (ctx && enum_count == 2) *stop = TRUE;
+}
+static volatile LONG lock_try_disp;
+static HANDLE lock_go;
+static DWORD WINAPI lock_try_thread(void *p)
+{
+    NTSTATUS (WINAPI *lk)(ULONG, ULONG *, ULONG_PTR *) = p;
+    ULONG disp = 0; ULONG_PTR c = 0;
+    WaitForSingleObject(lock_go, INFINITE);   /* started before the lock was taken: its thread attach needs it */
+    lk(2, &disp, &c);
+    lock_try_disp = (LONG)disp;
+    return 0;
+}
+static void test_ldr(void)
+{
+    NTFN(NTSTATUS, LdrFindResource_U, HMODULE, const LDR_RES_INFO *, ULONG, void **);
+    NTFN(NTSTATUS, LdrFindResourceDirectory_U, HMODULE, const LDR_RES_INFO *, ULONG, void **);
+    NTFN(NTSTATUS, LdrAccessResource, HMODULE, const RES_DATA_ *, void **, ULONG *);
+    NTFN(NTSTATUS, LdrLockLoaderLock, ULONG, ULONG *, ULONG_PTR *);
+    NTFN(NTSTATUS, LdrUnlockLoaderLock, ULONG, ULONG_PTR);
+    NTFN(NTSTATUS, LdrRegisterDllNotification, ULONG, void *, void *, void **);
+    NTFN(NTSTATUS, LdrUnregisterDllNotification, void *);
+    NTFN(NTSTATUS, LdrAddRefDll, ULONG, HMODULE);
+    NTFN(NTSTATUS, LdrFindEntryForAddress, const void *, LDR_ENTRY_ **);
+    NTFN(NTSTATUS, LdrEnumerateLoadedModules, void *, void *, void *);
+    NTFN(NTSTATUS, LdrQueryProcessModuleInformation, void *, ULONG, ULONG *);
+    NTFN(NTSTATUS, LdrAddDllDirectory, const USTR *, void **);
+    NTFN(NTSTATUS, LdrRemoveDllDirectory, void *);
+    NTFN(NTSTATUS, LdrSetDefaultDllDirectories, ULONG);
+    NTFN(NTSTATUS, LdrSetDllDirectory, const USTR *);
+    NTFN(NTSTATUS, LdrGetDllDirectory, USTR *);
+    NTFN(USHORT *, LdrProcessRelocationBlock, void *, UINT, USHORT *, INT_PTR);
+    NTFN(NTSTATUS, LdrQueryImageFileExecutionOptions, const USTR *, const WCHAR *, ULONG, void *, ULONG, ULONG *);
+    NTFN(void *, LdrResolveDelayLoadedAPI, void *, const void *, void *, void *, void *, ULONG);
+    if (fails) return;
+    HMODULE self = GetModuleHandleA(NULL);
+
+    /* resources: levels 0-3, languages, names, misuse */
+    LDR_RES_INFO ri = { (ULONG_PTR)RT_RCDATA, 100, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN) };
+    void *p = NULL; RES_DATA_ *de = NULL, *en = NULL; void *ptr = NULL; ULONG size = 0;
+    CHECK(pLdrFindResource_U(self, &ri, 3, (void **)&de) == 0 && de);
+    CHECK(pLdrAccessResource(self, de, &ptr, &size) == 0 && size == 11 && !strcmp((char *)ptr, "de-de data"));
+    CHECK((void *)de == (void *)FindResourceExW(self, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(100), MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN)));
+    ri.Language = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    CHECK(pLdrFindResource_U(self, &ri, 3, (void **)&en) == 0 && en != de && pLdrAccessResource(self, en, &ptr, NULL) == 0 && !strcmp((char *)ptr, "en-us data"));
+    ri.Language = MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS);    /* the primary language matches */
+    CHECK(pLdrFindResource_U(self, &ri, 3, (void **)&p) == 0 && p == de);
+    ri.Language = MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH);
+    CHECK(pLdrFindResource_U(self, &ri, 3, &p) == (NTSTATUS)0xC0000204);                    /* STATUS_RESOURCE_LANG_NOT_FOUND */
+    ri.Name = 101;
+    CHECK(pLdrFindResource_U(self, &ri, 3, &p) == (NTSTATUS)0xC000008B);                    /* NAME_NOT_FOUND */
+    ri.Type = (ULONG_PTR)RT_BITMAP;
+    CHECK(pLdrFindResource_U(self, &ri, 3, &p) == (NTSTATUS)0xC000008A);                    /* TYPE_NOT_FOUND */
+    ri.Type = (ULONG_PTR)RT_RCDATA; ri.Name = (ULONG_PTR)L"namedres"; ri.Language = 0;        /* names are compared ignoring case */
+    CHECK(pLdrFindResource_U(self, &ri, 3, (void **)&p) == 0 && pLdrAccessResource(self, p, &ptr, &size) == 0 && !strcmp((char *)ptr, "named"));
+    void *root = NULL, *tdir = NULL, *ndir = NULL;
+    CHECK(pLdrFindResourceDirectory_U(self, &ri, 0, &root) == 0 && root);
+    CHECK(pLdrFindResourceDirectory_U(self, &ri, 1, &tdir) == 0 && tdir && tdir != root);
+    CHECK(pLdrFindResourceDirectory_U(self, &ri, 2, &ndir) == 0 && ndir && ndir != tdir);
+    CHECK(((IMAGE_RESOURCE_DIRECTORY *)ndir)->NumberOfIdEntries == 1);                         /* one language */
+    CHECK(pLdrFindResourceDirectory_U(self, &ri, 3, &p) == ST_INVALID);                       /* a data entry is no directory */
+    CHECK(pLdrFindResource_U(self, &ri, 4, &p) == ST_INVALID);
+    CHECK(pLdrFindResource_U(NULL, &ri, 3, &p) == (NTSTATUS)0xC0000089);                    /* STATUS_RESOURCE_DATA_NOT_FOUND */
+    CHECK(pLdrFindResource_U(GetModuleHandleA("kernel32.dll"), &ri, 3, &p) == (NTSTATUS)0xC0000089);   /* builtins carry none */
+    CHECK(pLdrFindResource_U(self, NULL, 3, &p) == (NTSTATUS)0xC0000005);
+    CHECK(pLdrFindResource_U(self, &ri, 3, NULL) == (NTSTATUS)0xC0000005);
+    CHECK(pLdrAccessResource(self, NULL, &ptr, &size) == (NTSTATUS)0xC0000005);
+    CHECK(pLdrAccessResource(NULL, de, &ptr, &size) == (NTSTATUS)0xC0000089);
+    SetLastError(0xdeadbeef);
+    CHECK(!FindResourceExW(self, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(100), MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH)) && GetLastError() == ERROR_RESOURCE_LANG_NOT_FOUND);
+
+    /* the loader lock: cookie, try-only from another thread while held, misuse */
+    ULONG disp = 9; ULONG_PTR cookie = 0;
+    lock_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, lock_try_thread, pLdrLockLoaderLock, 0, NULL);
+    Sleep(50);
+    CHECK(pLdrLockLoaderLock(0, &disp, &cookie) == 0 && disp == 1 && cookie == GetCurrentThreadId());
+    SetEvent(lock_go);
+    while (!lock_try_disp) Sleep(1);
+    CHECK(lock_try_disp == 2);                                                                /* busy */
+    CHECK(pLdrUnlockLoaderLock(0, cookie + 1) == (NTSTATUS)0xC00000F0);                     /* not the owner's cookie */
+    CHECK(pLdrUnlockLoaderLock(2, cookie) == (NTSTATUS)0xC00000EF);
+    CHECK(pLdrUnlockLoaderLock(0, cookie) == 0);
+    WaitForSingleObject(th, 5000); CloseHandle(th); CloseHandle(lock_go);                     /* its detach needs the lock too */
+    CHECK(pLdrUnlockLoaderLock(0, cookie) == (NTSTATUS)0xC00000F0);                         /* not held any more */
+    CHECK(pLdrUnlockLoaderLock(0, 0) == 0);                                                   /* nothing to release */
+    CHECK(pLdrLockLoaderLock(4, &disp, &cookie) == (NTSTATUS)0xC00000EF && cookie == 0 && disp == 0);
+    CHECK(pLdrLockLoaderLock(2, NULL, &cookie) == (NTSTATUS)0xC00000F0);
+    CHECK(pLdrLockLoaderLock(0, &disp, NULL) == (NTSTATUS)0xC00000F1);
+    CHECK(pLdrLockLoaderLock(2, &disp, &cookie) == 0 && disp == 1 && pLdrUnlockLoaderLock(0, cookie) == 0);
+
+    /* DLL notifications: load and unload of unload_dep.dll, misuse */
+    void *nc = NULL, *nc2 = NULL;
+    CHECK(pLdrRegisterDllNotification(0, notif_cb, (void *)0x1234, &nc) == 0 && nc);
+    HMODULE dep = LoadLibraryA("unload_dep.dll");
+    CHECK(dep && notif_load == 1 && notif_base == dep && notif_ctx == (void *)0x1234 && !_wcsicmp(notif_name, L"unload_dep.dll"));
+    CHECK(notif_lock_status == 0);
+    CHECK(LoadLibraryA("unload_dep.dll") == dep && notif_load == 1);                         /* already loaded: no notification */
+    FreeLibrary(dep);
+    CHECK(notif_unload == 0);
+    FreeLibrary(dep);
+    CHECK(notif_unload == 1 && notif_base == dep);
+    CHECK(pLdrUnregisterDllNotification(nc) == 0);
+    CHECK(pLdrUnregisterDllNotification(nc) == (NTSTATUS)0xC0000135);                       /* STATUS_DLL_NOT_FOUND */
+    dep = LoadLibraryA("unload_dep.dll"); FreeLibrary(dep);
+    CHECK(notif_load == 1 && notif_unload == 1);                                              /* unregistered */
+    CHECK(pLdrRegisterDllNotification(1, notif_cb, NULL, &nc2) == ST_INVALID);
+    CHECK(pLdrRegisterDllNotification(0, NULL, NULL, &nc2) == ST_INVALID);
+    CHECK(pLdrRegisterDllNotification(0, notif_cb, NULL, NULL) == ST_INVALID);
+
+    /* modules: entry for an address, enumeration, module information, add-ref */
+    LDR_ENTRY_ *e = NULL;
+    CHECK(pLdrFindEntryForAddress((char *)self + 0x1000, &e) == 0 && e && e->DllBase == self);
+    CHECK(pLdrFindEntryForAddress((void *)0x10, &e) == (NTSTATUS)0x8000001A);                /* STATUS_NO_MORE_ENTRIES */
+    CHECK(pLdrEnumerateLoadedModules(NULL, enum_cb, NULL) == 0 && enum_count >= 3 && enum_saw_self);
+    enum_count = 0;
+    CHECK(pLdrEnumerateLoadedModules(NULL, enum_cb, (void *)1) == 0 && enum_count == 2);      /* stop */
+    CHECK(pLdrEnumerateLoadedModules((void *)1, enum_cb, NULL) == ST_INVALID && pLdrEnumerateLoadedModules(NULL, NULL, NULL) == ST_INVALID);
+    ULONG need = 0;
+    CHECK(pLdrQueryProcessModuleInformation(NULL, 0, &need) == (NTSTATUS)0xC0000004 && need > sizeof(void *));
+    BYTE *mi = malloc(need);
+    CHECK(pLdrQueryProcessModuleInformation(mi, need, &need) == 0 && *(ULONG *)mi >= 3);
+    {
+        BYTE *m0 = mi + sizeof(void *);   /* RTL_PROCESS_MODULE_INFORMATION: ImageBase at 2 pointers, NameOffset at 3 pointers + 14, FullPathName at + 16 */
+        const char *name = (const char *)(m0 + 3 * sizeof(void *) + 16);
+        USHORT off = *(USHORT *)(m0 + 3 * sizeof(void *) + 14);
+        CHECK(*(void **)(m0 + 2 * sizeof(void *)) == self && strstr(name, "rtl.exe") && !_stricmp(name + off, "rtl.exe"));
+    }
+    free(mi);
+    dep = LoadLibraryA("unload_dep.dll");
+    CHECK(pLdrAddRefDll(0, dep) == 0);
+    FreeLibrary(dep);
+    CHECK(GetModuleHandleA("unload_dep.dll") == dep);                                         /* the extra reference keeps it */
+    CHECK(pLdrAddRefDll(1, dep) == 0);                                                        /* pinned */
+    FreeLibrary(dep); FreeLibrary(dep);
+    CHECK(GetModuleHandleA("unload_dep.dll") == dep);
+    CHECK(pLdrAddRefDll(2, dep) == ST_INVALID);
+    CHECK(pLdrAddRefDll(0, (HMODULE)((char *)dep + 0x10)) == (NTSTATUS)0xC0000135);         /* not a module base */
+
+    /* DLL directories */
+    USTR d; void *dc = NULL;
+    us(&d, L"C:\\windows\\temp");
+    CHECK(pLdrAddDllDirectory(&d, &dc) == 0 && dc && pLdrRemoveDllDirectory(dc) == 0);
+    CHECK(pLdrRemoveDllDirectory(dc) == ST_INVALID);                                          /* removed already */
+    us(&d, L"relative\\dir");
+    CHECK(pLdrAddDllDirectory(&d, &dc) == ST_INVALID);
+    CHECK(pLdrAddDllDirectory(NULL, &dc) == ST_INVALID);
+    CHECK(pLdrSetDefaultDllDirectories(0x1000) == 0 && pLdrSetDefaultDllDirectories(0) == ST_INVALID && pLdrSetDefaultDllDirectories(0x100) == ST_INVALID);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetDefaultDllDirectories(0) && GetLastError() == ERROR_INVALID_PARAMETER);         /* bug: any value was accepted */
+    CHECK(!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) && SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+    us(&d, L"C:\\windows\\temp");
+    CHECK(pLdrSetDllDirectory(&d) == 0);
+    WCHAR gb[64]; USTR g = { 0, sizeof gb, gb };
+    CHECK(pLdrGetDllDirectory(&g) == 0 && g.Length == wcslen(L"C:\\windows\\temp") * 2 && !wcscmp(gb, L"C:\\windows\\temp"));
+    WCHAR tiny[4] = L"xyz"; USTR t = { 0, sizeof tiny, tiny };
+    CHECK(pLdrGetDllDirectory(&t) == (NTSTATUS)0xC0000023 && t.Length == (wcslen(L"C:\\windows\\temp") + 1) * 2 && tiny[0] == 0);
+    WCHAR kb[64]; CHECK(GetDllDirectoryW(64, kb) && !wcscmp(kb, L"C:\\windows\\temp"));
+    CHECK(pLdrSetDllDirectory(NULL) == 0 && pLdrGetDllDirectory(&g) == 0 && g.Length == 0 && gb[0] == 0);
+
+    /* relocation blocks */
+    BYTE page[64]; memset(page, 0, sizeof page);
+    *(DWORD *)(page + 4) = 0x10000000; *(ULONGLONG *)(page + 16) = 0x140000000ULL; *(USHORT *)(page + 32) = 0x1234; *(USHORT *)(page + 40) = 0x1000;
+    USHORT rel[] = { 0x0000, 0x3004, 0xA010, 0x2020, 0x1028, 0x0000 };
+    *(USHORT *)(page + 32) = 0x1234;
+    CHECK(pLdrProcessRelocationBlock(page, 5, rel, 0x00030005) == rel + 5);
+    CHECK(*(DWORD *)(page + 4) == 0x10030005 && *(ULONGLONG *)(page + 16) == 0x140030005ULL && *(USHORT *)(page + 32) == 0x1239 && *(USHORT *)(page + 40) == 0x1003);
+    USHORT adj[] = { 0x4030, 0x8000 };   /* HIGHADJ: high half at 0x30, low half 0x8000 in the next entry */
+    *(USHORT *)(page + 48) = 0x0001;
+    CHECK(pLdrProcessRelocationBlock(page, 2, adj, 0x00010000) == adj + 2 && *(USHORT *)(page + 48) == 0x0002);   /* 0x8000 + 0x10000, rounded */
+    USHORT badrel[] = { 0x3000, 0x7004 };
+    CHECK(pLdrProcessRelocationBlock(page, 2, badrel, 1) == NULL);                           /* unknown type */
+    CHECK(pLdrProcessRelocationBlock(page, 1, adj, 0) == NULL);                              /* HIGHADJ without its second half */
+    CHECK(pLdrProcessRelocationBlock(page, 0, rel, 5) == rel);
+
+    /* image file execution options */
+    HKEY k;
+    CHECK(RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\ttifeo.exe", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0);
+    DWORD dv = 0x77; RegSetValueExW(k, L"GlobalFlag", 0, REG_DWORD, (BYTE *)&dv, 4);
+    RegSetValueExW(k, L"HexString", 0, REG_SZ, (BYTE *)L"1f", 6);
+    RegSetValueExW(k, L"Debugger", 0, REG_SZ, (BYTE *)L"dbg.exe", 16);
+    RegCloseKey(k);
+    USTR img; us(&img, L"C:\\games\\ttifeo.exe");
+    ULONG v = 0, got = 0;
+    CHECK(pLdrQueryImageFileExecutionOptions(&img, L"GlobalFlag", REG_DWORD, &v, 4, &got) == 0 && v == 0x77 && got == 4);
+    CHECK(pLdrQueryImageFileExecutionOptions(&img, L"HexString", REG_DWORD, &v, 4, NULL) == 0 && v == 0x1f);
+    CHECK(pLdrQueryImageFileExecutionOptions(&img, L"GlobalFlag", REG_DWORD, &v, 2, &got) == ST_OVERFLOW && got == 4);
+    WCHAR dbg[32]; got = 0;
+    CHECK(pLdrQueryImageFileExecutionOptions(&img, L"Debugger", REG_SZ, dbg, sizeof dbg, &got) == 0 && got == 16 && !wcscmp(dbg, L"dbg.exe"));
+    CHECK(pLdrQueryImageFileExecutionOptions(&img, L"Debugger", REG_SZ, dbg, 4, &got) == ST_OVERFLOW && got == 16);
+    CHECK(pLdrQueryImageFileExecutionOptions(&img, L"Missing", REG_DWORD, &v, 4, NULL) == (NTSTATUS)0xC0000034);
+    us(&img, L"nosuch-ttifeo.exe");
+    CHECK(pLdrQueryImageFileExecutionOptions(&img, L"GlobalFlag", REG_DWORD, &v, 4, NULL) == (NTSTATUS)0xC0000034);
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\ttifeo.exe");
+}
+
 int main(void)
 {
     nt = GetModuleHandleA("ntdll.dll");
@@ -935,6 +1157,7 @@ int main(void)
     test_strings_ext();
     test_bitmap_runs();
     test_trees();
+    test_ldr();
 
     if (!fails) printf("RTL OK\n");
     return fails;

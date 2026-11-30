@@ -1073,6 +1073,7 @@ static void protect_sections(tt_module *m)
     }
 }
 
+static void notify_dll(tt_module *m, ULONG reason);
 tt_module *tt_load_library(const char *name, DWORD *err)
 {
     DWORD dummy; if (!err) err = &dummy;
@@ -1111,10 +1112,12 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             }
             protect_sections(m);
             if (!skip_imports) tls_register(m);   /* unresolved imports: no TLS callbacks either (LDR_DONT_RESOLVE_REFS) */
+            notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if ((builtin_group(lname) && ovr != 'n') || only_builtin) {
         m = builtin_module(lname);
         new_builtin = true;
+        if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
     } else {
         *err = ERROR_MOD_NOT_FOUND;
         TT_TRACE("module %s not found\n", name);
@@ -1559,6 +1562,36 @@ static void loader_mirror_leave(void)
 {
     if (!--loader_lock_mirror.RecursionCount) { loader_lock_mirror.OwningThread = NULL; loader_lock_mirror.LockCount = -1; }
 }
+/* LdrLockLoaderLock / LdrUnlockLoaderLock: the cookie is the owner's thread id (as Wine); flags 1
+ * (RAISE_ON_ERRORS) is accepted, 2 (TRY_ONLY) reports 1 entered / 2 busy */
+static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR *cookie)
+{
+    if (disp) *disp = 0;
+    if (cookie) *cookie = 0;
+    if (flags & ~3u) return (NTSTATUS)0xC00000EF;              /* STATUS_INVALID_PARAMETER_1 */
+    if (!disp && (flags & 2)) return (NTSTATUS)0xC00000F0;     /* _2 */
+    if (!cookie) return (NTSTATUS)0xC00000F1;                  /* _3 */
+    if (flags & 2) {
+        if (pthread_mutex_trylock(&tt_loader_lock)) { *disp = 2; return 0; }
+        *disp = 1;
+    } else {
+        pthread_mutex_lock(&tt_loader_lock);
+        if (disp) *disp = 1;
+    }
+    loader_mirror_enter();
+    *cookie = *(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));
+    return 0;
+}
+static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
+{
+    if (flags & ~1u) return (NTSTATUS)0xC00000EF;
+    if (!cookie) return 0;
+    if (cookie != *(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)) || loader_lock_mirror.OwningThread != (HANDLE)cookie)
+        return (NTSTATUS)0xC00000F0;   /* not this thread's (or not held) */
+    loader_mirror_leave();
+    pthread_mutex_unlock(&tt_loader_lock);
+    return 0;
+}
 void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + 0x110 /* PEB.LoaderLock */) = &loader_lock_mirror; }
 
 void tt_process_attach_all(void)
@@ -1712,6 +1745,43 @@ static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { (v
     if (name && (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */)) return load_datafile(name, flags);
     return tt_LoadLibraryA(name); }
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = tt_LoadLibraryExA(s, f, flags); free(s); return h; }
+/* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before
+ * DllMain) and unloaded (after DLL_PROCESS_DETACH, before the unmap), called with the loader lock
+ * held as on Windows. LDR_DLL_NOTIFICATION_DATA: { Flags, FullDllName, BaseDllName, DllBase, SizeOfImage }. */
+struct dll_notif { void (WINAPI *fn)(ULONG, const void *, void *); void *ctx; dll_notif *next; };
+static dll_notif *dll_notifs;   /* loader lock */
+struct LDR_DLL_NOTIFICATION_DATA_ { ULONG Flags; const UNICODE_STRING *FullDllName, *BaseDllName; void *DllBase; ULONG SizeOfImage; };
+static void notify_dll(tt_module *m, ULONG reason)
+{
+    if (!dll_notifs || !m->ldr) return;
+    LDR_DLL_NOTIFICATION_DATA_ d = { 0, &m->ldr->FullDllName, &m->ldr->BaseDllName, m->base, (ULONG)m->size };
+    std::vector<dll_notif> snap;   /* a callback may unregister itself or another */
+    for (dll_notif *n = dll_notifs; n; n = n->next) snap.push_back(*n);
+    for (dll_notif &n : snap) {
+        bool live = false;
+        for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
+        if (live) n.fn(reason, &d, n.ctx);
+    }
+}
+static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
+{
+    if (flags || !fn || !cookie) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    dll_notif *n = new dll_notif{ fn, ctx, NULL };
+    tt::ScopedLock l(tt_loader_lock);
+    dll_notif **pp = &dll_notifs;
+    while (*pp) pp = &(*pp)->next;
+    *pp = n;   /* in registration order */
+    *cookie = n;
+    return 0;
+}
+static WINAPI NTSTATUS tt_LdrUnregisterDllNotification(void *cookie)
+{
+    tt::ScopedLock l(tt_loader_lock);
+    for (dll_notif **pp = &dll_notifs; *pp; pp = &(*pp)->next)
+        if (*pp == cookie) { dll_notif *n = *pp; *pp = n->next; delete n; return 0; }
+    return (NTSTATUS)0xC0000135;   /* STATUS_DLL_NOT_FOUND */
+}
+
 /* the last reference is gone: DLL_PROCESS_DETACH (TLS callbacks, DllMain), then the module leaves the
  * lists, releases the DLLs it imports, gives back its TLS slot and is unmapped (loader lock held) */
 static void release_module(tt_module *m);
@@ -1724,6 +1794,7 @@ static void unload_module(tt_module *m)
         if (m->entry) ((dllmain_t)m->entry)(m->base, DLL_PROCESS_DETACH, NULL);
         loader_mirror_leave();
     }
+    notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
     module_unlink(m);
     modlist_synchronize();   /* no lookup can still see m */
     /* the struct goes now; the rest works on a copy. TITANIA_LOADER_POISON=1 (tests/unload.c)
@@ -2091,25 +2162,32 @@ static uint8_t *res_root(HMODULE h)
  * resource; otherwise ERROR_RESOURCE_LANG_NOT_FOUND. Language 0 (LANG_NEUTRAL/SUBLANG_NEUTRAL,
  * FindResource) takes neutral, then the user's language (en-US here), any English one, then the
  * first. */
-static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
+constexpr NTSTATUS RES_DATA_NOT_FOUND = (NTSTATUS)0xC0000089, RES_TYPE_NOT_FOUND = (NTSTATUS)0xC000008A,
+    RES_NAME_NOT_FOUND = (NTSTATUS)0xC000008B, RES_LANG_NOT_FOUND = (NTSTATUS)0xC0000204;
+/* levels as LdrFindResource(Directory)_U: 0 the root directory, 1 the type's directory, 2 the name's
+ * directory, 3 the language's data entry (dir: a directory wanted, so 3 is invalid) */
+static NTSTATUS res_locate(uint8_t *root, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
 {
-    uint8_t *root = res_root(h);
-    if (!root) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL; }
+    if (!root) return RES_DATA_NOT_FOUND;
+    if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    if (level == 0) { *out = root; return 0; }
     RES_ENTRY *e = res_find(root, (RES_DIR *)root, type);
-    if (!e || !(e->OffsetToData & 0x80000000)) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL; }
+    if (!e || !(e->OffsetToData & 0x80000000)) return RES_TYPE_NOT_FOUND;
+    if (level == 1) { *out = root + (e->OffsetToData & 0x7FFFFFFF); return 0; }
     e = res_find(root, (RES_DIR *)(root + (e->OffsetToData & 0x7FFFFFFF)), name);
-    if (!e || !(e->OffsetToData & 0x80000000)) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL; }
+    if (!e || !(e->OffsetToData & 0x80000000)) return RES_NAME_NOT_FOUND;
     RES_DIR *ld = (RES_DIR *)(root + (e->OffsetToData & 0x7FFFFFFF));
+    if (level == 2) { *out = ld; return 0; }
     int n = ld->NumberOfNamedEntries + ld->NumberOfIdEntries;
     RES_ENTRY *le = (RES_ENTRY *)(ld + 1);
-    if (!n) { tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL; }
+    if (!n) return RES_LANG_NOT_FOUND;
     auto find_lang = [&](auto pred) -> RES_ENTRY * { for (int i = 0; i < n; i++) if (!(le[i].Name & 0x80000000) && pred((WORD)le[i].Name)) return &le[i]; return nullptr; };
     RES_ENTRY *hit = nullptr;
     if (lang && (lang & 0x3FF) != 0 /* a specific language */) {
         hit = find_lang([&](WORD l) { return l == lang; });
         if (!hit) hit = find_lang([&](WORD l) { return (l & 0x3FF) == (lang & 0x3FF); });
         if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
-        if (!hit) { tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL; }
+        if (!hit) return RES_LANG_NOT_FOUND;
     } else {
         hit = find_lang([&](WORD l) { return l == lang; });
         if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
@@ -2117,7 +2195,42 @@ static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, W
         if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 9; });
         if (!hit) hit = &le[0];
     }
-    return root + hit->OffsetToData;
+    if (hit->OffsetToData & 0x80000000) return RES_DATA_NOT_FOUND;   /* a directory where data belongs */
+    *out = root + hit->OffsetToData;
+    return 0;
+}
+static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
+{
+    void *r = NULL;
+    switch (res_locate(res_root(h), type, name, lang, 3, false, &r)) {
+    case 0: return r;
+    case RES_NAME_NOT_FOUND: tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL;
+    case RES_LANG_NOT_FOUND: tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL;
+    case RES_DATA_NOT_FOUND: if (res_root(h)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; } [[fallthrough]];
+    default: tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL;
+    }
+}
+/* LDR_RESOURCE_INFO { Type, Name, Language } (ULONG_PTR, ULONG_PTR, ULONG). A NULL module has no
+ * resources here (Wine: STATUS_RESOURCE_DATA_NOT_FOUND). */
+struct LDR_RESOURCE_INFO_ { ULONG_PTR Type, Name; ULONG Language; };
+static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, bool dir, void **out)
+{
+    if (!out) return (NTSTATUS)0xC0000005;
+    if (!h) return RES_DATA_NOT_FOUND;
+    if (level && !info) return (NTSTATUS)0xC0000005;
+    return res_locate(res_root(h), level ? (LPCWSTR)info->Type : NULL, level > 1 ? (LPCWSTR)info->Name : NULL,
+                      level > 2 ? (WORD)info->Language : 0, level, dir, out);
+}
+static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry) { return ldr_find(h, info, level, false, entry); }
+static WINAPI NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
+static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, void **ptr, ULONG *size)
+{
+    if (!entry) return (NTSTATUS)0xC0000005;
+    uint8_t *base = h ? res_image(h) : NULL;
+    if (!base) return RES_DATA_NOT_FOUND;
+    if (ptr) *ptr = base + entry->OffsetToData;
+    if (size) *size = entry->Size;
+    return 0;
 }
 static WINAPI HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
 static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type)
@@ -2229,4 +2342,5 @@ TT_EXPORTS("kernel32", loader,
     TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA), TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW), TT_X(EnumResourceLanguagesExA),
     TT_X(SizeofResource), TT_X(FreeResource))
 
-TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll))
+TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll), TT_X(LdrFindResource_U), TT_X(LdrFindResourceDirectory_U), TT_X(LdrAccessResource),
+    TT_X(LdrRegisterDllNotification), TT_X(LdrUnregisterDllNotification), TT_X(LdrLockLoaderLock), TT_X(LdrUnlockLoaderLock), { "LdrResolveDelayLoadedAPI", (void *)tt_ResolveDelayLoadedAPI })
