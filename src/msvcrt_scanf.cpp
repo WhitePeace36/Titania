@@ -19,6 +19,7 @@ namespace {
 
 constexpr int EOF_ = -1;
 constexpr uint64_t SCANF_SECURECRT = 1, SCANF_LEGACY_WIDE = 2;
+constexpr uint64_t SCANF_MSVCRT = 1ull << 40;   /* Titania's: msvcrt.dll's own exports (hh is int, %p takes no 0x) */
 
 template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
 
@@ -31,7 +32,8 @@ struct args_cursor {
 /* input sources: a counted string, or a CRT stream (fgetc/ungetc) */
 template <class C> struct str_src {
     const C *s; size_t n, pos = 0;
-    int get() { if (pos >= n || !s[pos]) { pos++; return EOF_; } return (int)(unsigned)(typename std::make_unsigned<C>::type)s[pos++]; }
+    /* the end stays the end (bug: after the terminator had been read once, the next read went past it) */
+    int get() { if (pos >= n) { pos++; return EOF_; } if (!s[pos]) { n = pos; pos++; return EOF_; } return (int)(unsigned)(typename std::make_unsigned<C>::type)s[pos++]; }
     void unget(int c) { pos--; (void)c; }
 };
 struct file_src {
@@ -65,7 +67,9 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
 {
     int assigned = 0, conversions = 0;
     bool secure = opt & SCANF_SECURECRT, legacy = !wide_fn || (opt & SCANF_LEGACY_WIDE);
-    auto at_eof_failure = [&]() { return conversions == 0 && assigned == 0 ? EOF_ : assigned; };
+    /* msvcrt.dll's swscanf: input that held only whitespace is 0, not WEOF */
+    auto at_eof_failure = [&]() { return conversions == 0 && assigned == 0 ? ((opt & SCANF_MSVCRT) && wide_fn && in.pos > 1 ? 0 : EOF_) : assigned; };
+    auto uch = [](C ch) { return (int)(unsigned)(typename std::make_unsigned<C>::type)ch; };   /* bug: format bytes >= 0x80 were negative */
     for (const C *f = fmt; *f; f++) {
         if (is_space(*f)) {                                  /* whitespace matches any amount */
             int c; while ((c = in.get()) != EOF_ && is_space(c)) {}
@@ -75,7 +79,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
         if (*f != '%') {
             int c = in.get();
             if (c == EOF_) return at_eof_failure();
-            if (c != (int)(unsigned)*f) { in.unget(c); return assigned; }
+            if (c != uch(*f)) { in.unget(c); return assigned; }
             continue;
         }
         f++;
@@ -88,12 +92,13 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
         bool suppress = false;
         if (*f == '*') { suppress = true; f++; }
         size_t width = 0;
-        while (*f >= '0' && *f <= '9') width = width * 10 + (size_t)(*f++ - '0');
-        /* size prefix */
+        /* width digits and size prefixes in any order, as Microsoft's parser takes them ("%h02d" and
+         * "%2h0d" are widths 2 and 20; bug: only width-then-size was understood) */
         int size = 0;                                      /* 0 int, 1 short, 2 char, 3 long(32), 4 64-bit, 5 ptr-size, 6 long double */
         int text_w = 0;                                    /* 0: by specifier, 1: narrow, 2: wide */
         for (;;) {
-            if (*f == 'h') { f++; if (*f == 'h') { size = 2; f++; } else { size = 1; text_w = 1; } }
+            if (*f >= '0' && *f <= '9') { width = width * 10 + (size_t)(*f++ - '0'); continue; }
+            if (*f == 'h') { f++; if (*f == 'h') { size = (opt & SCANF_MSVCRT) ? 0 : 2; f++; } else { size = 1; text_w = 1; } }
             else if (*f == 'l') { f++; if (*f == 'l') { size = 4; f++; } else { size = 3; text_w = 2; } }
             else if (*f == 'L') { size = 6; f++; }
             else if (*f == 'w') { text_w = 2; f++; }
@@ -105,7 +110,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
             }
             else break;
         }
-        int type = *f;
+        int type = uch(*f);
         if (!type) break;
         if (type == 'n') {
             if (!suppress) { int *p = (int *)ap.ptr(); *p = (int)in.pos; }
@@ -123,8 +128,8 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
                 if (*f == '^') { set.neg = true; f++; }
                 if (*f == ']') { set.ranges += u']'; set.ranges += u']'; f++; }
                 while (*f && *f != ']') {
-                    int lo = (int)(unsigned)*f;
-                    if (f[1] == '-' && f[2] && f[2] != ']') { int hi = (int)(unsigned)f[2]; if (hi < lo) { int t = lo; lo = hi; hi = t; } set.ranges += (char16_t)lo; set.ranges += (char16_t)hi; f += 3; }
+                    int lo = uch(*f);
+                    if (f[1] == '-' && f[2] && f[2] != ']') { int hi = uch(f[2]); if (hi < lo) { int t = lo; lo = hi; hi = t; } set.ranges += (char16_t)lo; set.ranges += (char16_t)hi; f += 3; }
                     else { set.ranges += (char16_t)lo; set.ranges += (char16_t)lo; f++; }
                 }
                 if (!*f) return assigned;
@@ -152,7 +157,13 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
             if (sizeof(C) == 1) { ntok.assign(token.begin(), token.end()); if (wide_store) wtok = to_wide(ntok); }
             else { wtok = token; if (!wide_store) ntok = to_narrow(token); }
             size_t len = wide_store ? wtok.size() : ntok.size(), need = len + (is_c ? 0 : 1);
-            if (need > cap) { if (cap) { if (wide_store) *(WCHAR *)dst = 0; else *(char *)dst = 0; } return assigned; }
+            if (need > cap) {   /* too small: what fits is written, then the first character cleared (as Windows leaves it) */
+                if (cap) {
+                    size_t k = len < cap ? len : cap;
+                    if (wide_store) { memcpy(dst, wtok.data(), k * 2); *(WCHAR *)dst = 0; } else { memcpy(dst, ntok.data(), k); *(char *)dst = 0; }
+                }
+                return assigned;
+            }
             if (wide_store) { memcpy(dst, wtok.data(), len * 2); if (!is_c) ((WCHAR *)dst)[len] = 0; }
             else { memcpy(dst, ntok.data(), len); if (!is_c) ((char *)dst)[len] = 0; }
             assigned++;
@@ -172,13 +183,12 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
             if (c == '0' && num.size() < width) { take(c); if ((c == 'x' || c == 'X') && num.size() < width) { take(c); hexf = 1; } }
             bool digits = num.size() && num.back() == '0';
             auto isd = [&](int ch) { return hexf ? digit_val(ch) < 16 : (ch >= '0' && ch <= '9'); };
-            if ((c | 0x20) == 'i' || (c | 0x20) == 'n') {        /* inf, infinity, nan */
-                const char *words[] = { "infinity", "inf", "nan" };
-                std::string w;
-                while (c != EOF_ && isalpha(c) && w.size() < 8 && num.size() < width) { w += (char)(c | 0x20); take(c); }
-                bool ok = false;
-                for (const char *x : words) if (w == x) ok = true;
-                if (!ok) { done(); return assigned; }
+            if ((c | 0x20) == 'i' || (c | 0x20) == 'n') {        /* "inf", "infinity", "nan": the longest complete one */
+                const char *word = (c | 0x20) == 'i' ? "infinity" : "nan";
+                size_t k = 0;
+                while (word[k] && c != EOF_ && (c | 0x20) == word[k] && num.size() < width) { take(c); k++; }
+                bool ok = word[k] == 0 || (word[0] == 'i' && k == 3);   /* stopped right after "inf" */
+                if (!ok) { if (c == EOF_) return at_eof_failure(); done(); return assigned; }
             } else {
                 while (c != EOF_ && isd(c)) { digits = true; take(c); }
                 if (c == '.') { take(c); while (c != EOF_ && isd(c)) { digits = true; take(c); } }
@@ -186,7 +196,10 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
                 if ((!hexf && (c == 'e' || c == 'E')) || (hexf && (c == 'p' || c == 'P'))) {
                     take(c);
                     if (c == '+' || c == '-') take(c);
-                    while (c != EOF_ && c >= '0' && c <= '9') take(c);
+                    bool expdigits = false;
+                    while (c != EOF_ && c >= '0' && c <= '9') { take(c); expdigits = true; }
+                    /* "1e" and "1e+" are no number: the characters are consumed (bug: read as 1) */
+                    if (!expdigits) { if (c == EOF_) return at_eof_failure(); done(); return assigned; }
                 }
             }
             done();
@@ -198,11 +211,16 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
             assigned++;
             continue;
         }
+        if (type == 'P' && (opt & SCANF_MSVCRT)) type = 'p';
         int base = type == 'd' || type == 'u' ? 10 : type == 'o' ? 8 : type == 'x' || type == 'X' || type == 'p' ? 16 : type == 'i' ? 0 : -1;
-        if (base < 0) return assigned;                      /* unknown conversion */
+        if (base < 0) {
+            /* msvcrt.dll: '%' and any other character matches that character; the UCRT stops there */
+            if (!(opt & SCANF_MSVCRT) || c != type) { in.unget(c); return assigned; }
+            continue;
+        }
         bool neg = false;
         if (c == '+' || c == '-') { neg = c == '-'; take(c); }
-        if ((base == 0 || base == 16) && c == '0' && num.size() < width) {
+        if ((base == 0 || (base == 16 && !(type == 'p' && (opt & SCANF_MSVCRT)))) && c == '0' && num.size() < width) {
             take(c);
             if ((c == 'x' || c == 'X') && num.size() < width) { take(c); base = 16; }
             else if (base == 0) base = 8;
@@ -253,25 +271,25 @@ static CDECL int tt___stdio_common_vfwscanf(uint64_t opt, void *f, const WCHAR *
 /* ---- msvcrt entry points (legacy wide specifiers) ---- */
 #define VARIADIC(name, C, wide, opt, srcparams, call) \
     static CDECL int tt_##name srcparams { tt_va_list ap; tt_va_start(ap, fmt); int r = call; tt_va_end(ap); return r; }
-VARIADIC(sscanf, char, false, 0, (const char *s, const char *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, false, 0))
-VARIADIC(sscanf_s, char, false, 1, (const char *s, const char *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_SECURECRT))
-VARIADIC(swscanf, WCHAR, true, 2, (const WCHAR *s, const WCHAR *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE))
-VARIADIC(swscanf_s, WCHAR, true, 3, (const WCHAR *s, const WCHAR *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_SECURECRT))
-static CDECL int tt__sscanf_l(const char *s, const char *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, false, 0); tt_va_end(ap); return r; }
-static CDECL int tt__swscanf_l(const WCHAR *s, const WCHAR *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE); tt_va_end(ap); return r; }
-static CDECL int tt__sscanf_s_l(const char *s, const char *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_SECURECRT); tt_va_end(ap); return r; }
-static CDECL int tt__snscanf(const char *s, size_t n, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, false, 0); tt_va_end(ap); return r; }
-static CDECL int tt__snwscanf(const WCHAR *s, size_t n, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE); tt_va_end(ap); return r; }
-static CDECL int tt__snscanf_s(const char *s, size_t n, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, false, SCANF_SECURECRT); tt_va_end(ap); return r; }
-static CDECL int tt_vsscanf(const char *s, const char *fmt, const void *va) { return scan_string(s, (size_t)-1, fmt, va, false, 0); }
-static CDECL int tt_vswscanf(const WCHAR *s, const WCHAR *fmt, const void *va) { return scan_string(s, (size_t)-1, fmt, va, true, SCANF_LEGACY_WIDE); }
-static CDECL int tt_fscanf(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(0, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+VARIADIC(sscanf, char, false, 0, (const char *s, const char *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_MSVCRT))
+VARIADIC(sscanf_s, char, false, 1, (const char *s, const char *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_SECURECRT | SCANF_MSVCRT))
+VARIADIC(swscanf, WCHAR, true, 2, (const WCHAR *s, const WCHAR *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_MSVCRT))
+VARIADIC(swscanf_s, WCHAR, true, 3, (const WCHAR *s, const WCHAR *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT))
+static CDECL int tt__sscanf_l(const char *s, const char *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_MSVCRT); tt_va_end(ap); return r; }
+static CDECL int tt__swscanf_l(const WCHAR *s, const WCHAR *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_MSVCRT); tt_va_end(ap); return r; }
+static CDECL int tt__sscanf_s_l(const char *s, const char *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_SECURECRT | SCANF_MSVCRT); tt_va_end(ap); return r; }
+static CDECL int tt__snscanf(const char *s, size_t n, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, false, SCANF_MSVCRT); tt_va_end(ap); return r; }
+static CDECL int tt__snwscanf(const WCHAR *s, size_t n, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_MSVCRT); tt_va_end(ap); return r; }
+static CDECL int tt__snscanf_s(const char *s, size_t n, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, n, fmt, (const void *)ap, false, SCANF_SECURECRT | SCANF_MSVCRT); tt_va_end(ap); return r; }
+static CDECL int tt_vsscanf(const char *s, const char *fmt, const void *va) { return scan_string(s, (size_t)-1, fmt, va, false, SCANF_MSVCRT); }
+static CDECL int tt_vswscanf(const WCHAR *s, const WCHAR *fmt, const void *va) { return scan_string(s, (size_t)-1, fmt, va, true, SCANF_LEGACY_WIDE | SCANF_MSVCRT); }
+static CDECL int tt_fscanf(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
 static CDECL int tt_fscanf_s(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_fwscanf(void *f, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(0, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_fwscanf(void *f, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
 static CDECL int tt_vfscanf(void *f, const char *fmt, const void *va) { return tt___stdio_common_vfscanf(0, f, fmt, nullptr, va); }
 static void *crt_stdin() { return crt<void *(CDECL *)(unsigned)>("__acrt_iob_func")(0); }
-static CDECL int tt_scanf(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(0, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_wscanf(const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(0, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_scanf(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL int tt_wscanf(const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
 
 TT_EXPORTS("msvcrt", msvcrt_scanf,
     TT_X(__stdio_common_vsscanf), TT_X(__stdio_common_vswscanf), TT_X(__stdio_common_vfscanf), TT_X(__stdio_common_vfwscanf),

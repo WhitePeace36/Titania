@@ -415,6 +415,40 @@ static void test_fenv(void)
 #endif
 }
 
+/* ---- scanf (Wine's msvcrt/ucrtbase scanf tests, run on Windows) ---- */
+typedef int (__cdecl *sscanf_fn)(const char *, const char *, ...);
+static int __cdecl ucrt_ss(const char *s, const char *f, ...)
+{
+    va_list a; va_start(a, f); int r = __stdio_common_vsscanf(0, s, (size_t)-1, f, NULL, a); va_end(a); return r;
+}
+static void test_scanf(void)
+{
+    sscanf_fn ms = (sscanf_fn)crt("sscanf"), ms_s = (sscanf_fn)crt("sscanf_s");
+    char b1[16] = "", b2[16] = "b"; int r = 0; void *p = (void *)1; double d = 0; char c;
+    /* bug: after the end of the input the next conversion read past the terminator */
+    CHECK(ms("a", "%s%s", b1, b2) == 1 && !strcmp(b1, "a") && b2[0] == 'b');
+    CHECK(ucrt_ss("a", "%s%s", b1, b2) == 1);
+    /* bug: widths and sizes in any order; msvcrt.dll's hh is int */
+    r = 0xdeadbeef; CHECK(ms("12345678", "%h02d", &r) == 1 && r == (int)0xdead000c);
+    r = 0xdeadbeef; CHECK(ms("12345678", "%2h0d", &r) == 1 && r == (int)0xdead614e);
+    r = 0xdeadbeef; CHECK(ms("12345678", "%hhd", &r) == 1 && r == 12345678);
+    /* bug: msvcrt.dll: %P is %p, %p takes no 0x, '%' and any character match it; the UCRT refuses those */
+    CHECK(ms("0x46F173", "%p", &p) == 1 && p == NULL);
+    CHECK(ms("1234", "%P", &p) == 1 && p == (void *)0x1234);
+    CHECK(ucrt_ss("1234", "%P", &p) == 0);
+    CHECK(ms("\"%12@", "%\"%%%d%@", &r) == 1 && r == 12);
+    CHECK(ucrt_ss("\"%12@", "%\"%%%d%@", &r) == 0);
+    CHECK(ms("\x81\x82test", "\x81%\x82%s", b1) == 1 && !strcmp(b1, "test"));   /* bytes >= 0x80 in the format */
+    CHECK(ucrt_ss("123", "%[\x01-\xff]", b1) == 1 && !strcmp(b1, "123"));
+    /* bug: incomplete numbers ("1e", "infi") were read as numbers */
+    CHECK(ucrt_ss("a0e", "%c%lf", &c, &d) == 1);
+    CHECK(ucrt_ss("1e", "%lf", &d) == -1 && ucrt_ss("1e+", "%lf", &d) == -1 && ucrt_ss("infi", "%lf", &d) == -1);
+    CHECK(ucrt_ss("infa", "%lf", &d) == 1 && isinf(d) && ucrt_ss("infinity", "%lf", &d) == 1 && isinf(d));
+    /* bug: a too-small sscanf_s buffer keeps what fit behind an emptied first character */
+    char buf[4] = "aaa";
+    CHECK(ms_s("123", "%3c", buf, 2) == 0 && buf[0] == 0 && buf[1] == '2' && buf[2] == 'a');
+}
+
 /* ---- paths and the environment: _makepath(_s), _searchenv(_s), _fullpath ---- */
 static void test_paths(void)
 {
@@ -493,6 +527,7 @@ int main(void)
     test_time();
     test_printf();
     test_fenv();
+    test_scanf();
     test_stat();
     test_paths();
     test_misc();
