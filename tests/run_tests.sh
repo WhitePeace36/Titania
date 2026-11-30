@@ -76,6 +76,8 @@ run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRIC
 [ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES: names with .dll, any case, trailing *" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 "TITANIA_DLLOVERRIDES=d3d11=n;MSVCP140*.DLL,vcruntime140=B" ../titania msvcp_native/msvcp_native.exe builtin
 run "TITANIA_DLLOVERRIDES=...=n: no builtin fallback" "FAILED 126" env TITANIA_DLLOVERRIDES=d3dcompiler_47=n ../titania dllpath.exe d3dcompiler_47.dll
 run "TITANIA_DLLOVERRIDES does not affect system DLLs" "LOADED" env TITANIA_DLLOVERRIDES=kernel32=n ../titania dllpath.exe kernel32.dll
+# the fake D-Bus/sysfs services below say when they are ready (FAKE ... READY in their log): a fixed sleep
+# was too short on a loaded machine (filedlg: the portal was not on the bus yet, ~15 checks failed)
 # Microsoft's VC++ redistributable: the download/verify/cache/install logic on signed fixtures, then the real
 # installers (cached in ~/.cache/titania/redist) and MSVC-ABI C++ on Microsoft's msvcp140/vcruntime140
 if [ "$B" = build ]; then
@@ -126,13 +128,13 @@ if command -v script >/dev/null 2>&1; then
         sh -c '(sleep 1; printf "aB\033[A\033[15~\r"; sleep 20) | script -qefc "env TITANIA_STRICT=1 ../titania console.exe tty" /dev/null'
 else skip "console on a pseudo-terminal" "script(1) not installed"; fi
 if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
-    run "filedlg (portal file dialogs: GetOpenFileName/GetSaveFileName, SHBrowseForFolder, IFileOpenDialog/IFileSaveDialog, PIDLs, shell items)" "FILEDLG OK" dbus-run-session -- sh -c "python3 -I ../../tests/fake_portal.py 60 >../fake-portal.log 2>&1 & P=\$!; sleep 1; TITANIA_STRICT=1 ../titania filedlg.exe; R=\$?; kill \$P; exit \$R"
+    run "filedlg (portal file dialogs: GetOpenFileName/GetSaveFileName, SHBrowseForFolder, IFileOpenDialog/IFileSaveDialog, PIDLs, shell items)" "FILEDLG OK" dbus-run-session -- sh -c ": >../fake-portal.log; python3 -I ../../tests/fake_portal.py 60 >../fake-portal.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE PORTAL READY' ../fake-portal.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania filedlg.exe; R=\$?; kill \$P; exit \$R"
 else skip "filedlg" "dbus-run-session or python3-dbus/gi missing"; fi
 CREDP=$PWD/$B/cred-prefix; rm -rf "$CREDP"; mkdir -p "$CREDP"
 run "credman without a Secret Service (encrypted 0600 file store in the prefix, cross-process)" "CREDFILE OK" sh -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe && [ \"\$(stat -c %a '$CREDP/credentials.dat')\" = 600 ] && ! grep -qaP 'k\\x00e\\x00p\\x00t' '$CREDP/credentials.dat' && echo CREDFILE OK"
 if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null && { if [ "$B" = build32 ]; then ls /usr/lib32/libsecret-1.so.0 /usr/lib/i386-linux-gnu/libsecret-1.so.0; else ls /usr/lib/libsecret-1.so.0 /usr/lib64/libsecret-1.so.0 /usr/lib/x86_64-linux-gnu/libsecret-1.so.0; fi; } 2>/dev/null | grep -q .; then
     rm -rf "$CREDP"; mkdir -p "$CREDP"
-    run "credman on a Secret Service (libsecret, private fake service, nothing in the prefix)" "CREDSS OK" dbus-run-session -- sh -c "python3 -I ../../tests/fake_secrets.py 60 >../fake-secrets.log 2>&1 & P=\$!; sleep 1; TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe; R=\$?; kill \$P; [ \$R = 0 ] && grep -q 'CreateItem Titania: titania/kept' ../fake-secrets.log && [ ! -e '$CREDP/credentials.dat' ] && echo CREDSS OK"
+    run "credman on a Secret Service (libsecret, private fake service, nothing in the prefix)" "CREDSS OK" dbus-run-session -- sh -c ": >../fake-secrets.log; python3 -I ../../tests/fake_secrets.py 60 >../fake-secrets.log 2>&1 & P=\$!; i=0; until grep -q '^READY' ../fake-secrets.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe; R=\$?; kill \$P; [ \$R = 0 ] && grep -q 'CreateItem Titania: titania/kept' ../fake-secrets.log && [ ! -e '$CREDP/credentials.dat' ] && echo CREDSS OK"
 else skip "credman on a Secret Service" "dbus-run-session, python3-dbus/gi or libsecret missing"; fi
 run "filedlg without a portal (dialogs fail cleanly)" "FILEDLG NOPORTAL OK" env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania filedlg.exe noportal
 run "marshal (CoMarshalInterface, free-threaded marshaller, BSTR/VARIANT/SAFEARRAY/handle wire formats, proxy/stub DLLs)" "MARSHAL OK" env TITANIA_STRICT=1 ../titania marshal.exe
@@ -280,7 +282,7 @@ JOYDIR=$(mktemp -d)
 run "dinput (DirectInput 8/7: keyboard and mouse via SendInput, a synthetic flight stick, force feedback)" "DINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR & TITANIA_STRICT=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe; wait"
 rm -rf "$JOYDIR"
 HIDDIR=$(mktemp -d)
-run "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug notifications)" "HID OK" sh -c "python3 -I ../../tests/fake_hid.py $HIDDIR 60 >../fake-hid.log 2>&1 & sleep 0.3; TITANIA_STRICT=1 TITANIA_HID_ROOT=$HIDDIR ../titania hid.exe; wait"
+run "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug notifications)" "HID OK" sh -c ": >../fake-hid.log; python3 -I ../../tests/fake_hid.py $HIDDIR 60 >../fake-hid.log 2>&1 & i=0; until grep -q 'FAKE HID READY' ../fake-hid.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_HID_ROOT=$HIDDIR ../titania hid.exe; wait"
 rm -rf "$HIDDIR"
 DRMDIR=$(mktemp -d)
 run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" sh -c "python3 -I ../../tests/fake_drm.py $DRMDIR >/dev/null && env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_DRM_ROOT=$DRMDIR ../titania display.exe"
