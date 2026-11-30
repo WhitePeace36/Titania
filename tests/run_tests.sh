@@ -126,7 +126,7 @@ run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "
 run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop)" "DWRITE OK" env TITANIA_STRICT=1 ../titania dwrite.exe
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
 run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards, label editing, insert marks, SysLink, DPA/DSA)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
-run "user32 resources, menus, accelerators, clipboard" "USER32EXT OK" ../titania user32ext.exe
+run "user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMessageCallback across threads" "USER32EXT OK" ../titania user32ext.exe
 run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, DDE lParams, ...)" "ANSICOMPAT OK" ../titania ansicompat.exe
 run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 ../titania opengl.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs)" "GDI OK" ../titania gdi.exe
@@ -427,7 +427,7 @@ run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallb
 run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
 run "repaint (invalidation of children, hidden pages, WM_SETREDRAW, keys to the focus window)" "REPAINT OK" env -u WAYLAND_DISPLAY TITANIA_TEST_HOOKS=1 ../titania repaint.exe
 # keyboard layouts on a German xkb keymap from the environment (no compositor)
-run "keyboard (German layout from XKB_DEFAULT_LAYOUT: HKL/KLID, MapVirtualKey, VkKeyScan, ToUnicode/ToAscii with AltGr and dead keys, AltGr as Ctrl+Alt messages, Load/ActivateKeyboardLayout)" "KEYBOARD OK" \
+run "keyboard (German layout from XKB_DEFAULT_LAYOUT: HKL/KLID, MapVirtualKey, VkKeyScan, ToUnicode/ToAscii with AltGr and dead keys, AltGr as Ctrl+Alt messages, Load/ActivateKeyboardLayout, GetKeyNameText)" "KEYBOARD OK" \
     env -u WAYLAND_DISPLAY -u XKB_DEFAULT_RULES -u XKB_DEFAULT_MODEL -u XKB_DEFAULT_VARIANT -u XKB_DEFAULT_OPTIONS XKB_DEFAULT_LAYOUT=de TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
 run "imgcache (PE images mapped from the image cache: contents, relocation, copy-on-write, protections, invalidation)" "IMGCACHE OK" env TITANIA_STRICT=1 XDG_CACHE_HOME=$PWD/$B/test-cache ../titania imgcache.exe
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe

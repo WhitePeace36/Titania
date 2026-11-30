@@ -125,7 +125,13 @@ static void OffsetRect_(RECT *r, int dx, int dy);
 
 #define QMAX 4096
 typedef struct tt_timer { HWND hwnd; UINT_PTR id; UINT ms; uint64_t due; void *proc; struct tt_timer *next; } tt_timer;
-typedef struct tt_sent { HWND hwnd; UINT msg; WPARAM w; LPARAM l; LRESULT result; volatile int done; tt_thread *sender; struct tt_sent *next; } tt_sent;
+/* a message sent to another thread's window. kind: SENT_WAIT (SendMessage: the sender waits for done),
+ * SENT_NOTIFY (SendNotifyMessage: nobody waits), SENT_CALLBACK (SendMessageCallback: the result goes
+ * back to the sender as a SENT_REPLY, whose callback runs when the sender next retrieves messages) */
+enum { SENT_WAIT, SENT_NOTIFY, SENT_CALLBACK, SENT_REPLY };
+typedef void (WINAPI *SENDASYNCPROC_)(HWND, UINT, ULONG_PTR, LRESULT);
+typedef struct tt_sent { HWND hwnd; UINT msg; WPARAM w; LPARAM l; LRESULT result; volatile int done; tt_thread *sender; struct tt_sent *next;
+                         int kind; SENDASYNCPROC_ cb; ULONG_PTR cb_data; } tt_sent;
 struct tt_msgq {
     pthread_mutex_t lock;
     MSG ring[QMAX];
@@ -218,6 +224,19 @@ static LRESULT call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
     return w->proc(w->hwnd, m, wp, lp);
 }
 
+/* sent messages are handled in the order they were sent (bug: the list was a stack, so two
+ * SendNotifyMessage calls arrived reversed) */
+static void queue_sent(tt_thread *t, tt_sent *s)
+{
+    struct tt_msgq *q = queue_of(t);
+    s->next = NULL;
+    pthread_mutex_lock(&q->lock);
+    tt_sent **p = &q->sent;
+    while (*p) p = &(*p)->next;
+    *p = s;
+    pthread_mutex_unlock(&q->lock);
+    tt_thread_wake(t);
+}
 static LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     tt_window *w = tt_window_get(h);
@@ -226,10 +245,8 @@ static LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (w->thread == me) return call_wndproc(w, m, wp, lp);
     /* cross-thread: queue to the owner and wait (processing our own sent messages meanwhile) */
     tt_sent *s = ((tt_sent*)calloc(1, sizeof *s));
-    s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me;
-    struct tt_msgq *q = queue_of(w->thread);
-    pthread_mutex_lock(&q->lock); s->next = q->sent; q->sent = s; pthread_mutex_unlock(&q->lock);
-    tt_thread_wake(w->thread);
+    s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT;
+    queue_sent(w->thread, s);
     while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) break;
@@ -251,7 +268,10 @@ static void process_sent(struct tt_msgq *q)
         if (s) q->sent = s->next;
         pthread_mutex_unlock(&q->lock);
         if (!s) return;
+        if (s->kind == SENT_REPLY) { s->cb(s->hwnd, s->msg, s->cb_data, s->result); free(s); continue; }
         s->result = call_wndproc(tt_window_get(s->hwnd), s->msg, s->w, s->l);
+        if (s->kind == SENT_NOTIFY) { free(s); continue; }
+        if (s->kind == SENT_CALLBACK) { s->kind = SENT_REPLY; queue_sent(s->sender, s); continue; }
         __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
         tt_thread_wake(s->sender);
     }
@@ -1657,13 +1677,49 @@ static WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l)
     return send_message(h, m, w, l);
 }
 static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { (void)f; (void)t; LRESULT x = send_message(h, m, w, l); if (r) *r = (DWORD_PTR)x; return 1; }
-static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l)
+/* messages below WM_USER whose parameters point at memory: the asynchronous senders refuse them for
+ * other threads (ERROR_MESSAGE_SYNC_ONLY), as the pointed-at data would be gone */
+static bool pointer_message(UINT m)
 {
-    if ((uintptr_t)h == 0xFFFF) return TRUE;   /* HWND_BROADCAST: not delivered */
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
-    send_message(h, m, w, l);
+    switch (m) {
+    case 0x0001: case 0x000C: case 0x000D: case 0x0024: case 0x002B: case 0x002C: case 0x002D: case 0x0039: case 0x0046:
+    case 0x0047: case 0x004A: case 0x004E: case 0x0053: case 0x007C: case 0x007D: case 0x0081: case 0x0083: case 0x0210:
+        return true;   /* CREATE, SETTEXT, GETTEXT, GETMINMAXINFO, DRAW/MEASURE/DELETE/COMPAREITEM, WINDOWPOSCHANGING/ED,
+                        * COPYDATA, NOTIFY, HELP, STYLECHANGING/ED, NCCREATE, NCCALCSIZE, PARENTNOTIFY */
+    }
+    return false;
+}
+/* SendNotifyMessage / SendMessageCallback: the own thread's window runs the message at once; another
+ * thread's gets it as a sent message without the sender waiting */
+static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind)
+{
+    if ((uintptr_t)h == 0xFFFF) {                   /* HWND_BROADCAST: every top-level window */
+        for (int i = 1; i < MAX_WINDOWS; i++) {
+            tt_window *t = windows[i];
+            if (t && !t->destroyed && !(t->style & WS_CHILD)) send_async(t->hwnd, m, w, l, cb, data, kind);
+        }
+        return TRUE;
+    }
+    tt_window *win = tt_window_get(h);
+    if (!win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
+    tt_thread *me = tt_ensure_thread();
+    if (win->thread == me) {
+        LRESULT r = call_wndproc(win, m, w, l);
+        if (cb) cb(h, m, data, r);
+        return TRUE;
+    }
+    if (pointer_message(m)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+    s->hwnd = h; s->msg = m; s->w = w; s->l = l; s->sender = me; s->kind = kind; s->cb = cb; s->cb_data = data;
+    queue_sent(win->thread, s);
     return TRUE;
 }
+static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY); }
+static WINAPI BOOL tt_SendMessageCallbackW(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data)
+{
+    return send_async(h, m, w, l, cb, data, cb ? SENT_CALLBACK : SENT_NOTIFY);
+}
+static WINAPI BOOL tt_SendMessageCallbackA(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data) { return tt_SendMessageCallbackW(h, m, w, l, cb, data); }
 static WINAPI BOOL tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
@@ -2571,14 +2627,67 @@ static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
     }
     return r;
 }
+/* GetKeyNameText: the names Windows' keyboard layouts give the keys without a character (by scan
+ * code, extended keys separately), in the layout's language (English; German for de layouts); keys
+ * that type a character are named by it, upper case. lParam bit 24: extended, bit 25: "don't care"
+ * about left/right (Right Shift reads Shift). */
+namespace {
+struct key_name { BYTE scan; const char *en, *de; };
+const key_name key_names[] = {
+    { 0x01, "Esc", "Esc" }, { 0x0E, "Backspace", "R\xC3\xBC" "cktaste" }, { 0x0F, "Tab", "Tabulator" }, { 0x1C, "Enter", "Eingabe" },
+    { 0x1D, "Ctrl", "Strg" }, { 0x2A, "Shift", "Umschalt" }, { 0x36, "Right Shift", "Umschalt rechts" }, { 0x37, "Num *", "* (Zehnertastatur)" },
+    { 0x38, "Alt", "Alt" }, { 0x39, "Space", "Leer" }, { 0x3A, "Caps Lock", "Feststell" }, { 0x3B, "F1", "F1" }, { 0x3C, "F2", "F2" },
+    { 0x3D, "F3", "F3" }, { 0x3E, "F4", "F4" }, { 0x3F, "F5", "F5" }, { 0x40, "F6", "F6" }, { 0x41, "F7", "F7" }, { 0x42, "F8", "F8" },
+    { 0x43, "F9", "F9" }, { 0x44, "F10", "F10" }, { 0x45, "Pause", "Pause" }, { 0x46, "Scroll Lock", "Rollen" },
+    { 0x47, "Num 7", "7 (Zehnertastatur)" }, { 0x48, "Num 8", "8 (Zehnertastatur)" }, { 0x49, "Num 9", "9 (Zehnertastatur)" },
+    { 0x4A, "Num -", "- (Zehnertastatur)" }, { 0x4B, "Num 4", "4 (Zehnertastatur)" }, { 0x4C, "Num 5", "5 (Zehnertastatur)" },
+    { 0x4D, "Num 6", "6 (Zehnertastatur)" }, { 0x4E, "Num +", "+ (Zehnertastatur)" }, { 0x4F, "Num 1", "1 (Zehnertastatur)" },
+    { 0x50, "Num 2", "2 (Zehnertastatur)" }, { 0x51, "Num 3", "3 (Zehnertastatur)" }, { 0x52, "Num 0", "0 (Zehnertastatur)" },
+    { 0x53, "Num Del", "Komma (Zehnertastatur)" }, { 0x54, "Sys Req", "S-Abf" }, { 0x57, "F11", "F11" }, { 0x58, "F12", "F12" },
+    { 0x64, "F13", "F13" }, { 0x65, "F14", "F14" }, { 0x66, "F15", "F15" }, { 0x67, "F16", "F16" }, { 0x68, "F17", "F17" },
+    { 0x69, "F18", "F18" }, { 0x6A, "F19", "F19" }, { 0x6B, "F20", "F20" }, { 0x6C, "F21", "F21" }, { 0x6D, "F22", "F22" },
+    { 0x6E, "F23", "F23" }, { 0x76, "F24", "F24" },
+};
+const key_name key_names_ext[] = {
+    { 0x1C, "Num Enter", "Eingabe (Zehnertastatur)" }, { 0x1D, "Right Ctrl", "Strg-Rechts" }, { 0x35, "Num /", "/ (Zehnertastatur)" },
+    { 0x37, "Prnt Scrn", "Druck" }, { 0x38, "Right Alt", "Alt Gr" }, { 0x45, "Num Lock", "Num-Taste" }, { 0x46, "Break", "Untbr" },
+    { 0x47, "Home", "Pos1" }, { 0x48, "Up", "Nach-oben" }, { 0x49, "Page Up", "Bild-Nach-oben" }, { 0x4B, "Left", "Nach-links" },
+    { 0x4D, "Right", "Nach-rechts" }, { 0x4F, "End", "Ende" }, { 0x50, "Down", "Nach-unten" }, { 0x51, "Page Down", "Bild-Nach-unten" },
+    { 0x52, "Insert", "Einfg" }, { 0x53, "Delete", "Entf" }, { 0x56, "Help", "Hilfe" }, { 0x5B, "Left Windows", "Linke Windows" },
+    { 0x5C, "Right Windows", "Rechte Windows" }, { 0x5D, "Application", "Anwendung" },
+};
+}
 static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
 {
-    UINT scan = (lp >> 16) & 0xFF; char name[32] = "";
-    UINT vk = tt_MapVirtualKeyW(scan, 1);
-    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) snprintf(name, sizeof name, "%c", vk);
-    else if (vk >= 0x70 && vk <= 0x7B) snprintf(name, sizeof name, "F%u", vk - 0x6F);
-    else switch (vk) { case 0x20: strcpy(name, "Space"); break; case 0x0D: strcpy(name, "Enter"); break; case 0x1B: strcpy(name, "Esc"); break; case 0x10: strcpy(name, "Shift"); break; case 0x11: strcpy(name, "Ctrl"); break; case 0x12: strcpy(name, "Alt"); break; case 0x09: strcpy(name, "Tab"); break; default: snprintf(name, sizeof name, "Key %u", scan); }
-    return tt_utf8_to_utf16(name, -1, buf, n) - 1;
+    if (n <= 0 || !buf) return 0;
+    UINT scan = (lp >> 16) & 0xFF;
+    bool ext = (lp >> 24) & 1, dont_care = (lp >> 25) & 1;
+    HANDLE hkl = tt_kbd_active();
+    bool de = ((uintptr_t)hkl & 0x3FF) == 0x07;                 /* LANG_GERMAN */
+    if (dont_care) {                                            /* left and right are one key */
+        if (scan == 0x36) scan = 0x2A;
+        if ((scan == 0x1D || scan == 0x38) && ext) ext = false;
+    }
+    const char *name = nullptr;
+    const key_name *t = ext ? key_names_ext : key_names;
+    size_t nt = ext ? sizeof key_names_ext / sizeof *key_names_ext : sizeof key_names / sizeof *key_names;
+    for (size_t i = 0; i < nt; i++) if (t[i].scan == scan) { name = de ? t[i].de : t[i].en; break; }
+    WCHAR out[64]; int len = 0;
+    if (name) len = tt_utf8_to_utf16(name, -1, out, 64) - 1;
+    else if (!ext) {
+        /* a key that types something: its character in this layout */
+        UINT vk = tt_kbd_map_vk(hkl, scan, 3 /* MAPVK_VSC_TO_VK_EX */);
+        UINT ch = vk ? tt_kbd_map_vk(hkl, vk, 2 /* MAPVK_VK_TO_CHAR */) & 0xFFFF : 0;
+        if (ch >= 0x20) {
+            static WCHAR *(WINAPI *upper)(WCHAR *) = (WCHAR *(WINAPI *)(WCHAR *))tt_builtin_lookup("user32", "CharUpperW");
+            out[0] = (WCHAR)(uintptr_t)upper((WCHAR *)(uintptr_t)ch); len = 1;   /* Unicode case mapping: ü -> Ü */
+        }
+    }
+    if (len < 0) len = 0;
+    if (len > n - 1) len = n - 1;
+    memcpy(buf, out, (size_t)len * sizeof(WCHAR));
+    buf[len] = 0;
+    return len;
 }
 static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l, c); }
 static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(NULL, c); }
@@ -4162,7 +4271,7 @@ TT_EXPORTS("user32", user32,
     TT_X(GetWindowLongPtrW), TT_X(SetWindowLongPtrW), { "GetWindowLongPtrA", (void *)tt_GetWindowLongPtrW }, { "SetWindowLongPtrA", (void *)tt_SetWindowLongPtrW },
     TT_X(GetWindowLongW), TT_X(SetWindowLongW), { "GetWindowLongA", (void *)tt_GetWindowLongW }, { "SetWindowLongA", (void *)tt_SetWindowLongW },
     TT_X(SendMessageW), { "SendMessageA", (void *)tt_SendMessageW }, TT_X(SendMessageTimeoutW), { "SendMessageTimeoutA", (void *)tt_SendMessageTimeoutW },
-    TT_X(SendNotifyMessageW), TT_X(PostMessageW), { "PostMessageA", (void *)tt_PostMessageW }, TT_X(PostThreadMessageW),
+    TT_X(SendNotifyMessageW), TT_X(SendMessageCallbackW), TT_X(SendMessageCallbackA), TT_X(PostMessageW), { "PostMessageA", (void *)tt_PostMessageW }, TT_X(PostThreadMessageW),
     { "PostThreadMessageA", (void *)tt_PostThreadMessageW }, TT_X(PostQuitMessage),
     TT_X(PeekMessageW), { "PeekMessageA", (void *)tt_PeekMessageW }, TT_X(GetMessageW), { "GetMessageA", (void *)tt_GetMessageW }, TT_X(WaitMessage),
     TT_X(MsgWaitForMultipleObjects), TT_X(MsgWaitForMultipleObjectsEx), TT_X(GetQueueStatus), TT_X(GetInputState),

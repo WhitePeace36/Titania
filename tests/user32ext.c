@@ -15,6 +15,65 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 static void pump(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); }
 
+/* ---- SendNotifyMessage / SendMessageCallback to another thread's window: the sender does not wait;
+ * the receiver handles the messages in the order sent; the callback runs on the sender's thread when
+ * it next retrieves messages ---- */
+static HWND an_wnd; static HANDLE an_ready, an_go, an_done; static DWORD an_tid;
+static volatile LONG an_seen[8], an_count; static volatile LONG an_cb_count; static DWORD an_cb_thread; static LRESULT an_cb_result;
+static LRESULT CALLBACK an_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_APP + 7) { LONG i = InterlockedIncrement(&an_count) - 1; if (i < 8) an_seen[i] = (LONG)w; return w * 10; }
+    return DefWindowProcW(h, m, w, l);
+}
+static DWORD WINAPI an_thread(void *p)
+{
+    (void)p;
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = an_proc; wc.lpszClassName = L"TTAsyncNotify"; RegisterClassW(&wc);
+    an_wnd = CreateWindowW(L"TTAsyncNotify", L"", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);
+    SetEvent(an_ready);
+    WaitForSingleObject(an_go, 5000);            /* not pumping until the sender says so */
+    MSG msg; DWORD t0 = GetTickCount();
+    while (an_count < 3 && GetTickCount() - t0 < 3000) { if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg); else Sleep(1); }
+    SetEvent(an_done);
+    WaitForSingleObject(an_go, 5000);
+    DestroyWindow(an_wnd);
+    return 0;
+}
+static void CALLBACK an_callback(HWND h, UINT m, ULONG_PTR data, LRESULT r)
+{
+    if (h == an_wnd && m == WM_APP + 7 && data == 0x55) { an_cb_thread = GetCurrentThreadId(); an_cb_result = r; InterlockedIncrement(&an_cb_count); }
+}
+static void test_async_send(void)
+{
+    an_ready = CreateEventW(NULL, FALSE, FALSE, NULL); an_go = CreateEventW(NULL, FALSE, FALSE, NULL); an_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, an_thread, NULL, 0, &an_tid);
+    CHECK(WaitForSingleObject(an_ready, 5000) == WAIT_OBJECT_0);
+    /* the receiver is not pumping: these must not block */
+    DWORD t0 = GetTickCount();
+    CHECK(SendNotifyMessageW(an_wnd, WM_APP + 7, 1, 0));
+    CHECK(SendNotifyMessageW(an_wnd, WM_APP + 7, 2, 0));
+    CHECK(SendMessageCallbackW(an_wnd, WM_APP + 7, 3, 0, an_callback, 0x55));
+    CHECK(GetTickCount() - t0 < 1000 && an_count == 0);   /* bug: SendNotifyMessage waited for the other thread */
+    SetLastError(0xdeadbeef);
+    CHECK(!SendNotifyMessageW(an_wnd, WM_SETTEXT, 0, (LPARAM)L"x") && GetLastError() == ERROR_MESSAGE_SYNC_ONLY);
+    SetLastError(0xdeadbeef);
+    CHECK(!SendMessageCallbackW((HWND)(ULONG_PTR)0xDEAD0, WM_APP + 7, 0, 0, an_callback, 0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetEvent(an_go);
+    CHECK(WaitForSingleObject(an_done, 5000) == WAIT_OBJECT_0);
+    CHECK(an_count == 3 && an_seen[0] == 1 && an_seen[1] == 2 && an_seen[2] == 3);   /* bug: sent messages ran last-in first-out */
+    CHECK(an_cb_count == 0);                       /* the reply waits for this thread to look at its queue */
+    MSG msg; DWORD t1 = GetTickCount();
+    while (!an_cb_count && GetTickCount() - t1 < 2000) { PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE); Sleep(1); }
+    CHECK(an_cb_count == 1 && an_cb_thread == GetCurrentThreadId() && an_cb_result == 30);
+    SetEvent(an_go);
+    WaitForSingleObject(th, 5000); CloseHandle(th);
+    /* own thread: at once, callback included */
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = an_proc; wc.lpszClassName = L"TTAsyncLocal"; RegisterClassW(&wc);
+    an_wnd = CreateWindowW(L"TTAsyncLocal", L"", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);
+    an_count = 0; an_cb_count = 0;
+    CHECK(SendMessageCallbackW(an_wnd, WM_APP + 7, 4, 0, an_callback, 0x55) && an_count == 1 && an_cb_count == 1 && an_cb_result == 40);
+    DestroyWindow(an_wnd);
+}
 int main(void)
 {
     HINSTANCE inst = GetModuleHandleW(NULL);
@@ -258,6 +317,7 @@ int main(void)
             CHECK(lookup(0, NULL) == 0);
         }
     }
+    test_async_send();
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

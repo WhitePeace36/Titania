@@ -456,6 +456,42 @@ static void test_messages(void)
     DestroyWindow(top);
 }
 
+/* GetKeyNameTextW: Windows' names in the layout's language, characters for typing keys
+ * (bug: English-ish names for a few keys, "Key 26" for the others) */
+static int keyname(LONG lp, const WCHAR *want)
+{
+    WCHAR b[64] = L"x";
+    int n = GetKeyNameTextW(lp, b, 64);
+    if (n != (int)wcslen(want) || wcscmp(b, want)) { printf("  GetKeyNameTextW(%#lx) = %d \"%ls\", want \"%ls\"\n", (long)lp, n, b, want); return 0; }
+    return 1;
+}
+static void test_key_names(void)
+{
+    /* German layout (active) */
+    CHECK(keyname(0x1D << 16, L"Strg"));
+    CHECK(keyname(0x1C << 16 | 1 << 24, L"Eingabe (Zehnertastatur)"));
+    CHECK(keyname(0x15 << 16, L"Z"));                                     /* QWERTZ */
+    CHECK(keyname(0x1A << 16, L"\x00DC"));                                /* the key that types ü */
+    CHECK(keyname(0x36 << 16 | 1 << 25, L"Umschalt"));                     /* right Shift, side does not matter */
+    /* US English */
+    HKL us = LoadKeyboardLayoutW(L"00000409", KLF_ACTIVATE);
+    CHECK(GetKeyboardLayout(0) == us);
+    CHECK(keyname(0x15 << 16, L"Y"));
+    CHECK(keyname(0x0E << 16, L"Backspace"));
+    CHECK(keyname(0x1D << 16 | 1 << 24, L"Right Ctrl"));
+    CHECK(keyname(0x1D << 16 | 1 << 24 | 1 << 25, L"Ctrl"));
+    CHECK(keyname(0x45 << 16, L"Pause") && keyname(0x45 << 16 | 1 << 24, L"Num Lock"));
+    CHECK(keyname(0x4B << 16, L"Num 4") && keyname(0x4B << 16 | 1 << 24, L"Left"));
+    CHECK(keyname(0x27 << 16, L";") && keyname(0x39 << 16, L"Space") && keyname(0x58 << 16, L"F12"));
+    WCHAR b[8] = L"zzzzzzz";
+    CHECK(GetKeyNameTextW(0x0E << 16, b, 3) == 2 && !wcscmp(b, L"Ba"));   /* truncated */
+    CHECK(GetKeyNameTextW(0x0E << 16, b, 0) == 0);
+    CHECK(GetKeyNameTextW(0x7F << 16, b, 8) == 0 && b[0] == 0);           /* no such key */
+    char a[16];
+    CHECK(GetKeyNameTextA(0x1C << 16, a, 16) == 5 && !strcmp(a, "Enter"));
+    ActivateKeyboardLayout(DE, 0);
+    UnloadKeyboardLayout(us);
+}
 int main(void)
 {
     test_layout_name();
@@ -464,6 +500,7 @@ int main(void)
     test_to_unicode();
     test_keyboard_state();
     test_messages();
+    test_key_names();
     if (fails) { printf("keyboard: %d failures\n", fails); return 1; }
     printf("KEYBOARD OK\n");
     return 0;
