@@ -22,6 +22,7 @@
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/provider.h>
+#include <openssl/err.h>
 #include <pthread.h>
 #include <algorithm>
 #include <map>
@@ -173,8 +174,23 @@ bytes keyid_name(const bytes &keyid)
 }
 
 /* ---- hashing and keys ---- */
+/* RC2, RC4 and single DES live in OpenSSL's legacy provider: loaded on first need into a private library
+ * context, so the rest of the process keeps OpenSSL's default algorithm set */
 pthread_once_t legacy_once = PTHREAD_ONCE_INIT;
-void legacy_load() { OSSL_PROVIDER_load(NULL, "legacy"); OSSL_PROVIDER_load(NULL, "default"); }
+OSSL_LIB_CTX *legacy_ctx;
+void legacy_load()
+{
+    OSSL_LIB_CTX *c = OSSL_LIB_CTX_new();
+    if (c && OSSL_PROVIDER_load(c, "legacy") && OSSL_PROVIDER_load(c, "default")) legacy_ctx = c;
+    else OSSL_LIB_CTX_free(c);
+}
+EVP_CIPHER *cipher_fetch(const char *name)
+{
+    if (EVP_CIPHER *ci = EVP_CIPHER_fetch(NULL, name, NULL)) return ci;
+    ERR_clear_error();
+    pthread_once(&legacy_once, legacy_load);
+    return legacy_ctx ? EVP_CIPHER_fetch(legacy_ctx, name, NULL) : nullptr;
+}
 struct hasher {
     EVP_MD_CTX *c = nullptr; const EVP_MD *md = nullptr; bytes value; bool done = false;
     hasher() = default;
@@ -264,8 +280,7 @@ bool cipher_of(const algid_t &a, content_cipher &c, bytes *iv, DWORD *err)
 }
 EVP_CIPHER_CTX *cipher_start(const content_cipher &c, const bytes &key, const bytes &iv, bool enc, DWORD *err)
 {
-    pthread_once(&legacy_once, legacy_load);
-    EVP_CIPHER *ci = EVP_CIPHER_fetch(NULL, c.name, NULL);
+    EVP_CIPHER *ci = cipher_fetch(c.name);
     EVP_CIPHER_CTX *x = ci ? EVP_CIPHER_CTX_new() : nullptr;
     bool ok = x && EVP_CipherInit_ex(x, ci, NULL, NULL, NULL, enc) == 1 && EVP_CIPHER_CTX_set_key_length(x, (int)key.size()) == 1;
     if (ok && c.rc2_bits) ok = EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_SET_RC2_KEY_BITS, c.rc2_bits, NULL) > 0;
@@ -445,7 +460,7 @@ struct msg_t {
 
     /* decoding */
     bytes raw;                     /* the whole message (CMSG_ENCODED_MESSAGE), non-streamed */
-    bytes in; size_t pos = 0;      /* the walker's input */
+    bytes in; size_t pos = 0;      /* streamed: the walker's input not yet consumed */
     size_t abs = 0, encap_start = 0; bool had_ci = false;   /* offsets into raw (non-streamed) */
     std::vector<frame> stack; bool started = false, done = false, content_seen = false, content_ended = false;
     bool has_content = false;      /* the message carries content (not detached) */
@@ -747,7 +762,8 @@ bool walk(msg_t *m, bool final)
     for (;;) {
         if (m->done) break;
         frame &f = m->stack.back();
-        const BYTE *p = m->in.data() + m->pos; size_t avail = m->in.size() - m->pos;
+        const bytes &in = m->streamed ? m->in : m->raw;   /* non-streamed: the whole message, walked in place */
+        const BYTE *p = in.data() + m->pos; size_t avail = in.size() - m->pos;
         if (f.r == R_PRIM || f.r == R_EPRIM) {   /* content octets of a primitive OCTET STRING */
             size_t k = std::min(f.left, avail);
             if (k) {
@@ -818,7 +834,7 @@ bool walk(msg_t *m, bool final)
         m->stack.push_back(frame{ r, indef, len, 0 });
     }
     /* drop what was consumed (streamed messages need not stay in memory) */
-    if (m->pos) { m->in.erase(m->in.begin(), m->in.begin() + (long)m->pos); m->pos = 0; }
+    if (m->streamed && m->pos) { m->in.erase(m->in.begin(), m->in.begin() + (long)m->pos); m->pos = 0; }
     if (final && !m->done) {
         /* everything but the top frame closed means the message ended exactly */
         bool complete = m->stack.size() == 1 && m->stack[0].index == 1;
@@ -1342,7 +1358,6 @@ bool decode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
     }
     if (!final) return fail(E_MSG_ERROR);
     m->raw.assign(d, d + n);
-    m->in = m->raw;
     if (!walk(m, true)) {
         /* a failed final update leaves the message as it was opened (a later one may succeed) */
         DWORD e = tt_get_last_error();
