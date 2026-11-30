@@ -718,7 +718,8 @@ static WINAPI UINT tt_timeEndPeriod(UINT p)
     }
     return 0;
 }
-static WINAPI UINT tt_timeGetDevCaps(UINT *c, UINT n) { if (n >= 8) { c[0] = 1; c[1] = 1000000; } return 0; }
+/* TIMECAPS {wPeriodMin, wPeriodMax}; NULL or a short size is TIMERR_NOCANDO (Windows, Wine's timer.c; bug: NULL crashed) */
+static WINAPI UINT tt_timeGetDevCaps(UINT *c, UINT n) { if (!c || n < 8) return 97 /* TIMERR_NOCANDO */; c[0] = 1; c[1] = 1000000; return 0; }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_monotonic_100ns(void) { return tt_monotonic_100ns(); }
 static WINAPI DWORD tt_winmm_timeGetTime(void)   /* as kernel32's timeGetTime */
 {

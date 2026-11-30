@@ -420,6 +420,11 @@ int main(void)
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_extensible();
+    /* timeGetDevCaps: NULL or a short size is TIMERR_NOCANDO (bug: NULL crashed) */
+    TIMECAPS tc = { 0 };
+    CHECK(timeGetDevCaps(&tc, sizeof tc) == MMSYSERR_NOERROR && tc.wPeriodMin == 1 && tc.wPeriodMax >= 1000);
+    CHECK(timeGetDevCaps(&tc, 0) == TIMERR_NOCANDO);
+    CHECK(timeGetDevCaps(NULL, sizeof tc) == TIMERR_NOCANDO);
     if (!fails) printf("WINMM OK\n");
     return fails;
 }
