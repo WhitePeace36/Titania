@@ -579,8 +579,12 @@ reports doubled buffer sizes), `addrinfo` (field order differs), `hostent` (shor
 no `FD_SETSIZE` limit), 32-bit `timeval`, `WSAPOLLFD` event bits, `getaddrinfo` flags and
 `EAI_*` codes, and `errno` → `WSAE*` (non-blocking `connect` reports `WSAEWOULDBLOCK`, as
 on Windows). New IPv6 sockets default to `IPV6_V6ONLY`, matching Windows.
-`WSASend`/`WSARecv` run synchronously; overlapped sockets, IOCP integration,
-`AcceptEx`/`ConnectEx` and `WSAEventSelect` are roadmap items.
+One native reactor thread watches sockets with epoll for overlapped operations (events, IOCP,
+completion routines), `AcceptEx`/`ConnectEx`, `WSAEventSelect` and `WSAAsyncSelect`. Both select
+kinds share the network-event state (mask, events reported but not yet re-enabled by
+`recv`/`send`/`accept`/`connect`, error codes); `WSAAsyncSelect` posts one message per event from the
+reactor through the native-thread post path (`tt_post_native`), under the socket lock, so nothing
+arrives after a new selection or `closesocket`.
 
 ## 12. COM and audio (`include/com.h`, `src/audio.cpp`)
 

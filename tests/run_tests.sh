@@ -135,6 +135,7 @@ run "registry persistence (second process)"        "REGISTRY PERSIST OK" ../tita
 run "registry shared between processes (child sees parent, parent sees child, no lost writes)" "REGISTRY SHARE VERIFY OK" sh -c "../titania registry.exe share && ../titania registry.exe share-verify"
 run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania sockets.exe
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
+run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania sockmsg.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
 run "IP helper (adapters, interface tables, LUIDs, notifications)" "IPHLPAPI OK" ../titania iphlpapi.exe
 # HTTP(S) through libcurl: a local server on a free port (tests/http_server.py)
