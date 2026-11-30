@@ -255,6 +255,10 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
     if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_name("msvcrt", func);
     /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32 group) */
     if (!fn && !strcmp(lname, "combase") && func[0] != '#') fn = builtin_lookup_name("kernel32", func);
+    /* the UCRT's "_o_" exports (api-ms-win-crt-private, ucrtbase) are the plain functions under another
+     * name: _o_malloc is malloc (Steam's binaries import them) */
+    if (!fn && !strncmp(func, "_o_", 3) && func[3] && (!strcmp(lname, "ucrtbase") || !strncmp(lname, "api-ms-win-crt-", 15)))
+        fn = builtin_lookup_name(dll, func + 3);
     if (fn || func[0] != '#') return fn;
     const char *name = ordinal_name(lname, func);
     return name ? builtin_lookup_name(dll, name) : NULL;

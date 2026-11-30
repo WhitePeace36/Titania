@@ -392,24 +392,6 @@ static CDECL void *tt__lsearch(const void *key, void *base, unsigned *num, unsig
     return e;
 }
 
-/* ================================================================== console keyboard */
-static CDECL int tt__kbhit(void)
-{
-    struct pollfd p = { 0, POLLIN, 0 };
-    return poll(&p, 1, 0) > 0 && (p.revents & POLLIN) ? 1 : 0;
-}
-static CDECL int tt__getch(void)
-{
-    struct termios old, raw;
-    bool tty = !tcgetattr(0, &old);
-    if (tty) { raw = old; raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO); raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &raw); }
-    unsigned char c = 0;
-    ssize_t n = read(0, &c, 1);
-    if (tty) tcsetattr(0, TCSANOW, &old);
-    if (n != 1) return -1;
-    return c == '\n' ? '\r' : c;                                          /* Enter reads as CR, as on Windows */
-}
-
 /* ================================================================== exceptions, floating point, data */
 /* _XcptFilter: exceptions that map to a signal() handler run it (the handler is reset first, as in the
  * CRT); SIG_IGN continues; without a handler the search goes on; other exceptions go to the
@@ -455,6 +437,6 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_ctime32), TT_X(_strdate), TT_X(_strtime),
     TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
     TT_X(_wcsrev), TT_X(_wcserror), TT_X(_wperror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstrlen), TT_X(_mbslen),
-    TT_X(_mbscmp), TT_X(_ismbblead), TT_X(isleadbyte), TT_X(_lfind), TT_X(_lsearch), TT_X(_kbhit), TT_X(_getch), TT_X(_XcptFilter),
+    TT_X(_mbscmp), TT_X(_ismbblead), TT_X(isleadbyte), TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
     TT_X(_control87), { TT_64 ? "??1type_info@@UEAA@XZ" : "??1type_info@@UAE@XZ", (void *)tt_type_info_dtor },
     { "_adjust_fdiv", (void *)&adjust_fdiv })

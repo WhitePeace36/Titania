@@ -17,6 +17,11 @@
 #include <time.h>
 #include <wchar.h>
 #include <windows.h>
+#include <math.h>
+#include <float.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <conio.h>
 
 #ifdef _WIN64
 typedef struct _stat64 STATI64;      /* msvcrt.dll's _stati64 on x64 */
@@ -144,6 +149,136 @@ static void test_locale(void)
     snprintf(b, sizeof b, "%.1f", 2.5); CHECK(!strcmp(b, "2.5"));
 }
 
+
+/* ---- C99 math variants, inttypes, _s functions, aligned offsets, conio pushback (src/crt_c99.cpp) ---- */
+static void *ucrt(const char *n)
+{
+    HMODULE m = GetModuleHandleA("ucrtbase.dll"); if (!m) m = LoadLibraryA("ucrtbase.dll");
+    void *p = (void *)GetProcAddress(m, n);
+    if (!p) { printf("FAIL missing ucrtbase!%s\n", n); fails++; }
+    return p;
+}
+typedef float (__cdecl *ff_t)(float);
+typedef double (__cdecl *dd_t)(double);
+static int near_f(double a, double b) { return fabs(a - b) <= 1e-6 * (fabs(b) > 1 ? fabs(b) : 1); }
+static void test_c99(void)
+{
+    int *(__cdecl *err)(void) = (int *(__cdecl *)(void))ucrt("_errno");
+    /* float and long double variants */
+    ff_t atanhf_ = (ff_t)ucrt("atanhf"), acoshf_ = (ff_t)ucrt("acoshf"), asinhf_ = (ff_t)ucrt("asinhf"), log1pf_ = (ff_t)ucrt("log1pf");
+    dd_t expm1l_ = (dd_t)ucrt("expm1l"), lgammal_ = (dd_t)ucrt("lgammal"), log1pl_ = (dd_t)ucrt("log1pl");
+    if (atanhf_ && acoshf_ && asinhf_ && log1pf_ && expm1l_ && lgammal_ && log1pl_) {
+        CHECK(near_f(atanhf_(0.5f), 0.5493061443) && near_f(acoshf_(2.0f), 1.3169578969) && near_f(asinhf_(1.0f), 0.8813735870));
+        CHECK(near_f(log1pf_(1e-7f), 1e-7) && near_f(expm1l_(1e-10), 1e-10) && near_f(lgammal_(10.0), 12.8018274801) && near_f(log1pl_(1.0), 0.6931471806));
+        *err() = 0;
+        CHECK(isnan(atanhf_(2.0f)) && *err() == EDOM);                    /* outside [-1, 1] */
+        *err() = 0;
+        CHECK(isnan(acoshf_(0.5f)) && *err() == EDOM);
+        *err() = 0;
+        CHECK(isinf(log1pl_(-1.0)) && *err() == ERANGE);                  /* pole */
+    }
+    int (__cdecl *ilogbf_)(float) = (int (__cdecl *)(float))ucrt("ilogbf");
+    int (__cdecl *ilogb_)(double) = (int (__cdecl *)(double))ucrt("ilogb");
+    if (ilogbf_ && ilogb_) { CHECK(ilogbf_(8.0f) == 3 && ilogb_(0.25) == -2); CHECK(ilogb_(0.0) == FP_ILOGB0); }
+    float (__cdecl *nextafterf_)(float, float) = (float (__cdecl *)(float, float))ucrt("nextafterf");
+    if (nextafterf_) { CHECK(nextafterf_(1.0f, 2.0f) == 1.0f + FLT_EPSILON && nextafterf_(0.0f, 0.0f) == 0.0f); }
+    double (__cdecl *remquol_)(double, double, int *) = (double (__cdecl *)(double, double, int *))ucrt("remquol");
+    if (remquol_) { int q = 0; CHECK(remquol_(10.0, 3.0, &q) == 1.0 && (q & 7) == 3); }
+    double (__cdecl *nan_)(const char *) = (double (__cdecl *)(const char *))ucrt("nan");
+    if (nan_) { CHECK(isnan(nan_("")) && isnan(nan_("123"))); }
+    double (__cdecl *scalbln_)(double, long) = (double (__cdecl *)(double, long))ucrt("scalbln");
+    if (scalbln_) { CHECK(scalbln_(1.5, 4) == 24.0 && isinf(scalbln_(1.0, 5000))); }
+    long long (__cdecl *llroundf_)(float) = (long long (__cdecl *)(float))ucrt("llroundf");
+    if (llroundf_) CHECK(llroundf_(2.5f) == 3 && llroundf_(-2.5f) == -3);
+#ifdef _WIN64
+    int (__cdecl *isnanf_)(float) = (int (__cdecl *)(float))ucrt("_isnanf");
+    float (__cdecl *copysignf_)(float, float) = (float (__cdecl *)(float, float))ucrt("_copysignf");
+    if (isnanf_ && copysignf_) { CHECK(isnanf_(NAN) && !isnanf_(1.0f) && copysignf_(2.0f, -1.0f) == -2.0f); }
+#endif
+
+    /* inttypes and divisions */
+    intmax_t (__cdecl *strtoimax_)(const char *, char **, int) = (intmax_t (__cdecl *)(const char *, char **, int))ucrt("strtoimax");
+    if (strtoimax_) {
+        char *e;
+        CHECK(strtoimax_("-9000000000x", &e, 10) == -9000000000LL && *e == 'x');
+        *err() = 0;
+        CHECK(strtoimax_("99999999999999999999", &e, 10) == INTMAX_MAX && *err() == ERANGE);
+    }
+    lldiv_t (__cdecl *lldiv_)(long long, long long) = (lldiv_t (__cdecl *)(long long, long long))ucrt("lldiv");
+    if (lldiv_) { lldiv_t d = lldiv_(-7, 2); CHECK(d.quot == -3 && d.rem == -1); }
+    errno_t (__cdecl *ui64toa_s_)(unsigned long long, char *, size_t, int) = (errno_t (__cdecl *)(unsigned long long, char *, size_t, int))ucrt("_ui64toa_s");
+    if (ui64toa_s_) {
+        char b[70];
+        CHECK(ui64toa_s_(255, b, sizeof b, 2) == 0 && !strcmp(b, "11111111"));
+        CHECK(ui64toa_s_(35, b, sizeof b, 36) == 0 && !strcmp(b, "z"));
+        CHECK(ui64toa_s_(12345, b, 3, 10) == ERANGE && b[0] == 0);
+        CHECK(ui64toa_s_(1, b, sizeof b, 37) == EINVAL);
+    }
+    errno_t (__cdecl *wmemcpy_s_)(wchar_t *, size_t, const wchar_t *, size_t) = (errno_t (__cdecl *)(wchar_t *, size_t, const wchar_t *, size_t))ucrt("wmemcpy_s");
+    if (wmemcpy_s_) {
+        wchar_t d[4] = { 1, 1, 1, 1 };
+        CHECK(wmemcpy_s_(d, 4, L"abc", 3) == 0 && d[0] == 'a' && d[2] == 'c' && d[3] == 1);
+        CHECK(wmemcpy_s_(d, 2, L"abc", 3) == ERANGE && d[0] == 0 && d[1] == 0);
+        CHECK(wmemcpy_s_(NULL, 2, L"abc", 1) == EINVAL);
+    }
+
+    /* error and time text */
+    errno_t (__cdecl *wcserror_s_)(wchar_t *, size_t, int) = (errno_t (__cdecl *)(wchar_t *, size_t, int))ucrt("_wcserror_s");
+    if (wcserror_s_) {
+        wchar_t b[128], ref[128];
+        const wchar_t *m = _wcserror(ENOENT); wcscpy(ref, m);
+        CHECK(wcserror_s_(b, 128, ENOENT) == 0 && !wcscmp(b, ref));
+        CHECK(wcserror_s_(b, 4, ENOENT) == 0 && wcslen(b) == 3);         /* truncated */
+        CHECK(wcserror_s_(NULL, 0, ENOENT) == EINVAL);
+    }
+    errno_t (__cdecl *ctime64_s_)(char *, size_t, const __time64_t *) = (errno_t (__cdecl *)(char *, size_t, const __time64_t *))ucrt("_ctime64_s");
+    if (ctime64_s_) {
+        char b[32]; __time64_t t = 86400 * 365LL;
+        char *ref = _ctime64(&t);
+        CHECK(ctime64_s_(b, sizeof b, &t) == 0 && ref && !strcmp(b, ref) && strlen(b) == 25 && b[24] == '\n');
+        CHECK(ctime64_s_(b, 10, &t) == ERANGE && b[0] == 0);
+        t = -1;
+        CHECK(ctime64_s_(b, sizeof b, &t) == EINVAL);
+    }
+    struct ts32 { int sec; long nsec; } ts;
+    int (__cdecl *ts32_)(struct ts32 *, int) = (int (__cdecl *)(struct ts32 *, int))ucrt("_timespec32_get");
+    if (ts32_) { CHECK(ts32_(&ts, TIME_UTC) == TIME_UTC && ts.sec > 1700000000 && ts.nsec >= 0 && ts.nsec < 1000000000); CHECK(ts32_(&ts, 2) == 0); }
+
+    /* aligned offsets: (p + offset) is aligned; _aligned_free releases it */
+    void *(__cdecl *aom)(size_t, size_t, size_t) = (void *(__cdecl *)(size_t, size_t, size_t))ucrt("_aligned_offset_malloc");
+    void *(__cdecl *aor)(void *, size_t, size_t, size_t) = (void *(__cdecl *)(void *, size_t, size_t, size_t))ucrt("_aligned_offset_realloc");
+    if (aom && aor) {
+        char *p = aom(100, 64, 8);
+        CHECK(p && ((uintptr_t)(p + 8) & 63) == 0);
+        if (p) { memset(p, 0x5A, 100); p = aor(p, 300, 64, 8); CHECK(p && ((uintptr_t)(p + 8) & 63) == 0 && p[99] == 0x5A); _aligned_free(p); }
+        *err() = 0;
+        CHECK(aom(100, 48, 0) == NULL && *err() == EINVAL);                /* not a power of two */
+        CHECK(aom(16, 64, 16) == NULL);                                    /* offset beyond the block */
+        *err() = 0;
+        CHECK(aom((size_t)-1 - 8, 16, 0) == NULL && *err() == ENOMEM);      /* the size math would wrap */
+    }
+    int (__cdecl *heapmin_)(void) = (int (__cdecl *)(void))ucrt("_heapmin");
+    if (heapmin_) CHECK(heapmin_() == 0);
+
+    /* conio pushback: one character, read back by _getch/_getwch without touching the terminal */
+    int (__cdecl *ungetch_)(int) = (int (__cdecl *)(int))ucrt("_ungetch");
+    int (__cdecl *getch_)(void) = (int (__cdecl *)(void))ucrt("_getch");
+    int (__cdecl *kbhit_)(void) = (int (__cdecl *)(void))ucrt("_kbhit");
+    wint_t (__cdecl *ungetwch_)(wint_t) = (wint_t (__cdecl *)(wint_t))ucrt("_ungetwch");
+    wint_t (__cdecl *getwch_)(void) = (wint_t (__cdecl *)(void))ucrt("_getwch");
+    if (ungetch_ && getch_ && kbhit_ && ungetwch_ && getwch_) {
+        CHECK(ungetch_('q') == 'q' && kbhit_() == 1);
+        CHECK(ungetch_('r') == EOF);                                        /* only one */
+        CHECK(getch_() == 'q');
+        CHECK(ungetwch_(0x20AC) == 0x20AC && getwch_() == 0x20AC);
+        CHECK(ungetwch_(WEOF) == WEOF);
+    }
+    /* the UCRT's _o_ names are the plain functions */
+    void *(__cdecl *o_malloc)(size_t) = (void *(__cdecl *)(size_t))ucrt("_o_malloc");
+    void (__cdecl *o_free)(void *) = (void (__cdecl *)(void *))ucrt("_o_free");
+    if (o_malloc && o_free) { void *p = o_malloc(10); CHECK(p != NULL); free(p); p = malloc(5); o_free(p); }
+    CHECK(GetProcAddress(GetModuleHandleA("ucrtbase.dll"), "_o_no_such_function") == NULL);
+}
 int main(void)
 {
     /* ---- sscanf / swscanf / fscanf (UCRT __stdio_common_*) ---- */
@@ -388,6 +523,7 @@ int main(void)
 
     test_locale();
 
+    test_c99();
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }
