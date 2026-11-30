@@ -899,6 +899,28 @@ void seed_defaults()
                              g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
         set_sz(crypt, u"MachineGuid", s);
     }
+    /* MMCSS (avrt.cpp reads the tasks): Windows 10's defaults, once, so tasks removed later stay removed */
+    Key *mm = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", true);
+    if (!has(mm, u"SystemResponsiveness")) {
+        set_dword(mm, u"SystemResponsiveness", 20);
+        set_dword(mm, u"NetworkThrottlingIndex", 10);
+        static const struct { const char16_t *name; const char *cat, *bg, *sfio; uint32_t prio; } tasks[] = {
+            { u"Audio", "Medium", "True", "Normal", 6 }, { u"Capture", "Medium", "True", "Normal", 5 },
+            { u"Distribution", "Medium", "True", "Normal", 4 }, { u"Games", "Medium", "False", "Normal", 2 },
+            { u"Playback", "Medium", "False", "Normal", 3 }, { u"Pro Audio", "High", "False", "Normal", 1 },
+            { u"Window Manager", "Medium", "True", "Normal", 5 }, { u"DisplayPostProcessing", "High", "True", "High", 8 },
+        };
+        for (auto &t : tasks) {
+            Key *k = walk(mm, (std::u16string(u"Tasks\\") + t.name).c_str(), true);
+            set_dword(k, u"Affinity", 0);
+            set_sz(k, u"Background Only", t.bg);
+            set_dword(k, u"Clock Rate", 10000);
+            set_dword(k, u"GPU Priority", 8);
+            set_dword(k, u"Priority", t.prio);
+            set_sz(k, u"Scheduling Category", t.cat);
+            set_sz(k, u"SFIO Priority", t.sfio);
+        }
+    }
     walk(m, u"Software\\Classes", true);
     walk(m, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment", true);
     walk(m, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);   /* HKEY_CURRENT_CONFIG */

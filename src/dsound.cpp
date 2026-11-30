@@ -41,6 +41,7 @@
  * IKsPropertySet is answered honestly: no property sets (no EAX), as on Windows since Vista.
  */
 #include "com.h"
+#include "mmcss.h"
 #include <math.h>
 #include <vector>
 
@@ -768,6 +769,7 @@ HRESULT Device::open(IMMDevice_ *dev)
     addref();   /* the mixer thread's reference, dropped in shutdown() */
     thread = start_thread([](void *p) WINAPI -> DWORD {
         Device *d = (Device *)p;
+        tt_mmcss_scope mmcss("Audio");
         HANDLE hs[2] = { d->quit, d->event };
         for (;;) {
             if (k32().WaitForMultipleObjects(2, hs, FALSE, 100) == 0) break;
@@ -2273,7 +2275,7 @@ public:
         if (hr == S_OK) hr = b->client->SetEventHandle(b->event);
         if (hr == S_OK) hr = b->client->GetService(IID_IAudioCaptureClient_, (void **)&b->cap);
         if (hr != S_OK || !b->mem) { delete b; return DSERR_BADFORMAT; }
-        b->thread = start_thread([](void *p) WINAPI -> DWORD { ((CaptureBuffer *)p)->run(); return 0; }, b);
+        b->thread = start_thread([](void *p) WINAPI -> DWORD { tt_mmcss_scope mmcss("Capture"); ((CaptureBuffer *)p)->run(); return 0; }, b);
         *out = b;
         return DS_OK_;
     }

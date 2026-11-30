@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "mmcss.h"
 #include <deque>
 #include <mutex>
 #include <condition_variable>
@@ -379,6 +380,7 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
 DWORD WINAPI worker(void *arg)
 {
     wave_out *w = (wave_out *)arg;
+    tt_mmcss_scope mmcss("Audio");
     api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     IMMDevice_ *dev = get_dev(eRender_, w->dev);
     HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
@@ -742,6 +744,7 @@ void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
 DWORD WINAPI in_worker(void *arg)
 {
     wave_in *w = (wave_in *)arg;
+    tt_mmcss_scope mmcss("Capture");
     api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     IMMDevice_ *dev = get_dev(eCapture_, w->dev);
     HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;

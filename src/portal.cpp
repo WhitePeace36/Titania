@@ -9,6 +9,7 @@
  * libdbus-1.so.3 is opened on first use; its ABI (DBusError, DBusMessageIter layouts) is stable.
  */
 #include "portal.h"
+#include "dbus_dl.h"
 #include <ctype.h>
 #include <dlfcn.h>
 #include <type_traits>
@@ -17,64 +18,7 @@
 
 namespace {
 
-struct DBusError_ { const char *name, *message; unsigned bits; void *pad; };
-struct DBusMessageIter_ { void *d1, *d2; uint32_t d3; int d4, d5, d6, d7, d8, d9, d10, d11, pad1; void *pad2, *pad3; };
-typedef struct DBusConnection_ DBusConnection;
-typedef struct DBusMessage_ DBusMessage;
-
-struct Dbus {
-    void (*error_init)(DBusError_ *);
-    void (*error_free)(DBusError_ *);
-    unsigned (*error_is_set)(const DBusError_ *);
-    DBusConnection *(*bus_get_private)(int, DBusError_ *);
-    void (*set_exit_on_disconnect)(DBusConnection *, unsigned);
-    const char *(*bus_get_unique_name)(DBusConnection *);
-    void (*bus_add_match)(DBusConnection *, const char *, DBusError_ *);
-    DBusMessage *(*new_method_call)(const char *, const char *, const char *, const char *);
-    void (*iter_init_append)(DBusMessage *, DBusMessageIter_ *);
-    unsigned (*iter_append_basic)(DBusMessageIter_ *, int, const void *);
-    unsigned (*iter_append_fixed_array)(DBusMessageIter_ *, int, const void *, int);
-    unsigned (*iter_open_container)(DBusMessageIter_ *, int, const char *, DBusMessageIter_ *);
-    unsigned (*iter_close_container)(DBusMessageIter_ *, DBusMessageIter_ *);
-    DBusMessage *(*send_with_reply_and_block)(DBusConnection *, DBusMessage *, int, DBusError_ *);
-    void (*message_unref)(DBusMessage *);
-    unsigned (*read_write)(DBusConnection *, int);
-    DBusMessage *(*pop_message)(DBusConnection *);
-    unsigned (*is_signal)(DBusMessage *, const char *, const char *);
-    const char *(*get_path)(DBusMessage *);
-    unsigned (*iter_init)(DBusMessage *, DBusMessageIter_ *);
-    int (*iter_get_arg_type)(DBusMessageIter_ *);
-    void (*iter_get_basic)(DBusMessageIter_ *, void *);
-    unsigned (*iter_next)(DBusMessageIter_ *);
-    void (*iter_recurse)(DBusMessageIter_ *, DBusMessageIter_ *);
-    unsigned (*connection_get_is_connected)(DBusConnection *);
-    void (*connection_close)(DBusConnection *);
-    void (*connection_unref)(DBusConnection *);
-    bool ok;
-};
-Dbus dbus;
-pthread_once_t dbus_once = PTHREAD_ONCE_INIT;
-void dbus_load()
-{
-    void *h = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_LOCAL);
-    if (!h) { TT_TRACE("portal: no libdbus-1.so.3\n"); return; }
-    bool all = true;
-    auto sym = [&](auto &fn, const char *name) { fn = (std::remove_reference_t<decltype(fn)>)dlsym(h, name); if (!fn) all = false; };
-    sym(dbus.error_init, "dbus_error_init"); sym(dbus.error_free, "dbus_error_free"); sym(dbus.error_is_set, "dbus_error_is_set");
-    sym(dbus.bus_get_private, "dbus_bus_get_private"); sym(dbus.set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect");
-    sym(dbus.bus_get_unique_name, "dbus_bus_get_unique_name"); sym(dbus.bus_add_match, "dbus_bus_add_match");
-    sym(dbus.new_method_call, "dbus_message_new_method_call"); sym(dbus.iter_init_append, "dbus_message_iter_init_append");
-    sym(dbus.iter_append_basic, "dbus_message_iter_append_basic"); sym(dbus.iter_append_fixed_array, "dbus_message_iter_append_fixed_array");
-    sym(dbus.iter_open_container, "dbus_message_iter_open_container"); sym(dbus.iter_close_container, "dbus_message_iter_close_container");
-    sym(dbus.send_with_reply_and_block, "dbus_connection_send_with_reply_and_block"); sym(dbus.message_unref, "dbus_message_unref");
-    sym(dbus.read_write, "dbus_connection_read_write"); sym(dbus.pop_message, "dbus_connection_pop_message");
-    sym(dbus.is_signal, "dbus_message_is_signal"); sym(dbus.get_path, "dbus_message_get_path");
-    sym(dbus.iter_init, "dbus_message_iter_init"); sym(dbus.iter_get_arg_type, "dbus_message_iter_get_arg_type");
-    sym(dbus.iter_get_basic, "dbus_message_iter_get_basic"); sym(dbus.iter_next, "dbus_message_iter_next");
-    sym(dbus.iter_recurse, "dbus_message_iter_recurse"); sym(dbus.connection_get_is_connected, "dbus_connection_get_is_connected");
-    sym(dbus.connection_close, "dbus_connection_close"); sym(dbus.connection_unref, "dbus_connection_unref");
-    dbus.ok = all;
-}
+Dbus &dbus = tt_dbus;
 
 enum { T_STRING = 's', T_UINT32 = 'u', T_BOOLEAN = 'b', T_ARRAY = 'a', T_BYTE = 'y', T_VARIANT = 'v', T_STRUCT = 'r', T_DICT = 'e' };
 
@@ -159,8 +103,7 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
 {
     paths->clear();
     if (chosen_filter) *chosen_filter = -1;
-    pthread_once(&dbus_once, dbus_load);
-    if (!dbus.ok) return TT_PORTAL_UNAVAILABLE;
+    if (!tt_dbus_load()) return TT_PORTAL_UNAVAILABLE;
     DBusError_ err;
     dbus.error_init(&err);
     DBusConnection *c = dbus.bus_get_private(0 /* DBUS_BUS_SESSION */, &err);
@@ -286,4 +229,35 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
     dbus.connection_unref(c);
     if (result == TT_PORTAL_OK && paths->empty()) result = TT_PORTAL_CANCELLED;
     return result;
+}
+
+/* ------------------------------------------------------------------ libdbus, shared with avrt.cpp (dbus_dl.h) */
+Dbus tt_dbus;
+static void dbus_load_once()
+{
+    void *h = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_LOCAL);
+    if (!h) { TT_TRACE("dbus: no libdbus-1.so.3\n"); return; }
+    bool all = true;
+    auto sym = [&](auto &fn, const char *name) { fn = (std::remove_reference_t<decltype(fn)>)dlsym(h, name); if (!fn) all = false; };
+    sym(tt_dbus.error_init, "dbus_error_init"); sym(tt_dbus.error_free, "dbus_error_free"); sym(tt_dbus.error_is_set, "dbus_error_is_set");
+    sym(tt_dbus.bus_get_private, "dbus_bus_get_private"); sym(tt_dbus.set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect");
+    sym(tt_dbus.bus_get_unique_name, "dbus_bus_get_unique_name"); sym(tt_dbus.bus_add_match, "dbus_bus_add_match");
+    sym(tt_dbus.new_method_call, "dbus_message_new_method_call"); sym(tt_dbus.iter_init_append, "dbus_message_iter_init_append");
+    sym(tt_dbus.iter_append_basic, "dbus_message_iter_append_basic"); sym(tt_dbus.iter_append_fixed_array, "dbus_message_iter_append_fixed_array");
+    sym(tt_dbus.iter_open_container, "dbus_message_iter_open_container"); sym(tt_dbus.iter_close_container, "dbus_message_iter_close_container");
+    sym(tt_dbus.send_with_reply_and_block, "dbus_connection_send_with_reply_and_block"); sym(tt_dbus.message_unref, "dbus_message_unref");
+    sym(tt_dbus.read_write, "dbus_connection_read_write"); sym(tt_dbus.pop_message, "dbus_connection_pop_message");
+    sym(tt_dbus.is_signal, "dbus_message_is_signal"); sym(tt_dbus.get_path, "dbus_message_get_path");
+    sym(tt_dbus.iter_init, "dbus_message_iter_init"); sym(tt_dbus.iter_get_arg_type, "dbus_message_iter_get_arg_type");
+    sym(tt_dbus.iter_get_basic, "dbus_message_iter_get_basic"); sym(tt_dbus.iter_next, "dbus_message_iter_next");
+    sym(tt_dbus.iter_recurse, "dbus_message_iter_recurse"); sym(tt_dbus.connection_get_is_connected, "dbus_connection_get_is_connected");
+    sym(tt_dbus.connection_close, "dbus_connection_close"); sym(tt_dbus.connection_unref, "dbus_connection_unref");
+    sym(tt_dbus.set_auto_start, "dbus_message_set_auto_start");
+    tt_dbus.ok = all;
+}
+bool tt_dbus_load()
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, dbus_load_once);
+    return tt_dbus.ok;
 }

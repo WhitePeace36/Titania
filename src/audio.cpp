@@ -36,6 +36,7 @@
  */
 #include "com.h"
 #include "audio_be.h"
+#include "mmcss.h"
 #include <initializer_list>
 #include <sys/random.h>
 #include <math.h>
@@ -1361,6 +1362,7 @@ private:
 
     void run()
     {
+        tt_mmcss_scope mmcss("Pro Audio");   /* the engine's period thread, like audiodg's on Windows */
         long period_ns = (long)period_ * 100;
         struct timespec next;
         clock_gettime(CLOCK_MONOTONIC, &next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
@@ -2259,14 +2261,3 @@ HRESULT create_enumerator(const GUID &iid, void **out)
 } // namespace
 
 TT_COM_CLASS(MMDeviceEnumerator, CLSID_MMDeviceEnumerator, create_enumerator)
-
-/* ------------------------------------------------------------------ avrt (MMCSS) */
-/* Pro Audio / Games thread characteristics: accepted; the period threads above already run
- * independently of the application's scheduling. */
-static WINAPI HANDLE tt_AvSetMmThreadCharacteristicsW(LPCWSTR task, DWORD *index) { (void)task; if (index) *index = 1; return (HANDLE)(ULONG_PTR)0x4D4D; }
-static WINAPI HANDLE tt_AvSetMmThreadCharacteristicsA(LPCSTR task, DWORD *index) { (void)task; if (index) *index = 1; return (HANDLE)(ULONG_PTR)0x4D4D; }
-static WINAPI BOOL tt_AvRevertMmThreadCharacteristics(HANDLE h) { (void)h; return TRUE; }
-static WINAPI BOOL tt_AvSetMmThreadPriority(HANDLE h, int prio) { (void)h; (void)prio; return TRUE; }
-
-TT_EXPORTS("avrt", avrt,
-    TT_X(AvSetMmThreadCharacteristicsW), TT_X(AvSetMmThreadCharacteristicsA), TT_X(AvRevertMmThreadCharacteristics), TT_X(AvSetMmThreadPriority))

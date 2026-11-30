@@ -1,0 +1,461 @@
+/* avrt: MMCSS thread characteristics on Linux scheduling (src/avrt.cpp).
+ *
+ *   avrt.exe          the Windows-facing behaviour (handles, task names and indexes, error codes) and
+ *                     the Linux scheduling it gives, as far as this process's limits allow: realtime
+ *                     with RLIMIT_RTPRIO, nice with RLIMIT_NICE, otherwise the thread stays as it was.
+ *                     Run without a reachable rtkit/portal (tests/run_tests.sh points both buses away).
+ *   avrt.exe rtkit    against tests/fake_rtkit.py rtkit (TITANIA_TEST_RTKIT_LOG names its log), with
+ *                     RLIMIT_RTPRIO = RLIMIT_NICE = 0: what Titania asks rtkit for.
+ *   avrt.exe portal   the same against the fake Realtime portal (no system bus).
+ *   avrt.exe refuse   rtkit refuses realtime: Titania falls back to MakeThreadHighPriority.
+ *   avrt.exe xcpu     needs RLIMIT_RTPRIO > 0: a realtime thread that never sleeps is demoted by
+ *                     Titania's SIGXCPU handler instead of the process being killed.
+ * The thread's Linux state is read from /proc/self/task/<tid>/stat (Titania thread IDs are Linux TIDs). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include <avrt.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static int read_text(const char *unix_path, char *buf, int size)
+{
+    char p[MAX_PATH];
+    snprintf(p, sizeof p, "Z:%s", unix_path);
+    for (char *c = p; *c; c++) if (*c == '/') *c = '\\';
+    HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    DWORD got, total = 0;
+    while (total < (DWORD)size - 1 && ReadFile(f, buf + total, size - 1 - total, &got, NULL) && got) total += got;
+    CloseHandle(f);
+    buf[total] = 0;
+    return (int)total;
+}
+
+/* policy (0 other, 1 fifo, 2 rr, 3 batch, 5 idle), realtime priority, nice of a thread */
+struct sched { int policy, rtprio, nice; };
+static struct sched thread_sched(DWORD tid)
+{
+    struct sched s = { -1, -1, 99 };
+    char path[64], buf[1024];
+    snprintf(path, sizeof path, "/proc/self/task/%lu/stat", tid);
+    if (read_text(path, buf, sizeof buf) <= 0) return s;
+    char *p = strrchr(buf, ')');
+    if (!p) return s;
+    /* fields from 3 (state) on; nice is 19, rt_priority 40, policy 41 */
+    int field = 2;
+    for (char *t = strtok(p + 1, " "); t; t = strtok(NULL, " ")) {
+        field++;
+        if (field == 19) s.nice = atoi(t);
+        if (field == 40) s.rtprio = atoi(t);
+        if (field == 41) { s.policy = atoi(t); break; }
+    }
+    return s;
+}
+static struct sched my_sched(void) { return thread_sched(GetCurrentThreadId()); }
+
+/* soft limits from /proc/self/limits: -1 = unlimited */
+static long long limit_of(const char *name, int hard)
+{
+    char buf[4096];
+    if (read_text("/proc/self/limits", buf, sizeof buf) <= 0) return 0;
+    char *l = strstr(buf, name);
+    if (!l) return 0;
+    l += strlen(name);
+    char a[32], b[32];
+    if (sscanf(l, "%31s %31s", a, b) != 2) return 0;
+    const char *v = hard ? b : a;
+    return !strcmp(v, "unlimited") ? -1 : atoll(v);
+}
+
+static int rt_allowed(void) { long long l = limit_of("Max realtime priority", 0); return l != 0; }
+static int rt_cap(void) { long long l = limit_of("Max realtime priority", 0); return l < 0 || l > 83 ? 83 : (int)l; }
+static int nice_floor(void) { long long l = limit_of("Max nice priority", 0); return l < 0 ? -20 : 20 - (int)l; }
+/* the nice value Titania can reach for a wanted one, never above the thread's own */
+static int expect_nice(int want, int base) { int f = nice_floor(); int n = want < f ? f : want; return n < base ? n : base; }
+
+static const char *mode = "";
+static char log_path[MAX_PATH];
+
+static int log_has(const char *line)
+{
+    char buf[8192];
+    if (read_text(log_path, buf, sizeof buf) < 0) return 0;
+    return strstr(buf, line) != NULL;
+}
+
+/* ------------------------------------------------------------------ Windows-facing behaviour */
+
+static void test_errors(void)
+{
+    DWORD idx = 0;
+    HANDLE h;
+
+    SetLastError(0xdeadbeef);
+    h = AvSetMmThreadCharacteristicsW(NULL, &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmThreadCharacteristicsW(L"Audio", NULL);
+    CHECK(!h && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmThreadCharacteristicsW(L"No Such Task", &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME && idx == 0);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmThreadCharacteristicsW(L"", &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+    /* a name, never a registry path below Tasks */
+    SetLastError(0xdeadbeef);
+    h = AvSetMmThreadCharacteristicsW(L"Audio\\..\\Games", &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmThreadCharacteristicsA(NULL, &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmThreadCharacteristicsA("Nope", &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+    /* an index never handed out for the task */
+    idx = 12345;
+    SetLastError(0xdeadbeef);
+    h = AvSetMmThreadCharacteristicsW(L"Distribution", &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_INDEX && idx == 12345);
+
+    SetLastError(0xdeadbeef);
+    CHECK(!AvRevertMmThreadCharacteristics(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!AvRevertMmThreadCharacteristics((HANDLE)0x1234) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!AvSetMmThreadPriority(NULL, AVRT_PRIORITY_HIGH) && GetLastError() == ERROR_INVALID_HANDLE);
+    ULONG v = 77;
+    SetLastError(0xdeadbeef);
+    CHECK(!AvQuerySystemResponsiveness(NULL, &v) && GetLastError() == ERROR_INVALID_HANDLE && v == 77);
+
+    idx = 0;
+    SetLastError(0xdeadbeef);
+    h = AvSetMmMaxThreadCharacteristicsW(L"Games", NULL, &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmMaxThreadCharacteristicsW(NULL, L"Games", &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmMaxThreadCharacteristicsW(L"Games", L"Nope", &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmMaxThreadCharacteristicsW(L"Games", L"Audio", NULL);
+    CHECK(!h && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    h = AvSetMmMaxThreadCharacteristicsA("Games", NULL, &idx);
+    CHECK(!h && GetLastError() == ERROR_INVALID_TASK_NAME);
+}
+
+static void test_handles(void)
+{
+    struct sched before = my_sched();
+    CHECK(before.policy >= 0);
+    DWORD idx = 0, idx2 = 0;
+    HANDLE h = AvSetMmThreadCharacteristicsW(L"pro AUDIO", &idx);   /* names are case-insensitive */
+    CHECK(h != NULL && idx >= 1);
+    HANDLE h2 = AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx2);
+    CHECK(h2 != NULL && h2 != h && idx2 == idx + 1);
+    /* an index handed out before is accepted again and kept */
+    DWORD again = idx;
+    HANDLE h3 = AvSetMmThreadCharacteristicsA("Pro Audio", &again);
+    CHECK(h3 != NULL && again == idx);
+
+    ULONG v = 0;
+    CHECK(AvQuerySystemResponsiveness(h, &v) && v == 20);
+    SetLastError(0xdeadbeef);
+    CHECK(!AvQuerySystemResponsiveness(h, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    SetLastError(0xdeadbeef);
+    CHECK(!AvSetMmThreadPriority(h, 3) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!AvSetMmThreadPriority(h, -3) && GetLastError() == ERROR_INVALID_PARAMETER);
+    for (int p = AVRT_PRIORITY_VERYLOW; p <= AVRT_PRIORITY_CRITICAL; p++) CHECK(AvSetMmThreadPriority(h, (AVRT_PRIORITY)p));
+
+    CHECK(AvRevertMmThreadCharacteristics(h3));
+    CHECK(AvRevertMmThreadCharacteristics(h2));
+    CHECK(AvRevertMmThreadCharacteristics(h));
+    /* a reverted handle is gone */
+    SetLastError(0xdeadbeef);
+    CHECK(!AvRevertMmThreadCharacteristics(h) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!AvSetMmThreadPriority(h, AVRT_PRIORITY_NORMAL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!AvQuerySystemResponsiveness(h, &v) && GetLastError() == ERROR_INVALID_HANDLE);
+    struct sched after = my_sched();
+    CHECK(after.policy == before.policy && after.rtprio == before.rtprio && after.nice == before.nice);
+}
+
+static void test_responsiveness(void)
+{
+    HKEY k;
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", 0, KEY_ALL_ACCESS, &k));
+    DWORD old = 0, size = sizeof old;
+    CHECK(!RegQueryValueExW(k, L"SystemResponsiveness", NULL, NULL, (BYTE *)&old, &size) && old == 20);
+    DWORD idx = 0;
+    HANDLE h = AvSetMmThreadCharacteristicsW(L"Audio", &idx);
+    CHECK(h != NULL);
+    static const DWORD set[] = { 35, 5, 0, 100, 101, 10 }, want[] = { 30, 20, 20, 100, 20, 10 };
+    for (int i = 0; i < 6; i++) {
+        ULONG v = 0;
+        RegSetValueExW(k, L"SystemResponsiveness", 0, REG_DWORD, (const BYTE *)&set[i], 4);
+        CHECK(AvQuerySystemResponsiveness(h, &v) && v == want[i]);
+    }
+    RegSetValueExW(k, L"SystemResponsiveness", 0, REG_DWORD, (const BYTE *)&old, 4);
+    RegCloseKey(k);
+    CHECK(AvRevertMmThreadCharacteristics(h));
+}
+
+/* the task list is the registry's: a task added there works, a removed one is gone */
+static void test_registry_tasks(void)
+{
+    HKEY k;
+    const WCHAR *path = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Titania Test";
+    CHECK(!RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    RegSetValueExW(k, L"Scheduling Category", 0, REG_SZ, (const BYTE *)L"High", 10);
+    DWORD prio = 4;
+    RegSetValueExW(k, L"Priority", 0, REG_DWORD, (const BYTE *)&prio, 4);
+    RegCloseKey(k);
+    struct sched before = my_sched();
+    DWORD idx = 0;
+    HANDLE h = AvSetMmThreadCharacteristicsW(L"titania test", &idx);
+    CHECK(h != NULL && idx == 1);
+    if (!*mode && rt_allowed()) {   /* category High: realtime */
+        struct sched s = my_sched();
+        CHECK(s.policy == 2 && s.rtprio == rt_cap() - 2);
+    }
+    CHECK(AvRevertMmThreadCharacteristics(h));
+    struct sched after = my_sched();
+    CHECK(after.policy == before.policy && after.nice == before.nice);
+    CHECK(!RegDeleteKeyW(HKEY_LOCAL_MACHINE, path));
+    SetLastError(0xdeadbeef);
+    CHECK(!AvSetMmThreadCharacteristicsW(L"Titania Test", &idx) && GetLastError() == ERROR_INVALID_TASK_NAME);
+    /* the defaults Windows 10 ships */
+    static const WCHAR *tasks[] = { L"Audio", L"Capture", L"Distribution", L"Games", L"Playback", L"Pro Audio", L"Window Manager", L"DisplayPostProcessing" };
+    for (int i = 0; i < 8; i++) {
+        WCHAR p[256];
+        swprintf(p, 256, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\%ls", tasks[i]);
+        WCHAR cat[16] = { 0 };
+        DWORD size = sizeof cat - 2;
+        CHECK(!RegGetValueW(HKEY_LOCAL_MACHINE, p, L"Scheduling Category", RRF_RT_REG_SZ, NULL, cat, &size));
+        CHECK(!wcscmp(cat, i == 5 || i == 7 ? L"High" : L"Medium"));
+    }
+}
+
+/* ------------------------------------------------------------------ Linux scheduling (local limits) */
+
+static void test_local_scheduling(void)
+{
+    struct sched base = my_sched();
+    DWORD idx = 0;
+    /* Pro Audio: realtime (Windows priority 24 -> cap - 2), else nice -13 */
+    HANDLE h = AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx);
+    CHECK(h != NULL);
+    struct sched s = my_sched();
+    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap() - 2);
+    else CHECK(s.policy == base.policy && s.nice == expect_nice(-13, base.nice));
+    CHECK(AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL));
+    s = my_sched();
+    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap());
+    else CHECK(s.nice == expect_nice(-15, base.nice));
+    /* lowering inside the category works without privileges */
+    CHECK(AvSetMmThreadPriority(h, AVRT_PRIORITY_VERYLOW));
+    s = my_sched();
+    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap() - 3);   /* the bottom of category High (23) */
+    else CHECK(s.nice == expect_nice(-12, base.nice));
+
+    /* nested: Games (never realtime) inside Pro Audio, reverted in order */
+    DWORD gi = 0;
+    HANDLE g = AvSetMmThreadCharacteristicsW(L"Games", &gi);
+    CHECK(g != NULL);
+    s = my_sched();
+    if (rt_allowed()) CHECK(s.policy == 2);   /* already more important than Games: kept */
+    CHECK(AvRevertMmThreadCharacteristics(g));
+    s = my_sched();
+    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap() - 3);
+    CHECK(AvRevertMmThreadCharacteristics(h));
+    s = my_sched();
+    CHECK(s.policy == base.policy && s.rtprio == base.rtprio && s.nice == base.nice);
+
+    /* Games alone: a nice value, never realtime (Windows priority 17 -> nice -6) */
+    gi = 0;
+    g = AvSetMmThreadCharacteristicsW(L"Games", &gi);
+    s = my_sched();
+    CHECK(g && s.policy == base.policy && s.nice == expect_nice(-6, base.nice));
+    CHECK(AvRevertMmThreadCharacteristics(g));
+    CHECK(my_sched().nice == base.nice);
+
+    /* Max of two: Pro Audio wins over Games */
+    idx = 0;
+    h = AvSetMmMaxThreadCharacteristicsA("Games", "Pro Audio", &idx);
+    CHECK(h != NULL);
+    s = my_sched();
+    if (rt_allowed()) CHECK(s.policy == 2 && s.rtprio == rt_cap() - 2);
+    else CHECK(s.nice == expect_nice(-13, base.nice));
+    CHECK(AvRevertMmThreadCharacteristics(h));
+    CHECK(my_sched().policy == base.policy);
+}
+
+/* handles work from any thread of the process; the thread they act on is the one that asked */
+static HANDLE worker_handle;
+static DWORD worker_tid;
+static HANDLE worker_go, worker_done;
+static DWORD WINAPI worker(void *p)
+{
+    (void)p;
+    DWORD idx = 0;
+    worker_tid = GetCurrentThreadId();
+    worker_handle = AvSetMmThreadCharacteristicsW(L"Audio", &idx);
+    SetEvent(worker_done);
+    WaitForSingleObject(worker_go, INFINITE);
+    return 0;
+}
+static void test_other_thread(void)
+{
+    worker_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    worker_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    struct sched mine = my_sched();
+    HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    WaitForSingleObject(worker_done, 5000);
+    CHECK(worker_handle != NULL);
+    struct sched w = thread_sched(worker_tid);
+    if (rt_allowed() && !*mode) CHECK(w.policy == 2 && w.rtprio == rt_cap() - 5);   /* Audio: Windows priority 21 */
+    CHECK(AvSetMmThreadPriority(worker_handle, AVRT_PRIORITY_LOW));
+    if (rt_allowed() && !*mode) CHECK(thread_sched(worker_tid).rtprio == rt_cap() - 6);
+    struct sched m2 = my_sched();
+    CHECK(m2.policy == mine.policy && m2.nice == mine.nice);   /* the caller is untouched */
+    CHECK(AvRevertMmThreadCharacteristics(worker_handle));
+    w = thread_sched(worker_tid);
+    CHECK(w.policy == 0 || w.policy == mine.policy);
+    SetEvent(worker_go);
+    WaitForSingleObject(t, 5000);
+    CloseHandle(t);
+    CloseHandle(worker_go);
+    CloseHandle(worker_done);
+}
+
+/* many threads at once: distinct handles and indexes, all reverted */
+static volatile LONG conc_fail;
+static DWORD WINAPI conc(void *p)
+{
+    (void)p;
+    for (int i = 0; i < 40; i++) {
+        DWORD idx = 0;
+        HANDLE h = AvSetMmThreadCharacteristicsW(i & 1 ? L"Playback" : L"Capture", &idx);
+        if (!h || !idx) InterlockedIncrement(&conc_fail);
+        if (!AvSetMmThreadPriority(h, AVRT_PRIORITY_HIGH)) InterlockedIncrement(&conc_fail);
+        if (!AvRevertMmThreadCharacteristics(h)) InterlockedIncrement(&conc_fail);
+    }
+    return 0;
+}
+static void test_concurrent(void)
+{
+    HANDLE t[8];
+    for (int i = 0; i < 8; i++) t[i] = CreateThread(NULL, 0, conc, NULL, 0, NULL);
+    WaitForMultipleObjects(8, t, TRUE, 60000);
+    for (int i = 0; i < 8; i++) CloseHandle(t[i]);
+    CHECK(conc_fail == 0);
+    DWORD idx = 0;
+    HANDLE h = AvSetMmThreadCharacteristicsW(L"Capture", &idx);
+    CHECK(h && idx == 161);   /* 8 x 20 Capture indexes were handed out before */
+    AvRevertMmThreadCharacteristics(h);
+}
+
+/* ------------------------------------------------------------------ against the fake rtkit/portal */
+
+static void test_broker(void)
+{
+    DWORD tid = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    char line[128];
+    struct sched base = my_sched();
+    DWORD idx = 0;
+    HANDLE h = AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx);
+    CHECK(h != NULL);
+    if (!strcmp(mode, "refuse")) {
+        /* realtime refused: MakeThreadHighPriority with Pro Audio's nice value */
+        snprintf(line, sizeof line, "nice %lu %lu -13\n", pid, tid);
+        CHECK(log_has("refused realtime"));
+        CHECK(log_has(line));
+    } else {
+        /* rtkit's maximum is 20: Pro Audio = 18; RLIMIT_RTTIME hard 200 ms (rtkit's maximum), soft half */
+        snprintf(line, sizeof line, "rt %lu %lu 18 100000 200000\n", pid, tid);
+        CHECK(log_has(line));
+        CHECK(limit_of("Max realtime timeout", 1) == 200000 && limit_of("Max realtime timeout", 0) == 100000);
+        CHECK(AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL));
+        snprintf(line, sizeof line, "rt %lu %lu 20 ", pid, tid);
+        CHECK(log_has(line));
+    }
+    CHECK(AvRevertMmThreadCharacteristics(h));
+    struct sched s = my_sched();
+    CHECK(s.policy == base.policy && s.nice == base.nice);
+    /* Games: a nice value through MakeThreadHighPriority, never realtime */
+    idx = 0;
+    h = AvSetMmThreadCharacteristicsW(L"Games", &idx);
+    snprintf(line, sizeof line, "nice %lu %lu -6\n", pid, tid);
+    CHECK(h && log_has(line));
+    CHECK(AvRevertMmThreadCharacteristics(h));
+    /* no request is refused for the wrong RLIMIT_RTTIME, thread or priority */
+    CHECK(!log_has("refused rttime") && !log_has("refused thread") && !log_has("refused priority") && !log_has("refused pid"));
+    if (!strcmp(mode, "portal")) CHECK(!log_has("refused"));
+}
+
+/* ------------------------------------------------------------------ RLIMIT_RTTIME runaway */
+
+static volatile LONG spin_stop;
+static DWORD WINAPI spinner(void *p)
+{
+    HANDLE *out = (HANDLE *)p;
+    DWORD idx = 0;
+    *out = AvSetMmThreadCharacteristicsW(L"Pro Audio", &idx);
+    worker_tid = GetCurrentThreadId();
+    while (!spin_stop) { }   /* never sleeps */
+    return 0;
+}
+static void test_xcpu(void)
+{
+    HANDLE h = NULL;
+    spin_stop = 0;
+    HANDLE t = CreateThread(NULL, 0, spinner, &h, 0, NULL);
+    Sleep(50);
+    struct sched s = thread_sched(worker_tid);
+    CHECK(s.policy == 2);
+    /* past the soft limit (200 ms without RLIMIT_RTTIME hard limit), the handler demotes it */
+    for (int i = 0; i < 100 && thread_sched(worker_tid).policy == 2; i++) Sleep(20);
+    s = thread_sched(worker_tid);
+    CHECK(s.policy == 0);
+    spin_stop = 1;
+    WaitForSingleObject(t, 5000);
+    CloseHandle(t);
+    CHECK(AvRevertMmThreadCharacteristics(h));
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) mode = argv[1];
+    const char *lp = getenv("TITANIA_TEST_RTKIT_LOG");
+    if (lp) snprintf(log_path, sizeof log_path, "%s", lp);
+    CHECK(my_sched().policy >= 0);   /* /proc readable through Z: */
+    if (!strcmp(mode, "xcpu")) {
+        if (!rt_allowed()) { printf("AVRT XCPU SKIP (RLIMIT_RTPRIO is 0)\n"); return 0; }
+        test_xcpu();
+        printf(fails ? "AVRT XCPU FAILED (%d)\n" : "AVRT XCPU OK\n", fails);
+        return fails != 0;
+    }
+    if (*mode) {
+        test_broker();
+        printf(fails ? "AVRT %s FAILED (%d)\n" : "AVRT BROKER OK (%s)\n", mode, fails);
+        return fails != 0;
+    }
+    test_errors();
+    test_handles();
+    test_responsiveness();
+    test_registry_tasks();
+    test_local_scheduling();
+    test_other_thread();
+    test_concurrent();
+    printf("realtime %s (cap %d), nice floor %d\n", rt_allowed() ? "allowed" : "not allowed", rt_cap(), nice_floor());
+    printf(fails ? "AVRT FAILED (%d)\n" : "AVRT OK\n", fails);
+    return fails != 0;
+}

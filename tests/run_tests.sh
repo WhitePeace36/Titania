@@ -168,6 +168,24 @@ if command -v openssl >/dev/null && python3 -I tests/authenticode_sign.py $T/hel
     python3 -I -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[0x400]^=1; open(sys.argv[2],'wb').write(d)" $T/signed.exe $T/tampered.exe
     run "Authenticode (WinVerifyTrust, CryptQueryObject, signer info)" "AUTHENTICODE OK" env TITANIA_STRICT=1 ../titania authenticode.exe signed.exe tampered.exe hello.exe
 else skip authenticode "no openssl command to sign the test program"; fi
+# avrt (MMCSS): no rtkit/portal reachable, then against a fake rtkit/portal with no realtime/nice limits of
+# its own (prlimit), so every request goes over D-Bus; the RLIMIT_RTTIME demotion needs RLIMIT_RTPRIO > 0
+run "avrt (MMCSS: task names/indexes, handles, error codes, SystemResponsiveness, registry tasks; Linux scheduling within this process's limits)" "AVRT OK" \
+    env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania avrt.exe
+if command -v dbus-run-session >/dev/null && command -v prlimit >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
+    for m in rtkit portal refuse; do
+        # rtkit lives on the system bus: the private bus stands in for it, and no session bus (no real portal)
+        sys='DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent'
+        [ $m = portal ] && sys=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent
+        L=$PWD/$B/rtkit-$m.log; rm -f "$L"
+        run "avrt through a fake $m (MakeThreadRealtime/HighPriority requests, RLIMIT_RTTIME)" "AVRT BROKER OK" dbus-run-session -- sh -c \
+            "python3 -I ../../tests/fake_rtkit.py $m '$L' >/dev/null 2>&1 & P=\$!; i=0; while [ ! -e '$L' ] && [ \$i -lt 50 ]; do sleep 0.1; i=\$((i+1)); done; $sys TITANIA_TEST_RTKIT_LOG='$L' TITANIA_STRICT=1 prlimit --rtprio=0 --nice=0 ../titania avrt.exe $m; R=\$?; kill \$P; exit \$R"
+    done
+else skip "avrt through a fake rtkit/portal" "dbus-run-session, prlimit or python3-dbus/gi missing"; fi
+if [ "$(ulimit -r)" != 0 ]; then
+    run "avrt: a realtime thread that never sleeps is demoted at RLIMIT_RTTIME, the process lives" "AVRT XCPU OK" \
+        env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent ../titania avrt.exe xcpu
+else skip "avrt RLIMIT_RTTIME demotion" "RLIMIT_RTPRIO is 0 (needs a realtime group or CAP_SYS_NICE)"; fi
 # audio: WASAPI into PulseAudio/PipeWire; with pulseaudio installed a private server with a null
 # sink is started and the sink's monitor is recorded to prove the tone actually arrived
 APID=

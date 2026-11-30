@@ -28,6 +28,7 @@
  * FXEcho, FXMasteringLimiter, FXReverb). Not implemented: XAudio2 2.0-2.3.
  */
 #include "com.h"
+#include "mmcss.h"
 #include <deque>
 #include <functional>
 #include <math.h>
@@ -973,6 +974,7 @@ void Engine::process_pass(float *out, UINT32 frames)
 
 void Engine::run()
 {
+    tt_mmcss_scope mmcss("Audio");
     auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
     for (;;) {
         HANDLE hs[2] = { wake, nullptr };
