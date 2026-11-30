@@ -197,9 +197,11 @@ static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERL
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
     if (ov && seek && o->u.file.overlapped) { int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL); if (u != -2) return u == 1; }
     ssize_t r;
-    if (seek) r = pread(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
+    off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
+    if (seek) do r = pread(fd, buf, n, at); while (r < 0 && errno == EINTR);
     else do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
     if (r < 0) { DWORD e = tt_errno_to_win(errno); tt_set_last_error(e); if (nread) *nread = 0; return FALSE; }
+    if (seek && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     if (nread) *nread = (DWORD)r;
     bool eof = r == 0 && n;
     if (!seek && eof && !isatty(fd)) {   /* a pipe whose writer closed */
@@ -230,7 +232,11 @@ static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *writt
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     if (ov && seek && o->u.file.overlapped && !o->u.file.append) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
     ssize_t r;
-    if (seek && !o->u.file.append) r = pwrite(fd, buf, n, ((off_t)ov->OffsetHigh << 32) | ov->Offset);
+    if (seek && !o->u.file.append) {
+        off_t at = ((off_t)ov->OffsetHigh << 32) | ov->Offset;
+        do r = pwrite(fd, buf, n, at); while (r < 0 && errno == EINTR);
+        if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
+    }
     else { if (o->u.file.append) lseek(fd, 0, SEEK_END); do r = write(fd, buf, n); while (r < 0 && errno == EINTR); }
     if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : tt_errno_to_win(errno); TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno)); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
     if (written) *written = (DWORD)r;

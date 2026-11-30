@@ -68,6 +68,32 @@ static int test_locks_attrs_times(void)
     RCHECK(!MoveFileExA("mvdel.bin", NULL, 0) && GetLastError() == ERROR_FILE_NOT_FOUND);
     return rfails;
 }
+/* ReadFile/WriteFile with an OVERLAPPED on a handle opened without FILE_FLAG_OVERLAPPED transfer at
+ * the OVERLAPPED's offset and leave the file pointer after the transfer (bug: pread/pwrite left it
+ * where it was, so a following plain ReadFile/WriteFile used the old position) */
+static int test_sync_handle_overlapped_offset(void)
+{
+    HANDLE h = CreateFileA("ovpos.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE);
+    DWORD n = 0; char b[16] = { 0 };
+    RCHECK(WriteFile(h, "0123456789", 10, &n, NULL) && n == 10);
+    OVERLAPPED o = { 0 };
+    o.Offset = 2;
+    RCHECK(WriteFile(h, "ab", 2, &n, &o) && n == 2);
+    RCHECK(SetFilePointer(h, 0, NULL, FILE_CURRENT) == 4);              /* after the positioned write */
+    RCHECK(WriteFile(h, "c", 1, &n, NULL) && n == 1);                     /* lands at 4 */
+    o.Offset = 1;
+    RCHECK(ReadFile(h, b, 3, &n, &o) && n == 3 && !memcmp(b, "1ab", 3));
+    RCHECK(SetFilePointer(h, 0, NULL, FILE_CURRENT) == 4);              /* after the positioned read */
+    RCHECK(ReadFile(h, b, 3, &n, NULL) && n == 3 && !memcmp(b, "c56", 3));
+    /* failing case: past the end the read fails with ERROR_HANDLE_EOF */
+    o.Offset = 50;
+    SetLastError(0);
+    RCHECK(!ReadFile(h, b, 3, &n, &o) && GetLastError() == ERROR_HANDLE_EOF && n == 0);
+    CloseHandle(h);
+    DeleteFileA("ovpos.bin");
+    return rfails;
+}
 int main(void) {
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
@@ -139,6 +165,7 @@ int main(void) {
     if (GetCompressedFileSizeW(L"no-such-file.txt", NULL) != INVALID_FILE_SIZE || GetLastError() != ERROR_FILE_NOT_FOUND) { printf("GetCompressedFileSizeW missing\n"); ok2 = 0; }
     DeleteFileA("csize.txt");
     int rf = test_locks_attrs_times();
+    rf |= test_sync_handle_overlapped_offset();
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;
 }
